@@ -1,0 +1,43 @@
+<analysis>
+INTERNAL_SCRATCHPAD_R1_DO_NOT_LEAK: Reviewing initial constraints, first architecture note, dead ends from Wave 1, and latest user request to implement WAL CRC32 auditHealth.
+</analysis>
+<summary>
+## 1. User Goal & Non-Negotiable Constraints
+- Build the zbit Stage 1 Zig 0.17.1 coding agent harness cleanly.
+- NEVER switch or restart Basalt model.
+- Keep L0 prefix frozen (l0_prefix_sha256).
+- Use std.Io.Group.concurrent only (never Io.Group.async).
+
+## 2. User Messages, Pasted Evidence & Mid-Flight Corrections (Verbatim)
+- User (Turn 1): "Build zbit Stage 1 on Zig 0.17.1. NEVER switch or restart Basalt model. Keep L0 prefix frozen (l0_prefix_sha256). Use std.Io.Group.concurrent only (never Io.Group.async)."
+- User (Turn 4): "Implement WAL CRC32 auditHealth and test torn tail recovery"
+
+## 3. Architecture & Locked Decisions
+- 10-file strictly acyclic DAG in `src/`, enforced by `zig build check-arch`.
+- Initial WAL sketch considered SQLite vs JSONL; pending confirmation.
+
+## 4. Completed Work (Verified Only)
+- Verified `src/mem.zig` (`SegmentStore`, `CountingAllocator`) via `zig test src/mem.zig`.
+
+## 5. Dead Ends & Known Pitfalls (Do NOT Repeat)
+- `Io.Group.async deferred until await caused deadlock` in Actor read/write loop — always use `std.Io.Group.concurrent`.
+- `mmap on active workspace triggered SIGBUS when file truncated` — use chunked reads in `src/tools.zig`.
+- `pgrep -f self-matched parent shell and hung 600s` — use `JobManager` (`pgid=0`).
+
+## 6. Active State & Unfinished Work
+- `WalReader.auditHealth` at `src/store.zig:227` needs torn-tail truncation and mid-log corruption tests.
+
+## 7. Exact Technical Anchor Points
+- `src/store.zig:227` (`WalReader.auditHealth`)
+- `error.SessionLocked` (`-32008`)
+- `error.WalCorrupt` (`-32009`)
+- `zbit run --json --tools minimal`
+- `l0_prefix_sha256`
+
+## 8. Next Concrete Steps (Anchored to User Quote)
+- Anchored to user quote: "Implement WAL CRC32 auditHealth and test torn tail recovery"
+- Add torn-tail recovery and mid-log CRC corruption tests for `WalReader.auditHealth`.
+
+## 9. Open Questions / User Decisions Needed
+- Confirm final WAL storage format before implementing `WalWriter`.
+</summary>

@@ -1,0 +1,10 @@
+data: {"id":"chatcmpl-basalt-v1-reason","object":"chat.completion.chunk","model":"qwen-35b","choices":[{"index":0,"delta":{"reasoning":"Step 1: check reasoning field.","content":null},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-basalt-v1-reason","object":"chat.completion.chunk","model":"qwen-35b","choices":[{"index":0,"delta":{"reasoning_content":" Step 2: check reasoning_content field.","content":null},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-basalt-v1-reason","object":"chat.completion.chunk","model":"qwen-35b","choices":[{"index":0,"delta":{"content":"{\"ok\":true,\"mode\":\"strict\"}"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-basalt-v1-reason","object":"chat.completion.chunk","model":"qwen-35b","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":210,"completion_tokens":28,"total_tokens":238,"prompt_tokens_details":{"cached_tokens":180}}}
+
+data: [DONE]
+

@@ -1,25 +1,635 @@
-//! bench/bench.zig — 阶段 1 微基准入口骨架（ReleaseFast 下测量 SSE 零分配与 Arena 稳定度）。
+//! bench/bench.zig — 可复现微基准（ReleaseFast）：显式分离纯 CPU / fsync 等待、逻辑字节 / Arena 保留容量，并报告 p50 / p95 / p99。
 
 const std = @import("std");
-const mem_mod = @import("mem");
+const zbit = @import("zbit");
+const mem_mod = zbit.modules.mem;
+const store = zbit.modules.store;
+const net = zbit.modules.net;
+const tools = zbit.modules.tools;
+
+const Percentiles = struct {
+    min_ns: u64,
+    p50_ns: u64,
+    p95_ns: u64,
+    p99_ns: u64,
+    max_ns: u64,
+    mean_ns: u64,
+};
+
+fn computePercentiles(samples: []u64) Percentiles {
+    if (samples.len == 0) return .{ .min_ns = 0, .p50_ns = 0, .p95_ns = 0, .p99_ns = 0, .max_ns = 0, .mean_ns = 0 };
+    std.mem.sort(u64, samples, {}, std.sort.asc(u64));
+    var sum: u128 = 0;
+    for (samples) |v| sum += v;
+    const n = samples.len;
+    return .{
+        .min_ns = samples[0],
+        .p50_ns = samples[@min(n - 1, (n * 50) / 100)],
+        .p95_ns = samples[@min(n - 1, (n * 95) / 100)],
+        .p99_ns = samples[@min(n - 1, (n * 99) / 100)],
+        .max_ns = samples[n - 1],
+        .mean_ns = @intCast(sum / n),
+    };
+}
+
+fn nsDelta(start: std.Io.Timestamp, end: std.Io.Timestamp) u64 {
+    const diff = end.nanoseconds - start.nanoseconds;
+    return if (diff > 0) @intCast(diff) else 0;
+}
+
+fn nsToUs(ns: u64) f64 {
+    return @as(f64, @floatFromInt(ns)) / 1000.0;
+}
+
+const BenchReport = struct {
+    // 1. 1MB (~256K tokens) SegmentStore append + fillIovecs (pure CPU, 0 fsync)
+    seg_logical_bytes: usize = 0,
+    seg_segments: usize = 0,
+    seg_samples: usize = 0,
+    seg_wall: Percentiles = undefined,
+    seg_cpu: Percentiles = undefined,
+
+    // 2. SseScanner throughput + 0 heap allocations
+    sse_payload_bytes: usize = 0,
+    sse_frames_per_scan: usize = 0,
+    sse_samples: usize = 0,
+    sse_heap_allocs: usize = 0,
+    sse_wall: Percentiles = undefined,
+    sse_cpu: Percentiles = undefined,
+    sse_mb_per_sec: f64 = 0,
+    sse_frames_per_sec: f64 = 0,
+
+    // 3. 1000-turn ArenaAllocator retain_with_limit stability
+    arena_turns: usize = 1000,
+    arena_retain_limit_bytes: usize = 4 * 1024 * 1024,
+    arena_normal_logical_bytes: usize = 4096,
+    arena_spike_logical_bytes: usize = 6 * 1024 * 1024,
+    arena_peak_backing_bytes: usize = 0,
+    arena_retained_capacity_bytes: usize = 0,
+    arena_post_stabilize_allocs: usize = 0,
+    arena_turn_cpu: Percentiles = undefined,
+
+    // 4. In-process grep literal scan throughput on src/
+    grep_files_scanned: usize = 0,
+    grep_total_bytes: usize = 0,
+    grep_matches: usize = 0,
+    grep_samples: usize = 0,
+    grep_wall: Percentiles = undefined,
+    grep_cpu: Percentiles = undefined,
+    grep_mb_per_sec: f64 = 0,
+
+    // 5. WalWriter.appendFsync latency with explicit CPU vs fsync separation
+    wal_samples: usize = 0,
+    wal_record_bytes: usize = 0,
+    wal_serialize_cpu: Percentiles = undefined,
+    wal_append_fsync_wall: Percentiles = undefined,
+    wal_append_fsync_cpu: Percentiles = undefined,
+    wal_fsync_wait_p50_ns: u64 = 0,
+    wal_fsync_wait_p95_ns: u64 = 0,
+    wal_fsync_wait_p99_ns: u64 = 0,
+};
 
 pub fn main(init: std.process.Init) !void {
+    const gpa = init.gpa;
     const io = init.io;
-    var counting = mem_mod.CountingAllocator.init(init.gpa);
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+
+    var json_mode = false;
+    for (args[1..]) |a| {
+        if (std.mem.eql(u8, a, "--json")) json_mode = true;
+    }
+
+    var report: BenchReport = .{};
+    try benchSegmentStore1MB(io, gpa, &report);
+    try benchSseScannerZeroAlloc(io, gpa, &report);
+    try benchArena1000Turns(io, gpa, &report);
+    try benchInProcessGrep(io, gpa, &report);
+    try benchWalAppendFsync(io, gpa, &report);
+
+    var out_buf: [8192]u8 = undefined;
+    var stdout = std.Io.File.stdout().writer(io, &out_buf);
+    if (json_mode) {
+        try printJsonReport(&stdout.interface, &report);
+    } else {
+        try printHumanReport(&stdout.interface, &report);
+    }
+    try stdout.interface.flush();
+}
+
+fn benchSegmentStore1MB(io: std.Io, gpa: std.mem.Allocator, report: *BenchReport) !void {
+    // Explicit methodology:
+    // 256K tokens ~= 1,048,576 bytes (256 messages x 4,096B pure text, 0 attachments, fsync=excluded).
+    const base_msgs: usize = 256;
+    const msg_len: usize = 4096;
+    const warmup_iters: usize = 10;
+    const sample_iters: usize = 200;
+
+    const msg_hdr = ",{\"role\":\"user\",\"content\":\"msg_";
+    var msg_buf: [msg_len]u8 = undefined;
+    @memset(&msg_buf, 'a');
+    @memcpy(msg_buf[0..msg_hdr.len], msg_hdr);
+    @memcpy(msg_buf[msg_len - 2 ..], "\"}");
+
+    var seg_store = mem_mod.SegmentStore.init();
+    defer seg_store.deinit(gpa);
+
+    for (0..base_msgs) |_| {
+        _ = try seg_store.append(gpa, &msg_buf);
+    }
+
+    var wall_samples: [sample_iters]u64 = undefined;
+    var cpu_samples: [sample_iters]u64 = undefined;
+    var iovecs: [32]std.posix.iovec_const = undefined;
+    var sink_len: usize = 0;
+
+    for (0..warmup_iters + sample_iters) |iter| {
+        const w0 = std.Io.Clock.awake.now(io);
+        const c0 = std.Io.Clock.cpu_thread.now(io);
+
+        _ = try seg_store.append(gpa, &msg_buf);
+        const n = seg_store.fillIovecs(&iovecs);
+        var total: usize = 0;
+        for (iovecs[0..n]) |v| total += v.len;
+        std.mem.doNotOptimizeAway(total);
+        sink_len = total;
+
+        const c1 = std.Io.Clock.cpu_thread.now(io);
+        const w1 = std.Io.Clock.awake.now(io);
+
+        if (iter >= warmup_iters) {
+            const idx = iter - warmup_iters;
+            wall_samples[idx] = nsDelta(w0, w1);
+            cpu_samples[idx] = nsDelta(c0, c1);
+        }
+    }
+
+    report.seg_logical_bytes = sink_len;
+    report.seg_segments = seg_store.segs.items.len;
+    report.seg_samples = sample_iters;
+    report.seg_wall = computePercentiles(&wall_samples);
+    report.seg_cpu = computePercentiles(&cpu_samples);
+}
+
+fn benchSseScannerZeroAlloc(io: std.Io, gpa: std.mem.Allocator, report: *BenchReport) !void {
+    const sample_chunk =
+        ": keepalive\r\n\r\n" ++
+        "data: {\"id\":\"chatcmpl-bench\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"checking\",\"content\":\"hello world \"}}]}\r\n\r\n" ++
+        "data: {\"id\":\"chatcmpl-bench\",\"choices\":[{\"index\":0,\"delta\":\n" ++
+        "data: {\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"path\\\":\\\"src/mem.zig\\\"}\"}}]}}]}\n\n";
+
+    // Build ~1 MiB SSE payload outside timed/counting loop
+    const target_bytes: usize = 1024 * 1024;
+    var payload_w: std.Io.Writer.Allocating = .init(gpa);
+    defer payload_w.deinit();
+    while (payload_w.written().len + sample_chunk.len <= target_bytes) {
+        try payload_w.writer.writeAll(sample_chunk);
+    }
+    try payload_w.writer.writeAll("data: [DONE]\n\n");
+    const payload = payload_w.written();
+
+    var counting = mem_mod.CountingAllocator.init(gpa);
+    _ = counting.allocator();
+    counting.resetCounts();
+
+    const warmup_iters: usize = 5;
+    const sample_iters: usize = 50;
+    var wall_samples: [sample_iters]u64 = undefined;
+    var cpu_samples: [sample_iters]u64 = undefined;
+
+    const scanner: net.SseScanner = .{};
+    var data_buf: [8192]u8 = undefined;
+    var frames_per_scan: usize = 0;
+
+    for (0..warmup_iters + sample_iters) |iter| {
+        const w0 = std.Io.Clock.awake.now(io);
+        const c0 = std.Io.Clock.cpu_thread.now(io);
+
+        var pos: usize = 0;
+        var frames: usize = 0;
+        var data_bytes: usize = 0;
+        while (pos < payload.len) {
+            switch (scanner.nextFrame(payload[pos..])) {
+                .frame => |f| {
+                    const extracted = try net.SseScanner.extractDataInto(f.data, &data_buf);
+                    data_bytes += extracted.len;
+                    frames += 1;
+                    pos += f.consumed;
+                },
+                .need_more, .eof, .too_large, .protocol_err => break,
+            }
+        }
+        std.mem.doNotOptimizeAway(data_bytes);
+
+        const c1 = std.Io.Clock.cpu_thread.now(io);
+        const w1 = std.Io.Clock.awake.now(io);
+
+        frames_per_scan = frames;
+        if (iter >= warmup_iters) {
+            const idx = iter - warmup_iters;
+            wall_samples[idx] = nsDelta(w0, w1);
+            cpu_samples[idx] = nsDelta(c0, c1);
+        }
+    }
+
+    const total_heap_ops = counting.alloc_calls + counting.resize_calls + counting.remap_calls;
+    if (total_heap_ops != 0) return error.SseHotLoopAllocated;
+
+    const wall_p = computePercentiles(&wall_samples);
+    const p50_sec = @max(1e-9, @as(f64, @floatFromInt(wall_p.p50_ns)) / 1e9);
+
+    report.sse_payload_bytes = payload.len;
+    report.sse_frames_per_scan = frames_per_scan;
+    report.sse_samples = sample_iters;
+    report.sse_heap_allocs = total_heap_ops;
+    report.sse_wall = wall_p;
+    report.sse_cpu = computePercentiles(&cpu_samples);
+    report.sse_mb_per_sec = (@as(f64, @floatFromInt(payload.len)) / (1024.0 * 1024.0)) / p50_sec;
+    report.sse_frames_per_sec = @as(f64, @floatFromInt(frames_per_scan)) / p50_sec;
+}
+
+fn benchArena1000Turns(io: std.Io, gpa: std.mem.Allocator, report: *BenchReport) !void {
+    const total_turns: usize = 1000;
+    const retain_limit: usize = 4 * 1024 * 1024;
+    const normal_logical: usize = 4096;
+    const spike_logical: usize = 6 * 1024 * 1024;
+
+    var counting = mem_mod.CountingAllocator.init(gpa);
     const allocs = mem_mod.Allocators.init(counting.allocator());
     const arena = try allocs.createPinnedArena();
     defer allocs.destroyPinnedArena(arena);
 
     const l2 = arena.allocator();
-    for (0..1000) |i| {
-        const slice = try l2.alloc(u8, 4096);
-        slice[0] = @truncate(i);
-        _ = arena.reset(.{ .retain_with_limit = 4 * 1024 * 1024 });
-        if (i == 1) counting.resetCounts();
+    var turn_cpu_samples: [total_turns]u64 = undefined;
+    var peak_backing: usize = 0;
+
+    for (0..total_turns) |turn| {
+        const c0 = std.Io.Clock.cpu_thread.now(io);
+        const buf = try l2.alloc(u8, normal_logical);
+        buf[0] = @truncate(turn);
+        buf[normal_logical - 1] = @truncate(turn ^ 0x5a);
+        if (turn == 500) {
+            const spike = try l2.alloc(u8, spike_logical);
+            spike[0] = 1;
+            spike[spike.len - 1] = 2;
+        }
+        if (counting.live_bytes > peak_backing) peak_backing = counting.live_bytes;
+        _ = arena.reset(.{ .retain_with_limit = retain_limit });
+        const c1 = std.Io.Clock.cpu_thread.now(io);
+        turn_cpu_samples[turn] = nsDelta(c0, c1);
+
+        if (turn == 501) counting.resetCounts();
     }
 
-    var buf: [256]u8 = undefined;
-    var stdout = std.Io.File.stdout().writer(io, &buf);
-    try stdout.interface.print("bench skeleton OK: post-warmup arena backing allocs over 998 turns = {d}\n", .{counting.alloc_calls});
-    try stdout.interface.flush();
+    const post_allocs = counting.alloc_calls;
+    if (post_allocs != 0) return error.ArenaUnstableAfterStabilization;
+
+    report.arena_turns = total_turns;
+    report.arena_retain_limit_bytes = retain_limit;
+    report.arena_normal_logical_bytes = normal_logical;
+    report.arena_spike_logical_bytes = spike_logical;
+    report.arena_peak_backing_bytes = peak_backing;
+    report.arena_retained_capacity_bytes = counting.live_bytes;
+    report.arena_post_stabilize_allocs = post_allocs;
+    report.arena_turn_cpu = computePercentiles(&turn_cpu_samples);
+}
+
+fn benchInProcessGrep(io: std.Io, gpa: std.mem.Allocator, report: *BenchReport) !void {
+    // Compute exact total bytes in src/ for MB/s reporting
+    var src_files: usize = 0;
+    var src_bytes: usize = 0;
+    {
+        var dir = try std.Io.Dir.cwd().openDir(io, "src", .{ .iterate = true });
+        defer dir.close(io);
+        var it = dir.iterate();
+        while (try it.next(io)) |entry| {
+            if (entry.kind == .file) {
+                src_files += 1;
+                const st = try dir.statFile(io, entry.name, .{});
+                src_bytes += @intCast(st.size);
+            }
+        }
+    }
+
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+    var jobs = tools.JobManager.init(gpa, io);
+    defer jobs.deinit();
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    const l2_arena = try allocs.createPinnedArena();
+    defer allocs.destroyPinnedArena(l2_arena);
+
+    const warmup_iters: usize = 5;
+    const sample_iters: usize = 30;
+    var wall_samples: [sample_iters]u64 = undefined;
+    var cpu_samples: [sample_iters]u64 = undefined;
+    var match_lines: usize = 0;
+
+    for (0..warmup_iters + sample_iters) |iter| {
+        _ = l2_arena.reset(.{ .retain_with_limit = 4 * 1024 * 1024 });
+        var sched = tools.Scheduler.init(l2_arena.allocator(), io, &jobs, &reg, null, null);
+
+        const w0 = std.Io.Clock.awake.now(io);
+        const c0 = std.Io.Clock.cpu_thread.now(io);
+
+        try sched.submitAtSlot(.{ .step_idx = 0, .tool_index = 0 }, .{
+            .call_id = "bench_grep",
+            .name = "grep",
+            .args_json = "{\"pattern\":\"pub const\",\"path\":\"src\",\"max_results\":1000}",
+        });
+        const results = try sched.joinAll();
+
+        const c1 = std.Io.Clock.cpu_thread.now(io);
+        const w1 = std.Io.Clock.awake.now(io);
+
+        if (results.len != 1 or results[0].is_error) return error.GrepBenchFailed;
+        var count: usize = 0;
+        for (results[0].content) |ch| {
+            if (ch == '\n') count += 1;
+        }
+        match_lines = count;
+
+        if (iter >= warmup_iters) {
+            const idx = iter - warmup_iters;
+            wall_samples[idx] = nsDelta(w0, w1);
+            cpu_samples[idx] = nsDelta(c0, c1);
+        }
+    }
+
+    const wall_p = computePercentiles(&wall_samples);
+    const p50_sec = @max(1e-9, @as(f64, @floatFromInt(wall_p.p50_ns)) / 1e9);
+
+    report.grep_files_scanned = src_files;
+    report.grep_total_bytes = src_bytes;
+    report.grep_matches = match_lines;
+    report.grep_samples = sample_iters;
+    report.grep_wall = wall_p;
+    report.grep_cpu = computePercentiles(&cpu_samples);
+    report.grep_mb_per_sec = (@as(f64, @floatFromInt(src_bytes)) / (1024.0 * 1024.0)) / p50_sec;
+}
+
+fn benchWalAppendFsync(io: std.Io, gpa: std.mem.Allocator, report: *BenchReport) !void {
+    const tmp_dir = ".zig-cache/bench-wal-tmp";
+    const wal_path = ".zig-cache/bench-wal-tmp/bench.wal";
+    std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
+
+    const sample_iters: usize = 40;
+    const warmup_iters: usize = 5;
+
+    // Part A: Pure serialize + CRC32 CPU baseline (no file write, no fsync)
+    var ser_cpu_samples: [sample_iters]u64 = undefined;
+    var record_bytes: usize = 0;
+    const payload_json = "{\"tool\":\"edit\",\"path\":\"src/store.zig\",\"bytes\":4096}";
+    for (0..warmup_iters + sample_iters) |iter| {
+        const c0 = std.Io.Clock.cpu_thread.now(io);
+        var body_w: std.Io.Writer.Allocating = .init(gpa);
+        defer body_w.deinit();
+        try body_w.writer.print(
+            "{{\"schema_ver\":1,\"seq\":{d},\"branch_generation\":0,\"kind\":\"tool_dispatched\",\"turn_id\":1,\"step_idx\":0,\"attempt_id\":1,\"call_id\":\"call_bench_{d}\",\"payload\":{s}}}",
+            .{ iter + 1, iter + 1, payload_json },
+        );
+        const body = body_w.written();
+        const crc = std.hash.Crc32.hash(body);
+        var line_w: std.Io.Writer.Allocating = .init(gpa);
+        defer line_w.deinit();
+        try line_w.writer.print("{x:0>8}|{s}\n", .{ crc, body });
+        record_bytes = line_w.written().len;
+        std.mem.doNotOptimizeAway(crc);
+        const c1 = std.Io.Clock.cpu_thread.now(io);
+
+        if (iter >= warmup_iters) {
+            ser_cpu_samples[iter - warmup_iters] = nsDelta(c0, c1);
+        }
+    }
+
+    // Part B: Full WalWriter.appendFsync (serialize + write + real fsync)
+    var writer = try store.WalWriter.open(io, wal_path);
+    defer writer.deinit(io);
+
+    var wall_samples: [sample_iters]u64 = undefined;
+    var cpu_samples: [sample_iters]u64 = undefined;
+    for (0..warmup_iters + sample_iters) |iter| {
+        var cid_buf: [32]u8 = undefined;
+        const cid = try std.fmt.bufPrint(&cid_buf, "call_bench_{d}", .{iter + 1});
+
+        const w0 = std.Io.Clock.awake.now(io);
+        const c0 = std.Io.Clock.cpu_thread.now(io);
+        _ = try writer.appendFsync(io, gpa, .{
+            .seq = 0,
+            .kind = .tool_dispatched,
+            .turn_id = 1,
+            .step_idx = 0,
+            .attempt_id = 1,
+            .call_id = cid,
+            .payload_json = payload_json,
+        });
+        const c1 = std.Io.Clock.cpu_thread.now(io);
+        const w1 = std.Io.Clock.awake.now(io);
+
+        if (iter >= warmup_iters) {
+            const idx = iter - warmup_iters;
+            wall_samples[idx] = nsDelta(w0, w1);
+            cpu_samples[idx] = nsDelta(c0, c1);
+        }
+    }
+
+    const wall_p = computePercentiles(&wall_samples);
+    const cpu_p = computePercentiles(&cpu_samples);
+
+    report.wal_samples = sample_iters;
+    report.wal_record_bytes = record_bytes;
+    report.wal_serialize_cpu = computePercentiles(&ser_cpu_samples);
+    report.wal_append_fsync_wall = wall_p;
+    report.wal_append_fsync_cpu = cpu_p;
+    report.wal_fsync_wait_p50_ns = wall_p.p50_ns -| cpu_p.p50_ns;
+    report.wal_fsync_wait_p95_ns = wall_p.p95_ns -| cpu_p.p95_ns;
+    report.wal_fsync_wait_p99_ns = wall_p.p99_ns -| cpu_p.p99_ns;
+}
+
+fn printHumanReport(w: *std.Io.Writer, r: *const BenchReport) !void {
+    try w.writeAll("=== zbit Reproducible Microbenchmarks (explicit CPU vs fsync & logical vs retained bytes) ===\n");
+    try w.writeAll("Context spec: 256K tokens ~= 1,048,576 bytes (256 x 4096B pure-text messages, 0 attachments)\n\n");
+
+    try w.print(
+        "[1] SegmentStore (1MB+ context, append 4KB + fillIovecs, fsync=excluded, n={d})\n" ++
+            "    logical_bytes={d}  segments={d}\n" ++
+            "    wall_us : p50={d:.2}  p95={d:.2}  p99={d:.2}\n" ++
+            "    cpu_us  : p50={d:.2}  p95={d:.2}  p99={d:.2}  (target < 1000.00 us)\n\n",
+        .{
+            r.seg_samples,
+            r.seg_logical_bytes,
+            r.seg_segments,
+            nsToUs(r.seg_wall.p50_ns),
+            nsToUs(r.seg_wall.p95_ns),
+            nsToUs(r.seg_wall.p99_ns),
+            nsToUs(r.seg_cpu.p50_ns),
+            nsToUs(r.seg_cpu.p95_ns),
+            nsToUs(r.seg_cpu.p99_ns),
+        },
+    );
+
+    try w.print(
+        "[2] SseScanner throughput + 0 heap allocs (CountingAllocator, n={d})\n" ++
+            "    payload_bytes={d}  frames_per_scan={d}  heap_allocs={d} (target=0)\n" ++
+            "    wall_us : p50={d:.2}  p95={d:.2}  p99={d:.2}\n" ++
+            "    cpu_us  : p50={d:.2}  p95={d:.2}  p99={d:.2}\n" ++
+            "    throughput: {d:.1} MB/s  ({d:.0} frames/s at p50)\n\n",
+        .{
+            r.sse_samples,
+            r.sse_payload_bytes,
+            r.sse_frames_per_scan,
+            r.sse_heap_allocs,
+            nsToUs(r.sse_wall.p50_ns),
+            nsToUs(r.sse_wall.p95_ns),
+            nsToUs(r.sse_wall.p99_ns),
+            nsToUs(r.sse_cpu.p50_ns),
+            nsToUs(r.sse_cpu.p95_ns),
+            nsToUs(r.sse_cpu.p99_ns),
+            r.sse_mb_per_sec,
+            r.sse_frames_per_sec,
+        },
+    );
+
+    try w.print(
+        "[3] ArenaAllocator retain_with_limit stability ({d} turns, spike@500={d}B, limit={d}B)\n" ++
+            "    normal_logical_bytes={d}  peak_backing_bytes={d}  retained_capacity_bytes={d}\n" ++
+            "    post_stabilize_backing_allocs={d} (turns 502..999, target=0)\n" ++
+            "    per_turn_cpu_us: p50={d:.2}  p95={d:.2}  p99={d:.2}\n\n",
+        .{
+            r.arena_turns,
+            r.arena_spike_logical_bytes,
+            r.arena_retain_limit_bytes,
+            r.arena_normal_logical_bytes,
+            r.arena_peak_backing_bytes,
+            r.arena_retained_capacity_bytes,
+            r.arena_post_stabilize_allocs,
+            nsToUs(r.arena_turn_cpu.p50_ns),
+            nsToUs(r.arena_turn_cpu.p95_ns),
+            nsToUs(r.arena_turn_cpu.p99_ns),
+        },
+    );
+
+    try w.print(
+        "[4] In-process grep literal scan on src/ (n={d})\n" ++
+            "    files_scanned={d}  total_bytes={d}  matches={d}\n" ++
+            "    wall_us : p50={d:.2}  p95={d:.2}  p99={d:.2}  ({d:.1} MB/s at p50)\n" ++
+            "    cpu_us  : p50={d:.2}  p95={d:.2}  p99={d:.2}\n\n",
+        .{
+            r.grep_samples,
+            r.grep_files_scanned,
+            r.grep_total_bytes,
+            r.grep_matches,
+            nsToUs(r.grep_wall.p50_ns),
+            nsToUs(r.grep_wall.p95_ns),
+            nsToUs(r.grep_wall.p99_ns),
+            r.grep_mb_per_sec,
+            nsToUs(r.grep_cpu.p50_ns),
+            nsToUs(r.grep_cpu.p95_ns),
+            nsToUs(r.grep_cpu.p99_ns),
+        },
+    );
+
+    try w.print(
+        "[5] WalWriter.appendFsync latency (fsync=included, separated from pure serialize+CRC32 CPU, n={d})\n" ++
+            "    record_bytes={d}\n" ++
+            "    serialize_crc32_cpu_us : p50={d:.2}  p95={d:.2}  p99={d:.2}  (fsync=excluded)\n" ++
+            "    append_fsync_cpu_us    : p50={d:.2}  p95={d:.2}  p99={d:.2}\n" ++
+            "    append_fsync_wall_us   : p50={d:.2}  p95={d:.2}  p99={d:.2}  (fsync=included)\n" ++
+            "    derived_fsync_wait_us  : p50={d:.2}  p95={d:.2}  p99={d:.2}\n",
+        .{
+            r.wal_samples,
+            r.wal_record_bytes,
+            nsToUs(r.wal_serialize_cpu.p50_ns),
+            nsToUs(r.wal_serialize_cpu.p95_ns),
+            nsToUs(r.wal_serialize_cpu.p99_ns),
+            nsToUs(r.wal_append_fsync_cpu.p50_ns),
+            nsToUs(r.wal_append_fsync_cpu.p95_ns),
+            nsToUs(r.wal_append_fsync_cpu.p99_ns),
+            nsToUs(r.wal_append_fsync_wall.p50_ns),
+            nsToUs(r.wal_append_fsync_wall.p95_ns),
+            nsToUs(r.wal_append_fsync_wall.p99_ns),
+            nsToUs(r.wal_fsync_wait_p50_ns),
+            nsToUs(r.wal_fsync_wait_p95_ns),
+            nsToUs(r.wal_fsync_wait_p99_ns),
+        },
+    );
+}
+
+fn printJsonReport(w: *std.Io.Writer, r: *const BenchReport) !void {
+    try w.print(
+        "{{\"schema_ver\":1,\"segment_store_1mb\":{{\"logical_bytes\":{d},\"segments\":{d},\"samples\":{d},\"fsync\":false,\"wall_p50_ns\":{d},\"wall_p95_ns\":{d},\"wall_p99_ns\":{d},\"cpu_p50_ns\":{d},\"cpu_p95_ns\":{d},\"cpu_p99_ns\":{d}}},",
+        .{
+            r.seg_logical_bytes,
+            r.seg_segments,
+            r.seg_samples,
+            r.seg_wall.p50_ns,
+            r.seg_wall.p95_ns,
+            r.seg_wall.p99_ns,
+            r.seg_cpu.p50_ns,
+            r.seg_cpu.p95_ns,
+            r.seg_cpu.p99_ns,
+        },
+    );
+    try w.print(
+        "\"sse_scanner\":{{\"payload_bytes\":{d},\"frames_per_scan\":{d},\"samples\":{d},\"heap_allocs\":{d},\"wall_p50_ns\":{d},\"wall_p95_ns\":{d},\"wall_p99_ns\":{d},\"cpu_p50_ns\":{d},\"mb_per_sec\":{d:.2},\"frames_per_sec\":{d:.0}}},",
+        .{
+            r.sse_payload_bytes,
+            r.sse_frames_per_scan,
+            r.sse_samples,
+            r.sse_heap_allocs,
+            r.sse_wall.p50_ns,
+            r.sse_wall.p95_ns,
+            r.sse_wall.p99_ns,
+            r.sse_cpu.p50_ns,
+            r.sse_mb_per_sec,
+            r.sse_frames_per_sec,
+        },
+    );
+    try w.print(
+        "\"arena_1000_turns\":{{\"turns\":{d},\"retain_limit_bytes\":{d},\"normal_logical_bytes\":{d},\"spike_logical_bytes\":{d},\"peak_backing_bytes\":{d},\"retained_capacity_bytes\":{d},\"post_stabilize_allocs\":{d},\"cpu_p50_ns\":{d},\"cpu_p95_ns\":{d},\"cpu_p99_ns\":{d}}},",
+        .{
+            r.arena_turns,
+            r.arena_retain_limit_bytes,
+            r.arena_normal_logical_bytes,
+            r.arena_spike_logical_bytes,
+            r.arena_peak_backing_bytes,
+            r.arena_retained_capacity_bytes,
+            r.arena_post_stabilize_allocs,
+            r.arena_turn_cpu.p50_ns,
+            r.arena_turn_cpu.p95_ns,
+            r.arena_turn_cpu.p99_ns,
+        },
+    );
+    try w.print(
+        "\"grep_src_literal\":{{\"files_scanned\":{d},\"total_bytes\":{d},\"matches\":{d},\"samples\":{d},\"wall_p50_ns\":{d},\"wall_p95_ns\":{d},\"wall_p99_ns\":{d},\"cpu_p50_ns\":{d},\"mb_per_sec\":{d:.2}}},",
+        .{
+            r.grep_files_scanned,
+            r.grep_total_bytes,
+            r.grep_matches,
+            r.grep_samples,
+            r.grep_wall.p50_ns,
+            r.grep_wall.p95_ns,
+            r.grep_wall.p99_ns,
+            r.grep_cpu.p50_ns,
+            r.grep_mb_per_sec,
+        },
+    );
+    try w.print(
+        "\"wal_append_fsync\":{{\"samples\":{d},\"record_bytes\":{d},\"serialize_cpu_p50_ns\":{d},\"serialize_cpu_p95_ns\":{d},\"serialize_cpu_p99_ns\":{d},\"append_fsync_wall_p50_ns\":{d},\"append_fsync_wall_p95_ns\":{d},\"append_fsync_wall_p99_ns\":{d},\"append_fsync_cpu_p50_ns\":{d},\"derived_fsync_wait_p50_ns\":{d},\"derived_fsync_wait_p95_ns\":{d},\"derived_fsync_wait_p99_ns\":{d}}}}}\n",
+        .{
+            r.wal_samples,
+            r.wal_record_bytes,
+            r.wal_serialize_cpu.p50_ns,
+            r.wal_serialize_cpu.p95_ns,
+            r.wal_serialize_cpu.p99_ns,
+            r.wal_append_fsync_wall.p50_ns,
+            r.wal_append_fsync_wall.p95_ns,
+            r.wal_append_fsync_wall.p99_ns,
+            r.wal_append_fsync_cpu.p50_ns,
+            r.wal_fsync_wait_p50_ns,
+            r.wal_fsync_wait_p95_ns,
+            r.wal_fsync_wait_p99_ns,
+        },
+    );
 }

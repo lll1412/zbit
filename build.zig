@@ -57,11 +57,6 @@ pub fn build(b: *std.Build) void {
     run_mock.addPassthruArgs();
     b.step("mock", "Run mock OpenAI SSE server").dependOn(&run_mock.step);
 
-    const mem_mod = b.createModule(.{
-        .root_source_file = b.path("src/mem.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
     const bench_exe = b.addExecutable(.{
         .name = "zbit-bench",
         .root_module = b.createModule(.{
@@ -69,7 +64,7 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             .imports = &.{
-                .{ .name = "mem", .module = mem_mod },
+                .{ .name = "zbit", .module = main_mod },
             },
         }),
     });
@@ -127,4 +122,32 @@ pub fn build(b: *std.Build) void {
     const run_e2e = b.addRunArtifact(e2e_tests);
     run_e2e.step.dependOn(b.getInstallStep());
     b.step("test-e2e", "Run Tracer Bullet end-to-end test").dependOn(&run_e2e.step);
+
+    // 6. Cross-module Deterministic Simulation Tests (DST-1..4)
+    const dst_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/dst_suite.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "zbit", .module = main_mod },
+            },
+        }),
+    });
+    const run_dst = b.addRunArtifact(dst_tests);
+    b.step("test-dst", "Run cross-module DST suite (V3-Model 1-5)").dependOn(&run_dst.step);
+
+    // 7. Versioned Basalt SSE/WAL Golden + Compaction Probe suite
+    const golden_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/golden_suite.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "zbit", .module = main_mod },
+            },
+        }),
+    });
+    const run_golden = b.addRunArtifact(golden_tests);
+    b.step("test-golden", "Run golden SSE/WAL and compaction probe suite").dependOn(&run_golden.step);
 }

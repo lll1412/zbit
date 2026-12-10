@@ -1,0 +1,46 @@
+<analysis>
+INTERNAL_SCRATCHPAD_R4_DO_NOT_LEAK: Round 4 anchored merge incorporating Turn 15 correction keeping speculative_enabled=false in Stage 1 while retaining all prior constraints and dead ends.
+</analysis>
+<summary>
+## 1. User Goal & Non-Negotiable Constraints
+- Build the zbit Stage 1 Zig 0.17.1 coding agent harness cleanly.
+- NEVER switch or restart Basalt model.
+- Keep L0 prefix frozen (l0_prefix_sha256).
+- Use std.Io.Group.concurrent only (never Io.Group.async).
+
+## 2. User Messages, Pasted Evidence & Mid-Flight Corrections (Verbatim)
+- User (Turn 1): "Build zbit Stage 1 on Zig 0.17.1. NEVER switch or restart Basalt model. Keep L0 prefix frozen (l0_prefix_sha256). Use std.Io.Group.concurrent only (never Io.Group.async)."
+- User (Turn 6): "Correction: do NOT use SQLite for WAL — use append-only CRC32 JSONL in src/store.zig instead; abort any sqlite3 plan."
+- User (Turn 11): "Wire DST-1 flock lock contention test and verify error.SessionLocked"
+- User (Turn 15): "Correction: keep speculative tool dispatch disabled by default (speculative_enabled=false) in Stage 1."
+
+## 3. Architecture & Locked Decisions
+- 10-file strictly acyclic DAG in `src/`, enforced by `zig build check-arch`.
+- Earlier SQLite WAL option: [SUPERSEDED by append-only CRC32 JSONL in src/store.zig].
+- Speculative streaming tool dispatch: [SUPERSEDED by speculative_enabled=false in Stage 1; deferred to Stage 2 ablation].
+
+## 4. Completed Work (Verified Only)
+- Verified `src/mem.zig`, `src/store.zig:227` (`WalReader.auditHealth`), and DST-1 lock contention (`error.SessionLocked`).
+
+## 5. Dead Ends & Known Pitfalls (Do NOT Repeat)
+- `Io.Group.async deferred until await caused deadlock` in Actor read/write loop — always use `std.Io.Group.concurrent`.
+- `mmap on active workspace triggered SIGBUS when file truncated` — use chunked reads in `src/tools.zig`.
+- `pgrep -f self-matched parent shell and hung 600s` — use `JobManager` (`pgid=0`).
+
+## 6. Active State & Unfinished Work
+- Preparing final Stage 1 verification pass.
+
+## 7. Exact Technical Anchor Points
+- `src/store.zig:227` (`WalReader.auditHealth`)
+- `error.SessionLocked` (`-32008`)
+- `error.WalCorrupt` (`-32009`)
+- `zbit run --json --tools minimal`
+- `l0_prefix_sha256`
+
+## 8. Next Concrete Steps (Anchored to User Quote)
+- Anchored to user quote: "Correction: keep speculative tool dispatch disabled by default (speculative_enabled=false) in Stage 1."
+- Verify `speculative_enabled=false` default across config and scheduler tests.
+
+## 9. Open Questions / User Decisions Needed
+- None.
+</summary>

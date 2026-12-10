@@ -1,0 +1,4 @@
+fc8c0812|{"schema_ver":1,"seq":1,"branch_generation":0,"kind":"turn_accepted","turn_id":1,"step_idx":0,"attempt_id":0,"call_id":"","payload":{"prompt":"inspect store.zig"}}
+77d2f516|{"schema_ver":1,"seq":2,"branch_generation":0,"kind":"step_assistant","turn_id":1,"step_idx":0,"attempt_id":1,"call_id":"","payload":{"finish":"tool_calls"}}
+a1c6ae75|{"schema_ver":1,"seq":3,"branch_generation":0,"kind":"tool_dispatched","turn_id":1,"step_idx":0,"attempt_id":1,"call_id":"call_golden_1","payload":{"tool":"edit","path":"src/store.zig"}}
+deadbeef|{"schema_ver":1,"seq":4,"kind":"tool_commi

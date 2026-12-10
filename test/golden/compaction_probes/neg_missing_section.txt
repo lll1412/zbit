@@ -1,0 +1,25 @@
+<summary>
+## 1. User Goal & Non-Negotiable Constraints
+- Build zbit Stage 1.
+
+## 2. User Messages, Pasted Evidence & Mid-Flight Corrections (Verbatim)
+- Turn 1 prompt.
+
+## 3. Architecture & Locked Decisions
+- 10-file DAG.
+
+## 4. Completed Work (Verified Only)
+- mem.zig verified.
+
+## 6. Active State & Unfinished Work
+- Missing section 5 intentionally (negative control).
+
+## 7. Exact Technical Anchor Points
+- src/store.zig:227
+
+## 8. Next Concrete Steps (Anchored to User Quote)
+- None — awaiting user input.
+
+## 9. Open Questions / User Decisions Needed
+- None.
+</summary>
