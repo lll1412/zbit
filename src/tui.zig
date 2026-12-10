@@ -218,8 +218,225 @@ pub const LineKind = enum {
     thinking,
     blockquote,
     hr,
+    table_row,
     user_message,
 };
+
+pub const InlineSpanKind = enum {
+    plain,
+    bold,
+    italic,
+    code,
+    strike,
+    link_label,
+    link_url,
+};
+
+pub const InlineSpan = struct {
+    kind: InlineSpanKind,
+    text: []const u8,
+};
+
+/// 单遍内联 Markdown 解析器（`**bold**`/`__bold__`, `*italic*`, `` `code` ``, `~~strike~~`, `[label](url)`）。
+/// 切片直接借用 `text`；调用方仅需释放返回切片本身。未闭合分隔符安全回退为 `.plain`。
+pub fn parseInlineMarkdown(alloc: std.mem.Allocator, text: []const u8) ![]InlineSpan {
+    var spans: std.ArrayList(InlineSpan) = .empty;
+    errdefer spans.deinit(alloc);
+
+    var i: usize = 0;
+    var plain_start: usize = 0;
+
+    while (i < text.len) {
+        // 1. Inline code: `...`
+        if (text[i] == '`') {
+            if (std.mem.indexOfScalarPos(u8, text, i + 1, '`')) |close_idx| {
+                if (close_idx > i + 1) {
+                    if (i > plain_start) try spans.append(alloc, .{ .kind = .plain, .text = text[plain_start..i] });
+                    try spans.append(alloc, .{ .kind = .code, .text = text[i + 1 .. close_idx] });
+                    i = close_idx + 1;
+                    plain_start = i;
+                    continue;
+                }
+            }
+        }
+
+        // 2. Link: [label](url)
+        if (text[i] == '[') {
+            if (std.mem.indexOfScalarPos(u8, text, i + 1, ']')) |close_br| {
+                if (close_br + 1 < text.len and text[close_br + 1] == '(') {
+                    if (std.mem.indexOfScalarPos(u8, text, close_br + 2, ')')) |close_par| {
+                        if (close_br > i + 1) {
+                            if (i > plain_start) try spans.append(alloc, .{ .kind = .plain, .text = text[plain_start..i] });
+                            try spans.append(alloc, .{ .kind = .link_label, .text = text[i + 1 .. close_br] });
+                            if (close_par > close_br + 2) {
+                                try spans.append(alloc, .{ .kind = .link_url, .text = text[close_br + 2 .. close_par] });
+                            }
+                            i = close_par + 1;
+                            plain_start = i;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Bold: **...** or __...__
+        if (i + 3 < text.len and ((text[i] == '*' and text[i + 1] == '*') or (text[i] == '_' and text[i + 1] == '_'))) {
+            const delim = text[i .. i + 2];
+            if (std.mem.indexOfPos(u8, text, i + 2, delim)) |close_idx| {
+                if (close_idx > i + 2) {
+                    if (i > plain_start) try spans.append(alloc, .{ .kind = .plain, .text = text[plain_start..i] });
+                    try spans.append(alloc, .{ .kind = .bold, .text = text[i + 2 .. close_idx] });
+                    i = close_idx + 2;
+                    plain_start = i;
+                    continue;
+                }
+            }
+        }
+
+        // 4. Strikethrough: ~~...~~
+        if (i + 3 < text.len and text[i] == '~' and text[i + 1] == '~') {
+            if (std.mem.indexOfPos(u8, text, i + 2, "~~")) |close_idx| {
+                if (close_idx > i + 2) {
+                    if (i > plain_start) try spans.append(alloc, .{ .kind = .plain, .text = text[plain_start..i] });
+                    try spans.append(alloc, .{ .kind = .strike, .text = text[i + 2 .. close_idx] });
+                    i = close_idx + 2;
+                    plain_start = i;
+                    continue;
+                }
+            }
+        }
+
+        // 5. Italic: *...*
+        if (text[i] == '*' and i + 2 < text.len and text[i + 1] != '*' and text[i + 1] != ' ') {
+            if (std.mem.indexOfScalarPos(u8, text, i + 1, '*')) |close_idx| {
+                if (close_idx > i + 1 and text[close_idx - 1] != ' ') {
+                    if (i > plain_start) try spans.append(alloc, .{ .kind = .plain, .text = text[plain_start..i] });
+                    try spans.append(alloc, .{ .kind = .italic, .text = text[i + 1 .. close_idx] });
+                    i = close_idx + 1;
+                    plain_start = i;
+                    continue;
+                }
+            }
+        }
+
+        const seq_len = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
+        i = @min(text.len, i + seq_len);
+    }
+
+    if (plain_start < text.len) {
+        try spans.append(alloc, .{ .kind = .plain, .text = text[plain_start..] });
+    }
+    return spans.toOwnedSlice(alloc);
+}
+
+pub fn codepointDisplayWidth(cp: u21) usize {
+    if (cp < 0x20 or cp == 0x7F) return 0;
+    if ((cp >= 0x0300 and cp <= 0x036F) or (cp >= 0x200B and cp <= 0x200F) or (cp >= 0xFE00 and cp <= 0xFE0F)) return 0;
+    if ((cp >= 0x1100 and cp <= 0x115F) or
+        (cp >= 0x2E80 and cp <= 0x9FFF) or
+        (cp >= 0xAC00 and cp <= 0xD7AF) or
+        (cp >= 0xF900 and cp <= 0xFAFF) or
+        (cp >= 0xFE10 and cp <= 0xFE6F) or
+        (cp >= 0xFF01 and cp <= 0xFF60) or
+        (cp >= 0xFFE0 and cp <= 0xFFE6) or
+        cp >= 0x1F300)
+    {
+        return 2;
+    }
+    return 1;
+}
+
+pub fn utf8DisplayWidth(s: []const u8) usize {
+    var cols: usize = 0;
+    var i: usize = 0;
+    while (i < s.len) {
+        const seq_len = std.unicode.utf8ByteSequenceLength(s[i]) catch {
+            cols += 1;
+            i += 1;
+            continue;
+        };
+        if (i + seq_len > s.len) {
+            cols += 1;
+            break;
+        }
+        const cp = std.unicode.utf8Decode(s[i .. i + seq_len]) catch {
+            cols += 1;
+            i += 1;
+            continue;
+        };
+        cols += codepointDisplayWidth(cp);
+        i += seq_len;
+    }
+    return cols;
+}
+
+/// 按终端展示列宽（CJK 宽字符 = 2 列）软换行；返回切片借用 `text`，仅释放外层数组。
+pub fn wrapTextToWidth(alloc: std.mem.Allocator, text: []const u8, max_cols: usize) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    errdefer out.deinit(alloc);
+
+    if (text.len == 0 or max_cols == 0) {
+        try out.append(alloc, text);
+        return out.toOwnedSlice(alloc);
+    }
+
+    var line_start: usize = 0;
+    var line_cols: usize = 0;
+    var last_space_end: ?usize = null;
+    var last_space_start: ?usize = null;
+
+    var i: usize = 0;
+    while (i < text.len) {
+        const seq_len = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
+        const next_i = @min(text.len, i + seq_len);
+        const cp: u21 = if (next_i - i == seq_len)
+            (std.unicode.utf8Decode(text[i..next_i]) catch text[i])
+        else
+            text[i];
+        const w = codepointDisplayWidth(cp);
+
+        if (line_cols + w > max_cols and i > line_start) {
+            if (last_space_start) |sp_start| {
+                if (sp_start > line_start) {
+                    try out.append(alloc, text[line_start..sp_start]);
+                    line_start = last_space_end.?;
+                    last_space_start = null;
+                    last_space_end = null;
+                    line_cols = utf8DisplayWidth(text[line_start..i]);
+                    if (line_cols + w > max_cols and i > line_start) {
+                        try out.append(alloc, text[line_start..i]);
+                        line_start = i;
+                        line_cols = w;
+                    } else {
+                        line_cols += w;
+                    }
+                    i = next_i;
+                    continue;
+                }
+            }
+            try out.append(alloc, text[line_start..i]);
+            line_start = i;
+            line_cols = w;
+            last_space_start = null;
+            last_space_end = null;
+            i = next_i;
+            continue;
+        }
+
+        if (text[i] == ' ') {
+            last_space_start = i;
+            last_space_end = next_i;
+        }
+        line_cols += w;
+        i = next_i;
+    }
+
+    if (line_start <= text.len) {
+        try out.append(alloc, text[line_start..]);
+    }
+    return out.toOwnedSlice(alloc);
+}
 
 pub const RenderedLine = struct {
     kind: LineKind,
@@ -402,7 +619,7 @@ pub const MarkdownStreamState = struct {
             .heading1 => std.mem.trimStart(u8, trimmed[1..], " "),
             .heading2 => std.mem.trimStart(u8, trimmed[2..], " "),
             .heading3 => std.mem.trimStart(u8, trimmed[3..], " "),
-            .blockquote => std.mem.trimStart(u8, trimmed[1..], " "),
+            .blockquote => if (trimmed.len > 1) std.mem.trimStart(u8, trimmed[1..], " ") else "",
             else => raw,
         };
         try self.lines.append(alloc, .{
@@ -697,6 +914,125 @@ pub fn deleteComposerAtCursor(buf: *std.ArrayList(u8), cursor: *usize, dir: Dele
     }
 }
 
+pub const AtCandidateKind = enum {
+    skill,
+    file,
+};
+
+pub const AtCandidate = struct {
+    kind: AtCandidateKind,
+    name: []const u8,
+    description: []const u8 = "",
+};
+
+pub const ActiveAtQuery = struct {
+    token_start: usize,
+    query: []const u8,
+};
+
+/// 检测光标是否正处于 `@<query>` 引用令牌内部（要求 `@` 前为起首或空白/分隔符且中间无空白）。
+pub fn findActiveAtQuery(text: []const u8, cursor: usize) ?ActiveAtQuery {
+    const pos = @min(cursor, text.len);
+    if (pos == 0) return null;
+
+    var i = pos;
+    while (i > 0) {
+        const ch = text[i - 1];
+        if (isWhitespace(ch)) return null;
+        if (ch == '@') {
+            const at_idx = i - 1;
+            const at_boundary = (at_idx == 0) or
+                isWhitespace(text[at_idx - 1]) or
+                text[at_idx - 1] == '(' or
+                text[at_idx - 1] == '[' or
+                text[at_idx - 1] == '"' or
+                text[at_idx - 1] == '\'';
+            if (!at_boundary) return null;
+            return .{
+                .token_start = at_idx,
+                .query = text[at_idx + 1 .. pos],
+            };
+        }
+        i -= 1;
+    }
+    return null;
+}
+
+fn containsCaseInsensitive(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (needle.len > haystack.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+    }
+    return false;
+}
+
+fn startsWithCaseInsensitive(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len > haystack.len) return false;
+    return std.ascii.eqlIgnoreCase(haystack[0..needle.len], needle);
+}
+
+fn matchesFuzzySubsequence(haystack: []const u8, needle: []const u8) bool {
+    var ni: usize = 0;
+    for (haystack) |hc| {
+        if (ni >= needle.len) break;
+        if (std.ascii.toLower(hc) == std.ascii.toLower(needle[ni])) ni += 1;
+    }
+    return ni == needle.len;
+}
+
+/// 过滤并排序 `@` 补全候选（前缀匹配 > 子串匹配 > 有序模糊匹配）。
+pub fn filterAtCandidates(candidates: []const AtCandidate, query: []const u8, out: []usize) usize {
+    var count: usize = 0;
+    if (query.len == 0) {
+        for (candidates, 0..) |_, idx| {
+            if (count >= out.len) break;
+            out[count] = idx;
+            count += 1;
+        }
+        return count;
+    }
+
+    for (candidates, 0..) |cand, idx| {
+        if (count >= out.len) return count;
+        if (startsWithCaseInsensitive(cand.name, query)) {
+            out[count] = idx;
+            count += 1;
+        }
+    }
+    for (candidates, 0..) |cand, idx| {
+        if (count >= out.len) return count;
+        if (!startsWithCaseInsensitive(cand.name, query) and containsCaseInsensitive(cand.name, query)) {
+            out[count] = idx;
+            count += 1;
+        }
+    }
+    for (candidates, 0..) |cand, idx| {
+        if (count >= out.len) return count;
+        if (!containsCaseInsensitive(cand.name, query) and matchesFuzzySubsequence(cand.name, query)) {
+            out[count] = idx;
+            count += 1;
+        }
+    }
+    return count;
+}
+
+/// 将选中的 `@<name>` 补全写入编辑器（追加尾随空格以配合原子删除）。
+pub fn applyAtCandidate(
+    alloc: std.mem.Allocator,
+    buf: *std.ArrayList(u8),
+    cursor: *usize,
+    query: ActiveAtQuery,
+    name: []const u8,
+) !void {
+    const cur = @min(cursor.*, buf.items.len);
+    const rep = try alloc.print("@{s} ", .{name});
+    defer alloc.free(rep);
+    try buf.replaceRange(alloc, query.token_start, cur - query.token_start, rep);
+    cursor.* = query.token_start + rep.len;
+}
+
 pub const QueueItemMode = enum {
     follow_up,
     steer,
@@ -826,17 +1162,33 @@ pub const ConfigEditOutcome = enum {
     policy_locked,
 };
 
+pub const ConfigGroup = enum {
+    provider,
+    model,
+    appearance,
+    safety,
+
+    pub fn label(self: ConfigGroup) []const u8 {
+        return switch (self) {
+            .provider => "Provider",
+            .model => "Model",
+            .appearance => "Appearance",
+            .safety => "Safety",
+        };
+    }
+};
+
 pub const ConfigFieldId = enum(usize) {
-    model = 0,
-    effort = 1,
-    permission_mode = 2,
-    theme = 3,
-    running_queue_mode = 4,
-    wal_fsync_mode = 5,
-    provider_base_url = 6,
-    provider_api_key = 7,
-    provider_auth = 8,
-    model_caps = 9,
+    provider_base_url = 0,
+    provider_api_key = 1,
+    provider_auth = 2,
+    model = 3,
+    effort = 4,
+    model_caps = 5,
+    theme = 6,
+    running_queue_mode = 7,
+    permission_mode = 8,
+    wal_fsync_mode = 9,
 
     pub const count = @typeInfo(ConfigFieldId).@"enum".field_names.len;
 
@@ -847,6 +1199,30 @@ pub const ConfigFieldId = enum(usize) {
     pub fn fromIdx(i: usize) ?ConfigFieldId {
         if (i >= count) return null;
         return @fromBackingInt(@intCast(i));
+    }
+
+    pub fn group(self: ConfigFieldId) ConfigGroup {
+        return switch (self) {
+            .provider_base_url, .provider_api_key, .provider_auth => .provider,
+            .model, .effort, .model_caps => .model,
+            .theme, .running_queue_mode => .appearance,
+            .permission_mode, .wal_fsync_mode => .safety,
+        };
+    }
+
+    pub fn displayLabel(self: ConfigFieldId) []const u8 {
+        return switch (self) {
+            .provider_base_url => "base_url",
+            .provider_api_key => "api_key",
+            .provider_auth => "auth",
+            .model => "active model",
+            .effort => "reasoning effort",
+            .model_caps => "capabilities",
+            .theme => "theme",
+            .running_queue_mode => "queue mode",
+            .permission_mode => "permissions",
+            .wal_fsync_mode => "wal fsync",
+        };
     }
 };
 
@@ -867,7 +1243,7 @@ pub const ConfigField = struct {
 /// 固定高度零抖动命令数据专显面板（Tab 切 config/context/jobs/status/help，←/→ 编辑 /config）。
 pub const DataPanelState = struct {
     const tab_count = @typeInfo(DataPanelTab).@"enum".field_names.len;
-    const panel_fixed_height: u16 = 14;
+    const panel_fixed_height: u16 = 16;
     const panel_chrome_rows: u16 = 5;
 
     open: bool = false,
@@ -1081,6 +1457,8 @@ pub fn runWithPrompt(
     state.req_provider_get = client.request("provider/get", "{}") catch null;
     state.req_models_list = client.request("models/list", "{}") catch null;
     state.req_models_refresh = client.request("models/refresh", "{}") catch null;
+    state.req_ext_list = client.request("ext/list", "{}") catch null;
+    state.req_workspace_files = client.request("workspace/files", "{\"limit\":256}") catch null;
     if (initial_prompt) |p| {
         if (p.len > 0) {
             try sendPromptRpc(l0, client, p, &state);
@@ -1106,27 +1484,13 @@ pub fn runWithPrompt(
     try renderFrame(l0, &vx, tty.writer(), &state);
 
     while (!state.should_quit) {
-        const ev = loop.nextEvent() catch break;
-        switch (ev) {
-            .winsize => |ws| {
-                try vx.resize(l0, tty.writer(), ws);
-            },
-            .paste_start => state.in_paste = true,
-            .paste_end => state.in_paste = false,
-            .paste => |txt| {
-                defer l0.free(txt);
-                try insertSanitizedText(l0, &state, txt);
-            },
-            .rpc_msg => |msg| {
-                defer client.freeMessage(msg);
-                try handleRpcEvent(l0, &state, client, msg.raw_json);
-            },
-            .rpc_eof => {
-                state.setNotice("disconnected");
-            },
-            .key_press => |key| {
-                try handleKeyPress(l0, &vx, tty.writer(), client, &state, key);
-            },
+        const first_ev = loop.nextEvent() catch break;
+        try dispatchAppEvent(l0, &vx, tty.writer(), client, &state, first_ev);
+
+        var drained: usize = 0;
+        while (!state.should_quit and drained < Layout.batch_drain_max_events) : (drained += 1) {
+            const next_ev = (loop.tryEvent() catch null) orelse break;
+            try dispatchAppEvent(l0, &vx, tty.writer(), client, &state, next_ev);
         }
         try renderFrame(l0, &vx, tty.writer(), &state);
     }
@@ -1150,10 +1514,12 @@ const Layout = struct {
     const top_bar_rows: u16 = 1;
     const bottom_bar_rows: u16 = 1;
     const composer_rows: u16 = 1;
+    const composer_max_rows: u16 = 5;
     const chrome_rows: u16 = top_bar_rows + composer_rows + bottom_bar_rows;
     const composer_margin_x: u16 = 2;
     const min_margin_width: u16 = 10;
     const composer_prompt: []const u8 = " > ";
+    const composer_cont_prompt: []const u8 = " · ";
     const composer_prompt_cols: usize = 3;
     const timeline_col_offset: u16 = 2;
     const panel_min_screen_height: u16 = 6;
@@ -1161,6 +1527,12 @@ const Layout = struct {
     const panel_border_rows: u16 = 2;
     const slash_popup_max_rows: usize = 6;
     const slash_popup_min_screen_height: u16 = 6;
+    const at_popup_max_rows: usize = 6;
+    const at_popup_candidates_cap: usize = 512;
+    const prompt_history_max: usize = 64;
+    const batch_drain_max_events: usize = 64;
+    const max_code_tokens_per_line: usize = 128;
+    const max_inline_spans_per_line: usize = 64;
     const queue_visible_rows: usize = 4;
     const fallback_page_rows: usize = 10;
     const page_scroll_step: isize = 5;
@@ -1199,6 +1571,24 @@ const DiscoveredModelInfo = struct {
     discovered: bool,
 };
 
+const PendingApproval = struct {
+    approval_id: u64,
+    tool_name_buf: [64]u8 = @splat(0),
+    tool_name_len: usize = 0,
+
+    fn fromTool(id: u64, name: []const u8) PendingApproval {
+        var pa: PendingApproval = .{ .approval_id = id };
+        const n = @min(name.len, pa.tool_name_buf.len);
+        @memcpy(pa.tool_name_buf[0..n], name[0..n]);
+        pa.tool_name_len = n;
+        return pa;
+    }
+
+    fn toolName(self: *const PendingApproval) []const u8 {
+        return self.tool_name_buf[0..self.tool_name_len];
+    }
+};
+
 const TuiAppState = struct {
     no_color: bool,
     theme_mode: ThemeMode,
@@ -1211,6 +1601,13 @@ const TuiAppState = struct {
     last_body_rows: usize = Layout.fallback_page_rows,
     slash_popup_vp: ListViewport = .{},
     slash_popup_dismissed: bool = false,
+    at_candidates: std.ArrayList(AtCandidate) = .empty,
+    at_popup_vp: ListViewport = .{},
+    at_popup_dismissed: bool = false,
+    pending_approval: ?PendingApproval = null,
+    history: std.ArrayList([]u8) = .empty,
+    history_idx: ?usize = null,
+    history_draft: std.ArrayList(u8) = .empty,
     auto_scroll: bool = true,
     is_running: bool = false,
     show_thinking: bool = true,
@@ -1260,6 +1657,9 @@ const TuiAppState = struct {
     req_models_list: ?u64 = null,
     req_models_refresh: ?u64 = null,
     req_model_select: ?u64 = null,
+    req_ext_list: ?u64 = null,
+    req_workspace_files: ?u64 = null,
+    req_approval_resolve: ?u64 = null,
 
     fn init(no_color: bool) TuiAppState {
         const panel = DataPanelState.init();
@@ -1277,11 +1677,66 @@ const TuiAppState = struct {
     fn deinit(self: *TuiAppState, alloc: std.mem.Allocator) void {
         self.clearModels(alloc);
         self.models.deinit(alloc);
+        self.clearAtCandidates(alloc);
+        self.at_candidates.deinit(alloc);
+        for (self.history.items) |h| alloc.free(h);
+        self.history.deinit(alloc);
+        self.history_draft.deinit(alloc);
         if (self.inline_edit_buf.items.len > 0) @memset(self.inline_edit_buf.items, 0);
         self.inline_edit_buf.deinit(alloc);
         self.queue.deinit(alloc);
         self.md.deinit(alloc);
         self.composer.deinit(alloc);
+    }
+
+    fn clearAtCandidates(self: *TuiAppState, alloc: std.mem.Allocator) void {
+        for (self.at_candidates.items) |c| {
+            alloc.free(c.name);
+            if (c.description.len > 0) alloc.free(c.description);
+        }
+        self.at_candidates.clearRetainingCapacity();
+    }
+
+    fn replaceAtCandidatesByKind(
+        self: *TuiAppState,
+        alloc: std.mem.Allocator,
+        kind: AtCandidateKind,
+        items: []const AtCandidate,
+    ) !void {
+        // Partition-keep the other kind, rebuild keeping skills before files
+        var kept: std.ArrayList(AtCandidate) = .empty;
+        errdefer kept.deinit(alloc);
+        for (self.at_candidates.items) |c| {
+            if (c.kind == kind) {
+                alloc.free(c.name);
+                if (c.description.len > 0) alloc.free(c.description);
+            } else {
+                try kept.append(alloc, c);
+            }
+        }
+        self.at_candidates.clearRetainingCapacity();
+        if (kind == .skill) {
+            for (items) |it| try self.at_candidates.append(alloc, it);
+            for (kept.items) |it| try self.at_candidates.append(alloc, it);
+        } else {
+            for (kept.items) |it| try self.at_candidates.append(alloc, it);
+            for (items) |it| try self.at_candidates.append(alloc, it);
+        }
+        kept.deinit(alloc);
+    }
+
+    fn pushHistory(self: *TuiAppState, alloc: std.mem.Allocator, text: []const u8) !void {
+        if (text.len == 0) return;
+        if (self.history.items.len > 0 and std.mem.eql(u8, self.history.items[self.history.items.len - 1], text)) {
+            self.history_idx = null;
+            return;
+        }
+        if (self.history.items.len >= Layout.prompt_history_max) {
+            const oldest = self.history.orderedRemove(0);
+            alloc.free(oldest);
+        }
+        try self.history.append(alloc, try alloc.dupe(u8, text));
+        self.history_idx = null;
     }
 
     fn clearModels(self: *TuiAppState, alloc: std.mem.Allocator) void {
@@ -1372,16 +1827,16 @@ const TuiAppState = struct {
 
 fn defaultConfigFields() [ConfigFieldId.count]ConfigField {
     return .{
-        .{ .key = "model", .locked = false, .source = "discovered", .options = &.{ DefaultStrings.model, "qwen-fn", "qwen-27b", "inkling" }, .selected_opt = 0 },
-        .{ .key = "model.effort", .locked = false, .source = "default", .options = &.{ "off", "low", "medium", "high", "xhigh" }, .selected_opt = 4 },
-        .{ .key = "permission_mode", .locked = false, .source = "default", .options = &.{ "ask", "accept-edits", "plan", "auto" }, .selected_opt = 0 },
-        .{ .key = "tui.theme", .locked = false, .source = "default", .options = &.{ "dark", "light" }, .selected_opt = 0 },
-        .{ .key = "input.running_queue_mode", .locked = false, .source = "default", .options = &.{ "follow_up", "steer" }, .selected_opt = 0 },
-        .{ .key = "wal.fsync_mode", .locked = true, .source = "policy", .options = &.{"full_barrier"}, .selected_opt = 0 },
         .{ .key = "provider.base_url", .locked = false, .editable_text = true, .source = "provider", .options = &.{DefaultStrings.base_url}, .selected_opt = 0 },
         .{ .key = "provider.api_key", .locked = false, .editable_text = true, .masked = true, .source = "provider", .options = &.{DefaultStrings.unset_key}, .selected_opt = 0 },
         .{ .key = "provider.auth", .locked = true, .source = "planned", .options = &.{"api_key (oauth planned)"}, .selected_opt = 0 },
+        .{ .key = "model", .locked = false, .source = "discovered", .options = &.{ DefaultStrings.model, "qwen-fn", "qwen-27b", "inkling" }, .selected_opt = 0 },
+        .{ .key = "model.effort", .locked = false, .source = "default", .options = &.{ "off", "low", "medium", "high", "xhigh" }, .selected_opt = 4 },
         .{ .key = "model.caps", .locked = true, .source = "discovered", .options = &.{"ctx 262k · out 32k"}, .selected_opt = 0 },
+        .{ .key = "tui.theme", .locked = false, .source = "default", .options = &.{ "dark", "light" }, .selected_opt = 0 },
+        .{ .key = "input.running_queue_mode", .locked = false, .source = "default", .options = &.{ "follow_up", "steer" }, .selected_opt = 0 },
+        .{ .key = "permission_mode", .locked = false, .source = "default", .options = &.{ "ask", "accept-edits", "plan", "auto" }, .selected_opt = 0 },
+        .{ .key = "wal.fsync_mode", .locked = true, .source = "policy", .options = &.{"full_barrier"}, .selected_opt = 0 },
     };
 }
 
@@ -1395,8 +1850,9 @@ fn classifyMarkdownLine(raw: []const u8) LineKind {
     if (std.mem.startsWith(u8, trimmed, "### ")) return .heading3;
     if (std.mem.startsWith(u8, trimmed, "## ")) return .heading2;
     if (std.mem.startsWith(u8, trimmed, "# ")) return .heading1;
-    if (std.mem.startsWith(u8, trimmed, "> ")) return .blockquote;
-    if (std.mem.eql(u8, trimmed, "---") or std.mem.eql(u8, trimmed, "***")) return .hr;
+    if (std.mem.eql(u8, trimmed, ">") or std.mem.startsWith(u8, trimmed, "> ")) return .blockquote;
+    if (std.mem.eql(u8, trimmed, "---") or std.mem.eql(u8, trimmed, "***") or std.mem.eql(u8, trimmed, "___")) return .hr;
+    if (trimmed.len >= 3 and trimmed[0] == '|' and std.mem.indexOfScalarPos(u8, trimmed, 1, '|') != null) return .table_row;
     if (std.mem.startsWith(u8, trimmed, "- ") or std.mem.startsWith(u8, trimmed, "* ")) return .bullet_list;
     // Ordered list: digits followed by ". "
     var d: usize = 0;
@@ -1423,6 +1879,67 @@ fn isSlashPopupOpen(state: *const TuiAppState) bool {
     if (state.panel.open or state.queue.focused or state.slash_popup_dismissed) return false;
     if (state.composer.items.len == 0 or state.composer.items[0] != '/') return false;
     return std.mem.indexOfScalar(u8, state.composer.items, ' ') == null;
+}
+
+fn isAtPopupOpen(state: *const TuiAppState) bool {
+    if (state.panel.open or state.queue.focused or state.at_popup_dismissed) return false;
+    if (isSlashPopupOpen(state)) return false;
+    const q = findActiveAtQuery(state.composer.items, state.cursor) orelse return false;
+    if (state.at_candidates.items.len == 0) return false;
+    var tmp: [1]usize = undefined;
+    return filterAtCandidates(state.at_candidates.items, q.query, &tmp) > 0;
+}
+
+fn dispatchAppEvent(
+    l0: std.mem.Allocator,
+    vx: *vaxis.Vaxis,
+    tty_w: *std.Io.Writer,
+    client: *serve.Client,
+    state: *TuiAppState,
+    ev: AppEvent,
+) !void {
+    switch (ev) {
+        .winsize => |ws| try vx.resize(l0, tty_w, ws),
+        .paste_start => state.in_paste = true,
+        .paste_end => state.in_paste = false,
+        .paste => |txt| {
+            defer l0.free(txt);
+            try insertSanitizedText(l0, state, txt);
+        },
+        .rpc_msg => |msg| {
+            defer client.freeMessage(msg);
+            try handleRpcEvent(l0, state, client, msg.raw_json);
+        },
+        .rpc_eof => state.setNotice("disconnected"),
+        .key_press => |key| try handleKeyPress(l0, vx, tty_w, client, state, key),
+    }
+}
+
+fn currentLineBounds(bytes: []const u8, cur: usize) struct { start: usize, end: usize } {
+    const pos = @min(cur, bytes.len);
+    var start = pos;
+    while (start > 0 and bytes[start - 1] != '\n') : (start -= 1) {}
+    var end = pos;
+    while (end < bytes.len and bytes[end] != '\n') : (end += 1) {}
+    return .{ .start = start, .end = end };
+}
+
+fn moveCursorVertical(bytes: []const u8, cur: usize, dir: isize) ?usize {
+    const bounds = currentLineBounds(bytes, cur);
+    const col_bytes = cur - bounds.start;
+    if (dir < 0) {
+        if (bounds.start == 0) return null;
+        const prev_end = bounds.start - 1;
+        var prev_start = prev_end;
+        while (prev_start > 0 and bytes[prev_start - 1] != '\n') : (prev_start -= 1) {}
+        return @min(prev_end, prev_start + col_bytes);
+    } else {
+        if (bounds.end >= bytes.len) return null;
+        const next_start = bounds.end + 1;
+        var next_end = next_start;
+        while (next_end < bytes.len and bytes[next_end] != '\n') : (next_end += 1) {}
+        return @min(next_end, next_start + col_bytes);
+    }
 }
 
 fn rpcReaderTask(client: *serve.Client, loop: *vaxis.Loop(AppEvent), stop_flag: *std.atomic.Value(bool)) void {
@@ -1499,9 +2016,13 @@ fn insertSanitizedText(l0: std.mem.Allocator, state: *TuiAppState, raw_txt: []co
 
     try state.composer.insertSlice(l0, state.cursor, clean_buf.items);
     state.cursor += clean_buf.items.len;
+    state.history_idx = null;
     state.slash_popup_dismissed = false;
     state.slash_popup_vp.selected = 0;
     state.slash_popup_vp.scroll_offset = 0;
+    state.at_popup_dismissed = false;
+    state.at_popup_vp.selected = 0;
+    state.at_popup_vp.scroll_offset = 0;
 }
 
 fn formatCompactTokens(buf: []u8, count: u64) []const u8 {
@@ -1643,6 +2164,116 @@ fn sendModelSelectRpc(l0: std.mem.Allocator, client: *serve.Client, state: *TuiA
     state.req_model_select = client.request("model/select", w.written()) catch null;
 }
 
+fn sendApprovalResolveRpc(
+    l0: std.mem.Allocator,
+    client: *serve.Client,
+    state: *TuiAppState,
+    approval_id: u64,
+    decision: []const u8,
+) !void {
+    const body = try l0.print("{{\"approval_id\":{d},\"decision\":\"{s}\"}}", .{ approval_id, decision });
+    defer l0.free(body);
+    state.req_approval_resolve = client.request("approval/resolve", body) catch null;
+    state.pending_approval = null;
+}
+
+fn stepConfigField(
+    l0: std.mem.Allocator,
+    client: *serve.Client,
+    state: *TuiAppState,
+    field_id: ?ConfigFieldId,
+    delta: i8,
+) !void {
+    if (field_id == .model and state.models.items.len > 0) {
+        const n = state.models.items.len;
+        state.selected_model_idx = if (delta > 0) (state.selected_model_idx + 1) % n else (state.selected_model_idx + n - 1) % n;
+        const m = state.models.items[state.selected_model_idx];
+        state.setActiveModelBuf(m.id);
+        state.active_context_window = m.context_window;
+        state.active_max_output_tokens = m.max_output_tokens;
+        state.active_supports_vision = m.supports_vision;
+        state.active_supports_reasoning = m.supports_reasoning;
+        if (!m.supports_reasoning) state.setEffortIdxByStr("off") else if (std.mem.eql(u8, state.panel.currentEffort(), "off")) state.setEffortIdxByStr("high");
+        state.refreshCapsSummary();
+        state.panel.setStatusSlot("Model switched");
+        try sendModelSelectRpc(l0, client, state, state.activeModel(), state.activeEffortStr());
+    } else if (field_id == .effort and !state.active_supports_reasoning) {
+        state.setEffortIdxByStr("off");
+        state.panel.setStatusSlot("Reasoning disabled by active model capabilities");
+    } else {
+        const outcome = state.panel.editSelectedConfig(delta);
+        if (outcome == .theme_changed) {
+            state.theme_mode = resolveTheme(state.panel.currentTheme(), state.no_color);
+            const tv = state.panel.field(.theme).value();
+            state.setNotice(tv);
+            try sendConfigSetRpc(l0, client, state, "tui.theme", tv);
+        } else if (outcome == .updated) {
+            if (field_id) |fid| switch (fid) {
+                .model => {
+                    state.setActiveModelBuf(state.panel.currentModel());
+                    try sendModelSelectRpc(l0, client, state, state.activeModel(), state.activeEffortStr());
+                },
+                .effort => try sendModelSelectRpc(l0, client, state, state.activeModel(), state.activeEffortStr()),
+                .permission_mode => try sendConfigSetRpc(l0, client, state, "permission_mode", state.panel.field(.permission_mode).value()),
+                .running_queue_mode => {
+                    const qm = state.panel.field(.running_queue_mode).value();
+                    state.queue.default_mode = if (std.mem.eql(u8, qm, "steer")) .steer else .follow_up;
+                    try sendConfigSetRpc(l0, client, state, "input.running_queue_mode", qm);
+                },
+                else => {},
+            };
+        }
+    }
+}
+
+fn applyExtListPayload(l0: std.mem.Allocator, state: *TuiAppState, obj: std.json.ObjectMap) !void {
+    if (obj.get("trusted")) |tv| if (tv == .bool) {
+        state.trusted = tv.bool;
+    };
+    const skills_val = obj.get("skills") orelse return;
+    if (skills_val != .array) return;
+
+    var list: std.ArrayList(AtCandidate) = .empty;
+    errdefer {
+        for (list.items) |it| {
+            l0.free(it.name);
+            if (it.description.len > 0) l0.free(it.description);
+        }
+        list.deinit(l0);
+    }
+
+    for (skills_val.array.items) |item| {
+        if (item != .object) continue;
+        const name = if (item.object.get("name")) |nv| if (nv == .string) nv.string else continue else continue;
+        const desc = if (item.object.get("description")) |dv| if (dv == .string) dv.string else "" else "";
+        const dup_name = try l0.dupe(u8, name);
+        errdefer l0.free(dup_name);
+        const dup_desc = if (desc.len > 0) try l0.dupe(u8, desc) else "";
+        try list.append(l0, .{ .kind = .skill, .name = dup_name, .description = dup_desc });
+    }
+    try state.replaceAtCandidatesByKind(l0, .skill, list.items);
+    list.deinit(l0);
+}
+
+fn applyWorkspaceFilesPayload(l0: std.mem.Allocator, state: *TuiAppState, obj: std.json.ObjectMap) !void {
+    const files_val = obj.get("files") orelse return;
+    if (files_val != .array) return;
+
+    var list: std.ArrayList(AtCandidate) = .empty;
+    errdefer {
+        for (list.items) |it| l0.free(it.name);
+        list.deinit(l0);
+    }
+
+    for (files_val.array.items) |item| {
+        if (item != .string or item.string.len == 0) continue;
+        if (list.items.len >= Layout.at_popup_candidates_cap) break;
+        try list.append(l0, .{ .kind = .file, .name = try l0.dupe(u8, item.string) });
+    }
+    try state.replaceAtCandidatesByKind(l0, .file, list.items);
+    list.deinit(l0);
+}
+
 fn sendProviderSetRpc(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState, base_url: []const u8, api_key: ?[]const u8) !void {
     var w: std.Io.Writer.Allocating = .init(l0);
     defer w.deinit();
@@ -1720,6 +2351,14 @@ fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve.Cli
                         mw.print("Discovered {d} model(s)", .{state.models.items.len}) catch {};
                         state.panel.setStatusSlot(msg_buf[0..mw.end]);
                         state.setNotice("models refreshed");
+                    } else if (state.req_ext_list != null and resp_id == state.req_ext_list.?) {
+                        state.req_ext_list = null;
+                        try applyExtListPayload(l0, state, robj);
+                    } else if (state.req_workspace_files != null and resp_id == state.req_workspace_files.?) {
+                        state.req_workspace_files = null;
+                        try applyWorkspaceFilesPayload(l0, state, robj);
+                    } else if (state.req_approval_resolve != null and resp_id == state.req_approval_resolve.?) {
+                        state.req_approval_resolve = null;
                     }
                 }
             }
@@ -1753,6 +2392,11 @@ fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve.Cli
                 const line = try l0.print("\n▸ {s}() running...\n", .{name});
                 defer l0.free(line);
                 try state.md.feedText(l0, line);
+            } else if (std.mem.eql(u8, ev_type, "approval_required")) {
+                const aid: u64 = if (p.get("approval_id")) |av| if (av == .integer and av.integer >= 0) @intCast(av.integer) else 0 else 0;
+                const tname = if (p.get("tool_name")) |nv| if (nv == .string) nv.string else "tool" else "tool";
+                state.pending_approval = PendingApproval.fromTool(aid, tname);
+                state.setNotice("approval required");
             } else if (std.mem.eql(u8, ev_type, "tool_end")) {
                 const name = if (p.get("name")) |nv| if (nv == .string) nv.string else "tool" else "tool";
                 const is_err = if (p.get("is_error")) |ev| if (ev == .bool) ev.bool else false else false;
@@ -1784,6 +2428,7 @@ fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve.Cli
             } else if (std.mem.eql(u8, ev_type, "done")) {
                 try state.md.flushPending(l0);
                 state.is_running = false;
+                state.pending_approval = null;
                 const ok = if (p.get("ok")) |ov| if (ov == .bool) ov.bool else true else true;
                 const err_msg = if (p.get("err_msg")) |ev| if (ev == .string) ev.string else "" else "";
                 if (!ok and err_msg.len > 0) {
@@ -1895,6 +2540,36 @@ fn handleKeyPress(
     // Command Data Panel focus capture
     if (state.panel.open) {
         if (state.panel.tab == .config and state.inline_edit_active) {
+            // `@` reference popup navigation & completion
+            if (isAtPopupOpen(state)) {
+                const at_q = findActiveAtQuery(state.composer.items, state.cursor).?;
+                var matches: [Layout.at_popup_candidates_cap]usize = undefined;
+                const mcount = filterAtCandidates(state.at_candidates.items, at_q.query, &matches);
+                state.at_popup_vp.total_items = mcount;
+                state.at_popup_vp.ensureVisible(Layout.at_popup_max_rows);
+
+                if (key.matches(vaxis.Key.up, .{})) {
+                    state.at_popup_vp.moveUp(Layout.at_popup_max_rows);
+                    return;
+                }
+                if (key.matches(vaxis.Key.down, .{})) {
+                    state.at_popup_vp.moveDown(Layout.at_popup_max_rows);
+                    return;
+                }
+                if (key.matches(vaxis.Key.escape, .{})) {
+                    state.at_popup_dismissed = true;
+                    return;
+                }
+                if ((key.matches(vaxis.Key.tab, .{}) or key.matches(vaxis.Key.enter, .{})) and mcount > 0) {
+                    const picked = state.at_candidates.items[matches[state.at_popup_vp.selected]];
+                    try applyAtCandidate(l0, &state.composer, &state.cursor, at_q, picked.name);
+                    state.at_popup_vp.selected = 0;
+                    state.at_popup_vp.scroll_offset = 0;
+                    state.at_popup_dismissed = false;
+                    return;
+                }
+            }
+
             if (key.matches(vaxis.Key.escape, .{})) {
                 if (state.inline_edit_buf.items.len > 0) @memset(state.inline_edit_buf.items, 0);
                 state.inline_edit_buf.clearRetainingCapacity();
@@ -1986,6 +2661,8 @@ fn handleKeyPress(
                         }
                         state.inline_edit_field = fid;
                         state.inline_edit_active = true;
+                    } else {
+                        try stepConfigField(l0, client, state, field_id, 1);
                     }
                 }
                 return;
@@ -1996,46 +2673,7 @@ fn handleKeyPress(
                 state.panel.config_vp.moveDown(state.panel.bodyRows());
             } else if (key.matches(vaxis.Key.left, .{}) or key.matches(vaxis.Key.right, .{})) {
                 const delta: i8 = if (key.matches(vaxis.Key.right, .{})) 1 else -1;
-                if (field_id == .model and state.models.items.len > 0) {
-                    const n = state.models.items.len;
-                    state.selected_model_idx = if (delta > 0) (state.selected_model_idx + 1) % n else (state.selected_model_idx + n - 1) % n;
-                    const m = state.models.items[state.selected_model_idx];
-                    state.setActiveModelBuf(m.id);
-                    state.active_context_window = m.context_window;
-                    state.active_max_output_tokens = m.max_output_tokens;
-                    state.active_supports_vision = m.supports_vision;
-                    state.active_supports_reasoning = m.supports_reasoning;
-                    if (!m.supports_reasoning) state.setEffortIdxByStr("off") else if (std.mem.eql(u8, state.panel.currentEffort(), "off")) state.setEffortIdxByStr("high");
-                    state.refreshCapsSummary();
-                    state.panel.setStatusSlot("Model switched");
-                    try sendModelSelectRpc(l0, client, state, state.activeModel(), state.activeEffortStr());
-                } else if (field_id == .effort and !state.active_supports_reasoning) {
-                    state.setEffortIdxByStr("off");
-                    state.panel.setStatusSlot("Reasoning disabled by active model capabilities");
-                } else {
-                    const outcome = state.panel.editSelectedConfig(delta);
-                    if (outcome == .theme_changed) {
-                        state.theme_mode = resolveTheme(state.panel.currentTheme(), state.no_color);
-                        const tv = state.panel.field(.theme).value();
-                        state.setNotice(tv);
-                        try sendConfigSetRpc(l0, client, state, "tui.theme", tv);
-                    } else if (outcome == .updated) {
-                        if (field_id) |fid| switch (fid) {
-                            .model => {
-                                state.setActiveModelBuf(state.panel.currentModel());
-                                try sendModelSelectRpc(l0, client, state, state.activeModel(), state.activeEffortStr());
-                            },
-                            .effort => try sendModelSelectRpc(l0, client, state, state.activeModel(), state.activeEffortStr()),
-                            .permission_mode => try sendConfigSetRpc(l0, client, state, "permission_mode", state.panel.field(.permission_mode).value()),
-                            .running_queue_mode => {
-                                const qm = state.panel.field(.running_queue_mode).value();
-                                state.queue.default_mode = if (std.mem.eql(u8, qm, "steer")) .steer else .follow_up;
-                                try sendConfigSetRpc(l0, client, state, "input.running_queue_mode", qm);
-                            },
-                            else => {},
-                        };
-                    }
-                }
+                try stepConfigField(l0, client, state, field_id, delta);
             }
         } else if (state.panel.tab.isReadOnly()) {
             if (key.matches(vaxis.Key.up, .{}) or key.matches('k', .{})) {
@@ -2049,6 +2687,36 @@ fn handleKeyPress(
 
     // Running queue focus (Ctrl+Q or Up on empty composer)
     if (state.queue.focused) {
+        // `@` reference popup navigation & completion
+        if (isAtPopupOpen(state)) {
+            const at_q = findActiveAtQuery(state.composer.items, state.cursor).?;
+            var matches: [Layout.at_popup_candidates_cap]usize = undefined;
+            const mcount = filterAtCandidates(state.at_candidates.items, at_q.query, &matches);
+            state.at_popup_vp.total_items = mcount;
+            state.at_popup_vp.ensureVisible(Layout.at_popup_max_rows);
+
+            if (key.matches(vaxis.Key.up, .{})) {
+                state.at_popup_vp.moveUp(Layout.at_popup_max_rows);
+                return;
+            }
+            if (key.matches(vaxis.Key.down, .{})) {
+                state.at_popup_vp.moveDown(Layout.at_popup_max_rows);
+                return;
+            }
+            if (key.matches(vaxis.Key.escape, .{})) {
+                state.at_popup_dismissed = true;
+                return;
+            }
+            if ((key.matches(vaxis.Key.tab, .{}) or key.matches(vaxis.Key.enter, .{})) and mcount > 0) {
+                const picked = state.at_candidates.items[matches[state.at_popup_vp.selected]];
+                try applyAtCandidate(l0, &state.composer, &state.cursor, at_q, picked.name);
+                state.at_popup_vp.selected = 0;
+                state.at_popup_vp.scroll_offset = 0;
+                state.at_popup_dismissed = false;
+                return;
+            }
+        }
+
         if (key.matches(vaxis.Key.escape, .{})) {
             state.queue.focused = false;
             return;
@@ -2081,6 +2749,27 @@ fn handleKeyPress(
             return;
         }
         return;
+    }
+
+    // Tool approval quick prompt [y] allow once / [a] allow session / [n|Esc] deny
+    if (state.pending_approval) |ap| {
+        if (!key.mods.ctrl and !key.mods.alt) {
+            if (key.matches('y', .{})) {
+                try sendApprovalResolveRpc(l0, client, state, ap.approval_id, "allow_once");
+                state.setNotice("allowed once");
+                return;
+            }
+            if (key.matches('a', .{})) {
+                try sendApprovalResolveRpc(l0, client, state, ap.approval_id, "allow_session");
+                state.setNotice("allowed for session");
+                return;
+            }
+            if (key.matches('n', .{}) or key.matches(vaxis.Key.escape, .{})) {
+                try sendApprovalResolveRpc(l0, client, state, ap.approval_id, "deny");
+                state.setNotice("tool denied");
+                return;
+            }
+        }
     }
 
     if ((key.matches('q', .{ .ctrl = true }) or (key.matches(vaxis.Key.up, .{}) and state.composer.items.len == 0)) and
@@ -2138,6 +2827,36 @@ fn handleKeyPress(
         }
     }
 
+    // `@` reference popup navigation & completion
+    if (isAtPopupOpen(state)) {
+        const at_q = findActiveAtQuery(state.composer.items, state.cursor).?;
+        var matches: [Layout.at_popup_candidates_cap]usize = undefined;
+        const mcount = filterAtCandidates(state.at_candidates.items, at_q.query, &matches);
+        state.at_popup_vp.total_items = mcount;
+        state.at_popup_vp.ensureVisible(Layout.at_popup_max_rows);
+
+        if (key.matches(vaxis.Key.up, .{})) {
+            state.at_popup_vp.moveUp(Layout.at_popup_max_rows);
+            return;
+        }
+        if (key.matches(vaxis.Key.down, .{})) {
+            state.at_popup_vp.moveDown(Layout.at_popup_max_rows);
+            return;
+        }
+        if (key.matches(vaxis.Key.escape, .{})) {
+            state.at_popup_dismissed = true;
+            return;
+        }
+        if ((key.matches(vaxis.Key.tab, .{}) or key.matches(vaxis.Key.enter, .{})) and mcount > 0) {
+            const picked = state.at_candidates.items[matches[state.at_popup_vp.selected]];
+            try applyAtCandidate(l0, &state.composer, &state.cursor, at_q, picked.name);
+            state.at_popup_vp.selected = 0;
+            state.at_popup_vp.scroll_offset = 0;
+            state.at_popup_dismissed = false;
+            return;
+        }
+    }
+
     if (key.matches(vaxis.Key.escape, .{})) {
         if (state.is_running) {
             _ = client.request("turn/interrupt", "{}") catch {};
@@ -2162,18 +2881,103 @@ fn handleKeyPress(
     state.esc_count = 0;
 
     if (key.matches(vaxis.Key.backspace, .{})) {
-        if (deleteComposerAtCursor(&state.composer, &state.cursor, .backspace, false)) {
+        const at_open = isAtPopupOpen(state);
+        if (deleteComposerAtCursor(&state.composer, &state.cursor, .backspace, at_open)) {
+            state.history_idx = null;
             state.slash_popup_dismissed = false;
             state.slash_popup_vp.selected = 0;
             state.slash_popup_vp.scroll_offset = 0;
+            state.at_popup_dismissed = false;
+            state.at_popup_vp.selected = 0;
+            state.at_popup_vp.scroll_offset = 0;
         }
         return;
     }
     if (key.matches(vaxis.Key.delete, .{})) {
-        if (deleteComposerAtCursor(&state.composer, &state.cursor, .delete, false)) {
+        const at_open = isAtPopupOpen(state);
+        if (deleteComposerAtCursor(&state.composer, &state.cursor, .delete, at_open)) {
+            state.history_idx = null;
             state.slash_popup_dismissed = false;
             state.slash_popup_vp.selected = 0;
             state.slash_popup_vp.scroll_offset = 0;
+            state.at_popup_dismissed = false;
+            state.at_popup_vp.selected = 0;
+            state.at_popup_vp.scroll_offset = 0;
+        }
+        return;
+    }
+    if (key.matches('a', .{ .ctrl = true }) or key.matches(vaxis.Key.home, .{})) {
+        state.cursor = currentLineBounds(state.composer.items, state.cursor).start;
+        return;
+    }
+    if (key.matches('e', .{ .ctrl = true }) or key.matches(vaxis.Key.end, .{})) {
+        state.cursor = currentLineBounds(state.composer.items, state.cursor).end;
+        return;
+    }
+    if (key.matches('u', .{ .ctrl = true })) {
+        const bounds = currentLineBounds(state.composer.items, state.cursor);
+        if (state.cursor > bounds.start) {
+            try state.composer.replaceRange(l0, bounds.start, state.cursor - bounds.start, "");
+            state.cursor = bounds.start;
+            state.history_idx = null;
+        }
+        return;
+    }
+    if (key.matches('k', .{ .ctrl = true })) {
+        const bounds = currentLineBounds(state.composer.items, state.cursor);
+        if (bounds.end > state.cursor) {
+            try state.composer.replaceRange(l0, state.cursor, bounds.end - state.cursor, "");
+            state.history_idx = null;
+        }
+        return;
+    }
+    if (key.matches('w', .{ .ctrl = true })) {
+        if (state.cursor > 0) {
+            const bounds = currentLineBounds(state.composer.items, state.cursor);
+            var start = state.cursor;
+            while (start > bounds.start and isWhitespace(state.composer.items[start - 1])) : (start -= 1) {}
+            while (start > bounds.start and !isWhitespace(state.composer.items[start - 1])) : (start = prevUtf8Boundary(state.composer.items, start)) {}
+            try state.composer.replaceRange(l0, start, state.cursor - start, "");
+            state.cursor = start;
+            state.history_idx = null;
+            state.at_popup_dismissed = false;
+        }
+        return;
+    }
+    if (key.matches(vaxis.Key.up, .{})) {
+        if (moveCursorVertical(state.composer.items, state.cursor, -1)) |new_cur| {
+            state.cursor = new_cur;
+            return;
+        }
+        if (state.history.items.len > 0) {
+            if (state.history_idx == null) {
+                state.history_draft.clearRetainingCapacity();
+                try state.history_draft.appendSlice(l0, state.composer.items);
+                state.history_idx = state.history.items.len - 1;
+            } else if (state.history_idx.? > 0) {
+                state.history_idx.? -= 1;
+            }
+            state.composer.clearRetainingCapacity();
+            try state.composer.appendSlice(l0, state.history.items[state.history_idx.?]);
+            state.cursor = state.composer.items.len;
+        }
+        return;
+    }
+    if (key.matches(vaxis.Key.down, .{})) {
+        if (moveCursorVertical(state.composer.items, state.cursor, 1)) |new_cur| {
+            state.cursor = new_cur;
+            return;
+        }
+        if (state.history_idx) |hidx| {
+            state.composer.clearRetainingCapacity();
+            if (hidx + 1 < state.history.items.len) {
+                state.history_idx = hidx + 1;
+                try state.composer.appendSlice(l0, state.history.items[hidx + 1]);
+            } else {
+                state.history_idx = null;
+                try state.composer.appendSlice(l0, state.history_draft.items);
+            }
+            state.cursor = state.composer.items.len;
         }
         return;
     }
@@ -2192,6 +2996,20 @@ fn handleKeyPress(
     }
     if (key.matches(vaxis.Key.page_down, .{})) {
         state.timeline_vp.scrollBy(Layout.page_scroll_step, state.last_body_rows);
+        if (state.timeline_vp.total_items <= state.last_body_rows or
+            state.timeline_vp.scroll_offset + state.last_body_rows >= state.timeline_vp.total_items)
+        {
+            state.auto_scroll = true;
+        }
+        return;
+    }
+
+    if (key.matches(vaxis.Key.enter, .{ .shift = true }) or key.matches(vaxis.Key.enter, .{ .alt = true })) {
+        try state.composer.insert(l0, state.cursor, '\n');
+        state.cursor += 1;
+        state.history_idx = null;
+        state.slash_popup_dismissed = false;
+        state.at_popup_dismissed = false;
         return;
     }
 
@@ -2203,6 +3021,7 @@ fn handleKeyPress(
         const text = std.mem.trim(u8, state.composer.items, " \t\r\n");
         if (text.len == 0) return;
 
+        try state.pushHistory(l0, text);
         if (resolveSlashCommand(text)) |slash| {
             try executeSlashCommand(l0, vx, tty_w, client, state, slash);
         } else if (state.is_running) {
@@ -2214,6 +3033,7 @@ fn handleKeyPress(
         state.composer.clearRetainingCapacity();
         state.cursor = 0;
         state.slash_popup_dismissed = false;
+        state.at_popup_dismissed = false;
         return;
     }
 
@@ -2386,90 +3206,360 @@ fn renderFrame(l0: std.mem.Allocator, vx: *vaxis.Vaxis, tty_w: *std.Io.Writer, s
         _ = bot_bar.printSegment(.{ .text = bot_right, .style = tokens.barStyle() }, .{ .col_offset = rcol });
     }
 
-    // 3. Composer with marginX = 2, paddingX = 1
-    const composer_chrome_from_bottom = Layout.bottom_bar_rows + Layout.composer_rows;
-    const comp_y: i17 = @intCast(win.height - composer_chrome_from_bottom);
+    // 3. Adaptive multi-line composer with marginX = 2 (1..5 rows)
     const margin_x: u16 = if (win.width > Layout.min_margin_width) Layout.composer_margin_x else 0;
     const comp_w: u16 = win.width - (margin_x * 2);
-    const comp_win = win.child(.{ .x_off = @intCast(margin_x), .y_off = comp_y, .width = comp_w, .height = Layout.composer_rows });
-    comp_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.cardStyle() });
-    _ = comp_win.printSegment(.{
-        .text = Layout.composer_prompt,
-        .style = .{ .fg = tokens.accent, .bg = tokens.bg_card, .bold = true },
-    }, .{});
-    const comp_text = if (state.composer.items.len > 0)
-        state.composer.items
-    else
-        "Enter send · / commands · Ctrl+P panel · @ refs · Alt+E effort";
-    _ = comp_win.printSegment(.{
-        .text = comp_text,
-        .style = if (state.composer.items.len > 0)
-            tokens.cardStyle()
-        else
-            .{ .fg = tokens.fg_muted, .bg = tokens.bg_card },
-    }, .{ .col_offset = Layout.composer_prompt_cols });
 
-    // Hardware beam cursor (DECSCUSR 5) positioned by display width (CJK = 2 cols) inside composer
+    var comp_lines: std.ArrayList([]const u8) = .empty;
+    {
+        var line_it = std.mem.splitScalar(u8, state.composer.items, '\n');
+        while (line_it.next()) |seg| {
+            try comp_lines.append(fa, seg);
+        }
+    }
+    if (comp_lines.items.len == 0) try comp_lines.append(fa, "");
+
+    const clamped_cur = @min(state.cursor, state.composer.items.len);
+    var cur_line_idx: usize = 0;
+    var cur_line_start: usize = 0;
+    for (state.composer.items[0..clamped_cur], 0..) |ch, idx| {
+        if (ch == '\n') {
+            cur_line_idx += 1;
+            cur_line_start = idx + 1;
+        }
+    }
+    const cur_prefix_slice = state.composer.items[cur_line_start..clamped_cur];
+
+    const max_avail_comp_h: u16 = @max(@as(u16, 1), win.height -| (Layout.top_bar_rows + Layout.bottom_bar_rows + 1));
+    const desired_comp_rows: u16 = @intCast(@min(@as(usize, Layout.composer_max_rows), comp_lines.items.len));
+    const comp_rows: u16 = @min(desired_comp_rows, max_avail_comp_h);
+    const dynamic_chrome_rows: u16 = Layout.top_bar_rows + comp_rows + Layout.bottom_bar_rows;
+
+    const composer_chrome_from_bottom = Layout.bottom_bar_rows + comp_rows;
+    const comp_y: i17 = @intCast(win.height - composer_chrome_from_bottom);
+    const comp_win = win.child(.{ .x_off = @intCast(margin_x), .y_off = comp_y, .width = comp_w, .height = comp_rows });
+    comp_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.cardStyle() });
+
+    var comp_scroll: usize = 0;
+    if (cur_line_idx >= comp_rows) {
+        comp_scroll = cur_line_idx - comp_rows + 1;
+    }
+
+    const text_avail_cols: usize = @max(@as(usize, 4), @as(usize, comp_w) -| Layout.composer_prompt_cols);
+    var comp_r: u16 = 0;
+    var cursor_vis_row: u16 = 0;
+    var cursor_vis_col: u16 = @intCast(Layout.composer_prompt_cols);
+
+    while (comp_r < comp_rows and comp_scroll + comp_r < comp_lines.items.len) : (comp_r += 1) {
+        const lidx = comp_scroll + comp_r;
+        const pfx = if (lidx == 0) Layout.composer_prompt else Layout.composer_cont_prompt;
+        _ = comp_win.printSegment(.{
+            .text = pfx,
+            .style = .{ .fg = tokens.accent, .bg = tokens.bg_card, .bold = true },
+        }, .{ .row_offset = comp_r });
+
+        if (state.composer.items.len == 0 and lidx == 0) {
+            _ = comp_win.printSegment(.{
+                .text = "Enter send · Shift/Alt+Enter newline · / cmd · @ ref · Ctrl+P panel",
+                .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_card },
+            }, .{ .row_offset = 0, .col_offset = Layout.composer_prompt_cols });
+            cursor_vis_row = 0;
+            cursor_vis_col = Layout.composer_prompt_cols;
+        } else {
+            const raw_line = comp_lines.items[lidx];
+            var shown_line = raw_line;
+            var shown_prefix = if (lidx == cur_line_idx) cur_prefix_slice else "";
+            if (lidx == cur_line_idx and comp_win.gwidth(shown_prefix) >= text_avail_cols) {
+                var drop: usize = 0;
+                while (drop < shown_prefix.len and comp_win.gwidth(shown_prefix[drop..]) >= text_avail_cols) {
+                    const step = std.unicode.utf8ByteSequenceLength(shown_prefix[drop]) catch 1;
+                    drop = @min(shown_prefix.len, drop + step);
+                }
+                if (drop <= raw_line.len) {
+                    shown_line = raw_line[drop..];
+                    shown_prefix = shown_prefix[drop..];
+                }
+            }
+            _ = comp_win.printSegment(.{
+                .text = shown_line,
+                .style = tokens.cardStyle(),
+            }, .{ .row_offset = comp_r, .col_offset = Layout.composer_prompt_cols });
+            if (lidx == cur_line_idx) {
+                cursor_vis_row = comp_r;
+                cursor_vis_col = @intCast(@min(@as(usize, comp_w -| 1), Layout.composer_prompt_cols + comp_win.gwidth(shown_prefix)));
+            }
+        }
+    }
+
+    // Hardware beam cursor (DECSCUSR 5) positioned by display width inside adaptive composer
     if (!state.panel.open and !state.queue.focused) {
-        const prefix_slice = state.composer.items[0..@min(state.cursor, state.composer.items.len)];
-        const cur_col: u16 = @intCast(@min(@as(usize, comp_w -| 1), Layout.composer_prompt_cols + comp_win.gwidth(prefix_slice)));
-        comp_win.showCursor(cur_col, 0);
+        comp_win.showCursor(cursor_vis_col, cursor_vis_row);
         comp_win.setCursorShape(.beam_blink);
     } else {
         win.hideCursor();
     }
 
-    // 4. Main timeline area (committed lines + in-progress streaming buffer)
-    const body_h: u16 = if (win.height > Layout.chrome_rows) win.height - Layout.chrome_rows else 0;
-    if (body_h > 0) {
-        state.last_body_rows = body_h;
-        const body = win.child(.{ .x_off = 0, .y_off = Layout.top_bar_rows, .width = win.width, .height = body_h });
-        const committed = state.md.lines.items.len;
-        const has_pending = state.md.line_buf.items.len > 0;
-        const total = committed + @as(usize, if (has_pending) 1 else 0);
-        state.timeline_vp.total_items = total;
-        if (state.auto_scroll and total > body_h) {
-            state.timeline_vp.scroll_offset = total - body_h;
-        }
-        var row: u16 = 0;
-        var idx = state.timeline_vp.scroll_offset;
-        while (row < body_h and idx < total) : (idx += 1) {
-            if (idx < committed) {
-                const ln = state.md.lines.items[idx];
-                if (ln.kind == .thinking and !state.show_thinking) continue;
-                const style: vaxis.Style = switch (ln.kind) {
-                    .thinking => tokens.thinkingStyle(),
-                    .user_message => .{ .fg = tokens.accent, .bg = tokens.bg_card, .bold = true },
-                    .heading1, .heading2, .heading3 => .{ .fg = tokens.accent, .bg = tokens.bg_canvas, .bold = true },
-                    .code_line, .code_fence_open, .code_fence_close => tokens.cardStyle(),
-                    else => tokens.primaryStyle(),
-                };
-                _ = body.printSegment(.{ .text = ln.text, .style = style }, .{ .row_offset = row, .col_offset = Layout.timeline_col_offset });
-            } else if (has_pending) {
-                const pend_kind = state.md.previewCurrentLine();
-                if (pend_kind == .thinking and !state.show_thinking) continue;
-                const pend_style: vaxis.Style = switch (pend_kind) {
-                    .thinking => tokens.thinkingStyle(),
-                    .code_line, .code_fence_open, .code_fence_close => tokens.cardStyle(),
-                    else => tokens.primaryStyle(),
-                };
-                _ = body.printSegment(.{ .text = state.md.line_buf.items, .style = pend_style }, .{ .row_offset = row, .col_offset = Layout.timeline_col_offset });
-            }
-            row += 1;
+    // Check optional compact strip above composer (tool approval OR queued prompt preview)
+    const has_strip: bool = (!state.panel.open) and
+        (state.pending_approval != null or (state.queue.items.items.len > 0 and win.height >= Layout.panel_min_screen_height));
+    const strip_rows: u16 = if (has_strip) 1 else 0;
+    const overlay_base_from_bottom = composer_chrome_from_bottom + strip_rows;
+
+    if (has_strip and win.height > dynamic_chrome_rows) {
+        const strip_y: i17 = @intCast(win.height - composer_chrome_from_bottom - 1);
+        const strip_win = win.child(.{ .x_off = @intCast(margin_x), .y_off = strip_y, .width = comp_w, .height = 1 });
+        strip_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.barStyle() });
+        if (state.pending_approval) |ap| {
+            const msg = try fa.print(" ! Approve {s}?  [y] allow once  [a] allow session  [n] deny", .{ap.toolName()});
+            _ = strip_win.printSegment(.{
+                .text = msg,
+                .style = .{ .fg = tokens.warn, .bg = tokens.bg_surface, .bold = true },
+            }, .{});
+        } else if (state.queue.items.items.len > 0) {
+            const q_sel = state.queue.viewport.selected;
+            const first_item = state.queue.items.items[@min(q_sel, state.queue.items.items.len - 1)];
+            const qmsg = try fa.print(" Q[{d}] ({s}) {s}  |  Ctrl+Q focus · Tab mode · Enter edit", .{
+                state.queue.items.items.len,
+                first_item.mode.badge(),
+                first_item.text,
+            });
+            _ = strip_win.printSegment(.{
+                .text = qmsg,
+                .style = if (state.queue.focused)
+                    .{ .fg = tokens.accent, .bg = tokens.selection_bg, .bold = true }
+                else
+                    tokens.barStyle(),
+            }, .{});
         }
     }
 
-    // 5. Slash command autocomplete popup right above composer
+    // 4. Visual-row wrapped Markdown timeline area
+    const body_h: u16 = if (win.height > dynamic_chrome_rows + strip_rows) win.height - (dynamic_chrome_rows + strip_rows) else 0;
+    if (body_h > 0) {
+        state.last_body_rows = body_h;
+        const body = win.child(.{ .x_off = 0, .y_off = Layout.top_bar_rows, .width = win.width, .height = body_h });
+        const body_text_w: usize = @max(@as(usize, 8), @as(usize, win.width -| (Layout.timeline_col_offset + 1)));
+
+        const VisualRow = struct {
+            kind: LineKind,
+            text: []const u8,
+            fence_lang: []const u8,
+        };
+        var visual_rows: std.ArrayList(VisualRow) = .empty;
+
+        for (state.md.lines.items) |ln| {
+            if (ln.kind == .thinking and !state.show_thinking) continue;
+            const wrapped = try wrapTextToWidth(fa, ln.text, body_text_w);
+            for (wrapped) |chunk| {
+                try visual_rows.append(fa, .{
+                    .kind = ln.kind,
+                    .text = chunk,
+                    .fence_lang = ln.langSlice(),
+                });
+            }
+        }
+        if (state.md.line_buf.items.len > 0) {
+            const pend_kind = state.md.previewCurrentLine();
+            if (!(pend_kind == .thinking and !state.show_thinking)) {
+                const wrapped = try wrapTextToWidth(fa, state.md.line_buf.items, body_text_w);
+                for (wrapped) |chunk| {
+                    try visual_rows.append(fa, .{
+                        .kind = pend_kind,
+                        .text = chunk,
+                        .fence_lang = state.md.currentFenceLang(),
+                    });
+                }
+            }
+        }
+
+        const total = visual_rows.items.len;
+        state.timeline_vp.total_items = total;
+        if (state.auto_scroll) {
+            state.timeline_vp.scroll_offset = if (total > body_h) total - body_h else 0;
+        } else if (total > body_h) {
+            state.timeline_vp.scroll_offset = @min(state.timeline_vp.scroll_offset, total - body_h);
+        } else {
+            state.timeline_vp.scroll_offset = 0;
+        }
+
+        var row: u16 = 0;
+        var idx = state.timeline_vp.scroll_offset;
+        while (row < body_h and idx < total) : ({
+            row += 1;
+            idx += 1;
+        }) {
+            const vr = visual_rows.items[idx];
+            switch (vr.kind) {
+                .thinking => {
+                    _ = body.printSegment(.{ .text = vr.text, .style = tokens.thinkingStyle() }, .{
+                        .row_offset = row,
+                        .col_offset = Layout.timeline_col_offset,
+                    });
+                },
+                .user_message => {
+                    _ = body.printSegment(.{
+                        .text = vr.text,
+                        .style = .{ .fg = tokens.accent, .bg = tokens.bg_card, .bold = true },
+                    }, .{
+                        .row_offset = row,
+                        .col_offset = Layout.timeline_col_offset,
+                    });
+                },
+                .code_fence_open => {
+                    const hdr = if (vr.fence_lang.len > 0)
+                        try fa.print(" ── {s} ", .{vr.fence_lang})
+                    else
+                        " ── code ";
+                    _ = body.printSegment(.{
+                        .text = hdr,
+                        .style = .{ .fg = tokens.accent, .bg = tokens.bg_card, .bold = true },
+                    }, .{
+                        .row_offset = row,
+                        .col_offset = Layout.timeline_col_offset,
+                    });
+                },
+                .code_fence_close => {
+                    _ = body.printSegment(.{
+                        .text = " ────────",
+                        .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_card },
+                    }, .{
+                        .row_offset = row,
+                        .col_offset = Layout.timeline_col_offset,
+                    });
+                },
+                .code_line => {
+                    var ctoks: [Layout.max_code_tokens_per_line]CodeToken = undefined;
+                    const ccount = tokenizeCodeLine(vr.text, &ctoks);
+                    var col: u16 = Layout.timeline_col_offset;
+                    for (ctoks[0..ccount]) |tok| {
+                        const tok_style: vaxis.Style = switch (tok.kind) {
+                            .keyword => .{ .fg = tokens.accent, .bg = tokens.bg_card, .bold = true },
+                            .string => .{ .fg = tokens.ok, .bg = tokens.bg_card },
+                            .number => .{ .fg = tokens.warn, .bg = tokens.bg_card },
+                            .comment => .{ .fg = tokens.fg_muted, .bg = tokens.bg_card, .italic = true },
+                            .plain => tokens.cardStyle(),
+                        };
+                        _ = body.printSegment(.{ .text = tok.text, .style = tok_style }, .{ .row_offset = row, .col_offset = col });
+                        col +|= body.gwidth(tok.text);
+                        if (col >= win.width) break;
+                    }
+                },
+                .heading1 => {
+                    const h1 = try fa.print("▌ {s}", .{vr.text});
+                    _ = body.printSegment(.{
+                        .text = h1,
+                        .style = .{ .fg = tokens.accent, .bg = tokens.bg_canvas, .bold = true },
+                    }, .{ .row_offset = row, .col_offset = Layout.timeline_col_offset });
+                },
+                .heading2, .heading3 => {
+                    _ = body.printSegment(.{
+                        .text = vr.text,
+                        .style = .{
+                            .fg = if (vr.kind == .heading2) tokens.fg_primary else tokens.fg_secondary,
+                            .bg = tokens.bg_canvas,
+                            .bold = true,
+                        },
+                    }, .{ .row_offset = row, .col_offset = Layout.timeline_col_offset });
+                },
+                .hr => {
+                    const rule_len: usize = @min(body_text_w, 48);
+                    const rule_buf = try fa.alloc(u8, rule_len * 3);
+                    for (0..rule_len) |ri| {
+                        @memcpy(rule_buf[ri * 3 .. ri * 3 + 3], "─");
+                    }
+                    _ = body.printSegment(.{
+                        .text = rule_buf,
+                        .style = .{ .fg = tokens.border, .bg = tokens.bg_canvas },
+                    }, .{ .row_offset = row, .col_offset = Layout.timeline_col_offset });
+                },
+                .blockquote => {
+                    _ = body.printSegment(.{
+                        .text = "│ ",
+                        .style = .{ .fg = tokens.accent, .bg = tokens.bg_canvas, .bold = true },
+                    }, .{ .row_offset = row, .col_offset = Layout.timeline_col_offset });
+                    try renderInlineSpansRow(fa, body, win.width, tokens, vr.text, .{
+                        .fg = tokens.fg_secondary,
+                        .bg = tokens.bg_canvas,
+                        .italic = true,
+                    }, row, Layout.timeline_col_offset + 2);
+                },
+                .table_row => {
+                    const is_sep = isMarkdownTableSeparator(vr.text);
+                    const t_style: vaxis.Style = if (is_sep)
+                        .{ .fg = tokens.border, .bg = tokens.bg_canvas }
+                    else
+                        .{ .fg = tokens.fg_primary, .bg = tokens.bg_surface };
+                    try renderInlineSpansRow(fa, body, win.width, tokens, vr.text, t_style, row, Layout.timeline_col_offset);
+                },
+                .bullet_list, .ordered_list, .paragraph => {
+                    try renderInlineSpansRow(fa, body, win.width, tokens, vr.text, tokens.primaryStyle(), row, Layout.timeline_col_offset);
+                },
+            }
+        }
+    }
+
+    // 5a. `@` reference autocomplete popup right above composer
+    if (isAtPopupOpen(state) and win.height >= Layout.slash_popup_min_screen_height) {
+        if (findActiveAtQuery(state.composer.items, state.cursor)) |at_q| {
+            var matches: [Layout.at_popup_candidates_cap]usize = undefined;
+            const mcount = filterAtCandidates(state.at_candidates.items, at_q.query, &matches);
+            if (mcount > 0) {
+                const max_vis: usize = @min(Layout.at_popup_max_rows, @as(usize, win.height -| (dynamic_chrome_rows + strip_rows + 1)));
+                const vis_rows: usize = @min(mcount, @max(@as(usize, 1), max_vis));
+                state.at_popup_vp.total_items = mcount;
+                state.at_popup_vp.ensureVisible(vis_rows);
+                const pop_h: u16 = @intCast(vis_rows + Layout.panel_border_rows);
+                const pop_y: i17 = @intCast(win.height - overlay_base_from_bottom - pop_h);
+                const pop_win = win.child(.{
+                    .x_off = @intCast(margin_x),
+                    .y_off = pop_y,
+                    .width = comp_w,
+                    .height = pop_h,
+                    .border = .{ .where = .all, .style = .{ .fg = tokens.border, .bg = tokens.bg_surface } },
+                });
+                pop_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.barStyle() });
+                var r: usize = 0;
+                while (r < vis_rows and state.at_popup_vp.scroll_offset + r < mcount) : (r += 1) {
+                    const idx = state.at_popup_vp.scroll_offset + r;
+                    const cand = state.at_candidates.items[matches[idx]];
+                    const is_sel = (idx == state.at_popup_vp.selected);
+                    const tag = if (cand.kind == .skill) "skill" else "file";
+                    const line = if (cand.description.len > 0)
+                        try fa.print(" {s} [{s}] @{s} — {s}", .{
+                            if (is_sel) "▸" else " ",
+                            tag,
+                            cand.name,
+                            cand.description,
+                        })
+                    else
+                        try fa.print(" {s} [{s}] @{s}", .{
+                            if (is_sel) "▸" else " ",
+                            tag,
+                            cand.name,
+                        });
+                    _ = pop_win.printSegment(.{
+                        .text = line,
+                        .style = if (is_sel)
+                            .{ .fg = tokens.fg_primary, .bg = tokens.selection_bg, .bold = true }
+                        else
+                            tokens.barStyle(),
+                    }, .{ .row_offset = @intCast(r) });
+                }
+            }
+        }
+    }
+
+    // 5b. Slash command autocomplete popup right above composer
     if (isSlashPopupOpen(state) and win.height >= Layout.slash_popup_min_screen_height) {
         var matches: [BUILTIN_SLASH_COMMANDS.len]SlashCommandSpec = undefined;
         const mcount = filterSlashCommands(state.composer.items, &matches);
         if (mcount > 0) {
-            const max_vis: usize = @min(Layout.slash_popup_max_rows, @as(usize, win.height -| (Layout.chrome_rows + 1)));
+            const max_vis: usize = @min(Layout.slash_popup_max_rows, @as(usize, win.height -| (dynamic_chrome_rows + strip_rows + 1)));
             const vis_rows: usize = @min(mcount, @max(@as(usize, 1), max_vis));
             state.slash_popup_vp.total_items = mcount;
             state.slash_popup_vp.ensureVisible(vis_rows);
             const pop_h: u16 = @intCast(vis_rows + Layout.panel_border_rows);
-            const pop_y: i17 = @intCast(win.height - composer_chrome_from_bottom - pop_h);
+            const pop_y: i17 = @intCast(win.height - overlay_base_from_bottom - pop_h);
             const pop_win = win.child(.{
                 .x_off = @intCast(margin_x),
                 .y_off = pop_y,
@@ -2502,7 +3592,7 @@ fn renderFrame(l0: std.mem.Allocator, vx: *vaxis.Vaxis, tty_w: *std.Io.Writer, s
 
     // 6. Fixed-height Command Data Panel overlay (if open)
     if (state.panel.open and win.height >= Layout.panel_min_screen_height) {
-        const ph: u16 = @min(state.panel.fixed_height, win.height -| Layout.chrome_rows);
+        const ph: u16 = @min(state.panel.fixed_height, win.height -| dynamic_chrome_rows);
         const py: i17 = @intCast(win.height - composer_chrome_from_bottom - ph);
         const panel_win = win.child(.{
             .x_off = @intCast(margin_x),
@@ -2522,9 +3612,49 @@ fn renderFrame(l0: std.mem.Allocator, vx: *vaxis.Vaxis, tty_w: *std.Io.Writer, s
         if (state.panel.tab == .config) {
             state.panel.config_vp.total_items = state.panel.config_fields.len;
             state.panel.config_vp.ensureVisible(rows);
+
+            const PanelConfigRow = struct {
+                is_header: bool,
+                header_label: []const u8 = "",
+                field_idx: usize = 0,
+            };
+            var cfg_rows: std.ArrayList(PanelConfigRow) = .empty;
+            var prev_group: ?ConfigGroup = null;
+            var sel_visual_row: usize = 0;
+            for (0..state.panel.config_fields.len) |fi| {
+                const fid = ConfigFieldId.fromIdx(fi).?;
+                const grp = fid.group();
+                if (prev_group == null or prev_group.? != grp) {
+                    try cfg_rows.append(fa, .{ .is_header = true, .header_label = grp.label() });
+                    prev_group = grp;
+                }
+                if (fi == state.panel.config_vp.selected) sel_visual_row = cfg_rows.items.len;
+                try cfg_rows.append(fa, .{ .is_header = false, .field_idx = fi });
+            }
+
+            var vis_start: usize = 0;
+            if (cfg_rows.items.len > rows) {
+                if (sel_visual_row >= rows) {
+                    vis_start = @min(cfg_rows.items.len - rows, sel_visual_row - rows + 1);
+                    if (vis_start > 0 and cfg_rows.items[vis_start - 1].is_header and sel_visual_row - (vis_start - 1) < rows) {
+                        vis_start -= 1;
+                    }
+                }
+            }
+
             var r: usize = 0;
-            while (r < rows and state.panel.config_vp.scroll_offset + r < state.panel.config_fields.len) : (r += 1) {
-                const i = state.panel.config_vp.scroll_offset + r;
+            while (r < rows and vis_start + r < cfg_rows.items.len) : (r += 1) {
+                const item = cfg_rows.items[vis_start + r];
+                if (item.is_header) {
+                    const hdr_txt = try fa.print("  ── {s} ──", .{item.header_label});
+                    _ = panel_win.printSegment(.{
+                        .text = hdr_txt,
+                        .style = .{ .fg = tokens.accent, .bg = tokens.bg_surface, .bold = true },
+                    }, .{ .row_offset = @intCast(1 + r) });
+                    continue;
+                }
+
+                const i = item.field_idx;
                 const f = state.panel.config_fields[i];
                 const fid = ConfigFieldId.fromIdx(i);
                 const is_sel = (i == state.panel.config_vp.selected);
@@ -2550,9 +3680,10 @@ fn renderFrame(l0: std.mem.Allocator, vx: *vaxis.Vaxis, tty_w: *std.Io.Writer, s
                     "locked"
                 else
                     f.source;
-                const row_txt = try fa.print(" {s} {s} = {s} ({s})", .{
+                const lbl = if (fid) |field_id| field_id.displayLabel() else f.key;
+                const row_txt = try fa.print(" {s} {s:<18} {s} ({s})", .{
                     if (is_sel) "▸" else " ",
-                    f.key,
+                    lbl,
                     val_str,
                     src_tag,
                 });
@@ -2614,6 +3745,50 @@ fn renderFrame(l0: std.mem.Allocator, vx: *vaxis.Vaxis, tty_w: *std.Io.Writer, s
     }
 
     try vx.render(tty_w);
+}
+
+fn isMarkdownTableSeparator(line: []const u8) bool {
+    var has_dash = false;
+    for (line) |ch| {
+        if (ch == '-') {
+            has_dash = true;
+        } else if (ch != '|' and ch != ':' and ch != ' ' and ch != '\t') {
+            return false;
+        }
+    }
+    return has_dash;
+}
+
+fn renderInlineSpansRow(
+    fa: std.mem.Allocator,
+    win: vaxis.Window,
+    max_width: u16,
+    tokens: ThemeTokens,
+    text: []const u8,
+    base_style: vaxis.Style,
+    row: u16,
+    start_col: u16,
+) !void {
+    const spans = try parseInlineMarkdown(fa, text);
+    var col = start_col;
+    for (spans) |sp| {
+        if (col >= max_width) break;
+        const style: vaxis.Style = switch (sp.kind) {
+            .plain => base_style,
+            .bold => .{ .fg = base_style.fg, .bg = base_style.bg, .bold = true },
+            .italic => .{ .fg = base_style.fg, .bg = base_style.bg, .italic = true },
+            .code => .{ .fg = tokens.accent, .bg = tokens.bg_card },
+            .strike => .{ .fg = tokens.fg_muted, .bg = base_style.bg, .strikethrough = true },
+            .link_label => .{ .fg = tokens.accent, .bg = base_style.bg, .ul = tokens.accent, .ul_style = .single },
+            .link_url => .{ .fg = tokens.fg_muted, .bg = base_style.bg },
+        };
+        const out_txt = if (sp.kind == .link_url)
+            try fa.print(" ({s})", .{sp.text})
+        else
+            sp.text;
+        _ = win.printSegment(.{ .text = out_txt, .style = style }, .{ .row_offset = row, .col_offset = col });
+        col +|= win.gwidth(out_txt);
+    }
 }
 
 test "ListViewport.ensureVisible tracks selection across uniform and weighted rows" {
@@ -2723,12 +3898,12 @@ test "20 built-in slash commands, /compact [focus], RunningQueue 3-state, and Co
     var panel = DataPanelState.init();
     panel.openTab(.config);
     try std.testing.expect(panel.rendersSelectionCursor());
-    // Select tui.theme (index 3) and toggle dark -> light
-    panel.config_vp.selected = 3;
+    // Select tui.theme and toggle dark -> light
+    panel.config_vp.selected = ConfigFieldId.theme.idx();
     try std.testing.expectEqual(ConfigEditOutcome.theme_changed, panel.editSelectedConfig(1));
     try std.testing.expectEqual(ThemeMode.light, panel.currentTheme());
-    // Select llm.endpoint (index 5, policy locked) -> rejected with -32003 notice
-    panel.config_vp.selected = 5;
+    // Select wal.fsync_mode (policy locked) -> rejected with -32003 notice
+    panel.config_vp.selected = ConfigFieldId.wal_fsync_mode.idx();
     try std.testing.expectEqual(ConfigEditOutcome.policy_locked, panel.editSelectedConfig(1));
     try std.testing.expect(std.mem.indexOf(u8, panel.statusSlot(), "-32003") != null);
     // Switch to read-only context tab -> no selection cursor rendered
@@ -2854,15 +4029,15 @@ test "TUI provider/models RPC hydration, model cycling, effort clamping, and /mo
 
     // Open Config panel and cycle model -> o3-mini (enables reasoning & updates caps)
     state.panel.openTab(.config);
-    state.panel.config_vp.selected = 0;
+    state.panel.config_vp.selected = ConfigFieldId.model.idx();
     try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = vaxis.Key.right });
     try std.testing.expectEqualStrings("o3-mini", state.activeModel());
     try std.testing.expect(state.active_supports_reasoning);
     try std.testing.expect(!state.active_supports_vision);
     try std.testing.expectEqualStrings("high", state.activeEffortStr());
 
-    // Inline edit provider.base_url (row 6) -> Enter, append "/custom", Enter saves
-    state.panel.config_vp.selected = 6;
+    // Inline edit provider.base_url -> Enter, append URL, Enter saves
+    state.panel.config_vp.selected = ConfigFieldId.provider_base_url.idx();
     try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = vaxis.Key.enter });
     try std.testing.expect(state.inline_edit_active);
     state.inline_edit_buf.clearRetainingCapacity();
@@ -2964,4 +4139,114 @@ test "TUI CJK UTF-8 input, backspace/arrow navigation, paste, user message displ
         if (std.mem.indexOf(u8, ln.text, "[error] Unauthorized") != null) saw_err = true;
     }
     try std.testing.expect(saw_err);
+}
+
+test "parseInlineMarkdown and CJK wrapTextToWidth preserve UTF-8 boundaries and column limits" {
+    const gpa = std.testing.allocator;
+
+    const spans = try parseInlineMarkdown(gpa, "Use `zig` for **fast** *code* and ~~old~~ [doc](https://x.dev)!");
+    defer gpa.free(spans);
+    // 0: "Use ", 1: code "zig", 2: " for ", 3: bold "fast", 4: " ", 5: italic "code",
+    // 6: " and ", 7: strike "old", 8: " ", 9: link_label "doc", 10: link_url "https://x.dev", 11: "!"
+    try std.testing.expectEqual(@as(usize, 12), spans.len);
+    try std.testing.expectEqual(InlineSpanKind.plain, spans[0].kind);
+    try std.testing.expectEqualStrings("Use ", spans[0].text);
+    try std.testing.expectEqual(InlineSpanKind.code, spans[1].kind);
+    try std.testing.expectEqualStrings("zig", spans[1].text);
+    try std.testing.expectEqual(InlineSpanKind.bold, spans[3].kind);
+    try std.testing.expectEqualStrings("fast", spans[3].text);
+    try std.testing.expectEqual(InlineSpanKind.italic, spans[5].kind);
+    try std.testing.expectEqualStrings("code", spans[5].text);
+    try std.testing.expectEqual(InlineSpanKind.strike, spans[7].kind);
+    try std.testing.expectEqualStrings("old", spans[7].text);
+    try std.testing.expectEqual(InlineSpanKind.link_label, spans[9].kind);
+    try std.testing.expectEqualStrings("doc", spans[9].text);
+    try std.testing.expectEqual(InlineSpanKind.link_url, spans[10].kind);
+    try std.testing.expectEqualStrings("https://x.dev", spans[10].text);
+    try std.testing.expectEqual(InlineSpanKind.plain, spans[11].kind);
+    try std.testing.expectEqualStrings("!", spans[11].text);
+
+    // Unmatched markers fall back safely to plain text without panicking
+    const fallback = try parseInlineMarkdown(gpa, "a * b and **unclosed 中文");
+    defer gpa.free(fallback);
+    try std.testing.expectEqual(@as(usize, 1), fallback.len);
+    try std.testing.expectEqual(InlineSpanKind.plain, fallback[0].kind);
+
+    // CJK wide char display width wrapping: max 6 columns wraps every <= 6 cols cleanly
+    const cjk = "你好世界测试ABC";
+    const wrapped = try wrapTextToWidth(gpa, cjk, 6);
+    defer gpa.free(wrapped);
+    try std.testing.expect(wrapped.len >= 3);
+    for (wrapped) |line| {
+        try std.testing.expect(std.unicode.utf8ValidateSlice(line));
+        try std.testing.expect(utf8DisplayWidth(line) <= 6);
+    }
+}
+
+test "TUI @ autocomplete, RPC hydration, multi-line composer, history, shortcuts, and approval" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var state = TuiAppState.init(false);
+    defer state.deinit(gpa);
+
+    var env_map: std.process.Environ.Map = .init(gpa);
+    defer env_map.deinit();
+    var vx = try vaxis.init(io, gpa, &env_map, .{});
+    var null_buf: [64]u8 = undefined;
+    var null_w: std.Io.Writer = .fixed(&null_buf);
+    defer vx.deinit(gpa, &null_w);
+    var client = serve.Client.connectFd(gpa, io, -1);
+
+    // 1. Hydrate @ candidates from ext/list + workspace/files
+    state.req_ext_list = 41;
+    try handleRpcEvent(gpa, &state, &client, "{\"jsonrpc\":\"2.0\",\"id\":41,\"result\":{\"trusted\":true,\"skills\":[{\"name\":\"zig-017-style\",\"description\":\"Zig style guide\"}]}}");
+    state.req_workspace_files = 42;
+    try handleRpcEvent(gpa, &state, &client, "{\"jsonrpc\":\"2.0\",\"id\":42,\"result\":{\"files\":[\"README.md\",\"src/serve.zig\",\"src/main.zig\"]}}");
+
+    try std.testing.expect(state.trusted);
+    try std.testing.expectEqual(@as(usize, 4), state.at_candidates.items.len);
+
+    // Type "check @RE" -> Tab completes to "check @README.md "
+    try insertSanitizedText(gpa, &state, "check @RE");
+    try std.testing.expect(isAtPopupOpen(&state));
+    try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = vaxis.Key.tab });
+    try std.testing.expectEqualStrings("check @README.md ", state.composer.items);
+    try std.testing.expect(!isAtPopupOpen(&state));
+
+    // Ctrl+W removes "README.md " word, Ctrl+U clears to line start
+    try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = 'w', .mods = .{ .ctrl = true } });
+    try std.testing.expectEqualStrings("check ", state.composer.items);
+    try insertSanitizedText(gpa, &state, "alpha beta");
+    try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = 'a', .mods = .{ .ctrl = true } });
+    try std.testing.expectEqual(@as(usize, 0), state.cursor);
+    try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = 'k', .mods = .{ .ctrl = true } });
+    try std.testing.expectEqualStrings("", state.composer.items);
+
+    // Multi-line composer via Alt+Enter + Ctrl+U + History Up/Down
+    try insertSanitizedText(gpa, &state, "first line");
+    try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = vaxis.Key.enter, .mods = .{ .alt = true } });
+    try insertSanitizedText(gpa, &state, "second line");
+    try std.testing.expectEqualStrings("first line\nsecond line", state.composer.items);
+
+    // Up moves inside multi-line composer to line 0
+    try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = vaxis.Key.up });
+    try std.testing.expect(state.cursor <= "first line".len);
+
+    // Push prompt history entry directly and recall via Up/Down
+    try state.pushHistory(gpa, "prior prompt");
+    state.composer.clearRetainingCapacity();
+    state.cursor = 0;
+    try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = vaxis.Key.up });
+    try std.testing.expectEqualStrings("prior prompt", state.composer.items);
+    try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = vaxis.Key.down });
+    try std.testing.expectEqualStrings("", state.composer.items);
+
+    // approval_required event sets pending_approval and 'y' clears/resolves it
+    try handleRpcEvent(gpa, &state, &client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"approval_required\",\"approval_id\":77,\"tool_name\":\"bash\"}}");
+    try std.testing.expect(state.pending_approval != null);
+    try std.testing.expectEqualStrings("bash", state.pending_approval.?.toolName());
+    try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = 'y' });
+    try std.testing.expect(state.pending_approval == null);
+    try std.testing.expectEqualStrings("allowed once", state.notice());
 }

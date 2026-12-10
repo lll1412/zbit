@@ -936,6 +936,15 @@ pub const RpcDispatcher = struct {
             return .{ .response_json = try formatRpcResult(l0, id, w.written()) };
         }
 
+        if (std.mem.eql(u8, method, "workspace/files")) {
+            const query = getStringParam(params_obj, "query") orelse "";
+            const limit_raw = getU64Param(params_obj, "limit") orelse agent.Session.workspace_scan_default_limit;
+            const limit: usize = @intCast(@min(limit_raw, agent.Session.workspace_scan_max_limit));
+            const json_out = try self.session.listWorkspaceFilesJson(l0, query, limit);
+            defer l0.free(json_out);
+            return .{ .response_json = try formatRpcResult(l0, id, json_out) };
+        }
+
         if (std.mem.eql(u8, method, "outcome/reconcile")) {
             if (!self.role.canMutate()) {
                 return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.policy_denied, "observer cannot reconcile outcomes") };
@@ -1980,6 +1989,11 @@ test "RPC provider/get, provider/set, models/refresh, models/list, model/select 
     try std.testing.expect(std.mem.indexOf(u8, cfg_get_out.response_json, "\"tui_theme\":\"light\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, cfg_get_out.response_json, "\"permission_mode\":") != null);
     try std.testing.expect(std.mem.indexOf(u8, cfg_get_out.response_json, "\"running_queue_mode\":") != null);
+
+    // workspace/files returns filtered files from workspace
+    const wf_out = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"workspace/files\",\"params\":{\"query\":\"demo\",\"limit\":16}}");
+    defer gpa.free(wf_out.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, wf_out.response_json, "\"files\":[") != null);
 
     try group.await(io);
 }

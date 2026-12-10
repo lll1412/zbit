@@ -1355,6 +1355,103 @@ pub const Session = struct {
         try self.active_skills.append(self.allocs.l0, try self.allocs.l0.dupe(u8, name));
     }
 
+    pub const workspace_scan_default_limit: usize = 128;
+    pub const workspace_scan_max_limit: usize = 512;
+    pub const workspace_scan_max_depth: usize = 5;
+    pub const workspace_scan_max_collected: usize = 1024;
+    pub const at_ref_max_file_bytes: usize = 32 * 1024;
+    pub const at_ref_max_expansions: usize = 8;
+
+    /// 列举工作区相对文件路径（自动跳过 .git/.zig-cache/zig-out/node_modules/.zbit 等目录），返回 JSON `{"files":[...]}`。
+    pub fn listWorkspaceFilesJson(self: *Session, alloc: std.mem.Allocator, query: []const u8, limit_raw: usize) ![]u8 {
+        const effective_limit: usize = if (limit_raw == 0) workspace_scan_default_limit else @min(limit_raw, workspace_scan_max_limit);
+        const root = if (self.ext.cwd.len > 0) self.ext.cwd else ".";
+        const trimmed_q = std.mem.trim(u8, query, " \t\r\n");
+
+        const DirEntry = struct {
+            rel: []u8,
+            depth: usize,
+        };
+        var dir_stack: std.ArrayList(DirEntry) = .empty;
+        defer {
+            for (dir_stack.items) |it| alloc.free(it.rel);
+            dir_stack.deinit(alloc);
+        }
+
+        var files: std.ArrayList([]u8) = .empty;
+        defer {
+            for (files.items) |f| alloc.free(f);
+            files.deinit(alloc);
+        }
+
+        try dir_stack.append(alloc, .{
+            .rel = try alloc.dupe(u8, ""),
+            .depth = 0,
+        });
+
+        while (dir_stack.items.len > 0 and files.items.len < workspace_scan_max_collected) {
+            const cur = dir_stack.pop().?;
+            defer alloc.free(cur.rel);
+
+            const full_dir = if (cur.rel.len == 0)
+                try alloc.dupe(u8, root)
+            else
+                try std.fs.path.join(alloc, &.{ root, cur.rel });
+            defer alloc.free(full_dir);
+
+            var dir = std.Io.Dir.cwd().openDir(self.io, full_dir, .{ .iterate = true }) catch continue;
+            defer dir.close(self.io);
+
+            var it = dir.iterate();
+            while (try it.next(self.io)) |entry| {
+                if (entry.name.len == 0 or std.mem.eql(u8, entry.name, ".") or std.mem.eql(u8, entry.name, "..")) continue;
+                if (isExcludedWorkspaceDir(entry.name) and entry.kind == .directory) continue;
+
+                const rel_child = if (cur.rel.len == 0)
+                    try alloc.dupe(u8, entry.name)
+                else
+                    try alloc.print("{s}/{s}", .{ cur.rel, entry.name });
+
+                if (entry.kind == .directory) {
+                    if (cur.depth + 1 <= workspace_scan_max_depth and !isExcludedWorkspaceDir(entry.name)) {
+                        try dir_stack.append(alloc, .{ .rel = rel_child, .depth = cur.depth + 1 });
+                    } else {
+                        alloc.free(rel_child);
+                    }
+                    continue;
+                }
+
+                if (entry.kind == .file or entry.kind == .sym_link) {
+                    if (trimmed_q.len == 0 or containsAsciiIgnoreCase(rel_child, trimmed_q)) {
+                        try files.append(alloc, rel_child);
+                        if (files.items.len >= workspace_scan_max_collected) break;
+                    } else {
+                        alloc.free(rel_child);
+                    }
+                } else {
+                    alloc.free(rel_child);
+                }
+            }
+        }
+
+        std.mem.sort([]u8, files.items, {}, struct {
+            fn lt(_: void, a: []u8, b: []u8) bool {
+                return std.mem.order(u8, a, b) == .lt;
+            }
+        }.lt);
+
+        const out_n = @min(effective_limit, files.items.len);
+        var w: std.Io.Writer.Allocating = .init(alloc);
+        errdefer w.deinit();
+        try w.writer.writeAll("{\"files\":[");
+        for (files.items[0..out_n], 0..) |f, idx| {
+            if (idx > 0) try w.writer.writeByte(',');
+            try std.json.Stringify.encodeJsonString(f, .{}, &w.writer);
+        }
+        try w.writer.writeAll("]}");
+        return w.toOwnedSlice();
+    }
+
     pub fn recordVerification(self: *Session, summary: []const u8) !void {
         const l0 = self.allocs.l0;
         const dup = try l0.dupe(u8, summary);
@@ -2032,6 +2129,194 @@ fn drainPendingSteersIntoL1(self: *Session) !usize {
     return drained.items.len;
 }
 
+fn isExcludedWorkspaceDir(name: []const u8) bool {
+    const excluded = [_][]const u8{
+        ".git",
+        ".zig-cache",
+        "zig-out",
+        "node_modules",
+        ".zbit",
+        "dist",
+        "target",
+        ".venv",
+    };
+    for (excluded) |d| {
+        if (std.mem.eql(u8, name, d)) return true;
+    }
+    return false;
+}
+
+fn containsAsciiIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (needle.len > haystack.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+    }
+    return false;
+}
+
+fn isSafeWorkspaceRelPath(rel: []const u8) bool {
+    if (rel.len == 0) return false;
+    if (std.fs.path.isAbsolute(rel)) return false;
+    if (std.mem.startsWith(u8, rel, "\\")) return false;
+    var it = std.mem.tokenizeAny(u8, rel, "/\\");
+    while (it.next()) |seg| {
+        if (std.mem.eql(u8, seg, "..")) return false;
+    }
+    return true;
+}
+
+fn readWorkspaceTextFileForAtRef(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    root: []const u8,
+    rel: []const u8,
+    max_bytes: usize,
+) !?struct { data: []u8, truncated: bool } {
+    if (!isSafeWorkspaceRelPath(rel)) return null;
+    const clean_rel = if (std.mem.startsWith(u8, rel, "./")) rel[2..] else rel;
+    if (clean_rel.len == 0) return null;
+
+    const full_path = if (root.len == 0 or std.mem.eql(u8, root, "."))
+        try alloc.dupe(u8, clean_rel)
+    else
+        try std.fs.path.join(alloc, &.{ root, clean_rel });
+    defer alloc.free(full_path);
+
+    const file = std.Io.Dir.cwd().openFile(io, full_path, .{}) catch return null;
+    defer file.close(io);
+
+    var rbuf: [4096]u8 = undefined;
+    var r = file.reader(io, &rbuf);
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    errdefer out.deinit();
+
+    var truncated = false;
+    var has_nul = false;
+    while (true) {
+        var tmp: [4096]u8 = undefined;
+        const n = r.interface.readSliceShort(&tmp) catch break;
+        if (n == 0) break;
+        const slice = tmp[0..n];
+        if (std.mem.indexOfScalar(u8, slice, 0) != null) {
+            has_nul = true;
+            break;
+        }
+        if (out.written().len + slice.len > max_bytes) {
+            const rem = max_bytes - out.written().len;
+            if (rem > 0) try out.writer.writeAll(slice[0..rem]);
+            truncated = true;
+            break;
+        }
+        try out.writer.writeAll(slice);
+    }
+
+    if (has_nul) {
+        out.deinit();
+        return null;
+    }
+
+    const owned = try out.toOwnedSlice();
+    return .{ .data = owned, .truncated = truncated };
+}
+
+fn writeXmlAttrEscapedLocal(writer: anytype, s: []const u8) !void {
+    for (s) |c| {
+        switch (c) {
+            '&' => try writer.writeAll("&amp;"),
+            '<' => try writer.writeAll("&lt;"),
+            '>' => try writer.writeAll("&gt;"),
+            '"' => try writer.writeAll("&quot;"),
+            else => try writer.writeByte(c),
+        }
+    }
+}
+
+fn isAtRefDelimiterBefore(prompt: []const u8, idx: usize) bool {
+    if (idx == 0) return true;
+    const prev = prompt[idx - 1];
+    return std.ascii.isWhitespace(prev) or
+        prev == '(' or prev == '[' or prev == '{' or
+        prev == '"' or prev == '\'' or prev == ',' or prev == ':';
+}
+
+/// 扫描用户 prompt 中的 `@<skill|file>` 引用并按需追加至 L1 尾部（严禁改写 L0）。
+fn expandAtReferences(self: *Session, prompt: []const u8) !void {
+    const l0 = self.allocs.l0;
+    const root = if (self.ext.cwd.len > 0) self.ext.cwd else ".";
+
+    var seen: [Session.at_ref_max_expansions][]const u8 = undefined;
+    var seen_count: usize = 0;
+
+    var i: usize = 0;
+    while (i < prompt.len and seen_count < Session.at_ref_max_expansions) : (i += 1) {
+        if (prompt[i] != '@' or !isAtRefDelimiterBefore(prompt, i)) continue;
+        const start = i + 1;
+        var end = start;
+        while (end < prompt.len and !std.ascii.isWhitespace(prompt[end])) : (end += 1) {}
+        i = end;
+
+        var token = std.mem.trimEnd(u8, prompt[start..end], ",;)]}\"'!?");
+        if (token.len == 0) continue;
+
+        // Avoid duplicating identical @refs in the same prompt
+        var dup = false;
+        for (seen[0..seen_count]) |prev_tok| {
+            if (std.mem.eql(u8, prev_tok, token)) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) continue;
+
+        // Try exact token first, then strip a single trailing sentence period if needed
+        var candidate_buf: [2][]const u8 = .{ token, "" };
+        var candidate_n: usize = 1;
+        if (token.len > 1 and token[token.len - 1] == '.') {
+            candidate_buf[1] = token[0 .. token.len - 1];
+            candidate_n = 2;
+        }
+
+        for (candidate_buf[0..candidate_n]) |cand| {
+            if (cand.len == 0) continue;
+            if (self.ext.findSkill(cand)) |_| {
+                const tag = self.ext.formatSkillTag(self.io, l0, cand) catch null;
+                if (tag) |skill_note| {
+                    defer l0.free(skill_note);
+                    try self.appendL1TailNote(skill_note);
+                    try self.recordActiveSkill(cand);
+                    seen[seen_count] = token;
+                    seen_count += 1;
+                    break;
+                }
+            }
+
+            if (try readWorkspaceTextFileForAtRef(self.io, l0, root, cand, Session.at_ref_max_file_bytes)) |loaded| {
+                defer l0.free(loaded.data);
+                const clean_rel = if (std.mem.startsWith(u8, cand, "./")) cand[2..] else cand;
+                var w: std.Io.Writer.Allocating = .init(l0);
+                defer w.deinit();
+                try w.writer.writeAll("<file path=\"");
+                try writeXmlAttrEscapedLocal(&w.writer, clean_rel);
+                if (loaded.truncated) {
+                    try w.writer.writeAll("\" truncated=\"true");
+                }
+                try w.writer.writeAll("\">\n");
+                try w.writer.writeAll(loaded.data);
+                if (loaded.data.len == 0 or loaded.data[loaded.data.len - 1] != '\n') {
+                    try w.writer.writeByte('\n');
+                }
+                try w.writer.writeAll("</file>");
+                try self.appendL1TailNote(w.written());
+                seen[seen_count] = token;
+                seen_count += 1;
+                break;
+            }
+        }
+    }
+}
+
 fn executeTurn(self: *Session, prompt: []const u8) !void {
     const l0 = self.allocs.l0;
     const turn_id = self.next_turn_id;
@@ -2059,6 +2344,7 @@ fn executeTurn(self: *Session, prompt: []const u8) !void {
         .est_tokens = estimateTokens(prompt),
     });
     try appendSerializedHistoryEntry(&self.segments, l0, &self.history.items[self.history.items.len - 1]);
+    try expandAtReferences(self, prompt);
 
     var consecutive_malformed: u32 = 0;
     var step_idx: u32 = 0;
@@ -2176,6 +2462,7 @@ fn executeTurn(self: *Session, prompt: []const u8) !void {
             .est_tokens = estimateTokens(assistant_text) + estimateTokens(tc_json),
         });
         try appendSerializedHistoryEntry(&self.segments, l0, &self.history.items[self.history.items.len - 1]);
+        try expandAtReferences(self, prompt);
 
         if (step_ctx.calls.items.len == 0) {
             try appendWal(self, .turn_end, turn_id, step_idx, attempt_id, "");
@@ -3867,4 +4154,66 @@ test "provider discovery, model switching, max_tokens clamp, and reasoning gatin
     try std.testing.expect(std.mem.indexOf(u8, body2, "\"max_tokens\":1024") != null);
     try std.testing.expect(std.mem.indexOf(u8, body2, "reasoning_effort") == null);
     try std.testing.expect(std.mem.indexOf(u8, body2, "enable_thinking") == null);
+}
+
+test "listWorkspaceFilesJson and expandAtReferences inject skills and workspace files without mutating L0" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const tmp_path = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(tmp_path);
+
+    // Create workspace files + .git dir (must be ignored by listing) + skill dir
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.createDirPath(io, ".git");
+    try tmp.dir.createDirPath(io, ".zbit/skills/zig-style");
+    try tmp.dir.writeFile(io, .{ .sub_path = "README.md", .data = "# Demo Repo\nHello @ expansion\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/demo.zig", .data = "pub fn demo() u8 { return 7; }\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".git/HEAD", .data = "ref: refs/heads/main\n" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = ".zbit/skills/zig-style/SKILL.md",
+        .data = "---\nname: zig-style\ndescription: Clean Zig rules\n---\nAlways use std.Io.Writer.Allocating.\n",
+    });
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, tmp_path, true, .{});
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const sess = try Session.create(&allocs, io, .{
+        .endpoint_url = "http://127.0.0.1:9/v1",
+        .model = "mock-model",
+    }, &ext, &reg);
+    defer sess.deinit();
+
+    const l0_sha_before = sess.l0_prefix_sha256;
+
+    // 1. workspace/files lists README.md and src/demo.zig while skipping .git/HEAD
+    const all_json = try sess.listWorkspaceFilesJson(gpa, "", 64);
+    defer gpa.free(all_json);
+    try std.testing.expect(std.mem.indexOf(u8, all_json, "\"README.md\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, all_json, "\"src/demo.zig\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, all_json, ".git/HEAD") == null);
+
+    const filtered_json = try sess.listWorkspaceFilesJson(gpa, "demo", 64);
+    defer gpa.free(filtered_json);
+    try std.testing.expect(std.mem.indexOf(u8, filtered_json, "\"src/demo.zig\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, filtered_json, "README.md") == null);
+
+    // 2. expandAtReferences expands @zig-style skill + @README.md, skips @../secret and email a@b.com
+    try expandAtReferences(sess, "check @README.md and use @zig-style, skip a@b.com and @../etc/passwd");
+
+    try std.testing.expectEqual(l0_sha_before, sess.l0_prefix_sha256);
+    try std.testing.expectEqual(@as(usize, 2), sess.history.items.len);
+    try std.testing.expectEqual(.system_note, sess.history.items[0].kind);
+    try std.testing.expect(std.mem.indexOf(u8, sess.history.items[0].content, "<file path=\"README.md\">") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sess.history.items[0].content, "Hello @ expansion") != null);
+    try std.testing.expectEqual(.system_note, sess.history.items[1].kind);
+    try std.testing.expect(std.mem.indexOf(u8, sess.history.items[1].content, "<skill name=\"zig-style\"") != null);
+    try std.testing.expectEqual(@as(usize, 1), sess.active_skills.items.len);
+    try std.testing.expectEqualStrings("zig-style", sess.active_skills.items[0]);
 }
