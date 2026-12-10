@@ -1,0 +1,208 @@
+{
+  "binary_size_bytes": 16382344,
+  "bench_binary_size_bytes": 7730680,
+  "layer1_microbench": {
+    "schema_ver": 1,
+    "segment_store_1mb": {
+      "logical_bytes": 1908736,
+      "segments": 2,
+      "samples": 200,
+      "fsync": false,
+      "wall_p50_ns": 700,
+      "wall_p95_ns": 1060,
+      "wall_p99_ns": 5590,
+      "cpu_p50_ns": 590,
+      "cpu_p95_ns": 950,
+      "cpu_p99_ns": 5480
+    },
+    "sse_scanner": {
+      "payload_bytes": 1048487,
+      "frames_per_scan": 10810,
+      "samples": 50,
+      "heap_allocs": 0,
+      "wall_p50_ns": 666632,
+      "wall_p95_ns": 704582,
+      "wall_p99_ns": 910022,
+      "cpu_p50_ns": 666441,
+      "mb_per_sec": 1499.95,
+      "frames_per_sec": 16215843
+    },
+    "arena_1000_turns": {
+      "turns": 1000,
+      "retain_limit_bytes": 4194304,
+      "normal_logical_bytes": 4096,
+      "spike_logical_bytes": 6291456,
+      "peak_backing_bytes": 9452756,
+      "retained_capacity_bytes": 4194360,
+      "post_stabilize_allocs": 0,
+      "cpu_p50_ns": 90,
+      "cpu_p95_ns": 90,
+      "cpu_p99_ns": 90
+    },
+    "grep_src_literal": {
+      "files_scanned": 10,
+      "total_bytes": 910324,
+      "matches": 225,
+      "samples": 30,
+      "wall_p50_ns": 993603,
+      "wall_p95_ns": 1004873,
+      "wall_p99_ns": 1009853,
+      "cpu_p50_ns": 993491,
+      "mb_per_sec": 873.74
+    },
+    "wal_append_fsync": {
+      "samples": 40,
+      "record_bytes": 210,
+      "serialize_cpu_p50_ns": 420,
+      "serialize_cpu_p95_ns": 460,
+      "serialize_cpu_p99_ns": 1130,
+      "append_fsync_wall_p50_ns": 506612,
+      "append_fsync_wall_p95_ns": 518921,
+      "append_fsync_wall_p99_ns": 519431,
+      "append_fsync_cpu_p50_ns": 6020,
+      "derived_fsync_wait_p50_ns": 500592,
+      "derived_fsync_wait_p95_ns": 509151,
+      "derived_fsync_wait_p99_ns": 502521
+    },
+    "tui_render": [
+      {
+        "turns": 100,
+        "fold_mode": "auto",
+        "samples": 25,
+        "visual_rows": 125,
+        "frame_allocs": 259,
+        "peak_frame_bytes": 89530,
+        "wall_p50_ns": 81380,
+        "wall_p95_ns": 84450,
+        "wall_p99_ns": 85290,
+        "cpu_p50_ns": 81260,
+        "cpu_p95_ns": 84330,
+        "cpu_p99_ns": 85170
+      },
+      {
+        "turns": 100,
+        "fold_mode": "off",
+        "samples": 25,
+        "visual_rows": 1399,
+        "frame_allocs": 1528,
+        "peak_frame_bytes": 653954,
+        "wall_p50_ns": 180710,
+        "wall_p95_ns": 183990,
+        "wall_p99_ns": 184260,
+        "cpu_p50_ns": 180550,
+        "cpu_p95_ns": 183850,
+        "cpu_p99_ns": 184120
+      },
+      {
+        "turns": 1000,
+        "fold_mode": "auto",
+        "samples": 15,
+        "visual_rows": 1025,
+        "frame_allocs": 2058,
+        "peak_frame_bytes": 816383,
+        "wall_p50_ns": 653312,
+        "wall_p95_ns": 657842,
+        "wall_p99_ns": 657842,
+        "cpu_p50_ns": 653151,
+        "cpu_p95_ns": 657681,
+        "cpu_p99_ns": 657681
+      },
+      {
+        "turns": 1000,
+        "fold_mode": "off",
+        "samples": 15,
+        "visual_rows": 13999,
+        "frame_allocs": 15035,
+        "peak_frame_bytes": 5537400,
+        "wall_p50_ns": 1577204,
+        "wall_p95_ns": 1610294,
+        "wall_p99_ns": 1610294,
+        "cpu_p50_ns": 1577071,
+        "cpu_p95_ns": 1605401,
+        "cpu_p99_ns": 1605401
+      }
+    ]
+  },
+  "layer2_cold_start": [
+    {
+      "samples": 15,
+      "min_ms": 1.142,
+      "p50_ms": 1.154,
+      "p95_ms": 1.253,
+      "max_ms": 1.253,
+      "mean_ms": 1.165,
+      "stddev_ms": 0.033,
+      "label": "zbit --version",
+      "rss_kib": 1368
+    },
+    {
+      "samples": 15,
+      "min_ms": 1.137,
+      "p50_ms": 1.16,
+      "p95_ms": 1.316,
+      "max_ms": 1.316,
+      "mean_ms": 1.174,
+      "stddev_ms": 0.042,
+      "label": "zbit config",
+      "rss_kib": 1944
+    },
+    {
+      "samples": 15,
+      "min_ms": 1.129,
+      "p50_ms": 1.134,
+      "p95_ms": 1.206,
+      "max_ms": 1.206,
+      "mean_ms": 1.143,
+      "stddev_ms": 0.02,
+      "label": "zbit ext list",
+      "rss_kib": 1688
+    },
+    {
+      "samples": 10,
+      "min_ms": 113.672,
+      "p50_ms": 113.812,
+      "p95_ms": 113.907,
+      "max_ms": 113.907,
+      "mean_ms": 113.777,
+      "stddev_ms": 0.079,
+      "label": "pi --version",
+      "rss_kib": 103756,
+      "path": "/home/l/.bun/install/global/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js"
+    },
+    {
+      "samples": 10,
+      "min_ms": 15.329,
+      "p50_ms": 31.425,
+      "p95_ms": 31.47,
+      "max_ms": 31.47,
+      "mean_ms": 29.816,
+      "stddev_ms": 4.829,
+      "label": "codex --version",
+      "rss_kib": 49024,
+      "path": "/home/l/.bun/install/global/node_modules/@openai/codex/bin/codex.js"
+    }
+  ],
+  "layer3_e2e_15step_tool_loop": {
+    "tool_calls": 15,
+    "llm_hops": 16,
+    "wall_ms": 110.158,
+    "ms_per_step": 6.885,
+    "rss_kib": 3860,
+    "wal_bytes": 7282
+  },
+  "layer4_perf_stat": {
+    "perf_exit_code": 1,
+    "perf_event_paranoid": "4",
+    "counters": {},
+    "os_rusage": {
+      "user_time_s": "0.11",
+      "system_time_s": "0.01",
+      "max_rss_kib": "9184",
+      "minor_page_faults": "26489",
+      "major_page_faults": "0",
+      "voluntary_ctx_switches": "93",
+      "involuntary_ctx_switches": "3"
+    },
+    "raw_stderr": "Error:\nNo supported events found.\nAccess to performance monitoring and observability operations is limited.\nConsider adjusting /proc/sys/kernel/perf_event_paranoid setting to open\naccess to performance monitoring and observability operations for processes\nwithout CAP_PERFMON, CAP_SYS_PTRACE or CAP_SYS_ADMIN Linux capability.\nMore information can be found at 'Perf events and tool security' document:\nhttps://www.kernel.org/doc/html/latest/admin-guide/perf-security.html\nperf_event_paranoid setting is 4:\n  -1: Allow use of (almost) all events by all users\n      Ignore mlock limit after perf_event_mlock_kb without CAP_IPC_LOCK\n>= 0: Disallow raw and ftrace function tracepoint access\n>= 1: Disallow CPU event access\n>= 2: Disallow kernel profiling\nTo make the adjusted perf_event_paranoid setting permanent preserve it\nin /etc/sysctl.conf (e.g. kernel.perf_event_paranoid = <setting>)"
+  }
+}

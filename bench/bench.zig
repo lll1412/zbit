@@ -6,6 +6,7 @@ const mem_mod = zbit.modules.mem;
 const store = zbit.modules.store;
 const net = zbit.modules.net;
 const tools = zbit.modules.tools;
+const tui_mod = zbit.modules.tui;
 
 const Percentiles = struct {
     min_ns: u64,
@@ -87,6 +88,12 @@ const BenchReport = struct {
     wal_fsync_wait_p50_ns: u64 = 0,
     wal_fsync_wait_p95_ns: u64 = 0,
     wal_fsync_wait_p99_ns: u64 = 0,
+
+    // 6. TUI 80x24 renderFrame scaling (100 & 1000 turns x auto & off fold)
+    tui_100_auto: tui_mod.TuiBenchMetrics = undefined,
+    tui_100_off: tui_mod.TuiBenchMetrics = undefined,
+    tui_1000_auto: tui_mod.TuiBenchMetrics = undefined,
+    tui_1000_off: tui_mod.TuiBenchMetrics = undefined,
 };
 
 pub fn main(init: std.process.Init) !void {
@@ -105,6 +112,7 @@ pub fn main(init: std.process.Init) !void {
     try benchArena1000Turns(io, gpa, &report);
     try benchInProcessGrep(io, gpa, &report);
     try benchWalAppendFsync(io, gpa, &report);
+    try benchTuiRenderFrames(io, gpa, &report);
 
     var out_buf: [8192]u8 = undefined;
     var stdout = std.Io.File.stdout().writer(io, &out_buf);
@@ -447,6 +455,13 @@ fn benchWalAppendFsync(io: std.Io, gpa: std.mem.Allocator, report: *BenchReport)
     report.wal_fsync_wait_p99_ns = wall_p.p99_ns -| cpu_p.p99_ns;
 }
 
+fn benchTuiRenderFrames(io: std.Io, gpa: std.mem.Allocator, report: *BenchReport) !void {
+    report.tui_100_auto = try tui_mod.benchmarkRenderFrames(io, gpa, 100, .auto, 25);
+    report.tui_100_off = try tui_mod.benchmarkRenderFrames(io, gpa, 100, .off, 25);
+    report.tui_1000_auto = try tui_mod.benchmarkRenderFrames(io, gpa, 1000, .auto, 15);
+    report.tui_1000_off = try tui_mod.benchmarkRenderFrames(io, gpa, 1000, .off, 15);
+}
+
 fn printHumanReport(w: *std.Io.Writer, r: *const BenchReport) !void {
     try w.writeAll("=== zbit Reproducible Microbenchmarks (explicit CPU vs fsync & logical vs retained bytes) ===\n");
     try w.writeAll("Context spec: 256K tokens ~= 1,048,576 bytes (256 x 4096B pure-text messages, 0 attachments)\n\n");
@@ -554,6 +569,31 @@ fn printHumanReport(w: *std.Io.Writer, r: *const BenchReport) !void {
             nsToUs(r.wal_fsync_wait_p99_ns),
         },
     );
+
+    const tui_cases = [_]tui_mod.TuiBenchMetrics{
+        r.tui_100_auto,
+        r.tui_100_off,
+        r.tui_1000_auto,
+        r.tui_1000_off,
+    };
+    try w.writeAll("\n[6] TUI 80x24 Vaxis renderFrame (per-frame wall/cpu + frame arena allocs)\n");
+    for (tui_cases) |tc| {
+        try w.print(
+            "    turns={d:<4} fold={s:<4} n={d:<2} vrows={d:<5} allocs={d:<6} peak_bytes={d:<8} wall_us: p50={d:.2} p95={d:.2} p99={d:.2} | cpu_us: p50={d:.2}\n",
+            .{
+                tc.turns,
+                @tagName(tc.fold_mode),
+                tc.samples,
+                tc.visual_rows,
+                tc.frame_allocs,
+                tc.peak_frame_bytes,
+                nsToUs(tc.wall_p50_ns),
+                nsToUs(tc.wall_p95_ns),
+                nsToUs(tc.wall_p99_ns),
+                nsToUs(tc.cpu_p50_ns),
+            },
+        );
+    }
 }
 
 fn printJsonReport(w: *std.Io.Writer, r: *const BenchReport) !void {
@@ -616,7 +656,7 @@ fn printJsonReport(w: *std.Io.Writer, r: *const BenchReport) !void {
         },
     );
     try w.print(
-        "\"wal_append_fsync\":{{\"samples\":{d},\"record_bytes\":{d},\"serialize_cpu_p50_ns\":{d},\"serialize_cpu_p95_ns\":{d},\"serialize_cpu_p99_ns\":{d},\"append_fsync_wall_p50_ns\":{d},\"append_fsync_wall_p95_ns\":{d},\"append_fsync_wall_p99_ns\":{d},\"append_fsync_cpu_p50_ns\":{d},\"derived_fsync_wait_p50_ns\":{d},\"derived_fsync_wait_p95_ns\":{d},\"derived_fsync_wait_p99_ns\":{d}}}}}\n",
+        "\"wal_append_fsync\":{{\"samples\":{d},\"record_bytes\":{d},\"serialize_cpu_p50_ns\":{d},\"serialize_cpu_p95_ns\":{d},\"serialize_cpu_p99_ns\":{d},\"append_fsync_wall_p50_ns\":{d},\"append_fsync_wall_p95_ns\":{d},\"append_fsync_wall_p99_ns\":{d},\"append_fsync_cpu_p50_ns\":{d},\"derived_fsync_wait_p50_ns\":{d},\"derived_fsync_wait_p95_ns\":{d},\"derived_fsync_wait_p99_ns\":{d}}},",
         .{
             r.wal_samples,
             r.wal_record_bytes,
@@ -632,4 +672,32 @@ fn printJsonReport(w: *std.Io.Writer, r: *const BenchReport) !void {
             r.wal_fsync_wait_p99_ns,
         },
     );
+    const tui_cases = [_]tui_mod.TuiBenchMetrics{
+        r.tui_100_auto,
+        r.tui_100_off,
+        r.tui_1000_auto,
+        r.tui_1000_off,
+    };
+    try w.writeAll("\"tui_render\":[");
+    for (tui_cases, 0..) |tc, i| {
+        if (i > 0) try w.writeByte(',');
+        try w.print(
+            "{{\"turns\":{d},\"fold_mode\":\"{s}\",\"samples\":{d},\"visual_rows\":{d},\"frame_allocs\":{d},\"peak_frame_bytes\":{d},\"wall_p50_ns\":{d},\"wall_p95_ns\":{d},\"wall_p99_ns\":{d},\"cpu_p50_ns\":{d},\"cpu_p95_ns\":{d},\"cpu_p99_ns\":{d}}}",
+            .{
+                tc.turns,
+                @tagName(tc.fold_mode),
+                tc.samples,
+                tc.visual_rows,
+                tc.frame_allocs,
+                tc.peak_frame_bytes,
+                tc.wall_p50_ns,
+                tc.wall_p95_ns,
+                tc.wall_p99_ns,
+                tc.cpu_p50_ns,
+                tc.cpu_p95_ns,
+                tc.cpu_p99_ns,
+            },
+        );
+    }
+    try w.writeAll("]}\n");
 }
