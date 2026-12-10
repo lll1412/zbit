@@ -2463,10 +2463,16 @@ fn scanSkillsDir(
     }
 }
 
+fn isStrictDescendantPath(candidate: []const u8, ancestor: []const u8) bool {
+    if (ancestor.len == 0 or candidate.len <= ancestor.len) return false;
+    if (!std.mem.startsWith(u8, candidate, ancestor)) return false;
+    return ancestor[ancestor.len - 1] == '/' or candidate[ancestor.len] == '/';
+}
+
 fn scanSkillsInto(mgr: *const ExtManager, io: std.Io, out: *std.ArrayList(SkillEntry)) !void {
     const l0 = mgr.l0;
 
-    // Precedence: <cwd>/.zbit/skills (trusted only) -> <cwd>/.agents/skills -> <global_dir>/skills -> <home_dir>/.agents/skills
+    // Precedence: <cwd>/.zbit/skills (trusted only) -> <cwd>/.agents/skills -> ancestor <dir>/.agents/skills (under home) -> <global_dir>/skills -> <home_dir>/.agents/skills
     if (mgr.trusted and mgr.cwd.len > 0) {
         const p_zbit = try std.fs.path.join(l0, &.{ mgr.cwd, ".zbit", "skills" });
         defer l0.free(p_zbit);
@@ -2477,6 +2483,27 @@ fn scanSkillsInto(mgr: *const ExtManager, io: std.Io, out: *std.ArrayList(SkillE
         const p_agents = try std.fs.path.join(l0, &.{ mgr.cwd, ".agents", "skills" });
         defer l0.free(p_agents);
         try scanSkillsDir(l0, io, p_agents, .project, out);
+    }
+
+    if (mgr.cwd.len > 0 and mgr.home_dir.len > 0) {
+        var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+        var home_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const abs_cwd_n = std.Io.Dir.cwd().realPathFile(io, mgr.cwd, &cwd_buf) catch 0;
+        const abs_home_n = std.Io.Dir.cwd().realPathFile(io, mgr.home_dir, &home_buf) catch 0;
+        if (abs_cwd_n > 0 and abs_home_n > 0) {
+            const abs_cwd = cwd_buf[0..abs_cwd_n];
+            const abs_home = home_buf[0..abs_home_n];
+            if (isStrictDescendantPath(abs_cwd, abs_home)) {
+                var cur_opt = std.fs.path.dirname(abs_cwd);
+                while (cur_opt) |anc| {
+                    if (!isStrictDescendantPath(anc, abs_home)) break;
+                    const anc_agents = try std.fs.path.join(l0, &.{ anc, ".agents", "skills" });
+                    defer l0.free(anc_agents);
+                    try scanSkillsDir(l0, io, anc_agents, .project, out);
+                    cur_opt = std.fs.path.dirname(anc);
+                }
+            }
+        }
     }
 
     if (mgr.global_dir.len > 0) {
@@ -3268,4 +3295,67 @@ test "ConfigStore loads flat dotted keys and round-trips tui.theme, permission_m
     try std.testing.expectEqual(RunningQueueMode.steer, ext2.config.running_queue_mode);
     try std.testing.expectEqual(PermissionMode.accept_edits, ext2.config.permission_mode);
     try std.testing.expectEqualStrings("https://roundtrip.example/v1", ext2.config.effectiveEndpoint());
+}
+
+test "scanSkillsInto discovers skills across cwd, ancestor workspace, global_dir, and home_dir with precedence" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const base = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(base);
+
+    const home = try std.fs.path.join(gpa, &.{ base, "home" });
+    defer gpa.free(home);
+    const ws = try std.fs.path.join(gpa, &.{ home, "workspace" });
+    defer gpa.free(ws);
+    const sub = try std.fs.path.join(gpa, &.{ ws, "apps", "demo" });
+    defer gpa.free(sub);
+    const gdir = try std.fs.path.join(gpa, &.{ base, "global_cfg" });
+    defer gpa.free(gdir);
+
+    const p_sub_skill = try std.fs.path.join(gpa, &.{ sub, ".agents", "skills", "sub-skill" });
+    defer gpa.free(p_sub_skill);
+    const p_ws_skill = try std.fs.path.join(gpa, &.{ ws, ".agents", "skills", "ws-skill" });
+    defer gpa.free(p_ws_skill);
+    const p_shared_ws = try std.fs.path.join(gpa, &.{ ws, ".agents", "skills", "shared-skill" });
+    defer gpa.free(p_shared_ws);
+    const p_home_skill = try std.fs.path.join(gpa, &.{ home, ".agents", "skills", "home-skill" });
+    defer gpa.free(p_home_skill);
+    const p_shared_home = try std.fs.path.join(gpa, &.{ home, ".agents", "skills", "shared-skill" });
+    defer gpa.free(p_shared_home);
+    const p_global_skill = try std.fs.path.join(gpa, &.{ gdir, "skills", "global-skill" });
+    defer gpa.free(p_global_skill);
+
+    const dirs = [_][]const u8{ p_sub_skill, p_ws_skill, p_shared_ws, p_home_skill, p_shared_home, p_global_skill };
+    for (dirs) |d| {
+        try std.Io.Dir.cwd().createDirPath(io, d);
+    }
+
+    const specs = [_]struct { dir: []const u8, body: []const u8 }{
+        .{ .dir = p_sub_skill, .body = "---\nname: sub-skill\ndescription: from sub\n---\nbody\n" },
+        .{ .dir = p_ws_skill, .body = "---\nname: ws-skill\ndescription: from ws\n---\nbody\n" },
+        .{ .dir = p_shared_ws, .body = "---\nname: shared-skill\ndescription: ws wins\n---\nbody\n" },
+        .{ .dir = p_home_skill, .body = "---\nname: home-skill\ndescription: from home\n---\nbody\n" },
+        .{ .dir = p_shared_home, .body = "---\nname: shared-skill\ndescription: home loses\n---\nbody\n" },
+        .{ .dir = p_global_skill, .body = "---\nname: global-skill\ndescription: from global\n---\nbody\n" },
+    };
+    for (specs) |sp| {
+        const fpath = try std.fs.path.join(gpa, &.{ sp.dir, "SKILL.md" });
+        defer gpa.free(fpath);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = fpath, .data = sp.body });
+    }
+
+    var ext = try ExtManager.load(gpa, io, sub, false, .{ .home_dir = home, .global_dir = gdir });
+    defer ext.deinit();
+
+    try std.testing.expectEqual(@as(usize, 5), ext.skills.items.len);
+    try std.testing.expect(ext.findSkill("sub-skill") != null);
+    try std.testing.expect(ext.findSkill("ws-skill") != null);
+    try std.testing.expect(ext.findSkill("home-skill") != null);
+    try std.testing.expect(ext.findSkill("global-skill") != null);
+    const shared = ext.findSkill("shared-skill").?;
+    try std.testing.expectEqualStrings("ws wins", shared.description);
+    try std.testing.expectEqual(ConfigSource.project, shared.source);
 }

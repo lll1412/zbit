@@ -884,7 +884,7 @@ fn dispatchCommand(
             try stdout.interface.flush();
             return code;
         },
-        .ext => |e| return execExtCmd(gpa, io, e.action, e.target, e.cwd, e.json_mode),
+        .ext => |e| return execExtCmd(gpa, io, env_map, e.action, e.target, e.cwd, e.json_mode),
         .daemon => |d| {
             try execDaemonRpc(gpa, io, env_map, d.cwd);
             return serve_mod.ExitCode.ok;
@@ -963,6 +963,7 @@ fn loadRuntimeExt(
     return ext_mod.ExtManager.load(gpa, io, cwd, trusted, .{
         .explicit_trust = trusted,
         .global_dir = cfg_dir,
+        .home_dir = env_map.get("HOME"),
         .env_pairs = env_buf[0..env_n],
         .endpoint_override = if (opts.endpoint_explicit) opts.endpoint else null,
         .api_key = if (opts.api_key.len > 0) opts.api_key else null,
@@ -1761,12 +1762,13 @@ fn execAuthCmd(
 fn execExtCmd(
     gpa: std.mem.Allocator,
     io: std.Io,
+    env_map: *std.process.Environ.Map,
     action: ExtAction,
     target: []const u8,
     cwd: []const u8,
     json_mode: bool,
 ) !u8 {
-    var ext = try ext_mod.ExtManager.load(gpa, io, cwd, false, .{});
+    var ext = try loadRuntimeExt(gpa, io, env_map, cwd, try lookupPersistedTrust(gpa, io, env_map, cwd), .{});
     defer ext.deinit();
 
     var out_buf: [4096]u8 = undefined;
