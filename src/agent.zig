@@ -1266,6 +1266,14 @@ pub const Session = struct {
         }
     }
 
+    /// 运行时更新全局配置项并可选持久化（受 V3-Model 5 与策略锁约束）。
+    pub fn setConfigKey(self: *Session, key: []const u8, value: []const u8, persist: bool) !void {
+        try self.ext.config.setKey(key, value, .cli);
+        if (persist) {
+            try self.ext.config.saveGlobalConfig(self.io);
+        }
+    }
+
     fn hasCliModelOverride(self: *const Session) bool {
         if (self.ext.config.provenance.get("model")) |prov| {
             return prov.source == .cli;

@@ -773,10 +773,19 @@ pub const RpcDispatcher = struct {
             try std.json.Stringify.encodeJsonString(self.session.cfg.model, .{}, &w.writer);
             try w.writer.writeAll(",\"endpoint\":");
             try std.json.Stringify.encodeJsonString(self.session.cfg.endpoint_url, .{}, &w.writer);
+            const perm_str: []const u8 = if (self.session.ext.config.permission_mode == .accept_edits)
+                "accept-edits"
+            else
+                @tagName(self.session.ext.config.permission_mode);
             try w.writer.print(
-                ",\"effort\":\"{s}\",\"context_window\":{d},\"max_steps_per_turn\":{d},\"max_tokens_output\":{d},\"supports_vision\":{},\"supports_reasoning\":{},\"trusted\":{},\"branch_generation\":{d}}}",
+                ",\"effort\":\"{s}\",\"tui_theme\":\"{s}\",\"tui_screen_mode\":\"{s}\",\"tui_mouse\":{},\"permission_mode\":\"{s}\",\"running_queue_mode\":\"{s}\",\"context_window\":{d},\"max_steps_per_turn\":{d},\"max_tokens_output\":{d},\"supports_vision\":{},\"supports_reasoning\":{},\"trusted\":{},\"branch_generation\":{d}}}",
                 .{
                     @tagName(self.session.active_effort),
+                    @tagName(self.session.ext.config.tui_theme),
+                    if (self.session.ext.config.tui_screen_mode == .alt) "alt" else "inline",
+                    self.session.ext.config.tui_mouse,
+                    perm_str,
+                    @tagName(self.session.ext.config.running_queue_mode),
                     self.session.cfg.context_window,
                     self.session.cfg.max_steps_per_turn,
                     self.session.active_max_output_tokens,
@@ -786,6 +795,33 @@ pub const RpcDispatcher = struct {
                     self.session.branch_generation,
                 },
             );
+            return .{ .response_json = try formatRpcResult(l0, id, w.written()) };
+        }
+
+        if (std.mem.eql(u8, method, "config/set")) {
+            if (!self.role.canMutate()) {
+                return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.policy_denied, "observer cannot modify config") };
+            }
+            const key = getStringParam(params_obj, "key") orelse {
+                return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.invalid_params, "missing key") };
+            };
+            const val = getStringParam(params_obj, "value") orelse {
+                return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.invalid_params, "missing value") };
+            };
+            const persist = getBoolParam(params_obj, "persist") orelse true;
+            self.session.setConfigKey(key, val, persist) catch |err| switch (err) {
+                error.PolicyLocked => return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.policy_denied, "policy locked") },
+                else => return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.invalid_params, @errorName(err)) },
+            };
+            const red_val = (try self.session.ext.config.getAlloc(l0, key)) orelse try l0.dupe(u8, val);
+            defer l0.free(red_val);
+            var w: std.Io.Writer.Allocating = .init(l0);
+            defer w.deinit();
+            try w.writer.writeAll("{\"ok\":true,\"key\":");
+            try std.json.Stringify.encodeJsonString(key, .{}, &w.writer);
+            try w.writer.writeAll(",\"value\":");
+            try std.json.Stringify.encodeJsonString(red_val, .{}, &w.writer);
+            try w.writer.writeByte('}');
             return .{ .response_json = try formatRpcResult(l0, id, w.written()) };
         }
 
@@ -1920,6 +1956,21 @@ test "RPC provider/get, provider/set, models/refresh, models/list, model/select 
     defer gpa.free(get_out.response_json);
     try std.testing.expect(std.mem.indexOf(u8, get_out.response_json, "\"has_api_key\":true") != null);
     try std.testing.expect(std.mem.indexOf(u8, get_out.response_json, "sk-rpc-999") == null);
+
+    // config/set tui.theme -> light, policy rejection for wal.fsync_mode, and config/get visibility
+    const cfg_set_out = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"config/set\",\"params\":{\"key\":\"tui.theme\",\"value\":\"light\",\"persist\":false}}");
+    defer gpa.free(cfg_set_out.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, cfg_set_out.response_json, "\"value\":\"light\"") != null);
+
+    const cfg_lock_out = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"config/set\",\"params\":{\"key\":\"wal.fsync_mode\",\"value\":\"none\",\"persist\":false}}");
+    defer gpa.free(cfg_lock_out.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, cfg_lock_out.response_json, "-32003") != null);
+
+    const cfg_get_out = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"config/get\",\"params\":{}}");
+    defer gpa.free(cfg_get_out.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, cfg_get_out.response_json, "\"tui_theme\":\"light\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cfg_get_out.response_json, "\"permission_mode\":") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cfg_get_out.response_json, "\"running_queue_mode\":") != null);
 
     try group.await(io);
 }

@@ -455,7 +455,18 @@ pub const ConfigStore = struct {
         try std.json.Stringify.encodeJsonString(self.endpoint, .{}, &w.writer);
         try w.writer.writeAll("},\"model\":");
         try std.json.Stringify.encodeJsonString(self.model, .{}, &w.writer);
-        try w.writer.print(",\"effort\":\"{s}\"}}\n", .{@tagName(self.effort)});
+        try w.writer.print(
+            ",\"effort\":\"{s}\",\"permission_mode\":\"{s}\",\"sandbox\":\"{s}\",\"tui\":{{\"theme\":\"{s}\",\"screen_mode\":\"{s}\",\"mouse\":{}}},\"input\":{{\"running_queue_mode\":\"{s}\"}}}}\n",
+            .{
+                @tagName(self.effort),
+                @tagName(self.permission_mode),
+                @tagName(self.sandbox),
+                @tagName(self.tui_theme),
+                if (self.tui_screen_mode == .alt) "alt" else "inline",
+                self.tui_mouse,
+                @tagName(self.running_queue_mode),
+            },
+        );
         try writeAtomicTextFile(io, self.global_config_path, w.written(), false);
 
         if (self.api_key.len > 0) {
@@ -1607,6 +1618,37 @@ fn mergeJsonObject(store: *ConfigStore, obj: std.json.ObjectMap, source: ConfigS
     if (getJsonStr(obj, "sandbox")) |v| try applyKeyIgnorePolicy(store, "sandbox", v, source);
     if (getJsonBool(obj, "speculative_enabled")) |b| {
         try applyKeyIgnorePolicy(store, "speculative_enabled", if (b) "true" else "false", source);
+    }
+
+    // Flat dotted keys (backward compatibility with `{"tui.theme":"light"}` etc.)
+    if (getJsonStr(obj, "tui.theme")) |v| try applyKeyIgnorePolicy(store, "tui.theme", v, source);
+    if (getJsonStr(obj, "tui.screen_mode")) |v| try applyKeyIgnorePolicy(store, "tui.screen_mode", v, source);
+    if (getJsonBool(obj, "tui.mouse")) |b| {
+        try applyKeyIgnorePolicy(store, "tui.mouse", if (b) "true" else "false", source);
+    } else if (getJsonStr(obj, "tui.mouse")) |v| {
+        try applyKeyIgnorePolicy(store, "tui.mouse", v, source);
+    }
+    if (getJsonStr(obj, "input.running_queue_mode")) |v| try applyKeyIgnorePolicy(store, "input.running_queue_mode", v, source);
+    if (getJsonStr(obj, "provider.base_url")) |v| try applyKeyIgnorePolicy(store, "provider.base_url", v, source);
+    if (getJsonStr(obj, "provider.api_key")) |v| try applyKeyIgnorePolicy(store, "provider.api_key", v, source);
+    if (getJsonStr(obj, "llm.endpoint")) |v| try applyKeyIgnorePolicy(store, "llm.endpoint", v, source);
+    if (getJsonStr(obj, "llm.api_key")) |v| try applyKeyIgnorePolicy(store, "llm.api_key", v, source);
+    if (getJsonStr(obj, "llm.proxy")) |v| try applyKeyIgnorePolicy(store, "llm.proxy", v, source);
+    if (getJsonStr(obj, "wal.fsync_mode")) |v| try applyKeyIgnorePolicy(store, "wal.fsync_mode", v, source);
+    if (getJsonBool(obj, "compaction.enabled")) |b| {
+        try applyKeyIgnorePolicy(store, "compaction.enabled", if (b) "true" else "false", source);
+    } else if (getJsonStr(obj, "compaction.enabled")) |v| {
+        try applyKeyIgnorePolicy(store, "compaction.enabled", v, source);
+    }
+    if (getJsonBool(obj, "hooks.enabled")) |b| {
+        try applyKeyIgnorePolicy(store, "hooks.enabled", if (b) "true" else "false", source);
+    } else if (getJsonStr(obj, "hooks.enabled")) |v| {
+        try applyKeyIgnorePolicy(store, "hooks.enabled", v, source);
+    }
+    if (getJsonBool(obj, "mcp.enabled")) |b| {
+        try applyKeyIgnorePolicy(store, "mcp.enabled", if (b) "true" else "false", source);
+    } else if (getJsonStr(obj, "mcp.enabled")) |v| {
+        try applyKeyIgnorePolicy(store, "mcp.enabled", v, source);
     }
 
     if (obj.get("provider")) |prov_val| {
@@ -3190,4 +3232,34 @@ test "ConfigStore maps OPENAI_BASE_URL/provider.base_url, persists 0600 credenti
     defer gpa.free(saved);
     try std.testing.expect(std.mem.indexOf(u8, saved, "https://api.example.com/v1") != null);
     try std.testing.expect(std.mem.indexOf(u8, saved, "sk-live-secret-1234") == null);
+}
+
+test "ConfigStore loads flat dotted keys and round-trips tui.theme, permission_mode, and queue mode via saveGlobalConfig" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const gdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "flat_cfg" });
+    defer gpa.free(gdir);
+    try std.Io.Dir.cwd().createDirPath(io, gdir);
+    const gcfg = try std.fs.path.join(gpa, &.{ gdir, "config.json" });
+    defer gpa.free(gcfg);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = gcfg, .data = "{\"tui.theme\":\"light\",\"input.running_queue_mode\":\"steer\"}\n" });
+
+    var ext1 = try ExtManager.load(gpa, io, "/tmp/no_proj", false, .{ .global_dir = gdir });
+    defer ext1.deinit();
+    try std.testing.expectEqual(TuiTheme.light, ext1.config.tui_theme);
+    try std.testing.expectEqual(RunningQueueMode.steer, ext1.config.running_queue_mode);
+
+    try ext1.config.setKey("permission_mode", "accept-edits", .global);
+    try ext1.config.setKey("provider.base_url", "https://roundtrip.example/v1", .global);
+    try ext1.config.saveGlobalConfig(io);
+
+    var ext2 = try ExtManager.load(gpa, io, "/tmp/no_proj", false, .{ .global_dir = gdir });
+    defer ext2.deinit();
+    try std.testing.expectEqual(TuiTheme.light, ext2.config.tui_theme);
+    try std.testing.expectEqual(RunningQueueMode.steer, ext2.config.running_queue_mode);
+    try std.testing.expectEqual(PermissionMode.accept_edits, ext2.config.permission_mode);
+    try std.testing.expectEqualStrings("https://roundtrip.example/v1", ext2.config.effectiveEndpoint());
 }

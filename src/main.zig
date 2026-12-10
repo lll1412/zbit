@@ -1206,24 +1206,14 @@ fn execConfigCmd(
             return serve_mod.ExitCode.ok;
         },
         .get => {
-            if (isProviderConfigKey(key)) {
-                var ext = try loadRuntimeExt(gpa, io, env_map, ".", false, .{});
-                defer ext.deinit();
-                if (try ext.config.getAlloc(gpa, key)) |val| {
-                    defer gpa.free(val);
-                    try out.print("{s}\n", .{val});
-                    return serve_mod.ExitCode.ok;
-                }
-            }
-            var map = try loadSimpleKvJson(gpa, io, cfg_path);
-            defer freeKvMap(gpa, &map);
-            const val = map.get(key) orelse defaultConfigValue(key) orelse return serve_mod.ExitCode.runtime_error;
-            if (isApiKeyConfigKey(key)) {
-                try out.print("{s}\n", .{if (val.len > 0) ext_mod.redacted_marker else ""});
-            } else {
+            var ext = try loadRuntimeExt(gpa, io, env_map, ".", try lookupPersistedTrust(gpa, io, env_map, "."), .{});
+            defer ext.deinit();
+            if (try ext.config.getAlloc(gpa, key)) |val| {
+                defer gpa.free(val);
                 try out.print("{s}\n", .{val});
+                return serve_mod.ExitCode.ok;
             }
-            return serve_mod.ExitCode.ok;
+            return serve_mod.ExitCode.runtime_error;
         },
         .set => {
             if (isPolicyLockedConfigKey(key)) {
@@ -1238,52 +1228,49 @@ fn execConfigCmd(
                 try out.writeAll("provider.auth=api_key\n");
                 return serve_mod.ExitCode.ok;
             }
-            if (isProviderConfigKey(key) or std.mem.eql(u8, key, "model") or std.mem.eql(u8, key, "effort")) {
-                var ext = try loadRuntimeExt(gpa, io, env_map, ".", false, .{});
-                defer ext.deinit();
-                ext.config.setKey(key, value, .global) catch |err| switch (err) {
-                    error.PolicyLocked => return serve_mod.ExitCode.policy_denied,
-                    error.OAuthNotImplemented => {
-                        try err_out.writeAll("OAuth not implemented yet\n");
-                        return serve_mod.ExitCode.cli_error;
-                    },
-                    else => return err,
-                };
-                try ext.config.saveGlobalConfig(io);
-                if (isApiKeyConfigKey(key)) {
-                    try out.print("{s}={s}\n", .{ key, ext_mod.redacted_marker });
-                } else {
-                    try out.print("{s}={s}\n", .{ key, value });
-                }
-                return serve_mod.ExitCode.ok;
+            var ext = try loadRuntimeExt(gpa, io, env_map, ".", try lookupPersistedTrust(gpa, io, env_map, "."), .{});
+            defer ext.deinit();
+            ext.config.setKey(key, value, .global) catch |err| switch (err) {
+                error.PolicyLocked => {
+                    try err_out.print("policy_denied: '{s}' is locked by core invariant (exit 77)\n", .{key});
+                    return serve_mod.ExitCode.policy_denied;
+                },
+                error.OAuthNotImplemented => {
+                    try err_out.writeAll("OAuth not implemented yet\n");
+                    return serve_mod.ExitCode.cli_error;
+                },
+                error.InvalidConfigValue, error.UnknownConfigKey => {
+                    try err_out.print("invalid config key or value: {s}={s}\n", .{ key, value });
+                    return serve_mod.ExitCode.cli_error;
+                },
+                else => return err,
+            };
+            try ext.config.saveGlobalConfig(io);
+            if (isApiKeyConfigKey(key)) {
+                try out.print("{s}={s}\n", .{ key, ext_mod.redacted_marker });
+            } else {
+                try out.print("{s}={s}\n", .{ key, value });
             }
-            var map = try loadSimpleKvJson(gpa, io, cfg_path);
-            defer freeKvMap(gpa, &map);
-            if (map.fetchRemove(key)) |old| {
-                gpa.free(old.key);
-                gpa.free(old.value);
-            }
-            try map.put(gpa, try gpa.dupe(u8, key), try gpa.dupe(u8, value));
-            try saveSimpleKvJson(gpa, io, cfg_path, &map);
-            try out.print("{s}={s}\n", .{ key, value });
             return serve_mod.ExitCode.ok;
         },
         .unset => {
-            var map = try loadSimpleKvJson(gpa, io, cfg_path);
-            defer freeKvMap(gpa, &map);
-            if (map.fetchRemove(key)) |old| {
-                gpa.free(old.key);
-                gpa.free(old.value);
-                try saveSimpleKvJson(gpa, io, cfg_path, &map);
-            }
+            var ext = try loadRuntimeExt(gpa, io, env_map, ".", try lookupPersistedTrust(gpa, io, env_map, "."), .{});
+            defer ext.deinit();
+            ext.config.unsetKey(key) catch |err| switch (err) {
+                error.PolicyLocked => return serve_mod.ExitCode.policy_denied,
+                error.UnknownConfigKey => {
+                    try err_out.print("unknown config key: {s}\n", .{key});
+                    return serve_mod.ExitCode.cli_error;
+                },
+                else => return err,
+            };
+            try ext.config.saveGlobalConfig(io);
             try out.print("unset {s}\n", .{key});
             return serve_mod.ExitCode.ok;
         },
         .list, .explain => {
-            var ext = try loadRuntimeExt(gpa, io, env_map, ".", false, .{});
+            var ext = try loadRuntimeExt(gpa, io, env_map, ".", try lookupPersistedTrust(gpa, io, env_map, "."), .{});
             defer ext.deinit();
-            var map = try loadSimpleKvJson(gpa, io, cfg_path);
-            defer freeKvMap(gpa, &map);
             const keys = [_][]const u8{
                 "model",          "effort",    "permission_mode", "sandbox",   "llm.endpoint",
                 "llm.api_key",    "tui.theme", "tui.screen_mode", "tui.mouse", "input.running_queue_mode",
@@ -1291,24 +1278,14 @@ fn execConfigCmd(
             };
             for (keys) |k| {
                 if (key.len > 0 and !std.mem.eql(u8, key, k)) continue;
-                if (std.mem.eql(u8, k, "llm.endpoint") or std.mem.eql(u8, k, "llm.api_key") or std.mem.eql(u8, k, "model") or std.mem.eql(u8, k, "effort")) {
-                    if (try ext.config.explainAlloc(gpa, k)) |ex| {
-                        defer gpa.free(ex.value);
-                        if (action == .explain) {
-                            try out.print("{s} = {s} [source={s}]\n", .{ k, ex.value, @tagName(ex.source) });
-                        } else {
-                            try out.print("{s}={s}\n", .{ k, ex.value });
-                        }
-                        continue;
+                if (try ext.config.explainAlloc(gpa, k)) |ex| {
+                    defer gpa.free(ex.value);
+                    const src = if (isPolicyLockedConfigKey(k)) "policy(locked)" else @tagName(ex.source);
+                    if (action == .explain) {
+                        try out.print("{s} = {s} [source={s}]\n", .{ k, ex.value, src });
+                    } else {
+                        try out.print("{s}={s}\n", .{ k, ex.value });
                     }
-                }
-                const over = map.get(k);
-                const val = over orelse defaultConfigValue(k) orelse "";
-                const src = if (isPolicyLockedConfigKey(k)) "policy(locked)" else if (over != null) "global" else "default";
-                if (action == .explain) {
-                    try out.print("{s} = {s} [source={s}]\n", .{ k, val, src });
-                } else {
-                    try out.print("{s}={s}\n", .{ k, val });
                 }
             }
             return serve_mod.ExitCode.ok;
@@ -1809,4 +1786,36 @@ test "provider CLI flags (--base-url, --api-key, --effort off), provider config 
     try std.testing.expect(mock.saw_auth);
     try std.testing.expect(std.mem.indexOf(u8, out_w.written(), "\"id\":\"gpt-4o\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, out_w.written(), "\"context_window\":128000") != null);
+}
+
+test "zbit config set preserves tui.theme across subsequent provider.base_url writes" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const cfg_dir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "unified_cfg" });
+    defer gpa.free(cfg_dir);
+    var env_map: std.process.Environ.Map = .init(gpa);
+    defer env_map.deinit();
+    try env_map.put("ZBIT_CONFIG_DIR", cfg_dir);
+
+    var out_w: std.Io.Writer.Allocating = .init(gpa);
+    defer out_w.deinit();
+    var err_w: std.Io.Writer.Allocating = .init(gpa);
+    defer err_w.deinit();
+
+    try std.testing.expectEqual(
+        serve_mod.ExitCode.ok,
+        try execConfigCmd(gpa, io, &env_map, .set, "tui.theme", "light", false, &out_w.writer, &err_w.writer),
+    );
+    try std.testing.expectEqual(
+        serve_mod.ExitCode.ok,
+        try execConfigCmd(gpa, io, &env_map, .set, "provider.base_url", "https://api.example.com/v1", false, &out_w.writer, &err_w.writer),
+    );
+
+    var ext = try loadRuntimeExt(gpa, io, &env_map, ".", false, .{});
+    defer ext.deinit();
+    try std.testing.expectEqual(ext_mod.TuiTheme.light, ext.config.tui_theme);
+    try std.testing.expectEqualStrings("https://api.example.com/v1", ext.config.effectiveEndpoint());
 }
