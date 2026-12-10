@@ -10,11 +10,871 @@ const agent = @import("agent.zig");
 
 // ════════════════ § 1 公共 API ════════════════
 
+pub const ExitCode = struct {
+    pub const ok: u8 = 0;
+    pub const runtime_error: u8 = 1;
+    pub const cli_error: u8 = 2;
+    pub const wal_corrupt: u8 = 70;
+    pub const session_locked: u8 = 75;
+    pub const policy_denied: u8 = 77;
+    pub const outcome_unknown: u8 = 78;
+    pub const budget_exceeded: u8 = 79;
+    pub const sigint: u8 = 130;
+};
+
+pub const RpcErrorCode = struct {
+    pub const invalid_request: i32 = -32600;
+    pub const method_not_found: i32 = -32601;
+    pub const invalid_params: i32 = -32602;
+    pub const policy_denied: i32 = -32003;
+    pub const outcome_unknown: i32 = -32005;
+    pub const session_locked: i32 = -32008;
+    pub const wal_corrupt: i32 = -32009;
+    pub const stale_branch_gen: i32 = -32010;
+};
+
 pub const ClientRole = enum {
     observer,
     controller,
     approver,
     admin,
+
+    pub fn canMutate(self: ClientRole) bool {
+        return self != .observer;
+    }
+
+    pub fn canApprove(self: ClientRole) bool {
+        return self == .approver or self == .admin;
+    }
+};
+
+pub const SubscriberState = enum {
+    catching_up,
+    online,
+    lagged,
+};
+
+pub const ApprovalStatus = enum {
+    pending,
+    approved_once,
+    approved_session,
+    denied,
+    timed_out,
+};
+
+pub const PendingApproval = struct {
+    approval_id: u64,
+    branch_generation: u32,
+    tool_name: []const u8, // owned_transfer when returned in SubscribeSnapshot / SubscriberHandle
+    args_sha256: [32]u8 = @splat(0),
+    status: ApprovalStatus = .pending,
+};
+
+pub const ApprovalResolveResult = struct {
+    already_resolved: bool,
+    status: ApprovalStatus,
+    resolved_seq: u64,
+};
+
+pub const HubEvent = struct {
+    seq: u64,
+    branch_generation: u32,
+    payload_json: []u8, // owned_transfer
+};
+
+pub const SubscriberHandle = struct {
+    sub_id: u64,
+    snapshot_at_seq: u64,
+    core_seq: u64,
+    state: SubscriberState,
+    pending_approvals: []PendingApproval, // owned_transfer
+
+    pub fn deinit(self: *SubscriberHandle, alloc: std.mem.Allocator) void {
+        for (self.pending_approvals) |pa| {
+            alloc.free(pa.tool_name);
+        }
+        alloc.free(self.pending_approvals);
+        self.pending_approvals = &.{};
+    }
+};
+
+pub const CatchUpPage = struct {
+    events: []HubEvent, // owned_transfer
+    state: SubscriberState,
+    cursor: u64,
+    core_seq: u64,
+    has_more: bool,
+
+    pub fn deinit(self: *CatchUpPage, alloc: std.mem.Allocator) void {
+        for (self.events) |ev| {
+            alloc.free(ev.payload_json);
+        }
+        alloc.free(self.events);
+        self.events = &.{};
+    }
+};
+
+/// V3-Model 3 原子快照切点、分页 catching_up 追赶、慢订阅者隔离、RBAC 审批与 client_op_id 幂等去重中枢。
+pub const SubscriptionHub = struct {
+    l0: std.mem.Allocator,
+    io: std.Io,
+    mutex: std.Io.Mutex = .init,
+    core_seq: u64 = 0,
+    branch_generation: u32 = 0,
+    default_queue_cap: usize = 64,
+    next_sub_id: u64 = 1,
+    history: std.ArrayList(HubEvent) = .empty,
+    subscribers: std.ArrayList(SubscriberSlot) = .empty,
+    pending_approvals: std.ArrayList(OwnedApproval) = .empty,
+    resolved_approvals: std.AutoHashMapUnmanaged(u64, ResolvedApproval) = .empty,
+    client_op_cache: std.StringHashMapUnmanaged([]u8) = .empty,
+    session_state: std.StringHashMapUnmanaged(StateEntry) = .empty,
+    question_answers: std.StringHashMapUnmanaged([]u8) = .empty,
+
+    pub fn init(l0: std.mem.Allocator, io: std.Io, default_queue_cap: usize) SubscriptionHub {
+        return .{
+            .l0 = l0,
+            .io = io,
+            .default_queue_cap = if (default_queue_cap == 0) 1 else default_queue_cap,
+        };
+    }
+
+    pub fn deinit(self: *SubscriptionHub) void {
+        for (self.history.items) |ev| self.l0.free(ev.payload_json);
+        self.history.deinit(self.l0);
+
+        for (self.subscribers.items) |*sub| {
+            for (sub.live_queue.items) |ev| self.l0.free(ev.payload_json);
+            sub.live_queue.deinit(self.l0);
+        }
+        self.subscribers.deinit(self.l0);
+
+        for (self.pending_approvals.items) |pa| self.l0.free(pa.tool_name);
+        self.pending_approvals.deinit(self.l0);
+        self.resolved_approvals.deinit(self.l0);
+
+        var op_it = self.client_op_cache.iterator();
+        while (op_it.next()) |e| {
+            self.l0.free(e.key_ptr.*);
+            self.l0.free(e.value_ptr.*);
+        }
+        self.client_op_cache.deinit(self.l0);
+
+        var st_it = self.session_state.iterator();
+        while (st_it.next()) |e| {
+            self.l0.free(e.key_ptr.*);
+            self.l0.free(e.value_ptr.value_json);
+        }
+        self.session_state.deinit(self.l0);
+
+        var qa_it = self.question_answers.iterator();
+        while (qa_it.next()) |e| {
+            self.l0.free(e.key_ptr.*);
+            self.l0.free(e.value_ptr.*);
+        }
+        self.question_answers.deinit(self.l0);
+    }
+
+    /// 原子追加新事件并扇出到所有在线订阅者；慢订阅者队满直接标为 lagged，绝不阻塞核心。
+    /// copied_by_callee: payload_json 会被内部复制并脱敏。
+    pub fn publishEvent(self: *SubscriptionHub, seq_opt: u64, branch_generation: u32, payload_json: []const u8) !u64 {
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.publishEventLocked(seq_opt, branch_generation, payload_json);
+    }
+
+    /// V3-Model 3：在同一锁内原子取得 snapshot_at_seq = H 与待决审批快照，并登记从 H+1 起的新事件订阅。
+    /// 若 from_seq < H，进入 catching_up；只有通过 pollCatchUpPage 追平到最新 core_seq 后才切回 online。
+    pub fn subscribe(self: *SubscriptionHub, out_alloc: std.mem.Allocator, from_seq: u64, role: ClientRole) !SubscriberHandle {
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+
+        const h = self.core_seq;
+        const sub_id = self.next_sub_id;
+        self.next_sub_id += 1;
+
+        const initial_state: SubscriberState = if (from_seq < h) .catching_up else .online;
+        const initial_cursor: u64 = if (from_seq < h) from_seq else h;
+
+        try self.subscribers.append(self.l0, .{
+            .id = sub_id,
+            .role = role,
+            .state = initial_state,
+            .cursor = initial_cursor,
+            .queue_cap = self.default_queue_cap,
+            .live_queue = .empty,
+        });
+
+        var pending = try out_alloc.alloc(PendingApproval, self.pending_approvals.items.len);
+        var copied: usize = 0;
+        errdefer {
+            for (pending[0..copied]) |pa| out_alloc.free(pa.tool_name);
+            out_alloc.free(pending);
+        }
+        for (self.pending_approvals.items, 0..) |pa, i| {
+            pending[i] = .{
+                .approval_id = pa.approval_id,
+                .branch_generation = pa.branch_generation,
+                .tool_name = try out_alloc.dupe(u8, pa.tool_name),
+                .args_sha256 = pa.args_sha256,
+                .status = .pending,
+            };
+            copied += 1;
+        }
+
+        return .{
+            .sub_id = sub_id,
+            .snapshot_at_seq = h,
+            .core_seq = h,
+            .state = initial_state,
+            .pending_approvals = pending,
+        };
+    }
+
+    /// V3-Model 3 持续分页追赶：每次最多返回 min(page_size, queue_cap) 条 history 中 seq > cursor 的事件；
+    /// 即使核心停止产生事件，也只在 cursor >= core_seq 时切回 online，绝不遗漏尾事件。
+    pub fn pollCatchUpPage(self: *SubscriptionHub, sub_id: u64, page_size: usize, out_alloc: std.mem.Allocator) !CatchUpPage {
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+
+        const sub = self.findSubLocked(sub_id) orelse return error.UnknownSubscriber;
+        if (sub.state == .lagged) {
+            for (sub.live_queue.items) |ev| self.l0.free(ev.payload_json);
+            sub.live_queue.clearRetainingCapacity();
+            sub.state = .catching_up;
+        }
+
+        const cap = @max(@as(usize, 1), @min(page_size, sub.queue_cap));
+        var page: std.ArrayList(HubEvent) = .empty;
+        errdefer {
+            for (page.items) |ev| out_alloc.free(ev.payload_json);
+            page.deinit(out_alloc);
+        }
+
+        for (self.history.items) |ev| {
+            if (ev.seq <= sub.cursor) continue;
+            if (page.items.len >= cap) break;
+            try page.append(out_alloc, .{
+                .seq = ev.seq,
+                .branch_generation = ev.branch_generation,
+                .payload_json = try out_alloc.dupe(u8, ev.payload_json),
+            });
+            sub.cursor = ev.seq;
+        }
+
+        const has_more = sub.cursor < self.core_seq;
+        if (!has_more) {
+            sub.state = .online;
+        } else {
+            sub.state = .catching_up;
+        }
+
+        return .{
+            .events = try page.toOwnedSlice(out_alloc),
+            .state = sub.state,
+            .cursor = sub.cursor,
+            .core_seq = self.core_seq,
+            .has_more = has_more,
+        };
+    }
+
+    /// 消费在线订阅者的实时事件队列；若处于 catching_up 或 lagged 则返回 null（客户端需调用 pollCatchUpPage）。
+    pub fn pollLive(self: *SubscriptionHub, sub_id: u64, out_alloc: std.mem.Allocator) !?HubEvent {
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+
+        const sub = self.findSubLocked(sub_id) orelse return error.UnknownSubscriber;
+        if (sub.state != .online) return null;
+        if (sub.live_queue.items.len == 0) return null;
+
+        const ev = sub.live_queue.orderedRemove(0);
+        defer self.l0.free(ev.payload_json);
+        sub.cursor = @max(sub.cursor, ev.seq);
+        return .{
+            .seq = ev.seq,
+            .branch_generation = ev.branch_generation,
+            .payload_json = try out_alloc.dupe(u8, ev.payload_json),
+        };
+    }
+
+    pub fn subscriberState(self: *SubscriptionHub, sub_id: u64) ?SubscriberState {
+        self.mutex.lock(self.io) catch return null;
+        defer self.mutex.unlock(self.io);
+        const sub = self.findSubLocked(sub_id) orelse return null;
+        return sub.state;
+    }
+
+    pub fn subscriberCursor(self: *SubscriptionHub, sub_id: u64) ?u64 {
+        self.mutex.lock(self.io) catch return null;
+        defer self.mutex.unlock(self.io);
+        const sub = self.findSubLocked(sub_id) orelse return null;
+        return sub.cursor;
+    }
+
+    pub fn currentSeq(self: *SubscriptionHub) u64 {
+        self.mutex.lock(self.io) catch return 0;
+        defer self.mutex.unlock(self.io);
+        return self.core_seq;
+    }
+
+    pub fn unsubscribe(self: *SubscriptionHub, sub_id: u64) void {
+        self.mutex.lock(self.io) catch return;
+        defer self.mutex.unlock(self.io);
+        for (self.subscribers.items, 0..) |*sub, idx| {
+            if (sub.id == sub_id) {
+                for (sub.live_queue.items) |ev| self.l0.free(ev.payload_json);
+                sub.live_queue.deinit(self.l0);
+                _ = self.subscribers.orderedRemove(idx);
+                return;
+            }
+        }
+    }
+
+    /// 登记待决审批并广播 approval_required 事件。
+    pub fn registerApproval(
+        self: *SubscriptionHub,
+        approval_id: u64,
+        branch_generation: u32,
+        tool_name: []const u8,
+        args_sha256: [32]u8,
+    ) !u64 {
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+
+        // 若已登记则不重复添加
+        for (self.pending_approvals.items) |pa| {
+            if (pa.approval_id == approval_id) return self.core_seq;
+        }
+        if (self.resolved_approvals.contains(approval_id)) return self.core_seq;
+
+        try self.pending_approvals.append(self.l0, .{
+            .approval_id = approval_id,
+            .branch_generation = branch_generation,
+            .tool_name = try self.l0.dupe(u8, tool_name),
+            .args_sha256 = args_sha256,
+        });
+
+        var w: std.Io.Writer.Allocating = .init(self.l0);
+        defer w.deinit();
+        try w.writer.print("{{\"type\":\"approval_required\",\"approval_id\":{d},\"branch_generation\":{d},\"tool_name\":", .{
+            approval_id,
+            branch_generation,
+        });
+        try std.json.Stringify.encodeJsonString(tool_name, .{}, &w.writer);
+        try w.writer.writeByte('}');
+        return self.publishEventLocked(0, branch_generation, w.written());
+    }
+
+    /// RBAC + 幂等审批响应：observer 与 controller 一律拒绝（error.Forbidden），已决审批原子保持首次结论。
+    pub fn respondApproval(
+        self: *SubscriptionHub,
+        role: ClientRole,
+        approval_id: u64,
+        decision: ApprovalStatus,
+    ) !ApprovalResolveResult {
+        if (!role.canApprove()) return error.Forbidden;
+        if (decision == .pending) return error.InvalidDecision;
+
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+
+        if (self.resolved_approvals.get(approval_id)) |existing| {
+            return .{
+                .already_resolved = true,
+                .status = existing.status,
+                .resolved_seq = existing.seq,
+            };
+        }
+
+        var found_idx: ?usize = null;
+        var found_gen: u32 = self.branch_generation;
+        for (self.pending_approvals.items, 0..) |pa, idx| {
+            if (pa.approval_id == approval_id) {
+                found_idx = idx;
+                found_gen = pa.branch_generation;
+                break;
+            }
+        }
+        if (found_idx) |idx| {
+            const removed = self.pending_approvals.orderedRemove(idx);
+            self.l0.free(removed.tool_name);
+        }
+
+        var w: std.Io.Writer.Allocating = .init(self.l0);
+        defer w.deinit();
+        try w.writer.print("{{\"type\":\"approval_resolved\",\"approval_id\":{d},\"status\":\"{s}\"}}", .{
+            approval_id,
+            @tagName(decision),
+        });
+        const seq = try self.publishEventLocked(0, found_gen, w.written());
+        try self.resolved_approvals.put(self.l0, approval_id, .{ .status = decision, .seq = seq });
+
+        return .{
+            .already_resolved = false,
+            .status = decision,
+            .resolved_seq = seq,
+        };
+    }
+
+    /// 幂等查询：命中 client_op_id 返回 owned_transfer 的历史响应 JSON。
+    pub fn lookupClientOp(self: *SubscriptionHub, out_alloc: std.mem.Allocator, client_op_id: []const u8) !?[]u8 {
+        if (client_op_id.len == 0) return null;
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+        const existing = self.client_op_cache.get(client_op_id) orelse return null;
+        return try out_alloc.dupe(u8, existing);
+    }
+
+    /// 记录 client_op_id 对应响应（copied_by_callee）。
+    pub fn recordClientOp(self: *SubscriptionHub, client_op_id: []const u8, response_json: []const u8) !void {
+        if (client_op_id.len == 0) return;
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.client_op_cache.contains(client_op_id)) return;
+        const k = try self.l0.dupe(u8, client_op_id);
+        errdefer self.l0.free(k);
+        const v = try self.l0.dupe(u8, response_json);
+        errdefer self.l0.free(v);
+        try self.client_op_cache.put(self.l0, k, v);
+    }
+
+    /// 宿主注入命名空间的 session/state_set，带 RBAC 与 branch_generation 代围栏（V3-Model 4）。
+    pub fn setState(
+        self: *SubscriptionHub,
+        role: ClientRole,
+        host_namespace: []const u8,
+        key: []const u8,
+        value_json: []const u8,
+        branch_gen: u32,
+    ) !void {
+        if (!role.canMutate()) return error.Forbidden;
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+        if (branch_gen < self.branch_generation) return error.StaleBranchGeneration;
+
+        const full_key = try self.l0.print("{s}:{s}", .{ host_namespace, key });
+        errdefer self.l0.free(full_key);
+        const val_copy = try self.l0.dupe(u8, value_json);
+        errdefer self.l0.free(val_copy);
+
+        if (self.session_state.fetchRemove(full_key)) |old| {
+            self.l0.free(old.key);
+            self.l0.free(old.value.value_json);
+        }
+        try self.session_state.put(self.l0, full_key, .{
+            .branch_generation = branch_gen,
+            .value_json = val_copy,
+        });
+    }
+
+    pub fn getState(
+        self: *SubscriptionHub,
+        out_alloc: std.mem.Allocator,
+        host_namespace: []const u8,
+        key: []const u8,
+    ) !?[]u8 {
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+        const full_key = try out_alloc.print("{s}:{s}", .{ host_namespace, key });
+        defer out_alloc.free(full_key);
+        const entry = self.session_state.get(full_key) orelse return null;
+        return try out_alloc.dupe(u8, entry.value_json);
+    }
+
+    pub fn recordQuestionAnswer(self: *SubscriptionHub, role: ClientRole, question_id: []const u8, answer: []const u8) !void {
+        if (!role.canMutate()) return error.Forbidden;
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+        const k = try self.l0.dupe(u8, question_id);
+        errdefer self.l0.free(k);
+        const v = try self.l0.dupe(u8, answer);
+        errdefer self.l0.free(v);
+        if (self.question_answers.fetchRemove(k)) |old| {
+            self.l0.free(old.key);
+            self.l0.free(old.value);
+        }
+        try self.question_answers.put(self.l0, k, v);
+    }
+
+    pub fn bumpBranchGeneration(self: *SubscriptionHub, new_gen: u32) void {
+        self.mutex.lock(self.io) catch return;
+        defer self.mutex.unlock(self.io);
+        if (new_gen > self.branch_generation) self.branch_generation = new_gen;
+    }
+
+    fn findSubLocked(self: *SubscriptionHub, sub_id: u64) ?*SubscriberSlot {
+        for (self.subscribers.items) |*sub| {
+            if (sub.id == sub_id) return sub;
+        }
+        return null;
+    }
+
+    fn publishEventLocked(self: *SubscriptionHub, seq_opt: u64, branch_generation: u32, payload_json: []const u8) !u64 {
+        const seq = if (seq_opt != 0 and seq_opt > self.core_seq) seq_opt else self.core_seq + 1;
+        self.core_seq = seq;
+        if (branch_generation > self.branch_generation) {
+            self.branch_generation = branch_generation;
+        }
+
+        const redacted = try redactSecretsForWire(self.l0, payload_json);
+        errdefer self.l0.free(redacted);
+
+        try self.history.append(self.l0, .{
+            .seq = seq,
+            .branch_generation = branch_generation,
+            .payload_json = redacted,
+        });
+
+        for (self.subscribers.items) |*sub| {
+            if (sub.state == .online) {
+                if (sub.live_queue.items.len < sub.queue_cap) {
+                    const dup = try self.l0.dupe(u8, redacted);
+                    errdefer self.l0.free(dup);
+                    try sub.live_queue.append(self.l0, .{
+                        .seq = seq,
+                        .branch_generation = branch_generation,
+                        .payload_json = dup,
+                    });
+                } else {
+                    // 慢订阅者队满：不阻塞核心，标记 lagged，后续由客户端按 catching_up 分页追平
+                    for (sub.live_queue.items) |ev| self.l0.free(ev.payload_json);
+                    sub.live_queue.clearRetainingCapacity();
+                    sub.state = .lagged;
+                }
+            }
+        }
+        return seq;
+    }
+};
+
+pub const RpcDispatchResult = struct {
+    response_json: []u8, // owned_transfer
+    should_stop: bool = false,
+};
+
+/// 统一 JSON-RPC 2.0 请求分发器（服务于 UnixSocketPair、stdio daemon rpc 与单测）。
+pub const RpcDispatcher = struct {
+    session: *agent.Session,
+    hub: *SubscriptionHub,
+    role: ClientRole,
+    host_namespace: []const u8 = "session",
+
+    pub fn dispatchLine(self: *RpcDispatcher, l0: std.mem.Allocator, line: []const u8) !RpcDispatchResult {
+        const parsed = std.json.parseFromSlice(std.json.Value, l0, line, .{ .ignore_unknown_fields = true }) catch {
+            return .{ .response_json = try formatRpcError(l0, 0, RpcErrorCode.invalid_request, "invalid JSON-RPC frame") };
+        };
+        defer parsed.deinit();
+        if (parsed.value != .object) {
+            return .{ .response_json = try formatRpcError(l0, 0, RpcErrorCode.invalid_request, "JSON-RPC payload must be object") };
+        }
+        const obj = parsed.value.object;
+        const id: i64 = if (obj.get("id")) |iv| if (iv == .integer) iv.integer else 0 else 0;
+        const method = if (obj.get("method")) |mv| if (mv == .string) mv.string else "" else "";
+        const params_obj: ?std.json.ObjectMap = if (obj.get("params")) |pv| if (pv == .object) pv.object else null else null;
+
+        const client_op_id = getStringParam(params_obj, "client_op_id") orelse "";
+        if (client_op_id.len > 0) {
+            if (try self.hub.lookupClientOp(l0, client_op_id)) |cached| {
+                defer l0.free(cached);
+                return .{ .response_json = try formatRpcResult(l0, id, cached) };
+            }
+        }
+
+        if (std.mem.eql(u8, method, "initialize")) {
+            const snap = self.hub.currentSeq();
+            const res = try l0.print(
+                "{{\"protocol_version\":1,\"schema_ver\":1,\"role\":\"{s}\",\"snapshot_at_seq\":{d},\"branch_generation\":{d}}}",
+                .{ @tagName(self.role), snap, self.session.branch_generation },
+            );
+            defer l0.free(res);
+            return .{ .response_json = try formatRpcResult(l0, id, res) };
+        }
+
+        if (std.mem.eql(u8, method, "session/subscribe")) {
+            const from_seq = getU64Param(params_obj, "from_seq") orelse 0;
+            var handle = try self.hub.subscribe(l0, from_seq, self.role);
+            defer handle.deinit(l0);
+
+            var w: std.Io.Writer.Allocating = .init(l0);
+            defer w.deinit();
+            try w.writer.print(
+                "{{\"sub_id\":{d},\"snapshot_at_seq\":{d},\"core_seq\":{d},\"state\":\"{s}\",\"pending_approvals\":[",
+                .{ handle.sub_id, handle.snapshot_at_seq, handle.core_seq, @tagName(handle.state) },
+            );
+            for (handle.pending_approvals, 0..) |pa, idx| {
+                if (idx > 0) try w.writer.writeByte(',');
+                try w.writer.print("{{\"approval_id\":{d},\"branch_generation\":{d},\"tool_name\":", .{
+                    pa.approval_id,
+                    pa.branch_generation,
+                });
+                try std.json.Stringify.encodeJsonString(pa.tool_name, .{}, &w.writer);
+                try w.writer.writeByte('}');
+            }
+            try w.writer.writeAll("]}");
+            return .{ .response_json = try formatRpcResult(l0, id, w.written()) };
+        }
+
+        if (std.mem.eql(u8, method, "session/catch_up")) {
+            const sub_id = getU64Param(params_obj, "sub_id") orelse {
+                return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.invalid_params, "missing sub_id") };
+            };
+            const limit: usize = @intCast(getU64Param(params_obj, "limit") orelse 32);
+            var page = self.hub.pollCatchUpPage(sub_id, limit, l0) catch {
+                return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.invalid_params, "unknown subscriber") };
+            };
+            defer page.deinit(l0);
+
+            var w: std.Io.Writer.Allocating = .init(l0);
+            defer w.deinit();
+            try w.writer.print("{{\"state\":\"{s}\",\"cursor\":{d},\"core_seq\":{d},\"has_more\":{},\"events\":[", .{
+                @tagName(page.state),
+                page.cursor,
+                page.core_seq,
+                page.has_more,
+            });
+            for (page.events, 0..) |ev, idx| {
+                if (idx > 0) try w.writer.writeByte(',');
+                try w.writer.print("{{\"seq\":{d},\"branch_generation\":{d},\"payload\":{s}}}", .{
+                    ev.seq,
+                    ev.branch_generation,
+                    ev.payload_json,
+                });
+            }
+            try w.writer.writeAll("]}");
+            return .{ .response_json = try formatRpcResult(l0, id, w.written()) };
+        }
+
+        if (std.mem.eql(u8, method, "session/new")) {
+            const res = try l0.print("{{\"session_ready\":true,\"branch_generation\":{d}}}", .{self.session.branch_generation});
+            defer l0.free(res);
+            return .{ .response_json = try formatRpcResult(l0, id, res) };
+        }
+
+        if (std.mem.eql(u8, method, "turn/send")) {
+            if (!self.role.canMutate()) {
+                return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.policy_denied, "observer cannot execute turn/send") };
+            }
+            const prompt = getStringParam(params_obj, "prompt") orelse "";
+            const op = if (client_op_id.len > 0) client_op_id else "rpc_op";
+            try self.session.pushCommand(.{ .send_turn = .{ .client_op_id = op, .prompt = prompt } });
+            const res = "{\"accepted\":true}";
+            try self.hub.recordClientOp(client_op_id, res);
+            return .{ .response_json = try formatRpcResult(l0, id, res) };
+        }
+
+        if (std.mem.eql(u8, method, "turn/inject")) {
+            if (!self.role.canMutate()) {
+                return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.policy_denied, "observer cannot execute turn/inject") };
+            }
+            const text = getStringParam(params_obj, "text") orelse "";
+            const mode_str = getStringParam(params_obj, "mode") orelse "follow_up";
+            const mode: agent.InjectMode = if (std.mem.eql(u8, mode_str, "steer")) .steer else .follow_up;
+            const op = if (client_op_id.len > 0) client_op_id else "rpc_inject";
+            try self.session.pushCommand(.{ .inject = .{ .client_op_id = op, .mode = mode, .text = text } });
+            const res = try l0.print("{{\"accepted\":true,\"mode\":\"{s}\"}}", .{@tagName(mode)});
+            defer l0.free(res);
+            try self.hub.recordClientOp(client_op_id, res);
+            return .{ .response_json = try formatRpcResult(l0, id, res) };
+        }
+
+        if (std.mem.eql(u8, method, "turn/interrupt")) {
+            if (!self.role.canMutate()) {
+                return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.policy_denied, "observer cannot execute turn/interrupt") };
+            }
+            try self.session.pushCommand(.interrupt);
+            return .{ .response_json = try formatRpcResult(l0, id, "{\"interrupted\":true}") };
+        }
+
+        if (std.mem.eql(u8, method, "approval/respond")) {
+            if (!self.role.canApprove()) {
+                return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.policy_denied, "role lacks approval permission") };
+            }
+            const approval_id = getU64Param(params_obj, "approval_id") orelse {
+                return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.invalid_params, "missing approval_id") };
+            };
+            const decision_str = getStringParam(params_obj, "decision") orelse "deny";
+            const decision: ApprovalStatus = if (std.mem.eql(u8, decision_str, "allow_once") or std.mem.eql(u8, decision_str, "approved_once"))
+                .approved_once
+            else if (std.mem.eql(u8, decision_str, "allow_session") or std.mem.eql(u8, decision_str, "approved_session"))
+                .approved_session
+            else if (std.mem.eql(u8, decision_str, "timed_out"))
+                .timed_out
+            else
+                .denied;
+
+            const resolved = self.hub.respondApproval(self.role, approval_id, decision) catch |err| switch (err) {
+                error.Forbidden => return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.policy_denied, "approval forbidden") },
+                else => return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.invalid_params, "invalid approval decision") },
+            };
+            const res = try l0.print(
+                "{{\"approval_id\":{d},\"status\":\"{s}\",\"already_resolved\":{},\"resolved_seq\":{d}}}",
+                .{ approval_id, @tagName(resolved.status), resolved.already_resolved, resolved.resolved_seq },
+            );
+            defer l0.free(res);
+            try self.hub.recordClientOp(client_op_id, res);
+            return .{ .response_json = try formatRpcResult(l0, id, res) };
+        }
+
+        if (std.mem.eql(u8, method, "question/respond")) {
+            if (!self.role.canMutate()) {
+                return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.policy_denied, "observer cannot answer questions") };
+            }
+            const qid = getStringParam(params_obj, "question_id") orelse "q_default";
+            const answer = getStringParam(params_obj, "answer") orelse "";
+            try self.hub.recordQuestionAnswer(self.role, qid, answer);
+            const res = "{\"recorded\":true}";
+            try self.hub.recordClientOp(client_op_id, res);
+            return .{ .response_json = try formatRpcResult(l0, id, res) };
+        }
+
+        if (std.mem.eql(u8, method, "session/state_set")) {
+            if (!self.role.canMutate()) {
+                return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.policy_denied, "observer cannot mutate session state") };
+            }
+            const key = getStringParam(params_obj, "key") orelse {
+                return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.invalid_params, "missing key") };
+            };
+            const val = getStringParam(params_obj, "value") orelse "null";
+            const req_gen: u32 = @intCast(getU64Param(params_obj, "branch_generation") orelse self.session.branch_generation);
+            // 宿主注入命名空间（忽略客户端自报的 plugin_id）
+            self.hub.setState(self.role, self.host_namespace, key, val, req_gen) catch |err| switch (err) {
+                error.Forbidden => return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.policy_denied, "state mutation forbidden") },
+                error.StaleBranchGeneration => return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.stale_branch_gen, "stale branch_generation write rejected") },
+                else => return err,
+            };
+            const res = "{\"ok\":true}";
+            try self.hub.recordClientOp(client_op_id, res);
+            return .{ .response_json = try formatRpcResult(l0, id, res) };
+        }
+
+        if (std.mem.eql(u8, method, "session/state_get")) {
+            const key = getStringParam(params_obj, "key") orelse {
+                return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.invalid_params, "missing key") };
+            };
+            const maybe_val = try self.hub.getState(l0, self.host_namespace, key);
+            defer if (maybe_val) |v| l0.free(v);
+
+            var w: std.Io.Writer.Allocating = .init(l0);
+            defer w.deinit();
+            if (maybe_val) |v| {
+                try w.writer.writeAll("{\"found\":true,\"value\":");
+                try std.json.Stringify.encodeJsonString(v, .{}, &w.writer);
+                try w.writer.writeByte('}');
+            } else {
+                try w.writer.writeAll("{\"found\":false,\"value\":null}");
+            }
+            return .{ .response_json = try formatRpcResult(l0, id, w.written()) };
+        }
+
+        if (std.mem.eql(u8, method, "config/get")) {
+            var w: std.Io.Writer.Allocating = .init(l0);
+            defer w.deinit();
+            try w.writer.writeAll("{\"model\":");
+            try std.json.Stringify.encodeJsonString(self.session.cfg.model, .{}, &w.writer);
+            try w.writer.writeAll(",\"endpoint\":");
+            try std.json.Stringify.encodeJsonString(self.session.cfg.endpoint_url, .{}, &w.writer);
+            try w.writer.print(
+                ",\"max_steps_per_turn\":{d},\"max_tokens_output\":{d},\"trusted\":{},\"branch_generation\":{d}}}",
+                .{
+                    self.session.cfg.max_steps_per_turn,
+                    self.session.cfg.max_tokens_output,
+                    self.session.ext.trusted,
+                    self.session.branch_generation,
+                },
+            );
+            return .{ .response_json = try formatRpcResult(l0, id, w.written()) };
+        }
+
+        if (std.mem.eql(u8, method, "ext/list")) {
+            if (@hasDecl(agent.ExtManager, "formatExtListJson")) {
+                const json_out = try self.session.ext.formatExtListJson(l0);
+                defer l0.free(json_out);
+                return .{ .response_json = try formatRpcResult(l0, id, json_out) };
+            }
+            var w: std.Io.Writer.Allocating = .init(l0);
+            defer w.deinit();
+            try w.writer.print("{{\"trusted\":{},\"skills\":[", .{self.session.ext.trusted});
+            for (self.session.ext.skills.items, 0..) |sk, idx| {
+                if (idx > 0) try w.writer.writeByte(',');
+                try w.writer.writeAll("{\"name\":");
+                try std.json.Stringify.encodeJsonString(sk.name, .{}, &w.writer);
+                try w.writer.writeAll(",\"description\":");
+                try std.json.Stringify.encodeJsonString(sk.description, .{}, &w.writer);
+                try w.writer.writeAll(",\"path\":");
+                try std.json.Stringify.encodeJsonString(sk.path, .{}, &w.writer);
+                try w.writer.writeByte('}');
+            }
+            try w.writer.writeAll("]}");
+            return .{ .response_json = try formatRpcResult(l0, id, w.written()) };
+        }
+
+        if (std.mem.eql(u8, method, "outcome/reconcile")) {
+            if (!self.role.canMutate()) {
+                return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.policy_denied, "observer cannot reconcile outcomes") };
+            }
+            const call_id = getStringParam(params_obj, "call_id") orelse {
+                return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.invalid_params, "missing call_id") };
+            };
+            const note = getStringParam(params_obj, "note") orelse "";
+            var reconciled = false;
+            if (@hasDecl(agent.Session, "reconcileUnknownCall")) {
+                reconciled = try self.session.reconcileUnknownCall(call_id, note);
+            }
+            const res = try l0.print("{{\"ok\":true,\"reconciled\":{}}}", .{reconciled});
+            defer l0.free(res);
+            try self.hub.recordClientOp(client_op_id, res);
+            return .{ .response_json = try formatRpcResult(l0, id, res) };
+        }
+
+        if (std.mem.eql(u8, method, "session/compact")) {
+            if (!self.role.canMutate()) {
+                return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.policy_denied, "observer cannot compact session") };
+            }
+            const focus = getStringParam(params_obj, "focus") orelse "";
+            var compacted = false;
+            if (@hasDecl(agent.Session, "compactSession")) {
+                _ = self.session.compactSession(focus) catch {};
+                compacted = true;
+            }
+            var w: std.Io.Writer.Allocating = .init(l0);
+            defer w.deinit();
+            try w.writer.print("{{\"ok\":true,\"compacted\":{},\"focus\":", .{compacted});
+            try std.json.Stringify.encodeJsonString(focus, .{}, &w.writer);
+            try w.writer.writeByte('}');
+            try self.hub.recordClientOp(client_op_id, w.written());
+            return .{ .response_json = try formatRpcResult(l0, id, w.written()) };
+        }
+
+        if (std.mem.eql(u8, method, "session/rewind")) {
+            if (!self.role.canMutate()) {
+                return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.policy_denied, "observer cannot rewind session") };
+            }
+            const turn_idx: u32 = @intCast(getU64Param(params_obj, "turn_idx") orelse 0);
+            const restore_files = getBoolParam(params_obj, "restore_files") orelse false;
+            if (@hasDecl(agent.Session, "rewindToTurnWithFiles")) {
+                _ = try self.session.rewindToTurnWithFiles(turn_idx, restore_files);
+            } else {
+                try self.session.rewindToTurn(turn_idx);
+            }
+            self.hub.bumpBranchGeneration(self.session.branch_generation);
+            const res = try l0.print(
+                "{{\"ok\":true,\"turn_idx\":{d},\"restore_files\":{},\"branch_generation\":{d}}}",
+                .{ turn_idx, restore_files, self.session.branch_generation },
+            );
+            defer l0.free(res);
+            try self.hub.recordClientOp(client_op_id, res);
+            return .{ .response_json = try formatRpcResult(l0, id, res) };
+        }
+
+        if (std.mem.eql(u8, method, "session/close")) {
+            return .{
+                .response_json = try formatRpcResult(l0, id, "{\"closing\":true}"),
+                .should_stop = true,
+            };
+        }
+
+        return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.method_not_found, "unknown JSON-RPC method") };
+    }
 };
 
 pub const RpcMessage = struct {
@@ -94,6 +954,48 @@ pub const Client = struct {
     }
 };
 
+pub const HeadlessOptions = struct {
+    json_mode: bool = false,
+    auto_approve: bool = false,
+};
+
+/// 跨层线协议脱敏：将已知 API Key（sk-...）与 Bearer 令牌打码为 sk-***REDACTED***（owned_transfer）。
+pub fn redactSecretsForWire(alloc: std.mem.Allocator, input: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+
+    var i: usize = 0;
+    while (i < input.len) {
+        if (i + 12 <= input.len and std.mem.startsWith(u8, input[i..], "sk-")) {
+            // 避免重复打码已脱敏标记
+            if (std.mem.startsWith(u8, input[i..], "sk-***REDACTED***")) {
+                try out.appendSlice(alloc, "sk-***REDACTED***");
+                i += "sk-***REDACTED***".len;
+                continue;
+            }
+            var j = i + 3;
+            while (j < input.len and isSecretTokenChar(input[j])) : (j += 1) {}
+            if (j - i >= 12) {
+                try out.appendSlice(alloc, "sk-***REDACTED***");
+                i = j;
+                continue;
+            }
+        }
+        if (i + 10 <= input.len and std.mem.startsWith(u8, input[i..], "Bearer ")) {
+            var j = i + "Bearer ".len;
+            while (j < input.len and isSecretTokenChar(input[j])) : (j += 1) {}
+            if (j - (i + "Bearer ".len) >= 8) {
+                try out.appendSlice(alloc, "Bearer sk-***REDACTED***");
+                i = j;
+                continue;
+            }
+        }
+        try out.append(alloc, input[i]);
+        i += 1;
+    }
+    return out.toOwnedSlice(alloc);
+}
+
 pub fn runEmbeddedServer(
     io: std.Io,
     l0: std.mem.Allocator,
@@ -104,20 +1006,62 @@ pub fn runEmbeddedServer(
     const server_file: std.Io.File = .{ .handle = server_fd, .flags = .{ .nonblocking = false } };
     defer server_file.close(io);
 
+    var hub = SubscriptionHub.init(l0, io, 64);
+    defer hub.deinit();
+
+    var write_mutex: std.Io.Mutex = .init;
     var stop_flag: std.atomic.Value(bool) = .init(false);
     var group: std.Io.Group = .init;
-    try group.concurrent(io, serverReaderTask, .{ io, l0, session, server_file, role, &stop_flag });
-    try group.concurrent(io, serverEventPumpTask, .{ io, l0, session, server_file, &stop_flag });
+    try group.concurrent(io, serverReaderTask, .{ io, l0, session, &hub, server_file, server_file, &write_mutex, role, &stop_flag });
+    try group.concurrent(io, serverEventPumpTask, .{ io, l0, session, &hub, server_file, &write_mutex, &stop_flag });
     try group.await(io);
 }
 
+/// 评估无头模式下单个事件是否触发立即拒绝（退出码 77）。
+pub fn classifyHeadlessEventExit(ev: agent.Event, auto_approve: bool) ?u8 {
+    switch (ev.payload) {
+        .approval_required => {
+            if (!auto_approve) return ExitCode.policy_denied;
+        },
+        .tool_end => |te| {
+            if (!auto_approve and te.is_error) {
+                if (std.mem.indexOf(u8, te.content, "Untrusted workspace") != null or
+                    std.mem.indexOf(u8, te.content, "[TOOL_DENIED") != null)
+                {
+                    return ExitCode.policy_denied;
+                }
+            }
+        },
+        .done => |d| {
+            if (d.ok) return ExitCode.ok;
+            if (std.mem.indexOf(u8, d.err_msg, "POLICY_DENIED") != null or
+                std.mem.indexOf(u8, d.err_msg, "Untrusted workspace") != null)
+            {
+                return ExitCode.policy_denied;
+            }
+            if (std.mem.indexOf(u8, d.err_msg, "outcome_unknown") != null) {
+                return ExitCode.outcome_unknown;
+            }
+            if (std.mem.indexOf(u8, d.err_msg, "max_steps_exceeded") != null or
+                std.mem.indexOf(u8, d.err_msg, "budget") != null)
+            {
+                return ExitCode.budget_exceeded;
+            }
+            return ExitCode.runtime_error;
+        },
+        else => {},
+    }
+    return null;
+}
+
+/// 无头执行：非交互审批（ask / 未信任拒绝）立即返回退出码 77（POLICY_DENIED）；stdout/stderr 严格分流。
 pub fn runHeadless(
     io: std.Io,
     l0: std.mem.Allocator,
     session: *agent.Session,
     prompt: []const u8,
-    json_mode: bool,
-) !bool {
+    opts: HeadlessOptions,
+) !u8 {
     var group: std.Io.Group = .init;
     try group.concurrent(io, sessionRunnerTask, .{session});
 
@@ -128,20 +1072,27 @@ pub fn runHeadless(
 
     var out_buf: [4096]u8 = undefined;
     var stdout = std.Io.File.stdout().writer(io, &out_buf);
-    var ok = true;
+    var err_buf: [1024]u8 = undefined;
+    var stderr = std.Io.File.stderr().writer(io, &err_buf);
+    var exit_code: u8 = ExitCode.ok;
 
     while (true) {
         if (session.pollEvent()) |ev| {
             defer session.freeEvent(ev);
-            if (json_mode) {
+            if (opts.json_mode) {
                 const json_line = try serializeEventNotification(l0, ev);
                 defer l0.free(json_line);
                 try stdout.interface.writeAll(json_line);
             } else switch (ev.payload) {
-                .text_delta => |t| try stdout.interface.writeAll(t),
+                .text_delta => |t| {
+                    const clean = try redactSecretsForWire(l0, t);
+                    defer l0.free(clean);
+                    try stdout.interface.writeAll(clean);
+                },
                 .done => |d| {
                     if (!d.ok and d.err_msg.len > 0) {
-                        try stdout.interface.print("\n[error] {s}\n", .{d.err_msg});
+                        try stderr.interface.print("[error] {s}\n", .{d.err_msg});
+                        try stderr.interface.flush();
                     } else {
                         try stdout.interface.writeByte('\n');
                     }
@@ -150,12 +1101,14 @@ pub fn runHeadless(
             }
             try stdout.interface.flush();
 
-            switch (ev.payload) {
-                .done => |d| {
-                    ok = d.ok;
-                    break;
-                },
-                else => {},
+            if (classifyHeadlessEventExit(ev, opts.auto_approve)) |code| {
+                exit_code = code;
+                if (code == ExitCode.policy_denied) {
+                    try stderr.interface.writeAll("[policy_denied] non-interactive approval or workspace trust required (exit 77)\n");
+                    try stderr.interface.flush();
+                    try session.pushCommand(.interrupt);
+                }
+                break;
             }
         } else {
             try io.sleep(.fromMilliseconds(2), .awake);
@@ -164,21 +1117,88 @@ pub fn runHeadless(
 
     try session.pushCommand(.close);
     try group.await(io);
-    return ok;
+    return exit_code;
 }
 
 pub fn runRpcStdio(io: std.Io, l0: std.mem.Allocator, session: *agent.Session) !void {
     const in_file = std.Io.File.stdin();
     const out_file = std.Io.File.stdout();
+
+    var hub = SubscriptionHub.init(l0, io, 64);
+    defer hub.deinit();
+
+    var write_mutex: std.Io.Mutex = .init;
     var stop_flag: std.atomic.Value(bool) = .init(false);
     var group: std.Io.Group = .init;
     try group.concurrent(io, sessionRunnerTask, .{session});
-    try group.concurrent(io, serverReaderTask, .{ io, l0, session, in_file, .admin, &stop_flag });
-    try group.concurrent(io, serverEventPumpTask, .{ io, l0, session, out_file, &stop_flag });
+    try group.concurrent(io, serverReaderTask, .{ io, l0, session, &hub, in_file, out_file, &write_mutex, .admin, &stop_flag });
+    try group.concurrent(io, serverEventPumpTask, .{ io, l0, session, &hub, out_file, &write_mutex, &stop_flag });
     try group.await(io);
 }
 
-// ════════════════ § 2 内部 JSON-RPC 帧分发与端到端 Tracer Bullet 测试 ════════════════
+// ════════════════ § 2 内部 JSON-RPC 帧分发、辅助类型与测试 ════════════════
+
+const SubscriberSlot = struct {
+    id: u64,
+    role: ClientRole,
+    state: SubscriberState,
+    cursor: u64,
+    queue_cap: usize,
+    live_queue: std.ArrayList(HubEvent) = .empty,
+};
+
+const OwnedApproval = struct {
+    approval_id: u64,
+    branch_generation: u32,
+    tool_name: []u8,
+    args_sha256: [32]u8,
+};
+
+const ResolvedApproval = struct {
+    status: ApprovalStatus,
+    seq: u64,
+};
+
+const StateEntry = struct {
+    branch_generation: u32,
+    value_json: []u8,
+};
+
+fn isSecretTokenChar(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_' or c == '-' or c == '.';
+}
+
+fn getStringParam(params_obj: ?std.json.ObjectMap, key: []const u8) ?[]const u8 {
+    const obj = params_obj orelse return null;
+    const val = obj.get(key) orelse return null;
+    return if (val == .string) val.string else null;
+}
+
+fn getU64Param(params_obj: ?std.json.ObjectMap, key: []const u8) ?u64 {
+    const obj = params_obj orelse return null;
+    const val = obj.get(key) orelse return null;
+    if (val == .integer and val.integer >= 0) return @intCast(val.integer);
+    return null;
+}
+
+fn getBoolParam(params_obj: ?std.json.ObjectMap, key: []const u8) ?bool {
+    const obj = params_obj orelse return null;
+    const val = obj.get(key) orelse return null;
+    return if (val == .bool) val.bool else null;
+}
+
+fn formatRpcResult(l0: std.mem.Allocator, id: i64, result_json: []const u8) ![]u8 {
+    return l0.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{s}}}\n", .{ id, result_json });
+}
+
+fn formatRpcError(l0: std.mem.Allocator, id: i64, code: i32, message: []const u8) ![]u8 {
+    var w: std.Io.Writer.Allocating = .init(l0);
+    errdefer w.deinit();
+    try w.writer.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"error\":{{\"code\":{d},\"message\":", .{ id, code });
+    try std.json.Stringify.encodeJsonString(message, .{}, &w.writer);
+    try w.writer.writeAll("}}\n");
+    return w.toOwnedSlice();
+}
 
 fn embeddedServerTask(io: std.Io, l0: std.mem.Allocator, session: *agent.Session, server_fd: std.posix.fd_t) void {
     runEmbeddedServer(io, l0, session, server_fd, .admin) catch {};
@@ -188,11 +1208,20 @@ fn sessionRunnerTask(session: *agent.Session) void {
     session.run() catch {};
 }
 
+fn writeFrameLocked(io: std.Io, out_file: std.Io.File, write_mutex: *std.Io.Mutex, bytes: []const u8) !void {
+    try write_mutex.lock(io);
+    defer write_mutex.unlock(io);
+    try out_file.writeStreamingAll(io, bytes);
+}
+
 fn serverReaderTask(
     io: std.Io,
     l0: std.mem.Allocator,
     session: *agent.Session,
+    hub: *SubscriptionHub,
     in_file: std.Io.File,
+    out_file: std.Io.File,
+    write_mutex: *std.Io.Mutex,
     role: ClientRole,
     stop_flag: *std.atomic.Value(bool),
 ) void {
@@ -200,6 +1229,12 @@ fn serverReaderTask(
         stop_flag.store(true, .release);
         session.pushCommand(.close) catch {};
     }
+
+    var dispatcher: RpcDispatcher = .{
+        .session = session,
+        .hub = hub,
+        .role = role,
+    };
 
     var buf: [64 * 1024]u8 = undefined;
     var len: usize = 0;
@@ -215,8 +1250,10 @@ fn serverReaderTask(
             len = rem;
 
             if (copy.len == 0) continue;
-            const should_stop = handleRpcRequest(io, l0, session, in_file, role, copy) catch return;
-            if (should_stop) return;
+            const res = dispatcher.dispatchLine(l0, copy) catch return;
+            defer l0.free(res.response_json);
+            writeFrameLocked(io, out_file, write_mutex, res.response_json) catch return;
+            if (res.should_stop) return;
             continue;
         }
         if (len >= buf.len) return;
@@ -230,7 +1267,9 @@ fn serverEventPumpTask(
     io: std.Io,
     l0: std.mem.Allocator,
     session: *agent.Session,
+    hub: *SubscriptionHub,
     out_file: std.Io.File,
+    write_mutex: *std.Io.Mutex,
     stop_flag: *std.atomic.Value(bool),
 ) void {
     while (true) {
@@ -238,7 +1277,8 @@ fn serverEventPumpTask(
             defer session.freeEvent(ev);
             const line = serializeEventNotification(l0, ev) catch return;
             defer l0.free(line);
-            out_file.writeStreamingAll(io, line) catch return;
+            _ = hub.publishEvent(ev.seq, ev.branch_generation, std.mem.trimEnd(u8, line, "\n")) catch {};
+            writeFrameLocked(io, out_file, write_mutex, line) catch return;
             continue;
         }
         if (stop_flag.load(.acquire)) return;
@@ -246,61 +1286,10 @@ fn serverEventPumpTask(
     }
 }
 
-fn handleRpcRequest(
-    io: std.Io,
-    l0: std.mem.Allocator,
-    session: *agent.Session,
-    out_file: std.Io.File,
-    role: ClientRole,
-    line: []const u8,
-) !bool {
-    const parsed = std.json.parseFromSlice(std.json.Value, l0, line, .{ .ignore_unknown_fields = true }) catch return false;
-    defer parsed.deinit();
-    if (parsed.value != .object) return false;
-    const obj = parsed.value.object;
-
-    const id: i64 = if (obj.get("id")) |iv| if (iv == .integer) iv.integer else 0 else 0;
-    const method = if (obj.get("method")) |mv| if (mv == .string) mv.string else "" else "";
-
-    var res_json: []const u8 = "{\"ok\":true}";
-    var stop = false;
-
-    if (std.mem.eql(u8, method, "initialize")) {
-        res_json = "{\"protocol_version\":1,\"role\":\"admin\",\"snapshot_at_seq\":0}";
-    } else if (std.mem.eql(u8, method, "session/subscribe")) {
-        res_json = "{\"snapshot_at_seq\":0,\"state\":\"online\"}";
-    } else if (std.mem.eql(u8, method, "turn/send")) {
-        if (role == .observer) {
-            res_json = "{\"rejected\":\"observer_cannot_send\"}";
-        } else {
-            var prompt: []const u8 = "";
-            if (obj.get("params")) |pv| if (pv == .object) {
-                if (pv.object.get("prompt")) |pr| if (pr == .string) {
-                    prompt = pr.string;
-                };
-            };
-            try session.pushCommand(.{ .send_turn = .{ .client_op_id = "rpc_op", .prompt = prompt } });
-            res_json = "{\"accepted\":true}";
-        }
-    } else if (std.mem.eql(u8, method, "turn/interrupt")) {
-        try session.pushCommand(.interrupt);
-        res_json = "{\"interrupted\":true}";
-    } else if (std.mem.eql(u8, method, "session/close")) {
-        res_json = "{\"closing\":true}";
-        stop = true;
-    }
-
-    var w: std.Io.Writer.Allocating = .init(l0);
-    defer w.deinit();
-    try w.writer.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{s}}}\n", .{ id, res_json });
-    try out_file.writeStreamingAll(io, w.written());
-    return stop;
-}
-
 fn serializeEventNotification(l0: std.mem.Allocator, ev: agent.Event) ![]u8 {
     var w: std.Io.Writer.Allocating = .init(l0);
-    errdefer w.deinit();
-    try w.writer.print("{{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{{\"seq\":{d},\"branch_generation\":{d},\"type\":\"{s}\"", .{
+    defer w.deinit();
+    try w.writer.print("{{\"jsonrpc\":\"2.0\",\"schema_ver\":1,\"method\":\"event\",\"params\":{{\"seq\":{d},\"branch_generation\":{d},\"type\":\"{s}\"", .{
         ev.seq,
         ev.branch_generation,
         @tagName(ev.payload),
@@ -314,6 +1303,9 @@ fn serializeEventNotification(l0: std.mem.Allocator, ev: agent.Event) ![]u8 {
         .reasoning_delta => |r| {
             try w.writer.writeAll(",\"reasoning\":");
             try std.json.Stringify.encodeJsonString(r, .{}, &w.writer);
+        },
+        .attempt_discarded => |ad| {
+            try w.writer.print(",\"attempt_id\":{d},\"reason\":\"{s}\"", .{ ad.attempt_id, @tagName(ad.reason) });
         },
         .tool_start => |ts| {
             try w.writer.writeAll(",\"call_id\":");
@@ -330,12 +1322,19 @@ fn serializeEventNotification(l0: std.mem.Allocator, ev: agent.Event) ![]u8 {
             try w.writer.writeAll(",\"content\":");
             try std.json.Stringify.encodeJsonString(te.content, .{}, &w.writer);
         },
+        .approval_required => |ar| {
+            try w.writer.print(",\"approval_id\":{d},\"tool_name\":", .{ar.approval_id});
+            try std.json.Stringify.encodeJsonString(ar.tool_name, .{}, &w.writer);
+        },
         .turn_stats => |st| {
             try w.writer.print(",\"cached_tokens\":{d},\"prompt_tokens\":{d},\"completion_tokens\":{d}", .{
                 st.usage.cached_tokens,
                 st.usage.prompt_tokens,
                 st.usage.completion_tokens,
             });
+        },
+        .context_overflow => |co| {
+            try w.writer.print(",\"context_tokens\":{d}", .{co.context_tokens});
         },
         .done => |d| {
             try w.writer.print(",\"turn_id\":{d},\"ok\":{}", .{ d.turn_id, d.ok });
@@ -347,7 +1346,7 @@ fn serializeEventNotification(l0: std.mem.Allocator, ev: agent.Event) ![]u8 {
         else => {},
     }
     try w.writer.writeAll("}}\n");
-    return w.toOwnedSlice();
+    return redactSecretsForWire(l0, w.written());
 }
 
 const MockSseServerCtx = struct {
@@ -371,7 +1370,6 @@ const MockSseServerCtx = struct {
             var wbuf: [4096]u8 = undefined;
             var w = stream.writer(self.io, &wbuf);
 
-            // Read HTTP headers to find Content-Length
             var content_len: usize = 0;
             while (try r.interface.takeDelimiter('\n')) |raw_line| {
                 const line = std.mem.trimEnd(u8, raw_line, "\r");
@@ -420,6 +1418,211 @@ const MockSseServerCtx = struct {
         }
     }
 };
+
+test "V3-Model 3: atomic snapshot_at_seq=H and paged catching_up until core_seq" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    // Small queue cap Q=2 to force multi-page catch-up and lagged transition
+    var hub = SubscriptionHub.init(gpa, io, 2);
+    defer hub.deinit();
+
+    // Publish 5 events before subscriber reconnects
+    for (0..5) |i| {
+        const p = try gpa.print("{{\"type\":\"text_delta\",\"idx\":{d}}}", .{i});
+        defer gpa.free(p);
+        _ = try hub.publishEvent(0, 0, p);
+    }
+    // Register a pending approval at seq 6
+    const app_seq = try hub.registerApproval(42, 0, "bash", @splat(0xAA));
+    try std.testing.expectEqual(@as(u64, 6), app_seq);
+
+    // Reconnect from seq=1 -> must atomically capture H=6, pending approval #42, and state=catching_up
+    var sub = try hub.subscribe(gpa, 1, .approver);
+    defer sub.deinit(gpa);
+    try std.testing.expectEqual(@as(u64, 6), sub.snapshot_at_seq);
+    try std.testing.expectEqual(SubscriberState.catching_up, sub.state);
+    try std.testing.expectEqual(@as(usize, 1), sub.pending_approvals.len);
+    try std.testing.expectEqual(@as(u64, 42), sub.pending_approvals[0].approval_id);
+
+    // While subscriber is catching up, approval #42 resolves at seq 7, then core stops producing events
+    const res = try hub.respondApproval(.approver, 42, .approved_once);
+    try std.testing.expect(!res.already_resolved);
+    try std.testing.expectEqual(@as(u64, 7), res.resolved_seq);
+
+    // First catch-up page (page_size=2): gets seq 2,3; still catching_up (NOT online yet!)
+    var p1 = try hub.pollCatchUpPage(sub.sub_id, 2, gpa);
+    defer p1.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 2), p1.events.len);
+    try std.testing.expectEqual(@as(u64, 2), p1.events[0].seq);
+    try std.testing.expectEqual(@as(u64, 3), p1.events[1].seq);
+    try std.testing.expectEqual(SubscriberState.catching_up, p1.state);
+    try std.testing.expect(p1.has_more);
+
+    // Second page: gets seq 4,5; still catching_up
+    var p2 = try hub.pollCatchUpPage(sub.sub_id, 2, gpa);
+    defer p2.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 2), p2.events.len);
+    try std.testing.expectEqual(SubscriberState.catching_up, p2.state);
+    try std.testing.expect(p2.has_more);
+
+    // Third page: gets seq 6,7 (including approval_resolved!) -> now cursor == core_seq == 7 -> transitions to online!
+    var p3 = try hub.pollCatchUpPage(sub.sub_id, 2, gpa);
+    defer p3.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 2), p3.events.len);
+    try std.testing.expectEqual(@as(u64, 7), p3.events[1].seq);
+    try std.testing.expect(std.mem.indexOf(u8, p3.events[1].payload_json, "approval_resolved") != null);
+    try std.testing.expectEqual(SubscriberState.online, p3.state);
+    try std.testing.expect(!p3.has_more);
+
+    // Now overflow online subscriber's queue_cap=2 -> transitions to lagged without blocking core
+    _ = try hub.publishEvent(0, 0, "{\"type\":\"text_delta\",\"n\":8}");
+    _ = try hub.publishEvent(0, 0, "{\"type\":\"text_delta\",\"n\":9}");
+    _ = try hub.publishEvent(0, 0, "{\"type\":\"text_delta\",\"n\":10}");
+    try std.testing.expectEqual(SubscriberState.lagged, hub.subscriberState(sub.sub_id).?);
+
+    // Recover from lagged via paged catching_up until cursor == 10
+    var p4 = try hub.pollCatchUpPage(sub.sub_id, 2, gpa);
+    defer p4.deinit(gpa);
+    try std.testing.expectEqual(SubscriberState.catching_up, p4.state);
+    try std.testing.expectEqual(@as(u64, 9), p4.cursor);
+
+    var p5 = try hub.pollCatchUpPage(sub.sub_id, 2, gpa);
+    defer p5.deinit(gpa);
+    try std.testing.expectEqual(SubscriberState.online, p5.state);
+    try std.testing.expectEqual(@as(u64, 10), p5.cursor);
+}
+
+test "RBAC enforcement, client_op_id idempotency dedup, state fence, and handlers" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try agent.ExtManager.load(gpa, io, "/tmp/zbit_rbac", true, .{});
+    defer ext.deinit();
+    var reg = try agent.Registry.init(gpa, false);
+    defer reg.deinit();
+    const session = try agent.Session.create(&allocs, io, .{}, &ext, &reg);
+    defer session.deinit();
+
+    var hub = SubscriptionHub.init(gpa, io, 16);
+    defer hub.deinit();
+    _ = try hub.registerApproval(99, 0, "write", @splat(0));
+
+    // 1. Observer rejected on all mutating methods with -32003
+    var obs = RpcDispatcher{ .session = session, .hub = &hub, .role = .observer };
+    const observer_blocked = [_][]const u8{
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/send\",\"params\":{\"prompt\":\"hi\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/inject\",\"params\":{\"mode\":\"steer\",\"text\":\"stop\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"approval/respond\",\"params\":{\"approval_id\":99,\"decision\":\"allow_once\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"session/state_set\",\"params\":{\"key\":\"k\",\"value\":\"v\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"session/compact\",\"params\":{\"focus\":\"keep\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"session/rewind\",\"params\":{\"turn_idx\":0}}",
+    };
+    for (observer_blocked) |req| {
+        const res = try obs.dispatchLine(gpa, req);
+        defer gpa.free(res.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, res.response_json, "-32003") != null);
+    }
+
+    // Observer CAN read config/get and ext/list
+    {
+        const res = try obs.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"config/get\",\"params\":{}}");
+        defer gpa.free(res.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, res.response_json, "\"model\":\"qwen-35b\"") != null);
+    }
+    {
+        const res = try obs.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"ext/list\",\"params\":{}}");
+        defer gpa.free(res.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, res.response_json, "\"skills\":[") != null);
+    }
+
+    // 2. Controller cannot approve, but admin can; idempotent client_op_id dedup returns identical cached result
+    var ctrl = RpcDispatcher{ .session = session, .hub = &hub, .role = .controller };
+    {
+        const res = try ctrl.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"approval/respond\",\"params\":{\"approval_id\":99,\"decision\":\"allow_once\"}}");
+        defer gpa.free(res.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, res.response_json, "-32003") != null);
+    }
+
+    var admin = RpcDispatcher{ .session = session, .hub = &hub, .role = .admin };
+    {
+        const r1 = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"approval/respond\",\"params\":{\"client_op_id\":\"op_app_1\",\"approval_id\":99,\"decision\":\"allow_once\"}}");
+        defer gpa.free(r1.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, r1.response_json, "\"already_resolved\":false") != null);
+
+        // Retry with same client_op_id hits idempotency cache
+        const r2 = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"approval/respond\",\"params\":{\"client_op_id\":\"op_app_1\",\"approval_id\":99,\"decision\":\"deny\"}}");
+        defer gpa.free(r2.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, r2.response_json, "\"status\":\"approved_once\"") != null);
+
+        // New client_op_id on same approval_id sees already_resolved=true
+        const r3 = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"approval/respond\",\"params\":{\"client_op_id\":\"op_app_2\",\"approval_id\":99,\"decision\":\"deny\"}}");
+        defer gpa.free(r3.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, r3.response_json, "\"already_resolved\":true") != null);
+    }
+
+    // 3. state_set / state_get + rewind bumps branch_generation and rejects stale-generation writes
+    {
+        const s1 = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"session/state_set\",\"params\":{\"key\":\"cursor\",\"value\":\"42\"}}");
+        defer gpa.free(s1.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, s1.response_json, "\"ok\":true") != null);
+
+        const g1 = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"session/state_get\",\"params\":{\"key\":\"cursor\"}}");
+        defer gpa.free(g1.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, g1.response_json, "\"value\":\"42\"") != null);
+
+        const rw = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"session/rewind\",\"params\":{\"turn_idx\":0,\"restore_files\":false}}");
+        defer gpa.free(rw.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, rw.response_json, "\"branch_generation\":1") != null);
+
+        // Stale gen=0 write must be rejected with -32010
+        const stale = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"session/state_set\",\"params\":{\"key\":\"cursor\",\"value\":\"old\",\"branch_generation\":0}}");
+        defer gpa.free(stale.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, stale.response_json, "-32010") != null);
+    }
+
+    // 4. question/respond + session/compact
+    {
+        const qr = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":17,\"method\":\"question/respond\",\"params\":{\"question_id\":\"q1\",\"answer\":\"yes\"}}");
+        defer gpa.free(qr.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, qr.response_json, "\"recorded\":true") != null);
+
+        const cp = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":18,\"method\":\"session/compact\",\"params\":{\"focus\":\"preserve build errors\"}}");
+        defer gpa.free(cp.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, cp.response_json, "preserve build errors") != null);
+    }
+}
+
+test "Non-interactive headless returns exit code 77 on ask approval and redacts secrets" {
+    const gpa = std.testing.allocator;
+
+    const approval_ev = agent.Event{
+        .seq = 1,
+        .branch_generation = 0,
+        .payload = .{ .approval_required = .{ .approval_id = 7, .tool_name = "bash" } },
+    };
+    try std.testing.expectEqual(@as(?u8, ExitCode.policy_denied), classifyHeadlessEventExit(approval_ev, false));
+    try std.testing.expectEqual(@as(?u8, null), classifyHeadlessEventExit(approval_ev, true));
+
+    const denied_tool_ev = agent.Event{
+        .seq = 2,
+        .branch_generation = 0,
+        .payload = .{ .tool_end = .{
+            .call_id = "c1",
+            .name = "bash",
+            .content = "Untrusted workspace: mutating tools disabled until approved.",
+            .is_error = true,
+        } },
+    };
+    try std.testing.expectEqual(@as(?u8, ExitCode.policy_denied), classifyHeadlessEventExit(denied_tool_ev, false));
+
+    const redacted = try redactSecretsForWire(gpa, "key=sk-abc1234567890xyz auth=Bearer tok_secret_987654");
+    defer gpa.free(redacted);
+    try std.testing.expect(std.mem.indexOf(u8, redacted, "sk-abc1234567890xyz") == null);
+    try std.testing.expect(std.mem.indexOf(u8, redacted, "tok_secret_987654") == null);
+    try std.testing.expect(std.mem.indexOf(u8, redacted, "sk-***REDACTED***") != null);
+}
 
 test "In-process Tracer Bullet: UnixSocketPair -> serve -> agent -> llm -> mock SSE -> read tool -> WAL fsync -> Client" {
     const io = std.testing.io;
