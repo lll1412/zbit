@@ -1,0 +1,35 @@
+{
+  "schema_ver": 1,
+  "rules": [
+    {
+      "id": "deny-rm-root",
+      "point": "pre_tool",
+      "tool": "bash",
+      "args_contains": "rm -rf /",
+      "action": "deny",
+      "value": "Blocked destructive root deletion via rule hook"
+    },
+    {
+      "id": "redact-post-tool",
+      "point": "post_tool",
+      "tool": "*",
+      "args_contains": "SECRET_CANARY",
+      "action": "modify",
+      "value": "[redacted by post_tool rule hook]"
+    },
+    {
+      "id": "pre-compact-reminder",
+      "point": "pre_compact",
+      "tool": "*",
+      "action": "inject_context",
+      "value": "Preserve all V3-Model 5 security invariants during compaction."
+    },
+    {
+      "id": "rewind-audit-note",
+      "point": "rewind",
+      "tool": "*",
+      "action": "inject_context",
+      "value": "Branch rewound: re-verify file state before editing."
+    }
+  ]
+}

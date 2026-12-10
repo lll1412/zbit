@@ -2,5 +2,7 @@
 zig-out/
 zig-pkg/
 .zbit/
+!test/fixtures/ext/.zbit/
+!test/fixtures/ext/.zbit/**
 *.wal
 *.lock
