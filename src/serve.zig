@@ -774,15 +774,106 @@ pub const RpcDispatcher = struct {
             try w.writer.writeAll(",\"endpoint\":");
             try std.json.Stringify.encodeJsonString(self.session.cfg.endpoint_url, .{}, &w.writer);
             try w.writer.print(
-                ",\"max_steps_per_turn\":{d},\"max_tokens_output\":{d},\"trusted\":{},\"branch_generation\":{d}}}",
+                ",\"effort\":\"{s}\",\"context_window\":{d},\"max_steps_per_turn\":{d},\"max_tokens_output\":{d},\"supports_vision\":{},\"supports_reasoning\":{},\"trusted\":{},\"branch_generation\":{d}}}",
                 .{
+                    @tagName(self.session.active_effort),
+                    self.session.cfg.context_window,
                     self.session.cfg.max_steps_per_turn,
-                    self.session.cfg.max_tokens_output,
+                    self.session.active_max_output_tokens,
+                    self.session.active_supports_vision,
+                    self.session.active_supports_reasoning,
                     self.session.ext.trusted,
                     self.session.branch_generation,
                 },
             );
             return .{ .response_json = try formatRpcResult(l0, id, w.written()) };
+        }
+
+        if (std.mem.eql(u8, method, "provider/get")) {
+            const res_json = try self.session.getProviderJson(l0);
+            defer l0.free(res_json);
+            return .{ .response_json = try formatRpcResult(l0, id, res_json) };
+        }
+
+        if (std.mem.eql(u8, method, "provider/set")) {
+            if (!self.role.canMutate()) {
+                return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.policy_denied, "observer cannot modify provider") };
+            }
+            const base_url = getStringParam(params_obj, "base_url") orelse getStringParam(params_obj, "endpoint") orelse {
+                return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.invalid_params, "missing base_url") };
+            };
+            const api_key = getStringParam(params_obj, "api_key");
+            const persist = getBoolParam(params_obj, "persist") orelse true;
+            const do_refresh = getBoolParam(params_obj, "refresh") orelse true;
+
+            self.session.setProvider(base_url, api_key, persist) catch |err| {
+                return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.invalid_params, @errorName(err)) };
+            };
+
+            var refreshed = false;
+            var discovered_count: usize = 0;
+            var refresh_err_name: ?[]const u8 = null;
+            if (do_refresh) {
+                if (self.session.refreshModels()) |cnt| {
+                    refreshed = true;
+                    discovered_count = cnt;
+                } else |err| {
+                    refresh_err_name = @errorName(err);
+                }
+            }
+
+            const prov_json = try self.session.getProviderJson(l0);
+            defer l0.free(prov_json);
+            const models_json = try self.session.listModelsJson(l0);
+            defer l0.free(models_json);
+
+            var w: std.Io.Writer.Allocating = .init(l0);
+            defer w.deinit();
+            try w.writer.print("{{\"ok\":true,\"refreshed\":{},\"discovered_count\":{d}", .{ refreshed, discovered_count });
+            if (refresh_err_name) |ename| {
+                try w.writer.writeAll(",\"refresh_error\":");
+                try std.json.Stringify.encodeJsonString(ename, .{}, &w.writer);
+            }
+            try w.writer.print(",\"provider\":{s},\"models_info\":{s}}}", .{ prov_json, models_json });
+            return .{ .response_json = try formatRpcResult(l0, id, w.written()) };
+        }
+
+        if (std.mem.eql(u8, method, "models/list")) {
+            const res_json = try self.session.listModelsJson(l0);
+            defer l0.free(res_json);
+            return .{ .response_json = try formatRpcResult(l0, id, res_json) };
+        }
+
+        if (std.mem.eql(u8, method, "models/refresh")) {
+            if (!self.role.canMutate()) {
+                return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.policy_denied, "observer cannot refresh models") };
+            }
+            _ = self.session.refreshModels() catch |err| {
+                return .{ .response_json = try formatRpcError(l0, id, -32603, @errorName(err)) };
+            };
+            const res_json = try self.session.listModelsJson(l0);
+            defer l0.free(res_json);
+            return .{ .response_json = try formatRpcResult(l0, id, res_json) };
+        }
+
+        if (std.mem.eql(u8, method, "model/select")) {
+            if (!self.role.canMutate()) {
+                return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.policy_denied, "observer cannot select model") };
+            }
+            const model_id = getStringParam(params_obj, "model") orelse {
+                return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.invalid_params, "missing model") };
+            };
+            const eff_opt: ?agent.EffortLevel = if (getStringParam(params_obj, "effort")) |es|
+                parseRpcEffort(es) orelse return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.invalid_params, "invalid effort") }
+            else
+                null;
+            const persist = getBoolParam(params_obj, "persist") orelse true;
+            self.session.selectModel(model_id, eff_opt, persist) catch |err| {
+                return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.invalid_params, @errorName(err)) };
+            };
+            const res_json = try self.session.getProviderJson(l0);
+            defer l0.free(res_json);
+            return .{ .response_json = try formatRpcResult(l0, id, res_json) };
         }
 
         if (std.mem.eql(u8, method, "ext/list")) {
@@ -1166,6 +1257,15 @@ const StateEntry = struct {
 
 fn isSecretTokenChar(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or c == '_' or c == '-' or c == '.';
+}
+
+fn parseRpcEffort(s: []const u8) ?agent.EffortLevel {
+    if (std.mem.eql(u8, s, "off")) return .off;
+    if (std.mem.eql(u8, s, "low")) return .low;
+    if (std.mem.eql(u8, s, "medium")) return .medium;
+    if (std.mem.eql(u8, s, "high")) return .high;
+    if (std.mem.eql(u8, s, "xhigh")) return .xhigh;
+    return null;
 }
 
 fn getStringParam(params_obj: ?std.json.ObjectMap, key: []const u8) ?[]const u8 {
@@ -1715,4 +1815,111 @@ test "In-process Tracer Bullet: UnixSocketPair -> serve -> agent -> llm -> mock 
     const records = try wal_reader.replayRange(io, gpa, 1, 32);
     defer store.WalReader.freeReplay(gpa, records);
     try std.testing.expectEqual(@as(usize, 6), records.len);
+}
+
+const RpcProviderMock = struct {
+    io: std.Io,
+    server: std.Io.net.Server,
+    count: usize,
+    payload: []const u8,
+
+    fn serveTask(self: *RpcProviderMock) void {
+        self.serve() catch {};
+    }
+
+    fn serve(self: *RpcProviderMock) !void {
+        for (0..self.count) |_| {
+            const stream = try self.server.accept(self.io);
+            defer stream.close(self.io);
+            var rbuf: [4096]u8 = undefined;
+            var r = stream.reader(self.io, &rbuf);
+            while (try r.interface.takeDelimiter('\n')) |raw| {
+                const line = std.mem.trimEnd(u8, raw, "\r");
+                if (line.len == 0) break;
+            }
+            var wbuf: [4096]u8 = undefined;
+            var w = stream.writer(self.io, &wbuf);
+            try w.interface.print(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                .{ self.payload.len, self.payload },
+            );
+            try w.interface.flush();
+        }
+    }
+};
+
+test "RPC provider/get, provider/set, models/refresh, models/list, model/select and observer RBAC" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    const listen_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var server = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const base_url = try gpa.print("http://127.0.0.1:{d}/v1", .{server.socket.address.getPort()});
+    defer gpa.free(base_url);
+
+    const models_payload =
+        \\{"object":"list","data":[
+        \\  {"id":"gpt-4o-mini","context_length":128000,"max_output_tokens":4096,"supports_vision":true,"supports_reasoning":false},
+        \\  {"id":"o3-mini","context_length":200000,"max_output_tokens":16384,"supports_vision":false,"supported_parameters":["reasoning_effort"]}
+        \\]}
+    ;
+    var mock: RpcProviderMock = .{ .io = io, .server = server, .count = 2, .payload = models_payload };
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try agent.ExtManager.load(gpa, io, ".zig-cache", true, .{});
+    defer ext.deinit();
+    var reg = try agent.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const session = try agent.Session.create(&allocs, io, .{}, &ext, &reg);
+    defer session.deinit();
+
+    var hub = SubscriptionHub.init(gpa, io, 16);
+    defer hub.deinit();
+
+    var group: std.Io.Group = .init;
+    try group.concurrent(io, RpcProviderMock.serveTask, .{&mock});
+
+    var admin: RpcDispatcher = .{ .session = session, .hub = &hub, .role = .admin };
+    var observer: RpcDispatcher = .{ .session = session, .hub = &hub, .role = .observer };
+
+    // Observer rejected on mutating provider/model calls
+    const obs_req = try gpa.print("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"provider/set\",\"params\":{{\"base_url\":\"{s}\",\"persist\":false}}}}", .{base_url});
+    defer gpa.free(obs_req);
+    const obs_out = try observer.dispatchLine(gpa, obs_req);
+    defer gpa.free(obs_out.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, obs_out.response_json, "-32003") != null);
+
+    // Admin provider/set + auto refresh (request #1)
+    const set_req = try gpa.print("{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"provider/set\",\"params\":{{\"base_url\":\"{s}\",\"api_key\":\"sk-rpc-999\",\"persist\":false,\"refresh\":true}}}}", .{base_url});
+    defer gpa.free(set_req);
+    const set_out = try admin.dispatchLine(gpa, set_req);
+    defer gpa.free(set_out.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, set_out.response_json, "\"refreshed\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, set_out.response_json, "gpt-4o-mini") != null);
+    try std.testing.expect(std.mem.indexOf(u8, set_out.response_json, "sk-rpc-999") == null);
+
+    // Admin models/refresh (request #2)
+    const ref_out = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"models/refresh\",\"params\":{}}");
+    defer gpa.free(ref_out.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, ref_out.response_json, "o3-mini") != null);
+
+    // Admin models/list & model/select (non-reasoning -> effort clamped to off)
+    const list_out = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"models/list\",\"params\":{}}");
+    defer gpa.free(list_out.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, list_out.response_json, "gpt-4o-mini") != null);
+
+    const sel_out = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"model/select\",\"params\":{\"model\":\"gpt-4o-mini\",\"effort\":\"high\",\"persist\":false}}");
+    defer gpa.free(sel_out.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, sel_out.response_json, "\"model\":\"gpt-4o-mini\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sel_out.response_json, "\"effort\":\"off\"") != null);
+
+    // Admin provider/get
+    const get_out = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"provider/get\",\"params\":{}}");
+    defer gpa.free(get_out.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, get_out.response_json, "\"has_api_key\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, get_out.response_json, "sk-rpc-999") == null);
+
+    try group.await(io);
 }

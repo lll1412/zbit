@@ -23,7 +23,19 @@ pub const ConfigSource = enum(u8) {
     cli = 5,
 };
 
-pub const EffortLevel = enum { low, medium, high, xhigh };
+pub const ProviderAuthKind = enum {
+    api_key,
+    openai_oauth_planned,
+};
+
+pub const ProviderConfig = struct {
+    id: []const u8 = "openai",
+    base_url: []const u8,
+    api_key: []const u8,
+    auth_kind: ProviderAuthKind = .api_key,
+};
+
+pub const EffortLevel = enum { off, low, medium, high, xhigh };
 pub const PermissionMode = enum { ask, accept_edits, plan, auto };
 pub const SandboxMode = enum { read_only, workspace_write, full };
 pub const RunningQueueMode = enum { follow_up, steer };
@@ -45,6 +57,9 @@ pub const ModelProfile = struct {
     supports_reasoning_effort: bool = true,
     endpoint: ?[]const u8 = null, // locked: never overridable from project layer
     source: ConfigSource = .builtin,
+    provider_id: []const u8 = "openai",
+    default_effort: EffortLevel = .high,
+    discovered: bool = false,
 };
 
 pub const FieldProvenance = struct {
@@ -186,6 +201,10 @@ pub const ConfigStore = struct {
     pub fn setKey(self: *ConfigStore, raw_key: []const u8, value: []const u8, source: ConfigSource) !void {
         const key = canonicalConfigKey(raw_key);
 
+        if (std.mem.eql(u8, key, "provider.auth")) {
+            if (std.mem.eql(u8, value, "api_key")) return;
+            return error.OAuthNotImplemented;
+        }
         if (std.mem.eql(u8, key, "wal.fsync_mode")) {
             if (!std.mem.eql(u8, value, "full_barrier")) {
                 try recordRejection(self, key, source, "wal.fsync_mode is permanently locked to full_barrier");
@@ -353,23 +372,28 @@ pub const ConfigStore = struct {
         try mergeJsonObject(self, parsed.value.object, source);
     }
 
-    /// Apply environment variable overrides (`ZBIT_*`, `OPENAI_API_KEY`).
+    /// Apply environment variable overrides (`ZBIT_*`, `OPENAI_BASE_URL`, `OPENAI_API_KEY`).
     pub fn applyEnvPairs(self: *ConfigStore, pairs: []const EnvPair) !void {
         var saw_zbit_key = false;
+        var saw_zbit_ep = false;
         for (pairs) |pair| {
-            if (std.mem.eql(u8, pair.key, "ZBIT_API_KEY") and pair.value.len > 0) {
+            if (pair.value.len == 0) continue;
+            if (std.mem.eql(u8, pair.key, "ZBIT_API_KEY")) {
                 saw_zbit_key = true;
                 try self.setKey("llm.api_key", pair.value, .env);
+            } else if (std.mem.eql(u8, pair.key, "ZBIT_ENDPOINT") or std.mem.eql(u8, pair.key, "ZBIT_BASE_URL")) {
+                saw_zbit_ep = true;
+                try self.setKey("llm.endpoint", pair.value, .env);
             }
         }
         for (pairs) |pair| {
             if (pair.value.len == 0) continue;
             if (std.mem.eql(u8, pair.key, "OPENAI_API_KEY") and !saw_zbit_key) {
                 try self.setKey("llm.api_key", pair.value, .env);
+            } else if (std.mem.eql(u8, pair.key, "OPENAI_BASE_URL") and !saw_zbit_ep) {
+                try self.setKey("llm.endpoint", pair.value, .env);
             } else if (std.mem.eql(u8, pair.key, "ZBIT_MODEL")) {
                 try self.setKey("model", pair.value, .env);
-            } else if (std.mem.eql(u8, pair.key, "ZBIT_ENDPOINT")) {
-                try self.setKey("llm.endpoint", pair.value, .env);
             } else if (std.mem.eql(u8, pair.key, "ZBIT_PROXY")) {
                 try self.setKey("llm.proxy", pair.value, .env);
             } else if (std.mem.eql(u8, pair.key, "ZBIT_EFFORT")) {
@@ -380,6 +404,70 @@ pub const ConfigStore = struct {
                 self.setKey("sandbox", pair.value, .env) catch {};
             } else if (std.mem.eql(u8, pair.key, "ZBIT_THEME")) {
                 self.setKey("tui.theme", pair.value, .env) catch {};
+            }
+        }
+    }
+
+    pub fn clearDiscoveredModels(self: *ConfigStore) void {
+        var to_remove: std.ArrayList([]const u8) = .empty;
+        defer to_remove.deinit(self.l0);
+        var it = self.models.iterator();
+        while (it.next()) |e| {
+            if (e.value_ptr.discovered) {
+                to_remove.append(self.l0, e.key_ptr.*) catch {};
+            }
+        }
+        for (to_remove.items) |k| {
+            if (self.models.fetchRemove(k)) |old| {
+                freeModelProfile(self.l0, old.value);
+            }
+        }
+    }
+
+    pub fn upsertDiscoveredModel(
+        self: *ConfigStore,
+        id: []const u8,
+        context_window: u32,
+        max_output_tokens: u32,
+        supports_vision: bool,
+        supports_reasoning: bool,
+    ) !void {
+        const default_eff: EffortLevel = if (supports_reasoning) .high else .off;
+        try putModelProfileOwned(self, .{
+            .alias = id,
+            .api_model_id = id,
+            .context_window = context_window,
+            .max_output_tokens = max_output_tokens,
+            .supports_vision = supports_vision,
+            .supports_reasoning_effort = supports_reasoning,
+            .source = .global,
+            .provider_id = "openai",
+            .default_effort = default_eff,
+            .discovered = true,
+        });
+    }
+
+    pub fn saveGlobalConfig(self: *const ConfigStore, io: std.Io) !void {
+        if (self.global_config_path.len == 0) return;
+        var w: std.Io.Writer.Allocating = .init(self.l0);
+        defer w.deinit();
+        try w.writer.writeAll("{\"provider\":{\"auth\":\"api_key\",\"base_url\":");
+        try std.json.Stringify.encodeJsonString(self.endpoint, .{}, &w.writer);
+        try w.writer.writeAll("},\"model\":");
+        try std.json.Stringify.encodeJsonString(self.model, .{}, &w.writer);
+        try w.writer.print(",\"effort\":\"{s}\"}}\n", .{@tagName(self.effort)});
+        try writeAtomicTextFile(io, self.global_config_path, w.written(), false);
+
+        if (self.api_key.len > 0) {
+            if (std.fs.path.dirname(self.global_config_path)) |dir_path| {
+                const cred_path = try std.fs.path.join(self.l0, &.{ dir_path, "credentials.json" });
+                defer self.l0.free(cred_path);
+                var cw: std.Io.Writer.Allocating = .init(self.l0);
+                defer cw.deinit();
+                try cw.writer.writeAll("{\"api_key\":");
+                try std.json.Stringify.encodeJsonString(self.api_key, .{}, &cw.writer);
+                try cw.writer.writeAll("}\n");
+                try writeAtomicTextFile(io, cred_path, cw.written(), true);
             }
         }
     }
@@ -1391,8 +1479,8 @@ fn resolveHomeDir(cli_cfg: CliOverrides) []const u8 {
 }
 
 fn canonicalConfigKey(raw: []const u8) []const u8 {
-    if (std.mem.eql(u8, raw, "endpoint")) return "llm.endpoint";
-    if (std.mem.eql(u8, raw, "api_key")) return "llm.api_key";
+    if (std.mem.eql(u8, raw, "endpoint") or std.mem.eql(u8, raw, "base_url") or std.mem.eql(u8, raw, "provider.base_url")) return "llm.endpoint";
+    if (std.mem.eql(u8, raw, "api_key") or std.mem.eql(u8, raw, "provider.api_key")) return "llm.api_key";
     if (std.mem.eql(u8, raw, "proxy")) return "llm.proxy";
     if (std.mem.eql(u8, raw, "allow_hosts")) return "net.allow_hosts";
     if (std.mem.eql(u8, raw, "global_deny_tools") or std.mem.eql(u8, raw, "policy.deny")) return "deny";
@@ -1483,6 +1571,9 @@ fn putModelProfileOwned(store: *ConfigStore, profile: ModelProfile) !void {
         .supports_reasoning_effort = profile.supports_reasoning_effort,
         .endpoint = ep_owned,
         .source = profile.source,
+        .provider_id = profile.provider_id,
+        .default_effort = profile.default_effort,
+        .discovered = profile.discovered,
     });
 }
 
@@ -1516,6 +1607,13 @@ fn mergeJsonObject(store: *ConfigStore, obj: std.json.ObjectMap, source: ConfigS
     if (getJsonStr(obj, "sandbox")) |v| try applyKeyIgnorePolicy(store, "sandbox", v, source);
     if (getJsonBool(obj, "speculative_enabled")) |b| {
         try applyKeyIgnorePolicy(store, "speculative_enabled", if (b) "true" else "false", source);
+    }
+
+    if (obj.get("provider")) |prov_val| {
+        if (prov_val == .object) {
+            if (getJsonStr(prov_val.object, "base_url")) |v| try applyKeyIgnorePolicy(store, "provider.base_url", v, source);
+            if (getJsonStr(prov_val.object, "api_key")) |v| try applyKeyIgnorePolicy(store, "provider.api_key", v, source);
+        }
     }
 
     if (obj.get("llm")) |llm_val| {
@@ -1714,6 +1812,7 @@ fn applyCredentialsJson(store: *ConfigStore, raw: []const u8) !void {
 }
 
 fn parseEffort(v: []const u8) ?EffortLevel {
+    if (std.mem.eql(u8, v, "off") or std.mem.eql(u8, v, "none")) return .off;
     if (std.mem.eql(u8, v, "low")) return .low;
     if (std.mem.eql(u8, v, "medium")) return .medium;
     if (std.mem.eql(u8, v, "high")) return .high;
@@ -1832,6 +1931,30 @@ fn persistTrustStore(store: *const TrustStore, io: std.Io) !void {
     defer atomic.deinit(io);
 
     try atomic.file.writeStreamingAll(io, w.written());
+    try atomic.file.sync(io);
+    try atomic.replace(io);
+    _ = std.os.linux.fsync(dir.handle);
+}
+
+fn writeAtomicTextFile(io: std.Io, path: []const u8, bytes: []const u8, secret_0600: bool) !void {
+    const parent = std.fs.path.dirname(path) orelse ".";
+    if (!std.mem.eql(u8, parent, ".")) {
+        try std.Io.Dir.cwd().createDirPath(io, parent);
+    }
+    var dir = try std.Io.Dir.cwd().openDir(io, parent, .{});
+    defer dir.close(io);
+
+    const base_name = std.fs.path.basename(path);
+    var atomic = try dir.createFileAtomic(io, base_name, .{
+        .make_path = true,
+        .replace = true,
+    });
+    defer atomic.deinit(io);
+
+    if (secret_0600) {
+        _ = std.os.linux.fchmod(atomic.file.handle, 0o600);
+    }
+    try atomic.file.writeStreamingAll(io, bytes);
     try atomic.file.sync(io);
     try atomic.replace(io);
     _ = std.os.linux.fsync(dir.handle);
@@ -3027,4 +3150,44 @@ test "loadMemoryIndex preserves valid UTF-8 at 16KB cap, duplicate skill precede
         .deny => {},
         else => return error.TestUnexpectedResult,
     }
+}
+
+test "ConfigStore maps OPENAI_BASE_URL/provider.base_url, persists 0600 credentials, and ingests discovered models" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const gcfg = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "cfg", "config.json" });
+    defer gpa.free(gcfg);
+
+    var cfg = try ConfigStore.initDefaults(gpa, true);
+    defer cfg.deinit();
+    cfg.global_config_path = try gpa.dupe(u8, gcfg);
+
+    // Project cannot hijack provider.base_url (V3-Model 5)
+    try std.testing.expectError(error.PolicyLocked, cfg.setKey("provider.base_url", "https://evil.invalid/v1", .project));
+
+    // Env OPENAI_BASE_URL & OPENAI_API_KEY work cleanly
+    try cfg.applyEnvPairs(&.{
+        .{ .key = "OPENAI_BASE_URL", .value = "https://api.example.com/v1" },
+        .{ .key = "OPENAI_API_KEY", .value = "sk-live-secret-1234" },
+    });
+    try std.testing.expectEqualStrings("https://api.example.com/v1", cfg.effectiveEndpoint());
+
+    try cfg.upsertDiscoveredModel("gpt-5-mini", 262_144, 32_768, true, true);
+    try cfg.upsertDiscoveredModel("plain-chat", 32_768, 4_096, false, false);
+    const p1 = cfg.getModelProfile("gpt-5-mini").?;
+    try std.testing.expect(p1.discovered and p1.supports_vision and p1.supports_reasoning_effort);
+    const p2 = cfg.getModelProfile("plain-chat").?;
+    try std.testing.expect(!p2.supports_vision and !p2.supports_reasoning_effort);
+
+    try cfg.setKey("model", "gpt-5-mini", .cli);
+    try cfg.setKey("effort", "off", .cli);
+    try cfg.saveGlobalConfig(io);
+
+    const saved = try std.Io.Dir.cwd().readFileAlloc(io, gcfg, gpa, .limited(64 * 1024));
+    defer gpa.free(saved);
+    try std.testing.expect(std.mem.indexOf(u8, saved, "https://api.example.com/v1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, saved, "sk-live-secret-1234") == null);
 }
