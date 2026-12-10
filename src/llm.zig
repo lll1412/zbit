@@ -262,8 +262,8 @@ pub fn streamChat(
 pub const DiscoveredModel = struct {
     id: []u8,
     owned_by: []u8,
-    context_window: u32 = 128_000,
-    max_output_tokens: u32 = 16_384,
+    context_window: u32 = default_discovered_context_window,
+    max_output_tokens: u32 = default_discovered_max_output_tokens,
     supports_vision: bool = false,
     supports_reasoning: bool = false,
 
@@ -487,8 +487,16 @@ fn extractModelCapabilities(obj: std.json.ObjectMap, model_id: []const u8) struc
         std.ascii.startsWithIgnoreCase(model_id, "o4");
     const is_r1 = std.ascii.findIgnoreCase(model_id, "r1") != null or std.ascii.findIgnoreCase(model_id, "thinking") != null;
 
-    const default_ctx: u32 = if (is_qwen or is_gpt5) 262_144 else if (is_o_series) 200_000 else 128_000;
-    const default_out: u32 = if (is_qwen or is_gpt5 or is_o_series) 32_768 else 16_384;
+    const default_ctx: u32 = if (is_qwen or is_gpt5)
+        long_context_window
+    else if (is_o_series)
+        o_series_context_window
+    else
+        default_discovered_context_window;
+    const default_out: u32 = if (is_qwen or is_gpt5 or is_o_series)
+        reasoning_max_output_tokens
+    else
+        default_discovered_max_output_tokens;
     const default_vision: bool = is_qwen or is_gpt5 or
         std.ascii.findIgnoreCase(model_id, "4o") != null or
         std.ascii.findIgnoreCase(model_id, "vision") != null or
@@ -591,6 +599,12 @@ fn assembleRequestJson(arena: std.mem.Allocator, req: RequestParts) ![]u8 {
     try w.writer.writeAll(req.tail_json);
     return w.toOwnedSlice();
 }
+
+const default_discovered_context_window: u32 = 128_000;
+const o_series_context_window: u32 = 200_000;
+const long_context_window: u32 = 262_144;
+const default_discovered_max_output_tokens: u32 = 16_384;
+const reasoning_max_output_tokens: u32 = 32_768;
 
 fn nowMs(io: std.Io) i64 {
     return @intCast(@divTrunc(std.Io.Timestamp.now(io, .awake).nanoseconds, std.time.ns_per_ms));

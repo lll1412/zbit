@@ -109,16 +109,16 @@ pub const InjectMode = enum { steer, follow_up };
 pub const CompactMode = enum { initial, update, turn_prefix };
 
 pub const Config = struct {
-    endpoint_url: []const u8 = "http://127.0.0.1:8083/v1",
+    endpoint_url: []const u8 = ext_mod.default_endpoint_url,
     api_key: []const u8 = "",
-    model: []const u8 = "qwen-35b",
+    model: []const u8 = ext_mod.default_model_alias,
     wal_path: []const u8 = "",
     blob_dir: []const u8 = ".zbit/blobs",
     max_steps_per_turn: u32 = 16,
     max_tokens_output: u32 = 4096,
-    context_window: u32 = 262_144,
-    reserve_tokens: u32 = 16_384,
-    keep_recent_tokens: u32 = 20_000,
+    context_window: u32 = ext_mod.default_context_window,
+    reserve_tokens: u32 = ext_mod.default_reserve_tokens,
+    keep_recent_tokens: u32 = ext_mod.default_keep_recent_tokens,
     compaction_enabled: bool = true,
     reasoning_effort: ?[]const u8 = null,
     enable_thinking: ?bool = null,
@@ -378,7 +378,7 @@ pub const Session = struct {
     owned_api_key: ?[]u8 = null,
     owned_model: ?[]u8 = null,
     active_effort: ext_mod.EffortLevel = .xhigh,
-    active_max_output_tokens: u32 = 32_768,
+    active_max_output_tokens: u32 = ext_mod.default_max_output_tokens,
     active_supports_vision: bool = true,
     active_supports_reasoning: bool = true,
 
@@ -1711,7 +1711,7 @@ fn createInternal(
     } else {
         s.active_effort = ext.config.effort;
     }
-    s.syncCapabilitiesFromProfile(cfg.context_window == 262_144);
+    s.syncCapabilitiesFromProfile(cfg.context_window == ext_mod.default_context_window);
     return s;
 }
 
@@ -2130,6 +2130,7 @@ fn executeTurn(self: *Session, prompt: []const u8) !void {
             return;
         };
 
+        const bytes_per_token: usize = 4;
         var out_stats = stats;
         if (out_stats.usage.prompt_tokens == 0) {
             out_stats.usage.prompt_tokens = self.estimateTotalTokens();
@@ -2137,7 +2138,7 @@ fn executeTurn(self: *Session, prompt: []const u8) !void {
         if (out_stats.usage.completion_tokens == 0) {
             const total_out_bytes = step_ctx.text.items.len + step_ctx.reasoning_bytes;
             if (total_out_bytes > 0) {
-                out_stats.usage.completion_tokens = (total_out_bytes + 3) / 4;
+                out_stats.usage.completion_tokens = (total_out_bytes + (bytes_per_token - 1)) / bytes_per_token;
             }
         }
         if (out_stats.tok_per_sec <= 0 and out_stats.usage.completion_tokens > 0) {

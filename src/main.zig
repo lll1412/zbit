@@ -99,10 +99,10 @@ pub const RunOptions = struct {
     print_mode: bool = false,
     json_mode: bool = false,
     tools_profile: ToolsProfile = .full,
-    endpoint: []const u8 = "http://127.0.0.1:8083/v1",
+    endpoint: []const u8 = ext_mod.default_endpoint_url,
     api_key: []const u8 = "",
     endpoint_explicit: bool = false,
-    model: []const u8 = "qwen-35b",
+    model: []const u8 = ext_mod.default_model_alias,
     model_explicit: bool = false,
     effort: EffortArg = .xhigh,
     effort_explicit: bool = false,
@@ -159,7 +159,7 @@ pub const ParsedCommand = union(enum) {
     },
     doctor: struct {
         json_mode: bool = false,
-        endpoint: []const u8 = "http://127.0.0.1:8083/v1",
+        endpoint: []const u8 = ext_mod.default_endpoint_url,
         wal_path: []const u8 = "",
         cwd: []const u8 = ".",
     },
@@ -651,7 +651,7 @@ fn parseDaemonArgs(sub_args: []const []const u8) CliParseError!ParsedCommand {
 
 fn parseDoctorArgs(sub_args: []const []const u8) CliParseError!ParsedCommand {
     var json_mode = false;
-    var endpoint: []const u8 = "http://127.0.0.1:8083/v1";
+    var endpoint: []const u8 = ext_mod.default_endpoint_url;
     var wal_path: []const u8 = "";
     var cwd: []const u8 = ".";
     var i: usize = 0;
@@ -872,7 +872,7 @@ fn execHeadlessRun(
     var reg = try tools_mod.Registry.init(gpa, opts.tools_profile == .minimal);
     defer reg.deinit();
 
-    const max_out: u32 = if (ext.config.activeModelProfile()) |p| p.max_output_tokens else 32_768;
+    const max_out: u32 = if (ext.config.activeModelProfile()) |p| p.max_output_tokens else ext_mod.default_max_output_tokens;
     const session = try agent_mod.Session.create(&allocs, io, .{
         .endpoint_url = ext.config.effectiveEndpoint(),
         .api_key = ext.config.api_key,
@@ -1024,20 +1024,6 @@ fn isPolicyLockedConfigKey(key: []const u8) bool {
         std.mem.eql(u8, key, "policy.deny");
 }
 
-fn defaultConfigValue(key: []const u8) ?[]const u8 {
-    if (std.mem.eql(u8, key, "model")) return "qwen-35b";
-    if (std.mem.eql(u8, key, "effort")) return "xhigh";
-    if (std.mem.eql(u8, key, "permission_mode")) return "ask";
-    if (std.mem.eql(u8, key, "sandbox")) return "workspace_write";
-    if (std.mem.eql(u8, key, "llm.endpoint")) return "http://127.0.0.1:8083/v1";
-    if (std.mem.eql(u8, key, "tui.theme")) return "dark";
-    if (std.mem.eql(u8, key, "tui.screen_mode")) return "alt";
-    if (std.mem.eql(u8, key, "tui.mouse")) return "off";
-    if (std.mem.eql(u8, key, "input.running_queue_mode")) return "follow_up";
-    if (std.mem.eql(u8, key, "wal.fsync_mode")) return "full_barrier";
-    return null;
-}
-
 fn loadSimpleKvJson(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !std.StringHashMapUnmanaged([]u8) {
     var map: std.StringHashMapUnmanaged([]u8) = .empty;
     errdefer {
@@ -1101,16 +1087,6 @@ fn freeKvMap(gpa: std.mem.Allocator, map: *std.StringHashMapUnmanaged([]u8)) voi
     map.deinit(gpa);
 }
 
-fn isProviderConfigKey(key: []const u8) bool {
-    return std.mem.eql(u8, key, "provider.base_url") or
-        std.mem.eql(u8, key, "base_url") or
-        std.mem.eql(u8, key, "llm.endpoint") or
-        std.mem.eql(u8, key, "provider.api_key") or
-        std.mem.eql(u8, key, "api_key") or
-        std.mem.eql(u8, key, "llm.api_key") or
-        std.mem.eql(u8, key, "provider.auth");
-}
-
 fn isApiKeyConfigKey(key: []const u8) bool {
     return std.mem.eql(u8, key, "provider.api_key") or
         std.mem.eql(u8, key, "api_key") or
@@ -1131,7 +1107,7 @@ fn execModelsCmd(
 ) !u8 {
     _ = action;
     var ext = try loadRuntimeExt(gpa, io, env_map, cwd, false, .{
-        .endpoint = if (base_url_override.len > 0) base_url_override else "http://127.0.0.1:8083/v1",
+        .endpoint = if (base_url_override.len > 0) base_url_override else ext_mod.default_endpoint_url,
         .endpoint_explicit = base_url_override.len > 0,
         .api_key = api_key_override,
     });
@@ -1477,7 +1453,7 @@ fn execDaemonRpc(gpa: std.mem.Allocator, io: std.Io, env_map: *std.process.Envir
     var reg = try tools_mod.Registry.init(gpa, false);
     defer reg.deinit();
 
-    const max_out: u32 = if (ext.config.activeModelProfile()) |p| p.max_output_tokens else 32_768;
+    const max_out: u32 = if (ext.config.activeModelProfile()) |p| p.max_output_tokens else ext_mod.default_max_output_tokens;
     const session = try agent_mod.Session.create(&allocs, io, .{
         .endpoint_url = ext.config.effectiveEndpoint(),
         .api_key = ext.config.api_key,
@@ -1510,7 +1486,7 @@ fn execInteractiveTui(
     var reg = try tools_mod.Registry.init(gpa, opts.tools_profile == .minimal);
     defer reg.deinit();
 
-    const max_out: u32 = if (ext.config.activeModelProfile()) |p| p.max_output_tokens else 32_768;
+    const max_out: u32 = if (ext.config.activeModelProfile()) |p| p.max_output_tokens else ext_mod.default_max_output_tokens;
     const session = try agent_mod.Session.create(&allocs, io, .{
         .endpoint_url = ext.config.effectiveEndpoint(),
         .api_key = ext.config.api_key,
