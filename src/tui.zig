@@ -972,6 +972,9 @@ pub fn runWithPrompt(
 
     try vx.enterAltScreen(tty.writer());
     try vx.queryTerminal(tty.writer(), .fromSeconds(1));
+    if (tty.getWinsize()) |ws| {
+        vx.resize(l0, tty.writer(), ws) catch {};
+    } else |_| {}
     // 输入框采用硬件闪烁细竖条光标（DECSCUSR 5）
     try tty.writer().writeAll("\x1b[5 q");
     try tty.writer().flush();
@@ -994,6 +997,12 @@ pub fn runWithPrompt(
         reader_stop.store(true, .release);
         _ = client.request("session/close", "{}") catch {};
         group.await(io) catch {};
+        while (loop.tryEvent() catch null) |pending_ev| {
+            switch (pending_ev) {
+                .rpc_msg => |msg| client.freeMessage(msg),
+                else => {},
+            }
+        }
     }
 
     try renderFrame(l0, &vx, tty.writer(), &state);
@@ -1037,6 +1046,8 @@ const TuiAppState = struct {
     composer: std.ArrayList(u8) = .empty,
     cursor: usize = 0,
     timeline_vp: ListViewport = .{},
+    slash_popup_vp: ListViewport = .{},
+    slash_popup_dismissed: bool = false,
     auto_scroll: bool = true,
     is_running: bool = false,
     show_thinking: bool = true,
@@ -1123,6 +1134,12 @@ fn isCodeKeyword(word: []const u8) bool {
     return false;
 }
 
+fn isSlashPopupOpen(state: *const TuiAppState) bool {
+    if (state.panel.open or state.queue.focused or state.slash_popup_dismissed) return false;
+    if (state.composer.items.len == 0 or state.composer.items[0] != '/') return false;
+    return std.mem.indexOfScalar(u8, state.composer.items, ' ') == null;
+}
+
 fn rpcReaderTask(client: *serve.Client, loop: *vaxis.Loop(AppEvent), stop_flag: *std.atomic.Value(bool)) void {
     while (!stop_flag.load(.acquire)) {
         const maybe = client.pollMessage() catch {
@@ -1130,6 +1147,10 @@ fn rpcReaderTask(client: *serve.Client, loop: *vaxis.Loop(AppEvent), stop_flag: 
             return;
         };
         if (maybe) |msg| {
+            if (stop_flag.load(.acquire)) {
+                client.freeMessage(msg);
+                return;
+            }
             loop.postEvent(.{ .rpc_msg = msg }) catch {
                 client.freeMessage(msg);
                 return;
@@ -1240,6 +1261,16 @@ fn handleKeyPress(
         return;
     }
     state.ctrl_c_armed = false;
+
+    // Ctrl+P: toggle Command Data Panel
+    if (key.matches('p', .{ .ctrl = true })) {
+        if (state.panel.open) {
+            state.panel.open = false;
+        } else {
+            state.panel.openTab(.config);
+        }
+        return;
+    }
 
     // Ctrl+L: force redraw
     if (key.matches('l', .{ .ctrl = true })) {
@@ -1368,6 +1399,54 @@ fn handleKeyPress(
         return;
     }
 
+    // Slash command popup navigation & completion
+    if (isSlashPopupOpen(state)) {
+        var matches: [BUILTIN_SLASH_COMMANDS.len]SlashCommandSpec = undefined;
+        const mcount = filterSlashCommands(state.composer.items, &matches);
+        state.slash_popup_vp.total_items = mcount;
+        state.slash_popup_vp.ensureVisible(6);
+
+        if (key.matches(vaxis.Key.up, .{})) {
+            state.slash_popup_vp.moveUp(6);
+            return;
+        }
+        if (key.matches(vaxis.Key.down, .{})) {
+            state.slash_popup_vp.moveDown(6);
+            return;
+        }
+        if (key.matches(vaxis.Key.escape, .{})) {
+            state.slash_popup_dismissed = true;
+            return;
+        }
+        if (key.matches(vaxis.Key.tab, .{}) and mcount > 0) {
+            const picked = matches[state.slash_popup_vp.selected];
+            state.composer.clearRetainingCapacity();
+            try state.composer.append(l0, '/');
+            try state.composer.appendSlice(l0, picked.name);
+            if (picked.args_hint.len > 0) try state.composer.append(l0, ' ');
+            state.cursor = state.composer.items.len;
+            return;
+        }
+        if (key.matches(vaxis.Key.enter, .{})) {
+            const text = std.mem.trim(u8, state.composer.items, " \t\r\n");
+            if (resolveSlashCommand(text)) |slash| {
+                try executeSlashCommand(l0, vx, tty_w, client, state, slash);
+                state.composer.clearRetainingCapacity();
+                state.cursor = 0;
+                state.slash_popup_dismissed = false;
+                return;
+            }
+            if (mcount > 0) {
+                const picked = matches[state.slash_popup_vp.selected];
+                try executeSlashCommand(l0, vx, tty_w, client, state, .{ .spec = picked, .args = "" });
+                state.composer.clearRetainingCapacity();
+                state.cursor = 0;
+                state.slash_popup_dismissed = false;
+                return;
+            }
+        }
+    }
+
     if (key.matches(vaxis.Key.escape, .{})) {
         if (state.is_running) {
             _ = client.request("turn/interrupt", "{}") catch {};
@@ -1380,6 +1459,7 @@ fn handleKeyPress(
             if (state.composer.items.len > 0) {
                 state.composer.clearRetainingCapacity();
                 state.cursor = 0;
+                state.slash_popup_dismissed = false;
                 state.setNotice("draft cleared");
             } else {
                 _ = client.request("session/rewind", "{\"turn_idx\":0,\"restore_files\":false}") catch {};
@@ -1391,11 +1471,19 @@ fn handleKeyPress(
     state.esc_count = 0;
 
     if (key.matches(vaxis.Key.backspace, .{})) {
-        _ = deleteComposerAtCursor(&state.composer, &state.cursor, .backspace, false);
+        if (deleteComposerAtCursor(&state.composer, &state.cursor, .backspace, false)) {
+            state.slash_popup_dismissed = false;
+            state.slash_popup_vp.selected = 0;
+            state.slash_popup_vp.scroll_offset = 0;
+        }
         return;
     }
     if (key.matches(vaxis.Key.delete, .{})) {
-        _ = deleteComposerAtCursor(&state.composer, &state.cursor, .delete, false);
+        if (deleteComposerAtCursor(&state.composer, &state.cursor, .delete, false)) {
+            state.slash_popup_dismissed = false;
+            state.slash_popup_vp.selected = 0;
+            state.slash_popup_vp.scroll_offset = 0;
+        }
         return;
     }
     if (key.matches(vaxis.Key.left, .{}) and state.cursor > 0) {
@@ -1430,13 +1518,29 @@ fn handleKeyPress(
         }
         state.composer.clearRetainingCapacity();
         state.cursor = 0;
+        state.slash_popup_dismissed = false;
         return;
     }
 
     if (key.text) |txt| {
-        if (!key.mods.ctrl and !key.mods.alt) {
+        if (txt.len > 0 and !key.mods.ctrl and !key.mods.alt) {
             try state.composer.insertSlice(l0, state.cursor, txt);
             state.cursor += txt.len;
+            state.slash_popup_dismissed = false;
+            state.slash_popup_vp.selected = 0;
+            state.slash_popup_vp.scroll_offset = 0;
+            return;
+        }
+    }
+    if (!key.mods.ctrl and !key.mods.alt and key.codepoint >= 0x20 and key.codepoint < 0xE000) {
+        var u8_buf: [4]u8 = undefined;
+        const u8_len = std.unicode.utf8Encode(key.codepoint, &u8_buf) catch 0;
+        if (u8_len > 0) {
+            try state.composer.insertSlice(l0, state.cursor, u8_buf[0..u8_len]);
+            state.cursor += u8_len;
+            state.slash_popup_dismissed = false;
+            state.slash_popup_vp.selected = 0;
+            state.slash_popup_vp.scroll_offset = 0;
         }
     }
 }
@@ -1496,6 +1600,11 @@ fn executeSlashCommand(
 }
 
 fn renderFrame(l0: std.mem.Allocator, vx: *vaxis.Vaxis, tty_w: *std.Io.Writer, state: *TuiAppState) !void {
+    // 全部每帧临时切片在 frame_arena 上分配，保证借用至 vx.render() 完结（消除 UAF）
+    var frame_arena: std.heap.ArenaAllocator = .init(l0);
+    defer frame_arena.deinit();
+    const fa = frame_arena.allocator();
+
     const tokens = themeTokens(state.theme_mode);
     const win = vx.window();
     win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.primaryStyle() });
@@ -1507,11 +1616,10 @@ fn renderFrame(l0: std.mem.Allocator, vx: *vaxis.Vaxis, tty_w: *std.Io.Writer, s
     // 1. Top status bar (row 0) with single transient notice on right
     const top_bar = win.child(.{ .x_off = 0, .y_off = 0, .width = win.width, .height = 1 });
     top_bar.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.barStyle() });
-    const left_top = try l0.print(" br_1(g{d}) · {s} · alt ", .{
+    const left_top = try fa.print(" br_1(g{d}) · {s} · alt ", .{
         state.branch_generation,
         if (state.trusted) "✓" else "🔒",
     });
-    defer l0.free(left_top);
     _ = top_bar.printSegment(.{ .text = left_top, .style = tokens.barStyle() }, .{});
     const notice = state.notice();
     if (notice.len > 0 and win.width > notice.len + 2) {
@@ -1526,20 +1634,18 @@ fn renderFrame(l0: std.mem.Allocator, vx: *vaxis.Vaxis, tty_w: *std.Io.Writer, s
     const bot_y: i17 = @intCast(win.height - 1);
     const bot_bar = win.child(.{ .x_off = 0, .y_off = bot_y, .width = win.width, .height = 1 });
     bot_bar.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.barStyle() });
-    const bot_left = try l0.print(" {s} · {s} · {s}", .{
+    const bot_left = try fa.print(" {s} · {s} · {s}", .{
         state.panel.currentModel(),
         state.panel.currentEffort(),
         state.panel.currentPerm(),
     });
-    defer l0.free(bot_left);
     _ = bot_bar.printSegment(.{ .text = bot_left, .style = tokens.barStyle() }, .{});
 
-    const bot_right = try l0.print("ctx {d}% · KV {d}% · {d} tok/s ", .{
+    const bot_right = try fa.print("ctx {d}% · KV {d}% · {d} tok/s ", .{
         state.ctx_pct,
         state.kv_pct,
         state.tok_per_sec,
     });
-    defer l0.free(bot_right);
     if (win.width > bot_right.len + 2) {
         const rcol: u16 = @intCast(win.width - bot_right.len);
         _ = bot_bar.printSegment(.{ .text = bot_right, .style = tokens.barStyle() }, .{ .col_offset = rcol });
@@ -1558,7 +1664,7 @@ fn renderFrame(l0: std.mem.Allocator, vx: *vaxis.Vaxis, tty_w: *std.Io.Writer, s
     const comp_text = if (state.composer.items.len > 0)
         state.composer.items
     else
-        "Enter send · / commands · @ refs · Alt+E effort · Shift+Tab perm";
+        "Enter send · / commands · Ctrl+P panel · @ refs · Alt+E effort";
     _ = comp_win.printSegment(.{
         .text = comp_text,
         .style = if (state.composer.items.len > 0)
@@ -1601,9 +1707,50 @@ fn renderFrame(l0: std.mem.Allocator, vx: *vaxis.Vaxis, tty_w: *std.Io.Writer, s
         }
     }
 
-    // 5. Fixed-height Command Data Panel overlay (if open)
-    if (state.panel.open and win.height >= state.panel.fixed_height + 2) {
-        const ph = state.panel.fixed_height;
+    // 5. Slash command autocomplete popup right above composer
+    if (isSlashPopupOpen(state) and win.height >= 6) {
+        var matches: [BUILTIN_SLASH_COMMANDS.len]SlashCommandSpec = undefined;
+        const mcount = filterSlashCommands(state.composer.items, &matches);
+        if (mcount > 0) {
+            const max_vis: usize = @min(@as(usize, 6), @as(usize, win.height -| 4));
+            const vis_rows: usize = @min(mcount, @max(@as(usize, 1), max_vis));
+            state.slash_popup_vp.total_items = mcount;
+            state.slash_popup_vp.ensureVisible(vis_rows);
+            const pop_h: u16 = @intCast(vis_rows + 2);
+            const pop_y: i17 = @intCast(win.height - 2 - pop_h);
+            const pop_win = win.child(.{
+                .x_off = @intCast(margin_x),
+                .y_off = pop_y,
+                .width = comp_w,
+                .height = pop_h,
+                .border = .{ .where = .all, .style = .{ .fg = tokens.border, .bg = tokens.bg_surface } },
+            });
+            pop_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.barStyle() });
+            var r: usize = 0;
+            while (r < vis_rows and state.slash_popup_vp.scroll_offset + r < mcount) : (r += 1) {
+                const idx = state.slash_popup_vp.scroll_offset + r;
+                const sp = matches[idx];
+                const is_sel = (idx == state.slash_popup_vp.selected);
+                const line = try fa.print(" {s} /{s} {s} — {s}", .{
+                    if (is_sel) "▸" else " ",
+                    sp.name,
+                    sp.args_hint,
+                    sp.summary,
+                });
+                _ = pop_win.printSegment(.{
+                    .text = line,
+                    .style = if (is_sel)
+                        .{ .fg = tokens.fg_primary, .bg = tokens.selection_bg, .bold = true }
+                    else
+                        tokens.barStyle(),
+                }, .{ .row_offset = @intCast(r) });
+            }
+        }
+    }
+
+    // 6. Fixed-height Command Data Panel overlay (if open)
+    if (state.panel.open and win.height >= 6) {
+        const ph: u16 = @min(state.panel.fixed_height, win.height -| 3);
         const py: i17 = @intCast(win.height - 2 - ph);
         const panel_win = win.child(.{
             .x_off = @intCast(margin_x),
@@ -1613,14 +1760,13 @@ fn renderFrame(l0: std.mem.Allocator, vx: *vaxis.Vaxis, tty_w: *std.Io.Writer, s
             .border = .{ .where = .all, .style = .{ .fg = tokens.border, .bg = tokens.bg_surface } },
         });
         panel_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.barStyle() });
-        const tabs_hdr = try l0.print(" [{s}]  1:config  2:context  3:jobs  4:status  5:help", .{state.panel.tab.label()});
-        defer l0.free(tabs_hdr);
+        const tabs_hdr = try fa.print(" [{s}]  1:config  2:context  3:jobs  4:status  5:help", .{state.panel.tab.label()});
         _ = panel_win.printSegment(.{
             .text = tabs_hdr,
             .style = .{ .fg = tokens.accent, .bg = tokens.bg_surface, .bold = true },
         }, .{ .row_offset = 0 });
 
-        const rows = state.panel.bodyRows();
+        const rows: usize = if (panel_win.height > 2) panel_win.height - 2 else 1;
         if (state.panel.tab == .config) {
             state.panel.config_vp.ensureVisible(rows);
             var r: usize = 0;
@@ -1628,13 +1774,12 @@ fn renderFrame(l0: std.mem.Allocator, vx: *vaxis.Vaxis, tty_w: *std.Io.Writer, s
                 const i = state.panel.config_vp.scroll_offset + r;
                 const f = state.panel.config_fields[i];
                 const is_sel = (i == state.panel.config_vp.selected);
-                const row_txt = try l0.print(" {s} {s} = {s} ({s})", .{
+                const row_txt = try fa.print(" {s} {s} = {s} ({s})", .{
                     if (is_sel) "▸" else " ",
                     f.key,
                     f.value(),
                     if (f.locked) "locked" else f.source,
                 });
-                defer l0.free(row_txt);
                 _ = panel_win.printSegment(.{
                     .text = row_txt,
                     .style = if (is_sel)
@@ -1644,18 +1789,36 @@ fn renderFrame(l0: std.mem.Allocator, vx: *vaxis.Vaxis, tty_w: *std.Io.Writer, s
                 }, .{ .row_offset = @intCast(1 + r) });
             }
         } else {
-            const ro_line = switch (state.panel.tab) {
-                .context => " Window: 262,144 tokens | L0 frozen | Stage A/B hygiene active",
-                .jobs => " No active background -pgid jobs",
-                .status => " zbit 0.1.0 | serve connected | 0 inference probes",
-                .help => " Tab: switch | Alt+E: effort | Shift+Tab: perm | Ctrl+O: thinking",
-                .config => "",
+            const ro_lines: []const []const u8 = switch (state.panel.tab) {
+                .context => &.{
+                    " Window: 262,144 tokens | L0 frozen + l0_prefix_sha256 lock",
+                    " Stage A: 80% auto batch pruning (<pruned blob=.../>, 0 LLM)",
+                    " Stage B: 3-template 9-section /compact [focus] + <=6K rehydrate",
+                },
+                .jobs => &.{" No active background -pgid jobs"},
+                .status => &.{
+                    " zbit 0.1.0 (zig 0.17.1) | serve connected via UnixSocketPair",
+                    " 0 inference probes | DECSCUSR 5 beam cursor | 2-col margin",
+                },
+                .help => &.{
+                    " Model:   /model /thinking(/effort) /permissions /config /theme",
+                    " Session: /new /resume /fork(/rewind) /compact [focus] /rename /export",
+                    " Inspect: /context /diff /jobs /status /trust",
+                    " Utils:   /reload /copy /help /quit | Ctrl+P panel | @<skill|file>",
+                },
+                .config => &.{},
             };
-            _ = panel_win.printSegment(.{ .text = ro_line, .style = tokens.barStyle() }, .{ .row_offset = 1 });
+            state.panel.readonly_vp.total_items = ro_lines.len;
+            state.panel.readonly_vp.ensureVisible(rows);
+            var r: usize = 0;
+            while (r < rows and state.panel.readonly_vp.scroll_offset + r < ro_lines.len) : (r += 1) {
+                const line = ro_lines[state.panel.readonly_vp.scroll_offset + r];
+                _ = panel_win.printSegment(.{ .text = line, .style = tokens.barStyle() }, .{ .row_offset = @intCast(1 + r) });
+            }
         }
 
         // Fixed bottom status slot (zero layout jitter!)
-        const slot_row: u16 = @intCast(@min(@as(usize, panel_win.height -| 1), 1 + rows));
+        const slot_row: u16 = @intCast(panel_win.height -| 1);
         _ = panel_win.printSegment(.{
             .text = state.panel.statusSlot(),
             .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_surface },
@@ -1825,4 +1988,46 @@ test "sanitizeTerminalText strips dangerous CSI and OSC terminal escapes" {
     const clean = try sanitizeTerminalText(gpa, dirty);
     defer gpa.free(clean);
     try std.testing.expectEqualStrings("hello red world\n!", clean);
+}
+
+test "slash command popup filtering, Tab completion, Enter execution, and Ctrl+P toggle" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var state = TuiAppState.init(false);
+    defer state.deinit(gpa);
+
+    try state.composer.appendSlice(gpa, "/co");
+    state.cursor = state.composer.items.len;
+    try std.testing.expect(isSlashPopupOpen(&state));
+
+    var matches: [BUILTIN_SLASH_COMMANDS.len]SlashCommandSpec = undefined;
+    const n = filterSlashCommands(state.composer.items, &matches);
+    try std.testing.expectEqual(@as(usize, 4), n); // config, compact, context, copy
+    try std.testing.expectEqual(SlashCommandId.config, matches[0].id);
+
+    // Prepare dummy Vaxis & Client (not used by Ctrl+P or /config panel opening)
+    var env_map: std.process.Environ.Map = .init(gpa);
+    defer env_map.deinit();
+    var vx = try vaxis.init(io, gpa, &env_map, .{});
+    var null_buf: [64]u8 = undefined;
+    var null_w: std.Io.Writer = .fixed(&null_buf);
+    defer vx.deinit(gpa, &null_w);
+
+    var client = serve.Client.connectFd(gpa, io, -1);
+
+    // Tab autocompletes `/config `
+    try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = vaxis.Key.tab });
+    try std.testing.expectEqualStrings("/config ", state.composer.items);
+
+    // Enter executes /config and opens the Command Data Panel
+    try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = vaxis.Key.enter });
+    try std.testing.expect(state.panel.open);
+    try std.testing.expectEqual(DataPanelTab.config, state.panel.tab);
+
+    // Ctrl+P toggles panel closed, then open again
+    try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = 'p', .mods = .{ .ctrl = true } });
+    try std.testing.expect(!state.panel.open);
+    try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = 'p', .mods = .{ .ctrl = true } });
+    try std.testing.expect(state.panel.open);
 }
