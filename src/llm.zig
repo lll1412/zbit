@@ -1,0 +1,686 @@
+//! llm.zig — OpenAI 兼容 Chat Completions 流式客户端、3 层解帧汇流与 Usage/缓存统计。
+//! 边界：输入 = 已定稿消息片段(SendPart) + 冻结工具表；输出 = Delta 事件流与 TurnStats。
+//! 不持有对话状态、不执行工具、不直接管理 TCP/TLS 连接池（由 net.zig 提供）。
+//! 内存：请求组装临时使用 L2 (turn_arena)；SSE 解帧扫描复用调用方提供的 L4 frame_buf（热循环 0 分配）。
+
+const std = @import("std");
+const net = @import("net.zig");
+const mem_mod = @import("mem.zig");
+
+// ════════════════ § 1 公共 API ════════════════
+
+pub const ConnPoolAlias = net.ConnPool;
+
+pub fn initConnPool(l0: std.mem.Allocator, io: std.Io) !ConnPoolAlias {
+    return net.ConnPool.init(l0, io, .{});
+}
+
+pub const SendPart = union(enum) {
+    raw_json: []const u8, // immutable_shared（L1 预序列化 JSON 片段）
+    escaped_text: []const u8,
+    attachment_blob: u64, // 宿主签发 AttachmentId（禁止直接传路径）
+};
+
+pub const FinishReason = enum {
+    stop,
+    tool_calls,
+    length,
+    content_filter,
+    err,
+};
+
+pub const DiscardReason = enum {
+    retryable_http,
+    eof_before_commit,
+    malformed_stream,
+    truncated_length,
+};
+
+pub const Usage = struct {
+    prompt_tokens: u64 = 0,
+    completion_tokens: u64 = 0,
+    total_tokens: u64 = 0,
+    cached_tokens: u64 = 0,
+    cache_n: u64 = 0,
+};
+
+pub const TurnStats = struct {
+    finish: FinishReason = .stop,
+    usage: Usage = .{},
+    attempt_id: u64 = 0,
+    sse_frames: u32 = 0,
+};
+
+pub const Delta = union(enum) {
+    text: []const u8, // borrowed_in_cb
+    reasoning: []const u8, // borrowed_in_cb
+    tool_begin: struct { index: u16, id: []const u8, name: []const u8 }, // borrowed_in_cb
+    tool_args: struct { index: u16, chunk: []const u8 }, // borrowed_in_cb
+    tool_ready: struct { index: u16, attempt_id: u64, args_sha256: [32]u8 },
+    attempt_discarded: struct { attempt_id: u64, reason: DiscardReason },
+    finish: FinishReason,
+    usage: Usage,
+};
+
+pub const ReasoningHistory = enum { keep, drop };
+
+pub const RetryPolicy = struct {
+    max_retries: u8 = 3,
+    base_backoff_ms: u32 = 250,
+    max_backoff_ms: u32 = 4000,
+};
+
+pub const StreamOptions = struct {
+    reasoning_effort: ?[]const u8 = null,
+    enable_thinking: ?bool = null,
+    preserve_thinking: ?bool = null,
+    reasoning_history: ReasoningHistory = .keep,
+    retry: RetryPolicy = .{},
+};
+
+pub const RequestParts = struct {
+    endpoint_url: []const u8,
+    api_key: []const u8 = "",
+    header_json: []const u8,
+    parts: []const SendPart,
+    tools_json: []const u8 = "[]",
+    tail_json: []const u8 = "",
+    opts: StreamOptions = .{},
+};
+
+/// 将不可变图片二进制编码为 OpenAI `data:{mime};base64,{b64}` URL（owned_transfer）
+pub fn encodeDataUriBase64(alloc: std.mem.Allocator, mime: []const u8, bytes: []const u8) ![]u8 {
+    const enc = std.base64.standard.Encoder;
+    const b64_len = enc.calcSize(bytes.len);
+    const prefix = try alloc.print("data:{s};base64,", .{mime});
+    defer alloc.free(prefix);
+    const out = try alloc.alloc(u8, prefix.len + b64_len);
+    @memcpy(out[0..prefix.len], prefix);
+    _ = enc.encode(out[prefix.len..], bytes);
+    return out;
+}
+
+pub fn streamChat(
+    io: std.Io,
+    pool: *net.ConnPool,
+    turn_arena: std.mem.Allocator,
+    frame_buf: []u8,
+    req_parts: RequestParts,
+    attempt_id: u64,
+    on_delta: *const fn (ctx: *anyopaque, delta: Delta) anyerror!void,
+    ctx: *anyopaque,
+) !TurnStats {
+    if (frame_buf.len < 512) return error.FrameBufferTooSmall;
+
+    const url = try buildCompletionsUrl(turn_arena, req_parts.endpoint_url);
+    const uri = try std.Uri.parse(url);
+    const payload = try assembleRequestJson(turn_arena, req_parts);
+
+    const auth_hdr: std.http.Client.Request.Headers.Value = if (req_parts.api_key.len > 0)
+        .{ .override = try turn_arena.print("Bearer {s}", .{req_parts.api_key}) }
+    else
+        .omit;
+
+    const max_attempts: usize = @as(usize, req_parts.opts.retry.max_retries) + 1;
+    var attempt_idx: usize = 0;
+
+    while (attempt_idx < max_attempts) : (attempt_idx += 1) {
+        const cur_attempt_id = attempt_id + attempt_idx;
+
+        var request = try pool.client.request(.POST, uri, .{
+            .redirect_behavior = .unhandled,
+            .headers = .{
+                .authorization = auth_hdr,
+                .content_type = .{ .override = "application/json" },
+                .accept_encoding = .{ .override = "identity" },
+            },
+            .extra_headers = &.{.{ .name = "accept", .value = "text/event-stream" }},
+        });
+        defer request.deinit();
+
+        try request.sendBodyComplete(payload);
+
+        var redirect_buf: [1024]u8 = undefined;
+        var response = try request.receiveHead(&redirect_buf);
+
+        if (response.head.status == .too_many_requests or response.head.status == .service_unavailable) {
+            // 必须在 response.reader() 覆盖 head buffer 之前解析 Retry-After！
+            const retry_after_ms = parseRetryAfterMs(response.head, req_parts.opts.retry);
+            var err_tbuf: [4096]u8 = undefined;
+            const er = response.reader(&err_tbuf);
+            var sink: [1024]u8 = undefined;
+            _ = er.readSliceShort(&sink) catch 0;
+
+            if (attempt_idx + 1 >= max_attempts) return error.HttpRateLimited;
+
+            try on_delta(ctx, .{ .attempt_discarded = .{
+                .attempt_id = cur_attempt_id,
+                .reason = .retryable_http,
+            } });
+            if (retry_after_ms > 0) {
+                try io.sleep(.fromMilliseconds(@intCast(retry_after_ms)), .awake);
+            }
+            continue;
+        }
+
+        if (response.head.status == .bad_request) {
+            var err_tbuf: [4096]u8 = undefined;
+            const er = response.reader(&err_tbuf);
+            var body_buf: [4096]u8 = undefined;
+            const bn = er.readSliceShort(&body_buf) catch 0;
+            const err_body = body_buf[0..bn];
+            if (isContextOverflowBody(err_body)) return error.ContextOverflow;
+            return error.HttpBadRequest;
+        }
+
+        if (response.head.status != .ok) {
+            return error.HttpUnexpectedStatus;
+        }
+
+        var transfer_buf: [16 * 1024]u8 = undefined;
+        const body_reader = response.reader(&transfer_buf);
+
+        // 将 frame_buf 划分为前一半接收滑动窗口、后一半存多行 data: 拼接视图（0 堆分配）
+        const half = frame_buf.len / 2;
+        const raw_buf = frame_buf[0..half];
+        const data_buf = frame_buf[half..];
+        var raw_len: usize = 0;
+
+        const scanner: net.SseScanner = .{ .max_frame_bytes = raw_buf.len };
+        var acc = StreamAcc.init(turn_arena, cur_attempt_id);
+        var stats: TurnStats = .{ .attempt_id = cur_attempt_id };
+        var saw_done = false;
+
+        while (true) {
+            var eof = false;
+            const space = raw_buf[raw_len..];
+            if (space.len > 0) {
+                if (body_reader.peekGreedy(1)) |chunk| {
+                    const take_n = @min(space.len, chunk.len);
+                    @memcpy(space[0..take_n], chunk[0..take_n]);
+                    body_reader.toss(take_n);
+                    raw_len += take_n;
+                } else |err| switch (err) {
+                    error.EndOfStream => eof = true,
+                    else => return error.HttpBodyReadFailed,
+                }
+            }
+
+            while (raw_len > 0) {
+                switch (scanner.nextFrame(raw_buf[0..raw_len])) {
+                    .frame => |f| {
+                        const data = try net.SseScanner.extractDataInto(f.data, data_buf);
+                        const rem = raw_len - f.consumed;
+                        if (rem > 0) std.mem.copyForwards(u8, raw_buf[0..rem], raw_buf[f.consumed..raw_len]);
+                        raw_len = rem;
+
+                        if (data.len == 0) continue;
+                        stats.sse_frames += 1;
+                        if (std.mem.eql(u8, std.mem.trim(u8, data, " \t"), "[DONE]")) {
+                            saw_done = true;
+                            break;
+                        }
+                        try processSseJson(turn_arena, data, &acc, &stats, on_delta, ctx);
+                    },
+                    .need_more => break,
+                    .too_large => return error.SseFrameTooLarge,
+                    .protocol_err, .eof => break,
+                }
+            }
+            if (saw_done or eof) break;
+        }
+
+        if (stats.finish == .length or stats.finish == .content_filter) {
+            try on_delta(ctx, .{ .attempt_discarded = .{ .attempt_id = cur_attempt_id, .reason = .truncated_length } });
+        } else if (stats.finish == .tool_calls) {
+            try acc.flushReady(on_delta, ctx);
+        }
+        try on_delta(ctx, .{ .finish = stats.finish });
+        return stats;
+    }
+
+    return error.HttpRateLimited;
+}
+
+// ════════════════ § 2 内部组装、解析与测试 ════════════════
+
+fn parseRetryAfterMs(head: std.http.Client.Response.Head, policy: RetryPolicy) u32 {
+    var it = head.iterateHeaders();
+    while (it.next()) |h| {
+        if (std.ascii.eqlIgnoreCase(h.name, "retry-after")) {
+            const trimmed = std.mem.trim(u8, h.value, " \t");
+            if (std.fmt.parseInt(u32, trimmed, 10)) |secs| {
+                const ms = secs *| 1000;
+                return @min(ms, policy.max_backoff_ms);
+            } else |_| {}
+        }
+    }
+    return @min(policy.base_backoff_ms, policy.max_backoff_ms);
+}
+
+fn isContextOverflowBody(body: []const u8) bool {
+    return std.ascii.findIgnoreCase(body, "context") != null or
+        std.ascii.findIgnoreCase(body, "too long") != null or
+        std.ascii.findIgnoreCase(body, "exceeds") != null;
+}
+
+const ToolSlotAcc = struct {
+    active: bool = false,
+    id: []const u8 = "",
+    name: []const u8 = "",
+    args: std.ArrayList(u8) = .empty,
+};
+
+const StreamAcc = struct {
+    arena: std.mem.Allocator,
+    attempt_id: u64,
+    slots: [16]ToolSlotAcc = @splat(.{}),
+
+    fn init(arena: std.mem.Allocator, attempt_id: u64) StreamAcc {
+        return .{ .arena = arena, .attempt_id = attempt_id };
+    }
+
+    fn flushReady(
+        self: *StreamAcc,
+        on_delta: *const fn (ctx: *anyopaque, delta: Delta) anyerror!void,
+        ctx: *anyopaque,
+    ) !void {
+        for (&self.slots, 0..) |*slot, idx| {
+            if (!slot.active) continue;
+            var sha: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(slot.args.items, &sha, .{});
+            try on_delta(ctx, .{ .tool_ready = .{
+                .index = @intCast(idx),
+                .attempt_id = self.attempt_id,
+                .args_sha256 = sha,
+            } });
+        }
+    }
+};
+
+fn buildCompletionsUrl(arena: std.mem.Allocator, base: []const u8) ![]const u8 {
+    const trimmed = std.mem.trimEnd(u8, base, "/");
+    if (std.mem.endsWith(u8, trimmed, "/chat/completions")) return trimmed;
+    return arena.print("{s}/chat/completions", .{trimmed});
+}
+
+fn assembleRequestJson(arena: std.mem.Allocator, req: RequestParts) ![]u8 {
+    var w: std.Io.Writer.Allocating = .init(arena);
+    try w.writer.writeAll(req.header_json);
+    for (req.parts, 0..) |part, i| {
+        switch (part) {
+            .raw_json => |raw| {
+                if (i > 0 and raw.len > 0 and raw[0] != ',') try w.writer.writeByte(',');
+                try w.writer.writeAll(raw);
+            },
+            .escaped_text => |txt| {
+                if (i > 0) try w.writer.writeByte(',');
+                try w.writer.writeAll("{\"role\":\"user\",\"content\":");
+                try std.json.Stringify.encodeJsonString(txt, .{}, &w.writer);
+                try w.writer.writeByte('}');
+            },
+            .attachment_blob => |id| {
+                if (i > 0) try w.writer.writeByte(',');
+                try w.writer.print("{{\"role\":\"user\",\"content\":\"[attachment:{d}]\"}}", .{id});
+            },
+        }
+    }
+    try w.writer.writeAll("],\"tools\":");
+    try w.writer.writeAll(req.tools_json);
+    try w.writer.writeAll(req.tail_json);
+    return w.toOwnedSlice();
+}
+
+fn processSseJson(
+    arena: std.mem.Allocator,
+    json_bytes: []const u8,
+    acc: *StreamAcc,
+    stats: *TurnStats,
+    on_delta: *const fn (ctx: *anyopaque, delta: Delta) anyerror!void,
+    ctx: *anyopaque,
+) !void {
+    const parsed = try std.json.parseFromSlice(std.json.Value, arena, json_bytes, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+
+    const root = switch (parsed.value) {
+        .object => |o| o,
+        else => return error.InvalidSseJson,
+    };
+
+    if (root.get("usage")) |uv| {
+        if (uv == .object) {
+            const uo = uv.object;
+            if (uo.get("prompt_tokens")) |v| if (v == .integer) {
+                stats.usage.prompt_tokens = @intCast(@max(0, v.integer));
+            };
+            if (uo.get("completion_tokens")) |v| if (v == .integer) {
+                stats.usage.completion_tokens = @intCast(@max(0, v.integer));
+            };
+            if (uo.get("total_tokens")) |v| if (v == .integer) {
+                stats.usage.total_tokens = @intCast(@max(0, v.integer));
+            };
+            if (uo.get("cached_tokens")) |v| if (v == .integer) {
+                stats.usage.cached_tokens = @intCast(@max(0, v.integer));
+            };
+            if (uo.get("prompt_tokens_details")) |pd| if (pd == .object) {
+                if (pd.object.get("cached_tokens")) |cv| if (cv == .integer) {
+                    stats.usage.cached_tokens = @intCast(@max(0, cv.integer));
+                };
+            };
+            try on_delta(ctx, .{ .usage = stats.usage });
+        }
+    }
+    if (root.get("timings")) |tv| if (tv == .object) {
+        if (tv.object.get("cache_n")) |cn| if (cn == .integer) {
+            stats.usage.cache_n = @intCast(@max(0, cn.integer));
+        };
+    };
+
+    const choices = if (root.get("choices")) |cv| switch (cv) {
+        .array => |a| a.items,
+        else => return,
+    } else return;
+    if (choices.len == 0) return;
+
+    const ch0 = switch (choices[0]) {
+        .object => |o| o,
+        else => return,
+    };
+
+    if (ch0.get("delta")) |dv| if (dv == .object) {
+        const do = dv.object;
+        if (do.get("reasoning_content")) |rv| if (rv == .string and rv.string.len > 0) {
+            try on_delta(ctx, .{ .reasoning = rv.string });
+        };
+        if (do.get("reasoning")) |rv| if (rv == .string and rv.string.len > 0) {
+            try on_delta(ctx, .{ .reasoning = rv.string });
+        };
+        if (do.get("content")) |cv| if (cv == .string and cv.string.len > 0) {
+            try on_delta(ctx, .{ .text = cv.string });
+        };
+        if (do.get("tool_calls")) |tcv| if (tcv == .array) {
+            for (tcv.array.items) |tc_val| {
+                if (tc_val != .object) continue;
+                const tco = tc_val.object;
+                const idx: u16 = if (tco.get("index")) |iv| if (iv == .integer) @intCast(iv.integer) else 0 else 0;
+                if (idx >= acc.slots.len) continue;
+                const slot = &acc.slots[idx];
+
+                var began = false;
+                if (tco.get("id")) |idv| if (idv == .string and idv.string.len > 0) {
+                    slot.id = try arena.dupe(u8, idv.string);
+                    began = true;
+                };
+                if (tco.get("function")) |fv| if (fv == .object) {
+                    if (fv.object.get("name")) |nv| if (nv == .string and nv.string.len > 0) {
+                        slot.name = try arena.dupe(u8, nv.string);
+                        began = true;
+                    };
+                    if (!slot.active and began) {
+                        slot.active = true;
+                        try on_delta(ctx, .{ .tool_begin = .{
+                            .index = idx,
+                            .id = slot.id,
+                            .name = slot.name,
+                        } });
+                    }
+                    if (fv.object.get("arguments")) |av| if (av == .string and av.string.len > 0) {
+                        try slot.args.appendSlice(arena, av.string);
+                        try on_delta(ctx, .{ .tool_args = .{
+                            .index = idx,
+                            .chunk = av.string,
+                        } });
+                    };
+                };
+            }
+        };
+    };
+
+    if (ch0.get("finish_reason")) |frv| if (frv == .string) {
+        if (std.mem.eql(u8, frv.string, "stop")) {
+            stats.finish = .stop;
+        } else if (std.mem.eql(u8, frv.string, "tool_calls")) {
+            stats.finish = .tool_calls;
+        } else if (std.mem.eql(u8, frv.string, "length")) {
+            stats.finish = .length;
+        } else if (std.mem.eql(u8, frv.string, "content_filter")) {
+            stats.finish = .content_filter;
+        }
+    };
+}
+
+test "processSseJson parses reasoning_content, tool_calls, and trailing cached usage" {
+    _ = mem_mod;
+    var arena_inst: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_inst.deinit();
+    const arena = arena_inst.allocator();
+
+    const State = struct {
+        saw_reason: bool = false,
+        saw_tool: bool = false,
+        saw_ready: bool = false,
+        cached: u64 = 0,
+        fn cb(ctx: *anyopaque, d: Delta) !void {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            switch (d) {
+                .reasoning => s.saw_reason = true,
+                .tool_begin => s.saw_tool = true,
+                .tool_ready => s.saw_ready = true,
+                .usage => |u| s.cached = u.cached_tokens,
+                else => {},
+            }
+        }
+    };
+
+    var st: State = .{};
+    var acc = StreamAcc.init(arena, 7);
+    var stats: TurnStats = .{ .attempt_id = 7 };
+
+    try processSseJson(
+        arena,
+        "{\"choices\":[{\"delta\":{\"reasoning_content\":\"think\",\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}}]}}]}",
+        &acc,
+        &stats,
+        State.cb,
+        &st,
+    );
+    try processSseJson(
+        arena,
+        "{\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":12,\"total_tokens\":112,\"prompt_tokens_details\":{\"cached_tokens\":88}}}",
+        &acc,
+        &stats,
+        State.cb,
+        &st,
+    );
+    try acc.flushReady(State.cb, &st);
+
+    try std.testing.expect(st.saw_reason);
+    try std.testing.expect(st.saw_tool);
+    try std.testing.expect(st.saw_ready);
+    try std.testing.expectEqual(FinishReason.tool_calls, stats.finish);
+    try std.testing.expectEqual(@as(u64, 88), st.cached);
+}
+
+test "encodeDataUriBase64 produces valid data URI" {
+    const gpa = std.testing.allocator;
+    const uri = try encodeDataUriBase64(gpa, "image/png", "PNG!");
+    defer gpa.free(uri);
+    try std.testing.expectEqualStrings("data:image/png;base64,UE5HIQ==", uri);
+}
+
+const MockLlmScenario = enum { retry_429_then_ok, overflow_400, truncated_length };
+
+const MockLlmServer = struct {
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    server: std.Io.net.Server,
+    scenario: MockLlmScenario,
+
+    fn serveTask(self: *MockLlmServer) void {
+        self.serve() catch {};
+    }
+
+    fn serve(self: *MockLlmServer) !void {
+        const count: usize = if (self.scenario == .retry_429_then_ok) 2 else 1;
+        for (0..count) |i| {
+            const stream = try self.server.accept(self.io);
+            defer stream.close(self.io);
+
+            var rbuf: [8192]u8 = undefined;
+            var r = stream.reader(self.io, &rbuf);
+            var wbuf: [4096]u8 = undefined;
+            var w = stream.writer(self.io, &wbuf);
+
+            var clen: usize = 0;
+            while (try r.interface.takeDelimiter('\n')) |raw| {
+                const line = std.mem.trimEnd(u8, raw, "\r");
+                if (line.len == 0) break;
+                if (std.ascii.startsWithIgnoreCase(line, "Content-Length:")) {
+                    clen = std.fmt.parseInt(usize, std.mem.trim(u8, line["Content-Length:".len..], " \t"), 10) catch 0;
+                }
+            }
+            if (clen > 0) {
+                const body = try self.gpa.alloc(u8, clen);
+                defer self.gpa.free(body);
+                _ = try r.interface.readSliceAll(body);
+            }
+
+            switch (self.scenario) {
+                .retry_429_then_ok => {
+                    if (i == 0) {
+                        const err_body = "rate limited";
+                        try w.interface.print(
+                            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                            .{ err_body.len, err_body },
+                        );
+                    } else {
+                        const sse =
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"ok_after_retry\"}}]}\n\n" ++
+                            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":3,\"total_tokens\":13},\"timings\":{\"cache_n\":9}}\n\n" ++
+                            "data: [DONE]\n\n";
+                        try w.interface.print(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                            .{ sse.len, sse },
+                        );
+                    }
+                },
+                .overflow_400 => {
+                    const err_body = "{\"error\":{\"message\":\"This model's maximum context length is 262144 tokens\"}}";
+                    try w.interface.print(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                        .{ err_body.len, err_body },
+                    );
+                },
+                .truncated_length => {
+                    const sse =
+                        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}\n\n" ++
+                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n" ++
+                        "data: [DONE]\n\n";
+                    try w.interface.print(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                        .{ sse.len, sse },
+                    );
+                },
+            }
+            try w.interface.flush();
+        }
+    }
+};
+
+fn runLlmScenarioTest(scenario: MockLlmScenario) !struct {
+    stats: ?TurnStats,
+    err: ?anyerror,
+    saw_discarded_retry: bool,
+    saw_discarded_trunc: bool,
+    saw_tool_ready: bool,
+} {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    const listen_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var server = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+
+    const endpoint = try gpa.print("http://127.0.0.1:{d}/v1", .{server.socket.address.getPort()});
+    defer gpa.free(endpoint);
+
+    var mock: MockLlmServer = .{ .io = io, .gpa = gpa, .server = server, .scenario = scenario };
+    var group: std.Io.Group = .init;
+    try group.concurrent(io, MockLlmServer.serveTask, .{&mock});
+
+    var pool = try initConnPool(gpa, io);
+    defer pool.deinit();
+
+    var arena_inst: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_inst.deinit();
+    var frame_buf: [16 * 1024]u8 = undefined;
+
+    const CbCtx = struct {
+        discarded_retry: bool = false,
+        discarded_trunc: bool = false,
+        tool_ready: bool = false,
+        fn cb(ctx: *anyopaque, d: Delta) !void {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            switch (d) {
+                .attempt_discarded => |ad| switch (ad.reason) {
+                    .retryable_http => s.discarded_retry = true,
+                    .truncated_length => s.discarded_trunc = true,
+                    else => {},
+                },
+                .tool_ready => s.tool_ready = true,
+                else => {},
+            }
+        }
+    };
+    var cb_ctx: CbCtx = .{};
+
+    const res = streamChat(
+        io,
+        &pool,
+        arena_inst.allocator(),
+        &frame_buf,
+        .{
+            .endpoint_url = endpoint,
+            .header_json = "{\"model\":\"qwen-35b\",\"messages\":[",
+            .parts = &.{.{ .escaped_text = "hi" }},
+            .tail_json = ",\"stream\":true}",
+        },
+        1,
+        CbCtx.cb,
+        &cb_ctx,
+    );
+
+    try group.await(io);
+    if (res) |st| {
+        return .{
+            .stats = st,
+            .err = null,
+            .saw_discarded_retry = cb_ctx.discarded_retry,
+            .saw_discarded_trunc = cb_ctx.discarded_trunc,
+            .saw_tool_ready = cb_ctx.tool_ready,
+        };
+    } else |err| {
+        return .{
+            .stats = null,
+            .err = err,
+            .saw_discarded_retry = cb_ctx.discarded_retry,
+            .saw_discarded_trunc = cb_ctx.discarded_trunc,
+            .saw_tool_ready = cb_ctx.tool_ready,
+        };
+    }
+}
+
+test "streamChat handles 429 Retry-After, 400 ContextOverflow, and finish_reason length rejection" {
+    const r429 = try runLlmScenarioTest(.retry_429_then_ok);
+    try std.testing.expect(r429.err == null);
+    try std.testing.expect(r429.saw_discarded_retry);
+    try std.testing.expectEqual(@as(u64, 9), r429.stats.?.usage.cache_n);
+
+    const r400 = try runLlmScenarioTest(.overflow_400);
+    try std.testing.expectEqual(@as(?anyerror, error.ContextOverflow), r400.err);
+
+    const rlen = try runLlmScenarioTest(.truncated_length);
+    try std.testing.expect(rlen.err == null);
+    try std.testing.expect(rlen.saw_discarded_trunc);
+    try std.testing.expect(!rlen.saw_tool_ready);
+}

@@ -1,0 +1,130 @@
+const std = @import("std");
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+
+    const vaxis_dep = b.dependency("vaxis", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    const vaxis_mod = vaxis_dep.module("vaxis");
+
+    // 1. check-arch mechanical architecture gate (always built for host)
+    const check_arch_exe = b.addExecutable(.{
+        .name = "check-arch",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("check_arch.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
+    const run_check_arch = b.addRunArtifact(check_arch_exe);
+    run_check_arch.addArg("src");
+    b.step("check-arch", "Verify acyclic DAG, §1 pub boundary, and banned APIs").dependOn(&run_check_arch.step);
+
+    // 2. Main zbit binary
+    const main_mod = b.createModule(.{
+        .root_source_file = b.path("src/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "vaxis", .module = vaxis_mod },
+        },
+    });
+    const exe = b.addExecutable(.{
+        .name = "zbit",
+        .root_module = main_mod,
+    });
+    b.installArtifact(exe);
+
+    const run_cmd = b.addRunArtifact(exe);
+    run_cmd.step.dependOn(b.getInstallStep());
+    run_cmd.addPassthruArgs();
+    b.step("run", "Run zbit").dependOn(&run_cmd.step);
+
+    // 3. Standalone mock OpenAI SSE server & benchmark skeleton
+    const mock_exe = b.addExecutable(.{
+        .name = "zbit-mock",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("bench/mock.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    b.installArtifact(mock_exe);
+    const run_mock = b.addRunArtifact(mock_exe);
+    run_mock.addPassthruArgs();
+    b.step("mock", "Run mock OpenAI SSE server").dependOn(&run_mock.step);
+
+    const mem_mod = b.createModule(.{
+        .root_source_file = b.path("src/mem.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const bench_exe = b.addExecutable(.{
+        .name = "zbit-bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("bench/bench.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "mem", .module = mem_mod },
+            },
+        }),
+    });
+    const run_bench = b.addRunArtifact(bench_exe);
+    run_bench.addPassthruArgs();
+    b.step("bench", "Run zbit microbenchmarks").dependOn(&run_bench.step);
+
+    // 4. Unit tests across all 10 src/*.zig modules + check-arch gate
+    const test_step = b.step("test", "Run check-arch and all 10 module unit tests");
+    test_step.dependOn(&run_check_arch.step);
+
+    const module_files = [_][]const u8{
+        "src/mem.zig",
+        "src/store.zig",
+        "src/net.zig",
+        "src/llm.zig",
+        "src/tools.zig",
+        "src/ext.zig",
+        "src/agent.zig",
+        "src/serve.zig",
+        "src/tui.zig",
+        "src/main.zig",
+    };
+    for (module_files) |src_file| {
+        const needs_vaxis = std.mem.eql(u8, src_file, "src/tui.zig") or std.mem.eql(u8, src_file, "src/main.zig");
+        const mod = b.createModule(.{
+            .root_source_file = b.path(src_file),
+            .target = target,
+            .optimize = optimize,
+            .imports = if (needs_vaxis) &.{
+                .{ .name = "vaxis", .module = vaxis_mod },
+            } else &.{},
+        });
+        const unit_tests = b.addTest(.{ .root_module = mod });
+        const run_unit_tests = b.addRunArtifact(unit_tests);
+        test_step.dependOn(&run_unit_tests.step);
+    }
+
+    // 5. End-to-end Tracer Bullet test
+    const store_mod = b.createModule(.{
+        .root_source_file = b.path("src/store.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const e2e_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/e2e_tracer.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "store", .module = store_mod },
+            },
+        }),
+    });
+    const run_e2e = b.addRunArtifact(e2e_tests);
+    run_e2e.step.dependOn(b.getInstallStep());
+    b.step("test-e2e", "Run Tracer Bullet end-to-end test").dependOn(&run_e2e.step);
+}

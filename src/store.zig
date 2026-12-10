@@ -1,0 +1,575 @@
+//! store.zig — 磁盘持久化账本、原子 Blob 存储、WAL 规范 IR 与跨进程独占锁。
+//! 边界：封装全部持久化 fsync（blob -> atomic replace -> dir -> wal）与 flock；不含 RAM 分配策略或调度状态机。
+//! 内存：返回 owned_transfer 切片由调用方在指定 allocator 上释放；内部缓冲短生命周期分配即用即放。
+
+const std = @import("std");
+const mem_mod = @import("mem.zig");
+const Crc32 = std.hash.Crc32;
+
+// ════════════════ § 1 公共 API ════════════════
+
+pub const WalHealth = enum {
+    healthy,
+    recovered_torn_tail,
+    halted_corrupt,
+};
+
+pub const WalRecordKind = enum(u8) {
+    turn_accepted = 1,
+    step_assistant = 2,
+    tool_dispatched = 3,
+    tool_committed = 4,
+    ext_state_set = 5,
+    turn_end = 6,
+    prune_checkpoint = 7,
+    compaction_checkpoint = 8,
+    branch_fork = 9,
+};
+
+pub const WalRecord = struct {
+    schema_ver: u16 = 1,
+    seq: u64,
+    branch_generation: u32 = 0,
+    kind: WalRecordKind,
+    turn_id: u64 = 0,
+    step_idx: u32 = 0,
+    attempt_id: u64 = 0,
+    call_id: []const u8 = "",
+    payload_json: []const u8 = "{}",
+};
+
+pub const FlockGuard = struct {
+    fd: std.posix.fd_t,
+    io: std.Io,
+
+    pub fn acquire(io: std.Io, path: []const u8) !FlockGuard {
+        var dir = try std.Io.Dir.cwd().openDir(io, ".", .{});
+        defer dir.close(io);
+        if (std.fs.path.dirname(path)) |parent| {
+            try dir.createDirPath(io, parent);
+        }
+        const file = try std.Io.Dir.cwd().createFile(io, path, .{
+            .read = true,
+            .truncate = false,
+        });
+        errdefer file.close(io);
+
+        const op: i32 = @intCast(std.posix.LOCK.EX | std.posix.LOCK.NB);
+        const rc = std.os.linux.flock(file.handle, op);
+        switch (std.os.linux.errno(rc)) {
+            .SUCCESS => return .{ .fd = file.handle, .io = io },
+            .AGAIN => return error.SessionLocked,
+            else => return error.LockFailed,
+        }
+    }
+
+    pub fn release(self: *FlockGuard) void {
+        if (self.fd < 0) return;
+        const op: i32 = @intCast(std.posix.LOCK.UN);
+        _ = std.os.linux.flock(self.fd, op);
+        const f: std.Io.File = .{ .handle = self.fd, .flags = .{ .nonblocking = false } };
+        f.close(self.io);
+        self.fd = -1;
+    }
+};
+
+pub const BlobWriteResult = struct {
+    id: u64,
+    sha256: [32]u8,
+};
+
+pub const BlobStore = struct {
+    root_dir: []const u8,
+    next_id: u64 = 1,
+
+    pub fn init(root_dir: []const u8) BlobStore {
+        return .{ .root_dir = root_dir };
+    }
+
+    /// 严格持久化序：write -> fsync(blob) -> atomic replace -> fsync(dir) -> 返回 blob_id + sha256
+    pub fn writeAtomicWithSha256(self: *BlobStore, io: std.Io, bytes: []const u8, mime: []const u8) !BlobWriteResult {
+        _ = mime;
+        try std.Io.Dir.cwd().createDirPath(io, self.root_dir);
+        var dir = try std.Io.Dir.cwd().openDir(io, self.root_dir, .{});
+        defer dir.close(io);
+
+        const id = self.next_id;
+        self.next_id += 1;
+
+        var sha: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(bytes, &sha, .{});
+
+        var name_buf: [64]u8 = undefined;
+        const name = try std.fmt.bufPrint(&name_buf, "blob_{d}.dat", .{id});
+
+        var atomic = try dir.createFileAtomic(io, name, .{
+            .make_path = true,
+            .replace = true,
+        });
+        defer atomic.deinit(io);
+
+        try atomic.file.writeStreamingAll(io, bytes);
+        try atomic.file.sync(io);
+        try atomic.replace(io);
+        try syncDir(dir);
+        return .{ .id = id, .sha256 = sha };
+    }
+
+    /// 严格持久化序：write -> fsync(blob) -> atomic replace -> fsync(dir) -> 返回 blob_id
+    pub fn writeAtomic(self: *BlobStore, io: std.Io, bytes: []const u8, mime: []const u8) !u64 {
+        const res = try self.writeAtomicWithSha256(io, bytes, mime);
+        return res.id;
+    }
+
+    /// 返回 owned_transfer 切片，由调用方用 alloc 释放。
+    pub fn readImmutable(self: *const BlobStore, io: std.Io, alloc: std.mem.Allocator, blob_id: u64) ![]u8 {
+        var dir = try std.Io.Dir.cwd().openDir(io, self.root_dir, .{});
+        defer dir.close(io);
+
+        var name_buf: [64]u8 = undefined;
+        const name = try std.fmt.bufPrint(&name_buf, "blob_{d}.dat", .{blob_id});
+        return dir.readFileAlloc(io, name, alloc, .limited(64 * 1024 * 1024));
+    }
+};
+
+pub const WalWriter = struct {
+    file: std.Io.File,
+    parent_dir: std.Io.Dir,
+    next_seq: u64 = 1,
+    offset: u64 = 0,
+
+    pub fn open(io: std.Io, path: []const u8) !WalWriter {
+        const cwd = std.Io.Dir.cwd();
+        const parent_sub = std.fs.path.dirname(path) orelse ".";
+        if (!std.mem.eql(u8, parent_sub, ".")) {
+            try cwd.createDirPath(io, parent_sub);
+        }
+        var parent_dir = try cwd.openDir(io, parent_sub, .{});
+        errdefer parent_dir.close(io);
+
+        const base = std.fs.path.basename(path);
+        const file = try parent_dir.createFile(io, base, .{
+            .read = true,
+            .truncate = false,
+        });
+        errdefer file.close(io);
+        try syncDir(parent_dir);
+
+        const len = try file.length(io);
+        return .{
+            .file = file,
+            .parent_dir = parent_dir,
+            .next_seq = 1,
+            .offset = len,
+        };
+    }
+
+    pub fn deinit(self: *WalWriter, io: std.Io) void {
+        self.file.close(io);
+        self.parent_dir.close(io);
+    }
+
+    /// 序列化一行 JSON + CRC32 校验后置字段并强制 fsync(WAL)
+    pub fn appendFsync(self: *WalWriter, io: std.Io, gpa: std.mem.Allocator, rec: WalRecord) !u64 {
+        const seq = if (rec.seq != 0) rec.seq else self.next_seq;
+        if (seq >= self.next_seq) self.next_seq = seq + 1;
+
+        var body_w: std.Io.Writer.Allocating = .init(gpa);
+        defer body_w.deinit();
+
+        try body_w.writer.print(
+            "{{\"schema_ver\":{d},\"seq\":{d},\"branch_generation\":{d},\"kind\":\"{s}\",\"turn_id\":{d},\"step_idx\":{d},\"attempt_id\":{d},\"call_id\":",
+            .{ rec.schema_ver, seq, rec.branch_generation, @tagName(rec.kind), rec.turn_id, rec.step_idx, rec.attempt_id },
+        );
+        try writeJsonString(&body_w.writer, rec.call_id);
+        try body_w.writer.print(",\"payload\":{s}}}", .{rec.payload_json});
+
+        const body = body_w.written();
+        const crc = Crc32.hash(body);
+
+        var line_w: std.Io.Writer.Allocating = .init(gpa);
+        defer line_w.deinit();
+        try line_w.writer.print("{x:0>8}|{s}\n", .{ crc, body });
+        const line = line_w.written();
+
+        try self.file.writePositionalAll(io, line, self.offset);
+        self.offset += line.len;
+        try self.file.sync(io);
+        return seq;
+    }
+};
+
+pub const WalReplaySummary = struct {
+    last_seq: u64 = 0,
+    branch_generation: u32 = 0,
+    last_turn_id: u64 = 0,
+    latest_compaction_seq: ?u64 = null,
+    latest_prune_seq: ?u64 = null,
+    committed_calls: [][]u8,
+    unknown_calls: [][]u8,
+
+    pub fn deinit(self: *WalReplaySummary, alloc: std.mem.Allocator) void {
+        for (self.committed_calls) |c| alloc.free(c);
+        alloc.free(self.committed_calls);
+        for (self.unknown_calls) |c| alloc.free(c);
+        alloc.free(self.unknown_calls);
+    }
+};
+
+pub const WalReader = struct {
+    path: []const u8,
+
+    pub fn init(path: []const u8) WalReader {
+        return .{ .path = path };
+    }
+
+    /// 检验全部记录：仅当最后一行不完整或缺换行时修复截断为 recovered_torn_tail；中段损坏立即 halted_corrupt
+    pub fn auditHealth(self: *const WalReader, io: std.Io, gpa: std.mem.Allocator) !WalHealth {
+        const bytes = std.Io.Dir.cwd().readFileAlloc(io, self.path, gpa, .limited(128 * 1024 * 1024)) catch |err| switch (err) {
+            error.FileNotFound => return .healthy,
+            else => return err,
+        };
+        defer gpa.free(bytes);
+
+        if (bytes.len == 0) return .healthy;
+
+        var pos: usize = 0;
+        var last_valid_end: usize = 0;
+        var prev_seq: u64 = 0;
+        var saw_torn_tail = false;
+
+        while (pos < bytes.len) {
+            const nl_opt = std.mem.indexOfScalarPos(u8, bytes, pos, '\n');
+            if (nl_opt == null) {
+                // 尾部半行，可安全截断恢复
+                saw_torn_tail = true;
+                break;
+            }
+            const nl = nl_opt.?;
+            const line = bytes[pos..nl];
+            const parsed = parseAndVerifyLine(gpa, line) catch {
+                // 仅当此行之后没有任何字节（不可能，因含\n）或若已到达末尾前则属中段损坏
+                return .halted_corrupt;
+            };
+            if (parsed.seq <= prev_seq) return .halted_corrupt;
+            prev_seq = parsed.seq;
+            gpa.free(parsed.call_id);
+            gpa.free(parsed.payload_json);
+            last_valid_end = nl + 1;
+            pos = nl + 1;
+        }
+
+        if (saw_torn_tail) {
+            var file = try std.Io.Dir.cwd().openFile(io, self.path, .{ .mode = .read_write });
+            defer file.close(io);
+            try file.setLength(io, last_valid_end);
+            try file.sync(io);
+            return .recovered_torn_tail;
+        }
+        return .healthy;
+    }
+
+    /// 读取 from_seq 起最多 limit 条已校验记录（返回 owned_transfer，需调用方 freeReplay）
+    pub fn replayRange(self: *const WalReader, io: std.Io, alloc: std.mem.Allocator, from_seq: u64, limit: usize) ![]WalRecord {
+        const bytes = std.Io.Dir.cwd().readFileAlloc(io, self.path, alloc, .limited(128 * 1024 * 1024)) catch |err| switch (err) {
+            error.FileNotFound => return try alloc.alloc(WalRecord, 0),
+            else => return err,
+        };
+        defer alloc.free(bytes);
+
+        var out: std.ArrayList(WalRecord) = .empty;
+        errdefer {
+            for (out.items) |r| {
+                alloc.free(r.call_id);
+                alloc.free(r.payload_json);
+            }
+            out.deinit(alloc);
+        }
+
+        var pos: usize = 0;
+        while (pos < bytes.len and out.items.len < limit) {
+            const nl = std.mem.indexOfScalarPos(u8, bytes, pos, '\n') orelse break;
+            const rec = try parseAndVerifyLine(alloc, bytes[pos..nl]);
+            if (rec.seq >= from_seq) {
+                try out.append(alloc, rec);
+            } else {
+                alloc.free(rec.call_id);
+                alloc.free(rec.payload_json);
+            }
+            pos = nl + 1;
+        }
+        return out.toOwnedSlice(alloc);
+    }
+
+    pub fn freeReplay(alloc: std.mem.Allocator, records: []WalRecord) void {
+        for (records) |r| {
+            alloc.free(r.call_id);
+            alloc.free(r.payload_json);
+        }
+        alloc.free(records);
+    }
+
+    /// 从最新有效 compaction_checkpoint 起重放并计算 committed_calls vs outcome_unknown calls
+    pub fn summarizeReplay(self: *const WalReader, io: std.Io, alloc: std.mem.Allocator) !WalReplaySummary {
+        const records = try self.replayRange(io, alloc, 1, std.math.maxInt(usize));
+        defer freeReplay(alloc, records);
+
+        var start_idx: usize = 0;
+        var latest_compaction_seq: ?u64 = null;
+        var latest_prune_seq: ?u64 = null;
+        for (records, 0..) |rec, idx| {
+            if (rec.kind == .compaction_checkpoint) {
+                start_idx = idx;
+                latest_compaction_seq = rec.seq;
+            } else if (rec.kind == .prune_checkpoint) {
+                latest_prune_seq = rec.seq;
+            }
+        }
+
+        var committed: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (committed.items) |c| alloc.free(c);
+            committed.deinit(alloc);
+        }
+        var dispatched: std.ArrayList([]u8) = .empty;
+        defer {
+            for (dispatched.items) |d| alloc.free(d);
+            dispatched.deinit(alloc);
+        }
+
+        var last_seq: u64 = 0;
+        var branch_gen: u32 = 0;
+        var last_turn_id: u64 = 0;
+
+        for (records[start_idx..]) |rec| {
+            last_seq = rec.seq;
+            branch_gen = rec.branch_generation;
+            if (rec.turn_id > last_turn_id) last_turn_id = rec.turn_id;
+
+            if (rec.call_id.len > 0) {
+                if (rec.kind == .tool_dispatched) {
+                    try dispatched.append(alloc, try alloc.dupe(u8, rec.call_id));
+                } else if (rec.kind == .tool_committed) {
+                    try committed.append(alloc, try alloc.dupe(u8, rec.call_id));
+                }
+            }
+        }
+
+        var unknown: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (unknown.items) |u| alloc.free(u);
+            unknown.deinit(alloc);
+        }
+        for (dispatched.items) |cid| {
+            var is_committed = false;
+            for (committed.items) |done_cid| {
+                if (std.mem.eql(u8, cid, done_cid)) {
+                    is_committed = true;
+                    break;
+                }
+            }
+            if (!is_committed) {
+                try unknown.append(alloc, try alloc.dupe(u8, cid));
+            }
+        }
+
+        return .{
+            .last_seq = last_seq,
+            .branch_generation = branch_gen,
+            .last_turn_id = last_turn_id,
+            .latest_compaction_seq = latest_compaction_seq,
+            .latest_prune_seq = latest_prune_seq,
+            .committed_calls = try committed.toOwnedSlice(alloc),
+            .unknown_calls = try unknown.toOwnedSlice(alloc),
+        };
+    }
+};
+
+// ════════════════ § 2 内部实现与测试 ════════════════
+
+fn syncDir(dir: std.Io.Dir) !void {
+    const rc = std.os.linux.fsync(dir.handle);
+    switch (std.os.linux.errno(rc)) {
+        .SUCCESS => return,
+        .INVAL, .BADF => return, // tmpfs / virtual dirs that do not support dir fsync
+        else => return error.DirSyncFailed,
+    }
+}
+
+fn writeJsonString(w: *std.Io.Writer, s: []const u8) !void {
+    try w.writeByte('"');
+    for (s) |ch| {
+        switch (ch) {
+            '"' => try w.writeAll("\\\""),
+            '\\' => try w.writeAll("\\\\"),
+            '\n' => try w.writeAll("\\n"),
+            '\r' => try w.writeAll("\\r"),
+            '\t' => try w.writeAll("\\t"),
+            else => {
+                if (ch < 0x20) {
+                    try w.print("\\u{x:0>4}", .{ch});
+                } else {
+                    try w.writeByte(ch);
+                }
+            },
+        }
+    }
+    try w.writeByte('"');
+}
+
+fn parseAndVerifyLine(alloc: std.mem.Allocator, line: []const u8) !WalRecord {
+    const pipe = std.mem.indexOfScalar(u8, line, '|') orelse return error.CorruptWalLine;
+    if (pipe != 8) return error.CorruptWalLine;
+    const expected_crc = std.fmt.parseInt(u32, line[0..8], 16) catch return error.CorruptWalLine;
+    const body = line[9..];
+    if (Crc32.hash(body) != expected_crc) return error.CrcMismatch;
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+
+    const obj = switch (parsed.value) {
+        .object => |o| o,
+        else => return error.CorruptWalLine,
+    };
+
+    const kind_str = if (obj.get("kind")) |v| switch (v) {
+        .string => |s| s,
+        else => return error.CorruptWalLine,
+    } else return error.CorruptWalLine;
+
+    const kind = std.meta.stringToEnum(WalRecordKind, kind_str) orelse return error.CorruptWalLine;
+    const seq: u64 = if (obj.get("seq")) |v| @intCast(v.integer) else return error.CorruptWalLine;
+    const schema_ver: u16 = if (obj.get("schema_ver")) |v| @intCast(v.integer) else 1;
+    const branch_gen: u32 = if (obj.get("branch_generation")) |v| @intCast(v.integer) else 0;
+    const turn_id: u64 = if (obj.get("turn_id")) |v| @intCast(v.integer) else 0;
+    const step_idx: u32 = if (obj.get("step_idx")) |v| @intCast(v.integer) else 0;
+    const attempt_id: u64 = if (obj.get("attempt_id")) |v| @intCast(v.integer) else 0;
+    const call_id_src = if (obj.get("call_id")) |v| switch (v) {
+        .string => |s| s,
+        else => "",
+    } else "";
+
+    const call_id = try alloc.dupe(u8, call_id_src);
+    errdefer alloc.free(call_id);
+
+    const payload_json = if (obj.get("payload")) |pv|
+        try std.json.Stringify.valueAlloc(alloc, pv, .{})
+    else
+        try alloc.dupe(u8, "{}");
+
+    return .{
+        .schema_ver = schema_ver,
+        .seq = seq,
+        .branch_generation = branch_gen,
+        .kind = kind,
+        .turn_id = turn_id,
+        .step_idx = step_idx,
+        .attempt_id = attempt_id,
+        .call_id = call_id,
+        .payload_json = payload_json,
+    };
+}
+
+test "FlockGuard prevents dual resume on same branch" {
+    _ = mem_mod;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const gpa = std.testing.allocator;
+    const lock_path = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "branch.lock" });
+    defer gpa.free(lock_path);
+
+    var g1 = try FlockGuard.acquire(io, lock_path);
+    defer g1.release();
+
+    try std.testing.expectError(error.SessionLocked, FlockGuard.acquire(io, lock_path));
+}
+
+test "BlobStore atomic write and WAL torn_tail recovery vs mid_corrupt halt" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const blob_dir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "blobs" });
+    defer gpa.free(blob_dir);
+    var bs = BlobStore.init(blob_dir);
+    const id = try bs.writeAtomic(io, "atomic blob data", "text/plain");
+    const got = try bs.readImmutable(io, gpa, id);
+    defer gpa.free(got);
+    try std.testing.expectEqualStrings("atomic blob data", got);
+
+    const wal_path = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "session.wal" });
+    defer gpa.free(wal_path);
+
+    {
+        var w = try WalWriter.open(io, wal_path);
+        defer w.deinit(io);
+        _ = try w.appendFsync(io, gpa, .{ .seq = 1, .kind = .turn_accepted, .turn_id = 1 });
+        _ = try w.appendFsync(io, gpa, .{ .seq = 2, .kind = .turn_end, .turn_id = 1 });
+    }
+
+    const reader = WalReader.init(wal_path);
+    try std.testing.expectEqual(WalHealth.healthy, try reader.auditHealth(io, gpa));
+
+    // Append torn half line without newline -> recovered_torn_tail
+    {
+        var f = try std.Io.Dir.cwd().openFile(io, wal_path, .{ .mode = .read_write });
+        defer f.close(io);
+        const len = try f.length(io);
+        try f.writePositionalAll(io, "deadbeef|{\"partial\":", len);
+    }
+    try std.testing.expectEqual(WalHealth.recovered_torn_tail, try reader.auditHealth(io, gpa));
+
+    const records = try reader.replayRange(io, gpa, 1, 10);
+    defer WalReader.freeReplay(gpa, records);
+    try std.testing.expectEqual(@as(usize, 2), records.len);
+
+    // Corrupt first byte in middle -> halted_corrupt
+    {
+        var f = try std.Io.Dir.cwd().openFile(io, wal_path, .{ .mode = .read_write });
+        defer f.close(io);
+        try f.writePositionalAll(io, "XXXX", 0);
+    }
+    try std.testing.expectEqual(WalHealth.halted_corrupt, try reader.auditHealth(io, gpa));
+}
+
+test "WAL forward compatibility and outcome_unknown replay summary" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const wal_path = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "unknown.wal" });
+    defer gpa.free(wal_path);
+
+    {
+        var w = try WalWriter.open(io, wal_path);
+        defer w.deinit(io);
+        _ = try w.appendFsync(io, gpa, .{ .schema_ver = 2, .seq = 1, .kind = .turn_accepted, .turn_id = 4 });
+        _ = try w.appendFsync(io, gpa, .{ .schema_ver = 2, .seq = 2, .kind = .tool_dispatched, .turn_id = 4, .call_id = "c_ok" });
+        _ = try w.appendFsync(io, gpa, .{ .schema_ver = 2, .seq = 3, .kind = .tool_committed, .turn_id = 4, .call_id = "c_ok" });
+        _ = try w.appendFsync(io, gpa, .{ .schema_ver = 2, .seq = 4, .kind = .tool_dispatched, .turn_id = 4, .call_id = "c_crash" });
+
+        // Write a forward-compat line with an unknown field
+        const body = "{\"schema_ver\":2,\"seq\":5,\"branch_generation\":0,\"kind\":\"prune_checkpoint\",\"turn_id\":4,\"step_idx\":0,\"attempt_id\":0,\"call_id\":\"\",\"future_flag\":true,\"payload\":{}}";
+        const crc = Crc32.hash(body);
+        const raw_line = try gpa.print("{x:0>8}|{s}\n", .{ crc, body });
+        defer gpa.free(raw_line);
+        try w.file.writePositionalAll(io, raw_line, w.offset);
+        try w.file.sync(io);
+    }
+
+    const reader = WalReader.init(wal_path);
+    try std.testing.expectEqual(WalHealth.healthy, try reader.auditHealth(io, gpa));
+    var summary = try reader.summarizeReplay(io, gpa);
+    defer summary.deinit(gpa);
+
+    try std.testing.expectEqual(@as(u64, 5), summary.last_seq);
+    try std.testing.expectEqual(@as(?u64, 5), summary.latest_prune_seq);
+    try std.testing.expectEqual(@as(usize, 1), summary.committed_calls.len);
+    try std.testing.expectEqualStrings("c_ok", summary.committed_calls[0]);
+    try std.testing.expectEqual(@as(usize, 1), summary.unknown_calls.len);
+    try std.testing.expectEqualStrings("c_crash", summary.unknown_calls[0]);
+}
