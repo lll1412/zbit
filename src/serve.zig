@@ -774,21 +774,12 @@ pub const RpcDispatcher = struct {
             try std.json.Stringify.encodeJsonString(self.session.cfg.model, .{}, &w.writer);
             try w.writer.writeAll(",\"endpoint\":");
             try std.json.Stringify.encodeJsonString(self.session.cfg.endpoint_url, .{}, &w.writer);
-            const perm_str: []const u8 = if (self.session.ext.config.permission_mode == .accept_edits)
-                "accept-edits"
-            else
-                @tagName(self.session.ext.config.permission_mode);
+            try self.session.ext.config.writeRpcScalarFieldsJson(&w.writer, self.session.active_effort);
+            try w.writer.writeAll(",\"fields\":");
+            try self.session.ext.config.writeConfigDescriptorFieldsJson(&w.writer);
             try w.writer.print(
-                ",\"effort\":\"{s}\",\"tui_theme\":\"{s}\",\"tui_detail_level\":\"{s}\",\"tui_turn_fold\":\"{s}\",\"tui_screen_mode\":\"{s}\",\"tui_mouse\":{},\"permission_mode\":\"{s}\",\"running_queue_mode\":\"{s}\",\"context_window\":{d},\"max_steps_per_turn\":{d},\"max_tokens_output\":{d},\"supports_vision\":{},\"supports_reasoning\":{},\"trusted\":{},\"branch_generation\":{d}}}",
+                ",\"context_window\":{d},\"max_steps_per_turn\":{d},\"max_tokens_output\":{d},\"supports_vision\":{},\"supports_reasoning\":{},\"trusted\":{},\"branch_generation\":{d}}}",
                 .{
-                    @tagName(self.session.active_effort),
-                    @tagName(self.session.ext.config.tui_theme),
-                    @tagName(self.session.ext.config.tui_detail_level),
-                    @tagName(self.session.ext.config.tui_turn_fold),
-                    if (self.session.ext.config.tui_screen_mode == .alt) "alt" else "inline",
-                    self.session.ext.config.tui_mouse,
-                    perm_str,
-                    @tagName(self.session.ext.config.running_queue_mode),
                     self.session.cfg.context_window,
                     self.session.cfg.max_steps_per_turn,
                     self.session.active_max_output_tokens,
@@ -1993,6 +1984,9 @@ test "RPC provider/get, provider/set, models/refresh, models/list, model/select 
     try std.testing.expect(std.mem.indexOf(u8, cfg_get_out.response_json, "\"tui_turn_fold\":\"auto\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, cfg_get_out.response_json, "\"permission_mode\":") != null);
     try std.testing.expect(std.mem.indexOf(u8, cfg_get_out.response_json, "\"running_queue_mode\":") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cfg_get_out.response_json, "\"fields\":[") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cfg_get_out.response_json, "\"key\":\"tui.detail_level\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cfg_get_out.response_json, "\"options\":[\"compact\",\"normal\",\"verbose\"]") != null);
 
     // workspace/files returns filtered files from workspace
     const wf_out = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"workspace/files\",\"params\":{\"query\":\"demo\",\"limit\":16}}");

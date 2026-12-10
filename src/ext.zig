@@ -90,6 +90,272 @@ pub const ConfigExplain = struct {
     rejected_project_override: bool,
 };
 
+pub const ConfigFieldGroup = enum { provider, model, appearance, safety, internal };
+
+pub const ConfigScalarSpec = struct {
+    field_name: []const u8,
+    key: []const u8,
+    rpc_key: []const u8 = "",
+    cli_label: []const u8 = "",
+    panel_label: []const u8 = "",
+    json_section: ?[]const u8 = null,
+    json_leaf: []const u8,
+    group: ConfigFieldGroup,
+    always_project_locked: bool = false,
+    untrusted_whitelisted: bool = false,
+    permanently_locked: bool = false,
+    untrusted_lock: bool = false,
+    bool_on_off: bool = false,
+    save_in_global_json: bool = false,
+    expose_in_cli_show: bool = false,
+    expose_in_rpc_flat: bool = false,
+    expose_in_panel: bool = false,
+    include_in_format_json: bool = false,
+    unset_supported: bool = true,
+};
+
+/// 编译期单一配置事实来源（所有标量配置字段的键名、分组、JSON路径、安全策略、TUI/CLI展示均由此表在 comptime 展开）。
+pub const SCALAR_CONFIG_SPECS = [_]ConfigScalarSpec{
+    .{
+        .field_name = "effort",
+        .key = "effort",
+        .rpc_key = "effort",
+        .cli_label = "effort",
+        .panel_label = "reasoning effort",
+        .json_leaf = "effort",
+        .group = .model,
+        .untrusted_whitelisted = true,
+        .save_in_global_json = true,
+        .expose_in_rpc_flat = true,
+        .expose_in_panel = true,
+        .include_in_format_json = true,
+    },
+    .{
+        .field_name = "permission_mode",
+        .key = "permission_mode",
+        .rpc_key = "permission_mode",
+        .cli_label = "permission_mode",
+        .panel_label = "permissions",
+        .json_leaf = "permission_mode",
+        .group = .safety,
+        .untrusted_lock = true,
+        .save_in_global_json = true,
+        .expose_in_cli_show = true,
+        .expose_in_rpc_flat = true,
+        .expose_in_panel = true,
+        .include_in_format_json = true,
+    },
+    .{
+        .field_name = "sandbox",
+        .key = "sandbox",
+        .rpc_key = "sandbox",
+        .cli_label = "sandbox",
+        .panel_label = "sandbox",
+        .json_leaf = "sandbox",
+        .group = .safety,
+        .untrusted_lock = true,
+        .save_in_global_json = true,
+        .expose_in_cli_show = true,
+        .include_in_format_json = true,
+    },
+    .{
+        .field_name = "compaction_enabled",
+        .key = "compaction.enabled",
+        .json_section = "compaction",
+        .json_leaf = "enabled",
+        .group = .internal,
+        .untrusted_lock = true,
+        .unset_supported = false,
+    },
+    .{
+        .field_name = "compaction_reserve_tokens",
+        .key = "compaction.reserve_tokens",
+        .json_section = "compaction",
+        .json_leaf = "reserve_tokens",
+        .group = .internal,
+        .untrusted_lock = true,
+        .unset_supported = false,
+    },
+    .{
+        .field_name = "compaction_keep_recent_tokens",
+        .key = "compaction.keep_recent_tokens",
+        .json_section = "compaction",
+        .json_leaf = "keep_recent_tokens",
+        .group = .internal,
+        .untrusted_lock = true,
+        .unset_supported = false,
+    },
+    .{
+        .field_name = "running_queue_mode",
+        .key = "input.running_queue_mode",
+        .rpc_key = "running_queue_mode",
+        .cli_label = "queue_mode",
+        .panel_label = "queue mode",
+        .json_section = "input",
+        .json_leaf = "running_queue_mode",
+        .group = .appearance,
+        .untrusted_whitelisted = true,
+        .save_in_global_json = true,
+        .expose_in_cli_show = true,
+        .expose_in_rpc_flat = true,
+        .expose_in_panel = true,
+    },
+    .{
+        .field_name = "tui_theme",
+        .key = "tui.theme",
+        .rpc_key = "tui_theme",
+        .cli_label = "tui.theme",
+        .panel_label = "theme",
+        .json_section = "tui",
+        .json_leaf = "theme",
+        .group = .appearance,
+        .untrusted_whitelisted = true,
+        .save_in_global_json = true,
+        .expose_in_cli_show = true,
+        .expose_in_rpc_flat = true,
+        .expose_in_panel = true,
+        .include_in_format_json = true,
+    },
+    .{
+        .field_name = "tui_detail_level",
+        .key = "tui.detail_level",
+        .rpc_key = "tui_detail_level",
+        .cli_label = "tui.detail_level",
+        .panel_label = "detail level",
+        .json_section = "tui",
+        .json_leaf = "detail_level",
+        .group = .appearance,
+        .untrusted_whitelisted = true,
+        .save_in_global_json = true,
+        .expose_in_cli_show = true,
+        .expose_in_rpc_flat = true,
+        .expose_in_panel = true,
+    },
+    .{
+        .field_name = "tui_turn_fold",
+        .key = "tui.turn_fold",
+        .rpc_key = "tui_turn_fold",
+        .cli_label = "tui.turn_fold",
+        .panel_label = "turn fold",
+        .json_section = "tui",
+        .json_leaf = "turn_fold",
+        .group = .appearance,
+        .untrusted_whitelisted = true,
+        .save_in_global_json = true,
+        .expose_in_cli_show = true,
+        .expose_in_rpc_flat = true,
+        .expose_in_panel = true,
+    },
+    .{
+        .field_name = "tui_screen_mode",
+        .key = "tui.screen_mode",
+        .rpc_key = "tui_screen_mode",
+        .json_section = "tui",
+        .json_leaf = "screen_mode",
+        .group = .internal,
+        .untrusted_whitelisted = true,
+        .save_in_global_json = true,
+        .expose_in_rpc_flat = true,
+    },
+    .{
+        .field_name = "tui_mouse",
+        .key = "tui.mouse",
+        .rpc_key = "tui_mouse",
+        .json_section = "tui",
+        .json_leaf = "mouse",
+        .group = .internal,
+        .untrusted_whitelisted = true,
+        .bool_on_off = true,
+        .save_in_global_json = true,
+        .expose_in_rpc_flat = true,
+    },
+    .{
+        .field_name = "wal_fsync_mode",
+        .key = "wal.fsync_mode",
+        .rpc_key = "wal_fsync_mode",
+        .cli_label = "wal.fsync_mode",
+        .panel_label = "wal fsync",
+        .json_section = "wal",
+        .json_leaf = "fsync_mode",
+        .group = .safety,
+        .always_project_locked = true,
+        .permanently_locked = true,
+        .expose_in_cli_show = true,
+        .expose_in_panel = true,
+        .include_in_format_json = true,
+    },
+    .{
+        .field_name = "speculative_enabled",
+        .key = "speculative_enabled",
+        .json_leaf = "speculative_enabled",
+        .group = .internal,
+        .untrusted_lock = true,
+    },
+    .{
+        .field_name = "hooks_enabled",
+        .key = "hooks.enabled",
+        .rpc_key = "hooks_enabled",
+        .json_section = "hooks",
+        .json_leaf = "enabled",
+        .group = .internal,
+        .untrusted_lock = true,
+        .include_in_format_json = true,
+        .unset_supported = false,
+    },
+    .{
+        .field_name = "mcp_enabled",
+        .key = "mcp.enabled",
+        .rpc_key = "mcp_enabled",
+        .json_section = "mcp",
+        .json_leaf = "enabled",
+        .group = .internal,
+        .untrusted_lock = true,
+        .include_in_format_json = true,
+        .unset_supported = false,
+    },
+};
+
+pub fn formatEnumStorage(val: anytype) []const u8 {
+    if (@TypeOf(val) == TuiScreenMode) {
+        return if (val == .alt) "alt" else "inline";
+    }
+    return @tagName(val);
+}
+
+pub fn formatEnumRpc(val: anytype) []const u8 {
+    if (@TypeOf(val) == TuiScreenMode) {
+        return if (val == .alt) "alt" else "inline";
+    }
+    if (@TypeOf(val) == PermissionMode and val == .accept_edits) {
+        return "accept-edits";
+    }
+    return @tagName(val);
+}
+
+pub fn enumRpcOptions(comptime E: type) []const []const u8 {
+    const info = @typeInfo(E).@"enum";
+    comptime var opts: [info.field_names.len][]const u8 = undefined;
+    inline for (info.field_names, 0..) |fname, i| {
+        const v: E = @field(E, fname);
+        opts[i] = formatEnumRpc(v);
+    }
+    const final = opts;
+    return &final;
+}
+
+pub fn parseEnumValue(comptime E: type, raw: []const u8) ?E {
+    if (E == EffortLevel and std.mem.eql(u8, raw, "none")) return .off;
+    if (E == TuiScreenMode and std.mem.eql(u8, raw, "inline")) return .inline_mode;
+    const info = @typeInfo(E).@"enum";
+    inline for (info.field_names) |fname| {
+        if (std.mem.eql(u8, raw, fname)) return @field(E, fname);
+        if (comptime std.mem.indexOfScalar(u8, fname, '_') != null) {
+            if (eqlNormalizedHyphen(raw, fname)) return @field(E, fname);
+        }
+    }
+    return null;
+}
+
 pub const ConfigStore = struct {
     l0: std.mem.Allocator,
     trusted: bool = false,
@@ -156,22 +422,10 @@ pub const ConfigStore = struct {
         try setProvenance(&store, "llm.proxy", .builtin, true);
         try setProvenance(&store, "net.allow_hosts", .builtin, true);
         try setProvenance(&store, "deny", .builtin, true);
-        try setProvenance(&store, "effort", .builtin, false);
-        try setProvenance(&store, "permission_mode", .builtin, !trusted);
-        try setProvenance(&store, "sandbox", .builtin, !trusted);
-        try setProvenance(&store, "compaction.enabled", .builtin, !trusted);
-        try setProvenance(&store, "compaction.reserve_tokens", .builtin, !trusted);
-        try setProvenance(&store, "compaction.keep_recent_tokens", .builtin, !trusted);
-        try setProvenance(&store, "input.running_queue_mode", .builtin, false);
-        try setProvenance(&store, "tui.theme", .builtin, false);
-        try setProvenance(&store, "tui.detail_level", .builtin, false);
-        try setProvenance(&store, "tui.turn_fold", .builtin, false);
-        try setProvenance(&store, "tui.screen_mode", .builtin, false);
-        try setProvenance(&store, "tui.mouse", .builtin, false);
-        try setProvenance(&store, "wal.fsync_mode", .builtin, true);
-        try setProvenance(&store, "speculative_enabled", .builtin, !trusted);
-        try setProvenance(&store, "hooks.enabled", .builtin, !trusted);
-        try setProvenance(&store, "mcp.enabled", .builtin, !trusted);
+        inline for (SCALAR_CONFIG_SPECS) |spec| {
+            const locked = spec.always_project_locked or (spec.untrusted_lock and !trusted);
+            try setProvenance(&store, spec.key, .builtin, locked);
+        }
 
         return store;
     }
@@ -248,16 +502,19 @@ pub const ConfigStore = struct {
             if (self.model.len > 0) self.l0.free(self.model);
             self.model = dup;
             try setProvenance(self, key, source, false);
+            return;
         } else if (std.mem.eql(u8, key, "llm.endpoint")) {
             const dup = try self.l0.dupe(u8, value);
             if (self.endpoint.len > 0) self.l0.free(self.endpoint);
             self.endpoint = dup;
             try setProvenance(self, key, source, true);
+            return;
         } else if (std.mem.eql(u8, key, "llm.api_key")) {
             const dup = try self.l0.dupe(u8, value);
             self.l0.free(self.api_key);
             self.api_key = dup;
             try setProvenance(self, key, source, true);
+            return;
         } else if (std.mem.eql(u8, key, "llm.proxy")) {
             if (self.proxy) |old| self.l0.free(old);
             self.proxy = if (value.len == 0 or std.mem.eql(u8, value, "null"))
@@ -265,123 +522,91 @@ pub const ConfigStore = struct {
             else
                 try self.l0.dupe(u8, value);
             try setProvenance(self, key, source, true);
-        } else if (std.mem.eql(u8, key, "effort")) {
-            self.effort = parseEffort(value) orelse return error.InvalidConfigValue;
-            try setProvenance(self, key, source, false);
-        } else if (std.mem.eql(u8, key, "permission_mode")) {
-            self.permission_mode = parsePermissionMode(value) orelse return error.InvalidConfigValue;
-            try setProvenance(self, key, source, !self.trusted);
-        } else if (std.mem.eql(u8, key, "sandbox")) {
-            const parsed = parseSandboxMode(value) orelse return error.InvalidConfigValue;
-            if (!self.trusted and source != .cli and parsed != .read_only) {
-                try recordRejection(self, key, source, "Untrusted workspace forces sandbox=read_only");
-                return error.PolicyLocked;
-            }
-            self.sandbox = parsed;
-            try setProvenance(self, key, source, !self.trusted);
-        } else if (std.mem.eql(u8, key, "compaction.enabled")) {
-            self.compaction_enabled = parseBool(value) orelse return error.InvalidConfigValue;
-            try setProvenance(self, key, source, !self.trusted);
-        } else if (std.mem.eql(u8, key, "compaction.reserve_tokens")) {
-            self.compaction_reserve_tokens = std.fmt.parseInt(u32, value, 10) catch return error.InvalidConfigValue;
-            try setProvenance(self, key, source, !self.trusted);
-        } else if (std.mem.eql(u8, key, "compaction.keep_recent_tokens")) {
-            self.compaction_keep_recent_tokens = std.fmt.parseInt(u32, value, 10) catch return error.InvalidConfigValue;
-            try setProvenance(self, key, source, !self.trusted);
-        } else if (std.mem.eql(u8, key, "input.running_queue_mode")) {
-            self.running_queue_mode = parseRunningQueueMode(value) orelse return error.InvalidConfigValue;
-            try setProvenance(self, key, source, false);
-        } else if (std.mem.eql(u8, key, "tui.theme")) {
-            self.tui_theme = parseTuiTheme(value) orelse return error.InvalidConfigValue;
-            try setProvenance(self, key, source, false);
-        } else if (std.mem.eql(u8, key, "tui.detail_level")) {
-            self.tui_detail_level = parseTuiDetailLevel(value) orelse return error.InvalidConfigValue;
-            try setProvenance(self, key, source, false);
-        } else if (std.mem.eql(u8, key, "tui.turn_fold")) {
-            self.tui_turn_fold = parseTuiTurnFold(value) orelse return error.InvalidConfigValue;
-            try setProvenance(self, key, source, false);
-        } else if (std.mem.eql(u8, key, "tui.screen_mode")) {
-            self.tui_screen_mode = parseTuiScreenMode(value) orelse return error.InvalidConfigValue;
-            try setProvenance(self, key, source, false);
-        } else if (std.mem.eql(u8, key, "tui.mouse")) {
-            self.tui_mouse = parseBool(value) orelse return error.InvalidConfigValue;
-            try setProvenance(self, key, source, false);
-        } else if (std.mem.eql(u8, key, "speculative_enabled")) {
-            self.speculative_enabled = parseBool(value) orelse return error.InvalidConfigValue;
-            try setProvenance(self, key, source, !self.trusted);
-        } else if (std.mem.eql(u8, key, "hooks.enabled")) {
-            self.hooks_enabled = parseBool(value) orelse return error.InvalidConfigValue;
-            try setProvenance(self, key, source, !self.trusted);
-        } else if (std.mem.eql(u8, key, "mcp.enabled")) {
-            self.mcp_enabled = parseBool(value) orelse return error.InvalidConfigValue;
-            try setProvenance(self, key, source, !self.trusted);
+            return;
         } else if (std.mem.eql(u8, key, "deny")) {
             if (value.len > 0) {
                 try appendUniqueString(&self.global_deny_tools, self.l0, value);
                 try setProvenance(self, key, source, true);
             }
+            return;
         } else if (std.mem.eql(u8, key, "net.allow_hosts")) {
             if (value.len > 0) {
                 try appendUniqueString(&self.allow_hosts, self.l0, value);
                 try setProvenance(self, key, source, true);
             }
-        } else {
-            return error.UnknownConfigKey;
+            return;
         }
+
+        inline for (SCALAR_CONFIG_SPECS) |spec| {
+            if (std.mem.eql(u8, key, spec.key)) {
+                const FieldT = @TypeOf(@field(self, spec.field_name));
+                switch (@typeInfo(FieldT)) {
+                    .@"enum" => {
+                        const parsed = parseEnumValue(FieldT, value) orelse return error.InvalidConfigValue;
+                        if (comptime std.mem.eql(u8, spec.field_name, "sandbox")) {
+                            if (!self.trusted and source != .cli and parsed != .read_only) {
+                                try recordRejection(self, key, source, "Untrusted workspace forces sandbox=read_only");
+                                return error.PolicyLocked;
+                            }
+                        }
+                        @field(self, spec.field_name) = parsed;
+                    },
+                    .bool => {
+                        @field(self, spec.field_name) = parseBool(value) orelse return error.InvalidConfigValue;
+                    },
+                    .int => {
+                        @field(self, spec.field_name) = std.fmt.parseInt(FieldT, value, 10) catch return error.InvalidConfigValue;
+                    },
+                    else => @compileError("unsupported scalar config field type"),
+                }
+                const locked = spec.always_project_locked or (spec.untrusted_lock and !self.trusted);
+                try setProvenance(self, spec.key, source, locked);
+                return;
+            }
+        }
+        return error.UnknownConfigKey;
     }
 
     pub fn unsetKey(self: *ConfigStore, raw_key: []const u8) !void {
         const key = canonicalConfigKey(raw_key);
-        if (std.mem.eql(u8, key, "wal.fsync_mode")) return error.PolicyLocked;
         if (std.mem.eql(u8, key, "model")) {
             if (self.model.len > 0) self.l0.free(self.model);
             self.model = try self.l0.dupe(u8, default_model_alias);
             try setProvenance(self, key, .builtin, false);
+            return;
         } else if (std.mem.eql(u8, key, "llm.endpoint")) {
             if (self.endpoint.len > 0) self.l0.free(self.endpoint);
             self.endpoint = try self.l0.dupe(u8, default_endpoint_url);
             try setProvenance(self, key, .builtin, true);
+            return;
         } else if (std.mem.eql(u8, key, "llm.api_key")) {
             self.l0.free(self.api_key);
             self.api_key = try self.l0.dupe(u8, "");
             try setProvenance(self, key, .builtin, true);
+            return;
         } else if (std.mem.eql(u8, key, "llm.proxy")) {
             if (self.proxy) |p| self.l0.free(p);
             self.proxy = null;
             try setProvenance(self, key, .builtin, true);
-        } else if (std.mem.eql(u8, key, "effort")) {
-            self.effort = .xhigh;
-            try setProvenance(self, key, .builtin, false);
-        } else if (std.mem.eql(u8, key, "permission_mode")) {
-            self.permission_mode = .ask;
-            try setProvenance(self, key, .builtin, !self.trusted);
-        } else if (std.mem.eql(u8, key, "sandbox")) {
-            self.sandbox = if (self.trusted) .workspace_write else .read_only;
-            try setProvenance(self, key, .builtin, !self.trusted);
-        } else if (std.mem.eql(u8, key, "tui.theme")) {
-            self.tui_theme = .dark;
-            try setProvenance(self, key, .builtin, false);
-        } else if (std.mem.eql(u8, key, "tui.detail_level")) {
-            self.tui_detail_level = .compact;
-            try setProvenance(self, key, .builtin, false);
-        } else if (std.mem.eql(u8, key, "tui.turn_fold")) {
-            self.tui_turn_fold = .auto;
-            try setProvenance(self, key, .builtin, false);
-        } else if (std.mem.eql(u8, key, "tui.screen_mode")) {
-            self.tui_screen_mode = .alt;
-            try setProvenance(self, key, .builtin, false);
-        } else if (std.mem.eql(u8, key, "tui.mouse")) {
-            self.tui_mouse = false;
-            try setProvenance(self, key, .builtin, false);
-        } else if (std.mem.eql(u8, key, "input.running_queue_mode")) {
-            self.running_queue_mode = .follow_up;
-            try setProvenance(self, key, .builtin, false);
-        } else if (std.mem.eql(u8, key, "speculative_enabled")) {
-            self.speculative_enabled = false;
-            try setProvenance(self, key, .builtin, !self.trusted);
-        } else {
-            return error.UnknownConfigKey;
+            return;
         }
+
+        const defaults: ConfigStore = .{ .l0 = undefined };
+        inline for (SCALAR_CONFIG_SPECS) |spec| {
+            if (std.mem.eql(u8, key, spec.key)) {
+                if (spec.permanently_locked) return error.PolicyLocked;
+                if (!spec.unset_supported) return error.UnknownConfigKey;
+                if (comptime std.mem.eql(u8, spec.field_name, "sandbox")) {
+                    self.sandbox = if (self.trusted) .workspace_write else .read_only;
+                } else {
+                    @field(self, spec.field_name) = @field(defaults, spec.field_name);
+                }
+                const locked = spec.always_project_locked or (spec.untrusted_lock and !self.trusted);
+                try setProvenance(self, spec.key, .builtin, locked);
+                return;
+            }
+        }
+        return error.UnknownConfigKey;
     }
 
     /// Merge JSON config object at given ConfigSource layer (e.g. plugin, global, project).
@@ -479,20 +704,28 @@ pub const ConfigStore = struct {
         try std.json.Stringify.encodeJsonString(self.endpoint, .{}, &w.writer);
         try w.writer.writeAll("},\"model\":");
         try std.json.Stringify.encodeJsonString(self.model, .{}, &w.writer);
-        try w.writer.print(
-            ",\"effort\":\"{s}\",\"permission_mode\":\"{s}\",\"sandbox\":\"{s}\",\"tui\":{{\"theme\":\"{s}\",\"detail_level\":\"{s}\",\"turn_fold\":\"{s}\",\"screen_mode\":\"{s}\",\"mouse\":{}}},\"input\":{{\"running_queue_mode\":\"{s}\"}}}}\n",
-            .{
-                @tagName(self.effort),
-                @tagName(self.permission_mode),
-                @tagName(self.sandbox),
-                @tagName(self.tui_theme),
-                @tagName(self.tui_detail_level),
-                @tagName(self.tui_turn_fold),
-                if (self.tui_screen_mode == .alt) "alt" else "inline",
-                self.tui_mouse,
-                @tagName(self.running_queue_mode),
-            },
-        );
+
+        inline for (SCALAR_CONFIG_SPECS) |spec| {
+            if (spec.save_in_global_json and spec.json_section == null) {
+                try w.writer.print(",\"{s}\":", .{spec.json_leaf});
+                try writeScalarJsonValue(self, spec, &w.writer);
+            }
+        }
+
+        inline for ([_][]const u8{ "tui", "input" }) |sec| {
+            try w.writer.print(",\"{s}\":{{", .{sec});
+            var first = true;
+            inline for (SCALAR_CONFIG_SPECS) |spec| {
+                if (spec.save_in_global_json and spec.json_section != null and std.mem.eql(u8, spec.json_section.?, sec)) {
+                    if (!first) try w.writer.writeByte(',');
+                    first = false;
+                    try w.writer.print("\"{s}\":", .{spec.json_leaf});
+                    try writeScalarJsonValue(self, spec, &w.writer);
+                }
+            }
+            try w.writer.writeByte('}');
+        }
+        try w.writer.writeAll("}\n");
         try writeAtomicTextFile(io, self.global_config_path, w.written(), false);
 
         if (self.api_key.len > 0) {
@@ -537,22 +770,6 @@ pub const ConfigStore = struct {
             return if (self.api_key.len > 0) try alloc.dupe(u8, redacted_marker) else try alloc.dupe(u8, "");
         }
         if (std.mem.eql(u8, key, "llm.proxy")) return try alloc.dupe(u8, self.proxy orelse "");
-        if (std.mem.eql(u8, key, "effort")) return try alloc.dupe(u8, @tagName(self.effort));
-        if (std.mem.eql(u8, key, "permission_mode")) return try alloc.dupe(u8, @tagName(self.permission_mode));
-        if (std.mem.eql(u8, key, "sandbox")) return try alloc.dupe(u8, @tagName(self.sandbox));
-        if (std.mem.eql(u8, key, "compaction.enabled")) return try alloc.dupe(u8, if (self.compaction_enabled) "true" else "false");
-        if (std.mem.eql(u8, key, "compaction.reserve_tokens")) return try alloc.print("{d}", .{self.compaction_reserve_tokens});
-        if (std.mem.eql(u8, key, "compaction.keep_recent_tokens")) return try alloc.print("{d}", .{self.compaction_keep_recent_tokens});
-        if (std.mem.eql(u8, key, "input.running_queue_mode")) return try alloc.dupe(u8, @tagName(self.running_queue_mode));
-        if (std.mem.eql(u8, key, "tui.theme")) return try alloc.dupe(u8, @tagName(self.tui_theme));
-        if (std.mem.eql(u8, key, "tui.detail_level")) return try alloc.dupe(u8, @tagName(self.tui_detail_level));
-        if (std.mem.eql(u8, key, "tui.turn_fold")) return try alloc.dupe(u8, @tagName(self.tui_turn_fold));
-        if (std.mem.eql(u8, key, "tui.screen_mode")) return try alloc.dupe(u8, if (self.tui_screen_mode == .alt) "alt" else "inline");
-        if (std.mem.eql(u8, key, "tui.mouse")) return try alloc.dupe(u8, if (self.tui_mouse) "on" else "off");
-        if (std.mem.eql(u8, key, "wal.fsync_mode")) return try alloc.dupe(u8, @tagName(self.wal_fsync_mode));
-        if (std.mem.eql(u8, key, "speculative_enabled")) return try alloc.dupe(u8, if (self.speculative_enabled) "true" else "false");
-        if (std.mem.eql(u8, key, "hooks.enabled")) return try alloc.dupe(u8, if (self.hooks_enabled) "true" else "false");
-        if (std.mem.eql(u8, key, "mcp.enabled")) return try alloc.dupe(u8, if (self.mcp_enabled) "true" else "false");
         if (std.mem.eql(u8, key, "deny")) {
             var w: std.Io.Writer.Allocating = .init(alloc);
             errdefer w.deinit();
@@ -561,6 +778,17 @@ pub const ConfigStore = struct {
                 try w.writer.writeAll(t);
             }
             return try w.toOwnedSlice();
+        }
+        inline for (SCALAR_CONFIG_SPECS) |spec| {
+            if (std.mem.eql(u8, key, spec.key)) {
+                const val = @field(self, spec.field_name);
+                return switch (@typeInfo(@TypeOf(val))) {
+                    .@"enum" => try alloc.dupe(u8, formatEnumStorage(val)),
+                    .bool => try alloc.dupe(u8, if (spec.bool_on_off) (if (val) "on" else "off") else (if (val) "true" else "false")),
+                    .int => try alloc.print("{d}", .{val}),
+                    else => @compileError("unsupported scalar config field type"),
+                };
+            }
         }
         return null;
     }
@@ -581,31 +809,10 @@ pub const ConfigStore = struct {
 
     /// Human-readable table for `zbit config list` (owned_transfer).
     pub fn formatSummaryAlloc(self: *const ConfigStore, alloc: std.mem.Allocator) ![]u8 {
-        const keys = [_][]const u8{
-            "model",
-            "llm.endpoint",
-            "llm.api_key",
-            "effort",
-            "permission_mode",
-            "sandbox",
-            "compaction.enabled",
-            "compaction.reserve_tokens",
-            "compaction.keep_recent_tokens",
-            "input.running_queue_mode",
-            "tui.theme",
-            "tui.detail_level",
-            "tui.turn_fold",
-            "tui.screen_mode",
-            "tui.mouse",
-            "wal.fsync_mode",
-            "speculative_enabled",
-            "hooks.enabled",
-            "mcp.enabled",
-            "deny",
-        };
+        const prefix_keys = [_][]const u8{ "model", "llm.endpoint", "llm.api_key" };
         var w: std.Io.Writer.Allocating = .init(alloc);
         errdefer w.deinit();
-        for (keys) |k| {
+        inline for (prefix_keys) |k| {
             if (try self.explainAlloc(alloc, k)) |ex| {
                 defer alloc.free(ex.value);
                 try w.writer.print("{s} = {s} [source={s}{s}{s}]\n", .{
@@ -617,10 +824,32 @@ pub const ConfigStore = struct {
                 });
             }
         }
+        inline for (SCALAR_CONFIG_SPECS) |spec| {
+            if (try self.explainAlloc(alloc, spec.key)) |ex| {
+                defer alloc.free(ex.value);
+                try w.writer.print("{s} = {s} [source={s}{s}{s}]\n", .{
+                    ex.key,
+                    ex.value,
+                    @tagName(ex.source),
+                    if (ex.locked) ", locked" else "",
+                    if (ex.rejected_project_override) ", project_override_rejected" else "",
+                });
+            }
+        }
+        if (try self.explainAlloc(alloc, "deny")) |ex| {
+            defer alloc.free(ex.value);
+            try w.writer.print("{s} = {s} [source={s}{s}{s}]\n", .{
+                ex.key,
+                ex.value,
+                @tagName(ex.source),
+                if (ex.locked) ", locked" else "",
+                if (ex.rejected_project_override) ", project_override_rejected" else "",
+            });
+        }
         return w.toOwnedSlice();
     }
 
-    /// Sanitized JSON snapshot for `config/get` RPC & `zbit config list --json` (owned_transfer).
+    /// Sanitized JSON snapshot for `zbit config list --json` (owned_transfer).
     pub fn formatJsonAlloc(self: *const ConfigStore, alloc: std.mem.Allocator) ![]u8 {
         var w: std.Io.Writer.Allocating = .init(alloc);
         errdefer w.deinit();
@@ -632,16 +861,74 @@ pub const ConfigStore = struct {
         try std.json.Stringify.encodeJsonString(self.effectiveEndpoint(), .{}, &w.writer);
         try w.writer.writeAll(",\"api_key\":");
         try std.json.Stringify.encodeJsonString(if (self.api_key.len > 0) redacted_marker else "", .{}, &w.writer);
-        try w.writer.print(",\"effort\":\"{s}\",\"permission_mode\":\"{s}\",\"sandbox\":\"{s}\",\"tui_theme\":\"{s}\",\"wal_fsync_mode\":\"full_barrier\",\"hooks_enabled\":{},\"mcp_enabled\":{},\"rejections\":{d}}}", .{
-            @tagName(self.effort),
-            @tagName(self.permission_mode),
-            @tagName(self.sandbox),
-            @tagName(self.tui_theme),
-            self.hooks_enabled,
-            self.mcp_enabled,
-            self.rejections.items.len,
-        });
+        inline for (SCALAR_CONFIG_SPECS) |spec| {
+            if (spec.include_in_format_json) {
+                try w.writer.print(",\"{s}\":", .{spec.rpc_key});
+                try writeScalarJsonValue(self, spec, &w.writer);
+            }
+        }
+        try w.writer.print(",\"rejections\":{d}}}", .{self.rejections.items.len});
         return w.toOwnedSlice();
+    }
+
+    /// Writes `,key:val,...` for flat RPC `config/get` scalar fields (comptime derived from SCALAR_CONFIG_SPECS).
+    pub fn writeRpcScalarFieldsJson(self: *const ConfigStore, w: *std.Io.Writer, active_effort: EffortLevel) !void {
+        inline for (SCALAR_CONFIG_SPECS) |spec| {
+            if (spec.expose_in_rpc_flat) {
+                try w.print(",\"{s}\":", .{spec.rpc_key});
+                if (comptime std.mem.eql(u8, spec.field_name, "effort")) {
+                    try w.print("\"{s}\"", .{formatEnumRpc(active_effort)});
+                } else {
+                    const val = @field(self, spec.field_name);
+                    switch (@typeInfo(@TypeOf(val))) {
+                        .@"enum" => try w.print("\"{s}\"", .{formatEnumRpc(val)}),
+                        .bool => try w.print("{}", .{val}),
+                        .int => try w.print("{d}", .{val}),
+                        else => @compileError("unsupported scalar config field type"),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Writes JSON array of self-describing config field descriptors `{key,group,label,value,options,source,locked}`.
+    pub fn writeConfigDescriptorFieldsJson(self: *const ConfigStore, w: *std.Io.Writer) !void {
+        try w.writeByte('[');
+        var first = true;
+        inline for (SCALAR_CONFIG_SPECS) |spec| {
+            if (spec.expose_in_panel) {
+                if (!first) try w.writeByte(',');
+                first = false;
+                const val = @field(self, spec.field_name);
+                const prov = self.provenance.get(spec.key) orelse FieldProvenance{};
+                try w.print("{{\"key\":\"{s}\",\"group\":\"{s}\",\"label\":\"{s}\",\"value\":", .{
+                    spec.key,
+                    @tagName(spec.group),
+                    spec.panel_label,
+                });
+                switch (@typeInfo(@TypeOf(val))) {
+                    .@"enum" => try w.print("\"{s}\"", .{formatEnumRpc(val)}),
+                    .bool => try w.print("\"{s}\"", .{if (val) "true" else "false"}),
+                    .int => try w.print("\"{d}\"", .{val}),
+                    else => @compileError("unsupported scalar config field type"),
+                }
+                try w.writeAll(",\"options\":[");
+                switch (@typeInfo(@TypeOf(val))) {
+                    .@"enum" => {
+                        const opts = comptime enumRpcOptions(@TypeOf(val));
+                        for (opts, 0..) |opt, oi| {
+                            if (oi > 0) try w.writeByte(',');
+                            try w.print("\"{s}\"", .{opt});
+                        }
+                    },
+                    .bool => try w.writeAll("\"true\",\"false\""),
+                    .int => {},
+                    else => @compileError("unsupported scalar config field type"),
+                }
+                try w.print("],\"source\":\"{s}\",\"locked\":{}}}", .{ @tagName(prov.source), prov.locked });
+            }
+        }
+        try w.writeByte(']');
     }
 
     pub fn isGloballyDenied(self: *const ConfigStore, tool_name: []const u8) bool {
@@ -1519,42 +1806,73 @@ fn resolveHomeDir(cli_cfg: CliOverrides) []const u8 {
     return "";
 }
 
+const CANONICAL_CONFIG_ALIAS_MAP = std.StaticStringMap([]const u8).initComptime(.{
+    .{ "endpoint", "llm.endpoint" },
+    .{ "base_url", "llm.endpoint" },
+    .{ "provider.base_url", "llm.endpoint" },
+    .{ "api_key", "llm.api_key" },
+    .{ "provider.api_key", "llm.api_key" },
+    .{ "proxy", "llm.proxy" },
+    .{ "allow_hosts", "net.allow_hosts" },
+    .{ "global_deny_tools", "deny" },
+    .{ "policy.deny", "deny" },
+    .{ "hooks", "hooks.enabled" },
+    .{ "mcp", "mcp.enabled" },
+    .{ "mcpServers", "mcp.enabled" },
+    .{ "running_queue_mode", "input.running_queue_mode" },
+    .{ "theme", "tui.theme" },
+    .{ "detail_level", "tui.detail_level" },
+    .{ "turn_fold", "tui.turn_fold" },
+});
+
 fn canonicalConfigKey(raw: []const u8) []const u8 {
-    if (std.mem.eql(u8, raw, "endpoint") or std.mem.eql(u8, raw, "base_url") or std.mem.eql(u8, raw, "provider.base_url")) return "llm.endpoint";
-    if (std.mem.eql(u8, raw, "api_key") or std.mem.eql(u8, raw, "provider.api_key")) return "llm.api_key";
-    if (std.mem.eql(u8, raw, "proxy")) return "llm.proxy";
-    if (std.mem.eql(u8, raw, "allow_hosts")) return "net.allow_hosts";
-    if (std.mem.eql(u8, raw, "global_deny_tools") or std.mem.eql(u8, raw, "policy.deny")) return "deny";
-    if (std.mem.eql(u8, raw, "hooks")) return "hooks.enabled";
-    if (std.mem.eql(u8, raw, "mcp") or std.mem.eql(u8, raw, "mcpServers")) return "mcp.enabled";
-    if (std.mem.eql(u8, raw, "running_queue_mode")) return "input.running_queue_mode";
-    if (std.mem.eql(u8, raw, "theme")) return "tui.theme";
-    if (std.mem.eql(u8, raw, "detail_level")) return "tui.detail_level";
-    if (std.mem.eql(u8, raw, "turn_fold")) return "tui.turn_fold";
-    return raw;
+    return CANONICAL_CONFIG_ALIAS_MAP.get(raw) orelse raw;
 }
 
 fn isAlwaysProjectLocked(key: []const u8) bool {
-    return std.mem.eql(u8, key, "llm.endpoint") or
+    if (std.mem.eql(u8, key, "llm.endpoint") or
         std.mem.eql(u8, key, "llm.api_key") or
         std.mem.eql(u8, key, "llm.proxy") or
         std.mem.eql(u8, key, "net.allow_hosts") or
         std.mem.eql(u8, key, "deny") or
-        std.mem.eql(u8, key, "wal.fsync_mode") or
         std.mem.eql(u8, key, "diagnostic_dir") or
         std.mem.eql(u8, key, "executable_paths") or
-        (std.mem.startsWith(u8, key, "models.") and std.mem.endsWith(u8, key, ".endpoint"));
+        (std.mem.startsWith(u8, key, "models.") and std.mem.endsWith(u8, key, ".endpoint")))
+    {
+        return true;
+    }
+    inline for (SCALAR_CONFIG_SPECS) |spec| {
+        if (spec.always_project_locked and std.mem.eql(u8, key, spec.key)) return true;
+    }
+    return false;
 }
 
 fn isUntrustedProjectWhitelisted(key: []const u8) bool {
-    return std.mem.eql(u8, key, "tui.theme") or
-        std.mem.eql(u8, key, "tui.detail_level") or
-        std.mem.eql(u8, key, "tui.turn_fold") or
-        std.mem.eql(u8, key, "tui.screen_mode") or
-        std.mem.eql(u8, key, "tui.mouse") or
-        std.mem.eql(u8, key, "input.running_queue_mode") or
-        std.mem.eql(u8, key, "model") or
-        std.mem.eql(u8, key, "effort");
+    if (std.mem.eql(u8, key, "model")) return true;
+    inline for (SCALAR_CONFIG_SPECS) |spec| {
+        if (spec.untrusted_whitelisted and std.mem.eql(u8, key, spec.key)) return true;
+    }
+    return false;
+}
+
+fn writeScalarJsonValue(self: *const ConfigStore, comptime spec: ConfigScalarSpec, w: *std.Io.Writer) !void {
+    const val = @field(self, spec.field_name);
+    switch (@typeInfo(@TypeOf(val))) {
+        .@"enum" => try w.print("\"{s}\"", .{formatEnumStorage(val)}),
+        .bool => try w.print("{}", .{val}),
+        .int => try w.print("{d}", .{val}),
+        else => @compileError("unsupported scalar config field type"),
+    }
+}
+
+fn eqlNormalizedHyphen(a: []const u8, b: []const u8) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |ca, cb| {
+        if (ca == cb) continue;
+        if ((ca == '-' or ca == '_') and (cb == '-' or cb == '_')) continue;
+        return false;
+    }
+    return true;
 }
 
 fn setProvenance(store: *ConfigStore, key: []const u8, source: ConfigSource, locked: bool) !void {
@@ -1642,49 +1960,44 @@ fn applyKeyIgnorePolicy(store: *ConfigStore, key: []const u8, value: []const u8,
     };
 }
 
+fn applyJsonScalarValue(store: *ConfigStore, key: []const u8, val: std.json.Value, source: ConfigSource) !void {
+    switch (val) {
+        .string => |s| try applyKeyIgnorePolicy(store, key, s, source),
+        .bool => |b| try applyKeyIgnorePolicy(store, key, if (b) "true" else "false", source),
+        .integer => |n| if (n >= 0) {
+            var buf: [32]u8 = undefined;
+            const s = std.fmt.bufPrint(&buf, "{d}", .{n}) catch "";
+            try applyKeyIgnorePolicy(store, key, s, source);
+        },
+        else => {},
+    }
+}
+
 fn mergeJsonObject(store: *ConfigStore, obj: std.json.ObjectMap, source: ConfigSource) !void {
     if (getJsonStr(obj, "model")) |v| try applyKeyIgnorePolicy(store, "model", v, source);
     if (getJsonStr(obj, "endpoint")) |v| try applyKeyIgnorePolicy(store, "llm.endpoint", v, source);
     if (getJsonStr(obj, "api_key")) |v| try applyKeyIgnorePolicy(store, "llm.api_key", v, source);
     if (getJsonStr(obj, "proxy")) |v| try applyKeyIgnorePolicy(store, "llm.proxy", v, source);
-    if (getJsonStr(obj, "effort")) |v| try applyKeyIgnorePolicy(store, "effort", v, source);
-    if (getJsonStr(obj, "permission_mode")) |v| try applyKeyIgnorePolicy(store, "permission_mode", v, source);
-    if (getJsonStr(obj, "sandbox")) |v| try applyKeyIgnorePolicy(store, "sandbox", v, source);
-    if (getJsonBool(obj, "speculative_enabled")) |b| {
-        try applyKeyIgnorePolicy(store, "speculative_enabled", if (b) "true" else "false", source);
-    }
-
-    // Flat dotted keys (backward compatibility with `{"tui.theme":"light"}` etc.)
-    if (getJsonStr(obj, "tui.theme")) |v| try applyKeyIgnorePolicy(store, "tui.theme", v, source);
-    if (getJsonStr(obj, "tui.detail_level")) |v| try applyKeyIgnorePolicy(store, "tui.detail_level", v, source);
-    if (getJsonStr(obj, "tui.turn_fold")) |v| try applyKeyIgnorePolicy(store, "tui.turn_fold", v, source);
-    if (getJsonStr(obj, "tui.screen_mode")) |v| try applyKeyIgnorePolicy(store, "tui.screen_mode", v, source);
-    if (getJsonBool(obj, "tui.mouse")) |b| {
-        try applyKeyIgnorePolicy(store, "tui.mouse", if (b) "true" else "false", source);
-    } else if (getJsonStr(obj, "tui.mouse")) |v| {
-        try applyKeyIgnorePolicy(store, "tui.mouse", v, source);
-    }
-    if (getJsonStr(obj, "input.running_queue_mode")) |v| try applyKeyIgnorePolicy(store, "input.running_queue_mode", v, source);
     if (getJsonStr(obj, "provider.base_url")) |v| try applyKeyIgnorePolicy(store, "provider.base_url", v, source);
     if (getJsonStr(obj, "provider.api_key")) |v| try applyKeyIgnorePolicy(store, "provider.api_key", v, source);
     if (getJsonStr(obj, "llm.endpoint")) |v| try applyKeyIgnorePolicy(store, "llm.endpoint", v, source);
     if (getJsonStr(obj, "llm.api_key")) |v| try applyKeyIgnorePolicy(store, "llm.api_key", v, source);
     if (getJsonStr(obj, "llm.proxy")) |v| try applyKeyIgnorePolicy(store, "llm.proxy", v, source);
-    if (getJsonStr(obj, "wal.fsync_mode")) |v| try applyKeyIgnorePolicy(store, "wal.fsync_mode", v, source);
-    if (getJsonBool(obj, "compaction.enabled")) |b| {
-        try applyKeyIgnorePolicy(store, "compaction.enabled", if (b) "true" else "false", source);
-    } else if (getJsonStr(obj, "compaction.enabled")) |v| {
-        try applyKeyIgnorePolicy(store, "compaction.enabled", v, source);
-    }
-    if (getJsonBool(obj, "hooks.enabled")) |b| {
-        try applyKeyIgnorePolicy(store, "hooks.enabled", if (b) "true" else "false", source);
-    } else if (getJsonStr(obj, "hooks.enabled")) |v| {
-        try applyKeyIgnorePolicy(store, "hooks.enabled", v, source);
-    }
-    if (getJsonBool(obj, "mcp.enabled")) |b| {
-        try applyKeyIgnorePolicy(store, "mcp.enabled", if (b) "true" else "false", source);
-    } else if (getJsonStr(obj, "mcp.enabled")) |v| {
-        try applyKeyIgnorePolicy(store, "mcp.enabled", v, source);
+
+    // Schema-driven flat dotted keys & nested section keys
+    inline for (SCALAR_CONFIG_SPECS) |spec| {
+        if (obj.get(spec.key)) |v| {
+            try applyJsonScalarValue(store, spec.key, v, source);
+        }
+        if (spec.json_section) |sec| {
+            if (obj.get(sec)) |sec_val| {
+                if (sec_val == .object) {
+                    if (sec_val.object.get(spec.json_leaf)) |lv| {
+                        try applyJsonScalarValue(store, spec.key, lv, source);
+                    }
+                }
+            }
+        }
     }
 
     if (obj.get("provider")) |prov_val| {
@@ -1726,79 +2039,19 @@ fn mergeJsonObject(store: *ConfigStore, obj: std.json.ObjectMap, source: ConfigS
         }
     }
 
-    if (obj.get("compaction")) |comp_val| {
-        if (comp_val == .object) {
-            if (getJsonBool(comp_val.object, "enabled")) |b| {
-                try applyKeyIgnorePolicy(store, "compaction.enabled", if (b) "true" else "false", source);
-            }
-            if (comp_val.object.get("reserve_tokens")) |rt| {
-                if (rt == .integer and rt.integer >= 0) {
-                    var buf: [32]u8 = undefined;
-                    const s = std.fmt.bufPrint(&buf, "{d}", .{rt.integer}) catch "";
-                    try applyKeyIgnorePolicy(store, "compaction.reserve_tokens", s, source);
-                }
-            }
-            if (comp_val.object.get("keep_recent_tokens")) |kt| {
-                if (kt == .integer and kt.integer >= 0) {
-                    var buf: [32]u8 = undefined;
-                    const s = std.fmt.bufPrint(&buf, "{d}", .{kt.integer}) catch "";
-                    try applyKeyIgnorePolicy(store, "compaction.keep_recent_tokens", s, source);
-                }
-            }
-        }
-    }
-
-    if (obj.get("input")) |in_val| {
-        if (in_val == .object) {
-            if (getJsonStr(in_val.object, "running_queue_mode")) |v| {
-                try applyKeyIgnorePolicy(store, "input.running_queue_mode", v, source);
-            }
-        }
-    }
-
-    if (obj.get("tui")) |tui_val| {
-        if (tui_val == .object) {
-            if (getJsonStr(tui_val.object, "theme")) |v| try applyKeyIgnorePolicy(store, "tui.theme", v, source);
-            if (getJsonStr(tui_val.object, "detail_level")) |v| try applyKeyIgnorePolicy(store, "tui.detail_level", v, source);
-            if (getJsonStr(tui_val.object, "turn_fold")) |v| try applyKeyIgnorePolicy(store, "tui.turn_fold", v, source);
-            if (getJsonStr(tui_val.object, "screen_mode")) |v| try applyKeyIgnorePolicy(store, "tui.screen_mode", v, source);
-            if (getJsonBool(tui_val.object, "mouse")) |b| {
-                try applyKeyIgnorePolicy(store, "tui.mouse", if (b) "true" else "false", source);
-            } else if (getJsonStr(tui_val.object, "mouse")) |v| {
-                try applyKeyIgnorePolicy(store, "tui.mouse", v, source);
-            }
-        }
-    }
-
-    if (obj.get("wal")) |wal_val| {
-        if (wal_val == .object) {
-            if (getJsonStr(wal_val.object, "fsync_mode")) |v| {
-                try applyKeyIgnorePolicy(store, "wal.fsync_mode", v, source);
-            }
-        }
-    }
-
     if (obj.get("hooks")) |hooks_val| {
-        if (hooks_val == .object) {
-            if (getJsonBool(hooks_val.object, "enabled")) |b| {
-                try applyKeyIgnorePolicy(store, "hooks.enabled", if (b) "true" else "false", source);
-            } else if (source == .project and !store.trusted) {
+        if (!(hooks_val == .object and getJsonBool(hooks_val.object, "enabled") != null)) {
+            if (source == .project and !store.trusted) {
                 try recordRejection(store, "hooks.enabled", source, "Untrusted workspace cannot configure hooks");
             }
-        } else if (source == .project and !store.trusted) {
-            try recordRejection(store, "hooks.enabled", source, "Untrusted workspace cannot configure hooks");
         }
     }
 
     if (obj.get("mcp")) |mcp_val| {
-        if (mcp_val == .object) {
-            if (getJsonBool(mcp_val.object, "enabled")) |b| {
-                try applyKeyIgnorePolicy(store, "mcp.enabled", if (b) "true" else "false", source);
-            } else if (source == .project and !store.trusted) {
+        if (!(mcp_val == .object and getJsonBool(mcp_val.object, "enabled") != null)) {
+            if (source == .project and !store.trusted) {
                 try recordRejection(store, "mcp.enabled", source, "Untrusted workspace cannot configure mcp");
             }
-        } else if (source == .project and !store.trusted) {
-            try recordRejection(store, "mcp.enabled", source, "Untrusted workspace cannot configure mcp");
         }
     }
 
@@ -1889,62 +2142,6 @@ fn applyCredentialsJson(store: *ConfigStore, raw: []const u8) !void {
     if (getJsonStr(parsed.value.object, "api_key")) |k| {
         if (k.len > 0) try store.setKey("llm.api_key", k, .global);
     }
-}
-
-fn parseEffort(v: []const u8) ?EffortLevel {
-    if (std.mem.eql(u8, v, "off") or std.mem.eql(u8, v, "none")) return .off;
-    if (std.mem.eql(u8, v, "low")) return .low;
-    if (std.mem.eql(u8, v, "medium")) return .medium;
-    if (std.mem.eql(u8, v, "high")) return .high;
-    if (std.mem.eql(u8, v, "xhigh")) return .xhigh;
-    return null;
-}
-
-fn parsePermissionMode(v: []const u8) ?PermissionMode {
-    if (std.mem.eql(u8, v, "ask")) return .ask;
-    if (std.mem.eql(u8, v, "accept_edits") or std.mem.eql(u8, v, "accept-edits")) return .accept_edits;
-    if (std.mem.eql(u8, v, "plan")) return .plan;
-    if (std.mem.eql(u8, v, "auto")) return .auto;
-    return null;
-}
-
-fn parseSandboxMode(v: []const u8) ?SandboxMode {
-    if (std.mem.eql(u8, v, "read_only") or std.mem.eql(u8, v, "read-only")) return .read_only;
-    if (std.mem.eql(u8, v, "workspace_write") or std.mem.eql(u8, v, "workspace-write")) return .workspace_write;
-    if (std.mem.eql(u8, v, "full")) return .full;
-    return null;
-}
-
-fn parseRunningQueueMode(v: []const u8) ?RunningQueueMode {
-    if (std.mem.eql(u8, v, "follow_up") or std.mem.eql(u8, v, "follow-up")) return .follow_up;
-    if (std.mem.eql(u8, v, "steer")) return .steer;
-    return null;
-}
-
-fn parseTuiTheme(v: []const u8) ?TuiTheme {
-    if (std.mem.eql(u8, v, "dark")) return .dark;
-    if (std.mem.eql(u8, v, "light")) return .light;
-    return null;
-}
-
-fn parseTuiDetailLevel(v: []const u8) ?TuiDetailLevel {
-    if (std.mem.eql(u8, v, "compact")) return .compact;
-    if (std.mem.eql(u8, v, "normal")) return .normal;
-    if (std.mem.eql(u8, v, "verbose")) return .verbose;
-    return null;
-}
-
-fn parseTuiTurnFold(v: []const u8) ?TuiTurnFold {
-    if (std.mem.eql(u8, v, "auto")) return .auto;
-    if (std.mem.eql(u8, v, "all")) return .all;
-    if (std.mem.eql(u8, v, "off")) return .off;
-    return null;
-}
-
-fn parseTuiScreenMode(v: []const u8) ?TuiScreenMode {
-    if (std.mem.eql(u8, v, "alt")) return .alt;
-    if (std.mem.eql(u8, v, "inline") or std.mem.eql(u8, v, "inline_mode")) return .inline_mode;
-    return null;
 }
 
 fn parseBool(v: []const u8) ?bool {
@@ -3408,4 +3605,33 @@ test "scanSkillsInto discovers skills across cwd, ancestor workspace, global_dir
     const shared = ext.findSkill("shared-skill").?;
     try std.testing.expectEqualStrings("ws wins", shared.description);
     try std.testing.expectEqual(ConfigSource.project, shared.source);
+}
+
+test "SCALAR_CONFIG_SPECS comptime schema roundtrip and descriptor serialization" {
+    const gpa = std.testing.allocator;
+    var cfg = try ConfigStore.initDefaults(gpa, true);
+    defer cfg.deinit();
+
+    // Every scalar spec must appear in summary & getAlloc without omission
+    inline for (SCALAR_CONFIG_SPECS) |spec| {
+        const val = (try cfg.getAlloc(gpa, spec.key)).?;
+        gpa.free(val);
+    }
+
+    try cfg.setKey("tui.detail_level", "verbose", .global);
+    try cfg.setKey("tui.turn_fold", "off", .global);
+    try cfg.setKey("permission_mode", "accept-edits", .global);
+
+    var dw: std.Io.Writer.Allocating = .init(gpa);
+    defer dw.deinit();
+    try cfg.writeConfigDescriptorFieldsJson(&dw.writer);
+    const desc_json = dw.written();
+    try std.testing.expect(std.mem.indexOf(u8, desc_json, "\"key\":\"tui.detail_level\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, desc_json, "\"options\":[\"compact\",\"normal\",\"verbose\"]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, desc_json, "\"value\":\"verbose\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, desc_json, "\"value\":\"accept-edits\"") != null);
+
+    try cfg.unsetKey("tui.detail_level");
+    try std.testing.expectEqual(TuiDetailLevel.compact, cfg.tui_detail_level);
+    try std.testing.expectError(error.PolicyLocked, cfg.unsetKey("wal.fsync_mode"));
 }

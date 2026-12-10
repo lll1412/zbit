@@ -2092,17 +2092,27 @@ const TuiAppState = struct {
     }
 };
 
+fn enumOptionNames(comptime E: type) []const []const u8 {
+    const names = @typeInfo(E).@"enum".field_names;
+    comptime var out: [names.len][]const u8 = undefined;
+    inline for (names, 0..) |fname, i| {
+        out[i] = fname;
+    }
+    const final = out;
+    return &final;
+}
+
 fn defaultConfigFields() [ConfigFieldId.count]ConfigField {
     return .{
         .{ .key = "provider.base_url", .locked = false, .editable_text = true, .source = "provider", .options = &.{DefaultStrings.base_url}, .selected_opt = 0 },
         .{ .key = "provider.api_key", .locked = false, .editable_text = true, .masked = true, .source = "provider", .options = &.{DefaultStrings.unset_key}, .selected_opt = 0 },
         .{ .key = "provider.auth", .locked = true, .source = "planned", .options = &.{"api_key (oauth planned)"}, .selected_opt = 0 },
         .{ .key = "model", .locked = false, .source = "discovered", .options = &.{ DefaultStrings.model, "qwen-fn", "qwen-27b", "inkling" }, .selected_opt = 0 },
-        .{ .key = "model.effort", .locked = false, .source = "default", .options = &.{ "off", "low", "medium", "high", "xhigh" }, .selected_opt = 4 },
+        .{ .key = "effort", .locked = false, .source = "default", .options = &.{ "off", "low", "medium", "high", "xhigh" }, .selected_opt = 4 },
         .{ .key = "model.caps", .locked = true, .source = "discovered", .options = &.{"ctx 262k · out 32k"}, .selected_opt = 0 },
         .{ .key = "tui.theme", .locked = false, .source = "default", .options = &.{ "dark", "light" }, .selected_opt = 0 },
-        .{ .key = "tui.detail_level", .locked = false, .source = "default", .options = &.{ "compact", "normal", "verbose" }, .selected_opt = 0 },
-        .{ .key = "tui.turn_fold", .locked = false, .source = "default", .options = &.{ "auto", "all", "off" }, .selected_opt = 0 },
+        .{ .key = "tui.detail_level", .locked = false, .source = "default", .options = enumOptionNames(DetailLevel), .selected_opt = 0 },
+        .{ .key = "tui.turn_fold", .locked = false, .source = "default", .options = enumOptionNames(TurnFoldMode), .selected_opt = 0 },
         .{ .key = "input.running_queue_mode", .locked = false, .source = "default", .options = &.{ "follow_up", "steer" }, .selected_opt = 0 },
         .{ .key = "permission_mode", .locked = false, .source = "default", .options = &.{ "ask", "accept-edits", "plan", "auto" }, .selected_opt = 0 },
         .{ .key = "wal.fsync_mode", .locked = true, .source = "policy", .options = &.{"full_barrier"}, .selected_opt = 0 },
@@ -2396,20 +2406,76 @@ fn setFieldOptionByStr(field: *ConfigField, val: []const u8) void {
     }
 }
 
+const CONFIG_SOURCE_LITERALS = std.StaticStringMap([]const u8).initComptime(.{
+    .{ "builtin", "builtin" },
+    .{ "plugin", "plugin" },
+    .{ "global", "global" },
+    .{ "project", "project" },
+    .{ "env", "env" },
+    .{ "cli", "cli" },
+    .{ "default", "default" },
+    .{ "policy", "policy" },
+    .{ "discovered", "discovered" },
+    .{ "provider", "provider" },
+});
+
+fn syncLocalStateFromPanelField(state: *TuiAppState, fid: ConfigFieldId) void {
+    switch (fid) {
+        .theme => {
+            const new_mode = resolveTheme(state.panel.currentTheme(), state.no_color);
+            if (new_mode != state.theme_mode) state.needs_full_refresh = true;
+            state.theme_mode = new_mode;
+        },
+        .detail_level => {
+            if (DetailLevel.fromStr(state.panel.field(.detail_level).value())) |dl| state.detail_level = dl;
+        },
+        .turn_fold => {
+            if (TurnFoldMode.fromStr(state.panel.field(.turn_fold).value())) |tf| state.turn_fold = tf;
+        },
+        .running_queue_mode => {
+            const qm = state.panel.field(.running_queue_mode).value();
+            state.queue.default_mode = if (std.mem.eql(u8, qm, "steer")) .steer else .follow_up;
+        },
+        else => {},
+    }
+}
+
 fn applyConfigPayload(state: *TuiAppState, obj: std.json.ObjectMap) void {
+    // 1. Hydrate from self-describing `"fields"` descriptors if provided by serve.zig
+    if (obj.get("fields")) |fv| if (fv == .array) {
+        for (fv.array.items) |item| {
+            if (item != .object) continue;
+            const fobj = item.object;
+            const k = if (fobj.get("key")) |kv| if (kv == .string) kv.string else continue else continue;
+            for (&state.panel.config_fields, 0..) |*cf, idx| {
+                if (!std.mem.eql(u8, cf.key, k)) continue;
+                if (fobj.get("value")) |vv| if (vv == .string) {
+                    setFieldOptionByStr(cf, vv.string);
+                };
+                if (fobj.get("source")) |sv| if (sv == .string) {
+                    if (CONFIG_SOURCE_LITERALS.get(sv.string)) |lit| cf.source = lit;
+                };
+                if (fobj.get("locked")) |lv| if (lv == .bool) {
+                    cf.locked = lv.bool;
+                };
+                if (ConfigFieldId.fromIdx(idx)) |fid| syncLocalStateFromPanelField(state, fid);
+                break;
+            }
+        }
+    };
+
+    // 2. Flat key hydration (backward-compatible with compact RPC payloads)
     if (obj.get("tui_theme")) |v| if (v == .string) {
         setFieldOptionByStr(state.panel.fieldPtr(.theme), v.string);
-        const new_mode = resolveTheme(state.panel.currentTheme(), state.no_color);
-        if (new_mode != state.theme_mode) state.needs_full_refresh = true;
-        state.theme_mode = new_mode;
+        syncLocalStateFromPanelField(state, .theme);
     };
     if (obj.get("tui_detail_level")) |v| if (v == .string) {
         setFieldOptionByStr(state.panel.fieldPtr(.detail_level), v.string);
-        if (DetailLevel.fromStr(v.string)) |dl| state.detail_level = dl;
+        syncLocalStateFromPanelField(state, .detail_level);
     };
     if (obj.get("tui_turn_fold")) |v| if (v == .string) {
         setFieldOptionByStr(state.panel.fieldPtr(.turn_fold), v.string);
-        if (TurnFoldMode.fromStr(v.string)) |tf| state.turn_fold = tf;
+        syncLocalStateFromPanelField(state, .turn_fold);
     };
     if (obj.get("permission_mode")) |v| if (v == .string) {
         const norm = if (std.mem.eql(u8, v.string, "accept_edits")) "accept-edits" else v.string;
@@ -2417,7 +2483,7 @@ fn applyConfigPayload(state: *TuiAppState, obj: std.json.ObjectMap) void {
     };
     if (obj.get("running_queue_mode")) |v| if (v == .string) {
         setFieldOptionByStr(state.panel.fieldPtr(.running_queue_mode), v.string);
-        state.queue.default_mode = if (std.mem.eql(u8, v.string, "steer")) .steer else .follow_up;
+        syncLocalStateFromPanelField(state, .running_queue_mode);
     };
     if (obj.get("trusted")) |v| if (v == .bool) {
         state.trusted = v.bool;
@@ -2517,39 +2583,27 @@ fn stepConfigField(
         state.panel.setStatusSlot("Reasoning disabled by active model capabilities");
     } else {
         const outcome = state.panel.editSelectedConfig(delta);
-        if (outcome == .theme_changed) {
-            state.theme_mode = resolveTheme(state.panel.currentTheme(), state.no_color);
-            state.needs_full_refresh = true;
-            const tv = state.panel.field(.theme).value();
-            state.setNotice(tv);
-            try sendConfigSetRpc(l0, client, state, "tui.theme", tv);
-        } else if (outcome == .updated) {
-            if (field_id) |fid| switch (fid) {
-                .model => {
-                    state.setActiveModelBuf(state.panel.currentModel());
-                    try sendModelSelectRpc(l0, client, state, state.activeModel(), state.activeEffortStr());
-                },
-                .effort => try sendModelSelectRpc(l0, client, state, state.activeModel(), state.activeEffortStr()),
-                .detail_level => {
-                    const dv = state.panel.field(.detail_level).value();
-                    if (DetailLevel.fromStr(dv)) |dl| state.detail_level = dl;
-                    state.setNotice(dv);
-                    try sendConfigSetRpc(l0, client, state, "tui.detail_level", dv);
-                },
-                .turn_fold => {
-                    const fv = state.panel.field(.turn_fold).value();
-                    if (TurnFoldMode.fromStr(fv)) |tf| state.turn_fold = tf;
-                    state.setNotice(fv);
-                    try sendConfigSetRpc(l0, client, state, "tui.turn_fold", fv);
-                },
-                .permission_mode => try sendConfigSetRpc(l0, client, state, "permission_mode", state.panel.field(.permission_mode).value()),
-                .running_queue_mode => {
-                    const qm = state.panel.field(.running_queue_mode).value();
-                    state.queue.default_mode = if (std.mem.eql(u8, qm, "steer")) .steer else .follow_up;
-                    try sendConfigSetRpc(l0, client, state, "input.running_queue_mode", qm);
-                },
-                else => {},
-            };
+        if (outcome == .theme_changed or outcome == .updated) {
+            if (field_id) |fid| {
+                syncLocalStateFromPanelField(state, fid);
+                switch (fid) {
+                    .model => {
+                        state.setActiveModelBuf(state.panel.currentModel());
+                        try sendModelSelectRpc(l0, client, state, state.activeModel(), state.activeEffortStr());
+                    },
+                    .effort => try sendModelSelectRpc(l0, client, state, state.activeModel(), state.activeEffortStr()),
+                    .theme, .detail_level, .turn_fold => {
+                        const f = state.panel.field(fid);
+                        state.setNotice(f.value());
+                        try sendConfigSetRpc(l0, client, state, f.key, f.value());
+                    },
+                    .permission_mode, .running_queue_mode => {
+                        const f = state.panel.field(fid);
+                        try sendConfigSetRpc(l0, client, state, f.key, f.value());
+                    },
+                    else => {},
+                }
+            }
         }
     }
 }
@@ -5719,4 +5773,32 @@ test "renderFrame: Ctrl+P grouped Config panel exposes detail_level & turn_fold 
     try std.testing.expect(!h.state.panel.open);
     try h.render();
     try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "1:config"));
+}
+
+test "applyConfigPayload hydrates source, locked, and options from self-describing RPC fields" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var state = TuiAppState.init(false);
+    defer state.deinit(gpa);
+    var client = serve.Client.connectFd(gpa, io, -1);
+
+    state.req_config_get = 77;
+    try handleRpcEvent(
+        gpa,
+        &state,
+        &client,
+        "{\"jsonrpc\":\"2.0\",\"id\":77,\"result\":{\"fields\":[" ++
+            "{\"key\":\"tui.theme\",\"group\":\"appearance\",\"label\":\"theme\",\"value\":\"light\",\"options\":[\"dark\",\"light\"],\"source\":\"global\",\"locked\":false}," ++
+            "{\"key\":\"tui.detail_level\",\"group\":\"appearance\",\"label\":\"detail level\",\"value\":\"verbose\",\"options\":[\"compact\",\"normal\",\"verbose\"],\"source\":\"project\",\"locked\":true}," ++
+            "{\"key\":\"tui.turn_fold\",\"group\":\"appearance\",\"label\":\"turn fold\",\"value\":\"off\",\"options\":[\"auto\",\"all\",\"off\"],\"source\":\"cli\",\"locked\":false}" ++
+            "]}}",
+    );
+
+    try std.testing.expectEqual(ThemeMode.light, state.theme_mode);
+    try std.testing.expectEqual(DetailLevel.verbose, state.detail_level);
+    try std.testing.expectEqual(TurnFoldMode.off, state.turn_fold);
+    try std.testing.expectEqualStrings("global", state.panel.field(.theme).source);
+    try std.testing.expectEqualStrings("project", state.panel.field(.detail_level).source);
+    try std.testing.expect(state.panel.field(.detail_level).locked);
+    try std.testing.expectEqualStrings("cli", state.panel.field(.turn_fold).source);
 }
