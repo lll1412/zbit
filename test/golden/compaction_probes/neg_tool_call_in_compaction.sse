@@ -1,0 +1,6 @@
+data: {"id":"chatcmpl-compact-tool","object":"chat.completion.chunk","model":"qwen-35b","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_illegal_compact","type":"function","function":{"name":"read","arguments":"{\"path\":\"src/store.zig\"}"}}]},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-compact-tool","object":"chat.completion.chunk","model":"qwen-35b","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":2048,"completion_tokens":24,"total_tokens":2072}}
+
+data: [DONE]
+

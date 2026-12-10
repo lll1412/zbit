@@ -1,0 +1,6 @@
+data: {"id":"chatcmpl-compact-trunc","object":"chat.completion.chunk","model":"qwen-35b","choices":[{"index":0,"delta":{"content":"<summary>\n## 1. User Goal & Non-Negotiable Constraints\n- Truncated mid-sentence before section 2"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-compact-trunc","object":"chat.completion.chunk","model":"qwen-35b","choices":[{"index":0,"delta":{},"finish_reason":"length"}],"usage":{"prompt_tokens":8192,"completion_tokens":4096,"total_tokens":12288}}
+
+data: [DONE]
+

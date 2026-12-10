@@ -5,4 +5,5 @@ zig-pkg/
 !test/fixtures/ext/.zbit/
 !test/fixtures/ext/.zbit/**
 *.wal
+!test/golden/**/*.wal
 *.lock

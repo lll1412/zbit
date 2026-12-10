@@ -1,0 +1,12 @@
+data: {"id":"chatcmpl-basalt-v1-t2","object":"chat.completion.chunk","model":"qwen-35b","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"WalReader.auditHealth verified in src/store.zig."},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-basalt-v1-t2","object":"chat.completion.chunk","model":"qwen-35b","choices":[{"index":0,"delta":{"content":"Verified `WalReader.auditHealth` "},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-basalt-v1-t2","object":"chat.completion.chunk","model":"qwen-35b","choices":[{"index":0,"delta":{"content":"truncates torn tails and halts on mid-log CRC corruption."},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-basalt-v1-t2","object":"chat.completion.chunk","model":"qwen-35b","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+data: {"id":"chatcmpl-basalt-v1-t2","object":"chat.completion.chunk","model":"qwen-35b","choices":[],"usage":{"prompt_tokens":1640,"completion_tokens":36,"total_tokens":1676,"prompt_tokens_details":{"cached_tokens":1280}},"timings":{"cache_n":1280,"prompt_ms":11.2,"predicted_per_second":492.5}}
+
+data: [DONE]
+

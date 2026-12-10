@@ -1,0 +1,11 @@
+
+: basalt keepalive
+
+event: message
+data: {"id":"chatcmpl-basalt-v1-crlf","choices":[{"index":0,"delta":
+data: {"content":"CRLF multiline frame 1"}}]}
+
+data: {"id":"chatcmpl-basalt-v1-crlf","choices":[{"index":0,"delta":{"content":" + frame 2"},"finish_reason":"stop"}],"usage":{"prompt_tokens":64,"completion_tokens":8,"total_tokens":72,"prompt_tokens_details":{"cached_tokens":48}}}
+
+data: [DONE]
+

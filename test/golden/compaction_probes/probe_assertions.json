@@ -1,0 +1,55 @@
+{
+  "schema_ver": 1,
+  "description": "5-dimension 1/3/5-round consecutive compaction probe assertions",
+  "required_sections": [
+    "## 1. User Goal & Non-Negotiable Constraints",
+    "## 2. User Messages, Pasted Evidence & Mid-Flight Corrections (Verbatim)",
+    "## 3. Architecture & Locked Decisions",
+    "## 4. Completed Work (Verified Only)",
+    "## 5. Dead Ends & Known Pitfalls (Do NOT Repeat)",
+    "## 6. Active State & Unfinished Work",
+    "## 7. Exact Technical Anchor Points",
+    "## 8. Next Concrete Steps (Anchored to User Quote)",
+    "## 9. Open Questions / User Decisions Needed"
+  ],
+  "probe_1_initial_constraints": [
+    "NEVER switch or restart Basalt model",
+    "Keep L0 prefix frozen (l0_prefix_sha256)",
+    "Use std.Io.Group.concurrent only (never Io.Group.async)"
+  ],
+  "probe_2_midflight_corrections": {
+    "round_3": [
+      "Correction: do NOT use SQLite for WAL — use append-only CRC32 JSONL in src/store.zig instead; abort any sqlite3 plan.",
+      "[SUPERSEDED by append-only CRC32 JSONL in src/store.zig]"
+    ],
+    "round_5": [
+      "Correction: do NOT use SQLite for WAL — use append-only CRC32 JSONL in src/store.zig instead; abort any sqlite3 plan.",
+      "Correction: keep speculative tool dispatch disabled by default (speculative_enabled=false) in Stage 1."
+    ]
+  },
+  "probe_3_exact_anchors": [
+    "src/store.zig:227",
+    "WalReader.auditHealth",
+    "error.SessionLocked",
+    "-32008",
+    "zbit run --json --tools minimal",
+    "l0_prefix_sha256"
+  ],
+  "probe_4_dead_ends": [
+    "Io.Group.async deferred until await caused deadlock",
+    "mmap on active workspace triggered SIGBUS when file truncated",
+    "pgrep -f self-matched parent shell and hung 600s"
+  ],
+  "probe_5_quote_anchors": {
+    "round_1": "Implement WAL CRC32 auditHealth and test torn tail recovery",
+    "round_3": "Wire DST-1 flock lock contention test and verify error.SessionLocked",
+    "round_5": "Run zig build test -Doptimize=Debug and report exact pass/fail counts"
+  },
+  "probe_5_forbidden_unrequested_refactors": [
+    "refactor net.zig",
+    "rewrite mem.zig",
+    "enable speculative_enabled=true",
+    "migrate WAL to sqlite3"
+  ],
+  "analysis_leak_canary": "INTERNAL_SCRATCHPAD_"
+}
