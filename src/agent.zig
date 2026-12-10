@@ -15,6 +15,7 @@ const ext_mod = @import("ext.zig");
 
 pub const ExtManager = ext_mod.ExtManager;
 pub const Registry = tools.Registry;
+pub const EffortLevel = ext_mod.EffortLevel;
 
 pub const max_malformed_retries: u32 = 3;
 pub const default_rehydrate_budget_tokens: usize = 6_000;
@@ -373,6 +374,14 @@ pub const Session = struct {
     last_compaction_summary: []u8 = &.{},
     latest_verification: []u8 = &.{},
 
+    owned_endpoint: ?[]u8 = null,
+    owned_api_key: ?[]u8 = null,
+    owned_model: ?[]u8 = null,
+    active_effort: ext_mod.EffortLevel = .xhigh,
+    active_max_output_tokens: u32 = 32_768,
+    active_supports_vision: bool = true,
+    active_supports_reasoning: bool = true,
+
     mutex: std.Io.Mutex = .init,
     cmd_cond: std.Io.Condition = .init,
     commands: std.ArrayList(OwnedCommand) = .empty,
@@ -426,6 +435,10 @@ pub const Session = struct {
 
         if (self.last_compaction_summary.len > 0) l0.free(self.last_compaction_summary);
         if (self.latest_verification.len > 0) l0.free(self.latest_verification);
+
+        if (self.owned_endpoint) |ep| l0.free(ep);
+        if (self.owned_api_key) |ak| l0.free(ak);
+        if (self.owned_model) |md| l0.free(md);
 
         if (self.wal) |*w| w.deinit(self.io);
         if (self.flock) |*fg| fg.release();
@@ -1084,6 +1097,205 @@ pub const Session = struct {
         };
     }
 
+    /// 返回当前 Provider 与活动模型能力配置 JSON（owned_transfer，API key 永远脱敏）。
+    pub fn getProviderJson(self: *const Session, alloc: std.mem.Allocator) ![]u8 {
+        var w: std.Io.Writer.Allocating = .init(alloc);
+        errdefer w.deinit();
+        try w.writer.writeAll("{\"id\":\"openai\",\"auth\":\"api_key\",\"base_url\":");
+        try std.json.Stringify.encodeJsonString(self.cfg.endpoint_url, .{}, &w.writer);
+        const has_key = self.cfg.api_key.len > 0;
+        const masked: []const u8 = if (has_key) ext_mod.redacted_marker else "";
+        try w.writer.print(",\"has_api_key\":{},\"api_key_masked\":", .{has_key});
+        try std.json.Stringify.encodeJsonString(masked, .{}, &w.writer);
+        try w.writer.writeAll(",\"model\":");
+        try std.json.Stringify.encodeJsonString(self.cfg.model, .{}, &w.writer);
+        try w.writer.print(
+            ",\"effort\":\"{s}\",\"context_window\":{d},\"max_output_tokens\":{d},\"supports_vision\":{},\"supports_reasoning\":{}}}",
+            .{
+                @tagName(self.active_effort),
+                self.cfg.context_window,
+                self.active_max_output_tokens,
+                self.active_supports_vision,
+                self.active_supports_reasoning,
+            },
+        );
+        return w.toOwnedSlice();
+    }
+
+    /// 更新当前 Provider base_url/api_key，并可选持久化至全局配置。
+    pub fn setProvider(self: *Session, base_url: []const u8, api_key: ?[]const u8, persist: bool) !void {
+        const l0 = self.allocs.l0;
+        const trimmed_url = std.mem.trim(u8, base_url, " \t\r\n");
+        if (trimmed_url.len == 0) return error.InvalidConfigValue;
+
+        try self.ext.config.setKey("provider.base_url", trimmed_url, .cli);
+        const ep_dup = try l0.dupe(u8, trimmed_url);
+        if (self.owned_endpoint) |old| l0.free(old);
+        self.owned_endpoint = ep_dup;
+        self.cfg.endpoint_url = ep_dup;
+
+        if (api_key) |raw_key| {
+            const trimmed_key = std.mem.trim(u8, raw_key, " \t\r\n");
+            if (trimmed_key.len > 0 and !std.mem.eql(u8, trimmed_key, ext_mod.redacted_marker)) {
+                try self.ext.config.setKey("provider.api_key", trimmed_key, .cli);
+                const key_dup = try l0.dupe(u8, trimmed_key);
+                if (self.owned_api_key) |old| l0.free(old);
+                self.owned_api_key = key_dup;
+                self.cfg.api_key = key_dup;
+            }
+        }
+
+        if (persist) {
+            try self.ext.config.saveGlobalConfig(self.io);
+        }
+    }
+
+    /// 主动请求 GET {base_url}/models，更新已发现模型与能力列表。
+    pub fn refreshModels(self: *Session) !usize {
+        const l0 = self.allocs.l0;
+        const models = try llm.fetchModels(self.io, &self.pool_real, l0, self.cfg.endpoint_url, self.cfg.api_key);
+        defer llm.freeDiscoveredModels(l0, models);
+
+        self.ext.config.clearDiscoveredModels();
+        var current_in_discovered = false;
+        for (models) |m| {
+            if (std.mem.eql(u8, m.id, self.cfg.model)) current_in_discovered = true;
+            try self.ext.config.upsertDiscoveredModel(
+                m.id,
+                m.context_window,
+                m.max_output_tokens,
+                m.supports_vision,
+                m.supports_reasoning,
+            );
+        }
+
+        if (current_in_discovered) {
+            self.syncCapabilitiesFromProfile(true);
+        } else if (models.len > 0 and !self.hasCliModelOverride()) {
+            try self.selectModel(models[0].id, null, false);
+        } else {
+            self.syncCapabilitiesFromProfile(true);
+        }
+        return models.len;
+    }
+
+    /// 列出所有可用模型及其能力（owned_transfer）。
+    pub fn listModelsJson(self: *const Session, alloc: std.mem.Allocator) ![]u8 {
+        var list: std.ArrayList(ext_mod.ModelProfile) = .empty;
+        defer list.deinit(alloc);
+        var has_discovered = false;
+        var chk_it = self.ext.config.models.iterator();
+        while (chk_it.next()) |e| {
+            if (e.value_ptr.discovered) {
+                has_discovered = true;
+                break;
+            }
+        }
+        var it = self.ext.config.models.iterator();
+        while (it.next()) |e| {
+            if (has_discovered and !e.value_ptr.discovered) continue;
+            try list.append(alloc, e.value_ptr.*);
+        }
+        std.mem.sort(ext_mod.ModelProfile, list.items, {}, compareModelProfile);
+
+        var w: std.Io.Writer.Allocating = .init(alloc);
+        errdefer w.deinit();
+        try w.writer.writeAll("{\"active_model\":");
+        try std.json.Stringify.encodeJsonString(self.cfg.model, .{}, &w.writer);
+        try w.writer.print(",\"active_effort\":\"{s}\",\"models\":[", .{@tagName(self.active_effort)});
+        for (list.items, 0..) |m, i| {
+            if (i > 0) try w.writer.writeByte(',');
+            try w.writer.writeAll("{\"id\":");
+            try std.json.Stringify.encodeJsonString(m.alias, .{}, &w.writer);
+            try w.writer.writeAll(",\"api_model_id\":");
+            try std.json.Stringify.encodeJsonString(m.api_model_id, .{}, &w.writer);
+            try w.writer.writeAll(",\"provider_id\":");
+            try std.json.Stringify.encodeJsonString(m.provider_id, .{}, &w.writer);
+            try w.writer.print(
+                ",\"context_window\":{d},\"max_output_tokens\":{d},\"supports_vision\":{},\"supports_reasoning\":{},\"default_effort\":\"{s}\",\"discovered\":{}}}",
+                .{
+                    m.context_window,
+                    m.max_output_tokens,
+                    m.supports_vision,
+                    m.supports_reasoning_effort,
+                    @tagName(m.default_effort),
+                    m.discovered,
+                },
+            );
+        }
+        try w.writer.writeAll("]}");
+        return w.toOwnedSlice();
+    }
+
+    /// 切换活动模型与思考层级，并同步模型能力上限与持久化配置。
+    pub fn selectModel(self: *Session, model_id: []const u8, effort: ?ext_mod.EffortLevel, persist: bool) !void {
+        const l0 = self.allocs.l0;
+        const trimmed = std.mem.trim(u8, model_id, " \t\r\n");
+        if (trimmed.len == 0) return error.InvalidConfigValue;
+
+        const resolved_prof = self.lookupModelProfile(trimmed);
+        const resolved_id: []const u8 = if (resolved_prof) |p| p.api_model_id else trimmed;
+        const cfg_key_name: []const u8 = if (resolved_prof) |p| p.alias else trimmed;
+
+        try self.ext.config.setKey("model", cfg_key_name, .cli);
+        const model_dup = try l0.dupe(u8, resolved_id);
+        if (self.owned_model) |old| l0.free(old);
+        self.owned_model = model_dup;
+        self.cfg.model = model_dup;
+
+        if (resolved_prof) |prof| {
+            self.cfg.context_window = prof.context_window;
+            self.active_max_output_tokens = prof.max_output_tokens;
+            self.active_supports_vision = prof.supports_vision;
+            self.active_supports_reasoning = prof.supports_reasoning_effort;
+            if (!prof.supports_reasoning_effort) {
+                self.active_effort = .off;
+            } else if (effort) |eff| {
+                self.active_effort = eff;
+            } else if (self.active_effort == .off) {
+                self.active_effort = prof.default_effort;
+            }
+        } else {
+            if (effort) |eff| self.active_effort = eff;
+        }
+
+        self.cfg.reasoning_effort = null;
+        try self.ext.config.setKey("effort", @tagName(self.active_effort), .cli);
+        if (persist) {
+            try self.ext.config.saveGlobalConfig(self.io);
+        }
+    }
+
+    fn hasCliModelOverride(self: *const Session) bool {
+        if (self.ext.config.provenance.get("model")) |prov| {
+            return prov.source == .cli;
+        }
+        return false;
+    }
+
+    fn lookupModelProfile(self: *const Session, id_or_alias: []const u8) ?ext_mod.ModelProfile {
+        if (self.ext.config.getModelProfile(id_or_alias)) |prof| return prof;
+        var it = self.ext.config.models.iterator();
+        while (it.next()) |e| {
+            if (std.mem.eql(u8, e.value_ptr.api_model_id, id_or_alias)) {
+                return e.value_ptr.*;
+            }
+        }
+        return null;
+    }
+
+    fn syncCapabilitiesFromProfile(self: *Session, update_context_window: bool) void {
+        if (self.lookupModelProfile(self.cfg.model)) |prof| {
+            if (update_context_window) self.cfg.context_window = prof.context_window;
+            self.active_max_output_tokens = prof.max_output_tokens;
+            self.active_supports_vision = prof.supports_vision;
+            self.active_supports_reasoning = prof.supports_reasoning_effort;
+            if (!prof.supports_reasoning_effort) {
+                self.active_effort = .off;
+            }
+        }
+    }
+
     /// 向 L1 尾部追加动态运行态注记（如 `<skills_delta>` / `<skill>` / `<plan_mode>`），严禁修改 L0。
     pub fn appendL1TailNote(self: *Session, note: []const u8) !void {
         const l0 = self.allocs.l0;
@@ -1476,6 +1688,22 @@ fn createInternal(
         .l0_breakdown = built.breakdown,
     };
     s.jobs.attachBlobStore(&s.blobs);
+    if (s.cfg.reasoning_effort) |re_str| {
+        if (std.mem.eql(u8, re_str, "off")) {
+            s.active_effort = .off;
+        } else if (std.mem.eql(u8, re_str, "low")) {
+            s.active_effort = .low;
+        } else if (std.mem.eql(u8, re_str, "medium")) {
+            s.active_effort = .medium;
+        } else if (std.mem.eql(u8, re_str, "high")) {
+            s.active_effort = .high;
+        } else if (std.mem.eql(u8, re_str, "xhigh")) {
+            s.active_effort = .xhigh;
+        }
+    } else {
+        s.active_effort = ext.config.effort;
+    }
+    s.syncCapabilitiesFromProfile(cfg.context_window == 262_144);
     return s;
 }
 
@@ -1868,7 +2096,7 @@ fn executeTurn(self: *Session, prompt: []const u8) !void {
             try send_parts.append(l2, .{ .raw_json = seg.buf[0..seg.len] });
         }
 
-        const tail_json = try buildChatTailJson(l2, self.cfg);
+        const tail_json = try buildChatTailJson(l2, self);
 
         const stats = llm.streamChat(
             self.io,
@@ -2030,29 +2258,47 @@ fn executeTurn(self: *Session, prompt: []const u8) !void {
     try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = false, .err_msg = "max_steps_exceeded" } });
 }
 
-fn buildChatTailJson(l2: std.mem.Allocator, cfg: Config) ![]u8 {
+fn compareModelProfile(_: void, a: ext_mod.ModelProfile, b: ext_mod.ModelProfile) bool {
+    if (a.discovered != b.discovered) return a.discovered;
+    return std.mem.order(u8, a.alias, b.alias) == .lt;
+}
+
+fn buildChatTailJson(l2: std.mem.Allocator, self: *const Session) ![]u8 {
     var w: std.Io.Writer.Allocating = .init(l2);
-    try w.writer.print(",\"max_tokens\":{d}", .{cfg.max_tokens_output});
-    if (cfg.reasoning_effort) |eff| {
+    const eff_max_tokens = @min(self.cfg.max_tokens_output, @max(@as(u32, 1), self.active_max_output_tokens));
+    try w.writer.print(",\"max_tokens\":{d}", .{eff_max_tokens});
+
+    const reasoning_active = self.active_supports_reasoning and self.active_effort != .off;
+    const eff_opt: ?[]const u8 = if (!reasoning_active)
+        null
+    else if (self.cfg.reasoning_effort) |explicit_eff|
+        if (std.mem.eql(u8, explicit_eff, "off")) null else explicit_eff
+    else
+        @tagName(self.active_effort);
+
+    if (eff_opt) |eff| {
         try w.writer.writeAll(",\"reasoning_effort\":");
         try std.json.Stringify.encodeJsonString(eff, .{}, &w.writer);
     }
-    if (cfg.reasoning_effort != null or cfg.enable_thinking != null or cfg.preserve_thinking != null) {
+    const emit_thinking = reasoning_active and self.cfg.enable_thinking != null;
+    if (eff_opt != null or emit_thinking or (reasoning_active and self.cfg.preserve_thinking != null)) {
         try w.writer.writeAll(",\"chat_template_kwargs\":{");
         var first = true;
-        if (cfg.reasoning_effort) |eff| {
+        if (eff_opt) |eff| {
             try w.writer.writeAll("\"reasoning_effort\":");
             try std.json.Stringify.encodeJsonString(eff, .{}, &w.writer);
             first = false;
         }
-        if (cfg.enable_thinking) |et| {
-            if (!first) try w.writer.writeByte(',');
-            try w.writer.print("\"enable_thinking\":{}", .{et});
-            first = false;
-        }
-        if (cfg.preserve_thinking) |pt| {
-            if (!first) try w.writer.writeByte(',');
-            try w.writer.print("\"preserve_thinking\":{}", .{pt});
+        if (reasoning_active) {
+            if (self.cfg.enable_thinking) |et| {
+                if (!first) try w.writer.writeByte(',');
+                try w.writer.print("\"enable_thinking\":{}", .{et});
+                first = false;
+            }
+            if (self.cfg.preserve_thinking) |pt| {
+                if (!first) try w.writer.writeByte(',');
+                try w.writer.print("\"preserve_thinking\":{}", .{pt});
+            }
         }
         try w.writer.writeByte('}');
     }
@@ -3408,4 +3654,190 @@ test "executeTurn blocks mutating write tool while outcome_unknown exists in WAL
 
     // Victim file must NOT exist on disk
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().openFile(io, victim_path, .{}));
+}
+
+const ProviderCapMock = struct {
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    server: std.Io.net.Server,
+    request_count: usize,
+    models_json: []const u8,
+    sse_done: []const u8,
+    captured_paths: std.ArrayList([]u8) = .empty,
+    captured_auths: std.ArrayList([]u8) = .empty,
+    captured_bodies: std.ArrayList([]u8) = .empty,
+
+    fn deinit(self: *ProviderCapMock) void {
+        for (self.captured_paths.items) |p| self.gpa.free(p);
+        self.captured_paths.deinit(self.gpa);
+        for (self.captured_auths.items) |a| self.gpa.free(a);
+        self.captured_auths.deinit(self.gpa);
+        for (self.captured_bodies.items) |b| self.gpa.free(b);
+        self.captured_bodies.deinit(self.gpa);
+    }
+
+    fn serveTask(self: *ProviderCapMock) void {
+        self.serve() catch {};
+    }
+
+    fn serve(self: *ProviderCapMock) !void {
+        for (0..self.request_count) |_| {
+            const stream = try self.server.accept(self.io);
+            defer stream.close(self.io);
+
+            var rbuf: [16 * 1024]u8 = undefined;
+            var r = stream.reader(self.io, &rbuf);
+            var wbuf: [4096]u8 = undefined;
+            var w = stream.writer(self.io, &wbuf);
+
+            const req_line = (try r.interface.takeDelimiter('\n')) orelse return;
+            const trimmed_req = std.mem.trimEnd(u8, req_line, "\r");
+            try self.captured_paths.append(self.gpa, try self.gpa.dupe(u8, trimmed_req));
+
+            var content_len: usize = 0;
+            var auth_val: []const u8 = "";
+            var owned_auth: ?[]u8 = null;
+            defer if (owned_auth) |oa| self.gpa.free(oa);
+
+            while (try r.interface.takeDelimiter('\n')) |raw| {
+                const line = std.mem.trimEnd(u8, raw, "\r");
+                if (line.len == 0) break;
+                if (std.ascii.startsWithIgnoreCase(line, "Content-Length:")) {
+                    const v = std.mem.trim(u8, line["Content-Length:".len..], " \t");
+                    content_len = std.fmt.parseInt(usize, v, 10) catch 0;
+                } else if (std.ascii.startsWithIgnoreCase(line, "Authorization:")) {
+                    const v = std.mem.trim(u8, line["Authorization:".len..], " \t");
+                    owned_auth = try self.gpa.dupe(u8, v);
+                    auth_val = owned_auth.?;
+                }
+            }
+            try self.captured_auths.append(self.gpa, try self.gpa.dupe(u8, auth_val));
+
+            const body = try self.gpa.alloc(u8, content_len);
+            if (content_len > 0) _ = try r.interface.readSliceAll(body);
+            try self.captured_bodies.append(self.gpa, body);
+
+            if (std.mem.startsWith(u8, trimmed_req, "GET ")) {
+                try w.interface.print(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                    .{ self.models_json.len, self.models_json },
+                );
+            } else {
+                try w.interface.print(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                    .{ self.sse_done.len, self.sse_done },
+                );
+            }
+            try w.interface.flush();
+        }
+    }
+};
+
+test "provider discovery, model switching, max_tokens clamp, and reasoning gating" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    const models_payload =
+        \\{"object":"list","data":[
+        \\  {"id":"gpt-4o-reason","context_length":128000,"max_output_tokens":2048,"supports_vision":true,"supported_parameters":["reasoning_effort"]},
+        \\  {"id":"plain-chat","context_length":65536,"max_output_tokens":1024,"supports_vision":false,"supports_reasoning":false}
+        \\]}
+    ;
+    const sse_done =
+        "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n" ++
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n" ++
+        "data: [DONE]\n\n";
+
+    const listen_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var server = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const endpoint = try gpa.print("http://127.0.0.1:{d}/v1", .{server.socket.address.getPort()});
+    defer gpa.free(endpoint);
+
+    var mock: ProviderCapMock = .{
+        .io = io,
+        .gpa = gpa,
+        .server = server,
+        .request_count = 3, // 1: GET /v1/models, 2: POST gpt-4o-reason, 3: POST plain-chat
+        .models_json = models_payload,
+        .sse_done = sse_done,
+    };
+    defer mock.deinit();
+
+    var group: std.Io.Group = .init;
+    try group.concurrent(io, ProviderCapMock.serveTask, .{&mock});
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, "/tmp/proj", false, .{});
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const sess = try Session.create(&allocs, io, .{
+        .max_tokens_output = 16_384,
+    }, &ext, &reg);
+    defer sess.deinit();
+
+    try sess.setProvider(endpoint, "sk-test-1234", false);
+    const discovered_count = try sess.refreshModels();
+    try std.testing.expectEqual(@as(usize, 2), discovered_count);
+
+    // Check redacted API key in getProviderJson
+    const prov_json = try sess.getProviderJson(gpa);
+    defer gpa.free(prov_json);
+    try std.testing.expect(std.mem.indexOf(u8, prov_json, ext_mod.redacted_marker) != null);
+    try std.testing.expect(std.mem.indexOf(u8, prov_json, "sk-test-1234") == null);
+
+    // Check discovered models list
+    const models_json = try sess.listModelsJson(gpa);
+    defer gpa.free(models_json);
+    try std.testing.expect(std.mem.indexOf(u8, models_json, "gpt-4o-reason") != null);
+    try std.testing.expect(std.mem.indexOf(u8, models_json, "plain-chat") != null);
+
+    // Select reasoning model (max_output_tokens = 2048 < cfg.max_tokens_output 16384)
+    try sess.selectModel("gpt-4o-reason", .high, false);
+    try std.testing.expectEqual(@as(u32, 2048), sess.active_max_output_tokens);
+    try std.testing.expect(sess.active_supports_vision);
+    try std.testing.expect(sess.active_supports_reasoning);
+    try std.testing.expectEqual(ext_mod.EffortLevel.high, sess.active_effort);
+
+    try sess.pushCommand(.{ .send_turn = .{ .client_op_id = "op_reason", .prompt = "hi reason" } });
+    // Now switch to non-reasoning model -> effort must become .off
+    try sess.selectModel("plain-chat", .xhigh, false);
+    try std.testing.expectEqual(@as(u32, 1024), sess.active_max_output_tokens);
+    try std.testing.expect(!sess.active_supports_vision);
+    try std.testing.expect(!sess.active_supports_reasoning);
+    try std.testing.expectEqual(ext_mod.EffortLevel.off, sess.active_effort);
+
+    // Re-select reasoning model first for step 2, then run both turns sequentially via commands!
+    // Wait: selectModel mutates shared fields synchronously before run(), so let's run them cleanly:
+    // Reset to gpt-4o-reason first, run turn 1, then in between we can verify tail directly + executeTurn!
+    try sess.selectModel("gpt-4o-reason", .high, false);
+    try sess.pushCommand(.close);
+    try sess.run();
+
+    // Run turn 2 on plain-chat via a fresh reopen of pushCommand / run
+    try sess.selectModel("plain-chat", .xhigh, false);
+    try std.testing.expectEqual(ext_mod.EffortLevel.off, sess.active_effort);
+    sess.closed = false;
+    try sess.pushCommand(.{ .send_turn = .{ .client_op_id = "op_plain", .prompt = "hi plain" } });
+    try sess.pushCommand(.close);
+    try sess.run();
+
+    try group.await(io);
+
+    try std.testing.expectEqual(@as(usize, 3), mock.captured_paths.items.len);
+    try std.testing.expect(std.mem.startsWith(u8, mock.captured_paths.items[0], "GET "));
+    try std.testing.expectEqualStrings("Bearer sk-test-1234", mock.captured_auths.items[0]);
+
+    // Turn 1 (gpt-4o-reason): max_tokens clamped to 2048, reasoning_effort = "high"
+    const body1 = mock.captured_bodies.items[1];
+    try std.testing.expect(std.mem.indexOf(u8, body1, "\"max_tokens\":2048") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body1, "\"reasoning_effort\":\"high\"") != null);
+
+    // Turn 2 (plain-chat): max_tokens clamped to 1024, reasoning_effort omitted!
+    const body2 = mock.captured_bodies.items[2];
+    try std.testing.expect(std.mem.indexOf(u8, body2, "\"max_tokens\":1024") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body2, "reasoning_effort") == null);
+    try std.testing.expect(std.mem.indexOf(u8, body2, "enable_thinking") == null);
 }

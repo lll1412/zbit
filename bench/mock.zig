@@ -57,10 +57,12 @@ pub fn main(init: std.process.Init) !void {
     try stdout.interface.flush();
 
     var served: usize = 0;
+    var chat_idx: usize = 0;
     while (max_requests == 0 or served < max_requests) : (served += 1) {
         const stream = try server.accept(io);
         defer stream.close(io);
-        try handleConnection(io, gpa, stream, fixture_path, scenario, golden_payload, served);
+        const is_chat = try handleConnection(io, gpa, stream, fixture_path, scenario, golden_payload, chat_idx);
+        if (is_chat) chat_idx += 1;
     }
 }
 
@@ -72,11 +74,14 @@ fn handleConnection(
     scenario: Scenario,
     golden_payload: ?[]const u8,
     request_index: usize,
-) !void {
+) !bool {
     var rbuf: [16 * 1024]u8 = undefined;
     var r = stream.reader(io, &rbuf);
     var wbuf: [4096]u8 = undefined;
     var w = stream.writer(io, &wbuf);
+
+    const first_raw = (try r.interface.takeDelimiter('\n')) orelse return false;
+    const req_line = std.mem.trimEnd(u8, first_raw, "\r");
 
     var content_len: usize = 0;
     while (try r.interface.takeDelimiter('\n')) |raw_line| {
@@ -92,13 +97,27 @@ fn handleConnection(
     defer gpa.free(body);
     if (content_len > 0) _ = try r.interface.readSliceAll(body);
 
+    if (std.mem.startsWith(u8, req_line, "GET ") and std.mem.indexOf(u8, req_line, "/models") != null) {
+        const models_body =
+            "{\"object\":\"list\",\"data\":[" ++
+            "{\"id\":\"qwen-35b\",\"owned_by\":\"mock\",\"context_length\":262144,\"max_output_tokens\":32768,\"supports_vision\":true,\"supported_parameters\":[\"reasoning_effort\"]}," ++
+            "{\"id\":\"plain-chat\",\"owned_by\":\"mock\",\"context_length\":65536,\"max_output_tokens\":4096,\"supports_vision\":false,\"supports_reasoning\":false}" ++
+            "]}";
+        try w.interface.print(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+            .{ models_body.len, models_body },
+        );
+        try w.interface.flush();
+        return false;
+    }
+
     if (golden_payload) |gp| {
         try w.interface.print(
             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
             .{ gp.len, gp },
         );
         try w.interface.flush();
-        return;
+        return true;
     }
 
     if (scenario == .retry_429 and request_index == 0) {
@@ -108,7 +127,7 @@ fn handleConnection(
             .{ err_body.len, err_body },
         );
         try w.interface.flush();
-        return;
+        return true;
     }
 
     const has_tool_result = std.mem.indexOf(u8, body, "\"role\":\"tool\"") != null;
@@ -173,4 +192,5 @@ fn handleConnection(
         .{ payload.len, payload },
     );
     try w.interface.flush();
+    return true;
 }

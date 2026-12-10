@@ -783,6 +783,8 @@ pub const ConfigEditOutcome = enum {
 pub const ConfigField = struct {
     key: []const u8,
     locked: bool,
+    editable_text: bool = false,
+    masked: bool = false,
     source: []const u8,
     options: []const []const u8,
     selected_opt: usize = 0,
@@ -796,17 +798,17 @@ pub const ConfigField = struct {
 pub const DataPanelState = struct {
     open: bool = false,
     tab: DataPanelTab = .config,
-    fixed_height: u16 = 12,
-    config_vp: ListViewport = .{ .total_items = 7 },
+    fixed_height: u16 = 14,
+    config_vp: ListViewport = .{ .total_items = 10 },
     jobs_vp: ListViewport = .{},
     readonly_vp: ListViewport = .{},
     status_slot_buf: [128]u8 = @splat(0),
     status_slot_len: usize = 0,
-    config_fields: [7]ConfigField = defaultConfigFields(),
+    config_fields: [10]ConfigField = defaultConfigFields(),
 
     pub fn init() DataPanelState {
         var s = DataPanelState{};
-        s.setStatusSlot("Tab: switch tab | <-/->: edit | Esc/q: close");
+        s.setStatusSlot("Tab: switch tab | <-/->: edit | Enter: text/key | r: refresh | Esc: close");
         return s;
     }
 
@@ -815,7 +817,7 @@ pub const DataPanelState = struct {
         self.tab = tab;
         self.readonly_vp.scroll_offset = 0;
         self.setStatusSlot(switch (tab) {
-            .config => "<-/-> edit enum | e explain | Tab switch | Esc close",
+            .config => "<-/-> cycle | Enter edit url/key | r refresh models | Tab switch | Esc close",
             .jobs => "Up/Down select | x kill -pgid | Tab switch | Esc close",
             .context, .status, .help => "Read-only view (Up/Down scroll) | Tab switch | Esc close",
         });
@@ -984,6 +986,9 @@ pub fn runWithPrompt(
 
     _ = try client.request("initialize", "{}");
     _ = try client.request("session/subscribe", "{\"from_seq\":0}");
+    state.req_provider_get = client.request("provider/get", "{}") catch null;
+    state.req_models_list = client.request("models/list", "{}") catch null;
+    state.req_models_refresh = client.request("models/refresh", "{}") catch null;
     if (initial_prompt) |p| {
         if (p.len > 0) {
             try sendPromptRpc(l0, client, p, &state);
@@ -1037,6 +1042,15 @@ const AppEvent = union(enum) {
     rpc_eof,
 };
 
+const DiscoveredModelInfo = struct {
+    id: []u8,
+    context_window: u32,
+    max_output_tokens: u32,
+    supports_vision: bool,
+    supports_reasoning: bool,
+    discovered: bool,
+};
+
 const TuiAppState = struct {
     no_color: bool,
     theme_mode: ThemeMode,
@@ -1062,19 +1076,128 @@ const TuiAppState = struct {
     ctrl_c_armed: bool = false,
     should_quit: bool = false,
 
+    // Live provider & model discovery state (updated via RPC)
+    models: std.ArrayList(DiscoveredModelInfo) = .empty,
+    selected_model_idx: usize = 0,
+    active_model_buf: [128]u8 = @splat(0),
+    active_model_len: usize = 0,
+    base_url_buf: [256]u8 = @splat(0),
+    base_url_len: usize = 0,
+    has_api_key: bool = false,
+    active_context_window: u32 = 262_144,
+    active_max_output_tokens: u32 = 32_768,
+    active_supports_vision: bool = true,
+    active_supports_reasoning: bool = true,
+    caps_buf: [96]u8 = @splat(0),
+    caps_len: usize = 0,
+
+    // Inline editor inside Config panel (for provider.base_url / provider.api_key)
+    inline_edit_active: bool = false,
+    inline_edit_row: usize = 0,
+    inline_edit_buf: std.ArrayList(u8) = .empty,
+
+    // Outbound JSON-RPC correlation IDs
+    req_provider_get: ?u64 = null,
+    req_provider_set: ?u64 = null,
+    req_models_list: ?u64 = null,
+    req_models_refresh: ?u64 = null,
+    req_model_select: ?u64 = null,
+
     fn init(no_color: bool) TuiAppState {
         const panel = DataPanelState.init();
-        return .{
+        var s: TuiAppState = .{
             .no_color = no_color,
             .theme_mode = resolveTheme(panel.currentTheme(), no_color),
             .panel = panel,
         };
+        s.setActiveModelBuf("qwen-35b");
+        s.setBaseUrlBuf("http://127.0.0.1:8083/v1");
+        s.refreshCapsSummary();
+        return s;
     }
 
     fn deinit(self: *TuiAppState, alloc: std.mem.Allocator) void {
+        self.clearModels(alloc);
+        self.models.deinit(alloc);
+        if (self.inline_edit_buf.items.len > 0) @memset(self.inline_edit_buf.items, 0);
+        self.inline_edit_buf.deinit(alloc);
         self.queue.deinit(alloc);
         self.md.deinit(alloc);
         self.composer.deinit(alloc);
+    }
+
+    fn clearModels(self: *TuiAppState, alloc: std.mem.Allocator) void {
+        for (self.models.items) |m| alloc.free(m.id);
+        self.models.clearRetainingCapacity();
+    }
+
+    fn setActiveModelBuf(self: *TuiAppState, id: []const u8) void {
+        const len = @min(id.len, self.active_model_buf.len);
+        @memcpy(self.active_model_buf[0..len], id[0..len]);
+        self.active_model_len = len;
+    }
+
+    fn activeModel(self: *const TuiAppState) []const u8 {
+        return if (self.active_model_len > 0) self.active_model_buf[0..self.active_model_len] else self.panel.currentModel();
+    }
+
+    fn setBaseUrlBuf(self: *TuiAppState, url: []const u8) void {
+        const len = @min(url.len, self.base_url_buf.len);
+        @memcpy(self.base_url_buf[0..len], url[0..len]);
+        self.base_url_len = len;
+    }
+
+    fn activeBaseUrl(self: *const TuiAppState) []const u8 {
+        return if (self.base_url_len > 0) self.base_url_buf[0..self.base_url_len] else "http://127.0.0.1:8083/v1";
+    }
+
+    fn activeEffortStr(self: *const TuiAppState) []const u8 {
+        if (!self.active_supports_reasoning) return "off";
+        return self.panel.currentEffort();
+    }
+
+    fn refreshCapsSummary(self: *TuiAppState) void {
+        const ctx_k = self.active_context_window / 1000;
+        const out_k = self.active_max_output_tokens / 1000;
+        var w: std.Io.Writer = .fixed(&self.caps_buf);
+        w.print("ctx {d}k · out {d}k · vision:{s} · reason:{s}", .{
+            ctx_k,
+            out_k,
+            if (self.active_supports_vision) "on" else "off",
+            if (self.active_supports_reasoning) "on" else "off",
+        }) catch {};
+        self.caps_len = w.end;
+    }
+
+    fn capsSummary(self: *const TuiAppState) []const u8 {
+        return self.caps_buf[0..self.caps_len];
+    }
+
+    fn setEffortIdxByStr(self: *TuiAppState, eff: []const u8) void {
+        for (self.panel.config_fields[1].options, 0..) |opt, idx| {
+            if (std.mem.eql(u8, opt, eff)) {
+                self.panel.config_fields[1].selected_opt = idx;
+                return;
+            }
+        }
+    }
+
+    fn syncSelectionToActiveModel(self: *TuiAppState) void {
+        const cur = self.activeModel();
+        for (self.models.items, 0..) |m, idx| {
+            if (std.mem.eql(u8, m.id, cur)) {
+                self.selected_model_idx = idx;
+                self.active_context_window = m.context_window;
+                self.active_max_output_tokens = m.max_output_tokens;
+                self.active_supports_vision = m.supports_vision;
+                self.active_supports_reasoning = m.supports_reasoning;
+                if (!m.supports_reasoning) self.setEffortIdxByStr("off");
+                self.refreshCapsSummary();
+                return;
+            }
+        }
+        self.selected_model_idx = 0;
+        self.refreshCapsSummary();
     }
 
     fn setNotice(self: *TuiAppState, msg: []const u8) void {
@@ -1088,15 +1211,18 @@ const TuiAppState = struct {
     }
 };
 
-fn defaultConfigFields() [7]ConfigField {
+fn defaultConfigFields() [10]ConfigField {
     return .{
-        .{ .key = "model", .locked = false, .source = "default", .options = &.{ "qwen-35b", "qwen-fn", "qwen-27b", "inkling" }, .selected_opt = 0 },
-        .{ .key = "effort", .locked = false, .source = "default", .options = &.{ "low", "medium", "high", "xhigh" }, .selected_opt = 3 },
+        .{ .key = "model", .locked = false, .source = "discovered", .options = &.{ "qwen-35b", "qwen-fn", "qwen-27b", "inkling" }, .selected_opt = 0 },
+        .{ .key = "model.effort", .locked = false, .source = "default", .options = &.{ "off", "low", "medium", "high", "xhigh" }, .selected_opt = 4 },
         .{ .key = "permission_mode", .locked = false, .source = "default", .options = &.{ "ask", "accept-edits", "plan", "auto" }, .selected_opt = 0 },
         .{ .key = "tui.theme", .locked = false, .source = "default", .options = &.{ "dark", "light" }, .selected_opt = 0 },
         .{ .key = "input.running_queue_mode", .locked = false, .source = "default", .options = &.{ "follow_up", "steer" }, .selected_opt = 0 },
-        .{ .key = "llm.endpoint", .locked = true, .source = "policy", .options = &.{"http://127.0.0.1:8083/v1"}, .selected_opt = 0 },
         .{ .key = "wal.fsync_mode", .locked = true, .source = "policy", .options = &.{"full_barrier"}, .selected_opt = 0 },
+        .{ .key = "provider.base_url", .locked = false, .editable_text = true, .source = "provider", .options = &.{"http://127.0.0.1:8083/v1"}, .selected_opt = 0 },
+        .{ .key = "provider.api_key", .locked = false, .editable_text = true, .masked = true, .source = "provider", .options = &.{"(not set)"}, .selected_opt = 0 },
+        .{ .key = "provider.auth", .locked = true, .source = "planned", .options = &.{"api_key (oauth planned)"}, .selected_opt = 0 },
+        .{ .key = "model.caps", .locked = true, .source = "discovered", .options = &.{"ctx 262k · out 32k"}, .selected_opt = 0 },
     };
 }
 
@@ -1173,11 +1299,147 @@ fn sendPromptRpc(l0: std.mem.Allocator, client: *serve.Client, prompt: []const u
     state.setNotice("turn sent");
 }
 
+fn applyProviderPayload(state: *TuiAppState, obj: std.json.ObjectMap) void {
+    if (obj.get("base_url")) |v| if (v == .string) state.setBaseUrlBuf(v.string);
+    if (obj.get("has_api_key")) |v| if (v == .bool) {
+        state.has_api_key = v.bool;
+    };
+    if (obj.get("model")) |v| if (v == .string) state.setActiveModelBuf(v.string);
+    if (obj.get("context_window")) |v| if (v == .integer and v.integer > 0) {
+        state.active_context_window = @intCast(v.integer);
+    };
+    if (obj.get("max_output_tokens")) |v| if (v == .integer and v.integer > 0) {
+        state.active_max_output_tokens = @intCast(v.integer);
+    };
+    if (obj.get("supports_vision")) |v| if (v == .bool) {
+        state.active_supports_vision = v.bool;
+    };
+    if (obj.get("supports_reasoning")) |v| if (v == .bool) {
+        state.active_supports_reasoning = v.bool;
+    };
+    if (obj.get("effort")) |v| if (v == .string) state.setEffortIdxByStr(v.string);
+    if (!state.active_supports_reasoning) state.setEffortIdxByStr("off");
+    state.syncSelectionToActiveModel();
+}
+
+fn applyModelsPayload(l0: std.mem.Allocator, state: *TuiAppState, obj: std.json.ObjectMap) !void {
+    if (obj.get("active_model")) |v| if (v == .string) state.setActiveModelBuf(v.string);
+    if (obj.get("active_effort")) |v| if (v == .string) state.setEffortIdxByStr(v.string);
+
+    if (obj.get("models")) |mv| if (mv == .array) {
+        state.clearModels(l0);
+        for (mv.array.items) |item| {
+            if (item != .object) continue;
+            const mobj = item.object;
+            const id = if (mobj.get("id")) |iv| if (iv == .string) iv.string else continue else continue;
+            const ctx: u32 = if (mobj.get("context_window")) |cv| if (cv == .integer and cv.integer > 0) @intCast(cv.integer) else 128_000 else 128_000;
+            const max_out: u32 = if (mobj.get("max_output_tokens")) |ov| if (ov == .integer and ov.integer > 0) @intCast(ov.integer) else 16_384 else 16_384;
+            const vis: bool = if (mobj.get("supports_vision")) |vv| if (vv == .bool) vv.bool else false else false;
+            const reas: bool = if (mobj.get("supports_reasoning")) |rv| if (rv == .bool) rv.bool else false else false;
+            const disc: bool = if (mobj.get("discovered")) |dv| if (dv == .bool) dv.bool else false else false;
+            try state.models.append(l0, .{
+                .id = try l0.dupe(u8, id),
+                .context_window = ctx,
+                .max_output_tokens = max_out,
+                .supports_vision = vis,
+                .supports_reasoning = reas,
+                .discovered = disc,
+            });
+        }
+    };
+    state.syncSelectionToActiveModel();
+}
+
+fn sendModelSelectRpc(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState, model_id: []const u8, effort_opt: ?[]const u8) !void {
+    var w: std.Io.Writer.Allocating = .init(l0);
+    defer w.deinit();
+    try w.writer.writeAll("{\"model\":");
+    try std.json.Stringify.encodeJsonString(model_id, .{}, &w.writer);
+    if (effort_opt) |eff| {
+        try w.writer.writeAll(",\"effort\":");
+        try std.json.Stringify.encodeJsonString(eff, .{}, &w.writer);
+    }
+    try w.writer.writeAll(",\"persist\":true}");
+    state.req_model_select = client.request("model/select", w.written()) catch null;
+}
+
+fn sendProviderSetRpc(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState, base_url: []const u8, api_key: ?[]const u8) !void {
+    var w: std.Io.Writer.Allocating = .init(l0);
+    defer w.deinit();
+    try w.writer.writeAll("{\"base_url\":");
+    try std.json.Stringify.encodeJsonString(base_url, .{}, &w.writer);
+    if (api_key) |k| {
+        try w.writer.writeAll(",\"api_key\":");
+        try std.json.Stringify.encodeJsonString(k, .{}, &w.writer);
+    }
+    try w.writer.writeAll(",\"persist\":true,\"refresh\":true}");
+    state.req_provider_set = client.request("provider/set", w.written()) catch null;
+}
+
 fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve.Client, raw_json: []const u8) !void {
     const parsed = std.json.parseFromSlice(std.json.Value, l0, raw_json, .{ .ignore_unknown_fields = true }) catch return;
     defer parsed.deinit();
     if (parsed.value != .object) return;
     const obj = parsed.value.object;
+
+    if (obj.get("id")) |idv| {
+        if (idv == .integer and idv.integer >= 0) {
+            const resp_id: u64 = @intCast(idv.integer);
+            if (obj.get("error")) |errv| {
+                if (errv == .object) {
+                    const msg = if (errv.object.get("message")) |mv| if (mv == .string) mv.string else "rpc error" else "rpc error";
+                    if (state.req_models_refresh != null and resp_id == state.req_models_refresh.?) {
+                        state.req_models_refresh = null;
+                        state.panel.setStatusSlot("Model refresh failed (check base_url / api_key)");
+                        state.setNotice(msg);
+                    } else if ((state.req_provider_set != null and resp_id == state.req_provider_set.?) or
+                        (state.req_model_select != null and resp_id == state.req_model_select.?))
+                    {
+                        state.panel.setStatusSlot(msg);
+                        state.setNotice(msg);
+                    }
+                }
+                return;
+            }
+            if (obj.get("result")) |resv| {
+                if (resv == .object) {
+                    const robj = resv.object;
+                    if (state.req_provider_get != null and resp_id == state.req_provider_get.?) {
+                        state.req_provider_get = null;
+                        applyProviderPayload(state, robj);
+                    } else if (state.req_model_select != null and resp_id == state.req_model_select.?) {
+                        state.req_model_select = null;
+                        applyProviderPayload(state, robj);
+                        state.panel.setStatusSlot("Model updated");
+                    } else if (state.req_provider_set != null and resp_id == state.req_provider_set.?) {
+                        state.req_provider_set = null;
+                        if (robj.get("provider")) |pv| if (pv == .object) applyProviderPayload(state, pv.object);
+                        if (robj.get("models_info")) |mv| if (mv == .object) try applyModelsPayload(l0, state, mv.object);
+                        const ok_ref = if (robj.get("refreshed")) |rv| if (rv == .bool) rv.bool else false else false;
+                        if (ok_ref) {
+                            state.panel.setStatusSlot("Provider saved & models refreshed");
+                            state.setNotice("provider ready");
+                        } else {
+                            state.panel.setStatusSlot("Provider saved (models refresh offline)");
+                            state.setNotice("provider saved (offline)");
+                        }
+                    } else if (state.req_models_list != null and resp_id == state.req_models_list.?) {
+                        state.req_models_list = null;
+                        try applyModelsPayload(l0, state, robj);
+                    } else if (state.req_models_refresh != null and resp_id == state.req_models_refresh.?) {
+                        state.req_models_refresh = null;
+                        try applyModelsPayload(l0, state, robj);
+                        var msg_buf: [64]u8 = undefined;
+                        var mw: std.Io.Writer = .fixed(&msg_buf);
+                        mw.print("Discovered {d} model(s)", .{state.models.items.len}) catch {};
+                        state.panel.setStatusSlot(msg_buf[0..mw.end]);
+                        state.setNotice("models refreshed");
+                    }
+                }
+            }
+            return;
+        }
+    }
 
     if (obj.get("method")) |mv| {
         if (mv == .string and std.mem.eql(u8, mv.string, "event")) {
@@ -1213,7 +1475,8 @@ fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve.Cli
                 const prompt_tok: u64 = if (p.get("prompt_tokens")) |v| if (v == .integer and v.integer >= 0) @intCast(v.integer) else 0 else 0;
                 const cached_tok: u64 = if (p.get("cached_tokens")) |v| if (v == .integer and v.integer >= 0) @intCast(v.integer) else 0 else 0;
                 if (prompt_tok > 0) {
-                    state.ctx_pct = @intCast(@min(@as(u64, 100), (prompt_tok * 100) / 262144));
+                    const win_tok: u64 = @max(@as(u64, 1), @as(u64, state.active_context_window));
+                    state.ctx_pct = @intCast(@min(@as(u64, 100), (prompt_tok * 100) / win_tok));
                     state.kv_pct = @intCast(@min(@as(u64, 100), (cached_tok * 100) / prompt_tok));
                 }
             } else if (std.mem.eql(u8, ev_type, "done")) {
@@ -1303,16 +1566,69 @@ fn handleKeyPress(
         return;
     }
 
-    // Alt+E: cycle effort
+    // Alt+E: cycle effort (locked to off when active model doesn't support reasoning)
     if (key.matches('e', .{ .alt = true })) {
+        if (!state.active_supports_reasoning) {
+            state.setEffortIdxByStr("off");
+            state.setNotice("effort locked: off (no reasoning)");
+            return;
+        }
         const f = &state.panel.config_fields[1];
         f.selected_opt = (f.selected_opt + 1) % f.options.len;
         state.setNotice(f.value());
+        try sendModelSelectRpc(l0, client, state, state.activeModel(), f.value());
         return;
     }
 
     // Command Data Panel focus capture
     if (state.panel.open) {
+        if (state.panel.tab == .config and state.inline_edit_active) {
+            if (key.matches(vaxis.Key.escape, .{})) {
+                if (state.inline_edit_buf.items.len > 0) @memset(state.inline_edit_buf.items, 0);
+                state.inline_edit_buf.clearRetainingCapacity();
+                state.inline_edit_active = false;
+                state.panel.setStatusSlot("Edit cancelled");
+                return;
+            }
+            if (key.matches(vaxis.Key.enter, .{})) {
+                const edited = std.mem.trim(u8, state.inline_edit_buf.items, " \t\r\n");
+                if (edited.len > 0) {
+                    if (state.inline_edit_row == 6) {
+                        state.setBaseUrlBuf(edited);
+                        try sendProviderSetRpc(l0, client, state, state.activeBaseUrl(), null);
+                        state.panel.setStatusSlot("Updating provider.base_url & refreshing...");
+                    } else if (state.inline_edit_row == 7) {
+                        state.has_api_key = true;
+                        try sendProviderSetRpc(l0, client, state, state.activeBaseUrl(), edited);
+                        state.panel.setStatusSlot("Updating provider.api_key & refreshing...");
+                    }
+                }
+                if (state.inline_edit_buf.items.len > 0) @memset(state.inline_edit_buf.items, 0);
+                state.inline_edit_buf.clearRetainingCapacity();
+                state.inline_edit_active = false;
+                return;
+            }
+            if (key.matches(vaxis.Key.backspace, .{})) {
+                if (state.inline_edit_buf.items.len > 0) {
+                    state.inline_edit_buf.items[state.inline_edit_buf.items.len - 1] = 0;
+                    _ = state.inline_edit_buf.pop();
+                }
+                return;
+            }
+            if (key.text) |txt| {
+                if (txt.len > 0 and !key.mods.ctrl and !key.mods.alt) {
+                    try state.inline_edit_buf.appendSlice(l0, txt);
+                    return;
+                }
+            }
+            if (!key.mods.ctrl and !key.mods.alt and key.codepoint >= 0x20 and key.codepoint < 0xE000) {
+                var u8_buf: [4]u8 = undefined;
+                const u8_len = std.unicode.utf8Encode(key.codepoint, &u8_buf) catch 0;
+                if (u8_len > 0) try state.inline_edit_buf.appendSlice(l0, u8_buf[0..u8_len]);
+            }
+            return;
+        }
+
         if (key.matches(vaxis.Key.escape, .{}) or key.matches('q', .{})) {
             state.panel.open = false;
             return;
@@ -1331,19 +1647,64 @@ fn handleKeyPress(
             return;
         }
         if (state.panel.tab == .config) {
+            if (key.matches('r', .{}) and !key.mods.ctrl and !key.mods.alt) {
+                state.req_models_refresh = client.request("models/refresh", "{}") catch null;
+                state.panel.setStatusSlot("Refreshing /v1/models...");
+                state.setNotice("refreshing models");
+                return;
+            }
+            if (key.matches(vaxis.Key.enter, .{})) {
+                const row = state.panel.config_vp.selected;
+                if (row == 6 or row == 7) {
+                    if (state.inline_edit_buf.items.len > 0) @memset(state.inline_edit_buf.items, 0);
+                    state.inline_edit_buf.clearRetainingCapacity();
+                    if (row == 6) {
+                        try state.inline_edit_buf.appendSlice(l0, state.activeBaseUrl());
+                        state.panel.setStatusSlot("Editing base_url (Enter save | Esc cancel)");
+                    } else {
+                        state.panel.setStatusSlot("Enter API key (Enter save | Esc cancel)");
+                    }
+                    state.inline_edit_row = row;
+                    state.inline_edit_active = true;
+                }
+                return;
+            }
             if (key.matches(vaxis.Key.up, .{}) or key.matches('k', .{})) {
                 state.panel.config_vp.moveUp(state.panel.bodyRows());
             } else if (key.matches(vaxis.Key.down, .{}) or key.matches('j', .{})) {
                 state.panel.config_vp.moveDown(state.panel.bodyRows());
-            } else if (key.matches(vaxis.Key.left, .{})) {
-                if (state.panel.editSelectedConfig(-1) == .theme_changed) {
-                    state.theme_mode = resolveTheme(state.panel.currentTheme(), state.no_color);
-                    state.setNotice(state.panel.config_fields[3].value());
-                }
-            } else if (key.matches(vaxis.Key.right, .{})) {
-                if (state.panel.editSelectedConfig(1) == .theme_changed) {
-                    state.theme_mode = resolveTheme(state.panel.currentTheme(), state.no_color);
-                    state.setNotice(state.panel.config_fields[3].value());
+            } else if (key.matches(vaxis.Key.left, .{}) or key.matches(vaxis.Key.right, .{})) {
+                const delta: i8 = if (key.matches(vaxis.Key.right, .{})) 1 else -1;
+                const row = state.panel.config_vp.selected;
+                if (row == 0 and state.models.items.len > 0) {
+                    const n = state.models.items.len;
+                    state.selected_model_idx = if (delta > 0) (state.selected_model_idx + 1) % n else (state.selected_model_idx + n - 1) % n;
+                    const m = state.models.items[state.selected_model_idx];
+                    state.setActiveModelBuf(m.id);
+                    state.active_context_window = m.context_window;
+                    state.active_max_output_tokens = m.max_output_tokens;
+                    state.active_supports_vision = m.supports_vision;
+                    state.active_supports_reasoning = m.supports_reasoning;
+                    if (!m.supports_reasoning) state.setEffortIdxByStr("off") else if (std.mem.eql(u8, state.panel.currentEffort(), "off")) state.setEffortIdxByStr("high");
+                    state.refreshCapsSummary();
+                    state.panel.setStatusSlot("Model switched");
+                    try sendModelSelectRpc(l0, client, state, state.activeModel(), state.activeEffortStr());
+                } else if (row == 1 and !state.active_supports_reasoning) {
+                    state.setEffortIdxByStr("off");
+                    state.panel.setStatusSlot("Reasoning disabled by active model capabilities");
+                } else {
+                    const outcome = state.panel.editSelectedConfig(delta);
+                    if (outcome == .theme_changed) {
+                        state.theme_mode = resolveTheme(state.panel.currentTheme(), state.no_color);
+                        state.setNotice(state.panel.config_fields[3].value());
+                    } else if (outcome == .updated) {
+                        if (row == 0) {
+                            state.setActiveModelBuf(state.panel.currentModel());
+                            try sendModelSelectRpc(l0, client, state, state.activeModel(), state.activeEffortStr());
+                        } else if (row == 1) {
+                            try sendModelSelectRpc(l0, client, state, state.activeModel(), state.activeEffortStr());
+                        }
+                    }
                 }
             }
         } else if (state.panel.tab.isReadOnly()) {
@@ -1555,6 +1916,35 @@ fn executeSlashCommand(
 ) !void {
     switch (slash.spec.id) {
         .quit => state.should_quit = true,
+        .model => {
+            const arg = std.mem.trim(u8, slash.args, " \t\r\n");
+            if (arg.len == 0) {
+                state.panel.openTab(.config);
+                state.panel.config_vp.selected = 0;
+            } else if (std.mem.eql(u8, arg, "refresh")) {
+                state.req_models_refresh = client.request("models/refresh", "{}") catch null;
+                state.setNotice("refreshing models");
+            } else {
+                state.setActiveModelBuf(arg);
+                state.syncSelectionToActiveModel();
+                try sendModelSelectRpc(l0, client, state, arg, null);
+                state.setNotice("model selected");
+            }
+        },
+        .thinking => {
+            const arg = std.mem.trim(u8, slash.args, " \t\r\n");
+            if (arg.len == 0) {
+                state.panel.openTab(.config);
+                state.panel.config_vp.selected = 1;
+            } else if (!state.active_supports_reasoning) {
+                state.setEffortIdxByStr("off");
+                state.setNotice("effort locked: off");
+            } else {
+                state.setEffortIdxByStr(arg);
+                try sendModelSelectRpc(l0, client, state, state.activeModel(), state.activeEffortStr());
+                state.setNotice(state.activeEffortStr());
+            }
+        },
         .config => state.panel.openTab(.config),
         .context => state.panel.openTab(.context),
         .jobs => state.panel.openTab(.jobs),
@@ -1635,8 +2025,8 @@ fn renderFrame(l0: std.mem.Allocator, vx: *vaxis.Vaxis, tty_w: *std.Io.Writer, s
     const bot_bar = win.child(.{ .x_off = 0, .y_off = bot_y, .width = win.width, .height = 1 });
     bot_bar.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.barStyle() });
     const bot_left = try fa.print(" {s} · {s} · {s}", .{
-        state.panel.currentModel(),
-        state.panel.currentEffort(),
+        state.activeModel(),
+        state.activeEffortStr(),
         state.panel.currentPerm(),
     });
     _ = bot_bar.printSegment(.{ .text = bot_left, .style = tokens.barStyle() }, .{});
@@ -1768,17 +2158,39 @@ fn renderFrame(l0: std.mem.Allocator, vx: *vaxis.Vaxis, tty_w: *std.Io.Writer, s
 
         const rows: usize = if (panel_win.height > 2) panel_win.height - 2 else 1;
         if (state.panel.tab == .config) {
+            state.panel.config_vp.total_items = state.panel.config_fields.len;
             state.panel.config_vp.ensureVisible(rows);
             var r: usize = 0;
             while (r < rows and state.panel.config_vp.scroll_offset + r < state.panel.config_fields.len) : (r += 1) {
                 const i = state.panel.config_vp.scroll_offset + r;
                 const f = state.panel.config_fields[i];
                 const is_sel = (i == state.panel.config_vp.selected);
+                const val_str: []const u8 = if (state.inline_edit_active and state.inline_edit_row == i) blk: {
+                    if (f.masked) {
+                        const stars = try fa.alloc(u8, state.inline_edit_buf.items.len);
+                        @memset(stars, '*');
+                        break :blk try fa.print("[{s}|]", .{stars});
+                    }
+                    break :blk try fa.print("[{s}|]", .{state.inline_edit_buf.items});
+                } else switch (i) {
+                    0 => state.activeModel(),
+                    1 => state.activeEffortStr(),
+                    6 => state.activeBaseUrl(),
+                    7 => if (state.has_api_key) "sk-***REDACTED***" else "(not set)",
+                    9 => state.capsSummary(),
+                    else => f.value(),
+                };
+                const src_tag: []const u8 = if (i == 1 and !state.active_supports_reasoning)
+                    "model-locked"
+                else if (f.locked)
+                    "locked"
+                else
+                    f.source;
                 const row_txt = try fa.print(" {s} {s} = {s} ({s})", .{
                     if (is_sel) "▸" else " ",
                     f.key,
-                    f.value(),
-                    if (f.locked) "locked" else f.source,
+                    val_str,
+                    src_tag,
                 });
                 _ = panel_win.printSegment(.{
                     .text = row_txt,
@@ -2030,4 +2442,70 @@ test "slash command popup filtering, Tab completion, Enter execution, and Ctrl+P
     try std.testing.expect(!state.panel.open);
     try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = 'p', .mods = .{ .ctrl = true } });
     try std.testing.expect(state.panel.open);
+}
+
+test "TUI provider/models RPC hydration, model cycling, effort clamping, and /model refresh" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var state = TuiAppState.init(false);
+    defer state.deinit(gpa);
+
+    var env_map: std.process.Environ.Map = .init(gpa);
+    defer env_map.deinit();
+    var vx = try vaxis.init(io, gpa, &env_map, .{});
+    var null_buf: [64]u8 = undefined;
+    var null_w: std.Io.Writer = .fixed(&null_buf);
+    defer vx.deinit(gpa, &null_w);
+    var client = serve.Client.connectFd(gpa, io, -1);
+
+    // 1. Hydrate provider/get response
+    state.req_provider_get = 10;
+    try handleRpcEvent(gpa, &state, &client, "{\"jsonrpc\":\"2.0\",\"id\":10,\"result\":{\"base_url\":\"https://api.example.com/v1\",\"has_api_key\":true,\"model\":\"gpt-4o-mini\",\"effort\":\"off\",\"context_window\":128000,\"max_output_tokens\":4096,\"supports_vision\":true,\"supports_reasoning\":false}}");
+    try std.testing.expectEqualStrings("https://api.example.com/v1", state.activeBaseUrl());
+    try std.testing.expect(state.has_api_key);
+    try std.testing.expectEqualStrings("gpt-4o-mini", state.activeModel());
+    try std.testing.expectEqualStrings("off", state.activeEffortStr());
+
+    // 2. Hydrate models/list response with 2 distinct models
+    state.req_models_list = 11;
+    try handleRpcEvent(gpa, &state, &client, "{\"jsonrpc\":\"2.0\",\"id\":11,\"result\":{\"active_model\":\"gpt-4o-mini\",\"active_effort\":\"off\",\"models\":[{\"id\":\"gpt-4o-mini\",\"context_window\":128000,\"max_output_tokens\":4096,\"supports_vision\":true,\"supports_reasoning\":false,\"discovered\":true},{\"id\":\"o3-mini\",\"context_window\":200000,\"max_output_tokens\":16384,\"supports_vision\":false,\"supports_reasoning\":true,\"discovered\":true}]}}");
+    try std.testing.expectEqual(@as(usize, 2), state.models.items.len);
+
+    // Effort locked to off when on non-reasoning gpt-4o-mini
+    try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = 'e', .mods = .{ .alt = true } });
+    try std.testing.expectEqualStrings("off", state.activeEffortStr());
+
+    // Open Config panel and cycle model -> o3-mini (enables reasoning & updates caps)
+    state.panel.openTab(.config);
+    state.panel.config_vp.selected = 0;
+    try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = vaxis.Key.right });
+    try std.testing.expectEqualStrings("o3-mini", state.activeModel());
+    try std.testing.expect(state.active_supports_reasoning);
+    try std.testing.expect(!state.active_supports_vision);
+    try std.testing.expectEqualStrings("high", state.activeEffortStr());
+
+    // Inline edit provider.base_url (row 6) -> Enter, append "/custom", Enter saves
+    state.panel.config_vp.selected = 6;
+    try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = vaxis.Key.enter });
+    try std.testing.expect(state.inline_edit_active);
+    state.inline_edit_buf.clearRetainingCapacity();
+    try state.inline_edit_buf.appendSlice(gpa, "http://127.0.0.1:9000/v1");
+    try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = vaxis.Key.enter });
+    try std.testing.expect(!state.inline_edit_active);
+    try std.testing.expectEqualStrings("http://127.0.0.1:9000/v1", state.activeBaseUrl());
+
+    // /model refresh & /model gpt-4o-mini slash commands
+    state.panel.open = false;
+    try executeSlashCommand(gpa, &vx, &null_w, &client, &state, .{
+        .spec = BUILTIN_SLASH_COMMANDS[0],
+        .args = "refresh",
+    });
+    try std.testing.expectEqualStrings("refreshing models", state.notice());
+    try executeSlashCommand(gpa, &vx, &null_w, &client, &state, .{
+        .spec = BUILTIN_SLASH_COMMANDS[0],
+        .args = "gpt-4o-mini",
+    });
+    try std.testing.expectEqualStrings("gpt-4o-mini", state.activeModel());
+    try std.testing.expectEqualStrings("off", state.activeEffortStr());
 }

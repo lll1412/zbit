@@ -242,7 +242,251 @@ pub fn streamChat(
     return error.HttpRateLimited;
 }
 
+pub const DiscoveredModel = struct {
+    id: []u8,
+    owned_by: []u8,
+    context_window: u32 = 128_000,
+    max_output_tokens: u32 = 16_384,
+    supports_vision: bool = false,
+    supports_reasoning: bool = false,
+
+    pub fn deinit(self: *DiscoveredModel, alloc: std.mem.Allocator) void {
+        alloc.free(self.id);
+        alloc.free(self.owned_by);
+    }
+};
+
+pub fn freeDiscoveredModels(alloc: std.mem.Allocator, models: []DiscoveredModel) void {
+    for (models) |*m| m.deinit(alloc);
+    alloc.free(models);
+}
+
+/// 从 OpenAI 兼容 `{base_url}/models` 拉取可用模型列表，并解析或按家族推断上下文窗口、最大输出、视觉与思考能力。
+/// owned_transfer: 返回切片及内部字符串需调用 freeDiscoveredModels(alloc, models) 释放。
+pub fn fetchModels(
+    io: std.Io,
+    pool: *net.ConnPool,
+    alloc: std.mem.Allocator,
+    base_url: []const u8,
+    api_key: []const u8,
+) ![]DiscoveredModel {
+    _ = io;
+    const url = try buildModelsUrl(alloc, base_url);
+    defer alloc.free(url);
+    const uri = try std.Uri.parse(url);
+
+    const auth_val: ?[]u8 = if (api_key.len > 0)
+        try alloc.print("Bearer {s}", .{api_key})
+    else
+        null;
+    defer if (auth_val) |av| alloc.free(av);
+
+    const auth_hdr: std.http.Client.Request.Headers.Value = if (auth_val) |av|
+        .{ .override = av }
+    else
+        .omit;
+
+    var request = try pool.client.request(.GET, uri, .{
+        .redirect_behavior = .unhandled,
+        .headers = .{
+            .authorization = auth_hdr,
+            .accept_encoding = .{ .override = "identity" },
+        },
+        .extra_headers = &.{.{ .name = "accept", .value = "application/json" }},
+    });
+    defer request.deinit();
+
+    try request.sendBodiless();
+
+    var redirect_buf: [1024]u8 = undefined;
+    var response = try request.receiveHead(&redirect_buf);
+
+    if (response.head.status == .unauthorized or response.head.status == .forbidden) {
+        return error.Unauthorized;
+    }
+    if (response.head.status != .ok) {
+        return error.HttpUnexpectedStatus;
+    }
+
+    var transfer_buf: [16 * 1024]u8 = undefined;
+    const body_reader = response.reader(&transfer_buf);
+    var body_w: std.Io.Writer.Allocating = .init(alloc);
+    defer body_w.deinit();
+
+    const max_body: usize = 4 * 1024 * 1024;
+    while (body_w.written().len < max_body) {
+        var chunk_buf: [8192]u8 = undefined;
+        const n = body_reader.readSliceShort(&chunk_buf) catch return error.HttpBodyReadFailed;
+        if (n == 0) break;
+        try body_w.writer.writeAll(chunk_buf[0..n]);
+    }
+
+    return parseModelsResponse(alloc, body_w.written());
+}
+
 // ════════════════ § 2 内部组装、解析与测试 ════════════════
+
+fn buildModelsUrl(alloc: std.mem.Allocator, base: []const u8) ![]u8 {
+    const trimmed = std.mem.trimEnd(u8, base, "/");
+    if (std.mem.endsWith(u8, trimmed, "/models")) return alloc.dupe(u8, trimmed);
+    return alloc.print("{s}/models", .{trimmed});
+}
+
+fn parseModelsResponse(alloc: std.mem.Allocator, json_bytes: []const u8) ![]DiscoveredModel {
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, json_bytes, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+
+    const arr_items: []const std.json.Value = switch (parsed.value) {
+        .object => |obj| blk: {
+            if (obj.get("data")) |dv| if (dv == .array) break :blk dv.array.items;
+            if (obj.get("models")) |mv| if (mv == .array) break :blk mv.array.items;
+            return error.InvalidModelsResponse;
+        },
+        .array => |arr| arr.items,
+        else => return error.InvalidModelsResponse,
+    };
+
+    var out: std.ArrayList(DiscoveredModel) = .empty;
+    errdefer {
+        for (out.items) |*m| m.deinit(alloc);
+        out.deinit(alloc);
+    }
+
+    for (arr_items) |entry| {
+        if (entry != .object) continue;
+        const obj = entry.object;
+        const id_raw = if (obj.get("id")) |iv| if (iv == .string) iv.string else continue else continue;
+        if (id_raw.len == 0) continue;
+
+        const owned_by_raw = if (obj.get("owned_by")) |ov| if (ov == .string) ov.string else "" else "";
+
+        const id_dup = try alloc.dupe(u8, id_raw);
+        errdefer alloc.free(id_dup);
+        const owner_dup = try alloc.dupe(u8, owned_by_raw);
+        errdefer alloc.free(owner_dup);
+
+        const caps = extractModelCapabilities(obj, id_raw);
+        try out.append(alloc, .{
+            .id = id_dup,
+            .owned_by = owner_dup,
+            .context_window = caps.context_window,
+            .max_output_tokens = caps.max_output_tokens,
+            .supports_vision = caps.supports_vision,
+            .supports_reasoning = caps.supports_reasoning,
+        });
+    }
+
+    return out.toOwnedSlice(alloc);
+}
+
+fn getJsonU32(obj: std.json.ObjectMap, key: []const u8) ?u32 {
+    if (obj.get(key)) |v| switch (v) {
+        .integer => |iv| if (iv > 0 and iv <= std.math.maxInt(u32)) return @intCast(iv),
+        else => {},
+    };
+    return null;
+}
+
+fn getJsonBool(obj: std.json.ObjectMap, key: []const u8) ?bool {
+    if (obj.get(key)) |v| switch (v) {
+        .bool => |bv| return bv,
+        else => {},
+    };
+    return null;
+}
+
+fn arrayContainsStr(arr: []const std.json.Value, needle: []const u8) bool {
+    for (arr) |item| {
+        if (item == .string and std.ascii.eqlIgnoreCase(item.string, needle)) return true;
+    }
+    return false;
+}
+
+fn extractModelCapabilities(obj: std.json.ObjectMap, model_id: []const u8) struct {
+    context_window: u32,
+    max_output_tokens: u32,
+    supports_vision: bool,
+    supports_reasoning: bool,
+} {
+    var ctx_opt: ?u32 = getJsonU32(obj, "context_window") orelse
+        getJsonU32(obj, "context_length") orelse
+        getJsonU32(obj, "max_model_len") orelse
+        getJsonU32(obj, "n_ctx");
+    if (ctx_opt == null) {
+        if (obj.get("meta")) |mv| if (mv == .object) {
+            ctx_opt = getJsonU32(mv.object, "n_ctx_train") orelse getJsonU32(mv.object, "context_window");
+        };
+    }
+
+    var out_opt: ?u32 = getJsonU32(obj, "max_output_tokens") orelse
+        getJsonU32(obj, "max_completion_tokens");
+    if (out_opt == null) {
+        if (obj.get("top_provider")) |tp| if (tp == .object) {
+            out_opt = getJsonU32(tp.object, "max_completion_tokens") orelse getJsonU32(tp.object, "max_output_tokens");
+        };
+    }
+
+    var vision_opt: ?bool = getJsonBool(obj, "supports_vision") orelse
+        getJsonBool(obj, "vision") orelse
+        getJsonBool(obj, "multimodal");
+    if (vision_opt == null) {
+        if (obj.get("capabilities")) |cv| if (cv == .object) {
+            vision_opt = getJsonBool(cv.object, "vision") orelse getJsonBool(cv.object, "supports_vision");
+        };
+    }
+    if (vision_opt == null) {
+        if (obj.get("architecture")) |av| if (av == .object) {
+            if (av.object.get("input_modalities")) |im| if (im == .array) {
+                vision_opt = arrayContainsStr(im.array.items, "image");
+            };
+        };
+    }
+    if (vision_opt == null) {
+        if (obj.get("modalities")) |mm| if (mm == .array) {
+            vision_opt = arrayContainsStr(mm.array.items, "image") or arrayContainsStr(mm.array.items, "vision");
+        };
+    }
+
+    var reason_opt: ?bool = getJsonBool(obj, "supports_reasoning") orelse
+        getJsonBool(obj, "supports_reasoning_effort") orelse
+        getJsonBool(obj, "reasoning");
+    if (reason_opt == null) {
+        if (obj.get("capabilities")) |cv| if (cv == .object) {
+            reason_opt = getJsonBool(cv.object, "reasoning") orelse getJsonBool(cv.object, "supports_reasoning");
+        };
+    }
+    if (reason_opt == null) {
+        if (obj.get("supported_parameters")) |sp| if (sp == .array) {
+            if (arrayContainsStr(sp.array.items, "reasoning_effort") or arrayContainsStr(sp.array.items, "reasoning")) {
+                reason_opt = true;
+            }
+        };
+    }
+
+    const is_qwen = std.ascii.findIgnoreCase(model_id, "qwen") != null;
+    const is_gpt5 = std.ascii.findIgnoreCase(model_id, "gpt-5") != null;
+    const is_o_series = std.ascii.startsWithIgnoreCase(model_id, "o1") or
+        std.ascii.startsWithIgnoreCase(model_id, "o3") or
+        std.ascii.startsWithIgnoreCase(model_id, "o4");
+    const is_r1 = std.ascii.findIgnoreCase(model_id, "r1") != null or std.ascii.findIgnoreCase(model_id, "thinking") != null;
+
+    const default_ctx: u32 = if (is_qwen or is_gpt5) 262_144 else if (is_o_series) 200_000 else 128_000;
+    const default_out: u32 = if (is_qwen or is_gpt5 or is_o_series) 32_768 else 16_384;
+    const default_vision: bool = is_qwen or is_gpt5 or
+        std.ascii.findIgnoreCase(model_id, "4o") != null or
+        std.ascii.findIgnoreCase(model_id, "vision") != null or
+        std.ascii.findIgnoreCase(model_id, "-vl") != null or
+        std.ascii.findIgnoreCase(model_id, "gemini") != null or
+        std.ascii.findIgnoreCase(model_id, "claude") != null;
+    const default_reason: bool = is_qwen or is_gpt5 or is_o_series or is_r1;
+
+    return .{
+        .context_window = ctx_opt orelse default_ctx,
+        .max_output_tokens = out_opt orelse default_out,
+        .supports_vision = vision_opt orelse default_vision,
+        .supports_reasoning = reason_opt orelse default_reason,
+    };
+}
 
 fn parseRetryAfterMs(head: std.http.Client.Response.Head, policy: RetryPolicy) u32 {
     var it = head.iterateHeaders();
@@ -683,4 +927,80 @@ test "streamChat handles 429 Retry-After, 400 ContextOverflow, and finish_reason
     try std.testing.expect(rlen.err == null);
     try std.testing.expect(rlen.saw_discarded_trunc);
     try std.testing.expect(!rlen.saw_tool_ready);
+}
+
+const MockModelsServer = struct {
+    io: std.Io,
+    server: std.Io.net.Server,
+    saw_auth: bool = false,
+
+    fn serveTask(self: *MockModelsServer) void {
+        self.serve() catch {};
+    }
+
+    fn serve(self: *MockModelsServer) !void {
+        const stream = try self.server.accept(self.io);
+        defer stream.close(self.io);
+
+        var rbuf: [4096]u8 = undefined;
+        var r = stream.reader(self.io, &rbuf);
+        var wbuf: [4096]u8 = undefined;
+        var w = stream.writer(self.io, &wbuf);
+
+        while (try r.interface.takeDelimiter('\n')) |raw| {
+            const line = std.mem.trimEnd(u8, raw, "\r");
+            if (line.len == 0) break;
+            if (std.ascii.eqlIgnoreCase(line, "Authorization: Bearer sk-test-key")) {
+                self.saw_auth = true;
+            }
+        }
+
+        const body =
+            "{\"object\":\"list\",\"data\":[" ++
+            "{\"id\":\"qwen3.5-35b-a3b\",\"owned_by\":\"basalt\",\"context_window\":262144,\"max_output_tokens\":32768,\"supports_vision\":true,\"supports_reasoning\":true}," ++
+            "{\"id\":\"llama-3.1-8b\",\"owned_by\":\"local\",\"context_window\":32768,\"max_output_tokens\":4096,\"supports_vision\":false,\"supports_reasoning\":false}" ++
+            "]}";
+        try w.interface.print(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+            .{ body.len, body },
+        );
+        try w.interface.flush();
+    }
+};
+
+test "fetchModels queries /v1/models with Bearer key and parses per-model capabilities" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    const listen_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var server = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+
+    const base_url = try gpa.print("http://127.0.0.1:{d}/v1", .{server.socket.address.getPort()});
+    defer gpa.free(base_url);
+
+    var mock: MockModelsServer = .{ .io = io, .server = server };
+    var group: std.Io.Group = .init;
+    try group.concurrent(io, MockModelsServer.serveTask, .{&mock});
+
+    var pool = try initConnPool(gpa, io);
+    defer pool.deinit();
+
+    const models = try fetchModels(io, &pool, gpa, base_url, "sk-test-key");
+    defer freeDiscoveredModels(gpa, models);
+    try group.await(io);
+
+    try std.testing.expect(mock.saw_auth);
+    try std.testing.expectEqual(@as(usize, 2), models.len);
+    try std.testing.expectEqualStrings("qwen3.5-35b-a3b", models[0].id);
+    try std.testing.expectEqual(@as(u32, 262144), models[0].context_window);
+    try std.testing.expectEqual(@as(u32, 32768), models[0].max_output_tokens);
+    try std.testing.expect(models[0].supports_vision);
+    try std.testing.expect(models[0].supports_reasoning);
+
+    try std.testing.expectEqualStrings("llama-3.1-8b", models[1].id);
+    try std.testing.expectEqual(@as(u32, 32768), models[1].context_window);
+    try std.testing.expectEqual(@as(u32, 4096), models[1].max_output_tokens);
+    try std.testing.expect(!models[1].supports_vision);
+    try std.testing.expect(!models[1].supports_reasoning);
 }
