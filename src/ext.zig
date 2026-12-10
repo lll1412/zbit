@@ -13,6 +13,12 @@ pub const max_memory_index_bytes: usize = 16 * 1024;
 pub const max_skill_body_bytes: usize = 256 * 1024;
 pub const max_context_file_bytes: usize = 256 * 1024;
 pub const redacted_marker: []const u8 = "sk-***REDACTED***";
+pub const default_endpoint_url: []const u8 = "http://127.0.0.1:8083/v1";
+pub const default_model_alias: []const u8 = "qwen-35b";
+pub const default_context_window: u32 = 262_144;
+pub const default_max_output_tokens: u32 = 32_768;
+pub const default_reserve_tokens: u32 = 16_384;
+pub const default_keep_recent_tokens: u32 = 20_000;
 
 pub const ConfigSource = enum(u8) {
     builtin = 0,
@@ -51,8 +57,8 @@ pub const EnvPair = struct {
 pub const ModelProfile = struct {
     alias: []const u8,
     api_model_id: []const u8,
-    context_window: u32 = 262_144,
-    max_output_tokens: u32 = 32_768,
+    context_window: u32 = default_context_window,
+    max_output_tokens: u32 = default_max_output_tokens,
     supports_vision: bool = true,
     supports_reasoning_effort: bool = true,
     endpoint: ?[]const u8 = null, // locked: never overridable from project layer
@@ -100,8 +106,8 @@ pub const ConfigStore = struct {
     permission_mode: PermissionMode = .ask,
     sandbox: SandboxMode = .workspace_write,
     compaction_enabled: bool = true,
-    compaction_reserve_tokens: u32 = 16_384,
-    compaction_keep_recent_tokens: u32 = 20_000,
+    compaction_reserve_tokens: u32 = default_reserve_tokens,
+    compaction_keep_recent_tokens: u32 = default_keep_recent_tokens,
     running_queue_mode: RunningQueueMode = .follow_up,
     tui_theme: TuiTheme = .dark,
     tui_screen_mode: TuiScreenMode = .alt,
@@ -118,8 +124,8 @@ pub const ConfigStore = struct {
         var store: ConfigStore = .{
             .l0 = l0,
             .trusted = trusted,
-            .model = try l0.dupe(u8, "qwen-35b"),
-            .endpoint = try l0.dupe(u8, "http://127.0.0.1:8083/v1"),
+            .model = try l0.dupe(u8, default_model_alias),
+            .endpoint = try l0.dupe(u8, default_endpoint_url),
             .api_key = try l0.dupe(u8, ""),
             .sandbox = if (trusted) .workspace_write else .read_only,
             .hooks_enabled = trusted,
@@ -130,11 +136,11 @@ pub const ConfigStore = struct {
         try store.allow_hosts.append(l0, try l0.dupe(u8, "127.0.0.1"));
 
         const builtin_profiles = [_]ModelProfile{
-            .{ .alias = "qwen-35b", .api_model_id = "qwen-35b", .context_window = 262_144, .max_output_tokens = 32_768, .supports_vision = true, .supports_reasoning_effort = true, .source = .builtin },
-            .{ .alias = "qwen-fn", .api_model_id = "qwen-flash", .context_window = 262_144, .max_output_tokens = 32_768, .supports_vision = true, .supports_reasoning_effort = true, .source = .builtin },
-            .{ .alias = "qwen-flash", .api_model_id = "qwen-flash", .context_window = 262_144, .max_output_tokens = 32_768, .supports_vision = true, .supports_reasoning_effort = true, .source = .builtin },
-            .{ .alias = "qwen-27b", .api_model_id = "qwen-27b", .context_window = 262_144, .max_output_tokens = 32_768, .supports_vision = true, .supports_reasoning_effort = true, .source = .builtin },
-            .{ .alias = "inkling", .api_model_id = "inkling", .context_window = 262_144, .max_output_tokens = 32_768, .supports_vision = true, .supports_reasoning_effort = true, .source = .builtin },
+            .{ .alias = "qwen-35b", .api_model_id = "qwen-35b", .source = .builtin },
+            .{ .alias = "qwen-fn", .api_model_id = "qwen-flash", .source = .builtin },
+            .{ .alias = "qwen-flash", .api_model_id = "qwen-flash", .source = .builtin },
+            .{ .alias = "qwen-27b", .api_model_id = "qwen-27b", .source = .builtin },
+            .{ .alias = "inkling", .api_model_id = "inkling", .source = .builtin },
         };
         for (builtin_profiles) |p| {
             try putModelProfileOwned(&store, p);
@@ -317,11 +323,11 @@ pub const ConfigStore = struct {
         if (std.mem.eql(u8, key, "wal.fsync_mode")) return error.PolicyLocked;
         if (std.mem.eql(u8, key, "model")) {
             if (self.model.len > 0) self.l0.free(self.model);
-            self.model = try self.l0.dupe(u8, "qwen-35b");
+            self.model = try self.l0.dupe(u8, default_model_alias);
             try setProvenance(self, key, .builtin, false);
         } else if (std.mem.eql(u8, key, "llm.endpoint")) {
             if (self.endpoint.len > 0) self.l0.free(self.endpoint);
-            self.endpoint = try self.l0.dupe(u8, "http://127.0.0.1:8083/v1");
+            self.endpoint = try self.l0.dupe(u8, default_endpoint_url);
             try setProvenance(self, key, .builtin, true);
         } else if (std.mem.eql(u8, key, "llm.api_key")) {
             self.l0.free(self.api_key);

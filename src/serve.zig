@@ -26,6 +26,7 @@ pub const RpcErrorCode = struct {
     pub const invalid_request: i32 = -32600;
     pub const method_not_found: i32 = -32601;
     pub const invalid_params: i32 = -32602;
+    pub const internal_error: i32 = -32603;
     pub const policy_denied: i32 = -32003;
     pub const outcome_unknown: i32 = -32005;
     pub const session_locked: i32 = -32008;
@@ -885,7 +886,7 @@ pub const RpcDispatcher = struct {
                 return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.policy_denied, "observer cannot refresh models") };
             }
             _ = self.session.refreshModels() catch |err| {
-                return .{ .response_json = try formatRpcError(l0, id, -32603, @errorName(err)) };
+                return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.internal_error, @errorName(err)) };
             };
             const res_json = try self.session.listModelsJson(l0);
             defer l0.free(res_json);

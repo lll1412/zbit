@@ -826,6 +826,30 @@ pub const ConfigEditOutcome = enum {
     policy_locked,
 };
 
+pub const ConfigFieldId = enum(usize) {
+    model = 0,
+    effort = 1,
+    permission_mode = 2,
+    theme = 3,
+    running_queue_mode = 4,
+    wal_fsync_mode = 5,
+    provider_base_url = 6,
+    provider_api_key = 7,
+    provider_auth = 8,
+    model_caps = 9,
+
+    pub const count = @typeInfo(ConfigFieldId).@"enum".field_names.len;
+
+    pub fn idx(self: ConfigFieldId) usize {
+        return @backingInt(self);
+    }
+
+    pub fn fromIdx(i: usize) ?ConfigFieldId {
+        if (i >= count) return null;
+        return @fromBackingInt(@intCast(i));
+    }
+};
+
 pub const ConfigField = struct {
     key: []const u8,
     locked: bool,
@@ -842,20 +866,32 @@ pub const ConfigField = struct {
 
 /// 固定高度零抖动命令数据专显面板（Tab 切 config/context/jobs/status/help，←/→ 编辑 /config）。
 pub const DataPanelState = struct {
+    const tab_count = @typeInfo(DataPanelTab).@"enum".field_names.len;
+    const panel_fixed_height: u16 = 14;
+    const panel_chrome_rows: u16 = 5;
+
     open: bool = false,
     tab: DataPanelTab = .config,
-    fixed_height: u16 = 14,
-    config_vp: ListViewport = .{ .total_items = 10 },
+    fixed_height: u16 = panel_fixed_height,
+    config_vp: ListViewport = .{ .total_items = ConfigFieldId.count },
     jobs_vp: ListViewport = .{},
     readonly_vp: ListViewport = .{},
     status_slot_buf: [128]u8 = @splat(0),
     status_slot_len: usize = 0,
-    config_fields: [10]ConfigField = defaultConfigFields(),
+    config_fields: [ConfigFieldId.count]ConfigField = defaultConfigFields(),
 
     pub fn init() DataPanelState {
         var s = DataPanelState{};
         s.setStatusSlot("Tab: switch tab | <-/->: edit | Enter: text/key | r: refresh | Esc: close");
         return s;
+    }
+
+    pub fn fieldPtr(self: *DataPanelState, id: ConfigFieldId) *ConfigField {
+        return &self.config_fields[id.idx()];
+    }
+
+    pub fn field(self: *const DataPanelState, id: ConfigFieldId) ConfigField {
+        return self.config_fields[id.idx()];
     }
 
     pub fn openTab(self: *DataPanelState, tab: DataPanelTab) void {
@@ -870,13 +906,13 @@ pub const DataPanelState = struct {
     }
 
     pub fn nextTab(self: *DataPanelState) void {
-        const idx = (@backingInt(self.tab) + 1) % 5;
-        self.openTab(@fromBackingInt(@intCast(idx)));
+        const next_idx = (@backingInt(self.tab) + 1) % tab_count;
+        self.openTab(@fromBackingInt(@intCast(next_idx)));
     }
 
     pub fn prevTab(self: *DataPanelState) void {
-        const idx = (@backingInt(self.tab) + 4) % 5;
-        self.openTab(@fromBackingInt(@intCast(idx)));
+        const prev_idx = (@backingInt(self.tab) + tab_count - 1) % tab_count;
+        self.openTab(@fromBackingInt(@intCast(prev_idx)));
     }
 
     pub fn rendersSelectionCursor(self: *const DataPanelState) bool {
@@ -884,44 +920,42 @@ pub const DataPanelState = struct {
     }
 
     pub fn bodyRows(self: *const DataPanelState) usize {
-        // 1 header + 1 tab bar + 1 fixed status slot + 2 borders = 5 chrome rows
-        return if (self.fixed_height > 5) self.fixed_height - 5 else 1;
+        return if (self.fixed_height > panel_chrome_rows) self.fixed_height - panel_chrome_rows else 1;
     }
 
     pub fn editSelectedConfig(self: *DataPanelState, delta: i8) ConfigEditOutcome {
         self.config_vp.total_items = self.config_fields.len;
         self.config_vp.ensureVisible(self.bodyRows());
-        const field = &self.config_fields[self.config_vp.selected];
-        if (field.locked) {
+        const selected_field = &self.config_fields[self.config_vp.selected];
+        if (selected_field.locked) {
             self.setStatusSlot("-32003 Policy locked: field cannot be modified interactively");
             return .policy_locked;
         }
-        const n = field.options.len;
+        const n = selected_field.options.len;
         if (delta > 0) {
-            field.selected_opt = (field.selected_opt + 1) % n;
+            selected_field.selected_opt = (selected_field.selected_opt + 1) % n;
         } else if (delta < 0) {
-            field.selected_opt = (field.selected_opt + n - 1) % n;
+            selected_field.selected_opt = (selected_field.selected_opt + n - 1) % n;
         }
         self.setStatusSlot("Config updated (live preview)");
-        if (std.mem.eql(u8, field.key, "tui.theme")) return .theme_changed;
+        if (std.mem.eql(u8, selected_field.key, "tui.theme")) return .theme_changed;
         return .updated;
     }
 
     pub fn currentTheme(self: *const DataPanelState) ThemeMode {
-        const val = self.config_fields[3].value();
-        return if (std.mem.eql(u8, val, "light")) .light else .dark;
+        return if (std.mem.eql(u8, self.field(.theme).value(), "light")) .light else .dark;
     }
 
     pub fn currentModel(self: *const DataPanelState) []const u8 {
-        return self.config_fields[0].value();
+        return self.field(.model).value();
     }
 
     pub fn currentEffort(self: *const DataPanelState) []const u8 {
-        return self.config_fields[1].value();
+        return self.field(.effort).value();
     }
 
     pub fn currentPerm(self: *const DataPanelState) []const u8 {
-        return self.config_fields[2].value();
+        return self.field(.permission_mode).value();
     }
 
     pub fn statusSlot(self: *const DataPanelState) []const u8 {
@@ -1110,6 +1144,52 @@ const AppEvent = union(enum) {
     rpc_eof,
 };
 
+const Layout = struct {
+    const min_width: u16 = 20;
+    const min_height: u16 = 4;
+    const top_bar_rows: u16 = 1;
+    const bottom_bar_rows: u16 = 1;
+    const composer_rows: u16 = 1;
+    const chrome_rows: u16 = top_bar_rows + composer_rows + bottom_bar_rows;
+    const composer_margin_x: u16 = 2;
+    const min_margin_width: u16 = 10;
+    const composer_prompt: []const u8 = " > ";
+    const composer_prompt_cols: usize = 3;
+    const timeline_col_offset: u16 = 2;
+    const panel_min_screen_height: u16 = 6;
+    const panel_height: u16 = DataPanelState.panel_fixed_height;
+    const panel_border_rows: u16 = 2;
+    const slash_popup_max_rows: usize = 6;
+    const slash_popup_min_screen_height: u16 = 6;
+    const queue_visible_rows: usize = 4;
+    const fallback_page_rows: usize = 10;
+    const page_scroll_step: isize = 5;
+};
+
+const Telemetry = struct {
+    const default_context_window: u32 = 262_144;
+    const default_max_output_tokens: u32 = 32_768;
+    const fallback_model_ctx: u32 = 128_000;
+    const fallback_model_out: u32 = 16_384;
+    const live_tps_min_ms: i64 = 50;
+    const bytes_per_token: usize = 4;
+};
+
+const Unicode = struct {
+    const ascii_space: u21 = 0x20;
+    const ascii_del: u21 = 0x7F;
+    const kitty_pua_start: u21 = 0xE000;
+    const kitty_pua_end: u21 = 0xF8FF;
+    const max_scalar: u21 = 0x10FFFF;
+};
+
+const DefaultStrings = struct {
+    const model: []const u8 = "qwen-35b";
+    const base_url: []const u8 = "http://127.0.0.1:8083/v1";
+    const redacted_key: []const u8 = "sk-***REDACTED***";
+    const unset_key: []const u8 = "(not set)";
+};
+
 const DiscoveredModelInfo = struct {
     id: []u8,
     context_window: u32,
@@ -1128,6 +1208,7 @@ const TuiAppState = struct {
     composer: std.ArrayList(u8) = .empty,
     cursor: usize = 0,
     timeline_vp: ListViewport = .{},
+    last_body_rows: usize = Layout.fallback_page_rows,
     slash_popup_vp: ListViewport = .{},
     slash_popup_dismissed: bool = false,
     auto_scroll: bool = true,
@@ -1159,8 +1240,8 @@ const TuiAppState = struct {
     base_url_buf: [256]u8 = @splat(0),
     base_url_len: usize = 0,
     has_api_key: bool = false,
-    active_context_window: u32 = 262_144,
-    active_max_output_tokens: u32 = 32_768,
+    active_context_window: u32 = Telemetry.default_context_window,
+    active_max_output_tokens: u32 = Telemetry.default_max_output_tokens,
     active_supports_vision: bool = true,
     active_supports_reasoning: bool = true,
     caps_buf: [96]u8 = @splat(0),
@@ -1168,7 +1249,7 @@ const TuiAppState = struct {
 
     // Inline editor inside Config panel (for provider.base_url / provider.api_key)
     inline_edit_active: bool = false,
-    inline_edit_row: usize = 0,
+    inline_edit_field: ?ConfigFieldId = null,
     inline_edit_buf: std.ArrayList(u8) = .empty,
 
     // Outbound JSON-RPC correlation IDs
@@ -1187,8 +1268,8 @@ const TuiAppState = struct {
             .theme_mode = resolveTheme(panel.currentTheme(), no_color),
             .panel = panel,
         };
-        s.setActiveModelBuf("qwen-35b");
-        s.setBaseUrlBuf("http://127.0.0.1:8083/v1");
+        s.setActiveModelBuf(DefaultStrings.model);
+        s.setBaseUrlBuf(DefaultStrings.base_url);
         s.refreshCapsSummary();
         return s;
     }
@@ -1225,7 +1306,7 @@ const TuiAppState = struct {
     }
 
     fn activeBaseUrl(self: *const TuiAppState) []const u8 {
-        return if (self.base_url_len > 0) self.base_url_buf[0..self.base_url_len] else "http://127.0.0.1:8083/v1";
+        return if (self.base_url_len > 0) self.base_url_buf[0..self.base_url_len] else DefaultStrings.base_url;
     }
 
     fn activeEffortStr(self: *const TuiAppState) []const u8 {
@@ -1251,9 +1332,10 @@ const TuiAppState = struct {
     }
 
     fn setEffortIdxByStr(self: *TuiAppState, eff: []const u8) void {
-        for (self.panel.config_fields[1].options, 0..) |opt, idx| {
+        const ef = self.panel.fieldPtr(.effort);
+        for (ef.options, 0..) |opt, idx| {
             if (std.mem.eql(u8, opt, eff)) {
-                self.panel.config_fields[1].selected_opt = idx;
+                ef.selected_opt = idx;
                 return;
             }
         }
@@ -1288,16 +1370,16 @@ const TuiAppState = struct {
     }
 };
 
-fn defaultConfigFields() [10]ConfigField {
+fn defaultConfigFields() [ConfigFieldId.count]ConfigField {
     return .{
-        .{ .key = "model", .locked = false, .source = "discovered", .options = &.{ "qwen-35b", "qwen-fn", "qwen-27b", "inkling" }, .selected_opt = 0 },
+        .{ .key = "model", .locked = false, .source = "discovered", .options = &.{ DefaultStrings.model, "qwen-fn", "qwen-27b", "inkling" }, .selected_opt = 0 },
         .{ .key = "model.effort", .locked = false, .source = "default", .options = &.{ "off", "low", "medium", "high", "xhigh" }, .selected_opt = 4 },
         .{ .key = "permission_mode", .locked = false, .source = "default", .options = &.{ "ask", "accept-edits", "plan", "auto" }, .selected_opt = 0 },
         .{ .key = "tui.theme", .locked = false, .source = "default", .options = &.{ "dark", "light" }, .selected_opt = 0 },
         .{ .key = "input.running_queue_mode", .locked = false, .source = "default", .options = &.{ "follow_up", "steer" }, .selected_opt = 0 },
         .{ .key = "wal.fsync_mode", .locked = true, .source = "policy", .options = &.{"full_barrier"}, .selected_opt = 0 },
-        .{ .key = "provider.base_url", .locked = false, .editable_text = true, .source = "provider", .options = &.{"http://127.0.0.1:8083/v1"}, .selected_opt = 0 },
-        .{ .key = "provider.api_key", .locked = false, .editable_text = true, .masked = true, .source = "provider", .options = &.{"(not set)"}, .selected_opt = 0 },
+        .{ .key = "provider.base_url", .locked = false, .editable_text = true, .source = "provider", .options = &.{DefaultStrings.base_url}, .selected_opt = 0 },
+        .{ .key = "provider.api_key", .locked = false, .editable_text = true, .masked = true, .source = "provider", .options = &.{DefaultStrings.unset_key}, .selected_opt = 0 },
         .{ .key = "provider.auth", .locked = true, .source = "planned", .options = &.{"api_key (oauth planned)"}, .selected_opt = 0 },
         .{ .key = "model.caps", .locked = true, .source = "discovered", .options = &.{"ctx 262k · out 32k"}, .selected_opt = 0 },
     };
@@ -1370,10 +1452,26 @@ fn nowTuiMs(io: std.Io) i64 {
 }
 
 fn isPrintableUnicodeScalar(cp: u21) bool {
-    if (cp < 0x20 or cp == 0x7F) return false;
-    if (cp >= 0xE000 and cp <= 0xF8FF) return false; // Kitty / Private Use Area key codes
-    if (cp > 0x10FFFF) return false; // excludes vaxis.Key.multicodepoint
+    if (cp < Unicode.ascii_space or cp == Unicode.ascii_del) return false;
+    if (cp >= Unicode.kitty_pua_start and cp <= Unicode.kitty_pua_end) return false;
+    if (cp > Unicode.max_scalar) return false;
     return true;
+}
+
+fn isAllowedInlineByte(b: u8) bool {
+    return b >= Unicode.ascii_space and b != Unicode.ascii_del;
+}
+
+fn updateLiveStreamTps(state: *TuiAppState, delta_len: usize) void {
+    const io = state.io_opt orelse return;
+    const now = nowTuiMs(io);
+    if (state.turn_start_ms == 0) state.turn_start_ms = now;
+    state.stream_bytes += delta_len;
+    const dt = now - state.turn_start_ms;
+    if (dt >= Telemetry.live_tps_min_ms) {
+        const est_tok = @max(@as(u64, 1), (state.stream_bytes + (Telemetry.bytes_per_token - 1)) / Telemetry.bytes_per_token);
+        state.tok_per_sec = @intCast((est_tok * 1000) / @as(u64, @intCast(dt)));
+    }
 }
 
 fn insertSanitizedText(l0: std.mem.Allocator, state: *TuiAppState, raw_txt: []const u8) !void {
@@ -1474,15 +1572,15 @@ fn setFieldOptionByStr(field: *ConfigField, val: []const u8) void {
 
 fn applyConfigPayload(state: *TuiAppState, obj: std.json.ObjectMap) void {
     if (obj.get("tui_theme")) |v| if (v == .string) {
-        setFieldOptionByStr(&state.panel.config_fields[3], v.string);
+        setFieldOptionByStr(state.panel.fieldPtr(.theme), v.string);
         state.theme_mode = resolveTheme(state.panel.currentTheme(), state.no_color);
     };
     if (obj.get("permission_mode")) |v| if (v == .string) {
         const norm = if (std.mem.eql(u8, v.string, "accept_edits")) "accept-edits" else v.string;
-        setFieldOptionByStr(&state.panel.config_fields[2], norm);
+        setFieldOptionByStr(state.panel.fieldPtr(.permission_mode), norm);
     };
     if (obj.get("running_queue_mode")) |v| if (v == .string) {
-        setFieldOptionByStr(&state.panel.config_fields[4], v.string);
+        setFieldOptionByStr(state.panel.fieldPtr(.running_queue_mode), v.string);
         state.queue.default_mode = if (std.mem.eql(u8, v.string, "steer")) .steer else .follow_up;
     };
     if (obj.get("trusted")) |v| if (v == .bool) {
@@ -1514,8 +1612,8 @@ fn applyModelsPayload(l0: std.mem.Allocator, state: *TuiAppState, obj: std.json.
             if (item != .object) continue;
             const mobj = item.object;
             const id = if (mobj.get("id")) |iv| if (iv == .string) iv.string else continue else continue;
-            const ctx: u32 = if (mobj.get("context_window")) |cv| if (cv == .integer and cv.integer > 0) @intCast(cv.integer) else 128_000 else 128_000;
-            const max_out: u32 = if (mobj.get("max_output_tokens")) |ov| if (ov == .integer and ov.integer > 0) @intCast(ov.integer) else 16_384 else 16_384;
+            const ctx: u32 = if (mobj.get("context_window")) |cv| if (cv == .integer and cv.integer > 0) @intCast(cv.integer) else Telemetry.fallback_model_ctx else Telemetry.fallback_model_ctx;
+            const max_out: u32 = if (mobj.get("max_output_tokens")) |ov| if (ov == .integer and ov.integer > 0) @intCast(ov.integer) else Telemetry.fallback_model_out else Telemetry.fallback_model_out;
             const vis: bool = if (mobj.get("supports_vision")) |vv| if (vv == .bool) vv.bool else false else false;
             const reas: bool = if (mobj.get("supports_reasoning")) |rv| if (rv == .bool) rv.bool else false else false;
             const disc: bool = if (mobj.get("discovered")) |dv| if (dv == .bool) dv.bool else false else false;
@@ -1643,30 +1741,12 @@ fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve.Cli
             if (std.mem.eql(u8, ev_type, "text_delta")) {
                 if (p.get("text")) |tv| if (tv == .string) {
                     try state.md.feedText(l0, tv.string);
-                    if (state.io_opt) |io| {
-                        const now = nowTuiMs(io);
-                        if (state.turn_start_ms == 0) state.turn_start_ms = now;
-                        state.stream_bytes += tv.string.len;
-                        const dt = now - state.turn_start_ms;
-                        if (dt >= 50) {
-                            const est_tok = @max(@as(u64, 1), (state.stream_bytes + 3) / 4);
-                            state.tok_per_sec = @intCast((est_tok * 1000) / @as(u64, @intCast(dt)));
-                        }
-                    }
+                    updateLiveStreamTps(state, tv.string.len);
                 };
             } else if (std.mem.eql(u8, ev_type, "reasoning_delta")) {
                 if (p.get("reasoning")) |rv| if (rv == .string) {
                     try state.md.feedThinking(l0, rv.string);
-                    if (state.io_opt) |io| {
-                        const now = nowTuiMs(io);
-                        if (state.turn_start_ms == 0) state.turn_start_ms = now;
-                        state.stream_bytes += rv.string.len;
-                        const dt = now - state.turn_start_ms;
-                        if (dt >= 50) {
-                            const est_tok = @max(@as(u64, 1), (state.stream_bytes + 3) / 4);
-                            state.tok_per_sec = @intCast((est_tok * 1000) / @as(u64, @intCast(dt)));
-                        }
-                    }
+                    updateLiveStreamTps(state, rv.string.len);
                 };
             } else if (std.mem.eql(u8, ev_type, "tool_start")) {
                 const name = if (p.get("name")) |nv| if (nv == .string) nv.string else "tool" else "tool";
@@ -1704,7 +1784,16 @@ fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve.Cli
             } else if (std.mem.eql(u8, ev_type, "done")) {
                 try state.md.flushPending(l0);
                 state.is_running = false;
-                state.setNotice("ready");
+                const ok = if (p.get("ok")) |ov| if (ov == .bool) ov.bool else true else true;
+                const err_msg = if (p.get("err_msg")) |ev| if (ev == .string) ev.string else "" else "";
+                if (!ok and err_msg.len > 0) {
+                    state.setNotice(err_msg);
+                    const err_line = try l0.print("\n[error] {s}\n", .{err_msg});
+                    defer l0.free(err_line);
+                    try state.md.feedText(l0, err_line);
+                } else {
+                    state.setNotice("ready");
+                }
                 if (state.queue.popNextSendable(l0)) |queued| {
                     defer l0.free(queued.text);
                     try sendPromptRpc(l0, client, queued.text, state);
@@ -1782,10 +1871,10 @@ fn handleKeyPress(
 
     // Shift+Tab: cycle permission mode
     if (key.matches(vaxis.Key.tab, .{ .shift = true }) and !state.panel.open) {
-        const f = &state.panel.config_fields[2];
-        f.selected_opt = (f.selected_opt + 1) % f.options.len;
-        state.setNotice(f.value());
-        try sendConfigSetRpc(l0, client, state, "permission_mode", f.value());
+        const perm_field = state.panel.fieldPtr(.permission_mode);
+        perm_field.selected_opt = (perm_field.selected_opt + 1) % perm_field.options.len;
+        state.setNotice(perm_field.value());
+        try sendConfigSetRpc(l0, client, state, "permission_mode", perm_field.value());
         return;
     }
 
@@ -1796,10 +1885,10 @@ fn handleKeyPress(
             state.setNotice("effort locked: off (no reasoning)");
             return;
         }
-        const f = &state.panel.config_fields[1];
-        f.selected_opt = (f.selected_opt + 1) % f.options.len;
-        state.setNotice(f.value());
-        try sendModelSelectRpc(l0, client, state, state.activeModel(), f.value());
+        const effort_field = state.panel.fieldPtr(.effort);
+        effort_field.selected_opt = (effort_field.selected_opt + 1) % effort_field.options.len;
+        state.setNotice(effort_field.value());
+        try sendModelSelectRpc(l0, client, state, state.activeModel(), effort_field.value());
         return;
     }
 
@@ -1810,25 +1899,31 @@ fn handleKeyPress(
                 if (state.inline_edit_buf.items.len > 0) @memset(state.inline_edit_buf.items, 0);
                 state.inline_edit_buf.clearRetainingCapacity();
                 state.inline_edit_active = false;
+                state.inline_edit_field = null;
                 state.panel.setStatusSlot("Edit cancelled");
                 return;
             }
             if (key.matches(vaxis.Key.enter, .{})) {
                 const edited = std.mem.trim(u8, state.inline_edit_buf.items, " \t\r\n");
                 if (edited.len > 0) {
-                    if (state.inline_edit_row == 6) {
-                        state.setBaseUrlBuf(edited);
-                        try sendProviderSetRpc(l0, client, state, state.activeBaseUrl(), null);
-                        state.panel.setStatusSlot("Updating provider.base_url & refreshing...");
-                    } else if (state.inline_edit_row == 7) {
-                        state.has_api_key = true;
-                        try sendProviderSetRpc(l0, client, state, state.activeBaseUrl(), edited);
-                        state.panel.setStatusSlot("Updating provider.api_key & refreshing...");
-                    }
+                    if (state.inline_edit_field) |edit_id| switch (edit_id) {
+                        .provider_base_url => {
+                            state.setBaseUrlBuf(edited);
+                            try sendProviderSetRpc(l0, client, state, state.activeBaseUrl(), null);
+                            state.panel.setStatusSlot("Updating provider.base_url & refreshing...");
+                        },
+                        .provider_api_key => {
+                            state.has_api_key = true;
+                            try sendProviderSetRpc(l0, client, state, state.activeBaseUrl(), edited);
+                            state.panel.setStatusSlot("Updating provider.api_key & refreshing...");
+                        },
+                        else => {},
+                    };
                 }
                 if (state.inline_edit_buf.items.len > 0) @memset(state.inline_edit_buf.items, 0);
                 state.inline_edit_buf.clearRetainingCapacity();
                 state.inline_edit_active = false;
+                state.inline_edit_field = null;
                 return;
             }
             if (key.matches(vaxis.Key.backspace, .{})) {
@@ -1840,7 +1935,7 @@ fn handleKeyPress(
                 return;
             }
             if (key.text) |txt| {
-                if (txt.len > 0 and !key.mods.ctrl and !key.mods.alt and txt[0] >= 0x20 and txt[0] != 0x7F) {
+                if (txt.len > 0 and !key.mods.ctrl and !key.mods.alt and isAllowedInlineByte(txt[0])) {
                     try state.inline_edit_buf.appendSlice(l0, txt);
                     return;
                 }
@@ -1877,19 +1972,21 @@ fn handleKeyPress(
                 state.setNotice("refreshing models");
                 return;
             }
+            const field_id = ConfigFieldId.fromIdx(state.panel.config_vp.selected);
             if (key.matches(vaxis.Key.enter, .{})) {
-                const row = state.panel.config_vp.selected;
-                if (row == 6 or row == 7) {
-                    if (state.inline_edit_buf.items.len > 0) @memset(state.inline_edit_buf.items, 0);
-                    state.inline_edit_buf.clearRetainingCapacity();
-                    if (row == 6) {
-                        try state.inline_edit_buf.appendSlice(l0, state.activeBaseUrl());
-                        state.panel.setStatusSlot("Editing base_url (Enter save | Esc cancel)");
-                    } else {
-                        state.panel.setStatusSlot("Enter API key (Enter save | Esc cancel)");
+                if (field_id) |fid| {
+                    if (fid == .provider_base_url or fid == .provider_api_key) {
+                        if (state.inline_edit_buf.items.len > 0) @memset(state.inline_edit_buf.items, 0);
+                        state.inline_edit_buf.clearRetainingCapacity();
+                        if (fid == .provider_base_url) {
+                            try state.inline_edit_buf.appendSlice(l0, state.activeBaseUrl());
+                            state.panel.setStatusSlot("Editing base_url (Enter save | Esc cancel)");
+                        } else {
+                            state.panel.setStatusSlot("Enter API key (Enter save | Esc cancel)");
+                        }
+                        state.inline_edit_field = fid;
+                        state.inline_edit_active = true;
                     }
-                    state.inline_edit_row = row;
-                    state.inline_edit_active = true;
                 }
                 return;
             }
@@ -1899,8 +1996,7 @@ fn handleKeyPress(
                 state.panel.config_vp.moveDown(state.panel.bodyRows());
             } else if (key.matches(vaxis.Key.left, .{}) or key.matches(vaxis.Key.right, .{})) {
                 const delta: i8 = if (key.matches(vaxis.Key.right, .{})) 1 else -1;
-                const row = state.panel.config_vp.selected;
-                if (row == 0 and state.models.items.len > 0) {
+                if (field_id == .model and state.models.items.len > 0) {
                     const n = state.models.items.len;
                     state.selected_model_idx = if (delta > 0) (state.selected_model_idx + 1) % n else (state.selected_model_idx + n - 1) % n;
                     const m = state.models.items[state.selected_model_idx];
@@ -1913,28 +2009,31 @@ fn handleKeyPress(
                     state.refreshCapsSummary();
                     state.panel.setStatusSlot("Model switched");
                     try sendModelSelectRpc(l0, client, state, state.activeModel(), state.activeEffortStr());
-                } else if (row == 1 and !state.active_supports_reasoning) {
+                } else if (field_id == .effort and !state.active_supports_reasoning) {
                     state.setEffortIdxByStr("off");
                     state.panel.setStatusSlot("Reasoning disabled by active model capabilities");
                 } else {
                     const outcome = state.panel.editSelectedConfig(delta);
                     if (outcome == .theme_changed) {
                         state.theme_mode = resolveTheme(state.panel.currentTheme(), state.no_color);
-                        state.setNotice(state.panel.config_fields[3].value());
-                        try sendConfigSetRpc(l0, client, state, "tui.theme", state.panel.config_fields[3].value());
+                        const tv = state.panel.field(.theme).value();
+                        state.setNotice(tv);
+                        try sendConfigSetRpc(l0, client, state, "tui.theme", tv);
                     } else if (outcome == .updated) {
-                        if (row == 0) {
-                            state.setActiveModelBuf(state.panel.currentModel());
-                            try sendModelSelectRpc(l0, client, state, state.activeModel(), state.activeEffortStr());
-                        } else if (row == 1) {
-                            try sendModelSelectRpc(l0, client, state, state.activeModel(), state.activeEffortStr());
-                        } else if (row == 2) {
-                            try sendConfigSetRpc(l0, client, state, "permission_mode", state.panel.config_fields[2].value());
-                        } else if (row == 4) {
-                            const qm = state.panel.config_fields[4].value();
-                            state.queue.default_mode = if (std.mem.eql(u8, qm, "steer")) .steer else .follow_up;
-                            try sendConfigSetRpc(l0, client, state, "input.running_queue_mode", qm);
-                        }
+                        if (field_id) |fid| switch (fid) {
+                            .model => {
+                                state.setActiveModelBuf(state.panel.currentModel());
+                                try sendModelSelectRpc(l0, client, state, state.activeModel(), state.activeEffortStr());
+                            },
+                            .effort => try sendModelSelectRpc(l0, client, state, state.activeModel(), state.activeEffortStr()),
+                            .permission_mode => try sendConfigSetRpc(l0, client, state, "permission_mode", state.panel.field(.permission_mode).value()),
+                            .running_queue_mode => {
+                                const qm = state.panel.field(.running_queue_mode).value();
+                                state.queue.default_mode = if (std.mem.eql(u8, qm, "steer")) .steer else .follow_up;
+                                try sendConfigSetRpc(l0, client, state, "input.running_queue_mode", qm);
+                            },
+                            else => {},
+                        };
                     }
                 }
             }
@@ -1955,11 +2054,11 @@ fn handleKeyPress(
             return;
         }
         if (key.matches(vaxis.Key.up, .{})) {
-            state.queue.viewport.moveUp(4);
+            state.queue.viewport.moveUp(Layout.queue_visible_rows);
             return;
         }
         if (key.matches(vaxis.Key.down, .{})) {
-            state.queue.viewport.moveDown(4);
+            state.queue.viewport.moveDown(Layout.queue_visible_rows);
             return;
         }
         if (key.matches(vaxis.Key.tab, .{})) {
@@ -1996,14 +2095,14 @@ fn handleKeyPress(
         var matches: [BUILTIN_SLASH_COMMANDS.len]SlashCommandSpec = undefined;
         const mcount = filterSlashCommands(state.composer.items, &matches);
         state.slash_popup_vp.total_items = mcount;
-        state.slash_popup_vp.ensureVisible(6);
+        state.slash_popup_vp.ensureVisible(Layout.slash_popup_max_rows);
 
         if (key.matches(vaxis.Key.up, .{})) {
-            state.slash_popup_vp.moveUp(6);
+            state.slash_popup_vp.moveUp(Layout.slash_popup_max_rows);
             return;
         }
         if (key.matches(vaxis.Key.down, .{})) {
-            state.slash_popup_vp.moveDown(6);
+            state.slash_popup_vp.moveDown(Layout.slash_popup_max_rows);
             return;
         }
         if (key.matches(vaxis.Key.escape, .{})) {
@@ -2088,11 +2187,11 @@ fn handleKeyPress(
     }
     if (key.matches(vaxis.Key.page_up, .{})) {
         state.auto_scroll = false;
-        state.timeline_vp.scrollBy(-5, 10);
+        state.timeline_vp.scrollBy(-Layout.page_scroll_step, state.last_body_rows);
         return;
     }
     if (key.matches(vaxis.Key.page_down, .{})) {
-        state.timeline_vp.scrollBy(5, 10);
+        state.timeline_vp.scrollBy(Layout.page_scroll_step, state.last_body_rows);
         return;
     }
 
@@ -2119,7 +2218,7 @@ fn handleKeyPress(
     }
 
     if (key.text) |txt| {
-        if (txt.len > 0 and !key.mods.ctrl and !key.mods.alt and txt[0] >= 0x20 and txt[0] != 0x7F) {
+        if (txt.len > 0 and !key.mods.ctrl and !key.mods.alt and isAllowedInlineByte(txt[0])) {
             try insertSanitizedText(l0, state, txt);
             return;
         }
@@ -2147,7 +2246,7 @@ fn executeSlashCommand(
             const arg = std.mem.trim(u8, slash.args, " \t\r\n");
             if (arg.len == 0) {
                 state.panel.openTab(.config);
-                state.panel.config_vp.selected = 0;
+                state.panel.config_vp.selected = ConfigFieldId.model.idx();
             } else if (std.mem.eql(u8, arg, "refresh")) {
                 state.req_models_refresh = client.request("models/refresh", "{}") catch null;
                 state.setNotice("refreshing models");
@@ -2162,7 +2261,7 @@ fn executeSlashCommand(
             const arg = std.mem.trim(u8, slash.args, " \t\r\n");
             if (arg.len == 0) {
                 state.panel.openTab(.config);
-                state.panel.config_vp.selected = 1;
+                state.panel.config_vp.selected = ConfigFieldId.effort.idx();
             } else if (!state.active_supports_reasoning) {
                 state.setEffortIdxByStr("off");
                 state.setNotice("effort locked: off");
@@ -2178,16 +2277,17 @@ fn executeSlashCommand(
         .status => state.panel.openTab(.status),
         .help => state.panel.openTab(.help),
         .theme => {
+            const tf = state.panel.fieldPtr(.theme);
             if (std.mem.eql(u8, slash.args, "light")) {
-                state.panel.config_fields[3].selected_opt = 1;
+                tf.selected_opt = 1;
             } else if (std.mem.eql(u8, slash.args, "dark")) {
-                state.panel.config_fields[3].selected_opt = 0;
+                tf.selected_opt = 0;
             } else {
-                state.panel.config_fields[3].selected_opt = (state.panel.config_fields[3].selected_opt + 1) % 2;
+                tf.selected_opt = (tf.selected_opt + 1) % tf.options.len;
             }
             state.theme_mode = resolveTheme(state.panel.currentTheme(), state.no_color);
-            state.setNotice(state.panel.config_fields[3].value());
-            try sendConfigSetRpc(l0, client, state, "tui.theme", state.panel.config_fields[3].value());
+            state.setNotice(tf.value());
+            try sendConfigSetRpc(l0, client, state, "tui.theme", tf.value());
         },
         .compact => {
             var w: std.Io.Writer.Allocating = .init(l0);
@@ -2233,13 +2333,13 @@ fn renderFrame(l0: std.mem.Allocator, vx: *vaxis.Vaxis, tty_w: *std.Io.Writer, s
     const tokens = themeTokens(state.theme_mode);
     const win = vx.window();
     win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.primaryStyle() });
-    if (win.height < 4 or win.width < 20) {
+    if (win.height < Layout.min_height or win.width < Layout.min_width) {
         try vx.render(tty_w);
         return;
     }
 
     // 1. Top status bar (row 0) with single transient notice on right
-    const top_bar = win.child(.{ .x_off = 0, .y_off = 0, .width = win.width, .height = 1 });
+    const top_bar = win.child(.{ .x_off = 0, .y_off = 0, .width = win.width, .height = Layout.top_bar_rows });
     top_bar.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.barStyle() });
     const left_top = try fa.print(" br_1(g{d}) · {s} · alt ", .{
         state.branch_generation,
@@ -2255,9 +2355,9 @@ fn renderFrame(l0: std.mem.Allocator, vx: *vaxis.Vaxis, tty_w: *std.Io.Writer, s
         }, .{ .col_offset = col });
     }
 
-    // 2. Bottom status bar (last row): left `model · effort · perm`, right `ctx% · KV% · tok/s`
-    const bot_y: i17 = @intCast(win.height - 1);
-    const bot_bar = win.child(.{ .x_off = 0, .y_off = bot_y, .width = win.width, .height = 1 });
+    // 2. Bottom status bar (last row): left `model · effort · perm`, right `ctx · KV% · tok/s`
+    const bot_y: i17 = @intCast(win.height - Layout.bottom_bar_rows);
+    const bot_bar = win.child(.{ .x_off = 0, .y_off = bot_y, .width = win.width, .height = Layout.bottom_bar_rows });
     bot_bar.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.barStyle() });
     const bot_left = try fa.print(" {s} · {s} · {s}", .{
         state.activeModel(),
@@ -2287,13 +2387,14 @@ fn renderFrame(l0: std.mem.Allocator, vx: *vaxis.Vaxis, tty_w: *std.Io.Writer, s
     }
 
     // 3. Composer with marginX = 2, paddingX = 1
-    const comp_y: i17 = @intCast(win.height - 2);
-    const margin_x: u16 = if (win.width > 10) 2 else 0;
+    const composer_chrome_from_bottom = Layout.bottom_bar_rows + Layout.composer_rows;
+    const comp_y: i17 = @intCast(win.height - composer_chrome_from_bottom);
+    const margin_x: u16 = if (win.width > Layout.min_margin_width) Layout.composer_margin_x else 0;
     const comp_w: u16 = win.width - (margin_x * 2);
-    const comp_win = win.child(.{ .x_off = @intCast(margin_x), .y_off = comp_y, .width = comp_w, .height = 1 });
+    const comp_win = win.child(.{ .x_off = @intCast(margin_x), .y_off = comp_y, .width = comp_w, .height = Layout.composer_rows });
     comp_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.cardStyle() });
     _ = comp_win.printSegment(.{
-        .text = " > ",
+        .text = Layout.composer_prompt,
         .style = .{ .fg = tokens.accent, .bg = tokens.bg_card, .bold = true },
     }, .{});
     const comp_text = if (state.composer.items.len > 0)
@@ -2306,12 +2407,12 @@ fn renderFrame(l0: std.mem.Allocator, vx: *vaxis.Vaxis, tty_w: *std.Io.Writer, s
             tokens.cardStyle()
         else
             .{ .fg = tokens.fg_muted, .bg = tokens.bg_card },
-    }, .{ .col_offset = 3 });
+    }, .{ .col_offset = Layout.composer_prompt_cols });
 
     // Hardware beam cursor (DECSCUSR 5) positioned by display width (CJK = 2 cols) inside composer
     if (!state.panel.open and !state.queue.focused) {
         const prefix_slice = state.composer.items[0..@min(state.cursor, state.composer.items.len)];
-        const cur_col: u16 = @intCast(@min(@as(usize, comp_w -| 1), 3 + comp_win.gwidth(prefix_slice)));
+        const cur_col: u16 = @intCast(@min(@as(usize, comp_w -| 1), Layout.composer_prompt_cols + comp_win.gwidth(prefix_slice)));
         comp_win.showCursor(cur_col, 0);
         comp_win.setCursorShape(.beam_blink);
     } else {
@@ -2319,9 +2420,10 @@ fn renderFrame(l0: std.mem.Allocator, vx: *vaxis.Vaxis, tty_w: *std.Io.Writer, s
     }
 
     // 4. Main timeline area (committed lines + in-progress streaming buffer)
-    const body_h: u16 = if (win.height > 3) win.height - 3 else 0;
+    const body_h: u16 = if (win.height > Layout.chrome_rows) win.height - Layout.chrome_rows else 0;
     if (body_h > 0) {
-        const body = win.child(.{ .x_off = 0, .y_off = 1, .width = win.width, .height = body_h });
+        state.last_body_rows = body_h;
+        const body = win.child(.{ .x_off = 0, .y_off = Layout.top_bar_rows, .width = win.width, .height = body_h });
         const committed = state.md.lines.items.len;
         const has_pending = state.md.line_buf.items.len > 0;
         const total = committed + @as(usize, if (has_pending) 1 else 0);
@@ -2342,7 +2444,7 @@ fn renderFrame(l0: std.mem.Allocator, vx: *vaxis.Vaxis, tty_w: *std.Io.Writer, s
                     .code_line, .code_fence_open, .code_fence_close => tokens.cardStyle(),
                     else => tokens.primaryStyle(),
                 };
-                _ = body.printSegment(.{ .text = ln.text, .style = style }, .{ .row_offset = row, .col_offset = 2 });
+                _ = body.printSegment(.{ .text = ln.text, .style = style }, .{ .row_offset = row, .col_offset = Layout.timeline_col_offset });
             } else if (has_pending) {
                 const pend_kind = state.md.previewCurrentLine();
                 if (pend_kind == .thinking and !state.show_thinking) continue;
@@ -2351,23 +2453,23 @@ fn renderFrame(l0: std.mem.Allocator, vx: *vaxis.Vaxis, tty_w: *std.Io.Writer, s
                     .code_line, .code_fence_open, .code_fence_close => tokens.cardStyle(),
                     else => tokens.primaryStyle(),
                 };
-                _ = body.printSegment(.{ .text = state.md.line_buf.items, .style = pend_style }, .{ .row_offset = row, .col_offset = 2 });
+                _ = body.printSegment(.{ .text = state.md.line_buf.items, .style = pend_style }, .{ .row_offset = row, .col_offset = Layout.timeline_col_offset });
             }
             row += 1;
         }
     }
 
     // 5. Slash command autocomplete popup right above composer
-    if (isSlashPopupOpen(state) and win.height >= 6) {
+    if (isSlashPopupOpen(state) and win.height >= Layout.slash_popup_min_screen_height) {
         var matches: [BUILTIN_SLASH_COMMANDS.len]SlashCommandSpec = undefined;
         const mcount = filterSlashCommands(state.composer.items, &matches);
         if (mcount > 0) {
-            const max_vis: usize = @min(@as(usize, 6), @as(usize, win.height -| 4));
+            const max_vis: usize = @min(Layout.slash_popup_max_rows, @as(usize, win.height -| (Layout.chrome_rows + 1)));
             const vis_rows: usize = @min(mcount, @max(@as(usize, 1), max_vis));
             state.slash_popup_vp.total_items = mcount;
             state.slash_popup_vp.ensureVisible(vis_rows);
-            const pop_h: u16 = @intCast(vis_rows + 2);
-            const pop_y: i17 = @intCast(win.height - 2 - pop_h);
+            const pop_h: u16 = @intCast(vis_rows + Layout.panel_border_rows);
+            const pop_y: i17 = @intCast(win.height - composer_chrome_from_bottom - pop_h);
             const pop_win = win.child(.{
                 .x_off = @intCast(margin_x),
                 .y_off = pop_y,
@@ -2399,9 +2501,9 @@ fn renderFrame(l0: std.mem.Allocator, vx: *vaxis.Vaxis, tty_w: *std.Io.Writer, s
     }
 
     // 6. Fixed-height Command Data Panel overlay (if open)
-    if (state.panel.open and win.height >= 6) {
-        const ph: u16 = @min(state.panel.fixed_height, win.height -| 3);
-        const py: i17 = @intCast(win.height - 2 - ph);
+    if (state.panel.open and win.height >= Layout.panel_min_screen_height) {
+        const ph: u16 = @min(state.panel.fixed_height, win.height -| Layout.chrome_rows);
+        const py: i17 = @intCast(win.height - composer_chrome_from_bottom - ph);
         const panel_win = win.child(.{
             .x_off = @intCast(margin_x),
             .y_off = py,
@@ -2416,7 +2518,7 @@ fn renderFrame(l0: std.mem.Allocator, vx: *vaxis.Vaxis, tty_w: *std.Io.Writer, s
             .style = .{ .fg = tokens.accent, .bg = tokens.bg_surface, .bold = true },
         }, .{ .row_offset = 0 });
 
-        const rows: usize = if (panel_win.height > 2) panel_win.height - 2 else 1;
+        const rows: usize = if (panel_win.height > Layout.panel_border_rows) panel_win.height - Layout.panel_border_rows else 1;
         if (state.panel.tab == .config) {
             state.panel.config_vp.total_items = state.panel.config_fields.len;
             state.panel.config_vp.ensureVisible(rows);
@@ -2424,23 +2526,25 @@ fn renderFrame(l0: std.mem.Allocator, vx: *vaxis.Vaxis, tty_w: *std.Io.Writer, s
             while (r < rows and state.panel.config_vp.scroll_offset + r < state.panel.config_fields.len) : (r += 1) {
                 const i = state.panel.config_vp.scroll_offset + r;
                 const f = state.panel.config_fields[i];
+                const fid = ConfigFieldId.fromIdx(i);
                 const is_sel = (i == state.panel.config_vp.selected);
-                const val_str: []const u8 = if (state.inline_edit_active and state.inline_edit_row == i) blk: {
+                const is_editing_row = state.inline_edit_active and state.inline_edit_field != null and state.inline_edit_field.?.idx() == i;
+                const val_str: []const u8 = if (is_editing_row) blk: {
                     if (f.masked) {
                         const stars = try fa.alloc(u8, state.inline_edit_buf.items.len);
                         @memset(stars, '*');
                         break :blk try fa.print("[{s}|]", .{stars});
                     }
                     break :blk try fa.print("[{s}|]", .{state.inline_edit_buf.items});
-                } else switch (i) {
-                    0 => state.activeModel(),
-                    1 => state.activeEffortStr(),
-                    6 => state.activeBaseUrl(),
-                    7 => if (state.has_api_key) "sk-***REDACTED***" else "(not set)",
-                    9 => state.capsSummary(),
+                } else if (fid) |field_id| switch (field_id) {
+                    .model => state.activeModel(),
+                    .effort => state.activeEffortStr(),
+                    .provider_base_url => state.activeBaseUrl(),
+                    .provider_api_key => if (state.has_api_key) DefaultStrings.redacted_key else DefaultStrings.unset_key,
+                    .model_caps => state.capsSummary(),
                     else => f.value(),
-                };
-                const src_tag: []const u8 = if (i == 1 and !state.active_supports_reasoning)
+                } else f.value();
+                const src_tag: []const u8 = if (fid == .effort and !state.active_supports_reasoning)
                     "model-locked"
                 else if (f.locked)
                     "locked"
@@ -2850,4 +2954,14 @@ test "TUI CJK UTF-8 input, backspace/arrow navigation, paste, user message displ
     try std.testing.expectEqual(@as(u32, 75), state.kv_pct);
     try std.testing.expectEqual(@as(u32, 4), state.ctx_pct);
     try std.testing.expectEqual(@as(u32, 149), state.tok_per_sec);
+
+    // 4. Failed done event surfaces error message to both notice and timeline
+    try handleRpcEvent(gpa, &state, &client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"done\",\"ok\":false,\"err_msg\":\"Unauthorized\"}}");
+    try std.testing.expect(!state.is_running);
+    try std.testing.expectEqualStrings("Unauthorized", state.notice());
+    var saw_err = false;
+    for (state.md.lines.items) |ln| {
+        if (std.mem.indexOf(u8, ln.text, "[error] Unauthorized") != null) saw_err = true;
+    }
+    try std.testing.expect(saw_err);
 }
