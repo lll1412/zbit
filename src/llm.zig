@@ -49,6 +49,9 @@ pub const TurnStats = struct {
     usage: Usage = .{},
     attempt_id: u64 = 0,
     sse_frames: u32 = 0,
+    elapsed_ms: u64 = 0,
+    decode_ms: u64 = 0,
+    tok_per_sec: f64 = 0,
 };
 
 pub const Delta = union(enum) {
@@ -126,6 +129,7 @@ pub fn streamChat(
 
     while (attempt_idx < max_attempts) : (attempt_idx += 1) {
         const cur_attempt_id = attempt_id + attempt_idx;
+        const attempt_start_ms = nowMs(io);
 
         var request = try pool.client.request(.POST, uri, .{
             .redirect_behavior = .unhandled,
@@ -190,6 +194,7 @@ pub fn streamChat(
         var acc = StreamAcc.init(turn_arena, cur_attempt_id);
         var stats: TurnStats = .{ .attempt_id = cur_attempt_id };
         var saw_done = false;
+        var first_delta_ms: ?i64 = null;
 
         while (true) {
             var eof = false;
@@ -220,6 +225,7 @@ pub fn streamChat(
                             saw_done = true;
                             break;
                         }
+                        if (first_delta_ms == null) first_delta_ms = nowMs(io);
                         try processSseJson(turn_arena, data, &acc, &stats, on_delta, ctx);
                     },
                     .need_more => break,
@@ -228,6 +234,17 @@ pub fn streamChat(
                 }
             }
             if (saw_done or eof) break;
+        }
+
+        const end_ms = nowMs(io);
+        stats.elapsed_ms = @intCast(@max(@as(i64, 1), end_ms - attempt_start_ms));
+        stats.decode_ms = if (first_delta_ms) |fm|
+            @intCast(@max(@as(i64, 1), end_ms - fm))
+        else
+            stats.elapsed_ms;
+        if (stats.tok_per_sec <= 0 and stats.usage.completion_tokens > 0) {
+            stats.tok_per_sec = (@as(f64, @floatFromInt(stats.usage.completion_tokens)) * 1000.0) /
+                @as(f64, @floatFromInt(stats.decode_ms));
         }
 
         if (stats.finish == .length or stats.finish == .content_filter) {
@@ -575,6 +592,10 @@ fn assembleRequestJson(arena: std.mem.Allocator, req: RequestParts) ![]u8 {
     return w.toOwnedSlice();
 }
 
+fn nowMs(io: std.Io) i64 {
+    return @intCast(@divTrunc(std.Io.Timestamp.now(io, .awake).nanoseconds, std.time.ns_per_ms));
+}
+
 fn processSseJson(
     arena: std.mem.Allocator,
     json_bytes: []const u8,
@@ -606,6 +627,11 @@ fn processSseJson(
             if (uo.get("cached_tokens")) |v| if (v == .integer) {
                 stats.usage.cached_tokens = @intCast(@max(0, v.integer));
             };
+            if (stats.usage.cached_tokens == 0) {
+                if (uo.get("prompt_cache_hit_tokens")) |v| if (v == .integer) {
+                    stats.usage.cached_tokens = @intCast(@max(0, v.integer));
+                };
+            }
             if (uo.get("prompt_tokens_details")) |pd| if (pd == .object) {
                 if (pd.object.get("cached_tokens")) |cv| if (cv == .integer) {
                     stats.usage.cached_tokens = @intCast(@max(0, cv.integer));
@@ -618,6 +644,23 @@ fn processSseJson(
         if (tv.object.get("cache_n")) |cn| if (cn == .integer) {
             stats.usage.cache_n = @intCast(@max(0, cn.integer));
         };
+        if (stats.usage.prompt_tokens == 0) {
+            if (tv.object.get("prompt_n")) |pn| if (pn == .integer) {
+                stats.usage.prompt_tokens = @intCast(@max(0, pn.integer));
+            };
+        }
+        if (stats.usage.completion_tokens == 0) {
+            if (tv.object.get("predicted_n")) |pn| if (pn == .integer) {
+                stats.usage.completion_tokens = @intCast(@max(0, pn.integer));
+            };
+        }
+        if (tv.object.get("predicted_per_second")) |pps| {
+            if (pps == .float and pps.float > 0) {
+                stats.tok_per_sec = pps.float;
+            } else if (pps == .integer and pps.integer > 0) {
+                stats.tok_per_sec = @floatFromInt(pps.integer);
+            }
+        }
     };
 
     const choices = if (root.get("choices")) |cv| switch (cv) {
@@ -1003,4 +1046,31 @@ test "fetchModels queries /v1/models with Bearer key and parses per-model capabi
     try std.testing.expectEqual(@as(u32, 4096), models[1].max_output_tokens);
     try std.testing.expect(!models[1].supports_vision);
     try std.testing.expect(!models[1].supports_reasoning);
+}
+
+test "processSseJson extracts prompt_cache_hit_tokens, timings.cache_n, predicted_n, and predicted_per_second" {
+    const gpa = std.testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const Dummy = struct {
+        fn onDelta(_: *anyopaque, _: Delta) !void {}
+    };
+    var acc = StreamAcc.init(arena, 1);
+    var stats: TurnStats = .{ .attempt_id = 1 };
+    var dummy: u8 = 0;
+
+    try processSseJson(
+        arena,
+        "{\"choices\":[],\"usage\":{\"prompt_tokens\":500,\"completion_tokens\":25,\"prompt_cache_hit_tokens\":400},\"timings\":{\"cache_n\":420,\"predicted_per_second\":162.5}}",
+        &acc,
+        &stats,
+        Dummy.onDelta,
+        &dummy,
+    );
+    try std.testing.expectEqual(@as(u64, 500), stats.usage.prompt_tokens);
+    try std.testing.expectEqual(@as(u64, 400), stats.usage.cached_tokens);
+    try std.testing.expectEqual(@as(u64, 420), stats.usage.cache_n);
+    try std.testing.expectApproxEqAbs(@as(f64, 162.5), stats.tok_per_sec, 0.01);
 }

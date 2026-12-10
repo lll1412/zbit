@@ -218,6 +218,7 @@ pub const LineKind = enum {
     thinking,
     blockquote,
     hr,
+    user_message,
 };
 
 pub const RenderedLine = struct {
@@ -305,6 +306,26 @@ pub const MarkdownStreamState = struct {
         if (self.line_buf.items.len > 0) {
             try self.commitLine(alloc);
         }
+    }
+
+    pub fn appendUserMessage(self: *MarkdownStreamState, alloc: std.mem.Allocator, text: []const u8) !void {
+        try self.flushPending(alloc);
+        self.in_thinking = false;
+        self.in_code_fence = false;
+        if (self.lines.items.len > 0) {
+            try self.lines.append(alloc, .{ .kind = .paragraph, .text = try alloc.dupe(u8, "") });
+        }
+        const clean = try sanitizeTerminalText(alloc, text);
+        defer alloc.free(clean);
+
+        var line_idx: usize = 0;
+        var it = std.mem.splitScalar(u8, clean, '\n');
+        while (it.next()) |seg| : (line_idx += 1) {
+            const prefix = if (line_idx == 0) "you › " else "      ";
+            const owned = try alloc.print("{s}{s}", .{ prefix, seg });
+            try self.lines.append(alloc, .{ .kind = .user_message, .text = owned });
+        }
+        try self.lines.append(alloc, .{ .kind = .paragraph, .text = try alloc.dupe(u8, "") });
     }
 
     fn feedRaw(self: *MarkdownStreamState, alloc: std.mem.Allocator, chunk: []const u8) !void {
@@ -622,7 +643,20 @@ pub fn findAtomicAtTokenSpan(text: []const u8, cursor: usize, dir: DeleteDir) ?T
     return null;
 }
 
-/// 在输入框上执行删除：补全关闭时优先按 `@<skill|file>` 原子整块删除，否则常规单字节退格/删除。
+pub fn prevUtf8Boundary(bytes: []const u8, pos: usize) usize {
+    if (pos == 0 or bytes.len == 0) return 0;
+    var i: usize = @min(pos, bytes.len) - 1;
+    while (i > 0 and (bytes[i] & 0xC0) == 0x80) : (i -= 1) {}
+    return i;
+}
+
+pub fn nextUtf8Boundary(bytes: []const u8, pos: usize) usize {
+    if (pos >= bytes.len) return bytes.len;
+    const len = std.unicode.utf8ByteSequenceLength(bytes[pos]) catch 1;
+    return @min(bytes.len, pos + len);
+}
+
+/// 在输入框上执行删除：补全关闭时优先按 `@<skill|file>` 原子整块删除，否则按完整 UTF-8 码点退格/删除。
 pub fn deleteComposerAtCursor(buf: *std.ArrayList(u8), cursor: *usize, dir: DeleteDir, popup_open: bool) bool {
     if (!popup_open) {
         if (findAtomicAtTokenSpan(buf.items, cursor.*, dir)) |span| {
@@ -639,13 +673,25 @@ pub fn deleteComposerAtCursor(buf: *std.ArrayList(u8), cursor: *usize, dir: Dele
     switch (dir) {
         .backspace => {
             if (cursor.* == 0 or buf.items.len == 0) return false;
-            _ = buf.orderedRemove(cursor.* - 1);
-            cursor.* -= 1;
+            const prev = prevUtf8Boundary(buf.items, cursor.*);
+            const remove_len = cursor.* - prev;
+            const tail = buf.items.len - cursor.*;
+            if (tail > 0) {
+                std.mem.copyForwards(u8, buf.items[prev .. prev + tail], buf.items[cursor.*..]);
+            }
+            buf.items.len -= remove_len;
+            cursor.* = prev;
             return true;
         },
         .delete => {
             if (cursor.* >= buf.items.len) return false;
-            _ = buf.orderedRemove(cursor.*);
+            const next = nextUtf8Boundary(buf.items, cursor.*);
+            const remove_len = next - cursor.*;
+            const tail = buf.items.len - next;
+            if (tail > 0) {
+                std.mem.copyForwards(u8, buf.items[cursor.* .. cursor.* + tail], buf.items[next..]);
+            }
+            buf.items.len -= remove_len;
             return true;
         },
     }
@@ -963,7 +1009,16 @@ pub fn runWithPrompt(
         tty.writer().flush() catch {};
     }
 
-    var vx = try vaxis.init(io, l0, env_map, .{});
+    var vx = try vaxis.init(io, l0, env_map, .{
+        .kitty_keyboard_flags = .{
+            .disambiguate = true,
+            .report_events = false,
+            .report_alternate_keys = false,
+            .report_all_as_ctl_seqs = false,
+            .report_text = false,
+        },
+        .system_clipboard_allocator = l0,
+    });
     defer vx.deinit(l0, tty.writer());
 
     var loop: vaxis.Loop(AppEvent) = .init(io, &tty, &vx);
@@ -973,6 +1028,7 @@ pub fn runWithPrompt(
     defer loop.stop();
 
     try vx.enterAltScreen(tty.writer());
+    vx.setBracketedPaste(tty.writer(), true) catch {};
     try vx.queryTerminal(tty.writer(), .fromSeconds(1));
     if (tty.getWinsize()) |ws| {
         vx.resize(l0, tty.writer(), ws) catch {};
@@ -982,6 +1038,7 @@ pub fn runWithPrompt(
     try tty.writer().flush();
 
     var state = TuiAppState.init(no_color);
+    state.io_opt = io;
     defer state.deinit(l0);
 
     _ = try client.request("initialize", "{}");
@@ -1006,6 +1063,7 @@ pub fn runWithPrompt(
         while (loop.tryEvent() catch null) |pending_ev| {
             switch (pending_ev) {
                 .rpc_msg => |msg| client.freeMessage(msg),
+                .paste => |txt| l0.free(txt),
                 else => {},
             }
         }
@@ -1018,6 +1076,12 @@ pub fn runWithPrompt(
         switch (ev) {
             .winsize => |ws| {
                 try vx.resize(l0, tty.writer(), ws);
+            },
+            .paste_start => state.in_paste = true,
+            .paste_end => state.in_paste = false,
+            .paste => |txt| {
+                defer l0.free(txt);
+                try insertSanitizedText(l0, &state, txt);
             },
             .rpc_msg => |msg| {
                 defer client.freeMessage(msg);
@@ -1039,6 +1103,9 @@ pub fn runWithPrompt(
 const AppEvent = union(enum) {
     key_press: vaxis.Key,
     winsize: vaxis.Winsize,
+    paste_start,
+    paste_end,
+    paste: []const u8,
     rpc_msg: serve.RpcMessage,
     rpc_eof,
 };
@@ -1071,6 +1138,13 @@ const TuiAppState = struct {
     ctx_pct: u32 = 0,
     kv_pct: u32 = 0,
     tok_per_sec: u32 = 0,
+    prompt_tokens: u64 = 0,
+    cached_tokens: u64 = 0,
+    completion_tokens: u64 = 0,
+    io_opt: ?std.Io = null,
+    turn_start_ms: i64 = 0,
+    stream_bytes: usize = 0,
+    in_paste: bool = false,
     notice_buf: [96]u8 = @splat(0),
     notice_len: usize = 0,
     esc_count: u8 = 0,
@@ -1291,7 +1365,71 @@ fn rpcReaderTask(client: *serve.Client, loop: *vaxis.Loop(AppEvent), stop_flag: 
     }
 }
 
+fn nowTuiMs(io: std.Io) i64 {
+    return @intCast(@divTrunc(std.Io.Timestamp.now(io, .awake).nanoseconds, std.time.ns_per_ms));
+}
+
+fn isPrintableUnicodeScalar(cp: u21) bool {
+    if (cp < 0x20 or cp == 0x7F) return false;
+    if (cp >= 0xE000 and cp <= 0xF8FF) return false; // Kitty / Private Use Area key codes
+    if (cp > 0x10FFFF) return false; // excludes vaxis.Key.multicodepoint
+    return true;
+}
+
+fn insertSanitizedText(l0: std.mem.Allocator, state: *TuiAppState, raw_txt: []const u8) !void {
+    if (state.panel.open and state.panel.tab == .config and state.inline_edit_active) {
+        for (raw_txt) |b| {
+            if (b < 0x20 or b == 0x7F) continue;
+            try state.inline_edit_buf.append(l0, b);
+        }
+        return;
+    }
+    if (state.panel.open or state.queue.focused) return;
+
+    var clean_buf: std.ArrayList(u8) = .empty;
+    defer clean_buf.deinit(l0);
+    for (raw_txt) |b| {
+        if (b == '\r' or b == '\n' or b == '\t') {
+            try clean_buf.append(l0, ' ');
+        } else if (b < 0x20 or b == 0x7F) {
+            continue;
+        } else {
+            try clean_buf.append(l0, b);
+        }
+    }
+    if (clean_buf.items.len == 0) return;
+
+    try state.composer.insertSlice(l0, state.cursor, clean_buf.items);
+    state.cursor += clean_buf.items.len;
+    state.slash_popup_dismissed = false;
+    state.slash_popup_vp.selected = 0;
+    state.slash_popup_vp.scroll_offset = 0;
+}
+
+fn formatCompactTokens(buf: []u8, count: u64) []const u8 {
+    var w: std.Io.Writer = .fixed(buf);
+    if (count < 1000) {
+        w.print("{d}", .{count}) catch {};
+    } else if (count < 100_000) {
+        const whole_k = count / 1000;
+        const tenths = (count % 1000) / 100;
+        if (tenths > 0) {
+            w.print("{d}.{d}k", .{ whole_k, tenths }) catch {};
+        } else {
+            w.print("{d}k", .{whole_k}) catch {};
+        }
+    } else {
+        w.print("{d}k", .{count / 1000}) catch {};
+    }
+    return buf[0..w.end];
+}
+
 fn sendPromptRpc(l0: std.mem.Allocator, client: *serve.Client, prompt: []const u8, state: *TuiAppState) !void {
+    try state.md.appendUserMessage(l0, prompt);
+    state.auto_scroll = true;
+    state.stream_bytes = 0;
+    state.turn_start_ms = if (state.io_opt) |io| nowTuiMs(io) else 0;
+
     var w: std.Io.Writer.Allocating = .init(l0);
     defer w.deinit();
     try w.writer.writeAll("{\"prompt\":");
@@ -1505,10 +1643,30 @@ fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve.Cli
             if (std.mem.eql(u8, ev_type, "text_delta")) {
                 if (p.get("text")) |tv| if (tv == .string) {
                     try state.md.feedText(l0, tv.string);
+                    if (state.io_opt) |io| {
+                        const now = nowTuiMs(io);
+                        if (state.turn_start_ms == 0) state.turn_start_ms = now;
+                        state.stream_bytes += tv.string.len;
+                        const dt = now - state.turn_start_ms;
+                        if (dt >= 50) {
+                            const est_tok = @max(@as(u64, 1), (state.stream_bytes + 3) / 4);
+                            state.tok_per_sec = @intCast((est_tok * 1000) / @as(u64, @intCast(dt)));
+                        }
+                    }
                 };
             } else if (std.mem.eql(u8, ev_type, "reasoning_delta")) {
                 if (p.get("reasoning")) |rv| if (rv == .string) {
                     try state.md.feedThinking(l0, rv.string);
+                    if (state.io_opt) |io| {
+                        const now = nowTuiMs(io);
+                        if (state.turn_start_ms == 0) state.turn_start_ms = now;
+                        state.stream_bytes += rv.string.len;
+                        const dt = now - state.turn_start_ms;
+                        if (dt >= 50) {
+                            const est_tok = @max(@as(u64, 1), (state.stream_bytes + 3) / 4);
+                            state.tok_per_sec = @intCast((est_tok * 1000) / @as(u64, @intCast(dt)));
+                        }
+                    }
                 };
             } else if (std.mem.eql(u8, ev_type, "tool_start")) {
                 const name = if (p.get("name")) |nv| if (nv == .string) nv.string else "tool" else "tool";
@@ -1524,10 +1682,24 @@ fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve.Cli
             } else if (std.mem.eql(u8, ev_type, "turn_stats")) {
                 const prompt_tok: u64 = if (p.get("prompt_tokens")) |v| if (v == .integer and v.integer >= 0) @intCast(v.integer) else 0 else 0;
                 const cached_tok: u64 = if (p.get("cached_tokens")) |v| if (v == .integer and v.integer >= 0) @intCast(v.integer) else 0 else 0;
+                const cache_n: u64 = if (p.get("cache_n")) |v| if (v == .integer and v.integer >= 0) @intCast(v.integer) else 0 else 0;
+                const comp_tok: u64 = if (p.get("completion_tokens")) |v| if (v == .integer and v.integer >= 0) @intCast(v.integer) else 0 else 0;
+                const elapsed_ms: u64 = if (p.get("elapsed_ms")) |v| if (v == .integer and v.integer > 0) @intCast(v.integer) else 0 else 0;
+                const tps: u64 = if (p.get("tok_per_sec")) |v| if (v == .integer and v.integer >= 0) @intCast(v.integer) else 0 else 0;
+
+                const eff_cached = @max(cached_tok, cache_n);
                 if (prompt_tok > 0) {
+                    state.prompt_tokens = prompt_tok;
+                    state.cached_tokens = eff_cached;
                     const win_tok: u64 = @max(@as(u64, 1), @as(u64, state.active_context_window));
                     state.ctx_pct = @intCast(@min(@as(u64, 100), (prompt_tok * 100) / win_tok));
-                    state.kv_pct = @intCast(@min(@as(u64, 100), (cached_tok * 100) / prompt_tok));
+                    state.kv_pct = @intCast(@min(@as(u64, 100), (eff_cached * 100) / prompt_tok));
+                }
+                if (comp_tok > 0) state.completion_tokens = comp_tok;
+                if (tps > 0) {
+                    state.tok_per_sec = @intCast(tps);
+                } else if (comp_tok > 0 and elapsed_ms > 0) {
+                    state.tok_per_sec = @intCast((comp_tok * 1000) / elapsed_ms);
                 }
             } else if (std.mem.eql(u8, ev_type, "done")) {
                 try state.md.flushPending(l0);
@@ -1661,18 +1833,19 @@ fn handleKeyPress(
             }
             if (key.matches(vaxis.Key.backspace, .{})) {
                 if (state.inline_edit_buf.items.len > 0) {
-                    state.inline_edit_buf.items[state.inline_edit_buf.items.len - 1] = 0;
-                    _ = state.inline_edit_buf.pop();
+                    const prev = prevUtf8Boundary(state.inline_edit_buf.items, state.inline_edit_buf.items.len);
+                    @memset(state.inline_edit_buf.items[prev..], 0);
+                    state.inline_edit_buf.items.len = prev;
                 }
                 return;
             }
             if (key.text) |txt| {
-                if (txt.len > 0 and !key.mods.ctrl and !key.mods.alt) {
+                if (txt.len > 0 and !key.mods.ctrl and !key.mods.alt and txt[0] >= 0x20 and txt[0] != 0x7F) {
                     try state.inline_edit_buf.appendSlice(l0, txt);
                     return;
                 }
             }
-            if (!key.mods.ctrl and !key.mods.alt and key.codepoint >= 0x20 and key.codepoint < 0xE000) {
+            if (!key.mods.ctrl and !key.mods.alt and isPrintableUnicodeScalar(key.codepoint)) {
                 var u8_buf: [4]u8 = undefined;
                 const u8_len = std.unicode.utf8Encode(key.codepoint, &u8_buf) catch 0;
                 if (u8_len > 0) try state.inline_edit_buf.appendSlice(l0, u8_buf[0..u8_len]);
@@ -1906,11 +2079,11 @@ fn handleKeyPress(
         return;
     }
     if (key.matches(vaxis.Key.left, .{}) and state.cursor > 0) {
-        state.cursor -= 1;
+        state.cursor = prevUtf8Boundary(state.composer.items, state.cursor);
         return;
     }
     if (key.matches(vaxis.Key.right, .{}) and state.cursor < state.composer.items.len) {
-        state.cursor += 1;
+        state.cursor = nextUtf8Boundary(state.composer.items, state.cursor);
         return;
     }
     if (key.matches(vaxis.Key.page_up, .{})) {
@@ -1924,6 +2097,10 @@ fn handleKeyPress(
     }
 
     if (key.matches(vaxis.Key.enter, .{})) {
+        if (state.in_paste) {
+            try insertSanitizedText(l0, state, " ");
+            return;
+        }
         const text = std.mem.trim(u8, state.composer.items, " \t\r\n");
         if (text.len == 0) return;
 
@@ -1942,24 +2119,16 @@ fn handleKeyPress(
     }
 
     if (key.text) |txt| {
-        if (txt.len > 0 and !key.mods.ctrl and !key.mods.alt) {
-            try state.composer.insertSlice(l0, state.cursor, txt);
-            state.cursor += txt.len;
-            state.slash_popup_dismissed = false;
-            state.slash_popup_vp.selected = 0;
-            state.slash_popup_vp.scroll_offset = 0;
+        if (txt.len > 0 and !key.mods.ctrl and !key.mods.alt and txt[0] >= 0x20 and txt[0] != 0x7F) {
+            try insertSanitizedText(l0, state, txt);
             return;
         }
     }
-    if (!key.mods.ctrl and !key.mods.alt and key.codepoint >= 0x20 and key.codepoint < 0xE000) {
+    if (!key.mods.ctrl and !key.mods.alt and isPrintableUnicodeScalar(key.codepoint)) {
         var u8_buf: [4]u8 = undefined;
         const u8_len = std.unicode.utf8Encode(key.codepoint, &u8_buf) catch 0;
         if (u8_len > 0) {
-            try state.composer.insertSlice(l0, state.cursor, u8_buf[0..u8_len]);
-            state.cursor += u8_len;
-            state.slash_popup_dismissed = false;
-            state.slash_popup_vp.selected = 0;
-            state.slash_popup_vp.scroll_offset = 0;
+            try insertSanitizedText(l0, state, u8_buf[0..u8_len]);
         }
     }
 }
@@ -2035,6 +2204,13 @@ fn executeSlashCommand(
         },
         .new => {
             state.md.reset(l0);
+            state.prompt_tokens = 0;
+            state.cached_tokens = 0;
+            state.completion_tokens = 0;
+            state.ctx_pct = 0;
+            state.kv_pct = 0;
+            state.tok_per_sec = 0;
+            state.stream_bytes = 0;
             _ = try client.request("session/new", "{}");
             state.setNotice("new session");
         },
@@ -2090,11 +2266,21 @@ fn renderFrame(l0: std.mem.Allocator, vx: *vaxis.Vaxis, tty_w: *std.Io.Writer, s
     });
     _ = bot_bar.printSegment(.{ .text = bot_left, .style = tokens.barStyle() }, .{});
 
-    const bot_right = try fa.print("ctx {d}% · KV {d}% · {d} tok/s ", .{
-        state.ctx_pct,
-        state.kv_pct,
-        state.tok_per_sec,
-    });
+    var ptok_buf: [24]u8 = undefined;
+    var wtok_buf: [24]u8 = undefined;
+    const bot_right = if (state.prompt_tokens > 0)
+        try fa.print("ctx {s}/{s} · KV {d}% · {d} tok/s ", .{
+            formatCompactTokens(&ptok_buf, state.prompt_tokens),
+            formatCompactTokens(&wtok_buf, state.active_context_window),
+            state.kv_pct,
+            state.tok_per_sec,
+        })
+    else
+        try fa.print("ctx {d}% · KV {d}% · {d} tok/s ", .{
+            state.ctx_pct,
+            state.kv_pct,
+            state.tok_per_sec,
+        });
     if (win.width > bot_right.len + 2) {
         const rcol: u16 = @intCast(win.width - bot_right.len);
         _ = bot_bar.printSegment(.{ .text = bot_right, .style = tokens.barStyle() }, .{ .col_offset = rcol });
@@ -2122,20 +2308,23 @@ fn renderFrame(l0: std.mem.Allocator, vx: *vaxis.Vaxis, tty_w: *std.Io.Writer, s
             .{ .fg = tokens.fg_muted, .bg = tokens.bg_card },
     }, .{ .col_offset = 3 });
 
-    // Hardware beam cursor (DECSCUSR 5) positioned inside composer when not in panel
+    // Hardware beam cursor (DECSCUSR 5) positioned by display width (CJK = 2 cols) inside composer
     if (!state.panel.open and !state.queue.focused) {
-        const cur_col: u16 = @intCast(@min(@as(usize, comp_w -| 1), 3 + state.cursor));
+        const prefix_slice = state.composer.items[0..@min(state.cursor, state.composer.items.len)];
+        const cur_col: u16 = @intCast(@min(@as(usize, comp_w -| 1), 3 + comp_win.gwidth(prefix_slice)));
         comp_win.showCursor(cur_col, 0);
         comp_win.setCursorShape(.beam_blink);
     } else {
         win.hideCursor();
     }
 
-    // 4. Main timeline area
+    // 4. Main timeline area (committed lines + in-progress streaming buffer)
     const body_h: u16 = if (win.height > 3) win.height - 3 else 0;
     if (body_h > 0) {
         const body = win.child(.{ .x_off = 0, .y_off = 1, .width = win.width, .height = body_h });
-        const total = state.md.lines.items.len;
+        const committed = state.md.lines.items.len;
+        const has_pending = state.md.line_buf.items.len > 0;
+        const total = committed + @as(usize, if (has_pending) 1 else 0);
         state.timeline_vp.total_items = total;
         if (state.auto_scroll and total > body_h) {
             state.timeline_vp.scroll_offset = total - body_h;
@@ -2143,15 +2332,27 @@ fn renderFrame(l0: std.mem.Allocator, vx: *vaxis.Vaxis, tty_w: *std.Io.Writer, s
         var row: u16 = 0;
         var idx = state.timeline_vp.scroll_offset;
         while (row < body_h and idx < total) : (idx += 1) {
-            const ln = state.md.lines.items[idx];
-            if (ln.kind == .thinking and !state.show_thinking) continue;
-            const style: vaxis.Style = switch (ln.kind) {
-                .thinking => tokens.thinkingStyle(),
-                .heading1, .heading2, .heading3 => .{ .fg = tokens.accent, .bg = tokens.bg_canvas, .bold = true },
-                .code_line, .code_fence_open, .code_fence_close => tokens.cardStyle(),
-                else => tokens.primaryStyle(),
-            };
-            _ = body.printSegment(.{ .text = ln.text, .style = style }, .{ .row_offset = row, .col_offset = 2 });
+            if (idx < committed) {
+                const ln = state.md.lines.items[idx];
+                if (ln.kind == .thinking and !state.show_thinking) continue;
+                const style: vaxis.Style = switch (ln.kind) {
+                    .thinking => tokens.thinkingStyle(),
+                    .user_message => .{ .fg = tokens.accent, .bg = tokens.bg_card, .bold = true },
+                    .heading1, .heading2, .heading3 => .{ .fg = tokens.accent, .bg = tokens.bg_canvas, .bold = true },
+                    .code_line, .code_fence_open, .code_fence_close => tokens.cardStyle(),
+                    else => tokens.primaryStyle(),
+                };
+                _ = body.printSegment(.{ .text = ln.text, .style = style }, .{ .row_offset = row, .col_offset = 2 });
+            } else if (has_pending) {
+                const pend_kind = state.md.previewCurrentLine();
+                if (pend_kind == .thinking and !state.show_thinking) continue;
+                const pend_style: vaxis.Style = switch (pend_kind) {
+                    .thinking => tokens.thinkingStyle(),
+                    .code_line, .code_fence_open, .code_fence_close => tokens.cardStyle(),
+                    else => tokens.primaryStyle(),
+                };
+                _ = body.printSegment(.{ .text = state.md.line_buf.items, .style = pend_style }, .{ .row_offset = row, .col_offset = 2 });
+            }
             row += 1;
         }
     }
@@ -2260,12 +2461,24 @@ fn renderFrame(l0: std.mem.Allocator, vx: *vaxis.Vaxis, tty_w: *std.Io.Writer, s
                 }, .{ .row_offset = @intCast(1 + r) });
             }
         } else {
+            const ctx_lines = [3][]const u8{
+                try fa.print(" Window: {d} tokens ({d}% used) | {s} | effort: {s}", .{
+                    state.active_context_window,
+                    state.ctx_pct,
+                    state.activeModel(),
+                    state.activeEffortStr(),
+                }),
+                try fa.print(" Tokens: prompt {d} | cached {d} (KV {d}%) | out {d} | {d} tok/s", .{
+                    state.prompt_tokens,
+                    state.cached_tokens,
+                    state.kv_pct,
+                    state.completion_tokens,
+                    state.tok_per_sec,
+                }),
+                " Stage A: 80% prune | Stage B: 9-section /compact [focus] + <=6K rehydrate",
+            };
             const ro_lines: []const []const u8 = switch (state.panel.tab) {
-                .context => &.{
-                    " Window: 262,144 tokens | L0 frozen + l0_prefix_sha256 lock",
-                    " Stage A: 80% auto batch pruning (<pruned blob=.../>, 0 LLM)",
-                    " Stage B: 3-template 9-section /compact [focus] + <=6K rehydrate",
-                },
+                .context => &ctx_lines,
                 .jobs => &.{" No active background -pgid jobs"},
                 .status => &.{
                     " zbit 0.1.0 (zig 0.17.1) | serve connected via UnixSocketPair",
@@ -2587,4 +2800,54 @@ test "TUI config/get hydrates light theme, permission_mode, and running_queue_mo
     try std.testing.expectEqual(QueueItemMode.steer, state.queue.default_mode);
     try std.testing.expect(state.trusted);
     try std.testing.expectEqual(@as(u32, 2), state.branch_generation);
+}
+
+test "TUI CJK UTF-8 input, backspace/arrow navigation, paste, user message display, and turn_stats telemetry" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var state = TuiAppState.init(false);
+    defer state.deinit(gpa);
+
+    var env_map: std.process.Environ.Map = .init(gpa);
+    defer env_map.deinit();
+    var vx = try vaxis.init(io, gpa, &env_map, .{});
+    var null_buf: [64]u8 = undefined;
+    var null_w: std.Io.Writer = .fixed(&null_buf);
+    defer vx.deinit(gpa, &null_w);
+    var client = serve.Client.connectFd(gpa, io, -1);
+
+    // 1. Insert Chinese text + fullwidth comma + typo character, then backspace full UTF-8 codepoint
+    try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = '你', .text = "你" });
+    try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = '好', .text = "好" });
+    try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = '，', .text = null });
+    try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = '错', .text = "错" });
+    try std.testing.expectEqualStrings("你好，错", state.composer.items);
+
+    try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = vaxis.Key.backspace });
+    try std.testing.expectEqualStrings("你好，", state.composer.items);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(state.composer.items));
+
+    // Left arrow moves one whole Chinese char back, insert "说"
+    try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = vaxis.Key.left });
+    try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = '说', .text = "说" });
+    try std.testing.expectEqualStrings("你好说，", state.composer.items);
+
+    // Paste Chinese string with newline
+    try insertSanitizedText(gpa, &state, "世界\n完成");
+    try std.testing.expectEqualStrings("你好说世界 完成，", state.composer.items);
+
+    // 2. Sending prompt records .user_message in timeline BEFORE AI text_delta
+    sendPromptRpc(gpa, &client, "你好，测试", &state) catch {};
+    try std.testing.expect(state.md.lines.items.len >= 2);
+    try std.testing.expectEqual(LineKind.user_message, state.md.lines.items[0].kind);
+    try std.testing.expectEqualStrings("you › 你好，测试", state.md.lines.items[0].text);
+
+    // 3. turn_stats event hydrates prompt_tokens, cached_tokens (cache_n), kv_pct, ctx_pct, and tok_per_sec
+    try handleRpcEvent(gpa, &state, &client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"turn_stats\",\"prompt_tokens\":12000,\"cached_tokens\":0,\"cache_n\":9000,\"completion_tokens\":36,\"elapsed_ms\":250,\"tok_per_sec\":149}}");
+    try std.testing.expectEqual(@as(u64, 12000), state.prompt_tokens);
+    try std.testing.expectEqual(@as(u64, 9000), state.cached_tokens);
+    try std.testing.expectEqual(@as(u32, 75), state.kv_pct);
+    try std.testing.expectEqual(@as(u32, 4), state.ctx_pct);
+    try std.testing.expectEqual(@as(u32, 149), state.tok_per_sec);
 }
