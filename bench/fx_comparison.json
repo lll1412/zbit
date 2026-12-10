@@ -1,0 +1,168 @@
+{
+  "dim1_binary": {
+    "zbit_version": "zbit 0.1.0 (zig 0.17.1)",
+    "zbit_releasefast_bytes": 16382344,
+    "zbit_stripped_bytes": 3037160,
+    "fx_version": "0.0.20",
+    "fx_stripped_bytes": 10765200
+  },
+  "dim2_cold_start": [
+    {
+      "samples": 30,
+      "min_ms": 1.111,
+      "p50_ms": 1.141,
+      "p95_ms": 1.193,
+      "max_ms": 1.226,
+      "mean_ms": 1.145,
+      "stddev_ms": 0.019,
+      "label": "zbit --version",
+      "rss_kib": 768
+    },
+    {
+      "samples": 30,
+      "min_ms": 1.131,
+      "p50_ms": 1.176,
+      "p95_ms": 1.31,
+      "max_ms": 1.39,
+      "mean_ms": 1.185,
+      "stddev_ms": 0.059,
+      "label": "fx --version",
+      "rss_kib": 1288
+    },
+    {
+      "samples": 30,
+      "min_ms": 1.134,
+      "p50_ms": 1.138,
+      "p95_ms": 1.196,
+      "max_ms": 1.213,
+      "mean_ms": 1.149,
+      "stddev_ms": 0.021,
+      "label": "zbit --help",
+      "rss_kib": 1288
+    },
+    {
+      "samples": 30,
+      "min_ms": 1.132,
+      "p50_ms": 1.139,
+      "p95_ms": 1.208,
+      "max_ms": 1.211,
+      "mean_ms": 1.148,
+      "stddev_ms": 0.021,
+      "label": "fx help",
+      "rss_kib": 1064
+    },
+    {
+      "samples": 30,
+      "min_ms": 1.135,
+      "p50_ms": 1.139,
+      "p95_ms": 1.162,
+      "max_ms": 1.172,
+      "mean_ms": 1.142,
+      "stddev_ms": 0.008,
+      "label": "zbit doctor --json",
+      "rss_kib": 1288
+    },
+    {
+      "samples": 30,
+      "min_ms": 1.101,
+      "p50_ms": 1.149,
+      "p95_ms": 1.193,
+      "max_ms": 1.229,
+      "mean_ms": 1.154,
+      "stddev_ms": 0.024,
+      "label": "fx status --json",
+      "rss_kib": 2120
+    }
+  ],
+  "dim3a_single_turn": [
+    {
+      "samples": 10,
+      "min_ms": 2.714,
+      "p50_ms": 2.755,
+      "p95_ms": 3.263,
+      "max_ms": 3.263,
+      "mean_ms": 2.804,
+      "stddev_ms": 0.157,
+      "label": "zbit run -p (with WAL)",
+      "rss_kib": 2904,
+      "req1_payload_bytes": 4499,
+      "tool_schemas_sent": 8
+    },
+    {
+      "samples": 10,
+      "min_ms": 3.897,
+      "p50_ms": 3.998,
+      "p95_ms": 4.366,
+      "max_ms": 4.366,
+      "mean_ms": 4.035,
+      "stddev_ms": 0.125,
+      "label": "fx ask (--no-save)",
+      "rss_kib": 5384,
+      "req1_payload_bytes": 17634,
+      "tool_schemas_sent": 11
+    },
+    {
+      "samples": 10,
+      "min_ms": 4.165,
+      "p50_ms": 4.384,
+      "p95_ms": 4.849,
+      "max_ms": 4.849,
+      "mean_ms": 4.436,
+      "stddev_ms": 0.215,
+      "label": "fx ask (session saved)",
+      "rss_kib": 6408,
+      "req1_payload_bytes": 21216,
+      "tool_schemas_sent": 12
+    }
+  ],
+  "dim3b_tool_loop": [
+    {
+      "samples": 5,
+      "min_ms": 89.198,
+      "p50_ms": 89.46,
+      "p95_ms": 91.525,
+      "max_ms": 91.525,
+      "mean_ms": 89.812,
+      "stddev_ms": 0.866,
+      "label": "zbit 12-tool loop (13 seq hops + WAL)",
+      "tool_calls": 12,
+      "llm_hops": 13,
+      "rss_kib": 3160
+    },
+    {
+      "samples": 5,
+      "min_ms": 51.689,
+      "p50_ms": 52.651,
+      "p95_ms": 55.0,
+      "max_ms": 55.0,
+      "mean_ms": 52.902,
+      "stddev_ms": 1.113,
+      "label": "fx 12-tool loop (13 seq hops + session)",
+      "tool_calls": 12,
+      "llm_hops": 13,
+      "rss_kib": 9736
+    }
+  ],
+  "dim4_pty_first_frame": [
+    {
+      "samples": 5,
+      "min_ms": 1.999,
+      "p50_ms": 2.237,
+      "p95_ms": 2.635,
+      "max_ms": 2.635,
+      "mean_ms": 2.275,
+      "stddev_ms": 0.22,
+      "label": "zbit PTY first frame (alt-screen)"
+    },
+    {
+      "samples": 5,
+      "min_ms": 203.977,
+      "p50_ms": 204.851,
+      "p95_ms": 205.162,
+      "max_ms": 205.162,
+      "mean_ms": 204.742,
+      "stddev_ms": 0.426,
+      "label": "fx PTY first frame (inline)"
+    }
+  ]
+}
