@@ -1,0 +1,698 @@
+#!/usr/bin/env python3
+"""
+Permanent Real PTY + Mock OpenAI SSE E2E Test Suite for zbit TUI.
+
+Verifies:
+1. CLI (`zbit auth trust`, `zbit config set`, `zbit config`, `zbit ext list`) in an isolated temp HOME/ZBIT_CONFIG_DIR.
+2. Real 80x24 PTY startup, DA1/XTVERSION handshake, clean top bar, composer 1-row top & bottom canvas gaps.
+3. Legacy semicolon 24-bit SGR (;2;) output with zero colon SGR (:2:).
+4. `@` skill & file completion popup (`demo-skill`, `sample_notes.txt`).
+5. Mock OpenAI SSE turn with reasoning_content + real `bash` tool call + rich Markdown
+   (H1, bold, inline code, fenced zig card, aligned table) and default-collapsed thinking/tool + Ctrl+O cycling.
+6. Mouse wheel scrolling, `↑ scrolled` notice, and sticky scrolled user prompt header pinned at top.
+7. Multi-turn folding (`auto` folds Turn 1 across 3 turns, `Ctrl+T` -> `all` folds Turns 1 & 2).
+8. `Ctrl+P` grouped Config panel (`── Appearance ──`, `detail level`, `turn fold`) & `Esc` close.
+9. Light theme persistence across restart (`tui.theme = light`, light canvas RGB `48;2;250;247;242`).
+10. Clean double-Ctrl+C exit (code 0) with zero SafeAllocator / memory leak reports.
+"""
+
+from __future__ import annotations
+
+import codecs
+import errno
+import fcntl
+import http.server
+import json
+import os
+import pty
+import select
+import shutil
+import socketserver
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import threading
+import time
+import unicodedata
+from pathlib import Path
+
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+ZBIT_BIN = ROOT_DIR / "zig-out" / "bin" / "zbit"
+
+
+class MockOpenAIState:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.chat_requests = 0
+        self.reqs: list[list[tuple[str, str]]] = []
+
+
+def make_handler(mock_state: MockOpenAIState):
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args) -> None:
+            return
+
+        def _send_json(self, code: int, payload: dict) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:
+            if self.path.startswith("/v1/models") or self.path == "/models":
+                self._send_json(
+                    200,
+                    {
+                        "object": "list",
+                        "data": [
+                            {
+                                "id": "mock-qwen4",
+                                "object": "model",
+                                "owned_by": "mock",
+                                "context_window": 131072,
+                                "max_output_tokens": 16384,
+                                "supports_reasoning": True,
+                            }
+                        ],
+                    },
+                )
+                return
+            self._send_json(404, {"error": "not found"})
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+            req = json.loads(raw.decode("utf-8"))
+            if not (self.path.startswith("/v1/chat/completions") or self.path == "/chat/completions"):
+                self._send_json(404, {"error": "not found"})
+                return
+
+            with mock_state.lock:
+                mock_state.chat_requests += 1
+
+            msgs = req.get("messages", [])
+            last_role = msgs[-1].get("role") if msgs else ""
+            has_recent_tool = False
+            last_user = ""
+            summary = []
+            for m in msgs:
+                r = str(m.get("role", ""))
+                c = m.get("content", "")
+                if isinstance(c, list):
+                    c_str = "\n".join(
+                        p.get("text", "") for p in c if isinstance(p, dict) and isinstance(p.get("text"), str)
+                    )
+                else:
+                    c_str = c if isinstance(c, str) else ""
+                summary.append((r, c_str[:120]))
+            turn_user_parts: list[str] = []
+            for m in reversed(msgs):
+                r = m.get("role")
+                if r == "tool":
+                    has_recent_tool = True
+                elif r == "assistant":
+                    if turn_user_parts:
+                        break
+                elif r == "user":
+                    c = m.get("content", "")
+                    if isinstance(c, str):
+                        turn_user_parts.append(c)
+                    elif isinstance(c, list):
+                        turn_user_parts.append(
+                            "\n".join(
+                                p.get("text", "") for p in c if isinstance(p, dict) and isinstance(p.get("text"), str)
+                            )
+                        )
+            last_user = "\n".join(reversed(turn_user_parts))
+
+            with mock_state.lock:
+                mock_state.reqs.append(summary)
+
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
+
+            def emit(obj: dict) -> None:
+                chunk = f"data: {json.dumps(obj)}\n\n".encode("utf-8")
+                self.wfile.write(chunk)
+                self.wfile.flush()
+
+            if "third prompt" in last_user:
+                emit(
+                    {
+                        "id": "chatcmpl-4",
+                        "object": "chat.completion.chunk",
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {"content": "Reply three body.\n"},
+                                "finish_reason": "stop",
+                            }
+                        ],
+                        "usage": {"prompt_tokens": 1300, "completion_tokens": 10, "total_tokens": 1310},
+                    }
+                )
+            elif "second prompt" in last_user:
+                emit(
+                    {
+                        "id": "chatcmpl-3",
+                        "object": "chat.completion.chunk",
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {"content": "Reply two body.\n"},
+                                "finish_reason": "stop",
+                            }
+                        ],
+                        "usage": {"prompt_tokens": 1200, "completion_tokens": 10, "total_tokens": 1210},
+                    }
+                )
+            elif last_role == "tool":
+                # Second hop of Turn 1: rich Markdown + long scrollable lines
+                extra_lines = "\n".join(f"Line {i:02d}" for i in range(1, 21))
+                md = (
+                    "# Mock Heading\n"
+                    "Paragraph with **bold** and `code` here.\n\n"
+                    "```zig\n"
+                    "const v = 42;\n"
+                    "```\n\n"
+                    "| ColA | ColB |\n"
+                    "| --- | --- |\n"
+                    "| 1 | 2 |\n\n"
+                    f"{extra_lines}\n"
+                )
+                emit(
+                    {
+                        "id": "chatcmpl-2",
+                        "object": "chat.completion.chunk",
+                        "choices": [{"index": 0, "delta": {"content": md}, "finish_reason": "stop"}],
+                        "usage": {
+                            "prompt_tokens": 1024,
+                            "completion_tokens": 120,
+                            "total_tokens": 1144,
+                            "prompt_tokens_details": {"cached_tokens": 768},
+                        },
+                    }
+                )
+            else:
+                # First hop of Turn 1: thinking + bash tool call
+                emit(
+                    {
+                        "id": "chatcmpl-1",
+                        "object": "chat.completion.chunk",
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {
+                                    "role": "assistant",
+                                    "reasoning_content": "secret thought line 1\nsecret thought line 2\n",
+                                },
+                            }
+                        ],
+                    }
+                )
+                emit(
+                    {
+                        "id": "chatcmpl-1",
+                        "object": "chat.completion.chunk",
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {
+                                    "tool_calls": [
+                                        {
+                                            "index": 0,
+                                            "id": "call_bash_1",
+                                            "type": "function",
+                                            "function": {
+                                                "name": "bash",
+                                                "arguments": '{"command":"printf \'L1\\\\nL2\\\\nL3\\\\nL4\\\\nL5\\\\n\'"}',
+                                            },
+                                        }
+                                    ]
+                                },
+                                "finish_reason": "tool_calls",
+                            }
+                        ],
+                        "usage": {
+                            "prompt_tokens": 512,
+                            "completion_tokens": 24,
+                            "total_tokens": 536,
+                        },
+                    }
+                )
+
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+
+    return Handler
+
+
+class ThreadingServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+
+
+class VirtualScreen:
+    """Minimal 80x24 VT100/ANSI screen state tracker with query responses."""
+
+    def __init__(self, cols: int = 80, rows: int = 24) -> None:
+        self.cols = cols
+        self.rows = rows
+        self.grid: list[list[str]] = [[" " for _ in range(cols)] for _ in range(rows)]
+        self.r = 0
+        self.c = 0
+        self.last_ch = " "
+        self.state = "GROUND"
+        self.csi_buf = bytearray()
+        self.osc_esc = False
+        self.dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        self.raw_bytes = bytearray()
+
+    def _put_char(self, ch: str) -> None:
+        if ch == "\r":
+            self.c = 0
+            return
+        if ch == "\n":
+            self.r = min(self.rows - 1, self.r + 1)
+            return
+        if ch == "\b":
+            self.c = max(0, self.c - 1)
+            return
+        if ch == "\t":
+            self.c = min(self.cols - 1, (self.c + 8) & ~7)
+            return
+        if ord(ch) < 32 or ord(ch) == 127:
+            return
+        w = 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+        if self.c >= self.cols:
+            return
+        self.grid[self.r][self.c] = ch
+        if w == 2 and self.c + 1 < self.cols:
+            self.grid[self.r][self.c + 1] = ""
+        self.c = min(self.cols, self.c + w)
+        self.last_ch = ch
+
+    def _handle_csi(self, params_raw: bytes, final: int, reply_fn) -> None:
+        final_ch = chr(final)
+        text = params_raw.decode("ascii", errors="ignore")
+        private = text.startswith("?") or text.startswith(">") or text.startswith("<")
+        nums_str = text[1:] if (text and text[0] in "?>=<") else text
+        parts = [int(p) if p.isdigit() else 0 for p in nums_str.split(";")] if nums_str else []
+
+        def p(idx: int, default: int = 1) -> int:
+            if idx < len(parts) and parts[idx] > 0:
+                return parts[idx]
+            return default
+
+        if private:
+            if text == "?1049" and final_ch == "h":
+                self.grid = [[" " for _ in range(self.cols)] for _ in range(self.rows)]
+                self.r = 0
+                self.c = 0
+            elif text.startswith(">") and final_ch == "q":
+                reply_fn(b"\x1bP>|zbit-pty-e2e(1.0)\x1b\\")
+            return
+
+        if final_ch in ("H", "f"):
+            self.r = max(0, min(self.rows - 1, p(0, 1) - 1))
+            self.c = max(0, min(self.cols - 1, p(1, 1) - 1))
+        elif final_ch == "A":
+            self.r = max(0, self.r - p(0, 1))
+        elif final_ch == "B":
+            self.r = min(self.rows - 1, self.r + p(0, 1))
+        elif final_ch == "C":
+            self.c = min(self.cols - 1, self.c + p(0, 1))
+        elif final_ch == "D":
+            self.c = max(0, self.c - p(0, 1))
+        elif final_ch == "G":
+            self.c = max(0, min(self.cols - 1, p(0, 1) - 1))
+        elif final_ch == "d":
+            self.r = max(0, min(self.rows - 1, p(0, 1) - 1))
+        elif final_ch == "J":
+            mode = parts[0] if parts else 0
+            if mode in (2, 3):
+                self.grid = [[" " for _ in range(self.cols)] for _ in range(self.rows)]
+            elif mode == 0:
+                for x in range(self.c, self.cols):
+                    self.grid[self.r][x] = " "
+                for yy in range(self.r + 1, self.rows):
+                    self.grid[yy] = [" " for _ in range(self.cols)]
+        elif final_ch == "K":
+            mode = parts[0] if parts else 0
+            if mode == 0:
+                for x in range(self.c, self.cols):
+                    self.grid[self.r][x] = " "
+            elif mode == 1:
+                for x in range(0, min(self.cols, self.c + 1)):
+                    self.grid[self.r][x] = " "
+            elif mode == 2:
+                self.grid[self.r] = [" " for _ in range(self.cols)]
+        elif final_ch == "X":
+            n = p(0, 1)
+            for x in range(self.c, min(self.cols, self.c + n)):
+                self.grid[self.r][x] = " "
+        elif final_ch == "b":
+            n = p(0, 1)
+            for _ in range(n):
+                self._put_char(self.last_ch)
+        elif final_ch == "c" and text in ("", "0"):
+            reply_fn(b"\x1b[?62;c")
+        elif final_ch == "n":
+            if parts == [6]:
+                reply_fn(f"\x1b[{self.r + 1};{self.c + 1}R".encode("ascii"))
+            elif parts == [5]:
+                reply_fn(b"\x1b[0n")
+
+    def feed(self, data: bytes, reply_fn) -> None:
+        self.raw_bytes.extend(data)
+        text = self.dec.decode(data, final=False)
+        for ch in text:
+            b = ord(ch)
+            if self.state == "GROUND":
+                if b == 0x1B:
+                    self.state = "ESC"
+                else:
+                    self._put_char(ch)
+            elif self.state == "ESC":
+                if ch == "[":
+                    self.state = "CSI"
+                    self.csi_buf.clear()
+                elif ch == "]":
+                    self.state = "OSC"
+                    self.osc_esc = False
+                elif ch == "P":
+                    self.state = "OSC"
+                    self.osc_esc = False
+                elif ch in ("7", "8", "c", ">", "="):
+                    self.state = "GROUND"
+                else:
+                    self.state = "GROUND"
+            elif self.state == "CSI":
+                if 0x40 <= b <= 0x7E:
+                    self._handle_csi(bytes(self.csi_buf), b, reply_fn)
+                    self.state = "GROUND"
+                elif 0x20 <= b <= 0x3F:
+                    self.csi_buf.append(b)
+                else:
+                    self.state = "GROUND"
+            elif self.state == "OSC":
+                if b == 0x07:
+                    self.state = "GROUND"
+                elif self.osc_esc and ch == "\\":
+                    self.state = "GROUND"
+                elif b == 0x1B:
+                    self.osc_esc = True
+                else:
+                    self.osc_esc = False
+
+    def row_text(self, r: int) -> str:
+        return "".join(self.grid[r])
+
+    def full_text(self) -> str:
+        return "\n".join(self.row_text(r) for r in range(self.rows))
+
+
+class PtySession:
+    def __init__(self, cwd: Path, env: dict[str, str], cols: int = 80, rows: int = 24) -> None:
+        master, slave = pty.openpty()
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+
+        def preexec() -> None:
+            os.setsid()
+            fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+        self.proc = subprocess.Popen(
+            [str(ZBIT_BIN)],
+            cwd=str(cwd),
+            env=env,
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+            preexec_fn=preexec,
+            close_fds=True,
+        )
+        os.close(slave)
+        self.master = master
+        os.set_blocking(self.master, False)
+        self.screen = VirtualScreen(cols=cols, rows=rows)
+
+    def write(self, data: bytes) -> None:
+        os.write(self.master, data)
+
+    def drain(self, duration: float = 0.05) -> None:
+        deadline = time.monotonic() + duration
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                break
+            rlist, _, _ = select.select([self.master], [], [], min(rem, 0.05))
+            if not rlist:
+                continue
+            try:
+                chunk = os.read(self.master, 65536)
+            except OSError as exc:
+                if exc.errno in (errno.EAGAIN, errno.EIO):
+                    break
+                raise
+            if not chunk:
+                break
+            self.screen.feed(chunk, self.write)
+
+    def wait_for(self, predicate, timeout: float = 10.0, desc: str = "condition") -> None:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            self.drain(0.05)
+            if predicate(self.screen):
+                return
+            if self.proc.poll() is not None:
+                self.drain(0.05)
+                if predicate(self.screen):
+                    return
+                raise AssertionError(
+                    f"Process exited early ({self.proc.returncode}) while waiting for {desc}.\n"
+                    f"Screen:\n{self.screen.full_text()}"
+                )
+        raise AssertionError(f"Timed out after {timeout}s waiting for {desc}.\nScreen:\n{self.screen.full_text()}")
+
+    def close_and_assert_clean(self) -> None:
+        # First Ctrl+C sets quit notice; wait then send second Ctrl+C
+        self.write(b"\x03")
+        try:
+            self.wait_for(lambda s: "again to quit" in s.full_text(), timeout=3.0, desc="double Ctrl+C notice")
+        except AssertionError:
+            pass
+        self.write(b"\x03")
+        rc = self.proc.wait(timeout=8.0)
+        self.drain(0.1)
+        os.close(self.master)
+        raw_str = self.screen.raw_bytes.decode("utf-8", errors="replace")
+        assert rc == 0, f"Expected exit code 0, got {rc}. Tail output: {raw_str[-600:]}"
+        assert "SafeAllocator" not in raw_str and "leaked" not in raw_str, f"Allocator leak detected:\n{raw_str[-800:]}"
+
+
+def run_cli(args: list[str], cwd: Path, env: dict[str, str]) -> str:
+    res = subprocess.run(
+        [str(ZBIT_BIN)] + args,
+        cwd=str(cwd),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=10.0,
+        check=True,
+    )
+    return res.stdout + res.stderr
+
+
+def main() -> int:
+    assert ZBIT_BIN.exists(), f"Missing binary {ZBIT_BIN}; run zig build first"
+
+    mock_state = MockOpenAIState()
+    server = ThreadingServer(("127.0.0.1", 0), make_handler(mock_state))
+    port = server.server_address[1]
+    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    srv_thread.start()
+
+    tmp_root = Path(tempfile.mkdtemp(prefix="zbit_pty_e2e_"))
+    try:
+        home_dir = tmp_root / "home"
+        cfg_dir = tmp_root / "zbit_config"
+        ws_dir = tmp_root / "workspace"
+        (ws_dir / ".agents" / "skills" / "demo-skill").mkdir(parents=True)
+        home_dir.mkdir()
+        cfg_dir.mkdir()
+
+        (ws_dir / ".agents" / "skills" / "demo-skill" / "SKILL.md").write_text(
+            "---\nname: demo-skill\ndescription: Demo skill description\n---\nUse demo steps cleanly.\n",
+            encoding="utf-8",
+        )
+        (ws_dir / "sample_notes.txt").write_text("hello notes\n", encoding="utf-8")
+
+        env = os.environ.copy()
+        env["HOME"] = str(home_dir)
+        env["ZBIT_CONFIG_DIR"] = str(cfg_dir)
+        env["TERM"] = "xterm-256color"
+        env["COLORTERM"] = "truecolor"
+        env.pop("NO_COLOR", None)
+
+        # 1. CLI setup & checks in isolated env
+        run_cli(["auth", "trust", "."], ws_dir, env)
+        run_cli(["config", "set", "provider.base_url", f"http://127.0.0.1:{port}/v1"], ws_dir, env)
+        run_cli(["config", "set", "provider.api_key", "test-key"], ws_dir, env)
+        run_cli(["config", "set", "model", "mock-qwen4"], ws_dir, env)
+
+        cfg_out = run_cli(["config"], ws_dir, env)
+        assert "tui.detail_level" in cfg_out and "compact" in cfg_out, f"Missing tui.detail_level in zbit config:\n{cfg_out}"
+        assert "tui.turn_fold" in cfg_out and "auto" in cfg_out, f"Missing tui.turn_fold in zbit config:\n{cfg_out}"
+
+        ext_out = run_cli(["ext", "list"], ws_dir, env)
+        assert "demo-skill" in ext_out, f"Missing demo-skill in zbit ext list:\n{ext_out}"
+
+        # 2. Session 1: dark theme real 80x24 PTY verification
+        pty_sess = PtySession(ws_dir, env, cols=80, rows=24)
+        try:
+            pty_sess.wait_for(
+                lambda s: "zbit · " in s.row_text(0) and "trusted" in s.row_text(0) and "ctx " in s.row_text(23),
+                timeout=8.0,
+                desc="initial TUI frame",
+            )
+            top0 = pty_sess.screen.row_text(0)
+            assert "br_1" not in top0 and "🔒" not in top0, f"Unexpected top bar clutter: {top0}"
+            assert ">" in pty_sess.screen.row_text(21), f"Composer missing at row 21: {pty_sess.screen.row_text(21)}"
+            assert pty_sess.screen.row_text(20).strip() == "", f"Row 20 top gap not blank: {pty_sess.screen.row_text(20)!r}"
+            assert pty_sess.screen.row_text(22).strip() == "", f"Row 22 bottom gap not blank: {pty_sess.screen.row_text(22)!r}"
+
+            # Verify legacy semicolon SGR (;2;) and zero colon SGR (:2:)
+            assert b";2;" in pty_sess.screen.raw_bytes, "Expected semicolon 24-bit SGR (;2;)"
+            assert b"48;2;23;22;20m" in pty_sess.screen.raw_bytes, "Expected dark canvas RGB background"
+            assert b":2:" not in pty_sess.screen.raw_bytes, "Forbidden colon SGR (:2:) emitted"
+
+            # 3. @ skill & file autocomplete popup
+            pty_sess.write(b"@demo")
+            pty_sess.wait_for(lambda s: "[skill] @demo-skill" in s.full_text(), timeout=5.0, desc="@skill popup")
+            pty_sess.write(b"\x01\x0b")  # Ctrl+A, Ctrl+K clear
+            pty_sess.drain(0.05)
+
+            pty_sess.write(b"@sample")
+            pty_sess.wait_for(lambda s: "[file] @sample_notes.txt" in s.full_text(), timeout=5.0, desc="@file popup")
+            pty_sess.write(b"\x01\x0b")
+            pty_sess.drain(0.05)
+
+            # 4. Submit Turn 1 -> reasoning + bash tool + rich Markdown + 20 scrollable lines
+            pty_sess.write(b"check @demo-skill please\r")
+            pty_sess.wait_for(lambda s: "Line 20" in s.full_text(), timeout=10.0, desc="Turn 1 completion")
+
+            # Scroll up with SGR mouse wheel to inspect Markdown, default collapsed thinking/tool, and sticky prompt!
+            for _ in range(5):
+                pty_sess.write(b"\x1b[<64;20;10M")
+            pty_sess.wait_for(
+                lambda s: "↑ scrolled" in s.row_text(0) and "Turn #1" in s.row_text(1),
+                timeout=5.0,
+                desc="sticky scrolled Turn #1 header and scroll indicator",
+            )
+            assert "▸ check" in pty_sess.screen.row_text(1), f"Sticky row 1 missing prompt: {pty_sess.screen.row_text(1)}"
+
+            # Scroll slightly more up to see top of Turn 1 reply (Markdown + folded thinking & tool)
+            for _ in range(5):
+                pty_sess.write(b"\x1b[<64;20;10M")
+            pty_sess.wait_for(lambda s: "Mock Heading" in s.full_text(), timeout=5.0, desc="Mock Heading visible")
+            screen_t1 = pty_sess.screen.full_text()
+            assert "▌ Mock Heading" in screen_t1
+            assert "Paragraph with bold and code here." in screen_t1
+            assert "**bold**" not in screen_t1
+            assert "╭─ zig" in screen_t1
+            assert "ColA │ ColB" in screen_t1
+            assert "─┼─" in screen_t1
+            assert "◇ Thinking (folded" in screen_t1
+            assert "secret thought line 1" not in screen_t1
+            assert "lines · Ctrl+O)" in screen_t1
+            assert "L1" not in screen_t1
+
+            # 5. Ctrl+O -> normal (3 tool lines + "+2 more lines", thinking still folded)
+            pty_sess.write(b"\x0f")
+            pty_sess.wait_for(lambda s: "+2 more lines" in s.full_text(), timeout=5.0, desc="Ctrl+O normal detail")
+            assert "L1" in pty_sess.screen.full_text() and "L3" in pty_sess.screen.full_text()
+            assert "secret thought line 1" not in pty_sess.screen.full_text()
+
+            # Ctrl+O -> verbose (full thinking + L5)
+            pty_sess.write(b"\x0f")
+            pty_sess.wait_for(
+                lambda s: "secret thought line 1" in s.full_text() and "L5" in s.full_text(),
+                timeout=5.0,
+                desc="Ctrl+O verbose detail",
+            )
+
+            # Ctrl+O -> back to compact
+            pty_sess.write(b"\x0f")
+            pty_sess.wait_for(lambda s: "◇ Thinking (folded" in s.full_text(), timeout=5.0, desc="Ctrl+O back to compact")
+
+            # Scroll back to bottom, submit Turn 2 & Turn 3 -> verify multi-turn fold & Ctrl+T
+            for _ in range(12):
+                pty_sess.write(b"\x1b[<65;20;10M")
+            pty_sess.drain(0.05)
+            pty_sess.write(b"second prompt\r")
+            pty_sess.wait_for(lambda s: "Reply two body" in s.full_text(), timeout=8.0, desc="Turn 2 reply")
+            pty_sess.write(b"third prompt\r")
+            pty_sess.wait_for(lambda s: "Reply three body" in s.full_text(), timeout=8.0, desc="Turn 3 reply")
+
+            # In auto fold mode, Turn 1 is folded
+            assert "▸ Turn 1:" in pty_sess.screen.full_text(), f"Turn 1 should auto-fold:\n{pty_sess.screen.full_text()}"
+
+            # Ctrl+T -> all: Turn 2 also folds
+            pty_sess.write(b"\x14")
+            pty_sess.wait_for(lambda s: "▸ Turn 2:" in s.full_text(), timeout=5.0, desc="Ctrl+T fold all")
+
+            # 6. Ctrl+P Config panel
+            pty_sess.write(b"\x10")
+            pty_sess.wait_for(lambda s: "1:config" in s.full_text(), timeout=5.0, desc="Config panel open")
+            for _ in range(7):
+                pty_sess.write(b"\x1b[B")
+            pty_sess.wait_for(
+                lambda s: "── Appearance ──" in s.full_text() and "detail level" in s.full_text() and "turn fold" in s.full_text(),
+                timeout=5.0,
+                desc="Appearance group in Config panel",
+            )
+            pty_sess.write(b"\x1b")  # Esc close
+            pty_sess.wait_for(lambda s: "1:config" not in s.full_text(), timeout=5.0, desc="Config panel closed")
+
+            pty_sess.close_and_assert_clean()
+        except Exception as exc:
+            if pty_sess.proc.poll() is None:
+                pty_sess.proc.kill()
+            raise RuntimeError(f"PTY Session 1 failed ({exc}); mock reqs={mock_state.reqs}") from exc
+
+        # 7. Light theme persistence across restart
+        run_cli(["config", "set", "tui.theme", "light"], ws_dir, env)
+        pty_light = PtySession(ws_dir, env, cols=80, rows=24)
+        try:
+            pty_light.wait_for(
+                lambda s: "zbit · " in s.row_text(0) and "ctx " in s.row_text(23),
+                timeout=8.0,
+                desc="light theme TUI frame",
+            )
+            assert b"48;2;250;247;242m" in pty_light.screen.raw_bytes, "Expected light canvas RGB background"
+            assert b":2:" not in pty_light.screen.raw_bytes, "Forbidden colon SGR (:2:) emitted in light mode"
+            pty_light.close_and_assert_clean()
+        except Exception:
+            if pty_light.proc.poll() is None:
+                pty_light.proc.kill()
+            raise
+
+        print("tui_pty_e2e.py OK: all PTY, SGR, Markdown, folding, sticky-header, and leak checks passed")
+        return 0
+    finally:
+        server.shutdown()
+        server.server_close()
+        shutil.rmtree(tmp_root, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
