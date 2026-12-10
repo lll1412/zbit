@@ -1463,11 +1463,19 @@ fn serializeEventNotification(l0: std.mem.Allocator, ev: agent.Event) ![]u8 {
             try std.json.Stringify.encodeJsonString(ar.tool_name, .{}, &w.writer);
         },
         .turn_stats => |st| {
-            try w.writer.print(",\"cached_tokens\":{d},\"prompt_tokens\":{d},\"completion_tokens\":{d}", .{
-                st.usage.cached_tokens,
-                st.usage.prompt_tokens,
-                st.usage.completion_tokens,
-            });
+            const effective_cached = @max(st.usage.cached_tokens, st.usage.cache_n);
+            const tps_int: u32 = if (st.tok_per_sec > 0) @intFromFloat(@round(st.tok_per_sec)) else 0;
+            try w.writer.print(
+                ",\"cached_tokens\":{d},\"cache_n\":{d},\"prompt_tokens\":{d},\"completion_tokens\":{d},\"elapsed_ms\":{d},\"tok_per_sec\":{d}",
+                .{
+                    effective_cached,
+                    st.usage.cache_n,
+                    st.usage.prompt_tokens,
+                    st.usage.completion_tokens,
+                    st.elapsed_ms,
+                    tps_int,
+                },
+            );
         },
         .context_overflow => |co| {
             try w.writer.print(",\"context_tokens\":{d}", .{co.context_tokens});
@@ -1973,4 +1981,33 @@ test "RPC provider/get, provider/set, models/refresh, models/list, model/select 
     try std.testing.expect(std.mem.indexOf(u8, cfg_get_out.response_json, "\"running_queue_mode\":") != null);
 
     try group.await(io);
+}
+
+test "serializeEventNotification includes effective cached_tokens, cache_n, elapsed_ms, and tok_per_sec" {
+    const gpa = std.testing.allocator;
+    const ev: agent.Event = .{
+        .seq = 1,
+        .branch_generation = 0,
+        .payload = .{
+            .turn_stats = .{
+                .usage = .{
+                    .prompt_tokens = 1200,
+                    .completion_tokens = 48,
+                    .cached_tokens = 0,
+                    .cache_n = 900,
+                },
+                .elapsed_ms = 320,
+                .decode_ms = 300,
+                .tok_per_sec = 148.6,
+            },
+        },
+    };
+    const json_line = try serializeEventNotification(gpa, ev);
+    defer gpa.free(json_line);
+    try std.testing.expect(std.mem.indexOf(u8, json_line, "\"cached_tokens\":900") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json_line, "\"cache_n\":900") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json_line, "\"prompt_tokens\":1200") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json_line, "\"completion_tokens\":48") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json_line, "\"elapsed_ms\":320") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json_line, "\"tok_per_sec\":149") != null);
 }

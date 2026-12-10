@@ -2130,11 +2130,27 @@ fn executeTurn(self: *Session, prompt: []const u8) !void {
             return;
         };
 
-        if (stats.usage.prompt_tokens > 0) self.last_prompt_tokens = stats.usage.prompt_tokens;
-        if (stats.usage.cached_tokens > 0) self.last_cached_tokens = stats.usage.cached_tokens;
-        if (stats.usage.cache_n > 0) self.last_cache_n = stats.usage.cache_n;
+        var out_stats = stats;
+        if (out_stats.usage.prompt_tokens == 0) {
+            out_stats.usage.prompt_tokens = self.estimateTotalTokens();
+        }
+        if (out_stats.usage.completion_tokens == 0) {
+            const total_out_bytes = step_ctx.text.items.len + step_ctx.reasoning_bytes;
+            if (total_out_bytes > 0) {
+                out_stats.usage.completion_tokens = (total_out_bytes + 3) / 4;
+            }
+        }
+        if (out_stats.tok_per_sec <= 0 and out_stats.usage.completion_tokens > 0) {
+            const ms = @max(@as(u64, 1), if (out_stats.decode_ms > 0) out_stats.decode_ms else out_stats.elapsed_ms);
+            out_stats.tok_per_sec = (@as(f64, @floatFromInt(out_stats.usage.completion_tokens)) * 1000.0) /
+                @as(f64, @floatFromInt(ms));
+        }
 
-        try emitEvent(self, .{ .turn_stats = stats });
+        if (out_stats.usage.prompt_tokens > 0) self.last_prompt_tokens = out_stats.usage.prompt_tokens;
+        if (out_stats.usage.cached_tokens > 0) self.last_cached_tokens = out_stats.usage.cached_tokens;
+        if (out_stats.usage.cache_n > 0) self.last_cache_n = out_stats.usage.cache_n;
+
+        try emitEvent(self, .{ .turn_stats = out_stats });
 
         if (stats.finish == .length) {
             try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = false, .err_msg = "finish_reason=length truncated" } });
@@ -2747,6 +2763,7 @@ const StepCollector = struct {
     session: *Session,
     l2: std.mem.Allocator,
     text: std.ArrayList(u8) = .empty,
+    reasoning_bytes: usize = 0,
     calls: std.ArrayList(CollectedCall) = .empty,
 
     fn init(session: *Session, l2: std.mem.Allocator) StepCollector {
@@ -2761,6 +2778,7 @@ const StepCollector = struct {
                 try emitEvent(self.session, .{ .text_delta = t });
             },
             .reasoning => |r| {
+                self.reasoning_bytes += r.len;
                 try emitEvent(self.session, .{ .reasoning_delta = r });
             },
             .tool_begin => |tb| {
