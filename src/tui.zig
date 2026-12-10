@@ -1741,6 +1741,110 @@ pub fn runWithPrompt(
     }
 }
 
+pub const TuiBenchMetrics = struct {
+    turns: usize,
+    fold_mode: TurnFoldMode,
+    samples: usize,
+    visual_rows: usize,
+    wall_p50_ns: u64,
+    wall_p95_ns: u64,
+    wall_p99_ns: u64,
+    cpu_p50_ns: u64,
+    cpu_p95_ns: u64,
+    cpu_p99_ns: u64,
+    peak_frame_bytes: usize,
+    frame_allocs: usize,
+};
+
+/// 80x24 真实 Vaxis 帧渲染微基准（覆盖 Markdown、折叠轮次、吸顶提示与 CountingAllocator）。
+pub fn benchmarkRenderFrames(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    turns: usize,
+    fold_mode: TurnFoldMode,
+    sample_iters: usize,
+) !TuiBenchMetrics {
+    const samples = @max(@as(usize, 1), sample_iters);
+    var state = TuiAppState.init(false);
+    defer state.deinit(gpa);
+    state.turn_fold = fold_mode;
+    state.detail_level = .compact;
+    var client = serve.Client.connectFd(gpa, io, -1);
+
+    for (0..turns) |ti| {
+        var ubuf: [48]u8 = undefined;
+        const umsg = try std.fmt.bufPrint(&ubuf, "Inspect module #{d} implementation details", .{ti + 1});
+        try state.md.appendUserMessage(gpa, umsg);
+        try state.md.feedThinking(gpa, "checking dependencies and memory lifetimes\n");
+        try handleRpcEvent(gpa, &state, &client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"tool_start\",\"name\":\"bash\"}}");
+        try handleRpcEvent(gpa, &state, &client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"tool_end\",\"name\":\"bash\",\"is_error\":false,\"content\":\"L1\\nL2\\nL3\\nL4\\n\"}}");
+        try state.md.feedText(
+            gpa,
+            "## Summary\nParagraph with **bold** and `inline` spans.\n```zig\nconst x = 42;\n```\n| K | V |\n| - | - |\n| a | b |\n",
+        );
+    }
+    try state.md.flushPending(gpa);
+
+    var env_map: std.process.Environ.Map = .init(gpa);
+    defer env_map.deinit();
+    var vx = try vaxis.init(io, gpa, &env_map, .{});
+    vx.sgr = .legacy;
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    defer vx.deinit(gpa, &out.writer);
+    try vx.resize(gpa, &out.writer, .{ .rows = 24, .cols = 80, .x_pixel = 0, .y_pixel = 0 });
+
+    const wall_samples = try gpa.alloc(u64, samples);
+    defer gpa.free(wall_samples);
+    const cpu_samples = try gpa.alloc(u64, samples);
+    defer gpa.free(cpu_samples);
+
+    const warmup: usize = 3;
+    var peak_frame_bytes: usize = 0;
+    var frame_allocs: usize = 0;
+
+    for (0..warmup + samples) |iter| {
+        out.clearRetainingCapacity();
+        var frame_arena: std.heap.ArenaAllocator = .init(gpa);
+        defer frame_arena.deinit();
+        var fa_counter = mem_mod.CountingAllocator.init(frame_arena.allocator());
+
+        const w0 = std.Io.Clock.awake.now(io);
+        const c0 = std.Io.Clock.cpu_thread.now(io);
+        try renderFrameWithArena(gpa, fa_counter.allocator(), &vx, &out.writer, &state);
+        const c1 = std.Io.Clock.cpu_thread.now(io);
+        const w1 = std.Io.Clock.awake.now(io);
+
+        if (iter >= warmup) {
+            const idx = iter - warmup;
+            const wd = w1.nanoseconds - w0.nanoseconds;
+            const cd = c1.nanoseconds - c0.nanoseconds;
+            wall_samples[idx] = if (wd > 0) @intCast(wd) else 0;
+            cpu_samples[idx] = if (cd > 0) @intCast(cd) else 0;
+            peak_frame_bytes = @max(peak_frame_bytes, fa_counter.bytes_allocated);
+            frame_allocs = @max(frame_allocs, fa_counter.alloc_calls);
+        }
+    }
+
+    std.mem.sort(u64, wall_samples, {}, std.sort.asc(u64));
+    std.mem.sort(u64, cpu_samples, {}, std.sort.asc(u64));
+
+    return .{
+        .turns = turns,
+        .fold_mode = fold_mode,
+        .samples = samples,
+        .visual_rows = state.timeline_vp.total_items,
+        .wall_p50_ns = wall_samples[@min(samples - 1, (samples * 50) / 100)],
+        .wall_p95_ns = wall_samples[@min(samples - 1, (samples * 95) / 100)],
+        .wall_p99_ns = wall_samples[@min(samples - 1, (samples * 99) / 100)],
+        .cpu_p50_ns = cpu_samples[@min(samples - 1, (samples * 50) / 100)],
+        .cpu_p95_ns = cpu_samples[@min(samples - 1, (samples * 95) / 100)],
+        .cpu_p99_ns = cpu_samples[@min(samples - 1, (samples * 99) / 100)],
+        .peak_frame_bytes = peak_frame_bytes,
+        .frame_allocs = frame_allocs,
+    };
+}
+
 // ════════════════ § 2 内部布局渲染、事件处理与单元测试 ════════════════
 
 const AppEvent = union(enum) {
@@ -5801,4 +5905,12 @@ test "applyConfigPayload hydrates source, locked, and options from self-describi
     try std.testing.expectEqualStrings("project", state.panel.field(.detail_level).source);
     try std.testing.expect(state.panel.field(.detail_level).locked);
     try std.testing.expectEqualStrings("cli", state.panel.field(.turn_fold).source);
+}
+
+test "benchmarkRenderFrames measures 80x24 TUI frames cleanly with zero leaks" {
+    const m = try benchmarkRenderFrames(std.testing.io, std.testing.allocator, 6, .auto, 3);
+    try std.testing.expectEqual(@as(usize, 6), m.turns);
+    try std.testing.expect(m.visual_rows > 0);
+    try std.testing.expect(m.peak_frame_bytes > 0);
+    try std.testing.expect(m.frame_allocs > 0);
 }

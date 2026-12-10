@@ -68,9 +68,14 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
+    b.installArtifact(bench_exe);
     const run_bench = b.addRunArtifact(bench_exe);
     run_bench.addPassthruArgs();
     b.step("bench", "Run zbit microbenchmarks").dependOn(&run_bench.step);
+
+    const run_bench_suite = b.addSystemCommand(&.{ "python3", "bench/run_benchmarks.py" });
+    run_bench_suite.step.dependOn(b.getInstallStep());
+    b.step("bench-suite", "Run full 4-layer objective benchmark suite and update report").dependOn(&run_bench_suite.step);
 
     // 4. Unit tests across all 10 src/*.zig modules + check-arch gate
     const test_step = b.step("test", "Run check-arch and all 10 module unit tests");
