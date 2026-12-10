@@ -986,6 +986,7 @@ pub fn runWithPrompt(
 
     _ = try client.request("initialize", "{}");
     _ = try client.request("session/subscribe", "{\"from_seq\":0}");
+    state.req_config_get = client.request("config/get", "{}") catch null;
     state.req_provider_get = client.request("provider/get", "{}") catch null;
     state.req_models_list = client.request("models/list", "{}") catch null;
     state.req_models_refresh = client.request("models/refresh", "{}") catch null;
@@ -1097,6 +1098,8 @@ const TuiAppState = struct {
     inline_edit_buf: std.ArrayList(u8) = .empty,
 
     // Outbound JSON-RPC correlation IDs
+    req_config_get: ?u64 = null,
+    req_config_set: ?u64 = null,
     req_provider_get: ?u64 = null,
     req_provider_set: ?u64 = null,
     req_models_list: ?u64 = null,
@@ -1322,6 +1325,47 @@ fn applyProviderPayload(state: *TuiAppState, obj: std.json.ObjectMap) void {
     state.syncSelectionToActiveModel();
 }
 
+fn setFieldOptionByStr(field: *ConfigField, val: []const u8) void {
+    for (field.options, 0..) |opt, idx| {
+        if (std.mem.eql(u8, opt, val)) {
+            field.selected_opt = idx;
+            return;
+        }
+    }
+}
+
+fn applyConfigPayload(state: *TuiAppState, obj: std.json.ObjectMap) void {
+    if (obj.get("tui_theme")) |v| if (v == .string) {
+        setFieldOptionByStr(&state.panel.config_fields[3], v.string);
+        state.theme_mode = resolveTheme(state.panel.currentTheme(), state.no_color);
+    };
+    if (obj.get("permission_mode")) |v| if (v == .string) {
+        const norm = if (std.mem.eql(u8, v.string, "accept_edits")) "accept-edits" else v.string;
+        setFieldOptionByStr(&state.panel.config_fields[2], norm);
+    };
+    if (obj.get("running_queue_mode")) |v| if (v == .string) {
+        setFieldOptionByStr(&state.panel.config_fields[4], v.string);
+        state.queue.default_mode = if (std.mem.eql(u8, v.string, "steer")) .steer else .follow_up;
+    };
+    if (obj.get("trusted")) |v| if (v == .bool) {
+        state.trusted = v.bool;
+    };
+    if (obj.get("branch_generation")) |v| if (v == .integer and v.integer >= 0) {
+        state.branch_generation = @intCast(v.integer);
+    };
+}
+
+fn sendConfigSetRpc(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState, key: []const u8, value: []const u8) !void {
+    var w: std.Io.Writer.Allocating = .init(l0);
+    defer w.deinit();
+    try w.writer.writeAll("{\"key\":");
+    try std.json.Stringify.encodeJsonString(key, .{}, &w.writer);
+    try w.writer.writeAll(",\"value\":");
+    try std.json.Stringify.encodeJsonString(value, .{}, &w.writer);
+    try w.writer.writeAll(",\"persist\":true}");
+    state.req_config_set = client.request("config/set", w.written()) catch null;
+}
+
 fn applyModelsPayload(l0: std.mem.Allocator, state: *TuiAppState, obj: std.json.ObjectMap) !void {
     if (obj.get("active_model")) |v| if (v == .string) state.setActiveModelBuf(v.string);
     if (obj.get("active_effort")) |v| if (v == .string) state.setEffortIdxByStr(v.string);
@@ -1404,7 +1448,13 @@ fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve.Cli
             if (obj.get("result")) |resv| {
                 if (resv == .object) {
                     const robj = resv.object;
-                    if (state.req_provider_get != null and resp_id == state.req_provider_get.?) {
+                    if (state.req_config_get != null and resp_id == state.req_config_get.?) {
+                        state.req_config_get = null;
+                        applyConfigPayload(state, robj);
+                    } else if (state.req_config_set != null and resp_id == state.req_config_set.?) {
+                        state.req_config_set = null;
+                        state.panel.setStatusSlot("Config saved");
+                    } else if (state.req_provider_get != null and resp_id == state.req_provider_get.?) {
                         state.req_provider_get = null;
                         applyProviderPayload(state, robj);
                     } else if (state.req_model_select != null and resp_id == state.req_model_select.?) {
@@ -1563,6 +1613,7 @@ fn handleKeyPress(
         const f = &state.panel.config_fields[2];
         f.selected_opt = (f.selected_opt + 1) % f.options.len;
         state.setNotice(f.value());
+        try sendConfigSetRpc(l0, client, state, "permission_mode", f.value());
         return;
     }
 
@@ -1697,12 +1748,19 @@ fn handleKeyPress(
                     if (outcome == .theme_changed) {
                         state.theme_mode = resolveTheme(state.panel.currentTheme(), state.no_color);
                         state.setNotice(state.panel.config_fields[3].value());
+                        try sendConfigSetRpc(l0, client, state, "tui.theme", state.panel.config_fields[3].value());
                     } else if (outcome == .updated) {
                         if (row == 0) {
                             state.setActiveModelBuf(state.panel.currentModel());
                             try sendModelSelectRpc(l0, client, state, state.activeModel(), state.activeEffortStr());
                         } else if (row == 1) {
                             try sendModelSelectRpc(l0, client, state, state.activeModel(), state.activeEffortStr());
+                        } else if (row == 2) {
+                            try sendConfigSetRpc(l0, client, state, "permission_mode", state.panel.config_fields[2].value());
+                        } else if (row == 4) {
+                            const qm = state.panel.config_fields[4].value();
+                            state.queue.default_mode = if (std.mem.eql(u8, qm, "steer")) .steer else .follow_up;
+                            try sendConfigSetRpc(l0, client, state, "input.running_queue_mode", qm);
                         }
                     }
                 }
@@ -1960,6 +2018,7 @@ fn executeSlashCommand(
             }
             state.theme_mode = resolveTheme(state.panel.currentTheme(), state.no_color);
             state.setNotice(state.panel.config_fields[3].value());
+            try sendConfigSetRpc(l0, client, state, "tui.theme", state.panel.config_fields[3].value());
         },
         .compact => {
             var w: std.Io.Writer.Allocating = .init(l0);
@@ -2508,4 +2567,24 @@ test "TUI provider/models RPC hydration, model cycling, effort clamping, and /mo
     });
     try std.testing.expectEqualStrings("gpt-4o-mini", state.activeModel());
     try std.testing.expectEqualStrings("off", state.activeEffortStr());
+}
+
+test "TUI config/get hydrates light theme, permission_mode, and running_queue_mode" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var state = TuiAppState.init(false);
+    defer state.deinit(gpa);
+    try std.testing.expectEqual(ThemeMode.dark, state.theme_mode);
+
+    var client = serve.Client.connectFd(gpa, io, -1);
+    state.req_config_get = 99;
+    try handleRpcEvent(gpa, &state, &client, "{\"jsonrpc\":\"2.0\",\"id\":99,\"result\":{\"tui_theme\":\"light\",\"permission_mode\":\"accept-edits\",\"running_queue_mode\":\"steer\",\"trusted\":true,\"branch_generation\":2}}");
+
+    try std.testing.expectEqual(ThemeMode.light, state.theme_mode);
+    try std.testing.expectEqual(ThemeMode.light, state.panel.currentTheme());
+    try std.testing.expectEqualStrings("accept-edits", state.panel.currentPerm());
+    try std.testing.expectEqual(QueueItemMode.steer, state.queue.default_mode);
+    try std.testing.expect(state.trusted);
+    try std.testing.expectEqual(@as(u32, 2), state.branch_generation);
 }
