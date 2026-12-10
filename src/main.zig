@@ -1552,16 +1552,26 @@ fn execConfigCmd(
                 try out.print(",\"has_api_key\":{},\"auth\":\"api_key\"}},\"model\":{{", .{has_key});
                 try out.writeAll("\"id\":");
                 try std.json.Stringify.encodeJsonString(ext.config.model, .{}, out);
-                try out.print(",\"effort\":\"{s}\"}},\"appearance\":{{\"theme\":\"{s}\",\"detail_level\":\"{s}\",\"turn_fold\":\"{s}\",\"queue_mode\":\"{s}\"}},\"safety\":{{\"permission_mode\":\"{s}\",\"sandbox\":\"{s}\",\"wal_fsync_mode\":\"{s}\"}}}}\n", .{
-                    @tagName(ext.config.effort),
-                    @tagName(ext.config.tui_theme),
-                    @tagName(ext.config.tui_detail_level),
-                    @tagName(ext.config.tui_turn_fold),
-                    @tagName(ext.config.running_queue_mode),
-                    @tagName(ext.config.permission_mode),
-                    @tagName(ext.config.sandbox),
-                    @tagName(ext.config.wal_fsync_mode),
-                });
+                try out.print(",\"effort\":\"{s}\"}},\"appearance\":{{", .{@tagName(ext.config.effort)});
+                var first_app = true;
+                inline for (ext_mod.SCALAR_CONFIG_SPECS) |spec| {
+                    if (spec.group == .appearance and spec.expose_in_cli_show) {
+                        if (!first_app) try out.writeByte(',');
+                        first_app = false;
+                        const kname = if (std.mem.eql(u8, spec.cli_label, "queue_mode")) "queue_mode" else spec.json_leaf;
+                        try out.print("\"{s}\":\"{s}\"", .{ kname, @tagName(@field(ext.config, spec.field_name)) });
+                    }
+                }
+                try out.writeAll("},\"safety\":{");
+                var first_safe = true;
+                inline for (ext_mod.SCALAR_CONFIG_SPECS) |spec| {
+                    if (spec.group == .safety and spec.expose_in_cli_show) {
+                        if (!first_safe) try out.writeByte(',');
+                        first_safe = false;
+                        try out.print("\"{s}\":\"{s}\"", .{ spec.rpc_key, @tagName(@field(ext.config, spec.field_name)) });
+                    }
+                }
+                try out.writeAll("}}\n");
                 return serve_mod.ExitCode.ok;
             }
 
@@ -1574,14 +1584,18 @@ fn execConfigCmd(
             try out.print("  model           {s}\n", .{ext.config.model});
             try out.print("  effort          {s}\n\n", .{@tagName(ext.config.effort)});
             try out.writeAll("Appearance\n");
-            try out.print("  tui.theme        {s}\n", .{@tagName(ext.config.tui_theme)});
-            try out.print("  tui.detail_level {s}\n", .{@tagName(ext.config.tui_detail_level)});
-            try out.print("  tui.turn_fold    {s}\n", .{@tagName(ext.config.tui_turn_fold)});
-            try out.print("  queue_mode       {s}\n\n", .{@tagName(ext.config.running_queue_mode)});
-            try out.writeAll("Safety\n");
-            try out.print("  permission_mode {s}\n", .{@tagName(ext.config.permission_mode)});
-            try out.print("  sandbox         {s}\n", .{@tagName(ext.config.sandbox)});
-            try out.print("  wal.fsync_mode  {s} [locked]\n", .{@tagName(ext.config.wal_fsync_mode)});
+            inline for (ext_mod.SCALAR_CONFIG_SPECS) |spec| {
+                if (spec.group == .appearance and spec.expose_in_cli_show) {
+                    try out.print("  {s:<16} {s}\n", .{ spec.cli_label, @tagName(@field(ext.config, spec.field_name)) });
+                }
+            }
+            try out.writeAll("\nSafety\n");
+            inline for (ext_mod.SCALAR_CONFIG_SPECS) |spec| {
+                if (spec.group == .safety and spec.expose_in_cli_show) {
+                    const suffix = if (spec.permanently_locked) " [locked]" else "";
+                    try out.print("  {s:<15} {s}{s}\n", .{ spec.cli_label, @tagName(@field(ext.config, spec.field_name)), suffix });
+                }
+            }
             try out.writeAll("\nCommands: `zbit setup` | `zbit use <model>` | `zbit config set <key> <val>`\n");
             return serve_mod.ExitCode.ok;
         },
@@ -1661,30 +1675,33 @@ fn execConfigCmd(
         .list, .explain => {
             var ext = try loadRuntimeExt(gpa, io, env_map, ".", try lookupPersistedTrust(gpa, io, env_map, "."), .{});
             defer ext.deinit();
-            const keys = [_][]const u8{
-                "model",
-                "effort",
-                "permission_mode",
-                "sandbox",
-                "llm.endpoint",
-                "llm.api_key",
-                "tui.theme",
-                "tui.detail_level",
-                "tui.turn_fold",
-                "tui.screen_mode",
-                "tui.mouse",
-                "input.running_queue_mode",
-                "wal.fsync_mode",
-            };
-            for (keys) |k| {
-                if (key.len > 0 and !std.mem.eql(u8, key, k)) continue;
-                if (try ext.config.explainAlloc(gpa, k)) |ex| {
-                    defer gpa.free(ex.value);
-                    const src = if (isPolicyLockedConfigKey(k)) "policy(locked)" else @tagName(ex.source);
-                    if (action == .explain) {
-                        try out.print("{s} = {s} [source={s}]\n", .{ k, ex.value, src });
-                    } else {
-                        try out.print("{s}={s}\n", .{ k, ex.value });
+            const fixed_keys = [_][]const u8{ "model", "llm.endpoint", "llm.api_key" };
+            inline for (fixed_keys) |k| {
+                if (key.len == 0 or std.mem.eql(u8, key, k)) {
+                    if (try ext.config.explainAlloc(gpa, k)) |ex| {
+                        defer gpa.free(ex.value);
+                        const src = if (isPolicyLockedConfigKey(k)) "policy(locked)" else @tagName(ex.source);
+                        if (action == .explain) {
+                            try out.print("{s} = {s} [source={s}]\n", .{ k, ex.value, src });
+                        } else {
+                            try out.print("{s}={s}\n", .{ k, ex.value });
+                        }
+                    }
+                }
+            }
+            inline for (ext_mod.SCALAR_CONFIG_SPECS) |spec| {
+                if (spec.expose_in_cli_show or spec.save_in_global_json) {
+                    const k = spec.key;
+                    if (key.len == 0 or std.mem.eql(u8, key, k)) {
+                        if (try ext.config.explainAlloc(gpa, k)) |ex| {
+                            defer gpa.free(ex.value);
+                            const src = if (isPolicyLockedConfigKey(k)) "policy(locked)" else @tagName(ex.source);
+                            if (action == .explain) {
+                                try out.print("{s} = {s} [source={s}]\n", .{ k, ex.value, src });
+                            } else {
+                                try out.print("{s}={s}\n", .{ k, ex.value });
+                            }
+                        }
                     }
                 }
             }
