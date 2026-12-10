@@ -1,156 +1,1423 @@
-//! main.zig — 程序唯一入口、版本与命令树分发、信任门控与 Embedded SocketPair 装配。
+//! main.zig — 程序唯一入口、Tier 0/1 正交命令树分发、信任门控、退出码纪律与 Embedded SocketPair 装配。
 //! 边界：遵守 std.process.Init 入口契约；先完成目录信任判定再加载冻结 ExtManager 与工具注册表。
 //! 内存：使用 init.gpa 与 init.arena 分层运行。
 
 const std = @import("std");
 const vaxis = @import("vaxis");
 const mem_mod = @import("mem.zig");
-const store = @import("store.zig");
-const net = @import("net.zig");
-const llm = @import("llm.zig");
-const tools = @import("tools.zig");
+const store_mod = @import("store.zig");
+const net_mod = @import("net.zig");
+const llm_mod = @import("llm.zig");
+const tools_mod = @import("tools.zig");
 const ext_mod = @import("ext.zig");
-const agent = @import("agent.zig");
-const serve = @import("serve.zig");
-const tui = @import("tui.zig");
+const agent_mod = @import("agent.zig");
+const serve_mod = @import("serve.zig");
+const tui_mod = @import("tui.zig");
 
 // ════════════════ § 1 公共 API ════════════════
 
 pub const panic = vaxis.Panic;
+
+/// 统一模块命名空间导出（供 test-dst / test-golden / bench 通过单一 zbit 模块引用，避免 Zig 0.17 多模块重复归属冲突）。
+pub const modules = struct {
+    pub const mem = mem_mod;
+    pub const store = store_mod;
+    pub const net = net_mod;
+    pub const llm = llm_mod;
+    pub const tools = tools_mod;
+    pub const ext = ext_mod;
+    pub const agent = agent_mod;
+    pub const serve = serve_mod;
+    pub const tui = tui_mod;
+};
+
+pub const ToolsProfile = enum {
+    full,
+    minimal,
+};
+
+pub const EffortArg = enum {
+    low,
+    medium,
+    high,
+    xhigh,
+};
+
+pub const PermArg = enum {
+    ask,
+    accept_edits,
+    plan,
+    auto,
+};
+
+pub const SandboxArg = enum {
+    read_only,
+    workspace_write,
+    full,
+};
+
+pub const SessionAction = enum {
+    list,
+    inspect,
+    resume_cmd,
+};
+
+pub const ConfigAction = enum {
+    get,
+    set,
+    unset,
+    list,
+    explain,
+    path,
+};
+
+pub const AuthAction = enum {
+    trust,
+    revoke,
+    status,
+};
+
+pub const ExtAction = enum {
+    list,
+    inspect,
+    reload,
+};
+
+pub const DaemonAction = enum {
+    rpc,
+};
+
+pub const RunOptions = struct {
+    prompt: []const u8 = "",
+    read_stdin: bool = false,
+    print_mode: bool = false,
+    json_mode: bool = false,
+    tools_profile: ToolsProfile = .full,
+    endpoint: []const u8 = "http://127.0.0.1:8083/v1",
+    model: []const u8 = "qwen-35b",
+    effort: EffortArg = .xhigh,
+    permission_mode: PermArg = .ask,
+    dangerously_bypass: bool = false,
+    sandbox: SandboxArg = .workspace_write,
+    max_turns: u32 = 16,
+    max_budget_tokens: u64 = 0,
+    wal_path: []const u8 = "",
+    blob_dir: []const u8 = ".zbit/blobs",
+    explicit_trust: bool = false,
+    cwd: []const u8 = ".",
+    resume_id: []const u8 = "",
+    continue_latest: bool = false,
+    fork: bool = false,
+    no_color: bool = false,
+    dump_system_prompt: bool = false,
+};
+
+pub const ParsedCommand = union(enum) {
+    version: struct { verbose: bool = false },
+    help,
+    interactive: RunOptions,
+    run: RunOptions,
+    session: struct {
+        action: SessionAction,
+        target: []const u8 = "",
+        dir: []const u8 = ".zbit/sessions",
+        json_mode: bool = false,
+        explicit_trust: bool = false,
+        prompt: []const u8 = "",
+    },
+    config: struct {
+        action: ConfigAction,
+        key: []const u8 = "",
+        value: []const u8 = "",
+        json_mode: bool = false,
+    },
+    auth: struct {
+        action: AuthAction,
+        sub_op: []const u8 = "add",
+        target_path: []const u8 = ".",
+        json_mode: bool = false,
+    },
+    ext: struct {
+        action: ExtAction,
+        target: []const u8 = "",
+        json_mode: bool = false,
+        cwd: []const u8 = ".",
+    },
+    daemon: struct {
+        action: DaemonAction,
+        cwd: []const u8 = ".",
+    },
+    doctor: struct {
+        json_mode: bool = false,
+        endpoint: []const u8 = "http://127.0.0.1:8083/v1",
+        wal_path: []const u8 = "",
+        cwd: []const u8 = ".",
+    },
+};
+
+pub const CliParseError = error{
+    InvalidFlag,
+    MissingValue,
+    UnknownSubcommand,
+    InvalidEnumValue,
+    MissingArgument,
+};
+
+/// 纯函数解析 Tier 0 & Tier 1 正交命令行树（args[0] 为 argv0，与 std.process.Init 一致）。
+pub fn parseCliArgs(args: []const []const u8) CliParseError!ParsedCommand {
+    if (args.len <= 1) {
+        return .{ .interactive = .{} };
+    }
+
+    const first = args[1];
+    if (std.mem.eql(u8, first, "--version") or std.mem.eql(u8, first, "-V")) {
+        var verbose = false;
+        for (args[2..]) |a| {
+            if (std.mem.eql(u8, a, "--verbose")) verbose = true;
+        }
+        return .{ .version = .{ .verbose = verbose } };
+    }
+    if (std.mem.eql(u8, first, "--help") or std.mem.eql(u8, first, "-h")) {
+        return .help;
+    }
+
+    // Tier 0 headless: `zbit run ...` or alias `zbit exec ...`
+    if (std.mem.eql(u8, first, "run") or std.mem.eql(u8, first, "exec")) {
+        const opts = try parseRunOptions(args[2..], true);
+        return .{ .run = opts };
+    }
+
+    // Tier 1 Domain 1: `zbit session <list|inspect|resume>` (+ aliases `sessions`, `resume`)
+    if (std.mem.eql(u8, first, "session") or std.mem.eql(u8, first, "sessions")) {
+        return parseSessionArgs(args[2..]);
+    }
+    if (std.mem.eql(u8, first, "resume")) {
+        var sub_buf: [16][]const u8 = undefined;
+        sub_buf[0] = "resume";
+        const n = @min(args.len - 2, sub_buf.len - 1);
+        for (0..n) |i| sub_buf[1 + i] = args[2 + i];
+        return parseSessionArgs(sub_buf[0 .. 1 + n]);
+    }
+
+    // Tier 1 Domain 2: `zbit config <get|set|unset|list|explain|path>`
+    if (std.mem.eql(u8, first, "config")) {
+        return parseConfigArgs(args[2..]);
+    }
+
+    // Tier 1 Domain 3: `zbit auth <trust|revoke|status>` (+ alias `trust`)
+    if (std.mem.eql(u8, first, "auth")) {
+        return parseAuthArgs(args[2..]);
+    }
+    if (std.mem.eql(u8, first, "trust")) {
+        var sub_buf: [16][]const u8 = undefined;
+        sub_buf[0] = "trust";
+        const n = @min(args.len - 2, sub_buf.len - 1);
+        for (0..n) |i| sub_buf[1 + i] = args[2 + i];
+        return parseAuthArgs(sub_buf[0 .. 1 + n]);
+    }
+
+    // Tier 1 Domain 4: `zbit ext <list|inspect|reload>`
+    if (std.mem.eql(u8, first, "ext")) {
+        return parseExtArgs(args[2..]);
+    }
+
+    // Tier 1 Domain 5: `zbit daemon rpc` (+ alias `rpc`)
+    if (std.mem.eql(u8, first, "daemon")) {
+        return parseDaemonArgs(args[2..]);
+    }
+    if (std.mem.eql(u8, first, "rpc")) {
+        return .{ .daemon = .{ .action = .rpc } };
+    }
+
+    // Cross-layer read-only probe: `zbit doctor [--json] [--endpoint ...] [--wal ...]`
+    if (std.mem.eql(u8, first, "doctor")) {
+        return parseDoctorArgs(args[2..]);
+    }
+
+    // Top-level shorthand `zbit -p "..."` -> headless run; otherwise Tier 0 interactive `zbit [PROMPT]`
+    var is_headless_shorthand = false;
+    for (args[1..]) |a| {
+        if (std.mem.eql(u8, a, "-p") or std.mem.eql(u8, a, "--print")) {
+            is_headless_shorthand = true;
+            break;
+        }
+    }
+    const opts = try parseRunOptions(args[1..], is_headless_shorthand);
+    if (is_headless_shorthand) return .{ .run = opts };
+    return .{ .interactive = opts };
+}
 
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const io = init.io;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
 
-    if (args.len >= 2 and (std.mem.eql(u8, args[1], "--version") or std.mem.eql(u8, args[1], "-V"))) {
-        var buf: [128]u8 = undefined;
-        var stdout = std.Io.File.stdout().writer(io, &buf);
-        try stdout.interface.writeAll("zbit 0.1.0 (zig 0.17.1)\n");
-        try stdout.interface.flush();
-        return;
-    }
+    const cmd = parseCliArgs(args) catch |err| {
+        var ebuf: [512]u8 = undefined;
+        var stderr = std.Io.File.stderr().writer(io, &ebuf);
+        try stderr.interface.print("zbit: invalid CLI arguments ({s}). Run `zbit --help` for usage.\n", .{@errorName(err)});
+        try stderr.interface.flush();
+        std.process.exit(serve_mod.ExitCode.cli_error);
+    };
 
-    if (args.len >= 2 and std.mem.eql(u8, args[1], "run")) {
-        const ok = try execHeadlessRun(gpa, io, args[2..]);
-        if (!ok) std.process.exit(1);
-        return;
+    const code = try dispatchCommand(gpa, io, init.environ_map, cmd);
+    if (code != serve_mod.ExitCode.ok) {
+        std.process.exit(code);
     }
-
-    if (args.len >= 3 and std.mem.eql(u8, args[1], "daemon") and std.mem.eql(u8, args[2], "rpc")) {
-        try execDaemonRpc(gpa, io);
-        return;
-    }
-
-    if (args.len >= 2 and std.mem.eql(u8, args[1], "doctor")) {
-        var buf: [256]u8 = undefined;
-        var stdout = std.Io.File.stdout().writer(io, &buf);
-        try stdout.interface.writeAll("zbit doctor OK: read-only probe passed (0 inference requests sent)\n");
-        try stdout.interface.flush();
-        return;
-    }
-
-    // 默认 Tier 0 交互执行：同进程 UnixSocketPair -> Embedded Serve + libvaxis TUI
-    try execInteractiveTui(gpa, io, init.environ_map);
 }
 
-// ════════════════ § 2 内部命令解析、装配与测试 ════════════════
+// ════════════════ § 2 内部命令解析、装配与单元测试 ════════════════
 
-fn execHeadlessRun(gpa: std.mem.Allocator, io: std.Io, sub_args: []const []const u8) !bool {
-    var endpoint: []const u8 = "http://127.0.0.1:8083/v1";
-    var model: []const u8 = "qwen-35b";
-    var wal_path: []const u8 = "";
-    var blob_dir: []const u8 = ".zbit/blobs";
+fn parseRunOptions(sub_args: []const []const u8, is_run: bool) CliParseError!RunOptions {
+    var opts: RunOptions = .{};
+    var i: usize = 0;
+    while (i < sub_args.len) : (i += 1) {
+        const a = sub_args[i];
+        if (std.mem.eql(u8, a, "-p") or std.mem.eql(u8, a, "--print")) {
+            opts.print_mode = true;
+        } else if (std.mem.eql(u8, a, "--json")) {
+            opts.json_mode = true;
+        } else if (std.mem.eql(u8, a, "--trust")) {
+            opts.explicit_trust = true;
+        } else if (std.mem.eql(u8, a, "--dangerously-bypass-approvals")) {
+            opts.dangerously_bypass = true;
+        } else if (std.mem.eql(u8, a, "--no-color")) {
+            opts.no_color = true;
+        } else if (std.mem.eql(u8, a, "--fork")) {
+            opts.fork = true;
+        } else if (std.mem.eql(u8, a, "-c") or std.mem.eql(u8, a, "--continue")) {
+            opts.continue_latest = true;
+        } else if (std.mem.eql(u8, a, "--dump-system-prompt")) {
+            opts.dump_system_prompt = true;
+        } else if (std.mem.eql(u8, a, "--endpoint")) {
+            if (i + 1 >= sub_args.len) return error.MissingValue;
+            i += 1;
+            opts.endpoint = sub_args[i];
+        } else if (std.mem.eql(u8, a, "--model") or std.mem.eql(u8, a, "-m")) {
+            if (i + 1 >= sub_args.len) return error.MissingValue;
+            i += 1;
+            opts.model = sub_args[i];
+        } else if (std.mem.eql(u8, a, "--effort")) {
+            if (i + 1 >= sub_args.len) return error.MissingValue;
+            i += 1;
+            opts.effort = parseEffort(sub_args[i]) orelse return error.InvalidEnumValue;
+        } else if (std.mem.eql(u8, a, "--permission-mode")) {
+            if (i + 1 >= sub_args.len) return error.MissingValue;
+            i += 1;
+            opts.permission_mode = parsePerm(sub_args[i]) orelse return error.InvalidEnumValue;
+        } else if (std.mem.eql(u8, a, "--sandbox")) {
+            if (i + 1 >= sub_args.len) return error.MissingValue;
+            i += 1;
+            opts.sandbox = parseSandbox(sub_args[i]) orelse return error.InvalidEnumValue;
+        } else if (std.mem.eql(u8, a, "--tools")) {
+            if (i + 1 >= sub_args.len) return error.MissingValue;
+            i += 1;
+            if (std.mem.eql(u8, sub_args[i], "minimal")) {
+                opts.tools_profile = .minimal;
+            } else if (std.mem.eql(u8, sub_args[i], "full")) {
+                opts.tools_profile = .full;
+            } else {
+                return error.InvalidEnumValue;
+            }
+        } else if (std.mem.eql(u8, a, "--max-turns")) {
+            if (i + 1 >= sub_args.len) return error.MissingValue;
+            i += 1;
+            opts.max_turns = std.fmt.parseInt(u32, sub_args[i], 10) catch return error.InvalidEnumValue;
+        } else if (std.mem.eql(u8, a, "--max-budget-tokens")) {
+            if (i + 1 >= sub_args.len) return error.MissingValue;
+            i += 1;
+            opts.max_budget_tokens = std.fmt.parseInt(u64, sub_args[i], 10) catch return error.InvalidEnumValue;
+        } else if (std.mem.eql(u8, a, "--wal")) {
+            if (i + 1 >= sub_args.len) return error.MissingValue;
+            i += 1;
+            opts.wal_path = sub_args[i];
+        } else if (std.mem.eql(u8, a, "--blobs")) {
+            if (i + 1 >= sub_args.len) return error.MissingValue;
+            i += 1;
+            opts.blob_dir = sub_args[i];
+        } else if (std.mem.eql(u8, a, "--resume")) {
+            if (i + 1 >= sub_args.len) return error.MissingValue;
+            i += 1;
+            opts.resume_id = sub_args[i];
+        } else if (std.mem.eql(u8, a, "-C") or std.mem.eql(u8, a, "--cd")) {
+            if (i + 1 >= sub_args.len) return error.MissingValue;
+            i += 1;
+            opts.cwd = sub_args[i];
+        } else if (std.mem.eql(u8, a, "-")) {
+            if (is_run) opts.read_stdin = true else return error.InvalidFlag;
+        } else if (std.mem.startsWith(u8, a, "-")) {
+            return error.InvalidFlag;
+        } else {
+            opts.prompt = a;
+        }
+    }
+    return opts;
+}
+
+fn parseEffort(v: []const u8) ?EffortArg {
+    if (std.mem.eql(u8, v, "low")) return .low;
+    if (std.mem.eql(u8, v, "medium")) return .medium;
+    if (std.mem.eql(u8, v, "high")) return .high;
+    if (std.mem.eql(u8, v, "xhigh")) return .xhigh;
+    return null;
+}
+
+fn parsePerm(v: []const u8) ?PermArg {
+    if (std.mem.eql(u8, v, "ask")) return .ask;
+    if (std.mem.eql(u8, v, "accept-edits") or std.mem.eql(u8, v, "accept_edits")) return .accept_edits;
+    if (std.mem.eql(u8, v, "plan")) return .plan;
+    if (std.mem.eql(u8, v, "auto")) return .auto;
+    return null;
+}
+
+fn parseSandbox(v: []const u8) ?SandboxArg {
+    if (std.mem.eql(u8, v, "read-only") or std.mem.eql(u8, v, "read_only")) return .read_only;
+    if (std.mem.eql(u8, v, "workspace-write") or std.mem.eql(u8, v, "workspace_write")) return .workspace_write;
+    if (std.mem.eql(u8, v, "full")) return .full;
+    return null;
+}
+
+fn parseSessionArgs(sub_args: []const []const u8) CliParseError!ParsedCommand {
+    if (sub_args.len == 0) return error.MissingArgument;
+    const act_str = sub_args[0];
+    const action: SessionAction = if (std.mem.eql(u8, act_str, "list"))
+        .list
+    else if (std.mem.eql(u8, act_str, "inspect"))
+        .inspect
+    else if (std.mem.eql(u8, act_str, "resume"))
+        .resume_cmd
+    else
+        return error.UnknownSubcommand;
+
+    var target: []const u8 = "";
+    var dir: []const u8 = ".zbit/sessions";
     var json_mode = false;
-    var trusted = true;
+    var explicit_trust = false;
     var prompt: []const u8 = "";
 
-    var i: usize = 0;
+    var i: usize = 1;
     while (i < sub_args.len) : (i += 1) {
         const a = sub_args[i];
         if (std.mem.eql(u8, a, "--json")) {
             json_mode = true;
         } else if (std.mem.eql(u8, a, "--trust")) {
-            trusted = true;
-        } else if (std.mem.eql(u8, a, "--endpoint") and i + 1 < sub_args.len) {
+            explicit_trust = true;
+        } else if (std.mem.eql(u8, a, "--dir")) {
+            if (i + 1 >= sub_args.len) return error.MissingValue;
             i += 1;
-            endpoint = sub_args[i];
-        } else if (std.mem.eql(u8, a, "--model") and i + 1 < sub_args.len) {
+            dir = sub_args[i];
+        } else if (std.mem.eql(u8, a, "--prompt") or std.mem.eql(u8, a, "-p")) {
+            if (i + 1 >= sub_args.len) return error.MissingValue;
             i += 1;
-            model = sub_args[i];
-        } else if (std.mem.eql(u8, a, "--wal") and i + 1 < sub_args.len) {
-            i += 1;
-            wal_path = sub_args[i];
-        } else if (std.mem.eql(u8, a, "--blobs") and i + 1 < sub_args.len) {
-            i += 1;
-            blob_dir = sub_args[i];
-        } else if (!std.mem.startsWith(u8, a, "-")) {
-            prompt = a;
+            prompt = sub_args[i];
+        } else if (std.mem.startsWith(u8, a, "-")) {
+            return error.InvalidFlag;
+        } else if (target.len == 0) {
+            target = a;
         }
     }
 
+    if ((action == .inspect or action == .resume_cmd) and target.len == 0) {
+        return error.MissingArgument;
+    }
+
+    return .{ .session = .{
+        .action = action,
+        .target = target,
+        .dir = dir,
+        .json_mode = json_mode,
+        .explicit_trust = explicit_trust,
+        .prompt = prompt,
+    } };
+}
+
+fn parseConfigArgs(sub_args: []const []const u8) CliParseError!ParsedCommand {
+    if (sub_args.len == 0) return error.MissingArgument;
+    const act_str = sub_args[0];
+    const action: ConfigAction = if (std.mem.eql(u8, act_str, "get"))
+        .get
+    else if (std.mem.eql(u8, act_str, "set"))
+        .set
+    else if (std.mem.eql(u8, act_str, "unset"))
+        .unset
+    else if (std.mem.eql(u8, act_str, "list"))
+        .list
+    else if (std.mem.eql(u8, act_str, "explain"))
+        .explain
+    else if (std.mem.eql(u8, act_str, "path"))
+        .path
+    else
+        return error.UnknownSubcommand;
+
+    var key: []const u8 = "";
+    var val: []const u8 = "";
+    var json_mode = false;
+    var pos: usize = 0;
+
+    for (sub_args[1..]) |a| {
+        if (std.mem.eql(u8, a, "--json")) {
+            json_mode = true;
+        } else if (std.mem.startsWith(u8, a, "-")) {
+            return error.InvalidFlag;
+        } else {
+            if (pos == 0) key = a else if (pos == 1) val = a;
+            pos += 1;
+        }
+    }
+
+    if ((action == .get or action == .unset) and key.len == 0) return error.MissingArgument;
+    if (action == .set and (key.len == 0 or val.len == 0)) return error.MissingArgument;
+
+    return .{ .config = .{
+        .action = action,
+        .key = key,
+        .value = val,
+        .json_mode = json_mode,
+    } };
+}
+
+fn parseAuthArgs(sub_args: []const []const u8) CliParseError!ParsedCommand {
+    if (sub_args.len == 0) return error.MissingArgument;
+    const act_str = sub_args[0];
+    const action: AuthAction = if (std.mem.eql(u8, act_str, "trust"))
+        .trust
+    else if (std.mem.eql(u8, act_str, "revoke"))
+        .revoke
+    else if (std.mem.eql(u8, act_str, "status"))
+        .status
+    else
+        return error.UnknownSubcommand;
+
+    var sub_op: []const u8 = "add";
+    var target_path: []const u8 = ".";
+    var json_mode = false;
+    var got_path = false;
+
+    for (sub_args[1..]) |a| {
+        if (std.mem.eql(u8, a, "--json")) {
+            json_mode = true;
+        } else if (std.mem.startsWith(u8, a, "-")) {
+            return error.InvalidFlag;
+        } else if (action == .trust and !got_path and (std.mem.eql(u8, a, "add") or std.mem.eql(u8, a, "list") or std.mem.eql(u8, a, "rm"))) {
+            sub_op = a;
+        } else if (!got_path) {
+            target_path = a;
+            got_path = true;
+        }
+    }
+
+    return .{ .auth = .{
+        .action = action,
+        .sub_op = sub_op,
+        .target_path = target_path,
+        .json_mode = json_mode,
+    } };
+}
+
+fn parseExtArgs(sub_args: []const []const u8) CliParseError!ParsedCommand {
+    if (sub_args.len == 0) return error.MissingArgument;
+    const act_str = sub_args[0];
+    const action: ExtAction = if (std.mem.eql(u8, act_str, "list"))
+        .list
+    else if (std.mem.eql(u8, act_str, "inspect"))
+        .inspect
+    else if (std.mem.eql(u8, act_str, "reload"))
+        .reload
+    else
+        return error.UnknownSubcommand;
+
+    var target: []const u8 = "";
+    var json_mode = false;
+    var cwd: []const u8 = ".";
+    var i: usize = 1;
+    while (i < sub_args.len) : (i += 1) {
+        const a = sub_args[i];
+        if (std.mem.eql(u8, a, "--json")) {
+            json_mode = true;
+        } else if (std.mem.eql(u8, a, "-C") or std.mem.eql(u8, a, "--cd")) {
+            if (i + 1 >= sub_args.len) return error.MissingValue;
+            i += 1;
+            cwd = sub_args[i];
+        } else if (std.mem.startsWith(u8, a, "-")) {
+            return error.InvalidFlag;
+        } else if (target.len == 0) {
+            target = a;
+        }
+    }
+    if (action == .inspect and target.len == 0) return error.MissingArgument;
+
+    return .{ .ext = .{
+        .action = action,
+        .target = target,
+        .json_mode = json_mode,
+        .cwd = cwd,
+    } };
+}
+
+fn parseDaemonArgs(sub_args: []const []const u8) CliParseError!ParsedCommand {
+    if (sub_args.len == 0) return error.MissingArgument;
+    if (!std.mem.eql(u8, sub_args[0], "rpc")) return error.UnknownSubcommand;
+    return .{ .daemon = .{ .action = .rpc } };
+}
+
+fn parseDoctorArgs(sub_args: []const []const u8) CliParseError!ParsedCommand {
+    var json_mode = false;
+    var endpoint: []const u8 = "http://127.0.0.1:8083/v1";
+    var wal_path: []const u8 = "";
+    var cwd: []const u8 = ".";
+    var i: usize = 0;
+    while (i < sub_args.len) : (i += 1) {
+        const a = sub_args[i];
+        if (std.mem.eql(u8, a, "--json")) {
+            json_mode = true;
+        } else if (std.mem.eql(u8, a, "--endpoint")) {
+            if (i + 1 >= sub_args.len) return error.MissingValue;
+            i += 1;
+            endpoint = sub_args[i];
+        } else if (std.mem.eql(u8, a, "--wal")) {
+            if (i + 1 >= sub_args.len) return error.MissingValue;
+            i += 1;
+            wal_path = sub_args[i];
+        } else if (std.mem.eql(u8, a, "-C") or std.mem.eql(u8, a, "--cd")) {
+            if (i + 1 >= sub_args.len) return error.MissingValue;
+            i += 1;
+            cwd = sub_args[i];
+        } else {
+            return error.InvalidFlag;
+        }
+    }
+    return .{ .doctor = .{
+        .json_mode = json_mode,
+        .endpoint = endpoint,
+        .wal_path = wal_path,
+        .cwd = cwd,
+    } };
+}
+
+fn resolveConfigDir(gpa: std.mem.Allocator, env_map: *std.process.Environ.Map) ![]u8 {
+    if (env_map.get("ZBIT_CONFIG_DIR")) |dir| {
+        if (dir.len > 0) return gpa.dupe(u8, dir);
+    }
+    if (env_map.get("HOME")) |home| {
+        if (home.len > 0) return std.fs.path.join(gpa, &.{ home, ".config", "zbit" });
+    }
+    return gpa.dupe(u8, ".zbit");
+}
+
+fn dispatchCommand(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    env_map: *std.process.Environ.Map,
+    cmd: ParsedCommand,
+) !u8 {
+    switch (cmd) {
+        .version => |v| {
+            var buf: [256]u8 = undefined;
+            var stdout = std.Io.File.stdout().writer(io, &buf);
+            if (v.verbose) {
+                try stdout.interface.writeAll("zbit 0.1.0 (zig 0.17.1, libvaxis 0.6.0, schema_ver 1)\n");
+            } else {
+                try stdout.interface.writeAll("zbit 0.1.0 (zig 0.17.1)\n");
+            }
+            try stdout.interface.flush();
+            return serve_mod.ExitCode.ok;
+        },
+        .help => {
+            var buf: [2048]u8 = undefined;
+            var stdout = std.Io.File.stdout().writer(io, &buf);
+            try stdout.interface.writeAll(
+                \\zbit 0.1.0 — Zig 0.17.1 Coding Agent Harness
+                \\
+                \\Tier 0 (Execution):
+                \\  zbit [PROMPT]                          Interactive libvaxis TUI (in-process UnixSocketPair)
+                \\  zbit run [PROMPT|-] [-p] [--json]      Headless automation (stdout JSONL / exit 77 on ask)
+                \\
+                \\Tier 1 (Orthogonal Resource Domains):
+                \\  zbit session list|inspect|resume       WAL session & branch lifecycle
+                \\  zbit config get|set|unset|list|explain|path  6-layer source-aware configuration
+                \\  zbit auth trust|revoke|status          Workspace trust & RBAC boundaries
+                \\  zbit ext list|inspect|reload           Skills, commands, and rule hooks
+                \\  zbit daemon rpc                        Stdio JSON-RPC 2.0 host
+                \\  zbit doctor [--json]                   Strictly read-only health check (0 inference calls)
+                \\
+                \\Orthogonal Flags:
+                \\  -m, --model <NAME>  --effort <low|medium|high|xhigh>  --endpoint <URL>
+                \\  --permission-mode <ask|accept-edits|plan|auto>  --dangerously-bypass-approvals
+                \\  --sandbox <read-only|workspace-write|full>  --tools <full|minimal>
+                \\  --wal <PATH>  --blobs <DIR>  --trust  --json  --no-color  -V, --version
+                \\
+            );
+            try stdout.interface.flush();
+            return serve_mod.ExitCode.ok;
+        },
+        .run => |opts| return execHeadlessRun(gpa, io, env_map, opts),
+        .interactive => |opts| {
+            try execInteractiveTui(gpa, io, env_map, opts);
+            return serve_mod.ExitCode.ok;
+        },
+        .session => |s| return execSessionCmd(gpa, io, env_map, s.action, s.target, s.dir, s.json_mode, s.explicit_trust, s.prompt),
+        .config => |c| {
+            var out_buf: [4096]u8 = undefined;
+            var stdout = std.Io.File.stdout().writer(io, &out_buf);
+            var err_buf: [512]u8 = undefined;
+            var stderr = std.Io.File.stderr().writer(io, &err_buf);
+            const code = try execConfigCmd(gpa, io, env_map, c.action, c.key, c.value, c.json_mode, &stdout.interface, &stderr.interface);
+            try stdout.interface.flush();
+            try stderr.interface.flush();
+            return code;
+        },
+        .auth => |a| {
+            var out_buf: [4096]u8 = undefined;
+            var stdout = std.Io.File.stdout().writer(io, &out_buf);
+            const code = try execAuthCmd(gpa, io, env_map, a.action, a.sub_op, a.target_path, a.json_mode, &stdout.interface);
+            try stdout.interface.flush();
+            return code;
+        },
+        .ext => |e| return execExtCmd(gpa, io, e.action, e.target, e.cwd, e.json_mode),
+        .daemon => |d| {
+            try execDaemonRpc(gpa, io, d.cwd);
+            return serve_mod.ExitCode.ok;
+        },
+        .doctor => |doc| {
+            var out_buf: [1024]u8 = undefined;
+            var stdout = std.Io.File.stdout().writer(io, &out_buf);
+            const code = try execDoctor(gpa, io, env_map, doc.endpoint, doc.wal_path, doc.cwd, doc.json_mode, &stdout.interface);
+            try stdout.interface.flush();
+            return code;
+        },
+    }
+}
+
+fn readStdinAll(gpa: std.mem.Allocator, io: std.Io) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    const stdin_file = std.Io.File.stdin();
+    var buf: [4096]u8 = undefined;
+    while (true) {
+        var iov = [_][]u8{&buf};
+        const n = stdin_file.readStreaming(io, &iov) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => return err,
+        };
+        if (n == 0) break;
+        try out.appendSlice(gpa, buf[0..n]);
+        if (out.items.len >= 4 * 1024 * 1024) break;
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+fn execHeadlessRun(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    env_map: *std.process.Environ.Map,
+    opts: RunOptions,
+) !u8 {
+    var owned_stdin: ?[]u8 = null;
+    defer if (owned_stdin) |s| gpa.free(s);
+
+    const prompt: []const u8 = if (opts.read_stdin or (opts.print_mode and opts.prompt.len == 0)) blk: {
+        owned_stdin = try readStdinAll(gpa, io);
+        break :blk std.mem.trimEnd(u8, owned_stdin.?, "\r\n");
+    } else opts.prompt;
+
+    const trusted = opts.explicit_trust or (try lookupPersistedTrust(gpa, io, env_map, opts.cwd));
+    const auto_approve = opts.dangerously_bypass or opts.permission_mode == .auto;
+
     const allocs = mem_mod.Allocators.init(gpa);
-    var ext = try ext_mod.ExtManager.load(gpa, io, ".", trusted, .{});
+    var ext = try ext_mod.ExtManager.load(gpa, io, opts.cwd, trusted, .{
+        .explicit_trust = trusted,
+        .endpoint_override = opts.endpoint,
+    });
     defer ext.deinit();
-    var reg = try tools.Registry.init(gpa, false);
+    var reg = try tools_mod.Registry.init(gpa, opts.tools_profile == .minimal);
     defer reg.deinit();
 
-    const session = try agent.Session.create(&allocs, io, .{
-        .endpoint_url = endpoint,
-        .model = model,
-        .wal_path = wal_path,
-        .blob_dir = blob_dir,
+    const session = try agent_mod.Session.create(&allocs, io, .{
+        .endpoint_url = opts.endpoint,
+        .model = opts.model,
+        .wal_path = opts.wal_path,
+        .blob_dir = opts.blob_dir,
+        .max_steps_per_turn = opts.max_turns,
     }, &ext, &reg);
     defer session.deinit();
 
-    return serve.runHeadless(io, gpa, session, prompt, json_mode);
+    if (opts.dump_system_prompt) {
+        var buf: [4096]u8 = undefined;
+        var stdout = std.Io.File.stdout().writer(io, &buf);
+        try stdout.interface.writeAll(session.l0_system_prompt);
+        try stdout.interface.writeByte('\n');
+        try stdout.interface.flush();
+        return serve_mod.ExitCode.ok;
+    }
+
+    return serve_mod.runHeadless(io, gpa, session, prompt, .{
+        .json_mode = opts.json_mode,
+        .auto_approve = auto_approve,
+    });
 }
 
-fn execDaemonRpc(gpa: std.mem.Allocator, io: std.Io) !void {
-    const allocs = mem_mod.Allocators.init(gpa);
-    var ext = try ext_mod.ExtManager.load(gpa, io, ".", false, .{});
+fn execSessionCmd(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    env_map: *std.process.Environ.Map,
+    action: SessionAction,
+    target: []const u8,
+    dir_path: []const u8,
+    json_mode: bool,
+    explicit_trust: bool,
+    prompt: []const u8,
+) !u8 {
+    var out_buf: [4096]u8 = undefined;
+    var stdout = std.Io.File.stdout().writer(io, &out_buf);
+
+    switch (action) {
+        .list => {
+            var names: std.ArrayList([]u8) = .empty;
+            defer {
+                for (names.items) |n| gpa.free(n);
+                names.deinit(gpa);
+            }
+            if (std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true })) |dir_handle| {
+                var dir = dir_handle;
+                defer dir.close(io);
+                var it = dir.iterate();
+                while (try it.next(io)) |entry| {
+                    if (entry.kind == .file and (std.mem.endsWith(u8, entry.name, ".wal") or std.mem.endsWith(u8, entry.name, ".jsonl"))) {
+                        try names.append(gpa, try gpa.dupe(u8, entry.name));
+                    }
+                }
+            } else |_| {}
+
+            if (json_mode) {
+                try stdout.interface.writeAll("{\"sessions\":[");
+                for (names.items, 0..) |n, idx| {
+                    if (idx > 0) try stdout.interface.writeByte(',');
+                    try std.json.Stringify.encodeJsonString(n, .{}, &stdout.interface);
+                }
+                try stdout.interface.writeAll("]}\n");
+            } else if (names.items.len == 0) {
+                try stdout.interface.print("No sessions found in {s}\n", .{dir_path});
+            } else {
+                for (names.items) |n| {
+                    try stdout.interface.print("{s}\n", .{n});
+                }
+            }
+            try stdout.interface.flush();
+            return serve_mod.ExitCode.ok;
+        },
+        .inspect => {
+            const reader = store_mod.WalReader.init(target);
+            const health = reader.auditHealth(io, gpa) catch {
+                var ebuf: [256]u8 = undefined;
+                var stderr = std.Io.File.stderr().writer(io, &ebuf);
+                try stderr.interface.print("session inspect failed: cannot read {s}\n", .{target});
+                try stderr.interface.flush();
+                return serve_mod.ExitCode.runtime_error;
+            };
+            if (health == .halted_corrupt) {
+                if (json_mode) {
+                    try stdout.interface.writeAll("{\"health\":\"halted_corrupt\"}\n");
+                } else {
+                    try stdout.interface.print("{s}: halted_corrupt\n", .{target});
+                }
+                try stdout.interface.flush();
+                return serve_mod.ExitCode.wal_corrupt;
+            }
+            var summary = try reader.summarizeReplay(io, gpa);
+            defer summary.deinit(gpa);
+            if (json_mode) {
+                try stdout.interface.print(
+                    "{{\"health\":\"{s}\",\"last_seq\":{d},\"branch_generation\":{d},\"last_turn_id\":{d},\"committed_calls\":{d},\"unknown_calls\":{d}}}\n",
+                    .{ @tagName(health), summary.last_seq, summary.branch_generation, summary.last_turn_id, summary.committed_calls.len, summary.unknown_calls.len },
+                );
+            } else {
+                try stdout.interface.print(
+                    "WAL {s}: health={s} last_seq={d} branch_gen={d} committed={d} unknown={d}\n",
+                    .{ target, @tagName(health), summary.last_seq, summary.branch_generation, summary.committed_calls.len, summary.unknown_calls.len },
+                );
+            }
+            try stdout.interface.flush();
+            return serve_mod.ExitCode.ok;
+        },
+        .resume_cmd => {
+            const lock_path = try gpa.print("{s}.lock", .{target});
+            defer gpa.free(lock_path);
+            var guard = store_mod.FlockGuard.acquire(io, lock_path) catch |err| switch (err) {
+                error.SessionLocked => return serve_mod.ExitCode.session_locked,
+                else => return err,
+            };
+            defer guard.release();
+
+            // 恢复时强制按实时信任策略裁决（已撤销信任绝不复活）
+            const live_trusted = explicit_trust or (try lookupPersistedTrust(gpa, io, env_map, "."));
+            const allocs = mem_mod.Allocators.init(gpa);
+            var ext = try ext_mod.ExtManager.load(gpa, io, ".", live_trusted, .{ .explicit_trust = live_trusted });
+            defer ext.deinit();
+            var reg = try tools_mod.Registry.init(gpa, false);
+            defer reg.deinit();
+
+            const session = agent_mod.Session.resumeFromLog(&allocs, io, .{ .trusted = live_trusted }, target, &ext, &reg) catch |err| switch (err) {
+                error.WalCorrupt => return serve_mod.ExitCode.wal_corrupt,
+                else => return err,
+            };
+            defer session.deinit();
+
+            if (prompt.len > 0) {
+                return serve_mod.runHeadless(io, gpa, session, prompt, .{ .json_mode = json_mode });
+            }
+            try stdout.interface.print("Resumed session {s} (trusted={}, branch_gen={d})\n", .{
+                target,
+                live_trusted,
+                session.branch_generation,
+            });
+            try stdout.interface.flush();
+            return serve_mod.ExitCode.ok;
+        },
+    }
+}
+
+fn isPolicyLockedConfigKey(key: []const u8) bool {
+    return std.mem.eql(u8, key, "wal.fsync_mode") or
+        std.mem.eql(u8, key, "policy.deny");
+}
+
+fn defaultConfigValue(key: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, key, "model")) return "qwen-35b";
+    if (std.mem.eql(u8, key, "effort")) return "xhigh";
+    if (std.mem.eql(u8, key, "permission_mode")) return "ask";
+    if (std.mem.eql(u8, key, "sandbox")) return "workspace_write";
+    if (std.mem.eql(u8, key, "llm.endpoint")) return "http://127.0.0.1:8083/v1";
+    if (std.mem.eql(u8, key, "tui.theme")) return "dark";
+    if (std.mem.eql(u8, key, "tui.screen_mode")) return "alt";
+    if (std.mem.eql(u8, key, "tui.mouse")) return "off";
+    if (std.mem.eql(u8, key, "input.running_queue_mode")) return "follow_up";
+    if (std.mem.eql(u8, key, "wal.fsync_mode")) return "full_barrier";
+    return null;
+}
+
+fn loadSimpleKvJson(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !std.StringHashMapUnmanaged([]u8) {
+    var map: std.StringHashMapUnmanaged([]u8) = .empty;
+    errdefer {
+        var it = map.iterator();
+        while (it.next()) |e| {
+            gpa.free(e.key_ptr.*);
+            gpa.free(e.value_ptr.*);
+        }
+        map.deinit(gpa);
+    }
+
+    const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(256 * 1024)) catch return map;
+    defer gpa.free(bytes);
+
+    const parsed = std.json.parseFromSlice(std.json.Value, gpa, bytes, .{ .ignore_unknown_fields = true }) catch return map;
+    defer parsed.deinit();
+    if (parsed.value != .object) return map;
+
+    var it = parsed.value.object.iterator();
+    while (it.next()) |e| {
+        if (e.value_ptr.* == .string) {
+            const k = try gpa.dupe(u8, e.key_ptr.*);
+            errdefer gpa.free(k);
+            const v = try gpa.dupe(u8, e.value_ptr.string);
+            try map.put(gpa, k, v);
+        }
+    }
+    return map;
+}
+
+fn saveSimpleKvJson(gpa: std.mem.Allocator, io: std.Io, path: []const u8, map: *const std.StringHashMapUnmanaged([]u8)) !void {
+    if (std.fs.path.dirname(path)) |parent| {
+        try std.Io.Dir.cwd().createDirPath(io, parent);
+    }
+    var w: std.Io.Writer.Allocating = .init(gpa);
+    defer w.deinit();
+    try w.writer.writeByte('{');
+    var first = true;
+    var it = map.iterator();
+    while (it.next()) |e| {
+        if (!first) try w.writer.writeByte(',');
+        first = false;
+        try std.json.Stringify.encodeJsonString(e.key_ptr.*, .{}, &w.writer);
+        try w.writer.writeByte(':');
+        try std.json.Stringify.encodeJsonString(e.value_ptr.*, .{}, &w.writer);
+    }
+    try w.writer.writeAll("}\n");
+
+    const file = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true });
+    defer file.close(io);
+    try file.writeStreamingAll(io, w.written());
+    try file.sync(io);
+}
+
+fn freeKvMap(gpa: std.mem.Allocator, map: *std.StringHashMapUnmanaged([]u8)) void {
+    var it = map.iterator();
+    while (it.next()) |e| {
+        gpa.free(e.key_ptr.*);
+        gpa.free(e.value_ptr.*);
+    }
+    map.deinit(gpa);
+}
+
+fn execConfigCmd(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    env_map: *std.process.Environ.Map,
+    action: ConfigAction,
+    key: []const u8,
+    value: []const u8,
+    json_mode: bool,
+    out: *std.Io.Writer,
+    err_out: *std.Io.Writer,
+) !u8 {
+    const cfg_dir = try resolveConfigDir(gpa, env_map);
+    defer gpa.free(cfg_dir);
+    const cfg_path = try std.fs.path.join(gpa, &.{ cfg_dir, "config.json" });
+    defer gpa.free(cfg_path);
+
+    switch (action) {
+        .path => {
+            if (json_mode) {
+                try out.writeAll("{\"global\":");
+                try std.json.Stringify.encodeJsonString(cfg_path, .{}, out);
+                try out.writeAll(",\"project\":\".zbit/config.json\"}\n");
+            } else {
+                try out.print("global: {s}\nproject: .zbit/config.json\n", .{cfg_path});
+            }
+            return serve_mod.ExitCode.ok;
+        },
+        .get => {
+            var map = try loadSimpleKvJson(gpa, io, cfg_path);
+            defer freeKvMap(gpa, &map);
+            const val = map.get(key) orelse defaultConfigValue(key) orelse return serve_mod.ExitCode.runtime_error;
+            try out.print("{s}\n", .{val});
+            return serve_mod.ExitCode.ok;
+        },
+        .set => {
+            if (isPolicyLockedConfigKey(key)) {
+                try err_out.print("policy_denied: '{s}' is locked by core invariant (exit 77)\n", .{key});
+                return serve_mod.ExitCode.policy_denied;
+            }
+            var map = try loadSimpleKvJson(gpa, io, cfg_path);
+            defer freeKvMap(gpa, &map);
+            if (map.fetchRemove(key)) |old| {
+                gpa.free(old.key);
+                gpa.free(old.value);
+            }
+            try map.put(gpa, try gpa.dupe(u8, key), try gpa.dupe(u8, value));
+            try saveSimpleKvJson(gpa, io, cfg_path, &map);
+            try out.print("{s}={s}\n", .{ key, value });
+            return serve_mod.ExitCode.ok;
+        },
+        .unset => {
+            var map = try loadSimpleKvJson(gpa, io, cfg_path);
+            defer freeKvMap(gpa, &map);
+            if (map.fetchRemove(key)) |old| {
+                gpa.free(old.key);
+                gpa.free(old.value);
+                try saveSimpleKvJson(gpa, io, cfg_path, &map);
+            }
+            try out.print("unset {s}\n", .{key});
+            return serve_mod.ExitCode.ok;
+        },
+        .list, .explain => {
+            var map = try loadSimpleKvJson(gpa, io, cfg_path);
+            defer freeKvMap(gpa, &map);
+            const keys = [_][]const u8{
+                "model",     "effort",          "permission_mode", "sandbox",                  "llm.endpoint",
+                "tui.theme", "tui.screen_mode", "tui.mouse",       "input.running_queue_mode", "wal.fsync_mode",
+            };
+            for (keys) |k| {
+                if (key.len > 0 and !std.mem.eql(u8, key, k)) continue;
+                const over = map.get(k);
+                const val = over orelse defaultConfigValue(k).?;
+                const src = if (isPolicyLockedConfigKey(k)) "policy(locked)" else if (over != null) "global" else "default";
+                if (action == .explain) {
+                    try out.print("{s} = {s} [source={s}]\n", .{ k, val, src });
+                } else {
+                    try out.print("{s}={s}\n", .{ k, val });
+                }
+            }
+            return serve_mod.ExitCode.ok;
+        },
+    }
+}
+
+fn lookupPersistedTrust(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    env_map: *std.process.Environ.Map,
+    dir_path: []const u8,
+) !bool {
+    const cfg_dir = try resolveConfigDir(gpa, env_map);
+    defer gpa.free(cfg_dir);
+    const trust_path = try std.fs.path.join(gpa, &.{ cfg_dir, "trust.json" });
+    defer gpa.free(trust_path);
+
+    var map = try loadSimpleKvJson(gpa, io, trust_path);
+    defer freeKvMap(gpa, &map);
+    if (map.get(dir_path)) |state| {
+        return std.mem.eql(u8, state, "trusted");
+    }
+    return false;
+}
+
+fn execAuthCmd(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    env_map: *std.process.Environ.Map,
+    action: AuthAction,
+    sub_op: []const u8,
+    target_path: []const u8,
+    json_mode: bool,
+    out: *std.Io.Writer,
+) !u8 {
+    const cfg_dir = try resolveConfigDir(gpa, env_map);
+    defer gpa.free(cfg_dir);
+    const trust_path = try std.fs.path.join(gpa, &.{ cfg_dir, "trust.json" });
+    defer gpa.free(trust_path);
+
+    var map = try loadSimpleKvJson(gpa, io, trust_path);
+    defer freeKvMap(gpa, &map);
+
+    switch (action) {
+        .trust => {
+            if (std.mem.eql(u8, sub_op, "list")) {
+                var it = map.iterator();
+                while (it.next()) |e| {
+                    try out.print("{s}: {s}\n", .{ e.key_ptr.*, e.value_ptr.* });
+                }
+                return serve_mod.ExitCode.ok;
+            }
+            const new_state: []const u8 = if (std.mem.eql(u8, sub_op, "rm")) "revoked" else "trusted";
+            if (map.fetchRemove(target_path)) |old| {
+                gpa.free(old.key);
+                gpa.free(old.value);
+            }
+            try map.put(gpa, try gpa.dupe(u8, target_path), try gpa.dupe(u8, new_state));
+            try saveSimpleKvJson(gpa, io, trust_path, &map);
+            try out.print("auth trust {s}: {s}\n", .{ target_path, new_state });
+            return serve_mod.ExitCode.ok;
+        },
+        .revoke => {
+            if (map.fetchRemove(target_path)) |old| {
+                gpa.free(old.key);
+                gpa.free(old.value);
+            }
+            try map.put(gpa, try gpa.dupe(u8, target_path), try gpa.dupe(u8, "revoked"));
+            try saveSimpleKvJson(gpa, io, trust_path, &map);
+            try out.print("auth revoked: {s}\n", .{target_path});
+            return serve_mod.ExitCode.ok;
+        },
+        .status => {
+            const st = map.get(target_path) orelse "untrusted";
+            if (json_mode) {
+                try out.writeAll("{\"path\":");
+                try std.json.Stringify.encodeJsonString(target_path, .{}, out);
+                try out.print(",\"status\":\"{s}\"}}\n", .{st});
+            } else {
+                try out.print("{s}: {s}\n", .{ target_path, st });
+            }
+            return serve_mod.ExitCode.ok;
+        },
+    }
+}
+
+fn execExtCmd(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    action: ExtAction,
+    target: []const u8,
+    cwd: []const u8,
+    json_mode: bool,
+) !u8 {
+    var ext = try ext_mod.ExtManager.load(gpa, io, cwd, false, .{});
     defer ext.deinit();
-    var reg = try tools.Registry.init(gpa, false);
+
+    var out_buf: [4096]u8 = undefined;
+    var stdout = std.Io.File.stdout().writer(io, &out_buf);
+
+    switch (action) {
+        .list => {
+            if (json_mode) {
+                try stdout.interface.print("{{\"trusted\":{},\"skills_count\":{d}}}\n", .{ ext.trusted, ext.skills.items.len });
+            } else {
+                try stdout.interface.print("ext list: {d} skill(s) discovered (trusted={})\n", .{ ext.skills.items.len, ext.trusted });
+                for (ext.skills.items) |sk| {
+                    try stdout.interface.print("  - {s}: {s} ({s})\n", .{ sk.name, sk.description, sk.path });
+                }
+            }
+            try stdout.interface.flush();
+            return serve_mod.ExitCode.ok;
+        },
+        .inspect => {
+            for (ext.skills.items) |sk| {
+                if (std.mem.eql(u8, sk.name, target)) {
+                    try stdout.interface.print("skill={s}\ndescription={s}\npath={s}\n", .{ sk.name, sk.description, sk.path });
+                    try stdout.interface.flush();
+                    return serve_mod.ExitCode.ok;
+                }
+            }
+            var ebuf: [256]u8 = undefined;
+            var stderr = std.Io.File.stderr().writer(io, &ebuf);
+            try stderr.interface.print("ext inspect: '{s}' not found\n", .{target});
+            try stderr.interface.flush();
+            return serve_mod.ExitCode.runtime_error;
+        },
+        .reload => {
+            if (@hasDecl(ext_mod.ExtManager, "reloadSkillsDelta")) {
+                const delta = try ext.reloadSkillsDelta(io, gpa);
+                defer gpa.free(delta);
+                if (delta.len > 0) {
+                    try stdout.interface.print("{s}\n", .{delta});
+                } else {
+                    try stdout.interface.writeAll("ext reload: no skill delta\n");
+                }
+            } else {
+                try stdout.interface.print("ext reload: rescanned {d} skill(s)\n", .{ext.skills.items.len});
+            }
+            try stdout.interface.flush();
+            return serve_mod.ExitCode.ok;
+        },
+    }
+}
+
+/// 严格只读诊断：绝不创建会话、绝不修改 WAL、绝不发送任何推理请求。
+fn execDoctor(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    env_map: *std.process.Environ.Map,
+    endpoint: []const u8,
+    wal_path: []const u8,
+    cwd: []const u8,
+    json_mode: bool,
+    out: *std.Io.Writer,
+) !u8 {
+    const endpoint_valid = std.mem.startsWith(u8, endpoint, "http://") or std.mem.startsWith(u8, endpoint, "https://");
+    const trusted = try lookupPersistedTrust(gpa, io, env_map, cwd);
+
+    var wal_status: []const u8 = "skipped";
+    if (wal_path.len > 0) {
+        const reader = store_mod.WalReader.init(wal_path);
+        const health = reader.auditHealth(io, gpa) catch null;
+        wal_status = if (health) |h| @tagName(h) else "unreadable";
+    }
+
+    if (json_mode) {
+        try out.writeAll("{\"ok\":");
+        try out.print("{},\"endpoint\":", .{endpoint_valid});
+        try std.json.Stringify.encodeJsonString(endpoint, .{}, out);
+        try out.print(",\"trusted\":{},\"wal_health\":\"{s}\",\"inference_requests_sent\":0}}\n", .{
+            trusted,
+            wal_status,
+        });
+    } else {
+        try out.print(
+            "zbit doctor OK: read-only probe passed (0 inference requests sent, endpoint_valid={}, trusted={}, wal={s})\n",
+            .{ endpoint_valid, trusted, wal_status },
+        );
+    }
+    return if (endpoint_valid) serve_mod.ExitCode.ok else serve_mod.ExitCode.cli_error;
+}
+
+fn execDaemonRpc(gpa: std.mem.Allocator, io: std.Io, cwd: []const u8) !void {
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, cwd, false, .{});
+    defer ext.deinit();
+    var reg = try tools_mod.Registry.init(gpa, false);
     defer reg.deinit();
 
-    const session = try agent.Session.create(&allocs, io, .{}, &ext, &reg);
+    const session = try agent_mod.Session.create(&allocs, io, .{}, &ext, &reg);
     defer session.deinit();
 
-    try serve.runRpcStdio(io, gpa, session);
+    try serve_mod.runRpcStdio(io, gpa, session);
 }
 
-fn embeddedServerEntry(io: std.Io, gpa: std.mem.Allocator, session: *agent.Session, server_fd: std.posix.fd_t) void {
-    serve.runEmbeddedServer(io, gpa, session, server_fd, .admin) catch {};
+fn embeddedServerEntry(io: std.Io, gpa: std.mem.Allocator, session: *agent_mod.Session, server_fd: std.posix.fd_t) void {
+    serve_mod.runEmbeddedServer(io, gpa, session, server_fd, .admin) catch {};
 }
 
-fn sessionRunEntry(session: *agent.Session) void {
+fn sessionRunEntry(session: *agent_mod.Session) void {
     session.run() catch {};
 }
 
-fn execInteractiveTui(gpa: std.mem.Allocator, io: std.Io, env_map: *std.process.Environ.Map) !void {
+fn execInteractiveTui(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    env_map: *std.process.Environ.Map,
+    opts: RunOptions,
+) !void {
+    const trusted = opts.explicit_trust or (try lookupPersistedTrust(gpa, io, env_map, opts.cwd));
     const allocs = mem_mod.Allocators.init(gpa);
-    var ext = try ext_mod.ExtManager.load(gpa, io, ".", false, .{});
+    var ext = try ext_mod.ExtManager.load(gpa, io, opts.cwd, trusted, .{
+        .explicit_trust = trusted,
+        .endpoint_override = opts.endpoint,
+    });
     defer ext.deinit();
-    var reg = try tools.Registry.init(gpa, false);
+    var reg = try tools_mod.Registry.init(gpa, opts.tools_profile == .minimal);
     defer reg.deinit();
 
-    const session = try agent.Session.create(&allocs, io, .{}, &ext, &reg);
+    const session = try agent_mod.Session.create(&allocs, io, .{
+        .endpoint_url = opts.endpoint,
+        .model = opts.model,
+        .wal_path = opts.wal_path,
+        .blob_dir = opts.blob_dir,
+        .max_steps_per_turn = opts.max_turns,
+    }, &ext, &reg);
     defer session.deinit();
 
-    const pair = try net.UnixSocketPair.create();
+    const pair = try net_mod.UnixSocketPair.create();
     var group: std.Io.Group = .init;
     try group.concurrent(io, sessionRunEntry, .{session});
     try group.concurrent(io, embeddedServerEntry, .{ io, gpa, session, pair.server_fd });
 
-    var client = serve.Client.connectFd(gpa, io, pair.client_fd);
+    var client = serve_mod.Client.connectFd(gpa, io, pair.client_fd);
     defer client.deinit();
 
-    try tui.run(gpa, io, env_map, &client);
+    const initial: ?[]const u8 = if (opts.prompt.len > 0) opts.prompt else null;
+    try tui_mod.runWithPrompt(gpa, io, env_map, &client, initial);
     try group.await(io);
 }
 
-test "main references all 10 architecture modules cleanly" {
-    _ = store;
-    _ = llm;
-    _ = tui;
+test "parseCliArgs covers Tier 0, Tier 1 domains, orthogonal flags, and error code 2 cases" {
+    // 1. --version
+    const v = try parseCliArgs(&.{ "zbit", "--version", "--verbose" });
+    try std.testing.expect(v == .version and v.version.verbose);
+
+    // 2. Tier 0 interactive with prompt + orthogonal flags
+    const inter = try parseCliArgs(&.{ "zbit", "--model", "qwen-27b", "--effort", "high", "fix tests" });
+    try std.testing.expect(inter == .interactive);
+    try std.testing.expectEqualStrings("qwen-27b", inter.interactive.model);
+    try std.testing.expectEqual(EffortArg.high, inter.interactive.effort);
+    try std.testing.expectEqualStrings("fix tests", inter.interactive.prompt);
+
+    // 3. Tier 0 headless run with minimal tools, stdin `-`, json, endpoint, wal
+    const run = try parseCliArgs(&.{
+        "zbit",       "run",                      "-",       "--json",  "--tools", "minimal",
+        "--endpoint", "http://127.0.0.1:9999/v1", "--model", "qwen-fn", "--wal",   "/tmp/a.wal",
+    });
+    try std.testing.expect(run == .run);
+    try std.testing.expect(run.run.read_stdin);
+    try std.testing.expect(run.run.json_mode);
+    try std.testing.expectEqual(ToolsProfile.minimal, run.run.tools_profile);
+    try std.testing.expectEqualStrings("http://127.0.0.1:9999/v1", run.run.endpoint);
+    try std.testing.expectEqualStrings("qwen-fn", run.run.model);
+    try std.testing.expectEqualStrings("/tmp/a.wal", run.run.wal_path);
+
+    // Shorthand `zbit -p "hello"`
+    const short_p = try parseCliArgs(&.{ "zbit", "-p", "hello" });
+    try std.testing.expect(short_p == .run and short_p.run.print_mode);
+    try std.testing.expectEqualStrings("hello", short_p.run.prompt);
+
+    // 4. Tier 1 session list / inspect / resume
+    const s_list = try parseCliArgs(&.{ "zbit", "session", "list", "--json" });
+    try std.testing.expect(s_list == .session and s_list.session.action == .list and s_list.session.json_mode);
+    const s_insp = try parseCliArgs(&.{ "zbit", "session", "inspect", "foo.wal" });
+    try std.testing.expect(s_insp == .session and s_insp.session.action == .inspect);
+    try std.testing.expectEqualStrings("foo.wal", s_insp.session.target);
+    const s_res = try parseCliArgs(&.{ "zbit", "session", "resume", "foo.wal", "--trust" });
+    try std.testing.expect(s_res == .session and s_res.session.action == .resume_cmd and s_res.session.explicit_trust);
+
+    // 5. Tier 1 config get|set|unset|list|explain|path
+    const c_set = try parseCliArgs(&.{ "zbit", "config", "set", "tui.theme", "light" });
+    try std.testing.expect(c_set == .config and c_set.config.action == .set);
+    try std.testing.expectEqualStrings("tui.theme", c_set.config.key);
+    try std.testing.expectEqualStrings("light", c_set.config.value);
+    try std.testing.expect((try parseCliArgs(&.{ "zbit", "config", "explain", "model" })) == .config);
+    try std.testing.expect((try parseCliArgs(&.{ "zbit", "config", "path" })) == .config);
+
+    // 6. Tier 1 auth trust|revoke|status
+    const a_trust = try parseCliArgs(&.{ "zbit", "auth", "trust", "add", "/repo" });
+    try std.testing.expect(a_trust == .auth and a_trust.auth.action == .trust);
+    try std.testing.expectEqualStrings("/repo", a_trust.auth.target_path);
+    const a_rev = try parseCliArgs(&.{ "zbit", "auth", "revoke", "/repo" });
+    try std.testing.expect(a_rev == .auth and a_rev.auth.action == .revoke);
+    const a_st = try parseCliArgs(&.{ "zbit", "auth", "status", "/repo" });
+    try std.testing.expect(a_st == .auth and a_st.auth.action == .status);
+
+    // 7. Tier 1 ext list|inspect|reload + daemon rpc + doctor
+    try std.testing.expect((try parseCliArgs(&.{ "zbit", "ext", "list" })) == .ext);
+    try std.testing.expect((try parseCliArgs(&.{ "zbit", "ext", "inspect", "zig-017-style" })) == .ext);
+    try std.testing.expect((try parseCliArgs(&.{ "zbit", "ext", "reload" })) == .ext);
+    try std.testing.expect((try parseCliArgs(&.{ "zbit", "daemon", "rpc" })) == .daemon);
+    const doc = try parseCliArgs(&.{ "zbit", "doctor", "--json" });
+    try std.testing.expect(doc == .doctor and doc.doctor.json_mode);
+
+    // 8. Invalid flags/enums/missing args -> CliParseError (mapped to exit code 2)
+    try std.testing.expectError(error.InvalidEnumValue, parseCliArgs(&.{ "zbit", "run", "--tools", "bogus" }));
+    try std.testing.expectError(error.UnknownSubcommand, parseCliArgs(&.{ "zbit", "session", "bogus" }));
+    try std.testing.expectError(error.MissingArgument, parseCliArgs(&.{ "zbit", "config", "set", "only_key" }));
+    try std.testing.expectError(error.InvalidFlag, parseCliArgs(&.{ "zbit", "run", "--not-a-flag" }));
+}
+
+test "config policy lock (exit 77), auth trust/revoke persistence, and doctor read-only" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const cfg_dir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "cfg" });
+    defer gpa.free(cfg_dir);
+
+    var env_map: std.process.Environ.Map = .init(gpa);
+    defer env_map.deinit();
+    try env_map.put("ZBIT_CONFIG_DIR", cfg_dir);
+
+    var out_w: std.Io.Writer.Allocating = .init(gpa);
+    defer out_w.deinit();
+    var err_w: std.Io.Writer.Allocating = .init(gpa);
+    defer err_w.deinit();
+
+    // Locked key wal.fsync_mode -> exit 77 (policy_denied)
+    try std.testing.expectEqual(
+        serve_mod.ExitCode.policy_denied,
+        try execConfigCmd(gpa, io, &env_map, .set, "wal.fsync_mode", "none", false, &out_w.writer, &err_w.writer),
+    );
+    try std.testing.expect(std.mem.indexOf(u8, err_w.written(), "policy_denied") != null);
+
+    // Normal key set + get + unset
+    try std.testing.expectEqual(
+        serve_mod.ExitCode.ok,
+        try execConfigCmd(gpa, io, &env_map, .set, "tui.theme", "light", false, &out_w.writer, &err_w.writer),
+    );
+    try std.testing.expectEqual(
+        serve_mod.ExitCode.ok,
+        try execConfigCmd(gpa, io, &env_map, .unset, "tui.theme", "", false, &out_w.writer, &err_w.writer),
+    );
+
+    // Trust add -> true; revoke -> false (must not resurrect)
+    try std.testing.expect(!(try lookupPersistedTrust(gpa, io, &env_map, "/tmp/demo_repo")));
+    try std.testing.expectEqual(
+        serve_mod.ExitCode.ok,
+        try execAuthCmd(gpa, io, &env_map, .trust, "add", "/tmp/demo_repo", false, &out_w.writer),
+    );
+    try std.testing.expect(try lookupPersistedTrust(gpa, io, &env_map, "/tmp/demo_repo"));
+    try std.testing.expectEqual(
+        serve_mod.ExitCode.ok,
+        try execAuthCmd(gpa, io, &env_map, .revoke, "add", "/tmp/demo_repo", false, &out_w.writer),
+    );
+    try std.testing.expect(!(try lookupPersistedTrust(gpa, io, &env_map, "/tmp/demo_repo")));
+
+    // Doctor strictly read-only: valid endpoint -> 0, invalid endpoint -> 2
+    out_w.clearRetainingCapacity();
+    try std.testing.expectEqual(
+        serve_mod.ExitCode.ok,
+        try execDoctor(gpa, io, &env_map, "http://127.0.0.1:8083/v1", "", "/tmp/demo_repo", true, &out_w.writer),
+    );
+    try std.testing.expect(std.mem.indexOf(u8, out_w.written(), "\"inference_requests_sent\":0") != null);
+    try std.testing.expectEqual(
+        serve_mod.ExitCode.cli_error,
+        try execDoctor(gpa, io, &env_map, "ftp://invalid", "", "/tmp/demo_repo", true, &out_w.writer),
+    );
+}
+
+test "main references all 10 architecture modules cleanly via modules namespace" {
+    _ = modules.mem;
+    _ = modules.store;
+    _ = modules.net;
+    _ = modules.llm;
+    _ = modules.tools;
+    _ = modules.ext;
+    _ = modules.agent;
+    _ = modules.serve;
+    _ = modules.tui;
 }
