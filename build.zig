@@ -150,4 +150,18 @@ pub fn build(b: *std.Build) void {
     });
     const run_golden = b.addRunArtifact(golden_tests);
     b.step("test-golden", "Run golden SSE/WAL and compaction probe suite").dependOn(&run_golden.step);
+
+    // 8. Real 80x24 PTY + Mock OpenAI SSE E2E suite
+    const run_pty = b.addSystemCommand(&.{ "python3", "test/tui_pty_e2e.py" });
+    run_pty.step.dependOn(b.getInstallStep());
+    b.step("test-pty", "Run real PTY + mock OpenAI SSE E2E test suite").dependOn(&run_pty.step);
+
+    // 9. Unified verification entry point
+    const test_all = b.step("test-all", "Run check-arch, unit, E2E, DST, golden, and PTY suites");
+    test_all.dependOn(&run_check_arch.step);
+    test_all.dependOn(test_step);
+    test_all.dependOn(&run_e2e.step);
+    test_all.dependOn(&run_dst.step);
+    test_all.dependOn(&run_golden.step);
+    test_all.dependOn(&run_pty.step);
 }

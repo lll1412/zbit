@@ -779,10 +779,12 @@ pub const RpcDispatcher = struct {
             else
                 @tagName(self.session.ext.config.permission_mode);
             try w.writer.print(
-                ",\"effort\":\"{s}\",\"tui_theme\":\"{s}\",\"tui_screen_mode\":\"{s}\",\"tui_mouse\":{},\"permission_mode\":\"{s}\",\"running_queue_mode\":\"{s}\",\"context_window\":{d},\"max_steps_per_turn\":{d},\"max_tokens_output\":{d},\"supports_vision\":{},\"supports_reasoning\":{},\"trusted\":{},\"branch_generation\":{d}}}",
+                ",\"effort\":\"{s}\",\"tui_theme\":\"{s}\",\"tui_detail_level\":\"{s}\",\"tui_turn_fold\":\"{s}\",\"tui_screen_mode\":\"{s}\",\"tui_mouse\":{},\"permission_mode\":\"{s}\",\"running_queue_mode\":\"{s}\",\"context_window\":{d},\"max_steps_per_turn\":{d},\"max_tokens_output\":{d},\"supports_vision\":{},\"supports_reasoning\":{},\"trusted\":{},\"branch_generation\":{d}}}",
                 .{
                     @tagName(self.session.active_effort),
                     @tagName(self.session.ext.config.tui_theme),
+                    @tagName(self.session.ext.config.tui_detail_level),
+                    @tagName(self.session.ext.config.tui_turn_fold),
                     if (self.session.ext.config.tui_screen_mode == .alt) "alt" else "inline",
                     self.session.ext.config.tui_mouse,
                     perm_str,
@@ -1987,6 +1989,8 @@ test "RPC provider/get, provider/set, models/refresh, models/list, model/select 
     const cfg_get_out = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"config/get\",\"params\":{}}");
     defer gpa.free(cfg_get_out.response_json);
     try std.testing.expect(std.mem.indexOf(u8, cfg_get_out.response_json, "\"tui_theme\":\"light\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cfg_get_out.response_json, "\"tui_detail_level\":\"compact\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cfg_get_out.response_json, "\"tui_turn_fold\":\"auto\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, cfg_get_out.response_json, "\"permission_mode\":") != null);
     try std.testing.expect(std.mem.indexOf(u8, cfg_get_out.response_json, "\"running_queue_mode\":") != null);
 

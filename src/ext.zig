@@ -46,6 +46,8 @@ pub const PermissionMode = enum { ask, accept_edits, plan, auto };
 pub const SandboxMode = enum { read_only, workspace_write, full };
 pub const RunningQueueMode = enum { follow_up, steer };
 pub const TuiTheme = enum { dark, light };
+pub const TuiDetailLevel = enum { compact, normal, verbose };
+pub const TuiTurnFold = enum { auto, all, off };
 pub const TuiScreenMode = enum { alt, inline_mode };
 pub const WalFsyncMode = enum { full_barrier };
 
@@ -110,6 +112,8 @@ pub const ConfigStore = struct {
     compaction_keep_recent_tokens: u32 = default_keep_recent_tokens,
     running_queue_mode: RunningQueueMode = .follow_up,
     tui_theme: TuiTheme = .dark,
+    tui_detail_level: TuiDetailLevel = .compact,
+    tui_turn_fold: TuiTurnFold = .auto,
     tui_screen_mode: TuiScreenMode = .alt,
     tui_mouse: bool = false,
     wal_fsync_mode: WalFsyncMode = .full_barrier,
@@ -160,6 +164,8 @@ pub const ConfigStore = struct {
         try setProvenance(&store, "compaction.keep_recent_tokens", .builtin, !trusted);
         try setProvenance(&store, "input.running_queue_mode", .builtin, false);
         try setProvenance(&store, "tui.theme", .builtin, false);
+        try setProvenance(&store, "tui.detail_level", .builtin, false);
+        try setProvenance(&store, "tui.turn_fold", .builtin, false);
         try setProvenance(&store, "tui.screen_mode", .builtin, false);
         try setProvenance(&store, "tui.mouse", .builtin, false);
         try setProvenance(&store, "wal.fsync_mode", .builtin, true);
@@ -288,6 +294,12 @@ pub const ConfigStore = struct {
         } else if (std.mem.eql(u8, key, "tui.theme")) {
             self.tui_theme = parseTuiTheme(value) orelse return error.InvalidConfigValue;
             try setProvenance(self, key, source, false);
+        } else if (std.mem.eql(u8, key, "tui.detail_level")) {
+            self.tui_detail_level = parseTuiDetailLevel(value) orelse return error.InvalidConfigValue;
+            try setProvenance(self, key, source, false);
+        } else if (std.mem.eql(u8, key, "tui.turn_fold")) {
+            self.tui_turn_fold = parseTuiTurnFold(value) orelse return error.InvalidConfigValue;
+            try setProvenance(self, key, source, false);
         } else if (std.mem.eql(u8, key, "tui.screen_mode")) {
             self.tui_screen_mode = parseTuiScreenMode(value) orelse return error.InvalidConfigValue;
             try setProvenance(self, key, source, false);
@@ -348,6 +360,12 @@ pub const ConfigStore = struct {
             try setProvenance(self, key, .builtin, !self.trusted);
         } else if (std.mem.eql(u8, key, "tui.theme")) {
             self.tui_theme = .dark;
+            try setProvenance(self, key, .builtin, false);
+        } else if (std.mem.eql(u8, key, "tui.detail_level")) {
+            self.tui_detail_level = .compact;
+            try setProvenance(self, key, .builtin, false);
+        } else if (std.mem.eql(u8, key, "tui.turn_fold")) {
+            self.tui_turn_fold = .auto;
             try setProvenance(self, key, .builtin, false);
         } else if (std.mem.eql(u8, key, "tui.screen_mode")) {
             self.tui_screen_mode = .alt;
@@ -462,12 +480,14 @@ pub const ConfigStore = struct {
         try w.writer.writeAll("},\"model\":");
         try std.json.Stringify.encodeJsonString(self.model, .{}, &w.writer);
         try w.writer.print(
-            ",\"effort\":\"{s}\",\"permission_mode\":\"{s}\",\"sandbox\":\"{s}\",\"tui\":{{\"theme\":\"{s}\",\"screen_mode\":\"{s}\",\"mouse\":{}}},\"input\":{{\"running_queue_mode\":\"{s}\"}}}}\n",
+            ",\"effort\":\"{s}\",\"permission_mode\":\"{s}\",\"sandbox\":\"{s}\",\"tui\":{{\"theme\":\"{s}\",\"detail_level\":\"{s}\",\"turn_fold\":\"{s}\",\"screen_mode\":\"{s}\",\"mouse\":{}}},\"input\":{{\"running_queue_mode\":\"{s}\"}}}}\n",
             .{
                 @tagName(self.effort),
                 @tagName(self.permission_mode),
                 @tagName(self.sandbox),
                 @tagName(self.tui_theme),
+                @tagName(self.tui_detail_level),
+                @tagName(self.tui_turn_fold),
                 if (self.tui_screen_mode == .alt) "alt" else "inline",
                 self.tui_mouse,
                 @tagName(self.running_queue_mode),
@@ -525,6 +545,8 @@ pub const ConfigStore = struct {
         if (std.mem.eql(u8, key, "compaction.keep_recent_tokens")) return try alloc.print("{d}", .{self.compaction_keep_recent_tokens});
         if (std.mem.eql(u8, key, "input.running_queue_mode")) return try alloc.dupe(u8, @tagName(self.running_queue_mode));
         if (std.mem.eql(u8, key, "tui.theme")) return try alloc.dupe(u8, @tagName(self.tui_theme));
+        if (std.mem.eql(u8, key, "tui.detail_level")) return try alloc.dupe(u8, @tagName(self.tui_detail_level));
+        if (std.mem.eql(u8, key, "tui.turn_fold")) return try alloc.dupe(u8, @tagName(self.tui_turn_fold));
         if (std.mem.eql(u8, key, "tui.screen_mode")) return try alloc.dupe(u8, if (self.tui_screen_mode == .alt) "alt" else "inline");
         if (std.mem.eql(u8, key, "tui.mouse")) return try alloc.dupe(u8, if (self.tui_mouse) "on" else "off");
         if (std.mem.eql(u8, key, "wal.fsync_mode")) return try alloc.dupe(u8, @tagName(self.wal_fsync_mode));
@@ -571,6 +593,8 @@ pub const ConfigStore = struct {
             "compaction.keep_recent_tokens",
             "input.running_queue_mode",
             "tui.theme",
+            "tui.detail_level",
+            "tui.turn_fold",
             "tui.screen_mode",
             "tui.mouse",
             "wal.fsync_mode",
@@ -1505,6 +1529,8 @@ fn canonicalConfigKey(raw: []const u8) []const u8 {
     if (std.mem.eql(u8, raw, "mcp") or std.mem.eql(u8, raw, "mcpServers")) return "mcp.enabled";
     if (std.mem.eql(u8, raw, "running_queue_mode")) return "input.running_queue_mode";
     if (std.mem.eql(u8, raw, "theme")) return "tui.theme";
+    if (std.mem.eql(u8, raw, "detail_level")) return "tui.detail_level";
+    if (std.mem.eql(u8, raw, "turn_fold")) return "tui.turn_fold";
     return raw;
 }
 
@@ -1522,6 +1548,8 @@ fn isAlwaysProjectLocked(key: []const u8) bool {
 
 fn isUntrustedProjectWhitelisted(key: []const u8) bool {
     return std.mem.eql(u8, key, "tui.theme") or
+        std.mem.eql(u8, key, "tui.detail_level") or
+        std.mem.eql(u8, key, "tui.turn_fold") or
         std.mem.eql(u8, key, "tui.screen_mode") or
         std.mem.eql(u8, key, "tui.mouse") or
         std.mem.eql(u8, key, "input.running_queue_mode") or
@@ -1628,6 +1656,8 @@ fn mergeJsonObject(store: *ConfigStore, obj: std.json.ObjectMap, source: ConfigS
 
     // Flat dotted keys (backward compatibility with `{"tui.theme":"light"}` etc.)
     if (getJsonStr(obj, "tui.theme")) |v| try applyKeyIgnorePolicy(store, "tui.theme", v, source);
+    if (getJsonStr(obj, "tui.detail_level")) |v| try applyKeyIgnorePolicy(store, "tui.detail_level", v, source);
+    if (getJsonStr(obj, "tui.turn_fold")) |v| try applyKeyIgnorePolicy(store, "tui.turn_fold", v, source);
     if (getJsonStr(obj, "tui.screen_mode")) |v| try applyKeyIgnorePolicy(store, "tui.screen_mode", v, source);
     if (getJsonBool(obj, "tui.mouse")) |b| {
         try applyKeyIgnorePolicy(store, "tui.mouse", if (b) "true" else "false", source);
@@ -1729,6 +1759,8 @@ fn mergeJsonObject(store: *ConfigStore, obj: std.json.ObjectMap, source: ConfigS
     if (obj.get("tui")) |tui_val| {
         if (tui_val == .object) {
             if (getJsonStr(tui_val.object, "theme")) |v| try applyKeyIgnorePolicy(store, "tui.theme", v, source);
+            if (getJsonStr(tui_val.object, "detail_level")) |v| try applyKeyIgnorePolicy(store, "tui.detail_level", v, source);
+            if (getJsonStr(tui_val.object, "turn_fold")) |v| try applyKeyIgnorePolicy(store, "tui.turn_fold", v, source);
             if (getJsonStr(tui_val.object, "screen_mode")) |v| try applyKeyIgnorePolicy(store, "tui.screen_mode", v, source);
             if (getJsonBool(tui_val.object, "mouse")) |b| {
                 try applyKeyIgnorePolicy(store, "tui.mouse", if (b) "true" else "false", source);
@@ -1892,6 +1924,20 @@ fn parseRunningQueueMode(v: []const u8) ?RunningQueueMode {
 fn parseTuiTheme(v: []const u8) ?TuiTheme {
     if (std.mem.eql(u8, v, "dark")) return .dark;
     if (std.mem.eql(u8, v, "light")) return .light;
+    return null;
+}
+
+fn parseTuiDetailLevel(v: []const u8) ?TuiDetailLevel {
+    if (std.mem.eql(u8, v, "compact")) return .compact;
+    if (std.mem.eql(u8, v, "normal")) return .normal;
+    if (std.mem.eql(u8, v, "verbose")) return .verbose;
+    return null;
+}
+
+fn parseTuiTurnFold(v: []const u8) ?TuiTurnFold {
+    if (std.mem.eql(u8, v, "auto")) return .auto;
+    if (std.mem.eql(u8, v, "all")) return .all;
+    if (std.mem.eql(u8, v, "off")) return .off;
     return null;
 }
 
@@ -3287,11 +3333,15 @@ test "ConfigStore loads flat dotted keys and round-trips tui.theme, permission_m
 
     try ext1.config.setKey("permission_mode", "accept-edits", .global);
     try ext1.config.setKey("provider.base_url", "https://roundtrip.example/v1", .global);
+    try ext1.config.setKey("tui.detail_level", "normal", .global);
+    try ext1.config.setKey("tui.turn_fold", "all", .global);
     try ext1.config.saveGlobalConfig(io);
 
     var ext2 = try ExtManager.load(gpa, io, "/tmp/no_proj", false, .{ .global_dir = gdir });
     defer ext2.deinit();
     try std.testing.expectEqual(TuiTheme.light, ext2.config.tui_theme);
+    try std.testing.expectEqual(TuiDetailLevel.normal, ext2.config.tui_detail_level);
+    try std.testing.expectEqual(TuiTurnFold.all, ext2.config.tui_turn_fold);
     try std.testing.expectEqual(RunningQueueMode.steer, ext2.config.running_queue_mode);
     try std.testing.expectEqual(PermissionMode.accept_edits, ext2.config.permission_mode);
     try std.testing.expectEqualStrings("https://roundtrip.example/v1", ext2.config.effectiveEndpoint());
