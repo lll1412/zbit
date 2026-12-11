@@ -1430,7 +1430,7 @@ fn dispatchSessionStateGet(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchRe
 fn dispatchConfigGet(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
     var w: std.Io.Writer.Allocating = .init(ctx.l0);
     defer w.deinit();
-    try w.writer.writeAll("{\"provider\":");
+    try w.writer.print("{{\"version\":\"{s}\",\"provider\":", .{self.session.ext.config.zbitVersion()});
     try std.json.Stringify.encodeJsonString(self.session.ext.config.active_provider, .{}, &w.writer);
     try w.writer.writeAll(",\"model\":");
     try std.json.Stringify.encodeJsonString(self.session.cfg.model, .{}, &w.writer);
@@ -2560,6 +2560,8 @@ test "RPC provider/get, provider/set, models/refresh, models/list, model/select 
     defer gpa.free(cfg_get_out.response_json);
     try std.testing.expect(std.mem.indexOf(u8, cfg_get_out.response_json, "\"tui_theme\":\"light\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, cfg_get_out.response_json, "\"tui_view\":\"compact\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cfg_get_out.response_json, "\"tui_notify\":\"auto\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cfg_get_out.response_json, "\"version\":\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, cfg_get_out.response_json, "\"permission_mode\":") != null);
     try std.testing.expect(std.mem.indexOf(u8, cfg_get_out.response_json, "\"running_queue_mode\":") != null);
     try std.testing.expect(std.mem.indexOf(u8, cfg_get_out.response_json, "\"fields\":[") != null);
