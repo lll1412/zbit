@@ -571,7 +571,9 @@ def main() -> int:
             assert "zbit · " not in pty_sess.screen.row_text(0), f"Top bar should be removed: {pty_sess.screen.row_text(0)}"
             assert ">" in pty_sess.screen.row_text(20), f"Composer missing at row 20: {pty_sess.screen.row_text(20)}"
             assert "────" in pty_sess.screen.row_text(19), f"Composer top divider missing at row 19: {pty_sess.screen.row_text(19)!r}"
-            assert "────" in pty_sess.screen.row_text(21), f"Composer bottom divider missing at row 21: {pty_sess.screen.row_text(21)!r}"
+            assert "[ASK]" in pty_sess.screen.row_text(21) and "Enter send" in pty_sess.screen.row_text(21), (
+                f"Composer metadata bar missing at row 21: {pty_sess.screen.row_text(21)!r}"
+            )
             assert pty_sess.screen.row_text(18).strip() == "", f"Row 18 top gap not blank: {pty_sess.screen.row_text(18)!r}"
             assert pty_sess.screen.row_text(22).strip() == "", f"Row 22 bottom gap not blank: {pty_sess.screen.row_text(22)!r}"
 

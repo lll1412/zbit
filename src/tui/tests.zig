@@ -1098,7 +1098,7 @@ test "renderFrame: sticky scrolled user prompt header and unclipped bottom" {
     try std.testing.expect(std.mem.indexOf(u8, sticky_bot, "Turn #2") != null);
 }
 
-test "renderFrame: composer has vertical padding and canvas breathing room and collapses on short height" {
+test "renderFrame: composer card has bg_card, effort rail, metadata bar, and collapses on short height" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var h = try TestRenderHarness.init(gpa, io, 80, 24);
@@ -1108,26 +1108,37 @@ test "renderFrame: composer has vertical padding and canvas breathing room and c
     try h.render();
 
     const screen = &h.vx.screen;
-    // Row 23 = bottom status bar, Row 22 = blank bottom gap, Rows 19 & 21 = hairline dividers on bg_canvas, Row 20 = composer on bg_canvas, Row 18 = blank top gap
+    // Row 23 = bottom status bar, Row 22 = blank bottom gap, Row 19 = top border, Row 20 = composer on bg_card, Row 21 = metadata bar on bg_card_header, Row 18 = blank top gap
     const bar_txt = try extractRowText(gpa, screen, 23);
     defer gpa.free(bar_txt);
     try std.testing.expect(std.mem.indexOf(u8, bar_txt, "ctx ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bar_txt, "░░░░") != null);
 
     const top_div = try extractRowText(gpa, screen, 19);
     defer gpa.free(top_div);
-    const bot_div = try extractRowText(gpa, screen, 21);
-    defer gpa.free(bot_div);
+    const meta_txt = try extractRowText(gpa, screen, 21);
+    defer gpa.free(meta_txt);
     try std.testing.expect(std.mem.indexOf(u8, top_div, "────") != null);
-    try std.testing.expect(std.mem.indexOf(u8, bot_div, "────") != null);
+    try std.testing.expect(std.mem.indexOf(u8, meta_txt, "[ASK]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, meta_txt, "Enter send") != null);
 
     const comp_txt = try extractRowText(gpa, screen, 20);
     defer gpa.free(comp_txt);
-    try std.testing.expect(std.mem.indexOf(u8, comp_txt, ">") != null);
+    try std.testing.expect(std.mem.indexOf(u8, comp_txt, "┃ > ") != null);
     try std.testing.expect(std.mem.indexOf(u8, comp_txt, "Message zbit") != null);
-    for ([_]u16{ 19, 20, 21 }) |pad_row| {
-        const comp_cell = screen.readCell(Layout.composer_margin_x, pad_row).?;
-        try std.testing.expectEqual(tokens.bg_canvas, comp_cell.style.bg);
+
+    for ([_]u16{ 19, 20 }) |card_row| {
+        const comp_cell = screen.readCell(Layout.composer_margin_x, card_row).?;
+        try std.testing.expectEqual(tokens.bg_card, comp_cell.style.bg);
+        try std.testing.expectEqualStrings("┃", comp_cell.char.grapheme);
+        try std.testing.expectEqual(tokens.effortColor(h.state.activeEffortStr()), comp_cell.style.fg);
     }
+    const top_border_cell = screen.readCell(Layout.composer_margin_x + 1, 19).?;
+    try std.testing.expectEqual(tokens.border, top_border_cell.style.fg);
+
+    const meta_cell = screen.readCell(Layout.composer_margin_x, 21).?;
+    try std.testing.expectEqual(tokens.bg_card_header, meta_cell.style.bg);
+    try std.testing.expectEqualStrings("┃", meta_cell.char.grapheme);
 
     for ([_]u16{ 18, 22 }) |gap_row| {
         var c: u16 = 0;
@@ -1145,7 +1156,8 @@ test "renderFrame: composer has vertical padding and canvas breathing room and c
     defer gpa.free(tiny_bar);
     try std.testing.expect(std.mem.indexOf(u8, tiny_bar, "ctx ") != null);
     const tiny_comp_cell = h.vx.screen.readCell(Layout.composer_margin_x, 6).?;
-    try std.testing.expectEqual(tokens.bg_canvas, tiny_comp_cell.style.bg);
+    try std.testing.expectEqual(tokens.bg_card, tiny_comp_cell.style.bg);
+    try std.testing.expectEqualStrings("┃", tiny_comp_cell.char.grapheme);
 }
 
 test "renderFrame: dark/light theme RGB cells, user > highlight, and no top bar" {
@@ -1777,8 +1789,10 @@ test "ListViewport, flush popup positioning, 1/N counter, and slash popup wrap-a
 
     // Default placeholder must not advertise newline hints
     try h.render();
-    try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "newline"));
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Message zbit")) != null);
+    const ph_row = (try findRowContaining(gpa, &h.vx.screen, "Message zbit")).?;
+    const ph_txt = try extractRowText(gpa, &h.vx.screen, ph_row);
+    defer gpa.free(ph_txt);
+    try std.testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, ph_txt, "newline"));
 
     // Shift+Enter, Alt+Enter, and Ctrl+J all insert newlines into composer
     try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 'a' });
@@ -3279,4 +3293,151 @@ test "live thinking shows duration and a one-line preview; finished shows Though
     try h.render();
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "◇ Thought · 3.2s")) != null);
     try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "second idea in progress"));
+}
+
+test "collectComposerSpans highlights /cmd, @ref, and [paste #N ...] without altering bytes" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const fa = arena.allocator();
+
+    const line0 = "/model qwen-35b @README.md [paste #1 +12 lines] end";
+    const spans0 = try render.collectComposerSpans(fa, 0, line0);
+    try std.testing.expectEqual(@as(usize, 6), spans0.len);
+    try std.testing.expectEqual(render.ComposerSpanKind.slash_cmd, spans0[0].kind);
+    try std.testing.expectEqualStrings("/model", line0[spans0[0].start..spans0[0].end]);
+    try std.testing.expectEqual(render.ComposerSpanKind.plain, spans0[1].kind);
+    try std.testing.expectEqual(render.ComposerSpanKind.at_ref, spans0[2].kind);
+    try std.testing.expectEqualStrings("@README.md", line0[spans0[2].start..spans0[2].end]);
+    try std.testing.expectEqual(render.ComposerSpanKind.paste_pill, spans0[4].kind);
+    try std.testing.expectEqualStrings("[paste #1 +12 lines]", line0[spans0[4].start..spans0[4].end]);
+    try std.testing.expectEqual(render.ComposerSpanKind.plain, spans0[5].kind);
+
+    // Line > 0 never highlights leading /cmd; paths like /etc/hosts and emails foo@bar stay plain
+    const line1 = "/etc/hosts foo@bar (@demo-skill) [paste #2 1005 chars]";
+    const spans1 = try render.collectComposerSpans(fa, 1, line1);
+    var saw_at = false;
+    var saw_paste = false;
+    for (spans1) |sp| {
+        try std.testing.expect(sp.kind != .slash_cmd);
+        if (sp.kind == .at_ref) {
+            saw_at = true;
+            try std.testing.expectEqualStrings("@demo-skill)", line1[sp.start..sp.end]);
+        }
+        if (sp.kind == .paste_pill) {
+            saw_paste = true;
+            try std.testing.expectEqualStrings("[paste #2 1005 chars]", line1[sp.start..sp.end]);
+        }
+    }
+    try std.testing.expect(saw_at and saw_paste);
+
+    const path0 = "/etc/hosts check";
+    const pspans = try render.collectComposerSpans(fa, 0, path0);
+    for (pspans) |sp| try std.testing.expectEqual(render.ComposerSpanKind.plain, sp.kind);
+}
+
+test "renderComposerCard: active border, running pulsing rail & hints, inline pills, and cursor col" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var h = try TestRenderHarness.init(gpa, io, 80, 24);
+    defer h.deinit();
+
+    const tokens = themeTokens(.dark);
+    try h.state.composer.appendSlice(gpa, "/model @README.md [paste #1 +12 lines]");
+    h.state.cursor = h.state.composer.items.len;
+    try h.render();
+
+    // Active draft switches top border to border_focus
+    const border_cell = h.vx.screen.readCell(Layout.composer_margin_x + 1, 19).?;
+    try std.testing.expectEqual(tokens.border_focus, border_cell.style.fg);
+
+    // Inline styling on row 20: col_base = margin_x (2) + 1 (rail) + 3 (" > ") = 6
+    const text_x0: u16 = Layout.composer_margin_x + 1 + @as(u16, @intCast(Layout.composer_prompt_cols));
+    const slash_cell = h.vx.screen.readCell(text_x0, 20).?;
+    try std.testing.expectEqualStrings("/", slash_cell.char.grapheme);
+    try std.testing.expectEqual(tokens.accent, slash_cell.style.fg);
+    try std.testing.expect(slash_cell.style.bold);
+
+    const at_cell = h.vx.screen.readCell(text_x0 + 7, 20).?;
+    try std.testing.expectEqualStrings("@", at_cell.char.grapheme);
+    try std.testing.expectEqual(tokens.link, at_cell.style.fg);
+    try std.testing.expect(at_cell.style.bold);
+
+    const paste_cell = h.vx.screen.readCell(text_x0 + 18, 20).?;
+    try std.testing.expectEqualStrings("[", paste_cell.char.grapheme);
+    try std.testing.expectEqual(tokens.accent_alt, paste_cell.style.fg);
+    try std.testing.expectEqual(tokens.bg_accent_soft, paste_cell.style.bg);
+    try std.testing.expect(paste_cell.style.bold);
+
+    // Hardware cursor sits right after "[paste #1 +12 lines]"
+    const expected_col: u16 = text_x0 + @as(u16, @intCast(utf8DisplayWidth(h.state.composer.items)));
+    try std.testing.expect(h.vx.screen.cursor_vis);
+    try std.testing.expectEqual(expected_col, h.vx.screen.cursor.col);
+    try std.testing.expectEqual(@as(u16, 20), h.vx.screen.cursor.row);
+
+    // Running state: rail pulses accent/accent_alt, metadata bar shows running hints, status bar shows braille spinner
+    h.state.is_running = true;
+    h.state.shimmer_phase = 4; // peak of pulse -> accent_alt
+    h.state.prompt_tokens = 63_000;
+    h.state.ctx_pct = 24;
+    h.state.kv_pct = 98;
+    h.state.tok_per_sec = 42;
+    try h.render();
+
+    const run_rail = h.vx.screen.readCell(Layout.composer_margin_x, 20).?;
+    try std.testing.expectEqual(tokens.accent_alt, run_rail.style.fg);
+
+    const meta_row = try extractRowText(gpa, &h.vx.screen, 21);
+    defer gpa.free(meta_row);
+    try std.testing.expect(std.mem.indexOf(u8, meta_row, "Enter follow-up") != null);
+    try std.testing.expect(std.mem.indexOf(u8, meta_row, "Esc stop") != null);
+
+    const status_row = try extractRowText(gpa, &h.vx.screen, 23);
+    defer gpa.free(status_row);
+    try std.testing.expect(std.mem.indexOf(u8, status_row, render.BRAILLE_SPINNER_FRAMES[4]) != null);
+    try std.testing.expect(std.mem.indexOf(u8, status_row, "▓░░░ 24%") != null);
+    try std.testing.expect(std.mem.indexOf(u8, status_row, "cache 98%") != null);
+    try std.testing.expect(std.mem.indexOf(u8, status_row, "42 tok/s") != null);
+}
+
+test "renderComposerCard & renderStatusBar degrade cleanly with zero overlap at 40 cols" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var h = try TestRenderHarness.init(gpa, io, 40, 24);
+    defer h.deinit();
+    h.state.is_running = true;
+    h.state.prompt_tokens = 63_000;
+    h.state.ctx_pct = 24;
+    h.state.kv_pct = 98;
+    h.state.tok_per_sec = 42;
+    try h.render();
+
+    const meta_row = try extractRowText(gpa, &h.vx.screen, 21);
+    defer gpa.free(meta_row);
+    try std.testing.expect(std.mem.indexOf(u8, meta_row, "[ASK]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, meta_row, "Esc stop") != null);
+
+    const status_row = try extractRowText(gpa, &h.vx.screen, 23);
+    defer gpa.free(status_row);
+    try std.testing.expect(std.mem.indexOf(u8, status_row, "24%") != null);
+    try std.testing.expect(utf8DisplayWidth(std.mem.trimEnd(u8, status_row, " ")) <= 40);
+}
+
+test "renderComposerCard preserves exact hardware cursor col across scrolled inline pills" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var h = try TestRenderHarness.init(gpa, io, 40, 24);
+    defer h.deinit();
+
+    // Long line > 32 visible cols containing @ref, [paste #1 ...], and CJK chars
+    const text = "prefix @README.md [paste #1 +12 lines] 你好世界 tail";
+    try h.state.composer.appendSlice(gpa, text);
+    h.state.cursor = h.state.composer.items.len;
+    try h.render();
+
+    const comp_txt = try extractRowText(gpa, &h.vx.screen, 20);
+    defer gpa.free(comp_txt);
+    const tail_byte_idx = std.mem.indexOf(u8, comp_txt, "tail").?;
+    const tail_col: u16 = @intCast(utf8DisplayWidth(comp_txt[0..tail_byte_idx]) + 4);
+    try std.testing.expectEqual(tail_col, h.vx.screen.cursor.col);
+    try std.testing.expectEqual(@as(u16, 20), h.vx.screen.cursor.row);
 }
