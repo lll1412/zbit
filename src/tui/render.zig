@@ -742,38 +742,48 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                     .y_off = pop_y,
                     .width = comp_w,
                     .height = pop_h,
-                    .border = .{ .where = .all, .style = .{ .fg = tokens.border, .bg = tokens.bg_surface } },
+                    .border = .{ .where = .all, .style = .{ .fg = tokens.border_focus, .bg = tokens.bg_card }, .glyphs = .single_rounded },
                 });
-                pop_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.barStyle() });
+                pop_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.cardStyle() });
                 try renderPopupCounterBadge(fa, win, margin_x, comp_w, pop_y, state.at_popup_vp.selected, mcount, tokens);
-                const inner_w: usize = @max(@as(usize, 4), pop_win.width);
+                const inner_w: u16 = @max(@as(u16, 4), pop_win.width);
                 var r: usize = 0;
                 while (r < vis_rows and state.at_popup_vp.scroll_offset + r < mcount) : (r += 1) {
                     const idx = state.at_popup_vp.scroll_offset + r;
                     const cand = state.at_candidates.items[matches[idx]];
                     const is_sel = (idx == state.at_popup_vp.selected);
-                    const tag = if (cand.kind == .skill) "skill" else "file";
-                    const raw_line = if (cand.description.len > 0)
-                        try fa.print(" {s} [{s}] @{s} — {s}", .{
-                            if (is_sel) "▸" else " ",
-                            tag,
-                            cand.name,
-                            cand.description,
-                        })
-                    else
-                        try fa.print(" {s} [{s}] @{s}", .{
-                            if (is_sel) "▸" else " ",
-                            tag,
-                            cand.name,
-                        });
-                    const line = try truncateUtf8ToWidth(fa, raw_line, inner_w);
+                    const row_bg: vaxis.Color = if (is_sel) tokens.selection_bg else tokens.bg_card;
                     const row_st: vaxis.Style = if (is_sel)
-                        (if (tokens.mode == .no_color) .{ .reverse = true, .bold = true } else .{ .fg = tokens.fg_primary, .bg = tokens.selection_bg, .bold = true })
+                        (if (tokens.mode == .no_color) .{ .reverse = true, .bold = true } else .{ .fg = tokens.fg_primary, .bg = row_bg, .bold = true })
                     else
-                        tokens.barStyle();
+                        .{ .fg = tokens.fg_primary, .bg = row_bg };
                     const rwin = pop_win.child(.{ .x_off = 0, .y_off = @intCast(r), .width = pop_win.width, .height = 1 });
                     rwin.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = row_st });
-                    _ = rwin.printSegment(.{ .text = line, .style = row_st }, .{});
+
+                    var col: u16 = 0;
+                    const ptr_st: vaxis.Style = if (tokens.mode == .no_color) row_st else .{ .fg = if (is_sel) tokens.accent else tokens.fg_muted, .bg = row_bg, .bold = is_sel };
+                    printSegAdv(rwin, if (is_sel) " ▸ " else "   ", ptr_st, 0, &col, inner_w);
+
+                    const pill_txt = if (cand.kind == .skill) "[skill]" else "[file]";
+                    const pill_fg = if (cand.kind == .skill) tokens.accent_alt else tokens.link;
+                    const pill_bg = if (is_sel) row_bg else if (cand.kind == .skill) tokens.bg_accent_soft else tokens.bg_card_header;
+                    const pill_st: vaxis.Style = if (tokens.mode == .no_color) row_st else .{ .fg = pill_fg, .bg = pill_bg, .bold = true };
+                    printSegAdv(rwin, pill_txt, pill_st, 0, &col, inner_w);
+                    printSegAdv(rwin, " @", row_st, 0, &col, inner_w);
+
+                    const match_st: vaxis.Style = if (tokens.mode == .no_color)
+                        .{ .reverse = is_sel, .bold = true, .ul_style = .single }
+                    else
+                        .{ .fg = tokens.accent, .bg = row_bg, .bold = true };
+                    printMatchedText(rwin, cand.name, at_q.query, row_st, match_st, 0, &col, inner_w);
+
+                    if (cand.description.len > 0 and col + 4 < inner_w) {
+                        const desc_st: vaxis.Style = if (tokens.mode == .no_color) row_st else .{ .fg = if (is_sel) tokens.fg_secondary else tokens.fg_muted, .bg = row_bg };
+                        printSegAdv(rwin, " — ", desc_st, 0, &col, inner_w);
+                        const rem = inner_w -| col;
+                        const desc_shown = try truncateUtf8ToWidth(fa, cand.description, rem);
+                        printSegAdv(rwin, desc_shown, desc_st, 0, &col, inner_w);
+                    }
                 }
             }
         }
@@ -787,6 +797,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
         const ccount = filterCustomCommandIndices(state.custom_commands.items, state.composer.items, &custom_matches);
         const mcount = bcount + ccount;
         if (mcount > 0) {
+            const slash_q = std.mem.trimStart(u8, state.composer.items, "/");
             const max_vis: usize = @min(Layout.slash_popup_max_rows, @as(usize, win.height -| (dynamic_chrome_rows + strip_rows + 1)));
             const vis_rows: usize = @min(mcount, @max(@as(usize, 1), max_vis));
             state.slash_popup_vp.total_items = mcount;
@@ -798,39 +809,64 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                 .y_off = pop_y,
                 .width = comp_w,
                 .height = pop_h,
-                .border = .{ .where = .all, .style = .{ .fg = tokens.border, .bg = tokens.bg_surface } },
+                .border = .{ .where = .all, .style = .{ .fg = tokens.border_focus, .bg = tokens.bg_card }, .glyphs = .single_rounded },
             });
-            pop_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.barStyle() });
+            pop_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.cardStyle() });
             try renderPopupCounterBadge(fa, win, margin_x, comp_w, pop_y, state.slash_popup_vp.selected, mcount, tokens);
-            const inner_w: usize = @max(@as(usize, 4), pop_win.width);
+            const inner_w: u16 = @max(@as(u16, 4), pop_win.width);
             var r: usize = 0;
             while (r < vis_rows and state.slash_popup_vp.scroll_offset + r < mcount) : (r += 1) {
                 const idx = state.slash_popup_vp.scroll_offset + r;
                 const is_sel = (idx == state.slash_popup_vp.selected);
-                const raw_line = if (idx < bcount) blk: {
-                    const sp = matches[idx];
-                    break :blk try fa.print(" {s} /{s} {s} — {s}", .{
-                        if (is_sel) "▸" else " ",
-                        sp.name,
-                        sp.args_hint,
-                        sp.summary,
-                    });
-                } else blk: {
-                    const cc = state.custom_commands.items[custom_matches[idx - bcount]];
-                    break :blk try fa.print(" {s} /{s} [cmd] — {s}", .{
-                        if (is_sel) "▸" else " ",
-                        cc.name,
-                        if (cc.description.len > 0) cc.description else "custom command",
-                    });
-                };
-                const line = try truncateUtf8ToWidth(fa, raw_line, inner_w);
+                const row_bg: vaxis.Color = if (is_sel) tokens.selection_bg else tokens.bg_card;
                 const row_st: vaxis.Style = if (is_sel)
-                    (if (tokens.mode == .no_color) .{ .reverse = true, .bold = true } else .{ .fg = tokens.fg_primary, .bg = tokens.selection_bg, .bold = true })
+                    (if (tokens.mode == .no_color) .{ .reverse = true, .bold = true } else .{ .fg = tokens.fg_primary, .bg = row_bg, .bold = true })
                 else
-                    tokens.barStyle();
+                    .{ .fg = tokens.fg_primary, .bg = row_bg };
                 const rwin = pop_win.child(.{ .x_off = 0, .y_off = @intCast(r), .width = pop_win.width, .height = 1 });
                 rwin.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = row_st });
-                _ = rwin.printSegment(.{ .text = line, .style = row_st }, .{});
+
+                var col: u16 = 0;
+                const ptr_st: vaxis.Style = if (tokens.mode == .no_color) row_st else .{ .fg = if (is_sel) tokens.accent else tokens.fg_muted, .bg = row_bg, .bold = is_sel };
+                printSegAdv(rwin, if (is_sel) " ▸ /" else "   /", ptr_st, 0, &col, inner_w);
+
+                const match_st: vaxis.Style = if (tokens.mode == .no_color)
+                    .{ .reverse = is_sel, .bold = true, .ul_style = .single }
+                else
+                    .{ .fg = tokens.accent, .bg = row_bg, .bold = true };
+                const pill_bg = if (is_sel) row_bg else tokens.bg_accent_soft;
+
+                if (idx < bcount) {
+                    const sp = matches[idx];
+                    printMatchedText(rwin, sp.name, slash_q, row_st, match_st, 0, &col, inner_w);
+                    if (sp.args_hint.len > 0) {
+                        const arg_st: vaxis.Style = if (tokens.mode == .no_color) row_st else .{ .fg = tokens.fg_secondary, .bg = row_bg };
+                        printSegAdv(rwin, " ", arg_st, 0, &col, inner_w);
+                        printSegAdv(rwin, sp.args_hint, arg_st, 0, &col, inner_w);
+                    }
+                    printSegAdv(rwin, " ", row_st, 0, &col, inner_w);
+                    const cmd_pill_st: vaxis.Style = if (tokens.mode == .no_color) row_st else .{ .fg = tokens.accent, .bg = pill_bg, .bold = true };
+                    printSegAdv(rwin, "[cmd]", cmd_pill_st, 0, &col, inner_w);
+                    if (col + 4 < inner_w) {
+                        const desc_st: vaxis.Style = if (tokens.mode == .no_color) row_st else .{ .fg = if (is_sel) tokens.fg_secondary else tokens.fg_muted, .bg = row_bg };
+                        printSegAdv(rwin, " — ", desc_st, 0, &col, inner_w);
+                        const summary_shown = try truncateUtf8ToWidth(fa, sp.summary, inner_w -| col);
+                        printSegAdv(rwin, summary_shown, desc_st, 0, &col, inner_w);
+                    }
+                } else {
+                    const cc = state.custom_commands.items[custom_matches[idx - bcount]];
+                    printMatchedText(rwin, cc.name, slash_q, row_st, match_st, 0, &col, inner_w);
+                    printSegAdv(rwin, " ", row_st, 0, &col, inner_w);
+                    const cmd_pill_st: vaxis.Style = if (tokens.mode == .no_color) row_st else .{ .fg = tokens.accent_alt, .bg = pill_bg, .bold = true };
+                    printSegAdv(rwin, "[cmd]", cmd_pill_st, 0, &col, inner_w);
+                    if (col + 4 < inner_w) {
+                        const desc_st: vaxis.Style = if (tokens.mode == .no_color) row_st else .{ .fg = if (is_sel) tokens.fg_secondary else tokens.fg_muted, .bg = row_bg };
+                        printSegAdv(rwin, " — ", desc_st, 0, &col, inner_w);
+                        const desc_txt = if (cc.description.len > 0) cc.description else "custom command";
+                        const desc_shown = try truncateUtf8ToWidth(fa, desc_txt, inner_w -| col);
+                        printSegAdv(rwin, desc_shown, desc_st, 0, &col, inner_w);
+                    }
+                }
             }
         }
     }
@@ -851,9 +887,9 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                 .y_off = pop_y,
                 .width = comp_w,
                 .height = pop_h,
-                .border = .{ .where = .all, .style = .{ .fg = tokens.border, .bg = tokens.bg_surface } },
+                .border = .{ .where = .all, .style = .{ .fg = tokens.border_focus, .bg = tokens.bg_card }, .glyphs = .single_rounded },
             });
-            pop_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.barStyle() });
+            pop_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.cardStyle() });
             try renderPopupCounterBadge(fa, win, margin_x, comp_w, pop_y, state.slash_arg_vp.selected, opts.len, tokens);
             const inner_w: usize = @max(@as(usize, 8), pop_win.width);
             var r: usize = 0;
@@ -861,45 +897,50 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                 const idx = state.slash_arg_vp.scroll_offset + r;
                 const opt = opts[idx];
                 const is_sel = (idx == state.slash_arg_vp.selected);
+                const row_bg: vaxis.Color = if (is_sel) tokens.selection_bg else tokens.bg_card;
                 const row_st: vaxis.Style = if (is_sel)
-                    (if (tokens.mode == .no_color) .{ .reverse = true, .bold = true } else .{ .fg = tokens.fg_primary, .bg = tokens.selection_bg, .bold = true })
+                    (if (tokens.mode == .no_color) .{ .reverse = true, .bold = true } else .{ .fg = tokens.fg_primary, .bg = row_bg, .bold = true })
                 else
-                    tokens.barStyle();
+                    .{ .fg = tokens.fg_primary, .bg = row_bg };
                 const rwin = pop_win.child(.{ .x_off = 0, .y_off = @intCast(r), .width = pop_win.width, .height = 1 });
                 rwin.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = row_st });
+
+                const match_st: vaxis.Style = if (tokens.mode == .no_color)
+                    .{ .reverse = is_sel, .bold = true, .ul_style = .single }
+                else
+                    .{ .fg = tokens.accent, .bg = row_bg, .bold = true };
+                const ptr_st: vaxis.Style = if (tokens.mode == .no_color) row_st else .{ .fg = if (is_sel) tokens.accent else tokens.fg_muted, .bg = row_bg, .bold = is_sel };
+                const act_st: vaxis.Style = if (tokens.mode == .no_color) row_st else .{ .fg = tokens.ok, .bg = row_bg, .bold = true };
 
                 if (opt.right_meta.len > 0) {
                     const meta_w = utf8DisplayWidth(opt.right_meta);
                     const reserve_r = meta_w + 1;
-                    const left_budget: usize = if (inner_w > reserve_r + 2) inner_w - (reserve_r + 2) else @max(@as(usize, 4), inner_w / 2);
-                    const left_raw = try fa.print(" {s}{s} {s}", .{
-                        if (is_sel) "▸" else " ",
-                        if (opt.is_active) "*" else " ",
-                        opt.label,
-                    });
-                    const left_line = try truncateUtf8ToWidth(fa, left_raw, left_budget);
-                    _ = rwin.printSegment(.{ .text = left_line, .style = row_st }, .{ .col_offset = 0 });
+                    const left_budget: u16 = @intCast(if (inner_w > reserve_r + 2) inner_w - (reserve_r + 2) else @max(@as(usize, 4), inner_w / 2));
+                    var col: u16 = 0;
+                    printSegAdv(rwin, if (is_sel) " ▸" else "  ", ptr_st, 0, &col, left_budget);
+                    printSegAdv(rwin, if (opt.is_active) "*" else " ", act_st, 0, &col, left_budget);
+                    printSegAdv(rwin, " ", row_st, 0, &col, left_budget);
+                    const lbl_shown = try truncateUtf8ToWidth(fa, opt.label, left_budget -| col);
+                    printMatchedText(rwin, lbl_shown, arg_ctx.query, row_st, match_st, 0, &col, left_budget);
                     if (inner_w > reserve_r + 1) {
                         const meta_col: u16 = @intCast(inner_w - reserve_r);
-                        const meta_st: vaxis.Style = if (is_sel) row_st else .{ .fg = tokens.fg_muted, .bg = tokens.bg_surface };
+                        const meta_st: vaxis.Style = if (is_sel) row_st else .{ .fg = tokens.fg_muted, .bg = row_bg };
                         _ = rwin.printSegment(.{ .text = opt.right_meta, .style = meta_st }, .{ .col_offset = meta_col });
                     }
                 } else {
-                    const raw_line = if (opt.detail.len > 0)
-                        try fa.print(" {s}{s} {s} — {s}", .{
-                            if (is_sel) "▸" else " ",
-                            if (opt.is_active) "*" else " ",
-                            opt.label,
-                            opt.detail,
-                        })
-                    else
-                        try fa.print(" {s}{s} {s}", .{
-                            if (is_sel) "▸" else " ",
-                            if (opt.is_active) "*" else " ",
-                            opt.label,
-                        });
-                    const line = try truncateUtf8ToWidth(fa, raw_line, inner_w);
-                    _ = rwin.printSegment(.{ .text = line, .style = row_st }, .{});
+                    const max_col: u16 = @intCast(inner_w);
+                    var col: u16 = 0;
+                    printSegAdv(rwin, if (is_sel) " ▸" else "  ", ptr_st, 0, &col, max_col);
+                    printSegAdv(rwin, if (opt.is_active) "*" else " ", act_st, 0, &col, max_col);
+                    printSegAdv(rwin, " ", row_st, 0, &col, max_col);
+                    const lbl_shown = try truncateUtf8ToWidth(fa, opt.label, max_col -| col);
+                    printMatchedText(rwin, lbl_shown, arg_ctx.query, row_st, match_st, 0, &col, max_col);
+                    if (opt.detail.len > 0 and col + 4 < max_col) {
+                        const det_st: vaxis.Style = if (tokens.mode == .no_color) row_st else .{ .fg = if (is_sel) tokens.fg_secondary else tokens.fg_muted, .bg = row_bg };
+                        printSegAdv(rwin, " — ", det_st, 0, &col, max_col);
+                        const det_shown = try truncateUtf8ToWidth(fa, opt.detail, max_col -| col);
+                        printSegAdv(rwin, det_shown, det_st, 0, &col, max_col);
+                    }
                 }
             }
         } else if (arg_ctx.cmd_id == .resume_cmd) {
@@ -910,12 +951,12 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                 .y_off = pop_y,
                 .width = comp_w,
                 .height = pop_h,
-                .border = .{ .where = .all, .style = .{ .fg = tokens.border, .bg = tokens.bg_surface } },
+                .border = .{ .where = .all, .style = .{ .fg = tokens.border_focus, .bg = tokens.bg_card }, .glyphs = .single_rounded },
             });
-            pop_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.barStyle() });
+            pop_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.cardStyle() });
             _ = pop_win.printSegment(.{
                 .text = "  No saved workspace sessions yet",
-                .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_surface },
+                .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_card },
             }, .{ .row_offset = 0 });
         }
     }
@@ -929,12 +970,15 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
             .y_off = py,
             .width = comp_w,
             .height = ph,
-            .border = .{ .where = .all, .style = .{ .fg = tokens.border, .bg = tokens.bg_surface } },
+            .border = .{ .where = .all, .style = .{ .fg = tokens.border_focus, .bg = tokens.bg_card }, .glyphs = .single_rounded },
         });
-        panel_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.barStyle() });
+        panel_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.cardStyle() });
 
-        // Fixed left-to-right Tab Strip at row 0 (no shifting active prefix)
+        // Fixed left-to-right Tab Strip on bg_card_header at row 0 (active tab = inverted accent pill)
         {
+            const hdr_bg = if (tokens.mode == .no_color) tokens.bg_card else tokens.bg_card_header;
+            const tab_bar = panel_win.child(.{ .x_off = 0, .y_off = 0, .width = panel_win.width, .height = 1 });
+            tab_bar.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = .{ .fg = tokens.fg_secondary, .bg = hdr_bg } });
             const tab_specs = [_]struct { tab: DataPanelTab, label: []const u8 }{
                 .{ .tab = .config, .label = " 1 config " },
                 .{ .tab = .context, .label = " 2 context " },
@@ -942,7 +986,6 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                 .{ .tab = .status, .label = " 4 status " },
                 .{ .tab = .help, .label = " 5 help " },
             };
-            // Narrow panels: keep every tab reachable by showing only the active tab's name (others as bare numbers).
             var full_tabs_w: usize = 1;
             for (tab_specs) |ts| full_tabs_w += utf8DisplayWidth(ts.label) + 1;
             const compact_tabs = full_tabs_w > panel_win.width;
@@ -964,330 +1007,39 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                     else
                         .{ .fg = tokens.onAccent(), .bg = tokens.accent, .bold = true })
                 else
-                    .{ .fg = tokens.fg_muted, .bg = tokens.bg_surface };
-                _ = panel_win.printSegment(.{ .text = ts.label, .style = tstyle }, .{ .row_offset = 0, .col_offset = tcol });
-                tcol +|= panel_win.gwidth(ts.label) + 1;
+                    .{ .fg = tokens.fg_secondary, .bg = hdr_bg };
+                _ = tab_bar.printSegment(.{ .text = ts.label, .style = tstyle }, .{ .row_offset = 0, .col_offset = tcol });
+                tcol +|= tab_bar.gwidth(ts.label) + 1;
             }
         }
 
         // Top & bottom hairline dividers (fixed geometry: row 1 and height-2)
         if (panel_win.height >= 4) {
-            try renderHairlineDivider(fa, panel_win, 1, tokens.border, tokens.bg_surface);
-            try renderHairlineDivider(fa, panel_win, @intCast(panel_win.height - 2), tokens.border, tokens.bg_surface);
+            try renderHairlineDivider(fa, panel_win, 1, tokens.border, tokens.bg_card);
+            try renderHairlineDivider(fa, panel_win, @intCast(panel_win.height - 2), tokens.border, tokens.bg_card);
         }
 
         const body_top: u16 = if (panel_win.height >= 4) 2 else 1;
         const rows: usize = if (panel_win.height >= 4) panel_win.height - 4 else @max(@as(usize, 1), panel_win.height -| 2);
         const pw: usize = @max(@as(usize, 8), @as(usize, panel_win.width));
 
-        if (state.panel.tab == .config and state.cfg_picker != null) {
-            try renderConfigPicker(fa, panel_win, state, tokens, body_top, rows, pw);
-        } else if (state.panel.tab == .config) {
-            state.panel.config_vp.total_items = state.panel.config_fields.len;
-            state.panel.config_vp.ensureVisible(rows);
-
-            const PanelConfigRow = struct {
-                is_header: bool,
-                header_label: []const u8 = "",
-                field_idx: usize = 0,
-            };
-            var cfg_rows: std.ArrayList(PanelConfigRow) = .empty;
-            var prev_group: ?ConfigGroup = null;
-            var sel_visual_row: usize = 0;
-            for (0..state.panel.config_fields.len) |fi| {
-                const fid = ConfigFieldId.fromIdx(fi).?;
-                const grp = fid.group();
-                if (prev_group == null or prev_group.? != grp) {
-                    try cfg_rows.append(fa, .{ .is_header = true, .header_label = grp.label() });
-                    prev_group = grp;
-                }
-                if (fi == state.panel.config_vp.selected) sel_visual_row = cfg_rows.items.len;
-                try cfg_rows.append(fa, .{ .is_header = false, .field_idx = fi });
-            }
-
-            var vis_start: usize = 0;
-            if (cfg_rows.items.len > rows) {
-                if (sel_visual_row >= rows) {
-                    vis_start = @min(cfg_rows.items.len - rows, sel_visual_row - rows + 1);
-                    if (vis_start > 0 and cfg_rows.items[vis_start - 1].is_header and sel_visual_row - (vis_start - 1) < rows) {
-                        vis_start -= 1;
-                    }
-                }
-            }
-
-            var r: usize = 0;
-            while (r < rows and vis_start + r < cfg_rows.items.len) : (r += 1) {
-                const item = cfg_rows.items[vis_start + r];
-                const draw_y: u16 = body_top + @as(u16, @intCast(r));
-                if (item.is_header) {
-                    const hdr_txt = try truncateUtf8ToWidth(fa, try fa.print("  ── {s} ──", .{item.header_label}), pw);
-                    _ = panel_win.printSegment(.{
-                        .text = hdr_txt,
-                        .style = .{ .fg = tokens.fg_primary, .bg = tokens.bg_surface, .bold = true },
-                    }, .{ .row_offset = draw_y });
-                    continue;
-                }
-
-                const i = item.field_idx;
-                const f = state.panel.config_fields[i];
-                const fid = ConfigFieldId.fromIdx(i);
-                const is_sel = (i == state.panel.config_vp.selected);
-                const is_editing_row = state.inline_edit_active and state.inline_edit_field != null and state.inline_edit_field.?.idx() == i;
-                const val_str: []const u8 = if (is_editing_row) blk: {
-                    if (f.masked) {
-                        const stars = try fa.alloc(u8, state.inline_edit_buf.items.len);
-                        @memset(stars, '*');
-                        break :blk try fa.print("[{s}|]", .{stars});
-                    }
-                    break :blk try fa.print("[{s}|]", .{state.inline_edit_buf.items});
-                } else if (fid) |field_id| switch (field_id) {
-                    .provider => state.activeProvider(),
-                    .model => state.activeModel(),
-                    .effort => state.activeEffortStr(),
-                    .provider_base_url => state.activeBaseUrl(),
-                    .provider_api_key => if (state.has_api_key) DefaultStrings.redacted_key else DefaultStrings.unset_key,
-                    else => f.value(),
-                } else f.value();
-                const src_tag: []const u8 = if (fid == .effort and !state.active_supports_reasoning)
-                    "model-locked"
-                else if (f.locked)
-                    "locked"
-                else
-                    f.source;
-                const lbl = if (fid) |field_id| field_id.displayLabel() else f.key;
-                // Narrow panels drop the "(source)" tag so the value keeps the room.
-                const show_src = pw >= 52;
-                const fixed_cols: usize = 22 + (if (show_src) src_tag.len + 3 else 0);
-                const val_budget: usize = @max(@as(usize, 6), pw -| fixed_cols);
-                const val_shown = try truncateUtf8ToWidth(fa, val_str, val_budget);
-                const row_txt = try truncateUtf8ToWidth(fa, if (show_src) try fa.print(" {s} {s:<17} {s} ({s})", .{
-                    if (is_sel) "▸" else " ",
-                    lbl,
-                    val_shown,
-                    src_tag,
-                }) else try fa.print(" {s} {s:<17} {s}", .{
-                    if (is_sel) "▸" else " ",
-                    lbl,
-                    val_shown,
-                }), pw);
-                const row_st: vaxis.Style = if (is_sel)
-                    (if (tokens.mode == .no_color) .{ .reverse = true, .bold = true } else .{ .fg = tokens.fg_primary, .bg = tokens.selection_bg, .bold = true })
-                else
-                    tokens.barStyle();
-                const row_w = panel_win.child(.{ .x_off = 0, .y_off = @intCast(draw_y), .width = panel_win.width, .height = 1 });
-                row_w.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = row_st });
-                _ = row_w.printSegment(.{ .text = row_txt, .style = row_st }, .{});
-            }
-        } else if (state.panel.tab == .jobs) {
-            state.panel.jobs_vp.total_items = state.jobs.items.len;
-            const job_rows = if (rows > 1) rows - 1 else 1;
-            state.panel.jobs_vp.ensureVisible(job_rows);
-            const hdr_txt = try truncateUtf8ToWidth(fa, "  ID   PGID     STATUS    ELAPSED   COMMAND", pw);
-            _ = panel_win.printSegment(.{
-                .text = hdr_txt,
-                .style = .{ .fg = tokens.fg_primary, .bg = tokens.bg_surface, .bold = true },
-            }, .{ .row_offset = body_top });
-            if (state.jobs.items.len == 0) {
-                const empty_txt = try truncateUtf8ToWidth(fa, "  No active background -pgid jobs. Press r to refresh.", pw);
-                _ = panel_win.printSegment(.{
-                    .text = empty_txt,
-                    .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_surface },
-                }, .{ .row_offset = body_top + 1 });
+        switch (state.panel.tab) {
+            .config => if (state.cfg_picker != null) {
+                try renderConfigPicker(fa, panel_win, state, tokens, body_top, rows, pw);
             } else {
-                var r: usize = 0;
-                while (r < job_rows and state.panel.jobs_vp.scroll_offset + r < state.jobs.items.len) : (r += 1) {
-                    const jidx = state.panel.jobs_vp.scroll_offset + r;
-                    const job = state.jobs.items[jidx];
-                    const is_sel = (jidx == state.panel.jobs_vp.selected);
-                    var dur_buf: [24]u8 = undefined;
-                    const dur_s = formatDurationCompact(&dur_buf, job.elapsed_ms);
-                    var st_buf: [16]u8 = undefined;
-                    const st_s: []const u8 = if (job.running) "running" else blk: {
-                        var sw: std.Io.Writer = .fixed(&st_buf);
-                        sw.print("exit:{d}", .{job.exit_code}) catch {};
-                        break :blk st_buf[0..sw.end];
-                    };
-                    const cmd_raw = if (job.command.len > 0) job.command else job.label;
-                    const cmd_budget: usize = @max(@as(usize, 8), pw -| 38);
-                    const cmd_short = try truncateUtf8ToWidth(fa, cmd_raw, cmd_budget);
-                    const jline = try truncateUtf8ToWidth(fa, try fa.print(" {s} #{d:<3} {d:<7}  {s:<8}  {s:<7}  {s}", .{
-                        if (is_sel) "▸" else " ",
-                        job.id,
-                        job.pgid,
-                        st_s,
-                        dur_s,
-                        cmd_short,
-                    }), pw);
-                    const jrow_y: u16 = body_top + 1 + @as(u16, @intCast(r));
-                    const jst: vaxis.Style = if (is_sel)
-                        (if (tokens.mode == .no_color) .{ .reverse = true, .bold = true } else .{ .fg = tokens.fg_primary, .bg = tokens.selection_bg, .bold = true })
-                    else
-                        tokens.barStyle();
-                    const jwin = panel_win.child(.{ .x_off = 0, .y_off = @intCast(jrow_y), .width = panel_win.width, .height = 1 });
-                    jwin.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = jst });
-                    _ = jwin.printSegment(.{ .text = jline, .style = jst }, .{});
-                }
-            }
-        } else {
-            const ct = state.ctx_telemetry;
-            const eff_win: u64 = if (ct.loaded and ct.context_window > 0) ct.context_window else state.active_context_window;
-            const eff_used_tok: u64 = if (state.prompt_tokens > 0) state.prompt_tokens else if (ct.loaded) ct.total_est_tokens else 0;
-            const eff_ctx_pct: u32 = if (state.prompt_tokens > 0) state.ctx_pct else if (ct.loaded) ct.utilization_pct else 0;
-            const eff_cached_tok: u64 = if (state.cached_tokens > 0) state.cached_tokens else if (ct.loaded) @max(ct.last_cached_tokens, ct.last_cache_n) else 0;
-            const eff_kv_pct: u32 = if (state.prompt_tokens > 0) state.kv_pct else if (ct.loaded) ct.kv_hit_pct else 0;
-            const sha_slice: []const u8 = if (ct.l0_prefix_hex_len > 0) ct.l0_prefix_hex[0..@min(ct.l0_prefix_hex_len, 12)] else "-";
-
-            var ptok_b: [24]u8 = undefined;
-            var ctok_b: [24]u8 = undefined;
-            var wtok_b: [24]u8 = undefined;
-            var win_bar_b: [48]u8 = undefined;
-            var cache_bar_b: [48]u8 = undefined;
-            const win_bar = formatProgressBar(&win_bar_b, eff_ctx_pct, 12);
-            const cache_bar = formatProgressBar(&cache_bar_b, eff_kv_pct, 12);
-            const ctx_lines = [9][]const u8{
-                "  ── Context & Cache Telemetry ──",
-                try fa.print("  Window   [{s}] {d:>3}%   {s} / {s} tok", .{
-                    win_bar,
-                    eff_ctx_pct,
-                    formatCompactTokens(&ptok_b, eff_used_tok),
-                    formatCompactTokens(&wtok_b, eff_win),
-                }),
-                try fa.print("  Cache    [{s}] {d:>3}%   {s} cached · branch #{d}", .{
-                    cache_bar,
-                    eff_kv_pct,
-                    formatCompactTokens(&ctok_b, eff_cached_tok),
-                    state.branch_generation,
-                }),
-                try fa.print("  L0 Pfx   A:{d}B + B:{d}B + tools:{d}B (~{d} tok) sha:{s}", .{
-                    ct.l0_a_bytes,
-                    ct.l0_b_bytes,
-                    ct.l0_tools_json_bytes,
-                    ct.l0_est_tokens,
-                    sha_slice,
-                }),
-                try fa.print("  L1 Hist  {d} msgs · {d} segs · {d}B (~{d} tok)", .{
-                    ct.l1_message_count,
-                    ct.l1_segments,
-                    ct.l1_bytes,
-                    ct.l1_est_tokens,
-                }),
-                try fa.print("  Output   {d} tok · {d} tok/s · q(steer:{d} follow:{d})", .{
-                    state.completion_tokens,
-                    state.tok_per_sec,
-                    ct.steer_queued,
-                    ct.follow_up_queued,
-                }),
-                "  ── Governance & Model ──",
-                try fa.print("  Model    {s} · effort {s} · {s}", .{
-                    state.activeModel(),
-                    state.activeEffortStr(),
-                    state.capsSummary(),
-                }),
-                try fa.print("  Policy   prunes:{d} · compacts:{d} · cache_reg:{d} · resv:{d}k/keep:{d}k", .{
-                    ct.prune_count,
-                    ct.compaction_count,
-                    ct.cache_regressions,
-                    ct.reserve_tokens / 1000,
-                    ct.keep_recent_tokens / 1000,
-                }),
-            };
-            var skill_cnt: usize = 0;
-            for (state.at_candidates.items) |ac| {
-                if (ac.kind == .skill) skill_cnt += 1;
-            }
-            const unknown_line: []const u8 = if (state.unknown_calls.items.len > 0)
-                try fa.print("  Unresolved {d} call(s): {s} (run /reconcile)", .{ state.unknown_calls.items.len, state.unknown_calls.items[0] })
-            else
-                "  Unresolved 0 call(s) · WAL outcome tracking clean";
-            const status_lines = [10][]const u8{
-                "  ── Runtime ──",
-                "  Engine   zbit 0.2.0 (zig 0.17.1) · serve via UnixSocketPair",
-                try fa.print("  State    running:{} · theme:{s} · view:{s} · perm:{s}", .{
-                    state.is_running,
-                    @tagName(state.panel.currentTheme()),
-                    @tagName(state.view_mode),
-                    state.panel.currentPerm(),
-                }),
-                try fa.print("  Exts     skills:{d} · cmds:{d} · rules:{d}", .{
-                    skill_cnt,
-                    state.custom_commands.items.len,
-                    state.loaded_rules.items.len,
-                }),
-                "  ── Safety & Storage ──",
-                try fa.print("  Policy   permissions={s} · wal.fsync_mode=full_barrier", .{
-                    state.panel.currentPerm(),
-                }),
-                unknown_line,
-                "  ── Renderer ──",
-                try fa.print("  Cache    VisualRowCache hits={d} misses={d} last={d}B", .{
-                    state.row_cache.hits,
-                    state.row_cache.misses,
-                    state.row_cache.last_build_bytes,
-                }),
-                "  TTY      0 probes · DECSCUSR 1 block · OSC 8/22 links active",
-            };
-            const help_lines = [_][]const u8{
-                "  ── Compose ──",
-                "  Enter          Send (queued while a turn is running)",
-                "  Shift+Enter    New line (also Ctrl+J; Alt+Enter when idle)",
-                "  Alt+Enter      While running: send with the other queue mode (steer / follow-up)",
-                "  Ctrl+G         Edit draft in $VISUAL / $EDITOR",
-                "  ↑/↓            Prompt history (on first/last line)",
-                "  Esc            Interrupt running turn (queued follow-ups return to draft)",
-                "  Esc Esc        Clear draft, or open Rewind panel (empty input)",
-                "  Ctrl+C         Clear input → interrupt turn → twice to quit",
-                "  PgUp/PgDn      Scroll transcript (also mouse wheel)",
-                "  ── Keybindings ──",
-                "  Ctrl+P         Toggle Config / Data panel",
-                "  Ctrl+T         Cycle turn fold (auto / all / off)",
-                "  Shift+Tab      Cycle permissions (ask / auto / full-access)",
-                "  Alt+E          Cycle reasoning effort",
-                "  Ctrl+Q         Focus running message queue",
-                "  Ctrl+O         Expand / collapse latest Activity group",
-                "  Alt+↑/↓        Focus blocks (Enter/Space fold · Esc exit)",
-                "  Click ▸/▾      Expand or collapse Activity / Thinking / Tool",
-                "  ── Approval ──",
-                "  y a n d        Allow once / always / deny / deny with note",
-                "  t              Toggle unified / split diff preview",
-                "  f              Fullscreen preview (↑↓ PgUp/PgDn scroll, Esc/f back)",
-                "  Click >        Fold or unfold a turn block",
-                "  Ctrl+Click     Open URL or workspace file / directory",
-                "  ── Slash Commands & CLI ──",
-                "  /provider      Switch active LLM provider (`zbit provider ...`)",
-                "  /model         Switch/refresh bound models (`zbit model use <p>/<m>`)",
-                "  /thinking      Set reasoning effort level",
-                "  /permissions   Set ask / auto / full-access",
-                "  /resume        Resume a saved workspace session",
-                "  /rewind        Rewind conversation & files [turn] [--files]",
-                "  /jobs /status  Inspect background jobs or runtime status",
-                "  CLI            `zbit run|provider|model|session|config|doctor|rpc|update`",
-            };
-            const ro_lines: []const []const u8 = switch (state.panel.tab) {
-                .context => &ctx_lines,
-                .status => try chrome.withPlan(fa, state, &status_lines),
-                .help => &help_lines,
-                .config, .jobs => &.{},
-            };
-            state.panel.readonly_vp.total_items = ro_lines.len;
-            state.panel.readonly_vp.ensureVisible(rows);
-            var r: usize = 0;
-            while (r < rows and state.panel.readonly_vp.scroll_offset + r < ro_lines.len) : (r += 1) {
-                const raw_line = ro_lines[state.panel.readonly_vp.scroll_offset + r];
-                const is_hdr = std.mem.indexOf(u8, raw_line, "──") != null;
-                const line = try truncateUtf8ToWidth(fa, raw_line, pw);
-                _ = panel_win.printSegment(.{
-                    .text = line,
-                    .style = if (is_hdr)
-                        .{ .fg = tokens.fg_primary, .bg = tokens.bg_surface, .bold = true }
-                    else
-                        tokens.barStyle(),
-                }, .{ .row_offset = body_top + @as(u16, @intCast(r)) });
-            }
+                try renderCtrlPConfigTab(fa, panel_win, state, tokens, body_top, rows, pw);
+            },
+            .jobs => try renderCtrlPJobsTab(fa, panel_win, state, tokens, body_top, rows, pw),
+            .context => try renderCtrlPContextTab(fa, panel_win, state, tokens, body_top, rows, pw),
+            .status => try renderCtrlPStatusTab(fa, panel_win, state, tokens, body_top, rows, pw),
+            .help => try renderCtrlPHelpTab(fa, panel_win, state, tokens, body_top, rows, pw),
         }
 
-        // Unified bottom status slot: left = tab-specific action/status, right = fixed-position navigation hints
+        // Unified bottom status slot: left = tab-specific action/status, right = fixed-position keycap hints
         const slot_row: u16 = @intCast(panel_win.height -| 1);
-        // Footer hint degrades with width but always keeps room for the tab-specific status message.
+        const slot_bg = if (tokens.mode == .no_color) tokens.bg_card else tokens.bg_card_header;
+        const slot_win = panel_win.child(.{ .x_off = 0, .y_off = slot_row, .width = panel_win.width, .height = 1 });
+        slot_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = .{ .fg = tokens.fg_muted, .bg = slot_bg } });
         const slot_msg_w: usize = @min(utf8DisplayWidth(state.panel.statusSlot()), 14);
         const nav_variants = [_][]const u8{ "Tab/1-5 switch · Esc close", "Tab · Esc close", "Esc close", "Esc" };
         var fixed_nav_hint: []const u8 = nav_variants[nav_variants.len - 1];
@@ -1302,25 +1054,22 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
         if (nav_col > 3) {
             const left_budget: usize = nav_col - 3;
             const slot_txt = try truncateUtf8ToWidth(fa, state.panel.statusSlot(), left_budget);
-            _ = panel_win.printSegment(.{
+            _ = slot_win.printSegment(.{
                 .text = slot_txt,
-                .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_surface },
-            }, .{ .row_offset = slot_row, .col_offset = 1 });
+                .style = .{ .fg = tokens.fg_secondary, .bg = slot_bg },
+            }, .{ .row_offset = 0, .col_offset = 1 });
         }
         if (pw > nav_w + 1) {
-            _ = panel_win.printSegment(.{
-                .text = fixed_nav_hint,
-                .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_surface },
-            }, .{ .row_offset = slot_row, .col_offset = nav_col });
+            renderKeycapHintLine(slot_win, 0, nav_col, @intCast(pw), fixed_nav_hint, tokens, slot_bg);
         }
     }
 
     // 7. Bottom-docked interactive panels (Question, Approval/Escalation, Rewind — covering composer cleanly like Ctrl+P)
     if (win.height >= Layout.panel_min_screen_height) {
-        if (state.pending_question) |pq| {
-            try renderQuestionPanel(fa, win, tokens, &pq, margin_x, comp_w, composer_chrome_from_bottom);
-        } else if (state.pending_approval) |ap| {
-            try renderApprovalPanel(fa, win, tokens, &ap, &state.approval_preview, margin_x, comp_w, composer_chrome_from_bottom);
+        if (state.pending_question) |*pq| {
+            try renderQuestionPanel(fa, win, tokens, pq, margin_x, comp_w, composer_chrome_from_bottom);
+        } else if (state.pending_approval) |*ap| {
+            try renderApprovalPanel(fa, win, tokens, ap, &state.approval_preview, margin_x, comp_w, composer_chrome_from_bottom);
         } else if (state.rewind_panel_open) {
             try renderRewindPanel(fa, win, tokens, state, margin_x, comp_w, composer_chrome_from_bottom);
         }
@@ -1465,7 +1214,7 @@ pub fn renderPopupCounterBadge(
     const col: u16 = @intCast(@as(usize, margin_x) + @as(usize, comp_w) - 1 - bw);
     _ = win.printSegment(.{
         .text = badge,
-        .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_surface },
+        .style = if (tokens.mode == .no_color) .{ .bold = true } else .{ .fg = tokens.accent_alt, .bg = tokens.bg_card, .bold = true },
     }, .{ .row_offset = @intCast(pop_y), .col_offset = col });
 }
 
@@ -1522,14 +1271,15 @@ pub fn renderApprovalPanel(
     const ph: u16 = @intCast(@min(desired_h, avail_h));
     const py: i17 = @intCast(win.height - composer_chrome_from_bottom - ph);
     const border_fg = if (ap.is_escalation) tokens.err else tokens.warn;
+    const hdr_bg = if (tokens.mode == .no_color) tokens.bg_card else tokens.bg_card_header;
     const mwin = win.child(.{
         .x_off = @intCast(margin_x),
         .y_off = py,
         .width = comp_w,
         .height = ph,
-        .border = .{ .where = .all, .style = .{ .fg = border_fg, .bg = tokens.bg_surface } },
+        .border = .{ .where = .all, .style = .{ .fg = border_fg, .bg = tokens.bg_card }, .glyphs = .single_rounded },
     });
-    mwin.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.barStyle() });
+    mwin.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.cardStyle() });
     const inner_w: usize = @max(@as(usize, 12), @as(usize, mwin.width));
     const body_limit: u16 = mwin.height -| 2;
 
@@ -1542,49 +1292,49 @@ pub fn renderApprovalPanel(
         " ⚠ Escalation Required"
     else
         " ? Approval Required";
-    _ = mwin.printSegment(.{
+    const hdr_win = mwin.child(.{ .x_off = 0, .y_off = 0, .width = mwin.width, .height = 1 });
+    hdr_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = .{ .fg = border_fg, .bg = hdr_bg } });
+    _ = hdr_win.printSegment(.{
         .text = try truncateUtf8ToWidth(fa, title, inner_w),
-        .style = .{ .fg = border_fg, .bg = tokens.bg_surface, .bold = true },
+        .style = .{ .fg = border_fg, .bg = hdr_bg, .bold = true },
     }, .{ .row_offset = 0 });
 
     if (mwin.height >= 4) {
-        try renderHairlineDivider(fa, mwin, 1, tokens.border, tokens.bg_surface);
-        try renderHairlineDivider(fa, mwin, @intCast(mwin.height - 2), tokens.border, tokens.bg_surface);
+        try renderHairlineDivider(fa, mwin, 1, tokens.border, tokens.bg_card);
+        try renderHairlineDivider(fa, mwin, @intCast(mwin.height - 2), tokens.border, tokens.bg_card);
     }
 
     var cur_row: u16 = 2;
     if (cur_row < body_limit) {
-        const tool_line = try fa.print("  Tool:   {s}", .{ap.toolName()});
-        _ = mwin.printSegment(.{
-            .text = try truncateUtf8ToWidth(fa, tool_line, inner_w),
-            .style = .{ .fg = tokens.fg_primary, .bg = tokens.bg_surface, .bold = true },
-        }, .{ .row_offset = cur_row });
+        const lbl_st: vaxis.Style = if (tokens.mode == .no_color) tokens.cardStyle() else .{ .fg = tokens.fg_muted, .bg = tokens.bg_card };
+        const val_st: vaxis.Style = if (tokens.mode == .no_color) .{ .bold = true } else .{ .fg = tokens.accent_alt, .bg = tokens.bg_card, .bold = true };
+        var col: u16 = 0;
+        printSegAdv(mwin, "  Tool:   ", lbl_st, cur_row, &col, @intCast(inner_w));
+        printSegAdv(mwin, try truncateUtf8ToWidth(fa, ap.toolName(), inner_w -| col), val_st, cur_row, &col, @intCast(inner_w));
         cur_row += 1;
     }
     if (ap.argsSummary().len > 0 and cur_row < body_limit) {
-        const arg_line = try fa.print("  Target: {s}", .{ap.argsSummary()});
-        _ = mwin.printSegment(.{
-            .text = try truncateUtf8ToWidth(fa, arg_line, inner_w),
-            .style = tokens.barStyle(),
-        }, .{ .row_offset = cur_row });
+        const lbl_st: vaxis.Style = if (tokens.mode == .no_color) tokens.cardStyle() else .{ .fg = tokens.fg_muted, .bg = tokens.bg_card };
+        var col: u16 = 0;
+        printSegAdv(mwin, "  Target: ", lbl_st, cur_row, &col, @intCast(inner_w));
+        printSegAdv(mwin, try truncateUtf8ToWidth(fa, ap.argsSummary(), inner_w -| col), tokens.cardStyle(), cur_row, &col, @intCast(inner_w));
         cur_row += 1;
     }
     if (ap.reasonSlice().len > 0 and cur_row < body_limit) {
-        const reason_line = try fa.print("  Reason: {s}", .{ap.reasonSlice()});
-        _ = mwin.printSegment(.{
-            .text = try truncateUtf8ToWidth(fa, reason_line, inner_w),
-            .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_surface, .italic = true },
-        }, .{ .row_offset = cur_row });
+        const lbl_st: vaxis.Style = if (tokens.mode == .no_color) tokens.cardStyle() else .{ .fg = tokens.fg_muted, .bg = tokens.bg_card };
+        const reason_st: vaxis.Style = .{ .fg = tokens.fg_secondary, .bg = tokens.bg_card, .italic = true };
+        var col: u16 = 0;
+        printSegAdv(mwin, "  Reason: ", lbl_st, cur_row, &col, @intCast(inner_w));
+        printSegAdv(mwin, try truncateUtf8ToWidth(fa, ap.reasonSlice(), inner_w -| col), reason_st, cur_row, &col, @intCast(inner_w));
         cur_row += 1;
     }
 
     if (block) |b| {
         if (cur_row + 1 < body_limit) cur_row += 1;
         const pw = mwin.child(.{ .x_off = 1, .y_off = @intCast(cur_row), .width = mwin.width -| 2, .height = @intCast(1 + b.rows) });
-        _ = pw.printSegment(.{
-            .text = try truncateUtf8ToWidth(fa, b.header, pw.width),
-            .style = .{ .fg = tokens.accent, .bg = tokens.bg_surface, .bold = true },
-        }, .{});
+        const pvw_hdr = pw.child(.{ .x_off = 0, .y_off = 0, .width = pw.width, .height = 1 });
+        pvw_hdr.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = .{ .fg = tokens.fg_primary, .bg = hdr_bg } });
+        try renderApprovalPreviewHeader(fa, pvw_hdr, tokens, b, hdr_bg);
         drawApprovalPreviewBody(pw.child(.{ .y_off = 1 }), tokens, b, 0);
         cur_row += @intCast(1 + b.rows);
     }
@@ -1615,21 +1365,38 @@ pub fn renderApprovalPanel(
     for (actions, 0..) |act_lbl, idx| {
         if (cur_row >= body_limit) break;
         const is_sel = (idx == ap.selected_opt);
-        const line = try truncateUtf8ToWidth(fa, try fa.print(" {s} {s}", .{ if (is_sel) "▸" else " ", act_lbl }), inner_w);
+        const row_bg = if (is_sel) tokens.selection_bg else tokens.bg_card;
         const st: vaxis.Style = if (is_sel)
-            (if (tokens.mode == .no_color) .{ .reverse = true, .bold = true } else .{ .fg = tokens.fg_primary, .bg = tokens.selection_bg, .bold = true })
+            (if (tokens.mode == .no_color) .{ .reverse = true, .bold = true } else .{ .fg = tokens.fg_primary, .bg = row_bg, .bold = true })
         else
-            tokens.barStyle();
+            tokens.cardStyle();
         const rwin = mwin.child(.{ .x_off = 0, .y_off = @intCast(cur_row), .width = mwin.width, .height = 1 });
         rwin.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = st });
-        _ = rwin.printSegment(.{ .text = line, .style = st }, .{});
+        var col: u16 = 0;
+        const max_c: u16 = @intCast(inner_w);
+        const ptr_st: vaxis.Style = if (tokens.mode == .no_color) st else .{ .fg = if (is_sel) tokens.accent else tokens.fg_muted, .bg = row_bg, .bold = is_sel };
+        printSegAdv(rwin, if (is_sel) " ▸ " else "   ", ptr_st, 0, &col, max_c);
+        if (act_lbl.len >= 3 and act_lbl[0] == '[' and act_lbl[2] == ']') {
+            const key_fg: vaxis.Color = switch (act_lbl[1]) {
+                'y' => tokens.ok,
+                'a' => tokens.accent_alt,
+                'n' => tokens.err,
+                'd' => tokens.warn,
+                else => tokens.accent,
+            };
+            const key_st: vaxis.Style = if (tokens.mode == .no_color) st else .{ .fg = key_fg, .bg = row_bg, .bold = true };
+            printSegAdv(rwin, act_lbl[0..3], key_st, 0, &col, max_c);
+            printSegAdv(rwin, try truncateUtf8ToWidth(fa, act_lbl[3..], max_c -| col), st, 0, &col, max_c);
+        } else {
+            printSegAdv(rwin, try truncateUtf8ToWidth(fa, act_lbl, max_c -| col), st, 0, &col, max_c);
+        }
         cur_row += 1;
     }
     if (ap.deny_note_active and cur_row < body_limit) {
         const nline = try fa.print("  Note: [{s}|]", .{ap.denyNote()});
         _ = mwin.printSegment(.{
             .text = try truncateUtf8ToWidth(fa, nline, inner_w),
-            .style = .{ .fg = tokens.fg_primary, .bg = tokens.bg_card, .bold = true },
+            .style = .{ .fg = tokens.fg_primary, .bg = hdr_bg, .bold = true },
         }, .{ .row_offset = cur_row });
     }
 
@@ -1646,20 +1413,68 @@ pub fn renderApprovalPanel(
             try fa.print("t split · f full · {s}", .{hint})
         else
             hint;
-        _ = mwin.printSegment(.{
-            .text = try truncateUtf8ToWidth(fa, hint_full, @max(@as(usize, 4), inner_w -| 2)),
-            .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_surface },
-        }, .{ .row_offset = @intCast(mwin.height - 1), .col_offset = 1 });
+        const foot_win = mwin.child(.{ .x_off = 0, .y_off = @intCast(mwin.height - 1), .width = mwin.width, .height = 1 });
+        foot_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = .{ .fg = tokens.fg_muted, .bg = hdr_bg } });
+        const hint_shown = try truncateUtf8ToWidth(fa, hint_full, @max(@as(usize, 4), inner_w -| 2));
+        renderKeycapHintLine(foot_win, 0, 1, @intCast(inner_w -| 1), hint_shown, tokens, hdr_bg);
     }
 }
 
 /// Layout of an approval preview (diff or command) at a fixed width. All memory is frame-arena owned.
 const ApprovalPreviewBlock = struct {
     header: []const u8,
+    is_diff: bool = false,
+    path: []const u8 = "",
+    added: usize = 0,
+    removed: usize = 0,
+    new_file: bool = false,
+    split: bool = false,
     body: union(enum) { diff: diff_mod.Layout, cmd: []const []const u8 },
     /// Body rows (header excluded).
     rows: usize,
 };
+
+fn renderApprovalPreviewHeader(
+    fa: std.mem.Allocator,
+    hdr_win: vaxis.Window,
+    tokens: ThemeTokens,
+    b: ApprovalPreviewBlock,
+    bg: vaxis.Color,
+) !void {
+    const w: u16 = hdr_win.width;
+    if (!b.is_diff) {
+        const txt = try truncateUtf8ToWidth(fa, b.header, w);
+        _ = hdr_win.printSegment(.{
+            .text = txt,
+            .style = if (tokens.mode == .no_color) .{ .bold = true } else .{ .fg = tokens.accent_alt, .bg = bg, .bold = true },
+        }, .{});
+        return;
+    }
+    var col: u16 = 0;
+    const base_st: vaxis.Style = if (tokens.mode == .no_color) .{ .bold = true } else .{ .fg = tokens.accent, .bg = bg, .bold = true };
+    const path_txt = try fa.print("± {s}  ", .{if (b.path.len > 0) b.path else "(file)"});
+    const add_txt = try fa.print("+{d} ", .{b.added});
+    const rem_txt = try fa.print("−{d}", .{b.removed});
+    const mode_hint = if (b.split) "[t] split " else "[t] unified ";
+    const reserve = utf8DisplayWidth(add_txt) + utf8DisplayWidth(rem_txt) + (if (b.new_file) @as(usize, 12) else 0) + 2;
+    printSegAdv(hdr_win, try truncateUtf8ToWidth(fa, path_txt, w -| @as(u16, @intCast(@min(w, reserve)))), base_st, 0, &col, w);
+    const ok_st: vaxis.Style = if (tokens.mode == .no_color) .{ .bold = true } else .{ .fg = tokens.ok, .bg = bg, .bold = true };
+    const err_st: vaxis.Style = if (tokens.mode == .no_color) .{ .bold = true } else .{ .fg = tokens.err, .bg = bg, .bold = true };
+    printSegAdv(hdr_win, add_txt, ok_st, 0, &col, w);
+    printSegAdv(hdr_win, rem_txt, err_st, 0, &col, w);
+    if (b.new_file) {
+        const nf_st: vaxis.Style = if (tokens.mode == .no_color) .{} else .{ .fg = tokens.accent_alt, .bg = bg };
+        printSegAdv(hdr_win, "  (new file)", nf_st, 0, &col, w);
+    }
+    const hint_w = utf8DisplayWidth(mode_hint);
+    if (w > col + hint_w + 2) {
+        const hcol: u16 = @intCast(w - hint_w);
+        _ = hdr_win.printSegment(.{
+            .text = mode_hint,
+            .style = if (tokens.mode == .no_color) .{ .dim = true } else .{ .fg = tokens.fg_muted, .bg = bg },
+        }, .{ .col_offset = hcol });
+    }
+}
 
 /// `max_rows` caps body rows (0 = unlimited); capped bodies end with `… N more lines`.
 fn buildApprovalPreviewBlock(
@@ -1681,7 +1496,17 @@ fn buildApprovalPreviewBlock(
                 d.removed,
                 if (d.new_file) "  (new file)" else "",
             });
-            return .{ .header = header, .body = .{ .diff = lay }, .rows = lay.rows.len };
+            return .{
+                .header = header,
+                .is_diff = true,
+                .path = d.path,
+                .added = d.added,
+                .removed = d.removed,
+                .new_file = d.new_file,
+                .split = split,
+                .body = .{ .diff = lay },
+                .rows = lay.rows.len,
+            };
         },
         .command => |text| {
             var lines: std.ArrayList([]const u8) = .empty;
@@ -1740,14 +1565,15 @@ fn renderApprovalFullscreen(
     const h: u16 = win.height -| (Layout.top_bar_rows + 1); // keep the status bar row visible
     if (h < 6) return;
     const border_fg = if (ap.is_escalation) tokens.err else tokens.warn;
+    const hdr_bg = if (tokens.mode == .no_color) tokens.bg_card else tokens.bg_card_header;
     const mwin = win.child(.{
         .x_off = @intCast(margin_x),
         .y_off = @intCast(Layout.top_bar_rows),
         .width = comp_w,
         .height = h,
-        .border = .{ .where = .all, .style = .{ .fg = border_fg, .bg = tokens.bg_surface } },
+        .border = .{ .where = .all, .style = .{ .fg = border_fg, .bg = tokens.bg_card }, .glyphs = .single_rounded },
     });
-    mwin.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.barStyle() });
+    mwin.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.cardStyle() });
     const inner_w: usize = mwin.width;
     const b = try buildApprovalPreviewBlock(fa, pvw, pv_state.split_toggled, inner_w -| 2, 0);
     const body_h: usize = @as(usize, mwin.height) -| 2;
@@ -1760,16 +1586,18 @@ fn renderApprovalFullscreen(
         @min(pv_state.scroll + body_h, b.rows),
         b.rows,
     });
-    _ = mwin.printSegment(.{
+    const hdr_win = mwin.child(.{ .x_off = 0, .y_off = 0, .width = mwin.width, .height = 1 });
+    hdr_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = .{ .fg = border_fg, .bg = hdr_bg } });
+    _ = hdr_win.printSegment(.{
         .text = try truncateUtf8ToWidth(fa, title, inner_w),
-        .style = .{ .fg = border_fg, .bg = tokens.bg_surface, .bold = true },
+        .style = .{ .fg = border_fg, .bg = hdr_bg, .bold = true },
     }, .{});
     const body = mwin.child(.{ .x_off = 1, .y_off = 1, .width = mwin.width -| 2, .height = @intCast(body_h) });
     drawApprovalPreviewBody(body, tokens, b, pv_state.scroll);
-    _ = mwin.printSegment(.{
-        .text = try truncateUtf8ToWidth(fa, "↑/↓/PgUp/PgDn scroll · t split · f/Esc back · y allow · n deny", @max(@as(usize, 4), inner_w -| 2)),
-        .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_surface },
-    }, .{ .row_offset = @intCast(mwin.height - 1), .col_offset = 1 });
+    const foot_win = mwin.child(.{ .x_off = 0, .y_off = @intCast(mwin.height - 1), .width = mwin.width, .height = 1 });
+    foot_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = .{ .fg = tokens.fg_muted, .bg = hdr_bg } });
+    const hint_shown = try truncateUtf8ToWidth(fa, "↑/↓/PgUp/PgDn scroll · t split · f/Esc back · y allow · n deny", @max(@as(usize, 4), inner_w -| 2));
+    renderKeycapHintLine(foot_win, 0, 1, @intCast(inner_w -| 1), hint_shown, tokens, hdr_bg);
 }
 
 pub fn renderQuestionPanel(
@@ -1788,25 +1616,28 @@ pub fn renderQuestionPanel(
     const desired_h: usize = 2 + 2 + q_lines.len + 1 + pq.options.items.len + 1 + 2;
     const ph: u16 = @intCast(@min(desired_h, avail_h));
     const py: i17 = @intCast(win.height - composer_chrome_from_bottom - ph);
+    const hdr_bg = if (tokens.mode == .no_color) tokens.bg_card else tokens.bg_card_header;
     const mwin = win.child(.{
         .x_off = @intCast(margin_x),
         .y_off = py,
         .width = comp_w,
         .height = ph,
-        .border = .{ .where = .all, .style = .{ .fg = tokens.border, .bg = tokens.bg_surface } },
+        .border = .{ .where = .all, .style = .{ .fg = tokens.accent_alt, .bg = tokens.bg_card }, .glyphs = .single_rounded },
     });
-    mwin.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.barStyle() });
+    mwin.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.cardStyle() });
     const row_w: usize = @max(@as(usize, 12), @as(usize, mwin.width));
     const body_limit: u16 = mwin.height -| 2;
 
-    _ = mwin.printSegment(.{
+    const hdr_win = mwin.child(.{ .x_off = 0, .y_off = 0, .width = mwin.width, .height = 1 });
+    hdr_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = .{ .fg = tokens.accent_alt, .bg = hdr_bg } });
+    _ = hdr_win.printSegment(.{
         .text = if (pq.multi_select) " ? Question (multi-select)" else " ? Question",
-        .style = .{ .fg = tokens.accent, .bg = tokens.bg_surface, .bold = true },
+        .style = .{ .fg = tokens.accent_alt, .bg = hdr_bg, .bold = true },
     }, .{ .row_offset = 0 });
 
     if (mwin.height >= 4) {
-        try renderHairlineDivider(fa, mwin, 1, tokens.border, tokens.bg_surface);
-        try renderHairlineDivider(fa, mwin, @intCast(mwin.height - 2), tokens.border, tokens.bg_surface);
+        try renderHairlineDivider(fa, mwin, 1, tokens.border, tokens.bg_card);
+        try renderHairlineDivider(fa, mwin, @intCast(mwin.height - 2), tokens.border, tokens.bg_card);
     }
 
     var cur_row: u16 = 2;
@@ -1815,7 +1646,7 @@ pub fn renderQuestionPanel(
         const ql_txt = try truncateUtf8ToWidth(fa, try fa.print("  {s}", .{ql}), row_w);
         _ = mwin.printSegment(.{
             .text = ql_txt,
-            .style = .{ .fg = tokens.fg_primary, .bg = tokens.bg_surface, .bold = true },
+            .style = .{ .fg = tokens.fg_primary, .bg = tokens.bg_card, .bold = true },
         }, .{ .row_offset = cur_row });
         cur_row += 1;
     }
@@ -1832,14 +1663,21 @@ pub fn renderQuestionPanel(
             (if (is_checked) "[x]" else "[ ]")
         else
             (if (is_checked) "(●)" else "(○)");
-        const row_s = try truncateUtf8ToWidth(fa, try fa.print(" {s} {s} {s}", .{ if (is_sel) "▸" else " ", glyph, opt }), row_w);
+        const row_bg = if (is_sel) tokens.selection_bg else tokens.bg_card;
         const qst: vaxis.Style = if (is_sel)
-            (if (tokens.mode == .no_color) .{ .reverse = true, .bold = true } else .{ .fg = tokens.fg_primary, .bg = tokens.selection_bg, .bold = true })
+            (if (tokens.mode == .no_color) .{ .reverse = true, .bold = true } else .{ .fg = tokens.fg_primary, .bg = row_bg, .bold = true })
         else
-            tokens.barStyle();
+            tokens.cardStyle();
         const rwin = mwin.child(.{ .x_off = 0, .y_off = @intCast(cur_row), .width = mwin.width, .height = 1 });
         rwin.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = qst });
-        _ = rwin.printSegment(.{ .text = row_s, .style = qst }, .{});
+        var col: u16 = 0;
+        const max_c: u16 = @intCast(row_w);
+        const ptr_st: vaxis.Style = if (tokens.mode == .no_color) qst else .{ .fg = if (is_sel) tokens.accent else tokens.fg_muted, .bg = row_bg, .bold = is_sel };
+        const glyph_st: vaxis.Style = if (tokens.mode == .no_color) qst else .{ .fg = if (is_checked) tokens.accent_alt else tokens.fg_muted, .bg = row_bg, .bold = is_checked };
+        printSegAdv(rwin, if (is_sel) " ▸ " else "   ", ptr_st, 0, &col, max_c);
+        printSegAdv(rwin, glyph, glyph_st, 0, &col, max_c);
+        printSegAdv(rwin, " ", qst, 0, &col, max_c);
+        printSegAdv(rwin, try truncateUtf8ToWidth(fa, opt, max_c -| col), qst, 0, &col, max_c);
         cur_row += 1;
     }
 
@@ -1850,11 +1688,11 @@ pub fn renderQuestionPanel(
         else
             try fa.print(" {s} Other... (custom answer)", .{if (is_other_sel) "▸" else " "});
         const ost: vaxis.Style = if (pq.other_active)
-            .{ .fg = tokens.fg_primary, .bg = tokens.bg_card, .bold = true }
+            .{ .fg = tokens.accent_alt, .bg = hdr_bg, .bold = true }
         else if (is_other_sel)
             (if (tokens.mode == .no_color) .{ .reverse = true, .bold = true } else .{ .fg = tokens.fg_primary, .bg = tokens.selection_bg, .bold = true })
         else
-            tokens.barStyle();
+            tokens.cardStyle();
         const owin = mwin.child(.{ .x_off = 0, .y_off = @intCast(cur_row), .width = mwin.width, .height = 1 });
         owin.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = ost });
         _ = owin.printSegment(.{
@@ -1870,10 +1708,10 @@ pub fn renderQuestionPanel(
             "↑/↓ select · Space toggle · Enter submit · Esc cancel"
         else
             "↑/↓ select · Enter confirm · Esc cancel";
-        _ = mwin.printSegment(.{
-            .text = try truncateUtf8ToWidth(fa, hint, @max(@as(usize, 4), row_w -| 2)),
-            .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_surface },
-        }, .{ .row_offset = @intCast(mwin.height - 1), .col_offset = 1 });
+        const foot_win = mwin.child(.{ .x_off = 0, .y_off = @intCast(mwin.height - 1), .width = mwin.width, .height = 1 });
+        foot_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = .{ .fg = tokens.fg_muted, .bg = hdr_bg } });
+        const hint_shown = try truncateUtf8ToWidth(fa, hint, @max(@as(usize, 4), row_w -| 2));
+        renderKeycapHintLine(foot_win, 0, 1, @intCast(row_w -| 1), hint_shown, tokens, hdr_bg);
     }
 }
 
@@ -1918,45 +1756,49 @@ pub fn renderRewindPanel(
     const ph: u16 = @intCast(@min(desired_h, avail_h));
     const py: i17 = @intCast(win.height - composer_chrome_from_bottom - ph);
 
+    const border_fg = if (state.rewind_step == .confirm_clear_all) tokens.warn else tokens.accent;
+    const hdr_bg = if (tokens.mode == .no_color) tokens.bg_card else tokens.bg_card_header;
     const mwin = win.child(.{
         .x_off = @intCast(margin_x),
         .y_off = py,
         .width = comp_w,
         .height = ph,
-        .border = .{ .where = .all, .style = .{ .fg = tokens.border, .bg = tokens.bg_surface } },
+        .border = .{ .where = .all, .style = .{ .fg = border_fg, .bg = tokens.bg_card }, .glyphs = .single_rounded },
     });
-    mwin.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.barStyle() });
+    mwin.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.cardStyle() });
     const inner_w: usize = @max(@as(usize, 12), @as(usize, mwin.width));
     const body_top: u16 = if (mwin.height >= 4) 2 else 1;
     const body_limit: u16 = mwin.height -| 2;
 
+    const hdr_win = mwin.child(.{ .x_off = 0, .y_off = 0, .width = mwin.width, .height = 1 });
+    hdr_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = .{ .fg = border_fg, .bg = hdr_bg } });
     if (state.rewind_step == .pick_turn) {
-        _ = mwin.printSegment(.{
+        _ = hdr_win.printSegment(.{
             .text = try truncateUtf8ToWidth(fa, " ↺ Rewind", inner_w),
-            .style = .{ .fg = tokens.accent, .bg = tokens.bg_surface, .bold = true },
+            .style = .{ .fg = tokens.accent, .bg = hdr_bg, .bold = true },
         }, .{ .row_offset = 0 });
         if (state.rewind_turns.items.len > 0) {
             try renderPopupCounterBadge(fa, win, margin_x, comp_w, py, state.rewind_vp.selected, state.rewind_turns.items.len, tokens);
         }
     } else if (state.rewind_step == .confirm_clear_all) {
-        _ = mwin.printSegment(.{
+        _ = hdr_win.printSegment(.{
             .text = try truncateUtf8ToWidth(fa, " ↺ Rewind · Clear all turns", inner_w),
-            .style = .{ .fg = tokens.warn, .bg = tokens.bg_surface, .bold = true },
+            .style = .{ .fg = tokens.warn, .bg = hdr_bg, .bold = true },
         }, .{ .row_offset = 0 });
     } else {
         const hdr_txt: []const u8 = if (state.rewind_turns.items.len > 0) blk: {
             const sel = @min(state.rewind_vp.selected, state.rewind_turns.items.len - 1);
             break :blk try fa.print(" ↺ Rewind · Turn {d}", .{state.rewind_turns.items[sel].turn_idx});
         } else " ↺ Rewind";
-        _ = mwin.printSegment(.{
+        _ = hdr_win.printSegment(.{
             .text = try truncateUtf8ToWidth(fa, hdr_txt, inner_w),
-            .style = .{ .fg = tokens.accent, .bg = tokens.bg_surface, .bold = true },
+            .style = .{ .fg = tokens.accent, .bg = hdr_bg, .bold = true },
         }, .{ .row_offset = 0 });
     }
 
     if (mwin.height >= 4) {
-        try renderHairlineDivider(fa, mwin, 1, tokens.border, tokens.bg_surface);
-        try renderHairlineDivider(fa, mwin, @intCast(mwin.height - 2), tokens.border, tokens.bg_surface);
+        try renderHairlineDivider(fa, mwin, 1, tokens.border, tokens.bg_card);
+        try renderHairlineDivider(fa, mwin, @intCast(mwin.height - 2), tokens.border, tokens.bg_card);
     }
 
     var max_active_turn: u32 = 0;
@@ -1977,7 +1819,7 @@ pub fn renderRewindPanel(
                 "  No turn checkpoints available";
             _ = mwin.printSegment(.{
                 .text = try truncateUtf8ToWidth(fa, empty_msg, inner_w),
-                .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_surface },
+                .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_card },
             }, .{ .row_offset = body_top });
         } else {
             state.rewind_vp.total_items = state.rewind_turns.items.len;
@@ -1987,10 +1829,11 @@ pub fn renderRewindPanel(
                 const idx = state.rewind_vp.scroll_offset + r;
                 const t = state.rewind_turns.items[idx];
                 const is_sel = (idx == state.rewind_vp.selected);
+                const row_bg = if (is_sel) tokens.selection_bg else tokens.bg_card;
                 const row_st: vaxis.Style = if (is_sel)
-                    (if (tokens.mode == .no_color) .{ .reverse = true, .bold = true } else .{ .fg = tokens.fg_primary, .bg = tokens.selection_bg, .bold = true })
+                    (if (tokens.mode == .no_color) .{ .reverse = true, .bold = true } else .{ .fg = tokens.fg_primary, .bg = row_bg, .bold = true })
                 else
-                    tokens.barStyle();
+                    tokens.cardStyle();
                 const draw_y: u16 = body_top + @as(u16, @intCast(r));
                 const rwin = mwin.child(.{ .x_off = 0, .y_off = @intCast(draw_y), .width = mwin.width, .height = 1 });
                 rwin.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = row_st });
@@ -2034,10 +1877,11 @@ pub fn renderRewindPanel(
                     if (inner_w > reserve_r + 1) {
                         const badge_col: u16 = @intCast(inner_w - reserve_r);
                         const badge_fg = if (t.kind == .restore_branch) tokens.ok else tokens.warn;
+                        const badge_bg = if (is_sel) row_bg else if (t.kind == .restore_branch) tokens.bg_ok_soft else tokens.bg_warn_soft;
                         const badge_st: vaxis.Style = if (tokens.mode == .no_color)
                             row_st
                         else
-                            .{ .fg = badge_fg, .bg = row_st.bg, .bold = is_sel };
+                            .{ .fg = badge_fg, .bg = badge_bg, .bold = true };
                         _ = rwin.printSegment(.{ .text = badge, .style = badge_st }, .{ .col_offset = badge_col });
                     }
                 } else {
@@ -2051,13 +1895,13 @@ pub fn renderRewindPanel(
             const msg1 = try fa.print("  Discard all {d} active turn(s) and clear the timeline?", .{active_turn_count});
             _ = mwin.printSegment(.{
                 .text = try truncateUtf8ToWidth(fa, msg1, inner_w),
-                .style = .{ .fg = tokens.warn, .bg = tokens.bg_surface, .bold = true },
+                .style = .{ .fg = tokens.warn, .bg = tokens.bg_card, .bold = true },
             }, .{ .row_offset = body_top });
         }
         if (body_top + 1 < body_limit) {
             _ = mwin.printSegment(.{
                 .text = try truncateUtf8ToWidth(fa, "  Previous turns stay in WAL and can be restored anytime via /rewind.", inner_w),
-                .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_surface },
+                .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_card },
             }, .{ .row_offset = body_top + 1 });
         }
     } else if (state.rewind_turns.items.len > 0) {
@@ -2074,7 +1918,7 @@ pub fn renderRewindPanel(
                 try fa.print("  Target: Turn {d}", .{target.turn_idx});
             _ = mwin.printSegment(.{
                 .text = try truncateUtf8ToWidth(fa, target_line, inner_w),
-                .style = .{ .fg = tokens.fg_primary, .bg = tokens.bg_surface, .bold = true },
+                .style = .{ .fg = tokens.fg_primary, .bg = tokens.bg_card, .bold = true },
             }, .{ .row_offset = cur_row });
             cur_row += 1;
         }
@@ -2087,14 +1931,20 @@ pub fn renderRewindPanel(
         for (mode_opts, 0..) |lbl, idx| {
             if (cur_row >= body_limit) break;
             const is_sel = (idx == @as(usize, @intFromBool(state.rewind_restore_files)));
+            const row_bg = if (is_sel) tokens.selection_bg else tokens.bg_card;
             const row_st: vaxis.Style = if (is_sel)
-                (if (tokens.mode == .no_color) .{ .reverse = true, .bold = true } else .{ .fg = tokens.fg_primary, .bg = tokens.selection_bg, .bold = true })
+                (if (tokens.mode == .no_color) .{ .reverse = true, .bold = true } else .{ .fg = tokens.fg_primary, .bg = row_bg, .bold = true })
             else
-                tokens.barStyle();
+                tokens.cardStyle();
             const rwin = mwin.child(.{ .x_off = 0, .y_off = @intCast(cur_row), .width = mwin.width, .height = 1 });
             rwin.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = row_st });
-            const row_s = try truncateUtf8ToWidth(fa, try fa.print(" {s} {s}", .{ if (is_sel) "▸" else " ", lbl }), inner_w);
-            _ = rwin.printSegment(.{ .text = row_s, .style = row_st }, .{});
+            var col: u16 = 0;
+            const max_c: u16 = @intCast(inner_w);
+            const ptr_st: vaxis.Style = if (tokens.mode == .no_color) row_st else .{ .fg = if (is_sel) tokens.accent else tokens.fg_muted, .bg = row_bg, .bold = is_sel };
+            printSegAdv(rwin, if (is_sel) " ▸ " else "   ", ptr_st, 0, &col, max_c);
+            const key_st: vaxis.Style = if (tokens.mode == .no_color) row_st else .{ .fg = tokens.accent_alt, .bg = row_bg, .bold = true };
+            printSegAdv(rwin, lbl[0..3], key_st, 0, &col, max_c);
+            printSegAdv(rwin, try truncateUtf8ToWidth(fa, lbl[3..], max_c -| col), row_st, 0, &col, max_c);
             cur_row += 1;
         }
     }
@@ -2105,10 +1955,10 @@ pub fn renderRewindPanel(
             .pick_mode => "↑/↓ toggle · 1/2/Enter confirm · Esc back",
             .confirm_clear_all => "Enter/y confirm clear · Esc/n back",
         };
-        _ = mwin.printSegment(.{
-            .text = try truncateUtf8ToWidth(fa, hint, @max(@as(usize, 4), inner_w -| 2)),
-            .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_surface },
-        }, .{ .row_offset = @intCast(mwin.height - 1), .col_offset = 1 });
+        const foot_win = mwin.child(.{ .x_off = 0, .y_off = @intCast(mwin.height - 1), .width = mwin.width, .height = 1 });
+        foot_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = .{ .fg = tokens.fg_muted, .bg = hdr_bg } });
+        const hint_shown = try truncateUtf8ToWidth(fa, hint, @max(@as(usize, 4), inner_w -| 2));
+        renderKeycapHintLine(foot_win, 0, 1, @intCast(inner_w -| 1), hint_shown, tokens, hdr_bg);
     }
 }
 
@@ -2218,7 +2068,7 @@ pub fn renderWrappedSpansRow(
     }
 }
 
-/// A8: Ctrl+P 配置页内的 model / provider 选择器（Enter 打开，Enter 应用，Esc 取消）。
+/// A8 + Live Theme Preview: Ctrl+P 配置页内的 model / provider / theme 选择器（Enter 打开，Enter 应用，Esc 取消/回退）。
 fn renderConfigPicker(
     fa: std.mem.Allocator,
     panel_win: vaxis.Window,
@@ -2230,32 +2080,749 @@ fn renderConfigPicker(
 ) !void {
     const pk = &state.cfg_picker.?;
     const is_model = pk.field == .model;
-    const total = if (is_model) state.models.items.len else state.providers.items.len;
+    const is_theme = pk.field == .theme;
+    const tf = state.panel.field(.theme);
+    const total: usize = if (is_theme) tf.options.len else if (is_model) state.models.items.len else state.providers.items.len;
     pk.vp.total_items = total;
     const list_rows = if (rows > 1) rows - 1 else 1;
     pk.vp.ensureVisible(list_rows);
-    const title = try truncateUtf8ToWidth(fa, if (is_model) "  Select model — Enter apply · Esc cancel" else "  Select provider — Enter apply · Esc cancel", pw);
+    const hdr_txt = if (is_theme)
+        "  ▎ Select theme — live preview · Enter save · Esc revert"
+    else if (is_model)
+        "  ▎ Select model — Enter apply · Esc cancel"
+    else
+        "  ▎ Select provider — Enter apply · Esc cancel";
     _ = panel_win.printSegment(.{
-        .text = title,
-        .style = .{ .fg = tokens.fg_primary, .bg = tokens.bg_surface, .bold = true },
+        .text = try truncateUtf8ToWidth(fa, hdr_txt, pw),
+        .style = if (tokens.mode == .no_color) .{ .bold = true } else .{ .fg = tokens.accent, .bg = tokens.bg_card, .bold = true },
     }, .{ .row_offset = body_top });
+
+    const active_orig_theme: usize = state.theme_preview_orig_opt orelse tf.selected_opt;
     var r: usize = 0;
     while (r < list_rows and pk.vp.scroll_offset + r < total) : (r += 1) {
         const i = pk.vp.scroll_offset + r;
         const is_sel = i == pk.vp.selected;
-        const label: []const u8 = if (is_model) blk: {
-            const m = state.models.items[i];
-            break :blk if (m.provider_id.len > 0) try fa.print("{s}  ({s})", .{ m.id, m.provider_id }) else m.id;
-        } else state.providers.items[i].id;
-        const cur = if (is_model) i == state.selected_model_idx else i == state.selected_provider_idx;
-        const txt = try truncateUtf8ToWidth(fa, try fa.print(" {s} {s}{s}", .{ if (is_sel) "▸" else " ", label, if (cur) "  ✓ current" else "" }), pw);
+        const row_bg = if (is_sel) tokens.selection_bg else tokens.bg_card;
         const row_st: vaxis.Style = if (is_sel)
-            (if (tokens.mode == .no_color) .{ .reverse = true, .bold = true } else .{ .fg = tokens.fg_primary, .bg = tokens.selection_bg, .bold = true })
+            (if (tokens.mode == .no_color) .{ .reverse = true, .bold = true } else .{ .fg = tokens.fg_primary, .bg = row_bg, .bold = true })
         else
-            tokens.barStyle();
+            tokens.cardStyle();
         const draw_y: u16 = body_top + 1 + @as(u16, @intCast(r));
         const row_w = panel_win.child(.{ .x_off = 0, .y_off = @intCast(draw_y), .width = panel_win.width, .height = 1 });
         row_w.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = row_st });
-        _ = row_w.printSegment(.{ .text = txt, .style = row_st }, .{});
+
+        var col: u16 = 0;
+        const max_c: u16 = @intCast(pw);
+        const ptr_st: vaxis.Style = if (tokens.mode == .no_color) row_st else .{ .fg = if (is_sel) tokens.accent else tokens.fg_muted, .bg = row_bg, .bold = is_sel };
+        printSegAdv(row_w, if (is_sel) " ▸ " else "   ", ptr_st, 0, &col, max_c);
+
+        if (is_theme) {
+            const name = tf.options[i];
+            if (tokens.mode != .no_color) {
+                if (ThemeMode.fromStr(name)) |tm| {
+                    const sw = if (tm == .system) theme.systemTokens(state.chrome.system_light, state.chrome.system_bg) else themeTokens(tm);
+                    printSegAdv(row_w, "■", .{ .fg = sw.accent, .bg = row_bg }, 0, &col, max_c);
+                    printSegAdv(row_w, "■", .{ .fg = sw.accent_alt, .bg = row_bg }, 0, &col, max_c);
+                    printSegAdv(row_w, "■ ", .{ .fg = sw.ok, .bg = row_bg }, 0, &col, max_c);
+                }
+            }
+            const name_st: vaxis.Style = if (tokens.mode == .no_color) row_st else .{ .fg = if (is_sel) tokens.accent else tokens.fg_primary, .bg = row_bg, .bold = is_sel };
+            printSegAdv(row_w, try truncateUtf8ToWidth(fa, name, max_c -| col), name_st, 0, &col, max_c);
+            if (i == active_orig_theme) {
+                const cur_st: vaxis.Style = if (tokens.mode == .no_color) row_st else .{ .fg = tokens.ok, .bg = row_bg, .bold = true };
+                printSegAdv(row_w, "  ✓ current", cur_st, 0, &col, max_c);
+            }
+        } else {
+            const label: []const u8 = if (is_model) blk: {
+                const m = state.models.items[i];
+                break :blk if (m.provider_id.len > 0) try fa.print("{s}  ({s})", .{ m.id, m.provider_id }) else m.id;
+            } else state.providers.items[i].id;
+            const cur = if (is_model) i == state.selected_model_idx else i == state.selected_provider_idx;
+            printSegAdv(row_w, try truncateUtf8ToWidth(fa, label, max_c -| col), row_st, 0, &col, max_c);
+            if (cur) {
+                const cur_st: vaxis.Style = if (tokens.mode == .no_color) row_st else .{ .fg = tokens.ok, .bg = row_bg, .bold = true };
+                printSegAdv(row_w, "  ✓ current", cur_st, 0, &col, max_c);
+            }
+        }
     }
+}
+
+fn renderCtrlPConfigTab(
+    fa: std.mem.Allocator,
+    panel_win: vaxis.Window,
+    state: *TuiAppState,
+    tokens: ThemeTokens,
+    body_top: u16,
+    rows: usize,
+    pw: usize,
+) !void {
+    state.panel.config_vp.total_items = state.panel.config_fields.len;
+    state.panel.config_vp.ensureVisible(rows);
+
+    const PanelConfigRow = struct {
+        is_header: bool,
+        header_label: []const u8 = "",
+        field_idx: usize = 0,
+    };
+    var cfg_rows: std.ArrayList(PanelConfigRow) = .empty;
+    var prev_group: ?ConfigGroup = null;
+    var sel_visual_row: usize = 0;
+    for (0..state.panel.config_fields.len) |fi| {
+        const fid = ConfigFieldId.fromIdx(fi).?;
+        const grp = fid.group();
+        if (prev_group == null or prev_group.? != grp) {
+            try cfg_rows.append(fa, .{ .is_header = true, .header_label = grp.label() });
+            prev_group = grp;
+        }
+        if (fi == state.panel.config_vp.selected) sel_visual_row = cfg_rows.items.len;
+        try cfg_rows.append(fa, .{ .is_header = false, .field_idx = fi });
+    }
+
+    var vis_start: usize = 0;
+    if (cfg_rows.items.len > rows) {
+        if (sel_visual_row >= rows) {
+            vis_start = @min(cfg_rows.items.len - rows, sel_visual_row - rows + 1);
+            if (vis_start > 0 and cfg_rows.items[vis_start - 1].is_header and sel_visual_row - (vis_start - 1) < rows) {
+                vis_start -= 1;
+            }
+        }
+    }
+
+    var r: usize = 0;
+    while (r < rows and vis_start + r < cfg_rows.items.len) : (r += 1) {
+        const item = cfg_rows.items[vis_start + r];
+        const draw_y: u16 = body_top + @as(u16, @intCast(r));
+        if (item.is_header) {
+            const hdr_txt = try truncateUtf8ToWidth(fa, try fa.print("  ▎ {s}", .{item.header_label}), pw);
+            _ = panel_win.printSegment(.{
+                .text = hdr_txt,
+                .style = if (tokens.mode == .no_color) .{ .bold = true } else .{ .fg = tokens.accent, .bg = tokens.bg_card, .bold = true },
+            }, .{ .row_offset = draw_y });
+            continue;
+        }
+
+        const i = item.field_idx;
+        const f = state.panel.config_fields[i];
+        const fid = ConfigFieldId.fromIdx(i);
+        const is_sel = (i == state.panel.config_vp.selected);
+        const is_editing_row = state.inline_edit_active and state.inline_edit_field != null and state.inline_edit_field.?.idx() == i;
+        const val_str: []const u8 = if (is_editing_row) blk: {
+            if (f.masked) {
+                const stars = try fa.alloc(u8, state.inline_edit_buf.items.len);
+                @memset(stars, '*');
+                break :blk try fa.print("[{s}|]", .{stars});
+            }
+            break :blk try fa.print("[{s}|]", .{state.inline_edit_buf.items});
+        } else if (fid) |field_id| switch (field_id) {
+            .provider => state.activeProvider(),
+            .model => state.activeModel(),
+            .effort => state.activeEffortStr(),
+            .provider_base_url => state.activeBaseUrl(),
+            .provider_api_key => if (state.has_api_key) DefaultStrings.redacted_key else DefaultStrings.unset_key,
+            else => f.value(),
+        } else f.value();
+        const src_tag: []const u8 = if (fid == .effort and !state.active_supports_reasoning)
+            "model-locked"
+        else if (f.locked)
+            "locked"
+        else
+            f.source;
+        const lbl = if (fid) |field_id| field_id.displayLabel() else f.key;
+        const show_src = pw >= 52;
+        const fixed_cols: usize = 22 + (if (show_src) src_tag.len + 3 else 0);
+        const val_budget: usize = @max(@as(usize, 6), pw -| fixed_cols);
+        const val_shown = try truncateUtf8ToWidth(fa, val_str, val_budget);
+
+        const row_bg = if (is_sel) tokens.selection_bg else tokens.bg_card;
+        const row_st: vaxis.Style = if (is_sel)
+            (if (tokens.mode == .no_color) .{ .reverse = true, .bold = true } else .{ .fg = tokens.fg_primary, .bg = row_bg, .bold = true })
+        else
+            tokens.cardStyle();
+        const row_w = panel_win.child(.{ .x_off = 0, .y_off = @intCast(draw_y), .width = panel_win.width, .height = 1 });
+        row_w.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = row_st });
+
+        var col: u16 = 0;
+        const max_c: u16 = @intCast(pw);
+        const ptr_st: vaxis.Style = if (tokens.mode == .no_color) row_st else .{ .fg = if (is_sel) tokens.accent else tokens.fg_muted, .bg = row_bg, .bold = is_sel };
+        printSegAdv(row_w, if (is_sel) " ▸ " else "   ", ptr_st, 0, &col, max_c);
+        const lbl_txt = try fa.print("{s:<17} ", .{lbl});
+        const lbl_st: vaxis.Style = if (tokens.mode == .no_color) row_st else .{ .fg = if (is_sel) tokens.fg_primary else tokens.fg_secondary, .bg = row_bg, .bold = is_sel };
+        printSegAdv(row_w, lbl_txt, lbl_st, 0, &col, max_c);
+
+        const val_st: vaxis.Style = if (tokens.mode == .no_color)
+            row_st
+        else if (is_editing_row)
+            .{ .fg = tokens.accent_alt, .bg = row_bg, .bold = true }
+        else if (fid == .theme)
+            .{ .fg = tokens.accent, .bg = row_bg, .bold = true }
+        else if (fid == .permission_mode)
+            .{ .fg = tokens.permColor(val_str), .bg = row_bg, .bold = true }
+        else if (fid == .effort)
+            .{ .fg = tokens.effortColor(val_str), .bg = row_bg, .bold = true }
+        else if (std.mem.eql(u8, val_str, "true"))
+            .{ .fg = tokens.ok, .bg = row_bg, .bold = true }
+        else if (std.mem.eql(u8, val_str, "false"))
+            .{ .fg = tokens.fg_muted, .bg = row_bg }
+        else if (fid == .model or fid == .provider)
+            .{ .fg = tokens.accent_alt, .bg = row_bg, .bold = is_sel }
+        else
+            .{ .fg = tokens.fg_primary, .bg = row_bg, .bold = is_sel };
+        printSegAdv(row_w, val_shown, val_st, 0, &col, max_c);
+
+        if (show_src and col + 4 < max_c) {
+            const src_txt = try fa.print(" ({s})", .{src_tag});
+            const src_st: vaxis.Style = if (tokens.mode == .no_color)
+                row_st
+            else
+                .{ .fg = if (f.locked) tokens.warn else tokens.fg_muted, .bg = row_bg };
+            printSegAdv(row_w, src_txt, src_st, 0, &col, max_c);
+        }
+    }
+}
+
+fn renderCtrlPJobsTab(
+    fa: std.mem.Allocator,
+    panel_win: vaxis.Window,
+    state: *TuiAppState,
+    tokens: ThemeTokens,
+    body_top: u16,
+    rows: usize,
+    pw: usize,
+) !void {
+    state.panel.jobs_vp.total_items = state.jobs.items.len;
+    const job_rows = if (rows > 1) rows - 1 else 1;
+    state.panel.jobs_vp.ensureVisible(job_rows);
+    const hdr_bg = if (tokens.mode == .no_color) tokens.bg_card else tokens.bg_card_header;
+    const hdr_win = panel_win.child(.{ .x_off = 0, .y_off = body_top, .width = panel_win.width, .height = 1 });
+    hdr_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = .{ .fg = tokens.fg_secondary, .bg = hdr_bg } });
+    const hdr_txt = try truncateUtf8ToWidth(fa, "  ID   PGID     STATUS    ELAPSED   COMMAND", pw);
+    _ = hdr_win.printSegment(.{
+        .text = hdr_txt,
+        .style = .{ .fg = tokens.fg_secondary, .bg = hdr_bg, .bold = true },
+    }, .{});
+    if (state.jobs.items.len == 0) {
+        const empty_txt = try truncateUtf8ToWidth(fa, "  No active background -pgid jobs. Press r to refresh.", pw);
+        _ = panel_win.printSegment(.{
+            .text = empty_txt,
+            .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_card },
+        }, .{ .row_offset = body_top + 1 });
+        return;
+    }
+
+    var r: usize = 0;
+    while (r < job_rows and state.panel.jobs_vp.scroll_offset + r < state.jobs.items.len) : (r += 1) {
+        const jidx = state.panel.jobs_vp.scroll_offset + r;
+        const job = state.jobs.items[jidx];
+        const is_sel = (jidx == state.panel.jobs_vp.selected);
+        var dur_buf: [24]u8 = undefined;
+        const dur_s = formatDurationCompact(&dur_buf, job.elapsed_ms);
+        const st_s: []const u8 = if (job.running) "running" else try fa.print("exit:{d}", .{job.exit_code});
+        const cmd_raw = if (job.command.len > 0) job.command else job.label;
+        const cmd_budget: usize = @max(@as(usize, 8), pw -| 38);
+        const cmd_short = try truncateUtf8ToWidth(fa, cmd_raw, cmd_budget);
+
+        const row_bg = if (is_sel) tokens.selection_bg else tokens.bg_card;
+        const jst: vaxis.Style = if (is_sel)
+            (if (tokens.mode == .no_color) .{ .reverse = true, .bold = true } else .{ .fg = tokens.fg_primary, .bg = row_bg, .bold = true })
+        else
+            tokens.cardStyle();
+        const jrow_y: u16 = body_top + 1 + @as(u16, @intCast(r));
+        const jwin = panel_win.child(.{ .x_off = 0, .y_off = jrow_y, .width = panel_win.width, .height = 1 });
+        jwin.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = jst });
+
+        var col: u16 = 0;
+        const max_c: u16 = @intCast(pw);
+        const ptr_st: vaxis.Style = if (tokens.mode == .no_color) jst else .{ .fg = if (is_sel) tokens.accent else tokens.fg_muted, .bg = row_bg, .bold = is_sel };
+        printSegAdv(jwin, if (is_sel) " ▸ " else "   ", ptr_st, 0, &col, max_c);
+        printSegAdv(jwin, try fa.print("#{d:<3} {d:<7}  ", .{ job.id, job.pgid }), jst, 0, &col, max_c);
+
+        const pill_fg: vaxis.Color = if (job.running) tokens.ok else if (job.exit_code == 0) tokens.fg_muted else tokens.err;
+        const pill_bg: vaxis.Color = if (is_sel) row_bg else if (job.running) tokens.bg_ok_soft else if (job.exit_code == 0) tokens.bg_card_header else tokens.bg_err_soft;
+        const pill_st: vaxis.Style = if (tokens.mode == .no_color) jst else .{ .fg = pill_fg, .bg = pill_bg, .bold = job.running or job.exit_code != 0 };
+        printSegAdv(jwin, st_s, pill_st, 0, &col, max_c);
+        const pad_len = 8 -| utf8DisplayWidth(st_s);
+        if (pad_len > 0) {
+            const spaces = try fa.alloc(u8, pad_len);
+            @memset(spaces, ' ');
+            printSegAdv(jwin, spaces, jst, 0, &col, max_c);
+        }
+        printSegAdv(jwin, try fa.print("  {s:<7}  {s}", .{ dur_s, cmd_short }), jst, 0, &col, max_c);
+    }
+}
+
+fn renderCtrlPContextTab(
+    fa: std.mem.Allocator,
+    panel_win: vaxis.Window,
+    state: *TuiAppState,
+    tokens: ThemeTokens,
+    body_top: u16,
+    rows: usize,
+    pw: usize,
+) !void {
+    const ct = state.ctx_telemetry;
+    const eff_win: u64 = if (ct.loaded and ct.context_window > 0) ct.context_window else state.active_context_window;
+    const eff_used_tok: u64 = if (state.prompt_tokens > 0) state.prompt_tokens else if (ct.loaded) ct.total_est_tokens else 0;
+    const eff_ctx_pct: u32 = if (state.prompt_tokens > 0) state.ctx_pct else if (ct.loaded) ct.utilization_pct else 0;
+    const eff_cached_tok: u64 = if (state.cached_tokens > 0) state.cached_tokens else if (ct.loaded) @max(ct.last_cached_tokens, ct.last_cache_n) else 0;
+    const eff_kv_pct: u32 = if (state.prompt_tokens > 0) state.kv_pct else if (ct.loaded) ct.kv_hit_pct else 0;
+    const sha_slice: []const u8 = if (ct.l0_prefix_hex_len > 0) ct.l0_prefix_hex[0..@min(ct.l0_prefix_hex_len, 12)] else "-";
+
+    var ptok_b: [24]u8 = undefined;
+    var ctok_b: [24]u8 = undefined;
+    var wtok_b: [24]u8 = undefined;
+
+    const total_lines: usize = 9;
+    state.panel.readonly_vp.total_items = total_lines;
+    state.panel.readonly_vp.ensureVisible(rows);
+
+    const lbl_st: vaxis.Style = if (tokens.mode == .no_color) tokens.cardStyle() else .{ .fg = tokens.fg_secondary, .bg = tokens.bg_card, .bold = true };
+    const hdr_st: vaxis.Style = if (tokens.mode == .no_color) .{ .bold = true } else .{ .fg = tokens.accent, .bg = tokens.bg_card, .bold = true };
+    const ctx_bar_fg: vaxis.Color = if (eff_ctx_pct >= 85) tokens.err else if (eff_ctx_pct >= 65) tokens.warn else tokens.ok;
+    const max_c: u16 = @intCast(pw);
+
+    var r: usize = 0;
+    while (r < rows and state.panel.readonly_vp.scroll_offset + r < total_lines) : (r += 1) {
+        const line_idx = state.panel.readonly_vp.scroll_offset + r;
+        const draw_y: u16 = body_top + @as(u16, @intCast(r));
+        var col: u16 = 0;
+        switch (line_idx) {
+            0 => printSegAdv(panel_win, "  ▎ Context & Cache Telemetry", hdr_st, draw_y, &col, max_c),
+            1 => {
+                printSegAdv(panel_win, "  Window   ", lbl_st, draw_y, &col, max_c);
+                renderGaugeCells(panel_win, draw_y, &col, max_c, eff_ctx_pct, 16, ctx_bar_fg, tokens, tokens.bg_card);
+                const pct_st: vaxis.Style = if (tokens.mode == .no_color) .{ .bold = true } else .{ .fg = ctx_bar_fg, .bg = tokens.bg_card, .bold = true };
+                printSegAdv(panel_win, try fa.print(" {d:>3}%", .{eff_ctx_pct}), pct_st, draw_y, &col, max_c);
+                printSegAdv(panel_win, try fa.print("   {s} / {s} tok", .{
+                    formatCompactTokens(&ptok_b, eff_used_tok),
+                    formatCompactTokens(&wtok_b, eff_win),
+                }), tokens.cardStyle(), draw_y, &col, max_c);
+            },
+            2 => {
+                printSegAdv(panel_win, "  Cache    ", lbl_st, draw_y, &col, max_c);
+                renderGaugeCells(panel_win, draw_y, &col, max_c, eff_kv_pct, 16, tokens.accent_alt, tokens, tokens.bg_card);
+                const kv_st: vaxis.Style = if (tokens.mode == .no_color) .{ .bold = true } else .{ .fg = tokens.accent_alt, .bg = tokens.bg_card, .bold = true };
+                printSegAdv(panel_win, try fa.print(" {d:>3}%", .{eff_kv_pct}), kv_st, draw_y, &col, max_c);
+                printSegAdv(panel_win, try fa.print("   {s} cached · branch #{d}", .{
+                    formatCompactTokens(&ctok_b, eff_cached_tok),
+                    state.branch_generation,
+                }), tokens.cardStyle(), draw_y, &col, max_c);
+            },
+            3 => {
+                printSegAdv(panel_win, "  L0 Pfx   ", lbl_st, draw_y, &col, max_c);
+                printSegAdv(panel_win, try fa.print("A:{d}B + B:{d}B + tools:{d}B (~{d} tok) sha:{s}", .{
+                    ct.l0_a_bytes,
+                    ct.l0_b_bytes,
+                    ct.l0_tools_json_bytes,
+                    ct.l0_est_tokens,
+                    sha_slice,
+                }), tokens.cardStyle(), draw_y, &col, max_c);
+            },
+            4 => {
+                printSegAdv(panel_win, "  L1 Hist  ", lbl_st, draw_y, &col, max_c);
+                printSegAdv(panel_win, try fa.print("{d} msgs · {d} segs · {d}B (~{d} tok)", .{
+                    ct.l1_message_count,
+                    ct.l1_segments,
+                    ct.l1_bytes,
+                    ct.l1_est_tokens,
+                }), tokens.cardStyle(), draw_y, &col, max_c);
+            },
+            5 => {
+                printSegAdv(panel_win, "  Output   ", lbl_st, draw_y, &col, max_c);
+                printSegAdv(panel_win, try fa.print("{d} tok · ", .{state.completion_tokens}), tokens.cardStyle(), draw_y, &col, max_c);
+                const tps_st: vaxis.Style = if (tokens.mode == .no_color) .{ .bold = true } else .{ .fg = tokens.accent_alt, .bg = tokens.bg_card, .bold = true };
+                printSegAdv(panel_win, try fa.print("{d} tok/s", .{state.tok_per_sec}), tps_st, draw_y, &col, max_c);
+                printSegAdv(panel_win, try fa.print(" · q(steer:{d} follow:{d})", .{ ct.steer_queued, ct.follow_up_queued }), tokens.cardStyle(), draw_y, &col, max_c);
+            },
+            6 => printSegAdv(panel_win, "  ▎ Governance & Model", hdr_st, draw_y, &col, max_c),
+            7 => {
+                printSegAdv(panel_win, "  Model    ", lbl_st, draw_y, &col, max_c);
+                const mod_st: vaxis.Style = if (tokens.mode == .no_color) .{ .bold = true } else .{ .fg = tokens.accent, .bg = tokens.bg_card, .bold = true };
+                printSegAdv(panel_win, state.activeModel(), mod_st, draw_y, &col, max_c);
+                printSegAdv(panel_win, " · effort ", tokens.cardStyle(), draw_y, &col, max_c);
+                const eff_s = state.activeEffortStr();
+                const eff_st: vaxis.Style = if (tokens.mode == .no_color) .{ .bold = true } else .{ .fg = tokens.effortColor(eff_s), .bg = tokens.bg_card, .bold = true };
+                printSegAdv(panel_win, eff_s, eff_st, draw_y, &col, max_c);
+                printSegAdv(panel_win, try fa.print(" · {s}", .{state.capsSummary()}), .{ .fg = tokens.fg_muted, .bg = tokens.bg_card }, draw_y, &col, max_c);
+            },
+            8 => {
+                printSegAdv(panel_win, "  Policy   ", lbl_st, draw_y, &col, max_c);
+                printSegAdv(panel_win, try fa.print("prunes:{d} · compacts:{d} · ", .{ ct.prune_count, ct.compaction_count }), tokens.cardStyle(), draw_y, &col, max_c);
+                const reg_st: vaxis.Style = if (tokens.mode == .no_color) tokens.cardStyle() else .{ .fg = if (ct.cache_regressions > 0) tokens.warn else tokens.fg_primary, .bg = tokens.bg_card, .bold = ct.cache_regressions > 0 };
+                printSegAdv(panel_win, try fa.print("cache_reg:{d}", .{ct.cache_regressions}), reg_st, draw_y, &col, max_c);
+                printSegAdv(panel_win, try fa.print(" · resv:{d}k/keep:{d}k", .{ ct.reserve_tokens / 1000, ct.keep_recent_tokens / 1000 }), .{ .fg = tokens.fg_muted, .bg = tokens.bg_card }, draw_y, &col, max_c);
+            },
+            else => {},
+        }
+    }
+}
+
+fn renderCtrlPStatusTab(
+    fa: std.mem.Allocator,
+    panel_win: vaxis.Window,
+    state: *TuiAppState,
+    tokens: ThemeTokens,
+    body_top: u16,
+    rows: usize,
+    pw: usize,
+) !void {
+    var skill_cnt: usize = 0;
+    for (state.at_candidates.items) |ac| {
+        if (ac.kind == .skill) skill_cnt += 1;
+    }
+    const ver = if (state.chrome.version().len > 0) state.chrome.version() else "0.2.0";
+    const unknown_line: []const u8 = if (state.unknown_calls.items.len > 0)
+        try fa.print("  Unresolved {d} call(s): {s} (run /reconcile)", .{ state.unknown_calls.items.len, state.unknown_calls.items[0] })
+    else
+        "  Unresolved 0 call(s) · WAL outcome tracking clean";
+    const status_lines = [10][]const u8{
+        "  ▎ Runtime",
+        try fa.print("  Engine   zbit {s} (zig 0.17.1) · serve via UnixSocketPair", .{ver}),
+        try fa.print("  State    running:{} · theme:{s} · view:{s} · perm:{s}", .{
+            state.is_running,
+            @tagName(state.panel.currentTheme()),
+            @tagName(state.view_mode),
+            state.panel.currentPerm(),
+        }),
+        try fa.print("  Exts     skills:{d} · cmds:{d} · rules:{d}", .{
+            skill_cnt,
+            state.custom_commands.items.len,
+            state.loaded_rules.items.len,
+        }),
+        "  ▎ Safety & Storage",
+        try fa.print("  Policy   permissions={s} · wal.fsync_mode=full_barrier", .{
+            state.panel.currentPerm(),
+        }),
+        unknown_line,
+        "  ▎ Renderer",
+        try fa.print("  Cache    VisualRowCache hits={d} misses={d} last={d}B", .{
+            state.row_cache.hits,
+            state.row_cache.misses,
+            state.row_cache.last_build_bytes,
+        }),
+        "  TTY      0 probes · DECSCUSR 1 block · OSC 8/22 links active",
+    };
+    const ro_lines = try chrome.withPlan(fa, state, &status_lines);
+    state.panel.readonly_vp.total_items = ro_lines.len;
+    state.panel.readonly_vp.ensureVisible(rows);
+
+    const hdr_st: vaxis.Style = if (tokens.mode == .no_color) .{ .bold = true } else .{ .fg = tokens.accent, .bg = tokens.bg_card, .bold = true };
+    const lbl_st: vaxis.Style = if (tokens.mode == .no_color) tokens.cardStyle() else .{ .fg = tokens.fg_secondary, .bg = tokens.bg_card, .bold = true };
+    const max_c: u16 = @intCast(pw);
+
+    var r: usize = 0;
+    while (r < rows and state.panel.readonly_vp.scroll_offset + r < ro_lines.len) : (r += 1) {
+        const raw_line = ro_lines[state.panel.readonly_vp.scroll_offset + r];
+        const draw_y: u16 = body_top + @as(u16, @intCast(r));
+        if (std.mem.startsWith(u8, raw_line, "  ▎ ") or std.mem.indexOf(u8, raw_line, "──") != null) {
+            _ = panel_win.printSegment(.{
+                .text = try truncateUtf8ToWidth(fa, raw_line, pw),
+                .style = hdr_st,
+            }, .{ .row_offset = draw_y });
+            continue;
+        }
+        var col: u16 = 0;
+        if (std.mem.startsWith(u8, raw_line, "  State    ")) {
+            const perm = state.panel.currentPerm();
+            printSegAdv(panel_win, "  State    ", lbl_st, draw_y, &col, max_c);
+            printSegAdv(panel_win, "running:", .{ .fg = tokens.fg_muted, .bg = tokens.bg_card }, draw_y, &col, max_c);
+            const run_fg = if (state.is_running) tokens.ok else tokens.fg_muted;
+            const run_bg = if (tokens.mode == .no_color) tokens.bg_card else if (state.is_running) tokens.bg_ok_soft else tokens.bg_card_header;
+            printSegAdv(panel_win, if (state.is_running) "true" else "false", .{ .fg = run_fg, .bg = run_bg, .bold = state.is_running }, draw_y, &col, max_c);
+            printSegAdv(panel_win, " · theme:", .{ .fg = tokens.fg_muted, .bg = tokens.bg_card }, draw_y, &col, max_c);
+            printSegAdv(panel_win, @tagName(state.panel.currentTheme()), if (tokens.mode == .no_color) tokens.cardStyle() else .{ .fg = tokens.accent, .bg = tokens.bg_card, .bold = true }, draw_y, &col, max_c);
+            printSegAdv(panel_win, " · view:", .{ .fg = tokens.fg_muted, .bg = tokens.bg_card }, draw_y, &col, max_c);
+            printSegAdv(panel_win, @tagName(state.view_mode), if (tokens.mode == .no_color) tokens.cardStyle() else .{ .fg = tokens.accent_alt, .bg = tokens.bg_card }, draw_y, &col, max_c);
+            printSegAdv(panel_win, " · perm:", .{ .fg = tokens.fg_muted, .bg = tokens.bg_card }, draw_y, &col, max_c);
+            const pbg = if (tokens.mode == .no_color) tokens.bg_card else tokens.permSoftBg(perm);
+            printSegAdv(panel_win, perm, if (tokens.mode == .no_color) tokens.cardStyle() else .{ .fg = tokens.permColor(perm), .bg = pbg, .bold = true }, draw_y, &col, max_c);
+        } else if (std.mem.startsWith(u8, raw_line, "  Policy   permissions=")) {
+            const perm = state.panel.currentPerm();
+            printSegAdv(panel_win, "  Policy   ", lbl_st, draw_y, &col, max_c);
+            printSegAdv(panel_win, "permissions=", .{ .fg = tokens.fg_muted, .bg = tokens.bg_card }, draw_y, &col, max_c);
+            const pbg = if (tokens.mode == .no_color) tokens.bg_card else tokens.permSoftBg(perm);
+            printSegAdv(panel_win, perm, if (tokens.mode == .no_color) tokens.cardStyle() else .{ .fg = tokens.permColor(perm), .bg = pbg, .bold = true }, draw_y, &col, max_c);
+            printSegAdv(panel_win, " · wal.fsync_mode=full_barrier", tokens.cardStyle(), draw_y, &col, max_c);
+        } else if (std.mem.startsWith(u8, raw_line, "  Unresolved ")) {
+            const ok_st: vaxis.Style = if (tokens.mode == .no_color) tokens.cardStyle() else .{
+                .fg = if (state.unknown_calls.items.len > 0) tokens.warn else tokens.ok,
+                .bg = tokens.bg_card,
+                .bold = state.unknown_calls.items.len > 0,
+            };
+            printSegAdv(panel_win, try truncateUtf8ToWidth(fa, raw_line, pw), ok_st, draw_y, &col, max_c);
+        } else if (std.mem.startsWith(u8, raw_line, "  ☑ ") or std.mem.startsWith(u8, raw_line, "  ▸ ") or std.mem.startsWith(u8, raw_line, "  ☐ ")) {
+            const glyph_len = "  ☑ ".len;
+            const mark_fg = if (std.mem.startsWith(u8, raw_line, "  ☑ "))
+                tokens.ok
+            else if (std.mem.startsWith(u8, raw_line, "  ▸ "))
+                tokens.accent_alt
+            else
+                tokens.fg_muted;
+            const mark_st: vaxis.Style = if (tokens.mode == .no_color) tokens.cardStyle() else .{ .fg = mark_fg, .bg = tokens.bg_card, .bold = true };
+            printSegAdv(panel_win, raw_line[0..glyph_len], mark_st, draw_y, &col, max_c);
+            printSegAdv(panel_win, try truncateUtf8ToWidth(fa, raw_line[glyph_len..], pw -| col), tokens.cardStyle(), draw_y, &col, max_c);
+        } else {
+            const line = try truncateUtf8ToWidth(fa, raw_line, pw);
+            _ = panel_win.printSegment(.{ .text = line, .style = tokens.cardStyle() }, .{ .row_offset = draw_y });
+        }
+    }
+}
+
+const HelpEntry = struct {
+    is_hdr: bool = false,
+    key: []const u8 = "",
+    desc: []const u8 = "",
+};
+
+fn renderCtrlPHelpTab(
+    fa: std.mem.Allocator,
+    panel_win: vaxis.Window,
+    state: *TuiAppState,
+    tokens: ThemeTokens,
+    body_top: u16,
+    rows: usize,
+    pw: usize,
+) !void {
+    const compose_entries = [_]HelpEntry{
+        .{ .is_hdr = true, .key = "▎ Compose" },
+        .{ .key = "Enter", .desc = "Send (queued while running)" },
+        .{ .key = "Shift+Enter", .desc = "New line (Ctrl+J; Alt+Enter idle)" },
+        .{ .key = "Alt+Enter", .desc = "Steer / follow-up while running" },
+        .{ .key = "Ctrl+G", .desc = "Edit draft in $VISUAL / $EDITOR" },
+        .{ .key = "↑/↓", .desc = "Prompt history (first/last line)" },
+        .{ .key = "Esc", .desc = "Interrupt running turn (returns queue)" },
+        .{ .key = "Esc Esc", .desc = "Clear draft, or open Rewind panel" },
+        .{ .key = "Ctrl+C", .desc = "Clear → interrupt → twice to quit" },
+        .{ .key = "PgUp/PgDn", .desc = "Scroll transcript (also mouse wheel)" },
+    };
+    const keybind_entries = [_]HelpEntry{
+        .{ .is_hdr = true, .key = "▎ Keybindings" },
+        .{ .key = "Ctrl+P", .desc = "Toggle Config / Data panel" },
+        .{ .key = "Ctrl+B", .desc = "Toggle right sidebar (wide >= 120)" },
+        .{ .key = "Ctrl+T", .desc = "Cycle turn fold (auto / all / off)" },
+        .{ .key = "Shift+Tab", .desc = "Cycle permissions (ask / auto / full)" },
+        .{ .key = "Alt+E", .desc = "Cycle reasoning effort" },
+        .{ .key = "Ctrl+Q", .desc = "Focus running message queue" },
+        .{ .key = "Ctrl+O", .desc = "Toggle latest Activity group" },
+        .{ .key = "Alt+↑/↓", .desc = "Focus blocks (Enter fold · Esc exit)" },
+        .{ .key = "Click ▸/▾", .desc = "Expand/collapse Activity or Tool" },
+    };
+    const approval_entries = [_]HelpEntry{
+        .{ .is_hdr = true, .key = "▎ Approval" },
+        .{ .key = "y a n d", .desc = "Allow once / always / deny / note" },
+        .{ .key = "t", .desc = "Toggle unified / split diff preview" },
+        .{ .key = "f", .desc = "Fullscreen preview (Esc/f back)" },
+        .{ .key = "Click >", .desc = "Fold or unfold a turn block" },
+        .{ .key = "Ctrl+Click", .desc = "Open URL or workspace path" },
+    };
+    const slash_entries = [_]HelpEntry{
+        .{ .is_hdr = true, .key = "▎ Slash Commands & CLI" },
+        .{ .key = "/provider", .desc = "Switch active LLM provider" },
+        .{ .key = "/model", .desc = "Switch/refresh bound models" },
+        .{ .key = "/thinking", .desc = "Set reasoning effort level" },
+        .{ .key = "/permissions", .desc = "Set ask / auto / full-access" },
+        .{ .key = "/theme", .desc = "Switch color theme (live preview)" },
+        .{ .key = "/resume", .desc = "Resume a saved workspace session" },
+        .{ .key = "/rewind", .desc = "Rewind turns & files [turn] [--files]" },
+        .{ .key = "/jobs /status", .desc = "Inspect jobs or runtime status" },
+        .{ .key = "CLI", .desc = "zbit run|provider|model|session|doctor" },
+    };
+
+    if (pw >= 96) {
+        const left_col = compose_entries ++ approval_entries;
+        const right_col = keybind_entries ++ slash_entries;
+        const total_rows = @max(left_col.len, right_col.len);
+        state.panel.readonly_vp.total_items = total_rows;
+        state.panel.readonly_vp.ensureVisible(rows);
+
+        const mid_x: u16 = @intCast(pw / 2);
+        const col_w: usize = @max(@as(usize, 12), @as(usize, mid_x) -| 1);
+        const right_w: usize = @max(@as(usize, 12), pw -| (@as(usize, mid_x) + 1));
+
+        var r: usize = 0;
+        while (r < rows and state.panel.readonly_vp.scroll_offset + r < total_rows) : (r += 1) {
+            const row_idx = state.panel.readonly_vp.scroll_offset + r;
+            const draw_y: u16 = body_top + @as(u16, @intCast(r));
+            if (row_idx < left_col.len) {
+                try renderHelpEntry(fa, panel_win, draw_y, 0, col_w, left_col[row_idx], tokens);
+            }
+            _ = panel_win.printSegment(.{
+                .text = "│",
+                .style = .{ .fg = tokens.border, .bg = tokens.bg_card },
+            }, .{ .row_offset = draw_y, .col_offset = mid_x });
+            if (row_idx < right_col.len) {
+                try renderHelpEntry(fa, panel_win, draw_y, mid_x + 1, right_w, right_col[row_idx], tokens);
+            }
+        }
+        return;
+    }
+
+    const single_col = compose_entries ++ keybind_entries ++ approval_entries ++ slash_entries;
+    state.panel.readonly_vp.total_items = single_col.len;
+    state.panel.readonly_vp.ensureVisible(rows);
+    var r: usize = 0;
+    while (r < rows and state.panel.readonly_vp.scroll_offset + r < single_col.len) : (r += 1) {
+        const ent = single_col[state.panel.readonly_vp.scroll_offset + r];
+        const draw_y: u16 = body_top + @as(u16, @intCast(r));
+        try renderHelpEntry(fa, panel_win, draw_y, 0, pw, ent, tokens);
+    }
+}
+
+fn renderHelpEntry(
+    fa: std.mem.Allocator,
+    win: vaxis.Window,
+    row_off: u16,
+    x_off: u16,
+    max_w: usize,
+    ent: HelpEntry,
+    tokens: ThemeTokens,
+) !void {
+    const max_c: u16 = x_off +| @as(u16, @intCast(max_w));
+    var col: u16 = x_off;
+    if (ent.is_hdr) {
+        const hdr_st: vaxis.Style = if (tokens.mode == .no_color) .{ .bold = true } else .{ .fg = tokens.accent, .bg = tokens.bg_card, .bold = true };
+        printSegAdv(win, "  ", tokens.cardStyle(), row_off, &col, max_c);
+        printSegAdv(win, try truncateUtf8ToWidth(fa, ent.key, max_c -| col), hdr_st, row_off, &col, max_c);
+        return;
+    }
+    const chip_bg = if (tokens.mode == .no_color) tokens.bg_card else tokens.bg_card_header;
+    const chip_st: vaxis.Style = if (tokens.mode == .no_color) .{ .bold = true } else .{ .fg = tokens.accent_alt, .bg = chip_bg, .bold = true };
+    printSegAdv(win, "  ", tokens.cardStyle(), row_off, &col, max_c);
+    const chip = try fa.print(" {s} ", .{ent.key});
+    const kw = utf8DisplayWidth(chip);
+    printSegAdv(win, try truncateUtf8ToWidth(fa, chip, max_c -| col), chip_st, row_off, &col, max_c);
+    const key_slot_w: usize = 15;
+    if (kw < key_slot_w) {
+        const pad_n = @min(key_slot_w - kw, max_c -| col);
+        if (pad_n > 0) {
+            const spaces = try fa.alloc(u8, pad_n);
+            @memset(spaces, ' ');
+            printSegAdv(win, spaces, tokens.cardStyle(), row_off, &col, max_c);
+        }
+    } else {
+        printSegAdv(win, " ", tokens.cardStyle(), row_off, &col, max_c);
+    }
+    if (col < max_c) {
+        const desc_st: vaxis.Style = if (tokens.mode == .no_color) tokens.cardStyle() else .{ .fg = tokens.fg_secondary, .bg = tokens.bg_card };
+        printSegAdv(win, try truncateUtf8ToWidth(fa, ent.desc, max_c -| col), desc_st, row_off, &col, max_c);
+    }
+}
+
+fn clipUtf8Cols(text: []const u8, max_cols: usize) []const u8 {
+    if (max_cols == 0 or text.len == 0) return "";
+    if (utf8DisplayWidth(text) <= max_cols) return text;
+    var used: usize = 0;
+    var pos: usize = 0;
+    while (pos < text.len) {
+        const seq_len = std.unicode.utf8ByteSequenceLength(text[pos]) catch 1;
+        const next_pos = @min(text.len, pos + seq_len);
+        const w = utf8DisplayWidth(text[pos..next_pos]);
+        if (used + w > max_cols) break;
+        used += w;
+        pos = next_pos;
+    }
+    return text[0..pos];
+}
+
+fn printSegAdv(win: vaxis.Window, text: []const u8, style: vaxis.Style, row_off: u16, col_ptr: *u16, max_col: u16) void {
+    if (text.len == 0 or col_ptr.* >= max_col) return;
+    const shown = clipUtf8Cols(text, max_col -| col_ptr.*);
+    if (shown.len == 0) return;
+    _ = win.printSegment(.{ .text = shown, .style = style }, .{ .row_offset = row_off, .col_offset = col_ptr.*, .wrap = .none });
+    col_ptr.* +|= win.gwidth(shown);
+}
+
+fn findIgnoreCaseSubstr(haystack: []const u8, needle: []const u8) ?usize {
+    if (needle.len == 0 or needle.len > haystack.len) return null;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return i;
+    }
+    return null;
+}
+
+fn printMatchedText(
+    win: vaxis.Window,
+    text: []const u8,
+    query: []const u8,
+    base_st: vaxis.Style,
+    match_st: vaxis.Style,
+    row_off: u16,
+    col_ptr: *u16,
+    max_col: u16,
+) void {
+    if (query.len == 0) {
+        printSegAdv(win, text, base_st, row_off, col_ptr, max_col);
+        return;
+    }
+    if (findIgnoreCaseSubstr(text, query)) |m0| {
+        const m1 = m0 + query.len;
+        printSegAdv(win, text[0..m0], base_st, row_off, col_ptr, max_col);
+        printSegAdv(win, text[m0..m1], match_st, row_off, col_ptr, max_col);
+        printSegAdv(win, text[m1..], base_st, row_off, col_ptr, max_col);
+        return;
+    }
+    var qi: usize = 0;
+    var i: usize = 0;
+    while (i < text.len and col_ptr.* < max_col) {
+        const seq_len = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
+        const next_i = @min(text.len, i + seq_len);
+        const is_hit = qi < query.len and next_i == i + 1 and std.ascii.toLower(text[i]) == std.ascii.toLower(query[qi]);
+        if (is_hit) qi += 1;
+        printSegAdv(win, text[i..next_i], if (is_hit) match_st else base_st, row_off, col_ptr, max_col);
+        i = next_i;
+    }
+}
+
+fn renderKeycapHintLine(
+    win: vaxis.Window,
+    row_off: u16,
+    col_off: u16,
+    max_col: u16,
+    hint: []const u8,
+    tokens: ThemeTokens,
+    bg: vaxis.Color,
+) void {
+    if (tokens.mode == .no_color) {
+        var col = col_off;
+        printSegAdv(win, hint, .{ .dim = true }, row_off, &col, max_col);
+        return;
+    }
+    const key_st: vaxis.Style = .{ .fg = tokens.accent_alt, .bg = bg, .bold = true };
+    const desc_st: vaxis.Style = .{ .fg = tokens.fg_muted, .bg = bg };
+    var col = col_off;
+    var it = std.mem.splitSequence(u8, hint, " · ");
+    var first = true;
+    while (it.next()) |seg| {
+        if (!first) printSegAdv(win, " · ", desc_st, row_off, &col, max_col);
+        first = false;
+        if (std.mem.indexOfScalar(u8, seg, ' ')) |sp| {
+            printSegAdv(win, seg[0..sp], key_st, row_off, &col, max_col);
+            printSegAdv(win, seg[sp..], desc_st, row_off, &col, max_col);
+        } else {
+            printSegAdv(win, seg, key_st, row_off, &col, max_col);
+        }
+    }
+}
+
+fn renderGaugeCells(
+    win: vaxis.Window,
+    row_off: u16,
+    col_ptr: *u16,
+    max_col: u16,
+    pct: u32,
+    cells: usize,
+    fill_fg: vaxis.Color,
+    tokens: ThemeTokens,
+    bg: vaxis.Color,
+) void {
+    const clamped = @min(pct, 100);
+    const filled = (clamped * cells + 50) / 100;
+    const bracket_st: vaxis.Style = if (tokens.mode == .no_color) .{} else .{ .fg = tokens.fg_muted, .bg = bg };
+    const fill_st: vaxis.Style = if (tokens.mode == .no_color) .{} else .{ .fg = fill_fg, .bg = bg };
+    const empty_st: vaxis.Style = if (tokens.mode == .no_color) .{ .dim = true } else .{ .fg = tokens.fg_muted, .bg = bg };
+    printSegAdv(win, "[", bracket_st, row_off, col_ptr, max_col);
+    for (0..cells) |idx| {
+        printSegAdv(win, if (idx < filled) "█" else "░", if (idx < filled) fill_st else empty_st, row_off, col_ptr, max_col);
+    }
+    printSegAdv(win, "]", bracket_st, row_off, col_ptr, max_col);
 }

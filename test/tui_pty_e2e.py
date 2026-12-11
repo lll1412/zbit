@@ -714,7 +714,7 @@ def main() -> int:
             for _ in range(7):
                 pty_sess.write(b"\x1b[B")
             pty_sess.wait_for(
-                lambda s: "── Appearance ──" in s.full_text() and "view" in s.full_text() and "compact (" in s.full_text(),
+                lambda s: "▎ Appearance" in s.full_text() and "view" in s.full_text() and "compact (" in s.full_text(),
                 timeout=5.0,
                 desc="Appearance group in Config panel",
             )

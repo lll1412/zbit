@@ -594,8 +594,10 @@ pub const TuiAppState = struct {
     editor_requested: bool = false,
     /// A10: Alt+Enter 本次提交使用的非默认队列模式（仅在 Enter 分支内有效）。
     submit_mode_override: ?comp.QueueItemMode = null,
-    /// A8: model/provider 选择器（Ctrl+P 配置页内）。
+    /// A8: model/provider/theme 选择器（Ctrl+P 配置页内）。
     cfg_picker: ?comp.ConfigPicker = null,
+    /// Original `tui.theme` option index saved while browsing live theme preview in the picker.
+    theme_preview_orig_opt: ?usize = null,
     notice_buf: [96]u8 = @splat(0),
     notice_len: usize = 0,
     /// Monotonic ms when the current notice was set (0 = unknown → treated as fresh).
@@ -1037,6 +1039,27 @@ pub const TuiAppState = struct {
     pub fn tokens(self: *const TuiAppState) theme.ThemeTokens {
         if (self.theme_mode == .system) return theme.systemTokens(self.chrome.system_light, self.chrome.system_bg);
         return theme.themeTokens(self.theme_mode);
+    }
+
+    /// Begins or updates a live theme preview in `Ctrl+P` without persisting to config.
+    pub fn previewThemeOption(self: *TuiAppState, opt_idx: usize) void {
+        const tf = self.panel.fieldPtr(.theme);
+        if (tf.options.len == 0) return;
+        if (self.theme_preview_orig_opt == null) {
+            self.theme_preview_orig_opt = tf.selected_opt;
+        }
+        tf.selected_opt = @min(opt_idx, tf.options.len - 1);
+        syncLocalStateFromPanelField(self, .theme);
+    }
+
+    /// Reverts an active live theme preview back to the original option index.
+    pub fn revertThemePreview(self: *TuiAppState) void {
+        const orig = self.theme_preview_orig_opt orelse return;
+        self.theme_preview_orig_opt = null;
+        const tf = self.panel.fieldPtr(.theme);
+        if (tf.options.len == 0) return;
+        tf.selected_opt = @min(orig, tf.options.len - 1);
+        syncLocalStateFromPanelField(self, .theme);
     }
 
     pub fn setNotice(self: *TuiAppState, msg: []const u8) void {

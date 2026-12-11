@@ -562,9 +562,11 @@ pub fn handleKeyPress(
         return;
     }
 
-    // Ctrl+P: toggle Command Data Panel
+    // Ctrl+P: toggle Command Data Panel (revert any active theme preview if closing)
     if (key.matches('p', .{ .ctrl = true })) {
         if (state.panel.open) {
+            state.revertThemePreview();
+            state.cfg_picker = null;
             state.panel.open = false;
         } else {
             state.panel.openTab(.config);
@@ -774,7 +776,7 @@ pub fn handleKeyPress(
                         }
                         state.inline_edit_field = fid;
                         state.inline_edit_active = true;
-                    } else if (comp.configFieldUsesPicker(fid)) {
+                    } else if (comp.configFieldUsesPicker(fid) or fid == .theme) {
                         openConfigPicker(state, fid);
                     } else {
                         try stepConfigField(l0, client, state, field_id, 1);
@@ -1443,6 +1445,22 @@ pub fn collectLatestAssistantReplyAlloc(alloc: std.mem.Allocator, md: *const md_
 }
 
 fn openConfigPicker(state: *TuiAppState, fid: ConfigFieldId) void {
+    if (fid == .theme) {
+        const tf = state.panel.field(.theme);
+        if (tf.locked) {
+            state.panel.setStatusSlot("-32003 Policy locked: field cannot be modified interactively");
+            state.setNotice("theme locked");
+            return;
+        }
+        if (tf.options.len == 0) return;
+        state.theme_preview_orig_opt = tf.selected_opt;
+        var picker: comp.ConfigPicker = .{ .field = .theme };
+        picker.vp.total_items = tf.options.len;
+        picker.vp.selected = @min(tf.selected_opt, tf.options.len - 1);
+        state.cfg_picker = picker;
+        state.panel.setStatusSlot("↑/↓ preview · Enter save · Esc revert");
+        return;
+    }
     const total = if (fid == .model) state.models.items.len else state.providers.items.len;
     if (total == 0) {
         state.setNotice(if (fid == .model) "no models loaded · press r to refresh" else "no providers available");
@@ -1457,20 +1475,47 @@ fn openConfigPicker(state: *TuiAppState, fid: ConfigFieldId) void {
 
 fn handleConfigPickerKey(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState, key: vaxis.Key) !void {
     const pk = &state.cfg_picker.?;
+    const is_theme = (pk.field == .theme);
     const rows = state.panel.bodyRows();
     if (key.matches(vaxis.Key.escape, .{}) or key.matches('q', .{})) {
+        if (is_theme) state.revertThemePreview();
         state.cfg_picker = null;
         state.panel.openTab(.config);
-        state.setNotice("picker cancelled");
+        state.setNotice(if (is_theme) "theme preview reverted" else "picker cancelled");
         return;
     }
-    if (key.matches(vaxis.Key.up, .{}) or key.matches('k', .{})) {
+    if (key.matches(vaxis.Key.up, .{}) or key.matches('k', .{}) or (is_theme and key.matches(vaxis.Key.left, .{}))) {
         pk.vp.moveUpWrap(rows);
-    } else if (key.matches(vaxis.Key.down, .{}) or key.matches('j', .{})) {
+        if (is_theme) {
+            state.previewThemeOption(pk.vp.selected);
+            var nb: [48]u8 = undefined;
+            state.setNotice(std.fmt.bufPrint(&nb, "preview: {s}", .{state.panel.field(.theme).value()}) catch "theme preview");
+        }
+    } else if (key.matches(vaxis.Key.down, .{}) or key.matches('j', .{}) or (is_theme and key.matches(vaxis.Key.right, .{}))) {
         pk.vp.moveDownWrap(rows);
+        if (is_theme) {
+            state.previewThemeOption(pk.vp.selected);
+            var nb: [48]u8 = undefined;
+            state.setNotice(std.fmt.bufPrint(&nb, "preview: {s}", .{state.panel.field(.theme).value()}) catch "theme preview");
+        }
     } else if (key.matches(vaxis.Key.enter, .{})) {
         const fid = pk.field;
         const idx = pk.vp.selected;
+        if (is_theme) {
+            state.theme_preview_orig_opt = null;
+            state.cfg_picker = null;
+            state.panel.openTab(.config);
+            const tf = state.panel.fieldPtr(.theme);
+            if (tf.options.len > 0) {
+                tf.selected_opt = @min(idx, tf.options.len - 1);
+                state_mod.syncLocalStateFromPanelField(state, .theme);
+                var nb: [96]u8 = undefined;
+                state.setNotice(comp.formatConfigNotice(&nb, tf.key, tf.value()));
+                try sendConfigSetRpc(l0, client, state, tf.key, tf.value());
+                state.panel.setStatusSlot("Config updated");
+            }
+            return;
+        }
         state.cfg_picker = null;
         state.panel.openTab(.config);
         try rpc.applyPickedConfigOption(l0, client, state, fid, idx);
