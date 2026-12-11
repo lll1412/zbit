@@ -1251,11 +1251,11 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
     // 7. Bottom-docked interactive panels (Question, Approval/Escalation, Rewind — covering composer cleanly like Ctrl+P)
     if (win.height >= Layout.panel_min_screen_height) {
         if (state.pending_question) |*pq| {
-            try renderQuestionPanel(fa, win, tokens, pq, margin_x, comp_w, composer_chrome_from_bottom);
+            try renderQuestionPanel(fa, win, tokens, pq, margin_x, comp_w, top_hdr_rows, composer_chrome_from_bottom);
         } else if (state.pending_approval) |*ap| {
-            try renderApprovalPanel(fa, win, tokens, ap, &state.approval_preview, margin_x, comp_w, composer_chrome_from_bottom);
+            try renderApprovalPanel(fa, win, tokens, ap, &state.approval_preview, margin_x, comp_w, top_hdr_rows, composer_chrome_from_bottom);
         } else if (state.rewind_panel_open) {
-            try renderRewindPanel(fa, win, tokens, state, margin_x, comp_w, composer_chrome_from_bottom);
+            try renderRewindPanel(fa, win, tokens, state, margin_x, comp_w, top_hdr_rows, composer_chrome_from_bottom);
         }
     }
 
@@ -2165,13 +2165,14 @@ pub fn renderApprovalPanel(
     pv_state: *state_mod.ApprovalPreview,
     margin_x: u16,
     comp_w: u16,
+    top_hdr_rows: u16,
     composer_chrome_from_bottom: u16,
 ) !void {
-    const avail_h: u16 = win.height -| (Layout.top_bar_rows + composer_chrome_from_bottom);
+    const avail_h: u16 = win.height -| (top_hdr_rows + composer_chrome_from_bottom);
     if (comp_w < 20 or avail_h < 7) return;
     const preview = pv_state.forApproval(ap.approval_id);
     if (preview != null and pv_state.fullscreen and !ap.deny_note_active) {
-        return renderApprovalFullscreen(fa, win, tokens, ap, pv_state, preview.?, margin_x, comp_w);
+        return renderApprovalFullscreen(fa, win, tokens, ap, pv_state, preview.?, margin_x, comp_w, top_hdr_rows);
     }
     const act_count: usize = if (ap.is_escalation) 3 else 4;
     const has_args: usize = @intFromBool(ap.argsSummary().len > 0);
@@ -2471,7 +2472,7 @@ fn drawApprovalPreviewBody(pw: vaxis.Window, tokens: ThemeTokens, b: ApprovalPre
     }
 }
 
-/// Fullscreen approval preview (`f`): whole area below the top bar; scroll state is clamped here.
+/// Fullscreen approval preview (`f`): whole area below the top session header; scroll state is clamped here.
 fn renderApprovalFullscreen(
     fa: std.mem.Allocator,
     win: vaxis.Window,
@@ -2481,14 +2482,15 @@ fn renderApprovalFullscreen(
     pvw: *const diff_mod.Preview,
     margin_x: u16,
     comp_w: u16,
+    top_hdr_rows: u16,
 ) !void {
-    const h: u16 = win.height -| (Layout.top_bar_rows + 1); // keep the status bar row visible
+    const h: u16 = win.height -| (top_hdr_rows + 1); // keep the top session header (if visible) and status bar row visible
     if (h < 6) return;
     const border_fg = if (ap.is_escalation) tokens.err else tokens.warn;
     const hdr_bg = if (tokens.mode == .no_color) tokens.bg_card else tokens.bg_card_header;
     const mwin = win.child(.{
         .x_off = @intCast(margin_x),
-        .y_off = @intCast(Layout.top_bar_rows),
+        .y_off = @intCast(top_hdr_rows),
         .width = comp_w,
         .height = h,
         .border = .{ .where = .all, .style = .{ .fg = border_fg, .bg = tokens.bg_card }, .glyphs = .single_rounded },
@@ -2527,9 +2529,10 @@ pub fn renderQuestionPanel(
     pq: *const PendingQuestion,
     margin_x: u16,
     comp_w: u16,
+    top_hdr_rows: u16,
     composer_chrome_from_bottom: u16,
 ) !void {
-    const avail_h: u16 = win.height -| (Layout.top_bar_rows + composer_chrome_from_bottom);
+    const avail_h: u16 = win.height -| (top_hdr_rows + composer_chrome_from_bottom);
     if (comp_w < 20 or avail_h < 7) return;
     const inner_w: usize = @max(@as(usize, 12), @as(usize, comp_w) -| 4);
     const q_lines = try wrapTextToWidth(fa, pq.questionText(), inner_w);
@@ -2661,9 +2664,10 @@ pub fn renderRewindPanel(
     state: *TuiAppState,
     margin_x: u16,
     comp_w: u16,
+    top_hdr_rows: u16,
     composer_chrome_from_bottom: u16,
 ) !void {
-    const avail_h: u16 = win.height -| (Layout.top_bar_rows + composer_chrome_from_bottom);
+    const avail_h: u16 = win.height -| (top_hdr_rows + composer_chrome_from_bottom);
     if (comp_w < 20 or avail_h < 7) return;
 
     const max_vis: usize = @min(Layout.slash_popup_max_rows, @as(usize, avail_h -| 6));
