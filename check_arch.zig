@@ -61,12 +61,13 @@ const RULES = [_]FileRule{
     .{ .name = "tui/composer.zig", .allowed_imports = &.{ "std", "theme.zig" }, .require_section_boundary = false },
     .{ .name = "tui/chrome_data.zig", .allowed_imports = &.{"std"}, .require_section_boundary = false },
     .{ .name = "tui/chrome.zig", .allowed_imports = &.{ "std", "vaxis", "theme.zig", "state.zig", "chrome_data.zig" }, .require_section_boundary = false },
+    .{ .name = "tui/sidebar.zig", .allowed_imports = &.{ "std", "vaxis", "theme.zig", "state.zig", "chrome_data.zig" }, .require_section_boundary = false },
     .{ .name = "tui/state.zig", .allowed_imports = &.{ "std", "builtin", "vaxis", "theme.zig", "markdown.zig", "composer.zig", "diff.zig", "chrome_data.zig" }, .require_section_boundary = false },
     .{ .name = "tui/rpc.zig", .allowed_imports = &.{ "std", "../serve.zig", "theme.zig", "markdown.zig", "composer.zig", "state.zig", "chrome_data.zig" }, .require_section_boundary = false },
     .{ .name = "tui/input.zig", .allowed_imports = &.{ "std", "vaxis", "../serve.zig", "theme.zig", "markdown.zig", "composer.zig", "state.zig", "rpc.zig", "layout.zig" }, .require_section_boundary = false },
     .{ .name = "tui/layout.zig", .allowed_imports = &.{ "std", "../mem.zig", "theme.zig", "markdown.zig", "composer.zig", "state.zig", "diff.zig" }, .require_section_boundary = false },
-    .{ .name = "tui/render.zig", .allowed_imports = &.{ "std", "vaxis", "theme.zig", "markdown.zig", "composer.zig", "state.zig", "layout.zig", "diff.zig", "chrome.zig" }, .require_section_boundary = false },
-    .{ .name = "tui/chrome_tests.zig", .allowed_imports = &.{ "std", "vaxis", "../serve.zig", "theme.zig", "state.zig", "rpc.zig", "render.zig", "chrome_data.zig" }, .require_section_boundary = false },
+    .{ .name = "tui/render.zig", .allowed_imports = &.{ "std", "vaxis", "theme.zig", "markdown.zig", "composer.zig", "state.zig", "layout.zig", "diff.zig", "chrome.zig", "sidebar.zig" }, .require_section_boundary = false },
+    .{ .name = "tui/chrome_tests.zig", .allowed_imports = &.{ "std", "vaxis", "../serve.zig", "theme.zig", "state.zig", "rpc.zig", "input.zig", "render.zig", "chrome_data.zig", "chrome.zig", "sidebar.zig" }, .require_section_boundary = false },
     .{ .name = "tui/tests.zig", .allowed_imports = &.{ "std", "vaxis", "../mem.zig", "../serve.zig", "theme.zig", "markdown.zig", "composer.zig", "state.zig", "rpc.zig", "input.zig", "layout.zig", "render.zig", "diff.zig" }, .require_section_boundary = false },
 };
 

@@ -1064,36 +1064,39 @@ test "renderFrame: sticky scrolled user prompt header and unclipped bottom" {
     }
     try h.state.md.feedText(gpa, "FINAL_LINE_END\n");
 
-    // 1. scroll_offset == 0: original user_message at body row 0 (screen row 0, no top bar), no sticky duplicate
+    // 1. scroll_offset == 0: row 0 = Top Session Header Bar, row 1 = user_message, no sticky duplicate
     h.state.auto_scroll = false;
     h.state.timeline_vp.scroll_offset = 0;
     try h.render();
-    const top_row_zero = try extractRowText(gpa, &h.vx.screen, 0);
-    defer gpa.free(top_row_zero);
-    try std.testing.expect(std.mem.indexOf(u8, top_row_zero, "▎> First prompt alpha") != null or std.mem.indexOf(u8, top_row_zero, "▎ > First prompt alpha") != null);
+    const sess_hdr = try extractRowText(gpa, &h.vx.screen, 0);
+    defer gpa.free(sess_hdr);
+    try std.testing.expect(std.mem.indexOf(u8, sess_hdr, "◈ zbit") != null);
+    const top_row_one = try extractRowText(gpa, &h.vx.screen, 1);
+    defer gpa.free(top_row_one);
+    try std.testing.expect(std.mem.indexOf(u8, top_row_one, "▎> First prompt alpha") != null or std.mem.indexOf(u8, top_row_one, "▎ > First prompt alpha") != null);
     try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "Turn #1"));
 
-    // 2. Scrolled into Turn 1 -> sticky Turn #1 header pinned at body row 0 (screen row 0)
+    // 2. Scrolled into Turn 1 -> sticky Turn #1 header docks at row 1 (below Top Session Header Bar)
     h.state.timeline_vp.scroll_offset = 6;
     try h.render();
-    const sticky1 = try extractRowText(gpa, &h.vx.screen, 0);
+    const sticky1 = try extractRowText(gpa, &h.vx.screen, 1);
     defer gpa.free(sticky1);
     try std.testing.expect(std.mem.indexOf(u8, sticky1, "▎ ▸ First prompt alpha") != null);
     try std.testing.expect(std.mem.indexOf(u8, sticky1, "Turn #1") != null);
 
-    // 3. Scrolled into Turn 2 -> sticky switches to Turn #2
+    // 3. Scrolled into Turn 2 -> sticky switches to Turn #2 at row 1
     h.state.timeline_vp.scroll_offset = 30;
     try h.render();
-    const sticky2 = try extractRowText(gpa, &h.vx.screen, 0);
+    const sticky2 = try extractRowText(gpa, &h.vx.screen, 1);
     defer gpa.free(sticky2);
     try std.testing.expect(std.mem.indexOf(u8, sticky2, "▎ ▸ Second prompt beta") != null);
     try std.testing.expect(std.mem.indexOf(u8, sticky2, "Turn #2") != null);
 
-    // 4. Auto-scroll to bottom: sticky Turn #2 shown AND FINAL_LINE_END is unclipped
+    // 4. Auto-scroll to bottom: sticky Turn #2 shown at row 1 AND FINAL_LINE_END is unclipped
     h.state.auto_scroll = true;
     try h.render();
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "FINAL_LINE_END")) != null);
-    const sticky_bot = try extractRowText(gpa, &h.vx.screen, 0);
+    const sticky_bot = try extractRowText(gpa, &h.vx.screen, 1);
     defer gpa.free(sticky_bot);
     try std.testing.expect(std.mem.indexOf(u8, sticky_bot, "Turn #2") != null);
 }
@@ -1341,6 +1344,7 @@ test "tui.view presets collapse semantic categories, separate, and expand cleanl
     const io = std.testing.io;
     var h = try TestRenderHarness.init(gpa, io, 120, 28);
     defer h.deinit();
+    h.state.chrome.sidebar_hidden = true;
     h.state.md.clock_override_ms = 100;
 
     try h.state.md.appendUserMessage(gpa, "multi-tool activity");
@@ -3256,7 +3260,8 @@ test "prose wraps at 110 columns on wide terminals while tool/thinking headers s
         defer gpa.free(txt);
         if (std.mem.indexOf(u8, txt, "wordy") == null or std.mem.indexOf(u8, txt, "> wide") != null) continue;
         rows_with_prose += 1;
-        const trimmed = std.mem.trim(u8, txt, " ");
+        const main_slice = if (std.mem.indexOf(u8, txt, "│")) |bar_idx| txt[0..bar_idx] else txt;
+        const trimmed = std.mem.trim(u8, main_slice, " ");
         try std.testing.expect(trimmed.len <= 110);
     }
     try std.testing.expect(rows_with_prose >= 3);
