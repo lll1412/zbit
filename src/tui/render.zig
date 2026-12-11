@@ -907,7 +907,9 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
         const rows: usize = if (panel_win.height >= 4) panel_win.height - 4 else @max(@as(usize, 1), panel_win.height -| 2);
         const pw: usize = @max(@as(usize, 8), @as(usize, panel_win.width));
 
-        if (state.panel.tab == .config) {
+        if (state.panel.tab == .config and state.cfg_picker != null) {
+            try renderConfigPicker(fa, panel_win, state, tokens, body_top, rows, pw);
+        } else if (state.panel.tab == .config) {
             state.panel.config_vp.total_items = state.panel.config_fields.len;
             state.panel.config_vp.ensureVisible(rows);
 
@@ -1968,5 +1970,47 @@ pub fn renderWrappedSpansRow(
             }
         }
         col +|= seg_w;
+    }
+}
+
+/// A8: Ctrl+P 配置页内的 model / provider 选择器（Enter 打开，Enter 应用，Esc 取消）。
+fn renderConfigPicker(
+    fa: std.mem.Allocator,
+    panel_win: vaxis.Window,
+    state: *TuiAppState,
+    tokens: ThemeTokens,
+    body_top: u16,
+    rows: usize,
+    pw: usize,
+) !void {
+    const pk = &state.cfg_picker.?;
+    const is_model = pk.field == .model;
+    const total = if (is_model) state.models.items.len else state.providers.items.len;
+    pk.vp.total_items = total;
+    const list_rows = if (rows > 1) rows - 1 else 1;
+    pk.vp.ensureVisible(list_rows);
+    const title = try truncateUtf8ToWidth(fa, if (is_model) "  Select model — Enter apply · Esc cancel" else "  Select provider — Enter apply · Esc cancel", pw);
+    _ = panel_win.printSegment(.{
+        .text = title,
+        .style = .{ .fg = tokens.fg_primary, .bg = tokens.bg_surface, .bold = true },
+    }, .{ .row_offset = body_top });
+    var r: usize = 0;
+    while (r < list_rows and pk.vp.scroll_offset + r < total) : (r += 1) {
+        const i = pk.vp.scroll_offset + r;
+        const is_sel = i == pk.vp.selected;
+        const label: []const u8 = if (is_model) blk: {
+            const m = state.models.items[i];
+            break :blk if (m.provider_id.len > 0) try fa.print("{s}  ({s})", .{ m.id, m.provider_id }) else m.id;
+        } else state.providers.items[i].id;
+        const cur = if (is_model) i == state.selected_model_idx else i == state.selected_provider_idx;
+        const txt = try truncateUtf8ToWidth(fa, try fa.print(" {s} {s}{s}", .{ if (is_sel) "▸" else " ", label, if (cur) "  ✓ current" else "" }), pw);
+        const row_st: vaxis.Style = if (is_sel)
+            (if (tokens.mode == .no_color) .{ .reverse = true, .bold = true } else .{ .fg = tokens.fg_primary, .bg = tokens.selection_bg, .bold = true })
+        else
+            tokens.barStyle();
+        const draw_y: u16 = body_top + 1 + @as(u16, @intCast(r));
+        const row_w = panel_win.child(.{ .x_off = 0, .y_off = @intCast(draw_y), .width = panel_win.width, .height = 1 });
+        row_w.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = row_st });
+        _ = row_w.printSegment(.{ .text = txt, .style = row_st }, .{});
     }
 }

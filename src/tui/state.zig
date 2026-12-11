@@ -536,6 +536,14 @@ pub const TuiAppState = struct {
     turn_start_ms: i64 = 0,
     stream_bytes: usize = 0,
     in_paste: bool = false,
+    /// A5: 原文登记表，标记 `[paste #N ...]` 的 N = 下标 + 1（owned，每项 l0 分配）。
+    pastes: std.ArrayList([]u8) = .empty,
+    /// A6: Ctrl+G 请求；由 tui.zig 事件循环在 dispatch 后挂起终端并启动编辑器。
+    editor_requested: bool = false,
+    /// A10: Alt+Enter 本次提交使用的非默认队列模式（仅在 Enter 分支内有效）。
+    submit_mode_override: ?comp.QueueItemMode = null,
+    /// A8: model/provider 选择器（Ctrl+P 配置页内）。
+    cfg_picker: ?comp.ConfigPicker = null,
     notice_buf: [96]u8 = @splat(0),
     notice_len: usize = 0,
     /// Monotonic ms when the current notice was set (0 = unknown → treated as fresh).
@@ -634,6 +642,8 @@ pub const TuiAppState = struct {
 
     pub fn deinit(self: *TuiAppState, alloc: std.mem.Allocator) void {
         if (self.local_tz) |*tz| tz.deinit();
+        self.clearPastes(alloc);
+        self.pastes.deinit(alloc);
         if (self.pending_question) |*pq| pq.deinit(alloc);
         self.clearSessions(alloc);
         self.sessions.deinit(alloc);
@@ -819,6 +829,16 @@ pub const TuiAppState = struct {
             for (items) |it| try self.at_candidates.append(alloc, it);
         }
         kept.deinit(alloc);
+    }
+
+    pub fn clearPastes(self: *TuiAppState, alloc: std.mem.Allocator) void {
+        for (self.pastes.items) |p| alloc.free(p);
+        self.pastes.clearRetainingCapacity();
+    }
+
+    /// 展开标记后的草稿（trim 前）。owned_transfer: 调用方释放。
+    pub fn expandedComposer(self: *const TuiAppState, alloc: std.mem.Allocator) ![]u8 {
+        return comp.expandPasteMarkers(alloc, self.composer.items, @ptrCast(self.pastes.items));
     }
 
     pub fn pushHistory(self: *TuiAppState, alloc: std.mem.Allocator, text: []const u8) !void {
@@ -1267,6 +1287,42 @@ pub fn updateLiveStreamTps(state: *TuiAppState, delta_len: usize) void {
         const est_tok = @max(@as(u64, 1), (state.stream_bytes + (Telemetry.bytes_per_token - 1)) / Telemetry.bytes_per_token);
         state.tok_per_sec = @intCast((est_tok * 1000) / @as(u64, @intCast(dt)));
     }
+}
+
+/// A5: 粘贴事件入口。大粘贴登记并插入原子标记，小粘贴保留换行。
+/// 面板/弹窗打开时退回旧的单行清洗路径。raw_txt 为 borrowed_in_cb。
+pub fn insertPastedText(l0: std.mem.Allocator, state: *TuiAppState, raw_txt: []const u8) !void {
+    if (state.pending_question != null or state.pending_approval != null or state.panel.open or
+        state.queue.focused or state.rewind_panel_open)
+    {
+        return insertSanitizedText(l0, state, raw_txt);
+    }
+    const norm = try comp.normalizePasteText(l0, raw_txt);
+    defer l0.free(norm);
+    if (norm.len == 0) return;
+    if (state.composer.items.len == 0) state.clearPastes(l0);
+    if (comp.pasteIsLarge(norm)) {
+        const owned = try l0.dupe(u8, norm);
+        errdefer l0.free(owned);
+        try state.pastes.append(l0, owned);
+        var mb: [48]u8 = undefined;
+        const marker = comp.formatPasteMarker(&mb, state.pastes.items.len, norm);
+        try state.composer.insertSlice(l0, state.cursor, marker);
+        state.cursor += marker.len;
+    } else {
+        try state.composer.insertSlice(l0, state.cursor, norm);
+        state.cursor += norm.len;
+    }
+    state.history_idx = null;
+    state.slash_popup_dismissed = false;
+    state.slash_popup_vp.selected = 0;
+    state.slash_popup_vp.scroll_offset = 0;
+    state.slash_arg_dismissed = false;
+    state.slash_arg_vp.selected = 0;
+    state.slash_arg_vp.scroll_offset = 0;
+    state.at_popup_dismissed = false;
+    state.at_popup_vp.selected = 0;
+    state.at_popup_vp.scroll_offset = 0;
 }
 
 pub fn insertSanitizedText(l0: std.mem.Allocator, state: *TuiAppState, raw_txt: []const u8) !void {

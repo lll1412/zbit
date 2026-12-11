@@ -161,7 +161,7 @@ pub fn runWithPrompt(
     var reader_stop: std.atomic.Value(bool) = .init(false);
     var ticker_stop: std.atomic.Value(bool) = .init(false);
     var group: std.Io.Group = .init;
-    try group.concurrent(io, rpcReaderTask, .{ client, &loop, &reader_stop });
+    try group.concurrent(io, rpcReaderTask, .{ io, client, &loop, &reader_stop });
     try group.concurrent(io, frameTickerTask, .{ io, &loop, &ticker_stop, &state.ticker_active, &state.tick_pending });
     defer {
         ticker_stop.store(true, .release);
@@ -191,6 +191,11 @@ pub fn runWithPrompt(
             const next_ev = (loop.tryEvent() catch null) orelse break;
             if (next_ev != .rpc_msg and next_ev != .shimmer_tick) state.immediate_render_needed = true;
             try dispatchAppEvent(l0, &vx, tty.writer(), client, &state, next_ev);
+        }
+        if (state.editor_requested) {
+            state.editor_requested = false;
+            runExternalEditor(l0, io, env_map, &vx, &tty, &loop, &state);
+            last_render_ns = 0;
         }
         if (state.mouse_enabled != state.applied_mouse_enabled) {
             vx.setMouseMode(tty.writer(), state.mouse_enabled) catch {};
@@ -378,7 +383,7 @@ fn dispatchAppEvent(
         .paste_end => state.in_paste = false,
         .paste => |txt| {
             defer l0.free(txt);
-            try insertSanitizedText(l0, state, txt);
+            try state_mod.insertPastedText(l0, state, txt);
         },
         .rpc_msg => |msg| {
             defer client.freeMessage(msg);
@@ -413,7 +418,109 @@ fn dispatchAppEvent(
     }
 }
 
-fn rpcReaderTask(client: *serve.Client, loop: *vaxis.Loop(AppEvent), stop_flag: *std.atomic.Value(bool)) void {
+/// A6 (Ctrl+G): 把草稿写入临时文件，挂起 TUI（停输入线程、退出 alt screen、恢复 cooked 模式），
+/// 在 $VISUAL / $EDITOR（缺省 vi）中编辑，再恢复终端并把结果放回输入框。任一步失败都保留原草稿。
+fn runExternalEditor(
+    l0: std.mem.Allocator,
+    io: std.Io,
+    env_map: *std.process.Environ.Map,
+    vx: *vaxis.Vaxis,
+    tty: *vaxis.Tty,
+    loop: *vaxis.Loop(AppEvent),
+    state: *TuiAppState,
+) void {
+    const editor_raw = env_map.get("VISUAL") orelse env_map.get("EDITOR") orelse "vi";
+    const editor = if (std.mem.trim(u8, editor_raw, " \t").len == 0) "vi" else editor_raw;
+
+    const draft = state.expandedComposer(l0) catch {
+        state.setNotice("editor: out of memory");
+        return;
+    };
+    defer l0.free(draft);
+
+    var rnd: [8]u8 = undefined;
+    io.random(&rnd);
+    const tmp_dir = env_map.get("TMPDIR") orelse "/tmp";
+    const path = l0.print("{s}/zbit-edit-{x}.md", .{ std.mem.trimEnd(u8, tmp_dir, "/"), rnd }) catch {
+        state.setNotice("editor: out of memory");
+        return;
+    };
+    defer l0.free(path);
+    std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = path,
+        .data = draft,
+        .flags = .{ .exclusive = true, .permissions = .fromMode(0o600) },
+    }) catch {
+        state.setNotice("editor: cannot create temp file");
+        return;
+    };
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+
+    const cmd = l0.print("{s} \"$@\"", .{editor}) catch {
+        state.setNotice("editor: out of memory");
+        return;
+    };
+    defer l0.free(cmd);
+
+    // 挂起：先停止输入线程，再让出终端。
+    tty_suspended.store(true, .release);
+    loop.stop();
+    vx.resetState(tty.writer()) catch {};
+    tty.writer().flush() catch {};
+    _ = std.os.linux.tcsetattr(tty.fd.handle, .FLUSH, &tty.termios);
+
+    var ok = false;
+    spawn: {
+        var child = std.process.spawn(io, .{
+            .argv = &.{ "/bin/sh", "-c", cmd, "zbit-editor", path },
+        }) catch break :spawn;
+        const term = child.wait(io) catch break :spawn;
+        ok = term.success();
+    }
+
+    // 恢复：raw 模式、alt screen、bracketed paste、鼠标与 kitty 键盘，然后重启输入线程。
+    _ = vaxis.Tty.makeRaw(tty.fd.handle) catch {};
+    vx.enterAltScreen(tty.writer()) catch {};
+    vx.setBracketedPaste(tty.writer(), true) catch {};
+    vx.enableDetectedFeatures(tty.writer()) catch {};
+    vx.sgr = .legacy;
+    vx.setMouseMode(tty.writer(), state.mouse_enabled) catch {};
+    tty.writer().writeAll("\x1b[1 q") catch {};
+    tty.writer().flush() catch {};
+    if (tty.getWinsize()) |ws| {
+        vx.resize(l0, tty.writer(), ws) catch {};
+    } else |_| {}
+    vx.queueRefresh();
+    loop.start() catch {};
+    tty_suspended.store(false, .release);
+    state.immediate_render_needed = true;
+
+    if (!ok) {
+        state.setNotice("editor failed or exited non-zero · draft kept");
+        return;
+    }
+    const edited = std.Io.Dir.cwd().readFileAlloc(io, path, l0, .limited(4 * 1024 * 1024)) catch {
+        state.setNotice("editor: cannot read result · draft kept");
+        return;
+    };
+    defer l0.free(edited);
+    const clean = std.mem.trimEnd(u8, edited, "\r\n");
+    state.composer.clearRetainingCapacity();
+    state.clearPastes(l0);
+    state.composer.appendSlice(l0, clean) catch {
+        state.setNotice("editor: out of memory");
+        return;
+    };
+    state.cursor = state.composer.items.len;
+    state.history_idx = null;
+    state.slash_popup_dismissed = false;
+    state.setNotice("draft updated from editor");
+}
+
+/// A6: 编辑器挂起期间输入队列被关闭；后台任务据此等待重开而不是退出。
+var tty_suspended: std.atomic.Value(bool) = .init(false);
+
+fn rpcReaderTask(io: std.Io, client: *serve.Client, loop: *vaxis.Loop(AppEvent), stop_flag: *std.atomic.Value(bool)) void {
     while (!stop_flag.load(.acquire)) {
         const maybe = client.pollMessage() catch {
             loop.postEvent(.rpc_eof) catch {};
@@ -424,10 +531,17 @@ fn rpcReaderTask(client: *serve.Client, loop: *vaxis.Loop(AppEvent), stop_flag: 
                 client.freeMessage(msg);
                 return;
             }
-            loop.postEvent(.{ .rpc_msg = msg }) catch {
-                client.freeMessage(msg);
-                return;
-            };
+            while (true) {
+                loop.postEvent(.{ .rpc_msg = msg }) catch {
+                    if (tty_suspended.load(.acquire) and !stop_flag.load(.acquire)) {
+                        io.sleep(.fromMilliseconds(20), .awake) catch {};
+                        continue;
+                    }
+                    client.freeMessage(msg);
+                    return;
+                };
+                break;
+            }
         } else {
             loop.postEvent(.rpc_eof) catch {};
             return;
@@ -451,6 +565,7 @@ fn frameTickerTask(
         if (tick_pending.cmpxchgStrong(false, true, .acq_rel, .acquire) == null) {
             const posted = loop.tryPostEvent(.shimmer_tick) catch {
                 tick_pending.store(false, .release);
+                if (tty_suspended.load(.acquire)) continue;
                 return;
             };
             if (!posted) tick_pending.store(false, .release);
