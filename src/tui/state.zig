@@ -253,6 +253,8 @@ pub const VisualRowCacheKey = struct {
     fold_override_gen: u64 = 0,
     active_thinking_tenth: ?u64 = null,
     has_pending_thinking: bool = false,
+    pending_thinking_len: usize = 0,
+    is_running: bool = false,
     valid: bool = false,
 
     pub fn matches(a: VisualRowCacheKey, b: VisualRowCacheKey) bool {
@@ -264,7 +266,9 @@ pub const VisualRowCacheKey = struct {
             a.effective_turn_fold == b.effective_turn_fold and
             a.fold_override_gen == b.fold_override_gen and
             a.active_thinking_tenth == b.active_thinking_tenth and
-            a.has_pending_thinking == b.has_pending_thinking;
+            a.has_pending_thinking == b.has_pending_thinking and
+            a.pending_thinking_len == b.pending_thinking_len and
+            a.is_running == b.is_running;
     }
 };
 
@@ -286,6 +290,7 @@ pub const VisualRowCache = struct {
     tail_generation: u64 = std.math.maxInt(u64),
     tail_body_w: usize = 0,
     tail_card_w: u16 = 0,
+    tail_working_tenth: ?u64 = null,
     tail_valid: bool = false,
 
     pub fn invalidate(self: *VisualRowCache) void {

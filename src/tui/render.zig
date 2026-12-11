@@ -205,35 +205,35 @@ fn renderTimelineActivityBar(
         const base_st: vaxis.Style = .{ .fg = tokens.fg_secondary, .bg = tokens.bg_canvas, .italic = true };
         const clipped = try truncateUtf8ToWidth(fa, shown_txt, text_budget);
         renderShimmerText(body, clipped, base_st, tokens, state.shimmer_enabled, state.shimmer_phase, row, card_x);
-    } else if (std.mem.indexOf(u8, shown_txt, "◈ Activity")) |dia_idx| {
+    } else if (std.mem.startsWith(u8, shown_txt, "▸ ") or
+        std.mem.startsWith(u8, shown_txt, "▾ ") or
+        std.mem.startsWith(u8, shown_txt, "✕ "))
+    {
         const clipped = try truncateUtf8ToWidth(fa, shown_txt, text_budget);
         var col: u16 = card_x;
-        const pfx = clipped[0..@min(dia_idx, clipped.len)];
         const lead_fg = if (vr.level == 2) tokens.err else tokens.fg_secondary;
+        const glyph_len = @min(@as(usize, 4), clipped.len); // 3-byte indicator + space
+        const pfx = clipped[0..glyph_len];
         _ = body.printSegment(.{ .text = pfx, .style = .{ .fg = lead_fg, .bg = tokens.bg_canvas, .bold = true } }, .{ .row_offset = row, .col_offset = col });
         col +|= body.gwidth(pfx);
-        if (dia_idx + 3 <= clipped.len) {
-            _ = body.printSegment(.{ .text = "◈", .style = .{ .fg = lead_fg, .bg = tokens.bg_canvas, .bold = true } }, .{ .row_offset = row, .col_offset = col });
-            col +|= 1;
-            const after_dia = clipped[dia_idx + 3 ..];
-            if (std.mem.indexOf(u8, after_dia, " · ")) |sep_i| {
-                const lbl = after_dia[0..sep_i];
-                _ = body.printSegment(.{ .text = lbl, .style = .{ .fg = if (vr.level == 2) tokens.err else tokens.fg_primary, .bg = tokens.bg_canvas, .bold = true } }, .{ .row_offset = row, .col_offset = col });
-                col +|= body.gwidth(lbl);
-                var it = std.mem.splitSequence(u8, after_dia[sep_i + " · ".len ..], " · ");
-                while (it.next()) |seg| {
+        if (glyph_len < clipped.len) {
+            const rest = clipped[glyph_len..];
+            var it = std.mem.splitSequence(u8, rest, " · ");
+            var sidx: usize = 0;
+            while (it.next()) |seg| : (sidx += 1) {
+                if (sidx > 0) {
                     _ = body.printSegment(.{ .text = " · ", .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_canvas } }, .{ .row_offset = row, .col_offset = col });
                     col +|= 3;
-                    const is_fail = std.mem.indexOf(u8, seg, "failed") != null;
-                    const seg_st: vaxis.Style = if (is_fail)
-                        .{ .fg = tokens.err, .bg = tokens.bg_canvas, .bold = true }
-                    else
-                        .{ .fg = tokens.fg_muted, .bg = tokens.bg_canvas, .italic = true };
-                    _ = body.printSegment(.{ .text = seg, .style = seg_st }, .{ .row_offset = row, .col_offset = col });
-                    col +|= body.gwidth(seg);
                 }
-            } else {
-                _ = body.printSegment(.{ .text = after_dia, .style = .{ .fg = if (vr.level == 2) tokens.err else tokens.fg_primary, .bg = tokens.bg_canvas, .bold = true } }, .{ .row_offset = row, .col_offset = col });
+                const is_fail = std.mem.indexOf(u8, seg, "failed") != null;
+                const seg_st: vaxis.Style = if (is_fail)
+                    .{ .fg = tokens.err, .bg = tokens.bg_canvas, .bold = true }
+                else if (sidx == 0)
+                    .{ .fg = if (vr.level == 2) tokens.err else tokens.fg_secondary, .bg = tokens.bg_canvas }
+                else
+                    .{ .fg = tokens.fg_muted, .bg = tokens.bg_canvas, .italic = true };
+                _ = body.printSegment(.{ .text = seg, .style = seg_st }, .{ .row_offset = row, .col_offset = col });
+                col +|= body.gwidth(seg);
             }
         }
     } else {
@@ -577,13 +577,12 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
         return;
     }
 
-    // 1. Bottom status bar (last row): spinner + `model · effort · perm`, center scroll/notice, right `ctx ▓▓░░ % · cache · tok/s`
-    try renderStatusBar(fa, win, tokens, state);
-
-    // 2. Wide-screen collapsible right sidebar & 1-row Top Session Header Bar (non-empty transcript)
+    // 1. Wide-screen collapsible right sidebar & unified bottom status bar
     const sidebar_w: u16 = sidebar.sidebarWidth(win.width, win.height, state);
     const main_w: u16 = win.width - sidebar_w;
     const sidebar_visible: bool = (sidebar_w > 0);
+    try renderStatusBar(fa, win, tokens, state, sidebar_visible);
+
     if (sidebar_visible) {
         const side_win = win.child(.{
             .x_off = @intCast(main_w),
@@ -599,15 +598,17 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
         try sidebar.renderSessionHeader(fa, hdr_win, tokens, state, win.width >= sidebar.min_screen_width);
     }
 
-    // 3. Adaptive framed state-aware composer card (hidden when Data/Approval/Question/Rewind panel is open)
-    const margin_x: u16 = if (main_w > Layout.min_margin_width) Layout.composer_margin_x else 0;
-    const comp_w: u16 = main_w - (margin_x * 2);
+    // 3. Full-width docked composer card (x=0, width=main_w, flush onto status bar) + inset timeline
+    const tl_margin_x: u16 = if (main_w > Layout.min_margin_width) Layout.composer_margin_x else 0;
+    const tl_w: u16 = main_w - (tl_margin_x * 2);
+    const comp_x: u16 = 0;
+    const comp_w: u16 = main_w;
     const has_bottom_panel: bool = (state.panel.open or state.pending_approval != null or state.pending_question != null or state.rewind_panel_open) and
         win.height >= Layout.panel_min_screen_height;
     const show_composer: bool = !has_bottom_panel;
 
     const use_comp_gaps = (win.height >= Layout.composer_gap_min_height);
-    const comp_bot_gap: u16 = if (use_comp_gaps) Layout.composer_bottom_gap else 0;
+    const comp_bot_gap: u16 = 0;
     const comp_top_gap: u16 = if (use_comp_gaps) Layout.composer_top_gap else 0;
     const comp_pad_y: u16 = if (win.height >= Layout.composer_pad_min_height) Layout.composer_pad_y else 0;
 
@@ -620,13 +621,12 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
             win,
             tokens,
             state,
-            margin_x,
+            comp_x,
             comp_w,
             top_hdr_rows,
             comp_bot_gap,
             comp_top_gap,
             comp_pad_y,
-            sidebar_visible,
         );
         composer_chrome_from_bottom = Layout.bottom_bar_rows + comp_bot_gap + comp_total_rows + comp_top_gap;
         dynamic_chrome_rows = top_hdr_rows + composer_chrome_from_bottom;
@@ -646,7 +646,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
 
     if (has_strip and win.height > dynamic_chrome_rows) {
         const strip_y: i17 = @intCast(win.height - composer_chrome_from_bottom - 1);
-        const strip_win = win.child(.{ .x_off = @intCast(margin_x), .y_off = strip_y, .width = comp_w, .height = 1 });
+        const strip_win = win.child(.{ .x_off = @intCast(comp_x), .y_off = strip_y, .width = comp_w, .height = 1 });
         strip_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.barStyle() });
         if (!state.queue.focused) {
             try chrome.renderPill(fa, strip_win, tokens, state);
@@ -672,8 +672,8 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
     for (&state.visible_hits) |*vh| vh.clear();
     state.visible_hit_top_y = top_hdr_rows;
     state.visible_hit_rows = 0;
-    state.visible_body_x0 = margin_x;
-    state.visible_body_x1 = margin_x +| comp_w;
+    state.visible_body_x0 = tl_margin_x;
+    state.visible_body_x1 = tl_margin_x +| tl_w;
 
     var has_visible_shimmer = false;
     const body_h: u16 = if (win.height > dynamic_chrome_rows + strip_rows) win.height - (dynamic_chrome_rows + strip_rows) else 0;
@@ -681,8 +681,8 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
         state.last_body_rows = body_h;
         state.visible_hit_rows = @min(@as(usize, body_h), state.visible_hits.len);
         const body = win.child(.{ .x_off = 0, .y_off = top_hdr_rows, .width = main_w, .height = body_h });
-        const card_x: u16 = margin_x;
-        const card_w: u16 = comp_w;
+        const card_x: u16 = tl_margin_x;
+        const card_w: u16 = tl_w;
         const body_text_w: usize = @max(@as(usize, 8), @as(usize, card_w) -| 2);
 
         const active_thinking_tenth: ?u64 = if (state.md.activeThinkingElapsedMs()) |ms|
@@ -699,6 +699,8 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
             .fold_override_gen = state.fold_override_gen,
             .active_thinking_tenth = active_thinking_tenth,
             .has_pending_thinking = has_pending_thinking,
+            .pending_thinking_len = if (has_pending_thinking) state.md.line_buf.items.len else 0,
+            .is_running = state.is_running,
             .valid = true,
         };
         if (state.row_cache.key.matches(cache_key)) {
@@ -713,7 +715,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
 
         const total = committed_rows.len + tail_rows.len;
         state.timeline_vp.total_items = total;
-        if (total == 0 and chrome.welcomeVisible(state)) try chrome.renderWelcome(fa, body, tokens, state, card_x, card_w);
+        if (total == 0 and chrome.welcomeVisible(state)) try chrome.renderWelcome(fa, body, tokens, state, card_x, card_w, sidebar_visible);
         const probe_off: usize = if (state.auto_scroll)
             total -| body_h
         else if (total > body_h)
@@ -906,8 +908,8 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
         }
     }
 
-    state.shimmer_active.store(has_visible_shimmer and state.shimmer_enabled and tokens.mode != .no_color, .release);
-    state.ticker_active.store(state.pacer.hasPending() or state.shimmer_active.load(.acquire), .release);
+    state.shimmer_active.store((has_visible_shimmer or state.is_running) and state.shimmer_enabled and tokens.mode != .no_color, .release);
+    state.ticker_active.store(state.pacer.hasPending() or state.shimmer_active.load(.acquire) or state.is_running, .release);
 
     // 5a. `@` reference autocomplete popup flush above composer
     if (isAtPopupOpen(state) and win.height >= Layout.slash_popup_min_screen_height) {
@@ -922,14 +924,14 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                 const pop_h: u16 = @intCast(vis_rows + Layout.panel_border_rows);
                 const pop_y: i17 = @intCast(win.height - popup_anchor_from_bottom - pop_h);
                 const pop_win = win.child(.{
-                    .x_off = @intCast(margin_x),
+                    .x_off = @intCast(comp_x),
                     .y_off = pop_y,
                     .width = comp_w,
                     .height = pop_h,
                     .border = .{ .where = .all, .style = .{ .fg = tokens.border_focus, .bg = tokens.bg_card }, .glyphs = .single_rounded },
                 });
                 pop_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.cardStyle() });
-                try renderPopupCounterBadge(fa, win, margin_x, comp_w, pop_y, state.at_popup_vp.selected, mcount, tokens);
+                try renderPopupCounterBadge(fa, win, comp_x, comp_w, pop_y, state.at_popup_vp.selected, mcount, tokens);
                 const inner_w: u16 = @max(@as(u16, 4), pop_win.width);
                 var r: usize = 0;
                 while (r < vis_rows and state.at_popup_vp.scroll_offset + r < mcount) : (r += 1) {
@@ -989,14 +991,14 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
             const pop_h: u16 = @intCast(vis_rows + Layout.panel_border_rows);
             const pop_y: i17 = @intCast(win.height - popup_anchor_from_bottom - pop_h);
             const pop_win = win.child(.{
-                .x_off = @intCast(margin_x),
+                .x_off = @intCast(comp_x),
                 .y_off = pop_y,
                 .width = comp_w,
                 .height = pop_h,
                 .border = .{ .where = .all, .style = .{ .fg = tokens.border_focus, .bg = tokens.bg_card }, .glyphs = .single_rounded },
             });
             pop_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.cardStyle() });
-            try renderPopupCounterBadge(fa, win, margin_x, comp_w, pop_y, state.slash_popup_vp.selected, mcount, tokens);
+            try renderPopupCounterBadge(fa, win, comp_x, comp_w, pop_y, state.slash_popup_vp.selected, mcount, tokens);
             const inner_w: u16 = @max(@as(u16, 4), pop_win.width);
             var r: usize = 0;
             while (r < vis_rows and state.slash_popup_vp.scroll_offset + r < mcount) : (r += 1) {
@@ -1067,14 +1069,14 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
             const pop_h: u16 = @intCast(vis_rows + Layout.panel_border_rows);
             const pop_y: i17 = @intCast(win.height - popup_anchor_from_bottom - pop_h);
             const pop_win = win.child(.{
-                .x_off = @intCast(margin_x),
+                .x_off = @intCast(comp_x),
                 .y_off = pop_y,
                 .width = comp_w,
                 .height = pop_h,
                 .border = .{ .where = .all, .style = .{ .fg = tokens.border_focus, .bg = tokens.bg_card }, .glyphs = .single_rounded },
             });
             pop_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.cardStyle() });
-            try renderPopupCounterBadge(fa, win, margin_x, comp_w, pop_y, state.slash_arg_vp.selected, opts.len, tokens);
+            try renderPopupCounterBadge(fa, win, comp_x, comp_w, pop_y, state.slash_arg_vp.selected, opts.len, tokens);
             const inner_w: usize = @max(@as(usize, 8), pop_win.width);
             var r: usize = 0;
             while (r < vis_rows and state.slash_arg_vp.scroll_offset + r < opts.len) : (r += 1) {
@@ -1131,7 +1133,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
             const pop_h: u16 = 1 + Layout.panel_border_rows;
             const pop_y: i17 = @intCast(win.height - popup_anchor_from_bottom - pop_h);
             const pop_win = win.child(.{
-                .x_off = @intCast(margin_x),
+                .x_off = @intCast(comp_x),
                 .y_off = pop_y,
                 .width = comp_w,
                 .height = pop_h,
@@ -1150,7 +1152,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
         const ph: u16 = @min(state.panel.fixed_height, win.height -| (top_hdr_rows + composer_chrome_from_bottom));
         const py: i17 = @intCast(win.height - composer_chrome_from_bottom - ph);
         const panel_win = win.child(.{
-            .x_off = @intCast(margin_x),
+            .x_off = @intCast(comp_x),
             .y_off = py,
             .width = comp_w,
             .height = ph,
@@ -1248,11 +1250,11 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
     // 7. Bottom-docked interactive panels (Question, Approval/Escalation, Rewind — covering composer cleanly like Ctrl+P)
     if (win.height >= Layout.panel_min_screen_height) {
         if (state.pending_question) |*pq| {
-            try renderQuestionPanel(fa, win, tokens, pq, margin_x, comp_w, top_hdr_rows, composer_chrome_from_bottom);
+            try renderQuestionPanel(fa, win, tokens, pq, comp_x, comp_w, top_hdr_rows, composer_chrome_from_bottom);
         } else if (state.pending_approval) |*ap| {
-            try renderApprovalPanel(fa, win, tokens, ap, &state.approval_preview, margin_x, comp_w, top_hdr_rows, composer_chrome_from_bottom);
+            try renderApprovalPanel(fa, win, tokens, ap, &state.approval_preview, comp_x, comp_w, top_hdr_rows, composer_chrome_from_bottom);
         } else if (state.rewind_panel_open) {
-            try renderRewindPanel(fa, win, tokens, state, margin_x, comp_w, top_hdr_rows, composer_chrome_from_bottom);
+            try renderRewindPanel(fa, win, tokens, state, comp_x, comp_w, top_hdr_rows, composer_chrome_from_bottom);
         }
     }
 
@@ -1619,170 +1621,18 @@ const RUN_HINT_TIER2 = [_]KeycapPair{
     .{ .key = "Esc", .action = "stop", .warn_key = true },
 };
 
-fn keycapTierWidth(pairs: []const KeycapPair) usize {
-    if (pairs.len == 0) return 0;
-    var w: usize = 0;
+fn formatKeycapTier(fa: std.mem.Allocator, pairs: []const KeycapPair) ![]const u8 {
+    if (pairs.len == 0) return "";
+    var out: std.Io.Writer.Allocating = .init(fa);
+    errdefer out.deinit();
     for (pairs, 0..) |p, idx| {
-        if (idx > 0) w += 3; // " · "
-        w += utf8DisplayWidth(p.key) + 1 + utf8DisplayWidth(p.action);
+        if (idx > 0) try out.writer.writeAll(" · ");
+        try out.writer.writeAll(p.key);
+        try out.writer.writeByte(' ');
+        try out.writer.writeAll(p.action);
     }
-    return w;
-}
-
-pub const ComposerMetaPlan = struct {
-    left_tier: u8, // 0: perm+dots+effort+model, 1: perm+dots+effort, 2: perm+dots, 3: perm
-    right_tier: u8, // index into hint tiers; last = empty
-    left_w: usize,
-    right_w: usize,
-};
-
-/// Plans the composer bottom metadata row without overlap at any width down to 12 cols.
-pub fn planComposerMetaBar(
-    avail_w: usize,
-    left_widths: [4]usize,
-    right_widths: []const usize, // ordered richest -> 0 (empty at last index)
-) ComposerMetaPlan {
-    const empty_ri: u8 = @intCast(right_widths.len - 1);
-    const max_non_empty_ri: usize = if (right_widths.len > 1) right_widths.len - 2 else 0;
-
-    // 1. Keep full left (with model if sidebar hidden) while degrading right hints down to shortest non-empty hint.
-    var ri: usize = 0;
-    while (ri <= max_non_empty_ri and right_widths.len > 1) : (ri += 1) {
-        const lw = left_widths[0];
-        const rw = right_widths[ri];
-        const gap: usize = if (rw > 0) 2 else 0;
-        if (lw + gap + rw <= avail_w) {
-            return .{ .left_tier = 0, .right_tier = @intCast(ri), .left_w = lw, .right_w = rw };
-        }
-    }
-
-    // 2. Degrade left (drop model, then effort text, then dots) paired with the richest non-empty right hint that fits.
-    for ([_]u8{ 1, 2, 3 }) |li| {
-        const min_ri: usize = if (max_non_empty_ri >= 1 and li == 1) max_non_empty_ri - 1 else max_non_empty_ri;
-        var rj: usize = min_ri;
-        while (rj <= max_non_empty_ri and right_widths.len > 1) : (rj += 1) {
-            const lw = left_widths[li];
-            const rw = right_widths[rj];
-            const gap: usize = if (rw > 0) 2 else 0;
-            if (lw + gap + rw <= avail_w) {
-                return .{ .left_tier = li, .right_tier = @intCast(rj), .left_w = lw, .right_w = rw };
-            }
-        }
-    }
-
-    // 3. Extremely narrow: drop right hints, keep richest fitting left tier.
-    for ([_]u8{ 0, 1, 2, 3 }) |li| {
-        if (left_widths[li] <= avail_w) {
-            return .{ .left_tier = li, .right_tier = empty_ri, .left_w = left_widths[li], .right_w = 0 };
-        }
-    }
-    return .{ .left_tier = 3, .right_tier = empty_ri, .left_w = left_widths[3], .right_w = 0 };
-}
-
-fn renderComposerMetaBar(
-    fa: std.mem.Allocator,
-    meta_win: vaxis.Window,
-    tokens: ThemeTokens,
-    state: *const TuiAppState,
-    rail_fg: vaxis.Color,
-    sidebar_visible: bool,
-) !void {
-    const hdr_bg = tokens.bg_card_header;
-    const base_st: vaxis.Style = .{ .fg = tokens.fg_secondary, .bg = hdr_bg };
-    meta_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = base_st });
-    if (meta_win.width == 0) return;
-
-    _ = meta_win.printSegment(.{
-        .text = "┃",
-        .style = .{ .fg = rail_fg, .bg = hdr_bg, .bold = true },
-    }, .{ .col_offset = 0 });
-    if (meta_win.width <= 3) return;
-
-    const perm_str = state.panel.currentPerm();
-    const perm_badge = permBadgeStr(perm_str);
-    const effort_str = state.activeEffortStr();
-    const dots = effortDotsStr(effort_str);
-    const raw_short = if (!sidebar_visible) shortModelName(state.activeModel()) else "";
-    const short_model = if (raw_short.len > 0) try truncateUtf8ToWidth(fa, raw_short, 24) else "";
-
-    const perm_w = utf8DisplayWidth(perm_badge);
-    const dots_w = utf8DisplayWidth(dots);
-    const eff_w = utf8DisplayWidth(effort_str);
-    const model_w = utf8DisplayWidth(short_model);
-
-    const w3 = perm_w;
-    const w2 = perm_w + 1 + dots_w;
-    const w1 = w2 + 1 + eff_w;
-    const w0 = if (model_w > 0) w1 + 3 + model_w else w1;
-
-    const idle_tiers = [_][]const KeycapPair{ &IDLE_HINT_TIER0, &IDLE_HINT_TIER1, &IDLE_HINT_TIER2, &IDLE_HINT_TIER3, &.{} };
-    const run_tiers = [_][]const KeycapPair{ &RUN_HINT_TIER0, &RUN_HINT_TIER1, &RUN_HINT_TIER2, &.{} };
-    const tiers: []const []const KeycapPair = if (state.is_running) &run_tiers else &idle_tiers;
-
-    var r_widths_buf: [5]usize = undefined;
-    for (tiers, 0..) |t, idx| {
-        r_widths_buf[idx] = keycapTierWidth(t);
-    }
-    const right_widths = r_widths_buf[0..tiers.len];
-
-    const start_col: u16 = 2;
-    const avail_w: usize = @as(usize, meta_win.width) -| 3; // col 0 = rail, col 1 = space, col width-1 = trailing space
-    const plan = planComposerMetaBar(avail_w, .{ w0, w1, w2, w3 }, right_widths);
-
-    // Draw left metadata segments
-    var col: u16 = start_col;
-    const perm_st: vaxis.Style = if (tokens.mode == .no_color)
-        .{ .bold = true }
-    else
-        .{ .fg = tokens.permColor(perm_str), .bg = tokens.permSoftBg(perm_str), .bold = true };
-    const shown_perm = if (perm_w > avail_w) try truncateUtf8ToWidth(fa, perm_badge, avail_w) else perm_badge;
-    _ = meta_win.printSegment(.{ .text = shown_perm, .style = perm_st }, .{ .col_offset = col });
-    col +|= meta_win.gwidth(shown_perm);
-
-    if (plan.left_tier <= 2 and col + 1 < meta_win.width) {
-        col += 1;
-        const dots_st: vaxis.Style = if (tokens.mode == .no_color)
-            .{ .bold = true }
-        else
-            .{ .fg = tokens.effortColor(effort_str), .bg = hdr_bg, .bold = true };
-        _ = meta_win.printSegment(.{ .text = dots, .style = dots_st }, .{ .col_offset = col });
-        col +|= meta_win.gwidth(dots);
-    }
-    if (plan.left_tier <= 1 and col + 1 < meta_win.width) {
-        col += 1;
-        _ = meta_win.printSegment(.{ .text = effort_str, .style = base_st }, .{ .col_offset = col });
-        col +|= meta_win.gwidth(effort_str);
-    }
-    if (plan.left_tier == 0 and short_model.len > 0 and col + 3 < meta_win.width) {
-        const sep_st: vaxis.Style = .{ .fg = tokens.fg_muted, .bg = hdr_bg };
-        _ = meta_win.printSegment(.{ .text = " · ", .style = sep_st }, .{ .col_offset = col });
-        col +|= 3;
-        _ = meta_win.printSegment(.{ .text = short_model, .style = sep_st }, .{ .col_offset = col });
-    }
-
-    // Draw right contextual keycap hints
-    const chosen_hints = tiers[plan.right_tier];
-    if (chosen_hints.len > 0 and meta_win.width > plan.right_w + 1) {
-        var rcol: u16 = @intCast(@as(usize, meta_win.width) - 1 - plan.right_w);
-        const muted_st: vaxis.Style = .{ .fg = tokens.fg_muted, .bg = hdr_bg };
-        for (chosen_hints, 0..) |pair, idx| {
-            if (idx > 0) {
-                _ = meta_win.printSegment(.{ .text = " · ", .style = muted_st }, .{ .col_offset = rcol });
-                rcol +|= 3;
-            }
-            const key_fg = if (pair.warn_key) tokens.warn else tokens.fg_secondary;
-            const key_st: vaxis.Style = if (tokens.mode == .no_color)
-                .{ .bold = true }
-            else
-                .{ .fg = key_fg, .bg = hdr_bg, .bold = true };
-            _ = meta_win.printSegment(.{ .text = pair.key, .style = key_st }, .{ .col_offset = rcol });
-            rcol +|= meta_win.gwidth(pair.key);
-            _ = meta_win.printSegment(.{ .text = " ", .style = muted_st }, .{ .col_offset = rcol });
-            rcol +|= 1;
-            _ = meta_win.printSegment(.{ .text = pair.action, .style = muted_st }, .{ .col_offset = rcol });
-            rcol +|= meta_win.gwidth(pair.action);
-        }
-    }
+    try out.writer.writeByte(' ');
+    return out.toOwnedSlice();
 }
 
 /// Renders the elevated state-aware composer card and returns its total height in rows.
@@ -1797,7 +1647,6 @@ pub fn renderComposerCard(
     comp_bot_gap: u16,
     comp_top_gap: u16,
     comp_pad_y: u16,
-    sidebar_visible: bool,
 ) !u16 {
     var comp_lines: std.ArrayList([]const u8) = .empty;
     {
@@ -1863,10 +1712,12 @@ pub fn renderComposerCard(
                 }, .{ .row_offset = 0, .col_offset = 1 });
             }
         }
-        const meta_row: u16 = comp_pad_y + comp_text_rows;
-        if (meta_row < comp_win.height) {
-            const meta_win = comp_win.child(.{ .x_off = 0, .y_off = @intCast(meta_row), .width = comp_w, .height = 1 });
-            try renderComposerMetaBar(fa, meta_win, tokens, state, rail_fg, sidebar_visible);
+        const pad_row: u16 = comp_pad_y + comp_text_rows;
+        if (pad_row < comp_win.height and comp_w > 0) {
+            _ = comp_win.printSegment(.{
+                .text = "┃",
+                .style = .{ .fg = rail_fg, .bg = tokens.bg_card, .bold = true },
+            }, .{ .row_offset = pad_row, .col_offset = 0 });
         }
     }
 
@@ -1960,12 +1811,13 @@ pub fn renderComposerCard(
     return comp_total_rows;
 }
 
-/// Renders the bottom telemetry/status bar with spinner when running, mini context meter, and zero-overlap layout.
+/// Renders the unified bottom status bar cleanly without duplicating sidebar telemetry.
 pub fn renderStatusBar(
     fa: std.mem.Allocator,
     win: vaxis.Window,
     tokens: ThemeTokens,
     state: *const TuiAppState,
+    sidebar_visible: bool,
 ) !void {
     const bot_y: i17 = @intCast(win.height - Layout.bottom_bar_rows);
     const bot_bar = win.child(.{ .x_off = 0, .y_off = bot_y, .width = win.width, .height = Layout.bottom_bar_rows });
@@ -1978,22 +1830,39 @@ pub fn renderStatusBar(
     else
         state.activeModel();
     const effort_str = state.activeEffortStr();
+    const dots = effortDotsStr(effort_str);
     const perm_str = state.panel.currentPerm();
+    const perm_badge = permBadgeStr(perm_str);
     const spin: ?[]const u8 = if (state.is_running)
         BRAILLE_SPINNER_FRAMES[state.shimmer_phase % BRAILLE_SPINNER_FRAMES.len]
     else
         null;
 
-    // Left degrades: [spinner] model · effort · perm → [spinner] model · perm → [spinner] model
-    const left_variants = [_][]const u8{
+    // Left variants:
+    // - sidebar open:   [sp ] [PERM] · dots effort -> [sp ] [PERM] · dots -> [sp ] [PERM]
+    // - sidebar hidden: [sp ] [PERM] · effort · model -> [sp ] [PERM] · model -> [sp ] model
+    const left_variants = if (sidebar_visible) [_][]const u8{
         if (spin) |sp|
-            try fa.print(" {s} {s} · {s} · {s}", .{ sp, model_label, effort_str, perm_str })
+            try fa.print(" {s} {s} · {s} {s}", .{ sp, perm_badge, dots, effort_str })
         else
-            try fa.print(" {s} · {s} · {s}", .{ model_label, effort_str, perm_str }),
+            try fa.print(" {s} · {s} {s}", .{ perm_badge, dots, effort_str }),
         if (spin) |sp|
-            try fa.print(" {s} {s} · {s}", .{ sp, model_label, perm_str })
+            try fa.print(" {s} {s} · {s}", .{ sp, perm_badge, dots })
         else
-            try fa.print(" {s} · {s}", .{ model_label, perm_str }),
+            try fa.print(" {s} · {s}", .{ perm_badge, dots }),
+        if (spin) |sp|
+            try fa.print(" {s} {s}", .{ sp, perm_badge })
+        else
+            try fa.print(" {s}", .{perm_badge}),
+    } else [_][]const u8{
+        if (spin) |sp|
+            try fa.print(" {s} {s} · {s} · {s}", .{ sp, perm_badge, effort_str, model_label })
+        else
+            try fa.print(" {s} · {s} · {s}", .{ perm_badge, effort_str, model_label }),
+        if (spin) |sp|
+            try fa.print(" {s} {s} · {s}", .{ sp, perm_badge, model_label })
+        else
+            try fa.print(" {s} · {s}", .{ perm_badge, model_label }),
         if (spin) |sp|
             try fa.print(" {s} {s}", .{ sp, model_label })
         else
@@ -2022,8 +1891,17 @@ pub fn renderStatusBar(
     else
         ctx_compact;
 
-    // Right degrades: full ctx · cache · tok/s → compact ctx · cache · tok/s → compact ctx · cache → compact ctx → tiny meter → hidden
-    const right_variants = [_][]const u8{
+    const idle_tiers = [_][]const KeycapPair{ &IDLE_HINT_TIER0, &IDLE_HINT_TIER1, &IDLE_HINT_TIER2, &IDLE_HINT_TIER3, &.{} };
+    const run_tiers = [_][]const KeycapPair{ &RUN_HINT_TIER0, &RUN_HINT_TIER1, &RUN_HINT_TIER2, &.{} };
+    const hint_tiers: []const []const KeycapPair = if (state.is_running) &run_tiers else &idle_tiers;
+
+    var hint_strings_buf: [5][]const u8 = undefined;
+    if (sidebar_visible) {
+        for (hint_tiers, 0..) |t, idx| {
+            hint_strings_buf[idx] = try formatKeycapTier(fa, t);
+        }
+    }
+    const telemetry_variants = [_][]const u8{
         try fa.print("{s} · cache {d}% · {d} tok/s ", .{ ctx_full, state.kv_pct, state.tok_per_sec }),
         try fa.print("{s} · cache {d}% · {d} tok/s ", .{ ctx_compact, state.kv_pct, state.tok_per_sec }),
         try fa.print("{s} · cache {d}% ", .{ ctx_compact, state.kv_pct }),
@@ -2031,6 +1909,10 @@ pub fn renderStatusBar(
         try fa.print("{s} ", .{ctx_tiny}),
         "",
     };
+    const right_variants: []const []const u8 = if (sidebar_visible)
+        hint_strings_buf[0..hint_tiers.len]
+    else
+        &telemetry_variants;
 
     const is_scrolled = !state.auto_scroll and state.timeline_vp.total_items > state.last_body_rows;
     const notice = state.notice();
@@ -2051,9 +1933,9 @@ pub fn renderStatusBar(
     else
         &.{};
 
-    const plan = try planStatusBar(fa, win.width, &left_variants, &right_variants, mid_variants);
+    const plan = try planStatusBar(fa, win.width, &left_variants, right_variants, mid_variants);
 
-    // Print left telemetry with semantic coloring preserving exact plan.left columns
+    // Print left segments with semantic coloring preserving exact plan.left columns
     {
         var col: u16 = 0;
         var rest = plan.left;
@@ -2078,35 +1960,67 @@ pub fn renderStatusBar(
         if (std.mem.indexOf(u8, rest, "…") != null or tokens.mode == .no_color) {
             _ = bot_bar.printSegment(.{ .text = rest, .style = tokens.barStyle() }, .{ .col_offset = col });
         } else {
-            var parts: [3][]const u8 = undefined;
-            var n_parts: usize = 0;
             var it = std.mem.splitSequence(u8, rest, " · ");
-            while (it.next()) |seg| {
-                if (n_parts < parts.len) {
-                    parts[n_parts] = seg;
-                    n_parts += 1;
-                }
-            }
-            for (parts[0..n_parts], 0..) |seg, pidx| {
+            var pidx: usize = 0;
+            while (it.next()) |seg| : (pidx += 1) {
                 if (pidx > 0) {
                     _ = bot_bar.printSegment(.{ .text = " · ", .style = tokens.barStyle() }, .{ .col_offset = col });
                     col +|= 3;
                 }
-                const st: vaxis.Style = if (pidx == 0)
-                    .{ .fg = tokens.fg_primary, .bg = tokens.bg_surface }
-                else if (n_parts == 3 and pidx == 1)
-                    .{ .fg = tokens.effortColor(effort_str), .bg = tokens.bg_surface }
-                else
-                    .{ .fg = tokens.permColor(perm_str), .bg = tokens.bg_surface, .bold = true };
-                _ = bot_bar.printSegment(.{ .text = seg, .style = st }, .{ .col_offset = col });
-                col +|= bot_bar.gwidth(seg);
+                if (std.mem.startsWith(u8, seg, "[")) {
+                    const pst: vaxis.Style = .{ .fg = tokens.permColor(perm_str), .bg = tokens.bg_surface, .bold = true };
+                    _ = bot_bar.printSegment(.{ .text = seg, .style = pst }, .{ .col_offset = col });
+                    col +|= bot_bar.gwidth(seg);
+                } else if (std.mem.startsWith(u8, seg, dots)) {
+                    const dst: vaxis.Style = .{ .fg = tokens.effortColor(effort_str), .bg = tokens.bg_surface, .bold = true };
+                    _ = bot_bar.printSegment(.{ .text = dots, .style = dst }, .{ .col_offset = col });
+                    col +|= bot_bar.gwidth(dots);
+                    if (seg.len > dots.len) {
+                        const rem = seg[dots.len..];
+                        _ = bot_bar.printSegment(.{ .text = rem, .style = .{ .fg = tokens.fg_secondary, .bg = tokens.bg_surface } }, .{ .col_offset = col });
+                        col +|= bot_bar.gwidth(rem);
+                    }
+                } else if (std.mem.eql(u8, seg, effort_str)) {
+                    _ = bot_bar.printSegment(.{ .text = seg, .style = .{ .fg = tokens.effortColor(effort_str), .bg = tokens.bg_surface } }, .{ .col_offset = col });
+                    col +|= bot_bar.gwidth(seg);
+                } else {
+                    _ = bot_bar.printSegment(.{ .text = seg, .style = .{ .fg = tokens.fg_primary, .bg = tokens.bg_surface } }, .{ .col_offset = col });
+                    col +|= bot_bar.gwidth(seg);
+                }
             }
         }
     }
 
-    // Print right telemetry with graphical context meter coloring preserving plan.right_col
+    // Print right segment preserving plan.right_col: keycap hints when sidebar is open, telemetry meter when hidden
     if (plan.right.len > 0) {
-        if (tokens.mode == .no_color) {
+        if (sidebar_visible) {
+            var matched_pairs: ?[]const KeycapPair = null;
+            for (right_variants, 0..) |rv, idx| {
+                if (std.mem.eql(u8, rv, plan.right)) {
+                    matched_pairs = hint_tiers[idx];
+                    break;
+                }
+            }
+            if (matched_pairs != null and tokens.mode != .no_color) {
+                var rcol: u16 = plan.right_col;
+                const muted_st: vaxis.Style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_surface };
+                for (matched_pairs.?, 0..) |pair, idx| {
+                    if (idx > 0) {
+                        _ = bot_bar.printSegment(.{ .text = " · ", .style = muted_st }, .{ .col_offset = rcol });
+                        rcol +|= 3;
+                    }
+                    const key_fg = if (pair.warn_key) tokens.warn else tokens.fg_secondary;
+                    _ = bot_bar.printSegment(.{ .text = pair.key, .style = .{ .fg = key_fg, .bg = tokens.bg_surface, .bold = true } }, .{ .col_offset = rcol });
+                    rcol +|= bot_bar.gwidth(pair.key);
+                    _ = bot_bar.printSegment(.{ .text = " ", .style = muted_st }, .{ .col_offset = rcol });
+                    rcol +|= 1;
+                    _ = bot_bar.printSegment(.{ .text = pair.action, .style = muted_st }, .{ .col_offset = rcol });
+                    rcol +|= bot_bar.gwidth(pair.action);
+                }
+            } else {
+                _ = bot_bar.printSegment(.{ .text = plan.right, .style = tokens.barStyle() }, .{ .col_offset = plan.right_col });
+            }
+        } else if (tokens.mode == .no_color) {
             _ = bot_bar.printSegment(.{ .text = plan.right, .style = tokens.barStyle() }, .{ .col_offset = plan.right_col });
         } else {
             const ctx_fg = if (eff_ctx_pct >= 85) tokens.err else if (eff_ctx_pct >= 60) tokens.warn else tokens.fg_secondary;

@@ -1369,4 +1369,9 @@ cd /home/l/AI/apps/zbit
    - `Ctrl+P` 弹窗（`border_focus` 圆角框、反转高亮 Tab 胶囊、语义值着色、Context 16 格进度条、Status/Jobs 状态徽章、`>=96` 列双栏按键芯片 Help 页）、`/`/`@` 补全框（分类胶囊与匹配子串粗体高亮）与 Approval/Question/Rewind 模态框统一使用 `bg_card_header` 标题条、语义边框与 `top_hdr_rows` 避让，防止全屏预览遮挡顶部会话栏。
 5. **工具字段兼容修复（`src/tools.zig`）**：`executeTodo` 在读取每条待办名称时在 `"title"`、`"content"` 之后补充 `"text"` 兜底，避免部分模型传 `{"text": ...}` 时显示为 `untitled`。
 6. **去霓虹化精修（Swiss Machined Graphite 调色体系）**：将默认 `dark`（`#111214`/`#16181B`/`#1C1F23`）、`light`（`#F7F7F6`/`#EFEFED`/`#FFFFFF`）与 `system` 调色板收敛为「90% 中性石墨/白灰阶 + 10% 单一低饱和冷钢蓝信号（`#6E95BE` / `#345E8C`）」，移除紫青霓虹渐变、紫色聚焦边框与全行彩色工具底色；`Ctrl+P` 激活 Tab 改为高对比单色反转胶囊（`ThemeTokens.activeTabStyle`），仅高危权限 `full-access`、错误行与 Diff 增删保留语义底色，思考强度轨道改为灰度明暗递进。
+7. **即时反馈、全宽贴合底栏、零重复与实时折叠头**：
+   - `sendPromptRpc` 提交即激活 `ticker_active` 与 `immediate_render_needed`，`rebuildTailRows` 在收到首个 SSE token 前即刻呈现脉冲动画行 `◐ Working · 0.xs`；
+   - 输入区与顶部交互弹窗/条带占满主区全宽（`x=0, width=main_w`）并移除内嵌元信息条与底部空行，紧贴唯一底部状态栏；
+   - 信息零重复分区：模型/上下文遥测在宽屏下仅驻留右侧边栏，思考档位/权限与操作按键提示在底栏，顶栏仅保留工作区与（边栏隐藏时的）`[Ctrl+B] sidebar`；
+   - 移除折叠头 `Activity` / `◈ Activity` 前缀，折叠块进行中直接展示最新正在执行的命令（`⌘ bash ...`）或最新思考片段（`Thinking · ... — ...`），仅当整块彻底完毕后才收敛为 `▸ ran ...` / `✕ ...` 汇总行。
 

@@ -28,8 +28,10 @@ const wrapCodeTokensToWidth = md_mod.wrapCodeTokensToWidth;
 const isActivityLineKind = md_mod.isActivityLineKind;
 const isShellToolName = md_mod.isShellToolName;
 const ActivityRunStats = md_mod.ActivityRunStats;
+const LiveActivityPreview = md_mod.LiveActivityPreview;
 const accumulateThinkingSeg = md_mod.accumulateThinkingSeg;
 const summarizeActivityRange = md_mod.summarizeActivityRange;
+const inspectActivityRun = md_mod.inspectActivityRun;
 const formatThinkingHeader = md_mod.formatThinkingHeader;
 const formatCollapsedActivityHeader = md_mod.formatCollapsedActivityHeader;
 const DetectedLink = state_mod.DetectedLink;
@@ -595,6 +597,11 @@ pub fn rebuildVisualRowCache(
                 else
                     null;
                 const a_stats = summarizeActivityRange(lines_slice[li..run_end], segs, tail_pending_seg, now_ms);
+                var live_preview = inspectActivityRun(
+                    lines_slice[li..run_end],
+                    if (tail_pending_seg != null) state.md.line_buf.items else "",
+                );
+                live_preview.block_still_open = (state.is_running and t.turn_num == total_turns and run_end == lines_slice.len and state.md.line_buf.items.len == 0);
                 if (a_stats.total_tools > 0) {
                     const act_fk = makeFoldKey(2, li);
                     const default_act_collapse = (state.view_mode == .compact);
@@ -602,9 +609,9 @@ pub fn rebuildVisualRowCache(
                     const act_collapsed = act_override orelse default_act_collapse;
                     if (act_collapsed and li >= expanded_act_until) {
                         if (tail_pending_seg != null) consumed_pending_thinking = true;
-                        const is_act = (a_stats.any_think_active or a_stats.running > 0);
+                        const is_act = (a_stats.any_think_active or a_stats.running > 0 or live_preview.block_still_open);
                         if (is_act) has_active_shimmer = true;
-                        const raw_hdr = try formatCollapsedActivityHeader(ca, a_stats, false);
+                        const raw_hdr = try formatCollapsedActivityHeader(ca, a_stats, false, live_preview);
                         const hdr = try truncateUtf8ToWidth(ca, raw_hdr, body_text_w);
                         const lvl: u8 = if (is_act) 0 else if (a_stats.failed > 0) 2 else 1;
                         try visual_rows.append(ca, .{
@@ -627,14 +634,16 @@ pub fn rebuildVisualRowCache(
                     } else if (li >= expanded_act_until) {
                         expanded_act_until = run_end;
                         {
-                            const raw_hdr = try formatCollapsedActivityHeader(ca, a_stats, true);
+                            const raw_hdr = try formatCollapsedActivityHeader(ca, a_stats, true, live_preview);
                             const hdr = try truncateUtf8ToWidth(ca, raw_hdr, body_text_w);
-                            const lvl: u8 = if (a_stats.any_think_active or a_stats.running > 0) 0 else if (a_stats.failed > 0) 2 else 1;
+                            const is_act = (a_stats.any_think_active or a_stats.running > 0 or live_preview.block_still_open);
+                            if (is_act) has_active_shimmer = true;
+                            const lvl: u8 = if (is_act) 0 else if (a_stats.failed > 0) 2 else 1;
                             try visual_rows.append(ca, .{
                                 .vkind = .activity_summary,
                                 .turn_num = t.turn_num,
                                 .level = lvl,
-                                .is_active = (lvl == 0),
+                                .is_active = is_act,
                                 .fold_key = act_fk,
                                 .fold_is_folded = false,
                                 .text = hdr,
@@ -656,7 +665,11 @@ pub fn rebuildVisualRowCache(
                 const think_fk = makeFoldKey(3, li);
                 const default_folded_think = (state.view_mode != .verbose);
                 const folded_think = state.fold_overrides.get(think_fk) orelse default_folded_think;
-                const raw_hdr = try formatThinkingHeader(ca, t_stats, folded_think, false);
+                const live_thought = latestThoughtLine(
+                    lines_slice[li..run_end],
+                    if (tail_pending_seg != null) state.md.line_buf.items else "",
+                );
+                const raw_hdr = try formatThinkingHeader(ca, t_stats, folded_think, false, live_thought);
                 const hdr = try truncateUtf8ToWidth(ca, raw_hdr, body_text_w);
                 if (t_stats.any_think_active) has_active_shimmer = true;
                 try visual_rows.append(ca, .{
@@ -667,13 +680,6 @@ pub fn rebuildVisualRowCache(
                     .fold_is_folded = folded_think,
                     .text = hdr,
                 });
-                if (folded_think and t_stats.any_think_active) {
-                    const pv = latestThoughtLine(lines_slice[li..run_end], if (tail_pending_seg != null) state.md.line_buf.items else "");
-                    if (pv.len > 0) {
-                        const pw: usize = @max(@as(usize, 8), prose_w -| 2);
-                        try visual_rows.append(ca, .{ .vkind = .thinking_line, .turn_num = t.turn_num, .text = try truncateUtf8ToWidth(ca, pv, pw) });
-                    }
-                }
                 if (!folded_think) {
                     const think_w: usize = @max(@as(usize, 8), prose_w -| 2);
                     var body_rows: usize = 0;
@@ -1022,8 +1028,9 @@ pub fn rebuildVisualRowCache(
         if (is_act) has_active_shimmer = true;
         const pend_act_fk = makeFoldKey(2, lines_slice.len);
         const pend_act_collapsed = state.fold_overrides.get(pend_act_fk) orelse false;
+        const pend_live: LiveActivityPreview = inspectActivityRun(&.{}, raw_p);
         if (pend_act_collapsed) {
-            const hdr = try truncateUtf8ToWidth(ca, try formatCollapsedActivityHeader(ca, p_stats, false), body_text_w);
+            const hdr = try truncateUtf8ToWidth(ca, try formatCollapsedActivityHeader(ca, p_stats, false, pend_live), body_text_w);
             try visual_rows.append(ca, .{
                 .vkind = .activity_summary,
                 .turn_num = total_turns,
@@ -1036,7 +1043,7 @@ pub fn rebuildVisualRowCache(
         } else {
             const pend_think_fk = makeFoldKey(3, lines_slice.len);
             const folded_think = state.fold_overrides.get(pend_think_fk) orelse (state.view_mode != .verbose);
-            const hdr = try truncateUtf8ToWidth(ca, try formatThinkingHeader(ca, p_stats, folded_think, true), body_text_w);
+            const hdr = try truncateUtf8ToWidth(ca, try formatThinkingHeader(ca, p_stats, folded_think, true, pend_live.latest_thought), body_text_w);
             try visual_rows.append(ca, .{
                 .vkind = .thinking_header,
                 .turn_num = total_turns,
@@ -1045,13 +1052,6 @@ pub fn rebuildVisualRowCache(
                 .fold_is_folded = folded_think,
                 .text = hdr,
             });
-            if (folded_think and is_act) {
-                const pv = latestThoughtLine(&.{}, raw_p);
-                if (pv.len > 0) {
-                    const pw: usize = @max(@as(usize, 8), prose_w -| 2);
-                    try visual_rows.append(ca, .{ .vkind = .thinking_line, .turn_num = total_turns, .text = try truncateUtf8ToWidth(ca, pv, pw) });
-                }
-            }
             if (!folded_think) {
                 const wrapped = try wrapTextToWidth(ca, raw_p, @max(@as(usize, 8), prose_w -| 2));
                 for (wrapped) |chunk| {
@@ -1079,14 +1079,56 @@ pub fn rebuildTailRows(
 ) !void {
     const pend_kind = state.md.previewCurrentLine();
     if (state.md.line_buf.items.len == 0 or pend_kind == .thinking or state.row_cache.last_turn_folded) {
+        if (state.is_running and state.md.lines.items.len > 0 and state.md.line_buf.items.len == 0 and pend_kind != .thinking and !state.row_cache.last_turn_folded and !state.row_cache.has_active_shimmer) {
+            const now_ms = state.md.currentMs();
+            const elapsed_ms: u64 = if (state.turn_start_ms > 0 and now_ms >= state.turn_start_ms)
+                @intCast(now_ms - state.turn_start_ms)
+            else
+                0;
+            const tenth: u64 = @divFloor(elapsed_ms, 100);
+            if (state.row_cache.tail_valid and
+                state.row_cache.tail_generation == state.md.content_generation and
+                state.row_cache.tail_body_w == body_text_w and
+                state.row_cache.tail_card_w == card_w and
+                state.row_cache.tail_working_tenth == tenth)
+            {
+                return;
+            }
+            if (state.row_cache.tail_arena == null) {
+                state.row_cache.tail_arena = std.heap.ArenaAllocator.init(l0);
+            } else {
+                _ = state.row_cache.tail_arena.?.reset(.retain_capacity);
+            }
+            const ta = state.row_cache.tail_arena.?.allocator();
+            var dur_buf: [32]u8 = undefined;
+            const dur_str = theme.formatDurationCompact(&dur_buf, elapsed_ms);
+            const raw_work = try ta.print("◐ Working · {s}", .{dur_str});
+            const work_txt = try truncateUtf8ToWidth(ta, raw_work, body_text_w);
+            var tail_list: std.ArrayList(VisualRow) = .empty;
+            try tail_list.append(ta, .{
+                .vkind = .thinking_header,
+                .turn_num = state.row_cache.total_turns,
+                .is_active = true,
+                .text = work_txt,
+            });
+            state.row_cache.tail_rows = tail_list.items;
+            state.row_cache.tail_generation = state.md.content_generation;
+            state.row_cache.tail_body_w = body_text_w;
+            state.row_cache.tail_card_w = card_w;
+            state.row_cache.tail_working_tenth = tenth;
+            state.row_cache.tail_valid = true;
+            return;
+        }
         state.row_cache.tail_rows = &.{};
+        state.row_cache.tail_working_tenth = null;
         state.row_cache.tail_valid = false;
         return;
     }
     if (state.row_cache.tail_valid and
         state.row_cache.tail_generation == state.md.content_generation and
         state.row_cache.tail_body_w == body_text_w and
-        state.row_cache.tail_card_w == card_w)
+        state.row_cache.tail_card_w == card_w and
+        state.row_cache.tail_working_tenth == null)
     {
         return;
     }
@@ -1170,6 +1212,7 @@ pub fn rebuildTailRows(
     state.row_cache.tail_generation = state.md.content_generation;
     state.row_cache.tail_body_w = body_text_w;
     state.row_cache.tail_card_w = card_w;
+    state.row_cache.tail_working_tenth = null;
     state.row_cache.tail_valid = true;
 }
 

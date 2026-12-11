@@ -107,9 +107,10 @@ pub fn renderSessionHeader(
 
     const w: usize = hdr_win.width;
     const brand = "◈ zbit";
-    const right_key: []const u8 = if (is_wide) "[Ctrl+B]" else "";
-    const right_lbl: []const u8 = if (is_wide)
-        (if (state.chrome.sidebar_hidden) " show" else " sidebar")
+    const show_sidebar_hint = is_wide and state.chrome.sidebar_hidden;
+    const right_key: []const u8 = if (show_sidebar_hint) "[Ctrl+B]" else "";
+    const right_lbl: []const u8 = if (show_sidebar_hint)
+        " sidebar"
     else if (state.row_cache.total_turns > 0)
         try fa.print("Turn #{d}", .{state.row_cache.total_turns})
     else
@@ -134,28 +135,12 @@ pub fn renderSessionHeader(
             .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_surface },
         }, .{ .row_offset = 0, .col_offset = col });
         col +|= 2;
-        const max_ws: usize = @min(left_limit - col, 24);
+        const max_ws: usize = @min(left_limit - col, 32);
         const ws_shown = try truncateUtf8ToWidth(fa, ws, max_ws);
         _ = hdr_win.printSegment(.{
             .text = ws_shown,
             .style = .{ .fg = tokens.fg_primary, .bg = tokens.bg_surface },
         }, .{ .row_offset = 0, .col_offset = col });
-        col +|= @intCast(utf8DisplayWidth(ws_shown));
-    }
-
-    const model_raw = state.activeModel();
-    if (col + 8 < left_limit and model_raw.len > 0) {
-        col +|= 2;
-        const pill_budget: usize = left_limit -| col;
-        if (pill_budget >= 6) {
-            const m_short = try truncateUtf8ToWidth(fa, model_raw, pill_budget - 2);
-            const pill = try fa.print(" {s} ", .{m_short});
-            const pill_st: vaxis.Style = if (tokens.mode == .no_color)
-                .{ .reverse = true }
-            else
-                .{ .fg = tokens.fg_secondary, .bg = tokens.bg_card_header, .bold = true };
-            _ = hdr_win.printSegment(.{ .text = pill, .style = pill_st }, .{ .row_offset = 0, .col_offset = col });
-        }
     }
 
     if (show_right) {
@@ -169,7 +154,7 @@ pub fn renderSessionHeader(
             rcol +|= @intCast(utf8DisplayWidth(right_key));
         }
         if (right_lbl.len > 0) {
-            const lst: vaxis.Style = if (is_wide)
+            const lst: vaxis.Style = if (show_sidebar_hint)
                 .{ .fg = tokens.fg_muted, .bg = tokens.bg_surface }
             else
                 .{ .fg = tokens.accent, .bg = tokens.bg_surface, .bold = true };
@@ -216,7 +201,7 @@ pub fn renderSidebar(
             });
         }
     }
-    const footer_txt = try truncateUtf8ToWidth(fa, "Ctrl+B hide · Ctrl+P panel", inner_w);
+    const footer_txt = try truncateUtf8ToWidth(fa, "/ cmd · @ ref · Ctrl+P", inner_w);
     _ = side_win.printSegment(.{
         .text = footer_txt,
         .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_surface },
@@ -269,25 +254,6 @@ pub fn renderSidebar(
             .text = prov_s,
             .style = .{ .fg = tokens.fg_secondary, .bg = tokens.bg_surface },
         }, .{ .row_offset = row, .col_offset = x0 });
-        row += 1;
-    }
-    if (row < content_limit) {
-        const effort = state.activeEffortStr();
-        const dots = effortDots(effort);
-        const eff_txt = try fa.print("{s} {s}", .{ dots, effort });
-        const perm = state.panel.currentPerm();
-        const pbadge = permBadgeLabel(perm);
-        const pb_w = utf8DisplayWidth(pbadge);
-        const eff_budget = inner_w -| @as(u16, @intCast(pb_w + 1));
-        _ = side_win.printSegment(.{
-            .text = try truncateUtf8ToWidth(fa, eff_txt, eff_budget),
-            .style = .{ .fg = tokens.effortColor(effort), .bg = tokens.bg_surface, .bold = true },
-        }, .{ .row_offset = row, .col_offset = x0 });
-        const pstyle: vaxis.Style = if (tokens.mode == .no_color)
-            .{ .reverse = true, .bold = true }
-        else
-            .{ .fg = tokens.permColor(perm), .bg = tokens.permSoftBg(perm), .bold = true };
-        drawRightAligned(side_win, row, x0, inner_w, pbadge, pstyle);
         row += 1;
     }
 

@@ -107,6 +107,8 @@ pub fn sendPromptRpc(l0: std.mem.Allocator, client: *serve.Client, prompt: []con
     try w.writer.writeByte('}');
     state.req_turn_send = try client.request("turn/send", w.written());
     state.is_running = true;
+    state.immediate_render_needed = true;
+    state.ticker_active.store(true, .release);
     state.setNotice("turn sent");
 }
 

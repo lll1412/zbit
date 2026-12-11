@@ -564,18 +564,18 @@ def main() -> int:
         pty_sess = PtySession(ws_dir, env, cols=80, rows=24)
         try:
             pty_sess.wait_for(
-                lambda s: "ctx " in s.row_text(23) and "cache " in s.row_text(23) and ">" in s.row_text(20),
+                lambda s: "ctx " in s.row_text(23) and "cache " in s.row_text(23) and ">" in s.row_text(21),
                 timeout=8.0,
                 desc="initial TUI frame",
             )
             assert "zbit · " not in pty_sess.screen.row_text(0), f"Top bar should be removed: {pty_sess.screen.row_text(0)}"
-            assert ">" in pty_sess.screen.row_text(20), f"Composer missing at row 20: {pty_sess.screen.row_text(20)}"
-            assert "────" in pty_sess.screen.row_text(19), f"Composer top divider missing at row 19: {pty_sess.screen.row_text(19)!r}"
-            assert "[ASK]" in pty_sess.screen.row_text(21) and "Enter send" in pty_sess.screen.row_text(21), (
-                f"Composer metadata bar missing at row 21: {pty_sess.screen.row_text(21)!r}"
+            assert ">" in pty_sess.screen.row_text(21), f"Composer missing at row 21: {pty_sess.screen.row_text(21)}"
+            assert "────" in pty_sess.screen.row_text(20), f"Composer top divider missing at row 20: {pty_sess.screen.row_text(20)!r}"
+            assert "[ASK]" in pty_sess.screen.row_text(23), (
+                f"Permission badge missing in unified status bar at row 23: {pty_sess.screen.row_text(23)!r}"
             )
-            assert pty_sess.screen.row_text(18).strip() == "", f"Row 18 top gap not blank: {pty_sess.screen.row_text(18)!r}"
-            assert pty_sess.screen.row_text(22).strip() == "", f"Row 22 bottom gap not blank: {pty_sess.screen.row_text(22)!r}"
+            assert pty_sess.screen.row_text(19).strip() == "", f"Row 19 top gap not blank: {pty_sess.screen.row_text(19)!r}"
+            assert pty_sess.screen.row_text(22).strip() == "┃", f"Row 22 bottom composer pad missing rail: {pty_sess.screen.row_text(22)!r}"
 
             # Verify legacy semicolon SGR (;2;), zero colon SGR (:2:), monochrome black canvas, and thick block cursor (DECSCUSR 1)
             assert b";2;" in pty_sess.screen.raw_bytes, "Expected semicolon 24-bit SGR (;2;)"
@@ -637,7 +637,7 @@ def main() -> int:
             # Scroll slightly more up to see top of Turn 1 reply (Markdown + folded thinking & tool)
             for _ in range(7):
                 pty_sess.write(b"\x1b[<64;20;10M")
-            pty_sess.wait_for(lambda s: "▸ ◈ Activity · ran 1 cmd" in s.full_text() and "Mock Heading" in s.full_text(), timeout=5.0, desc="Mock Heading and Activity visible")
+            pty_sess.wait_for(lambda s: "▸ ran 1 cmd" in s.full_text() and "Mock Heading" in s.full_text(), timeout=5.0, desc="Mock Heading and summary fold visible")
             screen_t1 = pty_sess.screen.full_text()
             assert "▌ Mock Heading" in screen_t1
             assert "Paragraph with bold and code here." in screen_t1
@@ -647,31 +647,32 @@ def main() -> int:
             assert "ColA │ ColB" in screen_t1
             assert "这是v" in screen_t1
             assert "─┼─" in screen_t1
-            assert "▸ ◈ Activity · ran 1 cmd · thought " in screen_t1
+            assert "▸ ran 1 cmd · thought " in screen_t1
+            assert "Activity" not in screen_t1
             assert "tok" in screen_t1
             assert "secret thought line 1" not in screen_t1
             assert "L1" not in screen_t1
 
-            # 5. Ctrl+O toggles the latest Activity group (tool rows stay collapsed); symmetric mouse click expands & collapses cleanly
+            # 5. Ctrl+O toggles the latest activity group (tool rows stay collapsed); symmetric mouse click expands & collapses cleanly
             pty_sess.write(b"\x0f")
             pty_sess.wait_for(
-                lambda s: "▾ ◈ Activity" in s.full_text() and "⌘ bash" in s.full_text() and "│ L1" not in s.full_text(),
+                lambda s: "▾ ran 1 cmd" in s.full_text() and "⌘ bash" in s.full_text() and "│ L1" not in s.full_text(),
                 timeout=5.0,
-                desc="Ctrl+O expands the latest Activity group",
+                desc="Ctrl+O expands the latest fold group",
             )
             pty_sess.write(b"\x0f")
             pty_sess.wait_for(
-                lambda s: "▸ ◈ Activity · ran 1 cmd" in s.full_text() and "⌘ bash" not in s.full_text(),
+                lambda s: "▸ ran 1 cmd" in s.full_text() and "⌘ bash" not in s.full_text(),
                 timeout=5.0,
                 desc="Ctrl+O collapses it again",
             )
 
-            act_row = next(r for r in range(24) if "▸ ◈ Activity · ran 1 cmd" in pty_sess.screen.row_text(r))
+            act_row = next(r for r in range(24) if "▸ ran 1 cmd" in pty_sess.screen.row_text(r))
             pty_sess.write(f"\x1b[<0;6;{act_row + 1}M\x1b[<0;6;{act_row + 1}m".encode("ascii"))
             pty_sess.wait_for(
-                lambda s: "▾ ◈ Activity" in s.full_text() and "⌘ bash" in s.full_text(),
+                lambda s: "▾ ran 1 cmd" in s.full_text() and "⌘ bash" in s.full_text(),
                 timeout=5.0,
-                desc="Click expands ▾ ◈ Activity and shows the bash row",
+                desc="Click expands ▾ ran 1 cmd and shows the bash row",
             )
 
             tool_row = next(r for r in range(24) if "⌘ bash" in pty_sess.screen.row_text(r))
@@ -682,12 +683,12 @@ def main() -> int:
                 desc="Click expands tool output and flips to ▾",
             )
 
-            act_exp_row = next(r for r in range(24) if "▾ ◈ Activity" in pty_sess.screen.row_text(r))
+            act_exp_row = next(r for r in range(24) if "▾ ran 1 cmd" in pty_sess.screen.row_text(r))
             pty_sess.write(f"\x1b[<0;6;{act_exp_row + 1}M\x1b[<0;6;{act_exp_row + 1}m".encode("ascii"))
             pty_sess.wait_for(
-                lambda s: "▸ ◈ Activity · ran 1 cmd" in s.full_text() and "│ L1" not in s.full_text(),
+                lambda s: "▸ ran 1 cmd" in s.full_text() and "│ L1" not in s.full_text(),
                 timeout=5.0,
-                desc="Click ▾ ◈ Activity collapses symmetrically",
+                desc="Click ▾ ran 1 cmd collapses symmetrically",
             )
 
             # Scroll back to bottom, submit Turn 2 & Turn 3 -> verify multi-turn fold & Ctrl+T
@@ -734,7 +735,7 @@ def main() -> int:
         pty_light = PtySession(ws_dir, env, cols=80, rows=24)
         try:
             pty_light.wait_for(
-                lambda s: "ctx " in s.row_text(23) and ">" in s.row_text(20),
+                lambda s: "ctx " in s.row_text(23) and ">" in s.row_text(21),
                 timeout=8.0,
                 desc="light theme TUI frame",
             )
@@ -754,7 +755,7 @@ def main() -> int:
         pty_resume = PtySession(ws_dir, env, cols=80, rows=24)
         try:
             pty_resume.wait_for(
-                lambda s: "ctx " in s.row_text(23) and ">" in s.row_text(20),
+                lambda s: "ctx " in s.row_text(23) and ">" in s.row_text(21),
                 timeout=8.0,
                 desc="Session 3 initial TUI frame",
             )
@@ -762,8 +763,8 @@ def main() -> int:
             pty_resume.wait_for(
                 lambda s: "check @demo-skill please" in s.full_text()
                 and "1/1" in s.full_text()
-                and "s_" not in s.row_text(17)
-                and re.search(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}", s.row_text(17)) is not None,
+                and "s_" not in s.row_text(18)
+                and re.search(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}", s.row_text(18)) is not None,
                 timeout=5.0,
                 desc="/resume workspace history picker",
             )
@@ -787,7 +788,7 @@ def main() -> int:
             pty_resume.write(b"\r")
             pty_resume.wait_for(
                 lambda s: "rewound to turn 2" in s.full_text()
-                and "third prompt" in s.row_text(20)
+                and "third prompt" in s.row_text(21)
                 and "Reply three body" not in s.full_text()
                 and "Reply two body" in s.full_text(),
                 timeout=8.0,

@@ -1240,7 +1240,64 @@ pub fn summarizeActivityRange(
     return stats;
 }
 
-pub fn formatThinkingHeader(alloc: std.mem.Allocator, stats: ActivityRunStats, folded: bool, streaming_only: bool) ![]const u8 {
+pub const LiveActivityPreview = struct {
+    running_tool_name: []const u8 = "",
+    running_tool_target: []const u8 = "",
+    last_tool_name: []const u8 = "",
+    last_tool_target: []const u8 = "",
+    latest_thought: []const u8 = "",
+    latest_is_thought: bool = false,
+    block_still_open: bool = false,
+};
+
+/// Extracts the latest executing/recent tool and latest non-empty thinking line from an activity slice.
+/// Borrowed slices reference `lines` or `pending_thought` (borrowed_in_cb); not owned.
+pub fn inspectActivityRun(lines: []const RenderedLine, pending_thought: []const u8) LiveActivityPreview {
+    var out: LiveActivityPreview = .{};
+    var run_idx: ?usize = null;
+    var tool_idx: ?usize = null;
+    var thought_idx: ?usize = null;
+    var i = lines.len;
+    while (i > 0) {
+        i -= 1;
+        const ln = lines[i];
+        if (run_idx == null and ln.kind == .tool_running) {
+            run_idx = i;
+            out.running_tool_name = ln.text;
+            out.running_tool_target = ln.tool_target;
+        }
+        if (tool_idx == null and (ln.kind == .tool_running or ln.kind == .tool_ok or ln.kind == .tool_err)) {
+            tool_idx = i;
+            out.last_tool_name = ln.text;
+            out.last_tool_target = ln.tool_target;
+        }
+        if (thought_idx == null and ln.kind == .thinking) {
+            const tt = std.mem.trim(u8, ln.text, " \t\r\n");
+            if (tt.len > 0) {
+                thought_idx = i;
+                out.latest_thought = tt;
+            }
+        }
+        if (run_idx != null and tool_idx != null and thought_idx != null) break;
+    }
+    const pt = std.mem.trim(u8, pending_thought, " \t\r\n");
+    if (pt.len > 0) {
+        out.latest_thought = pt;
+        out.latest_is_thought = true;
+    } else if (thought_idx) |ti| {
+        const cmp_tool = run_idx orelse tool_idx;
+        out.latest_is_thought = (cmp_tool == null or ti > cmp_tool.?);
+    }
+    return out;
+}
+
+pub fn formatThinkingHeader(
+    alloc: std.mem.Allocator,
+    stats: ActivityRunStats,
+    folded: bool,
+    streaming_only: bool,
+    live_thought: []const u8,
+) ![]const u8 {
     var dur_buf: [32]u8 = undefined;
     const dur_str = formatDurationCompact(&dur_buf, stats.think_dur_ms);
     var tok_buf: [32]u8 = undefined;
@@ -1248,10 +1305,15 @@ pub fn formatThinkingHeader(alloc: std.mem.Allocator, stats: ActivityRunStats, f
     writeActivityTokCount(&tw, stats);
     const tok_str = tok_buf[0..tw.end];
 
-    // Live: `◐ Thinking · 3.2s`; finished: `◇ Thought · 12.0s · ~840 tok` (fold marker prefixed).
+    // Live: `▸ ◐ Thinking · 3.2s — <thought>`; finished: `▸ ◇ Thought · 12.0s · ~840 tok`.
     const live = streaming_only or stats.any_think_active;
     const marker: []const u8 = if (folded) "▸ " else "▾ ";
-    if (live) return alloc.print("{s}◐ Thinking · {s}", .{ marker, dur_str });
+    if (live) {
+        if (folded and live_thought.len > 0) {
+            return alloc.print("{s}◐ Thinking · {s} — {s}", .{ marker, dur_str, live_thought });
+        }
+        return alloc.print("{s}◐ Thinking · {s}", .{ marker, dur_str });
+    }
     if (stats.has_thinking) return alloc.print("{s}◇ Thought · {s} · {s}", .{ marker, dur_str, tok_str });
     return alloc.print("{s}◇ Thought", .{marker});
 }
@@ -1272,7 +1334,12 @@ pub fn toolSemanticIcon(name: []const u8) []const u8 {
     return "⚙";
 }
 
-pub fn formatCollapsedActivityHeader(alloc: std.mem.Allocator, stats: ActivityRunStats, expanded: bool) ![]const u8 {
+pub fn formatCollapsedActivityHeader(
+    alloc: std.mem.Allocator,
+    stats: ActivityRunStats,
+    expanded: bool,
+    live: LiveActivityPreview,
+) ![]const u8 {
     var dur_buf: [32]u8 = undefined;
     const dur_str = formatDurationCompact(&dur_buf, stats.think_dur_ms);
     var tok_buf: [32]u8 = undefined;
@@ -1281,27 +1348,83 @@ pub fn formatCollapsedActivityHeader(alloc: std.mem.Allocator, stats: ActivityRu
     const tok_str = tok_buf[0..tw.end];
 
     if (stats.total_tools == 0) {
-        return formatThinkingHeader(alloc, stats, !expanded, false);
+        return formatThinkingHeader(alloc, stats, !expanded, false, live.latest_thought);
+    }
+
+    const block_active = (stats.running > 0 or stats.any_think_active or live.block_still_open);
+    if (block_active) {
+        const prefix: []const u8 = if (expanded) "▾ " else "◐ ";
+        if (stats.running > 0 and (!stats.any_think_active or !live.latest_is_thought) and live.running_tool_name.len > 0) {
+            const icon = toolSemanticIcon(live.running_tool_name);
+            if (live.running_tool_target.len > 0) {
+                return alloc.print("{s}{s} {s} {s}", .{ prefix, icon, live.running_tool_name, live.running_tool_target });
+            }
+            return alloc.print("{s}{s} {s}", .{ prefix, icon, live.running_tool_name });
+        }
+        if (stats.any_think_active) {
+            if (live.latest_thought.len > 0) {
+                return alloc.print("{s}Thinking · {s} — {s}", .{ prefix, dur_str, live.latest_thought });
+            }
+            return alloc.print("{s}Thinking · {s}", .{ prefix, dur_str });
+        }
+        if (live.block_still_open and live.last_tool_name.len > 0) {
+            if (live.latest_is_thought and live.latest_thought.len > 0) {
+                return alloc.print("{s}Thinking · {s} — {s}", .{ prefix, dur_str, live.latest_thought });
+            }
+            const icon = toolSemanticIcon(live.last_tool_name);
+            if (live.last_tool_target.len > 0) {
+                return alloc.print("{s}{s} {s} {s}", .{ prefix, icon, live.last_tool_name, live.last_tool_target });
+            }
+            return alloc.print("{s}{s} {s}", .{ prefix, icon, live.last_tool_name });
+        }
+        return alloc.print("{s}Working", .{prefix});
     }
 
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     const w = &out.writer;
     if (expanded) {
-        try w.writeAll("▾ ◈ Activity");
-    } else if (stats.running > 0 or stats.any_think_active) {
-        try w.writeAll("◐ ◈ Activity");
+        try w.writeAll("▾ ");
     } else if (stats.failed > 0) {
-        try w.writeAll("✕ ◈ Activity");
+        try w.writeAll("✕ ");
     } else {
-        try w.writeAll("▸ ◈ Activity");
+        try w.writeAll("▸ ");
     }
-    if (stats.cmds > 0) try w.print(" · ran {d} {s}", .{ stats.cmds, if (stats.cmds == 1) "cmd" else "cmds" });
-    if (stats.reads > 0) try w.print(" · read {d} {s}", .{ stats.reads, if (stats.reads == 1) "file" else "files" });
-    if (stats.edits > 0) try w.print(" · edited {d} {s}", .{ stats.edits, if (stats.edits == 1) "file" else "files" });
-    if (stats.searches > 0) try w.print(" · searched {d}", .{stats.searches});
-    if (stats.others > 0) try w.print(" · {d} {s}", .{ stats.others, if (stats.others == 1) "tool" else "tools" });
-    if (stats.failed > 0) try w.print(" · {d} failed", .{stats.failed});
-    if (stats.has_thinking) try w.print(" · thought {s} ({s})", .{ dur_str, tok_str });
-    return alloc.dupe(u8, out.written());
+    var has_part = false;
+    if (stats.cmds > 0) {
+        try w.print("ran {d} {s}", .{ stats.cmds, if (stats.cmds == 1) "cmd" else "cmds" });
+        has_part = true;
+    }
+    if (stats.reads > 0) {
+        if (has_part) try w.writeAll(" · ");
+        try w.print("read {d} {s}", .{ stats.reads, if (stats.reads == 1) "file" else "files" });
+        has_part = true;
+    }
+    if (stats.edits > 0) {
+        if (has_part) try w.writeAll(" · ");
+        try w.print("edited {d} {s}", .{ stats.edits, if (stats.edits == 1) "file" else "files" });
+        has_part = true;
+    }
+    if (stats.searches > 0) {
+        if (has_part) try w.writeAll(" · ");
+        try w.print("searched {d}", .{stats.searches});
+        has_part = true;
+    }
+    if (stats.others > 0) {
+        if (has_part) try w.writeAll(" · ");
+        try w.print("{d} {s}", .{ stats.others, if (stats.others == 1) "tool" else "tools" });
+        has_part = true;
+    }
+    if (stats.failed > 0) {
+        if (has_part) try w.writeAll(" · ");
+        try w.print("{d} failed", .{stats.failed});
+        has_part = true;
+    }
+    if (stats.has_thinking) {
+        if (has_part) try w.writeAll(" · ");
+        try w.print("thought {s} ({s})", .{ dur_str, tok_str });
+        has_part = true;
+    }
+    if (!has_part) try w.writeAll("completed");
+    return out.toOwnedSlice();
 }
