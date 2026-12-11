@@ -538,6 +538,8 @@ pub const TuiAppState = struct {
     in_paste: bool = false,
     /// A5: 原文登记表，标记 `[paste #N ...]` 的 N = 下标 + 1（owned，每项 l0 分配）。
     pastes: std.ArrayList([]u8) = .empty,
+    /// A5: 括号粘贴期间累积的字节（vaxis 把括号粘贴内容当作按键事件送来）。
+    paste_buf: std.ArrayList(u8) = .empty,
     /// A6: Ctrl+G 请求；由 tui.zig 事件循环在 dispatch 后挂起终端并启动编辑器。
     editor_requested: bool = false,
     /// A10: Alt+Enter 本次提交使用的非默认队列模式（仅在 Enter 分支内有效）。
@@ -644,6 +646,7 @@ pub const TuiAppState = struct {
         if (self.local_tz) |*tz| tz.deinit();
         self.clearPastes(alloc);
         self.pastes.deinit(alloc);
+        self.paste_buf.deinit(alloc);
         if (self.pending_question) |*pq| pq.deinit(alloc);
         self.clearSessions(alloc);
         self.sessions.deinit(alloc);
@@ -1286,6 +1289,21 @@ pub fn updateLiveStreamTps(state: *TuiAppState, delta_len: usize) void {
     if (dt >= Telemetry.live_tps_min_ms) {
         const est_tok = @max(@as(u64, 1), (state.stream_bytes + (Telemetry.bytes_per_token - 1)) / Telemetry.bytes_per_token);
         state.tok_per_sec = @intCast((est_tok * 1000) / @as(u64, @intCast(dt)));
+    }
+}
+
+/// A5: 括号粘贴期间把按键还原为文本累积到 paste_buf（Enter→换行，Tab→制表，其余控制键忽略）。
+pub fn accumulatePasteKey(l0: std.mem.Allocator, state: *TuiAppState, key: vaxis.Key) !void {
+    if (key.codepoint == vaxis.Key.enter or key.codepoint == '\r' or key.codepoint == '\n') {
+        try state.paste_buf.append(l0, '\n');
+    } else if (key.codepoint == vaxis.Key.tab) {
+        try state.paste_buf.append(l0, '\t');
+    } else if (key.text) |txt| {
+        try state.paste_buf.appendSlice(l0, txt);
+    } else if (!key.mods.ctrl and !key.mods.alt and theme.isPrintableUnicodeScalar(key.codepoint)) {
+        var u8_buf: [4]u8 = undefined;
+        const n = std.unicode.utf8Encode(key.codepoint, &u8_buf) catch 0;
+        try state.paste_buf.appendSlice(l0, u8_buf[0..n]);
     }
 }
 

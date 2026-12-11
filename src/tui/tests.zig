@@ -2987,3 +2987,18 @@ test "A8 provider picker never changes provider on Left/Right" {
     try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = vaxis.Key.right });
     try std.testing.expectEqualStrings("shimmer: off", state.notice());
 }
+
+test "A5 bracketed paste keys accumulate into one marker" {
+    const gpa = std.testing.allocator;
+    var state = TuiAppState.init(false);
+    defer state.deinit(gpa);
+    state.in_paste = true;
+    var i: usize = 0;
+    while (i < 12) : (i += 1) {
+        try state_mod.accumulatePasteKey(gpa, &state, .{ .codepoint = 'a', .text = "a" });
+        try state_mod.accumulatePasteKey(gpa, &state, .{ .codepoint = vaxis.Key.enter });
+    }
+    try state_mod.insertPastedText(gpa, &state, state.paste_buf.items);
+    try std.testing.expectEqualStrings("[paste #1 +12 lines]", state.composer.items);
+    try std.testing.expectEqual(@as(usize, 1), state.pastes.items.len);
+}

@@ -379,8 +379,15 @@ fn dispatchAppEvent(
     switch (ev) {
         .winsize => |ws| try vx.resize(l0, tty_w, ws),
         .mouse => |mouse| try handleMouseEvent(l0, vx, state, mouse),
-        .paste_start => state.in_paste = true,
-        .paste_end => state.in_paste = false,
+        .paste_start => {
+            state.in_paste = true;
+            state.paste_buf.clearRetainingCapacity();
+        },
+        .paste_end => {
+            state.in_paste = false;
+            defer state.paste_buf.clearRetainingCapacity();
+            if (state.paste_buf.items.len > 0) try state_mod.insertPastedText(l0, state, state.paste_buf.items);
+        },
         .paste => |txt| {
             defer l0.free(txt);
             try state_mod.insertPastedText(l0, state, txt);
@@ -414,7 +421,10 @@ fn dispatchAppEvent(
             }
             if (changed) state.immediate_render_needed = true;
         },
-        .key_press => |key| try handleKeyPress(l0, vx, tty_w, client, state, key),
+        .key_press => |key| if (state.in_paste)
+            try state_mod.accumulatePasteKey(l0, state, key)
+        else
+            try handleKeyPress(l0, vx, tty_w, client, state, key),
     }
 }
 
