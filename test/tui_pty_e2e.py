@@ -635,7 +635,7 @@ def main() -> int:
             # Scroll slightly more up to see top of Turn 1 reply (Markdown + folded thinking & tool)
             for _ in range(7):
                 pty_sess.write(b"\x1b[<64;20;10M")
-            pty_sess.wait_for(lambda s: "▸ Activity · ran 1 cmd" in s.full_text() and "Mock Heading" in s.full_text(), timeout=5.0, desc="Mock Heading and Activity visible")
+            pty_sess.wait_for(lambda s: "▸ ◈ Activity · ran 1 cmd" in s.full_text() and "Mock Heading" in s.full_text(), timeout=5.0, desc="Mock Heading and Activity visible")
             screen_t1 = pty_sess.screen.full_text()
             assert "▌ Mock Heading" in screen_t1
             assert "Paragraph with bold and code here." in screen_t1
@@ -645,7 +645,7 @@ def main() -> int:
             assert "ColA │ ColB" in screen_t1
             assert "这是v" in screen_t1
             assert "─┼─" in screen_t1
-            assert "▸ Activity · ran 1 cmd · thought " in screen_t1
+            assert "▸ ◈ Activity · ran 1 cmd · thought " in screen_t1
             assert "tok" in screen_t1
             assert "secret thought line 1" not in screen_t1
             assert "L1" not in screen_t1
@@ -653,39 +653,39 @@ def main() -> int:
             # 5. Ctrl+O toggles the latest Activity group (tool rows stay collapsed); symmetric mouse click expands & collapses cleanly
             pty_sess.write(b"\x0f")
             pty_sess.wait_for(
-                lambda s: "▾ Activity" in s.full_text() and "✓ bash" in s.full_text() and "│ L1" not in s.full_text(),
+                lambda s: "▾ ◈ Activity" in s.full_text() and "⌘ bash" in s.full_text() and "│ L1" not in s.full_text(),
                 timeout=5.0,
                 desc="Ctrl+O expands the latest Activity group",
             )
             pty_sess.write(b"\x0f")
             pty_sess.wait_for(
-                lambda s: "▸ Activity · ran 1 cmd" in s.full_text() and "✓ bash" not in s.full_text(),
+                lambda s: "▸ ◈ Activity · ran 1 cmd" in s.full_text() and "⌘ bash" not in s.full_text(),
                 timeout=5.0,
                 desc="Ctrl+O collapses it again",
             )
 
-            act_row = next(r for r in range(24) if "▸ Activity · ran 1 cmd" in pty_sess.screen.row_text(r))
+            act_row = next(r for r in range(24) if "▸ ◈ Activity · ran 1 cmd" in pty_sess.screen.row_text(r))
             pty_sess.write(f"\x1b[<0;6;{act_row + 1}M\x1b[<0;6;{act_row + 1}m".encode("ascii"))
             pty_sess.wait_for(
-                lambda s: "▾ Activity" in s.full_text() and "✓ bash" in s.full_text(),
+                lambda s: "▾ ◈ Activity" in s.full_text() and "⌘ bash" in s.full_text(),
                 timeout=5.0,
-                desc="Click expands ▾ Activity and shows the bash row",
+                desc="Click expands ▾ ◈ Activity and shows the bash row",
             )
 
-            tool_row = next(r for r in range(24) if "✓ bash" in pty_sess.screen.row_text(r))
+            tool_row = next(r for r in range(24) if "⌘ bash" in pty_sess.screen.row_text(r))
             pty_sess.write(f"\x1b[<0;6;{tool_row + 1}M\x1b[<0;6;{tool_row + 1}m".encode("ascii"))
             pty_sess.wait_for(
-                lambda s: "▾ ✓ bash" in s.full_text() and "│ L1" in s.full_text() and "│ L5" in s.full_text(),
+                lambda s: "▾ ⌘ bash" in s.full_text() and "│ L1" in s.full_text() and "│ L5" in s.full_text(),
                 timeout=5.0,
                 desc="Click expands tool output and flips to ▾",
             )
 
-            act_exp_row = next(r for r in range(24) if "▾ Activity" in pty_sess.screen.row_text(r))
+            act_exp_row = next(r for r in range(24) if "▾ ◈ Activity" in pty_sess.screen.row_text(r))
             pty_sess.write(f"\x1b[<0;6;{act_exp_row + 1}M\x1b[<0;6;{act_exp_row + 1}m".encode("ascii"))
             pty_sess.wait_for(
-                lambda s: "▸ Activity · ran 1 cmd" in s.full_text() and "│ L1" not in s.full_text(),
+                lambda s: "▸ ◈ Activity · ran 1 cmd" in s.full_text() and "│ L1" not in s.full_text(),
                 timeout=5.0,
-                desc="Click ▾ Activity collapses symmetrically",
+                desc="Click ▾ ◈ Activity collapses symmetrically",
             )
 
             # Scroll back to bottom, submit Turn 2 & Turn 3 -> verify multi-turn fold & Ctrl+T
