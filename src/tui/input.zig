@@ -572,6 +572,13 @@ pub fn handleKeyPress(
         return;
     }
 
+    // Ctrl+B: toggle wide-screen right sidebar
+    if (key.matches('b', .{ .ctrl = true })) {
+        state.chrome.sidebar_hidden = !state.chrome.sidebar_hidden;
+        state.setNotice(if (state.chrome.sidebar_hidden) "sidebar: hidden" else "sidebar: shown");
+        return;
+    }
+
     // Ctrl+G: edit the draft in $VISUAL / $EDITOR (tui.zig suspends the terminal after dispatch)
     if (key.matches('g', .{ .ctrl = true })) {
         state.editor_requested = true;
@@ -1752,6 +1759,8 @@ pub fn executeSlashCommand(
             state.pacer.clearRetainingCapacity();
             state.ticker_active.store(false, .release);
             state.md.reset(l0);
+            state.chrome.clearTodos(l0);
+            state.chrome.clearModifiedFiles(l0);
             state.clearFoldOverrides();
             state.clearRewindTurns(l0);
             state.clearUnknownCalls(l0);

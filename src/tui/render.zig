@@ -8,6 +8,7 @@ const comp = @import("composer.zig");
 const state_mod = @import("state.zig");
 const layout = @import("layout.zig");
 const chrome = @import("chrome.zig");
+const sidebar = @import("sidebar.zig");
 const diff_mod = @import("diff.zig");
 
 const ThemeMode = theme.ThemeMode;
@@ -645,9 +646,27 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
         }
     }
 
+    // 2. Wide-screen collapsible right sidebar & 1-row Top Session Header Bar (non-empty transcript)
+    const sidebar_w: u16 = sidebar.sidebarWidth(win.width, win.height, state);
+    const main_w: u16 = win.width - sidebar_w;
+    if (sidebar_w > 0) {
+        const side_win = win.child(.{
+            .x_off = @intCast(main_w),
+            .y_off = 0,
+            .width = sidebar_w,
+            .height = win.height - Layout.bottom_bar_rows,
+        });
+        try sidebar.renderSidebar(fa, side_win, tokens, state);
+    }
+    const top_hdr_rows: u16 = if (!chrome.welcomeVisible(state) and win.height >= 8) 1 else 0;
+    if (top_hdr_rows > 0) {
+        const hdr_win = win.child(.{ .x_off = 0, .y_off = 0, .width = main_w, .height = 1 });
+        try sidebar.renderSessionHeader(fa, hdr_win, tokens, state, win.width >= sidebar.min_screen_width);
+    }
+
     // 3. Adaptive multi-line composer with comfortable vertical padding (hidden when Data/Approval/Question panel is open)
-    const margin_x: u16 = if (win.width > Layout.min_margin_width) Layout.composer_margin_x else 0;
-    const comp_w: u16 = win.width - (margin_x * 2);
+    const margin_x: u16 = if (main_w > Layout.min_margin_width) Layout.composer_margin_x else 0;
+    const comp_w: u16 = main_w - (margin_x * 2);
     const has_bottom_panel: bool = (state.panel.open or state.pending_approval != null or state.pending_question != null or state.rewind_panel_open) and
         win.height >= Layout.panel_min_screen_height;
     const show_composer: bool = !has_bottom_panel;
@@ -658,7 +677,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
     const comp_pad_y: u16 = if (win.height >= Layout.composer_pad_min_height) Layout.composer_pad_y else 0;
 
     var composer_chrome_from_bottom: u16 = Layout.bottom_bar_rows + comp_bot_gap;
-    var dynamic_chrome_rows: u16 = Layout.top_bar_rows + composer_chrome_from_bottom;
+    var dynamic_chrome_rows: u16 = top_hdr_rows + composer_chrome_from_bottom;
 
     if (show_composer) {
         var comp_lines: std.ArrayList([]const u8) = .empty;
@@ -681,14 +700,14 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
         }
         const cur_prefix_slice = state.composer.items[cur_line_start..clamped_cur];
 
-        const fixed_chrome_rows: u16 = Layout.top_bar_rows + Layout.bottom_bar_rows + comp_bot_gap + comp_top_gap + (comp_pad_y * 2);
+        const fixed_chrome_rows: u16 = top_hdr_rows + Layout.bottom_bar_rows + comp_bot_gap + comp_top_gap + (comp_pad_y * 2);
         const max_avail_comp_h: u16 = @max(@as(u16, 1), win.height -| (fixed_chrome_rows + 1));
         const desired_comp_rows: u16 = @intCast(@min(@as(usize, Layout.composer_max_rows), comp_lines.items.len));
         const comp_text_rows: u16 = @min(desired_comp_rows, max_avail_comp_h);
         const comp_total_rows: u16 = comp_text_rows + (comp_pad_y * 2);
 
         composer_chrome_from_bottom = Layout.bottom_bar_rows + comp_bot_gap + comp_total_rows + comp_top_gap;
-        dynamic_chrome_rows = Layout.top_bar_rows + composer_chrome_from_bottom;
+        dynamic_chrome_rows = top_hdr_rows + composer_chrome_from_bottom;
         const comp_y: i17 = @intCast(win.height - (Layout.bottom_bar_rows + comp_bot_gap + comp_total_rows));
         const comp_win = win.child(.{ .x_off = @intCast(margin_x), .y_off = comp_y, .width = comp_w, .height = comp_total_rows });
         comp_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.primaryStyle() });
@@ -767,9 +786,10 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
         win.hideCursor();
     }
 
-    // Check optional compact strip above composer (queued prompt preview)
+    // Check optional compact strip above composer (pill row when sidebar is hidden, or focused queue strip)
     const has_strip: bool = !has_bottom_panel and
-        (chrome.hasPill(state) and win.height >= Layout.panel_min_screen_height);
+        win.height >= Layout.panel_min_screen_height and
+        ((sidebar_w == 0 and chrome.hasPill(state)) or (state.queue.focused and state.queue.items.items.len > 0));
     const strip_rows: u16 = if (has_strip) 1 else 0;
     const popup_anchor_from_bottom: u16 = if (show_composer)
         (if (has_strip) composer_chrome_from_bottom + strip_rows else composer_chrome_from_bottom -| comp_top_gap)
@@ -802,7 +822,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
 
     // 4. Visual-row wrapped Markdown timeline area (cache_arena backed + viewport draw only)
     for (&state.visible_hits) |*vh| vh.clear();
-    state.visible_hit_top_y = Layout.top_bar_rows;
+    state.visible_hit_top_y = top_hdr_rows;
     state.visible_hit_rows = 0;
     state.visible_body_x0 = margin_x;
     state.visible_body_x1 = margin_x +| comp_w;
@@ -812,7 +832,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
     if (body_h > 0) {
         state.last_body_rows = body_h;
         state.visible_hit_rows = @min(@as(usize, body_h), state.visible_hits.len);
-        const body = win.child(.{ .x_off = 0, .y_off = Layout.top_bar_rows, .width = win.width, .height = body_h });
+        const body = win.child(.{ .x_off = 0, .y_off = top_hdr_rows, .width = main_w, .height = body_h });
         const card_x: u16 = margin_x;
         const card_w: u16 = comp_w;
         const body_text_w: usize = @max(@as(usize, 8), @as(usize, card_w) -| 2);
@@ -989,7 +1009,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                         3 => tokens.fg_secondary,
                         else => tokens.fg_muted,
                     };
-                    try renderWrappedSpansRow(fa, body, win.width, tokens, vr.spans, .{
+                    try renderWrappedSpansRow(fa, body, main_w, tokens, vr.spans, .{
                         .fg = hfg,
                         .bg = tokens.bg_canvas,
                         .bold = true,
@@ -1014,7 +1034,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                         .text = vr.prefix,
                         .style = .{ .fg = tokens.accent_alt, .bg = tokens.bg_surface, .bold = true },
                     }, .{ .row_offset = row, .col_offset = card_x });
-                    try renderWrappedSpansRow(fa, body, card_x + bq_w, tokens, vr.spans, .{
+                    try renderWrappedSpansRow(fa, body, @min(main_w, card_x + bq_w), tokens, vr.spans, .{
                         .fg = tokens.fg_secondary,
                         .bg = tokens.bg_surface,
                         .italic = true,
@@ -1025,11 +1045,11 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                         .text = vr.prefix,
                         .style = .{ .fg = tokens.accent, .bg = tokens.bg_canvas, .bold = true },
                     }, .{ .row_offset = row, .col_offset = card_x });
-                    try renderWrappedSpansRow(fa, body, win.width, tokens, vr.spans, tokens.primaryStyle(), row, card_x + body.gwidth(vr.prefix), hit_opt);
+                    try renderWrappedSpansRow(fa, body, main_w, tokens, vr.spans, tokens.primaryStyle(), row, card_x + body.gwidth(vr.prefix), hit_opt);
                 },
                 .table_sep, .table_cells => try renderTimelineTableRow(fa, body, tokens, vr, row, card_x, card_w, hit_opt),
                 .paragraph => {
-                    try renderWrappedSpansRow(fa, body, win.width, tokens, vr.spans, tokens.primaryStyle(), row, card_x, hit_opt);
+                    try renderWrappedSpansRow(fa, body, main_w, tokens, vr.spans, tokens.primaryStyle(), row, card_x, hit_opt);
                 },
             }
             if (state.focus_key) |fk| {
@@ -1238,7 +1258,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
 
     // 6. Fixed-height Command Data Panel overlay (if open; composer hidden below for zero duplication)
     if (state.panel.open and win.height >= Layout.panel_min_screen_height) {
-        const ph: u16 = @min(state.panel.fixed_height, win.height -| (Layout.top_bar_rows + composer_chrome_from_bottom));
+        const ph: u16 = @min(state.panel.fixed_height, win.height -| (top_hdr_rows + composer_chrome_from_bottom));
         const py: i17 = @intCast(win.height - composer_chrome_from_bottom - ph);
         const panel_win = win.child(.{
             .x_off = @intCast(margin_x),
