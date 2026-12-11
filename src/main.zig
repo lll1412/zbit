@@ -2636,7 +2636,10 @@ fn computeFileSha256Hex(io: std.Io, file_path: []const u8) ![64]u8 {
     var buf: [16 * 1024]u8 = undefined;
     while (true) {
         var iov = [_][]u8{&buf};
-        const n = try file.readStreaming(io, &iov);
+        const n = file.readStreaming(io, &iov) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => return err,
+        };
         if (n == 0) break;
         hasher.update(buf[0..n]);
     }
@@ -2816,7 +2819,10 @@ fn installBinaryAtomic(io: std.Io, src_bin_path: []const u8, dst_bin_path: []con
     var buf: [64 * 1024]u8 = undefined;
     while (true) {
         var iov = [_][]u8{&buf};
-        const n = try src_file.readStreaming(io, &iov);
+        const n = src_file.readStreaming(io, &iov) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => return err,
+        };
         if (n == 0) break;
         try atomic.file.writeStreamingAll(io, buf[0..n]);
     }
@@ -3071,4 +3077,19 @@ test "parseCliArgs update flags, compareSemver, release JSON parsing, and SHA256
     const parsed_sha = extractExpectedSha256(sums, "zbit-v0.2.0-linux-x86_64.tar.gz").?;
     try std.testing.expectEqualStrings("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", &parsed_sha);
     try std.testing.expectEqual(@as(?[64]u8, null), extractExpectedSha256(sums, "other.tar.gz"));
+
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const src_p = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "src.bin" });
+    defer gpa.free(src_p);
+    const dst_p = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "dst.bin" });
+    defer gpa.free(dst_p);
+    try tmp.dir.writeFile(io, .{ .sub_path = "src.bin", .data = "abc" });
+    const sha_abc = try computeFileSha256Hex(io, src_p);
+    try std.testing.expectEqualStrings("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", &sha_abc);
+    try installBinaryAtomic(io, src_p, dst_p);
+    const copied_bytes = try std.Io.Dir.cwd().readFileAlloc(io, dst_p, gpa, .limited(1024));
+    defer gpa.free(copied_bytes);
+    try std.testing.expectEqualStrings("abc", copied_bytes);
 }
