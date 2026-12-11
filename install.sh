@@ -1,6 +1,6 @@
 #!/usr/bin/env sh
 # Installer for zbit (https://github.com/lll1412/zbit)
-# Supports prebuilt GitHub Releases (both public and private repos via GITHUB_TOKEN / GH_TOKEN / gh CLI)
+# Supports prebuilt GitHub Releases (public & private repos via GITHUB_TOKEN / GH_TOKEN / gh CLI)
 # and building from source via --from-source.
 
 set -eu
@@ -9,6 +9,54 @@ ZBIT_REPO="${ZBIT_REPO:-lll1412/zbit}"
 ZBIT_VERSION="${ZBIT_VERSION:-latest}"
 ZBIT_INSTALL_DIR="${ZBIT_INSTALL_DIR:-$HOME/.local/bin}"
 FROM_SOURCE=0
+
+if [ -t 2 ] && [ -z "${NO_COLOR:-}" ]; then
+    C_BOLD="$(printf '\033[1m')"
+    C_DIM="$(printf '\033[2m')"
+    C_GREEN="$(printf '\033[32m')"
+    C_YELLOW="$(printf '\033[33m')"
+    C_RED="$(printf '\033[31m')"
+    C_RESET="$(printf '\033[0m')"
+else
+    C_BOLD=""
+    C_DIM=""
+    C_GREEN=""
+    C_YELLOW=""
+    C_RED=""
+    C_RESET=""
+fi
+
+step() {
+    printf '%s[%s/%s]%s %s\n' "$C_BOLD" "$1" "$2" "$C_RESET" "$3" >&2
+}
+
+info() {
+    printf '      %s%s%s\n' "$C_DIM" "$1" "$C_RESET" >&2
+}
+
+ok() {
+    printf '      %s✓%s %s\n' "$C_GREEN" "$C_RESET" "$1" >&2
+}
+
+warn() {
+    printf '      %s!%s %s\n' "$C_YELLOW" "$C_RESET" "$1" >&2
+}
+
+fail() {
+    headline="$1"
+    hint="${2:-}"
+    detail_file="${3:-}"
+    printf '\n%s✗ %s%s\n' "$C_RED" "$headline" "$C_RESET" >&2
+    if [ -n "$detail_file" ] && [ -s "$detail_file" ]; then
+        printf '%sDetails:%s\n' "$C_DIM" "$C_RESET" >&2
+        tail -n 5 "$detail_file" | sed 's/^/  /' >&2
+        printf '\n' >&2
+    fi
+    if [ -n "$hint" ]; then
+        printf '%sHint:%s %s\n' "$C_YELLOW" "$C_RESET" "$hint" >&2
+    fi
+    exit 1
+}
 
 usage() {
     cat <<'EOF'
@@ -24,23 +72,24 @@ Options:
 Environment variables:
   ZBIT_REPO, ZBIT_VERSION, ZBIT_INSTALL_DIR
   GITHUB_TOKEN / GH_TOKEN (auto-falls back to `gh auth token` for private repos)
+  NO_COLOR          Disable ANSI colors in output
 EOF
 }
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --version)
-            [ "$#" -ge 2 ] || { echo "install.sh: --version requires a value" >&2; exit 2; }
+            [ "$#" -ge 2 ] || { printf '%s✗ --version requires a tag value%s\n' "$C_RED" "$C_RESET" >&2; exit 2; }
             ZBIT_VERSION="$2"
             shift 2
             ;;
         --dir)
-            [ "$#" -ge 2 ] || { echo "install.sh: --dir requires a value" >&2; exit 2; }
+            [ "$#" -ge 2 ] || { printf '%s✗ --dir requires a path%s\n' "$C_RED" "$C_RESET" >&2; exit 2; }
             ZBIT_INSTALL_DIR="$2"
             shift 2
             ;;
         --repo)
-            [ "$#" -ge 2 ] || { echo "install.sh: --repo requires a value" >&2; exit 2; }
+            [ "$#" -ge 2 ] || { printf '%s✗ --repo requires OWNER/REPO%s\n' "$C_RED" "$C_RESET" >&2; exit 2; }
             ZBIT_REPO="$2"
             shift 2
             ;;
@@ -53,12 +102,26 @@ while [ "$#" -gt 0 ]; do
             exit 0
             ;;
         *)
-            echo "install.sh: unknown option '$1'" >&2
+            printf '%s✗ Unknown option: %s%s\n' "$C_RED" "$1" "$C_RESET" >&2
             usage >&2
             exit 2
             ;;
     esac
 done
+
+case "$ZBIT_REPO" in
+    */*)
+        repo_left="${ZBIT_REPO%%/*}"
+        repo_right="${ZBIT_REPO#*/}"
+        case "$repo_right" in
+            */*|"") fail "Invalid repository slug '$ZBIT_REPO'." "Use OWNER/REPO format, e.g. lll1412/zbit." ;;
+        esac
+        [ -n "$repo_left" ] || fail "Invalid repository slug '$ZBIT_REPO'." "Use OWNER/REPO format, e.g. lll1412/zbit."
+        ;;
+    *)
+        fail "Invalid repository slug '$ZBIT_REPO'." "Use OWNER/REPO format, e.g. lll1412/zbit."
+        ;;
+esac
 
 detect_triple() {
     os_raw="$(uname -s)"
@@ -67,38 +130,55 @@ detect_triple() {
         Linux) os="linux" ;;
         Darwin) os="macos" ;;
         *)
-            echo "install.sh: unsupported OS '$os_raw'" >&2
-            exit 1
+            fail "Unsupported OS '$os_raw'." \
+                "Supported OSes: Linux and macOS. Try building from source on other Unix targets with --from-source."
             ;;
     esac
     case "$arch_raw" in
         x86_64|amd64) arch="x86_64" ;;
         aarch64|arm64) arch="aarch64" ;;
         *)
-            echo "install.sh: unsupported architecture '$arch_raw'" >&2
-            exit 1
+            fail "Unsupported architecture '$arch_raw' on $os_raw." \
+                "Supported prebuilt architectures: x86_64 and aarch64/arm64. Try --from-source."
             ;;
     esac
     printf '%s-%s\n' "$os" "$arch"
 }
 
-resolve_token() {
+resolve_token_and_source() {
     if [ -n "${GITHUB_TOKEN:-}" ]; then
-        printf '%s\n' "$GITHUB_TOKEN"
+        printf 'GITHUB_TOKEN\n%s\n' "$GITHUB_TOKEN"
         return 0
     fi
     if [ -n "${GH_TOKEN:-}" ]; then
-        printf '%s\n' "$GH_TOKEN"
+        printf 'GH_TOKEN\n%s\n' "$GH_TOKEN"
         return 0
     fi
     if command -v gh >/dev/null 2>&1; then
         tok="$(gh auth token 2>/dev/null || true)"
         if [ -n "$tok" ]; then
-            printf '%s\n' "$tok"
+            printf 'gh auth token\n%s\n' "$tok"
             return 0
         fi
     fi
-    return 0
+    printf 'none\n\n'
+}
+
+format_bytes() {
+    b="${1:-0}"
+    case "$b" in
+        ''|*[!0-9]*) printf 'unknown size'; return 0 ;;
+    esac
+    if [ "$b" -le 0 ]; then
+        printf 'unknown size'
+    elif [ "$b" -ge 1048576 ]; then
+        tenths=$(( (b * 10 + 524288) / 1048576 ))
+        printf '%d.%d MiB' "$((tenths / 10))" "$((tenths % 10))"
+    elif [ "$b" -ge 1024 ]; then
+        printf '%d KiB' "$(((b + 512) / 1024))"
+    else
+        printf '%d B' "$b"
+    fi
 }
 
 sha256_file() {
@@ -107,8 +187,8 @@ sha256_file() {
     elif command -v shasum >/dev/null 2>&1; then
         shasum -a 256 "$1" | awk '{print tolower($1)}'
     else
-        echo "install.sh: missing sha256sum / shasum" >&2
-        exit 1
+        fail "Neither 'sha256sum' nor 'shasum' was found." \
+            "Install coreutils (sha256sum) or Perl/macOS shasum so release checksums can be verified."
     fi
 }
 
@@ -124,20 +204,27 @@ tag = data.get("tag_name") or ""
 asset_target = sys.argv[2]
 asset_url = ""
 sums_url = ""
+asset_size = 0
+names = []
 for a in data.get("assets") or []:
     name = a.get("name") or ""
+    if name:
+        names.append(name)
     u = a.get("url") or a.get("browser_download_url") or ""
     if name == asset_target:
         asset_url = u
+        asset_size = int(a.get("size") or 0)
     elif name in ("SHA256SUMS.txt", "SHA256SUMS"):
         sums_url = u
 print(tag)
 print(asset_url)
 print(sums_url)
+print(asset_size)
+print(", ".join(names))
 PY
     else
         awk -v target="$asset_name" '
-        BEGIN { tag=""; asset_url=""; sums_url=""; in_assets=0; cur_url=""; cur_name=""; }
+        BEGIN { tag=""; asset_url=""; sums_url=""; names=""; in_assets=0; cur_url=""; cur_name=""; }
         {
             if (tag == "" && match($0, /"tag_name"[ \t]*:[ \t]*"[^"]+"/)) {
                 s = substr($0, RSTART, RLENGTH);
@@ -158,12 +245,13 @@ PY
                     sub(/.*"name"[ \t]*:[ \t]*"/, "", s);
                     sub(/"$/, "", s);
                     cur_name = s;
+                    names = (names == "" ? cur_name : names ", " cur_name);
                     if (cur_name == target && cur_url != "") asset_url = cur_url;
                     if ((cur_name == "SHA256SUMS.txt" || cur_name == "SHA256SUMS") && cur_url != "") sums_url = cur_url;
                 }
             }
         }
-        END { print tag; print asset_url; print sums_url; }
+        END { print tag; print asset_url; print sums_url; print "0"; print names; }
         ' "$json_file"
     fi
 }
@@ -171,123 +259,265 @@ PY
 install_binary_atomic() {
     src="$1"
     dst_dir="$2"
-    mkdir -p "$dst_dir"
+    if ! mkdir -p "$dst_dir" 2>"$TMPDIR/install.err"; then
+        fail "Cannot create install directory '$dst_dir'." \
+            "Try a user-writable directory: --dir \"\$HOME/.local/bin\" (or run with appropriate permissions)." \
+            "$TMPDIR/install.err"
+    fi
     tmp_dst="$dst_dir/.zbit.install.$$"
-    cp "$src" "$tmp_dst"
+    if ! cp "$src" "$tmp_dst" 2>"$TMPDIR/install.err"; then
+        fail "Cannot write to '$dst_dir'." \
+            "Check directory permissions or pass --dir \"\$HOME/.local/bin\"." \
+            "$TMPDIR/install.err"
+    fi
     chmod 0755 "$tmp_dst"
-    mv -f "$tmp_dst" "$dst_dir/zbit"
+    if ! mv -f "$tmp_dst" "$dst_dir/zbit" 2>"$TMPDIR/install.err"; then
+        rm -f "$tmp_dst" 2>/dev/null || true
+        fail "Failed to move binary into '$dst_dir/zbit'." \
+            "Check write permissions on '$dst_dir' or pass --dir \"\$HOME/.local/bin\"." \
+            "$TMPDIR/install.err"
+    fi
     if [ "$(uname -s)" = "Darwin" ] && command -v xattr >/dev/null 2>&1; then
         xattr -d com.apple.quarantine "$dst_dir/zbit" 2>/dev/null || true
     fi
+}
+
+print_post_install_summary() {
+    installed_bin="$1"
+    ver_out="$("$installed_bin" --version 2>/dev/null || printf 'zbit')"
+    ok "Installed $ver_out -> $installed_bin"
+
+    case ":$PATH:" in
+        *":$ZBIT_INSTALL_DIR:"*) ;;
+        *)
+            rc_file="~/.profile"
+            case "${SHELL:-}" in
+                */zsh) rc_file="~/.zshrc" ;;
+                */bash) rc_file="~/.bashrc" ;;
+                *)
+                    if [ "$(uname -s)" = "Darwin" ]; then
+                        rc_file="~/.zshrc"
+                    fi
+                    ;;
+            esac
+            warn "$ZBIT_INSTALL_DIR is not in your PATH"
+            info "Run: export PATH=\"$ZBIT_INSTALL_DIR:\$PATH\" (or add it to $rc_file)"
+            ;;
+    esac
+    info "Run 'zbit --help' to start, or 'zbit update' for future updates."
 }
 
 BASE_TMP="${TMPDIR:-/tmp}"
 BASE_TMP="${BASE_TMP%/}"
 TMPDIR="$(mktemp -d "$BASE_TMP/zbit-install.XXXXXX")"
 chmod 0700 "$TMPDIR"
-trap 'rm -rf "$TMPDIR"' EXIT INT TERM
+
+cleanup() {
+    rm -rf "$TMPDIR"
+}
+on_interrupt() {
+    printf '\n%s✗ Installation cancelled.%s\n' "$C_RED" "$C_RESET" >&2
+    exit 130
+}
+trap cleanup EXIT
+trap on_interrupt INT TERM
+
+printf '%szbit installer%s (%s)\n' "$C_BOLD" "$C_RESET" "$ZBIT_REPO" >&2
 
 if [ "$FROM_SOURCE" -eq 1 ]; then
-    command -v zig >/dev/null 2>&1 || { echo "install.sh: zig is required for --from-source" >&2; exit 1; }
+    TOTAL_STEPS=3
+    step 1 "$TOTAL_STEPS" "Checking build toolchain"
+    command -v zig >/dev/null 2>&1 || fail "Missing 'zig' compiler for --from-source." \
+        "Install Zig 0.17.1 first, or omit --from-source to install a prebuilt release binary."
+    ZIG_VER="$(zig version 2>/dev/null || printf 'unknown')"
     if command -v gh >/dev/null 2>&1; then
-        gh repo clone "$ZBIT_REPO" "$TMPDIR/src" -- --depth=1
+        CLONE_TOOL="gh"
+    elif command -v git >/dev/null 2>&1; then
+        CLONE_TOOL="git"
     else
-        command -v git >/dev/null 2>&1 || { echo "install.sh: git or gh required for --from-source" >&2; exit 1; }
-        git clone --depth=1 "https://github.com/$ZBIT_REPO.git" "$TMPDIR/src"
+        fail "Neither 'gh' nor 'git' is installed." "Install Git or GitHub CLI (gh) and re-run."
     fi
-    (cd "$TMPDIR/src" && zig build -Doptimize=ReleaseFast)
+    info "zig $ZIG_VER · clone via $CLONE_TOOL · target $ZBIT_INSTALL_DIR/zbit"
+
+    step 2 "$TOTAL_STEPS" "Cloning $ZBIT_REPO"
+    if [ "$CLONE_TOOL" = "gh" ]; then
+        if ! gh repo clone "$ZBIT_REPO" "$TMPDIR/src" -- --depth=1 >"$TMPDIR/clone.err" 2>&1; then
+            fail "Failed to clone $ZBIT_REPO via gh." \
+                "Verify repository name and run 'gh auth status' if the repository is private." \
+                "$TMPDIR/clone.err"
+        fi
+    else
+        if ! git clone --depth=1 "https://github.com/$ZBIT_REPO.git" "$TMPDIR/src" >"$TMPDIR/clone.err" 2>&1; then
+            fail "Failed to clone https://github.com/$ZBIT_REPO.git." \
+                "Check network connectivity, or authenticate with 'gh auth login' if this repository is private." \
+                "$TMPDIR/clone.err"
+        fi
+    fi
+
+    step 3 "$TOTAL_STEPS" "Building ReleaseFast binary & installing"
+    info "Compiling with zig build -Doptimize=ReleaseFast (this may take a minute)..."
+    if ! (cd "$TMPDIR/src" && zig build -Doptimize=ReleaseFast) >"$TMPDIR/build.err" 2>&1; then
+        fail "Source build failed." \
+            "zbit requires Zig 0.17.1 (detected: $ZIG_VER)." \
+            "$TMPDIR/build.err"
+    fi
     install_binary_atomic "$TMPDIR/src/zig-out/bin/zbit" "$ZBIT_INSTALL_DIR"
-else
-    command -v curl >/dev/null 2>&1 || { echo "install.sh: curl is required" >&2; exit 1; }
-    command -v tar >/dev/null 2>&1 || { echo "install.sh: tar is required" >&2; exit 1; }
-
-    TRIPLE="$(detect_triple)"
-    TOKEN="$(resolve_token)"
-    CURL_CFG=""
-    if [ -n "$TOKEN" ]; then
-        CURL_CFG="$TMPDIR/curl.cfg"
-        (umask 077 && printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" > "$CURL_CFG")
-    fi
-
-    if [ "$ZBIT_VERSION" = "latest" ]; then
-        API_URL="https://api.github.com/repos/$ZBIT_REPO/releases/latest"
-    else
-        case "$ZBIT_VERSION" in
-            v*|V*) TAG_PARAM="$ZBIT_VERSION" ;;
-            *) TAG_PARAM="v$ZBIT_VERSION" ;;
-        esac
-        API_URL="https://api.github.com/repos/$ZBIT_REPO/releases/tags/$TAG_PARAM"
-    fi
-
-    META_JSON="$TMPDIR/release.json"
-    if [ -n "$CURL_CFG" ]; then
-        curl -fsSL --max-time 30 -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28" -H "User-Agent: zbit-installer" -K "$CURL_CFG" "$API_URL" -o "$META_JSON" || {
-            echo "install.sh: failed to fetch release metadata from $API_URL (check repo access or GITHUB_TOKEN / gh auth login)" >&2
-            exit 1
-        }
-    else
-        curl -fsSL --max-time 30 -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28" -H "User-Agent: zbit-installer" "$API_URL" -o "$META_JSON" || {
-            echo "install.sh: failed to fetch release metadata from $API_URL (for private repos set GITHUB_TOKEN or run gh auth login)" >&2
-            exit 1
-        }
-    fi
-
-    # Extract tag first to construct exact asset filename
-    TAG="$(parse_release_field "$META_JSON" "" | sed -n '1p')"
-    if [ -z "$TAG" ]; then
-        echo "install.sh: missing tag_name in release metadata" >&2
-        exit 1
-    fi
-
-    ASSET_NAME="zbit-${TAG}-${TRIPLE}.tar.gz"
-    PARSED="$(parse_release_field "$META_JSON" "$ASSET_NAME")"
-    ASSET_URL="$(printf '%s\n' "$PARSED" | sed -n '2p')"
-    SUMS_URL="$(printf '%s\n' "$PARSED" | sed -n '3p')"
-
-    if [ -z "$ASSET_URL" ]; then
-        echo "install.sh: release $TAG does not contain asset '$ASSET_NAME'" >&2
-        exit 1
-    fi
-
-    ARCHIVE_PATH="$TMPDIR/$ASSET_NAME"
-    if [ -n "$CURL_CFG" ]; then
-        curl -fsSL --max-time 180 -H "Accept: application/octet-stream" -H "X-GitHub-Api-Version: 2022-11-28" -H "User-Agent: zbit-installer" -K "$CURL_CFG" "$ASSET_URL" -o "$ARCHIVE_PATH"
-    else
-        curl -fsSL --max-time 180 -H "Accept: application/octet-stream" -H "X-GitHub-Api-Version: 2022-11-28" -H "User-Agent: zbit-installer" "$ASSET_URL" -o "$ARCHIVE_PATH"
-    fi
-
-    if [ -n "$SUMS_URL" ]; then
-        SUMS_PATH="$TMPDIR/SHA256SUMS.txt"
-        if [ -n "$CURL_CFG" ]; then
-            curl -fsSL --max-time 30 -H "Accept: application/octet-stream" -H "X-GitHub-Api-Version: 2022-11-28" -H "User-Agent: zbit-installer" -K "$CURL_CFG" "$SUMS_URL" -o "$SUMS_PATH"
-        else
-            curl -fsSL --max-time 30 -H "Accept: application/octet-stream" -H "X-GitHub-Api-Version: 2022-11-28" -H "User-Agent: zbit-installer" "$SUMS_URL" -o "$SUMS_PATH"
-        fi
-        EXPECTED_SHA="$(awk -v name="$ASSET_NAME" '{
-            f=$2; sub(/^\*/, "", f); sub(/^\.\//, "", f);
-            if (f == name || f ~ ("/" name "$")) { print tolower($1); exit }
-        }' "$SUMS_PATH")"
-        if [ -z "$EXPECTED_SHA" ]; then
-            echo "install.sh: checksum for '$ASSET_NAME' not found in SHA256SUMS.txt" >&2
-            exit 1
-        fi
-        ACTUAL_SHA="$(sha256_file "$ARCHIVE_PATH")"
-        if [ "$EXPECTED_SHA" != "$ACTUAL_SHA" ]; then
-            echo "install.sh: SHA-256 mismatch for $ASSET_NAME (expected $EXPECTED_SHA, got $ACTUAL_SHA)" >&2
-            exit 1
-        fi
-    fi
-
-    tar -xzf "$ARCHIVE_PATH" -C "$TMPDIR"
-    [ -f "$TMPDIR/zbit" ] || { echo "install.sh: archive did not contain 'zbit'" >&2; exit 1; }
-    install_binary_atomic "$TMPDIR/zbit" "$ZBIT_INSTALL_DIR"
+    print_post_install_summary "$ZBIT_INSTALL_DIR/zbit"
+    exit 0
 fi
 
-VERSION_OUT="$("$ZBIT_INSTALL_DIR/zbit" --version 2>/dev/null || true)"
-echo "Installed $VERSION_OUT at $ZBIT_INSTALL_DIR/zbit"
-case ":$PATH:" in
-    *":$ZBIT_INSTALL_DIR:"*) ;;
+TOTAL_STEPS=5
+step 1 "$TOTAL_STEPS" "Detecting platform & authentication"
+command -v curl >/dev/null 2>&1 || fail "Missing required tool 'curl'." "Install curl and re-run."
+command -v tar >/dev/null 2>&1 || fail "Missing required tool 'tar'." "Install tar and re-run."
+
+TRIPLE="$(detect_triple)"
+TOK_INFO="$(resolve_token_and_source)"
+TOKEN_SRC="$(printf '%s\n' "$TOK_INFO" | sed -n '1p')"
+TOKEN="$(printf '%s\n' "$TOK_INFO" | sed -n '2p')"
+CURL_CFG=""
+if [ -n "$TOKEN" ]; then
+    CURL_CFG="$TMPDIR/curl.cfg"
+    (umask 077 && printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" > "$CURL_CFG")
+fi
+info "Target: $TRIPLE · Auth: $TOKEN_SRC · Dest: $ZBIT_INSTALL_DIR/zbit"
+
+step 2 "$TOTAL_STEPS" "Fetching release metadata ($ZBIT_VERSION)"
+if [ "$ZBIT_VERSION" = "latest" ]; then
+    API_URL="https://api.github.com/repos/$ZBIT_REPO/releases/latest"
+else
+    case "$ZBIT_VERSION" in
+        v*|V*) TAG_PARAM="$ZBIT_VERSION" ;;
+        *) TAG_PARAM="v$ZBIT_VERSION" ;;
+    esac
+    API_URL="https://api.github.com/repos/$ZBIT_REPO/releases/tags/$TAG_PARAM"
+fi
+
+META_JSON="$TMPDIR/release.json"
+HTTP_CODE=""
+CURL_RC=0
+if [ -n "$CURL_CFG" ]; then
+    HTTP_CODE="$(curl -sSL --max-time 30 -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28" -H "User-Agent: zbit-installer" -K "$CURL_CFG" -o "$META_JSON" -w '%{http_code}' "$API_URL" 2>"$TMPDIR/curl.err")" || CURL_RC=$?
+else
+    HTTP_CODE="$(curl -sSL --max-time 30 -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28" -H "User-Agent: zbit-installer" -o "$META_JSON" -w '%{http_code}' "$API_URL" 2>"$TMPDIR/curl.err")" || CURL_RC=$?
+fi
+
+if [ "$CURL_RC" -ne 0 ]; then
+    fail "Could not reach GitHub API ($API_URL)." \
+        "Check your network connection or proxy settings (HTTPS_PROXY / https_proxy)." \
+        "$TMPDIR/curl.err"
+fi
+
+case "$HTTP_CODE" in
+    200) ;;
+    404)
+        if [ -z "$TOKEN" ]; then
+            fail "Release not found or repository '$ZBIT_REPO' is private (HTTP 404)." \
+                "For private repos, run 'gh auth login' or set GITHUB_TOKEN, or verify --version '$ZBIT_VERSION'." \
+                "$META_JSON"
+        else
+            fail "Release '$ZBIT_VERSION' not found in '$ZBIT_REPO' (HTTP 404)." \
+                "Check the repository name and available release tags (or omit --version for latest)." \
+                "$META_JSON"
+        fi
+        ;;
+    401|403)
+        fail "GitHub API access denied (HTTP $HTTP_CODE)." \
+            "Refresh your token ('gh auth refresh' / export GITHUB_TOKEN) or wait if unauthenticated rate-limited." \
+            "$META_JSON"
+        ;;
     *)
-        echo "Note: add $ZBIT_INSTALL_DIR to your PATH (e.g. export PATH=\"$ZBIT_INSTALL_DIR:\$PATH\")"
+        fail "GitHub API returned unexpected HTTP $HTTP_CODE for $API_URL." \
+            "Retry shortly or check GitHub service status." \
+            "$META_JSON"
         ;;
 esac
+
+TAG="$(parse_release_field "$META_JSON" "" | sed -n '1p')"
+if [ -z "$TAG" ]; then
+    fail "Release metadata is missing 'tag_name'." \
+        "Check that $ZBIT_REPO has a published GitHub Release." \
+        "$META_JSON"
+fi
+
+ASSET_NAME="zbit-${TAG}-${TRIPLE}.tar.gz"
+PARSED="$(parse_release_field "$META_JSON" "$ASSET_NAME")"
+ASSET_URL="$(printf '%s\n' "$PARSED" | sed -n '2p')"
+SUMS_URL="$(printf '%s\n' "$PARSED" | sed -n '3p')"
+ASSET_SIZE="$(printf '%s\n' "$PARSED" | sed -n '4p')"
+AVAIL_ASSETS="$(printf '%s\n' "$PARSED" | sed -n '5p')"
+
+if [ -z "$ASSET_URL" ]; then
+    fail "Release $TAG does not contain binary asset '$ASSET_NAME'." \
+        "Available assets: ${AVAIL_ASSETS:-none}. Try building from source with --from-source."
+fi
+info "Resolved $TAG ($ASSET_NAME, $(format_bytes "$ASSET_SIZE"))"
+
+step 3 "$TOTAL_STEPS" "Downloading $ASSET_NAME ($(format_bytes "$ASSET_SIZE"))"
+ARCHIVE_PATH="$TMPDIR/$ASSET_NAME"
+DL_RC=0
+if [ -t 2 ]; then
+    if [ -n "$CURL_CFG" ]; then
+        curl -fL -# --max-time 180 -H "Accept: application/octet-stream" -H "X-GitHub-Api-Version: 2022-11-28" -H "User-Agent: zbit-installer" -K "$CURL_CFG" "$ASSET_URL" -o "$ARCHIVE_PATH" || DL_RC=$?
+    else
+        curl -fL -# --max-time 180 -H "Accept: application/octet-stream" -H "X-GitHub-Api-Version: 2022-11-28" -H "User-Agent: zbit-installer" "$ASSET_URL" -o "$ARCHIVE_PATH" || DL_RC=$?
+    fi
+else
+    if [ -n "$CURL_CFG" ]; then
+        curl -fsSL --max-time 180 -H "Accept: application/octet-stream" -H "X-GitHub-Api-Version: 2022-11-28" -H "User-Agent: zbit-installer" -K "$CURL_CFG" "$ASSET_URL" -o "$ARCHIVE_PATH" 2>"$TMPDIR/curl.err" || DL_RC=$?
+    else
+        curl -fsSL --max-time 180 -H "Accept: application/octet-stream" -H "X-GitHub-Api-Version: 2022-11-28" -H "User-Agent: zbit-installer" "$ASSET_URL" -o "$ARCHIVE_PATH" 2>"$TMPDIR/curl.err" || DL_RC=$?
+    fi
+fi
+
+if [ "$DL_RC" -ne 0 ]; then
+    fail "Failed to download '$ASSET_NAME' (curl exit $DL_RC)." \
+        "Check your network connection, proxy, or GitHub token permissions and retry." \
+        "$TMPDIR/curl.err"
+fi
+ok "Downloaded $(format_bytes "$(wc -c < "$ARCHIVE_PATH" | tr -d ' ')")"
+
+step 4 "$TOTAL_STEPS" "Verifying SHA-256 checksum"
+if [ -n "$SUMS_URL" ]; then
+    SUMS_PATH="$TMPDIR/SHA256SUMS.txt"
+    SUMS_RC=0
+    if [ -n "$CURL_CFG" ]; then
+        curl -fsSL --max-time 30 -H "Accept: application/octet-stream" -H "X-GitHub-Api-Version: 2022-11-28" -H "User-Agent: zbit-installer" -K "$CURL_CFG" "$SUMS_URL" -o "$SUMS_PATH" 2>"$TMPDIR/curl.err" || SUMS_RC=$?
+    else
+        curl -fsSL --max-time 30 -H "Accept: application/octet-stream" -H "X-GitHub-Api-Version: 2022-11-28" -H "User-Agent: zbit-installer" "$SUMS_URL" -o "$SUMS_PATH" 2>"$TMPDIR/curl.err" || SUMS_RC=$?
+    fi
+    if [ "$SUMS_RC" -ne 0 ]; then
+        fail "Failed to download SHA256SUMS.txt for $TAG." \
+            "Retry shortly or check token permissions." \
+            "$TMPDIR/curl.err"
+    fi
+    EXPECTED_SHA="$(awk -v name="$ASSET_NAME" '{
+        f=$2; sub(/^\*/, "", f); sub(/^\.\//, "", f);
+        if (f == name || f ~ ("/" name "$")) { print tolower($1); exit }
+    }' "$SUMS_PATH")"
+    if [ -z "$EXPECTED_SHA" ]; then
+        fail "Checksum entry for '$ASSET_NAME' missing from SHA256SUMS.txt." \
+            "Report this release packaging issue or install with --from-source."
+    fi
+    ACTUAL_SHA="$(sha256_file "$ARCHIVE_PATH")"
+    if [ "$EXPECTED_SHA" != "$ACTUAL_SHA" ]; then
+        fail "SHA-256 mismatch for '$ASSET_NAME' (expected $EXPECTED_SHA, got $ACTUAL_SHA)." \
+            "The download may be corrupted or incomplete; aborting without modifying '$ZBIT_INSTALL_DIR/zbit'."
+    fi
+    SHORT_SHA="$(printf '%s' "$ACTUAL_SHA" | cut -c1-12)"
+    ok "SHA-256 verified (${SHORT_SHA}...)"
+else
+    warn "SHA256SUMS.txt not attached to $TAG; skipping checksum verification"
+fi
+
+step 5 "$TOTAL_STEPS" "Extracting & installing"
+if ! tar -xzf "$ARCHIVE_PATH" -C "$TMPDIR" 2>"$TMPDIR/tar.err"; then
+    fail "Failed to extract '$ASSET_NAME'." \
+        "The downloaded archive may be incomplete; please retry." \
+        "$TMPDIR/tar.err"
+fi
+[ -f "$TMPDIR/zbit" ] || fail "Archive '$ASSET_NAME' did not contain 'zbit' binary." \
+    "Try another release with --version or build with --from-source."
+
+install_binary_atomic "$TMPDIR/zbit" "$ZBIT_INSTALL_DIR"
+print_post_install_summary "$ZBIT_INSTALL_DIR/zbit"
