@@ -57,7 +57,7 @@ pub const BUILTIN_SLASH_COMMANDS = [_]SlashCommandSpec{
     .{ .id = .thinking, .name = "thinking", .alias = "effort", .args_hint = "<off|low|medium|high|xhigh>", .domain = .model_runtime, .summary = "Set reasoning effort level" },
     .{ .id = .permissions, .name = "permissions", .args_hint = "<ask|auto|full-access>", .domain = .model_runtime, .summary = "Switch permission mode (ask/auto/full-access)" },
     .{ .id = .config, .name = "config", .alias = "settings", .args_hint = "[set|explain]", .domain = .model_runtime, .summary = "Open 5-tab config & policy panel" },
-    .{ .id = .theme, .name = "theme", .args_hint = "[dark|light]", .domain = .model_runtime, .summary = "Switch TUI dark/light theme" },
+    .{ .id = .theme, .name = "theme", .args_hint = "[system|dark|light]", .domain = .model_runtime, .summary = "Switch TUI theme (system follows the terminal)" },
     // 会话生命周期 (4)
     .{ .id = .new, .name = "new", .alias = "clear", .domain = .session_lifecycle, .summary = "Start a fresh session" },
     .{ .id = .resume_cmd, .name = "resume", .args_hint = "[title]", .domain = .session_lifecycle, .summary = "Resume an existing WAL session" },
@@ -188,6 +188,13 @@ pub fn findAtomicAtTokenSpan(text: []const u8, cursor: usize, dir: DeleteDir) ?T
 }
 
 pub fn deleteComposerAtCursor(buf: *std.ArrayList(u8), cursor: *usize, dir: DeleteDir, popup_open: bool) bool {
+    if (findPasteMarkerSpan(buf.items, cursor.*, dir)) |span| {
+        const tail = buf.items.len - span.end;
+        if (tail > 0) std.mem.copyForwards(u8, buf.items[span.start .. span.start + tail], buf.items[span.end..]);
+        buf.items.len -= span.end - span.start;
+        cursor.* = span.start;
+        return true;
+    }
     if (!popup_open) {
         if (findAtomicAtTokenSpan(buf.items, cursor.*, dir)) |span| {
             const count = span.end - span.start;
@@ -519,7 +526,8 @@ pub const ConfigFieldId = enum(usize) {
     shimmer = 8,
     mouse = 9,
     running_queue_mode = 10,
-    permission_mode = 11,
+    notify = 11,
+    permission_mode = 12,
 
     pub const count = @typeInfo(ConfigFieldId).@"enum".field_names.len;
 
@@ -536,7 +544,7 @@ pub const ConfigFieldId = enum(usize) {
         return switch (self) {
             .provider, .provider_base_url, .provider_api_key => .provider,
             .model, .effort, .compaction_enabled => .model,
-            .theme, .view, .shimmer, .mouse, .running_queue_mode => .appearance,
+            .theme, .view, .shimmer, .mouse, .running_queue_mode, .notify => .appearance,
             .permission_mode => .safety,
         };
     }
@@ -554,6 +562,7 @@ pub const ConfigFieldId = enum(usize) {
             .shimmer => "shimmer",
             .mouse => "mouse",
             .running_queue_mode => "queue mode",
+            .notify => "notify",
             .permission_mode => "permissions",
         };
     }
@@ -651,7 +660,10 @@ pub const DataPanelState = struct {
     }
 
     pub fn currentTheme(self: *const DataPanelState) ThemeMode {
-        return if (std.mem.eql(u8, self.field(.theme).value(), "light")) .light else .dark;
+        const v = self.field(.theme).value();
+        if (std.mem.eql(u8, v, "light")) return .light;
+        if (std.mem.eql(u8, v, "dark")) return .dark;
+        return .system;
     }
 
     pub fn currentModel(self: *const DataPanelState) []const u8 {
@@ -695,11 +707,12 @@ pub fn defaultConfigFields() [ConfigFieldId.count]ConfigField {
         .{ .key = "model", .locked = false, .source = "discovered", .options = &.{ DefaultStrings.model, "qwen-fn", "qwen-27b", "inkling" }, .selected_opt = 0 },
         .{ .key = "effort", .locked = false, .source = "default", .options = &.{ "off", "low", "medium", "high", "xhigh" }, .selected_opt = 4 },
         .{ .key = "compaction.enabled", .locked = false, .source = "default", .options = &.{ "true", "false" }, .selected_opt = 0 },
-        .{ .key = "tui.theme", .locked = false, .source = "default", .options = &.{ "dark", "light" }, .selected_opt = 0 },
+        .{ .key = "tui.theme", .locked = false, .source = "default", .options = &.{ "system", "dark", "light" }, .selected_opt = 0 },
         .{ .key = "tui.view", .locked = false, .source = "default", .options = enumOptionNames(ViewMode), .selected_opt = 0 },
         .{ .key = "tui.shimmer", .locked = false, .source = "default", .options = &.{ "true", "false" }, .selected_opt = 0 },
         .{ .key = "tui.mouse", .locked = false, .source = "default", .options = &.{ "true", "false" }, .selected_opt = 0 },
         .{ .key = "input.running_queue_mode", .locked = false, .source = "default", .options = &.{ "follow_up", "steer" }, .selected_opt = 0 },
+        .{ .key = "tui.notify", .locked = false, .source = "default", .options = &.{ "auto", "osc9", "bell", "off" }, .selected_opt = 0 },
         .{ .key = "permission_mode", .locked = false, .source = "default", .options = &.{ "ask", "auto", "full-access" }, .selected_opt = 0 },
     };
 }
@@ -769,4 +782,269 @@ pub fn moveCursorVertical(bytes: []const u8, cur: usize, dir: isize) ?usize {
         while (next_end < bytes.len and bytes[next_end] != '\n') : (next_end += 1) {}
         return @min(next_end, next_start + col_bytes);
     }
+}
+
+// ──────── A5 原子粘贴标记 `[paste #N +L lines]` / `[paste #N C chars]` ────────
+
+pub const paste_line_threshold: usize = 10;
+pub const paste_byte_threshold: usize = 1000;
+
+/// 行数（末尾换行不计入新行）。
+pub fn pasteLineCount(text: []const u8) usize {
+    if (text.len == 0) return 0;
+    var n: usize = 1;
+    for (text, 0..) |c, i| {
+        if (c == '\n' and i + 1 < text.len) n += 1;
+    }
+    return n;
+}
+
+/// 大粘贴判定：> 10 行或 > 1000 字节。
+pub fn pasteIsLarge(text: []const u8) bool {
+    return text.len > paste_byte_threshold or pasteLineCount(text) > paste_line_threshold;
+}
+
+/// 把 `\r\n` / `\r` 规范化为 `\n`，制表符展开为一个空格，丢弃其它控制字节。
+/// owned_transfer: 调用方释放返回切片。
+pub fn normalizePasteText(alloc: std.mem.Allocator, raw: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var i: usize = 0;
+    while (i < raw.len) : (i += 1) {
+        const b = raw[i];
+        if (b == '\r') {
+            if (i + 1 < raw.len and raw[i + 1] == '\n') i += 1;
+            try out.append(alloc, '\n');
+        } else if (b == '\n') {
+            try out.append(alloc, '\n');
+        } else if (b == '\t') {
+            try out.append(alloc, ' ');
+        } else if (b < 0x20 or b == 0x7F) {
+            continue;
+        } else {
+            try out.append(alloc, b);
+        }
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+/// 写入标记文本到 buf；borrowed_in_cb: 返回 buf 的子切片。
+pub fn formatPasteMarker(buf: []u8, id: usize, text: []const u8) []const u8 {
+    const lines = pasteLineCount(text);
+    return (if (lines > 1)
+        std.fmt.bufPrint(buf, "[paste #{d} +{d} lines]", .{ id, lines })
+    else
+        std.fmt.bufPrint(buf, "[paste #{d} {d} chars]", .{ id, text.len })) catch buf[0..0];
+}
+
+pub const PasteSpan = struct { start: usize, end: usize, id: usize };
+
+/// 解析 text[i..] 开头的标记（语法检查，不校验 id 是否登记）。
+pub fn parsePasteMarkerAt(text: []const u8, i: usize) ?PasteSpan {
+    const prefix = "[paste #";
+    if (i + prefix.len >= text.len or !std.mem.startsWith(u8, text[i..], prefix)) return null;
+    var p = i + prefix.len;
+    const id_start = p;
+    while (p < text.len and text[p] >= '0' and text[p] <= '9') : (p += 1) {}
+    if (p == id_start or p - id_start > 6 or p >= text.len or text[p] != ' ') return null;
+    const id = std.fmt.parseInt(usize, text[id_start..p], 10) catch return null;
+    p += 1;
+    if (p < text.len and text[p] == '+') p += 1;
+    const n_start = p;
+    while (p < text.len and text[p] >= '0' and text[p] <= '9') : (p += 1) {}
+    if (p == n_start or p - n_start > 9) return null;
+    const tail = text[p..];
+    const suffix: []const u8 = if (std.mem.startsWith(u8, tail, " lines]")) " lines]" else if (std.mem.startsWith(u8, tail, " chars]")) " chars]" else return null;
+    return .{ .start = i, .end = p + suffix.len, .id = id };
+}
+
+/// 光标处的标记 span：backspace 取光标在 (start, end]，delete 取 [start, end)。
+pub fn findPasteMarkerSpan(text: []const u8, cursor: usize, dir: DeleteDir) ?TokenSpan {
+    var i: usize = 0;
+    while (i < text.len) : (i += 1) {
+        if (text[i] != '[') continue;
+        const sp = parsePasteMarkerAt(text, i) orelse continue;
+        const hit = switch (dir) {
+            .backspace => cursor > sp.start and cursor <= sp.end,
+            .delete => cursor >= sp.start and cursor < sp.end,
+        };
+        if (hit) return .{ .start = sp.start, .end = sp.end };
+        i = sp.end - 1;
+    }
+    return null;
+}
+
+/// Left/Right 越过标记时整体跳过；非标记返回 null（由调用方走 UTF-8 步进）。
+pub fn pasteMarkerJump(text: []const u8, cursor: usize, left: bool) ?usize {
+    if (findPasteMarkerSpan(text, cursor, if (left) .backspace else .delete)) |sp| {
+        return if (left) sp.start else sp.end;
+    }
+    return null;
+}
+
+/// 把登记过的标记展开为原文；`pastes[id-1]` 为原文。未登记或标签不一致的文本原样保留。
+/// owned_transfer: 调用方释放返回切片。pastes 为 borrowed_in_cb。
+pub fn expandPasteMarkers(alloc: std.mem.Allocator, text: []const u8, pastes: []const []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var i: usize = 0;
+    while (i < text.len) {
+        if (text[i] == '[') {
+            if (parsePasteMarkerAt(text, i)) |sp| {
+                if (sp.id >= 1 and sp.id <= pastes.len) {
+                    var lbl: [48]u8 = undefined;
+                    const want = formatPasteMarker(&lbl, sp.id, pastes[sp.id - 1]);
+                    if (std.mem.eql(u8, want, text[sp.start..sp.end])) {
+                        try out.appendSlice(alloc, pastes[sp.id - 1]);
+                        i = sp.end;
+                        continue;
+                    }
+                }
+            }
+        }
+        try out.append(alloc, text[i]);
+        i += 1;
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+// ──────── A10 队列：Esc 中断时取回 follow_up ────────
+
+/// 取出所有 follow_up 条目，以空行连接；无则返回 null。owned_transfer。
+pub fn drainFollowUps(q: *RunningQueue, alloc: std.mem.Allocator) !?[]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var i: usize = 0;
+    var taken: usize = 0;
+    while (i < q.items.items.len) {
+        if (q.items.items[i].mode != .follow_up) {
+            i += 1;
+            continue;
+        }
+        const it = q.items.orderedRemove(i);
+        defer alloc.free(it.text);
+        if (taken > 0) try out.appendSlice(alloc, "\n\n");
+        try out.appendSlice(alloc, it.text);
+        taken += 1;
+    }
+    q.viewport.total_items = q.items.items.len;
+    q.viewport.ensureVisible(4);
+    if (q.items.items.len == 0) q.focused = false;
+    if (taken == 0) {
+        out.deinit(alloc);
+        return null;
+    }
+    return try out.toOwnedSlice(alloc);
+}
+
+/// 草稿在前、取回内容在后，空行分隔。
+pub fn appendDraftBlock(buf: *std.ArrayList(u8), alloc: std.mem.Allocator, block: []const u8) !void {
+    const trimmed_len = std.mem.trimEnd(u8, buf.items, " \t\r\n").len;
+    if (trimmed_len > 0) {
+        buf.items.len = trimmed_len;
+        try buf.appendSlice(alloc, "\n\n");
+    } else {
+        buf.clearRetainingCapacity();
+    }
+    try buf.appendSlice(alloc, block);
+}
+
+// ──────── A8 配置面板：选择器与通知 ────────
+
+pub const ConfigPicker = struct {
+    field: ConfigFieldId,
+    vp: ListViewport = .{},
+};
+
+/// model / provider 行只能经 Enter 选择器修改。
+pub fn configFieldUsesPicker(id: ?ConfigFieldId) bool {
+    const f = id orelse return false;
+    return f == .model or f == .provider;
+}
+
+/// 通知文本 `<label>: <value>`；布尔值显示 on/off。borrowed_in_cb: 返回 buf 子切片。
+pub fn formatConfigNotice(buf: []u8, key: []const u8, value: []const u8) []const u8 {
+    var k = key;
+    if (std.mem.startsWith(u8, k, "tui.")) k = k["tui.".len..];
+    if (std.mem.startsWith(u8, k, "input.")) k = k["input.".len..];
+    if (std.mem.eql(u8, k, "compaction.enabled")) k = "compaction";
+    if (std.mem.eql(u8, k, "running_queue_mode")) k = "queue mode";
+    if (std.mem.eql(u8, k, "permission_mode")) k = "permissions";
+    const v: []const u8 = if (std.mem.eql(u8, value, "true")) "on" else if (std.mem.eql(u8, value, "false")) "off" else value;
+    return std.fmt.bufPrint(buf, "{s}: {s}", .{ k, v }) catch buf[0..0];
+}
+
+test "paste markers: classify, format, atomic span, expand" {
+    const a = std.testing.allocator;
+    try std.testing.expect(!pasteIsLarge("short\nthree\nlines"));
+    try std.testing.expect(pasteIsLarge("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk"));
+    try std.testing.expect(!pasteIsLarge("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\n"));
+    const long = try a.alloc(u8, 1001);
+    defer a.free(long);
+    @memset(long, 'x');
+    try std.testing.expect(pasteIsLarge(long));
+    var buf: [48]u8 = undefined;
+    try std.testing.expectEqualStrings("[paste #1 1001 chars]", formatPasteMarker(&buf, 1, long));
+    try std.testing.expectEqualStrings("[paste #2 +11 lines]", formatPasteMarker(&buf, 2, "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk"));
+
+    const text = "ab [paste #1 +11 lines] cd";
+    const sp = findPasteMarkerSpan(text, 23, .backspace).?;
+    try std.testing.expectEqual(@as(usize, 3), sp.start);
+    try std.testing.expectEqual(@as(usize, 23), sp.end);
+    try std.testing.expect(findPasteMarkerSpan(text, 3, .backspace) == null);
+    try std.testing.expect(findPasteMarkerSpan(text, 3, .delete) != null);
+    try std.testing.expectEqual(@as(?usize, 3), pasteMarkerJump(text, 23, true));
+    try std.testing.expectEqual(@as(?usize, 23), pasteMarkerJump(text, 3, false));
+    try std.testing.expect(parsePasteMarkerAt("[paste #x]", 0) == null);
+
+    const body = "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk";
+    const pastes = [_][]const u8{body};
+    const ex = try expandPasteMarkers(a, "x [paste #1 +11 lines] y [paste #1 +99 lines] [paste #2 3 chars]", &pastes);
+    defer a.free(ex);
+    try std.testing.expectEqualStrings("x a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk y [paste #1 +99 lines] [paste #2 3 chars]", ex);
+}
+
+test "paste marker delete removes the whole marker" {
+    const a = std.testing.allocator;
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(a);
+    try buf.appendSlice(a, "hi [paste #1 +12 lines]!");
+    var cur: usize = 23;
+    try std.testing.expect(deleteComposerAtCursor(&buf, &cur, .backspace, false));
+    try std.testing.expectEqualStrings("hi !", buf.items);
+    try std.testing.expectEqual(@as(usize, 3), cur);
+}
+
+test "normalizePasteText handles CRLF and tabs" {
+    const a = std.testing.allocator;
+    const out = try normalizePasteText(a, "a\r\nb\rc\td\x01");
+    defer a.free(out);
+    try std.testing.expectEqualStrings("a\nb\nc d", out);
+}
+
+test "drainFollowUps joins follow_up items and keeps steer" {
+    const a = std.testing.allocator;
+    var q: RunningQueue = .{};
+    defer q.deinit(a);
+    try q.enqueue(a, "one", .follow_up);
+    try q.enqueue(a, "steer me", .steer);
+    try q.enqueue(a, "two", .follow_up);
+    const joined = (try drainFollowUps(&q, a)).?;
+    defer a.free(joined);
+    try std.testing.expectEqualStrings("one\n\ntwo", joined);
+    try std.testing.expectEqual(@as(usize, 1), q.items.items.len);
+    try std.testing.expect((try drainFollowUps(&q, a)) == null);
+    var b: std.ArrayList(u8) = .empty;
+    defer b.deinit(a);
+    try b.appendSlice(a, "draft\n");
+    try appendDraftBlock(&b, a, "back");
+    try std.testing.expectEqualStrings("draft\n\nback", b.items);
+}
+
+test "formatConfigNotice never emits a bare boolean" {
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("shimmer: off", formatConfigNotice(&buf, "tui.shimmer", "false"));
+    try std.testing.expectEqualStrings("view: verbose", formatConfigNotice(&buf, "tui.view", "verbose"));
+    try std.testing.expectEqualStrings("compaction: on", formatConfigNotice(&buf, "compaction.enabled", "true"));
+    try std.testing.expect(configFieldUsesPicker(.model) and !configFieldUsesPicker(.theme));
 }

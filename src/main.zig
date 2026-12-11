@@ -19,7 +19,7 @@ const tui_mod = @import("tui.zig");
 
 pub const panic = vaxis.Panic;
 
-pub const ZBIT_VERSION: []const u8 = ext_mod.ZBIT_VERSION;
+pub const ZBIT_VERSION: []const u8 = "0.2.0";
 pub const DEFAULT_UPDATE_REPO: []const u8 = "lll1412/zbit";
 
 /// 统一模块命名空间导出（供 test-dst / test-golden / bench 通过单一 zbit 模块引用，避免 Zig 0.17 多模块重复归属冲突）。
@@ -3254,4 +3254,8 @@ test "parseCliArgs update flags, compareSemver, release JSON parsing, and SHA256
     const copied_bytes = try std.Io.Dir.cwd().readFileAlloc(io, dst_p, gpa, .limited(1024));
     defer gpa.free(copied_bytes);
     try std.testing.expectEqualStrings("abc", copied_bytes);
+}
+
+test "ZBIT_VERSION literal stays in sync with ext.ZBIT_VERSION exposed over config/get" {
+    try std.testing.expectEqualStrings(ZBIT_VERSION, ext_mod.ZBIT_VERSION);
 }

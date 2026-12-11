@@ -3,6 +3,7 @@
 const std = @import("std");
 const serve = @import("../serve.zig");
 const theme = @import("theme.zig");
+const chrome_data = @import("chrome_data.zig");
 const md_mod = @import("markdown.zig");
 const comp = @import("composer.zig");
 const state_mod = @import("state.zig");
@@ -248,6 +249,59 @@ pub fn sendProviderSelectRpc(l0: std.mem.Allocator, client: *serve.Client, state
     state.req_provider_select = client.request("provider/select", w.written()) catch null;
 }
 
+/// A8: 选中第 idx 个 provider 并通知后端。
+pub fn applyProviderIdx(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState, idx: usize) !void {
+    if (idx >= state.providers.items.len) return;
+    state.selected_provider_idx = idx;
+    const p = state.providers.items[idx];
+    state.setActiveProviderBuf(p.id);
+    state.setBaseUrlBuf(p.base_url);
+    state.has_api_key = p.has_api_key;
+    state.panel.setStatusSlot("Switching provider & refreshing models...");
+    var nb: [96]u8 = undefined;
+    state.setNotice(std.fmt.bufPrint(&nb, "provider \u{2192} {s}", .{p.id[0..@min(p.id.len, 64)]}) catch "provider switched");
+    try sendProviderSelectRpc(l0, client, state, state.activeProvider());
+}
+
+/// A8: 选中第 idx 个 model 并通知后端。
+pub fn applyModelIdx(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState, idx: usize) !void {
+    if (idx >= state.models.items.len) return;
+    state.savePrevModelForRollback();
+    state.selected_model_idx = idx;
+    const m = state.models.items[idx];
+    if (m.provider_id.len > 0 and !std.mem.eql(u8, m.provider_id, state.activeProvider())) {
+        state.setActiveProviderBuf(m.provider_id);
+        state.syncSelectionToActiveProvider();
+        for (state.providers.items) |p| {
+            if (std.mem.eql(u8, p.id, m.provider_id)) {
+                state.setBaseUrlBuf(p.base_url);
+                state.has_api_key = p.has_api_key;
+                break;
+            }
+        }
+    }
+    state.setActiveModelBuf(m.id);
+    state.active_context_window = m.context_window;
+    state.active_max_output_tokens = m.max_output_tokens;
+    state.active_supports_vision = m.supports_vision;
+    state.active_supports_reasoning = m.supports_reasoning;
+    if (!m.supports_reasoning) state.setEffortIdxByStr("off") else if (std.mem.eql(u8, state.panel.currentEffort(), "off")) state.setEffortIdxByStr("high");
+    state.refreshCapsSummary();
+    state.panel.setStatusSlot("Model switched");
+    const prov_opt: ?[]const u8 = if (m.provider_id.len > 0) m.provider_id else null;
+    try sendModelSelectRpc(l0, client, state, prov_opt, state.activeModel(), state.activeEffortStr());
+    var nb: [112]u8 = undefined;
+    state.setNotice(std.fmt.bufPrint(&nb, "model \u{2192} {s}", .{m.id[0..@min(m.id.len, 96)]}) catch "model switched");
+}
+
+pub fn applyPickedConfigOption(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState, fid: ConfigFieldId, idx: usize) !void {
+    switch (fid) {
+        .provider => try applyProviderIdx(l0, client, state, idx),
+        .model => try applyModelIdx(l0, client, state, idx),
+        else => {},
+    }
+}
+
 pub fn stepConfigField(
     l0: std.mem.Allocator,
     client: *serve.Client,
@@ -257,39 +311,12 @@ pub fn stepConfigField(
 ) !void {
     if (field_id == .provider and state.providers.items.len > 0) {
         const n = state.providers.items.len;
-        state.selected_provider_idx = if (delta > 0) (state.selected_provider_idx + 1) % n else (state.selected_provider_idx + n - 1) % n;
-        const p = state.providers.items[state.selected_provider_idx];
-        state.setActiveProviderBuf(p.id);
-        state.setBaseUrlBuf(p.base_url);
-        state.has_api_key = p.has_api_key;
-        state.panel.setStatusSlot("Switching provider & refreshing models...");
-        try sendProviderSelectRpc(l0, client, state, state.activeProvider());
+        const next = if (delta > 0) (state.selected_provider_idx + 1) % n else (state.selected_provider_idx + n - 1) % n;
+        try applyProviderIdx(l0, client, state, next);
     } else if (field_id == .model and state.models.items.len > 0) {
-        state.savePrevModelForRollback();
         const n = state.models.items.len;
-        state.selected_model_idx = if (delta > 0) (state.selected_model_idx + 1) % n else (state.selected_model_idx + n - 1) % n;
-        const m = state.models.items[state.selected_model_idx];
-        if (m.provider_id.len > 0 and !std.mem.eql(u8, m.provider_id, state.activeProvider())) {
-            state.setActiveProviderBuf(m.provider_id);
-            state.syncSelectionToActiveProvider();
-            for (state.providers.items) |p| {
-                if (std.mem.eql(u8, p.id, m.provider_id)) {
-                    state.setBaseUrlBuf(p.base_url);
-                    state.has_api_key = p.has_api_key;
-                    break;
-                }
-            }
-        }
-        state.setActiveModelBuf(m.id);
-        state.active_context_window = m.context_window;
-        state.active_max_output_tokens = m.max_output_tokens;
-        state.active_supports_vision = m.supports_vision;
-        state.active_supports_reasoning = m.supports_reasoning;
-        if (!m.supports_reasoning) state.setEffortIdxByStr("off") else if (std.mem.eql(u8, state.panel.currentEffort(), "off")) state.setEffortIdxByStr("high");
-        state.refreshCapsSummary();
-        state.panel.setStatusSlot("Model switched");
-        const prov_opt: ?[]const u8 = if (m.provider_id.len > 0) m.provider_id else null;
-        try sendModelSelectRpc(l0, client, state, prov_opt, state.activeModel(), state.activeEffortStr());
+        const next = if (delta > 0) (state.selected_model_idx + 1) % n else (state.selected_model_idx + n - 1) % n;
+        try applyModelIdx(l0, client, state, next);
     } else if (field_id == .effort and !state.active_supports_reasoning) {
         state.setEffortIdxByStr("off");
         state.panel.setStatusSlot("Reasoning disabled by active model capabilities");
@@ -304,15 +331,15 @@ pub fn stepConfigField(
                         state.setActiveModelBuf(state.panel.currentModel());
                         try sendModelSelectRpc(l0, client, state, state.activeProvider(), state.activeModel(), state.activeEffortStr());
                     },
-                    .effort => try sendModelSelectRpc(l0, client, state, state.activeProvider(), state.activeModel(), state.activeEffortStr()),
-                    .theme, .view, .shimmer, .mouse => {
-                        const f = state.panel.field(fid);
-                        state.setNotice(f.value());
-                        try sendConfigSetRpc(l0, client, state, f.key, f.value());
+                    .effort => {
+                        var nb: [64]u8 = undefined;
+                        state.setNotice(comp.formatConfigNotice(&nb, "effort", state.activeEffortStr()));
+                        try sendModelSelectRpc(l0, client, state, state.activeProvider(), state.activeModel(), state.activeEffortStr());
                     },
-                    .permission_mode, .running_queue_mode, .compaction_enabled => {
+                    .theme, .view, .shimmer, .mouse, .permission_mode, .running_queue_mode, .compaction_enabled => {
                         const f = state.panel.field(fid);
-                        if (fid == .compaction_enabled) state.setNotice(f.value());
+                        var nb: [96]u8 = undefined;
+                        state.setNotice(comp.formatConfigNotice(&nb, f.key, f.value()));
                         try sendConfigSetRpc(l0, client, state, f.key, f.value());
                     },
                     else => {},
@@ -405,6 +432,11 @@ pub fn applyConfigPayload(state: *TuiAppState, obj: std.json.ObjectMap) void {
         setFieldOptionByStr(state.panel.fieldPtr(.theme), v.string);
         syncLocalStateFromPanelField(state, .theme);
     };
+    if (obj.get("tui_notify")) |v| if (v == .string) {
+        setFieldOptionByStr(state.panel.fieldPtr(.notify), v.string);
+        syncLocalStateFromPanelField(state, .notify);
+    };
+    if (obj.get("version")) |v| if (v == .string) state.chrome.setVersion(v.string);
     if (obj.get("tui_view")) |v| if (v == .string) {
         setFieldOptionByStr(state.panel.fieldPtr(.view), v.string);
         syncLocalStateFromPanelField(state, .view);
@@ -1236,6 +1268,8 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                 const is_esc = if (p.get("is_escalation")) |ev| if (ev == .bool) ev.bool else false else false;
                 const reason = if (p.get("reason")) |rv| if (rv == .string) rv.string else "" else "";
                 state.pending_approval = PendingApproval.init(aid, tname, args_sum, is_esc, reason);
+                state.chrome.requestNotify(.approval);
+                state.approval_preview.set(l0, aid, p.get("preview"));
                 state.setNotice(if (is_esc) "escalation required" else "approval required");
             } else if (std.mem.eql(u8, ev_type, "question_required")) {
                 try flushStreamPacer(l0, state);
@@ -1247,6 +1281,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                     old_pq.deinit(l0);
                     state.pending_question = null;
                 }
+                state.chrome.requestNotify(.question);
                 var pq: PendingQuestion = .{ .multi_select = multi };
                 const qid_n = @min(qid.len, pq.question_id_buf.len);
                 @memcpy(pq.question_id_buf[0..qid_n], qid[0..qid_n]);
@@ -1318,6 +1353,9 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                     state.tok_per_sec = @intCast((comp_tok * 1000) / elapsed_ms);
                 }
                 state.md.markAttemptBoundary();
+            } else if (std.mem.eql(u8, ev_type, "todo_updated")) {
+                try applyTodoUpdated(l0, state, p);
+                state.immediate_render_needed = true;
             } else if (std.mem.eql(u8, ev_type, "approval_resolved")) {
                 const aid: u64 = if (p.get("approval_id")) |av| if (av == .integer and av.integer >= 0) @intCast(av.integer) else 0 else 0;
                 if (state.pending_approval) |ap| {
@@ -1358,6 +1396,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                 }
                 const ok = if (p.get("ok")) |ov| if (ov == .bool) ov.bool else true else true;
                 const err_msg = if (p.get("err_msg")) |ev| if (ev == .string) ev.string else "" else "";
+                state.chrome.requestNotify(if (ok) .turn_done else .turn_error);
                 if (!ok and err_msg.len > 0) {
                     state.setNotice(err_msg);
                     const err_line = try l0.print("\n[error] {s}\n", .{err_msg});
@@ -1398,4 +1437,21 @@ fn parseToolEndInfo(p: std.json.ObjectMap) md_mod.ToolEndInfo {
         };
     };
     return info;
+}
+
+/// Replaces the todo list from a `todo_updated` event (`items`: [{text,status}]); malformed entries are skipped.
+/// `p` is borrowed for the call (text is copied).
+fn applyTodoUpdated(l0: std.mem.Allocator, state: *TuiAppState, p: std.json.ObjectMap) !void {
+    const items_v = p.get("items") orelse return;
+    if (items_v != .array) return;
+    state.chrome.clearTodos(l0);
+    for (items_v.array.items) |it| {
+        if (it != .object) continue;
+        const text_v = it.object.get("text") orelse continue;
+        if (text_v != .string) continue;
+        const st_s = if (it.object.get("status")) |sv| if (sv == .string) sv.string else "pending" else "pending";
+        const clean = try theme.sanitizeTerminalText(l0, text_v.string);
+        errdefer l0.free(clean);
+        try state.chrome.todos.append(l0, .{ .text = clean, .status = chrome_data.TodoStatus.fromStr(st_s) });
+    }
 }

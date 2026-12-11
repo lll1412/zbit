@@ -7,6 +7,8 @@ pub const ThemeMode = enum {
     dark,
     light,
     no_color,
+    /// Follows the terminal: light/dark palette picked from the OSC 11 reply, canvas left to the terminal default bg.
+    system,
 };
 
 pub const TurnFoldMode = enum {
@@ -69,6 +71,19 @@ pub const ThemeTokens = struct {
     err: vaxis.Color,
     border: vaxis.Color,
     selection_bg: vaxis.Color,
+
+    /// Foreground for text drawn on an `accent` background. Explicit themes use the canvas color; `system`
+    /// has no canvas color, so pick black/white by accent luminance (>= 4.5:1 for any accent).
+    pub fn onAccent(self: ThemeTokens) vaxis.Color {
+        if (self.mode != .system) return self.bg_canvas;
+        return switch (self.accent) {
+            .rgb => |a| if (contrastRatio(a, .{ 0, 0, 0 }) >= contrastRatio(a, .{ 255, 255, 255 }))
+                vaxis.Color.rgbFromUint(0x000000)
+            else
+                vaxis.Color.rgbFromUint(0xFFFFFF),
+            else => .default,
+        };
+    }
 
     pub fn thinkingStyle(self: ThemeTokens) vaxis.Style {
         return .{
@@ -146,6 +161,8 @@ pub fn themeTokens(mode: ThemeMode) ThemeTokens {
             .border = vaxis.Color.rgbFromUint(0xD4D4D8),
             .selection_bg = vaxis.Color.rgbFromUint(0xDCDCE1),
         },
+        // Pre-OSC-11 fallback: dark palette on the terminal's own canvas (see systemTokens for the detected variant).
+        .system => systemTokens(false, null),
         .no_color => .{
             .mode = .no_color,
             .bg_canvas = .default,
@@ -166,6 +183,109 @@ pub fn themeTokens(mode: ThemeMode) ThemeTokens {
             .selection_bg = .default,
         },
     };
+}
+
+/// Minimum WCAG contrast ratio between any foreground token and the backgrounds it can land on.
+pub const min_contrast: f64 = 4.5;
+
+fn srgbChannelLinear(c: u8) f64 {
+    const v = @as(f64, @floatFromInt(c)) / 255.0;
+    return if (v <= 0.03928) v / 12.92 else std.math.pow(f64, (v + 0.055) / 1.055, 2.4);
+}
+
+pub fn relativeLuminance(rgb: [3]u8) f64 {
+    return 0.2126 * srgbChannelLinear(rgb[0]) + 0.7152 * srgbChannelLinear(rgb[1]) + 0.0722 * srgbChannelLinear(rgb[2]);
+}
+
+pub fn contrastRatio(a: [3]u8, b: [3]u8) f64 {
+    const la = relativeLuminance(a);
+    const lb = relativeLuminance(b);
+    const hi = @max(la, lb);
+    const lo = @min(la, lb);
+    return (hi + 0.05) / (lo + 0.05);
+}
+
+fn mixRgb(a: [3]u8, b: [3]u8, num: u32, den: u32) [3]u8 {
+    var out: [3]u8 = undefined;
+    for (0..3) |i| {
+        out[i] = @intCast((@as(u32, a[i]) * (den - num) + @as(u32, b[i]) * num) / den);
+    }
+    return out;
+}
+
+/// Pushes `fg` towards black or white (whichever contrasts more with `bg`) until contrast >= min_contrast.
+pub fn clampContrast(fg: [3]u8, bg: [3]u8) [3]u8 {
+    if (contrastRatio(fg, bg) >= min_contrast) return fg;
+    const white: [3]u8 = .{ 255, 255, 255 };
+    const black: [3]u8 = .{ 0, 0, 0 };
+    const target = if (contrastRatio(white, bg) >= contrastRatio(black, bg)) white else black;
+    var t: u32 = 1;
+    while (t <= 32) : (t += 1) {
+        const cand = mixRgb(fg, target, t, 32);
+        if (contrastRatio(cand, bg) >= min_contrast) return cand;
+    }
+    return target;
+}
+
+pub fn isLightBackground(bg: [3]u8) bool {
+    return relativeLuminance(bg) > 0.179;
+}
+
+fn clampColor(c: vaxis.Color, bgs: []const [3]u8) vaxis.Color {
+    switch (c) {
+        .rgb => |rgb| {
+            var out = rgb;
+            for (bgs) |bg| out = clampContrast(out, bg);
+            return .{ .rgb = out };
+        },
+        else => return c,
+    }
+}
+
+fn colorRgb(c: vaxis.Color) [3]u8 {
+    return switch (c) {
+        .rgb => |v| v,
+        else => .{ 0, 0, 0 },
+    };
+}
+
+/// `system` palette: the canvas is never painted (terminal default bg); surfaces are a faint tint of the detected
+/// background (or default when OSC 11 did not answer); every foreground is clamped to >= 4.5:1 against the
+/// detected (or assumed) background and the tinted surfaces.
+/// `bg_rgb` is borrowed by value (no ownership); null means "unknown, assume dark".
+pub fn systemTokens(light: bool, bg_rgb: ?[3]u8) ThemeTokens {
+    var t = themeTokens(if (light) .light else .dark);
+    t.mode = .system;
+    t.bg_canvas = .default;
+    const bg: [3]u8 = bg_rgb orelse colorRgb(themeTokens(if (light) .light else .dark).bg_canvas);
+    var card: [3]u8 = bg;
+    if (bg_rgb) |b| {
+        const fgp = colorRgb(t.fg_primary);
+        const surface = mixRgb(b, fgp, 1, 32);
+        card = mixRgb(b, fgp, 1, 16);
+        t.bg_surface = .{ .rgb = surface };
+        t.bg_card = .{ .rgb = card };
+        t.selection_bg = .{ .rgb = mixRgb(b, fgp, 3, 20) };
+        t.border = .{ .rgb = mixRgb(b, fgp, 3, 20) };
+    } else {
+        t.bg_surface = .default;
+        t.bg_card = .default;
+        t.selection_bg = .default;
+        t.border = .default;
+    }
+    const bgs = [_][3]u8{ bg, card };
+    t.fg_primary = clampColor(t.fg_primary, &bgs);
+    t.fg_secondary = clampColor(t.fg_secondary, &bgs);
+    t.fg_muted = clampColor(t.fg_muted, &bgs);
+    t.accent = clampColor(t.accent, &bgs);
+    t.code_keyword = clampColor(t.code_keyword, &bgs);
+    t.code_string = clampColor(t.code_string, &bgs);
+    t.code_number = clampColor(t.code_number, &bgs);
+    t.link = clampColor(t.link, &bgs);
+    t.ok = clampColor(t.ok, &bgs);
+    t.warn = clampColor(t.warn, &bgs);
+    t.err = clampColor(t.err, &bgs);
+    return t;
 }
 
 pub const ListViewport = struct {

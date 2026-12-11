@@ -6,6 +6,7 @@ const vaxis = @import("vaxis");
 const theme = @import("theme.zig");
 const md_mod = @import("markdown.zig");
 const comp = @import("composer.zig");
+const chrome_data = @import("chrome_data.zig");
 const diff_mod = @import("diff.zig");
 
 const ThemeMode = theme.ThemeMode;
@@ -446,6 +447,43 @@ pub const PendingApproval = struct {
     }
 };
 
+/// Preview (diff or full command) attached to the current approval request. Owns its own arena;
+/// matched to a PendingApproval by `approval_id`, so stale data is ignored once the approval changes.
+pub const ApprovalPreview = struct {
+    arena: ?std.heap.ArenaAllocator = null,
+    approval_id: u64 = 0,
+    preview: ?diff_mod.Preview = null,
+    /// `t`: invert the automatic unified/split choice.
+    split_toggled: bool = false,
+    /// `f`: fullscreen preview; scroll applies in fullscreen only.
+    fullscreen: bool = false,
+    scroll: usize = 0,
+
+    pub fn clear(self: *ApprovalPreview) void {
+        if (self.arena) |*a| a.deinit();
+        self.* = .{};
+    }
+
+    /// `v` is borrowed_in_cb (copied into the owned arena); null or malformed previews leave no preview.
+    pub fn set(self: *ApprovalPreview, alloc: std.mem.Allocator, id: u64, v: ?std.json.Value) void {
+        self.clear();
+        self.approval_id = id;
+        const val = v orelse return;
+        self.arena = std.heap.ArenaAllocator.init(alloc);
+        self.preview = diff_mod.parsePreviewValue(self.arena.?.allocator(), val) catch null;
+        if (self.preview == null) {
+            self.arena.?.deinit();
+            self.arena = null;
+        }
+    }
+
+    pub fn forApproval(self: *const ApprovalPreview, id: u64) ?*const diff_mod.Preview {
+        if (self.approval_id != id) return null;
+        if (self.preview) |*p| return p;
+        return null;
+    }
+};
+
 pub const PendingQuestion = struct {
     question_id_buf: [32]u8 = @splat(0),
     question_id_len: usize = 0,
@@ -482,6 +520,8 @@ pub const TuiAppState = struct {
     theme_mode: ThemeMode,
     panel: DataPanelState,
     queue: RunningQueue = .{},
+    /// Notifications, focus, system-theme probe, todo progress, version (see chrome_data.zig).
+    chrome: chrome_data.ChromeState = .{},
     md: MarkdownStreamState = .init(),
     composer: std.ArrayList(u8) = .empty,
     cursor: usize = 0,
@@ -495,6 +535,7 @@ pub const TuiAppState = struct {
     at_popup_vp: ListViewport = .{},
     at_popup_dismissed: bool = false,
     pending_approval: ?PendingApproval = null,
+    approval_preview: ApprovalPreview = .{},
     pending_question: ?PendingQuestion = null,
     rewind_panel_open: bool = false,
     rewind_step: RewindStep = .pick_turn,
@@ -545,6 +586,16 @@ pub const TuiAppState = struct {
     turn_start_ms: i64 = 0,
     stream_bytes: usize = 0,
     in_paste: bool = false,
+    /// A5: 原文登记表，标记 `[paste #N ...]` 的 N = 下标 + 1（owned，每项 l0 分配）。
+    pastes: std.ArrayList([]u8) = .empty,
+    /// A5: 括号粘贴期间累积的字节（vaxis 把括号粘贴内容当作按键事件送来）。
+    paste_buf: std.ArrayList(u8) = .empty,
+    /// A6: Ctrl+G 请求；由 tui.zig 事件循环在 dispatch 后挂起终端并启动编辑器。
+    editor_requested: bool = false,
+    /// A10: Alt+Enter 本次提交使用的非默认队列模式（仅在 Enter 分支内有效）。
+    submit_mode_override: ?comp.QueueItemMode = null,
+    /// A8: model/provider 选择器（Ctrl+P 配置页内）。
+    cfg_picker: ?comp.ConfigPicker = null,
     notice_buf: [96]u8 = @splat(0),
     notice_len: usize = 0,
     /// Monotonic ms when the current notice was set (0 = unknown → treated as fresh).
@@ -643,7 +694,12 @@ pub const TuiAppState = struct {
 
     pub fn deinit(self: *TuiAppState, alloc: std.mem.Allocator) void {
         if (self.local_tz) |*tz| tz.deinit();
+        self.clearPastes(alloc);
+        self.pastes.deinit(alloc);
+        self.paste_buf.deinit(alloc);
+        self.chrome.deinit(alloc);
         if (self.pending_question) |*pq| pq.deinit(alloc);
+        self.approval_preview.clear();
         self.clearSessions(alloc);
         self.sessions.deinit(alloc);
         self.clearCustomCommands(alloc);
@@ -830,6 +886,16 @@ pub const TuiAppState = struct {
         kept.deinit(alloc);
     }
 
+    pub fn clearPastes(self: *TuiAppState, alloc: std.mem.Allocator) void {
+        for (self.pastes.items) |p| alloc.free(p);
+        self.pastes.clearRetainingCapacity();
+    }
+
+    /// 展开标记后的草稿（trim 前）。owned_transfer: 调用方释放。
+    pub fn expandedComposer(self: *const TuiAppState, alloc: std.mem.Allocator) ![]u8 {
+        return comp.expandPasteMarkers(alloc, self.composer.items, @ptrCast(self.pastes.items));
+    }
+
     pub fn pushHistory(self: *TuiAppState, alloc: std.mem.Allocator, text: []const u8) !void {
         if (text.len == 0) return;
         if (self.history.items.len > 0 and std.mem.eql(u8, self.history.items[self.history.items.len - 1], text)) {
@@ -967,6 +1033,12 @@ pub const TuiAppState = struct {
         self.refreshCapsSummary();
     }
 
+    /// Active palette: `system` is resolved from the OSC 11 probe, other modes are static.
+    pub fn tokens(self: *const TuiAppState) theme.ThemeTokens {
+        if (self.theme_mode == .system) return theme.systemTokens(self.chrome.system_light, self.chrome.system_bg);
+        return theme.themeTokens(self.theme_mode);
+    }
+
     pub fn setNotice(self: *TuiAppState, msg: []const u8) void {
         const len = @min(msg.len, self.notice_buf.len);
         @memcpy(self.notice_buf[0..len], msg[0..len]);
@@ -1054,6 +1126,9 @@ pub fn syncLocalStateFromPanelField(state: *TuiAppState, fid: ConfigFieldId) voi
         .running_queue_mode => {
             const qm = state.panel.field(.running_queue_mode).value();
             state.queue.default_mode = if (std.mem.eql(u8, qm, "steer")) .steer else .follow_up;
+        },
+        .notify => {
+            if (chrome_data.NotifyMode.fromStr(state.panel.field(.notify).value())) |nm| state.chrome.notify_mode = nm;
         },
         else => {},
     }
@@ -1276,6 +1351,57 @@ pub fn updateLiveStreamTps(state: *TuiAppState, delta_len: usize) void {
         const est_tok = @max(@as(u64, 1), (state.stream_bytes + (Telemetry.bytes_per_token - 1)) / Telemetry.bytes_per_token);
         state.tok_per_sec = @intCast((est_tok * 1000) / @as(u64, @intCast(dt)));
     }
+}
+
+/// A5: 括号粘贴期间把按键还原为文本累积到 paste_buf（Enter→换行，Tab→制表，其余控制键忽略）。
+pub fn accumulatePasteKey(l0: std.mem.Allocator, state: *TuiAppState, key: vaxis.Key) !void {
+    if (key.codepoint == vaxis.Key.enter or key.codepoint == '\r' or key.codepoint == '\n') {
+        try state.paste_buf.append(l0, '\n');
+    } else if (key.codepoint == vaxis.Key.tab) {
+        try state.paste_buf.append(l0, '\t');
+    } else if (key.text) |txt| {
+        try state.paste_buf.appendSlice(l0, txt);
+    } else if (!key.mods.ctrl and !key.mods.alt and theme.isPrintableUnicodeScalar(key.codepoint)) {
+        var u8_buf: [4]u8 = undefined;
+        const n = std.unicode.utf8Encode(key.codepoint, &u8_buf) catch 0;
+        try state.paste_buf.appendSlice(l0, u8_buf[0..n]);
+    }
+}
+
+/// A5: 粘贴事件入口。大粘贴登记并插入原子标记，小粘贴保留换行。
+/// 面板/弹窗打开时退回旧的单行清洗路径。raw_txt 为 borrowed_in_cb。
+pub fn insertPastedText(l0: std.mem.Allocator, state: *TuiAppState, raw_txt: []const u8) !void {
+    if (state.pending_question != null or state.pending_approval != null or state.panel.open or
+        state.queue.focused or state.rewind_panel_open)
+    {
+        return insertSanitizedText(l0, state, raw_txt);
+    }
+    const norm = try comp.normalizePasteText(l0, raw_txt);
+    defer l0.free(norm);
+    if (norm.len == 0) return;
+    if (state.composer.items.len == 0) state.clearPastes(l0);
+    if (comp.pasteIsLarge(norm)) {
+        const owned = try l0.dupe(u8, norm);
+        errdefer l0.free(owned);
+        try state.pastes.append(l0, owned);
+        var mb: [48]u8 = undefined;
+        const marker = comp.formatPasteMarker(&mb, state.pastes.items.len, norm);
+        try state.composer.insertSlice(l0, state.cursor, marker);
+        state.cursor += marker.len;
+    } else {
+        try state.composer.insertSlice(l0, state.cursor, norm);
+        state.cursor += norm.len;
+    }
+    state.history_idx = null;
+    state.slash_popup_dismissed = false;
+    state.slash_popup_vp.selected = 0;
+    state.slash_popup_vp.scroll_offset = 0;
+    state.slash_arg_dismissed = false;
+    state.slash_arg_vp.selected = 0;
+    state.slash_arg_vp.scroll_offset = 0;
+    state.at_popup_dismissed = false;
+    state.at_popup_vp.selected = 0;
+    state.at_popup_vp.scroll_offset = 0;
 }
 
 pub fn insertSanitizedText(l0: std.mem.Allocator, state: *TuiAppState, raw_txt: []const u8) !void {

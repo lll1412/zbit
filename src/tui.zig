@@ -11,6 +11,7 @@ const theme = @import("tui/theme.zig");
 const md_mod = @import("tui/markdown.zig");
 const comp = @import("tui/composer.zig");
 const state_mod = @import("tui/state.zig");
+const chrome_data = @import("tui/chrome_data.zig");
 const rpc = @import("tui/rpc.zig");
 const input = @import("tui/input.zig");
 const render = @import("tui/render.zig");
@@ -120,6 +121,14 @@ pub fn runWithPrompt(
     // 统一使用分号 SGR truecolor (\x1b[38;2;R;G;Bm)，消除不同终端对冒号分隔解析差异导致的背景错乱
     vx.sgr = .legacy;
     vx.setMouseMode(tty.writer(), true) catch {};
+    // Focus reporting (CSI ?1004) drives unfocused-only notifications; restored on exit.
+    tty.writer().writeAll("\x1b[?1004h") catch {};
+    defer {
+        tty.writer().writeAll("\x1b[?1004l") catch {};
+        tty.writer().flush() catch {};
+    }
+    // `system` theme: ask for the terminal background (OSC 11); the reply arrives as .color_report.
+    vx.queryColor(tty.writer(), .bg) catch {};
     if (tty.getWinsize()) |ws| {
         vx.resize(l0, tty.writer(), ws) catch {};
     } else |_| {}
@@ -161,7 +170,7 @@ pub fn runWithPrompt(
     var reader_stop: std.atomic.Value(bool) = .init(false);
     var ticker_stop: std.atomic.Value(bool) = .init(false);
     var group: std.Io.Group = .init;
-    try group.concurrent(io, rpcReaderTask, .{ client, &loop, &reader_stop });
+    try group.concurrent(io, rpcReaderTask, .{ io, client, &loop, &reader_stop });
     try group.concurrent(io, frameTickerTask, .{ io, &loop, &ticker_stop, &state.ticker_active, &state.tick_pending });
     defer {
         ticker_stop.store(true, .release);
@@ -192,11 +201,17 @@ pub fn runWithPrompt(
             if (next_ev != .rpc_msg and next_ev != .shimmer_tick) state.immediate_render_needed = true;
             try dispatchAppEvent(l0, &vx, tty.writer(), client, &state, next_ev);
         }
+        if (state.editor_requested) {
+            state.editor_requested = false;
+            runExternalEditor(l0, io, env_map, &vx, &tty, &loop, &state);
+            last_render_ns = 0;
+        }
         if (state.mouse_enabled != state.applied_mouse_enabled) {
             vx.setMouseMode(tty.writer(), state.mouse_enabled) catch {};
             state.applied_mouse_enabled = state.mouse_enabled;
             state.immediate_render_needed = true;
         }
+        flushPendingNotify(tty.writer(), &state);
         if (state.needs_full_refresh) {
             vx.queueRefresh();
             state.needs_full_refresh = false;
@@ -361,7 +376,30 @@ const AppEvent = union(enum) {
     rpc_msg: serve.RpcMessage,
     rpc_eof,
     shimmer_tick,
+    focus_in,
+    focus_out,
+    color_report: vaxis.Color.Report,
 };
+
+/// Writes a queued OSC 9 / BEL notification (only ever queued while the terminal is unfocused).
+fn flushPendingNotify(tty_w: *std.Io.Writer, state: *TuiAppState) void {
+    const kind = state.chrome.pending_notify orelse return;
+    state.chrome.pending_notify = null;
+    if (state.chrome.focused) return;
+    chrome_data.writeNotify(tty_w, state.chrome.notify_mode, kind) catch {};
+    tty_w.flush() catch {};
+}
+
+/// Applies an OSC 11 background report to the `system` theme (borrowed value; no ownership).
+fn applyColorReport(state: *TuiAppState, report: vaxis.Color.Report) void {
+    switch (report.kind) {
+        .bg => {},
+        else => return,
+    }
+    state.chrome.system_bg = report.value;
+    state.chrome.system_light = theme.isLightBackground(report.value);
+    if (state.theme_mode == .system) state.needs_full_refresh = true;
+}
 
 fn dispatchAppEvent(
     l0: std.mem.Allocator,
@@ -374,11 +412,18 @@ fn dispatchAppEvent(
     switch (ev) {
         .winsize => |ws| try vx.resize(l0, tty_w, ws),
         .mouse => |mouse| try handleMouseEvent(l0, vx, state, mouse),
-        .paste_start => state.in_paste = true,
-        .paste_end => state.in_paste = false,
+        .paste_start => {
+            state.in_paste = true;
+            state.paste_buf.clearRetainingCapacity();
+        },
+        .paste_end => {
+            state.in_paste = false;
+            defer state.paste_buf.clearRetainingCapacity();
+            if (state.paste_buf.items.len > 0) try state_mod.insertPastedText(l0, state, state.paste_buf.items);
+        },
         .paste => |txt| {
             defer l0.free(txt);
-            try insertSanitizedText(l0, state, txt);
+            try state_mod.insertPastedText(l0, state, txt);
         },
         .rpc_msg => |msg| {
             defer client.freeMessage(msg);
@@ -409,11 +454,122 @@ fn dispatchAppEvent(
             }
             if (changed) state.immediate_render_needed = true;
         },
-        .key_press => |key| try handleKeyPress(l0, vx, tty_w, client, state, key),
+        .focus_in => {
+            state.chrome.focused = true;
+            vx.queryColor(tty_w, .bg) catch {};
+        },
+        .focus_out => state.chrome.focused = false,
+        .color_report => |report| applyColorReport(state, report),
+        .key_press => |key| if (state.in_paste)
+            try state_mod.accumulatePasteKey(l0, state, key)
+        else
+            try handleKeyPress(l0, vx, tty_w, client, state, key),
     }
 }
 
-fn rpcReaderTask(client: *serve.Client, loop: *vaxis.Loop(AppEvent), stop_flag: *std.atomic.Value(bool)) void {
+/// A6 (Ctrl+G): 把草稿写入临时文件，挂起 TUI（停输入线程、退出 alt screen、恢复 cooked 模式），
+/// 在 $VISUAL / $EDITOR（缺省 vi）中编辑，再恢复终端并把结果放回输入框。任一步失败都保留原草稿。
+fn runExternalEditor(
+    l0: std.mem.Allocator,
+    io: std.Io,
+    env_map: *std.process.Environ.Map,
+    vx: *vaxis.Vaxis,
+    tty: *vaxis.Tty,
+    loop: *vaxis.Loop(AppEvent),
+    state: *TuiAppState,
+) void {
+    const editor_raw = env_map.get("VISUAL") orelse env_map.get("EDITOR") orelse "vi";
+    const editor = if (std.mem.trim(u8, editor_raw, " \t").len == 0) "vi" else editor_raw;
+
+    const draft = state.expandedComposer(l0) catch {
+        state.setNotice("editor: out of memory");
+        return;
+    };
+    defer l0.free(draft);
+
+    var rnd: [8]u8 = undefined;
+    io.random(&rnd);
+    const tmp_dir = env_map.get("TMPDIR") orelse "/tmp";
+    const path = l0.print("{s}/zbit-edit-{x}.md", .{ std.mem.trimEnd(u8, tmp_dir, "/"), rnd }) catch {
+        state.setNotice("editor: out of memory");
+        return;
+    };
+    defer l0.free(path);
+    std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = path,
+        .data = draft,
+        .flags = .{ .exclusive = true, .permissions = .fromMode(0o600) },
+    }) catch {
+        state.setNotice("editor: cannot create temp file");
+        return;
+    };
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+
+    const cmd = l0.print("{s} \"$@\"", .{editor}) catch {
+        state.setNotice("editor: out of memory");
+        return;
+    };
+    defer l0.free(cmd);
+
+    // 挂起：先停止输入线程，再让出终端。
+    tty_suspended.store(true, .release);
+    loop.stop();
+    vx.resetState(tty.writer()) catch {};
+    tty.writer().flush() catch {};
+    _ = std.os.linux.tcsetattr(tty.fd.handle, .FLUSH, &tty.termios);
+
+    var ok = false;
+    spawn: {
+        var child = std.process.spawn(io, .{
+            .argv = &.{ "/bin/sh", "-c", cmd, "zbit-editor", path },
+        }) catch break :spawn;
+        const term = child.wait(io) catch break :spawn;
+        ok = term.success();
+    }
+
+    // 恢复：raw 模式、alt screen、bracketed paste、鼠标与 kitty 键盘，然后重启输入线程。
+    _ = vaxis.Tty.makeRaw(tty.fd.handle) catch {};
+    vx.enterAltScreen(tty.writer()) catch {};
+    vx.setBracketedPaste(tty.writer(), true) catch {};
+    vx.enableDetectedFeatures(tty.writer()) catch {};
+    vx.sgr = .legacy;
+    vx.setMouseMode(tty.writer(), state.mouse_enabled) catch {};
+    tty.writer().writeAll("\x1b[1 q") catch {};
+    tty.writer().flush() catch {};
+    if (tty.getWinsize()) |ws| {
+        vx.resize(l0, tty.writer(), ws) catch {};
+    } else |_| {}
+    vx.queueRefresh();
+    loop.start() catch {};
+    tty_suspended.store(false, .release);
+    state.immediate_render_needed = true;
+
+    if (!ok) {
+        state.setNotice("editor failed or exited non-zero · draft kept");
+        return;
+    }
+    const edited = std.Io.Dir.cwd().readFileAlloc(io, path, l0, .limited(4 * 1024 * 1024)) catch {
+        state.setNotice("editor: cannot read result · draft kept");
+        return;
+    };
+    defer l0.free(edited);
+    const clean = std.mem.trimEnd(u8, edited, "\r\n");
+    state.composer.clearRetainingCapacity();
+    state.clearPastes(l0);
+    state.composer.appendSlice(l0, clean) catch {
+        state.setNotice("editor: out of memory");
+        return;
+    };
+    state.cursor = state.composer.items.len;
+    state.history_idx = null;
+    state.slash_popup_dismissed = false;
+    state.setNotice("draft updated from editor");
+}
+
+/// A6: 编辑器挂起期间输入队列被关闭；后台任务据此等待重开而不是退出。
+var tty_suspended: std.atomic.Value(bool) = .init(false);
+
+fn rpcReaderTask(io: std.Io, client: *serve.Client, loop: *vaxis.Loop(AppEvent), stop_flag: *std.atomic.Value(bool)) void {
     while (!stop_flag.load(.acquire)) {
         const maybe = client.pollMessage() catch {
             loop.postEvent(.rpc_eof) catch {};
@@ -424,10 +580,17 @@ fn rpcReaderTask(client: *serve.Client, loop: *vaxis.Loop(AppEvent), stop_flag: 
                 client.freeMessage(msg);
                 return;
             }
-            loop.postEvent(.{ .rpc_msg = msg }) catch {
-                client.freeMessage(msg);
-                return;
-            };
+            while (true) {
+                loop.postEvent(.{ .rpc_msg = msg }) catch {
+                    if (tty_suspended.load(.acquire) and !stop_flag.load(.acquire)) {
+                        io.sleep(.fromMilliseconds(20), .awake) catch {};
+                        continue;
+                    }
+                    client.freeMessage(msg);
+                    return;
+                };
+                break;
+            }
         } else {
             loop.postEvent(.rpc_eof) catch {};
             return;
@@ -451,6 +614,7 @@ fn frameTickerTask(
         if (tick_pending.cmpxchgStrong(false, true, .acq_rel, .acquire) == null) {
             const posted = loop.tryPostEvent(.shimmer_tick) catch {
                 tick_pending.store(false, .release);
+                if (tty_suspended.load(.acquire)) continue;
                 return;
             };
             if (!posted) tick_pending.store(false, .release);
@@ -471,4 +635,7 @@ test "benchmarkRenderFrames measures 80x24 TUI frames cleanly with zero leaks" {
 
 test {
     _ = @import("tui/tests.zig");
+    _ = @import("tui/chrome.zig");
+    _ = @import("tui/chrome_data.zig");
+    _ = @import("tui/chrome_tests.zig");
 }

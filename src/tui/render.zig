@@ -7,6 +7,7 @@ const md_mod = @import("markdown.zig");
 const comp = @import("composer.zig");
 const state_mod = @import("state.zig");
 const layout = @import("layout.zig");
+const chrome = @import("chrome.zig");
 const diff_mod = @import("diff.zig");
 
 const ThemeMode = theme.ThemeMode;
@@ -128,7 +129,7 @@ fn paintFocusedRow(body: vaxis.Window, row: u16, card_x: u16, card_w: u16, token
 }
 
 pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *vaxis.Vaxis, tty_w: *std.Io.Writer, state: *TuiAppState) !void {
-    const tokens = themeTokens(state.theme_mode);
+    const tokens = state.tokens();
     const win = vx.window();
     win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.primaryStyle() });
     if (win.height < Layout.min_height or win.width < Layout.min_width) {
@@ -329,7 +330,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
 
     // Check optional compact strip above composer (queued prompt preview)
     const has_strip: bool = !has_bottom_panel and
-        (state.queue.items.items.len > 0 and win.height >= Layout.panel_min_screen_height);
+        (chrome.hasPill(state) and win.height >= Layout.panel_min_screen_height);
     const strip_rows: u16 = if (has_strip) 1 else 0;
     const popup_anchor_from_bottom: u16 = if (show_composer)
         (if (has_strip) composer_chrome_from_bottom + strip_rows else composer_chrome_from_bottom -| comp_top_gap)
@@ -340,7 +341,9 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
         const strip_y: i17 = @intCast(win.height - composer_chrome_from_bottom - 1);
         const strip_win = win.child(.{ .x_off = @intCast(margin_x), .y_off = strip_y, .width = comp_w, .height = 1 });
         strip_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.barStyle() });
-        if (state.queue.items.items.len > 0) {
+        if (!state.queue.focused) {
+            try chrome.renderPill(fa, strip_win, tokens, state);
+        } else if (state.queue.items.items.len > 0) {
             const q_sel = state.queue.viewport.selected;
             const first_item = state.queue.items.items[@min(q_sel, state.queue.items.items.len - 1)];
             const qmsg = try fa.print(" Q[{d}] ({s}) {s}  |  Ctrl+Q focus · Tab mode · Enter edit", .{
@@ -403,6 +406,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
 
         const total = committed_rows.len + tail_rows.len;
         state.timeline_vp.total_items = total;
+        if (total == 0 and chrome.welcomeVisible(state)) try chrome.renderWelcome(fa, body, tokens, state, card_x, card_w);
         const probe_off: usize = if (state.auto_scroll)
             total -| body_h
         else if (total > body_h)
@@ -918,15 +922,27 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                 .{ .tab = .status, .label = " 4 status " },
                 .{ .tab = .help, .label = " 5 help " },
             };
+            // Narrow panels: keep every tab reachable by showing only the active tab's name (others as bare numbers).
+            var full_tabs_w: usize = 1;
+            for (tab_specs) |ts| full_tabs_w += utf8DisplayWidth(ts.label) + 1;
+            const compact_tabs = full_tabs_w > panel_win.width;
             var tcol: u16 = 1;
-            for (tab_specs) |ts| {
+            for (tab_specs) |ts_full| {
                 if (tcol >= panel_win.width) break;
-                const is_cur = (state.panel.tab == ts.tab);
+                const is_cur = (state.panel.tab == ts_full.tab);
+                var ts = ts_full;
+                if (compact_tabs and !is_cur) ts.label = switch (ts_full.tab) {
+                    .config => " 1 ",
+                    .context => " 2 ",
+                    .jobs => " 3 ",
+                    .status => " 4 ",
+                    .help => " 5 ",
+                };
                 const tstyle: vaxis.Style = if (is_cur)
                     (if (tokens.mode == .no_color)
                         .{ .reverse = true, .bold = true }
                     else
-                        .{ .fg = tokens.bg_canvas, .bg = tokens.accent, .bold = true })
+                        .{ .fg = tokens.onAccent(), .bg = tokens.accent, .bold = true })
                 else
                     .{ .fg = tokens.fg_muted, .bg = tokens.bg_surface };
                 _ = panel_win.printSegment(.{ .text = ts.label, .style = tstyle }, .{ .row_offset = 0, .col_offset = tcol });
@@ -944,7 +960,9 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
         const rows: usize = if (panel_win.height >= 4) panel_win.height - 4 else @max(@as(usize, 1), panel_win.height -| 2);
         const pw: usize = @max(@as(usize, 8), @as(usize, panel_win.width));
 
-        if (state.panel.tab == .config) {
+        if (state.panel.tab == .config and state.cfg_picker != null) {
+            try renderConfigPicker(fa, panel_win, state, tokens, body_top, rows, pw);
+        } else if (state.panel.tab == .config) {
             state.panel.config_vp.total_items = state.panel.config_fields.len;
             state.panel.config_vp.ensureVisible(rows);
 
@@ -1017,14 +1035,20 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                 else
                     f.source;
                 const lbl = if (fid) |field_id| field_id.displayLabel() else f.key;
-                const fixed_cols: usize = 22 + src_tag.len + 3;
+                // Narrow panels drop the "(source)" tag so the value keeps the room.
+                const show_src = pw >= 52;
+                const fixed_cols: usize = 22 + (if (show_src) src_tag.len + 3 else 0);
                 const val_budget: usize = @max(@as(usize, 6), pw -| fixed_cols);
                 const val_shown = try truncateUtf8ToWidth(fa, val_str, val_budget);
-                const row_txt = try truncateUtf8ToWidth(fa, try fa.print(" {s} {s:<17} {s} ({s})", .{
+                const row_txt = try truncateUtf8ToWidth(fa, if (show_src) try fa.print(" {s} {s:<17} {s} ({s})", .{
                     if (is_sel) "▸" else " ",
                     lbl,
                     val_shown,
                     src_tag,
+                }) else try fa.print(" {s} {s:<17} {s}", .{
+                    if (is_sel) "▸" else " ",
+                    lbl,
+                    val_shown,
                 }), pw);
                 const row_st: vaxis.Style = if (is_sel)
                     (if (tokens.mode == .no_color) .{ .reverse = true, .bold = true } else .{ .fg = tokens.fg_primary, .bg = tokens.selection_bg, .bold = true })
@@ -1185,9 +1209,11 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
             const help_lines = [_][]const u8{
                 "  ── Compose ──",
                 "  Enter          Send (queued while a turn is running)",
-                "  Shift+Enter    New line (also Alt+Enter / Ctrl+J)",
+                "  Shift+Enter    New line (also Ctrl+J; Alt+Enter when idle)",
+                "  Alt+Enter      While running: send with the other queue mode (steer / follow-up)",
+                "  Ctrl+G         Edit draft in $VISUAL / $EDITOR",
                 "  ↑/↓            Prompt history (on first/last line)",
-                "  Esc            Interrupt running turn",
+                "  Esc            Interrupt running turn (queued follow-ups return to draft)",
                 "  Esc Esc        Clear draft, or open Rewind panel (empty input)",
                 "  Ctrl+C         Clear input → interrupt turn → twice to quit",
                 "  PgUp/PgDn      Scroll transcript (also mouse wheel)",
@@ -1197,7 +1223,13 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                 "  Shift+Tab      Cycle permissions (ask / auto / full-access)",
                 "  Alt+E          Cycle reasoning effort",
                 "  Ctrl+Q         Focus running message queue",
+                "  Ctrl+O         Expand / collapse latest Activity group",
+                "  Alt+↑/↓        Focus blocks (Enter/Space fold · Esc exit)",
                 "  Click ▸/▾      Expand or collapse Activity / Thinking / Tool",
+                "  ── Approval ──",
+                "  y a n d        Allow once / always / deny / deny with note",
+                "  t              Toggle unified / split diff preview",
+                "  f              Fullscreen preview (↑↓ PgUp/PgDn scroll, Esc/f back)",
                 "  Click >        Fold or unfold a turn block",
                 "  Ctrl+Click     Open URL or workspace file / directory",
                 "  ── Slash Commands & CLI ──",
@@ -1212,7 +1244,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
             };
             const ro_lines: []const []const u8 = switch (state.panel.tab) {
                 .context => &ctx_lines,
-                .status => &status_lines,
+                .status => try chrome.withPlan(fa, state, &status_lines),
                 .help => &help_lines,
                 .config, .jobs => &.{},
             };
@@ -1235,7 +1267,16 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
 
         // Unified bottom status slot: left = tab-specific action/status, right = fixed-position navigation hints
         const slot_row: u16 = @intCast(panel_win.height -| 1);
-        const fixed_nav_hint: []const u8 = "Tab/1-5 switch · Esc close";
+        // Footer hint degrades with width but always keeps room for the tab-specific status message.
+        const slot_msg_w: usize = @min(utf8DisplayWidth(state.panel.statusSlot()), 14);
+        const nav_variants = [_][]const u8{ "Tab/1-5 switch · Esc close", "Tab · Esc close", "Esc close", "Esc" };
+        var fixed_nav_hint: []const u8 = nav_variants[nav_variants.len - 1];
+        for (nav_variants) |nv| {
+            if (pw >= utf8DisplayWidth(nv) + slot_msg_w + 4) {
+                fixed_nav_hint = nv;
+                break;
+            }
+        }
         const nav_w: usize = utf8DisplayWidth(fixed_nav_hint);
         const nav_col: u16 = if (pw > nav_w + 2) @intCast(pw -| 1 -| nav_w) else 1;
         if (nav_col > 3) {
@@ -1259,7 +1300,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
         if (state.pending_question) |pq| {
             try renderQuestionPanel(fa, win, tokens, &pq, margin_x, comp_w, composer_chrome_from_bottom);
         } else if (state.pending_approval) |ap| {
-            try renderApprovalPanel(fa, win, tokens, &ap, margin_x, comp_w, composer_chrome_from_bottom);
+            try renderApprovalPanel(fa, win, tokens, &ap, &state.approval_preview, margin_x, comp_w, composer_chrome_from_bottom);
         } else if (state.rewind_panel_open) {
             try renderRewindPanel(fa, win, tokens, state, margin_x, comp_w, composer_chrome_from_bottom);
         }
@@ -1432,17 +1473,32 @@ pub fn renderApprovalPanel(
     win: vaxis.Window,
     tokens: ThemeTokens,
     ap: *const PendingApproval,
+    pv_state: *state_mod.ApprovalPreview,
     margin_x: u16,
     comp_w: u16,
     composer_chrome_from_bottom: u16,
 ) !void {
     const avail_h: u16 = win.height -| (Layout.top_bar_rows + composer_chrome_from_bottom);
     if (comp_w < 20 or avail_h < 7) return;
+    const preview = pv_state.forApproval(ap.approval_id);
+    if (preview != null and pv_state.fullscreen and !ap.deny_note_active) {
+        return renderApprovalFullscreen(fa, win, tokens, ap, pv_state, preview.?, margin_x, comp_w);
+    }
     const act_count: usize = if (ap.is_escalation) 3 else 4;
     const has_args: usize = @intFromBool(ap.argsSummary().len > 0);
     const has_reason: usize = @intFromBool(ap.reasonSlice().len > 0);
     const has_deny_note: usize = @intFromBool(ap.deny_note_active);
-    const desired_h: usize = 8 + has_args + has_reason + act_count + has_deny_note;
+    const base_h: usize = 8 + has_args + has_reason + act_count + has_deny_note;
+    // Inline preview: header + body rows that still fit above the actions (at most 16 rows incl. header).
+    var block: ?ApprovalPreviewBlock = null;
+    if (preview) |pvw| {
+        const room: usize = @min(@as(usize, avail_h) -| base_h, 16);
+        if (room >= 4) {
+            block = try buildApprovalPreviewBlock(fa, pvw, pv_state.split_toggled, @as(usize, comp_w) -| 4, room - 1);
+        }
+    }
+    const preview_h: usize = if (block) |b| 1 + b.rows + 1 else 0;
+    const desired_h: usize = base_h + preview_h;
     const ph: u16 = @intCast(@min(desired_h, avail_h));
     const py: i17 = @intCast(win.height - composer_chrome_from_bottom - ph);
     const border_fg = if (ap.is_escalation) tokens.err else tokens.warn;
@@ -1502,6 +1558,17 @@ pub fn renderApprovalPanel(
         cur_row += 1;
     }
 
+    if (block) |b| {
+        if (cur_row + 1 < body_limit) cur_row += 1;
+        const pw = mwin.child(.{ .x_off = 1, .y_off = @intCast(cur_row), .width = mwin.width -| 2, .height = @intCast(1 + b.rows) });
+        _ = pw.printSegment(.{
+            .text = try truncateUtf8ToWidth(fa, b.header, pw.width),
+            .style = .{ .fg = tokens.accent, .bg = tokens.bg_surface, .bold = true },
+        }, .{});
+        drawApprovalPreviewBody(pw.child(.{ .y_off = 1 }), tokens, b, 0);
+        cur_row += @intCast(1 + b.rows);
+    }
+
     const guard_actions = [3][]const u8{
         "[y] Continue anyway",
         "[n] Stop turn",
@@ -1555,11 +1622,134 @@ pub fn renderApprovalPanel(
             "↑/↓ select · y allow · n/Esc deny · d note · Enter"
         else
             "↑/↓ select · y allow · a session · n/Esc deny · d note · Enter";
+        const hint_full = if (preview != null and !ap.deny_note_active)
+            try fa.print("t split · f full · {s}", .{hint})
+        else
+            hint;
         _ = mwin.printSegment(.{
-            .text = try truncateUtf8ToWidth(fa, hint, @max(@as(usize, 4), inner_w -| 2)),
+            .text = try truncateUtf8ToWidth(fa, hint_full, @max(@as(usize, 4), inner_w -| 2)),
             .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_surface },
         }, .{ .row_offset = @intCast(mwin.height - 1), .col_offset = 1 });
     }
+}
+
+/// Layout of an approval preview (diff or command) at a fixed width. All memory is frame-arena owned.
+const ApprovalPreviewBlock = struct {
+    header: []const u8,
+    body: union(enum) { diff: diff_mod.Layout, cmd: []const []const u8 },
+    /// Body rows (header excluded).
+    rows: usize,
+};
+
+/// `max_rows` caps body rows (0 = unlimited); capped bodies end with `… N more lines`.
+fn buildApprovalPreviewBlock(
+    fa: std.mem.Allocator,
+    pvw: *const diff_mod.Preview,
+    split_toggled: bool,
+    width: usize,
+    max_rows: usize,
+) !ApprovalPreviewBlock {
+    switch (pvw.*) {
+        .diff => |*d| {
+            const dd = try fa.create(diff_mod.Diff);
+            dd.* = d.*;
+            const split = diff_mod.chooseSplit(width, split_toggled);
+            const lay = try diff_mod.layoutRows(fa, dd, .{ .split = split, .max_rows = if (max_rows > 1) max_rows - 1 else max_rows });
+            const header = try fa.print("± {s}  +{d} −{d}{s}", .{
+                if (d.path.len > 0) d.path else "(file)",
+                d.added,
+                d.removed,
+                if (d.new_file) "  (new file)" else "",
+            });
+            return .{ .header = header, .body = .{ .diff = lay }, .rows = lay.rows.len };
+        },
+        .command => |text| {
+            var lines: std.ArrayList([]const u8) = .empty;
+            var it = std.mem.splitScalar(u8, text, '\n');
+            while (it.next()) |raw| {
+                const ln = std.mem.trimEnd(u8, raw, "\r");
+                if (ln.len == 0) {
+                    try lines.append(fa, "");
+                    continue;
+                }
+                for (try wrapTextToWidth(fa, ln, @max(@as(usize, 8), width))) |w| try lines.append(fa, w);
+            }
+            var rows = lines.items;
+            if (max_rows > 1 and rows.len > max_rows) {
+                const rest = rows.len - (max_rows - 1);
+                rows = rows[0 .. max_rows - 1];
+                try lines.resize(fa, max_rows - 1);
+                try lines.append(fa, try fa.print("… {d} more lines", .{rest}));
+                rows = lines.items;
+            }
+            return .{ .header = "$ command", .body = .{ .cmd = rows }, .rows = rows.len };
+        },
+    }
+}
+
+fn drawApprovalPreviewBody(pw: vaxis.Window, tokens: ThemeTokens, b: ApprovalPreviewBlock, scroll: usize) void {
+    switch (b.body) {
+        .diff => |lay| _ = diff_mod.draw(pw, tokens, lay, scroll),
+        .cmd => |lines| {
+            const st: vaxis.Style = .{ .fg = tokens.fg_primary, .bg = tokens.bg_card };
+            var y: u16 = 0;
+            var i = scroll;
+            while (y < pw.height and i < lines.len) : ({
+                y += 1;
+                i += 1;
+            }) {
+                const row = pw.child(.{ .y_off = y, .height = 1 });
+                row.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = st });
+                _ = row.printSegment(.{ .text = lines[i], .style = st }, .{ .wrap = .none });
+            }
+        },
+    }
+}
+
+/// Fullscreen approval preview (`f`): whole area below the top bar; scroll state is clamped here.
+fn renderApprovalFullscreen(
+    fa: std.mem.Allocator,
+    win: vaxis.Window,
+    tokens: ThemeTokens,
+    ap: *const PendingApproval,
+    pv_state: *state_mod.ApprovalPreview,
+    pvw: *const diff_mod.Preview,
+    margin_x: u16,
+    comp_w: u16,
+) !void {
+    const h: u16 = win.height -| (Layout.top_bar_rows + 1); // keep the status bar row visible
+    if (h < 6) return;
+    const border_fg = if (ap.is_escalation) tokens.err else tokens.warn;
+    const mwin = win.child(.{
+        .x_off = @intCast(margin_x),
+        .y_off = @intCast(Layout.top_bar_rows),
+        .width = comp_w,
+        .height = h,
+        .border = .{ .where = .all, .style = .{ .fg = border_fg, .bg = tokens.bg_surface } },
+    });
+    mwin.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.barStyle() });
+    const inner_w: usize = mwin.width;
+    const b = try buildApprovalPreviewBlock(fa, pvw, pv_state.split_toggled, inner_w -| 2, 0);
+    const body_h: usize = @as(usize, mwin.height) -| 2;
+    const max_scroll = b.rows -| body_h;
+    pv_state.scroll = @min(pv_state.scroll, max_scroll);
+    const title = try fa.print(" ? {s} · {s}  [{d}-{d}/{d}]", .{
+        ap.toolName(),
+        b.header,
+        @min(pv_state.scroll + 1, b.rows),
+        @min(pv_state.scroll + body_h, b.rows),
+        b.rows,
+    });
+    _ = mwin.printSegment(.{
+        .text = try truncateUtf8ToWidth(fa, title, inner_w),
+        .style = .{ .fg = border_fg, .bg = tokens.bg_surface, .bold = true },
+    }, .{});
+    const body = mwin.child(.{ .x_off = 1, .y_off = 1, .width = mwin.width -| 2, .height = @intCast(body_h) });
+    drawApprovalPreviewBody(body, tokens, b, pv_state.scroll);
+    _ = mwin.printSegment(.{
+        .text = try truncateUtf8ToWidth(fa, "↑/↓/PgUp/PgDn scroll · t split · f/Esc back · y allow · n deny", @max(@as(usize, 4), inner_w -| 2)),
+        .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_surface },
+    }, .{ .row_offset = @intCast(mwin.height - 1), .col_offset = 1 });
 }
 
 pub fn renderQuestionPanel(
@@ -2005,5 +2195,47 @@ pub fn renderWrappedSpansRow(
             }
         }
         col +|= seg_w;
+    }
+}
+
+/// A8: Ctrl+P 配置页内的 model / provider 选择器（Enter 打开，Enter 应用，Esc 取消）。
+fn renderConfigPicker(
+    fa: std.mem.Allocator,
+    panel_win: vaxis.Window,
+    state: *TuiAppState,
+    tokens: ThemeTokens,
+    body_top: u16,
+    rows: usize,
+    pw: usize,
+) !void {
+    const pk = &state.cfg_picker.?;
+    const is_model = pk.field == .model;
+    const total = if (is_model) state.models.items.len else state.providers.items.len;
+    pk.vp.total_items = total;
+    const list_rows = if (rows > 1) rows - 1 else 1;
+    pk.vp.ensureVisible(list_rows);
+    const title = try truncateUtf8ToWidth(fa, if (is_model) "  Select model — Enter apply · Esc cancel" else "  Select provider — Enter apply · Esc cancel", pw);
+    _ = panel_win.printSegment(.{
+        .text = title,
+        .style = .{ .fg = tokens.fg_primary, .bg = tokens.bg_surface, .bold = true },
+    }, .{ .row_offset = body_top });
+    var r: usize = 0;
+    while (r < list_rows and pk.vp.scroll_offset + r < total) : (r += 1) {
+        const i = pk.vp.scroll_offset + r;
+        const is_sel = i == pk.vp.selected;
+        const label: []const u8 = if (is_model) blk: {
+            const m = state.models.items[i];
+            break :blk if (m.provider_id.len > 0) try fa.print("{s}  ({s})", .{ m.id, m.provider_id }) else m.id;
+        } else state.providers.items[i].id;
+        const cur = if (is_model) i == state.selected_model_idx else i == state.selected_provider_idx;
+        const txt = try truncateUtf8ToWidth(fa, try fa.print(" {s} {s}{s}", .{ if (is_sel) "▸" else " ", label, if (cur) "  ✓ current" else "" }), pw);
+        const row_st: vaxis.Style = if (is_sel)
+            (if (tokens.mode == .no_color) .{ .reverse = true, .bold = true } else .{ .fg = tokens.fg_primary, .bg = tokens.selection_bg, .bold = true })
+        else
+            tokens.barStyle();
+        const draw_y: u16 = body_top + 1 + @as(u16, @intCast(r));
+        const row_w = panel_win.child(.{ .x_off = 0, .y_off = @intCast(draw_y), .width = panel_win.width, .height = 1 });
+        row_w.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = row_st });
+        _ = row_w.printSegment(.{ .text = txt, .style = row_st }, .{});
     }
 }

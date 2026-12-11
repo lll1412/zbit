@@ -1317,3 +1317,15 @@ cd /home/l/AI/apps/zbit
   - `src/tui.zig` 拆分为 `src/tui/{theme,markdown,composer,state,rpc,layout,input,render,tests}.zig` 9 个无环子模块，由 `check_arch.zig`（升级至 `std.zig.Ast.parse` + `src/` 递归遍历 `19` 模块）机械守护。
 - **第 4 波实测体积与性能**：
   - `ReleaseFast`（默认 strip）`zig-out/bin/zbit` 由 `3,046,656` 字节降至 **`3,029,888` 字节**（`2.89 MiB`，`.text = 0x266803` B，`.rodata = 0x06ab7a` B），所有零分配/高频热路径零退化，刷新结果见 [bench/BASELINE_REPORT.md](../bench/BASELINE_REPORT.md) 与 [bench/FX_COMPARISON.md](../bench/FX_COMPARISON.md)。
+
+### 10.10 协议增量：工具展示数据、待办事件与审批预览（TUI UX 整改，`src/tools.zig` + `src/agent.zig` + `src/serve.zig` + `src/ext.zig`）
+
+全部为**可选追加字段**，旧客户端与旧 fixture 不受影响；展示数据**不写入 WAL**，resume/回放时缺失，TUI 回退到原渲染。
+
+- `tool_end` 新增可选字段：`duration_ms`、`exit_code`（仅 bash）、`output_truncated`、`output_total_lines`，以及 `display`：
+  - diff（edit/write）：`{"kind":"diff","path","new_file","added","removed","truncated","hunks":[{"old_start","old_lines","new_start","new_lines","lines":[{"op":" |-|+","text"}]}]}`，行级 LCS（公共前后缀裁剪 + DP，超大中段退化为整体替换），每 hunk 3 行上下文，总计至多 400 行（超出置 `truncated`）；文本去掉行尾 `\r`/`\n`；含 NUL 或非 UTF-8 的文件无 `display`。
+  - todo：`{"kind":"todo","items":[{"text","status":"pending|in_progress|done"}]}`。
+- 新广播事件 `{"type":"todo_updated","items":[...]}`，每次 todo 工具成功后发出。
+- `approval_required` 新增可选 `preview`：与 diff 同形（针对当前文件**内存计算，不写盘**），bash 为 `{"kind":"command","text":完整命令}`；同样 400 行上限。
+- 配置：`tui.theme` 增加 `system` 且为默认；新增 `tui.notify = auto|osc9|bell|off`（默认 auto，`config/get.tui_notify`）；`config/get.version` 暴露构建版本（`ext.ZBIT_VERSION`，`main.ZBIT_VERSION` 同源）。
+- 说明：diff 展示去掉行尾 `\r`，纯 LF↔CRLF 转换会显示为内容相同的 -/+ 行；预览仅对 <4MiB 的普通文件（或不存在的新文件）生成，否则省略 `preview`。

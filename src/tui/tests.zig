@@ -224,7 +224,11 @@ const TestRenderHarness = struct {
             .vx = vx,
             .out = out,
             .frame_arena = .init(alloc),
-            .state = TuiAppState.init(false),
+            .state = blk: {
+                var st = TuiAppState.init(false);
+                st.theme_mode = .dark; // harness asserts dark-palette colors; `system` has dedicated tests
+                break :blk st;
+            },
             .client = serve.Client.connectFd(alloc, io, -1),
         };
     }
@@ -398,8 +402,11 @@ test "18 built-in slash commands, /compact [focus], RunningQueue 3-state, and Co
     var panel = DataPanelState.init();
     panel.openTab(.config);
     try std.testing.expect(panel.rendersSelectionCursor());
-    // Select tui.theme and toggle dark -> light
+    // Select tui.theme and cycle system -> dark -> light
     panel.config_vp.selected = ConfigFieldId.theme.idx();
+    try std.testing.expectEqual(ThemeMode.system, panel.currentTheme());
+    try std.testing.expectEqual(ConfigEditOutcome.theme_changed, panel.editSelectedConfig(1));
+    try std.testing.expectEqual(ThemeMode.dark, panel.currentTheme());
     try std.testing.expectEqual(ConfigEditOutcome.theme_changed, panel.editSelectedConfig(1));
     try std.testing.expectEqual(ThemeMode.light, panel.currentTheme());
     // Select locked field -> rejected with -32003 notice
@@ -531,7 +538,22 @@ test "TUI provider/models RPC hydration, model cycling, effort clamping, and /mo
     // Open Config panel and cycle model -> o3-mini (enables reasoning & updates caps)
     state.panel.openTab(.config);
     state.panel.config_vp.selected = ConfigFieldId.model.idx();
+    // A8: Left/Right never change the model row; only the Enter picker does.
     try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = vaxis.Key.right });
+    try std.testing.expectEqualStrings("gpt-4o-mini", state.activeModel());
+    try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = vaxis.Key.left });
+    try std.testing.expectEqualStrings("gpt-4o-mini", state.activeModel());
+    try std.testing.expect(std.mem.indexOf(u8, state.notice(), "Enter") != null);
+    try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = vaxis.Key.enter });
+    try std.testing.expect(state.cfg_picker != null);
+    try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = vaxis.Key.escape });
+    try std.testing.expect(state.cfg_picker == null);
+    try std.testing.expectEqualStrings("gpt-4o-mini", state.activeModel());
+    try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = vaxis.Key.enter });
+    try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = vaxis.Key.down });
+    try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = vaxis.Key.enter });
+    try std.testing.expect(state.cfg_picker == null);
+    try std.testing.expectEqualStrings("model → o3-mini", state.notice());
     try std.testing.expectEqualStrings("o3-mini", state.activeModel());
     try std.testing.expect(state.active_supports_reasoning);
     try std.testing.expect(!state.active_supports_vision);
@@ -568,7 +590,7 @@ test "TUI config/get hydrates light theme, permission_mode, and running_queue_mo
 
     var state = TuiAppState.init(false);
     defer state.deinit(gpa);
-    try std.testing.expectEqual(ThemeMode.dark, state.theme_mode);
+    try std.testing.expectEqual(ThemeMode.system, state.theme_mode);
 
     var client = serve.Client.connectFd(gpa, io, -1);
     state.req_config_get = 99;
@@ -2516,7 +2538,7 @@ test "P1 copy full reply, /new reset, custom commands, paste routing, rollback, 
         .spec = resolveSlashCommand("/theme").?.spec,
         .args = "neon",
     });
-    try std.testing.expectEqualStrings("invalid theme (dark|light)", h.state.notice());
+    try std.testing.expectEqualStrings("invalid theme (system|dark|light)", h.state.notice());
 
     h.state.setActiveModelBuf("qwen-35b");
     try executeSlashCommand(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{
@@ -2648,7 +2670,16 @@ test "TUI multi-provider hydration, Config panel provider cycling, and slash-saf
     try h.render();
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "local")) != null);
     try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.right });
+    try std.testing.expectEqualStrings("local", h.state.activeProvider());
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.enter });
+    try std.testing.expect(h.state.cfg_picker != null);
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Select provider")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "deepseek")) != null);
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.down });
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.enter });
     try std.testing.expectEqualStrings("deepseek", h.state.activeProvider());
+    try std.testing.expectEqualStrings("provider → deepseek", h.state.notice());
     try std.testing.expectEqualStrings("https://api.deepseek.com/v1", h.state.activeBaseUrl());
 
     // Slash command `/model local/openai/gpt-6.2-astra` switches back to local while preserving `/` in model ID!
@@ -2845,6 +2876,208 @@ test "disarming Ctrl+C / Esc confirmations clears their stale prompt" {
     try std.testing.expectEqualStrings("Press Esc again to rewind", h.state.notice());
     try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 'b', .text = "b" });
     try std.testing.expectEqualStrings("", h.state.notice());
+}
+
+const approval_diff_preview =
+    \\{"kind":"diff","path":"src/a.zig","new_file":false,"added":1,"removed":1,"truncated":false,"hunks":[{"old_start":1,"old_lines":3,"new_start":1,"new_lines":3,"lines":[{"op":" ","text":"ctx line"},{"op":"-","text":"const value = compute(a, b);"},{"op":"+","text":"const value = compute(a, c);"},{"op":" ","text":"tail ctx"}]}]}
+;
+
+fn approvalEvent(alloc: std.mem.Allocator, id: u64, tool: []const u8, preview: ?[]const u8) ![]u8 {
+    return alloc.print("{{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{{\"type\":\"approval_required\",\"approval_id\":{d},\"tool_name\":\"{s}\",\"args_summary\":\"x\"{s}{s}}}}}", .{
+        id,
+        tool,
+        if (preview != null) ",\"preview\":" else "",
+        preview orelse "",
+    });
+}
+
+test "approval panel: diff preview, t/f keys, fullscreen scroll and leave" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var h = try TestRenderHarness.init(gpa, io, 100, 30);
+    defer h.deinit();
+    const ev = try approvalEvent(gpa, 9, "edit", approval_diff_preview);
+    defer gpa.free(ev);
+    try handleRpcEvent(gpa, &h.state, &h.client, ev);
+    try std.testing.expect(h.state.pending_approval != null);
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "± src/a.zig  +1 −1")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "compute(a, c)")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "f full")) != null);
+
+    // t toggles split (width 100 → split only when toggled); f enters fullscreen; approval stays pending.
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 't', .text = "t" });
+    try std.testing.expect(h.state.approval_preview.split_toggled);
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "│")) != null);
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 'f', .text = "f" });
+    try std.testing.expect(h.state.approval_preview.fullscreen);
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "f/Esc back")) != null);
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.down });
+    try std.testing.expect(h.state.pending_approval.?.selected_opt == 0);
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.escape });
+    try std.testing.expect(!h.state.approval_preview.fullscreen);
+    try std.testing.expect(h.state.pending_approval != null);
+}
+
+test "approval panel: command preview shows full command; no preview keeps old panel" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var h = try TestRenderHarness.init(gpa, io, 80, 30);
+    defer h.deinit();
+    const ev = try approvalEvent(gpa, 3, "bash", "{\"kind\":\"command\",\"text\":\"cd /tmp && make clean\\nmake all\"}");
+    defer gpa.free(ev);
+    try handleRpcEvent(gpa, &h.state, &h.client, ev);
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "cd /tmp && make clean")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "make all")) != null);
+
+    const ev2 = try approvalEvent(gpa, 4, "bash", null);
+    defer gpa.free(ev2);
+    try handleRpcEvent(gpa, &h.state, &h.client, ev2);
+    try std.testing.expect(h.state.approval_preview.forApproval(4) == null);
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "make all")) == null);
+    // t/f are not consumed without a preview (and must not crash).
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 'f', .text = "f" });
+    try std.testing.expect(!h.state.approval_preview.fullscreen);
+}
+
+test "A5 large paste becomes an atomic marker expanded on submit" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var state = TuiAppState.init(false);
+    defer state.deinit(gpa);
+    var env_map: std.process.Environ.Map = .init(gpa);
+    defer env_map.deinit();
+    var vx = try vaxis.init(io, gpa, &env_map, .{});
+    var null_buf: [64]u8 = undefined;
+    var null_w: std.Io.Writer = .fixed(&null_buf);
+    defer vx.deinit(gpa, &null_w);
+    var client = serve.Client.connectFd(gpa, io, -1);
+
+    try state_mod.insertPastedText(gpa, &state, "small\r\nmulti");
+    try std.testing.expectEqualStrings("small\nmulti", state.composer.items);
+    try std.testing.expectEqual(@as(usize, 0), state.pastes.items.len);
+    state.composer.clearRetainingCapacity();
+    state.cursor = 0;
+
+    const big = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nl12";
+    try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = 'a', .text = "a" });
+    try state_mod.insertPastedText(gpa, &state, big);
+    try std.testing.expectEqualStrings("a[paste #1 +12 lines]", state.composer.items);
+    // Left jumps over the whole marker, Right jumps back, Backspace removes it as one unit.
+    try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = vaxis.Key.left });
+    try std.testing.expectEqual(@as(usize, 1), state.cursor);
+    try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = vaxis.Key.right });
+    try std.testing.expectEqual(state.composer.items.len, state.cursor);
+
+    // Submit while running -> queued with the marker expanded.
+    state.is_running = true;
+    try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = vaxis.Key.enter });
+    try std.testing.expectEqual(@as(usize, 1), state.queue.items.items.len);
+    try std.testing.expectEqualStrings("a" ++ big, state.queue.items.items[0].text);
+    try std.testing.expectEqualStrings("a" ++ big, state.history.items[state.history.items.len - 1]);
+    try std.testing.expectEqual(@as(usize, 0), state.pastes.items.len);
+    try std.testing.expectEqual(@as(usize, 0), state.composer.items.len);
+
+    // Backspace over a marker deletes it atomically.
+    try state_mod.insertPastedText(gpa, &state, big);
+    try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = vaxis.Key.backspace });
+    try std.testing.expectEqual(@as(usize, 0), state.composer.items.len);
+}
+
+test "A10 Alt+Enter while running queues with the non-default mode; Esc returns follow-ups" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var state = TuiAppState.init(false);
+    defer state.deinit(gpa);
+    var env_map: std.process.Environ.Map = .init(gpa);
+    defer env_map.deinit();
+    var vx = try vaxis.init(io, gpa, &env_map, .{});
+    var null_buf: [64]u8 = undefined;
+    var null_w: std.Io.Writer = .fixed(&null_buf);
+    defer vx.deinit(gpa, &null_w);
+    var client = serve.Client.connectFd(gpa, io, -1);
+
+    // Not running: Alt+Enter stays a newline.
+    try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = 'x', .text = "x" });
+    try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = vaxis.Key.enter, .mods = .{ .alt = true } });
+    try std.testing.expectEqualStrings("x\n", state.composer.items);
+    state.composer.clearRetainingCapacity();
+    state.cursor = 0;
+
+    // Running with default steer: Alt+Enter queues a follow_up.
+    state.is_running = true;
+    state.queue.default_mode = .steer;
+    try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = 'a', .text = "a" });
+    try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = vaxis.Key.enter, .mods = .{ .alt = true } });
+    try std.testing.expectEqual(@as(usize, 1), state.queue.items.items.len);
+    try std.testing.expectEqual(comp.QueueItemMode.follow_up, state.queue.items.items[0].mode);
+    try std.testing.expectEqual(@as(usize, 0), state.composer.items.len);
+    // Empty composer + Alt+Enter while running is still a newline (unchanged).
+    // Esc: interrupt and give the queued follow_up back (draft kept first).
+    try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = 'd', .text = "d" });
+    try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = vaxis.Key.escape });
+    try std.testing.expectEqualStrings("d\n\na", state.composer.items);
+    try std.testing.expectEqual(@as(usize, 0), state.queue.items.items.len);
+}
+
+test "A6 Ctrl+G requests the external editor" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var state = TuiAppState.init(false);
+    defer state.deinit(gpa);
+    var env_map: std.process.Environ.Map = .init(gpa);
+    defer env_map.deinit();
+    var vx = try vaxis.init(io, gpa, &env_map, .{});
+    var null_buf: [64]u8 = undefined;
+    var null_w: std.Io.Writer = .fixed(&null_buf);
+    defer vx.deinit(gpa, &null_w);
+    var client = serve.Client.connectFd(gpa, io, -1);
+    try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = 'g', .mods = .{ .ctrl = true } });
+    try std.testing.expect(state.editor_requested);
+}
+
+test "A8 provider picker never changes provider on Left/Right" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var state = TuiAppState.init(false);
+    defer state.deinit(gpa);
+    var env_map: std.process.Environ.Map = .init(gpa);
+    defer env_map.deinit();
+    var vx = try vaxis.init(io, gpa, &env_map, .{});
+    var null_buf: [64]u8 = undefined;
+    var null_w: std.Io.Writer = .fixed(&null_buf);
+    defer vx.deinit(gpa, &null_w);
+    var client = serve.Client.connectFd(gpa, io, -1);
+    state.panel.openTab(.config);
+    state.panel.config_vp.selected = ConfigFieldId.provider.idx();
+    try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = vaxis.Key.right });
+    try std.testing.expect(std.mem.indexOf(u8, state.notice(), "Enter") != null);
+    // No providers loaded: Enter reports instead of opening an empty picker.
+    try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = vaxis.Key.enter });
+    try std.testing.expect(state.cfg_picker == null);
+    // Bool-like settings produce a labelled notice, never a bare value.
+    state.panel.config_vp.selected = ConfigFieldId.shimmer.idx();
+    try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = vaxis.Key.right });
+    try std.testing.expectEqualStrings("shimmer: off", state.notice());
+}
+
+test "A5 bracketed paste keys accumulate into one marker" {
+    const gpa = std.testing.allocator;
+    var state = TuiAppState.init(false);
+    defer state.deinit(gpa);
+    state.in_paste = true;
+    var i: usize = 0;
+    while (i < 12) : (i += 1) {
+        try state_mod.accumulatePasteKey(gpa, &state, .{ .codepoint = 'a', .text = "a" });
+        try state_mod.accumulatePasteKey(gpa, &state, .{ .codepoint = vaxis.Key.enter });
+    }
+    try state_mod.insertPastedText(gpa, &state, state.paste_buf.items);
+    try std.testing.expectEqualStrings("[paste #1 +12 lines]", state.composer.items);
+    try std.testing.expectEqual(@as(usize, 1), state.pastes.items.len);
 }
 
 fn rpcEvent(h: *TestRenderHarness, json: []const u8) !void {
