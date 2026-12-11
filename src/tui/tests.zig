@@ -12,6 +12,9 @@ const rpc = @import("rpc.zig");
 const input = @import("input.zig");
 const layout = @import("layout.zig");
 const render = @import("render.zig");
+comptime {
+    _ = @import("diff.zig");
+}
 
 const ThemeMode = theme.ThemeMode;
 const TurnFoldMode = theme.TurnFoldMode;
