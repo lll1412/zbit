@@ -112,8 +112,7 @@ pub const RunOptions = struct {
     sandbox: SandboxArg = .workspace_write,
     max_turns: u32 = 200,
     max_budget_tokens: u64 = 0,
-    wal_path: []const u8 = "",
-    blob_dir: []const u8 = ".zbit/blobs",
+    no_save: bool = false,
     explicit_trust: bool = false,
     cwd: []const u8 = ".",
     resume_id: []const u8 = "",
@@ -161,7 +160,6 @@ pub const ParsedCommand = union(enum) {
     doctor: struct {
         json_mode: bool = false,
         endpoint: []const u8 = ext_mod.default_endpoint_url,
-        wal_path: []const u8 = "",
         cwd: []const u8 = ".",
     },
     models: struct {
@@ -261,7 +259,7 @@ pub fn parseCliArgs(args: []const []const u8) CliParseError!ParsedCommand {
         return .{ .daemon = .{ .action = .rpc } };
     }
 
-    // Cross-layer read-only probe: `zbit doctor [--json] [--endpoint ...] [--wal ...]`
+    // Cross-layer read-only probe: `zbit doctor [--json] [--endpoint ...] [-C PATH]`
     if (std.mem.eql(u8, first, "doctor")) {
         return parseDoctorArgs(args[2..]);
     }
@@ -380,14 +378,8 @@ fn parseRunOptions(sub_args: []const []const u8, is_run: bool) CliParseError!Run
             if (i + 1 >= sub_args.len) return error.MissingValue;
             i += 1;
             opts.max_budget_tokens = std.fmt.parseInt(u64, sub_args[i], 10) catch return error.InvalidEnumValue;
-        } else if (std.mem.eql(u8, a, "--wal")) {
-            if (i + 1 >= sub_args.len) return error.MissingValue;
-            i += 1;
-            opts.wal_path = sub_args[i];
-        } else if (std.mem.eql(u8, a, "--blobs")) {
-            if (i + 1 >= sub_args.len) return error.MissingValue;
-            i += 1;
-            opts.blob_dir = sub_args[i];
+        } else if (std.mem.eql(u8, a, "--no-save")) {
+            opts.no_save = true;
         } else if (std.mem.eql(u8, a, "--resume")) {
             if (i + 1 >= sub_args.len) return error.MissingValue;
             i += 1;
@@ -776,7 +768,6 @@ fn parseDaemonArgs(sub_args: []const []const u8) CliParseError!ParsedCommand {
 fn parseDoctorArgs(sub_args: []const []const u8) CliParseError!ParsedCommand {
     var json_mode = false;
     var endpoint: []const u8 = ext_mod.default_endpoint_url;
-    var wal_path: []const u8 = "";
     var cwd: []const u8 = ".";
     var i: usize = 0;
     while (i < sub_args.len) : (i += 1) {
@@ -787,10 +778,6 @@ fn parseDoctorArgs(sub_args: []const []const u8) CliParseError!ParsedCommand {
             if (i + 1 >= sub_args.len) return error.MissingValue;
             i += 1;
             endpoint = sub_args[i];
-        } else if (std.mem.eql(u8, a, "--wal")) {
-            if (i + 1 >= sub_args.len) return error.MissingValue;
-            i += 1;
-            wal_path = sub_args[i];
         } else if (std.mem.eql(u8, a, "-C") or std.mem.eql(u8, a, "--cd")) {
             if (i + 1 >= sub_args.len) return error.MissingValue;
             i += 1;
@@ -802,7 +789,6 @@ fn parseDoctorArgs(sub_args: []const []const u8) CliParseError!ParsedCommand {
     return .{ .doctor = .{
         .json_mode = json_mode,
         .endpoint = endpoint,
-        .wal_path = wal_path,
         .cwd = cwd,
     } };
 }
@@ -863,7 +849,7 @@ fn dispatchCommand(
                 \\  --base-url, --endpoint <URL>  --api-key <KEY>
                 \\  --permission-mode <ask|auto|full-access>  --dangerously-bypass-approvals
                 \\  --sandbox <read-only|workspace-write|full>  --tools <full|minimal>
-                \\  --wal <PATH>  --blobs <DIR>  --trust  --json  --no-color  -V, --version
+                \\  --no-save  --trust  --json  --no-color  -V, --version
                 \\
             );
             try stdout.interface.flush();
@@ -900,7 +886,7 @@ fn dispatchCommand(
         .doctor => |doc| {
             var out_buf: [1024]u8 = undefined;
             var stdout = std.Io.File.stdout().writer(io, &out_buf);
-            const code = try execDoctor(gpa, io, env_map, doc.endpoint, doc.wal_path, doc.cwd, doc.json_mode, &stdout.interface);
+            const code = try execDoctor(gpa, io, env_map, doc.endpoint, doc.cwd, doc.json_mode, &stdout.interface);
             try stdout.interface.flush();
             return code;
         },
@@ -1025,13 +1011,48 @@ fn execHeadlessRun(
     var reg = try tools_mod.Registry.init(gpa, opts.tools_profile == .minimal);
     defer reg.deinit();
 
+    const WorkspaceStoragePaths = struct {
+        sessions_dir: []u8,
+        blob_dir: []u8,
+        wal_path: []u8,
+
+        fn deinit(self: @This(), alloc: std.mem.Allocator) void {
+            alloc.free(self.sessions_dir);
+            alloc.free(self.blob_dir);
+            alloc.free(self.wal_path);
+        }
+    };
+
+    const persist_session = !opts.no_save and !opts.dump_system_prompt;
+    const storage_opt: ?WorkspaceStoragePaths = if (persist_session) blk: {
+        const sdir = try store_mod.computeWorkspaceSessionsDir(io, gpa, ext.global_dir, canon_cwd);
+        errdefer gpa.free(sdir);
+        try std.Io.Dir.cwd().createDirPath(io, sdir);
+        const trimmed_dir = std.mem.trimEnd(u8, sdir, "/");
+        const bdir = try gpa.print("{s}/blobs", .{trimmed_dir});
+        errdefer gpa.free(bdir);
+        const now_ns = std.Io.Timestamp.now(io, .real).nanoseconds;
+        const now_sec: i64 = @intCast(@divFloor(now_ns, std.time.ns_per_s));
+        const usec: u64 = @intCast(@mod(@divFloor(now_ns, 1000), 1_000_000));
+        const pid: i32 = std.os.linux.getpid();
+        const wpath = try gpa.print("{s}/s_{d}_{d}_{d}.wal", .{ trimmed_dir, now_sec, pid, usec });
+        break :blk .{
+            .sessions_dir = sdir,
+            .blob_dir = bdir,
+            .wal_path = wpath,
+        };
+    } else null;
+    defer if (storage_opt) |s| s.deinit(gpa);
+
     const max_out: u32 = if (ext.config.activeModelProfile()) |p| p.max_output_tokens else ext_mod.default_max_output_tokens;
     const session = try agent_mod.Session.create(&allocs, io, .{
         .endpoint_url = ext.config.effectiveEndpoint(),
         .api_key = ext.config.api_key,
         .model = ext.config.model,
-        .wal_path = opts.wal_path,
-        .blob_dir = opts.blob_dir,
+        .wal_path = if (storage_opt) |s| s.wal_path else "",
+        .sessions_dir = if (storage_opt) |s| s.sessions_dir else "",
+        .auto_remove_empty_wal = false,
+        .blob_dir = if (storage_opt) |s| s.blob_dir else "",
         .interactive_mode = true,
         .max_steps_per_turn = opts.max_turns,
         .max_budget_tokens = opts.max_budget_tokens,
@@ -1910,7 +1931,6 @@ fn execDoctor(
     io: std.Io,
     env_map: *std.process.Environ.Map,
     endpoint: []const u8,
-    wal_path: []const u8,
     cwd: []const u8,
     json_mode: bool,
     out: *std.Io.Writer,
@@ -1920,9 +1940,16 @@ fn execDoctor(
     defer gpa.free(canon_cwd);
     const trusted = try lookupPersistedTrust(gpa, io, env_map, canon_cwd);
 
-    var wal_status: []const u8 = "skipped";
-    if (wal_path.len > 0) {
-        const reader = store_mod.WalReader.init(wal_path);
+    const gdir = try resolveConfigDir(gpa, env_map);
+    defer gpa.free(gdir);
+    const sessions_dir = try store_mod.computeWorkspaceSessionsDir(io, gpa, gdir, canon_cwd);
+    defer gpa.free(sessions_dir);
+    const summaries = try store_mod.listSessionsInDir(io, gpa, sessions_dir);
+    defer store_mod.freeSessionSummaries(gpa, summaries);
+
+    var wal_status: []const u8 = "none";
+    if (summaries.len > 0) {
+        const reader = store_mod.WalReader.init(summaries[0].path);
         const health = reader.auditHealth(io, gpa) catch null;
         wal_status = if (health) |h| @tagName(h) else "unreadable";
     }
@@ -1953,11 +1980,20 @@ fn execDaemonRpc(gpa: std.mem.Allocator, io: std.Io, env_map: *std.process.Envir
     var reg = try tools_mod.Registry.init(gpa, false);
     defer reg.deinit();
 
+    const gdir = try resolveConfigDir(gpa, env_map);
+    defer gpa.free(gdir);
+    const sessions_dir = try store_mod.computeWorkspaceSessionsDir(io, gpa, gdir, canon_cwd);
+    defer gpa.free(sessions_dir);
+    const blob_dir = try gpa.print("{s}/blobs", .{std.mem.trimEnd(u8, sessions_dir, "/")});
+    defer gpa.free(blob_dir);
+
     const max_out: u32 = if (ext.config.activeModelProfile()) |p| p.max_output_tokens else ext_mod.default_max_output_tokens;
     const session = try agent_mod.Session.create(&allocs, io, .{
         .endpoint_url = ext.config.effectiveEndpoint(),
         .api_key = ext.config.api_key,
         .model = ext.config.model,
+        .sessions_dir = sessions_dir,
+        .blob_dir = blob_dir,
         .interactive_mode = true,
         .max_tokens_output = max_out,
     }, &ext, &reg);
@@ -1993,18 +2029,16 @@ fn execInteractiveTui(
     defer gpa.free(sessions_dir);
     try std.Io.Dir.cwd().createDirPath(io, sessions_dir);
 
-    var auto_wal: ?[]u8 = null;
-    defer if (auto_wal) |p| gpa.free(p);
-    const eff_wal_path: []const u8 = if (opts.wal_path.len > 0)
-        opts.wal_path
-    else blk: {
-        const now_ns = std.Io.Timestamp.now(io, .real).nanoseconds;
-        const now_sec: i64 = @intCast(@divFloor(now_ns, std.time.ns_per_s));
-        const usec: u64 = @intCast(@mod(@divFloor(now_ns, 1000), 1_000_000));
-        const p = try gpa.print("{s}/s_{d}_{d}.wal", .{ std.mem.trimEnd(u8, sessions_dir, "/"), now_sec, usec });
-        auto_wal = p;
-        break :blk p;
-    };
+    const trimmed_dir = std.mem.trimEnd(u8, sessions_dir, "/");
+    const blob_dir = try gpa.print("{s}/blobs", .{trimmed_dir});
+    defer gpa.free(blob_dir);
+
+    const now_ns = std.Io.Timestamp.now(io, .real).nanoseconds;
+    const now_sec: i64 = @intCast(@divFloor(now_ns, std.time.ns_per_s));
+    const usec: u64 = @intCast(@mod(@divFloor(now_ns, 1000), 1_000_000));
+    const pid: i32 = std.os.linux.getpid();
+    const eff_wal_path = try gpa.print("{s}/s_{d}_{d}_{d}.wal", .{ trimmed_dir, now_sec, pid, usec });
+    defer gpa.free(eff_wal_path);
 
     const max_out: u32 = if (ext.config.activeModelProfile()) |p| p.max_output_tokens else ext_mod.default_max_output_tokens;
     const session = try agent_mod.Session.create(&allocs, io, .{
@@ -2013,8 +2047,8 @@ fn execInteractiveTui(
         .model = ext.config.model,
         .wal_path = eff_wal_path,
         .sessions_dir = sessions_dir,
-        .auto_remove_empty_wal = (opts.wal_path.len == 0),
-        .blob_dir = opts.blob_dir,
+        .auto_remove_empty_wal = true,
+        .blob_dir = blob_dir,
         .interactive_mode = true,
         .max_steps_per_turn = opts.max_turns,
         .max_budget_tokens = opts.max_budget_tokens,
@@ -2047,10 +2081,10 @@ test "parseCliArgs covers Tier 0, Tier 1 domains, orthogonal flags, and error co
     try std.testing.expectEqual(EffortArg.high, inter.interactive.effort);
     try std.testing.expectEqualStrings("fix tests", inter.interactive.prompt);
 
-    // 3. Tier 0 headless run with minimal tools, stdin `-`, json, endpoint, wal
+    // 3. Tier 0 headless run with minimal tools, stdin `-`, json, endpoint, --no-save
     const run = try parseCliArgs(&.{
-        "zbit",       "run",                      "-",       "--json",  "--tools", "minimal",
-        "--endpoint", "http://127.0.0.1:9999/v1", "--model", "qwen-fn", "--wal",   "/tmp/a.wal",
+        "zbit",       "run",                      "-",       "--json",  "--tools",   "minimal",
+        "--endpoint", "http://127.0.0.1:9999/v1", "--model", "qwen-fn", "--no-save",
     });
     try std.testing.expect(run == .run);
     try std.testing.expect(run.run.read_stdin);
@@ -2058,7 +2092,10 @@ test "parseCliArgs covers Tier 0, Tier 1 domains, orthogonal flags, and error co
     try std.testing.expectEqual(ToolsProfile.minimal, run.run.tools_profile);
     try std.testing.expectEqualStrings("http://127.0.0.1:9999/v1", run.run.endpoint);
     try std.testing.expectEqualStrings("qwen-fn", run.run.model);
-    try std.testing.expectEqualStrings("/tmp/a.wal", run.run.wal_path);
+    try std.testing.expect(run.run.no_save);
+    try std.testing.expectError(error.InvalidFlag, parseCliArgs(&.{ "zbit", "run", "--wal", "/tmp/a.wal" }));
+    try std.testing.expectError(error.InvalidFlag, parseCliArgs(&.{ "zbit", "run", "--blobs", "/tmp/blobs" }));
+    try std.testing.expectError(error.InvalidFlag, parseCliArgs(&.{ "zbit", "doctor", "--wal", "/tmp/a.wal" }));
 
     // Shorthand `zbit -p "hello"`
     const short_p = try parseCliArgs(&.{ "zbit", "-p", "hello" });
@@ -2158,12 +2195,13 @@ test "config policy lock (exit 77), auth trust/revoke persistence, and doctor re
     out_w.clearRetainingCapacity();
     try std.testing.expectEqual(
         serve_mod.ExitCode.ok,
-        try execDoctor(gpa, io, &env_map, "http://127.0.0.1:8083/v1", "", "/tmp/demo_repo", true, &out_w.writer),
+        try execDoctor(gpa, io, &env_map, "http://127.0.0.1:8083/v1", "/tmp/demo_repo", true, &out_w.writer),
     );
     try std.testing.expect(std.mem.indexOf(u8, out_w.written(), "\"inference_requests_sent\":0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out_w.written(), "\"wal_health\":\"none\"") != null);
     try std.testing.expectEqual(
         serve_mod.ExitCode.cli_error,
-        try execDoctor(gpa, io, &env_map, "ftp://invalid", "", "/tmp/demo_repo", true, &out_w.writer),
+        try execDoctor(gpa, io, &env_map, "ftp://invalid", "/tmp/demo_repo", true, &out_w.writer),
     );
 }
 

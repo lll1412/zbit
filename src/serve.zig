@@ -1059,6 +1059,20 @@ pub const RpcDispatcher = struct {
             return .{ .response_json = try formatRpcResult(l0, id, w.written()) };
         }
 
+        if (std.mem.eql(u8, method, "ext/reload")) {
+            if (!self.role.canMutate()) {
+                return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.policy_denied, "observer cannot reload extensions") };
+            }
+            const delta = try self.session.reloadSkills(l0);
+            defer l0.free(delta);
+            var w: std.Io.Writer.Allocating = .init(l0);
+            defer w.deinit();
+            try w.writer.print("{{\"ok\":true,\"changed\":{},\"delta\":", .{delta.len > 0});
+            try std.json.Stringify.encodeJsonString(delta, .{}, &w.writer);
+            try w.writer.writeByte('}');
+            return .{ .response_json = try formatRpcResult(l0, id, w.written()) };
+        }
+
         if (std.mem.eql(u8, method, "workspace/files")) {
             const query = getStringParam(params_obj, "query") orelse "";
             const limit_raw = getU64Param(params_obj, "limit") orelse agent.Session.workspace_scan_default_limit;
@@ -2210,6 +2224,10 @@ test "RPC provider/get, provider/set, models/refresh, models/list, model/select 
     defer gpa.free(sr_out.response_json);
     try std.testing.expect(std.mem.indexOf(u8, sr_out.response_json, "\"resumed\":true") != null);
     try std.testing.expect(std.mem.indexOf(u8, sr_out.response_json, "Past answer") != null);
+
+    const er_out = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"ext/reload\",\"params\":{}}");
+    defer gpa.free(er_out.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, er_out.response_json, "\"ok\":true") != null);
 
     try group.await(io);
 }

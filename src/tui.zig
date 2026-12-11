@@ -1406,13 +1406,9 @@ pub const SlashCommandId = enum {
     resume_cmd,
     fork,
     compact,
-    rename,
-    export_cmd,
     context,
-    diff,
     jobs,
     status,
-    trust,
     reload,
     copy,
     help,
@@ -1428,27 +1424,23 @@ pub const SlashCommandSpec = struct {
     summary: []const u8,
 };
 
-/// 20 个内置斜杠命令（严格对齐 § 3.12 四域结构，含 /compact [focus]）。
+/// 16 个已实现内置斜杠命令（严格对齐 § 3.12 四域结构，无空壳条目）。
 pub const BUILTIN_SLASH_COMMANDS = [_]SlashCommandSpec{
     // 模型与运行态 (5)
     .{ .id = .model, .name = "model", .args_hint = "<alias>", .domain = .model_runtime, .summary = "Switch active model profile" },
-    .{ .id = .thinking, .name = "thinking", .alias = "effort", .args_hint = "<low|medium|high|xhigh>", .domain = .model_runtime, .summary = "Set reasoning effort level" },
+    .{ .id = .thinking, .name = "thinking", .alias = "effort", .args_hint = "<off|low|medium|high|xhigh>", .domain = .model_runtime, .summary = "Set reasoning effort level" },
     .{ .id = .permissions, .name = "permissions", .args_hint = "<ask|auto|full-access>", .domain = .model_runtime, .summary = "Switch permission mode (ask/auto/full-access)" },
-    .{ .id = .config, .name = "config", .alias = "settings", .args_hint = "[set|explain]", .domain = .model_runtime, .summary = "Open 6-layer config & policy panel" },
+    .{ .id = .config, .name = "config", .alias = "settings", .args_hint = "[set|explain]", .domain = .model_runtime, .summary = "Open 5-tab config & policy panel" },
     .{ .id = .theme, .name = "theme", .args_hint = "[dark|light]", .domain = .model_runtime, .summary = "Switch TUI dark/light theme" },
-    // 会话生命周期 (6)
+    // 会话生命周期 (4)
     .{ .id = .new, .name = "new", .alias = "clear", .domain = .session_lifecycle, .summary = "Start a fresh session" },
-    .{ .id = .resume_cmd, .name = "resume", .args_hint = "[id]", .domain = .session_lifecycle, .summary = "Resume an existing WAL session" },
+    .{ .id = .resume_cmd, .name = "resume", .args_hint = "[title]", .domain = .session_lifecycle, .summary = "Resume an existing WAL session" },
     .{ .id = .fork, .name = "fork", .alias = "rewind", .args_hint = "[turn]", .domain = .session_lifecycle, .summary = "Fork/rewind branch_generation" },
     .{ .id = .compact, .name = "compact", .args_hint = "[focus]", .domain = .session_lifecycle, .summary = "Run 9-section iterative compaction" },
-    .{ .id = .rename, .name = "rename", .alias = "name", .args_hint = "<name>", .domain = .session_lifecycle, .summary = "Rename current session" },
-    .{ .id = .export_cmd, .name = "export", .args_hint = "[path]", .domain = .session_lifecycle, .summary = "Export session transcript" },
-    // 检查与安全 (5)
+    // 检查与状态 (3)
     .{ .id = .context, .name = "context", .domain = .inspect_security, .summary = "Inspect 256K window, cache% & L0-L4" },
-    .{ .id = .diff, .name = "diff", .domain = .inspect_security, .summary = "Open built-in unified diff viewer" },
     .{ .id = .jobs, .name = "jobs", .domain = .inspect_security, .summary = "Inspect/kill -pgid background jobs" },
     .{ .id = .status, .name = "status", .domain = .inspect_security, .summary = "Open read-only status panel" },
-    .{ .id = .trust, .name = "trust", .domain = .inspect_security, .summary = "Inspect or toggle workspace trust" },
     // 扩展与实用 (4)
     .{ .id = .reload, .name = "reload", .domain = .ext_utility, .summary = "Rescan skills and append <skills_delta>" },
     .{ .id = .copy, .name = "copy", .domain = .ext_utility, .summary = "Copy latest response via OSC 52" },
@@ -2204,6 +2196,11 @@ pub fn runWithPrompt(
             if (next_ev != .rpc_msg and next_ev != .shimmer_tick) state.immediate_render_needed = true;
             try dispatchAppEvent(l0, &vx, tty.writer(), client, &state, next_ev);
         }
+        if (state.mouse_enabled != state.applied_mouse_enabled) {
+            vx.setMouseMode(tty.writer(), state.mouse_enabled) catch {};
+            state.applied_mouse_enabled = state.mouse_enabled;
+            state.immediate_render_needed = true;
+        }
         if (state.needs_full_refresh) {
             vx.queueRefresh();
             state.needs_full_refresh = false;
@@ -2870,6 +2867,8 @@ const TuiAppState = struct {
     ctrl_c_armed: bool = false,
     should_quit: bool = false,
     needs_full_refresh: bool = false,
+    mouse_enabled: bool = true,
+    applied_mouse_enabled: bool = true,
     workspace_name_buf: [64]u8 = @splat(0),
     workspace_name_len: usize = 0,
     workspace_abs_buf: [std.fs.max_path_bytes]u8 = @splat(0),
@@ -2906,6 +2905,7 @@ const TuiAppState = struct {
     req_models_refresh: ?u64 = null,
     req_model_select: ?u64 = null,
     req_ext_list: ?u64 = null,
+    req_ext_reload: ?u64 = null,
     req_workspace_files: ?u64 = null,
     req_approval_resolve: ?u64 = null,
     req_question_respond: ?u64 = null,
@@ -4093,6 +4093,13 @@ fn applyConfigPayload(state: *TuiAppState, obj: std.json.ObjectMap) void {
         setFieldOptionByStr(state.panel.fieldPtr(.running_queue_mode), v.string);
         syncLocalStateFromPanelField(state, .running_queue_mode);
     };
+    if (obj.get("tui_mouse")) |v| {
+        if (v == .bool) {
+            state.mouse_enabled = v.bool;
+        } else if (v == .string) {
+            state.mouse_enabled = !(std.mem.eql(u8, v.string, "false") or std.mem.eql(u8, v.string, "off"));
+        }
+    }
     if (obj.get("trusted")) |v| if (v == .bool) {
         state.trusted = v.bool;
     };
@@ -4443,6 +4450,10 @@ fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve.Cli
                     } else if (state.req_ext_list != null and resp_id == state.req_ext_list.?) {
                         state.req_ext_list = null;
                         try applyExtListPayload(l0, state, robj);
+                    } else if (state.req_ext_reload != null and resp_id == state.req_ext_reload.?) {
+                        state.req_ext_reload = null;
+                        const changed = if (robj.get("changed")) |cv| if (cv == .bool) cv.bool else false else false;
+                        state.setNotice(if (changed) "skills reloaded" else "skills up to date");
                     } else if (state.req_workspace_files != null and resp_id == state.req_workspace_files.?) {
                         state.req_workspace_files = null;
                         try applyWorkspaceFilesPayload(l0, state, robj);
@@ -5704,7 +5715,11 @@ fn executeSlashCommand(
                 state.setNotice("copied");
             }
         },
-        else => state.setNotice(slash.spec.name),
+        .reload => {
+            state.req_ext_reload = client.request("ext/reload", "{}") catch null;
+            state.req_ext_list = client.request("ext/list", "{}") catch null;
+            state.setNotice("reloading skills");
+        },
     }
 }
 
@@ -8476,9 +8491,9 @@ test "ThemeTokens dark (#0F0F10), light (#FFFFFF), NO_COLOR, and thinking dim+it
     try std.testing.expect(vaxis.Color.eql(nc.link, .default));
 }
 
-test "20 built-in slash commands, /compact [focus], RunningQueue 3-state, and Command Data Panel" {
+test "16 built-in slash commands, /compact [focus], RunningQueue 3-state, and Command Data Panel" {
     const gpa = std.testing.allocator;
-    try std.testing.expectEqual(@as(usize, 20), BUILTIN_SLASH_COMMANDS.len);
+    try std.testing.expectEqual(@as(usize, 16), BUILTIN_SLASH_COMMANDS.len);
 
     const compact = resolveSlashCommand("/compact preserve exact file paths").?;
     try std.testing.expectEqual(SlashCommandId.compact, compact.spec.id);
@@ -10182,4 +10197,29 @@ test "attempt_discarded rolls back partial stream text cleanly and guardrail pan
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Loop / Limit Guardrail")) != null);
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Steer with instruction")) != null);
     h.state.pending_approval = null;
+}
+
+test "tui_mouse defaults to true, hydrates via applyConfigPayload, and removed slash stubs resolve null" {
+    const gpa = std.testing.allocator;
+    var state = TuiAppState.init(false);
+    defer state.deinit(gpa);
+
+    try std.testing.expect(state.mouse_enabled);
+    try std.testing.expect(state.applied_mouse_enabled);
+
+    const parsed_off = try std.json.parseFromSlice(std.json.Value, gpa, "{\"tui_mouse\":false}", .{});
+    defer parsed_off.deinit();
+    applyConfigPayload(&state, parsed_off.value.object);
+    try std.testing.expect(!state.mouse_enabled);
+
+    const parsed_on = try std.json.parseFromSlice(std.json.Value, gpa, "{\"tui_mouse\":true}", .{});
+    defer parsed_on.deinit();
+    applyConfigPayload(&state, parsed_on.value.object);
+    try std.testing.expect(state.mouse_enabled);
+
+    try std.testing.expectEqual(SlashCommandId.reload, resolveSlashCommand("/reload").?.spec.id);
+    try std.testing.expect(resolveSlashCommand("/diff") == null);
+    try std.testing.expect(resolveSlashCommand("/rename foo") == null);
+    try std.testing.expect(resolveSlashCommand("/export out.json") == null);
+    try std.testing.expect(resolveSlashCommand("/trust") == null);
 }

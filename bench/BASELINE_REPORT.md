@@ -1,5 +1,7 @@
 # zbit Performance Baseline Report (ReleaseFast)
 
+> Snapshot captured `2026-12-11 02:02 UTC` (prior to `ask_user_question`, `LoopGuard`, and unified `ZBIT_CONFIG_DIR` storage cleanup).
+
 - Binary size (`zbit`, ReleaseFast): `2,818,504` bytes (2.69 MiB)
 - Config isolation: temporary `HOME` / `ZBIT_CONFIG_DIR` (`/home/l/.config/zbit/config.json` untouched)
 

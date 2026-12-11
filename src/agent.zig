@@ -117,7 +117,7 @@ pub const Config = struct {
     wal_path: []const u8 = "",
     sessions_dir: []const u8 = "",
     auto_remove_empty_wal: bool = false,
-    blob_dir: []const u8 = ".zbit/blobs",
+    blob_dir: []const u8 = "",
     max_steps_per_turn: u32 = 200,
     max_budget_tokens: u64 = 0,
     max_tokens_output: u32 = 4096,
@@ -370,6 +370,7 @@ pub const Session = struct {
     wal_health: store.WalHealth = .healthy,
     active_wal_path: []u8 = &.{},
     sessions_dir_owned: []u8 = &.{},
+    blob_dir_owned: []u8 = &.{},
     auto_remove_empty_wal: bool = false,
     next_session_seq: u64 = 1,
     segments: mem_mod.SegmentStore,
@@ -497,6 +498,7 @@ pub const Session = struct {
         if (should_rm_empty) deleteWalAndLock(self.io, l0, self.active_wal_path);
         if (self.active_wal_path.len > 0) l0.free(self.active_wal_path);
         if (self.sessions_dir_owned.len > 0) l0.free(self.sessions_dir_owned);
+        if (self.blob_dir_owned.len > 0) l0.free(self.blob_dir_owned);
         self.segments.deinit(l0);
         self.jobs.deinit();
         deinitPoolRuntime(&self.pool_real);
@@ -530,7 +532,16 @@ pub const Session = struct {
         // V3-Model 5: 恢复会话强制以实时信任策略为准，已撤销信任绝不复活
         ext.trusted = live_auth.trusted;
 
-        const sess = try createInternal(allocs, io, .{ .wal_path = log_path }, ext, reg, flock, health);
+        const derived_blob_dir: []u8 = if (std.fs.path.dirname(log_path)) |dir|
+            try std.fs.path.join(l0, &.{ dir, "blobs" })
+        else
+            &.{};
+        defer if (derived_blob_dir.len > 0) l0.free(derived_blob_dir);
+
+        const sess = try createInternal(allocs, io, .{
+            .wal_path = log_path,
+            .blob_dir = derived_blob_dir,
+        }, ext, reg, flock, health);
         // createInternal 已接管 flock 所有权，后续失败需销毁 sess
         errdefer sess.deinit();
 
@@ -569,6 +580,7 @@ pub const Session = struct {
     }
 
     pub fn importAttachment(self: *Session, bytes: []const u8, mime: []const u8) !AttachmentId {
+        if (self.blobs.root_dir.len == 0) return error.BlobStoreDisabled;
         return self.blobs.writeAtomic(self.io, bytes, mime);
     }
 
@@ -797,6 +809,7 @@ pub const Session = struct {
         var saved_bytes: usize = 0;
 
         for (self.history.items[0..protect_start]) |*entry| {
+            if (self.blobs.root_dir.len == 0) continue;
             if (entry.kind != .tool_result or entry.pruned) continue;
             if (entry.content.len <= 256) continue;
 
@@ -1008,7 +1021,7 @@ pub const Session = struct {
 
         // 5. 严格持久化序：blob -> replace -> dir -> compaction_checkpoint WAL
         var blob_id_opt: ?u64 = null;
-        if (self.cfg.blob_dir.len > 0) {
+        if (self.blobs.root_dir.len > 0) {
             const bres = try self.blobs.writeAtomicWithSha256(self.io, handoff_content, "text/plain");
             blob_id_opt = bres.id;
         }
@@ -1461,6 +1474,16 @@ pub const Session = struct {
             if (std.mem.eql(u8, existing, name)) return;
         }
         try self.active_skills.append(self.allocs.l0, try self.allocs.l0.dupe(u8, name));
+    }
+
+    /// 重扫技能目录；若有增删则向 L1 尾部追加 `<skills_delta>`（严禁修改 L0 前缀），返回 owned_transfer 切片。
+    pub fn reloadSkills(self: *Session, alloc: std.mem.Allocator) ![]u8 {
+        const delta = try self.ext.reloadSkillsDelta(self.io, alloc);
+        errdefer alloc.free(delta);
+        if (delta.len > 0) {
+            try self.appendL1TailNote(delta);
+        }
+        return delta;
     }
 
     pub const workspace_scan_default_limit: usize = 128;
@@ -2185,6 +2208,8 @@ fn createInternal(
     errdefer if (owned_wal_path.len > 0) l0.free(owned_wal_path);
     const owned_sessions_dir: []u8 = if (cfg.sessions_dir.len > 0) try l0.dupe(u8, cfg.sessions_dir) else &.{};
     errdefer if (owned_sessions_dir.len > 0) l0.free(owned_sessions_dir);
+    const owned_blob_dir: []u8 = if (cfg.blob_dir.len > 0) try l0.dupe(u8, cfg.blob_dir) else &.{};
+    errdefer if (owned_blob_dir.len > 0) l0.free(owned_blob_dir);
 
     s.* = .{
         .allocs = allocs,
@@ -2194,12 +2219,13 @@ fn createInternal(
         .reg = reg,
         .pool_real = try initPoolRuntime(l0, io),
         .jobs = tools.JobManager.init(l0, io),
-        .blobs = store.BlobStore.init(cfg.blob_dir),
+        .blobs = store.BlobStore.init(owned_blob_dir),
         .flock = flock,
         .wal = wal,
         .wal_health = wal_health,
         .active_wal_path = owned_wal_path,
         .sessions_dir_owned = owned_sessions_dir,
+        .blob_dir_owned = owned_blob_dir,
         .auto_remove_empty_wal = cfg.auto_remove_empty_wal,
         .segments = mem_mod.SegmentStore.init(),
         .turn_arena = turn_arena,
@@ -2208,7 +2234,9 @@ fn createInternal(
         .l0_prefix_sha256 = built.breakdown.sha256,
         .l0_breakdown = built.breakdown,
     };
-    s.jobs.attachBlobStore(&s.blobs);
+    if (owned_blob_dir.len > 0) {
+        s.jobs.attachBlobStore(&s.blobs);
+    }
     if (s.cfg.reasoning_effort) |re_str| {
         if (std.mem.eql(u8, re_str, "off")) {
             s.active_effort = .off;

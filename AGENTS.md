@@ -16,7 +16,7 @@ Allowed internal imports (reverse imports and cycles are forbidden):
 - `agent.zig` -> `llm.zig`, `tools.zig`, `ext.zig`, `store.zig`, `mem.zig`
 - `serve.zig` -> `agent.zig`, `store.zig`, `net.zig`, `mem.zig`
 - `tui.zig` -> `serve.zig`, `mem.zig`, `vaxis` (**NEVER** `agent.zig`, `llm.zig`, `tools.zig`, `ext.zig`, `store.zig`, `net.zig`)
-- `main.zig` -> `tui.zig`, `serve.zig`, `agent.zig`, `ext.zig`, `tools.zig`, `store.zig`, `net.zig`, `mem.zig`, `vaxis`
+- `main.zig` -> `tui.zig`, `serve.zig`, `agent.zig`, `ext.zig`, `tools.zig`, `llm.zig`, `store.zig`, `net.zig`, `mem.zig`, `vaxis`
 
 ## 2. File Layout & `pub` Boundary
 
@@ -40,5 +40,9 @@ Run before concluding any milestone:
 ```bash
 /home/l/.local/bin/zig build check-arch
 /home/l/.local/bin/zig build test -Doptimize=Debug
+/home/l/.local/bin/zig build test-dst -Doptimize=Debug
+/home/l/.local/bin/zig build test-golden -Doptimize=Debug
 /home/l/.local/bin/zig build test-e2e -Doptimize=Debug
+/home/l/.local/bin/zig build test-pty
+/home/l/.local/bin/zig build test-all -Doptimize=Debug
 ```
