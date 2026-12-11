@@ -534,13 +534,15 @@ fn runExternalEditor(
     vx.enableDetectedFeatures(tty.writer()) catch {};
     vx.sgr = .legacy;
     vx.setMouseMode(tty.writer(), state.mouse_enabled) catch {};
-    tty.writer().writeAll("\x1b[1 q") catch {};
+    tty.writer().writeAll("\x1b[1 q\x1b[?1004h") catch {};
     tty.writer().flush() catch {};
+    state.chrome.focused = true;
     if (tty.getWinsize()) |ws| {
         vx.resize(l0, tty.writer(), ws) catch {};
     } else |_| {}
     vx.queueRefresh();
     loop.start() catch {};
+    vx.queryColor(tty.writer(), .bg) catch {};
     tty_suspended.store(false, .release);
     state.immediate_render_needed = true;
 
