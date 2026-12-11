@@ -24,6 +24,7 @@ Encapsulated `src/tui/*.zig` submodules (behind the `src/tui.zig` facade; extern
 - `tui/composer.zig` -> `theme.zig`
 - `tui/chrome_data.zig` -> `(std only)` (notify modes/escape bytes, focus, system-theme probe result, todo list, version)
 - `tui/chrome.zig` -> `vaxis`, `theme.zig`, `state.zig`, `chrome_data.zig` (welcome screen, todo/queue pill row, status-tab Plan section)
+- `tui/sidebar.zig` -> `vaxis`, `theme.zig`, `state.zig`, `chrome_data.zig` (collapsible wide-screen right sidebar, top session header)
 - `tui/state.zig` -> `theme.zig`, `markdown.zig`, `composer.zig`, `chrome_data.zig`, `vaxis`
 - `tui/rpc.zig` -> `../serve.zig`, `theme.zig`, `markdown.zig`, `composer.zig`, `state.zig`, `chrome_data.zig`
 - `tui/diff.zig` -> `vaxis`, `theme.zig`
@@ -31,13 +32,13 @@ Encapsulated `src/tui/*.zig` submodules (behind the `src/tui.zig` facade; extern
 - `tui/rpc.zig` -> `../serve.zig`, `theme.zig`, `markdown.zig`, `composer.zig`, `state.zig`, `chrome_data.zig`
 - `tui/layout.zig` -> `../mem.zig`, `theme.zig`, `markdown.zig`, `composer.zig`, `state.zig`, `diff.zig`
 - `tui/input.zig` -> `vaxis`, `../serve.zig`, `theme.zig`, `markdown.zig`, `composer.zig`, `state.zig`, `rpc.zig`, `layout.zig`
-- `tui/render.zig` -> `vaxis`, `theme.zig`, `markdown.zig`, `composer.zig`, `state.zig`, `layout.zig`, `diff.zig`, `chrome.zig`
-- `tui/chrome_tests.zig` -> `vaxis`, `../serve.zig`, `theme.zig`, `state.zig`, `rpc.zig`, `render.zig`, `chrome_data.zig`
+- `tui/render.zig` -> `vaxis`, `theme.zig`, `markdown.zig`, `composer.zig`, `state.zig`, `layout.zig`, `diff.zig`, `chrome.zig`, `sidebar.zig`
+- `tui/chrome_tests.zig` -> `vaxis`, `../serve.zig`, `theme.zig`, `state.zig`, `rpc.zig`, `input.zig`, `render.zig`, `chrome_data.zig`, `chrome.zig`, `sidebar.zig`
 - `tui/tests.zig` -> `vaxis`, `../mem.zig`, `../serve.zig`, and `tui/*` implementation submodules (no dependency on `../tui.zig`)
 
 ## 2. File Layout, AST Arch Gate & `pub` Boundary
 
-- `check_arch.zig` parses all `.zig` files recursively under `src/` with `std.zig.Ast` (`23` registered modules: 10 top-level + 13 `tui/*.zig`), failing on any unregistered `.zig` file, forbidden `@import`, top-level `pub` after `§ 2`, or banned API token sequences.
+- `check_arch.zig` parses all `.zig` files recursively under `src/` with `std.zig.Ast` (`24` registered modules: 10 top-level + 14 `tui/*.zig`), failing on any unregistered `.zig` file, forbidden `@import`, top-level `pub` after `§ 2`, or banned API token sequences.
 - Every top-level file in `src/` starts with a module boundary header and organizes sections with:
   `// ════════════════ § 1 公共 API ════════════════`
   `// ════════════════ § 2 ... ════════════════`

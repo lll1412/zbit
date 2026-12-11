@@ -628,11 +628,11 @@ def main() -> int:
             for _ in range(5):
                 pty_sess.write(b"\x1b[<64;20;10M")
             pty_sess.wait_for(
-                lambda s: "↑ scrolled" in s.row_text(23) and "Turn #1" in s.row_text(0),
+                lambda s: "↑ scrolled" in s.row_text(23) and "◈ zbit" in s.row_text(0) and "Turn #1" in s.row_text(1),
                 timeout=5.0,
                 desc="sticky scrolled Turn #1 header and scroll indicator",
             )
-            assert "▎ ▸ check" in pty_sess.screen.row_text(0), f"Sticky row 0 missing prompt: {pty_sess.screen.row_text(0)}"
+            assert "▎ ▸ check" in pty_sess.screen.row_text(1), f"Sticky row 1 missing prompt: {pty_sess.screen.row_text(1)}"
 
             # Scroll slightly more up to see top of Turn 1 reply (Markdown + folded thinking & tool)
             for _ in range(7):

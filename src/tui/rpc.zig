@@ -786,6 +786,8 @@ pub fn hydrateTranscriptMessages(l0: std.mem.Allocator, state: *TuiAppState, obj
     state.pacer.clearRetainingCapacity();
     state.ticker_active.store(false, .release);
     state.md.reset(l0);
+    state.chrome.clearTodos(l0);
+    state.chrome.clearModifiedFiles(l0);
     state.clearFoldOverrides();
     state.pending_approval = null;
     if (state.pending_question) |*pq| {
@@ -1323,6 +1325,26 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                 const display_json: ?[]u8 = if (p.get("display")) |dv| (if (dv == .object) std.json.Stringify.valueAlloc(l0, dv, .{}) catch null else null) else null;
                 defer if (display_json) |dj| l0.free(dj);
                 if (display_json) |dj| end_info.display_json = dj;
+                if (!is_err) {
+                    if (p.get("display")) |dv| if (dv == .object) {
+                        if (dv.object.get("kind")) |kv| if (kv == .string and std.mem.eql(u8, kv.string, "diff")) {
+                            const path_raw: []const u8 = if (dv.object.get("path")) |pv|
+                                (if (pv == .string and pv.string.len > 0) pv.string else args_sum)
+                            else
+                                args_sum;
+                            if (path_raw.len > 0) {
+                                const clean_path = try theme.sanitizeTerminalText(l0, path_raw);
+                                defer l0.free(clean_path);
+                                try state.chrome.recordModifiedFile(
+                                    l0,
+                                    clean_path,
+                                    end_info.diff_added orelse 0,
+                                    end_info.diff_removed orelse 0,
+                                );
+                            }
+                        };
+                    };
+                }
                 try state.md.appendToolEndInfo(l0, call_id, name, args_sum, is_err, content, end_info);
             } else if (std.mem.eql(u8, ev_type, "turn_stats")) {
                 try flushStreamPacer(l0, state);

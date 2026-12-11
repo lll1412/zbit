@@ -1064,36 +1064,39 @@ test "renderFrame: sticky scrolled user prompt header and unclipped bottom" {
     }
     try h.state.md.feedText(gpa, "FINAL_LINE_END\n");
 
-    // 1. scroll_offset == 0: original user_message at body row 0 (screen row 0, no top bar), no sticky duplicate
+    // 1. scroll_offset == 0: row 0 = Top Session Header Bar, row 1 = user_message, no sticky duplicate
     h.state.auto_scroll = false;
     h.state.timeline_vp.scroll_offset = 0;
     try h.render();
-    const top_row_zero = try extractRowText(gpa, &h.vx.screen, 0);
-    defer gpa.free(top_row_zero);
-    try std.testing.expect(std.mem.indexOf(u8, top_row_zero, "▎> First prompt alpha") != null or std.mem.indexOf(u8, top_row_zero, "▎ > First prompt alpha") != null);
+    const sess_hdr = try extractRowText(gpa, &h.vx.screen, 0);
+    defer gpa.free(sess_hdr);
+    try std.testing.expect(std.mem.indexOf(u8, sess_hdr, "◈ zbit") != null);
+    const top_row_one = try extractRowText(gpa, &h.vx.screen, 1);
+    defer gpa.free(top_row_one);
+    try std.testing.expect(std.mem.indexOf(u8, top_row_one, "▎> First prompt alpha") != null or std.mem.indexOf(u8, top_row_one, "▎ > First prompt alpha") != null);
     try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "Turn #1"));
 
-    // 2. Scrolled into Turn 1 -> sticky Turn #1 header pinned at body row 0 (screen row 0)
+    // 2. Scrolled into Turn 1 -> sticky Turn #1 header docks at row 1 (below Top Session Header Bar)
     h.state.timeline_vp.scroll_offset = 6;
     try h.render();
-    const sticky1 = try extractRowText(gpa, &h.vx.screen, 0);
+    const sticky1 = try extractRowText(gpa, &h.vx.screen, 1);
     defer gpa.free(sticky1);
     try std.testing.expect(std.mem.indexOf(u8, sticky1, "▎ ▸ First prompt alpha") != null);
     try std.testing.expect(std.mem.indexOf(u8, sticky1, "Turn #1") != null);
 
-    // 3. Scrolled into Turn 2 -> sticky switches to Turn #2
+    // 3. Scrolled into Turn 2 -> sticky switches to Turn #2 at row 1
     h.state.timeline_vp.scroll_offset = 30;
     try h.render();
-    const sticky2 = try extractRowText(gpa, &h.vx.screen, 0);
+    const sticky2 = try extractRowText(gpa, &h.vx.screen, 1);
     defer gpa.free(sticky2);
     try std.testing.expect(std.mem.indexOf(u8, sticky2, "▎ ▸ Second prompt beta") != null);
     try std.testing.expect(std.mem.indexOf(u8, sticky2, "Turn #2") != null);
 
-    // 4. Auto-scroll to bottom: sticky Turn #2 shown AND FINAL_LINE_END is unclipped
+    // 4. Auto-scroll to bottom: sticky Turn #2 shown at row 1 AND FINAL_LINE_END is unclipped
     h.state.auto_scroll = true;
     try h.render();
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "FINAL_LINE_END")) != null);
-    const sticky_bot = try extractRowText(gpa, &h.vx.screen, 0);
+    const sticky_bot = try extractRowText(gpa, &h.vx.screen, 1);
     defer gpa.free(sticky_bot);
     try std.testing.expect(std.mem.indexOf(u8, sticky_bot, "Turn #2") != null);
 }
@@ -1353,6 +1356,7 @@ test "tui.view presets collapse semantic categories, separate, and expand cleanl
     const io = std.testing.io;
     var h = try TestRenderHarness.init(gpa, io, 120, 28);
     defer h.deinit();
+    h.state.chrome.sidebar_hidden = true;
     h.state.md.clock_override_ms = 100;
 
     try h.state.md.appendUserMessage(gpa, "multi-tool activity");
@@ -3270,7 +3274,8 @@ test "prose wraps at 110 columns on wide terminals while tool/thinking headers s
         defer gpa.free(txt);
         if (std.mem.indexOf(u8, txt, "wordy") == null or std.mem.indexOf(u8, txt, "> wide") != null) continue;
         rows_with_prose += 1;
-        const trimmed = std.mem.trim(u8, txt, " ");
+        const main_slice = if (std.mem.indexOf(u8, txt, "│")) |bar_idx| txt[0..bar_idx] else txt;
+        const trimmed = std.mem.trim(u8, main_slice, " ");
         try std.testing.expect(trimmed.len <= 110);
     }
     try std.testing.expect(rows_with_prose >= 3);
@@ -3440,4 +3445,38 @@ test "renderComposerCard preserves exact hardware cursor col across scrolled inl
     const tail_col: u16 = @intCast(utf8DisplayWidth(comp_txt[0..tail_byte_idx]) + 4);
     try std.testing.expectEqual(tail_col, h.vx.screen.cursor.col);
     try std.testing.expectEqual(@as(u16, 20), h.vx.screen.cursor.row);
+}
+
+test "renderComposerCard respects sidebar main_w split and toggles model name in metadata bar" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var h = try TestRenderHarness.init(gpa, io, 140, 40);
+    defer h.deinit();
+
+    const tokens = themeTokens(.dark);
+    try h.render();
+
+    // Sidebar is open at 140x40 (width 30 -> main_w = 110).
+    // Row 37 = composer metadata bar: ends before sidebar divider at col 110, omits short model name.
+    const side_div = h.vx.screen.readCell(110, 37).?;
+    try std.testing.expectEqualStrings("│", side_div.char.grapheme);
+    try std.testing.expectEqual(tokens.bg_surface, side_div.style.bg);
+
+    const comp_end_cell = h.vx.screen.readCell(108, 37).?;
+    try std.testing.expectEqual(tokens.bg_canvas, comp_end_cell.style.bg);
+    const comp_inner_cell = h.vx.screen.readCell(107, 37).?;
+    try std.testing.expectEqual(tokens.bg_card_header, comp_inner_cell.style.bg);
+
+    const meta_open = try extractRowText(gpa, &h.vx.screen, 37);
+    defer gpa.free(meta_open);
+    try std.testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, meta_open[0..110], DefaultStrings.model));
+
+    // Toggle sidebar hidden -> composer expands across full 140 cols and shows short model name.
+    h.state.chrome.sidebar_hidden = true;
+    try h.render();
+    const expanded_cell = h.vx.screen.readCell(137, 37).?;
+    try std.testing.expectEqual(tokens.bg_card_header, expanded_cell.style.bg);
+    const meta_closed = try extractRowText(gpa, &h.vx.screen, 37);
+    defer gpa.free(meta_closed);
+    try std.testing.expect(std.mem.indexOf(u8, meta_closed, DefaultStrings.model) != null);
 }
