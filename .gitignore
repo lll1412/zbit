@@ -2,6 +2,7 @@
 zig-out/
 zig-pkg/
 .zbit/
+.openidea/
 !test/fixtures/ext/.zbit/
 !test/fixtures/ext/.zbit/**
 *.wal

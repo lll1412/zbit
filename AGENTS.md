@@ -50,11 +50,11 @@ Encapsulated `src/tui/*.zig` submodules (behind the `src/tui.zig` facade; extern
 
 Run before concluding any milestone:
 ```bash
-/home/l/.local/bin/zig build check-arch
-/home/l/.local/bin/zig build test -Doptimize=Debug
-/home/l/.local/bin/zig build test-dst -Doptimize=Debug
-/home/l/.local/bin/zig build test-golden -Doptimize=Debug
-/home/l/.local/bin/zig build test-e2e -Doptimize=Debug
-/home/l/.local/bin/zig build test-pty
-/home/l/.local/bin/zig build test-all -Doptimize=Debug
+zig build check-arch
+zig build test -Doptimize=Debug
+zig build test-dst -Doptimize=Debug
+zig build test-golden -Doptimize=Debug
+zig build test-e2e -Doptimize=Debug
+zig build test-pty
+zig build test-all -Doptimize=Debug
 ```

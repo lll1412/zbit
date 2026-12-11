@@ -3,6 +3,7 @@
 //! 内存：使用 init.gpa 与 init.arena 分层运行。
 
 const std = @import("std");
+const builtin = @import("builtin");
 const vaxis = @import("vaxis");
 const mem_mod = @import("mem.zig");
 const store_mod = @import("store.zig");
@@ -17,6 +18,9 @@ const tui_mod = @import("tui.zig");
 // ════════════════ § 1 公共 API ════════════════
 
 pub const panic = vaxis.Panic;
+
+pub const ZBIT_VERSION: []const u8 = "0.1.0";
+pub const DEFAULT_UPDATE_REPO: []const u8 = "lll1412/zbit";
 
 /// 统一模块命名空间导出（供 test-dst / test-golden / bench 通过单一 zbit 模块引用，避免 Zig 0.17 多模块重复归属冲突）。
 pub const modules = struct {
@@ -163,6 +167,13 @@ pub const ParsedCommand = union(enum) {
         json_mode: bool = false,
         cwd: []const u8 = ".",
     },
+    update: struct {
+        check_only: bool = false,
+        force: bool = false,
+        target_version: []const u8 = "",
+        repo: []const u8 = "",
+        json_mode: bool = false,
+    },
 };
 
 pub const CliParseError = error{
@@ -255,6 +266,9 @@ pub fn parseCliArgs(args: []const []const u8) CliParseError!ParsedCommand {
     }
     if (std.mem.eql(u8, first, "use")) {
         return parseUseArgs(args[2..]);
+    }
+    if (std.mem.eql(u8, first, "update") or std.mem.eql(u8, first, "self-update")) {
+        return parseUpdateArgs(args[2..]);
     }
 
     // Top-level shorthand `zbit -p "..."` -> headless run; otherwise Tier 0 interactive `zbit [PROMPT]`
@@ -753,9 +767,9 @@ fn dispatchCommand(
             var buf: [256]u8 = undefined;
             var stdout = std.Io.File.stdout().writer(io, &buf);
             if (v.verbose) {
-                try stdout.interface.writeAll("zbit 0.1.0 (zig 0.17.1, libvaxis 0.6.0, schema_ver 1)\n");
+                try stdout.interface.print("zbit {s} (zig 0.17.1, libvaxis 0.6.0, schema_ver 1)\n", .{ZBIT_VERSION});
             } else {
-                try stdout.interface.writeAll("zbit 0.1.0 (zig 0.17.1)\n");
+                try stdout.interface.print("zbit {s} (zig 0.17.1)\n", .{ZBIT_VERSION});
             }
             try stdout.interface.flush();
             return serve_mod.ExitCode.ok;
@@ -763,8 +777,8 @@ fn dispatchCommand(
         .help => {
             var buf: [2048]u8 = undefined;
             var stdout = std.Io.File.stdout().writer(io, &buf);
-            try stdout.interface.writeAll(
-                \\zbit 0.1.0 — Zig 0.17.1 Coding Agent Harness
+            try stdout.interface.print(
+                \\zbit {s} — Zig 0.17.1 Coding Agent Harness
                 \\
                 \\Everyday Commands:
                 \\  zbit [PROMPT]                          Start interactive TUI session
@@ -774,6 +788,8 @@ fn dispatchCommand(
                 \\  zbit models [list|refresh] [--json]    Discover /v1/models & capabilities
                 \\  zbit config [show|get|set|unset|list|explain|path]
                 \\                                         Show grouped settings or edit config keys
+                \\  zbit update [--check] [--force] [--version TAG] [--json]
+                \\                                         Check and install the latest GitHub Release
                 \\
                 \\Automation & Advanced Domains:
                 \\  zbit run [PROMPT|-] [-p] [--json]      Headless automation (stdout JSONL / exit 77 on ask)
@@ -790,6 +806,8 @@ fn dispatchCommand(
                 \\  --sandbox <read-only|workspace-write|full>  --tools <full|minimal>
                 \\  --no-save  --trust  --json  --no-color  -V, --version
                 \\
+            ,
+                .{ZBIT_VERSION},
             );
             try stdout.interface.flush();
             return serve_mod.ExitCode.ok;
@@ -805,7 +823,7 @@ fn dispatchCommand(
             try execDaemonRpc(gpa, io, env_map, d.cwd);
             return serve_mod.ExitCode.ok;
         },
-        .config, .auth, .doctor, .models, .setup, .use => {
+        .config, .auth, .doctor, .models, .setup, .use, .update => {
             var out_buf: [4096]u8 = undefined;
             var stdout = std.Io.File.stdout().writer(io, &out_buf);
             var err_buf: [512]u8 = undefined;
@@ -817,6 +835,7 @@ fn dispatchCommand(
                 .models => |m| try execModelsCmd(gpa, io, env_map, m.action, m.base_url, m.api_key, m.cwd, m.json_mode, &stdout.interface, &stderr.interface),
                 .setup => |s| try execSetupCmd(gpa, io, env_map, s.base_url, s.api_key, s.model, s.effort, s.cwd, s.json_mode, &stdout.interface, &stderr.interface),
                 .use => |u| try execUseCmd(gpa, io, env_map, u.model, u.effort, u.cwd, u.json_mode, &stdout.interface, &stderr.interface),
+                .update => |up| try execUpdateCmd(gpa, io, env_map, up.check_only, up.force, up.target_version, up.repo, up.json_mode, &stdout.interface, &stderr.interface),
                 else => unreachable,
             };
             try stdout.interface.flush();
@@ -854,6 +873,10 @@ fn loadRuntimeExt(
         "ZBIT_ENDPOINT",
         "ZBIT_MODEL",
         "ZBIT_EFFORT",
+        "ZBIT_PROXY",
+        "ZBIT_PERMISSION_MODE",
+        "ZBIT_SANDBOX",
+        "ZBIT_THEME",
     };
     var env_buf: [env_keys.len]ext_mod.EnvPair = undefined;
     var env_n: usize = 0;
@@ -969,6 +992,9 @@ fn execHeadlessRun(
         .max_steps_per_turn = opts.max_turns,
         .max_budget_tokens = opts.max_budget_tokens,
         .max_tokens_output = max_out,
+        .compaction_enabled = ext.config.compaction_enabled,
+        .reserve_tokens = ext.config.compaction_reserve_tokens,
+        .keep_recent_tokens = ext.config.compaction_keep_recent_tokens,
     }, &ext, &reg);
     defer session.deinit();
 
@@ -1142,69 +1168,6 @@ fn execSessionCmd(
 fn isPolicyLockedConfigKey(key: []const u8) bool {
     return std.mem.eql(u8, key, "wal.fsync_mode") or
         std.mem.eql(u8, key, "policy.deny");
-}
-
-fn loadSimpleKvJson(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !std.StringHashMapUnmanaged([]u8) {
-    var map: std.StringHashMapUnmanaged([]u8) = .empty;
-    errdefer {
-        var it = map.iterator();
-        while (it.next()) |e| {
-            gpa.free(e.key_ptr.*);
-            gpa.free(e.value_ptr.*);
-        }
-        map.deinit(gpa);
-    }
-
-    const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(256 * 1024)) catch return map;
-    defer gpa.free(bytes);
-
-    const parsed = std.json.parseFromSlice(std.json.Value, gpa, bytes, .{ .ignore_unknown_fields = true }) catch return map;
-    defer parsed.deinit();
-    if (parsed.value != .object) return map;
-
-    var it = parsed.value.object.iterator();
-    while (it.next()) |e| {
-        if (e.value_ptr.* == .string) {
-            const k = try gpa.dupe(u8, e.key_ptr.*);
-            errdefer gpa.free(k);
-            const v = try gpa.dupe(u8, e.value_ptr.string);
-            try map.put(gpa, k, v);
-        }
-    }
-    return map;
-}
-
-fn saveSimpleKvJson(gpa: std.mem.Allocator, io: std.Io, path: []const u8, map: *const std.StringHashMapUnmanaged([]u8)) !void {
-    if (std.fs.path.dirname(path)) |parent| {
-        try std.Io.Dir.cwd().createDirPath(io, parent);
-    }
-    var w: std.Io.Writer.Allocating = .init(gpa);
-    defer w.deinit();
-    try w.writer.writeByte('{');
-    var first = true;
-    var it = map.iterator();
-    while (it.next()) |e| {
-        if (!first) try w.writer.writeByte(',');
-        first = false;
-        try std.json.Stringify.encodeJsonString(e.key_ptr.*, .{}, &w.writer);
-        try w.writer.writeByte(':');
-        try std.json.Stringify.encodeJsonString(e.value_ptr.*, .{}, &w.writer);
-    }
-    try w.writer.writeAll("}\n");
-
-    const file = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true });
-    defer file.close(io);
-    try file.writeStreamingAll(io, w.written());
-    try file.sync(io);
-}
-
-fn freeKvMap(gpa: std.mem.Allocator, map: *std.StringHashMapUnmanaged([]u8)) void {
-    var it = map.iterator();
-    while (it.next()) |e| {
-        gpa.free(e.key_ptr.*);
-        gpa.free(e.value_ptr.*);
-    }
-    map.deinit(gpa);
 }
 
 fn isApiKeyConfigKey(key: []const u8) bool {
@@ -1781,17 +1744,13 @@ fn lookupPersistedTrust(
     const trust_path = try std.fs.path.join(gpa, &.{ cfg_dir, "trust.json" });
     defer gpa.free(trust_path);
 
-    var map = try loadSimpleKvJson(gpa, io, trust_path);
-    defer freeKvMap(gpa, &map);
+    var ts = ext_mod.TrustStore.load(gpa, io, trust_path) catch return false;
+    defer ts.deinit();
+
     const canon = try resolveCanonicalDirAlloc(gpa, io, dir_path);
     defer gpa.free(canon);
-    if (map.get(canon)) |state| {
-        return std.mem.eql(u8, state, "trusted");
-    }
-    if (map.get(dir_path)) |state| {
-        return std.mem.eql(u8, state, "trusted");
-    }
-    return false;
+    const dir_hash = try ext_mod.TrustStore.computeDirHash(io, gpa, canon);
+    return ts.isTrusted(canon, &dir_hash);
 }
 
 fn execAuthCmd(
@@ -1809,8 +1768,14 @@ fn execAuthCmd(
     const trust_path = try std.fs.path.join(gpa, &.{ cfg_dir, "trust.json" });
     defer gpa.free(trust_path);
 
-    var map = try loadSimpleKvJson(gpa, io, trust_path);
-    defer freeKvMap(gpa, &map);
+    var ts = ext_mod.TrustStore.load(gpa, io, trust_path) catch |err| switch (err) {
+        error.InvalidTrustStore => ext_mod.TrustStore{
+            .l0 = gpa,
+            .path = try gpa.dupe(u8, trust_path),
+        },
+        else => return err,
+    };
+    defer ts.deinit();
 
     const canon_target = try resolveCanonicalDirAlloc(gpa, io, target_path);
     defer gpa.free(canon_target);
@@ -1818,34 +1783,43 @@ fn execAuthCmd(
     switch (action) {
         .trust => {
             if (std.mem.eql(u8, sub_op, "list")) {
-                var it = map.iterator();
-                while (it.next()) |e| {
-                    try out.print("{s}: {s}\n", .{ e.key_ptr.*, e.value_ptr.* });
+                for (ts.records.items) |rec| {
+                    const st = if (rec.revoked or !rec.trusted) "revoked" else "trusted";
+                    try out.print("{s}: {s}\n", .{ rec.canonical_path, st });
                 }
                 return serve_mod.ExitCode.ok;
             }
-            const new_state: []const u8 = if (std.mem.eql(u8, sub_op, "rm")) "revoked" else "trusted";
-            if (map.fetchRemove(canon_target)) |old| {
-                gpa.free(old.key);
-                gpa.free(old.value);
+            if (std.mem.eql(u8, sub_op, "rm")) {
+                try ts.revoke(io, canon_target);
+                try out.print("auth trust {s}: revoked\n", .{canon_target});
+                return serve_mod.ExitCode.ok;
             }
-            try map.put(gpa, try gpa.dupe(u8, canon_target), try gpa.dupe(u8, new_state));
-            try saveSimpleKvJson(gpa, io, trust_path, &map);
-            try out.print("auth trust {s}: {s}\n", .{ canon_target, new_state });
+            const dir_hash = try ext_mod.TrustStore.computeDirHash(io, gpa, canon_target);
+            try ts.trust(io, canon_target, &dir_hash);
+            try out.print("auth trust {s}: trusted\n", .{canon_target});
             return serve_mod.ExitCode.ok;
         },
         .revoke => {
-            if (map.fetchRemove(canon_target)) |old| {
-                gpa.free(old.key);
-                gpa.free(old.value);
-            }
-            try map.put(gpa, try gpa.dupe(u8, canon_target), try gpa.dupe(u8, "revoked"));
-            try saveSimpleKvJson(gpa, io, trust_path, &map);
+            try ts.revoke(io, canon_target);
             try out.print("auth revoked: {s}\n", .{canon_target});
             return serve_mod.ExitCode.ok;
         },
         .status => {
-            const st = map.get(canon_target) orelse map.get(target_path) orelse "untrusted";
+            const dir_hash = try ext_mod.TrustStore.computeDirHash(io, gpa, canon_target);
+            const st: []const u8 = if (ts.isTrusted(canon_target, &dir_hash))
+                "trusted"
+            else blk: {
+                var found_revoked = false;
+                var found_trusted = false;
+                for (ts.records.items) |rec| {
+                    if (std.mem.eql(u8, rec.canonical_path, canon_target)) {
+                        found_revoked = rec.revoked;
+                        found_trusted = rec.trusted;
+                        break;
+                    }
+                }
+                break :blk if (found_revoked) "revoked" else if (found_trusted) "untrusted (tampered)" else "untrusted";
+            };
             if (json_mode) {
                 try out.writeAll("{\"path\":");
                 try std.json.Stringify.encodeJsonString(canon_target, .{}, out);
@@ -1987,6 +1961,9 @@ fn execDaemonRpc(gpa: std.mem.Allocator, io: std.Io, env_map: *std.process.Envir
         .blob_dir = blob_dir,
         .interactive_mode = true,
         .max_tokens_output = max_out,
+        .compaction_enabled = ext.config.compaction_enabled,
+        .reserve_tokens = ext.config.compaction_reserve_tokens,
+        .keep_recent_tokens = ext.config.compaction_keep_recent_tokens,
     }, &ext, &reg);
     defer session.deinit();
 
@@ -2044,6 +2021,9 @@ fn execInteractiveTui(
         .max_steps_per_turn = opts.max_turns,
         .max_budget_tokens = opts.max_budget_tokens,
         .max_tokens_output = max_out,
+        .compaction_enabled = ext.config.compaction_enabled,
+        .reserve_tokens = ext.config.compaction_reserve_tokens,
+        .keep_recent_tokens = ext.config.compaction_keep_recent_tokens,
     }, &ext, &reg);
     defer session.deinit();
 
@@ -2194,6 +2174,27 @@ test "config policy lock (exit 77), auth trust/revoke persistence, and doctor re
         serve_mod.ExitCode.cli_error,
         try execDoctor(gpa, io, &env_map, "ftp://invalid", "/tmp/demo_repo", true, &out_w.writer),
     );
+
+    // Tamper detection: auth trust binds .zbit/hooks.json SHA-256; modifying hooks.json invalidates trust
+    const repo_dir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "tamper_repo" });
+    defer gpa.free(repo_dir);
+    try tmp.dir.createDirPath(io, "tamper_repo/.zbit");
+    try tmp.dir.writeFile(io, .{ .sub_path = "tamper_repo/.zbit/hooks.json", .data = "{\"hooks\":[]}\n" });
+
+    try std.testing.expectEqual(
+        serve_mod.ExitCode.ok,
+        try execAuthCmd(gpa, io, &env_map, .trust, "add", repo_dir, false, &out_w.writer),
+    );
+    try std.testing.expect(try lookupPersistedTrust(gpa, io, &env_map, repo_dir));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "tamper_repo/.zbit/hooks.json", .data = "{\"hooks\":[{\"event\":\"pre_tool\",\"action\":\"allow\"}]}\n" });
+    try std.testing.expect(!(try lookupPersistedTrust(gpa, io, &env_map, repo_dir)));
+    out_w.clearRetainingCapacity();
+    try std.testing.expectEqual(
+        serve_mod.ExitCode.ok,
+        try execAuthCmd(gpa, io, &env_map, .status, "", repo_dir, true, &out_w.writer),
+    );
+    try std.testing.expect(std.mem.indexOf(u8, out_w.written(), "tampered") != null);
 }
 
 test "main references all 10 architecture modules cleanly via modules namespace" {
@@ -2439,4 +2440,635 @@ test "zbit config default show, zbit use, and zbit setup flags" {
     try std.testing.expectError(error.InvalidEnumValue, parseCliArgs(&.{ "zbit", "--permission-mode", "accept_edits" }));
     try std.testing.expectError(error.InvalidEnumValue, parseCliArgs(&.{ "zbit", "--permission-mode", "plan" }));
     try std.testing.expectError(error.InvalidEnumValue, parseCliArgs(&.{ "zbit", "--permission-mode", "full" }));
+}
+
+fn parseUpdateArgs(sub_args: []const []const u8) CliParseError!ParsedCommand {
+    var check_only = false;
+    var force = false;
+    var target_version: []const u8 = "";
+    var repo: []const u8 = "";
+    var json_mode = false;
+    var i: usize = 0;
+    while (i < sub_args.len) : (i += 1) {
+        const a = sub_args[i];
+        if (std.mem.eql(u8, a, "--check")) {
+            check_only = true;
+        } else if (std.mem.eql(u8, a, "--force")) {
+            force = true;
+        } else if (std.mem.eql(u8, a, "--json")) {
+            json_mode = true;
+        } else if (std.mem.eql(u8, a, "--version") or std.mem.eql(u8, a, "-v")) {
+            if (i + 1 >= sub_args.len) return error.MissingValue;
+            i += 1;
+            target_version = sub_args[i];
+        } else if (std.mem.eql(u8, a, "--repo")) {
+            if (i + 1 >= sub_args.len) return error.MissingValue;
+            i += 1;
+            repo = sub_args[i];
+        } else {
+            return error.InvalidFlag;
+        }
+    }
+    return .{ .update = .{
+        .check_only = check_only,
+        .force = force,
+        .target_version = target_version,
+        .repo = repo,
+        .json_mode = json_mode,
+    } };
+}
+
+const SemVer = struct {
+    major: u64 = 0,
+    minor: u64 = 0,
+    patch: u64 = 0,
+    has_prerelease: bool = false,
+};
+
+fn parseSemver(raw: []const u8) ?SemVer {
+    var s = std.mem.trim(u8, raw, " \t\r\n");
+    if (s.len > 0 and (s[0] == 'v' or s[0] == 'V')) s = s[1..];
+    if (s.len == 0) return null;
+
+    var has_pre = false;
+    if (std.mem.indexOfScalar(u8, s, '+')) |plus_idx| {
+        s = s[0..plus_idx];
+    }
+    if (std.mem.indexOfScalar(u8, s, '-')) |dash_idx| {
+        has_pre = true;
+        s = s[0..dash_idx];
+    }
+
+    var it = std.mem.splitScalar(u8, s, '.');
+    const p0 = it.next() orelse return null;
+    if (p0.len == 0) return null;
+    const major = std.fmt.parseInt(u64, p0, 10) catch return null;
+    const minor = if (it.next()) |p1| (std.fmt.parseInt(u64, p1, 10) catch return null) else 0;
+    const patch = if (it.next()) |p2| (std.fmt.parseInt(u64, p2, 10) catch return null) else 0;
+    return .{
+        .major = major,
+        .minor = minor,
+        .patch = patch,
+        .has_prerelease = has_pre,
+    };
+}
+
+fn compareSemver(a_raw: []const u8, b_raw: []const u8) std.math.Order {
+    const a = parseSemver(a_raw) orelse return .lt;
+    const b = parseSemver(b_raw) orelse return .gt;
+    if (a.major != b.major) return std.math.order(a.major, b.major);
+    if (a.minor != b.minor) return std.math.order(a.minor, b.minor);
+    if (a.patch != b.patch) return std.math.order(a.patch, b.patch);
+    if (a.has_prerelease == b.has_prerelease) return .eq;
+    return if (a.has_prerelease) .lt else .gt;
+}
+
+fn hostReleaseTriple() ?[]const u8 {
+    return switch (builtin.os.tag) {
+        .linux => switch (builtin.cpu.arch) {
+            .x86_64 => "linux-x86_64",
+            .aarch64 => "linux-aarch64",
+            else => null,
+        },
+        .macos => switch (builtin.cpu.arch) {
+            .aarch64 => "macos-aarch64",
+            .x86_64 => "macos-x86_64",
+            else => null,
+        },
+        else => null,
+    };
+}
+
+const ReleaseInfo = struct {
+    tag_name: []u8,
+    asset_api_url: ?[]u8 = null,
+    asset_browser_url: ?[]u8 = null,
+    checksums_api_url: ?[]u8 = null,
+    checksums_browser_url: ?[]u8 = null,
+
+    fn deinit(self: *ReleaseInfo, gpa: std.mem.Allocator) void {
+        gpa.free(self.tag_name);
+        if (self.asset_api_url) |s| gpa.free(s);
+        if (self.asset_browser_url) |s| gpa.free(s);
+        if (self.checksums_api_url) |s| gpa.free(s);
+        if (self.checksums_browser_url) |s| gpa.free(s);
+    }
+};
+
+fn parseReleaseMetadataJson(gpa: std.mem.Allocator, raw_json: []const u8, expected_asset_name: []const u8) !ReleaseInfo {
+    const parsed = try std.json.parseFromSlice(std.json.Value, gpa, raw_json, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidReleaseMetadata;
+
+    const root = parsed.value.object;
+    const tag_val = root.get("tag_name") orelse return error.MissingTagName;
+    if (tag_val != .string or tag_val.string.len == 0) return error.MissingTagName;
+
+    var info: ReleaseInfo = .{
+        .tag_name = try gpa.dupe(u8, tag_val.string),
+    };
+    errdefer info.deinit(gpa);
+
+    if (root.get("assets")) |av| if (av == .array) {
+        for (av.array.items) |item| {
+            if (item != .object) continue;
+            const obj = item.object;
+            const name_v = obj.get("name") orelse continue;
+            if (name_v != .string) continue;
+            const api_url = if (obj.get("url")) |uv| if (uv == .string and uv.string.len > 0) uv.string else null else null;
+            const dl_url = if (obj.get("browser_download_url")) |bv| if (bv == .string and bv.string.len > 0) bv.string else null else null;
+
+            if (std.mem.eql(u8, name_v.string, expected_asset_name)) {
+                if (api_url) |u| info.asset_api_url = try gpa.dupe(u8, u);
+                if (dl_url) |u| info.asset_browser_url = try gpa.dupe(u8, u);
+            } else if (std.mem.eql(u8, name_v.string, "SHA256SUMS.txt") or std.mem.eql(u8, name_v.string, "SHA256SUMS")) {
+                if (api_url) |u| info.checksums_api_url = try gpa.dupe(u8, u);
+                if (dl_url) |u| info.checksums_browser_url = try gpa.dupe(u8, u);
+            }
+        }
+    };
+
+    return info;
+}
+
+fn extractExpectedSha256(checksums_raw: []const u8, asset_name: []const u8) ?[64]u8 {
+    var lines = std.mem.tokenizeAny(u8, checksums_raw, "\r\n");
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t");
+        if (line.len < 66) continue;
+        var sp_opt: ?usize = null;
+        for (line, 0..) |ch, idx| {
+            if (ch == ' ' or ch == '\t') {
+                sp_opt = idx;
+                break;
+            }
+        }
+        const sp = sp_opt orelse continue;
+        if (sp != 64) continue;
+        const hash_slice = line[0..64];
+        var valid_hex = true;
+        for (hash_slice) |ch| {
+            if (!std.ascii.isHex(ch)) {
+                valid_hex = false;
+                break;
+            }
+        }
+        if (!valid_hex) continue;
+
+        var fname = std.mem.trim(u8, line[sp + 1 ..], " \t");
+        if (fname.len > 0 and fname[0] == '*') fname = fname[1..];
+        if (std.mem.startsWith(u8, fname, "./")) fname = fname[2..];
+        if (std.mem.eql(u8, fname, asset_name) or std.mem.eql(u8, std.fs.path.basename(fname), asset_name)) {
+            var out: [64]u8 = undefined;
+            for (hash_slice, 0..) |ch, i| {
+                out[i] = std.ascii.toLower(ch);
+            }
+            return out;
+        }
+    }
+    return null;
+}
+
+fn computeFileSha256Hex(io: std.Io, file_path: []const u8) ![64]u8 {
+    const file = try std.Io.Dir.cwd().openFile(io, file_path, .{});
+    defer file.close(io);
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    var buf: [16 * 1024]u8 = undefined;
+    while (true) {
+        var iov = [_][]u8{&buf};
+        const n = try file.readStreaming(io, &iov);
+        if (n == 0) break;
+        hasher.update(buf[0..n]);
+    }
+    var digest: [32]u8 = undefined;
+    hasher.final(&digest);
+    return std.fmt.bytesToHex(digest, .lower);
+}
+
+fn resolveGitHubAuthToken(gpa: std.mem.Allocator, io: std.Io, env_map: *std.process.Environ.Map) ?[]u8 {
+    for ([_][]const u8{ "GITHUB_TOKEN", "GH_TOKEN" }) |env_k| {
+        if (env_map.get(env_k)) |raw| {
+            const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+            if (trimmed.len > 0) return gpa.dupe(u8, trimmed) catch null;
+        }
+    }
+    const res = std.process.run(gpa, io, .{
+        .argv = &.{ "gh", "auth", "token" },
+        .environ_map = env_map,
+        .stdout_limit = .limited(8192),
+        .stderr_limit = .limited(8192),
+    }) catch return null;
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    switch (res.term) {
+        .exited => |code| if (code == 0) {
+            const trimmed = std.mem.trim(u8, res.stdout, " \t\r\n");
+            if (trimmed.len > 0) return gpa.dupe(u8, trimmed) catch null;
+        },
+        else => {},
+    }
+    return null;
+}
+
+fn writeCurlAuthConfig(io: std.Io, gpa: std.mem.Allocator, tmp_dir: []const u8, token: []const u8) ![]u8 {
+    const cfg_path = try std.fs.path.join(gpa, &.{ tmp_dir, "curl.cfg" });
+    errdefer gpa.free(cfg_path);
+
+    var clean_tok: std.ArrayList(u8) = .empty;
+    defer clean_tok.deinit(gpa);
+    for (token) |b| {
+        if (b == '\r' or b == '\n' or b == '"') continue;
+        try clean_tok.append(gpa, b);
+    }
+
+    const line = try gpa.print("header = \"Authorization: Bearer {s}\"\n", .{clean_tok.items});
+    defer {
+        @memset(line, 0);
+        gpa.free(line);
+    }
+
+    const file = try std.Io.Dir.cwd().createFile(io, cfg_path, .{});
+    defer file.close(io);
+    _ = std.os.linux.fchmod(file.handle, 0o600);
+    try file.writeStreamingAll(io, line);
+    return cfg_path;
+}
+
+fn curlFetchBytes(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    env_map: *std.process.Environ.Map,
+    url: []const u8,
+    accept_header: []const u8,
+    curl_cfg: ?[]const u8,
+    timeout_sec: []const u8,
+) ![]u8 {
+    var argv_list: std.ArrayList([]const u8) = .empty;
+    defer argv_list.deinit(gpa);
+    const accept_val = try gpa.print("Accept: {s}", .{accept_header});
+    defer gpa.free(accept_val);
+
+    try argv_list.appendSlice(gpa, &.{
+        "curl",
+        "-fsSL",
+        "--max-time",
+        timeout_sec,
+        "-H",
+        accept_val,
+        "-H",
+        "X-GitHub-Api-Version: 2022-11-28",
+        "-H",
+        "User-Agent: zbit-updater",
+    });
+    if (curl_cfg) |cfg| {
+        try argv_list.appendSlice(gpa, &.{ "-K", cfg });
+    }
+    try argv_list.append(gpa, url);
+
+    const res = try std.process.run(gpa, io, .{
+        .argv = argv_list.items,
+        .environ_map = env_map,
+        .stdout_limit = .limited(8 * 1024 * 1024),
+        .stderr_limit = .limited(32 * 1024),
+    });
+    defer gpa.free(res.stderr);
+    switch (res.term) {
+        .exited => |code| if (code == 0) return res.stdout,
+        else => {},
+    }
+    gpa.free(res.stdout);
+    return error.HttpRequestFailed;
+}
+
+fn curlDownloadFile(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    env_map: *std.process.Environ.Map,
+    url: []const u8,
+    accept_header: []const u8,
+    curl_cfg: ?[]const u8,
+    out_path: []const u8,
+) !void {
+    var argv_list: std.ArrayList([]const u8) = .empty;
+    defer argv_list.deinit(gpa);
+    const accept_val = try gpa.print("Accept: {s}", .{accept_header});
+    defer gpa.free(accept_val);
+
+    try argv_list.appendSlice(gpa, &.{
+        "curl",
+        "-fsSL",
+        "--max-time",
+        "180",
+        "-H",
+        accept_val,
+        "-H",
+        "X-GitHub-Api-Version: 2022-11-28",
+        "-H",
+        "User-Agent: zbit-updater",
+    });
+    if (curl_cfg) |cfg| {
+        try argv_list.appendSlice(gpa, &.{ "-K", cfg });
+    }
+    try argv_list.appendSlice(gpa, &.{ "-o", out_path, url });
+
+    const res = try std.process.run(gpa, io, .{
+        .argv = argv_list.items,
+        .environ_map = env_map,
+        .stdout_limit = .limited(64 * 1024),
+        .stderr_limit = .limited(32 * 1024),
+    });
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    switch (res.term) {
+        .exited => |code| if (code == 0) return,
+        else => {},
+    }
+    return error.DownloadFailed;
+}
+
+fn isValidRepoSlug(repo: []const u8) bool {
+    const slash = std.mem.indexOfScalar(u8, repo, '/') orelse return false;
+    if (slash == 0 or slash + 1 >= repo.len) return false;
+    if (std.mem.indexOfScalarPos(u8, repo, slash + 1, '/') != null) return false;
+    for (repo) |ch| {
+        if (std.ascii.isAlphanumeric(ch) or ch == '/' or ch == '-' or ch == '_' or ch == '.') continue;
+        return false;
+    }
+    return true;
+}
+
+fn installBinaryAtomic(io: std.Io, src_bin_path: []const u8, dst_bin_path: []const u8) !void {
+    const parent = std.fs.path.dirname(dst_bin_path) orelse ".";
+    const base_name = std.fs.path.basename(dst_bin_path);
+    var dir = try std.Io.Dir.cwd().openDir(io, parent, .{});
+    defer dir.close(io);
+
+    const src_file = try std.Io.Dir.cwd().openFile(io, src_bin_path, .{});
+    defer src_file.close(io);
+
+    var atomic = try dir.createFileAtomic(io, base_name, .{
+        .make_path = false,
+        .replace = true,
+    });
+    defer atomic.deinit(io);
+
+    _ = std.os.linux.fchmod(atomic.file.handle, 0o755);
+    var buf: [64 * 1024]u8 = undefined;
+    while (true) {
+        var iov = [_][]u8{&buf};
+        const n = try src_file.readStreaming(io, &iov);
+        if (n == 0) break;
+        try atomic.file.writeStreamingAll(io, buf[0..n]);
+    }
+    try atomic.file.sync(io);
+    try atomic.replace(io);
+    _ = std.os.linux.fsync(dir.handle);
+}
+
+fn execUpdateCmd(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    env_map: *std.process.Environ.Map,
+    check_only: bool,
+    force: bool,
+    target_version: []const u8,
+    repo_override: []const u8,
+    json_mode: bool,
+    out: *std.Io.Writer,
+    err_out: *std.Io.Writer,
+) !u8 {
+    const triple = hostReleaseTriple() orelse {
+        try err_out.writeAll("zbit update: unsupported OS/architecture\n");
+        return serve_mod.ExitCode.runtime_error;
+    };
+
+    const repo_raw: []const u8 = if (repo_override.len > 0)
+        repo_override
+    else if (env_map.get("ZBIT_REPO")) |er|
+        if (er.len > 0) er else DEFAULT_UPDATE_REPO
+    else
+        DEFAULT_UPDATE_REPO;
+    if (!isValidRepoSlug(repo_raw)) {
+        try err_out.print("zbit update: invalid repository '{s}' (expected owner/repo)\n", .{repo_raw});
+        return serve_mod.ExitCode.cli_error;
+    }
+
+    const now_ns = std.Io.Timestamp.now(io, .awake).nanoseconds;
+    const pid = std.os.linux.getpid();
+    const tmp_dir = try gpa.print("/tmp/zbit-update-{d}-{d}", .{ pid, @as(u64, @intCast(@max(0, now_ns))) });
+    defer gpa.free(tmp_dir);
+    try std.Io.Dir.cwd().createDirPath(io, tmp_dir);
+    if (std.Io.Dir.cwd().openDir(io, tmp_dir, .{})) |td| {
+        _ = std.os.linux.fchmod(td.handle, 0o700);
+        td.close(io);
+    } else |_| {}
+    defer std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
+
+    const token_opt = resolveGitHubAuthToken(gpa, io, env_map);
+    defer if (token_opt) |t| {
+        @memset(t, 0);
+        gpa.free(t);
+    };
+
+    var curl_cfg_opt: ?[]u8 = null;
+    defer if (curl_cfg_opt) |p| gpa.free(p);
+    if (token_opt) |tok| {
+        curl_cfg_opt = try writeCurlAuthConfig(io, gpa, tmp_dir, tok);
+    }
+
+    const api_url = if (target_version.len > 0) blk: {
+        const has_v = (target_version[0] == 'v' or target_version[0] == 'V');
+        break :blk if (has_v)
+            try gpa.print("https://api.github.com/repos/{s}/releases/tags/{s}", .{ repo_raw, target_version })
+        else
+            try gpa.print("https://api.github.com/repos/{s}/releases/tags/v{s}", .{ repo_raw, target_version });
+    } else try gpa.print("https://api.github.com/repos/{s}/releases/latest", .{repo_raw});
+    defer gpa.free(api_url);
+
+    const meta_raw = curlFetchBytes(gpa, io, env_map, api_url, "application/vnd.github+json", curl_cfg_opt, "30") catch {
+        try err_out.print(
+            "zbit update: failed to fetch release metadata from {s} (for private repos set GITHUB_TOKEN or run `gh auth login`)\n",
+            .{api_url},
+        );
+        return serve_mod.ExitCode.runtime_error;
+    };
+    defer gpa.free(meta_raw);
+
+    // First pass: extract tag_name, then build exact asset filename `zbit-<tag>-<triple>.tar.gz`
+    var tag_probe = parseReleaseMetadataJson(gpa, meta_raw, "") catch {
+        try err_out.writeAll("zbit update: invalid release metadata from GitHub API\n");
+        return serve_mod.ExitCode.runtime_error;
+    };
+    const tag_owned = try gpa.dupe(u8, tag_probe.tag_name);
+    tag_probe.deinit(gpa);
+    defer gpa.free(tag_owned);
+
+    const asset_name = try gpa.print("zbit-{s}-{s}.tar.gz", .{ tag_owned, triple });
+    defer gpa.free(asset_name);
+
+    var info = parseReleaseMetadataJson(gpa, meta_raw, asset_name) catch {
+        try err_out.writeAll("zbit update: failed to parse release assets\n");
+        return serve_mod.ExitCode.runtime_error;
+    };
+    defer info.deinit(gpa);
+
+    const has_newer = compareSemver(info.tag_name, ZBIT_VERSION) == .gt;
+
+    if (check_only) {
+        if (json_mode) {
+            try out.writeAll("{\"current\":");
+            try std.json.Stringify.encodeJsonString(ZBIT_VERSION, .{}, out);
+            try out.writeAll(",\"latest\":");
+            try std.json.Stringify.encodeJsonString(info.tag_name, .{}, out);
+            try out.print(",\"update_available\":{},\"repo\":", .{has_newer});
+            try std.json.Stringify.encodeJsonString(repo_raw, .{}, out);
+            try out.writeAll("}\n");
+        } else if (has_newer) {
+            try out.print("update available: {s} -> {s} (run `zbit update`)\n", .{ ZBIT_VERSION, info.tag_name });
+        } else {
+            try out.print("zbit is up to date (current={s}, latest={s})\n", .{ ZBIT_VERSION, info.tag_name });
+        }
+        return serve_mod.ExitCode.ok;
+    }
+
+    if (!force and target_version.len == 0 and !has_newer) {
+        if (json_mode) {
+            try out.writeAll("{\"updated\":false,\"current\":");
+            try std.json.Stringify.encodeJsonString(ZBIT_VERSION, .{}, out);
+            try out.writeAll(",\"latest\":");
+            try std.json.Stringify.encodeJsonString(info.tag_name, .{}, out);
+            try out.writeAll(",\"repo\":");
+            try std.json.Stringify.encodeJsonString(repo_raw, .{}, out);
+            try out.writeAll("}\n");
+        } else {
+            try out.print("zbit is already up to date ({s})\n", .{info.tag_name});
+        }
+        return serve_mod.ExitCode.ok;
+    }
+
+    const asset_url = info.asset_api_url orelse info.asset_browser_url orelse {
+        try err_out.print("zbit update: release {s} has no asset '{s}'\n", .{ info.tag_name, asset_name });
+        return serve_mod.ExitCode.runtime_error;
+    };
+    const asset_accept: []const u8 = if (info.asset_api_url != null) "application/octet-stream" else "*/*";
+
+    const archive_path = try std.fs.path.join(gpa, &.{ tmp_dir, asset_name });
+    defer gpa.free(archive_path);
+    curlDownloadFile(gpa, io, env_map, asset_url, asset_accept, curl_cfg_opt, archive_path) catch {
+        try err_out.print("zbit update: failed to download '{s}'\n", .{asset_name});
+        return serve_mod.ExitCode.runtime_error;
+    };
+
+    const sums_url_opt = info.checksums_api_url orelse info.checksums_browser_url;
+    if (sums_url_opt) |sums_url| {
+        const sums_accept: []const u8 = if (info.checksums_api_url != null) "application/octet-stream" else "*/*";
+        const sums_raw = curlFetchBytes(gpa, io, env_map, sums_url, sums_accept, curl_cfg_opt, "30") catch {
+            try err_out.writeAll("zbit update: failed to download SHA256SUMS.txt\n");
+            return serve_mod.ExitCode.runtime_error;
+        };
+        defer gpa.free(sums_raw);
+
+        const expected_sha = extractExpectedSha256(sums_raw, asset_name) orelse {
+            try err_out.print("zbit update: missing checksum entry for '{s}' in SHA256SUMS.txt\n", .{asset_name});
+            return serve_mod.ExitCode.runtime_error;
+        };
+        const actual_sha = try computeFileSha256Hex(io, archive_path);
+        if (!std.mem.eql(u8, &expected_sha, &actual_sha)) {
+            try err_out.print(
+                "zbit update: SHA-256 mismatch for '{s}' (expected {s}, got {s})\n",
+                .{ asset_name, expected_sha[0..], actual_sha[0..] },
+            );
+            return serve_mod.ExitCode.runtime_error;
+        }
+    }
+
+    const extract_res = try std.process.run(gpa, io, .{
+        .argv = &.{ "tar", "-xzf", archive_path, "-C", tmp_dir },
+        .environ_map = env_map,
+        .stdout_limit = .limited(16 * 1024),
+        .stderr_limit = .limited(16 * 1024),
+    });
+    defer gpa.free(extract_res.stdout);
+    defer gpa.free(extract_res.stderr);
+    switch (extract_res.term) {
+        .exited => |code| if (code != 0) {
+            try err_out.print("zbit update: failed to extract archive '{s}'\n", .{asset_name});
+            return serve_mod.ExitCode.runtime_error;
+        },
+        else => {
+            try err_out.print("zbit update: tar terminated abnormally on '{s}'\n", .{asset_name});
+            return serve_mod.ExitCode.runtime_error;
+        },
+    }
+
+    const new_bin_path = try std.fs.path.join(gpa, &.{ tmp_dir, "zbit" });
+    defer gpa.free(new_bin_path);
+    std.Io.Dir.cwd().access(io, new_bin_path, .{}) catch {
+        try err_out.writeAll("zbit update: extracted archive does not contain 'zbit' binary\n");
+        return serve_mod.ExitCode.runtime_error;
+    };
+
+    const self_exe = try std.process.executablePathAlloc(io, gpa);
+    defer gpa.free(self_exe);
+
+    installBinaryAtomic(io, new_bin_path, self_exe) catch |err| {
+        try err_out.print("zbit update: failed to replace '{s}' ({s})\n", .{ self_exe, @errorName(err) });
+        return serve_mod.ExitCode.runtime_error;
+    };
+
+    if (json_mode) {
+        try out.writeAll("{\"updated\":true,\"from\":");
+        try std.json.Stringify.encodeJsonString(ZBIT_VERSION, .{}, out);
+        try out.writeAll(",\"to\":");
+        try std.json.Stringify.encodeJsonString(info.tag_name, .{}, out);
+        try out.writeAll(",\"path\":");
+        try std.json.Stringify.encodeJsonString(self_exe, .{}, out);
+        try out.writeAll(",\"repo\":");
+        try std.json.Stringify.encodeJsonString(repo_raw, .{}, out);
+        try out.writeAll("}\n");
+    } else {
+        try out.print("updated zbit: {s} -> {s} ({s})\n", .{ ZBIT_VERSION, info.tag_name, self_exe });
+    }
+    return serve_mod.ExitCode.ok;
+}
+
+test "parseCliArgs update flags, compareSemver, release JSON parsing, and SHA256SUMS extraction" {
+    const gpa = std.testing.allocator;
+
+    const up1 = try parseCliArgs(&.{ "zbit", "update" });
+    try std.testing.expect(up1 == .update and !up1.update.check_only and !up1.update.force and !up1.update.json_mode);
+
+    const up2 = try parseCliArgs(&.{ "zbit", "self-update", "--check", "--force", "--version", "v0.2.0", "--repo", "foo/bar", "--json" });
+    try std.testing.expect(up2 == .update);
+    try std.testing.expect(up2.update.check_only);
+    try std.testing.expect(up2.update.force);
+    try std.testing.expect(up2.update.json_mode);
+    try std.testing.expectEqualStrings("v0.2.0", up2.update.target_version);
+    try std.testing.expectEqualStrings("foo/bar", up2.update.repo);
+    try std.testing.expectError(error.InvalidFlag, parseCliArgs(&.{ "zbit", "update", "--bogus" }));
+    try std.testing.expectError(error.MissingValue, parseCliArgs(&.{ "zbit", "update", "--version" }));
+
+    try std.testing.expectEqual(std.math.Order.eq, compareSemver("v0.1.0", "0.1.0"));
+    try std.testing.expectEqual(std.math.Order.gt, compareSemver("v0.2.0", "0.1.9"));
+    try std.testing.expectEqual(std.math.Order.lt, compareSemver("0.1.0-rc1", "v0.1.0"));
+
+    const sample_json =
+        \\{
+        \\  "tag_name": "v0.2.0",
+        \\  "assets": [
+        \\    {"name": "zbit-v0.2.0-linux-x86_64.tar.gz", "url": "https://api.github.com/repos/lll1412/zbit/releases/assets/101", "browser_download_url": "https://github.com/lll1412/zbit/releases/download/v0.2.0/zbit-v0.2.0-linux-x86_64.tar.gz"},
+        \\    {"name": "SHA256SUMS.txt", "url": "https://api.github.com/repos/lll1412/zbit/releases/assets/102", "browser_download_url": "https://github.com/lll1412/zbit/releases/download/v0.2.0/SHA256SUMS.txt"}
+        \\  ]
+        \\}
+    ;
+    var rinfo = try parseReleaseMetadataJson(gpa, sample_json, "zbit-v0.2.0-linux-x86_64.tar.gz");
+    defer rinfo.deinit(gpa);
+    try std.testing.expectEqualStrings("v0.2.0", rinfo.tag_name);
+    try std.testing.expectEqualStrings("https://api.github.com/repos/lll1412/zbit/releases/assets/101", rinfo.asset_api_url.?);
+    try std.testing.expectEqualStrings("https://api.github.com/repos/lll1412/zbit/releases/assets/102", rinfo.checksums_api_url.?);
+
+    const sums = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  zbit-v0.2.0-linux-x86_64.tar.gz\n";
+    const parsed_sha = extractExpectedSha256(sums, "zbit-v0.2.0-linux-x86_64.tar.gz").?;
+    try std.testing.expectEqualStrings("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", &parsed_sha);
+    try std.testing.expectEqual(@as(?[64]u8, null), extractExpectedSha256(sums, "other.tar.gz"));
 }
