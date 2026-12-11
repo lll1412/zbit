@@ -4,6 +4,33 @@ High-performance Zig `0.17.1` coding agent harness with 5-tier memory management
 
 Full architecture specification, protocol contracts, and post-v12 Architecture Decision Records (ADRs) live in [docs/DESIGN.md](docs/DESIGN.md); local engineering guardrails are in [AGENTS.md](AGENTS.md).
 
+## Install & Auto-Update
+
+### Install (`install.sh`)
+
+```bash
+# Public repo:
+curl -fsSL https://raw.githubusercontent.com/lll1412/zbit/main/install.sh | sh
+
+# Private repo (uses GITHUB_TOKEN / GH_TOKEN or `gh auth token` automatically):
+gh api repos/lll1412/zbit/contents/install.sh -H "Accept: application/vnd.github.raw" | sh
+
+# Or build from source (Zig 0.17.1):
+./install.sh --from-source
+```
+
+Options: `--version TAG`, `--dir PATH` (default `~/.local/bin`), `--repo OWNER/REPO`, `--from-source`.
+
+### Self-Update (`zbit update`)
+
+```bash
+zbit update --check            # Check if a newer GitHub Release exists
+zbit update                    # Download, verify SHA-256, and atomically update zbit
+zbit update --version v0.1.0   # Install a specific tag (--force to reinstall)
+```
+
+For private repositories, `zbit update` automatically reads `GITHUB_TOKEN`, `GH_TOKEN`, or `gh auth token`.
+
 ## Architecture (`src/`)
 
 1. `mem.zig` — Pure RAM L0–L4 allocators, heap-pinned arenas, 1MB `SegmentStore`, `RingBuffer`, `BoundedOutput`, `CountingAllocator`
@@ -15,7 +42,7 @@ Full architecture specification, protocol contracts, and post-v12 Architecture D
 7. `agent.zig` — Single-writer Session actor (`Io.Group.concurrent`), WAL turn state machine, context governance, `LoopGuard`
 8. `serve.zig` — JSON-RPC 2.0 server & client (`UnixSocketPair`, stdio, headless)
 9. `tui.zig` + `tui/*.zig` — `libvaxis` terminal client facade (`theme`, `markdown`, `composer`, `state`, `rpc`, `layout`, `input`, `render`, `tests`) (`serve.Client` only; enforced across 19 modules by AST-level `zig build check-arch`)
-10. `main.zig` — CLI dispatch, trust/handshake sequencing, `UnixSocketPair` TUI launch
+10. `main.zig` — CLI dispatch, trust/handshake sequencing, `UnixSocketPair` TUI launch, and `zbit update` self-updater
 
 ## Documentation, Tests & Benchmarks
 
@@ -26,9 +53,9 @@ Full architecture specification, protocol contracts, and post-v12 Architecture D
 ## Build & Verify
 
 ```bash
-/home/l/.local/bin/zig build check-arch
-/home/l/.local/bin/zig build test -Doptimize=Debug
-/home/l/.local/bin/zig build test-e2e -Doptimize=Debug
-/home/l/.local/bin/zig build test-all -Doptimize=Debug
-/home/l/.local/bin/zig build -Doptimize=ReleaseFast
+zig build check-arch
+zig build test -Doptimize=Debug
+zig build test-e2e -Doptimize=Debug
+zig build test-all -Doptimize=Debug
+zig build -Doptimize=ReleaseFast
 ```
