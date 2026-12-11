@@ -57,7 +57,7 @@ pub const BUILTIN_SLASH_COMMANDS = [_]SlashCommandSpec{
     .{ .id = .thinking, .name = "thinking", .alias = "effort", .args_hint = "<off|low|medium|high|xhigh>", .domain = .model_runtime, .summary = "Set reasoning effort level" },
     .{ .id = .permissions, .name = "permissions", .args_hint = "<ask|auto|full-access>", .domain = .model_runtime, .summary = "Switch permission mode (ask/auto/full-access)" },
     .{ .id = .config, .name = "config", .alias = "settings", .args_hint = "[set|explain]", .domain = .model_runtime, .summary = "Open 5-tab config & policy panel" },
-    .{ .id = .theme, .name = "theme", .args_hint = "[system|dark|light]", .domain = .model_runtime, .summary = "Switch TUI theme (system follows the terminal)" },
+    .{ .id = .theme, .name = "theme", .args_hint = "[system|dark|light|tokyonight|catppuccin|gruvbox|nord]", .domain = .model_runtime, .summary = "Switch TUI theme (system follows the terminal)" },
     // 会话生命周期 (4)
     .{ .id = .new, .name = "new", .alias = "clear", .domain = .session_lifecycle, .summary = "Start a fresh session" },
     .{ .id = .resume_cmd, .name = "resume", .args_hint = "[title]", .domain = .session_lifecycle, .summary = "Resume an existing WAL session" },
@@ -660,10 +660,7 @@ pub const DataPanelState = struct {
     }
 
     pub fn currentTheme(self: *const DataPanelState) ThemeMode {
-        const v = self.field(.theme).value();
-        if (std.mem.eql(u8, v, "light")) return .light;
-        if (std.mem.eql(u8, v, "dark")) return .dark;
-        return .system;
+        return ThemeMode.fromStr(self.field(.theme).value()) orelse .system;
     }
 
     pub fn currentModel(self: *const DataPanelState) []const u8 {
@@ -707,7 +704,7 @@ pub fn defaultConfigFields() [ConfigFieldId.count]ConfigField {
         .{ .key = "model", .locked = false, .source = "discovered", .options = &.{ DefaultStrings.model, "qwen-fn", "qwen-27b", "inkling" }, .selected_opt = 0 },
         .{ .key = "effort", .locked = false, .source = "default", .options = &.{ "off", "low", "medium", "high", "xhigh" }, .selected_opt = 4 },
         .{ .key = "compaction.enabled", .locked = false, .source = "default", .options = &.{ "true", "false" }, .selected_opt = 0 },
-        .{ .key = "tui.theme", .locked = false, .source = "default", .options = &.{ "system", "dark", "light" }, .selected_opt = 0 },
+        .{ .key = "tui.theme", .locked = false, .source = "default", .options = &.{ "system", "dark", "light", "tokyonight", "catppuccin", "gruvbox", "nord" }, .selected_opt = 0 },
         .{ .key = "tui.view", .locked = false, .source = "default", .options = enumOptionNames(ViewMode), .selected_opt = 0 },
         .{ .key = "tui.shimmer", .locked = false, .source = "default", .options = &.{ "true", "false" }, .selected_opt = 0 },
         .{ .key = "tui.mouse", .locked = false, .source = "default", .options = &.{ "true", "false" }, .selected_opt = 0 },

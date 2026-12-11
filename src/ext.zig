@@ -35,7 +35,7 @@ pub const PermissionMode = enum { ask, auto, full_access };
 pub const SandboxMode = enum { read_only, workspace_write, full };
 pub const RunningQueueMode = enum { follow_up, steer };
 pub const ZBIT_VERSION: []const u8 = "0.2.0";
-pub const TuiTheme = enum { system, dark, light };
+pub const TuiTheme = enum { system, dark, light, tokyonight, catppuccin, gruvbox, nord };
 pub const TuiNotify = enum { auto, osc9, bell, off };
 pub const TuiViewMode = enum { compact, normal, verbose };
 pub const TuiScreenMode = enum { alt, inline_mode };
@@ -4190,15 +4190,42 @@ test "multi-provider upsert/select/remove, slash-safe resolveProviderModel, lega
     try std.testing.expectError(error.CannotRemoveLastProvider, mgr2.config.removeProvider("default"));
 }
 
-test "tui.theme defaults to system and tui.notify parses, defaults to auto, rejects junk" {
-    var cfg = try ConfigStore.initDefaults(std.testing.allocator);
+test "tui.theme defaults to system, round-trips all 7 themes, and tui.notify parses, defaults to auto, rejects junk" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var cfg = try ConfigStore.initDefaults(gpa);
     defer cfg.deinit();
     try std.testing.expectEqual(TuiTheme.system, cfg.tui_theme);
     try std.testing.expectEqual(TuiNotify.auto, cfg.tui_notify);
-    try cfg.setKey("tui.theme", "light", .cli);
-    try std.testing.expectEqual(TuiTheme.light, cfg.tui_theme);
-    try cfg.setKey("tui.theme", "system", .cli);
-    try std.testing.expectEqual(TuiTheme.system, cfg.tui_theme);
+
+    const names = [_][]const u8{ "system", "dark", "light", "tokyonight", "catppuccin", "gruvbox", "nord" };
+    const vals = [_]TuiTheme{ .system, .dark, .light, .tokyonight, .catppuccin, .gruvbox, .nord };
+    for (names, vals) |raw, want| {
+        try cfg.setKey("tui.theme", raw, .cli);
+        try std.testing.expectEqual(want, cfg.tui_theme);
+        const got = (try cfg.getAlloc(gpa, "tui.theme")).?;
+        defer gpa.free(got);
+        try std.testing.expectEqualStrings(raw, got);
+    }
+    try std.testing.expectError(error.InvalidConfigValue, cfg.setKey("tui.theme", "neon", .cli));
+
+    // Save + reload round-trip for every curated theme
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const gdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "theme_rt" });
+    defer gpa.free(gdir);
+    try std.Io.Dir.cwd().createDirPath(io, gdir);
+    for (names, vals) |raw, want| {
+        var ext1 = try ExtManager.load(gpa, io, "/tmp/no_proj", .{ .global_dir = gdir });
+        defer ext1.deinit();
+        try ext1.config.setKey("tui.theme", raw, .global);
+        try ext1.config.saveGlobalConfig(io);
+
+        var ext2 = try ExtManager.load(gpa, io, "/tmp/no_proj", .{ .global_dir = gdir });
+        defer ext2.deinit();
+        try std.testing.expectEqual(want, ext2.config.tui_theme);
+    }
+
     inline for (.{ "osc9", "bell", "off", "auto" }, .{ TuiNotify.osc9, TuiNotify.bell, TuiNotify.off, TuiNotify.auto }) |raw, want| {
         try cfg.setKey("tui.notify", raw, .cli);
         try std.testing.expectEqual(want, cfg.tui_notify);

@@ -577,7 +577,7 @@ def main() -> int:
 
             # Verify legacy semicolon SGR (;2;), zero colon SGR (:2:), monochrome black canvas, and thick block cursor (DECSCUSR 1)
             assert b";2;" in pty_sess.screen.raw_bytes, "Expected semicolon 24-bit SGR (;2;)"
-            assert b"48;2;15;15;16m" in pty_sess.screen.raw_bytes, "Expected dark canvas RGB background"
+            assert b"48;2;11;14;20m" in pty_sess.screen.raw_bytes, "Expected dark canvas RGB background"
             assert b":2:" not in pty_sess.screen.raw_bytes, "Forbidden colon SGR (:2:) emitted"
             assert b"\x1b[1 q" in pty_sess.screen.raw_bytes, "Expected DECSCUSR 1 thick blinking block cursor"
 
@@ -737,7 +737,7 @@ def main() -> int:
                 desc="light theme TUI frame",
             )
             assert "zbit · " not in pty_light.screen.row_text(0), f"Top bar should be removed in light theme: {pty_light.screen.row_text(0)}"
-            assert b"48;2;255;255;255m" in pty_light.screen.raw_bytes, "Expected light canvas RGB background"
+            assert b"48;2;244;246;251m" in pty_light.screen.raw_bytes, "Expected light canvas RGB background"
             assert b":2:" not in pty_light.screen.raw_bytes, "Forbidden colon SGR (:2:) emitted in light mode"
             pty_light.close_and_assert_clean()
         except Exception:
