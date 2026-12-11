@@ -2842,3 +2842,69 @@ test "disarming Ctrl+C / Esc confirmations clears their stale prompt" {
     try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 'b', .text = "b" });
     try std.testing.expectEqualStrings("", h.state.notice());
 }
+
+const approval_diff_preview =
+    \\{"kind":"diff","path":"src/a.zig","new_file":false,"added":1,"removed":1,"truncated":false,"hunks":[{"old_start":1,"old_lines":3,"new_start":1,"new_lines":3,"lines":[{"op":" ","text":"ctx line"},{"op":"-","text":"const value = compute(a, b);"},{"op":"+","text":"const value = compute(a, c);"},{"op":" ","text":"tail ctx"}]}]}
+;
+
+fn approvalEvent(alloc: std.mem.Allocator, id: u64, tool: []const u8, preview: ?[]const u8) ![]u8 {
+    return alloc.print("{{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{{\"type\":\"approval_required\",\"approval_id\":{d},\"tool_name\":\"{s}\",\"args_summary\":\"x\"{s}{s}}}}}", .{
+        id,
+        tool,
+        if (preview != null) ",\"preview\":" else "",
+        preview orelse "",
+    });
+}
+
+test "approval panel: diff preview, t/f keys, fullscreen scroll and leave" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var h = try TestRenderHarness.init(gpa, io, 100, 30);
+    defer h.deinit();
+    const ev = try approvalEvent(gpa, 9, "edit", approval_diff_preview);
+    defer gpa.free(ev);
+    try handleRpcEvent(gpa, &h.state, &h.client, ev);
+    try std.testing.expect(h.state.pending_approval != null);
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "± src/a.zig  +1 −1")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "compute(a, c)")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "f full")) != null);
+
+    // t toggles split (width 100 → split only when toggled); f enters fullscreen; approval stays pending.
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 't', .text = "t" });
+    try std.testing.expect(h.state.approval_preview.split_toggled);
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "│")) != null);
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 'f', .text = "f" });
+    try std.testing.expect(h.state.approval_preview.fullscreen);
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "f/Esc back")) != null);
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.down });
+    try std.testing.expect(h.state.pending_approval.?.selected_opt == 0);
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.escape });
+    try std.testing.expect(!h.state.approval_preview.fullscreen);
+    try std.testing.expect(h.state.pending_approval != null);
+}
+
+test "approval panel: command preview shows full command; no preview keeps old panel" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var h = try TestRenderHarness.init(gpa, io, 80, 30);
+    defer h.deinit();
+    const ev = try approvalEvent(gpa, 3, "bash", "{\"kind\":\"command\",\"text\":\"cd /tmp && make clean\\nmake all\"}");
+    defer gpa.free(ev);
+    try handleRpcEvent(gpa, &h.state, &h.client, ev);
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "cd /tmp && make clean")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "make all")) != null);
+
+    const ev2 = try approvalEvent(gpa, 4, "bash", null);
+    defer gpa.free(ev2);
+    try handleRpcEvent(gpa, &h.state, &h.client, ev2);
+    try std.testing.expect(h.state.approval_preview.forApproval(4) == null);
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "make all")) == null);
+    // t/f are not consumed without a preview (and must not crash).
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 'f', .text = "f" });
+    try std.testing.expect(!h.state.approval_preview.fullscreen);
+}

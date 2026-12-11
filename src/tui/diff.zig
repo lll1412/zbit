@@ -11,6 +11,8 @@ const theme = @import("theme.zig");
 pub const split_auto_min_width: usize = 120;
 pub const split_hard_min_width: usize = 60;
 pub const max_intra_tokens: usize = 256;
+/// Bound on the LCS table (tokens_a * tokens_b) so huge previews stay cheap per frame.
+pub const max_intra_cells: usize = 4096;
 
 pub const Op = enum {
     ctx,
@@ -193,7 +195,7 @@ fn intraSpans(arena: std.mem.Allocator, a: []const u8, b: []const u8) !IntraPair
     const none: IntraPair = .{ .a = &.{}, .b = &.{} };
     const ta = try tokenize(arena, a);
     const tb = try tokenize(arena, b);
-    if (ta.len == 0 or tb.len == 0 or ta.len > max_intra_tokens or tb.len > max_intra_tokens) return none;
+    if (ta.len == 0 or tb.len == 0 or ta.len > max_intra_tokens or tb.len > max_intra_tokens or ta.len * tb.len > max_intra_cells) return none;
     const n = ta.len;
     const m = tb.len;
     const w = m + 1;
