@@ -550,6 +550,8 @@ def main() -> int:
         run_cli(["config", "set", "provider.base_url", f"http://127.0.0.1:{port}/v1"], ws_dir, env)
         run_cli(["config", "set", "provider.api_key", "test-key"], ws_dir, env)
         run_cli(["config", "set", "model", "mock-qwen4"], ws_dir, env)
+        # Default theme is `system` (no painted canvas); the dark-canvas assertions below need an explicit `dark`.
+        run_cli(["config", "set", "tui.theme", "dark"], ws_dir, env)
 
         cfg_out = run_cli(["config"], ws_dir, env)
         assert "tui.view" in cfg_out and "compact" in cfg_out, f"Missing tui.view in zbit config:\n{cfg_out}"
