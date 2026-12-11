@@ -586,542 +586,68 @@ pub const RpcDispatcher = struct {
 
     pub fn dispatchLine(self: *RpcDispatcher, l0: std.mem.Allocator, line: []const u8) !RpcDispatchResult {
         const parsed = std.json.parseFromSlice(std.json.Value, l0, line, .{ .ignore_unknown_fields = true }) catch {
-            return .{ .response_json = try formatRpcError(l0, 0, RpcErrorCode.invalid_request, "invalid JSON-RPC frame") };
+            return rpcErr(l0, 0, RpcErrorCode.invalid_request, "invalid JSON-RPC frame");
         };
         defer parsed.deinit();
         if (parsed.value != .object) {
-            return .{ .response_json = try formatRpcError(l0, 0, RpcErrorCode.invalid_request, "JSON-RPC payload must be object") };
+            return rpcErr(l0, 0, RpcErrorCode.invalid_request, "JSON-RPC payload must be object");
         }
         const obj = parsed.value.object;
         const id: i64 = if (obj.get("id")) |iv| if (iv == .integer) iv.integer else 0 else 0;
-        const method = if (obj.get("method")) |mv| if (mv == .string) mv.string else "" else "";
+        const method_str = if (obj.get("method")) |mv| if (mv == .string) mv.string else "" else "";
         const params_obj: ?std.json.ObjectMap = if (obj.get("params")) |pv| if (pv == .object) pv.object else null else null;
 
         const client_op_id = getStringParam(params_obj, "client_op_id") orelse "";
         if (client_op_id.len > 0) {
             if (try self.hub.lookupClientOp(l0, client_op_id)) |cached| {
                 defer l0.free(cached);
-                return .{ .response_json = try formatRpcResult(l0, id, cached) };
+                return rpcOk(l0, id, cached);
             }
         }
 
-        if (std.mem.eql(u8, method, "initialize")) {
-            const snap = self.hub.currentSeq();
-            const res = try l0.print(
-                "{{\"protocol_version\":1,\"schema_ver\":1,\"role\":\"{s}\",\"snapshot_at_seq\":{d},\"branch_generation\":{d}}}",
-                .{ @tagName(self.role), snap, self.session.branch_generation },
-            );
-            defer l0.free(res);
-            return .{ .response_json = try formatRpcResult(l0, id, res) };
-        }
-
-        if (std.mem.eql(u8, method, "session/subscribe")) {
-            const from_seq = getU64Param(params_obj, "from_seq") orelse 0;
-            var handle = try self.hub.subscribe(l0, from_seq, self.role);
-            defer handle.deinit(l0);
-
-            var w: std.Io.Writer.Allocating = .init(l0);
-            defer w.deinit();
-            try w.writer.print(
-                "{{\"sub_id\":{d},\"snapshot_at_seq\":{d},\"core_seq\":{d},\"state\":\"{s}\",\"pending_approvals\":[",
-                .{ handle.sub_id, handle.snapshot_at_seq, handle.core_seq, @tagName(handle.state) },
-            );
-            for (handle.pending_approvals, 0..) |pa, idx| {
-                if (idx > 0) try w.writer.writeByte(',');
-                try w.writer.print("{{\"approval_id\":{d},\"branch_generation\":{d},\"tool_name\":", .{
-                    pa.approval_id,
-                    pa.branch_generation,
-                });
-                try std.json.Stringify.encodeJsonString(pa.tool_name, .{}, &w.writer);
-                try w.writer.writeByte('}');
-            }
-            try w.writer.writeAll("]}");
-            return .{ .response_json = try formatRpcResult(l0, id, w.written()) };
-        }
-
-        if (std.mem.eql(u8, method, "session/catch_up")) {
-            const sub_id = getU64Param(params_obj, "sub_id") orelse {
-                return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.invalid_params, "missing sub_id") };
-            };
-            const limit: usize = @intCast(getU64Param(params_obj, "limit") orelse 32);
-            var page = self.hub.pollCatchUpPage(sub_id, limit, l0) catch {
-                return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.invalid_params, "unknown subscriber") };
-            };
-            defer page.deinit(l0);
-
-            var w: std.Io.Writer.Allocating = .init(l0);
-            defer w.deinit();
-            try w.writer.print("{{\"state\":\"{s}\",\"cursor\":{d},\"core_seq\":{d},\"has_more\":{},\"events\":[", .{
-                @tagName(page.state),
-                page.cursor,
-                page.core_seq,
-                page.has_more,
-            });
-            for (page.events, 0..) |ev, idx| {
-                if (idx > 0) try w.writer.writeByte(',');
-                try w.writer.print("{{\"seq\":{d},\"branch_generation\":{d},\"payload\":{s}}}", .{
-                    ev.seq,
-                    ev.branch_generation,
-                    ev.payload_json,
-                });
-            }
-            try w.writer.writeAll("]}");
-            return .{ .response_json = try formatRpcResult(l0, id, w.written()) };
-        }
-
-        if (std.mem.eql(u8, method, "session/new")) {
-            if (!self.role.canMutate()) {
-                return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.policy_denied, "observer cannot reset session") };
-            }
-            try self.session.startNewSessionWal();
-            const res = try l0.print("{{\"session_ready\":true,\"branch_generation\":{d}}}", .{self.session.branch_generation});
-            defer l0.free(res);
-            return .{ .response_json = try formatRpcResult(l0, id, res) };
-        }
-
-        if (std.mem.eql(u8, method, "session/list")) {
-            const io = self.session.io;
-            var owned_dir: ?[]u8 = null;
-            defer if (owned_dir) |d| l0.free(d);
-            const sdir: []const u8 = if (self.session.sessions_dir_owned.len > 0)
-                self.session.sessions_dir_owned
-            else blk: {
-                const d = try store.computeWorkspaceSessionsDir(io, l0, self.session.ext.global_dir, self.session.ext.cwd);
-                owned_dir = d;
-                break :blk d;
-            };
-            const items = try store.listSessionsInDir(io, l0, sdir);
-            defer store.freeSessionSummaries(l0, items);
-
-            var w: std.Io.Writer.Allocating = .init(l0);
-            defer w.deinit();
-            try w.writer.writeAll("{\"sessions\":[");
-            for (items, 0..) |it, idx| {
-                if (idx > 0) try w.writer.writeByte(',');
-                const is_cur = self.session.active_wal_path.len > 0 and std.mem.eql(u8, self.session.active_wal_path, it.path);
-                try w.writer.writeAll("{\"id\":");
-                try std.json.Stringify.encodeJsonString(it.id, .{}, &w.writer);
-                try w.writer.writeAll(",\"path\":");
-                try std.json.Stringify.encodeJsonString(it.path, .{}, &w.writer);
-                try w.writer.writeAll(",\"title\":");
-                try std.json.Stringify.encodeJsonString(it.title, .{}, &w.writer);
-                try w.writer.print(",\"turns\":{d},\"updated_sec\":{d},\"is_current\":{}}}", .{ it.turns, it.updated_sec, is_cur });
-            }
-            try w.writer.writeAll("]}");
-            return .{ .response_json = try formatRpcResult(l0, id, w.written()) };
-        }
-
-        if (std.mem.eql(u8, method, "session/resume")) {
-            if (!self.role.canMutate()) {
-                return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.policy_denied, "observer cannot resume session") };
-            }
-            const io = self.session.io;
-            const explicit_path = getStringParam(params_obj, "path") orelse "";
-            const sid = getStringParam(params_obj, "session_id") orelse "";
-            var owned_target: ?[]u8 = null;
-            defer if (owned_target) |p| l0.free(p);
-
-            const target_path: []const u8 = if (explicit_path.len > 0)
-                explicit_path
-            else blk: {
-                if (sid.len == 0 or std.mem.indexOfScalar(u8, sid, '/') != null or std.mem.indexOf(u8, sid, "..") != null) {
-                    return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.invalid_params, "missing or invalid session_id") };
-                }
-                var owned_dir: ?[]u8 = null;
-                defer if (owned_dir) |d| l0.free(d);
-                const sdir: []const u8 = if (self.session.sessions_dir_owned.len > 0)
-                    self.session.sessions_dir_owned
-                else dir_blk: {
-                    const d = try store.computeWorkspaceSessionsDir(io, l0, self.session.ext.global_dir, self.session.ext.cwd);
-                    owned_dir = d;
-                    break :dir_blk d;
-                };
-                const p = try l0.print("{s}/{s}.wal", .{ std.mem.trimEnd(u8, sdir, "/"), sid });
-                owned_target = p;
-                break :blk p;
-            };
-
-            self.session.switchToWal(target_path) catch |err| switch (err) {
-                error.SessionLocked => return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.policy_denied, "session is locked by another process") },
-                else => return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.invalid_params, @errorName(err)) },
-            };
-            const res = try self.session.exportTranscriptJson(l0);
-            defer l0.free(res);
-            return .{ .response_json = try formatRpcResult(l0, id, res) };
-        }
-
-        if (std.mem.eql(u8, method, "turn/send")) {
-            if (!self.role.canMutate()) {
-                return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.policy_denied, "observer cannot execute turn/send") };
-            }
-            const prompt = getStringParam(params_obj, "prompt") orelse "";
-            const op = if (client_op_id.len > 0) client_op_id else "rpc_op";
-            try self.session.pushCommand(.{ .send_turn = .{ .client_op_id = op, .prompt = prompt } });
-            const res = "{\"accepted\":true}";
-            try self.hub.recordClientOp(client_op_id, res);
-            return .{ .response_json = try formatRpcResult(l0, id, res) };
-        }
-
-        if (std.mem.eql(u8, method, "turn/inject")) {
-            if (!self.role.canMutate()) {
-                return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.policy_denied, "observer cannot execute turn/inject") };
-            }
-            const text = getStringParam(params_obj, "text") orelse "";
-            const mode_str = getStringParam(params_obj, "mode") orelse "follow_up";
-            const mode: agent.InjectMode = if (std.mem.eql(u8, mode_str, "steer")) .steer else .follow_up;
-            const op = if (client_op_id.len > 0) client_op_id else "rpc_inject";
-            try self.session.pushCommand(.{ .inject = .{ .client_op_id = op, .mode = mode, .text = text } });
-            const res = try l0.print("{{\"accepted\":true,\"mode\":\"{s}\"}}", .{@tagName(mode)});
-            defer l0.free(res);
-            try self.hub.recordClientOp(client_op_id, res);
-            return .{ .response_json = try formatRpcResult(l0, id, res) };
-        }
-
-        if (std.mem.eql(u8, method, "turn/interrupt")) {
-            if (!self.role.canMutate()) {
-                return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.policy_denied, "observer cannot execute turn/interrupt") };
-            }
-            try self.session.pushCommand(.interrupt);
-            return .{ .response_json = try formatRpcResult(l0, id, "{\"interrupted\":true}") };
-        }
-
-        if (std.mem.eql(u8, method, "approval/respond") or std.mem.eql(u8, method, "approval/resolve")) {
-            if (!self.role.canApprove()) {
-                return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.policy_denied, "role lacks approval permission") };
-            }
-            const approval_id = getU64Param(params_obj, "approval_id") orelse {
-                return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.invalid_params, "missing approval_id") };
-            };
-            const decision_str = getStringParam(params_obj, "decision") orelse "deny";
-            const note = getStringParam(params_obj, "note") orelse "";
-            const decision: ApprovalStatus = if (std.mem.eql(u8, decision_str, "allow_once") or std.mem.eql(u8, decision_str, "approved_once"))
-                .approved_once
-            else if (std.mem.eql(u8, decision_str, "allow_session") or std.mem.eql(u8, decision_str, "approved_session"))
-                .approved_session
-            else if (std.mem.eql(u8, decision_str, "timed_out"))
-                .timed_out
-            else
-                .denied;
-
-            const resolved = self.hub.respondApproval(self.role, approval_id, decision) catch |err| switch (err) {
-                error.Forbidden => return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.policy_denied, "approval forbidden") },
-                else => return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.invalid_params, "invalid approval decision") },
-            };
-            const ag_dec: agent.ApprovalDecision = switch (decision) {
-                .approved_once => .approved_once,
-                .approved_session => .approved_session,
-                else => .denied,
-            };
-            _ = self.session.resolveApproval(approval_id, ag_dec, note) catch {};
-            const res = try l0.print(
-                "{{\"approval_id\":{d},\"status\":\"{s}\",\"already_resolved\":{},\"resolved_seq\":{d}}}",
-                .{ approval_id, @tagName(resolved.status), resolved.already_resolved, resolved.resolved_seq },
-            );
-            defer l0.free(res);
-            try self.hub.recordClientOp(client_op_id, res);
-            return .{ .response_json = try formatRpcResult(l0, id, res) };
-        }
-
-        if (std.mem.eql(u8, method, "question/respond")) {
-            if (!self.role.canMutate()) {
-                return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.policy_denied, "observer cannot answer questions") };
-            }
-            const qid = getStringParam(params_obj, "question_id") orelse "q_default";
-            const answer = getStringParam(params_obj, "answer") orelse "";
-            try self.hub.recordQuestionAnswer(self.role, qid, answer);
-            _ = self.session.resolveQuestion(qid, answer) catch {};
-            const res = "{\"recorded\":true}";
-            try self.hub.recordClientOp(client_op_id, res);
-            return .{ .response_json = try formatRpcResult(l0, id, res) };
-        }
-
-        if (std.mem.eql(u8, method, "jobs/list")) {
-            const res_json = try self.session.jobs.listJobsJson(l0);
-            defer l0.free(res_json);
-            return .{ .response_json = try formatRpcResult(l0, id, res_json) };
-        }
-
-        if (std.mem.eql(u8, method, "jobs/kill")) {
-            if (!self.role.canMutate()) {
-                return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.policy_denied, "observer cannot kill jobs") };
-            }
-            const job_id = getU64Param(params_obj, "job_id") orelse {
-                return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.invalid_params, "missing job_id") };
-            };
-            const killed = self.session.jobs.killJobById(job_id);
-            const res = try l0.print("{{\"ok\":true,\"killed\":{}}}", .{killed});
-            defer l0.free(res);
-            return .{ .response_json = try formatRpcResult(l0, id, res) };
-        }
-
-        if (std.mem.eql(u8, method, "session/state_set")) {
-            if (!self.role.canMutate()) {
-                return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.policy_denied, "observer cannot mutate session state") };
-            }
-            const key = getStringParam(params_obj, "key") orelse {
-                return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.invalid_params, "missing key") };
-            };
-            const val = getStringParam(params_obj, "value") orelse "null";
-            const req_gen: u32 = @intCast(getU64Param(params_obj, "branch_generation") orelse self.session.branch_generation);
-            // 宿主注入命名空间（忽略客户端自报的 plugin_id）
-            self.hub.setState(self.role, self.host_namespace, key, val, req_gen) catch |err| switch (err) {
-                error.Forbidden => return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.policy_denied, "state mutation forbidden") },
-                error.StaleBranchGeneration => return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.stale_branch_gen, "stale branch_generation write rejected") },
-                else => return err,
-            };
-            const res = "{\"ok\":true}";
-            try self.hub.recordClientOp(client_op_id, res);
-            return .{ .response_json = try formatRpcResult(l0, id, res) };
-        }
-
-        if (std.mem.eql(u8, method, "session/state_get")) {
-            const key = getStringParam(params_obj, "key") orelse {
-                return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.invalid_params, "missing key") };
-            };
-            const maybe_val = try self.hub.getState(l0, self.host_namespace, key);
-            defer if (maybe_val) |v| l0.free(v);
-
-            var w: std.Io.Writer.Allocating = .init(l0);
-            defer w.deinit();
-            if (maybe_val) |v| {
-                try w.writer.writeAll("{\"found\":true,\"value\":");
-                try std.json.Stringify.encodeJsonString(v, .{}, &w.writer);
-                try w.writer.writeByte('}');
-            } else {
-                try w.writer.writeAll("{\"found\":false,\"value\":null}");
-            }
-            return .{ .response_json = try formatRpcResult(l0, id, w.written()) };
-        }
-
-        if (std.mem.eql(u8, method, "config/get")) {
-            var w: std.Io.Writer.Allocating = .init(l0);
-            defer w.deinit();
-            try w.writer.writeAll("{\"model\":");
-            try std.json.Stringify.encodeJsonString(self.session.cfg.model, .{}, &w.writer);
-            try w.writer.writeAll(",\"endpoint\":");
-            try std.json.Stringify.encodeJsonString(self.session.cfg.endpoint_url, .{}, &w.writer);
-            try self.session.ext.config.writeRpcScalarFieldsJson(&w.writer, self.session.active_effort);
-            try w.writer.writeAll(",\"fields\":");
-            try self.session.ext.config.writeConfigDescriptorFieldsJson(&w.writer);
-            try w.writer.print(
-                ",\"context_window\":{d},\"max_steps_per_turn\":{d},\"max_tokens_output\":{d},\"supports_vision\":{},\"supports_reasoning\":{},\"trusted\":{},\"branch_generation\":{d}}}",
-                .{
-                    self.session.cfg.context_window,
-                    self.session.cfg.max_steps_per_turn,
-                    self.session.active_max_output_tokens,
-                    self.session.active_supports_vision,
-                    self.session.active_supports_reasoning,
-                    self.session.ext.trusted,
-                    self.session.branch_generation,
-                },
-            );
-            return .{ .response_json = try formatRpcResult(l0, id, w.written()) };
-        }
-
-        if (std.mem.eql(u8, method, "config/set")) {
-            if (!self.role.canMutate()) {
-                return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.policy_denied, "observer cannot modify config") };
-            }
-            const key = getStringParam(params_obj, "key") orelse {
-                return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.invalid_params, "missing key") };
-            };
-            const val = getStringParam(params_obj, "value") orelse {
-                return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.invalid_params, "missing value") };
-            };
-            const persist = getBoolParam(params_obj, "persist") orelse true;
-            self.session.setConfigKey(key, val, persist) catch |err| switch (err) {
-                error.PolicyLocked => return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.policy_denied, "policy locked") },
-                else => return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.invalid_params, @errorName(err)) },
-            };
-            const red_val = (try self.session.ext.config.getAlloc(l0, key)) orelse try l0.dupe(u8, val);
-            defer l0.free(red_val);
-            var w: std.Io.Writer.Allocating = .init(l0);
-            defer w.deinit();
-            try w.writer.writeAll("{\"ok\":true,\"key\":");
-            try std.json.Stringify.encodeJsonString(key, .{}, &w.writer);
-            try w.writer.writeAll(",\"value\":");
-            try std.json.Stringify.encodeJsonString(red_val, .{}, &w.writer);
-            try w.writer.writeByte('}');
-            return .{ .response_json = try formatRpcResult(l0, id, w.written()) };
-        }
-
-        if (std.mem.eql(u8, method, "provider/get")) {
-            const res_json = try self.session.getProviderJson(l0);
-            defer l0.free(res_json);
-            return .{ .response_json = try formatRpcResult(l0, id, res_json) };
-        }
-
-        if (std.mem.eql(u8, method, "provider/set")) {
-            if (!self.role.canMutate()) {
-                return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.policy_denied, "observer cannot modify provider") };
-            }
-            const base_url = getStringParam(params_obj, "base_url") orelse getStringParam(params_obj, "endpoint") orelse {
-                return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.invalid_params, "missing base_url") };
-            };
-            const api_key = getStringParam(params_obj, "api_key");
-            const persist = getBoolParam(params_obj, "persist") orelse true;
-            const do_refresh = getBoolParam(params_obj, "refresh") orelse true;
-
-            self.session.setProvider(base_url, api_key, persist) catch |err| {
-                return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.invalid_params, @errorName(err)) };
-            };
-
-            var refreshed = false;
-            var discovered_count: usize = 0;
-            var refresh_err_name: ?[]const u8 = null;
-            if (do_refresh) {
-                if (self.session.refreshModels()) |cnt| {
-                    refreshed = true;
-                    discovered_count = cnt;
-                } else |err| {
-                    refresh_err_name = @errorName(err);
-                }
-            }
-
-            const prov_json = try self.session.getProviderJson(l0);
-            defer l0.free(prov_json);
-            const models_json = try self.session.listModelsJson(l0);
-            defer l0.free(models_json);
-
-            var w: std.Io.Writer.Allocating = .init(l0);
-            defer w.deinit();
-            try w.writer.print("{{\"ok\":true,\"refreshed\":{},\"discovered_count\":{d}", .{ refreshed, discovered_count });
-            if (refresh_err_name) |ename| {
-                try w.writer.writeAll(",\"refresh_error\":");
-                try std.json.Stringify.encodeJsonString(ename, .{}, &w.writer);
-            }
-            try w.writer.print(",\"provider\":{s},\"models_info\":{s}}}", .{ prov_json, models_json });
-            return .{ .response_json = try formatRpcResult(l0, id, w.written()) };
-        }
-
-        if (std.mem.eql(u8, method, "models/list")) {
-            const res_json = try self.session.listModelsJson(l0);
-            defer l0.free(res_json);
-            return .{ .response_json = try formatRpcResult(l0, id, res_json) };
-        }
-
-        if (std.mem.eql(u8, method, "models/refresh")) {
-            if (!self.role.canMutate()) {
-                return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.policy_denied, "observer cannot refresh models") };
-            }
-            _ = self.session.refreshModels() catch |err| {
-                return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.internal_error, @errorName(err)) };
-            };
-            const res_json = try self.session.listModelsJson(l0);
-            defer l0.free(res_json);
-            return .{ .response_json = try formatRpcResult(l0, id, res_json) };
-        }
-
-        if (std.mem.eql(u8, method, "model/select")) {
-            if (!self.role.canMutate()) {
-                return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.policy_denied, "observer cannot select model") };
-            }
-            const model_id = getStringParam(params_obj, "model") orelse {
-                return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.invalid_params, "missing model") };
-            };
-            const eff_opt: ?agent.EffortLevel = if (getStringParam(params_obj, "effort")) |es|
-                parseRpcEffort(es) orelse return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.invalid_params, "invalid effort") }
-            else
-                null;
-            const persist = getBoolParam(params_obj, "persist") orelse true;
-            self.session.selectModel(model_id, eff_opt, persist) catch |err| {
-                return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.invalid_params, @errorName(err)) };
-            };
-            const res_json = try self.session.getProviderJson(l0);
-            defer l0.free(res_json);
-            return .{ .response_json = try formatRpcResult(l0, id, res_json) };
-        }
-
-        if (std.mem.eql(u8, method, "ext/list")) {
-            const json_out = try self.session.ext.formatExtListJson(l0);
-            defer l0.free(json_out);
-            return .{ .response_json = try formatRpcResult(l0, id, json_out) };
-        }
-
-        if (std.mem.eql(u8, method, "ext/reload")) {
-            if (!self.role.canMutate()) {
-                return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.policy_denied, "observer cannot reload extensions") };
-            }
-            const delta = try self.session.reloadSkills(l0);
-            defer l0.free(delta);
-            var w: std.Io.Writer.Allocating = .init(l0);
-            defer w.deinit();
-            try w.writer.print("{{\"ok\":true,\"changed\":{},\"delta\":", .{delta.len > 0});
-            try std.json.Stringify.encodeJsonString(delta, .{}, &w.writer);
-            try w.writer.writeByte('}');
-            return .{ .response_json = try formatRpcResult(l0, id, w.written()) };
-        }
-
-        if (std.mem.eql(u8, method, "workspace/files")) {
-            const query = getStringParam(params_obj, "query") orelse "";
-            const limit_raw = getU64Param(params_obj, "limit") orelse agent.Session.workspace_scan_default_limit;
-            const limit: usize = @intCast(@min(limit_raw, agent.Session.workspace_scan_max_limit));
-            const json_out = try self.session.listWorkspaceFilesJson(l0, query, limit);
-            defer l0.free(json_out);
-            return .{ .response_json = try formatRpcResult(l0, id, json_out) };
-        }
-
-        if (std.mem.eql(u8, method, "outcome/reconcile")) {
-            if (!self.role.canMutate()) {
-                return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.policy_denied, "observer cannot reconcile outcomes") };
-            }
-            const call_id = getStringParam(params_obj, "call_id") orelse {
-                return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.invalid_params, "missing call_id") };
-            };
-            const note = getStringParam(params_obj, "note") orelse "";
-            const reconciled = try self.session.reconcileUnknownCall(call_id, note);
-            const res = try l0.print("{{\"ok\":true,\"reconciled\":{}}}", .{reconciled});
-            defer l0.free(res);
-            try self.hub.recordClientOp(client_op_id, res);
-            return .{ .response_json = try formatRpcResult(l0, id, res) };
-        }
-
-        if (std.mem.eql(u8, method, "session/compact")) {
-            if (!self.role.canMutate()) {
-                return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.policy_denied, "observer cannot compact session") };
-            }
-            const focus = getStringParam(params_obj, "focus") orelse "";
-            var compacted = false;
-            if (self.session.compactSession(focus)) |_| {
-                compacted = true;
-            } else |err| switch (err) {
-                error.WalPoisoned, error.WalSyncFailed, error.DirSyncFailed => return err,
-                else => {},
-            }
-            var w: std.Io.Writer.Allocating = .init(l0);
-            defer w.deinit();
-            try w.writer.print("{{\"ok\":true,\"compacted\":{},\"focus\":", .{compacted});
-            try std.json.Stringify.encodeJsonString(focus, .{}, &w.writer);
-            try w.writer.writeByte('}');
-            try self.hub.recordClientOp(client_op_id, w.written());
-            return .{ .response_json = try formatRpcResult(l0, id, w.written()) };
-        }
-
-        if (std.mem.eql(u8, method, "session/rewind")) {
-            if (!self.role.canMutate()) {
-                return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.policy_denied, "observer cannot rewind session") };
-            }
-            const turn_idx: u32 = @intCast(getU64Param(params_obj, "turn_idx") orelse 0);
-            const restore_files = getBoolParam(params_obj, "restore_files") orelse false;
-            _ = try self.session.rewindToTurnWithFiles(turn_idx, restore_files);
-            self.hub.bumpBranchGeneration(self.session.branch_generation);
-            const res = try l0.print(
-                "{{\"ok\":true,\"turn_idx\":{d},\"restore_files\":{},\"branch_generation\":{d}}}",
-                .{ turn_idx, restore_files, self.session.branch_generation },
-            );
-            defer l0.free(res);
-            try self.hub.recordClientOp(client_op_id, res);
-            return .{ .response_json = try formatRpcResult(l0, id, res) };
-        }
-
-        if (std.mem.eql(u8, method, "session/close")) {
-            return .{
+        const ctx: RpcCallCtx = .{
+            .l0 = l0,
+            .id = id,
+            .params = params_obj,
+            .client_op_id = client_op_id,
+        };
+        const method = RPC_METHOD_MAP.get(method_str) orelse {
+            return rpcErr(l0, id, RpcErrorCode.method_not_found, "unknown JSON-RPC method");
+        };
+        return switch (method) {
+            .initialize => dispatchInitialize(self, ctx),
+            .session_subscribe => dispatchSessionSubscribe(self, ctx),
+            .session_catch_up => dispatchSessionCatchUp(self, ctx),
+            .session_new => dispatchSessionNew(self, ctx),
+            .session_list => dispatchSessionList(self, ctx),
+            .session_resume => dispatchSessionResume(self, ctx),
+            .turn_send => dispatchTurnSend(self, ctx),
+            .turn_inject => dispatchTurnInject(self, ctx),
+            .turn_interrupt => dispatchTurnInterrupt(self, ctx),
+            .approval_respond => dispatchApprovalRespond(self, ctx),
+            .question_respond => dispatchQuestionRespond(self, ctx),
+            .jobs_list => dispatchJobsList(self, ctx),
+            .jobs_kill => dispatchJobsKill(self, ctx),
+            .session_state_set => dispatchSessionStateSet(self, ctx),
+            .session_state_get => dispatchSessionStateGet(self, ctx),
+            .config_get => dispatchConfigGet(self, ctx),
+            .config_set => dispatchConfigSet(self, ctx),
+            .provider_get => dispatchProviderGet(self, ctx),
+            .provider_set => dispatchProviderSet(self, ctx),
+            .models_list => dispatchModelsList(self, ctx),
+            .models_refresh => dispatchModelsRefresh(self, ctx),
+            .model_select => dispatchModelSelect(self, ctx),
+            .ext_list => dispatchExtList(self, ctx),
+            .ext_reload => dispatchExtReload(self, ctx),
+            .workspace_files => dispatchWorkspaceFiles(self, ctx),
+            .outcome_reconcile => dispatchOutcomeReconcile(self, ctx),
+            .session_compact => dispatchSessionCompact(self, ctx),
+            .session_rewind => dispatchSessionRewind(self, ctx),
+            .session_close => .{
                 .response_json = try formatRpcResult(l0, id, "{\"closing\":true}"),
                 .should_stop = true,
-            };
-        }
-
-        return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.method_not_found, "unknown JSON-RPC method") };
+            },
+        };
     }
 };
 
@@ -1459,6 +985,588 @@ fn formatRpcError(l0: std.mem.Allocator, id: i64, code: i32, message: []const u8
     try std.json.Stringify.encodeJsonString(message, .{}, &w.writer);
     try w.writer.writeAll("}}\n");
     return w.toOwnedSlice();
+}
+
+const RpcMethod = enum {
+    initialize,
+    session_subscribe,
+    session_catch_up,
+    session_new,
+    session_list,
+    session_resume,
+    turn_send,
+    turn_inject,
+    turn_interrupt,
+    approval_respond,
+    question_respond,
+    jobs_list,
+    jobs_kill,
+    session_state_set,
+    session_state_get,
+    config_get,
+    config_set,
+    provider_get,
+    provider_set,
+    models_list,
+    models_refresh,
+    model_select,
+    ext_list,
+    ext_reload,
+    workspace_files,
+    outcome_reconcile,
+    session_compact,
+    session_rewind,
+    session_close,
+};
+
+const RPC_METHOD_MAP = std.StaticStringMap(RpcMethod).initComptime(.{
+    .{ "initialize", .initialize },
+    .{ "session/subscribe", .session_subscribe },
+    .{ "session/catch_up", .session_catch_up },
+    .{ "session/new", .session_new },
+    .{ "session/list", .session_list },
+    .{ "session/resume", .session_resume },
+    .{ "turn/send", .turn_send },
+    .{ "turn/inject", .turn_inject },
+    .{ "turn/interrupt", .turn_interrupt },
+    .{ "approval/respond", .approval_respond },
+    .{ "approval/resolve", .approval_respond },
+    .{ "question/respond", .question_respond },
+    .{ "jobs/list", .jobs_list },
+    .{ "jobs/kill", .jobs_kill },
+    .{ "session/state_set", .session_state_set },
+    .{ "session/state_get", .session_state_get },
+    .{ "config/get", .config_get },
+    .{ "config/set", .config_set },
+    .{ "provider/get", .provider_get },
+    .{ "provider/set", .provider_set },
+    .{ "models/list", .models_list },
+    .{ "models/refresh", .models_refresh },
+    .{ "model/select", .model_select },
+    .{ "ext/list", .ext_list },
+    .{ "ext/reload", .ext_reload },
+    .{ "workspace/files", .workspace_files },
+    .{ "outcome/reconcile", .outcome_reconcile },
+    .{ "session/compact", .session_compact },
+    .{ "session/rewind", .session_rewind },
+    .{ "session/close", .session_close },
+});
+
+const RpcCallCtx = struct {
+    l0: std.mem.Allocator,
+    id: i64,
+    params: ?std.json.ObjectMap,
+    client_op_id: []const u8,
+};
+
+fn rpcOk(l0: std.mem.Allocator, id: i64, result_json: []const u8) !RpcDispatchResult {
+    return .{ .response_json = try formatRpcResult(l0, id, result_json) };
+}
+
+fn rpcErr(l0: std.mem.Allocator, id: i64, code: i32, msg: []const u8) !RpcDispatchResult {
+    return .{ .response_json = try formatRpcError(l0, id, code, msg) };
+}
+
+fn resolveSessionDirAlloc(session: *const agent.Session, l0: std.mem.Allocator) !struct { dir: []const u8, owned: ?[]u8 } {
+    if (session.sessions_dir_owned.len > 0) {
+        return .{ .dir = session.sessions_dir_owned, .owned = null };
+    }
+    const d = try store.computeWorkspaceSessionsDir(session.io, l0, session.ext.global_dir, session.ext.cwd);
+    return .{ .dir = d, .owned = d };
+}
+
+fn dispatchInitialize(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
+    const snap = self.hub.currentSeq();
+    const res = try ctx.l0.print(
+        "{{\"protocol_version\":1,\"schema_ver\":1,\"role\":\"{s}\",\"snapshot_at_seq\":{d},\"branch_generation\":{d}}}",
+        .{ @tagName(self.role), snap, self.session.branch_generation },
+    );
+    defer ctx.l0.free(res);
+    return rpcOk(ctx.l0, ctx.id, res);
+}
+
+fn dispatchSessionSubscribe(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
+    const from_seq = getU64Param(ctx.params, "from_seq") orelse 0;
+    var handle = try self.hub.subscribe(ctx.l0, from_seq, self.role);
+    defer handle.deinit(ctx.l0);
+
+    var w: std.Io.Writer.Allocating = .init(ctx.l0);
+    defer w.deinit();
+    try w.writer.print(
+        "{{\"sub_id\":{d},\"snapshot_at_seq\":{d},\"core_seq\":{d},\"state\":\"{s}\",\"pending_approvals\":[",
+        .{ handle.sub_id, handle.snapshot_at_seq, handle.core_seq, @tagName(handle.state) },
+    );
+    for (handle.pending_approvals, 0..) |pa, idx| {
+        if (idx > 0) try w.writer.writeByte(',');
+        try w.writer.print("{{\"approval_id\":{d},\"branch_generation\":{d},\"tool_name\":", .{
+            pa.approval_id,
+            pa.branch_generation,
+        });
+        try std.json.Stringify.encodeJsonString(pa.tool_name, .{}, &w.writer);
+        try w.writer.writeByte('}');
+    }
+    try w.writer.writeAll("]}");
+    return rpcOk(ctx.l0, ctx.id, w.written());
+}
+
+fn dispatchSessionCatchUp(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
+    const sub_id = getU64Param(ctx.params, "sub_id") orelse {
+        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "missing sub_id");
+    };
+    const limit: usize = @intCast(getU64Param(ctx.params, "limit") orelse 32);
+    var page = self.hub.pollCatchUpPage(sub_id, limit, ctx.l0) catch {
+        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "unknown subscriber");
+    };
+    defer page.deinit(ctx.l0);
+
+    var w: std.Io.Writer.Allocating = .init(ctx.l0);
+    defer w.deinit();
+    try w.writer.print("{{\"state\":\"{s}\",\"cursor\":{d},\"core_seq\":{d},\"has_more\":{},\"events\":[", .{
+        @tagName(page.state),
+        page.cursor,
+        page.core_seq,
+        page.has_more,
+    });
+    for (page.events, 0..) |ev, idx| {
+        if (idx > 0) try w.writer.writeByte(',');
+        try w.writer.print("{{\"seq\":{d},\"branch_generation\":{d},\"payload\":{s}}}", .{
+            ev.seq,
+            ev.branch_generation,
+            ev.payload_json,
+        });
+    }
+    try w.writer.writeAll("]}");
+    return rpcOk(ctx.l0, ctx.id, w.written());
+}
+
+fn dispatchSessionNew(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
+    if (!self.role.canMutate()) {
+        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.policy_denied, "observer cannot reset session");
+    }
+    try self.session.startNewSessionWal();
+    const res = try ctx.l0.print("{{\"session_ready\":true,\"branch_generation\":{d}}}", .{self.session.branch_generation});
+    defer ctx.l0.free(res);
+    return rpcOk(ctx.l0, ctx.id, res);
+}
+
+fn dispatchSessionList(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
+    const io = self.session.io;
+    const sdir = try resolveSessionDirAlloc(self.session, ctx.l0);
+    defer if (sdir.owned) |d| ctx.l0.free(d);
+    const items = try store.listSessionsInDir(io, ctx.l0, sdir.dir);
+    defer store.freeSessionSummaries(ctx.l0, items);
+
+    var w: std.Io.Writer.Allocating = .init(ctx.l0);
+    defer w.deinit();
+    try w.writer.writeAll("{\"sessions\":[");
+    for (items, 0..) |it, idx| {
+        if (idx > 0) try w.writer.writeByte(',');
+        const is_cur = self.session.active_wal_path.len > 0 and std.mem.eql(u8, self.session.active_wal_path, it.path);
+        try w.writer.writeAll("{\"id\":");
+        try std.json.Stringify.encodeJsonString(it.id, .{}, &w.writer);
+        try w.writer.writeAll(",\"path\":");
+        try std.json.Stringify.encodeJsonString(it.path, .{}, &w.writer);
+        try w.writer.writeAll(",\"title\":");
+        try std.json.Stringify.encodeJsonString(it.title, .{}, &w.writer);
+        try w.writer.print(",\"turns\":{d},\"updated_sec\":{d},\"is_current\":{}}}", .{ it.turns, it.updated_sec, is_cur });
+    }
+    try w.writer.writeAll("]}");
+    return rpcOk(ctx.l0, ctx.id, w.written());
+}
+
+fn dispatchSessionResume(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
+    if (!self.role.canMutate()) {
+        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.policy_denied, "observer cannot resume session");
+    }
+    const explicit_path = getStringParam(ctx.params, "path") orelse "";
+    const sid = getStringParam(ctx.params, "session_id") orelse "";
+    var owned_target: ?[]u8 = null;
+    defer if (owned_target) |p| ctx.l0.free(p);
+
+    const target_path: []const u8 = if (explicit_path.len > 0)
+        explicit_path
+    else blk: {
+        if (sid.len == 0 or std.mem.indexOfScalar(u8, sid, '/') != null or std.mem.indexOf(u8, sid, "..") != null) {
+            return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "missing or invalid session_id");
+        }
+        const sdir = try resolveSessionDirAlloc(self.session, ctx.l0);
+        defer if (sdir.owned) |d| ctx.l0.free(d);
+        const p = try ctx.l0.print("{s}/{s}.wal", .{ std.mem.trimEnd(u8, sdir.dir, "/"), sid });
+        owned_target = p;
+        break :blk p;
+    };
+
+    self.session.switchToWal(target_path) catch |err| switch (err) {
+        error.SessionLocked => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.policy_denied, "session is locked by another process"),
+        else => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, @errorName(err)),
+    };
+    const res = try self.session.exportTranscriptJson(ctx.l0);
+    defer ctx.l0.free(res);
+    return rpcOk(ctx.l0, ctx.id, res);
+}
+
+fn dispatchTurnSend(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
+    if (!self.role.canMutate()) {
+        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.policy_denied, "observer cannot execute turn/send");
+    }
+    const prompt = getStringParam(ctx.params, "prompt") orelse "";
+    const op = if (ctx.client_op_id.len > 0) ctx.client_op_id else "rpc_op";
+    try self.session.pushCommand(.{ .send_turn = .{ .client_op_id = op, .prompt = prompt } });
+    const res = "{\"accepted\":true}";
+    try self.hub.recordClientOp(ctx.client_op_id, res);
+    return rpcOk(ctx.l0, ctx.id, res);
+}
+
+fn dispatchTurnInject(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
+    if (!self.role.canMutate()) {
+        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.policy_denied, "observer cannot execute turn/inject");
+    }
+    const text = getStringParam(ctx.params, "text") orelse "";
+    const mode_str = getStringParam(ctx.params, "mode") orelse "follow_up";
+    const mode: agent.InjectMode = if (std.mem.eql(u8, mode_str, "steer")) .steer else .follow_up;
+    const op = if (ctx.client_op_id.len > 0) ctx.client_op_id else "rpc_inject";
+    try self.session.pushCommand(.{ .inject = .{ .client_op_id = op, .mode = mode, .text = text } });
+    const res = try ctx.l0.print("{{\"accepted\":true,\"mode\":\"{s}\"}}", .{@tagName(mode)});
+    defer ctx.l0.free(res);
+    try self.hub.recordClientOp(ctx.client_op_id, res);
+    return rpcOk(ctx.l0, ctx.id, res);
+}
+
+fn dispatchTurnInterrupt(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
+    if (!self.role.canMutate()) {
+        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.policy_denied, "observer cannot execute turn/interrupt");
+    }
+    try self.session.pushCommand(.interrupt);
+    return rpcOk(ctx.l0, ctx.id, "{\"interrupted\":true}");
+}
+
+fn dispatchApprovalRespond(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
+    if (!self.role.canApprove()) {
+        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.policy_denied, "role lacks approval permission");
+    }
+    const approval_id = getU64Param(ctx.params, "approval_id") orelse {
+        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "missing approval_id");
+    };
+    const decision_str = getStringParam(ctx.params, "decision") orelse "deny";
+    const note = getStringParam(ctx.params, "note") orelse "";
+    const decision: ApprovalStatus = if (std.mem.eql(u8, decision_str, "allow_once") or std.mem.eql(u8, decision_str, "approved_once"))
+        .approved_once
+    else if (std.mem.eql(u8, decision_str, "allow_session") or std.mem.eql(u8, decision_str, "approved_session"))
+        .approved_session
+    else if (std.mem.eql(u8, decision_str, "timed_out"))
+        .timed_out
+    else
+        .denied;
+
+    const resolved = self.hub.respondApproval(self.role, approval_id, decision) catch |err| switch (err) {
+        error.Forbidden => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.policy_denied, "approval forbidden"),
+        else => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "invalid approval decision"),
+    };
+    const ag_dec: agent.ApprovalDecision = switch (decision) {
+        .approved_once => .approved_once,
+        .approved_session => .approved_session,
+        else => .denied,
+    };
+    _ = self.session.resolveApproval(approval_id, ag_dec, note) catch {};
+    const res = try ctx.l0.print(
+        "{{\"approval_id\":{d},\"status\":\"{s}\",\"already_resolved\":{},\"resolved_seq\":{d}}}",
+        .{ approval_id, @tagName(resolved.status), resolved.already_resolved, resolved.resolved_seq },
+    );
+    defer ctx.l0.free(res);
+    try self.hub.recordClientOp(ctx.client_op_id, res);
+    return rpcOk(ctx.l0, ctx.id, res);
+}
+
+fn dispatchQuestionRespond(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
+    if (!self.role.canMutate()) {
+        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.policy_denied, "observer cannot answer questions");
+    }
+    const qid = getStringParam(ctx.params, "question_id") orelse "q_default";
+    const answer = getStringParam(ctx.params, "answer") orelse "";
+    try self.hub.recordQuestionAnswer(self.role, qid, answer);
+    _ = self.session.resolveQuestion(qid, answer) catch {};
+    const res = "{\"recorded\":true}";
+    try self.hub.recordClientOp(ctx.client_op_id, res);
+    return rpcOk(ctx.l0, ctx.id, res);
+}
+
+fn dispatchJobsList(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
+    const res_json = try self.session.jobs.listJobsJson(ctx.l0);
+    defer ctx.l0.free(res_json);
+    return rpcOk(ctx.l0, ctx.id, res_json);
+}
+
+fn dispatchJobsKill(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
+    if (!self.role.canMutate()) {
+        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.policy_denied, "observer cannot kill jobs");
+    }
+    const job_id = getU64Param(ctx.params, "job_id") orelse {
+        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "missing job_id");
+    };
+    const killed = self.session.jobs.killJobById(job_id);
+    const res = try ctx.l0.print("{{\"ok\":true,\"killed\":{}}}", .{killed});
+    defer ctx.l0.free(res);
+    return rpcOk(ctx.l0, ctx.id, res);
+}
+
+fn dispatchSessionStateSet(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
+    if (!self.role.canMutate()) {
+        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.policy_denied, "observer cannot mutate session state");
+    }
+    const key = getStringParam(ctx.params, "key") orelse {
+        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "missing key");
+    };
+    const val = getStringParam(ctx.params, "value") orelse "null";
+    const req_gen: u32 = @intCast(getU64Param(ctx.params, "branch_generation") orelse self.session.branch_generation);
+    // 宿主注入命名空间（忽略客户端自报的 plugin_id）
+    self.hub.setState(self.role, self.host_namespace, key, val, req_gen) catch |err| switch (err) {
+        error.Forbidden => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.policy_denied, "state mutation forbidden"),
+        error.StaleBranchGeneration => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.stale_branch_gen, "stale branch_generation write rejected"),
+        else => return err,
+    };
+    const res = "{\"ok\":true}";
+    try self.hub.recordClientOp(ctx.client_op_id, res);
+    return rpcOk(ctx.l0, ctx.id, res);
+}
+
+fn dispatchSessionStateGet(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
+    const key = getStringParam(ctx.params, "key") orelse {
+        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "missing key");
+    };
+    const maybe_val = try self.hub.getState(ctx.l0, self.host_namespace, key);
+    defer if (maybe_val) |v| ctx.l0.free(v);
+
+    var w: std.Io.Writer.Allocating = .init(ctx.l0);
+    defer w.deinit();
+    if (maybe_val) |v| {
+        try w.writer.writeAll("{\"found\":true,\"value\":");
+        try std.json.Stringify.encodeJsonString(v, .{}, &w.writer);
+        try w.writer.writeByte('}');
+    } else {
+        try w.writer.writeAll("{\"found\":false,\"value\":null}");
+    }
+    return rpcOk(ctx.l0, ctx.id, w.written());
+}
+
+fn dispatchConfigGet(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
+    var w: std.Io.Writer.Allocating = .init(ctx.l0);
+    defer w.deinit();
+    try w.writer.writeAll("{\"model\":");
+    try std.json.Stringify.encodeJsonString(self.session.cfg.model, .{}, &w.writer);
+    try w.writer.writeAll(",\"endpoint\":");
+    try std.json.Stringify.encodeJsonString(self.session.cfg.endpoint_url, .{}, &w.writer);
+    try self.session.ext.config.writeRpcScalarFieldsJson(&w.writer, self.session.active_effort);
+    try w.writer.writeAll(",\"fields\":");
+    try self.session.ext.config.writeConfigDescriptorFieldsJson(&w.writer);
+    try w.writer.print(
+        ",\"context_window\":{d},\"max_steps_per_turn\":{d},\"max_tokens_output\":{d},\"supports_vision\":{},\"supports_reasoning\":{},\"trusted\":{},\"branch_generation\":{d}}}",
+        .{
+            self.session.cfg.context_window,
+            self.session.cfg.max_steps_per_turn,
+            self.session.active_max_output_tokens,
+            self.session.active_supports_vision,
+            self.session.active_supports_reasoning,
+            self.session.ext.trusted,
+            self.session.branch_generation,
+        },
+    );
+    return rpcOk(ctx.l0, ctx.id, w.written());
+}
+
+fn dispatchConfigSet(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
+    if (!self.role.canMutate()) {
+        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.policy_denied, "observer cannot modify config");
+    }
+    const key = getStringParam(ctx.params, "key") orelse {
+        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "missing key");
+    };
+    const val = getStringParam(ctx.params, "value") orelse {
+        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "missing value");
+    };
+    const persist = getBoolParam(ctx.params, "persist") orelse true;
+    self.session.setConfigKey(key, val, persist) catch |err| switch (err) {
+        error.PolicyLocked => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.policy_denied, "policy locked"),
+        else => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, @errorName(err)),
+    };
+    const red_val = (try self.session.ext.config.getAlloc(ctx.l0, key)) orelse try ctx.l0.dupe(u8, val);
+    defer ctx.l0.free(red_val);
+    var w: std.Io.Writer.Allocating = .init(ctx.l0);
+    defer w.deinit();
+    try w.writer.writeAll("{\"ok\":true,\"key\":");
+    try std.json.Stringify.encodeJsonString(key, .{}, &w.writer);
+    try w.writer.writeAll(",\"value\":");
+    try std.json.Stringify.encodeJsonString(red_val, .{}, &w.writer);
+    try w.writer.writeByte('}');
+    return rpcOk(ctx.l0, ctx.id, w.written());
+}
+
+fn dispatchProviderGet(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
+    const res_json = try self.session.getProviderJson(ctx.l0);
+    defer ctx.l0.free(res_json);
+    return rpcOk(ctx.l0, ctx.id, res_json);
+}
+
+fn dispatchProviderSet(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
+    if (!self.role.canMutate()) {
+        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.policy_denied, "observer cannot modify provider");
+    }
+    const base_url = getStringParam(ctx.params, "base_url") orelse getStringParam(ctx.params, "endpoint") orelse {
+        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "missing base_url");
+    };
+    const api_key = getStringParam(ctx.params, "api_key");
+    const persist = getBoolParam(ctx.params, "persist") orelse true;
+    const do_refresh = getBoolParam(ctx.params, "refresh") orelse true;
+
+    self.session.setProvider(base_url, api_key, persist) catch |err| {
+        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, @errorName(err));
+    };
+
+    var refreshed = false;
+    var discovered_count: usize = 0;
+    var refresh_err_name: ?[]const u8 = null;
+    if (do_refresh) {
+        if (self.session.refreshModels()) |cnt| {
+            refreshed = true;
+            discovered_count = cnt;
+        } else |err| {
+            refresh_err_name = @errorName(err);
+        }
+    }
+
+    const prov_json = try self.session.getProviderJson(ctx.l0);
+    defer ctx.l0.free(prov_json);
+    const models_json = try self.session.listModelsJson(ctx.l0);
+    defer ctx.l0.free(models_json);
+
+    var w: std.Io.Writer.Allocating = .init(ctx.l0);
+    defer w.deinit();
+    try w.writer.print("{{\"ok\":true,\"refreshed\":{},\"discovered_count\":{d}", .{ refreshed, discovered_count });
+    if (refresh_err_name) |ename| {
+        try w.writer.writeAll(",\"refresh_error\":");
+        try std.json.Stringify.encodeJsonString(ename, .{}, &w.writer);
+    }
+    try w.writer.print(",\"provider\":{s},\"models_info\":{s}}}", .{ prov_json, models_json });
+    return rpcOk(ctx.l0, ctx.id, w.written());
+}
+
+fn dispatchModelsList(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
+    const res_json = try self.session.listModelsJson(ctx.l0);
+    defer ctx.l0.free(res_json);
+    return rpcOk(ctx.l0, ctx.id, res_json);
+}
+
+fn dispatchModelsRefresh(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
+    if (!self.role.canMutate()) {
+        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.policy_denied, "observer cannot refresh models");
+    }
+    _ = self.session.refreshModels() catch |err| {
+        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.internal_error, @errorName(err));
+    };
+    const res_json = try self.session.listModelsJson(ctx.l0);
+    defer ctx.l0.free(res_json);
+    return rpcOk(ctx.l0, ctx.id, res_json);
+}
+
+fn dispatchModelSelect(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
+    if (!self.role.canMutate()) {
+        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.policy_denied, "observer cannot select model");
+    }
+    const model_id = getStringParam(ctx.params, "model") orelse {
+        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "missing model");
+    };
+    const eff_opt: ?agent.EffortLevel = if (getStringParam(ctx.params, "effort")) |es|
+        parseRpcEffort(es) orelse return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "invalid effort")
+    else
+        null;
+    const persist = getBoolParam(ctx.params, "persist") orelse true;
+    self.session.selectModel(model_id, eff_opt, persist) catch |err| {
+        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, @errorName(err));
+    };
+    const res_json = try self.session.getProviderJson(ctx.l0);
+    defer ctx.l0.free(res_json);
+    return rpcOk(ctx.l0, ctx.id, res_json);
+}
+
+fn dispatchExtList(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
+    const json_out = try self.session.ext.formatExtListJson(ctx.l0);
+    defer ctx.l0.free(json_out);
+    return rpcOk(ctx.l0, ctx.id, json_out);
+}
+
+fn dispatchExtReload(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
+    if (!self.role.canMutate()) {
+        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.policy_denied, "observer cannot reload extensions");
+    }
+    const delta = try self.session.reloadSkills(ctx.l0);
+    defer ctx.l0.free(delta);
+    var w: std.Io.Writer.Allocating = .init(ctx.l0);
+    defer w.deinit();
+    try w.writer.print("{{\"ok\":true,\"changed\":{},\"delta\":", .{delta.len > 0});
+    try std.json.Stringify.encodeJsonString(delta, .{}, &w.writer);
+    try w.writer.writeByte('}');
+    return rpcOk(ctx.l0, ctx.id, w.written());
+}
+
+fn dispatchWorkspaceFiles(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
+    const query = getStringParam(ctx.params, "query") orelse "";
+    const limit_raw = getU64Param(ctx.params, "limit") orelse agent.Session.workspace_scan_default_limit;
+    const limit: usize = @intCast(@min(limit_raw, agent.Session.workspace_scan_max_limit));
+    const json_out = try self.session.listWorkspaceFilesJson(ctx.l0, query, limit);
+    defer ctx.l0.free(json_out);
+    return rpcOk(ctx.l0, ctx.id, json_out);
+}
+
+fn dispatchOutcomeReconcile(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
+    if (!self.role.canMutate()) {
+        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.policy_denied, "observer cannot reconcile outcomes");
+    }
+    const call_id = getStringParam(ctx.params, "call_id") orelse {
+        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "missing call_id");
+    };
+    const note = getStringParam(ctx.params, "note") orelse "";
+    const reconciled = try self.session.reconcileUnknownCall(call_id, note);
+    const res = try ctx.l0.print("{{\"ok\":true,\"reconciled\":{}}}", .{reconciled});
+    defer ctx.l0.free(res);
+    try self.hub.recordClientOp(ctx.client_op_id, res);
+    return rpcOk(ctx.l0, ctx.id, res);
+}
+
+fn dispatchSessionCompact(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
+    if (!self.role.canMutate()) {
+        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.policy_denied, "observer cannot compact session");
+    }
+    const focus = getStringParam(ctx.params, "focus") orelse "";
+    var compacted = false;
+    if (self.session.compactSession(focus)) |_| {
+        compacted = true;
+    } else |err| switch (err) {
+        error.WalPoisoned, error.WalSyncFailed, error.DirSyncFailed => return err,
+        else => {},
+    }
+    var w: std.Io.Writer.Allocating = .init(ctx.l0);
+    defer w.deinit();
+    try w.writer.print("{{\"ok\":true,\"compacted\":{},\"focus\":", .{compacted});
+    try std.json.Stringify.encodeJsonString(focus, .{}, &w.writer);
+    try w.writer.writeByte('}');
+    try self.hub.recordClientOp(ctx.client_op_id, w.written());
+    return rpcOk(ctx.l0, ctx.id, w.written());
+}
+
+fn dispatchSessionRewind(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
+    if (!self.role.canMutate()) {
+        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.policy_denied, "observer cannot rewind session");
+    }
+    const turn_idx: u32 = @intCast(getU64Param(ctx.params, "turn_idx") orelse 0);
+    const restore_files = getBoolParam(ctx.params, "restore_files") orelse false;
+    _ = try self.session.rewindToTurnWithFiles(turn_idx, restore_files);
+    self.hub.bumpBranchGeneration(self.session.branch_generation);
+    const res = try ctx.l0.print(
+        "{{\"ok\":true,\"turn_idx\":{d},\"restore_files\":{},\"branch_generation\":{d}}}",
+        .{ turn_idx, restore_files, self.session.branch_generation },
+    );
+    defer ctx.l0.free(res);
+    try self.hub.recordClientOp(ctx.client_op_id, res);
+    return rpcOk(ctx.l0, ctx.id, res);
 }
 
 fn embeddedServerTask(io: std.Io, l0: std.mem.Allocator, session: *agent.Session, server_fd: std.posix.fd_t) void {
