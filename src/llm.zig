@@ -42,6 +42,7 @@ pub const Usage = struct {
     total_tokens: u64 = 0,
     cached_tokens: u64 = 0,
     cache_n: u64 = 0,
+    reasoning_tokens: ?u64 = null,
 };
 
 pub const TurnStats = struct {
@@ -651,6 +652,16 @@ fn processSseJson(
                     stats.usage.cached_tokens = @intCast(@max(0, cv.integer));
                 };
             };
+            if (uo.get("completion_tokens_details")) |cd| if (cd == .object) {
+                if (cd.object.get("reasoning_tokens")) |rv| if (rv == .integer and rv.integer >= 0) {
+                    stats.usage.reasoning_tokens = @intCast(rv.integer);
+                };
+            };
+            if (stats.usage.reasoning_tokens == null) {
+                if (uo.get("reasoning_tokens")) |rv| if (rv == .integer and rv.integer >= 0) {
+                    stats.usage.reasoning_tokens = @intCast(rv.integer);
+                };
+            }
             try on_delta(ctx, .{ .usage = stats.usage });
         }
     }
@@ -1087,4 +1098,62 @@ test "processSseJson extracts prompt_cache_hit_tokens, timings.cache_n, predicte
     try std.testing.expectEqual(@as(u64, 400), stats.usage.cached_tokens);
     try std.testing.expectEqual(@as(u64, 420), stats.usage.cache_n);
     try std.testing.expectApproxEqAbs(@as(f64, 162.5), stats.tok_per_sec, 0.01);
+    try std.testing.expectEqual(@as(?u64, null), stats.usage.reasoning_tokens);
+}
+
+test "processSseJson parses completion_tokens_details.reasoning_tokens, fallback reasoning_tokens, and explicit zero" {
+    const gpa = std.testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const Dummy = struct {
+        fn onDelta(_: *anyopaque, _: Delta) !void {}
+    };
+    var dummy: u8 = 0;
+
+    // 1. Nested completion_tokens_details.reasoning_tokens
+    {
+        var acc = StreamAcc.init(arena, 1);
+        var stats: TurnStats = .{ .attempt_id = 1 };
+        try processSseJson(
+            arena,
+            "{\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":40,\"completion_tokens_details\":{\"reasoning_tokens\":27}}}",
+            &acc,
+            &stats,
+            Dummy.onDelta,
+            &dummy,
+        );
+        try std.testing.expectEqual(@as(?u64, 27), stats.usage.reasoning_tokens);
+    }
+
+    // 2. Top-level reasoning_tokens fallback when details omitted
+    {
+        var acc = StreamAcc.init(arena, 1);
+        var stats: TurnStats = .{ .attempt_id = 1 };
+        try processSseJson(
+            arena,
+            "{\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":20,\"reasoning_tokens\":12}}",
+            &acc,
+            &stats,
+            Dummy.onDelta,
+            &dummy,
+        );
+        try std.testing.expectEqual(@as(?u64, 12), stats.usage.reasoning_tokens);
+    }
+
+    // 3. Explicit zero preserves ?u64(0) rather than null
+    {
+        var acc = StreamAcc.init(arena, 1);
+        var stats: TurnStats = .{ .attempt_id = 1 };
+        try processSseJson(
+            arena,
+            "{\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"completion_tokens_details\":{\"reasoning_tokens\":0}}}",
+            &acc,
+            &stats,
+            Dummy.onDelta,
+            &dummy,
+        );
+        try std.testing.expectEqual(@as(?u64, 0), stats.usage.reasoning_tokens);
+    }
 }

@@ -493,23 +493,34 @@ def main() -> int:
                 "say ok",
             ]
 
+            def cmd_with_fresh_wal(cmd: list[str], wal_stem: str, seq_holder: list[int]) -> list[str]:
+                if "--wal" not in cmd:
+                    return cmd
+                idx = cmd.index("--wal")
+                seq_holder[0] += 1
+                updated = list(cmd)
+                updated[idx + 1] = str(tmp_root / f"{wal_stem}_{seq_holder[0]}.wal")
+                return updated
+
             def run_single_timed(label: str, cmd: list[str], env: dict[str, str]) -> dict:
+                seq = [0]
                 for _ in range(2):
                     srv_state.reset("single")
-                    subprocess.run(cmd, cwd=str(ws_dir), env=env, stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=15)
+                    subprocess.run(cmd_with_fresh_wal(cmd, "zb_single_warm", seq), cwd=str(ws_dir), env=env, stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=15)
                 times: list[int] = []
                 req_bytes = 0
                 tool_count = 0
                 for _ in range(10):
                     srv_state.reset("single")
+                    run_cmd = cmd_with_fresh_wal(cmd, "zb_single_s", seq)
                     t0 = time.perf_counter_ns()
-                    subprocess.run(cmd, cwd=str(ws_dir), env=env, stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=15)
+                    subprocess.run(run_cmd, cwd=str(ws_dir), env=env, stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=15)
                     t1 = time.perf_counter_ns()
                     times.append(t1 - t0)
                     req_bytes = srv_state.first_req_bytes
                     tool_count = srv_state.tool_count
                 srv_state.reset("single")
-                rss = measure_rss_kib(cmd, ws_dir, env)
+                rss = measure_rss_kib(cmd_with_fresh_wal(cmd, "zb_single_rss", seq), ws_dir, env)
                 d = stats_ms(times)
                 d["label"] = label
                 d["rss_kib"] = rss
@@ -546,19 +557,21 @@ def main() -> int:
             ]
 
             def run_tools_timed(label: str, cmd: list[str], env: dict[str, str]) -> dict:
+                seq = [0]
                 srv_state.reset("tools")
-                subprocess.run(cmd, cwd=str(ws_dir), env=env, stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=20)
+                subprocess.run(cmd_with_fresh_wal(cmd, "zb_tools_warm", seq), cwd=str(ws_dir), env=env, stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=20)
                 times: list[int] = []
                 hops = 0
                 for _ in range(5):
                     srv_state.reset("tools")
+                    run_cmd = cmd_with_fresh_wal(cmd, "zb_tools_s", seq)
                     t0 = time.perf_counter_ns()
-                    subprocess.run(cmd, cwd=str(ws_dir), env=env, stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=20)
+                    subprocess.run(run_cmd, cwd=str(ws_dir), env=env, stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=20)
                     t1 = time.perf_counter_ns()
                     times.append(t1 - t0)
                     hops = srv_state.step
                 srv_state.reset("tools")
-                rss = measure_rss_kib(cmd, ws_dir, env)
+                rss = measure_rss_kib(cmd_with_fresh_wal(cmd, "zb_tools_rss", seq), ws_dir, env)
                 d = stats_ms(times)
                 d["label"] = label
                 d["tool_calls"] = 12
@@ -600,7 +613,7 @@ def main() -> int:
             "",
             "| Binary | Build / Linkage | Size (Bytes) | Size (MiB) |",
             "| :--- | :--- | ---: | ---: |",
-            f"| `zbit` (unstripped) | ReleaseFast static ELF (with DWARF debug_info) | {dim1['zbit_releasefast_bytes']:,} | {dim1['zbit_releasefast_bytes']/(1024*1024):.2f} |",
+            f"| `zbit` (default ReleaseFast) | ReleaseFast static ELF (default `-Dstrip=true`) | {dim1['zbit_releasefast_bytes']:,} | {dim1['zbit_releasefast_bytes']/(1024*1024):.2f} |" if dim1['zbit_releasefast_bytes'] == dim1['zbit_stripped_bytes'] else f"| `zbit` (unstripped) | ReleaseFast static ELF (with DWARF debug_info) | {dim1['zbit_releasefast_bytes']:,} | {dim1['zbit_releasefast_bytes']/(1024*1024):.2f} |",
             f"| `zbit` (`strip`) | ReleaseFast static ELF, stripped | {dim1['zbit_stripped_bytes']:,} | {dim1['zbit_stripped_bytes']/(1024*1024):.2f} |",
             f"| `fx` (`v{dim1['fx_version']}`) | Official release static ELF, stripped | {dim1['fx_stripped_bytes']:,} | {dim1['fx_stripped_bytes']/(1024*1024):.2f} |",
             "",

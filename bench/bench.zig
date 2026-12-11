@@ -576,10 +576,10 @@ fn printHumanReport(w: *std.Io.Writer, r: *const BenchReport) !void {
         r.tui_1000_auto,
         r.tui_1000_off,
     };
-    try w.writeAll("\n[6] TUI 80x24 Vaxis renderFrame (per-frame wall/cpu + frame arena allocs)\n");
+    try w.writeAll("\n[6] TUI 80x24 Vaxis renderFrame (dual-arena cache + per-frame wall/cpu)\n");
     for (tui_cases) |tc| {
         try w.print(
-            "    turns={d:<4} fold={s:<4} n={d:<2} vrows={d:<5} allocs={d:<6} peak_bytes={d:<8} wall_us: p50={d:.2} p95={d:.2} p99={d:.2} | cpu_us: p50={d:.2}\n",
+            "    turns={d:<4} fold={s:<4} n={d:<2} vrows={d:<5} allocs={d:<5} frame_B={d:<7} cache_B={d:<8} cold_us={d:<7.1} hot_p50_us={d:.2} p95={d:.2} p99={d:.2} hits={d} misses={d} | cpu_us={d:.2}\n",
             .{
                 tc.turns,
                 @tagName(tc.fold_mode),
@@ -587,9 +587,13 @@ fn printHumanReport(w: *std.Io.Writer, r: *const BenchReport) !void {
                 tc.visual_rows,
                 tc.frame_allocs,
                 tc.peak_frame_bytes,
+                tc.peak_cache_bytes,
+                nsToUs(tc.cold_wall_ns),
                 nsToUs(tc.wall_p50_ns),
                 nsToUs(tc.wall_p95_ns),
                 nsToUs(tc.wall_p99_ns),
+                tc.cache_hits,
+                tc.cache_misses,
                 nsToUs(tc.cpu_p50_ns),
             },
         );
@@ -682,7 +686,7 @@ fn printJsonReport(w: *std.Io.Writer, r: *const BenchReport) !void {
     for (tui_cases, 0..) |tc, i| {
         if (i > 0) try w.writeByte(',');
         try w.print(
-            "{{\"turns\":{d},\"fold_mode\":\"{s}\",\"samples\":{d},\"visual_rows\":{d},\"frame_allocs\":{d},\"peak_frame_bytes\":{d},\"wall_p50_ns\":{d},\"wall_p95_ns\":{d},\"wall_p99_ns\":{d},\"cpu_p50_ns\":{d},\"cpu_p95_ns\":{d},\"cpu_p99_ns\":{d}}}",
+            "{{\"turns\":{d},\"fold_mode\":\"{s}\",\"samples\":{d},\"visual_rows\":{d},\"frame_allocs\":{d},\"peak_frame_bytes\":{d},\"peak_cache_bytes\":{d},\"cold_wall_ns\":{d},\"hot_hit_p50_ns\":{d},\"cache_hits\":{d},\"cache_misses\":{d},\"wall_p50_ns\":{d},\"wall_p95_ns\":{d},\"wall_p99_ns\":{d},\"cpu_p50_ns\":{d},\"cpu_p95_ns\":{d},\"cpu_p99_ns\":{d}}}",
             .{
                 tc.turns,
                 @tagName(tc.fold_mode),
@@ -690,6 +694,11 @@ fn printJsonReport(w: *std.Io.Writer, r: *const BenchReport) !void {
                 tc.visual_rows,
                 tc.frame_allocs,
                 tc.peak_frame_bytes,
+                tc.peak_cache_bytes,
+                tc.cold_wall_ns,
+                tc.hot_hit_p50_ns,
+                tc.cache_hits,
+                tc.cache_misses,
                 tc.wall_p50_ns,
                 tc.wall_p95_ns,
                 tc.wall_p99_ns,

@@ -81,17 +81,35 @@ pub const BlobWriteResult = struct {
 pub const BlobStore = struct {
     root_dir: []const u8,
     next_id: u64 = 1,
+    id_synced: bool = false,
 
     pub fn init(root_dir: []const u8) BlobStore {
         return .{ .root_dir = root_dir };
+    }
+
+    fn syncNextIdLocked(self: *BlobStore, io: std.Io, dir: std.Io.Dir) void {
+        if (self.id_synced) return;
+        self.id_synced = true;
+        var it = dir.iterate();
+        var max_id: u64 = 0;
+        while (it.next(io) catch null) |ent| {
+            if (ent.kind != .file) continue;
+            if (std.mem.startsWith(u8, ent.name, "blob_") and std.mem.endsWith(u8, ent.name, ".dat")) {
+                const num_slice = ent.name["blob_".len .. ent.name.len - ".dat".len];
+                const parsed = std.fmt.parseInt(u64, num_slice, 10) catch continue;
+                if (parsed > max_id) max_id = parsed;
+            }
+        }
+        if (max_id >= self.next_id) self.next_id = max_id + 1;
     }
 
     /// 严格持久化序：write -> fsync(blob) -> atomic replace -> fsync(dir) -> 返回 blob_id + sha256
     pub fn writeAtomicWithSha256(self: *BlobStore, io: std.Io, bytes: []const u8, mime: []const u8) !BlobWriteResult {
         _ = mime;
         try std.Io.Dir.cwd().createDirPath(io, self.root_dir);
-        var dir = try std.Io.Dir.cwd().openDir(io, self.root_dir, .{});
+        var dir = try std.Io.Dir.cwd().openDir(io, self.root_dir, .{ .iterate = true });
         defer dir.close(io);
+        self.syncNextIdLocked(io, dir);
 
         const id = self.next_id;
         self.next_id += 1;
@@ -137,6 +155,7 @@ pub const WalWriter = struct {
     parent_dir: std.Io.Dir,
     next_seq: u64 = 1,
     offset: u64 = 0,
+    poisoned: bool = false,
 
     pub fn open(io: std.Io, path: []const u8) !WalWriter {
         const cwd = std.Io.Dir.cwd();
@@ -144,7 +163,7 @@ pub const WalWriter = struct {
         if (!std.mem.eql(u8, parent_sub, ".")) {
             try cwd.createDirPath(io, parent_sub);
         }
-        var parent_dir = try cwd.openDir(io, parent_sub, .{});
+        var parent_dir = try cwd.openDir(io, parent_sub, .{ .iterate = true });
         errdefer parent_dir.close(io);
 
         const base = std.fs.path.basename(path);
@@ -169,33 +188,54 @@ pub const WalWriter = struct {
         self.parent_dir.close(io);
     }
 
-    /// 序列化一行 JSON + CRC32 校验后置字段并强制 fsync(WAL)
+    /// 序列化单行 JSON + CRC32 并强持久落盘（委托给 Group-Commit 批写接口）。
     pub fn appendFsync(self: *WalWriter, io: std.Io, gpa: std.mem.Allocator, rec: WalRecord) !u64 {
-        const seq = if (rec.seq != 0) rec.seq else self.next_seq;
-        if (seq >= self.next_seq) self.next_seq = seq + 1;
+        return self.appendBatchFsync(io, gpa, &.{rec});
+    }
 
+    /// Group-Commit 批写接口：在临时缓冲完成全部 CRC32+JSON 编码，单次写+单次 fdatasync 落盘，失败则毒化 writer 且不推进状态。
+    pub fn appendBatchFsync(self: *WalWriter, io: std.Io, gpa: std.mem.Allocator, records: []const WalRecord) !u64 {
+        if (self.poisoned) return error.WalPoisoned;
+        if (records.len == 0) return self.next_seq -| 1;
+
+        var batch_w: std.Io.Writer.Allocating = .init(gpa);
+        defer batch_w.deinit();
         var body_w: std.Io.Writer.Allocating = .init(gpa);
         defer body_w.deinit();
 
-        try body_w.writer.print(
-            "{{\"schema_ver\":{d},\"seq\":{d},\"branch_generation\":{d},\"kind\":\"{s}\",\"turn_id\":{d},\"step_idx\":{d},\"attempt_id\":{d},\"call_id\":",
-            .{ rec.schema_ver, seq, rec.branch_generation, @tagName(rec.kind), rec.turn_id, rec.step_idx, rec.attempt_id },
-        );
-        try writeJsonString(&body_w.writer, rec.call_id);
-        try body_w.writer.print(",\"payload\":{s}}}", .{rec.payload_json});
+        var staged_next_seq = self.next_seq;
+        var last_seq: u64 = 0;
 
-        const body = body_w.written();
-        const crc = Crc32.hash(body);
+        for (records) |rec| {
+            const seq = if (rec.seq != 0) rec.seq else staged_next_seq;
+            if (seq >= staged_next_seq) staged_next_seq = seq + 1;
+            last_seq = seq;
 
-        var line_w: std.Io.Writer.Allocating = .init(gpa);
-        defer line_w.deinit();
-        try line_w.writer.print("{x:0>8}|{s}\n", .{ crc, body });
-        const line = line_w.written();
+            body_w.clearRetainingCapacity();
+            try body_w.writer.print(
+                "{{\"schema_ver\":{d},\"seq\":{d},\"branch_generation\":{d},\"kind\":\"{s}\",\"turn_id\":{d},\"step_idx\":{d},\"attempt_id\":{d},\"call_id\":",
+                .{ rec.schema_ver, seq, rec.branch_generation, @tagName(rec.kind), rec.turn_id, rec.step_idx, rec.attempt_id },
+            );
+            try writeJsonString(&body_w.writer, rec.call_id);
+            try body_w.writer.print(",\"payload\":{s}}}", .{rec.payload_json});
 
-        try self.file.writePositionalAll(io, line, self.offset);
-        self.offset += line.len;
-        try self.file.sync(io);
-        return seq;
+            const body = body_w.written();
+            const crc = Crc32.hash(body);
+            try batch_w.writer.print("{x:0>8}|{s}\n", .{ crc, body });
+        }
+
+        const staged = batch_w.written();
+        self.file.writePositionalAll(io, staged, self.offset) catch |err| {
+            self.poisoned = true;
+            return err;
+        };
+        syncFileData(io, self.file) catch |err| {
+            self.poisoned = true;
+            return err;
+        };
+        self.offset += staged.len;
+        self.next_seq = staged_next_seq;
+        return last_seq;
     }
 };
 
@@ -309,47 +349,65 @@ pub const WalReader = struct {
         alloc.free(records);
     }
 
-    /// 从最新有效 compaction_checkpoint 起重放并计算 committed_calls vs outcome_unknown calls
+    /// 全日志有序扫描并计算 committed_calls vs outcome_unknown（不跨越 checkpoint 丢失未决派发，只读 submit 不抵消副作用派发）。
     pub fn summarizeReplay(self: *const WalReader, io: std.Io, alloc: std.mem.Allocator) !WalReplaySummary {
         const records = try self.replayRange(io, alloc, 1, std.math.maxInt(usize));
         defer freeReplay(alloc, records);
 
-        var start_idx: usize = 0;
         var latest_compaction_seq: ?u64 = null;
         var latest_prune_seq: ?u64 = null;
-        for (records, 0..) |rec, idx| {
-            if (rec.kind == .compaction_checkpoint) {
-                start_idx = idx;
-                latest_compaction_seq = rec.seq;
-            } else if (rec.kind == .prune_checkpoint) {
-                latest_prune_seq = rec.seq;
-            }
-        }
 
         var committed: std.ArrayList([]u8) = .empty;
         errdefer {
             for (committed.items) |c| alloc.free(c);
             committed.deinit(alloc);
         }
-        var dispatched: std.ArrayList([]u8) = .empty;
+        const PendingDispatch = struct {
+            branch_generation: u32,
+            call_id: []u8,
+        };
+        var pending: std.ArrayList(PendingDispatch) = .empty;
         defer {
-            for (dispatched.items) |d| alloc.free(d);
-            dispatched.deinit(alloc);
+            for (pending.items) |p| alloc.free(p.call_id);
+            pending.deinit(alloc);
         }
 
         var last_seq: u64 = 0;
         var branch_gen: u32 = 0;
         var last_turn_id: u64 = 0;
 
-        for (records[start_idx..]) |rec| {
+        for (records) |rec| {
             last_seq = rec.seq;
             branch_gen = rec.branch_generation;
             if (rec.turn_id > last_turn_id) last_turn_id = rec.turn_id;
 
+            if (rec.kind == .compaction_checkpoint) {
+                latest_compaction_seq = rec.seq;
+            } else if (rec.kind == .prune_checkpoint) {
+                latest_prune_seq = rec.seq;
+            }
+
             if (rec.call_id.len > 0) {
                 if (rec.kind == .tool_dispatched) {
-                    try dispatched.append(alloc, try alloc.dupe(u8, rec.call_id));
+                    try pending.append(alloc, .{
+                        .branch_generation = rec.branch_generation,
+                        .call_id = try alloc.dupe(u8, rec.call_id),
+                    });
                 } else if (rec.kind == .tool_committed) {
+                    const is_read_only = std.mem.indexOf(u8, rec.payload_json, "\"read_only\":true") != null;
+                    if (!is_read_only) {
+                        var match_idx: ?usize = null;
+                        for (pending.items, 0..) |p, pi| {
+                            if (p.branch_generation == rec.branch_generation and std.mem.eql(u8, p.call_id, rec.call_id)) {
+                                match_idx = pi;
+                                break;
+                            }
+                        }
+                        if (match_idx) |mi| {
+                            const rem = pending.orderedRemove(mi);
+                            alloc.free(rem.call_id);
+                        }
+                    }
                     try committed.append(alloc, try alloc.dupe(u8, rec.call_id));
                 }
             }
@@ -360,16 +418,16 @@ pub const WalReader = struct {
             for (unknown.items) |u| alloc.free(u);
             unknown.deinit(alloc);
         }
-        for (dispatched.items) |cid| {
-            var is_committed = false;
-            for (committed.items) |done_cid| {
-                if (std.mem.eql(u8, cid, done_cid)) {
-                    is_committed = true;
+        for (pending.items) |p| {
+            var dup_seen = false;
+            for (unknown.items) |u| {
+                if (std.mem.eql(u8, u, p.call_id)) {
+                    dup_seen = true;
                     break;
                 }
             }
-            if (!is_committed) {
-                try unknown.append(alloc, try alloc.dupe(u8, cid));
+            if (!dup_seen) {
+                try unknown.append(alloc, try alloc.dupe(u8, p.call_id));
             }
         }
 
@@ -388,12 +446,31 @@ pub const WalReader = struct {
 // ════════════════ § 2 内部实现与测试 ════════════════
 
 fn syncDir(dir: std.Io.Dir) !void {
-    const rc = std.os.linux.fsync(dir.handle);
-    switch (std.os.linux.errno(rc)) {
-        .SUCCESS => return,
-        .INVAL, .BADF => return, // tmpfs / virtual dirs that do not support dir fsync
-        else => return error.DirSyncFailed,
+    if (@import("builtin").os.tag != .linux) return;
+    while (true) {
+        const rc = std.os.linux.fsync(dir.handle);
+        switch (std.os.linux.errno(rc)) {
+            .SUCCESS => return,
+            .INTR => continue,
+            .INVAL, .ROFS => return, // tmpfs / read-only fs without dir fsync
+            else => return error.DirSyncFailed,
+        }
     }
+}
+
+fn syncFileData(io: std.Io, file: std.Io.File) !void {
+    if (@import("builtin").os.tag == .linux) {
+        while (true) {
+            const rc = std.os.linux.fdatasync(file.handle);
+            switch (std.os.linux.errno(rc)) {
+                .SUCCESS => return,
+                .INTR => continue,
+                .INVAL, .BADF => return try file.sync(io),
+                else => return error.WalSyncFailed,
+            }
+        }
+    }
+    try file.sync(io);
 }
 
 fn writeJsonString(w: *std.Io.Writer, s: []const u8) !void {
@@ -572,4 +649,53 @@ test "WAL forward compatibility and outcome_unknown replay summary" {
     try std.testing.expectEqualStrings("c_ok", summary.committed_calls[0]);
     try std.testing.expectEqual(@as(usize, 1), summary.unknown_calls.len);
     try std.testing.expectEqualStrings("c_crash", summary.unknown_calls[0]);
+}
+
+test "WAL appendBatchFsync, pre-checkpoint unknown preservation, and BlobStore reopen ID monotonicity" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const blob_dir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "blobs" });
+    defer gpa.free(blob_dir);
+
+    {
+        var b1 = BlobStore.init(blob_dir);
+        const id1 = try b1.writeAtomic(io, "first-blob", "text/plain");
+        try std.testing.expectEqual(@as(u64, 1), id1);
+    }
+    {
+        var b2 = BlobStore.init(blob_dir);
+        const id2 = try b2.writeAtomic(io, "second-blob", "text/plain");
+        try std.testing.expectEqual(@as(u64, 2), id2);
+        const old = try b2.readImmutable(io, gpa, 1);
+        defer gpa.free(old);
+        try std.testing.expectEqualStrings("first-blob", old);
+    }
+
+    const wal_path = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "batch.wal" });
+    defer gpa.free(wal_path);
+
+    {
+        var w = try WalWriter.open(io, wal_path);
+        defer w.deinit(io);
+        const last = try w.appendBatchFsync(io, gpa, &.{
+            .{ .seq = 0, .kind = .turn_accepted, .turn_id = 1 },
+            .{ .seq = 0, .kind = .tool_dispatched, .turn_id = 1, .call_id = "side_before_cp" },
+            .{ .seq = 0, .kind = .compaction_checkpoint, .turn_id = 1 },
+            .{ .seq = 0, .kind = .tool_committed, .turn_id = 1, .call_id = "side_before_cp", .payload_json = "{\"read_only\":true}" },
+        });
+        try std.testing.expectEqual(@as(u64, 4), last);
+        try std.testing.expectEqual(@as(u64, 5), w.next_seq);
+    }
+
+    const reader = WalReader.init(wal_path);
+    try std.testing.expectEqual(WalHealth.healthy, try reader.auditHealth(io, gpa));
+    var summary = try reader.summarizeReplay(io, gpa);
+    defer summary.deinit(gpa);
+    try std.testing.expectEqual(@as(u64, 4), summary.last_seq);
+    try std.testing.expectEqual(@as(?u64, 3), summary.latest_compaction_seq);
+    try std.testing.expectEqual(@as(usize, 1), summary.unknown_calls.len);
+    try std.testing.expectEqualStrings("side_before_cp", summary.unknown_calls[0]);
 }

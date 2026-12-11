@@ -137,17 +137,17 @@ test "E2E Tracer Bullet: zbit run --json binary -> mock SSE -> read tool -> WAL 
     try std.testing.expect(std.mem.indexOf(u8, result.stdout, "\"type\":\"turn_stats\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, result.stdout, "\"type\":\"done\"") != null);
 
-    // Verify WAL on disk is healthy and contains all 6 records:
-    // turn_accepted, step_assistant(0), tool_dispatched, tool_committed, step_assistant(1), turn_end
+    // Verify WAL on disk is healthy and contains all 5 records:
+    // turn_accepted, step_assistant(0), tool_committed(read_only), step_assistant(1), turn_end
+    // (pure read-only built-in `read` skips the pre-dispatch barrier).
     const wal_reader = store.WalReader.init(wal_path);
     try std.testing.expectEqual(store.WalHealth.healthy, try wal_reader.auditHealth(io, gpa));
     const records = try wal_reader.replayRange(io, gpa, 1, 32);
     defer store.WalReader.freeReplay(gpa, records);
-    try std.testing.expectEqual(@as(usize, 6), records.len);
+    try std.testing.expectEqual(@as(usize, 5), records.len);
     try std.testing.expectEqual(store.WalRecordKind.turn_accepted, records[0].kind);
     try std.testing.expectEqual(store.WalRecordKind.step_assistant, records[1].kind);
-    try std.testing.expectEqual(store.WalRecordKind.tool_dispatched, records[2].kind);
-    try std.testing.expectEqual(store.WalRecordKind.tool_committed, records[3].kind);
-    try std.testing.expectEqual(store.WalRecordKind.step_assistant, records[4].kind);
-    try std.testing.expectEqual(store.WalRecordKind.turn_end, records[5].kind);
+    try std.testing.expectEqual(store.WalRecordKind.tool_committed, records[2].kind);
+    try std.testing.expectEqual(store.WalRecordKind.step_assistant, records[3].kind);
+    try std.testing.expectEqual(store.WalRecordKind.turn_end, records[4].kind);
 }

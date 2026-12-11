@@ -3,6 +3,7 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const strip = b.option(bool, "strip", "Strip debug symbols from release binaries") orelse (optimize == .fast or optimize == .small);
 
     const vaxis_dep = b.dependency("vaxis", .{
         .target = target,
@@ -28,6 +29,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = strip,
         .imports = &.{
             .{ .name = "vaxis", .module = vaxis_mod },
         },
@@ -63,6 +65,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("bench/bench.zig"),
             .target = target,
             .optimize = optimize,
+            .strip = strip,
             .imports = &.{
                 .{ .name = "zbit", .module = main_mod },
             },
