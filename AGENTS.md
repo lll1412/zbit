@@ -27,9 +27,11 @@ Encapsulated `src/tui/*.zig` submodules (behind the `src/tui.zig` facade; extern
 - `tui/state.zig` -> `theme.zig`, `markdown.zig`, `composer.zig`, `chrome_data.zig`, `vaxis`
 - `tui/rpc.zig` -> `../serve.zig`, `theme.zig`, `markdown.zig`, `composer.zig`, `state.zig`, `chrome_data.zig`
 - `tui/diff.zig` -> `vaxis`, `theme.zig`
+- `tui/state.zig` -> `theme.zig`, `markdown.zig`, `composer.zig`, `diff.zig`, `chrome_data.zig`, `vaxis`
+- `tui/rpc.zig` -> `../serve.zig`, `theme.zig`, `markdown.zig`, `composer.zig`, `state.zig`, `chrome_data.zig`
 - `tui/layout.zig` -> `../mem.zig`, `theme.zig`, `markdown.zig`, `composer.zig`, `state.zig`
 - `tui/input.zig` -> `vaxis`, `../serve.zig`, `theme.zig`, `markdown.zig`, `composer.zig`, `state.zig`, `rpc.zig`
-- `tui/render.zig` -> `vaxis`, `theme.zig`, `markdown.zig`, `composer.zig`, `state.zig`, `layout.zig`, `chrome.zig`
+- `tui/render.zig` -> `vaxis`, `theme.zig`, `markdown.zig`, `composer.zig`, `state.zig`, `layout.zig`, `diff.zig`, `chrome.zig`
 - `tui/chrome_tests.zig` -> `vaxis`, `../serve.zig`, `theme.zig`, `state.zig`, `rpc.zig`, `render.zig`, `chrome_data.zig`
 - `tui/tests.zig` -> `vaxis`, `../mem.zig`, `../serve.zig`, and `tui/*` implementation submodules (no dependency on `../tui.zig`)
 

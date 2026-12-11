@@ -7,6 +7,7 @@ const theme = @import("theme.zig");
 const md_mod = @import("markdown.zig");
 const comp = @import("composer.zig");
 const chrome_data = @import("chrome_data.zig");
+const diff_mod = @import("diff.zig");
 
 const ThemeMode = theme.ThemeMode;
 const TurnFoldMode = theme.TurnFoldMode;
@@ -440,6 +441,43 @@ pub const PendingApproval = struct {
     }
 };
 
+/// Preview (diff or full command) attached to the current approval request. Owns its own arena;
+/// matched to a PendingApproval by `approval_id`, so stale data is ignored once the approval changes.
+pub const ApprovalPreview = struct {
+    arena: ?std.heap.ArenaAllocator = null,
+    approval_id: u64 = 0,
+    preview: ?diff_mod.Preview = null,
+    /// `t`: invert the automatic unified/split choice.
+    split_toggled: bool = false,
+    /// `f`: fullscreen preview; scroll applies in fullscreen only.
+    fullscreen: bool = false,
+    scroll: usize = 0,
+
+    pub fn clear(self: *ApprovalPreview) void {
+        if (self.arena) |*a| a.deinit();
+        self.* = .{};
+    }
+
+    /// `v` is borrowed_in_cb (copied into the owned arena); null or malformed previews leave no preview.
+    pub fn set(self: *ApprovalPreview, alloc: std.mem.Allocator, id: u64, v: ?std.json.Value) void {
+        self.clear();
+        self.approval_id = id;
+        const val = v orelse return;
+        self.arena = std.heap.ArenaAllocator.init(alloc);
+        self.preview = diff_mod.parsePreviewValue(self.arena.?.allocator(), val) catch null;
+        if (self.preview == null) {
+            self.arena.?.deinit();
+            self.arena = null;
+        }
+    }
+
+    pub fn forApproval(self: *const ApprovalPreview, id: u64) ?*const diff_mod.Preview {
+        if (self.approval_id != id) return null;
+        if (self.preview) |*p| return p;
+        return null;
+    }
+};
+
 pub const PendingQuestion = struct {
     question_id_buf: [32]u8 = @splat(0),
     question_id_len: usize = 0,
@@ -491,6 +529,7 @@ pub const TuiAppState = struct {
     at_popup_vp: ListViewport = .{},
     at_popup_dismissed: bool = false,
     pending_approval: ?PendingApproval = null,
+    approval_preview: ApprovalPreview = .{},
     pending_question: ?PendingQuestion = null,
     rewind_panel_open: bool = false,
     rewind_step: RewindStep = .pick_turn,
@@ -639,6 +678,7 @@ pub const TuiAppState = struct {
         if (self.local_tz) |*tz| tz.deinit();
         self.chrome.deinit(alloc);
         if (self.pending_question) |*pq| pq.deinit(alloc);
+        self.approval_preview.clear();
         self.clearSessions(alloc);
         self.sessions.deinit(alloc);
         self.clearCustomCommands(alloc);

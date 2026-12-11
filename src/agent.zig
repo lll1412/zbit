@@ -214,13 +214,29 @@ pub const EventPayload = union(enum) {
     reasoning_delta: []const u8,
     attempt_discarded: struct { attempt_id: u64, reason: llm.DiscardReason },
     tool_start: struct { call_id: []const u8, name: []const u8, args_summary: []const u8 = "" },
-    tool_end: struct { call_id: []const u8, name: []const u8, args_summary: []const u8 = "", content: []const u8, is_error: bool },
+    tool_end: struct {
+        call_id: []const u8,
+        name: []const u8,
+        args_summary: []const u8 = "",
+        content: []const u8,
+        is_error: bool,
+        duration_ms: ?u64 = null,
+        exit_code: ?i32 = null,
+        output_truncated: bool = false,
+        output_total_lines: ?u32 = null,
+        /// Pre-serialized display object (diff / todo); empty when absent.
+        display_json: []const u8 = "",
+    },
+    /// Broadcast after each successful todo tool call; items_json is `[{"text":..,"status":..}]`.
+    todo_updated: struct { items_json: []const u8 },
     approval_required: struct {
         approval_id: u64,
         tool_name: []const u8,
         args_summary: []const u8 = "",
         is_escalation: bool = false,
         reason: []const u8 = "",
+        /// Pre-serialized preview object (diff or command); empty when absent.
+        preview_json: []const u8 = "",
     },
     question_required: struct {
         question_id: []const u8,
@@ -1966,11 +1982,14 @@ pub const Session = struct {
                 l0.free(te.name);
                 if (te.args_summary.len > 0) l0.free(te.args_summary);
                 l0.free(te.content);
+                if (te.display_json.len > 0) l0.free(te.display_json);
             },
+            .todo_updated => |tu| l0.free(tu.items_json),
             .approval_required => |ar| {
                 l0.free(ar.tool_name);
                 if (ar.args_summary.len > 0) l0.free(ar.args_summary);
                 if (ar.reason.len > 0) l0.free(ar.reason);
+                if (ar.preview_json.len > 0) l0.free(ar.preview_json);
             },
             .question_required => |qr| {
                 l0.free(qr.question_id);
@@ -2995,13 +3014,20 @@ fn emitEvent(self: *Session, payload: EventPayload) !void {
             .args_summary = if (te.args_summary.len > 0) try l0.dupe(u8, te.args_summary) else "",
             .content = try l0.dupe(u8, te.content),
             .is_error = te.is_error,
+            .duration_ms = te.duration_ms,
+            .exit_code = te.exit_code,
+            .output_truncated = te.output_truncated,
+            .output_total_lines = te.output_total_lines,
+            .display_json = if (te.display_json.len > 0) try l0.dupe(u8, te.display_json) else "",
         } },
+        .todo_updated => |tu| .{ .todo_updated = .{ .items_json = try l0.dupe(u8, tu.items_json) } },
         .approval_required => |ar| .{ .approval_required = .{
             .approval_id = ar.approval_id,
             .tool_name = try l0.dupe(u8, ar.tool_name),
             .args_summary = if (ar.args_summary.len > 0) try l0.dupe(u8, ar.args_summary) else "",
             .is_escalation = ar.is_escalation,
             .reason = if (ar.reason.len > 0) try l0.dupe(u8, ar.reason) else "",
+            .preview_json = if (ar.preview_json.len > 0) try l0.dupe(u8, ar.preview_json) else "",
         } },
         .question_required => |qr| .{ .question_required = .{
             .question_id = try l0.dupe(u8, qr.question_id),
@@ -3469,12 +3495,15 @@ fn awaitInteractiveApproval(
     }
     self.interact_mutex.unlock(self.io);
 
+    // In-memory preview (diff / full command); never writes the file. Failures just omit the preview.
+    const preview_json: []const u8 = (tools.buildApprovalPreviewJson(self.io, l2, tool_name, args_json) catch null) orelse "";
     try emitEvent(self, .{ .approval_required = .{
         .approval_id = aid,
         .tool_name = tool_name,
         .args_summary = args_summary,
         .is_escalation = is_escalation,
         .reason = reason,
+        .preview_json = preview_json,
     } });
 
     if (!self.cfg.interactive_mode) {
@@ -4415,7 +4444,15 @@ fn executeToolBatch(
                 .args_summary = m.sum,
                 .content = res.content,
                 .is_error = res.is_error,
+                .duration_ms = res.duration_ms,
+                .exit_code = res.exit_code,
+                .output_truncated = res.output_truncated,
+                .output_total_lines = res.output_total_lines,
+                .display_json = res.display_json,
             } });
+            if (!res.is_error and res.todo_items_json.len > 0) {
+                try emitEvent(self, .{ .todo_updated = .{ .items_json = res.todo_items_json } });
+            }
             try appendToolHistoryAndSegmentWithSummary(self, turn_id, step_idx, res.call_id, res.name, m.sum, res.is_error, res.content);
             try step_outcomes.append(l2, .{ .name = res.name, .args_json = m.args, .is_error = res.is_error });
 

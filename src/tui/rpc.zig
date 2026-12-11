@@ -1243,6 +1243,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                 const reason = if (p.get("reason")) |rv| if (rv == .string) rv.string else "" else "";
                 state.pending_approval = PendingApproval.init(aid, tname, args_sum, is_esc, reason);
                 state.chrome.requestNotify(.approval);
+                state.approval_preview.set(l0, aid, p.get("preview"));
                 state.setNotice(if (is_esc) "escalation required" else "approval required");
             } else if (std.mem.eql(u8, ev_type, "question_required")) {
                 try flushStreamPacer(l0, state);
