@@ -189,3 +189,41 @@ test "config/get hydrates tui_notify and version" {
     try std.testing.expectEqualStrings("0.3.1", h.state.chrome.version());
     try std.testing.expectEqual(theme.ThemeMode.system, h.state.theme_mode);
 }
+
+test "help tab documents the new keys" {
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa, std.testing.io, 100, 40);
+    defer h.deinit();
+    h.state.panel.open = true;
+    h.state.panel.tab = .help;
+    h.state.panel.fixed_height = 36;
+    try h.render();
+    for ([_][]const u8{ "Ctrl+O", "Alt+↑/↓", "Ctrl+G", "Alt+Enter", "Toggle unified / split" }) |needle| {
+        try std.testing.expect(try h.screenHas(needle));
+    }
+}
+
+test "narrow panel keeps all tab numbers and a footer hint" {
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa, std.testing.io, 40, 16);
+    defer h.deinit();
+    h.state.panel.open = true;
+    h.state.panel.tab = .status;
+    try h.render();
+    try std.testing.expect(try h.screenHas(" 1 "));
+    try std.testing.expect(try h.screenHas(" 5 "));
+    try std.testing.expect(try h.screenHas("4 status"));
+    try std.testing.expect(try h.screenHas("Esc"));
+}
+
+test "status tab shows Plan section first when todos exist" {
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa, std.testing.io, 100, 30);
+    defer h.deinit();
+    try h.state.chrome.setTodo(gpa, &.{ "one", "two" }, &.{ .done, .pending });
+    h.state.panel.open = true;
+    h.state.panel.tab = .status;
+    try h.render();
+    try std.testing.expect(try h.screenHas("── Plan (1/2) ──"));
+    try std.testing.expect(try h.screenHas("☑ one"));
+}

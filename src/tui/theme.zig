@@ -72,6 +72,19 @@ pub const ThemeTokens = struct {
     border: vaxis.Color,
     selection_bg: vaxis.Color,
 
+    /// Foreground for text drawn on an `accent` background. Explicit themes use the canvas color; `system`
+    /// has no canvas color, so pick black/white by accent luminance (>= 4.5:1 for any accent).
+    pub fn onAccent(self: ThemeTokens) vaxis.Color {
+        if (self.mode != .system) return self.bg_canvas;
+        return switch (self.accent) {
+            .rgb => |a| if (contrastRatio(a, .{ 0, 0, 0 }) >= contrastRatio(a, .{ 255, 255, 255 }))
+                vaxis.Color.rgbFromUint(0x000000)
+            else
+                vaxis.Color.rgbFromUint(0xFFFFFF),
+            else => .default,
+        };
+    }
+
     pub fn thinkingStyle(self: ThemeTokens) vaxis.Style {
         return .{
             .fg = self.fg_muted,
