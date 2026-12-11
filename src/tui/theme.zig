@@ -1,0 +1,622 @@
+//! tui/theme.zig — Theme tokens, layout telemetry constants, terminal text sanitation, and UTF-8 width/wrapping helpers.
+
+const std = @import("std");
+const vaxis = @import("vaxis");
+
+pub const ThemeMode = enum {
+    dark,
+    light,
+    no_color,
+};
+
+pub const TurnFoldMode = enum {
+    auto,
+    all,
+    off,
+
+    pub fn next(self: TurnFoldMode) TurnFoldMode {
+        return switch (self) {
+            .auto => .all,
+            .all => .off,
+            .off => .auto,
+        };
+    }
+
+    pub fn fromStr(s: []const u8) ?TurnFoldMode {
+        if (std.mem.eql(u8, s, "auto")) return .auto;
+        if (std.mem.eql(u8, s, "all")) return .all;
+        if (std.mem.eql(u8, s, "off")) return .off;
+        return null;
+    }
+};
+
+pub const ViewMode = enum {
+    compact,
+    normal,
+    verbose,
+
+    pub fn next(self: ViewMode) ViewMode {
+        return switch (self) {
+            .compact => .normal,
+            .normal => .verbose,
+            .verbose => .compact,
+        };
+    }
+
+    pub fn fromStr(s: []const u8) ?ViewMode {
+        if (std.mem.eql(u8, s, "compact")) return .compact;
+        if (std.mem.eql(u8, s, "normal")) return .normal;
+        if (std.mem.eql(u8, s, "verbose")) return .verbose;
+        return null;
+    }
+};
+
+pub const ThemeTokens = struct {
+    mode: ThemeMode,
+    bg_canvas: vaxis.Color,
+    bg_surface: vaxis.Color,
+    bg_card: vaxis.Color,
+    fg_primary: vaxis.Color,
+    fg_secondary: vaxis.Color,
+    fg_muted: vaxis.Color,
+    accent: vaxis.Color,
+    code_keyword: vaxis.Color,
+    code_string: vaxis.Color,
+    code_number: vaxis.Color,
+    link: vaxis.Color,
+    ok: vaxis.Color,
+    warn: vaxis.Color,
+    err: vaxis.Color,
+    border: vaxis.Color,
+    selection_bg: vaxis.Color,
+
+    pub fn thinkingStyle(self: ThemeTokens) vaxis.Style {
+        return .{
+            .fg = self.fg_muted,
+            .bg = self.bg_canvas,
+            .dim = true,
+            .italic = true,
+        };
+    }
+
+    pub fn primaryStyle(self: ThemeTokens) vaxis.Style {
+        return .{
+            .fg = self.fg_primary,
+            .bg = self.bg_canvas,
+        };
+    }
+
+    pub fn barStyle(self: ThemeTokens) vaxis.Style {
+        return .{
+            .fg = self.fg_secondary,
+            .bg = self.bg_surface,
+        };
+    }
+
+    pub fn cardStyle(self: ThemeTokens) vaxis.Style {
+        return .{
+            .fg = self.fg_primary,
+            .bg = self.bg_card,
+        };
+    }
+};
+
+pub fn resolveTheme(requested: ThemeMode, no_color_env: bool) ThemeMode {
+    if (no_color_env) return .no_color;
+    return requested;
+}
+
+pub fn themeTokens(mode: ThemeMode) ThemeTokens {
+    return switch (mode) {
+        .dark => .{
+            .mode = .dark,
+            .bg_canvas = vaxis.Color.rgbFromUint(0x0F0F10),
+            .bg_surface = vaxis.Color.rgbFromUint(0x171719),
+            .bg_card = vaxis.Color.rgbFromUint(0x1F1F22),
+            .fg_primary = vaxis.Color.rgbFromUint(0xF4F4F5),
+            .fg_secondary = vaxis.Color.rgbFromUint(0xA1A1AA),
+            .fg_muted = vaxis.Color.rgbFromUint(0x71717A),
+            .accent = vaxis.Color.rgbFromUint(0xFFFFFF),
+            .code_keyword = vaxis.Color.rgbFromUint(0xC084FC),
+            .code_string = vaxis.Color.rgbFromUint(0x86EFAC),
+            .code_number = vaxis.Color.rgbFromUint(0xFCD34D),
+            .link = vaxis.Color.rgbFromUint(0x60A5FA),
+            .ok = vaxis.Color.rgbFromUint(0x4ADE80),
+            .warn = vaxis.Color.rgbFromUint(0xFBBF24),
+            .err = vaxis.Color.rgbFromUint(0xF87171),
+            .border = vaxis.Color.rgbFromUint(0x2E2E33),
+            .selection_bg = vaxis.Color.rgbFromUint(0x2B2B31),
+        },
+        .light => .{
+            .mode = .light,
+            .bg_canvas = vaxis.Color.rgbFromUint(0xFFFFFF),
+            .bg_surface = vaxis.Color.rgbFromUint(0xF4F4F5),
+            .bg_card = vaxis.Color.rgbFromUint(0xEBECEF),
+            .fg_primary = vaxis.Color.rgbFromUint(0x111113),
+            .fg_secondary = vaxis.Color.rgbFromUint(0x52525B),
+            .fg_muted = vaxis.Color.rgbFromUint(0x71717A),
+            .accent = vaxis.Color.rgbFromUint(0x09090B),
+            .code_keyword = vaxis.Color.rgbFromUint(0x7C3AED),
+            .code_string = vaxis.Color.rgbFromUint(0x15803D),
+            .code_number = vaxis.Color.rgbFromUint(0xB45309),
+            .link = vaxis.Color.rgbFromUint(0x2563EB),
+            .ok = vaxis.Color.rgbFromUint(0x16A34A),
+            .warn = vaxis.Color.rgbFromUint(0xD97706),
+            .err = vaxis.Color.rgbFromUint(0xDC2626),
+            .border = vaxis.Color.rgbFromUint(0xD4D4D8),
+            .selection_bg = vaxis.Color.rgbFromUint(0xDCDCE1),
+        },
+        .no_color => .{
+            .mode = .no_color,
+            .bg_canvas = .default,
+            .bg_surface = .default,
+            .bg_card = .default,
+            .fg_primary = .default,
+            .fg_secondary = .default,
+            .fg_muted = .default,
+            .accent = .default,
+            .code_keyword = .default,
+            .code_string = .default,
+            .code_number = .default,
+            .link = .default,
+            .ok = .default,
+            .warn = .default,
+            .err = .default,
+            .border = .default,
+            .selection_bg = .default,
+        },
+    };
+}
+
+pub const ListViewport = struct {
+    selected: usize = 0,
+    scroll_offset: usize = 0,
+    total_items: usize = 0,
+
+    pub fn ensureVisible(self: *ListViewport, visible_rows: usize) void {
+        if (self.total_items == 0) {
+            self.selected = 0;
+            self.scroll_offset = 0;
+            return;
+        }
+        if (self.selected >= self.total_items) {
+            self.selected = self.total_items - 1;
+        }
+        if (visible_rows == 0) return;
+
+        if (self.selected < self.scroll_offset) {
+            self.scroll_offset = self.selected;
+        } else if (self.selected >= self.scroll_offset + visible_rows) {
+            self.scroll_offset = self.selected + 1 - visible_rows;
+        }
+
+        if (self.total_items <= visible_rows) {
+            self.scroll_offset = 0;
+        } else if (self.scroll_offset > self.total_items - visible_rows) {
+            self.scroll_offset = self.total_items - visible_rows;
+        }
+    }
+
+    /// 按实际渲染单元格行数（item_heights[i]）夹紧视口，适应展开尾行与 CJK 折行。
+    pub fn ensureVisibleWeighted(self: *ListViewport, item_heights: []const usize, visible_rows: usize) void {
+        self.total_items = item_heights.len;
+        if (self.total_items == 0) {
+            self.selected = 0;
+            self.scroll_offset = 0;
+            return;
+        }
+        if (self.selected >= self.total_items) {
+            self.selected = self.total_items - 1;
+        }
+        if (visible_rows == 0) return;
+
+        if (self.selected < self.scroll_offset) {
+            self.scroll_offset = self.selected;
+            return;
+        }
+
+        // 确保从 scroll_offset 到 selected（含）的总单元格行数不超过 visible_rows
+        while (self.scroll_offset < self.selected) {
+            var rows: usize = 0;
+            var i = self.scroll_offset;
+            while (i <= self.selected) : (i += 1) {
+                rows += @max(@as(usize, 1), item_heights[i]);
+            }
+            if (rows <= visible_rows) break;
+            self.scroll_offset += 1;
+        }
+    }
+
+    pub fn moveUp(self: *ListViewport, visible_rows: usize) void {
+        if (self.selected > 0) self.selected -= 1;
+        self.ensureVisible(visible_rows);
+    }
+
+    pub fn moveDown(self: *ListViewport, visible_rows: usize) void {
+        if (self.total_items > 0 and self.selected + 1 < self.total_items) {
+            self.selected += 1;
+        }
+        self.ensureVisible(visible_rows);
+    }
+
+    pub fn moveUpWrap(self: *ListViewport, visible_rows: usize) void {
+        if (self.total_items == 0) {
+            self.selected = 0;
+            self.scroll_offset = 0;
+            return;
+        }
+        if (self.selected > 0) {
+            self.selected -= 1;
+        } else {
+            self.selected = self.total_items - 1;
+        }
+        self.ensureVisible(visible_rows);
+    }
+
+    pub fn moveDownWrap(self: *ListViewport, visible_rows: usize) void {
+        if (self.total_items == 0) {
+            self.selected = 0;
+            self.scroll_offset = 0;
+            return;
+        }
+        if (self.selected + 1 < self.total_items) {
+            self.selected += 1;
+        } else {
+            self.selected = 0;
+        }
+        self.ensureVisible(visible_rows);
+    }
+
+    pub fn scrollBy(self: *ListViewport, delta: isize, visible_rows: usize) void {
+        if (self.total_items <= visible_rows) {
+            self.scroll_offset = 0;
+            return;
+        }
+        const max_off = self.total_items - visible_rows;
+        if (delta < 0) {
+            const dec: usize = @intCast(-delta);
+            self.scroll_offset = if (self.scroll_offset > dec) self.scroll_offset - dec else 0;
+        } else {
+            const inc: usize = @intCast(delta);
+            self.scroll_offset = @min(max_off, self.scroll_offset + inc);
+        }
+    }
+};
+
+pub const Layout = struct {
+    pub const min_width: u16 = 20;
+    pub const min_height: u16 = 4;
+    pub const top_bar_rows: u16 = 0;
+    pub const bottom_bar_rows: u16 = 1;
+    pub const composer_rows: u16 = 1;
+    pub const composer_max_rows: u16 = 5;
+    pub const composer_bottom_gap: u16 = 1;
+    pub const composer_top_gap: u16 = 1;
+    pub const composer_pad_y: u16 = 1;
+    pub const composer_pad_min_height: u16 = 12;
+    pub const composer_gap_min_height: u16 = 10;
+    pub const normal_tool_preview_lines: usize = 3;
+    pub const auto_fold_keep_recent_turns: usize = 2;
+    pub const chrome_rows: u16 = top_bar_rows + composer_rows + bottom_bar_rows;
+    pub const composer_margin_x: u16 = 2;
+    pub const min_margin_width: u16 = 10;
+    pub const composer_prompt: []const u8 = " > ";
+    pub const composer_cont_prompt: []const u8 = " · ";
+    pub const composer_prompt_cols: usize = 3;
+    pub const timeline_col_offset: u16 = 2;
+    pub const panel_min_screen_height: u16 = 6;
+    pub const panel_height: u16 = 18;
+    pub const panel_border_rows: u16 = 2;
+    pub const slash_popup_max_rows: usize = 6;
+    pub const slash_popup_min_screen_height: u16 = 6;
+    pub const at_popup_max_rows: usize = 6;
+    pub const at_popup_candidates_cap: usize = 512;
+    pub const prompt_history_max: usize = 64;
+    pub const batch_drain_max_events: usize = 64;
+    pub const frame_interval_ns: i96 = 16 * std.time.ns_per_ms;
+    pub const frame_tick_ms: i64 = 16;
+    pub const idle_tick_ms: i64 = 64;
+    pub const shimmer_tick_divisor: u8 = 7;
+    pub const max_code_tokens_per_line: usize = 128;
+    pub const max_inline_spans_per_line: usize = 64;
+    pub const queue_visible_rows: usize = 4;
+    pub const fallback_page_rows: usize = 10;
+    pub const page_scroll_step: isize = 5;
+    pub const mouse_scroll_step: isize = 3;
+};
+
+pub const Telemetry = struct {
+    pub const default_context_window: u32 = 262_144;
+    pub const default_max_output_tokens: u32 = 32_768;
+    pub const fallback_model_ctx: u32 = 128_000;
+    pub const fallback_model_out: u32 = 16_384;
+    pub const live_tps_min_ms: i64 = 50;
+    pub const bytes_per_token: usize = 4;
+};
+
+pub const Unicode = struct {
+    pub const ascii_space: u21 = 0x20;
+    pub const ascii_del: u21 = 0x7F;
+    pub const kitty_pua_start: u21 = 0xE000;
+    pub const kitty_pua_end: u21 = 0xF8FF;
+    pub const max_scalar: u21 = 0x10FFFF;
+};
+
+pub const DefaultStrings = struct {
+    pub const model: []const u8 = "qwen-35b";
+    pub const base_url: []const u8 = "http://127.0.0.1:8083/v1";
+    pub const redacted_key: []const u8 = "sk-***REDACTED***";
+    pub const unset_key: []const u8 = "(not set)";
+};
+
+pub fn nowTuiMs(io: std.Io) i64 {
+    return @intCast(@divTrunc(std.Io.Timestamp.now(io, .awake).nanoseconds, std.time.ns_per_ms));
+}
+
+pub fn sanitizeTerminalText(alloc: std.mem.Allocator, input: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+
+    var i: usize = 0;
+    while (i < input.len) {
+        const b = input[i];
+        if (b == 0x1b) {
+            i += 1;
+            if (i < input.len) {
+                if (input[i] == '[') {
+                    // Skip CSI sequence until final byte 0x40..0x7E
+                    i += 1;
+                    while (i < input.len and (input[i] < 0x40 or input[i] > 0x7E)) : (i += 1) {}
+                    if (i < input.len) i += 1;
+                } else if (input[i] == ']') {
+                    // Skip OSC sequence until BEL (0x07) or ST (ESC \)
+                    i += 1;
+                    while (i < input.len) {
+                        if (input[i] == 0x07) {
+                            i += 1;
+                            break;
+                        }
+                        if (input[i] == 0x1b and i + 1 < input.len and input[i + 1] == '\\') {
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if (b < 0x20 and b != '\n' and b != '\t') {
+            i += 1;
+            continue;
+        }
+        if (b == 0x7f) {
+            i += 1;
+            continue;
+        }
+        try out.append(alloc, b);
+        i += 1;
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+pub fn isPrintableUnicodeScalar(cp: u21) bool {
+    if (cp < Unicode.ascii_space or cp == Unicode.ascii_del) return false;
+    if (cp >= Unicode.kitty_pua_start and cp <= Unicode.kitty_pua_end) return false;
+    if (cp > Unicode.max_scalar) return false;
+    return true;
+}
+
+pub fn isAllowedInlineByte(b: u8) bool {
+    return b >= Unicode.ascii_space and b != Unicode.ascii_del;
+}
+
+pub fn isWhitespace(c: u8) bool {
+    return c == ' ' or c == '\t' or c == '\n' or c == '\r';
+}
+
+pub fn formatCompactTokens(buf: []u8, count: u64) []const u8 {
+    var w: std.Io.Writer = .fixed(buf);
+    if (count < 1000) {
+        w.print("{d}", .{count}) catch {};
+    } else if (count < 100_000) {
+        const whole_k = count / 1000;
+        const tenths = (count % 1000) / 100;
+        if (tenths > 0) {
+            w.print("{d}.{d}k", .{ whole_k, tenths }) catch {};
+        } else {
+            w.print("{d}k", .{whole_k}) catch {};
+        }
+    } else {
+        w.print("{d}k", .{count / 1000}) catch {};
+    }
+    return buf[0..w.end];
+}
+
+pub fn formatDurationCompact(buf: []u8, dur_ms: u64) []const u8 {
+    var w: std.Io.Writer = .fixed(buf);
+    if (dur_ms < 60_000) {
+        const secs = dur_ms / 1000;
+        const tenths = (dur_ms % 1000) / 100;
+        w.print("{d}.{d}s", .{ secs, tenths }) catch {};
+    } else {
+        const mins = dur_ms / 60_000;
+        const secs = (dur_ms % 60_000) / 1000;
+        w.print("{d}m {d}s", .{ mins, secs }) catch {};
+    }
+    return buf[0..w.end];
+}
+
+pub fn formatProgressBar(buf: []u8, pct: u32, width: usize) []const u8 {
+    const w = @min(width, buf.len / 3);
+    const clamped = @min(@as(u32, 100), pct);
+    const filled: usize = (@as(usize, clamped) * w + 50) / 100;
+    var pos: usize = 0;
+    for (0..w) |idx| {
+        const ch: []const u8 = if (idx < filled) "█" else "░";
+        @memcpy(buf[pos .. pos + 3], ch);
+        pos += 3;
+    }
+    return buf[0..pos];
+}
+
+pub fn mixRgbColor(base: vaxis.Color, hi: vaxis.Color, num: u32, den: u32) vaxis.Color {
+    if (den == 0 or num == 0) return base;
+    const clamped = @min(num, den);
+    switch (base) {
+        .rgb => |b| switch (hi) {
+            .rgb => |h| {
+                const r: u8 = @intCast((@as(u32, b[0]) * (den - clamped) + @as(u32, h[0]) * clamped) / den);
+                const g: u8 = @intCast((@as(u32, b[1]) * (den - clamped) + @as(u32, h[1]) * clamped) / den);
+                const bl: u8 = @intCast((@as(u32, b[2]) * (den - clamped) + @as(u32, h[2]) * clamped) / den);
+                return .{ .rgb = .{ r, g, bl } };
+            },
+            else => return base,
+        },
+        else => return base,
+    }
+}
+
+pub fn codepointDisplayWidth(cp: u21) usize {
+    if (cp < 0x20 or cp == 0x7F) return 0;
+    if ((cp >= 0x0300 and cp <= 0x036F) or (cp >= 0x200B and cp <= 0x200F) or (cp >= 0xFE00 and cp <= 0xFE0F)) return 0;
+    if ((cp >= 0x1100 and cp <= 0x115F) or
+        (cp >= 0x2E80 and cp <= 0x9FFF) or
+        (cp >= 0xAC00 and cp <= 0xD7AF) or
+        (cp >= 0xF900 and cp <= 0xFAFF) or
+        (cp >= 0xFE10 and cp <= 0xFE6F) or
+        (cp >= 0xFF01 and cp <= 0xFF60) or
+        (cp >= 0xFFE0 and cp <= 0xFFE6) or
+        cp >= 0x1F300)
+    {
+        return 2;
+    }
+    return 1;
+}
+
+pub fn utf8DisplayWidth(s: []const u8) usize {
+    var cols: usize = 0;
+    var i: usize = 0;
+    while (i < s.len) {
+        const seq_len = std.unicode.utf8ByteSequenceLength(s[i]) catch {
+            cols += 1;
+            i += 1;
+            continue;
+        };
+        if (i + seq_len > s.len) {
+            cols += 1;
+            break;
+        }
+        const cp = std.unicode.utf8Decode(s[i .. i + seq_len]) catch {
+            cols += 1;
+            i += 1;
+            continue;
+        };
+        cols += codepointDisplayWidth(cp);
+        i += seq_len;
+    }
+    return cols;
+}
+
+pub fn wrapTextToWidth(alloc: std.mem.Allocator, text: []const u8, max_cols: usize) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    errdefer out.deinit(alloc);
+
+    if (text.len == 0 or max_cols == 0) {
+        try out.append(alloc, text);
+        return out.toOwnedSlice(alloc);
+    }
+
+    var line_start: usize = 0;
+    var line_cols: usize = 0;
+    var last_space_end: ?usize = null;
+    var last_space_start: ?usize = null;
+
+    var i: usize = 0;
+    while (i < text.len) {
+        const seq_len = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
+        const next_i = @min(text.len, i + seq_len);
+        const cp: u21 = if (next_i - i == seq_len)
+            (std.unicode.utf8Decode(text[i..next_i]) catch text[i])
+        else
+            text[i];
+        const w = codepointDisplayWidth(cp);
+
+        if (line_cols + w > max_cols and i > line_start) {
+            if (last_space_start) |sp_start| {
+                if (sp_start > line_start) {
+                    try out.append(alloc, text[line_start..sp_start]);
+                    line_start = last_space_end.?;
+                    last_space_start = null;
+                    last_space_end = null;
+                    line_cols = utf8DisplayWidth(text[line_start..i]);
+                    if (line_cols + w > max_cols and i > line_start) {
+                        try out.append(alloc, text[line_start..i]);
+                        line_start = i;
+                        line_cols = w;
+                    } else {
+                        line_cols += w;
+                    }
+                    i = next_i;
+                    continue;
+                }
+            }
+            try out.append(alloc, text[line_start..i]);
+            line_start = i;
+            line_cols = w;
+            last_space_start = null;
+            last_space_end = null;
+            i = next_i;
+            continue;
+        }
+
+        if (text[i] == ' ') {
+            last_space_start = i;
+            last_space_end = next_i;
+        }
+        line_cols += w;
+        i = next_i;
+    }
+
+    if (line_start <= text.len) {
+        try out.append(alloc, text[line_start..]);
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+pub fn truncateUtf8ToWidth(fa: std.mem.Allocator, text: []const u8, max_cols: usize) ![]const u8 {
+    if (utf8DisplayWidth(text) <= max_cols) return text;
+    if (max_cols == 0) return "";
+    if (max_cols == 1) return "…";
+    const budget = max_cols - 1;
+    var used: usize = 0;
+    var pos: usize = 0;
+    while (pos < text.len) {
+        const seq_len = std.unicode.utf8ByteSequenceLength(text[pos]) catch 1;
+        const next_pos = @min(text.len, pos + seq_len);
+        const cp: u21 = if (next_pos - pos == seq_len)
+            (std.unicode.utf8Decode(text[pos..next_pos]) catch text[pos])
+        else
+            text[pos];
+        const w = codepointDisplayWidth(cp);
+        if (used + w > budget) break;
+        used += w;
+        pos = next_pos;
+    }
+    return try fa.print("{s}…", .{text[0..pos]});
+}
+
+pub fn prevUtf8Boundary(bytes: []const u8, pos: usize) usize {
+    if (pos == 0 or bytes.len == 0) return 0;
+    var i: usize = @min(pos, bytes.len) - 1;
+    while (i > 0 and (bytes[i] & 0xC0) == 0x80) : (i -= 1) {}
+    return i;
+}
+
+pub fn nextUtf8Boundary(bytes: []const u8, pos: usize) usize {
+    if (pos >= bytes.len) return bytes.len;
+    const len = std.unicode.utf8ByteSequenceLength(bytes[pos]) catch 1;
+    return @min(bytes.len, pos + len);
+}
