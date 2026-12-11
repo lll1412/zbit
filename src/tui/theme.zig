@@ -71,6 +71,7 @@ pub const ViewMode = enum {
 
 pub const ThemeTokens = struct {
     mode: ThemeMode,
+    bg_shadow: vaxis.Color,
     bg_canvas: vaxis.Color,
     bg_surface: vaxis.Color,
     bg_card: vaxis.Color,
@@ -202,10 +203,20 @@ pub fn gradientRgb(a: vaxis.Color, b: vaxis.Color, idx: usize, total: usize) vax
     return mixRgbColor(a, b, num, den);
 }
 
+/// Smooth triangular breathing interpolation between `a` and `b` over `period` ticks.
+pub fn breatheColor(a: vaxis.Color, b: vaxis.Color, phase: u32, period: u32) vaxis.Color {
+    if (a != .rgb or b != .rgb or period < 2) return b;
+    const half: u32 = period / 2;
+    const step: u32 = phase % period;
+    const num: u32 = if (step <= half) step else (period - step);
+    return mixRgbColor(a, b, num, half);
+}
+
 pub fn themeTokens(mode: ThemeMode) ThemeTokens {
     return switch (mode) {
         .dark => .{
             .mode = .dark,
+            .bg_shadow = vaxis.Color.rgbFromUint(0x090A0C),
             .bg_canvas = vaxis.Color.rgbFromUint(0x111214),
             .bg_surface = vaxis.Color.rgbFromUint(0x16181B),
             .bg_card = vaxis.Color.rgbFromUint(0x1C1F23),
@@ -241,6 +252,7 @@ pub fn themeTokens(mode: ThemeMode) ThemeTokens {
         },
         .light => .{
             .mode = .light,
+            .bg_shadow = vaxis.Color.rgbFromUint(0xDDDCD8),
             .bg_canvas = vaxis.Color.rgbFromUint(0xF7F7F6),
             .bg_surface = vaxis.Color.rgbFromUint(0xEFEFED),
             .bg_card = vaxis.Color.rgbFromUint(0xFFFFFF),
@@ -276,6 +288,7 @@ pub fn themeTokens(mode: ThemeMode) ThemeTokens {
         },
         .tokyonight => .{
             .mode = .tokyonight,
+            .bg_shadow = vaxis.Color.rgbFromUint(0x10111A),
             .bg_canvas = vaxis.Color.rgbFromUint(0x1A1B26),
             .bg_surface = vaxis.Color.rgbFromUint(0x1F2335),
             .bg_card = vaxis.Color.rgbFromUint(0x24283B),
@@ -311,6 +324,7 @@ pub fn themeTokens(mode: ThemeMode) ThemeTokens {
         },
         .catppuccin => .{
             .mode = .catppuccin,
+            .bg_shadow = vaxis.Color.rgbFromUint(0x11111B),
             .bg_canvas = vaxis.Color.rgbFromUint(0x1E1E2E),
             .bg_surface = vaxis.Color.rgbFromUint(0x181825),
             .bg_card = vaxis.Color.rgbFromUint(0x262637),
@@ -346,6 +360,7 @@ pub fn themeTokens(mode: ThemeMode) ThemeTokens {
         },
         .gruvbox => .{
             .mode = .gruvbox,
+            .bg_shadow = vaxis.Color.rgbFromUint(0x141617),
             .bg_canvas = vaxis.Color.rgbFromUint(0x1D2021),
             .bg_surface = vaxis.Color.rgbFromUint(0x282828),
             .bg_card = vaxis.Color.rgbFromUint(0x32302F),
@@ -381,6 +396,7 @@ pub fn themeTokens(mode: ThemeMode) ThemeTokens {
         },
         .nord => .{
             .mode = .nord,
+            .bg_shadow = vaxis.Color.rgbFromUint(0x222630),
             .bg_canvas = vaxis.Color.rgbFromUint(0x2E3440),
             .bg_surface = vaxis.Color.rgbFromUint(0x353C4A),
             .bg_card = vaxis.Color.rgbFromUint(0x3B4252),
@@ -418,6 +434,7 @@ pub fn themeTokens(mode: ThemeMode) ThemeTokens {
         .system => systemTokens(false, null),
         .no_color => .{
             .mode = .no_color,
+            .bg_shadow = .default,
             .bg_canvas = .default,
             .bg_surface = .default,
             .bg_card = .default,
@@ -534,6 +551,7 @@ pub fn systemTokens(light: bool, bg_rgb: ?[3]u8) ThemeTokens {
         const surface = mixRgb(b, fgp, 1, 32);
         card = mixRgb(b, fgp, 1, 16);
         card_header = mixRgb(b, fgp, 3, 32);
+        t.bg_shadow = .{ .rgb = mixRgb(b, .{ 0, 0, 0 }, 1, if (light) 9 else 4) };
         t.bg_surface = .{ .rgb = surface };
         t.bg_card = .{ .rgb = card };
         t.bg_card_header = .{ .rgb = card_header };
@@ -548,6 +566,7 @@ pub fn systemTokens(light: bool, bg_rgb: ?[3]u8) ThemeTokens {
         t.bg_diff_add_word = .{ .rgb = mixRgb(b, colorRgb(t.ok), 1, 4) };
         t.bg_diff_del_word = .{ .rgb = mixRgb(b, colorRgb(t.err), 1, 4) };
     } else {
+        t.bg_shadow = .default;
         t.bg_surface = .default;
         t.bg_card = .default;
         t.bg_card_header = .default;

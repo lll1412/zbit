@@ -230,7 +230,7 @@ pub fn runWithPrompt(
             state.immediate_render_needed = false;
             state.paced_dirty = false;
         }
-        state.ticker_active.store(state.pacer.hasPending() or state.shimmer_active.load(.acquire), .release);
+        state.ticker_active.store(state.pacer.hasPending() or state.shimmer_active.load(.acquire) or state.is_running, .release);
     }
 }
 

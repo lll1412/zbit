@@ -317,10 +317,25 @@ test "welcome screen renders cleanly across 60x24, 80x24, 120x40 and 160x45" {
         try h.render();
         try std.testing.expect(try h.screenHas("v0.2.0"));
         try std.testing.expect(try h.screenHas("Workspace"));
+        try std.testing.expect(!(try h.screenHas("╭")));
+        try std.testing.expect(!(try h.screenHas("╰")));
         if (sz[0] >= 120) {
             try std.testing.expect(try h.screenHas("◈ SESSION"));
         } else {
             try std.testing.expect(!(try h.screenHas("◈ SESSION")));
         }
     }
+}
+
+test "bg_shadow provides tonal depth contrast across dark, light, and system OSC 11 themes" {
+    const dark = theme.themeTokens(.dark);
+    const light = theme.themeTokens(.light);
+    try std.testing.expect(!std.meta.eql(dark.bg_shadow, dark.bg_canvas));
+    try std.testing.expect(!std.meta.eql(light.bg_shadow, light.bg_canvas));
+    const sys_dark = theme.systemTokens(false, .{ 0x18, 0x18, 0x20 });
+    const sys_light = theme.systemTokens(true, .{ 0xF5, 0xF5, 0xF0 });
+    try std.testing.expect(sys_dark.bg_shadow == .rgb);
+    try std.testing.expect(sys_light.bg_shadow == .rgb);
+    try std.testing.expect(!std.meta.eql(sys_dark.bg_shadow, sys_dark.bg_card));
+    try std.testing.expect(!std.meta.eql(sys_light.bg_shadow, sys_light.bg_card));
 }

@@ -209,8 +209,10 @@ fn drawGradientLine(
         if (!std.mem.eql(u8, ch, " ")) {
             const fg = if (tokens.mode == .no_color)
                 tokens.fg_primary
+            else if (total_cols > 2 and vis_idx * 2 < total_cols)
+                theme.gradientRgb(tokens.fg_primary, tokens.accent, vis_idx, (total_cols + 1) / 2)
             else
-                theme.gradientRgb(tokens.fg_primary, tokens.fg_muted, vis_idx, total_cols);
+                theme.gradientRgb(tokens.accent, tokens.fg_secondary, vis_idx -| (total_cols / 2), total_cols -| (total_cols / 2));
             _ = win.printSegment(.{
                 .text = ch,
                 .style = .{ .fg = fg, .bg = tokens.bg_canvas, .bold = true },
@@ -222,41 +224,56 @@ fn drawGradientLine(
     }
 }
 
-fn drawRoundedCardFrame(
+fn paintElevatedCardShadow(
+    parent: vaxis.Window,
+    x: u16,
+    y: u16,
+    w: u16,
+    h: u16,
+    tokens: ThemeTokens,
+) void {
+    if (tokens.mode == .no_color or tokens.bg_shadow == .default or std.meta.eql(tokens.bg_card, tokens.bg_canvas)) return;
+    if (w < 4 or h < 2) return;
+    const sh_st: vaxis.Style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_shadow };
+    if (x + w < parent.width) {
+        var r: u16 = 1;
+        while (r <= h and y + r < parent.height) : (r += 1) {
+            parent.writeCell(x + w, y + r, .{ .char = .{ .grapheme = " ", .width = 1 }, .style = sh_st });
+        }
+    }
+    if (y + h < parent.height) {
+        var c: u16 = 1;
+        while (c <= w and x + c < parent.width) : (c += 1) {
+            parent.writeCell(x + c, y + h, .{ .char = .{ .grapheme = " ", .width = 1 }, .style = sh_st });
+        }
+    }
+}
+
+fn drawElevatedCardSurface(
     win: vaxis.Window,
     title: []const u8,
     title_fg: vaxis.Color,
     tokens: ThemeTokens,
 ) void {
     if (win.width < 6 or win.height < 3) return;
+    const has_tonal = (tokens.mode != .no_color and !std.meta.eql(tokens.bg_card, tokens.bg_canvas));
     win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.cardStyle() });
 
-    const border_st: vaxis.Style = .{ .fg = tokens.border, .bg = tokens.bg_card };
-    const w = win.width;
-    const h = win.height;
+    const hdr_bg = if (has_tonal and tokens.bg_card_header != .default) tokens.bg_card_header else tokens.bg_card;
+    const hdr_win = win.child(.{ .x_off = 0, .y_off = 0, .width = win.width, .height = 1 });
+    hdr_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = .{ .fg = title_fg, .bg = hdr_bg } });
 
-    // Top & bottom borders
-    win.writeCell(0, 0, .{ .char = .{ .grapheme = "╭", .width = 1 }, .style = border_st });
-    win.writeCell(w - 1, 0, .{ .char = .{ .grapheme = "╮", .width = 1 }, .style = border_st });
-    win.writeCell(0, h - 1, .{ .char = .{ .grapheme = "╰", .width = 1 }, .style = border_st });
-    win.writeCell(w - 1, h - 1, .{ .char = .{ .grapheme = "╯", .width = 1 }, .style = border_st });
-
-    var c: u16 = 1;
-    while (c < w - 1) : (c += 1) {
-        win.writeCell(c, 0, .{ .char = .{ .grapheme = "─", .width = 1 }, .style = border_st });
-        win.writeCell(c, h - 1, .{ .char = .{ .grapheme = "─", .width = 1 }, .style = border_st });
-    }
-    var r: u16 = 1;
-    while (r < h - 1) : (r += 1) {
-        win.writeCell(0, r, .{ .char = .{ .grapheme = "│", .width = 1 }, .style = border_st });
-        win.writeCell(w - 1, r, .{ .char = .{ .grapheme = "│", .width = 1 }, .style = border_st });
-    }
-
-    // Colored title inside top border
-    if (title.len > 0 and w > 6) {
-        _ = win.printSegment(.{
-            .text = title,
-            .style = .{ .fg = title_fg, .bg = tokens.bg_card, .bold = true },
+    if (title.len > 0 and win.width > 4) {
+        if (!has_tonal) {
+            _ = hdr_win.printSegment(.{
+                .text = "▎",
+                .style = .{ .fg = tokens.border_focus, .bg = hdr_bg, .bold = true },
+            }, .{ .row_offset = 0, .col_offset = 0 });
+        }
+        const trimmed_title = std.mem.trim(u8, title, " ");
+        _ = hdr_win.printSegment(.{
+            .text = trimmed_title,
+            .style = .{ .fg = title_fg, .bg = hdr_bg, .bold = true },
         }, .{ .row_offset = 0, .col_offset = 2 });
     }
 }
@@ -304,11 +321,11 @@ fn renderWorkspaceCard(
     state: *const TuiAppState,
     sidebar_visible: bool,
 ) !void {
-    drawRoundedCardFrame(card, " ◈ Workspace ", tokens.fg_primary, tokens);
+    drawElevatedCardSurface(card, "◈ Workspace", tokens.fg_primary, tokens);
     if (card.width < 12 or card.height < 4) return;
     const x0: u16 = 2;
     const inner_w: u16 = card.width -| 4;
-    const max_r: u16 = card.height - 1;
+    const max_r: u16 = card.height -| 1;
     var row: u16 = 1;
 
     // 1. CWD
@@ -415,11 +432,11 @@ fn renderRecentAndKeysCard(
     tokens: ThemeTokens,
     state: *const TuiAppState,
 ) !void {
-    drawRoundedCardFrame(card, " ◷ Recent & Keys ", tokens.fg_primary, tokens);
+    drawElevatedCardSurface(card, "◷ Recent & Keys", tokens.fg_primary, tokens);
     if (card.width < 12 or card.height < 5) return;
     const x0: u16 = 2;
     const inner_w: u16 = card.width -| 4;
-    const max_r: u16 = card.height - 1;
+    const max_r: u16 = card.height -| 1;
     var row: u16 = 1;
 
     // Reserve bottom 3 inner rows (divider + 2 shortcut lines) when height >= 8
@@ -461,19 +478,10 @@ fn renderRecentAndKeysCard(
         row += 1;
     }
 
-    // Position divider + keycap rows neatly at the bottom of the card
-    const div_row: u16 = max_r -| key_rows;
-    if (div_row > 0 and div_row < max_r) {
-        var dx: u16 = 0;
-        while (dx < inner_w) : (dx += 1) {
-            card.writeCell(x0 + dx, div_row, .{
-                .char = .{ .grapheme = "─", .width = 1 },
-                .style = .{ .fg = tokens.border, .bg = tokens.bg_card },
-            });
-        }
-    }
-    const row1_y = div_row + 1;
-    const row2_y = div_row + 2;
+    // Position keycap rows cleanly at the bottom of the elevated card with a blank breathing row above
+    const key_rows_used: u16 = if (key_rows >= 3) 2 else 1;
+    const row1_y = max_r -| key_rows_used;
+    const row2_y = row1_y + 1;
     const chips1 = [_]KeyChip{
         .{ .key = "[/]", .label = "cmd" },
         .{ .key = "[@]", .label = "files" },
@@ -495,11 +503,11 @@ fn renderStackedCard(
     state: *const TuiAppState,
     sidebar_visible: bool,
 ) !void {
-    drawRoundedCardFrame(card, " ◈ Workspace & Keys ", tokens.fg_primary, tokens);
+    drawElevatedCardSurface(card, "◈ Workspace & Keys", tokens.fg_primary, tokens);
     if (card.width < 12 or card.height < 5) return;
     const x0: u16 = 2;
     const inner_w: u16 = card.width -| 4;
-    const max_r: u16 = card.height - 1;
+    const max_r: u16 = card.height -| 1;
     var row: u16 = 1;
 
     if (row < max_r) {
@@ -581,15 +589,6 @@ fn renderStackedCard(
 
     const key_rows: u16 = if (max_r > row + 2) 3 else 2;
     const div_row: u16 = max_r -| key_rows;
-    if (div_row > 0 and div_row < max_r) {
-        var dx: u16 = 0;
-        while (dx < inner_w) : (dx += 1) {
-            card.writeCell(x0 + dx, div_row, .{
-                .char = .{ .grapheme = "─", .width = 1 },
-                .style = .{ .fg = tokens.border, .bg = tokens.bg_card },
-            });
-        }
-    }
     const chips1 = [_]KeyChip{
         .{ .key = "[/]", .label = "cmd" },
         .{ .key = "[@]", .label = "files" },
@@ -738,9 +737,11 @@ pub fn renderWelcome(fa: std.mem.Allocator, body: vaxis.Window, tokens: ThemeTok
     if (mode == .two_col_bento) {
         const bento_w: u16 = @min(area_w, @as(u16, 94));
         const bx: u16 = x0 + (area_w - bento_w) / 2;
-        const gap: u16 = 2;
+        const gap: u16 = 3;
         const left_w: u16 = (bento_w - gap) / 2;
         const right_w: u16 = bento_w - gap - left_w;
+        paintElevatedCardShadow(body, bx, row, left_w, avail_bento_h, tokens);
+        paintElevatedCardShadow(body, bx + left_w + gap, row, right_w, avail_bento_h, tokens);
         const left_card = body.child(.{ .x_off = @intCast(bx), .y_off = @intCast(row), .width = left_w, .height = avail_bento_h });
         const right_card = body.child(.{ .x_off = @intCast(bx + left_w + gap), .y_off = @intCast(row), .width = right_w, .height = avail_bento_h });
         try renderWorkspaceCard(fa, left_card, tokens, state, sidebar_visible);
@@ -748,6 +749,7 @@ pub fn renderWelcome(fa: std.mem.Allocator, body: vaxis.Window, tokens: ThemeTok
     } else {
         const stack_w: u16 = @min(area_w, @as(u16, 64));
         const sx: u16 = x0 + (area_w - stack_w) / 2;
+        paintElevatedCardShadow(body, sx, row, stack_w, avail_bento_h, tokens);
         const stack_card = body.child(.{ .x_off = @intCast(sx), .y_off = @intCast(row), .width = stack_w, .height = avail_bento_h });
         try renderStackedCard(fa, stack_card, tokens, state, sidebar_visible);
     }

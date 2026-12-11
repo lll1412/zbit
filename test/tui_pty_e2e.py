@@ -570,7 +570,8 @@ def main() -> int:
             )
             assert "zbit · " not in pty_sess.screen.row_text(0), f"Top bar should be removed: {pty_sess.screen.row_text(0)}"
             assert ">" in pty_sess.screen.row_text(21), f"Composer missing at row 21: {pty_sess.screen.row_text(21)}"
-            assert "────" in pty_sess.screen.row_text(20), f"Composer top divider missing at row 20: {pty_sess.screen.row_text(20)!r}"
+            assert "┃" in pty_sess.screen.row_text(20), f"Composer top rail missing at row 20: {pty_sess.screen.row_text(20)!r}"
+            assert "────" not in pty_sess.screen.row_text(20), f"Static composer top divider should be removed: {pty_sess.screen.row_text(20)!r}"
             assert "[ASK]" in pty_sess.screen.row_text(23), (
                 f"Permission badge missing in unified status bar at row 23: {pty_sess.screen.row_text(23)!r}"
             )
@@ -643,7 +644,8 @@ def main() -> int:
             assert "Paragraph with bold and code here." in screen_t1
             assert "这是test" in screen_t1
             assert "**bold**" not in screen_t1 and "**k**" not in screen_t1 and "`v`" not in screen_t1
-            assert "╭─ zig" in screen_t1
+            assert "zig" in screen_t1 and "1 line" in screen_t1
+            assert "╭─ zig" not in screen_t1
             assert "ColA │ ColB" in screen_t1
             assert "这是v" in screen_t1
             assert "─┼─" in screen_t1
@@ -763,8 +765,8 @@ def main() -> int:
             pty_resume.wait_for(
                 lambda s: "check @demo-skill please" in s.full_text()
                 and "1/1" in s.full_text()
-                and "s_" not in s.row_text(18)
-                and re.search(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}", s.row_text(18)) is not None,
+                and "s_" not in s.row_text(19)
+                and re.search(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}", s.row_text(19)) is not None,
                 timeout=5.0,
                 desc="/resume workspace history picker",
             )

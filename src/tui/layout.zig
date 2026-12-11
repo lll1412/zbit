@@ -535,7 +535,7 @@ pub fn rebuildVisualRowCache(
     @memset(turn_meta, TurnVisualMeta{});
 
     var consumed_pending_thinking = false;
-    const has_pending_thinking = state.md.line_buf.items.len > 0 and state.md.previewCurrentLine() == .thinking;
+    const has_pending_thinking = state.md.in_thinking and (state.md.line_buf.items.len > 0 or state.md.active_thinking_seg != null);
     var last_turn_folded = false;
 
     for (turns.items) |t| {

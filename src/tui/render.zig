@@ -78,10 +78,11 @@ pub fn renderShimmerText(
         ci = @min(text.len, ci + slen);
         total_cp += 1;
     }
-    const period: usize = @max(@as(usize, 12), total_cp + 8);
+    const period: usize = @max(@as(usize, 14), total_cp + 10);
     const center: usize = phase % period;
-    const base_fg: vaxis.Color = tokens.fg_muted;
-    const hi_fg: vaxis.Color = tokens.accent;
+    const base_fg: vaxis.Color = tokens.fg_secondary;
+    const mid_fg: vaxis.Color = tokens.accent;
+    const peak_fg: vaxis.Color = tokens.fg_primary;
 
     var col: u16 = col_off;
     var idx: usize = 0;
@@ -91,9 +92,13 @@ pub fn renderShimmerText(
         const next_i = @min(text.len, i + slen);
         const ch = text[i..next_i];
         const dist = if (idx >= center) idx - center else center - idx;
-        const k: u32 = if (dist < 4) @intCast(4 - dist) else 0;
         var st = base_style;
-        st.fg = mixRgbColor(base_fg, hi_fg, k, 4);
+        st.fg = if (dist <= 2)
+            mixRgbColor(mid_fg, peak_fg, @intCast(2 - dist), 2)
+        else if (dist < 6)
+            mixRgbColor(base_fg, mid_fg, @intCast(6 - dist), 4)
+        else
+            base_fg;
         _ = win.printSegment(.{ .text = ch, .style = st }, .{ .row_offset = row_off, .col_offset = col });
         col +|= win.gwidth(ch);
         i = next_i;
@@ -180,6 +185,49 @@ fn renderTimelineUserBubble(
     );
 }
 
+fn paintFoldBandBackground(
+    body: vaxis.Window,
+    tokens: ThemeTokens,
+    state: *const TuiAppState,
+    vr: VisualRow,
+    row: u16,
+    card_x: u16,
+    card_w: u16,
+) struct { row_win: vaxis.Window, bg: vaxis.Color, rail_fg: vaxis.Color } {
+    const has_tonal = (tokens.mode != .no_color and !std.meta.eql(tokens.bg_surface, tokens.bg_canvas));
+    const row_bg = if (has_tonal and tokens.bg_surface != .default) tokens.bg_surface else tokens.bg_canvas;
+    const row_win = body.child(.{ .x_off = @intCast(card_x), .y_off = @intCast(row), .width = card_w, .height = 1 });
+    row_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = .{ .fg = tokens.fg_secondary, .bg = row_bg } });
+    const rail_fg: vaxis.Color = if (vr.is_active and state.shimmer_enabled and tokens.mode != .no_color)
+        theme.breatheColor(tokens.border_focus, tokens.accent, state.shimmer_phase, 10)
+    else if (vr.level == 2)
+        tokens.err
+    else
+        tokens.border_focus;
+    if (card_w > 0) {
+        _ = row_win.printSegment(.{
+            .text = "▎",
+            .style = .{ .fg = rail_fg, .bg = row_bg, .bold = true },
+        }, .{ .row_offset = 0, .col_offset = 0 });
+    }
+    return .{ .row_win = row_win, .bg = row_bg, .rail_fg = rail_fg };
+}
+
+fn renderFoldCtrlOHint(
+    row_win: vaxis.Window,
+    tokens: ThemeTokens,
+    card_w: u16,
+    row_bg: vaxis.Color,
+) void {
+    const hint_w: u16 = 8; // "[Ctrl+O]"
+    if (card_w < hint_w + 3) return;
+    const hcol: u16 = card_w -| (hint_w + 1);
+    const muted_st: vaxis.Style = .{ .fg = tokens.fg_muted, .bg = row_bg };
+    _ = row_win.printSegment(.{ .text = "[", .style = muted_st }, .{ .row_offset = 0, .col_offset = hcol });
+    _ = row_win.printSegment(.{ .text = "Ctrl+O", .style = .{ .fg = tokens.fg_secondary, .bg = row_bg } }, .{ .row_offset = 0, .col_offset = hcol + 1 });
+    _ = row_win.printSegment(.{ .text = "]", .style = muted_st }, .{ .row_offset = 0, .col_offset = hcol + 7 });
+}
+
 fn renderTimelineActivityBar(
     fa: std.mem.Allocator,
     body: vaxis.Window,
@@ -195,59 +243,56 @@ fn renderTimelineActivityBar(
     else
         vr.text;
 
-    const hint_w: u16 = 8; // "[Ctrl+O]"
+    const band = paintFoldBandBackground(body, tokens, state, vr, row, card_x, card_w);
+    const hint_w: u16 = 9; // " [Ctrl+O]" + trailing pad
     const is_latest = (vr.turn_num == state.row_cache.total_turns);
-    const txt_w = body.gwidth(shown_txt);
-    const show_hint = is_latest and card_w >= txt_w + hint_w + 2;
-    const text_budget: u16 = if (show_hint) card_w -| (hint_w + 1) else card_w;
+    const txt_w = band.row_win.gwidth(shown_txt);
+    const left_pad: u16 = 2;
+    const show_hint = is_latest and card_w >= left_pad + txt_w + hint_w + 2;
+    const text_budget: u16 = if (show_hint) card_w -| (left_pad + hint_w + 1) else card_w -| left_pad;
 
     if (vr.is_active) {
-        const base_st: vaxis.Style = .{ .fg = tokens.fg_secondary, .bg = tokens.bg_canvas, .italic = true };
+        const base_st: vaxis.Style = .{ .fg = tokens.fg_secondary, .bg = band.bg, .italic = true };
         const clipped = try truncateUtf8ToWidth(fa, shown_txt, text_budget);
-        renderShimmerText(body, clipped, base_st, tokens, state.shimmer_enabled, state.shimmer_phase, row, card_x);
+        renderShimmerText(band.row_win, clipped, base_st, tokens, state.shimmer_enabled, state.shimmer_phase, 0, left_pad);
     } else if (std.mem.startsWith(u8, shown_txt, "▸ ") or
         std.mem.startsWith(u8, shown_txt, "▾ ") or
         std.mem.startsWith(u8, shown_txt, "✕ "))
     {
         const clipped = try truncateUtf8ToWidth(fa, shown_txt, text_budget);
-        var col: u16 = card_x;
+        var col: u16 = left_pad;
         const lead_fg = if (vr.level == 2) tokens.err else tokens.fg_secondary;
         const glyph_len = @min(@as(usize, 4), clipped.len); // 3-byte indicator + space
         const pfx = clipped[0..glyph_len];
-        _ = body.printSegment(.{ .text = pfx, .style = .{ .fg = lead_fg, .bg = tokens.bg_canvas, .bold = true } }, .{ .row_offset = row, .col_offset = col });
-        col +|= body.gwidth(pfx);
+        _ = band.row_win.printSegment(.{ .text = pfx, .style = .{ .fg = lead_fg, .bg = band.bg, .bold = true } }, .{ .row_offset = 0, .col_offset = col });
+        col +|= band.row_win.gwidth(pfx);
         if (glyph_len < clipped.len) {
             const rest = clipped[glyph_len..];
             var it = std.mem.splitSequence(u8, rest, " · ");
             var sidx: usize = 0;
             while (it.next()) |seg| : (sidx += 1) {
                 if (sidx > 0) {
-                    _ = body.printSegment(.{ .text = " · ", .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_canvas } }, .{ .row_offset = row, .col_offset = col });
+                    _ = band.row_win.printSegment(.{ .text = " · ", .style = .{ .fg = tokens.fg_muted, .bg = band.bg } }, .{ .row_offset = 0, .col_offset = col });
                     col +|= 3;
                 }
                 const is_fail = std.mem.indexOf(u8, seg, "failed") != null;
                 const seg_st: vaxis.Style = if (is_fail)
-                    .{ .fg = tokens.err, .bg = tokens.bg_canvas, .bold = true }
+                    .{ .fg = tokens.err, .bg = band.bg, .bold = true }
                 else if (sidx == 0)
-                    .{ .fg = if (vr.level == 2) tokens.err else tokens.fg_secondary, .bg = tokens.bg_canvas }
+                    .{ .fg = if (vr.level == 2) tokens.err else tokens.fg_secondary, .bg = band.bg }
                 else
-                    .{ .fg = tokens.fg_muted, .bg = tokens.bg_canvas, .italic = true };
-                _ = body.printSegment(.{ .text = seg, .style = seg_st }, .{ .row_offset = row, .col_offset = col });
-                col +|= body.gwidth(seg);
+                    .{ .fg = tokens.fg_muted, .bg = band.bg, .italic = true };
+                _ = band.row_win.printSegment(.{ .text = seg, .style = seg_st }, .{ .row_offset = 0, .col_offset = col });
+                col +|= band.row_win.gwidth(seg);
             }
         }
     } else {
         const st_fg = if (vr.level == 2) tokens.err else tokens.fg_muted;
         const clipped = try truncateUtf8ToWidth(fa, shown_txt, text_budget);
-        _ = body.printSegment(.{ .text = clipped, .style = .{ .fg = st_fg, .bg = tokens.bg_canvas, .italic = true } }, .{ .row_offset = row, .col_offset = card_x });
+        _ = band.row_win.printSegment(.{ .text = clipped, .style = .{ .fg = st_fg, .bg = band.bg, .italic = true } }, .{ .row_offset = 0, .col_offset = left_pad });
     }
 
-    if (show_hint) {
-        const hcol: u16 = card_x + (card_w -| hint_w);
-        _ = body.printSegment(.{ .text = "[", .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_canvas } }, .{ .row_offset = row, .col_offset = hcol });
-        _ = body.printSegment(.{ .text = "Ctrl+O", .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_canvas } }, .{ .row_offset = row, .col_offset = hcol + 1 });
-        _ = body.printSegment(.{ .text = "]", .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_canvas } }, .{ .row_offset = row, .col_offset = hcol + 7 });
-    }
+    if (show_hint) renderFoldCtrlOHint(band.row_win, tokens, card_w, band.bg);
 }
 
 fn renderTimelineThinkingHeader(
@@ -258,25 +303,58 @@ fn renderTimelineThinkingHeader(
     vr: VisualRow,
     row: u16,
     card_x: u16,
+    card_w: u16,
 ) !void {
-    const base_st: vaxis.Style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_canvas, .italic = true };
-    if (vr.is_active) {
+    // Transient pre-token "Working · 0.xs" uses clean canvas shimmer without a fold strip
+    if (vr.fold_key == null) {
+        const base_st: vaxis.Style = .{ .fg = tokens.fg_secondary, .bg = tokens.bg_canvas, .italic = true };
         const shown_txt: []const u8 = if (std.mem.indexOf(u8, vr.text, "◐")) |idx|
             try fa.print("{s}{s}{s}", .{ vr.text[0..idx], md_mod.brailleSpinner(state.shimmer_phase), vr.text[idx + 3 ..] })
         else
             vr.text;
         renderShimmerText(body, shown_txt, base_st, tokens, state.shimmer_enabled, state.shimmer_phase, row, card_x);
-    } else if (std.mem.indexOf(u8, vr.text, "◇")) |dia| {
-        var col: u16 = card_x;
-        const pre = vr.text[0..dia];
-        _ = body.printSegment(.{ .text = pre, .style = base_st }, .{ .row_offset = row, .col_offset = col });
-        col +|= body.gwidth(pre);
-        _ = body.printSegment(.{ .text = "◇", .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_canvas } }, .{ .row_offset = row, .col_offset = col });
-        col +|= 1;
-        _ = body.printSegment(.{ .text = vr.text[dia + 3 ..], .style = base_st }, .{ .row_offset = row, .col_offset = col });
-    } else {
-        _ = body.printSegment(.{ .text = vr.text, .style = base_st }, .{ .row_offset = row, .col_offset = card_x });
+        return;
     }
+
+    const band = paintFoldBandBackground(body, tokens, state, vr, row, card_x, card_w);
+    const left_pad: u16 = 2;
+    const hint_w: u16 = 9;
+    const is_latest = (vr.turn_num == state.row_cache.total_turns);
+    const raw_shown: []const u8 = if (vr.is_active)
+        if (std.mem.indexOf(u8, vr.text, "◐")) |idx|
+            try fa.print("{s}{s}{s}", .{ vr.text[0..idx], md_mod.brailleSpinner(state.shimmer_phase), vr.text[idx + 3 ..] })
+        else
+            vr.text
+    else
+        vr.text;
+    const show_hint = is_latest and card_w >= left_pad + band.row_win.gwidth(raw_shown) + hint_w + 2;
+    const text_budget: u16 = if (show_hint) card_w -| (left_pad + hint_w + 1) else card_w -| left_pad;
+    const shown_txt = try truncateUtf8ToWidth(fa, raw_shown, text_budget);
+
+    if (vr.is_active) {
+        const base_st: vaxis.Style = .{ .fg = tokens.fg_secondary, .bg = band.bg, .italic = true };
+        renderShimmerText(band.row_win, shown_txt, base_st, tokens, state.shimmer_enabled, state.shimmer_phase, 0, left_pad);
+    } else if (std.mem.indexOf(u8, shown_txt, "◇")) |dia| {
+        var col: u16 = left_pad;
+        const pre = shown_txt[0..dia];
+        _ = band.row_win.printSegment(.{ .text = pre, .style = .{ .fg = tokens.fg_secondary, .bg = band.bg, .bold = true } }, .{ .row_offset = 0, .col_offset = col });
+        col +|= band.row_win.gwidth(pre);
+        _ = band.row_win.printSegment(.{ .text = "◇", .style = .{ .fg = tokens.accent, .bg = band.bg } }, .{ .row_offset = 0, .col_offset = col });
+        col +|= 1;
+        const rest = shown_txt[dia + 3 ..];
+        if (std.mem.indexOf(u8, rest, " · ")) |sep| {
+            const lbl = rest[0..sep];
+            _ = band.row_win.printSegment(.{ .text = lbl, .style = .{ .fg = tokens.fg_secondary, .bg = band.bg } }, .{ .row_offset = 0, .col_offset = col });
+            col +|= band.row_win.gwidth(lbl);
+            _ = band.row_win.printSegment(.{ .text = rest[sep..], .style = .{ .fg = tokens.fg_muted, .bg = band.bg, .italic = true } }, .{ .row_offset = 0, .col_offset = col });
+        } else {
+            _ = band.row_win.printSegment(.{ .text = rest, .style = .{ .fg = tokens.fg_secondary, .bg = band.bg } }, .{ .row_offset = 0, .col_offset = col });
+        }
+    } else {
+        _ = band.row_win.printSegment(.{ .text = shown_txt, .style = .{ .fg = tokens.fg_secondary, .bg = band.bg, .italic = true } }, .{ .row_offset = 0, .col_offset = left_pad });
+    }
+
+    if (show_hint) renderFoldCtrlOHint(band.row_win, tokens, card_w, band.bg);
 }
 
 fn renderTimelineToolCard(
@@ -427,35 +505,19 @@ fn renderTimelineCodeOpen(
     const row_win = body.child(.{ .x_off = @intCast(card_x), .y_off = @intCast(row), .width = card_w, .height = 1 });
     row_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = .{ .fg = tokens.fg_primary, .bg = hdr_bg } });
 
-    const border_st: vaxis.Style = .{ .fg = tokens.border, .bg = hdr_bg };
     const lang = if (vr.text.len > 0) vr.text else "code";
-    var col: u16 = 0;
-    _ = row_win.printSegment(.{ .text = " ╭─ ", .style = border_st }, .{ .col_offset = col });
-    col +|= 4;
     const lang_shown = try truncateUtf8ToWidth(fa, lang, @max(@as(usize, 2), card_w -| 10));
-    _ = row_win.printSegment(.{ .text = lang_shown, .style = .{ .fg = tokens.fg_primary, .bg = hdr_bg, .bold = true } }, .{ .col_offset = col });
-    col +|= row_win.gwidth(lang_shown);
-    _ = row_win.printSegment(.{ .text = " ", .style = border_st }, .{ .col_offset = col });
-    col +|= 1;
+    _ = row_win.printSegment(.{ .text = lang_shown, .style = .{ .fg = tokens.fg_primary, .bg = hdr_bg, .bold = true } }, .{ .row_offset = 0, .col_offset = 1 });
 
     const count_str: []const u8 = if (vr.code_line_no == 0)
         ""
     else if (vr.code_line_no == 1)
-        " 1 line "
+        "1 line"
     else
-        try fa.print(" {d} lines ", .{vr.code_line_no});
-    const cap_right = "─╮ ";
-    const right_w: u16 = row_win.gwidth(count_str) + row_win.gwidth(cap_right);
-    if (card_w > col + right_w + 1) {
-        const fill_end = card_w -| right_w;
-        while (col < fill_end) : (col += 1) {
-            row_win.writeCell(col, 0, .{ .char = .{ .grapheme = "─", .width = 1 }, .style = border_st });
-        }
-        if (count_str.len > 0) {
-            _ = row_win.printSegment(.{ .text = count_str, .style = .{ .fg = tokens.fg_muted, .bg = hdr_bg } }, .{ .col_offset = col });
-            col +|= row_win.gwidth(count_str);
-        }
-        _ = row_win.printSegment(.{ .text = cap_right, .style = border_st }, .{ .col_offset = col });
+        try fa.print("{d} lines", .{vr.code_line_no});
+    const right_w: u16 = row_win.gwidth(count_str);
+    if (right_w > 0 and card_w > 1 + row_win.gwidth(lang_shown) + right_w + 2) {
+        _ = row_win.printSegment(.{ .text = count_str, .style = .{ .fg = tokens.fg_muted, .bg = hdr_bg } }, .{ .row_offset = 0, .col_offset = card_w -| (right_w + 1) });
     }
 }
 
@@ -515,18 +577,6 @@ fn renderTimelineCodeClose(
 ) void {
     const row_win = body.child(.{ .x_off = @intCast(card_x), .y_off = @intCast(row), .width = card_w, .height = 1 });
     row_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.cardStyle() });
-    const border_st: vaxis.Style = .{ .fg = tokens.border, .bg = tokens.bg_card };
-    if (card_w < 5) {
-        _ = row_win.printSegment(.{ .text = " ╰─╯", .style = border_st }, .{});
-        return;
-    }
-    _ = row_win.printSegment(.{ .text = " ╰", .style = border_st }, .{ .col_offset = 0 });
-    var col: u16 = 2;
-    const end_col = card_w -| 2;
-    while (col < end_col) : (col += 1) {
-        row_win.writeCell(col, 0, .{ .char = .{ .grapheme = "─", .width = 1 }, .style = border_st });
-    }
-    _ = row_win.printSegment(.{ .text = "╯", .style = border_st }, .{ .col_offset = end_col });
 }
 
 fn renderTimelineTableRow(
@@ -566,6 +616,63 @@ fn renderTimelineTableRow(
     } else {
         _ = row_win.printSegment(.{ .text = vr.text, .style = t_style }, .{ .col_offset = 1 });
     }
+}
+
+fn createBorderlessPopupWindow(
+    win: vaxis.Window,
+    comp_x: u16,
+    comp_w: u16,
+    pop_y: i17,
+    pop_h: u16,
+    top_hdr_rows: u16,
+    title: []const u8,
+    selected: usize,
+    total: usize,
+    tokens: ThemeTokens,
+    fa: std.mem.Allocator,
+) !vaxis.Window {
+    const has_tonal = (tokens.mode != .no_color and !std.meta.eql(tokens.bg_card, tokens.bg_canvas));
+    if (has_tonal and tokens.bg_shadow != .default and pop_y > @as(i17, @intCast(top_hdr_rows)) and comp_w > 0) {
+        const sh_win = win.child(.{ .x_off = @intCast(comp_x), .y_off = pop_y - 1, .width = comp_w, .height = 1 });
+        sh_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_shadow } });
+    }
+    const pop_win = win.child(.{
+        .x_off = @intCast(comp_x),
+        .y_off = pop_y,
+        .width = comp_w,
+        .height = pop_h,
+    });
+    pop_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.cardStyle() });
+
+    const hdr_bg = if (has_tonal and tokens.bg_card_header != .default) tokens.bg_card_header else tokens.bg_card;
+    const hdr_win = pop_win.child(.{ .x_off = 0, .y_off = 0, .width = comp_w, .height = 1 });
+    hdr_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = .{ .fg = tokens.fg_secondary, .bg = hdr_bg } });
+    if (!has_tonal and comp_w > 0) {
+        _ = hdr_win.printSegment(.{ .text = "▎", .style = .{ .fg = tokens.border_focus, .bg = hdr_bg, .bold = true } }, .{ .col_offset = 0 });
+    }
+    if (title.len > 0 and comp_w > 4) {
+        _ = hdr_win.printSegment(.{
+            .text = try truncateUtf8ToWidth(fa, title, comp_w -| 10),
+            .style = .{ .fg = tokens.fg_secondary, .bg = hdr_bg, .bold = true },
+        }, .{ .col_offset = 2 });
+    }
+    if (total > 0 and comp_w > 6) {
+        const cur = @min(selected + 1, total);
+        const badge = try fa.print("{d}/{d}", .{ cur, total });
+        const bw = hdr_win.gwidth(badge);
+        if (comp_w > bw + 2) {
+            _ = hdr_win.printSegment(.{
+                .text = badge,
+                .style = .{ .fg = tokens.fg_muted, .bg = hdr_bg, .bold = true },
+            }, .{ .col_offset = comp_w -| (bw + 1) });
+        }
+    }
+    return pop_win.child(.{
+        .x_off = 0,
+        .y_off = 1,
+        .width = comp_w,
+        .height = pop_h -| 1,
+    });
 }
 
 pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *vaxis.Vaxis, tty_w: *std.Io.Writer, state: *TuiAppState) !void {
@@ -689,7 +796,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
             @divFloor(@as(u64, @intCast(@max(@as(i64, 0), ms))), 100)
         else
             null;
-        const has_pending_thinking = state.md.line_buf.items.len > 0 and state.md.previewCurrentLine() == .thinking;
+        const has_pending_thinking = state.md.in_thinking and (state.md.line_buf.items.len > 0 or state.md.active_thinking_seg != null);
         const cache_key: VisualRowCacheKey = .{
             .committed_generation = state.md.committed_generation,
             .card_w = card_w,
@@ -794,16 +901,19 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                 },
                 .user_message => try renderTimelineUserBubble(fa, body, tokens, vr, row, card_x, card_w, hit_opt),
                 .activity_summary => try renderTimelineActivityBar(fa, body, tokens, state, vr, row, card_x, card_w),
-                .thinking_header => try renderTimelineThinkingHeader(fa, body, tokens, state, vr, row, card_x),
+                .thinking_header => try renderTimelineThinkingHeader(fa, body, tokens, state, vr, row, card_x, card_w),
                 .thinking_line => {
-                    _ = body.printSegment(.{
-                        .text = "│ ",
-                        .style = .{ .fg = tokens.border, .bg = tokens.bg_canvas },
-                    }, .{ .row_offset = row, .col_offset = card_x });
-                    _ = body.printSegment(.{
+                    const row_win = body.child(.{ .x_off = @intCast(card_x), .y_off = @intCast(row), .width = card_w, .height = 1 });
+                    const row_bg = if (tokens.mode != .no_color and tokens.bg_surface != .default) tokens.bg_surface else tokens.bg_canvas;
+                    row_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = .{ .fg = tokens.fg_muted, .bg = row_bg } });
+                    _ = row_win.printSegment(.{
+                        .text = "▎",
+                        .style = .{ .fg = tokens.border_focus, .bg = row_bg },
+                    }, .{ .row_offset = 0, .col_offset = 0 });
+                    _ = row_win.printSegment(.{
                         .text = vr.text,
-                        .style = tokens.thinkingStyle(),
-                    }, .{ .row_offset = row, .col_offset = card_x + 2 });
+                        .style = .{ .fg = tokens.fg_muted, .bg = row_bg, .dim = true, .italic = true },
+                    }, .{ .row_offset = 0, .col_offset = 2 });
                 },
                 .tool_header => try renderTimelineToolCard(fa, body, tokens, state, vr, row, card_x, card_w),
                 .tool_output => {
@@ -921,17 +1031,9 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                 const vis_rows: usize = @min(mcount, @max(@as(usize, 1), max_vis));
                 state.at_popup_vp.total_items = mcount;
                 state.at_popup_vp.ensureVisible(vis_rows);
-                const pop_h: u16 = @intCast(vis_rows + Layout.panel_border_rows);
+                const pop_h: u16 = @intCast(vis_rows + 1);
                 const pop_y: i17 = @intCast(win.height - popup_anchor_from_bottom - pop_h);
-                const pop_win = win.child(.{
-                    .x_off = @intCast(comp_x),
-                    .y_off = pop_y,
-                    .width = comp_w,
-                    .height = pop_h,
-                    .border = .{ .where = .all, .style = .{ .fg = tokens.border_focus, .bg = tokens.bg_card }, .glyphs = .single_rounded },
-                });
-                pop_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.cardStyle() });
-                try renderPopupCounterBadge(fa, win, comp_x, comp_w, pop_y, state.at_popup_vp.selected, mcount, tokens);
+                const pop_win = try createBorderlessPopupWindow(win, comp_x, comp_w, pop_y, pop_h, top_hdr_rows, "References", state.at_popup_vp.selected, mcount, tokens, fa);
                 const inner_w: u16 = @max(@as(u16, 4), pop_win.width);
                 var r: usize = 0;
                 while (r < vis_rows and state.at_popup_vp.scroll_offset + r < mcount) : (r += 1) {
@@ -988,17 +1090,9 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
             const vis_rows: usize = @min(mcount, @max(@as(usize, 1), max_vis));
             state.slash_popup_vp.total_items = mcount;
             state.slash_popup_vp.ensureVisible(vis_rows);
-            const pop_h: u16 = @intCast(vis_rows + Layout.panel_border_rows);
+            const pop_h: u16 = @intCast(vis_rows + 1);
             const pop_y: i17 = @intCast(win.height - popup_anchor_from_bottom - pop_h);
-            const pop_win = win.child(.{
-                .x_off = @intCast(comp_x),
-                .y_off = pop_y,
-                .width = comp_w,
-                .height = pop_h,
-                .border = .{ .where = .all, .style = .{ .fg = tokens.border_focus, .bg = tokens.bg_card }, .glyphs = .single_rounded },
-            });
-            pop_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.cardStyle() });
-            try renderPopupCounterBadge(fa, win, comp_x, comp_w, pop_y, state.slash_popup_vp.selected, mcount, tokens);
+            const pop_win = try createBorderlessPopupWindow(win, comp_x, comp_w, pop_y, pop_h, top_hdr_rows, "Commands", state.slash_popup_vp.selected, mcount, tokens, fa);
             const inner_w: u16 = @max(@as(u16, 4), pop_win.width);
             var r: usize = 0;
             while (r < vis_rows and state.slash_popup_vp.scroll_offset + r < mcount) : (r += 1) {
@@ -1066,17 +1160,10 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
             const vis_rows: usize = @min(opts.len, @max(@as(usize, 1), max_vis));
             state.slash_arg_vp.total_items = opts.len;
             state.slash_arg_vp.ensureVisible(vis_rows);
-            const pop_h: u16 = @intCast(vis_rows + Layout.panel_border_rows);
+            const pop_h: u16 = @intCast(vis_rows + 1);
             const pop_y: i17 = @intCast(win.height - popup_anchor_from_bottom - pop_h);
-            const pop_win = win.child(.{
-                .x_off = @intCast(comp_x),
-                .y_off = pop_y,
-                .width = comp_w,
-                .height = pop_h,
-                .border = .{ .where = .all, .style = .{ .fg = tokens.border_focus, .bg = tokens.bg_card }, .glyphs = .single_rounded },
-            });
-            pop_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.cardStyle() });
-            try renderPopupCounterBadge(fa, win, comp_x, comp_w, pop_y, state.slash_arg_vp.selected, opts.len, tokens);
+            const arg_title: []const u8 = if (arg_ctx.cmd_id == .resume_cmd) "Sessions" else "Options";
+            const pop_win = try createBorderlessPopupWindow(win, comp_x, comp_w, pop_y, pop_h, top_hdr_rows, arg_title, state.slash_arg_vp.selected, opts.len, tokens, fa);
             const inner_w: usize = @max(@as(usize, 8), pop_win.width);
             var r: usize = 0;
             while (r < vis_rows and state.slash_arg_vp.scroll_offset + r < opts.len) : (r += 1) {
@@ -1130,16 +1217,9 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                 }
             }
         } else if (arg_ctx.cmd_id == .resume_cmd) {
-            const pop_h: u16 = 1 + Layout.panel_border_rows;
+            const pop_h: u16 = 2;
             const pop_y: i17 = @intCast(win.height - popup_anchor_from_bottom - pop_h);
-            const pop_win = win.child(.{
-                .x_off = @intCast(comp_x),
-                .y_off = pop_y,
-                .width = comp_w,
-                .height = pop_h,
-                .border = .{ .where = .all, .style = .{ .fg = tokens.border_focus, .bg = tokens.bg_card }, .glyphs = .single_rounded },
-            });
-            pop_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.cardStyle() });
+            const pop_win = try createBorderlessPopupWindow(win, comp_x, comp_w, pop_y, pop_h, top_hdr_rows, "Sessions", 0, 0, tokens, fa);
             _ = pop_win.printSegment(.{
                 .text = "  No saved workspace sessions yet",
                 .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_card },
@@ -1147,22 +1227,25 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
         }
     }
 
-    // 6. Fixed-height Command Data Panel overlay (if open; composer hidden below for zero duplication)
+    // 6. Borderless tonal Command Data Panel overlay (if open; composer hidden below for zero duplication)
     if (state.panel.open and win.height >= Layout.panel_min_screen_height) {
         const ph: u16 = @min(state.panel.fixed_height, win.height -| (top_hdr_rows + composer_chrome_from_bottom));
         const py: i17 = @intCast(win.height - composer_chrome_from_bottom - ph);
+        if (tokens.mode != .no_color and tokens.bg_shadow != .default and !std.meta.eql(tokens.bg_card, tokens.bg_canvas) and py > @as(i17, @intCast(top_hdr_rows)) and comp_w > 0) {
+            const sh_win = win.child(.{ .x_off = @intCast(comp_x), .y_off = py - 1, .width = comp_w, .height = 1 });
+            sh_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_shadow } });
+        }
         const panel_win = win.child(.{
             .x_off = @intCast(comp_x),
             .y_off = py,
             .width = comp_w,
             .height = ph,
-            .border = .{ .where = .all, .style = .{ .fg = tokens.border_focus, .bg = tokens.bg_card }, .glyphs = .single_rounded },
         });
         panel_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.cardStyle() });
 
-        // Fixed left-to-right Tab Strip on bg_card_header at row 0 (active tab = inverted accent pill)
+        // Fixed left-to-right Tab Strip on bg_card_header at row 0 (active tab = monochrome high-contrast pill)
         {
-            const hdr_bg = if (tokens.mode == .no_color) tokens.bg_card else tokens.bg_card_header;
+            const hdr_bg = if (tokens.mode == .no_color or tokens.bg_card_header == .default) tokens.bg_card else tokens.bg_card_header;
             const tab_bar = panel_win.child(.{ .x_off = 0, .y_off = 0, .width = panel_win.width, .height = 1 });
             tab_bar.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = .{ .fg = tokens.fg_secondary, .bg = hdr_bg } });
             const tab_specs = [_]struct { tab: DataPanelTab, label: []const u8 }{
@@ -1196,14 +1279,8 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
             }
         }
 
-        // Top & bottom hairline dividers (fixed geometry: row 1 and height-2)
-        if (panel_win.height >= 4) {
-            try renderHairlineDivider(fa, panel_win, 1, tokens.border, tokens.bg_card);
-            try renderHairlineDivider(fa, panel_win, @intCast(panel_win.height - 2), tokens.border, tokens.bg_card);
-        }
-
-        const body_top: u16 = if (panel_win.height >= 4) 2 else 1;
-        const rows: usize = if (panel_win.height >= 4) panel_win.height - 4 else @max(@as(usize, 1), panel_win.height -| 2);
+        const body_top: u16 = 1;
+        const rows: usize = @max(@as(usize, 1), panel_win.height -| 2);
         const pw: usize = @max(@as(usize, 8), @as(usize, panel_win.width));
 
         switch (state.panel.tab) {
@@ -1679,17 +1756,9 @@ pub fn renderComposerCard(
     comp_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.cardStyle() });
 
     const effort_str = state.activeEffortStr();
-    const is_active = state.is_running or
-        state.composer.items.len > 0 or
-        isSlashPopupOpen(state) or
-        isSlashArgPopupOpen(state) or
-        isAtPopupOpen(state);
-    const top_border_fg = if (is_active) tokens.border_focus else tokens.border;
     const rail_fg: vaxis.Color = if (state.is_running) blk: {
         if (state.shimmer_enabled and tokens.mode != .no_color) {
-            const step = state.shimmer_phase % 8;
-            const k: u32 = if (step <= 4) @intCast(step) else @intCast(8 - step);
-            break :blk mixRgbColor(tokens.fg_secondary, tokens.accent, k, 4);
+            break :blk theme.breatheColor(tokens.fg_secondary, tokens.accent, state.shimmer_phase, 8);
         }
         break :blk tokens.accent;
     } else tokens.effortColor(effort_str);
@@ -1700,7 +1769,26 @@ pub fn renderComposerCard(
                 .text = "┃",
                 .style = .{ .fg = rail_fg, .bg = tokens.bg_card, .bold = true },
             }, .{ .row_offset = 0, .col_offset = 0 });
-            if (comp_w > 1) {
+            if (state.is_running and state.shimmer_enabled and tokens.mode != .no_color and comp_w > 4) {
+                const span: usize = @intCast(comp_w - 1);
+                const travel_period: usize = span + 12;
+                const crest: usize = (@as(usize, state.shimmer_phase) * 2) % travel_period;
+                var c: usize = 0;
+                while (c < span) : (c += 1) {
+                    const dist = if (c >= crest) c - crest else crest - c;
+                    if (dist < 5) {
+                        const fg = if (dist <= 1)
+                            mixRgbColor(tokens.accent, tokens.fg_primary, @intCast(2 - dist), 2)
+                        else
+                            mixRgbColor(tokens.border, tokens.accent, @intCast(5 - dist), 3);
+                        comp_win.writeCell(@intCast(1 + c), 0, .{
+                            .char = .{ .grapheme = "▔", .width = 1 },
+                            .style = .{ .fg = fg, .bg = tokens.bg_card },
+                        });
+                    }
+                }
+            } else if ((tokens.mode == .no_color or std.meta.eql(tokens.bg_card, tokens.bg_canvas)) and comp_w > 1) {
+                // In no-color or flat terminals without tonal surfaces, keep a clean top hairline.
                 const w: usize = @intCast(comp_w - 1);
                 const buf = try fa.alloc(u8, w * 3);
                 for (0..w) |idx| {
@@ -1708,7 +1796,7 @@ pub fn renderComposerCard(
                 }
                 _ = comp_win.printSegment(.{
                     .text = buf,
-                    .style = .{ .fg = top_border_fg, .bg = tokens.bg_card },
+                    .style = .{ .fg = tokens.border, .bg = tokens.bg_card },
                 }, .{ .row_offset = 0, .col_offset = 1 });
             }
         }

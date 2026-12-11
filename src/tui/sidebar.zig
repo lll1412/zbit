@@ -7,6 +7,8 @@ const theme = @import("theme.zig");
 const state_mod = @import("state.zig");
 const chrome_data = @import("chrome_data.zig");
 
+const plan_spinner_frames = [10][]const u8{ "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" };
+
 const ThemeTokens = theme.ThemeTokens;
 const TuiAppState = state_mod.TuiAppState;
 const utf8DisplayWidth = theme.utf8DisplayWidth;
@@ -59,20 +61,32 @@ fn drawGraphicalBar(
     filled_fg: vaxis.Color,
     empty_fg: vaxis.Color,
     bg: vaxis.Color,
+    glint_fg: vaxis.Color,
+    glint_phase: ?u32,
 ) void {
     if (row >= win.height or col >= win.width or bar_cols == 0) return;
     const avail: u16 = @min(bar_cols, win.width - col);
     const clamped: u32 = @min(@as(u32, 100), pct);
     var filled: u16 = @intCast((@as(usize, clamped) * avail + 50) / 100);
     if (clamped > 0 and filled == 0) filled = 1;
+    const glint_col: ?u16 = if (glint_phase != null and filled > 1)
+        @intCast(glint_phase.? % filled)
+    else
+        null;
 
     var i: u16 = 0;
     while (i < avail) : (i += 1) {
         const is_filled = i < filled;
+        const fg = if (!is_filled)
+            empty_fg
+        else if (glint_col != null and i == glint_col.?)
+            glint_fg
+        else
+            filled_fg;
         win.writeCell(col + i, row, .{
             .char = .{ .grapheme = if (is_filled) "█" else "░", .width = 1 },
             .style = .{
-                .fg = if (is_filled) filled_fg else empty_fg,
+                .fg = fg,
                 .bg = bg,
             },
         });
@@ -106,7 +120,6 @@ pub fn renderSessionHeader(
     hdr_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.barStyle() });
 
     const w: usize = hdr_win.width;
-    const brand = "◈ zbit";
     const show_sidebar_hint = is_wide and state.chrome.sidebar_hidden;
     const right_key: []const u8 = if (show_sidebar_hint) "[Ctrl+B]" else "";
     const right_lbl: []const u8 = if (show_sidebar_hint)
@@ -120,12 +133,22 @@ pub fn renderSessionHeader(
     const show_right = right_w > 0 and w >= right_w + 18;
     const right_reserve: usize = if (show_right) right_w + 2 else 1;
 
+    const diamond_fg = if (state.is_running and state.shimmer_enabled and tokens.mode != .no_color)
+        theme.breatheColor(tokens.fg_secondary, tokens.accent, state.shimmer_phase, 12)
+    else
+        tokens.accent;
+
     var col: u16 = 1;
     _ = hdr_win.printSegment(.{
-        .text = brand,
-        .style = .{ .fg = tokens.accent, .bg = tokens.bg_surface, .bold = true },
+        .text = "◈",
+        .style = .{ .fg = diamond_fg, .bg = tokens.bg_surface, .bold = true },
     }, .{ .row_offset = 0, .col_offset = col });
-    col +|= @intCast(utf8DisplayWidth(brand));
+    col +|= 1;
+    _ = hdr_win.printSegment(.{
+        .text = " zbit",
+        .style = .{ .fg = tokens.fg_primary, .bg = tokens.bg_surface, .bold = true },
+    }, .{ .row_offset = 0, .col_offset = col });
+    col +|= 5;
 
     const left_limit: usize = w -| right_reserve;
     const ws = state.workspaceName();
@@ -174,59 +197,54 @@ pub fn renderSidebar(
     if (side_win.width < 16 or side_win.height < 6) return;
     side_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.barStyle() });
 
-    // Left vertical divider in border color
-    var y: u16 = 0;
-    while (y < side_win.height) : (y += 1) {
-        side_win.writeCell(0, y, .{
-            .char = .{ .grapheme = "│", .width = 1 },
-            .style = .{ .fg = tokens.border, .bg = tokens.bg_surface },
-        });
+    const has_tonal = (tokens.mode != .no_color and !std.meta.eql(tokens.bg_surface, tokens.bg_canvas));
+    if (!has_tonal) {
+        var y: u16 = 0;
+        while (y < side_win.height) : (y += 1) {
+            side_win.writeCell(0, y, .{
+                .char = .{ .grapheme = "│", .width = 1 },
+                .style = .{ .fg = tokens.border, .bg = tokens.bg_surface },
+            });
+        }
     }
 
     const x0: u16 = 2;
     const inner_w: u16 = side_win.width -| 3;
     if (inner_w < 10) return;
 
-    // Footer shortcuts pinned at the bottom of the sidebar
-    const has_footer_div = side_win.height >= 8;
+    // Footer shortcuts pinned at the bottom of the sidebar (clean spacing, zero decorative divider)
+    const has_footer_space = side_win.height >= 8;
     const footer_row: u16 = side_win.height - 1;
-    const content_limit: u16 = if (has_footer_div) side_win.height - 2 else side_win.height - 1;
+    const content_limit: u16 = if (has_footer_space) side_win.height - 2 else side_win.height - 1;
 
-    if (has_footer_div) {
-        var dx: u16 = 1;
-        while (dx < side_win.width) : (dx += 1) {
-            side_win.writeCell(dx, side_win.height - 2, .{
-                .char = .{ .grapheme = "─", .width = 1 },
-                .style = .{ .fg = tokens.border, .bg = tokens.bg_surface },
-            });
-        }
-    }
     const footer_txt = try truncateUtf8ToWidth(fa, "/ cmd · @ ref · Ctrl+P", inner_w);
     _ = side_win.printSegment(.{
         .text = footer_txt,
         .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_surface },
     }, .{ .row_offset = footer_row, .col_offset = x0 });
 
-    // Row 0: Top strip ◈ SESSION + [Ctrl+B]
+    // Row 0: Tonal top strip `◈ SESSION` + `[Ctrl+B]` (bg_card_header when tonal; zero horizontal line)
     var row: u16 = 0;
-    _ = side_win.printSegment(.{
-        .text = "◈ SESSION",
-        .style = .{ .fg = tokens.fg_primary, .bg = tokens.bg_surface, .bold = true },
-    }, .{ .row_offset = row, .col_offset = x0 });
-    drawRightAligned(side_win, row, x0, inner_w, "[Ctrl+B]", .{ .fg = tokens.fg_muted, .bg = tokens.bg_card_header });
+    const top_bg = if (has_tonal and tokens.bg_card_header != .default) tokens.bg_card_header else tokens.bg_surface;
+    const top_strip = side_win.child(.{ .x_off = 0, .y_off = 0, .width = side_win.width, .height = 1 });
+    top_strip.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = .{ .fg = tokens.fg_primary, .bg = top_bg } });
+    const side_diamond_fg = if (state.is_running and state.shimmer_enabled and tokens.mode != .no_color)
+        theme.breatheColor(tokens.fg_secondary, tokens.accent, state.shimmer_phase, 12)
+    else
+        tokens.accent;
+    _ = top_strip.printSegment(.{
+        .text = "◈",
+        .style = .{ .fg = side_diamond_fg, .bg = top_bg, .bold = true },
+    }, .{ .row_offset = 0, .col_offset = x0 });
+    _ = top_strip.printSegment(.{
+        .text = " SESSION",
+        .style = .{ .fg = tokens.fg_primary, .bg = top_bg, .bold = true },
+    }, .{ .row_offset = 0, .col_offset = x0 + 1 });
+    drawRightAligned(top_strip, 0, x0, inner_w, "[Ctrl+B]", .{ .fg = tokens.fg_muted, .bg = top_bg });
     row += 1;
 
-    // Row 1: Hairline divider
-    if (row < content_limit) {
-        var dx: u16 = 1;
-        while (dx < side_win.width) : (dx += 1) {
-            side_win.writeCell(dx, row, .{
-                .char = .{ .grapheme = "─", .width = 1 },
-                .style = .{ .fg = tokens.border, .bg = tokens.bg_surface },
-            });
-        }
-        row += 1;
-    }
+    // Row 1: Clean breathing space
+    if (row < content_limit) row += 1;
 
     // Section 1: MODEL & CONTEXT
     if (row < content_limit) {
@@ -280,7 +298,12 @@ pub fn renderSidebar(
 
         const ctx_color = if (eff_ctx_pct >= 90) tokens.err else if (eff_ctx_pct >= 70) tokens.warn else tokens.fg_secondary;
         const bar_cols: u16 = @min(@as(u16, 16), inner_w -| 6);
-        drawGraphicalBar(side_win, row, x0, bar_cols, eff_ctx_pct, ctx_color, tokens.border, tokens.bg_surface);
+        const bar_glint: ?u32 = if (state.is_running and state.shimmer_enabled and tokens.mode != .no_color)
+            state.shimmer_phase
+        else
+            null;
+        const glint_fg = theme.mixRgbColor(ctx_color, tokens.fg_primary, 2, 5);
+        drawGraphicalBar(side_win, row, x0, bar_cols, eff_ctx_pct, ctx_color, tokens.border, tokens.bg_surface, glint_fg, bar_glint);
         const pct_lbl = try fa.print("{d}%", .{eff_ctx_pct});
         drawRightAligned(side_win, row, x0, inner_w, pct_lbl, .{ .fg = ctx_color, .bg = tokens.bg_surface, .bold = true });
         row += 1;
@@ -299,7 +322,12 @@ pub fn renderSidebar(
         row += 1;
 
         const bar_cols: u16 = @min(@as(u16, 16), inner_w -| 6);
-        drawGraphicalBar(side_win, row, x0, bar_cols, eff_kv_pct, tokens.accent, tokens.border, tokens.bg_surface);
+        const bar_glint: ?u32 = if (state.is_running and state.shimmer_enabled and tokens.mode != .no_color)
+            state.shimmer_phase +% 4
+        else
+            null;
+        const kv_glint_fg = theme.mixRgbColor(tokens.accent, tokens.fg_primary, 2, 5);
+        drawGraphicalBar(side_win, row, x0, bar_cols, eff_kv_pct, tokens.accent, tokens.border, tokens.bg_surface, kv_glint_fg, bar_glint);
         const kv_lbl = try fa.print("{d}%", .{eff_kv_pct});
         drawRightAligned(side_win, row, x0, inner_w, kv_lbl, .{ .fg = tokens.fg_secondary, .bg = tokens.bg_surface, .bold = true });
         row += 1;
@@ -338,7 +366,12 @@ pub fn renderSidebar(
         if (row < content_limit) {
             const bar_cols: u16 = @min(@as(u16, 16), inner_w -| 6);
             const bar_fg = if (done_cnt == todos.len) tokens.ok else tokens.accent;
-            drawGraphicalBar(side_win, row, x0, bar_cols, plan_pct, bar_fg, tokens.border, tokens.bg_surface);
+            const bar_glint: ?u32 = if (state.is_running and state.shimmer_enabled and tokens.mode != .no_color and done_cnt < todos.len)
+                state.shimmer_phase +% 2
+            else
+                null;
+            const plan_glint_fg = theme.mixRgbColor(bar_fg, tokens.fg_primary, 2, 5);
+            drawGraphicalBar(side_win, row, x0, bar_cols, plan_pct, bar_fg, tokens.border, tokens.bg_surface, plan_glint_fg, bar_glint);
             const pp_lbl = try fa.print("{d}%", .{plan_pct});
             drawRightAligned(side_win, row, x0, inner_w, pp_lbl, .{ .fg = bar_fg, .bg = tokens.bg_surface, .bold = true });
             row += 1;
@@ -356,7 +389,10 @@ pub fn renderSidebar(
             if (row >= content_limit) break;
             const mark: []const u8 = switch (it.status) {
                 .done => "✓ ",
-                .in_progress => "◐ ",
+                .in_progress => if (state.is_running)
+                    try fa.print("{s} ", .{plan_spinner_frames[state.shimmer_phase % plan_spinner_frames.len]})
+                else
+                    "◐ ",
                 .pending => "○ ",
             };
             const mark_fg = switch (it.status) {

@@ -1374,4 +1374,8 @@ cd /home/l/AI/apps/zbit
    - 输入区与顶部交互弹窗/条带占满主区全宽（`x=0, width=main_w`）并移除内嵌元信息条与底部空行，紧贴唯一底部状态栏；
    - 信息零重复分区：模型/上下文遥测在宽屏下仅驻留右侧边栏，思考档位/权限与操作按键提示在底栏，顶栏仅保留工作区与（边栏隐藏时的）`[Ctrl+B] sidebar`；
    - 移除折叠头 `Activity` / `◈ Activity` 前缀，折叠块进行中直接展示最新正在执行的命令（`⌘ bash ...`）或最新思考片段（`Thinking · ... — ...`），仅当整块彻底完毕后才收敛为 `▸ ran ...` / `✕ ...` 汇总行。
+8. **去边框色阶层级、阴影景深与克制呼吸/流光微动效**：
+   - 新增 `ThemeTokens.bg_shadow` 与 `breatheColor`：移除欢迎页 Bento 卡片、右侧边栏分隔墙、代码块头尾框线、输入框静态顶线、`/`/`@` 补全框及 `Ctrl+P` 面板的装饰性框线，改用 `bg_canvas` → `bg_surface` → `bg_card` → `bg_card_header` 色阶与 `bg_shadow` 投影表达层级，仅在 Approval / Question / Rewind 强调性模态框保留圆角边框；
+   - 折叠块（含独立 Thinking 折叠头与展开 `.thinking_line`）统一置于 `bg_surface` 色带并带 `▎` 引导边与最新轮 `[Ctrl+O]` 提示，同时修复 `has_pending_thinking` 在换行后 `line_buf` 为空时漏判问题；
+   - 运行态引入克制微动效：输入区顶边 10 格高光流光彗星（`▔`）、3 段镜面扫光（`renderShimmerText`）、顶栏/边栏 `◈` 菱形呼吸与进度条单格扫光、以及侧边栏活跃待办旋转指示，空闲态零重绘开销。
 

@@ -935,11 +935,11 @@ test "renderFrame: rich Markdown layout, code syntax colors, and aligned table" 
     try std.testing.expect((try findRowContaining(gpa, screen, "• Bullet item")) != null);
     try std.testing.expect((try findRowContaining(gpa, screen, "┃ Quote note")) != null);
 
-    const fence_row = (try findRowContaining(gpa, screen, "╭─ zig")).?;
+    const fence_row = (try findRowContaining(gpa, screen, "1 line")).?;
     const fence_cell = (try findCellAtText(gpa, screen, fence_row, "zig")).?;
     try std.testing.expectEqual(tokens.bg_card_header, fence_cell.style.bg);
-    try std.testing.expect((try findRowContaining(gpa, screen, "1 line")) != null);
-    try std.testing.expect((try findRowContaining(gpa, screen, "╰────────────")) != null);
+    try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, screen, "╭─ zig"));
+    try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, screen, "╰────────────"));
 
     const code_row = (try findRowContaining(gpa, screen, "const x = 42;")).?;
     try std.testing.expect((try findRowContaining(gpa, screen, " 1 │ const x = 42;")) != null);
@@ -1131,7 +1131,7 @@ test "renderFrame: composer card has bg_card, effort rail, metadata bar, and col
 
     const top_div = try extractRowText(gpa, screen, 20);
     defer gpa.free(top_div);
-    try std.testing.expect(std.mem.indexOf(u8, top_div, "────") != null);
+    try std.testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, top_div, "────"));
 
     const comp_txt = try extractRowText(gpa, screen, 21);
     defer gpa.free(comp_txt);
@@ -1144,8 +1144,9 @@ test "renderFrame: composer card has bg_card, effort rail, metadata bar, and col
         try std.testing.expectEqualStrings("┃", comp_cell.char.grapheme);
         try std.testing.expectEqual(tokens.effortColor(h.state.activeEffortStr()), comp_cell.style.fg);
     }
-    const top_border_cell = screen.readCell(1, 20).?;
-    try std.testing.expectEqual(tokens.border, top_border_cell.style.fg);
+    const top_pad_cell = screen.readCell(1, 20).?;
+    try std.testing.expectEqual(tokens.bg_card, top_pad_cell.style.bg);
+    try std.testing.expectEqualStrings(" ", top_pad_cell.char.grapheme);
 
     var c: u16 = 0;
     while (c < screen.width) : (c += 1) {
@@ -1396,7 +1397,7 @@ test "RGB shimmer sweeps active header when enabled and respects NO_COLOR and sh
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
-    // 1. Shimmer ON in dark mode: produces varied RGB cell fg across active header across phases
+    // 1. Shimmer ON in dark mode: produces varied RGB cell fg across active header text cols
     var h = try TestRenderHarness.init(gpa, io, 80, 20);
     defer h.deinit();
     h.state.md.clock_override_ms = 1000;
@@ -1405,16 +1406,16 @@ test "RGB shimmer sweeps active header when enabled and respects NO_COLOR and sh
     h.state.shimmer_phase = 2;
     try h.render();
     const srow = (try findRowContaining(gpa, &h.vx.screen, "⠹ Thinking")).?;
-    const c_a = h.vx.screen.readCell(2, srow).?;
-    const c_b = h.vx.screen.readCell(4, srow).?;
+    const c_a = h.vx.screen.readCell(4, srow).?;
+    const c_b = h.vx.screen.readCell(6, srow).?;
     try std.testing.expect(!std.meta.eql(c_a.style.fg, c_b.style.fg));
 
-    // 2. shimmer_enabled = false disables shimmer wave (uniform fg, shimmer_active = false)
+    // 2. shimmer_enabled = false disables shimmer wave (uniform text fg, shimmer_active = false)
     h.state.shimmer_enabled = false;
     try h.render();
     try std.testing.expect(!h.state.shimmer_active.load(.acquire));
-    const u_a = h.vx.screen.readCell(2, srow).?;
-    const u_b = h.vx.screen.readCell(4, srow).?;
+    const u_a = h.vx.screen.readCell(4, srow).?;
+    const u_b = h.vx.screen.readCell(6, srow).?;
     try std.testing.expectEqual(u_a.style.fg, u_b.style.fg);
 
     // 3. NO_COLOR disables color completely (.default fg)
@@ -1426,7 +1427,7 @@ test "RGB shimmer sweeps active header when enabled and respects NO_COLOR and sh
     try h_nc.state.md.feedThinking(gpa, "active");
     try h_nc.render();
     const nc_row = (try findRowContaining(gpa, &h_nc.vx.screen, "⠋ Thinking")).?;
-    const nc_cell = h_nc.vx.screen.readCell(2, nc_row).?;
+    const nc_cell = h_nc.vx.screen.readCell(4, nc_row).?;
     try std.testing.expectEqual(vaxis.Color.default, nc_cell.style.fg);
     try std.testing.expect(!h_nc.state.shimmer_active.load(.acquire));
 }
@@ -1820,14 +1821,14 @@ test "ListViewport, flush popup positioning, 1/N counter, and slash popup wrap-a
     try std.testing.expect(mcount > 1);
     try std.testing.expectEqual(@as(usize, 0), h.state.slash_popup_vp.selected);
 
-    // Top border includes 1/N index counter and bottom border sits flush above composer top divider (row 18 vs row 19)
+    // Borderless popup header row holds 1/N index counter and last item sits flush above composer row 20
     var cnt_buf: [24]u8 = undefined;
     const expect_cnt1 = try std.fmt.bufPrint(&cnt_buf, "1/{d}", .{mcount});
     const badge_row = (try findRowContaining(gpa, &h.vx.screen, expect_cnt1)).?;
     const vis_rows = @min(mcount, Layout.slash_popup_max_rows);
-    const bot_border_row = badge_row + @as(u16, @intCast(vis_rows)) + 1;
-    // Composer top hairline divider is at row 20 on an 80x24 screen -> popup bottom border MUST be at row 19
-    try std.testing.expectEqual(@as(u16, 19), bot_border_row);
+    const bot_item_row = badge_row + @as(u16, @intCast(vis_rows));
+    // Composer top edge is at row 20 on an 80x24 screen -> last popup row sits flush at row 19
+    try std.testing.expectEqual(@as(u16, 19), bot_item_row);
 
     // Up from 0 wraps to last command and updates badge to N/N
     try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.up });
@@ -3277,13 +3278,20 @@ test "prose wraps at 110 columns on wide terminals while tool/thinking headers s
     try h.render();
     var rows_with_prose: usize = 0;
     var r: u16 = 0;
+    const main_w: u16 = 126; // 160 - 34 wide sidebar (borderless tonal split)
     while (r < h.vx.screen.height) : (r += 1) {
-        const txt = try extractRowText(gpa, &h.vx.screen, r);
-        defer gpa.free(txt);
+        var main_buf: std.ArrayList(u8) = .empty;
+        defer main_buf.deinit(gpa);
+        var col: u16 = 0;
+        while (col < main_w) : (col += 1) {
+            if (h.vx.screen.readCell(col, r)) |cell| {
+                try main_buf.appendSlice(gpa, cell.char.grapheme);
+            }
+        }
+        const txt = main_buf.items;
         if (std.mem.indexOf(u8, txt, "wordy") == null or std.mem.indexOf(u8, txt, "> wide") != null) continue;
         rows_with_prose += 1;
-        const main_slice = if (std.mem.indexOf(u8, txt, "│")) |bar_idx| txt[0..bar_idx] else txt;
-        const trimmed = std.mem.trim(u8, main_slice, " ");
+        const trimmed = std.mem.trim(u8, txt, " ");
         try std.testing.expect(trimmed.len <= 110);
     }
     try std.testing.expect(rows_with_prose >= 3);
@@ -3319,7 +3327,7 @@ test "Ctrl+P redesign: border_focus, bg_card_header tabs, semantic config values
     h.state.panel.config_vp.selected = ConfigFieldId.theme.idx();
     try h.render();
 
-    // 1. Tab bar sits on bg_card_header and active tab uses monochrome inverted pill; border uses border_focus
+    // 1. Borderless tonal Tab bar sits on bg_card_header and active tab uses monochrome inverted pill (zero box border)
     const tab_row = (try findRowContaining(gpa, &h.vx.screen, "1 config")).?;
     const active_cell = (try findCellAtText(gpa, &h.vx.screen, tab_row, "1 config")).?;
     try std.testing.expectEqual(tokens.activeTabStyle().bg, active_cell.style.bg);
@@ -3327,9 +3335,9 @@ test "Ctrl+P redesign: border_focus, bg_card_header tabs, semantic config values
     try std.testing.expect(active_cell.style.bold);
     const inactive_cell = (try findCellAtText(gpa, &h.vx.screen, tab_row, "2 context")).?;
     try std.testing.expectEqual(tokens.bg_card_header, inactive_cell.style.bg);
-    const top_border_cell = h.vx.screen.readCell(0, tab_row - 1).?;
-    try std.testing.expectEqualStrings("╭", top_border_cell.char.grapheme);
-    try std.testing.expectEqual(tokens.border_focus, top_border_cell.style.fg);
+    try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "╭"));
+    const shadow_cell = h.vx.screen.readCell(0, tab_row - 1).?;
+    try std.testing.expectEqual(tokens.bg_shadow, shadow_cell.style.bg);
 
     // 2. Semantic value coloring in Config tab (`true` -> ok, section bar -> border_focus)
     const hdr_row = (try findRowContaining(gpa, &h.vx.screen, "▎ Appearance")).?;
@@ -3476,10 +3484,12 @@ test "/ and @ popups render bg_card + border_focus frame, colored category pills
     const match_c = (try findCellAtText(gpa, &h.vx.screen, cfg_row, "config")).?;
     try std.testing.expectEqual(tokens.accent, match_c.style.fg);
     try std.testing.expect(match_c.style.bold);
-    const border_cell = h.vx.screen.readCell(0, cfg_row - 1).?;
-    try std.testing.expectEqualStrings("╭", border_cell.char.grapheme);
-    try std.testing.expectEqual(tokens.border_focus, border_cell.style.fg);
-    try std.testing.expectEqual(tokens.bg_card, border_cell.style.bg);
+    const hdr_cell = h.vx.screen.readCell(0, cfg_row - 1).?;
+    try std.testing.expectEqual(tokens.bg_card_header, hdr_cell.style.bg);
+    const hdr_txt = try extractRowText(gpa, &h.vx.screen, cfg_row - 1);
+    defer gpa.free(hdr_txt);
+    try std.testing.expect(std.mem.indexOf(u8, hdr_txt, "Commands") != null);
+    try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "╭"));
 
     // 2. `@` popup with skill + file candidates -> [skill] (accent) and [file] (fg_secondary) + match highlight
     h.state.composer.clearRetainingCapacity();
@@ -3619,12 +3629,13 @@ test "Cold Cyber transcript: user Turn #N badge, state-tinted tool cards, semant
     try std.testing.expectEqual(tokens.border_focus, bq_bar.style.fg);
     try std.testing.expectEqual(tokens.bg_surface, bq_bar.style.bg);
 
-    // 4. Code card has 2 lines header + line-number gutters 1 and 2 + footer
+    // 4. Borderless Code card has 2 lines header on bg_card_header + line-number gutters 1 and 2 + clean bg_card footer
     const code_hdr = (try findRowContaining(gpa, &h.vx.screen, "2 lines")).?;
     try std.testing.expectEqual(tokens.bg_card_header, (try findCellAtText(gpa, &h.vx.screen, code_hdr, "zig")).?.style.bg);
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, " 1 │ const a = 1;")) != null);
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, " 2 │ const b = 2;")) != null);
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "╰───")) != null);
+    const code_line2 = (try findRowContaining(gpa, &h.vx.screen, " 2 │ const b = 2;")).?;
+    try std.testing.expectEqual(tokens.bg_card, h.vx.screen.readCell(2, code_line2 + 1).?.style.bg);
+    try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "╰───"));
 
     // 5. Zebra table: header uses bg_card_header, row1 uses bg_card, row2 uses bg_surface
     const th_row = (try findRowContaining(gpa, &h.vx.screen, "K  │ V")).?;
@@ -3696,9 +3707,10 @@ test "renderComposerCard: active border, running pulsing rail & hints, inline pi
     h.state.cursor = h.state.composer.items.len;
     try h.render();
 
-    // Active draft switches top border to border_focus (composer rows 20, 21, 22 at full 0..width)
-    const border_cell = h.vx.screen.readCell(1, 20).?;
-    try std.testing.expectEqual(tokens.border_focus, border_cell.style.fg);
+    // Borderless elevated composer: clean bg_card row 20 (zero static ──── bar)
+    const pad_cell = h.vx.screen.readCell(1, 20).?;
+    try std.testing.expectEqual(tokens.bg_card, pad_cell.style.bg);
+    try std.testing.expectEqualStrings(" ", pad_cell.char.grapheme);
 
     // Inline styling on row 21: col_base = 0 + 1 (rail) + 3 (" > ") = 4
     const text_x0: u16 = 1 + @as(u16, @intCast(Layout.composer_prompt_cols));
@@ -3724,9 +3736,9 @@ test "renderComposerCard: active border, running pulsing rail & hints, inline pi
     try std.testing.expectEqual(expected_col, h.vx.screen.cursor.col);
     try std.testing.expectEqual(@as(u16, 21), h.vx.screen.cursor.row);
 
-    // Running state: rail pulses fg_secondary/accent; unified status bar shows braille spinner & telemetry
+    // Running state: rail breathes, traveling light comet sweeps across row 20, status bar shows braille spinner & telemetry
     h.state.is_running = true;
-    h.state.shimmer_phase = 4; // peak of pulse -> accent
+    h.state.shimmer_phase = 4; // peak of breathe pulse -> accent, crest at c=8 (col 9)
     h.state.prompt_tokens = 63_000;
     h.state.ctx_pct = 24;
     h.state.kv_pct = 98;
@@ -3735,6 +3747,10 @@ test "renderComposerCard: active border, running pulsing rail & hints, inline pi
 
     const run_rail = h.vx.screen.readCell(0, 21).?;
     try std.testing.expectEqual(tokens.accent, run_rail.style.fg);
+
+    const comet_crest = h.vx.screen.readCell(9, 20).?;
+    try std.testing.expectEqualStrings("▔", comet_crest.char.grapheme);
+    try std.testing.expectEqual(tokens.fg_primary, comet_crest.style.fg);
 
     const status_row = try extractRowText(gpa, &h.vx.screen, 23);
     defer gpa.free(status_row);
@@ -3793,11 +3809,10 @@ test "renderComposerCard respects sidebar main_w split and deduplicates model in
     const tokens = themeTokens(.dark);
     try h.render();
 
-    // Sidebar is open at 140x40 (width 30 -> main_w = 110).
-    // Composer spans full main_w [0..109] cleanly before sidebar divider at col 110.
-    const side_div = h.vx.screen.readCell(110, 37).?;
-    try std.testing.expectEqualStrings("│", side_div.char.grapheme);
-    try std.testing.expectEqual(tokens.bg_surface, side_div.style.bg);
+    // Sidebar is open at 140x40 (width 30 -> main_w = 110), separated cleanly via tonal bg_surface vs bg_card (no │ wall).
+    const side_cell = h.vx.screen.readCell(110, 37).?;
+    try std.testing.expectEqualStrings(" ", side_cell.char.grapheme);
+    try std.testing.expectEqual(tokens.bg_surface, side_cell.style.bg);
 
     const comp_edge = h.vx.screen.readCell(109, 37).?;
     try std.testing.expectEqual(tokens.bg_card, comp_edge.style.bg);
@@ -3983,4 +3998,67 @@ test "status bar degrades cleanly at 80x24 and 40x24 without overlap" {
         try std.testing.expect(std.mem.indexOf(u8, bar, "6%") != null);
         try std.testing.expect(utf8DisplayWidth(std.mem.trimEnd(u8, bar, " ")) <= w);
     }
+}
+
+test "thinking fold block renders tonal surface, [Ctrl+O] hint, expanded thinking container, and empty-buffer edge case" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var h = try TestRenderHarness.init(gpa, io, 100, 26);
+    defer h.deinit();
+
+    const tokens = themeTokens(.dark);
+    h.state.md.clock_override_ms = 1000;
+    h.state.is_running = true;
+    try h.state.md.appendUserMessage(gpa, "reason deeply");
+
+    // 1. Streaming thinking right after newline (line_buf empty, active_thinking_seg active)
+    try h.state.md.feedThinking(gpa, "checking edge cases\n");
+    h.state.md.clock_override_ms = 1500;
+    try h.render();
+    const act_row = (try findRowContaining(gpa, &h.vx.screen, "Thinking · 0.5s")).?;
+    const rail_cell = h.vx.screen.readCell(2, act_row).?;
+    try std.testing.expectEqualStrings("▎", rail_cell.char.grapheme);
+    try std.testing.expectEqual(tokens.bg_surface, rail_cell.style.bg);
+    try std.testing.expect((try findCellAtText(gpa, &h.vx.screen, act_row, "[Ctrl+O]")) != null);
+
+    // 2. Finished thinking turn retains tonal fold strip + [Ctrl+O] and expands via Ctrl+O into bg_surface lines
+    try h.state.md.feedText(gpa, "Final answer.\n");
+    h.state.is_running = false;
+    try h.render();
+    const done_row = (try findRowContaining(gpa, &h.vx.screen, "◇ Thought · 0.5s")).?;
+    try std.testing.expectEqual(tokens.bg_surface, h.vx.screen.readCell(2, done_row).?.style.bg);
+    try std.testing.expect((try findCellAtText(gpa, &h.vx.screen, done_row, "[Ctrl+O]")) != null);
+
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 'o', .mods = .{ .ctrl = true } });
+    try h.render();
+    const exp_body_row = (try findRowContaining(gpa, &h.vx.screen, "checking edge cases")).?;
+    const body_rail = h.vx.screen.readCell(2, exp_body_row).?;
+    try std.testing.expectEqualStrings("▎", body_rail.char.grapheme);
+    try std.testing.expectEqual(tokens.bg_surface, body_rail.style.bg);
+}
+
+test "composer traveling light comet sweeps across row 20 while running and clears when idle" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var h = try TestRenderHarness.init(gpa, io, 80, 24);
+    defer h.deinit();
+
+    // Idle: clean bg_card row 20, zero horizontal border glyphs
+    try h.render();
+    var c: u16 = 1;
+    while (c < 80) : (c += 1) {
+        try std.testing.expectEqualStrings(" ", h.vx.screen.readCell(c, 20).?.char.grapheme);
+    }
+
+    // Running: comet moves smoothly between shimmer_phase=2 and shimmer_phase=10
+    h.state.is_running = true;
+    h.state.shimmer_phase = 2; // crest at c=4 -> col 5
+    try h.render();
+    try std.testing.expectEqualStrings("▔", h.vx.screen.readCell(5, 20).?.char.grapheme);
+    try std.testing.expectEqualStrings(" ", h.vx.screen.readCell(25, 20).?.char.grapheme);
+
+    h.state.shimmer_phase = 10; // crest at c=20 -> col 21
+    try h.render();
+    try std.testing.expectEqualStrings("▔", h.vx.screen.readCell(21, 20).?.char.grapheme);
+    try std.testing.expectEqualStrings(" ", h.vx.screen.readCell(5, 20).?.char.grapheme);
 }
