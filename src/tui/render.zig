@@ -7,6 +7,7 @@ const md_mod = @import("markdown.zig");
 const comp = @import("composer.zig");
 const state_mod = @import("state.zig");
 const layout = @import("layout.zig");
+const chrome = @import("chrome.zig");
 
 const ThemeMode = theme.ThemeMode;
 const ThemeTokens = theme.ThemeTokens;
@@ -105,7 +106,7 @@ pub fn renderFrame(l0: std.mem.Allocator, vx: *vaxis.Vaxis, tty_w: *std.Io.Write
 }
 
 pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *vaxis.Vaxis, tty_w: *std.Io.Writer, state: *TuiAppState) !void {
-    const tokens = themeTokens(state.theme_mode);
+    const tokens = state.tokens();
     const win = vx.window();
     win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.primaryStyle() });
     if (win.height < Layout.min_height or win.width < Layout.min_width) {
@@ -306,7 +307,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
 
     // Check optional compact strip above composer (queued prompt preview)
     const has_strip: bool = !has_bottom_panel and
-        (state.queue.items.items.len > 0 and win.height >= Layout.panel_min_screen_height);
+        (chrome.hasPill(state) and win.height >= Layout.panel_min_screen_height);
     const strip_rows: u16 = if (has_strip) 1 else 0;
     const popup_anchor_from_bottom: u16 = if (show_composer)
         (if (has_strip) composer_chrome_from_bottom + strip_rows else composer_chrome_from_bottom -| comp_top_gap)
@@ -317,7 +318,9 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
         const strip_y: i17 = @intCast(win.height - composer_chrome_from_bottom - 1);
         const strip_win = win.child(.{ .x_off = @intCast(margin_x), .y_off = strip_y, .width = comp_w, .height = 1 });
         strip_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.barStyle() });
-        if (state.queue.items.items.len > 0) {
+        if (!state.queue.focused) {
+            try chrome.renderPill(fa, strip_win, tokens, state);
+        } else if (state.queue.items.items.len > 0) {
             const q_sel = state.queue.viewport.selected;
             const first_item = state.queue.items.items[@min(q_sel, state.queue.items.items.len - 1)];
             const qmsg = try fa.print(" Q[{d}] ({s}) {s}  |  Ctrl+Q focus · Tab mode · Enter edit", .{
@@ -380,6 +383,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
 
         const total = committed_rows.len + tail_rows.len;
         state.timeline_vp.total_items = total;
+        if (total == 0 and chrome.welcomeVisible(state)) try chrome.renderWelcome(fa, body, tokens, state, card_x, card_w);
         const probe_off: usize = if (state.auto_scroll)
             total -| body_h
         else if (total > body_h)
@@ -1175,7 +1179,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
             };
             const ro_lines: []const []const u8 = switch (state.panel.tab) {
                 .context => &ctx_lines,
-                .status => &status_lines,
+                .status => try chrome.withPlan(fa, state, &status_lines),
                 .help => &help_lines,
                 .config, .jobs => &.{},
             };

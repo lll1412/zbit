@@ -3,6 +3,7 @@
 const std = @import("std");
 const serve = @import("../serve.zig");
 const theme = @import("theme.zig");
+const chrome_data = @import("chrome_data.zig");
 const md_mod = @import("markdown.zig");
 const comp = @import("composer.zig");
 const state_mod = @import("state.zig");
@@ -405,6 +406,10 @@ pub fn applyConfigPayload(state: *TuiAppState, obj: std.json.ObjectMap) void {
         setFieldOptionByStr(state.panel.fieldPtr(.theme), v.string);
         syncLocalStateFromPanelField(state, .theme);
     };
+    if (obj.get("tui_notify")) |v| if (v == .string) {
+        if (chrome_data.NotifyMode.fromStr(v.string)) |nm| state.chrome.notify_mode = nm;
+    };
+    if (obj.get("version")) |v| if (v == .string) state.chrome.setVersion(v.string);
     if (obj.get("tui_view")) |v| if (v == .string) {
         setFieldOptionByStr(state.panel.fieldPtr(.view), v.string);
         syncLocalStateFromPanelField(state, .view);
@@ -1236,6 +1241,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                 const is_esc = if (p.get("is_escalation")) |ev| if (ev == .bool) ev.bool else false else false;
                 const reason = if (p.get("reason")) |rv| if (rv == .string) rv.string else "" else "";
                 state.pending_approval = PendingApproval.init(aid, tname, args_sum, is_esc, reason);
+                state.chrome.requestNotify(.approval);
                 state.setNotice(if (is_esc) "escalation required" else "approval required");
             } else if (std.mem.eql(u8, ev_type, "question_required")) {
                 try flushStreamPacer(l0, state);
@@ -1247,6 +1253,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                     old_pq.deinit(l0);
                     state.pending_question = null;
                 }
+                state.chrome.requestNotify(.question);
                 var pq: PendingQuestion = .{ .multi_select = multi };
                 const qid_n = @min(qid.len, pq.question_id_buf.len);
                 @memcpy(pq.question_id_buf[0..qid_n], qid[0..qid_n]);
@@ -1314,6 +1321,9 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                     state.tok_per_sec = @intCast((comp_tok * 1000) / elapsed_ms);
                 }
                 state.md.markAttemptBoundary();
+            } else if (std.mem.eql(u8, ev_type, "todo_updated")) {
+                try applyTodoUpdated(l0, state, p);
+                state.immediate_render_needed = true;
             } else if (std.mem.eql(u8, ev_type, "approval_resolved")) {
                 const aid: u64 = if (p.get("approval_id")) |av| if (av == .integer and av.integer >= 0) @intCast(av.integer) else 0 else 0;
                 if (state.pending_approval) |ap| {
@@ -1354,6 +1364,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                 }
                 const ok = if (p.get("ok")) |ov| if (ov == .bool) ov.bool else true else true;
                 const err_msg = if (p.get("err_msg")) |ev| if (ev == .string) ev.string else "" else "";
+                state.chrome.requestNotify(if (ok) .turn_done else .turn_error);
                 if (!ok and err_msg.len > 0) {
                     state.setNotice(err_msg);
                     const err_line = try l0.print("\n[error] {s}\n", .{err_msg});
@@ -1369,5 +1380,22 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                 }
             }
         }
+    }
+}
+
+/// Replaces the todo list from a `todo_updated` event (`items`: [{text,status}]); malformed entries are skipped.
+/// `p` is borrowed for the call (text is copied).
+fn applyTodoUpdated(l0: std.mem.Allocator, state: *TuiAppState, p: std.json.ObjectMap) !void {
+    const items_v = p.get("items") orelse return;
+    if (items_v != .array) return;
+    state.chrome.clearTodos(l0);
+    for (items_v.array.items) |it| {
+        if (it != .object) continue;
+        const text_v = it.object.get("text") orelse continue;
+        if (text_v != .string) continue;
+        const st_s = if (it.object.get("status")) |sv| if (sv == .string) sv.string else "pending" else "pending";
+        const clean = try theme.sanitizeTerminalText(l0, text_v.string);
+        errdefer l0.free(clean);
+        try state.chrome.todos.append(l0, .{ .text = clean, .status = chrome_data.TodoStatus.fromStr(st_s) });
     }
 }

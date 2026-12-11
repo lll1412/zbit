@@ -6,6 +6,7 @@ const vaxis = @import("vaxis");
 const theme = @import("theme.zig");
 const md_mod = @import("markdown.zig");
 const comp = @import("composer.zig");
+const chrome_data = @import("chrome_data.zig");
 
 const ThemeMode = theme.ThemeMode;
 const TurnFoldMode = theme.TurnFoldMode;
@@ -475,6 +476,8 @@ pub const TuiAppState = struct {
     theme_mode: ThemeMode,
     panel: DataPanelState,
     queue: RunningQueue = .{},
+    /// Notifications, focus, system-theme probe, todo progress, version (see chrome_data.zig).
+    chrome: chrome_data.ChromeState = .{},
     md: MarkdownStreamState = .init(),
     composer: std.ArrayList(u8) = .empty,
     cursor: usize = 0,
@@ -634,6 +637,7 @@ pub const TuiAppState = struct {
 
     pub fn deinit(self: *TuiAppState, alloc: std.mem.Allocator) void {
         if (self.local_tz) |*tz| tz.deinit();
+        self.chrome.deinit(alloc);
         if (self.pending_question) |*pq| pq.deinit(alloc);
         self.clearSessions(alloc);
         self.sessions.deinit(alloc);
@@ -956,6 +960,12 @@ pub const TuiAppState = struct {
         }
         self.selected_model_idx = 0;
         self.refreshCapsSummary();
+    }
+
+    /// Active palette: `system` is resolved from the OSC 11 probe, other modes are static.
+    pub fn tokens(self: *const TuiAppState) theme.ThemeTokens {
+        if (self.theme_mode == .system) return theme.systemTokens(self.chrome.system_light, self.chrome.system_bg);
+        return theme.themeTokens(self.theme_mode);
     }
 
     pub fn setNotice(self: *TuiAppState, msg: []const u8) void {
