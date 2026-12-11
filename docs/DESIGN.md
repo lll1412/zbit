@@ -1329,3 +1329,20 @@ cd /home/l/AI/apps/zbit
 - `approval_required` 新增可选 `preview`：与 diff 同形（针对当前文件**内存计算，不写盘**），bash 为 `{"kind":"command","text":完整命令}`；同样 400 行上限。
 - 配置：`tui.theme` 增加 `system` 且为默认；新增 `tui.notify = auto|osc9|bell|off`（默认 auto，`config/get.tui_notify`）；`config/get.version` 暴露构建版本（`ext.ZBIT_VERSION`，`main.ZBIT_VERSION` 同源）。
 - 说明：diff 展示去掉行尾 `\r`，纯 LF↔CRLF 转换会显示为内容相同的 -/+ 行；预览仅对 <4MiB 的普通文件（或不存在的新文件）生成，否则省略 `preview`。
+
+### 10.11 ADR-9：TUI UX 整改（A 交互/呈现 + B 协议联动，`src/tui/*` + §10.10）
+
+**A 组（TUI）**：
+- A1/A2/A3 折叠与工具行：`Ctrl+O` 切换最新 Activity 组；`Alt+↑/↓` 进入块焦点模式（选中背景 + `▌` 标记，`Enter`/`Space` 折叠，`Esc` 或任意可打印键退出，视口跟随），鼠标点击折叠保留。工具行 `<glyph> <tool> <target> [· +A −R] [· exit N] · <dur>`（◐ ✓ ✗ ⊘）；展开输出上限 10 行（bash 取最后 10 行，`… N more lines`，焦点上 `Enter` 展开全部）；edit/write 内联 diff（统一视图，≤40 行）。Thinking：进行中 `◐ Thinking · 3.2s` + 单行预览，完成 `◇ Thought · 12.0s · ~840 tok` 默认折叠。视图模式：compact=每轮一行 Activity 摘要；normal=逐工具行、输出折叠；verbose=逐工具行且展开受限输出。正文换行上限 110 列（代码块/表格/diff 可用全宽）。
+- A4 欢迎屏（仅空 transcript）：版本、模型、cwd、权限模式、≤3 个近期会话（提示 `/resume`）、3 条 tips。
+- A5 大粘贴（>10 行或 >1000 字节）折叠为原子标记 `[paste #N +L lines]` / `[paste #N C chars]`，光标/退格/删除按整体处理，提交与历史中展开为原文。
+- A6 `Ctrl+G` 用 `$VISUAL`/`$EDITOR`（回退 vi）编辑草稿；挂起/恢复 vaxis（含鼠标、粘贴、kitty、焦点上报）。
+- A7 通知：`tui.notify = auto|osc9|bell|off`，启用 CSI ?1004 焦点上报，仅在终端失焦时于回合结束/approval/question/错误时发送（auto=OSC 9+BEL）。
+- A8 `Ctrl+P` 配置面板：model/provider 行不再随 ←/→ 变化，`Enter` 打开选择器；所有修改给出明确提示（`shimmer: off`、`model → <id>`、`view: verbose`）。
+- A9 `system` 主题（默认）：OSC 11 查询背景（超时回退 dark）选 light/dark 调色板，不绘制显式画布背景，前景/背景对比度 ≥4.5:1；显式 `dark`/`light` 不变。
+- A10 `Alt+Enter`：运行中且 composer 非空时以非默认队列模式发送（steer↔follow_up），否则仍为换行；运行中 `Esc` 中断并把仍排队的 follow_up 放回 composer（草稿在前，空行连接）；`Ctrl+Q` 队列编辑保留。
+- A11 窄宽适配：面板页脚、弹窗、提示按宽度降级。
+
+**B 组（协议联动）**：B1 `tool_end` 增补 duration/exit/output 统计与 `display`；B2 审批面板显示 diff/完整命令预览，`t` 切换 unified/split（≥120 列默认 split），`f` 全屏预览（↑↓/PgUp/PgDn 滚动，`Esc`/`f` 退出），y/a/n/d/Enter/Esc 不变（`src/tui/diff.zig` 负责布局与词级高亮）；B3 `todo_updated` 事件 → composer 上方 pill 行 `☐ d/t · 当前项` + `⧗ N queued · Ctrl+Q`（按宽度降级）及 `Ctrl+P` 状态页 `── Plan ──`。协议字段见 §10.10。
+
+新增模块 `tui/diff.zig`、`tui/chrome.zig`、`tui/chrome_data.zig`、`tui/chrome_tests.zig` 已登记于 `check_arch.zig` 与 `AGENTS.md`；tui/* 仍不得导入 agent/llm/tools/ext/store/net。
