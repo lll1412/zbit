@@ -302,17 +302,18 @@ fn benchArena1000Turns(io: std.Io, gpa: std.mem.Allocator, report: *BenchReport)
 }
 
 fn benchInProcessGrep(io: std.Io, gpa: std.mem.Allocator, report: *BenchReport) !void {
-    // Compute exact total bytes in src/ for MB/s reporting
+    // Compute exact total bytes recursively in src/ for MB/s reporting
     var src_files: usize = 0;
     var src_bytes: usize = 0;
     {
         var dir = try std.Io.Dir.cwd().openDir(io, "src", .{ .iterate = true });
         defer dir.close(io);
-        var it = dir.iterate();
-        while (try it.next(io)) |entry| {
+        var walker = try dir.walk(gpa);
+        defer walker.deinit();
+        while (try walker.next(io)) |entry| {
             if (entry.kind == .file) {
                 src_files += 1;
-                const st = try dir.statFile(io, entry.name, .{});
+                const st = try entry.dir.statFile(io, entry.basename, .{});
                 src_bytes += @intCast(st.size);
             }
         }

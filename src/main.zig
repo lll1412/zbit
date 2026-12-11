@@ -1053,7 +1053,7 @@ fn execHeadlessRun(
         .sessions_dir = if (storage_opt) |s| s.sessions_dir else "",
         .auto_remove_empty_wal = false,
         .blob_dir = if (storage_opt) |s| s.blob_dir else "",
-        .interactive_mode = true,
+        .interactive_mode = false,
         .max_steps_per_turn = opts.max_turns,
         .max_budget_tokens = opts.max_budget_tokens,
         .max_tokens_output = max_out,
