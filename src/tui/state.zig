@@ -1056,6 +1056,9 @@ pub fn syncLocalStateFromPanelField(state: *TuiAppState, fid: ConfigFieldId) voi
             const qm = state.panel.field(.running_queue_mode).value();
             state.queue.default_mode = if (std.mem.eql(u8, qm, "steer")) .steer else .follow_up;
         },
+        .notify => {
+            if (chrome_data.NotifyMode.fromStr(state.panel.field(.notify).value())) |nm| state.chrome.notify_mode = nm;
+        },
         else => {},
     }
 }

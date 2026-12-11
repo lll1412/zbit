@@ -407,7 +407,8 @@ pub fn applyConfigPayload(state: *TuiAppState, obj: std.json.ObjectMap) void {
         syncLocalStateFromPanelField(state, .theme);
     };
     if (obj.get("tui_notify")) |v| if (v == .string) {
-        if (chrome_data.NotifyMode.fromStr(v.string)) |nm| state.chrome.notify_mode = nm;
+        setFieldOptionByStr(state.panel.fieldPtr(.notify), v.string);
+        syncLocalStateFromPanelField(state, .notify);
     };
     if (obj.get("version")) |v| if (v == .string) state.chrome.setVersion(v.string);
     if (obj.get("tui_view")) |v| if (v == .string) {

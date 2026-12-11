@@ -519,7 +519,8 @@ pub const ConfigFieldId = enum(usize) {
     shimmer = 8,
     mouse = 9,
     running_queue_mode = 10,
-    permission_mode = 11,
+    notify = 11,
+    permission_mode = 12,
 
     pub const count = @typeInfo(ConfigFieldId).@"enum".field_names.len;
 
@@ -536,7 +537,7 @@ pub const ConfigFieldId = enum(usize) {
         return switch (self) {
             .provider, .provider_base_url, .provider_api_key => .provider,
             .model, .effort, .compaction_enabled => .model,
-            .theme, .view, .shimmer, .mouse, .running_queue_mode => .appearance,
+            .theme, .view, .shimmer, .mouse, .running_queue_mode, .notify => .appearance,
             .permission_mode => .safety,
         };
     }
@@ -554,6 +555,7 @@ pub const ConfigFieldId = enum(usize) {
             .shimmer => "shimmer",
             .mouse => "mouse",
             .running_queue_mode => "queue mode",
+            .notify => "notify",
             .permission_mode => "permissions",
         };
     }
@@ -703,6 +705,7 @@ pub fn defaultConfigFields() [ConfigFieldId.count]ConfigField {
         .{ .key = "tui.shimmer", .locked = false, .source = "default", .options = &.{ "true", "false" }, .selected_opt = 0 },
         .{ .key = "tui.mouse", .locked = false, .source = "default", .options = &.{ "true", "false" }, .selected_opt = 0 },
         .{ .key = "input.running_queue_mode", .locked = false, .source = "default", .options = &.{ "follow_up", "steer" }, .selected_opt = 0 },
+        .{ .key = "tui.notify", .locked = false, .source = "default", .options = &.{ "auto", "osc9", "bell", "off" }, .selected_opt = 0 },
         .{ .key = "permission_mode", .locked = false, .source = "default", .options = &.{ "ask", "auto", "full-access" }, .selected_opt = 0 },
     };
 }
