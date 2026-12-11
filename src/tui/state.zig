@@ -1,0 +1,1151 @@
+//! tui/state.zig — Canonical TUI application state, row-cache metadata, StreamPacer, and local UI helpers.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const vaxis = @import("vaxis");
+const theme = @import("theme.zig");
+const md_mod = @import("markdown.zig");
+const comp = @import("composer.zig");
+
+const ThemeMode = theme.ThemeMode;
+const TurnFoldMode = theme.TurnFoldMode;
+const ViewMode = theme.ViewMode;
+const resolveTheme = theme.resolveTheme;
+const ListViewport = theme.ListViewport;
+const Layout = theme.Layout;
+const Telemetry = theme.Telemetry;
+const Unicode = theme.Unicode;
+const DefaultStrings = theme.DefaultStrings;
+const nowTuiMs = theme.nowTuiMs;
+const sanitizeTerminalText = theme.sanitizeTerminalText;
+const LineKind = md_mod.LineKind;
+const InlineSpan = md_mod.InlineSpan;
+const RenderedLine = md_mod.RenderedLine;
+const CodeToken = md_mod.CodeToken;
+const MarkdownStreamState = md_mod.MarkdownStreamState;
+const freeWrappedSpanRows = md_mod.freeWrappedSpanRows;
+const SlashCommandId = comp.SlashCommandId;
+const SlashCommandSpec = comp.SlashCommandSpec;
+const BUILTIN_SLASH_COMMANDS = comp.BUILTIN_SLASH_COMMANDS;
+const filterSlashCommands = comp.filterSlashCommands;
+const AtCandidateKind = comp.AtCandidateKind;
+const AtCandidate = comp.AtCandidate;
+const findActiveAtQuery = comp.findActiveAtQuery;
+const filterAtCandidates = comp.filterAtCandidates;
+const RunningQueue = comp.RunningQueue;
+const ConfigFieldId = comp.ConfigFieldId;
+const ConfigField = comp.ConfigField;
+const DataPanelState = comp.DataPanelState;
+const SlashArgContext = comp.SlashArgContext;
+const SlashArgOption = comp.SlashArgOption;
+const findActiveSlashArgContext = comp.findActiveSlashArgContext;
+const slashCmdHasArgPicker = comp.slashCmdHasArgPicker;
+
+pub const VisualRowKind = enum {
+    blank,
+    folded_turn,
+    user_message,
+    activity_summary,
+    thinking_header,
+    thinking_line,
+    tool_header,
+    tool_output,
+    heading,
+    code_open,
+    code_line,
+    code_close,
+    blockquote,
+    list_item,
+    hr,
+    table_sep,
+    table_cells,
+    paragraph,
+};
+
+pub const DetectedLink = struct {
+    byte_start: usize,
+    byte_end: usize,
+    uri: []const u8,
+};
+
+pub const LinkHit = struct {
+    col_start: u16 = 0,
+    col_end: u16 = 0,
+    uri_buf: [512]u8 = @splat(0),
+    uri_len: usize = 0,
+
+    pub fn uriSlice(self: *const LinkHit) []const u8 {
+        return self.uri_buf[0..self.uri_len];
+    }
+};
+
+pub const VisibleRowHit = struct {
+    fold_key: ?u64 = null,
+    fold_is_folded: bool = false,
+    link_count: u8 = 0,
+    links: [4]LinkHit = @splat(.{}),
+
+    pub fn clear(self: *VisibleRowHit) void {
+        self.fold_key = null;
+        self.fold_is_folded = false;
+        self.link_count = 0;
+    }
+
+    pub fn addLink(self: *VisibleRowHit, col_start: u16, col_end: u16, uri: []const u8) void {
+        if (uri.len == 0 or col_end <= col_start or self.link_count >= self.links.len) return;
+        var slot = &self.links[self.link_count];
+        slot.col_start = col_start;
+        slot.col_end = col_end;
+        const n = @min(uri.len, slot.uri_buf.len);
+        @memcpy(slot.uri_buf[0..n], uri[0..n]);
+        slot.uri_len = n;
+        self.link_count += 1;
+    }
+
+    pub fn linkAt(self: *const VisibleRowHit, col: u16) ?[]const u8 {
+        var i: usize = 0;
+        while (i < self.link_count) : (i += 1) {
+            const lk = &self.links[i];
+            if (col >= lk.col_start and col < lk.col_end) {
+                return lk.uriSlice();
+            }
+        }
+        return null;
+    }
+};
+
+pub const TrackedJobInfo = struct {
+    id: u64,
+    pgid: i64,
+    running: bool,
+    exit_code: i32,
+    elapsed_ms: u64,
+    label: []u8,
+    command: []u8,
+};
+
+pub const SessionInfo = struct {
+    id: []u8,
+    path: []u8,
+    title: []u8,
+    turns: usize,
+    updated_sec: i64,
+    is_current: bool,
+};
+
+pub const VisualRow = struct {
+    vkind: VisualRowKind,
+    turn_num: usize = 0,
+    level: u8 = 0,
+    is_active: bool = false,
+    fold_key: ?u64 = null,
+    fold_is_folded: bool = false,
+    prefix: []const u8 = "",
+    text: []const u8 = "",
+    spans: []const InlineSpan = &.{},
+    code_tokens: []const CodeToken = &.{},
+    links: []const DetectedLink = &.{},
+};
+
+pub const TurnVisualMeta = struct {
+    first_row: usize = 0,
+    has_rows: bool = false,
+    prompt_snippet: []const u8 = "",
+};
+
+pub const VisualRowCacheKey = struct {
+    committed_generation: u64 = std.math.maxInt(u64),
+    card_w: u16 = 0,
+    body_text_w: usize = 0,
+    view_mode: ViewMode = .compact,
+    effective_turn_fold: TurnFoldMode = .auto,
+    fold_override_gen: u64 = 0,
+    active_thinking_tenth: ?u64 = null,
+    has_pending_thinking: bool = false,
+    valid: bool = false,
+
+    pub fn matches(a: VisualRowCacheKey, b: VisualRowCacheKey) bool {
+        if (!a.valid or !b.valid) return false;
+        return a.committed_generation == b.committed_generation and
+            a.card_w == b.card_w and
+            a.body_text_w == b.body_text_w and
+            a.view_mode == b.view_mode and
+            a.effective_turn_fold == b.effective_turn_fold and
+            a.fold_override_gen == b.fold_override_gen and
+            a.active_thinking_tenth == b.active_thinking_tenth and
+            a.has_pending_thinking == b.has_pending_thinking;
+    }
+};
+
+pub const VisualRowCache = struct {
+    arena: ?std.heap.ArenaAllocator = null,
+    key: VisualRowCacheKey = .{},
+    rows: []const VisualRow = &.{},
+    turn_meta: []const TurnVisualMeta = &.{},
+    total_turns: usize = 0,
+    last_turn_folded: bool = false,
+    has_active_shimmer: bool = false,
+    last_build_bytes: usize = 0,
+    hits: usize = 0,
+    misses: usize = 0,
+
+    // Incremental intra-line tail cache (avoids rebuilding past turns per streamed character)
+    tail_arena: ?std.heap.ArenaAllocator = null,
+    tail_rows: []const VisualRow = &.{},
+    tail_generation: u64 = std.math.maxInt(u64),
+    tail_body_w: usize = 0,
+    tail_card_w: u16 = 0,
+    tail_valid: bool = false,
+
+    pub fn invalidate(self: *VisualRowCache) void {
+        self.key.valid = false;
+        self.tail_valid = false;
+    }
+
+    pub fn deinit(self: *VisualRowCache) void {
+        if (self.arena) |*ar| {
+            ar.deinit();
+            self.arena = null;
+        }
+        if (self.tail_arena) |*tar| {
+            tar.deinit();
+            self.tail_arena = null;
+        }
+        self.rows = &.{};
+        self.turn_meta = &.{};
+        self.tail_rows = &.{};
+        self.key.valid = false;
+        self.tail_valid = false;
+    }
+};
+
+pub const StreamPacer = struct {
+    text_buf: std.ArrayList(u8) = .empty,
+    text_head: usize = 0,
+    think_buf: std.ArrayList(u8) = .empty,
+    think_head: usize = 0,
+
+    pub fn deinit(self: *StreamPacer, alloc: std.mem.Allocator) void {
+        self.text_buf.deinit(alloc);
+        self.think_buf.deinit(alloc);
+    }
+
+    pub fn clearRetainingCapacity(self: *StreamPacer) void {
+        self.text_buf.clearRetainingCapacity();
+        self.text_head = 0;
+        self.think_buf.clearRetainingCapacity();
+        self.think_head = 0;
+    }
+
+    pub fn hasPending(self: *const StreamPacer) bool {
+        return self.think_head < self.think_buf.items.len or self.text_head < self.text_buf.items.len;
+    }
+
+    pub fn enqueueThinking(self: *StreamPacer, alloc: std.mem.Allocator, chunk: []const u8) !void {
+        if (chunk.len == 0) return;
+        try self.think_buf.appendSlice(alloc, chunk);
+    }
+
+    pub fn enqueueText(self: *StreamPacer, alloc: std.mem.Allocator, chunk: []const u8) !void {
+        if (chunk.len == 0) return;
+        try self.text_buf.appendSlice(alloc, chunk);
+    }
+
+    pub fn nextUtf8Slice(buf: []const u8, head: *usize) []const u8 {
+        if (head.* >= buf.len) return "";
+        const rem = buf.len - head.*;
+        const target = @min(rem, @max(@as(usize, 4), (rem + 2) / 3));
+        var end = head.* + target;
+        while (end < buf.len and (buf[end] & 0xC0) == 0x80) : (end += 1) {}
+        const slice = buf[head.*..end];
+        head.* = end;
+        return slice;
+    }
+
+    pub fn stepDrain(self: *StreamPacer, alloc: std.mem.Allocator, md: *MarkdownStreamState) !bool {
+        if (self.think_head < self.think_buf.items.len) {
+            const s = nextUtf8Slice(self.think_buf.items, &self.think_head);
+            var wrote = false;
+            if (s.len > 0) {
+                try md.feedThinking(alloc, s);
+                wrote = true;
+            }
+            if (self.think_head >= self.think_buf.items.len) {
+                self.think_buf.clearRetainingCapacity();
+                self.think_head = 0;
+            }
+            return wrote;
+        }
+        if (self.text_head < self.text_buf.items.len) {
+            const s = nextUtf8Slice(self.text_buf.items, &self.text_head);
+            var wrote = false;
+            if (s.len > 0) {
+                try md.feedText(alloc, s);
+                wrote = true;
+            }
+            if (self.text_head >= self.text_buf.items.len) {
+                self.text_buf.clearRetainingCapacity();
+                self.text_head = 0;
+            }
+            return wrote;
+        }
+        return false;
+    }
+
+    pub fn flushAll(self: *StreamPacer, alloc: std.mem.Allocator, md: *MarkdownStreamState) !void {
+        if (self.think_head < self.think_buf.items.len) {
+            try md.feedThinking(alloc, self.think_buf.items[self.think_head..]);
+        }
+        self.think_buf.clearRetainingCapacity();
+        self.think_head = 0;
+        if (self.text_head < self.text_buf.items.len) {
+            try md.feedText(alloc, self.text_buf.items[self.text_head..]);
+        }
+        self.text_buf.clearRetainingCapacity();
+        self.text_head = 0;
+    }
+};
+
+pub const DiscoveredModelInfo = struct {
+    id: []u8,
+    context_window: u32,
+    max_output_tokens: u32,
+    supports_vision: bool,
+    supports_reasoning: bool,
+    discovered: bool,
+};
+
+pub const PendingApproval = struct {
+    approval_id: u64,
+    is_escalation: bool = false,
+    tool_name_buf: [64]u8 = @splat(0),
+    tool_name_len: usize = 0,
+    args_buf: [256]u8 = @splat(0),
+    args_len: usize = 0,
+    reason_buf: [128]u8 = @splat(0),
+    reason_len: usize = 0,
+    selected_opt: u8 = 0, // 0=allow_once, 1=allow_session, 2=deny, 3=deny_with_note
+    deny_note_active: bool = false,
+    deny_note_buf: [160]u8 = @splat(0),
+    deny_note_len: usize = 0,
+
+    pub fn init(id: u64, name: []const u8, args_summary: []const u8, is_escalation: bool, reason: []const u8) PendingApproval {
+        var pa: PendingApproval = .{
+            .approval_id = id,
+            .is_escalation = is_escalation,
+        };
+        const tn = @min(name.len, pa.tool_name_buf.len);
+        @memcpy(pa.tool_name_buf[0..tn], name[0..tn]);
+        pa.tool_name_len = tn;
+        const an = @min(args_summary.len, pa.args_buf.len);
+        @memcpy(pa.args_buf[0..an], args_summary[0..an]);
+        pa.args_len = an;
+        const rn = @min(reason.len, pa.reason_buf.len);
+        @memcpy(pa.reason_buf[0..rn], reason[0..rn]);
+        pa.reason_len = rn;
+        return pa;
+    }
+
+    pub fn fromTool(id: u64, name: []const u8) PendingApproval {
+        return init(id, name, "", false, "");
+    }
+
+    pub fn toolName(self: *const PendingApproval) []const u8 {
+        return self.tool_name_buf[0..self.tool_name_len];
+    }
+
+    pub fn argsSummary(self: *const PendingApproval) []const u8 {
+        return self.args_buf[0..self.args_len];
+    }
+
+    pub fn reasonSlice(self: *const PendingApproval) []const u8 {
+        return self.reason_buf[0..self.reason_len];
+    }
+
+    pub fn denyNote(self: *const PendingApproval) []const u8 {
+        return self.deny_note_buf[0..self.deny_note_len];
+    }
+};
+
+pub const PendingQuestion = struct {
+    question_id_buf: [32]u8 = @splat(0),
+    question_id_len: usize = 0,
+    question_buf: [512]u8 = @splat(0),
+    question_len: usize = 0,
+    options: std.ArrayList([]u8) = .empty,
+    multi_select: bool = false,
+    selected_idx: usize = 0,
+    checked_mask: u32 = 0,
+    other_active: bool = false,
+    other_buf: [256]u8 = @splat(0),
+    other_len: usize = 0,
+
+    pub fn deinit(self: *PendingQuestion, alloc: std.mem.Allocator) void {
+        for (self.options.items) |opt| alloc.free(opt);
+        self.options.deinit(alloc);
+    }
+
+    pub fn questionId(self: *const PendingQuestion) []const u8 {
+        return self.question_id_buf[0..self.question_id_len];
+    }
+
+    pub fn questionText(self: *const PendingQuestion) []const u8 {
+        return self.question_buf[0..self.question_len];
+    }
+
+    pub fn otherText(self: *const PendingQuestion) []const u8 {
+        return self.other_buf[0..self.other_len];
+    }
+};
+
+pub const TuiAppState = struct {
+    no_color: bool,
+    theme_mode: ThemeMode,
+    panel: DataPanelState,
+    queue: RunningQueue = .{},
+    md: MarkdownStreamState = .init(),
+    composer: std.ArrayList(u8) = .empty,
+    cursor: usize = 0,
+    timeline_vp: ListViewport = .{},
+    last_body_rows: usize = Layout.fallback_page_rows,
+    slash_popup_vp: ListViewport = .{},
+    slash_popup_dismissed: bool = false,
+    slash_arg_vp: ListViewport = .{},
+    slash_arg_dismissed: bool = false,
+    at_candidates: std.ArrayList(AtCandidate) = .empty,
+    at_popup_vp: ListViewport = .{},
+    at_popup_dismissed: bool = false,
+    pending_approval: ?PendingApproval = null,
+    pending_question: ?PendingQuestion = null,
+    history: std.ArrayList([]u8) = .empty,
+    history_idx: ?usize = null,
+    history_draft: std.ArrayList(u8) = .empty,
+    auto_scroll: bool = true,
+    is_running: bool = false,
+    view_mode: ViewMode = .compact,
+    turn_fold_override: ?TurnFoldMode = null,
+    fold_overrides: std.AutoHashMapUnmanaged(u64, bool) = .empty,
+    fold_override_gen: u64 = 0,
+    shimmer_enabled: bool = true,
+    shimmer_phase: u32 = 0,
+    branch_generation: u32 = 0,
+    trusted: bool = false,
+    ctx_pct: u32 = 0,
+    kv_pct: u32 = 0,
+    tok_per_sec: u32 = 0,
+    prompt_tokens: u64 = 0,
+    cached_tokens: u64 = 0,
+    completion_tokens: u64 = 0,
+    shimmer_active: std.atomic.Value(bool) = .init(false),
+    ticker_active: std.atomic.Value(bool) = .init(false),
+    tick_pending: std.atomic.Value(bool) = .init(false),
+    shimmer_tick_div: u8 = 0,
+    stream_pacing_enabled: bool = false,
+    paced_dirty: bool = false,
+    immediate_render_needed: bool = true,
+    pacer: StreamPacer = .{},
+    row_cache: VisualRowCache = .{},
+    visible_hits: [128]VisibleRowHit = @splat(.{}),
+    visible_hit_top_y: u16 = 0,
+    visible_hit_rows: usize = 0,
+    visible_body_x0: u16 = 0,
+    visible_body_x1: u16 = 0,
+    hover_pointer: bool = false,
+    last_opened_uri_buf: [256]u8 = @splat(0),
+    last_opened_uri_len: usize = 0,
+    suppress_system_open_for_test: bool = false,
+    io_opt: ?std.Io = null,
+    local_tz: ?std.Tz = null,
+    local_tz_fixed_offset: ?i32 = null,
+    turn_start_ms: i64 = 0,
+    stream_bytes: usize = 0,
+    in_paste: bool = false,
+    notice_buf: [96]u8 = @splat(0),
+    notice_len: usize = 0,
+    esc_count: u8 = 0,
+    ctrl_c_armed: bool = false,
+    should_quit: bool = false,
+    needs_full_refresh: bool = false,
+    mouse_enabled: bool = true,
+    applied_mouse_enabled: bool = true,
+    workspace_name_buf: [64]u8 = @splat(0),
+    workspace_name_len: usize = 0,
+    workspace_abs_buf: [std.fs.max_path_bytes]u8 = @splat(0),
+    workspace_abs_len: usize = 0,
+
+    // Live provider & model discovery state (updated via RPC)
+    models: std.ArrayList(DiscoveredModelInfo) = .empty,
+    jobs: std.ArrayList(TrackedJobInfo) = .empty,
+    sessions: std.ArrayList(SessionInfo) = .empty,
+    selected_model_idx: usize = 0,
+    active_model_buf: [128]u8 = @splat(0),
+    active_model_len: usize = 0,
+    base_url_buf: [256]u8 = @splat(0),
+    base_url_len: usize = 0,
+    has_api_key: bool = false,
+    active_context_window: u32 = Telemetry.default_context_window,
+    active_max_output_tokens: u32 = Telemetry.default_max_output_tokens,
+    active_supports_vision: bool = true,
+    active_supports_reasoning: bool = true,
+    caps_buf: [96]u8 = @splat(0),
+    caps_len: usize = 0,
+
+    // Inline editor inside Config panel (for provider.base_url / provider.api_key)
+    inline_edit_active: bool = false,
+    inline_edit_field: ?ConfigFieldId = null,
+    inline_edit_buf: std.ArrayList(u8) = .empty,
+
+    // Outbound JSON-RPC correlation IDs
+    req_config_get: ?u64 = null,
+    req_config_set: ?u64 = null,
+    req_provider_get: ?u64 = null,
+    req_provider_set: ?u64 = null,
+    req_models_list: ?u64 = null,
+    req_models_refresh: ?u64 = null,
+    req_model_select: ?u64 = null,
+    req_ext_list: ?u64 = null,
+    req_ext_reload: ?u64 = null,
+    req_workspace_files: ?u64 = null,
+    req_approval_resolve: ?u64 = null,
+    req_question_respond: ?u64 = null,
+    req_jobs_list: ?u64 = null,
+    req_jobs_kill: ?u64 = null,
+    req_sessions_list: ?u64 = null,
+    req_session_resume: ?u64 = null,
+    req_turn_send: ?u64 = null,
+
+    pub fn init(no_color: bool) TuiAppState {
+        const panel = DataPanelState.init();
+        var s: TuiAppState = .{
+            .no_color = no_color,
+            .theme_mode = resolveTheme(panel.currentTheme(), no_color),
+            .panel = panel,
+        };
+        s.setActiveModelBuf(DefaultStrings.model);
+        s.setBaseUrlBuf(DefaultStrings.base_url);
+        s.refreshCapsSummary();
+        return s;
+    }
+
+    pub fn deinit(self: *TuiAppState, alloc: std.mem.Allocator) void {
+        if (self.local_tz) |*tz| tz.deinit();
+        if (self.pending_question) |*pq| pq.deinit(alloc);
+        self.clearSessions(alloc);
+        self.sessions.deinit(alloc);
+        self.clearJobs(alloc);
+        self.jobs.deinit(alloc);
+        self.fold_overrides.deinit(alloc);
+        self.clearModels(alloc);
+        self.models.deinit(alloc);
+        self.clearAtCandidates(alloc);
+        self.at_candidates.deinit(alloc);
+        for (self.history.items) |h| alloc.free(h);
+        self.history.deinit(alloc);
+        self.history_draft.deinit(alloc);
+        if (self.inline_edit_buf.items.len > 0) @memset(self.inline_edit_buf.items, 0);
+        self.inline_edit_buf.deinit(alloc);
+        self.queue.deinit(alloc);
+        self.pacer.deinit(alloc);
+        self.row_cache.deinit();
+        self.md.deinit(alloc);
+        self.composer.deinit(alloc);
+    }
+
+    pub fn clearJobs(self: *TuiAppState, alloc: std.mem.Allocator) void {
+        for (self.jobs.items) |j| {
+            alloc.free(j.label);
+            alloc.free(j.command);
+        }
+        self.jobs.clearRetainingCapacity();
+    }
+
+    pub fn clearSessions(self: *TuiAppState, alloc: std.mem.Allocator) void {
+        for (self.sessions.items) |s| {
+            alloc.free(s.id);
+            alloc.free(s.path);
+            alloc.free(s.title);
+        }
+        self.sessions.clearRetainingCapacity();
+    }
+
+    pub fn setWorkspaceAbs(self: *TuiAppState, path: []const u8) void {
+        const clean = std.mem.trimEnd(u8, path, "/");
+        const src = if (clean.len > 0) clean else if (path.len > 0) "/" else "";
+        const n = @min(src.len, self.workspace_abs_buf.len);
+        @memcpy(self.workspace_abs_buf[0..n], src[0..n]);
+        self.workspace_abs_len = n;
+    }
+
+    pub fn workspaceAbs(self: *const TuiAppState) []const u8 {
+        return self.workspace_abs_buf[0..self.workspace_abs_len];
+    }
+
+    pub fn setLastOpenedUri(self: *TuiAppState, uri: []const u8) void {
+        const n = @min(uri.len, self.last_opened_uri_buf.len);
+        @memcpy(self.last_opened_uri_buf[0..n], uri[0..n]);
+        self.last_opened_uri_len = n;
+    }
+
+    pub fn lastOpenedUri(self: *const TuiAppState) []const u8 {
+        return self.last_opened_uri_buf[0..self.last_opened_uri_len];
+    }
+
+    pub fn effectiveTurnFold(self: *const TuiAppState) TurnFoldMode {
+        return self.turn_fold_override orelse if (self.view_mode == .verbose) .off else .auto;
+    }
+
+    pub fn clearFoldOverrides(self: *TuiAppState) void {
+        if (self.fold_overrides.count() > 0) {
+            self.fold_overrides.clearRetainingCapacity();
+            self.fold_override_gen +%= 1;
+        }
+    }
+
+    pub fn toggleFoldOverride(self: *TuiAppState, alloc: std.mem.Allocator, key: u64, current_folded: bool) !void {
+        try self.fold_overrides.put(alloc, key, !current_folded);
+        self.fold_override_gen +%= 1;
+    }
+
+    pub fn clearAtCandidates(self: *TuiAppState, alloc: std.mem.Allocator) void {
+        for (self.at_candidates.items) |c| {
+            alloc.free(c.name);
+            if (c.description.len > 0) alloc.free(c.description);
+        }
+        self.at_candidates.clearRetainingCapacity();
+    }
+
+    pub fn replaceAtCandidatesByKind(
+        self: *TuiAppState,
+        alloc: std.mem.Allocator,
+        kind: AtCandidateKind,
+        items: []const AtCandidate,
+    ) !void {
+        // Partition-keep the other kind, rebuild keeping skills before files
+        var kept: std.ArrayList(AtCandidate) = .empty;
+        errdefer kept.deinit(alloc);
+        for (self.at_candidates.items) |c| {
+            if (c.kind == kind) {
+                alloc.free(c.name);
+                if (c.description.len > 0) alloc.free(c.description);
+            } else {
+                try kept.append(alloc, c);
+            }
+        }
+        self.at_candidates.clearRetainingCapacity();
+        if (kind == .skill) {
+            for (items) |it| try self.at_candidates.append(alloc, it);
+            for (kept.items) |it| try self.at_candidates.append(alloc, it);
+        } else {
+            for (kept.items) |it| try self.at_candidates.append(alloc, it);
+            for (items) |it| try self.at_candidates.append(alloc, it);
+        }
+        kept.deinit(alloc);
+    }
+
+    pub fn pushHistory(self: *TuiAppState, alloc: std.mem.Allocator, text: []const u8) !void {
+        if (text.len == 0) return;
+        if (self.history.items.len > 0 and std.mem.eql(u8, self.history.items[self.history.items.len - 1], text)) {
+            self.history_idx = null;
+            return;
+        }
+        if (self.history.items.len >= Layout.prompt_history_max) {
+            const oldest = self.history.orderedRemove(0);
+            alloc.free(oldest);
+        }
+        try self.history.append(alloc, try alloc.dupe(u8, text));
+        self.history_idx = null;
+    }
+
+    pub fn clearModels(self: *TuiAppState, alloc: std.mem.Allocator) void {
+        for (self.models.items) |m| alloc.free(m.id);
+        self.models.clearRetainingCapacity();
+    }
+
+    pub fn setActiveModelBuf(self: *TuiAppState, id: []const u8) void {
+        const len = @min(id.len, self.active_model_buf.len);
+        @memcpy(self.active_model_buf[0..len], id[0..len]);
+        self.active_model_len = len;
+    }
+
+    pub fn activeModel(self: *const TuiAppState) []const u8 {
+        return if (self.active_model_len > 0) self.active_model_buf[0..self.active_model_len] else self.panel.currentModel();
+    }
+
+    pub fn setBaseUrlBuf(self: *TuiAppState, url: []const u8) void {
+        const len = @min(url.len, self.base_url_buf.len);
+        @memcpy(self.base_url_buf[0..len], url[0..len]);
+        self.base_url_len = len;
+    }
+
+    pub fn activeBaseUrl(self: *const TuiAppState) []const u8 {
+        return if (self.base_url_len > 0) self.base_url_buf[0..self.base_url_len] else DefaultStrings.base_url;
+    }
+
+    pub fn activeEffortStr(self: *const TuiAppState) []const u8 {
+        if (!self.active_supports_reasoning) return "off";
+        return self.panel.currentEffort();
+    }
+
+    pub fn refreshCapsSummary(self: *TuiAppState) void {
+        const ctx_k = self.active_context_window / 1000;
+        const out_k = self.active_max_output_tokens / 1000;
+        var w: std.Io.Writer = .fixed(&self.caps_buf);
+        w.print("ctx {d}k · out {d}k · vision:{s} · reason:{s}", .{
+            ctx_k,
+            out_k,
+            if (self.active_supports_vision) "on" else "off",
+            if (self.active_supports_reasoning) "on" else "off",
+        }) catch {};
+        self.caps_len = w.end;
+    }
+
+    pub fn capsSummary(self: *const TuiAppState) []const u8 {
+        return self.caps_buf[0..self.caps_len];
+    }
+
+    pub fn setEffortIdxByStr(self: *TuiAppState, eff: []const u8) void {
+        const ef = self.panel.fieldPtr(.effort);
+        for (ef.options, 0..) |opt, idx| {
+            if (std.mem.eql(u8, opt, eff)) {
+                ef.selected_opt = idx;
+                return;
+            }
+        }
+    }
+
+    pub fn syncSelectionToActiveModel(self: *TuiAppState) void {
+        const cur = self.activeModel();
+        for (self.models.items, 0..) |m, idx| {
+            if (std.mem.eql(u8, m.id, cur)) {
+                self.selected_model_idx = idx;
+                self.active_context_window = m.context_window;
+                self.active_max_output_tokens = m.max_output_tokens;
+                self.active_supports_vision = m.supports_vision;
+                self.active_supports_reasoning = m.supports_reasoning;
+                if (!m.supports_reasoning) self.setEffortIdxByStr("off");
+                self.refreshCapsSummary();
+                return;
+            }
+        }
+        self.selected_model_idx = 0;
+        self.refreshCapsSummary();
+    }
+
+    pub fn setNotice(self: *TuiAppState, msg: []const u8) void {
+        const len = @min(msg.len, self.notice_buf.len);
+        @memcpy(self.notice_buf[0..len], msg[0..len]);
+        self.notice_len = len;
+    }
+
+    pub fn notice(self: *const TuiAppState) []const u8 {
+        return self.notice_buf[0..self.notice_len];
+    }
+
+    pub fn setWorkspaceName(self: *TuiAppState, name: []const u8) void {
+        const clean = std.mem.trim(u8, name, " \t\r\n");
+        const n = @min(clean.len, self.workspace_name_buf.len);
+        @memcpy(self.workspace_name_buf[0..n], clean[0..n]);
+        self.workspace_name_len = n;
+    }
+
+    pub fn workspaceName(self: *const TuiAppState) []const u8 {
+        return if (self.workspace_name_len > 0) self.workspace_name_buf[0..self.workspace_name_len] else "workspace";
+    }
+};
+
+pub const CONFIG_SOURCE_LITERALS = std.StaticStringMap([]const u8).initComptime(.{
+    .{ "builtin", "builtin" },
+    .{ "plugin", "plugin" },
+    .{ "global", "global" },
+    .{ "project", "project" },
+    .{ "env", "env" },
+    .{ "cli", "cli" },
+    .{ "default", "default" },
+    .{ "policy", "policy" },
+    .{ "discovered", "discovered" },
+    .{ "provider", "provider" },
+});
+
+pub fn setFieldOptionByStr(field: *ConfigField, val: []const u8) void {
+    for (field.options, 0..) |opt, idx| {
+        if (std.mem.eql(u8, opt, val)) {
+            field.selected_opt = idx;
+            return;
+        }
+    }
+}
+
+pub fn syncViewSubModes(state: *TuiAppState, vm: ViewMode) void {
+    state.view_mode = vm;
+    state.turn_fold_override = null;
+    state.clearFoldOverrides();
+}
+
+pub fn syncLocalStateFromPanelField(state: *TuiAppState, fid: ConfigFieldId) void {
+    switch (fid) {
+        .theme => {
+            const new_mode = resolveTheme(state.panel.currentTheme(), state.no_color);
+            if (new_mode != state.theme_mode) state.needs_full_refresh = true;
+            state.theme_mode = new_mode;
+        },
+        .view => {
+            if (ViewMode.fromStr(state.panel.field(.view).value())) |vm| {
+                syncViewSubModes(state, vm);
+            }
+        },
+        .shimmer => {
+            const sv = state.panel.field(.shimmer).value();
+            state.shimmer_enabled = !(std.mem.eql(u8, sv, "false") or std.mem.eql(u8, sv, "off"));
+        },
+        .running_queue_mode => {
+            const qm = state.panel.field(.running_queue_mode).value();
+            state.queue.default_mode = if (std.mem.eql(u8, qm, "steer")) .steer else .follow_up;
+        },
+        else => {},
+    }
+}
+
+pub fn parseCanonicalPermStr(raw: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, raw, "ask")) return "ask";
+    if (std.mem.eql(u8, raw, "auto")) return "auto";
+    if (std.mem.eql(u8, raw, "full-access") or std.mem.eql(u8, raw, "full_access")) return "full-access";
+    return null;
+}
+
+pub fn isSlashPopupOpen(state: *const TuiAppState) bool {
+    if (state.panel.open or state.pending_approval != null or state.pending_question != null or state.queue.focused or state.slash_popup_dismissed) return false;
+    if (state.composer.items.len == 0 or state.composer.items[0] != '/') return false;
+    return std.mem.indexOfScalar(u8, state.composer.items, ' ') == null;
+}
+
+pub fn isSlashArgPopupOpen(state: *const TuiAppState) bool {
+    if (state.panel.open or state.pending_approval != null or state.pending_question != null or state.queue.focused or state.slash_arg_dismissed) return false;
+    return findActiveSlashArgContext(state.composer.items) != null;
+}
+
+pub fn isAtPopupOpen(state: *const TuiAppState) bool {
+    if (state.panel.open or state.pending_approval != null or state.pending_question != null or state.queue.focused or state.at_popup_dismissed) return false;
+    if (isSlashPopupOpen(state)) return false;
+    const q = findActiveAtQuery(state.composer.items, state.cursor) orelse return false;
+    if (state.at_candidates.items.len == 0) return false;
+    var tmp: [1]usize = undefined;
+    return filterAtCandidates(state.at_candidates.items, q.query, &tmp) > 0;
+}
+
+pub fn collectSlashArgOptions(
+    alloc: std.mem.Allocator,
+    state: *const TuiAppState,
+    ctx: SlashArgContext,
+) ![]const SlashArgOption {
+    var out: std.ArrayList(SlashArgOption) = .empty;
+    switch (ctx.cmd_id) {
+        .model => {
+            if (state.models.items.len > 0) {
+                for (state.models.items) |m| {
+                    if (ctx.query.len > 0 and std.mem.indexOf(u8, m.id, ctx.query) == null) continue;
+                    const detail = try alloc.print("ctx {d}k · out {d}k", .{ m.context_window / 1000, m.max_output_tokens / 1000 });
+                    try out.append(alloc, .{
+                        .value = m.id,
+                        .label = m.id,
+                        .detail = detail,
+                        .is_active = std.mem.eql(u8, m.id, state.activeModel()),
+                    });
+                }
+            } else {
+                const mf = state.panel.field(.model);
+                for (mf.options) |opt| {
+                    if (ctx.query.len > 0 and std.mem.indexOf(u8, opt, ctx.query) == null) continue;
+                    try out.append(alloc, .{
+                        .value = opt,
+                        .label = opt,
+                        .detail = "profile",
+                        .is_active = std.mem.eql(u8, opt, state.activeModel()),
+                    });
+                }
+            }
+            if (ctx.query.len == 0 or std.mem.indexOf(u8, "refresh", ctx.query) != null) {
+                try out.append(alloc, .{
+                    .value = "refresh",
+                    .label = "refresh",
+                    .detail = "Reload models from provider /v1/models",
+                    .is_active = false,
+                });
+            }
+        },
+        .thinking => {
+            const cur = state.activeEffortStr();
+            const levels = [_]struct { name: []const u8, desc: []const u8 }{
+                .{ .name = "off", .desc = "Disable extended reasoning" },
+                .{ .name = "low", .desc = "Fast lightweight reasoning" },
+                .{ .name = "medium", .desc = "Balanced reasoning budget" },
+                .{ .name = "high", .desc = "Deep step-by-step reasoning" },
+                .{ .name = "xhigh", .desc = "Maximum reasoning budget" },
+            };
+            for (levels) |lv| {
+                if (ctx.query.len > 0 and std.mem.indexOf(u8, lv.name, ctx.query) == null) continue;
+                try out.append(alloc, .{
+                    .value = lv.name,
+                    .label = lv.name,
+                    .detail = lv.desc,
+                    .is_active = std.mem.eql(u8, lv.name, cur),
+                });
+            }
+        },
+        .permissions => {
+            const cur = state.panel.currentPerm();
+            const perms = [_]struct { name: []const u8, desc: []const u8 }{
+                .{ .name = "ask", .desc = "Read-only allowed; writes/bash require approval" },
+                .{ .name = "auto", .desc = "Workspace writes/bash allowed; outside prompts" },
+                .{ .name = "full-access", .desc = "Allow all except deny rules & hooks" },
+            };
+            for (perms) |pm| {
+                if (ctx.query.len > 0 and std.mem.indexOf(u8, pm.name, ctx.query) == null) continue;
+                try out.append(alloc, .{
+                    .value = pm.name,
+                    .label = pm.name,
+                    .detail = pm.desc,
+                    .is_active = std.mem.eql(u8, pm.name, cur),
+                });
+            }
+        },
+        .theme => {
+            const cur = @tagName(state.panel.currentTheme());
+            const themes = [_]struct { name: []const u8, desc: []const u8 }{
+                .{ .name = "dark", .desc = "Standard black monochrome + code/link highlights" },
+                .{ .name = "light", .desc = "Standard white monochrome + code/link highlights" },
+            };
+            for (themes) |th| {
+                if (ctx.query.len > 0 and std.mem.indexOf(u8, th.name, ctx.query) == null) continue;
+                try out.append(alloc, .{
+                    .value = th.name,
+                    .label = th.name,
+                    .detail = th.desc,
+                    .is_active = std.mem.eql(u8, th.name, cur),
+                });
+            }
+        },
+        .resume_cmd => {
+            const tz_ptr: ?*const std.Tz = if (state.local_tz) |*tz| tz else null;
+            for (state.sessions.items) |s| {
+                if (ctx.query.len > 0 and
+                    std.mem.indexOf(u8, s.title, ctx.query) == null and
+                    std.mem.indexOf(u8, s.id, ctx.query) == null)
+                {
+                    continue;
+                }
+                var ts_buf: [32]u8 = undefined;
+                const ts_str = formatEpochLocal(&ts_buf, s.updated_sec, tz_ptr, state.local_tz_fixed_offset);
+                const ts_dup = try alloc.dupe(u8, ts_str);
+                try out.append(alloc, .{
+                    .value = s.id,
+                    .label = s.title,
+                    .detail = "",
+                    .right_meta = ts_dup,
+                    .is_active = s.is_current,
+                });
+            }
+        },
+        else => {},
+    }
+    return out.items;
+}
+
+pub fn flushStreamPacer(l0: std.mem.Allocator, state: *TuiAppState) !void {
+    if (!state.pacer.hasPending()) return;
+    try state.pacer.flushAll(l0, &state.md);
+    state.paced_dirty = false;
+    state.ticker_active.store(state.shimmer_active.load(.acquire), .release);
+}
+
+pub fn updateLiveStreamTps(state: *TuiAppState, delta_len: usize) void {
+    const io = state.io_opt orelse return;
+    const now = nowTuiMs(io);
+    if (state.turn_start_ms == 0) state.turn_start_ms = now;
+    state.stream_bytes += delta_len;
+    const dt = now - state.turn_start_ms;
+    if (dt >= Telemetry.live_tps_min_ms) {
+        const est_tok = @max(@as(u64, 1), (state.stream_bytes + (Telemetry.bytes_per_token - 1)) / Telemetry.bytes_per_token);
+        state.tok_per_sec = @intCast((est_tok * 1000) / @as(u64, @intCast(dt)));
+    }
+}
+
+pub fn insertSanitizedText(l0: std.mem.Allocator, state: *TuiAppState, raw_txt: []const u8) !void {
+    if (state.panel.open and state.panel.tab == .config and state.inline_edit_active) {
+        for (raw_txt) |b| {
+            if (b < 0x20 or b == 0x7F) continue;
+            try state.inline_edit_buf.append(l0, b);
+        }
+        return;
+    }
+    if (state.panel.open or state.queue.focused) return;
+
+    var clean_buf: std.ArrayList(u8) = .empty;
+    defer clean_buf.deinit(l0);
+    for (raw_txt) |b| {
+        if (b == '\r' or b == '\n' or b == '\t') {
+            try clean_buf.append(l0, ' ');
+        } else if (b < 0x20 or b == 0x7F) {
+            continue;
+        } else {
+            try clean_buf.append(l0, b);
+        }
+    }
+    if (clean_buf.items.len == 0) return;
+
+    try state.composer.insertSlice(l0, state.cursor, clean_buf.items);
+    state.cursor += clean_buf.items.len;
+    state.history_idx = null;
+    state.slash_popup_dismissed = false;
+    state.slash_popup_vp.selected = 0;
+    state.slash_popup_vp.scroll_offset = 0;
+    state.slash_arg_dismissed = false;
+    state.slash_arg_vp.selected = 0;
+    state.slash_arg_vp.scroll_offset = 0;
+    state.at_popup_dismissed = false;
+    state.at_popup_vp.selected = 0;
+    state.at_popup_vp.scroll_offset = 0;
+}
+
+pub fn parsePosixTzFixedOffsetSec(spec_raw: []const u8) ?i32 {
+    const spec = std.mem.trim(u8, spec_raw, " \t\r\n");
+    if (spec.len == 0) return null;
+    var i: usize = 0;
+    if (spec[0] == '<') {
+        i = 1;
+        while (i < spec.len and spec[i] != '>') : (i += 1) {}
+        if (i >= spec.len) return null;
+        i += 1;
+    } else {
+        while (i < spec.len and std.ascii.isAlphabetic(spec[i])) : (i += 1) {}
+        if (i < 3) return null;
+    }
+    if (i >= spec.len) return 0;
+
+    var west_sign: i32 = 1;
+    if (spec[i] == '-') {
+        west_sign = -1;
+        i += 1;
+    } else if (spec[i] == '+') {
+        west_sign = 1;
+        i += 1;
+    }
+    const h_start = i;
+    while (i < spec.len and std.ascii.isDigit(spec[i])) : (i += 1) {}
+    if (i == h_start) return null;
+    const hours = std.fmt.parseInt(i32, spec[h_start..i], 10) catch return null;
+    var mins: i32 = 0;
+    if (i < spec.len and spec[i] == ':') {
+        i += 1;
+        const m_start = i;
+        while (i < spec.len and std.ascii.isDigit(spec[i])) : (i += 1) {}
+        if (i > m_start) {
+            mins = std.fmt.parseInt(i32, spec[m_start..i], 10) catch return null;
+        }
+    }
+    // POSIX TZ offset is hours WEST of UTC (so CST-8 => west_sign=-1 => +8h east of UTC)
+    return -west_sign * (hours * 3600 + mins * 60);
+}
+
+pub fn parseTzFileAlloc(l0: std.mem.Allocator, io: std.Io, path: []const u8) ?std.Tz {
+    const f = std.Io.Dir.cwd().openFile(io, path, .{}) catch return null;
+    defer f.close(io);
+    var rbuf: [4096]u8 = undefined;
+    var r = f.reader(io, &rbuf);
+    return std.Tz.parse(l0, &r.interface) catch null;
+}
+
+pub fn loadLocalTimezone(l0: std.mem.Allocator, io: std.Io, env_map: *const std.process.Environ.Map, state: *TuiAppState) void {
+    if (env_map.get("TZ")) |tz_raw| {
+        const spec = std.mem.trimStart(u8, tz_raw, ":");
+        if (spec.len > 0) {
+            if (spec[0] == '/') {
+                if (parseTzFileAlloc(l0, io, spec)) |tz| {
+                    state.local_tz = tz;
+                    return;
+                }
+            } else {
+                var path_buf: [256]u8 = undefined;
+                if (std.fmt.bufPrint(&path_buf, "/usr/share/zoneinfo/{s}", .{spec})) |zp| {
+                    if (parseTzFileAlloc(l0, io, zp)) |tz| {
+                        state.local_tz = tz;
+                        return;
+                    }
+                } else |_| {}
+            }
+            if (parsePosixTzFixedOffsetSec(spec)) |off| {
+                state.local_tz_fixed_offset = off;
+                return;
+            }
+        }
+    }
+    if (parseTzFileAlloc(l0, io, "/etc/localtime")) |tz| {
+        state.local_tz = tz;
+    }
+}
+
+pub fn resolveTzOffsetSeconds(tz_opt: ?*const std.Tz, fixed_offset: ?i32, epoch_sec: i64) i64 {
+    if (tz_opt) |tz| {
+        var found: ?i32 = null;
+        for (tz.transitions) |tr| {
+            if (tr.ts <= epoch_sec) {
+                found = tr.timetype.offset;
+            } else {
+                break;
+            }
+        }
+        if (found) |off| return off;
+        if (tz.timetypes.len > 0) return tz.timetypes[0].offset;
+    }
+    if (fixed_offset) |off| return off;
+    return 0;
+}
+
+pub fn formatEpochLocal(buf: []u8, epoch_sec: i64, tz_opt: ?*const std.Tz, fixed_offset: ?i32) []const u8 {
+    if (epoch_sec <= 0) return "--";
+    const off = resolveTzOffsetSeconds(tz_opt, fixed_offset, epoch_sec);
+    const local_s: i64 = epoch_sec + off;
+    if (local_s < 0) return "--";
+    const es: std.time.epoch.EpochSeconds = .{ .secs = @intCast(local_s) };
+    const yd = es.getEpochDay().calculateYearDay();
+    const md = yd.calculateMonthDay();
+    const ds = es.getDaySeconds();
+    return std.fmt.bufPrint(buf, "{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}", .{
+        yd.year,
+        md.month.numeric(),
+        @as(u8, md.day_index) + 1,
+        ds.getHoursIntoDay(),
+        ds.getMinutesIntoHour(),
+    }) catch "--";
+}
+
+pub fn openUriWithSystemDefault(l0: std.mem.Allocator, state: *TuiAppState, uri: []const u8) void {
+    _ = l0;
+    if (uri.len == 0) return;
+    state.setLastOpenedUri(uri);
+    state.setNotice(uri);
+    if (state.suppress_system_open_for_test) return;
+    const io = state.io_opt orelse return;
+    const opener: []const u8 = if (builtin.os.tag == .macos) "open" else "xdg-open";
+    var child = std.process.spawn(io, .{
+        .argv = &.{ opener, uri },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    }) catch {
+        state.setNotice("open failed");
+        return;
+    };
+    _ = &child;
+}
+
+pub fn hitForMousePos(state: *const TuiAppState, row_in: i16, col_in: i16) ?*const VisibleRowHit {
+    if (row_in < 0 or col_in < 0) return null;
+    const row: u16 = @intCast(row_in);
+    const col: u16 = @intCast(col_in);
+    if (state.panel.open or state.pending_approval != null or state.pending_question != null) return null;
+    if (col < state.visible_body_x0 or col >= state.visible_body_x1) return null;
+    if (row < state.visible_hit_top_y) return null;
+    const rel = row - state.visible_hit_top_y;
+    if (rel >= state.visible_hit_rows or rel >= state.visible_hits.len) return null;
+    return &state.visible_hits[rel];
+}

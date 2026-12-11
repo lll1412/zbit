@@ -1,0 +1,1527 @@
+//! tui/render.zig — Vaxis frame rendering, theme styling, sticky headers, popups, and bottom-docked overlays.
+
+const std = @import("std");
+const vaxis = @import("vaxis");
+const theme = @import("theme.zig");
+const md_mod = @import("markdown.zig");
+const comp = @import("composer.zig");
+const state_mod = @import("state.zig");
+const layout = @import("layout.zig");
+
+const ThemeMode = theme.ThemeMode;
+const ThemeTokens = theme.ThemeTokens;
+const themeTokens = theme.themeTokens;
+const ListViewport = theme.ListViewport;
+const Layout = theme.Layout;
+const Telemetry = theme.Telemetry;
+const DefaultStrings = theme.DefaultStrings;
+const formatCompactTokens = theme.formatCompactTokens;
+const formatDurationCompact = theme.formatDurationCompact;
+const formatProgressBar = theme.formatProgressBar;
+const mixRgbColor = theme.mixRgbColor;
+const utf8DisplayWidth = theme.utf8DisplayWidth;
+const wrapTextToWidth = theme.wrapTextToWidth;
+const truncateUtf8ToWidth = theme.truncateUtf8ToWidth;
+const nowTuiMs = theme.nowTuiMs;
+const CodeTokenKind = md_mod.CodeTokenKind;
+const InlineSpan = md_mod.InlineSpan;
+const InlineSpanKind = md_mod.InlineSpanKind;
+const tokenizeCodeLine = md_mod.tokenizeCodeLine;
+const SlashCommandSpec = comp.SlashCommandSpec;
+const BUILTIN_SLASH_COMMANDS = comp.BUILTIN_SLASH_COMMANDS;
+const filterSlashCommands = comp.filterSlashCommands;
+const findActiveAtQuery = comp.findActiveAtQuery;
+const filterAtCandidates = comp.filterAtCandidates;
+const DataPanelTab = comp.DataPanelTab;
+const ConfigGroup = comp.ConfigGroup;
+const ConfigFieldId = comp.ConfigFieldId;
+const DataPanelState = comp.DataPanelState;
+const SlashArgOption = comp.SlashArgOption;
+const findActiveSlashArgContext = comp.findActiveSlashArgContext;
+const DetectedLink = state_mod.DetectedLink;
+const VisibleRowHit = state_mod.VisibleRowHit;
+const PendingApproval = state_mod.PendingApproval;
+const PendingQuestion = state_mod.PendingQuestion;
+const VisualRow = state_mod.VisualRow;
+const VisualRowCacheKey = state_mod.VisualRowCacheKey;
+const TuiAppState = state_mod.TuiAppState;
+const isSlashPopupOpen = state_mod.isSlashPopupOpen;
+const isSlashArgPopupOpen = state_mod.isSlashArgPopupOpen;
+const isAtPopupOpen = state_mod.isAtPopupOpen;
+const collectSlashArgOptions = state_mod.collectSlashArgOptions;
+const rebuildVisualRowCache = layout.rebuildVisualRowCache;
+const rebuildTailRows = layout.rebuildTailRows;
+const visualRowAt = layout.visualRowAt;
+
+pub fn renderShimmerText(
+    win: vaxis.Window,
+    text: []const u8,
+    base_style: vaxis.Style,
+    tokens: ThemeTokens,
+    shimmer_enabled: bool,
+    phase: u32,
+    row_off: u16,
+    col_off: u16,
+) void {
+    if (!shimmer_enabled or tokens.mode == .no_color or text.len == 0) {
+        _ = win.printSegment(.{ .text = text, .style = base_style }, .{ .row_offset = row_off, .col_offset = col_off });
+        return;
+    }
+    var total_cp: usize = 0;
+    var ci: usize = 0;
+    while (ci < text.len) {
+        const slen = std.unicode.utf8ByteSequenceLength(text[ci]) catch 1;
+        ci = @min(text.len, ci + slen);
+        total_cp += 1;
+    }
+    const period: usize = @max(@as(usize, 12), total_cp + 8);
+    const center: usize = phase % period;
+    const base_fg: vaxis.Color = tokens.fg_muted;
+    const hi_fg: vaxis.Color = tokens.accent;
+
+    var col: u16 = col_off;
+    var idx: usize = 0;
+    var i: usize = 0;
+    while (i < text.len and col < win.width) : (idx += 1) {
+        const slen = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
+        const next_i = @min(text.len, i + slen);
+        const ch = text[i..next_i];
+        const dist = if (idx >= center) idx - center else center - idx;
+        const k: u32 = if (dist < 4) @intCast(4 - dist) else 0;
+        var st = base_style;
+        st.fg = mixRgbColor(base_fg, hi_fg, k, 4);
+        _ = win.printSegment(.{ .text = ch, .style = st }, .{ .row_offset = row_off, .col_offset = col });
+        col +|= win.gwidth(ch);
+        i = next_i;
+    }
+}
+
+pub fn renderFrame(l0: std.mem.Allocator, vx: *vaxis.Vaxis, tty_w: *std.Io.Writer, state: *TuiAppState) !void {
+    // 全部每帧临时切片在 frame_arena 上分配，保证借用至 vx.render() 完结（消除 UAF）
+    var frame_arena: std.heap.ArenaAllocator = .init(l0);
+    defer frame_arena.deinit();
+    try renderFrameWithArena(l0, frame_arena.allocator(), vx, tty_w, state);
+}
+
+pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *vaxis.Vaxis, tty_w: *std.Io.Writer, state: *TuiAppState) !void {
+    const tokens = themeTokens(state.theme_mode);
+    const win = vx.window();
+    win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.primaryStyle() });
+    if (win.height < Layout.min_height or win.width < Layout.min_width) {
+        try vx.render(tty_w);
+        return;
+    }
+
+    // 1. Bottom status bar (last row): left `model · effort · perm`, center scroll/notice, right `ctx · cache · tok/s`
+    const bot_y: i17 = @intCast(win.height - Layout.bottom_bar_rows);
+    const bot_bar = win.child(.{ .x_off = 0, .y_off = bot_y, .width = win.width, .height = Layout.bottom_bar_rows });
+    bot_bar.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.barStyle() });
+    const bot_left = try fa.print(" {s} · {s} · {s}", .{
+        state.activeModel(),
+        state.activeEffortStr(),
+        state.panel.currentPerm(),
+    });
+    _ = bot_bar.printSegment(.{ .text = bot_left, .style = tokens.barStyle() }, .{});
+
+    var ptok_buf: [24]u8 = undefined;
+    var wtok_buf: [24]u8 = undefined;
+    const bot_right = if (state.prompt_tokens > 0)
+        try fa.print("ctx {s}/{s} · cache {d}% · {d} tok/s ", .{
+            formatCompactTokens(&ptok_buf, state.prompt_tokens),
+            formatCompactTokens(&wtok_buf, state.active_context_window),
+            state.kv_pct,
+            state.tok_per_sec,
+        })
+    else
+        try fa.print("ctx {d}% · cache {d}% · {d} tok/s ", .{
+            state.ctx_pct,
+            state.kv_pct,
+            state.tok_per_sec,
+        });
+    const right_start: u16 = if (win.width > bot_right.len + 2) @intCast(win.width - bot_right.len) else win.width;
+    if (right_start < win.width) {
+        _ = bot_bar.printSegment(.{ .text = bot_right, .style = tokens.barStyle() }, .{ .col_offset = right_start });
+    }
+    const left_end: u16 = bot_bar.gwidth(bot_left);
+    const is_scrolled = !state.auto_scroll and state.timeline_vp.total_items > state.last_body_rows;
+    const notice = state.notice();
+    if (right_start > left_end + 4) {
+        const gap_w: usize = right_start - left_end - 4;
+        const mid_msg: []const u8 = if (is_scrolled)
+            (if (gap_w >= 23) "↑ scrolled · PgDn/wheel" else if (gap_w >= 10) "↑ scrolled" else "↑")
+        else
+            notice;
+        if (mid_msg.len > 0) {
+            const shown_mid = try truncateUtf8ToWidth(fa, mid_msg, gap_w);
+            const shown_w: u16 = bot_bar.gwidth(shown_mid);
+            const mid_col: u16 = left_end + 2 + ((@as(u16, @intCast(gap_w)) -| shown_w) / 2);
+            const mid_fg = if (is_scrolled) tokens.warn else tokens.accent;
+            _ = bot_bar.printSegment(.{
+                .text = shown_mid,
+                .style = .{ .fg = mid_fg, .bg = tokens.bg_surface, .bold = true },
+            }, .{ .col_offset = mid_col });
+        }
+    }
+
+    // 3. Adaptive multi-line composer with comfortable vertical padding (hidden when Data/Approval/Question panel is open)
+    const margin_x: u16 = if (win.width > Layout.min_margin_width) Layout.composer_margin_x else 0;
+    const comp_w: u16 = win.width - (margin_x * 2);
+    const has_bottom_panel: bool = (state.panel.open or state.pending_approval != null or state.pending_question != null) and
+        win.height >= Layout.panel_min_screen_height;
+    const show_composer: bool = !has_bottom_panel;
+
+    const use_comp_gaps = (win.height >= Layout.composer_gap_min_height);
+    const comp_bot_gap: u16 = if (use_comp_gaps) Layout.composer_bottom_gap else 0;
+    const comp_top_gap: u16 = if (use_comp_gaps) Layout.composer_top_gap else 0;
+    const comp_pad_y: u16 = if (win.height >= Layout.composer_pad_min_height) Layout.composer_pad_y else 0;
+
+    var composer_chrome_from_bottom: u16 = Layout.bottom_bar_rows + comp_bot_gap;
+    var dynamic_chrome_rows: u16 = Layout.top_bar_rows + composer_chrome_from_bottom;
+
+    if (show_composer) {
+        var comp_lines: std.ArrayList([]const u8) = .empty;
+        {
+            var line_it = std.mem.splitScalar(u8, state.composer.items, '\n');
+            while (line_it.next()) |seg| {
+                try comp_lines.append(fa, seg);
+            }
+        }
+        if (comp_lines.items.len == 0) try comp_lines.append(fa, "");
+
+        const clamped_cur = @min(state.cursor, state.composer.items.len);
+        var cur_line_idx: usize = 0;
+        var cur_line_start: usize = 0;
+        for (state.composer.items[0..clamped_cur], 0..) |ch, idx| {
+            if (ch == '\n') {
+                cur_line_idx += 1;
+                cur_line_start = idx + 1;
+            }
+        }
+        const cur_prefix_slice = state.composer.items[cur_line_start..clamped_cur];
+
+        const fixed_chrome_rows: u16 = Layout.top_bar_rows + Layout.bottom_bar_rows + comp_bot_gap + comp_top_gap + (comp_pad_y * 2);
+        const max_avail_comp_h: u16 = @max(@as(u16, 1), win.height -| (fixed_chrome_rows + 1));
+        const desired_comp_rows: u16 = @intCast(@min(@as(usize, Layout.composer_max_rows), comp_lines.items.len));
+        const comp_text_rows: u16 = @min(desired_comp_rows, max_avail_comp_h);
+        const comp_total_rows: u16 = comp_text_rows + (comp_pad_y * 2);
+
+        composer_chrome_from_bottom = Layout.bottom_bar_rows + comp_bot_gap + comp_total_rows + comp_top_gap;
+        dynamic_chrome_rows = Layout.top_bar_rows + composer_chrome_from_bottom;
+        const comp_y: i17 = @intCast(win.height - (Layout.bottom_bar_rows + comp_bot_gap + comp_total_rows));
+        const comp_win = win.child(.{ .x_off = @intCast(margin_x), .y_off = comp_y, .width = comp_w, .height = comp_total_rows });
+        comp_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.primaryStyle() });
+        if (comp_pad_y > 0) {
+            try renderHairlineDivider(fa, comp_win, 0, tokens.border, tokens.bg_canvas);
+            try renderHairlineDivider(fa, comp_win, @intCast(comp_pad_y + comp_text_rows), tokens.border, tokens.bg_canvas);
+        }
+
+        var comp_scroll: usize = 0;
+        if (cur_line_idx >= comp_text_rows) {
+            comp_scroll = cur_line_idx - comp_text_rows + 1;
+        }
+
+        const text_avail_cols: usize = @max(@as(usize, 4), @as(usize, comp_w) -| Layout.composer_prompt_cols);
+        var comp_r: u16 = 0;
+        var cursor_vis_row: u16 = 0;
+        var cursor_vis_col: u16 = @intCast(Layout.composer_prompt_cols);
+
+        while (comp_r < comp_text_rows and comp_scroll + comp_r < comp_lines.items.len) : (comp_r += 1) {
+            const lidx = comp_scroll + comp_r;
+            const pfx = if (lidx == 0) Layout.composer_prompt else Layout.composer_cont_prompt;
+            const draw_row: u16 = comp_pad_y + comp_r;
+            _ = comp_win.printSegment(.{
+                .text = pfx,
+                .style = .{ .fg = tokens.accent, .bg = tokens.bg_canvas, .bold = true },
+            }, .{ .row_offset = draw_row });
+
+            if (state.composer.items.len == 0 and lidx == 0) {
+                const raw_placeholder: []const u8 = "Message zbit…  / cmd · @ ref · Ctrl+P panel";
+                const shown_ph = try truncateUtf8ToWidth(fa, raw_placeholder, text_avail_cols);
+                _ = comp_win.printSegment(.{
+                    .text = shown_ph,
+                    .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_canvas },
+                }, .{ .row_offset = draw_row, .col_offset = Layout.composer_prompt_cols });
+                cursor_vis_row = 0;
+                cursor_vis_col = Layout.composer_prompt_cols;
+            } else {
+                const raw_line = comp_lines.items[lidx];
+                var shown_line = raw_line;
+                var shown_prefix = if (lidx == cur_line_idx) cur_prefix_slice else "";
+                if (lidx == cur_line_idx and comp_win.gwidth(shown_prefix) >= text_avail_cols) {
+                    var drop: usize = 0;
+                    while (drop < shown_prefix.len and comp_win.gwidth(shown_prefix[drop..]) >= text_avail_cols) {
+                        const step = std.unicode.utf8ByteSequenceLength(shown_prefix[drop]) catch 1;
+                        drop = @min(shown_prefix.len, drop + step);
+                    }
+                    if (drop <= raw_line.len) {
+                        shown_line = raw_line[drop..];
+                        shown_prefix = shown_prefix[drop..];
+                    }
+                }
+                _ = comp_win.printSegment(.{
+                    .text = shown_line,
+                    .style = tokens.primaryStyle(),
+                }, .{ .row_offset = draw_row, .col_offset = Layout.composer_prompt_cols });
+                if (lidx == cur_line_idx) {
+                    cursor_vis_row = comp_r;
+                    cursor_vis_col = @intCast(@min(@as(usize, comp_w -| 1), Layout.composer_prompt_cols + comp_win.gwidth(shown_prefix)));
+                }
+            }
+        }
+
+        // Hardware blinking block cursor (DECSCUSR 1) positioned by display width inside padded composer
+        if (!state.queue.focused and state.pending_approval == null and state.pending_question == null) {
+            comp_win.showCursor(cursor_vis_col, comp_pad_y + cursor_vis_row);
+            comp_win.setCursorShape(.block_blink);
+        } else {
+            win.hideCursor();
+        }
+    } else {
+        win.hideCursor();
+    }
+
+    // Check optional compact strip above composer (queued prompt preview)
+    const has_strip: bool = !has_bottom_panel and
+        (state.queue.items.items.len > 0 and win.height >= Layout.panel_min_screen_height);
+    const strip_rows: u16 = if (has_strip) 1 else 0;
+    const popup_anchor_from_bottom: u16 = if (show_composer)
+        (if (has_strip) composer_chrome_from_bottom + strip_rows else composer_chrome_from_bottom -| comp_top_gap)
+    else
+        composer_chrome_from_bottom;
+
+    if (has_strip and win.height > dynamic_chrome_rows) {
+        const strip_y: i17 = @intCast(win.height - composer_chrome_from_bottom - 1);
+        const strip_win = win.child(.{ .x_off = @intCast(margin_x), .y_off = strip_y, .width = comp_w, .height = 1 });
+        strip_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.barStyle() });
+        if (state.queue.items.items.len > 0) {
+            const q_sel = state.queue.viewport.selected;
+            const first_item = state.queue.items.items[@min(q_sel, state.queue.items.items.len - 1)];
+            const qmsg = try fa.print(" Q[{d}] ({s}) {s}  |  Ctrl+Q focus · Tab mode · Enter edit", .{
+                state.queue.items.items.len,
+                first_item.mode.badge(),
+                first_item.text,
+            });
+            _ = strip_win.printSegment(.{
+                .text = qmsg,
+                .style = if (state.queue.focused)
+                    .{ .fg = tokens.accent, .bg = tokens.selection_bg, .bold = true }
+                else
+                    tokens.barStyle(),
+            }, .{});
+        }
+    }
+
+    // 4. Visual-row wrapped Markdown timeline area (cache_arena backed + viewport draw only)
+    for (&state.visible_hits) |*vh| vh.clear();
+    state.visible_hit_top_y = Layout.top_bar_rows;
+    state.visible_hit_rows = 0;
+    state.visible_body_x0 = margin_x;
+    state.visible_body_x1 = margin_x +| comp_w;
+
+    var has_visible_shimmer = false;
+    const body_h: u16 = if (win.height > dynamic_chrome_rows + strip_rows) win.height - (dynamic_chrome_rows + strip_rows) else 0;
+    if (body_h > 0) {
+        state.last_body_rows = body_h;
+        state.visible_hit_rows = @min(@as(usize, body_h), state.visible_hits.len);
+        const body = win.child(.{ .x_off = 0, .y_off = Layout.top_bar_rows, .width = win.width, .height = body_h });
+        const card_x: u16 = margin_x;
+        const card_w: u16 = comp_w;
+        const body_text_w: usize = @max(@as(usize, 8), @as(usize, card_w) -| 2);
+
+        const active_thinking_tenth: ?u64 = if (state.md.activeThinkingElapsedMs()) |ms|
+            @divFloor(@as(u64, @intCast(@max(@as(i64, 0), ms))), 100)
+        else
+            null;
+        const has_pending_thinking = state.md.line_buf.items.len > 0 and state.md.previewCurrentLine() == .thinking;
+        const cache_key: VisualRowCacheKey = .{
+            .committed_generation = state.md.committed_generation,
+            .card_w = card_w,
+            .body_text_w = body_text_w,
+            .view_mode = state.view_mode,
+            .effective_turn_fold = state.effectiveTurnFold(),
+            .fold_override_gen = state.fold_override_gen,
+            .active_thinking_tenth = active_thinking_tenth,
+            .has_pending_thinking = has_pending_thinking,
+            .valid = true,
+        };
+        if (state.row_cache.key.matches(cache_key)) {
+            state.row_cache.hits += 1;
+        } else {
+            try rebuildVisualRowCache(l0, state, cache_key, body_text_w, card_w);
+        }
+        try rebuildTailRows(l0, state, body_text_w, card_w);
+        const committed_rows = state.row_cache.rows;
+        const tail_rows = state.row_cache.tail_rows;
+        const turn_meta = state.row_cache.turn_meta;
+
+        const total = committed_rows.len + tail_rows.len;
+        state.timeline_vp.total_items = total;
+        const probe_off: usize = if (state.auto_scroll)
+            total -| body_h
+        else if (total > body_h)
+            @min(state.timeline_vp.scroll_offset, total - body_h)
+        else
+            0;
+
+        var sticky_turn: usize = 0;
+        if (body_h >= 2 and total > body_h and probe_off > 0 and probe_off < total) {
+            const top_vr = visualRowAt(committed_rows, tail_rows, probe_off);
+            if (top_vr.turn_num > 0 and top_vr.turn_num < turn_meta.len and turn_meta[top_vr.turn_num].has_rows) {
+                if (turn_meta[top_vr.turn_num].first_row < probe_off) {
+                    sticky_turn = top_vr.turn_num;
+                }
+            }
+        }
+
+        const vis_body_h: u16 = if (sticky_turn > 0) body_h - 1 else body_h;
+        state.last_body_rows = vis_body_h;
+        const scroll_off: usize = if (state.auto_scroll)
+            total -| vis_body_h
+        else if (total > vis_body_h)
+            @min(state.timeline_vp.scroll_offset, total - vis_body_h)
+        else
+            0;
+        state.timeline_vp.scroll_offset = scroll_off;
+
+        var row: u16 = 0;
+        if (sticky_turn > 0) {
+            const hdr_meta = turn_meta[sticky_turn];
+            const row_win = body.child(.{ .x_off = @intCast(card_x), .y_off = 0, .width = card_w, .height = 1 });
+            row_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.cardStyle() });
+            _ = row_win.printSegment(.{
+                .text = "▎",
+                .style = .{ .fg = tokens.accent, .bg = tokens.bg_card, .bold = true },
+            }, .{ .col_offset = 0 });
+            const right_tag = try fa.print("Turn #{d} ", .{sticky_turn});
+            const prompt_budget: usize = @as(usize, card_w) -| (right_tag.len + 6);
+            const short_p = try truncateUtf8ToWidth(fa, hdr_meta.prompt_snippet, @max(@as(usize, 4), prompt_budget));
+            const left_txt = try fa.print("▸ {s}", .{short_p});
+            _ = row_win.printSegment(.{
+                .text = left_txt,
+                .style = .{ .fg = tokens.fg_primary, .bg = tokens.bg_card, .bold = true },
+            }, .{ .col_offset = 2 });
+            if (card_w > right_tag.len + 4) {
+                const tag_col: u16 = @intCast(card_w - right_tag.len);
+                _ = row_win.printSegment(.{
+                    .text = right_tag,
+                    .style = .{ .fg = tokens.accent, .bg = tokens.bg_card, .bold = true },
+                }, .{ .col_offset = tag_col });
+            }
+            row = 1;
+        }
+
+        var idx = scroll_off;
+        while (row < body_h and idx < total) : ({
+            row += 1;
+            idx += 1;
+        }) {
+            const vr = visualRowAt(committed_rows, tail_rows, idx);
+            if (vr.is_active) has_visible_shimmer = true;
+            const hit_opt: ?*VisibleRowHit = if (row < state.visible_hits.len) &state.visible_hits[row] else null;
+            if (hit_opt) |hp| {
+                hp.fold_key = vr.fold_key;
+                hp.fold_is_folded = vr.fold_is_folded;
+            }
+            switch (vr.vkind) {
+                .blank => {},
+                .folded_turn => {
+                    const row_win = body.child(.{ .x_off = @intCast(card_x), .y_off = @intCast(row), .width = card_w, .height = 1 });
+                    row_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.barStyle() });
+                    _ = row_win.printSegment(.{
+                        .text = vr.text,
+                        .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_surface, .italic = true },
+                    }, .{ .col_offset = 1 });
+                },
+                .user_message => {
+                    const row_win = body.child(.{ .x_off = @intCast(card_x), .y_off = @intCast(row), .width = card_w, .height = 1 });
+                    row_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.cardStyle() });
+                    _ = row_win.printSegment(.{
+                        .text = "▎",
+                        .style = .{ .fg = tokens.accent, .bg = tokens.bg_card, .bold = true },
+                    }, .{ .col_offset = 0 });
+                    _ = row_win.printSegment(.{
+                        .text = vr.prefix,
+                        .style = .{ .fg = tokens.accent, .bg = tokens.bg_card, .bold = true },
+                    }, .{ .col_offset = 1 });
+                    renderTextWithDetectedLinks(
+                        row_win,
+                        vr.text,
+                        vr.links,
+                        .{ .fg = tokens.fg_primary, .bg = tokens.bg_card, .bold = true },
+                        tokens.link,
+                        0,
+                        3,
+                        card_w,
+                        card_x,
+                        hit_opt,
+                    );
+                },
+                .activity_summary => {
+                    const st_fg = if (vr.level == 2) tokens.err else if (vr.is_active) tokens.fg_secondary else tokens.fg_muted;
+                    const base_st: vaxis.Style = .{ .fg = st_fg, .bg = tokens.bg_canvas, .italic = true };
+                    if (vr.is_active) {
+                        renderShimmerText(body, vr.text, base_st, tokens, state.shimmer_enabled, state.shimmer_phase, row, card_x);
+                    } else {
+                        _ = body.printSegment(.{ .text = vr.text, .style = base_st }, .{ .row_offset = row, .col_offset = card_x });
+                    }
+                },
+                .thinking_header => {
+                    const base_st: vaxis.Style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_canvas, .italic = true };
+                    if (vr.is_active) {
+                        renderShimmerText(body, vr.text, base_st, tokens, state.shimmer_enabled, state.shimmer_phase, row, card_x);
+                    } else {
+                        _ = body.printSegment(.{ .text = vr.text, .style = base_st }, .{ .row_offset = row, .col_offset = card_x });
+                    }
+                },
+                .thinking_line => {
+                    _ = body.printSegment(.{
+                        .text = "│ ",
+                        .style = .{ .fg = tokens.border, .bg = tokens.bg_canvas },
+                    }, .{ .row_offset = row, .col_offset = card_x });
+                    _ = body.printSegment(.{
+                        .text = vr.text,
+                        .style = tokens.thinkingStyle(),
+                    }, .{ .row_offset = row, .col_offset = card_x + 2 });
+                },
+                .tool_header => {
+                    const row_win = body.child(.{ .x_off = @intCast(card_x), .y_off = @intCast(row), .width = card_w, .height = 1 });
+                    row_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.barStyle() });
+                    const icon: []const u8 = switch (vr.level) {
+                        0 => " ◐ ",
+                        1 => if (vr.fold_key == null) " ✓ " else if (vr.fold_is_folded) " ▸ ✓ " else " ▾ ✓ ",
+                        else => if (vr.fold_key == null) " ✕ " else if (vr.fold_is_folded) " ▸ ✕ " else " ▾ ✕ ",
+                    };
+                    const icon_fg = switch (vr.level) {
+                        0 => tokens.warn,
+                        1 => tokens.ok,
+                        else => tokens.err,
+                    };
+                    _ = row_win.printSegment(.{
+                        .text = icon,
+                        .style = .{ .fg = icon_fg, .bg = tokens.bg_surface, .bold = true },
+                    }, .{});
+                    const tmsg = if (vr.level == 0) try fa.print("{s}…", .{vr.text}) else vr.text;
+                    const hdr_st: vaxis.Style = .{ .fg = tokens.fg_primary, .bg = tokens.bg_surface, .bold = true };
+                    if (vr.level == 0) {
+                        renderShimmerText(row_win, tmsg, hdr_st, tokens, state.shimmer_enabled, state.shimmer_phase, 0, row_win.gwidth(icon));
+                    } else {
+                        _ = row_win.printSegment(.{ .text = tmsg, .style = hdr_st }, .{ .col_offset = row_win.gwidth(icon) });
+                    }
+                },
+                .tool_output => {
+                    const row_win = body.child(.{ .x_off = @intCast(card_x), .y_off = @intCast(row), .width = card_w, .height = 1 });
+                    row_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.barStyle() });
+                    _ = row_win.printSegment(.{
+                        .text = "   │ ",
+                        .style = .{ .fg = tokens.border, .bg = tokens.bg_surface },
+                    }, .{});
+                    renderTextWithDetectedLinks(
+                        row_win,
+                        vr.text,
+                        vr.links,
+                        .{ .fg = tokens.fg_muted, .bg = tokens.bg_surface },
+                        tokens.link,
+                        0,
+                        5,
+                        card_w,
+                        card_x,
+                        hit_opt,
+                    );
+                },
+                .code_open => {
+                    const row_win = body.child(.{ .x_off = @intCast(card_x), .y_off = @intCast(row), .width = card_w, .height = 1 });
+                    row_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.cardStyle() });
+                    const hdr = if (vr.text.len > 0) try fa.print(" ╭─ {s} ", .{vr.text}) else " ╭─ code ";
+                    _ = row_win.printSegment(.{
+                        .text = hdr,
+                        .style = .{ .fg = tokens.accent, .bg = tokens.bg_card, .bold = true },
+                    }, .{});
+                },
+                .code_close => {
+                    const row_win = body.child(.{ .x_off = @intCast(card_x), .y_off = @intCast(row), .width = card_w, .height = 1 });
+                    row_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.cardStyle() });
+                    _ = row_win.printSegment(.{
+                        .text = " ╰────────────",
+                        .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_card },
+                    }, .{});
+                },
+                .code_line => {
+                    const row_win = body.child(.{ .x_off = @intCast(card_x), .y_off = @intCast(row), .width = card_w, .height = 1 });
+                    row_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.cardStyle() });
+                    var col: u16 = 1;
+                    for (vr.code_tokens) |tok| {
+                        if (col +| 1 >= card_w) break;
+                        const tok_style: vaxis.Style = switch (tok.kind) {
+                            .keyword => .{ .fg = tokens.code_keyword, .bg = tokens.bg_card, .bold = true },
+                            .string => .{ .fg = tokens.code_string, .bg = tokens.bg_card },
+                            .number => .{ .fg = tokens.code_number, .bg = tokens.bg_card },
+                            .comment => .{ .fg = tokens.fg_muted, .bg = tokens.bg_card, .italic = true },
+                            .plain => tokens.cardStyle(),
+                        };
+                        _ = row_win.printSegment(.{ .text = tok.text, .style = tok_style }, .{ .col_offset = col });
+                        col +|= row_win.gwidth(tok.text);
+                    }
+                },
+                .heading => {
+                    var hcol: u16 = card_x;
+                    if (vr.prefix.len > 0) {
+                        _ = body.printSegment(.{
+                            .text = vr.prefix,
+                            .style = .{ .fg = tokens.accent, .bg = tokens.bg_canvas, .bold = true },
+                        }, .{ .row_offset = row, .col_offset = hcol });
+                        hcol +|= body.gwidth(vr.prefix);
+                    }
+                    const hfg = switch (vr.level) {
+                        1 => tokens.accent,
+                        2 => tokens.fg_primary,
+                        3 => tokens.fg_secondary,
+                        else => tokens.fg_muted,
+                    };
+                    try renderWrappedSpansRow(fa, body, win.width, tokens, vr.spans, .{
+                        .fg = hfg,
+                        .bg = tokens.bg_canvas,
+                        .bold = true,
+                    }, row, hcol, hit_opt);
+                },
+                .hr => {
+                    const rule_len: usize = @min(body_text_w, 60);
+                    const rule_buf = try fa.alloc(u8, rule_len * 3);
+                    for (0..rule_len) |ri| {
+                        @memcpy(rule_buf[ri * 3 .. ri * 3 + 3], "─");
+                    }
+                    _ = body.printSegment(.{
+                        .text = rule_buf,
+                        .style = .{ .fg = tokens.border, .bg = tokens.bg_canvas },
+                    }, .{ .row_offset = row, .col_offset = card_x });
+                },
+                .blockquote => {
+                    _ = body.printSegment(.{
+                        .text = vr.prefix,
+                        .style = .{ .fg = tokens.accent, .bg = tokens.bg_canvas, .bold = true },
+                    }, .{ .row_offset = row, .col_offset = card_x });
+                    try renderWrappedSpansRow(fa, body, win.width, tokens, vr.spans, .{
+                        .fg = tokens.fg_secondary,
+                        .bg = tokens.bg_canvas,
+                        .italic = true,
+                    }, row, card_x + body.gwidth(vr.prefix), hit_opt);
+                },
+                .list_item => {
+                    _ = body.printSegment(.{
+                        .text = vr.prefix,
+                        .style = .{ .fg = tokens.accent, .bg = tokens.bg_canvas, .bold = true },
+                    }, .{ .row_offset = row, .col_offset = card_x });
+                    try renderWrappedSpansRow(fa, body, win.width, tokens, vr.spans, tokens.primaryStyle(), row, card_x + body.gwidth(vr.prefix), hit_opt);
+                },
+                .table_sep => {
+                    _ = body.printSegment(.{
+                        .text = vr.text,
+                        .style = .{ .fg = tokens.border, .bg = tokens.bg_surface },
+                    }, .{ .row_offset = row, .col_offset = card_x });
+                },
+                .table_cells => {
+                    const t_style: vaxis.Style = .{
+                        .fg = tokens.fg_primary,
+                        .bg = tokens.bg_surface,
+                        .bold = (vr.level == 0),
+                    };
+                    if (vr.spans.len > 0) {
+                        try renderWrappedSpansRow(fa, body, win.width, tokens, vr.spans, t_style, row, card_x, hit_opt);
+                    } else {
+                        _ = body.printSegment(.{ .text = vr.text, .style = t_style }, .{ .row_offset = row, .col_offset = card_x });
+                    }
+                },
+                .paragraph => {
+                    try renderWrappedSpansRow(fa, body, win.width, tokens, vr.spans, tokens.primaryStyle(), row, card_x, hit_opt);
+                },
+            }
+        }
+    }
+
+    state.shimmer_active.store(has_visible_shimmer and state.shimmer_enabled and tokens.mode != .no_color, .release);
+    state.ticker_active.store(state.pacer.hasPending() or state.shimmer_active.load(.acquire), .release);
+
+    // 5a. `@` reference autocomplete popup flush above composer
+    if (isAtPopupOpen(state) and win.height >= Layout.slash_popup_min_screen_height) {
+        if (findActiveAtQuery(state.composer.items, state.cursor)) |at_q| {
+            var matches: [Layout.at_popup_candidates_cap]usize = undefined;
+            const mcount = filterAtCandidates(state.at_candidates.items, at_q.query, &matches);
+            if (mcount > 0) {
+                const max_vis: usize = @min(Layout.at_popup_max_rows, @as(usize, win.height -| (dynamic_chrome_rows + strip_rows + 1)));
+                const vis_rows: usize = @min(mcount, @max(@as(usize, 1), max_vis));
+                state.at_popup_vp.total_items = mcount;
+                state.at_popup_vp.ensureVisible(vis_rows);
+                const pop_h: u16 = @intCast(vis_rows + Layout.panel_border_rows);
+                const pop_y: i17 = @intCast(win.height - popup_anchor_from_bottom - pop_h);
+                const pop_win = win.child(.{
+                    .x_off = @intCast(margin_x),
+                    .y_off = pop_y,
+                    .width = comp_w,
+                    .height = pop_h,
+                    .border = .{ .where = .all, .style = .{ .fg = tokens.border, .bg = tokens.bg_surface } },
+                });
+                pop_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.barStyle() });
+                try renderPopupCounterBadge(fa, win, margin_x, comp_w, pop_y, state.at_popup_vp.selected, mcount, tokens);
+                const inner_w: usize = @max(@as(usize, 4), pop_win.width);
+                var r: usize = 0;
+                while (r < vis_rows and state.at_popup_vp.scroll_offset + r < mcount) : (r += 1) {
+                    const idx = state.at_popup_vp.scroll_offset + r;
+                    const cand = state.at_candidates.items[matches[idx]];
+                    const is_sel = (idx == state.at_popup_vp.selected);
+                    const tag = if (cand.kind == .skill) "skill" else "file";
+                    const raw_line = if (cand.description.len > 0)
+                        try fa.print(" {s} [{s}] @{s} — {s}", .{
+                            if (is_sel) "▸" else " ",
+                            tag,
+                            cand.name,
+                            cand.description,
+                        })
+                    else
+                        try fa.print(" {s} [{s}] @{s}", .{
+                            if (is_sel) "▸" else " ",
+                            tag,
+                            cand.name,
+                        });
+                    const line = try truncateUtf8ToWidth(fa, raw_line, inner_w);
+                    const row_st: vaxis.Style = if (is_sel)
+                        (if (tokens.mode == .no_color) .{ .reverse = true, .bold = true } else .{ .fg = tokens.fg_primary, .bg = tokens.selection_bg, .bold = true })
+                    else
+                        tokens.barStyle();
+                    const rwin = pop_win.child(.{ .x_off = 0, .y_off = @intCast(r), .width = pop_win.width, .height = 1 });
+                    rwin.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = row_st });
+                    _ = rwin.printSegment(.{ .text = line, .style = row_st }, .{});
+                }
+            }
+        }
+    }
+
+    // 5b. Slash command autocomplete popup flush above composer
+    if (isSlashPopupOpen(state) and win.height >= Layout.slash_popup_min_screen_height) {
+        var matches: [BUILTIN_SLASH_COMMANDS.len]SlashCommandSpec = undefined;
+        const mcount = filterSlashCommands(state.composer.items, &matches);
+        if (mcount > 0) {
+            const max_vis: usize = @min(Layout.slash_popup_max_rows, @as(usize, win.height -| (dynamic_chrome_rows + strip_rows + 1)));
+            const vis_rows: usize = @min(mcount, @max(@as(usize, 1), max_vis));
+            state.slash_popup_vp.total_items = mcount;
+            state.slash_popup_vp.ensureVisible(vis_rows);
+            const pop_h: u16 = @intCast(vis_rows + Layout.panel_border_rows);
+            const pop_y: i17 = @intCast(win.height - popup_anchor_from_bottom - pop_h);
+            const pop_win = win.child(.{
+                .x_off = @intCast(margin_x),
+                .y_off = pop_y,
+                .width = comp_w,
+                .height = pop_h,
+                .border = .{ .where = .all, .style = .{ .fg = tokens.border, .bg = tokens.bg_surface } },
+            });
+            pop_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.barStyle() });
+            try renderPopupCounterBadge(fa, win, margin_x, comp_w, pop_y, state.slash_popup_vp.selected, mcount, tokens);
+            const inner_w: usize = @max(@as(usize, 4), pop_win.width);
+            var r: usize = 0;
+            while (r < vis_rows and state.slash_popup_vp.scroll_offset + r < mcount) : (r += 1) {
+                const idx = state.slash_popup_vp.scroll_offset + r;
+                const sp = matches[idx];
+                const is_sel = (idx == state.slash_popup_vp.selected);
+                const raw_line = try fa.print(" {s} /{s} {s} — {s}", .{
+                    if (is_sel) "▸" else " ",
+                    sp.name,
+                    sp.args_hint,
+                    sp.summary,
+                });
+                const line = try truncateUtf8ToWidth(fa, raw_line, inner_w);
+                const row_st: vaxis.Style = if (is_sel)
+                    (if (tokens.mode == .no_color) .{ .reverse = true, .bold = true } else .{ .fg = tokens.fg_primary, .bg = tokens.selection_bg, .bold = true })
+                else
+                    tokens.barStyle();
+                const rwin = pop_win.child(.{ .x_off = 0, .y_off = @intCast(r), .width = pop_win.width, .height = 1 });
+                rwin.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = row_st });
+                _ = rwin.printSegment(.{ .text = line, .style = row_st }, .{});
+            }
+        }
+    }
+
+    // 5c. Slash argument option picker flush above composer
+    if (isSlashArgPopupOpen(state) and win.height >= Layout.slash_popup_min_screen_height) {
+        const arg_ctx = findActiveSlashArgContext(state.composer.items).?;
+        const opts = try collectSlashArgOptions(fa, state, arg_ctx);
+        if (opts.len > 0) {
+            const max_vis: usize = @min(Layout.slash_popup_max_rows, @as(usize, win.height -| (dynamic_chrome_rows + strip_rows + 1)));
+            const vis_rows: usize = @min(opts.len, @max(@as(usize, 1), max_vis));
+            state.slash_arg_vp.total_items = opts.len;
+            state.slash_arg_vp.ensureVisible(vis_rows);
+            const pop_h: u16 = @intCast(vis_rows + Layout.panel_border_rows);
+            const pop_y: i17 = @intCast(win.height - popup_anchor_from_bottom - pop_h);
+            const pop_win = win.child(.{
+                .x_off = @intCast(margin_x),
+                .y_off = pop_y,
+                .width = comp_w,
+                .height = pop_h,
+                .border = .{ .where = .all, .style = .{ .fg = tokens.border, .bg = tokens.bg_surface } },
+            });
+            pop_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.barStyle() });
+            try renderPopupCounterBadge(fa, win, margin_x, comp_w, pop_y, state.slash_arg_vp.selected, opts.len, tokens);
+            const inner_w: usize = @max(@as(usize, 8), pop_win.width);
+            var r: usize = 0;
+            while (r < vis_rows and state.slash_arg_vp.scroll_offset + r < opts.len) : (r += 1) {
+                const idx = state.slash_arg_vp.scroll_offset + r;
+                const opt = opts[idx];
+                const is_sel = (idx == state.slash_arg_vp.selected);
+                const row_st: vaxis.Style = if (is_sel)
+                    (if (tokens.mode == .no_color) .{ .reverse = true, .bold = true } else .{ .fg = tokens.fg_primary, .bg = tokens.selection_bg, .bold = true })
+                else
+                    tokens.barStyle();
+                const rwin = pop_win.child(.{ .x_off = 0, .y_off = @intCast(r), .width = pop_win.width, .height = 1 });
+                rwin.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = row_st });
+
+                if (opt.right_meta.len > 0) {
+                    const meta_w = utf8DisplayWidth(opt.right_meta);
+                    const reserve_r = meta_w + 1;
+                    const left_budget: usize = if (inner_w > reserve_r + 2) inner_w - (reserve_r + 2) else @max(@as(usize, 4), inner_w / 2);
+                    const left_raw = try fa.print(" {s}{s} {s}", .{
+                        if (is_sel) "▸" else " ",
+                        if (opt.is_active) "*" else " ",
+                        opt.label,
+                    });
+                    const left_line = try truncateUtf8ToWidth(fa, left_raw, left_budget);
+                    _ = rwin.printSegment(.{ .text = left_line, .style = row_st }, .{ .col_offset = 0 });
+                    if (inner_w > reserve_r + 1) {
+                        const meta_col: u16 = @intCast(inner_w - reserve_r);
+                        const meta_st: vaxis.Style = if (is_sel) row_st else .{ .fg = tokens.fg_muted, .bg = tokens.bg_surface };
+                        _ = rwin.printSegment(.{ .text = opt.right_meta, .style = meta_st }, .{ .col_offset = meta_col });
+                    }
+                } else {
+                    const raw_line = if (opt.detail.len > 0)
+                        try fa.print(" {s}{s} {s} — {s}", .{
+                            if (is_sel) "▸" else " ",
+                            if (opt.is_active) "*" else " ",
+                            opt.label,
+                            opt.detail,
+                        })
+                    else
+                        try fa.print(" {s}{s} {s}", .{
+                            if (is_sel) "▸" else " ",
+                            if (opt.is_active) "*" else " ",
+                            opt.label,
+                        });
+                    const line = try truncateUtf8ToWidth(fa, raw_line, inner_w);
+                    _ = rwin.printSegment(.{ .text = line, .style = row_st }, .{});
+                }
+            }
+        } else if (arg_ctx.cmd_id == .resume_cmd) {
+            const pop_h: u16 = 1 + Layout.panel_border_rows;
+            const pop_y: i17 = @intCast(win.height - popup_anchor_from_bottom - pop_h);
+            const pop_win = win.child(.{
+                .x_off = @intCast(margin_x),
+                .y_off = pop_y,
+                .width = comp_w,
+                .height = pop_h,
+                .border = .{ .where = .all, .style = .{ .fg = tokens.border, .bg = tokens.bg_surface } },
+            });
+            pop_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.barStyle() });
+            _ = pop_win.printSegment(.{
+                .text = "  No saved workspace sessions yet",
+                .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_surface },
+            }, .{ .row_offset = 0 });
+        }
+    }
+
+    // 6. Fixed-height Command Data Panel overlay (if open; composer hidden below for zero duplication)
+    if (state.panel.open and win.height >= Layout.panel_min_screen_height) {
+        const ph: u16 = @min(state.panel.fixed_height, win.height -| (Layout.top_bar_rows + composer_chrome_from_bottom));
+        const py: i17 = @intCast(win.height - composer_chrome_from_bottom - ph);
+        const panel_win = win.child(.{
+            .x_off = @intCast(margin_x),
+            .y_off = py,
+            .width = comp_w,
+            .height = ph,
+            .border = .{ .where = .all, .style = .{ .fg = tokens.border, .bg = tokens.bg_surface } },
+        });
+        panel_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.barStyle() });
+
+        // Fixed left-to-right Tab Strip at row 0 (no shifting active prefix)
+        {
+            const tab_specs = [_]struct { tab: DataPanelTab, label: []const u8 }{
+                .{ .tab = .config, .label = " 1 config " },
+                .{ .tab = .context, .label = " 2 context " },
+                .{ .tab = .jobs, .label = " 3 jobs " },
+                .{ .tab = .status, .label = " 4 status " },
+                .{ .tab = .help, .label = " 5 help " },
+            };
+            var tcol: u16 = 1;
+            for (tab_specs) |ts| {
+                if (tcol >= panel_win.width) break;
+                const is_cur = (state.panel.tab == ts.tab);
+                const tstyle: vaxis.Style = if (is_cur)
+                    (if (tokens.mode == .no_color)
+                        .{ .reverse = true, .bold = true }
+                    else
+                        .{ .fg = tokens.bg_canvas, .bg = tokens.accent, .bold = true })
+                else
+                    .{ .fg = tokens.fg_muted, .bg = tokens.bg_surface };
+                _ = panel_win.printSegment(.{ .text = ts.label, .style = tstyle }, .{ .row_offset = 0, .col_offset = tcol });
+                tcol +|= panel_win.gwidth(ts.label) + 1;
+            }
+        }
+
+        // Top & bottom hairline dividers (fixed geometry: row 1 and height-2)
+        if (panel_win.height >= 4) {
+            try renderHairlineDivider(fa, panel_win, 1, tokens.border, tokens.bg_surface);
+            try renderHairlineDivider(fa, panel_win, @intCast(panel_win.height - 2), tokens.border, tokens.bg_surface);
+        }
+
+        const body_top: u16 = if (panel_win.height >= 4) 2 else 1;
+        const rows: usize = if (panel_win.height >= 4) panel_win.height - 4 else @max(@as(usize, 1), panel_win.height -| 2);
+        const pw: usize = @max(@as(usize, 8), @as(usize, panel_win.width));
+
+        if (state.panel.tab == .config) {
+            state.panel.config_vp.total_items = state.panel.config_fields.len;
+            state.panel.config_vp.ensureVisible(rows);
+
+            const PanelConfigRow = struct {
+                is_header: bool,
+                header_label: []const u8 = "",
+                field_idx: usize = 0,
+            };
+            var cfg_rows: std.ArrayList(PanelConfigRow) = .empty;
+            var prev_group: ?ConfigGroup = null;
+            var sel_visual_row: usize = 0;
+            for (0..state.panel.config_fields.len) |fi| {
+                const fid = ConfigFieldId.fromIdx(fi).?;
+                const grp = fid.group();
+                if (prev_group == null or prev_group.? != grp) {
+                    try cfg_rows.append(fa, .{ .is_header = true, .header_label = grp.label() });
+                    prev_group = grp;
+                }
+                if (fi == state.panel.config_vp.selected) sel_visual_row = cfg_rows.items.len;
+                try cfg_rows.append(fa, .{ .is_header = false, .field_idx = fi });
+            }
+
+            var vis_start: usize = 0;
+            if (cfg_rows.items.len > rows) {
+                if (sel_visual_row >= rows) {
+                    vis_start = @min(cfg_rows.items.len - rows, sel_visual_row - rows + 1);
+                    if (vis_start > 0 and cfg_rows.items[vis_start - 1].is_header and sel_visual_row - (vis_start - 1) < rows) {
+                        vis_start -= 1;
+                    }
+                }
+            }
+
+            var r: usize = 0;
+            while (r < rows and vis_start + r < cfg_rows.items.len) : (r += 1) {
+                const item = cfg_rows.items[vis_start + r];
+                const draw_y: u16 = body_top + @as(u16, @intCast(r));
+                if (item.is_header) {
+                    const hdr_txt = try truncateUtf8ToWidth(fa, try fa.print("  ── {s} ──", .{item.header_label}), pw);
+                    _ = panel_win.printSegment(.{
+                        .text = hdr_txt,
+                        .style = .{ .fg = tokens.fg_primary, .bg = tokens.bg_surface, .bold = true },
+                    }, .{ .row_offset = draw_y });
+                    continue;
+                }
+
+                const i = item.field_idx;
+                const f = state.panel.config_fields[i];
+                const fid = ConfigFieldId.fromIdx(i);
+                const is_sel = (i == state.panel.config_vp.selected);
+                const is_editing_row = state.inline_edit_active and state.inline_edit_field != null and state.inline_edit_field.?.idx() == i;
+                const val_str: []const u8 = if (is_editing_row) blk: {
+                    if (f.masked) {
+                        const stars = try fa.alloc(u8, state.inline_edit_buf.items.len);
+                        @memset(stars, '*');
+                        break :blk try fa.print("[{s}|]", .{stars});
+                    }
+                    break :blk try fa.print("[{s}|]", .{state.inline_edit_buf.items});
+                } else if (fid) |field_id| switch (field_id) {
+                    .model => state.activeModel(),
+                    .effort => state.activeEffortStr(),
+                    .provider_base_url => state.activeBaseUrl(),
+                    .provider_api_key => if (state.has_api_key) DefaultStrings.redacted_key else DefaultStrings.unset_key,
+                    else => f.value(),
+                } else f.value();
+                const src_tag: []const u8 = if (fid == .effort and !state.active_supports_reasoning)
+                    "model-locked"
+                else if (f.locked)
+                    "locked"
+                else
+                    f.source;
+                const lbl = if (fid) |field_id| field_id.displayLabel() else f.key;
+                const fixed_cols: usize = 22 + src_tag.len + 3;
+                const val_budget: usize = @max(@as(usize, 6), pw -| fixed_cols);
+                const val_shown = try truncateUtf8ToWidth(fa, val_str, val_budget);
+                const row_txt = try truncateUtf8ToWidth(fa, try fa.print(" {s} {s:<17} {s} ({s})", .{
+                    if (is_sel) "▸" else " ",
+                    lbl,
+                    val_shown,
+                    src_tag,
+                }), pw);
+                const row_st: vaxis.Style = if (is_sel)
+                    (if (tokens.mode == .no_color) .{ .reverse = true, .bold = true } else .{ .fg = tokens.fg_primary, .bg = tokens.selection_bg, .bold = true })
+                else
+                    tokens.barStyle();
+                const row_w = panel_win.child(.{ .x_off = 0, .y_off = @intCast(draw_y), .width = panel_win.width, .height = 1 });
+                row_w.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = row_st });
+                _ = row_w.printSegment(.{ .text = row_txt, .style = row_st }, .{});
+            }
+        } else if (state.panel.tab == .jobs) {
+            state.panel.jobs_vp.total_items = state.jobs.items.len;
+            const job_rows = if (rows > 1) rows - 1 else 1;
+            state.panel.jobs_vp.ensureVisible(job_rows);
+            const hdr_txt = try truncateUtf8ToWidth(fa, "  ID   PGID     STATUS    ELAPSED   COMMAND", pw);
+            _ = panel_win.printSegment(.{
+                .text = hdr_txt,
+                .style = .{ .fg = tokens.fg_primary, .bg = tokens.bg_surface, .bold = true },
+            }, .{ .row_offset = body_top });
+            if (state.jobs.items.len == 0) {
+                const empty_txt = try truncateUtf8ToWidth(fa, "  No active background -pgid jobs. Press r to refresh.", pw);
+                _ = panel_win.printSegment(.{
+                    .text = empty_txt,
+                    .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_surface },
+                }, .{ .row_offset = body_top + 1 });
+            } else {
+                var r: usize = 0;
+                while (r < job_rows and state.panel.jobs_vp.scroll_offset + r < state.jobs.items.len) : (r += 1) {
+                    const jidx = state.panel.jobs_vp.scroll_offset + r;
+                    const job = state.jobs.items[jidx];
+                    const is_sel = (jidx == state.panel.jobs_vp.selected);
+                    var dur_buf: [24]u8 = undefined;
+                    const dur_s = formatDurationCompact(&dur_buf, job.elapsed_ms);
+                    var st_buf: [16]u8 = undefined;
+                    const st_s: []const u8 = if (job.running) "running" else blk: {
+                        var sw: std.Io.Writer = .fixed(&st_buf);
+                        sw.print("exit:{d}", .{job.exit_code}) catch {};
+                        break :blk st_buf[0..sw.end];
+                    };
+                    const cmd_raw = if (job.command.len > 0) job.command else job.label;
+                    const cmd_budget: usize = @max(@as(usize, 8), pw -| 38);
+                    const cmd_short = try truncateUtf8ToWidth(fa, cmd_raw, cmd_budget);
+                    const jline = try truncateUtf8ToWidth(fa, try fa.print(" {s} #{d:<3} {d:<7}  {s:<8}  {s:<7}  {s}", .{
+                        if (is_sel) "▸" else " ",
+                        job.id,
+                        job.pgid,
+                        st_s,
+                        dur_s,
+                        cmd_short,
+                    }), pw);
+                    const jrow_y: u16 = body_top + 1 + @as(u16, @intCast(r));
+                    const jst: vaxis.Style = if (is_sel)
+                        (if (tokens.mode == .no_color) .{ .reverse = true, .bold = true } else .{ .fg = tokens.fg_primary, .bg = tokens.selection_bg, .bold = true })
+                    else
+                        tokens.barStyle();
+                    const jwin = panel_win.child(.{ .x_off = 0, .y_off = @intCast(jrow_y), .width = panel_win.width, .height = 1 });
+                    jwin.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = jst });
+                    _ = jwin.printSegment(.{ .text = jline, .style = jst }, .{});
+                }
+            }
+        } else {
+            var ptok_b: [24]u8 = undefined;
+            var ctok_b: [24]u8 = undefined;
+            var wtok_b: [24]u8 = undefined;
+            var win_bar_b: [48]u8 = undefined;
+            var cache_bar_b: [48]u8 = undefined;
+            const win_bar = formatProgressBar(&win_bar_b, state.ctx_pct, 12);
+            const cache_bar = formatProgressBar(&cache_bar_b, state.kv_pct, 12);
+            const ctx_lines = [7][]const u8{
+                "  ── Context & Cache Telemetry ──",
+                try fa.print("  Window   [{s}] {d:>3}%   {s} / {s} tok", .{
+                    win_bar,
+                    state.ctx_pct,
+                    formatCompactTokens(&ptok_b, state.prompt_tokens),
+                    formatCompactTokens(&wtok_b, state.active_context_window),
+                }),
+                try fa.print("  Cache    [{s}] {d:>3}%   {s} cached (cache hit rate)", .{
+                    cache_bar,
+                    state.kv_pct,
+                    formatCompactTokens(&ctok_b, state.cached_tokens),
+                }),
+                try fa.print("  Output   {d} tok · {d} tok/s · branch #{d}", .{
+                    state.completion_tokens,
+                    state.tok_per_sec,
+                    state.branch_generation,
+                }),
+                "  ── Model & Compaction ──",
+                try fa.print("  Model    {s} · effort {s} · {s}", .{
+                    state.activeModel(),
+                    state.activeEffortStr(),
+                    state.capsSummary(),
+                }),
+                "  Policy   Stage A: 80% prune · Stage B: /compact [focus] + <=6K",
+            };
+            const status_lines = [8][]const u8{
+                "  ── Runtime ──",
+                "  Engine   zbit 0.1.0 (zig 0.17.1) · serve via UnixSocketPair",
+                try fa.print("  State    {s} · running:{} · theme:{s} · view:{s}", .{
+                    if (state.trusted) "trusted workspace" else "untrusted workspace",
+                    state.is_running,
+                    @tagName(state.panel.currentTheme()),
+                    @tagName(state.view_mode),
+                }),
+                "  ── Safety & Storage ──",
+                try fa.print("  Policy   permissions={s} · wal.fsync_mode=full_barrier", .{
+                    state.panel.currentPerm(),
+                }),
+                "  ── Renderer ──",
+                try fa.print("  Cache    VisualRowCache hits={d} misses={d} last={d}B", .{
+                    state.row_cache.hits,
+                    state.row_cache.misses,
+                    state.row_cache.last_build_bytes,
+                }),
+                "  TTY      0 probes · DECSCUSR 1 block · OSC 8/22 links active",
+            };
+            const help_lines = [16][]const u8{
+                "  ── Keybindings ──",
+                "  Ctrl+P         Toggle Config / Data panel",
+                "  Ctrl+T         Cycle turn fold (auto / all / off)",
+                "  Shift+Tab      Cycle permissions (ask / auto / full-access)",
+                "  Alt+E          Cycle reasoning effort",
+                "  Ctrl+Q         Focus running message queue",
+                "  Click ▸/▾      Expand or collapse Activity / Thinking / Tool",
+                "  Click >        Fold or unfold a turn block",
+                "  Ctrl+Click     Open URL or workspace file / directory",
+                "  ── Slash Commands ──",
+                "  /model         Switch or refresh provider models",
+                "  /thinking      Set reasoning effort level",
+                "  /permissions   Set ask / auto / full-access",
+                "  /resume        Resume a saved workspace session",
+                "  /jobs /status  Inspect background jobs or runtime status",
+                "  /compact /new  Run 9-section compact, /fork, or fresh session",
+            };
+            const ro_lines: []const []const u8 = switch (state.panel.tab) {
+                .context => &ctx_lines,
+                .status => &status_lines,
+                .help => &help_lines,
+                .config, .jobs => &.{},
+            };
+            state.panel.readonly_vp.total_items = ro_lines.len;
+            state.panel.readonly_vp.ensureVisible(rows);
+            var r: usize = 0;
+            while (r < rows and state.panel.readonly_vp.scroll_offset + r < ro_lines.len) : (r += 1) {
+                const raw_line = ro_lines[state.panel.readonly_vp.scroll_offset + r];
+                const is_hdr = std.mem.indexOf(u8, raw_line, "──") != null;
+                const line = try truncateUtf8ToWidth(fa, raw_line, pw);
+                _ = panel_win.printSegment(.{
+                    .text = line,
+                    .style = if (is_hdr)
+                        .{ .fg = tokens.fg_primary, .bg = tokens.bg_surface, .bold = true }
+                    else
+                        tokens.barStyle(),
+                }, .{ .row_offset = body_top + @as(u16, @intCast(r)) });
+            }
+        }
+
+        // Unified bottom status slot: left = tab-specific action/status, right = fixed-position navigation hints
+        const slot_row: u16 = @intCast(panel_win.height -| 1);
+        const fixed_nav_hint: []const u8 = "Tab/1-5 switch · Esc close";
+        const nav_w: usize = utf8DisplayWidth(fixed_nav_hint);
+        const nav_col: u16 = if (pw > nav_w + 2) @intCast(pw -| 1 -| nav_w) else 1;
+        if (nav_col > 3) {
+            const left_budget: usize = nav_col - 3;
+            const slot_txt = try truncateUtf8ToWidth(fa, state.panel.statusSlot(), left_budget);
+            _ = panel_win.printSegment(.{
+                .text = slot_txt,
+                .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_surface },
+            }, .{ .row_offset = slot_row, .col_offset = 1 });
+        }
+        if (pw > nav_w + 1) {
+            _ = panel_win.printSegment(.{
+                .text = fixed_nav_hint,
+                .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_surface },
+            }, .{ .row_offset = slot_row, .col_offset = nav_col });
+        }
+    }
+
+    // 7. Bottom-docked interactive panels (Approval/Escalation and ask_user_question, covering composer cleanly like Ctrl+P)
+    if (win.height >= Layout.panel_min_screen_height) {
+        if (state.pending_question) |pq| {
+            try renderQuestionPanel(fa, win, tokens, &pq, margin_x, comp_w, composer_chrome_from_bottom);
+        } else if (state.pending_approval) |ap| {
+            try renderApprovalPanel(fa, win, tokens, &ap, margin_x, comp_w, composer_chrome_from_bottom);
+        }
+    }
+
+    try vx.render(tty_w);
+}
+
+pub fn renderPopupCounterBadge(
+    fa: std.mem.Allocator,
+    win: vaxis.Window,
+    margin_x: u16,
+    comp_w: u16,
+    pop_y: i17,
+    selected: usize,
+    total: usize,
+    tokens: ThemeTokens,
+) !void {
+    if (total == 0 or pop_y < 0) return;
+    const shown_idx: usize = @min(total, selected + 1);
+    const badge = try fa.print(" {d}/{d} ", .{ shown_idx, total });
+    const bw = utf8DisplayWidth(badge);
+    if (@as(usize, comp_w) <= bw + 3) return;
+    const col: u16 = @intCast(@as(usize, margin_x) + @as(usize, comp_w) - 1 - bw);
+    _ = win.printSegment(.{
+        .text = badge,
+        .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_surface },
+    }, .{ .row_offset = @intCast(pop_y), .col_offset = col });
+}
+
+pub fn renderHairlineDivider(
+    fa: std.mem.Allocator,
+    win: vaxis.Window,
+    row_off: u16,
+    border_fg: vaxis.Color,
+    bg_color: vaxis.Color,
+) !void {
+    if (win.width == 0 or row_off >= win.height) return;
+    const w: usize = @intCast(win.width);
+    const buf = try fa.alloc(u8, w * 3);
+    for (0..w) |idx| {
+        @memcpy(buf[idx * 3 .. idx * 3 + 3], "─");
+    }
+    _ = win.printSegment(.{
+        .text = buf,
+        .style = .{ .fg = border_fg, .bg = bg_color },
+    }, .{ .row_offset = row_off, .col_offset = 0 });
+}
+
+pub fn renderApprovalPanel(
+    fa: std.mem.Allocator,
+    win: vaxis.Window,
+    tokens: ThemeTokens,
+    ap: *const PendingApproval,
+    margin_x: u16,
+    comp_w: u16,
+    composer_chrome_from_bottom: u16,
+) !void {
+    const avail_h: u16 = win.height -| (Layout.top_bar_rows + composer_chrome_from_bottom);
+    if (comp_w < 20 or avail_h < 7) return;
+    const act_count: usize = if (ap.is_escalation) 3 else 4;
+    const has_args: usize = @intFromBool(ap.argsSummary().len > 0);
+    const has_reason: usize = @intFromBool(ap.reasonSlice().len > 0);
+    const has_deny_note: usize = @intFromBool(ap.deny_note_active);
+    const desired_h: usize = 8 + has_args + has_reason + act_count + has_deny_note;
+    const ph: u16 = @intCast(@min(desired_h, avail_h));
+    const py: i17 = @intCast(win.height - composer_chrome_from_bottom - ph);
+    const border_fg = if (ap.is_escalation) tokens.err else tokens.warn;
+    const mwin = win.child(.{
+        .x_off = @intCast(margin_x),
+        .y_off = py,
+        .width = comp_w,
+        .height = ph,
+        .border = .{ .where = .all, .style = .{ .fg = border_fg, .bg = tokens.bg_surface } },
+    });
+    mwin.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.barStyle() });
+    const inner_w: usize = @max(@as(usize, 12), @as(usize, mwin.width));
+    const body_limit: u16 = mwin.height -| 2;
+
+    const is_guardrail = std.mem.eql(u8, ap.toolName(), "doom_loop") or
+        std.mem.eql(u8, ap.toolName(), "step_checkpoint") or
+        std.mem.eql(u8, ap.toolName(), "budget_limit");
+    const title = if (is_guardrail)
+        " ⚠ Loop / Limit Guardrail"
+    else if (ap.is_escalation)
+        " ⚠ Escalation Required"
+    else
+        " ? Approval Required";
+    _ = mwin.printSegment(.{
+        .text = try truncateUtf8ToWidth(fa, title, inner_w),
+        .style = .{ .fg = border_fg, .bg = tokens.bg_surface, .bold = true },
+    }, .{ .row_offset = 0 });
+
+    if (mwin.height >= 4) {
+        try renderHairlineDivider(fa, mwin, 1, tokens.border, tokens.bg_surface);
+        try renderHairlineDivider(fa, mwin, @intCast(mwin.height - 2), tokens.border, tokens.bg_surface);
+    }
+
+    var cur_row: u16 = 2;
+    if (cur_row < body_limit) {
+        const tool_line = try fa.print("  Tool:   {s}", .{ap.toolName()});
+        _ = mwin.printSegment(.{
+            .text = try truncateUtf8ToWidth(fa, tool_line, inner_w),
+            .style = .{ .fg = tokens.fg_primary, .bg = tokens.bg_surface, .bold = true },
+        }, .{ .row_offset = cur_row });
+        cur_row += 1;
+    }
+    if (ap.argsSummary().len > 0 and cur_row < body_limit) {
+        const arg_line = try fa.print("  Target: {s}", .{ap.argsSummary()});
+        _ = mwin.printSegment(.{
+            .text = try truncateUtf8ToWidth(fa, arg_line, inner_w),
+            .style = tokens.barStyle(),
+        }, .{ .row_offset = cur_row });
+        cur_row += 1;
+    }
+    if (ap.reasonSlice().len > 0 and cur_row < body_limit) {
+        const reason_line = try fa.print("  Reason: {s}", .{ap.reasonSlice()});
+        _ = mwin.printSegment(.{
+            .text = try truncateUtf8ToWidth(fa, reason_line, inner_w),
+            .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_surface, .italic = true },
+        }, .{ .row_offset = cur_row });
+        cur_row += 1;
+    }
+
+    const guard_actions = [3][]const u8{
+        "[y] Continue anyway",
+        "[n] Stop turn",
+        "[d] Steer with instruction...",
+    };
+    const esc_actions = [3][]const u8{
+        "[y] Allow once",
+        "[n] Deny",
+        "[d] Deny with note...",
+    };
+    const std_actions = [4][]const u8{
+        "[y] Allow once",
+        "[a] Allow for session",
+        "[n] Deny",
+        "[d] Deny with note...",
+    };
+    const actions: []const []const u8 = if (is_guardrail)
+        &guard_actions
+    else if (ap.is_escalation)
+        &esc_actions
+    else
+        &std_actions;
+    if (cur_row + 1 < body_limit) cur_row += 1;
+    for (actions, 0..) |act_lbl, idx| {
+        if (cur_row >= body_limit) break;
+        const is_sel = (idx == ap.selected_opt);
+        const line = try truncateUtf8ToWidth(fa, try fa.print(" {s} {s}", .{ if (is_sel) "▸" else " ", act_lbl }), inner_w);
+        const st: vaxis.Style = if (is_sel)
+            (if (tokens.mode == .no_color) .{ .reverse = true, .bold = true } else .{ .fg = tokens.fg_primary, .bg = tokens.selection_bg, .bold = true })
+        else
+            tokens.barStyle();
+        const rwin = mwin.child(.{ .x_off = 0, .y_off = @intCast(cur_row), .width = mwin.width, .height = 1 });
+        rwin.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = st });
+        _ = rwin.printSegment(.{ .text = line, .style = st }, .{});
+        cur_row += 1;
+    }
+    if (ap.deny_note_active and cur_row < body_limit) {
+        const nline = try fa.print("  Note: [{s}|]", .{ap.denyNote()});
+        _ = mwin.printSegment(.{
+            .text = try truncateUtf8ToWidth(fa, nline, inner_w),
+            .style = .{ .fg = tokens.fg_primary, .bg = tokens.bg_card, .bold = true },
+        }, .{ .row_offset = cur_row });
+    }
+
+    if (mwin.height >= 4) {
+        const hint = if (ap.deny_note_active)
+            (if (is_guardrail) "Type steering instruction · Enter send · Esc back" else "Type denial reason · Enter deny · Esc back")
+        else if (is_guardrail)
+            "↑/↓ select · y continue · n stop · d steer · Enter"
+        else if (ap.is_escalation)
+            "↑/↓ select · y allow · n deny · d note · Enter"
+        else
+            "↑/↓ select · y allow · a session · n deny · d note · Enter";
+        _ = mwin.printSegment(.{
+            .text = try truncateUtf8ToWidth(fa, hint, @max(@as(usize, 4), inner_w -| 2)),
+            .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_surface },
+        }, .{ .row_offset = @intCast(mwin.height - 1), .col_offset = 1 });
+    }
+}
+
+pub fn renderQuestionPanel(
+    fa: std.mem.Allocator,
+    win: vaxis.Window,
+    tokens: ThemeTokens,
+    pq: *const PendingQuestion,
+    margin_x: u16,
+    comp_w: u16,
+    composer_chrome_from_bottom: u16,
+) !void {
+    const avail_h: u16 = win.height -| (Layout.top_bar_rows + composer_chrome_from_bottom);
+    if (comp_w < 20 or avail_h < 7) return;
+    const inner_w: usize = @max(@as(usize, 12), @as(usize, comp_w) -| 4);
+    const q_lines = try wrapTextToWidth(fa, pq.questionText(), inner_w);
+    const desired_h: usize = 2 + 2 + q_lines.len + 1 + pq.options.items.len + 1 + 2;
+    const ph: u16 = @intCast(@min(desired_h, avail_h));
+    const py: i17 = @intCast(win.height - composer_chrome_from_bottom - ph);
+    const mwin = win.child(.{
+        .x_off = @intCast(margin_x),
+        .y_off = py,
+        .width = comp_w,
+        .height = ph,
+        .border = .{ .where = .all, .style = .{ .fg = tokens.border, .bg = tokens.bg_surface } },
+    });
+    mwin.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.barStyle() });
+    const row_w: usize = @max(@as(usize, 12), @as(usize, mwin.width));
+    const body_limit: u16 = mwin.height -| 2;
+
+    _ = mwin.printSegment(.{
+        .text = if (pq.multi_select) " ? Question (multi-select)" else " ? Question",
+        .style = .{ .fg = tokens.accent, .bg = tokens.bg_surface, .bold = true },
+    }, .{ .row_offset = 0 });
+
+    if (mwin.height >= 4) {
+        try renderHairlineDivider(fa, mwin, 1, tokens.border, tokens.bg_surface);
+        try renderHairlineDivider(fa, mwin, @intCast(mwin.height - 2), tokens.border, tokens.bg_surface);
+    }
+
+    var cur_row: u16 = 2;
+    for (q_lines) |ql| {
+        if (cur_row + 1 >= body_limit) break;
+        const ql_txt = try truncateUtf8ToWidth(fa, try fa.print("  {s}", .{ql}), row_w);
+        _ = mwin.printSegment(.{
+            .text = ql_txt,
+            .style = .{ .fg = tokens.fg_primary, .bg = tokens.bg_surface, .bold = true },
+        }, .{ .row_offset = cur_row });
+        cur_row += 1;
+    }
+    if (cur_row + 1 < body_limit) cur_row += 1;
+
+    for (pq.options.items, 0..) |opt, idx| {
+        if (cur_row >= body_limit) break;
+        const is_sel = (idx == pq.selected_idx);
+        const is_checked = if (pq.multi_select and idx < 32)
+            (pq.checked_mask & (@as(u32, 1) << @intCast(idx))) != 0
+        else
+            is_sel;
+        const glyph: []const u8 = if (pq.multi_select)
+            (if (is_checked) "[x]" else "[ ]")
+        else
+            (if (is_checked) "(●)" else "(○)");
+        const row_s = try truncateUtf8ToWidth(fa, try fa.print(" {s} {s} {s}", .{ if (is_sel) "▸" else " ", glyph, opt }), row_w);
+        const qst: vaxis.Style = if (is_sel)
+            (if (tokens.mode == .no_color) .{ .reverse = true, .bold = true } else .{ .fg = tokens.fg_primary, .bg = tokens.selection_bg, .bold = true })
+        else
+            tokens.barStyle();
+        const rwin = mwin.child(.{ .x_off = 0, .y_off = @intCast(cur_row), .width = mwin.width, .height = 1 });
+        rwin.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = qst });
+        _ = rwin.printSegment(.{ .text = row_s, .style = qst }, .{});
+        cur_row += 1;
+    }
+
+    if (cur_row < body_limit) {
+        const is_other_sel = (pq.selected_idx >= pq.options.items.len);
+        const other_s = if (pq.other_active)
+            try fa.print("  ✎ Other: [{s}|]", .{pq.otherText()})
+        else
+            try fa.print(" {s} Other... (custom answer)", .{if (is_other_sel) "▸" else " "});
+        const ost: vaxis.Style = if (pq.other_active)
+            .{ .fg = tokens.fg_primary, .bg = tokens.bg_card, .bold = true }
+        else if (is_other_sel)
+            (if (tokens.mode == .no_color) .{ .reverse = true, .bold = true } else .{ .fg = tokens.fg_primary, .bg = tokens.selection_bg, .bold = true })
+        else
+            tokens.barStyle();
+        const owin = mwin.child(.{ .x_off = 0, .y_off = @intCast(cur_row), .width = mwin.width, .height = 1 });
+        owin.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = ost });
+        _ = owin.printSegment(.{
+            .text = try truncateUtf8ToWidth(fa, other_s, row_w),
+            .style = ost,
+        }, .{});
+    }
+
+    if (mwin.height >= 4) {
+        const hint = if (pq.other_active)
+            "Type custom answer · Enter submit · Esc back"
+        else if (pq.multi_select)
+            "↑/↓ select · Space toggle · Enter submit · Esc cancel"
+        else
+            "↑/↓ select · Enter confirm · Esc cancel";
+        _ = mwin.printSegment(.{
+            .text = try truncateUtf8ToWidth(fa, hint, @max(@as(usize, 4), row_w -| 2)),
+            .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_surface },
+        }, .{ .row_offset = @intCast(mwin.height - 1), .col_offset = 1 });
+    }
+}
+
+pub fn renderTextWithDetectedLinks(
+    win: vaxis.Window,
+    text: []const u8,
+    links: []const DetectedLink,
+    base_style: vaxis.Style,
+    accent_fg: vaxis.Color,
+    row: u16,
+    start_col: u16,
+    max_width: u16,
+    screen_x_base: u16,
+    hit_opt: ?*VisibleRowHit,
+) void {
+    if (links.len == 0) {
+        _ = win.printSegment(.{ .text = text, .style = base_style }, .{ .row_offset = row, .col_offset = start_col });
+        return;
+    }
+    var col = start_col;
+    var cur: usize = 0;
+    for (links) |lk| {
+        if (col >= max_width) break;
+        if (lk.byte_start > cur and lk.byte_start <= text.len) {
+            const pre = text[cur..lk.byte_start];
+            _ = win.printSegment(.{ .text = pre, .style = base_style }, .{ .row_offset = row, .col_offset = col });
+            col +|= win.gwidth(pre);
+        }
+        if (col >= max_width) break;
+        if (lk.byte_end > lk.byte_start and lk.byte_end <= text.len) {
+            const seg = text[lk.byte_start..lk.byte_end];
+            const link_style: vaxis.Style = .{
+                .fg = accent_fg,
+                .bg = base_style.bg,
+                .bold = base_style.bold,
+                .ul = accent_fg,
+                .ul_style = .single,
+            };
+            _ = win.printSegment(.{
+                .text = seg,
+                .style = link_style,
+                .link = .{ .uri = lk.uri },
+            }, .{ .row_offset = row, .col_offset = col });
+            const sw = win.gwidth(seg);
+            if (hit_opt) |hp| {
+                hp.addLink(screen_x_base +| col, screen_x_base +| col +| sw, lk.uri);
+            }
+            col +|= sw;
+            cur = lk.byte_end;
+        }
+    }
+    if (cur < text.len and col < max_width) {
+        _ = win.printSegment(.{ .text = text[cur..], .style = base_style }, .{ .row_offset = row, .col_offset = col });
+    }
+}
+
+pub fn renderWrappedSpansRow(
+    fa: std.mem.Allocator,
+    win: vaxis.Window,
+    max_width: u16,
+    tokens: ThemeTokens,
+    spans: []const InlineSpan,
+    base_style: vaxis.Style,
+    row: u16,
+    start_col: u16,
+    hit_opt: ?*VisibleRowHit,
+) !void {
+    var col = start_col;
+    for (spans) |sp| {
+        if (col >= max_width) break;
+        const is_bold = base_style.bold or sp.flags.bold or sp.kind == .bold or sp.kind == .bold_italic;
+        const is_italic = base_style.italic or sp.flags.italic or sp.kind == .italic or sp.kind == .bold_italic;
+        const is_strike = base_style.strikethrough or sp.flags.strike or sp.kind == .strike;
+        const is_code = sp.flags.code or sp.kind == .code;
+        var style: vaxis.Style = if (is_code) .{
+            .fg = if (sp.uri.len > 0) tokens.link else tokens.code_keyword,
+            .bg = tokens.bg_card,
+            .bold = is_bold,
+            .italic = is_italic,
+            .strikethrough = is_strike,
+        } else switch (sp.kind) {
+            .link_label => .{ .fg = tokens.link, .bg = base_style.bg, .bold = is_bold, .italic = is_italic, .strikethrough = is_strike, .ul = tokens.link, .ul_style = .single },
+            .link_url => .{ .fg = tokens.fg_muted, .bg = base_style.bg, .bold = is_bold, .italic = is_italic, .strikethrough = is_strike },
+            .strike => .{ .fg = tokens.fg_muted, .bg = base_style.bg, .bold = is_bold, .italic = is_italic, .strikethrough = true },
+            else => .{ .fg = base_style.fg, .bg = base_style.bg, .bold = is_bold, .italic = is_italic, .strikethrough = is_strike },
+        };
+        if (sp.uri.len > 0 and is_code) {
+            style.ul = tokens.link;
+            style.ul_style = .single;
+        }
+        const out_txt = if (sp.kind == .link_url)
+            try fa.print(" ({s})", .{sp.text})
+        else
+            sp.text;
+        _ = win.printSegment(.{
+            .text = out_txt,
+            .style = style,
+            .link = if (sp.uri.len > 0) .{ .uri = sp.uri } else .{},
+        }, .{ .row_offset = row, .col_offset = col });
+        const seg_w = win.gwidth(out_txt);
+        if (sp.uri.len > 0) {
+            if (hit_opt) |hp| {
+                hp.addLink(col, col +| seg_w, sp.uri);
+            }
+        }
+        col +|= seg_w;
+    }
+}
