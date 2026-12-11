@@ -3,7 +3,7 @@
 Permanent Real PTY + Mock OpenAI SSE E2E Test Suite for zbit TUI.
 
 Verifies:
-1. CLI (`zbit auth trust`, `zbit config set`, `zbit config`, `zbit ext list`) in an isolated temp HOME/ZBIT_CONFIG_DIR.
+1. CLI (`zbit config set`, `zbit config`, `zbit ext list`) in an isolated temp HOME/ZBIT_CONFIG_DIR.
 2. Real 80x24 PTY startup, DA1/XTVERSION handshake, clean top bar, composer 1-row top & bottom canvas gaps.
 3. Legacy semicolon 24-bit SGR (;2;) output with zero colon SGR (:2:).
 4. `@` skill & file completion popup (`demo-skill`, `sample_notes.txt`).
@@ -546,7 +546,7 @@ def main() -> int:
         env["COLORTERM"] = "truecolor"
         env.pop("NO_COLOR", None)
 
-        # 1. CLI setup & checks in fresh untrusted workspace (no `auth trust` needed for interactive ask approval!)
+        # 1. CLI setup & checks in fresh workspace (no trust gate needed for interactive ask approval!)
         run_cli(["config", "set", "provider.base_url", f"http://127.0.0.1:{port}/v1"], ws_dir, env)
         run_cli(["config", "set", "provider.api_key", "test-key"], ws_dir, env)
         run_cli(["config", "set", "model", "mock-qwen4"], ws_dir, env)
@@ -700,7 +700,7 @@ def main() -> int:
                 timeout=5.0,
                 desc="Config panel open with composer hidden",
             )
-            for _ in range(5):
+            for _ in range(7):
                 pty_sess.write(b"\x1b[B")
             pty_sess.wait_for(
                 lambda s: "── Appearance ──" in s.full_text() and "view" in s.full_text() and "compact (" in s.full_text(),

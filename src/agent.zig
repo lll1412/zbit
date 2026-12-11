@@ -251,10 +251,6 @@ pub const Command = union(enum) {
     close,
 };
 
-pub const LiveAuthPolicy = struct {
-    trusted: bool = false,
-};
-
 /// 校验 tool_call 参数是否为合法 JSON 对象；合法返回 null，畸形返回 owned_transfer 自愈错误模板。
 pub fn validateToolCallArgsJson(alloc: std.mem.Allocator, tool_name: []const u8, args_json: []const u8) !?[]u8 {
     const trimmed = std.mem.trim(u8, args_json, " \t\r\n");
@@ -520,7 +516,6 @@ pub const Session = struct {
     pub fn resumeFromLog(
         allocs: *const mem_mod.Allocators,
         io: std.Io,
-        live_auth: LiveAuthPolicy,
         log_path: []const u8,
         ext: *ext_mod.ExtManager,
         reg: *tools.Registry,
@@ -538,9 +533,6 @@ pub const Session = struct {
 
         var summary = try reader.summarizeReplay(io, l0);
         defer summary.deinit(l0);
-
-        // V3-Model 5: 恢复会话强制以实时信任策略为准，已撤销信任绝不复活
-        ext.trusted = live_auth.trusted;
 
         const derived_blob_dir: []u8 = if (std.fs.path.dirname(log_path)) |dir|
             try std.fs.path.join(l0, &.{ dir, "blobs" })
@@ -1311,7 +1303,13 @@ pub const Session = struct {
     pub fn getProviderJson(self: *const Session, alloc: std.mem.Allocator) ![]u8 {
         var w: std.Io.Writer.Allocating = .init(alloc);
         errdefer w.deinit();
-        try w.writer.writeAll("{\"id\":\"openai\",\"auth\":\"api_key\",\"base_url\":");
+        const active_prov = self.ext.config.active_provider;
+        const active_auth = if (self.ext.config.activeProviderConfig()) |pc| pc.auth else "api_key";
+        try w.writer.writeAll("{\"id\":");
+        try std.json.Stringify.encodeJsonString(active_prov, .{}, &w.writer);
+        try w.writer.writeAll(",\"auth\":");
+        try std.json.Stringify.encodeJsonString(active_auth, .{}, &w.writer);
+        try w.writer.writeAll(",\"base_url\":");
         try std.json.Stringify.encodeJsonString(self.cfg.endpoint_url, .{}, &w.writer);
         const has_key = self.cfg.api_key.len > 0;
         const masked: []const u8 = if (has_key) ext_mod.redacted_marker else "";
@@ -1320,7 +1318,7 @@ pub const Session = struct {
         try w.writer.writeAll(",\"model\":");
         try std.json.Stringify.encodeJsonString(self.cfg.model, .{}, &w.writer);
         try w.writer.print(
-            ",\"effort\":\"{s}\",\"context_window\":{d},\"max_output_tokens\":{d},\"supports_vision\":{},\"supports_reasoning\":{}}}",
+            ",\"effort\":\"{s}\",\"context_window\":{d},\"max_output_tokens\":{d},\"supports_vision\":{},\"supports_reasoning\":{},\"providers\":[",
             .{
                 @tagName(self.active_effort),
                 self.cfg.context_window,
@@ -1329,26 +1327,53 @@ pub const Session = struct {
                 self.active_supports_reasoning,
             },
         );
+        try writeProvidersArrayJson(&self.ext.config, alloc, &w.writer);
+        try w.writer.writeAll("]}");
         return w.toOwnedSlice();
     }
 
-    /// 更新当前 Provider base_url/api_key，并可选持久化至全局配置。
-    pub fn setProvider(self: *Session, base_url: []const u8, api_key: ?[]const u8, persist: bool) !void {
+    /// 返回所有已配置 Provider 列表 JSON（owned_transfer，API key 永远脱敏）。
+    pub fn listProvidersJson(self: *const Session, alloc: std.mem.Allocator) ![]u8 {
+        var w: std.Io.Writer.Allocating = .init(alloc);
+        errdefer w.deinit();
+        try w.writer.writeAll("{\"active_provider\":");
+        try std.json.Stringify.encodeJsonString(self.ext.config.active_provider, .{}, &w.writer);
+        try w.writer.writeAll(",\"providers\":[");
+        try writeProvidersArrayJson(&self.ext.config, alloc, &w.writer);
+        try w.writer.writeAll("]}");
+        return w.toOwnedSlice();
+    }
+
+    /// 新增或更新指定 Provider（默认作用于当前活动 Provider），并可选持久化至全局配置。
+    pub fn upsertProvider(self: *Session, provider_id_opt: ?[]const u8, base_url: []const u8, api_key: ?[]const u8, persist: bool) !void {
         const l0 = self.allocs.l0;
+        const raw_id = if (provider_id_opt) |pid| std.mem.trim(u8, pid, " \t\r\n") else self.ext.config.active_provider;
+        const target_id = if (raw_id.len > 0) raw_id else self.ext.config.active_provider;
         const trimmed_url = std.mem.trim(u8, base_url, " \t\r\n");
         if (trimmed_url.len == 0) return error.InvalidConfigValue;
 
-        try self.ext.config.setKey("provider.base_url", trimmed_url, .cli);
-        const ep_dup = try l0.dupe(u8, trimmed_url);
-        if (self.owned_endpoint) |old| l0.free(old);
-        self.owned_endpoint = ep_dup;
-        self.cfg.endpoint_url = ep_dup;
-
-        if (api_key) |raw_key| {
+        const norm_key: ?[]const u8 = if (api_key) |raw_key| blk: {
             const trimmed_key = std.mem.trim(u8, raw_key, " \t\r\n");
-            if (trimmed_key.len > 0 and !std.mem.eql(u8, trimmed_key, ext_mod.redacted_marker)) {
-                try self.ext.config.setKey("provider.api_key", trimmed_key, .cli);
-                const key_dup = try l0.dupe(u8, trimmed_key);
+            if (std.mem.eql(u8, trimmed_key, "none")) break :blk "";
+            if (trimmed_key.len > 0 and !std.mem.eql(u8, trimmed_key, ext_mod.redacted_marker)) break :blk trimmed_key;
+            break :blk null;
+        } else null;
+
+        // Dupe target_id before upsertProvider potentially replaces/frees self.ext.config.active_provider
+        const id_copy = try l0.dupe(u8, target_id);
+        defer l0.free(id_copy);
+
+        try self.ext.config.upsertProvider(id_copy, trimmed_url, norm_key, null, .cli);
+        if (std.mem.eql(u8, id_copy, self.ext.config.active_provider)) {
+            try self.ext.config.setKey("provider.base_url", trimmed_url, .cli);
+            const ep_dup = try l0.dupe(u8, trimmed_url);
+            if (self.owned_endpoint) |old| l0.free(old);
+            self.owned_endpoint = ep_dup;
+            self.cfg.endpoint_url = ep_dup;
+
+            if (norm_key) |nk| {
+                try self.ext.config.setKey("provider.api_key", nk, .cli);
+                const key_dup = try l0.dupe(u8, nk);
                 if (self.owned_api_key) |old| l0.free(old);
                 self.owned_api_key = key_dup;
                 self.cfg.api_key = key_dup;
@@ -1360,17 +1385,102 @@ pub const Session = struct {
         }
     }
 
-    /// 主动请求 GET {base_url}/models，更新已发现模型与能力列表。
-    pub fn refreshModels(self: *Session) !usize {
+    /// 更新当前 Provider base_url/api_key，并可选持久化至全局配置。
+    pub fn setProvider(self: *Session, base_url: []const u8, api_key: ?[]const u8, persist: bool) !void {
+        return self.upsertProvider(null, base_url, api_key, persist);
+    }
+
+    /// 切换活动 Provider，并原子同步 endpoint、api_key 与当前模型能力上限。
+    pub fn selectProvider(self: *Session, provider_id: []const u8, persist: bool) !void {
         const l0 = self.allocs.l0;
-        const models = try llm.fetchModels(self.io, &self.pool_real, l0, self.cfg.endpoint_url, self.cfg.api_key);
+        const p = self.ext.config.getProvider(std.mem.trim(u8, provider_id, " \t\r\n")) orelse return error.ProviderNotFound;
+        try self.ext.config.selectProvider(p.id, .cli);
+        // Ensure endpoint & api_key reflect the newly selected provider immediately
+        const ep_dup = try l0.dupe(u8, p.base_url);
+        if (self.owned_endpoint) |old| l0.free(old);
+        self.owned_endpoint = ep_dup;
+        self.cfg.endpoint_url = ep_dup;
+
+        const key_dup = try l0.dupe(u8, p.api_key);
+        if (self.owned_api_key) |old| l0.free(old);
+        self.owned_api_key = key_dup;
+        self.cfg.api_key = key_dup;
+
+        self.syncCapabilitiesFromProfile(true);
+        if (persist) {
+            try self.ext.config.saveGlobalConfig(self.io);
+        }
+    }
+
+    /// 移除指定 Provider，并同步回退后的活动 Provider 与配置。
+    pub fn removeProvider(self: *Session, provider_id: []const u8, persist: bool) !void {
+        const l0 = self.allocs.l0;
+        try self.ext.config.removeProvider(provider_id);
+        const ep_dup = try l0.dupe(u8, self.ext.config.effectiveEndpoint());
+        if (self.owned_endpoint) |old| l0.free(old);
+        self.owned_endpoint = ep_dup;
+        self.cfg.endpoint_url = ep_dup;
+
+        const key_dup = try l0.dupe(u8, self.ext.config.api_key);
+        if (self.owned_api_key) |old| l0.free(old);
+        self.owned_api_key = key_dup;
+        self.cfg.api_key = key_dup;
+
+        self.syncCapabilitiesFromProfile(true);
+        if (persist) {
+            try self.ext.config.saveGlobalConfig(self.io);
+        }
+    }
+
+    /// 主动请求 GET {base_url}/models，更新指定 Provider（或全部 Provider）已发现模型与能力列表。
+    pub fn refreshModelsForProvider(self: *Session, provider_id_opt: ?[]const u8) !usize {
+        const l0 = self.allocs.l0;
+        if (provider_id_opt) |raw_pid| {
+            const pid = std.mem.trim(u8, raw_pid, " \t\r\n");
+            if (pid.len > 0 and !std.mem.eql(u8, pid, "all")) {
+                const p = self.ext.config.getProvider(pid) orelse return error.ProviderNotFound;
+                return self.refreshSingleProviderModels(p.id);
+            }
+        }
+
+        const prov_ids = try self.ext.config.listProviderIdsAlloc(l0);
+        defer l0.free(prov_ids);
+        var total: usize = 0;
+        var successes: usize = 0;
+        var first_err: ?anyerror = null;
+        var active_err: ?anyerror = null;
+        for (prov_ids) |pid| {
+            if (self.refreshSingleProviderModels(pid)) |cnt| {
+                total += cnt;
+                successes += 1;
+            } else |err| {
+                if (first_err == null) first_err = err;
+                if (std.mem.eql(u8, pid, self.ext.config.active_provider)) active_err = err;
+            }
+        }
+        if (successes == 0) {
+            if (active_err) |e| return e;
+            if (first_err) |e| return e;
+            return 0;
+        }
+        return total;
+    }
+
+    fn refreshSingleProviderModels(self: *Session, pid: []const u8) !usize {
+        const l0 = self.allocs.l0;
+        const p = self.ext.config.getProvider(pid) orelse return error.ProviderNotFound;
+        const is_active = std.mem.eql(u8, pid, self.ext.config.active_provider);
+        const eff_url = if (is_active) self.cfg.endpoint_url else p.base_url;
+        const eff_key = if (is_active) self.cfg.api_key else p.api_key;
+        const models = try llm.fetchModels(self.io, &self.pool_real, l0, eff_url, eff_key);
         defer llm.freeDiscoveredModels(l0, models);
 
-        self.ext.config.clearDiscoveredModels();
+        self.ext.config.clearDiscoveredModelsForProvider(pid);
         var current_in_discovered = false;
         for (models) |m| {
-            if (std.mem.eql(u8, m.id, self.cfg.model)) current_in_discovered = true;
-            try self.ext.config.upsertDiscoveredModel(
+            if (is_active and std.mem.eql(u8, m.id, self.cfg.model)) current_in_discovered = true;
+            try self.ext.config.upsertDiscoveredModelForProvider(
+                pid,
                 m.id,
                 m.context_window,
                 m.max_output_tokens,
@@ -1379,48 +1489,63 @@ pub const Session = struct {
             );
         }
 
-        if (current_in_discovered) {
-            self.syncCapabilitiesFromProfile(true);
-        } else if (models.len > 0 and !self.hasCliModelOverride()) {
-            try self.selectModel(models[0].id, null, false);
-        } else {
-            self.syncCapabilitiesFromProfile(true);
+        if (is_active) {
+            if (current_in_discovered) {
+                self.syncCapabilitiesFromProfile(true);
+            } else if (models.len > 0 and !self.hasCliModelOverride()) {
+                try self.selectModelForProvider(pid, models[0].id, null, false);
+            } else {
+                self.syncCapabilitiesFromProfile(true);
+            }
         }
         return models.len;
     }
 
-    /// 列出所有可用模型及其能力（owned_transfer）。
+    /// 主动请求 GET {base_url}/models，更新已发现模型与能力列表。
+    pub fn refreshModels(self: *Session) !usize {
+        return self.refreshModelsForProvider(null);
+    }
+
+    /// 列出所有可用模型及其能力（owned_transfer，按活跃 Provider 优先排序）。
     pub fn listModelsJson(self: *const Session, alloc: std.mem.Allocator) ![]u8 {
-        var list: std.ArrayList(ext_mod.ModelProfile) = .empty;
-        defer list.deinit(alloc);
-        var has_discovered = false;
+        var prov_has_discovered: std.StringHashMapUnmanaged(void) = .empty;
+        defer prov_has_discovered.deinit(alloc);
         var chk_it = self.ext.config.models.iterator();
         while (chk_it.next()) |e| {
             if (e.value_ptr.discovered) {
-                has_discovered = true;
-                break;
+                try prov_has_discovered.put(alloc, e.value_ptr.provider_id, {});
             }
         }
+
+        var list: std.ArrayList(ext_mod.ModelProfile) = .empty;
+        defer list.deinit(alloc);
         var it = self.ext.config.models.iterator();
         while (it.next()) |e| {
-            if (has_discovered and !e.value_ptr.discovered) continue;
-            try list.append(alloc, e.value_ptr.*);
+            const p = e.value_ptr.*;
+            if (prov_has_discovered.contains(p.provider_id) and !p.discovered) continue;
+            try list.append(alloc, p);
         }
-        std.mem.sort(ext_mod.ModelProfile, list.items, {}, compareModelProfile);
+        std.mem.sort(ext_mod.ModelProfile, list.items, self.ext.config.active_provider, compareModelProfileWithActive);
 
         var w: std.Io.Writer.Allocating = .init(alloc);
         errdefer w.deinit();
-        try w.writer.writeAll("{\"active_model\":");
+        try w.writer.writeAll("{\"active_provider\":");
+        try std.json.Stringify.encodeJsonString(self.ext.config.active_provider, .{}, &w.writer);
+        try w.writer.writeAll(",\"active_model\":");
         try std.json.Stringify.encodeJsonString(self.cfg.model, .{}, &w.writer);
         try w.writer.print(",\"active_effort\":\"{s}\",\"models\":[", .{@tagName(self.active_effort)});
         for (list.items, 0..) |m, i| {
             if (i > 0) try w.writer.writeByte(',');
+            const qual = try alloc.print("{s}/{s}", .{ m.provider_id, m.alias });
+            defer alloc.free(qual);
             try w.writer.writeAll("{\"id\":");
             try std.json.Stringify.encodeJsonString(m.alias, .{}, &w.writer);
             try w.writer.writeAll(",\"api_model_id\":");
             try std.json.Stringify.encodeJsonString(m.api_model_id, .{}, &w.writer);
             try w.writer.writeAll(",\"provider_id\":");
             try std.json.Stringify.encodeJsonString(m.provider_id, .{}, &w.writer);
+            try w.writer.writeAll(",\"qualified_id\":");
+            try std.json.Stringify.encodeJsonString(qual, .{}, &w.writer);
             try w.writer.print(
                 ",\"context_window\":{d},\"max_output_tokens\":{d},\"supports_vision\":{},\"supports_reasoning\":{},\"default_effort\":\"{s}\",\"discovered\":{}}}",
                 .{
@@ -1437,18 +1562,49 @@ pub const Session = struct {
         return w.toOwnedSlice();
     }
 
-    /// 切换活动模型与思考层级，并同步模型能力上限与持久化配置。
-    pub fn selectModel(self: *Session, model_id: []const u8, effort: ?ext_mod.EffortLevel, persist: bool) !void {
+    /// 切换活动模型（可指定或解析所属 Provider）与思考层级，并同步模型能力上限与持久化配置。
+    pub fn selectModelForProvider(
+        self: *Session,
+        provider_id_opt: ?[]const u8,
+        model_id: []const u8,
+        effort: ?ext_mod.EffortLevel,
+        persist: bool,
+    ) !void {
         const l0 = self.allocs.l0;
         const trimmed = std.mem.trim(u8, model_id, " \t\r\n");
         if (trimmed.len == 0) return error.InvalidConfigValue;
 
-        const resolved_prof = self.lookupModelProfile(trimmed);
-        const resolved_id: []const u8 = if (resolved_prof) |p| p.api_model_id else trimmed;
-        const cfg_key_name: []const u8 = if (resolved_prof) |p| p.alias else trimmed;
+        const target_prov_raw: []const u8 = if (provider_id_opt) |p| blk: {
+            const tp = std.mem.trim(u8, p, " \t\r\n");
+            if (tp.len > 0) break :blk tp;
+            break :blk "";
+        } else "";
 
-        try self.ext.config.setKey("model", cfg_key_name, .cli);
+        const resolved_pair = self.ext.config.resolveProviderModel(trimmed);
+        const eff_prov = if (target_prov_raw.len > 0) target_prov_raw else resolved_pair.provider;
+        const eff_model = if (target_prov_raw.len > 0) blk: {
+            if (resolved_pair.provider_explicit and std.mem.eql(u8, resolved_pair.provider, target_prov_raw)) {
+                break :blk resolved_pair.model;
+            }
+            break :blk trimmed;
+        } else resolved_pair.model;
+
+        const prov_owned = try l0.dupe(u8, eff_prov);
+        defer l0.free(prov_owned);
+        const model_in_owned = try l0.dupe(u8, eff_model);
+        defer l0.free(model_in_owned);
+
+        if (!std.mem.eql(u8, prov_owned, self.ext.config.active_provider)) {
+            try self.selectProvider(prov_owned, false);
+        }
+
+        const resolved_prof = self.ext.config.getModelProfileForProvider(prov_owned, model_in_owned);
+        const resolved_id: []const u8 = if (resolved_prof) |p| p.api_model_id else model_in_owned;
+        const cfg_key_name: []const u8 = if (resolved_prof) |p| p.alias else model_in_owned;
+
         const model_dup = try l0.dupe(u8, resolved_id);
+        errdefer l0.free(model_dup);
+        try self.ext.config.setKey("model", cfg_key_name, .cli);
         if (self.owned_model) |old| l0.free(old);
         self.owned_model = model_dup;
         self.cfg.model = model_dup;
@@ -1476,12 +1632,32 @@ pub const Session = struct {
         }
     }
 
+    /// 切换活动模型与思考层级，并同步模型能力上限与持久化配置。
+    pub fn selectModel(self: *Session, model_id: []const u8, effort: ?ext_mod.EffortLevel, persist: bool) !void {
+        return self.selectModelForProvider(null, model_id, effort, persist);
+    }
+
     /// 运行时更新全局配置项并可选持久化（受 V3-Model 5 与策略锁约束），同步更新会话运行态配置。
     pub fn setConfigKey(self: *Session, key: []const u8, value: []const u8, persist: bool) !void {
         const l0 = self.allocs.l0;
+        if (std.mem.eql(u8, key, "provider")) {
+            try self.selectProvider(value, persist);
+            return;
+        }
         try self.ext.config.setKey(key, value, .cli);
 
         if (std.mem.eql(u8, key, "model")) {
+            if (self.ext.config.getProvider(self.ext.config.active_provider)) |p| {
+                const ep_dup = try l0.dupe(u8, p.base_url);
+                if (self.owned_endpoint) |old| l0.free(old);
+                self.owned_endpoint = ep_dup;
+                self.cfg.endpoint_url = ep_dup;
+
+                const key_dup = try l0.dupe(u8, p.api_key);
+                if (self.owned_api_key) |old| l0.free(old);
+                self.owned_api_key = key_dup;
+                self.cfg.api_key = key_dup;
+            }
             const resolved_id: []const u8 = if (self.lookupModelProfile(self.ext.config.model)) |p|
                 p.api_model_id
             else
@@ -1495,11 +1671,15 @@ pub const Session = struct {
             self.cfg.reasoning_effort = null;
             self.active_effort = if (!self.active_supports_reasoning) .off else self.ext.config.effort;
         } else if (std.mem.eql(u8, key, "llm.endpoint") or std.mem.eql(u8, key, "provider.base_url")) {
+            try self.ext.config.upsertProvider(self.ext.config.active_provider, self.ext.config.endpoint, null, null, .cli);
             const ep_dup = try l0.dupe(u8, self.ext.config.endpoint);
             if (self.owned_endpoint) |old| l0.free(old);
             self.owned_endpoint = ep_dup;
             self.cfg.endpoint_url = ep_dup;
         } else if (std.mem.eql(u8, key, "llm.api_key") or std.mem.eql(u8, key, "api_key") or std.mem.eql(u8, key, "provider.api_key")) {
+            if (self.ext.config.getProvider(self.ext.config.active_provider)) |p| {
+                try self.ext.config.upsertProvider(p.id, p.base_url, self.ext.config.api_key, p.auth, .cli);
+            }
             const key_dup = try l0.dupe(u8, self.ext.config.api_key);
             if (self.owned_api_key) |old| l0.free(old);
             self.owned_api_key = key_dup;
@@ -1525,14 +1705,7 @@ pub const Session = struct {
     }
 
     fn lookupModelProfile(self: *const Session, id_or_alias: []const u8) ?ext_mod.ModelProfile {
-        if (self.ext.config.getModelProfile(id_or_alias)) |prof| return prof;
-        var it = self.ext.config.models.iterator();
-        while (it.next()) |e| {
-            if (std.mem.eql(u8, e.value_ptr.api_model_id, id_or_alias)) {
-                return e.value_ptr.*;
-            }
-        }
-        return null;
+        return self.ext.config.getModelProfileForProvider(self.ext.config.active_provider, id_or_alias);
     }
 
     fn syncCapabilitiesFromProfile(self: *Session, update_context_window: bool) void {
@@ -4098,12 +4271,9 @@ fn executeToolBatch(
             continue;
         }
 
-        // 2. 同步 pre_tool 策略门控（交互式会话忽略未信任硬拒绝，交由 Step 3c 弹审批/提权卡；无头会话严格拒绝）
+        // 2. 同步 pre_tool 策略门控
         var effective_args: []const u8 = tc.args.items;
-        const decision = if (self.cfg.interactive_mode)
-            self.ext.evalPolicyRuleHooks(.pre_tool, .{ .tool_name = tc.name, .args_json = effective_args })
-        else
-            self.ext.evalRuleHook(.pre_tool, .{ .tool_name = tc.name, .args_json = effective_args });
+        const decision = self.ext.evalRuleHook(.pre_tool, .{ .tool_name = tc.name, .args_json = effective_args });
         switch (decision) {
             .deny => |reason| {
                 try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, effective_args, reason, &step_outcomes, &pre_committed);
@@ -4480,7 +4650,29 @@ fn executeTurn(self: *Session, prompt: []const u8, emitted_done: *bool) !void {
     try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = false, .err_msg = "max_steps_exceeded" } });
 }
 
-fn compareModelProfile(_: void, a: ext_mod.ModelProfile, b: ext_mod.ModelProfile) bool {
+fn writeProvidersArrayJson(cfg: *const ext_mod.ConfigStore, alloc: std.mem.Allocator, writer: *std.Io.Writer) !void {
+    const ids = try cfg.listProviderIdsAlloc(alloc);
+    defer alloc.free(ids);
+    for (ids, 0..) |pid, i| {
+        if (i > 0) try writer.writeByte(',');
+        const p = cfg.providers.get(pid).?;
+        const is_act = std.mem.eql(u8, pid, cfg.active_provider);
+        try writer.writeAll("{\"id\":");
+        try std.json.Stringify.encodeJsonString(p.id, .{}, writer);
+        try writer.writeAll(",\"base_url\":");
+        try std.json.Stringify.encodeJsonString(p.base_url, .{}, writer);
+        try writer.writeAll(",\"auth\":");
+        try std.json.Stringify.encodeJsonString(p.auth, .{}, writer);
+        try writer.print(",\"has_api_key\":{},\"is_active\":{}}}", .{ p.api_key.len > 0, is_act });
+    }
+}
+
+fn compareModelProfileWithActive(active_provider: []const u8, a: ext_mod.ModelProfile, b: ext_mod.ModelProfile) bool {
+    const a_act = std.mem.eql(u8, a.provider_id, active_provider);
+    const b_act = std.mem.eql(u8, b.provider_id, active_provider);
+    if (a_act != b_act) return a_act;
+    const prov_ord = std.mem.order(u8, a.provider_id, b.provider_id);
+    if (prov_ord != .eq) return prov_ord == .lt;
     if (a.discovered != b.discovered) return a.discovered;
     return std.mem.order(u8, a.alias, b.alias) == .lt;
 }
@@ -5315,7 +5507,7 @@ test "Session create computes deterministic dual-layer L0 prefix, SHA256 lock de
     defer gpa.free(wal_path);
 
     const allocs = mem_mod.Allocators.init(gpa);
-    var ext = try ext_mod.ExtManager.load(gpa, io, "/tmp/proj/", true, .{});
+    var ext = try ext_mod.ExtManager.load(gpa, io, "/tmp/proj/", .{});
     defer ext.deinit();
     try ext.skills.append(gpa, .{
         .name = try gpa.dupe(u8, "z-skill"),
@@ -5387,7 +5579,7 @@ test "Stage A pruneObservationsIfNeeded prunes bulky old tool_results outside ke
     defer gpa.free(blob_dir);
 
     const allocs = mem_mod.Allocators.init(gpa);
-    var ext = try ext_mod.ExtManager.load(gpa, io, "/tmp/proj", true, .{});
+    var ext = try ext_mod.ExtManager.load(gpa, io, "/tmp/proj", .{});
     defer ext.deinit();
     var reg = try tools.Registry.init(gpa, false);
     defer reg.deinit();
@@ -5447,7 +5639,7 @@ test "Stage B compaction: 9-section initial + iterative update, <analysis> strip
     defer gpa.free(blob_dir);
 
     const allocs = mem_mod.Allocators.init(gpa);
-    var ext = try ext_mod.ExtManager.load(gpa, io, "/tmp/proj", true, .{});
+    var ext = try ext_mod.ExtManager.load(gpa, io, "/tmp/proj", .{});
     defer ext.deinit();
     var reg = try tools.Registry.init(gpa, false);
     defer reg.deinit();
@@ -5583,18 +5775,18 @@ test "Durable outcome_unknown blocking on resumeFromLog, flock contention, and r
     }
 
     const allocs = mem_mod.Allocators.init(gpa);
-    var ext = try ext_mod.ExtManager.load(gpa, io, "/tmp/proj", true, .{});
+    var ext = try ext_mod.ExtManager.load(gpa, io, "/tmp/proj", .{});
     defer ext.deinit();
     var reg = try tools.Registry.init(gpa, false);
     defer reg.deinit();
 
-    const sess = try Session.resumeFromLog(&allocs, io, .{ .trusted = true }, wal_path, &ext, &reg);
+    const sess = try Session.resumeFromLog(&allocs, io, wal_path, &ext, &reg);
     defer sess.deinit();
 
     // Concurrent second resume on the same WAL must fail with SessionLocked
     try std.testing.expectError(
         error.SessionLocked,
-        Session.resumeFromLog(&allocs, io, .{ .trusted = true }, wal_path, &ext, &reg),
+        Session.resumeFromLog(&allocs, io, wal_path, &ext, &reg),
     );
 
     // Mutating tools are blocked while read-only tools remain allowed for inspection
@@ -5651,7 +5843,7 @@ test "follow_up FIFO queue ordering and malformed tool_call JSON self-healing" {
     defer mock.deinit();
 
     const allocs = mem_mod.Allocators.init(gpa);
-    var ext = try ext_mod.ExtManager.load(gpa, io, "/tmp/proj", true, .{});
+    var ext = try ext_mod.ExtManager.load(gpa, io, "/tmp/proj", .{});
     defer ext.deinit();
     var reg = try tools.Registry.init(gpa, false);
     defer reg.deinit();
@@ -5696,7 +5888,7 @@ test "rewindToTurnWithFiles restores EditSnapshotRef file snapshot and appends <
     defer gpa.free(blob_dir);
 
     const allocs = mem_mod.Allocators.init(gpa);
-    var ext = try ext_mod.ExtManager.load(gpa, io, "/tmp/proj", true, .{});
+    var ext = try ext_mod.ExtManager.load(gpa, io, "/tmp/proj", .{});
     defer ext.deinit();
     var reg = try tools.Registry.init(gpa, false);
     defer reg.deinit();
@@ -5788,7 +5980,7 @@ test "steer injects <user_steer> into L1 tail on next step without altering in-f
     defer mock.deinit();
 
     const allocs = mem_mod.Allocators.init(gpa);
-    var ext = try ext_mod.ExtManager.load(gpa, io, "/tmp/proj", true, .{});
+    var ext = try ext_mod.ExtManager.load(gpa, io, "/tmp/proj", .{});
     defer ext.deinit();
     var reg = try tools.Registry.init(gpa, false);
     defer reg.deinit();
@@ -5837,7 +6029,7 @@ test "malformed tool_call self-healing stops after max_malformed_retries = 3" {
     defer mock.deinit();
 
     const allocs = mem_mod.Allocators.init(gpa);
-    var ext = try ext_mod.ExtManager.load(gpa, io, "/tmp/proj", true, .{});
+    var ext = try ext_mod.ExtManager.load(gpa, io, "/tmp/proj", .{});
     defer ext.deinit();
     var reg = try tools.Registry.init(gpa, false);
     defer reg.deinit();
@@ -5937,7 +6129,7 @@ test "rehydrateActiveFiles enforces Top-3 file cap and marks 4th and oversized f
     defer gpa.free(p4);
 
     const allocs = mem_mod.Allocators.init(gpa);
-    var ext = try ext_mod.ExtManager.load(gpa, io, "/tmp/proj", true, .{});
+    var ext = try ext_mod.ExtManager.load(gpa, io, "/tmp/proj", .{});
     defer ext.deinit();
     var reg = try tools.Registry.init(gpa, false);
     defer reg.deinit();
@@ -6012,12 +6204,12 @@ test "executeTurn blocks mutating write tool while outcome_unknown exists in WAL
     defer mock.deinit();
 
     const allocs = mem_mod.Allocators.init(gpa);
-    var ext = try ext_mod.ExtManager.load(gpa, io, "/tmp/proj", true, .{});
+    var ext = try ext_mod.ExtManager.load(gpa, io, "/tmp/proj", .{});
     defer ext.deinit();
     var reg = try tools.Registry.init(gpa, false);
     defer reg.deinit();
 
-    const sess = try Session.resumeFromLog(&allocs, io, .{ .trusted = true }, wal_path, &ext, &reg);
+    const sess = try Session.resumeFromLog(&allocs, io, wal_path, &ext, &reg);
     defer sess.deinit();
     sess.cfg.endpoint_url = endpoint;
 
@@ -6149,7 +6341,7 @@ test "provider discovery, model switching, max_tokens clamp, and reasoning gatin
     try group.concurrent(io, ProviderCapMock.serveTask, .{&mock});
 
     const allocs = mem_mod.Allocators.init(gpa);
-    var ext = try ext_mod.ExtManager.load(gpa, io, "/tmp/proj", false, .{});
+    var ext = try ext_mod.ExtManager.load(gpa, io, "/tmp/proj", .{});
     defer ext.deinit();
     var reg = try tools.Registry.init(gpa, false);
     defer reg.deinit();
@@ -6248,7 +6440,7 @@ test "listWorkspaceFilesJson and expandAtReferences inject skills and workspace 
     });
 
     const allocs = mem_mod.Allocators.init(gpa);
-    var ext = try ext_mod.ExtManager.load(gpa, io, tmp_path, true, .{});
+    var ext = try ext_mod.ExtManager.load(gpa, io, tmp_path, .{});
     defer ext.deinit();
     var reg = try tools.Registry.init(gpa, false);
     defer reg.deinit();
@@ -6297,7 +6489,7 @@ test "3-tier permission_mode (ask, auto, full-access) classifies workspace scope
     defer gpa.free(tmp_path);
 
     const allocs = mem_mod.Allocators.init(gpa);
-    var ext = try ext_mod.ExtManager.load(gpa, io, tmp_path, false, .{});
+    var ext = try ext_mod.ExtManager.load(gpa, io, tmp_path, .{});
     defer ext.deinit();
     var reg = try tools.Registry.init(gpa, false);
     defer reg.deinit();
@@ -6356,7 +6548,7 @@ test "Session hydrateHistoryFromWal, switchToWal, startNewSessionWal, and export
     const cur_wal = try std.fs.path.join(gpa, &.{ sdir, "s_2000_1.wal" });
     defer gpa.free(cur_wal);
     const allocs = mem_mod.Allocators.init(gpa);
-    var ext = try ext_mod.ExtManager.load(gpa, io, ".", true, .{});
+    var ext = try ext_mod.ExtManager.load(gpa, io, ".", .{});
     defer ext.deinit();
     var reg = try tools.Registry.init(gpa, false);
     defer reg.deinit();
@@ -6388,7 +6580,7 @@ test "Session hydrateHistoryFromWal, switchToWal, startNewSessionWal, and export
     try std.testing.expectEqual(@as(u64, 1), sess.next_turn_id);
 }
 
-test "classifyBashEscalation detects destructive ops, outside redirects, key=val paths, and interactive untrusted approval gating" {
+test "classifyBashEscalation detects destructive ops, outside redirects, key=val paths, and permission gating" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
@@ -6422,16 +6614,14 @@ test "classifyBashEscalation detects destructive ops, outside redirects, key=val
         try std.testing.expectEqual(@as(?[]const u8, null), classifyBashEscalation(io, gpa, tmp_path, cmd));
     }
 
-    // 3. Untrusted workspace in interactive mode bypasses untrusted pre_tool hard-deny so approval/escalation triggers
+    // 3. pre_tool rule hooks allow reaching Step 3c ask/auto permission checks cleanly
     const allocs = mem_mod.Allocators.init(gpa);
-    var ext = try ext_mod.ExtManager.load(gpa, io, tmp_path, false, .{});
+    var ext = try ext_mod.ExtManager.load(gpa, io, tmp_path, .{});
     defer ext.deinit();
     var reg = try tools.Registry.init(gpa, false);
     defer reg.deinit();
 
-    // Headless evalRuleHook still denies untrusted mutating tools; evalPolicyRuleHooks allows reaching Step 3c
-    try std.testing.expect(ext.evalRuleHook(.pre_tool, .{ .tool_name = "bash", .args_json = "{\"command\":\"echo hi\"}" }) == .deny);
-    try std.testing.expect(ext.evalPolicyRuleHooks(.pre_tool, .{ .tool_name = "bash", .args_json = "{\"command\":\"echo hi\"}" }) == .allow);
+    try std.testing.expect(ext.evalRuleHook(.pre_tool, .{ .tool_name = "bash", .args_json = "{\"command\":\"echo hi\"}" }) == .allow);
 
     const sess = try Session.create(&allocs, io, .{
         .endpoint_url = "http://127.0.0.1:9/v1",
@@ -6527,7 +6717,7 @@ test "switchToWal hydrates empty-tool-output session (405233 shape) and continue
     try group.concurrent(io, ProviderCapMock.serveTask, .{&mock});
 
     const allocs = mem_mod.Allocators.init(gpa);
-    var ext = try ext_mod.ExtManager.load(gpa, io, "/tmp/proj", false, .{});
+    var ext = try ext_mod.ExtManager.load(gpa, io, "/tmp/proj", .{});
     defer ext.deinit();
     var reg = try tools.Registry.init(gpa, false);
     defer reg.deinit();
@@ -6662,7 +6852,7 @@ test "doom-loop detection warns on 3x repeat and aborts on 5x, while >16 progres
         try group.concurrent(io, MockLoopServer.serveTask, .{&mock});
 
         const allocs = mem_mod.Allocators.init(gpa);
-        var ext = try ext_mod.ExtManager.load(gpa, io, tmp_path, true, .{});
+        var ext = try ext_mod.ExtManager.load(gpa, io, tmp_path, .{});
         defer ext.deinit();
         var reg = try tools.Registry.init(gpa, false);
         defer reg.deinit();
@@ -6700,7 +6890,7 @@ test "doom-loop detection warns on 3x repeat and aborts on 5x, while >16 progres
         try group.concurrent(io, MockLoopServer.serveTask, .{&mock});
 
         const allocs = mem_mod.Allocators.init(gpa);
-        var ext = try ext_mod.ExtManager.load(gpa, io, tmp_path, true, .{});
+        var ext = try ext_mod.ExtManager.load(gpa, io, tmp_path, .{});
         defer ext.deinit();
         var reg = try tools.Registry.init(gpa, false);
         defer reg.deinit();
@@ -6847,7 +7037,7 @@ test "interactive doom_loop asks user and continues with steer note, while headl
 
         var mock: InteractiveSteerMock = .{ .io = io, .gpa = gpa, .server = server };
         const allocs = mem_mod.Allocators.init(gpa);
-        var ext = try ext_mod.ExtManager.load(gpa, io, tmp_path, true, .{});
+        var ext = try ext_mod.ExtManager.load(gpa, io, tmp_path, .{});
         defer ext.deinit();
         var reg = try tools.Registry.init(gpa, false);
         defer reg.deinit();
@@ -6928,7 +7118,7 @@ test "interactive doom_loop asks user and continues with steer note, while headl
         try group.concurrent(io, ProviderCapMock.serveTask, .{&mock});
 
         const allocs = mem_mod.Allocators.init(gpa);
-        var ext = try ext_mod.ExtManager.load(gpa, io, tmp_path, true, .{});
+        var ext = try ext_mod.ExtManager.load(gpa, io, tmp_path, .{});
         defer ext.deinit();
         var reg = try tools.Registry.init(gpa, false);
         defer reg.deinit();
@@ -7013,7 +7203,7 @@ test "WAL write failure after assistant append frees history once cleanly (no do
     };
 
     const allocs = mem_mod.Allocators.init(gpa);
-    var ext = try ext_mod.ExtManager.load(gpa, io, tmp_path, true, .{});
+    var ext = try ext_mod.ExtManager.load(gpa, io, tmp_path, .{});
     defer ext.deinit();
     var reg = try tools.Registry.init(gpa, false);
     defer reg.deinit();
@@ -7111,7 +7301,7 @@ test "headless interactive_mode=false completes ask_user_question immediately wi
     try group.concurrent(io, HeadlessQuestionMock.run, .{&mock});
 
     const allocs = mem_mod.Allocators.init(gpa);
-    var ext = try ext_mod.ExtManager.load(gpa, io, tmp_path, true, .{});
+    var ext = try ext_mod.ExtManager.load(gpa, io, tmp_path, .{});
     defer ext.deinit();
     var reg = try tools.Registry.init(gpa, false);
     defer reg.deinit();
@@ -7151,7 +7341,7 @@ test "exportTurnCheckpointsJson and rewindToTurnWithFiles capture rewound_prompt
     defer gpa.free(blob_dir);
 
     const allocs = mem_mod.Allocators.init(gpa);
-    var ext = try ext_mod.ExtManager.load(gpa, io, "/tmp/proj", true, .{});
+    var ext = try ext_mod.ExtManager.load(gpa, io, "/tmp/proj", .{});
     defer ext.deinit();
     var reg = try tools.Registry.init(gpa, false);
     defer reg.deinit();
@@ -7282,7 +7472,7 @@ test "hydrateHistoryFromWal honors branch_fork records and discards rewound turn
     }
 
     const allocs = mem_mod.Allocators.init(gpa);
-    var ext = try ext_mod.ExtManager.load(gpa, io, ".", true, .{});
+    var ext = try ext_mod.ExtManager.load(gpa, io, ".", .{});
     defer ext.deinit();
     var reg = try tools.Registry.init(gpa, false);
     defer reg.deinit();
@@ -7332,7 +7522,7 @@ test "buildChatTailJson, rejected tool WAL order, replay repair, and switchToWal
     defer tmp.cleanup();
 
     const allocs = mem_mod.Allocators.init(gpa);
-    var ext = try ext_mod.ExtManager.load(gpa, io, ".", true, .{});
+    var ext = try ext_mod.ExtManager.load(gpa, io, ".", .{});
     defer ext.deinit();
     var reg = try tools.Registry.init(gpa, false);
     defer reg.deinit();
@@ -7444,7 +7634,7 @@ test "restoreBranchToSeq restores abandoned WAL turns, hides <branch_restore> ta
     }
 
     const allocs = mem_mod.Allocators.init(gpa);
-    var ext = try ext_mod.ExtManager.load(gpa, io, ".", true, .{});
+    var ext = try ext_mod.ExtManager.load(gpa, io, ".", .{});
     defer ext.deinit();
     var reg = try tools.Registry.init(gpa, false);
     defer reg.deinit();
@@ -7503,7 +7693,7 @@ test "switchToWal and startNewSessionWal reset per-session state and rebuild unk
     }
 
     const allocs = mem_mod.Allocators.init(gpa);
-    var ext = try ext_mod.ExtManager.load(gpa, io, ".", true, .{});
+    var ext = try ext_mod.ExtManager.load(gpa, io, ".", .{});
     defer ext.deinit();
     var reg = try tools.Registry.init(gpa, false);
     defer reg.deinit();
@@ -7548,7 +7738,7 @@ test "P1 setConfigKey syncs runtime, tool_is_error round-trips WAL, compaction_c
     defer gpa.free(wal_p);
 
     const allocs = mem_mod.Allocators.init(gpa);
-    var ext = try ext_mod.ExtManager.load(gpa, io, ".", true, .{});
+    var ext = try ext_mod.ExtManager.load(gpa, io, ".", .{});
     defer ext.deinit();
     var reg = try tools.Registry.init(gpa, false);
     defer reg.deinit();

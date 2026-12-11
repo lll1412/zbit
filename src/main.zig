@@ -19,7 +19,7 @@ const tui_mod = @import("tui.zig");
 
 pub const panic = vaxis.Panic;
 
-pub const ZBIT_VERSION: []const u8 = "0.1.0";
+pub const ZBIT_VERSION: []const u8 = "0.2.0";
 pub const DEFAULT_UPDATE_REPO: []const u8 = "lll1412/zbit";
 
 /// 统一模块命名空间导出（供 test-dst / test-golden / bench 通过单一 zbit 模块引用，避免 Zig 0.17 多模块重复归属冲突）。
@@ -35,13 +35,37 @@ pub const modules = struct {
     pub const tui = tui_mod;
 };
 
+pub const HelpTopic = enum {
+    root,
+    run,
+    provider,
+    model,
+    session,
+    config,
+    ext,
+    doctor,
+    rpc,
+    version,
+    update,
+};
+
 pub const ToolsProfile = enum {
     full,
     minimal,
 };
 
-pub const ModelsAction = enum {
+pub const ProviderAction = enum {
     list,
+    add,
+    set,
+    remove,
+    default,
+    test_conn,
+};
+
+pub const ModelAction = enum {
+    list,
+    use,
     refresh,
 };
 
@@ -61,20 +85,10 @@ pub const ConfigAction = enum {
     path,
 };
 
-pub const AuthAction = enum {
-    trust,
-    revoke,
-    status,
-};
-
 pub const ExtAction = enum {
     list,
     inspect,
     reload,
-};
-
-pub const DaemonAction = enum {
-    rpc,
 };
 
 pub const RunOptions = struct {
@@ -83,6 +97,8 @@ pub const RunOptions = struct {
     print_mode: bool = false,
     json_mode: bool = false,
     tools_profile: ToolsProfile = .full,
+    provider: []const u8 = "",
+    provider_explicit: bool = false,
     endpoint: []const u8 = ext_mod.default_endpoint_url,
     api_key: []const u8 = "",
     endpoint_explicit: bool = false,
@@ -97,7 +113,6 @@ pub const RunOptions = struct {
     max_turns: u32 = 200,
     max_budget_tokens: u64 = 0,
     no_save: bool = false,
-    explicit_trust: bool = false,
     cwd: []const u8 = ".",
     resume_id: []const u8 = "",
     continue_latest: bool = false,
@@ -108,63 +123,52 @@ pub const RunOptions = struct {
 
 pub const ParsedCommand = union(enum) {
     version: struct { verbose: bool = false },
-    help,
+    help: HelpTopic,
     interactive: RunOptions,
     run: RunOptions,
+    provider: struct {
+        action: ProviderAction = .list,
+        id: []const u8 = "",
+        base_url: []const u8 = "",
+        api_key: []const u8 = "",
+        set_default: bool = false,
+        json_mode: bool = false,
+        cwd: []const u8 = ".",
+    },
+    model: struct {
+        action: ModelAction = .list,
+        target: []const u8 = "",
+        provider: []const u8 = "",
+        effort: ?ext_mod.EffortLevel = null,
+        json_mode: bool = false,
+        cwd: []const u8 = ".",
+    },
     session: struct {
-        action: SessionAction,
+        action: SessionAction = .list,
         target: []const u8 = "",
         dir: []const u8 = ".zbit/sessions",
         json_mode: bool = false,
-        explicit_trust: bool = false,
         prompt: []const u8 = "",
     },
     config: struct {
-        action: ConfigAction,
+        action: ConfigAction = .show,
         key: []const u8 = "",
         value: []const u8 = "",
         json_mode: bool = false,
     },
-    auth: struct {
-        action: AuthAction,
-        sub_op: []const u8 = "add",
-        target_path: []const u8 = ".",
-        json_mode: bool = false,
-    },
     ext: struct {
-        action: ExtAction,
+        action: ExtAction = .list,
         target: []const u8 = "",
         json_mode: bool = false,
         cwd: []const u8 = ".",
     },
-    daemon: struct {
-        action: DaemonAction,
+    rpc: struct {
         cwd: []const u8 = ".",
     },
     doctor: struct {
         json_mode: bool = false,
-        endpoint: []const u8 = ext_mod.default_endpoint_url,
-        cwd: []const u8 = ".",
-    },
-    models: struct {
-        action: ModelsAction = .list,
-        json_mode: bool = false,
-        base_url: []const u8 = "",
-        api_key: []const u8 = "",
-        cwd: []const u8 = ".",
-    },
-    setup: struct {
-        base_url: []const u8 = "",
-        api_key: []const u8 = "",
-        model: []const u8 = "",
-        effort: ?ext_mod.EffortLevel = null,
-        json_mode: bool = false,
-        cwd: []const u8 = ".",
-    },
-    use: struct {
-        model: []const u8 = "",
-        effort: ?ext_mod.EffortLevel = null,
-        json_mode: bool = false,
+        provider: []const u8 = "",
+        endpoint: []const u8 = "",
         cwd: []const u8 = ".",
     },
     update: struct {
@@ -184,99 +188,63 @@ pub const CliParseError = error{
     MissingArgument,
 };
 
-/// 纯函数解析 Tier 0 & Tier 1 正交命令行树（args[0] 为 argv0，与 std.process.Init 一致）。
+/// 纯函数解析正交命令行树（args[0] 为 argv0，与 std.process.Init 一致）。
 pub fn parseCliArgs(args: []const []const u8) CliParseError!ParsedCommand {
     if (args.len <= 1) {
         return .{ .interactive = .{} };
     }
 
     const first = args[1];
-    if (std.mem.eql(u8, first, "--version") or std.mem.eql(u8, first, "-V")) {
-        var verbose = false;
-        for (args[2..]) |a| {
-            if (std.mem.eql(u8, a, "--verbose")) verbose = true;
-        }
-        return .{ .version = .{ .verbose = verbose } };
+    if (std.mem.eql(u8, first, "-h") or std.mem.eql(u8, first, "--help")) {
+        return .{ .help = .root };
     }
-    if (std.mem.eql(u8, first, "--help") or std.mem.eql(u8, first, "-h")) {
-        return .help;
+    if (std.mem.eql(u8, first, "help")) {
+        if (args.len <= 2) return .{ .help = .root };
+        const topic = parseHelpTopic(args[2]) orelse return error.UnknownSubcommand;
+        return .{ .help = topic };
     }
-
-    // Tier 0 headless: `zbit run ...` or alias `zbit exec ...`
-    if (std.mem.eql(u8, first, "run") or std.mem.eql(u8, first, "exec")) {
-        const opts = try parseRunOptions(args[2..], true);
-        return .{ .run = opts };
+    if (std.mem.eql(u8, first, "-v") or std.mem.eql(u8, first, "--version") or std.mem.eql(u8, first, "-V") or std.mem.eql(u8, first, "version")) {
+        return parseVersionArgs(args[2..]);
     }
-
-    // Tier 1 Domain 1: `zbit session <list|inspect|resume>` (+ aliases `sessions`, `resume`)
-    if (std.mem.eql(u8, first, "session") or std.mem.eql(u8, first, "sessions")) {
-        return parseSessionArgs(args[2..]);
-    }
-    if (std.mem.eql(u8, first, "resume")) {
-        var sub_buf: [16][]const u8 = undefined;
-        sub_buf[0] = "resume";
-        const n = @min(args.len - 2, sub_buf.len - 1);
-        for (0..n) |i| sub_buf[1 + i] = args[2 + i];
-        return parseSessionArgs(sub_buf[0 .. 1 + n]);
-    }
-
-    // Tier 1 Domain 2: `zbit config <get|set|unset|list|explain|path>`
-    if (std.mem.eql(u8, first, "config")) {
-        return parseConfigArgs(args[2..]);
-    }
-
-    // Tier 1 Domain 3: `zbit auth <trust|revoke|status>` (+ alias `trust`)
-    if (std.mem.eql(u8, first, "auth")) {
-        return parseAuthArgs(args[2..]);
-    }
-    if (std.mem.eql(u8, first, "trust")) {
-        var sub_buf: [16][]const u8 = undefined;
-        sub_buf[0] = "trust";
-        const n = @min(args.len - 2, sub_buf.len - 1);
-        for (0..n) |i| sub_buf[1 + i] = args[2 + i];
-        return parseAuthArgs(sub_buf[0 .. 1 + n]);
-    }
-
-    // Tier 1 Domain 4: `zbit ext <list|inspect|reload>`
-    if (std.mem.eql(u8, first, "ext")) {
-        return parseExtArgs(args[2..]);
-    }
-
-    // Tier 1 Domain 5: `zbit daemon rpc` (+ alias `rpc`)
-    if (std.mem.eql(u8, first, "daemon")) {
-        return parseDaemonArgs(args[2..]);
-    }
-    if (std.mem.eql(u8, first, "rpc")) {
-        return .{ .daemon = .{ .action = .rpc } };
-    }
-
-    // Cross-layer read-only probe: `zbit doctor [--json] [--endpoint ...] [-C PATH]`
-    if (std.mem.eql(u8, first, "doctor")) {
-        return parseDoctorArgs(args[2..]);
-    }
-
-    // Tier 1 Domain 6: `zbit models [list|refresh] [--json] [--base-url ...] [--api-key ...]`
-    if (std.mem.eql(u8, first, "models") or std.mem.eql(u8, first, "model")) {
-        return parseModelsArgs(args[2..]);
-    }
-
-    // Tier 1 Everyday Setup & Model Switch: `zbit setup ...` / `zbit use <model>`
-    if (std.mem.eql(u8, first, "setup") or std.mem.eql(u8, first, "init")) {
-        return parseSetupArgs(args[2..]);
-    }
-    if (std.mem.eql(u8, first, "use")) {
-        return parseUseArgs(args[2..]);
-    }
-    if (std.mem.eql(u8, first, "update") or std.mem.eql(u8, first, "self-update")) {
+    if (std.mem.eql(u8, first, "-u") or std.mem.eql(u8, first, "--update") or std.mem.eql(u8, first, "update")) {
         return parseUpdateArgs(args[2..]);
     }
 
-    // Top-level shorthand `zbit -p "..."` -> headless run; otherwise Tier 0 interactive `zbit [PROMPT]`
+    if (std.mem.eql(u8, first, "run")) {
+        if (hasHelpFlag(args[2..])) return .{ .help = .run };
+        const opts = try parseRunOptions(args[2..], true);
+        return .{ .run = opts };
+    }
+    if (std.mem.eql(u8, first, "provider")) {
+        return parseProviderArgs(args[2..]);
+    }
+    if (std.mem.eql(u8, first, "model")) {
+        return parseModelArgs(args[2..]);
+    }
+    if (std.mem.eql(u8, first, "session")) {
+        return parseSessionArgs(args[2..]);
+    }
+    if (std.mem.eql(u8, first, "config")) {
+        return parseConfigArgs(args[2..]);
+    }
+    if (std.mem.eql(u8, first, "ext")) {
+        return parseExtArgs(args[2..]);
+    }
+    if (std.mem.eql(u8, first, "doctor")) {
+        return parseDoctorArgs(args[2..]);
+    }
+    if (std.mem.eql(u8, first, "rpc")) {
+        return parseRpcArgs(args[2..]);
+    }
+
+    // Top-level shorthand `zbit -p "..."` -> headless run; otherwise interactive `zbit [PROMPT]`
     var is_headless_shorthand = false;
     for (args[1..]) |a| {
+        if (std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help")) {
+            return .{ .help = .root };
+        }
         if (std.mem.eql(u8, a, "-p") or std.mem.eql(u8, a, "--print")) {
             is_headless_shorthand = true;
-            break;
         }
     }
     const opts = try parseRunOptions(args[1..], is_headless_shorthand);
@@ -305,6 +273,40 @@ pub fn main(init: std.process.Init) !void {
 
 // ════════════════ § 2 内部命令解析、装配与单元测试 ════════════════
 
+fn hasHelpFlag(sub_args: []const []const u8) bool {
+    for (sub_args) |a| {
+        if (std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help")) return true;
+    }
+    return false;
+}
+
+fn parseHelpTopic(raw: []const u8) ?HelpTopic {
+    if (std.mem.eql(u8, raw, "run")) return .run;
+    if (std.mem.eql(u8, raw, "provider")) return .provider;
+    if (std.mem.eql(u8, raw, "model")) return .model;
+    if (std.mem.eql(u8, raw, "session")) return .session;
+    if (std.mem.eql(u8, raw, "config")) return .config;
+    if (std.mem.eql(u8, raw, "ext")) return .ext;
+    if (std.mem.eql(u8, raw, "doctor")) return .doctor;
+    if (std.mem.eql(u8, raw, "rpc")) return .rpc;
+    if (std.mem.eql(u8, raw, "version")) return .version;
+    if (std.mem.eql(u8, raw, "update")) return .update;
+    return null;
+}
+
+fn parseVersionArgs(sub_args: []const []const u8) CliParseError!ParsedCommand {
+    if (hasHelpFlag(sub_args)) return .{ .help = .version };
+    var verbose = false;
+    for (sub_args) |a| {
+        if (std.mem.eql(u8, a, "--verbose")) {
+            verbose = true;
+        } else {
+            return error.InvalidFlag;
+        }
+    }
+    return .{ .version = .{ .verbose = verbose } };
+}
+
 fn parseRunOptions(sub_args: []const []const u8, is_run: bool) CliParseError!RunOptions {
     var opts: RunOptions = .{};
     var i: usize = 0;
@@ -314,8 +316,6 @@ fn parseRunOptions(sub_args: []const []const u8, is_run: bool) CliParseError!Run
             opts.print_mode = true;
         } else if (std.mem.eql(u8, a, "--json")) {
             opts.json_mode = true;
-        } else if (std.mem.eql(u8, a, "--trust")) {
-            opts.explicit_trust = true;
         } else if (std.mem.eql(u8, a, "--dangerously-bypass-approvals")) {
             opts.dangerously_bypass = true;
         } else if (std.mem.eql(u8, a, "--no-color")) {
@@ -326,6 +326,11 @@ fn parseRunOptions(sub_args: []const []const u8, is_run: bool) CliParseError!Run
             opts.continue_latest = true;
         } else if (std.mem.eql(u8, a, "--dump-system-prompt")) {
             opts.dump_system_prompt = true;
+        } else if (std.mem.eql(u8, a, "--provider")) {
+            if (i + 1 >= sub_args.len) return error.MissingValue;
+            i += 1;
+            opts.provider = sub_args[i];
+            opts.provider_explicit = true;
         } else if (std.mem.eql(u8, a, "--endpoint") or std.mem.eql(u8, a, "--base-url")) {
             if (i + 1 >= sub_args.len) return error.MissingValue;
             i += 1;
@@ -378,7 +383,7 @@ fn parseRunOptions(sub_args: []const []const u8, is_run: bool) CliParseError!Run
             if (i + 1 >= sub_args.len) return error.MissingValue;
             i += 1;
             opts.resume_id = sub_args[i];
-        } else if (std.mem.eql(u8, a, "-C") or std.mem.eql(u8, a, "--cd")) {
+        } else if (std.mem.eql(u8, a, "-C") or std.mem.eql(u8, a, "--cwd") or std.mem.eql(u8, a, "--cd")) {
             if (i + 1 >= sub_args.len) return error.MissingValue;
             i += 1;
             opts.cwd = sub_args[i];
@@ -393,19 +398,44 @@ fn parseRunOptions(sub_args: []const []const u8, is_run: bool) CliParseError!Run
     return opts;
 }
 
-fn parseModelsArgs(sub_args: []const []const u8) CliParseError!ParsedCommand {
-    var action: ModelsAction = .list;
-    var action_set = false;
-    var json_mode = false;
+fn parseProviderArgs(sub_args: []const []const u8) CliParseError!ParsedCommand {
+    if (hasHelpFlag(sub_args)) return .{ .help = .provider };
+    var action: ProviderAction = .list;
+    var flag_start: usize = 0;
+    if (sub_args.len > 0 and !std.mem.startsWith(u8, sub_args[0], "-")) {
+        const act_str = sub_args[0];
+        if (std.mem.eql(u8, act_str, "list")) {
+            action = .list;
+        } else if (std.mem.eql(u8, act_str, "add")) {
+            action = .add;
+        } else if (std.mem.eql(u8, act_str, "set")) {
+            action = .set;
+        } else if (std.mem.eql(u8, act_str, "remove")) {
+            action = .remove;
+        } else if (std.mem.eql(u8, act_str, "default")) {
+            action = .default;
+        } else if (std.mem.eql(u8, act_str, "test")) {
+            action = .test_conn;
+        } else {
+            return error.UnknownSubcommand;
+        }
+        flag_start = 1;
+    }
+
+    var id: []const u8 = "";
     var base_url: []const u8 = "";
     var api_key: []const u8 = "";
+    var set_default = false;
+    var json_mode = false;
     var cwd: []const u8 = ".";
 
-    var i: usize = 0;
+    var i: usize = flag_start;
     while (i < sub_args.len) : (i += 1) {
         const a = sub_args[i];
         if (std.mem.eql(u8, a, "--json")) {
             json_mode = true;
+        } else if (std.mem.eql(u8, a, "--default")) {
+            set_default = true;
         } else if (std.mem.eql(u8, a, "--base-url") or std.mem.eql(u8, a, "--endpoint")) {
             if (i + 1 >= sub_args.len) return error.MissingValue;
             i += 1;
@@ -414,59 +444,124 @@ fn parseModelsArgs(sub_args: []const []const u8) CliParseError!ParsedCommand {
             if (i + 1 >= sub_args.len) return error.MissingValue;
             i += 1;
             api_key = sub_args[i];
-        } else if (std.mem.eql(u8, a, "-C") or std.mem.eql(u8, a, "--cd")) {
+        } else if (std.mem.eql(u8, a, "-C") or std.mem.eql(u8, a, "--cwd") or std.mem.eql(u8, a, "--cd")) {
             if (i + 1 >= sub_args.len) return error.MissingValue;
             i += 1;
             cwd = sub_args[i];
         } else if (std.mem.startsWith(u8, a, "-")) {
             return error.InvalidFlag;
-        } else if (!action_set) {
-            if (std.mem.eql(u8, a, "list")) {
-                action = .list;
-            } else if (std.mem.eql(u8, a, "refresh")) {
-                action = .refresh;
-            } else {
-                return error.UnknownSubcommand;
-            }
-            action_set = true;
+        } else if (id.len == 0) {
+            id = a;
         } else {
             return error.InvalidFlag;
         }
     }
-    return .{ .models = .{
+
+    if ((action == .add or action == .set or action == .remove or action == .default) and id.len == 0) {
+        return error.MissingArgument;
+    }
+
+    return .{ .provider = .{
         .action = action,
-        .json_mode = json_mode,
+        .id = id,
         .base_url = base_url,
         .api_key = api_key,
+        .set_default = set_default,
+        .json_mode = json_mode,
+        .cwd = cwd,
+    } };
+}
+
+fn parseModelArgs(sub_args: []const []const u8) CliParseError!ParsedCommand {
+    if (hasHelpFlag(sub_args)) return .{ .help = .model };
+    var action: ModelAction = .list;
+    var flag_start: usize = 0;
+    if (sub_args.len > 0 and !std.mem.startsWith(u8, sub_args[0], "-")) {
+        const act_str = sub_args[0];
+        if (std.mem.eql(u8, act_str, "list")) {
+            action = .list;
+        } else if (std.mem.eql(u8, act_str, "use")) {
+            action = .use;
+        } else if (std.mem.eql(u8, act_str, "refresh")) {
+            action = .refresh;
+        } else {
+            return error.UnknownSubcommand;
+        }
+        flag_start = 1;
+    }
+
+    var target: []const u8 = "";
+    var provider: []const u8 = "";
+    var effort: ?ext_mod.EffortLevel = null;
+    var json_mode = false;
+    var cwd: []const u8 = ".";
+
+    var i: usize = flag_start;
+    while (i < sub_args.len) : (i += 1) {
+        const a = sub_args[i];
+        if (std.mem.eql(u8, a, "--json")) {
+            json_mode = true;
+        } else if (std.mem.eql(u8, a, "--provider")) {
+            if (i + 1 >= sub_args.len) return error.MissingValue;
+            i += 1;
+            provider = sub_args[i];
+        } else if (std.mem.eql(u8, a, "--effort")) {
+            if (i + 1 >= sub_args.len) return error.MissingValue;
+            i += 1;
+            effort = ext_mod.parseEnumValue(ext_mod.EffortLevel, sub_args[i]) orelse return error.InvalidEnumValue;
+        } else if (std.mem.eql(u8, a, "-C") or std.mem.eql(u8, a, "--cwd") or std.mem.eql(u8, a, "--cd")) {
+            if (i + 1 >= sub_args.len) return error.MissingValue;
+            i += 1;
+            cwd = sub_args[i];
+        } else if (std.mem.startsWith(u8, a, "-")) {
+            return error.InvalidFlag;
+        } else if (target.len == 0) {
+            target = a;
+        } else {
+            return error.InvalidFlag;
+        }
+    }
+
+    if (action == .use and target.len == 0) return error.MissingArgument;
+
+    return .{ .model = .{
+        .action = action,
+        .target = target,
+        .provider = provider,
+        .effort = effort,
+        .json_mode = json_mode,
         .cwd = cwd,
     } };
 }
 
 fn parseSessionArgs(sub_args: []const []const u8) CliParseError!ParsedCommand {
-    if (sub_args.len == 0) return error.MissingArgument;
-    const act_str = sub_args[0];
-    const action: SessionAction = if (std.mem.eql(u8, act_str, "list"))
-        .list
-    else if (std.mem.eql(u8, act_str, "inspect"))
-        .inspect
-    else if (std.mem.eql(u8, act_str, "resume"))
-        .resume_cmd
-    else
-        return error.UnknownSubcommand;
+    if (hasHelpFlag(sub_args)) return .{ .help = .session };
+    var action: SessionAction = .list;
+    var flag_start: usize = 0;
+    if (sub_args.len > 0 and !std.mem.startsWith(u8, sub_args[0], "-")) {
+        const act_str = sub_args[0];
+        if (std.mem.eql(u8, act_str, "list")) {
+            action = .list;
+        } else if (std.mem.eql(u8, act_str, "inspect")) {
+            action = .inspect;
+        } else if (std.mem.eql(u8, act_str, "resume")) {
+            action = .resume_cmd;
+        } else {
+            return error.UnknownSubcommand;
+        }
+        flag_start = 1;
+    }
 
     var target: []const u8 = "";
     var dir: []const u8 = ".zbit/sessions";
     var json_mode = false;
-    var explicit_trust = false;
     var prompt: []const u8 = "";
 
-    var i: usize = 1;
+    var i: usize = flag_start;
     while (i < sub_args.len) : (i += 1) {
         const a = sub_args[i];
         if (std.mem.eql(u8, a, "--json")) {
             json_mode = true;
-        } else if (std.mem.eql(u8, a, "--trust")) {
-            explicit_trust = true;
         } else if (std.mem.eql(u8, a, "--dir")) {
             if (i + 1 >= sub_args.len) return error.MissingValue;
             i += 1;
@@ -479,6 +574,8 @@ fn parseSessionArgs(sub_args: []const []const u8) CliParseError!ParsedCommand {
             return error.InvalidFlag;
         } else if (target.len == 0) {
             target = a;
+        } else {
+            return error.InvalidFlag;
         }
     }
 
@@ -491,97 +588,12 @@ fn parseSessionArgs(sub_args: []const []const u8) CliParseError!ParsedCommand {
         .target = target,
         .dir = dir,
         .json_mode = json_mode,
-        .explicit_trust = explicit_trust,
         .prompt = prompt,
     } };
 }
 
-fn parseSetupArgs(sub_args: []const []const u8) CliParseError!ParsedCommand {
-    var base_url: []const u8 = "";
-    var api_key: []const u8 = "";
-    var model: []const u8 = "";
-    var effort: ?ext_mod.EffortLevel = null;
-    var json_mode = false;
-    var cwd: []const u8 = ".";
-
-    var i: usize = 0;
-    while (i < sub_args.len) : (i += 1) {
-        const a = sub_args[i];
-        if (std.mem.eql(u8, a, "--json")) {
-            json_mode = true;
-        } else if (std.mem.eql(u8, a, "--base-url") or std.mem.eql(u8, a, "--endpoint")) {
-            if (i + 1 >= sub_args.len) return error.MissingValue;
-            i += 1;
-            base_url = sub_args[i];
-        } else if (std.mem.eql(u8, a, "--api-key")) {
-            if (i + 1 >= sub_args.len) return error.MissingValue;
-            i += 1;
-            api_key = sub_args[i];
-        } else if (std.mem.eql(u8, a, "--model") or std.mem.eql(u8, a, "-m")) {
-            if (i + 1 >= sub_args.len) return error.MissingValue;
-            i += 1;
-            model = sub_args[i];
-        } else if (std.mem.eql(u8, a, "--effort")) {
-            if (i + 1 >= sub_args.len) return error.MissingValue;
-            i += 1;
-            effort = ext_mod.parseEnumValue(ext_mod.EffortLevel, sub_args[i]) orelse return error.InvalidEnumValue;
-        } else if (std.mem.eql(u8, a, "-C") or std.mem.eql(u8, a, "--cd")) {
-            if (i + 1 >= sub_args.len) return error.MissingValue;
-            i += 1;
-            cwd = sub_args[i];
-        } else {
-            return error.InvalidFlag;
-        }
-    }
-
-    return .{ .setup = .{
-        .base_url = base_url,
-        .api_key = api_key,
-        .model = model,
-        .effort = effort,
-        .json_mode = json_mode,
-        .cwd = cwd,
-    } };
-}
-
-fn parseUseArgs(sub_args: []const []const u8) CliParseError!ParsedCommand {
-    var model: []const u8 = "";
-    var effort: ?ext_mod.EffortLevel = null;
-    var json_mode = false;
-    var cwd: []const u8 = ".";
-
-    var i: usize = 0;
-    while (i < sub_args.len) : (i += 1) {
-        const a = sub_args[i];
-        if (std.mem.eql(u8, a, "--json")) {
-            json_mode = true;
-        } else if (std.mem.eql(u8, a, "--effort")) {
-            if (i + 1 >= sub_args.len) return error.MissingValue;
-            i += 1;
-            effort = ext_mod.parseEnumValue(ext_mod.EffortLevel, sub_args[i]) orelse return error.InvalidEnumValue;
-        } else if (std.mem.eql(u8, a, "-C") or std.mem.eql(u8, a, "--cd")) {
-            if (i + 1 >= sub_args.len) return error.MissingValue;
-            i += 1;
-            cwd = sub_args[i];
-        } else if (std.mem.startsWith(u8, a, "-")) {
-            return error.InvalidFlag;
-        } else if (model.len == 0) {
-            model = a;
-        } else {
-            return error.InvalidFlag;
-        }
-    }
-    if (model.len == 0) return error.MissingArgument;
-
-    return .{ .use = .{
-        .model = model,
-        .effort = effort,
-        .json_mode = json_mode,
-        .cwd = cwd,
-    } };
-}
-
 fn parseConfigArgs(sub_args: []const []const u8) CliParseError!ParsedCommand {
+    if (hasHelpFlag(sub_args)) return .{ .help = .config };
     if (sub_args.len == 0) {
         return .{ .config = .{ .action = .show } };
     }
@@ -618,7 +630,7 @@ fn parseConfigArgs(sub_args: []const []const u8) CliParseError!ParsedCommand {
         } else if (std.mem.startsWith(u8, a, "-")) {
             return error.InvalidFlag;
         } else {
-            if (pos == 0) key = a else if (pos == 1) val = a;
+            if (pos == 0) key = a else if (pos == 1) val = a else return error.InvalidFlag;
             pos += 1;
         }
     }
@@ -634,65 +646,33 @@ fn parseConfigArgs(sub_args: []const []const u8) CliParseError!ParsedCommand {
     } };
 }
 
-fn parseAuthArgs(sub_args: []const []const u8) CliParseError!ParsedCommand {
-    if (sub_args.len == 0) return error.MissingArgument;
-    const act_str = sub_args[0];
-    const action: AuthAction = if (std.mem.eql(u8, act_str, "trust"))
-        .trust
-    else if (std.mem.eql(u8, act_str, "revoke"))
-        .revoke
-    else if (std.mem.eql(u8, act_str, "status"))
-        .status
-    else
-        return error.UnknownSubcommand;
-
-    var sub_op: []const u8 = "add";
-    var target_path: []const u8 = ".";
-    var json_mode = false;
-    var got_path = false;
-
-    for (sub_args[1..]) |a| {
-        if (std.mem.eql(u8, a, "--json")) {
-            json_mode = true;
-        } else if (std.mem.startsWith(u8, a, "-")) {
-            return error.InvalidFlag;
-        } else if (action == .trust and !got_path and (std.mem.eql(u8, a, "add") or std.mem.eql(u8, a, "list") or std.mem.eql(u8, a, "rm"))) {
-            sub_op = a;
-        } else if (!got_path) {
-            target_path = a;
-            got_path = true;
-        }
-    }
-
-    return .{ .auth = .{
-        .action = action,
-        .sub_op = sub_op,
-        .target_path = target_path,
-        .json_mode = json_mode,
-    } };
-}
-
 fn parseExtArgs(sub_args: []const []const u8) CliParseError!ParsedCommand {
-    if (sub_args.len == 0) return error.MissingArgument;
-    const act_str = sub_args[0];
-    const action: ExtAction = if (std.mem.eql(u8, act_str, "list"))
-        .list
-    else if (std.mem.eql(u8, act_str, "inspect"))
-        .inspect
-    else if (std.mem.eql(u8, act_str, "reload"))
-        .reload
-    else
-        return error.UnknownSubcommand;
+    if (hasHelpFlag(sub_args)) return .{ .help = .ext };
+    var action: ExtAction = .list;
+    var flag_start: usize = 0;
+    if (sub_args.len > 0 and !std.mem.startsWith(u8, sub_args[0], "-")) {
+        const act_str = sub_args[0];
+        if (std.mem.eql(u8, act_str, "list")) {
+            action = .list;
+        } else if (std.mem.eql(u8, act_str, "inspect")) {
+            action = .inspect;
+        } else if (std.mem.eql(u8, act_str, "reload")) {
+            action = .reload;
+        } else {
+            return error.UnknownSubcommand;
+        }
+        flag_start = 1;
+    }
 
     var target: []const u8 = "";
     var json_mode = false;
     var cwd: []const u8 = ".";
-    var i: usize = 1;
+    var i: usize = flag_start;
     while (i < sub_args.len) : (i += 1) {
         const a = sub_args[i];
         if (std.mem.eql(u8, a, "--json")) {
             json_mode = true;
-        } else if (std.mem.eql(u8, a, "-C") or std.mem.eql(u8, a, "--cd")) {
+        } else if (std.mem.eql(u8, a, "-C") or std.mem.eql(u8, a, "--cwd") or std.mem.eql(u8, a, "--cd")) {
             if (i + 1 >= sub_args.len) return error.MissingValue;
             i += 1;
             cwd = sub_args[i];
@@ -700,6 +680,8 @@ fn parseExtArgs(sub_args: []const []const u8) CliParseError!ParsedCommand {
             return error.InvalidFlag;
         } else if (target.len == 0) {
             target = a;
+        } else {
+            return error.InvalidFlag;
         }
     }
     if (action == .inspect and target.len == 0) return error.MissingArgument;
@@ -712,26 +694,43 @@ fn parseExtArgs(sub_args: []const []const u8) CliParseError!ParsedCommand {
     } };
 }
 
-fn parseDaemonArgs(sub_args: []const []const u8) CliParseError!ParsedCommand {
-    if (sub_args.len == 0) return error.MissingArgument;
-    if (!std.mem.eql(u8, sub_args[0], "rpc")) return error.UnknownSubcommand;
-    return .{ .daemon = .{ .action = .rpc } };
+fn parseRpcArgs(sub_args: []const []const u8) CliParseError!ParsedCommand {
+    if (hasHelpFlag(sub_args)) return .{ .help = .rpc };
+    var cwd: []const u8 = ".";
+    var i: usize = 0;
+    while (i < sub_args.len) : (i += 1) {
+        const a = sub_args[i];
+        if (std.mem.eql(u8, a, "-C") or std.mem.eql(u8, a, "--cwd") or std.mem.eql(u8, a, "--cd")) {
+            if (i + 1 >= sub_args.len) return error.MissingValue;
+            i += 1;
+            cwd = sub_args[i];
+        } else {
+            return error.InvalidFlag;
+        }
+    }
+    return .{ .rpc = .{ .cwd = cwd } };
 }
 
 fn parseDoctorArgs(sub_args: []const []const u8) CliParseError!ParsedCommand {
+    if (hasHelpFlag(sub_args)) return .{ .help = .doctor };
     var json_mode = false;
-    var endpoint: []const u8 = ext_mod.default_endpoint_url;
+    var provider: []const u8 = "";
+    var endpoint: []const u8 = "";
     var cwd: []const u8 = ".";
     var i: usize = 0;
     while (i < sub_args.len) : (i += 1) {
         const a = sub_args[i];
         if (std.mem.eql(u8, a, "--json")) {
             json_mode = true;
+        } else if (std.mem.eql(u8, a, "--provider")) {
+            if (i + 1 >= sub_args.len) return error.MissingValue;
+            i += 1;
+            provider = sub_args[i];
         } else if (std.mem.eql(u8, a, "--endpoint") or std.mem.eql(u8, a, "--base-url")) {
             if (i + 1 >= sub_args.len) return error.MissingValue;
             i += 1;
             endpoint = sub_args[i];
-        } else if (std.mem.eql(u8, a, "-C") or std.mem.eql(u8, a, "--cd")) {
+        } else if (std.mem.eql(u8, a, "-C") or std.mem.eql(u8, a, "--cwd") or std.mem.eql(u8, a, "--cd")) {
             if (i + 1 >= sub_args.len) return error.MissingValue;
             i += 1;
             cwd = sub_args[i];
@@ -741,6 +740,7 @@ fn parseDoctorArgs(sub_args: []const []const u8) CliParseError!ParsedCommand {
     }
     return .{ .doctor = .{
         .json_mode = json_mode,
+        .provider = provider,
         .endpoint = endpoint,
         .cwd = cwd,
     } };
@@ -774,41 +774,10 @@ fn dispatchCommand(
             try stdout.interface.flush();
             return serve_mod.ExitCode.ok;
         },
-        .help => {
-            var buf: [2048]u8 = undefined;
+        .help => |topic| {
+            var buf: [4096]u8 = undefined;
             var stdout = std.Io.File.stdout().writer(io, &buf);
-            try stdout.interface.print(
-                \\zbit {s} — Zig 0.17.1 Coding Agent Harness
-                \\
-                \\Everyday Commands:
-                \\  zbit [PROMPT]                          Start interactive TUI session
-                \\  zbit setup [--base-url URL] [--api-key KEY] [--model ID] [--effort LVL]
-                \\                                         Configure OpenAI-compatible provider & default model
-                \\  zbit use <MODEL> [--effort LVL]        Switch default model & reasoning effort
-                \\  zbit models [list|refresh] [--json]    Discover /v1/models & capabilities
-                \\  zbit config [show|get|set|unset|list|explain|path]
-                \\                                         Show grouped settings or edit config keys
-                \\  zbit update [--check] [--force] [--version TAG] [--json]
-                \\                                         Check and install the latest GitHub Release
-                \\
-                \\Automation & Advanced Domains:
-                \\  zbit run [PROMPT|-] [-p] [--json]      Headless automation (stdout JSONL / exit 77 on ask)
-                \\  zbit session list|inspect|resume       WAL session & branch lifecycle
-                \\  zbit auth trust|revoke|status          Workspace trust & RBAC boundaries
-                \\  zbit ext list|inspect|reload           Skills, commands, and rule hooks
-                \\  zbit daemon rpc                        Stdio JSON-RPC 2.0 host
-                \\  zbit doctor [--json]                   Strictly read-only health check (0 inference calls)
-                \\
-                \\Common Flags:
-                \\  -m, --model <NAME>  --effort <off|low|medium|high|xhigh>
-                \\  --base-url, --endpoint <URL>  --api-key <KEY>
-                \\  --permission-mode <ask|auto|full-access>  --dangerously-bypass-approvals
-                \\  --sandbox <read-only|workspace-write|full>  --tools <full|minimal>
-                \\  --no-save  --trust  --json  --no-color  -V, --version
-                \\
-            ,
-                .{ZBIT_VERSION},
-            );
+            try printHelpTopic(topic, &stdout.interface);
             try stdout.interface.flush();
             return serve_mod.ExitCode.ok;
         },
@@ -817,24 +786,22 @@ fn dispatchCommand(
             try execInteractiveTui(gpa, io, env_map, opts);
             return serve_mod.ExitCode.ok;
         },
-        .session => |s| return execSessionCmd(gpa, io, env_map, s.action, s.target, s.dir, s.json_mode, s.explicit_trust, s.prompt),
+        .session => |s| return execSessionCmd(gpa, io, env_map, s.action, s.target, s.dir, s.json_mode, s.prompt),
         .ext => |e| return execExtCmd(gpa, io, env_map, e.action, e.target, e.cwd, e.json_mode),
-        .daemon => |d| {
-            try execDaemonRpc(gpa, io, env_map, d.cwd);
+        .rpc => |r| {
+            try execDaemonRpc(gpa, io, env_map, r.cwd);
             return serve_mod.ExitCode.ok;
         },
-        .config, .auth, .doctor, .models, .setup, .use, .update => {
+        .config, .doctor, .provider, .model, .update => {
             var out_buf: [4096]u8 = undefined;
             var stdout = std.Io.File.stdout().writer(io, &out_buf);
             var err_buf: [512]u8 = undefined;
             var stderr = std.Io.File.stderr().writer(io, &err_buf);
             const code = switch (cmd) {
                 .config => |c| try execConfigCmd(gpa, io, env_map, c.action, c.key, c.value, c.json_mode, &stdout.interface, &stderr.interface),
-                .auth => |a| try execAuthCmd(gpa, io, env_map, a.action, a.sub_op, a.target_path, a.json_mode, &stdout.interface),
-                .doctor => |doc| try execDoctor(gpa, io, env_map, doc.endpoint, doc.cwd, doc.json_mode, &stdout.interface),
-                .models => |m| try execModelsCmd(gpa, io, env_map, m.action, m.base_url, m.api_key, m.cwd, m.json_mode, &stdout.interface, &stderr.interface),
-                .setup => |s| try execSetupCmd(gpa, io, env_map, s.base_url, s.api_key, s.model, s.effort, s.cwd, s.json_mode, &stdout.interface, &stderr.interface),
-                .use => |u| try execUseCmd(gpa, io, env_map, u.model, u.effort, u.cwd, u.json_mode, &stdout.interface, &stderr.interface),
+                .doctor => |doc| try execDoctor(gpa, io, env_map, doc.provider, doc.endpoint, doc.cwd, doc.json_mode, &stdout.interface),
+                .provider => |p| try execProviderCmd(gpa, io, env_map, p.action, p.id, p.base_url, p.api_key, p.set_default, p.cwd, p.json_mode, &stdout.interface, &stderr.interface),
+                .model => |m| try execModelCmd(gpa, io, env_map, m.action, m.target, m.provider, m.effort, m.cwd, m.json_mode, &stdout.interface, &stderr.interface),
                 .update => |up| try execUpdateCmd(gpa, io, env_map, up.check_only, up.force, up.target_version, up.repo, up.json_mode, &stdout.interface, &stderr.interface),
                 else => unreachable,
             };
@@ -845,21 +812,11 @@ fn dispatchCommand(
     }
 }
 
-fn loadTrustedExt(
-    gpa: std.mem.Allocator,
-    io: std.Io,
-    env_map: *std.process.Environ.Map,
-    dir: []const u8,
-) !ext_mod.ExtManager {
-    return loadRuntimeExt(gpa, io, env_map, dir, try lookupPersistedTrust(gpa, io, env_map, dir), .{});
-}
-
 fn loadRuntimeExt(
     gpa: std.mem.Allocator,
     io: std.Io,
     env_map: *std.process.Environ.Map,
     cwd: []const u8,
-    trusted: bool,
     opts: RunOptions,
 ) !ext_mod.ExtManager {
     const cfg_dir = try resolveConfigDir(gpa, env_map);
@@ -868,6 +825,7 @@ fn loadRuntimeExt(
     const env_keys = [_][]const u8{
         "OPENAI_BASE_URL",
         "OPENAI_API_KEY",
+        "ZBIT_PROVIDER",
         "ZBIT_BASE_URL",
         "ZBIT_API_KEY",
         "ZBIT_ENDPOINT",
@@ -889,11 +847,11 @@ fn loadRuntimeExt(
         }
     }
 
-    return ext_mod.ExtManager.load(gpa, io, cwd, trusted, .{
-        .explicit_trust = trusted,
+    return ext_mod.ExtManager.load(gpa, io, cwd, .{
         .global_dir = cfg_dir,
         .home_dir = env_map.get("HOME"),
         .env_pairs = env_buf[0..env_n],
+        .provider = if (opts.provider_explicit) opts.provider else null,
         .endpoint_override = if (opts.endpoint_explicit) opts.endpoint else null,
         .api_key = if (opts.api_key.len > 0) opts.api_key else null,
         .model = if (opts.model_explicit) opts.model else null,
@@ -937,11 +895,10 @@ fn execHeadlessRun(
     const canon_cwd = try resolveCanonicalDirAlloc(gpa, io, opts.cwd);
     defer gpa.free(canon_cwd);
 
-    const trusted = opts.explicit_trust or (try lookupPersistedTrust(gpa, io, env_map, canon_cwd));
     const auto_approve = opts.dangerously_bypass or opts.permission_mode == .full_access;
 
     const allocs = mem_mod.Allocators.init(gpa);
-    var ext = try loadRuntimeExt(gpa, io, env_map, canon_cwd, trusted, opts);
+    var ext = try loadRuntimeExt(gpa, io, env_map, canon_cwd, opts);
     defer ext.deinit();
     var reg = try tools_mod.Registry.init(gpa, opts.tools_profile == .minimal);
     defer reg.deinit();
@@ -1107,7 +1064,6 @@ fn execSessionResume(
     env_map: *std.process.Environ.Map,
     target: []const u8,
     json_mode: bool,
-    explicit_trust: bool,
     prompt: []const u8,
     out: *std.Io.Writer,
 ) !u8 {
@@ -1119,15 +1075,13 @@ fn execSessionResume(
     };
     defer guard.release();
 
-    // 恢复时强制按实时信任策略裁决（已撤销信任绝不复活）
-    const live_trusted = explicit_trust or (try lookupPersistedTrust(gpa, io, env_map, "."));
     const allocs = mem_mod.Allocators.init(gpa);
-    var ext = try loadRuntimeExt(gpa, io, env_map, ".", live_trusted, .{});
+    var ext = try loadRuntimeExt(gpa, io, env_map, ".", .{});
     defer ext.deinit();
     var reg = try tools_mod.Registry.init(gpa, false);
     defer reg.deinit();
 
-    const session = agent_mod.Session.resumeFromLog(&allocs, io, .{ .trusted = live_trusted }, target, &ext, &reg) catch |err| switch (err) {
+    const session = agent_mod.Session.resumeFromLog(&allocs, io, target, &ext, &reg) catch |err| switch (err) {
         error.WalCorrupt => return serve_mod.ExitCode.wal_corrupt,
         else => return err,
     };
@@ -1136,9 +1090,8 @@ fn execSessionResume(
     if (prompt.len > 0) {
         return serve_mod.runHeadless(io, gpa, session, prompt, .{ .json_mode = json_mode });
     }
-    try out.print("Resumed session {s} (trusted={}, branch_gen={d})\n", .{
+    try out.print("Resumed session {s} (branch_gen={d})\n", .{
         target,
-        live_trusted,
         session.branch_generation,
     });
     try out.flush();
@@ -1153,7 +1106,6 @@ fn execSessionCmd(
     target: []const u8,
     dir_path: []const u8,
     json_mode: bool,
-    explicit_trust: bool,
     prompt: []const u8,
 ) !u8 {
     var out_buf: [4096]u8 = undefined;
@@ -1161,7 +1113,7 @@ fn execSessionCmd(
     return switch (action) {
         .list => execSessionList(gpa, io, env_map, dir_path, json_mode, &stdout.interface),
         .inspect => execSessionInspect(gpa, io, target, json_mode, &stdout.interface),
-        .resume_cmd => execSessionResume(gpa, io, env_map, target, json_mode, explicit_trust, prompt, &stdout.interface),
+        .resume_cmd => execSessionResume(gpa, io, env_map, target, json_mode, prompt, &stdout.interface),
     };
 }
 
@@ -1176,81 +1128,156 @@ fn isApiKeyConfigKey(key: []const u8) bool {
         std.mem.eql(u8, key, "llm.api_key");
 }
 
-fn execModelsCmd(
-    gpa: std.mem.Allocator,
-    io: std.Io,
-    env_map: *std.process.Environ.Map,
-    action: ModelsAction,
-    base_url_override: []const u8,
-    api_key_override: []const u8,
-    cwd: []const u8,
-    json_mode: bool,
-    out: *std.Io.Writer,
-    err_out: *std.Io.Writer,
-) !u8 {
-    _ = action;
-    var ext = try loadRuntimeExt(gpa, io, env_map, cwd, false, .{
-        .endpoint = if (base_url_override.len > 0) base_url_override else ext_mod.default_endpoint_url,
-        .endpoint_explicit = base_url_override.len > 0,
-        .api_key = api_key_override,
-    });
-    defer ext.deinit();
-
-    const base_url = ext.config.effectiveEndpoint();
-    var pool = try net_mod.ConnPool.init(gpa, io, .{});
-    defer pool.deinit();
-
-    const models = llm_mod.fetchModels(io, &pool, gpa, base_url, ext.config.api_key) catch |err| {
-        try err_out.print("models discovery failed ({s}) for {s}\n", .{ @errorName(err), base_url });
-        return serve_mod.ExitCode.runtime_error;
-    };
-    defer llm_mod.freeDiscoveredModels(gpa, models);
-
-    if (json_mode) {
-        try out.writeAll("{\"base_url\":");
-        try std.json.Stringify.encodeJsonString(base_url, .{}, out);
-        try out.writeAll(",\"models\":[");
-        for (models, 0..) |m, idx| {
-            if (idx > 0) try out.writeByte(',');
-            try out.writeAll("{\"id\":");
-            try std.json.Stringify.encodeJsonString(m.id, .{}, out);
-            try out.writeAll(",\"owned_by\":");
-            try std.json.Stringify.encodeJsonString(m.owned_by, .{}, out);
-            try out.print(
-                ",\"context_window\":{d},\"max_output_tokens\":{d},\"supports_vision\":{},\"supports_reasoning\":{}}}",
-                .{ m.context_window, m.max_output_tokens, m.supports_vision, m.supports_reasoning },
-            );
-        }
-        try out.writeAll("]}\n");
-    } else {
-        const active_model = ext.config.model;
-        try out.print("Endpoint: {s}  ({d} model(s))\n\n", .{ base_url, models.len });
-        if (models.len == 0) {
-            try out.writeAll("  No models returned by endpoint. Run `zbit setup` to configure provider.\n");
-        } else {
-            try out.print("  {s:<2} {s:<32} {s:>6} {s:>6}  {s}\n", .{ " ", "MODEL", "CTX", "OUT", "CAPS" });
-            for (models) |m| {
-                const is_active = std.mem.eql(u8, m.id, active_model);
-                const cap_str: []const u8 = if (m.supports_vision and m.supports_reasoning)
-                    "vision, reasoning"
-                else if (m.supports_vision)
-                    "vision"
-                else if (m.supports_reasoning)
-                    "reasoning"
-                else
-                    "-";
-                try out.print("  {s:<2} {s:<32} {d:>4}k {d:>5}k  {s}\n", .{
-                    if (is_active) "*" else " ",
-                    m.id,
-                    m.context_window / 1000,
-                    m.max_output_tokens / 1000,
-                    cap_str,
-                });
-            }
-            try out.writeAll("\nHint: run `zbit use <model>` to switch default model.\n");
-        }
+fn printHelpTopic(topic: HelpTopic, out: *std.Io.Writer) !void {
+    switch (topic) {
+        .root => try out.print(
+            \\zbit {s} — Zig 0.17.1 Coding Agent Harness
+            \\
+            \\Usage:
+            \\  zbit [PROMPT] [flags]                  Start interactive TUI session
+            \\  zbit <command> [subcommand] [flags]    Run CLI command
+            \\
+            \\Top-Level Shortcuts:
+            \\  -v, --version                          Show version (same as `zbit version`)
+            \\  -u, --update                           Self-update binary (same as `zbit update`)
+            \\  -p, --print                            Headless one-shot run (same as `zbit run -p`)
+            \\  -h, --help                             Show help (`zbit <command> --help` for details)
+            \\
+            \\Commands:
+            \\  run [PROMPT|-]                         Headless automation run
+            \\  provider <list|add|set|remove|default|test>
+            \\                                         Manage multiple OpenAI-compatible providers
+            \\  model <list|use|refresh>               List, switch (<provider>/<model>), or refresh models
+            \\  session <list|resume|inspect>          WAL session & branch lifecycle
+            \\  config <show|get|set|unset|list|explain|path>
+            \\                                         Show or modify runtime configuration
+            \\  ext <list|inspect|reload>              Skills, commands, and rule hooks
+            \\  doctor                                 Strictly read-only health check
+            \\  rpc                                    Stdio JSON-RPC 2.0 host
+            \\  version [--verbose]                    Print version info
+            \\  update [TAG] [--check] [--force]       Check or install GitHub Release update
+            \\
+            \\Runtime Overrides (`zbit` / `zbit run`):
+            \\  --provider <ID>  -m, --model <[provider/]model>  --effort <off|low|medium|high|xhigh>
+            \\  --base-url <URL>  --api-key <KEY>  --permission-mode <ask|auto|full-access>
+            \\  -c, --continue  --resume <ID>  -C, --cwd <DIR>  --json  --no-color
+            \\
+        , .{ZBIT_VERSION}),
+        .run => try out.writeAll(
+            \\Usage: zbit run [PROMPT|-] [flags]
+            \\
+            \\Run a non-interactive headless agent turn (reads prompt from arg or stdin `-`).
+            \\
+            \\Flags:
+            \\  --provider <ID>                        Select configured provider
+            \\  -m, --model <[provider/]model>         Override model (or provider/model)
+            \\  --effort <off|low|medium|high|xhigh>   Reasoning effort level
+            \\  --base-url, --endpoint <URL>           Override endpoint URL
+            \\  --api-key <KEY>                        Override API key
+            \\  --permission-mode <ask|auto|full-access>
+            \\  --dangerously-bypass-approvals         Auto-approve all tool calls
+            \\  --sandbox <read-only|workspace-write|full>
+            \\  --tools <full|minimal>                 Tool profile
+            \\  --max-turns <N>  --max-budget-tokens <N>
+            \\  --no-save  --json  -p, --print  -C, --cwd <DIR>
+            \\
+        ),
+        .provider => try out.writeAll(
+            \\Usage: zbit provider <subcommand> [flags]
+            \\
+            \\Manage multiple OpenAI-compatible providers (credentials stored 0600 per provider).
+            \\
+            \\Subcommands:
+            \\  list (default)                         List configured providers (`*` = active)
+            \\  add <ID> --base-url <URL> [--api-key <KEY>] [--default]
+            \\                                         Add a new provider (wizard if --base-url omitted)
+            \\  set <ID> [--base-url <URL>] [--api-key <KEY|none>] [--default]
+            \\                                         Update provider endpoint, key, or active flag
+            \\  remove <ID>                            Remove a configured provider
+            \\  default <ID>                           Switch active/default provider
+            \\  test [ID]                              Probe GET /models on provider endpoint
+            \\
+            \\Flags:
+            \\  --base-url <URL>  --api-key <KEY>  --default  --json  -C, --cwd <DIR>
+            \\
+        ),
+        .model => try out.writeAll(
+            \\Usage: zbit model <subcommand> [flags]
+            \\
+            \\Manage provider-bound models (`<provider>/<model>`).
+            \\
+            \\Subcommands:
+            \\  list (default)                         Discover & list models grouped by provider
+            \\  use <[provider/]model> [--effort LVL]  Switch active model (and its bound provider)
+            \\  refresh [PROVIDER]                     Fetch /v1/models for one or all providers
+            \\
+            \\Flags:
+            \\  --provider <ID>                        Target a specific provider
+            \\  --effort <off|low|medium|high|xhigh>   Set reasoning effort on `use`
+            \\  --json  -C, --cwd <DIR>
+            \\
+        ),
+        .session => try out.writeAll(
+            \\Usage: zbit session <list|resume|inspect> [target] [flags]
+            \\
+            \\Subcommands:
+            \\  list (default)                         List WAL sessions in workspace
+            \\  resume <PATH|ID> [-p PROMPT]           Resume an existing WAL session
+            \\  inspect <PATH>                         Audit WAL health & replay summary
+            \\
+            \\Flags:
+            \\  --dir <DIR>  -p, --prompt <TEXT>  --json
+            \\
+        ),
+        .config => try out.writeAll(
+            \\Usage: zbit config <show|get|set|unset|list|explain|path> [key] [value] [--json]
+            \\
+            \\Subcommands:
+            \\  show (default)                         Show grouped configuration overview
+            \\  get <KEY>                              Print resolved config value (secrets redacted)
+            \\  set <KEY> <VALUE>                      Update global config key
+            \\  unset <KEY>                            Reset key to built-in default
+            \\  list                                   Print key=value pairs
+            \\  explain [KEY]                          Print value + precedence source
+            \\  path                                   Print global and project config paths
+            \\
+        ),
+        .ext => try out.writeAll(
+            \\Usage: zbit ext <list|inspect|reload> [NAME] [--json] [-C DIR]
+            \\
+            \\Subcommands:
+            \\  list (default)                         List discovered skills
+            \\  inspect <NAME>                         Inspect skill metadata and path
+            \\  reload                                 Rescan skills and emit <skills_delta>
+            \\
+        ),
+        .doctor => try out.writeAll(
+            \\Usage: zbit doctor [--provider ID] [--base-url URL] [-C DIR] [--json]
+            \\
+            \\Strictly read-only health check (0 inference calls, 0 WAL writes).
+            \\
+        ),
+        .rpc => try out.writeAll(
+            \\Usage: zbit rpc [-C DIR]
+            \\
+            \\Start stdio JSON-RPC 2.0 daemon host.
+            \\
+        ),
+        .version => try out.writeAll(
+            \\Usage: zbit version [--verbose]   (or `zbit -v` / `zbit --version`)
+            \\
+            \\Print zbit version information.
+            \\
+        ),
+        .update => try out.writeAll(
+            \\Usage: zbit update [TAG] [--check] [--force] [--repo OWNER/REPO] [--json]
+            \\       (or `zbit -u [TAG] [--check] [--force] ...`)
+            \\
+            \\Check or install a zbit GitHub Release binary.
+            \\Pass TAG as a positional argument (e.g. `zbit update v0.2.0`).
+            \\
+        ),
     }
-    return serve_mod.ExitCode.ok;
 }
 
 fn readInteractiveLine(io: std.Io, buf: []u8) ?[]const u8 {
@@ -1273,11 +1300,254 @@ fn readInteractiveLine(io: std.Io, buf: []u8) ?[]const u8 {
     return std.mem.trim(u8, buf[0..len], " \t\r\n");
 }
 
-fn execUseCmd(
+fn writeProviderJsonObj(p: ext_mod.ProviderConfig, is_active: bool, out: *std.Io.Writer) !void {
+    try out.writeAll("{\"id\":");
+    try std.json.Stringify.encodeJsonString(p.id, .{}, out);
+    try out.writeAll(",\"base_url\":");
+    try std.json.Stringify.encodeJsonString(p.base_url, .{}, out);
+    try out.writeAll(",\"auth\":");
+    try std.json.Stringify.encodeJsonString(p.auth, .{}, out);
+    try out.print(",\"has_api_key\":{},\"is_active\":{}}}", .{ p.api_key.len > 0, is_active });
+}
+
+fn execProviderCmd(
     gpa: std.mem.Allocator,
     io: std.Io,
     env_map: *std.process.Environ.Map,
-    model: []const u8,
+    action: ProviderAction,
+    id: []const u8,
+    base_url_arg: []const u8,
+    api_key_arg: []const u8,
+    set_default: bool,
+    cwd: []const u8,
+    json_mode: bool,
+    out: *std.Io.Writer,
+    err_out: *std.Io.Writer,
+) !u8 {
+    const canon_cwd = try resolveCanonicalDirAlloc(gpa, io, cwd);
+    defer gpa.free(canon_cwd);
+    var ext = try loadRuntimeExt(gpa, io, env_map, canon_cwd, .{});
+    defer ext.deinit();
+
+    switch (action) {
+        .list => {
+            const ids = try ext.config.listProviderIdsAlloc(gpa);
+            defer gpa.free(ids);
+            if (json_mode) {
+                try out.writeAll("{\"active_provider\":");
+                try std.json.Stringify.encodeJsonString(ext.config.active_provider, .{}, out);
+                try out.writeAll(",\"providers\":[");
+                for (ids, 0..) |pid, idx| {
+                    if (idx > 0) try out.writeByte(',');
+                    const p = ext.config.providers.get(pid).?;
+                    try writeProviderJsonObj(p, std.mem.eql(u8, pid, ext.config.active_provider), out);
+                }
+                try out.writeAll("]}\n");
+            } else {
+                try out.print("Providers ({d}, active={s}):\n\n", .{ ids.len, ext.config.active_provider });
+                try out.print("  {s:<2} {s:<16} {s:<38} {s:<10} {s}\n", .{ " ", "ID", "BASE_URL", "API_KEY", "AUTH" });
+                for (ids) |pid| {
+                    const p = ext.config.providers.get(pid).?;
+                    const is_act = std.mem.eql(u8, pid, ext.config.active_provider);
+                    try out.print("  {s:<2} {s:<16} {s:<38} {s:<10} {s}\n", .{
+                        if (is_act) "*" else " ",
+                        p.id,
+                        p.base_url,
+                        if (p.api_key.len > 0) "set" else "unset",
+                        p.auth,
+                    });
+                }
+            }
+            return serve_mod.ExitCode.ok;
+        },
+        .add => {
+            if (!ext_mod.ConfigStore.isValidProviderId(id)) {
+                try err_out.print("invalid provider id '{s}' (use [A-Za-z0-9._-])\n", .{id});
+                return serve_mod.ExitCode.cli_error;
+            }
+            if (ext.config.getProvider(id) != null) {
+                try err_out.print("provider '{s}' already exists; use `zbit provider set {s}`\n", .{ id, id });
+                return serve_mod.ExitCode.cli_error;
+            }
+
+            var line_url: [512]u8 = undefined;
+            var line_key: [512]u8 = undefined;
+            var chosen_url = base_url_arg;
+            var chosen_key = api_key_arg;
+            if (chosen_url.len == 0 and !json_mode) {
+                try out.print("Add provider '{s}':\n", .{id});
+                try out.print("Base URL [{s}]: ", .{ext_mod.default_endpoint_url});
+                try out.flush();
+                if (readInteractiveLine(io, &line_url)) |ln| {
+                    chosen_url = if (ln.len > 0) ln else ext_mod.default_endpoint_url;
+                }
+                if (chosen_key.len == 0) {
+                    try out.writeAll("API Key (optional, Enter to skip): ");
+                    try out.flush();
+                    if (readInteractiveLine(io, &line_key)) |ln| {
+                        chosen_key = ln;
+                    }
+                }
+            }
+            if (chosen_url.len == 0) {
+                try err_out.writeAll("missing --base-url for `zbit provider add`\n");
+                return serve_mod.ExitCode.cli_error;
+            }
+            const key_opt: ?[]const u8 = if (chosen_key.len > 0)
+                (if (std.mem.eql(u8, chosen_key, "none")) "" else chosen_key)
+            else
+                null;
+            ext.config.upsertProvider(id, chosen_url, key_opt, "api_key", .global) catch {
+                try err_out.print("invalid provider configuration for '{s}'\n", .{id});
+                return serve_mod.ExitCode.cli_error;
+            };
+            if (set_default) {
+                try ext.config.selectProvider(id, .global);
+            }
+            try ext.config.saveGlobalConfig(io);
+
+            const saved = ext.config.getProvider(id).?;
+            if (json_mode) {
+                try out.writeAll("{\"ok\":true,\"active_provider\":");
+                try std.json.Stringify.encodeJsonString(ext.config.active_provider, .{}, out);
+                try out.writeAll(",\"provider\":");
+                try writeProviderJsonObj(saved, std.mem.eql(u8, id, ext.config.active_provider), out);
+                try out.writeAll("}\n");
+            } else {
+                try out.print("Added provider '{s}':\n  base_url = {s}\n  api_key  = {s}\n  active   = {}\n", .{
+                    saved.id,
+                    saved.base_url,
+                    if (saved.api_key.len > 0) ext_mod.redacted_marker else "(unset)",
+                    std.mem.eql(u8, saved.id, ext.config.active_provider),
+                });
+            }
+            return serve_mod.ExitCode.ok;
+        },
+        .set => {
+            const existing = ext.config.getProvider(id) orelse {
+                try err_out.print("provider '{s}' not found; use `zbit provider add {s}`\n", .{ id, id });
+                return serve_mod.ExitCode.cli_error;
+            };
+            if (base_url_arg.len == 0 and api_key_arg.len == 0 and !set_default) {
+                try err_out.writeAll("specify --base-url, --api-key, or --default\n");
+                return serve_mod.ExitCode.cli_error;
+            }
+            const next_url = if (base_url_arg.len > 0) base_url_arg else existing.base_url;
+            const key_opt: ?[]const u8 = if (api_key_arg.len > 0)
+                (if (std.mem.eql(u8, api_key_arg, "none")) "" else api_key_arg)
+            else
+                null;
+            ext.config.upsertProvider(id, next_url, key_opt, existing.auth, .global) catch {
+                try err_out.print("failed to update provider '{s}'\n", .{id});
+                return serve_mod.ExitCode.cli_error;
+            };
+            if (set_default) {
+                try ext.config.selectProvider(id, .global);
+            }
+            try ext.config.saveGlobalConfig(io);
+
+            const updated = ext.config.getProvider(id).?;
+            if (json_mode) {
+                try out.writeAll("{\"ok\":true,\"active_provider\":");
+                try std.json.Stringify.encodeJsonString(ext.config.active_provider, .{}, out);
+                try out.writeAll(",\"provider\":");
+                try writeProviderJsonObj(updated, std.mem.eql(u8, id, ext.config.active_provider), out);
+                try out.writeAll("}\n");
+            } else {
+                try out.print("Updated provider '{s}':\n  base_url = {s}\n  api_key  = {s}\n  active   = {}\n", .{
+                    updated.id,
+                    updated.base_url,
+                    if (updated.api_key.len > 0) ext_mod.redacted_marker else "(unset)",
+                    std.mem.eql(u8, updated.id, ext.config.active_provider),
+                });
+            }
+            return serve_mod.ExitCode.ok;
+        },
+        .remove => {
+            ext.config.removeProvider(id) catch |err| switch (err) {
+                error.ProviderNotFound => {
+                    try err_out.print("provider '{s}' not found\n", .{id});
+                    return serve_mod.ExitCode.cli_error;
+                },
+                error.CannotRemoveLastProvider => {
+                    try err_out.writeAll("cannot remove the last configured provider\n");
+                    return serve_mod.ExitCode.cli_error;
+                },
+                else => return err,
+            };
+            try ext.config.saveGlobalConfig(io);
+            if (json_mode) {
+                try out.writeAll("{\"ok\":true,\"removed\":");
+                try std.json.Stringify.encodeJsonString(id, .{}, out);
+                try out.writeAll(",\"active_provider\":");
+                try std.json.Stringify.encodeJsonString(ext.config.active_provider, .{}, out);
+                try out.writeAll("}\n");
+            } else {
+                try out.print("Removed provider '{s}' (active={s})\n", .{ id, ext.config.active_provider });
+            }
+            return serve_mod.ExitCode.ok;
+        },
+        .default => {
+            ext.config.selectProvider(id, .global) catch {
+                try err_out.print("provider '{s}' not found\n", .{id});
+                return serve_mod.ExitCode.cli_error;
+            };
+            try ext.config.saveGlobalConfig(io);
+            const act = ext.config.getProvider(id).?;
+            if (json_mode) {
+                try out.writeAll("{\"ok\":true,\"active_provider\":");
+                try std.json.Stringify.encodeJsonString(act.id, .{}, out);
+                try out.writeAll(",\"provider\":");
+                try writeProviderJsonObj(act, true, out);
+                try out.writeAll("}\n");
+            } else {
+                try out.print("Active provider set to '{s}' ({s})\n", .{ act.id, act.base_url });
+            }
+            return serve_mod.ExitCode.ok;
+        },
+        .test_conn => {
+            const target_id = if (id.len > 0) id else ext.config.active_provider;
+            const p = ext.config.getProvider(target_id) orelse {
+                try err_out.print("provider '{s}' not found\n", .{target_id});
+                return serve_mod.ExitCode.cli_error;
+            };
+            var pool = try net_mod.ConnPool.init(gpa, io, .{});
+            defer pool.deinit();
+            const models = llm_mod.fetchModels(io, &pool, gpa, p.base_url, p.api_key) catch |err| {
+                if (json_mode) {
+                    try out.writeAll("{\"ok\":false,\"provider\":");
+                    try std.json.Stringify.encodeJsonString(p.id, .{}, out);
+                    try out.writeAll(",\"base_url\":");
+                    try std.json.Stringify.encodeJsonString(p.base_url, .{}, out);
+                    try out.print(",\"error\":\"{s}\"}}\n", .{@errorName(err)});
+                } else {
+                    try err_out.print("provider '{s}' unreachable ({s}): {s}\n", .{ p.id, @errorName(err), p.base_url });
+                }
+                return serve_mod.ExitCode.runtime_error;
+            };
+            defer llm_mod.freeDiscoveredModels(gpa, models);
+
+            if (json_mode) {
+                try out.writeAll("{\"ok\":true,\"provider\":");
+                try std.json.Stringify.encodeJsonString(p.id, .{}, out);
+                try out.writeAll(",\"base_url\":");
+                try std.json.Stringify.encodeJsonString(p.base_url, .{}, out);
+                try out.print(",\"models_count\":{d}}}\n", .{models.len});
+            } else {
+                try out.print("Provider '{s}' OK: {s} ({d} model(s))\n", .{ p.id, p.base_url, models.len });
+            }
+            return serve_mod.ExitCode.ok;
+        },
+    }
+}
+
+fn execModelCmd(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    env_map: *std.process.Environ.Map,
+    action: ModelAction,
+    target: []const u8,
+    provider_arg: []const u8,
     effort: ?ext_mod.EffortLevel,
     cwd: []const u8,
     json_mode: bool,
@@ -1286,222 +1556,202 @@ fn execUseCmd(
 ) !u8 {
     const canon_cwd = try resolveCanonicalDirAlloc(gpa, io, cwd);
     defer gpa.free(canon_cwd);
-    var ext = try loadTrustedExt(gpa, io, env_map, canon_cwd);
-    defer ext.deinit();
 
-    ext.config.setKey("model", model, .global) catch {
-        try err_out.print("invalid model value: '{s}'\n", .{model});
-        return serve_mod.ExitCode.cli_error;
-    };
-    if (effort) |eff| {
-        ext.config.setKey("effort", @tagName(eff), .global) catch {
-            try err_out.print("invalid effort value: '{s}'\n", .{@tagName(eff)});
+    if (action == .use) {
+        var ext = try loadRuntimeExt(gpa, io, env_map, canon_cwd, .{});
+        defer ext.deinit();
+
+        const resolved = ext.config.resolveProviderModel(target);
+        const eff_prov = if (provider_arg.len > 0) provider_arg else resolved.provider;
+        const eff_model = if (provider_arg.len > 0) blk: {
+            if (resolved.provider_explicit and std.mem.eql(u8, resolved.provider, provider_arg)) {
+                break :blk resolved.model;
+            }
+            break :blk target;
+        } else resolved.model;
+
+        if (eff_model.len == 0) {
+            try err_out.print("invalid model '{s}'\n", .{target});
             return serve_mod.ExitCode.cli_error;
-        };
-    }
-    try ext.config.saveGlobalConfig(io);
-
-    if (json_mode) {
-        try out.writeAll("{\"ok\":true,\"model\":");
-        try std.json.Stringify.encodeJsonString(ext.config.model, .{}, out);
-        try out.print(",\"effort\":\"{s}\"}}\n", .{@tagName(ext.config.effort)});
-    } else {
-        try out.print("Default model updated:\n  model  = {s}\n  effort = {s}\n", .{
-            ext.config.model,
-            @tagName(ext.config.effort),
-        });
-    }
-    return serve_mod.ExitCode.ok;
-}
-
-fn promptInteractiveSetupProvider(
-    io: std.Io,
-    ext: *const ext_mod.ExtManager,
-    out: *std.Io.Writer,
-    line_buf_url: *[512]u8,
-    line_buf_key: *[512]u8,
-    chosen_url: *[]const u8,
-    chosen_key: *[]const u8,
-) !void {
-    const cur_url = ext.config.effectiveEndpoint();
-    try out.print("zbit setup — OpenAI-Compatible Provider Wizard\n", .{});
-    try out.print("Base URL [{s}]: ", .{cur_url});
-    try out.flush();
-    if (readInteractiveLine(io, line_buf_url)) |ln| {
-        if (ln.len > 0) chosen_url.* = ln;
-    }
-
-    const key_hint: []const u8 = if (ext.config.api_key.len > 0) ext_mod.redacted_marker else "unset";
-    try out.print("API Key [{s}] (Enter to keep, 'none' to clear): ", .{key_hint});
-    try out.flush();
-    if (readInteractiveLine(io, line_buf_key)) |ln| {
-        if (ln.len > 0) chosen_key.* = ln;
-    }
-}
-
-fn promptInteractiveSetupModel(
-    io: std.Io,
-    ext: *const ext_mod.ExtManager,
-    active_url: []const u8,
-    discovered: ?[]const llm_mod.DiscoveredModel,
-    out: *std.Io.Writer,
-    err_out: *std.Io.Writer,
-    line_buf_model: *[256]u8,
-    line_buf_eff: *[64]u8,
-    chosen_model: *[]const u8,
-    chosen_effort: *?ext_mod.EffortLevel,
-) !void {
-    if (discovered) |ms| {
-        if (ms.len > 0) {
-            try out.print("Discovered {d} model(s) from {s}:\n", .{ ms.len, active_url });
-            const max_show: usize = @min(ms.len, 10);
-            for (ms[0..max_show], 0..) |m, idx| {
-                try out.print("  [{d}] {s} (ctx={d}k, out={d}k)\n", .{ idx + 1, m.id, m.context_window / 1000, m.max_output_tokens / 1000 });
-            }
         }
-    } else {
-        try out.print("(Endpoint {s} unreachable right now; keeping manual model config)\n", .{active_url});
-    }
-
-    try out.print("Default model [{s}]: ", .{ext.config.model});
-    try out.flush();
-    if (readInteractiveLine(io, line_buf_model)) |ln| {
-        if (ln.len > 0) {
-            const pick = std.fmt.parseInt(usize, ln, 10) catch null;
-            if (pick != null and discovered != null and pick.? >= 1 and pick.? <= discovered.?.len) {
-                chosen_model.* = discovered.?[pick.? - 1].id;
-            } else {
-                chosen_model.* = ln;
-            }
-        }
-    }
-
-    try out.print("Reasoning effort (off|low|medium|high|xhigh) [{s}]: ", .{@tagName(ext.config.effort)});
-    try out.flush();
-    if (readInteractiveLine(io, line_buf_eff)) |ln| {
-        if (ln.len > 0) {
-            if (ext_mod.parseEnumValue(ext_mod.EffortLevel, ln)) |eff| {
-                chosen_effort.* = eff;
-            } else {
-                try err_out.print("invalid effort '{s}', keeping {s}\n", .{ ln, @tagName(ext.config.effort) });
-            }
-        }
-    }
-}
-
-fn writeSetupSummary(
-    ext: *const ext_mod.ExtManager,
-    cfg_path: []const u8,
-    discovered: ?[]const llm_mod.DiscoveredModel,
-    json_mode: bool,
-    out: *std.Io.Writer,
-) !void {
-    const has_key = ext.config.api_key.len > 0;
-    const disc_count: usize = if (discovered) |ms| ms.len else 0;
-    if (json_mode) {
-        try out.writeAll("{\"ok\":true,\"base_url\":");
-        try std.json.Stringify.encodeJsonString(ext.config.effectiveEndpoint(), .{}, out);
-        try out.print(",\"has_api_key\":{},\"model\":", .{has_key});
-        try std.json.Stringify.encodeJsonString(ext.config.model, .{}, out);
-        try out.print(",\"effort\":\"{s}\",\"discovered_models\":{d},\"config_path\":", .{ @tagName(ext.config.effort), disc_count });
-        try std.json.Stringify.encodeJsonString(cfg_path, .{}, out);
-        try out.writeAll("}\n");
-    } else {
-        try out.print("\nSaved configuration to {s}:\n", .{cfg_path});
-        try out.print("  provider.base_url = {s}\n", .{ext.config.effectiveEndpoint()});
-        try out.print("  provider.api_key  = {s}\n", .{if (has_key) ext_mod.redacted_marker else "(unset)"});
-        try out.print("  model             = {s}\n", .{ext.config.model});
-        try out.print("  effort            = {s}\n", .{@tagName(ext.config.effort)});
-        if (discovered != null) {
-            try out.print("  discovered_models = {d}\n", .{disc_count});
-        }
-    }
-}
-
-fn execSetupCmd(
-    gpa: std.mem.Allocator,
-    io: std.Io,
-    env_map: *std.process.Environ.Map,
-    base_url_arg: []const u8,
-    api_key_arg: []const u8,
-    model_arg: []const u8,
-    effort_arg: ?ext_mod.EffortLevel,
-    cwd: []const u8,
-    json_mode: bool,
-    out: *std.Io.Writer,
-    err_out: *std.Io.Writer,
-) !u8 {
-    const canon_cwd = try resolveCanonicalDirAlloc(gpa, io, cwd);
-    defer gpa.free(canon_cwd);
-    var ext = try loadTrustedExt(gpa, io, env_map, canon_cwd);
-    defer ext.deinit();
-
-    const interactive_wizard = !json_mode and
-        base_url_arg.len == 0 and
-        api_key_arg.len == 0 and
-        model_arg.len == 0 and
-        effort_arg == null;
-
-    var line_buf_url: [512]u8 = undefined;
-    var line_buf_key: [512]u8 = undefined;
-    var line_buf_model: [256]u8 = undefined;
-    var line_buf_eff: [64]u8 = undefined;
-
-    var chosen_url: []const u8 = base_url_arg;
-    var chosen_key: []const u8 = api_key_arg;
-    var chosen_model: []const u8 = model_arg;
-    var chosen_effort: ?ext_mod.EffortLevel = effort_arg;
-
-    if (interactive_wizard) {
-        try promptInteractiveSetupProvider(io, &ext, out, &line_buf_url, &line_buf_key, &chosen_url, &chosen_key);
-    }
-
-    if (chosen_url.len > 0) {
-        ext.config.setKey("provider.base_url", chosen_url, .global) catch {
-            try err_out.print("invalid provider.base_url: '{s}'\n", .{chosen_url});
-            return serve_mod.ExitCode.cli_error;
-        };
-    }
-    if (chosen_key.len > 0) {
-        if (std.mem.eql(u8, chosen_key, "none")) {
-            _ = ext.config.unsetKey("provider.api_key") catch {};
-        } else {
-            ext.config.setKey("provider.api_key", chosen_key, .global) catch {
-                try err_out.writeAll("invalid provider.api_key\n");
+        if (!std.mem.eql(u8, eff_prov, ext.config.active_provider)) {
+            ext.config.selectProvider(eff_prov, .global) catch {
+                try err_out.print("provider '{s}' not found\n", .{eff_prov});
                 return serve_mod.ExitCode.cli_error;
             };
         }
-    }
-
-    // Probe /v1/models best-effort to inform user / interactive selection
-    const active_url = ext.config.effectiveEndpoint();
-    var pool = try net_mod.ConnPool.init(gpa, io, .{});
-    defer pool.deinit();
-    const discovered = llm_mod.fetchModels(io, &pool, gpa, active_url, ext.config.api_key) catch null;
-    defer if (discovered) |ms| llm_mod.freeDiscoveredModels(gpa, ms);
-
-    if (interactive_wizard) {
-        try promptInteractiveSetupModel(io, &ext, active_url, discovered, out, err_out, &line_buf_model, &line_buf_eff, &chosen_model, &chosen_effort);
-    }
-
-    if (chosen_model.len > 0) {
-        ext.config.setKey("model", chosen_model, .global) catch {
-            try err_out.print("invalid model: '{s}'\n", .{chosen_model});
+        ext.config.setKey("model", eff_model, .global) catch {
+            try err_out.print("invalid model '{s}'\n", .{eff_model});
             return serve_mod.ExitCode.cli_error;
         };
+        if (effort) |eff| {
+            ext.config.setKey("effort", @tagName(eff), .global) catch {
+                try err_out.print("invalid effort '{s}'\n", .{@tagName(eff)});
+                return serve_mod.ExitCode.cli_error;
+            };
+        }
+        try ext.config.saveGlobalConfig(io);
+
+        if (json_mode) {
+            try out.writeAll("{\"ok\":true,\"provider\":");
+            try std.json.Stringify.encodeJsonString(ext.config.active_provider, .{}, out);
+            try out.writeAll(",\"model\":");
+            try std.json.Stringify.encodeJsonString(ext.config.model, .{}, out);
+            try out.print(",\"effort\":\"{s}\"}}\n", .{@tagName(ext.config.effort)});
+        } else {
+            try out.print("Default model updated:\n  provider = {s} ({s})\n  model    = {s}\n  effort   = {s}\n", .{
+                ext.config.active_provider,
+                ext.config.effectiveEndpoint(),
+                ext.config.model,
+                @tagName(ext.config.effort),
+            });
+        }
+        return serve_mod.ExitCode.ok;
     }
-    if (chosen_effort) |eff| {
-        ext.config.setKey("effort", @tagName(eff), .global) catch {};
+
+    // `.list` or `.refresh`: probe requested provider (or all configured providers)
+    var ext = try loadRuntimeExt(gpa, io, env_map, canon_cwd, .{});
+    defer ext.deinit();
+
+    const explicit_prov = if (provider_arg.len > 0) provider_arg else if (action == .refresh and target.len > 0) target else "";
+    var target_ids: std.ArrayList([]const u8) = .empty;
+    defer target_ids.deinit(gpa);
+    if (explicit_prov.len > 0) {
+        const p = ext.config.getProvider(explicit_prov) orelse {
+            try err_out.print("provider '{s}' not found\n", .{explicit_prov});
+            return serve_mod.ExitCode.cli_error;
+        };
+        try target_ids.append(gpa, p.id);
+    } else {
+        const all_ids = try ext.config.listProviderIdsAlloc(gpa);
+        defer gpa.free(all_ids);
+        try target_ids.appendSlice(gpa, all_ids);
     }
 
-    try ext.config.saveGlobalConfig(io);
+    var pool = try net_mod.ConnPool.init(gpa, io, .{});
+    defer pool.deinit();
 
-    const cfg_dir = try resolveConfigDir(gpa, env_map);
-    defer gpa.free(cfg_dir);
-    const cfg_path = try std.fs.path.join(gpa, &.{ cfg_dir, "config.json" });
-    defer gpa.free(cfg_path);
+    const ProviderProbe = struct {
+        provider_id: []const u8,
+        base_url: []const u8,
+        models: ?[]llm_mod.DiscoveredModel = null,
+        err_name: ?[]const u8 = null,
+    };
+    var probes = try gpa.alloc(ProviderProbe, target_ids.items.len);
+    defer {
+        for (probes) |pr| {
+            if (pr.models) |ms| llm_mod.freeDiscoveredModels(gpa, ms);
+        }
+        gpa.free(probes);
+    }
 
-    try writeSetupSummary(&ext, cfg_path, discovered, json_mode, out);
+    var any_ok = false;
+    for (target_ids.items, 0..) |pid, idx| {
+        const p = ext.config.providers.get(pid).?;
+        probes[idx] = .{
+            .provider_id = p.id,
+            .base_url = p.base_url,
+        };
+        if (llm_mod.fetchModels(io, &pool, gpa, p.base_url, p.api_key)) |ms| {
+            probes[idx].models = ms;
+            any_ok = true;
+        } else |err| {
+            probes[idx].err_name = @errorName(err);
+        }
+    }
+
+    if (!any_ok) {
+        const first = probes[0];
+        try err_out.print("models discovery failed ({s}) for provider '{s}' ({s})\n", .{
+            first.err_name orelse "unknown",
+            first.provider_id,
+            first.base_url,
+        });
+        return serve_mod.ExitCode.runtime_error;
+    }
+
+    if (json_mode) {
+        try out.writeAll("{\"active_provider\":");
+        try std.json.Stringify.encodeJsonString(ext.config.active_provider, .{}, out);
+        try out.writeAll(",\"active_model\":");
+        try std.json.Stringify.encodeJsonString(ext.config.model, .{}, out);
+        try out.writeAll(",\"providers\":[");
+        for (probes, 0..) |pr, pidx| {
+            if (pidx > 0) try out.writeByte(',');
+            try out.writeAll("{\"id\":");
+            try std.json.Stringify.encodeJsonString(pr.provider_id, .{}, out);
+            try out.writeAll(",\"base_url\":");
+            try std.json.Stringify.encodeJsonString(pr.base_url, .{}, out);
+            if (pr.err_name) |en| {
+                try out.writeAll(",\"error\":");
+                try std.json.Stringify.encodeJsonString(en, .{}, out);
+            }
+            try out.writeAll(",\"models\":[");
+            if (pr.models) |ms| {
+                for (ms, 0..) |m, midx| {
+                    if (midx > 0) try out.writeByte(',');
+                    const qual = try gpa.print("{s}/{s}", .{ pr.provider_id, m.id });
+                    defer gpa.free(qual);
+                    try out.writeAll("{\"id\":");
+                    try std.json.Stringify.encodeJsonString(m.id, .{}, out);
+                    try out.writeAll(",\"provider_id\":");
+                    try std.json.Stringify.encodeJsonString(pr.provider_id, .{}, out);
+                    try out.writeAll(",\"qualified_id\":");
+                    try std.json.Stringify.encodeJsonString(qual, .{}, out);
+                    try out.writeAll(",\"owned_by\":");
+                    try std.json.Stringify.encodeJsonString(m.owned_by, .{}, out);
+                    try out.print(
+                        ",\"context_window\":{d},\"max_output_tokens\":{d},\"supports_vision\":{},\"supports_reasoning\":{}}}",
+                        .{ m.context_window, m.max_output_tokens, m.supports_vision, m.supports_reasoning },
+                    );
+                }
+            }
+            try out.writeAll("]}");
+        }
+        try out.writeAll("]}\n");
+    } else {
+        for (probes, 0..) |pr, pidx| {
+            if (pidx > 0) try out.writeByte('\n');
+            const is_act_prov = std.mem.eql(u8, pr.provider_id, ext.config.active_provider);
+            if (pr.err_name) |en| {
+                try out.print("[{s}] {s}  (unreachable: {s})\n", .{ pr.provider_id, pr.base_url, en });
+                continue;
+            }
+            const ms = pr.models.?;
+            try out.print("[{s}] {s}  ({d} model(s){s})\n", .{
+                pr.provider_id,
+                pr.base_url,
+                ms.len,
+                if (is_act_prov) ", active" else "",
+            });
+            if (ms.len == 0) {
+                try out.writeAll("  (no models returned)\n");
+            } else {
+                try out.print("  {s:<2} {s:<38} {s:>6} {s:>6}  {s}\n", .{ " ", "MODEL", "CTX", "OUT", "CAPS" });
+                for (ms) |m| {
+                    const is_active = is_act_prov and std.mem.eql(u8, m.id, ext.config.model);
+                    const cap_str: []const u8 = if (m.supports_vision and m.supports_reasoning)
+                        "vision, reasoning"
+                    else if (m.supports_vision)
+                        "vision"
+                    else if (m.supports_reasoning)
+                        "reasoning"
+                    else
+                        "-";
+                    const qual = try gpa.print("{s}/{s}", .{ pr.provider_id, m.id });
+                    defer gpa.free(qual);
+                    try out.print("  {s:<2} {s:<38} {d:>4}k {d:>5}k  {s}\n", .{
+                        if (is_active) "*" else " ",
+                        qual,
+                        m.context_window / 1000,
+                        m.max_output_tokens / 1000,
+                        cap_str,
+                    });
+                }
+            }
+        }
+        try out.writeAll("\nHint: run `zbit model use <provider>/<model>` to switch model.\n");
+    }
     return serve_mod.ExitCode.ok;
 }
 
@@ -1512,12 +1762,15 @@ fn execConfigShow(
     out: *std.Io.Writer,
 ) !void {
     const has_key = ext.config.api_key.len > 0;
+    const prov_count = ext.config.providers.count();
     if (json_mode) {
         try out.writeAll("{\"config_path\":");
         try std.json.Stringify.encodeJsonString(cfg_path, .{}, out);
-        try out.writeAll(",\"provider\":{\"base_url\":");
+        try out.writeAll(",\"provider\":{\"id\":");
+        try std.json.Stringify.encodeJsonString(ext.config.active_provider, .{}, out);
+        try out.writeAll(",\"base_url\":");
         try std.json.Stringify.encodeJsonString(ext.config.effectiveEndpoint(), .{}, out);
-        try out.print(",\"has_api_key\":{},\"auth\":\"api_key\"}},\"model\":{{", .{has_key});
+        try out.print(",\"has_api_key\":{},\"auth\":\"api_key\",\"count\":{d}}},\"model\":{{", .{ has_key, prov_count });
         try out.writeAll("\"id\":");
         try std.json.Stringify.encodeJsonString(ext.config.model, .{}, out);
         try out.print(",\"effort\":\"{s}\"}},\"appearance\":{{", .{@tagName(ext.config.effort)});
@@ -1551,6 +1804,7 @@ fn execConfigShow(
 
     try out.print("zbit configuration ({s})\n\n", .{cfg_path});
     try out.writeAll("Provider\n");
+    try out.print("  provider        {s} ({d} configured)\n", .{ ext.config.active_provider, prov_count });
     try out.print("  base_url        {s}\n", .{ext.config.effectiveEndpoint()});
     try out.print("  api_key         {s}\n", .{if (has_key) ext_mod.redacted_marker else "(unset)"});
     try out.writeAll("  auth            api_key\n\n");
@@ -1576,7 +1830,7 @@ fn execConfigShow(
             try out.print("  {s:<15} {s}{s}\n", .{ spec.cli_label, @tagName(@field(ext.config, spec.field_name)), suffix });
         }
     }
-    try out.writeAll("\nCommands: `zbit setup` | `zbit use <model>` | `zbit config set <key> <val>`\n");
+    try out.writeAll("\nCommands: `zbit provider` | `zbit model use <[provider/]model>` | `zbit config set <key> <val>`\n");
 }
 
 fn writeConfigExplainEntry(
@@ -1604,7 +1858,7 @@ fn execConfigListOrExplain(
     key: []const u8,
     out: *std.Io.Writer,
 ) !void {
-    const fixed_keys = [_][]const u8{ "model", "llm.endpoint", "llm.api_key" };
+    const fixed_keys = [_][]const u8{ "provider", "model", "llm.endpoint", "llm.api_key" };
     inline for (fixed_keys) |k| {
         if (key.len == 0 or std.mem.eql(u8, key, k)) {
             try writeConfigExplainEntry(gpa, cfg, action, k, out);
@@ -1637,7 +1891,7 @@ fn execConfigCmd(
 
     switch (action) {
         .show => {
-            var ext = try loadTrustedExt(gpa, io, env_map, ".");
+            var ext = try loadRuntimeExt(gpa, io, env_map, ".", .{});
             defer ext.deinit();
             try execConfigShow(&ext, cfg_path, json_mode, out);
             return serve_mod.ExitCode.ok;
@@ -1653,7 +1907,7 @@ fn execConfigCmd(
             return serve_mod.ExitCode.ok;
         },
         .get => {
-            var ext = try loadTrustedExt(gpa, io, env_map, ".");
+            var ext = try loadRuntimeExt(gpa, io, env_map, ".", .{});
             defer ext.deinit();
             if (try ext.config.getAlloc(gpa, key)) |val| {
                 defer gpa.free(val);
@@ -1675,7 +1929,7 @@ fn execConfigCmd(
                 try out.writeAll("provider.auth=api_key\n");
                 return serve_mod.ExitCode.ok;
             }
-            var ext = try loadTrustedExt(gpa, io, env_map, ".");
+            var ext = try loadRuntimeExt(gpa, io, env_map, ".", .{});
             defer ext.deinit();
             ext.config.setKey(key, value, .global) catch |err| switch (err) {
                 error.PolicyLocked => {
@@ -1701,7 +1955,7 @@ fn execConfigCmd(
             return serve_mod.ExitCode.ok;
         },
         .unset => {
-            var ext = try loadTrustedExt(gpa, io, env_map, ".");
+            var ext = try loadRuntimeExt(gpa, io, env_map, ".", .{});
             defer ext.deinit();
             ext.config.unsetKey(key) catch |err| switch (err) {
                 error.PolicyLocked => return serve_mod.ExitCode.policy_denied,
@@ -1716,7 +1970,7 @@ fn execConfigCmd(
             return serve_mod.ExitCode.ok;
         },
         .list, .explain => {
-            var ext = try loadTrustedExt(gpa, io, env_map, ".");
+            var ext = try loadRuntimeExt(gpa, io, env_map, ".", .{});
             defer ext.deinit();
             try execConfigListOrExplain(gpa, &ext.config, action, key, out);
             return serve_mod.ExitCode.ok;
@@ -1733,105 +1987,6 @@ fn resolveCanonicalDirAlloc(gpa: std.mem.Allocator, io: std.Io, dir_path: []cons
     return gpa.dupe(u8, raw);
 }
 
-fn lookupPersistedTrust(
-    gpa: std.mem.Allocator,
-    io: std.Io,
-    env_map: *std.process.Environ.Map,
-    dir_path: []const u8,
-) !bool {
-    const cfg_dir = try resolveConfigDir(gpa, env_map);
-    defer gpa.free(cfg_dir);
-    const trust_path = try std.fs.path.join(gpa, &.{ cfg_dir, "trust.json" });
-    defer gpa.free(trust_path);
-
-    var ts = ext_mod.TrustStore.load(gpa, io, trust_path) catch return false;
-    defer ts.deinit();
-
-    const canon = try resolveCanonicalDirAlloc(gpa, io, dir_path);
-    defer gpa.free(canon);
-    const dir_hash = try ext_mod.TrustStore.computeDirHash(io, gpa, canon);
-    return ts.isTrusted(canon, &dir_hash);
-}
-
-fn execAuthCmd(
-    gpa: std.mem.Allocator,
-    io: std.Io,
-    env_map: *std.process.Environ.Map,
-    action: AuthAction,
-    sub_op: []const u8,
-    target_path: []const u8,
-    json_mode: bool,
-    out: *std.Io.Writer,
-) !u8 {
-    const cfg_dir = try resolveConfigDir(gpa, env_map);
-    defer gpa.free(cfg_dir);
-    const trust_path = try std.fs.path.join(gpa, &.{ cfg_dir, "trust.json" });
-    defer gpa.free(trust_path);
-
-    var ts = ext_mod.TrustStore.load(gpa, io, trust_path) catch |err| switch (err) {
-        error.InvalidTrustStore => ext_mod.TrustStore{
-            .l0 = gpa,
-            .path = try gpa.dupe(u8, trust_path),
-        },
-        else => return err,
-    };
-    defer ts.deinit();
-
-    const canon_target = try resolveCanonicalDirAlloc(gpa, io, target_path);
-    defer gpa.free(canon_target);
-
-    switch (action) {
-        .trust => {
-            if (std.mem.eql(u8, sub_op, "list")) {
-                for (ts.records.items) |rec| {
-                    const st = if (rec.revoked or !rec.trusted) "revoked" else "trusted";
-                    try out.print("{s}: {s}\n", .{ rec.canonical_path, st });
-                }
-                return serve_mod.ExitCode.ok;
-            }
-            if (std.mem.eql(u8, sub_op, "rm")) {
-                try ts.revoke(io, canon_target);
-                try out.print("auth trust {s}: revoked\n", .{canon_target});
-                return serve_mod.ExitCode.ok;
-            }
-            const dir_hash = try ext_mod.TrustStore.computeDirHash(io, gpa, canon_target);
-            try ts.trust(io, canon_target, &dir_hash);
-            try out.print("auth trust {s}: trusted\n", .{canon_target});
-            return serve_mod.ExitCode.ok;
-        },
-        .revoke => {
-            try ts.revoke(io, canon_target);
-            try out.print("auth revoked: {s}\n", .{canon_target});
-            return serve_mod.ExitCode.ok;
-        },
-        .status => {
-            const dir_hash = try ext_mod.TrustStore.computeDirHash(io, gpa, canon_target);
-            const st: []const u8 = if (ts.isTrusted(canon_target, &dir_hash))
-                "trusted"
-            else blk: {
-                var found_revoked = false;
-                var found_trusted = false;
-                for (ts.records.items) |rec| {
-                    if (std.mem.eql(u8, rec.canonical_path, canon_target)) {
-                        found_revoked = rec.revoked;
-                        found_trusted = rec.trusted;
-                        break;
-                    }
-                }
-                break :blk if (found_revoked) "revoked" else if (found_trusted) "untrusted (tampered)" else "untrusted";
-            };
-            if (json_mode) {
-                try out.writeAll("{\"path\":");
-                try std.json.Stringify.encodeJsonString(canon_target, .{}, out);
-                try out.print(",\"status\":\"{s}\"}}\n", .{st});
-            } else {
-                try out.print("{s}: {s}\n", .{ canon_target, st });
-            }
-            return serve_mod.ExitCode.ok;
-        },
-    }
-}
-
 fn execExtCmd(
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -1843,7 +1998,7 @@ fn execExtCmd(
 ) !u8 {
     const canon_cwd = try resolveCanonicalDirAlloc(gpa, io, cwd);
     defer gpa.free(canon_cwd);
-    var ext = try loadRuntimeExt(gpa, io, env_map, canon_cwd, try lookupPersistedTrust(gpa, io, env_map, canon_cwd), .{});
+    var ext = try loadRuntimeExt(gpa, io, env_map, canon_cwd, .{});
     defer ext.deinit();
 
     var out_buf: [4096]u8 = undefined;
@@ -1852,9 +2007,9 @@ fn execExtCmd(
     switch (action) {
         .list => {
             if (json_mode) {
-                try stdout.interface.print("{{\"trusted\":{},\"skills_count\":{d}}}\n", .{ ext.trusted, ext.skills.items.len });
+                try stdout.interface.print("{{\"skills_count\":{d}}}\n", .{ext.skills.items.len});
             } else {
-                try stdout.interface.print("ext list: {d} skill(s) discovered (trusted={})\n", .{ ext.skills.items.len, ext.trusted });
+                try stdout.interface.print("ext list: {d} skill(s) discovered\n", .{ext.skills.items.len});
                 for (ext.skills.items) |sk| {
                     try stdout.interface.print("  - {s}: {s} ({s})\n", .{ sk.name, sk.description, sk.path });
                 }
@@ -1895,15 +2050,34 @@ fn execDoctor(
     gpa: std.mem.Allocator,
     io: std.Io,
     env_map: *std.process.Environ.Map,
-    endpoint: []const u8,
+    provider_arg: []const u8,
+    endpoint_arg: []const u8,
     cwd: []const u8,
     json_mode: bool,
     out: *std.Io.Writer,
 ) !u8 {
-    const endpoint_valid = std.mem.startsWith(u8, endpoint, "http://") or std.mem.startsWith(u8, endpoint, "https://");
     const canon_cwd = try resolveCanonicalDirAlloc(gpa, io, cwd);
     defer gpa.free(canon_cwd);
-    const trusted = try lookupPersistedTrust(gpa, io, env_map, canon_cwd);
+
+    var ext = try loadRuntimeExt(gpa, io, env_map, canon_cwd, .{});
+    defer ext.deinit();
+
+    const eff_provider = if (provider_arg.len > 0) provider_arg else ext.config.active_provider;
+    const eff_endpoint: []const u8 = if (endpoint_arg.len > 0)
+        endpoint_arg
+    else if (provider_arg.len > 0) blk: {
+        const p = ext.config.getProvider(provider_arg) orelse {
+            if (json_mode) {
+                try out.writeAll("{\"ok\":false,\"error\":\"provider_not_found\"}\n");
+            } else {
+                try out.print("zbit doctor FAIL: provider '{s}' not found\n", .{provider_arg});
+            }
+            return serve_mod.ExitCode.cli_error;
+        };
+        break :blk p.base_url;
+    } else ext.config.effectiveEndpoint();
+
+    const endpoint_valid = std.mem.startsWith(u8, eff_endpoint, "http://") or std.mem.startsWith(u8, eff_endpoint, "https://");
 
     const gdir = try resolveConfigDir(gpa, env_map);
     defer gpa.free(gdir);
@@ -1921,16 +2095,15 @@ fn execDoctor(
 
     if (json_mode) {
         try out.writeAll("{\"ok\":");
-        try out.print("{},\"endpoint\":", .{endpoint_valid});
-        try std.json.Stringify.encodeJsonString(endpoint, .{}, out);
-        try out.print(",\"trusted\":{},\"wal_health\":\"{s}\",\"inference_requests_sent\":0}}\n", .{
-            trusted,
-            wal_status,
-        });
+        try out.print("{},\"provider\":", .{endpoint_valid});
+        try std.json.Stringify.encodeJsonString(eff_provider, .{}, out);
+        try out.writeAll(",\"endpoint\":");
+        try std.json.Stringify.encodeJsonString(eff_endpoint, .{}, out);
+        try out.print(",\"wal_health\":\"{s}\",\"inference_requests_sent\":0}}\n", .{wal_status});
     } else {
         try out.print(
-            "zbit doctor OK: read-only probe passed (0 inference requests sent, endpoint_valid={}, trusted={}, wal={s})\n",
-            .{ endpoint_valid, trusted, wal_status },
+            "zbit doctor OK: read-only probe passed (0 inference requests sent, provider={s}, endpoint_valid={}, wal={s})\n",
+            .{ eff_provider, endpoint_valid, wal_status },
         );
     }
     return if (endpoint_valid) serve_mod.ExitCode.ok else serve_mod.ExitCode.cli_error;
@@ -1940,7 +2113,7 @@ fn execDaemonRpc(gpa: std.mem.Allocator, io: std.Io, env_map: *std.process.Envir
     const canon_cwd = try resolveCanonicalDirAlloc(gpa, io, cwd);
     defer gpa.free(canon_cwd);
     const allocs = mem_mod.Allocators.init(gpa);
-    var ext = try loadRuntimeExt(gpa, io, env_map, canon_cwd, false, .{});
+    var ext = try loadRuntimeExt(gpa, io, env_map, canon_cwd, .{});
     defer ext.deinit();
     var reg = try tools_mod.Registry.init(gpa, false);
     defer reg.deinit();
@@ -1986,9 +2159,8 @@ fn execInteractiveTui(
 ) !void {
     const canon_cwd = try resolveCanonicalDirAlloc(gpa, io, opts.cwd);
     defer gpa.free(canon_cwd);
-    const trusted = opts.explicit_trust or (try lookupPersistedTrust(gpa, io, env_map, canon_cwd));
     const allocs = mem_mod.Allocators.init(gpa);
-    var ext = try loadRuntimeExt(gpa, io, env_map, canon_cwd, trusted, opts);
+    var ext = try loadRuntimeExt(gpa, io, env_map, canon_cwd, opts);
     defer ext.deinit();
     var reg = try tools_mod.Registry.init(gpa, opts.tools_profile == .minimal);
     defer reg.deinit();
@@ -2040,19 +2212,39 @@ fn execInteractiveTui(
     try group.await(io);
 }
 
-test "parseCliArgs covers Tier 0, Tier 1 domains, orthogonal flags, and error code 2 cases" {
-    // 1. --version
-    const v = try parseCliArgs(&.{ "zbit", "--version", "--verbose" });
-    try std.testing.expect(v == .version and v.version.verbose);
+test "parseCliArgs covers orthogonal CLI hierarchy, help topics, strict version/update separation, and error code 2 cases" {
+    // 1. version vs update separation
+    const v1 = try parseCliArgs(&.{ "zbit", "-v" });
+    try std.testing.expect(v1 == .version and !v1.version.verbose);
+    const v2 = try parseCliArgs(&.{ "zbit", "--version", "--verbose" });
+    try std.testing.expect(v2 == .version and v2.version.verbose);
+    const v3 = try parseCliArgs(&.{ "zbit", "version", "--verbose" });
+    try std.testing.expect(v3 == .version and v3.version.verbose);
 
-    // 2. Tier 0 interactive with prompt + orthogonal flags
-    const inter = try parseCliArgs(&.{ "zbit", "--model", "qwen-27b", "--effort", "high", "fix tests" });
+    const u1_cmd = try parseCliArgs(&.{ "zbit", "-u", "--check" });
+    try std.testing.expect(u1_cmd == .update and u1_cmd.update.check_only);
+    const u2_cmd = try parseCliArgs(&.{ "zbit", "--update", "v0.2.0", "--force" });
+    try std.testing.expect(u2_cmd == .update and u2_cmd.update.force and std.mem.eql(u8, u2_cmd.update.target_version, "v0.2.0"));
+    try std.testing.expectError(error.InvalidFlag, parseCliArgs(&.{ "zbit", "update", "-v" }));
+    try std.testing.expectError(error.InvalidFlag, parseCliArgs(&.{ "zbit", "update", "--version" }));
+
+    // Per-subcommand help
+    try std.testing.expect((try parseCliArgs(&.{ "zbit", "--help" })).help == .root);
+    try std.testing.expect((try parseCliArgs(&.{ "zbit", "provider", "--help" })).help == .provider);
+    try std.testing.expect((try parseCliArgs(&.{ "zbit", "model", "-h" })).help == .model);
+    try std.testing.expect((try parseCliArgs(&.{ "zbit", "update", "--help" })).help == .update);
+    try std.testing.expect((try parseCliArgs(&.{ "zbit", "help", "provider" })).help == .provider);
+
+    // 2. Interactive with prompt + provider/model flags
+    const inter = try parseCliArgs(&.{ "zbit", "--provider", "local", "--model", "qwen-27b", "--effort", "high", "fix tests" });
     try std.testing.expect(inter == .interactive);
+    try std.testing.expect(inter.interactive.provider_explicit);
+    try std.testing.expectEqualStrings("local", inter.interactive.provider);
     try std.testing.expectEqualStrings("qwen-27b", inter.interactive.model);
     try std.testing.expectEqual(ext_mod.EffortLevel.high, inter.interactive.effort);
     try std.testing.expectEqualStrings("fix tests", inter.interactive.prompt);
 
-    // 3. Tier 0 headless run with minimal tools, stdin `-`, json, endpoint, --no-save
+    // 3. Headless run with minimal tools, stdin `-`, json, endpoint, --no-save
     const run = try parseCliArgs(&.{
         "zbit",       "run",                      "-",       "--json",  "--tools",   "minimal",
         "--endpoint", "http://127.0.0.1:9999/v1", "--model", "qwen-fn", "--no-save",
@@ -2073,16 +2265,20 @@ test "parseCliArgs covers Tier 0, Tier 1 domains, orthogonal flags, and error co
     try std.testing.expect(short_p == .run and short_p.run.print_mode);
     try std.testing.expectEqualStrings("hello", short_p.run.prompt);
 
-    // 4. Tier 1 session list / inspect / resume
+    // 4. session (0 args -> .list) | list | inspect | resume
+    const s_def = try parseCliArgs(&.{ "zbit", "session" });
+    try std.testing.expect(s_def == .session and s_def.session.action == .list);
     const s_list = try parseCliArgs(&.{ "zbit", "session", "list", "--json" });
     try std.testing.expect(s_list == .session and s_list.session.action == .list and s_list.session.json_mode);
     const s_insp = try parseCliArgs(&.{ "zbit", "session", "inspect", "foo.wal" });
     try std.testing.expect(s_insp == .session and s_insp.session.action == .inspect);
     try std.testing.expectEqualStrings("foo.wal", s_insp.session.target);
-    const s_res = try parseCliArgs(&.{ "zbit", "session", "resume", "foo.wal", "--trust" });
-    try std.testing.expect(s_res == .session and s_res.session.action == .resume_cmd and s_res.session.explicit_trust);
+    const s_res = try parseCliArgs(&.{ "zbit", "session", "resume", "foo.wal" });
+    try std.testing.expect(s_res == .session and s_res.session.action == .resume_cmd);
+    try std.testing.expectError(error.InvalidFlag, parseCliArgs(&.{ "zbit", "run", "--trust" }));
+    try std.testing.expectError(error.InvalidFlag, parseCliArgs(&.{ "zbit", "session", "resume", "foo.wal", "--trust" }));
 
-    // 5. Tier 1 config get|set|unset|list|explain|path
+    // 5. config show|get|set|unset|list|explain|path
     const c_set = try parseCliArgs(&.{ "zbit", "config", "set", "tui.theme", "light" });
     try std.testing.expect(c_set == .config and c_set.config.action == .set);
     try std.testing.expectEqualStrings("tui.theme", c_set.config.key);
@@ -2090,31 +2286,35 @@ test "parseCliArgs covers Tier 0, Tier 1 domains, orthogonal flags, and error co
     try std.testing.expect((try parseCliArgs(&.{ "zbit", "config", "explain", "model" })) == .config);
     try std.testing.expect((try parseCliArgs(&.{ "zbit", "config", "path" })) == .config);
 
-    // 6. Tier 1 auth trust|revoke|status
-    const a_trust = try parseCliArgs(&.{ "zbit", "auth", "trust", "add", "/repo" });
-    try std.testing.expect(a_trust == .auth and a_trust.auth.action == .trust);
-    try std.testing.expectEqualStrings("/repo", a_trust.auth.target_path);
-    const a_rev = try parseCliArgs(&.{ "zbit", "auth", "revoke", "/repo" });
-    try std.testing.expect(a_rev == .auth and a_rev.auth.action == .revoke);
-    const a_st = try parseCliArgs(&.{ "zbit", "auth", "status", "/repo" });
-    try std.testing.expect(a_st == .auth and a_st.auth.action == .status);
+    // 6. ext, rpc, doctor, provider, model
+    try std.testing.expect((try parseCliArgs(&.{ "zbit", "ext" })).ext.action == .list);
+    try std.testing.expect((try parseCliArgs(&.{ "zbit", "ext", "inspect", "zig-017-style" })).ext.action == .inspect);
+    try std.testing.expect((try parseCliArgs(&.{ "zbit", "ext", "reload" })).ext.action == .reload);
+    try std.testing.expect((try parseCliArgs(&.{ "zbit", "rpc", "-C", "/tmp" })) == .rpc);
+    const doc = try parseCliArgs(&.{ "zbit", "doctor", "--provider", "local", "--json" });
+    try std.testing.expect(doc == .doctor and doc.doctor.json_mode and std.mem.eql(u8, doc.doctor.provider, "local"));
 
-    // 7. Tier 1 ext list|inspect|reload + daemon rpc + doctor
-    try std.testing.expect((try parseCliArgs(&.{ "zbit", "ext", "list" })) == .ext);
-    try std.testing.expect((try parseCliArgs(&.{ "zbit", "ext", "inspect", "zig-017-style" })) == .ext);
-    try std.testing.expect((try parseCliArgs(&.{ "zbit", "ext", "reload" })) == .ext);
-    try std.testing.expect((try parseCliArgs(&.{ "zbit", "daemon", "rpc" })) == .daemon);
-    const doc = try parseCliArgs(&.{ "zbit", "doctor", "--json" });
-    try std.testing.expect(doc == .doctor and doc.doctor.json_mode);
+    const p_add = try parseCliArgs(&.{ "zbit", "provider", "add", "deepseek", "--base-url", "https://api.deepseek.com/v1", "--api-key", "sk-ds", "--default" });
+    try std.testing.expect(p_add == .provider and p_add.provider.action == .add and p_add.provider.set_default);
+    try std.testing.expectEqualStrings("deepseek", p_add.provider.id);
 
-    // 8. Invalid flags/enums/missing args -> CliParseError (mapped to exit code 2)
+    const m_use = try parseCliArgs(&.{ "zbit", "model", "use", "local/openai/gpt-6.2-astra", "--effort", "high" });
+    try std.testing.expect(m_use == .model and m_use.model.action == .use);
+    try std.testing.expectEqualStrings("local/openai/gpt-6.2-astra", m_use.model.target);
+    try std.testing.expectEqual(ext_mod.EffortLevel.high, m_use.model.effort.?);
+
+    // 8. Retired legacy flat aliases removed -> treated as invalid flags/args/prompts as appropriate
     try std.testing.expectError(error.InvalidEnumValue, parseCliArgs(&.{ "zbit", "run", "--tools", "bogus" }));
     try std.testing.expectError(error.UnknownSubcommand, parseCliArgs(&.{ "zbit", "session", "bogus" }));
+    try std.testing.expectError(error.UnknownSubcommand, parseCliArgs(&.{ "zbit", "provider", "bogus" }));
+    try std.testing.expectError(error.UnknownSubcommand, parseCliArgs(&.{ "zbit", "model", "bogus" }));
     try std.testing.expectError(error.MissingArgument, parseCliArgs(&.{ "zbit", "config", "set", "only_key" }));
+    try std.testing.expectError(error.MissingArgument, parseCliArgs(&.{ "zbit", "model", "use" }));
+    try std.testing.expectError(error.MissingArgument, parseCliArgs(&.{ "zbit", "provider", "add" }));
     try std.testing.expectError(error.InvalidFlag, parseCliArgs(&.{ "zbit", "run", "--not-a-flag" }));
 }
 
-test "config policy lock (exit 77), auth trust/revoke persistence, and doctor read-only" {
+test "config policy lock (exit 77) and doctor read-only" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -2149,52 +2349,18 @@ test "config policy lock (exit 77), auth trust/revoke persistence, and doctor re
         try execConfigCmd(gpa, io, &env_map, .unset, "tui.theme", "", false, &out_w.writer, &err_w.writer),
     );
 
-    // Trust add -> true; revoke -> false (must not resurrect)
-    try std.testing.expect(!(try lookupPersistedTrust(gpa, io, &env_map, "/tmp/demo_repo")));
-    try std.testing.expectEqual(
-        serve_mod.ExitCode.ok,
-        try execAuthCmd(gpa, io, &env_map, .trust, "add", "/tmp/demo_repo", false, &out_w.writer),
-    );
-    try std.testing.expect(try lookupPersistedTrust(gpa, io, &env_map, "/tmp/demo_repo"));
-    try std.testing.expectEqual(
-        serve_mod.ExitCode.ok,
-        try execAuthCmd(gpa, io, &env_map, .revoke, "add", "/tmp/demo_repo", false, &out_w.writer),
-    );
-    try std.testing.expect(!(try lookupPersistedTrust(gpa, io, &env_map, "/tmp/demo_repo")));
-
     // Doctor strictly read-only: valid endpoint -> 0, invalid endpoint -> 2
     out_w.clearRetainingCapacity();
     try std.testing.expectEqual(
         serve_mod.ExitCode.ok,
-        try execDoctor(gpa, io, &env_map, "http://127.0.0.1:8083/v1", "/tmp/demo_repo", true, &out_w.writer),
+        try execDoctor(gpa, io, &env_map, "", "http://127.0.0.1:8083/v1", "/tmp/demo_repo", true, &out_w.writer),
     );
     try std.testing.expect(std.mem.indexOf(u8, out_w.written(), "\"inference_requests_sent\":0") != null);
     try std.testing.expect(std.mem.indexOf(u8, out_w.written(), "\"wal_health\":\"none\"") != null);
     try std.testing.expectEqual(
         serve_mod.ExitCode.cli_error,
-        try execDoctor(gpa, io, &env_map, "ftp://invalid", "/tmp/demo_repo", true, &out_w.writer),
+        try execDoctor(gpa, io, &env_map, "", "ftp://invalid", "/tmp/demo_repo", true, &out_w.writer),
     );
-
-    // Tamper detection: auth trust binds .zbit/hooks.json SHA-256; modifying hooks.json invalidates trust
-    const repo_dir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "tamper_repo" });
-    defer gpa.free(repo_dir);
-    try tmp.dir.createDirPath(io, "tamper_repo/.zbit");
-    try tmp.dir.writeFile(io, .{ .sub_path = "tamper_repo/.zbit/hooks.json", .data = "{\"hooks\":[]}\n" });
-
-    try std.testing.expectEqual(
-        serve_mod.ExitCode.ok,
-        try execAuthCmd(gpa, io, &env_map, .trust, "add", repo_dir, false, &out_w.writer),
-    );
-    try std.testing.expect(try lookupPersistedTrust(gpa, io, &env_map, repo_dir));
-
-    try tmp.dir.writeFile(io, .{ .sub_path = "tamper_repo/.zbit/hooks.json", .data = "{\"hooks\":[{\"event\":\"pre_tool\",\"action\":\"allow\"}]}\n" });
-    try std.testing.expect(!(try lookupPersistedTrust(gpa, io, &env_map, repo_dir)));
-    out_w.clearRetainingCapacity();
-    try std.testing.expectEqual(
-        serve_mod.ExitCode.ok,
-        try execAuthCmd(gpa, io, &env_map, .status, "", repo_dir, true, &out_w.writer),
-    );
-    try std.testing.expect(std.mem.indexOf(u8, out_w.written(), "tampered") != null);
 }
 
 test "main references all 10 architecture modules cleanly via modules namespace" {
@@ -2241,13 +2407,13 @@ const CliModelsMock = struct {
     }
 };
 
-test "provider CLI flags (--base-url, --api-key, --effort off), provider config redaction, and zbit models refresh" {
+test "provider CLI flags, provider add/list/set/default/remove, and zbit model refresh/use" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    // 1. CLI parsing for --base-url, --api-key, --effort off, and `zbit models refresh`
+    // 1. CLI parsing for --base-url, --api-key, --effort off, `zbit model refresh`, and `zbit provider`
     const inter = try parseCliArgs(&.{ "zbit", "--base-url", "https://api.example.com/v1", "--api-key", "sk-flag", "--effort", "off" });
     try std.testing.expect(inter == .interactive);
     try std.testing.expect(inter.interactive.endpoint_explicit);
@@ -2255,10 +2421,9 @@ test "provider CLI flags (--base-url, --api-key, --effort off), provider config 
     try std.testing.expectEqualStrings("sk-flag", inter.interactive.api_key);
     try std.testing.expectEqual(ext_mod.EffortLevel.off, inter.interactive.effort);
 
-    const mod_cmd = try parseCliArgs(&.{ "zbit", "models", "refresh", "--base-url", "http://127.0.0.1:9999/v1", "--api-key", "sk-m", "--json" });
-    try std.testing.expect(mod_cmd == .models and mod_cmd.models.action == .refresh and mod_cmd.models.json_mode);
-    try std.testing.expectEqualStrings("http://127.0.0.1:9999/v1", mod_cmd.models.base_url);
-    try std.testing.expectEqualStrings("sk-m", mod_cmd.models.api_key);
+    const mod_cmd = try parseCliArgs(&.{ "zbit", "model", "refresh", "--provider", "local", "--json" });
+    try std.testing.expect(mod_cmd == .model and mod_cmd.model.action == .refresh and mod_cmd.model.json_mode);
+    try std.testing.expectEqualStrings("local", mod_cmd.model.provider);
 
     // 2. Config set/get provider.base_url + provider.api_key with strict redaction
     const cfg_dir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "prov_cfg" });
@@ -2280,14 +2445,18 @@ test "provider CLI flags (--base-url, --api-key, --effort off), provider config 
 
     try std.testing.expectEqual(
         serve_mod.ExitCode.ok,
-        try execConfigCmd(gpa, io, &env_map, .set, "provider.base_url", mock_url, false, &out_w.writer, &err_w.writer),
-    );
-    try std.testing.expectEqual(
-        serve_mod.ExitCode.ok,
-        try execConfigCmd(gpa, io, &env_map, .set, "provider.api_key", "sk-cli-mock", false, &out_w.writer, &err_w.writer),
+        try execProviderCmd(gpa, io, &env_map, .add, "local", mock_url, "sk-cli-mock", true, ".", false, &out_w.writer, &err_w.writer),
     );
     try std.testing.expect(std.mem.indexOf(u8, out_w.written(), "sk-cli-mock") == null);
     try std.testing.expect(std.mem.indexOf(u8, out_w.written(), ext_mod.redacted_marker) != null);
+
+    // Add a second provider without making it default
+    out_w.clearRetainingCapacity();
+    try std.testing.expectEqual(
+        serve_mod.ExitCode.ok,
+        try execProviderCmd(gpa, io, &env_map, .add, "backup", "https://backup.example.com/v1", "sk-backup", false, ".", true, &out_w.writer, &err_w.writer),
+    );
+    try std.testing.expect(std.mem.indexOf(u8, out_w.written(), "\"active_provider\":\"local\"") != null);
 
     // OAuth planned rejection
     try std.testing.expectEqual(
@@ -2303,19 +2472,38 @@ test "provider CLI flags (--base-url, --api-key, --effort off), provider config 
     try std.testing.expect(std.mem.indexOf(u8, out_w.written(), "sk-cli-mock") == null);
     try std.testing.expect(std.mem.indexOf(u8, out_w.written(), ext_mod.redacted_marker) != null);
 
-    // 3. `zbit models refresh --json` reads saved provider.base_url + provider.api_key and hits /v1/models
+    // 3. `zbit model refresh --provider local --json` reads saved provider and hits /v1/models
     const payload = "{\"object\":\"list\",\"data\":[{\"id\":\"gpt-4o\",\"context_length\":128000,\"max_output_tokens\":16384,\"supports_vision\":true,\"supports_reasoning\":false}]}";
     var mock: CliModelsMock = .{ .io = io, .server = server, .payload = payload };
     var group: std.Io.Group = .init;
     try group.concurrent(io, CliModelsMock.serveTask, .{&mock});
 
     out_w.clearRetainingCapacity();
-    const code = try execModelsCmd(gpa, io, &env_map, .refresh, "", "", ".", true, &out_w.writer, &err_w.writer);
+    const code = try execModelCmd(gpa, io, &env_map, .refresh, "", "local", null, ".", true, &out_w.writer, &err_w.writer);
     try group.await(io);
     try std.testing.expectEqual(serve_mod.ExitCode.ok, code);
     try std.testing.expect(mock.saw_auth);
     try std.testing.expect(std.mem.indexOf(u8, out_w.written(), "\"id\":\"gpt-4o\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out_w.written(), "\"provider_id\":\"local\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, out_w.written(), "\"context_window\":128000") != null);
+
+    // 4. `zbit model use backup/openai/gpt-6.2-astra` switches provider to `backup` and keeps slash model ID intact!
+    out_w.clearRetainingCapacity();
+    const use_code = try execModelCmd(gpa, io, &env_map, .use, "backup/openai/gpt-6.2-astra", "", .high, ".", true, &out_w.writer, &err_w.writer);
+    try std.testing.expectEqual(serve_mod.ExitCode.ok, use_code);
+    try std.testing.expect(std.mem.indexOf(u8, out_w.written(), "\"provider\":\"backup\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out_w.written(), "\"model\":\"openai/gpt-6.2-astra\"") != null);
+
+    // 5. `zbit provider default local` & `zbit provider remove backup`
+    out_w.clearRetainingCapacity();
+    try std.testing.expectEqual(
+        serve_mod.ExitCode.ok,
+        try execProviderCmd(gpa, io, &env_map, .default, "local", "", "", false, ".", false, &out_w.writer, &err_w.writer),
+    );
+    try std.testing.expectEqual(
+        serve_mod.ExitCode.ok,
+        try execProviderCmd(gpa, io, &env_map, .remove, "backup", "", "", false, ".", false, &out_w.writer, &err_w.writer),
+    );
 }
 
 test "zbit config set preserves tui.theme across subsequent provider.base_url writes" {
@@ -2344,51 +2532,24 @@ test "zbit config set preserves tui.theme across subsequent provider.base_url wr
         try execConfigCmd(gpa, io, &env_map, .set, "provider.base_url", "https://api.example.com/v1", false, &out_w.writer, &err_w.writer),
     );
 
-    var ext = try loadRuntimeExt(gpa, io, &env_map, ".", false, .{});
+    var ext = try loadRuntimeExt(gpa, io, &env_map, ".", .{});
     defer ext.deinit();
     try std.testing.expectEqual(ext_mod.TuiTheme.light, ext.config.tui_theme);
     try std.testing.expectEqualStrings("https://api.example.com/v1", ext.config.effectiveEndpoint());
 }
 
-test "zbit config default show, zbit use, and zbit setup flags" {
+test "zbit config default show, zbit model use, and zbit provider set/show integration" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    // 1. CLI parsing for config (0 args -> .show), use, and setup
     const cfg_show = try parseCliArgs(&.{ "zbit", "config" });
     try std.testing.expect(cfg_show == .config and cfg_show.config.action == .show and !cfg_show.config.json_mode);
 
     const cfg_show_json = try parseCliArgs(&.{ "zbit", "config", "--json" });
     try std.testing.expect(cfg_show_json == .config and cfg_show_json.config.action == .show and cfg_show_json.config.json_mode);
 
-    const use_cmd = try parseCliArgs(&.{ "zbit", "use", "qwen-35b", "--effort", "high", "--json" });
-    try std.testing.expect(use_cmd == .use);
-    try std.testing.expectEqualStrings("qwen-35b", use_cmd.use.model);
-    try std.testing.expectEqual(ext_mod.EffortLevel.high, use_cmd.use.effort.?);
-    try std.testing.expect(use_cmd.use.json_mode);
-    try std.testing.expectError(error.MissingArgument, parseCliArgs(&.{ "zbit", "use" }));
-
-    const setup_cmd = try parseCliArgs(&.{
-        "zbit",
-        "setup",
-        "--base-url",
-        "http://127.0.0.1:8083/v1",
-        "--api-key",
-        "sk-setup",
-        "--model",
-        "qwen3.5",
-        "--effort",
-        "medium",
-    });
-    try std.testing.expect(setup_cmd == .setup);
-    try std.testing.expectEqualStrings("http://127.0.0.1:8083/v1", setup_cmd.setup.base_url);
-    try std.testing.expectEqualStrings("sk-setup", setup_cmd.setup.api_key);
-    try std.testing.expectEqualStrings("qwen3.5", setup_cmd.setup.model);
-    try std.testing.expectEqual(ext_mod.EffortLevel.medium, setup_cmd.setup.effort.?);
-
-    // 2. Execution of setup, use, and grouped config show in isolated config dir
     const cfg_dir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "ux_cfg" });
     defer gpa.free(cfg_dir);
     var env_map: std.process.Environ.Map = .init(gpa);
@@ -2400,26 +2561,25 @@ test "zbit config default show, zbit use, and zbit setup flags" {
     var err_w: std.Io.Writer.Allocating = .init(gpa);
     defer err_w.deinit();
 
-    // Closed-port endpoint: setup still succeeds offline when flags are provided
-    const setup_code = try execSetupCmd(
+    const add_code = try execProviderCmd(
         gpa,
         io,
         &env_map,
+        .add,
+        "local",
         "http://127.0.0.1:9/v1",
         "sk-test-secret",
-        "model-alpha",
-        .low,
+        true,
         ".",
         false,
         &out_w.writer,
         &err_w.writer,
     );
-    try std.testing.expectEqual(serve_mod.ExitCode.ok, setup_code);
-    try std.testing.expect(std.mem.indexOf(u8, out_w.written(), "model-alpha") != null);
+    try std.testing.expectEqual(serve_mod.ExitCode.ok, add_code);
     try std.testing.expect(std.mem.indexOf(u8, out_w.written(), "sk-test-secret") == null);
 
     out_w.clearRetainingCapacity();
-    const use_code = try execUseCmd(gpa, io, &env_map, "model-beta", .high, ".", false, &out_w.writer, &err_w.writer);
+    const use_code = try execModelCmd(gpa, io, &env_map, .use, "model-beta", "local", .high, ".", false, &out_w.writer, &err_w.writer);
     try std.testing.expectEqual(serve_mod.ExitCode.ok, use_code);
     try std.testing.expect(std.mem.indexOf(u8, out_w.written(), "model-beta") != null);
 
@@ -2443,6 +2603,7 @@ test "zbit config default show, zbit use, and zbit setup flags" {
 }
 
 fn parseUpdateArgs(sub_args: []const []const u8) CliParseError!ParsedCommand {
+    if (hasHelpFlag(sub_args)) return .{ .help = .update };
     var check_only = false;
     var force = false;
     var target_version: []const u8 = "";
@@ -2457,14 +2618,14 @@ fn parseUpdateArgs(sub_args: []const []const u8) CliParseError!ParsedCommand {
             force = true;
         } else if (std.mem.eql(u8, a, "--json")) {
             json_mode = true;
-        } else if (std.mem.eql(u8, a, "--version") or std.mem.eql(u8, a, "-v")) {
-            if (i + 1 >= sub_args.len) return error.MissingValue;
-            i += 1;
-            target_version = sub_args[i];
         } else if (std.mem.eql(u8, a, "--repo")) {
             if (i + 1 >= sub_args.len) return error.MissingValue;
             i += 1;
             repo = sub_args[i];
+        } else if (std.mem.startsWith(u8, a, "-")) {
+            return error.InvalidFlag;
+        } else if (target_version.len == 0) {
+            target_version = a;
         } else {
             return error.InvalidFlag;
         }
@@ -3044,7 +3205,7 @@ test "parseCliArgs update flags, compareSemver, release JSON parsing, and SHA256
     const up1 = try parseCliArgs(&.{ "zbit", "update" });
     try std.testing.expect(up1 == .update and !up1.update.check_only and !up1.update.force and !up1.update.json_mode);
 
-    const up2 = try parseCliArgs(&.{ "zbit", "self-update", "--check", "--force", "--version", "v0.2.0", "--repo", "foo/bar", "--json" });
+    const up2 = try parseCliArgs(&.{ "zbit", "-u", "--check", "--force", "v0.2.0", "--repo", "foo/bar", "--json" });
     try std.testing.expect(up2 == .update);
     try std.testing.expect(up2.update.check_only);
     try std.testing.expect(up2.update.force);
@@ -3052,7 +3213,8 @@ test "parseCliArgs update flags, compareSemver, release JSON parsing, and SHA256
     try std.testing.expectEqualStrings("v0.2.0", up2.update.target_version);
     try std.testing.expectEqualStrings("foo/bar", up2.update.repo);
     try std.testing.expectError(error.InvalidFlag, parseCliArgs(&.{ "zbit", "update", "--bogus" }));
-    try std.testing.expectError(error.MissingValue, parseCliArgs(&.{ "zbit", "update", "--version" }));
+    try std.testing.expectError(error.InvalidFlag, parseCliArgs(&.{ "zbit", "update", "--version" }));
+    try std.testing.expectError(error.InvalidFlag, parseCliArgs(&.{ "zbit", "update", "-v" }));
 
     try std.testing.expectEqual(std.math.Order.eq, compareSemver("v0.1.0", "0.1.0"));
     try std.testing.expectEqual(std.math.Order.gt, compareSemver("v0.2.0", "0.1.9"));

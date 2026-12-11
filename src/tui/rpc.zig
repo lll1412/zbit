@@ -143,11 +143,24 @@ pub fn sendConfigSetRpc(l0: std.mem.Allocator, client: *serve.Client, state: *Tu
     state.req_config_set = client.request("config/set", w.written()) catch null;
 }
 
-pub fn sendModelSelectRpc(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState, model_id: []const u8, effort_opt: ?[]const u8) !void {
+pub fn sendModelSelectRpc(
+    l0: std.mem.Allocator,
+    client: *serve.Client,
+    state: *TuiAppState,
+    provider_opt: ?[]const u8,
+    model_id: []const u8,
+    effort_opt: ?[]const u8,
+) !void {
     var w: std.Io.Writer.Allocating = .init(l0);
     defer w.deinit();
     try w.writer.writeAll("{\"model\":");
     try std.json.Stringify.encodeJsonString(model_id, .{}, &w.writer);
+    if (provider_opt) |pid| {
+        if (pid.len > 0) {
+            try w.writer.writeAll(",\"provider\":");
+            try std.json.Stringify.encodeJsonString(pid, .{}, &w.writer);
+        }
+    }
     if (effort_opt) |eff| {
         try w.writer.writeAll(",\"effort\":");
         try std.json.Stringify.encodeJsonString(eff, .{}, &w.writer);
@@ -214,7 +227,9 @@ pub fn sendJobsKillRpc(l0: std.mem.Allocator, client: *serve.Client, state: *Tui
 pub fn sendProviderSetRpc(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState, base_url: []const u8, api_key: ?[]const u8) !void {
     var w: std.Io.Writer.Allocating = .init(l0);
     defer w.deinit();
-    try w.writer.writeAll("{\"base_url\":");
+    try w.writer.writeAll("{\"id\":");
+    try std.json.Stringify.encodeJsonString(state.activeProvider(), .{}, &w.writer);
+    try w.writer.writeAll(",\"base_url\":");
     try std.json.Stringify.encodeJsonString(base_url, .{}, &w.writer);
     if (api_key) |k| {
         try w.writer.writeAll(",\"api_key\":");
@@ -224,6 +239,15 @@ pub fn sendProviderSetRpc(l0: std.mem.Allocator, client: *serve.Client, state: *
     state.req_provider_set = client.request("provider/set", w.written()) catch null;
 }
 
+pub fn sendProviderSelectRpc(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState, provider_id: []const u8) !void {
+    var w: std.Io.Writer.Allocating = .init(l0);
+    defer w.deinit();
+    try w.writer.writeAll("{\"id\":");
+    try std.json.Stringify.encodeJsonString(provider_id, .{}, &w.writer);
+    try w.writer.writeAll(",\"persist\":true,\"refresh\":true}");
+    state.req_provider_select = client.request("provider/select", w.written()) catch null;
+}
+
 pub fn stepConfigField(
     l0: std.mem.Allocator,
     client: *serve.Client,
@@ -231,11 +255,31 @@ pub fn stepConfigField(
     field_id: ?ConfigFieldId,
     delta: i8,
 ) !void {
-    if (field_id == .model and state.models.items.len > 0) {
+    if (field_id == .provider and state.providers.items.len > 0) {
+        const n = state.providers.items.len;
+        state.selected_provider_idx = if (delta > 0) (state.selected_provider_idx + 1) % n else (state.selected_provider_idx + n - 1) % n;
+        const p = state.providers.items[state.selected_provider_idx];
+        state.setActiveProviderBuf(p.id);
+        state.setBaseUrlBuf(p.base_url);
+        state.has_api_key = p.has_api_key;
+        state.panel.setStatusSlot("Switching provider & refreshing models...");
+        try sendProviderSelectRpc(l0, client, state, state.activeProvider());
+    } else if (field_id == .model and state.models.items.len > 0) {
         state.savePrevModelForRollback();
         const n = state.models.items.len;
         state.selected_model_idx = if (delta > 0) (state.selected_model_idx + 1) % n else (state.selected_model_idx + n - 1) % n;
         const m = state.models.items[state.selected_model_idx];
+        if (m.provider_id.len > 0 and !std.mem.eql(u8, m.provider_id, state.activeProvider())) {
+            state.setActiveProviderBuf(m.provider_id);
+            state.syncSelectionToActiveProvider();
+            for (state.providers.items) |p| {
+                if (std.mem.eql(u8, p.id, m.provider_id)) {
+                    state.setBaseUrlBuf(p.base_url);
+                    state.has_api_key = p.has_api_key;
+                    break;
+                }
+            }
+        }
         state.setActiveModelBuf(m.id);
         state.active_context_window = m.context_window;
         state.active_max_output_tokens = m.max_output_tokens;
@@ -244,7 +288,8 @@ pub fn stepConfigField(
         if (!m.supports_reasoning) state.setEffortIdxByStr("off") else if (std.mem.eql(u8, state.panel.currentEffort(), "off")) state.setEffortIdxByStr("high");
         state.refreshCapsSummary();
         state.panel.setStatusSlot("Model switched");
-        try sendModelSelectRpc(l0, client, state, state.activeModel(), state.activeEffortStr());
+        const prov_opt: ?[]const u8 = if (m.provider_id.len > 0) m.provider_id else null;
+        try sendModelSelectRpc(l0, client, state, prov_opt, state.activeModel(), state.activeEffortStr());
     } else if (field_id == .effort and !state.active_supports_reasoning) {
         state.setEffortIdxByStr("off");
         state.panel.setStatusSlot("Reasoning disabled by active model capabilities");
@@ -257,9 +302,9 @@ pub fn stepConfigField(
                 switch (fid) {
                     .model => {
                         state.setActiveModelBuf(state.panel.currentModel());
-                        try sendModelSelectRpc(l0, client, state, state.activeModel(), state.activeEffortStr());
+                        try sendModelSelectRpc(l0, client, state, state.activeProvider(), state.activeModel(), state.activeEffortStr());
                     },
-                    .effort => try sendModelSelectRpc(l0, client, state, state.activeModel(), state.activeEffortStr()),
+                    .effort => try sendModelSelectRpc(l0, client, state, state.activeProvider(), state.activeModel(), state.activeEffortStr()),
                     .theme, .view, .shimmer, .mouse => {
                         const f = state.panel.field(fid);
                         state.setNotice(f.value());
@@ -277,7 +322,8 @@ pub fn stepConfigField(
     }
 }
 
-pub fn applyProviderPayload(state: *TuiAppState, obj: std.json.ObjectMap) void {
+pub fn applyProviderPayload(l0: std.mem.Allocator, state: *TuiAppState, obj: std.json.ObjectMap) void {
+    if (obj.get("id")) |v| if (v == .string and v.string.len > 0) state.setActiveProviderBuf(v.string);
     if (obj.get("base_url")) |v| if (v == .string) state.setBaseUrlBuf(v.string);
     if (obj.get("has_api_key")) |v| if (v == .bool) {
         state.has_api_key = v.bool;
@@ -296,7 +342,33 @@ pub fn applyProviderPayload(state: *TuiAppState, obj: std.json.ObjectMap) void {
         state.active_supports_reasoning = v.bool;
     };
     if (obj.get("effort")) |v| if (v == .string) state.setEffortIdxByStr(v.string);
+    if (obj.get("providers")) |pv| if (pv == .array) {
+        state.clearProviders(l0);
+        for (pv.array.items) |item| {
+            if (item != .object) continue;
+            const pobj = item.object;
+            const pid = if (pobj.get("id")) |iv| if (iv == .string) iv.string else continue else continue;
+            const burl = if (pobj.get("base_url")) |bv| if (bv == .string) bv.string else "" else "";
+            const has_k = if (pobj.get("has_api_key")) |kv| if (kv == .bool) kv.bool else false else false;
+            const is_act = if (pobj.get("is_active")) |av| if (av == .bool) av.bool else false else false;
+            const dup_id = l0.dupe(u8, pid) catch continue;
+            const dup_url = l0.dupe(u8, burl) catch {
+                l0.free(dup_id);
+                continue;
+            };
+            state.providers.append(l0, .{
+                .id = dup_id,
+                .base_url = dup_url,
+                .has_api_key = has_k,
+                .is_active = is_act,
+            }) catch {
+                l0.free(dup_id);
+                l0.free(dup_url);
+            };
+        }
+    };
     if (!state.active_supports_reasoning) state.setEffortIdxByStr("off");
+    state.syncSelectionToActiveProvider();
     state.syncSelectionToActiveModel();
 }
 
@@ -374,15 +446,13 @@ pub fn applyConfigPayload(state: *TuiAppState, obj: std.json.ObjectMap) void {
             setFieldOptionByStr(state.panel.fieldPtr(.compaction_enabled), norm);
         }
     }
-    if (obj.get("trusted")) |v| if (v == .bool) {
-        state.trusted = v.bool;
-    };
     if (obj.get("branch_generation")) |v| if (v == .integer and v.integer >= 0) {
         state.branch_generation = @intCast(v.integer);
     };
 }
 
 pub fn applyModelsPayload(l0: std.mem.Allocator, state: *TuiAppState, obj: std.json.ObjectMap) !void {
+    if (obj.get("active_provider")) |v| if (v == .string and v.string.len > 0) state.setActiveProviderBuf(v.string);
     if (obj.get("active_model")) |v| if (v == .string) state.setActiveModelBuf(v.string);
     if (obj.get("active_effort")) |v| if (v == .string) state.setEffortIdxByStr(v.string);
 
@@ -392,13 +462,18 @@ pub fn applyModelsPayload(l0: std.mem.Allocator, state: *TuiAppState, obj: std.j
             if (item != .object) continue;
             const mobj = item.object;
             const id = if (mobj.get("id")) |iv| if (iv == .string) iv.string else continue else continue;
+            const prov_id = if (mobj.get("provider_id")) |pv| if (pv == .string) pv.string else "" else "";
             const ctx: u32 = if (mobj.get("context_window")) |cv| if (cv == .integer and cv.integer > 0) @intCast(cv.integer) else Telemetry.fallback_model_ctx else Telemetry.fallback_model_ctx;
             const max_out: u32 = if (mobj.get("max_output_tokens")) |ov| if (ov == .integer and ov.integer > 0) @intCast(ov.integer) else Telemetry.fallback_model_out else Telemetry.fallback_model_out;
             const vis: bool = if (mobj.get("supports_vision")) |vv| if (vv == .bool) vv.bool else false else false;
             const reas: bool = if (mobj.get("supports_reasoning")) |rv| if (rv == .bool) rv.bool else false else false;
             const disc: bool = if (mobj.get("discovered")) |dv| if (dv == .bool) dv.bool else false else false;
+            const dup_id = try l0.dupe(u8, id);
+            errdefer l0.free(dup_id);
+            const dup_prov = try l0.dupe(u8, prov_id);
             try state.models.append(l0, .{
-                .id = try l0.dupe(u8, id),
+                .id = dup_id,
+                .provider_id = dup_prov,
                 .context_window = ctx,
                 .max_output_tokens = max_out,
                 .supports_vision = vis,
@@ -407,6 +482,7 @@ pub fn applyModelsPayload(l0: std.mem.Allocator, state: *TuiAppState, obj: std.j
             });
         }
     };
+    state.syncSelectionToActiveProvider();
     state.syncSelectionToActiveModel();
 }
 
@@ -448,10 +524,6 @@ pub fn applyJobsListPayload(l0: std.mem.Allocator, state: *TuiAppState, obj: std
 }
 
 pub fn applyExtListPayload(l0: std.mem.Allocator, state: *TuiAppState, obj: std.json.ObjectMap) !void {
-    if (obj.get("trusted")) |tv| if (tv == .bool) {
-        state.trusted = tv.bool;
-    };
-
     if (obj.get("skills")) |skills_val| if (skills_val == .array) {
         var list: std.ArrayList(AtCandidate) = .empty;
         errdefer {
@@ -908,6 +980,10 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         state.req_provider_set = null;
                         state.panel.setStatusSlot(msg);
                         state.setNotice(msg);
+                    } else if (state.req_provider_select != null and resp_id == state.req_provider_select.?) {
+                        state.req_provider_select = null;
+                        state.panel.setStatusSlot(msg);
+                        state.setNotice(msg);
                     } else if (state.req_model_select != null and resp_id == state.req_model_select.?) {
                         state.req_model_select = null;
                         state.rollbackPrevModel();
@@ -991,11 +1067,20 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         state.panel.setStatusSlot("Config saved");
                     } else if (state.req_provider_get != null and resp_id == state.req_provider_get.?) {
                         state.req_provider_get = null;
-                        applyProviderPayload(state, robj);
+                        applyProviderPayload(l0, state, robj);
+                    } else if (state.req_provider_list != null and resp_id == state.req_provider_list.?) {
+                        state.req_provider_list = null;
+                        applyProviderPayload(l0, state, robj);
+                    } else if (state.req_provider_select != null and resp_id == state.req_provider_select.?) {
+                        state.req_provider_select = null;
+                        if (robj.get("provider")) |pv| if (pv == .object) applyProviderPayload(l0, state, pv.object);
+                        if (robj.get("models_info")) |mv| if (mv == .object) try applyModelsPayload(l0, state, mv.object);
+                        state.panel.setStatusSlot("Provider switched");
+                        state.setNotice(state.activeProvider());
                     } else if (state.req_model_select != null and resp_id == state.req_model_select.?) {
                         state.req_model_select = null;
                         state.has_prev_model = false;
-                        applyProviderPayload(state, robj);
+                        applyProviderPayload(l0, state, robj);
                         state.panel.setStatusSlot("Model updated");
                     } else if (state.req_context_stats != null and resp_id == state.req_context_stats.?) {
                         state.req_context_stats = null;
@@ -1035,7 +1120,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         sendContextStatsRpc(client, state);
                     } else if (state.req_provider_set != null and resp_id == state.req_provider_set.?) {
                         state.req_provider_set = null;
-                        if (robj.get("provider")) |pv| if (pv == .object) applyProviderPayload(state, pv.object);
+                        if (robj.get("provider")) |pv| if (pv == .object) applyProviderPayload(l0, state, pv.object);
                         if (robj.get("models_info")) |mv| if (mv == .object) try applyModelsPayload(l0, state, mv.object);
                         const ok_ref = if (robj.get("refreshed")) |rv| if (rv == .bool) rv.bool else false else false;
                         if (ok_ref) {

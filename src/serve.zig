@@ -634,7 +634,10 @@ pub const RpcDispatcher = struct {
             .config_set => dispatchConfigSet(self, ctx),
             .config_explain => dispatchConfigExplain(self, ctx),
             .provider_get => dispatchProviderGet(self, ctx),
+            .provider_list => dispatchProviderList(self, ctx),
             .provider_set => dispatchProviderSet(self, ctx),
+            .provider_select => dispatchProviderSelect(self, ctx),
+            .provider_remove => dispatchProviderRemove(self, ctx),
             .models_list => dispatchModelsList(self, ctx),
             .models_refresh => dispatchModelsRefresh(self, ctx),
             .model_select => dispatchModelSelect(self, ctx),
@@ -804,8 +807,8 @@ pub fn classifyHeadlessEventExit(ev: agent.Event, auto_approve: bool) ?u8 {
         },
         .tool_end => |te| {
             if (!auto_approve and te.is_error) {
-                if (std.mem.indexOf(u8, te.content, "Untrusted workspace") != null or
-                    std.mem.indexOf(u8, te.content, "[TOOL_DENIED") != null)
+                if (std.mem.indexOf(u8, te.content, "[TOOL_DENIED") != null or
+                    std.mem.indexOf(u8, te.content, "[POLICY_DENIED") != null)
                 {
                     return ExitCode.policy_denied;
                 }
@@ -813,9 +816,7 @@ pub fn classifyHeadlessEventExit(ev: agent.Event, auto_approve: bool) ?u8 {
         },
         .done => |d| {
             if (d.ok) return ExitCode.ok;
-            if (std.mem.indexOf(u8, d.err_msg, "POLICY_DENIED") != null or
-                std.mem.indexOf(u8, d.err_msg, "Untrusted workspace") != null)
-            {
+            if (std.mem.indexOf(u8, d.err_msg, "POLICY_DENIED") != null) {
                 return ExitCode.policy_denied;
             }
             if (std.mem.indexOf(u8, d.err_msg, "outcome_unknown") != null) {
@@ -834,7 +835,7 @@ pub fn classifyHeadlessEventExit(ev: agent.Event, auto_approve: bool) ?u8 {
     return null;
 }
 
-/// 无头执行：非交互审批（ask / 未信任拒绝）立即返回退出码 77（POLICY_DENIED）；stdout/stderr 严格分流。
+/// 无头执行：非交互审批需要拒绝时立即返回退出码 77（POLICY_DENIED）；stdout/stderr 严格分流。
 pub fn runHeadless(
     io: std.Io,
     l0: std.mem.Allocator,
@@ -884,7 +885,7 @@ pub fn runHeadless(
             if (classifyHeadlessEventExit(ev, opts.auto_approve)) |code| {
                 exit_code = code;
                 if (code == ExitCode.policy_denied) {
-                    try stderr.interface.writeAll("[policy_denied] non-interactive approval or workspace trust required (exit 77)\n");
+                    try stderr.interface.writeAll("[policy_denied] non-interactive approval required (exit 77)\n");
                     try stderr.interface.flush();
                     try session.pushCommand(.interrupt);
                 }
@@ -1019,7 +1020,10 @@ const RpcMethod = enum {
     config_set,
     config_explain,
     provider_get,
+    provider_list,
     provider_set,
+    provider_select,
+    provider_remove,
     models_list,
     models_refresh,
     model_select,
@@ -1055,7 +1059,11 @@ const RPC_METHOD_MAP = std.StaticStringMap(RpcMethod).initComptime(.{
     .{ "config/set", .config_set },
     .{ "config/explain", .config_explain },
     .{ "provider/get", .provider_get },
+    .{ "provider/list", .provider_list },
     .{ "provider/set", .provider_set },
+    .{ "provider/upsert", .provider_set },
+    .{ "provider/select", .provider_select },
+    .{ "provider/remove", .provider_remove },
     .{ "models/list", .models_list },
     .{ "models/refresh", .models_refresh },
     .{ "model/select", .model_select },
@@ -1422,7 +1430,9 @@ fn dispatchSessionStateGet(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchRe
 fn dispatchConfigGet(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
     var w: std.Io.Writer.Allocating = .init(ctx.l0);
     defer w.deinit();
-    try w.writer.writeAll("{\"model\":");
+    try w.writer.writeAll("{\"provider\":");
+    try std.json.Stringify.encodeJsonString(self.session.ext.config.active_provider, .{}, &w.writer);
+    try w.writer.writeAll(",\"model\":");
     try std.json.Stringify.encodeJsonString(self.session.cfg.model, .{}, &w.writer);
     try w.writer.writeAll(",\"endpoint\":");
     try std.json.Stringify.encodeJsonString(self.session.cfg.endpoint_url, .{}, &w.writer);
@@ -1430,14 +1440,13 @@ fn dispatchConfigGet(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
     try w.writer.writeAll(",\"fields\":");
     try self.session.ext.config.writeConfigDescriptorFieldsJson(&w.writer);
     try w.writer.print(
-        ",\"context_window\":{d},\"max_steps_per_turn\":{d},\"max_tokens_output\":{d},\"supports_vision\":{},\"supports_reasoning\":{},\"trusted\":{},\"branch_generation\":{d},\"unknown_calls\":",
+        ",\"context_window\":{d},\"max_steps_per_turn\":{d},\"max_tokens_output\":{d},\"supports_vision\":{},\"supports_reasoning\":{},\"branch_generation\":{d},\"unknown_calls\":",
         .{
             self.session.cfg.context_window,
             self.session.cfg.max_steps_per_turn,
             self.session.active_max_output_tokens,
             self.session.active_supports_vision,
             self.session.active_supports_reasoning,
-            self.session.ext.trusted,
             self.session.branch_generation,
         },
     );
@@ -1513,26 +1522,40 @@ fn dispatchProviderGet(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult
     return rpcOk(ctx.l0, ctx.id, res_json);
 }
 
+fn dispatchProviderList(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
+    const res_json = try self.session.listProvidersJson(ctx.l0);
+    defer ctx.l0.free(res_json);
+    return rpcOk(ctx.l0, ctx.id, res_json);
+}
+
 fn dispatchProviderSet(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
     if (!self.role.canMutate()) {
         return rpcErr(ctx.l0, ctx.id, RpcErrorCode.policy_denied, "observer cannot modify provider");
     }
+    const provider_id_opt = getStringParam(ctx.params, "id") orelse getStringParam(ctx.params, "provider");
     const base_url = getStringParam(ctx.params, "base_url") orelse getStringParam(ctx.params, "endpoint") orelse {
         return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "missing base_url");
     };
     const api_key = getStringParam(ctx.params, "api_key");
+    const set_default = getBoolParam(ctx.params, "set_default") orelse getBoolParam(ctx.params, "default") orelse false;
     const persist = getBoolParam(ctx.params, "persist") orelse true;
     const do_refresh = getBoolParam(ctx.params, "refresh") orelse true;
 
-    self.session.setProvider(base_url, api_key, persist) catch |err| {
+    self.session.upsertProvider(provider_id_opt, base_url, api_key, if (set_default) false else persist) catch |err| {
         return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, @errorName(err));
     };
+    const eff_id = if (provider_id_opt) |pid| std.mem.trim(u8, pid, " \t\r\n") else self.session.ext.config.active_provider;
+    if (set_default and eff_id.len > 0) {
+        self.session.selectProvider(eff_id, persist) catch |err| {
+            return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, @errorName(err));
+        };
+    }
 
     var refreshed = false;
     var discovered_count: usize = 0;
     var refresh_err_name: ?[]const u8 = null;
     if (do_refresh) {
-        if (self.session.refreshModels()) |cnt| {
+        if (self.session.refreshModelsForProvider(if (eff_id.len > 0) eff_id else null)) |cnt| {
             refreshed = true;
             discovered_count = cnt;
         } else |err| {
@@ -1556,6 +1579,69 @@ fn dispatchProviderSet(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult
     return rpcOk(ctx.l0, ctx.id, w.written());
 }
 
+fn dispatchProviderSelect(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
+    if (!self.role.canMutate()) {
+        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.policy_denied, "observer cannot select provider");
+    }
+    const provider_id = getStringParam(ctx.params, "id") orelse getStringParam(ctx.params, "provider") orelse {
+        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "missing id");
+    };
+    const persist = getBoolParam(ctx.params, "persist") orelse true;
+    const do_refresh = getBoolParam(ctx.params, "refresh") orelse true;
+
+    self.session.selectProvider(provider_id, persist) catch |err| {
+        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, @errorName(err));
+    };
+
+    var refreshed = false;
+    var discovered_count: usize = 0;
+    var refresh_err_name: ?[]const u8 = null;
+    if (do_refresh) {
+        if (self.session.refreshModelsForProvider(provider_id)) |cnt| {
+            refreshed = true;
+            discovered_count = cnt;
+        } else |err| {
+            refresh_err_name = @errorName(err);
+        }
+    }
+
+    const prov_json = try self.session.getProviderJson(ctx.l0);
+    defer ctx.l0.free(prov_json);
+    const models_json = try self.session.listModelsJson(ctx.l0);
+    defer ctx.l0.free(models_json);
+
+    var w: std.Io.Writer.Allocating = .init(ctx.l0);
+    defer w.deinit();
+    try w.writer.print("{{\"ok\":true,\"refreshed\":{},\"discovered_count\":{d}", .{ refreshed, discovered_count });
+    if (refresh_err_name) |ename| {
+        try w.writer.writeAll(",\"refresh_error\":");
+        try std.json.Stringify.encodeJsonString(ename, .{}, &w.writer);
+    }
+    try w.writer.print(",\"provider\":{s},\"models_info\":{s}}}", .{ prov_json, models_json });
+    return rpcOk(ctx.l0, ctx.id, w.written());
+}
+
+fn dispatchProviderRemove(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
+    if (!self.role.canMutate()) {
+        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.policy_denied, "observer cannot remove provider");
+    }
+    const provider_id = getStringParam(ctx.params, "id") orelse getStringParam(ctx.params, "provider") orelse {
+        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "missing id");
+    };
+    const persist = getBoolParam(ctx.params, "persist") orelse true;
+    self.session.removeProvider(provider_id, persist) catch |err| {
+        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, @errorName(err));
+    };
+    const prov_json = try self.session.getProviderJson(ctx.l0);
+    defer ctx.l0.free(prov_json);
+    const models_json = try self.session.listModelsJson(ctx.l0);
+    defer ctx.l0.free(models_json);
+    var w: std.Io.Writer.Allocating = .init(ctx.l0);
+    defer w.deinit();
+    try w.writer.print("{{\"ok\":true,\"provider\":{s},\"models_info\":{s}}}", .{ prov_json, models_json });
+    return rpcOk(ctx.l0, ctx.id, w.written());
+}
+
 fn dispatchModelsList(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
     const res_json = try self.session.listModelsJson(ctx.l0);
     defer ctx.l0.free(res_json);
@@ -1566,7 +1652,8 @@ fn dispatchModelsRefresh(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResu
     if (!self.role.canMutate()) {
         return rpcErr(ctx.l0, ctx.id, RpcErrorCode.policy_denied, "observer cannot refresh models");
     }
-    _ = self.session.refreshModels() catch |err| {
+    const provider_opt = getStringParam(ctx.params, "provider") orelse getStringParam(ctx.params, "id");
+    _ = self.session.refreshModelsForProvider(provider_opt) catch |err| {
         return rpcErr(ctx.l0, ctx.id, RpcErrorCode.internal_error, @errorName(err));
     };
     const res_json = try self.session.listModelsJson(ctx.l0);
@@ -1578,6 +1665,7 @@ fn dispatchModelSelect(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult
     if (!self.role.canMutate()) {
         return rpcErr(ctx.l0, ctx.id, RpcErrorCode.policy_denied, "observer cannot select model");
     }
+    const provider_opt = getStringParam(ctx.params, "provider");
     const model_id = getStringParam(ctx.params, "model") orelse {
         return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "missing model");
     };
@@ -1586,7 +1674,7 @@ fn dispatchModelSelect(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult
     else
         null;
     const persist = getBoolParam(ctx.params, "persist") orelse true;
-    self.session.selectModel(model_id, eff_opt, persist) catch |err| {
+    self.session.selectModelForProvider(provider_opt, model_id, eff_opt, persist) catch |err| {
         return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, @errorName(err));
     };
     const res_json = try self.session.getProviderJson(ctx.l0);
@@ -2135,7 +2223,7 @@ test "RBAC enforcement, client_op_id idempotency dedup, state fence, and handler
     const gpa = std.testing.allocator;
 
     const allocs = mem_mod.Allocators.init(gpa);
-    var ext = try agent.ExtManager.load(gpa, io, "/tmp/zbit_rbac", true, .{});
+    var ext = try agent.ExtManager.load(gpa, io, "/tmp/zbit_rbac", .{});
     defer ext.deinit();
     var reg = try agent.Registry.init(gpa, false);
     defer reg.deinit();
@@ -2249,7 +2337,7 @@ test "Non-interactive headless returns exit code 77 on ask approval and redacts 
         .payload = .{ .tool_end = .{
             .call_id = "c1",
             .name = "bash",
-            .content = "Untrusted workspace: mutating tools disabled until approved.",
+            .content = "[TOOL_DENIED] bash blocked by global deny policy.",
             .is_error = true,
         } },
     };
@@ -2292,7 +2380,7 @@ test "In-process Tracer Bullet: UnixSocketPair -> serve -> agent -> llm -> mock 
     };
 
     const allocs = mem_mod.Allocators.init(gpa);
-    var ext = try agent.ExtManager.load(gpa, io, ".zig-cache", true, .{});
+    var ext = try agent.ExtManager.load(gpa, io, ".zig-cache", .{});
     defer ext.deinit();
     var reg = try agent.Registry.init(gpa, false);
     defer reg.deinit();
@@ -2405,7 +2493,7 @@ test "RPC provider/get, provider/set, models/refresh, models/list, model/select 
     var mock: RpcProviderMock = .{ .io = io, .server = server, .count = 2, .payload = models_payload };
 
     const allocs = mem_mod.Allocators.init(gpa);
-    var ext = try agent.ExtManager.load(gpa, io, ".zig-cache", true, .{});
+    var ext = try agent.ExtManager.load(gpa, io, ".zig-cache", .{});
     defer ext.deinit();
     var reg = try agent.Registry.init(gpa, false);
     defer reg.deinit();
@@ -2602,7 +2690,7 @@ test "RPC session/turns (read-only) and enhanced session/rewind return rewound_p
     }
 
     const allocs = mem_mod.Allocators.init(gpa);
-    var ext = try agent.ExtManager.load(gpa, io, ".zig-cache", true, .{});
+    var ext = try agent.ExtManager.load(gpa, io, ".zig-cache", .{});
     defer ext.deinit();
     var reg = try agent.Registry.init(gpa, false);
     defer reg.deinit();
@@ -2681,7 +2769,7 @@ test "RPC session/resume resolves unique ID suffix or title and rejects nonexist
     }
 
     const allocs = mem_mod.Allocators.init(gpa);
-    var ext = try agent.ExtManager.load(gpa, io, ".zig-cache", true, .{});
+    var ext = try agent.ExtManager.load(gpa, io, ".zig-cache", .{});
     defer ext.deinit();
     var reg = try agent.Registry.init(gpa, false);
     defer reg.deinit();
@@ -2735,7 +2823,7 @@ test "RPC session/rewind blocks no-op rewind and restores abandoned branch via r
     }
 
     const allocs = mem_mod.Allocators.init(gpa);
-    var ext = try agent.ExtManager.load(gpa, io, ".zig-cache", true, .{});
+    var ext = try agent.ExtManager.load(gpa, io, ".zig-cache", .{});
     defer ext.deinit();
     var reg = try agent.Registry.init(gpa, false);
     defer reg.deinit();
@@ -2795,7 +2883,7 @@ test "RPC question/respond cancelled flag, config/get unknown_calls, and outcome
     }
 
     const allocs = mem_mod.Allocators.init(gpa);
-    var ext = try agent.ExtManager.load(gpa, io, ".zig-cache", true, .{});
+    var ext = try agent.ExtManager.load(gpa, io, ".zig-cache", .{});
     defer ext.deinit();
     var reg = try agent.Registry.init(gpa, false);
     defer reg.deinit();
@@ -2844,7 +2932,7 @@ test "P1 session/context_stats, config/explain, and approval_resolved / cache_re
     const gpa = std.testing.allocator;
 
     const allocs = mem_mod.Allocators.init(gpa);
-    var ext = try agent.ExtManager.load(gpa, io, ".zig-cache", true, .{});
+    var ext = try agent.ExtManager.load(gpa, io, ".zig-cache", .{});
     defer ext.deinit();
     var reg = try agent.Registry.init(gpa, false);
     defer reg.deinit();
@@ -2883,4 +2971,56 @@ test "P1 session/context_stats, config/explain, and approval_resolved / cache_re
     defer gpa.free(ev_cr);
     try std.testing.expect(std.mem.indexOf(u8, ev_cr, "\"type\":\"cache_regression\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, ev_cr, "\"expected_sha256\":\"abab") != null);
+}
+
+test "multi-provider RPC provider/upsert, provider/list, provider/select, provider/remove, and cross-provider model/select" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try agent.ExtManager.load(gpa, io, ".zig-cache", .{});
+    defer ext.deinit();
+    var reg = try agent.Registry.init(gpa, false);
+    defer reg.deinit();
+    const session = try agent.Session.create(&allocs, io, .{ .endpoint_url = "http://127.0.0.1:1/v1" }, &ext, &reg);
+    defer session.deinit();
+
+    var hub = SubscriptionHub.init(gpa, io, 8);
+    defer hub.deinit();
+    var admin: RpcDispatcher = .{ .session = session, .hub = &hub, .role = .admin };
+
+    const up1 = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"provider/upsert\",\"params\":{\"id\":\"local\",\"base_url\":\"http://127.0.0.1:3425/v1\",\"api_key\":\"sk-loc\",\"persist\":false,\"refresh\":false}}");
+    defer gpa.free(up1.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, up1.response_json, "\"id\":\"local\"") != null);
+
+    const up2 = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"provider/upsert\",\"params\":{\"id\":\"deepseek\",\"base_url\":\"https://api.deepseek.com/v1\",\"api_key\":\"sk-ds\",\"persist\":false,\"refresh\":false}}");
+    defer gpa.free(up2.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, up2.response_json, "\"id\":\"deepseek\"") != null);
+
+    try session.ext.config.upsertDiscoveredModelForProvider("local", "openai/gpt-6.2-astra", 262_144, 32_768, true, true);
+    try session.ext.config.upsertDiscoveredModelForProvider("deepseek", "deepseek-reasoner", 131_072, 16_384, false, true);
+
+    const plist = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"provider/list\",\"params\":{}}");
+    defer gpa.free(plist.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, plist.response_json, "\"deepseek\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plist.response_json, "\"local\"") != null);
+
+    const msel = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"model/select\",\"params\":{\"provider\":\"deepseek\",\"model\":\"deepseek-reasoner\",\"effort\":\"high\",\"persist\":false}}");
+    defer gpa.free(msel.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, msel.response_json, "\"id\":\"deepseek\"") != null);
+    try std.testing.expectEqualStrings("https://api.deepseek.com/v1", session.cfg.endpoint_url);
+    try std.testing.expectEqualStrings("sk-ds", session.cfg.api_key);
+    try std.testing.expectEqualStrings("deepseek-reasoner", session.cfg.model);
+
+    // Selecting slash-containing model under `local` via provider/select + model/select keeps model ID intact
+    const msel2 = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"model/select\",\"params\":{\"provider\":\"local\",\"model\":\"openai/gpt-6.2-astra\",\"persist\":false}}");
+    defer gpa.free(msel2.response_json);
+    try std.testing.expectEqualStrings("local", session.ext.config.active_provider);
+    try std.testing.expectEqualStrings("openai/gpt-6.2-astra", session.cfg.model);
+    try std.testing.expectEqualStrings("http://127.0.0.1:3425/v1", session.cfg.endpoint_url);
+    try std.testing.expectEqualStrings("sk-loc", session.cfg.api_key);
+
+    const prem = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"provider/remove\",\"params\":{\"id\":\"deepseek\",\"persist\":false}}");
+    defer gpa.free(prem.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, prem.response_json, "\"deepseek\"") == null);
 }

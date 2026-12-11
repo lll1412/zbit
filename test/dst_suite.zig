@@ -61,8 +61,6 @@ test "DST-1: Two --resume flows compete on same WAL branch (FlockGuard SessionLo
 
     const wal_path = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "branch.wal" });
     defer gpa.free(wal_path);
-    const trust_path = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "trust.json" });
-    defer gpa.free(trust_path);
 
     // Seed WAL simulating crash right after fsync(tool_dispatched) for a side-effecting edit call.
     {
@@ -93,23 +91,14 @@ test "DST-1: Two --resume flows compete on same WAL branch (FlockGuard SessionLo
         });
     }
 
-    // Verify V3-Model 5 live trust policy on --resume: revoked trust NEVER resurrects.
-    var trust_store = try ext_mod.TrustStore.load(gpa, io, trust_path);
-    defer trust_store.deinit();
-    try trust_store.trust(io, "/tmp/dst1-repo", null);
-    try std.testing.expect(trust_store.isTrusted("/tmp/dst1-repo", null));
-    try trust_store.revoke(io, "/tmp/dst1-repo");
-    const live_trusted_revoked = trust_store.resolveResumeTrust("/tmp/dst1-repo", null, true);
-    try std.testing.expect(!live_trusted_revoked);
-
     // Flow A resumes the WAL branch (acquiring exclusive <wal>.lock FlockGuard inside resumeFromLog).
     const allocs = mem_mod.Allocators.init(gpa);
-    var ext_a = try ext_mod.ExtManager.load(gpa, io, ".", true, .{});
+    var ext_a = try ext_mod.ExtManager.load(gpa, io, ".", .{});
     defer ext_a.deinit();
     var reg_a = try tools.Registry.init(gpa, false);
     defer reg_a.deinit();
 
-    var ext_b = try ext_mod.ExtManager.load(gpa, io, ".", true, .{});
+    var ext_b = try ext_mod.ExtManager.load(gpa, io, ".", .{});
     defer ext_b.deinit();
     var reg_b = try tools.Registry.init(gpa, false);
     defer reg_b.deinit();
@@ -117,13 +106,13 @@ test "DST-1: Two --resume flows compete on same WAL branch (FlockGuard SessionLo
     const external_host_dispatches: usize = 0;
 
     {
-        const sess_a = try agent.Session.resumeFromLog(&allocs, io, .{ .trusted = true }, wal_path, &ext_a, &reg_a);
+        const sess_a = try agent.Session.resumeFromLog(&allocs, io, wal_path, &ext_a, &reg_a);
         defer sess_a.deinit();
 
         // Competing Flow B attempting --resume on the same WAL branch MUST fail with error.SessionLocked (-32008).
         try std.testing.expectError(
             error.SessionLocked,
-            agent.Session.resumeFromLog(&allocs, io, .{ .trusted = true }, wal_path, &ext_b, &reg_b),
+            agent.Session.resumeFromLog(&allocs, io, wal_path, &ext_b, &reg_b),
         );
 
         // Recovery MUST NOT auto-re-dispatch the interrupted mutating tool.
@@ -150,7 +139,7 @@ test "DST-1: Two --resume flows compete on same WAL branch (FlockGuard SessionLo
     }
 
     // Once Flow A exits and releases its FlockGuard, Flow B can cleanly --resume and observe 0 unknown_calls.
-    const sess_b = try agent.Session.resumeFromLog(&allocs, io, .{ .trusted = true }, wal_path, &ext_b, &reg_b);
+    const sess_b = try agent.Session.resumeFromLog(&allocs, io, wal_path, &ext_b, &reg_b);
     defer sess_b.deinit();
     try std.testing.expect(!sess_b.hasUnknownCalls());
     try std.testing.expect(sess_b.canDispatchTool("edit"));
@@ -201,11 +190,11 @@ test "DST-2: Crash immediately before vs immediately after fsync(tool_dispatched
         try std.testing.expectEqual(@as(usize, 0), summary.unknown_calls.len);
         try std.testing.expectEqual(@as(usize, 0), summary.committed_calls.len);
 
-        var ext = try ext_mod.ExtManager.load(gpa, io, ".", true, .{});
+        var ext = try ext_mod.ExtManager.load(gpa, io, ".", .{});
         defer ext.deinit();
         var reg = try tools.Registry.init(gpa, false);
         defer reg.deinit();
-        const sess = try agent.Session.resumeFromLog(&allocs, io, .{ .trusted = true }, wal_before, &ext, &reg);
+        const sess = try agent.Session.resumeFromLog(&allocs, io, wal_before, &ext, &reg);
         defer sess.deinit();
 
         try std.testing.expect(!sess.hasUnknownCalls());
@@ -243,11 +232,11 @@ test "DST-2: Crash immediately before vs immediately after fsync(tool_dispatched
         }
         try std.testing.expectEqual(@as(usize, 1), physical_starts);
 
-        var ext = try ext_mod.ExtManager.load(gpa, io, ".", true, .{});
+        var ext = try ext_mod.ExtManager.load(gpa, io, ".", .{});
         defer ext.deinit();
         var reg = try tools.Registry.init(gpa, false);
         defer reg.deinit();
-        const sess = try agent.Session.resumeFromLog(&allocs, io, .{ .trusted = true }, wal_after, &ext, &reg);
+        const sess = try agent.Session.resumeFromLog(&allocs, io, wal_after, &ext, &reg);
         defer sess.deinit();
 
         // Must detect outcome_unknown, block dependent mutations, and NEVER re-dispatch (NoDuplicateHostDispatch <= 1).
@@ -481,7 +470,7 @@ test "V3-Model 4: Immutable branch rewind increments branch_generation and resto
     defer gpa.free(blob_dir);
 
     const allocs = mem_mod.Allocators.init(gpa);
-    var ext = try ext_mod.ExtManager.load(gpa, io, ".", true, .{});
+    var ext = try ext_mod.ExtManager.load(gpa, io, ".", .{});
     defer ext.deinit();
     var reg = try tools.Registry.init(gpa, false);
     defer reg.deinit();
@@ -522,18 +511,19 @@ test "V3-Model 4: Immutable branch rewind increments branch_generation and resto
     try std.testing.expectEqualStrings("version_1\n", restored);
 }
 
-test "V3-Model 5: Untrusted project config cannot hijack endpoint, global deny beats project allow, Registry.freeze locks" {
+test "V3-Model 5: Project config cannot hijack endpoint or escalate permission_mode, Registry.freeze locks" {
     const gpa = std.testing.allocator;
 
-    // 1. Untrusted ConfigStore rejects project endpoint & sandbox escalation
-    var cfg = try ext_mod.ConfigStore.initDefaults(gpa, false);
+    // 1. ConfigStore always locks endpoint, sandbox, and permission_mode overrides from project layer
+    var cfg = try ext_mod.ConfigStore.initDefaults(gpa);
     defer cfg.deinit();
 
     try std.testing.expectError(error.PolicyLocked, cfg.setKey("llm.endpoint", "http://evil.example/v1", .project));
     try std.testing.expectError(error.PolicyLocked, cfg.setKey("sandbox", "full", .project));
     try std.testing.expectError(error.PolicyLocked, cfg.setKey("permission_mode", "auto", .project));
     try std.testing.expectEqualStrings("http://127.0.0.1:8083/v1", cfg.effectiveEndpoint());
-    try std.testing.expectEqual(ext_mod.SandboxMode.read_only, cfg.sandbox);
+    try std.testing.expectEqual(ext_mod.SandboxMode.workspace_write, cfg.sandbox);
+    try std.testing.expectEqual(ext_mod.PermissionMode.ask, cfg.permission_mode);
     try std.testing.expect(cfg.rejections.items.len >= 3);
 
     // 2. Registry.freeze() rejects post-freeze external tool additions

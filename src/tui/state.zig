@@ -370,8 +370,16 @@ pub const StreamPacer = struct {
     }
 };
 
+pub const ProviderInfo = struct {
+    id: []u8,
+    base_url: []u8,
+    has_api_key: bool,
+    is_active: bool,
+};
+
 pub const DiscoveredModelInfo = struct {
     id: []u8,
+    provider_id: []u8,
     context_window: u32,
     max_output_tokens: u32,
     supports_vision: bool,
@@ -498,7 +506,6 @@ pub const TuiAppState = struct {
     shimmer_enabled: bool = true,
     shimmer_phase: u32 = 0,
     branch_generation: u32 = 0,
-    trusted: bool = false,
     ctx_pct: u32 = 0,
     kv_pct: u32 = 0,
     tok_per_sec: u32 = 0,
@@ -543,6 +550,7 @@ pub const TuiAppState = struct {
     workspace_abs_len: usize = 0,
 
     // Live provider & model discovery state (updated via RPC)
+    providers: std.ArrayList(ProviderInfo) = .empty,
     models: std.ArrayList(DiscoveredModelInfo) = .empty,
     jobs: std.ArrayList(TrackedJobInfo) = .empty,
     sessions: std.ArrayList(SessionInfo) = .empty,
@@ -550,6 +558,9 @@ pub const TuiAppState = struct {
     custom_commands: std.ArrayList(CustomCommandItem) = .empty,
     loaded_rules: std.ArrayList(RuleHookSummary) = .empty,
     ctx_telemetry: ContextTelemetry = .{},
+    selected_provider_idx: usize = 0,
+    active_provider_buf: [64]u8 = @splat(0),
+    active_provider_len: usize = 0,
     selected_model_idx: usize = 0,
     active_model_buf: [128]u8 = @splat(0),
     active_model_len: usize = 0,
@@ -580,7 +591,9 @@ pub const TuiAppState = struct {
     req_config_set: ?u64 = null,
     req_config_explain: ?u64 = null,
     req_provider_get: ?u64 = null,
+    req_provider_list: ?u64 = null,
     req_provider_set: ?u64 = null,
+    req_provider_select: ?u64 = null,
     req_models_list: ?u64 = null,
     req_models_refresh: ?u64 = null,
     req_model_select: ?u64 = null,
@@ -608,6 +621,7 @@ pub const TuiAppState = struct {
             .theme_mode = resolveTheme(panel.currentTheme(), no_color),
             .panel = panel,
         };
+        s.setActiveProviderBuf("default");
         s.setActiveModelBuf(DefaultStrings.model);
         s.setBaseUrlBuf(DefaultStrings.base_url);
         s.refreshCapsSummary();
@@ -630,6 +644,8 @@ pub const TuiAppState = struct {
         self.clearJobs(alloc);
         self.jobs.deinit(alloc);
         self.fold_overrides.deinit(alloc);
+        self.clearProviders(alloc);
+        self.providers.deinit(alloc);
         self.clearModels(alloc);
         self.models.deinit(alloc);
         self.clearAtCandidates(alloc);
@@ -815,8 +831,40 @@ pub const TuiAppState = struct {
         self.history_idx = null;
     }
 
+    pub fn clearProviders(self: *TuiAppState, alloc: std.mem.Allocator) void {
+        for (self.providers.items) |p| {
+            alloc.free(p.id);
+            alloc.free(p.base_url);
+        }
+        self.providers.clearRetainingCapacity();
+    }
+
+    pub fn setActiveProviderBuf(self: *TuiAppState, id: []const u8) void {
+        const len = @min(id.len, self.active_provider_buf.len);
+        @memcpy(self.active_provider_buf[0..len], id[0..len]);
+        self.active_provider_len = len;
+    }
+
+    pub fn activeProvider(self: *const TuiAppState) []const u8 {
+        return if (self.active_provider_len > 0) self.active_provider_buf[0..self.active_provider_len] else "default";
+    }
+
+    pub fn syncSelectionToActiveProvider(self: *TuiAppState) void {
+        const cur = self.activeProvider();
+        for (self.providers.items, 0..) |p, idx| {
+            if (std.mem.eql(u8, p.id, cur)) {
+                self.selected_provider_idx = idx;
+                return;
+            }
+        }
+        self.selected_provider_idx = 0;
+    }
+
     pub fn clearModels(self: *TuiAppState, alloc: std.mem.Allocator) void {
-        for (self.models.items) |m| alloc.free(m.id);
+        for (self.models.items) |m| {
+            alloc.free(m.id);
+            alloc.free(m.provider_id);
+        }
         self.models.clearRetainingCapacity();
     }
 
@@ -874,17 +922,33 @@ pub const TuiAppState = struct {
 
     pub fn syncSelectionToActiveModel(self: *TuiAppState) void {
         const cur = self.activeModel();
+        const cur_prov = self.activeProvider();
+        var fallback_idx: ?usize = null;
         for (self.models.items, 0..) |m, idx| {
             if (std.mem.eql(u8, m.id, cur)) {
-                self.selected_model_idx = idx;
-                self.active_context_window = m.context_window;
-                self.active_max_output_tokens = m.max_output_tokens;
-                self.active_supports_vision = m.supports_vision;
-                self.active_supports_reasoning = m.supports_reasoning;
-                if (!m.supports_reasoning) self.setEffortIdxByStr("off");
-                self.refreshCapsSummary();
-                return;
+                if (m.provider_id.len == 0 or std.mem.eql(u8, m.provider_id, cur_prov)) {
+                    self.selected_model_idx = idx;
+                    self.active_context_window = m.context_window;
+                    self.active_max_output_tokens = m.max_output_tokens;
+                    self.active_supports_vision = m.supports_vision;
+                    self.active_supports_reasoning = m.supports_reasoning;
+                    if (!m.supports_reasoning) self.setEffortIdxByStr("off");
+                    self.refreshCapsSummary();
+                    return;
+                }
+                if (fallback_idx == null) fallback_idx = idx;
             }
+        }
+        if (fallback_idx) |idx| {
+            const m = self.models.items[idx];
+            self.selected_model_idx = idx;
+            self.active_context_window = m.context_window;
+            self.active_max_output_tokens = m.max_output_tokens;
+            self.active_supports_vision = m.supports_vision;
+            self.active_supports_reasoning = m.supports_reasoning;
+            if (!m.supports_reasoning) self.setEffortIdxByStr("off");
+            self.refreshCapsSummary();
+            return;
         }
         self.selected_model_idx = 0;
         self.refreshCapsSummary();
@@ -1015,16 +1079,54 @@ pub fn collectSlashArgOptions(
 ) ![]const SlashArgOption {
     var out: std.ArrayList(SlashArgOption) = .empty;
     switch (ctx.cmd_id) {
+        .provider => {
+            for (state.providers.items) |p| {
+                if (ctx.query.len > 0 and
+                    std.mem.indexOf(u8, p.id, ctx.query) == null and
+                    std.mem.indexOf(u8, p.base_url, ctx.query) == null)
+                {
+                    continue;
+                }
+                const meta = try alloc.print("{s} · {s}", .{
+                    if (p.has_api_key) "key" else "no-key",
+                    p.base_url,
+                });
+                try out.append(alloc, .{
+                    .value = p.id,
+                    .label = p.id,
+                    .detail = p.base_url,
+                    .right_meta = meta,
+                    .is_active = std.mem.eql(u8, p.id, state.activeProvider()),
+                });
+            }
+        },
         .model => {
             if (state.models.items.len > 0) {
+                const act_prov = state.activeProvider();
                 for (state.models.items) |m| {
-                    if (ctx.query.len > 0 and std.mem.indexOf(u8, m.id, ctx.query) == null) continue;
+                    const has_prov = m.provider_id.len > 0;
+                    const qual = if (has_prov)
+                        try alloc.print("{s}/{s}", .{ m.provider_id, m.id })
+                    else
+                        m.id;
+                    if (ctx.query.len > 0 and
+                        std.mem.indexOf(u8, m.id, ctx.query) == null and
+                        std.mem.indexOf(u8, m.provider_id, ctx.query) == null and
+                        std.mem.indexOf(u8, qual, ctx.query) == null)
+                    {
+                        continue;
+                    }
                     const detail = try alloc.print("ctx {d}k · out {d}k", .{ m.context_window / 1000, m.max_output_tokens / 1000 });
+                    const meta = if (has_prov)
+                        try alloc.print("{s} · {d}k/{d}k", .{ m.provider_id, m.context_window / 1000, m.max_output_tokens / 1000 })
+                    else
+                        "";
                     try out.append(alloc, .{
-                        .value = m.id,
+                        .value = qual,
                         .label = m.id,
                         .detail = detail,
-                        .is_active = std.mem.eql(u8, m.id, state.activeModel()),
+                        .right_meta = meta,
+                        .is_active = std.mem.eql(u8, m.id, state.activeModel()) and (!has_prov or std.mem.eql(u8, m.provider_id, act_prov)),
                     });
                 }
             } else {

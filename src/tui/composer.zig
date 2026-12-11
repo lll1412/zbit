@@ -21,6 +21,7 @@ pub const SlashDomain = enum {
 };
 
 pub const SlashCommandId = enum {
+    provider,
     model,
     thinking,
     permissions,
@@ -50,8 +51,9 @@ pub const SlashCommandSpec = struct {
 };
 
 pub const BUILTIN_SLASH_COMMANDS = [_]SlashCommandSpec{
-    // 模型与运行态 (5)
-    .{ .id = .model, .name = "model", .args_hint = "<alias>", .domain = .model_runtime, .summary = "Switch active model profile" },
+    // 模型与运行态 (6)
+    .{ .id = .provider, .name = "provider", .args_hint = "[id]", .domain = .model_runtime, .summary = "Switch active LLM provider" },
+    .{ .id = .model, .name = "model", .args_hint = "<[provider/]model>", .domain = .model_runtime, .summary = "Switch active model profile" },
     .{ .id = .thinking, .name = "thinking", .alias = "effort", .args_hint = "<off|low|medium|high|xhigh>", .domain = .model_runtime, .summary = "Set reasoning effort level" },
     .{ .id = .permissions, .name = "permissions", .args_hint = "<ask|auto|full-access>", .domain = .model_runtime, .summary = "Switch permission mode (ask/auto/full-access)" },
     .{ .id = .config, .name = "config", .alias = "settings", .args_hint = "[set|explain]", .domain = .model_runtime, .summary = "Open 5-tab config & policy panel" },
@@ -488,17 +490,18 @@ pub const ConfigGroup = enum {
 };
 
 pub const ConfigFieldId = enum(usize) {
-    provider_base_url = 0,
-    provider_api_key = 1,
-    model = 2,
-    effort = 3,
-    compaction_enabled = 4,
-    theme = 5,
-    view = 6,
-    shimmer = 7,
-    mouse = 8,
-    running_queue_mode = 9,
-    permission_mode = 10,
+    provider = 0,
+    provider_base_url = 1,
+    provider_api_key = 2,
+    model = 3,
+    effort = 4,
+    compaction_enabled = 5,
+    theme = 6,
+    view = 7,
+    shimmer = 8,
+    mouse = 9,
+    running_queue_mode = 10,
+    permission_mode = 11,
 
     pub const count = @typeInfo(ConfigFieldId).@"enum".field_names.len;
 
@@ -513,7 +516,7 @@ pub const ConfigFieldId = enum(usize) {
 
     pub fn group(self: ConfigFieldId) ConfigGroup {
         return switch (self) {
-            .provider_base_url, .provider_api_key => .provider,
+            .provider, .provider_base_url, .provider_api_key => .provider,
             .model, .effort, .compaction_enabled => .model,
             .theme, .view, .shimmer, .mouse, .running_queue_mode => .appearance,
             .permission_mode => .safety,
@@ -522,6 +525,7 @@ pub const ConfigFieldId = enum(usize) {
 
     pub fn displayLabel(self: ConfigFieldId) []const u8 {
         return switch (self) {
+            .provider => "provider",
             .provider_base_url => "base_url",
             .provider_api_key => "api_key",
             .model => "active model",
@@ -667,6 +671,7 @@ pub fn enumOptionNames(comptime E: type) []const []const u8 {
 
 pub fn defaultConfigFields() [ConfigFieldId.count]ConfigField {
     return .{
+        .{ .key = "provider", .locked = false, .source = "provider", .options = &.{"default"}, .selected_opt = 0 },
         .{ .key = "provider.base_url", .locked = false, .editable_text = true, .source = "provider", .options = &.{DefaultStrings.base_url}, .selected_opt = 0 },
         .{ .key = "provider.api_key", .locked = false, .editable_text = true, .masked = true, .source = "provider", .options = &.{DefaultStrings.unset_key}, .selected_opt = 0 },
         .{ .key = "model", .locked = false, .source = "discovered", .options = &.{ DefaultStrings.model, "qwen-fn", "qwen-27b", "inkling" }, .selected_opt = 0 },
@@ -702,7 +707,7 @@ pub fn findActiveSlashArgContext(composer: []const u8) ?SlashArgContext {
     const cmd_prefix = composer[0..sp];
     const parsed = resolveSlashCommand(cmd_prefix) orelse return null;
     switch (parsed.spec.id) {
-        .model, .thinking, .permissions, .theme, .resume_cmd => {},
+        .provider, .model, .thinking, .permissions, .theme, .resume_cmd => {},
         else => return null,
     }
     const query = std.mem.trimStart(u8, composer[sp + 1 ..], " \t");
@@ -716,7 +721,7 @@ pub fn findActiveSlashArgContext(composer: []const u8) ?SlashArgContext {
 
 pub fn slashCmdHasArgPicker(id: SlashCommandId) bool {
     return switch (id) {
-        .model, .thinking, .permissions, .theme, .resume_cmd => true,
+        .provider, .model, .thinking, .permissions, .theme, .resume_cmd => true,
         else => false,
     };
 }

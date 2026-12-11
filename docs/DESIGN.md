@@ -25,11 +25,11 @@
 | 兼容格式 | 不兼容 Pi / Freehand 格式 |
 | 后端 | 只支持 OpenAI 兼容接口（动态拉取 `/v1/models` 并叠加本地 Profile 默认值） |
 | `ai` 命令 | 暂不接入 |
-| 配置与会话 | 全部放在 `~/.config/zbit/`；分全局级和项目级（`<repo>/.zbit/`），严格白名单防未信任项目劫持端点与全局拒绝规则，见 §3.7 |
+| 配置与会话 | 全部放在 `~/.config/zbit/`；分全局级和项目级（`<repo>/.zbit/`），高危配置项（`provider`/`providers`/`llm.*`/`permission_mode`/`sandbox`/`deny`/`wal.fsync_mode`）在 `.zbit/config.json` 中永久锁死，见 §3.7 |
 | Skill | 采用开放的 `SKILL.md` 格式，默认把 `~/.agents/skills` 和项目里的 `.agents/skills` 加入搜索路径 |
 | 扩展形态 | **插件包**打包多种能力；MCP（支持 `2026-07-28` 与 `2025-11-25` 版本适配）只是包里的一种组件，见 §3.6 |
 | 入口 | **所有入口 100% 统一走 `serve.zig`**：TUI（内置默认用 Linux `AF_UNIX` `socketpair`）、无头 CLI、未来的 WebUI/GUI/编辑器全部作为 `serve` 客户端接入，见 §3.8 |
-| 项目信任 | 交互首次弹窗（默认不信任），无头默认不信任（需 `--trust`）；恢复旧会话时信任/令牌以当前实时策略为准，已撤销的信任不复活 |
+| 权限与安全边界 | 阶段 1 取消独立目录信任门禁与 `zbit trust` CLI，统一由 `permission_mode`（`ask`/`auto`/`full-access`）+ `.zbit/config.json` 永久锁定高危字段与全局 `deny` 控制；无头模式默认只读、需写工具且未授权时返回退出码 `77` |
 | MCP sampling / Apps | 按主流做法：sampling 默认关闭，可按服务器开启，每次调用都需审批；Apps 的 UI 资源由核心透传，TUI 只显示占位，WebUI/GUI 以后可以渲染 |
 | ACP 适配 | 阶段 2 增加 `zbit daemon acp`，把 ACP 方法映射到自有 JSON-RPC 协议 |
 | WebUI 远程访问 | 阶段 2 支持局域网/远程访问：推荐走本机 TLS 反代，直连非回环地址**强制要求 TLS 证书**（取消不安全明文开关）+ 可撤销令牌 + `allowed_origins` 白名单，见 §3.8 |
@@ -52,7 +52,7 @@
 
 结构说明：
 - **内存态与持久态彻底分离**：`mem.zig` 只负责纯 RAM 五级内存池（`L0–L4`、`SegmentStore`、`RingBuffer`、`BoundedOutput`、`CountingAllocator`），**严禁包含任何磁盘/WAL/`flock` I/O**；持久化账本独立抽为 `store.zig`（L1，专管 `WalWriter`/`WalReader`、`BlobStore`、`FlockGuard`、不可变分支头与 `blob→replace→dir→wal fsync` 原子持久化序）；
-- **`ext.zig` 内部两段严格解耦**：`§ 2` 全局横切安全与信任基线（`TrustEvaluator` / 高危全局锁死与策略裁决，在模型推理与工具执行前统一门控）与 `§ 3–5` 扩展运行时（`Hooks`、`SKILL.md`、`MCP`）；
+- **`ext.zig` 内部两段严格解耦**：`§ 2` 全局横切安全与策略基线（高危项目字段永久锁死与全局 `deny` 优先裁决，在模型推理与工具执行前统一门控）与 `§ 3–5` 扩展运行时（`Hooks`、`SKILL.md`、`commands/`）；
 - HTTP、SSE 分帧、Socket 超时与 WebSocket/UDS 传输集中在 `net.zig`；
 - 原计划拆出的 `search.zig` 合并在 `tools.zig`（作为内部独立分区 `§ 7 搜索与遍历引擎`），因为没有任何其他模块调用搜索功能，合在一起更符合大文件原则；
 - `ext.zig` 作为扩展宿主；`serve.zig` 作为唯一的前端协议与服务端网关（JSON-RPC 2.0 编解码、同进程 `socketpair`/stdio/UDS/WebSocket、客户端连接器与多前端订阅扇出）。`tui.zig` **不直接依赖 `agent.zig`**，统一通过 `serve.Client` 接入，为后续 WebUI/GUI 打好同一套基础。
@@ -271,7 +271,7 @@ pub const Scheduler = struct {
     pub fn interruptSlot(self: *Scheduler, slot: ToolSlot) void;
 };
 
-// 6. ext.zig（内部隔离：§2 全局 Trust & Policy 基线；§3-5 扩展钩子与 MCP）
+// 6. ext.zig（内部隔离：§2 全局 Policy 基线；§3-5 扩展钩子、技能与配置）
 pub const PermissionMode = enum { ask, auto, full_access };
 pub const HookPoint = enum(u8) { session_start, user_prompt, pre_tool, post_tool, pre_subagent, post_subagent, turn_end, pre_compact, rewind, session_end };
 pub const HookMask = std.EnumSet(HookPoint);
@@ -282,8 +282,7 @@ pub const HookDecision = union(enum) {
     inject_context: []const u8, // 仅允许追加到当前轮尾部，不破坏历史前缀
 };
 pub const ExtManager = struct {
-    // 严格按信任白名单加载；必须在 minimal 协议握手及目录信任询问完成后调用
-    pub fn load(l0: std.mem.Allocator, io: std.Io, cwd: []const u8, trusted: bool, cli_cfg: CliOverrides) !ExtManager;
+    pub fn load(l0: std.mem.Allocator, io: std.Io, cwd: []const u8, cli_cfg: CliOverrides) !ExtManager;
     pub fn hookMask(self: *const ExtManager) HookMask;
     pub fn evalRuleHook(self: *const ExtManager, point: HookPoint, payload: HookPayload) HookDecision;
     pub fn readSkill(self: *const ExtManager, l1: std.mem.Allocator, name: []const u8) ![]const u8;
@@ -590,33 +589,30 @@ flowchart LR
 ├── credentials.json                # API 凭据（POSIX 0600，绝不入库）
 ├── skills/  agents/  commands/  plugins/
 ├── hooks.json   mcp.json
-├── trust.json                      # 已信任的项目：路径 → 内容哈希
 ├── sessions/<项目路径哈希>/<会话id>.jsonl   # 会话日志（只追加）
 │   └── blobs/                      # 大工具输出
 └── cache/                          # 扩展索引、MCP 工具清单缓存（可随时删除）
 
-<repo>/.zbit/                       # 项目级，结构相同（不含 sessions/cache/trust）
+<repo>/.zbit/                       # 项目级，结构相同（不含 sessions/cache）
 ├── config.json   hooks.json   mcp.json
 └── skills/  agents/  commands/  plugins/
 ```
 
 `<repo>` 的确定方式：从当前目录向上找，先找到 `.zbit/` 就用它，否则用 git 根目录（若无则以运行时的当前工作目录为工作区）。
 
-**合并优先级与安全白名单**：命令行参数 → 环境变量 `ZBIT_*` → 项目 `config.json` → 全局 `config.json` → 已启用插件的 `settings` → 内置默认值。**未信任项目仅白名单允许低风险项**（如 `skills` 展示、主题、普通编辑建议），绝不能改变高风险配置：
+**合并优先级与安全锁定**：命令行参数 → 环境变量 `ZBIT_*` → 项目 `config.json` → 全局 `config.json` → 已启用插件的 `settings` → 内置默认值。**`.zbit/config.json` 永久禁止覆盖高危安全与凭证字段**：
 
 | 字段类型 | 合并与安全约束 |
 |---|---|
-| **锁定由可信层控制（项目不可覆盖）** | `llm.endpoint`（别名 `llm.base_url`/`base_url`）、`llm.api_key`、网络代理、诊断输出目录、可执行工具路径、全局 `deny` 拒绝规则（全局拒绝永远压过项目放行）、`wal.fsync_mode` |
-| 标量（模型选择、温度、上下文阈值等低风险项） | 高优先级覆盖低优先级 |
+| **永久由可信层锁定（项目层 `.zbit/config.json` 严禁覆盖）** | `provider`、`providers`、`llm.endpoint`（别名 `llm.base_url`/`base_url`）、`llm.api_key`、`llm.proxy`、`net.allow_hosts`、`deny`（全局拒绝永远压过项目放行）、`permission_mode`、`sandbox`、`hooks.enabled`、`mcp.enabled`、`mcpServers`、`wal.fsync_mode`、`models.*.endpoint` |
+| 标量（模型选择、推理深度、TUI 外观等低风险项） | 高优先级覆盖低优先级 |
 | 命名集合（skills、agents、commands） | 按名字合并（保留来源标记）；项目 `AGENTS.md` / skill 仅作非授权文本，工具权限由核心独立裁决；支持 `"disabled": true` |
 | 列表规则（钩子、审批放行） | 全局 `deny` 最优先；其余项目规则先于全局放行匹配 |
-| **安全相关**（项目 `command`/`mcp` 钩子、MCP 服务器、放宽权限、项目插件） | 仅在目录规范路径（解引用后）已被信任，**且命令/插件内容哈希未变**时生效 |
 
-**目录信任与阶段 1 默认策略**：
-- **消除启动环**：`main` 先建立最小 `serve` 通道，在未加载项目配置前先向前端发出 `approval_required`（目录信任确认，默认不信任），拿到结论后才执行 `ExtManager.load` 并冻结工具表。
-- 信任记录绑定规范化绝对路径、内容 SHA256 哈希和生效范围（仅当前目录或父目录）；内容变化或目录仓库被替换时强制重新确认。
-- **无头 / 未信任 / 无人审批默认行为**：无头模式一律按未信任处理（除非显式 `--trust`）；**未信任或无人审批下，写工具与 `bash` 默认拒绝（除非以受控策略或显式命令行授权允许）**。
-- **恢复优先关系**：`--resume` 恢复历史会话时，**历史冻结上下文（系统提示、工具 schema、模型参数）从 WAL 重建，但活动授权（目录信任、令牌、插件许可）强制采用当前实时策略**，已撤销的信任绝不因恢复旧会话而复活。
+**阶段 1 默认策略**：
+- **统一权限模型取代目录信任**：阶段 1 不再设独立目录信任门禁（无 `trust.json` / `zbit trust` / `--trust`），项目里的 `AGENTS.md`、`.zbit/MEMORY.md`、`.zbit/skills`、`.zbit/commands` 开箱即用；工具执行安全统一由 `permission_mode`（`ask` / `auto` / `full-access`）+ 全局 `deny` + 永久锁定高危项目字段守卫。
+- **无头 / 无人审批默认行为**：无头模式（`zbit run`）遇到 `ask` 审批或全局 `deny` 时直接拒绝并返回退出码 `77`（除非显式 `--permission-mode auto|full-access` / `--dangerously-bypass-approvals`）。
+- **恢复策略关系**：`--resume` 恢复历史会话时，**历史冻结上下文（系统提示、工具 schema、模型参数）从 WAL 重建，但活动配置与权限策略强制采用当前实时规则**。
 
 **Skill 搜索路径**（默认，可通过 `skills.paths` 修改）：`<repo>/.zbit/skills` → `<repo>/.agents/skills` → `~/.config/zbit/skills` → `~/.agents/skills` → 插件里的 skills。同名时排在前面的生效。在 `/home/l/AI` 下运行时，会自动包含 `/home/l/AI/.agents/skills`。
 
@@ -679,7 +675,7 @@ flowchart LR
 |---|---|
 | `zbit [PROMPT]` | **Tier 0 交互执行**：同进程起 `serve` + `tui`，通过 `UnixSocketPair` 走 JSON-RPC（单进程无残留，协议与远程完全一致） |
 | `zbit run [PROMPT \| -]`<br>*(简写：`zbit -p "..."`)* | **Tier 0 无头执行**：读取参数或 `stdin` 管道，stdout 输出标准化 JSONL 事件流或终态文本后退出 |
-| `zbit daemon rpc` | **Tier 1 通信宿主（子进程模式）**：stdio 上跑双向 JSON-RPC 2.0，供 GUI / IDE 以子进程嵌入驱动 |
+| `zbit rpc` | **Tier 1 通信宿主（子进程模式）**：stdio 上跑双向 JSON-RPC 2.0，供 GUI / IDE 以子进程嵌入驱动 |
 | `zbit daemon serve [--socket PATH] [--ws ADDR]` | **Tier 1 通信宿主（常驻模式，阶段 2）**：常驻 UDS / 强制 TLS WS 服务端，多会话并发承载与多客户端挂载 |
 | `zbit session attach [ID]` | **Tier 1 会话客户端（阶段 2）**：TUI 作为普通客户端连接常驻 `daemon serve`，可与 WebUI 同看同一会话 |
 | `zbit daemon acp` | **Tier 1 协议桥接（阶段 2）**：ACP 适配器，把编辑器 ACP 方法映射为内部 JSON-RPC 2.0 |
@@ -688,7 +684,7 @@ flowchart LR
 
 | 方向 | 方法 / 通知 |
 |---|---|
-| 前端 → 核心（请求） | `initialize`、`session/new\|list\|resume\|catch_up\|compact\|rewind\|close`、`turn/send`（`client_op_id`, `[]ContentPart`）、`turn/inject`（`client_op_id`, `steer`/`follow_up` FIFO）、`turn/interrupt`、`approval/respond`（兼容 `approval/resolve`，幂等 `approval_id`）、`question/respond`、`session/state_get\|set`、`config/get\|set`、`provider/get\|set`、`models/list\|refresh`、`model/select`、`jobs/list\|kill`、`ext/list\|reload`、`workspace/files`、`outcome/reconcile`、`session/subscribe`（`from_seq`）；阶段 2 增加 `session/fork` |
+| 前端 → 核心（请求） | `initialize`、`session/new\|list\|resume\|catch_up\|compact\|rewind\|close`、`turn/send`（`client_op_id`, `[]ContentPart`）、`turn/inject`（`client_op_id`, `steer`/`follow_up` FIFO）、`turn/interrupt`、`approval/respond`（兼容 `approval/resolve`，幂等 `approval_id`）、`question/respond`、`session/state_get\|set`、`config/get\|set\|explain`、`provider/get\|list\|set\|upsert\|select\|remove`、`models/list\|refresh`、`model/select`、`jobs/list\|kill`、`ext/list\|reload`、`workspace/files`、`outcome/reconcile`、`session/subscribe`（`from_seq`）；阶段 2 增加 `session/fork` |
 | 核心 → 前端（通知） | `event`：统一事件流（`seq`、`attempt_id`），含 text/reasoning 增量、`attempt_discarded`、tool 开始/`tool_progress`/结束、`approval_required`/`approval_resolved`、`question_required`/`question_resolved`、`turn_stats`、`cache_regression`、`context_overflow`、subagent/ext 状态、`ui_resource`、`done` |
 
 **原子快照切点与持续 `catching_up`（V3-Model 3）**：每个会话事件带单调递增 `seq`。重连时 `session/subscribe {from_seq}` 在同一个会话状态锁内原子取得 **`{ snapshot_at_seq: H, current_state, pending_approvals }`** 并登记从 `H+1` 起的新事件订阅。客户端先校验游标并用 `H` 快照同步待决审批；若 `from_seq < H`，进入 **`catching_up` 分页追赶态**（受队列上限 `Q` 约束），**必须连续分页追平到当前最新 `seq` 才允许切回 `online`**，绝不会滞留在 `seq < core_seq` 却被标为 `online` 从而永久漏掉尾事件。
@@ -759,30 +755,30 @@ flowchart LR
 |---|---|---|---|---|
 | **Tier 0**<br>*(默认执行动词)* | `zbit [PROMPT]` | `main`→`tui`+`serve` | 阶段 1 | 启动同进程 `UnixSocketPair` 交互式 TUI；传 `PROMPT` 直接开跑；`-c/--continue` 续跑最近会话，`--resume <ID>` 恢复指定分支，`--fork` 递增 `branch_generation` |
 | **Tier 0**<br>*(无头执行动词)* | `zbit run [PROMPT \| -]`<br>*(快捷简写：`zbit -p "..."`)* | `main`→`serve` | 阶段 1 | **无头自动化唯一入口**：原生支持 `stdin` 管道、CI 防失控护栏、与 `--resume <ID>` 组合续跑，以及 `--json` JSONL 事件流 |
-| **Tier 1 资源域 1**<br>*(持久化状态)* | `zbit session <list\|inspect\|resume\|fork\|attach\|export>` | `store.zig` | 阶段 1/2 | 会话与分支全生命周期管理。阶段 1：`list\|inspect\|resume`（WAL 与 Blob 统一由 `ZBIT_CONFIG_DIR/sessions/<hash>/` 自动派生）；阶段 2：`fork\|attach\|export` |
-| **Tier 1 资源域 2**<br>*(配置与策略)* | `zbit config [show\|get\|set\|unset\|list\|explain\|path\|profile]` | `ext.zig §1` | 阶段 1/2 | 两级配置合并、分组展示（`show` 默认）、字段级来源溯源（`explain` 标出 `policy` 锁定态）与路径查询。阶段 2：`profile` |
-| **Tier 1 资源域 3**<br>*(信任与鉴权)* | `zbit auth <trust\|revoke\|status\|token>` | `ext.zig §2`+RBAC | 阶段 1/2 | 目录信任白名单与多端鉴权边界。阶段 1：`trust add\|list\|rm`、`revoke`、`status`；阶段 2：`token issue\|revoke`（`owner`/`operator`/`viewer`） |
-| **Tier 1 资源域 4**<br>*(扩展能力)* | `zbit ext <list\|inspect\|reload\|plugin>` | `ext.zig §3–5` | 阶段 1/2 | 扩展、技能、命令与插件管理。阶段 1：`list\|inspect\|reload`；阶段 2：`plugin enable\|disable`（对应 `zbit-plugin.json`） |
-| **Tier 1 资源域 5**<br>*(进程宿主)* | `zbit daemon <serve\|rpc\|acp>` | `serve.zig` | 阶段 1/2 | 控制 `serve.zig` 作为后台宿主/协议网关的运行态。阶段 1：`rpc`（stdio 嵌入）；阶段 2：`serve`（UDS/强制 TLS WS）、`acp`（编辑器 ACP 桥接） |
-| **日常安装与模型**<br>*(Provider/Model 快捷域)* | `zbit setup [--base-url URL] [--api-key KEY] [--model ID] [--effort LVL]`<br>`zbit use <MODEL> [--effort LVL]`<br>`zbit models [list\|refresh] [--json]` | `main`→`ext`+`llm` | 阶段 1 | 配置 OpenAI Provider、一键切换默认模型/推理档位，并从 `{endpoint}/models` 拉取模型清单与能力字段 |
-| **跨层只读自检** | `zbit doctor [--json]` | 只读跨模块探针 | 阶段 1 | 检查多层配置、目录信任哈希、端点/模型身份与当前工作区最近 WAL 健康度；**严格只读，绝不创建目录/会话或发送推理请求** |
+| **Tier 1 资源域 1**<br>*(持久化状态)* | `zbit session [list\|inspect\|resume]` | `store.zig` | 阶段 1/2 | 会话与分支全生命周期管理。阶段 1：`list`（默认）/`inspect`/`resume`（WAL 与 Blob 统一由 `ZBIT_CONFIG_DIR/sessions/<hash>/` 自动派生）；阶段 2：`fork\|attach\|export` |
+| **Tier 1 资源域 2**<br>*(多提供商管理)* | `zbit provider [list\|add\|set\|remove\|default\|test]` | `ext.zig`+`llm.zig` | 阶段 1 | 多 OpenAI 兼容提供商管理；`config.json` 保存 `provider` + `providers` 映射，`credentials.json` (`0600`) 按提供商隔离存储 `api_key` |
+| **Tier 1 资源域 3**<br>*(绑定模型目录)* | `zbit model [list\|use\|refresh]` | `ext.zig`+`llm.zig` | 阶段 1 | 提供商绑定的模型管理；`use <[provider/]model>` 原子切换活动提供商与模型，仅当首段 `/` 前缀命中已注册提供商 ID 时拆分（保留模型名中的 `/` 如 `openai/gpt-6.2-astra`） |
+| **Tier 1 资源域 4**<br>*(配置与策略)* | `zbit config [show\|get\|set\|unset\|list\|explain\|path]` | `ext.zig §1` | 阶段 1/2 | 两级配置合并、分组展示（`show` 默认）、字段级来源溯源（`explain` 标出 `policy` 锁定态）与路径查询 |
+| **Tier 1 资源域 5**<br>*(扩展能力)* | `zbit ext [list\|inspect\|reload]` | `ext.zig §3–5` | 阶段 1/2 | 扩展、技能、命令与规则钩子管理 |
+| **Tier 1 宿主与诊断** | `zbit rpc [-C DIR]`<br>`zbit doctor [--provider ID] [--json]` | `serve.zig`<br>只读跨模块探针 | 阶段 1 | `rpc` 为 stdio JSON-RPC 2.0 宿主；`doctor` 严格只读自检（0 推理请求） |
+| **版本与自更新**<br>*(严格解耦)* | `zbit version [--verbose]` / `-v, --version`<br>`zbit update [TAG] [--check] [--force] [--repo ...] [--json]` / `-u, --update` | `main.zig` | 阶段 1 | 版本查询与 GitHub Release SHA-256 自更新彻底分离；`update` 通过位置参数 `[TAG]` 指定版本，绝不占用 `-v`/`--version` |
 
-> **向后兼容别名与拒绝平铺规则**：为照顾成熟工具使用习惯，允许顶层保留薄转发别名（`exec`→`run`、`resume`→`session resume`、`sessions`→`session`、`trust`→`auth trust`、`init`→`setup`、`model`→`models`、`rpc`→`daemon rpc`），但在 `--help` 主视图与文档中只突出 Tier 0 + 正交资源域，禁止新增未归属顶层动词。另可在阶段 2 提供只读辅助动词 `zbit completion <bash|zsh|fish>`；阶段 1 已支持 `zbit --version --verbose`（构建信息）。
+> **正交单数命名纪律**：顶层全部采用清晰单数资源名与动词（`run`、`provider`、`model`、`session`、`config`、`ext`、`doctor`、`rpc`、`version`、`update`），所有子命令均支持 `-h` / `--help`；清理冗余别名，避免平铺冲突。
 
 #### 2. 四轴完全正交的参数解耦（同一正交表同时约束 `zbit` 与 `zbit run`）
 
 | 正交轴 | 标志与可选值 | 控制语义（互不干扰，避免未来加能力拆坏旧脚本） |
 |---|---|---|
-| **模型与推理轴** | `-m, --model <NAME>` / `--effort <off\|low\|medium\|high\|xhigh>`<br>`--base-url, --endpoint <URL>` / `--api-key <KEY>` | 覆盖目标模型、Endpoint/凭据与推理深度，不改变权限或沙箱边界 |
+| **模型与推理轴** | `--provider <ID>` / `-m, --model <[provider/]model>` / `--effort <off\|low\|medium\|high\|xhigh>`<br>`--base-url, --endpoint <URL>` / `--api-key <KEY>` | 覆盖目标提供商、模型、Endpoint/凭据与推理深度，不改变权限或沙箱边界 |
 | **审批策略轴** | `--permission-mode <ask\|auto\|full-access>`<br>`--dangerously-bypass-approvals` | 仅控制权限审批档位（见 §10.1；全局 `deny` 永远生效，与物理隔离解耦） |
 | **OS 隔离沙箱轴** | `--sandbox <read-only\|workspace-write\|full>` | 阶段 2 OS 沙箱预留轴（阶段 1 路径/写锁/工具裁剪；阶段 2 接 Landlock/seccomp/bwrap） |
 | **预算与工具裁剪轴** | `--max-turns <N>` / `--max-budget-tokens <N>`<br>`--tools <full\|minimal>`（阶段 2 增加 `--allowed-tools <list>`） | 无头 CI 防失控硬上限（默认 200 步检查点）与工具表面静态裁剪 |
-| **全局通用标志** | `-C, --cd <PATH>` / `-c, --continue` / `--fork` / `--resume <ID>`<br>`--no-save` / `--trust` / `--json` / `--no-color` / `-V, --version` / `-h, --help` | 全命令通用（WAL/Blob 统一由 `ZBIT_CONFIG_DIR/sessions/<hash>/` 自动派生，无 `--wal`/`--blobs` 离散标志；阶段 2 增加 `--profile`） |
+| **全局通用标志** | `-C, --cwd, --cd <PATH>` / `-c, --continue` / `--fork` / `--resume <ID>`<br>`--no-save` / `--json` / `--no-color` / `-v, --version` / `-u, --update` / `-h, --help` | 全命令通用（WAL/Blob 统一由 `ZBIT_CONFIG_DIR/sessions/<hash>/` 自动派生，无 `--wal`/`--blobs` 离散标志） |
 
 #### 3. 管道纯洁性与标准化退出码
 
-- **`stdout` / `stderr` 严格分流**：在 `zbit run --json` 与 `zbit daemon rpc` 模式下，`stdout` **只准输出合法的 JSONL / JSON-RPC 帧**；一切诊断日志、计时、进度与告警一律写往 `stderr`。
-- **非交互审批与提问硬边界**：`zbit run`（无 TTY / 管道自动化入口）在未开启 `--permission-mode auto|full-access` / `--dangerously-bypass-approvals` 且规则未自动放行时，只要命中 `ask` 级高危工具或未信任目录拦截，**必须立即拒绝并返回退出码 `77`（`POLICY_DENIED`）**；若模型发起结构化 `question_required`，无头模式绝不阻塞等待 `stdin`，而是立即自动回传 `non_interactive_cannot_ask` 由模型按保守方案决定或终止。
+- **`stdout` / `stderr` 严格分流**：在 `zbit run --json` 与 `zbit rpc` 模式下，`stdout` **只准输出合法的 JSONL / JSON-RPC 帧**；一切诊断日志、计时、进度与告警一律写往 `stderr`。
+- **非交互审批与提问硬边界**：`zbit run`（无 TTY / 管道自动化入口）在未开启 `--permission-mode auto|full-access` / `--dangerously-bypass-approvals` 且规则未自动放行时，只要命中 `ask` / 提权工具或全局 `deny` 拦截，**必须立即拒绝并返回退出码 `77`（`POLICY_DENIED`）**；若模型发起结构化 `question_required`，无头模式绝不阻塞等待 `stdin`，而是立即自动回传 `non_interactive_cannot_ask` 由模型按保守方案决定或终止。
 
 | 退出码 | 对应错误 / 语义 | 自动化脚本建议 |
 |---:|---|---|
@@ -791,7 +787,7 @@ flowchart LR
 | `2` | CLI 参数语法或配置校验失败 | 修正命令行标志或配置文件 |
 | `70` | WAL 中段 CRC 损坏停机（`-32009`） | 人工从前序健康点执行 `/rewind` 分叉恢复 |
 | `75` | 会话被同机另一进程 `flock` 锁定（`-32008`） | 退出避免双开写坏日志，或使用 `--fork` |
-| `77` | 工作区未信任或 RBAC 权限拒绝（`-32003`） | 执行 `zbit auth trust add` 或无头显式传 `--trust` |
+| `77` | 策略或非交互审批拒绝（`-32003`） | 传入 `--permission-mode auto|full-access` 或 `--dangerously-bypass-approvals` |
 | `78` | 存在 `outcome_unknown` 待人工对账（`-32005`） | 核对外部状态后调用 `outcome/reconcile` |
 | `79` | 触发 `--max-turns` 或 `--max-budget-tokens` 预算上限 | 按需调高配额或续跑 |
 | `130` | 用户 `Ctrl+C`（`SIGINT`）中断退出 | 进程组 `-pgid` 已整体回收，无孤儿残留 |
@@ -1046,7 +1042,6 @@ Only summarize information explicitly present in <turn_prefix>. NEVER infer, rec
 |---|---|---|
 | **分支分叉交接**（`/fork` / `/rewind`） | `<branch_fork from_turn="{k}" new_gen="{g}" files_restored="{bool}">Session forked at turn {k}. All edits or claims made after turn {k} in the abandoned branch were discarded; check file state before assuming anything.</branch_fork>` | 防止回退后模型继续幻觉引用“已作废分支”的改动，同时写清快照文件是否已还原 |
 | **中途纠偏**（`⚡ steer`） | `<user_steer seq="{s}">{text}</user_steer>` | 将运行态插话或 Guardrail 纠偏明确标为最高优先级纠偏指令 |
-| **未信任工作区**（`trusted = false`） | `<untrusted_workspace>Workspace is untrusted (read-only safe mode). Repository config/MCP/hooks are ignored and mutating actions are denied.</untrusted_workspace>` | 告知模型只读边界，避免反复尝试写入触发拒批 |
 | **按需技能正文**（`@<skill>` 或 `read`） | `<skill name="{name}" path="{path}">\n{content}\n</skill>` | 运行中动态加载到 L1 尾部，飞行中与历史前缀零失效 |
 | **中途增删技能**（`/reload`） | `<skills_delta added="..." removed="..."/>` | L0 `<skills>` 索引 1 字节不改，新增当轮可用、删除当轮禁用（下会话/`/compact` 合并进新 L0） |
 | **中途增删 MCP**（`indirect` / 阻断） | `<mcp_delta added="..." removed="..."/>`（或 `[TOOL_DENIED]`） | `direct` 删除当轮阻断、新增下会话生效；阶段 2 `indirect` 元工具支持热插拔 0 KV 失效 |
@@ -1097,10 +1092,10 @@ sequenceDiagram
 
 | 维度 | 阶段 1 真实可运行交付（端到端验收） | 仅合同/骨架（阶段 2 实现与联调） |
 |---|---|---|
-| **CLI 与入口** | Tier 0：`zbit [PROMPT]`（同进程 `UnixSocketPair` TUI）、`zbit run [PROMPT\|-]` / `-p --json --no-save`；Tier 1：`zbit session list\|inspect\|resume`、`zbit config [show\|get\|set\|unset\|list\|explain\|path]`、`zbit auth trust\|revoke\|status`、`zbit ext list\|inspect\|reload`、`zbit daemon rpc`、`zbit setup`、`zbit use`、`zbit models [list\|refresh]`、`zbit doctor`、正交标志与退出码表 | `zbit session fork\|attach\|export`、`zbit config profile`、`zbit auth token`、`zbit ext plugin`、`zbit daemon serve\|acp`、`zbit completion`、`--allowed-tools`、`--profile` |
+| **CLI 与入口** | Tier 0：`zbit [PROMPT]`（同进程 `UnixSocketPair` TUI）、`zbit run [PROMPT\|-]` / `-p --json --no-save`；Tier 1：`zbit provider [list\|add\|set\|remove\|default\|test]`、`zbit model [list\|use\|refresh]`、`zbit session [list\|inspect\|resume]`、`zbit config [show\|get\|set\|unset\|list\|explain\|path]`、`zbit ext [list\|inspect\|reload]`、`zbit rpc`、`zbit doctor`、`zbit version` (`-v`)、`zbit update [TAG]` (`-u`)、正交标志与退出码表 | `zbit session fork\|attach\|export`、`zbit config profile`、`zbit auth token`、`zbit ext plugin`、`zbit daemon serve\|acp`、`zbit completion`、`--allowed-tools`、`--profile` |
 | **内置工具** | 完整档：`read`、`write`、`edit`、`grep`、`find`、`bash`、`job`、`todo`、`ask_user_question`；`--tools minimal` 档：`bash` + `job`（`skill` 改由 `@` 与 `read` 承担） | `task`（子代理工具）、`mcp_search`、`mcp_call` |
-| **RPC 与事件** | `initialize`、`session/new\|list\|resume\|catch_up\|compact\|rewind\|close`、`turn/send`、`turn/inject`、`turn/interrupt`、`approval/respond`、`question/respond`、`session/state_get\|set`、`config/get\|set`、`provider/get\|set`、`models/list\|refresh`、`model/select`、`jobs/list\|kill`、`ext/list\|reload`、`workspace/files`、`outcome/reconcile`、`session/subscribe`；事件：`text_delta`、`reasoning_delta`、`attempt_discarded`、`tool_start\|progress\|end`、`approval_required\|resolved`、`question_required\|resolved`、`turn_stats`、`cache_regression`、`context_overflow`、`done` | `session/fork`、`ui_resource`（MCP Apps）、多客户端 RBAC 令牌鉴权与 `catching_up` 远程重连扇出 |
-| **扩展与上下文** | 两级配置合并与安全白名单、目录信任、`AGENTS.md`、薄只读 `MEMORY.md` 索引槽（`L0-B.7`）、`SKILL.md` 按需加载（`@` / `/reload` `<skills_delta>`）、`rule` 类钩子、防脏写 `file_read_state`、轻量 `edit`/`write` 快照与两阶段 Pruning→三模板 9 段 `/compact [focus]` + 压后重注 | `command`/`mcp` 钩子、MCP 客户端、插件包、`rewindToTurn` 跨钩子扩展恢复 |
+| **RPC 与事件** | `initialize`、`session/new\|list\|resume\|catch_up\|compact\|rewind\|close`、`turn/send`、`turn/inject`、`turn/interrupt`、`approval/respond`、`question/respond`、`session/state_get\|set`、`config/get\|set\|explain`、`provider/get\|list\|set\|upsert\|select\|remove`、`models/list\|refresh`、`model/select`、`jobs/list\|kill`、`ext/list\|reload`、`workspace/files`、`outcome/reconcile`、`session/subscribe`；事件：`text_delta`、`reasoning_delta`、`attempt_discarded`、`tool_start\|progress\|end`、`approval_required\|resolved`、`question_required\|resolved`、`turn_stats`、`cache_regression`、`context_overflow`、`done` | `session/fork`、`ui_resource`（MCP Apps）、多客户端 RBAC 令牌鉴权与 `catching_up` 远程重连扇出 |
+| **扩展与上下文** | 两级配置合并与项目高危锁、`AGENTS.md`、薄只读 `MEMORY.md` 索引槽（`L0-B.7`）、`SKILL.md` 按需加载（`@` / `/reload` `<skills_delta>`）、`rule` 类钩子、防脏写 `file_read_state`、轻量 `edit`/`write` 快照与两阶段 Pruning→三模板 9 段 `/compact [focus]` + 压后重注 | `command`/`mcp` 钩子、MCP 客户端、插件包、`rewindToTurn` 跨钩子扩展恢复 |
 
 ### 阶段 1 实施路线图（已完成）
 
@@ -1113,8 +1108,8 @@ sequenceDiagram
 | 4 | `net.zig`（封装 `std.http.Client`、`UnixSocketPair`、`SseScanner`、`SO_RCVTIMEO`）+ `llm.zig`（3 层解耦、`SendPart`、Basalt/OpenAI 线协议与断流重试） |
 | 5 | `tools.zig`（`rg` 基线 + SIMD 字面量 `find`/`grep`、分块 `read`、带 `file_read_state` 与快照的 `edit`/`write`、`JobManager` `pgid=0` `bash`+`job`、保护钩子、并发 `joinAll`） |
 | 6 | `agent.zig`（非阻塞 `Io.Group.concurrent` Actor、`outcome_unknown` 阻塞控制、两阶段 Pruning→`/compact`、分叉回退、`LoopGuard`、Guardrail） |
-| 7 | `ext.zig`（白名单配置合并、信任判定、三档 `permission_mode`、`AGENTS.md`、`SKILL.md`、`commands/`、`rule` 钩子、注册表冻结） |
-| 8 | `serve.zig`（JSON-RPC 服务端/客户端、16 MiB 行缓冲、无头 JSONL、`zbit daemon rpc`、`UnixSocketPair`）+ `main.zig` + `tui.zig`（`libvaxis` 全流程交互） |
+| 7 | `ext.zig`（项目高危字段锁定、三档 `permission_mode`、`AGENTS.md`、`SKILL.md`、`commands/`、`rule` 钩子、注册表冻结） |
+| 8 | `serve.zig`（JSON-RPC 服务端/客户端、16 MiB 行缓冲、无头 JSONL、`zbit rpc`、`UnixSocketPair`）+ `main.zig` + `tui.zig`（`libvaxis` 全流程交互） |
 | 9 | [bench/mock.zig](../bench/mock.zig)、全量 DST（[test/dst_suite.zig](../test/dst_suite.zig)）、Golden Traces（[test/golden_suite.zig](../test/golden_suite.zig)）、PTY 真实终端测试（[test/tui_pty_e2e.py](../test/tui_pty_e2e.py)）、微基准与 `fx` 对比（[bench/FX_COMPARISON.md](../bench/FX_COMPARISON.md)） |
 
 ### 阶段 2（待另行审批启动）
@@ -1302,7 +1297,7 @@ cd /home/l/AI/apps/zbit
 - **WAL 与 Blob 统一由 `ZBIT_CONFIG_DIR` 派生**：
   - 移除早期测试便利遗留的 `--wal` / `--blobs` 离散 CLI 标志（与 `execDoctor --wal`），新增 `--no-save` 用于无头运行跳过持久化。
   - 修复 `Config.blob_dir` 默认硬编码 `".zbit/blobs"` 导致污染工作区目录的缺陷（`Config.blob_dir` 默认改为 `""`，仅在显式提供或由运行时挂载工作区持久化目录时启用）。
-  - 交互式 TUI、持久化无头 `run`、`daemon rpc` 与 `resumeFromLog` 均统一从 `{ZBIT_CONFIG_DIR}/sessions/<workspace_hash>/` 派生 `wal_path` 与 `blobs/`（`execDoctor` 保持只读，直接检查该目录下最新会话 WAL）。
+  - 交互式 TUI、持久化无头 `run`、`rpc` 与 `resumeFromLog` 均统一从 `{ZBIT_CONFIG_DIR}/sessions/<workspace_hash>/` 派生 `wal_path` 与 `blobs/`（`execDoctor` 保持只读，直接检查该目录下最新会话 WAL）。
 - **清理空壳斜杠命令并接通 `/reload`**：
   - 在 `agent.zig` 增加 `Session.reloadSkills`（调用 `ext.reloadSkillsDelta` 并向 L1 尾部追加 `<skills_delta>`），并在 `serve.zig` 新增 `"ext/reload"` RPC 端点，使 TUI `/reload` 真实端到端刷新技能索引与 `@` 补全列表。
   - 从 `BUILTIN_SLASH_COMMANDS` 下架尚未实现的 4 个占位命令（`/diff`、`/rename`、`/export`、`/trust`），保留 16 个真实可用的斜杠命令，拒绝空壳菜单。
