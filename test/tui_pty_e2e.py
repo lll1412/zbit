@@ -760,6 +760,28 @@ def main() -> int:
                 timeout=8.0,
                 desc="/resume transcript restored",
             )
+
+            # 9. End-to-end Rewind panel via /rewind: pick Turn 2, truncate Turn 3, prefill composer
+            pty_resume.write(b"/rewind\r")
+            pty_resume.wait_for(
+                lambda s: "Rewind" in s.full_text()
+                and "3/4" in s.full_text()
+                and "Turn 2" in s.full_text()
+                and "Message zbit" not in s.full_text(),
+                timeout=5.0,
+                desc="Rewind panel open with 3/4 counter badge",
+            )
+            pty_resume.write(b"\r")
+            pty_resume.wait_for(
+                lambda s: "rewound to turn 2" in s.full_text()
+                and "third prompt" in s.row_text(20)
+                and "Reply three body" not in s.full_text()
+                and "Reply two body" in s.full_text(),
+                timeout=8.0,
+                desc="Rewind to turn 2 truncates timeline and prefills composer",
+            )
+            pty_resume.write(b"\x03")  # clear prefilled composer before clean double-Ctrl+C exit
+            pty_resume.drain(0.1)
             pty_resume.close_and_assert_clean()
         except Exception:
             if pty_resume.proc.poll() is None:

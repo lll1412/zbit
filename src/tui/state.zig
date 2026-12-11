@@ -133,6 +133,17 @@ pub const SessionInfo = struct {
     is_current: bool,
 };
 
+pub const RewindTurnInfo = struct {
+    turn_idx: u32,
+    prompt: []u8,
+    edited_files_after: usize,
+};
+
+pub const RewindStep = enum {
+    pick_turn,
+    pick_mode,
+};
+
 pub const VisualRow = struct {
     vkind: VisualRowKind,
     turn_num: usize = 0,
@@ -417,6 +428,11 @@ pub const TuiAppState = struct {
     at_popup_dismissed: bool = false,
     pending_approval: ?PendingApproval = null,
     pending_question: ?PendingQuestion = null,
+    rewind_panel_open: bool = false,
+    rewind_step: RewindStep = .pick_turn,
+    rewind_turns: std.ArrayList(RewindTurnInfo) = .empty,
+    rewind_vp: ListViewport = .{},
+    rewind_restore_files: bool = false,
     history: std.ArrayList([]u8) = .empty,
     history_idx: ?usize = null,
     history_draft: std.ArrayList(u8) = .empty,
@@ -512,6 +528,8 @@ pub const TuiAppState = struct {
     req_jobs_kill: ?u64 = null,
     req_sessions_list: ?u64 = null,
     req_session_resume: ?u64 = null,
+    req_session_turns: ?u64 = null,
+    req_session_rewind: ?u64 = null,
     req_turn_send: ?u64 = null,
 
     pub fn init(no_color: bool) TuiAppState {
@@ -532,6 +550,8 @@ pub const TuiAppState = struct {
         if (self.pending_question) |*pq| pq.deinit(alloc);
         self.clearSessions(alloc);
         self.sessions.deinit(alloc);
+        self.clearRewindTurns(alloc);
+        self.rewind_turns.deinit(alloc);
         self.clearJobs(alloc);
         self.jobs.deinit(alloc);
         self.fold_overrides.deinit(alloc);
@@ -566,6 +586,11 @@ pub const TuiAppState = struct {
             alloc.free(s.title);
         }
         self.sessions.clearRetainingCapacity();
+    }
+
+    pub fn clearRewindTurns(self: *TuiAppState, alloc: std.mem.Allocator) void {
+        for (self.rewind_turns.items) |t| alloc.free(t.prompt);
+        self.rewind_turns.clearRetainingCapacity();
     }
 
     pub fn setWorkspaceAbs(self: *TuiAppState, path: []const u8) void {
@@ -813,18 +838,18 @@ pub fn parseCanonicalPermStr(raw: []const u8) ?[]const u8 {
 }
 
 pub fn isSlashPopupOpen(state: *const TuiAppState) bool {
-    if (state.panel.open or state.pending_approval != null or state.pending_question != null or state.queue.focused or state.slash_popup_dismissed) return false;
+    if (state.panel.open or state.pending_approval != null or state.pending_question != null or state.rewind_panel_open or state.queue.focused or state.slash_popup_dismissed) return false;
     if (state.composer.items.len == 0 or state.composer.items[0] != '/') return false;
     return std.mem.indexOfScalar(u8, state.composer.items, ' ') == null;
 }
 
 pub fn isSlashArgPopupOpen(state: *const TuiAppState) bool {
-    if (state.panel.open or state.pending_approval != null or state.pending_question != null or state.queue.focused or state.slash_arg_dismissed) return false;
+    if (state.panel.open or state.pending_approval != null or state.pending_question != null or state.rewind_panel_open or state.queue.focused or state.slash_arg_dismissed) return false;
     return findActiveSlashArgContext(state.composer.items) != null;
 }
 
 pub fn isAtPopupOpen(state: *const TuiAppState) bool {
-    if (state.panel.open or state.pending_approval != null or state.pending_question != null or state.queue.focused or state.at_popup_dismissed) return false;
+    if (state.panel.open or state.pending_approval != null or state.pending_question != null or state.rewind_panel_open or state.queue.focused or state.at_popup_dismissed) return false;
     if (isSlashPopupOpen(state)) return false;
     const q = findActiveAtQuery(state.composer.items, state.cursor) orelse return false;
     if (state.at_candidates.items.len == 0) return false;
@@ -977,7 +1002,7 @@ pub fn insertSanitizedText(l0: std.mem.Allocator, state: *TuiAppState, raw_txt: 
         }
         return;
     }
-    if (state.panel.open or state.queue.focused) return;
+    if (state.panel.open or state.queue.focused or state.rewind_panel_open) return;
 
     var clean_buf: std.ArrayList(u8) = .empty;
     defer clean_buf.deinit(l0);
@@ -1142,7 +1167,7 @@ pub fn hitForMousePos(state: *const TuiAppState, row_in: i16, col_in: i16) ?*con
     if (row_in < 0 or col_in < 0) return null;
     const row: u16 = @intCast(row_in);
     const col: u16 = @intCast(col_in);
-    if (state.panel.open or state.pending_approval != null or state.pending_question != null) return null;
+    if (state.panel.open or state.pending_approval != null or state.pending_question != null or state.rewind_panel_open) return null;
     if (col < state.visible_body_x0 or col >= state.visible_body_x1) return null;
     if (row < state.visible_hit_top_y) return null;
     const rel = row - state.visible_hit_top_y;

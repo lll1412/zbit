@@ -166,7 +166,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
     // 3. Adaptive multi-line composer with comfortable vertical padding (hidden when Data/Approval/Question panel is open)
     const margin_x: u16 = if (win.width > Layout.min_margin_width) Layout.composer_margin_x else 0;
     const comp_w: u16 = win.width - (margin_x * 2);
-    const has_bottom_panel: bool = (state.panel.open or state.pending_approval != null or state.pending_question != null) and
+    const has_bottom_panel: bool = (state.panel.open or state.pending_approval != null or state.pending_question != null or state.rewind_panel_open) and
         win.height >= Layout.panel_min_screen_height;
     const show_composer: bool = !has_bottom_panel;
 
@@ -270,7 +270,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
         }
 
         // Hardware blinking block cursor (DECSCUSR 1) positioned by display width inside padded composer
-        if (!state.queue.focused and state.pending_approval == null and state.pending_question == null) {
+        if (!state.queue.focused and state.pending_approval == null and state.pending_question == null and !state.rewind_panel_open) {
             comp_win.showCursor(cursor_vis_col, comp_pad_y + cursor_vis_row);
             comp_win.setCursorShape(.block_blink);
         } else {
@@ -1065,13 +1065,14 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                 }),
                 "  TTY      0 probes · DECSCUSR 1 block · OSC 8/22 links active",
             };
-            const help_lines = [16][]const u8{
+            const help_lines = [18][]const u8{
                 "  ── Keybindings ──",
                 "  Ctrl+P         Toggle Config / Data panel",
                 "  Ctrl+T         Cycle turn fold (auto / all / off)",
                 "  Shift+Tab      Cycle permissions (ask / auto / full-access)",
                 "  Alt+E          Cycle reasoning effort",
                 "  Ctrl+Q         Focus running message queue",
+                "  Esc Esc        Open Rewind panel (empty input)",
                 "  Click ▸/▾      Expand or collapse Activity / Thinking / Tool",
                 "  Click >        Fold or unfold a turn block",
                 "  Ctrl+Click     Open URL or workspace file / directory",
@@ -1080,6 +1081,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                 "  /thinking      Set reasoning effort level",
                 "  /permissions   Set ask / auto / full-access",
                 "  /resume        Resume a saved workspace session",
+                "  /rewind        Rewind conversation & files [turn] [--files]",
                 "  /jobs /status  Inspect background jobs or runtime status",
                 "  /compact /new  Run 9-section compact, /fork, or fresh session",
             };
@@ -1127,12 +1129,14 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
         }
     }
 
-    // 7. Bottom-docked interactive panels (Approval/Escalation and ask_user_question, covering composer cleanly like Ctrl+P)
+    // 7. Bottom-docked interactive panels (Question, Approval/Escalation, Rewind — covering composer cleanly like Ctrl+P)
     if (win.height >= Layout.panel_min_screen_height) {
         if (state.pending_question) |pq| {
             try renderQuestionPanel(fa, win, tokens, &pq, margin_x, comp_w, composer_chrome_from_bottom);
         } else if (state.pending_approval) |ap| {
             try renderApprovalPanel(fa, win, tokens, &ap, margin_x, comp_w, composer_chrome_from_bottom);
+        } else if (state.rewind_panel_open) {
+            try renderRewindPanel(fa, win, tokens, state, margin_x, comp_w, composer_chrome_from_bottom);
         }
     }
 
@@ -1415,6 +1419,194 @@ pub fn renderQuestionPanel(
             "↑/↓ select · Enter confirm · Esc cancel";
         _ = mwin.printSegment(.{
             .text = try truncateUtf8ToWidth(fa, hint, @max(@as(usize, 4), row_w -| 2)),
+            .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_surface },
+        }, .{ .row_offset = @intCast(mwin.height - 1), .col_offset = 1 });
+    }
+}
+
+fn flattenSingleLine(fa: std.mem.Allocator, raw: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var prev_space = false;
+    for (raw) |b| {
+        if (b == '\n' or b == '\r' or b == '\t' or b == ' ') {
+            if (!prev_space and out.items.len > 0) {
+                try out.append(fa, ' ');
+                prev_space = true;
+            }
+        } else if (b < 0x20 or b == 0x7F) {
+            continue;
+        } else {
+            try out.append(fa, b);
+            prev_space = false;
+        }
+    }
+    return std.mem.trimEnd(u8, out.items, " ");
+}
+
+pub fn renderRewindPanel(
+    fa: std.mem.Allocator,
+    win: vaxis.Window,
+    tokens: ThemeTokens,
+    state: *TuiAppState,
+    margin_x: u16,
+    comp_w: u16,
+    composer_chrome_from_bottom: u16,
+) !void {
+    const avail_h: u16 = win.height -| (Layout.top_bar_rows + composer_chrome_from_bottom);
+    if (comp_w < 20 or avail_h < 7) return;
+
+    const max_vis: usize = @min(Layout.slash_popup_max_rows, @as(usize, avail_h -| 6));
+    const body_rows_desired: usize = switch (state.rewind_step) {
+        .pick_turn => @max(@as(usize, 1), @min(state.rewind_turns.items.len, @max(@as(usize, 1), max_vis))),
+        .pick_mode => 4,
+    };
+    const desired_h: usize = Layout.panel_border_rows + 4 + body_rows_desired;
+    const ph: u16 = @intCast(@min(desired_h, avail_h));
+    const py: i17 = @intCast(win.height - composer_chrome_from_bottom - ph);
+
+    const mwin = win.child(.{
+        .x_off = @intCast(margin_x),
+        .y_off = py,
+        .width = comp_w,
+        .height = ph,
+        .border = .{ .where = .all, .style = .{ .fg = tokens.border, .bg = tokens.bg_surface } },
+    });
+    mwin.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.barStyle() });
+    const inner_w: usize = @max(@as(usize, 12), @as(usize, mwin.width));
+    const body_top: u16 = if (mwin.height >= 4) 2 else 1;
+    const body_limit: u16 = mwin.height -| 2;
+
+    if (state.rewind_step == .pick_turn) {
+        _ = mwin.printSegment(.{
+            .text = try truncateUtf8ToWidth(fa, " ↺ Rewind", inner_w),
+            .style = .{ .fg = tokens.accent, .bg = tokens.bg_surface, .bold = true },
+        }, .{ .row_offset = 0 });
+        if (state.rewind_turns.items.len > 0) {
+            try renderPopupCounterBadge(fa, win, margin_x, comp_w, py, state.rewind_vp.selected, state.rewind_turns.items.len, tokens);
+        }
+    } else {
+        const hdr_txt: []const u8 = if (state.rewind_turns.items.len > 0) blk: {
+            const sel = @min(state.rewind_vp.selected, state.rewind_turns.items.len - 1);
+            break :blk try fa.print(" ↺ Rewind · Turn {d}", .{state.rewind_turns.items[sel].turn_idx});
+        } else " ↺ Rewind";
+        _ = mwin.printSegment(.{
+            .text = try truncateUtf8ToWidth(fa, hdr_txt, inner_w),
+            .style = .{ .fg = tokens.accent, .bg = tokens.bg_surface, .bold = true },
+        }, .{ .row_offset = 0 });
+    }
+
+    if (mwin.height >= 4) {
+        try renderHairlineDivider(fa, mwin, 1, tokens.border, tokens.bg_surface);
+        try renderHairlineDivider(fa, mwin, @intCast(mwin.height - 2), tokens.border, tokens.bg_surface);
+    }
+
+    const vis_rows: usize = if (body_limit > body_top) @as(usize, body_limit - body_top) else 1;
+    if (state.rewind_step == .pick_turn) {
+        if (state.rewind_turns.items.len == 0) {
+            const empty_msg = if (state.req_session_turns != null)
+                "  Loading turn checkpoints…"
+            else
+                "  No turn checkpoints available";
+            _ = mwin.printSegment(.{
+                .text = try truncateUtf8ToWidth(fa, empty_msg, inner_w),
+                .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_surface },
+            }, .{ .row_offset = body_top });
+        } else {
+            state.rewind_vp.total_items = state.rewind_turns.items.len;
+            state.rewind_vp.ensureVisible(vis_rows);
+            var r: usize = 0;
+            while (r < vis_rows and state.rewind_vp.scroll_offset + r < state.rewind_turns.items.len) : (r += 1) {
+                const idx = state.rewind_vp.scroll_offset + r;
+                const t = state.rewind_turns.items[idx];
+                const is_sel = (idx == state.rewind_vp.selected);
+                const row_st: vaxis.Style = if (is_sel)
+                    (if (tokens.mode == .no_color) .{ .reverse = true, .bold = true } else .{ .fg = tokens.fg_primary, .bg = tokens.selection_bg, .bold = true })
+                else
+                    tokens.barStyle();
+                const draw_y: u16 = body_top + @as(u16, @intCast(r));
+                const rwin = mwin.child(.{ .x_off = 0, .y_off = @intCast(draw_y), .width = mwin.width, .height = 1 });
+                rwin.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = row_st });
+
+                const left_raw: []const u8 = if (t.turn_idx == 0)
+                    try fa.print(" {s} Turn 0 · Empty session (start)", .{if (is_sel) "▸" else " "})
+                else blk: {
+                    const flat = try flattenSingleLine(fa, t.prompt);
+                    if (flat.len > 0) {
+                        break :blk try fa.print(" {s} Turn {d} · {s}", .{ if (is_sel) "▸" else " ", t.turn_idx, flat });
+                    }
+                    break :blk try fa.print(" {s} Turn {d}", .{ if (is_sel) "▸" else " ", t.turn_idx });
+                };
+
+                if (t.edited_files_after > 0) {
+                    const badge = if (t.edited_files_after == 1)
+                        "1 file"
+                    else
+                        try fa.print("{d} files", .{t.edited_files_after});
+                    const badge_w = utf8DisplayWidth(badge);
+                    const reserve_r = badge_w + 1;
+                    const left_budget: usize = if (inner_w > reserve_r + 2) inner_w - (reserve_r + 2) else @max(@as(usize, 4), inner_w / 2);
+                    const left_line = try truncateUtf8ToWidth(fa, left_raw, left_budget);
+                    _ = rwin.printSegment(.{ .text = left_line, .style = row_st }, .{ .col_offset = 0 });
+                    if (inner_w > reserve_r + 1) {
+                        const badge_col: u16 = @intCast(inner_w - reserve_r);
+                        const badge_st: vaxis.Style = if (tokens.mode == .no_color)
+                            row_st
+                        else
+                            .{ .fg = tokens.warn, .bg = row_st.bg, .bold = is_sel };
+                        _ = rwin.printSegment(.{ .text = badge, .style = badge_st }, .{ .col_offset = badge_col });
+                    }
+                } else {
+                    const left_line = try truncateUtf8ToWidth(fa, left_raw, inner_w);
+                    _ = rwin.printSegment(.{ .text = left_line, .style = row_st }, .{ .col_offset = 0 });
+                }
+            }
+        }
+    } else if (state.rewind_turns.items.len > 0) {
+        const sel = @min(state.rewind_vp.selected, state.rewind_turns.items.len - 1);
+        const target = state.rewind_turns.items[sel];
+        var cur_row: u16 = body_top;
+        if (cur_row < body_limit) {
+            const flat = try flattenSingleLine(fa, target.prompt);
+            const target_line = if (target.turn_idx == 0)
+                "  Target: Turn 0 · Empty session (start)"
+            else if (flat.len > 0)
+                try fa.print("  Target: Turn {d} · {s}", .{ target.turn_idx, flat })
+            else
+                try fa.print("  Target: Turn {d}", .{target.turn_idx});
+            _ = mwin.printSegment(.{
+                .text = try truncateUtf8ToWidth(fa, target_line, inner_w),
+                .style = .{ .fg = tokens.fg_primary, .bg = tokens.bg_surface, .bold = true },
+            }, .{ .row_offset = cur_row });
+            cur_row += 1;
+        }
+        if (cur_row + 2 < body_limit) cur_row += 1;
+
+        const mode_opts = [2][]const u8{
+            "[1] Conversation only",
+            try fa.print("[2] Conversation + restore files ({d})", .{target.edited_files_after}),
+        };
+        for (mode_opts, 0..) |lbl, idx| {
+            if (cur_row >= body_limit) break;
+            const is_sel = (idx == @as(usize, @intFromBool(state.rewind_restore_files)));
+            const row_st: vaxis.Style = if (is_sel)
+                (if (tokens.mode == .no_color) .{ .reverse = true, .bold = true } else .{ .fg = tokens.fg_primary, .bg = tokens.selection_bg, .bold = true })
+            else
+                tokens.barStyle();
+            const rwin = mwin.child(.{ .x_off = 0, .y_off = @intCast(cur_row), .width = mwin.width, .height = 1 });
+            rwin.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = row_st });
+            const row_s = try truncateUtf8ToWidth(fa, try fa.print(" {s} {s}", .{ if (is_sel) "▸" else " ", lbl }), inner_w);
+            _ = rwin.printSegment(.{ .text = row_s, .style = row_st }, .{});
+            cur_row += 1;
+        }
+    }
+
+    if (mwin.height >= 4) {
+        const hint = switch (state.rewind_step) {
+            .pick_turn => "↑/↓ select · Enter choose · Esc close",
+            .pick_mode => "↑/↓ toggle · 1/2/Enter confirm · Esc back",
+        };
+        _ = mwin.printSegment(.{
+            .text = try truncateUtf8ToWidth(fa, hint, @max(@as(usize, 4), inner_w -| 2)),
             .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_surface },
         }, .{ .row_offset = @intCast(mwin.height - 1), .col_offset = 1 });
     }

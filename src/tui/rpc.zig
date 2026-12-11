@@ -41,6 +41,22 @@ pub fn sendSessionResumeRpc(l0: std.mem.Allocator, client: *serve.Client, state:
     state.req_session_resume = client.request("session/resume", w.written()) catch null;
 }
 
+pub fn sendSessionTurnsRpc(client: *serve.Client, state: *TuiAppState) void {
+    state.req_session_turns = client.request("session/turns", "{}") catch null;
+}
+
+pub fn sendSessionRewindRpc(
+    l0: std.mem.Allocator,
+    client: *serve.Client,
+    state: *TuiAppState,
+    turn_idx: u32,
+    restore_files: bool,
+) !void {
+    const body = try l0.print("{{\"turn_idx\":{d},\"restore_files\":{}}}", .{ turn_idx, restore_files });
+    defer l0.free(body);
+    state.req_session_rewind = client.request("session/rewind", body) catch null;
+}
+
 pub fn sendPromptRpc(l0: std.mem.Allocator, client: *serve.Client, prompt: []const u8, state: *TuiAppState) !void {
     try state.md.appendUserMessage(l0, prompt);
     state.auto_scroll = true;
@@ -436,7 +452,7 @@ pub fn applySessionsListPayload(l0: std.mem.Allocator, state: *TuiAppState, obj:
     }
 }
 
-pub fn applySessionResumePayload(l0: std.mem.Allocator, state: *TuiAppState, client: *serve.Client, obj: std.json.ObjectMap) !void {
+pub fn hydrateTranscriptMessages(l0: std.mem.Allocator, state: *TuiAppState, obj: std.json.ObjectMap) !void {
     state.pacer.clearRetainingCapacity();
     state.ticker_active.store(false, .release);
     state.md.reset(l0);
@@ -483,8 +499,90 @@ pub fn applySessionResumePayload(l0: std.mem.Allocator, state: *TuiAppState, cli
     state.req_turn_send = null;
     state.shimmer_active.store(false, .release);
     state.auto_scroll = true;
+    state.row_cache.invalidate();
+}
+
+pub fn applySessionResumePayload(l0: std.mem.Allocator, state: *TuiAppState, client: *serve.Client, obj: std.json.ObjectMap) !void {
+    try hydrateTranscriptMessages(l0, state, obj);
+    state.clearRewindTurns(l0);
+    state.rewind_vp = .{};
+    state.rewind_panel_open = false;
+    state.rewind_step = .pick_turn;
+    state.rewind_restore_files = false;
     state.setNotice("session resumed");
     sendSessionsListRpc(client, state);
+}
+
+pub fn applySessionTurnsPayload(l0: std.mem.Allocator, state: *TuiAppState, obj: std.json.ObjectMap) !void {
+    state.clearRewindTurns(l0);
+    const arr_val = obj.get("turns") orelse {
+        state.rewind_vp = .{};
+        return;
+    };
+    if (arr_val != .array) {
+        state.rewind_vp = .{};
+        return;
+    }
+    for (arr_val.array.items) |item| {
+        if (item != .object) continue;
+        const to = item.object;
+        const turn_idx: u32 = if (to.get("turn_idx")) |v| if (v == .integer and v.integer >= 0) @intCast(v.integer) else 0 else 0;
+        const prompt = if (to.get("prompt")) |v| if (v == .string) v.string else "" else "";
+        const edited: usize = if (to.get("edited_files_after")) |v| if (v == .integer and v.integer >= 0) @intCast(v.integer) else 0 else 0;
+        const dup_prompt = try l0.dupe(u8, prompt);
+        errdefer l0.free(dup_prompt);
+        try state.rewind_turns.append(l0, .{
+            .turn_idx = turn_idx,
+            .prompt = dup_prompt,
+            .edited_files_after = edited,
+        });
+    }
+    const n = state.rewind_turns.items.len;
+    state.rewind_vp.total_items = n;
+    state.rewind_vp.scroll_offset = 0;
+    if (n >= 2) {
+        var max_turn: u32 = 0;
+        for (state.rewind_turns.items) |t| {
+            if (t.turn_idx > max_turn) max_turn = t.turn_idx;
+        }
+        var best_idx: ?usize = null;
+        for (state.rewind_turns.items, 0..) |t, idx| {
+            if (t.turn_idx < max_turn) best_idx = idx;
+        }
+        state.rewind_vp.selected = best_idx orelse (n - 1);
+    } else {
+        state.rewind_vp.selected = 0;
+    }
+    state.rewind_vp.ensureVisible(Layout.slash_popup_max_rows);
+}
+
+pub fn applySessionRewindPayload(l0: std.mem.Allocator, state: *TuiAppState, obj: std.json.ObjectMap) !void {
+    try hydrateTranscriptMessages(l0, state, obj);
+    state.rewind_panel_open = false;
+    state.rewind_step = .pick_turn;
+    state.rewind_restore_files = false;
+    state.panel.open = false;
+    state.slash_popup_dismissed = false;
+    state.slash_arg_dismissed = false;
+    state.at_popup_dismissed = false;
+
+    if (obj.get("rewound_prompt")) |rp| if (rp == .string and rp.string.len > 0) {
+        state.composer.clearRetainingCapacity();
+        try state.composer.appendSlice(l0, rp.string);
+        state.cursor = state.composer.items.len;
+        state.history_idx = null;
+    };
+
+    const turn_idx: u64 = if (obj.get("turn_idx")) |tv| if (tv == .integer and tv.integer >= 0) @intCast(tv.integer) else 0 else 0;
+    const restored_count: u64 = if (obj.get("restored_count")) |rv| if (rv == .integer and rv.integer >= 0) @intCast(rv.integer) else 0 else 0;
+    var nbuf: [96]u8 = undefined;
+    var nw: std.Io.Writer = .fixed(&nbuf);
+    if (restored_count > 0) {
+        nw.print("rewound to turn {d} + restored {d} file(s)", .{ turn_idx, restored_count }) catch {};
+    } else {
+        nw.print("rewound to turn {d} (gen {d})", .{ turn_idx, state.branch_generation }) catch {};
+    }
+    state.setNotice(nbuf[0..nw.end]);
 }
 
 pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve.Client, raw_json: []const u8) !void {
@@ -507,6 +605,14 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         (state.req_model_select != null and resp_id == state.req_model_select.?))
                     {
                         state.panel.setStatusSlot(msg);
+                        state.setNotice(msg);
+                    } else if (state.req_session_turns != null and resp_id == state.req_session_turns.?) {
+                        state.req_session_turns = null;
+                        state.rewind_panel_open = false;
+                        state.setNotice(msg);
+                    } else if (state.req_session_rewind != null and resp_id == state.req_session_rewind.?) {
+                        state.req_session_rewind = null;
+                        state.rewind_panel_open = false;
                         state.setNotice(msg);
                     } else if (state.req_session_resume != null and resp_id == state.req_session_resume.?) {
                         state.req_session_resume = null;
@@ -597,6 +703,12 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                     } else if (state.req_session_resume != null and resp_id == state.req_session_resume.?) {
                         state.req_session_resume = null;
                         try applySessionResumePayload(l0, state, client, robj);
+                    } else if (state.req_session_turns != null and resp_id == state.req_session_turns.?) {
+                        state.req_session_turns = null;
+                        try applySessionTurnsPayload(l0, state, robj);
+                    } else if (state.req_session_rewind != null and resp_id == state.req_session_rewind.?) {
+                        state.req_session_rewind = null;
+                        try applySessionRewindPayload(l0, state, robj);
                     }
                 }
             }

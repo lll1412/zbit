@@ -200,6 +200,7 @@ pub const RewindResult = struct {
     new_branch_generation: u32,
     files_restored: bool,
     restored_file_count: usize,
+    rewound_prompt: []const u8 = "", // borrowed from Session.last_rewound_prompt until next rewind/deinit
 };
 
 pub const EventPayload = union(enum) {
@@ -405,6 +406,7 @@ pub const Session = struct {
     active_skills: std.ArrayList([]u8) = .empty,
     last_compaction_summary: []u8 = &.{},
     latest_verification: []u8 = &.{},
+    last_rewound_prompt: []u8 = &.{},
 
     owned_endpoint: ?[]u8 = null,
     owned_api_key: ?[]u8 = null,
@@ -481,6 +483,7 @@ pub const Session = struct {
 
         if (self.last_compaction_summary.len > 0) l0.free(self.last_compaction_summary);
         if (self.latest_verification.len > 0) l0.free(self.latest_verification);
+        if (self.last_rewound_prompt.len > 0) l0.free(self.last_rewound_prompt);
 
         if (self.owned_endpoint) |ep| l0.free(ep);
         if (self.owned_api_key) |ak| l0.free(ak);
@@ -739,6 +742,17 @@ pub const Session = struct {
             }
         }
 
+        var captured_prompt: []const u8 = "";
+        const cut_idx = @min(target_msg_count, self.history.items.len);
+        for (self.history.items[cut_idx..]) |entry| {
+            if (entry.kind == .user) {
+                captured_prompt = entry.content;
+                break;
+            }
+        }
+        const next_rewound_prompt: []u8 = if (captured_prompt.len > 0) try l0.dupe(u8, captured_prompt) else &.{};
+        errdefer if (next_rewound_prompt.len > 0) l0.free(next_rewound_prompt);
+
         if (target_msg_count < self.history.items.len) {
             while (self.history.items.len > target_msg_count) {
                 var popped = self.history.pop().?;
@@ -746,6 +760,9 @@ pub const Session = struct {
             }
             try rebuildSegmentsFromHistory(self);
         }
+
+        if (self.last_rewound_prompt.len > 0) l0.free(self.last_rewound_prompt);
+        self.last_rewound_prompt = next_rewound_prompt;
 
         var keep_cp: usize = 0;
         while (keep_cp < self.turn_checkpoints.items.len) {
@@ -782,6 +799,7 @@ pub const Session = struct {
             .new_branch_generation = self.branch_generation,
             .files_restored = files_restored_flag,
             .restored_file_count = restored_count,
+            .rewound_prompt = self.last_rewound_prompt,
         };
     }
 
@@ -1834,6 +1852,10 @@ pub const Session = struct {
         for (self.history.items) |*e| freeHistoryEntry(l0, e);
         self.history.clearRetainingCapacity();
         self.turn_checkpoints.clearRetainingCapacity();
+        if (self.last_rewound_prompt.len > 0) {
+            l0.free(self.last_rewound_prompt);
+            self.last_rewound_prompt = &.{};
+        }
         self.segments.deinit(l0);
         self.segments = mem_mod.SegmentStore.init();
 
@@ -1888,7 +1910,43 @@ pub const Session = struct {
                     if (tname.len == 0) continue;
                     try appendToolHistoryAndSegmentWithSummary(self, rec.turn_id, rec.step_idx, rec.call_id, tname, args_sum, content);
                 },
+                .branch_fork => {
+                    const from_turn: u64 = if (obj.get("from_turn")) |fv|
+                        if (fv == .integer and fv.integer >= 0) @intCast(fv.integer) else rec.turn_id
+                    else
+                        rec.turn_id;
+                    var truncated = false;
+                    while (self.history.items.len > 0 and self.history.items[self.history.items.len - 1].turn_id > from_turn) {
+                        var popped = self.history.pop().?;
+                        freeHistoryEntry(l0, &popped);
+                        truncated = true;
+                    }
+                    if (truncated) {
+                        try rebuildSegmentsFromHistory(self);
+                    }
+                },
                 else => {},
+            }
+        }
+
+        if (self.history.items.len > 0) {
+            try self.turn_checkpoints.append(l0, .{
+                .turn_idx = 0,
+                .msg_count = 0,
+                .edit_snapshot_idx = 0,
+            });
+            for (self.history.items, 0..) |e, idx| {
+                if (e.turn_id == 0) continue;
+                const t_idx: u32 = @intCast(e.turn_id);
+                if (self.turn_checkpoints.items.len > 0 and self.turn_checkpoints.items[self.turn_checkpoints.items.len - 1].turn_idx == t_idx) {
+                    self.turn_checkpoints.items[self.turn_checkpoints.items.len - 1].msg_count = idx + 1;
+                } else {
+                    try self.turn_checkpoints.append(l0, .{
+                        .turn_idx = t_idx,
+                        .msg_count = idx + 1,
+                        .edit_snapshot_idx = 0,
+                    });
+                }
             }
         }
 
@@ -1951,10 +2009,15 @@ pub const Session = struct {
         for (self.history.items) |*e| freeHistoryEntry(l0, e);
         self.history.clearRetainingCapacity();
         self.turn_checkpoints.clearRetainingCapacity();
+        if (self.last_rewound_prompt.len > 0) {
+            l0.free(self.last_rewound_prompt);
+            self.last_rewound_prompt = &.{};
+        }
         self.segments.deinit(l0);
         self.segments = mem_mod.SegmentStore.init();
         self.next_turn_id = 1;
         self.branch_generation = 0;
+
         self.last_prompt_tokens = 0;
         self.last_cached_tokens = 0;
         self.last_cache_n = 0;
@@ -1994,64 +2057,129 @@ pub const Session = struct {
 
     const max_export_transcript_bytes: usize = 4 * 1024 * 1024;
 
+    /// 导出全部可回退检查点 JSON（覆盖 turn 0 与 turn_checkpoints），返回 owned_transfer 切片。
+    pub fn exportTurnCheckpointsJson(self: *Session, alloc: std.mem.Allocator) ![]u8 {
+        try self.state_op_mutex.lock(self.io);
+        defer self.state_op_mutex.unlock(self.io);
+
+        var w: std.Io.Writer.Allocating = .init(alloc);
+        errdefer w.deinit();
+
+        try w.writer.writeAll("{\"turns\":[");
+        var wrote_any = false;
+        const has_turn_zero = self.turn_checkpoints.items.len > 0 and self.turn_checkpoints.items[0].turn_idx == 0;
+        if (!has_turn_zero) {
+            const edited_after = countRestorableSnapshotsAfter(self.jobs.edit_snapshots.items, 0);
+            try w.writer.print("{{\"turn_idx\":0,\"prompt\":\"\",\"edited_files_after\":{d}}}", .{edited_after});
+            wrote_any = true;
+        }
+        for (self.turn_checkpoints.items) |cp| {
+            if (wrote_any) try w.writer.writeByte(',');
+            wrote_any = true;
+            const prompt: []const u8 = if (cp.turn_idx == 0) "" else findTurnUserPrompt(self.history.items, cp.turn_idx);
+            const edited_after = countRestorableSnapshotsAfter(self.jobs.edit_snapshots.items, cp.edit_snapshot_idx);
+            try w.writer.print("{{\"turn_idx\":{d},\"prompt\":", .{cp.turn_idx});
+            try std.json.Stringify.encodeJsonString(prompt, .{}, &w.writer);
+            try w.writer.print(",\"edited_files_after\":{d}}}", .{edited_after});
+        }
+        try w.writer.writeAll("]}");
+        return w.toOwnedSlice();
+    }
+
+    /// 导出当前历史消息数组 JSON（与 exportTranscriptJson 的 messages 字段格式完全一致），返回 owned_transfer 切片。
+    pub fn exportTranscriptMessagesJson(self: *Session, alloc: std.mem.Allocator) ![]u8 {
+        try self.state_op_mutex.lock(self.io);
+        defer self.state_op_mutex.unlock(self.io);
+
+        var w: std.Io.Writer.Allocating = .init(alloc);
+        errdefer w.deinit();
+        try writeTranscriptMessagesJson(self.history.items, &w.writer);
+        return w.toOwnedSlice();
+    }
+
     pub fn exportTranscriptJson(self: *Session, alloc: std.mem.Allocator) ![]u8 {
+        try self.state_op_mutex.lock(self.io);
+        defer self.state_op_mutex.unlock(self.io);
+
         var w: std.Io.Writer.Allocating = .init(alloc);
         errdefer w.deinit();
 
         const base = if (self.active_wal_path.len > 0) std.fs.path.basename(self.active_wal_path) else "session";
         const stem = if (std.mem.endsWith(u8, base, ".wal")) base[0 .. base.len - ".wal".len] else base;
 
-        // 限制单次恢复回传大小不超过 4 MiB：从末尾向前纳入完整历史，超出时保留尾部并在首条补省略提示（完整记录仍在 WAL）
-        var start_idx: usize = self.history.items.len;
-        var acc_bytes: usize = 512;
-        while (start_idx > 0) {
-            const e = self.history.items[start_idx - 1];
-            const est_row_bytes = e.content.len + e.tool_name.len + e.tool_args_summary.len + 96;
-            if (start_idx < self.history.items.len and acc_bytes + est_row_bytes > max_export_transcript_bytes) {
-                break;
-            }
-            acc_bytes += est_row_bytes;
-            start_idx -= 1;
-        }
-
         try w.writer.writeAll("{\"resumed\":true,\"session_id\":");
         try std.json.Stringify.encodeJsonString(stem, .{}, &w.writer);
-        try w.writer.print(",\"branch_generation\":{d},\"messages\":[", .{self.branch_generation});
-        var wrote_any = false;
-        if (start_idx > 0) {
-            try w.writer.print(
-                "{{\"role\":\"system\",\"name\":\"\",\"content\":\"[{d} earlier message(s) omitted from view; full history preserved in WAL]\"}}",
-                .{start_idx},
-            );
-            wrote_any = true;
-        }
-        for (self.history.items[start_idx..]) |e| {
-            if (wrote_any) try w.writer.writeByte(',');
-            wrote_any = true;
-            const role_s: []const u8 = switch (e.kind) {
-                .user => "user",
-                .assistant => "assistant",
-                .tool_result => "tool",
-                .system_note => "system",
-            };
-            try w.writer.writeAll("{\"role\":");
-            try std.json.Stringify.encodeJsonString(role_s, .{}, &w.writer);
-            try w.writer.writeAll(",\"name\":");
-            try std.json.Stringify.encodeJsonString(e.tool_name, .{}, &w.writer);
-            if (e.tool_args_summary.len > 0) {
-                try w.writer.writeAll(",\"args_summary\":");
-                try std.json.Stringify.encodeJsonString(e.tool_args_summary, .{}, &w.writer);
-            }
-            try w.writer.writeAll(",\"content\":");
-            try std.json.Stringify.encodeJsonString(e.content, .{}, &w.writer);
-            try w.writer.writeByte('}');
-        }
-        try w.writer.writeAll("]}");
+        try w.writer.print(",\"branch_generation\":{d},\"messages\":", .{self.branch_generation});
+        try writeTranscriptMessagesJson(self.history.items, &w.writer);
+        try w.writer.writeByte('}');
         return w.toOwnedSlice();
     }
 };
 
 // ════════════════ § 2 内部调度、L0/L1/WAL/压缩实现与全面测试 ════════════════
+
+fn countRestorableSnapshotsAfter(snaps: []const tools.EditSnapshotRef, start_idx: usize) usize {
+    if (start_idx >= snaps.len) return 0;
+    var count: usize = 0;
+    for (snaps[start_idx..]) |snap| {
+        if (snap.prev_blob_id != null) count += 1;
+    }
+    return count;
+}
+
+fn findTurnUserPrompt(history: []const HistoryEntry, turn_idx: u32) []const u8 {
+    for (history) |e| {
+        if (e.kind == .user and e.turn_id == turn_idx) return e.content;
+    }
+    return "";
+}
+
+fn writeTranscriptMessagesJson(history: []const HistoryEntry, writer: *std.Io.Writer) !void {
+    // 限制单次恢复回传大小不超过 4 MiB：从末尾向前纳入完整历史，超出时保留尾部并在首条补省略提示（完整记录仍在 WAL）
+    var start_idx: usize = history.len;
+    var acc_bytes: usize = 512;
+    while (start_idx > 0) {
+        const e = history[start_idx - 1];
+        const est_row_bytes = e.content.len + e.tool_name.len + e.tool_args_summary.len + 96;
+        if (start_idx < history.len and acc_bytes + est_row_bytes > Session.max_export_transcript_bytes) {
+            break;
+        }
+        acc_bytes += est_row_bytes;
+        start_idx -= 1;
+    }
+
+    try writer.writeByte('[');
+    var wrote_any = false;
+    if (start_idx > 0) {
+        try writer.print(
+            "{{\"role\":\"system\",\"name\":\"\",\"content\":\"[{d} earlier message(s) omitted from view; full history preserved in WAL]\"}}",
+            .{start_idx},
+        );
+        wrote_any = true;
+    }
+    for (history[start_idx..]) |e| {
+        if (wrote_any) try writer.writeByte(',');
+        wrote_any = true;
+        const role_s: []const u8 = switch (e.kind) {
+            .user => "user",
+            .assistant => "assistant",
+            .tool_result => "tool",
+            .system_note => "system",
+        };
+        try writer.writeAll("{\"role\":");
+        try std.json.Stringify.encodeJsonString(role_s, .{}, writer);
+        try writer.writeAll(",\"name\":");
+        try std.json.Stringify.encodeJsonString(e.tool_name, .{}, writer);
+        if (e.tool_args_summary.len > 0) {
+            try writer.writeAll(",\"args_summary\":");
+            try std.json.Stringify.encodeJsonString(e.tool_args_summary, .{}, writer);
+        }
+        try writer.writeAll(",\"content\":");
+        try std.json.Stringify.encodeJsonString(e.content, .{}, writer);
+        try writer.writeByte('}');
+    }
+    try writer.writeByte(']');
+}
 
 const L0_A_PREAMBLE_AND_RULES: []const u8 =
     \\You are zbit, a fast, precise software engineering agent operating inside a local workspace.
@@ -6617,4 +6745,172 @@ test "headless interactive_mode=false completes ask_user_question immediately wi
         if (ev.payload == .done and ev.payload.done.ok) saw_done_ok = true;
     }
     try std.testing.expect(saw_done_ok);
+}
+
+test "exportTurnCheckpointsJson and rewindToTurnWithFiles capture rewound_prompt and edited_files_after" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "target.txt", .data = "v0\n" });
+    const target_path = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "target.txt" });
+    defer gpa.free(target_path);
+    const wal_path = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "turns.wal" });
+    defer gpa.free(wal_path);
+    const blob_dir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "blobs" });
+    defer gpa.free(blob_dir);
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, "/tmp/proj", true, .{});
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const sess = try Session.create(&allocs, io, .{
+        .wal_path = wal_path,
+        .blob_dir = blob_dir,
+    }, &ext, &reg);
+    defer sess.deinit();
+
+    // 1. Empty session still exports turn 0 with 0 edited files
+    const empty_json = try sess.exportTurnCheckpointsJson(gpa);
+    defer gpa.free(empty_json);
+    const empty_parsed = try std.json.parseFromSlice(std.json.Value, gpa, empty_json, .{});
+    defer empty_parsed.deinit();
+    const empty_turns = empty_parsed.value.object.get("turns").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), empty_turns.len);
+    try std.testing.expectEqual(@as(i64, 0), empty_turns[0].object.get("turn_idx").?.integer);
+    try std.testing.expectEqualStrings("", empty_turns[0].object.get("prompt").?.string);
+    try std.testing.expectEqual(@as(i64, 0), empty_turns[0].object.get("edited_files_after").?.integer);
+
+    // 2. Simulate turn 1 (no file edit) and turn 2 (with real EditSnapshotRef)
+    try sess.turn_checkpoints.append(gpa, .{ .turn_idx = 0, .msg_count = 0, .edit_snapshot_idx = 0 });
+    sess.next_turn_id = 1;
+    try sess.appendUserMessage("first prompt");
+    try sess.history.append(gpa, .{
+        .turn_id = 1,
+        .step_idx = 0,
+        .kind = .assistant,
+        .role = try gpa.dupe(u8, "assistant"),
+        .content = try gpa.dupe(u8, "first reply"),
+        .est_tokens = 2,
+    });
+    try sess.turn_checkpoints.append(gpa, .{ .turn_idx = 1, .msg_count = sess.history.items.len, .edit_snapshot_idx = sess.jobs.edit_snapshots.items.len });
+
+    sess.next_turn_id = 2;
+    try sess.appendUserMessage("second prompt to edit file");
+    var arena_inst: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_inst.deinit();
+    const l2 = arena_inst.allocator();
+    var sched = tools.Scheduler.init(l2, io, &sess.jobs, &reg, null, null);
+    const read_args = try std.json.Stringify.valueAlloc(l2, .{ .path = target_path }, .{});
+    try sched.submitAtSlot(.{ .step_idx = 0, .tool_index = 0 }, .{ .call_id = "c1", .name = "read", .args_json = read_args });
+    _ = try sched.joinAll();
+    const edit_args = try std.json.Stringify.valueAlloc(l2, .{
+        .path = target_path,
+        .old_text = "v0",
+        .new_text = "v1",
+    }, .{});
+    try sched.submitAtSlot(.{ .step_idx = 1, .tool_index = 0 }, .{ .call_id = "c2", .name = "edit", .args_json = edit_args });
+    _ = try sched.joinAll();
+    try sess.history.append(gpa, .{
+        .turn_id = 2,
+        .step_idx = 1,
+        .kind = .assistant,
+        .role = try gpa.dupe(u8, "assistant"),
+        .content = try gpa.dupe(u8, "edited target.txt"),
+        .est_tokens = 3,
+    });
+    try sess.turn_checkpoints.append(gpa, .{ .turn_idx = 2, .msg_count = sess.history.items.len, .edit_snapshot_idx = sess.jobs.edit_snapshots.items.len });
+
+    const turns_json = try sess.exportTurnCheckpointsJson(gpa);
+    defer gpa.free(turns_json);
+    const turns_parsed = try std.json.parseFromSlice(std.json.Value, gpa, turns_json, .{});
+    defer turns_parsed.deinit();
+    const turns_arr = turns_parsed.value.object.get("turns").?.array.items;
+    try std.testing.expectEqual(@as(usize, 3), turns_arr.len);
+    try std.testing.expectEqual(@as(i64, 0), turns_arr[0].object.get("turn_idx").?.integer);
+    try std.testing.expectEqual(@as(i64, 1), turns_arr[0].object.get("edited_files_after").?.integer);
+    try std.testing.expectEqual(@as(i64, 1), turns_arr[1].object.get("turn_idx").?.integer);
+    try std.testing.expectEqualStrings("first prompt", turns_arr[1].object.get("prompt").?.string);
+    try std.testing.expectEqual(@as(i64, 1), turns_arr[1].object.get("edited_files_after").?.integer);
+    try std.testing.expectEqual(@as(i64, 2), turns_arr[2].object.get("turn_idx").?.integer);
+    try std.testing.expectEqualStrings("second prompt to edit file", turns_arr[2].object.get("prompt").?.string);
+    try std.testing.expectEqual(@as(i64, 0), turns_arr[2].object.get("edited_files_after").?.integer);
+
+    // 3. Rewind to turn 1 with restore_files=true captures turn 2's prompt and restores target.txt
+    const rw = try sess.rewindToTurnWithFiles(1, true);
+    try std.testing.expectEqual(@as(u32, 1), rw.from_turn);
+    try std.testing.expectEqual(@as(u32, 1), rw.new_branch_generation);
+    try std.testing.expect(rw.files_restored);
+    try std.testing.expectEqual(@as(usize, 1), rw.restored_file_count);
+    try std.testing.expectEqualStrings("second prompt to edit file", rw.rewound_prompt);
+
+    const restored_bytes = try std.Io.Dir.cwd().readFileAlloc(io, target_path, gpa, .limited(1024));
+    defer gpa.free(restored_bytes);
+    try std.testing.expectEqualStrings("v0\n", restored_bytes);
+
+    // Truncated transcript messages preserve turn 1 and exclude turn 2
+    const msgs_json = try sess.exportTranscriptMessagesJson(gpa);
+    defer gpa.free(msgs_json);
+    try std.testing.expect(std.mem.indexOf(u8, msgs_json, "first prompt") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msgs_json, "first reply") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msgs_json, "second prompt to edit file") == null);
+
+    // 4. Subsequent rewind to turn 0 captures turn 1's prompt
+    const rw0 = try sess.rewindToTurnWithFiles(0, false);
+    try std.testing.expectEqual(@as(u32, 2), rw0.new_branch_generation);
+    try std.testing.expectEqual(@as(usize, 0), rw0.restored_file_count);
+    try std.testing.expectEqualStrings("first prompt", rw0.rewound_prompt);
+}
+
+test "hydrateHistoryFromWal honors branch_fork records and discards rewound turns" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const sdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "fork_wal_dir" });
+    defer gpa.free(sdir);
+    try std.Io.Dir.cwd().createDirPath(io, sdir);
+
+    const forked_wal = try std.fs.path.join(gpa, &.{ sdir, "s_900_1.wal" });
+    defer gpa.free(forked_wal);
+    {
+        var w = try store.WalWriter.open(io, forked_wal);
+        defer w.deinit(io);
+        _ = try w.appendBatchFsync(io, gpa, &.{
+            .{ .seq = 0, .branch_generation = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"keep turn 1\"}" },
+            .{ .seq = 0, .branch_generation = 0, .kind = .step_assistant, .turn_id = 1, .payload_json = "{\"content\":\"reply 1\"}" },
+            .{ .seq = 0, .branch_generation = 0, .kind = .turn_accepted, .turn_id = 2, .payload_json = "{\"prompt\":\"abandoned turn 2\"}" },
+            .{ .seq = 0, .branch_generation = 0, .kind = .step_assistant, .turn_id = 2, .payload_json = "{\"content\":\"abandoned reply 2\"}" },
+            .{ .seq = 0, .branch_generation = 1, .kind = .branch_fork, .turn_id = 1, .payload_json = "{\"from_turn\":1,\"files_restored\":false,\"restored_count\":0}" },
+            .{ .seq = 0, .branch_generation = 1, .kind = .turn_accepted, .turn_id = 3, .payload_json = "{\"prompt\":\"new branch turn 3\"}" },
+            .{ .seq = 0, .branch_generation = 1, .kind = .step_assistant, .turn_id = 3, .payload_json = "{\"content\":\"reply 3\"}" },
+        });
+    }
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, ".", true, .{});
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const sess = try Session.create(&allocs, io, .{ .sessions_dir = sdir }, &ext, &reg);
+    defer sess.deinit();
+
+    try sess.switchToWal(forked_wal);
+    try std.testing.expectEqual(@as(u32, 1), sess.branch_generation);
+    try std.testing.expectEqual(@as(usize, 4), sess.history.items.len);
+    try std.testing.expectEqualStrings("keep turn 1", sess.history.items[0].content);
+    try std.testing.expectEqualStrings("reply 1", sess.history.items[1].content);
+    try std.testing.expectEqualStrings("new branch turn 3", sess.history.items[2].content);
+    try std.testing.expectEqualStrings("reply 3", sess.history.items[3].content);
+
+    const turns_json = try sess.exportTurnCheckpointsJson(gpa);
+    defer gpa.free(turns_json);
+    try std.testing.expect(std.mem.indexOf(u8, turns_json, "keep turn 1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, turns_json, "new branch turn 3") != null);
+    try std.testing.expect(std.mem.indexOf(u8, turns_json, "abandoned turn 2") == null);
 }

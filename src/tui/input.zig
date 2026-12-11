@@ -47,6 +47,8 @@ const openUriWithSystemDefault = state_mod.openUriWithSystemDefault;
 const hitForMousePos = state_mod.hitForMousePos;
 const sendSessionsListRpc = rpc.sendSessionsListRpc;
 const sendSessionResumeRpc = rpc.sendSessionResumeRpc;
+const sendSessionTurnsRpc = rpc.sendSessionTurnsRpc;
+const sendSessionRewindRpc = rpc.sendSessionRewindRpc;
 const sendPromptRpc = rpc.sendPromptRpc;
 const sendConfigSetRpc = rpc.sendConfigSetRpc;
 const sendModelSelectRpc = rpc.sendModelSelectRpc;
@@ -92,6 +94,15 @@ pub fn handleMouseEvent(l0: std.mem.Allocator, vx: *vaxis.Vaxis, state: *TuiAppS
             }
         },
         .wheel_up => {
+            if (state.rewind_panel_open) {
+                if (state.rewind_step == .pick_turn) {
+                    state.rewind_vp.total_items = state.rewind_turns.items.len;
+                    state.rewind_vp.moveUp(Layout.slash_popup_max_rows);
+                } else {
+                    state.rewind_restore_files = false;
+                }
+                return;
+            }
             if (state.panel.open) {
                 if (state.panel.tab == .config) {
                     state.panel.config_vp.moveUp(state.panel.bodyRows());
@@ -106,6 +117,15 @@ pub fn handleMouseEvent(l0: std.mem.Allocator, vx: *vaxis.Vaxis, state: *TuiAppS
             state.timeline_vp.scrollBy(-Layout.mouse_scroll_step, state.last_body_rows);
         },
         .wheel_down => {
+            if (state.rewind_panel_open) {
+                if (state.rewind_step == .pick_turn) {
+                    state.rewind_vp.total_items = state.rewind_turns.items.len;
+                    state.rewind_vp.moveDown(Layout.slash_popup_max_rows);
+                } else {
+                    state.rewind_restore_files = true;
+                }
+                return;
+            }
             if (state.panel.open) {
                 if (state.panel.tab == .config) {
                     state.panel.config_vp.moveDown(state.panel.bodyRows());
@@ -399,6 +419,89 @@ pub fn handleKeyPress(
                 }
                 return;
             }
+        }
+        return;
+    }
+
+    // Priority modal capture 3: bottom-docked Rewind panel
+    if (state.rewind_panel_open) {
+        if (state.rewind_step == .pick_turn) {
+            if (key.matches(vaxis.Key.escape, .{}) or (key.matches('q', .{}) and !key.mods.ctrl and !key.mods.alt)) {
+                state.rewind_panel_open = false;
+                state.rewind_step = .pick_turn;
+                state.rewind_restore_files = false;
+                state.setNotice("rewind cancelled");
+                return;
+            }
+            state.rewind_vp.total_items = state.rewind_turns.items.len;
+            if (key.matches(vaxis.Key.up, .{}) or (key.matches('k', .{}) and !key.mods.ctrl and !key.mods.alt)) {
+                state.rewind_vp.moveUpWrap(Layout.slash_popup_max_rows);
+                return;
+            }
+            if (key.matches(vaxis.Key.down, .{}) or (key.matches('j', .{}) and !key.mods.ctrl and !key.mods.alt)) {
+                state.rewind_vp.moveDownWrap(Layout.slash_popup_max_rows);
+                return;
+            }
+            if (key.matches(vaxis.Key.enter, .{})) {
+                if (state.rewind_turns.items.len == 0) {
+                    if (state.req_session_turns != null) return;
+                    state.rewind_panel_open = false;
+                    return;
+                }
+                const sel = @min(state.rewind_vp.selected, state.rewind_turns.items.len - 1);
+                const target = state.rewind_turns.items[sel];
+                if (target.edited_files_after > 0) {
+                    state.rewind_step = .pick_mode;
+                    state.rewind_restore_files = false;
+                } else {
+                    try sendSessionRewindRpc(l0, client, state, target.turn_idx, false);
+                    state.rewind_panel_open = false;
+                    state.rewind_step = .pick_turn;
+                    state.setNotice("rewinding...");
+                }
+                return;
+            }
+            return;
+        }
+
+        // pick_mode: choose between Conversation only vs Conversation + restore files (N)
+        if (key.matches(vaxis.Key.escape, .{})) {
+            state.rewind_step = .pick_turn;
+            return;
+        }
+        if (key.matches(vaxis.Key.up, .{}) or
+            key.matches(vaxis.Key.down, .{}) or
+            key.matches(vaxis.Key.left, .{}) or
+            key.matches(vaxis.Key.right, .{}) or
+            (!key.mods.ctrl and !key.mods.alt and (key.matches('k', .{}) or key.matches('j', .{}) or key.matches('h', .{}) or key.matches('l', .{}))))
+        {
+            state.rewind_restore_files = !state.rewind_restore_files;
+            return;
+        }
+        if (!key.mods.ctrl and !key.mods.alt and (key.matches('1', .{}) or key.matches('2', .{}))) {
+            const restore = key.matches('2', .{});
+            if (state.rewind_turns.items.len > 0) {
+                const sel = @min(state.rewind_vp.selected, state.rewind_turns.items.len - 1);
+                const target = state.rewind_turns.items[sel];
+                try sendSessionRewindRpc(l0, client, state, target.turn_idx, restore);
+            }
+            state.rewind_panel_open = false;
+            state.rewind_step = .pick_turn;
+            state.rewind_restore_files = false;
+            state.setNotice("rewinding...");
+            return;
+        }
+        if (key.matches(vaxis.Key.enter, .{})) {
+            if (state.rewind_turns.items.len > 0) {
+                const sel = @min(state.rewind_vp.selected, state.rewind_turns.items.len - 1);
+                const target = state.rewind_turns.items[sel];
+                try sendSessionRewindRpc(l0, client, state, target.turn_idx, state.rewind_restore_files);
+            }
+            state.rewind_panel_open = false;
+            state.rewind_step = .pick_turn;
+            state.rewind_restore_files = false;
+            state.setNotice("rewinding...");
+            return;
         }
         return;
     }
@@ -859,9 +962,10 @@ pub fn handleKeyPress(
                 state.slash_popup_dismissed = false;
                 state.setNotice("draft cleared");
             } else {
-                _ = client.request("session/rewind", "{\"turn_idx\":0,\"restore_files\":false}") catch {};
-                state.setNotice("rewind requested");
+                openRewindPanel(l0, client, state);
             }
+        } else if (state.composer.items.len == 0) {
+            state.setNotice("Press Esc again to rewind");
         }
         return;
     }
@@ -1154,14 +1258,30 @@ pub fn executeSlashCommand(
             state.setNotice("compact requested");
         },
         .fork => {
-            _ = try client.request("session/rewind", "{\"turn_idx\":0,\"restore_files\":false}");
-            state.setNotice("fork requested");
+            if (state.is_running) {
+                state.setNotice("cannot rewind while running (Esc to interrupt)");
+                return;
+            }
+            const arg = std.mem.trim(u8, slash.args, " \t\r\n");
+            if (arg.len == 0) {
+                openRewindPanel(l0, client, state);
+            } else if (parseRewindArgs(arg)) |parsed| {
+                try sendSessionRewindRpc(l0, client, state, parsed.turn_idx, parsed.restore_files);
+                state.setNotice("rewinding...");
+            } else {
+                state.setNotice("usage: /rewind [turn] [--files]");
+            }
         },
         .new => {
             state.pacer.clearRetainingCapacity();
             state.ticker_active.store(false, .release);
             state.md.reset(l0);
             state.clearFoldOverrides();
+            state.clearRewindTurns(l0);
+            state.rewind_vp = .{};
+            state.rewind_panel_open = false;
+            state.rewind_step = .pick_turn;
+            state.rewind_restore_files = false;
             state.pending_approval = null;
             if (state.pending_question) |*pq| {
                 pq.deinit(l0);
@@ -1205,4 +1325,39 @@ pub fn executeSlashCommand(
             state.setNotice("reloading skills");
         },
     }
+}
+
+const ParsedRewindArgs = struct {
+    turn_idx: u32,
+    restore_files: bool,
+};
+
+fn parseRewindArgs(raw: []const u8) ?ParsedRewindArgs {
+    var it = std.mem.tokenizeAny(u8, raw, " \t\r\n");
+    var turn_idx: ?u32 = null;
+    var restore_files = false;
+    while (it.next()) |tok| {
+        if (std.mem.eql(u8, tok, "--files")) {
+            if (restore_files) return null;
+            restore_files = true;
+        } else if (turn_idx == null) {
+            turn_idx = std.fmt.parseInt(u32, tok, 10) catch return null;
+        } else {
+            return null;
+        }
+    }
+    const tid = turn_idx orelse return null;
+    return .{ .turn_idx = tid, .restore_files = restore_files };
+}
+
+fn openRewindPanel(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState) void {
+    state.panel.open = false;
+    state.queue.focused = false;
+    state.clearRewindTurns(l0);
+    state.rewind_vp = .{};
+    state.rewind_panel_open = true;
+    state.rewind_step = .pick_turn;
+    state.rewind_restore_files = false;
+    sendSessionTurnsRpc(client, state);
+    state.setNotice("rewind: select turn");
 }
