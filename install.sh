@@ -176,9 +176,14 @@ install_binary_atomic() {
     cp "$src" "$tmp_dst"
     chmod 0755 "$tmp_dst"
     mv -f "$tmp_dst" "$dst_dir/zbit"
+    if [ "$(uname -s)" = "Darwin" ] && command -v xattr >/dev/null 2>&1; then
+        xattr -d com.apple.quarantine "$dst_dir/zbit" 2>/dev/null || true
+    fi
 }
 
-TMPDIR="$(mktemp -d "${TMPDIR:-/tmp}/zbit-install.XXXXXX")"
+BASE_TMP="${TMPDIR:-/tmp}"
+BASE_TMP="${BASE_TMP%/}"
+TMPDIR="$(mktemp -d "$BASE_TMP/zbit-install.XXXXXX")"
 chmod 0700 "$TMPDIR"
 trap 'rm -rf "$TMPDIR"' EXIT INT TERM
 

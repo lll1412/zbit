@@ -19,7 +19,7 @@ const tui_mod = @import("tui.zig");
 
 pub const panic = vaxis.Panic;
 
-pub const ZBIT_VERSION: []const u8 = "0.2.0";
+pub const ZBIT_VERSION: []const u8 = "0.2.1";
 pub const DEFAULT_UPDATE_REPO: []const u8 = "lll1412/zbit";
 
 /// 统一模块命名空间导出（供 test-dst / test-golden / bench 通过单一 zbit 模块引用，避免 Zig 0.17 多模块重复归属冲突）。
@@ -926,7 +926,7 @@ fn execHeadlessRun(
         const now_ns = std.Io.Timestamp.now(io, .real).nanoseconds;
         const now_sec: i64 = @intCast(@divFloor(now_ns, std.time.ns_per_s));
         const usec: u64 = @intCast(@mod(@divFloor(now_ns, 1000), 1_000_000));
-        const pid: i32 = std.os.linux.getpid();
+        const pid: i32 = std.posix.system.getpid();
         const wpath = try gpa.print("{s}/s_{d}_{d}_{d}.wal", .{ trimmed_dir, now_sec, pid, usec });
         break :blk .{
             .sessions_dir = sdir,
@@ -2176,7 +2176,7 @@ fn execInteractiveTui(
     const now_ns = std.Io.Timestamp.now(io, .real).nanoseconds;
     const now_sec: i64 = @intCast(@divFloor(now_ns, std.time.ns_per_s));
     const usec: u64 = @intCast(@mod(@divFloor(now_ns, 1000), 1_000_000));
-    const pid: i32 = std.os.linux.getpid();
+    const pid: i32 = std.posix.system.getpid();
     const eff_wal_path = try gpa.print("{s}/s_{d}_{d}_{d}.wal", .{ trimmed_dir, now_sec, pid, usec });
     defer gpa.free(eff_wal_path);
 
@@ -2853,7 +2853,7 @@ fn writeCurlAuthConfig(io: std.Io, gpa: std.mem.Allocator, tmp_dir: []const u8, 
 
     const file = try std.Io.Dir.cwd().createFile(io, cfg_path, .{});
     defer file.close(io);
-    _ = std.os.linux.fchmod(file.handle, 0o600);
+    _ = std.posix.system.fchmod(file.handle, 0o600);
     try file.writeStreamingAll(io, line);
     return cfg_path;
 }
@@ -2976,7 +2976,7 @@ fn installBinaryAtomic(io: std.Io, src_bin_path: []const u8, dst_bin_path: []con
     });
     defer atomic.deinit(io);
 
-    _ = std.os.linux.fchmod(atomic.file.handle, 0o755);
+    _ = std.posix.system.fchmod(atomic.file.handle, 0o755);
     var buf: [64 * 1024]u8 = undefined;
     while (true) {
         var iov = [_][]u8{&buf};
@@ -2989,7 +2989,7 @@ fn installBinaryAtomic(io: std.Io, src_bin_path: []const u8, dst_bin_path: []con
     }
     try atomic.file.sync(io);
     try atomic.replace(io);
-    _ = std.os.linux.fsync(dir.handle);
+    _ = std.posix.system.fsync(dir.handle);
 }
 
 fn execUpdateCmd(
@@ -3021,12 +3021,12 @@ fn execUpdateCmd(
     }
 
     const now_ns = std.Io.Timestamp.now(io, .awake).nanoseconds;
-    const pid = std.os.linux.getpid();
+    const pid = std.posix.system.getpid();
     const tmp_dir = try gpa.print("/tmp/zbit-update-{d}-{d}", .{ pid, @as(u64, @intCast(@max(0, now_ns))) });
     defer gpa.free(tmp_dir);
     try std.Io.Dir.cwd().createDirPath(io, tmp_dir);
     if (std.Io.Dir.cwd().openDir(io, tmp_dir, .{})) |td| {
-        _ = std.os.linux.fchmod(td.handle, 0o700);
+        _ = std.posix.system.fchmod(td.handle, 0o700);
         td.close(io);
     } else |_| {}
     defer std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};

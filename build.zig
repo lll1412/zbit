@@ -4,6 +4,7 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const strip = b.option(bool, "strip", "Strip debug symbols from release binaries") orelse (optimize == .fast or optimize == .small);
+    const link_libc: ?bool = if (target.result.os.tag.isDarwin()) true else null;
 
     const vaxis_dep = b.dependency("vaxis", .{
         .target = target,
@@ -30,6 +31,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .strip = strip,
+        .link_libc = link_libc,
         .imports = &.{
             .{ .name = "vaxis", .module = vaxis_mod },
         },
@@ -52,6 +54,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("bench/mock.zig"),
             .target = target,
             .optimize = optimize,
+            .link_libc = link_libc,
         }),
     });
     b.installArtifact(mock_exe);
@@ -66,6 +69,7 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             .strip = strip,
+            .link_libc = link_libc,
             .imports = &.{
                 .{ .name = "zbit", .module = main_mod },
             },
@@ -102,6 +106,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path(src_file),
             .target = target,
             .optimize = optimize,
+            .link_libc = link_libc,
             .imports = if (needs_vaxis) &.{
                 .{ .name = "vaxis", .module = vaxis_mod },
             } else &.{},
@@ -116,12 +121,14 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/store.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = link_libc,
     });
     const e2e_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("test/e2e_tracer.zig"),
             .target = target,
             .optimize = optimize,
+            .link_libc = link_libc,
             .imports = &.{
                 .{ .name = "store", .module = store_mod },
             },
@@ -137,6 +144,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("test/dst_suite.zig"),
             .target = target,
             .optimize = optimize,
+            .link_libc = link_libc,
             .imports = &.{
                 .{ .name = "zbit", .module = main_mod },
             },
@@ -151,6 +159,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("test/golden_suite.zig"),
             .target = target,
             .optimize = optimize,
+            .link_libc = link_libc,
             .imports = &.{
                 .{ .name = "zbit", .module = main_mod },
             },

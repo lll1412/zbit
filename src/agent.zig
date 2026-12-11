@@ -5264,10 +5264,11 @@ fn writeFileAtomicSync(io: std.Io, path: []const u8, data: []const u8) !void {
     try atomic.file.writeStreamingAll(io, data);
     try atomic.file.sync(io);
     try atomic.replace(io);
-    if (@import("builtin").os.tag == .linux) {
+    const os_tag = @import("builtin").os.tag;
+    if (os_tag == .linux or os_tag.isDarwin()) {
         while (true) {
-            const rc = std.os.linux.fsync(dir.handle);
-            switch (std.os.linux.errno(rc)) {
+            const rc = std.posix.system.fsync(dir.handle);
+            switch (std.posix.errno(rc)) {
                 .SUCCESS => break,
                 .INTR => continue,
                 .INVAL, .ROFS => break,

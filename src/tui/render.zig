@@ -1107,7 +1107,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                 "  Unresolved 0 call(s) · WAL outcome tracking clean";
             const status_lines = [10][]const u8{
                 "  ── Runtime ──",
-                "  Engine   zbit 0.2.0 (zig 0.17.1) · serve via UnixSocketPair",
+                "  Engine   zbit 0.2.1 (zig 0.17.1) · serve via UnixSocketPair",
                 try fa.print("  State    running:{} · theme:{s} · view:{s} · perm:{s}", .{
                     state.is_running,
                     @tagName(state.panel.currentTheme()),

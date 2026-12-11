@@ -13,20 +13,20 @@ pub const NetCaps = struct {
     max_sse_frame_bytes: usize = 2 * 1024 * 1024,
 };
 
-/// 为底层 TCP/Unix socket 设置接收超时（Linux SO_RCVTIMEO）；仅作尽最大努力保护，避免死连接永久挂死。
+/// 为底层 TCP/Unix socket 设置接收超时（POSIX SO_RCVTIMEO）；仅作尽最大努力保护，避免死连接永久挂死。
 pub fn setSocketRecvTimeout(fd: std.posix.fd_t, timeout_ms: u32) void {
-    if (@import("builtin").os.tag != .linux or fd < 0 or timeout_ms == 0) return;
-    const tv = std.os.linux.timeval{
+    const os_tag = @import("builtin").os.tag;
+    if ((os_tag != .linux and !os_tag.isDarwin()) or fd < 0 or timeout_ms == 0) return;
+    const tv = std.posix.timeval{
         .sec = @intCast(timeout_ms / 1000),
         .usec = @intCast((timeout_ms % 1000) * 1000),
     };
-    _ = std.os.linux.setsockopt(
+    std.posix.setsockopt(
         fd,
-        std.os.linux.SOL.SOCKET,
-        std.os.linux.SO.RCVTIMEO,
+        std.posix.SOL.SOCKET,
+        std.posix.SO.RCVTIMEO,
         std.mem.asBytes(&tv),
-        @sizeOf(std.os.linux.timeval),
-    );
+    ) catch {};
 }
 
 pub const ConnPool = struct {
@@ -51,10 +51,20 @@ pub const UnixSocketPair = struct {
 
     pub fn create() !UnixSocketPair {
         var fds: [2]std.posix.fd_t = .{ -1, -1 };
-        const stype: u32 = @intCast(std.os.linux.SOCK.STREAM | std.os.linux.SOCK.CLOEXEC);
-        const rc = std.os.linux.socketpair(std.os.linux.AF.UNIX, stype, 0, &fds);
-        switch (std.os.linux.errno(rc)) {
-            .SUCCESS => return .{ .server_fd = fds[0], .client_fd = fds[1] },
+        const has_cloexec = @hasDecl(std.posix.SOCK, "CLOEXEC");
+        const stype: u32 = if (has_cloexec)
+            @intCast(std.posix.SOCK.STREAM | std.posix.SOCK.CLOEXEC)
+        else
+            @intCast(std.posix.SOCK.STREAM);
+        const rc = std.posix.system.socketpair(std.posix.AF.UNIX, stype, 0, &fds);
+        switch (std.posix.errno(rc)) {
+            .SUCCESS => {
+                if (!has_cloexec) {
+                    _ = std.posix.system.fcntl(fds[0], std.posix.F.SETFD, @as(usize, std.posix.FD_CLOEXEC));
+                    _ = std.posix.system.fcntl(fds[1], std.posix.F.SETFD, @as(usize, std.posix.FD_CLOEXEC));
+                }
+                return .{ .server_fd = fds[0], .client_fd = fds[1] };
+            },
             else => return error.SocketPairFailed,
         }
     }

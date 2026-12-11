@@ -56,8 +56,8 @@ pub const FlockGuard = struct {
         errdefer file.close(io);
 
         const op: i32 = @intCast(std.posix.LOCK.EX | std.posix.LOCK.NB);
-        const rc = std.os.linux.flock(file.handle, op);
-        switch (std.os.linux.errno(rc)) {
+        const rc = std.posix.system.flock(file.handle, op);
+        switch (std.posix.errno(rc)) {
             .SUCCESS => return .{ .fd = file.handle, .io = io },
             .AGAIN => return error.SessionLocked,
             else => return error.LockFailed,
@@ -67,7 +67,7 @@ pub const FlockGuard = struct {
     pub fn release(self: *FlockGuard) void {
         if (self.fd < 0) return;
         const op: i32 = @intCast(std.posix.LOCK.UN);
-        _ = std.os.linux.flock(self.fd, op);
+        _ = std.posix.system.flock(self.fd, op);
         const f: std.Io.File = .{ .handle = self.fd, .flags = .{ .nonblocking = false } };
         f.close(self.io);
         self.fd = -1;
@@ -863,10 +863,11 @@ fn recordRestorableCandidate(
 }
 
 fn syncDir(dir: std.Io.Dir) !void {
-    if (@import("builtin").os.tag != .linux) return;
+    const os_tag = @import("builtin").os.tag;
+    if (os_tag != .linux and !os_tag.isDarwin()) return;
     while (true) {
-        const rc = std.os.linux.fsync(dir.handle);
-        switch (std.os.linux.errno(rc)) {
+        const rc = std.posix.system.fsync(dir.handle);
+        switch (std.posix.errno(rc)) {
             .SUCCESS => return,
             .INTR => continue,
             .INVAL, .ROFS => return, // tmpfs / read-only fs without dir fsync
@@ -878,8 +879,8 @@ fn syncDir(dir: std.Io.Dir) !void {
 fn syncFileData(io: std.Io, file: std.Io.File) !void {
     if (@import("builtin").os.tag == .linux) {
         while (true) {
-            const rc = std.os.linux.fdatasync(file.handle);
-            switch (std.os.linux.errno(rc)) {
+            const rc = std.posix.system.fdatasync(file.handle);
+            switch (std.posix.errno(rc)) {
                 .SUCCESS => return,
                 .INTR => continue,
                 .INVAL, .BADF => return try file.sync(io),
