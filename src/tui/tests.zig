@@ -355,22 +355,23 @@ test "MarkdownStreamState handles incremental headings, lists, code fences, thin
     try std.testing.expectEqual(CodeTokenKind.comment, toks[n - 1].kind);
 }
 
-test "ThemeTokens Cold Cyber 7 themes, semantic tokens, gradientRgb, effortColor, permColor/permSoftBg, and NO_COLOR" {
+test "ThemeTokens Swiss Machined Graphite 7 themes, semantic tokens, gradientRgb, effortColor, permColor/permSoftBg, activeTabStyle, and NO_COLOR" {
     const dark = themeTokens(.dark);
-    try std.testing.expect(vaxis.Color.eql(dark.bg_canvas, vaxis.Color.rgbFromUint(0x0B0E14)));
-    try std.testing.expect(vaxis.Color.eql(dark.bg_card_header, vaxis.Color.rgbFromUint(0x1D253A)));
-    try std.testing.expect(vaxis.Color.eql(dark.accent, vaxis.Color.rgbFromUint(0xA78BFA)));
-    try std.testing.expect(vaxis.Color.eql(dark.accent_alt, vaxis.Color.rgbFromUint(0x22D3EE)));
-    try std.testing.expect(vaxis.Color.eql(dark.border_focus, vaxis.Color.rgbFromUint(0x7C6AF6)));
+    try std.testing.expect(vaxis.Color.eql(dark.bg_canvas, vaxis.Color.rgbFromUint(0x111214)));
+    try std.testing.expect(vaxis.Color.eql(dark.bg_card_header, vaxis.Color.rgbFromUint(0x23272D)));
+    try std.testing.expect(vaxis.Color.eql(dark.accent, vaxis.Color.rgbFromUint(0x6E95BE)));
+    try std.testing.expect(vaxis.Color.eql(dark.accent_alt, vaxis.Color.rgbFromUint(0x9AA5B4)));
+    try std.testing.expect(vaxis.Color.eql(dark.border_focus, vaxis.Color.rgbFromUint(0x525A66)));
     try std.testing.expect(!vaxis.Color.eql(dark.code_keyword, dark.fg_primary));
     try std.testing.expect(!vaxis.Color.eql(dark.link, dark.fg_primary));
     try std.testing.expect(dark.thinkingStyle().dim and dark.thinkingStyle().italic);
 
     const light = themeTokens(.light);
-    try std.testing.expect(vaxis.Color.eql(light.bg_canvas, vaxis.Color.rgbFromUint(0xF4F6FB)));
-    try std.testing.expect(vaxis.Color.eql(light.bg_card_header, vaxis.Color.rgbFromUint(0xD5DFEE)));
-    try std.testing.expect(vaxis.Color.eql(light.accent, vaxis.Color.rgbFromUint(0x6D28D9)));
-    try std.testing.expect(vaxis.Color.eql(light.accent_alt, vaxis.Color.rgbFromUint(0x0891B2)));
+    try std.testing.expect(vaxis.Color.eql(light.bg_canvas, vaxis.Color.rgbFromUint(0xF7F7F6)));
+    try std.testing.expect(vaxis.Color.eql(light.bg_card, vaxis.Color.rgbFromUint(0xFFFFFF)));
+    try std.testing.expect(vaxis.Color.eql(light.bg_card_header, vaxis.Color.rgbFromUint(0xEAEAE7)));
+    try std.testing.expect(vaxis.Color.eql(light.accent, vaxis.Color.rgbFromUint(0x345E8C)));
+    try std.testing.expect(vaxis.Color.eql(light.accent_alt, vaxis.Color.rgbFromUint(0x55606E)));
     try std.testing.expect(!vaxis.Color.eql(light.code_keyword, light.fg_primary));
     try std.testing.expect(!vaxis.Color.eql(light.link, light.fg_primary));
 
@@ -379,22 +380,26 @@ test "ThemeTokens Cold Cyber 7 themes, semantic tokens, gradientRgb, effortColor
     try std.testing.expect(vaxis.Color.eql(themeTokens(.gruvbox).bg_canvas, vaxis.Color.rgbFromUint(0x1D2021)));
     try std.testing.expect(vaxis.Color.eql(themeTokens(.nord).bg_canvas, vaxis.Color.rgbFromUint(0x2E3440)));
 
-    // Helpers: gradientRgb, effortColor, permColor, permSoftBg
-    try std.testing.expect(vaxis.Color.eql(theme.gradientRgb(dark.accent, dark.accent_alt, 0, 5), dark.accent));
-    try std.testing.expect(vaxis.Color.eql(theme.gradientRgb(dark.accent, dark.accent_alt, 4, 5), dark.accent_alt));
-    const mid = theme.gradientRgb(dark.accent, dark.accent_alt, 2, 5);
-    try std.testing.expect(!vaxis.Color.eql(mid, dark.accent) and !vaxis.Color.eql(mid, dark.accent_alt));
+    // Helpers: gradientRgb, effortColor, permColor, permSoftBg, activeTabStyle
+    try std.testing.expect(vaxis.Color.eql(theme.gradientRgb(dark.fg_primary, dark.fg_muted, 0, 5), dark.fg_primary));
+    try std.testing.expect(vaxis.Color.eql(theme.gradientRgb(dark.fg_primary, dark.fg_muted, 4, 5), dark.fg_muted));
+    const mid = theme.gradientRgb(dark.fg_primary, dark.fg_muted, 2, 5);
+    try std.testing.expect(!vaxis.Color.eql(mid, dark.fg_primary) and !vaxis.Color.eql(mid, dark.fg_muted));
     try std.testing.expect(vaxis.Color.eql(dark.effortColor("off"), dark.effort_off));
     try std.testing.expect(vaxis.Color.eql(dark.effortColor("low"), dark.effort_low));
     try std.testing.expect(vaxis.Color.eql(dark.effortColor("medium"), dark.effort_med));
     try std.testing.expect(vaxis.Color.eql(dark.effortColor("high"), dark.effort_high));
     try std.testing.expect(vaxis.Color.eql(dark.effortColor("xhigh"), dark.effort_xhigh));
-    try std.testing.expect(vaxis.Color.eql(dark.permColor("auto"), dark.ok));
-    try std.testing.expect(vaxis.Color.eql(dark.permSoftBg("auto"), dark.bg_ok_soft));
+    try std.testing.expect(vaxis.Color.eql(dark.permColor("auto"), dark.fg_primary));
+    try std.testing.expect(vaxis.Color.eql(dark.permSoftBg("auto"), dark.bg_card_header));
     try std.testing.expect(vaxis.Color.eql(dark.permColor("full-access"), dark.err));
     try std.testing.expect(vaxis.Color.eql(dark.permSoftBg("full-access"), dark.bg_err_soft));
-    try std.testing.expect(vaxis.Color.eql(dark.permColor("ask"), dark.accent_alt));
-    try std.testing.expect(vaxis.Color.eql(dark.permSoftBg("ask"), dark.bg_accent_soft));
+    try std.testing.expect(vaxis.Color.eql(dark.permColor("ask"), dark.fg_secondary));
+    try std.testing.expect(vaxis.Color.eql(dark.permSoftBg("ask"), dark.bg_card_header));
+    try std.testing.expect(vaxis.Color.eql(dark.activeTabStyle().bg, dark.fg_primary));
+    try std.testing.expect(vaxis.Color.eql(dark.activeTabStyle().fg, dark.bg_canvas));
+    try std.testing.expect(vaxis.Color.eql(light.activeTabStyle().bg, light.fg_primary));
+    try std.testing.expect(vaxis.Color.eql(light.activeTabStyle().fg, light.bg_canvas));
 
     const nc = themeTokens(resolveTheme(.dark, true));
     try std.testing.expectEqual(ThemeMode.no_color, nc.mode);
@@ -913,9 +918,11 @@ test "renderFrame: rich Markdown layout, code syntax colors, and aligned table" 
 
     const screen = &h.vx.screen;
     const h1_row = (try findRowContaining(gpa, screen, "▌ Title One")).?;
+    const h1_bar = (try findCellAtText(gpa, screen, h1_row, "▌")).?;
+    try std.testing.expectEqual(tokens.accent, h1_bar.style.fg);
     const h1_cell = (try findCellAtText(gpa, screen, h1_row, "Title")).?;
     try std.testing.expect(h1_cell.style.bold);
-    try std.testing.expectEqual(tokens.accent, h1_cell.style.fg);
+    try std.testing.expectEqual(tokens.fg_primary, h1_cell.style.fg);
 
     const p_row = (try findRowContaining(gpa, screen, "Paragraph with bold and inline here.")).?;
     try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, screen, "**bold**"));
@@ -3320,11 +3327,11 @@ test "Ctrl+P redesign: border_focus, bg_card_header tabs, semantic config values
     h.state.panel.config_vp.selected = ConfigFieldId.theme.idx();
     try h.render();
 
-    // 1. Tab bar sits on bg_card_header and active tab uses inverted accent pill; border uses border_focus
+    // 1. Tab bar sits on bg_card_header and active tab uses monochrome inverted pill; border uses border_focus
     const tab_row = (try findRowContaining(gpa, &h.vx.screen, "1 config")).?;
     const active_cell = (try findCellAtText(gpa, &h.vx.screen, tab_row, "1 config")).?;
-    try std.testing.expectEqual(tokens.accent, active_cell.style.bg);
-    try std.testing.expectEqual(tokens.onAccent(), active_cell.style.fg);
+    try std.testing.expectEqual(tokens.activeTabStyle().bg, active_cell.style.bg);
+    try std.testing.expectEqual(tokens.activeTabStyle().fg, active_cell.style.fg);
     try std.testing.expect(active_cell.style.bold);
     const inactive_cell = (try findCellAtText(gpa, &h.vx.screen, tab_row, "2 context")).?;
     try std.testing.expectEqual(tokens.bg_card_header, inactive_cell.style.bg);
@@ -3332,15 +3339,15 @@ test "Ctrl+P redesign: border_focus, bg_card_header tabs, semantic config values
     try std.testing.expectEqualStrings("╭", top_border_cell.char.grapheme);
     try std.testing.expectEqual(tokens.border_focus, top_border_cell.style.fg);
 
-    // 2. Semantic value coloring in Config tab (`true` -> ok, `theme` -> accent)
+    // 2. Semantic value coloring in Config tab (`true` -> ok, section bar -> border_focus)
     const hdr_row = (try findRowContaining(gpa, &h.vx.screen, "▎ Appearance")).?;
     const hdr_cell = (try findCellAtText(gpa, &h.vx.screen, hdr_row, "▎")).?;
-    try std.testing.expectEqual(tokens.accent, hdr_cell.style.fg);
+    try std.testing.expectEqual(tokens.border_focus, hdr_cell.style.fg);
     const shimmer_row = (try findRowContaining(gpa, &h.vx.screen, "shimmer")).?;
     const true_cell = (try findCellAtText(gpa, &h.vx.screen, shimmer_row, "true")).?;
     try std.testing.expectEqual(tokens.ok, true_cell.style.fg);
 
-    // 3. Context tab: graphical gauge bars with ok/warn/err & accent_alt
+    // 3. Context tab: graphical gauge bars with fg_secondary/warn/err & accent
     h.state.prompt_tokens = 180_000;
     h.state.ctx_pct = 72;
     h.state.kv_pct = 88;
@@ -3351,7 +3358,7 @@ test "Ctrl+P redesign: border_focus, bg_card_header tabs, semantic config values
     try std.testing.expectEqual(tokens.warn, bar_fill.style.fg);
     const cache_row = (try findRowContaining(gpa, &h.vx.screen, "  Cache    [")).?;
     const kv_fill = (try findCellAtText(gpa, &h.vx.screen, cache_row, "█")).?;
-    try std.testing.expectEqual(tokens.accent_alt, kv_fill.style.fg);
+    try std.testing.expectEqual(tokens.accent, kv_fill.style.fg);
 
     // 4. Jobs tab: colored status pills (running -> ok/bg_ok_soft, exit:2 -> err/bg_err_soft)
     h.state.req_jobs_list = 91;
@@ -3385,7 +3392,7 @@ test "Ctrl+P redesign: border_focus, bg_card_header tabs, semantic config values
     const ctrl_b_row = (try findRowContaining(gpa, &h.vx.screen, "Ctrl+B")).?;
     const keycap_cell = (try findCellAtText(gpa, &h.vx.screen, ctrl_b_row, "Ctrl+B")).?;
     try std.testing.expectEqual(tokens.bg_card_header, keycap_cell.style.bg);
-    try std.testing.expectEqual(tokens.accent_alt, keycap_cell.style.fg);
+    try std.testing.expectEqual(tokens.fg_primary, keycap_cell.style.fg);
 }
 
 test "Live Theme Preview in Ctrl+P theme picker: live update, Esc revert, Ctrl+P revert, Enter persist" {
@@ -3466,13 +3473,14 @@ test "/ and @ popups render bg_card + border_focus frame, colored category pills
 
     const tokens = themeTokens(.dark);
 
-    // 1. `/` popup with `/co` query -> border_focus, [cmd] pill, matched "co" in bold accent
+    // 1. `/` popup with `/co` query -> border_focus, neutral [cmd] pill, matched "co" in bold accent
     try h.state.composer.appendSlice(gpa, "/co");
     h.state.cursor = h.state.composer.items.len;
     try h.render();
     const cfg_row = (try findRowContaining(gpa, &h.vx.screen, "[cmd]")).?;
     const cmd_pill = (try findCellAtText(gpa, &h.vx.screen, cfg_row, "[cmd]")).?;
-    try std.testing.expectEqual(tokens.accent, cmd_pill.style.fg);
+    try std.testing.expectEqual(tokens.fg_secondary, cmd_pill.style.fg);
+    try std.testing.expectEqual(tokens.selection_bg, cmd_pill.style.bg);
     const match_c = (try findCellAtText(gpa, &h.vx.screen, cfg_row, "config")).?;
     try std.testing.expectEqual(tokens.accent, match_c.style.fg);
     try std.testing.expect(match_c.style.bold);
@@ -3481,7 +3489,7 @@ test "/ and @ popups render bg_card + border_focus frame, colored category pills
     try std.testing.expectEqual(tokens.border_focus, border_cell.style.fg);
     try std.testing.expectEqual(tokens.bg_card, border_cell.style.bg);
 
-    // 2. `@` popup with skill + file candidates -> [skill] (accent_alt) and [file] (link) + match highlight
+    // 2. `@` popup with skill + file candidates -> [skill] (accent) and [file] (fg_secondary) + match highlight
     h.state.composer.clearRetainingCapacity();
     try h.state.at_candidates.append(gpa, .{
         .kind = .skill,
@@ -3498,10 +3506,10 @@ test "/ and @ popups render bg_card + border_focus frame, colored category pills
     try h.render();
     const sk_row = (try findRowContaining(gpa, &h.vx.screen, "[skill]")).?;
     const sk_pill = (try findCellAtText(gpa, &h.vx.screen, sk_row, "[skill]")).?;
-    try std.testing.expectEqual(tokens.accent_alt, sk_pill.style.fg);
+    try std.testing.expectEqual(tokens.accent, sk_pill.style.fg);
     const fl_row = (try findRowContaining(gpa, &h.vx.screen, "[file]")).?;
     const fl_pill = (try findCellAtText(gpa, &h.vx.screen, fl_row, "[file]")).?;
-    try std.testing.expectEqual(tokens.link, fl_pill.style.fg);
+    try std.testing.expectEqual(tokens.fg_secondary, fl_pill.style.fg);
     const fl_match = (try findCellAtText(gpa, &h.vx.screen, fl_row, "demo")).?;
     try std.testing.expectEqual(tokens.accent, fl_match.style.fg);
     try std.testing.expect(fl_match.style.bold);
@@ -3532,7 +3540,7 @@ test "Approval, Question, and Rewind modals render bg_card_header title strip an
     try std.testing.expectEqual(tokens.ok, pv_cell.style.fg);
     h.state.pending_approval = null;
 
-    // 2. Question modal: accent_alt semantic border + bg_card_header title strip
+    // 2. Question modal: neutral border_focus + bg_card_header title strip
     try handleRpcEvent(
         gpa,
         &h.state,
@@ -3543,23 +3551,23 @@ test "Approval, Question, and Rewind modals render bg_card_header title strip an
     const q_row = (try findRowContaining(gpa, &h.vx.screen, "? Question")).?;
     const q_cell = (try findCellAtText(gpa, &h.vx.screen, q_row, "Question")).?;
     try std.testing.expectEqual(tokens.bg_card_header, q_cell.style.bg);
-    try std.testing.expectEqual(tokens.accent_alt, q_cell.style.fg);
+    try std.testing.expectEqual(tokens.fg_primary, q_cell.style.fg);
     const q_border = h.vx.screen.readCell(Layout.composer_margin_x, q_row - 1).?;
-    try std.testing.expectEqual(tokens.accent_alt, q_border.style.fg);
+    try std.testing.expectEqual(tokens.border_focus, q_border.style.fg);
     if (h.state.pending_question) |*pq| {
         pq.deinit(gpa);
         h.state.pending_question = null;
     }
 
-    // 3. Rewind modal: accent border + bg_card_header title strip
+    // 3. Rewind modal: border_focus + bg_card_header title strip
     h.state.rewind_panel_open = true;
     try h.render();
     const rw_row = (try findRowContaining(gpa, &h.vx.screen, "↺ Rewind")).?;
     const rw_cell = (try findCellAtText(gpa, &h.vx.screen, rw_row, "Rewind")).?;
     try std.testing.expectEqual(tokens.bg_card_header, rw_cell.style.bg);
-    try std.testing.expectEqual(tokens.accent, rw_cell.style.fg);
+    try std.testing.expectEqual(tokens.fg_primary, rw_cell.style.fg);
     const rw_border = h.vx.screen.readCell(Layout.composer_margin_x, rw_row - 1).?;
-    try std.testing.expectEqual(tokens.accent, rw_border.style.fg);
+    try std.testing.expectEqual(tokens.border_focus, rw_border.style.fg);
 }
 
 test "Cold Cyber transcript: user Turn #N badge, state-tinted tool cards, semantic icons, braille spinner, H2/blockquote/code gutter/zebra table, [Ctrl+O] hint" {
@@ -3607,15 +3615,15 @@ test "Cold Cyber transcript: user Turn #N badge, state-tinted tool cards, semant
     const latest_act_row = (try findRowContaining(gpa, &h.vx.screen, "[Ctrl+O]")).?;
     try std.testing.expect((try findCellAtText(gpa, &h.vx.screen, latest_act_row, "Activity")) != null);
 
-    // 3. H2 uses accent_alt bold; blockquote uses bg_surface + ┃ accent_alt
+    // 3. H2 uses fg_primary bold; blockquote uses bg_surface + ┃ border_focus
     const h2_row = (try findRowContaining(gpa, &h.vx.screen, "Subheading")).?;
     const h2_cell = (try findCellAtText(gpa, &h.vx.screen, h2_row, "Subheading")).?;
-    try std.testing.expectEqual(tokens.accent_alt, h2_cell.style.fg);
+    try std.testing.expectEqual(tokens.fg_primary, h2_cell.style.fg);
     try std.testing.expect(h2_cell.style.bold);
 
     const bq_row = (try findRowContaining(gpa, &h.vx.screen, "┃ Quoted block")).?;
     const bq_bar = (try findCellAtText(gpa, &h.vx.screen, bq_row, "┃")).?;
-    try std.testing.expectEqual(tokens.accent_alt, bq_bar.style.fg);
+    try std.testing.expectEqual(tokens.border_focus, bq_bar.style.fg);
     try std.testing.expectEqual(tokens.bg_surface, bq_bar.style.bg);
 
     // 4. Code card has 2 lines header + line-number gutters 1 and 2 + footer
@@ -3633,7 +3641,7 @@ test "Cold Cyber transcript: user Turn #N badge, state-tinted tool cards, semant
     const tr2_row = (try findRowContaining(gpa, &h.vx.screen, "r2 │ b")).?;
     try std.testing.expectEqual(tokens.bg_surface, (try findCellAtText(gpa, &h.vx.screen, tr2_row, "r2")).?.style.bg);
 
-    // 6. Normal view: state-tinted Tool cards (bg_err_soft on failed grep, bg_accent_soft on running write with braille spinner)
+    // 6. Normal view: calm neutral Tool cards (bg_err_soft only on failed grep; bg_card on running write with braille spinner)
     syncViewSubModes(&h.state, .normal);
     h.state.shimmer_phase = 3;
     try h.render();
@@ -3641,7 +3649,7 @@ test "Cold Cyber transcript: user Turn #N badge, state-tinted tool cards, semant
     try std.testing.expectEqual(tokens.bg_err_soft, (try findCellAtText(gpa, &h.vx.screen, err_tool, "grep")).?.style.bg);
     try std.testing.expect((try findCellAtText(gpa, &h.vx.screen, err_tool, "exit 2")) != null);
     const run_tool = (try findRowContaining(gpa, &h.vx.screen, "⠸ ✚ write new.zig")).?;
-    try std.testing.expectEqual(tokens.bg_accent_soft, (try findCellAtText(gpa, &h.vx.screen, run_tool, "write")).?.style.bg);
+    try std.testing.expectEqual(tokens.bg_card, (try findCellAtText(gpa, &h.vx.screen, run_tool, "write")).?.style.bg);
 }
 
 test "collectComposerSpans highlights /cmd, @ref, and [paste #N ...] without altering bytes" {
@@ -3713,7 +3721,7 @@ test "renderComposerCard: active border, running pulsing rail & hints, inline pi
 
     const paste_cell = h.vx.screen.readCell(text_x0 + 18, 20).?;
     try std.testing.expectEqualStrings("[", paste_cell.char.grapheme);
-    try std.testing.expectEqual(tokens.accent_alt, paste_cell.style.fg);
+    try std.testing.expectEqual(tokens.fg_primary, paste_cell.style.fg);
     try std.testing.expectEqual(tokens.bg_accent_soft, paste_cell.style.bg);
     try std.testing.expect(paste_cell.style.bold);
 
@@ -3723,9 +3731,9 @@ test "renderComposerCard: active border, running pulsing rail & hints, inline pi
     try std.testing.expectEqual(expected_col, h.vx.screen.cursor.col);
     try std.testing.expectEqual(@as(u16, 20), h.vx.screen.cursor.row);
 
-    // Running state: rail pulses accent/accent_alt, metadata bar shows running hints, status bar shows braille spinner
+    // Running state: rail pulses fg_secondary/accent, metadata bar shows running hints, status bar shows braille spinner
     h.state.is_running = true;
-    h.state.shimmer_phase = 4; // peak of pulse -> accent_alt
+    h.state.shimmer_phase = 4; // peak of pulse -> accent
     h.state.prompt_tokens = 63_000;
     h.state.ctx_pct = 24;
     h.state.kv_pct = 98;
@@ -3733,7 +3741,7 @@ test "renderComposerCard: active border, running pulsing rail & hints, inline pi
     try h.render();
 
     const run_rail = h.vx.screen.readCell(Layout.composer_margin_x, 20).?;
-    try std.testing.expectEqual(tokens.accent_alt, run_rail.style.fg);
+    try std.testing.expectEqual(tokens.accent, run_rail.style.fg);
 
     const meta_row = try extractRowText(gpa, &h.vx.screen, 21);
     defer gpa.free(meta_row);

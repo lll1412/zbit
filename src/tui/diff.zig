@@ -595,7 +595,7 @@ pub fn drawFileHeader(win: vaxis.Window, t: theme.ThemeTokens, fh: FileHeader) v
     const path_limit: usize = right_start -| (stats_w + 1);
 
     const icon: []const u8 = if (fh.new_file) " ✚ " else " ✎ ";
-    const icon_fg = if (fh.new_file) t.ok else t.accent_alt;
+    const icon_fg = if (fh.new_file) t.ok else t.fg_secondary;
     var col = printAt(win, icon, .{ .fg = icon_fg, .bg = bg, .bold = true }, 0);
     const p = if (fh.path.len > 0) fh.path else "(file)";
     if (col < path_limit) {

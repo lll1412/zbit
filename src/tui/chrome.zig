@@ -93,8 +93,8 @@ pub fn renderPill(fa: std.mem.Allocator, strip_win: vaxis.Window, tokens: ThemeT
             .{ .reverse = true, .bold = true }
         else
             .{
-                .fg = if (all_done) tokens.ok else tokens.accent_alt,
-                .bg = if (all_done) tokens.bg_ok_soft else tokens.bg_accent_soft,
+                .fg = if (all_done) tokens.ok else tokens.fg_primary,
+                .bg = if (all_done) tokens.bg_ok_soft else tokens.bg_card_header,
                 .bold = true,
             };
         _ = strip_win.printSegment(.{ .text = plan.left_badge, .style = badge_st }, .{});
@@ -208,9 +208,9 @@ fn drawGradientLine(
         const gw = win.gwidth(ch);
         if (!std.mem.eql(u8, ch, " ")) {
             const fg = if (tokens.mode == .no_color)
-                tokens.accent
+                tokens.fg_primary
             else
-                theme.gradientRgb(tokens.accent, tokens.accent_alt, vis_idx, total_cols);
+                theme.gradientRgb(tokens.fg_primary, tokens.fg_muted, vis_idx, total_cols);
             _ = win.printSegment(.{
                 .text = ch,
                 .style = .{ .fg = fg, .bg = tokens.bg_canvas, .bold = true },
@@ -280,7 +280,7 @@ fn renderKeyChipsLine(
     const key_st: vaxis.Style = if (tokens.mode == .no_color)
         .{ .bold = true }
     else
-        .{ .fg = tokens.accent_alt, .bg = tokens.bg_card_header, .bold = true };
+        .{ .fg = tokens.fg_primary, .bg = tokens.bg_card_header, .bold = true };
     const lbl_st: vaxis.Style = .{ .fg = tokens.fg_secondary, .bg = tokens.bg_card };
 
     for (chips, 0..) |ch, idx| {
@@ -303,7 +303,7 @@ fn renderWorkspaceCard(
     tokens: ThemeTokens,
     state: *const TuiAppState,
 ) !void {
-    drawRoundedCardFrame(card, " ◈ Workspace ", tokens.accent, tokens);
+    drawRoundedCardFrame(card, " ◈ Workspace ", tokens.fg_primary, tokens);
     if (card.width < 12 or card.height < 4) return;
     const x0: u16 = 2;
     const inner_w: u16 = card.width -| 4;
@@ -339,7 +339,7 @@ fn renderWorkspaceCard(
             const pst: vaxis.Style = if (tokens.mode == .no_color)
                 .{ .reverse = true }
             else
-                .{ .fg = tokens.accent_alt, .bg = tokens.bg_card_header, .bold = true };
+                .{ .fg = tokens.fg_secondary, .bg = tokens.bg_card_header, .bold = true };
             _ = card.printSegment(.{ .text = ctx_pill, .style = pst }, .{ .row_offset = row, .col_offset = pcol });
         }
         row += 1;
@@ -414,7 +414,7 @@ fn renderRecentAndKeysCard(
     tokens: ThemeTokens,
     state: *const TuiAppState,
 ) !void {
-    drawRoundedCardFrame(card, " ◷ Recent & Keys ", tokens.accent_alt, tokens);
+    drawRoundedCardFrame(card, " ◷ Recent & Keys ", tokens.fg_primary, tokens);
     if (card.width < 12 or card.height < 5) return;
     const x0: u16 = 2;
     const inner_w: u16 = card.width -| 4;
@@ -493,7 +493,7 @@ fn renderStackedCard(
     tokens: ThemeTokens,
     state: *const TuiAppState,
 ) !void {
-    drawRoundedCardFrame(card, " ◈ Workspace & Keys ", tokens.accent, tokens);
+    drawRoundedCardFrame(card, " ◈ Workspace & Keys ", tokens.fg_primary, tokens);
     if (card.width < 12 or card.height < 5) return;
     const x0: u16 = 2;
     const inner_w: u16 = card.width -| 4;
@@ -524,7 +524,7 @@ fn renderStackedCard(
             const pst: vaxis.Style = if (tokens.mode == .no_color)
                 .{ .reverse = true }
             else
-                .{ .fg = tokens.accent_alt, .bg = tokens.bg_card_header, .bold = true };
+                .{ .fg = tokens.fg_secondary, .bg = tokens.bg_card_header, .bold = true };
             _ = card.printSegment(.{ .text = ctx_pill, .style = pst }, .{ .row_offset = row, .col_offset = pcol });
         }
         row += 1;
@@ -634,7 +634,7 @@ pub fn renderWelcome(fa: std.mem.Allocator, body: vaxis.Window, tokens: ThemeTok
                 const pst: vaxis.Style = if (tokens.mode == .no_color)
                     .{ .reverse = true }
                 else
-                    .{ .fg = tokens.accent_alt, .bg = tokens.bg_card_header, .bold = true };
+                    .{ .fg = tokens.fg_secondary, .bg = tokens.bg_card_header, .bold = true };
                 _ = body.printSegment(.{ .text = try truncateUtf8ToWidth(fa, ver_pill, (x0 + area_w) -| pcol), .style = pst }, .{ .row_offset = top, .col_offset = pcol });
             }
         }
@@ -678,7 +678,7 @@ pub fn renderWelcome(fa: std.mem.Allocator, body: vaxis.Window, tokens: ThemeTok
                 const pst: vaxis.Style = if (tokens.mode == .no_color)
                     .{ .reverse = true }
                 else
-                    .{ .fg = tokens.accent_alt, .bg = tokens.bg_card_header, .bold = true };
+                    .{ .fg = tokens.fg_secondary, .bg = tokens.bg_card_header, .bold = true };
                 _ = body.printSegment(.{ .text = ver_pill, .style = pst }, .{ .row_offset = row, .col_offset = mcol });
                 _ = body.printSegment(.{
                     .text = sub,
@@ -688,7 +688,7 @@ pub fn renderWelcome(fa: std.mem.Allocator, body: vaxis.Window, tokens: ThemeTok
                 const pcol: u16 = x0 + @as(u16, @intCast((@as(usize, area_w) -| utf8DisplayWidth(ver_pill)) / 2));
                 _ = body.printSegment(.{
                     .text = ver_pill,
-                    .style = .{ .fg = tokens.accent_alt, .bg = tokens.bg_card_header, .bold = true },
+                    .style = .{ .fg = tokens.fg_secondary, .bg = tokens.bg_card_header, .bold = true },
                 }, .{ .row_offset = row, .col_offset = pcol });
             }
             row += 1;
@@ -703,7 +703,7 @@ pub fn renderWelcome(fa: std.mem.Allocator, body: vaxis.Window, tokens: ThemeTok
             const pst: vaxis.Style = if (tokens.mode == .no_color)
                 .{ .reverse = true }
             else
-                .{ .fg = tokens.accent_alt, .bg = tokens.bg_card_header, .bold = true };
+                .{ .fg = tokens.fg_secondary, .bg = tokens.bg_card_header, .bold = true };
             _ = body.printSegment(.{
                 .text = ver_pill,
                 .style = pst,

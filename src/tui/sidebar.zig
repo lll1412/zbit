@@ -153,7 +153,7 @@ pub fn renderSessionHeader(
             const pill_st: vaxis.Style = if (tokens.mode == .no_color)
                 .{ .reverse = true }
             else
-                .{ .fg = tokens.accent_alt, .bg = tokens.bg_card_header, .bold = true };
+                .{ .fg = tokens.fg_secondary, .bg = tokens.bg_card_header, .bold = true };
             _ = hdr_win.printSegment(.{ .text = pill, .style = pill_st }, .{ .row_offset = 0, .col_offset = col });
         }
     }
@@ -164,7 +164,7 @@ pub fn renderSessionHeader(
             const kst: vaxis.Style = if (tokens.mode == .no_color)
                 .{ .bold = true }
             else
-                .{ .fg = tokens.accent_alt, .bg = tokens.bg_card_header, .bold = true };
+                .{ .fg = tokens.fg_primary, .bg = tokens.bg_card_header, .bold = true };
             _ = hdr_win.printSegment(.{ .text = right_key, .style = kst }, .{ .row_offset = 0, .col_offset = rcol });
             rcol +|= @intCast(utf8DisplayWidth(right_key));
         }
@@ -226,9 +226,9 @@ pub fn renderSidebar(
     var row: u16 = 0;
     _ = side_win.printSegment(.{
         .text = "◈ SESSION",
-        .style = .{ .fg = tokens.accent, .bg = tokens.bg_surface, .bold = true },
+        .style = .{ .fg = tokens.fg_primary, .bg = tokens.bg_surface, .bold = true },
     }, .{ .row_offset = row, .col_offset = x0 });
-    drawRightAligned(side_win, row, x0, inner_w, "[Ctrl+B]", .{ .fg = tokens.fg_muted, .bg = tokens.bg_surface });
+    drawRightAligned(side_win, row, x0, inner_w, "[Ctrl+B]", .{ .fg = tokens.fg_muted, .bg = tokens.bg_card_header });
     row += 1;
 
     // Row 1: Hairline divider
@@ -246,9 +246,13 @@ pub fn renderSidebar(
     // Section 1: MODEL & CONTEXT
     if (row < content_limit) {
         _ = side_win.printSegment(.{
-            .text = try truncateUtf8ToWidth(fa, "▎ MODEL & CONTEXT", inner_w),
-            .style = .{ .fg = tokens.accent_alt, .bg = tokens.bg_surface, .bold = true },
+            .text = "▎",
+            .style = .{ .fg = tokens.border_focus, .bg = tokens.bg_surface, .bold = true },
         }, .{ .row_offset = row, .col_offset = x0 });
+        _ = side_win.printSegment(.{
+            .text = try truncateUtf8ToWidth(fa, " MODEL & CONTEXT", inner_w -| 1),
+            .style = .{ .fg = tokens.fg_secondary, .bg = tokens.bg_surface, .bold = true },
+        }, .{ .row_offset = row, .col_offset = x0 + 1 });
         row += 1;
     }
     if (row < content_limit) {
@@ -308,7 +312,7 @@ pub fn renderSidebar(
         drawRightAligned(side_win, row, x0, inner_w, tok_lbl, .{ .fg = tokens.fg_primary, .bg = tokens.bg_surface });
         row += 1;
 
-        const ctx_color = if (eff_ctx_pct >= 90) tokens.err else if (eff_ctx_pct >= 70) tokens.warn else tokens.ok;
+        const ctx_color = if (eff_ctx_pct >= 90) tokens.err else if (eff_ctx_pct >= 70) tokens.warn else tokens.fg_secondary;
         const bar_cols: u16 = @min(@as(u16, 16), inner_w -| 6);
         drawGraphicalBar(side_win, row, x0, bar_cols, eff_ctx_pct, ctx_color, tokens.border, tokens.bg_surface);
         const pct_lbl = try fa.print("{d}%", .{eff_ctx_pct});
@@ -329,9 +333,9 @@ pub fn renderSidebar(
         row += 1;
 
         const bar_cols: u16 = @min(@as(u16, 16), inner_w -| 6);
-        drawGraphicalBar(side_win, row, x0, bar_cols, eff_kv_pct, tokens.accent_alt, tokens.border, tokens.bg_surface);
+        drawGraphicalBar(side_win, row, x0, bar_cols, eff_kv_pct, tokens.accent, tokens.border, tokens.bg_surface);
         const kv_lbl = try fa.print("{d}%", .{eff_kv_pct});
-        drawRightAligned(side_win, row, x0, inner_w, kv_lbl, .{ .fg = tokens.accent_alt, .bg = tokens.bg_surface, .bold = true });
+        drawRightAligned(side_win, row, x0, inner_w, kv_lbl, .{ .fg = tokens.fg_secondary, .bg = tokens.bg_surface, .bold = true });
         row += 1;
     }
 
@@ -341,9 +345,13 @@ pub fn renderSidebar(
     const todos = state.chrome.todos.items;
     if (row < content_limit) {
         _ = side_win.printSegment(.{
-            .text = try truncateUtf8ToWidth(fa, "▎ PLAN", inner_w -| 6),
-            .style = .{ .fg = tokens.accent_alt, .bg = tokens.bg_surface, .bold = true },
+            .text = "▎",
+            .style = .{ .fg = tokens.border_focus, .bg = tokens.bg_surface, .bold = true },
         }, .{ .row_offset = row, .col_offset = x0 });
+        _ = side_win.printSegment(.{
+            .text = try truncateUtf8ToWidth(fa, " PLAN", inner_w -| 7),
+            .style = .{ .fg = tokens.fg_secondary, .bg = tokens.bg_surface, .bold = true },
+        }, .{ .row_offset = row, .col_offset = x0 + 1 });
         if (todos.len > 0) {
             const pcnt = try fa.print("{d}/{d}", .{ state.chrome.todoDone(), todos.len });
             drawRightAligned(side_win, row, x0, inner_w, pcnt, .{ .fg = tokens.fg_secondary, .bg = tokens.bg_surface, .bold = true });
@@ -387,7 +395,7 @@ pub fn renderSidebar(
             };
             const mark_fg = switch (it.status) {
                 .done => tokens.ok,
-                .in_progress => tokens.accent_alt,
+                .in_progress => tokens.accent,
                 .pending => tokens.fg_muted,
             };
             const text_st: vaxis.Style = switch (it.status) {
@@ -425,9 +433,13 @@ pub fn renderSidebar(
             total_rem += f.removed;
         }
         _ = side_win.printSegment(.{
-            .text = try truncateUtf8ToWidth(fa, "▎ FILES CHANGED", inner_w -| 10),
-            .style = .{ .fg = tokens.accent_alt, .bg = tokens.bg_surface, .bold = true },
+            .text = "▎",
+            .style = .{ .fg = tokens.border_focus, .bg = tokens.bg_surface, .bold = true },
         }, .{ .row_offset = row, .col_offset = x0 });
+        _ = side_win.printSegment(.{
+            .text = try truncateUtf8ToWidth(fa, " FILES CHANGED", inner_w -| 11),
+            .style = .{ .fg = tokens.fg_secondary, .bg = tokens.bg_surface, .bold = true },
+        }, .{ .row_offset = row, .col_offset = x0 + 1 });
         if (files.len > 0) {
             const add_s = try fa.print("+{d}", .{total_add});
             const rem_s = try fa.print("−{d}", .{total_rem});
@@ -495,9 +507,13 @@ pub fn renderSidebar(
         row += 1;
         if (row < content_limit) {
             _ = side_win.printSegment(.{
-                .text = try truncateUtf8ToWidth(fa, "▎ QUEUE & JOBS", inner_w),
-                .style = .{ .fg = tokens.warn, .bg = tokens.bg_surface, .bold = true },
+                .text = "▎",
+                .style = .{ .fg = tokens.border_focus, .bg = tokens.bg_surface, .bold = true },
             }, .{ .row_offset = row, .col_offset = x0 });
+            _ = side_win.printSegment(.{
+                .text = try truncateUtf8ToWidth(fa, " QUEUE & JOBS", inner_w -| 1),
+                .style = .{ .fg = tokens.fg_secondary, .bg = tokens.bg_surface, .bold = true },
+            }, .{ .row_offset = row, .col_offset = x0 + 1 });
             row += 1;
         }
         if (q_len > 0 and row < content_limit) {
@@ -516,7 +532,7 @@ pub fn renderSidebar(
             const j_txt = try fa.print("⚙ {d} running ({d} total)", .{ running_jobs, j_len });
             _ = side_win.printSegment(.{
                 .text = try truncateUtf8ToWidth(fa, j_txt, inner_w),
-                .style = .{ .fg = if (running_jobs > 0) tokens.accent_alt else tokens.fg_secondary, .bg = tokens.bg_surface },
+                .style = .{ .fg = if (running_jobs > 0) tokens.accent else tokens.fg_secondary, .bg = tokens.bg_surface },
             }, .{ .row_offset = row, .col_offset = x0 });
         }
     }

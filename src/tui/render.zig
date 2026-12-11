@@ -209,7 +209,7 @@ fn renderTimelineActivityBar(
         const clipped = try truncateUtf8ToWidth(fa, shown_txt, text_budget);
         var col: u16 = card_x;
         const pfx = clipped[0..@min(dia_idx, clipped.len)];
-        const lead_fg = if (vr.level == 2) tokens.err else tokens.accent_alt;
+        const lead_fg = if (vr.level == 2) tokens.err else tokens.fg_secondary;
         _ = body.printSegment(.{ .text = pfx, .style = .{ .fg = lead_fg, .bg = tokens.bg_canvas, .bold = true } }, .{ .row_offset = row, .col_offset = col });
         col +|= body.gwidth(pfx);
         if (dia_idx + 3 <= clipped.len) {
@@ -245,7 +245,7 @@ fn renderTimelineActivityBar(
     if (show_hint) {
         const hcol: u16 = card_x + (card_w -| hint_w);
         _ = body.printSegment(.{ .text = "[", .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_canvas } }, .{ .row_offset = row, .col_offset = hcol });
-        _ = body.printSegment(.{ .text = "Ctrl+O", .style = .{ .fg = tokens.accent_alt, .bg = tokens.bg_canvas } }, .{ .row_offset = row, .col_offset = hcol + 1 });
+        _ = body.printSegment(.{ .text = "Ctrl+O", .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_canvas } }, .{ .row_offset = row, .col_offset = hcol + 1 });
         _ = body.printSegment(.{ .text = "]", .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_canvas } }, .{ .row_offset = row, .col_offset = hcol + 7 });
     }
 }
@@ -271,7 +271,7 @@ fn renderTimelineThinkingHeader(
         const pre = vr.text[0..dia];
         _ = body.printSegment(.{ .text = pre, .style = base_st }, .{ .row_offset = row, .col_offset = col });
         col +|= body.gwidth(pre);
-        _ = body.printSegment(.{ .text = "◇", .style = .{ .fg = tokens.accent_alt, .bg = tokens.bg_canvas } }, .{ .row_offset = row, .col_offset = col });
+        _ = body.printSegment(.{ .text = "◇", .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_canvas } }, .{ .row_offset = row, .col_offset = col });
         col +|= 1;
         _ = body.printSegment(.{ .text = vr.text[dia + 3 ..], .style = base_st }, .{ .row_offset = row, .col_offset = col });
     } else {
@@ -290,15 +290,15 @@ fn renderTimelineToolCard(
     card_w: u16,
 ) !void {
     const raw_bg = switch (vr.level) {
-        0 => tokens.bg_accent_soft,
-        1 => tokens.bg_ok_soft,
+        0 => tokens.bg_card,
+        1 => tokens.bg_card,
         2 => tokens.bg_err_soft,
         else => tokens.bg_surface,
     };
     const card_bg = if (tokens.mode == .no_color or raw_bg == .default) tokens.bg_surface else raw_bg;
     const pill_bg = if (tokens.mode != .no_color and tokens.bg_card_header != .default) tokens.bg_card_header else card_bg;
     const state_fg = switch (vr.level) {
-        0 => tokens.accent_alt,
+        0 => tokens.accent,
         1 => tokens.ok,
         2 => tokens.err,
         else => tokens.fg_muted,
@@ -433,7 +433,7 @@ fn renderTimelineCodeOpen(
     _ = row_win.printSegment(.{ .text = " ╭─ ", .style = border_st }, .{ .col_offset = col });
     col +|= 4;
     const lang_shown = try truncateUtf8ToWidth(fa, lang, @max(@as(usize, 2), card_w -| 10));
-    _ = row_win.printSegment(.{ .text = lang_shown, .style = .{ .fg = tokens.accent, .bg = hdr_bg, .bold = true } }, .{ .col_offset = col });
+    _ = row_win.printSegment(.{ .text = lang_shown, .style = .{ .fg = tokens.fg_primary, .bg = hdr_bg, .bold = true } }, .{ .col_offset = col });
     col +|= row_win.gwidth(lang_shown);
     _ = row_win.printSegment(.{ .text = " ", .style = border_st }, .{ .col_offset = col });
     col +|= 1;
@@ -852,8 +852,8 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                         hcol +|= body.gwidth(vr.prefix);
                     }
                     const hfg = switch (vr.level) {
-                        1 => tokens.accent,
-                        2 => tokens.accent_alt,
+                        1 => tokens.fg_primary,
+                        2 => tokens.fg_primary,
                         3 => tokens.fg_secondary,
                         else => tokens.fg_muted,
                     };
@@ -880,7 +880,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                     bq_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.barStyle() });
                     _ = body.printSegment(.{
                         .text = vr.prefix,
-                        .style = .{ .fg = tokens.accent_alt, .bg = tokens.bg_surface, .bold = true },
+                        .style = .{ .fg = tokens.border_focus, .bg = tokens.bg_surface, .bold = true },
                     }, .{ .row_offset = row, .col_offset = card_x });
                     try renderWrappedSpansRow(fa, body, @min(main_w, card_x + bq_w), tokens, vr.spans, .{
                         .fg = tokens.fg_secondary,
@@ -949,7 +949,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                     printSegAdv(rwin, if (is_sel) " ▸ " else "   ", ptr_st, 0, &col, inner_w);
 
                     const pill_txt = if (cand.kind == .skill) "[skill]" else "[file]";
-                    const pill_fg = if (cand.kind == .skill) tokens.accent_alt else tokens.link;
+                    const pill_fg = if (cand.kind == .skill) tokens.accent else tokens.fg_secondary;
                     const pill_bg = if (is_sel) row_bg else if (cand.kind == .skill) tokens.bg_accent_soft else tokens.bg_card_header;
                     const pill_st: vaxis.Style = if (tokens.mode == .no_color) row_st else .{ .fg = pill_fg, .bg = pill_bg, .bold = true };
                     printSegAdv(rwin, pill_txt, pill_st, 0, &col, inner_w);
@@ -1018,7 +1018,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                     .{ .reverse = is_sel, .bold = true, .ul_style = .single }
                 else
                     .{ .fg = tokens.accent, .bg = row_bg, .bold = true };
-                const pill_bg = if (is_sel) row_bg else tokens.bg_accent_soft;
+                const pill_bg = if (is_sel) row_bg else tokens.bg_card_header;
 
                 if (idx < bcount) {
                     const sp = matches[idx];
@@ -1029,7 +1029,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                         printSegAdv(rwin, sp.args_hint, arg_st, 0, &col, inner_w);
                     }
                     printSegAdv(rwin, " ", row_st, 0, &col, inner_w);
-                    const cmd_pill_st: vaxis.Style = if (tokens.mode == .no_color) row_st else .{ .fg = tokens.accent, .bg = pill_bg, .bold = true };
+                    const cmd_pill_st: vaxis.Style = if (tokens.mode == .no_color) row_st else .{ .fg = tokens.fg_secondary, .bg = pill_bg, .bold = true };
                     printSegAdv(rwin, "[cmd]", cmd_pill_st, 0, &col, inner_w);
                     if (col + 4 < inner_w) {
                         const desc_st: vaxis.Style = if (tokens.mode == .no_color) row_st else .{ .fg = if (is_sel) tokens.fg_secondary else tokens.fg_muted, .bg = row_bg };
@@ -1041,7 +1041,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                     const cc = state.custom_commands.items[custom_matches[idx - bcount]];
                     printMatchedText(rwin, cc.name, slash_q, row_st, match_st, 0, &col, inner_w);
                     printSegAdv(rwin, " ", row_st, 0, &col, inner_w);
-                    const cmd_pill_st: vaxis.Style = if (tokens.mode == .no_color) row_st else .{ .fg = tokens.accent_alt, .bg = pill_bg, .bold = true };
+                    const cmd_pill_st: vaxis.Style = if (tokens.mode == .no_color) row_st else .{ .fg = tokens.fg_secondary, .bg = pill_bg, .bold = true };
                     printSegAdv(rwin, "[cmd]", cmd_pill_st, 0, &col, inner_w);
                     if (col + 4 < inner_w) {
                         const desc_st: vaxis.Style = if (tokens.mode == .no_color) row_st else .{ .fg = if (is_sel) tokens.fg_secondary else tokens.fg_muted, .bg = row_bg };
@@ -1186,10 +1186,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                     .help => " 5 ",
                 };
                 const tstyle: vaxis.Style = if (is_cur)
-                    (if (tokens.mode == .no_color)
-                        .{ .reverse = true, .bold = true }
-                    else
-                        .{ .fg = tokens.onAccent(), .bg = tokens.accent, .bold = true })
+                    tokens.activeTabStyle()
                 else
                     .{ .fg = tokens.fg_secondary, .bg = hdr_bg };
                 _ = tab_bar.printSegment(.{ .text = ts.label, .style = tstyle }, .{ .row_offset = 0, .col_offset = tcol });
@@ -1552,7 +1549,7 @@ fn composerSpanStyle(tokens: ThemeTokens, kind: ComposerSpanKind) vaxis.Style {
     }
     return switch (kind) {
         .plain => tokens.cardStyle(),
-        .paste_pill => .{ .fg = tokens.accent_alt, .bg = tokens.bg_accent_soft, .bold = true },
+        .paste_pill => .{ .fg = tokens.fg_primary, .bg = tokens.bg_accent_soft, .bold = true },
         .at_ref => .{ .fg = tokens.link, .bg = tokens.bg_card, .bold = true },
         .slash_cmd => .{ .fg = tokens.accent, .bg = tokens.bg_card, .bold = true },
     };
@@ -1773,7 +1770,7 @@ fn renderComposerMetaBar(
                 _ = meta_win.printSegment(.{ .text = " · ", .style = muted_st }, .{ .col_offset = rcol });
                 rcol +|= 3;
             }
-            const key_fg = if (pair.warn_key) tokens.warn else tokens.accent_alt;
+            const key_fg = if (pair.warn_key) tokens.warn else tokens.fg_secondary;
             const key_st: vaxis.Style = if (tokens.mode == .no_color)
                 .{ .bold = true }
             else
@@ -1843,9 +1840,9 @@ pub fn renderComposerCard(
         if (state.shimmer_enabled and tokens.mode != .no_color) {
             const step = state.shimmer_phase % 8;
             const k: u32 = if (step <= 4) @intCast(step) else @intCast(8 - step);
-            break :blk mixRgbColor(tokens.accent, tokens.accent_alt, k, 4);
+            break :blk mixRgbColor(tokens.fg_secondary, tokens.accent, k, 4);
         }
-        break :blk tokens.accent_alt;
+        break :blk tokens.accent;
     } else tokens.effortColor(effort_str);
 
     if (comp_pad_y > 0) {
@@ -1895,7 +1892,7 @@ pub fn renderComposerCard(
             }, .{ .row_offset = draw_row, .col_offset = 0 });
         }
         if (comp_w > 1) {
-            const pfx_fg = if (lidx == 0) (if (state.is_running) tokens.accent_alt else tokens.accent) else tokens.fg_muted;
+            const pfx_fg = if (lidx == 0) (if (state.is_running) tokens.accent else tokens.fg_primary) else tokens.fg_muted;
             _ = comp_win.printSegment(.{
                 .text = pfx,
                 .style = .{ .fg = pfx_fg, .bg = tokens.bg_card, .bold = true },
@@ -2070,7 +2067,7 @@ pub fn renderStatusBar(
                 const spin_st: vaxis.Style = if (tokens.mode == .no_color)
                     .{ .bold = true }
                 else
-                    .{ .fg = tokens.accent_alt, .bg = tokens.bg_surface, .bold = true };
+                    .{ .fg = tokens.accent, .bg = tokens.bg_surface, .bold = true };
                 _ = bot_bar.printSegment(.{ .text = sp, .style = spin_st }, .{ .col_offset = col });
                 col +|= bot_bar.gwidth(sp);
                 _ = bot_bar.printSegment(.{ .text = " ", .style = tokens.barStyle() }, .{ .col_offset = col });
@@ -2112,7 +2109,7 @@ pub fn renderStatusBar(
         if (tokens.mode == .no_color) {
             _ = bot_bar.printSegment(.{ .text = plan.right, .style = tokens.barStyle() }, .{ .col_offset = plan.right_col });
         } else {
-            const ctx_fg = if (eff_ctx_pct >= 85) tokens.err else if (eff_ctx_pct >= 60) tokens.warn else tokens.ok;
+            const ctx_fg = if (eff_ctx_pct >= 85) tokens.err else if (eff_ctx_pct >= 60) tokens.warn else tokens.fg_secondary;
             var col: u16 = plan.right_col;
             var i: usize = 0;
             while (i < plan.right.len) {
@@ -2228,7 +2225,7 @@ pub fn renderApprovalPanel(
     var cur_row: u16 = 2;
     if (cur_row < body_limit) {
         const lbl_st: vaxis.Style = if (tokens.mode == .no_color) tokens.cardStyle() else .{ .fg = tokens.fg_muted, .bg = tokens.bg_card };
-        const val_st: vaxis.Style = if (tokens.mode == .no_color) .{ .bold = true } else .{ .fg = tokens.accent_alt, .bg = tokens.bg_card, .bold = true };
+        const val_st: vaxis.Style = if (tokens.mode == .no_color) tokens.cardStyle() else .{ .fg = tokens.fg_primary, .bg = tokens.bg_card, .bold = true };
         var col: u16 = 0;
         printSegAdv(mwin, "  Tool:   ", lbl_st, cur_row, &col, @intCast(inner_w));
         printSegAdv(mwin, try truncateUtf8ToWidth(fa, ap.toolName(), inner_w -| col), val_st, cur_row, &col, @intCast(inner_w));
@@ -2300,7 +2297,7 @@ pub fn renderApprovalPanel(
         if (act_lbl.len >= 3 and act_lbl[0] == '[' and act_lbl[2] == ']') {
             const key_fg: vaxis.Color = switch (act_lbl[1]) {
                 'y' => tokens.ok,
-                'a' => tokens.accent_alt,
+                'a' => tokens.accent,
                 'n' => tokens.err,
                 'd' => tokens.warn,
                 else => tokens.accent,
@@ -2367,12 +2364,12 @@ fn renderApprovalPreviewHeader(
         const txt = try truncateUtf8ToWidth(fa, b.header, w);
         _ = hdr_win.printSegment(.{
             .text = txt,
-            .style = if (tokens.mode == .no_color) .{ .bold = true } else .{ .fg = tokens.accent_alt, .bg = bg, .bold = true },
+            .style = if (tokens.mode == .no_color) .{ .bold = true } else .{ .fg = tokens.fg_primary, .bg = bg, .bold = true },
         }, .{});
         return;
     }
     var col: u16 = 0;
-    const base_st: vaxis.Style = if (tokens.mode == .no_color) .{ .bold = true } else .{ .fg = tokens.accent, .bg = bg, .bold = true };
+    const base_st: vaxis.Style = if (tokens.mode == .no_color) .{ .bold = true } else .{ .fg = tokens.fg_primary, .bg = bg, .bold = true };
     const path_txt = try fa.print("± {s}  ", .{if (b.path.len > 0) b.path else "(file)"});
     const add_txt = try fa.print("+{d} ", .{b.added});
     const rem_txt = try fa.print("−{d}", .{b.removed});
@@ -2384,7 +2381,7 @@ fn renderApprovalPreviewHeader(
     printSegAdv(hdr_win, add_txt, ok_st, 0, &col, w);
     printSegAdv(hdr_win, rem_txt, err_st, 0, &col, w);
     if (b.new_file) {
-        const nf_st: vaxis.Style = if (tokens.mode == .no_color) .{} else .{ .fg = tokens.accent_alt, .bg = bg };
+        const nf_st: vaxis.Style = if (tokens.mode == .no_color) .{} else .{ .fg = tokens.fg_secondary, .bg = bg };
         printSegAdv(hdr_win, "  (new file)", nf_st, 0, &col, w);
     }
     const hint_w = utf8DisplayWidth(mode_hint);
@@ -2545,17 +2542,17 @@ pub fn renderQuestionPanel(
         .y_off = py,
         .width = comp_w,
         .height = ph,
-        .border = .{ .where = .all, .style = .{ .fg = tokens.accent_alt, .bg = tokens.bg_card }, .glyphs = .single_rounded },
+        .border = .{ .where = .all, .style = .{ .fg = tokens.border_focus, .bg = tokens.bg_card }, .glyphs = .single_rounded },
     });
     mwin.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.cardStyle() });
     const row_w: usize = @max(@as(usize, 12), @as(usize, mwin.width));
     const body_limit: u16 = mwin.height -| 2;
 
     const hdr_win = mwin.child(.{ .x_off = 0, .y_off = 0, .width = mwin.width, .height = 1 });
-    hdr_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = .{ .fg = tokens.accent_alt, .bg = hdr_bg } });
+    hdr_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = .{ .fg = tokens.fg_primary, .bg = hdr_bg } });
     _ = hdr_win.printSegment(.{
         .text = if (pq.multi_select) " ? Question (multi-select)" else " ? Question",
-        .style = .{ .fg = tokens.accent_alt, .bg = hdr_bg, .bold = true },
+        .style = .{ .fg = tokens.fg_primary, .bg = hdr_bg, .bold = true },
     }, .{ .row_offset = 0 });
 
     if (mwin.height >= 4) {
@@ -2596,7 +2593,7 @@ pub fn renderQuestionPanel(
         var col: u16 = 0;
         const max_c: u16 = @intCast(row_w);
         const ptr_st: vaxis.Style = if (tokens.mode == .no_color) qst else .{ .fg = if (is_sel) tokens.accent else tokens.fg_muted, .bg = row_bg, .bold = is_sel };
-        const glyph_st: vaxis.Style = if (tokens.mode == .no_color) qst else .{ .fg = if (is_checked) tokens.accent_alt else tokens.fg_muted, .bg = row_bg, .bold = is_checked };
+        const glyph_st: vaxis.Style = if (tokens.mode == .no_color) qst else .{ .fg = if (is_checked) tokens.accent else tokens.fg_muted, .bg = row_bg, .bold = is_checked };
         printSegAdv(rwin, if (is_sel) " ▸ " else "   ", ptr_st, 0, &col, max_c);
         printSegAdv(rwin, glyph, glyph_st, 0, &col, max_c);
         printSegAdv(rwin, " ", qst, 0, &col, max_c);
@@ -2611,7 +2608,7 @@ pub fn renderQuestionPanel(
         else
             try fa.print(" {s} Other... (custom answer)", .{if (is_other_sel) "▸" else " "});
         const ost: vaxis.Style = if (pq.other_active)
-            .{ .fg = tokens.accent_alt, .bg = hdr_bg, .bold = true }
+            .{ .fg = tokens.fg_primary, .bg = hdr_bg, .bold = true }
         else if (is_other_sel)
             (if (tokens.mode == .no_color) .{ .reverse = true, .bold = true } else .{ .fg = tokens.fg_primary, .bg = tokens.selection_bg, .bold = true })
         else
@@ -2680,7 +2677,7 @@ pub fn renderRewindPanel(
     const ph: u16 = @intCast(@min(desired_h, avail_h));
     const py: i17 = @intCast(win.height - composer_chrome_from_bottom - ph);
 
-    const border_fg = if (state.rewind_step == .confirm_clear_all) tokens.warn else tokens.accent;
+    const border_fg = if (state.rewind_step == .confirm_clear_all) tokens.warn else tokens.border_focus;
     const hdr_bg = if (tokens.mode == .no_color) tokens.bg_card else tokens.bg_card_header;
     const mwin = win.child(.{
         .x_off = @intCast(margin_x),
@@ -2699,7 +2696,7 @@ pub fn renderRewindPanel(
     if (state.rewind_step == .pick_turn) {
         _ = hdr_win.printSegment(.{
             .text = try truncateUtf8ToWidth(fa, " ↺ Rewind", inner_w),
-            .style = .{ .fg = tokens.accent, .bg = hdr_bg, .bold = true },
+            .style = .{ .fg = tokens.fg_primary, .bg = hdr_bg, .bold = true },
         }, .{ .row_offset = 0 });
         if (state.rewind_turns.items.len > 0) {
             try renderPopupCounterBadge(fa, win, margin_x, comp_w, py, state.rewind_vp.selected, state.rewind_turns.items.len, tokens);
@@ -2716,7 +2713,7 @@ pub fn renderRewindPanel(
         } else " ↺ Rewind";
         _ = hdr_win.printSegment(.{
             .text = try truncateUtf8ToWidth(fa, hdr_txt, inner_w),
-            .style = .{ .fg = tokens.accent, .bg = hdr_bg, .bold = true },
+            .style = .{ .fg = tokens.fg_primary, .bg = hdr_bg, .bold = true },
         }, .{ .row_offset = 0 });
     }
 
@@ -3018,7 +3015,7 @@ fn renderConfigPicker(
         "  ▎ Select provider — Enter apply · Esc cancel";
     _ = panel_win.printSegment(.{
         .text = try truncateUtf8ToWidth(fa, hdr_txt, pw),
-        .style = if (tokens.mode == .no_color) .{ .bold = true } else .{ .fg = tokens.accent, .bg = tokens.bg_card, .bold = true },
+        .style = if (tokens.mode == .no_color) .{ .bold = true } else .{ .fg = tokens.fg_primary, .bg = tokens.bg_card, .bold = true },
     }, .{ .row_offset = body_top });
 
     const active_orig_theme: usize = state.theme_preview_orig_opt orelse tf.selected_opt;
@@ -3050,7 +3047,7 @@ fn renderConfigPicker(
                     printSegAdv(row_w, "■ ", .{ .fg = sw.ok, .bg = row_bg }, 0, &col, max_c);
                 }
             }
-            const name_st: vaxis.Style = if (tokens.mode == .no_color) row_st else .{ .fg = if (is_sel) tokens.accent else tokens.fg_primary, .bg = row_bg, .bold = is_sel };
+            const name_st: vaxis.Style = if (tokens.mode == .no_color) row_st else .{ .fg = if (is_sel) tokens.fg_primary else tokens.fg_primary, .bg = row_bg, .bold = is_sel };
             printSegAdv(row_w, try truncateUtf8ToWidth(fa, name, max_c -| col), name_st, 0, &col, max_c);
             if (i == active_orig_theme) {
                 const cur_st: vaxis.Style = if (tokens.mode == .no_color) row_st else .{ .fg = tokens.ok, .bg = row_bg, .bold = true };
@@ -3117,11 +3114,12 @@ fn renderCtrlPConfigTab(
         const item = cfg_rows.items[vis_start + r];
         const draw_y: u16 = body_top + @as(u16, @intCast(r));
         if (item.is_header) {
-            const hdr_txt = try truncateUtf8ToWidth(fa, try fa.print("  ▎ {s}", .{item.header_label}), pw);
-            _ = panel_win.printSegment(.{
-                .text = hdr_txt,
-                .style = if (tokens.mode == .no_color) .{ .bold = true } else .{ .fg = tokens.accent, .bg = tokens.bg_card, .bold = true },
-            }, .{ .row_offset = draw_y });
+            const bar_st: vaxis.Style = if (tokens.mode == .no_color) .{ .bold = true } else .{ .fg = tokens.border_focus, .bg = tokens.bg_card, .bold = true };
+            const hdr_st: vaxis.Style = if (tokens.mode == .no_color) .{ .bold = true } else .{ .fg = tokens.fg_primary, .bg = tokens.bg_card, .bold = true };
+            const hdr_txt = try truncateUtf8ToWidth(fa, item.header_label, pw -| 5);
+            var hcol: u16 = 0;
+            printSegAdv(panel_win, "  ▎ ", bar_st, draw_y, &hcol, @intCast(pw));
+            printSegAdv(panel_win, hdr_txt, hdr_st, draw_y, &hcol, @intCast(pw));
             continue;
         }
 
@@ -3176,9 +3174,9 @@ fn renderCtrlPConfigTab(
         const val_st: vaxis.Style = if (tokens.mode == .no_color)
             row_st
         else if (is_editing_row)
-            .{ .fg = tokens.accent_alt, .bg = row_bg, .bold = true }
-        else if (fid == .theme)
             .{ .fg = tokens.accent, .bg = row_bg, .bold = true }
+        else if (fid == .theme)
+            .{ .fg = tokens.fg_primary, .bg = row_bg, .bold = true }
         else if (fid == .permission_mode)
             .{ .fg = tokens.permColor(val_str), .bg = row_bg, .bold = true }
         else if (fid == .effort)
@@ -3188,7 +3186,7 @@ fn renderCtrlPConfigTab(
         else if (std.mem.eql(u8, val_str, "false"))
             .{ .fg = tokens.fg_muted, .bg = row_bg }
         else if (fid == .model or fid == .provider)
-            .{ .fg = tokens.accent_alt, .bg = row_bg, .bold = is_sel }
+            .{ .fg = tokens.fg_primary, .bg = row_bg, .bold = is_sel }
         else
             .{ .fg = tokens.fg_primary, .bg = row_bg, .bold = is_sel };
         printSegAdv(row_w, val_shown, val_st, 0, &col, max_c);
@@ -3300,8 +3298,9 @@ fn renderCtrlPContextTab(
     state.panel.readonly_vp.ensureVisible(rows);
 
     const lbl_st: vaxis.Style = if (tokens.mode == .no_color) tokens.cardStyle() else .{ .fg = tokens.fg_secondary, .bg = tokens.bg_card, .bold = true };
-    const hdr_st: vaxis.Style = if (tokens.mode == .no_color) .{ .bold = true } else .{ .fg = tokens.accent, .bg = tokens.bg_card, .bold = true };
-    const ctx_bar_fg: vaxis.Color = if (eff_ctx_pct >= 85) tokens.err else if (eff_ctx_pct >= 65) tokens.warn else tokens.ok;
+    const hdr_st: vaxis.Style = if (tokens.mode == .no_color) .{ .bold = true } else .{ .fg = tokens.fg_primary, .bg = tokens.bg_card, .bold = true };
+    const bar_accent_st: vaxis.Style = if (tokens.mode == .no_color) .{ .bold = true } else .{ .fg = tokens.border_focus, .bg = tokens.bg_card, .bold = true };
+    const ctx_bar_fg: vaxis.Color = if (eff_ctx_pct >= 85) tokens.err else if (eff_ctx_pct >= 65) tokens.warn else tokens.fg_secondary;
     const max_c: u16 = @intCast(pw);
 
     var r: usize = 0;
@@ -3310,7 +3309,10 @@ fn renderCtrlPContextTab(
         const draw_y: u16 = body_top + @as(u16, @intCast(r));
         var col: u16 = 0;
         switch (line_idx) {
-            0 => printSegAdv(panel_win, "  ▎ Context & Cache Telemetry", hdr_st, draw_y, &col, max_c),
+            0 => {
+                printSegAdv(panel_win, "  ▎ ", bar_accent_st, draw_y, &col, max_c);
+                printSegAdv(panel_win, "Context & Cache Telemetry", hdr_st, draw_y, &col, max_c);
+            },
             1 => {
                 printSegAdv(panel_win, "  Window   ", lbl_st, draw_y, &col, max_c);
                 renderGaugeCells(panel_win, draw_y, &col, max_c, eff_ctx_pct, 16, ctx_bar_fg, tokens, tokens.bg_card);
@@ -3323,8 +3325,8 @@ fn renderCtrlPContextTab(
             },
             2 => {
                 printSegAdv(panel_win, "  Cache    ", lbl_st, draw_y, &col, max_c);
-                renderGaugeCells(panel_win, draw_y, &col, max_c, eff_kv_pct, 16, tokens.accent_alt, tokens, tokens.bg_card);
-                const kv_st: vaxis.Style = if (tokens.mode == .no_color) .{ .bold = true } else .{ .fg = tokens.accent_alt, .bg = tokens.bg_card, .bold = true };
+                renderGaugeCells(panel_win, draw_y, &col, max_c, eff_kv_pct, 16, tokens.accent, tokens, tokens.bg_card);
+                const kv_st: vaxis.Style = if (tokens.mode == .no_color) .{ .bold = true } else .{ .fg = tokens.fg_secondary, .bg = tokens.bg_card, .bold = true };
                 printSegAdv(panel_win, try fa.print(" {d:>3}%", .{eff_kv_pct}), kv_st, draw_y, &col, max_c);
                 printSegAdv(panel_win, try fa.print("   {s} cached · branch #{d}", .{
                     formatCompactTokens(&ctok_b, eff_cached_tok),
@@ -3353,14 +3355,17 @@ fn renderCtrlPContextTab(
             5 => {
                 printSegAdv(panel_win, "  Output   ", lbl_st, draw_y, &col, max_c);
                 printSegAdv(panel_win, try fa.print("{d} tok · ", .{state.completion_tokens}), tokens.cardStyle(), draw_y, &col, max_c);
-                const tps_st: vaxis.Style = if (tokens.mode == .no_color) .{ .bold = true } else .{ .fg = tokens.accent_alt, .bg = tokens.bg_card, .bold = true };
+                const tps_st: vaxis.Style = if (tokens.mode == .no_color) .{ .bold = true } else .{ .fg = tokens.fg_secondary, .bg = tokens.bg_card, .bold = true };
                 printSegAdv(panel_win, try fa.print("{d} tok/s", .{state.tok_per_sec}), tps_st, draw_y, &col, max_c);
                 printSegAdv(panel_win, try fa.print(" · q(steer:{d} follow:{d})", .{ ct.steer_queued, ct.follow_up_queued }), tokens.cardStyle(), draw_y, &col, max_c);
             },
-            6 => printSegAdv(panel_win, "  ▎ Governance & Model", hdr_st, draw_y, &col, max_c),
+            6 => {
+                printSegAdv(panel_win, "  ▎ ", bar_accent_st, draw_y, &col, max_c);
+                printSegAdv(panel_win, "Governance & Model", hdr_st, draw_y, &col, max_c);
+            },
             7 => {
                 printSegAdv(panel_win, "  Model    ", lbl_st, draw_y, &col, max_c);
-                const mod_st: vaxis.Style = if (tokens.mode == .no_color) .{ .bold = true } else .{ .fg = tokens.accent, .bg = tokens.bg_card, .bold = true };
+                const mod_st: vaxis.Style = if (tokens.mode == .no_color) .{ .bold = true } else .{ .fg = tokens.fg_primary, .bg = tokens.bg_card, .bold = true };
                 printSegAdv(panel_win, state.activeModel(), mod_st, draw_y, &col, max_c);
                 printSegAdv(panel_win, " · effort ", tokens.cardStyle(), draw_y, &col, max_c);
                 const eff_s = state.activeEffortStr();
@@ -3429,7 +3434,8 @@ fn renderCtrlPStatusTab(
     state.panel.readonly_vp.total_items = ro_lines.len;
     state.panel.readonly_vp.ensureVisible(rows);
 
-    const hdr_st: vaxis.Style = if (tokens.mode == .no_color) .{ .bold = true } else .{ .fg = tokens.accent, .bg = tokens.bg_card, .bold = true };
+    const hdr_st: vaxis.Style = if (tokens.mode == .no_color) .{ .bold = true } else .{ .fg = tokens.fg_primary, .bg = tokens.bg_card, .bold = true };
+    const bar_accent_st: vaxis.Style = if (tokens.mode == .no_color) .{ .bold = true } else .{ .fg = tokens.border_focus, .bg = tokens.bg_card, .bold = true };
     const lbl_st: vaxis.Style = if (tokens.mode == .no_color) tokens.cardStyle() else .{ .fg = tokens.fg_secondary, .bg = tokens.bg_card, .bold = true };
     const max_c: u16 = @intCast(pw);
 
@@ -3437,7 +3443,13 @@ fn renderCtrlPStatusTab(
     while (r < rows and state.panel.readonly_vp.scroll_offset + r < ro_lines.len) : (r += 1) {
         const raw_line = ro_lines[state.panel.readonly_vp.scroll_offset + r];
         const draw_y: u16 = body_top + @as(u16, @intCast(r));
-        if (std.mem.startsWith(u8, raw_line, "  ▎ ") or std.mem.indexOf(u8, raw_line, "──") != null) {
+        if (std.mem.startsWith(u8, raw_line, "  ▎ ")) {
+            var hcol: u16 = 0;
+            printSegAdv(panel_win, "  ▎ ", bar_accent_st, draw_y, &hcol, max_c);
+            printSegAdv(panel_win, try truncateUtf8ToWidth(fa, raw_line[6..], pw -| 4), hdr_st, draw_y, &hcol, max_c);
+            continue;
+        }
+        if (std.mem.indexOf(u8, raw_line, "──") != null) {
             _ = panel_win.printSegment(.{
                 .text = try truncateUtf8ToWidth(fa, raw_line, pw),
                 .style = hdr_st,
@@ -3453,9 +3465,9 @@ fn renderCtrlPStatusTab(
             const run_bg = if (tokens.mode == .no_color) tokens.bg_card else if (state.is_running) tokens.bg_ok_soft else tokens.bg_card_header;
             printSegAdv(panel_win, if (state.is_running) "true" else "false", .{ .fg = run_fg, .bg = run_bg, .bold = state.is_running }, draw_y, &col, max_c);
             printSegAdv(panel_win, " · theme:", .{ .fg = tokens.fg_muted, .bg = tokens.bg_card }, draw_y, &col, max_c);
-            printSegAdv(panel_win, @tagName(state.panel.currentTheme()), if (tokens.mode == .no_color) tokens.cardStyle() else .{ .fg = tokens.accent, .bg = tokens.bg_card, .bold = true }, draw_y, &col, max_c);
+            printSegAdv(panel_win, @tagName(state.panel.currentTheme()), if (tokens.mode == .no_color) tokens.cardStyle() else .{ .fg = tokens.fg_primary, .bg = tokens.bg_card, .bold = true }, draw_y, &col, max_c);
             printSegAdv(panel_win, " · view:", .{ .fg = tokens.fg_muted, .bg = tokens.bg_card }, draw_y, &col, max_c);
-            printSegAdv(panel_win, @tagName(state.view_mode), if (tokens.mode == .no_color) tokens.cardStyle() else .{ .fg = tokens.accent_alt, .bg = tokens.bg_card }, draw_y, &col, max_c);
+            printSegAdv(panel_win, @tagName(state.view_mode), if (tokens.mode == .no_color) tokens.cardStyle() else .{ .fg = tokens.fg_secondary, .bg = tokens.bg_card }, draw_y, &col, max_c);
             printSegAdv(panel_win, " · perm:", .{ .fg = tokens.fg_muted, .bg = tokens.bg_card }, draw_y, &col, max_c);
             const pbg = if (tokens.mode == .no_color) tokens.bg_card else tokens.permSoftBg(perm);
             printSegAdv(panel_win, perm, if (tokens.mode == .no_color) tokens.cardStyle() else .{ .fg = tokens.permColor(perm), .bg = pbg, .bold = true }, draw_y, &col, max_c);
@@ -3478,7 +3490,7 @@ fn renderCtrlPStatusTab(
             const mark_fg = if (std.mem.startsWith(u8, raw_line, "  ☑ "))
                 tokens.ok
             else if (std.mem.startsWith(u8, raw_line, "  ▸ "))
-                tokens.accent_alt
+                tokens.accent
             else
                 tokens.fg_muted;
             const mark_st: vaxis.Style = if (tokens.mode == .no_color) tokens.cardStyle() else .{ .fg = mark_fg, .bg = tokens.bg_card, .bold = true };
@@ -3603,13 +3615,19 @@ fn renderHelpEntry(
     const max_c: u16 = x_off +| @as(u16, @intCast(max_w));
     var col: u16 = x_off;
     if (ent.is_hdr) {
-        const hdr_st: vaxis.Style = if (tokens.mode == .no_color) .{ .bold = true } else .{ .fg = tokens.accent, .bg = tokens.bg_card, .bold = true };
+        const bar_st: vaxis.Style = if (tokens.mode == .no_color) .{ .bold = true } else .{ .fg = tokens.border_focus, .bg = tokens.bg_card, .bold = true };
+        const hdr_st: vaxis.Style = if (tokens.mode == .no_color) .{ .bold = true } else .{ .fg = tokens.fg_primary, .bg = tokens.bg_card, .bold = true };
         printSegAdv(win, "  ", tokens.cardStyle(), row_off, &col, max_c);
-        printSegAdv(win, try truncateUtf8ToWidth(fa, ent.key, max_c -| col), hdr_st, row_off, &col, max_c);
+        if (std.mem.startsWith(u8, ent.key, "▎ ")) {
+            printSegAdv(win, "▎ ", bar_st, row_off, &col, max_c);
+            printSegAdv(win, try truncateUtf8ToWidth(fa, ent.key["▎ ".len..], max_c -| col), hdr_st, row_off, &col, max_c);
+        } else {
+            printSegAdv(win, try truncateUtf8ToWidth(fa, ent.key, max_c -| col), hdr_st, row_off, &col, max_c);
+        }
         return;
     }
     const chip_bg = if (tokens.mode == .no_color) tokens.bg_card else tokens.bg_card_header;
-    const chip_st: vaxis.Style = if (tokens.mode == .no_color) .{ .bold = true } else .{ .fg = tokens.accent_alt, .bg = chip_bg, .bold = true };
+    const chip_st: vaxis.Style = if (tokens.mode == .no_color) .{ .bold = true } else .{ .fg = tokens.fg_primary, .bg = chip_bg, .bold = true };
     printSegAdv(win, "  ", tokens.cardStyle(), row_off, &col, max_c);
     const chip = try fa.print(" {s} ", .{ent.key});
     const kw = utf8DisplayWidth(chip);
@@ -3711,7 +3729,7 @@ fn renderKeycapHintLine(
         printSegAdv(win, hint, .{ .dim = true }, row_off, &col, max_col);
         return;
     }
-    const key_st: vaxis.Style = .{ .fg = tokens.accent_alt, .bg = bg, .bold = true };
+    const key_st: vaxis.Style = .{ .fg = tokens.fg_primary, .bg = bg, .bold = true };
     const desc_st: vaxis.Style = .{ .fg = tokens.fg_muted, .bg = bg };
     var col = col_off;
     var it = std.mem.splitSequence(u8, hint, " · ");
