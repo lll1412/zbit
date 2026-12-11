@@ -1284,7 +1284,11 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                 const args_sum = if (p.get("args_summary")) |sv| if (sv == .string) sv.string else "" else "";
                 const is_err = if (p.get("is_error")) |ev| if (ev == .bool) ev.bool else false else false;
                 const content = if (p.get("content")) |cv| if (cv == .string) cv.string else "" else "";
-                try state.md.appendToolEndInfo(l0, call_id, name, args_sum, is_err, content, parseToolEndInfo(p));
+                var end_info = parseToolEndInfo(p);
+                const display_json: ?[]u8 = if (p.get("display")) |dv| (if (dv == .object) std.json.Stringify.valueAlloc(l0, dv, .{}) catch null else null) else null;
+                defer if (display_json) |dj| l0.free(dj);
+                if (display_json) |dj| end_info.display_json = dj;
+                try state.md.appendToolEndInfo(l0, call_id, name, args_sum, is_err, content, end_info);
             } else if (std.mem.eql(u8, ev_type, "turn_stats")) {
                 try flushStreamPacer(l0, state);
                 state.immediate_render_needed = true;

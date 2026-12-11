@@ -7,6 +7,7 @@ const md_mod = @import("markdown.zig");
 const comp = @import("composer.zig");
 const state_mod = @import("state.zig");
 const layout = @import("layout.zig");
+const diff_mod = @import("diff.zig");
 
 const ThemeMode = theme.ThemeMode;
 const ThemeTokens = theme.ThemeTokens;
@@ -575,6 +576,15 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                         card_x,
                         hit_opt,
                     );
+                },
+                .diff_row => {
+                    if (vr.diff_lay) |lay| {
+                        const dw = card_w -| 3;
+                        if (dw > 0) {
+                            const row_win = body.child(.{ .x_off = @intCast(card_x + 3), .y_off = @intCast(row), .width = dw, .height = 1 });
+                            _ = diff_mod.draw(row_win, tokens, lay.*, vr.diff_idx);
+                        }
+                    }
                 },
                 .code_open => {
                     const row_win = body.child(.{ .x_off = @intCast(card_x), .y_off = @intCast(row), .width = card_w, .height = 1 });

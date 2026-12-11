@@ -6,6 +6,7 @@ const vaxis = @import("vaxis");
 const theme = @import("theme.zig");
 const md_mod = @import("markdown.zig");
 const comp = @import("composer.zig");
+const diff_mod = @import("diff.zig");
 
 const ThemeMode = theme.ThemeMode;
 const TurnFoldMode = theme.TurnFoldMode;
@@ -50,6 +51,7 @@ pub const VisualRowKind = enum {
     thinking_line,
     tool_header,
     tool_output,
+    diff_row,
     heading,
     code_open,
     code_line,
@@ -209,6 +211,11 @@ pub const VisualRow = struct {
     spans: []const InlineSpan = &.{},
     code_tokens: []const CodeToken = &.{},
     links: []const DetectedLink = &.{},
+    /// `.diff_row` only: arena-owned layout (immutable_shared) and the row index to draw.
+    diff_lay: ?*const diff_mod.Layout = null,
+    diff_idx: u32 = 0,
+    /// Repeats another row's fold key (e.g. a `collapse` footer): clickable but skipped by block focus.
+    no_focus: bool = false,
 };
 
 pub const TurnVisualMeta = struct {

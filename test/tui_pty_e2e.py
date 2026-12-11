@@ -8,7 +8,7 @@ Verifies:
 3. Legacy semicolon 24-bit SGR (;2;) output with zero colon SGR (:2:).
 4. `@` skill & file completion popup (`demo-skill`, `sample_notes.txt`).
 5. Mock OpenAI SSE turn with reasoning_content + real `bash` tool call + rich Markdown
-   (H1, bold, inline code, fenced zig card, aligned table) and default-collapsed thinking/tool + Ctrl+O cycling.
+   (H1, bold, inline code, fenced zig card, aligned table) and default-collapsed thinking/tool + Ctrl+O toggling the latest Activity group.
 6. Mouse wheel scrolling, `↑ scrolled` notice, and sticky scrolled user prompt header pinned at top.
 7. Multi-turn folding (`auto` folds Turn 1 across 3 turns, `Ctrl+T` -> `all` folds Turns 1 & 2).
 8. `Ctrl+P` grouped Config panel (`── Appearance ──`, `detail level`, `turn fold`) & `Esc` close.
@@ -648,23 +648,32 @@ def main() -> int:
             assert "secret thought line 1" not in screen_t1
             assert "L1" not in screen_t1
 
-            # 5. Ctrl+O is removed; symmetric mouse click expands & collapses Activity / tool cleanly with bash (cmd) target
+            # 5. Ctrl+O toggles the latest Activity group (tool rows stay collapsed); symmetric mouse click expands & collapses cleanly
             pty_sess.write(b"\x0f")
-            pty_sess.drain(0.05)
-            assert "L1" not in pty_sess.screen.full_text(), "Ctrl+O should no longer toggle view/outputs"
+            pty_sess.wait_for(
+                lambda s: "▾ Activity" in s.full_text() and "✓ bash" in s.full_text() and "│ L1" not in s.full_text(),
+                timeout=5.0,
+                desc="Ctrl+O expands the latest Activity group",
+            )
+            pty_sess.write(b"\x0f")
+            pty_sess.wait_for(
+                lambda s: "▸ Activity · ran 1 cmd" in s.full_text() and "✓ bash" not in s.full_text(),
+                timeout=5.0,
+                desc="Ctrl+O collapses it again",
+            )
 
             act_row = next(r for r in range(24) if "▸ Activity · ran 1 cmd" in pty_sess.screen.row_text(r))
             pty_sess.write(f"\x1b[<0;6;{act_row + 1}M\x1b[<0;6;{act_row + 1}m".encode("ascii"))
             pty_sess.wait_for(
-                lambda s: "▾ Activity" in s.full_text() and "bash (" in s.full_text(),
+                lambda s: "▾ Activity" in s.full_text() and "✓ bash" in s.full_text(),
                 timeout=5.0,
-                desc="Click expands ▾ Activity and shows bash (cmd)",
+                desc="Click expands ▾ Activity and shows the bash row",
             )
 
-            tool_row = next(r for r in range(24) if "bash (" in pty_sess.screen.row_text(r))
+            tool_row = next(r for r in range(24) if "✓ bash" in pty_sess.screen.row_text(r))
             pty_sess.write(f"\x1b[<0;6;{tool_row + 1}M\x1b[<0;6;{tool_row + 1}m".encode("ascii"))
             pty_sess.wait_for(
-                lambda s: "▾ ✓ bash (" in s.full_text() and "L1" in s.full_text() and "L5" in s.full_text(),
+                lambda s: "▾ ✓ bash" in s.full_text() and "│ L1" in s.full_text() and "│ L5" in s.full_text(),
                 timeout=5.0,
                 desc="Click expands tool output and flips to ▾",
             )
@@ -672,7 +681,7 @@ def main() -> int:
             act_exp_row = next(r for r in range(24) if "▾ Activity" in pty_sess.screen.row_text(r))
             pty_sess.write(f"\x1b[<0;6;{act_exp_row + 1}M\x1b[<0;6;{act_exp_row + 1}m".encode("ascii"))
             pty_sess.wait_for(
-                lambda s: "▸ Activity · ran 1 cmd" in s.full_text() and "L1" not in s.full_text(),
+                lambda s: "▸ Activity · ran 1 cmd" in s.full_text() and "│ L1" not in s.full_text(),
                 timeout=5.0,
                 desc="Click ▾ Activity collapses symmetrically",
             )

@@ -56,11 +56,11 @@ const RULES = [_]FileRule{
     .{ .name = "tui/markdown.zig", .allowed_imports = &.{ "std", "theme.zig" }, .require_section_boundary = false },
     .{ .name = "tui/diff.zig", .allowed_imports = &.{ "std", "vaxis", "theme.zig" }, .require_section_boundary = false },
     .{ .name = "tui/composer.zig", .allowed_imports = &.{ "std", "theme.zig" }, .require_section_boundary = false },
-    .{ .name = "tui/state.zig", .allowed_imports = &.{ "std", "builtin", "vaxis", "theme.zig", "markdown.zig", "composer.zig" }, .require_section_boundary = false },
+    .{ .name = "tui/state.zig", .allowed_imports = &.{ "std", "builtin", "vaxis", "theme.zig", "markdown.zig", "composer.zig", "diff.zig" }, .require_section_boundary = false },
     .{ .name = "tui/rpc.zig", .allowed_imports = &.{ "std", "../serve.zig", "theme.zig", "markdown.zig", "composer.zig", "state.zig" }, .require_section_boundary = false },
     .{ .name = "tui/input.zig", .allowed_imports = &.{ "std", "vaxis", "../serve.zig", "theme.zig", "markdown.zig", "composer.zig", "state.zig", "rpc.zig", "layout.zig" }, .require_section_boundary = false },
-    .{ .name = "tui/layout.zig", .allowed_imports = &.{ "std", "../mem.zig", "theme.zig", "markdown.zig", "composer.zig", "state.zig" }, .require_section_boundary = false },
-    .{ .name = "tui/render.zig", .allowed_imports = &.{ "std", "vaxis", "theme.zig", "markdown.zig", "composer.zig", "state.zig", "layout.zig" }, .require_section_boundary = false },
+    .{ .name = "tui/layout.zig", .allowed_imports = &.{ "std", "../mem.zig", "theme.zig", "markdown.zig", "composer.zig", "state.zig", "diff.zig" }, .require_section_boundary = false },
+    .{ .name = "tui/render.zig", .allowed_imports = &.{ "std", "vaxis", "theme.zig", "markdown.zig", "composer.zig", "state.zig", "layout.zig", "diff.zig" }, .require_section_boundary = false },
     .{ .name = "tui/tests.zig", .allowed_imports = &.{ "std", "vaxis", "../mem.zig", "../serve.zig", "theme.zig", "markdown.zig", "composer.zig", "state.zig", "rpc.zig", "input.zig", "layout.zig", "render.zig", "diff.zig" }, .require_section_boundary = false },
 };
 

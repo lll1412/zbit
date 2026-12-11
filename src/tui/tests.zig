@@ -2846,3 +2846,135 @@ test "disarming Ctrl+C / Esc confirmations clears their stale prompt" {
     try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 'b', .text = "b" });
     try std.testing.expectEqualStrings("", h.state.notice());
 }
+
+fn rpcEvent(h: *TestRenderHarness, json: []const u8) !void {
+    try handleRpcEvent(std.testing.allocator, &h.state, &h.client, json);
+}
+
+test "tool row shows exit, duration; shell output keeps the last 10 lines and Enter on focus shows all" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var h = try TestRenderHarness.init(gpa, io, 100, 40);
+    defer h.deinit();
+    try h.state.md.appendUserMessage(gpa, "run it");
+    try rpcEvent(&h, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"tool_start\",\"call_id\":\"c1\",\"name\":\"bash\",\"args_summary\":\"make test\"}}");
+    try rpcEvent(&h, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"tool_end\",\"call_id\":\"c1\",\"name\":\"bash\",\"args_summary\":\"make test\",\"is_error\":false,\"duration_ms\":1234,\"exit_code\":0,\"content\":\"L01\\nL02\\nL03\\nL04\\nL05\\nL06\\nL07\\nL08\\nL09\\nL10\\nL11\\nL12\\nL13\\nL14\\nL15\"}}");
+    try h.state.md.feedText(gpa, "ok\n");
+    syncViewSubModes(&h.state, .verbose);
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "✓ bash make test · exit 0 · 1.2s")) != null);
+    try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "L05"));
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "L06")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "L15")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "… 5 more lines")) != null);
+
+    // Alt+Up focuses the most recent foldable block; walk to the "more lines" row and Enter shows all.
+    var guard: usize = 0;
+    while (guard < 6) : (guard += 1) {
+        try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.up, .mods = .{ .alt = true } });
+        try h.render();
+        if (h.state.focus_key != null and h.state.focus_key.? >> 48 == 5) break;
+    }
+    try std.testing.expect(h.state.focus_key != null and h.state.focus_key.? >> 48 == 5);
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.enter });
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "L01")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "show less")) != null);
+}
+
+test "block focus: Alt+Down enters, Enter/Space toggle, Esc and printable keys leave" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var h = try TestRenderHarness.init(gpa, io, 100, 30);
+    defer h.deinit();
+    try h.state.md.appendUserMessage(gpa, "focus me");
+    try h.state.md.appendToolStartWithId(gpa, "c1", "read");
+    try h.state.md.appendToolEndWithId(gpa, "c1", "read", false, "alpha line");
+    try h.state.md.feedText(gpa, "done\n");
+    try h.render();
+    try std.testing.expect(h.state.focus_key == null);
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.down, .mods = .{ .alt = true } });
+    try std.testing.expect(h.state.focus_key != null);
+    try h.render();
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.enter });
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▾ Activity")) != null);
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = ' ' });
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ Activity")) != null);
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.escape });
+    try std.testing.expect(h.state.focus_key == null);
+
+    // Printable key leaves focus mode and reaches the composer.
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.up, .mods = .{ .alt = true } });
+    try std.testing.expect(h.state.focus_key != null);
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 'x', .text = "x" });
+    try std.testing.expect(h.state.focus_key == null);
+    try std.testing.expectEqualStrings("x", h.state.composer.items);
+}
+
+test "edit tool shows inline diff with +A −R; todo display lists items; cancelled uses ⊘" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var h = try TestRenderHarness.init(gpa, io, 100, 40);
+    defer h.deinit();
+    try h.state.md.appendUserMessage(gpa, "edit it");
+    try rpcEvent(&h, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"tool_start\",\"call_id\":\"e1\",\"name\":\"edit\",\"args_summary\":\"src/a.zig\"}}");
+    try rpcEvent(&h, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"tool_end\",\"call_id\":\"e1\",\"name\":\"edit\",\"args_summary\":\"src/a.zig\",\"is_error\":false,\"content\":\"edited\",\"duration_ms\":12,\"display\":{\"kind\":\"diff\",\"path\":\"src/a.zig\",\"new_file\":false,\"added\":1,\"removed\":1,\"truncated\":false,\"hunks\":[{\"old_start\":1,\"old_lines\":2,\"new_start\":1,\"new_lines\":2,\"lines\":[{\"op\":\" \",\"text\":\"ctx_line\"},{\"op\":\"-\",\"text\":\"old_line\"},{\"op\":\"+\",\"text\":\"new_line\"}]}]}}}");
+    try rpcEvent(&h, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"tool_start\",\"call_id\":\"t1\",\"name\":\"todo\",\"args_summary\":\"\"}}");
+    try rpcEvent(&h, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"tool_end\",\"call_id\":\"t1\",\"name\":\"todo\",\"is_error\":false,\"content\":\"ok\",\"display\":{\"kind\":\"todo\",\"items\":[{\"text\":\"first item\",\"status\":\"done\"},{\"text\":\"second item\",\"status\":\"in_progress\"}]}}}");
+    try rpcEvent(&h, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"tool_start\",\"call_id\":\"x1\",\"name\":\"bash\",\"args_summary\":\"sleep 9\"}}");
+    try rpcEvent(&h, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"tool_end\",\"call_id\":\"x1\",\"name\":\"bash\",\"args_summary\":\"sleep 9\",\"is_error\":true,\"content\":\"[cancelled] interrupted\"}}");
+    syncViewSubModes(&h.state, .verbose);
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "edit src/a.zig · +1 −1 · 0.0s")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "new_line")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "old_line")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "☑ first item")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "◐ second item")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "⊘ bash sleep 9")) != null);
+}
+
+test "prose wraps at 110 columns on wide terminals while tool/thinking headers stay intact" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var h = try TestRenderHarness.init(gpa, io, 160, 24);
+    defer h.deinit();
+    try h.state.md.appendUserMessage(gpa, "wide");
+    var long: std.ArrayList(u8) = .empty;
+    defer long.deinit(gpa);
+    for (0..60) |_| try long.appendSlice(gpa, "wordy ");
+    try long.append(gpa, '\n');
+    try h.state.md.feedText(gpa, long.items);
+    try h.render();
+    var rows_with_prose: usize = 0;
+    var r: u16 = 0;
+    while (r < h.vx.screen.height) : (r += 1) {
+        const txt = try extractRowText(gpa, &h.vx.screen, r);
+        defer gpa.free(txt);
+        if (std.mem.indexOf(u8, txt, "wordy") == null or std.mem.indexOf(u8, txt, "> wide") != null) continue;
+        rows_with_prose += 1;
+        const trimmed = std.mem.trim(u8, txt, " ");
+        try std.testing.expect(trimmed.len <= 110);
+    }
+    try std.testing.expect(rows_with_prose >= 3);
+}
+
+test "live thinking shows duration and a one-line preview; finished shows Thought" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var h = try TestRenderHarness.init(gpa, io, 100, 24);
+    defer h.deinit();
+    h.state.md.clock_override_ms = 1000;
+    try h.state.md.appendUserMessage(gpa, "think");
+    try h.state.md.feedThinking(gpa, "first idea\nsecond idea in progress");
+    h.state.md.clock_override_ms = 4200;
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "◐ Thinking · 3.2s")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "second idea in progress")) != null);
+    try h.state.md.feedText(gpa, "answer\n");
+    h.state.md.clock_override_ms = 9000;
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "◇ Thought · 3.2s")) != null);
+    try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "second idea in progress"));
+}

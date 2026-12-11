@@ -427,6 +427,7 @@ pub const RenderedLine = struct {
     diff_removed: ?u32 = null,
     output_total: u32 = 0, // total non-empty output lines (>= stored tool_output lines)
     cancelled: bool = false,
+    display_json: []u8 = &.{}, // raw protocol `display` object (diff/todo); owned when len > 0
 
     pub fn langSlice(self: *const RenderedLine) []const u8 {
         return self.fence_lang[0..self.fence_lang_len];
@@ -444,6 +445,8 @@ pub const ToolEndInfo = struct {
     output_total_lines: ?u32 = null,
     diff_added: ?u32 = null,
     diff_removed: ?u32 = null,
+    /// Raw JSON of the protocol `display` object; borrowed_in_cb, copied_by_callee.
+    display_json: []const u8 = "",
 };
 
 pub const CodeTokenKind = enum {
@@ -485,6 +488,7 @@ pub const MarkdownStreamState = struct {
         for (self.lines.items) |ln| {
             alloc.free(ln.text);
             if (ln.tool_target.len > 0) alloc.free(ln.tool_target);
+            if (ln.display_json.len > 0) alloc.free(ln.display_json);
         }
         self.lines.deinit(alloc);
         self.thinking_segments.deinit(alloc);
@@ -495,6 +499,7 @@ pub const MarkdownStreamState = struct {
         for (self.lines.items) |ln| {
             alloc.free(ln.text);
             if (ln.tool_target.len > 0) alloc.free(ln.tool_target);
+            if (ln.display_json.len > 0) alloc.free(ln.display_json);
         }
         self.lines.clearRetainingCapacity();
         self.thinking_segments.clearRetainingCapacity();
@@ -519,6 +524,7 @@ pub const MarkdownStreamState = struct {
         for (self.lines.items[line_mark..]) |ln| {
             alloc.free(ln.text);
             if (ln.tool_target.len > 0) alloc.free(ln.tool_target);
+            if (ln.display_json.len > 0) alloc.free(ln.display_json);
         }
         self.lines.shrinkRetainingCapacity(line_mark);
         const think_mark = @min(self.attempt_thinking_mark, self.thinking_segments.items.len);
@@ -782,6 +788,11 @@ pub const MarkdownStreamState = struct {
             h.diff_added = info.diff_added;
             h.diff_removed = info.diff_removed;
             h.cancelled = is_err and isCancelledContent(content);
+            if (info.display_json.len > 0) {
+                const dj = try alloc.dupe(u8, info.display_json);
+                if (h.display_json.len > 0) alloc.free(h.display_json);
+                h.display_json = dj;
+            }
         }
 
         if (content.len > 0) {

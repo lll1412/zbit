@@ -6,6 +6,7 @@ const theme = @import("theme.zig");
 const md_mod = @import("markdown.zig");
 const comp = @import("composer.zig");
 const state_mod = @import("state.zig");
+const diff_mod = @import("diff.zig");
 
 const Layout = theme.Layout;
 const nowTuiMs = theme.nowTuiMs;
@@ -375,6 +376,48 @@ pub fn isMarkdownTableSeparator(line: []const u8) bool {
     return has_dash;
 }
 
+/// Inline `display` payloads of a finished tool call: diff (unified, capped at 40 rows) or todo list.
+/// Appends rows and returns true when something was shown. `json` is borrowed_in_cb; all rows live in `ca`.
+fn appendDisplayRows(
+    ca: std.mem.Allocator,
+    rows: *std.ArrayList(VisualRow),
+    json: []const u8,
+    turn_num: usize,
+) !bool {
+    if (try diff_mod.parseText(ca, json)) |d| {
+        const dp = try ca.create(diff_mod.Diff);
+        dp.* = d;
+        const lay = try ca.create(diff_mod.Layout);
+        lay.* = try diff_mod.layoutRows(ca, dp, .{ .split = false, .max_rows = tool_diff_cap_rows });
+        if (lay.rows.len == 0) return false;
+        for (0..lay.rows.len) |i| {
+            try rows.append(ca, .{ .vkind = .diff_row, .turn_num = turn_num, .diff_lay = lay, .diff_idx = @intCast(i) });
+        }
+        return true;
+    }
+    const parsed = std.json.parseFromSlice(std.json.Value, ca, json, .{}) catch return false;
+    const root = parsed.value;
+    if (root != .object) return false;
+    const kind = root.object.get("kind") orelse return false;
+    if (kind != .string or !std.mem.eql(u8, kind.string, "todo")) return false;
+    const items = root.object.get("items") orelse return false;
+    if (items != .array) return false;
+    var any = false;
+    for (items.array.items) |it| {
+        if (it != .object) continue;
+        const txt = if (it.object.get("text")) |tv| (if (tv == .string) tv.string else "") else "";
+        const st = if (it.object.get("status")) |sv| (if (sv == .string) sv.string else "") else "";
+        const glyph: []const u8 = if (std.mem.eql(u8, st, "done")) "☑" else if (std.mem.eql(u8, st, "in_progress")) "◐" else "☐";
+        const clean = try theme.sanitizeTerminalText(ca, txt);
+        try rows.append(ca, .{ .vkind = .tool_output, .turn_num = turn_num, .text = try ca.print("{s} {s}", .{ glyph, clean }) });
+        any = true;
+    }
+    return any;
+}
+
+/// Max rows of an inline diff in the transcript before the `… N more lines` row.
+const tool_diff_cap_rows: usize = 40;
+
 /// One-line tool row text: `<tool> <target> · +A −R · exit N · <dur>` (glyph is drawn by the renderer).
 /// `ln` is borrowed_in_cb; result is allocated from `ca`.
 pub fn formatToolRowText(ca: std.mem.Allocator, ln: *const md_mod.RenderedLine) ![]const u8 {
@@ -641,6 +684,7 @@ pub fn rebuildVisualRowCache(
                             .turn_num = t.turn_num,
                             .fold_key = think_fk,
                             .fold_is_folded = false,
+                            .no_focus = true,
                             .text = "╰─ ▴ collapse thinking",
                         });
                     }
@@ -678,12 +722,16 @@ pub fn rebuildVisualRowCache(
                     .turn_num = t.turn_num,
                     .level = if (ln.cancelled) 3 else st_lvl,
                     .is_active = (st_lvl == 0),
-                    .fold_key = if (st_lvl != 0 and out_count > 0) tool_fk else null,
+                    .fold_key = if (st_lvl != 0 and (out_count > 0 or ln.display_json.len > 0)) tool_fk else null,
                     .fold_is_folded = tool_folded,
                     .text = hdr_text,
                 });
 
-                if (expand_outputs and out_count > 0) {
+                var shown_display = false;
+                if (expand_outputs and ln.display_json.len > 0) {
+                    shown_display = try appendDisplayRows(ca, &visual_rows, ln.display_json, t.turn_num);
+                }
+                if (expand_outputs and out_count > 0 and !shown_display) {
                     const all_fk = makeFoldKey(5, li);
                     const show_all = (state.fold_overrides.get(all_fk) == false);
                     const total_out: usize = @max(@as(usize, ln.output_total), out_count);
@@ -698,7 +746,7 @@ pub fn rebuildVisualRowCache(
                             .turn_num = t.turn_num,
                             .fold_key = if (hidden > 0 and out_count > cap) all_fk else null,
                             .fold_is_folded = true,
-                            .text = try ca.print("… {d} more {s} (above){s}", .{ hidden, if (hidden == 1) "line" else "lines", if (out_count > cap) " — Enter/click: show all" else "" }),
+                            .text = try ca.print("… {d} more {s} above{s}", .{ hidden, if (hidden == 1) "line" else "lines", if (out_count > cap) " · Enter: show all" else "" }),
                         });
                     }
                     for (lines_slice[first .. first + cap]) |oln| {
@@ -715,7 +763,7 @@ pub fn rebuildVisualRowCache(
                             .turn_num = t.turn_num,
                             .fold_key = if (out_count > cap) all_fk else null,
                             .fold_is_folded = true,
-                            .text = try ca.print("… {d} more {s}{s}", .{ hidden, if (hidden == 1) "line" else "lines", if (out_count > cap) " — Enter/click: show all" else "" }),
+                            .text = try ca.print("… {d} more {s}{s}", .{ hidden, if (hidden == 1) "line" else "lines", if (out_count > cap) " · Enter: show all" else "" }),
                         });
                     } else if (show_all and out_count > Layout.tool_output_cap_lines) {
                         try visual_rows.append(ca, .{
@@ -731,6 +779,7 @@ pub fn rebuildVisualRowCache(
                             .turn_num = t.turn_num,
                             .fold_key = tool_fk,
                             .fold_is_folded = false,
+                            .no_focus = true,
                             .text = "╰─ ▴ collapse",
                         });
                     }
@@ -1065,7 +1114,7 @@ pub fn focusStep(state: *TuiAppState, dir: i32) bool {
     var passed_cur = false;
     for (rows) |r| {
         const k = r.fold_key orelse continue;
-        if (last_seen != null and last_seen.? == k) continue;
+        if (r.no_focus or (last_seen != null and last_seen.? == k)) continue;
         last_seen = k;
         last = k;
         if (state.focus_key) |fk| {
