@@ -686,7 +686,7 @@ pub const RpcDispatcher = struct {
             return .{ .response_json = try formatRpcResult(l0, id, "{\"interrupted\":true}") };
         }
 
-        if (std.mem.eql(u8, method, "approval/respond")) {
+        if (std.mem.eql(u8, method, "approval/respond") or std.mem.eql(u8, method, "approval/resolve")) {
             if (!self.role.canApprove()) {
                 return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.policy_denied, "role lacks approval permission") };
             }
@@ -694,6 +694,7 @@ pub const RpcDispatcher = struct {
                 return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.invalid_params, "missing approval_id") };
             };
             const decision_str = getStringParam(params_obj, "decision") orelse "deny";
+            const note = getStringParam(params_obj, "note") orelse "";
             const decision: ApprovalStatus = if (std.mem.eql(u8, decision_str, "allow_once") or std.mem.eql(u8, decision_str, "approved_once"))
                 .approved_once
             else if (std.mem.eql(u8, decision_str, "allow_session") or std.mem.eql(u8, decision_str, "approved_session"))
@@ -707,6 +708,14 @@ pub const RpcDispatcher = struct {
                 error.Forbidden => return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.policy_denied, "approval forbidden") },
                 else => return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.invalid_params, "invalid approval decision") },
             };
+            if (@hasDecl(agent.Session, "resolveApproval")) {
+                const ag_dec: agent.ApprovalDecision = switch (decision) {
+                    .approved_once => .approved_once,
+                    .approved_session => .approved_session,
+                    else => .denied,
+                };
+                _ = self.session.resolveApproval(approval_id, ag_dec, note) catch {};
+            }
             const res = try l0.print(
                 "{{\"approval_id\":{d},\"status\":\"{s}\",\"already_resolved\":{},\"resolved_seq\":{d}}}",
                 .{ approval_id, @tagName(resolved.status), resolved.already_resolved, resolved.resolved_seq },
@@ -723,8 +732,30 @@ pub const RpcDispatcher = struct {
             const qid = getStringParam(params_obj, "question_id") orelse "q_default";
             const answer = getStringParam(params_obj, "answer") orelse "";
             try self.hub.recordQuestionAnswer(self.role, qid, answer);
+            if (@hasDecl(agent.Session, "resolveQuestion")) {
+                _ = self.session.resolveQuestion(qid, answer) catch {};
+            }
             const res = "{\"recorded\":true}";
             try self.hub.recordClientOp(client_op_id, res);
+            return .{ .response_json = try formatRpcResult(l0, id, res) };
+        }
+
+        if (std.mem.eql(u8, method, "jobs/list")) {
+            const res_json = try self.session.jobs.listJobsJson(l0);
+            defer l0.free(res_json);
+            return .{ .response_json = try formatRpcResult(l0, id, res_json) };
+        }
+
+        if (std.mem.eql(u8, method, "jobs/kill")) {
+            if (!self.role.canMutate()) {
+                return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.policy_denied, "observer cannot kill jobs") };
+            }
+            const job_id = getU64Param(params_obj, "job_id") orelse {
+                return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.invalid_params, "missing job_id") };
+            };
+            const killed = self.session.jobs.killJobById(job_id);
+            const res = try l0.print("{{\"ok\":true,\"killed\":{}}}", .{killed});
+            defer l0.free(res);
             return .{ .response_json = try formatRpcResult(l0, id, res) };
         }
 
@@ -1249,6 +1280,9 @@ pub fn runHeadless(
         }
     }
 
+    if (@hasDecl(agent.Session, "cancelPendingInteractions")) {
+        session.cancelPendingInteractions();
+    }
     try session.pushCommand(.close);
     try group.await(io);
     return exit_code;
@@ -1466,8 +1500,22 @@ fn serializeEventNotification(l0: std.mem.Allocator, ev: agent.Event) ![]u8 {
             try std.json.Stringify.encodeJsonString(te.content, .{}, &w.writer);
         },
         .approval_required => |ar| {
-            try w.writer.print(",\"approval_id\":{d},\"tool_name\":", .{ar.approval_id});
+            try w.writer.print(",\"approval_id\":{d},\"is_escalation\":{},\"tool_name\":", .{ ar.approval_id, ar.is_escalation });
             try std.json.Stringify.encodeJsonString(ar.tool_name, .{}, &w.writer);
+            try w.writer.writeAll(",\"args_summary\":");
+            try std.json.Stringify.encodeJsonString(ar.args_summary, .{}, &w.writer);
+            try w.writer.writeAll(",\"reason\":");
+            try std.json.Stringify.encodeJsonString(ar.reason, .{}, &w.writer);
+        },
+        .question_required => |qr| {
+            try w.writer.writeAll(",\"question_id\":");
+            try std.json.Stringify.encodeJsonString(qr.question_id, .{}, &w.writer);
+            try w.writer.writeAll(",\"question\":");
+            try std.json.Stringify.encodeJsonString(qr.question, .{}, &w.writer);
+            try w.writer.print(",\"options\":{s},\"multi_select\":{}", .{
+                if (qr.options_json.len > 0) qr.options_json else "[]",
+                qr.multi_select,
+            });
         },
         .turn_stats => |st| {
             const effective_cached = @max(st.usage.cached_tokens, st.usage.cache_n);
@@ -1987,12 +2035,11 @@ test "RPC provider/get, provider/set, models/refresh, models/list, model/select 
     const cfg_get_out = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"config/get\",\"params\":{}}");
     defer gpa.free(cfg_get_out.response_json);
     try std.testing.expect(std.mem.indexOf(u8, cfg_get_out.response_json, "\"tui_theme\":\"light\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, cfg_get_out.response_json, "\"tui_detail_level\":\"compact\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, cfg_get_out.response_json, "\"tui_turn_fold\":\"auto\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cfg_get_out.response_json, "\"tui_view\":\"compact\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, cfg_get_out.response_json, "\"permission_mode\":") != null);
     try std.testing.expect(std.mem.indexOf(u8, cfg_get_out.response_json, "\"running_queue_mode\":") != null);
     try std.testing.expect(std.mem.indexOf(u8, cfg_get_out.response_json, "\"fields\":[") != null);
-    try std.testing.expect(std.mem.indexOf(u8, cfg_get_out.response_json, "\"key\":\"tui.detail_level\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cfg_get_out.response_json, "\"key\":\"tui.view\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, cfg_get_out.response_json, "\"options\":[\"compact\",\"normal\",\"verbose\"]") != null);
 
     // workspace/files returns filtered files from workspace

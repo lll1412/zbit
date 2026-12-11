@@ -108,6 +108,8 @@ pub const InjectMode = enum { steer, follow_up };
 
 pub const CompactMode = enum { initial, update, turn_prefix };
 
+pub const ApprovalDecision = enum { approved_once, approved_session, denied };
+
 pub const Config = struct {
     endpoint_url: []const u8 = ext_mod.default_endpoint_url,
     api_key: []const u8 = "",
@@ -120,6 +122,7 @@ pub const Config = struct {
     reserve_tokens: u32 = ext_mod.default_reserve_tokens,
     keep_recent_tokens: u32 = ext_mod.default_keep_recent_tokens,
     compaction_enabled: bool = true,
+    interactive_mode: bool = false,
     reasoning_effort: ?[]const u8 = null,
     enable_thinking: ?bool = null,
     preserve_thinking: ?bool = null,
@@ -202,7 +205,19 @@ pub const EventPayload = union(enum) {
     attempt_discarded: struct { attempt_id: u64, reason: llm.DiscardReason },
     tool_start: struct { call_id: []const u8, name: []const u8 },
     tool_end: struct { call_id: []const u8, name: []const u8, content: []const u8, is_error: bool },
-    approval_required: struct { approval_id: u64, tool_name: []const u8 },
+    approval_required: struct {
+        approval_id: u64,
+        tool_name: []const u8,
+        args_summary: []const u8 = "",
+        is_escalation: bool = false,
+        reason: []const u8 = "",
+    },
+    question_required: struct {
+        question_id: []const u8,
+        question: []const u8,
+        options_json: []const u8 = "[]",
+        multi_select: bool = false,
+    },
     turn_stats: llm.TurnStats,
     cache_regression: struct { expected_sha256: [32]u8 },
     context_overflow: struct { context_tokens: usize },
@@ -392,6 +407,16 @@ pub const Session = struct {
 
     mutex: std.Io.Mutex = .init,
     state_op_mutex: std.Io.Mutex = .init,
+    interact_mutex: std.Io.Mutex = .init,
+    interact_cond: std.Io.Condition = .init,
+    next_approval_id: u64 = 1,
+    next_question_id: u64 = 1,
+    pending_approval_id: ?u64 = null,
+    pending_approval_decision: ?ApprovalDecision = null,
+    pending_approval_note: []u8 = &.{},
+    session_allowed_tools: std.StringHashMapUnmanaged(void) = .empty,
+    pending_question_id: []u8 = &.{},
+    pending_question_answer: ?[]u8 = null,
     cmd_cond: std.Io.Condition = .init,
     commands: std.ArrayList(OwnedCommand) = .empty,
     follow_up_queue: std.ArrayList(OwnedFollowUp) = .empty,
@@ -450,6 +475,13 @@ pub const Session = struct {
         if (self.owned_endpoint) |ep| l0.free(ep);
         if (self.owned_api_key) |ak| l0.free(ak);
         if (self.owned_model) |md| l0.free(md);
+
+        if (self.pending_approval_note.len > 0) l0.free(self.pending_approval_note);
+        var sat_it = self.session_allowed_tools.iterator();
+        while (sat_it.next()) |e| l0.free(e.key_ptr.*);
+        self.session_allowed_tools.deinit(l0);
+        if (self.pending_question_id.len > 0) l0.free(self.pending_question_id);
+        if (self.pending_question_answer) |qa| l0.free(qa);
 
         if (self.wal) |*w| w.deinit(self.io);
         if (self.flock) |*fg| fg.release();
@@ -1559,6 +1591,7 @@ pub const Session = struct {
             .inject => unreachable,
             .interrupt => blk: {
                 self.interrupted.store(true, .release);
+                self.cancelPendingInteractions();
                 break :blk .interrupt;
             },
             .rewind => |rw| .{ .rewind = .{ .turn_idx = rw.turn_idx, .restore_files = rw.restore_files } },
@@ -1567,7 +1600,10 @@ pub const Session = struct {
                 .call_id = try l0.dupe(u8, ru.call_id),
                 .note = try l0.dupe(u8, ru.note),
             } },
-            .close => .close,
+            .close => blk: {
+                self.cancelPendingInteractions();
+                break :blk .close;
+            },
         };
 
         try self.mutex.lock(self.io);
@@ -1598,7 +1634,16 @@ pub const Session = struct {
                 l0.free(te.name);
                 l0.free(te.content);
             },
-            .approval_required => |ar| l0.free(ar.tool_name),
+            .approval_required => |ar| {
+                l0.free(ar.tool_name);
+                if (ar.args_summary.len > 0) l0.free(ar.args_summary);
+                if (ar.reason.len > 0) l0.free(ar.reason);
+            },
+            .question_required => |qr| {
+                l0.free(qr.question_id);
+                l0.free(qr.question);
+                if (qr.options_json.len > 0) l0.free(qr.options_json);
+            },
             .done => |d| if (d.err_msg.len > 0) l0.free(d.err_msg),
             else => {},
         }
@@ -1685,6 +1730,59 @@ pub const Session = struct {
 
     fn estimateTotalTokens(self: *const Session) usize {
         return self.estimateL0Tokens() + sumHistoryTokens(self.history.items);
+    }
+
+    pub fn cancelPendingInteractions(self: *Session) void {
+        self.interact_mutex.lockUncancelable(self.io);
+        defer self.interact_mutex.unlock(self.io);
+        if (self.pending_approval_id != null and self.pending_approval_decision == null) {
+            self.pending_approval_decision = .denied;
+        }
+        if (self.pending_question_id.len > 0 and self.pending_question_answer == null) {
+            self.pending_question_answer = self.allocs.l0.dupe(u8, "[cancelled]") catch null;
+        }
+        self.interact_cond.broadcast(self.io);
+    }
+
+    pub fn resolveApproval(
+        self: *Session,
+        approval_id: u64,
+        decision: ApprovalDecision,
+        note: []const u8,
+    ) !bool {
+        const l0 = self.allocs.l0;
+        self.interact_mutex.lockUncancelable(self.io);
+        defer self.interact_mutex.unlock(self.io);
+        if (self.pending_approval_id == null or self.pending_approval_id.? != approval_id) {
+            return false;
+        }
+        self.pending_approval_decision = decision;
+        if (self.pending_approval_note.len > 0) {
+            l0.free(self.pending_approval_note);
+            self.pending_approval_note = &.{};
+        }
+        if (note.len > 0) {
+            self.pending_approval_note = try l0.dupe(u8, note);
+        }
+        self.interact_cond.broadcast(self.io);
+        return true;
+    }
+
+    pub fn resolveQuestion(
+        self: *Session,
+        question_id: []const u8,
+        answer: []const u8,
+    ) !bool {
+        const l0 = self.allocs.l0;
+        self.interact_mutex.lockUncancelable(self.io);
+        defer self.interact_mutex.unlock(self.io);
+        if (self.pending_question_id.len == 0 or !std.mem.eql(u8, self.pending_question_id, question_id)) {
+            return false;
+        }
+        if (self.pending_question_answer) |old| l0.free(old);
+        self.pending_question_answer = try l0.dupe(u8, answer);
+        self.interact_cond.broadcast(self.io);
+        return true;
     }
 };
 
@@ -2114,6 +2212,15 @@ fn emitEvent(self: *Session, payload: EventPayload) !void {
         .approval_required => |ar| .{ .approval_required = .{
             .approval_id = ar.approval_id,
             .tool_name = try l0.dupe(u8, ar.tool_name),
+            .args_summary = if (ar.args_summary.len > 0) try l0.dupe(u8, ar.args_summary) else "",
+            .is_escalation = ar.is_escalation,
+            .reason = if (ar.reason.len > 0) try l0.dupe(u8, ar.reason) else "",
+        } },
+        .question_required => |qr| .{ .question_required = .{
+            .question_id = try l0.dupe(u8, qr.question_id),
+            .question = try l0.dupe(u8, qr.question),
+            .options_json = if (qr.options_json.len > 0) try l0.dupe(u8, qr.options_json) else "",
+            .multi_select = qr.multi_select,
         } },
         .done => |d| .{ .done = .{
             .turn_id = d.turn_id,
@@ -2164,7 +2271,410 @@ fn appendWalBatch(self: *Session, records: []const store.WalRecord) !void {
 fn isPureReadOnlyBuiltin(tool_name: []const u8) bool {
     return std.mem.eql(u8, tool_name, "read") or
         std.mem.eql(u8, tool_name, "grep") or
-        std.mem.eql(u8, tool_name, "find");
+        std.mem.eql(u8, tool_name, "find") or
+        std.mem.eql(u8, tool_name, "ask_user_question");
+}
+
+const PermissionOutcome = enum { allow, approve, escalate };
+
+const PermissionVerdict = struct {
+    outcome: PermissionOutcome,
+    reason: []const u8 = "",
+};
+
+fn normalizePathLexical(alloc: std.mem.Allocator, abs_path: []const u8) ![]u8 {
+    var segs: std.ArrayList([]const u8) = .empty;
+    defer segs.deinit(alloc);
+    var it = std.mem.tokenizeScalar(u8, abs_path, '/');
+    while (it.next()) |part| {
+        if (std.mem.eql(u8, part, ".")) continue;
+        if (std.mem.eql(u8, part, "..")) {
+            _ = segs.pop();
+            continue;
+        }
+        try segs.append(alloc, part);
+    }
+    var w: std.Io.Writer.Allocating = .init(alloc);
+    errdefer w.deinit();
+    if (segs.items.len == 0) {
+        try w.writer.writeByte('/');
+    } else {
+        for (segs.items) |s| {
+            try w.writer.writeByte('/');
+            try w.writer.writeAll(s);
+        }
+    }
+    return w.toOwnedSlice();
+}
+
+fn resolveWorkspaceRootAbs(io: std.Io, alloc: std.mem.Allocator, cwd_raw: []const u8) ![]u8 {
+    if (std.Io.Dir.cwd().realPathFileAlloc(io, if (cwd_raw.len > 0) cwd_raw else ".", alloc)) |rp| {
+        defer alloc.free(rp);
+        return alloc.dupe(u8, rp);
+    } else |_| {}
+    if (cwd_raw.len > 0 and std.fs.path.isAbsolute(cwd_raw)) {
+        return normalizePathLexical(alloc, cwd_raw);
+    }
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    if (std.Io.Dir.cwd().realPath(io, &buf)) |n| {
+        if (cwd_raw.len == 0 or std.mem.eql(u8, cwd_raw, ".")) {
+            return alloc.dupe(u8, buf[0..n]);
+        }
+        const joined = try std.fs.path.join(alloc, &.{ buf[0..n], cwd_raw });
+        defer alloc.free(joined);
+        return normalizePathLexical(alloc, joined);
+    } else |_| {}
+    return alloc.dupe(u8, if (cwd_raw.len > 0) cwd_raw else "/");
+}
+
+fn pathHasWorkspacePrefix(norm_target: []const u8, ws_norm: []const u8) bool {
+    if (std.mem.eql(u8, ws_norm, "/")) return true;
+    if (std.mem.eql(u8, norm_target, ws_norm)) return true;
+    if (norm_target.len > ws_norm.len and std.mem.startsWith(u8, norm_target, ws_norm)) {
+        return norm_target[ws_norm.len] == '/';
+    }
+    return false;
+}
+
+fn isPathInsideWorkspace(io: std.Io, alloc: std.mem.Allocator, cwd_raw: []const u8, target_raw: []const u8) bool {
+    const trimmed = std.mem.trim(u8, target_raw, " \t\r\n");
+    if (trimmed.len == 0) return true;
+    const ws_norm = resolveWorkspaceRootAbs(io, alloc, cwd_raw) catch return false;
+    defer alloc.free(ws_norm);
+
+    const combined = if (std.fs.path.isAbsolute(trimmed))
+        alloc.dupe(u8, trimmed) catch return false
+    else
+        std.fs.path.join(alloc, &.{ ws_norm, trimmed }) catch return false;
+    defer alloc.free(combined);
+
+    const norm = normalizePathLexical(alloc, combined) catch return false;
+    defer alloc.free(norm);
+    if (!pathHasWorkspacePrefix(norm, ws_norm)) return false;
+
+    // Follow realpath of existing target or nearest existing parent to block symlink escapes
+    var probe: []const u8 = norm;
+    while (probe.len > 0) {
+        if (std.Io.Dir.cwd().realPathFileAlloc(io, probe, alloc)) |rp| {
+            defer alloc.free(rp);
+            return pathHasWorkspacePrefix(rp, ws_norm);
+        } else |_| {}
+        probe = std.fs.path.dirname(probe) orelse break;
+    }
+    return true;
+}
+
+fn hasShellCommandWord(cmd: []const u8, word: []const u8) bool {
+    var i: usize = 0;
+    while (std.mem.indexOfPos(u8, cmd, i, word)) |pos| {
+        const prev_ok = (pos == 0 or cmd[pos - 1] == ' ' or cmd[pos - 1] == '\t' or cmd[pos - 1] == ';' or cmd[pos - 1] == '&' or cmd[pos - 1] == '|');
+        const end = pos + word.len;
+        const next_ok = (end == cmd.len or cmd[end] == ' ' or cmd[end] == '\t' or cmd[end] == ';' or cmd[end] == '&' or cmd[end] == '|');
+        if (prev_ok and next_ok) return true;
+        i = pos + 1;
+    }
+    return false;
+}
+
+fn classifyBashEscalation(io: std.Io, alloc: std.mem.Allocator, cwd_raw: []const u8, cmd: []const u8) ?[]const u8 {
+    for ([_][]const u8{ "sudo", "doas", "su", "pkexec", "mkfs", "chmod", "chown", "mount", "umount", "shutdown", "reboot" }) |kw| {
+        if (hasShellCommandWord(cmd, kw)) return "privileged system command requires escalation";
+    }
+    if (std.mem.indexOf(u8, cmd, "rm -rf /") != null or
+        std.mem.indexOf(u8, cmd, "dd if=") != null or
+        std.mem.indexOf(u8, cmd, "| sh") != null or
+        std.mem.indexOf(u8, cmd, "| bash") != null or
+        std.mem.indexOf(u8, cmd, "|sh") != null or
+        std.mem.indexOf(u8, cmd, "|bash") != null)
+    {
+        return "high-risk shell pattern requires escalation";
+    }
+    if (std.mem.indexOf(u8, cmd, "../") != null or
+        std.mem.indexOf(u8, cmd, "~/") != null or
+        std.mem.indexOf(u8, cmd, "$HOME/") != null)
+    {
+        return "command references path outside workspace";
+    }
+
+    const ws_norm = resolveWorkspaceRootAbs(io, alloc, cwd_raw) catch null;
+    defer if (ws_norm) |w| alloc.free(w);
+
+    var tok_it = std.mem.tokenizeAny(u8, cmd, " \t\r\n\"'`;|&()");
+    while (tok_it.next()) |raw_tok| {
+        var tok = raw_tok;
+        if (std.mem.startsWith(u8, tok, ">>")) tok = tok[2..] else if (std.mem.startsWith(u8, tok, ">")) tok = tok[1..];
+        if (tok.len >= 2 and tok[0] == '/') {
+            if (std.mem.startsWith(u8, tok, "/dev/null")) continue;
+            if (ws_norm) |ws| {
+                if (pathHasWorkspacePrefix(tok, ws)) continue;
+            }
+            return "command accesses absolute path outside workspace";
+        }
+    }
+    return null;
+}
+
+fn extractJsonStrField(alloc: std.mem.Allocator, args_json: []const u8, field: []const u8) ?[]const u8 {
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, args_json, .{ .ignore_unknown_fields = true }) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    if (parsed.value.object.get(field)) |v| {
+        if (v == .string) return alloc.dupe(u8, v.string) catch null;
+    }
+    return null;
+}
+
+fn extractToolArgsSummary(alloc: std.mem.Allocator, tool_name: []const u8, args_json: []const u8) ![]u8 {
+    const raw_opt: ?[]const u8 = if (std.mem.eql(u8, tool_name, "bash"))
+        extractJsonStrField(alloc, args_json, "command")
+    else if (std.mem.eql(u8, tool_name, "edit") or std.mem.eql(u8, tool_name, "write"))
+        extractJsonStrField(alloc, args_json, "path")
+    else
+        null;
+    defer if (raw_opt) |r| alloc.free(r);
+
+    const src = std.mem.trim(u8, raw_opt orelse args_json, " \t\r\n");
+    const cap: usize = @min(src.len, 220);
+    return alloc.dupe(u8, src[0..cap]);
+}
+
+fn classifyToolPermission(
+    self: *Session,
+    alloc: std.mem.Allocator,
+    tool_name: []const u8,
+    args_json: []const u8,
+) PermissionVerdict {
+    const perm = self.ext.config.permission_mode;
+
+    // 1. Always allow read-only tools across ask / auto / full-access
+    if (isPureReadOnlyBuiltin(tool_name) or std.mem.eql(u8, tool_name, "todo")) {
+        return .{ .outcome = .allow };
+    }
+    if (std.mem.eql(u8, tool_name, "job")) {
+        const act = extractJsonStrField(alloc, args_json, "action");
+        defer if (act) |a| alloc.free(a);
+        if (act == null or !std.mem.eql(u8, act.?, "kill")) {
+            return .{ .outcome = .allow };
+        }
+    }
+
+    // 2. full-access permits everything else (subject only to global deny/hooks evaluated earlier)
+    if (perm == .full_access) {
+        return .{ .outcome = .allow };
+    }
+
+    // 3. Evaluate scope / escalation for edit, write, bash, job(kill), external tools
+    if (std.mem.eql(u8, tool_name, "edit") or std.mem.eql(u8, tool_name, "write")) {
+        const p = extractJsonStrField(alloc, args_json, "path");
+        defer if (p) |pv| alloc.free(pv);
+        const inside = if (p) |pv| isPathInsideWorkspace(self.io, alloc, self.ext.cwd, pv) else true;
+        if (!inside) {
+            return .{ .outcome = .escalate, .reason = "file modification outside workspace" };
+        }
+        return if (perm == .auto)
+            .{ .outcome = .allow }
+        else
+            .{ .outcome = .approve, .reason = "modify workspace file" };
+    }
+
+    if (std.mem.eql(u8, tool_name, "bash")) {
+        const c = extractJsonStrField(alloc, args_json, "command");
+        defer if (c) |cv| alloc.free(cv);
+        if (c) |cmd| {
+            if (classifyBashEscalation(self.io, alloc, self.ext.cwd, cmd)) |esc_reason| {
+                return .{ .outcome = .escalate, .reason = esc_reason };
+            }
+        }
+        return if (perm == .auto)
+            .{ .outcome = .allow }
+        else
+            .{ .outcome = .approve, .reason = "execute shell command" };
+    }
+
+    if (std.mem.eql(u8, tool_name, "job")) {
+        return if (perm == .auto)
+            .{ .outcome = .allow }
+        else
+            .{ .outcome = .approve, .reason = "terminate background job" };
+    }
+
+    const eff = self.reg.effectOf(tool_name);
+    if (eff.required_perm == .safe_read) return .{ .outcome = .allow };
+    if (eff.required_perm == .danger) return .{ .outcome = .escalate, .reason = "external privileged tool" };
+    return if (perm == .auto)
+        .{ .outcome = .allow }
+    else
+        .{ .outcome = .approve, .reason = "external side-effect tool" };
+}
+
+const ApprovalWaitOutcome = struct {
+    allowed: bool,
+    note: []const u8 = "",
+};
+
+fn awaitInteractiveApproval(
+    self: *Session,
+    l2: std.mem.Allocator,
+    tool_name: []const u8,
+    args_json: []const u8,
+    is_escalation: bool,
+    reason: []const u8,
+) !ApprovalWaitOutcome {
+    const l0 = self.allocs.l0;
+    if (!is_escalation) {
+        self.interact_mutex.lockUncancelable(self.io);
+        const cached_ok = self.session_allowed_tools.contains(tool_name);
+        self.interact_mutex.unlock(self.io);
+        if (cached_ok) return .{ .allowed = true };
+    }
+
+    const args_summary = try extractToolArgsSummary(l2, tool_name, args_json);
+
+    self.interact_mutex.lockUncancelable(self.io);
+    const aid = self.next_approval_id;
+    self.next_approval_id += 1;
+    self.pending_approval_id = aid;
+    self.pending_approval_decision = null;
+    if (self.pending_approval_note.len > 0) {
+        l0.free(self.pending_approval_note);
+        self.pending_approval_note = &.{};
+    }
+    self.interact_mutex.unlock(self.io);
+
+    try emitEvent(self, .{ .approval_required = .{
+        .approval_id = aid,
+        .tool_name = tool_name,
+        .args_summary = args_summary,
+        .is_escalation = is_escalation,
+        .reason = reason,
+    } });
+
+    if (!self.cfg.interactive_mode) {
+        self.interact_mutex.lockUncancelable(self.io);
+        if (self.pending_approval_id == aid) {
+            self.pending_approval_id = null;
+            self.pending_approval_decision = null;
+        }
+        self.interact_mutex.unlock(self.io);
+        return .{ .allowed = false, .note = "non-interactive approval required" };
+    }
+
+    self.interact_mutex.lockUncancelable(self.io);
+    defer self.interact_mutex.unlock(self.io);
+
+    while (self.pending_approval_decision == null and !self.interrupted.load(.acquire) and !self.closed) {
+        self.interact_cond.wait(self.io, &self.interact_mutex) catch break;
+    }
+
+    const dec = self.pending_approval_decision orelse .denied;
+    self.pending_approval_id = null;
+    self.pending_approval_decision = null;
+    const note_copy: []const u8 = if (self.pending_approval_note.len > 0) blk: {
+        const s = try l2.dupe(u8, self.pending_approval_note);
+        l0.free(self.pending_approval_note);
+        self.pending_approval_note = &.{};
+        break :blk s;
+    } else "";
+
+    if (dec == .approved_once) return .{ .allowed = true };
+    if (dec == .approved_session) {
+        if (!is_escalation and !self.session_allowed_tools.contains(tool_name)) {
+            const k = try l0.dupe(u8, tool_name);
+            try self.session_allowed_tools.put(l0, k, {});
+        }
+        return .{ .allowed = true };
+    }
+    return .{ .allowed = false, .note = note_copy };
+}
+
+fn handleAskUserQuestionTool(
+    self: *Session,
+    l2: std.mem.Allocator,
+    turn_id: u64,
+    step_idx: u32,
+    eff_attempt: u64,
+    call_id: []const u8,
+    args_json: []const u8,
+) !void {
+    const l0 = self.allocs.l0;
+    const parsed = std.json.parseFromSlice(std.json.Value, l2, args_json, .{ .ignore_unknown_fields = true }) catch {
+        const msg = "[MALFORMED_TOOL_CALL] invalid JSON for ask_user_question";
+        try emitEvent(self, .{ .tool_end = .{ .call_id = call_id, .name = "ask_user_question", .content = msg, .is_error = true } });
+        try appendToolHistoryAndSegment(self, turn_id, step_idx, call_id, "ask_user_question", msg);
+        return;
+    };
+    defer parsed.deinit();
+
+    var question_text: []const u8 = "Please choose an option:";
+    var multi_select = false;
+    var opts_writer: std.Io.Writer.Allocating = .init(l2);
+    try opts_writer.writer.writeByte('[');
+    if (parsed.value == .object) {
+        if (parsed.value.object.get("question")) |qv| if (qv == .string) {
+            question_text = qv.string;
+        };
+        if (parsed.value.object.get("multi_select")) |mv| if (mv == .bool) {
+            multi_select = mv.bool;
+        };
+        if (parsed.value.object.get("options")) |ov| if (ov == .array) {
+            for (ov.array.items, 0..) |item, idx| {
+                if (item != .string) continue;
+                if (idx > 0) try opts_writer.writer.writeByte(',');
+                try std.json.Stringify.encodeJsonString(item.string, .{}, &opts_writer.writer);
+            }
+        };
+    }
+    try opts_writer.writer.writeByte(']');
+    const options_json = opts_writer.written();
+
+    var final_answer: []const u8 = "Interactive user prompt is unavailable in headless mode; proceed with your best judgment.";
+    if (self.cfg.interactive_mode) {
+        self.interact_mutex.lockUncancelable(self.io);
+        const qnum = self.next_question_id;
+        self.next_question_id += 1;
+        const qid = try l2.print("q_{d}", .{qnum});
+        if (self.pending_question_id.len > 0) l0.free(self.pending_question_id);
+        self.pending_question_id = try l0.dupe(u8, qid);
+        if (self.pending_question_answer) |qa| {
+            l0.free(qa);
+            self.pending_question_answer = null;
+        }
+        self.interact_mutex.unlock(self.io);
+
+        try emitEvent(self, .{ .question_required = .{
+            .question_id = qid,
+            .question = question_text,
+            .options_json = options_json,
+            .multi_select = multi_select,
+        } });
+
+        self.interact_mutex.lockUncancelable(self.io);
+        defer self.interact_mutex.unlock(self.io);
+        while (self.pending_question_answer == null and !self.interrupted.load(.acquire) and !self.closed) {
+            self.interact_cond.wait(self.io, &self.interact_mutex) catch break;
+        }
+        if (self.pending_question_answer) |qa| {
+            final_answer = try l2.dupe(u8, qa);
+            l0.free(qa);
+            self.pending_question_answer = null;
+        } else {
+            final_answer = "[cancelled]";
+        }
+        if (self.pending_question_id.len > 0) {
+            l0.free(self.pending_question_id);
+            self.pending_question_id = &.{};
+        }
+    }
+
+    const reply = try l2.print("User response: {s}", .{final_answer});
+    try appendWalWithPayload(self, .tool_committed, turn_id, step_idx, eff_attempt, call_id, "{\"read_only\":true}");
+    try emitEvent(self, .{ .tool_end = .{
+        .call_id = call_id,
+        .name = "ask_user_question",
+        .content = reply,
+        .is_error = false,
+    } });
+    try appendToolHistoryAndSegment(self, turn_id, step_idx, call_id, "ask_user_question", reply);
 }
 
 fn appendWal(self: *Session, kind: store.WalRecordKind, turn_id: u64, step_idx: u32, attempt_id: u64, call_id: []const u8) !void {
@@ -2653,6 +3163,40 @@ fn executeTurn(self: *Session, prompt: []const u8) !void {
                 } });
                 try appendToolHistoryAndSegment(self, turn_id, step_idx, tc.id, tc.name, blocked_msg);
                 continue;
+            }
+
+            // 3b. ask_user_question 交互问答工具
+            if (std.mem.eql(u8, tc.name, "ask_user_question")) {
+                try handleAskUserQuestionTool(self, l2, turn_id, step_idx, eff_attempt, tc.id, effective_args);
+                valid_non_error_count += 1;
+                continue;
+            }
+
+            // 3c. 单一 permission_mode (ask / auto / full-access) 与工作区外提权门控
+            const verdict = classifyToolPermission(self, l2, tc.name, effective_args);
+            if (verdict.outcome != .allow) {
+                const wait_res = try awaitInteractiveApproval(
+                    self,
+                    l2,
+                    tc.name,
+                    effective_args,
+                    verdict.outcome == .escalate,
+                    verdict.reason,
+                );
+                if (!wait_res.allowed) {
+                    const denied_msg = if (wait_res.note.len > 0)
+                        try l2.print("[POLICY_DENIED] {s}: {s}", .{ tc.name, wait_res.note })
+                    else
+                        try l2.print("[POLICY_DENIED] {s} rejected ({s})", .{ tc.name, verdict.reason });
+                    try emitEvent(self, .{ .tool_end = .{
+                        .call_id = tc.id,
+                        .name = tc.name,
+                        .content = denied_msg,
+                        .is_error = true,
+                    } });
+                    try appendToolHistoryAndSegment(self, turn_id, step_idx, tc.id, tc.name, denied_msg);
+                    continue;
+                }
             }
 
             const ro = isPureReadOnlyBuiltin(tc.name);
@@ -4402,4 +4946,48 @@ test "listWorkspaceFilesJson and expandAtReferences inject skills and workspace 
     try std.testing.expect(std.mem.indexOf(u8, sess.history.items[1].content, "<skill name=\"zig-style\"") != null);
     try std.testing.expectEqual(@as(usize, 1), sess.active_skills.items.len);
     try std.testing.expectEqualStrings("zig-style", sess.active_skills.items[0]);
+}
+
+test "3-tier permission_mode (ask, auto, full-access) classifies workspace scope and escalation cleanly" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(tmp_path);
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, tmp_path, false, .{});
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const sess = try Session.create(&allocs, io, .{
+        .endpoint_url = "http://127.0.0.1:9/v1",
+        .model = "mock-model",
+    }, &ext, &reg);
+    defer sess.deinit();
+
+    // 1. ask mode: read-only allowed, workspace edit/bash approve, outside edit/sudo escalate
+    try ext.config.setKey("permission_mode", "ask", .global);
+    try std.testing.expectEqual(PermissionOutcome.allow, classifyToolPermission(sess, gpa, "read", "{\"path\":\"src/main.zig\"}").outcome);
+    try std.testing.expectEqual(PermissionOutcome.allow, classifyToolPermission(sess, gpa, "ask_user_question", "{\"question\":\"ok?\"}").outcome);
+    try std.testing.expectEqual(PermissionOutcome.approve, classifyToolPermission(sess, gpa, "write", "{\"path\":\"foo.txt\"}").outcome);
+    try std.testing.expectEqual(PermissionOutcome.approve, classifyToolPermission(sess, gpa, "bash", "{\"command\":\"echo hi\"}").outcome);
+    try std.testing.expectEqual(PermissionOutcome.escalate, classifyToolPermission(sess, gpa, "write", "{\"path\":\"/etc/passwd\"}").outcome);
+    try std.testing.expectEqual(PermissionOutcome.escalate, classifyToolPermission(sess, gpa, "bash", "{\"command\":\"sudo ls\"}").outcome);
+
+    // 2. auto mode: in-workspace write/bash allowed, outside write/bash/sudo escalate, read-only still allowed
+    try ext.config.setKey("permission_mode", "auto", .global);
+    try std.testing.expectEqual(PermissionOutcome.allow, classifyToolPermission(sess, gpa, "read", "{\"path\":\"/etc/hosts\"}").outcome);
+    try std.testing.expectEqual(PermissionOutcome.allow, classifyToolPermission(sess, gpa, "write", "{\"path\":\"sub/a.txt\"}").outcome);
+    try std.testing.expectEqual(PermissionOutcome.allow, classifyToolPermission(sess, gpa, "bash", "{\"command\":\"echo ok\"}").outcome);
+    try std.testing.expectEqual(PermissionOutcome.escalate, classifyToolPermission(sess, gpa, "write", "{\"path\":\"../escape.txt\"}").outcome);
+    try std.testing.expectEqual(PermissionOutcome.escalate, classifyToolPermission(sess, gpa, "bash", "{\"command\":\"cat /etc/passwd\"}").outcome);
+
+    // 3. full-access mode: all non-denied operations allowed
+    try ext.config.setKey("permission_mode", "full-access", .global);
+    try std.testing.expectEqual(PermissionOutcome.allow, classifyToolPermission(sess, gpa, "write", "{\"path\":\"/tmp/out.txt\"}").outcome);
+    try std.testing.expectEqual(PermissionOutcome.allow, classifyToolPermission(sess, gpa, "bash", "{\"command\":\"sudo id\"}").outcome);
 }

@@ -51,9 +51,8 @@ pub const ModelsAction = enum {
 
 pub const PermArg = enum {
     ask,
-    accept_edits,
-    plan,
     auto,
+    full_access,
 };
 
 pub const SandboxArg = enum {
@@ -108,6 +107,7 @@ pub const RunOptions = struct {
     effort: EffortArg = .xhigh,
     effort_explicit: bool = false,
     permission_mode: PermArg = .ask,
+    permission_mode_explicit: bool = false,
     dangerously_bypass: bool = false,
     sandbox: SandboxArg = .workspace_write,
     max_turns: u32 = 16,
@@ -357,6 +357,7 @@ fn parseRunOptions(sub_args: []const []const u8, is_run: bool) CliParseError!Run
             if (i + 1 >= sub_args.len) return error.MissingValue;
             i += 1;
             opts.permission_mode = parsePerm(sub_args[i]) orelse return error.InvalidEnumValue;
+            opts.permission_mode_explicit = true;
         } else if (std.mem.eql(u8, a, "--sandbox")) {
             if (i + 1 >= sub_args.len) return error.MissingValue;
             i += 1;
@@ -413,6 +414,14 @@ fn parseEffort(v: []const u8) ?EffortArg {
     if (std.mem.eql(u8, v, "high")) return .high;
     if (std.mem.eql(u8, v, "xhigh")) return .xhigh;
     return null;
+}
+
+fn toExtPerm(p: PermArg) ext_mod.PermissionMode {
+    return switch (p) {
+        .ask => .ask,
+        .auto => .auto,
+        .full_access => .full_access,
+    };
 }
 
 fn toExtEffort(e: EffortArg) ext_mod.EffortLevel {
@@ -475,10 +484,9 @@ fn parseModelsArgs(sub_args: []const []const u8) CliParseError!ParsedCommand {
 }
 
 fn parsePerm(v: []const u8) ?PermArg {
-    if (std.mem.eql(u8, v, "ask")) return .ask;
-    if (std.mem.eql(u8, v, "accept-edits") or std.mem.eql(u8, v, "accept_edits")) return .accept_edits;
-    if (std.mem.eql(u8, v, "plan")) return .plan;
-    if (std.mem.eql(u8, v, "auto")) return .auto;
+    if (std.mem.eql(u8, v, "ask") or std.mem.eql(u8, v, "plan")) return .ask;
+    if (std.mem.eql(u8, v, "auto") or std.mem.eql(u8, v, "accept-edits") or std.mem.eql(u8, v, "accept_edits")) return .auto;
+    if (std.mem.eql(u8, v, "full-access") or std.mem.eql(u8, v, "full_access") or std.mem.eql(u8, v, "full")) return .full_access;
     return null;
 }
 
@@ -853,7 +861,7 @@ fn dispatchCommand(
                 \\Common Flags:
                 \\  -m, --model <NAME>  --effort <off|low|medium|high|xhigh>
                 \\  --base-url, --endpoint <URL>  --api-key <KEY>
-                \\  --permission-mode <ask|accept-edits|plan|auto>  --dangerously-bypass-approvals
+                \\  --permission-mode <ask|auto|full-access>  --dangerously-bypass-approvals
                 \\  --sandbox <read-only|workspace-write|full>  --tools <full|minimal>
                 \\  --wal <PATH>  --blobs <DIR>  --trust  --json  --no-color  -V, --version
                 \\
@@ -969,6 +977,7 @@ fn loadRuntimeExt(
         .api_key = if (opts.api_key.len > 0) opts.api_key else null,
         .model = if (opts.model_explicit) opts.model else null,
         .effort = if (opts.effort_explicit) toExtEffort(opts.effort) else null,
+        .permission_mode = if (opts.dangerously_bypass) .full_access else if (opts.permission_mode_explicit) toExtPerm(opts.permission_mode) else null,
     });
 }
 
@@ -1005,7 +1014,7 @@ fn execHeadlessRun(
     } else opts.prompt;
 
     const trusted = opts.explicit_trust or (try lookupPersistedTrust(gpa, io, env_map, opts.cwd));
-    const auto_approve = opts.dangerously_bypass or opts.permission_mode == .auto;
+    const auto_approve = opts.dangerously_bypass or opts.permission_mode == .full_access;
 
     const allocs = mem_mod.Allocators.init(gpa);
     var ext = try loadRuntimeExt(gpa, io, env_map, opts.cwd, trusted, opts);
@@ -1020,6 +1029,7 @@ fn execHeadlessRun(
         .model = ext.config.model,
         .wal_path = opts.wal_path,
         .blob_dir = opts.blob_dir,
+        .interactive_mode = true,
         .max_steps_per_turn = opts.max_turns,
         .max_tokens_output = max_out,
     }, &ext, &reg);
@@ -1912,6 +1922,7 @@ fn execDaemonRpc(gpa: std.mem.Allocator, io: std.Io, env_map: *std.process.Envir
         .endpoint_url = ext.config.effectiveEndpoint(),
         .api_key = ext.config.api_key,
         .model = ext.config.model,
+        .interactive_mode = true,
         .max_tokens_output = max_out,
     }, &ext, &reg);
     defer session.deinit();
@@ -1947,6 +1958,7 @@ fn execInteractiveTui(
         .model = ext.config.model,
         .wal_path = opts.wal_path,
         .blob_dir = opts.blob_dir,
+        .interactive_mode = true,
         .max_steps_per_turn = opts.max_turns,
         .max_tokens_output = max_out,
     }, &ext, &reg);

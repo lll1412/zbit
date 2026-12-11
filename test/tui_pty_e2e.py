@@ -550,8 +550,8 @@ def main() -> int:
         run_cli(["config", "set", "model", "mock-qwen4"], ws_dir, env)
 
         cfg_out = run_cli(["config"], ws_dir, env)
-        assert "tui.detail_level" in cfg_out and "compact" in cfg_out, f"Missing tui.detail_level in zbit config:\n{cfg_out}"
-        assert "tui.turn_fold" in cfg_out and "auto" in cfg_out, f"Missing tui.turn_fold in zbit config:\n{cfg_out}"
+        assert "tui.view" in cfg_out and "compact" in cfg_out, f"Missing tui.view in zbit config:\n{cfg_out}"
+        assert "permission_mode" in cfg_out and "ask" in cfg_out, f"Missing permission_mode in zbit config:\n{cfg_out}"
 
         ext_out = run_cli(["ext", "list"], ws_dir, env)
         assert "demo-skill" in ext_out, f"Missing demo-skill in zbit ext list:\n{ext_out}"
@@ -560,7 +560,7 @@ def main() -> int:
         pty_sess = PtySession(ws_dir, env, cols=80, rows=24)
         try:
             pty_sess.wait_for(
-                lambda s: "zbit · " in s.row_text(0) and "trusted" in s.row_text(0) and "ctx " in s.row_text(23),
+                lambda s: "zbit · " in s.row_text(0) and "trusted" in s.row_text(0) and "ctx " in s.row_text(23) and "cache " in s.row_text(23),
                 timeout=8.0,
                 desc="initial TUI frame",
             )
@@ -586,8 +586,14 @@ def main() -> int:
             pty_sess.write(b"\x01\x0b")
             pty_sess.drain(0.05)
 
-            # 4. Submit Turn 1 -> reasoning + bash tool + rich Markdown + 20 scrollable lines
+            # 4. Submit Turn 1 -> bash triggers interactive Approval modal in ask mode -> 'y' approves -> completion
             pty_sess.write(b"check @demo-skill please\r")
+            pty_sess.wait_for(
+                lambda s: "Approval Required" in s.full_text() and "bash" in s.full_text(),
+                timeout=8.0,
+                desc="Turn 1 Approval modal",
+            )
+            pty_sess.write(b"y")
             pty_sess.wait_for(lambda s: "Line 20" in s.full_text(), timeout=10.0, desc="Turn 1 completion")
 
             # Scroll up with SGR mouse wheel to inspect Markdown, default collapsed thinking/tool, and sticky prompt!
@@ -651,13 +657,17 @@ def main() -> int:
             pty_sess.write(b"\x14")
             pty_sess.wait_for(lambda s: "▸ Turn 2:" in s.full_text(), timeout=5.0, desc="Ctrl+T fold all")
 
-            # 6. Ctrl+P Config panel
+            # 6. Ctrl+P Config panel (unified view & 3-tier permissions + dynamic placeholder)
             pty_sess.write(b"\x10")
-            pty_sess.wait_for(lambda s: "1:config" in s.full_text(), timeout=5.0, desc="Config panel open")
-            for _ in range(7):
+            pty_sess.wait_for(
+                lambda s: "1:config" in s.full_text() and "r refresh" in s.row_text(21),
+                timeout=5.0,
+                desc="Config panel open with dynamic placeholder",
+            )
+            for _ in range(5):
                 pty_sess.write(b"\x1b[B")
             pty_sess.wait_for(
-                lambda s: "── Appearance ──" in s.full_text() and "detail level" in s.full_text() and "turn fold" in s.full_text(),
+                lambda s: "── Appearance ──" in s.full_text() and "view" in s.full_text() and "compact (" in s.full_text(),
                 timeout=5.0,
                 desc="Appearance group in Config panel",
             )

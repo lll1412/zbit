@@ -3,6 +3,7 @@
 //! 内存：长期视图配置使用 L0；流式渲染行缓冲独立管理并在会话退出时确定性释放。
 
 const std = @import("std");
+const builtin = @import("builtin");
 const mem_mod = @import("mem.zig");
 const serve = @import("serve.zig");
 const vaxis = @import("vaxis");
@@ -74,6 +75,27 @@ pub const ActivityGroupMode = enum {
         if (std.mem.eql(u8, s, "collapse")) return .collapse;
         if (std.mem.eql(u8, s, "separate")) return .separate;
         if (std.mem.eql(u8, s, "expand")) return .expand;
+        return null;
+    }
+};
+
+pub const ViewMode = enum {
+    compact,
+    normal,
+    verbose,
+
+    pub fn next(self: ViewMode) ViewMode {
+        return switch (self) {
+            .compact => .normal,
+            .normal => .verbose,
+            .verbose => .compact,
+        };
+    }
+
+    pub fn fromStr(s: []const u8) ?ViewMode {
+        if (std.mem.eql(u8, s, "compact")) return .compact;
+        if (std.mem.eql(u8, s, "normal")) return .normal;
+        if (std.mem.eql(u8, s, "verbose")) return .verbose;
         return null;
     }
 };
@@ -304,6 +326,7 @@ pub const InlineSpanKind = enum {
 pub const InlineSpan = struct {
     kind: InlineSpanKind,
     text: []const u8,
+    uri: []const u8 = "",
 };
 
 fn isInlineWordByte(b: u8) bool {
@@ -340,9 +363,10 @@ pub fn parseInlineMarkdown(alloc: std.mem.Allocator, text: []const u8) ![]Inline
                     if (std.mem.indexOfScalarPos(u8, text, close_br + 2, ')')) |close_par| {
                         if (close_br > i + 1) {
                             if (i > plain_start) try spans.append(alloc, .{ .kind = .plain, .text = text[plain_start..i] });
-                            try spans.append(alloc, .{ .kind = .link_label, .text = text[i + 1 .. close_br] });
+                            const raw_url = text[close_br + 2 .. close_par];
+                            try spans.append(alloc, .{ .kind = .link_label, .text = text[i + 1 .. close_br], .uri = raw_url });
                             if (close_par > close_br + 2) {
-                                try spans.append(alloc, .{ .kind = .link_url, .text = text[close_br + 2 .. close_par] });
+                                try spans.append(alloc, .{ .kind = .link_url, .text = raw_url, .uri = raw_url });
                             }
                             i = close_par + 1;
                             plain_start = i;
@@ -481,7 +505,7 @@ pub fn wrapSpansToWidth(alloc: std.mem.Allocator, spans: []const InlineSpan, max
             if (cur_cols + w > max_cols and (cur_cols > 0 or pos > seg_start)) {
                 if (last_sp_start) |sp_st| {
                     if (sp_st > seg_start) {
-                        try cur_row.append(alloc, .{ .kind = sp.kind, .text = sp.text[seg_start..sp_st] });
+                        try cur_row.append(alloc, .{ .kind = sp.kind, .text = sp.text[seg_start..sp_st], .uri = sp.uri });
                         try rows.append(alloc, try cur_row.toOwnedSlice(alloc));
                         seg_start = last_sp_end.?;
                         pos = seg_start;
@@ -492,7 +516,7 @@ pub fn wrapSpansToWidth(alloc: std.mem.Allocator, spans: []const InlineSpan, max
                     }
                 }
                 if (pos > seg_start) {
-                    try cur_row.append(alloc, .{ .kind = sp.kind, .text = sp.text[seg_start..pos] });
+                    try cur_row.append(alloc, .{ .kind = sp.kind, .text = sp.text[seg_start..pos], .uri = sp.uri });
                 }
                 try rows.append(alloc, try cur_row.toOwnedSlice(alloc));
                 seg_start = pos;
@@ -511,7 +535,7 @@ pub fn wrapSpansToWidth(alloc: std.mem.Allocator, spans: []const InlineSpan, max
             pos = next_pos;
         }
         if (seg_start < sp.text.len) {
-            try cur_row.append(alloc, .{ .kind = sp.kind, .text = sp.text[seg_start..] });
+            try cur_row.append(alloc, .{ .kind = sp.kind, .text = sp.text[seg_start..], .uri = sp.uri });
         }
     }
 
@@ -1147,7 +1171,7 @@ pub const BUILTIN_SLASH_COMMANDS = [_]SlashCommandSpec{
     // 模型与运行态 (5)
     .{ .id = .model, .name = "model", .args_hint = "<alias>", .domain = .model_runtime, .summary = "Switch active model profile" },
     .{ .id = .thinking, .name = "thinking", .alias = "effort", .args_hint = "<low|medium|high|xhigh>", .domain = .model_runtime, .summary = "Set reasoning effort level" },
-    .{ .id = .permissions, .name = "permissions", .args_hint = "<ask|accept-edits|plan|auto>", .domain = .model_runtime, .summary = "Switch approval permission mode" },
+    .{ .id = .permissions, .name = "permissions", .args_hint = "<ask|auto|full-access>", .domain = .model_runtime, .summary = "Switch permission mode (ask/auto/full-access)" },
     .{ .id = .config, .name = "config", .alias = "settings", .args_hint = "[set|explain]", .domain = .model_runtime, .summary = "Open 6-layer config & policy panel" },
     .{ .id = .theme, .name = "theme", .args_hint = "[dark|light]", .domain = .model_runtime, .summary = "Switch TUI dark/light theme" },
     // 会话生命周期 (6)
@@ -1158,7 +1182,7 @@ pub const BUILTIN_SLASH_COMMANDS = [_]SlashCommandSpec{
     .{ .id = .rename, .name = "rename", .alias = "name", .args_hint = "<name>", .domain = .session_lifecycle, .summary = "Rename current session" },
     .{ .id = .export_cmd, .name = "export", .args_hint = "[path]", .domain = .session_lifecycle, .summary = "Export session transcript" },
     // 检查与安全 (5)
-    .{ .id = .context, .name = "context", .domain = .inspect_security, .summary = "Inspect 256K window, KV% & L0-L4" },
+    .{ .id = .context, .name = "context", .domain = .inspect_security, .summary = "Inspect 256K window, cache% & L0-L4" },
     .{ .id = .diff, .name = "diff", .domain = .inspect_security, .summary = "Open built-in unified diff viewer" },
     .{ .id = .jobs, .name = "jobs", .domain = .inspect_security, .summary = "Inspect/kill -pgid background jobs" },
     .{ .id = .status, .name = "status", .domain = .inspect_security, .summary = "Open read-only status panel" },
@@ -1587,18 +1611,13 @@ pub const ConfigGroup = enum {
 pub const ConfigFieldId = enum(usize) {
     provider_base_url = 0,
     provider_api_key = 1,
-    provider_auth = 2,
-    model = 3,
-    effort = 4,
-    model_caps = 5,
-    theme = 6,
-    detail_level = 7,
-    turn_fold = 8,
-    activity_group = 9,
-    shimmer = 10,
-    running_queue_mode = 11,
-    permission_mode = 12,
-    wal_fsync_mode = 13,
+    model = 2,
+    effort = 3,
+    theme = 4,
+    view = 5,
+    shimmer = 6,
+    running_queue_mode = 7,
+    permission_mode = 8,
 
     pub const count = @typeInfo(ConfigFieldId).@"enum".field_names.len;
 
@@ -1613,10 +1632,10 @@ pub const ConfigFieldId = enum(usize) {
 
     pub fn group(self: ConfigFieldId) ConfigGroup {
         return switch (self) {
-            .provider_base_url, .provider_api_key, .provider_auth => .provider,
-            .model, .effort, .model_caps => .model,
-            .theme, .detail_level, .turn_fold, .activity_group, .shimmer, .running_queue_mode => .appearance,
-            .permission_mode, .wal_fsync_mode => .safety,
+            .provider_base_url, .provider_api_key => .provider,
+            .model, .effort => .model,
+            .theme, .view, .shimmer, .running_queue_mode => .appearance,
+            .permission_mode => .safety,
         };
     }
 
@@ -1624,18 +1643,13 @@ pub const ConfigFieldId = enum(usize) {
         return switch (self) {
             .provider_base_url => "base_url",
             .provider_api_key => "api_key",
-            .provider_auth => "auth",
             .model => "active model",
             .effort => "reasoning effort",
-            .model_caps => "capabilities",
             .theme => "theme",
-            .detail_level => "detail level",
-            .turn_fold => "turn fold",
-            .activity_group => "activity group",
+            .view => "view",
             .shimmer => "shimmer",
             .running_queue_mode => "queue mode",
             .permission_mode => "permissions",
-            .wal_fsync_mode => "wal fsync",
         };
     }
 };
@@ -1870,7 +1884,9 @@ pub fn runWithPrompt(
     {
         var ws_buf: [std.fs.max_path_bytes]u8 = undefined;
         if (std.Io.Dir.cwd().realPath(io, &ws_buf)) |rp_n| {
-            state.setWorkspaceName(std.fs.path.basename(ws_buf[0..rp_n]));
+            const abs_ws = ws_buf[0..rp_n];
+            state.setWorkspaceName(std.fs.path.basename(abs_ws));
+            state.setWorkspaceAbs(abs_ws);
         } else |_| {}
     }
     defer state.deinit(l0);
@@ -2082,15 +2098,80 @@ const VisualRowKind = enum {
     paragraph,
 };
 
+const DetectedLink = struct {
+    byte_start: usize,
+    byte_end: usize,
+    uri: []const u8,
+};
+
+const LinkHit = struct {
+    col_start: u16 = 0,
+    col_end: u16 = 0,
+    uri_buf: [512]u8 = @splat(0),
+    uri_len: usize = 0,
+
+    fn uriSlice(self: *const LinkHit) []const u8 {
+        return self.uri_buf[0..self.uri_len];
+    }
+};
+
+const VisibleRowHit = struct {
+    fold_key: ?u64 = null,
+    fold_is_folded: bool = false,
+    link_count: u8 = 0,
+    links: [4]LinkHit = @splat(.{}),
+
+    fn clear(self: *VisibleRowHit) void {
+        self.fold_key = null;
+        self.fold_is_folded = false;
+        self.link_count = 0;
+    }
+
+    fn addLink(self: *VisibleRowHit, col_start: u16, col_end: u16, uri: []const u8) void {
+        if (uri.len == 0 or col_end <= col_start or self.link_count >= self.links.len) return;
+        var slot = &self.links[self.link_count];
+        slot.col_start = col_start;
+        slot.col_end = col_end;
+        const n = @min(uri.len, slot.uri_buf.len);
+        @memcpy(slot.uri_buf[0..n], uri[0..n]);
+        slot.uri_len = n;
+        self.link_count += 1;
+    }
+
+    fn linkAt(self: *const VisibleRowHit, col: u16) ?[]const u8 {
+        var i: usize = 0;
+        while (i < self.link_count) : (i += 1) {
+            const lk = &self.links[i];
+            if (col >= lk.col_start and col < lk.col_end) {
+                return lk.uriSlice();
+            }
+        }
+        return null;
+    }
+};
+
+const TrackedJobInfo = struct {
+    id: u64,
+    pgid: i64,
+    running: bool,
+    exit_code: i32,
+    elapsed_ms: u64,
+    label: []u8,
+    command: []u8,
+};
+
 const VisualRow = struct {
     vkind: VisualRowKind,
     turn_num: usize = 0,
     level: u8 = 0,
     is_active: bool = false,
+    fold_key: ?u64 = null,
+    fold_is_folded: bool = false,
     prefix: []const u8 = "",
     text: []const u8 = "",
     spans: []const InlineSpan = &.{},
     code_tokens: []const CodeToken = &.{},
+    links: []const DetectedLink = &.{},
 };
 
 const TurnVisualMeta = struct {
@@ -2106,6 +2187,7 @@ const VisualRowCacheKey = struct {
     detail_level: DetailLevel = .compact,
     turn_fold: TurnFoldMode = .auto,
     activity_group: ActivityGroupMode = .collapse,
+    fold_override_gen: u64 = 0,
     active_thinking_tenth: ?u64 = null,
     valid: bool = false,
 
@@ -2117,6 +2199,7 @@ const VisualRowCacheKey = struct {
             a.detail_level == b.detail_level and
             a.turn_fold == b.turn_fold and
             a.activity_group == b.activity_group and
+            a.fold_override_gen == b.fold_override_gen and
             a.active_thinking_tenth == b.active_thinking_tenth;
     }
 };
@@ -2217,19 +2300,84 @@ const DiscoveredModelInfo = struct {
 
 const PendingApproval = struct {
     approval_id: u64,
+    is_escalation: bool = false,
     tool_name_buf: [64]u8 = @splat(0),
     tool_name_len: usize = 0,
+    args_buf: [256]u8 = @splat(0),
+    args_len: usize = 0,
+    reason_buf: [128]u8 = @splat(0),
+    reason_len: usize = 0,
+    selected_opt: u8 = 0, // 0=allow_once, 1=allow_session, 2=deny, 3=deny_with_note
+    deny_note_active: bool = false,
+    deny_note_buf: [160]u8 = @splat(0),
+    deny_note_len: usize = 0,
+
+    fn init(id: u64, name: []const u8, args_summary: []const u8, is_escalation: bool, reason: []const u8) PendingApproval {
+        var pa: PendingApproval = .{
+            .approval_id = id,
+            .is_escalation = is_escalation,
+        };
+        const tn = @min(name.len, pa.tool_name_buf.len);
+        @memcpy(pa.tool_name_buf[0..tn], name[0..tn]);
+        pa.tool_name_len = tn;
+        const an = @min(args_summary.len, pa.args_buf.len);
+        @memcpy(pa.args_buf[0..an], args_summary[0..an]);
+        pa.args_len = an;
+        const rn = @min(reason.len, pa.reason_buf.len);
+        @memcpy(pa.reason_buf[0..rn], reason[0..rn]);
+        pa.reason_len = rn;
+        return pa;
+    }
 
     fn fromTool(id: u64, name: []const u8) PendingApproval {
-        var pa: PendingApproval = .{ .approval_id = id };
-        const n = @min(name.len, pa.tool_name_buf.len);
-        @memcpy(pa.tool_name_buf[0..n], name[0..n]);
-        pa.tool_name_len = n;
-        return pa;
+        return init(id, name, "", false, "");
     }
 
     fn toolName(self: *const PendingApproval) []const u8 {
         return self.tool_name_buf[0..self.tool_name_len];
+    }
+
+    fn argsSummary(self: *const PendingApproval) []const u8 {
+        return self.args_buf[0..self.args_len];
+    }
+
+    fn reasonSlice(self: *const PendingApproval) []const u8 {
+        return self.reason_buf[0..self.reason_len];
+    }
+
+    fn denyNote(self: *const PendingApproval) []const u8 {
+        return self.deny_note_buf[0..self.deny_note_len];
+    }
+};
+
+const PendingQuestion = struct {
+    question_id_buf: [32]u8 = @splat(0),
+    question_id_len: usize = 0,
+    question_buf: [512]u8 = @splat(0),
+    question_len: usize = 0,
+    options: std.ArrayList([]u8) = .empty,
+    multi_select: bool = false,
+    selected_idx: usize = 0,
+    checked_mask: u32 = 0,
+    other_active: bool = false,
+    other_buf: [256]u8 = @splat(0),
+    other_len: usize = 0,
+
+    fn deinit(self: *PendingQuestion, alloc: std.mem.Allocator) void {
+        for (self.options.items) |opt| alloc.free(opt);
+        self.options.deinit(alloc);
+    }
+
+    fn questionId(self: *const PendingQuestion) []const u8 {
+        return self.question_id_buf[0..self.question_id_len];
+    }
+
+    fn questionText(self: *const PendingQuestion) []const u8 {
+        return self.question_buf[0..self.question_len];
+    }
+
+    fn otherText(self: *const PendingQuestion) []const u8 {
+        return self.other_buf[0..self.other_len];
     }
 };
 
@@ -2249,14 +2397,18 @@ const TuiAppState = struct {
     at_popup_vp: ListViewport = .{},
     at_popup_dismissed: bool = false,
     pending_approval: ?PendingApproval = null,
+    pending_question: ?PendingQuestion = null,
     history: std.ArrayList([]u8) = .empty,
     history_idx: ?usize = null,
     history_draft: std.ArrayList(u8) = .empty,
     auto_scroll: bool = true,
     is_running: bool = false,
+    view_mode: ViewMode = .compact,
     detail_level: DetailLevel = .compact,
     turn_fold: TurnFoldMode = .auto,
     activity_group: ActivityGroupMode = .collapse,
+    fold_overrides: std.AutoHashMapUnmanaged(u64, bool) = .empty,
+    fold_override_gen: u64 = 0,
     shimmer_enabled: bool = true,
     shimmer_phase: u32 = 0,
     branch_generation: u32 = 0,
@@ -2270,6 +2422,15 @@ const TuiAppState = struct {
     shimmer_active: std.atomic.Value(bool) = .init(false),
     tick_pending: std.atomic.Value(bool) = .init(false),
     row_cache: VisualRowCache = .{},
+    visible_hits: [128]VisibleRowHit = @splat(.{}),
+    visible_hit_top_y: u16 = 0,
+    visible_hit_rows: usize = 0,
+    visible_body_x0: u16 = 0,
+    visible_body_x1: u16 = 0,
+    hover_pointer: bool = false,
+    last_opened_uri_buf: [256]u8 = @splat(0),
+    last_opened_uri_len: usize = 0,
+    suppress_system_open_for_test: bool = false,
     io_opt: ?std.Io = null,
     turn_start_ms: i64 = 0,
     stream_bytes: usize = 0,
@@ -2282,9 +2443,12 @@ const TuiAppState = struct {
     needs_full_refresh: bool = false,
     workspace_name_buf: [64]u8 = @splat(0),
     workspace_name_len: usize = 0,
+    workspace_abs_buf: [std.fs.max_path_bytes]u8 = @splat(0),
+    workspace_abs_len: usize = 0,
 
     // Live provider & model discovery state (updated via RPC)
     models: std.ArrayList(DiscoveredModelInfo) = .empty,
+    jobs: std.ArrayList(TrackedJobInfo) = .empty,
     selected_model_idx: usize = 0,
     active_model_buf: [128]u8 = @splat(0),
     active_model_len: usize = 0,
@@ -2314,6 +2478,9 @@ const TuiAppState = struct {
     req_ext_list: ?u64 = null,
     req_workspace_files: ?u64 = null,
     req_approval_resolve: ?u64 = null,
+    req_question_respond: ?u64 = null,
+    req_jobs_list: ?u64 = null,
+    req_jobs_kill: ?u64 = null,
 
     fn init(no_color: bool) TuiAppState {
         const panel = DataPanelState.init();
@@ -2329,6 +2496,10 @@ const TuiAppState = struct {
     }
 
     fn deinit(self: *TuiAppState, alloc: std.mem.Allocator) void {
+        if (self.pending_question) |*pq| pq.deinit(alloc);
+        self.clearJobs(alloc);
+        self.jobs.deinit(alloc);
+        self.fold_overrides.deinit(alloc);
         self.clearModels(alloc);
         self.models.deinit(alloc);
         self.clearAtCandidates(alloc);
@@ -2342,6 +2513,48 @@ const TuiAppState = struct {
         self.row_cache.deinit();
         self.md.deinit(alloc);
         self.composer.deinit(alloc);
+    }
+
+    fn clearJobs(self: *TuiAppState, alloc: std.mem.Allocator) void {
+        for (self.jobs.items) |j| {
+            alloc.free(j.label);
+            alloc.free(j.command);
+        }
+        self.jobs.clearRetainingCapacity();
+    }
+
+    fn setWorkspaceAbs(self: *TuiAppState, path: []const u8) void {
+        const clean = std.mem.trimEnd(u8, path, "/");
+        const src = if (clean.len > 0) clean else if (path.len > 0) "/" else "";
+        const n = @min(src.len, self.workspace_abs_buf.len);
+        @memcpy(self.workspace_abs_buf[0..n], src[0..n]);
+        self.workspace_abs_len = n;
+    }
+
+    fn workspaceAbs(self: *const TuiAppState) []const u8 {
+        return self.workspace_abs_buf[0..self.workspace_abs_len];
+    }
+
+    fn setLastOpenedUri(self: *TuiAppState, uri: []const u8) void {
+        const n = @min(uri.len, self.last_opened_uri_buf.len);
+        @memcpy(self.last_opened_uri_buf[0..n], uri[0..n]);
+        self.last_opened_uri_len = n;
+    }
+
+    fn lastOpenedUri(self: *const TuiAppState) []const u8 {
+        return self.last_opened_uri_buf[0..self.last_opened_uri_len];
+    }
+
+    fn clearFoldOverrides(self: *TuiAppState) void {
+        if (self.fold_overrides.count() > 0) {
+            self.fold_overrides.clearRetainingCapacity();
+            self.fold_override_gen +%= 1;
+        }
+    }
+
+    fn toggleFoldOverride(self: *TuiAppState, alloc: std.mem.Allocator, key: u64, current_folded: bool) !void {
+        try self.fold_overrides.put(alloc, key, !current_folded);
+        self.fold_override_gen +%= 1;
     }
 
     fn clearAtCandidates(self: *TuiAppState, alloc: std.mem.Allocator) void {
@@ -2505,18 +2718,13 @@ fn defaultConfigFields() [ConfigFieldId.count]ConfigField {
     return .{
         .{ .key = "provider.base_url", .locked = false, .editable_text = true, .source = "provider", .options = &.{DefaultStrings.base_url}, .selected_opt = 0 },
         .{ .key = "provider.api_key", .locked = false, .editable_text = true, .masked = true, .source = "provider", .options = &.{DefaultStrings.unset_key}, .selected_opt = 0 },
-        .{ .key = "provider.auth", .locked = true, .source = "planned", .options = &.{"api_key (oauth planned)"}, .selected_opt = 0 },
         .{ .key = "model", .locked = false, .source = "discovered", .options = &.{ DefaultStrings.model, "qwen-fn", "qwen-27b", "inkling" }, .selected_opt = 0 },
         .{ .key = "effort", .locked = false, .source = "default", .options = &.{ "off", "low", "medium", "high", "xhigh" }, .selected_opt = 4 },
-        .{ .key = "model.caps", .locked = true, .source = "discovered", .options = &.{"ctx 262k · out 32k"}, .selected_opt = 0 },
         .{ .key = "tui.theme", .locked = false, .source = "default", .options = &.{ "dark", "light" }, .selected_opt = 0 },
-        .{ .key = "tui.detail_level", .locked = false, .source = "default", .options = enumOptionNames(DetailLevel), .selected_opt = 0 },
-        .{ .key = "tui.turn_fold", .locked = false, .source = "default", .options = enumOptionNames(TurnFoldMode), .selected_opt = 0 },
-        .{ .key = "tui.activity_group", .locked = false, .source = "default", .options = enumOptionNames(ActivityGroupMode), .selected_opt = 0 },
+        .{ .key = "tui.view", .locked = false, .source = "default", .options = enumOptionNames(ViewMode), .selected_opt = 0 },
         .{ .key = "tui.shimmer", .locked = false, .source = "default", .options = &.{ "true", "false" }, .selected_opt = 0 },
         .{ .key = "input.running_queue_mode", .locked = false, .source = "default", .options = &.{ "follow_up", "steer" }, .selected_opt = 0 },
-        .{ .key = "permission_mode", .locked = false, .source = "default", .options = &.{ "ask", "accept-edits", "plan", "auto" }, .selected_opt = 0 },
-        .{ .key = "wal.fsync_mode", .locked = true, .source = "policy", .options = &.{"full_barrier"}, .selected_opt = 0 },
+        .{ .key = "permission_mode", .locked = false, .source = "default", .options = &.{ "ask", "auto", "full-access" }, .selected_opt = 0 },
     };
 }
 
@@ -2557,13 +2765,13 @@ fn isCodeKeyword(word: []const u8) bool {
 }
 
 fn isSlashPopupOpen(state: *const TuiAppState) bool {
-    if (state.panel.open or state.queue.focused or state.slash_popup_dismissed) return false;
+    if (state.panel.open or state.pending_approval != null or state.pending_question != null or state.queue.focused or state.slash_popup_dismissed) return false;
     if (state.composer.items.len == 0 or state.composer.items[0] != '/') return false;
     return std.mem.indexOfScalar(u8, state.composer.items, ' ') == null;
 }
 
 fn isAtPopupOpen(state: *const TuiAppState) bool {
-    if (state.panel.open or state.queue.focused or state.at_popup_dismissed) return false;
+    if (state.panel.open or state.pending_approval != null or state.pending_question != null or state.queue.focused or state.at_popup_dismissed) return false;
     if (isSlashPopupOpen(state)) return false;
     const q = findActiveAtQuery(state.composer.items, state.cursor) orelse return false;
     if (state.at_candidates.items.len == 0) return false;
@@ -2571,12 +2779,78 @@ fn isAtPopupOpen(state: *const TuiAppState) bool {
     return filterAtCandidates(state.at_candidates.items, q.query, &tmp) > 0;
 }
 
-fn handleMouseEvent(state: *TuiAppState, mouse: vaxis.Mouse) void {
+fn openUriWithSystemDefault(l0: std.mem.Allocator, state: *TuiAppState, uri: []const u8) void {
+    _ = l0;
+    if (uri.len == 0) return;
+    state.setLastOpenedUri(uri);
+    state.setNotice(uri);
+    if (state.suppress_system_open_for_test) return;
+    const io = state.io_opt orelse return;
+    const opener: []const u8 = if (builtin.os.tag == .macos) "open" else "xdg-open";
+    var child = std.process.spawn(io, .{
+        .argv = &.{ opener, uri },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    }) catch {
+        state.setNotice("open failed");
+        return;
+    };
+    _ = &child;
+}
+
+fn hitForMousePos(state: *const TuiAppState, row_in: i16, col_in: i16) ?*const VisibleRowHit {
+    if (row_in < 0 or col_in < 0) return null;
+    const row: u16 = @intCast(row_in);
+    const col: u16 = @intCast(col_in);
+    if (state.panel.open or state.pending_approval != null or state.pending_question != null) return null;
+    if (col < state.visible_body_x0 or col >= state.visible_body_x1) return null;
+    if (row < state.visible_hit_top_y) return null;
+    const rel = row - state.visible_hit_top_y;
+    if (rel >= state.visible_hit_rows or rel >= state.visible_hits.len) return null;
+    return &state.visible_hits[rel];
+}
+
+fn handleMouseEvent(l0: std.mem.Allocator, vx: *vaxis.Vaxis, state: *TuiAppState, mouse: vaxis.Mouse) !void {
+    if (mouse.type == .motion) {
+        const hover = if (hitForMousePos(state, mouse.row, mouse.col)) |hit|
+            (hit.linkAt(@intCast(mouse.col)) != null or hit.fold_key != null)
+        else
+            false;
+        if (hover != state.hover_pointer) {
+            state.hover_pointer = hover;
+            vx.setMouseShape(if (hover) .pointer else .default);
+        }
+        return;
+    }
+
     switch (mouse.button) {
+        .left => if (mouse.type == .press) {
+            if (hitForMousePos(state, mouse.row, mouse.col)) |hit| {
+                const ucol: u16 = @intCast(mouse.col);
+                if (mouse.mods.ctrl) {
+                    if (hit.linkAt(ucol)) |uri| {
+                        openUriWithSystemDefault(l0, state, uri);
+                        return;
+                    }
+                }
+                if (hit.fold_key) |fk| {
+                    try state.toggleFoldOverride(l0, fk, hit.fold_is_folded);
+                    return;
+                }
+                if (hit.linkAt(ucol)) |uri| {
+                    if (mouse.mods.alt) {
+                        openUriWithSystemDefault(l0, state, uri);
+                    }
+                }
+            }
+        },
         .wheel_up => {
             if (state.panel.open) {
                 if (state.panel.tab == .config) {
                     state.panel.config_vp.moveUp(state.panel.bodyRows());
+                } else if (state.panel.tab == .jobs) {
+                    state.panel.jobs_vp.moveUp(state.panel.bodyRows());
                 } else if (state.panel.tab.isReadOnly()) {
                     state.panel.readonly_vp.scrollBy(-Layout.mouse_scroll_step, state.panel.bodyRows());
                 }
@@ -2589,6 +2863,8 @@ fn handleMouseEvent(state: *TuiAppState, mouse: vaxis.Mouse) void {
             if (state.panel.open) {
                 if (state.panel.tab == .config) {
                     state.panel.config_vp.moveDown(state.panel.bodyRows());
+                } else if (state.panel.tab == .jobs) {
+                    state.panel.jobs_vp.moveDown(state.panel.bodyRows());
                 } else if (state.panel.tab.isReadOnly()) {
                     state.panel.readonly_vp.scrollBy(Layout.mouse_scroll_step, state.panel.bodyRows());
                 }
@@ -2615,7 +2891,7 @@ fn dispatchAppEvent(
 ) !void {
     switch (ev) {
         .winsize => |ws| try vx.resize(l0, tty_w, ws),
-        .mouse => |mouse| handleMouseEvent(state, mouse),
+        .mouse => |mouse| try handleMouseEvent(l0, vx, state, mouse),
         .paste_start => state.in_paste = true,
         .paste_end => state.in_paste = false,
         .paste => |txt| {
@@ -2847,6 +3123,28 @@ const CONFIG_SOURCE_LITERALS = std.StaticStringMap([]const u8).initComptime(.{
     .{ "provider", "provider" },
 });
 
+fn syncViewSubModes(state: *TuiAppState, vm: ViewMode) void {
+    state.view_mode = vm;
+    switch (vm) {
+        .compact => {
+            state.detail_level = .compact;
+            state.turn_fold = .auto;
+            state.activity_group = .collapse;
+        },
+        .normal => {
+            state.detail_level = .normal;
+            state.turn_fold = .auto;
+            state.activity_group = .separate;
+        },
+        .verbose => {
+            state.detail_level = .verbose;
+            state.turn_fold = .off;
+            state.activity_group = .expand;
+        },
+    }
+    state.clearFoldOverrides();
+}
+
 fn syncLocalStateFromPanelField(state: *TuiAppState, fid: ConfigFieldId) void {
     switch (fid) {
         .theme => {
@@ -2854,14 +3152,10 @@ fn syncLocalStateFromPanelField(state: *TuiAppState, fid: ConfigFieldId) void {
             if (new_mode != state.theme_mode) state.needs_full_refresh = true;
             state.theme_mode = new_mode;
         },
-        .detail_level => {
-            if (DetailLevel.fromStr(state.panel.field(.detail_level).value())) |dl| state.detail_level = dl;
-        },
-        .turn_fold => {
-            if (TurnFoldMode.fromStr(state.panel.field(.turn_fold).value())) |tf| state.turn_fold = tf;
-        },
-        .activity_group => {
-            if (ActivityGroupMode.fromStr(state.panel.field(.activity_group).value())) |ag| state.activity_group = ag;
+        .view => {
+            if (ViewMode.fromStr(state.panel.field(.view).value())) |vm| {
+                syncViewSubModes(state, vm);
+            }
         },
         .shimmer => {
             const sv = state.panel.field(.shimmer).value();
@@ -2875,6 +3169,12 @@ fn syncLocalStateFromPanelField(state: *TuiAppState, fid: ConfigFieldId) void {
     }
 }
 
+fn normalizePermStr(raw: []const u8) []const u8 {
+    if (std.mem.eql(u8, raw, "full_access") or std.mem.eql(u8, raw, "full-access")) return "full-access";
+    if (std.mem.eql(u8, raw, "accept_edits") or std.mem.eql(u8, raw, "accept-edits") or std.mem.eql(u8, raw, "auto")) return "auto";
+    return "ask";
+}
+
 fn applyConfigPayload(state: *TuiAppState, obj: std.json.ObjectMap) void {
     // 1. Hydrate from self-describing `"fields"` descriptors if provided by serve.zig
     if (obj.get("fields")) |fv| if (fv == .array) {
@@ -2885,7 +3185,8 @@ fn applyConfigPayload(state: *TuiAppState, obj: std.json.ObjectMap) void {
             for (&state.panel.config_fields, 0..) |*cf, idx| {
                 if (!std.mem.eql(u8, cf.key, k)) continue;
                 if (fobj.get("value")) |vv| if (vv == .string) {
-                    setFieldOptionByStr(cf, vv.string);
+                    const norm = if (std.mem.eql(u8, k, "permission_mode")) normalizePermStr(vv.string) else vv.string;
+                    setFieldOptionByStr(cf, norm);
                 };
                 if (fobj.get("source")) |sv| if (sv == .string) {
                     if (CONFIG_SOURCE_LITERALS.get(sv.string)) |lit| cf.source = lit;
@@ -2904,18 +3205,17 @@ fn applyConfigPayload(state: *TuiAppState, obj: std.json.ObjectMap) void {
         setFieldOptionByStr(state.panel.fieldPtr(.theme), v.string);
         syncLocalStateFromPanelField(state, .theme);
     };
-    if (obj.get("tui_detail_level")) |v| if (v == .string) {
-        setFieldOptionByStr(state.panel.fieldPtr(.detail_level), v.string);
-        syncLocalStateFromPanelField(state, .detail_level);
-    };
-    if (obj.get("tui_turn_fold")) |v| if (v == .string) {
-        setFieldOptionByStr(state.panel.fieldPtr(.turn_fold), v.string);
-        syncLocalStateFromPanelField(state, .turn_fold);
-    };
-    if (obj.get("tui_activity_group")) |v| if (v == .string) {
-        setFieldOptionByStr(state.panel.fieldPtr(.activity_group), v.string);
-        syncLocalStateFromPanelField(state, .activity_group);
-    };
+    if (obj.get("tui_view")) |v| {
+        if (v == .string) {
+            setFieldOptionByStr(state.panel.fieldPtr(.view), v.string);
+            syncLocalStateFromPanelField(state, .view);
+        }
+    } else if (obj.get("tui_detail_level")) |dlv| {
+        if (dlv == .string) {
+            setFieldOptionByStr(state.panel.fieldPtr(.view), dlv.string);
+            syncLocalStateFromPanelField(state, .view);
+        }
+    }
     if (obj.get("tui_shimmer")) |v| {
         if (v == .bool) {
             setFieldOptionByStr(state.panel.fieldPtr(.shimmer), if (v.bool) "true" else "false");
@@ -2927,8 +3227,7 @@ fn applyConfigPayload(state: *TuiAppState, obj: std.json.ObjectMap) void {
         }
     }
     if (obj.get("permission_mode")) |v| if (v == .string) {
-        const norm = if (std.mem.eql(u8, v.string, "accept_edits")) "accept-edits" else v.string;
-        setFieldOptionByStr(state.panel.fieldPtr(.permission_mode), norm);
+        setFieldOptionByStr(state.panel.fieldPtr(.permission_mode), normalizePermStr(v.string));
     };
     if (obj.get("running_queue_mode")) |v| if (v == .string) {
         setFieldOptionByStr(state.panel.fieldPtr(.running_queue_mode), v.string);
@@ -3000,11 +3299,90 @@ fn sendApprovalResolveRpc(
     state: *TuiAppState,
     approval_id: u64,
     decision: []const u8,
+    note: ?[]const u8,
 ) !void {
-    const body = try l0.print("{{\"approval_id\":{d},\"decision\":\"{s}\"}}", .{ approval_id, decision });
-    defer l0.free(body);
-    state.req_approval_resolve = client.request("approval/resolve", body) catch null;
+    var w: std.Io.Writer.Allocating = .init(l0);
+    defer w.deinit();
+    try w.writer.print("{{\"approval_id\":{d},\"decision\":", .{approval_id});
+    try std.json.Stringify.encodeJsonString(decision, .{}, &w.writer);
+    if (note) |nt| {
+        if (nt.len > 0) {
+            try w.writer.writeAll(",\"note\":");
+            try std.json.Stringify.encodeJsonString(nt, .{}, &w.writer);
+        }
+    }
+    try w.writer.writeByte('}');
+    state.req_approval_resolve = client.request("approval/resolve", w.written()) catch null;
     state.pending_approval = null;
+}
+
+fn sendQuestionRespondRpc(
+    l0: std.mem.Allocator,
+    client: *serve.Client,
+    state: *TuiAppState,
+    question_id: []const u8,
+    answer: []const u8,
+    cancelled: bool,
+) !void {
+    var w: std.Io.Writer.Allocating = .init(l0);
+    defer w.deinit();
+    try w.writer.writeAll("{\"question_id\":");
+    try std.json.Stringify.encodeJsonString(question_id, .{}, &w.writer);
+    try w.writer.writeAll(",\"answer\":");
+    try std.json.Stringify.encodeJsonString(answer, .{}, &w.writer);
+    try w.writer.print(",\"cancelled\":{}}}", .{cancelled});
+    state.req_question_respond = client.request("question/respond", w.written()) catch null;
+    if (state.pending_question) |*pq| {
+        pq.deinit(l0);
+        state.pending_question = null;
+    }
+}
+
+fn sendJobsListRpc(client: *serve.Client, state: *TuiAppState) void {
+    state.req_jobs_list = client.request("jobs/list", "{}") catch null;
+}
+
+fn sendJobsKillRpc(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState, job_id: u64) !void {
+    const body = try l0.print("{{\"job_id\":{d}}}", .{job_id});
+    defer l0.free(body);
+    state.req_jobs_kill = client.request("jobs/kill", body) catch null;
+}
+
+fn applyJobsListPayload(l0: std.mem.Allocator, state: *TuiAppState, obj: std.json.ObjectMap) !void {
+    state.clearJobs(l0);
+    const jobs_val = obj.get("jobs") orelse {
+        state.panel.jobs_vp.total_items = 0;
+        return;
+    };
+    if (jobs_val != .array) {
+        state.panel.jobs_vp.total_items = 0;
+        return;
+    }
+    for (jobs_val.array.items) |item| {
+        if (item != .object) continue;
+        const j = item.object;
+        const id: u64 = if (j.get("id")) |v| if (v == .integer and v.integer >= 0) @intCast(v.integer) else 0 else 0;
+        const pgid: i64 = if (j.get("pgid")) |v| if (v == .integer) v.integer else 0 else 0;
+        const running: bool = if (j.get("running")) |v| if (v == .bool) v.bool else false else false;
+        const exit_code: i32 = if (j.get("exit_code")) |v| if (v == .integer) @intCast(v.integer) else -1 else -1;
+        const elapsed_ms: u64 = if (j.get("elapsed_ms")) |v| if (v == .integer and v.integer >= 0) @intCast(v.integer) else 0 else 0;
+        const lbl = if (j.get("label")) |v| if (v == .string) v.string else "" else "";
+        const cmd = if (j.get("command")) |v| if (v == .string) v.string else "" else "";
+        const dup_lbl = try l0.dupe(u8, lbl);
+        errdefer l0.free(dup_lbl);
+        const dup_cmd = try l0.dupe(u8, cmd);
+        try state.jobs.append(l0, .{
+            .id = id,
+            .pgid = pgid,
+            .running = running,
+            .exit_code = exit_code,
+            .elapsed_ms = elapsed_ms,
+            .label = dup_lbl,
+            .command = dup_cmd,
+        });
+    }
+    state.panel.jobs_vp.total_items = state.jobs.items.len;
+    state.panel.jobs_vp.ensureVisible(state.panel.bodyRows());
 }
 
 fn stepConfigField(
@@ -3041,7 +3419,7 @@ fn stepConfigField(
                         try sendModelSelectRpc(l0, client, state, state.activeModel(), state.activeEffortStr());
                     },
                     .effort => try sendModelSelectRpc(l0, client, state, state.activeModel(), state.activeEffortStr()),
-                    .theme, .detail_level, .turn_fold, .activity_group, .shimmer => {
+                    .theme, .view, .shimmer => {
                         const f = state.panel.field(fid);
                         state.setNotice(f.value());
                         try sendConfigSetRpc(l0, client, state, f.key, f.value());
@@ -3190,6 +3568,14 @@ fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve.Cli
                         try applyWorkspaceFilesPayload(l0, state, robj);
                     } else if (state.req_approval_resolve != null and resp_id == state.req_approval_resolve.?) {
                         state.req_approval_resolve = null;
+                    } else if (state.req_question_respond != null and resp_id == state.req_question_respond.?) {
+                        state.req_question_respond = null;
+                    } else if (state.req_jobs_list != null and resp_id == state.req_jobs_list.?) {
+                        state.req_jobs_list = null;
+                        try applyJobsListPayload(l0, state, robj);
+                    } else if (state.req_jobs_kill != null and resp_id == state.req_jobs_kill.?) {
+                        state.req_jobs_kill = null;
+                        sendJobsListRpc(client, state);
                     }
                 }
             }
@@ -3225,8 +3611,42 @@ fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve.Cli
             } else if (std.mem.eql(u8, ev_type, "approval_required")) {
                 const aid: u64 = if (p.get("approval_id")) |av| if (av == .integer and av.integer >= 0) @intCast(av.integer) else 0 else 0;
                 const tname = if (p.get("tool_name")) |nv| if (nv == .string) nv.string else "tool" else "tool";
-                state.pending_approval = PendingApproval.fromTool(aid, tname);
-                state.setNotice("approval required");
+                const args_sum = if (p.get("args_summary")) |sv| if (sv == .string) sv.string else "" else "";
+                const is_esc = if (p.get("is_escalation")) |ev| if (ev == .bool) ev.bool else false else false;
+                const reason = if (p.get("reason")) |rv| if (rv == .string) rv.string else "" else "";
+                state.pending_approval = PendingApproval.init(aid, tname, args_sum, is_esc, reason);
+                state.setNotice(if (is_esc) "escalation required" else "approval required");
+            } else if (std.mem.eql(u8, ev_type, "question_required")) {
+                const qid = if (p.get("question_id")) |qv| if (qv == .string) qv.string else "q1" else "q1";
+                const qtext = if (p.get("question")) |qv| if (qv == .string) qv.string else "Please choose:" else "Please choose:";
+                const multi = if (p.get("multi_select")) |mv2| if (mv2 == .bool) mv2.bool else false else false;
+                if (state.pending_question) |*old_pq| {
+                    old_pq.deinit(l0);
+                    state.pending_question = null;
+                }
+                var pq: PendingQuestion = .{ .multi_select = multi };
+                const qid_n = @min(qid.len, pq.question_id_buf.len);
+                @memcpy(pq.question_id_buf[0..qid_n], qid[0..qid_n]);
+                pq.question_id_len = qid_n;
+                const qt_n = @min(qtext.len, pq.question_buf.len);
+                @memcpy(pq.question_buf[0..qt_n], qtext[0..qt_n]);
+                pq.question_len = qt_n;
+                errdefer pq.deinit(l0);
+                if (p.get("options")) |ov| if (ov == .array) {
+                    for (ov.array.items) |item| {
+                        const label_str: ?[]const u8 = if (item == .string)
+                            item.string
+                        else if (item == .object)
+                            (if (item.object.get("label")) |lv| if (lv == .string) lv.string else null else if (item.object.get("text")) |tv| if (tv == .string) tv.string else null else null)
+                        else
+                            null;
+                        if (label_str) |lbl| {
+                            if (lbl.len > 0) try pq.options.append(l0, try l0.dupe(u8, lbl));
+                        }
+                    }
+                };
+                state.pending_question = pq;
+                state.setNotice("question required");
             } else if (std.mem.eql(u8, ev_type, "tool_end")) {
                 const name = if (p.get("name")) |nv| if (nv == .string) nv.string else "tool" else "tool";
                 const call_id = if (p.get("call_id")) |cv| if (cv == .string) cv.string else "" else "";
@@ -3264,6 +3684,10 @@ fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve.Cli
                 state.is_running = false;
                 state.shimmer_active.store(false, .release);
                 state.pending_approval = null;
+                if (state.pending_question) |*pq| {
+                    pq.deinit(l0);
+                    state.pending_question = null;
+                }
                 const ok = if (p.get("ok")) |ov| if (ov == .bool) ov.bool else true else true;
                 const err_msg = if (p.get("err_msg")) |ev| if (ev == .string) ev.string else "" else "";
                 if (!ok and err_msg.len > 0) {
@@ -3316,6 +3740,232 @@ fn handleKeyPress(
     }
     state.ctrl_c_armed = false;
 
+    // Priority modal capture 1: ask_user_question modal
+    if (state.pending_question != null) {
+        var pq = &state.pending_question.?;
+        if (pq.other_active) {
+            if (key.matches(vaxis.Key.escape, .{})) {
+                pq.other_active = false;
+                return;
+            }
+            if (key.matches(vaxis.Key.enter, .{})) {
+                var ans_w: std.Io.Writer.Allocating = .init(l0);
+                defer ans_w.deinit();
+                var count: usize = 0;
+                if (pq.multi_select) {
+                    for (pq.options.items, 0..) |opt, idx| {
+                        if (idx < 32 and (pq.checked_mask & (@as(u32, 1) << @intCast(idx))) != 0) {
+                            if (count > 0) try ans_w.writer.writeAll(", ");
+                            try ans_w.writer.writeAll(opt);
+                            count += 1;
+                        }
+                    }
+                }
+                const custom = std.mem.trim(u8, pq.otherText(), " \t\r\n");
+                if (custom.len > 0) {
+                    if (count > 0) try ans_w.writer.writeAll(", ");
+                    try ans_w.writer.writeAll(custom);
+                    count += 1;
+                }
+                if (count > 0) {
+                    var id_copy_buf: [32]u8 = undefined;
+                    const qid_len = pq.question_id_len;
+                    @memcpy(id_copy_buf[0..qid_len], pq.question_id_buf[0..qid_len]);
+                    try sendQuestionRespondRpc(l0, client, state, id_copy_buf[0..qid_len], ans_w.written(), false);
+                    state.setNotice("answer sent");
+                } else {
+                    pq.other_active = false;
+                }
+                return;
+            }
+            if (key.matches(vaxis.Key.backspace, .{})) {
+                if (pq.other_len > 0) {
+                    const prev = prevUtf8Boundary(pq.other_buf[0..pq.other_len], pq.other_len);
+                    @memset(pq.other_buf[prev..pq.other_len], 0);
+                    pq.other_len = prev;
+                }
+                return;
+            }
+            if (key.text) |txt| {
+                if (txt.len > 0 and !key.mods.ctrl and !key.mods.alt and isAllowedInlineByte(txt[0])) {
+                    const avail = pq.other_buf.len - pq.other_len;
+                    const n = @min(txt.len, avail);
+                    if (n > 0) {
+                        @memcpy(pq.other_buf[pq.other_len .. pq.other_len + n], txt[0..n]);
+                        pq.other_len += n;
+                    }
+                    return;
+                }
+            }
+            if (!key.mods.ctrl and !key.mods.alt and isPrintableUnicodeScalar(key.codepoint)) {
+                var u8_buf: [4]u8 = undefined;
+                const u8_len = std.unicode.utf8Encode(key.codepoint, &u8_buf) catch 0;
+                const avail = pq.other_buf.len - pq.other_len;
+                if (u8_len > 0 and u8_len <= avail) {
+                    @memcpy(pq.other_buf[pq.other_len .. pq.other_len + u8_len], u8_buf[0..u8_len]);
+                    pq.other_len += u8_len;
+                }
+            }
+            return;
+        }
+
+        const total_q_opts = pq.options.items.len + 1; // +1 for "Other..."
+        if (key.matches(vaxis.Key.escape, .{})) {
+            var id_copy_buf: [32]u8 = undefined;
+            const qid_len = pq.question_id_len;
+            @memcpy(id_copy_buf[0..qid_len], pq.question_id_buf[0..qid_len]);
+            try sendQuestionRespondRpc(l0, client, state, id_copy_buf[0..qid_len], "", true);
+            state.setNotice("question cancelled");
+            return;
+        }
+        if (key.matches(vaxis.Key.up, .{}) or key.matches('k', .{})) {
+            pq.selected_idx = if (pq.selected_idx > 0) pq.selected_idx - 1 else total_q_opts - 1;
+            return;
+        }
+        if (key.matches(vaxis.Key.down, .{}) or key.matches('j', .{})) {
+            pq.selected_idx = (pq.selected_idx + 1) % total_q_opts;
+            return;
+        }
+        if (key.matches(' ', .{}) and !key.mods.ctrl and !key.mods.alt) {
+            if (pq.selected_idx < pq.options.items.len) {
+                if (pq.multi_select and pq.selected_idx < 32) {
+                    pq.checked_mask ^= (@as(u32, 1) << @intCast(pq.selected_idx));
+                }
+            } else {
+                pq.other_active = true;
+            }
+            return;
+        }
+        if (key.matches(vaxis.Key.enter, .{})) {
+            if (pq.selected_idx >= pq.options.items.len) {
+                pq.other_active = true;
+                return;
+            }
+            var ans_w: std.Io.Writer.Allocating = .init(l0);
+            defer ans_w.deinit();
+            if (pq.multi_select) {
+                var cnt: usize = 0;
+                for (pq.options.items, 0..) |opt, idx| {
+                    if (idx < 32 and (pq.checked_mask & (@as(u32, 1) << @intCast(idx))) != 0) {
+                        if (cnt > 0) try ans_w.writer.writeAll(", ");
+                        try ans_w.writer.writeAll(opt);
+                        cnt += 1;
+                    }
+                }
+                if (cnt == 0) try ans_w.writer.writeAll(pq.options.items[pq.selected_idx]);
+            } else {
+                try ans_w.writer.writeAll(pq.options.items[pq.selected_idx]);
+            }
+            var id_copy_buf: [32]u8 = undefined;
+            const qid_len = pq.question_id_len;
+            @memcpy(id_copy_buf[0..qid_len], pq.question_id_buf[0..qid_len]);
+            try sendQuestionRespondRpc(l0, client, state, id_copy_buf[0..qid_len], ans_w.written(), false);
+            state.setNotice("answer sent");
+            return;
+        }
+        return;
+    }
+
+    // Priority modal capture 2: tool Approval / Escalation modal
+    if (state.pending_approval != null) {
+        var ap = &state.pending_approval.?;
+        if (ap.deny_note_active) {
+            if (key.matches(vaxis.Key.escape, .{})) {
+                ap.deny_note_active = false;
+                return;
+            }
+            if (key.matches(vaxis.Key.enter, .{})) {
+                const aid = ap.approval_id;
+                const note_copy = try l0.dupe(u8, ap.denyNote());
+                defer l0.free(note_copy);
+                try sendApprovalResolveRpc(l0, client, state, aid, "deny", note_copy);
+                state.setNotice("tool denied");
+                return;
+            }
+            if (key.matches(vaxis.Key.backspace, .{})) {
+                if (ap.deny_note_len > 0) {
+                    const prev = prevUtf8Boundary(ap.deny_note_buf[0..ap.deny_note_len], ap.deny_note_len);
+                    @memset(ap.deny_note_buf[prev..ap.deny_note_len], 0);
+                    ap.deny_note_len = prev;
+                }
+                return;
+            }
+            if (key.text) |txt| {
+                if (txt.len > 0 and !key.mods.ctrl and !key.mods.alt and isAllowedInlineByte(txt[0])) {
+                    const avail = ap.deny_note_buf.len - ap.deny_note_len;
+                    const n = @min(txt.len, avail);
+                    if (n > 0) {
+                        @memcpy(ap.deny_note_buf[ap.deny_note_len .. ap.deny_note_len + n], txt[0..n]);
+                        ap.deny_note_len += n;
+                    }
+                    return;
+                }
+            }
+            if (!key.mods.ctrl and !key.mods.alt and isPrintableUnicodeScalar(key.codepoint)) {
+                var u8_buf: [4]u8 = undefined;
+                const u8_len = std.unicode.utf8Encode(key.codepoint, &u8_buf) catch 0;
+                const avail = ap.deny_note_buf.len - ap.deny_note_len;
+                if (u8_len > 0 and u8_len <= avail) {
+                    @memcpy(ap.deny_note_buf[ap.deny_note_len .. ap.deny_note_len + u8_len], u8_buf[0..u8_len]);
+                    ap.deny_note_len += u8_len;
+                }
+            }
+            return;
+        }
+
+        if (!key.mods.ctrl and !key.mods.alt) {
+            if (key.matches(vaxis.Key.up, .{}) or key.matches('k', .{})) {
+                ap.selected_opt = if (ap.selected_opt > 0) ap.selected_opt - 1 else 3;
+                return;
+            }
+            if (key.matches(vaxis.Key.down, .{}) or key.matches('j', .{})) {
+                ap.selected_opt = (ap.selected_opt + 1) % 4;
+                return;
+            }
+            if (key.matches('y', .{})) {
+                try sendApprovalResolveRpc(l0, client, state, ap.approval_id, "allow_once", null);
+                state.setNotice("allowed once");
+                return;
+            }
+            if (key.matches('a', .{})) {
+                try sendApprovalResolveRpc(l0, client, state, ap.approval_id, "allow_session", null);
+                state.setNotice("allowed for session");
+                return;
+            }
+            if (key.matches('n', .{}) or key.matches(vaxis.Key.escape, .{})) {
+                try sendApprovalResolveRpc(l0, client, state, ap.approval_id, "deny", null);
+                state.setNotice("tool denied");
+                return;
+            }
+            if (key.matches('d', .{})) {
+                ap.selected_opt = 3;
+                ap.deny_note_active = true;
+                return;
+            }
+            if (key.matches(vaxis.Key.enter, .{})) {
+                switch (ap.selected_opt) {
+                    0 => {
+                        try sendApprovalResolveRpc(l0, client, state, ap.approval_id, "allow_once", null);
+                        state.setNotice("allowed once");
+                    },
+                    1 => {
+                        try sendApprovalResolveRpc(l0, client, state, ap.approval_id, "allow_session", null);
+                        state.setNotice("allowed for session");
+                    },
+                    2 => {
+                        try sendApprovalResolveRpc(l0, client, state, ap.approval_id, "deny", null);
+                        state.setNotice("tool denied");
+                    },
+                    else => {
+                        ap.deny_note_active = true;
+                    },
+                }
+                return;
+            }
+        }
+        return;
+    }
+
     // Ctrl+P: toggle Command Data Panel
     if (key.matches('p', .{ .ctrl = true })) {
         if (state.panel.open) {
@@ -3332,29 +3982,29 @@ fn handleKeyPress(
         return;
     }
 
-    // Ctrl+O: cycle thinking/tool detail level (compact -> normal -> verbose)
+    // Ctrl+O: cycle unified tui.view (compact -> normal -> verbose)
     if (key.matches('o', .{ .ctrl = true })) {
-        state.detail_level = state.detail_level.next();
-        const dl_str = @tagName(state.detail_level);
-        setFieldOptionByStr(state.panel.fieldPtr(.detail_level), dl_str);
+        const next_vm = state.view_mode.next();
+        syncViewSubModes(state, next_vm);
+        const vm_str = @tagName(next_vm);
+        setFieldOptionByStr(state.panel.fieldPtr(.view), vm_str);
         var nbuf: [32]u8 = undefined;
         var nw: std.Io.Writer = .fixed(&nbuf);
-        nw.print("detail: {s}", .{dl_str}) catch {};
+        nw.print("view: {s}", .{vm_str}) catch {};
         state.setNotice(nbuf[0..nw.end]);
-        try sendConfigSetRpc(l0, client, state, "tui.detail_level", dl_str);
+        try sendConfigSetRpc(l0, client, state, "tui.view", vm_str);
         return;
     }
 
-    // Ctrl+T: cycle multi-turn fold mode (auto -> all -> off)
+    // Ctrl+T: cycle local turn fold mode (auto -> all -> off)
     if (key.matches('t', .{ .ctrl = true })) {
         state.turn_fold = state.turn_fold.next();
+        state.clearFoldOverrides();
         const tf_str = @tagName(state.turn_fold);
-        setFieldOptionByStr(state.panel.fieldPtr(.turn_fold), tf_str);
         var nbuf: [32]u8 = undefined;
         var nw: std.Io.Writer = .fixed(&nbuf);
         nw.print("turns: {s}", .{tf_str}) catch {};
         state.setNotice(nbuf[0..nw.end]);
-        try sendConfigSetRpc(l0, client, state, "tui.turn_fold", tf_str);
         return;
     }
 
@@ -3483,15 +4133,18 @@ fn handleKeyPress(
         }
         if (key.matches(vaxis.Key.tab, .{ .shift = true })) {
             state.panel.prevTab();
+            if (state.panel.tab == .jobs) sendJobsListRpc(client, state);
             return;
         }
         if (key.matches(vaxis.Key.tab, .{})) {
             state.panel.nextTab();
+            if (state.panel.tab == .jobs) sendJobsListRpc(client, state);
             return;
         }
         if (key.codepoint >= '1' and key.codepoint <= '5' and !key.mods.ctrl and !key.mods.alt) {
             const idx: u8 = @intCast(key.codepoint - '1');
             state.panel.openTab(@fromBackingInt(@intCast(idx)));
+            if (state.panel.tab == .jobs) sendJobsListRpc(client, state);
             return;
         }
         if (state.panel.tab == .config) {
@@ -3528,6 +4181,21 @@ fn handleKeyPress(
             } else if (key.matches(vaxis.Key.left, .{}) or key.matches(vaxis.Key.right, .{})) {
                 const delta: i8 = if (key.matches(vaxis.Key.right, .{})) 1 else -1;
                 try stepConfigField(l0, client, state, field_id, delta);
+            }
+        } else if (state.panel.tab == .jobs) {
+            state.panel.jobs_vp.total_items = state.jobs.items.len;
+            if (key.matches('r', .{}) and !key.mods.ctrl and !key.mods.alt) {
+                sendJobsListRpc(client, state);
+                state.panel.setStatusSlot("Refreshing jobs...");
+            } else if (key.matches('x', .{}) and !key.mods.ctrl and !key.mods.alt and state.jobs.items.len > 0) {
+                const jidx = @min(state.panel.jobs_vp.selected, state.jobs.items.len - 1);
+                const job = state.jobs.items[jidx];
+                try sendJobsKillRpc(l0, client, state, job.id);
+                state.panel.setStatusSlot("Kill signal sent (-pgid)");
+            } else if (key.matches(vaxis.Key.up, .{}) or key.matches('k', .{})) {
+                state.panel.jobs_vp.moveUp(state.panel.bodyRows());
+            } else if (key.matches(vaxis.Key.down, .{}) or key.matches('j', .{})) {
+                state.panel.jobs_vp.moveDown(state.panel.bodyRows());
             }
         } else if (state.panel.tab.isReadOnly()) {
             if (key.matches(vaxis.Key.up, .{}) or key.matches('k', .{})) {
@@ -3603,27 +4271,6 @@ fn handleKeyPress(
             return;
         }
         return;
-    }
-
-    // Tool approval quick prompt [y] allow once / [a] allow session / [n|Esc] deny
-    if (state.pending_approval) |ap| {
-        if (!key.mods.ctrl and !key.mods.alt) {
-            if (key.matches('y', .{})) {
-                try sendApprovalResolveRpc(l0, client, state, ap.approval_id, "allow_once");
-                state.setNotice("allowed once");
-                return;
-            }
-            if (key.matches('a', .{})) {
-                try sendApprovalResolveRpc(l0, client, state, ap.approval_id, "allow_session");
-                state.setNotice("allowed for session");
-                return;
-            }
-            if (key.matches('n', .{}) or key.matches(vaxis.Key.escape, .{})) {
-                try sendApprovalResolveRpc(l0, client, state, ap.approval_id, "deny");
-                state.setNotice("tool denied");
-                return;
-            }
-        }
     }
 
     if ((key.matches('q', .{ .ctrl = true }) or (key.matches(vaxis.Key.up, .{}) and state.composer.items.len == 0)) and
@@ -3945,9 +4592,24 @@ fn executeSlashCommand(
                 state.setNotice(state.activeEffortStr());
             }
         },
+        .permissions => {
+            const arg = std.mem.trim(u8, slash.args, " \t\r\n");
+            if (arg.len == 0) {
+                state.panel.openTab(.config);
+                state.panel.config_vp.selected = ConfigFieldId.permission_mode.idx();
+            } else {
+                const norm = normalizePermStr(arg);
+                setFieldOptionByStr(state.panel.fieldPtr(.permission_mode), norm);
+                state.setNotice(norm);
+                try sendConfigSetRpc(l0, client, state, "permission_mode", norm);
+            }
+        },
         .config => state.panel.openTab(.config),
         .context => state.panel.openTab(.context),
-        .jobs => state.panel.openTab(.jobs),
+        .jobs => {
+            state.panel.openTab(.jobs);
+            sendJobsListRpc(client, state);
+        },
         .status => state.panel.openTab(.status),
         .help => state.panel.openTab(.help),
         .theme => {
@@ -3979,6 +4641,12 @@ fn executeSlashCommand(
         },
         .new => {
             state.md.reset(l0);
+            state.clearFoldOverrides();
+            state.pending_approval = null;
+            if (state.pending_question) |*pq| {
+                pq.deinit(l0);
+                state.pending_question = null;
+            }
             state.prompt_tokens = 0;
             state.cached_tokens = 0;
             state.completion_tokens = 0;
@@ -4228,6 +4896,173 @@ fn renderShimmerText(
     }
 }
 
+fn makeFoldKey(kind_tag: u8, id: usize) u64 {
+    return (@as(u64, kind_tag) << 48) | (@as(u64, id) & 0x0000_FFFF_FFFF_FFFF);
+}
+
+fn hasPathLikeExt(tok: []const u8) bool {
+    const exts = [_][]const u8{
+        ".zig", ".py", ".md",   ".json", ".ts",   ".tsx",  ".js",  ".jsx",
+        ".txt", ".sh", ".toml", ".yaml", ".yml",  ".html", ".css", ".c",
+        ".h",   ".rs", ".go",   ".lock", ".conf",
+    };
+    for (exts) |ext| {
+        if (std.mem.endsWith(u8, tok, ext) and tok.len > ext.len) return true;
+    }
+    return false;
+}
+
+fn stripLineColSuffix(tok: []const u8) []const u8 {
+    var out = tok;
+    if (std.mem.indexOf(u8, out, "#L")) |idx| {
+        if (idx > 0) out = out[0..idx];
+    }
+    if (std.mem.lastIndexOfScalar(u8, out, ':')) |c1| {
+        if (c1 > 0 and c1 + 1 < out.len) {
+            var all_dig1 = true;
+            for (out[c1 + 1 ..]) |ch| {
+                if (!std.ascii.isDigit(ch)) {
+                    all_dig1 = false;
+                    break;
+                }
+            }
+            if (all_dig1) {
+                out = out[0..c1];
+                if (std.mem.lastIndexOfScalar(u8, out, ':')) |c2| {
+                    if (c2 > 0 and c2 + 1 < out.len) {
+                        var all_dig2 = true;
+                        for (out[c2 + 1 ..]) |ch| {
+                            if (!std.ascii.isDigit(ch)) {
+                                all_dig2 = false;
+                                break;
+                            }
+                        }
+                        if (all_dig2) out = out[0..c2];
+                    }
+                }
+            }
+        }
+    }
+    return out;
+}
+
+fn resolveCandidateTokenUri(
+    ca: std.mem.Allocator,
+    io_opt: ?std.Io,
+    workspace_abs: []const u8,
+    raw_tok: []const u8,
+) !?[]const u8 {
+    if (std.mem.startsWith(u8, raw_tok, "http://") or std.mem.startsWith(u8, raw_tok, "https://")) {
+        const after_scheme = if (std.mem.startsWith(u8, raw_tok, "https://")) raw_tok[8..] else raw_tok[7..];
+        if (after_scheme.len < 3) return null;
+        if (std.mem.indexOfScalar(u8, after_scheme, '.') == null and
+            !std.mem.startsWith(u8, after_scheme, "localhost"))
+        {
+            return null;
+        }
+        return try ca.dupe(u8, raw_tok);
+    }
+
+    if (std.mem.indexOf(u8, raw_tok, "://") != null) return null;
+    const io = io_opt orelse return null;
+    const clean = stripLineColSuffix(raw_tok);
+    if (clean.len < 2) return null;
+    if (clean[0] == '-' or clean[0] == '@') return null;
+    const has_slash = std.mem.indexOfScalar(u8, clean, '/') != null;
+    if (!has_slash and !hasPathLikeExt(clean)) return null;
+
+    if (clean[0] == '/') {
+        std.Io.Dir.accessAbsolute(io, clean, .{}) catch return null;
+        return try ca.print("file://{s}", .{clean});
+    }
+
+    if (workspace_abs.len == 0 or workspace_abs[0] != '/') return null;
+    const rel = if (std.mem.startsWith(u8, clean, "./")) clean[2..] else clean;
+    if (rel.len == 0 or std.mem.eql(u8, rel, ".")) return null;
+    const base = std.mem.trimEnd(u8, workspace_abs, "/");
+    const abs = try ca.print("{s}/{s}", .{ base, rel });
+    std.Io.Dir.accessAbsolute(io, abs, .{}) catch return null;
+    return try ca.print("file://{s}", .{abs});
+}
+
+fn trimTokenStartByte(c: u8) bool {
+    return c == '(' or c == '[' or c == '<' or c == '"' or c == '\'' or c == '`';
+}
+
+fn trimTokenEndByte(c: u8) bool {
+    return c == ')' or c == ']' or c == '>' or c == '"' or c == '\'' or c == '`' or
+        c == '.' or c == ',' or c == ';' or c == '!' or c == '?';
+}
+
+fn detectLinksInText(
+    ca: std.mem.Allocator,
+    io_opt: ?std.Io,
+    workspace_abs: []const u8,
+    text: []const u8,
+) ![]const DetectedLink {
+    if (text.len < 4) return &.{};
+    var out: std.ArrayList(DetectedLink) = .empty;
+    var i: usize = 0;
+    while (i < text.len) {
+        while (i < text.len and (text[i] == ' ' or text[i] == '\t' or text[i] == '\n' or text[i] == '\r')) : (i += 1) {}
+        if (i >= text.len) break;
+        const wstart = i;
+        while (i < text.len and text[i] != ' ' and text[i] != '\t' and text[i] != '\n' and text[i] != '\r') : (i += 1) {}
+        const wend = i;
+
+        var s = wstart;
+        var e = wend;
+        while (s < e and trimTokenStartByte(text[s])) : (s += 1) {}
+        while (e > s and trimTokenEndByte(text[e - 1])) : (e -= 1) {}
+        if (e <= s) continue;
+        // Strip trailing ':' unless URL scheme
+        while (e > s and text[e - 1] == ':') : (e -= 1) {}
+        if (e <= s) continue;
+
+        if (try resolveCandidateTokenUri(ca, io_opt, workspace_abs, text[s..e])) |uri| {
+            try out.append(ca, .{ .byte_start = s, .byte_end = e, .uri = uri });
+        }
+    }
+    return out.items;
+}
+
+fn enrichSpansWithAutoLinks(
+    ca: std.mem.Allocator,
+    io_opt: ?std.Io,
+    workspace_abs: []const u8,
+    spans: []const InlineSpan,
+) ![]InlineSpan {
+    if (spans.len == 0) return @constCast(spans);
+    var out: std.ArrayList(InlineSpan) = .empty;
+    for (spans) |sp| {
+        if (sp.uri.len > 0 or (sp.kind != .plain and sp.kind != .code) or sp.text.len < 4) {
+            try out.append(ca, sp);
+            continue;
+        }
+        const detected = try detectLinksInText(ca, io_opt, workspace_abs, sp.text);
+        if (detected.len == 0) {
+            try out.append(ca, sp);
+            continue;
+        }
+        var cur: usize = 0;
+        for (detected) |lk| {
+            if (lk.byte_start > cur) {
+                try out.append(ca, .{ .kind = sp.kind, .text = sp.text[cur..lk.byte_start] });
+            }
+            try out.append(ca, .{
+                .kind = if (sp.kind == .code) .code else .link_label,
+                .text = sp.text[lk.byte_start..lk.byte_end],
+                .uri = lk.uri,
+            });
+            cur = lk.byte_end;
+        }
+        if (cur < sp.text.len) {
+            try out.append(ca, .{ .kind = sp.kind, .text = sp.text[cur..] });
+        }
+    }
+    return out.items;
+}
+
 fn rebuildVisualRowCache(
     l0: std.mem.Allocator,
     state: *TuiAppState,
@@ -4254,6 +5089,7 @@ fn rebuildVisualRowCache(
     var has_active_shimmer = false;
 
     const now_ms = state.md.currentMs();
+    const ws_abs = state.workspaceAbs();
     const lines_slice = state.md.lines.items;
     const segs = state.md.thinking_segments.items;
     var turns: std.ArrayList(TurnSlice) = .empty;
@@ -4296,11 +5132,13 @@ fn rebuildVisualRowCache(
     const has_pending_thinking = state.md.line_buf.items.len > 0 and state.md.previewCurrentLine() == .thinking;
 
     for (turns.items) |t| {
-        const is_folded: bool = if (t.turn_num == 0) false else switch (state.turn_fold) {
+        const turn_fk = makeFoldKey(1, t.turn_num);
+        const default_turn_folded: bool = if (t.turn_num == 0) false else switch (state.turn_fold) {
             .off => false,
             .auto => t.turn_num + Layout.auto_fold_keep_recent_turns <= total_turns,
             .all => t.turn_num < total_turns,
         };
+        const is_folded: bool = if (t.turn_num == 0) false else (state.fold_overrides.get(turn_fk) orelse default_turn_folded);
         turn_meta[t.turn_num] = .{
             .first_row = visual_rows.items.len,
             .has_rows = true,
@@ -4325,43 +5163,62 @@ fn rebuildVisualRowCache(
                 try ca.print("▸ Turn {d}: {s} ({d} lines · {d} tools · Ctrl+T)", .{ t.turn_num, short_p, reply_lines, tool_count })
             else
                 try ca.print("▸ Turn {d}: {s} ({d} lines · Ctrl+T)", .{ t.turn_num, short_p, reply_lines });
-            try visual_rows.append(ca, .{ .vkind = .folded_turn, .turn_num = t.turn_num, .text = summary });
+            try visual_rows.append(ca, .{
+                .vkind = .folded_turn,
+                .turn_num = t.turn_num,
+                .fold_key = turn_fk,
+                .fold_is_folded = true,
+                .text = summary,
+            });
             continue;
         }
 
         var li: usize = t.start_li;
+        var expanded_act_until: usize = 0;
         while (li < t.end_li) {
             const ln = &lines_slice[li];
 
             // Collapse adjacent activity (thinking + tool blocks without intervening assistant output)
-            if (state.activity_group == .collapse and state.detail_level == .compact and isActivityLineKind(ln.kind)) {
-                var run_end = li + 1;
-                while (run_end < t.end_li and isActivityLineKind(lines_slice[run_end].kind)) : (run_end += 1) {}
-                const tail_pending_seg: ?usize = if (has_pending_thinking and t.turn_num == total_turns and run_end == lines_slice.len) blk: {
-                    consumed_pending_thinking = true;
-                    break :blk state.md.active_thinking_seg;
-                } else null;
-                const a_stats = summarizeActivityRange(lines_slice[li..run_end], segs, tail_pending_seg, now_ms);
-                const is_act = (a_stats.any_think_active or a_stats.running > 0);
-                if (is_act) has_active_shimmer = true;
-                const raw_hdr = try formatCollapsedActivityHeader(ca, a_stats);
-                const hdr = try truncateUtf8ToWidth(ca, raw_hdr, body_text_w);
-                const lvl: u8 = if (is_act) 0 else if (a_stats.failed > 0) 2 else 1;
-                try visual_rows.append(ca, .{
-                    .vkind = .activity_summary,
-                    .turn_num = t.turn_num,
-                    .level = lvl,
-                    .is_active = is_act,
-                    .text = hdr,
-                });
-                if (run_end < t.end_li) {
-                    const nxt = lines_slice[run_end];
-                    if (nxt.kind != .paragraph or nxt.text.len > 0) {
-                        try visual_rows.append(ca, .{ .vkind = .blank, .turn_num = t.turn_num });
+            if (isActivityLineKind(ln.kind)) {
+                const act_fk = makeFoldKey(2, li);
+                const default_act_collapse = (state.activity_group == .collapse and state.detail_level == .compact);
+                const act_override = if (li < expanded_act_until) false else state.fold_overrides.get(act_fk);
+                const act_collapsed = act_override orelse default_act_collapse;
+                if (act_collapsed) {
+                    var run_end = li + 1;
+                    while (run_end < t.end_li and isActivityLineKind(lines_slice[run_end].kind)) : (run_end += 1) {}
+                    const tail_pending_seg: ?usize = if (has_pending_thinking and t.turn_num == total_turns and run_end == lines_slice.len) blk: {
+                        consumed_pending_thinking = true;
+                        break :blk state.md.active_thinking_seg;
+                    } else null;
+                    const a_stats = summarizeActivityRange(lines_slice[li..run_end], segs, tail_pending_seg, now_ms);
+                    const is_act = (a_stats.any_think_active or a_stats.running > 0);
+                    if (is_act) has_active_shimmer = true;
+                    const raw_hdr = try formatCollapsedActivityHeader(ca, a_stats);
+                    const hdr = try truncateUtf8ToWidth(ca, raw_hdr, body_text_w);
+                    const lvl: u8 = if (is_act) 0 else if (a_stats.failed > 0) 2 else 1;
+                    try visual_rows.append(ca, .{
+                        .vkind = .activity_summary,
+                        .turn_num = t.turn_num,
+                        .level = lvl,
+                        .is_active = is_act,
+                        .fold_key = act_fk,
+                        .fold_is_folded = true,
+                        .text = hdr,
+                    });
+                    if (run_end < t.end_li) {
+                        const nxt = lines_slice[run_end];
+                        if (nxt.kind != .paragraph or nxt.text.len > 0) {
+                            try visual_rows.append(ca, .{ .vkind = .blank, .turn_num = t.turn_num });
+                        }
                     }
+                    li = run_end;
+                    continue;
+                } else if (li >= expanded_act_until) {
+                    var run_end = li + 1;
+                    while (run_end < t.end_li and isActivityLineKind(lines_slice[run_end].kind)) : (run_end += 1) {}
+                    expanded_act_until = run_end;
                 }
-                li = run_end;
-                continue;
             }
 
             // Group A: contiguous .thinking run
@@ -4373,7 +5230,9 @@ fn rebuildVisualRowCache(
                     break :blk state.md.active_thinking_seg;
                 } else null;
                 const t_stats = summarizeActivityRange(lines_slice[li..run_end], segs, tail_pending_seg, now_ms);
-                const folded_think = (state.detail_level != .verbose and state.activity_group != .expand);
+                const think_fk = makeFoldKey(3, li);
+                const default_folded_think = (state.detail_level != .verbose and state.activity_group != .expand);
+                const folded_think = state.fold_overrides.get(think_fk) orelse default_folded_think;
                 const raw_hdr = try formatThinkingHeader(ca, t_stats, folded_think, false);
                 const hdr = try truncateUtf8ToWidth(ca, raw_hdr, body_text_w);
                 if (t_stats.any_think_active) has_active_shimmer = true;
@@ -4381,6 +5240,8 @@ fn rebuildVisualRowCache(
                     .vkind = .thinking_header,
                     .turn_num = t.turn_num,
                     .is_active = t_stats.any_think_active,
+                    .fold_key = think_fk,
+                    .fold_is_folded = folded_think,
                     .text = hdr,
                 });
                 if (!folded_think) {
@@ -4412,7 +5273,7 @@ fn rebuildVisualRowCache(
                 continue;
             }
 
-            // Group B0: tool header + contiguous .tool_output run (respects detail_level & activity_group)
+            // Group B0: tool header + contiguous .tool_output run (respects tui.view & local fold_overrides)
             if (ln.kind == .tool_running or ln.kind == .tool_ok or ln.kind == .tool_err) {
                 var out_end = li + 1;
                 while (out_end < t.end_li and lines_slice[out_end].kind == .tool_output) : (out_end += 1) {}
@@ -4423,7 +5284,10 @@ fn rebuildVisualRowCache(
                     else => 2,
                 };
                 if (st_lvl == 0) has_active_shimmer = true;
-                const expand_outputs = (state.detail_level != .compact or state.activity_group == .expand);
+                const tool_fk = makeFoldKey(4, li);
+                const default_tool_folded = (state.detail_level == .compact and state.activity_group != .expand);
+                const tool_folded = state.fold_overrides.get(tool_fk) orelse default_tool_folded;
+                const expand_outputs = !tool_folded;
                 const name_duped = try ca.dupe(u8, ln.text);
                 const hdr_text = if (!expand_outputs and out_count > 0)
                     try ca.print("{s} ({d} {s} · Ctrl+O)", .{ name_duped, out_count, if (out_count == 1) "line" else "lines" })
@@ -4434,11 +5298,14 @@ fn rebuildVisualRowCache(
                     .turn_num = t.turn_num,
                     .level = st_lvl,
                     .is_active = (st_lvl == 0),
+                    .fold_key = tool_fk,
+                    .fold_is_folded = tool_folded,
                     .text = hdr_text,
                 });
 
                 if (expand_outputs and out_count > 0) {
-                    const show_limit: usize = if (state.detail_level == .verbose)
+                    const explicit_expanded = (state.fold_overrides.get(tool_fk) == false);
+                    const show_limit: usize = if (state.detail_level == .verbose or explicit_expanded)
                         out_count
                     else
                         @min(out_count, Layout.normal_tool_preview_lines);
@@ -4447,10 +5314,11 @@ fn rebuildVisualRowCache(
                         const o_owned = try ca.dupe(u8, oln.text);
                         const wrapped = try wrapTextToWidth(ca, o_owned, out_w);
                         for (wrapped) |chunk| {
-                            try visual_rows.append(ca, .{ .vkind = .tool_output, .turn_num = t.turn_num, .text = chunk });
+                            const olinks = try detectLinksInText(ca, state.io_opt, ws_abs, chunk);
+                            try visual_rows.append(ca, .{ .vkind = .tool_output, .turn_num = t.turn_num, .text = chunk, .links = olinks });
                         }
                     }
-                    if (state.detail_level != .verbose and out_count > Layout.normal_tool_preview_lines) {
+                    if (!explicit_expanded and state.detail_level != .verbose and out_count > Layout.normal_tool_preview_lines) {
                         const more_msg = try ca.print("… (+{d} more lines · Ctrl+O)", .{out_count - Layout.normal_tool_preview_lines});
                         try visual_rows.append(ca, .{ .vkind = .tool_output, .turn_num = t.turn_num, .text = more_msg });
                     }
@@ -4493,11 +5361,15 @@ fn rebuildVisualRowCache(
                     const u_w: usize = @max(@as(usize, 6), @as(usize, card_w) -| 4);
                     const wrapped = try wrapTextToWidth(ca, raw_msg, u_w);
                     for (wrapped, 0..) |chunk, ci| {
+                        const ulinks = try detectLinksInText(ca, state.io_opt, ws_abs, chunk);
                         try visual_rows.append(ca, .{
                             .vkind = .user_message,
                             .turn_num = t.turn_num,
+                            .fold_key = if (t.turn_num > 0 and li == t.start_li and ci == 0) turn_fk else null,
+                            .fold_is_folded = false,
                             .prefix = if (is_first and ci == 0) "> " else "  ",
                             .text = chunk,
+                            .links = ulinks,
                         });
                     }
                 },
@@ -4508,7 +5380,8 @@ fn rebuildVisualRowCache(
                         const t_owned = try ca.dupe(u8, ln.text);
                         const wrapped = try wrapTextToWidth(ca, t_owned, out_w);
                         for (wrapped) |chunk| {
-                            try visual_rows.append(ca, .{ .vkind = .tool_output, .turn_num = t.turn_num, .text = chunk });
+                            const olinks = try detectLinksInText(ca, state.io_opt, ws_abs, chunk);
+                            try visual_rows.append(ca, .{ .vkind = .tool_output, .turn_num = t.turn_num, .text = chunk, .links = olinks });
                         }
                     }
                 },
@@ -4538,7 +5411,7 @@ fn rebuildVisualRowCache(
                     const pfx_len: usize = if (lvl == 1) 2 else 0;
                     const h_w: usize = @max(@as(usize, 8), body_text_w -| pfx_len);
                     const h_owned = try ca.dupe(u8, ln.text);
-                    const spans = try parseInlineMarkdown(ca, h_owned);
+                    const spans = try enrichSpansWithAutoLinks(ca, state.io_opt, ws_abs, try parseInlineMarkdown(ca, h_owned));
                     const wrows = try wrapSpansToWidth(ca, spans, h_w);
                     for (wrows, 0..) |srow, ci| {
                         try visual_rows.append(ca, .{
@@ -4554,7 +5427,7 @@ fn rebuildVisualRowCache(
                 .blockquote => {
                     const bq_w: usize = @max(@as(usize, 8), body_text_w -| 2);
                     const bq_owned = try ca.dupe(u8, ln.text);
-                    const spans = try parseInlineMarkdown(ca, bq_owned);
+                    const spans = try enrichSpansWithAutoLinks(ca, state.io_opt, ws_abs, try parseInlineMarkdown(ca, bq_owned));
                     const wrows = try wrapSpansToWidth(ca, spans, bq_w);
                     for (wrows) |srow| {
                         try visual_rows.append(ca, .{ .vkind = .blockquote, .turn_num = t.turn_num, .prefix = "│ ", .spans = srow });
@@ -4567,7 +5440,7 @@ fn rebuildVisualRowCache(
                     const item_w: usize = @max(@as(usize, 8), body_text_w -| marker_cols);
                     const cont_spaces = try ca.alloc(u8, marker_cols);
                     @memset(cont_spaces, ' ');
-                    const spans = try parseInlineMarkdown(ca, split_res.body);
+                    const spans = try enrichSpansWithAutoLinks(ca, state.io_opt, ws_abs, try parseInlineMarkdown(ca, split_res.body));
                     const wrows = try wrapSpansToWidth(ca, spans, item_w);
                     for (wrows, 0..) |srow, ci| {
                         try visual_rows.append(ca, .{
@@ -4583,7 +5456,7 @@ fn rebuildVisualRowCache(
                         try visual_rows.append(ca, .{ .vkind = .blank, .turn_num = t.turn_num });
                     } else {
                         const p_owned = try ca.dupe(u8, ln.text);
-                        const spans = try parseInlineMarkdown(ca, p_owned);
+                        const spans = try enrichSpansWithAutoLinks(ca, state.io_opt, ws_abs, try parseInlineMarkdown(ca, p_owned));
                         const wrows = try wrapSpansToWidth(ca, spans, body_text_w);
                         for (wrows) |srow| {
                             try visual_rows.append(ca, .{ .vkind = .paragraph, .turn_num = t.turn_num, .spans = srow });
@@ -4608,13 +5481,31 @@ fn rebuildVisualRowCache(
                 }
                 const is_act = p_stats.any_think_active or state.md.in_thinking;
                 if (is_act) has_active_shimmer = true;
-                if (state.activity_group == .collapse and state.detail_level == .compact) {
+                const pend_act_fk = makeFoldKey(2, lines_slice.len);
+                const pend_act_collapsed = state.fold_overrides.get(pend_act_fk) orelse (state.activity_group == .collapse and state.detail_level == .compact);
+                if (pend_act_collapsed) {
                     const hdr = try truncateUtf8ToWidth(ca, try formatCollapsedActivityHeader(ca, p_stats), body_text_w);
-                    try visual_rows.append(ca, .{ .vkind = .activity_summary, .turn_num = total_turns, .level = 0, .is_active = is_act, .text = hdr });
+                    try visual_rows.append(ca, .{
+                        .vkind = .activity_summary,
+                        .turn_num = total_turns,
+                        .level = 0,
+                        .is_active = is_act,
+                        .fold_key = pend_act_fk,
+                        .fold_is_folded = true,
+                        .text = hdr,
+                    });
                 } else {
-                    const folded_think = (state.detail_level != .verbose and state.activity_group != .expand);
+                    const pend_think_fk = makeFoldKey(3, lines_slice.len);
+                    const folded_think = state.fold_overrides.get(pend_think_fk) orelse (state.detail_level != .verbose and state.activity_group != .expand);
                     const hdr = try truncateUtf8ToWidth(ca, try formatThinkingHeader(ca, p_stats, folded_think, true), body_text_w);
-                    try visual_rows.append(ca, .{ .vkind = .thinking_header, .turn_num = total_turns, .is_active = is_act, .text = hdr });
+                    try visual_rows.append(ca, .{
+                        .vkind = .thinking_header,
+                        .turn_num = total_turns,
+                        .is_active = is_act,
+                        .fold_key = pend_think_fk,
+                        .fold_is_folded = folded_think,
+                        .text = hdr,
+                    });
                     if (!folded_think) {
                         const wrapped = try wrapTextToWidth(ca, raw_p, @max(@as(usize, 8), body_text_w -| 2));
                         for (wrapped) |chunk| {
@@ -4642,7 +5533,7 @@ fn rebuildVisualRowCache(
                     .blockquote => if (ptrim.len > 1) std.mem.trimStart(u8, ptrim[1..], " ") else "",
                     else => raw_p,
                 };
-                const spans = try parseInlineMarkdown(ca, ptext);
+                const spans = try enrichSpansWithAutoLinks(ca, state.io_opt, ws_abs, try parseInlineMarkdown(ca, ptext));
                 const wrows = try wrapSpansToWidth(ca, spans, body_text_w);
                 for (wrows) |srow| {
                     switch (pend_kind) {
@@ -4738,14 +5629,14 @@ fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *vaxis
     var ptok_buf: [24]u8 = undefined;
     var wtok_buf: [24]u8 = undefined;
     const bot_right = if (state.prompt_tokens > 0)
-        try fa.print("ctx {s}/{s} · KV {d}% · {d} tok/s ", .{
+        try fa.print("ctx {s}/{s} · cache {d}% · {d} tok/s ", .{
             formatCompactTokens(&ptok_buf, state.prompt_tokens),
             formatCompactTokens(&wtok_buf, state.active_context_window),
             state.kv_pct,
             state.tok_per_sec,
         })
     else
-        try fa.print("ctx {d}% · KV {d}% · {d} tok/s ", .{
+        try fa.print("ctx {d}% · cache {d}% · {d} tok/s ", .{
             state.ctx_pct,
             state.kv_pct,
             state.tok_per_sec,
@@ -4812,8 +5703,26 @@ fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *vaxis
         }, .{ .row_offset = comp_r });
 
         if (state.composer.items.len == 0 and lidx == 0) {
+            const raw_placeholder: []const u8 = if (state.pending_question) |pq|
+                (if (pq.other_active)
+                    "Type custom answer · Enter submit · Esc back"
+                else if (pq.multi_select)
+                    "↑/↓ move · Space toggle · Enter submit · Esc cancel"
+                else
+                    "↑/↓ select · Enter confirm · Esc cancel")
+            else if (state.pending_approval) |ap|
+                (if (ap.deny_note_active)
+                    "Type denial reason · Enter deny · Esc back"
+                else
+                    "↑/↓ select · y allow · a session · n deny · d note · Enter")
+            else if (state.panel.open) switch (state.panel.tab) {
+                .config => "↑/↓ select · ←/→ change · Enter edit · r refresh · Tab switch · Esc close",
+                .jobs => "↑/↓ select · x kill -pgid · r refresh · Tab switch · Esc close",
+                .context, .status, .help => "↑/↓ scroll · Tab switch · 1-5 jump · Esc close",
+            } else "Enter send · Shift/Alt+Enter newline · / cmd · @ ref · Ctrl+P panel";
+            const shown_ph = try truncateUtf8ToWidth(fa, raw_placeholder, text_avail_cols);
             _ = comp_win.printSegment(.{
-                .text = "Enter send · Shift/Alt+Enter newline · / cmd · @ ref · Ctrl+P panel",
+                .text = shown_ph,
                 .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_card },
             }, .{ .row_offset = 0, .col_offset = Layout.composer_prompt_cols });
             cursor_vis_row = 0;
@@ -4845,16 +5754,16 @@ fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *vaxis
     }
 
     // Hardware beam cursor (DECSCUSR 5) positioned by display width inside adaptive composer
-    if (!state.panel.open and !state.queue.focused) {
+    if (!state.panel.open and !state.queue.focused and state.pending_approval == null and state.pending_question == null) {
         comp_win.showCursor(cursor_vis_col, cursor_vis_row);
         comp_win.setCursorShape(.beam_blink);
     } else {
         win.hideCursor();
     }
 
-    // Check optional compact strip above composer (tool approval OR queued prompt preview)
-    const has_strip: bool = (!state.panel.open) and
-        (state.pending_approval != null or (state.queue.items.items.len > 0 and win.height >= Layout.panel_min_screen_height));
+    // Check optional compact strip above composer (queued prompt preview)
+    const has_strip: bool = (!state.panel.open and state.pending_approval == null and state.pending_question == null) and
+        (state.queue.items.items.len > 0 and win.height >= Layout.panel_min_screen_height);
     const strip_rows: u16 = if (has_strip) 1 else 0;
     const overlay_base_from_bottom = composer_chrome_from_bottom + strip_rows;
 
@@ -4862,13 +5771,7 @@ fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *vaxis
         const strip_y: i17 = @intCast(win.height - composer_chrome_from_bottom - 1);
         const strip_win = win.child(.{ .x_off = @intCast(margin_x), .y_off = strip_y, .width = comp_w, .height = 1 });
         strip_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.barStyle() });
-        if (state.pending_approval) |ap| {
-            const msg = try fa.print(" ! Approve {s}?  [y] allow once  [a] allow session  [n] deny", .{ap.toolName()});
-            _ = strip_win.printSegment(.{
-                .text = msg,
-                .style = .{ .fg = tokens.warn, .bg = tokens.bg_surface, .bold = true },
-            }, .{});
-        } else if (state.queue.items.items.len > 0) {
+        if (state.queue.items.items.len > 0) {
             const q_sel = state.queue.viewport.selected;
             const first_item = state.queue.items.items[@min(q_sel, state.queue.items.items.len - 1)];
             const qmsg = try fa.print(" Q[{d}] ({s}) {s}  |  Ctrl+Q focus · Tab mode · Enter edit", .{
@@ -4887,10 +5790,17 @@ fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *vaxis
     }
 
     // 4. Visual-row wrapped Markdown timeline area (cache_arena backed + viewport draw only)
+    for (&state.visible_hits) |*vh| vh.clear();
+    state.visible_hit_top_y = Layout.top_bar_rows;
+    state.visible_hit_rows = 0;
+    state.visible_body_x0 = margin_x;
+    state.visible_body_x1 = margin_x +| comp_w;
+
     var has_visible_shimmer = false;
     const body_h: u16 = if (win.height > dynamic_chrome_rows + strip_rows) win.height - (dynamic_chrome_rows + strip_rows) else 0;
     if (body_h > 0) {
         state.last_body_rows = body_h;
+        state.visible_hit_rows = @min(@as(usize, body_h), state.visible_hits.len);
         const body = win.child(.{ .x_off = 0, .y_off = Layout.top_bar_rows, .width = win.width, .height = body_h });
         const card_x: u16 = margin_x;
         const card_w: u16 = comp_w;
@@ -4907,6 +5817,7 @@ fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *vaxis
             .detail_level = state.detail_level,
             .turn_fold = state.turn_fold,
             .activity_group = state.activity_group,
+            .fold_override_gen = state.fold_override_gen,
             .active_thinking_tenth = active_thinking_tenth,
             .valid = true,
         };
@@ -4977,6 +5888,11 @@ fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *vaxis
         }) {
             const vr = visual_rows[idx];
             if (vr.is_active) has_visible_shimmer = true;
+            const hit_opt: ?*VisibleRowHit = if (row < state.visible_hits.len) &state.visible_hits[row] else null;
+            if (hit_opt) |hp| {
+                hp.fold_key = vr.fold_key;
+                hp.fold_is_folded = vr.fold_is_folded;
+            }
             switch (vr.vkind) {
                 .blank => {},
                 .folded_turn => {
@@ -4994,10 +5910,18 @@ fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *vaxis
                         .text = vr.prefix,
                         .style = .{ .fg = tokens.accent, .bg = tokens.bg_card, .bold = true },
                     }, .{ .col_offset = 1 });
-                    _ = row_win.printSegment(.{
-                        .text = vr.text,
-                        .style = .{ .fg = tokens.fg_primary, .bg = tokens.bg_card, .bold = true },
-                    }, .{ .col_offset = 3 });
+                    renderTextWithDetectedLinks(
+                        row_win,
+                        vr.text,
+                        vr.links,
+                        .{ .fg = tokens.fg_primary, .bg = tokens.bg_card, .bold = true },
+                        tokens.accent,
+                        0,
+                        3,
+                        card_w,
+                        card_x,
+                        hit_opt,
+                    );
                 },
                 .activity_summary => {
                     const st_fg = if (vr.level == 2) tokens.err else if (vr.is_active) tokens.fg_secondary else tokens.fg_muted;
@@ -5058,10 +5982,18 @@ fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *vaxis
                         .text = "   │ ",
                         .style = .{ .fg = tokens.border, .bg = tokens.bg_surface },
                     }, .{});
-                    _ = row_win.printSegment(.{
-                        .text = vr.text,
-                        .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_surface },
-                    }, .{ .col_offset = 5 });
+                    renderTextWithDetectedLinks(
+                        row_win,
+                        vr.text,
+                        vr.links,
+                        .{ .fg = tokens.fg_muted, .bg = tokens.bg_surface },
+                        tokens.accent,
+                        0,
+                        5,
+                        card_w,
+                        card_x,
+                        hit_opt,
+                    );
                 },
                 .code_open => {
                     const row_win = body.child(.{ .x_off = @intCast(card_x), .y_off = @intCast(row), .width = card_w, .height = 1 });
@@ -5116,7 +6048,7 @@ fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *vaxis
                         .fg = hfg,
                         .bg = tokens.bg_canvas,
                         .bold = true,
-                    }, row, hcol);
+                    }, row, hcol, hit_opt);
                 },
                 .hr => {
                     const rule_len: usize = @min(body_text_w, 60);
@@ -5138,14 +6070,14 @@ fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *vaxis
                         .fg = tokens.fg_secondary,
                         .bg = tokens.bg_canvas,
                         .italic = true,
-                    }, row, card_x + body.gwidth(vr.prefix));
+                    }, row, card_x + body.gwidth(vr.prefix), hit_opt);
                 },
                 .list_item => {
                     _ = body.printSegment(.{
                         .text = vr.prefix,
                         .style = .{ .fg = tokens.accent, .bg = tokens.bg_canvas, .bold = true },
                     }, .{ .row_offset = row, .col_offset = card_x });
-                    try renderWrappedSpansRow(fa, body, win.width, tokens, vr.spans, tokens.primaryStyle(), row, card_x + body.gwidth(vr.prefix));
+                    try renderWrappedSpansRow(fa, body, win.width, tokens, vr.spans, tokens.primaryStyle(), row, card_x + body.gwidth(vr.prefix), hit_opt);
                 },
                 .table_sep => {
                     _ = body.printSegment(.{
@@ -5162,7 +6094,7 @@ fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *vaxis
                     _ = body.printSegment(.{ .text = vr.text, .style = t_style }, .{ .row_offset = row, .col_offset = card_x });
                 },
                 .paragraph => {
-                    try renderWrappedSpansRow(fa, body, win.width, tokens, vr.spans, tokens.primaryStyle(), row, card_x);
+                    try renderWrappedSpansRow(fa, body, win.width, tokens, vr.spans, tokens.primaryStyle(), row, card_x, hit_opt);
                 },
             }
         }
@@ -5343,7 +6275,6 @@ fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *vaxis
                     .effort => state.activeEffortStr(),
                     .provider_base_url => state.activeBaseUrl(),
                     .provider_api_key => if (state.has_api_key) DefaultStrings.redacted_key else DefaultStrings.unset_key,
-                    .model_caps => state.capsSummary(),
                     else => f.value(),
                 } else f.value();
                 const src_tag: []const u8 = if (fid == .effort and !state.active_supports_reasoning)
@@ -5367,45 +6298,137 @@ fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *vaxis
                         tokens.barStyle(),
                 }, .{ .row_offset = @intCast(1 + r) });
             }
+        } else if (state.panel.tab == .jobs) {
+            state.panel.jobs_vp.total_items = state.jobs.items.len;
+            state.panel.jobs_vp.ensureVisible(if (rows > 1) rows - 1 else 1);
+            _ = panel_win.printSegment(.{
+                .text = "  ID   PGID     STATUS    ELAPSED   COMMAND",
+                .style = .{ .fg = tokens.accent, .bg = tokens.bg_surface, .bold = true },
+            }, .{ .row_offset = 1 });
+            if (state.jobs.items.len == 0) {
+                _ = panel_win.printSegment(.{
+                    .text = "  (no background -pgid jobs — press r to refresh)",
+                    .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_surface },
+                }, .{ .row_offset = 2 });
+            } else {
+                const job_rows = if (rows > 1) rows - 1 else 1;
+                var r: usize = 0;
+                while (r < job_rows and state.panel.jobs_vp.scroll_offset + r < state.jobs.items.len) : (r += 1) {
+                    const jidx = state.panel.jobs_vp.scroll_offset + r;
+                    const job = state.jobs.items[jidx];
+                    const is_sel = (jidx == state.panel.jobs_vp.selected);
+                    var dur_buf: [24]u8 = undefined;
+                    const dur_s = formatDurationCompact(&dur_buf, job.elapsed_ms);
+                    var st_buf: [16]u8 = undefined;
+                    const st_s: []const u8 = if (job.running) "running" else blk: {
+                        var sw: std.Io.Writer = .fixed(&st_buf);
+                        sw.print("exit:{d}", .{job.exit_code}) catch {};
+                        break :blk st_buf[0..sw.end];
+                    };
+                    const cmd_raw = if (job.command.len > 0) job.command else job.label;
+                    const cmd_budget: usize = @max(@as(usize, 8), @as(usize, panel_win.width) -| 38);
+                    const cmd_short = try truncateUtf8ToWidth(fa, cmd_raw, cmd_budget);
+                    const jline = try fa.print(" {s} #{d:<3} {d:<7}  {s:<8}  {s:<7}  {s}", .{
+                        if (is_sel) "▸" else " ",
+                        job.id,
+                        job.pgid,
+                        st_s,
+                        dur_s,
+                        cmd_short,
+                    });
+                    _ = panel_win.printSegment(.{
+                        .text = jline,
+                        .style = if (is_sel)
+                            .{ .fg = tokens.fg_primary, .bg = tokens.selection_bg, .bold = true }
+                        else
+                            tokens.barStyle(),
+                    }, .{ .row_offset = @intCast(2 + r) });
+                }
+            }
         } else {
-            const ctx_lines = [3][]const u8{
-                try fa.print(" Window: {d} tokens ({d}% used) | {s} | effort: {s}", .{
-                    state.active_context_window,
+            var ptok_b: [24]u8 = undefined;
+            var ctok_b: [24]u8 = undefined;
+            var wtok_b: [24]u8 = undefined;
+            var win_bar_b: [48]u8 = undefined;
+            var cache_bar_b: [48]u8 = undefined;
+            const win_bar = formatProgressBar(&win_bar_b, state.ctx_pct, 12);
+            const cache_bar = formatProgressBar(&cache_bar_b, state.kv_pct, 12);
+            const ctx_lines = [6][]const u8{
+                "  ── Context & Cache Telemetry ──",
+                try fa.print("  Window  [{s}] {d:>3}%  {s} / {s} tok", .{
+                    win_bar,
                     state.ctx_pct,
+                    formatCompactTokens(&ptok_b, state.prompt_tokens),
+                    formatCompactTokens(&wtok_b, state.active_context_window),
+                }),
+                try fa.print("  Cache   [{s}] {d:>3}%  {s} cached (cache hit rate)", .{
+                    cache_bar,
+                    state.kv_pct,
+                    formatCompactTokens(&ctok_b, state.cached_tokens),
+                }),
+                try fa.print("  Model   {s} · effort {s} · {s}", .{
                     state.activeModel(),
                     state.activeEffortStr(),
+                    state.capsSummary(),
                 }),
-                try fa.print(" Tokens: prompt {d} | cached {d} (KV {d}%) | out {d} | {d} tok/s", .{
-                    state.prompt_tokens,
-                    state.cached_tokens,
-                    state.kv_pct,
+                try fa.print("  Output  {d} tok · {d} tok/s · branch #{d}", .{
                     state.completion_tokens,
                     state.tok_per_sec,
+                    state.branch_generation,
                 }),
-                " Stage A: 80% prune | Stage B: 9-section /compact [focus] + <=6K rehydrate",
+                "  Policy  Stage A: 80% prune · Stage B: 9-section /compact [focus] + <=6K",
+            };
+            const status_lines = [8][]const u8{
+                "  ── Runtime ──",
+                "  Engine  zbit 0.1.0 (zig 0.17.1) · serve connected via UnixSocketPair",
+                try fa.print("  State   {s} · running:{} · theme:{s} · view:{s}", .{
+                    if (state.trusted) "trusted workspace" else "untrusted workspace",
+                    state.is_running,
+                    @tagName(state.panel.currentTheme()),
+                    @tagName(state.view_mode),
+                }),
+                "  ── Safety & Storage ──",
+                try fa.print("  Policy  permissions={s} · wal.fsync_mode=full_barrier (policy)", .{
+                    state.panel.currentPerm(),
+                }),
+                "  ── Renderer ──",
+                try fa.print("  Cache   VisualRowCache hits={d} misses={d} last={d}B", .{
+                    state.row_cache.hits,
+                    state.row_cache.misses,
+                    state.row_cache.last_build_bytes,
+                }),
+                "  TTY     0 inference probes · DECSCUSR 5 beam cursor · OSC 8/22 links active",
+            };
+            const help_lines = [9][]const u8{
+                "  ── Keybindings ──",
+                "  Ctrl+P        Toggle Config/Data panel       Ctrl+O      Cycle view (compact/normal/verbose)",
+                "  Ctrl+T        Cycle turn fold mode           Shift+Tab   Cycle permissions (ask/auto/full)",
+                "  Alt+E         Cycle reasoning effort         Ctrl+Q      Focus running message queue",
+                "  Click         Toggle block/turn fold         Ctrl+Click  Open URL / file with system app",
+                "  ── Slash Commands ──",
+                "  /model        Switch or refresh models       /thinking   Set reasoning effort",
+                "  /permissions  Set ask / auto / full-access   /context    Inspect window & cache% metrics",
+                "  /jobs /status Inspect jobs or runtime cards  /compact    Run 9-section /new /fork /quit",
             };
             const ro_lines: []const []const u8 = switch (state.panel.tab) {
                 .context => &ctx_lines,
-                .jobs => &.{" No active background -pgid jobs"},
-                .status => &.{
-                    " zbit 0.1.0 (zig 0.17.1) | serve connected via UnixSocketPair",
-                    " 0 inference probes | DECSCUSR 5 beam cursor | 2-col margin",
-                },
-                .help => &.{
-                    " Model:   /model /thinking(/effort) /permissions /config /theme",
-                    " Session: /new /resume /fork(/rewind) /compact [focus] /rename /export",
-                    " Inspect: /context /diff /jobs /status /trust",
-                    " Utils:   /reload /copy /help /quit | Ctrl+O detail | Ctrl+T fold",
-                    " Keys:    Ctrl+P panel | Tab queue/group | @<skill|file> ref",
-                },
-                .config => &.{},
+                .status => &status_lines,
+                .help => &help_lines,
+                .config, .jobs => &.{},
             };
             state.panel.readonly_vp.total_items = ro_lines.len;
             state.panel.readonly_vp.ensureVisible(rows);
             var r: usize = 0;
             while (r < rows and state.panel.readonly_vp.scroll_offset + r < ro_lines.len) : (r += 1) {
                 const line = ro_lines[state.panel.readonly_vp.scroll_offset + r];
-                _ = panel_win.printSegment(.{ .text = line, .style = tokens.barStyle() }, .{ .row_offset = @intCast(1 + r) });
+                const is_hdr = std.mem.indexOf(u8, line, "──") != null;
+                _ = panel_win.printSegment(.{
+                    .text = line,
+                    .style = if (is_hdr)
+                        .{ .fg = tokens.accent, .bg = tokens.bg_surface, .bold = true }
+                    else
+                        tokens.barStyle(),
+                }, .{ .row_offset = @intCast(1 + r) });
             }
         }
 
@@ -5417,7 +6440,188 @@ fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *vaxis
         }, .{ .row_offset = slot_row, .col_offset = 1 });
     }
 
+    // 7. Centered interactive modals (Approval/Escalation and ask_user_question)
+    if (state.pending_question) |pq| {
+        try renderQuestionModal(fa, win, tokens, &pq);
+    } else if (state.pending_approval) |ap| {
+        try renderApprovalModal(fa, win, tokens, &ap);
+    }
+
     try vx.render(tty_w);
+}
+
+fn formatProgressBar(buf: []u8, pct: u32, width: usize) []const u8 {
+    const w = @min(width, buf.len / 3);
+    const clamped = @min(@as(u32, 100), pct);
+    const filled: usize = (@as(usize, clamped) * w + 50) / 100;
+    var pos: usize = 0;
+    for (0..w) |idx| {
+        const ch: []const u8 = if (idx < filled) "█" else "░";
+        @memcpy(buf[pos .. pos + 3], ch);
+        pos += 3;
+    }
+    return buf[0..pos];
+}
+
+fn renderApprovalModal(
+    fa: std.mem.Allocator,
+    win: vaxis.Window,
+    tokens: ThemeTokens,
+    ap: *const PendingApproval,
+) !void {
+    if (win.width < 28 or win.height < 10) return;
+    const modal_w: u16 = @intCast(@min(@as(usize, 68), @max(@as(usize, 28), win.width -| 4)));
+    const modal_h: u16 = @intCast(@min(@as(usize, if (ap.deny_note_active) 13 else 12), win.height -| 2));
+    const mx: i17 = @intCast((win.width - modal_w) / 2);
+    const my: i17 = @intCast((win.height - modal_h) / 2);
+    const border_fg = if (ap.is_escalation) tokens.err else tokens.warn;
+    const mwin = win.child(.{
+        .x_off = mx,
+        .y_off = my,
+        .width = modal_w,
+        .height = modal_h,
+        .border = .{ .where = .all, .style = .{ .fg = border_fg, .bg = tokens.bg_surface } },
+    });
+    mwin.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.barStyle() });
+    const inner_w: usize = @max(@as(usize, 12), @as(usize, modal_w) -| 4);
+
+    const title = if (ap.is_escalation) " ⚠ Escalation Required" else " ? Approval Required";
+    _ = mwin.printSegment(.{
+        .text = title,
+        .style = .{ .fg = border_fg, .bg = tokens.bg_surface, .bold = true },
+    }, .{ .row_offset = 0 });
+
+    const tool_line = try fa.print(" Tool:   {s}", .{ap.toolName()});
+    _ = mwin.printSegment(.{
+        .text = try truncateUtf8ToWidth(fa, tool_line, inner_w),
+        .style = .{ .fg = tokens.fg_primary, .bg = tokens.bg_surface, .bold = true },
+    }, .{ .row_offset = 1 });
+
+    var cur_row: u16 = 2;
+    if (ap.argsSummary().len > 0) {
+        const arg_line = try fa.print(" Target: {s}", .{ap.argsSummary()});
+        _ = mwin.printSegment(.{
+            .text = try truncateUtf8ToWidth(fa, arg_line, inner_w),
+            .style = tokens.barStyle(),
+        }, .{ .row_offset = cur_row });
+        cur_row += 1;
+    }
+    if (ap.reasonSlice().len > 0) {
+        const reason_line = try fa.print(" Reason: {s}", .{ap.reasonSlice()});
+        _ = mwin.printSegment(.{
+            .text = try truncateUtf8ToWidth(fa, reason_line, inner_w),
+            .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_surface, .italic = true },
+        }, .{ .row_offset = cur_row });
+        cur_row += 1;
+    }
+
+    const actions = [4][]const u8{
+        "[y] Allow once",
+        "[a] Allow for session",
+        "[n] Deny",
+        "[d] Deny with note...",
+    };
+    cur_row += 1;
+    for (actions, 0..) |act_lbl, idx| {
+        if (cur_row + 2 >= modal_h) break;
+        const is_sel = (idx == ap.selected_opt);
+        const line = try fa.print(" {s} {s}", .{ if (is_sel) "▸" else " ", act_lbl });
+        _ = mwin.printSegment(.{
+            .text = try truncateUtf8ToWidth(fa, line, inner_w),
+            .style = if (is_sel)
+                .{ .fg = tokens.fg_primary, .bg = tokens.selection_bg, .bold = true }
+            else
+                tokens.barStyle(),
+        }, .{ .row_offset = cur_row });
+        cur_row += 1;
+    }
+    if (ap.deny_note_active and cur_row + 2 < modal_h) {
+        const nline = try fa.print(" Note: [{s}|]", .{ap.denyNote()});
+        _ = mwin.printSegment(.{
+            .text = try truncateUtf8ToWidth(fa, nline, inner_w),
+            .style = .{ .fg = tokens.accent, .bg = tokens.bg_card, .bold = true },
+        }, .{ .row_offset = cur_row });
+    }
+}
+
+fn renderQuestionModal(
+    fa: std.mem.Allocator,
+    win: vaxis.Window,
+    tokens: ThemeTokens,
+    pq: *const PendingQuestion,
+) !void {
+    if (win.width < 28 or win.height < 10) return;
+    const modal_w: u16 = @intCast(@min(@as(usize, 68), @max(@as(usize, 28), win.width -| 4)));
+    const inner_w: usize = @max(@as(usize, 12), @as(usize, modal_w) -| 6);
+    const q_lines = try wrapTextToWidth(fa, pq.questionText(), inner_w);
+    const desired_h: usize = 5 + q_lines.len + pq.options.items.len + 1;
+    const modal_h: u16 = @intCast(@min(desired_h, win.height -| 2));
+    const mx: i17 = @intCast((win.width - modal_w) / 2);
+    const my: i17 = @intCast((win.height - modal_h) / 2);
+    const mwin = win.child(.{
+        .x_off = mx,
+        .y_off = my,
+        .width = modal_w,
+        .height = modal_h,
+        .border = .{ .where = .all, .style = .{ .fg = tokens.accent, .bg = tokens.bg_surface } },
+    });
+    mwin.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.barStyle() });
+
+    _ = mwin.printSegment(.{
+        .text = if (pq.multi_select) " ? Question (multi-select)" else " ? Question",
+        .style = .{ .fg = tokens.accent, .bg = tokens.bg_surface, .bold = true },
+    }, .{ .row_offset = 0 });
+
+    var cur_row: u16 = 1;
+    for (q_lines) |ql| {
+        if (cur_row + 3 >= modal_h) break;
+        const ql_txt = try fa.print(" {s}", .{ql});
+        _ = mwin.printSegment(.{
+            .text = ql_txt,
+            .style = .{ .fg = tokens.fg_primary, .bg = tokens.bg_surface, .bold = true },
+        }, .{ .row_offset = cur_row });
+        cur_row += 1;
+    }
+    cur_row += 1;
+
+    for (pq.options.items, 0..) |opt, idx| {
+        if (cur_row + 2 >= modal_h) break;
+        const is_sel = (idx == pq.selected_idx);
+        const is_checked = if (pq.multi_select and idx < 32)
+            (pq.checked_mask & (@as(u32, 1) << @intCast(idx))) != 0
+        else
+            is_sel;
+        const glyph: []const u8 = if (pq.multi_select)
+            (if (is_checked) "[x]" else "[ ]")
+        else
+            (if (is_checked) "(●)" else "(○)");
+        const row_s = try fa.print(" {s} {s} {s}", .{ if (is_sel) "▸" else " ", glyph, opt });
+        _ = mwin.printSegment(.{
+            .text = try truncateUtf8ToWidth(fa, row_s, inner_w + 2),
+            .style = if (is_sel)
+                .{ .fg = tokens.fg_primary, .bg = tokens.selection_bg, .bold = true }
+            else
+                tokens.barStyle(),
+        }, .{ .row_offset = cur_row });
+        cur_row += 1;
+    }
+
+    if (cur_row + 1 < modal_h) {
+        const is_other_sel = (pq.selected_idx >= pq.options.items.len);
+        const other_s = if (pq.other_active)
+            try fa.print(" ✎ Other: [{s}|]", .{pq.otherText()})
+        else
+            try fa.print(" {s} Other... (custom answer)", .{if (is_other_sel) "▸" else " "});
+        _ = mwin.printSegment(.{
+            .text = try truncateUtf8ToWidth(fa, other_s, inner_w + 2),
+            .style = if (pq.other_active)
+                .{ .fg = tokens.accent, .bg = tokens.bg_card, .bold = true }
+            else if (is_other_sel)
+                .{ .fg = tokens.fg_primary, .bg = tokens.selection_bg, .bold = true }
+            else
+                tokens.barStyle(),
+        }, .{ .row_offset = cur_row });
+    }
 }
 
 fn truncateUtf8ToWidth(fa: std.mem.Allocator, text: []const u8, max_cols: usize) ![]const u8 {
@@ -5609,6 +6813,59 @@ fn isMarkdownTableSeparator(line: []const u8) bool {
     return has_dash;
 }
 
+fn renderTextWithDetectedLinks(
+    win: vaxis.Window,
+    text: []const u8,
+    links: []const DetectedLink,
+    base_style: vaxis.Style,
+    accent_fg: vaxis.Color,
+    row: u16,
+    start_col: u16,
+    max_width: u16,
+    screen_x_base: u16,
+    hit_opt: ?*VisibleRowHit,
+) void {
+    if (links.len == 0) {
+        _ = win.printSegment(.{ .text = text, .style = base_style }, .{ .row_offset = row, .col_offset = start_col });
+        return;
+    }
+    var col = start_col;
+    var cur: usize = 0;
+    for (links) |lk| {
+        if (col >= max_width) break;
+        if (lk.byte_start > cur and lk.byte_start <= text.len) {
+            const pre = text[cur..lk.byte_start];
+            _ = win.printSegment(.{ .text = pre, .style = base_style }, .{ .row_offset = row, .col_offset = col });
+            col +|= win.gwidth(pre);
+        }
+        if (col >= max_width) break;
+        if (lk.byte_end > lk.byte_start and lk.byte_end <= text.len) {
+            const seg = text[lk.byte_start..lk.byte_end];
+            const link_style: vaxis.Style = .{
+                .fg = accent_fg,
+                .bg = base_style.bg,
+                .bold = base_style.bold,
+                .ul = accent_fg,
+                .ul_style = .single,
+            };
+            _ = win.printSegment(.{
+                .text = seg,
+                .style = link_style,
+                .link = .{ .uri = lk.uri },
+            }, .{ .row_offset = row, .col_offset = col });
+            const sw = win.gwidth(seg);
+            if (hit_opt) |hp| {
+                hp.addLink(screen_x_base +| col, screen_x_base +| col +| sw, lk.uri);
+            }
+            col +|= sw;
+            cur = lk.byte_end;
+        }
+    }
+    if (cur < text.len and col < max_width) {
+        _ = win.printSegment(.{ .text = text[cur..], .style = base_style }, .{ .row_offset = row, .col_offset = col });
+    }
+}
+
 fn renderWrappedSpansRow(
     fa: std.mem.Allocator,
     win: vaxis.Window,
@@ -5618,11 +6875,12 @@ fn renderWrappedSpansRow(
     base_style: vaxis.Style,
     row: u16,
     start_col: u16,
+    hit_opt: ?*VisibleRowHit,
 ) !void {
     var col = start_col;
     for (spans) |sp| {
         if (col >= max_width) break;
-        const style: vaxis.Style = switch (sp.kind) {
+        var style: vaxis.Style = switch (sp.kind) {
             .plain => base_style,
             .bold => .{ .fg = base_style.fg, .bg = base_style.bg, .bold = true },
             .italic => .{ .fg = base_style.fg, .bg = base_style.bg, .italic = true },
@@ -5632,12 +6890,26 @@ fn renderWrappedSpansRow(
             .link_label => .{ .fg = tokens.accent, .bg = base_style.bg, .ul = tokens.accent, .ul_style = .single },
             .link_url => .{ .fg = tokens.fg_muted, .bg = base_style.bg },
         };
+        if (sp.uri.len > 0 and sp.kind == .code) {
+            style.ul = tokens.accent;
+            style.ul_style = .single;
+        }
         const out_txt = if (sp.kind == .link_url)
             try fa.print(" ({s})", .{sp.text})
         else
             sp.text;
-        _ = win.printSegment(.{ .text = out_txt, .style = style }, .{ .row_offset = row, .col_offset = col });
-        col +|= win.gwidth(out_txt);
+        _ = win.printSegment(.{
+            .text = out_txt,
+            .style = style,
+            .link = if (sp.uri.len > 0) .{ .uri = sp.uri } else .{},
+        }, .{ .row_offset = row, .col_offset = col });
+        const seg_w = win.gwidth(out_txt);
+        if (sp.uri.len > 0) {
+            if (hit_opt) |hp| {
+                hp.addLink(col, col +| seg_w, sp.uri);
+            }
+        }
+        col +|= seg_w;
     }
 }
 
@@ -5752,8 +7024,9 @@ test "20 built-in slash commands, /compact [focus], RunningQueue 3-state, and Co
     panel.config_vp.selected = ConfigFieldId.theme.idx();
     try std.testing.expectEqual(ConfigEditOutcome.theme_changed, panel.editSelectedConfig(1));
     try std.testing.expectEqual(ThemeMode.light, panel.currentTheme());
-    // Select wal.fsync_mode (policy locked) -> rejected with -32003 notice
-    panel.config_vp.selected = ConfigFieldId.wal_fsync_mode.idx();
+    // Select locked field -> rejected with -32003 notice
+    panel.config_vp.selected = ConfigFieldId.permission_mode.idx();
+    panel.fieldPtr(.permission_mode).locked = true;
     try std.testing.expectEqual(ConfigEditOutcome.policy_locked, panel.editSelectedConfig(1));
     try std.testing.expect(std.mem.indexOf(u8, panel.statusSlot(), "-32003") != null);
     // Switch to read-only context tab -> no selection cursor rendered
@@ -5925,7 +7198,7 @@ test "TUI config/get hydrates light theme, permission_mode, and running_queue_mo
 
     try std.testing.expectEqual(ThemeMode.light, state.theme_mode);
     try std.testing.expectEqual(ThemeMode.light, state.panel.currentTheme());
-    try std.testing.expectEqualStrings("accept-edits", state.panel.currentPerm());
+    try std.testing.expectEqualStrings("auto", state.panel.currentPerm());
     try std.testing.expectEqual(QueueItemMode.steer, state.queue.default_mode);
     try std.testing.expect(state.trusted);
     try std.testing.expectEqual(@as(u32, 2), state.branch_generation);
@@ -6149,14 +7422,20 @@ test "wrapSpansToWidth preserves inline styles across CJK and ASCII wraps, plus 
     try std.testing.expect(std.mem.indexOf(u8, state.md.lines.items[9].text, "+2 more lines") != null);
 
     // 3. Mouse wheel_up disengages auto_scroll and wheel_down re-engages auto_scroll at bottom
+    var env_map: std.process.Environ.Map = .init(gpa);
+    defer env_map.deinit();
+    var vx = try vaxis.init(io, gpa, &env_map, .{});
+    var null_buf: [64]u8 = undefined;
+    var null_w: std.Io.Writer = .fixed(&null_buf);
+    defer vx.deinit(gpa, &null_w);
     state.last_body_rows = 5;
     state.timeline_vp.total_items = 20;
     state.timeline_vp.scroll_offset = 15;
     state.auto_scroll = true;
-    handleMouseEvent(&state, .{ .col = 5, .row = 5, .button = .wheel_up, .mods = .{}, .type = .press });
+    try handleMouseEvent(gpa, &vx, &state, .{ .col = 5, .row = 5, .button = .wheel_up, .mods = .{}, .type = .press });
     try std.testing.expect(!state.auto_scroll);
     try std.testing.expectEqual(@as(usize, 12), state.timeline_vp.scroll_offset);
-    handleMouseEvent(&state, .{ .col = 5, .row = 5, .button = .wheel_down, .mods = .{}, .type = .press });
+    try handleMouseEvent(gpa, &vx, &state, .{ .col = 5, .row = 5, .button = .wheel_down, .mods = .{}, .type = .press });
     try std.testing.expect(state.auto_scroll);
     try std.testing.expectEqual(@as(usize, 15), state.timeline_vp.scroll_offset);
 }
@@ -6327,6 +7606,7 @@ test "renderFrame: default-collapsed activity and tool blocks cycle via Ctrl+O" 
 
     // 2. Ctrl+O -> normal: separate thinking header with duration/tok (still folded) + 3 tool lines + "+2 more lines"
     try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 'o', .mods = .{ .ctrl = true } });
+    try std.testing.expectEqual(ViewMode.normal, h.state.view_mode);
     try std.testing.expectEqual(DetailLevel.normal, h.state.detail_level);
     try h.render();
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "◇ Thinking · 1.4s · 31 tok · 2 lines · Ctrl+O")) != null);
@@ -6338,6 +7618,7 @@ test "renderFrame: default-collapsed activity and tool blocks cycle via Ctrl+O" 
 
     // 3. Ctrl+O -> verbose: full thinking + header duration/tok + all 5 tool lines
     try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 'o', .mods = .{ .ctrl = true } });
+    try std.testing.expectEqual(ViewMode.verbose, h.state.view_mode);
     try std.testing.expectEqual(DetailLevel.verbose, h.state.detail_level);
     try h.render();
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "◇ Thinking · 1.4s · 31 tok")) != null);
@@ -6348,6 +7629,7 @@ test "renderFrame: default-collapsed activity and tool blocks cycle via Ctrl+O" 
 
     // 4. Ctrl+O -> wraps back to compact (collapsed activity again)
     try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 'o', .mods = .{ .ctrl = true } });
+    try std.testing.expectEqual(ViewMode.compact, h.state.view_mode);
     try std.testing.expectEqual(DetailLevel.compact, h.state.detail_level);
     try h.render();
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ Activity · ran 1 cmd")) != null);
@@ -6527,7 +7809,7 @@ test "renderFrame: dark/light theme RGB cells, user > highlight, and clean top b
     try std.testing.expectEqual(light_tokens.bg_surface, h.vx.screen.readCell(0, 0).?.style.bg);
 }
 
-test "renderFrame: Ctrl+P grouped Config panel exposes detail_level & turn_fold and Esc closes" {
+test "renderFrame: Ctrl+P grouped Config panel exposes tui.view & editable 3-tier permissions and Esc closes" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var h = try TestRenderHarness.init(gpa, io, 80, 24);
@@ -6538,31 +7820,36 @@ test "renderFrame: Ctrl+P grouped Config panel exposes detail_level & turn_fold 
     try std.testing.expect(h.state.panel.open);
     try h.render();
 
-    // Navigate down from theme (idx 6) to detail_level (idx 7) -> Appearance group + detail level visible
+    // Navigate down to `view` -> Appearance group + unified view visible
     var steps: usize = 0;
-    while (steps < @backingInt(ConfigFieldId.detail_level)) : (steps += 1) {
+    while (steps < @backingInt(ConfigFieldId.view)) : (steps += 1) {
         try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.down });
     }
     try h.render();
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "── Appearance ──")) != null);
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "detail level")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "view")) != null);
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "compact (")) != null);
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "turn fold")) != null);
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "auto (")) != null);
 
-    // Cycle detail_level compact -> normal -> verbose via Right arrow
+    // Cycle view compact -> normal -> verbose via Right arrow
     try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.right });
     try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.right });
+    try std.testing.expectEqual(ViewMode.verbose, h.state.view_mode);
     try std.testing.expectEqual(DetailLevel.verbose, h.state.detail_level);
+    try std.testing.expectEqual(TurnFoldMode.off, h.state.turn_fold);
     try h.render();
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "verbose (")) != null);
 
-    // Move down to turn_fold and cycle auto -> all via Right arrow
-    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.down });
-    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.right });
-    try std.testing.expectEqual(TurnFoldMode.all, h.state.turn_fold);
+    // Move down to permissions and cycle ask -> auto -> full-access cleanly (never locked)
+    while (steps < @backingInt(ConfigFieldId.permission_mode)) : (steps += 1) {
+        try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.down });
+    }
     try h.render();
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "all (")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "── Safety ──")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "ask (")) != null);
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.right });
+    try std.testing.expectEqualStrings("auto", h.state.panel.currentPerm());
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.right });
+    try std.testing.expectEqualStrings("full-access", h.state.panel.currentPerm());
 
     // Esc closes panel cleanly
     try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.escape });
@@ -6571,7 +7858,7 @@ test "renderFrame: Ctrl+P grouped Config panel exposes detail_level & turn_fold 
     try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "1:config"));
 }
 
-test "applyConfigPayload hydrates source, locked, and options from self-describing RPC fields" {
+test "applyConfigPayload hydrates source, locked, tui.view, normalized permissions, and legacy fallback" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var state = TuiAppState.init(false);
@@ -6585,18 +7872,32 @@ test "applyConfigPayload hydrates source, locked, and options from self-describi
         &client,
         "{\"jsonrpc\":\"2.0\",\"id\":77,\"result\":{\"fields\":[" ++
             "{\"key\":\"tui.theme\",\"group\":\"appearance\",\"label\":\"theme\",\"value\":\"light\",\"options\":[\"dark\",\"light\"],\"source\":\"global\",\"locked\":false}," ++
-            "{\"key\":\"tui.detail_level\",\"group\":\"appearance\",\"label\":\"detail level\",\"value\":\"verbose\",\"options\":[\"compact\",\"normal\",\"verbose\"],\"source\":\"project\",\"locked\":true}," ++
-            "{\"key\":\"tui.turn_fold\",\"group\":\"appearance\",\"label\":\"turn fold\",\"value\":\"off\",\"options\":[\"auto\",\"all\",\"off\"],\"source\":\"cli\",\"locked\":false}" ++
+            "{\"key\":\"tui.view\",\"group\":\"appearance\",\"label\":\"view\",\"value\":\"verbose\",\"options\":[\"compact\",\"normal\",\"verbose\"],\"source\":\"project\",\"locked\":true}," ++
+            "{\"key\":\"permission_mode\",\"group\":\"safety\",\"label\":\"permissions\",\"value\":\"full_access\",\"options\":[\"ask\",\"auto\",\"full-access\"],\"source\":\"cli\",\"locked\":false}" ++
             "]}}",
     );
 
     try std.testing.expectEqual(ThemeMode.light, state.theme_mode);
+    try std.testing.expectEqual(ViewMode.verbose, state.view_mode);
     try std.testing.expectEqual(DetailLevel.verbose, state.detail_level);
     try std.testing.expectEqual(TurnFoldMode.off, state.turn_fold);
     try std.testing.expectEqualStrings("global", state.panel.field(.theme).source);
-    try std.testing.expectEqualStrings("project", state.panel.field(.detail_level).source);
-    try std.testing.expect(state.panel.field(.detail_level).locked);
-    try std.testing.expectEqualStrings("cli", state.panel.field(.turn_fold).source);
+    try std.testing.expectEqualStrings("project", state.panel.field(.view).source);
+    try std.testing.expect(state.panel.field(.view).locked);
+    try std.testing.expectEqualStrings("full-access", state.panel.currentPerm());
+    try std.testing.expect(!state.panel.field(.permission_mode).locked);
+
+    // Legacy flat fallback (`tui_detail_level`) hydrates `view` cleanly
+    state.req_config_get = 78;
+    try handleRpcEvent(
+        gpa,
+        &state,
+        &client,
+        "{\"jsonrpc\":\"2.0\",\"id\":78,\"result\":{\"tui_detail_level\":\"normal\",\"permission_mode\":\"accept_edits\"}}",
+    );
+    try std.testing.expectEqual(ViewMode.normal, state.view_mode);
+    try std.testing.expectEqual(ActivityGroupMode.separate, state.activity_group);
+    try std.testing.expectEqualStrings("auto", state.panel.currentPerm());
 }
 
 test "benchmarkRenderFrames measures 80x24 TUI frames cleanly with zero leaks" {
@@ -6783,4 +8084,257 @@ test "VisualRowCache hits on scroll/phase updates and invalidates on empty-outpu
     try h.render();
     try std.testing.expectEqual(@as(usize, 6), h.state.row_cache.misses);
     try std.testing.expectEqual(@as(usize, 0), h.state.row_cache.rows.len);
+}
+
+test "mouse click-to-fold toggles local activity and turn folding and sets hover pointer shape" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var h = try TestRenderHarness.init(gpa, io, 90, 28);
+    defer h.deinit();
+    h.state.md.clock_override_ms = 500;
+
+    try h.state.md.appendUserMessage(gpa, "foldable turn prompt");
+    try h.state.md.feedThinking(gpa, "inner thought body\n");
+    try h.state.md.appendToolStart(gpa, "read");
+    try h.state.md.appendToolEnd(gpa, "read", false, "line one content");
+    try h.state.md.feedText(gpa, "Turn reply line\n");
+    try h.render();
+
+    // 1. Motion over activity header sets pointer hover; off-target resets to default
+    const act_row = (try findRowContaining(gpa, &h.vx.screen, "▸ Activity")).?;
+    try handleMouseEvent(gpa, &h.vx, &h.state, .{
+        .col = 4,
+        .row = @intCast(act_row),
+        .button = .none,
+        .mods = .{},
+        .type = .motion,
+    });
+    try std.testing.expect(h.state.hover_pointer);
+
+    try handleMouseEvent(gpa, &h.vx, &h.state, .{
+        .col = 0,
+        .row = 0,
+        .button = .none,
+        .mods = .{},
+        .type = .motion,
+    });
+    try std.testing.expect(!h.state.hover_pointer);
+
+    // 2. Left click on activity header expands it locally without changing global view_mode
+    try handleMouseEvent(gpa, &h.vx, &h.state, .{
+        .col = 4,
+        .row = @intCast(act_row),
+        .button = .left,
+        .mods = .{},
+        .type = .press,
+    });
+    try std.testing.expectEqual(ViewMode.compact, h.state.view_mode);
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "◇ Thinking")) != null);
+
+    // 3. Click on tool header expands tool output locally
+    const tool_row = (try findRowContaining(gpa, &h.vx.screen, "read (1 line")).?;
+    try handleMouseEvent(gpa, &h.vx, &h.state, .{
+        .col = 4,
+        .row = @intCast(tool_row),
+        .button = .left,
+        .mods = .{},
+        .type = .press,
+    });
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "line one content")) != null);
+
+    // 4. Click on user prompt row folds/unfolds the turn
+    const user_row = (try findRowContaining(gpa, &h.vx.screen, "foldable turn prompt")).?;
+    try handleMouseEvent(gpa, &h.vx, &h.state, .{
+        .col = 4,
+        .row = @intCast(user_row),
+        .button = .left,
+        .mods = .{},
+        .type = .press,
+    });
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ Turn 1: foldable turn prompt")) != null);
+    try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "Turn reply line"));
+}
+
+test "auto-link detects URLs and existing workspace files/dirs with OSC 8 and Ctrl+click open" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/hello.zig", .data = "pub fn main() void {}\n" });
+    var ws_abs_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const ws_len = try tmp.dir.realPath(io, &ws_abs_buf);
+    const ws_abs = ws_abs_buf[0..ws_len];
+
+    var h = try TestRenderHarness.init(gpa, io, 100, 24);
+    defer h.deinit();
+    h.state.io_opt = io;
+    h.state.setWorkspaceAbs(ws_abs);
+    h.state.suppress_system_open_for_test = true;
+
+    try h.state.md.appendUserMessage(gpa, "check docs");
+    try h.state.md.feedText(gpa, "Visit https://ziglang.org/docs and edit src/hello.zig or src plus missing/ghost.zig\n");
+    try h.render();
+
+    const row = (try findRowContaining(gpa, &h.vx.screen, "ziglang.org")).?;
+    const url_cell = (try findCellAtText(gpa, &h.vx.screen, row, "https://ziglang.org/docs")).?;
+    try std.testing.expectEqualStrings("https://ziglang.org/docs", url_cell.link.uri);
+
+    const file_cell = (try findCellAtText(gpa, &h.vx.screen, row, "src/hello.zig")).?;
+    const exp_uri = try gpa.print("file://{s}/src/hello.zig", .{ws_abs});
+    defer gpa.free(exp_uri);
+    try std.testing.expectEqualStrings(exp_uri, file_cell.link.uri);
+
+    const ghost_cell = (try findCellAtText(gpa, &h.vx.screen, row, "missing/ghost.zig")).?;
+    try std.testing.expectEqualStrings("", ghost_cell.link.uri);
+
+    // Verify Ctrl+click records lastOpenedUri on URL
+    const txt = try extractRowText(gpa, &h.vx.screen, row);
+    defer gpa.free(txt);
+    const url_col: u16 = @intCast(std.mem.indexOf(u8, txt, "https://ziglang.org/docs").?);
+    try handleMouseEvent(gpa, &h.vx, &h.state, .{
+        .col = @intCast(url_col + 2),
+        .row = @intCast(row),
+        .button = .left,
+        .mods = .{ .ctrl = true },
+        .type = .press,
+    });
+    try std.testing.expectEqualStrings("https://ziglang.org/docs", h.state.lastOpenedUri());
+}
+
+test "centered Approval and Escalation modals render cleanly and resolve with deny note" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var h = try TestRenderHarness.init(gpa, io, 80, 24);
+    defer h.deinit();
+
+    // 1. Escalation event renders amber/red Escalation modal & hides default placeholder
+    try handleRpcEvent(
+        gpa,
+        &h.state,
+        &h.client,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"approval_required\",\"approval_id\":42,\"tool_name\":\"bash\",\"args_summary\":\"rm -rf /tmp/outside\",\"is_escalation\":true,\"reason\":\"outside workspace write\"}}",
+    );
+    try std.testing.expect(h.state.pending_approval != null);
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Escalation Required")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Tool:   bash")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "outside workspace write")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "y allow")) != null);
+
+    // 2. Press 'd', type denial reason, press Enter -> resolves and clears modal
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 'd' });
+    try std.testing.expect(h.state.pending_approval.?.deny_note_active);
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Type denial reason")) != null);
+    for ("use read only") |ch| {
+        try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = ch });
+    }
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.enter });
+    try std.testing.expect(h.state.pending_approval == null);
+    try std.testing.expectEqualStrings("tool denied", h.state.notice());
+
+    // 3. Standard approval card with 'y' quick accept
+    try handleRpcEvent(
+        gpa,
+        &h.state,
+        &h.client,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"approval_required\",\"approval_id\":43,\"tool_name\":\"write\",\"args_summary\":\"foo.zig\",\"is_escalation\":false,\"reason\":\"permission mode ask\"}}",
+    );
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Approval Required")) != null);
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 'y' });
+    try std.testing.expect(h.state.pending_approval == null);
+    try std.testing.expectEqualStrings("allowed once", h.state.notice());
+}
+
+test "centered ask_user_question modal supports multi-select checkboxes and custom Other answer" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var h = try TestRenderHarness.init(gpa, io, 80, 24);
+    defer h.deinit();
+
+    try handleRpcEvent(
+        gpa,
+        &h.state,
+        &h.client,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"question_required\",\"question_id\":\"q9\",\"question\":\"Pick features?\",\"options\":[\"Auth\",\"Cache\"],\"multi_select\":true}}",
+    );
+    try std.testing.expect(h.state.pending_question != null);
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Question (multi-select)")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "[ ] Auth")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Other...")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Space toggle")) != null);
+
+    // Toggle first checkbox, navigate to Other..., enter custom text, submit
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = ' ' });
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.down });
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.down });
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.enter });
+    try std.testing.expect(h.state.pending_question.?.other_active);
+    for ("TLS") |ch| {
+        try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = ch });
+    }
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "✎ Other: [TLS|]")) != null);
+
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.enter });
+    try std.testing.expect(h.state.pending_question == null);
+    try std.testing.expectEqualStrings("answer sent", h.state.notice());
+}
+
+test "bottom bar shows cache%, composer placeholder adapts to panel tabs, and tabs render structured components" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var h = try TestRenderHarness.init(gpa, io, 92, 26);
+    defer h.deinit();
+
+    try handleRpcEvent(
+        gpa,
+        &h.state,
+        &h.client,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"turn_stats\",\"prompt_tokens\":1000,\"cached_tokens\":400,\"completion_tokens\":80,\"tok_per_sec\":125}}",
+    );
+    try h.render();
+    const bot = try extractRowText(gpa, &h.vx.screen, 25);
+    defer gpa.free(bot);
+    try std.testing.expect(std.mem.indexOf(u8, bot, "cache 40%") != null);
+    try std.testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, bot, "KV "));
+
+    // Context tab: progress bars + structured telemetry
+    h.state.panel.openTab(.context);
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "── Context & Cache Telemetry ──")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "cache hit rate")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "1-5 jump")) != null);
+
+    // Jobs tab: table header & hydrated row
+    h.state.req_jobs_list = 88;
+    try handleRpcEvent(
+        gpa,
+        &h.state,
+        &h.client,
+        "{\"jsonrpc\":\"2.0\",\"id\":88,\"result\":{\"jobs\":[{\"id\":3,\"pgid\":9001,\"running\":true,\"exit_code\":-1,\"elapsed_ms\":1200,\"label\":\"dev\",\"command\":\"sleep 60\"}]}}",
+    );
+    h.state.panel.openTab(.jobs);
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "PGID")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "9001")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "x kill -pgid")) != null);
+
+    // Status tab: includes read-only wal.fsync_mode=full_barrier
+    h.state.panel.openTab(.status);
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "wal.fsync_mode=full_barrier")) != null);
+
+    // Help tab: structured 2-column sections
+    h.state.panel.openTab(.help);
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "── Keybindings ──")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "── Slash Commands ──")) != null);
 }
