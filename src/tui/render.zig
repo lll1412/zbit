@@ -7,6 +7,7 @@ const md_mod = @import("markdown.zig");
 const comp = @import("composer.zig");
 const state_mod = @import("state.zig");
 const layout = @import("layout.zig");
+const chrome = @import("chrome.zig");
 const diff_mod = @import("diff.zig");
 
 const ThemeMode = theme.ThemeMode;
@@ -106,7 +107,7 @@ pub fn renderFrame(l0: std.mem.Allocator, vx: *vaxis.Vaxis, tty_w: *std.Io.Write
 }
 
 pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *vaxis.Vaxis, tty_w: *std.Io.Writer, state: *TuiAppState) !void {
-    const tokens = themeTokens(state.theme_mode);
+    const tokens = state.tokens();
     const win = vx.window();
     win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.primaryStyle() });
     if (win.height < Layout.min_height or win.width < Layout.min_width) {
@@ -307,7 +308,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
 
     // Check optional compact strip above composer (queued prompt preview)
     const has_strip: bool = !has_bottom_panel and
-        (state.queue.items.items.len > 0 and win.height >= Layout.panel_min_screen_height);
+        (chrome.hasPill(state) and win.height >= Layout.panel_min_screen_height);
     const strip_rows: u16 = if (has_strip) 1 else 0;
     const popup_anchor_from_bottom: u16 = if (show_composer)
         (if (has_strip) composer_chrome_from_bottom + strip_rows else composer_chrome_from_bottom -| comp_top_gap)
@@ -318,7 +319,9 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
         const strip_y: i17 = @intCast(win.height - composer_chrome_from_bottom - 1);
         const strip_win = win.child(.{ .x_off = @intCast(margin_x), .y_off = strip_y, .width = comp_w, .height = 1 });
         strip_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.barStyle() });
-        if (state.queue.items.items.len > 0) {
+        if (!state.queue.focused) {
+            try chrome.renderPill(fa, strip_win, tokens, state);
+        } else if (state.queue.items.items.len > 0) {
             const q_sel = state.queue.viewport.selected;
             const first_item = state.queue.items.items[@min(q_sel, state.queue.items.items.len - 1)];
             const qmsg = try fa.print(" Q[{d}] ({s}) {s}  |  Ctrl+Q focus · Tab mode · Enter edit", .{
@@ -381,6 +384,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
 
         const total = committed_rows.len + tail_rows.len;
         state.timeline_vp.total_items = total;
+        if (total == 0 and chrome.welcomeVisible(state)) try chrome.renderWelcome(fa, body, tokens, state, card_x, card_w);
         const probe_off: usize = if (state.auto_scroll)
             total -| body_h
         else if (total > body_h)
@@ -882,15 +886,27 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                 .{ .tab = .status, .label = " 4 status " },
                 .{ .tab = .help, .label = " 5 help " },
             };
+            // Narrow panels: keep every tab reachable by showing only the active tab's name (others as bare numbers).
+            var full_tabs_w: usize = 1;
+            for (tab_specs) |ts| full_tabs_w += utf8DisplayWidth(ts.label) + 1;
+            const compact_tabs = full_tabs_w > panel_win.width;
             var tcol: u16 = 1;
-            for (tab_specs) |ts| {
+            for (tab_specs) |ts_full| {
                 if (tcol >= panel_win.width) break;
-                const is_cur = (state.panel.tab == ts.tab);
+                const is_cur = (state.panel.tab == ts_full.tab);
+                var ts = ts_full;
+                if (compact_tabs and !is_cur) ts.label = switch (ts_full.tab) {
+                    .config => " 1 ",
+                    .context => " 2 ",
+                    .jobs => " 3 ",
+                    .status => " 4 ",
+                    .help => " 5 ",
+                };
                 const tstyle: vaxis.Style = if (is_cur)
                     (if (tokens.mode == .no_color)
                         .{ .reverse = true, .bold = true }
                     else
-                        .{ .fg = tokens.bg_canvas, .bg = tokens.accent, .bold = true })
+                        .{ .fg = tokens.onAccent(), .bg = tokens.accent, .bold = true })
                 else
                     .{ .fg = tokens.fg_muted, .bg = tokens.bg_surface };
                 _ = panel_win.printSegment(.{ .text = ts.label, .style = tstyle }, .{ .row_offset = 0, .col_offset = tcol });
@@ -983,14 +999,20 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                 else
                     f.source;
                 const lbl = if (fid) |field_id| field_id.displayLabel() else f.key;
-                const fixed_cols: usize = 22 + src_tag.len + 3;
+                // Narrow panels drop the "(source)" tag so the value keeps the room.
+                const show_src = pw >= 52;
+                const fixed_cols: usize = 22 + (if (show_src) src_tag.len + 3 else 0);
                 const val_budget: usize = @max(@as(usize, 6), pw -| fixed_cols);
                 const val_shown = try truncateUtf8ToWidth(fa, val_str, val_budget);
-                const row_txt = try truncateUtf8ToWidth(fa, try fa.print(" {s} {s:<17} {s} ({s})", .{
+                const row_txt = try truncateUtf8ToWidth(fa, if (show_src) try fa.print(" {s} {s:<17} {s} ({s})", .{
                     if (is_sel) "▸" else " ",
                     lbl,
                     val_shown,
                     src_tag,
+                }) else try fa.print(" {s} {s:<17} {s}", .{
+                    if (is_sel) "▸" else " ",
+                    lbl,
+                    val_shown,
                 }), pw);
                 const row_st: vaxis.Style = if (is_sel)
                     (if (tokens.mode == .no_color) .{ .reverse = true, .bold = true } else .{ .fg = tokens.fg_primary, .bg = tokens.selection_bg, .bold = true })
@@ -1151,9 +1173,11 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
             const help_lines = [_][]const u8{
                 "  ── Compose ──",
                 "  Enter          Send (queued while a turn is running)",
-                "  Shift+Enter    New line (also Alt+Enter / Ctrl+J)",
+                "  Shift+Enter    New line (also Ctrl+J; Alt+Enter when idle)",
+                "  Alt+Enter      While running: send with the other queue mode (steer / follow-up)",
+                "  Ctrl+G         Edit draft in $VISUAL / $EDITOR",
                 "  ↑/↓            Prompt history (on first/last line)",
-                "  Esc            Interrupt running turn",
+                "  Esc            Interrupt running turn (queued follow-ups return to draft)",
                 "  Esc Esc        Clear draft, or open Rewind panel (empty input)",
                 "  Ctrl+C         Clear input → interrupt turn → twice to quit",
                 "  PgUp/PgDn      Scroll transcript (also mouse wheel)",
@@ -1163,7 +1187,13 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                 "  Shift+Tab      Cycle permissions (ask / auto / full-access)",
                 "  Alt+E          Cycle reasoning effort",
                 "  Ctrl+Q         Focus running message queue",
+                "  Ctrl+O         Expand / collapse latest Activity group",
+                "  Alt+↑/↓        Focus blocks (Enter/Space fold · Esc exit)",
                 "  Click ▸/▾      Expand or collapse Activity / Thinking / Tool",
+                "  ── Approval ──",
+                "  y a n d        Allow once / always / deny / deny with note",
+                "  t              Toggle unified / split diff preview",
+                "  f              Fullscreen preview (↑↓ PgUp/PgDn scroll, Esc/f back)",
                 "  Click >        Fold or unfold a turn block",
                 "  Ctrl+Click     Open URL or workspace file / directory",
                 "  ── Slash Commands & CLI ──",
@@ -1178,7 +1208,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
             };
             const ro_lines: []const []const u8 = switch (state.panel.tab) {
                 .context => &ctx_lines,
-                .status => &status_lines,
+                .status => try chrome.withPlan(fa, state, &status_lines),
                 .help => &help_lines,
                 .config, .jobs => &.{},
             };
@@ -1201,7 +1231,16 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
 
         // Unified bottom status slot: left = tab-specific action/status, right = fixed-position navigation hints
         const slot_row: u16 = @intCast(panel_win.height -| 1);
-        const fixed_nav_hint: []const u8 = "Tab/1-5 switch · Esc close";
+        // Footer hint degrades with width but always keeps room for the tab-specific status message.
+        const slot_msg_w: usize = @min(utf8DisplayWidth(state.panel.statusSlot()), 14);
+        const nav_variants = [_][]const u8{ "Tab/1-5 switch · Esc close", "Tab · Esc close", "Esc close", "Esc" };
+        var fixed_nav_hint: []const u8 = nav_variants[nav_variants.len - 1];
+        for (nav_variants) |nv| {
+            if (pw >= utf8DisplayWidth(nv) + slot_msg_w + 4) {
+                fixed_nav_hint = nv;
+                break;
+            }
+        }
         const nav_w: usize = utf8DisplayWidth(fixed_nav_hint);
         const nav_col: u16 = if (pw > nav_w + 2) @intCast(pw -| 1 -| nav_w) else 1;
         if (nav_col > 3) {

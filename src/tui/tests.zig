@@ -224,7 +224,11 @@ const TestRenderHarness = struct {
             .vx = vx,
             .out = out,
             .frame_arena = .init(alloc),
-            .state = TuiAppState.init(false),
+            .state = blk: {
+                var st = TuiAppState.init(false);
+                st.theme_mode = .dark; // harness asserts dark-palette colors; `system` has dedicated tests
+                break :blk st;
+            },
             .client = serve.Client.connectFd(alloc, io, -1),
         };
     }
@@ -398,8 +402,11 @@ test "18 built-in slash commands, /compact [focus], RunningQueue 3-state, and Co
     var panel = DataPanelState.init();
     panel.openTab(.config);
     try std.testing.expect(panel.rendersSelectionCursor());
-    // Select tui.theme and toggle dark -> light
+    // Select tui.theme and cycle system -> dark -> light
     panel.config_vp.selected = ConfigFieldId.theme.idx();
+    try std.testing.expectEqual(ThemeMode.system, panel.currentTheme());
+    try std.testing.expectEqual(ConfigEditOutcome.theme_changed, panel.editSelectedConfig(1));
+    try std.testing.expectEqual(ThemeMode.dark, panel.currentTheme());
     try std.testing.expectEqual(ConfigEditOutcome.theme_changed, panel.editSelectedConfig(1));
     try std.testing.expectEqual(ThemeMode.light, panel.currentTheme());
     // Select locked field -> rejected with -32003 notice
@@ -583,7 +590,7 @@ test "TUI config/get hydrates light theme, permission_mode, and running_queue_mo
 
     var state = TuiAppState.init(false);
     defer state.deinit(gpa);
-    try std.testing.expectEqual(ThemeMode.dark, state.theme_mode);
+    try std.testing.expectEqual(ThemeMode.system, state.theme_mode);
 
     var client = serve.Client.connectFd(gpa, io, -1);
     state.req_config_get = 99;
@@ -2527,7 +2534,7 @@ test "P1 copy full reply, /new reset, custom commands, paste routing, rollback, 
         .spec = resolveSlashCommand("/theme").?.spec,
         .args = "neon",
     });
-    try std.testing.expectEqualStrings("invalid theme (dark|light)", h.state.notice());
+    try std.testing.expectEqualStrings("invalid theme (system|dark|light)", h.state.notice());
 
     h.state.setActiveModelBuf("qwen-35b");
     try executeSlashCommand(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{

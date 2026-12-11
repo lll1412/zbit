@@ -1,0 +1,229 @@
+//! tui/chrome_tests.zig — tests for welcome screen, pill row, notifications, todo events and the `system` theme.
+
+const std = @import("std");
+const vaxis = @import("vaxis");
+const serve = @import("../serve.zig");
+const theme = @import("theme.zig");
+const state_mod = @import("state.zig");
+const rpc = @import("rpc.zig");
+const render = @import("render.zig");
+
+const TuiAppState = state_mod.TuiAppState;
+
+const Harness = struct {
+    alloc: std.mem.Allocator,
+    env_map: std.process.Environ.Map,
+    vx: vaxis.Vaxis,
+    out: std.Io.Writer.Allocating,
+    frame_arena: std.heap.ArenaAllocator,
+    state: TuiAppState,
+    client: serve.Client,
+
+    fn init(alloc: std.mem.Allocator, io: std.Io, cols: u16, rows: u16) !Harness {
+        var env_map: std.process.Environ.Map = .init(alloc);
+        errdefer env_map.deinit();
+        var vx = try vaxis.init(io, alloc, &env_map, .{});
+        vx.sgr = .legacy;
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        errdefer out.deinit();
+        try vx.resize(alloc, &out.writer, .{ .rows = rows, .cols = cols, .x_pixel = 0, .y_pixel = 0 });
+        return .{
+            .alloc = alloc,
+            .env_map = env_map,
+            .vx = vx,
+            .out = out,
+            .frame_arena = .init(alloc),
+            .state = TuiAppState.init(false),
+            .client = serve.Client.connectFd(alloc, io, -1),
+        };
+    }
+
+    fn deinit(self: *Harness) void {
+        self.state.deinit(self.alloc);
+        self.vx.deinit(self.alloc, &self.out.writer);
+        self.frame_arena.deinit();
+        self.out.deinit();
+        self.env_map.deinit();
+    }
+
+    fn render(self: *Harness) !void {
+        _ = self.frame_arena.reset(.retain_capacity);
+        try render_mod.renderFrameWithArena(self.alloc, self.frame_arena.allocator(), &self.vx, &self.out.writer, &self.state);
+    }
+
+    fn screenHas(self: *Harness, needle: []const u8) !bool {
+        var r: u16 = 0;
+        while (r < self.vx.screen.height) : (r += 1) {
+            var buf: std.ArrayList(u8) = .empty;
+            defer buf.deinit(self.alloc);
+            var col: u16 = 0;
+            while (col < self.vx.screen.width) {
+                const cell = self.vx.screen.readCell(col, r) orelse {
+                    col += 1;
+                    continue;
+                };
+                try buf.appendSlice(self.alloc, if (cell.char.grapheme.len > 0) cell.char.grapheme else " ");
+                col += @max(@as(u16, 1), cell.char.width);
+            }
+            if (std.mem.indexOf(u8, buf.items, needle) != null) return true;
+        }
+        return false;
+    }
+};
+
+const render_mod = render;
+
+fn event(h: *Harness, json: []const u8) !void {
+    try rpc.handleRpcEvent(h.alloc, &h.state, &h.client, json);
+}
+
+test "system theme: canvas is terminal default and every foreground clears 4.5:1 on light, dark and mid-gray" {
+    const bgs = [_][3]u8{ .{ 255, 255, 255 }, .{ 0x0F, 0x0F, 0x10 }, .{ 0x80, 0x80, 0x80 }, .{ 0xFA, 0xF7, 0xF2 }, .{ 0x1E, 0x1E, 0x2E } };
+    for (bgs) |bg| {
+        const t = theme.systemTokens(theme.isLightBackground(bg), bg);
+        try std.testing.expectEqual(vaxis.Color.default, t.bg_canvas);
+        const fgs = [_]vaxis.Color{ t.fg_primary, t.fg_secondary, t.fg_muted, t.accent, t.link, t.ok, t.warn, t.err, t.code_keyword, t.code_string, t.code_number };
+        for (fgs) |c| {
+            try std.testing.expect(theme.contrastRatio(c.rgb, bg) >= theme.min_contrast);
+            switch (t.bg_card) {
+                .rgb => |card| try std.testing.expect(theme.contrastRatio(c.rgb, card) >= theme.min_contrast),
+                else => {},
+            }
+        }
+    }
+    // Unknown terminal bg falls back to the dark palette on the default canvas.
+    const unknown = theme.systemTokens(false, null);
+    try std.testing.expectEqual(vaxis.Color.default, unknown.bg_canvas);
+    try std.testing.expectEqual(vaxis.Color.default, unknown.bg_surface);
+    // Explicit dark/light keep painting their canvas.
+    try std.testing.expectEqual(vaxis.Color.rgbFromUint(0x0F0F10), theme.themeTokens(.dark).bg_canvas);
+    try std.testing.expectEqual(vaxis.Color.rgbFromUint(0xFFFFFF), theme.themeTokens(.light).bg_canvas);
+}
+
+test "clampContrast pushes low-contrast gray away from the background" {
+    const out = theme.clampContrast(.{ 0x70, 0x70, 0x70 }, .{ 0x80, 0x80, 0x80 });
+    try std.testing.expect(theme.contrastRatio(out, .{ 0x80, 0x80, 0x80 }) >= theme.min_contrast);
+    const same = theme.clampContrast(.{ 0, 0, 0 }, .{ 255, 255, 255 });
+    try std.testing.expectEqual([3]u8{ 0, 0, 0 }, same);
+}
+
+test "state.tokens follows OSC 11 report for system theme" {
+    var st = TuiAppState.init(false);
+    defer st.deinit(std.testing.allocator);
+    try std.testing.expectEqual(theme.ThemeMode.system, st.theme_mode);
+    st.chrome.system_bg = .{ 250, 247, 242 };
+    st.chrome.system_light = theme.isLightBackground(.{ 250, 247, 242 });
+    const t = st.tokens();
+    try std.testing.expectEqual(theme.ThemeMode.system, t.mode);
+    try std.testing.expect(theme.contrastRatio(t.fg_primary.rgb, .{ 250, 247, 242 }) >= 4.5);
+}
+
+test "notifications queue only while unfocused for approval, question, done and error" {
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa, std.testing.io, 80, 24);
+    defer h.deinit();
+    const approval = "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"approval_required\",\"approval_id\":1,\"tool_name\":\"bash\",\"args_summary\":\"ls\"}}";
+    try event(&h, approval);
+    try std.testing.expect(h.state.chrome.pending_notify == null); // focused
+    h.state.chrome.focused = false;
+    try event(&h, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"approval_resolved\",\"approval_id\":1}}");
+    try event(&h, approval);
+    try std.testing.expectEqual(@import("chrome_data.zig").NotifyKind.approval, h.state.chrome.pending_notify.?);
+    h.state.chrome.pending_notify = null;
+    try event(&h, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"question_required\",\"question_id\":\"q1\",\"question\":\"?\",\"options\":[\"a\"]}}");
+    try std.testing.expectEqual(@import("chrome_data.zig").NotifyKind.question, h.state.chrome.pending_notify.?);
+    h.state.chrome.pending_notify = null;
+    try event(&h, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"done\",\"ok\":true}}");
+    try std.testing.expectEqual(@import("chrome_data.zig").NotifyKind.turn_done, h.state.chrome.pending_notify.?);
+    h.state.chrome.pending_notify = null;
+    try event(&h, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"done\",\"ok\":false,\"err_msg\":\"boom\"}}");
+    try std.testing.expectEqual(@import("chrome_data.zig").NotifyKind.turn_error, h.state.chrome.pending_notify.?);
+}
+
+test "todo_updated replaces list and feeds the pill row and status-tab plan" {
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa, std.testing.io, 100, 30);
+    defer h.deinit();
+    try event(&h, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"todo_updated\",\"items\":[{\"text\":\"write parser\",\"status\":\"done\"},{\"text\":\"wire build\",\"status\":\"in_progress\"},{\"text\":\"ship\",\"status\":\"pending\"},{\"bad\":1}]}}");
+    try std.testing.expectEqual(@as(usize, 3), h.state.chrome.todos.items.len);
+    try h.render();
+    try std.testing.expect(try h.screenHas("☐ 1/3 · wire build"));
+    try event(&h, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"todo_updated\",\"items\":[]}}");
+    try std.testing.expectEqual(@as(usize, 0), h.state.chrome.todos.items.len);
+    try h.render();
+    try std.testing.expect(!(try h.screenHas("☐")));
+}
+
+test "welcome screen shows version, model, mode and tips until the first message" {
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa, std.testing.io, 80, 24);
+    defer h.deinit();
+    h.state.chrome.setVersion("9.9.9");
+    try h.render();
+    try std.testing.expect(try h.screenHas("zbit v9.9.9"));
+    try std.testing.expect(try h.screenHas("Ctrl+P"));
+    try std.testing.expect(try h.screenHas("model"));
+    try h.state.md.appendUserMessage(gpa, "hello there");
+    try h.render();
+    try std.testing.expect(!(try h.screenHas("zbit v9.9.9")));
+}
+
+test "welcome and pill survive narrow 24x8 and 40x10 terminals without crashing" {
+    const gpa = std.testing.allocator;
+    const sizes = [_][2]u16{ .{ 24, 8 }, .{ 40, 10 }, .{ 60, 24 }, .{ 20, 4 } };
+    for (sizes) |sz| {
+        var h = try Harness.init(gpa, std.testing.io, sz[0], sz[1]);
+        defer h.deinit();
+        try h.state.chrome.setTodo(gpa, &.{ "a very long todo item that must truncate", "b" }, &.{ .in_progress, .pending });
+        try h.render();
+    }
+}
+
+test "config/get hydrates tui_notify and version" {
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa, std.testing.io, 80, 24);
+    defer h.deinit();
+    h.state.req_config_get = 5;
+    try event(&h, "{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"tui_notify\":\"bell\",\"version\":\"0.3.1\",\"tui_theme\":\"system\"}}");
+    try std.testing.expectEqual(@import("chrome_data.zig").NotifyMode.bell, h.state.chrome.notify_mode);
+    try std.testing.expectEqualStrings("0.3.1", h.state.chrome.version());
+    try std.testing.expectEqual(theme.ThemeMode.system, h.state.theme_mode);
+}
+
+test "help tab documents the new keys" {
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa, std.testing.io, 100, 40);
+    defer h.deinit();
+    h.state.panel.open = true;
+    h.state.panel.tab = .help;
+    h.state.panel.fixed_height = 36;
+    try h.render();
+    for ([_][]const u8{ "Ctrl+O", "Alt+↑/↓", "Ctrl+G", "Alt+Enter", "Toggle unified / split" }) |needle| {
+        try std.testing.expect(try h.screenHas(needle));
+    }
+}
+
+test "narrow panel keeps all tab numbers and a footer hint" {
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa, std.testing.io, 40, 16);
+    defer h.deinit();
+    h.state.panel.open = true;
+    h.state.panel.tab = .status;
+    try h.render();
+    try std.testing.expect(try h.screenHas(" 1 "));
+    try std.testing.expect(try h.screenHas(" 5 "));
+    try std.testing.expect(try h.screenHas("4 status"));
+    try std.testing.expect(try h.screenHas("Esc"));
+}
+
+test "status tab shows Plan section first when todos exist" {
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa, std.testing.io, 100, 30);
+    defer h.deinit();
+    try h.state.chrome.setTodo(gpa, &.{ "one", "two" }, &.{ .done, .pending });
+    h.state.panel.open = true;
+    h.state.panel.tab = .status;
+    try h.render();
+    try std.testing.expect(try h.screenHas("── Plan (1/2) ──"));
+    try std.testing.expect(try h.screenHas("☑ one"));
+}

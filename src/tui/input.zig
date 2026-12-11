@@ -1701,12 +1701,10 @@ pub fn executeSlashCommand(
             const tf = state.panel.fieldPtr(.theme);
             if (arg.len == 0) {
                 tf.selected_opt = (tf.selected_opt + 1) % tf.options.len;
-            } else if (std.mem.eql(u8, arg, "light")) {
-                tf.selected_opt = 1;
-            } else if (std.mem.eql(u8, arg, "dark")) {
-                tf.selected_opt = 0;
+            } else if (themeOptionIndex(tf.options, arg)) |oi| {
+                tf.selected_opt = oi;
             } else {
-                state.setNotice("invalid theme (dark|light)");
+                state.setNotice("invalid theme (system|dark|light)");
                 return;
             }
             state.theme_mode = resolveTheme(state.panel.currentTheme(), state.no_color);
@@ -1840,6 +1838,13 @@ fn openRewindPanel(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppS
     state.rewind_restore_files = false;
     sendSessionTurnsRpc(client, state);
     state.setNotice("rewind: select turn");
+}
+
+fn themeOptionIndex(options: []const []const u8, name: []const u8) ?usize {
+    for (options, 0..) |o, i| {
+        if (std.mem.eql(u8, o, name)) return i;
+    }
+    return null;
 }
 
 /// Approval preview keys: `t` unified/split, `f` fullscreen; in fullscreen Up/Down/PgUp/PgDn/Home/End/j/k scroll,

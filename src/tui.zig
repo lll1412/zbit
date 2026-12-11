@@ -11,6 +11,7 @@ const theme = @import("tui/theme.zig");
 const md_mod = @import("tui/markdown.zig");
 const comp = @import("tui/composer.zig");
 const state_mod = @import("tui/state.zig");
+const chrome_data = @import("tui/chrome_data.zig");
 const rpc = @import("tui/rpc.zig");
 const input = @import("tui/input.zig");
 const render = @import("tui/render.zig");
@@ -120,6 +121,14 @@ pub fn runWithPrompt(
     // 统一使用分号 SGR truecolor (\x1b[38;2;R;G;Bm)，消除不同终端对冒号分隔解析差异导致的背景错乱
     vx.sgr = .legacy;
     vx.setMouseMode(tty.writer(), true) catch {};
+    // Focus reporting (CSI ?1004) drives unfocused-only notifications; restored on exit.
+    tty.writer().writeAll("\x1b[?1004h") catch {};
+    defer {
+        tty.writer().writeAll("\x1b[?1004l") catch {};
+        tty.writer().flush() catch {};
+    }
+    // `system` theme: ask for the terminal background (OSC 11); the reply arrives as .color_report.
+    vx.queryColor(tty.writer(), .bg) catch {};
     if (tty.getWinsize()) |ws| {
         vx.resize(l0, tty.writer(), ws) catch {};
     } else |_| {}
@@ -202,6 +211,7 @@ pub fn runWithPrompt(
             state.applied_mouse_enabled = state.mouse_enabled;
             state.immediate_render_needed = true;
         }
+        flushPendingNotify(tty.writer(), &state);
         if (state.needs_full_refresh) {
             vx.queueRefresh();
             state.needs_full_refresh = false;
@@ -366,7 +376,30 @@ const AppEvent = union(enum) {
     rpc_msg: serve.RpcMessage,
     rpc_eof,
     shimmer_tick,
+    focus_in,
+    focus_out,
+    color_report: vaxis.Color.Report,
 };
+
+/// Writes a queued OSC 9 / BEL notification (only ever queued while the terminal is unfocused).
+fn flushPendingNotify(tty_w: *std.Io.Writer, state: *TuiAppState) void {
+    const kind = state.chrome.pending_notify orelse return;
+    state.chrome.pending_notify = null;
+    if (state.chrome.focused) return;
+    chrome_data.writeNotify(tty_w, state.chrome.notify_mode, kind) catch {};
+    tty_w.flush() catch {};
+}
+
+/// Applies an OSC 11 background report to the `system` theme (borrowed value; no ownership).
+fn applyColorReport(state: *TuiAppState, report: vaxis.Color.Report) void {
+    switch (report.kind) {
+        .bg => {},
+        else => return,
+    }
+    state.chrome.system_bg = report.value;
+    state.chrome.system_light = theme.isLightBackground(report.value);
+    if (state.theme_mode == .system) state.needs_full_refresh = true;
+}
 
 fn dispatchAppEvent(
     l0: std.mem.Allocator,
@@ -421,6 +454,12 @@ fn dispatchAppEvent(
             }
             if (changed) state.immediate_render_needed = true;
         },
+        .focus_in => {
+            state.chrome.focused = true;
+            vx.queryColor(tty_w, .bg) catch {};
+        },
+        .focus_out => state.chrome.focused = false,
+        .color_report => |report| applyColorReport(state, report),
         .key_press => |key| if (state.in_paste)
             try state_mod.accumulatePasteKey(l0, state, key)
         else
@@ -596,4 +635,7 @@ test "benchmarkRenderFrames measures 80x24 TUI frames cleanly with zero leaks" {
 
 test {
     _ = @import("tui/tests.zig");
+    _ = @import("tui/chrome.zig");
+    _ = @import("tui/chrome_data.zig");
+    _ = @import("tui/chrome_tests.zig");
 }

@@ -6,6 +6,7 @@ const vaxis = @import("vaxis");
 const theme = @import("theme.zig");
 const md_mod = @import("markdown.zig");
 const comp = @import("composer.zig");
+const chrome_data = @import("chrome_data.zig");
 const diff_mod = @import("diff.zig");
 
 const ThemeMode = theme.ThemeMode;
@@ -513,6 +514,8 @@ pub const TuiAppState = struct {
     theme_mode: ThemeMode,
     panel: DataPanelState,
     queue: RunningQueue = .{},
+    /// Notifications, focus, system-theme probe, todo progress, version (see chrome_data.zig).
+    chrome: chrome_data.ChromeState = .{},
     md: MarkdownStreamState = .init(),
     composer: std.ArrayList(u8) = .empty,
     cursor: usize = 0,
@@ -686,6 +689,7 @@ pub const TuiAppState = struct {
         self.clearPastes(alloc);
         self.pastes.deinit(alloc);
         self.paste_buf.deinit(alloc);
+        self.chrome.deinit(alloc);
         if (self.pending_question) |*pq| pq.deinit(alloc);
         self.approval_preview.clear();
         self.clearSessions(alloc);
@@ -1021,6 +1025,12 @@ pub const TuiAppState = struct {
         self.refreshCapsSummary();
     }
 
+    /// Active palette: `system` is resolved from the OSC 11 probe, other modes are static.
+    pub fn tokens(self: *const TuiAppState) theme.ThemeTokens {
+        if (self.theme_mode == .system) return theme.systemTokens(self.chrome.system_light, self.chrome.system_bg);
+        return theme.themeTokens(self.theme_mode);
+    }
+
     pub fn setNotice(self: *TuiAppState, msg: []const u8) void {
         const len = @min(msg.len, self.notice_buf.len);
         @memcpy(self.notice_buf[0..len], msg[0..len]);
@@ -1108,6 +1118,9 @@ pub fn syncLocalStateFromPanelField(state: *TuiAppState, fid: ConfigFieldId) voi
         .running_queue_mode => {
             const qm = state.panel.field(.running_queue_mode).value();
             state.queue.default_mode = if (std.mem.eql(u8, qm, "steer")) .steer else .follow_up;
+        },
+        .notify => {
+            if (chrome_data.NotifyMode.fromStr(state.panel.field(.notify).value())) |nm| state.chrome.notify_mode = nm;
         },
         else => {},
     }
