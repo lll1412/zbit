@@ -8,6 +8,7 @@ const md_mod = @import("markdown.zig");
 const comp = @import("composer.zig");
 const state_mod = @import("state.zig");
 const rpc = @import("rpc.zig");
+const layout_mod = @import("layout.zig");
 
 const ViewMode = theme.ViewMode;
 const resolveTheme = theme.resolveTheme;
@@ -582,6 +583,9 @@ pub fn handleKeyPress(
         vx.queueRefresh();
         return;
     }
+
+    // Ctrl+O: toggle the latest Activity group; Alt+Up/Down/Enter/Space/Esc: block-focus mode
+    if (try handleTranscriptFocusKey(l0, state, key)) return;
 
     // Ctrl+T: cycle local turn fold mode (auto -> all -> off)
     if (key.matches('t', .{ .ctrl = true })) {
@@ -1838,6 +1842,36 @@ fn openRewindPanel(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppS
     state.rewind_restore_files = false;
     sendSessionTurnsRpc(client, state);
     state.setNotice("rewind: select turn");
+}
+
+/// Ctrl+O and block-focus keys. Returns true when the key was consumed.
+/// `key` is borrowed_in_cb. Focus mode ends on Esc or any printable key (which then reaches the composer).
+fn handleTranscriptFocusKey(l0: std.mem.Allocator, state: *TuiAppState, key: vaxis.Key) !bool {
+    if (key.matches('o', .{ .ctrl = true })) {
+        if (!try layout_mod.toggleLatestActivity(l0, state)) state.setNotice("no activity to toggle");
+        return true;
+    }
+    if (key.matches(vaxis.Key.up, .{ .alt = true })) {
+        if (!layout_mod.focusStep(state, -1)) state.setNotice("nothing to focus");
+        return true;
+    }
+    if (key.matches(vaxis.Key.down, .{ .alt = true })) {
+        if (!layout_mod.focusStep(state, 1)) state.setNotice("nothing to focus");
+        return true;
+    }
+    if (state.focus_key == null) return false;
+    if (key.matches(vaxis.Key.escape, .{})) {
+        state.focus_key = null;
+        return true;
+    }
+    if (key.matches(vaxis.Key.enter, .{}) or (key.matches(' ', .{}) and !key.mods.ctrl and !key.mods.alt)) {
+        if (!try layout_mod.focusToggle(l0, state)) state.focus_key = null;
+        return true;
+    }
+    if (!key.mods.ctrl and !key.mods.alt and (key.text != null or isPrintableUnicodeScalar(key.codepoint))) {
+        state.focus_key = null; // fall through to composer
+    }
+    return false;
 }
 
 fn themeOptionIndex(options: []const []const u8, name: []const u8) ?usize {

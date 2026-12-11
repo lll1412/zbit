@@ -1319,7 +1319,11 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                 const args_sum = if (p.get("args_summary")) |sv| if (sv == .string) sv.string else "" else "";
                 const is_err = if (p.get("is_error")) |ev| if (ev == .bool) ev.bool else false else false;
                 const content = if (p.get("content")) |cv| if (cv == .string) cv.string else "" else "";
-                try state.md.appendToolEndWithTarget(l0, call_id, name, args_sum, is_err, content);
+                var end_info = parseToolEndInfo(p);
+                const display_json: ?[]u8 = if (p.get("display")) |dv| (if (dv == .object) std.json.Stringify.valueAlloc(l0, dv, .{}) catch null else null) else null;
+                defer if (display_json) |dj| l0.free(dj);
+                if (display_json) |dj| end_info.display_json = dj;
+                try state.md.appendToolEndInfo(l0, call_id, name, args_sum, is_err, content, end_info);
             } else if (std.mem.eql(u8, ev_type, "turn_stats")) {
                 try flushStreamPacer(l0, state);
                 state.immediate_render_needed = true;
@@ -1409,6 +1413,30 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
             }
         }
     }
+}
+
+/// Reads the optional additive `tool_end` fields (`duration_ms`, `exit_code`, `output_total_lines`,
+/// `display.added/removed`). `p` is borrowed_in_cb; nothing is retained.
+fn parseToolEndInfo(p: std.json.ObjectMap) md_mod.ToolEndInfo {
+    var info: md_mod.ToolEndInfo = .{};
+    if (p.get("duration_ms")) |v| if (v == .integer and v.integer >= 0) {
+        info.duration_ms = @intCast(v.integer);
+    };
+    if (p.get("exit_code")) |v| if (v == .integer) {
+        info.exit_code = std.math.cast(i32, v.integer);
+    };
+    if (p.get("output_total_lines")) |v| if (v == .integer and v.integer >= 0) {
+        info.output_total_lines = std.math.cast(u32, v.integer);
+    };
+    if (p.get("display")) |dv| if (dv == .object) {
+        if (dv.object.get("added")) |v| if (v == .integer and v.integer >= 0) {
+            info.diff_added = std.math.cast(u32, v.integer);
+        };
+        if (dv.object.get("removed")) |v| if (v == .integer and v.integer >= 0) {
+            info.diff_removed = std.math.cast(u32, v.integer);
+        };
+    };
+    return info;
 }
 
 /// Replaces the todo list from a `todo_updated` event (`items`: [{text,status}]); malformed entries are skipped.

@@ -106,6 +106,28 @@ pub fn renderFrame(l0: std.mem.Allocator, vx: *vaxis.Vaxis, tty_w: *std.Io.Write
     try renderFrameWithArena(l0, frame_arena.allocator(), vx, tty_w, state);
 }
 
+/// Block-focus highlight: selection background across the card width plus a left marker.
+/// `body` is a borrowed window; cells are rewritten in place.
+fn paintFocusedRow(body: vaxis.Window, row: u16, card_x: u16, card_w: u16, tokens: anytype) void {
+    var c: u16 = 0;
+    while (c < card_w) : (c += 1) {
+        const col = card_x + c;
+        var cell = body.readCell(col, row) orelse continue;
+        cell.style.bg = tokens.selection_bg;
+        if (c == 0 and card_x == 0 and (cell.char.grapheme.len == 0 or std.mem.eql(u8, cell.char.grapheme, " "))) {
+            cell.char = .{ .grapheme = "▌", .width = 1 };
+            cell.style.fg = tokens.accent;
+        }
+        body.writeCell(col, row, cell);
+    }
+    if (card_x > 0) {
+        body.writeCell(card_x - 1, row, .{
+            .char = .{ .grapheme = "▌", .width = 1 },
+            .style = .{ .fg = tokens.accent, .bg = tokens.selection_bg, .bold = true },
+        });
+    }
+}
+
 pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *vaxis.Vaxis, tty_w: *std.Io.Writer, state: *TuiAppState) !void {
     const tokens = state.tokens();
     const win = vx.window();
@@ -518,12 +540,14 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                     const icon: []const u8 = switch (vr.level) {
                         0 => " ◐ ",
                         1 => if (vr.fold_key == null) " ✓ " else if (vr.fold_is_folded) " ▸ ✓ " else " ▾ ✓ ",
-                        else => if (vr.fold_key == null) " ✕ " else if (vr.fold_is_folded) " ▸ ✕ " else " ▾ ✕ ",
+                        2 => if (vr.fold_key == null) " ✗ " else if (vr.fold_is_folded) " ▸ ✗ " else " ▾ ✗ ",
+                        else => if (vr.fold_key == null) " ⊘ " else if (vr.fold_is_folded) " ▸ ⊘ " else " ▾ ⊘ ",
                     };
                     const icon_fg = switch (vr.level) {
                         0 => tokens.warn,
                         1 => tokens.ok,
-                        else => tokens.err,
+                        2 => tokens.err,
+                        else => tokens.fg_muted,
                     };
                     _ = row_win.printSegment(.{
                         .text = icon,
@@ -556,6 +580,15 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                         card_x,
                         hit_opt,
                     );
+                },
+                .diff_row => {
+                    if (vr.diff_lay) |lay| {
+                        const dw = card_w -| 3;
+                        if (dw > 0) {
+                            const row_win = body.child(.{ .x_off = @intCast(card_x + 3), .y_off = @intCast(row), .width = dw, .height = 1 });
+                            _ = diff_mod.draw(row_win, tokens, lay.*, vr.diff_idx);
+                        }
+                    }
                 },
                 .code_open => {
                     const row_win = body.child(.{ .x_off = @intCast(card_x), .y_off = @intCast(row), .width = card_w, .height = 1 });
@@ -662,6 +695,9 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                 .paragraph => {
                     try renderWrappedSpansRow(fa, body, win.width, tokens, vr.spans, tokens.primaryStyle(), row, card_x, hit_opt);
                 },
+            }
+            if (state.focus_key) |fk| {
+                if (vr.fold_key) |vk| if (vk == fk) paintFocusedRow(body, row, card_x, card_w, tokens);
             }
         }
     }

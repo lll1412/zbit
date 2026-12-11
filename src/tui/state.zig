@@ -52,6 +52,7 @@ pub const VisualRowKind = enum {
     thinking_line,
     tool_header,
     tool_output,
+    diff_row,
     heading,
     code_open,
     code_line,
@@ -211,6 +212,11 @@ pub const VisualRow = struct {
     spans: []const InlineSpan = &.{},
     code_tokens: []const CodeToken = &.{},
     links: []const DetectedLink = &.{},
+    /// `.diff_row` only: arena-owned layout (immutable_shared) and the row index to draw.
+    diff_lay: ?*const diff_mod.Layout = null,
+    diff_idx: u32 = 0,
+    /// Repeats another row's fold key (e.g. a `collapse` footer): clickable but skipped by block focus.
+    no_focus: bool = false,
 };
 
 pub const TurnVisualMeta = struct {
@@ -545,6 +551,8 @@ pub const TuiAppState = struct {
     turn_fold_override: ?TurnFoldMode = null,
     fold_overrides: std.AutoHashMapUnmanaged(u64, bool) = .empty,
     fold_override_gen: u64 = 0,
+    /// Block-focus mode (Alt+Up/Down): fold key of the focused transcript block, or null.
+    focus_key: ?u64 = null,
     shimmer_enabled: bool = true,
     shimmer_phase: u32 = 0,
     branch_generation: u32 = 0,

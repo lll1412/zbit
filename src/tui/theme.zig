@@ -418,6 +418,7 @@ pub const Layout = struct {
     pub const composer_pad_min_height: u16 = 12;
     pub const composer_gap_min_height: u16 = 10;
     pub const normal_tool_preview_lines: usize = 3;
+    pub const tool_output_cap_lines: usize = 10;
     pub const auto_fold_keep_recent_turns: usize = 2;
     pub const chrome_rows: u16 = top_bar_rows + composer_rows + bottom_bar_rows;
     pub const composer_margin_x: u16 = 2;
