@@ -362,7 +362,7 @@ pub const Session = struct {
     cfg: Config,
     ext: *ext_mod.ExtManager,
     reg: *tools.Registry,
-    pool_real: @TypeOf(initPoolHelper()) = undefined,
+    pool_real: llm.ConnPoolAlias = undefined,
     jobs: tools.JobManager,
     blobs: store.BlobStore,
     flock: ?store.FlockGuard = null,
@@ -2066,10 +2066,6 @@ const L0_A_PREAMBLE_AND_RULES: []const u8 =
     \\</rules>
 ;
 
-fn initPoolHelper() llm.ConnPoolAlias {
-    unreachable;
-}
-
 fn initPoolRuntime(l0: std.mem.Allocator, io: std.Io) !llm.ConnPoolAlias {
     return llm.initConnPool(l0, io);
 }
@@ -2298,50 +2294,14 @@ fn capMemoryIndex(alloc: std.mem.Allocator, raw: []const u8) ![]u8 {
     return out.toOwnedSlice();
 }
 
-fn tryReadOptionalFile(io: std.Io, alloc: std.mem.Allocator, path: []const u8, max_bytes: usize) ?[]u8 {
-    return std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(max_bytes)) catch null;
-}
-
 fn loadProjectContextFallback(io: std.Io, alloc: std.mem.Allocator, ext: *const ext_mod.ExtManager) ![]u8 {
-    if (@hasDecl(ext_mod.ExtManager, "loadProjectContextAlloc")) {
-        return ext.loadProjectContextAlloc(io, alloc) catch alloc.dupe(u8, "");
-    }
-    if (!ext.trusted or ext.cwd.len == 0) return alloc.dupe(u8, "");
-
-    var w: std.Io.Writer.Allocating = .init(alloc);
-    errdefer w.deinit();
-
-    const names = [_][]const u8{ "AGENTS.md", "ZBIT.md" };
-    for (names) |fname| {
-        const joined = try std.fs.path.join(alloc, &.{ ext.cwd, fname });
-        defer alloc.free(joined);
-        if (tryReadOptionalFile(io, alloc, joined, 64 * 1024)) |content| {
-            defer alloc.free(content);
-            const trimmed = std.mem.trim(u8, content, " \t\r\n");
-            if (trimmed.len > 0) {
-                if (w.written().len > 0) try w.writer.writeAll("\n\n");
-                try w.writer.writeAll(trimmed);
-            }
-        }
-    }
-    return w.toOwnedSlice();
+    return ext.loadProjectContextAlloc(io, alloc) catch alloc.dupe(u8, "");
 }
 
 fn loadMemoryIndexFallback(io: std.Io, alloc: std.mem.Allocator, ext: *const ext_mod.ExtManager) ![]u8 {
-    if (@hasDecl(ext_mod.ExtManager, "loadMemoryIndexAlloc")) {
-        const raw = ext.loadMemoryIndexAlloc(io, alloc) catch return alloc.dupe(u8, "");
-        defer alloc.free(raw);
-        return capMemoryIndex(alloc, raw);
-    }
-    if (!ext.trusted or ext.cwd.len == 0) return alloc.dupe(u8, "");
-
-    const joined = try std.fs.path.join(alloc, &.{ ext.cwd, ".zbit", "MEMORY.md" });
-    defer alloc.free(joined);
-    if (tryReadOptionalFile(io, alloc, joined, 64 * 1024)) |content| {
-        defer alloc.free(content);
-        return capMemoryIndex(alloc, content);
-    }
-    return alloc.dupe(u8, "");
+    const raw = ext.loadMemoryIndexAlloc(io, alloc) catch return alloc.dupe(u8, "");
+    defer alloc.free(raw);
+    return capMemoryIndex(alloc, raw);
 }
 
 const BuiltL0Prompt = struct {
@@ -3429,14 +3389,7 @@ const StepToolDigest = struct {
     name: []const u8,
     args_json: []const u8,
     is_error: bool,
-    content_sha256: [32]u8,
 };
-
-fn computeSha256Bytes(bytes: []const u8) [32]u8 {
-    var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
-    return digest;
-}
 
 fn computeStepParamSignature(outcomes: []const StepToolDigest) [32]u8 {
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
@@ -3810,7 +3763,7 @@ fn executeTurn(self: *Session, prompt: []const u8, emitted_done: *bool) !void {
                     .is_error = true,
                 } });
                 try appendToolHistoryAndSegmentWithSummary(self, turn_id, step_idx, tc.id, tc.name, target_summary, malformed_msg);
-                try step_outcomes.append(l2, .{ .name = tc.name, .args_json = tc.args.items, .is_error = true, .content_sha256 = computeSha256Bytes(malformed_msg) });
+                try step_outcomes.append(l2, .{ .name = tc.name, .args_json = tc.args.items, .is_error = true });
                 continue;
             }
 
@@ -3830,7 +3783,7 @@ fn executeTurn(self: *Session, prompt: []const u8, emitted_done: *bool) !void {
                         .is_error = true,
                     } });
                     try appendToolHistoryAndSegmentWithSummary(self, turn_id, step_idx, tc.id, tc.name, target_summary, reason);
-                    try step_outcomes.append(l2, .{ .name = tc.name, .args_json = effective_args, .is_error = true, .content_sha256 = computeSha256Bytes(reason) });
+                    try step_outcomes.append(l2, .{ .name = tc.name, .args_json = effective_args, .is_error = true });
                     continue;
                 },
                 .modify => |new_args| {
@@ -3844,7 +3797,7 @@ fn executeTurn(self: *Session, prompt: []const u8, emitted_done: *bool) !void {
                             .is_error = true,
                         } });
                         try appendToolHistoryAndSegmentWithSummary(self, turn_id, step_idx, tc.id, tc.name, target_summary, mod_err);
-                        try step_outcomes.append(l2, .{ .name = tc.name, .args_json = new_args, .is_error = true, .content_sha256 = computeSha256Bytes(mod_err) });
+                        try step_outcomes.append(l2, .{ .name = tc.name, .args_json = new_args, .is_error = true });
                         continue;
                     }
                     effective_args = new_args;
@@ -3866,7 +3819,7 @@ fn executeTurn(self: *Session, prompt: []const u8, emitted_done: *bool) !void {
                     .is_error = true,
                 } });
                 try appendToolHistoryAndSegmentWithSummary(self, turn_id, step_idx, tc.id, tc.name, target_summary, blocked_msg);
-                try step_outcomes.append(l2, .{ .name = tc.name, .args_json = effective_args, .is_error = true, .content_sha256 = computeSha256Bytes(blocked_msg) });
+                try step_outcomes.append(l2, .{ .name = tc.name, .args_json = effective_args, .is_error = true });
                 continue;
             }
 
@@ -3901,7 +3854,7 @@ fn executeTurn(self: *Session, prompt: []const u8, emitted_done: *bool) !void {
                         .is_error = true,
                     } });
                     try appendToolHistoryAndSegmentWithSummary(self, turn_id, step_idx, tc.id, tc.name, target_summary, denied_msg);
-                    try step_outcomes.append(l2, .{ .name = tc.name, .args_json = effective_args, .is_error = true, .content_sha256 = computeSha256Bytes(denied_msg) });
+                    try step_outcomes.append(l2, .{ .name = tc.name, .args_json = effective_args, .is_error = true });
                     continue;
                 }
             }
@@ -3956,24 +3909,8 @@ fn executeTurn(self: *Session, prompt: []const u8, emitted_done: *bool) !void {
             if (!has_side_effect) {
                 try post_batch.append(l2, makeWalRecord(self, .step_assistant, turn_id, step_idx, eff_attempt, "", step_asst_payload));
             }
-            for (results) |res| {
-                var args_sum: []const u8 = "";
-                for (approved.items) |ap| {
-                    if (std.mem.eql(u8, ap.call_id, res.call_id)) {
-                        args_sum = ap.args_summary;
-                        break;
-                    }
-                }
-                const payload = try makeToolCommittedPayload(l2, isPureReadOnlyBuiltin(res.name), res.name, args_sum, res.is_error, res.content);
-                try post_batch.append(l2, makeWalRecord(self, .tool_committed, turn_id, step_idx, eff_attempt, res.call_id, payload));
-            }
-            appendWalBatch(self, post_batch.items) catch |err| {
-                emitted_done.* = true;
-                try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = false, .err_msg = @errorName(err) } });
-                return err;
-            };
-
-            for (results) |res| {
+            const matched = try l2.alloc(struct { sum: []const u8, args: []const u8 }, results.len);
+            for (results, 0..) |res, ri| {
                 var args_sum: []const u8 = "";
                 var eff_args: []const u8 = "{}";
                 for (approved.items) |ap| {
@@ -3983,15 +3920,27 @@ fn executeTurn(self: *Session, prompt: []const u8, emitted_done: *bool) !void {
                         break;
                     }
                 }
+                matched[ri] = .{ .sum = args_sum, .args = eff_args };
+                const payload = try makeToolCommittedPayload(l2, isPureReadOnlyBuiltin(res.name), res.name, args_sum, res.is_error, res.content);
+                try post_batch.append(l2, makeWalRecord(self, .tool_committed, turn_id, step_idx, eff_attempt, res.call_id, payload));
+            }
+            appendWalBatch(self, post_batch.items) catch |err| {
+                emitted_done.* = true;
+                try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = false, .err_msg = @errorName(err) } });
+                return err;
+            };
+
+            for (results, 0..) |res, ri| {
+                const m = matched[ri];
                 try emitEvent(self, .{ .tool_end = .{
                     .call_id = res.call_id,
                     .name = res.name,
-                    .args_summary = args_sum,
+                    .args_summary = m.sum,
                     .content = res.content,
                     .is_error = res.is_error,
                 } });
-                try appendToolHistoryAndSegmentWithSummary(self, turn_id, step_idx, res.call_id, res.name, args_sum, res.content);
-                try step_outcomes.append(l2, .{ .name = res.name, .args_json = eff_args, .is_error = res.is_error, .content_sha256 = computeSha256Bytes(res.content) });
+                try appendToolHistoryAndSegmentWithSummary(self, turn_id, step_idx, res.call_id, res.name, m.sum, res.content);
+                try step_outcomes.append(l2, .{ .name = res.name, .args_json = m.args, .is_error = res.is_error });
 
                 if (res.is_error and std.mem.startsWith(u8, res.content, "[MALFORMED_TOOL_CALL")) {
                     step_had_malformed = true;
@@ -6226,13 +6175,11 @@ test "LoopGuard detects noisy-output same-param repeat, 3-step cycle, and consec
         .name = "bash",
         .args_json = "{\"command\":\"pytest\"}",
         .is_error = false,
-        .content_sha256 = computeSha256Bytes("run1 time=0.11s"),
     }};
     const same_call_noisy = [_]StepToolDigest{.{
         .name = "bash",
         .args_json = "{\"command\":\"pytest\"}",
         .is_error = false,
-        .content_sha256 = computeSha256Bytes("run2 time=0.99s"),
     }};
 
     // Same tool+args despite changing output hash: warns at 3, gates at 5
@@ -6244,9 +6191,9 @@ test "LoopGuard detects noisy-output same-param repeat, 3-step cycle, and consec
 
     // 3-step cycle A -> B -> C repeated 3 times triggers gate_cycle
     lg.resetCounters();
-    const call_a = [_]StepToolDigest{.{ .name = "read", .args_json = "{\"path\":\"a.zig\"}", .is_error = false, .content_sha256 = @splat(1) }};
-    const call_b = [_]StepToolDigest{.{ .name = "read", .args_json = "{\"path\":\"b.zig\"}", .is_error = false, .content_sha256 = @splat(2) }};
-    const call_c = [_]StepToolDigest{.{ .name = "read", .args_json = "{\"path\":\"c.zig\"}", .is_error = false, .content_sha256 = @splat(3) }};
+    const call_a = [_]StepToolDigest{.{ .name = "read", .args_json = "{\"path\":\"a.zig\"}", .is_error = false }};
+    const call_b = [_]StepToolDigest{.{ .name = "read", .args_json = "{\"path\":\"b.zig\"}", .is_error = false }};
+    const call_c = [_]StepToolDigest{.{ .name = "read", .args_json = "{\"path\":\"c.zig\"}", .is_error = false }};
     // Rep 1
     try std.testing.expectEqual(LoopObservation.ok, lg.observeStep(&call_a, 1));
     try std.testing.expectEqual(LoopObservation.ok, lg.observeStep(&call_b, 1));
@@ -6266,7 +6213,7 @@ test "LoopGuard detects noisy-output same-param repeat, 3-step cycle, and consec
     while (idx < 6) : (idx += 1) {
         var abuf: [32]u8 = undefined;
         const args = try std.fmt.bufPrint(&abuf, "{{\"path\":\"m{d}.txt\"}}", .{idx});
-        const err_step = [_]StepToolDigest{.{ .name = "read", .args_json = args, .is_error = true, .content_sha256 = @splat(@intCast(idx)) }};
+        const err_step = [_]StepToolDigest{.{ .name = "read", .args_json = args, .is_error = true }};
         const obs = lg.observeStep(&err_step, 0);
         if (idx == 3) {
             try std.testing.expectEqual(LoopObservation.warn_error_streak, obs);

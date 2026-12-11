@@ -16,27 +16,6 @@ pub const ThemeMode = enum {
     no_color,
 };
 
-pub const DetailLevel = enum {
-    compact,
-    normal,
-    verbose,
-
-    pub fn next(self: DetailLevel) DetailLevel {
-        return switch (self) {
-            .compact => .normal,
-            .normal => .verbose,
-            .verbose => .compact,
-        };
-    }
-
-    pub fn fromStr(s: []const u8) ?DetailLevel {
-        if (std.mem.eql(u8, s, "compact")) return .compact;
-        if (std.mem.eql(u8, s, "normal")) return .normal;
-        if (std.mem.eql(u8, s, "verbose")) return .verbose;
-        return null;
-    }
-};
-
 pub const TurnFoldMode = enum {
     auto,
     all,
@@ -54,27 +33,6 @@ pub const TurnFoldMode = enum {
         if (std.mem.eql(u8, s, "auto")) return .auto;
         if (std.mem.eql(u8, s, "all")) return .all;
         if (std.mem.eql(u8, s, "off")) return .off;
-        return null;
-    }
-};
-
-pub const ActivityGroupMode = enum {
-    collapse,
-    separate,
-    expand,
-
-    pub fn next(self: ActivityGroupMode) ActivityGroupMode {
-        return switch (self) {
-            .collapse => .separate,
-            .separate => .expand,
-            .expand => .collapse,
-        };
-    }
-
-    pub fn fromStr(s: []const u8) ?ActivityGroupMode {
-        if (std.mem.eql(u8, s, "collapse")) return .collapse;
-        if (std.mem.eql(u8, s, "separate")) return .separate;
-        if (std.mem.eql(u8, s, "expand")) return .expand;
         return null;
     }
 };
@@ -2254,8 +2212,8 @@ pub fn benchmarkRenderFrames(
     const samples = @max(@as(usize, 1), sample_iters);
     var state = TuiAppState.init(false);
     defer state.deinit(gpa);
-    state.turn_fold = fold_mode;
-    state.detail_level = .compact;
+    state.view_mode = .compact;
+    state.turn_fold_override = fold_mode;
     var client = serve.Client.connectFd(gpa, io, -1);
 
     for (0..turns) |ti| {
@@ -2487,9 +2445,8 @@ const VisualRowCacheKey = struct {
     committed_generation: u64 = std.math.maxInt(u64),
     card_w: u16 = 0,
     body_text_w: usize = 0,
-    detail_level: DetailLevel = .compact,
-    turn_fold: TurnFoldMode = .auto,
-    activity_group: ActivityGroupMode = .collapse,
+    view_mode: ViewMode = .compact,
+    effective_turn_fold: TurnFoldMode = .auto,
     fold_override_gen: u64 = 0,
     active_thinking_tenth: ?u64 = null,
     has_pending_thinking: bool = false,
@@ -2500,9 +2457,8 @@ const VisualRowCacheKey = struct {
         return a.committed_generation == b.committed_generation and
             a.card_w == b.card_w and
             a.body_text_w == b.body_text_w and
-            a.detail_level == b.detail_level and
-            a.turn_fold == b.turn_fold and
-            a.activity_group == b.activity_group and
+            a.view_mode == b.view_mode and
+            a.effective_turn_fold == b.effective_turn_fold and
             a.fold_override_gen == b.fold_override_gen and
             a.active_thinking_tenth == b.active_thinking_tenth and
             a.has_pending_thinking == b.has_pending_thinking;
@@ -2822,9 +2778,7 @@ const TuiAppState = struct {
     auto_scroll: bool = true,
     is_running: bool = false,
     view_mode: ViewMode = .compact,
-    detail_level: DetailLevel = .compact,
-    turn_fold: TurnFoldMode = .auto,
-    activity_group: ActivityGroupMode = .collapse,
+    turn_fold_override: ?TurnFoldMode = null,
     fold_overrides: std.AutoHashMapUnmanaged(u64, bool) = .empty,
     fold_override_gen: u64 = 0,
     shimmer_enabled: bool = true,
@@ -2989,6 +2943,10 @@ const TuiAppState = struct {
 
     fn lastOpenedUri(self: *const TuiAppState) []const u8 {
         return self.last_opened_uri_buf[0..self.last_opened_uri_len];
+    }
+
+    fn effectiveTurnFold(self: *const TuiAppState) TurnFoldMode {
+        return self.turn_fold_override orelse if (self.view_mode == .verbose) .off else .auto;
     }
 
     fn clearFoldOverrides(self: *TuiAppState) void {
@@ -3985,23 +3943,7 @@ const CONFIG_SOURCE_LITERALS = std.StaticStringMap([]const u8).initComptime(.{
 
 fn syncViewSubModes(state: *TuiAppState, vm: ViewMode) void {
     state.view_mode = vm;
-    switch (vm) {
-        .compact => {
-            state.detail_level = .compact;
-            state.turn_fold = .auto;
-            state.activity_group = .collapse;
-        },
-        .normal => {
-            state.detail_level = .normal;
-            state.turn_fold = .auto;
-            state.activity_group = .separate;
-        },
-        .verbose => {
-            state.detail_level = .verbose;
-            state.turn_fold = .off;
-            state.activity_group = .expand;
-        },
-    }
+    state.turn_fold_override = null;
     state.clearFoldOverrides();
 }
 
@@ -4029,10 +3971,11 @@ fn syncLocalStateFromPanelField(state: *TuiAppState, fid: ConfigFieldId) void {
     }
 }
 
-fn normalizePermStr(raw: []const u8) []const u8 {
-    if (std.mem.eql(u8, raw, "full_access") or std.mem.eql(u8, raw, "full-access")) return "full-access";
-    if (std.mem.eql(u8, raw, "accept_edits") or std.mem.eql(u8, raw, "accept-edits") or std.mem.eql(u8, raw, "auto")) return "auto";
-    return "ask";
+fn parseCanonicalPermStr(raw: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, raw, "ask")) return "ask";
+    if (std.mem.eql(u8, raw, "auto")) return "auto";
+    if (std.mem.eql(u8, raw, "full-access") or std.mem.eql(u8, raw, "full_access")) return "full-access";
+    return null;
 }
 
 fn applyConfigPayload(state: *TuiAppState, obj: std.json.ObjectMap) void {
@@ -4045,8 +3988,11 @@ fn applyConfigPayload(state: *TuiAppState, obj: std.json.ObjectMap) void {
             for (&state.panel.config_fields, 0..) |*cf, idx| {
                 if (!std.mem.eql(u8, cf.key, k)) continue;
                 if (fobj.get("value")) |vv| if (vv == .string) {
-                    const norm = if (std.mem.eql(u8, k, "permission_mode")) normalizePermStr(vv.string) else vv.string;
-                    setFieldOptionByStr(cf, norm);
+                    if (std.mem.eql(u8, k, "permission_mode")) {
+                        if (parseCanonicalPermStr(vv.string)) |norm| setFieldOptionByStr(cf, norm);
+                    } else {
+                        setFieldOptionByStr(cf, vv.string);
+                    }
                 };
                 if (fobj.get("source")) |sv| if (sv == .string) {
                     if (CONFIG_SOURCE_LITERALS.get(sv.string)) |lit| cf.source = lit;
@@ -4060,22 +4006,15 @@ fn applyConfigPayload(state: *TuiAppState, obj: std.json.ObjectMap) void {
         }
     };
 
-    // 2. Flat key hydration (backward-compatible with compact RPC payloads)
+    // 2. Flat key hydration (canonical keys only)
     if (obj.get("tui_theme")) |v| if (v == .string) {
         setFieldOptionByStr(state.panel.fieldPtr(.theme), v.string);
         syncLocalStateFromPanelField(state, .theme);
     };
-    if (obj.get("tui_view")) |v| {
-        if (v == .string) {
-            setFieldOptionByStr(state.panel.fieldPtr(.view), v.string);
-            syncLocalStateFromPanelField(state, .view);
-        }
-    } else if (obj.get("tui_detail_level")) |dlv| {
-        if (dlv == .string) {
-            setFieldOptionByStr(state.panel.fieldPtr(.view), dlv.string);
-            syncLocalStateFromPanelField(state, .view);
-        }
-    }
+    if (obj.get("tui_view")) |v| if (v == .string) {
+        setFieldOptionByStr(state.panel.fieldPtr(.view), v.string);
+        syncLocalStateFromPanelField(state, .view);
+    };
     if (obj.get("tui_shimmer")) |v| {
         if (v == .bool) {
             setFieldOptionByStr(state.panel.fieldPtr(.shimmer), if (v.bool) "true" else "false");
@@ -4087,7 +4026,9 @@ fn applyConfigPayload(state: *TuiAppState, obj: std.json.ObjectMap) void {
         }
     }
     if (obj.get("permission_mode")) |v| if (v == .string) {
-        setFieldOptionByStr(state.panel.fieldPtr(.permission_mode), normalizePermStr(v.string));
+        if (parseCanonicalPermStr(v.string)) |norm| {
+            setFieldOptionByStr(state.panel.fieldPtr(.permission_mode), norm);
+        }
     };
     if (obj.get("running_queue_mode")) |v| if (v == .string) {
         setFieldOptionByStr(state.panel.fieldPtr(.running_queue_mode), v.string);
@@ -4939,9 +4880,10 @@ fn handleKeyPress(
 
     // Ctrl+T: cycle local turn fold mode (auto -> all -> off)
     if (key.matches('t', .{ .ctrl = true })) {
-        state.turn_fold = state.turn_fold.next();
+        const next_tf = state.effectiveTurnFold().next();
+        state.turn_fold_override = next_tf;
         state.clearFoldOverrides();
-        const tf_str = @tagName(state.turn_fold);
+        const tf_str = @tagName(next_tf);
         var nbuf: [32]u8 = undefined;
         var nw: std.Io.Writer = .fixed(&nbuf);
         nw.print("turns: {s}", .{tf_str}) catch {};
@@ -5631,11 +5573,12 @@ fn executeSlashCommand(
             if (arg.len == 0) {
                 state.panel.openTab(.config);
                 state.panel.config_vp.selected = ConfigFieldId.permission_mode.idx();
-            } else {
-                const norm = normalizePermStr(arg);
+            } else if (parseCanonicalPermStr(arg)) |norm| {
                 setFieldOptionByStr(state.panel.fieldPtr(.permission_mode), norm);
                 state.setNotice(norm);
                 try sendConfigSetRpc(l0, client, state, "permission_mode", norm);
+            } else {
+                state.setNotice("invalid permission mode (ask|auto|full-access)");
             }
         },
         .config => state.panel.openTab(.config),
@@ -6188,7 +6131,7 @@ fn rebuildVisualRowCache(
 
     for (turns.items) |t| {
         const turn_fk = makeFoldKey(1, t.turn_num);
-        const default_turn_folded: bool = if (t.turn_num == 0) false else switch (state.turn_fold) {
+        const default_turn_folded: bool = if (t.turn_num == 0) false else switch (state.effectiveTurnFold()) {
             .off => false,
             .auto => t.turn_num + Layout.auto_fold_keep_recent_turns <= total_turns,
             .all => t.turn_num < total_turns,
@@ -6245,7 +6188,7 @@ fn rebuildVisualRowCache(
                 const a_stats = summarizeActivityRange(lines_slice[li..run_end], segs, tail_pending_seg, now_ms);
                 if (a_stats.total_tools > 0) {
                     const act_fk = makeFoldKey(2, li);
-                    const default_act_collapse = (state.activity_group == .collapse and state.detail_level == .compact);
+                    const default_act_collapse = (state.view_mode == .compact);
                     const act_override = if (li < expanded_act_until) null else state.fold_overrides.get(act_fk);
                     const act_collapsed = act_override orelse default_act_collapse;
                     if (act_collapsed and li >= expanded_act_until) {
@@ -6302,7 +6245,7 @@ fn rebuildVisualRowCache(
                 } else null;
                 const t_stats = summarizeActivityRange(lines_slice[li..run_end], segs, tail_pending_seg, now_ms);
                 const think_fk = makeFoldKey(3, li);
-                const default_folded_think = (state.detail_level != .verbose and state.activity_group != .expand);
+                const default_folded_think = (state.view_mode != .verbose);
                 const folded_think = state.fold_overrides.get(think_fk) orelse default_folded_think;
                 const raw_hdr = try formatThinkingHeader(ca, t_stats, folded_think, false);
                 const hdr = try truncateUtf8ToWidth(ca, raw_hdr, body_text_w);
@@ -6368,7 +6311,7 @@ fn rebuildVisualRowCache(
                 };
                 if (st_lvl == 0) has_active_shimmer = true;
                 const tool_fk = makeFoldKey(4, li);
-                const default_tool_folded = (state.detail_level == .compact and state.activity_group != .expand);
+                const default_tool_folded = (state.view_mode == .compact);
                 const tool_folded = state.fold_overrides.get(tool_fk) orelse default_tool_folded;
                 const expand_outputs = !tool_folded;
                 const name_duped = try ca.dupe(u8, ln.text);
@@ -6394,7 +6337,7 @@ fn rebuildVisualRowCache(
 
                 if (expand_outputs and out_count > 0) {
                     const explicit_expanded = (state.fold_overrides.get(tool_fk) == false);
-                    const show_limit: usize = if (state.detail_level == .verbose or explicit_expanded)
+                    const show_limit: usize = if (state.view_mode == .verbose or explicit_expanded)
                         out_count
                     else
                         @min(out_count, Layout.normal_tool_preview_lines);
@@ -6409,7 +6352,7 @@ fn rebuildVisualRowCache(
                             shown_rows += 1;
                         }
                     }
-                    if (!explicit_expanded and state.detail_level != .verbose and out_count > Layout.normal_tool_preview_lines) {
+                    if (!explicit_expanded and state.view_mode != .verbose and out_count > Layout.normal_tool_preview_lines) {
                         const more_msg = try ca.print("… (+{d} more lines — click to expand)", .{out_count - Layout.normal_tool_preview_lines});
                         try visual_rows.append(ca, .{
                             .vkind = .tool_output,
@@ -6481,7 +6424,7 @@ fn rebuildVisualRowCache(
                 },
                 .tool_running, .tool_ok, .tool_err => unreachable,
                 .tool_output => {
-                    if (state.detail_level != .compact or state.activity_group == .expand) {
+                    if (state.view_mode != .compact) {
                         const out_w: usize = @max(@as(usize, 8), @as(usize, card_w) -| 6);
                         const t_owned = try ca.dupe(u8, ln.text);
                         const wrapped = try wrapTextToWidth(ca, t_owned, out_w);
@@ -6599,7 +6542,7 @@ fn rebuildVisualRowCache(
             });
         } else {
             const pend_think_fk = makeFoldKey(3, lines_slice.len);
-            const folded_think = state.fold_overrides.get(pend_think_fk) orelse (state.detail_level != .verbose and state.activity_group != .expand);
+            const folded_think = state.fold_overrides.get(pend_think_fk) orelse (state.view_mode != .verbose);
             const hdr = try truncateUtf8ToWidth(ca, try formatThinkingHeader(ca, p_stats, folded_think, true), body_text_w);
             try visual_rows.append(ca, .{
                 .vkind = .thinking_header,
@@ -6958,9 +6901,8 @@ fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *vaxis
             .committed_generation = state.md.committed_generation,
             .card_w = card_w,
             .body_text_w = body_text_w,
-            .detail_level = state.detail_level,
-            .turn_fold = state.turn_fold,
-            .activity_group = state.activity_group,
+            .view_mode = state.view_mode,
+            .effective_turn_fold = state.effectiveTurnFold(),
             .fold_override_gen = state.fold_override_gen,
             .active_thinking_tenth = active_thinking_tenth,
             .has_pending_thinking = has_pending_thinking,
@@ -8691,7 +8633,7 @@ test "TUI config/get hydrates light theme, permission_mode, and running_queue_mo
 
     var client = serve.Client.connectFd(gpa, io, -1);
     state.req_config_get = 99;
-    try handleRpcEvent(gpa, &state, &client, "{\"jsonrpc\":\"2.0\",\"id\":99,\"result\":{\"tui_theme\":\"light\",\"permission_mode\":\"accept-edits\",\"running_queue_mode\":\"steer\",\"trusted\":true,\"branch_generation\":2}}");
+    try handleRpcEvent(gpa, &state, &client, "{\"jsonrpc\":\"2.0\",\"id\":99,\"result\":{\"tui_theme\":\"light\",\"permission_mode\":\"auto\",\"running_queue_mode\":\"steer\",\"trusted\":true,\"branch_generation\":2}}");
 
     try std.testing.expectEqual(ThemeMode.light, state.theme_mode);
     try std.testing.expectEqual(ThemeMode.light, state.panel.currentTheme());
@@ -9085,8 +9027,8 @@ test "renderFrame: tui.view presets (compact/normal/verbose), tool (target) head
     defer h.deinit();
     h.state.md.clock_override_ms = 1000;
 
-    try std.testing.expectEqual(DetailLevel.compact, h.state.detail_level);
-    try std.testing.expectEqual(ActivityGroupMode.collapse, h.state.activity_group);
+    try std.testing.expectEqual(ViewMode.compact, h.state.view_mode);
+    try std.testing.expectEqual(TurnFoldMode.auto, h.state.effectiveTurnFold());
     try h.state.md.appendUserMessage(gpa, "inspect tool");
     try h.state.md.feedThinking(gpa, "secret thought 1\nsecret thought 2\n");
     h.state.md.clock_override_ms = 2400;
@@ -9135,7 +9077,7 @@ test "renderFrame: multi-turn folding auto/all/off cycles via Ctrl+T" {
     var h = try TestRenderHarness.init(gpa, io, 80, 30);
     defer h.deinit();
 
-    try std.testing.expectEqual(TurnFoldMode.auto, h.state.turn_fold);
+    try std.testing.expectEqual(TurnFoldMode.auto, h.state.effectiveTurnFold());
     try h.state.md.appendUserMessage(gpa, "Turn one prompt");
     try h.state.md.feedText(gpa, "Reply 1A\nReply 1B\n");
     try h.state.md.appendUserMessage(gpa, "Turn two prompt");
@@ -9154,7 +9096,7 @@ test "renderFrame: multi-turn folding auto/all/off cycles via Ctrl+T" {
 
     // 2. Ctrl+T -> all: Turns 1 & 2 folded, only Turn 3 expanded
     try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 't', .mods = .{ .ctrl = true } });
-    try std.testing.expectEqual(TurnFoldMode.all, h.state.turn_fold);
+    try std.testing.expectEqual(TurnFoldMode.all, h.state.effectiveTurnFold());
     try h.render();
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ Turn 1: Turn one prompt")) != null);
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ Turn 2: Turn two prompt")) != null);
@@ -9164,7 +9106,7 @@ test "renderFrame: multi-turn folding auto/all/off cycles via Ctrl+T" {
 
     // 3. Ctrl+T -> off: all 3 turns expanded
     try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 't', .mods = .{ .ctrl = true } });
-    try std.testing.expectEqual(TurnFoldMode.off, h.state.turn_fold);
+    try std.testing.expectEqual(TurnFoldMode.off, h.state.effectiveTurnFold());
     try h.render();
     try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "▸ Turn 1:"));
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Reply 1A")) != null);
@@ -9178,7 +9120,7 @@ test "renderFrame: sticky scrolled user prompt header and unclipped bottom" {
     var h = try TestRenderHarness.init(gpa, io, 80, 20);
     defer h.deinit();
 
-    h.state.turn_fold = .off;
+    h.state.turn_fold_override = .off;
     try h.state.md.appendUserMessage(gpa, "First prompt alpha");
     for (1..26) |idx| {
         var line_buf: [32]u8 = undefined;
@@ -9337,8 +9279,7 @@ test "renderFrame: Ctrl+P grouped Config panel exposes tui.view & editable 3-tie
     try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.right });
     try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.right });
     try std.testing.expectEqual(ViewMode.verbose, h.state.view_mode);
-    try std.testing.expectEqual(DetailLevel.verbose, h.state.detail_level);
-    try std.testing.expectEqual(TurnFoldMode.off, h.state.turn_fold);
+    try std.testing.expectEqual(TurnFoldMode.off, h.state.effectiveTurnFold());
     try h.render();
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "verbose (")) != null);
 
@@ -9361,7 +9302,7 @@ test "renderFrame: Ctrl+P grouped Config panel exposes tui.view & editable 3-tie
     try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "1 config"));
 }
 
-test "applyConfigPayload hydrates source, locked, tui.view, normalized permissions, and legacy fallback" {
+test "applyConfigPayload hydrates source, locked, tui.view, normalized permissions, and ignores retired aliases" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var state = TuiAppState.init(false);
@@ -9382,25 +9323,34 @@ test "applyConfigPayload hydrates source, locked, tui.view, normalized permissio
 
     try std.testing.expectEqual(ThemeMode.light, state.theme_mode);
     try std.testing.expectEqual(ViewMode.verbose, state.view_mode);
-    try std.testing.expectEqual(DetailLevel.verbose, state.detail_level);
-    try std.testing.expectEqual(TurnFoldMode.off, state.turn_fold);
+    try std.testing.expectEqual(TurnFoldMode.off, state.effectiveTurnFold());
     try std.testing.expectEqualStrings("global", state.panel.field(.theme).source);
     try std.testing.expectEqualStrings("project", state.panel.field(.view).source);
     try std.testing.expect(state.panel.field(.view).locked);
     try std.testing.expectEqualStrings("full-access", state.panel.currentPerm());
     try std.testing.expect(!state.panel.field(.permission_mode).locked);
 
-    // Legacy flat fallback (`tui_detail_level`) hydrates `view` cleanly
+    // Retired legacy keys/aliases must NOT mutate state or silently fall back to ask
     state.req_config_get = 78;
     try handleRpcEvent(
         gpa,
         &state,
         &client,
-        "{\"jsonrpc\":\"2.0\",\"id\":78,\"result\":{\"tui_detail_level\":\"normal\",\"permission_mode\":\"accept_edits\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":78,\"result\":{\"tui_detail_level\":\"compact\",\"permission_mode\":\"accept_edits\"}}",
     );
-    try std.testing.expectEqual(ViewMode.normal, state.view_mode);
-    try std.testing.expectEqual(ActivityGroupMode.separate, state.activity_group);
-    try std.testing.expectEqualStrings("auto", state.panel.currentPerm());
+    try std.testing.expectEqual(ViewMode.verbose, state.view_mode);
+    try std.testing.expectEqualStrings("full-access", state.panel.currentPerm());
+
+    // Invalid `/permissions` argument leaves state untouched and sets error notice
+    var h = try TestRenderHarness.init(gpa, io, 80, 20);
+    defer h.deinit();
+    setFieldOptionByStr(h.state.panel.fieldPtr(.permission_mode), "full-access");
+    try executeSlashCommand(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{
+        .spec = BUILTIN_SLASH_COMMANDS[2],
+        .args = "accept-edits",
+    });
+    try std.testing.expectEqualStrings("full-access", h.state.panel.currentPerm());
+    try std.testing.expect(std.mem.indexOf(u8, h.state.notice(), "invalid permission mode") != null);
 }
 
 test "benchmarkRenderFrames measures 80x24 TUI frames cleanly with zero leaks" {
@@ -9468,7 +9418,7 @@ test "thinking duration and token counter distinguish exact zero vs byte fallbac
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "◇ Thinking · 0.3s · 0 tok")) != null);
 }
 
-test "activity_group modes collapse semantic categories, separate, and expand cleanly" {
+test "tui.view presets collapse semantic categories, separate, and expand cleanly" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var h = try TestRenderHarness.init(gpa, io, 120, 28);
@@ -9488,18 +9438,18 @@ test "activity_group modes collapse semantic categories, separate, and expand cl
     try h.state.md.appendToolEnd(gpa, "job", true, "boom");
     try h.state.md.feedText(gpa, "All done.\n");
 
-    // 1. Default collapse: single semantic activity header summarizing all adjacent ops
+    // 1. Default compact: single semantic activity header summarizing all adjacent ops
     try h.render();
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "✕ Activity · ran 4 cmds · read 1 file · edited 1 file · searched 1 · 1 failed · thought 1.1s (15 tok)")) != null);
 
-    // 2. separate: displays separate ◇ Thinking + individual tool headers
-    h.state.activity_group = .separate;
+    // 2. normal: displays separate ◇ Thinking + individual tool headers with output preview
+    syncViewSubModes(&h.state, .normal);
     try h.render();
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ ◇ Thinking · 1.1s · 15 tok · 1 lines")) != null);
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "read · 1 line")) != null);
 
-    // 3. expand: shows thinking body and tool outputs even at compact detail_level
-    h.state.activity_group = .expand;
+    // 3. verbose: shows thinking body and full tool outputs
+    syncViewSubModes(&h.state, .verbose);
     try h.render();
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "plan reads and edits")) != null);
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "boom")) != null);

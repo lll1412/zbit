@@ -29,27 +29,12 @@ pub const ConfigSource = enum(u8) {
     cli = 5,
 };
 
-pub const ProviderAuthKind = enum {
-    api_key,
-    openai_oauth_planned,
-};
-
-pub const ProviderConfig = struct {
-    id: []const u8 = "openai",
-    base_url: []const u8,
-    api_key: []const u8,
-    auth_kind: ProviderAuthKind = .api_key,
-};
-
 pub const EffortLevel = enum { off, low, medium, high, xhigh };
 pub const PermissionMode = enum { ask, auto, full_access };
 pub const SandboxMode = enum { read_only, workspace_write, full };
 pub const RunningQueueMode = enum { follow_up, steer };
 pub const TuiTheme = enum { dark, light };
 pub const TuiViewMode = enum { compact, normal, verbose };
-pub const TuiDetailLevel = enum { compact, normal, verbose };
-pub const TuiTurnFold = enum { auto, all, off };
-pub const TuiActivityGroup = enum { collapse, separate, expand };
 pub const TuiScreenMode = enum { alt, inline_mode };
 pub const WalFsyncMode = enum { full_barrier };
 
@@ -232,36 +217,6 @@ pub const SCALAR_CONFIG_SPECS = [_]ConfigScalarSpec{
         .expose_in_panel = true,
     },
     .{
-        .field_name = "tui_detail_level",
-        .key = "tui.detail_level",
-        .rpc_key = "tui_detail_level",
-        .json_section = "tui",
-        .json_leaf = "detail_level",
-        .group = .internal,
-        .untrusted_whitelisted = true,
-        .expose_in_rpc_flat = true,
-    },
-    .{
-        .field_name = "tui_turn_fold",
-        .key = "tui.turn_fold",
-        .rpc_key = "tui_turn_fold",
-        .json_section = "tui",
-        .json_leaf = "turn_fold",
-        .group = .internal,
-        .untrusted_whitelisted = true,
-        .expose_in_rpc_flat = true,
-    },
-    .{
-        .field_name = "tui_activity_group",
-        .key = "tui.activity_group",
-        .rpc_key = "tui_activity_group",
-        .json_section = "tui",
-        .json_leaf = "activity_group",
-        .group = .internal,
-        .untrusted_whitelisted = true,
-        .expose_in_rpc_flat = true,
-    },
-    .{
         .field_name = "tui_shimmer",
         .key = "tui.shimmer",
         .rpc_key = "tui_shimmer",
@@ -377,9 +332,7 @@ pub fn parseEnumValue(comptime E: type, raw: []const u8) ?E {
     if (E == EffortLevel and std.mem.eql(u8, raw, "none")) return .off;
     if (E == TuiScreenMode and std.mem.eql(u8, raw, "inline")) return .inline_mode;
     if (E == PermissionMode) {
-        if (std.mem.eql(u8, raw, "full-access") or std.mem.eql(u8, raw, "full_access") or std.mem.eql(u8, raw, "full")) return .full_access;
-        if (std.mem.eql(u8, raw, "accept-edits") or std.mem.eql(u8, raw, "accept_edits")) return .auto;
-        if (std.mem.eql(u8, raw, "plan")) return .ask;
+        if (std.mem.eql(u8, raw, "full-access") or std.mem.eql(u8, raw, "full_access")) return .full_access;
     }
     const info = @typeInfo(E).@"enum";
     inline for (info.field_names) |fname| {
@@ -414,9 +367,6 @@ pub const ConfigStore = struct {
     running_queue_mode: RunningQueueMode = .follow_up,
     tui_theme: TuiTheme = .dark,
     tui_view: TuiViewMode = .compact,
-    tui_detail_level: TuiDetailLevel = .compact,
-    tui_turn_fold: TuiTurnFold = .auto,
-    tui_activity_group: TuiActivityGroup = .collapse,
     tui_shimmer: bool = true,
     tui_screen_mode: TuiScreenMode = .alt,
     tui_mouse: bool = true,
@@ -590,24 +540,6 @@ pub const ConfigStore = struct {
                         @field(self, spec.field_name) = parsed;
                         if (comptime std.mem.eql(u8, spec.field_name, "permission_mode")) {
                             self.sandbox = if (parsed == .full_access) .full else .workspace_write;
-                        } else if (comptime std.mem.eql(u8, spec.field_name, "tui_view")) {
-                            self.tui_detail_level = switch (parsed) {
-                                .compact => .compact,
-                                .normal => .normal,
-                                .verbose => .verbose,
-                            };
-                            self.tui_turn_fold = if (parsed == .compact) .auto else .off;
-                            self.tui_activity_group = switch (parsed) {
-                                .compact => .collapse,
-                                .normal => .separate,
-                                .verbose => .expand,
-                            };
-                        } else if (comptime std.mem.eql(u8, spec.field_name, "tui_detail_level")) {
-                            self.tui_view = switch (parsed) {
-                                .compact => .compact,
-                                .normal => .normal,
-                                .verbose => .verbose,
-                            };
                         }
                     },
                     .bool => {
@@ -1886,9 +1818,6 @@ const CANONICAL_CONFIG_ALIAS_MAP = std.StaticStringMap([]const u8).initComptime(
     .{ "theme", "tui.theme" },
     .{ "view", "tui.view" },
     .{ "permissions", "permission_mode" },
-    .{ "detail_level", "tui.detail_level" },
-    .{ "turn_fold", "tui.turn_fold" },
-    .{ "activity_group", "tui.activity_group" },
     .{ "shimmer", "tui.shimmer" },
 });
 
@@ -3604,10 +3533,36 @@ test "ConfigStore loads flat dotted keys and round-trips tui.theme, permission_m
     defer ext2.deinit();
     try std.testing.expectEqual(TuiTheme.light, ext2.config.tui_theme);
     try std.testing.expectEqual(TuiViewMode.normal, ext2.config.tui_view);
-    try std.testing.expectEqual(TuiDetailLevel.normal, ext2.config.tui_detail_level);
     try std.testing.expectEqual(RunningQueueMode.steer, ext2.config.running_queue_mode);
     try std.testing.expectEqual(PermissionMode.full_access, ext2.config.permission_mode);
     try std.testing.expectEqualStrings("https://roundtrip.example/v1", ext2.config.effectiveEndpoint());
+
+    // Retired legacy config keys & permission aliases must fail cleanly and be omitted on save/RPC
+    try std.testing.expectError(error.UnknownConfigKey, ext2.config.setKey("tui.detail_level", "verbose", .global));
+    try std.testing.expectError(error.UnknownConfigKey, ext2.config.setKey("tui.turn_fold", "off", .global));
+    try std.testing.expectError(error.UnknownConfigKey, ext2.config.setKey("tui.activity_group", "expand", .global));
+    try std.testing.expectError(error.InvalidConfigValue, ext2.config.setKey("permission_mode", "accept-edits", .global));
+    try std.testing.expectError(error.InvalidConfigValue, ext2.config.setKey("permission_mode", "accept_edits", .global));
+    try std.testing.expectError(error.InvalidConfigValue, ext2.config.setKey("permission_mode", "plan", .global));
+    try std.testing.expectError(error.InvalidConfigValue, ext2.config.setKey("permission_mode", "full", .global));
+
+    try ext2.config.mergeJsonLayer(
+        \\{"tui":{"view":"verbose","detail_level":"compact","turn_fold":"all","activity_group":"collapse"}}
+    , .global);
+    try std.testing.expectEqual(TuiViewMode.verbose, ext2.config.tui_view);
+    try ext2.config.saveGlobalConfig(io);
+    const saved_raw = try std.Io.Dir.cwd().readFileAlloc(io, gcfg, gpa, .limited(64 * 1024));
+    defer gpa.free(saved_raw);
+    try std.testing.expect(std.mem.indexOf(u8, saved_raw, "detail_level") == null);
+    try std.testing.expect(std.mem.indexOf(u8, saved_raw, "turn_fold") == null);
+    try std.testing.expect(std.mem.indexOf(u8, saved_raw, "activity_group") == null);
+
+    var rpc_w: std.Io.Writer.Allocating = .init(gpa);
+    defer rpc_w.deinit();
+    try ext2.config.writeRpcScalarFieldsJson(&rpc_w.writer, ext2.config.effort);
+    try std.testing.expect(std.mem.indexOf(u8, rpc_w.written(), "tui_detail_level") == null);
+    try std.testing.expect(std.mem.indexOf(u8, rpc_w.written(), "tui_turn_fold") == null);
+    try std.testing.expect(std.mem.indexOf(u8, rpc_w.written(), "tui_activity_group") == null);
 }
 
 test "scanSkillsInto discovers skills across cwd, ancestor workspace, global_dir, and home_dir with precedence" {

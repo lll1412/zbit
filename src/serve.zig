@@ -807,14 +807,12 @@ pub const RpcDispatcher = struct {
                 error.Forbidden => return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.policy_denied, "approval forbidden") },
                 else => return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.invalid_params, "invalid approval decision") },
             };
-            if (@hasDecl(agent.Session, "resolveApproval")) {
-                const ag_dec: agent.ApprovalDecision = switch (decision) {
-                    .approved_once => .approved_once,
-                    .approved_session => .approved_session,
-                    else => .denied,
-                };
-                _ = self.session.resolveApproval(approval_id, ag_dec, note) catch {};
-            }
+            const ag_dec: agent.ApprovalDecision = switch (decision) {
+                .approved_once => .approved_once,
+                .approved_session => .approved_session,
+                else => .denied,
+            };
+            _ = self.session.resolveApproval(approval_id, ag_dec, note) catch {};
             const res = try l0.print(
                 "{{\"approval_id\":{d},\"status\":\"{s}\",\"already_resolved\":{},\"resolved_seq\":{d}}}",
                 .{ approval_id, @tagName(resolved.status), resolved.already_resolved, resolved.resolved_seq },
@@ -831,9 +829,7 @@ pub const RpcDispatcher = struct {
             const qid = getStringParam(params_obj, "question_id") orelse "q_default";
             const answer = getStringParam(params_obj, "answer") orelse "";
             try self.hub.recordQuestionAnswer(self.role, qid, answer);
-            if (@hasDecl(agent.Session, "resolveQuestion")) {
-                _ = self.session.resolveQuestion(qid, answer) catch {};
-            }
+            _ = self.session.resolveQuestion(qid, answer) catch {};
             const res = "{\"recorded\":true}";
             try self.hub.recordClientOp(client_op_id, res);
             return .{ .response_json = try formatRpcResult(l0, id, res) };
@@ -1037,26 +1033,9 @@ pub const RpcDispatcher = struct {
         }
 
         if (std.mem.eql(u8, method, "ext/list")) {
-            if (@hasDecl(agent.ExtManager, "formatExtListJson")) {
-                const json_out = try self.session.ext.formatExtListJson(l0);
-                defer l0.free(json_out);
-                return .{ .response_json = try formatRpcResult(l0, id, json_out) };
-            }
-            var w: std.Io.Writer.Allocating = .init(l0);
-            defer w.deinit();
-            try w.writer.print("{{\"trusted\":{},\"skills\":[", .{self.session.ext.trusted});
-            for (self.session.ext.skills.items, 0..) |sk, idx| {
-                if (idx > 0) try w.writer.writeByte(',');
-                try w.writer.writeAll("{\"name\":");
-                try std.json.Stringify.encodeJsonString(sk.name, .{}, &w.writer);
-                try w.writer.writeAll(",\"description\":");
-                try std.json.Stringify.encodeJsonString(sk.description, .{}, &w.writer);
-                try w.writer.writeAll(",\"path\":");
-                try std.json.Stringify.encodeJsonString(sk.path, .{}, &w.writer);
-                try w.writer.writeByte('}');
-            }
-            try w.writer.writeAll("]}");
-            return .{ .response_json = try formatRpcResult(l0, id, w.written()) };
+            const json_out = try self.session.ext.formatExtListJson(l0);
+            defer l0.free(json_out);
+            return .{ .response_json = try formatRpcResult(l0, id, json_out) };
         }
 
         if (std.mem.eql(u8, method, "ext/reload")) {
@@ -1090,10 +1069,7 @@ pub const RpcDispatcher = struct {
                 return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.invalid_params, "missing call_id") };
             };
             const note = getStringParam(params_obj, "note") orelse "";
-            var reconciled = false;
-            if (@hasDecl(agent.Session, "reconcileUnknownCall")) {
-                reconciled = try self.session.reconcileUnknownCall(call_id, note);
-            }
+            const reconciled = try self.session.reconcileUnknownCall(call_id, note);
             const res = try l0.print("{{\"ok\":true,\"reconciled\":{}}}", .{reconciled});
             defer l0.free(res);
             try self.hub.recordClientOp(client_op_id, res);
@@ -1106,13 +1082,11 @@ pub const RpcDispatcher = struct {
             }
             const focus = getStringParam(params_obj, "focus") orelse "";
             var compacted = false;
-            if (@hasDecl(agent.Session, "compactSession")) {
-                if (self.session.compactSession(focus)) |_| {
-                    compacted = true;
-                } else |err| switch (err) {
-                    error.WalPoisoned, error.WalSyncFailed, error.DirSyncFailed => return err,
-                    else => {},
-                }
+            if (self.session.compactSession(focus)) |_| {
+                compacted = true;
+            } else |err| switch (err) {
+                error.WalPoisoned, error.WalSyncFailed, error.DirSyncFailed => return err,
+                else => {},
             }
             var w: std.Io.Writer.Allocating = .init(l0);
             defer w.deinit();
@@ -1129,11 +1103,7 @@ pub const RpcDispatcher = struct {
             }
             const turn_idx: u32 = @intCast(getU64Param(params_obj, "turn_idx") orelse 0);
             const restore_files = getBoolParam(params_obj, "restore_files") orelse false;
-            if (@hasDecl(agent.Session, "rewindToTurnWithFiles")) {
-                _ = try self.session.rewindToTurnWithFiles(turn_idx, restore_files);
-            } else {
-                try self.session.rewindToTurn(turn_idx);
-            }
+            _ = try self.session.rewindToTurnWithFiles(turn_idx, restore_files);
             self.hub.bumpBranchGeneration(self.session.branch_generation);
             const res = try l0.print(
                 "{{\"ok\":true,\"turn_idx\":{d},\"restore_files\":{},\"branch_generation\":{d}}}",
@@ -1157,8 +1127,6 @@ pub const RpcDispatcher = struct {
 
 pub const RpcMessage = struct {
     raw_json: []u8, // owned_transfer（由 Client.freeMessage 释放）
-    method: []const u8 = "",
-    id: ?i64 = null,
 };
 
 pub const Client = struct {
@@ -1398,9 +1366,7 @@ pub fn runHeadless(
         }
     }
 
-    if (@hasDecl(agent.Session, "cancelPendingInteractions")) {
-        session.cancelPendingInteractions();
-    }
+    session.cancelPendingInteractions();
     try session.pushCommand(.close);
     try group.await(io);
     return exit_code;
