@@ -115,6 +115,8 @@ pub const Config = struct {
     api_key: []const u8 = "",
     model: []const u8 = ext_mod.default_model_alias,
     wal_path: []const u8 = "",
+    sessions_dir: []const u8 = "",
+    auto_remove_empty_wal: bool = false,
     blob_dir: []const u8 = ".zbit/blobs",
     max_steps_per_turn: u32 = 16,
     max_tokens_output: u32 = 4096,
@@ -365,6 +367,10 @@ pub const Session = struct {
     flock: ?store.FlockGuard = null,
     wal: ?store.WalWriter = null,
     wal_health: store.WalHealth = .healthy,
+    active_wal_path: []u8 = &.{},
+    sessions_dir_owned: []u8 = &.{},
+    auto_remove_empty_wal: bool = false,
+    next_session_seq: u64 = 1,
     segments: mem_mod.SegmentStore,
     turn_arena: *std.heap.ArenaAllocator,
     frame_buf: [64 * 1024]u8 = undefined,
@@ -442,6 +448,7 @@ pub const Session = struct {
 
     pub fn deinit(self: *Session) void {
         const l0 = self.allocs.l0;
+        const should_rm_empty = self.auto_remove_empty_wal and self.history.items.len == 0 and self.next_turn_id == 1 and self.active_wal_path.len > 0;
         for (self.commands.items) |cmd| freeOwnedCommand(l0, cmd);
         self.commands.deinit(l0);
         for (self.follow_up_queue.items) |fu| {
@@ -485,6 +492,9 @@ pub const Session = struct {
 
         if (self.wal) |*w| w.deinit(self.io);
         if (self.flock) |*fg| fg.release();
+        if (should_rm_empty) deleteWalAndLock(self.io, l0, self.active_wal_path);
+        if (self.active_wal_path.len > 0) l0.free(self.active_wal_path);
+        if (self.sessions_dir_owned.len > 0) l0.free(self.sessions_dir_owned);
         self.segments.deinit(l0);
         self.jobs.deinit();
         deinitPoolRuntime(&self.pool_real);
@@ -552,6 +562,7 @@ pub const Session = struct {
                 try sess.unknown_meta.append(l0, matched_meta);
             }
         }
+        _ = try sess.hydrateHistoryFromWal(log_path);
         return sess;
     }
 
@@ -1784,6 +1795,193 @@ pub const Session = struct {
         self.interact_cond.broadcast(self.io);
         return true;
     }
+
+    pub fn hydrateHistoryFromWal(self: *Session, wal_path: []const u8) !u64 {
+        const l0 = self.allocs.l0;
+        const recs = try store.WalReader.init(wal_path).replayRange(self.io, l0, 1, std.math.maxInt(usize));
+        defer store.WalReader.freeReplay(l0, recs);
+
+        for (self.history.items) |*e| freeHistoryEntry(l0, e);
+        self.history.clearRetainingCapacity();
+        self.turn_checkpoints.clearRetainingCapacity();
+        self.segments.deinit(l0);
+        self.segments = mem_mod.SegmentStore.init();
+
+        var last_seq: u64 = 0;
+        var max_turn: u64 = 0;
+        var bg: u32 = 0;
+
+        for (recs) |rec| {
+            last_seq = rec.seq;
+            bg = rec.branch_generation;
+            if (rec.turn_id > max_turn) max_turn = rec.turn_id;
+            if (rec.payload_json.len <= 2) continue;
+
+            const parsed = std.json.parseFromSlice(std.json.Value, l0, rec.payload_json, .{ .ignore_unknown_fields = true }) catch continue;
+            defer parsed.deinit();
+            if (parsed.value != .object) continue;
+            const obj = parsed.value.object;
+
+            switch (rec.kind) {
+                .turn_accepted => {
+                    const prompt = if (obj.get("prompt")) |pv| if (pv == .string) pv.string else "" else "";
+                    if (prompt.len == 0) continue;
+                    try self.history.append(l0, .{
+                        .turn_id = rec.turn_id,
+                        .step_idx = rec.step_idx,
+                        .kind = .user,
+                        .role = try l0.dupe(u8, "user"),
+                        .content = try l0.dupe(u8, prompt),
+                        .est_tokens = estimateTokens(prompt),
+                    });
+                    try appendSerializedHistoryEntry(&self.segments, l0, &self.history.items[self.history.items.len - 1]);
+                },
+                .step_assistant => {
+                    const content = if (obj.get("content")) |cv| if (cv == .string) cv.string else "" else "";
+                    const tc_json = if (obj.get("tool_calls_json")) |tv| if (tv == .string) tv.string else "" else "";
+                    if (content.len == 0 and tc_json.len == 0) continue;
+                    try self.history.append(l0, .{
+                        .turn_id = rec.turn_id,
+                        .step_idx = rec.step_idx,
+                        .kind = .assistant,
+                        .role = try l0.dupe(u8, "assistant"),
+                        .content = try l0.dupe(u8, content),
+                        .tool_calls_json = if (tc_json.len > 0) try l0.dupe(u8, tc_json) else &.{},
+                        .est_tokens = estimateTokens(content) + estimateTokens(tc_json),
+                    });
+                    try appendSerializedHistoryEntry(&self.segments, l0, &self.history.items[self.history.items.len - 1]);
+                },
+                .tool_committed => {
+                    const tname = if (obj.get("name")) |nv| if (nv == .string) nv.string else "" else "";
+                    const content = if (obj.get("content")) |cv| if (cv == .string) cv.string else "" else "";
+                    if (tname.len == 0) continue;
+                    try appendToolHistoryAndSegment(self, rec.turn_id, rec.step_idx, rec.call_id, tname, content);
+                },
+                else => {},
+            }
+        }
+
+        self.branch_generation = bg;
+        self.next_turn_id = max_turn + 1;
+        return last_seq;
+    }
+
+    pub fn switchToWal(self: *Session, target_wal_path: []const u8) !void {
+        const l0 = self.allocs.l0;
+        self.state_op_mutex.lockUncancelable(self.io);
+        defer self.state_op_mutex.unlock(self.io);
+
+        if (self.active_wal_path.len > 0 and std.mem.eql(u8, self.active_wal_path, target_wal_path)) {
+            const last_seq = try self.hydrateHistoryFromWal(self.active_wal_path);
+            if (self.wal) |*w| w.next_seq = last_seq + 1;
+            return;
+        }
+
+        const new_lock = try l0.print("{s}.lock", .{target_wal_path});
+        defer l0.free(new_lock);
+        var new_flock = try store.FlockGuard.acquire(self.io, new_lock);
+        errdefer new_flock.release();
+
+        var new_wal = try store.WalWriter.open(self.io, target_wal_path);
+        errdefer new_wal.deinit(self.io);
+
+        const next_path_dup = try l0.dupe(u8, target_wal_path);
+        errdefer l0.free(next_path_dup);
+
+        const old_empty = (self.auto_remove_empty_wal and self.history.items.len == 0 and self.next_turn_id == 1 and self.active_wal_path.len > 0);
+        const old_path = self.active_wal_path;
+
+        if (self.wal) |*w| w.deinit(self.io);
+        if (self.flock) |*fg| fg.release();
+        if (old_empty) deleteWalAndLock(self.io, l0, old_path);
+        if (old_path.len > 0) l0.free(old_path);
+
+        self.wal = new_wal;
+        self.flock = new_flock;
+        self.active_wal_path = next_path_dup;
+        self.auto_remove_empty_wal = false;
+
+        const last_seq = try self.hydrateHistoryFromWal(self.active_wal_path);
+        if (self.wal) |*w| w.next_seq = last_seq + 1;
+    }
+
+    pub fn startNewSessionWal(self: *Session) !void {
+        const l0 = self.allocs.l0;
+        self.state_op_mutex.lockUncancelable(self.io);
+        defer self.state_op_mutex.unlock(self.io);
+
+        const old_empty = (self.auto_remove_empty_wal and self.history.items.len == 0 and self.next_turn_id == 1 and self.active_wal_path.len > 0);
+        const old_path = self.active_wal_path;
+
+        for (self.history.items) |*e| freeHistoryEntry(l0, e);
+        self.history.clearRetainingCapacity();
+        self.turn_checkpoints.clearRetainingCapacity();
+        self.segments.deinit(l0);
+        self.segments = mem_mod.SegmentStore.init();
+        self.next_turn_id = 1;
+        self.branch_generation = 0;
+
+        if (self.sessions_dir_owned.len == 0) return;
+
+        try std.Io.Dir.cwd().createDirPath(self.io, self.sessions_dir_owned);
+        const now_sec: i64 = @intCast(@divFloor(std.Io.Timestamp.now(self.io, .real).nanoseconds, std.time.ns_per_s));
+        const seq_num = self.next_session_seq;
+        self.next_session_seq += 1;
+        const new_path = try l0.print("{s}/s_{d}_{d}.wal", .{
+            std.mem.trimEnd(u8, self.sessions_dir_owned, "/"),
+            now_sec,
+            seq_num,
+        });
+        errdefer l0.free(new_path);
+
+        const new_lock = try l0.print("{s}.lock", .{new_path});
+        defer l0.free(new_lock);
+        var new_flock = try store.FlockGuard.acquire(self.io, new_lock);
+        errdefer new_flock.release();
+
+        var new_wal = try store.WalWriter.open(self.io, new_path);
+        errdefer new_wal.deinit(self.io);
+
+        if (self.wal) |*w| w.deinit(self.io);
+        if (self.flock) |*fg| fg.release();
+        if (old_empty) deleteWalAndLock(self.io, l0, old_path);
+        if (old_path.len > 0) l0.free(old_path);
+
+        self.wal = new_wal;
+        self.flock = new_flock;
+        self.active_wal_path = new_path;
+        self.auto_remove_empty_wal = true;
+    }
+
+    pub fn exportTranscriptJson(self: *Session, alloc: std.mem.Allocator) ![]u8 {
+        var w: std.Io.Writer.Allocating = .init(alloc);
+        errdefer w.deinit();
+
+        const base = if (self.active_wal_path.len > 0) std.fs.path.basename(self.active_wal_path) else "session";
+        const stem = if (std.mem.endsWith(u8, base, ".wal")) base[0 .. base.len - ".wal".len] else base;
+
+        try w.writer.writeAll("{\"resumed\":true,\"session_id\":");
+        try std.json.Stringify.encodeJsonString(stem, .{}, &w.writer);
+        try w.writer.print(",\"branch_generation\":{d},\"messages\":[", .{self.branch_generation});
+        for (self.history.items, 0..) |e, idx| {
+            if (idx > 0) try w.writer.writeByte(',');
+            const role_s: []const u8 = switch (e.kind) {
+                .user => "user",
+                .assistant => "assistant",
+                .tool_result => "tool",
+                .system_note => "system",
+            };
+            try w.writer.writeAll("{\"role\":");
+            try std.json.Stringify.encodeJsonString(role_s, .{}, &w.writer);
+            try w.writer.writeAll(",\"name\":");
+            try std.json.Stringify.encodeJsonString(e.tool_name, .{}, &w.writer);
+            try w.writer.writeAll(",\"content\":");
+            try std.json.Stringify.encodeJsonString(e.content, .{}, &w.writer);
+            try w.writer.writeByte('}');
+        }
+        try w.writer.writeAll("]}");
+        return w.toOwnedSlice();
+    }
 };
 
 // ════════════════ § 2 内部调度、L0/L1/WAL/压缩实现与全面测试 ════════════════
@@ -1934,6 +2132,11 @@ fn createInternal(
         null;
     errdefer if (wal) |*w| @constCast(w).deinit(io);
 
+    const owned_wal_path: []u8 = if (cfg.wal_path.len > 0) try l0.dupe(u8, cfg.wal_path) else &.{};
+    errdefer if (owned_wal_path.len > 0) l0.free(owned_wal_path);
+    const owned_sessions_dir: []u8 = if (cfg.sessions_dir.len > 0) try l0.dupe(u8, cfg.sessions_dir) else &.{};
+    errdefer if (owned_sessions_dir.len > 0) l0.free(owned_sessions_dir);
+
     s.* = .{
         .allocs = allocs,
         .io = io,
@@ -1946,6 +2149,9 @@ fn createInternal(
         .flock = flock,
         .wal = wal,
         .wal_health = wal_health,
+        .active_wal_path = owned_wal_path,
+        .sessions_dir_owned = owned_sessions_dir,
+        .auto_remove_empty_wal = cfg.auto_remove_empty_wal,
         .segments = mem_mod.SegmentStore.init(),
         .turn_arena = turn_arena,
         .l0_system_prompt = built.prompt,
@@ -2667,7 +2873,8 @@ fn handleAskUserQuestionTool(
     }
 
     const reply = try l2.print("User response: {s}", .{final_answer});
-    try appendWalWithPayload(self, .tool_committed, turn_id, step_idx, eff_attempt, call_id, "{\"read_only\":true}");
+    const q_wal_payload = try makeToolCommittedPayload(l2, true, "ask_user_question", false, reply);
+    try appendWalWithPayload(self, .tool_committed, turn_id, step_idx, eff_attempt, call_id, q_wal_payload);
     try emitEvent(self, .{ .tool_end = .{
         .call_id = call_id,
         .name = "ask_user_question",
@@ -2675,6 +2882,66 @@ fn handleAskUserQuestionTool(
         .is_error = false,
     } });
     try appendToolHistoryAndSegment(self, turn_id, step_idx, call_id, "ask_user_question", reply);
+}
+
+fn deleteWalAndLock(io: std.Io, alloc: std.mem.Allocator, wal_path: []const u8) void {
+    if (wal_path.len == 0) return;
+    std.Io.Dir.cwd().deleteFile(io, wal_path) catch {};
+    const lock_path = alloc.print("{s}.lock", .{wal_path}) catch return;
+    defer alloc.free(lock_path);
+    std.Io.Dir.cwd().deleteFile(io, lock_path) catch {};
+}
+
+fn clampUtf8Bytes(s: []const u8, max_bytes: usize) []const u8 {
+    if (s.len <= max_bytes) return s;
+    var i: usize = 0;
+    while (i < s.len) {
+        const sl = std.unicode.utf8ByteSequenceLength(s[i]) catch 1;
+        if (i + sl > max_bytes) break;
+        i += sl;
+    }
+    return s[0..i];
+}
+
+fn makeTurnAcceptedPayload(self: *const Session, alloc: std.mem.Allocator, prompt: []const u8) ![]u8 {
+    var w: std.Io.Writer.Allocating = .init(alloc);
+    errdefer w.deinit();
+    try w.writer.writeAll("{\"prompt\":");
+    try std.json.Stringify.encodeJsonString(clampUtf8Bytes(prompt, 8192), .{}, &w.writer);
+    try w.writer.writeAll(",\"model\":");
+    try std.json.Stringify.encodeJsonString(self.ext.config.model, .{}, &w.writer);
+    try w.writer.writeByte('}');
+    return w.toOwnedSlice();
+}
+
+fn makeStepAssistantPayload(alloc: std.mem.Allocator, content: []const u8, tc_json: []const u8) ![]u8 {
+    var w: std.Io.Writer.Allocating = .init(alloc);
+    errdefer w.deinit();
+    try w.writer.writeAll("{\"content\":");
+    try std.json.Stringify.encodeJsonString(clampUtf8Bytes(content, 16384), .{}, &w.writer);
+    if (tc_json.len > 0) {
+        try w.writer.writeAll(",\"tool_calls_json\":");
+        try std.json.Stringify.encodeJsonString(clampUtf8Bytes(tc_json, 8192), .{}, &w.writer);
+    }
+    try w.writer.writeByte('}');
+    return w.toOwnedSlice();
+}
+
+fn makeToolCommittedPayload(
+    alloc: std.mem.Allocator,
+    read_only: bool,
+    name: []const u8,
+    is_error: bool,
+    content: []const u8,
+) ![]u8 {
+    var w: std.Io.Writer.Allocating = .init(alloc);
+    errdefer w.deinit();
+    try w.writer.print("{{\"read_only\":{},\"name\":", .{read_only});
+    try std.json.Stringify.encodeJsonString(name, .{}, &w.writer);
+    try w.writer.print(",\"is_error\":{},\"content\":", .{is_error});
+    try std.json.Stringify.encodeJsonString(clampUtf8Bytes(content, 8192), .{}, &w.writer);
+    try w.writer.writeByte('}');
+    return w.toOwnedSlice();
 }
 
 fn appendWal(self: *Session, kind: store.WalRecordKind, turn_id: u64, step_idx: u32, attempt_id: u64, call_id: []const u8) !void {
@@ -2941,7 +3208,9 @@ fn executeTurn(self: *Session, prompt: []const u8) !void {
         });
     }
 
-    appendWal(self, .turn_accepted, turn_id, 0, 0, "") catch |err| {
+    const turn_wal_payload = try makeTurnAcceptedPayload(self, l0, prompt);
+    defer l0.free(turn_wal_payload);
+    appendWalWithPayload(self, .turn_accepted, turn_id, 0, 0, "", turn_wal_payload) catch |err| {
         try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = false, .err_msg = @errorName(err) } });
         return err;
     };
@@ -3074,10 +3343,11 @@ fn executeTurn(self: *Session, prompt: []const u8) !void {
         });
         try appendSerializedHistoryEntry(&self.segments, l0, &self.history.items[self.history.items.len - 1]);
         try expandAtReferences(self, prompt);
+        const step_asst_payload = try makeStepAssistantPayload(l2, assistant_text, tc_json);
 
         if (step_ctx.calls.items.len == 0) {
             appendWalBatch(self, &.{
-                makeWalRecord(self, .step_assistant, turn_id, step_idx, eff_attempt, "", "{}"),
+                makeWalRecord(self, .step_assistant, turn_id, step_idx, eff_attempt, "", step_asst_payload),
                 makeWalRecord(self, .turn_end, turn_id, step_idx, eff_attempt, "", "{}"),
             }) catch |err| {
                 try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = false, .err_msg = @errorName(err) } });
@@ -3212,7 +3482,7 @@ fn executeTurn(self: *Session, prompt: []const u8) !void {
         }
 
         if (approved.items.len == 0) {
-            appendWal(self, .step_assistant, turn_id, step_idx, eff_attempt, "") catch |err| {
+            appendWalWithPayload(self, .step_assistant, turn_id, step_idx, eff_attempt, "", step_asst_payload) catch |err| {
                 try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = false, .err_msg = @errorName(err) } });
                 return err;
             };
@@ -3220,7 +3490,7 @@ fn executeTurn(self: *Session, prompt: []const u8) !void {
             // 4. 派发前 Group-Commit 屏障：含副作用批合并写入 step_assistant + tool_dispatched；纯只读批免派发前同步
             if (has_side_effect) {
                 var pre_batch: std.ArrayList(store.WalRecord) = .empty;
-                try pre_batch.append(l2, makeWalRecord(self, .step_assistant, turn_id, step_idx, eff_attempt, "", "{}"));
+                try pre_batch.append(l2, makeWalRecord(self, .step_assistant, turn_id, step_idx, eff_attempt, "", step_asst_payload));
                 for (approved.items) |ap| {
                     if (!ap.is_read_only) {
                         try pre_batch.append(l2, makeWalRecord(self, .tool_dispatched, turn_id, step_idx, eff_attempt, ap.call_id, "{}"));
@@ -3244,10 +3514,10 @@ fn executeTurn(self: *Session, prompt: []const u8) !void {
             // 5. 完成后 Group-Commit 屏障：纯只读批合并 step_assistant + tool_committed(read_only)；含副作用批合并 tool_committed
             var post_batch: std.ArrayList(store.WalRecord) = .empty;
             if (!has_side_effect) {
-                try post_batch.append(l2, makeWalRecord(self, .step_assistant, turn_id, step_idx, eff_attempt, "", "{}"));
+                try post_batch.append(l2, makeWalRecord(self, .step_assistant, turn_id, step_idx, eff_attempt, "", step_asst_payload));
             }
             for (results) |res| {
-                const payload = if (isPureReadOnlyBuiltin(res.name)) "{\"read_only\":true}" else "{}";
+                const payload = try makeToolCommittedPayload(l2, isPureReadOnlyBuiltin(res.name), res.name, res.is_error, res.content);
                 try post_batch.append(l2, makeWalRecord(self, .tool_committed, turn_id, step_idx, eff_attempt, res.call_id, payload));
             }
             appendWalBatch(self, post_batch.items) catch |err| {
@@ -4990,4 +5260,61 @@ test "3-tier permission_mode (ask, auto, full-access) classifies workspace scope
     try ext.config.setKey("permission_mode", "full-access", .global);
     try std.testing.expectEqual(PermissionOutcome.allow, classifyToolPermission(sess, gpa, "write", "{\"path\":\"/tmp/out.txt\"}").outcome);
     try std.testing.expectEqual(PermissionOutcome.allow, classifyToolPermission(sess, gpa, "bash", "{\"command\":\"sudo id\"}").outcome);
+}
+
+test "Session hydrateHistoryFromWal, switchToWal, startNewSessionWal, and exportTranscriptJson" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const sdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "sessions" });
+    defer gpa.free(sdir);
+    try std.Io.Dir.cwd().createDirPath(io, sdir);
+
+    const saved_wal = try std.fs.path.join(gpa, &.{ sdir, "s_1000_1.wal" });
+    defer gpa.free(saved_wal);
+    {
+        var w = try store.WalWriter.open(io, saved_wal);
+        defer w.deinit(io);
+        _ = try w.appendBatchFsync(io, gpa, &.{
+            .{ .seq = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"fix build\"}" },
+            .{ .seq = 0, .kind = .step_assistant, .turn_id = 1, .payload_json = "{\"content\":\"checking...\"}" },
+            .{ .seq = 0, .kind = .tool_committed, .turn_id = 1, .call_id = "c1", .payload_json = "{\"read_only\":true,\"name\":\"read\",\"is_error\":false,\"content\":\"ok\"}" },
+            .{ .seq = 0, .kind = .step_assistant, .turn_id = 1, .payload_json = "{\"content\":\"Build fixed.\"}" },
+        });
+    }
+
+    const cur_wal = try std.fs.path.join(gpa, &.{ sdir, "s_2000_1.wal" });
+    defer gpa.free(cur_wal);
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, ".", true, .{});
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const sess = try Session.create(&allocs, io, .{
+        .endpoint_url = "http://127.0.0.1:9/v1",
+        .model = "mock-model",
+        .wal_path = cur_wal,
+        .sessions_dir = sdir,
+        .auto_remove_empty_wal = true,
+    }, &ext, &reg);
+    defer sess.deinit();
+
+    try sess.switchToWal(saved_wal);
+    try std.testing.expectEqual(@as(usize, 4), sess.history.items.len);
+    try std.testing.expectEqualStrings("fix build", sess.history.items[0].content);
+    try std.testing.expectEqualStrings("Build fixed.", sess.history.items[3].content);
+
+    const tx = try sess.exportTranscriptJson(gpa);
+    defer gpa.free(tx);
+    try std.testing.expect(std.mem.indexOf(u8, tx, "\"session_id\":\"s_1000_1\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tx, "Build fixed.") != null);
+
+    // Unused initial cur_wal was removed cleanly on switchToWal
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, cur_wal, .{}));
+
+    try sess.startNewSessionWal();
+    try std.testing.expectEqual(@as(usize, 0), sess.history.items.len);
+    try std.testing.expectEqual(@as(u64, 1), sess.next_turn_id);
 }

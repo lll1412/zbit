@@ -646,7 +646,82 @@ pub const RpcDispatcher = struct {
         }
 
         if (std.mem.eql(u8, method, "session/new")) {
+            if (!self.role.canMutate()) {
+                return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.policy_denied, "observer cannot reset session") };
+            }
+            try self.session.startNewSessionWal();
             const res = try l0.print("{{\"session_ready\":true,\"branch_generation\":{d}}}", .{self.session.branch_generation});
+            defer l0.free(res);
+            return .{ .response_json = try formatRpcResult(l0, id, res) };
+        }
+
+        if (std.mem.eql(u8, method, "session/list")) {
+            const io = self.session.io;
+            var owned_dir: ?[]u8 = null;
+            defer if (owned_dir) |d| l0.free(d);
+            const sdir: []const u8 = if (self.session.sessions_dir_owned.len > 0)
+                self.session.sessions_dir_owned
+            else blk: {
+                const d = try store.computeWorkspaceSessionsDir(io, l0, self.session.ext.global_dir, self.session.ext.cwd);
+                owned_dir = d;
+                break :blk d;
+            };
+            const items = try store.listSessionsInDir(io, l0, sdir);
+            defer store.freeSessionSummaries(l0, items);
+
+            var w: std.Io.Writer.Allocating = .init(l0);
+            defer w.deinit();
+            try w.writer.writeAll("{\"sessions\":[");
+            for (items, 0..) |it, idx| {
+                if (idx > 0) try w.writer.writeByte(',');
+                const is_cur = self.session.active_wal_path.len > 0 and std.mem.eql(u8, self.session.active_wal_path, it.path);
+                try w.writer.writeAll("{\"id\":");
+                try std.json.Stringify.encodeJsonString(it.id, .{}, &w.writer);
+                try w.writer.writeAll(",\"path\":");
+                try std.json.Stringify.encodeJsonString(it.path, .{}, &w.writer);
+                try w.writer.writeAll(",\"title\":");
+                try std.json.Stringify.encodeJsonString(it.title, .{}, &w.writer);
+                try w.writer.print(",\"turns\":{d},\"updated_sec\":{d},\"is_current\":{}}}", .{ it.turns, it.updated_sec, is_cur });
+            }
+            try w.writer.writeAll("]}");
+            return .{ .response_json = try formatRpcResult(l0, id, w.written()) };
+        }
+
+        if (std.mem.eql(u8, method, "session/resume")) {
+            if (!self.role.canMutate()) {
+                return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.policy_denied, "observer cannot resume session") };
+            }
+            const io = self.session.io;
+            const explicit_path = getStringParam(params_obj, "path") orelse "";
+            const sid = getStringParam(params_obj, "session_id") orelse "";
+            var owned_target: ?[]u8 = null;
+            defer if (owned_target) |p| l0.free(p);
+
+            const target_path: []const u8 = if (explicit_path.len > 0)
+                explicit_path
+            else blk: {
+                if (sid.len == 0 or std.mem.indexOfScalar(u8, sid, '/') != null or std.mem.indexOf(u8, sid, "..") != null) {
+                    return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.invalid_params, "missing or invalid session_id") };
+                }
+                var owned_dir: ?[]u8 = null;
+                defer if (owned_dir) |d| l0.free(d);
+                const sdir: []const u8 = if (self.session.sessions_dir_owned.len > 0)
+                    self.session.sessions_dir_owned
+                else dir_blk: {
+                    const d = try store.computeWorkspaceSessionsDir(io, l0, self.session.ext.global_dir, self.session.ext.cwd);
+                    owned_dir = d;
+                    break :dir_blk d;
+                };
+                const p = try l0.print("{s}/{s}.wal", .{ std.mem.trimEnd(u8, sdir, "/"), sid });
+                owned_target = p;
+                break :blk p;
+            };
+
+            self.session.switchToWal(target_path) catch |err| switch (err) {
+                error.SessionLocked => return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.policy_denied, "session is locked by another process") },
+                else => return .{ .response_json = try formatRpcError(l0, id, RpcErrorCode.invalid_params, @errorName(err)) },
+            };
+            const res = try self.session.exportTranscriptJson(l0);
             defer l0.free(res);
             return .{ .response_json = try formatRpcResult(l0, id, res) };
         }
@@ -2046,6 +2121,34 @@ test "RPC provider/get, provider/set, models/refresh, models/list, model/select 
     const wf_out = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"workspace/files\",\"params\":{\"query\":\"demo\",\"limit\":16}}");
     defer gpa.free(wf_out.response_json);
     try std.testing.expect(std.mem.indexOf(u8, wf_out.response_json, "\"files\":[") != null);
+
+    // session/list & session/resume roundtrip
+    var hist_tmp = std.testing.tmpDir(.{});
+    defer hist_tmp.cleanup();
+    const sdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &hist_tmp.sub_path, "sess_hist" });
+    defer gpa.free(sdir);
+    try std.Io.Dir.cwd().createDirPath(io, sdir);
+    const saved_wal = try std.fs.path.join(gpa, &.{ sdir, "s_555_1.wal" });
+    defer gpa.free(saved_wal);
+    {
+        var w = try store.WalWriter.open(io, saved_wal);
+        defer w.deinit(io);
+        _ = try w.appendBatchFsync(io, gpa, &.{
+            .{ .seq = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"past goal\"}" },
+            .{ .seq = 0, .kind = .step_assistant, .turn_id = 1, .payload_json = "{\"content\":\"Past answer\"}" },
+        });
+    }
+    session.sessions_dir_owned = try gpa.dupe(u8, sdir);
+
+    const sl_out = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"session/list\",\"params\":{}}");
+    defer gpa.free(sl_out.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, sl_out.response_json, "\"s_555_1\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sl_out.response_json, "\"past goal\"") != null);
+
+    const sr_out = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"session/resume\",\"params\":{\"session_id\":\"s_555_1\"}}");
+    defer gpa.free(sr_out.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, sr_out.response_json, "\"resumed\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sr_out.response_json, "Past answer") != null);
 
     try group.await(io);
 }

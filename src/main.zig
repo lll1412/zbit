@@ -1066,34 +1066,39 @@ fn execSessionCmd(
 
     switch (action) {
         .list => {
-            var names: std.ArrayList([]u8) = .empty;
-            defer {
-                for (names.items) |n| gpa.free(n);
-                names.deinit(gpa);
-            }
-            if (std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true })) |dir_handle| {
-                var dir = dir_handle;
-                defer dir.close(io);
-                var it = dir.iterate();
-                while (try it.next(io)) |entry| {
-                    if (entry.kind == .file and (std.mem.endsWith(u8, entry.name, ".wal") or std.mem.endsWith(u8, entry.name, ".jsonl"))) {
-                        try names.append(gpa, try gpa.dupe(u8, entry.name));
-                    }
-                }
-            } else |_| {}
+            var resolved_dir_owned: ?[]u8 = null;
+            defer if (resolved_dir_owned) |d| gpa.free(d);
+            const eff_dir: []const u8 = if (std.mem.eql(u8, dir_path, ".zbit/sessions")) blk: {
+                const has_local = if (std.Io.Dir.cwd().access(io, dir_path, .{})) true else |_| false;
+                if (has_local) break :blk dir_path;
+                const gdir = try resolveConfigDir(gpa, env_map);
+                defer gpa.free(gdir);
+                const ws_dir = try store_mod.computeWorkspaceSessionsDir(io, gpa, gdir, ".");
+                resolved_dir_owned = ws_dir;
+                break :blk ws_dir;
+            } else dir_path;
+
+            const summaries = try store_mod.listSessionsInDir(io, gpa, eff_dir);
+            defer store_mod.freeSessionSummaries(gpa, summaries);
 
             if (json_mode) {
                 try stdout.interface.writeAll("{\"sessions\":[");
-                for (names.items, 0..) |n, idx| {
+                for (summaries, 0..) |s, idx| {
                     if (idx > 0) try stdout.interface.writeByte(',');
-                    try std.json.Stringify.encodeJsonString(n, .{}, &stdout.interface);
+                    try stdout.interface.writeAll("{\"id\":");
+                    try std.json.Stringify.encodeJsonString(s.id, .{}, &stdout.interface);
+                    try stdout.interface.writeAll(",\"path\":");
+                    try std.json.Stringify.encodeJsonString(s.path, .{}, &stdout.interface);
+                    try stdout.interface.writeAll(",\"title\":");
+                    try std.json.Stringify.encodeJsonString(s.title, .{}, &stdout.interface);
+                    try stdout.interface.print(",\"turns\":{d},\"updated_sec\":{d}}}", .{ s.turns, s.updated_sec });
                 }
                 try stdout.interface.writeAll("]}\n");
-            } else if (names.items.len == 0) {
-                try stdout.interface.print("No sessions found in {s}\n", .{dir_path});
+            } else if (summaries.len == 0) {
+                try stdout.interface.print("No sessions found in {s}\n", .{eff_dir});
             } else {
-                for (names.items) |n| {
-                    try stdout.interface.print("{s}\n", .{n});
+                for (summaries) |s| {
+                    try stdout.interface.print("{s} ({d} turns) - {s}\n", .{ s.id, s.turns, s.title });
                 }
             }
             try stdout.interface.flush();
@@ -1951,12 +1956,31 @@ fn execInteractiveTui(
     var reg = try tools_mod.Registry.init(gpa, opts.tools_profile == .minimal);
     defer reg.deinit();
 
+    const sessions_dir = try store_mod.computeWorkspaceSessionsDir(io, gpa, ext.global_dir, opts.cwd);
+    defer gpa.free(sessions_dir);
+    try std.Io.Dir.cwd().createDirPath(io, sessions_dir);
+
+    var auto_wal: ?[]u8 = null;
+    defer if (auto_wal) |p| gpa.free(p);
+    const eff_wal_path: []const u8 = if (opts.wal_path.len > 0)
+        opts.wal_path
+    else blk: {
+        const now_ns = std.Io.Timestamp.now(io, .real).nanoseconds;
+        const now_sec: i64 = @intCast(@divFloor(now_ns, std.time.ns_per_s));
+        const usec: u64 = @intCast(@mod(@divFloor(now_ns, 1000), 1_000_000));
+        const p = try gpa.print("{s}/s_{d}_{d}.wal", .{ std.mem.trimEnd(u8, sessions_dir, "/"), now_sec, usec });
+        auto_wal = p;
+        break :blk p;
+    };
+
     const max_out: u32 = if (ext.config.activeModelProfile()) |p| p.max_output_tokens else ext_mod.default_max_output_tokens;
     const session = try agent_mod.Session.create(&allocs, io, .{
         .endpoint_url = ext.config.effectiveEndpoint(),
         .api_key = ext.config.api_key,
         .model = ext.config.model,
-        .wal_path = opts.wal_path,
+        .wal_path = eff_wal_path,
+        .sessions_dir = sessions_dir,
+        .auto_remove_empty_wal = (opts.wal_path.len == 0),
         .blob_dir = opts.blob_dir,
         .interactive_mode = true,
         .max_steps_per_turn = opts.max_turns,
