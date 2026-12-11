@@ -571,6 +571,12 @@ pub fn handleKeyPress(
         return;
     }
 
+    // Ctrl+G: edit the draft in $VISUAL / $EDITOR (tui.zig suspends the terminal after dispatch)
+    if (key.matches('g', .{ .ctrl = true })) {
+        state.editor_requested = true;
+        return;
+    }
+
     // Ctrl+L: force redraw
     if (key.matches('l', .{ .ctrl = true })) {
         vx.queueRefresh();
@@ -709,6 +715,10 @@ pub fn handleKeyPress(
             return;
         }
 
+        if (state.cfg_picker != null) {
+            try handleConfigPickerKey(l0, client, state, key);
+            return;
+        }
         if (key.matches(vaxis.Key.escape, .{}) or key.matches('q', .{})) {
             state.panel.open = false;
             return;
@@ -753,6 +763,8 @@ pub fn handleKeyPress(
                         }
                         state.inline_edit_field = fid;
                         state.inline_edit_active = true;
+                    } else if (comp.configFieldUsesPicker(fid)) {
+                        openConfigPicker(state, fid);
                     } else {
                         try stepConfigField(l0, client, state, field_id, 1);
                     }
@@ -765,7 +777,12 @@ pub fn handleKeyPress(
                 state.panel.config_vp.moveDownWrap(state.panel.bodyRows());
             } else if (key.matches(vaxis.Key.left, .{}) or key.matches(vaxis.Key.right, .{})) {
                 const delta: i8 = if (key.matches(vaxis.Key.right, .{})) 1 else -1;
-                try stepConfigField(l0, client, state, field_id, delta);
+                if (comp.configFieldUsesPicker(field_id)) {
+                    state.setNotice(if (field_id == .model) "model: press Enter to pick" else "provider: press Enter to pick");
+                    state.panel.setStatusSlot("Enter opens the picker · ←/→ never change this row");
+                } else {
+                    try stepConfigField(l0, client, state, field_id, delta);
+                }
             }
         } else if (state.panel.tab == .jobs) {
             state.panel.jobs_vp.total_items = state.jobs.items.len;
@@ -1070,6 +1087,7 @@ pub fn handleKeyPress(
         if (state.is_running) {
             _ = client.request("turn/interrupt", "{}") catch {};
             state.setNotice("interrupted");
+            try restoreQueuedFollowUps(l0, state);
             return;
         }
         state.esc_count += 1;
@@ -1203,11 +1221,11 @@ pub fn handleKeyPress(
         return;
     }
     if (key.matches(vaxis.Key.left, .{}) and state.cursor > 0) {
-        state.cursor = prevUtf8Boundary(state.composer.items, state.cursor);
+        state.cursor = comp.pasteMarkerJump(state.composer.items, state.cursor, true) orelse prevUtf8Boundary(state.composer.items, state.cursor);
         return;
     }
     if (key.matches(vaxis.Key.right, .{}) and state.cursor < state.composer.items.len) {
-        state.cursor = nextUtf8Boundary(state.composer.items, state.cursor);
+        state.cursor = comp.pasteMarkerJump(state.composer.items, state.cursor, false) orelse nextUtf8Boundary(state.composer.items, state.cursor);
         return;
     }
     if (key.matches(vaxis.Key.page_up, .{})) {
@@ -1225,9 +1243,16 @@ pub fn handleKeyPress(
         return;
     }
 
-    if (key.matches(vaxis.Key.enter, .{ .shift = true }) or
+    const alt_send = key.matches(vaxis.Key.enter, .{ .alt = true }) and state.is_running and
+        std.mem.trim(u8, state.composer.items, " \t\r\n").len > 0;
+    if (alt_send) {
+        state.submit_mode_override = if (state.queue.default_mode == .steer) .follow_up else .steer;
+    }
+    defer state.submit_mode_override = null;
+
+    if (!alt_send and (key.matches(vaxis.Key.enter, .{ .shift = true }) or
         key.matches(vaxis.Key.enter, .{ .alt = true }) or
-        key.matches('j', .{ .ctrl = true }))
+        key.matches('j', .{ .ctrl = true })))
     {
         try state.composer.insert(l0, state.cursor, '\n');
         state.cursor += 1;
@@ -1237,12 +1262,14 @@ pub fn handleKeyPress(
         return;
     }
 
-    if (key.matches(vaxis.Key.enter, .{})) {
+    if (key.matches(vaxis.Key.enter, .{}) or alt_send) {
         if (state.in_paste) {
             try insertSanitizedText(l0, state, " ");
             return;
         }
-        const text = std.mem.trim(u8, state.composer.items, " \t\r\n");
+        const expanded_draft = try state.expandedComposer(l0);
+        defer l0.free(expanded_draft);
+        const text = std.mem.trim(u8, expanded_draft, " \t\r\n");
         if (text.len == 0) return;
 
         try state.pushHistory(l0, text);
@@ -1280,6 +1307,7 @@ pub fn handleKeyPress(
             try submitOrQueuePrompt(l0, client, state, text);
         }
         state.composer.clearRetainingCapacity();
+        state.clearPastes(l0);
         state.cursor = 0;
         state.slash_popup_dismissed = false;
         state.slash_arg_dismissed = false;
@@ -1403,15 +1431,61 @@ pub fn collectLatestAssistantReplyAlloc(alloc: std.mem.Allocator, md: *const md_
     return null;
 }
 
+fn openConfigPicker(state: *TuiAppState, fid: ConfigFieldId) void {
+    const total = if (fid == .model) state.models.items.len else state.providers.items.len;
+    if (total == 0) {
+        state.setNotice(if (fid == .model) "no models loaded · press r to refresh" else "no providers available");
+        return;
+    }
+    var picker: comp.ConfigPicker = .{ .field = fid };
+    picker.vp.total_items = total;
+    picker.vp.selected = @min(total - 1, if (fid == .model) state.selected_model_idx else state.selected_provider_idx);
+    state.cfg_picker = picker;
+    state.panel.setStatusSlot("↑/↓ select · Enter apply · Esc cancel");
+}
+
+fn handleConfigPickerKey(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState, key: vaxis.Key) !void {
+    const pk = &state.cfg_picker.?;
+    const rows = state.panel.bodyRows();
+    if (key.matches(vaxis.Key.escape, .{}) or key.matches('q', .{})) {
+        state.cfg_picker = null;
+        state.panel.openTab(.config);
+        state.setNotice("picker cancelled");
+        return;
+    }
+    if (key.matches(vaxis.Key.up, .{}) or key.matches('k', .{})) {
+        pk.vp.moveUpWrap(rows);
+    } else if (key.matches(vaxis.Key.down, .{}) or key.matches('j', .{})) {
+        pk.vp.moveDownWrap(rows);
+    } else if (key.matches(vaxis.Key.enter, .{})) {
+        const fid = pk.field;
+        const idx = pk.vp.selected;
+        state.cfg_picker = null;
+        state.panel.openTab(.config);
+        try rpc.applyPickedConfigOption(l0, client, state, fid, idx);
+    }
+}
+
+/// A10: Esc 中断后，把仍在队列里的 follow_up 条目取回输入框（草稿在前，空行连接）。
+fn restoreQueuedFollowUps(l0: std.mem.Allocator, state: *TuiAppState) !void {
+    const joined = (try comp.drainFollowUps(&state.queue, l0)) orelse return;
+    defer l0.free(joined);
+    try comp.appendDraftBlock(&state.composer, l0, joined);
+    state.cursor = state.composer.items.len;
+    state.history_idx = null;
+    state.setNotice("interrupted · queued follow-ups returned to composer");
+}
+
 fn submitOrQueuePrompt(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState, text: []const u8) !void {
     if (state.is_running) {
-        if (state.queue.default_mode == .steer) {
+        const mode = state.submit_mode_override orelse state.queue.default_mode;
+        if (mode == .steer) {
             try state.md.appendUserMessage(l0, text);
             state.auto_scroll = true;
             try sendTurnInjectRpc(l0, client, state, "steer", text);
         } else {
-            try state.queue.enqueue(l0, text, null);
-            state.setNotice("queued while running");
+            try state.queue.enqueue(l0, text, .follow_up);
+            state.setNotice(if (state.submit_mode_override != null) "queued as follow-up (Alt+Enter)" else "queued while running");
         }
     } else {
         try sendPromptRpc(l0, client, text, state);
