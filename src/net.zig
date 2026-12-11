@@ -50,18 +50,25 @@ pub const UnixSocketPair = struct {
     client_fd: std.posix.fd_t,
 
     pub fn create() !UnixSocketPair {
+        const os_tag = @import("builtin").os.tag;
+        const native_sock_cloexec = comptime (os_tag == .linux);
         var fds: [2]std.posix.fd_t = .{ -1, -1 };
-        const has_cloexec = @hasDecl(std.posix.SOCK, "CLOEXEC");
-        const stype: u32 = if (has_cloexec)
+        const stype: u32 = if (native_sock_cloexec)
             @intCast(std.posix.SOCK.STREAM | std.posix.SOCK.CLOEXEC)
         else
             @intCast(std.posix.SOCK.STREAM);
         const rc = std.posix.system.socketpair(std.posix.AF.UNIX, stype, 0, &fds);
         switch (std.posix.errno(rc)) {
             .SUCCESS => {
-                if (!has_cloexec) {
-                    _ = std.posix.system.fcntl(fds[0], std.posix.F.SETFD, @as(usize, std.posix.FD_CLOEXEC));
-                    _ = std.posix.system.fcntl(fds[1], std.posix.F.SETFD, @as(usize, std.posix.FD_CLOEXEC));
+                if (comptime !native_sock_cloexec) {
+                    const cloexec_arg: c_int = @intCast(std.posix.FD_CLOEXEC);
+                    _ = std.posix.system.fcntl(fds[0], std.posix.F.SETFD, cloexec_arg);
+                    _ = std.posix.system.fcntl(fds[1], std.posix.F.SETFD, cloexec_arg);
+                }
+                if (comptime (os_tag.isDarwin() and @hasDecl(std.posix.SO, "NOSIGPIPE"))) {
+                    const one: c_int = 1;
+                    std.posix.setsockopt(fds[0], std.posix.SOL.SOCKET, std.posix.SO.NOSIGPIPE, std.mem.asBytes(&one)) catch {};
+                    std.posix.setsockopt(fds[1], std.posix.SOL.SOCKET, std.posix.SO.NOSIGPIPE, std.mem.asBytes(&one)) catch {};
                 }
                 return .{ .server_fd = fds[0], .client_fd = fds[1] };
             },

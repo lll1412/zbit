@@ -19,7 +19,7 @@ const tui_mod = @import("tui.zig");
 
 pub const panic = vaxis.Panic;
 
-pub const ZBIT_VERSION: []const u8 = "0.2.1";
+pub const ZBIT_VERSION: []const u8 = "0.2.2";
 pub const DEFAULT_UPDATE_REPO: []const u8 = "lll1412/zbit";
 
 /// 统一模块命名空间导出（供 test-dst / test-golden / bench 通过单一 zbit 模块引用，避免 Zig 0.17 多模块重复归属冲突）。
