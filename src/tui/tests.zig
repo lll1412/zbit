@@ -3824,3 +3824,28 @@ test "renderComposerCard respects sidebar main_w split and toggles model name in
     defer gpa.free(meta_closed);
     try std.testing.expect(std.mem.indexOf(u8, meta_closed, DefaultStrings.model) != null);
 }
+
+test "Approval fullscreen and bottom modals respect top session header bar on non-empty transcript" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var h = try TestRenderHarness.init(gpa, io, 120, 40);
+    defer h.deinit();
+
+    try h.state.md.appendUserMessage(gpa, "edit sample");
+    const ev = try approvalEvent(gpa, 19, "edit", approval_diff_preview);
+    defer gpa.free(ev);
+    try handleRpcEvent(gpa, &h.state, &h.client, ev);
+    h.state.approval_preview.fullscreen = true;
+    try h.render();
+
+    // Row 0 keeps the 1-row Top Session Header Bar (`◈ zbit`) cleanly without modal border collision
+    const row0 = try extractRowText(gpa, &h.vx.screen, 0);
+    defer gpa.free(row0);
+    try std.testing.expect(std.mem.indexOf(u8, row0, "◈ zbit") != null);
+    try std.testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, row0, "╭"));
+
+    // Row 1 has the fullscreen approval modal top rounded border, and row 2 has its title strip
+    const row1_cell = h.vx.screen.readCell(Layout.composer_margin_x, 1).?;
+    try std.testing.expectEqualStrings("╭", row1_cell.char.grapheme);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "f/Esc back")) != null);
+}
