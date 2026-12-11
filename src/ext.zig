@@ -2577,12 +2577,12 @@ fn writeAtomicTextFile(io: std.Io, path: []const u8, bytes: []const u8, secret_0
     defer atomic.deinit(io);
 
     if (secret_0600) {
-        _ = std.os.linux.fchmod(atomic.file.handle, 0o600);
+        _ = std.posix.system.fchmod(atomic.file.handle, 0o600);
     }
     try atomic.file.writeStreamingAll(io, bytes);
     try atomic.file.sync(io);
     try atomic.replace(io);
-    _ = std.os.linux.fsync(dir.handle);
+    _ = std.posix.system.fsync(dir.handle);
 }
 
 fn indexOfIgnoreCase(haystack: []const u8, needle: []const u8) ?usize {

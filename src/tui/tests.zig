@@ -13,6 +13,33 @@ const input = @import("input.zig");
 const layout = @import("layout.zig");
 const render = @import("render.zig");
 
+fn createTestSocketPair() ![2]std.posix.fd_t {
+    var fds: [2]std.posix.fd_t = .{ -1, -1 };
+    const has_nonblock = @hasDecl(std.posix.SOCK, "NONBLOCK");
+    const stype: u32 = if (has_nonblock)
+        @intCast(std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK)
+    else
+        @intCast(std.posix.SOCK.STREAM);
+    const rc = std.posix.system.socketpair(std.posix.AF.UNIX, stype, 0, &fds);
+    if (std.posix.errno(rc) != .SUCCESS) return error.Unexpected;
+    if (!has_nonblock) {
+        for (fds) |fd| {
+            const fl_rc = std.posix.system.fcntl(fd, std.posix.F.GETFL, @as(usize, 0));
+            if (std.posix.errno(fl_rc) == .SUCCESS) {
+                var o_flags: std.posix.O = @bitCast(@as(u32, @intCast(fl_rc)));
+                o_flags.NONBLOCK = true;
+                _ = std.posix.system.fcntl(fd, std.posix.F.SETFL, @as(usize, @as(u32, @bitCast(o_flags))));
+            }
+        }
+    }
+    return fds;
+}
+
+fn readTestNonBlock(fd: std.posix.fd_t, buf: []u8) []const u8 {
+    const n = std.posix.read(fd, buf) catch return "";
+    return buf[0..n];
+}
+
 const ThemeMode = theme.ThemeMode;
 const TurnFoldMode = theme.TurnFoldMode;
 const ViewMode = theme.ViewMode;
@@ -2025,34 +2052,24 @@ test "Rewind panel triggers (double-Esc, /rewind, /rewind <turn> --files, invali
     try std.testing.expectEqualStrings("[turn] [--files]", fork_parsed.spec.args_hint);
 
     // Connect a real non-blocking socketpair so we can inspect outbound JSON-RPC frames
-    var fds: [2]i32 = undefined;
-    const rc = std.os.linux.socketpair(std.os.linux.AF.UNIX, std.os.linux.SOCK.STREAM | std.os.linux.SOCK.NONBLOCK, 0, &fds);
-    try std.testing.expectEqual(@as(usize, 0), rc);
+    const fds = try createTestSocketPair();
     const server_file: std.Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = true } };
     defer server_file.close(io);
     h.client = serve.Client.connectFd(gpa, io, fds[1]);
     defer h.client.deinit();
-
-    const readNonBlock = struct {
-        fn drain(fd: i32, buf: []u8) []const u8 {
-            const n = std.os.linux.read(fd, buf.ptr, buf.len);
-            if (@as(isize, @bitCast(n)) <= 0) return "";
-            return buf[0..n];
-        }
-    }.drain;
 
     var rbuf: [2048]u8 = undefined;
 
     // 2. Single Esc on empty composer arms double-Esc without sending RPC
     try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.escape });
     try std.testing.expect(!h.state.rewind_panel_open);
-    try std.testing.expectEqualStrings("", readNonBlock(fds[0], &rbuf));
+    try std.testing.expectEqualStrings("", readTestNonBlock(fds[0], &rbuf));
 
     // Second Esc opens Rewind panel and requests session/turns
     try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.escape });
     try std.testing.expect(h.state.rewind_panel_open);
     try std.testing.expect(h.state.req_session_turns != null);
-    const req1 = readNonBlock(fds[0], &rbuf);
+    const req1 = readTestNonBlock(fds[0], &rbuf);
     try std.testing.expect(std.mem.indexOf(u8, req1, "\"method\":\"session/turns\"") != null);
 
     // Esc inside Rewind panel closes it cleanly
@@ -2063,7 +2080,7 @@ test "Rewind panel triggers (double-Esc, /rewind, /rewind <turn> --files, invali
     // 3. /rewind with no args opens Rewind panel and requests session/turns
     try executeSlashCommand(gpa, &h.vx, &h.out.writer, &h.client, &h.state, resolveSlashCommand("/rewind").?);
     try std.testing.expect(h.state.rewind_panel_open);
-    const req2 = readNonBlock(fds[0], &rbuf);
+    const req2 = readTestNonBlock(fds[0], &rbuf);
     try std.testing.expect(std.mem.indexOf(u8, req2, "\"method\":\"session/turns\"") != null);
     h.state.rewind_panel_open = false;
 
@@ -2071,13 +2088,13 @@ test "Rewind panel triggers (double-Esc, /rewind, /rewind <turn> --files, invali
     for ([_][]const u8{ "/rewind abc", "/rewind -1", "/rewind --files", "/rewind 1 --bogus", "/fork 1 2" }) |bad_cmd| {
         try executeSlashCommand(gpa, &h.vx, &h.out.writer, &h.client, &h.state, resolveSlashCommand(bad_cmd).?);
         try std.testing.expectEqualStrings("usage: /rewind [turn] [--files]", h.state.notice());
-        try std.testing.expectEqualStrings("", readNonBlock(fds[0], &rbuf));
+        try std.testing.expectEqualStrings("", readTestNonBlock(fds[0], &rbuf));
     }
 
     // 5. /rewind 1 --files dispatches session/rewind with turn_idx=1 and restore_files=true
     try executeSlashCommand(gpa, &h.vx, &h.out.writer, &h.client, &h.state, resolveSlashCommand("/rewind 1 --files").?);
     try std.testing.expect(h.state.req_session_rewind != null);
-    const req3 = readNonBlock(fds[0], &rbuf);
+    const req3 = readTestNonBlock(fds[0], &rbuf);
     try std.testing.expect(std.mem.indexOf(u8, req3, "\"method\":\"session/rewind\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, req3, "\"turn_idx\":1") != null);
     try std.testing.expect(std.mem.indexOf(u8, req3, "\"restore_files\":true") != null);
@@ -2088,11 +2105,11 @@ test "Rewind panel triggers (double-Esc, /rewind, /rewind <turn> --files, invali
     try executeSlashCommand(gpa, &h.vx, &h.out.writer, &h.client, &h.state, resolveSlashCommand("/rewind").?);
     try std.testing.expect(!h.state.rewind_panel_open);
     try std.testing.expectEqualStrings("cannot rewind while running (Esc to interrupt)", h.state.notice());
-    try std.testing.expectEqualStrings("", readNonBlock(fds[0], &rbuf));
+    try std.testing.expectEqualStrings("", readTestNonBlock(fds[0], &rbuf));
 
     try executeSlashCommand(gpa, &h.vx, &h.out.writer, &h.client, &h.state, resolveSlashCommand("/rewind 1").?);
     try std.testing.expectEqualStrings("cannot rewind while running (Esc to interrupt)", h.state.notice());
-    try std.testing.expectEqualStrings("", readNonBlock(fds[0], &rbuf));
+    try std.testing.expectEqualStrings("", readTestNonBlock(fds[0], &rbuf));
     h.state.is_running = false;
 }
 
@@ -2102,9 +2119,7 @@ test "Rewind panel UI renders counter badge, file indicator, pick_mode choice, a
     var h = try TestRenderHarness.init(gpa, io, 80, 24);
     defer h.deinit();
 
-    var fds: [2]i32 = undefined;
-    const rc = std.os.linux.socketpair(std.os.linux.AF.UNIX, std.os.linux.SOCK.STREAM | std.os.linux.SOCK.NONBLOCK, 0, &fds);
-    try std.testing.expectEqual(@as(usize, 0), rc);
+    const fds = try createTestSocketPair();
     const server_file: std.Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = true } };
     defer server_file.close(io);
     h.client = serve.Client.connectFd(gpa, io, fds[1]);
@@ -2162,8 +2177,7 @@ test "Rewind panel UI renders counter badge, file indicator, pick_mode choice, a
 
     // Drain socket and verify restore_files:true was sent
     var rbuf: [2048]u8 = undefined;
-    const n_read = std.os.linux.read(fds[0], &rbuf, rbuf.len);
-    const sent = if (@as(isize, @bitCast(n_read)) > 0) rbuf[0..n_read] else "";
+    const sent = readTestNonBlock(fds[0], &rbuf);
     try std.testing.expect(std.mem.indexOf(u8, sent, "\"method\":\"session/rewind\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, sent, "\"turn_idx\":1") != null);
     try std.testing.expect(std.mem.indexOf(u8, sent, "\"restore_files\":true") != null);
@@ -2297,9 +2311,7 @@ test "Rewind panel restores abandoned branches on 0-turn session and guards no-o
     var h = try TestRenderHarness.init(gpa, io, 80, 24);
     defer h.deinit();
 
-    var fds: [2]i32 = undefined;
-    const rc = std.os.linux.socketpair(std.os.linux.AF.UNIX, std.os.linux.SOCK.STREAM | std.os.linux.SOCK.NONBLOCK, 0, &fds);
-    try std.testing.expectEqual(@as(usize, 0), rc);
+    const fds = try createTestSocketPair();
     const server_file: std.Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = true } };
     defer server_file.close(io);
     h.client = serve.Client.connectFd(gpa, io, fds[1]);
@@ -2327,8 +2339,7 @@ test "Rewind panel restores abandoned branches on 0-turn session and guards no-o
     try std.testing.expect(!h.state.rewind_panel_open);
     const rw_req = h.state.req_session_rewind.?;
     var rbuf: [2048]u8 = undefined;
-    const n_read = std.os.linux.read(fds[0], &rbuf, rbuf.len);
-    const sent = if (@as(isize, @bitCast(n_read)) > 0) rbuf[0..n_read] else "";
+    const sent = readTestNonBlock(fds[0], &rbuf);
     try std.testing.expect(std.mem.indexOf(u8, sent, "\"restore_seq\":100") != null);
 
     const rw_resp = try gpa.print(
@@ -2366,9 +2377,7 @@ test "P0 running steer injection (turn/inject), unknown_calls warning, and /reco
     var h = try TestRenderHarness.init(gpa, io, 80, 24);
     defer h.deinit();
 
-    var fds: [2]i32 = undefined;
-    const rc = std.os.linux.socketpair(std.os.linux.AF.UNIX, std.os.linux.SOCK.STREAM | std.os.linux.SOCK.NONBLOCK, 0, &fds);
-    try std.testing.expectEqual(@as(usize, 0), rc);
+    const fds = try createTestSocketPair();
     const server_file: std.Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = true } };
     defer server_file.close(io);
     h.client = serve.Client.connectFd(gpa, io, fds[1]);
@@ -2384,8 +2393,7 @@ test "P0 running steer injection (turn/inject), unknown_calls warning, and /reco
     try std.testing.expectEqualStrings("steer injected", h.state.notice());
 
     var rbuf: [4096]u8 = undefined;
-    const n1 = std.os.linux.read(fds[0], &rbuf, rbuf.len);
-    const steer_req = if (@as(isize, @bitCast(n1)) > 0) rbuf[0..n1] else "";
+    const steer_req = readTestNonBlock(fds[0], &rbuf);
     try std.testing.expect(std.mem.indexOf(u8, steer_req, "\"method\":\"turn/inject\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, steer_req, "\"mode\":\"steer\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, steer_req, "pivot to tests") != null);
@@ -2404,11 +2412,10 @@ test "P0 running steer injection (turn/inject), unknown_calls warning, and /reco
     try h.render();
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "unresolved tool call")) != null);
 
-    _ = std.os.linux.read(fds[0], &rbuf, rbuf.len); // drain session/list sent by applySessionResumePayload
+    _ = readTestNonBlock(fds[0], &rbuf); // drain session/list sent by applySessionResumePayload
     try executeSlashCommand(gpa, &h.vx, &h.out.writer, &h.client, &h.state, resolveSlashCommand("/reconcile").?);
     const rec_id = h.state.req_outcome_reconcile.?;
-    const n2 = std.os.linux.read(fds[0], &rbuf, rbuf.len);
-    const rec_req = if (@as(isize, @bitCast(n2)) > 0) rbuf[0..n2] else "";
+    const rec_req = readTestNonBlock(fds[0], &rbuf);
     try std.testing.expect(std.mem.indexOf(u8, rec_req, "\"method\":\"outcome/reconcile\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, rec_req, "\"call_id\":\"call_u1\"") != null);
 
@@ -2429,9 +2436,7 @@ test "P1 copy full reply, /new reset, custom commands, paste routing, rollback, 
     var h = try TestRenderHarness.init(gpa, io, 90, 26);
     defer h.deinit();
 
-    var fds: [2]i32 = undefined;
-    const rc = std.os.linux.socketpair(std.os.linux.AF.UNIX, std.os.linux.SOCK.STREAM | std.os.linux.SOCK.NONBLOCK, 0, &fds);
-    try std.testing.expectEqual(@as(usize, 0), rc);
+    const fds = try createTestSocketPair();
     const server_file: std.Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = true } };
     defer server_file.close(io);
     h.client = serve.Client.connectFd(gpa, io, fds[1]);
@@ -2471,8 +2476,7 @@ test "P1 copy full reply, /new reset, custom commands, paste routing, rollback, 
     h.state.cursor = h.state.composer.items.len;
     try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.enter });
     var rbuf: [4096]u8 = undefined;
-    const n1 = std.os.linux.read(fds[0], &rbuf, rbuf.len);
-    const turn_req = if (@as(isize, @bitCast(n1)) > 0) rbuf[0..n1] else "";
+    const turn_req = readTestNonBlock(fds[0], &rbuf);
     try std.testing.expect(std.mem.indexOf(u8, turn_req, "Check src/main.zig carefully") != null);
 
     // 3. /new interrupts running turn, clears queue, resets branch_generation
@@ -2482,7 +2486,7 @@ test "P1 copy full reply, /new reset, custom commands, paste routing, rollback, 
     try std.testing.expect(!h.state.is_running);
     try std.testing.expectEqual(@as(usize, 0), h.state.queue.items.items.len);
     try std.testing.expectEqual(@as(u32, 0), h.state.branch_generation);
-    _ = std.os.linux.read(fds[0], &rbuf, rbuf.len);
+    _ = readTestNonBlock(fds[0], &rbuf);
 
     // 4. Paste routes to deny_note_buf and other_buf instead of composer
     h.state.pending_approval = PendingApproval.fromTool(7, "bash");
@@ -2549,9 +2553,7 @@ test "Config panel exposes tui.mouse and compaction.enabled and syncs via config
     var h = try TestRenderHarness.init(gpa, io, 80, 24);
     defer h.deinit();
 
-    var fds: [2]i32 = undefined;
-    const rc = std.os.linux.socketpair(std.os.linux.AF.UNIX, std.os.linux.SOCK.STREAM | std.os.linux.SOCK.NONBLOCK, 0, &fds);
-    try std.testing.expectEqual(@as(usize, 0), rc);
+    const fds = try createTestSocketPair();
     const server_file: std.Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = true } };
     defer server_file.close(io);
     h.client = serve.Client.connectFd(gpa, io, fds[1]);
@@ -2585,8 +2587,7 @@ test "Config panel exposes tui.mouse and compaction.enabled and syncs via config
     try std.testing.expectEqualStrings("true", h.state.panel.field(.mouse).value());
 
     var rbuf: [4096]u8 = undefined;
-    const n1 = std.os.linux.read(fds[0], &rbuf, rbuf.len);
-    const reqs = if (@as(isize, @bitCast(n1)) > 0) rbuf[0..n1] else "";
+    const reqs = readTestNonBlock(fds[0], &rbuf);
     try std.testing.expect(std.mem.indexOf(u8, reqs, "\"key\":\"compaction.enabled\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, reqs, "\"key\":\"tui.mouse\"") != null);
 }
@@ -2598,9 +2599,7 @@ test "TUI multi-provider hydration, Config panel provider cycling, and slash-saf
     var h = try TestRenderHarness.init(gpa, io, 100, 24);
     defer h.deinit();
 
-    var fds: [2]i32 = undefined;
-    const rc = std.os.linux.socketpair(std.os.linux.AF.UNIX, std.os.linux.SOCK.STREAM | std.os.linux.SOCK.NONBLOCK, 0, &fds);
-    try std.testing.expectEqual(@as(usize, 0), rc);
+    const fds = try createTestSocketPair();
     const server_file: std.Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = true } };
     defer server_file.close(io);
     h.client = serve.Client.connectFd(gpa, io, fds[1]);
@@ -2654,8 +2653,7 @@ test "TUI multi-provider hydration, Config panel provider cycling, and slash-saf
     try std.testing.expectEqualStrings("openai/gpt-6.2-astra", h.state.activeModel());
 
     var rbuf: [4096]u8 = undefined;
-    const n1 = std.os.linux.read(fds[0], &rbuf, rbuf.len);
-    const reqs = if (@as(isize, @bitCast(n1)) > 0) rbuf[0..n1] else "";
+    const reqs = readTestNonBlock(fds[0], &rbuf);
     try std.testing.expect(std.mem.indexOf(u8, reqs, "\"method\":\"provider/select\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, reqs, "\"method\":\"model/select\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, reqs, "\"provider\":\"local\"") != null);

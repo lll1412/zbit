@@ -627,10 +627,11 @@ fn writeFileAtomicTracked(self: *Scheduler, path: []const u8, new_bytes: []const
     try atomic.file.writeStreamingAll(self.io, new_bytes);
     try atomic.file.sync(self.io);
     try atomic.replace(self.io);
-    if (@import("builtin").os.tag == .linux) {
+    const os_tag = @import("builtin").os.tag;
+    if (os_tag == .linux or os_tag.isDarwin()) {
         while (true) {
-            const rc = std.os.linux.fsync(dir.handle);
-            switch (std.os.linux.errno(rc)) {
+            const rc = std.posix.system.fsync(dir.handle);
+            switch (std.posix.errno(rc)) {
                 .SUCCESS => break,
                 .INTR => continue,
                 .INVAL, .ROFS => break,
@@ -1015,9 +1016,9 @@ fn detectUnsafeBashPattern(cmd: []const u8) ?[]const u8 {
 
 fn killProcessGroup(io: std.Io, pgid: std.posix.pid_t) void {
     if (pgid <= 0) return;
-    _ = std.os.linux.kill(-pgid, .TERM);
+    std.posix.kill(-pgid, .TERM) catch {};
     io.sleep(.fromMilliseconds(40), .awake) catch {};
-    _ = std.os.linux.kill(-pgid, .KILL);
+    std.posix.kill(-pgid, .KILL) catch {};
 }
 
 fn nowMonotonicMs(io: std.Io) i64 {
@@ -1083,6 +1084,7 @@ fn reapChildTask(job: *ManagedJob) void {
 }
 
 fn sampleProcCpuTicks(io: std.Io, pid: std.posix.pid_t) ?u64 {
+    if (comptime @import("builtin").os.tag != .linux) return null;
     if (pid <= 0) return null;
     var pbuf: [64]u8 = undefined;
     const path = std.fmt.bufPrint(&pbuf, "/proc/{d}/stat", .{pid}) catch return null;

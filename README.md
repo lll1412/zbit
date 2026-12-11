@@ -19,14 +19,14 @@ gh api repos/lll1412/zbit/contents/install.sh -H "Accept: application/vnd.github
 ./install.sh --from-source
 ```
 
-Options: `--version TAG`, `--dir PATH` (default `~/.local/bin`), `--repo OWNER/REPO`, `--from-source`.
+Options: `--version TAG`, `--dir PATH` (default `~/.local/bin`), `--repo OWNER/REPO`, `--from-source`. Prebuilt binaries are published for Linux (`x86_64`, `aarch64`) and macOS (`aarch64` Apple Silicon, `x86_64` Intel).
 
 ### Self-Update (`zbit update` / `-u`)
 
 ```bash
 zbit -u --check                # Check if a newer GitHub Release exists
 zbit update                    # Download, verify SHA-256, and atomically update zbit
-zbit update v0.2.0 --force     # Install or reinstall a specific release tag
+zbit update v0.2.1 --force     # Install or reinstall a specific release tag
 ```
 
 ### Multi-Provider & CLI Overview
