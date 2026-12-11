@@ -36,23 +36,9 @@ pub const ToolsProfile = enum {
     minimal,
 };
 
-pub const EffortArg = enum {
-    off,
-    low,
-    medium,
-    high,
-    xhigh,
-};
-
 pub const ModelsAction = enum {
     list,
     refresh,
-};
-
-pub const SandboxArg = enum {
-    read_only,
-    workspace_write,
-    full,
 };
 
 pub const SessionAction = enum {
@@ -98,12 +84,12 @@ pub const RunOptions = struct {
     endpoint_explicit: bool = false,
     model: []const u8 = ext_mod.default_model_alias,
     model_explicit: bool = false,
-    effort: EffortArg = .xhigh,
+    effort: ext_mod.EffortLevel = .xhigh,
     effort_explicit: bool = false,
     permission_mode: ext_mod.PermissionMode = .ask,
     permission_mode_explicit: bool = false,
     dangerously_bypass: bool = false,
-    sandbox: SandboxArg = .workspace_write,
+    sandbox: ext_mod.SandboxMode = .workspace_write,
     max_turns: u32 = 200,
     max_budget_tokens: u64 = 0,
     no_save: bool = false,
@@ -167,13 +153,13 @@ pub const ParsedCommand = union(enum) {
         base_url: []const u8 = "",
         api_key: []const u8 = "",
         model: []const u8 = "",
-        effort: ?EffortArg = null,
+        effort: ?ext_mod.EffortLevel = null,
         json_mode: bool = false,
         cwd: []const u8 = ".",
     },
     use: struct {
         model: []const u8 = "",
-        effort: ?EffortArg = null,
+        effort: ?ext_mod.EffortLevel = null,
         json_mode: bool = false,
         cwd: []const u8 = ".",
     },
@@ -343,7 +329,7 @@ fn parseRunOptions(sub_args: []const []const u8, is_run: bool) CliParseError!Run
         } else if (std.mem.eql(u8, a, "--effort")) {
             if (i + 1 >= sub_args.len) return error.MissingValue;
             i += 1;
-            opts.effort = parseEffort(sub_args[i]) orelse return error.InvalidEnumValue;
+            opts.effort = ext_mod.parseEnumValue(ext_mod.EffortLevel, sub_args[i]) orelse return error.InvalidEnumValue;
             opts.effort_explicit = true;
         } else if (std.mem.eql(u8, a, "--permission-mode")) {
             if (i + 1 >= sub_args.len) return error.MissingValue;
@@ -353,7 +339,7 @@ fn parseRunOptions(sub_args: []const []const u8, is_run: bool) CliParseError!Run
         } else if (std.mem.eql(u8, a, "--sandbox")) {
             if (i + 1 >= sub_args.len) return error.MissingValue;
             i += 1;
-            opts.sandbox = parseSandbox(sub_args[i]) orelse return error.InvalidEnumValue;
+            opts.sandbox = ext_mod.parseEnumValue(ext_mod.SandboxMode, sub_args[i]) orelse return error.InvalidEnumValue;
         } else if (std.mem.eql(u8, a, "--tools")) {
             if (i + 1 >= sub_args.len) return error.MissingValue;
             i += 1;
@@ -391,25 +377,6 @@ fn parseRunOptions(sub_args: []const []const u8, is_run: bool) CliParseError!Run
         }
     }
     return opts;
-}
-
-fn parseEffort(v: []const u8) ?EffortArg {
-    if (std.mem.eql(u8, v, "off")) return .off;
-    if (std.mem.eql(u8, v, "low")) return .low;
-    if (std.mem.eql(u8, v, "medium")) return .medium;
-    if (std.mem.eql(u8, v, "high")) return .high;
-    if (std.mem.eql(u8, v, "xhigh")) return .xhigh;
-    return null;
-}
-
-fn toExtEffort(e: EffortArg) ext_mod.EffortLevel {
-    return switch (e) {
-        .off => .off,
-        .low => .low,
-        .medium => .medium,
-        .high => .high,
-        .xhigh => .xhigh,
-    };
 }
 
 fn parseModelsArgs(sub_args: []const []const u8) CliParseError!ParsedCommand {
@@ -459,13 +426,6 @@ fn parseModelsArgs(sub_args: []const []const u8) CliParseError!ParsedCommand {
         .api_key = api_key,
         .cwd = cwd,
     } };
-}
-
-fn parseSandbox(v: []const u8) ?SandboxArg {
-    if (std.mem.eql(u8, v, "read-only") or std.mem.eql(u8, v, "read_only")) return .read_only;
-    if (std.mem.eql(u8, v, "workspace-write") or std.mem.eql(u8, v, "workspace_write")) return .workspace_write;
-    if (std.mem.eql(u8, v, "full")) return .full;
-    return null;
 }
 
 fn parseSessionArgs(sub_args: []const []const u8) CliParseError!ParsedCommand {
@@ -526,7 +486,7 @@ fn parseSetupArgs(sub_args: []const []const u8) CliParseError!ParsedCommand {
     var base_url: []const u8 = "";
     var api_key: []const u8 = "";
     var model: []const u8 = "";
-    var effort: ?EffortArg = null;
+    var effort: ?ext_mod.EffortLevel = null;
     var json_mode = false;
     var cwd: []const u8 = ".";
 
@@ -550,7 +510,7 @@ fn parseSetupArgs(sub_args: []const []const u8) CliParseError!ParsedCommand {
         } else if (std.mem.eql(u8, a, "--effort")) {
             if (i + 1 >= sub_args.len) return error.MissingValue;
             i += 1;
-            effort = parseEffort(sub_args[i]) orelse return error.InvalidEnumValue;
+            effort = ext_mod.parseEnumValue(ext_mod.EffortLevel, sub_args[i]) orelse return error.InvalidEnumValue;
         } else if (std.mem.eql(u8, a, "-C") or std.mem.eql(u8, a, "--cd")) {
             if (i + 1 >= sub_args.len) return error.MissingValue;
             i += 1;
@@ -572,7 +532,7 @@ fn parseSetupArgs(sub_args: []const []const u8) CliParseError!ParsedCommand {
 
 fn parseUseArgs(sub_args: []const []const u8) CliParseError!ParsedCommand {
     var model: []const u8 = "";
-    var effort: ?EffortArg = null;
+    var effort: ?ext_mod.EffortLevel = null;
     var json_mode = false;
     var cwd: []const u8 = ".";
 
@@ -584,7 +544,7 @@ fn parseUseArgs(sub_args: []const []const u8) CliParseError!ParsedCommand {
         } else if (std.mem.eql(u8, a, "--effort")) {
             if (i + 1 >= sub_args.len) return error.MissingValue;
             i += 1;
-            effort = parseEffort(sub_args[i]) orelse return error.InvalidEnumValue;
+            effort = ext_mod.parseEnumValue(ext_mod.EffortLevel, sub_args[i]) orelse return error.InvalidEnumValue;
         } else if (std.mem.eql(u8, a, "-C") or std.mem.eql(u8, a, "--cd")) {
             if (i + 1 >= sub_args.len) return error.MissingValue;
             i += 1;
@@ -840,66 +800,39 @@ fn dispatchCommand(
             return serve_mod.ExitCode.ok;
         },
         .session => |s| return execSessionCmd(gpa, io, env_map, s.action, s.target, s.dir, s.json_mode, s.explicit_trust, s.prompt),
-        .config => |c| {
-            var out_buf: [4096]u8 = undefined;
-            var stdout = std.Io.File.stdout().writer(io, &out_buf);
-            var err_buf: [512]u8 = undefined;
-            var stderr = std.Io.File.stderr().writer(io, &err_buf);
-            const code = try execConfigCmd(gpa, io, env_map, c.action, c.key, c.value, c.json_mode, &stdout.interface, &stderr.interface);
-            try stdout.interface.flush();
-            try stderr.interface.flush();
-            return code;
-        },
-        .auth => |a| {
-            var out_buf: [4096]u8 = undefined;
-            var stdout = std.Io.File.stdout().writer(io, &out_buf);
-            const code = try execAuthCmd(gpa, io, env_map, a.action, a.sub_op, a.target_path, a.json_mode, &stdout.interface);
-            try stdout.interface.flush();
-            return code;
-        },
         .ext => |e| return execExtCmd(gpa, io, env_map, e.action, e.target, e.cwd, e.json_mode),
         .daemon => |d| {
             try execDaemonRpc(gpa, io, env_map, d.cwd);
             return serve_mod.ExitCode.ok;
         },
-        .doctor => |doc| {
-            var out_buf: [1024]u8 = undefined;
-            var stdout = std.Io.File.stdout().writer(io, &out_buf);
-            const code = try execDoctor(gpa, io, env_map, doc.endpoint, doc.cwd, doc.json_mode, &stdout.interface);
-            try stdout.interface.flush();
-            return code;
-        },
-        .models => |m| {
+        .config, .auth, .doctor, .models, .setup, .use => {
             var out_buf: [4096]u8 = undefined;
             var stdout = std.Io.File.stdout().writer(io, &out_buf);
             var err_buf: [512]u8 = undefined;
             var stderr = std.Io.File.stderr().writer(io, &err_buf);
-            const code = try execModelsCmd(gpa, io, env_map, m.action, m.base_url, m.api_key, m.cwd, m.json_mode, &stdout.interface, &stderr.interface);
-            try stdout.interface.flush();
-            try stderr.interface.flush();
-            return code;
-        },
-        .setup => |s| {
-            var out_buf: [4096]u8 = undefined;
-            var stdout = std.Io.File.stdout().writer(io, &out_buf);
-            var err_buf: [512]u8 = undefined;
-            var stderr = std.Io.File.stderr().writer(io, &err_buf);
-            const code = try execSetupCmd(gpa, io, env_map, s.base_url, s.api_key, s.model, s.effort, s.cwd, s.json_mode, &stdout.interface, &stderr.interface);
-            try stdout.interface.flush();
-            try stderr.interface.flush();
-            return code;
-        },
-        .use => |u| {
-            var out_buf: [2048]u8 = undefined;
-            var stdout = std.Io.File.stdout().writer(io, &out_buf);
-            var err_buf: [512]u8 = undefined;
-            var stderr = std.Io.File.stderr().writer(io, &err_buf);
-            const code = try execUseCmd(gpa, io, env_map, u.model, u.effort, u.cwd, u.json_mode, &stdout.interface, &stderr.interface);
+            const code = switch (cmd) {
+                .config => |c| try execConfigCmd(gpa, io, env_map, c.action, c.key, c.value, c.json_mode, &stdout.interface, &stderr.interface),
+                .auth => |a| try execAuthCmd(gpa, io, env_map, a.action, a.sub_op, a.target_path, a.json_mode, &stdout.interface),
+                .doctor => |doc| try execDoctor(gpa, io, env_map, doc.endpoint, doc.cwd, doc.json_mode, &stdout.interface),
+                .models => |m| try execModelsCmd(gpa, io, env_map, m.action, m.base_url, m.api_key, m.cwd, m.json_mode, &stdout.interface, &stderr.interface),
+                .setup => |s| try execSetupCmd(gpa, io, env_map, s.base_url, s.api_key, s.model, s.effort, s.cwd, s.json_mode, &stdout.interface, &stderr.interface),
+                .use => |u| try execUseCmd(gpa, io, env_map, u.model, u.effort, u.cwd, u.json_mode, &stdout.interface, &stderr.interface),
+                else => unreachable,
+            };
             try stdout.interface.flush();
             try stderr.interface.flush();
             return code;
         },
     }
+}
+
+fn loadTrustedExt(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    env_map: *std.process.Environ.Map,
+    dir: []const u8,
+) !ext_mod.ExtManager {
+    return loadRuntimeExt(gpa, io, env_map, dir, try lookupPersistedTrust(gpa, io, env_map, dir), .{});
 }
 
 fn loadRuntimeExt(
@@ -941,7 +874,7 @@ fn loadRuntimeExt(
         .endpoint_override = if (opts.endpoint_explicit) opts.endpoint else null,
         .api_key = if (opts.api_key.len > 0) opts.api_key else null,
         .model = if (opts.model_explicit) opts.model else null,
-        .effort = if (opts.effort_explicit) toExtEffort(opts.effort) else null,
+        .effort = if (opts.effort_explicit) opts.effort else null,
         .permission_mode = if (opts.dangerously_bypass) .full_access else if (opts.permission_mode_explicit) opts.permission_mode else null,
     });
 }
@@ -1054,6 +987,138 @@ fn execHeadlessRun(
     });
 }
 
+fn execSessionList(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    env_map: *std.process.Environ.Map,
+    dir_path: []const u8,
+    json_mode: bool,
+    out: *std.Io.Writer,
+) !u8 {
+    var resolved_dir_owned: ?[]u8 = null;
+    defer if (resolved_dir_owned) |d| gpa.free(d);
+    const eff_dir: []const u8 = if (std.mem.eql(u8, dir_path, ".zbit/sessions")) blk: {
+        const has_local = if (std.Io.Dir.cwd().access(io, dir_path, .{})) true else |_| false;
+        if (has_local) break :blk dir_path;
+        const gdir = try resolveConfigDir(gpa, env_map);
+        defer gpa.free(gdir);
+        const ws_dir = try store_mod.computeWorkspaceSessionsDir(io, gpa, gdir, ".");
+        resolved_dir_owned = ws_dir;
+        break :blk ws_dir;
+    } else dir_path;
+
+    const summaries = try store_mod.listSessionsInDir(io, gpa, eff_dir);
+    defer store_mod.freeSessionSummaries(gpa, summaries);
+
+    if (json_mode) {
+        try out.writeAll("{\"sessions\":[");
+        for (summaries, 0..) |s, idx| {
+            if (idx > 0) try out.writeByte(',');
+            try out.writeAll("{\"id\":");
+            try std.json.Stringify.encodeJsonString(s.id, .{}, out);
+            try out.writeAll(",\"path\":");
+            try std.json.Stringify.encodeJsonString(s.path, .{}, out);
+            try out.writeAll(",\"title\":");
+            try std.json.Stringify.encodeJsonString(s.title, .{}, out);
+            try out.print(",\"turns\":{d},\"updated_sec\":{d}}}", .{ s.turns, s.updated_sec });
+        }
+        try out.writeAll("]}\n");
+    } else if (summaries.len == 0) {
+        try out.print("No sessions found in {s}\n", .{eff_dir});
+    } else {
+        for (summaries) |s| {
+            try out.print("{s} ({d} turns) - {s}\n", .{ s.id, s.turns, s.title });
+        }
+    }
+    try out.flush();
+    return serve_mod.ExitCode.ok;
+}
+
+fn execSessionInspect(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    target: []const u8,
+    json_mode: bool,
+    out: *std.Io.Writer,
+) !u8 {
+    const reader = store_mod.WalReader.init(target);
+    const health = reader.auditHealth(io, gpa) catch {
+        var ebuf: [256]u8 = undefined;
+        var stderr = std.Io.File.stderr().writer(io, &ebuf);
+        try stderr.interface.print("session inspect failed: cannot read {s}\n", .{target});
+        try stderr.interface.flush();
+        return serve_mod.ExitCode.runtime_error;
+    };
+    if (health == .halted_corrupt) {
+        if (json_mode) {
+            try out.writeAll("{\"health\":\"halted_corrupt\"}\n");
+        } else {
+            try out.print("{s}: halted_corrupt\n", .{target});
+        }
+        try out.flush();
+        return serve_mod.ExitCode.wal_corrupt;
+    }
+    var summary = try reader.summarizeReplay(io, gpa);
+    defer summary.deinit(gpa);
+    if (json_mode) {
+        try out.print(
+            "{{\"health\":\"{s}\",\"last_seq\":{d},\"branch_generation\":{d},\"last_turn_id\":{d},\"committed_calls\":{d},\"unknown_calls\":{d}}}\n",
+            .{ @tagName(health), summary.last_seq, summary.branch_generation, summary.last_turn_id, summary.committed_calls.len, summary.unknown_calls.len },
+        );
+    } else {
+        try out.print(
+            "WAL {s}: health={s} last_seq={d} branch_gen={d} committed={d} unknown={d}\n",
+            .{ target, @tagName(health), summary.last_seq, summary.branch_generation, summary.committed_calls.len, summary.unknown_calls.len },
+        );
+    }
+    try out.flush();
+    return serve_mod.ExitCode.ok;
+}
+
+fn execSessionResume(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    env_map: *std.process.Environ.Map,
+    target: []const u8,
+    json_mode: bool,
+    explicit_trust: bool,
+    prompt: []const u8,
+    out: *std.Io.Writer,
+) !u8 {
+    const lock_path = try gpa.print("{s}.lock", .{target});
+    defer gpa.free(lock_path);
+    var guard = store_mod.FlockGuard.acquire(io, lock_path) catch |err| switch (err) {
+        error.SessionLocked => return serve_mod.ExitCode.session_locked,
+        else => return err,
+    };
+    defer guard.release();
+
+    // 恢复时强制按实时信任策略裁决（已撤销信任绝不复活）
+    const live_trusted = explicit_trust or (try lookupPersistedTrust(gpa, io, env_map, "."));
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try loadRuntimeExt(gpa, io, env_map, ".", live_trusted, .{});
+    defer ext.deinit();
+    var reg = try tools_mod.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const session = agent_mod.Session.resumeFromLog(&allocs, io, .{ .trusted = live_trusted }, target, &ext, &reg) catch |err| switch (err) {
+        error.WalCorrupt => return serve_mod.ExitCode.wal_corrupt,
+        else => return err,
+    };
+    defer session.deinit();
+
+    if (prompt.len > 0) {
+        return serve_mod.runHeadless(io, gpa, session, prompt, .{ .json_mode = json_mode });
+    }
+    try out.print("Resumed session {s} (trusted={}, branch_gen={d})\n", .{
+        target,
+        live_trusted,
+        session.branch_generation,
+    });
+    try out.flush();
+    return serve_mod.ExitCode.ok;
+}
+
 fn execSessionCmd(
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -1067,116 +1132,11 @@ fn execSessionCmd(
 ) !u8 {
     var out_buf: [4096]u8 = undefined;
     var stdout = std.Io.File.stdout().writer(io, &out_buf);
-
-    switch (action) {
-        .list => {
-            var resolved_dir_owned: ?[]u8 = null;
-            defer if (resolved_dir_owned) |d| gpa.free(d);
-            const eff_dir: []const u8 = if (std.mem.eql(u8, dir_path, ".zbit/sessions")) blk: {
-                const has_local = if (std.Io.Dir.cwd().access(io, dir_path, .{})) true else |_| false;
-                if (has_local) break :blk dir_path;
-                const gdir = try resolveConfigDir(gpa, env_map);
-                defer gpa.free(gdir);
-                const ws_dir = try store_mod.computeWorkspaceSessionsDir(io, gpa, gdir, ".");
-                resolved_dir_owned = ws_dir;
-                break :blk ws_dir;
-            } else dir_path;
-
-            const summaries = try store_mod.listSessionsInDir(io, gpa, eff_dir);
-            defer store_mod.freeSessionSummaries(gpa, summaries);
-
-            if (json_mode) {
-                try stdout.interface.writeAll("{\"sessions\":[");
-                for (summaries, 0..) |s, idx| {
-                    if (idx > 0) try stdout.interface.writeByte(',');
-                    try stdout.interface.writeAll("{\"id\":");
-                    try std.json.Stringify.encodeJsonString(s.id, .{}, &stdout.interface);
-                    try stdout.interface.writeAll(",\"path\":");
-                    try std.json.Stringify.encodeJsonString(s.path, .{}, &stdout.interface);
-                    try stdout.interface.writeAll(",\"title\":");
-                    try std.json.Stringify.encodeJsonString(s.title, .{}, &stdout.interface);
-                    try stdout.interface.print(",\"turns\":{d},\"updated_sec\":{d}}}", .{ s.turns, s.updated_sec });
-                }
-                try stdout.interface.writeAll("]}\n");
-            } else if (summaries.len == 0) {
-                try stdout.interface.print("No sessions found in {s}\n", .{eff_dir});
-            } else {
-                for (summaries) |s| {
-                    try stdout.interface.print("{s} ({d} turns) - {s}\n", .{ s.id, s.turns, s.title });
-                }
-            }
-            try stdout.interface.flush();
-            return serve_mod.ExitCode.ok;
-        },
-        .inspect => {
-            const reader = store_mod.WalReader.init(target);
-            const health = reader.auditHealth(io, gpa) catch {
-                var ebuf: [256]u8 = undefined;
-                var stderr = std.Io.File.stderr().writer(io, &ebuf);
-                try stderr.interface.print("session inspect failed: cannot read {s}\n", .{target});
-                try stderr.interface.flush();
-                return serve_mod.ExitCode.runtime_error;
-            };
-            if (health == .halted_corrupt) {
-                if (json_mode) {
-                    try stdout.interface.writeAll("{\"health\":\"halted_corrupt\"}\n");
-                } else {
-                    try stdout.interface.print("{s}: halted_corrupt\n", .{target});
-                }
-                try stdout.interface.flush();
-                return serve_mod.ExitCode.wal_corrupt;
-            }
-            var summary = try reader.summarizeReplay(io, gpa);
-            defer summary.deinit(gpa);
-            if (json_mode) {
-                try stdout.interface.print(
-                    "{{\"health\":\"{s}\",\"last_seq\":{d},\"branch_generation\":{d},\"last_turn_id\":{d},\"committed_calls\":{d},\"unknown_calls\":{d}}}\n",
-                    .{ @tagName(health), summary.last_seq, summary.branch_generation, summary.last_turn_id, summary.committed_calls.len, summary.unknown_calls.len },
-                );
-            } else {
-                try stdout.interface.print(
-                    "WAL {s}: health={s} last_seq={d} branch_gen={d} committed={d} unknown={d}\n",
-                    .{ target, @tagName(health), summary.last_seq, summary.branch_generation, summary.committed_calls.len, summary.unknown_calls.len },
-                );
-            }
-            try stdout.interface.flush();
-            return serve_mod.ExitCode.ok;
-        },
-        .resume_cmd => {
-            const lock_path = try gpa.print("{s}.lock", .{target});
-            defer gpa.free(lock_path);
-            var guard = store_mod.FlockGuard.acquire(io, lock_path) catch |err| switch (err) {
-                error.SessionLocked => return serve_mod.ExitCode.session_locked,
-                else => return err,
-            };
-            defer guard.release();
-
-            // 恢复时强制按实时信任策略裁决（已撤销信任绝不复活）
-            const live_trusted = explicit_trust or (try lookupPersistedTrust(gpa, io, env_map, "."));
-            const allocs = mem_mod.Allocators.init(gpa);
-            var ext = try loadRuntimeExt(gpa, io, env_map, ".", live_trusted, .{});
-            defer ext.deinit();
-            var reg = try tools_mod.Registry.init(gpa, false);
-            defer reg.deinit();
-
-            const session = agent_mod.Session.resumeFromLog(&allocs, io, .{ .trusted = live_trusted }, target, &ext, &reg) catch |err| switch (err) {
-                error.WalCorrupt => return serve_mod.ExitCode.wal_corrupt,
-                else => return err,
-            };
-            defer session.deinit();
-
-            if (prompt.len > 0) {
-                return serve_mod.runHeadless(io, gpa, session, prompt, .{ .json_mode = json_mode });
-            }
-            try stdout.interface.print("Resumed session {s} (trusted={}, branch_gen={d})\n", .{
-                target,
-                live_trusted,
-                session.branch_generation,
-            });
-            try stdout.interface.flush();
-            return serve_mod.ExitCode.ok;
-        },
-    }
+    return switch (action) {
+        .list => execSessionList(gpa, io, env_map, dir_path, json_mode, &stdout.interface),
+        .inspect => execSessionInspect(gpa, io, target, json_mode, &stdout.interface),
+        .resume_cmd => execSessionResume(gpa, io, env_map, target, json_mode, explicit_trust, prompt, &stdout.interface),
+    };
 }
 
 fn isPolicyLockedConfigKey(key: []const u8) bool {
@@ -1355,7 +1315,7 @@ fn execUseCmd(
     io: std.Io,
     env_map: *std.process.Environ.Map,
     model: []const u8,
-    effort: ?EffortArg,
+    effort: ?ext_mod.EffortLevel,
     cwd: []const u8,
     json_mode: bool,
     out: *std.Io.Writer,
@@ -1363,7 +1323,7 @@ fn execUseCmd(
 ) !u8 {
     const canon_cwd = try resolveCanonicalDirAlloc(gpa, io, cwd);
     defer gpa.free(canon_cwd);
-    var ext = try loadRuntimeExt(gpa, io, env_map, canon_cwd, try lookupPersistedTrust(gpa, io, env_map, canon_cwd), .{});
+    var ext = try loadTrustedExt(gpa, io, env_map, canon_cwd);
     defer ext.deinit();
 
     ext.config.setKey("model", model, .global) catch {
@@ -1391,6 +1351,110 @@ fn execUseCmd(
     return serve_mod.ExitCode.ok;
 }
 
+fn promptInteractiveSetupProvider(
+    io: std.Io,
+    ext: *const ext_mod.ExtManager,
+    out: *std.Io.Writer,
+    line_buf_url: *[512]u8,
+    line_buf_key: *[512]u8,
+    chosen_url: *[]const u8,
+    chosen_key: *[]const u8,
+) !void {
+    const cur_url = ext.config.effectiveEndpoint();
+    try out.print("zbit setup — OpenAI-Compatible Provider Wizard\n", .{});
+    try out.print("Base URL [{s}]: ", .{cur_url});
+    try out.flush();
+    if (readInteractiveLine(io, line_buf_url)) |ln| {
+        if (ln.len > 0) chosen_url.* = ln;
+    }
+
+    const key_hint: []const u8 = if (ext.config.api_key.len > 0) ext_mod.redacted_marker else "unset";
+    try out.print("API Key [{s}] (Enter to keep, 'none' to clear): ", .{key_hint});
+    try out.flush();
+    if (readInteractiveLine(io, line_buf_key)) |ln| {
+        if (ln.len > 0) chosen_key.* = ln;
+    }
+}
+
+fn promptInteractiveSetupModel(
+    io: std.Io,
+    ext: *const ext_mod.ExtManager,
+    active_url: []const u8,
+    discovered: ?[]const llm_mod.DiscoveredModel,
+    out: *std.Io.Writer,
+    err_out: *std.Io.Writer,
+    line_buf_model: *[256]u8,
+    line_buf_eff: *[64]u8,
+    chosen_model: *[]const u8,
+    chosen_effort: *?ext_mod.EffortLevel,
+) !void {
+    if (discovered) |ms| {
+        if (ms.len > 0) {
+            try out.print("Discovered {d} model(s) from {s}:\n", .{ ms.len, active_url });
+            const max_show: usize = @min(ms.len, 10);
+            for (ms[0..max_show], 0..) |m, idx| {
+                try out.print("  [{d}] {s} (ctx={d}k, out={d}k)\n", .{ idx + 1, m.id, m.context_window / 1000, m.max_output_tokens / 1000 });
+            }
+        }
+    } else {
+        try out.print("(Endpoint {s} unreachable right now; keeping manual model config)\n", .{active_url});
+    }
+
+    try out.print("Default model [{s}]: ", .{ext.config.model});
+    try out.flush();
+    if (readInteractiveLine(io, line_buf_model)) |ln| {
+        if (ln.len > 0) {
+            const pick = std.fmt.parseInt(usize, ln, 10) catch null;
+            if (pick != null and discovered != null and pick.? >= 1 and pick.? <= discovered.?.len) {
+                chosen_model.* = discovered.?[pick.? - 1].id;
+            } else {
+                chosen_model.* = ln;
+            }
+        }
+    }
+
+    try out.print("Reasoning effort (off|low|medium|high|xhigh) [{s}]: ", .{@tagName(ext.config.effort)});
+    try out.flush();
+    if (readInteractiveLine(io, line_buf_eff)) |ln| {
+        if (ln.len > 0) {
+            if (ext_mod.parseEnumValue(ext_mod.EffortLevel, ln)) |eff| {
+                chosen_effort.* = eff;
+            } else {
+                try err_out.print("invalid effort '{s}', keeping {s}\n", .{ ln, @tagName(ext.config.effort) });
+            }
+        }
+    }
+}
+
+fn writeSetupSummary(
+    ext: *const ext_mod.ExtManager,
+    cfg_path: []const u8,
+    discovered: ?[]const llm_mod.DiscoveredModel,
+    json_mode: bool,
+    out: *std.Io.Writer,
+) !void {
+    const has_key = ext.config.api_key.len > 0;
+    const disc_count: usize = if (discovered) |ms| ms.len else 0;
+    if (json_mode) {
+        try out.writeAll("{\"ok\":true,\"base_url\":");
+        try std.json.Stringify.encodeJsonString(ext.config.effectiveEndpoint(), .{}, out);
+        try out.print(",\"has_api_key\":{},\"model\":", .{has_key});
+        try std.json.Stringify.encodeJsonString(ext.config.model, .{}, out);
+        try out.print(",\"effort\":\"{s}\",\"discovered_models\":{d},\"config_path\":", .{ @tagName(ext.config.effort), disc_count });
+        try std.json.Stringify.encodeJsonString(cfg_path, .{}, out);
+        try out.writeAll("}\n");
+    } else {
+        try out.print("\nSaved configuration to {s}:\n", .{cfg_path});
+        try out.print("  provider.base_url = {s}\n", .{ext.config.effectiveEndpoint()});
+        try out.print("  provider.api_key  = {s}\n", .{if (has_key) ext_mod.redacted_marker else "(unset)"});
+        try out.print("  model             = {s}\n", .{ext.config.model});
+        try out.print("  effort            = {s}\n", .{@tagName(ext.config.effort)});
+        if (discovered != null) {
+            try out.print("  discovered_models = {d}\n", .{disc_count});
+        }
+    }
+}
+
 fn execSetupCmd(
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -1398,7 +1462,7 @@ fn execSetupCmd(
     base_url_arg: []const u8,
     api_key_arg: []const u8,
     model_arg: []const u8,
-    effort_arg: ?EffortArg,
+    effort_arg: ?ext_mod.EffortLevel,
     cwd: []const u8,
     json_mode: bool,
     out: *std.Io.Writer,
@@ -1406,7 +1470,7 @@ fn execSetupCmd(
 ) !u8 {
     const canon_cwd = try resolveCanonicalDirAlloc(gpa, io, cwd);
     defer gpa.free(canon_cwd);
-    var ext = try loadRuntimeExt(gpa, io, env_map, canon_cwd, try lookupPersistedTrust(gpa, io, env_map, canon_cwd), .{});
+    var ext = try loadTrustedExt(gpa, io, env_map, canon_cwd);
     defer ext.deinit();
 
     const interactive_wizard = !json_mode and
@@ -1423,23 +1487,10 @@ fn execSetupCmd(
     var chosen_url: []const u8 = base_url_arg;
     var chosen_key: []const u8 = api_key_arg;
     var chosen_model: []const u8 = model_arg;
-    var chosen_effort: ?EffortArg = effort_arg;
+    var chosen_effort: ?ext_mod.EffortLevel = effort_arg;
 
     if (interactive_wizard) {
-        const cur_url = ext.config.effectiveEndpoint();
-        try out.print("zbit setup — OpenAI-Compatible Provider Wizard\n", .{});
-        try out.print("Base URL [{s}]: ", .{cur_url});
-        try out.flush();
-        if (readInteractiveLine(io, &line_buf_url)) |ln| {
-            if (ln.len > 0) chosen_url = ln;
-        }
-
-        const key_hint: []const u8 = if (ext.config.api_key.len > 0) ext_mod.redacted_marker else "unset";
-        try out.print("API Key [{s}] (Enter to keep, 'none' to clear): ", .{key_hint});
-        try out.flush();
-        if (readInteractiveLine(io, &line_buf_key)) |ln| {
-            if (ln.len > 0) chosen_key = ln;
-        }
+        try promptInteractiveSetupProvider(io, &ext, out, &line_buf_url, &line_buf_key, &chosen_url, &chosen_key);
     }
 
     if (chosen_url.len > 0) {
@@ -1467,42 +1518,7 @@ fn execSetupCmd(
     defer if (discovered) |ms| llm_mod.freeDiscoveredModels(gpa, ms);
 
     if (interactive_wizard) {
-        if (discovered) |ms| {
-            if (ms.len > 0) {
-                try out.print("Discovered {d} model(s) from {s}:\n", .{ ms.len, active_url });
-                const max_show: usize = @min(ms.len, 10);
-                for (ms[0..max_show], 0..) |m, idx| {
-                    try out.print("  [{d}] {s} (ctx={d}k, out={d}k)\n", .{ idx + 1, m.id, m.context_window / 1000, m.max_output_tokens / 1000 });
-                }
-            }
-        } else {
-            try out.print("(Endpoint {s} unreachable right now; keeping manual model config)\n", .{active_url});
-        }
-
-        try out.print("Default model [{s}]: ", .{ext.config.model});
-        try out.flush();
-        if (readInteractiveLine(io, &line_buf_model)) |ln| {
-            if (ln.len > 0) {
-                const pick = std.fmt.parseInt(usize, ln, 10) catch null;
-                if (pick != null and discovered != null and pick.? >= 1 and pick.? <= discovered.?.len) {
-                    chosen_model = discovered.?[pick.? - 1].id;
-                } else {
-                    chosen_model = ln;
-                }
-            }
-        }
-
-        try out.print("Reasoning effort (off|low|medium|high|xhigh) [{s}]: ", .{@tagName(ext.config.effort)});
-        try out.flush();
-        if (readInteractiveLine(io, &line_buf_eff)) |ln| {
-            if (ln.len > 0) {
-                if (parseEffort(ln)) |eff| {
-                    chosen_effort = eff;
-                } else {
-                    try err_out.print("invalid effort '{s}', keeping {s}\n", .{ ln, @tagName(ext.config.effort) });
-                }
-            }
-        }
+        try promptInteractiveSetupModel(io, &ext, active_url, discovered, out, err_out, &line_buf_model, &line_buf_eff, &chosen_model, &chosen_effort);
     }
 
     if (chosen_model.len > 0) {
@@ -1522,27 +1538,122 @@ fn execSetupCmd(
     const cfg_path = try std.fs.path.join(gpa, &.{ cfg_dir, "config.json" });
     defer gpa.free(cfg_path);
 
+    try writeSetupSummary(&ext, cfg_path, discovered, json_mode, out);
+    return serve_mod.ExitCode.ok;
+}
+
+fn execConfigShow(
+    ext: *const ext_mod.ExtManager,
+    cfg_path: []const u8,
+    json_mode: bool,
+    out: *std.Io.Writer,
+) !void {
     const has_key = ext.config.api_key.len > 0;
-    const disc_count: usize = if (discovered) |ms| ms.len else 0;
     if (json_mode) {
-        try out.writeAll("{\"ok\":true,\"base_url\":");
-        try std.json.Stringify.encodeJsonString(ext.config.effectiveEndpoint(), .{}, out);
-        try out.print(",\"has_api_key\":{},\"model\":", .{has_key});
-        try std.json.Stringify.encodeJsonString(ext.config.model, .{}, out);
-        try out.print(",\"effort\":\"{s}\",\"discovered_models\":{d},\"config_path\":", .{ @tagName(ext.config.effort), disc_count });
+        try out.writeAll("{\"config_path\":");
         try std.json.Stringify.encodeJsonString(cfg_path, .{}, out);
-        try out.writeAll("}\n");
-    } else {
-        try out.print("\nSaved configuration to {s}:\n", .{cfg_path});
-        try out.print("  provider.base_url = {s}\n", .{ext.config.effectiveEndpoint()});
-        try out.print("  provider.api_key  = {s}\n", .{if (has_key) ext_mod.redacted_marker else "(unset)"});
-        try out.print("  model             = {s}\n", .{ext.config.model});
-        try out.print("  effort            = {s}\n", .{@tagName(ext.config.effort)});
-        if (discovered != null) {
-            try out.print("  discovered_models = {d}\n", .{disc_count});
+        try out.writeAll(",\"provider\":{\"base_url\":");
+        try std.json.Stringify.encodeJsonString(ext.config.effectiveEndpoint(), .{}, out);
+        try out.print(",\"has_api_key\":{},\"auth\":\"api_key\"}},\"model\":{{", .{has_key});
+        try out.writeAll("\"id\":");
+        try std.json.Stringify.encodeJsonString(ext.config.model, .{}, out);
+        try out.print(",\"effort\":\"{s}\"}},\"appearance\":{{", .{@tagName(ext.config.effort)});
+        var first_app = true;
+        inline for (ext_mod.SCALAR_CONFIG_SPECS) |spec| {
+            if (spec.group == .appearance and spec.expose_in_cli_show) {
+                if (!first_app) try out.writeByte(',');
+                first_app = false;
+                const kname = if (std.mem.eql(u8, spec.cli_label, "queue_mode")) "queue_mode" else spec.json_leaf;
+                const val = @field(ext.config, spec.field_name);
+                switch (@typeInfo(@TypeOf(val))) {
+                    .@"enum" => try out.print("\"{s}\":\"{s}\"", .{ kname, @tagName(val) }),
+                    .bool => try out.print("\"{s}\":{}", .{ kname, val }),
+                    .int => try out.print("\"{s}\":{d}", .{ kname, val }),
+                    else => @compileError("unsupported appearance config type"),
+                }
+            }
+        }
+        try out.writeAll("},\"safety\":{");
+        var first_safe = true;
+        inline for (ext_mod.SCALAR_CONFIG_SPECS) |spec| {
+            if (spec.group == .safety and spec.expose_in_cli_show) {
+                if (!first_safe) try out.writeByte(',');
+                first_safe = false;
+                try out.print("\"{s}\":\"{s}\"", .{ spec.rpc_key, @tagName(@field(ext.config, spec.field_name)) });
+            }
+        }
+        try out.writeAll("}}\n");
+        return;
+    }
+
+    try out.print("zbit configuration ({s})\n\n", .{cfg_path});
+    try out.writeAll("Provider\n");
+    try out.print("  base_url        {s}\n", .{ext.config.effectiveEndpoint()});
+    try out.print("  api_key         {s}\n", .{if (has_key) ext_mod.redacted_marker else "(unset)"});
+    try out.writeAll("  auth            api_key\n\n");
+    try out.writeAll("Model\n");
+    try out.print("  model           {s}\n", .{ext.config.model});
+    try out.print("  effort          {s}\n\n", .{@tagName(ext.config.effort)});
+    try out.writeAll("Appearance\n");
+    inline for (ext_mod.SCALAR_CONFIG_SPECS) |spec| {
+        if (spec.group == .appearance and spec.expose_in_cli_show) {
+            const val = @field(ext.config, spec.field_name);
+            switch (@typeInfo(@TypeOf(val))) {
+                .@"enum" => try out.print("  {s:<16} {s}\n", .{ spec.cli_label, @tagName(val) }),
+                .bool => try out.print("  {s:<16} {s}\n", .{ spec.cli_label, if (val) "true" else "false" }),
+                .int => try out.print("  {s:<16} {d}\n", .{ spec.cli_label, val }),
+                else => @compileError("unsupported appearance config type"),
+            }
         }
     }
-    return serve_mod.ExitCode.ok;
+    try out.writeAll("\nSafety\n");
+    inline for (ext_mod.SCALAR_CONFIG_SPECS) |spec| {
+        if (spec.group == .safety and spec.expose_in_cli_show) {
+            const suffix = if (spec.permanently_locked) " [locked]" else "";
+            try out.print("  {s:<15} {s}{s}\n", .{ spec.cli_label, @tagName(@field(ext.config, spec.field_name)), suffix });
+        }
+    }
+    try out.writeAll("\nCommands: `zbit setup` | `zbit use <model>` | `zbit config set <key> <val>`\n");
+}
+
+fn writeConfigExplainEntry(
+    gpa: std.mem.Allocator,
+    cfg: *const ext_mod.ConfigStore,
+    action: ConfigAction,
+    k: []const u8,
+    out: *std.Io.Writer,
+) !void {
+    if (try cfg.explainAlloc(gpa, k)) |ex| {
+        defer gpa.free(ex.value);
+        const src = if (isPolicyLockedConfigKey(k)) "policy(locked)" else @tagName(ex.source);
+        if (action == .explain) {
+            try out.print("{s} = {s} [source={s}]\n", .{ k, ex.value, src });
+        } else {
+            try out.print("{s}={s}\n", .{ k, ex.value });
+        }
+    }
+}
+
+fn execConfigListOrExplain(
+    gpa: std.mem.Allocator,
+    cfg: *const ext_mod.ConfigStore,
+    action: ConfigAction,
+    key: []const u8,
+    out: *std.Io.Writer,
+) !void {
+    const fixed_keys = [_][]const u8{ "model", "llm.endpoint", "llm.api_key" };
+    inline for (fixed_keys) |k| {
+        if (key.len == 0 or std.mem.eql(u8, key, k)) {
+            try writeConfigExplainEntry(gpa, cfg, action, k, out);
+        }
+    }
+    inline for (ext_mod.SCALAR_CONFIG_SPECS) |spec| {
+        if (spec.expose_in_cli_show or spec.save_in_global_json) {
+            if (key.len == 0 or std.mem.eql(u8, key, spec.key)) {
+                try writeConfigExplainEntry(gpa, cfg, action, spec.key, out);
+            }
+        }
+    }
 }
 
 fn execConfigCmd(
@@ -1563,75 +1674,9 @@ fn execConfigCmd(
 
     switch (action) {
         .show => {
-            var ext = try loadRuntimeExt(gpa, io, env_map, ".", try lookupPersistedTrust(gpa, io, env_map, "."), .{});
+            var ext = try loadTrustedExt(gpa, io, env_map, ".");
             defer ext.deinit();
-
-            const has_key = ext.config.api_key.len > 0;
-            if (json_mode) {
-                try out.writeAll("{\"config_path\":");
-                try std.json.Stringify.encodeJsonString(cfg_path, .{}, out);
-                try out.writeAll(",\"provider\":{\"base_url\":");
-                try std.json.Stringify.encodeJsonString(ext.config.effectiveEndpoint(), .{}, out);
-                try out.print(",\"has_api_key\":{},\"auth\":\"api_key\"}},\"model\":{{", .{has_key});
-                try out.writeAll("\"id\":");
-                try std.json.Stringify.encodeJsonString(ext.config.model, .{}, out);
-                try out.print(",\"effort\":\"{s}\"}},\"appearance\":{{", .{@tagName(ext.config.effort)});
-                var first_app = true;
-                inline for (ext_mod.SCALAR_CONFIG_SPECS) |spec| {
-                    if (spec.group == .appearance and spec.expose_in_cli_show) {
-                        if (!first_app) try out.writeByte(',');
-                        first_app = false;
-                        const kname = if (std.mem.eql(u8, spec.cli_label, "queue_mode")) "queue_mode" else spec.json_leaf;
-                        const val = @field(ext.config, spec.field_name);
-                        switch (@typeInfo(@TypeOf(val))) {
-                            .@"enum" => try out.print("\"{s}\":\"{s}\"", .{ kname, @tagName(val) }),
-                            .bool => try out.print("\"{s}\":{}", .{ kname, val }),
-                            .int => try out.print("\"{s}\":{d}", .{ kname, val }),
-                            else => @compileError("unsupported appearance config type"),
-                        }
-                    }
-                }
-                try out.writeAll("},\"safety\":{");
-                var first_safe = true;
-                inline for (ext_mod.SCALAR_CONFIG_SPECS) |spec| {
-                    if (spec.group == .safety and spec.expose_in_cli_show) {
-                        if (!first_safe) try out.writeByte(',');
-                        first_safe = false;
-                        try out.print("\"{s}\":\"{s}\"", .{ spec.rpc_key, @tagName(@field(ext.config, spec.field_name)) });
-                    }
-                }
-                try out.writeAll("}}\n");
-                return serve_mod.ExitCode.ok;
-            }
-
-            try out.print("zbit configuration ({s})\n\n", .{cfg_path});
-            try out.writeAll("Provider\n");
-            try out.print("  base_url        {s}\n", .{ext.config.effectiveEndpoint()});
-            try out.print("  api_key         {s}\n", .{if (has_key) ext_mod.redacted_marker else "(unset)"});
-            try out.writeAll("  auth            api_key\n\n");
-            try out.writeAll("Model\n");
-            try out.print("  model           {s}\n", .{ext.config.model});
-            try out.print("  effort          {s}\n\n", .{@tagName(ext.config.effort)});
-            try out.writeAll("Appearance\n");
-            inline for (ext_mod.SCALAR_CONFIG_SPECS) |spec| {
-                if (spec.group == .appearance and spec.expose_in_cli_show) {
-                    const val = @field(ext.config, spec.field_name);
-                    switch (@typeInfo(@TypeOf(val))) {
-                        .@"enum" => try out.print("  {s:<16} {s}\n", .{ spec.cli_label, @tagName(val) }),
-                        .bool => try out.print("  {s:<16} {s}\n", .{ spec.cli_label, if (val) "true" else "false" }),
-                        .int => try out.print("  {s:<16} {d}\n", .{ spec.cli_label, val }),
-                        else => @compileError("unsupported appearance config type"),
-                    }
-                }
-            }
-            try out.writeAll("\nSafety\n");
-            inline for (ext_mod.SCALAR_CONFIG_SPECS) |spec| {
-                if (spec.group == .safety and spec.expose_in_cli_show) {
-                    const suffix = if (spec.permanently_locked) " [locked]" else "";
-                    try out.print("  {s:<15} {s}{s}\n", .{ spec.cli_label, @tagName(@field(ext.config, spec.field_name)), suffix });
-                }
-            }
-            try out.writeAll("\nCommands: `zbit setup` | `zbit use <model>` | `zbit config set <key> <val>`\n");
+            try execConfigShow(&ext, cfg_path, json_mode, out);
             return serve_mod.ExitCode.ok;
         },
         .path => {
@@ -1645,7 +1690,7 @@ fn execConfigCmd(
             return serve_mod.ExitCode.ok;
         },
         .get => {
-            var ext = try loadRuntimeExt(gpa, io, env_map, ".", try lookupPersistedTrust(gpa, io, env_map, "."), .{});
+            var ext = try loadTrustedExt(gpa, io, env_map, ".");
             defer ext.deinit();
             if (try ext.config.getAlloc(gpa, key)) |val| {
                 defer gpa.free(val);
@@ -1667,7 +1712,7 @@ fn execConfigCmd(
                 try out.writeAll("provider.auth=api_key\n");
                 return serve_mod.ExitCode.ok;
             }
-            var ext = try loadRuntimeExt(gpa, io, env_map, ".", try lookupPersistedTrust(gpa, io, env_map, "."), .{});
+            var ext = try loadTrustedExt(gpa, io, env_map, ".");
             defer ext.deinit();
             ext.config.setKey(key, value, .global) catch |err| switch (err) {
                 error.PolicyLocked => {
@@ -1693,7 +1738,7 @@ fn execConfigCmd(
             return serve_mod.ExitCode.ok;
         },
         .unset => {
-            var ext = try loadRuntimeExt(gpa, io, env_map, ".", try lookupPersistedTrust(gpa, io, env_map, "."), .{});
+            var ext = try loadTrustedExt(gpa, io, env_map, ".");
             defer ext.deinit();
             ext.config.unsetKey(key) catch |err| switch (err) {
                 error.PolicyLocked => return serve_mod.ExitCode.policy_denied,
@@ -1708,38 +1753,9 @@ fn execConfigCmd(
             return serve_mod.ExitCode.ok;
         },
         .list, .explain => {
-            var ext = try loadRuntimeExt(gpa, io, env_map, ".", try lookupPersistedTrust(gpa, io, env_map, "."), .{});
+            var ext = try loadTrustedExt(gpa, io, env_map, ".");
             defer ext.deinit();
-            const fixed_keys = [_][]const u8{ "model", "llm.endpoint", "llm.api_key" };
-            inline for (fixed_keys) |k| {
-                if (key.len == 0 or std.mem.eql(u8, key, k)) {
-                    if (try ext.config.explainAlloc(gpa, k)) |ex| {
-                        defer gpa.free(ex.value);
-                        const src = if (isPolicyLockedConfigKey(k)) "policy(locked)" else @tagName(ex.source);
-                        if (action == .explain) {
-                            try out.print("{s} = {s} [source={s}]\n", .{ k, ex.value, src });
-                        } else {
-                            try out.print("{s}={s}\n", .{ k, ex.value });
-                        }
-                    }
-                }
-            }
-            inline for (ext_mod.SCALAR_CONFIG_SPECS) |spec| {
-                if (spec.expose_in_cli_show or spec.save_in_global_json) {
-                    const k = spec.key;
-                    if (key.len == 0 or std.mem.eql(u8, key, k)) {
-                        if (try ext.config.explainAlloc(gpa, k)) |ex| {
-                            defer gpa.free(ex.value);
-                            const src = if (isPolicyLockedConfigKey(k)) "policy(locked)" else @tagName(ex.source);
-                            if (action == .explain) {
-                                try out.print("{s} = {s} [source={s}]\n", .{ k, ex.value, src });
-                            } else {
-                                try out.print("{s}={s}\n", .{ k, ex.value });
-                            }
-                        }
-                    }
-                }
-            }
+            try execConfigListOrExplain(gpa, &ext.config, action, key, out);
             return serve_mod.ExitCode.ok;
         },
     }
@@ -2053,7 +2069,7 @@ test "parseCliArgs covers Tier 0, Tier 1 domains, orthogonal flags, and error co
     const inter = try parseCliArgs(&.{ "zbit", "--model", "qwen-27b", "--effort", "high", "fix tests" });
     try std.testing.expect(inter == .interactive);
     try std.testing.expectEqualStrings("qwen-27b", inter.interactive.model);
-    try std.testing.expectEqual(EffortArg.high, inter.interactive.effort);
+    try std.testing.expectEqual(ext_mod.EffortLevel.high, inter.interactive.effort);
     try std.testing.expectEqualStrings("fix tests", inter.interactive.prompt);
 
     // 3. Tier 0 headless run with minimal tools, stdin `-`, json, endpoint, --no-save
@@ -2236,7 +2252,7 @@ test "provider CLI flags (--base-url, --api-key, --effort off), provider config 
     try std.testing.expect(inter.interactive.endpoint_explicit);
     try std.testing.expectEqualStrings("https://api.example.com/v1", inter.interactive.endpoint);
     try std.testing.expectEqualStrings("sk-flag", inter.interactive.api_key);
-    try std.testing.expectEqual(EffortArg.off, inter.interactive.effort);
+    try std.testing.expectEqual(ext_mod.EffortLevel.off, inter.interactive.effort);
 
     const mod_cmd = try parseCliArgs(&.{ "zbit", "models", "refresh", "--base-url", "http://127.0.0.1:9999/v1", "--api-key", "sk-m", "--json" });
     try std.testing.expect(mod_cmd == .models and mod_cmd.models.action == .refresh and mod_cmd.models.json_mode);
@@ -2349,7 +2365,7 @@ test "zbit config default show, zbit use, and zbit setup flags" {
     const use_cmd = try parseCliArgs(&.{ "zbit", "use", "qwen-35b", "--effort", "high", "--json" });
     try std.testing.expect(use_cmd == .use);
     try std.testing.expectEqualStrings("qwen-35b", use_cmd.use.model);
-    try std.testing.expectEqual(EffortArg.high, use_cmd.use.effort.?);
+    try std.testing.expectEqual(ext_mod.EffortLevel.high, use_cmd.use.effort.?);
     try std.testing.expect(use_cmd.use.json_mode);
     try std.testing.expectError(error.MissingArgument, parseCliArgs(&.{ "zbit", "use" }));
 
@@ -2369,7 +2385,7 @@ test "zbit config default show, zbit use, and zbit setup flags" {
     try std.testing.expectEqualStrings("http://127.0.0.1:8083/v1", setup_cmd.setup.base_url);
     try std.testing.expectEqualStrings("sk-setup", setup_cmd.setup.api_key);
     try std.testing.expectEqualStrings("qwen3.5", setup_cmd.setup.model);
-    try std.testing.expectEqual(EffortArg.medium, setup_cmd.setup.effort.?);
+    try std.testing.expectEqual(ext_mod.EffortLevel.medium, setup_cmd.setup.effort.?);
 
     // 2. Execution of setup, use, and grouped config show in isolated config dir
     const cfg_dir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "ux_cfg" });

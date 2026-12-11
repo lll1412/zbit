@@ -3537,6 +3537,440 @@ fn appendUserSteerNote(self: *Session, alloc: std.mem.Allocator, note: []const u
     try self.appendL1TailNote(wrapped);
 }
 
+const ModelStepResult = struct {
+    eff_attempt: u64,
+    step_asst_payload: []const u8,
+};
+
+fn runModelStep(
+    self: *Session,
+    l2: std.mem.Allocator,
+    turn_id: u64,
+    step_idx: u32,
+    step_ctx: *StepCollector,
+    emitted_done: *bool,
+) !?ModelStepResult {
+    const attempt_id = self.next_attempt_id;
+    self.next_attempt_id += 1;
+
+    var hdr_w: std.Io.Writer.Allocating = .init(l2);
+    try hdr_w.writer.writeAll("{\"model\":");
+    try std.json.Stringify.encodeJsonString(self.cfg.model, .{}, &hdr_w.writer);
+    try hdr_w.writer.writeAll(",\"messages\":[{\"role\":\"system\",\"content\":");
+    try std.json.Stringify.encodeJsonString(self.l0_system_prompt, .{}, &hdr_w.writer);
+    try hdr_w.writer.writeAll("},");
+
+    var send_parts: std.ArrayList(llm.SendPart) = .empty;
+    for (self.segments.segs.items) |seg| {
+        try send_parts.append(l2, .{ .raw_json = seg.buf[0..seg.len] });
+    }
+    const tail_json = try buildChatTailJson(l2, self);
+
+    const stats = llm.streamChat(
+        self.io,
+        &self.pool_real,
+        l2,
+        &self.frame_buf,
+        .{
+            .endpoint_url = self.cfg.endpoint_url,
+            .api_key = self.cfg.api_key,
+            .header_json = hdr_w.written(),
+            .parts = send_parts.items,
+            .tools_json = self.l0_tools_json,
+            .tail_json = tail_json,
+            .opts = .{ .cancel_flag = &self.interrupted },
+        },
+        attempt_id,
+        StepCollector.onDelta,
+        step_ctx,
+    ) catch |err| {
+        if (err == error.Interrupted) {
+            emitted_done.* = true;
+            try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = false, .err_msg = "interrupted" } });
+            return null;
+        }
+        if (err == error.ContextOverflow) {
+            try emitEvent(self, .{ .context_overflow = .{ .context_tokens = self.estimateTotalTokens() } });
+        }
+        emitted_done.* = true;
+        try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = false, .err_msg = @errorName(err) } });
+        return null;
+    };
+
+    const bytes_per_token: usize = 4;
+    var out_stats = stats;
+    if (out_stats.usage.prompt_tokens == 0) {
+        out_stats.usage.prompt_tokens = self.estimateTotalTokens();
+    }
+    if (out_stats.usage.completion_tokens == 0) {
+        const total_out_bytes = step_ctx.text.items.len + step_ctx.reasoning_bytes;
+        if (total_out_bytes > 0) {
+            out_stats.usage.completion_tokens = (total_out_bytes + (bytes_per_token - 1)) / bytes_per_token;
+        }
+    }
+    if (out_stats.tok_per_sec <= 0 and out_stats.usage.completion_tokens > 0) {
+        const ms = @max(@as(u64, 1), if (out_stats.decode_ms > 0) out_stats.decode_ms else out_stats.elapsed_ms);
+        out_stats.tok_per_sec = (@as(f64, @floatFromInt(out_stats.usage.completion_tokens)) * 1000.0) /
+            @as(f64, @floatFromInt(ms));
+    }
+
+    if (out_stats.usage.prompt_tokens > 0) self.last_prompt_tokens = out_stats.usage.prompt_tokens;
+    if (out_stats.usage.cached_tokens > 0) self.last_cached_tokens = out_stats.usage.cached_tokens;
+    if (out_stats.usage.cache_n > 0) self.last_cache_n = out_stats.usage.cache_n;
+    self.session_total_tokens += out_stats.usage.prompt_tokens + out_stats.usage.completion_tokens;
+    try emitEvent(self, .{ .turn_stats = out_stats });
+
+    if (stats.finish == .length) {
+        emitted_done.* = true;
+        try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = false, .err_msg = "finish_reason=length truncated" } });
+        return null;
+    }
+
+    const l0 = self.allocs.l0;
+    // 序列化助手消息并写入 history + L1 SegmentStore（原子移交所有权，防止后续 WAL 失败触发双重释放）
+    const asst_entry = blk: {
+        const tc_json = try serializeToolCallsArray(l0, step_ctx.calls.items);
+        errdefer if (tc_json.len > 0) l0.free(tc_json);
+        const assistant_text = try l0.dupe(u8, step_ctx.text.items);
+        errdefer l0.free(assistant_text);
+        const asst_role = try l0.dupe(u8, "assistant");
+        errdefer l0.free(asst_role);
+
+        try self.history.append(l0, .{
+            .turn_id = turn_id,
+            .step_idx = step_idx,
+            .kind = .assistant,
+            .role = asst_role,
+            .content = assistant_text,
+            .tool_calls_json = tc_json,
+            .est_tokens = estimateTokens(assistant_text) + estimateTokens(tc_json),
+        });
+        break :blk &self.history.items[self.history.items.len - 1];
+    };
+    try appendSerializedHistoryEntry(&self.segments, l0, asst_entry);
+    return .{
+        .eff_attempt = stats.attempt_id,
+        .step_asst_payload = try makeStepAssistantPayload(l2, asst_entry.content, asst_entry.tool_calls_json),
+    };
+}
+
+fn recordToolRejection(
+    self: *Session,
+    l2: std.mem.Allocator,
+    turn_id: u64,
+    step_idx: u32,
+    call_id: []const u8,
+    name: []const u8,
+    args_summary: []const u8,
+    effective_args: []const u8,
+    err_msg: []const u8,
+    step_outcomes: *std.ArrayList(StepToolDigest),
+) !void {
+    try emitEvent(self, .{ .tool_end = .{
+        .call_id = call_id,
+        .name = name,
+        .args_summary = args_summary,
+        .content = err_msg,
+        .is_error = true,
+    } });
+    try appendToolHistoryAndSegmentWithSummary(self, turn_id, step_idx, call_id, name, args_summary, err_msg);
+    try step_outcomes.append(l2, .{ .name = name, .args_json = effective_args, .is_error = true });
+}
+
+const ToolBatchOutcome = struct {
+    step_had_malformed: bool,
+    valid_non_error_count: usize,
+    step_outcomes: []const StepToolDigest,
+};
+
+fn executeToolBatch(
+    self: *Session,
+    l2: std.mem.Allocator,
+    turn_id: u64,
+    step_idx: u32,
+    eff_attempt: u64,
+    step_asst_payload: []const u8,
+    calls: []const CollectedCall,
+    emitted_done: *bool,
+) !ToolBatchOutcome {
+    var sched = tools.Scheduler.init(l2, self.io, &self.jobs, self.reg, null, null);
+    var step_had_malformed = false;
+    var valid_non_error_count: usize = 0;
+
+    const ApprovedCall = struct {
+        step_idx: u32,
+        tool_index: u32,
+        call_id: []const u8,
+        name: []const u8,
+        args_json: []const u8,
+        args_summary: []const u8,
+        is_read_only: bool,
+    };
+    var approved: std.ArrayList(ApprovedCall) = .empty;
+    var step_outcomes: std.ArrayList(StepToolDigest) = .empty;
+    var has_side_effect = false;
+
+    for (calls) |tc| {
+        var target_summary = try extractToolDisplayTarget(self.io, l2, self.ext.cwd, tc.name, tc.args.items);
+        try emitEvent(self, .{ .tool_start = .{ .call_id = tc.id, .name = tc.name, .args_summary = target_summary } });
+
+        // 1. 畸形 tool_call JSON 自愈回灌（不中止整轮、不派发副作用）
+        if (try validateToolCallArgsJson(l2, tc.name, tc.args.items)) |malformed_msg| {
+            step_had_malformed = true;
+            try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, tc.args.items, malformed_msg, &step_outcomes);
+            continue;
+        }
+
+        // 2. 同步 pre_tool 策略门控（交互式会话忽略未信任硬拒绝，交由 Step 3c 弹审批/提权卡；无头会话严格拒绝）
+        var effective_args: []const u8 = tc.args.items;
+        const decision = if (self.cfg.interactive_mode)
+            self.ext.evalPolicyRuleHooks(.pre_tool, .{ .tool_name = tc.name, .args_json = effective_args })
+        else
+            self.ext.evalRuleHook(.pre_tool, .{ .tool_name = tc.name, .args_json = effective_args });
+        switch (decision) {
+            .deny => |reason| {
+                try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, effective_args, reason, &step_outcomes);
+                continue;
+            },
+            .modify => |new_args| {
+                if (try validateToolCallArgsJson(l2, tc.name, new_args)) |mod_err| {
+                    step_had_malformed = true;
+                    try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, new_args, mod_err, &step_outcomes);
+                    continue;
+                }
+                effective_args = new_args;
+                target_summary = try extractToolDisplayTarget(self.io, l2, self.ext.cwd, tc.name, effective_args);
+            },
+            .inject_context => |ctx_note| {
+                try self.appendL1TailNote(ctx_note);
+            },
+            .allow => {},
+        }
+
+        // 3. Durable outcome_unknown 恢复期阻塞（冲突/写入类操作必须先对账）
+        if (self.checkToolDispatchBlocked(tc.name)) |blocked_msg| {
+            try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, effective_args, blocked_msg, &step_outcomes);
+            continue;
+        }
+
+        // 3b. ask_user_question 交互问答工具
+        if (std.mem.eql(u8, tc.name, "ask_user_question")) {
+            try handleAskUserQuestionTool(self, l2, turn_id, step_idx, eff_attempt, tc.id, effective_args);
+            valid_non_error_count += 1;
+            continue;
+        }
+
+        // 3c. 单一 permission_mode (ask / auto / full-access) 与工作区外提权门控
+        const verdict = classifyToolPermission(self, l2, tc.name, effective_args);
+        if (verdict.outcome != .allow) {
+            const wait_res = try awaitInteractiveApproval(
+                self,
+                l2,
+                tc.name,
+                effective_args,
+                verdict.outcome == .escalate,
+                verdict.reason,
+            );
+            if (!wait_res.allowed) {
+                const denied_msg = if (wait_res.note.len > 0)
+                    try l2.print("[POLICY_DENIED] {s}: {s}", .{ tc.name, wait_res.note })
+                else
+                    try l2.print("[POLICY_DENIED] {s} rejected ({s})", .{ tc.name, verdict.reason });
+                try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, effective_args, denied_msg, &step_outcomes);
+                continue;
+            }
+        }
+
+        const ro = isPureReadOnlyBuiltin(tc.name);
+        if (!ro) has_side_effect = true;
+        try approved.append(l2, .{
+            .step_idx = step_idx,
+            .tool_index = tc.index,
+            .call_id = tc.id,
+            .name = tc.name,
+            .args_json = effective_args,
+            .args_summary = target_summary,
+            .is_read_only = ro,
+        });
+    }
+
+    if (approved.items.len == 0) {
+        appendWalWithPayload(self, .step_assistant, turn_id, step_idx, eff_attempt, "", step_asst_payload) catch |err| {
+            emitted_done.* = true;
+            try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = false, .err_msg = @errorName(err) } });
+            return err;
+        };
+    } else {
+        // 4. 派发前 Group-Commit 屏障：含副作用批合并写入 step_assistant + tool_dispatched；纯只读批免派发前同步
+        if (has_side_effect) {
+            var pre_batch: std.ArrayList(store.WalRecord) = .empty;
+            try pre_batch.append(l2, makeWalRecord(self, .step_assistant, turn_id, step_idx, eff_attempt, "", step_asst_payload));
+            for (approved.items) |ap| {
+                if (!ap.is_read_only) {
+                    try pre_batch.append(l2, makeWalRecord(self, .tool_dispatched, turn_id, step_idx, eff_attempt, ap.call_id, "{}"));
+                }
+            }
+            appendWalBatch(self, pre_batch.items) catch |err| {
+                emitted_done.* = true;
+                try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = false, .err_msg = @errorName(err) } });
+                return err;
+            };
+        }
+
+        for (approved.items) |ap| {
+            try sched.submitAtSlot(
+                .{ .step_idx = ap.step_idx, .tool_index = @intCast(ap.tool_index) },
+                .{ .call_id = ap.call_id, .name = ap.name, .args_json = ap.args_json },
+            );
+        }
+
+        const results = try sched.joinAll();
+
+        // 5. 完成后 Group-Commit 屏障：纯只读批合并 step_assistant + tool_committed(read_only)；含副作用批合并 tool_committed
+        var post_batch: std.ArrayList(store.WalRecord) = .empty;
+        if (!has_side_effect) {
+            try post_batch.append(l2, makeWalRecord(self, .step_assistant, turn_id, step_idx, eff_attempt, "", step_asst_payload));
+        }
+        const matched = try l2.alloc(struct { sum: []const u8, args: []const u8 }, results.len);
+        for (results, 0..) |res, ri| {
+            var args_sum: []const u8 = "";
+            var eff_args: []const u8 = "{}";
+            for (approved.items) |ap| {
+                if (std.mem.eql(u8, ap.call_id, res.call_id)) {
+                    args_sum = ap.args_summary;
+                    eff_args = ap.args_json;
+                    break;
+                }
+            }
+            matched[ri] = .{ .sum = args_sum, .args = eff_args };
+            const payload = try makeToolCommittedPayload(l2, isPureReadOnlyBuiltin(res.name), res.name, args_sum, res.is_error, res.content);
+            try post_batch.append(l2, makeWalRecord(self, .tool_committed, turn_id, step_idx, eff_attempt, res.call_id, payload));
+        }
+        appendWalBatch(self, post_batch.items) catch |err| {
+            emitted_done.* = true;
+            try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = false, .err_msg = @errorName(err) } });
+            return err;
+        };
+
+        for (results, 0..) |res, ri| {
+            const m = matched[ri];
+            try emitEvent(self, .{ .tool_end = .{
+                .call_id = res.call_id,
+                .name = res.name,
+                .args_summary = m.sum,
+                .content = res.content,
+                .is_error = res.is_error,
+            } });
+            try appendToolHistoryAndSegmentWithSummary(self, turn_id, step_idx, res.call_id, res.name, m.sum, res.content);
+            try step_outcomes.append(l2, .{ .name = res.name, .args_json = m.args, .is_error = res.is_error });
+
+            if (res.is_error and std.mem.startsWith(u8, res.content, "[MALFORMED_TOOL_CALL")) {
+                step_had_malformed = true;
+            } else if (!res.is_error) {
+                valid_non_error_count += 1;
+            }
+        }
+    }
+
+    return .{
+        .step_had_malformed = step_had_malformed,
+        .valid_non_error_count = valid_non_error_count,
+        .step_outcomes = step_outcomes.items,
+    };
+}
+
+const GuardrailAction = enum { continue_turn, break_max_steps, aborted };
+
+fn resolveGuardrailGate(
+    self: *Session,
+    l2: std.mem.Allocator,
+    turn_id: u64,
+    gate_name: []const u8,
+    reason: []const u8,
+    abort_err_msg: ?[]const u8,
+    emitted_done: *bool,
+) !bool {
+    if (self.cfg.interactive_mode) {
+        const wait_res = try awaitInteractiveApproval(self, l2, gate_name, "{}", true, reason);
+        if (wait_res.allowed) return true;
+        if (wait_res.note.len > 0) {
+            try appendUserSteerNote(self, l2, wait_res.note);
+            return true;
+        }
+    }
+    if (abort_err_msg) |msg| {
+        emitted_done.* = true;
+        try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = false, .err_msg = msg } });
+    }
+    return false;
+}
+
+fn evaluateStepGuardrails(
+    self: *Session,
+    l2: std.mem.Allocator,
+    turn_id: u64,
+    step_idx: u32,
+    batch: ToolBatchOutcome,
+    consecutive_malformed: *u32,
+    loop_guard: *LoopGuard,
+    effective_budget_tokens: *u64,
+    effective_max_steps: *u32,
+    emitted_done: *bool,
+) !GuardrailAction {
+    if (batch.step_had_malformed and batch.valid_non_error_count == 0) {
+        consecutive_malformed.* += 1;
+        if (consecutive_malformed.* >= max_malformed_retries) {
+            emitted_done.* = true;
+            try emitEvent(self, .{ .done = .{
+                .turn_id = turn_id,
+                .ok = false,
+                .err_msg = "malformed_tool_call_limit_exceeded",
+            } });
+            return .aborted;
+        }
+    } else {
+        consecutive_malformed.* = 0;
+    }
+
+    // 多信号 LoopGuard：参数级精确重复、2/3 步交替周期、连续全错步数，并在交互态交由用户放行/纠偏/中止
+    const obs = loop_guard.observeStep(batch.step_outcomes, batch.valid_non_error_count);
+    switch (obs) {
+        .ok => {},
+        .warn_repeat, .warn_error_streak => {
+            const warn_msg: []const u8 = if (obs == .warn_error_streak)
+                "[LOOP_WARNING] Multiple consecutive tool errors occurred without progress. Change approach or explain what is blocking you to the user."
+            else
+                "[LOOP_WARNING] Repeated identical tool call(s) detected. Change approach, inspect a different target, or explain what is blocking you to the user.";
+            try self.appendL1TailNote(warn_msg);
+        },
+        .gate_repeat, .gate_cycle, .gate_error_streak => {
+            const reason = guardrailReasonText(obs);
+            if (!try resolveGuardrailGate(self, l2, turn_id, "doom_loop", reason, "doom_loop_detected: identical tool calls and outputs repeated", emitted_done)) {
+                return .aborted;
+            }
+            loop_guard.resetCounters();
+        },
+    }
+
+    // Token 预算治理（--max-budget-tokens）：交互态弹确认卡续期，无头态硬熔断
+    if (effective_budget_tokens.* > 0 and self.session_total_tokens >= effective_budget_tokens.*) {
+        if (!try resolveGuardrailGate(self, l2, turn_id, "budget_limit", "token budget reached; allow (+50% budget) or deny to stop", "budget_tokens_exceeded", emitted_done)) {
+            return .aborted;
+        }
+        effective_budget_tokens.* += @max(@as(u64, 50_000), self.cfg.max_budget_tokens / 2);
+    }
+
+    // 交互式步数 checkpoint：触达上限前询问继续 (+50 步) / steer 纠偏 / 停止，不粗暴丢弃进行中的上下文
+    if (step_idx + 1 >= effective_max_steps.* and self.cfg.interactive_mode) {
+        if (!try resolveGuardrailGate(self, l2, turn_id, "step_checkpoint", "reached step checkpoint; allow (+50 steps) or deny to stop", null, emitted_done)) {
+            return .break_max_steps;
+        }
+        effective_max_steps.* += 50;
+    }
+
+    return .continue_turn;
+}
+
 fn executeTurn(self: *Session, prompt: []const u8, emitted_done: *bool) !void {
     try self.state_op_mutex.lock(self.io);
     defer self.state_op_mutex.unlock(self.io);
@@ -3607,114 +4041,13 @@ fn executeTurn(self: *Session, prompt: []const u8, emitted_done: *bool) !void {
         const l2 = self.turn_arena.allocator();
         defer _ = self.turn_arena.reset(.{ .retain_with_limit = 4 * 1024 * 1024 });
 
-        const attempt_id = self.next_attempt_id;
-        self.next_attempt_id += 1;
-
         var step_ctx = StepCollector.init(self, l2);
-
-        var hdr_w: std.Io.Writer.Allocating = .init(l2);
-        try hdr_w.writer.writeAll("{\"model\":");
-        try std.json.Stringify.encodeJsonString(self.cfg.model, .{}, &hdr_w.writer);
-        try hdr_w.writer.writeAll(",\"messages\":[{\"role\":\"system\",\"content\":");
-        try std.json.Stringify.encodeJsonString(self.l0_system_prompt, .{}, &hdr_w.writer);
-        try hdr_w.writer.writeAll("},");
-
-        var send_parts: std.ArrayList(llm.SendPart) = .empty;
-        for (self.segments.segs.items) |seg| {
-            try send_parts.append(l2, .{ .raw_json = seg.buf[0..seg.len] });
-        }
-
-        const tail_json = try buildChatTailJson(l2, self);
-
-        const stats = llm.streamChat(
-            self.io,
-            &self.pool_real,
-            l2,
-            &self.frame_buf,
-            .{
-                .endpoint_url = self.cfg.endpoint_url,
-                .api_key = self.cfg.api_key,
-                .header_json = hdr_w.written(),
-                .parts = send_parts.items,
-                .tools_json = self.l0_tools_json,
-                .tail_json = tail_json,
-                .opts = .{ .cancel_flag = &self.interrupted },
-            },
-            attempt_id,
-            StepCollector.onDelta,
-            &step_ctx,
-        ) catch |err| {
-            if (err == error.Interrupted) {
-                emitted_done.* = true;
-                try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = false, .err_msg = "interrupted" } });
-                return;
-            }
-            if (err == error.ContextOverflow) {
-                try emitEvent(self, .{ .context_overflow = .{ .context_tokens = self.estimateTotalTokens() } });
-            }
-            emitted_done.* = true;
-            try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = false, .err_msg = @errorName(err) } });
-            return;
-        };
-
-        const bytes_per_token: usize = 4;
-        var out_stats = stats;
-        if (out_stats.usage.prompt_tokens == 0) {
-            out_stats.usage.prompt_tokens = self.estimateTotalTokens();
-        }
-        if (out_stats.usage.completion_tokens == 0) {
-            const total_out_bytes = step_ctx.text.items.len + step_ctx.reasoning_bytes;
-            if (total_out_bytes > 0) {
-                out_stats.usage.completion_tokens = (total_out_bytes + (bytes_per_token - 1)) / bytes_per_token;
-            }
-        }
-        if (out_stats.tok_per_sec <= 0 and out_stats.usage.completion_tokens > 0) {
-            const ms = @max(@as(u64, 1), if (out_stats.decode_ms > 0) out_stats.decode_ms else out_stats.elapsed_ms);
-            out_stats.tok_per_sec = (@as(f64, @floatFromInt(out_stats.usage.completion_tokens)) * 1000.0) /
-                @as(f64, @floatFromInt(ms));
-        }
-
-        if (out_stats.usage.prompt_tokens > 0) self.last_prompt_tokens = out_stats.usage.prompt_tokens;
-        if (out_stats.usage.cached_tokens > 0) self.last_cached_tokens = out_stats.usage.cached_tokens;
-        if (out_stats.usage.cache_n > 0) self.last_cache_n = out_stats.usage.cache_n;
-        self.session_total_tokens += out_stats.usage.prompt_tokens + out_stats.usage.completion_tokens;
-
-        try emitEvent(self, .{ .turn_stats = out_stats });
-
-        if (stats.finish == .length) {
-            emitted_done.* = true;
-            try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = false, .err_msg = "finish_reason=length truncated" } });
-            return;
-        }
-        const eff_attempt = stats.attempt_id;
-
-        // 序列化助手消息并写入 history + L1 SegmentStore（原子移交所有权，防止后续 WAL 失败触发双重释放）
-        const asst_entry = blk: {
-            const tc_json = try serializeToolCallsArray(l0, step_ctx.calls.items);
-            errdefer if (tc_json.len > 0) l0.free(tc_json);
-            const assistant_text = try l0.dupe(u8, step_ctx.text.items);
-            errdefer l0.free(assistant_text);
-            const asst_role = try l0.dupe(u8, "assistant");
-            errdefer l0.free(asst_role);
-
-            try self.history.append(l0, .{
-                .turn_id = turn_id,
-                .step_idx = step_idx,
-                .kind = .assistant,
-                .role = asst_role,
-                .content = assistant_text,
-                .tool_calls_json = tc_json,
-                .est_tokens = estimateTokens(assistant_text) + estimateTokens(tc_json),
-            });
-            break :blk &self.history.items[self.history.items.len - 1];
-        };
-        try appendSerializedHistoryEntry(&self.segments, l0, asst_entry);
-        const step_asst_payload = try makeStepAssistantPayload(l2, asst_entry.content, asst_entry.tool_calls_json);
+        const step_res = (try runModelStep(self, l2, turn_id, step_idx, &step_ctx, emitted_done)) orelse return;
 
         if (step_ctx.calls.items.len == 0) {
             appendWalBatch(self, &.{
-                makeWalRecord(self, .step_assistant, turn_id, step_idx, eff_attempt, "", step_asst_payload),
-                makeWalRecord(self, .turn_end, turn_id, step_idx, eff_attempt, "", "{}"),
+                makeWalRecord(self, .step_assistant, turn_id, step_idx, step_res.eff_attempt, "", step_res.step_asst_payload),
+                makeWalRecord(self, .turn_end, turn_id, step_idx, step_res.eff_attempt, "", "{}"),
             }) catch |err| {
                 emitted_done.* = true;
                 try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = false, .err_msg = @errorName(err) } });
@@ -3730,328 +4063,31 @@ fn executeTurn(self: *Session, prompt: []const u8, emitted_done: *bool) !void {
             return;
         }
 
-        // 执行工具调用批：参数 JSON 校验自愈 -> pre_tool 钩子 -> outcome_unknown 阻塞 -> WAL 批屏障 -> 调度
-        var sched = tools.Scheduler.init(l2, self.io, &self.jobs, self.reg, null, null);
-        var step_had_malformed = false;
-        var valid_non_error_count: usize = 0;
-
-        const ApprovedCall = struct {
-            step_idx: u32,
-            tool_index: u32,
-            call_id: []const u8,
-            name: []const u8,
-            args_json: []const u8,
-            args_summary: []const u8,
-            is_read_only: bool,
-        };
-        var approved: std.ArrayList(ApprovedCall) = .empty;
-        var step_outcomes: std.ArrayList(StepToolDigest) = .empty;
-        var has_side_effect = false;
-
-        for (step_ctx.calls.items) |tc| {
-            var target_summary = try extractToolDisplayTarget(self.io, l2, self.ext.cwd, tc.name, tc.args.items);
-            try emitEvent(self, .{ .tool_start = .{ .call_id = tc.id, .name = tc.name, .args_summary = target_summary } });
-
-            // 1. 畸形 tool_call JSON 自愈回灌（不中止整轮、不派发副作用）
-            if (try validateToolCallArgsJson(l2, tc.name, tc.args.items)) |malformed_msg| {
-                step_had_malformed = true;
-                try emitEvent(self, .{ .tool_end = .{
-                    .call_id = tc.id,
-                    .name = tc.name,
-                    .args_summary = target_summary,
-                    .content = malformed_msg,
-                    .is_error = true,
-                } });
-                try appendToolHistoryAndSegmentWithSummary(self, turn_id, step_idx, tc.id, tc.name, target_summary, malformed_msg);
-                try step_outcomes.append(l2, .{ .name = tc.name, .args_json = tc.args.items, .is_error = true });
-                continue;
-            }
-
-            // 2. 同步 pre_tool 策略门控（交互式会话忽略未信任硬拒绝，交由 Step 3c 弹审批/提权卡；无头会话严格拒绝）
-            var effective_args: []const u8 = tc.args.items;
-            const decision = if (self.cfg.interactive_mode)
-                self.ext.evalPolicyRuleHooks(.pre_tool, .{ .tool_name = tc.name, .args_json = effective_args })
-            else
-                self.ext.evalRuleHook(.pre_tool, .{ .tool_name = tc.name, .args_json = effective_args });
-            switch (decision) {
-                .deny => |reason| {
-                    try emitEvent(self, .{ .tool_end = .{
-                        .call_id = tc.id,
-                        .name = tc.name,
-                        .args_summary = target_summary,
-                        .content = reason,
-                        .is_error = true,
-                    } });
-                    try appendToolHistoryAndSegmentWithSummary(self, turn_id, step_idx, tc.id, tc.name, target_summary, reason);
-                    try step_outcomes.append(l2, .{ .name = tc.name, .args_json = effective_args, .is_error = true });
-                    continue;
-                },
-                .modify => |new_args| {
-                    if (try validateToolCallArgsJson(l2, tc.name, new_args)) |mod_err| {
-                        step_had_malformed = true;
-                        try emitEvent(self, .{ .tool_end = .{
-                            .call_id = tc.id,
-                            .name = tc.name,
-                            .args_summary = target_summary,
-                            .content = mod_err,
-                            .is_error = true,
-                        } });
-                        try appendToolHistoryAndSegmentWithSummary(self, turn_id, step_idx, tc.id, tc.name, target_summary, mod_err);
-                        try step_outcomes.append(l2, .{ .name = tc.name, .args_json = new_args, .is_error = true });
-                        continue;
-                    }
-                    effective_args = new_args;
-                    target_summary = try extractToolDisplayTarget(self.io, l2, self.ext.cwd, tc.name, effective_args);
-                },
-                .inject_context => |ctx_note| {
-                    try self.appendL1TailNote(ctx_note);
-                },
-                .allow => {},
-            }
-
-            // 3. Durable outcome_unknown 恢复期阻塞（冲突/写入类操作必须先对账）
-            if (self.checkToolDispatchBlocked(tc.name)) |blocked_msg| {
-                try emitEvent(self, .{ .tool_end = .{
-                    .call_id = tc.id,
-                    .name = tc.name,
-                    .args_summary = target_summary,
-                    .content = blocked_msg,
-                    .is_error = true,
-                } });
-                try appendToolHistoryAndSegmentWithSummary(self, turn_id, step_idx, tc.id, tc.name, target_summary, blocked_msg);
-                try step_outcomes.append(l2, .{ .name = tc.name, .args_json = effective_args, .is_error = true });
-                continue;
-            }
-
-            // 3b. ask_user_question 交互问答工具
-            if (std.mem.eql(u8, tc.name, "ask_user_question")) {
-                try handleAskUserQuestionTool(self, l2, turn_id, step_idx, eff_attempt, tc.id, effective_args);
-                valid_non_error_count += 1;
-                continue;
-            }
-
-            // 3c. 单一 permission_mode (ask / auto / full-access) 与工作区外提权门控
-            const verdict = classifyToolPermission(self, l2, tc.name, effective_args);
-            if (verdict.outcome != .allow) {
-                const wait_res = try awaitInteractiveApproval(
-                    self,
-                    l2,
-                    tc.name,
-                    effective_args,
-                    verdict.outcome == .escalate,
-                    verdict.reason,
-                );
-                if (!wait_res.allowed) {
-                    const denied_msg = if (wait_res.note.len > 0)
-                        try l2.print("[POLICY_DENIED] {s}: {s}", .{ tc.name, wait_res.note })
-                    else
-                        try l2.print("[POLICY_DENIED] {s} rejected ({s})", .{ tc.name, verdict.reason });
-                    try emitEvent(self, .{ .tool_end = .{
-                        .call_id = tc.id,
-                        .name = tc.name,
-                        .args_summary = target_summary,
-                        .content = denied_msg,
-                        .is_error = true,
-                    } });
-                    try appendToolHistoryAndSegmentWithSummary(self, turn_id, step_idx, tc.id, tc.name, target_summary, denied_msg);
-                    try step_outcomes.append(l2, .{ .name = tc.name, .args_json = effective_args, .is_error = true });
-                    continue;
-                }
-            }
-
-            const ro = isPureReadOnlyBuiltin(tc.name);
-            if (!ro) has_side_effect = true;
-            try approved.append(l2, .{
-                .step_idx = step_idx,
-                .tool_index = tc.index,
-                .call_id = tc.id,
-                .name = tc.name,
-                .args_json = effective_args,
-                .args_summary = target_summary,
-                .is_read_only = ro,
-            });
-        }
-
-        if (approved.items.len == 0) {
-            appendWalWithPayload(self, .step_assistant, turn_id, step_idx, eff_attempt, "", step_asst_payload) catch |err| {
-                emitted_done.* = true;
-                try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = false, .err_msg = @errorName(err) } });
-                return err;
-            };
-        } else {
-            // 4. 派发前 Group-Commit 屏障：含副作用批合并写入 step_assistant + tool_dispatched；纯只读批免派发前同步
-            if (has_side_effect) {
-                var pre_batch: std.ArrayList(store.WalRecord) = .empty;
-                try pre_batch.append(l2, makeWalRecord(self, .step_assistant, turn_id, step_idx, eff_attempt, "", step_asst_payload));
-                for (approved.items) |ap| {
-                    if (!ap.is_read_only) {
-                        try pre_batch.append(l2, makeWalRecord(self, .tool_dispatched, turn_id, step_idx, eff_attempt, ap.call_id, "{}"));
-                    }
-                }
-                appendWalBatch(self, pre_batch.items) catch |err| {
-                    emitted_done.* = true;
-                    try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = false, .err_msg = @errorName(err) } });
-                    return err;
-                };
-            }
-
-            for (approved.items) |ap| {
-                try sched.submitAtSlot(
-                    .{ .step_idx = ap.step_idx, .tool_index = @intCast(ap.tool_index) },
-                    .{ .call_id = ap.call_id, .name = ap.name, .args_json = ap.args_json },
-                );
-            }
-
-            const results = try sched.joinAll();
-
-            // 5. 完成后 Group-Commit 屏障：纯只读批合并 step_assistant + tool_committed(read_only)；含副作用批合并 tool_committed
-            var post_batch: std.ArrayList(store.WalRecord) = .empty;
-            if (!has_side_effect) {
-                try post_batch.append(l2, makeWalRecord(self, .step_assistant, turn_id, step_idx, eff_attempt, "", step_asst_payload));
-            }
-            const matched = try l2.alloc(struct { sum: []const u8, args: []const u8 }, results.len);
-            for (results, 0..) |res, ri| {
-                var args_sum: []const u8 = "";
-                var eff_args: []const u8 = "{}";
-                for (approved.items) |ap| {
-                    if (std.mem.eql(u8, ap.call_id, res.call_id)) {
-                        args_sum = ap.args_summary;
-                        eff_args = ap.args_json;
-                        break;
-                    }
-                }
-                matched[ri] = .{ .sum = args_sum, .args = eff_args };
-                const payload = try makeToolCommittedPayload(l2, isPureReadOnlyBuiltin(res.name), res.name, args_sum, res.is_error, res.content);
-                try post_batch.append(l2, makeWalRecord(self, .tool_committed, turn_id, step_idx, eff_attempt, res.call_id, payload));
-            }
-            appendWalBatch(self, post_batch.items) catch |err| {
-                emitted_done.* = true;
-                try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = false, .err_msg = @errorName(err) } });
-                return err;
-            };
-
-            for (results, 0..) |res, ri| {
-                const m = matched[ri];
-                try emitEvent(self, .{ .tool_end = .{
-                    .call_id = res.call_id,
-                    .name = res.name,
-                    .args_summary = m.sum,
-                    .content = res.content,
-                    .is_error = res.is_error,
-                } });
-                try appendToolHistoryAndSegmentWithSummary(self, turn_id, step_idx, res.call_id, res.name, m.sum, res.content);
-                try step_outcomes.append(l2, .{ .name = res.name, .args_json = m.args, .is_error = res.is_error });
-
-                if (res.is_error and std.mem.startsWith(u8, res.content, "[MALFORMED_TOOL_CALL")) {
-                    step_had_malformed = true;
-                } else if (!res.is_error) {
-                    valid_non_error_count += 1;
-                }
-            }
-        }
-
-        if (step_had_malformed and valid_non_error_count == 0) {
-            consecutive_malformed += 1;
-            if (consecutive_malformed >= max_malformed_retries) {
-                emitted_done.* = true;
-                try emitEvent(self, .{ .done = .{
-                    .turn_id = turn_id,
-                    .ok = false,
-                    .err_msg = "malformed_tool_call_limit_exceeded",
-                } });
-                return;
-            }
-        } else {
-            consecutive_malformed = 0;
-        }
-
-        // 多信号 LoopGuard：参数级精确重复、2/3 步交替周期、连续全错步数，并在交互态交由用户放行/纠偏/中止
-        const obs = loop_guard.observeStep(step_outcomes.items, valid_non_error_count);
-        switch (obs) {
-            .ok => {},
-            .warn_repeat, .warn_error_streak => {
-                const warn_msg: []const u8 = if (obs == .warn_error_streak)
-                    "[LOOP_WARNING] Multiple consecutive tool errors occurred without progress. Change approach or explain what is blocking you to the user."
-                else
-                    "[LOOP_WARNING] Repeated identical tool call(s) detected. Change approach, inspect a different target, or explain what is blocking you to the user.";
-                try self.appendL1TailNote(warn_msg);
-            },
-            .gate_repeat, .gate_cycle, .gate_error_streak => {
-                const reason = guardrailReasonText(obs);
-                if (self.cfg.interactive_mode) {
-                    const wait_res = try awaitInteractiveApproval(self, l2, "doom_loop", "{}", true, reason);
-                    if (wait_res.allowed) {
-                        loop_guard.resetCounters();
-                    } else if (wait_res.note.len > 0) {
-                        try appendUserSteerNote(self, l2, wait_res.note);
-                        loop_guard.resetCounters();
-                    } else {
-                        emitted_done.* = true;
-                        try emitEvent(self, .{ .done = .{
-                            .turn_id = turn_id,
-                            .ok = false,
-                            .err_msg = "doom_loop_detected: identical tool calls and outputs repeated",
-                        } });
-                        return;
-                    }
-                } else {
-                    emitted_done.* = true;
-                    try emitEvent(self, .{ .done = .{
-                        .turn_id = turn_id,
-                        .ok = false,
-                        .err_msg = "doom_loop_detected: identical tool calls and outputs repeated",
-                    } });
-                    return;
-                }
-            },
-        }
-
-        // Token 预算治理（--max-budget-tokens）：交互态弹确认卡续期，无头态硬熔断
-        if (effective_budget_tokens > 0 and self.session_total_tokens >= effective_budget_tokens) {
-            if (self.cfg.interactive_mode) {
-                const wait_res = try awaitInteractiveApproval(
-                    self,
-                    l2,
-                    "budget_limit",
-                    "{}",
-                    true,
-                    "token budget reached; allow (+50% budget) or deny to stop",
-                );
-                if (wait_res.allowed) {
-                    effective_budget_tokens += @max(@as(u64, 50_000), self.cfg.max_budget_tokens / 2);
-                } else if (wait_res.note.len > 0) {
-                    try appendUserSteerNote(self, l2, wait_res.note);
-                    effective_budget_tokens += @max(@as(u64, 50_000), self.cfg.max_budget_tokens / 2);
-                } else {
-                    emitted_done.* = true;
-                    try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = false, .err_msg = "budget_tokens_exceeded" } });
-                    return;
-                }
-            } else {
-                emitted_done.* = true;
-                try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = false, .err_msg = "budget_tokens_exceeded" } });
-                return;
-            }
-        }
-
-        // 交互式步数 checkpoint：触达上限前询问继续 (+50 步) / steer 纠偏 / 停止，不粗暴丢弃进行中的上下文
-        if (step_idx + 1 >= effective_max_steps and self.cfg.interactive_mode) {
-            const wait_res = try awaitInteractiveApproval(
-                self,
-                l2,
-                "step_checkpoint",
-                "{}",
-                true,
-                "reached step checkpoint; allow (+50 steps) or deny to stop",
-            );
-            if (wait_res.allowed) {
-                effective_max_steps += 50;
-            } else if (wait_res.note.len > 0) {
-                try appendUserSteerNote(self, l2, wait_res.note);
-                effective_max_steps += 50;
-            } else {
-                break;
-            }
+        const batch = try executeToolBatch(
+            self,
+            l2,
+            turn_id,
+            step_idx,
+            step_res.eff_attempt,
+            step_res.step_asst_payload,
+            step_ctx.calls.items,
+            emitted_done,
+        );
+        switch (try evaluateStepGuardrails(
+            self,
+            l2,
+            turn_id,
+            step_idx,
+            batch,
+            &consecutive_malformed,
+            &loop_guard,
+            &effective_budget_tokens,
+            &effective_max_steps,
+            emitted_done,
+        )) {
+            .continue_turn => {},
+            .break_max_steps => break,
+            .aborted => return,
         }
     }
 
