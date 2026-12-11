@@ -1640,7 +1640,7 @@ fn renderApprovalFullscreen(
     margin_x: u16,
     comp_w: u16,
 ) !void {
-    const h: u16 = win.height -| Layout.top_bar_rows;
+    const h: u16 = win.height -| (Layout.top_bar_rows + 1); // keep the status bar row visible
     if (h < 6) return;
     const border_fg = if (ap.is_escalation) tokens.err else tokens.warn;
     const mwin = win.child(.{
