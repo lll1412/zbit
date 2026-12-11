@@ -111,6 +111,7 @@ pub const Registry = struct {
             try r.addBuiltin("job", "Manage pgid=0 background jobs (list, wait, tail, kill)", "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\"},\"job_id\":{\"type\":\"string\"}},\"required\":[\"action\"]}", .{ .exclusive = false, .required_perm = .safe_read });
         } else {
             const builtins = [_]ExternalToolDef{
+                .{ .name = "ask_user_question", .description = "Ask the user a structured question with choices", .parameters_json = "{\"type\":\"object\",\"properties\":{\"question\":{\"type\":\"string\"},\"options\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"multi_select\":{\"type\":\"boolean\"}},\"required\":[\"question\"]}", .effect = .{ .exclusive = false, .required_perm = .safe_read } },
                 .{ .name = "bash", .description = "Run shell command in isolated pgid=0 process group", .parameters_json = "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"},\"background\":{\"type\":\"boolean\"}},\"required\":[\"command\"]}", .effect = .{ .exclusive = true, .required_perm = .danger } },
                 .{ .name = "edit", .description = "Apply exact targeted replacements (requires prior read)", .parameters_json = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"old_text\":{\"type\":\"string\"},\"new_text\":{\"type\":\"string\"}},\"required\":[\"path\",\"old_text\",\"new_text\"]}", .effect = .{ .writes = .all, .exclusive = true, .required_perm = .workspace_write } },
                 .{ .name = "find", .description = "Find files by glob pattern respecting ignore rules", .parameters_json = "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"max_results\":{\"type\":\"integer\"}},\"required\":[\"pattern\"]}", .effect = .{ .reads = .all, .exclusive = false, .speculative_ok = true, .required_perm = .safe_read } },
@@ -301,6 +302,56 @@ pub const JobManager = struct {
         }
         return w.toOwnedSlice();
     }
+
+    pub fn listJobsJson(self: *JobManager, alloc: std.mem.Allocator) ![]u8 {
+        try self.state_mutex.lock(self.io);
+        defer self.state_mutex.unlock(self.io);
+
+        var w: std.Io.Writer.Allocating = .init(alloc);
+        errdefer w.deinit();
+        try w.writer.writeAll("{\"jobs\":[");
+        const now_ms = nowMonotonicMs(self.io);
+        for (self.jobs.items, 0..) |job, i| {
+            if (i > 0) try w.writer.writeByte(',');
+            job.mutex.lockUncancelable(self.io);
+            const running = job.running.load(.acquire);
+            const pgid = job.pgid;
+            const exit_code: i32 = if (job.exit_code) |ec| @intCast(ec) else -1;
+            const elapsed_ms: u64 = @intCast(@max(@as(i64, 0), now_ms - job.start_ms));
+            job.mutex.unlock(self.io);
+
+            try w.writer.print("{{\"id\":{d},\"pgid\":{d},\"running\":{},\"exit_code\":{d},\"elapsed_ms\":{d},\"label\":", .{
+                job.id_num,
+                pgid,
+                running,
+                exit_code,
+                elapsed_ms,
+            });
+            try std.json.Stringify.encodeJsonString(job.label, .{}, &w.writer);
+            try w.writer.writeAll(",\"command\":");
+            try std.json.Stringify.encodeJsonString(job.command, .{}, &w.writer);
+            try w.writer.writeByte('}');
+        }
+        try w.writer.writeAll("]}");
+        return w.toOwnedSlice();
+    }
+
+    pub fn killJobById(self: *JobManager, job_id: u64) bool {
+        self.state_mutex.lockUncancelable(self.io);
+        var target: ?*ManagedJob = null;
+        for (self.jobs.items) |job| {
+            if (job.id_num == job_id) {
+                target = job;
+                break;
+            }
+        }
+        self.state_mutex.unlock(self.io);
+        if (target) |job| {
+            killJobGroupOnce(self.io, job);
+            return true;
+        }
+        return false;
+    }
 };
 
 const PendingCall = struct {
@@ -405,9 +456,10 @@ fn executeCall(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
     if (std.mem.eql(u8, call.name, "bash")) return executeBash(self, slot, call);
     if (std.mem.eql(u8, call.name, "job")) return executeJob(self, slot, call);
     if (std.mem.eql(u8, call.name, "todo")) return executeTodo(self, slot, call);
+    if (std.mem.eql(u8, call.name, "ask_user_question")) return makeOk(self.l2, slot, call, "Interactive user prompt handled by session.");
 
     if (self.reg.findIndex(call.name)) |tid| {
-        const builtin_count: u32 = if (self.reg.minimal) 2 else 8;
+        const builtin_count: u32 = if (self.reg.minimal) 2 else 9;
         if (tid >= builtin_count) {
             if (self.ext_cb) |cb| {
                 var out = mem_mod.BoundedOutput.init();
