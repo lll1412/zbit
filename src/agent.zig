@@ -3735,23 +3735,28 @@ fn executeTurn(self: *Session, prompt: []const u8, emitted_done: *bool) !void {
         }
         const eff_attempt = stats.attempt_id;
 
-        // 序列化助手消息并写入 history + L1 SegmentStore
-        const tc_json = try serializeToolCallsArray(l0, step_ctx.calls.items);
-        errdefer if (tc_json.len > 0) l0.free(tc_json);
-        const assistant_text = try l0.dupe(u8, step_ctx.text.items);
-        errdefer l0.free(assistant_text);
+        // 序列化助手消息并写入 history + L1 SegmentStore（原子移交所有权，防止后续 WAL 失败触发双重释放）
+        const asst_entry = blk: {
+            const tc_json = try serializeToolCallsArray(l0, step_ctx.calls.items);
+            errdefer if (tc_json.len > 0) l0.free(tc_json);
+            const assistant_text = try l0.dupe(u8, step_ctx.text.items);
+            errdefer l0.free(assistant_text);
+            const asst_role = try l0.dupe(u8, "assistant");
+            errdefer l0.free(asst_role);
 
-        try self.history.append(l0, .{
-            .turn_id = turn_id,
-            .step_idx = step_idx,
-            .kind = .assistant,
-            .role = try l0.dupe(u8, "assistant"),
-            .content = assistant_text,
-            .tool_calls_json = tc_json,
-            .est_tokens = estimateTokens(assistant_text) + estimateTokens(tc_json),
-        });
-        try appendSerializedHistoryEntry(&self.segments, l0, &self.history.items[self.history.items.len - 1]);
-        const step_asst_payload = try makeStepAssistantPayload(l2, assistant_text, tc_json);
+            try self.history.append(l0, .{
+                .turn_id = turn_id,
+                .step_idx = step_idx,
+                .kind = .assistant,
+                .role = asst_role,
+                .content = assistant_text,
+                .tool_calls_json = tc_json,
+                .est_tokens = estimateTokens(assistant_text) + estimateTokens(tc_json),
+            });
+            break :blk &self.history.items[self.history.items.len - 1];
+        };
+        try appendSerializedHistoryEntry(&self.segments, l0, asst_entry);
+        const step_asst_payload = try makeStepAssistantPayload(l2, asst_entry.content, asst_entry.tool_calls_json);
 
         if (step_ctx.calls.items.len == 0) {
             appendWalBatch(self, &.{
@@ -6449,4 +6454,184 @@ test "interactive doom_loop asks user and continues with steer note, while headl
         }
         try std.testing.expect(saw_budget);
     }
+}
+
+test "WAL write failure after assistant append frees history once cleanly (no double-free)" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(tmp_path);
+    const wal_path = try std.fs.path.join(gpa, &.{ tmp_path, "poison.wal" });
+    defer gpa.free(wal_path);
+
+    const listen_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var server = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const endpoint = try gpa.print("http://127.0.0.1:{d}/v1", .{server.socket.address.getPort()});
+    defer gpa.free(endpoint);
+
+    const PoisonAfterReqMock = struct {
+        io: std.Io,
+        gpa: std.mem.Allocator,
+        server: std.Io.net.Server,
+        sess: *Session,
+        fn run(self: *@This()) void {
+            const stream = self.server.accept(self.io) catch return;
+            defer stream.close(self.io);
+            var rbuf: [8192]u8 = undefined;
+            var r = stream.reader(self.io, &rbuf);
+            var clen: usize = 0;
+            while (r.interface.takeDelimiter('\n') catch return) |raw| {
+                const line = std.mem.trimEnd(u8, raw, "\r");
+                if (line.len == 0) break;
+                if (std.ascii.startsWithIgnoreCase(line, "Content-Length:")) {
+                    clen = std.fmt.parseInt(usize, std.mem.trim(u8, line["Content-Length:".len..], " \t"), 10) catch 0;
+                }
+            }
+            if (clen > 0) {
+                const body = self.gpa.alloc(u8, clen) catch return;
+                defer self.gpa.free(body);
+                _ = r.interface.readSliceAll(body) catch return;
+            }
+            // turn_accepted WAL succeeded; now poison WAL before returning assistant stream
+            self.sess.wal.?.poisoned = true;
+            const sse =
+                "data: {\"choices\":[{\"delta\":{\"content\":\"assistant text\"}}]}\n\n" ++
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":3}}\n\n" ++
+                "data: [DONE]\n\n";
+            var wbuf: [4096]u8 = undefined;
+            var w = stream.writer(self.io, &wbuf);
+            w.interface.print(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                .{ sse.len, sse },
+            ) catch return;
+            w.interface.flush() catch {};
+        }
+    };
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, tmp_path, true, .{});
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const sess = try Session.create(&allocs, io, .{
+        .endpoint_url = endpoint,
+        .wal_path = wal_path,
+        .interactive_mode = false,
+    }, &ext, &reg);
+    defer sess.deinit();
+
+    var mock: PoisonAfterReqMock = .{ .io = io, .gpa = gpa, .server = server, .sess = sess };
+    var group: std.Io.Group = .init;
+    try group.concurrent(io, PoisonAfterReqMock.run, .{&mock});
+
+    try sess.pushCommand(.{ .send_turn = .{ .client_op_id = "op_poison", .prompt = "hi" } });
+    try sess.pushCommand(.close);
+    try sess.run();
+    try group.await(io);
+
+    var saw_wal_err = false;
+    while (sess.pollEvent()) |ev| {
+        defer sess.freeEvent(ev);
+        if (ev.payload == .done and !ev.payload.done.ok and std.mem.indexOf(u8, ev.payload.done.err_msg, "WalPoisoned") != null) {
+            saw_wal_err = true;
+        }
+    }
+    try std.testing.expect(saw_wal_err);
+}
+
+test "headless interactive_mode=false completes ask_user_question immediately without hanging" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(tmp_path);
+
+    const listen_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var server = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const endpoint = try gpa.print("http://127.0.0.1:{d}/v1", .{server.socket.address.getPort()});
+    defer gpa.free(endpoint);
+
+    const HeadlessQuestionMock = struct {
+        io: std.Io,
+        gpa: std.mem.Allocator,
+        server: std.Io.net.Server,
+        saw_fallback_reply: bool = false,
+        fn run(self: *@This()) void {
+            var idx: usize = 0;
+            while (idx < 2) : (idx += 1) {
+                const stream = self.server.accept(self.io) catch return;
+                defer stream.close(self.io);
+                var rbuf: [8192]u8 = undefined;
+                var r = stream.reader(self.io, &rbuf);
+                var clen: usize = 0;
+                while (r.interface.takeDelimiter('\n') catch return) |raw| {
+                    const line = std.mem.trimEnd(u8, raw, "\r");
+                    if (line.len == 0) break;
+                    if (std.ascii.startsWithIgnoreCase(line, "Content-Length:")) {
+                        clen = std.fmt.parseInt(usize, std.mem.trim(u8, line["Content-Length:".len..], " \t"), 10) catch 0;
+                    }
+                }
+                if (clen > 0) {
+                    const body = self.gpa.alloc(u8, clen) catch return;
+                    defer self.gpa.free(body);
+                    _ = r.interface.readSliceAll(body) catch return;
+                    if (std.mem.indexOf(u8, body, "unavailable in headless mode") != null) {
+                        self.saw_fallback_reply = true;
+                    }
+                }
+                const sse = if (idx == 0)
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"hq1\",\"function\":{\"name\":\"ask_user_question\",\"arguments\":\"{\\\"question\\\":\\\"Pick one\\\",\\\"options\\\":[\\\"A\\\",\\\"B\\\"]}\"}}]}}]}\n\n" ++
+                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
+                        "data: [DONE]\n\n"
+                else
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"proceeded\"}}]}\n\n" ++
+                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n" ++
+                        "data: [DONE]\n\n";
+                var wbuf: [4096]u8 = undefined;
+                var w = stream.writer(self.io, &wbuf);
+                w.interface.print(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                    .{ sse.len, sse },
+                ) catch return;
+                w.interface.flush() catch {};
+            }
+        }
+    };
+
+    var mock: HeadlessQuestionMock = .{ .io = io, .gpa = gpa, .server = server };
+    var group: std.Io.Group = .init;
+    try group.concurrent(io, HeadlessQuestionMock.run, .{&mock});
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, tmp_path, true, .{});
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const sess = try Session.create(&allocs, io, .{
+        .endpoint_url = endpoint,
+        .interactive_mode = false,
+    }, &ext, &reg);
+    defer sess.deinit();
+
+    try sess.pushCommand(.{ .send_turn = .{ .client_op_id = "op_hq", .prompt = "ask me" } });
+    try sess.pushCommand(.close);
+    try sess.run();
+    try group.await(io);
+
+    try std.testing.expect(mock.saw_fallback_reply);
+    var saw_done_ok = false;
+    while (sess.pollEvent()) |ev| {
+        defer sess.freeEvent(ev);
+        if (ev.payload == .done and ev.payload.done.ok) saw_done_ok = true;
+    }
+    try std.testing.expect(saw_done_ok);
 }

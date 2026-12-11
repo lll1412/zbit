@@ -81,16 +81,17 @@ def make_mock_handler(state: BenchMockState):
             self.end_headers()
 
             if cur_step < 15:
+                round_idx = cur_step // 3
                 kind = cur_step % 3
                 if kind == 0:
                     tool_name = "read"
-                    args = '{"path":"target.txt","offset":1,"limit":50}'
+                    args = json.dumps({"path": "target.txt", "offset": 1 + round_idx * 35, "limit": 35})
                 elif kind == 1:
                     tool_name = "grep"
-                    args = '{"pattern":"BENCH_TOKEN","path":"target.txt"}'
+                    args = json.dumps({"pattern": f"line {1 + round_idx * 35:03d}", "path": "target.txt"})
                 else:
                     tool_name = "bash"
-                    args = '{"command":"echo ok"}'
+                    args = json.dumps({"command": f"echo bench_round_{round_idx}"})
                 payload = {
                     "id": f"bench-{cur_step}",
                     "object": "chat.completion.chunk",
@@ -321,6 +322,8 @@ def main() -> int:
             t1 = time.perf_counter_ns()
             if e2e_res.returncode != 0:
                 raise RuntimeError(f"E2E bench exited {e2e_res.returncode}:\n{e2e_res.stdout}\n{e2e_res.stderr}")
+            if mock_state.step != 16:
+                raise RuntimeError(f"Expected 16 LLM hops (15 tool calls + 1 stop), got {mock_state.step}")
             m_rss = re.search(r"Maximum resident set size \(kbytes\):\s*(\d+)", e2e_res.stderr)
             e2e_rss_kib = int(m_rss.group(1)) if m_rss else 0
             e2e_wall_ms = (t1 - t0) / 1_000_000.0

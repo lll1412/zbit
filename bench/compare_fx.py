@@ -183,16 +183,17 @@ def make_dual_handler(state: MockServerState):
 
             if is_v4:
                 if mode == "tools" and cur < rounds * 3:
+                    round_idx = cur // 3
                     kind = cur % 3
                     if kind == 0:
                         tname = "read_file"
-                        targs = json.dumps({"path": "target.txt", "start_line": 1, "line_count": 40})
+                        targs = json.dumps({"path": "target.txt", "start_line": 1 + round_idx * 40, "line_count": 40})
                     elif kind == 1:
                         tname = "grep_files"
-                        targs = json.dumps({"pattern": "BENCH_TOKEN", "path": "target.txt"})
+                        targs = json.dumps({"pattern": f"line {1 + round_idx * 40:03d}", "path": "target.txt"})
                     else:
                         tname = "shell"
-                        targs = json.dumps({"action": "run", "command": "echo ok"})
+                        targs = json.dumps({"action": "run", "command": f"echo bench_round_{round_idx}"})
                     events = [
                         {"type": "stream-start", "warnings": []},
                         {
@@ -222,13 +223,17 @@ def make_dual_handler(state: MockServerState):
                 sse = "".join(f"data: {json.dumps(e)}\n\n" for e in events) + "data: [DONE]\n\n"
             else:
                 if mode == "tools" and cur < rounds * 3:
+                    round_idx = cur // 3
                     kind = cur % 3
                     if kind == 0:
-                        tname, targs = "read", '{"path":"target.txt","offset":1,"limit":40}'
+                        tname = "read"
+                        targs = json.dumps({"path": "target.txt", "offset": 1 + round_idx * 40, "limit": 40})
                     elif kind == 1:
-                        tname, targs = "grep", '{"pattern":"BENCH_TOKEN","path":"target.txt"}'
+                        tname = "grep"
+                        targs = json.dumps({"pattern": f"line {1 + round_idx * 40:03d}", "path": "target.txt"})
                     else:
-                        tname, targs = "bash", '{"command":"echo ok"}'
+                        tname = "bash"
+                        targs = json.dumps({"command": f"echo bench_round_{round_idx}"})
                     payload = {
                         "id": f"zb-{cur}",
                         "object": "chat.completion.chunk",
@@ -551,6 +556,8 @@ def main() -> int:
                     t1 = time.perf_counter_ns()
                     times.append(t1 - t0)
                     hops = srv_state.step
+                    if hops != 13:
+                        raise RuntimeError(f"{label}: expected 13 LLM hops (12 tools + 1 stop), got {hops}")
                 srv_state.reset("tools")
                 rss = measure_rss_kib(cmd, ws_dir, env)
                 d = stats_ms(times)
