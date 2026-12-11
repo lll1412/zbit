@@ -2,6 +2,7 @@
 
 This directory contains `zbit`, a high-performance Zig `0.17.1` coding agent harness.
 All changes MUST obey the architectural invariants below, enforced mechanically by `zig build check-arch`.
+See [docs/DESIGN.md](docs/DESIGN.md) for the full architecture specification, protocol contracts, and confirmed ADRs.
 
 ## 1. Strictly Acyclic 10-File Architecture (`src/`)
 
