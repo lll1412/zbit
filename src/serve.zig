@@ -1592,12 +1592,20 @@ fn serializeEventNotification(l0: std.mem.Allocator, ev: agent.Event) ![]u8 {
             try std.json.Stringify.encodeJsonString(ts.call_id, .{}, &w.writer);
             try w.writer.writeAll(",\"name\":");
             try std.json.Stringify.encodeJsonString(ts.name, .{}, &w.writer);
+            if (ts.args_summary.len > 0) {
+                try w.writer.writeAll(",\"args_summary\":");
+                try std.json.Stringify.encodeJsonString(ts.args_summary, .{}, &w.writer);
+            }
         },
         .tool_end => |te| {
             try w.writer.writeAll(",\"call_id\":");
             try std.json.Stringify.encodeJsonString(te.call_id, .{}, &w.writer);
             try w.writer.writeAll(",\"name\":");
             try std.json.Stringify.encodeJsonString(te.name, .{}, &w.writer);
+            if (te.args_summary.len > 0) {
+                try w.writer.writeAll(",\"args_summary\":");
+                try std.json.Stringify.encodeJsonString(te.args_summary, .{}, &w.writer);
+            }
             try w.writer.print(",\"is_error\":{}", .{te.is_error});
             try w.writer.writeAll(",\"content\":");
             try std.json.Stringify.encodeJsonString(te.content, .{}, &w.writer);

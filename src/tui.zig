@@ -367,32 +367,141 @@ pub const InlineSpanKind = enum {
     link_url,
 };
 
+pub const InlineStyleFlags = packed struct(u8) {
+    bold: bool = false,
+    italic: bool = false,
+    code: bool = false,
+    strike: bool = false,
+    _pad: u4 = 0,
+};
+
 pub const InlineSpan = struct {
     kind: InlineSpanKind,
     text: []const u8,
     uri: []const u8 = "",
+    flags: InlineStyleFlags = .{},
 };
 
 fn isInlineWordByte(b: u8) bool {
     return std.ascii.isAlphanumeric(b) or b == '_';
 }
 
-/// 单遍内联 Markdown 解析器（`***bold italic***`, `**bold**`/`__bold__`, `*italic*`/`_italic_`, `` `code` ``, `~~strike~~`, `[label](url)`）。
-/// 切片直接借用 `text`；调用方仅需释放返回切片本身。未闭合分隔符安全回退为 `.plain`。
-pub fn parseInlineMarkdown(alloc: std.mem.Allocator, text: []const u8) ![]InlineSpan {
-    var spans: std.ArrayList(InlineSpan) = .empty;
-    errdefer spans.deinit(alloc);
+fn kindFromFlags(f: InlineStyleFlags) InlineSpanKind {
+    if (f.code) return .code;
+    if (f.bold and f.italic) return .bold_italic;
+    if (f.bold) return .bold;
+    if (f.italic) return .italic;
+    if (f.strike) return .strike;
+    return .plain;
+}
 
+fn findClosingDelimSkippingCode(text: []const u8, start: usize, delim: []const u8) ?usize {
+    var j = start;
+    while (j + delim.len <= text.len) {
+        if (text[j] == '\\' and j + 1 < text.len) {
+            j += 2;
+            continue;
+        }
+        if (text[j] == '`' and !std.mem.eql(u8, delim, "`")) {
+            if (std.mem.indexOfScalarPos(u8, text, j + 1, '`')) |c_end| {
+                j = c_end + 1;
+                continue;
+            }
+        }
+        if (std.mem.startsWith(u8, text[j..], delim)) {
+            return j;
+        }
+        j += 1;
+    }
+    return null;
+}
+
+fn findClosingItalicStar(text: []const u8, start: usize) ?usize {
+    var j = start;
+    while (j < text.len) {
+        if (text[j] == '\\' and j + 1 < text.len) {
+            j += 2;
+            continue;
+        }
+        if (text[j] == '`') {
+            if (std.mem.indexOfScalarPos(u8, text, j + 1, '`')) |c_end| {
+                j = c_end + 1;
+                continue;
+            }
+        }
+        if (text[j] == '*') {
+            if (j + 1 < text.len and text[j + 1] == '*') {
+                while (j < text.len and text[j] == '*') : (j += 1) {}
+                continue;
+            }
+            if (j > start and text[j - 1] != ' ') {
+                return j;
+            }
+        }
+        j += 1;
+    }
+    return null;
+}
+
+fn findClosingItalicUnderscore(text: []const u8, start: usize) ?usize {
+    var j = start;
+    while (j < text.len) {
+        if (text[j] == '\\' and j + 1 < text.len) {
+            j += 2;
+            continue;
+        }
+        if (text[j] == '`') {
+            if (std.mem.indexOfScalarPos(u8, text, j + 1, '`')) |c_end| {
+                j = c_end + 1;
+                continue;
+            }
+        }
+        if (text[j] == '_' and j > start and text[j - 1] != ' ' and
+            (j + 1 >= text.len or !isInlineWordByte(text[j + 1])))
+        {
+            return j;
+        }
+        j += 1;
+    }
+    return null;
+}
+
+fn parseInlineRecursive(
+    alloc: std.mem.Allocator,
+    text: []const u8,
+    inherited: InlineStyleFlags,
+    depth: u8,
+    spans: *std.ArrayList(InlineSpan),
+) !void {
+    const plain_kind = kindFromFlags(inherited);
     var i: usize = 0;
     var plain_start: usize = 0;
 
     while (i < text.len) {
-        // 1. Inline code: `...`
+        // 0. Backslash escape for Markdown punctuation
+        if (text[i] == '\\' and i + 1 < text.len and switch (text[i + 1]) {
+            '\\', '`', '*', '_', '~', '[', ']', '|' => true,
+            else => false,
+        }) {
+            if (i > plain_start) {
+                try spans.append(alloc, .{ .kind = plain_kind, .text = text[plain_start..i], .flags = inherited });
+            }
+            try spans.append(alloc, .{ .kind = plain_kind, .text = text[i + 1 .. i + 2], .flags = inherited });
+            i += 2;
+            plain_start = i;
+            continue;
+        }
+
+        // 1. Inline code: `...` (preserves outer bold/italic/strike)
         if (text[i] == '`') {
             if (std.mem.indexOfScalarPos(u8, text, i + 1, '`')) |close_idx| {
                 if (close_idx > i + 1) {
-                    if (i > plain_start) try spans.append(alloc, .{ .kind = .plain, .text = text[plain_start..i] });
-                    try spans.append(alloc, .{ .kind = .code, .text = text[i + 1 .. close_idx] });
+                    if (i > plain_start) {
+                        try spans.append(alloc, .{ .kind = plain_kind, .text = text[plain_start..i], .flags = inherited });
+                    }
+                    var cf = inherited;
+                    cf.code = true;
+                    try spans.append(alloc, .{ .kind = .code, .text = text[i + 1 .. close_idx], .flags = cf });
                     i = close_idx + 1;
                     plain_start = i;
                     continue;
@@ -406,11 +515,13 @@ pub fn parseInlineMarkdown(alloc: std.mem.Allocator, text: []const u8) ![]Inline
                 if (close_br + 1 < text.len and text[close_br + 1] == '(') {
                     if (std.mem.indexOfScalarPos(u8, text, close_br + 2, ')')) |close_par| {
                         if (close_br > i + 1) {
-                            if (i > plain_start) try spans.append(alloc, .{ .kind = .plain, .text = text[plain_start..i] });
+                            if (i > plain_start) {
+                                try spans.append(alloc, .{ .kind = plain_kind, .text = text[plain_start..i], .flags = inherited });
+                            }
                             const raw_url = text[close_br + 2 .. close_par];
-                            try spans.append(alloc, .{ .kind = .link_label, .text = text[i + 1 .. close_br], .uri = raw_url });
+                            try spans.append(alloc, .{ .kind = .link_label, .text = text[i + 1 .. close_br], .uri = raw_url, .flags = inherited });
                             if (close_par > close_br + 2) {
-                                try spans.append(alloc, .{ .kind = .link_url, .text = raw_url, .uri = raw_url });
+                                try spans.append(alloc, .{ .kind = .link_url, .text = raw_url, .uri = raw_url, .flags = inherited });
                             }
                             i = close_par + 1;
                             plain_start = i;
@@ -421,79 +532,93 @@ pub fn parseInlineMarkdown(alloc: std.mem.Allocator, text: []const u8) ![]Inline
             }
         }
 
-        // 3. Bold italic: ***...***
-        if (i + 5 < text.len and text[i] == '*' and text[i + 1] == '*' and text[i + 2] == '*') {
-            if (std.mem.indexOfPos(u8, text, i + 3, "***")) |close_idx| {
-                if (close_idx > i + 3) {
-                    if (i > plain_start) try spans.append(alloc, .{ .kind = .plain, .text = text[plain_start..i] });
-                    try spans.append(alloc, .{ .kind = .bold_italic, .text = text[i + 3 .. close_idx] });
-                    i = close_idx + 3;
-                    plain_start = i;
-                    continue;
+        if (depth < 4) {
+            // 3. Bold italic: ***...***
+            if (i + 5 < text.len and text[i] == '*' and text[i + 1] == '*' and text[i + 2] == '*') {
+                if (findClosingDelimSkippingCode(text, i + 3, "***")) |close_idx| {
+                    if (close_idx > i + 3) {
+                        if (i > plain_start) {
+                            try spans.append(alloc, .{ .kind = plain_kind, .text = text[plain_start..i], .flags = inherited });
+                        }
+                        var nf = inherited;
+                        nf.bold = true;
+                        nf.italic = true;
+                        try parseInlineRecursive(alloc, text[i + 3 .. close_idx], nf, depth + 1, spans);
+                        i = close_idx + 3;
+                        plain_start = i;
+                        continue;
+                    }
                 }
             }
-        }
 
-        // 4. Bold: **...** or __...__
-        if (i + 3 < text.len and ((text[i] == '*' and text[i + 1] == '*') or (text[i] == '_' and text[i + 1] == '_'))) {
-            const delim = text[i .. i + 2];
-            if (std.mem.indexOfPos(u8, text, i + 2, delim)) |close_idx| {
-                if (close_idx > i + 2) {
-                    if (i > plain_start) try spans.append(alloc, .{ .kind = .plain, .text = text[plain_start..i] });
-                    try spans.append(alloc, .{ .kind = .bold, .text = text[i + 2 .. close_idx] });
-                    i = close_idx + 2;
-                    plain_start = i;
-                    continue;
+            // 4. Bold: **...** or __...__
+            if (i + 3 < text.len and ((text[i] == '*' and text[i + 1] == '*') or (text[i] == '_' and text[i + 1] == '_'))) {
+                const delim = text[i .. i + 2];
+                if (findClosingDelimSkippingCode(text, i + 2, delim)) |close_idx| {
+                    if (close_idx > i + 2) {
+                        if (i > plain_start) {
+                            try spans.append(alloc, .{ .kind = plain_kind, .text = text[plain_start..i], .flags = inherited });
+                        }
+                        var nf = inherited;
+                        nf.bold = true;
+                        try parseInlineRecursive(alloc, text[i + 2 .. close_idx], nf, depth + 1, spans);
+                        i = close_idx + 2;
+                        plain_start = i;
+                        continue;
+                    }
                 }
             }
-        }
 
-        // 5. Strikethrough: ~~...~~
-        if (i + 3 < text.len and text[i] == '~' and text[i + 1] == '~') {
-            if (std.mem.indexOfPos(u8, text, i + 2, "~~")) |close_idx| {
-                if (close_idx > i + 2) {
-                    if (i > plain_start) try spans.append(alloc, .{ .kind = .plain, .text = text[plain_start..i] });
-                    try spans.append(alloc, .{ .kind = .strike, .text = text[i + 2 .. close_idx] });
-                    i = close_idx + 2;
-                    plain_start = i;
-                    continue;
+            // 5. Strikethrough: ~~...~~
+            if (i + 3 < text.len and text[i] == '~' and text[i + 1] == '~') {
+                if (findClosingDelimSkippingCode(text, i + 2, "~~")) |close_idx| {
+                    if (close_idx > i + 2) {
+                        if (i > plain_start) {
+                            try spans.append(alloc, .{ .kind = plain_kind, .text = text[plain_start..i], .flags = inherited });
+                        }
+                        var nf = inherited;
+                        nf.strike = true;
+                        try parseInlineRecursive(alloc, text[i + 2 .. close_idx], nf, depth + 1, spans);
+                        i = close_idx + 2;
+                        plain_start = i;
+                        continue;
+                    }
                 }
             }
-        }
 
-        // 6. Italic: *...* or word-boundary _..._
-        if (text[i] == '*' and i + 2 < text.len and text[i + 1] != '*' and text[i + 1] != ' ') {
-            if (std.mem.indexOfScalarPos(u8, text, i + 1, '*')) |close_idx| {
-                if (close_idx > i + 1 and text[close_idx - 1] != ' ') {
-                    if (i > plain_start) try spans.append(alloc, .{ .kind = .plain, .text = text[plain_start..i] });
-                    try spans.append(alloc, .{ .kind = .italic, .text = text[i + 1 .. close_idx] });
+            // 6. Italic: *...* (supports `*这是\`test\`*` and `* 这是\`test\`*` while rejecting `a * b * c`) or word-boundary _..._
+            const allow_star_open = text[i] == '*' and i + 2 < text.len and text[i + 1] != '*' and
+                (text[i + 1] != ' ' or (i == 0 and text[i + 2] != ' '));
+            if (allow_star_open) {
+                if (findClosingItalicStar(text, i + 1)) |close_idx| {
+                    if (close_idx > i + 1 and text[close_idx - 1] != ' ') {
+                        if (i > plain_start) {
+                            try spans.append(alloc, .{ .kind = plain_kind, .text = text[plain_start..i], .flags = inherited });
+                        }
+                        var nf = inherited;
+                        nf.italic = true;
+                        try parseInlineRecursive(alloc, text[i + 1 .. close_idx], nf, depth + 1, spans);
+                        i = close_idx + 1;
+                        plain_start = i;
+                        continue;
+                    }
+                }
+            }
+            if (text[i] == '_' and i + 2 < text.len and text[i + 1] != '_' and text[i + 1] != ' ' and
+                (i == 0 or !isInlineWordByte(text[i - 1])))
+            {
+                if (findClosingItalicUnderscore(text, i + 1)) |close_idx| {
+                    if (i > plain_start) {
+                        try spans.append(alloc, .{ .kind = plain_kind, .text = text[plain_start..i], .flags = inherited });
+                    }
+                    var nf = inherited;
+                    nf.italic = true;
+                    try parseInlineRecursive(alloc, text[i + 1 .. close_idx], nf, depth + 1, spans);
                     i = close_idx + 1;
                     plain_start = i;
                     continue;
                 }
             }
-        }
-        if (text[i] == '_' and i + 2 < text.len and text[i + 1] != '_' and text[i + 1] != ' ' and
-            (i == 0 or !isInlineWordByte(text[i - 1])))
-        {
-            var scan = i + 1;
-            while (scan < text.len) {
-                if (text[scan] == '_' and scan > i + 1 and text[scan - 1] != ' ' and
-                    (scan + 1 >= text.len or !isInlineWordByte(text[scan + 1])))
-                {
-                    if (i > plain_start) try spans.append(alloc, .{ .kind = .plain, .text = text[plain_start..i] });
-                    try spans.append(alloc, .{ .kind = .italic, .text = text[i + 1 .. scan] });
-                    i = scan + 1;
-                    plain_start = i;
-                    break;
-                }
-                scan += 1;
-            } else {
-                const seq_len = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
-                i = @min(text.len, i + seq_len);
-                continue;
-            }
-            if (plain_start == i) continue;
         }
 
         const seq_len = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
@@ -501,8 +626,16 @@ pub fn parseInlineMarkdown(alloc: std.mem.Allocator, text: []const u8) ![]Inline
     }
 
     if (plain_start < text.len) {
-        try spans.append(alloc, .{ .kind = .plain, .text = text[plain_start..] });
+        try spans.append(alloc, .{ .kind = plain_kind, .text = text[plain_start..], .flags = inherited });
     }
+}
+
+/// 单遍+递归嵌套内联 Markdown 解析器（支持 `*这是\`test\`*`、`**加粗 `代码`***` 等组合样式与反斜杠转义）。
+/// 切片直接借用 `text`；调用方仅需释放返回切片本身。未闭合分隔符安全回退。
+pub fn parseInlineMarkdown(alloc: std.mem.Allocator, text: []const u8) ![]InlineSpan {
+    var spans: std.ArrayList(InlineSpan) = .empty;
+    errdefer spans.deinit(alloc);
+    try parseInlineRecursive(alloc, text, .{}, 0, &spans);
     return spans.toOwnedSlice(alloc);
 }
 
@@ -549,7 +682,7 @@ pub fn wrapSpansToWidth(alloc: std.mem.Allocator, spans: []const InlineSpan, max
             if (cur_cols + w > max_cols and (cur_cols > 0 or pos > seg_start)) {
                 if (last_sp_start) |sp_st| {
                     if (sp_st > seg_start) {
-                        try cur_row.append(alloc, .{ .kind = sp.kind, .text = sp.text[seg_start..sp_st], .uri = sp.uri });
+                        try cur_row.append(alloc, .{ .kind = sp.kind, .text = sp.text[seg_start..sp_st], .uri = sp.uri, .flags = sp.flags });
                         try rows.append(alloc, try cur_row.toOwnedSlice(alloc));
                         seg_start = last_sp_end.?;
                         pos = seg_start;
@@ -560,7 +693,7 @@ pub fn wrapSpansToWidth(alloc: std.mem.Allocator, spans: []const InlineSpan, max
                     }
                 }
                 if (pos > seg_start) {
-                    try cur_row.append(alloc, .{ .kind = sp.kind, .text = sp.text[seg_start..pos], .uri = sp.uri });
+                    try cur_row.append(alloc, .{ .kind = sp.kind, .text = sp.text[seg_start..pos], .uri = sp.uri, .flags = sp.flags });
                 }
                 try rows.append(alloc, try cur_row.toOwnedSlice(alloc));
                 seg_start = pos;
@@ -579,7 +712,7 @@ pub fn wrapSpansToWidth(alloc: std.mem.Allocator, spans: []const InlineSpan, max
             pos = next_pos;
         }
         if (seg_start < sp.text.len) {
-            try cur_row.append(alloc, .{ .kind = sp.kind, .text = sp.text[seg_start..], .uri = sp.uri });
+            try cur_row.append(alloc, .{ .kind = sp.kind, .text = sp.text[seg_start..], .uri = sp.uri, .flags = sp.flags });
         }
     }
 
@@ -711,6 +844,7 @@ pub const ThinkingSegment = struct {
 pub const RenderedLine = struct {
     kind: LineKind,
     text: []u8, // owned by MarkdownStreamState
+    tool_target: []u8 = &.{}, // owned by MarkdownStreamState when len > 0
     fence_lang: [32]u8 = @splat(0),
     fence_lang_len: usize = 0,
     indent: u8 = 0,
@@ -762,14 +896,20 @@ pub const MarkdownStreamState = struct {
 
     pub fn deinit(self: *MarkdownStreamState, alloc: std.mem.Allocator) void {
         self.line_buf.deinit(alloc);
-        for (self.lines.items) |ln| alloc.free(ln.text);
+        for (self.lines.items) |ln| {
+            alloc.free(ln.text);
+            if (ln.tool_target.len > 0) alloc.free(ln.tool_target);
+        }
         self.lines.deinit(alloc);
         self.thinking_segments.deinit(alloc);
     }
 
     pub fn reset(self: *MarkdownStreamState, alloc: std.mem.Allocator) void {
         self.line_buf.clearRetainingCapacity();
-        for (self.lines.items) |ln| alloc.free(ln.text);
+        for (self.lines.items) |ln| {
+            alloc.free(ln.text);
+            if (ln.tool_target.len > 0) alloc.free(ln.tool_target);
+        }
         self.lines.clearRetainingCapacity();
         self.thinking_segments.clearRetainingCapacity();
         self.active_thinking_seg = null;
@@ -898,15 +1038,31 @@ pub const MarkdownStreamState = struct {
     }
 
     pub fn appendToolStart(self: *MarkdownStreamState, alloc: std.mem.Allocator, name: []const u8) !void {
-        return self.appendToolStartWithId(alloc, "", name);
+        return self.appendToolStartWithTarget(alloc, "", name, "");
     }
 
     pub fn appendToolStartWithId(self: *MarkdownStreamState, alloc: std.mem.Allocator, call_id: []const u8, name: []const u8) !void {
+        return self.appendToolStartWithTarget(alloc, call_id, name, "");
+    }
+
+    pub fn appendToolStartWithTarget(
+        self: *MarkdownStreamState,
+        alloc: std.mem.Allocator,
+        call_id: []const u8,
+        name: []const u8,
+        target: []const u8,
+    ) !void {
         try self.flushPending(alloc);
         self.freezeActiveThinking();
         self.in_thinking = false;
         self.in_code_fence = false;
-        var item: RenderedLine = .{ .kind = .tool_running, .text = try alloc.dupe(u8, name) };
+        const t_owned = if (target.len > 0) try alloc.dupe(u8, target) else @as([]u8, &.{});
+        errdefer if (t_owned.len > 0) alloc.free(t_owned);
+        var item: RenderedLine = .{
+            .kind = .tool_running,
+            .text = try alloc.dupe(u8, name),
+            .tool_target = t_owned,
+        };
         item.call_id_len = copyCallId(&item.call_id, call_id);
         try self.lines.append(alloc, item);
         self.content_generation +%= 1;
@@ -920,7 +1076,7 @@ pub const MarkdownStreamState = struct {
         is_err: bool,
         content: []const u8,
     ) !void {
-        return self.appendToolEndWithId(alloc, "", name, is_err, content);
+        return self.appendToolEndWithTarget(alloc, "", name, "", is_err, content);
     }
 
     pub fn appendToolEndWithId(
@@ -928,6 +1084,18 @@ pub const MarkdownStreamState = struct {
         alloc: std.mem.Allocator,
         call_id: []const u8,
         name: []const u8,
+        is_err: bool,
+        content: []const u8,
+    ) !void {
+        return self.appendToolEndWithTarget(alloc, call_id, name, "", is_err, content);
+    }
+
+    pub fn appendToolEndWithTarget(
+        self: *MarkdownStreamState,
+        alloc: std.mem.Allocator,
+        call_id: []const u8,
+        name: []const u8,
+        target: []const u8,
         is_err: bool,
         content: []const u8,
     ) !void {
@@ -958,10 +1126,19 @@ pub const MarkdownStreamState = struct {
         var insert_idx: usize = self.lines.items.len;
         if (matched_idx) |mi| {
             self.lines.items[mi].kind = end_kind;
+            if (target.len > 0 and self.lines.items[mi].tool_target.len == 0) {
+                self.lines.items[mi].tool_target = try alloc.dupe(u8, target);
+            }
             insert_idx = mi + 1;
             while (insert_idx < self.lines.items.len and self.lines.items[insert_idx].kind == .tool_output) : (insert_idx += 1) {}
         } else {
-            var item: RenderedLine = .{ .kind = end_kind, .text = try alloc.dupe(u8, name) };
+            const t_owned = if (target.len > 0) try alloc.dupe(u8, target) else @as([]u8, &.{});
+            errdefer if (t_owned.len > 0) alloc.free(t_owned);
+            var item: RenderedLine = .{
+                .kind = end_kind,
+                .text = try alloc.dupe(u8, name),
+                .tool_target = t_owned,
+            };
             item.call_id_len = copyCallId(&item.call_id, call_id);
             try self.lines.append(alloc, item);
             insert_idx = self.lines.items.len;
@@ -2966,6 +3143,25 @@ fn isWhitespace(c: u8) bool {
     return c == ' ' or c == '\t' or c == '\n' or c == '\r';
 }
 
+fn hasStarOutsideCode(slice: []const u8) bool {
+    var k: usize = 0;
+    while (k < slice.len) {
+        if (slice[k] == '\\' and k + 1 < slice.len) {
+            k += 2;
+            continue;
+        }
+        if (slice[k] == '`') {
+            if (std.mem.indexOfScalarPos(u8, slice, k + 1, '`')) |c_end| {
+                k = c_end + 1;
+                continue;
+            }
+        }
+        if (slice[k] == '*') return true;
+        k += 1;
+    }
+    return false;
+}
+
 fn classifyMarkdownLine(raw: []const u8) LineKind {
     const trimmed = std.mem.trimStart(u8, raw, " \t");
     if (trimmed.len == 0) return .paragraph;
@@ -2976,7 +3172,17 @@ fn classifyMarkdownLine(raw: []const u8) LineKind {
     if (std.mem.eql(u8, trimmed, ">") or std.mem.startsWith(u8, trimmed, "> ")) return .blockquote;
     if (std.mem.eql(u8, trimmed, "---") or std.mem.eql(u8, trimmed, "***") or std.mem.eql(u8, trimmed, "___")) return .hr;
     if (trimmed.len >= 3 and trimmed[0] == '|' and std.mem.indexOfScalarPos(u8, trimmed, 1, '|') != null) return .table_row;
-    if (std.mem.startsWith(u8, trimmed, "- ") or std.mem.startsWith(u8, trimmed, "* ") or std.mem.startsWith(u8, trimmed, "+ ")) return .bullet_list;
+    if (std.mem.startsWith(u8, trimmed, "* ")) {
+        const right_trim = std.mem.trimEnd(u8, trimmed, " \t\r");
+        if (right_trim.len >= 4 and right_trim[right_trim.len - 1] == '*' and
+            right_trim[right_trim.len - 2] != ' ' and right_trim[right_trim.len - 2] != '*' and
+            !hasStarOutsideCode(right_trim[2 .. right_trim.len - 1]))
+        {
+            return .paragraph;
+        }
+        return .bullet_list;
+    }
+    if (std.mem.startsWith(u8, trimmed, "- ") or std.mem.startsWith(u8, trimmed, "+ ")) return .bullet_list;
     // Ordered list: digits followed by ". "
     var d: usize = 0;
     while (d < trimmed.len and std.ascii.isDigit(trimmed[d])) : (d += 1) {}
@@ -3229,8 +3435,9 @@ fn applySessionResumePayload(l0: std.mem.Allocator, state: *TuiAppState, client:
                     try state.md.flushPending(l0);
                 }
             } else if (std.mem.eql(u8, role, "tool")) {
-                try state.md.appendToolStart(l0, name);
-                try state.md.appendToolEnd(l0, name, false, content);
+                const args_sum = if (mobj.get("args_summary")) |sv| if (sv == .string) sv.string else "" else "";
+                try state.md.appendToolStartWithTarget(l0, "", name, args_sum);
+                try state.md.appendToolEndWithTarget(l0, "", name, args_sum, false, content);
             }
         }
     };
@@ -4124,7 +4331,8 @@ fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve.Cli
                 state.immediate_render_needed = true;
                 const name = if (p.get("name")) |nv| if (nv == .string) nv.string else "tool" else "tool";
                 const call_id = if (p.get("call_id")) |cv| if (cv == .string) cv.string else "" else "";
-                try state.md.appendToolStartWithId(l0, call_id, name);
+                const args_sum = if (p.get("args_summary")) |sv| if (sv == .string) sv.string else "" else "";
+                try state.md.appendToolStartWithTarget(l0, call_id, name, args_sum);
             } else if (std.mem.eql(u8, ev_type, "approval_required")) {
                 try flushStreamPacer(l0, state);
                 state.immediate_render_needed = true;
@@ -4173,9 +4381,10 @@ fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve.Cli
                 state.immediate_render_needed = true;
                 const name = if (p.get("name")) |nv| if (nv == .string) nv.string else "tool" else "tool";
                 const call_id = if (p.get("call_id")) |cv| if (cv == .string) cv.string else "" else "";
+                const args_sum = if (p.get("args_summary")) |sv| if (sv == .string) sv.string else "" else "";
                 const is_err = if (p.get("is_error")) |ev| if (ev == .bool) ev.bool else false else false;
                 const content = if (p.get("content")) |cv| if (cv == .string) cv.string else "" else "";
-                try state.md.appendToolEndWithId(l0, call_id, name, is_err, content);
+                try state.md.appendToolEndWithTarget(l0, call_id, name, args_sum, is_err, content);
             } else if (std.mem.eql(u8, ev_type, "turn_stats")) {
                 try flushStreamPacer(l0, state);
                 state.immediate_render_needed = true;
@@ -4524,20 +4733,6 @@ fn handleKeyPress(
     // Ctrl+L: force redraw
     if (key.matches('l', .{ .ctrl = true })) {
         vx.queueRefresh();
-        return;
-    }
-
-    // Ctrl+O: cycle unified tui.view (compact -> normal -> verbose)
-    if (key.matches('o', .{ .ctrl = true })) {
-        const next_vm = state.view_mode.next();
-        syncViewSubModes(state, next_vm);
-        const vm_str = @tagName(next_vm);
-        setFieldOptionByStr(state.panel.fieldPtr(.view), vm_str);
-        var nbuf: [32]u8 = undefined;
-        var nw: std.Io.Writer = .fixed(&nbuf);
-        nw.print("view: {s}", .{vm_str}) catch {};
-        state.setNotice(nbuf[0..nw.end]);
-        try sendConfigSetRpc(l0, client, state, "tui.view", vm_str);
         return;
     }
 
@@ -5441,17 +5636,17 @@ fn formatThinkingHeader(alloc: std.mem.Allocator, stats: ActivityRunStats, folde
 
     if (folded) {
         if (streaming_only) {
-            return alloc.print("◇ Thinking · {s} · {s} · streaming · Ctrl+O", .{ dur_str, tok_str });
+            return alloc.print("▸ ◇ Thinking · {s} · {s} · streaming", .{ dur_str, tok_str });
         }
-        return alloc.print("◇ Thinking · {s} · {s} · {d} lines · Ctrl+O", .{ dur_str, tok_str, stats.think_line_count });
+        return alloc.print("▸ ◇ Thinking · {s} · {s} · {d} lines", .{ dur_str, tok_str, stats.think_line_count });
     }
     if (stats.has_thinking) {
-        return alloc.print("◇ Thinking · {s} · {s}", .{ dur_str, tok_str });
+        return alloc.print("▾ ◇ Thinking · {s} · {s}", .{ dur_str, tok_str });
     }
-    return alloc.dupe(u8, "◇ Thinking");
+    return alloc.dupe(u8, "▾ ◇ Thinking");
 }
 
-fn formatCollapsedActivityHeader(alloc: std.mem.Allocator, stats: ActivityRunStats) ![]const u8 {
+fn formatCollapsedActivityHeader(alloc: std.mem.Allocator, stats: ActivityRunStats, expanded: bool) ![]const u8 {
     var dur_buf: [32]u8 = undefined;
     const dur_str = formatDurationCompact(&dur_buf, stats.think_dur_ms);
     var tok_buf: [32]u8 = undefined;
@@ -5460,16 +5655,16 @@ fn formatCollapsedActivityHeader(alloc: std.mem.Allocator, stats: ActivityRunSta
     const tok_str = tok_buf[0..tw.end];
 
     if (stats.total_tools == 0) {
-        if (stats.any_think_active) {
-            return alloc.print("◇ Thinking · {s} · {s}", .{ dur_str, tok_str });
-        }
-        return alloc.print("◇ Thinking · {s} · {s} · Ctrl+O", .{ dur_str, tok_str });
+        if (expanded) return alloc.print("▾ ◇ Thinking · {s} · {s}", .{ dur_str, tok_str });
+        return alloc.print("▸ ◇ Thinking · {s} · {s}", .{ dur_str, tok_str });
     }
 
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     const w = &out.writer;
-    if (stats.running > 0 or stats.any_think_active) {
+    if (expanded) {
+        try w.writeAll("▾ Activity");
+    } else if (stats.running > 0 or stats.any_think_active) {
         try w.writeAll("◐ Activity");
     } else if (stats.failed > 0) {
         try w.writeAll("✕ Activity");
@@ -5483,9 +5678,6 @@ fn formatCollapsedActivityHeader(alloc: std.mem.Allocator, stats: ActivityRunSta
     if (stats.others > 0) try w.print(" · {d} {s}", .{ stats.others, if (stats.others == 1) "tool" else "tools" });
     if (stats.failed > 0) try w.print(" · {d} failed", .{stats.failed});
     if (stats.has_thinking) try w.print(" · thought {s} ({s})", .{ dur_str, tok_str });
-    if (stats.failed == 0 and stats.running == 0 and !stats.any_think_active) {
-        try w.writeAll(" · Ctrl+O");
-    }
     return alloc.dupe(u8, out.written());
 }
 
@@ -5700,17 +5892,18 @@ fn enrichSpansWithAutoLinks(
         var cur: usize = 0;
         for (detected) |lk| {
             if (lk.byte_start > cur) {
-                try out.append(ca, .{ .kind = sp.kind, .text = sp.text[cur..lk.byte_start] });
+                try out.append(ca, .{ .kind = sp.kind, .text = sp.text[cur..lk.byte_start], .flags = sp.flags });
             }
             try out.append(ca, .{
                 .kind = if (sp.kind == .code) .code else .link_label,
                 .text = sp.text[lk.byte_start..lk.byte_end],
                 .uri = lk.uri,
+                .flags = sp.flags,
             });
             cur = lk.byte_end;
         }
         if (cur < sp.text.len) {
-            try out.append(ca, .{ .kind = sp.kind, .text = sp.text[cur..] });
+            try out.append(ca, .{ .kind = sp.kind, .text = sp.text[cur..], .flags = sp.flags });
         }
     }
     return out.items;
@@ -5833,46 +6026,61 @@ fn rebuildVisualRowCache(
         while (li < t.end_li) {
             const ln = &lines_slice[li];
 
-            // Collapse adjacent activity (thinking + tool blocks without intervening assistant output)
+            // Collapse adjacent activity (thinking + tool blocks) when run includes tools or >1 items
             if (isActivityLineKind(ln.kind)) {
-                const act_fk = makeFoldKey(2, li);
-                const default_act_collapse = (state.activity_group == .collapse and state.detail_level == .compact);
-                const act_override = if (li < expanded_act_until) false else state.fold_overrides.get(act_fk);
-                const act_collapsed = act_override orelse default_act_collapse;
-                if (act_collapsed) {
-                    var run_end = li + 1;
-                    while (run_end < t.end_li and isActivityLineKind(lines_slice[run_end].kind)) : (run_end += 1) {}
-                    const tail_pending_seg: ?usize = if (has_pending_thinking and t.turn_num == total_turns and run_end == lines_slice.len) blk: {
-                        consumed_pending_thinking = true;
-                        break :blk state.md.active_thinking_seg;
-                    } else null;
-                    const a_stats = summarizeActivityRange(lines_slice[li..run_end], segs, tail_pending_seg, now_ms);
-                    const is_act = (a_stats.any_think_active or a_stats.running > 0);
-                    if (is_act) has_active_shimmer = true;
-                    const raw_hdr = try formatCollapsedActivityHeader(ca, a_stats);
-                    const hdr = try truncateUtf8ToWidth(ca, raw_hdr, body_text_w);
-                    const lvl: u8 = if (is_act) 0 else if (a_stats.failed > 0) 2 else 1;
-                    try visual_rows.append(ca, .{
-                        .vkind = .activity_summary,
-                        .turn_num = t.turn_num,
-                        .level = lvl,
-                        .is_active = is_act,
-                        .fold_key = act_fk,
-                        .fold_is_folded = true,
-                        .text = hdr,
-                    });
-                    if (run_end < t.end_li) {
-                        const nxt = lines_slice[run_end];
-                        if (nxt.kind != .paragraph or nxt.text.len > 0) {
-                            try visual_rows.append(ca, .{ .vkind = .blank, .turn_num = t.turn_num });
+                var run_end = li + 1;
+                while (run_end < t.end_li and isActivityLineKind(lines_slice[run_end].kind)) : (run_end += 1) {}
+                const tail_pending_seg: ?usize = if (has_pending_thinking and t.turn_num == total_turns and run_end == lines_slice.len)
+                    state.md.active_thinking_seg
+                else
+                    null;
+                const a_stats = summarizeActivityRange(lines_slice[li..run_end], segs, tail_pending_seg, now_ms);
+                if (a_stats.total_tools > 0) {
+                    const act_fk = makeFoldKey(2, li);
+                    const default_act_collapse = (state.activity_group == .collapse and state.detail_level == .compact);
+                    const act_override = if (li < expanded_act_until) null else state.fold_overrides.get(act_fk);
+                    const act_collapsed = act_override orelse default_act_collapse;
+                    if (act_collapsed and li >= expanded_act_until) {
+                        if (tail_pending_seg != null) consumed_pending_thinking = true;
+                        const is_act = (a_stats.any_think_active or a_stats.running > 0);
+                        if (is_act) has_active_shimmer = true;
+                        const raw_hdr = try formatCollapsedActivityHeader(ca, a_stats, false);
+                        const hdr = try truncateUtf8ToWidth(ca, raw_hdr, body_text_w);
+                        const lvl: u8 = if (is_act) 0 else if (a_stats.failed > 0) 2 else 1;
+                        try visual_rows.append(ca, .{
+                            .vkind = .activity_summary,
+                            .turn_num = t.turn_num,
+                            .level = lvl,
+                            .is_active = is_act,
+                            .fold_key = act_fk,
+                            .fold_is_folded = true,
+                            .text = hdr,
+                        });
+                        if (run_end < t.end_li) {
+                            const nxt = lines_slice[run_end];
+                            if (nxt.kind != .paragraph or nxt.text.len > 0) {
+                                try visual_rows.append(ca, .{ .vkind = .blank, .turn_num = t.turn_num });
+                            }
+                        }
+                        li = run_end;
+                        continue;
+                    } else if (li >= expanded_act_until) {
+                        expanded_act_until = run_end;
+                        if (default_act_collapse and act_override == false) {
+                            const raw_hdr = try formatCollapsedActivityHeader(ca, a_stats, true);
+                            const hdr = try truncateUtf8ToWidth(ca, raw_hdr, body_text_w);
+                            const lvl: u8 = if (a_stats.any_think_active or a_stats.running > 0) 0 else if (a_stats.failed > 0) 2 else 1;
+                            try visual_rows.append(ca, .{
+                                .vkind = .activity_summary,
+                                .turn_num = t.turn_num,
+                                .level = lvl,
+                                .is_active = (lvl == 0),
+                                .fold_key = act_fk,
+                                .fold_is_folded = false,
+                                .text = hdr,
+                            });
                         }
                     }
-                    li = run_end;
-                    continue;
-                } else if (li >= expanded_act_until) {
-                    var run_end = li + 1;
-                    while (run_end < t.end_li and isActivityLineKind(lines_slice[run_end].kind)) : (run_end += 1) {}
-                    expanded_act_until = run_end;
                 }
             }
 
@@ -5901,11 +6109,13 @@ fn rebuildVisualRowCache(
                 });
                 if (!folded_think) {
                     const think_w: usize = @max(@as(usize, 8), body_text_w -| 2);
+                    var body_rows: usize = 0;
                     for (lines_slice[li..run_end]) |tln| {
                         const t_owned = try ca.dupe(u8, tln.text);
                         const wrapped = try wrapTextToWidth(ca, t_owned, think_w);
                         for (wrapped) |chunk| {
                             try visual_rows.append(ca, .{ .vkind = .thinking_line, .turn_num = t.turn_num, .text = chunk });
+                            body_rows += 1;
                         }
                     }
                     if (tail_pending_seg != null) {
@@ -5913,7 +6123,17 @@ fn rebuildVisualRowCache(
                         const wrapped_p = try wrapTextToWidth(ca, pend_owned, think_w);
                         for (wrapped_p) |chunk| {
                             try visual_rows.append(ca, .{ .vkind = .thinking_line, .turn_num = t.turn_num, .text = chunk });
+                            body_rows += 1;
                         }
+                    }
+                    if (body_rows > 6) {
+                        try visual_rows.append(ca, .{
+                            .vkind = .thinking_line,
+                            .turn_num = t.turn_num,
+                            .fold_key = think_fk,
+                            .fold_is_folded = false,
+                            .text = "╰─ ▴ collapse thinking",
+                        });
                     }
                 }
                 if (run_end < t.end_li) {
@@ -5944,16 +6164,22 @@ fn rebuildVisualRowCache(
                 const tool_folded = state.fold_overrides.get(tool_fk) orelse default_tool_folded;
                 const expand_outputs = !tool_folded;
                 const name_duped = try ca.dupe(u8, ln.text);
-                const hdr_text = if (!expand_outputs and out_count > 0)
-                    try ca.print("{s} ({d} {s} · Ctrl+O)", .{ name_duped, out_count, if (out_count == 1) "line" else "lines" })
+                const target_label = if (ln.tool_target.len > 0)
+                    try ca.print("{s} ({s})", .{ name_duped, try ca.dupe(u8, ln.tool_target) })
                 else
                     name_duped;
+                const hdr_text = if (st_lvl == 0)
+                    target_label
+                else if (out_count > 0)
+                    try ca.print("{s} · {d} {s}", .{ target_label, out_count, if (out_count == 1) "line" else "lines" })
+                else
+                    target_label;
                 try visual_rows.append(ca, .{
                     .vkind = .tool_header,
                     .turn_num = t.turn_num,
                     .level = st_lvl,
                     .is_active = (st_lvl == 0),
-                    .fold_key = tool_fk,
+                    .fold_key = if (st_lvl != 0 and out_count > 0) tool_fk else null,
                     .fold_is_folded = tool_folded,
                     .text = hdr_text,
                 });
@@ -5965,17 +6191,33 @@ fn rebuildVisualRowCache(
                     else
                         @min(out_count, Layout.normal_tool_preview_lines);
                     const out_w: usize = @max(@as(usize, 8), @as(usize, card_w) -| 6);
+                    var shown_rows: usize = 0;
                     for (lines_slice[li + 1 .. li + 1 + show_limit]) |oln| {
                         const o_owned = try ca.dupe(u8, oln.text);
                         const wrapped = try wrapTextToWidth(ca, o_owned, out_w);
                         for (wrapped) |chunk| {
                             const olinks = try detectLinksInText(ca, state.io_opt, ws_abs, chunk);
                             try visual_rows.append(ca, .{ .vkind = .tool_output, .turn_num = t.turn_num, .text = chunk, .links = olinks });
+                            shown_rows += 1;
                         }
                     }
                     if (!explicit_expanded and state.detail_level != .verbose and out_count > Layout.normal_tool_preview_lines) {
-                        const more_msg = try ca.print("… (+{d} more lines · Ctrl+O)", .{out_count - Layout.normal_tool_preview_lines});
-                        try visual_rows.append(ca, .{ .vkind = .tool_output, .turn_num = t.turn_num, .text = more_msg });
+                        const more_msg = try ca.print("… (+{d} more lines — click to expand)", .{out_count - Layout.normal_tool_preview_lines});
+                        try visual_rows.append(ca, .{
+                            .vkind = .tool_output,
+                            .turn_num = t.turn_num,
+                            .fold_key = tool_fk,
+                            .fold_is_folded = true,
+                            .text = more_msg,
+                        });
+                    } else if (shown_rows > 6) {
+                        try visual_rows.append(ca, .{
+                            .vkind = .tool_output,
+                            .turn_num = t.turn_num,
+                            .fold_key = tool_fk,
+                            .fold_is_folded = false,
+                            .text = "╰─ ▴ collapse",
+                        });
                     }
                 }
 
@@ -5991,17 +6233,18 @@ fn rebuildVisualRowCache(
                 continue;
             }
 
-            // Group B: contiguous .table_row block -> aligned Unicode table
+            // Group B: contiguous .table_row block -> aligned Unicode table with full inline Markdown
             if (ln.kind == .table_row) {
                 var run_end = li + 1;
                 while (run_end < t.end_li and lines_slice[run_end].kind == .table_row) : (run_end += 1) {}
-                const tbl_rows = try formatAlignedTableVisuals(ca, lines_slice[li..run_end], body_text_w);
+                const tbl_rows = try formatAlignedTableVisuals(ca, state.io_opt, ws_abs, lines_slice[li..run_end], body_text_w);
                 for (tbl_rows) |tr| {
                     try visual_rows.append(ca, .{
                         .vkind = if (tr.is_sep) .table_sep else .table_cells,
                         .turn_num = t.turn_num,
                         .level = if (tr.is_header) 0 else 1,
-                        .text = try ca.dupe(u8, tr.text),
+                        .text = if (tr.is_sep) tr.text else "",
+                        .spans = tr.spans,
                     });
                 }
                 li = run_end;
@@ -6134,9 +6377,9 @@ fn rebuildVisualRowCache(
         const is_act = p_stats.any_think_active or state.md.in_thinking;
         if (is_act) has_active_shimmer = true;
         const pend_act_fk = makeFoldKey(2, lines_slice.len);
-        const pend_act_collapsed = state.fold_overrides.get(pend_act_fk) orelse (state.activity_group == .collapse and state.detail_level == .compact);
+        const pend_act_collapsed = state.fold_overrides.get(pend_act_fk) orelse false;
         if (pend_act_collapsed) {
-            const hdr = try truncateUtf8ToWidth(ca, try formatCollapsedActivityHeader(ca, p_stats), body_text_w);
+            const hdr = try truncateUtf8ToWidth(ca, try formatCollapsedActivityHeader(ca, p_stats, false), body_text_w);
             try visual_rows.append(ca, .{
                 .vkind = .activity_summary,
                 .turn_num = total_turns,
@@ -6659,8 +6902,8 @@ fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *vaxis
                     row_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.barStyle() });
                     const icon: []const u8 = switch (vr.level) {
                         0 => " ◐ ",
-                        1 => " ✓ ",
-                        else => " ✕ ",
+                        1 => if (vr.fold_key == null) " ✓ " else if (vr.fold_is_folded) " ▸ ✓ " else " ▾ ✓ ",
+                        else => if (vr.fold_key == null) " ✕ " else if (vr.fold_is_folded) " ▸ ✕ " else " ▾ ✕ ",
                     };
                     const icon_fg = switch (vr.level) {
                         0 => tokens.warn,
@@ -6671,7 +6914,7 @@ fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *vaxis
                         .text = icon,
                         .style = .{ .fg = icon_fg, .bg = tokens.bg_surface, .bold = true },
                     }, .{});
-                    const tmsg = if (vr.level == 0) try fa.print("{s}() running…", .{vr.text}) else vr.text;
+                    const tmsg = if (vr.level == 0) try fa.print("{s}…", .{vr.text}) else vr.text;
                     const hdr_st: vaxis.Style = .{ .fg = tokens.fg_primary, .bg = tokens.bg_surface, .bold = true };
                     if (vr.level == 0) {
                         renderShimmerText(row_win, tmsg, hdr_st, tokens, state.shimmer_enabled, state.shimmer_phase, 0, row_win.gwidth(icon));
@@ -6795,7 +7038,11 @@ fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *vaxis
                         .bg = tokens.bg_surface,
                         .bold = (vr.level == 0),
                     };
-                    _ = body.printSegment(.{ .text = vr.text, .style = t_style }, .{ .row_offset = row, .col_offset = card_x });
+                    if (vr.spans.len > 0) {
+                        try renderWrappedSpansRow(fa, body, win.width, tokens, vr.spans, t_style, row, card_x, hit_opt);
+                    } else {
+                        _ = body.printSegment(.{ .text = vr.text, .style = t_style }, .{ .row_offset = row, .col_offset = card_x });
+                    }
                 },
                 .paragraph => {
                     try renderWrappedSpansRow(fa, body, win.width, tokens, vr.spans, tokens.primaryStyle(), row, card_x, hit_opt);
@@ -7209,18 +7456,18 @@ fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *vaxis
             const help_lines = [16][]const u8{
                 "  ── Keybindings ──",
                 "  Ctrl+P         Toggle Config / Data panel",
-                "  Ctrl+O         Cycle view (compact / normal / verbose)",
                 "  Ctrl+T         Cycle turn fold (auto / all / off)",
                 "  Shift+Tab      Cycle permissions (ask / auto / full-access)",
                 "  Alt+E          Cycle reasoning effort",
                 "  Ctrl+Q         Focus running message queue",
-                "  Click          Toggle turn / thinking / tool fold",
+                "  Click ▸/▾      Expand or collapse Activity / Thinking / Tool",
+                "  Click >        Fold or unfold a turn block",
                 "  Ctrl+Click     Open URL or workspace file / directory",
                 "  ── Slash Commands ──",
                 "  /model         Switch or refresh provider models",
                 "  /thinking      Set reasoning effort level",
                 "  /permissions   Set ask / auto / full-access",
-                "  /context       Inspect 256K window & cache hit telemetry",
+                "  /resume        Resume a saved workspace session",
                 "  /jobs /status  Inspect background jobs or runtime status",
                 "  /compact /new  Run 9-section compact, /fork, or fresh session",
             };
@@ -7569,14 +7816,72 @@ fn wrapCodeTokensToWidth(fa: std.mem.Allocator, toks: []const CodeToken, max_col
     return try rows.toOwnedSlice(fa);
 }
 
+const TABLE_PAD_SPACES_ARR: [128]u8 = @splat(' ');
+const TABLE_PAD_SPACES: []const u8 = &TABLE_PAD_SPACES_ARR;
+
 const FormattedTableRow = struct {
     is_sep: bool,
     is_header: bool,
-    text: []const u8,
+    text: []const u8 = "",
+    spans: []const InlineSpan = &.{},
 };
+
+fn spansDisplayWidth(spans: []const InlineSpan) usize {
+    var total: usize = 0;
+    for (spans) |sp| {
+        if (sp.kind == .link_url) {
+            total += 3 + utf8DisplayWidth(sp.text);
+        } else {
+            total += utf8DisplayWidth(sp.text);
+        }
+    }
+    return total;
+}
+
+fn appendTruncatedTableCellSpans(
+    fa: std.mem.Allocator,
+    out: *std.ArrayList(InlineSpan),
+    cell_spans: []const InlineSpan,
+    target_w: usize,
+) !usize {
+    const cw = spansDisplayWidth(cell_spans);
+    if (cw <= target_w) {
+        for (cell_spans) |sp| try out.append(fa, sp);
+        return cw;
+    }
+    const budget = target_w -| 1;
+    var used: usize = 0;
+    for (cell_spans) |sp| {
+        if (used >= budget) break;
+        const text = if (sp.kind == .link_url) try fa.print(" ({s})", .{sp.text}) else sp.text;
+        const kind: InlineSpanKind = if (sp.kind == .link_url) .link_url else sp.kind;
+        var bpos: usize = 0;
+        while (bpos < text.len) {
+            const sl = std.unicode.utf8ByteSequenceLength(text[bpos]) catch 1;
+            if (bpos + sl > text.len) break;
+            const cp = std.unicode.utf8Decode(text[bpos .. bpos + sl]) catch break;
+            const wcp = codepointDisplayWidth(cp);
+            if (used + wcp > budget) break;
+            used += wcp;
+            bpos += sl;
+        }
+        if (bpos > 0) {
+            if (kind == .link_url) {
+                try out.append(fa, .{ .kind = .plain, .text = text[0..bpos], .uri = sp.uri, .flags = sp.flags });
+            } else {
+                try out.append(fa, .{ .kind = kind, .text = text[0..bpos], .uri = sp.uri, .flags = sp.flags });
+            }
+        }
+        if (bpos < text.len) break;
+    }
+    try out.append(fa, .{ .kind = .plain, .text = "…" });
+    return used + 1;
+}
 
 fn formatAlignedTableVisuals(
     fa: std.mem.Allocator,
+    io_opt: ?std.Io,
+    workspace_abs: []const u8,
     lines: []const RenderedLine,
     max_width: usize,
 ) ![]const FormattedTableRow {
@@ -7584,15 +7889,29 @@ fn formatAlignedTableVisuals(
     var col_widths: [max_cols_supported]usize = @splat(0);
     var num_cols: usize = 0;
 
-    // 1. Measure column display widths across non-separator rows
-    for (lines) |ln| {
-        if (isMarkdownTableSeparator(ln.text)) continue;
-        var cells_it = std.mem.splitScalar(u8, std.mem.trim(u8, ln.text, " \t|"), '|');
+    const ParsedRow = struct {
+        is_sep: bool,
+        cell_spans: [max_cols_supported][]const InlineSpan = @splat(&.{}),
+        raw_text: []const u8 = "",
+    };
+    var parsed_rows = try fa.alloc(ParsedRow, lines.len);
+
+    // 1. Parse inline Markdown inside every cell and measure rendered column widths
+    for (lines, 0..) |ln, r_idx| {
+        if (isMarkdownTableSeparator(ln.text)) {
+            parsed_rows[r_idx] = .{ .is_sep = true, .raw_text = ln.text };
+            continue;
+        }
+        const owned_row = try fa.dupe(u8, ln.text);
+        parsed_rows[r_idx] = .{ .is_sep = false, .raw_text = owned_row };
+        var cells_it = std.mem.splitScalar(u8, std.mem.trim(u8, owned_row, " \t|"), '|');
         var ci: usize = 0;
         while (cells_it.next()) |raw_cell| : (ci += 1) {
             if (ci >= max_cols_supported) break;
             const cell = std.mem.trim(u8, raw_cell, " \t");
-            col_widths[ci] = @max(col_widths[ci], @max(@as(usize, 1), utf8DisplayWidth(cell)));
+            const spans = try enrichSpansWithAutoLinks(fa, io_opt, workspace_abs, try parseInlineMarkdown(fa, cell));
+            parsed_rows[r_idx].cell_spans[ci] = spans;
+            col_widths[ci] = @max(col_widths[ci], @max(@as(usize, 1), spansDisplayWidth(spans)));
         }
         num_cols = @max(num_cols, @min(ci, max_cols_supported));
     }
@@ -7621,8 +7940,8 @@ fn formatAlignedTableVisuals(
 
     var out: std.ArrayList(FormattedTableRow) = .empty;
     var header_seen = false;
-    for (lines) |ln| {
-        if (isMarkdownTableSeparator(ln.text)) {
+    for (parsed_rows) |pr| {
+        if (pr.is_sep) {
             var w: std.Io.Writer.Allocating = .init(fa);
             for (0..num_cols) |ci| {
                 if (ci > 0) try w.writer.writeAll("─┼─");
@@ -7634,37 +7953,19 @@ fn formatAlignedTableVisuals(
 
         const is_hdr = !header_seen;
         header_seen = true;
-        var w: std.Io.Writer.Allocating = .init(fa);
-        var cells_it = std.mem.splitScalar(u8, std.mem.trim(u8, ln.text, " \t|"), '|');
+        var row_spans: std.ArrayList(InlineSpan) = .empty;
         for (0..num_cols) |ci| {
-            if (ci > 0) try w.writer.writeAll(" │ ");
-            const raw_c = cells_it.next() orelse "";
-            const cell = std.mem.trim(u8, raw_c, " \t");
-            const cw = utf8DisplayWidth(cell);
+            if (ci > 0) try row_spans.append(fa, .{ .kind = .plain, .text = " │ " });
             const target_w = col_widths[ci];
-            if (cw <= target_w) {
-                try w.writer.writeAll(cell);
-                for (0..(target_w - cw)) |_| try w.writer.writeByte(' ');
-            } else {
-                // Truncate safely on UTF-8 boundary to target_w - 1 + "…"
-                const budget = target_w -| 1;
-                var used: usize = 0;
-                var bpos: usize = 0;
-                while (bpos < cell.len) {
-                    const sl = std.unicode.utf8ByteSequenceLength(cell[bpos]) catch 1;
-                    if (bpos + sl > cell.len) break;
-                    const cp = std.unicode.utf8Decode(cell[bpos .. bpos + sl]) catch break;
-                    const wcp = codepointDisplayWidth(cp);
-                    if (used + wcp > budget) break;
-                    used += wcp;
-                    bpos += sl;
-                }
-                try w.writer.writeAll(cell[0..bpos]);
-                try w.writer.writeAll("…");
-                for (0..(target_w -| (used + 1))) |_| try w.writer.writeByte(' ');
+            const used = try appendTruncatedTableCellSpans(fa, &row_spans, pr.cell_spans[ci], target_w);
+            var rem = target_w -| used;
+            while (rem > 0) {
+                const chunk = @min(rem, TABLE_PAD_SPACES.len);
+                try row_spans.append(fa, .{ .kind = .plain, .text = TABLE_PAD_SPACES[0..chunk] });
+                rem -= chunk;
             }
         }
-        try out.append(fa, .{ .is_sep = false, .is_header = is_hdr, .text = try w.toOwnedSlice() });
+        try out.append(fa, .{ .is_sep = false, .is_header = is_hdr, .spans = try row_spans.toOwnedSlice(fa) });
     }
     return try out.toOwnedSlice(fa);
 }
@@ -7748,17 +8049,23 @@ fn renderWrappedSpansRow(
     var col = start_col;
     for (spans) |sp| {
         if (col >= max_width) break;
-        var style: vaxis.Style = switch (sp.kind) {
-            .plain => base_style,
-            .bold => .{ .fg = base_style.fg, .bg = base_style.bg, .bold = true },
-            .italic => .{ .fg = base_style.fg, .bg = base_style.bg, .italic = true },
-            .bold_italic => .{ .fg = base_style.fg, .bg = base_style.bg, .bold = true, .italic = true },
-            .code => .{ .fg = if (sp.uri.len > 0) tokens.link else tokens.code_keyword, .bg = tokens.bg_card },
-            .strike => .{ .fg = tokens.fg_muted, .bg = base_style.bg, .strikethrough = true },
-            .link_label => .{ .fg = tokens.link, .bg = base_style.bg, .ul = tokens.link, .ul_style = .single },
-            .link_url => .{ .fg = tokens.fg_muted, .bg = base_style.bg },
+        const is_bold = base_style.bold or sp.flags.bold or sp.kind == .bold or sp.kind == .bold_italic;
+        const is_italic = base_style.italic or sp.flags.italic or sp.kind == .italic or sp.kind == .bold_italic;
+        const is_strike = base_style.strikethrough or sp.flags.strike or sp.kind == .strike;
+        const is_code = sp.flags.code or sp.kind == .code;
+        var style: vaxis.Style = if (is_code) .{
+            .fg = if (sp.uri.len > 0) tokens.link else tokens.code_keyword,
+            .bg = tokens.bg_card,
+            .bold = is_bold,
+            .italic = is_italic,
+            .strikethrough = is_strike,
+        } else switch (sp.kind) {
+            .link_label => .{ .fg = tokens.link, .bg = base_style.bg, .bold = is_bold, .italic = is_italic, .strikethrough = is_strike, .ul = tokens.link, .ul_style = .single },
+            .link_url => .{ .fg = tokens.fg_muted, .bg = base_style.bg, .bold = is_bold, .italic = is_italic, .strikethrough = is_strike },
+            .strike => .{ .fg = tokens.fg_muted, .bg = base_style.bg, .bold = is_bold, .italic = is_italic, .strikethrough = true },
+            else => .{ .fg = base_style.fg, .bg = base_style.bg, .bold = is_bold, .italic = is_italic, .strikethrough = is_strike },
         };
-        if (sp.uri.len > 0 and sp.kind == .code) {
+        if (sp.uri.len > 0 and is_code) {
             style.ul = tokens.link;
             style.ul_style = .single;
         }
@@ -8455,7 +8762,7 @@ test "renderFrame: rich Markdown layout, code syntax colors, and aligned table" 
     try std.testing.expect((try findRowContaining(gpa, screen, "1    │ 2")) != null);
 }
 
-test "renderFrame: default-collapsed activity and tool blocks cycle via Ctrl+O" {
+test "renderFrame: tui.view presets (compact/normal/verbose), tool (target) headers, and Ctrl+O removed" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var h = try TestRenderHarness.init(gpa, io, 80, 28);
@@ -8468,43 +8775,40 @@ test "renderFrame: default-collapsed activity and tool blocks cycle via Ctrl+O" 
     try h.state.md.feedThinking(gpa, "secret thought 1\nsecret thought 2\n");
     h.state.md.clock_override_ms = 2400;
     try handleRpcEvent(gpa, &h.state, &h.client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"turn_stats\",\"prompt_tokens\":100,\"completion_tokens\":20,\"reasoning_tokens\":31}}");
-    try handleRpcEvent(gpa, &h.state, &h.client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"tool_start\",\"call_id\":\"c1\",\"name\":\"bash\"}}");
-    try handleRpcEvent(gpa, &h.state, &h.client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"tool_end\",\"call_id\":\"c1\",\"name\":\"bash\",\"is_error\":false,\"content\":\"L1\\nL2\\nL3\\nL4\\nL5\"}}");
+    try handleRpcEvent(gpa, &h.state, &h.client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"tool_start\",\"call_id\":\"c1\",\"name\":\"bash\",\"args_summary\":\"git status\"}}");
+    try handleRpcEvent(gpa, &h.state, &h.client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"tool_end\",\"call_id\":\"c1\",\"name\":\"bash\",\"args_summary\":\"git status\",\"is_error\":false,\"content\":\"L1\\nL2\\nL3\\nL4\\nL5\"}}");
     try h.state.md.feedText(gpa, "Done.\n");
 
-    // 1. Default compact + collapse: single activity summary showing cmd count, thinking duration & tokens
+    // 1. Default compact + collapse: single activity summary; Ctrl+O is removed and leaves view unchanged
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 'o', .mods = .{ .ctrl = true } });
+    try std.testing.expectEqual(ViewMode.compact, h.state.view_mode);
     try h.render();
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ Activity · ran 1 cmd · thought 1.4s (31 tok)")) != null);
+    try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "Ctrl+O"));
     try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "secret thought 1"));
     try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "L1"));
 
-    // 2. Ctrl+O -> normal: separate thinking header with duration/tok (still folded) + 3 tool lines + "+2 more lines"
-    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 'o', .mods = .{ .ctrl = true } });
-    try std.testing.expectEqual(ViewMode.normal, h.state.view_mode);
-    try std.testing.expectEqual(DetailLevel.normal, h.state.detail_level);
+    // 2. normal preset: bash (git status) header + 3 tool lines + clickable expand hint
+    syncViewSubModes(&h.state, .normal);
     try h.render();
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "◇ Thinking · 1.4s · 31 tok · 2 lines · Ctrl+O")) != null);
-    try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "secret thought 1"));
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ ◇ Thinking · 1.4s · 31 tok · 2 lines")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "bash (git status) · 5 lines")) != null);
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "L1")) != null);
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "L3")) != null);
     try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "L4"));
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "+2 more lines")) != null);
 
-    // 3. Ctrl+O -> verbose: full thinking + header duration/tok + all 5 tool lines
-    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 'o', .mods = .{ .ctrl = true } });
-    try std.testing.expectEqual(ViewMode.verbose, h.state.view_mode);
-    try std.testing.expectEqual(DetailLevel.verbose, h.state.detail_level);
+    // 3. verbose preset: full thinking + header duration/tok + all 5 tool lines
+    syncViewSubModes(&h.state, .verbose);
     try h.render();
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "◇ Thinking · 1.4s · 31 tok")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▾ ◇ Thinking · 1.4s · 31 tok")) != null);
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "secret thought 1")) != null);
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "secret thought 2")) != null);
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "L1")) != null);
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "L5")) != null);
 
-    // 4. Ctrl+O -> wraps back to compact (collapsed activity again)
-    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 'o', .mods = .{ .ctrl = true } });
-    try std.testing.expectEqual(ViewMode.compact, h.state.view_mode);
-    try std.testing.expectEqual(DetailLevel.compact, h.state.detail_level);
+    // 4. back to compact
+    syncViewSubModes(&h.state, .compact);
     try h.render();
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ Activity · ran 1 cmd")) != null);
 }
@@ -8875,8 +9179,8 @@ test "activity_group modes collapse semantic categories, separate, and expand cl
     // 2. separate: displays separate ◇ Thinking + individual tool headers
     h.state.activity_group = .separate;
     try h.render();
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "◇ Thinking · 1.1s · 15 tok · 1 lines · Ctrl+O")) != null);
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "read (1 line · Ctrl+O)")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ ◇ Thinking · 1.1s · 15 tok · 1 lines")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "read · 1 line")) != null);
 
     // 3. expand: shows thinking body and tool outputs even at compact detail_level
     h.state.activity_group = .expand;
@@ -8924,7 +9228,7 @@ test "RGB shimmer sweeps active header when enabled and respects NO_COLOR and sh
     try std.testing.expect(!h_nc.state.shimmer_active.load(.acquire));
 }
 
-test "VisualRowCache hits on scroll/phase updates and invalidates on empty-output tool_end, Ctrl+O, Ctrl+T, resize, and reset" {
+test "VisualRowCache hits on scroll/phase updates and invalidates on empty-output tool_end, Ctrl+T, resize, and reset" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var h = try TestRenderHarness.init(gpa, io, 80, 24);
@@ -8942,34 +9246,30 @@ test "VisualRowCache hits on scroll/phase updates and invalidates on empty-outpu
     try std.testing.expectEqual(@as(usize, 1), h.state.row_cache.misses);
     try std.testing.expectEqual(@as(usize, 1), h.state.row_cache.hits);
 
-    // Empty-output tool_end MUST invalidate cache via content_generation
+    // Empty-output tool_end MUST invalidate cache via committed_generation
     try h.state.md.appendToolEndWithId(gpa, "c_empty", "read", false, "");
     try h.render();
     try std.testing.expectEqual(@as(usize, 2), h.state.row_cache.misses);
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ Activity · read 1 file")) != null);
 
-    // Ctrl+O & Ctrl+T invalidate cache
-    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 'o', .mods = .{ .ctrl = true } });
-    try h.render();
-    try std.testing.expectEqual(@as(usize, 3), h.state.row_cache.misses);
-
+    // Ctrl+T invalidates cache
     try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 't', .mods = .{ .ctrl = true } });
     try h.render();
-    try std.testing.expectEqual(@as(usize, 4), h.state.row_cache.misses);
+    try std.testing.expectEqual(@as(usize, 3), h.state.row_cache.misses);
 
     // Width resize invalidates cache
     try h.vx.resize(gpa, &h.out.writer, .{ .rows = 24, .cols = 64, .x_pixel = 0, .y_pixel = 0 });
     try h.render();
-    try std.testing.expectEqual(@as(usize, 5), h.state.row_cache.misses);
+    try std.testing.expectEqual(@as(usize, 4), h.state.row_cache.misses);
 
     // /new reset invalidates cache cleanly
     h.state.md.reset(gpa);
     try h.render();
-    try std.testing.expectEqual(@as(usize, 6), h.state.row_cache.misses);
+    try std.testing.expectEqual(@as(usize, 5), h.state.row_cache.misses);
     try std.testing.expectEqual(@as(usize, 0), h.state.row_cache.rows.len);
 }
 
-test "mouse click-to-fold toggles local activity and turn folding and sets hover pointer shape" {
+test "mouse click-to-fold toggles local activity and turn folding symmetrically and sets hover pointer shape" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var h = try TestRenderHarness.init(gpa, io, 90, 28);
@@ -8978,8 +9278,8 @@ test "mouse click-to-fold toggles local activity and turn folding and sets hover
 
     try h.state.md.appendUserMessage(gpa, "foldable turn prompt");
     try h.state.md.feedThinking(gpa, "inner thought body\n");
-    try h.state.md.appendToolStart(gpa, "read");
-    try h.state.md.appendToolEnd(gpa, "read", false, "line one content");
+    try h.state.md.appendToolStartWithTarget(gpa, "", "read", "src/tui.zig");
+    try h.state.md.appendToolEndWithTarget(gpa, "", "read", "src/tui.zig", false, "line one content");
     try h.state.md.feedText(gpa, "Turn reply line\n");
     try h.render();
 
@@ -9003,7 +9303,7 @@ test "mouse click-to-fold toggles local activity and turn folding and sets hover
     });
     try std.testing.expect(!h.state.hover_pointer);
 
-    // 2. Left click on activity header expands it locally without changing global view_mode
+    // 2. Left click on activity header expands it AND keeps clickable `▾ Activity` header + child `read (src/tui.zig)`
     try handleMouseEvent(gpa, &h.vx, &h.state, .{
         .col = 4,
         .row = @intCast(act_row),
@@ -9013,10 +9313,11 @@ test "mouse click-to-fold toggles local activity and turn folding and sets hover
     });
     try std.testing.expectEqual(ViewMode.compact, h.state.view_mode);
     try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▾ Activity")) != null);
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "◇ Thinking")) != null);
 
-    // 3. Click on tool header expands tool output locally
-    const tool_row = (try findRowContaining(gpa, &h.vx.screen, "read (1 line")).?;
+    // 3. Click on tool header expands tool output locally (`▾ ✓ read (src/tui.zig)`)
+    const tool_row = (try findRowContaining(gpa, &h.vx.screen, "read (src/tui.zig) · 1 line")).?;
     try handleMouseEvent(gpa, &h.vx, &h.state, .{
         .col = 4,
         .row = @intCast(tool_row),
@@ -9026,6 +9327,19 @@ test "mouse click-to-fold toggles local activity and turn folding and sets hover
     });
     try h.render();
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "line one content")) != null);
+
+    // 3b. Click `▾ Activity` parent header collapses whole activity group symmetrically in 1 click
+    const act_exp_row = (try findRowContaining(gpa, &h.vx.screen, "▾ Activity")).?;
+    try handleMouseEvent(gpa, &h.vx, &h.state, .{
+        .col = 4,
+        .row = @intCast(act_exp_row),
+        .button = .left,
+        .mods = .{},
+        .type = .press,
+    });
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ Activity")) != null);
+    try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "line one content"));
 
     // 4. Click on user prompt row folds/unfolds the turn
     const user_row = (try findRowContaining(gpa, &h.vx.screen, "foldable turn prompt")).?;
@@ -9383,4 +9697,77 @@ test "VisualRowCache incremental tail avoids full rebuild during intra-line stre
     try h.render();
     try std.testing.expectEqual(@as(usize, 2), h.state.row_cache.misses);
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "tok9 end")) != null);
+}
+
+test "nested inline Markdown and styled tables render *这是`test`* and | **k** | *这是`v`* | cleanly" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. Direct nested inline spans: `*这是\`test\`*` -> italic "这是" + italic&code "test"
+    const s1 = try parseInlineMarkdown(gpa, "*这是`test`*");
+    defer gpa.free(s1);
+    try std.testing.expectEqual(@as(usize, 2), s1.len);
+    try std.testing.expectEqual(InlineSpanKind.italic, s1[0].kind);
+    try std.testing.expect(s1[0].flags.italic);
+    try std.testing.expectEqual(InlineSpanKind.code, s1[1].kind);
+    try std.testing.expect(s1[1].flags.italic and s1[1].flags.code);
+
+    // 2. `* 这是\`test\`*` classified as paragraph (NOT bullet_list), while `* see *em*` stays bullet_list
+    try std.testing.expectEqual(LineKind.paragraph, classifyMarkdownLine("* 这是`test`*"));
+    try std.testing.expectEqual(LineKind.bullet_list, classifyMarkdownLine("* see *em*"));
+
+    // 3. Rendered frame: both paragraph `* 这是\`test\`*` and table `| **k** | *这是\`v\`* |` render without raw markers
+    var h = try TestRenderHarness.init(gpa, io, 80, 24);
+    defer h.deinit();
+    const tokens = themeTokens(.dark);
+
+    try h.state.md.appendUserMessage(gpa, "nested md");
+    try h.state.md.feedText(gpa, "* 这是`test`*\n\n| **Key** | *Value* |\n| --- | --- |\n| **k** | *这是`v`* |\n");
+    try h.render();
+
+    const p_row = (try findRowContaining(gpa, &h.vx.screen, "这是test")).?;
+    const p_txt = try extractRowText(gpa, &h.vx.screen, p_row);
+    defer gpa.free(p_txt);
+    try std.testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, p_txt, "*"));
+    try std.testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, p_txt, "`"));
+    const p_code_cell = (try findCellAtText(gpa, &h.vx.screen, p_row, "test")).?;
+    try std.testing.expect(p_code_cell.style.italic);
+    try std.testing.expectEqual(tokens.bg_card, p_code_cell.style.bg);
+
+    const t_row = (try findRowContaining(gpa, &h.vx.screen, "这是v")).?;
+    const t_txt = try extractRowText(gpa, &h.vx.screen, t_row);
+    defer gpa.free(t_txt);
+    try std.testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, t_txt, "**"));
+    try std.testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, t_txt, "*"));
+    try std.testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, t_txt, "`"));
+    const t_k_cell = (try findCellAtText(gpa, &h.vx.screen, t_row, "k")).?;
+    try std.testing.expect(t_k_cell.style.bold);
+    const t_v_cell = (try findCellAtText(gpa, &h.vx.screen, t_row, "v")).?;
+    try std.testing.expect(t_v_cell.style.italic);
+    try std.testing.expectEqual(tokens.bg_card, t_v_cell.style.bg);
+}
+
+test "expanded long tool/thinking block renders clickable bottom collapse footer" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var h = try TestRenderHarness.init(gpa, io, 80, 28);
+    defer h.deinit();
+
+    try h.state.md.appendUserMessage(gpa, "long output");
+    try h.state.md.appendToolStartWithTarget(gpa, "c9", "bash", "seq 1 8");
+    try h.state.md.appendToolEndWithTarget(gpa, "c9", "bash", "seq 1 8", false, "R1\nR2\nR3\nR4\nR5\nR6\nR7\nR8");
+    syncViewSubModes(&h.state, .verbose);
+    try h.render();
+
+    const foot_row = (try findRowContaining(gpa, &h.vx.screen, "╰─ ▴ collapse")).?;
+    try handleMouseEvent(gpa, &h.vx, &h.state, .{
+        .col = 8,
+        .row = @intCast(foot_row),
+        .button = .left,
+        .mods = .{},
+        .type = .press,
+    });
+    try h.render();
+    try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "R1"));
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ ✓ bash (seq 1 8) · 8 lines")) != null);
 }
