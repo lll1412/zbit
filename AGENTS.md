@@ -4,7 +4,7 @@ This directory contains `zbit`, a high-performance Zig `0.17.1` coding agent har
 All changes MUST obey the architectural invariants below, enforced mechanically by `zig build check-arch`.
 See [docs/DESIGN.md](docs/DESIGN.md) for the full architecture specification, protocol contracts, and confirmed ADRs.
 
-## 1. Strictly Acyclic 10-File Architecture (`src/`)
+## 1. Strictly Acyclic 10-File Core Architecture & TUI Facade (`src/`)
 
 Allowed internal imports (reverse imports and cycles are forbidden):
 - `mem.zig` -> `(none; std / builtin only)`
@@ -15,15 +15,27 @@ Allowed internal imports (reverse imports and cycles are forbidden):
 - `ext.zig` -> `net.zig`, `mem.zig`
 - `agent.zig` -> `llm.zig`, `tools.zig`, `ext.zig`, `store.zig`, `mem.zig`
 - `serve.zig` -> `agent.zig`, `store.zig`, `net.zig`, `mem.zig`
-- `tui.zig` -> `serve.zig`, `mem.zig`, `vaxis` (**NEVER** `agent.zig`, `llm.zig`, `tools.zig`, `ext.zig`, `store.zig`, `net.zig`)
+- `tui.zig` -> `serve.zig`, `mem.zig`, `vaxis`, and internal `tui/*.zig` (**NEVER** `agent.zig`, `llm.zig`, `tools.zig`, `ext.zig`, `store.zig`, `net.zig`)
 - `main.zig` -> `tui.zig`, `serve.zig`, `agent.zig`, `ext.zig`, `tools.zig`, `llm.zig`, `store.zig`, `net.zig`, `mem.zig`, `vaxis`
 
-## 2. File Layout & `pub` Boundary
+Encapsulated `src/tui/*.zig` submodules (behind the `src/tui.zig` facade; external modules must NEVER import `tui/*.zig` directly):
+- `tui/theme.zig` -> `(std, vaxis only)`
+- `tui/markdown.zig` -> `theme.zig`
+- `tui/composer.zig` -> `theme.zig`
+- `tui/state.zig` -> `theme.zig`, `markdown.zig`, `composer.zig`, `vaxis`
+- `tui/rpc.zig` -> `../serve.zig`, `theme.zig`, `markdown.zig`, `composer.zig`, `state.zig`
+- `tui/layout.zig` -> `../mem.zig`, `theme.zig`, `markdown.zig`, `composer.zig`, `state.zig`
+- `tui/input.zig` -> `vaxis`, `../serve.zig`, `theme.zig`, `markdown.zig`, `composer.zig`, `state.zig`, `rpc.zig`
+- `tui/render.zig` -> `vaxis`, `theme.zig`, `markdown.zig`, `composer.zig`, `state.zig`, `layout.zig`
+- `tui/tests.zig` -> `vaxis`, `../mem.zig`, `../serve.zig`, and `tui/*` implementation submodules (no dependency on `../tui.zig`)
 
-- Every file in `src/` starts with a module boundary header and organizes sections with:
+## 2. File Layout, AST Arch Gate & `pub` Boundary
+
+- `check_arch.zig` parses all `.zig` files recursively under `src/` with `std.zig.Ast` (`19` registered modules: 10 top-level + 9 `tui/*.zig`), failing on any unregistered `.zig` file, forbidden `@import`, top-level `pub` after `§ 2`, or banned API token sequences.
+- Every top-level file in `src/` starts with a module boundary header and organizes sections with:
   `// ════════════════ § 1 公共 API ════════════════`
   `// ════════════════ § 2 ... ════════════════`
-- Top-level `pub ` declarations are **ONLY** allowed in `§ 1 公共 API`. No top-level `pub ` may appear after `§ 2` begins.
+- In top-level `src/*.zig` files, top-level `pub ` declarations are **ONLY** allowed in `§ 1 公共 API`. No top-level `pub ` may appear after `§ 2` begins.
 - Every cross-module slice or pointer parameter/return must document ownership (`borrowed_in_cb`, `copied_by_callee`, `owned_transfer`, or `immutable_shared`).
 
 ## 3. Zig 0.17.1 & 5-Tier Memory Rules

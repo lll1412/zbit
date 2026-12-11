@@ -14,7 +14,7 @@ Full architecture specification, protocol contracts, and post-v12 Architecture D
 6. `ext.zig` — Trust/policy gate (`ask`/`auto`/`full_access`), two-tier config merge, rule hooks, `SKILL.md` index & on-demand loader
 7. `agent.zig` — Single-writer Session actor (`Io.Group.concurrent`), WAL turn state machine, context governance, `LoopGuard`
 8. `serve.zig` — JSON-RPC 2.0 server & client (`UnixSocketPair`, stdio, headless)
-9. `tui.zig` — `libvaxis` terminal client + ANSI sanitizer (`serve.Client` only)
+9. `tui.zig` + `tui/*.zig` — `libvaxis` terminal client facade (`theme`, `markdown`, `composer`, `state`, `rpc`, `layout`, `input`, `render`, `tests`) (`serve.Client` only; enforced across 19 modules by AST-level `zig build check-arch`)
 10. `main.zig` — CLI dispatch, trust/handshake sequencing, `UnixSocketPair` TUI launch
 
 ## Documentation, Tests & Benchmarks
