@@ -22,6 +22,7 @@ const SlashCommandSpec = comp.SlashCommandSpec;
 const BUILTIN_SLASH_COMMANDS = comp.BUILTIN_SLASH_COMMANDS;
 const ParsedSlashCommand = comp.ParsedSlashCommand;
 const resolveSlashCommand = comp.resolveSlashCommand;
+const unknownSlashCommandName = comp.unknownSlashCommandName;
 const filterSlashCommands = comp.filterSlashCommands;
 const deleteComposerAtCursor = comp.deleteComposerAtCursor;
 const findActiveAtQuery = comp.findActiveAtQuery;
@@ -186,7 +187,10 @@ pub fn handleKeyPress(
         state.setNotice("Press Ctrl+C again to quit");
         return;
     }
-    state.ctrl_c_armed = false;
+    if (state.ctrl_c_armed) {
+        state.ctrl_c_armed = false;
+        state.clearNoticeIf("Press Ctrl+C again to quit");
+    }
 
     // Priority modal capture 1: ask_user_question modal
     if (state.pending_question != null) {
@@ -1082,7 +1086,10 @@ pub fn handleKeyPress(
         }
         return;
     }
-    state.esc_count = 0;
+    if (state.esc_count > 0) {
+        state.esc_count = 0;
+        state.clearNoticeIf("Press Esc again to rewind");
+    }
 
     if (key.matches(vaxis.Key.backspace, .{})) {
         const at_open = isAtPopupOpen(state);
@@ -1254,6 +1261,19 @@ pub fn handleKeyPress(
             try executeSlashCommand(l0, vx, tty_w, client, state, slash);
         } else if (try tryExecuteCustomSlashCommand(l0, client, state, text)) {
             // expanded custom prompt dispatched or queued
+        } else if (unknownSlashCommandName(text)) |bad_name| {
+            // Typo guard: never silently send `/typo` to the model. Second Enter on the same text sends it.
+            const h = std.hash.Wyhash.hash(0x2f, text);
+            if (state.unknown_slash_confirm_hash != h) {
+                state.unknown_slash_confirm_hash = h;
+                var nb: [96]u8 = undefined;
+                const msg = std.fmt.bufPrint(&nb, "unknown command /{s} · Enter again to send as text", .{bad_name[0..@min(bad_name.len, 24)]}) catch "unknown command · Enter again to send as text";
+                state.setNotice(msg);
+                state.slash_popup_dismissed = true;
+                return;
+            }
+            state.unknown_slash_confirm_hash = 0;
+            try submitOrQueuePrompt(l0, client, state, text);
         } else {
             try submitOrQueuePrompt(l0, client, state, text);
         }

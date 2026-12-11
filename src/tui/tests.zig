@@ -2661,3 +2661,181 @@ test "TUI multi-provider hydration, Config panel provider cycling, and slash-saf
     try std.testing.expect(std.mem.indexOf(u8, reqs, "\"provider\":\"local\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, reqs, "\"model\":\"openai/gpt-6.2-astra\"") != null);
 }
+
+// ════════════════ Terminal UX: responsive status bar, slash typo guard ════════════════
+
+const planStatusBar = render.planStatusBar;
+const StatusMidVariant = render.StatusMidVariant;
+const unknownSlashCommandName = comp.unknownSlashCommandName;
+
+fn expectStatusPlanFits(width: u16, plan: render.StatusBarPlan) !void {
+    const lw = utf8DisplayWidth(plan.left);
+    const rw = utf8DisplayWidth(plan.right);
+    const mw = utf8DisplayWidth(plan.mid);
+    try std.testing.expect(lw <= width);
+    if (rw > 0) {
+        try std.testing.expect(plan.right_col + rw <= width);
+        try std.testing.expect(lw < plan.right_col); // at least one column between left and right
+    }
+    if (mw > 0) {
+        try std.testing.expect(plan.mid_col >= lw + 1);
+        if (rw > 0) try std.testing.expect(plan.mid_col + mw < plan.right_col);
+        try std.testing.expect(plan.mid_col + mw <= width);
+    }
+}
+
+test "planStatusBar degrades by display width without overlapping segments" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const fa = arena.allocator();
+    const left = [_][]const u8{
+        " qwen4/qwen4-35b-a3b · high · auto",
+        " qwen4/qwen4-35b-a3b · auto",
+        " qwen4/qwen4-35b-a3b",
+    };
+    const right = [_][]const u8{
+        "ctx 3.1k/262k · cache 99% · 468 tok/s ",
+        "ctx 3.1k/262k · cache 99% ",
+        "ctx 3.1k/262k ",
+        "",
+    };
+    var w: u16 = 20;
+    while (w <= 160) : (w += 1) {
+        const plan = try planStatusBar(fa, w, &left, &right, &.{});
+        try expectStatusPlanFits(w, plan);
+        const with_notice = try planStatusBar(fa, w, &left, &right, &.{.{ .text = "Press Ctrl+C again to quit" }});
+        try expectStatusPlanFits(w, with_notice);
+    }
+
+    // Wide: everything shown, right segment flush with the right edge (display width, not bytes).
+    const wide = try planStatusBar(fa, 100, &left, &right, &.{});
+    try std.testing.expectEqualStrings(left[0], wide.left);
+    try std.testing.expectEqualStrings(right[0], wide.right);
+    try std.testing.expectEqual(@as(usize, 100), wide.right_col + utf8DisplayWidth(wide.right));
+
+    // 60 cols: effort dropped before model/permission collide with ctx.
+    const mid60 = try planStatusBar(fa, 60, &left, &right, &.{});
+    try std.testing.expectEqualStrings(left[1], mid60.left);
+    try std.testing.expect(std.mem.startsWith(u8, mid60.right, "ctx "));
+
+    // Transient notice wins over secondary telemetry instead of being truncated.
+    const n100 = try planStatusBar(fa, 100, &left, &right, &.{.{ .text = "Press Ctrl+C again to quit" }});
+    try std.testing.expectEqualStrings("Press Ctrl+C again to quit", n100.mid);
+    const n80 = try planStatusBar(fa, 80, &left, &right, &.{.{ .text = "Press Ctrl+C again to quit" }});
+    try std.testing.expectEqualStrings("Press Ctrl+C again to quit", n80.mid);
+
+    // Scroll hint: long form only when nothing must be dropped; short form keeps telemetry.
+    const scrolled = [_]StatusMidVariant{
+        .{ .text = "↑ scrolled · PgDn/wheel", .max_degrade = 0 },
+        .{ .text = "↑ scrolled" },
+        .{ .text = "↑" },
+    };
+    const s80 = try planStatusBar(fa, 80, &left, &right, &scrolled);
+    try std.testing.expectEqualStrings("↑ scrolled", s80.mid);
+    const s120 = try planStatusBar(fa, 120, &left, &right, &scrolled);
+    try std.testing.expectEqualStrings("↑ scrolled · PgDn/wheel", s120.mid);
+    try std.testing.expectEqualStrings(right[0], s120.right);
+
+    // Stale (low-priority) notice only uses spare room: never displaces telemetry, never truncated.
+    const stale = [_]StatusMidVariant{.{ .text = "models refreshed", .max_degrade = 0 }};
+    const st100 = try planStatusBar(fa, 100, &left, &right, &stale);
+    try std.testing.expectEqualStrings("models refreshed", st100.mid);
+    const st80 = try planStatusBar(fa, 80, &left, &right, &stale);
+    try std.testing.expectEqualStrings("", st80.mid);
+    try std.testing.expectEqualStrings(right[0], st80.right);
+
+    // Very narrow: truncated model only.
+    const tiny = try planStatusBar(fa, 12, &left, &right, &.{});
+    try std.testing.expect(utf8DisplayWidth(tiny.left) <= 12);
+    try std.testing.expectEqualStrings("", tiny.right);
+}
+
+test "renderFrame status bar keeps Ctrl+C quit notice whole at 80 cols and never overlaps at 60" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var h = try TestRenderHarness.init(gpa, io, 80, 24);
+    defer h.deinit();
+    h.state.setNotice("Press Ctrl+C again to quit");
+    try h.render();
+    try std.testing.expectEqual(@as(?u16, 23), try findRowContaining(gpa, &h.vx.screen, "Press Ctrl+C again to quit"));
+
+    var h60 = try TestRenderHarness.init(gpa, io, 60, 20);
+    defer h60.deinit();
+    try h60.render();
+    const row = try extractRowText(gpa, &h60.vx.screen, 19);
+    defer gpa.free(row);
+    try std.testing.expect(std.mem.indexOf(u8, row, "ctx ") != null);
+    // left segment ends before right segment begins (no glued "…ctx")
+    const ctx_idx = std.mem.indexOf(u8, row, "ctx ").?;
+    try std.testing.expect(ctx_idx > 0 and row[ctx_idx - 1] == ' ');
+}
+
+test "unknownSlashCommandName flags typos but never paths, builtins, or aliases" {
+    try std.testing.expectEqualStrings("nosuchcmd", unknownSlashCommandName("/nosuchcmd hello").?);
+    try std.testing.expectEqualStrings("modle", unknownSlashCommandName("  /modle  ").?);
+    try std.testing.expect(unknownSlashCommandName("/model qwen") == null);
+    try std.testing.expect(unknownSlashCommandName("/exit") == null); // alias
+    try std.testing.expect(unknownSlashCommandName("/etc/hosts 是什么") == null);
+    try std.testing.expect(unknownSlashCommandName("/tmp/a.py") == null);
+    try std.testing.expect(unknownSlashCommandName("/") == null);
+    try std.testing.expect(unknownSlashCommandName("/123") == null);
+    try std.testing.expect(unknownSlashCommandName("hello /nosuch") == null);
+    try std.testing.expect(unknownSlashCommandName("/运行 seq") == null);
+}
+
+test "Enter on an unknown /command keeps the draft and warns; second Enter sends it" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var h = try TestRenderHarness.init(gpa, io, 80, 24);
+    defer h.deinit();
+
+    // Running turn + follow_up mode: the confirmed send is queued locally (no live socket needed).
+    h.state.is_running = true;
+    h.state.queue.default_mode = .follow_up;
+    try h.state.composer.appendSlice(gpa, "/nosuchcmd hello");
+    h.state.cursor = h.state.composer.items.len;
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.enter });
+    try std.testing.expectEqualStrings("/nosuchcmd hello", h.state.composer.items);
+    try std.testing.expect(std.mem.indexOf(u8, h.state.notice(), "unknown command /nosuchcmd") != null);
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "unknown command /nosuchcmd")) != null);
+
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.enter });
+    try std.testing.expectEqual(@as(usize, 0), h.state.composer.items.len);
+    try std.testing.expectEqual(@as(u64, 0), h.state.unknown_slash_confirm_hash);
+    try std.testing.expectEqualStrings("queued while running", h.state.notice());
+}
+
+test "Help tab lists core compose keys first" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var h = try TestRenderHarness.init(gpa, io, 100, 32);
+    defer h.deinit();
+    h.state.panel.open = true;
+    h.state.panel.tab = .help;
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "── Compose ──")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Shift+Enter")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Interrupt running turn")) != null);
+}
+
+test "disarming Ctrl+C / Esc confirmations clears their stale prompt" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var h = try TestRenderHarness.init(gpa, io, 80, 24);
+    defer h.deinit();
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 'c', .mods = .{ .ctrl = true } });
+    try std.testing.expect(h.state.ctrl_c_armed);
+    try std.testing.expectEqualStrings("Press Ctrl+C again to quit", h.state.notice());
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 'a', .text = "a" });
+    try std.testing.expect(!h.state.ctrl_c_armed);
+    try std.testing.expectEqualStrings("", h.state.notice());
+    try std.testing.expect(!h.state.should_quit);
+
+    h.state.composer.clearRetainingCapacity();
+    h.state.cursor = 0;
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.escape });
+    try std.testing.expectEqualStrings("Press Esc again to rewind", h.state.notice());
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 'b', .text = "b" });
+    try std.testing.expectEqualStrings("", h.state.notice());
+}

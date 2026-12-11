@@ -538,7 +538,11 @@ pub const TuiAppState = struct {
     in_paste: bool = false,
     notice_buf: [96]u8 = @splat(0),
     notice_len: usize = 0,
+    /// Monotonic ms when the current notice was set (0 = unknown → treated as fresh).
+    notice_set_ms: i64 = 0,
     esc_count: u8 = 0,
+    /// Hash of a submitted `/unknown` draft awaiting confirmation (0 = none).
+    unknown_slash_confirm_hash: u64 = 0,
     ctrl_c_armed: bool = false,
     should_quit: bool = false,
     needs_full_refresh: bool = false,
@@ -958,6 +962,20 @@ pub const TuiAppState = struct {
         const len = @min(msg.len, self.notice_buf.len);
         @memcpy(self.notice_buf[0..len], msg[0..len]);
         self.notice_len = len;
+        self.notice_set_ms = if (self.io_opt) |io| nowTuiMs(io) else 0;
+    }
+
+    /// Clears the notice only if it still shows `msg` (e.g. a stale "press again" prompt).
+    pub fn clearNoticeIf(self: *TuiAppState, msg: []const u8) void {
+        if (std.mem.eql(u8, self.notice(), msg)) self.notice_len = 0;
+    }
+
+    /// Fresh notices (just set, or an armed Ctrl+C / Esc confirmation) may displace status telemetry.
+    pub fn noticeIsFresh(self: *const TuiAppState) bool {
+        if (self.ctrl_c_armed or self.esc_count > 0) return true;
+        const io = self.io_opt orelse return true;
+        if (self.notice_set_ms == 0) return true;
+        return (nowTuiMs(io) - self.notice_set_ms) < Layout.notice_fresh_ms;
     }
 
     pub fn notice(self: *const TuiAppState) []const u8 {

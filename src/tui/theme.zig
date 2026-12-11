@@ -286,6 +286,8 @@ pub const ListViewport = struct {
 pub const Layout = struct {
     pub const min_width: u16 = 20;
     pub const min_height: u16 = 4;
+    /// How long a status-bar notice may displace telemetry before yielding to it.
+    pub const notice_fresh_ms: i64 = 5000;
     pub const top_bar_rows: u16 = 0;
     pub const bottom_bar_rows: u16 = 1;
     pub const composer_rows: u16 = 1;

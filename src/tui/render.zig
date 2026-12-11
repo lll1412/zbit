@@ -117,60 +117,68 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
     const bot_y: i17 = @intCast(win.height - Layout.bottom_bar_rows);
     const bot_bar = win.child(.{ .x_off = 0, .y_off = bot_y, .width = win.width, .height = Layout.bottom_bar_rows });
     bot_bar.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.barStyle() });
-    const show_prov_prefix = state.providers.items.len > 1 or
-        (state.activeProvider().len > 0 and !std.mem.eql(u8, state.activeProvider(), "default"));
-    const bot_left = if (show_prov_prefix)
-        try fa.print(" {s}/{s} · {s} · {s}", .{
-            state.activeProvider(),
-            state.activeModel(),
-            state.activeEffortStr(),
-            state.panel.currentPerm(),
-        })
-    else
-        try fa.print(" {s} · {s} · {s}", .{
-            state.activeModel(),
-            state.activeEffortStr(),
-            state.panel.currentPerm(),
-        });
-    _ = bot_bar.printSegment(.{ .text = bot_left, .style = tokens.barStyle() }, .{});
-
-    var ptok_buf: [24]u8 = undefined;
-    var wtok_buf: [24]u8 = undefined;
-    const bot_right = if (state.prompt_tokens > 0)
-        try fa.print("ctx {s}/{s} · cache {d}% · {d} tok/s ", .{
-            formatCompactTokens(&ptok_buf, state.prompt_tokens),
-            formatCompactTokens(&wtok_buf, state.active_context_window),
-            state.kv_pct,
-            state.tok_per_sec,
-        })
-    else
-        try fa.print("ctx {d}% · cache {d}% · {d} tok/s ", .{
-            state.ctx_pct,
-            state.kv_pct,
-            state.tok_per_sec,
-        });
-    const right_start: u16 = if (win.width > bot_right.len + 2) @intCast(win.width - bot_right.len) else win.width;
-    if (right_start < win.width) {
-        _ = bot_bar.printSegment(.{ .text = bot_right, .style = tokens.barStyle() }, .{ .col_offset = right_start });
-    }
-    const left_end: u16 = bot_bar.gwidth(bot_left);
-    const is_scrolled = !state.auto_scroll and state.timeline_vp.total_items > state.last_body_rows;
-    const notice = state.notice();
-    if (right_start > left_end + 4) {
-        const gap_w: usize = right_start - left_end - 4;
-        const mid_msg: []const u8 = if (is_scrolled)
-            (if (gap_w >= 23) "↑ scrolled · PgDn/wheel" else if (gap_w >= 10) "↑ scrolled" else "↑")
+    {
+        const show_prov_prefix = state.providers.items.len > 1 or
+            (state.activeProvider().len > 0 and !std.mem.eql(u8, state.activeProvider(), "default"));
+        const model_label = if (show_prov_prefix)
+            try fa.print("{s}/{s}", .{ state.activeProvider(), state.activeModel() })
         else
-            notice;
-        if (mid_msg.len > 0) {
-            const shown_mid = try truncateUtf8ToWidth(fa, mid_msg, gap_w);
-            const shown_w: u16 = bot_bar.gwidth(shown_mid);
-            const mid_col: u16 = left_end + 2 + ((@as(u16, @intCast(gap_w)) -| shown_w) / 2);
+            state.activeModel();
+        // Left degrades: model · effort · perm → model · perm (perm is safety-relevant) → model
+        const left_variants = [_][]const u8{
+            try fa.print(" {s} · {s} · {s}", .{ model_label, state.activeEffortStr(), state.panel.currentPerm() }),
+            try fa.print(" {s} · {s}", .{ model_label, state.panel.currentPerm() }),
+            try fa.print(" {s}", .{model_label}),
+        };
+
+        var ptok_buf: [24]u8 = undefined;
+        var wtok_buf: [24]u8 = undefined;
+        const ctx_part = if (state.prompt_tokens > 0)
+            try fa.print("ctx {s}/{s}", .{
+                formatCompactTokens(&ptok_buf, state.prompt_tokens),
+                formatCompactTokens(&wtok_buf, state.active_context_window),
+            })
+        else
+            try fa.print("ctx {d}%", .{state.ctx_pct});
+        // Right degrades: ctx · cache · tok/s → ctx · cache → ctx → (hidden)
+        const right_variants = [_][]const u8{
+            try fa.print("{s} · cache {d}% · {d} tok/s ", .{ ctx_part, state.kv_pct, state.tok_per_sec }),
+            try fa.print("{s} · cache {d}% ", .{ ctx_part, state.kv_pct }),
+            try fa.print("{s} ", .{ctx_part}),
+            "",
+        };
+
+        const is_scrolled = !state.auto_scroll and state.timeline_vp.total_items > state.last_body_rows;
+        const notice = state.notice();
+        const scrolled_variants = [_]StatusMidVariant{
+            .{ .text = "↑ scrolled · PgDn/wheel", .max_degrade = 0 },
+            .{ .text = "↑ scrolled" },
+            .{ .text = "↑" },
+        };
+        // Fresh notices (or armed confirmations) may displace telemetry; stale ones only fill spare room.
+        const notice_fresh = state.noticeIsFresh();
+        const notice_variants = [_]StatusMidVariant{.{
+            .text = notice,
+            .max_degrade = if (notice_fresh) std.math.maxInt(u8) else 0,
+        }};
+        const mid_variants: []const StatusMidVariant = if (is_scrolled)
+            &scrolled_variants
+        else if (notice.len > 0)
+            &notice_variants
+        else
+            &.{};
+
+        const plan = try planStatusBar(fa, win.width, &left_variants, &right_variants, mid_variants);
+        _ = bot_bar.printSegment(.{ .text = plan.left, .style = tokens.barStyle() }, .{});
+        if (plan.right.len > 0) {
+            _ = bot_bar.printSegment(.{ .text = plan.right, .style = tokens.barStyle() }, .{ .col_offset = plan.right_col });
+        }
+        if (plan.mid.len > 0) {
             const mid_fg = if (is_scrolled) tokens.warn else tokens.accent;
             _ = bot_bar.printSegment(.{
-                .text = shown_mid,
+                .text = plan.mid,
                 .style = .{ .fg = mid_fg, .bg = tokens.bg_surface, .bold = true },
-            }, .{ .col_offset = mid_col });
+            }, .{ .col_offset = plan.mid_col });
         }
     }
 
@@ -246,7 +254,12 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
             }, .{ .row_offset = draw_row });
 
             if (state.composer.items.len == 0 and lidx == 0) {
-                const raw_placeholder: []const u8 = "Message zbit…  / cmd · @ ref · Ctrl+P panel";
+                const raw_placeholder: []const u8 = if (text_avail_cols >= 44)
+                    "Message zbit…  / cmd · @ ref · Ctrl+P panel"
+                else if (text_avail_cols >= 28)
+                    "Message zbit…  / cmd · @ ref"
+                else
+                    "Message zbit…";
                 const shown_ph = try truncateUtf8ToWidth(fa, raw_placeholder, text_avail_cols);
                 _ = comp_win.printSegment(.{
                     .text = shown_ph,
@@ -1132,14 +1145,21 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                 }),
                 "  TTY      0 probes · DECSCUSR 1 block · OSC 8/22 links active",
             };
-            const help_lines = [19][]const u8{
+            const help_lines = [_][]const u8{
+                "  ── Compose ──",
+                "  Enter          Send (queued while a turn is running)",
+                "  Shift+Enter    New line (also Alt+Enter / Ctrl+J)",
+                "  ↑/↓            Prompt history (on first/last line)",
+                "  Esc            Interrupt running turn",
+                "  Esc Esc        Clear draft, or open Rewind panel (empty input)",
+                "  Ctrl+C         Clear input → interrupt turn → twice to quit",
+                "  PgUp/PgDn      Scroll transcript (also mouse wheel)",
                 "  ── Keybindings ──",
                 "  Ctrl+P         Toggle Config / Data panel",
                 "  Ctrl+T         Cycle turn fold (auto / all / off)",
                 "  Shift+Tab      Cycle permissions (ask / auto / full-access)",
                 "  Alt+E          Cycle reasoning effort",
                 "  Ctrl+Q         Focus running message queue",
-                "  Esc Esc        Open Rewind panel (empty input)",
                 "  Click ▸/▾      Expand or collapse Activity / Thinking / Tool",
                 "  Click >        Fold or unfold a turn block",
                 "  Ctrl+Click     Open URL or workspace file / directory",
@@ -1209,6 +1229,124 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
     }
 
     try vx.render(tty_w);
+}
+
+pub const StatusMidVariant = struct {
+    text: []const u8,
+    /// Highest left/right degradation step this variant may force (0 = only with full left & right).
+    max_degrade: u8 = std.math.maxInt(u8),
+};
+
+pub const StatusBarPlan = struct {
+    left: []const u8 = "",
+    mid: []const u8 = "",
+    right: []const u8 = "",
+    mid_col: u16 = 0,
+    right_col: u16 = 0,
+};
+
+/// Width-aware bottom status bar layout. All widths are display columns (never bytes).
+/// Degrades right/left variants alternately (right first) so segments never overlap, and gives
+/// transient center messages (notices like "Press Ctrl+C again to quit") priority over secondary
+/// telemetry. Returned slices are borrowed from the inputs or allocated in `fa` (frame arena).
+pub fn planStatusBar(
+    fa: std.mem.Allocator,
+    width: u16,
+    left_variants: []const []const u8, // borrowed_in_cb; ordered richest → minimal, len >= 1
+    right_variants: []const []const u8, // borrowed_in_cb; ordered richest → minimal (last may be ""), len >= 1
+    mid_variants: []const StatusMidVariant, // borrowed_in_cb; ordered by preference
+) !StatusBarPlan {
+    const W: usize = width;
+    const mid_pad: usize = 2; // min gap on each side of the center message
+
+    // Alternating degradation order: (0,0) → (0,1) → (1,1) → (1,2) → (2,2) → ...
+    var combos: [16][2]u8 = undefined;
+    var n_combos: usize = 0;
+    {
+        var li: u8 = 0;
+        var ri: u8 = 0;
+        combos[0] = .{ 0, 0 };
+        n_combos = 1;
+        while (n_combos < combos.len) {
+            if (ri + 1 < right_variants.len and ri <= li) {
+                ri += 1;
+            } else if (li + 1 < left_variants.len) {
+                li += 1;
+            } else if (ri + 1 < right_variants.len) {
+                ri += 1;
+            } else break;
+            combos[n_combos] = .{ li, ri };
+            n_combos += 1;
+        }
+    }
+
+    const Finish = struct {
+        fn make(w: usize, l: []const u8, r: []const u8, m: []const u8) StatusBarPlan {
+            const lw = utf8DisplayWidth(l);
+            const rw = utf8DisplayWidth(r);
+            const mw = utf8DisplayWidth(m);
+            const right_col: usize = w -| rw;
+            var mid_col: usize = 0;
+            if (m.len > 0) {
+                const gap_start = lw + 2;
+                const gap_end = right_col -| 2;
+                const gap = gap_end -| gap_start;
+                mid_col = gap_start + ((gap -| mw) / 2);
+            }
+            return .{
+                .left = l,
+                .right = r,
+                .mid = m,
+                .right_col = @intCast(@min(right_col, std.math.maxInt(u16))),
+                .mid_col = @intCast(@min(mid_col, std.math.maxInt(u16))),
+            };
+        }
+    };
+
+    // 1. Fit a center message at full width, degrading telemetry as needed.
+    for (mid_variants) |mv| {
+        if (mv.text.len == 0) continue;
+        const mw = utf8DisplayWidth(mv.text);
+        for (combos[0..n_combos], 0..) |c, ci| {
+            if (ci > mv.max_degrade) break;
+            const l = left_variants[c[0]];
+            const r = right_variants[c[1]];
+            if (utf8DisplayWidth(l) + utf8DisplayWidth(r) + mw + mid_pad * 2 <= W) {
+                return Finish.make(W, l, r, mv.text);
+            }
+        }
+    }
+
+    // 2. Center message still too wide: use the most degraded layout and truncate the last
+    //    high-priority variant (≥ 8 cols). Low-priority variants (max_degrade < max) are dropped.
+    var trunc_src: ?[]const u8 = null;
+    for (mid_variants) |mv| {
+        if (mv.text.len > 0 and mv.max_degrade == std.math.maxInt(u8)) trunc_src = mv.text;
+    }
+    if (trunc_src) |src| {
+        const c = combos[n_combos - 1];
+        const l = left_variants[c[0]];
+        const r = right_variants[c[1]];
+        const used = utf8DisplayWidth(l) + utf8DisplayWidth(r) + mid_pad * 2;
+        if (W > used and W - used >= 8) {
+            const m = try truncateUtf8ToWidth(fa, src, W - used);
+            return Finish.make(W, l, r, m);
+        }
+    }
+
+    // 3. No center message: richest non-overlapping left/right pair (≥ 1 col gap).
+    for (combos[0..n_combos]) |c| {
+        const l = left_variants[c[0]];
+        const r = right_variants[c[1]];
+        const rw = utf8DisplayWidth(r);
+        if (utf8DisplayWidth(l) + rw + (if (rw > 0) @as(usize, 1) else 0) <= W) {
+            return Finish.make(W, l, r, "");
+        }
+    }
+
+    // 4. Extremely narrow: truncated minimal left only.
+    const minimal = left_variants[left_variants.len - 1];
+    return Finish.make(W, try truncateUtf8ToWidth(fa, minimal, W), "", "");
 }
 
 pub fn renderPopupCounterBadge(
@@ -1375,11 +1513,11 @@ pub fn renderApprovalPanel(
         const hint = if (ap.deny_note_active)
             (if (is_guardrail) "Type steering instruction · Enter send · Esc back" else "Type denial reason · Enter deny · Esc back")
         else if (is_guardrail)
-            "↑/↓ select · y continue · n stop · d steer · Enter"
+            "↑/↓ select · y continue · n/Esc stop · d steer · Enter"
         else if (ap.is_escalation)
-            "↑/↓ select · y allow · n deny · d note · Enter"
+            "↑/↓ select · y allow · n/Esc deny · d note · Enter"
         else
-            "↑/↓ select · y allow · a session · n deny · d note · Enter";
+            "↑/↓ select · y allow · a session · n/Esc deny · d note · Enter";
         _ = mwin.printSegment(.{
             .text = try truncateUtf8ToWidth(fa, hint, @max(@as(usize, 4), inner_w -| 2)),
             .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_surface },

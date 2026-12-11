@@ -107,6 +107,24 @@ pub fn resolveSlashCommand(input: []const u8) ?ParsedSlashCommand {
     return null;
 }
 
+/// Returns the command token (without `/`) when `input` looks like a slash command
+/// (`/name` or `/name args`, name = `[A-Za-z][A-Za-z0-9_-]*`) but is not a builtin.
+/// Paths such as `/etc/hosts` or `/tmp/a.py` never match. Callers must still check custom commands.
+pub fn unknownSlashCommandName(input: []const u8) ?[]const u8 {
+    const trimmed = std.mem.trim(u8, input, " \t\r\n");
+    if (trimmed.len < 2 or trimmed[0] != '/') return null;
+    const body = trimmed[1..];
+    var end: usize = 0;
+    while (end < body.len and body[end] != ' ' and body[end] != '\t' and body[end] != '\n') : (end += 1) {}
+    const name = body[0..end];
+    if (name.len == 0 or name.len > 32 or !std.ascii.isAlphabetic(name[0])) return null;
+    for (name) |c| {
+        if (!(std.ascii.isAlphanumeric(c) or c == '_' or c == '-')) return null;
+    }
+    if (resolveSlashCommand(trimmed) != null) return null;
+    return name;
+}
+
 pub fn filterSlashCommands(prefix_query: []const u8, out: []SlashCommandSpec) usize {
     const q = std.mem.trimStart(u8, prefix_query, "/");
     var n: usize = 0;
