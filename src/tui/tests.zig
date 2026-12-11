@@ -1200,7 +1200,7 @@ test "renderFrame: Ctrl+P grouped Config panel exposes tui.view & editable 3-tie
         try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.down });
     }
     try h.render();
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "── Appearance ──")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▎ Appearance")) != null);
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "view")) != null);
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "compact (")) != null);
 
@@ -1217,7 +1217,7 @@ test "renderFrame: Ctrl+P grouped Config panel exposes tui.view & editable 3-tie
         try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.down });
     }
     try h.render();
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "── Safety ──")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▎ Safety")) != null);
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "ask (")) != null);
     try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.right });
     try std.testing.expectEqualStrings("auto", h.state.panel.currentPerm());
@@ -1733,7 +1733,7 @@ test "bottom bar shows cache%, panel hides composer with fixed tabs and stable f
     try h.render();
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "1 config")) != null);
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "2 context")) != null);
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "── Context & Cache Telemetry ──")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▎ Context & Cache Telemetry")) != null);
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "L0 Pfx")) != null);
     try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "Message zbit"));
 
@@ -1759,7 +1759,7 @@ test "bottom bar shows cache%, panel hides composer with fixed tabs and stable f
     // Help tab: structured non-clipped single-column sections at 80 cols
     h.state.panel.openTab(.help);
     try h.render();
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "── Keybindings ──")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▎ Keybindings")) != null);
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Toggle Config / Data panel")) != null);
 }
 
@@ -2921,7 +2921,7 @@ test "Help tab lists core compose keys first" {
     h.state.panel.open = true;
     h.state.panel.tab = .help;
     try h.render();
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "── Compose ──")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▎ Compose")) != null);
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Shift+Enter")) != null);
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Interrupt running turn")) != null);
 }
@@ -3279,4 +3279,257 @@ test "live thinking shows duration and a one-line preview; finished shows Though
     try h.render();
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "◇ Thought · 3.2s")) != null);
     try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "second idea in progress"));
+}
+
+test "Ctrl+P redesign: border_focus, bg_card_header tabs, semantic config values, Context bars, Status/Jobs pills, 2-col Help" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var h = try TestRenderHarness.init(gpa, io, 110, 28);
+    defer h.deinit();
+
+    const tokens = themeTokens(.dark);
+    h.state.panel.openTab(.config);
+    h.state.panel.config_vp.selected = ConfigFieldId.theme.idx();
+    try h.render();
+
+    // 1. Tab bar sits on bg_card_header and active tab uses inverted accent pill; border uses border_focus
+    const tab_row = (try findRowContaining(gpa, &h.vx.screen, "1 config")).?;
+    const active_cell = (try findCellAtText(gpa, &h.vx.screen, tab_row, "1 config")).?;
+    try std.testing.expectEqual(tokens.accent, active_cell.style.bg);
+    try std.testing.expectEqual(tokens.onAccent(), active_cell.style.fg);
+    try std.testing.expect(active_cell.style.bold);
+    const inactive_cell = (try findCellAtText(gpa, &h.vx.screen, tab_row, "2 context")).?;
+    try std.testing.expectEqual(tokens.bg_card_header, inactive_cell.style.bg);
+    const top_border_cell = h.vx.screen.readCell(Layout.composer_margin_x, tab_row - 1).?;
+    try std.testing.expectEqualStrings("╭", top_border_cell.char.grapheme);
+    try std.testing.expectEqual(tokens.border_focus, top_border_cell.style.fg);
+
+    // 2. Semantic value coloring in Config tab (`true` -> ok, `theme` -> accent)
+    const hdr_row = (try findRowContaining(gpa, &h.vx.screen, "▎ Appearance")).?;
+    const hdr_cell = (try findCellAtText(gpa, &h.vx.screen, hdr_row, "▎")).?;
+    try std.testing.expectEqual(tokens.accent, hdr_cell.style.fg);
+    const shimmer_row = (try findRowContaining(gpa, &h.vx.screen, "shimmer")).?;
+    const true_cell = (try findCellAtText(gpa, &h.vx.screen, shimmer_row, "true")).?;
+    try std.testing.expectEqual(tokens.ok, true_cell.style.fg);
+
+    // 3. Context tab: graphical gauge bars with ok/warn/err & accent_alt
+    h.state.prompt_tokens = 180_000;
+    h.state.ctx_pct = 72;
+    h.state.kv_pct = 88;
+    h.state.panel.openTab(.context);
+    try h.render();
+    const win_row = (try findRowContaining(gpa, &h.vx.screen, "Window")).?;
+    const bar_fill = (try findCellAtText(gpa, &h.vx.screen, win_row, "█")).?;
+    try std.testing.expectEqual(tokens.warn, bar_fill.style.fg);
+    const cache_row = (try findRowContaining(gpa, &h.vx.screen, "  Cache    [")).?;
+    const kv_fill = (try findCellAtText(gpa, &h.vx.screen, cache_row, "█")).?;
+    try std.testing.expectEqual(tokens.accent_alt, kv_fill.style.fg);
+
+    // 4. Jobs tab: colored status pills (running -> ok/bg_ok_soft, exit:2 -> err/bg_err_soft)
+    h.state.req_jobs_list = 91;
+    try handleRpcEvent(
+        gpa,
+        &h.state,
+        &h.client,
+        "{\"jsonrpc\":\"2.0\",\"id\":91,\"result\":{\"jobs\":[{\"id\":1,\"pgid\":101,\"running\":true,\"exit_code\":-1,\"elapsed_ms\":500,\"label\":\"a\",\"command\":\"sleep 5\"},{\"id\":2,\"pgid\":102,\"running\":false,\"exit_code\":2,\"elapsed_ms\":900,\"label\":\"b\",\"command\":\"false\"}]}}",
+    );
+    h.state.panel.openTab(.jobs);
+    try h.render();
+    const j2_row = (try findRowContaining(gpa, &h.vx.screen, "exit:2")).?;
+    const exit2_cell = (try findCellAtText(gpa, &h.vx.screen, j2_row, "exit:2")).?;
+    try std.testing.expectEqual(tokens.err, exit2_cell.style.fg);
+    try std.testing.expectEqual(tokens.bg_err_soft, exit2_cell.style.bg);
+
+    // 5. Status tab: colored status pills
+    h.state.panel.openTab(.status);
+    try h.render();
+    const st_row = (try findRowContaining(gpa, &h.vx.screen, "running:")).?;
+    const false_cell = (try findCellAtText(gpa, &h.vx.screen, st_row, "false")).?;
+    try std.testing.expectEqual(tokens.bg_card_header, false_cell.style.bg);
+
+    // 6. Help tab >= 96 cols: 2-column layout with Compose on left, Keybindings & Ctrl+B on right
+    h.state.panel.openTab(.help);
+    try h.render();
+    const compose_row = (try findRowContaining(gpa, &h.vx.screen, "▎ Compose")).?;
+    const keybind_row = (try findRowContaining(gpa, &h.vx.screen, "▎ Keybindings")).?;
+    try std.testing.expectEqual(compose_row, keybind_row);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Ctrl+B")) != null);
+    const ctrl_b_row = (try findRowContaining(gpa, &h.vx.screen, "Ctrl+B")).?;
+    const keycap_cell = (try findCellAtText(gpa, &h.vx.screen, ctrl_b_row, "Ctrl+B")).?;
+    try std.testing.expectEqual(tokens.bg_card_header, keycap_cell.style.bg);
+    try std.testing.expectEqual(tokens.accent_alt, keycap_cell.style.fg);
+}
+
+test "Live Theme Preview in Ctrl+P theme picker: live update, Esc revert, Ctrl+P revert, Enter persist" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var h = try TestRenderHarness.init(gpa, io, 100, 28);
+    defer h.deinit();
+
+    var fds: [2]i32 = undefined;
+    const rc = std.os.linux.socketpair(std.os.linux.AF.UNIX, std.os.linux.SOCK.STREAM | std.os.linux.SOCK.NONBLOCK, 0, &fds);
+    try std.testing.expectEqual(@as(usize, 0), rc);
+    const server_file: std.Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = true } };
+    defer server_file.close(io);
+    h.client = serve.Client.connectFd(gpa, io, fds[1]);
+    defer h.client.deinit();
+
+    // Start on dark theme
+    state_mod.setFieldOptionByStr(h.state.panel.fieldPtr(.theme), "dark");
+    state_mod.syncLocalStateFromPanelField(&h.state, .theme);
+    try std.testing.expectEqual(ThemeMode.dark, h.state.theme_mode);
+
+    // Open Ctrl+P -> Config -> theme row -> Enter opens live theme picker
+    h.state.panel.openTab(.config);
+    h.state.panel.config_vp.selected = ConfigFieldId.theme.idx();
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.enter });
+    try std.testing.expect(h.state.cfg_picker != null);
+    try std.testing.expectEqual(ConfigFieldId.theme, h.state.cfg_picker.?.field);
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Select theme")) != null);
+
+    // Browse down: dark -> light -> tokyonight (updates theme_mode LIVE without sending config/set)
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.down });
+    try std.testing.expectEqual(ThemeMode.light, h.state.theme_mode);
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.down });
+    try std.testing.expectEqual(ThemeMode.tokyonight, h.state.theme_mode);
+    var rbuf: [1024]u8 = undefined;
+    const n_pre = std.os.linux.read(fds[0], &rbuf, rbuf.len);
+    try std.testing.expectEqual(@as(isize, -11), @as(isize, @bitCast(n_pre))); // EAGAIN: nothing persisted during preview
+
+    // Esc reverts back to dark
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.escape });
+    try std.testing.expect(h.state.cfg_picker == null);
+    try std.testing.expectEqual(ThemeMode.dark, h.state.theme_mode);
+    try std.testing.expectEqual(ThemeMode.dark, h.state.panel.currentTheme());
+
+    // Re-open picker, browse to catppuccin, then close via Ctrl+P -> also reverts to dark
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.enter });
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.down }); // light
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.down }); // tokyonight
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.down }); // catppuccin
+    try std.testing.expectEqual(ThemeMode.catppuccin, h.state.theme_mode);
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 'p', .mods = .{ .ctrl = true } });
+    try std.testing.expect(!h.state.panel.open);
+    try std.testing.expectEqual(ThemeMode.dark, h.state.theme_mode);
+
+    // Re-open, navigate to theme, open picker, step to nord, Enter confirms & persists via config/set
+    h.state.panel.openTab(.config);
+    h.state.panel.config_vp.selected = ConfigFieldId.theme.idx();
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.enter });
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.up }); // system
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.up }); // nord
+    try std.testing.expectEqual(ThemeMode.nord, h.state.theme_mode);
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.enter });
+    try std.testing.expect(h.state.cfg_picker == null);
+    try std.testing.expectEqual(ThemeMode.nord, h.state.theme_mode);
+    const n_post = std.os.linux.read(fds[0], &rbuf, rbuf.len);
+    const sent = if (@as(isize, @bitCast(n_post)) > 0) rbuf[0..n_post] else "";
+    try std.testing.expect(std.mem.indexOf(u8, sent, "\"method\":\"config/set\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sent, "\"tui.theme\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sent, "\"nord\"") != null);
+}
+
+test "/ and @ popups render bg_card + border_focus frame, colored category pills, and bold accent match highlight" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var h = try TestRenderHarness.init(gpa, io, 80, 24);
+    defer h.deinit();
+
+    const tokens = themeTokens(.dark);
+
+    // 1. `/` popup with `/co` query -> border_focus, [cmd] pill, matched "co" in bold accent
+    try h.state.composer.appendSlice(gpa, "/co");
+    h.state.cursor = h.state.composer.items.len;
+    try h.render();
+    const cfg_row = (try findRowContaining(gpa, &h.vx.screen, "[cmd]")).?;
+    const cmd_pill = (try findCellAtText(gpa, &h.vx.screen, cfg_row, "[cmd]")).?;
+    try std.testing.expectEqual(tokens.accent, cmd_pill.style.fg);
+    const match_c = (try findCellAtText(gpa, &h.vx.screen, cfg_row, "config")).?;
+    try std.testing.expectEqual(tokens.accent, match_c.style.fg);
+    try std.testing.expect(match_c.style.bold);
+    const border_cell = h.vx.screen.readCell(Layout.composer_margin_x, cfg_row - 1).?;
+    try std.testing.expectEqualStrings("╭", border_cell.char.grapheme);
+    try std.testing.expectEqual(tokens.border_focus, border_cell.style.fg);
+    try std.testing.expectEqual(tokens.bg_card, border_cell.style.bg);
+
+    // 2. `@` popup with skill + file candidates -> [skill] (accent_alt) and [file] (link) + match highlight
+    h.state.composer.clearRetainingCapacity();
+    try h.state.at_candidates.append(gpa, .{
+        .kind = .skill,
+        .name = try gpa.dupe(u8, "demo-skill"),
+        .description = try gpa.dupe(u8, "Demo"),
+    });
+    try h.state.at_candidates.append(gpa, .{
+        .kind = .file,
+        .name = try gpa.dupe(u8, "sample_demo.zig"),
+        .description = try gpa.dupe(u8, ""),
+    });
+    try h.state.composer.appendSlice(gpa, "@demo");
+    h.state.cursor = h.state.composer.items.len;
+    try h.render();
+    const sk_row = (try findRowContaining(gpa, &h.vx.screen, "[skill]")).?;
+    const sk_pill = (try findCellAtText(gpa, &h.vx.screen, sk_row, "[skill]")).?;
+    try std.testing.expectEqual(tokens.accent_alt, sk_pill.style.fg);
+    const fl_row = (try findRowContaining(gpa, &h.vx.screen, "[file]")).?;
+    const fl_pill = (try findCellAtText(gpa, &h.vx.screen, fl_row, "[file]")).?;
+    try std.testing.expectEqual(tokens.link, fl_pill.style.fg);
+    const fl_match = (try findCellAtText(gpa, &h.vx.screen, fl_row, "demo")).?;
+    try std.testing.expectEqual(tokens.accent, fl_match.style.fg);
+    try std.testing.expect(fl_match.style.bold);
+}
+
+test "Approval, Question, and Rewind modals render bg_card_header title strip and semantic borders" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var h = try TestRenderHarness.init(gpa, io, 100, 30);
+    defer h.deinit();
+
+    const tokens = themeTokens(.dark);
+
+    // 1. Approval modal with diff preview: warn border, bg_card_header title & preview header
+    const ev = try approvalEvent(gpa, 12, "edit", approval_diff_preview);
+    defer gpa.free(ev);
+    try handleRpcEvent(gpa, &h.state, &h.client, ev);
+    try h.render();
+    const ap_row = (try findRowContaining(gpa, &h.vx.screen, "Approval Required")).?;
+    const ap_cell = (try findCellAtText(gpa, &h.vx.screen, ap_row, "Approval Required")).?;
+    try std.testing.expectEqual(tokens.bg_card_header, ap_cell.style.bg);
+    try std.testing.expectEqual(tokens.warn, ap_cell.style.fg);
+    const ap_border = h.vx.screen.readCell(Layout.composer_margin_x, ap_row - 1).?;
+    try std.testing.expectEqual(tokens.warn, ap_border.style.fg);
+    const pv_row = (try findRowContaining(gpa, &h.vx.screen, "± src/a.zig")).?;
+    const pv_cell = (try findCellAtText(gpa, &h.vx.screen, pv_row, "+1")).?;
+    try std.testing.expectEqual(tokens.bg_card_header, pv_cell.style.bg);
+    try std.testing.expectEqual(tokens.ok, pv_cell.style.fg);
+    h.state.pending_approval = null;
+
+    // 2. Question modal: accent_alt semantic border + bg_card_header title strip
+    try handleRpcEvent(
+        gpa,
+        &h.state,
+        &h.client,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"question_required\",\"question_id\":\"q1\",\"question\":\"Choose?\",\"options\":[\"A\",\"B\"],\"multi_select\":false}}",
+    );
+    try h.render();
+    const q_row = (try findRowContaining(gpa, &h.vx.screen, "? Question")).?;
+    const q_cell = (try findCellAtText(gpa, &h.vx.screen, q_row, "Question")).?;
+    try std.testing.expectEqual(tokens.bg_card_header, q_cell.style.bg);
+    try std.testing.expectEqual(tokens.accent_alt, q_cell.style.fg);
+    const q_border = h.vx.screen.readCell(Layout.composer_margin_x, q_row - 1).?;
+    try std.testing.expectEqual(tokens.accent_alt, q_border.style.fg);
+    if (h.state.pending_question) |*pq| {
+        pq.deinit(gpa);
+        h.state.pending_question = null;
+    }
+
+    // 3. Rewind modal: accent border + bg_card_header title strip
+    h.state.rewind_panel_open = true;
+    try h.render();
+    const rw_row = (try findRowContaining(gpa, &h.vx.screen, "↺ Rewind")).?;
+    const rw_cell = (try findCellAtText(gpa, &h.vx.screen, rw_row, "Rewind")).?;
+    try std.testing.expectEqual(tokens.bg_card_header, rw_cell.style.bg);
+    try std.testing.expectEqual(tokens.accent, rw_cell.style.fg);
+    const rw_border = h.vx.screen.readCell(Layout.composer_margin_x, rw_row - 1).?;
+    try std.testing.expectEqual(tokens.accent, rw_border.style.fg);
 }
