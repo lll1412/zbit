@@ -1,0 +1,116 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  pr-lint:
+    name: PR Title (Conventional Commits)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    steps:
+      - name: Validate PR title
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          if ! printf '%s\n' "$PR_TITLE" | grep -Eq '^(feat|fix|refactor|perf|test|docs|ci|chore|build|revert)(\([a-z0-9._/-]+\))?!?: .+'; then
+            echo "PR title must follow Conventional Commits: <type>(<scope>)[!]: <summary>"
+            echo "Got: $PR_TITLE"
+            exit 1
+          fi
+
+  lint-and-arch:
+    name: Lint & Arch Gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Lint shell scripts
+        run: sh -n install.sh scripts/*.sh
+
+      - name: Check version consistency
+        run: sh scripts/check-version.sh
+
+      - name: Check formatting
+        run: zig fmt --check src/ build.zig check_arch.zig
+
+      - name: Verify architecture invariants
+        run: zig build check-arch
+
+  test-linux:
+    name: Linux Test Suite
+    needs: lint-and-arch
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Run full Linux test suite (unit, DST, golden, E2E, PTY)
+        run: zig build test-all -Doptimize=Debug
+
+      - name: Build ReleaseFast & run CLI smoke checks
+        run: |
+          zig build -Doptimize=ReleaseFast
+          ./zig-out/bin/zbit -v
+          ./zig-out/bin/zbit --help >/dev/null
+          ./zig-out/bin/zbit doctor --json
+
+  test-macos:
+    name: macOS (Apple Silicon) Test Suite
+    needs: lint-and-arch
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Run full macOS test suite (unit, DST, golden, E2E, PTY)
+        run: zig build test-all -Doptimize=Debug
+
+      - name: Build ReleaseFast & run macOS CLI smoke checks
+        run: |
+          zig build -Doptimize=ReleaseFast
+          ./zig-out/bin/zbit -v
+          ./zig-out/bin/zbit --help >/dev/null
+          ./zig-out/bin/zbit doctor --json
+
+  cross-build:
+    name: Cross-Build (${{ matrix.target }})
+    needs: lint-and-arch
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - aarch64-linux
+          - x86_64-macos
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Build ${{ matrix.target }} ReleaseFast
+        run: zig build -Dtarget=${{ matrix.target }} -Doptimize=ReleaseFast

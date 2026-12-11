@@ -59,6 +59,7 @@ Providers are stored in `~/.config/zbit/config.json` (`"provider"`, `"providers"
 ## Documentation, Tests & Benchmarks
 
 - [docs/DESIGN.md](docs/DESIGN.md) — Authoritative architecture spec, memory/WAL/KV contracts, ADRs, and Stage 2 roadmap
+- [CONTRIBUTING.md](CONTRIBUTING.md) — Branching model, Conventional Commits, SemVer policy, local git hooks, and GitHub Actions CI/CD ([ci.yml](.github/workflows/ci.yml), [release.yml](.github/workflows/release.yml))
 - [test/](test/) — Cross-module DST (`dst_suite.zig`), Golden Traces (`golden_suite.zig`), tracer (`e2e_tracer.zig`), and real PTY E2E (`tui_pty_e2e.py`)
 - [bench/](bench/) — Microbenchmarks and comparison reports ([BASELINE_REPORT.md](bench/BASELINE_REPORT.md), [FX_COMPARISON.md](bench/FX_COMPARISON.md))
 

@@ -42,7 +42,7 @@ Encapsulated `src/tui/*.zig` submodules (behind the `src/tui.zig` facade; extern
 
 - Entry point: `pub fn main(init: std.process.Init) !void`. Pass `io: std.Io` and `std.mem.Allocator` explicitly.
 - Containers: `std.ArrayList(T) = .empty`; allocation formatting via `gpa.print(...)`; leak checks via `std.heap.SafeAllocator` / `std.testing.allocator`.
-- Linux syscalls (`flock`, `socketpair`, `pidfd_open`, `pidfd_send_signal`) come from `std.os.linux` and decode errno via `std.os.linux.errno`.
+- Cross-platform POSIX syscalls (`flock`, `fsync`, `socketpair`, `fcntl`, `kill`) use `std.posix` / `std.posix.system` and `std.posix.errno` (Linux-only features such as `/proc/{pid}/stat` MUST be guarded at `comptime` with `builtin.os.tag == .linux`).
 - L0 (`smp_allocator`/`SafeAllocator`) -> L1 (`SegmentStore` 1MB append-only, immutable pointers) -> L2 (heap-pinned `ArenaAllocator`, `retain_with_limit`) -> L3 (worker arena + `BoundedOutput`) -> L4 (fixed buffers, zero allocation in SSE hot loop).
 - **Banned APIs** (rejected by `check-arch`): `Io.Group.async` (use `Io.Group.concurrent`), `Threaded.Child.kill` (use `JobManager` `-pgid`), `DebugAllocator`, `fmt.allocPrint`, and `.mmap(` in `tools.zig` (chunked reads avoid `SIGBUS` on active workspace files).
 
@@ -58,3 +58,10 @@ zig build test-e2e -Doptimize=Debug
 zig build test-pty
 zig build test-all -Doptimize=Debug
 ```
+
+## 5. Git Branching, PR & Release Discipline
+
+- Never develop features or fixes directly on `main`; use short-lived branches (`feat/<topic>`, `fix/<topic>`, `refactor/<topic>`, `ci/<topic>`, `docs/<topic>`, `release/vX.Y.Z`) and merge via PR after CI passes.
+- Follow Conventional Commits (`<type>(<scope>)[!]: <summary>`) and SemVer `0.y.z` versioning.
+- Keep versions synchronized across `build.zig.zon`, `src/main.zig`, and `src/tui/render.zig` (checked by `./scripts/check-version.sh`).
+- Full branching, hooks, CI, and automated release workflow rules live in [CONTRIBUTING.md](CONTRIBUTING.md).
