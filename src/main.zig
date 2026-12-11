@@ -49,12 +49,6 @@ pub const ModelsAction = enum {
     refresh,
 };
 
-pub const PermArg = enum {
-    ask,
-    auto,
-    full_access,
-};
-
 pub const SandboxArg = enum {
     read_only,
     workspace_write,
@@ -106,7 +100,7 @@ pub const RunOptions = struct {
     model_explicit: bool = false,
     effort: EffortArg = .xhigh,
     effort_explicit: bool = false,
-    permission_mode: PermArg = .ask,
+    permission_mode: ext_mod.PermissionMode = .ask,
     permission_mode_explicit: bool = false,
     dangerously_bypass: bool = false,
     sandbox: SandboxArg = .workspace_write,
@@ -354,7 +348,7 @@ fn parseRunOptions(sub_args: []const []const u8, is_run: bool) CliParseError!Run
         } else if (std.mem.eql(u8, a, "--permission-mode")) {
             if (i + 1 >= sub_args.len) return error.MissingValue;
             i += 1;
-            opts.permission_mode = parsePerm(sub_args[i]) orelse return error.InvalidEnumValue;
+            opts.permission_mode = ext_mod.parseEnumValue(ext_mod.PermissionMode, sub_args[i]) orelse return error.InvalidEnumValue;
             opts.permission_mode_explicit = true;
         } else if (std.mem.eql(u8, a, "--sandbox")) {
             if (i + 1 >= sub_args.len) return error.MissingValue;
@@ -406,14 +400,6 @@ fn parseEffort(v: []const u8) ?EffortArg {
     if (std.mem.eql(u8, v, "high")) return .high;
     if (std.mem.eql(u8, v, "xhigh")) return .xhigh;
     return null;
-}
-
-fn toExtPerm(p: PermArg) ext_mod.PermissionMode {
-    return switch (p) {
-        .ask => .ask,
-        .auto => .auto,
-        .full_access => .full_access,
-    };
 }
 
 fn toExtEffort(e: EffortArg) ext_mod.EffortLevel {
@@ -473,13 +459,6 @@ fn parseModelsArgs(sub_args: []const []const u8) CliParseError!ParsedCommand {
         .api_key = api_key,
         .cwd = cwd,
     } };
-}
-
-fn parsePerm(v: []const u8) ?PermArg {
-    if (std.mem.eql(u8, v, "ask") or std.mem.eql(u8, v, "plan")) return .ask;
-    if (std.mem.eql(u8, v, "auto") or std.mem.eql(u8, v, "accept-edits") or std.mem.eql(u8, v, "accept_edits")) return .auto;
-    if (std.mem.eql(u8, v, "full-access") or std.mem.eql(u8, v, "full_access") or std.mem.eql(u8, v, "full")) return .full_access;
-    return null;
 }
 
 fn parseSandbox(v: []const u8) ?SandboxArg {
@@ -963,7 +942,7 @@ fn loadRuntimeExt(
         .api_key = if (opts.api_key.len > 0) opts.api_key else null,
         .model = if (opts.model_explicit) opts.model else null,
         .effort = if (opts.effort_explicit) toExtEffort(opts.effort) else null,
-        .permission_mode = if (opts.dangerously_bypass) .full_access else if (opts.permission_mode_explicit) toExtPerm(opts.permission_mode) else null,
+        .permission_mode = if (opts.dangerously_bypass) .full_access else if (opts.permission_mode_explicit) opts.permission_mode else null,
     });
 }
 
@@ -1908,16 +1887,12 @@ fn execExtCmd(
             return serve_mod.ExitCode.runtime_error;
         },
         .reload => {
-            if (@hasDecl(ext_mod.ExtManager, "reloadSkillsDelta")) {
-                const delta = try ext.reloadSkillsDelta(io, gpa);
-                defer gpa.free(delta);
-                if (delta.len > 0) {
-                    try stdout.interface.print("{s}\n", .{delta});
-                } else {
-                    try stdout.interface.writeAll("ext reload: no skill delta\n");
-                }
+            const delta = try ext.reloadSkillsDelta(io, gpa);
+            defer gpa.free(delta);
+            if (delta.len > 0) {
+                try stdout.interface.print("{s}\n", .{delta});
             } else {
-                try stdout.interface.print("ext reload: rescanned {d} skill(s)\n", .{ext.skills.items.len});
+                try stdout.interface.writeAll("ext reload: no skill delta\n");
             }
             try stdout.interface.flush();
             return serve_mod.ExitCode.ok;
@@ -2440,4 +2415,12 @@ test "zbit config default show, zbit use, and zbit setup flags" {
     try std.testing.expect(std.mem.indexOf(u8, out_w.written(), "Safety") != null);
     try std.testing.expect(std.mem.indexOf(u8, out_w.written(), "model-beta") != null);
     try std.testing.expect(std.mem.indexOf(u8, out_w.written(), "http://127.0.0.1:9/v1") != null);
+
+    // Canonical permission modes accepted; retired aliases rejected
+    const pm_full = try parseCliArgs(&.{ "zbit", "--permission-mode", "full-access" });
+    try std.testing.expectEqual(ext_mod.PermissionMode.full_access, pm_full.interactive.permission_mode);
+    try std.testing.expectError(error.InvalidEnumValue, parseCliArgs(&.{ "zbit", "--permission-mode", "accept-edits" }));
+    try std.testing.expectError(error.InvalidEnumValue, parseCliArgs(&.{ "zbit", "--permission-mode", "accept_edits" }));
+    try std.testing.expectError(error.InvalidEnumValue, parseCliArgs(&.{ "zbit", "--permission-mode", "plan" }));
+    try std.testing.expectError(error.InvalidEnumValue, parseCliArgs(&.{ "zbit", "--permission-mode", "full" }));
 }
