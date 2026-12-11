@@ -131,7 +131,7 @@ jobs:
           tar -C dist -czf "dist/zbit-${TAG}-${ASSET_OS_ARCH}.tar.gz" zbit
           rm -f dist/zbit
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-${{ matrix.name }}
           path: dist/zbit-*.tar.gz
