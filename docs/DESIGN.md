@@ -1328,3 +1328,4 @@ cd /home/l/AI/apps/zbit
 - 新广播事件 `{"type":"todo_updated","items":[...]}`，每次 todo 工具成功后发出。
 - `approval_required` 新增可选 `preview`：与 diff 同形（针对当前文件**内存计算，不写盘**），bash 为 `{"kind":"command","text":完整命令}`；同样 400 行上限。
 - 配置：`tui.theme` 增加 `system` 且为默认；新增 `tui.notify = auto|osc9|bell|off`（默认 auto，`config/get.tui_notify`）；`config/get.version` 暴露构建版本（`ext.ZBIT_VERSION`，`main.ZBIT_VERSION` 同源）。
+- 说明：diff 展示去掉行尾 `\r`，纯 LF↔CRLF 转换会显示为内容相同的 -/+ 行；预览仅对 <4MiB 的普通文件（或不存在的新文件）生成，否则省略 `preview`。

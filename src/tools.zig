@@ -708,8 +708,16 @@ fn buildApprovalPreviewScratch(io: std.Io, alloc: std.mem.Allocator, tool_name: 
     const path = getOptStr(obj, "path") orelse return null;
     if (path.len == 0) return null;
 
+    // Absent file => new file. Anything else we cannot read faithfully (non-regular, unreadable, >= cap) => no preview,
+    // so the panel never shows a bogus diff against a truncated/missing copy.
+    const preview_read_cap: usize = 4 * 1024 * 1024;
     const cur: ?[]const u8 = blk: {
-        const loaded = readWholeChunked(io, alloc, path, 4 * 1024 * 1024) catch break :blk null;
+        const st = std.Io.Dir.cwd().statFile(io, path, .{}) catch |err| switch (err) {
+            error.FileNotFound => break :blk null,
+            else => return null,
+        };
+        if (st.kind != .file or st.size >= preview_read_cap) return null;
+        const loaded = readWholeChunked(io, alloc, path, preview_read_cap) catch return null;
         break :blk loaded.data;
     };
 
@@ -2151,6 +2159,23 @@ test "approval preview is computed in memory without writing; bash shows full co
     const cj = (try buildApprovalPreviewJson(io, gpa, "bash", "{\"command\":\"rm -rf build && make \\\"all\\\"\\necho done\"}")).?;
     defer gpa.free(cj);
     try std.testing.expectEqualStrings("{\"kind\":\"command\",\"text\":\"rm -rf build && make \\\"all\\\"\\necho done\"}", cj);
+
+    // Existing file at/over the read cap: no preview (never a diff against a truncated copy or as "new file").
+    const huge = try gpa.alloc(u8, 4 * 1024 * 1024);
+    defer gpa.free(huge);
+    @memset(huge, 'x');
+    try tmp.dir.writeFile(io, .{ .sub_path = "huge.txt", .data = huge });
+    const hpath = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "huge.txt" });
+    defer gpa.free(hpath);
+    const hargs = try std.json.Stringify.valueAlloc(gpa, .{ .path = hpath, .content = "y\n" }, .{});
+    defer gpa.free(hargs);
+    try std.testing.expect((try buildApprovalPreviewJson(io, gpa, "write", hargs)) == null);
+    // Directories (non-regular) are not previewed either.
+    const dpath = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(dpath);
+    const dargs = try std.json.Stringify.valueAlloc(gpa, .{ .path = dpath, .content = "y\n" }, .{});
+    defer gpa.free(dargs);
+    try std.testing.expect((try buildApprovalPreviewJson(io, gpa, "write", dargs)) == null);
 
     // No preview for read-only tools, unmatched edits, or malformed args.
     try std.testing.expect((try buildApprovalPreviewJson(io, gpa, "read", eargs)) == null);
