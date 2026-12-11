@@ -7,6 +7,7 @@ const md_mod = @import("markdown.zig");
 const comp = @import("composer.zig");
 const state_mod = @import("state.zig");
 const layout = @import("layout.zig");
+const diff_mod = @import("diff.zig");
 
 const ThemeMode = theme.ThemeMode;
 const ThemeTokens = theme.ThemeTokens;
@@ -1222,7 +1223,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
         if (state.pending_question) |pq| {
             try renderQuestionPanel(fa, win, tokens, &pq, margin_x, comp_w, composer_chrome_from_bottom);
         } else if (state.pending_approval) |ap| {
-            try renderApprovalPanel(fa, win, tokens, &ap, margin_x, comp_w, composer_chrome_from_bottom);
+            try renderApprovalPanel(fa, win, tokens, &ap, &state.approval_preview, margin_x, comp_w, composer_chrome_from_bottom);
         } else if (state.rewind_panel_open) {
             try renderRewindPanel(fa, win, tokens, state, margin_x, comp_w, composer_chrome_from_bottom);
         }
@@ -1395,17 +1396,32 @@ pub fn renderApprovalPanel(
     win: vaxis.Window,
     tokens: ThemeTokens,
     ap: *const PendingApproval,
+    pv_state: *state_mod.ApprovalPreview,
     margin_x: u16,
     comp_w: u16,
     composer_chrome_from_bottom: u16,
 ) !void {
     const avail_h: u16 = win.height -| (Layout.top_bar_rows + composer_chrome_from_bottom);
     if (comp_w < 20 or avail_h < 7) return;
+    const preview = pv_state.forApproval(ap.approval_id);
+    if (preview != null and pv_state.fullscreen and !ap.deny_note_active) {
+        return renderApprovalFullscreen(fa, win, tokens, ap, pv_state, preview.?, margin_x, comp_w);
+    }
     const act_count: usize = if (ap.is_escalation) 3 else 4;
     const has_args: usize = @intFromBool(ap.argsSummary().len > 0);
     const has_reason: usize = @intFromBool(ap.reasonSlice().len > 0);
     const has_deny_note: usize = @intFromBool(ap.deny_note_active);
-    const desired_h: usize = 8 + has_args + has_reason + act_count + has_deny_note;
+    const base_h: usize = 8 + has_args + has_reason + act_count + has_deny_note;
+    // Inline preview: header + body rows that still fit above the actions (at most 16 rows incl. header).
+    var block: ?ApprovalPreviewBlock = null;
+    if (preview) |pvw| {
+        const room: usize = @min(@as(usize, avail_h) -| base_h, 16);
+        if (room >= 4) {
+            block = try buildApprovalPreviewBlock(fa, pvw, pv_state.split_toggled, @as(usize, comp_w) -| 4, room - 1);
+        }
+    }
+    const preview_h: usize = if (block) |b| 1 + b.rows + 1 else 0;
+    const desired_h: usize = base_h + preview_h;
     const ph: u16 = @intCast(@min(desired_h, avail_h));
     const py: i17 = @intCast(win.height - composer_chrome_from_bottom - ph);
     const border_fg = if (ap.is_escalation) tokens.err else tokens.warn;
@@ -1465,6 +1481,17 @@ pub fn renderApprovalPanel(
         cur_row += 1;
     }
 
+    if (block) |b| {
+        if (cur_row + 1 < body_limit) cur_row += 1;
+        const pw = mwin.child(.{ .x_off = 1, .y_off = @intCast(cur_row), .width = mwin.width -| 2, .height = @intCast(1 + b.rows) });
+        _ = pw.printSegment(.{
+            .text = try truncateUtf8ToWidth(fa, b.header, pw.width),
+            .style = .{ .fg = tokens.accent, .bg = tokens.bg_surface, .bold = true },
+        }, .{});
+        drawApprovalPreviewBody(pw.child(.{ .y_off = 1 }), tokens, b, 0);
+        cur_row += @intCast(1 + b.rows);
+    }
+
     const guard_actions = [3][]const u8{
         "[y] Continue anyway",
         "[n] Stop turn",
@@ -1518,11 +1545,134 @@ pub fn renderApprovalPanel(
             "↑/↓ select · y allow · n/Esc deny · d note · Enter"
         else
             "↑/↓ select · y allow · a session · n/Esc deny · d note · Enter";
+        const hint_full = if (preview != null and !ap.deny_note_active)
+            try fa.print("t split · f full · {s}", .{hint})
+        else
+            hint;
         _ = mwin.printSegment(.{
-            .text = try truncateUtf8ToWidth(fa, hint, @max(@as(usize, 4), inner_w -| 2)),
+            .text = try truncateUtf8ToWidth(fa, hint_full, @max(@as(usize, 4), inner_w -| 2)),
             .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_surface },
         }, .{ .row_offset = @intCast(mwin.height - 1), .col_offset = 1 });
     }
+}
+
+/// Layout of an approval preview (diff or command) at a fixed width. All memory is frame-arena owned.
+const ApprovalPreviewBlock = struct {
+    header: []const u8,
+    body: union(enum) { diff: diff_mod.Layout, cmd: []const []const u8 },
+    /// Body rows (header excluded).
+    rows: usize,
+};
+
+/// `max_rows` caps body rows (0 = unlimited); capped bodies end with `… N more lines`.
+fn buildApprovalPreviewBlock(
+    fa: std.mem.Allocator,
+    pvw: *const diff_mod.Preview,
+    split_toggled: bool,
+    width: usize,
+    max_rows: usize,
+) !ApprovalPreviewBlock {
+    switch (pvw.*) {
+        .diff => |*d| {
+            const dd = try fa.create(diff_mod.Diff);
+            dd.* = d.*;
+            const split = diff_mod.chooseSplit(width, split_toggled);
+            const lay = try diff_mod.layoutRows(fa, dd, .{ .split = split, .max_rows = if (max_rows > 1) max_rows - 1 else max_rows });
+            const header = try fa.print("± {s}  +{d} −{d}{s}", .{
+                if (d.path.len > 0) d.path else "(file)",
+                d.added,
+                d.removed,
+                if (d.new_file) "  (new file)" else "",
+            });
+            return .{ .header = header, .body = .{ .diff = lay }, .rows = lay.rows.len };
+        },
+        .command => |text| {
+            var lines: std.ArrayList([]const u8) = .empty;
+            var it = std.mem.splitScalar(u8, text, '\n');
+            while (it.next()) |raw| {
+                const ln = std.mem.trimEnd(u8, raw, "\r");
+                if (ln.len == 0) {
+                    try lines.append(fa, "");
+                    continue;
+                }
+                for (try wrapTextToWidth(fa, ln, @max(@as(usize, 8), width))) |w| try lines.append(fa, w);
+            }
+            var rows = lines.items;
+            if (max_rows > 1 and rows.len > max_rows) {
+                const rest = rows.len - (max_rows - 1);
+                rows = rows[0 .. max_rows - 1];
+                try lines.resize(fa, max_rows - 1);
+                try lines.append(fa, try fa.print("… {d} more lines", .{rest}));
+                rows = lines.items;
+            }
+            return .{ .header = "$ command", .body = .{ .cmd = rows }, .rows = rows.len };
+        },
+    }
+}
+
+fn drawApprovalPreviewBody(pw: vaxis.Window, tokens: ThemeTokens, b: ApprovalPreviewBlock, scroll: usize) void {
+    switch (b.body) {
+        .diff => |lay| _ = diff_mod.draw(pw, tokens, lay, scroll),
+        .cmd => |lines| {
+            const st: vaxis.Style = .{ .fg = tokens.fg_primary, .bg = tokens.bg_card };
+            var y: u16 = 0;
+            var i = scroll;
+            while (y < pw.height and i < lines.len) : ({
+                y += 1;
+                i += 1;
+            }) {
+                const row = pw.child(.{ .y_off = y, .height = 1 });
+                row.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = st });
+                _ = row.printSegment(.{ .text = lines[i], .style = st }, .{ .wrap = .none });
+            }
+        },
+    }
+}
+
+/// Fullscreen approval preview (`f`): whole area below the top bar; scroll state is clamped here.
+fn renderApprovalFullscreen(
+    fa: std.mem.Allocator,
+    win: vaxis.Window,
+    tokens: ThemeTokens,
+    ap: *const PendingApproval,
+    pv_state: *state_mod.ApprovalPreview,
+    pvw: *const diff_mod.Preview,
+    margin_x: u16,
+    comp_w: u16,
+) !void {
+    const h: u16 = win.height -| Layout.top_bar_rows;
+    if (h < 6) return;
+    const border_fg = if (ap.is_escalation) tokens.err else tokens.warn;
+    const mwin = win.child(.{
+        .x_off = @intCast(margin_x),
+        .y_off = @intCast(Layout.top_bar_rows),
+        .width = comp_w,
+        .height = h,
+        .border = .{ .where = .all, .style = .{ .fg = border_fg, .bg = tokens.bg_surface } },
+    });
+    mwin.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.barStyle() });
+    const inner_w: usize = mwin.width;
+    const b = try buildApprovalPreviewBlock(fa, pvw, pv_state.split_toggled, inner_w -| 2, 0);
+    const body_h: usize = @as(usize, mwin.height) -| 2;
+    const max_scroll = b.rows -| body_h;
+    pv_state.scroll = @min(pv_state.scroll, max_scroll);
+    const title = try fa.print(" ? {s} · {s}  [{d}-{d}/{d}]", .{
+        ap.toolName(),
+        b.header,
+        @min(pv_state.scroll + 1, b.rows),
+        @min(pv_state.scroll + body_h, b.rows),
+        b.rows,
+    });
+    _ = mwin.printSegment(.{
+        .text = try truncateUtf8ToWidth(fa, title, inner_w),
+        .style = .{ .fg = border_fg, .bg = tokens.bg_surface, .bold = true },
+    }, .{});
+    const body = mwin.child(.{ .x_off = 1, .y_off = 1, .width = mwin.width -| 2, .height = @intCast(body_h) });
+    drawApprovalPreviewBody(body, tokens, b, pv_state.scroll);
+    _ = mwin.printSegment(.{
+        .text = try truncateUtf8ToWidth(fa, "↑/↓/PgUp/PgDn scroll · t split · f/Esc back · y allow · n deny", @max(@as(usize, 4), inner_w -| 2)),
+        .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_surface },
+    }, .{ .row_offset = @intCast(mwin.height - 1), .col_offset = 1 });
 }
 
 pub fn renderQuestionPanel(

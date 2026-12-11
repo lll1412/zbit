@@ -365,6 +365,8 @@ pub fn handleKeyPress(
             return;
         }
 
+        if (handleApprovalPreviewKey(state, ap.approval_id, key)) return;
+
         if (!key.mods.ctrl and !key.mods.alt) {
             const opt_count: u8 = if (ap.is_escalation) 3 else 4;
             if (key.matches(vaxis.Key.up, .{}) or key.matches('k', .{})) {
@@ -1764,4 +1766,57 @@ fn openRewindPanel(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppS
     state.rewind_restore_files = false;
     sendSessionTurnsRpc(client, state);
     state.setNotice("rewind: select turn");
+}
+
+/// Approval preview keys: `t` unified/split, `f` fullscreen; in fullscreen Up/Down/PgUp/PgDn/Home/End/j/k scroll,
+/// Esc or `f` leaves. Returns true when the key was consumed. Other keys (y/a/n/d/Enter) keep their meaning.
+pub fn handleApprovalPreviewKey(state: *TuiAppState, approval_id: u64, key: vaxis.Key) bool {
+    if (key.mods.ctrl or key.mods.alt) return false;
+    const pv = &state.approval_preview;
+    if (pv.forApproval(approval_id) == null) return false;
+    if (pv.fullscreen) {
+        if (key.matches(vaxis.Key.escape, .{}) or key.matches('f', .{})) {
+            pv.fullscreen = false;
+            return true;
+        }
+        if (key.matches('t', .{})) {
+            pv.split_toggled = !pv.split_toggled;
+            return true;
+        }
+        if (key.matches(vaxis.Key.up, .{}) or key.matches('k', .{})) {
+            pv.scroll -|= 1;
+            return true;
+        }
+        if (key.matches(vaxis.Key.down, .{}) or key.matches('j', .{})) {
+            pv.scroll +|= 1;
+            return true;
+        }
+        if (key.matches(vaxis.Key.page_up, .{})) {
+            pv.scroll -|= 10;
+            return true;
+        }
+        if (key.matches(vaxis.Key.page_down, .{})) {
+            pv.scroll +|= 10;
+            return true;
+        }
+        if (key.matches(vaxis.Key.home, .{})) {
+            pv.scroll = 0;
+            return true;
+        }
+        if (key.matches(vaxis.Key.end, .{})) {
+            pv.scroll = std.math.maxInt(usize);
+            return true;
+        }
+        return false;
+    }
+    if (key.matches('t', .{})) {
+        pv.split_toggled = !pv.split_toggled;
+        return true;
+    }
+    if (key.matches('f', .{})) {
+        pv.fullscreen = true;
+        pv.scroll = 0;
+        return true;
+    }
+    return false;
 }
