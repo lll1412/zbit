@@ -369,9 +369,9 @@ test "ThemeTokens dark (#0F0F10), light (#FFFFFF), NO_COLOR, and thinking dim+it
     try std.testing.expect(vaxis.Color.eql(nc.link, .default));
 }
 
-test "16 built-in slash commands, /compact [focus], RunningQueue 3-state, and Command Data Panel" {
+test "17 built-in slash commands, /compact [focus], RunningQueue 3-state, and Command Data Panel" {
     const gpa = std.testing.allocator;
-    try std.testing.expectEqual(@as(usize, 16), BUILTIN_SLASH_COMMANDS.len);
+    try std.testing.expectEqual(@as(usize, 17), BUILTIN_SLASH_COMMANDS.len);
 
     const compact = resolveSlashCommand("/compact preserve exact file paths").?;
     try std.testing.expectEqual(SlashCommandId.compact, compact.spec.id);
@@ -464,7 +464,7 @@ test "slash command popup filtering, Tab completion, Enter execution, and Ctrl+P
 
     var matches: [BUILTIN_SLASH_COMMANDS.len]SlashCommandSpec = undefined;
     const n = filterSlashCommands(state.composer.items, &matches);
-    try std.testing.expectEqual(@as(usize, 4), n); // config, compact, context, copy
+    try std.testing.expectEqual(@as(usize, 5), n); // config, compact, context, reconcile, copy
     try std.testing.expectEqual(SlashCommandId.config, matches[0].id);
 
     // Prepare dummy Vaxis & Client (not used by Ctrl+P or /config panel opening)
@@ -1657,7 +1657,7 @@ test "bottom bar shows cache%, panel hides composer with fixed tabs and stable f
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "1 config")) != null);
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "2 context")) != null);
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "── Context & Cache Telemetry ──")) != null);
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "cache hit rate")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "L0 Pfx")) != null);
     try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "Message zbit"));
 
     // Jobs tab: table header & hydrated row
@@ -2212,7 +2212,17 @@ test "Rewind panel UI renders counter badge, file indicator, pick_mode choice, a
     try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.down });
     try std.testing.expectEqual(@as(usize, 0), h.state.rewind_vp.selected);
 
-    // Enter on edited_files_after == 0 skips pick_mode and dispatches session/rewind directly
+    // Enter on Turn 0 with 1 active turn enters confirm_clear_all step; Esc returns, Enter confirms and dispatches session/rewind
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.enter });
+    try std.testing.expect(h.state.rewind_panel_open);
+    try std.testing.expectEqual(state_mod.RewindStep.confirm_clear_all, h.state.rewind_step);
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Discard all 1 active turn")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Enter/y confirm clear · Esc/n back")) != null);
+
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.escape });
+    try std.testing.expectEqual(state_mod.RewindStep.pick_turn, h.state.rewind_step);
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.enter });
     try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.enter });
     try std.testing.expect(!h.state.rewind_panel_open);
     const rw_req_id2 = h.state.req_session_rewind.?;
@@ -2225,4 +2235,360 @@ test "Rewind panel UI renders counter badge, file indicator, pick_mode choice, a
     try std.testing.expectEqual(@as(u32, 4), h.state.branch_generation);
     try std.testing.expectEqualStrings("first question", h.state.composer.items);
     try std.testing.expectEqualStrings("rewound to turn 0 (gen 4)", h.state.notice());
+}
+
+test "applySessionResumePayload renders empty rewound notice, system banner, and /resume detail labels" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var h = try TestRenderHarness.init(gpa, io, 80, 24);
+    defer h.deinit();
+
+    // 1. Empty resumed session (rewound to turn 0) renders explanatory system banner + 0-active notice
+    const sess_parsed = try std.json.parseFromSlice(
+        std.json.Value,
+        gpa,
+        "{\"sessions\":[{\"id\":\"s_1\",\"title\":\"rewound session\",\"turns\":0,\"updated_sec\":1796980000,\"is_current\":false},{\"id\":\"s_2\",\"title\":\"active session\",\"turns\":4,\"updated_sec\":1796980100,\"is_current\":true}]}",
+        .{},
+    );
+    defer sess_parsed.deinit();
+    try applySessionsListPayload(gpa, &h.state, sess_parsed.value.object);
+
+    var arg_arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arg_arena.deinit();
+    const opts = try collectSlashArgOptions(arg_arena.allocator(), &h.state, .{
+        .cmd_id = .resume_cmd,
+        .cmd_name = "resume",
+        .query = "",
+    });
+    try std.testing.expectEqual(@as(usize, 2), opts.len);
+    try std.testing.expectEqualStrings("rewound (0 active)", opts[0].detail);
+    try std.testing.expectEqualStrings("4 turns", opts[1].detail);
+
+    const empty_resume = try std.json.parseFromSlice(
+        std.json.Value,
+        gpa,
+        "{\"resumed\":true,\"session_id\":\"s_1\",\"branch_generation\":4,\"messages\":[]}",
+        .{},
+    );
+    defer empty_resume.deinit();
+    try applySessionResumePayload(gpa, &h.state, &h.client, empty_resume.value.object);
+    try std.testing.expectEqualStrings("session resumed (0 active)", h.state.notice());
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "0 active messages")) != null);
+
+    // 2. System banner inside messages is hydrated cleanly
+    const sys_resume = try std.json.parseFromSlice(
+        std.json.Value,
+        gpa,
+        "{\"resumed\":true,\"session_id\":\"s_2\",\"branch_generation\":0,\"messages\":[{\"role\":\"system\",\"name\":\"\",\"content\":\"[2 earlier message(s) omitted]\"},{\"role\":\"user\",\"name\":\"\",\"content\":\"latest q\"}]}",
+        .{},
+    );
+    defer sys_resume.deinit();
+    try applySessionResumePayload(gpa, &h.state, &h.client, sys_resume.value.object);
+    try std.testing.expectEqualStrings("session resumed", h.state.notice());
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "[2 earlier message(s) omitted]")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "latest q")) != null);
+}
+
+test "Rewind panel restores abandoned branches on 0-turn session and guards no-op on latest turn" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var h = try TestRenderHarness.init(gpa, io, 80, 24);
+    defer h.deinit();
+
+    var fds: [2]i32 = undefined;
+    const rc = std.os.linux.socketpair(std.os.linux.AF.UNIX, std.os.linux.SOCK.STREAM | std.os.linux.SOCK.NONBLOCK, 0, &fds);
+    try std.testing.expectEqual(@as(usize, 0), rc);
+    const server_file: std.Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = true } };
+    defer server_file.close(io);
+    h.client = serve.Client.connectFd(gpa, io, fds[1]);
+    defer h.client.deinit();
+
+    // 1. Rewound session with 0 active turns + 1 abandoned branch defaults to restore item and omits Turn 0
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.escape });
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.escape });
+    const req1 = h.state.req_session_turns.?;
+    const resp1 = try gpa.print(
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"turns\":[{{\"turn_idx\":0,\"prompt\":\"\",\"edited_files_after\":0}}],\"branches\":[{{\"restore_seq\":100,\"branch_generation\":0,\"turn_count\":3,\"prompt\":\"review repo again\"}}]}}}}",
+        .{req1},
+    );
+    defer gpa.free(resp1);
+    try handleRpcEvent(gpa, &h.state, &h.client, resp1);
+
+    try std.testing.expectEqual(@as(usize, 1), h.state.rewind_turns.items.len);
+    try std.testing.expectEqual(state_mod.RewindItemKind.restore_branch, h.state.rewind_turns.items[0].kind);
+    try std.testing.expectEqual(@as(usize, 0), h.state.rewind_vp.selected);
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "↩ Restore gen 0 (3 turns)")) != null);
+
+    // Enter dispatches session/rewind with restore_seq:100
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.enter });
+    try std.testing.expect(!h.state.rewind_panel_open);
+    const rw_req = h.state.req_session_rewind.?;
+    var rbuf: [2048]u8 = undefined;
+    const n_read = std.os.linux.read(fds[0], &rbuf, rbuf.len);
+    const sent = if (@as(isize, @bitCast(n_read)) > 0) rbuf[0..n_read] else "";
+    try std.testing.expect(std.mem.indexOf(u8, sent, "\"restore_seq\":100") != null);
+
+    const rw_resp = try gpa.print(
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"ok\":true,\"restored_branch\":true,\"restore_seq\":100,\"branch_generation\":5,\"turn_count\":3,\"rewound_prompt\":\"\",\"messages\":[{{\"role\":\"user\",\"name\":\"\",\"content\":\"restored q\"}},{{\"role\":\"assistant\",\"name\":\"\",\"content\":\"restored a\"}}]}}}}",
+        .{rw_req},
+    );
+    defer gpa.free(rw_resp);
+    try handleRpcEvent(gpa, &h.state, &h.client, rw_resp);
+    try std.testing.expectEqualStrings("restored branch (gen 5, 3 turns)", h.state.notice());
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "restored q")) != null);
+
+    // 2. Selecting current latest turn blocks no-op rewind without sending RPC
+    try executeSlashCommand(gpa, &h.vx, &h.out.writer, &h.client, &h.state, resolveSlashCommand("/rewind").?);
+    const req2 = h.state.req_session_turns.?;
+    const resp2 = try gpa.print(
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"turns\":[{{\"turn_idx\":0,\"prompt\":\"\",\"edited_files_after\":0}},{{\"turn_idx\":1,\"prompt\":\"q1\",\"edited_files_after\":0}}],\"branches\":[]}}}}",
+        .{req2},
+    );
+    defer gpa.free(resp2);
+    try handleRpcEvent(gpa, &h.state, &h.client, resp2);
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.down });
+    try std.testing.expectEqual(@as(usize, 1), h.state.rewind_vp.selected);
+    const prev_rw_req = h.state.req_session_rewind;
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.enter });
+    try std.testing.expect(h.state.rewind_panel_open);
+    try std.testing.expectEqual(prev_rw_req, h.state.req_session_rewind);
+    try std.testing.expectEqualStrings("already at latest turn (nothing to rewind)", h.state.notice());
+}
+
+test "P0 running steer injection (turn/inject), unknown_calls warning, and /reconcile RPC" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var h = try TestRenderHarness.init(gpa, io, 80, 24);
+    defer h.deinit();
+
+    var fds: [2]i32 = undefined;
+    const rc = std.os.linux.socketpair(std.os.linux.AF.UNIX, std.os.linux.SOCK.STREAM | std.os.linux.SOCK.NONBLOCK, 0, &fds);
+    try std.testing.expectEqual(@as(usize, 0), rc);
+    const server_file: std.Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = true } };
+    defer server_file.close(io);
+    h.client = serve.Client.connectFd(gpa, io, fds[1]);
+    defer h.client.deinit();
+
+    // 1. Submitting while running with default_mode == .steer sends turn/inject immediately
+    h.state.is_running = true;
+    h.state.queue.default_mode = .steer;
+    try h.state.composer.appendSlice(gpa, "pivot to tests");
+    h.state.cursor = h.state.composer.items.len;
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.enter });
+    try std.testing.expectEqual(@as(usize, 0), h.state.queue.items.items.len);
+    try std.testing.expectEqualStrings("steer injected", h.state.notice());
+
+    var rbuf: [4096]u8 = undefined;
+    const n1 = std.os.linux.read(fds[0], &rbuf, rbuf.len);
+    const steer_req = if (@as(isize, @bitCast(n1)) > 0) rbuf[0..n1] else "";
+    try std.testing.expect(std.mem.indexOf(u8, steer_req, "\"method\":\"turn/inject\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, steer_req, "\"mode\":\"steer\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, steer_req, "pivot to tests") != null);
+
+    // 2. Resuming with unknown_calls renders warning banner + Status line, and /reconcile dispatches outcome/reconcile
+    h.state.is_running = false;
+    const res_parsed = try std.json.parseFromSlice(
+        std.json.Value,
+        gpa,
+        "{\"resumed\":true,\"session_id\":\"s_crash\",\"branch_generation\":0,\"unknown_calls\":[\"call_u1\"],\"messages\":[]}",
+        .{},
+    );
+    defer res_parsed.deinit();
+    try applySessionResumePayload(gpa, &h.state, &h.client, res_parsed.value.object);
+    try std.testing.expectEqual(@as(usize, 1), h.state.unknown_calls.items.len);
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "unresolved tool call")) != null);
+
+    _ = std.os.linux.read(fds[0], &rbuf, rbuf.len); // drain session/list sent by applySessionResumePayload
+    try executeSlashCommand(gpa, &h.vx, &h.out.writer, &h.client, &h.state, resolveSlashCommand("/reconcile").?);
+    const rec_id = h.state.req_outcome_reconcile.?;
+    const n2 = std.os.linux.read(fds[0], &rbuf, rbuf.len);
+    const rec_req = if (@as(isize, @bitCast(n2)) > 0) rbuf[0..n2] else "";
+    try std.testing.expect(std.mem.indexOf(u8, rec_req, "\"method\":\"outcome/reconcile\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rec_req, "\"call_id\":\"call_u1\"") != null);
+
+    const rec_resp = try gpa.print(
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"ok\":true,\"reconciled\":true,\"remaining_unknown_calls\":[]}}}}",
+        .{rec_id},
+    );
+    defer gpa.free(rec_resp);
+    try handleRpcEvent(gpa, &h.state, &h.client, rec_resp);
+    try std.testing.expectEqual(@as(usize, 0), h.state.unknown_calls.items.len);
+    try std.testing.expectEqualStrings("all tool calls reconciled", h.state.notice());
+}
+
+test "P1 copy full reply, /new reset, custom commands, paste routing, rollback, and P1 events/telemetry" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var h = try TestRenderHarness.init(gpa, io, 90, 26);
+    defer h.deinit();
+
+    var fds: [2]i32 = undefined;
+    const rc = std.os.linux.socketpair(std.os.linux.AF.UNIX, std.os.linux.SOCK.STREAM | std.os.linux.SOCK.NONBLOCK, 0, &fds);
+    try std.testing.expectEqual(@as(usize, 0), rc);
+    const server_file: std.Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = true } };
+    defer server_file.close(io);
+    h.client = serve.Client.connectFd(gpa, io, fds[1]);
+    defer h.client.deinit();
+
+    // 1. collectLatestAssistantReplyAlloc gathers full multi-line assistant reply excluding thinking & tool lines
+    try h.state.md.appendUserMessage(gpa, "first question");
+    try h.state.md.feedText(gpa, "old reply\n");
+    try h.state.md.appendUserMessage(gpa, "second question");
+    try h.state.md.feedThinking(gpa, "private thought\n");
+    try h.state.md.appendToolStartWithTarget(gpa, "c1", "bash", "ls");
+    try h.state.md.appendToolEndWithTarget(gpa, "c1", "bash", "ls", true, "err line");
+    try h.state.md.feedText(gpa, "Line one\nLine two\n");
+    try h.state.md.flushPending(gpa);
+    const copied = (try input.collectLatestAssistantReplyAlloc(gpa, &h.state.md)).?;
+    defer gpa.free(copied);
+    try std.testing.expectEqualStrings("Line one\nLine two", copied);
+
+    // 2. applyExtListPayload loads commands + rules, template expands $ARGUMENTS, slash Enter dispatches prompt, Status renders counts
+    const ext_parsed = try std.json.parseFromSlice(
+        std.json.Value,
+        gpa,
+        "{\"trusted\":true,\"skills\":[{\"name\":\"sk1\",\"description\":\"d\"}],\"commands\":[{\"name\":\"review\",\"description\":\"code review\",\"template\":\"Check $ARGUMENTS carefully\"}],\"rules\":[{\"id\":\"r1\",\"point\":\"pre_tool\",\"action\":\"deny\",\"source\":\"project\"}]}",
+        .{},
+    );
+    defer ext_parsed.deinit();
+    try applyExtListPayload(gpa, &h.state, ext_parsed.value.object);
+    try std.testing.expectEqual(@as(usize, 1), h.state.custom_commands.items.len);
+    try std.testing.expectEqual(@as(usize, 1), h.state.loaded_rules.items.len);
+
+    h.state.panel.openTab(.status);
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "skills:1 · cmds:1 · rules:1")) != null);
+    h.state.panel.open = false;
+
+    try h.state.composer.appendSlice(gpa, "/review src/main.zig");
+    h.state.cursor = h.state.composer.items.len;
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.enter });
+    var rbuf: [4096]u8 = undefined;
+    const n1 = std.os.linux.read(fds[0], &rbuf, rbuf.len);
+    const turn_req = if (@as(isize, @bitCast(n1)) > 0) rbuf[0..n1] else "";
+    try std.testing.expect(std.mem.indexOf(u8, turn_req, "Check src/main.zig carefully") != null);
+
+    // 3. /new interrupts running turn, clears queue, resets branch_generation
+    try h.state.queue.enqueue(gpa, "queued work", .follow_up);
+    h.state.branch_generation = 4;
+    try executeSlashCommand(gpa, &h.vx, &h.out.writer, &h.client, &h.state, resolveSlashCommand("/new").?);
+    try std.testing.expect(!h.state.is_running);
+    try std.testing.expectEqual(@as(usize, 0), h.state.queue.items.items.len);
+    try std.testing.expectEqual(@as(u32, 0), h.state.branch_generation);
+    _ = std.os.linux.read(fds[0], &rbuf, rbuf.len);
+
+    // 4. Paste routes to deny_note_buf and other_buf instead of composer
+    h.state.pending_approval = PendingApproval.fromTool(7, "bash");
+    h.state.pending_approval.?.deny_note_active = true;
+    try insertSanitizedText(gpa, &h.state, "no\nrm");
+    try std.testing.expectEqualStrings("no rm", h.state.pending_approval.?.denyNote());
+    try std.testing.expectEqual(@as(usize, 0), h.state.composer.items.len);
+    try handleRpcEvent(gpa, &h.state, &h.client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"approval_resolved\",\"approval_id\":7,\"decision\":\"denied\"}}");
+    try std.testing.expect(h.state.pending_approval == null);
+
+    h.state.pending_question = .{ .other_active = true };
+    try insertSanitizedText(gpa, &h.state, "custom choice");
+    try std.testing.expectEqualStrings("custom choice", h.state.pending_question.?.otherText());
+    h.state.pending_question.?.deinit(gpa);
+    h.state.pending_question = null;
+
+    // 5. Invalid /thinking & /theme rejected; model/select error rolls back activeModel
+    try executeSlashCommand(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{
+        .spec = resolveSlashCommand("/thinking").?.spec,
+        .args = "bogus",
+    });
+    try std.testing.expectEqualStrings("invalid effort (off|low|medium|high|xhigh)", h.state.notice());
+    try executeSlashCommand(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{
+        .spec = resolveSlashCommand("/theme").?.spec,
+        .args = "neon",
+    });
+    try std.testing.expectEqualStrings("invalid theme (dark|light)", h.state.notice());
+
+    h.state.setActiveModelBuf("qwen-35b");
+    try executeSlashCommand(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{
+        .spec = resolveSlashCommand("/model").?.spec,
+        .args = "bad-model",
+    });
+    try std.testing.expectEqualStrings("bad-model", h.state.activeModel());
+    const ms_err = try gpa.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"error\":{{\"code\":-32602,\"message\":\"unknown model\"}}}}", .{h.state.req_model_select.?});
+    defer gpa.free(ms_err);
+    try handleRpcEvent(gpa, &h.state, &h.client, ms_err);
+    try std.testing.expectEqualStrings("qwen-35b", h.state.activeModel());
+
+    // 6. context_overflow, cache_regression, and session/context_stats telemetry render
+    try handleRpcEvent(gpa, &h.state, &h.client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"cache_regression\",\"expected_sha256\":\"abcd\"}}");
+    try std.testing.expectEqual(@as(u32, 1), h.state.ctx_telemetry.cache_regressions);
+    try handleRpcEvent(gpa, &h.state, &h.client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"context_overflow\",\"context_tokens\":260000}}");
+    try std.testing.expectEqualStrings("context overflow", h.state.notice());
+
+    h.state.req_context_stats = 555;
+    try handleRpcEvent(
+        gpa,
+        &h.state,
+        &h.client,
+        "{\"jsonrpc\":\"2.0\",\"id\":555,\"result\":{\"context_window\":262144,\"reserve_tokens\":16000,\"keep_recent_tokens\":20000,\"l0_a_bytes\":1200,\"l0_b_bytes\":800,\"l0_tools_json_bytes\":400,\"l0_est_tokens\":600,\"l0_prefix_sha256\":\"deadbeef1234\",\"l1_bytes\":3200,\"l1_est_tokens\":800,\"l1_segments\":2,\"l1_message_count\":6,\"total_est_tokens\":1400,\"utilization_pct\":1,\"last_prompt_tokens\":0,\"last_cached_tokens\":0,\"last_cache_n\":0,\"kv_hit_pct\":0,\"cache_regressions\":1,\"prune_count\":2,\"compaction_count\":1,\"unknown_call_count\":0,\"follow_up_queued\":0,\"steer_queued\":0}}",
+    );
+    h.state.panel.openTab(.context);
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "A:1200B + B:800B")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "sha:deadbeef1234")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "6 msgs · 2 segs")) != null);
+}
+
+test "Config panel exposes tui.mouse and compaction.enabled and syncs via config/get & config/set" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var h = try TestRenderHarness.init(gpa, io, 80, 24);
+    defer h.deinit();
+
+    var fds: [2]i32 = undefined;
+    const rc = std.os.linux.socketpair(std.os.linux.AF.UNIX, std.os.linux.SOCK.STREAM | std.os.linux.SOCK.NONBLOCK, 0, &fds);
+    try std.testing.expectEqual(@as(usize, 0), rc);
+    const server_file: std.Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = true } };
+    defer server_file.close(io);
+    h.client = serve.Client.connectFd(gpa, io, fds[1]);
+    defer h.client.deinit();
+
+    // Flat config/get payload syncs both panel fields and mouse_enabled
+    h.state.req_config_get = 901;
+    try handleRpcEvent(
+        gpa,
+        &h.state,
+        &h.client,
+        "{\"jsonrpc\":\"2.0\",\"id\":901,\"result\":{\"tui_mouse\":false,\"compaction_enabled\":false}}",
+    );
+    try std.testing.expect(!h.state.mouse_enabled);
+    try std.testing.expectEqualStrings("false", h.state.panel.field(.mouse).value());
+    try std.testing.expectEqualStrings("false", h.state.panel.field(.compaction_enabled).value());
+
+    // Open Config panel, navigate to auto compact and mouse, verify rendered labels & config/set RPCs
+    h.state.panel.openTab(.config);
+    h.state.panel.config_vp.selected = ConfigFieldId.compaction_enabled.idx();
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "auto compact")) != null);
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.right });
+    try std.testing.expectEqualStrings("true", h.state.panel.field(.compaction_enabled).value());
+
+    h.state.panel.config_vp.selected = ConfigFieldId.mouse.idx();
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "mouse")) != null);
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.right });
+    try std.testing.expect(h.state.mouse_enabled);
+    try std.testing.expectEqualStrings("true", h.state.panel.field(.mouse).value());
+
+    var rbuf: [4096]u8 = undefined;
+    const n1 = std.os.linux.read(fds[0], &rbuf, rbuf.len);
+    const reqs = if (@as(isize, @bitCast(n1)) > 0) rbuf[0..n1] else "";
+    try std.testing.expect(std.mem.indexOf(u8, reqs, "\"key\":\"compaction.enabled\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, reqs, "\"key\":\"tui.mouse\"") != null);
 }

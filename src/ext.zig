@@ -146,10 +146,18 @@ pub const SCALAR_CONFIG_SPECS = [_]ConfigScalarSpec{
     .{
         .field_name = "compaction_enabled",
         .key = "compaction.enabled",
+        .rpc_key = "compaction_enabled",
+        .cli_label = "compaction.enabled",
+        .panel_label = "auto compact",
         .json_section = "compaction",
         .json_leaf = "enabled",
-        .group = .internal,
-        .untrusted_lock = true,
+        .group = .model,
+        .untrusted_lock = false,
+        .bool_on_off = true,
+        .save_in_global_json = true,
+        .expose_in_cli_show = true,
+        .expose_in_rpc_flat = true,
+        .expose_in_panel = true,
         .unset_supported = false,
     },
     .{
@@ -247,13 +255,17 @@ pub const SCALAR_CONFIG_SPECS = [_]ConfigScalarSpec{
         .field_name = "tui_mouse",
         .key = "tui.mouse",
         .rpc_key = "tui_mouse",
+        .cli_label = "tui.mouse",
+        .panel_label = "mouse",
         .json_section = "tui",
         .json_leaf = "mouse",
-        .group = .internal,
+        .group = .appearance,
         .untrusted_whitelisted = true,
         .bool_on_off = true,
         .save_in_global_json = true,
+        .expose_in_cli_show = true,
         .expose_in_rpc_flat = true,
+        .expose_in_panel = true,
     },
     .{
         .field_name = "wal_fsync_mode",
@@ -687,34 +699,146 @@ pub const ConfigStore = struct {
         });
     }
 
+    fn shouldPersistScalar(self: *const ConfigStore, existing_root: ?std.json.ObjectMap, comptime spec: ConfigScalarSpec) bool {
+        if (self.provenance.get(spec.key)) |prov| {
+            if (prov.source != .builtin) return true;
+        }
+        const er = existing_root orelse return false;
+        if (er.get(spec.key) != null) return true;
+        if (spec.json_section) |sec| {
+            if (er.get(sec)) |sv| if (sv == .object) {
+                return sv.object.get(spec.json_leaf) != null;
+            };
+            return false;
+        }
+        return er.get(spec.json_leaf) != null;
+    }
+
     pub fn saveGlobalConfig(self: *const ConfigStore, io: std.Io) !void {
         if (self.global_config_path.len == 0) return;
+
+        var existing_raw: ?[]u8 = null;
+        defer if (existing_raw) |buf| self.l0.free(buf);
+        var existing_parsed: ?std.json.Parsed(std.json.Value) = null;
+        defer if (existing_parsed) |*p| p.deinit();
+
+        if (std.Io.Dir.cwd().readFileAlloc(io, self.global_config_path, self.l0, .limited(1024 * 1024))) |raw| {
+            existing_raw = raw;
+            existing_parsed = std.json.parseFromSlice(std.json.Value, self.l0, raw, .{ .ignore_unknown_fields = true }) catch null;
+        } else |_| {}
+
+        const existing_root: ?std.json.ObjectMap = if (existing_parsed) |ep|
+            if (ep.value == .object) ep.value.object else null
+        else
+            null;
+
         var w: std.Io.Writer.Allocating = .init(self.l0);
         defer w.deinit();
-        try w.writer.writeAll("{\"provider\":{\"auth\":\"api_key\",\"base_url\":");
+
+        // 1. provider section (preserve non-secret extra keys like custom auth fields)
+        try w.writer.writeAll("{\"provider\":{\"auth\":");
+        const existing_auth: []const u8 = if (existing_root) |er| blk: {
+            if (er.get("provider")) |pv| if (pv == .object) {
+                if (pv.object.get("auth")) |av| if (av == .string and av.string.len > 0) break :blk av.string;
+            };
+            break :blk "api_key";
+        } else "api_key";
+        try std.json.Stringify.encodeJsonString(existing_auth, .{}, &w.writer);
+        try w.writer.writeAll(",\"base_url\":");
         try std.json.Stringify.encodeJsonString(self.endpoint, .{}, &w.writer);
+        if (existing_root) |er| {
+            if (er.get("provider")) |pv| if (pv == .object) {
+                var pit = pv.object.iterator();
+                while (pit.next()) |pe| {
+                    const k = pe.key_ptr.*;
+                    if (std.mem.eql(u8, k, "auth") or std.mem.eql(u8, k, "base_url") or std.mem.eql(u8, k, "api_key")) continue;
+                    try w.writer.writeByte(',');
+                    try std.json.Stringify.encodeJsonString(k, .{}, &w.writer);
+                    try w.writer.writeByte(':');
+                    const enc = try std.json.Stringify.valueAlloc(self.l0, pe.value_ptr.*, .{});
+                    defer self.l0.free(enc);
+                    try w.writer.writeAll(enc);
+                }
+            };
+        }
         try w.writer.writeAll("},\"model\":");
         try std.json.Stringify.encodeJsonString(self.model, .{}, &w.writer);
 
+        // 2. Top-level managed scalar keys (only non-builtin or already present in config.json)
         inline for (SCALAR_CONFIG_SPECS) |spec| {
-            if (spec.save_in_global_json and spec.json_section == null) {
+            if (spec.save_in_global_json and spec.json_section == null and self.shouldPersistScalar(existing_root, spec)) {
                 try w.writer.print(",\"{s}\":", .{spec.json_leaf});
                 try writeScalarJsonValue(self, spec, &w.writer);
             }
         }
 
-        inline for ([_][]const u8{ "tui", "input" }) |sec| {
-            try w.writer.print(",\"{s}\":{{", .{sec});
+        // 3. Managed sections (`tui`, `input`, `compaction`), preserving unknown keys inside each section without snapshotting untouched defaults
+        inline for ([_][]const u8{ "tui", "input", "compaction" }) |sec| {
+            var sec_w: std.Io.Writer.Allocating = .init(self.l0);
+            defer sec_w.deinit();
             var first = true;
             inline for (SCALAR_CONFIG_SPECS) |spec| {
-                if (spec.save_in_global_json and spec.json_section != null and std.mem.eql(u8, spec.json_section.?, sec)) {
-                    if (!first) try w.writer.writeByte(',');
+                if (spec.save_in_global_json and spec.json_section != null and std.mem.eql(u8, spec.json_section.?, sec) and self.shouldPersistScalar(existing_root, spec)) {
+                    if (!first) try sec_w.writer.writeByte(',');
                     first = false;
-                    try w.writer.print("\"{s}\":", .{spec.json_leaf});
-                    try writeScalarJsonValue(self, spec, &w.writer);
+                    try sec_w.writer.print("\"{s}\":", .{spec.json_leaf});
+                    try writeScalarJsonValue(self, spec, &sec_w.writer);
                 }
             }
-            try w.writer.writeByte('}');
+            if (existing_root) |er| {
+                if (er.get(sec)) |sv| if (sv == .object) {
+                    var sit = sv.object.iterator();
+                    while (sit.next()) |se| {
+                        const k = se.key_ptr.*;
+                        var is_managed = false;
+                        inline for (SCALAR_CONFIG_SPECS) |spec| {
+                            if (spec.save_in_global_json and spec.json_section != null and std.mem.eql(u8, spec.json_section.?, sec) and std.mem.eql(u8, spec.json_leaf, k)) {
+                                is_managed = true;
+                            }
+                        }
+                        if (is_managed) continue;
+                        if (!first) try sec_w.writer.writeByte(',');
+                        first = false;
+                        try std.json.Stringify.encodeJsonString(k, .{}, &sec_w.writer);
+                        try sec_w.writer.writeByte(':');
+                        const enc = try std.json.Stringify.valueAlloc(self.l0, se.value_ptr.*, .{});
+                        defer self.l0.free(enc);
+                        try sec_w.writer.writeAll(enc);
+                    }
+                };
+            }
+            if (sec_w.written().len > 0) {
+                try w.writer.print(",\"{s}\":{{{s}}}", .{ sec, sec_w.written() });
+            }
+        }
+
+        // 4. Preserve all non-TUI top-level sections/keys (models, deny, hooks, mcp, net, sandbox, etc.)
+        if (existing_root) |er| {
+            var rit = er.iterator();
+            while (rit.next()) |re| {
+                const k = re.key_ptr.*;
+                if (std.mem.eql(u8, k, "provider") or
+                    std.mem.eql(u8, k, "model") or
+                    std.mem.eql(u8, k, "tui") or
+                    std.mem.eql(u8, k, "input") or
+                    std.mem.eql(u8, k, "compaction"))
+                {
+                    continue;
+                }
+                var is_top_scalar = false;
+                inline for (SCALAR_CONFIG_SPECS) |spec| {
+                    if (spec.save_in_global_json and spec.json_section == null and std.mem.eql(u8, spec.json_leaf, k)) {
+                        is_top_scalar = true;
+                    }
+                }
+                if (is_top_scalar) continue;
+                try w.writer.writeByte(',');
+                try std.json.Stringify.encodeJsonString(k, .{}, &w.writer);
+                try w.writer.writeByte(':');
+                const enc = try std.json.Stringify.valueAlloc(self.l0, re.value_ptr.*, .{});
+                defer self.l0.free(enc);
+                try w.writer.writeAll(enc);
+            }
         }
         try w.writer.writeAll("}\n");
         try writeAtomicTextFile(io, self.global_config_path, w.written(), false);
@@ -1499,20 +1623,22 @@ pub const ExtManager = struct {
         }
 
         // Load global hooks.json (always trusted), and project .zbit/hooks.json ONLY when trusted
-        if (mgr.global_dir.len > 0) {
-            const ghooks = try std.fs.path.join(l0, &.{ mgr.global_dir, "hooks.json" });
-            defer l0.free(ghooks);
-            if (readOptionalTextFile(io, l0, ghooks, max_context_file_bytes)) |raw| {
-                defer l0.free(raw);
-                loadHooksJsonInto(&mgr, raw, .global) catch {};
+        if (mgr.config.hooks_enabled) {
+            if (mgr.global_dir.len > 0) {
+                const ghooks = try std.fs.path.join(l0, &.{ mgr.global_dir, "hooks.json" });
+                defer l0.free(ghooks);
+                if (readOptionalTextFile(io, l0, ghooks, max_context_file_bytes)) |raw| {
+                    defer l0.free(raw);
+                    loadHooksJsonInto(&mgr, raw, .global) catch {};
+                }
             }
-        }
-        if (eff_trust and mgr.cwd.len > 0) {
-            const phooks = try std.fs.path.join(l0, &.{ mgr.cwd, ".zbit", "hooks.json" });
-            defer l0.free(phooks);
-            if (readOptionalTextFile(io, l0, phooks, max_context_file_bytes)) |raw| {
-                defer l0.free(raw);
-                loadHooksJsonInto(&mgr, raw, .project) catch {};
+            if (eff_trust and mgr.cwd.len > 0) {
+                const phooks = try std.fs.path.join(l0, &.{ mgr.cwd, ".zbit", "hooks.json" });
+                defer l0.free(phooks);
+                if (readOptionalTextFile(io, l0, phooks, max_context_file_bytes)) |raw| {
+                    defer l0.free(raw);
+                    loadHooksJsonInto(&mgr, raw, .project) catch {};
+                }
             }
         }
 
@@ -1656,6 +1782,10 @@ pub const ExtManager = struct {
         errdefer freeSkillList(self.l0, &fresh);
         try scanSkillsInto(self, io, &fresh);
 
+        var fresh_cmds: std.ArrayList(CommandEntry) = .empty;
+        errdefer freeCommandList(self.l0, &fresh_cmds);
+        try scanCommandsInto(self, io, &fresh_cmds);
+
         var added: std.ArrayList([]const u8) = .empty;
         defer added.deinit(alloc);
         var removed: std.ArrayList([]const u8) = .empty;
@@ -1695,6 +1825,8 @@ pub const ExtManager = struct {
 
         freeSkillList(self.l0, &self.skills);
         self.skills = fresh;
+        freeCommandList(self.l0, &self.commands);
+        self.commands = fresh_cmds;
         return out;
     }
 
@@ -1771,6 +1903,8 @@ pub const ExtManager = struct {
             try std.json.Stringify.encodeJsonString(c.name, .{}, &w.writer);
             try w.writer.writeAll(",\"description\":");
             try std.json.Stringify.encodeJsonString(c.description, .{}, &w.writer);
+            try w.writer.writeAll(",\"template\":");
+            try std.json.Stringify.encodeJsonString(c.template, .{}, &w.writer);
             try w.writer.writeAll(",\"path\":");
             try std.json.Stringify.encodeJsonString(c.path, .{}, &w.writer);
             try w.writer.writeByte('}');
@@ -3666,4 +3800,159 @@ test "SCALAR_CONFIG_SPECS comptime schema roundtrip and descriptor serialization
     try cfg.unsetKey("tui.shimmer");
     try std.testing.expect(cfg.tui_shimmer);
     try std.testing.expectError(error.PolicyLocked, cfg.unsetKey("wal.fsync_mode"));
+}
+
+test "saveGlobalConfig preserves non-TUI top-level and nested config keys" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const gdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "cfg" });
+    defer gpa.free(gdir);
+    try std.Io.Dir.cwd().createDirPath(io, gdir);
+
+    const gcfg = try std.fs.path.join(gpa, &.{ gdir, "config.json" });
+    defer gpa.free(gcfg);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "cfg/config.json",
+        .data =
+        \\{
+        \\  "provider": {"auth": "api_key", "base_url": "http://127.0.0.1:8083/v1", "timeout_ms": 9000},
+        \\  "model": "qwen-35b",
+        \\  "tui": {"theme": "dark", "custom_flag": true},
+        \\  "deny": ["rm -rf /"],
+        \\  "compaction": {"enabled": false},
+        \\  "hooks": {"enabled": false},
+        \\  "net": {"allow_hosts": ["api.example.com"]}
+        \\}
+        ,
+    });
+
+    var mgr = try ExtManager.load(gpa, io, ".", false, .{ .global_dir = gdir });
+    defer mgr.deinit();
+
+    try mgr.config.setKey("tui.theme", "light", .cli);
+    try mgr.config.saveGlobalConfig(io);
+
+    const saved = try std.Io.Dir.cwd().readFileAlloc(io, gcfg, gpa, .limited(64 * 1024));
+    defer gpa.free(saved);
+    const parsed = try std.json.parseFromSlice(std.json.Value, gpa, saved, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+
+    try std.testing.expectEqualStrings("light", obj.get("tui").?.object.get("theme").?.string);
+    try std.testing.expect(obj.get("tui").?.object.get("custom_flag").?.bool);
+    try std.testing.expectEqual(@as(i64, 9000), obj.get("provider").?.object.get("timeout_ms").?.integer);
+    try std.testing.expectEqualStrings("rm -rf /", obj.get("deny").?.array.items[0].string);
+    try std.testing.expect(!obj.get("compaction").?.object.get("enabled").?.bool);
+    try std.testing.expect(!obj.get("hooks").?.object.get("enabled").?.bool);
+    try std.testing.expectEqualStrings("api.example.com", obj.get("net").?.object.get("allow_hosts").?.array.items[0].string);
+}
+
+test "P1 hooks.enabled=false gates hooks.json while preserving untrusted pre_tool, and formatExtListJson includes command template" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const ws = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "ws" });
+    defer gpa.free(ws);
+    const gdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "gdir" });
+    defer gpa.free(gdir);
+    try std.Io.Dir.cwd().createDirPath(io, ws);
+    try std.Io.Dir.cwd().createDirPath(io, gdir);
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "gdir/config.json",
+        .data = "{\"hooks\":{\"enabled\":false}}",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "gdir/hooks.json",
+        .data = "{\"rules\":[{\"id\":\"r1\",\"point\":\"pre_tool\",\"action\":\"warn\",\"tool\":\"bash\"}]}",
+    });
+    try tmp.dir.createDirPath(io, "ws/.zbit/commands");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "ws/.zbit/commands/review.md",
+        .data = "---\ndescription: Review target\n---\nPlease review $ARGUMENTS closely.",
+    });
+
+    // Trusted workspace with hooks.enabled=false MUST NOT load hooks.json rule hooks
+    var mgr_trusted = try ExtManager.load(gpa, io, ws, true, .{ .global_dir = gdir });
+    defer mgr_trusted.deinit();
+    try std.testing.expect(!mgr_trusted.config.hooks_enabled);
+    try std.testing.expectEqual(@as(usize, 0), mgr_trusted.rule_hooks.items.len);
+    try std.testing.expect(!mgr_trusted.hookMask().contains(.pre_tool));
+
+    // formatExtListJson exposes command template and reloadSkillsDelta picks up newly added commands
+    const list1 = try mgr_trusted.formatExtListJson(gpa);
+    defer gpa.free(list1);
+    try std.testing.expect(std.mem.indexOf(u8, list1, "\"template\":\"Please review $ARGUMENTS closely.\"") != null);
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "ws/.zbit/commands/greet.md",
+        .data = "Hello from custom command",
+    });
+    const delta = try mgr_trusted.reloadSkillsDelta(io, gpa);
+    defer gpa.free(delta);
+    try std.testing.expectEqualStrings("", delta);
+    try std.testing.expect(mgr_trusted.findCommand("greet") != null);
+
+    // Untrusted workspace with hooks.enabled=false MUST STILL enforce pre_tool gate
+    var mgr_untrusted = try ExtManager.load(gpa, io, ws, false, .{ .global_dir = gdir });
+    defer mgr_untrusted.deinit();
+    try std.testing.expectEqual(@as(usize, 0), mgr_untrusted.rule_hooks.items.len);
+    try std.testing.expect(mgr_untrusted.hookMask().contains(.pre_tool));
+}
+
+test "saveGlobalConfig omits untouched builtin defaults and round-trips tui.mouse and compaction.enabled" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const gdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "sparse_cfg" });
+    defer gpa.free(gdir);
+    try std.Io.Dir.cwd().createDirPath(io, gdir);
+    const gcfg = try std.fs.path.join(gpa, &.{ gdir, "config.json" });
+    defer gpa.free(gcfg);
+
+    var mgr1 = try ExtManager.load(gpa, io, ".", true, .{ .global_dir = gdir });
+    defer mgr1.deinit();
+
+    // Only modify tui.theme -> untouched builtin defaults (mouse, screen_mode, compaction) must NOT be written
+    try mgr1.config.setKey("tui.theme", "light", .cli);
+    try mgr1.config.saveGlobalConfig(io);
+
+    const saved1 = try std.Io.Dir.cwd().readFileAlloc(io, gcfg, gpa, .limited(64 * 1024));
+    defer gpa.free(saved1);
+    const p1 = try std.json.parseFromSlice(std.json.Value, gpa, saved1, .{});
+    defer p1.deinit();
+    const o1 = p1.value.object;
+    try std.testing.expectEqualStrings("light", o1.get("tui").?.object.get("theme").?.string);
+    try std.testing.expect(o1.get("tui").?.object.get("mouse") == null);
+    try std.testing.expect(o1.get("tui").?.object.get("screen_mode") == null);
+    try std.testing.expect(o1.get("compaction") == null);
+
+    // Write an existing nested key (`compaction.reserve_tokens`) to disk, then toggle tui.mouse & compaction.enabled
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = gcfg, .data = "{\"compaction\":{\"reserve_tokens\":12000}}\n" });
+    var mgr_mid = try ExtManager.load(gpa, io, ".", true, .{ .global_dir = gdir });
+    defer mgr_mid.deinit();
+    try mgr_mid.config.setKey("tui.mouse", "false", .cli);
+    try mgr_mid.config.setKey("compaction.enabled", "false", .cli);
+    try mgr_mid.config.saveGlobalConfig(io);
+
+    const saved2 = try std.Io.Dir.cwd().readFileAlloc(io, gcfg, gpa, .limited(64 * 1024));
+    defer gpa.free(saved2);
+    const p2 = try std.json.parseFromSlice(std.json.Value, gpa, saved2, .{});
+    defer p2.deinit();
+    const o2 = p2.value.object;
+    try std.testing.expect(!o2.get("tui").?.object.get("mouse").?.bool);
+    try std.testing.expect(!o2.get("compaction").?.object.get("enabled").?.bool);
+    try std.testing.expectEqual(@as(i64, 12000), o2.get("compaction").?.object.get("reserve_tokens").?.integer);
+
+    var mgr2 = try ExtManager.load(gpa, io, ".", true, .{ .global_dir = gdir });
+    defer mgr2.deinit();
+    try std.testing.expect(!mgr2.config.tui_mouse);
+    try std.testing.expect(!mgr2.config.compaction_enabled);
 }

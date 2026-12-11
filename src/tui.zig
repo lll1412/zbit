@@ -151,6 +151,7 @@ pub fn runWithPrompt(
     state.req_sessions_list = client.request("session/list", "{}") catch null;
     state.req_ext_list = client.request("ext/list", "{}") catch null;
     state.req_workspace_files = client.request("workspace/files", "{\"limit\":256}") catch null;
+    state.req_context_stats = client.request("session/context_stats", "{}") catch null;
     if (initial_prompt) |p| {
         if (p.len > 0) {
             try sendPromptRpc(l0, client, p, &state);

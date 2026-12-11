@@ -24,6 +24,7 @@ pub const WalRecordKind = enum(u8) {
     prune_checkpoint = 7,
     compaction_checkpoint = 8,
     branch_fork = 9,
+    branch_restore = 10,
 };
 
 pub const WalRecord = struct {
@@ -552,6 +553,126 @@ fn parseUpdatedSecFromSessionId(id: []const u8) i64 {
     return std.fmt.parseInt(i64, rest[0..end], 10) catch 0;
 }
 
+pub const RestorableBranch = struct {
+    restore_seq: u64,
+    branch_generation: u32,
+    turn_count: usize,
+    prompt: []u8, // owned_transfer
+};
+
+pub fn freeRestorableBranches(alloc: std.mem.Allocator, items: []RestorableBranch) void {
+    for (items) |it| {
+        if (it.prompt.len > 0) alloc.free(it.prompt);
+    }
+    alloc.free(items);
+}
+
+pub fn computeActiveWalRecordIndices(alloc: std.mem.Allocator, recs: []const WalRecord, max_seq: u64) ![]usize {
+    return computeActiveWalRecordIndicesDepth(alloc, recs, max_seq, 0);
+}
+
+pub fn collectRestorableBranches(alloc: std.mem.Allocator, recs: []const WalRecord) ![]RestorableBranch {
+    var active_idxs: std.ArrayList(usize) = .empty;
+    defer active_idxs.deinit(alloc);
+
+    var candidates: std.ArrayList(RestorableBranch) = .empty;
+    errdefer {
+        for (candidates.items) |c| {
+            if (c.prompt.len > 0) alloc.free(c.prompt);
+        }
+        candidates.deinit(alloc);
+    }
+
+    var cur_gen: u32 = 0;
+    for (recs, 0..) |rec, idx| {
+        switch (rec.kind) {
+            .turn_accepted, .step_assistant, .tool_committed => {
+                try active_idxs.append(alloc, idx);
+                cur_gen = rec.branch_generation;
+            },
+            .branch_fork => {
+                const from_turn = parseJsonU64Field(alloc, rec.payload_json, "from_turn") orelse rec.turn_id;
+                var discarded_any = false;
+                for (active_idxs.items) |aidx| {
+                    if (recs[aidx].turn_id > from_turn) {
+                        discarded_any = true;
+                        break;
+                    }
+                }
+                if (discarded_any) {
+                    try recordRestorableCandidate(alloc, &candidates, recs, active_idxs.items, cur_gen);
+                }
+                while (active_idxs.items.len > 0 and recs[active_idxs.items[active_idxs.items.len - 1]].turn_id > from_turn) {
+                    _ = active_idxs.pop();
+                }
+                cur_gen = rec.branch_generation;
+            },
+            .branch_restore => {
+                const target_seq = parseJsonU64Field(alloc, rec.payload_json, "target_seq") orelse 0;
+                if (target_seq > 0 and target_seq < rec.seq) {
+                    try recordRestorableCandidate(alloc, &candidates, recs, active_idxs.items, cur_gen);
+                    const restored = try computeActiveWalRecordIndices(alloc, recs, target_seq);
+                    defer alloc.free(restored);
+                    active_idxs.clearRetainingCapacity();
+                    try active_idxs.appendSlice(alloc, restored);
+                }
+                cur_gen = rec.branch_generation;
+            },
+            else => {},
+        }
+    }
+
+    const final_active = try computeActiveWalRecordIndices(alloc, recs, std.math.maxInt(u64));
+    defer alloc.free(final_active);
+    const final_tip_seq: u64 = if (final_active.len > 0) recs[final_active[final_active.len - 1]].seq else 0;
+
+    // Keep newest-first (descending restore_seq), deduplicated by restore_seq, skipping current tip, max 8
+    var out: std.ArrayList(RestorableBranch) = .empty;
+    errdefer {
+        for (out.items) |it| {
+            if (it.prompt.len > 0) alloc.free(it.prompt);
+        }
+        out.deinit(alloc);
+    }
+
+    var ci: usize = candidates.items.len;
+    while (ci > 0) {
+        ci -= 1;
+        const cand = &candidates.items[ci];
+        if (cand.restore_seq == 0 or cand.restore_seq == final_tip_seq) continue;
+        var dup = false;
+        for (out.items) |existing| {
+            if (existing.restore_seq == cand.restore_seq) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) continue;
+        if (out.items.len >= 8) break;
+        const prompt_owned = cand.prompt;
+        cand.prompt = &.{};
+        try out.append(alloc, .{
+            .restore_seq = cand.restore_seq,
+            .branch_generation = cand.branch_generation,
+            .turn_count = cand.turn_count,
+            .prompt = prompt_owned,
+        });
+    }
+
+    for (candidates.items) |c| {
+        if (c.prompt.len > 0) alloc.free(c.prompt);
+    }
+    candidates.deinit(alloc);
+
+    const SortCtx = struct {
+        fn desc(_: void, a: RestorableBranch, b: RestorableBranch) bool {
+            return a.restore_seq > b.restore_seq;
+        }
+    };
+    std.mem.sort(RestorableBranch, out.items, {}, SortCtx.desc);
+    return try out.toOwnedSlice(alloc);
+}
+
 pub fn listSessionsInDir(io: std.Io, alloc: std.mem.Allocator, dir_path: []const u8) ![]SessionSummary {
     var list: std.ArrayList(SessionSummary) = .empty;
     errdefer {
@@ -584,32 +705,41 @@ pub fn listSessionsInDir(io: std.Io, alloc: std.mem.Allocator, dir_path: []const
         };
         defer WalReader.freeReplay(alloc, recs);
 
-        var turns: usize = 0;
-        var raw_title: ?[]const u8 = null;
-        var parsed_title_holder: ?std.json.Parsed(std.json.Value) = null;
-        defer if (parsed_title_holder) |*ph| ph.deinit();
+        const active_idxs = computeActiveWalRecordIndices(alloc, recs, std.math.maxInt(u64)) catch {
+            alloc.free(full_path);
+            continue;
+        };
+        defer alloc.free(active_idxs);
 
+        var total_turns: usize = 0;
+        var fallback_title: ?[]u8 = null;
+        defer if (fallback_title) |ft| alloc.free(ft);
         for (recs) |rec| {
             if (rec.kind == .turn_accepted) {
-                turns += 1;
-                if (raw_title == null and rec.payload_json.len > 2) {
-                    if (std.json.parseFromSlice(std.json.Value, alloc, rec.payload_json, .{ .ignore_unknown_fields = true })) |p| {
-                        if (p.value == .object) {
-                            if (p.value.object.get("prompt")) |pv| if (pv == .string and pv.string.len > 0) {
-                                parsed_title_holder = p;
-                                raw_title = pv.string;
-                                continue;
-                            };
-                        }
-                        p.deinit();
-                    } else |_| {}
+                total_turns += 1;
+                if (fallback_title == null) {
+                    fallback_title = try parseJsonStringFieldAlloc(alloc, rec.payload_json, "prompt");
                 }
             }
         }
-        if (turns == 0) {
+        if (total_turns == 0) {
             alloc.free(full_path);
             continue;
         }
+
+        var turns: usize = 0;
+        var active_title: ?[]u8 = null;
+        defer if (active_title) |at| alloc.free(at);
+        for (active_idxs) |ridx| {
+            const rec = recs[ridx];
+            if (rec.kind == .turn_accepted) {
+                turns += 1;
+                if (active_title == null) {
+                    active_title = try parseJsonStringFieldAlloc(alloc, rec.payload_json, "prompt");
+                }
+            }
+        }
+        const raw_title: ?[]const u8 = active_title orelse fallback_title;
 
         const id_owned = try alloc.dupe(u8, id_slice);
         errdefer alloc.free(id_owned);
@@ -641,6 +771,96 @@ pub fn listSessionsInDir(io: std.Io, alloc: std.mem.Allocator, dir_path: []const
 }
 
 // ════════════════ § 2 内部实现与测试 ════════════════
+
+fn parseJsonU64Field(alloc: std.mem.Allocator, payload_json: []const u8, key: []const u8) ?u64 {
+    if (payload_json.len <= 2) return null;
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, payload_json, .{ .ignore_unknown_fields = true }) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const val = parsed.value.object.get(key) orelse return null;
+    if (val == .integer and val.integer >= 0) return @intCast(val.integer);
+    return null;
+}
+
+fn parseJsonStringFieldAlloc(alloc: std.mem.Allocator, payload_json: []const u8, key: []const u8) !?[]u8 {
+    if (payload_json.len <= 2) return null;
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, payload_json, .{ .ignore_unknown_fields = true }) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const val = parsed.value.object.get(key) orelse return null;
+    if (val == .string and val.string.len > 0) return try alloc.dupe(u8, val.string);
+    return null;
+}
+
+fn computeActiveWalRecordIndicesDepth(
+    alloc: std.mem.Allocator,
+    recs: []const WalRecord,
+    max_seq: u64,
+    depth: u8,
+) anyerror![]usize {
+    var active: std.ArrayList(usize) = .empty;
+    errdefer active.deinit(alloc);
+
+    for (recs, 0..) |rec, idx| {
+        if (rec.seq > max_seq) break;
+        switch (rec.kind) {
+            .turn_accepted, .step_assistant, .tool_committed, .compaction_checkpoint => {
+                try active.append(alloc, idx);
+            },
+            .branch_fork => {
+                const from_turn = parseJsonU64Field(alloc, rec.payload_json, "from_turn") orelse rec.turn_id;
+                while (active.items.len > 0 and recs[active.items[active.items.len - 1]].turn_id > from_turn) {
+                    _ = active.pop();
+                }
+            },
+            .branch_restore => {
+                const target_seq = parseJsonU64Field(alloc, rec.payload_json, "target_seq") orelse 0;
+                if (target_seq > 0 and target_seq < rec.seq and depth < 64) {
+                    const restored = try computeActiveWalRecordIndicesDepth(alloc, recs, target_seq, depth + 1);
+                    defer alloc.free(restored);
+                    active.clearRetainingCapacity();
+                    try active.appendSlice(alloc, restored);
+                }
+            },
+            else => {},
+        }
+    }
+    return try active.toOwnedSlice(alloc);
+}
+
+fn recordRestorableCandidate(
+    alloc: std.mem.Allocator,
+    candidates: *std.ArrayList(RestorableBranch),
+    recs: []const WalRecord,
+    active_idxs: []const usize,
+    branch_gen: u32,
+) !void {
+    if (active_idxs.len == 0) return;
+    var turn_count: usize = 0;
+    var last_prompt_idx: ?usize = null;
+    for (active_idxs) |aidx| {
+        if (recs[aidx].kind == .turn_accepted) {
+            turn_count += 1;
+            last_prompt_idx = aidx;
+        }
+    }
+    if (turn_count == 0) return;
+    const tip_seq = recs[active_idxs[active_idxs.len - 1]].seq;
+    if (tip_seq == 0) return;
+
+    var prompt_owned: []u8 = &.{};
+    if (last_prompt_idx) |pidx| {
+        prompt_owned = (try parseJsonStringFieldAlloc(alloc, recs[pidx].payload_json, "prompt")) orelse &.{};
+    }
+    errdefer if (prompt_owned.len > 0) alloc.free(prompt_owned);
+
+    try candidates.append(alloc, .{
+        .restore_seq = tip_seq,
+        .branch_generation = branch_gen,
+        .turn_count = turn_count,
+        .prompt = prompt_owned,
+    });
+}
 
 fn syncDir(dir: std.Io.Dir) !void {
     if (@import("builtin").os.tag != .linux) return;
@@ -945,4 +1165,61 @@ test "computeWorkspaceSessionsDir and listSessionsInDir skip empty WALs and sort
     try std.testing.expectEqualStrings("s_1000_1", found[1].id);
     try std.testing.expectEqual(@as(usize, 1), found[1].turns);
     try std.testing.expectEqualStrings("older task second line", found[1].title);
+
+    // Session rewound to turn 0 via branch_fork reports 0 active turns while keeping fallback title
+    const rewound_p = try std.fs.path.join(gpa, &.{ sdir, "s_3000_3.wal" });
+    defer gpa.free(rewound_p);
+    {
+        var w = try WalWriter.open(io, rewound_p);
+        defer w.deinit(io);
+        _ = try w.appendBatchFsync(io, gpa, &.{
+            .{ .seq = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"rewound goal\"}" },
+            .{ .seq = 0, .kind = .turn_accepted, .turn_id = 2, .payload_json = "{\"prompt\":\"second\"}" },
+            .{ .seq = 0, .branch_generation = 1, .kind = .branch_fork, .turn_id = 0, .payload_json = "{\"from_turn\":0}" },
+        });
+    }
+
+    const found2 = try listSessionsInDir(io, gpa, sdir);
+    defer freeSessionSummaries(gpa, found2);
+    try std.testing.expectEqual(@as(usize, 3), found2.len);
+    try std.testing.expectEqualStrings("s_3000_3", found2[0].id);
+    try std.testing.expectEqual(@as(usize, 0), found2[0].turns);
+    try std.testing.expectEqualStrings("rewound goal", found2[0].title);
+
+    // Restoring abandoned branch via branch_restore recovers turns and excludes current tip from collectRestorableBranches
+    {
+        var w = try WalWriter.open(io, rewound_p);
+        defer w.deinit(io);
+        const pre_recs = try WalReader.init(rewound_p).replayRange(io, gpa, 1, 16);
+        defer WalReader.freeReplay(gpa, pre_recs);
+        w.next_seq = pre_recs[pre_recs.len - 1].seq + 1;
+
+        const pre_branches = try collectRestorableBranches(gpa, pre_recs);
+        defer freeRestorableBranches(gpa, pre_branches);
+        try std.testing.expectEqual(@as(usize, 1), pre_branches.len);
+        try std.testing.expectEqual(@as(u64, 2), pre_branches[0].restore_seq);
+        try std.testing.expectEqual(@as(u32, 0), pre_branches[0].branch_generation);
+        try std.testing.expectEqual(@as(usize, 2), pre_branches[0].turn_count);
+        try std.testing.expectEqualStrings("second", pre_branches[0].prompt);
+
+        _ = try w.appendFsync(io, gpa, .{
+            .seq = 0,
+            .branch_generation = 2,
+            .kind = .branch_restore,
+            .turn_id = 2,
+            .payload_json = "{\"target_seq\":2}",
+        });
+    }
+
+    const found3 = try listSessionsInDir(io, gpa, sdir);
+    defer freeSessionSummaries(gpa, found3);
+    try std.testing.expectEqualStrings("s_3000_3", found3[0].id);
+    try std.testing.expectEqual(@as(usize, 2), found3[0].turns);
+    try std.testing.expectEqualStrings("rewound goal", found3[0].title);
+
+    const post_recs = try WalReader.init(rewound_p).replayRange(io, gpa, 1, 16);
+    defer WalReader.freeReplay(gpa, post_recs);
+    const post_branches = try collectRestorableBranches(gpa, post_recs);
+    defer freeRestorableBranches(gpa, post_branches);
+    try std.testing.expectEqual(@as(usize, 0), post_branches.len);
 }

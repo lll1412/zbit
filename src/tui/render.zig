@@ -48,6 +48,7 @@ const TuiAppState = state_mod.TuiAppState;
 const isSlashPopupOpen = state_mod.isSlashPopupOpen;
 const isSlashArgPopupOpen = state_mod.isSlashArgPopupOpen;
 const isAtPopupOpen = state_mod.isAtPopupOpen;
+const filterCustomCommandIndices = state_mod.filterCustomCommandIndices;
 const collectSlashArgOptions = state_mod.collectSlashArgOptions;
 const rebuildVisualRowCache = layout.rebuildVisualRowCache;
 const rebuildTailRows = layout.rebuildTailRows;
@@ -697,7 +698,10 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
     // 5b. Slash command autocomplete popup flush above composer
     if (isSlashPopupOpen(state) and win.height >= Layout.slash_popup_min_screen_height) {
         var matches: [BUILTIN_SLASH_COMMANDS.len]SlashCommandSpec = undefined;
-        const mcount = filterSlashCommands(state.composer.items, &matches);
+        const bcount = filterSlashCommands(state.composer.items, &matches);
+        var custom_matches: [32]usize = undefined;
+        const ccount = filterCustomCommandIndices(state.custom_commands.items, state.composer.items, &custom_matches);
+        const mcount = bcount + ccount;
         if (mcount > 0) {
             const max_vis: usize = @min(Layout.slash_popup_max_rows, @as(usize, win.height -| (dynamic_chrome_rows + strip_rows + 1)));
             const vis_rows: usize = @min(mcount, @max(@as(usize, 1), max_vis));
@@ -718,14 +722,23 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
             var r: usize = 0;
             while (r < vis_rows and state.slash_popup_vp.scroll_offset + r < mcount) : (r += 1) {
                 const idx = state.slash_popup_vp.scroll_offset + r;
-                const sp = matches[idx];
                 const is_sel = (idx == state.slash_popup_vp.selected);
-                const raw_line = try fa.print(" {s} /{s} {s} — {s}", .{
-                    if (is_sel) "▸" else " ",
-                    sp.name,
-                    sp.args_hint,
-                    sp.summary,
-                });
+                const raw_line = if (idx < bcount) blk: {
+                    const sp = matches[idx];
+                    break :blk try fa.print(" {s} /{s} {s} — {s}", .{
+                        if (is_sel) "▸" else " ",
+                        sp.name,
+                        sp.args_hint,
+                        sp.summary,
+                    });
+                } else blk: {
+                    const cc = state.custom_commands.items[custom_matches[idx - bcount]];
+                    break :blk try fa.print(" {s} /{s} [cmd] — {s}", .{
+                        if (is_sel) "▸" else " ",
+                        cc.name,
+                        if (cc.description.len > 0) cc.description else "custom command",
+                    });
+                };
                 const line = try truncateUtf8ToWidth(fa, raw_line, inner_w);
                 const row_st: vaxis.Style = if (is_sel)
                     (if (tokens.mode == .no_color) .{ .reverse = true, .bold = true } else .{ .fg = tokens.fg_primary, .bg = tokens.selection_bg, .bold = true })
@@ -1011,40 +1024,77 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                 }
             }
         } else {
+            const ct = state.ctx_telemetry;
+            const eff_win: u64 = if (ct.loaded and ct.context_window > 0) ct.context_window else state.active_context_window;
+            const eff_used_tok: u64 = if (state.prompt_tokens > 0) state.prompt_tokens else if (ct.loaded) ct.total_est_tokens else 0;
+            const eff_ctx_pct: u32 = if (state.prompt_tokens > 0) state.ctx_pct else if (ct.loaded) ct.utilization_pct else 0;
+            const eff_cached_tok: u64 = if (state.cached_tokens > 0) state.cached_tokens else if (ct.loaded) @max(ct.last_cached_tokens, ct.last_cache_n) else 0;
+            const eff_kv_pct: u32 = if (state.prompt_tokens > 0) state.kv_pct else if (ct.loaded) ct.kv_hit_pct else 0;
+            const sha_slice: []const u8 = if (ct.l0_prefix_hex_len > 0) ct.l0_prefix_hex[0..@min(ct.l0_prefix_hex_len, 12)] else "-";
+
             var ptok_b: [24]u8 = undefined;
             var ctok_b: [24]u8 = undefined;
             var wtok_b: [24]u8 = undefined;
             var win_bar_b: [48]u8 = undefined;
             var cache_bar_b: [48]u8 = undefined;
-            const win_bar = formatProgressBar(&win_bar_b, state.ctx_pct, 12);
-            const cache_bar = formatProgressBar(&cache_bar_b, state.kv_pct, 12);
-            const ctx_lines = [7][]const u8{
+            const win_bar = formatProgressBar(&win_bar_b, eff_ctx_pct, 12);
+            const cache_bar = formatProgressBar(&cache_bar_b, eff_kv_pct, 12);
+            const ctx_lines = [9][]const u8{
                 "  ── Context & Cache Telemetry ──",
                 try fa.print("  Window   [{s}] {d:>3}%   {s} / {s} tok", .{
                     win_bar,
-                    state.ctx_pct,
-                    formatCompactTokens(&ptok_b, state.prompt_tokens),
-                    formatCompactTokens(&wtok_b, state.active_context_window),
+                    eff_ctx_pct,
+                    formatCompactTokens(&ptok_b, eff_used_tok),
+                    formatCompactTokens(&wtok_b, eff_win),
                 }),
-                try fa.print("  Cache    [{s}] {d:>3}%   {s} cached (cache hit rate)", .{
+                try fa.print("  Cache    [{s}] {d:>3}%   {s} cached · branch #{d}", .{
                     cache_bar,
-                    state.kv_pct,
-                    formatCompactTokens(&ctok_b, state.cached_tokens),
-                }),
-                try fa.print("  Output   {d} tok · {d} tok/s · branch #{d}", .{
-                    state.completion_tokens,
-                    state.tok_per_sec,
+                    eff_kv_pct,
+                    formatCompactTokens(&ctok_b, eff_cached_tok),
                     state.branch_generation,
                 }),
-                "  ── Model & Compaction ──",
+                try fa.print("  L0 Pfx   A:{d}B + B:{d}B + tools:{d}B (~{d} tok) sha:{s}", .{
+                    ct.l0_a_bytes,
+                    ct.l0_b_bytes,
+                    ct.l0_tools_json_bytes,
+                    ct.l0_est_tokens,
+                    sha_slice,
+                }),
+                try fa.print("  L1 Hist  {d} msgs · {d} segs · {d}B (~{d} tok)", .{
+                    ct.l1_message_count,
+                    ct.l1_segments,
+                    ct.l1_bytes,
+                    ct.l1_est_tokens,
+                }),
+                try fa.print("  Output   {d} tok · {d} tok/s · q(steer:{d} follow:{d})", .{
+                    state.completion_tokens,
+                    state.tok_per_sec,
+                    ct.steer_queued,
+                    ct.follow_up_queued,
+                }),
+                "  ── Governance & Model ──",
                 try fa.print("  Model    {s} · effort {s} · {s}", .{
                     state.activeModel(),
                     state.activeEffortStr(),
                     state.capsSummary(),
                 }),
-                "  Policy   Stage A: 80% prune · Stage B: /compact [focus] + <=6K",
+                try fa.print("  Policy   prunes:{d} · compacts:{d} · cache_reg:{d} · resv:{d}k/keep:{d}k", .{
+                    ct.prune_count,
+                    ct.compaction_count,
+                    ct.cache_regressions,
+                    ct.reserve_tokens / 1000,
+                    ct.keep_recent_tokens / 1000,
+                }),
             };
-            const status_lines = [8][]const u8{
+            var skill_cnt: usize = 0;
+            for (state.at_candidates.items) |ac| {
+                if (ac.kind == .skill) skill_cnt += 1;
+            }
+            const unknown_line: []const u8 = if (state.unknown_calls.items.len > 0)
+                try fa.print("  Unresolved {d} call(s): {s} (run /reconcile)", .{ state.unknown_calls.items.len, state.unknown_calls.items[0] })
+            else
+                "  Unresolved 0 call(s) · WAL outcome tracking clean";
+            const status_lines = [10][]const u8{
                 "  ── Runtime ──",
                 "  Engine   zbit 0.1.0 (zig 0.17.1) · serve via UnixSocketPair",
                 try fa.print("  State    {s} · running:{} · theme:{s} · view:{s}", .{
@@ -1053,10 +1103,16 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                     @tagName(state.panel.currentTheme()),
                     @tagName(state.view_mode),
                 }),
+                try fa.print("  Exts     skills:{d} · cmds:{d} · rules:{d}", .{
+                    skill_cnt,
+                    state.custom_commands.items.len,
+                    state.loaded_rules.items.len,
+                }),
                 "  ── Safety & Storage ──",
                 try fa.print("  Policy   permissions={s} · wal.fsync_mode=full_barrier", .{
                     state.panel.currentPerm(),
                 }),
+                unknown_line,
                 "  ── Renderer ──",
                 try fa.print("  Cache    VisualRowCache hits={d} misses={d} last={d}B", .{
                     state.row_cache.hits,
@@ -1459,6 +1515,7 @@ pub fn renderRewindPanel(
     const body_rows_desired: usize = switch (state.rewind_step) {
         .pick_turn => @max(@as(usize, 1), @min(state.rewind_turns.items.len, @max(@as(usize, 1), max_vis))),
         .pick_mode => 4,
+        .confirm_clear_all => 3,
     };
     const desired_h: usize = Layout.panel_border_rows + 4 + body_rows_desired;
     const ph: u16 = @intCast(@min(desired_h, avail_h));
@@ -1484,6 +1541,11 @@ pub fn renderRewindPanel(
         if (state.rewind_turns.items.len > 0) {
             try renderPopupCounterBadge(fa, win, margin_x, comp_w, py, state.rewind_vp.selected, state.rewind_turns.items.len, tokens);
         }
+    } else if (state.rewind_step == .confirm_clear_all) {
+        _ = mwin.printSegment(.{
+            .text = try truncateUtf8ToWidth(fa, " ↺ Rewind · Clear all turns", inner_w),
+            .style = .{ .fg = tokens.warn, .bg = tokens.bg_surface, .bold = true },
+        }, .{ .row_offset = 0 });
     } else {
         const hdr_txt: []const u8 = if (state.rewind_turns.items.len > 0) blk: {
             const sel = @min(state.rewind_vp.selected, state.rewind_turns.items.len - 1);
@@ -1498,6 +1560,15 @@ pub fn renderRewindPanel(
     if (mwin.height >= 4) {
         try renderHairlineDivider(fa, mwin, 1, tokens.border, tokens.bg_surface);
         try renderHairlineDivider(fa, mwin, @intCast(mwin.height - 2), tokens.border, tokens.bg_surface);
+    }
+
+    var max_active_turn: u32 = 0;
+    var active_turn_count: usize = 0;
+    for (state.rewind_turns.items) |it| {
+        if (it.kind == .turn and it.turn_idx > 0) {
+            active_turn_count += 1;
+            if (it.turn_idx > max_active_turn) max_active_turn = it.turn_idx;
+        }
     }
 
     const vis_rows: usize = if (body_limit > body_top) @as(usize, body_limit - body_top) else 1;
@@ -1527,21 +1598,37 @@ pub fn renderRewindPanel(
                 const rwin = mwin.child(.{ .x_off = 0, .y_off = @intCast(draw_y), .width = mwin.width, .height = 1 });
                 rwin.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = row_st });
 
-                const left_raw: []const u8 = if (t.turn_idx == 0)
-                    try fa.print(" {s} Turn 0 · Empty session (start)", .{if (is_sel) "▸" else " "})
-                else blk: {
-                    const flat = try flattenSingleLine(fa, t.prompt);
-                    if (flat.len > 0) {
-                        break :blk try fa.print(" {s} Turn {d} · {s}", .{ if (is_sel) "▸" else " ", t.turn_idx, flat });
-                    }
-                    break :blk try fa.print(" {s} Turn {d}", .{ if (is_sel) "▸" else " ", t.turn_idx });
+                const marker = if (is_sel) "▸" else " ";
+                const flat = try flattenSingleLine(fa, t.prompt);
+                const left_raw: []const u8 = switch (t.kind) {
+                    .restore_branch => if (flat.len > 0)
+                        try fa.print(" {s} ↩ Restore gen {d} ({d} turns) · {s}", .{ marker, t.branch_generation, t.turn_count, flat })
+                    else
+                        try fa.print(" {s} ↩ Restore gen {d} ({d} turns)", .{ marker, t.branch_generation, t.turn_count }),
+                    .turn => if (t.turn_idx == 0)
+                        try fa.print(" {s} Turn 0 · Clear all turns (start)", .{marker})
+                    else if (t.turn_idx == max_active_turn and max_active_turn > 0)
+                        (if (flat.len > 0)
+                            try fa.print(" {s} Turn {d} (current) · {s}", .{ marker, t.turn_idx, flat })
+                        else
+                            try fa.print(" {s} Turn {d} (current)", .{ marker, t.turn_idx }))
+                    else if (flat.len > 0)
+                        try fa.print(" {s} Turn {d} (keep through #{d}) · {s}", .{ marker, t.turn_idx, t.turn_idx, flat })
+                    else
+                        try fa.print(" {s} Turn {d} (keep through #{d})", .{ marker, t.turn_idx, t.turn_idx }),
                 };
 
-                if (t.edited_files_after > 0) {
-                    const badge = if (t.edited_files_after == 1)
+                const badge_opt: ?[]const u8 = if (t.kind == .restore_branch)
+                    "restore"
+                else if (t.edited_files_after > 0)
+                    (if (t.edited_files_after == 1)
                         "1 file"
                     else
-                        try fa.print("{d} files", .{t.edited_files_after});
+                        try fa.print("{d} files", .{t.edited_files_after}))
+                else
+                    null;
+
+                if (badge_opt) |badge| {
                     const badge_w = utf8DisplayWidth(badge);
                     const reserve_r = badge_w + 1;
                     const left_budget: usize = if (inner_w > reserve_r + 2) inner_w - (reserve_r + 2) else @max(@as(usize, 4), inner_w / 2);
@@ -1549,10 +1636,11 @@ pub fn renderRewindPanel(
                     _ = rwin.printSegment(.{ .text = left_line, .style = row_st }, .{ .col_offset = 0 });
                     if (inner_w > reserve_r + 1) {
                         const badge_col: u16 = @intCast(inner_w - reserve_r);
+                        const badge_fg = if (t.kind == .restore_branch) tokens.ok else tokens.warn;
                         const badge_st: vaxis.Style = if (tokens.mode == .no_color)
                             row_st
                         else
-                            .{ .fg = tokens.warn, .bg = row_st.bg, .bold = is_sel };
+                            .{ .fg = badge_fg, .bg = row_st.bg, .bold = is_sel };
                         _ = rwin.printSegment(.{ .text = badge, .style = badge_st }, .{ .col_offset = badge_col });
                     }
                 } else {
@@ -1561,6 +1649,20 @@ pub fn renderRewindPanel(
                 }
             }
         }
+    } else if (state.rewind_step == .confirm_clear_all) {
+        if (body_top < body_limit) {
+            const msg1 = try fa.print("  Discard all {d} active turn(s) and clear the timeline?", .{active_turn_count});
+            _ = mwin.printSegment(.{
+                .text = try truncateUtf8ToWidth(fa, msg1, inner_w),
+                .style = .{ .fg = tokens.warn, .bg = tokens.bg_surface, .bold = true },
+            }, .{ .row_offset = body_top });
+        }
+        if (body_top + 1 < body_limit) {
+            _ = mwin.printSegment(.{
+                .text = try truncateUtf8ToWidth(fa, "  Previous turns stay in WAL and can be restored anytime via /rewind.", inner_w),
+                .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_surface },
+            }, .{ .row_offset = body_top + 1 });
+        }
     } else if (state.rewind_turns.items.len > 0) {
         const sel = @min(state.rewind_vp.selected, state.rewind_turns.items.len - 1);
         const target = state.rewind_turns.items[sel];
@@ -1568,7 +1670,7 @@ pub fn renderRewindPanel(
         if (cur_row < body_limit) {
             const flat = try flattenSingleLine(fa, target.prompt);
             const target_line = if (target.turn_idx == 0)
-                "  Target: Turn 0 · Empty session (start)"
+                "  Target: Turn 0 · Clear all turns (start)"
             else if (flat.len > 0)
                 try fa.print("  Target: Turn {d} · {s}", .{ target.turn_idx, flat })
             else
@@ -1604,6 +1706,7 @@ pub fn renderRewindPanel(
         const hint = switch (state.rewind_step) {
             .pick_turn => "↑/↓ select · Enter choose · Esc close",
             .pick_mode => "↑/↓ toggle · 1/2/Enter confirm · Esc back",
+            .confirm_clear_all => "Enter/y confirm clear · Esc/n back",
         };
         _ = mwin.printSegment(.{
             .text = try truncateUtf8ToWidth(fa, hint, @max(@as(usize, 4), inner_w -| 2)),

@@ -82,6 +82,7 @@ pub const StreamOptions = struct {
     reasoning_history: ReasoningHistory = .keep,
     retry: RetryPolicy = .{},
     cancel_flag: ?*const std.atomic.Value(bool) = null,
+    err_detail: ?*[]u8 = null,
 };
 
 pub const RequestParts = struct {
@@ -196,10 +197,15 @@ pub fn streamChat(
             var err_tbuf: [4096]u8 = undefined;
             const er = response.reader(&err_tbuf);
             var sink: [1024]u8 = undefined;
-            _ = er.readSliceShort(&sink) catch 0;
+            const sn = er.readSliceShort(&sink) catch 0;
 
             if (attempt_idx + 1 >= max_attempts) {
-                return if (response.head.status == .too_many_requests or response.head.status == .service_unavailable)
+                const is_rate = response.head.status == .too_many_requests or response.head.status == .service_unavailable;
+                const err_name = if (is_rate) "HttpRateLimited" else "HttpServerError";
+                if (req_parts.opts.err_detail) |ed| {
+                    ed.* = formatHttpErrorDetail(turn_arena, err_name, response.head.status, sink[0..sn]) catch &.{};
+                }
+                return if (is_rate)
                     error.HttpRateLimited
                 else
                     error.HttpServerError;
@@ -220,10 +226,21 @@ pub fn streamChat(
             const bn = er.readSliceShort(&body_buf) catch 0;
             const err_body = body_buf[0..bn];
             if (isContextOverflowBody(err_body)) return error.ContextOverflow;
+            if (req_parts.opts.err_detail) |ed| {
+                ed.* = formatHttpErrorDetail(turn_arena, "HttpBadRequest", response.head.status, err_body) catch &.{};
+            }
             return error.HttpBadRequest;
         }
 
         if (response.head.status != .ok) {
+            var err_tbuf: [4096]u8 = undefined;
+            const er = response.reader(&err_tbuf);
+            var body_buf: [4096]u8 = undefined;
+            const bn = er.readSliceShort(&body_buf) catch 0;
+            const err_body = body_buf[0..bn];
+            if (req_parts.opts.err_detail) |ed| {
+                ed.* = formatHttpErrorDetail(turn_arena, "HttpUnexpectedStatus", response.head.status, err_body) catch &.{};
+            }
             return error.HttpUnexpectedStatus;
         }
 
@@ -714,6 +731,106 @@ fn isContextOverflowBody(body: []const u8) bool {
         std.ascii.findIgnoreCase(body, "exceeds") != null;
 }
 
+fn isDetailTokenChar(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_' or c == '-' or c == '.';
+}
+
+fn redactSecretsInline(alloc: std.mem.Allocator, input: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+
+    var i: usize = 0;
+    while (i < input.len) {
+        if (i + 12 <= input.len and std.mem.startsWith(u8, input[i..], "sk-")) {
+            if (std.mem.startsWith(u8, input[i..], "sk-***REDACTED***")) {
+                try out.appendSlice(alloc, "sk-***REDACTED***");
+                i += "sk-***REDACTED***".len;
+                continue;
+            }
+            var j = i + 3;
+            while (j < input.len and isDetailTokenChar(input[j])) : (j += 1) {}
+            if (j - i >= 12) {
+                try out.appendSlice(alloc, "sk-***REDACTED***");
+                i = j;
+                continue;
+            }
+        }
+        if (i + 10 <= input.len and std.mem.startsWith(u8, input[i..], "Bearer ")) {
+            var j = i + "Bearer ".len;
+            while (j < input.len and isDetailTokenChar(input[j])) : (j += 1) {}
+            if (j - (i + "Bearer ".len) >= 8) {
+                try out.appendSlice(alloc, "Bearer sk-***REDACTED***");
+                i = j;
+                continue;
+            }
+        }
+        try out.append(alloc, input[i]);
+        i += 1;
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+fn extractHttpErrorText(alloc: std.mem.Allocator, raw_body: []const u8) ![]u8 {
+    const trimmed = std.mem.trim(u8, raw_body, " \t\r\n");
+    var picked: []const u8 = trimmed;
+    var parsed_opt: ?std.json.Parsed(std.json.Value) = std.json.parseFromSlice(std.json.Value, alloc, trimmed, .{ .ignore_unknown_fields = true }) catch null;
+    defer if (parsed_opt) |*p| p.deinit();
+
+    if (parsed_opt) |p| {
+        if (p.value == .object) {
+            const obj = p.value.object;
+            if (obj.get("error")) |ev| {
+                if (ev == .object) {
+                    if (ev.object.get("message")) |mv| if (mv == .string and mv.string.len > 0) {
+                        picked = mv.string;
+                    };
+                } else if (ev == .string and ev.string.len > 0) {
+                    picked = ev.string;
+                }
+            } else if (obj.get("message")) |mv| {
+                if (mv == .string and mv.string.len > 0) picked = mv.string;
+            } else if (obj.get("detail")) |dv| {
+                if (dv == .string and dv.string.len > 0) picked = dv.string;
+            }
+        }
+    }
+
+    const redacted = try redactSecretsInline(alloc, picked);
+    defer alloc.free(redacted);
+
+    var collapsed: std.ArrayList(u8) = .empty;
+    defer collapsed.deinit(alloc);
+    var prev_space = true;
+    for (redacted) |b| {
+        const is_ws = (b == ' ' or b == '\r' or b == '\n' or b == '\t');
+        if (is_ws) {
+            if (!prev_space) {
+                try collapsed.append(alloc, ' ');
+                prev_space = true;
+            }
+        } else {
+            try collapsed.append(alloc, b);
+            prev_space = false;
+        }
+    }
+    const clean = std.mem.trim(u8, collapsed.items, " ");
+    const cap: usize = 240;
+    if (clean.len <= cap) return alloc.dupe(u8, clean);
+    var cut = cap;
+    while (cut > 0 and (clean[cut] & 0xC0) == 0x80) : (cut -= 1) {}
+    return alloc.dupe(u8, clean[0..cut]);
+}
+
+fn formatHttpErrorDetail(alloc: std.mem.Allocator, err_name: []const u8, status: std.http.Status, raw_body: []const u8) ![]u8 {
+    const excerpt = try extractHttpErrorText(alloc, raw_body);
+    defer alloc.free(excerpt);
+    const code = @backingInt(status);
+    if (excerpt.len == 0) {
+        return alloc.print("{s} ({d})", .{ err_name, code });
+    }
+    return alloc.print("{s} ({d}): {s}", .{ err_name, code, excerpt });
+}
+
 const ToolSlotAcc = struct {
     active: bool = false,
     id: []const u8 = "",
@@ -1007,6 +1124,8 @@ const MockLlmScenario = enum {
     drop_conn_then_ok,
     mid_stream_drop_then_ok,
     overflow_400,
+    bad_request_400_detail,
+    unexpected_422_detail,
     truncated_length,
 };
 
@@ -1126,6 +1245,20 @@ const MockLlmServer = struct {
                         .{ err_body.len, err_body },
                     );
                 },
+                .bad_request_400_detail => {
+                    const err_body = "{\"error\":{\"message\":\"Unrecognized request argument supplied: chat_template_kwargs (key sk-secret1234567890)\"}}";
+                    try w.interface.print(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                        .{ err_body.len, err_body },
+                    );
+                },
+                .unexpected_422_detail => {
+                    const err_body = "{\"detail\":\"invalid model parameters\"}";
+                    try w.interface.print(
+                        "HTTP/1.1 422 Unprocessable Entity\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                        .{ err_body.len, err_body },
+                    );
+                },
                 .truncated_length => {
                     const sse =
                         "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}\n\n" ++
@@ -1145,6 +1278,7 @@ const MockLlmServer = struct {
 fn runLlmScenarioTest(scenario: MockLlmScenario) !struct {
     stats: ?TurnStats,
     err: ?anyerror,
+    err_detail: []u8,
     saw_discarded_retry: bool,
     saw_discarded_trunc: bool,
     saw_tool_ready: bool,
@@ -1189,6 +1323,8 @@ fn runLlmScenarioTest(scenario: MockLlmScenario) !struct {
     };
     var cb_ctx: CbCtx = .{};
 
+    var err_detail_arena: []u8 = &.{};
+
     const res = streamChat(
         io,
         &pool,
@@ -1199,6 +1335,7 @@ fn runLlmScenarioTest(scenario: MockLlmScenario) !struct {
             .header_json = "{\"model\":\"qwen-35b\",\"messages\":[",
             .parts = &.{.{ .escaped_text = "hi" }},
             .tail_json = ",\"stream\":true}",
+            .opts = .{ .err_detail = &err_detail_arena },
         },
         1,
         CbCtx.cb,
@@ -1206,10 +1343,12 @@ fn runLlmScenarioTest(scenario: MockLlmScenario) !struct {
     );
 
     try group.await(io);
+    const owned_detail = if (err_detail_arena.len > 0) try gpa.dupe(u8, err_detail_arena) else @as([]u8, &.{});
     if (res) |st| {
         return .{
             .stats = st,
             .err = null,
+            .err_detail = owned_detail,
             .saw_discarded_retry = cb_ctx.discarded_retry,
             .saw_discarded_trunc = cb_ctx.discarded_trunc,
             .saw_tool_ready = cb_ctx.tool_ready,
@@ -1218,6 +1357,7 @@ fn runLlmScenarioTest(scenario: MockLlmScenario) !struct {
         return .{
             .stats = null,
             .err = err,
+            .err_detail = owned_detail,
             .saw_discarded_retry = cb_ctx.discarded_retry,
             .saw_discarded_trunc = cb_ctx.discarded_trunc,
             .saw_tool_ready = cb_ctx.tool_ready,
@@ -1426,4 +1566,24 @@ test "processSseJson parses completion_tokens_details.reasoning_tokens, fallback
         );
         try std.testing.expectEqual(@as(?u64, 0), stats.usage.reasoning_tokens);
     }
+}
+
+test "streamChat populates redacted err_detail on HTTP 400 and 422" {
+    const gpa = std.testing.allocator;
+
+    const r400 = try runLlmScenarioTest(.bad_request_400_detail);
+    defer if (r400.err_detail.len > 0) gpa.free(r400.err_detail);
+    try std.testing.expectEqual(@as(?anyerror, error.HttpBadRequest), r400.err);
+    try std.testing.expectEqualStrings(
+        "HttpBadRequest (400): Unrecognized request argument supplied: chat_template_kwargs (key sk-***REDACTED***)",
+        r400.err_detail,
+    );
+
+    const r422 = try runLlmScenarioTest(.unexpected_422_detail);
+    defer if (r422.err_detail.len > 0) gpa.free(r422.err_detail);
+    try std.testing.expectEqual(@as(?anyerror, error.HttpUnexpectedStatus), r422.err);
+    try std.testing.expectEqualStrings(
+        "HttpUnexpectedStatus (422): invalid model parameters",
+        r422.err_detail,
+    );
 }

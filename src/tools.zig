@@ -241,6 +241,24 @@ pub const JobManager = struct {
         self.blobs = blobs;
     }
 
+    pub fn clearSessionTracking(self: *JobManager) void {
+        self.state_mutex.lockUncancelable(self.io);
+        defer self.state_mutex.unlock(self.io);
+
+        var fs_it = self.file_states.iterator();
+        while (fs_it.next()) |e| self.l0.free(e.key_ptr.*);
+        self.file_states.clearRetainingCapacity();
+
+        for (self.edit_snapshots.items) |snap| self.l0.free(snap.path);
+        self.edit_snapshots.clearRetainingCapacity();
+
+        for (self.todos.items) |t| {
+            self.l0.free(t.id);
+            self.l0.free(t.title);
+        }
+        self.todos.clearRetainingCapacity();
+    }
+
     pub fn deinit(self: *JobManager) void {
         for (self.jobs.items) |job| {
             killJobGroupOnce(self.io, job);
@@ -251,17 +269,9 @@ pub const JobManager = struct {
         }
         self.jobs.deinit(self.l0);
 
-        var fs_it = self.file_states.iterator();
-        while (fs_it.next()) |e| self.l0.free(e.key_ptr.*);
+        self.clearSessionTracking();
         self.file_states.deinit(self.l0);
-
-        for (self.edit_snapshots.items) |snap| self.l0.free(snap.path);
         self.edit_snapshots.deinit(self.l0);
-
-        for (self.todos.items) |t| {
-            self.l0.free(t.id);
-            self.l0.free(t.title);
-        }
         self.todos.deinit(self.l0);
     }
 

@@ -41,15 +41,22 @@ const parseCanonicalPermStr = state_mod.parseCanonicalPermStr;
 const isSlashPopupOpen = state_mod.isSlashPopupOpen;
 const isSlashArgPopupOpen = state_mod.isSlashArgPopupOpen;
 const isAtPopupOpen = state_mod.isAtPopupOpen;
+const filterCustomCommandIndices = state_mod.filterCustomCommandIndices;
 const collectSlashArgOptions = state_mod.collectSlashArgOptions;
 const insertSanitizedText = state_mod.insertSanitizedText;
 const openUriWithSystemDefault = state_mod.openUriWithSystemDefault;
 const hitForMousePos = state_mod.hitForMousePos;
 const sendSessionsListRpc = rpc.sendSessionsListRpc;
+const sendContextStatsRpc = rpc.sendContextStatsRpc;
+const sendWorkspaceFilesRpc = rpc.sendWorkspaceFilesRpc;
+const sendConfigExplainRpc = rpc.sendConfigExplainRpc;
 const sendSessionResumeRpc = rpc.sendSessionResumeRpc;
 const sendSessionTurnsRpc = rpc.sendSessionTurnsRpc;
 const sendSessionRewindRpc = rpc.sendSessionRewindRpc;
+const sendSessionRestoreBranchRpc = rpc.sendSessionRestoreBranchRpc;
 const sendPromptRpc = rpc.sendPromptRpc;
+const sendTurnInjectRpc = rpc.sendTurnInjectRpc;
+const sendOutcomeReconcileRpc = rpc.sendOutcomeReconcileRpc;
 const sendConfigSetRpc = rpc.sendConfigSetRpc;
 const sendModelSelectRpc = rpc.sendModelSelectRpc;
 const sendApprovalResolveRpc = rpc.sendApprovalResolveRpc;
@@ -450,15 +457,56 @@ pub fn handleKeyPress(
                 }
                 const sel = @min(state.rewind_vp.selected, state.rewind_turns.items.len - 1);
                 const target = state.rewind_turns.items[sel];
+                if (target.kind == .restore_branch) {
+                    try sendSessionRestoreBranchRpc(l0, client, state, target.restore_seq);
+                    state.rewind_panel_open = false;
+                    state.rewind_step = .pick_turn;
+                    state.setNotice("restoring branch...");
+                    return;
+                }
+                var max_active_turn: u32 = 0;
+                var active_turn_count: usize = 0;
+                for (state.rewind_turns.items) |it| {
+                    if (it.kind == .turn and it.turn_idx > 0) {
+                        active_turn_count += 1;
+                        if (it.turn_idx > max_active_turn) max_active_turn = it.turn_idx;
+                    }
+                }
+                if (target.edited_files_after == 0 and (active_turn_count == 0 or target.turn_idx >= max_active_turn)) {
+                    state.setNotice("already at latest turn (nothing to rewind)");
+                    return;
+                }
                 if (target.edited_files_after > 0) {
                     state.rewind_step = .pick_mode;
                     state.rewind_restore_files = false;
+                } else if (target.turn_idx == 0 and active_turn_count > 0) {
+                    state.rewind_step = .confirm_clear_all;
                 } else {
                     try sendSessionRewindRpc(l0, client, state, target.turn_idx, false);
                     state.rewind_panel_open = false;
                     state.rewind_step = .pick_turn;
                     state.setNotice("rewinding...");
                 }
+                return;
+            }
+            return;
+        }
+
+        if (state.rewind_step == .confirm_clear_all) {
+            if (key.matches(vaxis.Key.escape, .{}) or
+                (!key.mods.ctrl and !key.mods.alt and (key.matches('n', .{}) or key.matches('q', .{}))))
+            {
+                state.rewind_step = .pick_turn;
+                return;
+            }
+            if (key.matches(vaxis.Key.enter, .{}) or
+                (!key.mods.ctrl and !key.mods.alt and key.matches('y', .{})))
+            {
+                try sendSessionRewindRpc(l0, client, state, 0, false);
+                state.rewind_panel_open = false;
+                state.rewind_step = .pick_turn;
+                state.rewind_restore_files = false;
+                state.setNotice("rewinding...");
                 return;
             }
             return;
@@ -535,11 +583,11 @@ pub fn handleKeyPress(
         return;
     }
 
-    // Ctrl+Y: OSC 52 copy latest text
+    // Ctrl+Y: OSC 52 copy latest assistant reply
     if (key.matches('y', .{ .ctrl = true })) {
-        if (state.md.lines.items.len > 0) {
-            const last = state.md.lines.items[state.md.lines.items.len - 1].text;
-            vx.copyToSystemClipboard(tty_w, last, l0) catch {};
+        if (try collectLatestAssistantReplyAlloc(l0, &state.md)) |copied_txt| {
+            defer l0.free(copied_txt);
+            vx.copyToSystemClipboard(tty_w, copied_txt, l0) catch {};
             state.setNotice("copied (OSC 52)");
         }
         return;
@@ -661,17 +709,20 @@ pub fn handleKeyPress(
         if (key.matches(vaxis.Key.tab, .{ .shift = true })) {
             state.panel.prevTab();
             if (state.panel.tab == .jobs) sendJobsListRpc(client, state);
+            if (state.panel.tab == .context) sendContextStatsRpc(client, state);
             return;
         }
         if (key.matches(vaxis.Key.tab, .{})) {
             state.panel.nextTab();
             if (state.panel.tab == .jobs) sendJobsListRpc(client, state);
+            if (state.panel.tab == .context) sendContextStatsRpc(client, state);
             return;
         }
         if (key.codepoint >= '1' and key.codepoint <= '5' and !key.mods.ctrl and !key.mods.alt) {
             const idx: u8 = @intCast(key.codepoint - '1');
             state.panel.openTab(@fromBackingInt(@intCast(idx)));
             if (state.panel.tab == .jobs) sendJobsListRpc(client, state);
+            if (state.panel.tab == .context) sendContextStatsRpc(client, state);
             return;
         }
         if (state.panel.tab == .config) {
@@ -782,6 +833,15 @@ pub fn handleKeyPress(
             if (state.queue.cycleSelectedMode()) |m| state.setNotice(m.badge());
             return;
         }
+        if (key.matches('s', .{}) and !key.mods.ctrl and !key.mods.alt and state.is_running) {
+            if (state.queue.popSelected()) |item| {
+                defer l0.free(item.text);
+                try state.md.appendUserMessage(l0, item.text);
+                state.auto_scroll = true;
+                try sendTurnInjectRpc(l0, client, state, "steer", item.text);
+            }
+            return;
+        }
         if (key.matches(vaxis.Key.enter, .{})) {
             switch (state.queue.activateSelected(l0)) {
                 .edit_in_composer => |text| {
@@ -810,7 +870,10 @@ pub fn handleKeyPress(
     // Slash command popup navigation & completion
     if (isSlashPopupOpen(state)) {
         var matches: [BUILTIN_SLASH_COMMANDS.len]SlashCommandSpec = undefined;
-        const mcount = filterSlashCommands(state.composer.items, &matches);
+        const bcount = filterSlashCommands(state.composer.items, &matches);
+        var custom_matches: [32]usize = undefined;
+        const ccount = filterCustomCommandIndices(state.custom_commands.items, state.composer.items, &custom_matches);
+        const mcount = bcount + ccount;
         state.slash_popup_vp.total_items = mcount;
         state.slash_popup_vp.ensureVisible(Layout.slash_popup_max_rows);
 
@@ -827,45 +890,94 @@ pub fn handleKeyPress(
             return;
         }
         if (key.matches(vaxis.Key.tab, .{}) and mcount > 0) {
-            const picked = matches[state.slash_popup_vp.selected];
-            state.composer.clearRetainingCapacity();
-            try state.composer.append(l0, '/');
-            try state.composer.appendSlice(l0, picked.name);
-            if (picked.args_hint.len > 0) try state.composer.append(l0, ' ');
-            state.cursor = state.composer.items.len;
-            state.slash_arg_dismissed = false;
-            state.slash_arg_vp.selected = 0;
-            state.slash_arg_vp.scroll_offset = 0;
-            if (picked.id == .resume_cmd) sendSessionsListRpc(client, state);
+            const sel = state.slash_popup_vp.selected;
+            if (sel < bcount) {
+                const picked = matches[sel];
+                state.composer.clearRetainingCapacity();
+                try state.composer.append(l0, '/');
+                try state.composer.appendSlice(l0, picked.name);
+                if (picked.args_hint.len > 0) try state.composer.append(l0, ' ');
+                state.cursor = state.composer.items.len;
+                state.slash_arg_dismissed = false;
+                state.slash_arg_vp.selected = 0;
+                state.slash_arg_vp.scroll_offset = 0;
+                if (picked.id == .resume_cmd) sendSessionsListRpc(client, state);
+            } else {
+                const cc = state.custom_commands.items[custom_matches[sel - bcount]];
+                state.composer.clearRetainingCapacity();
+                try state.composer.append(l0, '/');
+                try state.composer.appendSlice(l0, cc.name);
+                try state.composer.append(l0, ' ');
+                state.cursor = state.composer.items.len;
+                state.slash_arg_dismissed = false;
+            }
             return;
         }
         if (key.matches(vaxis.Key.enter, .{})) {
             const text = std.mem.trim(u8, state.composer.items, " \t\r\n");
-            const picked_spec: ?SlashCommandSpec = if (resolveSlashCommand(text)) |s|
-                s.spec
-            else if (mcount > 0)
-                matches[state.slash_popup_vp.selected]
-            else
-                null;
-            if (picked_spec) |sp| {
-                if (slashCmdHasArgPicker(sp.id)) {
+            if (resolveSlashCommand(text)) |s| {
+                if (slashCmdHasArgPicker(s.spec.id)) {
                     state.composer.clearRetainingCapacity();
                     try state.composer.append(l0, '/');
-                    try state.composer.appendSlice(l0, sp.name);
+                    try state.composer.appendSlice(l0, s.spec.name);
                     try state.composer.append(l0, ' ');
                     state.cursor = state.composer.items.len;
                     state.slash_popup_dismissed = false;
                     state.slash_arg_dismissed = false;
                     state.slash_arg_vp.selected = 0;
                     state.slash_arg_vp.scroll_offset = 0;
-                    if (sp.id == .resume_cmd) sendSessionsListRpc(client, state);
+                    if (s.spec.id == .resume_cmd) sendSessionsListRpc(client, state);
                     return;
                 }
-                try executeSlashCommand(l0, vx, tty_w, client, state, .{ .spec = sp, .args = "" });
+                try executeSlashCommand(l0, vx, tty_w, client, state, .{ .spec = s.spec, .args = "" });
                 state.composer.clearRetainingCapacity();
                 state.cursor = 0;
                 state.slash_popup_dismissed = false;
                 return;
+            }
+            if (text.len > 1 and text[0] == '/') {
+                if (state.findCustomCommand(text[1..])) |cc| {
+                    const expanded = try expandCustomCommandTemplate(l0, cc.template, "");
+                    defer l0.free(expanded);
+                    try submitOrQueuePrompt(l0, client, state, expanded);
+                    state.composer.clearRetainingCapacity();
+                    state.cursor = 0;
+                    state.slash_popup_dismissed = false;
+                    return;
+                }
+            }
+            if (mcount > 0) {
+                const sel = state.slash_popup_vp.selected;
+                if (sel < bcount) {
+                    const sp = matches[sel];
+                    if (slashCmdHasArgPicker(sp.id)) {
+                        state.composer.clearRetainingCapacity();
+                        try state.composer.append(l0, '/');
+                        try state.composer.appendSlice(l0, sp.name);
+                        try state.composer.append(l0, ' ');
+                        state.cursor = state.composer.items.len;
+                        state.slash_popup_dismissed = false;
+                        state.slash_arg_dismissed = false;
+                        state.slash_arg_vp.selected = 0;
+                        state.slash_arg_vp.scroll_offset = 0;
+                        if (sp.id == .resume_cmd) sendSessionsListRpc(client, state);
+                        return;
+                    }
+                    try executeSlashCommand(l0, vx, tty_w, client, state, .{ .spec = sp, .args = "" });
+                    state.composer.clearRetainingCapacity();
+                    state.cursor = 0;
+                    state.slash_popup_dismissed = false;
+                    return;
+                } else {
+                    const cc = state.custom_commands.items[custom_matches[sel - bcount]];
+                    const expanded = try expandCustomCommandTemplate(l0, cc.template, "");
+                    defer l0.free(expanded);
+                    try submitOrQueuePrompt(l0, client, state, expanded);
+                    state.composer.clearRetainingCapacity();
+                    state.cursor = 0;
+                    state.slash_popup_dismissed = false;
+                    return;
+                }
             }
         }
     }
@@ -984,6 +1096,7 @@ pub fn handleKeyPress(
             state.at_popup_dismissed = false;
             state.at_popup_vp.selected = 0;
             state.at_popup_vp.scroll_offset = 0;
+            maybeRefreshAtWorkspaceFiles(l0, client, state);
         }
         return;
     }
@@ -1000,6 +1113,7 @@ pub fn handleKeyPress(
             state.at_popup_dismissed = false;
             state.at_popup_vp.selected = 0;
             state.at_popup_vp.scroll_offset = 0;
+            maybeRefreshAtWorkspaceFiles(l0, client, state);
         }
         return;
     }
@@ -1133,15 +1247,14 @@ pub fn handleKeyPress(
                 state.slash_arg_dismissed = false;
                 state.slash_arg_vp.selected = 0;
                 state.slash_arg_vp.scroll_offset = 0;
-                if (slash.spec.id == .resume_cmd and state.sessions.items.len == 0) sendSessionsListRpc(client, state);
+                if (slash.spec.id == .resume_cmd) sendSessionsListRpc(client, state);
                 return;
             }
             try executeSlashCommand(l0, vx, tty_w, client, state, slash);
-        } else if (state.is_running) {
-            try state.queue.enqueue(l0, text, null);
-            state.setNotice("queued while running");
+        } else if (try tryExecuteCustomSlashCommand(l0, client, state, text)) {
+            // expanded custom prompt dispatched or queued
         } else {
-            try sendPromptRpc(l0, client, text, state);
+            try submitOrQueuePrompt(l0, client, state, text);
         }
         state.composer.clearRetainingCapacity();
         state.cursor = 0;
@@ -1157,8 +1270,9 @@ pub fn handleKeyPress(
         if (txt.len > 0 and !key.mods.ctrl and !key.mods.alt and isAllowedInlineByte(txt[0])) {
             try insertSanitizedText(l0, state, txt);
             if (findActiveSlashArgContext(state.composer.items)) |ctx| {
-                if (ctx.cmd_id == .resume_cmd and state.sessions.items.len == 0) sendSessionsListRpc(client, state);
+                if (ctx.cmd_id == .resume_cmd and (ctx.query.len == 0 or state.sessions.items.len == 0)) sendSessionsListRpc(client, state);
             }
+            maybeRefreshAtWorkspaceFiles(l0, client, state);
             return;
         }
     }
@@ -1168,10 +1282,164 @@ pub fn handleKeyPress(
         if (u8_len > 0) {
             try insertSanitizedText(l0, state, u8_buf[0..u8_len]);
             if (findActiveSlashArgContext(state.composer.items)) |ctx| {
-                if (ctx.cmd_id == .resume_cmd and state.sessions.items.len == 0) sendSessionsListRpc(client, state);
+                if (ctx.cmd_id == .resume_cmd and (ctx.query.len == 0 or state.sessions.items.len == 0)) sendSessionsListRpc(client, state);
             }
+            maybeRefreshAtWorkspaceFiles(l0, client, state);
         }
     }
+}
+
+pub fn expandCustomCommandTemplate(alloc: std.mem.Allocator, template: []const u8, args: []const u8) ![]u8 {
+    var w: std.Io.Writer.Allocating = .init(alloc);
+    errdefer w.deinit();
+    var replaced = false;
+    var i: usize = 0;
+    while (i < template.len) {
+        if (std.mem.startsWith(u8, template[i..], "$ARGUMENTS")) {
+            try w.writer.writeAll(args);
+            i += "$ARGUMENTS".len;
+            replaced = true;
+        } else if (std.mem.startsWith(u8, template[i..], "{{args}}")) {
+            try w.writer.writeAll(args);
+            i += "{{args}}".len;
+            replaced = true;
+        } else {
+            try w.writer.writeByte(template[i]);
+            i += 1;
+        }
+    }
+    if (!replaced and args.len > 0) {
+        if (w.written().len > 0 and w.written()[w.written().len - 1] != '\n') {
+            try w.writer.writeByte('\n');
+        }
+        try w.writer.writeByte('\n');
+        try w.writer.writeAll(args);
+    }
+    return w.toOwnedSlice();
+}
+
+pub fn collectLatestAssistantReplyAlloc(alloc: std.mem.Allocator, md: *const md_mod.MarkdownStreamState) !?[]u8 {
+    const lines = md.lines.items;
+    if (lines.len == 0) return null;
+
+    var start: usize = 0;
+    var idx = lines.len;
+    while (idx > 0) {
+        idx -= 1;
+        if (lines[idx].kind == .user_message) {
+            start = idx + 1;
+            break;
+        }
+    }
+
+    var kept: std.ArrayList([]const u8) = .empty;
+    defer kept.deinit(alloc);
+    for (lines[start..]) |ln| {
+        const is_reply = switch (ln.kind) {
+            .paragraph,
+            .heading1,
+            .heading2,
+            .heading3,
+            .heading4,
+            .bullet_list,
+            .ordered_list,
+            .code_fence_open,
+            .code_line,
+            .code_fence_close,
+            .blockquote,
+            .hr,
+            .table_row,
+            => true,
+            .thinking, .tool_running, .tool_ok, .tool_err, .tool_output, .user_message => false,
+        };
+        if (is_reply) try kept.append(alloc, ln.text);
+    }
+
+    var lo: usize = 0;
+    var hi: usize = kept.items.len;
+    while (lo < hi and std.mem.trim(u8, kept.items[lo], " \t\r\n").len == 0) : (lo += 1) {}
+    while (hi > lo and std.mem.trim(u8, kept.items[hi - 1], " \t\r\n").len == 0) : (hi -= 1) {}
+
+    if (hi > lo) {
+        var w: std.Io.Writer.Allocating = .init(alloc);
+        errdefer w.deinit();
+        for (kept.items[lo..hi], 0..) |line, li| {
+            if (li > 0) try w.writer.writeByte('\n');
+            try w.writer.writeAll(line);
+        }
+        return try w.toOwnedSlice();
+    }
+
+    var fb = lines.len;
+    while (fb > start) {
+        fb -= 1;
+        if (lines[fb].kind != .user_message and lines[fb].text.len > 0) {
+            return try alloc.dupe(u8, lines[fb].text);
+        }
+    }
+    return null;
+}
+
+fn submitOrQueuePrompt(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState, text: []const u8) !void {
+    if (state.is_running) {
+        if (state.queue.default_mode == .steer) {
+            try state.md.appendUserMessage(l0, text);
+            state.auto_scroll = true;
+            try sendTurnInjectRpc(l0, client, state, "steer", text);
+        } else {
+            try state.queue.enqueue(l0, text, null);
+            state.setNotice("queued while running");
+        }
+    } else {
+        try sendPromptRpc(l0, client, text, state);
+    }
+}
+
+fn tryExecuteCustomSlashCommand(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState, text: []const u8) !bool {
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    if (trimmed.len < 2 or trimmed[0] != '/') return false;
+    const body = trimmed[1..];
+    var split_idx: usize = body.len;
+    for (body, 0..) |c, i| {
+        if (c == ' ' or c == '\t') {
+            split_idx = i;
+            break;
+        }
+    }
+    const name = body[0..split_idx];
+    const args = std.mem.trim(u8, body[split_idx..], " \t");
+    const cc = state.findCustomCommand(name) orelse return false;
+    const expanded = try expandCustomCommandTemplate(l0, cc.template, args);
+    defer l0.free(expanded);
+    try submitOrQueuePrompt(l0, client, state, expanded);
+    return true;
+}
+
+fn maybeRefreshAtWorkspaceFiles(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState) void {
+    if (state.req_workspace_files != null) return;
+    if (isSlashPopupOpen(state) or state.panel.open or state.pending_approval != null or state.pending_question != null or state.rewind_panel_open or state.queue.focused) return;
+    const at_q = findActiveAtQuery(state.composer.items, state.cursor) orelse return;
+    if (at_q.query.len == 0) {
+        if (state.lastFileQuery().len > 0) {
+            sendWorkspaceFilesRpc(l0, client, state, "") catch {};
+        }
+        return;
+    }
+    if (std.mem.eql(u8, at_q.query, state.lastFileQuery())) return;
+    var tmp: [1]usize = undefined;
+    const local_hits = filterAtCandidates(state.at_candidates.items, at_q.query, &tmp);
+    if (state.workspace_files_capped or local_hits == 0) {
+        sendWorkspaceFilesRpc(l0, client, state, at_q.query) catch {};
+    }
+}
+
+fn parseCanonicalEffortStr(raw: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, raw, "off")) return "off";
+    if (std.mem.eql(u8, raw, "low")) return "low";
+    if (std.mem.eql(u8, raw, "medium")) return "medium";
+    if (std.mem.eql(u8, raw, "high")) return "high";
+    if (std.mem.eql(u8, raw, "xhigh")) return "xhigh";
+    return null;
 }
 
 pub fn executeSlashCommand(
@@ -1193,6 +1461,7 @@ pub fn executeSlashCommand(
                 state.req_models_refresh = client.request("models/refresh", "{}") catch null;
                 state.setNotice("refreshing models");
             } else {
+                state.savePrevModelForRollback();
                 state.setActiveModelBuf(arg);
                 state.syncSelectionToActiveModel();
                 try sendModelSelectRpc(l0, client, state, arg, null);
@@ -1204,13 +1473,18 @@ pub fn executeSlashCommand(
             if (arg.len == 0) {
                 state.panel.openTab(.config);
                 state.panel.config_vp.selected = ConfigFieldId.effort.idx();
-            } else if (!state.active_supports_reasoning) {
-                state.setEffortIdxByStr("off");
-                state.setNotice("effort locked: off");
+            } else if (parseCanonicalEffortStr(arg)) |norm_eff| {
+                if (!state.active_supports_reasoning) {
+                    state.setEffortIdxByStr("off");
+                    state.setNotice("effort locked: off");
+                } else {
+                    state.savePrevModelForRollback();
+                    state.setEffortIdxByStr(norm_eff);
+                    try sendModelSelectRpc(l0, client, state, state.activeModel(), state.activeEffortStr());
+                    state.setNotice(state.activeEffortStr());
+                }
             } else {
-                state.setEffortIdxByStr(arg);
-                try sendModelSelectRpc(l0, client, state, state.activeModel(), state.activeEffortStr());
-                state.setNotice(state.activeEffortStr());
+                state.setNotice("invalid effort (off|low|medium|high|xhigh)");
             }
         },
         .permissions => {
@@ -1226,22 +1500,87 @@ pub fn executeSlashCommand(
                 state.setNotice("invalid permission mode (ask|auto|full-access)");
             }
         },
-        .config => state.panel.openTab(.config),
-        .context => state.panel.openTab(.context),
+        .config => {
+            const arg = std.mem.trim(u8, slash.args, " \t\r\n");
+            if (arg.len == 0) {
+                state.panel.openTab(.config);
+            } else if (std.mem.startsWith(u8, arg, "explain ")) {
+                const key = std.mem.trim(u8, arg["explain ".len..], " \t");
+                if (key.len == 0) {
+                    state.setNotice("usage: /config [set <k> <v> | explain <k>]");
+                    return;
+                }
+                try sendConfigExplainRpc(l0, client, state, key);
+                state.setNotice("explaining config");
+            } else if (std.mem.startsWith(u8, arg, "set ")) {
+                const rest = std.mem.trim(u8, arg["set ".len..], " \t");
+                var sp_opt: ?usize = null;
+                for (rest, 0..) |c, i| {
+                    if (c == ' ' or c == '\t') {
+                        sp_opt = i;
+                        break;
+                    }
+                }
+                if (sp_opt) |sp| {
+                    const key = rest[0..sp];
+                    const val = std.mem.trim(u8, rest[sp + 1 ..], " \t");
+                    if (key.len > 0 and val.len > 0) {
+                        try sendConfigSetRpc(l0, client, state, key, val);
+                        state.req_config_get = client.request("config/get", "{}") catch null;
+                        state.setNotice("config set requested");
+                        return;
+                    }
+                }
+                state.setNotice("usage: /config [set <k> <v> | explain <k>]");
+            } else {
+                state.setNotice("usage: /config [set <k> <v> | explain <k>]");
+            }
+        },
+        .context => {
+            state.panel.openTab(.context);
+            sendContextStatsRpc(client, state);
+        },
         .jobs => {
             state.panel.openTab(.jobs);
             sendJobsListRpc(client, state);
         },
         .status => state.panel.openTab(.status),
+        .reconcile => {
+            const arg = std.mem.trim(u8, slash.args, " \t\r\n");
+            if (arg.len == 0) {
+                if (state.unknown_calls.items.len == 0) {
+                    state.setNotice("no unresolved tool calls");
+                } else {
+                    try sendOutcomeReconcileRpc(l0, client, state, state.unknown_calls.items[0], "verified by user");
+                    state.setNotice("reconciling tool call...");
+                }
+            } else {
+                var split_idx = arg.len;
+                for (arg, 0..) |c, idx| {
+                    if (c == ' ' or c == '\t') {
+                        split_idx = idx;
+                        break;
+                    }
+                }
+                const cid = arg[0..split_idx];
+                const note = std.mem.trim(u8, arg[split_idx..], " \t");
+                try sendOutcomeReconcileRpc(l0, client, state, cid, note);
+                state.setNotice("reconciling tool call...");
+            }
+        },
         .help => state.panel.openTab(.help),
         .theme => {
+            const arg = std.mem.trim(u8, slash.args, " \t\r\n");
             const tf = state.panel.fieldPtr(.theme);
-            if (std.mem.eql(u8, slash.args, "light")) {
+            if (arg.len == 0) {
+                tf.selected_opt = (tf.selected_opt + 1) % tf.options.len;
+            } else if (std.mem.eql(u8, arg, "light")) {
                 tf.selected_opt = 1;
-            } else if (std.mem.eql(u8, slash.args, "dark")) {
+            } else if (std.mem.eql(u8, arg, "dark")) {
                 tf.selected_opt = 0;
             } else {
-                tf.selected_opt = (tf.selected_opt + 1) % tf.options.len;
+                state.setNotice("invalid theme (dark|light)");
+                return;
             }
             state.theme_mode = resolveTheme(state.panel.currentTheme(), state.no_color);
             state.needs_full_refresh = true;
@@ -1254,8 +1593,8 @@ pub fn executeSlashCommand(
             try w.writer.writeAll("{\"focus\":");
             try std.json.Stringify.encodeJsonString(slash.args, .{}, &w.writer);
             try w.writer.writeByte('}');
-            _ = try client.request("session/compact", w.written());
-            state.setNotice("compact requested");
+            state.req_session_compact = try client.request("session/compact", w.written());
+            state.setNotice("compacting...");
         },
         .fork => {
             if (state.is_running) {
@@ -1273,11 +1612,22 @@ pub fn executeSlashCommand(
             }
         },
         .new => {
+            if (state.is_running) {
+                _ = client.request("turn/interrupt", "{}") catch null;
+            }
+            state.queue.clear(l0);
+            state.is_running = false;
+            state.req_turn_send = null;
+            state.turn_start_ms = 0;
+            state.shimmer_active.store(false, .release);
             state.pacer.clearRetainingCapacity();
             state.ticker_active.store(false, .release);
             state.md.reset(l0);
             state.clearFoldOverrides();
             state.clearRewindTurns(l0);
+            state.clearUnknownCalls(l0);
+            state.ctx_telemetry = .{};
+            state.branch_generation = 0;
             state.rewind_vp = .{};
             state.rewind_panel_open = false;
             state.rewind_step = .pick_turn;
@@ -1294,9 +1644,10 @@ pub fn executeSlashCommand(
             state.kv_pct = 0;
             state.tok_per_sec = 0;
             state.stream_bytes = 0;
-            _ = try client.request("session/new", "{}");
-            sendSessionsListRpc(client, state);
-            state.setNotice("new session");
+            state.auto_scroll = true;
+            state.row_cache.invalidate();
+            state.req_session_new = try client.request("session/new", "{}");
+            state.setNotice("starting new session...");
         },
         .resume_cmd => {
             const arg = std.mem.trim(u8, slash.args, " \t\r\n");
@@ -1314,15 +1665,17 @@ pub fn executeSlashCommand(
             }
         },
         .copy => {
-            if (state.md.lines.items.len > 0) {
-                vx.copyToSystemClipboard(tty_w, state.md.lines.items[state.md.lines.items.len - 1].text, l0) catch {};
+            if (try collectLatestAssistantReplyAlloc(l0, &state.md)) |copied_txt| {
+                defer l0.free(copied_txt);
+                vx.copyToSystemClipboard(tty_w, copied_txt, l0) catch {};
                 state.setNotice("copied");
             }
         },
         .reload => {
             state.req_ext_reload = client.request("ext/reload", "{}") catch null;
             state.req_ext_list = client.request("ext/list", "{}") catch null;
-            state.setNotice("reloading skills");
+            sendWorkspaceFilesRpc(l0, client, state, "") catch {};
+            state.setNotice("reloading extensions");
         },
     }
 }

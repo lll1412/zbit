@@ -33,6 +33,7 @@ pub const SlashCommandId = enum {
     context,
     jobs,
     status,
+    reconcile,
     reload,
     copy,
     help,
@@ -60,10 +61,11 @@ pub const BUILTIN_SLASH_COMMANDS = [_]SlashCommandSpec{
     .{ .id = .resume_cmd, .name = "resume", .args_hint = "[title]", .domain = .session_lifecycle, .summary = "Resume an existing WAL session" },
     .{ .id = .fork, .name = "fork", .alias = "rewind", .args_hint = "[turn] [--files]", .domain = .session_lifecycle, .summary = "Fork/rewind branch_generation" },
     .{ .id = .compact, .name = "compact", .args_hint = "[focus]", .domain = .session_lifecycle, .summary = "Run 9-section iterative compaction" },
-    // 检查与状态 (3)
+    // 检查与状态 (4)
     .{ .id = .context, .name = "context", .domain = .inspect_security, .summary = "Inspect 256K window, cache% & L0-L4" },
     .{ .id = .jobs, .name = "jobs", .domain = .inspect_security, .summary = "Inspect/kill -pgid background jobs" },
     .{ .id = .status, .name = "status", .domain = .inspect_security, .summary = "Open read-only status panel" },
+    .{ .id = .reconcile, .name = "reconcile", .args_hint = "[call_id] [note]", .domain = .inspect_security, .summary = "Reconcile unresolved WAL tool call(s)" },
     // 扩展与实用 (4)
     .{ .id = .reload, .name = "reload", .domain = .ext_utility, .summary = "Rescan skills and append <skills_delta>" },
     .{ .id = .copy, .name = "copy", .domain = .ext_utility, .summary = "Copy latest response via OSC 52" },
@@ -365,6 +367,15 @@ pub const RunningQueue = struct {
         self.items.deinit(alloc);
     }
 
+    pub fn clear(self: *RunningQueue, alloc: std.mem.Allocator) void {
+        for (self.items.items) |it| alloc.free(it.text);
+        self.items.clearRetainingCapacity();
+        self.viewport.total_items = 0;
+        self.viewport.selected = 0;
+        self.viewport.scroll_offset = 0;
+        self.focused = false;
+    }
+
     pub fn enqueue(self: *RunningQueue, alloc: std.mem.Allocator, text: []const u8, mode_opt: ?QueueItemMode) !void {
         const copy = try alloc.dupe(u8, text);
         errdefer alloc.free(copy);
@@ -400,6 +411,17 @@ pub const RunningQueue = struct {
             return .cancelled;
         }
         return .{ .edit_in_composer = removed.text };
+    }
+
+    pub fn popSelected(self: *RunningQueue) ?QueueItem {
+        if (self.items.items.len == 0) return null;
+        self.viewport.total_items = self.items.items.len;
+        self.viewport.ensureVisible(4);
+        const removed = self.items.orderedRemove(self.viewport.selected);
+        self.viewport.total_items = self.items.items.len;
+        self.viewport.ensureVisible(4);
+        if (self.items.items.len == 0) self.focused = false;
+        return removed;
     }
 
     /// 取出下一条可发送条目（自动跳过并清理 cancel 项）。
@@ -470,11 +492,13 @@ pub const ConfigFieldId = enum(usize) {
     provider_api_key = 1,
     model = 2,
     effort = 3,
-    theme = 4,
-    view = 5,
-    shimmer = 6,
-    running_queue_mode = 7,
-    permission_mode = 8,
+    compaction_enabled = 4,
+    theme = 5,
+    view = 6,
+    shimmer = 7,
+    mouse = 8,
+    running_queue_mode = 9,
+    permission_mode = 10,
 
     pub const count = @typeInfo(ConfigFieldId).@"enum".field_names.len;
 
@@ -490,8 +514,8 @@ pub const ConfigFieldId = enum(usize) {
     pub fn group(self: ConfigFieldId) ConfigGroup {
         return switch (self) {
             .provider_base_url, .provider_api_key => .provider,
-            .model, .effort => .model,
-            .theme, .view, .shimmer, .running_queue_mode => .appearance,
+            .model, .effort, .compaction_enabled => .model,
+            .theme, .view, .shimmer, .mouse, .running_queue_mode => .appearance,
             .permission_mode => .safety,
         };
     }
@@ -502,9 +526,11 @@ pub const ConfigFieldId = enum(usize) {
             .provider_api_key => "api_key",
             .model => "active model",
             .effort => "reasoning effort",
+            .compaction_enabled => "auto compact",
             .theme => "theme",
             .view => "view",
             .shimmer => "shimmer",
+            .mouse => "mouse",
             .running_queue_mode => "queue mode",
             .permission_mode => "permissions",
         };
@@ -645,9 +671,11 @@ pub fn defaultConfigFields() [ConfigFieldId.count]ConfigField {
         .{ .key = "provider.api_key", .locked = false, .editable_text = true, .masked = true, .source = "provider", .options = &.{DefaultStrings.unset_key}, .selected_opt = 0 },
         .{ .key = "model", .locked = false, .source = "discovered", .options = &.{ DefaultStrings.model, "qwen-fn", "qwen-27b", "inkling" }, .selected_opt = 0 },
         .{ .key = "effort", .locked = false, .source = "default", .options = &.{ "off", "low", "medium", "high", "xhigh" }, .selected_opt = 4 },
+        .{ .key = "compaction.enabled", .locked = false, .source = "default", .options = &.{ "true", "false" }, .selected_opt = 0 },
         .{ .key = "tui.theme", .locked = false, .source = "default", .options = &.{ "dark", "light" }, .selected_opt = 0 },
         .{ .key = "tui.view", .locked = false, .source = "default", .options = enumOptionNames(ViewMode), .selected_opt = 0 },
         .{ .key = "tui.shimmer", .locked = false, .source = "default", .options = &.{ "true", "false" }, .selected_opt = 0 },
+        .{ .key = "tui.mouse", .locked = false, .source = "default", .options = &.{ "true", "false" }, .selected_opt = 0 },
         .{ .key = "input.running_queue_mode", .locked = false, .source = "default", .options = &.{ "follow_up", "steer" }, .selected_opt = 0 },
         .{ .key = "permission_mode", .locked = false, .source = "default", .options = &.{ "ask", "auto", "full-access" }, .selected_opt = 0 },
     };
