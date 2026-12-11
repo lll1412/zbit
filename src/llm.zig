@@ -47,6 +47,7 @@ pub const Usage = struct {
 
 pub const TurnStats = struct {
     finish: FinishReason = .stop,
+    saw_finish_reason: bool = false,
     usage: Usage = .{},
     attempt_id: u64 = 0,
     sse_frames: u32 = 0,
@@ -80,6 +81,7 @@ pub const StreamOptions = struct {
     preserve_thinking: ?bool = null,
     reasoning_history: ReasoningHistory = .keep,
     retry: RetryPolicy = .{},
+    cancel_flag: ?*const std.atomic.Value(bool) = null,
 };
 
 pub const RequestParts = struct {
@@ -129,6 +131,7 @@ pub fn streamChat(
     var attempt_idx: usize = 0;
 
     attempt_loop: while (attempt_idx < max_attempts) : (attempt_idx += 1) {
+        if (isCancelRequested(req_parts.opts.cancel_flag)) return error.Interrupted;
         const cur_attempt_id = attempt_id + attempt_idx;
         const attempt_start_ms = nowMs(io);
 
@@ -147,12 +150,17 @@ pub fn streamChat(
                     .attempt_id = cur_attempt_id,
                     .reason = .retryable_http,
                 } });
-                try sleepTransportRetryBackoff(io, attempt_idx);
+                const delay_ms = computeRetryDelayMs(req_parts.opts.retry, attempt_idx, null);
+                try sleepCancelable(io, delay_ms, req_parts.opts.cancel_flag);
                 continue :attempt_loop;
             }
             return err;
         };
         defer request.deinit();
+
+        if (request.connection) |conn| {
+            net.setSocketRecvTimeout(conn.stream_reader.stream.socket.handle, pool.caps.first_byte_timeout_ms);
+        }
 
         request.sendBodyComplete(payload) catch |err| {
             if (isRetryableTransportError(err) and attempt_idx + 1 < max_attempts) {
@@ -160,7 +168,8 @@ pub fn streamChat(
                     .attempt_id = cur_attempt_id,
                     .reason = .retryable_http,
                 } });
-                try sleepTransportRetryBackoff(io, attempt_idx);
+                const delay_ms = computeRetryDelayMs(req_parts.opts.retry, attempt_idx, null);
+                try sleepCancelable(io, delay_ms, req_parts.opts.cancel_flag);
                 continue :attempt_loop;
             }
             return err;
@@ -173,29 +182,34 @@ pub fn streamChat(
                     .attempt_id = cur_attempt_id,
                     .reason = .retryable_http,
                 } });
-                try sleepTransportRetryBackoff(io, attempt_idx);
+                const delay_ms = computeRetryDelayMs(req_parts.opts.retry, attempt_idx, null);
+                try sleepCancelable(io, delay_ms, req_parts.opts.cancel_flag);
                 continue :attempt_loop;
             }
             return err;
         };
 
-        if (response.head.status == .too_many_requests or response.head.status == .service_unavailable) {
+        if (isRetryableHttpStatus(response.head.status)) {
             // 必须在 response.reader() 覆盖 head buffer 之前解析 Retry-After！
-            const retry_after_ms = parseRetryAfterMs(response.head, req_parts.opts.retry);
+            const explicit_ra = extractExplicitRetryAfterMs(response.head, req_parts.opts.retry);
+            const delay_ms = computeRetryDelayMs(req_parts.opts.retry, attempt_idx, explicit_ra);
             var err_tbuf: [4096]u8 = undefined;
             const er = response.reader(&err_tbuf);
             var sink: [1024]u8 = undefined;
             _ = er.readSliceShort(&sink) catch 0;
 
-            if (attempt_idx + 1 >= max_attempts) return error.HttpRateLimited;
+            if (attempt_idx + 1 >= max_attempts) {
+                return if (response.head.status == .too_many_requests or response.head.status == .service_unavailable)
+                    error.HttpRateLimited
+                else
+                    error.HttpServerError;
+            }
 
             try on_delta(ctx, .{ .attempt_discarded = .{
                 .attempt_id = cur_attempt_id,
                 .reason = .retryable_http,
             } });
-            if (retry_after_ms > 0) {
-                try io.sleep(.fromMilliseconds(@intCast(retry_after_ms)), .awake);
-            }
+            try sleepCancelable(io, delay_ms, req_parts.opts.cancel_flag);
             continue;
         }
 
@@ -229,6 +243,7 @@ pub fn streamChat(
         var first_delta_ms: ?i64 = null;
 
         while (true) {
+            if (isCancelRequested(req_parts.opts.cancel_flag)) return error.Interrupted;
             var eof = false;
             const space = raw_buf[raw_len..];
             if (space.len > 0) {
@@ -240,12 +255,13 @@ pub fn streamChat(
                 } else |err| switch (err) {
                     error.EndOfStream => eof = true,
                     else => {
-                        if (isRetryableTransportError(err) and stats.sse_frames == 0 and attempt_idx + 1 < max_attempts) {
+                        if (isRetryableTransportError(err) and attempt_idx + 1 < max_attempts) {
                             try on_delta(ctx, .{ .attempt_discarded = .{
                                 .attempt_id = cur_attempt_id,
                                 .reason = .retryable_http,
                             } });
-                            try sleepTransportRetryBackoff(io, attempt_idx);
+                            const delay_ms = computeRetryDelayMs(req_parts.opts.retry, attempt_idx, null);
+                            try sleepCancelable(io, delay_ms, req_parts.opts.cancel_flag);
                             continue :attempt_loop;
                         }
                         return error.HttpBodyReadFailed;
@@ -267,7 +283,12 @@ pub fn streamChat(
                             saw_done = true;
                             break;
                         }
-                        if (first_delta_ms == null) first_delta_ms = nowMs(io);
+                        if (first_delta_ms == null) {
+                            first_delta_ms = nowMs(io);
+                            if (request.connection) |conn| {
+                                net.setSocketRecvTimeout(conn.stream_reader.stream.socket.handle, pool.caps.read_idle_timeout_ms);
+                            }
+                        }
                         try processSseJson(turn_arena, data, &acc, &stats, on_delta, ctx);
                     },
                     .need_more => break,
@@ -276,6 +297,20 @@ pub fn streamChat(
                 }
             }
             if (saw_done or eof) break;
+        }
+
+        // 流式未收到 [DONE] 且无任何 finish_reason 的半截断连接，视为上游中途断连并安全回滚重试（Pi ended-without-finish 模式）
+        if (!saw_done and !stats.saw_finish_reason) {
+            if (attempt_idx + 1 < max_attempts) {
+                try on_delta(ctx, .{ .attempt_discarded = .{
+                    .attempt_id = cur_attempt_id,
+                    .reason = .retryable_http,
+                } });
+                const delay_ms = computeRetryDelayMs(req_parts.opts.retry, attempt_idx, null);
+                try sleepCancelable(io, delay_ms, req_parts.opts.cancel_flag);
+                continue :attempt_loop;
+            }
+            return error.HttpBodyReadFailed;
         }
 
         const end_ms = nowMs(io);
@@ -357,16 +392,20 @@ pub fn fetchModels(
             .extra_headers = &.{.{ .name = "accept", .value = "application/json" }},
         }) catch |err| {
             if (isRetryableTransportError(err) and attempt_idx + 1 < max_attempts) {
-                try sleepTransportRetryBackoff(io, attempt_idx);
+                try sleepCancelable(io, computeRetryDelayMs(.{}, attempt_idx, null), null);
                 continue;
             }
             return err;
         };
         defer request.deinit();
 
+        if (request.connection) |conn| {
+            net.setSocketRecvTimeout(conn.stream_reader.stream.socket.handle, @min(pool.caps.first_byte_timeout_ms, 30_000));
+        }
+
         request.sendBodiless() catch |err| {
             if (isRetryableTransportError(err) and attempt_idx + 1 < max_attempts) {
-                try sleepTransportRetryBackoff(io, attempt_idx);
+                try sleepCancelable(io, computeRetryDelayMs(.{}, attempt_idx, null), null);
                 continue;
             }
             return err;
@@ -375,11 +414,16 @@ pub fn fetchModels(
         var redirect_buf: [1024]u8 = undefined;
         var response = request.receiveHead(&redirect_buf) catch |err| {
             if (isRetryableTransportError(err) and attempt_idx + 1 < max_attempts) {
-                try sleepTransportRetryBackoff(io, attempt_idx);
+                try sleepCancelable(io, computeRetryDelayMs(.{}, attempt_idx, null), null);
                 continue;
             }
             return err;
         };
+
+        if (isRetryableHttpStatus(response.head.status) and attempt_idx + 1 < max_attempts) {
+            try sleepCancelable(io, computeRetryDelayMs(.{}, attempt_idx, null), null);
+            continue;
+        }
 
         if (response.head.status == .unauthorized or response.head.status == .forbidden) {
             return error.Unauthorized;
@@ -408,6 +452,24 @@ pub fn fetchModels(
 
 // ════════════════ § 2 内部组装、解析与测试 ════════════════
 
+fn isCancelRequested(cancel_flag: ?*const std.atomic.Value(bool)) bool {
+    const cf = cancel_flag orelse return false;
+    return cf.load(.acquire);
+}
+
+fn isRetryableHttpStatus(status: std.http.Status) bool {
+    return switch (status) {
+        .request_timeout,
+        .too_many_requests,
+        .internal_server_error,
+        .bad_gateway,
+        .service_unavailable,
+        .gateway_timeout,
+        => true,
+        else => false,
+    };
+}
+
 fn isRetryableTransportError(err: anyerror) bool {
     return switch (err) {
         error.HttpConnectionClosing,
@@ -415,14 +477,51 @@ fn isRetryableTransportError(err: anyerror) bool {
         error.BrokenPipe,
         error.EndOfStream,
         error.UnexpectedEndOfStream,
+        error.ReadFailed,
+        error.WouldBlock,
+        error.ConnectionTimedOut,
         => true,
         else => false,
     };
 }
 
-fn sleepTransportRetryBackoff(io: std.Io, attempt_idx: usize) !void {
-    const ms: u64 = @min(@as(u64, 1000), @as(u64, 100) * (@as(u64, attempt_idx) + 1));
-    try io.sleep(.fromMilliseconds(@intCast(ms)), .awake);
+fn computeRetryDelayMs(policy: RetryPolicy, attempt_idx: usize, retry_after_ms: ?u64) u64 {
+    const max_ms: u64 = @max(@as(u64, 1), @as(u64, policy.max_backoff_ms));
+    if (retry_after_ms) |ra| {
+        return @min(ra, max_ms);
+    }
+    const base_ms: u64 = @max(@as(u64, 1), @as(u64, policy.base_backoff_ms));
+    const shift: u6 = @intCast(@min(attempt_idx, 6));
+    return @min(max_ms, base_ms << shift);
+}
+
+fn extractExplicitRetryAfterMs(head: std.http.Client.Response.Head, policy: RetryPolicy) ?u64 {
+    var it = head.iterateHeaders();
+    while (it.next()) |h| {
+        if (std.ascii.eqlIgnoreCase(h.name, "retry-after")) {
+            const trimmed = std.mem.trim(u8, h.value, " \t");
+            if (std.fmt.parseInt(u32, trimmed, 10)) |secs| {
+                const ms: u64 = @as(u64, secs) * 1000;
+                return @min(ms, @as(u64, policy.max_backoff_ms));
+            } else |_| {}
+        }
+    }
+    return null;
+}
+
+fn sleepCancelable(io: std.Io, ms: u64, cancel_flag: ?*const std.atomic.Value(bool)) !void {
+    if (ms == 0) {
+        if (isCancelRequested(cancel_flag)) return error.Interrupted;
+        return;
+    }
+    var rem: u64 = ms;
+    while (rem > 0) {
+        if (isCancelRequested(cancel_flag)) return error.Interrupted;
+        const slice: u64 = @min(rem, 50);
+        try io.sleep(.fromMilliseconds(@intCast(slice)), .awake);
+        rem -= slice;
+    }
+    if (isCancelRequested(cancel_flag)) return error.Interrupted;
 }
 
 fn buildModelsUrl(alloc: std.mem.Allocator, base: []const u8) ![]u8 {
@@ -830,6 +929,7 @@ fn processSseJson(
     };
 
     if (ch0.get("finish_reason")) |frv| if (frv == .string) {
+        stats.saw_finish_reason = true;
         if (std.mem.eql(u8, frv.string, "stop")) {
             stats.finish = .stop;
         } else if (std.mem.eql(u8, frv.string, "tool_calls")) {
@@ -901,7 +1001,14 @@ test "encodeDataUriBase64 produces valid data URI" {
     try std.testing.expectEqualStrings("data:image/png;base64,UE5HIQ==", uri);
 }
 
-const MockLlmScenario = enum { retry_429_then_ok, drop_conn_then_ok, overflow_400, truncated_length };
+const MockLlmScenario = enum {
+    retry_429_then_ok,
+    retry_502_then_ok,
+    drop_conn_then_ok,
+    mid_stream_drop_then_ok,
+    overflow_400,
+    truncated_length,
+};
 
 const MockLlmServer = struct {
     io: std.Io,
@@ -914,7 +1021,10 @@ const MockLlmServer = struct {
     }
 
     fn serve(self: *MockLlmServer) !void {
-        const count: usize = if (self.scenario == .retry_429_then_ok or self.scenario == .drop_conn_then_ok) 2 else 1;
+        const count: usize = switch (self.scenario) {
+            .retry_429_then_ok, .retry_502_then_ok, .drop_conn_then_ok, .mid_stream_drop_then_ok => 2,
+            else => 1,
+        };
         for (0..count) |i| {
             const stream = try self.server.accept(self.io);
             defer stream.close(self.io);
@@ -944,6 +1054,43 @@ const MockLlmServer = struct {
             }
 
             switch (self.scenario) {
+                .mid_stream_drop_then_ok => {
+                    if (i == 0) {
+                        // Partial SSE frame then abrupt TCP close without finish_reason / [DONE]
+                        const partial = "data: {\"choices\":[{\"delta\":{\"content\":\"half_chunk\"}}]}\n\n";
+                        try w.interface.print(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                            .{ partial.len, partial },
+                        );
+                    } else {
+                        const sse =
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"clean_retry_ok\"}}]}\n\n" ++
+                            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":3}}\n\n" ++
+                            "data: [DONE]\n\n";
+                        try w.interface.print(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                            .{ sse.len, sse },
+                        );
+                    }
+                },
+                .retry_502_then_ok => {
+                    if (i == 0) {
+                        const err_body = "bad gateway";
+                        try w.interface.print(
+                            "HTTP/1.1 502 Bad Gateway\r\nRetry-After: 0\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                            .{ err_body.len, err_body },
+                        );
+                    } else {
+                        const sse =
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"ok_after_502\"}}]}\n\n" ++
+                            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":2}}\n\n" ++
+                            "data: [DONE]\n\n";
+                        try w.interface.print(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                            .{ sse.len, sse },
+                        );
+                    }
+                },
                 .drop_conn_then_ok => {
                     const sse =
                         "data: {\"choices\":[{\"delta\":{\"content\":\"ok_after_eof\"}}]}\n\n" ++
@@ -1093,10 +1240,31 @@ test "streamChat handles 429 Retry-After, 400 ContextOverflow, and finish_reason
     try std.testing.expect(!rlen.saw_tool_ready);
 
     try std.testing.expect(isRetryableTransportError(error.HttpConnectionClosing));
+    try std.testing.expect(isRetryableHttpStatus(.bad_gateway));
+    try std.testing.expect(isRetryableHttpStatus(.too_many_requests));
+    try std.testing.expect(!isRetryableHttpStatus(.bad_request));
+    try std.testing.expectEqual(@as(u64, 125), computeRetryDelayMs(.{ .base_backoff_ms = 125, .max_backoff_ms = 1000 }, 0, null));
+    try std.testing.expectEqual(@as(u64, 500), computeRetryDelayMs(.{ .base_backoff_ms = 125, .max_backoff_ms = 1000 }, 2, null));
+    try std.testing.expectEqual(@as(u64, 1000), computeRetryDelayMs(.{ .base_backoff_ms = 125, .max_backoff_ms = 1000 }, 5, null));
+
     const reof = try runLlmScenarioTest(.drop_conn_then_ok);
     try std.testing.expect(reof.err == null);
     try std.testing.expect(reof.saw_discarded_retry);
     try std.testing.expectEqual(@as(u64, 6), reof.stats.?.usage.cache_n);
+
+    const r502 = try runLlmScenarioTest(.retry_502_then_ok);
+    try std.testing.expect(r502.err == null);
+    try std.testing.expect(r502.saw_discarded_retry);
+    try std.testing.expectEqual(FinishReason.stop, r502.stats.?.finish);
+
+    const rmid = try runLlmScenarioTest(.mid_stream_drop_then_ok);
+    try std.testing.expect(rmid.err == null);
+    try std.testing.expect(rmid.saw_discarded_retry);
+    try std.testing.expectEqual(FinishReason.stop, rmid.stats.?.finish);
+
+    // Pre-cancelled cancel_flag aborts sleepCancelable & streamChat immediately
+    var cancelled: std.atomic.Value(bool) = .init(true);
+    try std.testing.expectError(error.Interrupted, sleepCancelable(std.testing.io, 100, &cancelled));
 }
 
 const MockModelsServer = struct {

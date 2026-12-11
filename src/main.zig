@@ -1034,6 +1034,7 @@ fn execHeadlessRun(
         .blob_dir = opts.blob_dir,
         .interactive_mode = true,
         .max_steps_per_turn = opts.max_turns,
+        .max_budget_tokens = opts.max_budget_tokens,
         .max_tokens_output = max_out,
     }, &ext, &reg);
     defer session.deinit();
@@ -2016,6 +2017,7 @@ fn execInteractiveTui(
         .blob_dir = opts.blob_dir,
         .interactive_mode = true,
         .max_steps_per_turn = opts.max_turns,
+        .max_budget_tokens = opts.max_budget_tokens,
         .max_tokens_output = max_out,
     }, &ext, &reg);
     defer session.deinit();
