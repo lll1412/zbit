@@ -53,25 +53,26 @@ Providers are stored in `~/.config/zbit/config.json` (`"provider"`, `"providers"
 6. `ext.zig` — Policy lock & permission baseline (`ask`/`auto`/`full_access`), two-tier config merge, rule hooks, `SKILL.md` index & on-demand loader
 7. `agent.zig` — Single-writer Session actor (`Io.Group.concurrent`), WAL turn state machine, context governance, `LoopGuard`
 8. `serve.zig` — JSON-RPC 2.0 server & client (`UnixSocketPair`, stdio, headless)
-9. `tui.zig` + `tui/*.zig` — `libvaxis` terminal client facade (`theme`, `markdown`, `composer`, `state`, `rpc`, `layout`, `input`, `render`, `diff`, `chrome`, `chrome_data`, `tests`) (`serve.Client` only; enforced across 19 modules by AST-level `zig build check-arch`)
+9. `tui.zig` + `tui/*.zig` — `libvaxis` terminal client facade (`theme`, `markdown`, `composer`, `state`, `rpc`, `layout`, `input`, `render`, `diff`, `chrome`, `chrome_data`, `sidebar`, `chrome_tests`, `tests`) (`serve.Client` only; enforced across 24 modules by AST-level `zig build check-arch`)
 10. `main.zig` — CLI dispatch, session setup, `UnixSocketPair` TUI launch, and `zbit update` self-updater
 
 ### TUI keys & config
 
 | Key | Action |
 | --- | --- |
+| `Ctrl+B` | Toggle the wide-screen (`>= 120` cols) right session sidebar (Model/Context/Plan/Files Changed/Queue) |
 | `Ctrl+O` | Toggle the latest Activity group (tools + thinking) |
 | `Alt+Up` / `Alt+Down` | Block-focus mode: move between foldable blocks; `Enter`/`Space` toggles, `Esc` or any printable key exits |
 | `Ctrl+G` | Edit the draft in `$VISUAL` / `$EDITOR` (fallback `vi`) |
 | `Alt+Enter` | While a turn runs with a non-empty draft: send with the other queue mode (steer ↔ follow_up); otherwise newline |
 | `Esc` (running) | Interrupt and move queued follow-ups back into the composer |
 | `Ctrl+Q` | Queue focus/edit |
-| `Ctrl+P` | Config panel (`model`/`provider` rows open a picker on `Enter`) |
+| `Ctrl+P` | Tabbed panel (`model`/`provider` pickers on `Enter`; live theme preview with `Esc` revert in theme picker) |
 | Approval panel | `t` unified/split diff, `f` fullscreen preview, plus `y`/`a`/`n`/`d`/`Enter`/`Esc` |
 
-Large pastes (>10 lines or >1000 bytes) show as `[paste #N +L lines]` and expand on submit.
+Large pastes (>10 lines or >1000 bytes) show as `[paste #N +L lines]` (highlighted as inline pills) and expand on submit.
 
-Config: `zbit config set tui.theme system|dark|light` (default `system`: follows the terminal background via OSC 11, no painted canvas); `zbit config set tui.notify auto|osc9|bell|off` (default `auto`; notifies only while the terminal is unfocused, on turn finished / approval / question / error). View modes: `compact`, `normal`, `verbose`.
+Config: `zbit config set tui.theme system|dark|light|tokyonight|catppuccin|gruvbox|nord` (default `system`: follows the terminal background via OSC 11 without painting a canvas; also supports `NO_COLOR=1`); `zbit config set tui.notify auto|osc9|bell|off` (default `auto`; notifies only while the terminal is unfocused, on turn finished / approval / question / error). View modes: `compact`, `normal`, `verbose`.
 
 ## Documentation, Tests & Benchmarks
 

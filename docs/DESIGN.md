@@ -1346,3 +1346,25 @@ cd /home/l/AI/apps/zbit
 **B 组（协议联动）**：B1 `tool_end` 增补 duration/exit/output 统计与 `display`；B2 审批面板显示 diff/完整命令预览，`t` 切换 unified/split（≥120 列默认 split），`f` 全屏预览（↑↓/PgUp/PgDn 滚动，`Esc`/`f` 退出），y/a/n/d/Enter/Esc 不变（`src/tui/diff.zig` 负责布局与词级高亮）；B3 `todo_updated` 事件 → composer 上方 pill 行 `☐ d/t · 当前项` + `⧗ N queued · Ctrl+Q`（按宽度降级）及 `Ctrl+P` 状态页 `── Plan ──`。协议字段见 §10.10。
 
 新增模块 `tui/diff.zig`、`tui/chrome.zig`、`tui/chrome_data.zig`、`tui/chrome_tests.zig` 已登记于 `check_arch.zig` 与 `AGENTS.md`；tui/* 仍不得导入 agent/llm/tools/ext/store/net。
+
+### 10.12 ADR-10：Cold Cyber 视觉重塑与宽屏交互升级（`src/tui/*` + `src/ext.zig` + `src/tools.zig`）
+
+在 ADR-9（§10.11）全部功能与协议基线之上，进一步引入 Cold Cyber（深海蓝黑 + 电光紫/青）视觉体系与宽屏结构化布局：
+
+1. **7 套主题与实时预览（`src/tui/theme.zig` + `src/ext.zig` + `src/tui/{state,input,render}.zig`）**：
+   - `TuiTheme` / `ThemeMode` 扩展为 7 套主题：`system`（默认，OSC 11 探测终端背景并派生对比度 ≥4.5:1 调色板）、`dark`（Cyber Midnight `#0B0E14`）、`light`（Cyber Alabaster `#F4F6FB`）、`tokyonight`、`catppuccin`、`gruvbox`、`nord`，并保留 `no_color`（`NO_COLOR=1`）；
+   - 新增语义色槽：`bg_card_header`、`accent_alt`、`border_focus`、软底色（`bg_ok_soft`/`bg_warn_soft`/`bg_err_soft`/`bg_accent_soft`）、diff 底色与词级高亮（`bg_diff_add`/`bg_diff_del`/`bg_diff_add_word`/`bg_diff_del_word`）、思考档位色（`effort_off/low/med/high/xhigh`）以及 `gradientRgb` / `effortColor` / `permColor` / `permSoftBg` 辅助函数；
+   - `Ctrl+P` 配置面板打开主题选择器或在该行按 `←`/`→` 时实时更新 `state.theme_mode` 预览，`Esc`/`Ctrl+P` 取消回退原主题，`Enter` 确认后通过 `config/set` 持久化。
+2. **欢迎屏与宽屏可折叠右侧边栏（`src/tui/chrome.zig` + `src/tui/sidebar.zig` + `src/tui/chrome_data.zig`）**：
+   - 欢迎屏改为居中布局：5 行水平真彩渐变 `ZBIT` 块状字标 + `[v0.2.0]` 徽章 + 宽屏双栏圆角 Bento 卡片（`◈ Workspace` 与 `◷ Recent & Keys` 按键芯片），窄屏（`<76` 列）堆叠与矮屏（`<18` 行）单行紧凑降级；
+   - 新增 `src/tui/sidebar.zig`（第 24 个注册模块，已登记于 `check_arch.zig` 与 `AGENTS.md`）：终端 `>= 120` 列且未隐藏时自动展示右侧边栏（120–149 列宽 `30`，`>=150` 列宽 `34`），`Ctrl+B` 随时切换显隐；含 `MODEL & CONTEXT`（思考点阵、权限徽章、16 格 Context 与 KV Cache 进度条）、`PLAN`（实时待办清单 + 进度条）、`FILES CHANGED`（由 `tool_end` diff 记录的最多 16 个文件累计 `+A −R`）、`QUEUE & JOBS` 与底部快捷键；
+   - 存在对话记录时主区顶部固定 1 行 Session Header Bar（`◈ zbit` + 工作区 + 模型 + `[Ctrl+B]` / `Turn #N`），滚屏粘滞用户轮次头锚定于第 1 行；边栏隐藏时输入框上方渲染着色 Pill 行（`[ ☑ d/t · 当前任务 ]` / `[ ⧗ N queued · Ctrl+Q ]`）。
+3. **状态感知输入框卡片与底栏（`src/tui/render.zig`）**：
+   - `renderComposerCard` 尊重主区宽度 `main_w`，以 `bg_card` 衬底、按 `effortColor`（运行态脉冲 `accent`/`accent_alt`）着色的加粗左竖线 `┃`、焦点变色顶边线及 `bg_card_header` 底行元信息栏（权限徽章、思考点阵、窄/无边栏时显示模型短名、上下文动态快捷键提示）重构输入区；
+   - `collectComposerSpans` 内联高亮 `[paste #N ...]`（`bg_accent_soft` + `accent_alt` 粗体）、`@ref`（`link` 粗体）与首行 `/cmd`（`accent` 粗体），同时保持水平滚动与多字节字符下的硬件光标列精确对齐；
+   - `renderStatusBar` 运行时显示盲文动画指示器、4 格迷你上下文进度条（`▓░░░ 24%`）、`cache %` 与 `tok/s`，继续按 `planStatusBar` 在 `>=40` 列零重叠降级。
+4. **对话时间线、Diff 与弹窗统一升级（`src/tui/{diff,markdown,layout,render}.zig`）**：
+   - 用户气泡改用 `bg_card` 块 + `┃` `accent` 竖线 + 右对齐 `bg_card_header` `Turn #N` 徽章；工具执行卡采用状态软底色（`bg_accent_soft`/`bg_ok_soft`/`bg_err_soft`）、语义图标（`⌘`/`▤`/`✎`/`✚`/`⌕`/`☑`/`⚙`）、`+A −R` / `exit N` 徽章、右对齐耗时与展开内容左侧 `│` 树形线；Activity 栏升级为 `▸ ◈ Activity`（最新轮附 `[Ctrl+O]` 提示）；实时 Thinking 使用盲文帧旋转动画；Markdown 升级 H1/H2、引用块、带行号槽（` 1 │ `）与顶/底框的代码卡片，以及斑马纹表格；
+   - `src/tui/diff.zig` 升级为 `bg_diff_add`/`bg_diff_del` 整行软底色、paired 行 `bg_diff_add_word`/`bg_diff_del_word` 词级高亮、`│` 分割槽与 `bg_card_header` hunk/文件头栏；
+   - `Ctrl+P` 弹窗（`border_focus` 圆角框、反转高亮 Tab 胶囊、语义值着色、Context 16 格进度条、Status/Jobs 状态徽章、`>=96` 列双栏按键芯片 Help 页）、`/`/`@` 补全框（分类胶囊与匹配子串粗体高亮）与 Approval/Question/Rewind 模态框统一使用 `bg_card_header` 标题条、语义边框与 `top_hdr_rows` 避让，防止全屏预览遮挡顶部会话栏。
+5. **工具字段兼容修复（`src/tools.zig`）**：`executeTodo` 在读取每条待办名称时在 `"title"`、`"content"` 之后补充 `"text"` 兜底，避免部分模型传 `{"text": ...}` 时显示为 `untitled`。
