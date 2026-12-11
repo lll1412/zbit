@@ -48,6 +48,7 @@ pub const RunningQueueMode = enum { follow_up, steer };
 pub const TuiTheme = enum { dark, light };
 pub const TuiDetailLevel = enum { compact, normal, verbose };
 pub const TuiTurnFold = enum { auto, all, off };
+pub const TuiActivityGroup = enum { collapse, separate, expand };
 pub const TuiScreenMode = enum { alt, inline_mode };
 pub const WalFsyncMode = enum { full_barrier };
 
@@ -247,6 +248,37 @@ pub const SCALAR_CONFIG_SPECS = [_]ConfigScalarSpec{
         .expose_in_panel = true,
     },
     .{
+        .field_name = "tui_activity_group",
+        .key = "tui.activity_group",
+        .rpc_key = "tui_activity_group",
+        .cli_label = "tui.activity_group",
+        .panel_label = "activity group",
+        .json_section = "tui",
+        .json_leaf = "activity_group",
+        .group = .appearance,
+        .untrusted_whitelisted = true,
+        .save_in_global_json = true,
+        .expose_in_cli_show = true,
+        .expose_in_rpc_flat = true,
+        .expose_in_panel = true,
+    },
+    .{
+        .field_name = "tui_shimmer",
+        .key = "tui.shimmer",
+        .rpc_key = "tui_shimmer",
+        .cli_label = "tui.shimmer",
+        .panel_label = "shimmer",
+        .json_section = "tui",
+        .json_leaf = "shimmer",
+        .group = .appearance,
+        .untrusted_whitelisted = true,
+        .bool_on_off = true,
+        .save_in_global_json = true,
+        .expose_in_cli_show = true,
+        .expose_in_rpc_flat = true,
+        .expose_in_panel = true,
+    },
+    .{
         .field_name = "tui_screen_mode",
         .key = "tui.screen_mode",
         .rpc_key = "tui_screen_mode",
@@ -380,6 +412,8 @@ pub const ConfigStore = struct {
     tui_theme: TuiTheme = .dark,
     tui_detail_level: TuiDetailLevel = .compact,
     tui_turn_fold: TuiTurnFold = .auto,
+    tui_activity_group: TuiActivityGroup = .collapse,
+    tui_shimmer: bool = true,
     tui_screen_mode: TuiScreenMode = .alt,
     tui_mouse: bool = false,
     wal_fsync_mode: WalFsyncMode = .full_barrier,
@@ -1823,6 +1857,8 @@ const CANONICAL_CONFIG_ALIAS_MAP = std.StaticStringMap([]const u8).initComptime(
     .{ "theme", "tui.theme" },
     .{ "detail_level", "tui.detail_level" },
     .{ "turn_fold", "tui.turn_fold" },
+    .{ "activity_group", "tui.activity_group" },
+    .{ "shimmer", "tui.shimmer" },
 });
 
 fn canonicalConfigKey(raw: []const u8) []const u8 {
@@ -3620,6 +3656,8 @@ test "SCALAR_CONFIG_SPECS comptime schema roundtrip and descriptor serialization
 
     try cfg.setKey("tui.detail_level", "verbose", .global);
     try cfg.setKey("tui.turn_fold", "off", .global);
+    try cfg.setKey("tui.activity_group", "separate", .global);
+    try cfg.setKey("tui.shimmer", "false", .global);
     try cfg.setKey("permission_mode", "accept-edits", .global);
 
     var dw: std.Io.Writer.Allocating = .init(gpa);
@@ -3629,9 +3667,17 @@ test "SCALAR_CONFIG_SPECS comptime schema roundtrip and descriptor serialization
     try std.testing.expect(std.mem.indexOf(u8, desc_json, "\"key\":\"tui.detail_level\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, desc_json, "\"options\":[\"compact\",\"normal\",\"verbose\"]") != null);
     try std.testing.expect(std.mem.indexOf(u8, desc_json, "\"value\":\"verbose\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, desc_json, "\"key\":\"tui.activity_group\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, desc_json, "\"options\":[\"collapse\",\"separate\",\"expand\"]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, desc_json, "\"value\":\"separate\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, desc_json, "\"key\":\"tui.shimmer\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, desc_json, "\"value\":\"accept-edits\"") != null);
 
     try cfg.unsetKey("tui.detail_level");
     try std.testing.expectEqual(TuiDetailLevel.compact, cfg.tui_detail_level);
+    try cfg.unsetKey("tui.activity_group");
+    try std.testing.expectEqual(TuiActivityGroup.collapse, cfg.tui_activity_group);
+    try cfg.unsetKey("tui.shimmer");
+    try std.testing.expect(cfg.tui_shimmer);
     try std.testing.expectError(error.PolicyLocked, cfg.unsetKey("wal.fsync_mode"));
 }

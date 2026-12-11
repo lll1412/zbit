@@ -611,14 +611,15 @@ def main() -> int:
             assert "╭─ zig" in screen_t1
             assert "ColA │ ColB" in screen_t1
             assert "─┼─" in screen_t1
-            assert "◇ Thinking (folded" in screen_t1
+            assert "▸ Activity · ran 1 cmd · thought " in screen_t1
+            assert "tok" in screen_t1
             assert "secret thought line 1" not in screen_t1
-            assert "lines · Ctrl+O)" in screen_t1
             assert "L1" not in screen_t1
 
-            # 5. Ctrl+O -> normal (3 tool lines + "+2 more lines", thinking still folded)
+            # 5. Ctrl+O -> normal (separate ◇ Thinking with duration+tok + 3 tool lines + "+2 more lines")
             pty_sess.write(b"\x0f")
             pty_sess.wait_for(lambda s: "+2 more lines" in s.full_text(), timeout=5.0, desc="Ctrl+O normal detail")
+            assert "◇ Thinking · " in pty_sess.screen.full_text()
             assert "L1" in pty_sess.screen.full_text() and "L3" in pty_sess.screen.full_text()
             assert "secret thought line 1" not in pty_sess.screen.full_text()
 
@@ -630,9 +631,9 @@ def main() -> int:
                 desc="Ctrl+O verbose detail",
             )
 
-            # Ctrl+O -> back to compact
+            # Ctrl+O -> back to compact (collapsed activity header)
             pty_sess.write(b"\x0f")
-            pty_sess.wait_for(lambda s: "◇ Thinking (folded" in s.full_text(), timeout=5.0, desc="Ctrl+O back to compact")
+            pty_sess.wait_for(lambda s: "▸ Activity · ran 1 cmd" in s.full_text(), timeout=5.0, desc="Ctrl+O back to compact")
 
             # Scroll back to bottom, submit Turn 2 & Turn 3 -> verify multi-turn fold & Ctrl+T
             for _ in range(12):

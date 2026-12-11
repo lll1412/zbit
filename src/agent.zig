@@ -331,6 +331,13 @@ pub fn extractAndValidateSummary(alloc: std.mem.Allocator, raw: []const u8, mode
     return alloc.dupe(u8, body_slice);
 }
 
+const UnknownCallMeta = struct {
+    branch_generation: u32,
+    turn_id: u64,
+    step_idx: u32,
+    call_id: []u8,
+};
+
 pub const Session = struct {
     allocs: *const mem_mod.Allocators,
     io: std.Io,
@@ -370,6 +377,7 @@ pub const Session = struct {
     history: std.ArrayList(HistoryEntry) = .empty,
     turn_checkpoints: std.ArrayList(TurnCheckpoint) = .empty,
     unknown_calls: std.ArrayList([]const u8) = .empty,
+    unknown_meta: std.ArrayList(UnknownCallMeta) = .empty,
     active_skills: std.ArrayList([]u8) = .empty,
     last_compaction_summary: []u8 = &.{},
     latest_verification: []u8 = &.{},
@@ -383,6 +391,7 @@ pub const Session = struct {
     active_supports_reasoning: bool = true,
 
     mutex: std.Io.Mutex = .init,
+    state_op_mutex: std.Io.Mutex = .init,
     cmd_cond: std.Io.Condition = .init,
     commands: std.ArrayList(OwnedCommand) = .empty,
     follow_up_queue: std.ArrayList(OwnedFollowUp) = .empty,
@@ -429,6 +438,8 @@ pub const Session = struct {
 
         for (self.unknown_calls.items) |cid| l0.free(cid);
         self.unknown_calls.deinit(l0);
+        for (self.unknown_meta.items) |m| l0.free(m.call_id);
+        self.unknown_meta.deinit(l0);
 
         for (self.active_skills.items) |sk| l0.free(sk);
         self.active_skills.deinit(l0);
@@ -488,8 +499,26 @@ pub const Session = struct {
                 w.next_seq = summary.last_seq + 1;
             }
         }
-        for (summary.unknown_calls) |cid| {
-            try sess.unknown_calls.append(l0, try l0.dupe(u8, cid));
+        if (summary.unknown_calls.len > 0) {
+            const all_recs = try reader.replayRange(io, l0, 1, std.math.maxInt(usize));
+            defer store.WalReader.freeReplay(l0, all_recs);
+            for (summary.unknown_calls) |cid| {
+                try sess.unknown_calls.append(l0, try l0.dupe(u8, cid));
+                var matched_meta: UnknownCallMeta = .{
+                    .branch_generation = sess.branch_generation,
+                    .turn_id = sess.next_turn_id,
+                    .step_idx = 0,
+                    .call_id = try l0.dupe(u8, cid),
+                };
+                for (all_recs) |rec| {
+                    if (rec.kind == .tool_dispatched and std.mem.eql(u8, rec.call_id, cid)) {
+                        matched_meta.branch_generation = rec.branch_generation;
+                        matched_meta.turn_id = rec.turn_id;
+                        matched_meta.step_idx = rec.step_idx;
+                    }
+                }
+                try sess.unknown_meta.append(l0, matched_meta);
+            }
         }
         return sess;
     }
@@ -523,12 +552,10 @@ pub const Session = struct {
         return self.unknown_calls.items;
     }
 
-    /// 存在 outcome_unknown 时阻塞所有带副作用/独占工具，允许只读排查工具放行。
+    /// 存在 outcome_unknown 时阻塞所有带副作用/独占/外部工具，仅允许纯只读内置工具放行。
     pub fn canDispatchTool(self: *const Session, tool_name: []const u8) bool {
         if (self.unknown_calls.items.len == 0) return true;
-        const eff = self.reg.effectOf(tool_name);
-        const is_mutating = eff.exclusive or eff.writes != .none or eff.required_perm != .safe_read;
-        return !is_mutating;
+        return isPureReadOnlyBuiltin(tool_name);
     }
 
     /// 若工具因 outcome_unknown 被阻塞，返回静态诊断文本；否则返回 null。
@@ -537,8 +564,11 @@ pub const Session = struct {
         return "[TOOL_DENIED code=OUTCOME_UNKNOWN source=durable_recovery] Mutating/exclusive tool blocked while unresolved outcome_unknown call(s) remain from WAL replay. Inspect state and call reconcileUnknownCall first. Do NOT retry identical arguments.";
     }
 
-    /// 对账单个 outcome_unknown 调用：持久化 tool_committed WAL 并解除其阻塞；找到返回 true。
+    /// 对账单个 outcome_unknown 调用：保留原分支/turn/step 元数据持久化 tool_committed WAL 并解除其阻塞；找到返回 true。
     pub fn reconcileUnknownCall(self: *Session, call_id: []const u8, resolution_note: []const u8) !bool {
+        try self.state_op_mutex.lock(self.io);
+        defer self.state_op_mutex.unlock(self.io);
+
         const l0 = self.allocs.l0;
         var found_idx: ?usize = null;
         for (self.unknown_calls.items, 0..) |cid, idx| {
@@ -549,13 +579,38 @@ pub const Session = struct {
         }
         const idx = found_idx orelse return false;
 
+        var rec_branch: u32 = self.branch_generation;
+        var rec_turn: u64 = self.next_turn_id;
+        var rec_step: u32 = 0;
+        for (self.unknown_meta.items, 0..) |meta, mi| {
+            if (std.mem.eql(u8, meta.call_id, call_id)) {
+                rec_branch = meta.branch_generation;
+                rec_turn = meta.turn_id;
+                rec_step = meta.step_idx;
+                const removed_m = self.unknown_meta.orderedRemove(mi);
+                l0.free(removed_m.call_id);
+                break;
+            }
+        }
+
         var payload_w: std.Io.Writer.Allocating = .init(l0);
         defer payload_w.deinit();
         try payload_w.writer.writeAll("{\"reconciled\":true,\"note\":");
         try std.json.Stringify.encodeJsonString(resolution_note, .{}, &payload_w.writer);
         try payload_w.writer.writeByte('}');
 
-        try appendWalWithPayload(self, .tool_committed, self.next_turn_id, 0, 0, call_id, payload_w.written());
+        if (self.wal) |*w| {
+            _ = try w.appendBatchFsync(self.io, l0, &.{.{
+                .seq = 0,
+                .branch_generation = rec_branch,
+                .kind = .tool_committed,
+                .turn_id = rec_turn,
+                .step_idx = rec_step,
+                .attempt_id = 0,
+                .call_id = call_id,
+                .payload_json = payload_w.written(),
+            }});
+        }
 
         const removed = self.unknown_calls.orderedRemove(idx);
         l0.free(removed);
@@ -575,6 +630,8 @@ pub const Session = struct {
 
     /// 不可变分支分叉：递增 branch_generation、按需从 BlobStore 还原 EditSnapshotRef 文件快照并向 L1 尾部追加 `<branch_fork>`。
     pub fn rewindToTurnWithFiles(self: *Session, turn_idx: u32, restore_files: bool) !RewindResult {
+        try self.state_op_mutex.lock(self.io);
+        defer self.state_op_mutex.unlock(self.io);
         const l0 = self.allocs.l0;
 
         var target_msg_count: usize = self.history.items.len;
@@ -756,6 +813,12 @@ pub const Session = struct {
 
     /// Stage B：无工具独立旁路请求（temperature=0.1, max_tokens=4096, cache_retention=none）执行三模板 9 段压缩，失败原子回滚。
     pub fn compactSession(self: *Session, focus: []const u8) !CompactionResult {
+        try self.state_op_mutex.lock(self.io);
+        defer self.state_op_mutex.unlock(self.io);
+        return self.compactSessionLocked(focus);
+    }
+
+    fn compactSessionLocked(self: *Session, focus: []const u8) !CompactionResult {
         const l0 = self.allocs.l0;
         const l2 = self.turn_arena.allocator();
         defer _ = self.turn_arena.reset(.{ .retain_with_limit = 4 * 1024 * 1024 });
@@ -2071,6 +2134,39 @@ fn emitEvent(self: *Session, payload: EventPayload) !void {
     });
 }
 
+fn makeWalRecord(
+    self: *const Session,
+    kind: store.WalRecordKind,
+    turn_id: u64,
+    step_idx: u32,
+    attempt_id: u64,
+    call_id: []const u8,
+    payload_json: []const u8,
+) store.WalRecord {
+    return .{
+        .seq = 0,
+        .branch_generation = self.branch_generation,
+        .kind = kind,
+        .turn_id = turn_id,
+        .step_idx = step_idx,
+        .attempt_id = attempt_id,
+        .call_id = call_id,
+        .payload_json = payload_json,
+    };
+}
+
+fn appendWalBatch(self: *Session, records: []const store.WalRecord) !void {
+    if (self.wal) |*w| {
+        _ = try w.appendBatchFsync(self.io, self.allocs.l0, records);
+    }
+}
+
+fn isPureReadOnlyBuiltin(tool_name: []const u8) bool {
+    return std.mem.eql(u8, tool_name, "read") or
+        std.mem.eql(u8, tool_name, "grep") or
+        std.mem.eql(u8, tool_name, "find");
+}
+
 fn appendWal(self: *Session, kind: store.WalRecordKind, turn_id: u64, step_idx: u32, attempt_id: u64, call_id: []const u8) !void {
     try appendWalWithPayload(self, kind, turn_id, step_idx, attempt_id, call_id, "{}");
 }
@@ -2318,6 +2414,9 @@ fn expandAtReferences(self: *Session, prompt: []const u8) !void {
 }
 
 fn executeTurn(self: *Session, prompt: []const u8) !void {
+    try self.state_op_mutex.lock(self.io);
+    defer self.state_op_mutex.unlock(self.io);
+
     const l0 = self.allocs.l0;
     const turn_id = self.next_turn_id;
     self.next_turn_id += 1;
@@ -2332,7 +2431,10 @@ fn executeTurn(self: *Session, prompt: []const u8) !void {
         });
     }
 
-    try appendWal(self, .turn_accepted, turn_id, 0, 0, "");
+    appendWal(self, .turn_accepted, turn_id, 0, 0, "") catch |err| {
+        try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = false, .err_msg = @errorName(err) } });
+        return err;
+    };
 
     // 将用户消息写入 history 与 L1 SegmentStore
     try self.history.append(l0, .{
@@ -2363,7 +2465,7 @@ fn executeTurn(self: *Session, prompt: []const u8) !void {
         if (self.cfg.compaction_enabled and self.history.items.len > 0) {
             const prune_res = try self.pruneObservationsIfNeeded();
             if (prune_res.triggered and prune_res.needs_stage_b) {
-                _ = self.compactSession("") catch {};
+                _ = self.compactSessionLocked("") catch {};
             }
         }
 
@@ -2443,8 +2545,7 @@ fn executeTurn(self: *Session, prompt: []const u8) !void {
             try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = false, .err_msg = "finish_reason=length truncated" } });
             return;
         }
-
-        try appendWal(self, .step_assistant, turn_id, step_idx, attempt_id, "");
+        const eff_attempt = stats.attempt_id;
 
         // 序列化助手消息并写入 history + L1 SegmentStore
         const tc_json = try serializeToolCallsArray(l0, step_ctx.calls.items);
@@ -2465,7 +2566,13 @@ fn executeTurn(self: *Session, prompt: []const u8) !void {
         try expandAtReferences(self, prompt);
 
         if (step_ctx.calls.items.len == 0) {
-            try appendWal(self, .turn_end, turn_id, step_idx, attempt_id, "");
+            appendWalBatch(self, &.{
+                makeWalRecord(self, .step_assistant, turn_id, step_idx, eff_attempt, "", "{}"),
+                makeWalRecord(self, .turn_end, turn_id, step_idx, eff_attempt, "", "{}"),
+            }) catch |err| {
+                try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = false, .err_msg = @errorName(err) } });
+                return err;
+            };
             try self.turn_checkpoints.append(l0, .{
                 .turn_idx = @intCast(turn_id),
                 .msg_count = self.history.items.len,
@@ -2475,10 +2582,21 @@ fn executeTurn(self: *Session, prompt: []const u8) !void {
             return;
         }
 
-        // 执行工具调用批：参数 JSON 校验自愈 -> pre_tool 钩子 -> outcome_unknown 阻塞 -> tool_dispatched fsync -> 调度
+        // 执行工具调用批：参数 JSON 校验自愈 -> pre_tool 钩子 -> outcome_unknown 阻塞 -> WAL 批屏障 -> 调度
         var sched = tools.Scheduler.init(l2, self.io, &self.jobs, self.reg, null, null);
         var step_had_malformed = false;
         var valid_non_error_count: usize = 0;
+
+        const ApprovedCall = struct {
+            step_idx: u32,
+            tool_index: u32,
+            call_id: []const u8,
+            name: []const u8,
+            args_json: []const u8,
+            is_read_only: bool,
+        };
+        var approved: std.ArrayList(ApprovedCall) = .empty;
+        var has_side_effect = false;
 
         for (step_ctx.calls.items) |tc| {
             try emitEvent(self, .{ .tool_start = .{ .call_id = tc.id, .name = tc.name } });
@@ -2496,7 +2614,7 @@ fn executeTurn(self: *Session, prompt: []const u8) !void {
                 continue;
             }
 
-            // 2. 同步 pre_tool 策略门控
+            // 2. 同步 pre_tool 策略门控（若 modify 参数则再次校验 JSON 合法性）
             var effective_args: []const u8 = tc.args.items;
             const decision = self.ext.evalRuleHook(.pre_tool, .{ .tool_name = tc.name, .args_json = effective_args });
             switch (decision) {
@@ -2506,6 +2624,17 @@ fn executeTurn(self: *Session, prompt: []const u8) !void {
                     continue;
                 },
                 .modify => |new_args| {
+                    if (try validateToolCallArgsJson(l2, tc.name, new_args)) |mod_err| {
+                        step_had_malformed = true;
+                        try emitEvent(self, .{ .tool_end = .{
+                            .call_id = tc.id,
+                            .name = tc.name,
+                            .content = mod_err,
+                            .is_error = true,
+                        } });
+                        try appendToolHistoryAndSegment(self, turn_id, step_idx, tc.id, tc.name, mod_err);
+                        continue;
+                    }
                     effective_args = new_args;
                 },
                 .inject_context => |ctx_note| {
@@ -2526,29 +2655,76 @@ fn executeTurn(self: *Session, prompt: []const u8) !void {
                 continue;
             }
 
-            // 4. 派发前 fsync 屏障
-            try appendWal(self, .tool_dispatched, turn_id, step_idx, attempt_id, tc.id);
-            try sched.submitAtSlot(
-                .{ .step_idx = step_idx, .tool_index = tc.index },
-                .{ .call_id = tc.id, .name = tc.name, .args_json = effective_args },
-            );
+            const ro = isPureReadOnlyBuiltin(tc.name);
+            if (!ro) has_side_effect = true;
+            try approved.append(l2, .{
+                .step_idx = step_idx,
+                .tool_index = tc.index,
+                .call_id = tc.id,
+                .name = tc.name,
+                .args_json = effective_args,
+                .is_read_only = ro,
+            });
         }
 
-        const results = try sched.joinAll();
-        for (results) |res| {
-            try appendWal(self, .tool_committed, turn_id, step_idx, attempt_id, res.call_id);
-            try emitEvent(self, .{ .tool_end = .{
-                .call_id = res.call_id,
-                .name = res.name,
-                .content = res.content,
-                .is_error = res.is_error,
-            } });
-            try appendToolHistoryAndSegment(self, turn_id, step_idx, res.call_id, res.name, res.content);
+        if (approved.items.len == 0) {
+            appendWal(self, .step_assistant, turn_id, step_idx, eff_attempt, "") catch |err| {
+                try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = false, .err_msg = @errorName(err) } });
+                return err;
+            };
+        } else {
+            // 4. 派发前 Group-Commit 屏障：含副作用批合并写入 step_assistant + tool_dispatched；纯只读批免派发前同步
+            if (has_side_effect) {
+                var pre_batch: std.ArrayList(store.WalRecord) = .empty;
+                try pre_batch.append(l2, makeWalRecord(self, .step_assistant, turn_id, step_idx, eff_attempt, "", "{}"));
+                for (approved.items) |ap| {
+                    if (!ap.is_read_only) {
+                        try pre_batch.append(l2, makeWalRecord(self, .tool_dispatched, turn_id, step_idx, eff_attempt, ap.call_id, "{}"));
+                    }
+                }
+                appendWalBatch(self, pre_batch.items) catch |err| {
+                    try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = false, .err_msg = @errorName(err) } });
+                    return err;
+                };
+            }
 
-            if (res.is_error and std.mem.startsWith(u8, res.content, "[MALFORMED_TOOL_CALL")) {
-                step_had_malformed = true;
-            } else if (!res.is_error) {
-                valid_non_error_count += 1;
+            for (approved.items) |ap| {
+                try sched.submitAtSlot(
+                    .{ .step_idx = ap.step_idx, .tool_index = @intCast(ap.tool_index) },
+                    .{ .call_id = ap.call_id, .name = ap.name, .args_json = ap.args_json },
+                );
+            }
+
+            const results = try sched.joinAll();
+
+            // 5. 完成后 Group-Commit 屏障：纯只读批合并 step_assistant + tool_committed(read_only)；含副作用批合并 tool_committed
+            var post_batch: std.ArrayList(store.WalRecord) = .empty;
+            if (!has_side_effect) {
+                try post_batch.append(l2, makeWalRecord(self, .step_assistant, turn_id, step_idx, eff_attempt, "", "{}"));
+            }
+            for (results) |res| {
+                const payload = if (isPureReadOnlyBuiltin(res.name)) "{\"read_only\":true}" else "{}";
+                try post_batch.append(l2, makeWalRecord(self, .tool_committed, turn_id, step_idx, eff_attempt, res.call_id, payload));
+            }
+            appendWalBatch(self, post_batch.items) catch |err| {
+                try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = false, .err_msg = @errorName(err) } });
+                return err;
+            };
+
+            for (results) |res| {
+                try emitEvent(self, .{ .tool_end = .{
+                    .call_id = res.call_id,
+                    .name = res.name,
+                    .content = res.content,
+                    .is_error = res.is_error,
+                } });
+                try appendToolHistoryAndSegment(self, turn_id, step_idx, res.call_id, res.name, res.content);
+
+                if (res.is_error and std.mem.startsWith(u8, res.content, "[MALFORMED_TOOL_CALL")) {
+                    step_had_malformed = true;
+                } else if (!res.is_error) {
+                    valid_non_error_count += 1;
+                }
             }
         }
 
@@ -3006,7 +3182,7 @@ fn writeFileAtomicSync(io: std.Io, path: []const u8, data: []const u8) !void {
     if (!std.mem.eql(u8, parent_sub, ".")) {
         try cwd.createDirPath(io, parent_sub);
     }
-    var dir = try cwd.openDir(io, parent_sub, .{});
+    var dir = try cwd.openDir(io, parent_sub, .{ .iterate = true });
     defer dir.close(io);
 
     const base = std.fs.path.basename(path);
@@ -3019,7 +3195,17 @@ fn writeFileAtomicSync(io: std.Io, path: []const u8, data: []const u8) !void {
     try atomic.file.writeStreamingAll(io, data);
     try atomic.file.sync(io);
     try atomic.replace(io);
-    _ = std.os.linux.fsync(dir.handle);
+    if (@import("builtin").os.tag == .linux) {
+        while (true) {
+            const rc = std.os.linux.fsync(dir.handle);
+            switch (std.os.linux.errno(rc)) {
+                .SUCCESS => break,
+                .INTR => continue,
+                .INVAL, .ROFS => break,
+                else => return error.DirSyncFailed,
+            }
+        }
+    }
 }
 
 fn strLessThan(_: void, a: []const u8, b: []const u8) bool {

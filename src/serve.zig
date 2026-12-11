@@ -963,8 +963,12 @@ pub const RpcDispatcher = struct {
             const focus = getStringParam(params_obj, "focus") orelse "";
             var compacted = false;
             if (@hasDecl(agent.Session, "compactSession")) {
-                _ = self.session.compactSession(focus) catch {};
-                compacted = true;
+                if (self.session.compactSession(focus)) |_| {
+                    compacted = true;
+                } else |err| switch (err) {
+                    error.WalPoisoned, error.WalSyncFailed, error.DirSyncFailed => return err,
+                    else => {},
+                }
             }
             var w: std.Io.Writer.Allocating = .init(l0);
             defer w.deinit();
@@ -1479,6 +1483,9 @@ fn serializeEventNotification(l0: std.mem.Allocator, ev: agent.Event) ![]u8 {
                     tps_int,
                 },
             );
+            if (st.usage.reasoning_tokens) |rt| {
+                try w.writer.print(",\"reasoning_tokens\":{d}", .{rt});
+            }
         },
         .context_overflow => |co| {
             try w.writer.print(",\"context_tokens\":{d}", .{co.context_tokens});
@@ -1861,7 +1868,7 @@ test "In-process Tracer Bullet: UnixSocketPair -> serve -> agent -> llm -> mock 
     try std.testing.expectEqual(store.WalHealth.healthy, try wal_reader.auditHealth(io, gpa));
     const records = try wal_reader.replayRange(io, gpa, 1, 32);
     defer store.WalReader.freeReplay(gpa, records);
-    try std.testing.expectEqual(@as(usize, 6), records.len);
+    try std.testing.expectEqual(@as(usize, 5), records.len);
 }
 
 const RpcProviderMock = struct {

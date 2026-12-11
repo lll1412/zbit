@@ -198,13 +198,23 @@ pub const ManagedJob = struct {
     l0: std.mem.Allocator,
     output: mem_mod.BoundedOutput,
     mutex: std.Io.Mutex = .init,
+    state_cond: std.Io.Condition = .init,
+    join_mutex: std.Io.Mutex = .init,
     running: std.atomic.Value(bool) = .init(true),
+    reaped: bool = false,
+    stdout_done: bool = false,
+    stderr_done: bool = false,
+    pgid_killed: bool = false,
     exit_code: ?u8 = null,
     term_signal: bool = false,
     last_activity_ms: std.atomic.Value(i64),
     start_ms: i64,
     drain_group: std.Io.Group = .init,
     awaited: bool = false,
+
+    pub fn isCompleteUnlocked(self: *const ManagedJob) bool {
+        return self.reaped and self.stdout_done and self.stderr_done;
+    }
 };
 
 pub const JobManager = struct {
@@ -232,13 +242,8 @@ pub const JobManager = struct {
 
     pub fn deinit(self: *JobManager) void {
         for (self.jobs.items) |job| {
-            if (job.running.load(.acquire) and job.pgid > 0) {
-                killProcessGroup(self.io, job.pgid);
-            }
-            if (!job.awaited) {
-                job.drain_group.await(self.io) catch {};
-                job.awaited = true;
-            }
+            killJobGroupOnce(self.io, job);
+            joinJobOnce(self.io, job);
             self.l0.free(job.label);
             self.l0.free(job.command);
             self.l0.destroy(job);
@@ -547,7 +552,7 @@ fn writeFileAtomicTracked(self: *Scheduler, path: []const u8, new_bytes: []const
     if (!std.mem.eql(u8, parent_sub, ".")) {
         try cwd.createDirPath(self.io, parent_sub);
     }
-    var dir = try cwd.openDir(self.io, parent_sub, .{});
+    var dir = try cwd.openDir(self.io, parent_sub, .{ .iterate = true });
     defer dir.close(self.io);
 
     const base = std.fs.path.basename(path);
@@ -560,8 +565,17 @@ fn writeFileAtomicTracked(self: *Scheduler, path: []const u8, new_bytes: []const
     try atomic.file.writeStreamingAll(self.io, new_bytes);
     try atomic.file.sync(self.io);
     try atomic.replace(self.io);
-    const rc = std.os.linux.fsync(dir.handle);
-    _ = rc;
+    if (@import("builtin").os.tag == .linux) {
+        while (true) {
+            const rc = std.os.linux.fsync(dir.handle);
+            switch (std.os.linux.errno(rc)) {
+                .SUCCESS => break,
+                .INTR => continue,
+                .INVAL, .ROFS => break,
+                else => return error.DirSyncFailed,
+            }
+        }
+    }
 
     var sha: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(new_bytes, &sha, .{});
@@ -948,14 +962,45 @@ fn nowMonotonicMs(io: std.Io) i64 {
     return @intCast(@divTrunc(std.Io.Timestamp.now(io, .awake).nanoseconds, std.time.ns_per_ms));
 }
 
-fn drainPipeTask(job: *ManagedJob, file_opt: ?std.Io.File) void {
+fn killJobGroupOnce(io: std.Io, job: *ManagedJob) void {
+    job.mutex.lockUncancelable(io);
+    const should_kill = (job.running.load(.acquire) or !job.reaped) and !job.pgid_killed and job.pgid > 0;
+    if (should_kill) job.pgid_killed = true;
+    const pgid = job.pgid;
+    job.mutex.unlock(io);
+    if (should_kill) {
+        killProcessGroup(io, pgid);
+    }
+}
+
+fn joinJobOnce(io: std.Io, job: *ManagedJob) void {
+    job.join_mutex.lockUncancelable(io);
+    defer job.join_mutex.unlock(io);
+    if (!job.awaited) {
+        job.drain_group.await(io) catch {};
+        job.awaited = true;
+    }
+}
+
+fn drainPipeTask(job: *ManagedJob, file_opt: ?std.Io.File, is_stderr: bool) void {
+    defer {
+        if (file_opt) |f| f.close(job.io);
+        job.mutex.lockUncancelable(job.io);
+        if (is_stderr) {
+            job.stderr_done = true;
+        } else {
+            job.stdout_done = true;
+        }
+        job.state_cond.broadcast(job.io);
+        job.mutex.unlock(job.io);
+    }
     const file = file_opt orelse return;
     var buf: [4096]u8 = undefined;
     while (true) {
         var iov = [_][]u8{&buf};
         const n = file.readStreaming(job.io, &iov) catch break;
         if (n == 0) break;
-        job.mutex.lock(job.io) catch break;
+        job.mutex.lockUncancelable(job.io);
         job.output.append(buf[0..n]);
         job.mutex.unlock(job.io);
         job.last_activity_ms.store(nowMonotonicMs(job.io), .release);
@@ -964,11 +1009,15 @@ fn drainPipeTask(job: *ManagedJob, file_opt: ?std.Io.File) void {
 
 fn reapChildTask(job: *ManagedJob) void {
     const term = job.child.wait(job.io) catch null;
+    job.mutex.lockUncancelable(job.io);
     if (term) |t| switch (t) {
         .exited => |c| job.exit_code = @intCast(c),
         else => job.term_signal = true,
     };
+    job.reaped = true;
     job.running.store(false, .release);
+    job.state_cond.broadcast(job.io);
+    job.mutex.unlock(job.io);
 }
 
 fn sampleProcCpuTicks(io: std.Io, pid: std.posix.pid_t) ?u64 {
@@ -977,10 +1026,20 @@ fn sampleProcCpuTicks(io: std.Io, pid: std.posix.pid_t) ?u64 {
     const path = std.fmt.bufPrint(&pbuf, "/proc/{d}/stat", .{pid}) catch return null;
     const f = std.Io.Dir.openFileAbsolute(io, path, .{}) catch return null;
     defer f.close(io);
-    var buf: [512]u8 = undefined;
-    var r = f.reader(io, &buf);
     var raw: [512]u8 = undefined;
-    const n = r.interface.readSliceShort(&raw) catch return null;
+    const n: usize = if (@import("builtin").os.tag == .linux) blk: {
+        while (true) {
+            const rc = std.os.linux.read(f.handle, &raw, raw.len);
+            switch (std.os.linux.errno(rc)) {
+                .SUCCESS => break :blk @intCast(rc),
+                .INTR => continue,
+                else => return null,
+            }
+        }
+    } else blk: {
+        var iov = [_][]u8{&raw};
+        break :blk f.readStreaming(io, &iov) catch return null;
+    };
     const slice = raw[0..n];
     const rparen = std.mem.lastIndexOfScalar(u8, slice, ')') orelse return null;
     var tok = std.mem.tokenizeScalar(u8, slice[rparen + 1 ..], ' ');
@@ -1031,24 +1090,55 @@ fn executeBash(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
     self.jobs.next_job_id += 1;
     const now_ms = nowMonotonicMs(self.io);
 
+    // Pre-reserve list slot so ownership transfer after task spawn cannot OOM
+    try self.jobs.jobs.ensureUnusedCapacity(self.jobs.l0, 1);
+
+    const label = try self.jobs.l0.print("job_{d}", .{jnum});
+    errdefer self.jobs.l0.free(label);
+    const cmd_copy = try self.jobs.l0.dupe(u8, command);
+    errdefer self.jobs.l0.free(cmd_copy);
+
+    var owned_child = child;
+    // Transfer pipe fd ownership BEFORE launching reapChildTask so Zig's childCleanupPosix never closes active reader fds
+    const out_file = owned_child.stdout;
+    owned_child.stdout = null;
+    const err_file = owned_child.stderr;
+    owned_child.stderr = null;
+
     const job = try self.jobs.l0.create(ManagedJob);
     job.* = .{
         .id_num = jnum,
-        .label = try self.jobs.l0.print("job_{d}", .{jnum}),
-        .command = try self.jobs.l0.dupe(u8, command),
+        .label = label,
+        .command = cmd_copy,
         .pgid = pgid,
-        .child = child,
+        .child = owned_child,
         .io = self.io,
         .l0 = self.jobs.l0,
         .output = mem_mod.BoundedOutput.init(),
         .last_activity_ms = .init(now_ms),
         .start_ms = now_ms,
     };
-    try self.jobs.jobs.append(self.jobs.l0, job);
 
-    try job.drain_group.concurrent(self.io, drainPipeTask, .{ job, child.stdout });
-    try job.drain_group.concurrent(self.io, drainPipeTask, .{ job, child.stderr });
+    var out_started = false;
+    var err_started = false;
+    var reap_started = false;
+    errdefer {
+        if (!out_started) if (out_file) |f| f.close(self.io);
+        if (!err_started) if (err_file) |f| f.close(self.io);
+        killProcessGroup(self.io, pgid);
+        if (!reap_started) _ = job.child.wait(self.io) catch {};
+        if (out_started or err_started or reap_started) job.drain_group.await(self.io) catch {};
+        self.jobs.l0.destroy(job);
+    }
+
+    try job.drain_group.concurrent(self.io, drainPipeTask, .{ job, out_file, false });
+    out_started = true;
+    try job.drain_group.concurrent(self.io, drainPipeTask, .{ job, err_file, true });
+    err_started = true;
     try job.drain_group.concurrent(self.io, reapChildTask, .{job});
+    reap_started = true;
+
+    self.jobs.jobs.appendAssumeCapacity(job);
 
     if (background) {
         return makeOk(self.l2, slot, call, try self.l2.print("started background job {s} (pgid={d})", .{ job.label, job.pgid }));
@@ -1067,14 +1157,24 @@ fn waitForJobOrTimeout(
     guard_note: []const u8,
 ) !ToolResult {
     var last_cpu = sampleProcCpuTicks(self.io, job.pgid) orelse 0;
-    while (job.running.load(.acquire)) {
-        try self.io.sleep(.fromMilliseconds(20), .awake);
-        const cur_ms = nowMonotonicMs(self.io);
+    const poll_tick_ms: u64 = 20;
 
-        if (sampleProcCpuTicks(self.io, job.pgid)) |ticks| {
-            if (ticks > last_cpu) {
-                last_cpu = ticks;
-                job.last_activity_ms.store(cur_ms, .release);
+    while (true) {
+        try job.mutex.lock(self.io);
+        if (job.isCompleteUnlocked()) {
+            job.mutex.unlock(self.io);
+            break;
+        }
+        const still_alive = !job.reaped;
+        job.mutex.unlock(self.io);
+
+        const cur_ms = nowMonotonicMs(self.io);
+        if (still_alive) {
+            if (sampleProcCpuTicks(self.io, job.pgid)) |ticks| {
+                if (ticks > last_cpu) {
+                    last_cpu = ticks;
+                    job.last_activity_ms.store(cur_ms, .release);
+                }
             }
         }
 
@@ -1082,9 +1182,8 @@ fn waitForJobOrTimeout(
         const idle_elapsed_ms: u64 = @intCast(@max(0, cur_ms - job.last_activity_ms.load(.acquire)));
 
         if (elapsed_ms >= hard_ms) {
-            killProcessGroup(self.io, job.pgid);
-            job.drain_group.await(self.io) catch {};
-            job.awaited = true;
+            killJobGroupOnce(self.io, job);
+            joinJobOnce(self.io, job);
             return makeError(self.l2, slot, call, "[HARD_TIMEOUT job_id=\"{s}\" pgid={d}] Killed process group after {d}ms.", .{ job.label, job.pgid, hard_ms });
         }
         if (idle_elapsed_ms >= idle_ms) {
@@ -1093,10 +1192,33 @@ fn waitForJobOrTimeout(
                 .{ job.label, job.pgid, idle_ms, job.label },
             ));
         }
+
+        const rem_hard = hard_ms - elapsed_ms;
+        const rem_idle = idle_ms - idle_elapsed_ms;
+        const wait_ms = @max(@as(u64, 1), @min(poll_tick_ms, @min(rem_hard, rem_idle)));
+
+        try job.mutex.lock(self.io);
+        if (job.isCompleteUnlocked()) {
+            job.mutex.unlock(self.io);
+            break;
+        }
+        const wait_res = job.state_cond.waitTimeout(self.io, &job.mutex, .{
+            .duration = .{
+                .raw = .fromMilliseconds(@intCast(wait_ms)),
+                .clock = .awake,
+            },
+        });
+        const completed_now = job.isCompleteUnlocked();
+        job.mutex.unlock(self.io);
+
+        wait_res catch |err| switch (err) {
+            error.Timeout => {},
+            error.Canceled => return error.Canceled,
+        };
+        if (completed_now) break;
     }
 
-    job.drain_group.await(self.io) catch {};
-    job.awaited = true;
+    joinJobOnce(self.io, job);
 
     try job.mutex.lock(self.io);
     defer job.mutex.unlock(self.io);
@@ -1159,21 +1281,13 @@ fn executeJob(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
         return makeError(self.l2, slot, call, "[JOB_NOT_FOUND job_id=\"{s}\"] Unknown job.", .{jid});
 
     if (std.mem.eql(u8, action, "kill")) {
-        if (job.running.load(.acquire)) {
-            killProcessGroup(self.io, job.pgid);
-        }
-        if (!job.awaited) {
-            job.drain_group.await(self.io) catch {};
-            job.awaited = true;
-        }
+        killJobGroupOnce(self.io, job);
+        joinJobOnce(self.io, job);
         return makeOk(self.l2, slot, call, try self.l2.print("killed {s} (pgid=-{d})", .{ job.label, job.pgid }));
     }
 
     if (std.mem.eql(u8, action, "wait")) {
-        if (!job.awaited) {
-            job.drain_group.await(self.io) catch {};
-            job.awaited = true;
-        }
+        joinJobOnce(self.io, job);
         try job.mutex.lock(self.io);
         defer job.mutex.unlock(self.io);
         const text = try job.output.writeSpillSummary(self.l2, null);
@@ -1431,5 +1545,33 @@ test "bash and job handle command guard, idle_timeout hang diagnosis, and -pgid 
         const r = try sched.joinAll();
         try std.testing.expect(!r[0].is_error);
         try std.testing.expectEqual(@as(usize, 0), jobs.activeCount());
+    }
+
+    // 3. Fast bash completion preserves both stdout & stderr tail without 20ms sleep stalls
+    {
+        var sched = Scheduler.init(l2, io, &jobs, &reg, null, null);
+        try sched.submitAtSlot(.{ .step_idx = 3, .tool_index = 0 }, .{
+            .call_id = "b_fast",
+            .name = "bash",
+            .args_json = "{\"command\":\"printf 'OUT_HEAD\\\\n'; seq 1 120; printf 'OUT_TAIL_MARKER\\\\n'; printf 'ERR_TAIL_MARKER\\\\n' >&2\"}",
+        });
+        const r = try sched.joinAll();
+        try std.testing.expect(!r[0].is_error);
+        try std.testing.expect(std.mem.indexOf(u8, r[0].content, "OUT_HEAD") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r[0].content, "OUT_TAIL_MARKER") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r[0].content, "ERR_TAIL_MARKER") != null);
+    }
+
+    // 4. Hard timeout kills process group cleanly even if active/nested sleep runs
+    {
+        var sched = Scheduler.init(l2, io, &jobs, &reg, null, null);
+        try sched.submitAtSlot(.{ .step_idx = 4, .tool_index = 0 }, .{
+            .call_id = "b_hard",
+            .name = "bash",
+            .args_json = "{\"command\":\"(sleep 10) & sleep 10\",\"timeout_ms\":70,\"idle_timeout_ms\":500}",
+        });
+        const r = try sched.joinAll();
+        try std.testing.expect(r[0].is_error);
+        try std.testing.expect(std.mem.indexOf(u8, r[0].content, "HARD_TIMEOUT") != null);
     }
 }

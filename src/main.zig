@@ -1559,7 +1559,13 @@ fn execConfigCmd(
                         if (!first_app) try out.writeByte(',');
                         first_app = false;
                         const kname = if (std.mem.eql(u8, spec.cli_label, "queue_mode")) "queue_mode" else spec.json_leaf;
-                        try out.print("\"{s}\":\"{s}\"", .{ kname, @tagName(@field(ext.config, spec.field_name)) });
+                        const val = @field(ext.config, spec.field_name);
+                        switch (@typeInfo(@TypeOf(val))) {
+                            .@"enum" => try out.print("\"{s}\":\"{s}\"", .{ kname, @tagName(val) }),
+                            .bool => try out.print("\"{s}\":{}", .{ kname, val }),
+                            .int => try out.print("\"{s}\":{d}", .{ kname, val }),
+                            else => @compileError("unsupported appearance config type"),
+                        }
                     }
                 }
                 try out.writeAll("},\"safety\":{");
@@ -1586,7 +1592,13 @@ fn execConfigCmd(
             try out.writeAll("Appearance\n");
             inline for (ext_mod.SCALAR_CONFIG_SPECS) |spec| {
                 if (spec.group == .appearance and spec.expose_in_cli_show) {
-                    try out.print("  {s:<16} {s}\n", .{ spec.cli_label, @tagName(@field(ext.config, spec.field_name)) });
+                    const val = @field(ext.config, spec.field_name);
+                    switch (@typeInfo(@TypeOf(val))) {
+                        .@"enum" => try out.print("  {s:<16} {s}\n", .{ spec.cli_label, @tagName(val) }),
+                        .bool => try out.print("  {s:<16} {s}\n", .{ spec.cli_label, if (val) "true" else "false" }),
+                        .int => try out.print("  {s:<16} {d}\n", .{ spec.cli_label, val }),
+                        else => @compileError("unsupported appearance config type"),
+                    }
                 }
             }
             try out.writeAll("\nSafety\n");
