@@ -1256,6 +1256,22 @@ pub fn formatThinkingHeader(alloc: std.mem.Allocator, stats: ActivityRunStats, f
     return alloc.print("{s}◇ Thought", .{marker});
 }
 
+pub const braille_spinner_frames = [10][]const u8{ "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" };
+
+pub fn brailleSpinner(phase: u32) []const u8 {
+    return braille_spinner_frames[phase % braille_spinner_frames.len];
+}
+
+pub fn toolSemanticIcon(name: []const u8) []const u8 {
+    if (std.mem.eql(u8, name, "bash") or std.mem.eql(u8, name, "shell") or std.mem.eql(u8, name, "job")) return "⌘";
+    if (std.mem.eql(u8, name, "read")) return "▤";
+    if (std.mem.eql(u8, name, "edit")) return "✎";
+    if (std.mem.eql(u8, name, "write")) return "✚";
+    if (std.mem.eql(u8, name, "grep") or std.mem.eql(u8, name, "find") or std.mem.eql(u8, name, "glob") or std.mem.eql(u8, name, "search")) return "⌕";
+    if (std.mem.eql(u8, name, "todo")) return "☑";
+    return "⚙";
+}
+
 pub fn formatCollapsedActivityHeader(alloc: std.mem.Allocator, stats: ActivityRunStats, expanded: bool) ![]const u8 {
     var dur_buf: [32]u8 = undefined;
     const dur_str = formatDurationCompact(&dur_buf, stats.think_dur_ms);
@@ -1272,13 +1288,13 @@ pub fn formatCollapsedActivityHeader(alloc: std.mem.Allocator, stats: ActivityRu
     errdefer out.deinit();
     const w = &out.writer;
     if (expanded) {
-        try w.writeAll("▾ Activity");
+        try w.writeAll("▾ ◈ Activity");
     } else if (stats.running > 0 or stats.any_think_active) {
-        try w.writeAll("◐ Activity");
+        try w.writeAll("◐ ◈ Activity");
     } else if (stats.failed > 0) {
-        try w.writeAll("✕ Activity");
+        try w.writeAll("✕ ◈ Activity");
     } else {
-        try w.writeAll("▸ Activity");
+        try w.writeAll("▸ ◈ Activity");
     }
     if (stats.cmds > 0) try w.print(" · ran {d} {s}", .{ stats.cmds, if (stats.cmds == 1) "cmd" else "cmds" });
     if (stats.reads > 0) try w.print(" · read {d} {s}", .{ stats.reads, if (stats.reads == 1) "file" else "files" });

@@ -388,7 +388,12 @@ fn appendDisplayRows(
         const dp = try ca.create(diff_mod.Diff);
         dp.* = d;
         const lay = try ca.create(diff_mod.Layout);
-        lay.* = try diff_mod.layoutRows(ca, dp, .{ .split = false, .max_rows = tool_diff_cap_rows });
+        lay.* = try diff_mod.layoutRows(ca, dp, .{
+            .split = false,
+            .max_rows = tool_diff_cap_rows,
+            .include_file_header = true,
+            .show_toggle_hint = false,
+        });
         if (lay.rows.len == 0) return false;
         for (0..lay.rows.len) |i| {
             try rows.append(ca, .{ .vkind = .diff_row, .turn_num = turn_num, .diff_lay = lay, .diff_idx = @intCast(i) });
@@ -436,6 +441,14 @@ pub fn formatToolRowText(ca: std.mem.Allocator, ln: *const md_mod.RenderedLine) 
         }
     }
     return w.toOwnedSlice();
+}
+
+/// Digit width for code block line numbers (minimum 2 columns so ` 1 │ ` aligns cleanly).
+fn codeGutterWidth(total_lines: u32) u8 {
+    var c: u8 = 1;
+    var v = total_lines;
+    while (v >= 10) : (v /= 10) c += 1;
+    return @max(@as(u8, 2), c);
 }
 
 /// Latest non-empty thought line: the pending partial line if any, else the last committed `.thinking` line.
@@ -568,6 +581,8 @@ pub fn rebuildVisualRowCache(
 
         var li: usize = t.start_li;
         var expanded_act_until: usize = 0;
+        var active_code_line_no: u32 = 0;
+        var active_code_gutter_w: u8 = 2;
         while (li < t.end_li) {
             const ln = &lines_slice[li];
 
@@ -725,6 +740,15 @@ pub fn rebuildVisualRowCache(
                     .fold_key = if (st_lvl != 0 and (out_count > 0 or ln.display_json.len > 0)) tool_fk else null,
                     .fold_is_folded = tool_folded,
                     .text = hdr_text,
+                    .tool_meta = .{
+                        .tool_name = try ca.dupe(u8, ln.text),
+                        .target = if (ln.tool_target.len > 0) try ca.dupe(u8, ln.tool_target) else "",
+                        .diff_added = ln.diff_added,
+                        .diff_removed = ln.diff_removed,
+                        .exit_code = ln.exit_code,
+                        .duration_ms = ln.duration_ms,
+                        .cancelled = ln.cancelled,
+                    },
                 });
 
                 var shown_display = false;
@@ -802,11 +826,23 @@ pub fn rebuildVisualRowCache(
                 var run_end = li + 1;
                 while (run_end < t.end_li and lines_slice[run_end].kind == .table_row) : (run_end += 1) {}
                 const tbl_rows = try formatAlignedTableVisuals(ca, state.io_opt, ws_abs, lines_slice[li..run_end], body_text_w);
+                var tbl_w: u16 = 0;
                 for (tbl_rows) |tr| {
+                    const rw = if (tr.is_sep) utf8DisplayWidth(tr.text) else spansDisplayWidth(tr.spans);
+                    tbl_w = @max(tbl_w, @as(u16, @intCast(@min(rw, @as(usize, card_w)))));
+                }
+                var data_row_idx: usize = 0;
+                for (tbl_rows) |tr| {
+                    const lvl: u8 = if (tr.is_sep) 0 else if (tr.is_header) 0 else blk: {
+                        const z: u8 = if (data_row_idx % 2 == 0) 1 else 2;
+                        data_row_idx += 1;
+                        break :blk z;
+                    };
                     try visual_rows.append(ca, .{
                         .vkind = if (tr.is_sep) .table_sep else .table_cells,
                         .turn_num = t.turn_num,
-                        .level = if (tr.is_header) 0 else 1,
+                        .level = lvl,
+                        .table_w = tbl_w,
                         .text = if (tr.is_sep) tr.text else "",
                         .spans = tr.spans,
                     });
@@ -821,8 +857,23 @@ pub fn rebuildVisualRowCache(
                     const is_first = std.mem.startsWith(u8, ln.text, "> ");
                     const raw_msg = try ca.dupe(u8, if (ln.text.len >= 2) ln.text[2..] else ln.text);
                     const u_w: usize = @max(@as(usize, 6), @as(usize, card_w) -| 4);
-                    const wrapped = try wrapTextToWidth(ca, raw_msg, u_w);
-                    for (wrapped, 0..) |chunk, ci| {
+                    const badge_reserve: usize = if (t.turn_num > 0 and li == t.start_li and card_w >= 32) 12 else 0;
+                    const first_w: usize = @max(@as(usize, 6), u_w -| badge_reserve);
+                    var wrapped_list: std.ArrayList([]const u8) = .empty;
+                    if (badge_reserve > 0 and utf8DisplayWidth(raw_msg) > first_w) {
+                        const w1 = try wrapTextToWidth(ca, raw_msg, first_w);
+                        if (w1.len > 0) {
+                            try wrapped_list.append(ca, w1[0]);
+                            const rem = std.mem.trimStart(u8, raw_msg[w1[0].len..], " ");
+                            if (rem.len > 0) {
+                                for (try wrapTextToWidth(ca, rem, u_w)) |c| try wrapped_list.append(ca, c);
+                            }
+                        }
+                    } else {
+                        for (try wrapTextToWidth(ca, raw_msg, u_w)) |c| try wrapped_list.append(ca, c);
+                    }
+                    if (wrapped_list.items.len == 0) try wrapped_list.append(ca, "");
+                    for (wrapped_list.items, 0..) |chunk, ci| {
                         const ulinks = try detectLinksInText(ca, state.io_opt, ws_abs, chunk);
                         try visual_rows.append(ca, .{
                             .vkind = .user_message,
@@ -848,19 +899,48 @@ pub fn rebuildVisualRowCache(
                     }
                 },
                 .code_fence_open => {
-                    try visual_rows.append(ca, .{ .vkind = .code_open, .turn_num = t.turn_num, .text = try ca.dupe(u8, ln.langSlice()) });
+                    var scan_i = li + 1;
+                    var line_cnt: u32 = 0;
+                    while (scan_i < t.end_li and lines_slice[scan_i].kind == .code_line) : (scan_i += 1) {
+                        line_cnt += 1;
+                    }
+                    if (t.turn_num == total_turns and scan_i == lines_slice.len and state.md.in_code_fence and state.md.line_buf.items.len > 0) {
+                        line_cnt += 1;
+                    }
+                    active_code_line_no = 0;
+                    active_code_gutter_w = codeGutterWidth(line_cnt);
+                    try visual_rows.append(ca, .{
+                        .vkind = .code_open,
+                        .turn_num = t.turn_num,
+                        .text = try ca.dupe(u8, ln.langSlice()),
+                        .code_line_no = line_cnt,
+                        .code_gutter_w = active_code_gutter_w,
+                    });
                 },
                 .code_fence_close => {
-                    try visual_rows.append(ca, .{ .vkind = .code_close, .turn_num = t.turn_num });
+                    try visual_rows.append(ca, .{
+                        .vkind = .code_close,
+                        .turn_num = t.turn_num,
+                        .code_gutter_w = active_code_gutter_w,
+                    });
+                    active_code_line_no = 0;
                 },
                 .code_line => {
-                    const code_w: usize = @max(@as(usize, 8), @as(usize, card_w) -| 2);
+                    active_code_line_no += 1;
+                    const gw = @max(@as(u8, 2), active_code_gutter_w);
+                    const code_w: usize = @max(@as(usize, 8), @as(usize, card_w) -| (@as(usize, gw) + 4));
                     const c_owned = try ca.dupe(u8, ln.text);
                     var ctoks: [Layout.max_code_tokens_per_line]CodeToken = undefined;
                     const ccount = tokenizeCodeLine(c_owned, &ctoks);
                     const wrows = try wrapCodeTokensToWidth(ca, ctoks[0..ccount], code_w);
-                    for (wrows) |crow| {
-                        try visual_rows.append(ca, .{ .vkind = .code_line, .turn_num = t.turn_num, .code_tokens = crow });
+                    for (wrows, 0..) |crow, wi| {
+                        try visual_rows.append(ca, .{
+                            .vkind = .code_line,
+                            .turn_num = t.turn_num,
+                            .code_tokens = crow,
+                            .code_line_no = if (wi == 0) active_code_line_no else 0,
+                            .code_gutter_w = gw,
+                        });
                     }
                 },
                 .heading1, .heading2, .heading3, .heading4 => {
@@ -892,7 +972,7 @@ pub fn rebuildVisualRowCache(
                     const spans = try enrichSpansWithAutoLinks(ca, state.io_opt, ws_abs, try parseInlineMarkdown(ca, bq_owned));
                     const wrows = try wrapSpansToWidth(ca, spans, bq_w);
                     for (wrows) |srow| {
-                        try visual_rows.append(ca, .{ .vkind = .blockquote, .turn_num = t.turn_num, .prefix = "│ ", .spans = srow });
+                        try visual_rows.append(ca, .{ .vkind = .blockquote, .turn_num = t.turn_num, .prefix = "┃ ", .spans = srow });
                     }
                 },
                 .bullet_list, .ordered_list => {
@@ -1023,12 +1103,30 @@ pub fn rebuildTailRows(
 
     switch (pend_kind) {
         .code_line => {
-            const code_w: usize = @max(@as(usize, 8), @as(usize, card_w) -| 2);
+            var prev_lines: u32 = 0;
+            var bi = state.md.lines.items.len;
+            while (bi > 0) {
+                bi -= 1;
+                if (state.md.lines.items[bi].kind == .code_line) {
+                    prev_lines += 1;
+                } else {
+                    break;
+                }
+            }
+            const cur_no: u32 = prev_lines + 1;
+            const gw = codeGutterWidth(cur_no);
+            const code_w: usize = @max(@as(usize, 8), @as(usize, card_w) -| (@as(usize, gw) + 4));
             var ctoks: [Layout.max_code_tokens_per_line]CodeToken = undefined;
             const ccount = tokenizeCodeLine(raw_p, &ctoks);
             const wrows = try wrapCodeTokensToWidth(ta, ctoks[0..ccount], code_w);
-            for (wrows) |crow| {
-                try tail_list.append(ta, .{ .vkind = .code_line, .turn_num = total_turns, .code_tokens = crow });
+            for (wrows, 0..) |crow, wi| {
+                try tail_list.append(ta, .{
+                    .vkind = .code_line,
+                    .turn_num = total_turns,
+                    .code_tokens = crow,
+                    .code_line_no = if (wi == 0) cur_no else 0,
+                    .code_gutter_w = gw,
+                });
             }
         },
         else => {
@@ -1061,7 +1159,7 @@ pub fn rebuildTailRows(
                             .spans = srow,
                         });
                     },
-                    .blockquote => try tail_list.append(ta, .{ .vkind = .blockquote, .turn_num = total_turns, .prefix = "│ ", .spans = srow }),
+                    .blockquote => try tail_list.append(ta, .{ .vkind = .blockquote, .turn_num = total_turns, .prefix = "┃ ", .spans = srow }),
                     else => try tail_list.append(ta, .{ .vkind = .paragraph, .turn_num = total_turns, .spans = srow }),
                 }
             }

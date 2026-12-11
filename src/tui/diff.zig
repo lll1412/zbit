@@ -265,7 +265,18 @@ pub const Cell = struct {
 
 pub const Pair = struct { left: ?Cell, right: ?Cell };
 
+pub const FileHeader = struct {
+    path: []const u8,
+    added: u32,
+    removed: u32,
+    new_file: bool,
+    split: bool,
+    show_toggle_hint: bool,
+};
+
 pub const Row = union(enum) {
+    /// File header bar (`✎ path  +A −R  [t] split/unified`).
+    file_header: FileHeader,
     /// Hunk separator, e.g. `@@ -10,3 +10,4 @@`.
     hunk: []const u8,
     /// Unified-mode line: old and new gutters + marker.
@@ -298,6 +309,10 @@ pub const Options = struct {
     split: bool = false,
     /// Max rows before the `… N more lines` row; 0 = unlimited.
     max_rows: usize = 0,
+    /// Prepend a `bg_card_header` file header bar (`✎ path  +A −R`).
+    include_file_header: bool = false,
+    /// Show `[t] split/unified` toggle hint on the file header bar.
+    show_toggle_hint: bool = false,
 };
 
 /// Split is automatic from `split_auto_min_width` columns; `toggled` (the `t` key) inverts the automatic
@@ -329,6 +344,16 @@ pub fn layoutRows(arena: std.mem.Allocator, d: *const Diff, opts: Options) !Layo
         max_no = @max(max_no, h.new_start +| h.new_lines);
     }
     var rows: std.ArrayList(Row) = .empty;
+    if (opts.include_file_header) {
+        try rows.append(arena, .{ .file_header = .{
+            .path = d.path,
+            .added = d.added,
+            .removed = d.removed,
+            .new_file = d.new_file,
+            .split = opts.split,
+            .show_toggle_hint = opts.show_toggle_hint,
+        } });
+    }
     for (d.hunks, 0..) |h, hi| {
         if (hi > 0) try rows.append(arena, .{ .hunk = try hunkHeader(arena, h) });
         var old_no = h.old_start;
@@ -398,6 +423,14 @@ pub fn rowText(arena: std.mem.Allocator, lay: Layout, row: Row) ![]const u8 {
     const w = &aw.writer;
     const g: usize = lay.gutter;
     switch (row) {
+        .file_header => |fh| {
+            const p = if (fh.path.len > 0) fh.path else "(file)";
+            if (fh.show_toggle_hint) {
+                try w.print("✎ {s}  +{d} −{d}  [t] split/unified", .{ p, fh.added, fh.removed });
+            } else {
+                try w.print("✎ {s}  +{d} −{d}", .{ p, fh.added, fh.removed });
+            }
+        },
         .hunk => |t| try w.writeAll(t),
         .more => |n| try w.print("… {d} more lines", .{n}),
         .truncated => try w.writeAll("… diff truncated"),
@@ -438,48 +471,39 @@ fn writeCellText(w: *std.Io.Writer, c: ?Cell, g: usize) !void {
 
 // ── Drawing ─────────────────────────────────────────────────────────────
 
-fn tint(base: vaxis.Color, hi: vaxis.Color, pct: u32) ?vaxis.Color {
-    const mixed = theme.mixRgbColor(base, hi, pct, 100);
-    if (std.meta.eql(mixed, base)) return null;
-    return mixed;
-}
-
 const OpStyles = struct {
     line: vaxis.Style,
     gutter: vaxis.Style,
+    sep: vaxis.Style,
     marker: vaxis.Style,
     hl: vaxis.Style,
 };
 
 fn opStyles(t: theme.ThemeTokens, op: Op) OpStyles {
     const canvas = t.bg_canvas;
-    const hi = switch (op) {
-        .add => t.ok,
-        .del => t.err,
-        .ctx => t.fg_muted,
-    };
     var s: OpStyles = .{
         .line = .{ .fg = t.fg_primary, .bg = canvas },
         .gutter = .{ .fg = t.fg_muted, .bg = canvas },
+        .sep = .{ .fg = t.border, .bg = canvas },
         .marker = .{ .fg = t.fg_muted, .bg = canvas },
         .hl = .{ .fg = t.fg_primary, .bg = canvas, .reverse = true },
     };
     if (op == .ctx) return s;
-    s.marker = .{ .fg = hi, .bg = canvas, .bold = true };
-    s.gutter.fg = hi;
-    if (tint(canvas, hi, 12)) |bg| s.line.bg = bg;
-    if (tint(canvas, hi, 26)) |bg| {
-        s.gutter.bg = bg;
-        s.marker.bg = bg;
-    } else {
-        s.gutter.bg = s.line.bg;
-        s.marker.bg = s.line.bg;
-    }
-    if (tint(canvas, hi, 48)) |bg| {
-        s.hl = .{ .fg = t.fg_primary, .bg = bg, .bold = true };
-    } else {
-        s.hl = .{ .fg = t.fg_primary, .bg = s.line.bg, .reverse = true, .bold = true };
-    }
+
+    const hi = if (op == .add) t.ok else t.err;
+    const row_bg = if (op == .add) t.bg_diff_add else t.bg_diff_del;
+    const word_bg = if (op == .add) t.bg_diff_add_word else t.bg_diff_del_word;
+    const has_wash = t.mode != .no_color and row_bg != .default;
+
+    const effective_bg = if (has_wash) row_bg else canvas;
+    s.line = .{ .fg = t.fg_primary, .bg = effective_bg };
+    s.gutter = .{ .fg = hi, .bg = effective_bg };
+    s.sep = .{ .fg = t.border, .bg = effective_bg };
+    s.marker = .{ .fg = hi, .bg = effective_bg, .bold = true };
+    s.hl = if (has_wash and word_bg != .default and !std.meta.eql(word_bg, effective_bg))
+        .{ .fg = t.fg_primary, .bg = word_bg, .bold = true }
+    else
+        .{ .fg = t.fg_primary, .bg = effective_bg, .reverse = true, .bold = true };
     return s;
 }
 
@@ -536,6 +560,87 @@ fn fillRow(win: vaxis.Window, style: vaxis.Style) void {
     while (c < win.width) : (c += 1) win.writeCell(c, 0, .{ .char = .{ .grapheme = " ", .width = 1 }, .style = style });
 }
 
+fn printBounded(win: vaxis.Window, text: []const u8, style: vaxis.Style, col: usize, max_col: usize) usize {
+    if (text.len == 0 or col >= max_col or col >= win.width) return col;
+    const budget = @min(max_col, win.width) - col;
+    var used: usize = 0;
+    var pos: usize = 0;
+    while (pos < text.len) {
+        const sl = std.unicode.utf8ByteSequenceLength(text[pos]) catch 1;
+        const next_pos = @min(text.len, pos + sl);
+        const cp: u21 = if (next_pos - pos == sl) (std.unicode.utf8Decode(text[pos..next_pos]) catch text[pos]) else text[pos];
+        const w = theme.codepointDisplayWidth(cp);
+        if (used + w > budget) break;
+        used += w;
+        pos = next_pos;
+    }
+    if (pos == 0) return col;
+    _ = win.printSegment(.{ .text = text[0..pos], .style = style }, .{ .col_offset = @intCast(col), .wrap = .none });
+    return col + used;
+}
+
+/// Draw `bg_card_header` file header bar (`✎ path  +A −R  [t] split/unified`).
+/// `fh` is borrowed_in_cb; allocates nothing.
+pub fn drawFileHeader(win: vaxis.Window, t: theme.ThemeTokens, fh: FileHeader) void {
+    const bg = t.bg_card_header;
+    const base_st: vaxis.Style = .{ .fg = t.fg_primary, .bg = bg };
+    fillRow(win, base_st);
+    if (win.width == 0) return;
+
+    const add_digits: usize = digits(fh.added);
+    const rem_digits: usize = digits(fh.removed);
+    const hint_total_w: usize = if (fh.show_toggle_hint and win.width >= 44) 19 else 0; // "  [t] split/unified"
+    const right_start: usize = if (hint_total_w > 0) win.width - hint_total_w else win.width;
+    const stats_w: usize = 2 + (1 + add_digits) + 1 + (1 + rem_digits) + (if (fh.new_file) @as(usize, 6) else 0);
+    const path_limit: usize = right_start -| (stats_w + 1);
+
+    const icon: []const u8 = if (fh.new_file) " ✚ " else " ✎ ";
+    const icon_fg = if (fh.new_file) t.ok else t.accent_alt;
+    var col = printAt(win, icon, .{ .fg = icon_fg, .bg = bg, .bold = true }, 0);
+    const p = if (fh.path.len > 0) fh.path else "(file)";
+    if (col < path_limit) {
+        const pw = theme.utf8DisplayWidth(p);
+        if (col + pw <= path_limit) {
+            col = printAt(win, p, .{ .fg = t.fg_primary, .bg = bg, .bold = true }, col);
+        } else if (path_limit > col + 1) {
+            col = printBounded(win, p, .{ .fg = t.fg_primary, .bg = bg, .bold = true }, col, path_limit - 1);
+            col = printAt(win, "…", .{ .fg = t.fg_muted, .bg = bg }, col);
+        }
+    }
+    col = spaces(win, 2, base_st, col);
+    if (col + 1 + add_digits <= right_start) {
+        const add_st: vaxis.Style = .{ .fg = t.ok, .bg = bg, .bold = true };
+        col = printAt(win, "+", add_st, col);
+        col = drawNum(win, fh.added, add_digits, add_st, col, false);
+    }
+    col = spaces(win, 1, base_st, col);
+    if (col + 1 + rem_digits <= right_start) {
+        const rem_st: vaxis.Style = .{ .fg = t.err, .bg = bg, .bold = true };
+        col = printAt(win, "−", rem_st, col);
+        col = drawNum(win, fh.removed, rem_digits, rem_st, col, false);
+    }
+    if (fh.new_file and col + 6 <= right_start) {
+        col = printBounded(win, " (new)", .{ .fg = t.accent, .bg = bg }, col, right_start);
+    }
+
+    if (hint_total_w > 0) {
+        var hc = right_start + 2;
+        hc = printAt(win, "[t]", .{ .fg = t.accent_alt, .bg = bg, .bold = true }, hc);
+        hc = printAt(win, " ", .{ .fg = t.fg_muted, .bg = bg }, hc);
+        const split_st: vaxis.Style = if (fh.split)
+            .{ .fg = t.accent_alt, .bg = bg, .bold = true }
+        else
+            .{ .fg = t.fg_muted, .bg = bg };
+        const unif_st: vaxis.Style = if (!fh.split)
+            .{ .fg = t.accent_alt, .bg = bg, .bold = true }
+        else
+            .{ .fg = t.fg_muted, .bg = bg };
+        hc = printAt(win, "split", split_st, hc);
+        hc = printAt(win, "/", .{ .fg = t.fg_muted, .bg = bg }, hc);
+        _ = printAt(win, "unified", unif_st, hc);
+    }
+}
+
 fn drawSideCell(win: vaxis.Window, t: theme.ThemeTokens, cell: ?Cell, g: usize) void {
     const c = cell orelse {
         fillRow(win, .{ .fg = t.fg_muted, .bg = t.bg_canvas });
@@ -545,6 +650,8 @@ fn drawSideCell(win: vaxis.Window, t: theme.ThemeTokens, cell: ?Cell, g: usize) 
     fillRow(win, st.line);
     var col = drawNo(win, c.lineno, g, st.gutter, 0);
     col = spaces(win, 1, st.gutter, col);
+    col = printAt(win, "│", st.sep, col);
+    col = spaces(win, 1, st.line, col);
     col = printAt(win, c.op.marker(), st.marker, col);
     col = spaces(win, 1, st.line, col);
     drawText(win, c.text, c.spans, st, col);
@@ -554,9 +661,12 @@ fn drawRow(win: vaxis.Window, t: theme.ThemeTokens, lay: Layout, row: Row) void 
     const g: usize = lay.gutter;
     const dim: vaxis.Style = .{ .fg = t.fg_muted, .bg = t.bg_canvas, .dim = true };
     switch (row) {
+        .file_header => |fh| drawFileHeader(win, t, fh),
         .hunk => |text| {
-            fillRow(win, dim);
-            _ = printAt(win, text, dim, 0);
+            const hunk_st: vaxis.Style = .{ .fg = t.accent_alt, .bg = t.bg_card_header, .bold = true };
+            fillRow(win, hunk_st);
+            _ = printAt(win, " ", hunk_st, 0);
+            _ = printAt(win, text, hunk_st, 1);
         },
         .more => |n| {
             fillRow(win, dim);
@@ -575,6 +685,8 @@ fn drawRow(win: vaxis.Window, t: theme.ThemeTokens, lay: Layout, row: Row) void 
             col = spaces(win, 1, st.gutter, col);
             col = drawNo(win, l.new_no, g, st.gutter, col);
             col = spaces(win, 1, st.gutter, col);
+            col = printAt(win, "│", st.sep, col);
+            col = spaces(win, 1, st.line, col);
             col = printAt(win, l.op.marker(), st.marker, col);
             col = spaces(win, 1, st.line, col);
             drawText(win, l.text, l.spans, st, col);
@@ -741,24 +853,65 @@ fn testWin(screen: *vaxis.Screen) vaxis.Window {
     return .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = screen.width, .height = screen.height, .screen = screen };
 }
 
-test "draw unified clips and tints" {
+test "draw unified clips and tints with gutter divider, word wash, hunk & file header" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const a = arena_state.allocator();
     const d = (try parseText(a, fixture)).?;
     const lay = try layoutRows(a, &d, .{});
-    var screen = try vaxis.Screen.init(alloc, .{ .rows = 8, .cols = 22, .x_pixel = 0, .y_pixel = 0 });
+    var screen = try vaxis.Screen.init(alloc, .{ .rows = 8, .cols = 24, .x_pixel = 0, .y_pixel = 0 });
     defer screen.deinit(alloc);
     const t = theme.themeTokens(.dark);
     try std.testing.expectEqual(@as(usize, 8), draw(testWin(&screen), t, lay, 0));
     const r1 = try screenRow(a, &screen, 1);
-    try std.testing.expectEqualStrings(" 9    - const value = ", r1);
-    const cell = screen.readCell(5, 1).?; // marker column ("-")
-    try std.testing.expect(std.meta.eql(cell.style.fg, t.err));
-    try std.testing.expect(!std.meta.eql(cell.style.bg, t.bg_canvas));
+    try std.testing.expectEqualStrings(" 9    │ - const value = ", r1);
+    const div_cell = screen.readCell(6, 1).?;
+    try std.testing.expectEqualStrings("│", div_cell.char.grapheme);
+    try std.testing.expect(std.meta.eql(div_cell.style.fg, t.border));
+    const marker_cell = screen.readCell(8, 1).?; // marker column ("-")
+    try std.testing.expect(std.meta.eql(marker_cell.style.fg, t.err));
+    try std.testing.expect(std.meta.eql(marker_cell.style.bg, t.bg_diff_del));
+    // Added row uses bg_diff_add
+    const add_cell = screen.readCell(8, 2).?;
+    try std.testing.expect(std.meta.eql(add_cell.style.fg, t.ok));
+    try std.testing.expect(std.meta.eql(add_cell.style.bg, t.bg_diff_add));
+    // Hunk header row (row 5) uses bg_card_header
+    const hunk_cell = screen.readCell(1, 5).?;
+    try std.testing.expect(std.meta.eql(hunk_cell.style.bg, t.bg_card_header));
     // Scroll beyond the end draws nothing.
     try std.testing.expectEqual(@as(usize, 0), draw(testWin(&screen), t, lay, 99));
+}
+
+test "draw file header bar and intra-line word wash tokens" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const d = (try parseText(a, fixture)).?;
+    const lay = try layoutRows(a, &d, .{ .include_file_header = true, .show_toggle_hint = true });
+    var screen = try vaxis.Screen.init(alloc, .{ .rows = 5, .cols = 64, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(alloc);
+    const t = theme.themeTokens(.dark);
+    _ = draw(testWin(&screen), t, lay, 0);
+    const hdr = try screenRow(a, &screen, 0);
+    try std.testing.expect(std.mem.indexOf(u8, hdr, "✎ src/a.zig") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hdr, "+2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hdr, "−1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hdr, "[t] split/unified") != null);
+    try std.testing.expect(std.meta.eql(screen.readCell(1, 0).?.style.bg, t.bg_card_header));
+    // Row 2 is del ("const value = compute(a, b);"); find 'b' word highlight using bg_diff_del_word
+    const r2 = try screenRow(a, &screen, 2);
+    const b_byte = std.mem.indexOf(u8, r2, "b);").?;
+    const b_col = theme.utf8DisplayWidth(r2[0..b_byte]);
+    try std.testing.expect(std.meta.eql(screen.readCell(@intCast(b_col), 2).?.style.bg, t.bg_diff_del_word));
+    try std.testing.expect(screen.readCell(@intCast(b_col), 2).?.style.bold);
+    // Row 3 is add ("const value = compute(a, c);"); find 'c' word highlight using bg_diff_add_word
+    const r3 = try screenRow(a, &screen, 3);
+    const c_byte = std.mem.indexOf(u8, r3, "c);").?;
+    const c_col = theme.utf8DisplayWidth(r3[0..c_byte]);
+    try std.testing.expect(std.meta.eql(screen.readCell(@intCast(c_col), 3).?.style.bg, t.bg_diff_add_word));
+    try std.testing.expect(screen.readCell(@intCast(c_col), 3).?.style.bold);
 }
 
 test "draw split shows both panes" {

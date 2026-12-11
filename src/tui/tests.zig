@@ -926,14 +926,16 @@ test "renderFrame: rich Markdown layout, code syntax colors, and aligned table" 
     try std.testing.expectEqual(tokens.bg_card, code_span_cell.style.bg);
 
     try std.testing.expect((try findRowContaining(gpa, screen, "• Bullet item")) != null);
-    try std.testing.expect((try findRowContaining(gpa, screen, "│ Quote note")) != null);
+    try std.testing.expect((try findRowContaining(gpa, screen, "┃ Quote note")) != null);
 
     const fence_row = (try findRowContaining(gpa, screen, "╭─ zig")).?;
     const fence_cell = (try findCellAtText(gpa, screen, fence_row, "zig")).?;
-    try std.testing.expectEqual(tokens.bg_card, fence_cell.style.bg);
+    try std.testing.expectEqual(tokens.bg_card_header, fence_cell.style.bg);
+    try std.testing.expect((try findRowContaining(gpa, screen, "1 line")) != null);
     try std.testing.expect((try findRowContaining(gpa, screen, "╰────────────")) != null);
 
     const code_row = (try findRowContaining(gpa, screen, "const x = 42;")).?;
+    try std.testing.expect((try findRowContaining(gpa, screen, " 1 │ const x = 42;")) != null);
     const kw_cell = (try findCellAtText(gpa, screen, code_row, "const")).?;
     try std.testing.expect(kw_cell.style.bold);
     try std.testing.expectEqual(tokens.code_keyword, kw_cell.style.fg);
@@ -964,25 +966,25 @@ test "renderFrame: tui.view presets (compact/normal/verbose), tool (target) head
 
     // 1. Default compact + collapse: single activity summary; Ctrl+O toggles the latest Activity group
     try h.render();
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ Activity · ran 1 cmd · thought 1.4s (31 tok)")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ ◈ Activity · ran 1 cmd · thought 1.4s (31 tok)")) != null);
     try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "secret thought 1"));
     try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "L1"));
     try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 'o', .mods = .{ .ctrl = true } });
     try std.testing.expectEqual(ViewMode.compact, h.state.view_mode);
     try h.render();
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▾ Activity")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▾ ◈ Activity")) != null);
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "bash git status")) != null);
     try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "L1"));
     try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 'o', .mods = .{ .ctrl = true } });
     try h.render();
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ Activity · ran 1 cmd")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ ◈ Activity · ran 1 cmd")) != null);
 
     // 2. normal preset: per-tool rows visible, outputs collapsed
     h.state.clearFoldOverrides();
     syncViewSubModes(&h.state, .normal);
     try h.render();
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ ◇ Thought · 1.4s · 31 tok")) != null);
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ ✓ bash git status")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ ⌘ bash git status")) != null);
     try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "L1"));
 
     // 3. verbose preset: full thinking + header duration/tok + all 5 tool lines (under the 10-line cap)
@@ -997,7 +999,7 @@ test "renderFrame: tui.view presets (compact/normal/verbose), tool (target) head
     // 4. back to compact
     syncViewSubModes(&h.state, .compact);
     try h.render();
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ Activity · ran 1 cmd")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ ◈ Activity · ran 1 cmd")) != null);
 }
 
 test "renderFrame: multi-turn folding auto/all/off cycles via Ctrl+T" {
@@ -1064,14 +1066,15 @@ test "renderFrame: sticky scrolled user prompt header and unclipped bottom" {
     }
     try h.state.md.feedText(gpa, "FINAL_LINE_END\n");
 
-    // 1. scroll_offset == 0: original user_message at body row 0 (screen row 0, no top bar), no sticky duplicate
+    // 1. scroll_offset == 0: original user_message at body row 0 (screen row 0, no sticky duplicate), with right-aligned Turn #1 badge
     h.state.auto_scroll = false;
     h.state.timeline_vp.scroll_offset = 0;
     try h.render();
     const top_row_zero = try extractRowText(gpa, &h.vx.screen, 0);
     defer gpa.free(top_row_zero);
-    try std.testing.expect(std.mem.indexOf(u8, top_row_zero, "▎> First prompt alpha") != null or std.mem.indexOf(u8, top_row_zero, "▎ > First prompt alpha") != null);
-    try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "Turn #1"));
+    try std.testing.expect(std.mem.indexOf(u8, top_row_zero, "┃> First prompt alpha") != null or std.mem.indexOf(u8, top_row_zero, "┃ > First prompt alpha") != null);
+    try std.testing.expect(std.mem.indexOf(u8, top_row_zero, "Turn #1") != null);
+    try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "▸ First prompt alpha"));
 
     // 2. Scrolled into Turn 1 -> sticky Turn #1 header pinned at body row 0 (screen row 0)
     h.state.timeline_vp.scroll_offset = 6;
@@ -1165,7 +1168,7 @@ test "renderFrame: dark/light theme RGB cells, user > highlight, and no top bar"
     const u_row_d = (try findRowContaining(gpa, &h.vx.screen, "hello user")).?;
     const u_row_d_txt = try extractRowText(gpa, &h.vx.screen, u_row_d);
     defer gpa.free(u_row_d_txt);
-    try std.testing.expect(std.mem.indexOf(u8, u_row_d_txt, "▎") != null);
+    try std.testing.expect(std.mem.indexOf(u8, u_row_d_txt, "┃") != null);
     const u_cell_d = (try findCellAtText(gpa, &h.vx.screen, u_row_d, "hello")).?;
     try std.testing.expectEqual(dark_tokens.bg_card, u_cell_d.style.bg);
     try std.testing.expectEqual(dark_tokens.bg_canvas, h.vx.screen.readCell(0, 5).?.style.bg);
@@ -1314,7 +1317,7 @@ test "thinking duration and token counter distinguish exact zero vs byte fallbac
     try h.state.md.feedThinking(gpa, "abcdefgh"); // 8 bytes -> ~2 tok
     h.state.md.clock_override_ms = 5600;
     try h.render();
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "◐ Thinking · 0.6s")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "⠋ Thinking · 0.6s")) != null);
     try std.testing.expect(h.state.shimmer_active.load(.acquire));
 
     // Advance clock before freeze -> freezes on text arrival
@@ -1358,13 +1361,14 @@ test "tui.view presets collapse semantic categories, separate, and expand cleanl
 
     // 1. Default compact: single semantic activity header summarizing all adjacent ops
     try h.render();
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "✕ Activity · ran 4 cmds · read 1 file · edited 1 file · searched 1 · 1 failed · thought 1.1s (15 tok)")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "✕ ◈ Activity · ran 4 cmds · read 1 file · edited 1 file · searched 1 · 1 failed · thought 1.1s (15 tok)")) != null);
 
     // 2. normal: displays separate ◇ Thinking + individual tool headers with output preview
     syncViewSubModes(&h.state, .normal);
     try h.render();
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ ◇ Thought · 1.1s · 15 tok")) != null);
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "read · 0.0s")) != null);
+    const read_row = (try findRowContaining(gpa, &h.vx.screen, "▤ read")).?;
+    try std.testing.expect((try findCellAtText(gpa, &h.vx.screen, read_row, "0.0s")) != null);
 
     // 3. verbose: shows thinking body and full tool outputs
     syncViewSubModes(&h.state, .verbose);
@@ -1385,7 +1389,7 @@ test "RGB shimmer sweeps active header when enabled and respects NO_COLOR and sh
     try h.state.md.feedThinking(gpa, "active stream");
     h.state.shimmer_phase = 2;
     try h.render();
-    const srow = (try findRowContaining(gpa, &h.vx.screen, "◐ Thinking")).?;
+    const srow = (try findRowContaining(gpa, &h.vx.screen, "⠹ Thinking")).?;
     const c_a = h.vx.screen.readCell(2, srow).?;
     const c_b = h.vx.screen.readCell(4, srow).?;
     try std.testing.expect(!std.meta.eql(c_a.style.fg, c_b.style.fg));
@@ -1406,7 +1410,7 @@ test "RGB shimmer sweeps active header when enabled and respects NO_COLOR and sh
     try h_nc.state.md.appendUserMessage(gpa, "no color");
     try h_nc.state.md.feedThinking(gpa, "active");
     try h_nc.render();
-    const nc_row = (try findRowContaining(gpa, &h_nc.vx.screen, "◐ Thinking")).?;
+    const nc_row = (try findRowContaining(gpa, &h_nc.vx.screen, "⠋ Thinking")).?;
     const nc_cell = h_nc.vx.screen.readCell(2, nc_row).?;
     try std.testing.expectEqual(vaxis.Color.default, nc_cell.style.fg);
     try std.testing.expect(!h_nc.state.shimmer_active.load(.acquire));
@@ -1434,7 +1438,7 @@ test "VisualRowCache hits on scroll/phase updates and invalidates on empty-outpu
     try h.state.md.appendToolEndWithId(gpa, "c_empty", "read", false, "");
     try h.render();
     try std.testing.expectEqual(@as(usize, 2), h.state.row_cache.misses);
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ Activity · read 1 file")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ ◈ Activity · read 1 file")) != null);
 
     // Ctrl+T invalidates cache
     try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 't', .mods = .{ .ctrl = true } });
@@ -1468,7 +1472,7 @@ test "mouse click-to-fold toggles local activity and turn folding symmetrically 
     try h.render();
 
     // 1. Motion over activity header sets pointer hover; off-target resets to default
-    const act_row = (try findRowContaining(gpa, &h.vx.screen, "▸ Activity")).?;
+    const act_row = (try findRowContaining(gpa, &h.vx.screen, "▸ ◈ Activity")).?;
     try handleMouseEvent(gpa, &h.vx, &h.state, .{
         .col = 4,
         .row = @intCast(act_row),
@@ -1487,7 +1491,7 @@ test "mouse click-to-fold toggles local activity and turn folding symmetrically 
     });
     try std.testing.expect(!h.state.hover_pointer);
 
-    // 2. Left click on activity header expands it AND keeps clickable `▾ Activity` header + child `read (src/tui.zig)`
+    // 2. Left click on activity header expands it AND keeps clickable `▾ ◈ Activity` header + child `▤ read src/tui.zig`
     try handleMouseEvent(gpa, &h.vx, &h.state, .{
         .col = 4,
         .row = @intCast(act_row),
@@ -1497,10 +1501,10 @@ test "mouse click-to-fold toggles local activity and turn folding symmetrically 
     });
     try std.testing.expectEqual(ViewMode.compact, h.state.view_mode);
     try h.render();
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▾ Activity")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▾ ◈ Activity")) != null);
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "◇ Thought")) != null);
 
-    // 3. Click on tool header expands tool output locally (`▾ ✓ read (src/tui.zig)`)
+    // 3. Click on tool header expands tool output locally (`▾ ▤ read src/tui.zig`)
     const tool_row = (try findRowContaining(gpa, &h.vx.screen, "read src/tui.zig")).?;
     try handleMouseEvent(gpa, &h.vx, &h.state, .{
         .col = 4,
@@ -1512,8 +1516,8 @@ test "mouse click-to-fold toggles local activity and turn folding symmetrically 
     try h.render();
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "line one content")) != null);
 
-    // 3b. Click `▾ Activity` parent header collapses whole activity group symmetrically in 1 click
-    const act_exp_row = (try findRowContaining(gpa, &h.vx.screen, "▾ Activity")).?;
+    // 3b. Click `▾ ◈ Activity` parent header collapses whole activity group symmetrically in 1 click
+    const act_exp_row = (try findRowContaining(gpa, &h.vx.screen, "▾ ◈ Activity")).?;
     try handleMouseEvent(gpa, &h.vx, &h.state, .{
         .col = 4,
         .row = @intCast(act_exp_row),
@@ -1522,7 +1526,7 @@ test "mouse click-to-fold toggles local activity and turn folding symmetrically 
         .type = .press,
     });
     try h.render();
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ Activity")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ ◈ Activity")) != null);
     try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "line one content"));
 
     // 4. Click on user prompt row folds/unfolds the turn
@@ -2033,7 +2037,7 @@ test "expanded long tool/thinking block renders clickable bottom collapse footer
     });
     try h.render();
     try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "R1"));
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ ✓ bash seq 1 8")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ ⌘ bash seq 1 8")) != null);
 }
 
 test "attempt_discarded rolls back partial stream text cleanly and guardrail panel renders steer labels" {
@@ -3164,7 +3168,9 @@ test "tool row shows exit, duration; shell output keeps the last 10 lines and En
     try h.state.md.feedText(gpa, "ok\n");
     syncViewSubModes(&h.state, .verbose);
     try h.render();
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "✓ bash make test · exit 0 · 1.2s")) != null);
+    const tool_r = (try findRowContaining(gpa, &h.vx.screen, "▾ ⌘ bash make test")).?;
+    try std.testing.expect((try findCellAtText(gpa, &h.vx.screen, tool_r, "exit 0")) != null);
+    try std.testing.expect((try findCellAtText(gpa, &h.vx.screen, tool_r, "1.2s")) != null);
     try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "L05"));
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "L06")) != null);
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "L15")) != null);
@@ -3200,10 +3206,10 @@ test "block focus: Alt+Down enters, Enter/Space toggle, Esc and printable keys l
     try h.render();
     try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.enter });
     try h.render();
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▾ Activity")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▾ ◈ Activity")) != null);
     try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = ' ' });
     try h.render();
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ Activity")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ ◈ Activity")) != null);
     try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.escape });
     try std.testing.expect(h.state.focus_key == null);
 
@@ -3229,7 +3235,10 @@ test "edit tool shows inline diff with +A −R; todo display lists items; cancel
     try rpcEvent(&h, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"tool_end\",\"call_id\":\"x1\",\"name\":\"bash\",\"args_summary\":\"sleep 9\",\"is_error\":true,\"content\":\"[cancelled] interrupted\"}}");
     syncViewSubModes(&h.state, .verbose);
     try h.render();
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "edit src/a.zig · +1 −1 · 0.0s")) != null);
+    const edit_r = (try findRowContaining(gpa, &h.vx.screen, "✎ edit src/a.zig")).?;
+    try std.testing.expect((try findCellAtText(gpa, &h.vx.screen, edit_r, "+1")) != null);
+    try std.testing.expect((try findCellAtText(gpa, &h.vx.screen, edit_r, "−1")) != null);
+    try std.testing.expect((try findCellAtText(gpa, &h.vx.screen, edit_r, "0.0s")) != null);
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "new_line")) != null);
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "old_line")) != null);
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "☑ first item")) != null);
@@ -3272,11 +3281,93 @@ test "live thinking shows duration and a one-line preview; finished shows Though
     try h.state.md.feedThinking(gpa, "first idea\nsecond idea in progress");
     h.state.md.clock_override_ms = 4200;
     try h.render();
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "◐ Thinking · 3.2s")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "⠋ Thinking · 3.2s")) != null);
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "second idea in progress")) != null);
     try h.state.md.feedText(gpa, "answer\n");
     h.state.md.clock_override_ms = 9000;
     try h.render();
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "◇ Thought · 3.2s")) != null);
     try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "second idea in progress"));
+}
+
+test "Cold Cyber transcript: user Turn #N badge, state-tinted tool cards, semantic icons, braille spinner, H2/blockquote/code gutter/zebra table, [Ctrl+O] hint" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var h = try TestRenderHarness.init(gpa, io, 100, 48);
+    defer h.deinit();
+    h.state.theme_mode = .dark;
+    const tokens = themeTokens(.dark);
+    h.state.md.clock_override_ms = 1000;
+
+    // Turn 1: collapsed activity (older turn -> NO [Ctrl+O] hint)
+    try h.state.md.appendUserMessage(gpa, "turn one prompt");
+    try rpcEvent(&h, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"tool_start\",\"call_id\":\"t1_r\",\"name\":\"read\",\"args_summary\":\"foo.zig\"}}");
+    try rpcEvent(&h, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"tool_end\",\"call_id\":\"t1_r\",\"name\":\"read\",\"args_summary\":\"foo.zig\",\"is_error\":false,\"duration_ms\":100,\"content\":\"ok\"}}");
+    try h.state.md.feedText(gpa, "done one\n");
+
+    // Turn 2: rich elements + latest Activity ([Ctrl+O] hint shown)
+    try h.state.md.appendUserMessage(gpa, "turn two prompt");
+    try rpcEvent(&h, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"tool_start\",\"call_id\":\"t2_g\",\"name\":\"grep\",\"args_summary\":\"main\"}}");
+    try rpcEvent(&h, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"tool_end\",\"call_id\":\"t2_g\",\"name\":\"grep\",\"args_summary\":\"main\",\"is_error\":true,\"exit_code\":2,\"duration_ms\":500,\"content\":\"err line\"}}");
+    try rpcEvent(&h, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"tool_start\",\"call_id\":\"t2_w\",\"name\":\"write\",\"args_summary\":\"new.zig\"}}");
+    try h.state.md.feedText(gpa,
+        \\## Subheading
+        \\> Quoted block
+        \\```zig
+        \\const a = 1;
+        \\const b = 2;
+        \\```
+        \\| K | V |
+        \\| --- | --- |
+        \\| r1 | a |
+        \\| r2 | b |
+        \\
+    );
+    try h.render();
+
+    // 1. Turn #2 user bubble has right-aligned Turn #2 badge in bg_card_header
+    const u2_row = (try findRowContaining(gpa, &h.vx.screen, "turn two prompt")).?;
+    const badge_cell = (try findCellAtText(gpa, &h.vx.screen, u2_row, "Turn #2")).?;
+    try std.testing.expectEqual(tokens.bg_card_header, badge_cell.style.bg);
+    try std.testing.expectEqual(tokens.accent, badge_cell.style.fg);
+
+    // 2. Latest Activity bar has [Ctrl+O] hint
+    const latest_act_row = (try findRowContaining(gpa, &h.vx.screen, "[Ctrl+O]")).?;
+    try std.testing.expect((try findCellAtText(gpa, &h.vx.screen, latest_act_row, "Activity")) != null);
+
+    // 3. H2 uses accent_alt bold; blockquote uses bg_surface + ┃ accent_alt
+    const h2_row = (try findRowContaining(gpa, &h.vx.screen, "Subheading")).?;
+    const h2_cell = (try findCellAtText(gpa, &h.vx.screen, h2_row, "Subheading")).?;
+    try std.testing.expectEqual(tokens.accent_alt, h2_cell.style.fg);
+    try std.testing.expect(h2_cell.style.bold);
+
+    const bq_row = (try findRowContaining(gpa, &h.vx.screen, "┃ Quoted block")).?;
+    const bq_bar = (try findCellAtText(gpa, &h.vx.screen, bq_row, "┃")).?;
+    try std.testing.expectEqual(tokens.accent_alt, bq_bar.style.fg);
+    try std.testing.expectEqual(tokens.bg_surface, bq_bar.style.bg);
+
+    // 4. Code card has 2 lines header + line-number gutters 1 and 2 + footer
+    const code_hdr = (try findRowContaining(gpa, &h.vx.screen, "2 lines")).?;
+    try std.testing.expectEqual(tokens.bg_card_header, (try findCellAtText(gpa, &h.vx.screen, code_hdr, "zig")).?.style.bg);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, " 1 │ const a = 1;")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, " 2 │ const b = 2;")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "╰───")) != null);
+
+    // 5. Zebra table: header uses bg_card_header, row1 uses bg_card, row2 uses bg_surface
+    const th_row = (try findRowContaining(gpa, &h.vx.screen, "K  │ V")).?;
+    try std.testing.expectEqual(tokens.bg_card_header, (try findCellAtText(gpa, &h.vx.screen, th_row, "K")).?.style.bg);
+    const tr1_row = (try findRowContaining(gpa, &h.vx.screen, "r1 │ a")).?;
+    try std.testing.expectEqual(tokens.bg_card, (try findCellAtText(gpa, &h.vx.screen, tr1_row, "r1")).?.style.bg);
+    const tr2_row = (try findRowContaining(gpa, &h.vx.screen, "r2 │ b")).?;
+    try std.testing.expectEqual(tokens.bg_surface, (try findCellAtText(gpa, &h.vx.screen, tr2_row, "r2")).?.style.bg);
+
+    // 6. Normal view: state-tinted Tool cards (bg_err_soft on failed grep, bg_accent_soft on running write with braille spinner)
+    syncViewSubModes(&h.state, .normal);
+    h.state.shimmer_phase = 3;
+    try h.render();
+    const err_tool = (try findRowContaining(gpa, &h.vx.screen, "⌕ grep main")).?;
+    try std.testing.expectEqual(tokens.bg_err_soft, (try findCellAtText(gpa, &h.vx.screen, err_tool, "grep")).?.style.bg);
+    try std.testing.expect((try findCellAtText(gpa, &h.vx.screen, err_tool, "exit 2")) != null);
+    const run_tool = (try findRowContaining(gpa, &h.vx.screen, "⠸ ✚ write new.zig")).?;
+    try std.testing.expectEqual(tokens.bg_accent_soft, (try findCellAtText(gpa, &h.vx.screen, run_tool, "write")).?.style.bg);
 }

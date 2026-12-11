@@ -200,6 +200,17 @@ pub const RewindStep = enum {
     confirm_clear_all,
 };
 
+/// Structured tool header metadata (slices arena-owned, immutable_shared once built).
+pub const ToolRowMeta = struct {
+    tool_name: []const u8 = "",
+    target: []const u8 = "",
+    diff_added: ?u32 = null,
+    diff_removed: ?u32 = null,
+    exit_code: ?i32 = null,
+    duration_ms: ?u64 = null,
+    cancelled: bool = false,
+};
+
 pub const VisualRow = struct {
     vkind: VisualRowKind,
     turn_num: usize = 0,
@@ -212,6 +223,14 @@ pub const VisualRow = struct {
     spans: []const InlineSpan = &.{},
     code_tokens: []const CodeToken = &.{},
     links: []const DetectedLink = &.{},
+    /// `.tool_header` only: structured metadata for semantic icons, colored pills, and right-aligned duration.
+    tool_meta: ?ToolRowMeta = null,
+    /// `.code_open`: total source lines in block; `.code_line`: 1-based line number (0 = wrapped continuation).
+    code_line_no: u32 = 0,
+    /// `.code_open`/`.code_line`: digit width of the line-number gutter.
+    code_gutter_w: u8 = 0,
+    /// `.table_sep`/`.table_cells`: rendered display width of the table in columns.
+    table_w: u16 = 0,
     /// `.diff_row` only: arena-owned layout (immutable_shared) and the row index to draw.
     diff_lay: ?*const diff_mod.Layout = null,
     diff_idx: u32 = 0,
