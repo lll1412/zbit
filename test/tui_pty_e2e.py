@@ -566,13 +566,15 @@ def main() -> int:
             )
             top0 = pty_sess.screen.row_text(0)
             assert "br_1" not in top0 and "🔒" not in top0, f"Unexpected top bar clutter: {top0}"
-            assert ">" in pty_sess.screen.row_text(21), f"Composer missing at row 21: {pty_sess.screen.row_text(21)}"
-            assert pty_sess.screen.row_text(20).strip() == "", f"Row 20 top gap not blank: {pty_sess.screen.row_text(20)!r}"
+            assert ">" in pty_sess.screen.row_text(20), f"Composer missing at row 20: {pty_sess.screen.row_text(20)}"
+            assert pty_sess.screen.row_text(19).strip() == "", f"Composer top pad row 19 not blank: {pty_sess.screen.row_text(19)!r}"
+            assert pty_sess.screen.row_text(21).strip() == "", f"Composer bottom pad row 21 not blank: {pty_sess.screen.row_text(21)!r}"
+            assert pty_sess.screen.row_text(18).strip() == "", f"Row 18 top gap not blank: {pty_sess.screen.row_text(18)!r}"
             assert pty_sess.screen.row_text(22).strip() == "", f"Row 22 bottom gap not blank: {pty_sess.screen.row_text(22)!r}"
 
-            # Verify legacy semicolon SGR (;2;) and zero colon SGR (:2:)
+            # Verify legacy semicolon SGR (;2;) and zero colon SGR (:2:) with monochrome black canvas
             assert b";2;" in pty_sess.screen.raw_bytes, "Expected semicolon 24-bit SGR (;2;)"
-            assert b"48;2;23;22;20m" in pty_sess.screen.raw_bytes, "Expected dark canvas RGB background"
+            assert b"48;2;15;15;16m" in pty_sess.screen.raw_bytes, "Expected dark canvas RGB background"
             assert b":2:" not in pty_sess.screen.raw_bytes, "Forbidden colon SGR (:2:) emitted"
 
             # 3. @ skill & file autocomplete popup
@@ -657,12 +659,12 @@ def main() -> int:
             pty_sess.write(b"\x14")
             pty_sess.wait_for(lambda s: "▸ Turn 2:" in s.full_text(), timeout=5.0, desc="Ctrl+T fold all")
 
-            # 6. Ctrl+P Config panel (unified view & 3-tier permissions + dynamic placeholder)
+            # 6. Ctrl+P Config panel (fixed tabs, single footer, composer hidden while panel open)
             pty_sess.write(b"\x10")
             pty_sess.wait_for(
-                lambda s: "1:config" in s.full_text() and "r refresh" in s.row_text(21),
+                lambda s: "1 config" in s.full_text() and "r refresh" in s.full_text() and "Enter send" not in s.full_text(),
                 timeout=5.0,
-                desc="Config panel open with dynamic placeholder",
+                desc="Config panel open with composer hidden",
             )
             for _ in range(5):
                 pty_sess.write(b"\x1b[B")
@@ -672,7 +674,7 @@ def main() -> int:
                 desc="Appearance group in Config panel",
             )
             pty_sess.write(b"\x1b")  # Esc close
-            pty_sess.wait_for(lambda s: "1:config" not in s.full_text(), timeout=5.0, desc="Config panel closed")
+            pty_sess.wait_for(lambda s: "1 config" not in s.full_text() and "Enter send" in s.full_text(), timeout=5.0, desc="Config panel closed")
 
             pty_sess.close_and_assert_clean()
         except Exception as exc:
@@ -689,7 +691,7 @@ def main() -> int:
                 timeout=8.0,
                 desc="light theme TUI frame",
             )
-            assert b"48;2;250;247;242m" in pty_light.screen.raw_bytes, "Expected light canvas RGB background"
+            assert b"48;2;255;255;255m" in pty_light.screen.raw_bytes, "Expected light canvas RGB background"
             assert b":2:" not in pty_light.screen.raw_bytes, "Forbidden colon SGR (:2:) emitted in light mode"
             pty_light.close_and_assert_clean()
         except Exception:
