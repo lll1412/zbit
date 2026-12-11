@@ -790,9 +790,9 @@ test "wrapSpansToWidth preserves inline styles across CJK and ASCII wraps, plus 
 
     try handleRpcEvent(gpa, &state, &client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"tool_end\",\"name\":\"bash\",\"is_error\":false,\"content\":\"L1\\nL2\\nL3\\nL4\\nL5\\nL6\\nL7\\nL8\\nL9\\nL10\"}}");
     try std.testing.expectEqual(LineKind.tool_ok, state.md.lines.items[0].kind);
-    try std.testing.expectEqual(@as(usize, 10), state.md.lines.items.len); // tool_ok + 8 preview lines + "... (+2 more lines)"
+    try std.testing.expectEqual(@as(usize, 11), state.md.lines.items.len); // tool_ok + all 10 stored output lines (layout caps display)
     try std.testing.expectEqual(LineKind.tool_output, state.md.lines.items[1].kind);
-    try std.testing.expect(std.mem.indexOf(u8, state.md.lines.items[9].text, "+2 more lines") != null);
+    try std.testing.expectEqual(@as(u32, 10), state.md.lines.items[0].output_total);
 
     // 3. Mouse wheel_up disengages auto_scroll and wheel_down re-engages auto_scroll at bottom
     var env_map: std.process.Environ.Map = .init(gpa);
@@ -887,29 +887,33 @@ test "renderFrame: tui.view presets (compact/normal/verbose), tool (target) head
     try handleRpcEvent(gpa, &h.state, &h.client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"tool_end\",\"call_id\":\"c1\",\"name\":\"bash\",\"args_summary\":\"git status\",\"is_error\":false,\"content\":\"L1\\nL2\\nL3\\nL4\\nL5\"}}");
     try h.state.md.feedText(gpa, "Done.\n");
 
-    // 1. Default compact + collapse: single activity summary; Ctrl+O is removed and leaves view unchanged
+    // 1. Default compact + collapse: single activity summary; Ctrl+O toggles the latest Activity group
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ Activity · ran 1 cmd · thought 1.4s (31 tok)")) != null);
+    try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "secret thought 1"));
+    try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "L1"));
     try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 'o', .mods = .{ .ctrl = true } });
     try std.testing.expectEqual(ViewMode.compact, h.state.view_mode);
     try h.render();
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ Activity · ran 1 cmd · thought 1.4s (31 tok)")) != null);
-    try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "Ctrl+O"));
-    try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "secret thought 1"));
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▾ Activity")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "bash git status")) != null);
     try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "L1"));
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 'o', .mods = .{ .ctrl = true } });
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ Activity · ran 1 cmd")) != null);
 
-    // 2. normal preset: bash (git status) header + 3 tool lines + clickable expand hint
+    // 2. normal preset: per-tool rows visible, outputs collapsed
+    h.state.clearFoldOverrides();
     syncViewSubModes(&h.state, .normal);
     try h.render();
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ ◇ Thinking · 1.4s · 31 tok · 2 lines")) != null);
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "bash (git status) · 5 lines")) != null);
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "L1")) != null);
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "L3")) != null);
-    try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "L4"));
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "+2 more lines")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ ◇ Thought · 1.4s · 31 tok")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ ✓ bash git status")) != null);
+    try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "L1"));
 
-    // 3. verbose preset: full thinking + header duration/tok + all 5 tool lines
+    // 3. verbose preset: full thinking + header duration/tok + all 5 tool lines (under the 10-line cap)
     syncViewSubModes(&h.state, .verbose);
     try h.render();
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▾ ◇ Thinking · 1.4s · 31 tok")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▾ ◇ Thought · 1.4s · 31 tok")) != null);
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "secret thought 1")) != null);
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "secret thought 2")) != null);
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "L1")) != null);
@@ -1235,7 +1239,7 @@ test "thinking duration and token counter distinguish exact zero vs byte fallbac
     try h.state.md.feedThinking(gpa, "abcdefgh"); // 8 bytes -> ~2 tok
     h.state.md.clock_override_ms = 5600;
     try h.render();
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "◇ Thinking · 0.6s · ~2 tok")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "◐ Thinking · 0.6s")) != null);
     try std.testing.expect(h.state.shimmer_active.load(.acquire));
 
     // Advance clock before freeze -> freezes on text arrival
@@ -1244,7 +1248,7 @@ test "thinking duration and token counter distinguish exact zero vs byte fallbac
     try h.state.md.flushPending(gpa);
     h.state.md.clock_override_ms = 9999; // frozen duration must NOT advance to 4.9s
     try h.render();
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "◇ Thinking · 1.2s · ~2 tok")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "◇ Thought · 1.2s · ~2 tok")) != null);
     try std.testing.expect(!h.state.shimmer_active.load(.acquire));
 
     // 2. Provider explicit reasoning_tokens = 0 overrides estimate
@@ -1254,7 +1258,7 @@ test "thinking duration and token counter distinguish exact zero vs byte fallbac
     h.state.md.clock_override_ms = 10300;
     try handleRpcEvent(gpa, &h.state, &h.client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"turn_stats\",\"prompt_tokens\":20,\"completion_tokens\":5,\"reasoning_tokens\":0}}");
     try h.render();
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "◇ Thinking · 0.3s · 0 tok")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "◇ Thought · 0.3s · 0 tok")) != null);
 }
 
 test "tui.view presets collapse semantic categories, separate, and expand cleanly" {
@@ -1284,8 +1288,8 @@ test "tui.view presets collapse semantic categories, separate, and expand cleanl
     // 2. normal: displays separate ◇ Thinking + individual tool headers with output preview
     syncViewSubModes(&h.state, .normal);
     try h.render();
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ ◇ Thinking · 1.1s · 15 tok · 1 lines")) != null);
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "read · 1 line")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ ◇ Thought · 1.1s · 15 tok")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "read · 0.0s")) != null);
 
     // 3. verbose: shows thinking body and full tool outputs
     syncViewSubModes(&h.state, .verbose);
@@ -1306,7 +1310,7 @@ test "RGB shimmer sweeps active header when enabled and respects NO_COLOR and sh
     try h.state.md.feedThinking(gpa, "active stream");
     h.state.shimmer_phase = 2;
     try h.render();
-    const srow = (try findRowContaining(gpa, &h.vx.screen, "◇ Thinking")).?;
+    const srow = (try findRowContaining(gpa, &h.vx.screen, "◐ Thinking")).?;
     const c_a = h.vx.screen.readCell(2, srow).?;
     const c_b = h.vx.screen.readCell(4, srow).?;
     try std.testing.expect(!std.meta.eql(c_a.style.fg, c_b.style.fg));
@@ -1327,7 +1331,7 @@ test "RGB shimmer sweeps active header when enabled and respects NO_COLOR and sh
     try h_nc.state.md.appendUserMessage(gpa, "no color");
     try h_nc.state.md.feedThinking(gpa, "active");
     try h_nc.render();
-    const nc_row = (try findRowContaining(gpa, &h_nc.vx.screen, "◇ Thinking")).?;
+    const nc_row = (try findRowContaining(gpa, &h_nc.vx.screen, "◐ Thinking")).?;
     const nc_cell = h_nc.vx.screen.readCell(2, nc_row).?;
     try std.testing.expectEqual(vaxis.Color.default, nc_cell.style.fg);
     try std.testing.expect(!h_nc.state.shimmer_active.load(.acquire));
@@ -1419,10 +1423,10 @@ test "mouse click-to-fold toggles local activity and turn folding symmetrically 
     try std.testing.expectEqual(ViewMode.compact, h.state.view_mode);
     try h.render();
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▾ Activity")) != null);
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "◇ Thinking")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "◇ Thought")) != null);
 
     // 3. Click on tool header expands tool output locally (`▾ ✓ read (src/tui.zig)`)
-    const tool_row = (try findRowContaining(gpa, &h.vx.screen, "read (src/tui.zig) · 1 line")).?;
+    const tool_row = (try findRowContaining(gpa, &h.vx.screen, "read src/tui.zig")).?;
     try handleMouseEvent(gpa, &h.vx, &h.state, .{
         .col = 4,
         .row = @intCast(tool_row),
@@ -1954,7 +1958,7 @@ test "expanded long tool/thinking block renders clickable bottom collapse footer
     });
     try h.render();
     try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "R1"));
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ ✓ bash (seq 1 8) · 8 lines")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ ✓ bash seq 1 8")) != null);
 }
 
 test "attempt_discarded rolls back partial stream text cleanly and guardrail panel renders steer labels" {

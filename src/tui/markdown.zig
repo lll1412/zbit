@@ -419,6 +419,14 @@ pub const RenderedLine = struct {
     call_id: [64]u8 = @splat(0),
     call_id_len: u8 = 0,
     thinking_seg_idx: ?u32 = null,
+    // Tool-row metadata (tool_* lines only); all optional so old fixtures/replays render as before.
+    start_ms: i64 = 0,
+    duration_ms: ?u64 = null,
+    exit_code: ?i32 = null,
+    diff_added: ?u32 = null,
+    diff_removed: ?u32 = null,
+    output_total: u32 = 0, // total non-empty output lines (>= stored tool_output lines)
+    cancelled: bool = false,
 
     pub fn langSlice(self: *const RenderedLine) []const u8 {
         return self.fence_lang[0..self.fence_lang_len];
@@ -427,6 +435,15 @@ pub const RenderedLine = struct {
     pub fn callIdSlice(self: *const RenderedLine) []const u8 {
         return self.call_id[0..self.call_id_len];
     }
+};
+
+/// Optional metadata carried by a `tool_end` event (all fields additive in the wire protocol).
+pub const ToolEndInfo = struct {
+    duration_ms: ?u64 = null,
+    exit_code: ?i32 = null,
+    output_total_lines: ?u32 = null,
+    diff_added: ?u32 = null,
+    diff_removed: ?u32 = null,
 };
 
 pub const CodeTokenKind = enum {
@@ -623,7 +640,8 @@ pub const MarkdownStreamState = struct {
         if (changed) self.content_generation +%= 1;
     }
 
-    pub const tool_preview_max_lines: usize = 8;
+    /// Max output lines stored per tool call; the layout caps what is displayed.
+    pub const tool_store_max_lines: usize = 400;
 
     pub fn copyCallId(dst: *[64]u8, call_id: []const u8) u8 {
         const len: usize = @min(call_id.len, dst.len);
@@ -656,6 +674,7 @@ pub const MarkdownStreamState = struct {
             .kind = .tool_running,
             .text = try alloc.dupe(u8, name),
             .tool_target = t_owned,
+            .start_ms = self.currentMs(),
         };
         item.call_id_len = copyCallId(&item.call_id, call_id);
         try self.lines.append(alloc, item);
@@ -693,6 +712,19 @@ pub const MarkdownStreamState = struct {
         is_err: bool,
         content: []const u8,
     ) !void {
+        return self.appendToolEndInfo(alloc, call_id, name, target, is_err, content, .{});
+    }
+
+    pub fn appendToolEndInfo(
+        self: *MarkdownStreamState,
+        alloc: std.mem.Allocator,
+        call_id: []const u8,
+        name: []const u8,
+        target: []const u8,
+        is_err: bool,
+        content: []const u8,
+        info: ToolEndInfo,
+    ) !void {
         try self.flushPending(alloc);
         self.freezeActiveThinking();
         self.in_thinking = false;
@@ -718,7 +750,9 @@ pub const MarkdownStreamState = struct {
         }
 
         var insert_idx: usize = self.lines.items.len;
+        var hdr_idx: usize = 0;
         if (matched_idx) |mi| {
+            hdr_idx = mi;
             self.lines.items[mi].kind = end_kind;
             if (target.len > 0 and self.lines.items[mi].tool_target.len == 0) {
                 self.lines.items[mi].tool_target = try alloc.dupe(u8, target);
@@ -736,33 +770,51 @@ pub const MarkdownStreamState = struct {
             item.call_id_len = copyCallId(&item.call_id, call_id);
             try self.lines.append(alloc, item);
             insert_idx = self.lines.items.len;
+            hdr_idx = insert_idx - 1;
+        }
+        {
+            const h = &self.lines.items[hdr_idx];
+            h.duration_ms = info.duration_ms orelse if (h.start_ms != 0 or self.clock_override_ms != null)
+                @as(?u64, @intCast(@max(@as(i64, 0), self.currentMs() - h.start_ms)))
+            else
+                null;
+            h.exit_code = info.exit_code;
+            h.diff_added = info.diff_added;
+            h.diff_removed = info.diff_removed;
+            h.cancelled = is_err and isCancelledContent(content);
         }
 
         if (content.len > 0) {
             const clean = try sanitizeTerminalText(alloc, content);
             defer alloc.free(clean);
 
+            // Keep the first N lines, except shell-like tools where the tail is what matters.
+            const keep_tail = isShellToolName(name);
+            var total: usize = 0;
+            {
+                var cnt = std.mem.splitScalar(u8, clean, '\n');
+                while (cnt.next()) |raw_ln| {
+                    if (std.mem.trim(u8, raw_ln, " \t\r").len > 0) total += 1;
+                }
+            }
+            const skip: usize = if (keep_tail and total > tool_store_max_lines) total - tool_store_max_lines else 0;
+            var seen: usize = 0;
             var shown: usize = 0;
-            var extra: usize = 0;
             var it = std.mem.splitScalar(u8, clean, '\n');
             while (it.next()) |raw_ln| {
                 const tr = std.mem.trim(u8, raw_ln, " \t\r");
                 if (tr.len == 0) continue;
-                if (shown < tool_preview_max_lines) {
-                    const out_txt = try alloc.dupe(u8, tr);
-                    errdefer alloc.free(out_txt);
-                    try self.lines.insert(alloc, insert_idx, .{ .kind = .tool_output, .text = out_txt });
-                    insert_idx += 1;
-                    shown += 1;
-                } else {
-                    extra += 1;
-                }
+                defer seen += 1;
+                if (seen < skip) continue;
+                if (shown >= tool_store_max_lines) break;
+                const out_txt = try alloc.dupe(u8, tr);
+                errdefer alloc.free(out_txt);
+                try self.lines.insert(alloc, insert_idx, .{ .kind = .tool_output, .text = out_txt });
+                insert_idx += 1;
+                shown += 1;
             }
-            if (extra > 0) {
-                const more = try alloc.print("… (+{d} more lines)", .{extra});
-                errdefer alloc.free(more);
-                try self.lines.insert(alloc, insert_idx, .{ .kind = .tool_output, .text = more });
-            }
+            const tot32: u32 = @intCast(@min(total, std.math.maxInt(u32)));
+            self.lines.items[hdr_idx].output_total = @max(tot32, info.output_total_lines orelse 0);
         }
         self.content_generation +%= 1;
         self.committed_generation +%= 1;
@@ -1071,6 +1123,15 @@ pub fn wrapCodeTokensToWidth(fa: std.mem.Allocator, toks: []const CodeToken, max
     return try rows.toOwnedSlice(fa);
 }
 
+pub fn isShellToolName(name: []const u8) bool {
+    return std.mem.eql(u8, name, "bash") or std.mem.eql(u8, name, "shell") or std.mem.eql(u8, name, "job");
+}
+
+pub fn isCancelledContent(content: []const u8) bool {
+    const head = content[0..@min(content.len, 64)];
+    return std.ascii.findIgnoreCase(head, "cancel") != null or std.ascii.findIgnoreCase(head, "interrupted") != null;
+}
+
 pub fn isActivityLineKind(kind: LineKind) bool {
     return kind == .thinking or kind == .tool_running or kind == .tool_ok or kind == .tool_err or kind == .tool_output;
 }
@@ -1176,16 +1237,12 @@ pub fn formatThinkingHeader(alloc: std.mem.Allocator, stats: ActivityRunStats, f
     writeActivityTokCount(&tw, stats);
     const tok_str = tok_buf[0..tw.end];
 
-    if (folded) {
-        if (streaming_only) {
-            return alloc.print("▸ ◇ Thinking · {s} · {s} · streaming", .{ dur_str, tok_str });
-        }
-        return alloc.print("▸ ◇ Thinking · {s} · {s} · {d} lines", .{ dur_str, tok_str, stats.think_line_count });
-    }
-    if (stats.has_thinking) {
-        return alloc.print("▾ ◇ Thinking · {s} · {s}", .{ dur_str, tok_str });
-    }
-    return alloc.dupe(u8, "▾ ◇ Thinking");
+    // Live: `◐ Thinking · 3.2s`; finished: `◇ Thought · 12.0s · ~840 tok` (fold marker prefixed).
+    const live = streaming_only or stats.any_think_active;
+    const marker: []const u8 = if (folded) "▸ " else "▾ ";
+    if (live) return alloc.print("{s}◐ Thinking · {s}", .{ marker, dur_str });
+    if (stats.has_thinking) return alloc.print("{s}◇ Thought · {s} · {s}", .{ marker, dur_str, tok_str });
+    return alloc.print("{s}◇ Thought", .{marker});
 }
 
 pub fn formatCollapsedActivityHeader(alloc: std.mem.Allocator, stats: ActivityRunStats, expanded: bool) ![]const u8 {
@@ -1197,8 +1254,7 @@ pub fn formatCollapsedActivityHeader(alloc: std.mem.Allocator, stats: ActivityRu
     const tok_str = tok_buf[0..tw.end];
 
     if (stats.total_tools == 0) {
-        if (expanded) return alloc.print("▾ ◇ Thinking · {s} · {s}", .{ dur_str, tok_str });
-        return alloc.print("▸ ◇ Thinking · {s} · {s}", .{ dur_str, tok_str });
+        return formatThinkingHeader(alloc, stats, !expanded, false);
     }
 
     var out: std.Io.Writer.Allocating = .init(alloc);

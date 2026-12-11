@@ -25,7 +25,7 @@ Encapsulated `src/tui/*.zig` submodules (behind the `src/tui.zig` facade; extern
 - `tui/state.zig` -> `theme.zig`, `markdown.zig`, `composer.zig`, `vaxis`
 - `tui/rpc.zig` -> `../serve.zig`, `theme.zig`, `markdown.zig`, `composer.zig`, `state.zig`
 - `tui/layout.zig` -> `../mem.zig`, `theme.zig`, `markdown.zig`, `composer.zig`, `state.zig`
-- `tui/input.zig` -> `vaxis`, `../serve.zig`, `theme.zig`, `markdown.zig`, `composer.zig`, `state.zig`, `rpc.zig`
+- `tui/input.zig` -> `vaxis`, `../serve.zig`, `theme.zig`, `markdown.zig`, `composer.zig`, `state.zig`, `rpc.zig`, `layout.zig`
 - `tui/render.zig` -> `vaxis`, `theme.zig`, `markdown.zig`, `composer.zig`, `state.zig`, `layout.zig`
 - `tui/tests.zig` -> `vaxis`, `../mem.zig`, `../serve.zig`, and `tui/*` implementation submodules (no dependency on `../tui.zig`)
 

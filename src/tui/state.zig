@@ -503,6 +503,8 @@ pub const TuiAppState = struct {
     turn_fold_override: ?TurnFoldMode = null,
     fold_overrides: std.AutoHashMapUnmanaged(u64, bool) = .empty,
     fold_override_gen: u64 = 0,
+    /// Block-focus mode (Alt+Up/Down): fold key of the focused transcript block, or null.
+    focus_key: ?u64 = null,
     shimmer_enabled: bool = true,
     shimmer_phase: u32 = 0,
     branch_generation: u32 = 0,
