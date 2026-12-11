@@ -6,7 +6,9 @@ const serve = @import("../serve.zig");
 const theme = @import("theme.zig");
 const state_mod = @import("state.zig");
 const rpc = @import("rpc.zig");
+const input = @import("input.zig");
 const render = @import("render.zig");
+const sidebar = @import("sidebar.zig");
 
 const TuiAppState = state_mod.TuiAppState;
 
@@ -169,11 +171,11 @@ test "todo_updated replaces list and feeds the pill row and status-tab plan" {
     try event(&h, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"todo_updated\",\"items\":[{\"text\":\"write parser\",\"status\":\"done\"},{\"text\":\"wire build\",\"status\":\"in_progress\"},{\"text\":\"ship\",\"status\":\"pending\"},{\"bad\":1}]}}");
     try std.testing.expectEqual(@as(usize, 3), h.state.chrome.todos.items.len);
     try h.render();
-    try std.testing.expect(try h.screenHas("☐ 1/3 · wire build"));
+    try std.testing.expect(try h.screenHas("☑ 1/3 · wire build"));
     try event(&h, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"todo_updated\",\"items\":[]}}");
     try std.testing.expectEqual(@as(usize, 0), h.state.chrome.todos.items.len);
     try h.render();
-    try std.testing.expect(!(try h.screenHas("☐")));
+    try std.testing.expect(!(try h.screenHas("☑")));
 }
 
 test "welcome screen shows version, model, mode and tips until the first message" {
@@ -182,12 +184,15 @@ test "welcome screen shows version, model, mode and tips until the first message
     defer h.deinit();
     h.state.chrome.setVersion("9.9.9");
     try h.render();
-    try std.testing.expect(try h.screenHas("zbit v9.9.9"));
+    try std.testing.expect(try h.screenHas("v9.9.9"));
+    try std.testing.expect(try h.screenHas("Workspace"));
+    try std.testing.expect(try h.screenHas("Recent & Keys"));
     try std.testing.expect(try h.screenHas("Ctrl+P"));
-    try std.testing.expect(try h.screenHas("model"));
+    try std.testing.expect(!(try h.screenHas("◈ zbit")));
     try h.state.md.appendUserMessage(gpa, "hello there");
     try h.render();
-    try std.testing.expect(!(try h.screenHas("zbit v9.9.9")));
+    try std.testing.expect(!(try h.screenHas("v9.9.9")));
+    try std.testing.expect(try h.screenHas("◈ zbit"));
 }
 
 test "welcome and pill survive narrow 24x8 and 40x10 terminals without crashing" {
@@ -248,4 +253,74 @@ test "status tab shows Plan section first when todos exist" {
     try h.render();
     try std.testing.expect(try h.screenHas("── Plan (1/2) ──"));
     try std.testing.expect(try h.screenHas("☑ one"));
+}
+
+test "sidebarWidth respects width breakpoints and sidebar_hidden" {
+    var st = TuiAppState.init(false);
+    defer st.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(u16, 0), sidebar.sidebarWidth(80, 24, &st));
+    try std.testing.expectEqual(@as(u16, 0), sidebar.sidebarWidth(119, 40, &st));
+    try std.testing.expectEqual(@as(u16, 30), sidebar.sidebarWidth(120, 40, &st));
+    try std.testing.expectEqual(@as(u16, 30), sidebar.sidebarWidth(149, 40, &st));
+    try std.testing.expectEqual(@as(u16, 34), sidebar.sidebarWidth(150, 40, &st));
+    try std.testing.expectEqual(@as(u16, 34), sidebar.sidebarWidth(160, 45, &st));
+    st.chrome.sidebar_hidden = true;
+    try std.testing.expectEqual(@as(u16, 0), sidebar.sidebarWidth(160, 45, &st));
+}
+
+test "wide sidebar renders sections, graphical bars, plan, files, queue and Ctrl+B toggles it" {
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa, std.testing.io, 120, 40);
+    defer h.deinit();
+    h.state.chrome.setVersion("0.2.0");
+    h.state.prompt_tokens = 63_000;
+    h.state.ctx_pct = 24;
+    h.state.kv_pct = 98;
+    h.state.tok_per_sec = 420;
+    try h.state.chrome.setTodo(gpa, &.{ "setup", "build" }, &.{ .done, .in_progress });
+    try h.state.queue.enqueue(gpa, "follow-up task", .follow_up);
+    try event(&h, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"tool_end\",\"call_id\":\"e1\",\"name\":\"edit\",\"args_summary\":\"src/tui/sidebar.zig\",\"is_error\":false,\"content\":\"ok\",\"display\":{\"kind\":\"diff\",\"path\":\"src/tui/sidebar.zig\",\"new_file\":false,\"added\":12,\"removed\":3,\"truncated\":false,\"hunks\":[]}}}");
+    try std.testing.expectEqual(@as(usize, 1), h.state.chrome.modified_files.items.len);
+
+    try h.render();
+    try std.testing.expect(try h.screenHas("◈ SESSION"));
+    try std.testing.expect(try h.screenHas("▎ MODEL & CONTEXT"));
+    try std.testing.expect(try h.screenHas("▎ PLAN"));
+    try std.testing.expect(try h.screenHas("▎ FILES CHANGED"));
+    try std.testing.expect(try h.screenHas("▎ QUEUE & JOBS"));
+    try std.testing.expect(try h.screenHas("+12"));
+    try std.testing.expect(try h.screenHas("−3"));
+    // When sidebar is visible, the redundant pill row is hidden
+    try std.testing.expect(!(try h.screenHas("☑ 1/2 · build")));
+
+    // Toggle sidebar off via Ctrl+B -> notice + pill row appears
+    try input.handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 'b', .mods = .{ .ctrl = true } });
+    try std.testing.expect(h.state.chrome.sidebar_hidden);
+    try std.testing.expectEqualStrings("sidebar: hidden", h.state.notice());
+    try h.render();
+    try std.testing.expect(!(try h.screenHas("◈ SESSION")));
+    try std.testing.expect(try h.screenHas("☑ 1/2 · build"));
+
+    // Toggle sidebar back on via Ctrl+B
+    try input.handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 'b', .mods = .{ .ctrl = true } });
+    try std.testing.expect(!h.state.chrome.sidebar_hidden);
+    try std.testing.expectEqualStrings("sidebar: shown", h.state.notice());
+}
+
+test "welcome screen renders cleanly across 60x24, 80x24, 120x40 and 160x45" {
+    const gpa = std.testing.allocator;
+    const sizes = [_][2]u16{ .{ 60, 24 }, .{ 80, 24 }, .{ 120, 40 }, .{ 160, 45 } };
+    for (sizes) |sz| {
+        var h = try Harness.init(gpa, std.testing.io, sz[0], sz[1]);
+        defer h.deinit();
+        h.state.chrome.setVersion("0.2.0");
+        try h.render();
+        try std.testing.expect(try h.screenHas("v0.2.0"));
+        try std.testing.expect(try h.screenHas("Workspace"));
+        if (sz[0] >= 120) {
+            try std.testing.expect(try h.screenHas("◈ SESSION"));
+        } else {
+            try std.testing.expect(!(try h.screenHas("◈ SESSION")));
+        }
+    }
 }
