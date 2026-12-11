@@ -145,6 +145,8 @@ const openUriWithSystemDefault = state_mod.openUriWithSystemDefault;
 const hitForMousePos = state_mod.hitForMousePos;
 const sendSessionsListRpc = rpc.sendSessionsListRpc;
 const sendSessionResumeRpc = rpc.sendSessionResumeRpc;
+const sendSessionTurnsRpc = rpc.sendSessionTurnsRpc;
+const sendSessionRewindRpc = rpc.sendSessionRewindRpc;
 const sendPromptRpc = rpc.sendPromptRpc;
 const sendConfigSetRpc = rpc.sendConfigSetRpc;
 const sendModelSelectRpc = rpc.sendModelSelectRpc;
@@ -162,6 +164,8 @@ const applyExtListPayload = rpc.applyExtListPayload;
 const applyWorkspaceFilesPayload = rpc.applyWorkspaceFilesPayload;
 const applySessionsListPayload = rpc.applySessionsListPayload;
 const applySessionResumePayload = rpc.applySessionResumePayload;
+const applySessionTurnsPayload = rpc.applySessionTurnsPayload;
+const applySessionRewindPayload = rpc.applySessionRewindPayload;
 const handleRpcEvent = rpc.handleRpcEvent;
 const handleMouseEvent = input.handleMouseEvent;
 const handleKeyPress = input.handleKeyPress;
@@ -2009,4 +2013,216 @@ test "tui_mouse defaults to true, hydrates via applyConfigPayload, and removed s
     try std.testing.expect(resolveSlashCommand("/rename foo") == null);
     try std.testing.expect(resolveSlashCommand("/export out.json") == null);
     try std.testing.expect(resolveSlashCommand("/trust") == null);
+}
+
+test "Rewind panel triggers (double-Esc, /rewind, /rewind <turn> --files, invalid arg) and RPC dispatch" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var h = try TestRenderHarness.init(gpa, io, 80, 24);
+    defer h.deinit();
+
+    // 1. Slash command spec exposes [turn] [--files]
+    const fork_parsed = resolveSlashCommand("/rewind").?;
+    try std.testing.expectEqual(SlashCommandId.fork, fork_parsed.spec.id);
+    try std.testing.expectEqualStrings("[turn] [--files]", fork_parsed.spec.args_hint);
+
+    // Connect a real non-blocking socketpair so we can inspect outbound JSON-RPC frames
+    var fds: [2]i32 = undefined;
+    const rc = std.os.linux.socketpair(std.os.linux.AF.UNIX, std.os.linux.SOCK.STREAM | std.os.linux.SOCK.NONBLOCK, 0, &fds);
+    try std.testing.expectEqual(@as(usize, 0), rc);
+    const server_file: std.Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = true } };
+    defer server_file.close(io);
+    h.client = serve.Client.connectFd(gpa, io, fds[1]);
+    defer h.client.deinit();
+
+    const readNonBlock = struct {
+        fn drain(fd: i32, buf: []u8) []const u8 {
+            const n = std.os.linux.read(fd, buf.ptr, buf.len);
+            if (@as(isize, @bitCast(n)) <= 0) return "";
+            return buf[0..n];
+        }
+    }.drain;
+
+    var rbuf: [2048]u8 = undefined;
+
+    // 2. Single Esc on empty composer arms double-Esc without sending RPC
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.escape });
+    try std.testing.expect(!h.state.rewind_panel_open);
+    try std.testing.expectEqualStrings("", readNonBlock(fds[0], &rbuf));
+
+    // Second Esc opens Rewind panel and requests session/turns
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.escape });
+    try std.testing.expect(h.state.rewind_panel_open);
+    try std.testing.expect(h.state.req_session_turns != null);
+    const req1 = readNonBlock(fds[0], &rbuf);
+    try std.testing.expect(std.mem.indexOf(u8, req1, "\"method\":\"session/turns\"") != null);
+
+    // Esc inside Rewind panel closes it cleanly
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.escape });
+    try std.testing.expect(!h.state.rewind_panel_open);
+    try std.testing.expectEqualStrings("rewind cancelled", h.state.notice());
+
+    // 3. /rewind with no args opens Rewind panel and requests session/turns
+    try executeSlashCommand(gpa, &h.vx, &h.out.writer, &h.client, &h.state, resolveSlashCommand("/rewind").?);
+    try std.testing.expect(h.state.rewind_panel_open);
+    const req2 = readNonBlock(fds[0], &rbuf);
+    try std.testing.expect(std.mem.indexOf(u8, req2, "\"method\":\"session/turns\"") != null);
+    h.state.rewind_panel_open = false;
+
+    // 4. Invalid /rewind args set error notice and send NO RPC
+    for ([_][]const u8{ "/rewind abc", "/rewind -1", "/rewind --files", "/rewind 1 --bogus", "/fork 1 2" }) |bad_cmd| {
+        try executeSlashCommand(gpa, &h.vx, &h.out.writer, &h.client, &h.state, resolveSlashCommand(bad_cmd).?);
+        try std.testing.expectEqualStrings("usage: /rewind [turn] [--files]", h.state.notice());
+        try std.testing.expectEqualStrings("", readNonBlock(fds[0], &rbuf));
+    }
+
+    // 5. /rewind 1 --files dispatches session/rewind with turn_idx=1 and restore_files=true
+    try executeSlashCommand(gpa, &h.vx, &h.out.writer, &h.client, &h.state, resolveSlashCommand("/rewind 1 --files").?);
+    try std.testing.expect(h.state.req_session_rewind != null);
+    const req3 = readNonBlock(fds[0], &rbuf);
+    try std.testing.expect(std.mem.indexOf(u8, req3, "\"method\":\"session/rewind\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, req3, "\"turn_idx\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, req3, "\"restore_files\":true") != null);
+
+    // 6. While state.is_running, /rewind and /rewind 1 are rejected with notice and send NO RPC
+    h.state.is_running = true;
+    h.state.rewind_panel_open = false;
+    try executeSlashCommand(gpa, &h.vx, &h.out.writer, &h.client, &h.state, resolveSlashCommand("/rewind").?);
+    try std.testing.expect(!h.state.rewind_panel_open);
+    try std.testing.expectEqualStrings("cannot rewind while running (Esc to interrupt)", h.state.notice());
+    try std.testing.expectEqualStrings("", readNonBlock(fds[0], &rbuf));
+
+    try executeSlashCommand(gpa, &h.vx, &h.out.writer, &h.client, &h.state, resolveSlashCommand("/rewind 1").?);
+    try std.testing.expectEqualStrings("cannot rewind while running (Esc to interrupt)", h.state.notice());
+    try std.testing.expectEqualStrings("", readNonBlock(fds[0], &rbuf));
+    h.state.is_running = false;
+}
+
+test "Rewind panel UI renders counter badge, file indicator, pick_mode choice, and hydrates truncated timeline + composer prefill" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var h = try TestRenderHarness.init(gpa, io, 80, 24);
+    defer h.deinit();
+
+    var fds: [2]i32 = undefined;
+    const rc = std.os.linux.socketpair(std.os.linux.AF.UNIX, std.os.linux.SOCK.STREAM | std.os.linux.SOCK.NONBLOCK, 0, &fds);
+    try std.testing.expectEqual(@as(usize, 0), rc);
+    const server_file: std.Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = true } };
+    defer server_file.close(io);
+    h.client = serve.Client.connectFd(gpa, io, fds[1]);
+    defer h.client.deinit();
+
+    // Seed initial 2-turn conversation in timeline
+    try h.state.md.appendUserMessage(gpa, "first question");
+    try h.state.md.feedText(gpa, "first answer\n");
+    try h.state.md.flushPending(gpa);
+    try h.state.md.appendUserMessage(gpa, "second question that edited files");
+    try h.state.md.feedText(gpa, "second answer\n");
+    try h.state.md.flushPending(gpa);
+    try h.state.toggleFoldOverride(gpa, 42, false);
+
+    // Open Rewind panel via /rewind and receive session/turns payload
+    try executeSlashCommand(gpa, &h.vx, &h.out.writer, &h.client, &h.state, resolveSlashCommand("/rewind").?);
+    const turns_req_id = h.state.req_session_turns.?;
+    const turns_resp = try gpa.print(
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"turns\":[{{\"turn_idx\":0,\"prompt\":\"\",\"edited_files_after\":2}},{{\"turn_idx\":1,\"prompt\":\"first question\",\"edited_files_after\":2}},{{\"turn_idx\":2,\"prompt\":\"second question that edited files\",\"edited_files_after\":0}}]}}}}",
+        .{turns_req_id},
+    );
+    defer gpa.free(turns_resp);
+    try handleRpcEvent(gpa, &h.state, &h.client, turns_resp);
+
+    // Defaults to latest turn < max_turn (turn 1 -> index 1)
+    try std.testing.expectEqual(@as(usize, 3), h.state.rewind_turns.items.len);
+    try std.testing.expectEqual(@as(usize, 1), h.state.rewind_vp.selected);
+
+    // Render pick_turn panel: covers composer, shows 2/3 badge, file count badge, and stable footer
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "↺ Rewind")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "2/3")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "2 files")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "↑/↓ select · Enter choose · Esc close")) != null);
+    try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "Message zbit"));
+
+    // Press Enter on turn 1 (edited_files_after=2) -> enters pick_mode
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.enter });
+    try std.testing.expectEqual(state_mod.RewindStep.pick_mode, h.state.rewind_step);
+    try std.testing.expect(!h.state.rewind_restore_files);
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "[1] Conversation only")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "[2] Conversation + restore files (2)")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "↑/↓ toggle · 1/2/Enter confirm · Esc back")) != null);
+
+    // Down toggles to restore_files=true; Esc returns to pick_turn; Enter re-enters pick_mode; '2' confirms restore_files=true
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.down });
+    try std.testing.expect(h.state.rewind_restore_files);
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.escape });
+    try std.testing.expectEqual(state_mod.RewindStep.pick_turn, h.state.rewind_step);
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.enter });
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = '2' });
+    try std.testing.expect(!h.state.rewind_panel_open);
+    const rw_req_id = h.state.req_session_rewind.?;
+
+    // Drain socket and verify restore_files:true was sent
+    var rbuf: [2048]u8 = undefined;
+    const n_read = std.os.linux.read(fds[0], &rbuf, rbuf.len);
+    const sent = if (@as(isize, @bitCast(n_read)) > 0) rbuf[0..n_read] else "";
+    try std.testing.expect(std.mem.indexOf(u8, sent, "\"method\":\"session/rewind\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sent, "\"turn_idx\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sent, "\"restore_files\":true") != null);
+
+    // Deliver session/rewind response -> rebuilds timeline, clears fold overrides, prefills composer, updates notice
+    const rw_resp = try gpa.print(
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"ok\":true,\"turn_idx\":1,\"restore_files\":true,\"restored_count\":2,\"branch_generation\":3,\"rewound_prompt\":\"second question that edited files\",\"messages\":[{{\"role\":\"user\",\"name\":\"\",\"content\":\"first question\"}},{{\"role\":\"assistant\",\"name\":\"\",\"content\":\"first answer\"}}]}}}}",
+        .{rw_req_id},
+    );
+    defer gpa.free(rw_resp);
+    try handleRpcEvent(gpa, &h.state, &h.client, rw_resp);
+
+    try std.testing.expectEqual(@as(u32, 3), h.state.branch_generation);
+    try std.testing.expectEqual(@as(usize, 0), h.state.fold_overrides.count());
+    try std.testing.expectEqualStrings("second question that edited files", h.state.composer.items);
+    try std.testing.expectEqual(h.state.composer.items.len, h.state.cursor);
+    try std.testing.expectEqualStrings("rewound to turn 1 + restored 2 file(s)", h.state.notice());
+
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "first question")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "first answer")) != null);
+    try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "second answer"));
+
+    // Direct confirm when edited_files_after == 0 (conversation only) + wrap-around Up/Down + gen notice
+    // Also verifies reopening /rewind clears stale rewind_turns and ignores Enter while loading
+    try executeSlashCommand(gpa, &h.vx, &h.out.writer, &h.client, &h.state, resolveSlashCommand("/rewind").?);
+    try std.testing.expectEqual(@as(usize, 0), h.state.rewind_turns.items.len);
+    try std.testing.expect(h.state.req_session_turns != null);
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Loading turn checkpoints")) != null);
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.enter });
+    try std.testing.expect(h.state.rewind_panel_open);
+    const turns_req_id2 = h.state.req_session_turns.?;
+    const turns_resp2 = try gpa.print(
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"turns\":[{{\"turn_idx\":0,\"prompt\":\"\",\"edited_files_after\":0}},{{\"turn_idx\":1,\"prompt\":\"first question\",\"edited_files_after\":0}}]}}}}",
+        .{turns_req_id2},
+    );
+    defer gpa.free(turns_resp2);
+    try handleRpcEvent(gpa, &h.state, &h.client, turns_resp2);
+    // Default selected is index 0 (turn 0 < max_turn 1); Up wraps to index 1, Down wraps back to index 0
+    try std.testing.expectEqual(@as(usize, 0), h.state.rewind_vp.selected);
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.up });
+    try std.testing.expectEqual(@as(usize, 1), h.state.rewind_vp.selected);
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.down });
+    try std.testing.expectEqual(@as(usize, 0), h.state.rewind_vp.selected);
+
+    // Enter on edited_files_after == 0 skips pick_mode and dispatches session/rewind directly
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.enter });
+    try std.testing.expect(!h.state.rewind_panel_open);
+    const rw_req_id2 = h.state.req_session_rewind.?;
+    const rw_resp2 = try gpa.print(
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"ok\":true,\"turn_idx\":0,\"restore_files\":false,\"restored_count\":0,\"branch_generation\":4,\"rewound_prompt\":\"first question\",\"messages\":[]}}}}",
+        .{rw_req_id2},
+    );
+    defer gpa.free(rw_resp2);
+    try handleRpcEvent(gpa, &h.state, &h.client, rw_resp2);
+    try std.testing.expectEqual(@as(u32, 4), h.state.branch_generation);
+    try std.testing.expectEqualStrings("first question", h.state.composer.items);
+    try std.testing.expectEqualStrings("rewound to turn 0 (gen 4)", h.state.notice());
 }

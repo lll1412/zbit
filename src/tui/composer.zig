@@ -58,7 +58,7 @@ pub const BUILTIN_SLASH_COMMANDS = [_]SlashCommandSpec{
     // 会话生命周期 (4)
     .{ .id = .new, .name = "new", .alias = "clear", .domain = .session_lifecycle, .summary = "Start a fresh session" },
     .{ .id = .resume_cmd, .name = "resume", .args_hint = "[title]", .domain = .session_lifecycle, .summary = "Resume an existing WAL session" },
-    .{ .id = .fork, .name = "fork", .alias = "rewind", .args_hint = "[turn]", .domain = .session_lifecycle, .summary = "Fork/rewind branch_generation" },
+    .{ .id = .fork, .name = "fork", .alias = "rewind", .args_hint = "[turn] [--files]", .domain = .session_lifecycle, .summary = "Fork/rewind branch_generation" },
     .{ .id = .compact, .name = "compact", .args_hint = "[focus]", .domain = .session_lifecycle, .summary = "Run 9-section iterative compaction" },
     // 检查与状态 (3)
     .{ .id = .context, .name = "context", .domain = .inspect_security, .summary = "Inspect 256K window, cache% & L0-L4" },

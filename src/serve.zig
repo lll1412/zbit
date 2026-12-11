@@ -642,6 +642,7 @@ pub const RpcDispatcher = struct {
             .workspace_files => dispatchWorkspaceFiles(self, ctx),
             .outcome_reconcile => dispatchOutcomeReconcile(self, ctx),
             .session_compact => dispatchSessionCompact(self, ctx),
+            .session_turns => dispatchSessionTurns(self, ctx),
             .session_rewind => dispatchSessionRewind(self, ctx),
             .session_close => .{
                 .response_json = try formatRpcResult(l0, id, "{\"closing\":true}"),
@@ -1015,6 +1016,7 @@ const RpcMethod = enum {
     workspace_files,
     outcome_reconcile,
     session_compact,
+    session_turns,
     session_rewind,
     session_close,
 };
@@ -1048,6 +1050,7 @@ const RPC_METHOD_MAP = std.StaticStringMap(RpcMethod).initComptime(.{
     .{ "workspace/files", .workspace_files },
     .{ "outcome/reconcile", .outcome_reconcile },
     .{ "session/compact", .session_compact },
+    .{ "session/turns", .session_turns },
     .{ "session/rewind", .session_rewind },
     .{ "session/close", .session_close },
 });
@@ -1552,21 +1555,37 @@ fn dispatchSessionCompact(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchRes
     return rpcOk(ctx.l0, ctx.id, w.written());
 }
 
+fn dispatchSessionTurns(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
+    const res = try self.session.exportTurnCheckpointsJson(ctx.l0);
+    defer ctx.l0.free(res);
+    return rpcOk(ctx.l0, ctx.id, res);
+}
+
 fn dispatchSessionRewind(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
     if (!self.role.canMutate()) {
         return rpcErr(ctx.l0, ctx.id, RpcErrorCode.policy_denied, "observer cannot rewind session");
     }
     const turn_idx: u32 = @intCast(getU64Param(ctx.params, "turn_idx") orelse 0);
     const restore_files = getBoolParam(ctx.params, "restore_files") orelse false;
-    _ = try self.session.rewindToTurnWithFiles(turn_idx, restore_files);
-    self.hub.bumpBranchGeneration(self.session.branch_generation);
-    const res = try ctx.l0.print(
-        "{{\"ok\":true,\"turn_idx\":{d},\"restore_files\":{},\"branch_generation\":{d}}}",
-        .{ turn_idx, restore_files, self.session.branch_generation },
+    const rw = try self.session.rewindToTurnWithFiles(turn_idx, restore_files);
+    self.hub.bumpBranchGeneration(rw.new_branch_generation);
+
+    const msgs_json = try self.session.exportTranscriptMessagesJson(ctx.l0);
+    defer ctx.l0.free(msgs_json);
+
+    var w: std.Io.Writer.Allocating = .init(ctx.l0);
+    defer w.deinit();
+    try w.writer.print(
+        "{{\"ok\":true,\"turn_idx\":{d},\"restore_files\":{},\"restored_count\":{d},\"branch_generation\":{d},\"rewound_prompt\":",
+        .{ turn_idx, restore_files, rw.restored_file_count, rw.new_branch_generation },
     );
-    defer ctx.l0.free(res);
-    try self.hub.recordClientOp(ctx.client_op_id, res);
-    return rpcOk(ctx.l0, ctx.id, res);
+    try std.json.Stringify.encodeJsonString(rw.rewound_prompt, .{}, &w.writer);
+    try w.writer.writeAll(",\"messages\":");
+    try w.writer.writeAll(msgs_json);
+    try w.writer.writeByte('}');
+
+    try self.hub.recordClientOp(ctx.client_op_id, w.written());
+    return rpcOk(ctx.l0, ctx.id, w.written());
 }
 
 fn embeddedServerTask(io: std.Io, l0: std.mem.Allocator, session: *agent.Session, server_fd: std.posix.fd_t) void {
@@ -2364,4 +2383,85 @@ test "Client.pollMessage handles >128KB JSON-RPC lines cleanly over UnixSocketPa
     const msg = (try client.pollMessage()).?;
     defer client.freeMessage(msg);
     try std.testing.expect(msg.raw_json.len > 140 * 1024);
+}
+
+test "RPC session/turns (read-only) and enhanced session/rewind return rewound_prompt, restored_count, and messages" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const sdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "sess_rewind" });
+    defer gpa.free(sdir);
+    try std.Io.Dir.cwd().createDirPath(io, sdir);
+
+    const saved_wal = try std.fs.path.join(gpa, &.{ sdir, "s_700_1.wal" });
+    defer gpa.free(saved_wal);
+    {
+        var w = try store.WalWriter.open(io, saved_wal);
+        defer w.deinit(io);
+        _ = try w.appendBatchFsync(io, gpa, &.{
+            .{ .seq = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"turn one goal\"}" },
+            .{ .seq = 0, .kind = .step_assistant, .turn_id = 1, .payload_json = "{\"content\":\"turn one done\"}" },
+            .{ .seq = 0, .kind = .turn_accepted, .turn_id = 2, .payload_json = "{\"prompt\":\"turn two goal\"}" },
+            .{ .seq = 0, .kind = .step_assistant, .turn_id = 2, .payload_json = "{\"content\":\"turn two done\"}" },
+        });
+    }
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try agent.ExtManager.load(gpa, io, ".zig-cache", true, .{});
+    defer ext.deinit();
+    var reg = try agent.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const session = try agent.Session.create(&allocs, io, .{
+        .sessions_dir = sdir,
+    }, &ext, &reg);
+    defer session.deinit();
+
+    var hub = SubscriptionHub.init(gpa, io, 16);
+    defer hub.deinit();
+
+    var admin: RpcDispatcher = .{ .session = session, .hub = &hub, .role = .admin };
+    var observer: RpcDispatcher = .{ .session = session, .hub = &hub, .role = .observer };
+
+    const sr = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/resume\",\"params\":{\"session_id\":\"s_700_1\"}}");
+    defer gpa.free(sr.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, sr.response_json, "\"resumed\":true") != null);
+
+    // Observer is allowed to call read-only session/turns
+    const obs_turns = try observer.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/turns\",\"params\":{}}");
+    defer gpa.free(obs_turns.response_json);
+    const parsed_turns = try std.json.parseFromSlice(std.json.Value, gpa, obs_turns.response_json, .{});
+    defer parsed_turns.deinit();
+    const turns_arr = parsed_turns.value.object.get("result").?.object.get("turns").?.array.items;
+    try std.testing.expectEqual(@as(usize, 3), turns_arr.len);
+    try std.testing.expectEqual(@as(i64, 0), turns_arr[0].object.get("turn_idx").?.integer);
+    try std.testing.expectEqual(@as(i64, 1), turns_arr[1].object.get("turn_idx").?.integer);
+    try std.testing.expectEqualStrings("turn one goal", turns_arr[1].object.get("prompt").?.string);
+    try std.testing.expectEqual(@as(i64, 2), turns_arr[2].object.get("turn_idx").?.integer);
+    try std.testing.expectEqualStrings("turn two goal", turns_arr[2].object.get("prompt").?.string);
+
+    // Admin rewinds to turn 1 -> captures turn 2 prompt and returns truncated messages array
+    const rw_out = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/rewind\",\"params\":{\"turn_idx\":1,\"restore_files\":false}}");
+    defer gpa.free(rw_out.response_json);
+    const parsed_rw = try std.json.parseFromSlice(std.json.Value, gpa, rw_out.response_json, .{});
+    defer parsed_rw.deinit();
+    const robj = parsed_rw.value.object.get("result").?.object;
+    try std.testing.expect(robj.get("ok").?.bool);
+    try std.testing.expectEqual(@as(i64, 1), robj.get("turn_idx").?.integer);
+    try std.testing.expect(!robj.get("restore_files").?.bool);
+    try std.testing.expectEqual(@as(i64, 0), robj.get("restored_count").?.integer);
+    try std.testing.expectEqual(@as(i64, 1), robj.get("branch_generation").?.integer);
+    try std.testing.expectEqualStrings("turn two goal", robj.get("rewound_prompt").?.string);
+    const msgs = robj.get("messages").?.array.items;
+    var saw_turn1 = false;
+    var saw_turn2 = false;
+    for (msgs) |m| {
+        const content = m.object.get("content").?.string;
+        if (std.mem.eql(u8, content, "turn one goal")) saw_turn1 = true;
+        if (std.mem.eql(u8, content, "turn two goal")) saw_turn2 = true;
+    }
+    try std.testing.expect(saw_turn1);
+    try std.testing.expect(!saw_turn2);
 }
