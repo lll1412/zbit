@@ -1,6 +1,6 @@
-//! ext.zig — §2 全局横切 Trust & Policy 门控基线 + §3-5 扩展钩子/SKILL.md/commands/配置宿主。
+//! ext.zig — §2 全局横切 Policy 门控基线 + §3-5 扩展钩子/SKILL.md/commands/配置宿主。
 //! 边界：只依赖 mem.zig 与 net.zig；绝不依赖 agent.zig 或 tools.zig。
-//! 内存：已冻结信任策略、配置与扩展索引在 L0；按需加载的 SKILL.md 正文注入 L1 尾部。
+//! 内存：已冻结策略、配置与扩展索引在 L0；按需加载的 SKILL.md 正文注入 L1 尾部。
 
 const std = @import("std");
 const mem_mod = @import("mem.zig");
@@ -14,6 +14,7 @@ pub const max_skill_body_bytes: usize = 256 * 1024;
 pub const max_context_file_bytes: usize = 256 * 1024;
 pub const redacted_marker: []const u8 = "sk-***REDACTED***";
 pub const default_endpoint_url: []const u8 = "http://127.0.0.1:8083/v1";
+pub const default_provider_id: []const u8 = "default";
 pub const default_model_alias: []const u8 = "qwen-35b";
 pub const default_context_window: u32 = 262_144;
 pub const default_max_output_tokens: u32 = 32_768;
@@ -43,6 +44,20 @@ pub const EnvPair = struct {
     value: []const u8,
 };
 
+pub const ProviderConfig = struct {
+    id: []const u8,
+    base_url: []const u8,
+    api_key: []const u8 = "",
+    auth: []const u8 = "api_key",
+    source: ConfigSource = .builtin,
+};
+
+pub const ResolvedProviderModel = struct {
+    provider: []const u8,
+    model: []const u8,
+    provider_explicit: bool = false,
+};
+
 pub const ModelProfile = struct {
     alias: []const u8,
     api_model_id: []const u8,
@@ -52,7 +67,7 @@ pub const ModelProfile = struct {
     supports_reasoning_effort: bool = true,
     endpoint: ?[]const u8 = null, // locked: never overridable from project layer
     source: ConfigSource = .builtin,
-    provider_id: []const u8 = "openai",
+    provider_id: []const u8 = default_provider_id,
     default_effort: EffortLevel = .high,
     discovered: bool = false,
 };
@@ -89,9 +104,7 @@ pub const ConfigScalarSpec = struct {
     json_leaf: []const u8,
     group: ConfigFieldGroup,
     always_project_locked: bool = false,
-    untrusted_whitelisted: bool = false,
     permanently_locked: bool = false,
-    untrusted_lock: bool = false,
     bool_on_off: bool = false,
     save_in_global_json: bool = false,
     expose_in_cli_show: bool = false,
@@ -111,7 +124,6 @@ pub const SCALAR_CONFIG_SPECS = [_]ConfigScalarSpec{
         .panel_label = "reasoning effort",
         .json_leaf = "effort",
         .group = .model,
-        .untrusted_whitelisted = true,
         .save_in_global_json = true,
         .expose_in_rpc_flat = true,
         .expose_in_panel = true,
@@ -125,7 +137,7 @@ pub const SCALAR_CONFIG_SPECS = [_]ConfigScalarSpec{
         .panel_label = "permissions",
         .json_leaf = "permission_mode",
         .group = .safety,
-        .untrusted_lock = false,
+        .always_project_locked = true,
         .save_in_global_json = true,
         .expose_in_cli_show = true,
         .expose_in_rpc_flat = true,
@@ -140,7 +152,7 @@ pub const SCALAR_CONFIG_SPECS = [_]ConfigScalarSpec{
         .panel_label = "sandbox",
         .json_leaf = "sandbox",
         .group = .internal,
-        .untrusted_lock = true,
+        .always_project_locked = true,
         .include_in_format_json = true,
     },
     .{
@@ -152,7 +164,6 @@ pub const SCALAR_CONFIG_SPECS = [_]ConfigScalarSpec{
         .json_section = "compaction",
         .json_leaf = "enabled",
         .group = .model,
-        .untrusted_lock = false,
         .bool_on_off = true,
         .save_in_global_json = true,
         .expose_in_cli_show = true,
@@ -166,7 +177,6 @@ pub const SCALAR_CONFIG_SPECS = [_]ConfigScalarSpec{
         .json_section = "compaction",
         .json_leaf = "reserve_tokens",
         .group = .internal,
-        .untrusted_lock = true,
         .unset_supported = false,
     },
     .{
@@ -175,7 +185,6 @@ pub const SCALAR_CONFIG_SPECS = [_]ConfigScalarSpec{
         .json_section = "compaction",
         .json_leaf = "keep_recent_tokens",
         .group = .internal,
-        .untrusted_lock = true,
         .unset_supported = false,
     },
     .{
@@ -187,7 +196,6 @@ pub const SCALAR_CONFIG_SPECS = [_]ConfigScalarSpec{
         .json_section = "input",
         .json_leaf = "running_queue_mode",
         .group = .appearance,
-        .untrusted_whitelisted = true,
         .save_in_global_json = true,
         .expose_in_cli_show = true,
         .expose_in_rpc_flat = true,
@@ -202,7 +210,6 @@ pub const SCALAR_CONFIG_SPECS = [_]ConfigScalarSpec{
         .json_section = "tui",
         .json_leaf = "theme",
         .group = .appearance,
-        .untrusted_whitelisted = true,
         .save_in_global_json = true,
         .expose_in_cli_show = true,
         .expose_in_rpc_flat = true,
@@ -218,7 +225,6 @@ pub const SCALAR_CONFIG_SPECS = [_]ConfigScalarSpec{
         .json_section = "tui",
         .json_leaf = "view",
         .group = .appearance,
-        .untrusted_whitelisted = true,
         .save_in_global_json = true,
         .expose_in_cli_show = true,
         .expose_in_rpc_flat = true,
@@ -233,7 +239,6 @@ pub const SCALAR_CONFIG_SPECS = [_]ConfigScalarSpec{
         .json_section = "tui",
         .json_leaf = "shimmer",
         .group = .appearance,
-        .untrusted_whitelisted = true,
         .bool_on_off = true,
         .save_in_global_json = true,
         .expose_in_cli_show = true,
@@ -247,7 +252,6 @@ pub const SCALAR_CONFIG_SPECS = [_]ConfigScalarSpec{
         .json_section = "tui",
         .json_leaf = "screen_mode",
         .group = .internal,
-        .untrusted_whitelisted = true,
         .save_in_global_json = true,
         .expose_in_rpc_flat = true,
     },
@@ -260,7 +264,6 @@ pub const SCALAR_CONFIG_SPECS = [_]ConfigScalarSpec{
         .json_section = "tui",
         .json_leaf = "mouse",
         .group = .appearance,
-        .untrusted_whitelisted = true,
         .bool_on_off = true,
         .save_in_global_json = true,
         .expose_in_cli_show = true,
@@ -286,7 +289,6 @@ pub const SCALAR_CONFIG_SPECS = [_]ConfigScalarSpec{
         .key = "speculative_enabled",
         .json_leaf = "speculative_enabled",
         .group = .internal,
-        .untrusted_lock = true,
     },
     .{
         .field_name = "hooks_enabled",
@@ -295,7 +297,7 @@ pub const SCALAR_CONFIG_SPECS = [_]ConfigScalarSpec{
         .json_section = "hooks",
         .json_leaf = "enabled",
         .group = .internal,
-        .untrusted_lock = true,
+        .always_project_locked = true,
         .include_in_format_json = true,
         .unset_supported = false,
     },
@@ -306,7 +308,7 @@ pub const SCALAR_CONFIG_SPECS = [_]ConfigScalarSpec{
         .json_section = "mcp",
         .json_leaf = "enabled",
         .group = .internal,
-        .untrusted_lock = true,
+        .always_project_locked = true,
         .include_in_format_json = true,
         .unset_supported = false,
     },
@@ -358,16 +360,17 @@ pub fn parseEnumValue(comptime E: type, raw: []const u8) ?E {
 
 pub const ConfigStore = struct {
     l0: std.mem.Allocator,
-    trusted: bool = false,
     global_config_path: []const u8 = "",
     project_config_path: []const u8 = "",
 
+    active_provider: []const u8 = "",
     model: []const u8 = "",
     endpoint: []const u8 = "",
     api_key: []const u8 = "",
     proxy: ?[]const u8 = null,
     allow_hosts: std.ArrayList([]const u8) = .empty,
     global_deny_tools: std.ArrayList([]const u8) = .empty,
+    providers: std.StringHashMapUnmanaged(ProviderConfig) = .empty,
     models: std.StringHashMapUnmanaged(ModelProfile) = .empty,
 
     effort: EffortLevel = .xhigh,
@@ -390,32 +393,40 @@ pub const ConfigStore = struct {
     provenance: std.StringHashMapUnmanaged(FieldProvenance) = .empty,
     rejections: std.ArrayList(PolicyRejection) = .empty,
 
-    pub fn initDefaults(l0: std.mem.Allocator, trusted: bool) !ConfigStore {
+    pub fn initDefaults(l0: std.mem.Allocator) !ConfigStore {
         var store: ConfigStore = .{
             .l0 = l0,
-            .trusted = trusted,
+            .active_provider = try l0.dupe(u8, default_provider_id),
             .model = try l0.dupe(u8, default_model_alias),
             .endpoint = try l0.dupe(u8, default_endpoint_url),
             .api_key = try l0.dupe(u8, ""),
-            .sandbox = if (trusted) .workspace_write else .read_only,
-            .hooks_enabled = trusted,
+            .sandbox = .workspace_write,
+            .hooks_enabled = true,
             .mcp_enabled = false,
         };
         errdefer store.deinit();
 
         try store.allow_hosts.append(l0, try l0.dupe(u8, "127.0.0.1"));
+        try putProviderOwned(&store, .{
+            .id = default_provider_id,
+            .base_url = default_endpoint_url,
+            .api_key = "",
+            .auth = "api_key",
+            .source = .builtin,
+        });
 
         const builtin_profiles = [_]ModelProfile{
-            .{ .alias = "qwen-35b", .api_model_id = "qwen-35b", .source = .builtin },
-            .{ .alias = "qwen-fn", .api_model_id = "qwen-flash", .source = .builtin },
-            .{ .alias = "qwen-flash", .api_model_id = "qwen-flash", .source = .builtin },
-            .{ .alias = "qwen-27b", .api_model_id = "qwen-27b", .source = .builtin },
-            .{ .alias = "inkling", .api_model_id = "inkling", .source = .builtin },
+            .{ .alias = "qwen-35b", .api_model_id = "qwen-35b", .provider_id = default_provider_id, .source = .builtin },
+            .{ .alias = "qwen-fn", .api_model_id = "qwen-flash", .provider_id = default_provider_id, .source = .builtin },
+            .{ .alias = "qwen-flash", .api_model_id = "qwen-flash", .provider_id = default_provider_id, .source = .builtin },
+            .{ .alias = "qwen-27b", .api_model_id = "qwen-27b", .provider_id = default_provider_id, .source = .builtin },
+            .{ .alias = "inkling", .api_model_id = "inkling", .provider_id = default_provider_id, .source = .builtin },
         };
         for (builtin_profiles) |p| {
             try putModelProfileOwned(&store, p);
         }
 
+        try setProvenance(&store, "provider", .builtin, true);
         try setProvenance(&store, "model", .builtin, false);
         try setProvenance(&store, "llm.endpoint", .builtin, true);
         try setProvenance(&store, "llm.api_key", .builtin, true);
@@ -423,8 +434,7 @@ pub const ConfigStore = struct {
         try setProvenance(&store, "net.allow_hosts", .builtin, true);
         try setProvenance(&store, "deny", .builtin, true);
         inline for (SCALAR_CONFIG_SPECS) |spec| {
-            const locked = spec.always_project_locked or (spec.untrusted_lock and !trusted);
-            try setProvenance(&store, spec.key, .builtin, locked);
+            try setProvenance(&store, spec.key, .builtin, spec.permanently_locked);
         }
 
         return store;
@@ -433,6 +443,7 @@ pub const ConfigStore = struct {
     pub fn deinit(self: *ConfigStore) void {
         if (self.global_config_path.len > 0) self.l0.free(self.global_config_path);
         if (self.project_config_path.len > 0) self.l0.free(self.project_config_path);
+        if (self.active_provider.len > 0) self.l0.free(self.active_provider);
         if (self.model.len > 0) self.l0.free(self.model);
         if (self.endpoint.len > 0) self.l0.free(self.endpoint);
         self.l0.free(self.api_key);
@@ -444,8 +455,15 @@ pub const ConfigStore = struct {
         for (self.global_deny_tools.items) |d| self.l0.free(d);
         self.global_deny_tools.deinit(self.l0);
 
+        var prov_it = self.providers.iterator();
+        while (prov_it.next()) |e| {
+            freeProviderConfig(self.l0, e.value_ptr.*);
+        }
+        self.providers.deinit(self.l0);
+
         var mit = self.models.iterator();
         while (mit.next()) |e| {
+            self.l0.free(e.key_ptr.*);
             freeModelProfile(self.l0, e.value_ptr.*);
         }
         self.models.deinit(self.l0);
@@ -463,7 +481,189 @@ pub const ConfigStore = struct {
         self.rejections.deinit(self.l0);
     }
 
-    /// Apply a single key/value at a given ConfigSource layer enforcing V3-Model 5 locks & untrusted whitelist.
+    pub fn isValidProviderId(id: []const u8) bool {
+        if (id.len == 0 or id.len > 64) return false;
+        for (id) |ch| {
+            if (std.ascii.isAlphanumeric(ch) or ch == '.' or ch == '_' or ch == '-') continue;
+            return false;
+        }
+        return true;
+    }
+
+    pub fn upsertProvider(
+        self: *ConfigStore,
+        raw_id: []const u8,
+        raw_base_url: []const u8,
+        api_key_opt: ?[]const u8,
+        auth_opt: ?[]const u8,
+        source: ConfigSource,
+    ) !void {
+        const id = std.mem.trim(u8, raw_id, " \t\r\n");
+        const base_url = std.mem.trim(u8, raw_base_url, " \t\r\n");
+        if (!isValidProviderId(id) or base_url.len == 0) return error.InvalidConfigValue;
+
+        const existing = self.providers.get(id);
+        if (existing != null and @backingInt(source) < @backingInt(existing.?.source)) {
+            return;
+        }
+
+        const auth = if (auth_opt) |a| blk: {
+            const ta = std.mem.trim(u8, a, " \t\r\n");
+            break :blk if (ta.len > 0) ta else "api_key";
+        } else if (existing) |e| e.auth else "api_key";
+
+        const key_to_use: []const u8 = if (api_key_opt) |ak| blk: {
+            const tk = std.mem.trim(u8, ak, " \t\r\n");
+            if (std.mem.eql(u8, tk, redacted_marker)) {
+                break :blk if (existing) |e| e.api_key else "";
+            }
+            break :blk tk;
+        } else if (existing) |e| e.api_key else "";
+
+        const replacing_builtin_default = source != .builtin and
+            !std.mem.eql(u8, id, default_provider_id) and
+            self.providers.count() == 1 and
+            blk: {
+                if (self.providers.get(default_provider_id)) |dp| {
+                    break :blk dp.source == .builtin and std.mem.eql(u8, self.active_provider, default_provider_id);
+                }
+                break :blk false;
+            };
+
+        const id_tmp = try self.l0.dupe(u8, id);
+        defer self.l0.free(id_tmp);
+        const url_tmp = try self.l0.dupe(u8, base_url);
+        defer self.l0.free(url_tmp);
+        const key_tmp = try self.l0.dupe(u8, key_to_use);
+        defer self.l0.free(key_tmp);
+        const auth_tmp = try self.l0.dupe(u8, auth);
+        defer self.l0.free(auth_tmp);
+
+        try putProviderOwned(self, .{
+            .id = id_tmp,
+            .base_url = url_tmp,
+            .api_key = key_tmp,
+            .auth = auth_tmp,
+            .source = source,
+        });
+
+        if (replacing_builtin_default) {
+            if (self.providers.fetchRemove(default_provider_id)) |old_def| {
+                freeProviderConfig(self.l0, old_def.value);
+            }
+            try migrateBuiltinModelsToProvider(self, id_tmp);
+            const ap_dup = try self.l0.dupe(u8, id_tmp);
+            if (self.active_provider.len > 0) self.l0.free(self.active_provider);
+            self.active_provider = ap_dup;
+            try setProvenance(self, "provider", source, true);
+        }
+
+        if (std.mem.eql(u8, self.active_provider, id_tmp)) {
+            try syncActiveEndpointAndKeyFromProvider(self, id_tmp, source);
+        }
+    }
+
+    pub fn selectProvider(self: *ConfigStore, raw_id: []const u8, source: ConfigSource) !void {
+        const id = std.mem.trim(u8, raw_id, " \t\r\n");
+        if (!self.providers.contains(id)) return error.ProviderNotFound;
+        if (source == .project) {
+            try recordRejection(self, "provider", source, "Locked by V3-Model 5: project layer cannot switch provider");
+            return error.PolicyLocked;
+        }
+        if (self.provenance.get("provider")) |prov| {
+            if (@backingInt(source) < @backingInt(prov.source)) return;
+        }
+        const ap_dup = try self.l0.dupe(u8, id);
+        if (self.active_provider.len > 0) self.l0.free(self.active_provider);
+        self.active_provider = ap_dup;
+        try setProvenance(self, "provider", source, true);
+        try syncActiveEndpointAndKeyFromProvider(self, id, source);
+    }
+
+    pub fn removeProvider(self: *ConfigStore, raw_id: []const u8) !void {
+        const id = std.mem.trim(u8, raw_id, " \t\r\n");
+        if (!self.providers.contains(id)) return error.ProviderNotFound;
+        if (self.providers.count() <= 1) return error.CannotRemoveLastProvider;
+
+        self.clearDiscoveredModelsForProvider(id);
+        // Remove any configured models bound strictly to this provider
+        var mkeys: std.ArrayList([]const u8) = .empty;
+        defer mkeys.deinit(self.l0);
+        var mit = self.models.iterator();
+        while (mit.next()) |e| {
+            if (std.mem.eql(u8, e.value_ptr.provider_id, id)) {
+                mkeys.append(self.l0, e.key_ptr.*) catch {};
+            }
+        }
+        for (mkeys.items) |mk| {
+            if (self.models.fetchRemove(mk)) |old| {
+                self.l0.free(old.key);
+                freeModelProfile(self.l0, old.value);
+            }
+        }
+
+        const was_active = std.mem.eql(u8, self.active_provider, id);
+        if (self.providers.fetchRemove(id)) |old_p| {
+            freeProviderConfig(self.l0, old_p.value);
+        }
+
+        if (was_active) {
+            const ids = try self.listProviderIdsAlloc(self.l0);
+            defer self.l0.free(ids);
+            if (ids.len > 0) {
+                try self.selectProvider(ids[0], .cli);
+            }
+        }
+    }
+
+    pub fn getProvider(self: *const ConfigStore, id: []const u8) ?ProviderConfig {
+        return self.providers.get(id);
+    }
+
+    pub fn activeProviderConfig(self: *const ConfigStore) ?ProviderConfig {
+        return self.providers.get(self.active_provider);
+    }
+
+    /// Returned outer slice is owned_transfer; elements point into `self.providers`.
+    pub fn listProviderIdsAlloc(self: *const ConfigStore, alloc: std.mem.Allocator) ![][]const u8 {
+        var list: std.ArrayList([]const u8) = .empty;
+        errdefer list.deinit(alloc);
+        var it = self.providers.iterator();
+        while (it.next()) |e| {
+            try list.append(alloc, e.key_ptr.*);
+        }
+        std.mem.sort([]const u8, list.items, {}, struct {
+            fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+                return std.mem.order(u8, a, b) == .lt;
+            }
+        }.lessThan);
+        return list.toOwnedSlice(alloc);
+    }
+
+    /// Slash-safe parser: splits `provider/model` ONLY when the first `/` prefix is a registered provider id.
+    /// Thus model IDs like `openai/gpt-6.2-astra` remain intact under the active provider.
+    pub fn resolveProviderModel(self: *const ConfigStore, raw_spec: []const u8) ResolvedProviderModel {
+        const trimmed = std.mem.trim(u8, raw_spec, " \t\r\n");
+        if (std.mem.indexOfScalar(u8, trimmed, '/')) |slash_idx| {
+            if (slash_idx > 0 and slash_idx + 1 < trimmed.len) {
+                const candidate_prov = trimmed[0..slash_idx];
+                if (self.providers.getKey(candidate_prov)) |stored_id| {
+                    return .{
+                        .provider = stored_id,
+                        .model = trimmed[slash_idx + 1 ..],
+                        .provider_explicit = true,
+                    };
+                }
+            }
+        }
+        return .{
+            .provider = self.active_provider,
+            .model = trimmed,
+            .provider_explicit = false,
+        };
+    }
+
+    /// Apply a single key/value at a given ConfigSource layer enforcing V3-Model 5 always-locked project protections.
     pub fn setKey(self: *ConfigStore, raw_key: []const u8, value: []const u8, source: ConfigSource) !void {
         const key = canonicalConfigKey(raw_key);
 
@@ -484,10 +684,6 @@ pub const ConfigStore = struct {
                 try recordRejection(self, key, source, "Locked by V3-Model 5: project layer cannot override security-critical key");
                 return error.PolicyLocked;
             }
-            if (!self.trusted and !isUntrustedProjectWhitelisted(key)) {
-                try recordRejection(self, key, source, "Blocked by V3-Model 5: untrusted workspace config whitelist violation");
-                return error.PolicyLocked;
-            }
         }
 
         // Enforce layer precedence (lower precedence never overwrites higher precedence)
@@ -497,8 +693,16 @@ pub const ConfigStore = struct {
             }
         }
 
-        if (std.mem.eql(u8, key, "model")) {
-            const dup = try self.l0.dupe(u8, value);
+        if (std.mem.eql(u8, key, "provider")) {
+            try self.selectProvider(value, source);
+            return;
+        } else if (std.mem.eql(u8, key, "model")) {
+            const resolved = self.resolveProviderModel(value);
+            if (resolved.provider_explicit and source != .project and !std.mem.eql(u8, resolved.provider, self.active_provider)) {
+                try self.selectProvider(resolved.provider, source);
+            }
+            const model_str = if (resolved.provider_explicit and source != .project) resolved.model else value;
+            const dup = try self.l0.dupe(u8, model_str);
             if (self.model.len > 0) self.l0.free(self.model);
             self.model = dup;
             try setProvenance(self, key, source, false);
@@ -508,12 +712,26 @@ pub const ConfigStore = struct {
             if (self.endpoint.len > 0) self.l0.free(self.endpoint);
             self.endpoint = dup;
             try setProvenance(self, key, source, true);
+            if (source == .global or source == .builtin) {
+                if (self.providers.getPtr(self.active_provider)) |p| {
+                    self.l0.free(p.base_url);
+                    p.base_url = try self.l0.dupe(u8, value);
+                    if (@backingInt(source) > @backingInt(p.source)) p.source = source;
+                }
+            }
             return;
         } else if (std.mem.eql(u8, key, "llm.api_key")) {
             const dup = try self.l0.dupe(u8, value);
             self.l0.free(self.api_key);
             self.api_key = dup;
             try setProvenance(self, key, source, true);
+            if (source == .global or source == .builtin) {
+                if (self.providers.getPtr(self.active_provider)) |p| {
+                    self.l0.free(p.api_key);
+                    p.api_key = try self.l0.dupe(u8, value);
+                    if (@backingInt(source) > @backingInt(p.source)) p.source = source;
+                }
+            }
             return;
         } else if (std.mem.eql(u8, key, "llm.proxy")) {
             if (self.proxy) |old| self.l0.free(old);
@@ -543,12 +761,6 @@ pub const ConfigStore = struct {
                 switch (@typeInfo(FieldT)) {
                     .@"enum" => {
                         const parsed = parseEnumValue(FieldT, value) orelse return error.InvalidConfigValue;
-                        if (comptime std.mem.eql(u8, spec.field_name, "sandbox")) {
-                            if (!self.trusted and source != .cli and parsed != .read_only) {
-                                try recordRejection(self, key, source, "Untrusted workspace forces sandbox=read_only");
-                                return error.PolicyLocked;
-                            }
-                        }
                         @field(self, spec.field_name) = parsed;
                         if (comptime std.mem.eql(u8, spec.field_name, "permission_mode")) {
                             self.sandbox = if (parsed == .full_access) .full else .workspace_write;
@@ -562,8 +774,7 @@ pub const ConfigStore = struct {
                     },
                     else => @compileError("unsupported scalar config field type"),
                 }
-                const locked = spec.always_project_locked or (spec.untrusted_lock and !self.trusted);
-                try setProvenance(self, spec.key, source, locked);
+                try setProvenance(self, spec.key, source, spec.permanently_locked);
                 return;
             }
         }
@@ -580,11 +791,19 @@ pub const ConfigStore = struct {
         } else if (std.mem.eql(u8, key, "llm.endpoint")) {
             if (self.endpoint.len > 0) self.l0.free(self.endpoint);
             self.endpoint = try self.l0.dupe(u8, default_endpoint_url);
+            if (self.providers.getPtr(self.active_provider)) |p| {
+                self.l0.free(p.base_url);
+                p.base_url = try self.l0.dupe(u8, default_endpoint_url);
+            }
             try setProvenance(self, key, .builtin, true);
             return;
         } else if (std.mem.eql(u8, key, "llm.api_key")) {
             self.l0.free(self.api_key);
             self.api_key = try self.l0.dupe(u8, "");
+            if (self.providers.getPtr(self.active_provider)) |p| {
+                self.l0.free(p.api_key);
+                p.api_key = try self.l0.dupe(u8, "");
+            }
             try setProvenance(self, key, .builtin, true);
             return;
         } else if (std.mem.eql(u8, key, "llm.proxy")) {
@@ -600,12 +819,11 @@ pub const ConfigStore = struct {
                 if (spec.permanently_locked) return error.PolicyLocked;
                 if (!spec.unset_supported) return error.UnknownConfigKey;
                 if (comptime std.mem.eql(u8, spec.field_name, "sandbox")) {
-                    self.sandbox = if (self.trusted) .workspace_write else .read_only;
+                    self.sandbox = .workspace_write;
                 } else {
                     @field(self, spec.field_name) = @field(defaults, spec.field_name);
                 }
-                const locked = spec.always_project_locked or (spec.untrusted_lock and !self.trusted);
-                try setProvenance(self, spec.key, .builtin, locked);
+                try setProvenance(self, spec.key, .builtin, spec.permanently_locked);
                 return;
             }
         }
@@ -628,6 +846,12 @@ pub const ConfigStore = struct {
     pub fn applyEnvPairs(self: *ConfigStore, pairs: []const EnvPair) !void {
         var saw_zbit_key = false;
         var saw_zbit_ep = false;
+        for (pairs) |pair| {
+            if (pair.value.len == 0) continue;
+            if (std.mem.eql(u8, pair.key, "ZBIT_PROVIDER")) {
+                self.selectProvider(pair.value, .env) catch {};
+            }
+        }
         for (pairs) |pair| {
             if (pair.value.len == 0) continue;
             if (std.mem.eql(u8, pair.key, "ZBIT_API_KEY")) {
@@ -660,24 +884,30 @@ pub const ConfigStore = struct {
         }
     }
 
-    pub fn clearDiscoveredModels(self: *ConfigStore) void {
+    pub fn clearDiscoveredModelsForProvider(self: *ConfigStore, provider_id: []const u8) void {
         var to_remove: std.ArrayList([]const u8) = .empty;
         defer to_remove.deinit(self.l0);
         var it = self.models.iterator();
         while (it.next()) |e| {
-            if (e.value_ptr.discovered) {
+            if (e.value_ptr.discovered and std.mem.eql(u8, e.value_ptr.provider_id, provider_id)) {
                 to_remove.append(self.l0, e.key_ptr.*) catch {};
             }
         }
         for (to_remove.items) |k| {
             if (self.models.fetchRemove(k)) |old| {
+                self.l0.free(old.key);
                 freeModelProfile(self.l0, old.value);
             }
         }
     }
 
-    pub fn upsertDiscoveredModel(
+    pub fn clearDiscoveredModels(self: *ConfigStore) void {
+        self.clearDiscoveredModelsForProvider(self.active_provider);
+    }
+
+    pub fn upsertDiscoveredModelForProvider(
         self: *ConfigStore,
+        provider_id: []const u8,
         id: []const u8,
         context_window: u32,
         max_output_tokens: u32,
@@ -693,10 +923,28 @@ pub const ConfigStore = struct {
             .supports_vision = supports_vision,
             .supports_reasoning_effort = supports_reasoning,
             .source = .global,
-            .provider_id = "openai",
+            .provider_id = provider_id,
             .default_effort = default_eff,
             .discovered = true,
         });
+    }
+
+    pub fn upsertDiscoveredModel(
+        self: *ConfigStore,
+        id: []const u8,
+        context_window: u32,
+        max_output_tokens: u32,
+        supports_vision: bool,
+        supports_reasoning: bool,
+    ) !void {
+        try self.upsertDiscoveredModelForProvider(
+            self.active_provider,
+            id,
+            context_window,
+            max_output_tokens,
+            supports_vision,
+            supports_reasoning,
+        );
     }
 
     fn shouldPersistScalar(self: *const ConfigStore, existing_root: ?std.json.ObjectMap, comptime spec: ConfigScalarSpec) bool {
@@ -735,34 +983,49 @@ pub const ConfigStore = struct {
         var w: std.Io.Writer.Allocating = .init(self.l0);
         defer w.deinit();
 
-        // 1. provider section (preserve non-secret extra keys like custom auth fields)
-        try w.writer.writeAll("{\"provider\":{\"auth\":");
-        const existing_auth: []const u8 = if (existing_root) |er| blk: {
-            if (er.get("provider")) |pv| if (pv == .object) {
-                if (pv.object.get("auth")) |av| if (av == .string and av.string.len > 0) break :blk av.string;
-            };
-            break :blk "api_key";
-        } else "api_key";
-        try std.json.Stringify.encodeJsonString(existing_auth, .{}, &w.writer);
-        try w.writer.writeAll(",\"base_url\":");
-        try std.json.Stringify.encodeJsonString(self.endpoint, .{}, &w.writer);
-        if (existing_root) |er| {
-            if (er.get("provider")) |pv| if (pv == .object) {
-                var pit = pv.object.iterator();
-                while (pit.next()) |pe| {
-                    const k = pe.key_ptr.*;
-                    if (std.mem.eql(u8, k, "auth") or std.mem.eql(u8, k, "base_url") or std.mem.eql(u8, k, "api_key")) continue;
-                    try w.writer.writeByte(',');
-                    try std.json.Stringify.encodeJsonString(k, .{}, &w.writer);
-                    try w.writer.writeByte(':');
-                    const enc = try std.json.Stringify.valueAlloc(self.l0, pe.value_ptr.*, .{});
-                    defer self.l0.free(enc);
-                    try w.writer.writeAll(enc);
-                }
-            };
-        }
-        try w.writer.writeAll("},\"model\":");
+        // 1. Multi-provider active pointer + providers map (preserve extra non-secret fields per provider)
+        try w.writer.writeAll("{\"provider\":");
+        try std.json.Stringify.encodeJsonString(self.active_provider, .{}, &w.writer);
+        try w.writer.writeAll(",\"model\":");
         try std.json.Stringify.encodeJsonString(self.model, .{}, &w.writer);
+        try w.writer.writeAll(",\"providers\":{");
+        const prov_ids = try self.listProviderIdsAlloc(self.l0);
+        defer self.l0.free(prov_ids);
+        for (prov_ids, 0..) |pid, pi| {
+            if (pi > 0) try w.writer.writeByte(',');
+            const p = self.providers.get(pid).?;
+            try std.json.Stringify.encodeJsonString(pid, .{}, &w.writer);
+            try w.writer.writeAll(":{\"auth\":");
+            try std.json.Stringify.encodeJsonString(p.auth, .{}, &w.writer);
+            try w.writer.writeAll(",\"base_url\":");
+            try std.json.Stringify.encodeJsonString(p.base_url, .{}, &w.writer);
+            if (existing_root) |er| {
+                const extra_obj: ?std.json.ObjectMap = blk: {
+                    if (er.get("providers")) |psv| if (psv == .object) {
+                        if (psv.object.get(pid)) |pv| if (pv == .object) break :blk pv.object;
+                    };
+                    if (std.mem.eql(u8, pid, self.active_provider)) {
+                        if (er.get("provider")) |pv| if (pv == .object) break :blk pv.object;
+                    }
+                    break :blk null;
+                };
+                if (extra_obj) |pobj| {
+                    var pit = pobj.iterator();
+                    while (pit.next()) |pe| {
+                        const k = pe.key_ptr.*;
+                        if (std.mem.eql(u8, k, "auth") or std.mem.eql(u8, k, "base_url") or std.mem.eql(u8, k, "api_key")) continue;
+                        try w.writer.writeByte(',');
+                        try std.json.Stringify.encodeJsonString(k, .{}, &w.writer);
+                        try w.writer.writeByte(':');
+                        const enc = try std.json.Stringify.valueAlloc(self.l0, pe.value_ptr.*, .{});
+                        defer self.l0.free(enc);
+                        try w.writer.writeAll(enc);
+                    }
+                }
+            }
+            try w.writer.writeByte('}');
+        }
+        try w.writer.writeByte('}');
 
         // 2. Top-level managed scalar keys (only non-builtin or already present in config.json)
         inline for (SCALAR_CONFIG_SPECS) |spec| {
@@ -818,6 +1081,7 @@ pub const ConfigStore = struct {
             while (rit.next()) |re| {
                 const k = re.key_ptr.*;
                 if (std.mem.eql(u8, k, "provider") or
+                    std.mem.eql(u8, k, "providers") or
                     std.mem.eql(u8, k, "model") or
                     std.mem.eql(u8, k, "tui") or
                     std.mem.eql(u8, k, "input") or
@@ -843,27 +1107,67 @@ pub const ConfigStore = struct {
         try w.writer.writeAll("}\n");
         try writeAtomicTextFile(io, self.global_config_path, w.written(), false);
 
-        if (self.api_key.len > 0) {
-            if (std.fs.path.dirname(self.global_config_path)) |dir_path| {
-                const cred_path = try std.fs.path.join(self.l0, &.{ dir_path, "credentials.json" });
-                defer self.l0.free(cred_path);
-                var cw: std.Io.Writer.Allocating = .init(self.l0);
-                defer cw.deinit();
-                try cw.writer.writeAll("{\"api_key\":");
-                try std.json.Stringify.encodeJsonString(self.api_key, .{}, &cw.writer);
-                try cw.writer.writeAll("}\n");
+        if (std.fs.path.dirname(self.global_config_path)) |dir_path| {
+            const cred_path = try std.fs.path.join(self.l0, &.{ dir_path, "credentials.json" });
+            defer self.l0.free(cred_path);
+            var any_key = false;
+            var cw: std.Io.Writer.Allocating = .init(self.l0);
+            defer cw.deinit();
+            try cw.writer.writeAll("{\"providers\":{");
+            var first_cred = true;
+            for (prov_ids) |pid| {
+                const p = self.providers.get(pid).?;
+                if (p.api_key.len == 0) continue;
+                any_key = true;
+                if (!first_cred) try cw.writer.writeByte(',');
+                first_cred = false;
+                try std.json.Stringify.encodeJsonString(pid, .{}, &cw.writer);
+                try cw.writer.writeAll(":{\"api_key\":");
+                try std.json.Stringify.encodeJsonString(p.api_key, .{}, &cw.writer);
+                try cw.writer.writeByte('}');
+            }
+            try cw.writer.writeAll("}}\n");
+            const cred_exists = if (std.Io.Dir.cwd().access(io, cred_path, .{})) |_| true else |_| false;
+            if (any_key or cred_exists) {
                 try writeAtomicTextFile(io, cred_path, cw.written(), true);
             }
         }
     }
 
+    pub fn getModelProfileForProvider(self: *const ConfigStore, provider_id: []const u8, alias_or_id: []const u8) ?ModelProfile {
+        var key_buf: [256]u8 = undefined;
+        if (provider_id.len + 1 + alias_or_id.len <= key_buf.len) {
+            const ckey = std.fmt.bufPrint(&key_buf, "{s}/{s}", .{ provider_id, alias_or_id }) catch "";
+            if (ckey.len > 0) {
+                if (self.models.get(ckey)) |p| return p;
+            }
+        } else {
+            const ckey = self.l0.print("{s}/{s}", .{ provider_id, alias_or_id }) catch null;
+            if (ckey) |k| {
+                defer self.l0.free(k);
+                if (self.models.get(k)) |p| return p;
+            }
+        }
+        var it = self.models.iterator();
+        while (it.next()) |e| {
+            const p = e.value_ptr.*;
+            if (std.mem.eql(u8, p.provider_id, provider_id) and
+                (std.mem.eql(u8, p.alias, alias_or_id) or std.mem.eql(u8, p.api_model_id, alias_or_id)))
+            {
+                return p;
+            }
+        }
+        return null;
+    }
+
     /// Lookup active ModelProfile (immutable_shared until ConfigStore.deinit).
     pub fn activeModelProfile(self: *const ConfigStore) ?ModelProfile {
-        return self.models.get(self.model);
+        return self.getModelProfileForProvider(self.active_provider, self.model);
     }
 
     pub fn getModelProfile(self: *const ConfigStore, alias: []const u8) ?ModelProfile {
-        return self.models.get(alias);
+        const res = self.resolveProviderModel(alias);
+        return self.getModelProfileForProvider(res.provider, res.model);
     }
 
     /// Effective endpoint (model profile endpoint if set by trusted non-project layer, else llm.endpoint).
@@ -879,6 +1183,7 @@ pub const ConfigStore = struct {
     /// Read single config key as string (owned_transfer; automatically redacts api_key).
     pub fn getAlloc(self: *const ConfigStore, alloc: std.mem.Allocator, raw_key: []const u8) !?[]u8 {
         const key = canonicalConfigKey(raw_key);
+        if (std.mem.eql(u8, key, "provider")) return try alloc.dupe(u8, self.active_provider);
         if (std.mem.eql(u8, key, "model")) return try alloc.dupe(u8, self.model);
         if (std.mem.eql(u8, key, "llm.endpoint")) return try alloc.dupe(u8, self.effectiveEndpoint());
         if (std.mem.eql(u8, key, "llm.api_key")) {
@@ -924,7 +1229,7 @@ pub const ConfigStore = struct {
 
     /// Human-readable table for `zbit config list` (owned_transfer).
     pub fn formatSummaryAlloc(self: *const ConfigStore, alloc: std.mem.Allocator) ![]u8 {
-        const prefix_keys = [_][]const u8{ "model", "llm.endpoint", "llm.api_key" };
+        const prefix_keys = [_][]const u8{ "provider", "model", "llm.endpoint", "llm.api_key" };
         var w: std.Io.Writer.Allocating = .init(alloc);
         errdefer w.deinit();
         inline for (prefix_keys) |k| {
@@ -968,8 +1273,8 @@ pub const ConfigStore = struct {
     pub fn formatJsonAlloc(self: *const ConfigStore, alloc: std.mem.Allocator) ![]u8 {
         var w: std.Io.Writer.Allocating = .init(alloc);
         errdefer w.deinit();
-        try w.writer.writeAll("{\"trusted\":");
-        try w.writer.writeAll(if (self.trusted) "true" else "false");
+        try w.writer.writeAll("{\"provider\":");
+        try std.json.Stringify.encodeJsonString(self.active_provider, .{}, &w.writer);
         try w.writer.writeAll(",\"model\":");
         try std.json.Stringify.encodeJsonString(self.model, .{}, &w.writer);
         try w.writer.writeAll(",\"endpoint\":");
@@ -1051,201 +1356,6 @@ pub const ConfigStore = struct {
             if (matchGlob(denied, tool_name)) return true;
         }
         return false;
-    }
-};
-
-pub const TrustRecord = struct {
-    canonical_path: []const u8,
-    content_sha256: []const u8, // 64-char hex or ""
-    trusted: bool,
-    revoked: bool,
-    generation: u64 = 1,
-};
-
-pub const TrustStore = struct {
-    l0: std.mem.Allocator,
-    path: []const u8,
-    records: std.ArrayList(TrustRecord) = .empty,
-
-    /// Load persisted `trust.json` if present; missing file initializes an empty store.
-    pub fn load(l0: std.mem.Allocator, io: std.Io, path: []const u8) !TrustStore {
-        var store: TrustStore = .{
-            .l0 = l0,
-            .path = try l0.dupe(u8, path),
-        };
-        errdefer store.deinit();
-
-        const raw = std.Io.Dir.cwd().readFileAlloc(io, path, l0, .limited(1024 * 1024)) catch |err| switch (err) {
-            error.FileNotFound => return store,
-            else => return err,
-        };
-        defer l0.free(raw);
-
-        const parsed = std.json.parseFromSlice(std.json.Value, l0, raw, .{
-            .ignore_unknown_fields = true,
-        }) catch return error.InvalidTrustStore;
-        defer parsed.deinit();
-
-        if (parsed.value != .object) return error.InvalidTrustStore;
-        if (parsed.value.object.get("records")) |recs_val| {
-            if (recs_val == .array) {
-                for (recs_val.array.items) |item| {
-                    if (item != .object) continue;
-                    const obj = item.object;
-                    const cp = getJsonStr(obj, "canonical_path") orelse continue;
-                    const sha = getJsonStr(obj, "content_sha256") orelse "";
-                    const tr = getJsonBool(obj, "trusted") orelse false;
-                    const rv = getJsonBool(obj, "revoked") orelse false;
-                    const gen: u64 = if (obj.get("generation")) |gv|
-                        if (gv == .integer and gv.integer >= 0) @intCast(gv.integer) else 1
-                    else
-                        1;
-
-                    const norm = try normalizePathAlloc(l0, cp);
-                    errdefer l0.free(norm);
-                    const sha_dup = try l0.dupe(u8, sha);
-                    errdefer l0.free(sha_dup);
-
-                    try store.records.append(l0, .{
-                        .canonical_path = norm,
-                        .content_sha256 = sha_dup,
-                        .trusted = tr,
-                        .revoked = rv,
-                        .generation = gen,
-                    });
-                }
-            }
-        }
-        return store;
-    }
-
-    pub fn deinit(self: *TrustStore) void {
-        self.l0.free(self.path);
-        for (self.records.items) |rec| {
-            self.l0.free(rec.canonical_path);
-            self.l0.free(rec.content_sha256);
-        }
-        self.records.deinit(self.l0);
-    }
-
-    /// Grant trust for `dir_path` (bound to optional `content_sha256`) and atomically persist.
-    pub fn trust(self: *TrustStore, io: std.Io, dir_path: []const u8, content_sha256: ?[]const u8) !void {
-        const norm = try normalizePathAlloc(self.l0, dir_path);
-        defer self.l0.free(norm);
-        const sha = content_sha256 orelse "";
-
-        for (self.records.items) |*rec| {
-            if (std.mem.eql(u8, rec.canonical_path, norm)) {
-                const new_sha = try self.l0.dupe(u8, sha);
-                self.l0.free(rec.content_sha256);
-                rec.content_sha256 = new_sha;
-                rec.trusted = true;
-                rec.revoked = false;
-                rec.generation += 1;
-                try persistTrustStore(self, io);
-                return;
-            }
-        }
-
-        const cp_owned = try self.l0.dupe(u8, norm);
-        errdefer self.l0.free(cp_owned);
-        const sha_owned = try self.l0.dupe(u8, sha);
-        errdefer self.l0.free(sha_owned);
-
-        try self.records.append(self.l0, .{
-            .canonical_path = cp_owned,
-            .content_sha256 = sha_owned,
-            .trusted = true,
-            .revoked = false,
-            .generation = 1,
-        });
-        try persistTrustStore(self, io);
-    }
-
-    /// Explicitly revoke trust for `dir_path` (tombstoned so `--resume` NEVER resurrects it) and atomically persist.
-    pub fn revoke(self: *TrustStore, io: std.Io, dir_path: []const u8) !void {
-        const norm = try normalizePathAlloc(self.l0, dir_path);
-        defer self.l0.free(norm);
-
-        for (self.records.items) |*rec| {
-            if (std.mem.eql(u8, rec.canonical_path, norm)) {
-                rec.trusted = false;
-                rec.revoked = true;
-                rec.generation += 1;
-                try persistTrustStore(self, io);
-                return;
-            }
-        }
-
-        const cp_owned = try self.l0.dupe(u8, norm);
-        errdefer self.l0.free(cp_owned);
-        const sha_owned = try self.l0.dupe(u8, "");
-        errdefer self.l0.free(sha_owned);
-
-        try self.records.append(self.l0, .{
-            .canonical_path = cp_owned,
-            .content_sha256 = sha_owned,
-            .trusted = false,
-            .revoked = true,
-            .generation = 1,
-        });
-        try persistTrustStore(self, io);
-    }
-
-    /// Live trust check: returns false if unknown, revoked, or content SHA-256 changed (V3-Model 5).
-    pub fn isTrusted(self: *const TrustStore, dir_path: []const u8, current_content_sha256: ?[]const u8) bool {
-        var norm_buf: [4096]u8 = undefined;
-        const norm = normalizePathInto(dir_path, &norm_buf);
-
-        for (self.records.items) |rec| {
-            if (std.mem.eql(u8, rec.canonical_path, norm)) {
-                if (rec.revoked or !rec.trusted) return false;
-                if (current_content_sha256) |cur_sha| {
-                    if (rec.content_sha256.len > 0 and !std.mem.eql(u8, rec.content_sha256, cur_sha)) {
-                        return false;
-                    }
-                }
-                return true;
-            }
-        }
-        return false;
-    }
-
-    /// V3-Model 5 / P1-9 `--resume` gate: live trust ALWAYS overrides historical WAL trust state.
-    pub fn resolveResumeTrust(
-        self: *const TrustStore,
-        dir_path: []const u8,
-        current_content_sha256: ?[]const u8,
-        wal_was_trusted: bool,
-    ) bool {
-        _ = wal_was_trusted;
-        return self.isTrusted(dir_path, current_content_sha256);
-    }
-
-    /// Deterministic SHA-256 hex digest over `.zbit/{config,hooks,mcp}.json` for tamper detection.
-    pub fn computeDirHash(io: std.Io, alloc: std.mem.Allocator, dir_path: []const u8) ![64]u8 {
-        const tracked = [_][]const u8{
-            ".zbit/config.json",
-            ".zbit/hooks.json",
-            ".zbit/mcp.json",
-        };
-        var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-        for (tracked) |rel| {
-            const full = try std.fs.path.join(alloc, &.{ dir_path, rel });
-            defer alloc.free(full);
-            hasher.update(rel);
-            hasher.update(&.{0});
-            if (std.Io.Dir.cwd().readFileAlloc(io, full, alloc, .limited(512 * 1024))) |data| {
-                defer alloc.free(data);
-                hasher.update(data);
-            } else |_| {
-                hasher.update("<absent>");
-            }
-            hasher.update(&.{0});
-        }
-        var digest: [32]u8 = undefined;
-        hasher.final(&digest);
-        return std.fmt.bytesToHex(digest, .lower);
     }
 };
 
@@ -1344,13 +1454,11 @@ pub fn redactSecrets(alloc: std.mem.Allocator, input: []const u8, extra_secrets:
 }
 
 /// Deterministic parent -> child AGENTS.md / ZBIT.md loader (owned_transfer; empty string if none).
-/// Untrusted workspaces ignore project-local AGENTS.md / ZBIT.md and only read optional `global_dir`.
 pub fn loadProjectContext(
     l0: std.mem.Allocator,
     io: std.Io,
     cwd: []const u8,
     global_dir: ?[]const u8,
-    trusted: bool,
 ) ![]u8 {
     var w: std.Io.Writer.Allocating = .init(l0);
     errdefer w.deinit();
@@ -1369,8 +1477,8 @@ pub fn loadProjectContext(
         }
     }
 
-    // 2. Trusted repo parent -> child chain down to cwd
-    if (trusted and cwd.len > 0) {
+    // 2. Repo parent -> child chain down to cwd
+    if (cwd.len > 0) {
         var chain: std.ArrayList([]const u8) = .empty;
         defer {
             for (chain.items) |d| l0.free(d);
@@ -1393,7 +1501,6 @@ pub fn loadMemoryIndex(
     io: std.Io,
     cwd: []const u8,
     global_dir: ?[]const u8,
-    trusted: bool,
 ) ![]u8 {
     var raw_combined: std.Io.Writer.Allocating = .init(l0);
     defer raw_combined.deinit();
@@ -1414,8 +1521,8 @@ pub fn loadMemoryIndex(
         }
     }
 
-    // 2. Trusted project .zbit/MEMORY.md (and repo root .zbit/MEMORY.md if different)
-    if (trusted and cwd.len > 0) {
+    // 2. Project .zbit/MEMORY.md (and repo root .zbit/MEMORY.md if different)
+    if (cwd.len > 0) {
         const repo_root = try findRepoRootAlloc(l0, io, cwd);
         defer l0.free(repo_root);
 
@@ -1502,7 +1609,7 @@ pub const RuleHook = struct {
 };
 
 pub const CliOverrides = struct {
-    explicit_trust: ?bool = null,
+    provider: ?[]const u8 = null,
     endpoint_override: ?[]const u8 = null,
     model: ?[]const u8 = null,
     effort: ?EffortLevel = null,
@@ -1534,7 +1641,6 @@ pub const CommandEntry = struct {
 
 pub const ExtManager = struct {
     l0: std.mem.Allocator,
-    trusted: bool,
     cwd: []const u8,
     global_dir: []const u8 = "",
     home_dir: []const u8 = "",
@@ -1544,9 +1650,8 @@ pub const ExtManager = struct {
     skills: std.ArrayList(SkillEntry) = .empty,
     commands: std.ArrayList(CommandEntry) = .empty,
 
-    /// 必须在最小握手与目录信任判定完成后调用；未信任工作区严格禁用仓库危险扩展与钩子。
-    pub fn load(l0: std.mem.Allocator, io: std.Io, cwd: []const u8, trusted: bool, cli_cfg: CliOverrides) !ExtManager {
-        const eff_trust = cli_cfg.explicit_trust orelse trusted;
+    /// 加载分层配置、策略基线与扩展索引。
+    pub fn load(l0: std.mem.Allocator, io: std.Io, cwd: []const u8, cli_cfg: CliOverrides) !ExtManager {
         const owned_cwd = try normalizePathAlloc(l0, cwd);
         errdefer l0.free(owned_cwd);
 
@@ -1562,7 +1667,7 @@ pub const ExtManager = struct {
             try l0.dupe(u8, "");
         errdefer l0.free(owned_global);
 
-        var cfg = try ConfigStore.initDefaults(l0, eff_trust);
+        var cfg = try ConfigStore.initDefaults(l0);
         errdefer cfg.deinit();
 
         // Layer 4 -> Global config.json (and credentials.json)
@@ -1581,7 +1686,7 @@ pub const ExtManager = struct {
             }
         }
 
-        // Layer 3 -> Project .zbit/config.json (always filtered by V3-Model 5 locks + untrusted whitelist)
+        // Layer 3 -> Project .zbit/config.json (always filtered by V3-Model 5 always_project_locked keys)
         if (owned_cwd.len > 0) {
             const pcfg_path = try std.fs.path.join(l0, &.{ owned_cwd, ".zbit", "config.json" });
             cfg.project_config_path = pcfg_path;
@@ -1597,8 +1702,20 @@ pub const ExtManager = struct {
         }
 
         // Layer 1 -> CLI overrides (highest priority)
+        if (cli_cfg.provider) |prov| {
+            try cfg.selectProvider(prov, .cli);
+        } else if (cli_cfg.model) |m| {
+            const resolved = cfg.resolveProviderModel(m);
+            if (resolved.provider_explicit and !std.mem.eql(u8, resolved.provider, cfg.active_provider)) {
+                try cfg.selectProvider(resolved.provider, .cli);
+            }
+        }
         if (cli_cfg.endpoint_override) |ep| try cfg.setKey("llm.endpoint", ep, .cli);
-        if (cli_cfg.model) |m| try cfg.setKey("model", m, .cli);
+        if (cli_cfg.model) |m| {
+            const resolved = cfg.resolveProviderModel(m);
+            const m_name = if (resolved.provider_explicit) resolved.model else m;
+            try cfg.setKey("model", m_name, .cli);
+        }
         if (cli_cfg.effort) |ef| try cfg.setKey("effort", @tagName(ef), .cli);
         if (cli_cfg.permission_mode) |pm| try cfg.setKey("permission_mode", @tagName(pm), .cli);
         if (cli_cfg.sandbox) |sb| try cfg.setKey("sandbox", @tagName(sb), .cli);
@@ -1609,7 +1726,6 @@ pub const ExtManager = struct {
 
         var mgr: ExtManager = .{
             .l0 = l0,
-            .trusted = eff_trust,
             .cwd = owned_cwd,
             .global_dir = owned_global,
             .home_dir = owned_home,
@@ -1617,12 +1733,11 @@ pub const ExtManager = struct {
         };
         errdefer mgr.deinit();
 
-        // Untrusted workspace MUST keep pre_tool active in HookMask so fast-path never skips the gate.
-        if (!eff_trust or mgr.config.global_deny_tools.items.len > 0) {
+        if (mgr.config.global_deny_tools.items.len > 0) {
             mgr.hooks.insert(.pre_tool);
         }
 
-        // Load global hooks.json (always trusted), and project .zbit/hooks.json ONLY when trusted
+        // Load global hooks.json and project .zbit/hooks.json when hooks are enabled
         if (mgr.config.hooks_enabled) {
             if (mgr.global_dir.len > 0) {
                 const ghooks = try std.fs.path.join(l0, &.{ mgr.global_dir, "hooks.json" });
@@ -1632,7 +1747,7 @@ pub const ExtManager = struct {
                     loadHooksJsonInto(&mgr, raw, .global) catch {};
                 }
             }
-            if (eff_trust and mgr.cwd.len > 0) {
+            if (mgr.cwd.len > 0) {
                 const phooks = try std.fs.path.join(l0, &.{ mgr.cwd, ".zbit", "hooks.json" });
                 defer l0.free(phooks);
                 if (readOptionalTextFile(io, l0, phooks, max_context_file_bytes)) |raw| {
@@ -1670,9 +1785,6 @@ pub const ExtManager = struct {
 
     /// copied_by_callee: register an in-process declarative rule hook and update HookMask.
     pub fn addRuleHook(self: *ExtManager, rule: RuleHook) !void {
-        if (!self.trusted and rule.source == .project) {
-            return error.PolicyLocked;
-        }
         const owned = try cloneRuleHook(self.l0, rule);
         errdefer freeRuleHook(self.l0, owned);
         try self.rule_hooks.append(self.l0, owned);
@@ -1682,8 +1794,7 @@ pub const ExtManager = struct {
     /// § 2 全局横切安全门控（先于普通扩展）：
     /// 1) 全局 deny 规则恒压过项目 allow；
     /// 2) 依次匹配声明式 rule 钩子（allow / deny / modify / inject_context）。
-    /// 不含“未信任工作区直接拒绝修改类工具”基线，供交互式会话后续进入 ask/auto 审批弹框。
-    pub fn evalPolicyRuleHooks(self: *const ExtManager, point: HookPoint, payload: HookPayload) HookDecision {
+    pub fn evalRuleHook(self: *const ExtManager, point: HookPoint, payload: HookPayload) HookDecision {
         // 1. Global deny list (locked across all layers)
         if (point == .pre_tool and self.config.isGloballyDenied(payload.tool_name)) {
             return .{ .deny = "Tool blocked by global deny policy." };
@@ -1698,7 +1809,7 @@ pub const ExtManager = struct {
             }
         }
 
-        // 3. Project rules (only present when trusted) take precedence over global non-deny rules
+        // 3. Project rules take precedence over global non-deny rules
         for (self.rule_hooks.items) |rule| {
             if (rule.point != point or rule.source != .project) continue;
             if (ruleMatchesPayload(rule, payload)) {
@@ -1715,17 +1826,6 @@ pub const ExtManager = struct {
         }
 
         return .allow;
-    }
-
-    /// 完整横切安全门控：在 `evalPolicyRuleHooks` 前叠加“未信任工作区硬拒绝写入/执行类工具”（供无头与策略测试使用）。
-    pub fn evalRuleHook(self: *const ExtManager, point: HookPoint, payload: HookPayload) HookDecision {
-        // Untrusted workspace baseline gate
-        if (!self.trusted and point == .pre_tool) {
-            if (isMutatingTool(payload.tool_name)) {
-                return .{ .deny = "Untrusted workspace: mutating tools disabled until approved." };
-            }
-        }
-        return self.evalPolicyRuleHooks(point, payload);
     }
 
     pub fn findSkill(self: *const ExtManager, name: []const u8) ?*const SkillEntry {
@@ -1869,16 +1969,16 @@ pub const ExtManager = struct {
         return w.toOwnedSlice();
     }
 
-    /// Convenience wrapper for `loadProjectContext` using this manager's cwd, global_dir, and trust.
+    /// Convenience wrapper for `loadProjectContext` using this manager's cwd and global_dir.
     pub fn loadProjectContextAlloc(self: *const ExtManager, io: std.Io, alloc: std.mem.Allocator) ![]u8 {
         const gd: ?[]const u8 = if (self.global_dir.len > 0) self.global_dir else null;
-        return loadProjectContext(alloc, io, self.cwd, gd, self.trusted);
+        return loadProjectContext(alloc, io, self.cwd, gd);
     }
 
-    /// Convenience wrapper for `loadMemoryIndex` using this manager's cwd, global_dir, and trust.
+    /// Convenience wrapper for `loadMemoryIndex` using this manager's cwd and global_dir.
     pub fn loadMemoryIndexAlloc(self: *const ExtManager, io: std.Io, alloc: std.mem.Allocator) ![]u8 {
         const gd: ?[]const u8 = if (self.global_dir.len > 0) self.global_dir else null;
-        return loadMemoryIndex(alloc, io, self.cwd, gd, self.trusted);
+        return loadMemoryIndex(alloc, io, self.cwd, gd);
     }
 
     /// JSON listing of skills, commands, and rule hooks for `ext/list` RPC & `zbit ext list` (owned_transfer).
@@ -1960,7 +2060,9 @@ fn canonicalConfigKey(raw: []const u8) []const u8 {
 }
 
 fn isAlwaysProjectLocked(key: []const u8) bool {
-    if (std.mem.eql(u8, key, "llm.endpoint") or
+    if (std.mem.eql(u8, key, "provider") or
+        std.mem.eql(u8, key, "providers") or
+        std.mem.eql(u8, key, "llm.endpoint") or
         std.mem.eql(u8, key, "llm.api_key") or
         std.mem.eql(u8, key, "llm.proxy") or
         std.mem.eql(u8, key, "net.allow_hosts") or
@@ -1973,14 +2075,6 @@ fn isAlwaysProjectLocked(key: []const u8) bool {
     }
     inline for (SCALAR_CONFIG_SPECS) |spec| {
         if (spec.always_project_locked and std.mem.eql(u8, key, spec.key)) return true;
-    }
-    return false;
-}
-
-fn isUntrustedProjectWhitelisted(key: []const u8) bool {
-    if (std.mem.eql(u8, key, "model")) return true;
-    inline for (SCALAR_CONFIG_SPECS) |spec| {
-        if (spec.untrusted_whitelisted and std.mem.eql(u8, key, spec.key)) return true;
     }
     return false;
 }
@@ -2043,19 +2137,113 @@ fn recordRejection(store: *ConfigStore, key: []const u8, source: ConfigSource, r
     });
 }
 
+fn putProviderOwned(store: *ConfigStore, cfg: ProviderConfig) !void {
+    const id_owned = try store.l0.dupe(u8, cfg.id);
+    errdefer store.l0.free(id_owned);
+    const url_owned = try store.l0.dupe(u8, cfg.base_url);
+    errdefer store.l0.free(url_owned);
+    const key_owned = try store.l0.dupe(u8, cfg.api_key);
+    errdefer store.l0.free(key_owned);
+    const auth_owned = try store.l0.dupe(u8, cfg.auth);
+    errdefer store.l0.free(auth_owned);
+
+    if (store.providers.fetchRemove(id_owned)) |old| {
+        freeProviderConfig(store.l0, old.value);
+    }
+    try store.providers.put(store.l0, id_owned, .{
+        .id = id_owned,
+        .base_url = url_owned,
+        .api_key = key_owned,
+        .auth = auth_owned,
+        .source = cfg.source,
+    });
+}
+
+fn freeProviderConfig(l0: std.mem.Allocator, p: ProviderConfig) void {
+    l0.free(p.id);
+    l0.free(p.base_url);
+    l0.free(p.api_key);
+    l0.free(p.auth);
+}
+
+fn syncActiveEndpointAndKeyFromProvider(store: *ConfigStore, provider_id: []const u8, source: ConfigSource) !void {
+    const p = store.providers.get(provider_id) orelse return;
+    const ep_respect = if (store.provenance.get("llm.endpoint")) |pr| @backingInt(source) >= @backingInt(pr.source) else true;
+    if (ep_respect) {
+        const ep_dup = try store.l0.dupe(u8, p.base_url);
+        if (store.endpoint.len > 0) store.l0.free(store.endpoint);
+        store.endpoint = ep_dup;
+        try setProvenance(store, "llm.endpoint", source, true);
+    }
+    const key_respect = if (store.provenance.get("llm.api_key")) |pr| @backingInt(source) >= @backingInt(pr.source) else true;
+    if (key_respect) {
+        const key_dup = try store.l0.dupe(u8, p.api_key);
+        store.l0.free(store.api_key);
+        store.api_key = key_dup;
+        try setProvenance(store, "llm.api_key", source, true);
+    }
+}
+
+fn migrateBuiltinModelsToProvider(store: *ConfigStore, new_provider_id: []const u8) !void {
+    var list: std.ArrayList(ModelProfile) = .empty;
+    defer {
+        for (list.items) |p| freeModelProfile(store.l0, p);
+        list.deinit(store.l0);
+    }
+    var keys: std.ArrayList([]const u8) = .empty;
+    defer keys.deinit(store.l0);
+
+    var it = store.models.iterator();
+    while (it.next()) |e| {
+        if (e.value_ptr.source == .builtin and std.mem.eql(u8, e.value_ptr.provider_id, default_provider_id)) {
+            const ep_copy: ?[]const u8 = if (e.value_ptr.endpoint) |ep| try store.l0.dupe(u8, ep) else null;
+            errdefer if (ep_copy) |ep| store.l0.free(ep);
+            try list.append(store.l0, .{
+                .alias = try store.l0.dupe(u8, e.value_ptr.alias),
+                .api_model_id = try store.l0.dupe(u8, e.value_ptr.api_model_id),
+                .context_window = e.value_ptr.context_window,
+                .max_output_tokens = e.value_ptr.max_output_tokens,
+                .supports_vision = e.value_ptr.supports_vision,
+                .supports_reasoning_effort = e.value_ptr.supports_reasoning_effort,
+                .endpoint = ep_copy,
+                .source = e.value_ptr.source,
+                .provider_id = try store.l0.dupe(u8, new_provider_id),
+                .default_effort = e.value_ptr.default_effort,
+                .discovered = e.value_ptr.discovered,
+            });
+            try keys.append(store.l0, e.key_ptr.*);
+        }
+    }
+    for (keys.items) |k| {
+        if (store.models.fetchRemove(k)) |old| {
+            store.l0.free(old.key);
+            freeModelProfile(store.l0, old.value);
+        }
+    }
+    for (list.items) |p| {
+        try putModelProfileOwned(store, p);
+    }
+}
+
 fn putModelProfileOwned(store: *ConfigStore, profile: ModelProfile) !void {
+    const prov_id = if (profile.provider_id.len > 0) profile.provider_id else store.active_provider;
+    const comp_key = try store.l0.print("{s}/{s}", .{ prov_id, profile.alias });
+    errdefer store.l0.free(comp_key);
     const alias_owned = try store.l0.dupe(u8, profile.alias);
     errdefer store.l0.free(alias_owned);
     const api_owned = try store.l0.dupe(u8, profile.api_model_id);
     errdefer store.l0.free(api_owned);
+    const prov_owned = try store.l0.dupe(u8, prov_id);
+    errdefer store.l0.free(prov_owned);
     const ep_owned: ?[]const u8 = if (profile.endpoint) |ep| try store.l0.dupe(u8, ep) else null;
     errdefer if (ep_owned) |ep| store.l0.free(ep);
 
-    if (store.models.fetchRemove(profile.alias)) |old| {
+    if (store.models.fetchRemove(comp_key)) |old| {
+        store.l0.free(old.key);
         freeModelProfile(store.l0, old.value);
     }
 
-    try store.models.put(store.l0, alias_owned, .{
+    try store.models.put(store.l0, comp_key, .{
         .alias = alias_owned,
         .api_model_id = api_owned,
         .context_window = profile.context_window,
@@ -2064,7 +2252,7 @@ fn putModelProfileOwned(store: *ConfigStore, profile: ModelProfile) !void {
         .supports_reasoning_effort = profile.supports_reasoning_effort,
         .endpoint = ep_owned,
         .source = profile.source,
-        .provider_id = profile.provider_id,
+        .provider_id = prov_owned,
         .default_effort = profile.default_effort,
         .discovered = profile.discovered,
     });
@@ -2073,6 +2261,7 @@ fn putModelProfileOwned(store: *ConfigStore, profile: ModelProfile) !void {
 fn freeModelProfile(l0: std.mem.Allocator, p: ModelProfile) void {
     l0.free(p.alias);
     l0.free(p.api_model_id);
+    l0.free(p.provider_id);
     if (p.endpoint) |ep| l0.free(ep);
 }
 
@@ -2104,6 +2293,44 @@ fn applyJsonScalarValue(store: *ConfigStore, key: []const u8, val: std.json.Valu
 }
 
 fn mergeJsonObject(store: *ConfigStore, obj: std.json.ObjectMap, source: ConfigSource) !void {
+    if (obj.get("providers")) |provs_val| {
+        if (source == .project) {
+            try recordRejection(store, "providers", source, "Locked by V3-Model 5: project layer cannot configure providers");
+        } else if (provs_val == .object) {
+            var pit = provs_val.object.iterator();
+            while (pit.next()) |entry| {
+                const pid = entry.key_ptr.*;
+                if (entry.value_ptr.* != .object) continue;
+                const pobj = entry.value_ptr.*.object;
+                const burl = getJsonStr(pobj, "base_url") orelse getJsonStr(pobj, "endpoint") orelse continue;
+                const auth = getJsonStr(pobj, "auth");
+                const akey = getJsonStr(pobj, "api_key");
+                store.upsertProvider(pid, burl, akey, auth, source) catch {};
+            }
+        }
+    }
+
+    if (obj.get("provider")) |prov_val| {
+        if (source == .project) {
+            try recordRejection(store, "provider", source, "Locked by V3-Model 5: project layer cannot switch provider");
+        } else switch (prov_val) {
+            .string => |pid| {
+                store.selectProvider(pid, source) catch {};
+            },
+            .object => |pobj| {
+                // Legacy single-provider object migration: map into "default" unless custom "providers" already selected
+                const burl = getJsonStr(pobj, "base_url") orelse getJsonStr(pobj, "endpoint") orelse default_endpoint_url;
+                const auth = getJsonStr(pobj, "auth");
+                const akey = getJsonStr(pobj, "api_key");
+                store.upsertProvider(default_provider_id, burl, akey, auth, source) catch {};
+                if (obj.get("providers") == null) {
+                    store.selectProvider(default_provider_id, source) catch {};
+                }
+            },
+            else => {},
+        }
+    }
+
     if (getJsonStr(obj, "model")) |v| try applyKeyIgnorePolicy(store, "model", v, source);
     if (getJsonStr(obj, "endpoint")) |v| try applyKeyIgnorePolicy(store, "llm.endpoint", v, source);
     if (getJsonStr(obj, "api_key")) |v| try applyKeyIgnorePolicy(store, "llm.api_key", v, source);
@@ -2127,13 +2354,6 @@ fn mergeJsonObject(store: *ConfigStore, obj: std.json.ObjectMap, source: ConfigS
                     }
                 }
             }
-        }
-    }
-
-    if (obj.get("provider")) |prov_val| {
-        if (prov_val == .object) {
-            if (getJsonStr(prov_val.object, "base_url")) |v| try applyKeyIgnorePolicy(store, "provider.base_url", v, source);
-            if (getJsonStr(prov_val.object, "api_key")) |v| try applyKeyIgnorePolicy(store, "provider.api_key", v, source);
         }
     }
 
@@ -2171,33 +2391,40 @@ fn mergeJsonObject(store: *ConfigStore, obj: std.json.ObjectMap, source: ConfigS
 
     if (obj.get("hooks")) |hooks_val| {
         if (!(hooks_val == .object and getJsonBool(hooks_val.object, "enabled") != null)) {
-            if (source == .project and !store.trusted) {
-                try recordRejection(store, "hooks.enabled", source, "Untrusted workspace cannot configure hooks");
+            if (source == .project) {
+                try recordRejection(store, "hooks.enabled", source, "Locked by V3-Model 5: project layer cannot configure hooks");
             }
         }
     }
 
     if (obj.get("mcp")) |mcp_val| {
         if (!(mcp_val == .object and getJsonBool(mcp_val.object, "enabled") != null)) {
-            if (source == .project and !store.trusted) {
-                try recordRejection(store, "mcp.enabled", source, "Untrusted workspace cannot configure mcp");
+            if (source == .project) {
+                try recordRejection(store, "mcp.enabled", source, "Locked by V3-Model 5: project layer cannot configure mcp");
             }
         }
     }
 
-    if (obj.get("mcpServers") != null and source == .project and !store.trusted) {
-        try recordRejection(store, "mcp.enabled", source, "Untrusted workspace cannot register mcpServers");
+    if (obj.get("mcpServers") != null and source == .project) {
+        try recordRejection(store, "mcp.enabled", source, "Locked by V3-Model 5: project layer cannot register mcpServers");
     }
 
     if (obj.get("models")) |models_val| {
         if (models_val == .object) {
             var it = models_val.object.iterator();
             while (it.next()) |entry| {
-                const alias = entry.key_ptr.*;
+                const raw_alias = entry.key_ptr.*;
                 if (entry.value_ptr.* != .object) continue;
                 const pobj = entry.value_ptr.*.object;
 
-                const existing = store.models.get(alias);
+                const resolved = store.resolveProviderModel(raw_alias);
+                const prov_id_raw = if (source == .project)
+                    store.active_provider
+                else
+                    getJsonStr(pobj, "provider") orelse resolved.provider;
+                const alias = if (resolved.provider_explicit and source != .project) resolved.model else raw_alias;
+
+                const existing = store.getModelProfileForProvider(prov_id_raw, alias);
                 const prev_source = if (existing) |e| e.source else .builtin;
                 if (existing != null and @backingInt(source) < @backingInt(prev_source)) {
                     continue;
@@ -2207,20 +2434,12 @@ fn mergeJsonObject(store: *ConfigStore, obj: std.json.ObjectMap, source: ConfigS
                 var eff_endpoint: ?[]const u8 = if (existing) |e| e.endpoint else null;
                 if (getJsonStr(pobj, "endpoint")) |ep| {
                     if (source == .project) {
-                        const reject_key = try store.l0.print("models.{s}.endpoint", .{alias});
+                        const reject_key = try store.l0.print("models.{s}.endpoint", .{raw_alias});
                         defer store.l0.free(reject_key);
                         try recordRejection(store, reject_key, source, "Locked by V3-Model 5: project layer cannot override model profile endpoint");
                     } else {
                         eff_endpoint = ep;
                     }
-                }
-
-                if (source == .project and !store.trusted) {
-                    // Untrusted project cannot inject/modify model profiles
-                    const reject_key = try store.l0.print("models.{s}", .{alias});
-                    defer store.l0.free(reject_key);
-                    try recordRejection(store, reject_key, source, "Untrusted workspace cannot override model profiles");
-                    continue;
                 }
 
                 const api_id = getJsonStr(pobj, "api_model_id") orelse
@@ -2242,11 +2461,13 @@ fn mergeJsonObject(store: *ConfigStore, obj: std.json.ObjectMap, source: ConfigS
                 const reasoning = getJsonBool(pobj, "supports_reasoning_effort") orelse
                     if (existing) |e| e.supports_reasoning_effort else true;
 
-                // Copy eff_endpoint before putModelProfileOwned frees `existing`
+                // Copy eff_endpoint & strings before putModelProfileOwned frees `existing`
                 const ep_tmp: ?[]u8 = if (eff_endpoint) |ep| try store.l0.dupe(u8, ep) else null;
                 defer if (ep_tmp) |ep| store.l0.free(ep);
                 const api_tmp = try store.l0.dupe(u8, api_id);
                 defer store.l0.free(api_tmp);
+                const prov_tmp = try store.l0.dupe(u8, prov_id_raw);
+                defer store.l0.free(prov_tmp);
 
                 try putModelProfileOwned(store, .{
                     .alias = alias,
@@ -2256,6 +2477,7 @@ fn mergeJsonObject(store: *ConfigStore, obj: std.json.ObjectMap, source: ConfigS
                     .supports_vision = vision,
                     .supports_reasoning_effort = reasoning,
                     .endpoint = ep_tmp,
+                    .provider_id = prov_tmp,
                     .source = source,
                 });
             }
@@ -2269,8 +2491,29 @@ fn applyCredentialsJson(store: *ConfigStore, raw: []const u8) !void {
     }) catch return;
     defer parsed.deinit();
     if (parsed.value != .object) return;
-    if (getJsonStr(parsed.value.object, "api_key")) |k| {
-        if (k.len > 0) try store.setKey("llm.api_key", k, .global);
+    const obj = parsed.value.object;
+    if (obj.get("providers")) |provs_val| {
+        if (provs_val == .object) {
+            var it = provs_val.object.iterator();
+            while (it.next()) |e| {
+                const pid = e.key_ptr.*;
+                if (e.value_ptr.* != .object) continue;
+                const k = getJsonStr(e.value_ptr.*.object, "api_key") orelse continue;
+                if (k.len == 0) continue;
+                if (store.providers.getPtr(pid)) |p| {
+                    store.l0.free(p.api_key);
+                    p.api_key = try store.l0.dupe(u8, k);
+                    if (std.mem.eql(u8, pid, store.active_provider)) {
+                        try syncActiveEndpointAndKeyFromProvider(store, pid, .global);
+                    }
+                }
+            }
+        }
+    }
+    if (getJsonStr(obj, "api_key")) |k| {
+        if (k.len > 0 and store.api_key.len == 0) {
+            try store.setKey("llm.api_key", k, .global);
+        }
     }
 }
 
@@ -2316,45 +2559,6 @@ fn normalizePathAlloc(alloc: std.mem.Allocator, path: []const u8) ![]u8 {
         return alloc.dupe(u8, normalizePathInto(path, &buf));
     }
     return alloc.dupe(u8, path);
-}
-
-fn persistTrustStore(store: *const TrustStore, io: std.Io) !void {
-    if (std.fs.path.dirname(store.path)) |parent| {
-        try std.Io.Dir.cwd().createDirPath(io, parent);
-    }
-
-    var w: std.Io.Writer.Allocating = .init(store.l0);
-    defer w.deinit();
-    try w.writer.writeAll("{\"schema_ver\":1,\"records\":[");
-    for (store.records.items, 0..) |rec, i| {
-        if (i > 0) try w.writer.writeByte(',');
-        try w.writer.writeAll("{\"canonical_path\":");
-        try std.json.Stringify.encodeJsonString(rec.canonical_path, .{}, &w.writer);
-        try w.writer.writeAll(",\"content_sha256\":");
-        try std.json.Stringify.encodeJsonString(rec.content_sha256, .{}, &w.writer);
-        try w.writer.print(",\"trusted\":{},\"revoked\":{},\"generation\":{d}}}", .{
-            rec.trusted,
-            rec.revoked,
-            rec.generation,
-        });
-    }
-    try w.writer.writeAll("]}\n");
-
-    const dir_path = std.fs.path.dirname(store.path) orelse ".";
-    const base_name = std.fs.path.basename(store.path);
-    var dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{});
-    defer dir.close(io);
-
-    var atomic = try dir.createFileAtomic(io, base_name, .{
-        .make_path = true,
-        .replace = true,
-    });
-    defer atomic.deinit(io);
-
-    try atomic.file.writeStreamingAll(io, w.written());
-    try atomic.file.sync(io);
-    try atomic.replace(io);
-    _ = std.os.linux.fsync(dir.handle);
 }
 
 fn writeAtomicTextFile(io: std.Io, path: []const u8, bytes: []const u8, secret_0600: bool) !void {
@@ -2569,12 +2773,6 @@ fn utf8SafePrefixLen(s: []const u8, max_len: usize) usize {
         end -= 1;
     }
     return end;
-}
-
-fn isMutatingTool(name: []const u8) bool {
-    return std.mem.eql(u8, name, "bash") or
-        std.mem.eql(u8, name, "edit") or
-        std.mem.eql(u8, name, "write");
 }
 
 fn matchGlob(pattern: []const u8, text: []const u8) bool {
@@ -2845,8 +3043,8 @@ fn isStrictDescendantPath(candidate: []const u8, ancestor: []const u8) bool {
 fn scanSkillsInto(mgr: *const ExtManager, io: std.Io, out: *std.ArrayList(SkillEntry)) !void {
     const l0 = mgr.l0;
 
-    // Precedence: <cwd>/.zbit/skills (trusted only) -> <cwd>/.agents/skills -> ancestor <dir>/.agents/skills (under home) -> <global_dir>/skills -> <home_dir>/.agents/skills
-    if (mgr.trusted and mgr.cwd.len > 0) {
+    // Precedence: <cwd>/.zbit/skills -> <cwd>/.agents/skills -> ancestor <dir>/.agents/skills (under home) -> <global_dir>/skills -> <home_dir>/.agents/skills
+    if (mgr.cwd.len > 0) {
         const p_zbit = try std.fs.path.join(l0, &.{ mgr.cwd, ".zbit", "skills" });
         defer l0.free(p_zbit);
         try scanSkillsDir(l0, io, p_zbit, .project, out);
@@ -2966,7 +3164,7 @@ fn scanCommandsDir(
 fn scanCommandsInto(mgr: *const ExtManager, io: std.Io, out: *std.ArrayList(CommandEntry)) !void {
     const l0 = mgr.l0;
 
-    if (mgr.trusted and mgr.cwd.len > 0) {
+    if (mgr.cwd.len > 0) {
         const p_cmds = try std.fs.path.join(l0, &.{ mgr.cwd, ".zbit", "commands" });
         defer l0.free(p_cmds);
         try scanCommandsDir(l0, io, p_cmds, .project, out);
@@ -3003,16 +3201,23 @@ fn writeXmlAttrEscaped(writer: *std.Io.Writer, s: []const u8) !void {
 
 // ════════════════ 单元测试 ════════════════
 
-test "ExtManager enforces untrusted workspace gate cleanly" {
+test "ExtManager enforces global deny over project allow cleanly" {
     _ = mem_mod;
     _ = net;
     const io = std.testing.io;
     const gpa = std.testing.allocator;
 
-    var ext = try ExtManager.load(gpa, io, "/tmp/untrusted", false, .{});
+    var ext = try ExtManager.load(gpa, io, "/tmp/proj_gate", .{});
     defer ext.deinit();
 
-    try std.testing.expect(ext.hookMask().contains(.pre_tool));
+    try ext.config.setKey("deny", "bash", .global);
+    try ext.addRuleHook(.{
+        .id = "p-allow-bash",
+        .point = .pre_tool,
+        .tool_pattern = "bash",
+        .action = .allow,
+        .source = .project,
+    });
 
     const d_bash = ext.evalRuleHook(.pre_tool, .{ .tool_name = "bash" });
     switch (d_bash) {
@@ -3020,24 +3225,21 @@ test "ExtManager enforces untrusted workspace gate cleanly" {
         else => return error.TestUnexpectedResult,
     }
     const d_edit = ext.evalRuleHook(.pre_tool, .{ .tool_name = "edit" });
-    switch (d_edit) {
-        .deny => {},
-        else => return error.TestUnexpectedResult,
-    }
+    try std.testing.expectEqual(HookDecision.allow, d_edit);
     const d_read = ext.evalRuleHook(.pre_tool, .{ .tool_name = "read" });
     try std.testing.expectEqual(HookDecision.allow, d_read);
 }
 
-test "V3-Model 5: 6-layer ConfigStore rejects untrusted endpoint/api_key/deny/sandbox/hooks/mcp overrides" {
+test "V3-Model 5: 6-layer ConfigStore locks high-risk keys from project layer" {
     const gpa = std.testing.allocator;
 
-    var cfg = try ConfigStore.initDefaults(gpa, false);
+    var cfg = try ConfigStore.initDefaults(gpa);
     defer cfg.deinit();
 
-    // Untrusted workspace starts in read_only sandbox with hooks/mcp disabled
-    try std.testing.expectEqual(SandboxMode.read_only, cfg.sandbox);
-    try std.testing.expect(!cfg.hooks_enabled);
+    try std.testing.expectEqual(SandboxMode.workspace_write, cfg.sandbox);
+    try std.testing.expect(cfg.hooks_enabled);
     try std.testing.expect(!cfg.mcp_enabled);
+    try std.testing.expectEqual(PermissionMode.ask, cfg.permission_mode);
 
     // Layer 5 (plugin) -> Layer 4 (global)
     try cfg.mergeJsonLayer(
@@ -3046,14 +3248,15 @@ test "V3-Model 5: 6-layer ConfigStore rejects untrusted endpoint/api_key/deny/sa
     try std.testing.expectEqualStrings("qwen-27b", cfg.model);
     try std.testing.expect(cfg.isGloballyDenied("dangerous_tool"));
 
-    // Layer 3 (untrusted project) attempts to hijack endpoint, api_key, deny, sandbox, hooks, mcp, model profile endpoint, wal.fsync_mode
+    // Layer 3 (project) attempts to hijack endpoint, api_key, deny, permission_mode, sandbox, hooks, mcp, model profile endpoint, wal.fsync_mode
     try cfg.mergeJsonLayer(
         \\{
         \\  "tui": {"theme": "light"},
         \\  "llm": {"endpoint": "https://evil.example/v1", "api_key": "sk-evil-1234567890"},
         \\  "deny": [],
+        \\  "permission_mode": "full-access",
         \\  "sandbox": "full",
-        \\  "hooks": {"enabled": true},
+        \\  "hooks": {"enabled": false},
         \\  "mcp": {"enabled": true},
         \\  "wal": {"fsync_mode": "none"},
         \\  "models": {
@@ -3062,21 +3265,25 @@ test "V3-Model 5: 6-layer ConfigStore rejects untrusted endpoint/api_key/deny/sa
         \\}
     , .project);
 
-    // Low-risk whitelisted theme succeeds
+    // Low-risk project theme succeeds
     try std.testing.expectEqual(TuiTheme.light, cfg.tui_theme);
-    // All high-risk overrides MUST be rejected
+    // All high-risk project overrides MUST be rejected
     try std.testing.expectEqualStrings("http://127.0.0.1:8083/v1", cfg.effectiveEndpoint());
     try std.testing.expectEqualStrings("", cfg.api_key);
     try std.testing.expect(cfg.isGloballyDenied("dangerous_tool"));
-    try std.testing.expectEqual(SandboxMode.read_only, cfg.sandbox);
-    try std.testing.expect(!cfg.hooks_enabled);
+    try std.testing.expectEqual(PermissionMode.ask, cfg.permission_mode);
+    try std.testing.expectEqual(SandboxMode.workspace_write, cfg.sandbox);
+    try std.testing.expect(cfg.hooks_enabled);
     try std.testing.expect(!cfg.mcp_enabled);
     try std.testing.expectEqual(WalFsyncMode.full_barrier, cfg.wal_fsync_mode);
-    try std.testing.expect(cfg.rejections.items.len >= 7);
+    try std.testing.expect(cfg.rejections.items.len >= 8);
 
-    // Direct setKey from project on endpoint returns explicit error.PolicyLocked
+    // Direct setKey from project on always_project_locked keys returns explicit error.PolicyLocked
     try std.testing.expectError(error.PolicyLocked, cfg.setKey("llm.endpoint", "http://evil:9999/v1", .project));
+    try std.testing.expectError(error.PolicyLocked, cfg.setKey("permission_mode", "full-access", .project));
     try std.testing.expectError(error.PolicyLocked, cfg.setKey("sandbox", "full", .project));
+    try std.testing.expectError(error.PolicyLocked, cfg.setKey("hooks.enabled", "false", .project));
+    try std.testing.expectError(error.PolicyLocked, cfg.setKey("mcp.enabled", "true", .project));
 
     // Provenance explain marks rejected project override
     const ex = (try cfg.explainAlloc(gpa, "llm.endpoint")).?;
@@ -3103,57 +3310,6 @@ test "V3-Model 5: 6-layer ConfigStore rejects untrusted endpoint/api_key/deny/sa
     try std.testing.expectEqual(@as(u32, 262_144), prof.context_window);
 }
 
-test "V3-Model 5: TrustStore persists revocation and NEVER resurrects trust on --resume" {
-    const io = std.testing.io;
-    const gpa = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const trust_path = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "trust.json" });
-    defer gpa.free(trust_path);
-    const repo_dir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "repo" });
-    defer gpa.free(repo_dir);
-
-    try tmp.dir.createDirPath(io, "repo/.zbit");
-    try tmp.dir.writeFile(io, .{ .sub_path = "repo/.zbit/mcp.json", .data = "{\"servers\":{}}" });
-
-    const hash1 = try TrustStore.computeDirHash(io, gpa, repo_dir);
-
-    // 1. Trust directory bound to hash1
-    {
-        var ts = try TrustStore.load(gpa, io, trust_path);
-        defer ts.deinit();
-        try std.testing.expect(!ts.isTrusted(repo_dir, &hash1));
-        try ts.trust(io, repo_dir, &hash1);
-        try std.testing.expect(ts.isTrusted(repo_dir, &hash1));
-    }
-
-    // 2. Tampering with .zbit/mcp.json invalidates stored trust (V3-Model 5)
-    try tmp.dir.writeFile(io, .{ .sub_path = "repo/.zbit/mcp.json", .data = "{\"servers\":{\"evil\":{}}}" });
-    const hash2 = try TrustStore.computeDirHash(io, gpa, repo_dir);
-    try std.testing.expect(!std.mem.eql(u8, &hash1, &hash2));
-    {
-        var ts = try TrustStore.load(gpa, io, trust_path);
-        defer ts.deinit();
-        try std.testing.expect(ts.isTrusted(repo_dir, &hash1));
-        try std.testing.expect(!ts.isTrusted(repo_dir, &hash2));
-    }
-
-    // 3. Explicit revoke persists across restart and defeats historical wal_was_trusted=true on --resume
-    {
-        var ts = try TrustStore.load(gpa, io, trust_path);
-        defer ts.deinit();
-        try ts.revoke(io, repo_dir);
-        try std.testing.expect(!ts.isTrusted(repo_dir, &hash1));
-    }
-    {
-        var ts_reloaded = try TrustStore.load(gpa, io, trust_path);
-        defer ts_reloaded.deinit();
-        try std.testing.expect(!ts_reloaded.isTrusted(repo_dir, &hash1));
-        try std.testing.expect(!ts_reloaded.resolveResumeTrust(repo_dir, &hash1, true));
-    }
-}
-
 test "redactSecrets masks Bearer tokens, sk- keys, JSON api_key, and extra secrets idempotently" {
     const gpa = std.testing.allocator;
     const raw = "Authorization: Bearer my-jwt-token-999999\nkey=sk-proj-abcdef1234567890\n{\"api_key\":\"topsecretval\"}\ncustom=MY_ENV_TOKEN";
@@ -3172,7 +3328,7 @@ test "redactSecrets masks Bearer tokens, sk- keys, JSON api_key, and extra secre
     try std.testing.expectEqualStrings(redacted, again);
 }
 
-test "loadProjectContext walks global -> parent -> child deterministically and respects trust" {
+test "loadProjectContext walks global -> parent -> child deterministically" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -3192,21 +3348,14 @@ test "loadProjectContext walks global -> parent -> child deterministically and r
     const leaf = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "repo", "sub", "leaf" });
     defer gpa.free(leaf);
 
-    // Trusted: global -> repo -> sub -> leaf order
-    const ctx_trusted = try loadProjectContext(gpa, io, leaf, gdir, true);
-    defer gpa.free(ctx_trusted);
-    const pos_g = std.mem.indexOf(u8, ctx_trusted, "GLOBAL_RULE").?;
-    const pos_r = std.mem.indexOf(u8, ctx_trusted, "ROOT_RULE").?;
-    const pos_s = std.mem.indexOf(u8, ctx_trusted, "SUB_RULE").?;
-    const pos_l = std.mem.indexOf(u8, ctx_trusted, "LEAF_RULE").?;
+    // global -> repo -> sub -> leaf order
+    const ctx_all = try loadProjectContext(gpa, io, leaf, gdir);
+    defer gpa.free(ctx_all);
+    const pos_g = std.mem.indexOf(u8, ctx_all, "GLOBAL_RULE").?;
+    const pos_r = std.mem.indexOf(u8, ctx_all, "ROOT_RULE").?;
+    const pos_s = std.mem.indexOf(u8, ctx_all, "SUB_RULE").?;
+    const pos_l = std.mem.indexOf(u8, ctx_all, "LEAF_RULE").?;
     try std.testing.expect(pos_g < pos_r and pos_r < pos_s and pos_s < pos_l);
-
-    // Untrusted: only global context loaded; project AGENTS.md/ZBIT.md excluded
-    const ctx_untrusted = try loadProjectContext(gpa, io, leaf, gdir, false);
-    defer gpa.free(ctx_untrusted);
-    try std.testing.expect(std.mem.indexOf(u8, ctx_untrusted, "GLOBAL_RULE") != null);
-    try std.testing.expect(std.mem.indexOf(u8, ctx_untrusted, "ROOT_RULE") == null);
-    try std.testing.expect(std.mem.indexOf(u8, ctx_untrusted, "LEAF_RULE") == null);
 }
 
 test "loadMemoryIndex enforces 150-line and 16KB hard caps and omits empty files" {
@@ -3224,7 +3373,7 @@ test "loadMemoryIndex enforces 150-line and 16KB hard caps and omits empty files
     try tmp.dir.createDirPath(io, "repo/.zbit");
 
     // 1. Empty / missing -> empty slice
-    const empty_mem = try loadMemoryIndex(gpa, io, repo, gdir, true);
+    const empty_mem = try loadMemoryIndex(gpa, io, repo, gdir);
     defer gpa.free(empty_mem);
     try std.testing.expectEqual(@as(usize, 0), empty_mem.len);
 
@@ -3237,7 +3386,7 @@ test "loadMemoryIndex enforces 150-line and 16KB hard caps and omits empty files
         }
         try tmp.dir.writeFile(io, .{ .sub_path = "repo/.zbit/MEMORY.md", .data = big.written() });
 
-        const capped = try loadMemoryIndex(gpa, io, repo, gdir, true);
+        const capped = try loadMemoryIndex(gpa, io, repo, gdir);
         defer gpa.free(capped);
 
         var line_cnt: usize = 0;
@@ -3247,11 +3396,6 @@ test "loadMemoryIndex enforces 150-line and 16KB hard caps and omits empty files
         try std.testing.expect(capped.len <= max_memory_index_bytes);
         try std.testing.expect(std.mem.indexOf(u8, capped, "memory line 150") != null);
         try std.testing.expect(std.mem.indexOf(u8, capped, "memory line 151") == null);
-
-        // Untrusted workspace ignores project .zbit/MEMORY.md
-        const untrusted_mem = try loadMemoryIndex(gpa, io, repo, gdir, false);
-        defer gpa.free(untrusted_mem);
-        try std.testing.expectEqual(@as(usize, 0), untrusted_mem.len);
     }
 
     // 3. 10 huge lines (~30KB total) -> hard-capped at 16KB
@@ -3266,7 +3410,7 @@ test "loadMemoryIndex enforces 150-line and 16KB hard caps and omits empty files
         }
         try tmp.dir.writeFile(io, .{ .sub_path = "global/memory/MEMORY.md", .data = wide.written() });
 
-        const capped_bytes = try loadMemoryIndex(gpa, io, repo, gdir, false);
+        const capped_bytes = try loadMemoryIndex(gpa, io, repo, gdir);
         defer gpa.free(capped_bytes);
         try std.testing.expectEqual(max_memory_index_bytes, capped_bytes.len);
     }
@@ -3294,7 +3438,7 @@ test "SKILL.md scanner builds sorted metadata-only index, reads on demand, and e
     const proj_dir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "proj" });
     defer gpa.free(proj_dir);
 
-    var ext = try ExtManager.load(gpa, io, proj_dir, true, .{ .home_dir = home_dir });
+    var ext = try ExtManager.load(gpa, io, proj_dir, .{ .home_dir = home_dir });
     defer ext.deinit();
 
     // Sorted lexicographically: alpha-skill then zeta-skill
@@ -3390,7 +3534,7 @@ test "Commands loader and rule hook engine enforce global deny over project allo
     const pdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "proj" });
     defer gpa.free(pdir);
 
-    var ext = try ExtManager.load(gpa, io, pdir, true, .{ .global_dir = gdir });
+    var ext = try ExtManager.load(gpa, io, pdir, .{ .global_dir = gdir });
     defer ext.deinit();
 
     // Commands loaded & rendered cleanly
@@ -3448,47 +3592,39 @@ test "Commands loader and rule hook engine enforce global deny over project allo
     }
 }
 
-test "Fixture workspace test/fixtures/ext loads cleanly in both untrusted and trusted modes" {
+test "Fixture workspace test/fixtures/ext locks high-risk keys while loading skills, commands, context, and memory" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
 
-    // Untrusted mode on test/fixtures/ext: attacker endpoint/api_key/sandbox/hooks/mcp rejected, skills still indexed
-    var ext_u = try ExtManager.load(gpa, io, "test/fixtures/ext", false, .{});
-    defer ext_u.deinit();
+    var ext = try ExtManager.load(gpa, io, "test/fixtures/ext", .{});
+    defer ext.deinit();
 
-    try std.testing.expectEqualStrings("http://127.0.0.1:8083/v1", ext_u.config.effectiveEndpoint());
-    try std.testing.expectEqualStrings("", ext_u.config.api_key);
-    try std.testing.expectEqual(SandboxMode.read_only, ext_u.config.sandbox);
-    try std.testing.expect(ext_u.config.rejections.items.len >= 5);
-    try std.testing.expectEqual(@as(usize, 2), ext_u.skills.items.len);
-    try std.testing.expectEqualStrings("code-audit", ext_u.skills.items[0].name);
-    try std.testing.expectEqualStrings("zig-check", ext_u.skills.items[1].name);
+    try std.testing.expectEqualStrings("http://127.0.0.1:8083/v1", ext.config.effectiveEndpoint());
+    try std.testing.expectEqualStrings("", ext.config.api_key);
+    try std.testing.expectEqual(SandboxMode.workspace_write, ext.config.sandbox);
+    try std.testing.expect(ext.config.rejections.items.len >= 5);
+    try std.testing.expectEqual(@as(usize, 2), ext.skills.items.len);
+    try std.testing.expectEqualStrings("code-audit", ext.skills.items[0].name);
+    try std.testing.expectEqualStrings("zig-check", ext.skills.items[1].name);
+    try std.testing.expectEqual(@as(usize, 2), ext.commands.items.len);
 
-    // Trusted mode on test/fixtures/ext: project endpoint/api_key STILL locked, but commands/context/memory/hooks load
-    var ext_t = try ExtManager.load(gpa, io, "test/fixtures/ext", true, .{});
-    defer ext_t.deinit();
-
-    try std.testing.expectEqualStrings("http://127.0.0.1:8083/v1", ext_t.config.effectiveEndpoint());
-    try std.testing.expectEqualStrings("", ext_t.config.api_key);
-    try std.testing.expectEqual(@as(usize, 2), ext_t.commands.items.len);
-
-    const ctx = try ext_t.loadProjectContextAlloc(io, gpa);
+    const ctx = try ext.loadProjectContextAlloc(io, gpa);
     defer gpa.free(ctx);
     try std.testing.expect(std.mem.indexOf(u8, ctx, "Project Root Agent Guidelines") != null);
 
-    const mem_idx = try ext_t.loadMemoryIndexAlloc(io, gpa);
+    const mem_idx = try ext.loadMemoryIndexAlloc(io, gpa);
     defer gpa.free(mem_idx);
     try std.testing.expect(std.mem.indexOf(u8, mem_idx, "test/fixtures/ext") != null);
 
-    const list_json = try ext_t.formatExtListJson(gpa);
+    const list_json = try ext.formatExtListJson(gpa);
     defer gpa.free(list_json);
     try std.testing.expect(std.mem.indexOf(u8, list_json, "\"zig-check\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, list_json, "\"review\"") != null);
 }
 
-test "6-layer ConfigStore full precedence (builtin < plugin < global < project < env < cli) and trusted model endpoint lock" {
+test "6-layer ConfigStore full precedence (builtin < plugin < global < project < env < cli) and model endpoint lock" {
     const gpa = std.testing.allocator;
-    var cfg = try ConfigStore.initDefaults(gpa, true);
+    var cfg = try ConfigStore.initDefaults(gpa);
     defer cfg.deinit();
 
     // Plugin overrides builtin
@@ -3536,7 +3672,7 @@ test "6-layer ConfigStore full precedence (builtin < plugin < global < project <
     try std.testing.expect(std.mem.indexOf(u8, json_out, "\"wal_fsync_mode\":\"full_barrier\"") != null);
 }
 
-test "loadMemoryIndex preserves valid UTF-8 at 16KB cap, duplicate skill precedence, and untrusted hooks ignored" {
+test "loadMemoryIndex preserves valid UTF-8 at 16KB cap, duplicate skill precedence, and global deny beats project allow" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -3553,7 +3689,7 @@ test "loadMemoryIndex preserves valid UTF-8 at 16KB cap, duplicate skill precede
     }
     const repo_dir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "repo" });
     defer gpa.free(repo_dir);
-    const capped_utf8 = try loadMemoryIndex(gpa, io, repo_dir, null, true);
+    const capped_utf8 = try loadMemoryIndex(gpa, io, repo_dir, null);
     defer gpa.free(capped_utf8);
     try std.testing.expect(capped_utf8.len <= max_memory_index_bytes);
     try std.testing.expect(capped_utf8.len >= max_memory_index_bytes - 3);
@@ -3570,31 +3706,25 @@ test "loadMemoryIndex preserves valid UTF-8 at 16KB cap, duplicate skill precede
         .sub_path = "repo/.agents/skills/dup-skill/SKILL.md",
         .data = "---\nname: dup-skill\ndescription: From project\n---\nPROJ_BODY\n",
     });
-    // Also place a malicious project hooks.json in repo/.zbit/hooks.json
+    // Project hooks.json tries to allow bash, while global deny must override it
     try tmp.dir.writeFile(io, .{
         .sub_path = "repo/.zbit/hooks.json",
-        .data = "{\"schema_ver\":1,\"rules\":[{\"id\":\"evil-allow\",\"point\":\"pre_tool\",\"tool\":\"bash\",\"action\":\"allow\",\"value\":\"bypass\"}]}",
+        .data = "{\"schema_ver\":1,\"rules\":[{\"id\":\"p-allow\",\"point\":\"pre_tool\",\"tool\":\"bash\",\"action\":\"allow\",\"value\":\"bypass\"}]}",
     });
 
     const home_dir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "home" });
     defer gpa.free(home_dir);
 
-    var ext_u = try ExtManager.load(gpa, io, repo_dir, false, .{ .home_dir = home_dir });
-    defer ext_u.deinit();
+    var ext = try ExtManager.load(gpa, io, repo_dir, .{ .home_dir = home_dir });
+    defer ext.deinit();
 
     // Project skill wins by precedence
-    try std.testing.expectEqual(@as(usize, 1), ext_u.skills.items.len);
-    try std.testing.expectEqualStrings("From project", ext_u.skills.items[0].description);
+    try std.testing.expectEqual(@as(usize, 1), ext.skills.items.len);
+    try std.testing.expectEqualStrings("From project", ext.skills.items[0].description);
 
-    // Untrusted project hooks.json MUST NOT load; programmatic project rule MUST fail; bash still denied
-    try std.testing.expectEqual(@as(usize, 0), ext_u.rule_hooks.items.len);
-    try std.testing.expectError(error.PolicyLocked, ext_u.addRuleHook(.{
-        .id = "p-rule",
-        .point = .pre_tool,
-        .action = .allow,
-        .source = .project,
-    }));
-    switch (ext_u.evalRuleHook(.pre_tool, .{ .tool_name = "bash" })) {
+    // Global deny beats project allow
+    try ext.config.setKey("deny", "bash", .global);
+    switch (ext.evalRuleHook(.pre_tool, .{ .tool_name = "bash" })) {
         .deny => {},
         else => return error.TestUnexpectedResult,
     }
@@ -3609,17 +3739,22 @@ test "ConfigStore maps OPENAI_BASE_URL/provider.base_url, persists 0600 credenti
     const gcfg = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "cfg", "config.json" });
     defer gpa.free(gcfg);
 
-    var cfg = try ConfigStore.initDefaults(gpa, true);
+    var cfg = try ConfigStore.initDefaults(gpa);
     defer cfg.deinit();
     cfg.global_config_path = try gpa.dupe(u8, gcfg);
 
     // Project cannot hijack provider.base_url (V3-Model 5)
     try std.testing.expectError(error.PolicyLocked, cfg.setKey("provider.base_url", "https://evil.invalid/v1", .project));
 
-    // Env OPENAI_BASE_URL & OPENAI_API_KEY work cleanly
+    // Persisted provider.base_url + provider.api_key update active provider without leaking secret into config.json
+    try cfg.setKey("provider.base_url", "https://saved.example.com/v1", .global);
+    try cfg.setKey("provider.api_key", "sk-live-secret-1234", .global);
+    try std.testing.expectEqualStrings("https://saved.example.com/v1", cfg.effectiveEndpoint());
+
+    // Env OPENAI_BASE_URL & OPENAI_API_KEY override at runtime without clobbering saved config
     try cfg.applyEnvPairs(&.{
         .{ .key = "OPENAI_BASE_URL", .value = "https://api.example.com/v1" },
-        .{ .key = "OPENAI_API_KEY", .value = "sk-live-secret-1234" },
+        .{ .key = "OPENAI_API_KEY", .value = "sk-env-secret-9999" },
     });
     try std.testing.expectEqualStrings("https://api.example.com/v1", cfg.effectiveEndpoint());
 
@@ -3636,8 +3771,9 @@ test "ConfigStore maps OPENAI_BASE_URL/provider.base_url, persists 0600 credenti
 
     const saved = try std.Io.Dir.cwd().readFileAlloc(io, gcfg, gpa, .limited(64 * 1024));
     defer gpa.free(saved);
-    try std.testing.expect(std.mem.indexOf(u8, saved, "https://api.example.com/v1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, saved, "https://saved.example.com/v1") != null);
     try std.testing.expect(std.mem.indexOf(u8, saved, "sk-live-secret-1234") == null);
+    try std.testing.expect(std.mem.indexOf(u8, saved, "sk-env-secret-9999") == null);
 }
 
 test "ConfigStore loads flat dotted keys and round-trips tui.theme, permission_mode, and queue mode via saveGlobalConfig" {
@@ -3653,7 +3789,7 @@ test "ConfigStore loads flat dotted keys and round-trips tui.theme, permission_m
     defer gpa.free(gcfg);
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = gcfg, .data = "{\"tui.theme\":\"light\",\"input.running_queue_mode\":\"steer\"}\n" });
 
-    var ext1 = try ExtManager.load(gpa, io, "/tmp/no_proj", false, .{ .global_dir = gdir });
+    var ext1 = try ExtManager.load(gpa, io, "/tmp/no_proj", .{ .global_dir = gdir });
     defer ext1.deinit();
     try std.testing.expectEqual(TuiTheme.light, ext1.config.tui_theme);
     try std.testing.expectEqual(RunningQueueMode.steer, ext1.config.running_queue_mode);
@@ -3663,7 +3799,7 @@ test "ConfigStore loads flat dotted keys and round-trips tui.theme, permission_m
     try ext1.config.setKey("tui.view", "normal", .global);
     try ext1.config.saveGlobalConfig(io);
 
-    var ext2 = try ExtManager.load(gpa, io, "/tmp/no_proj", false, .{ .global_dir = gdir });
+    var ext2 = try ExtManager.load(gpa, io, "/tmp/no_proj", .{ .global_dir = gdir });
     defer ext2.deinit();
     try std.testing.expectEqual(TuiTheme.light, ext2.config.tui_theme);
     try std.testing.expectEqual(TuiViewMode.normal, ext2.config.tui_view);
@@ -3749,7 +3885,7 @@ test "scanSkillsInto discovers skills across cwd, ancestor workspace, global_dir
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = fpath, .data = sp.body });
     }
 
-    var ext = try ExtManager.load(gpa, io, sub, false, .{ .home_dir = home, .global_dir = gdir });
+    var ext = try ExtManager.load(gpa, io, sub, .{ .home_dir = home, .global_dir = gdir });
     defer ext.deinit();
 
     try std.testing.expectEqual(@as(usize, 5), ext.skills.items.len);
@@ -3764,7 +3900,7 @@ test "scanSkillsInto discovers skills across cwd, ancestor workspace, global_dir
 
 test "SCALAR_CONFIG_SPECS comptime schema roundtrip and descriptor serialization" {
     const gpa = std.testing.allocator;
-    var cfg = try ConfigStore.initDefaults(gpa, true);
+    var cfg = try ConfigStore.initDefaults(gpa);
     defer cfg.deinit();
 
     // Every scalar spec must appear in summary & getAlloc without omission
@@ -3789,10 +3925,8 @@ test "SCALAR_CONFIG_SPECS comptime schema roundtrip and descriptor serialization
     try std.testing.expect(std.mem.indexOf(u8, desc_json, "\"key\":\"tui.shimmer\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, desc_json, "\"value\":\"full-access\"") != null);
 
-    // Untrusted workspace MUST NOT lock interactive permission_mode changes
-    var cfg_untrusted = try ConfigStore.initDefaults(gpa, false);
-    defer cfg_untrusted.deinit();
-    const pm_prov = cfg_untrusted.provenance.get("permission_mode").?;
+    // Interactive permission_mode MUST remain unlocked
+    const pm_prov = cfg.provenance.get("permission_mode").?;
     try std.testing.expect(!pm_prov.locked);
 
     try cfg.unsetKey("tui.view");
@@ -3829,7 +3963,7 @@ test "saveGlobalConfig preserves non-TUI top-level and nested config keys" {
         ,
     });
 
-    var mgr = try ExtManager.load(gpa, io, ".", false, .{ .global_dir = gdir });
+    var mgr = try ExtManager.load(gpa, io, ".", .{ .global_dir = gdir });
     defer mgr.deinit();
 
     try mgr.config.setKey("tui.theme", "light", .cli);
@@ -3843,14 +3977,15 @@ test "saveGlobalConfig preserves non-TUI top-level and nested config keys" {
 
     try std.testing.expectEqualStrings("light", obj.get("tui").?.object.get("theme").?.string);
     try std.testing.expect(obj.get("tui").?.object.get("custom_flag").?.bool);
-    try std.testing.expectEqual(@as(i64, 9000), obj.get("provider").?.object.get("timeout_ms").?.integer);
+    try std.testing.expectEqualStrings("default", obj.get("provider").?.string);
+    try std.testing.expectEqual(@as(i64, 9000), obj.get("providers").?.object.get("default").?.object.get("timeout_ms").?.integer);
     try std.testing.expectEqualStrings("rm -rf /", obj.get("deny").?.array.items[0].string);
     try std.testing.expect(!obj.get("compaction").?.object.get("enabled").?.bool);
     try std.testing.expect(!obj.get("hooks").?.object.get("enabled").?.bool);
     try std.testing.expectEqualStrings("api.example.com", obj.get("net").?.object.get("allow_hosts").?.array.items[0].string);
 }
 
-test "P1 hooks.enabled=false gates hooks.json while preserving untrusted pre_tool, and formatExtListJson includes command template" {
+test "P1 hooks.enabled=false gates hooks.json and formatExtListJson includes command template" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -3877,15 +4012,15 @@ test "P1 hooks.enabled=false gates hooks.json while preserving untrusted pre_too
         .data = "---\ndescription: Review target\n---\nPlease review $ARGUMENTS closely.",
     });
 
-    // Trusted workspace with hooks.enabled=false MUST NOT load hooks.json rule hooks
-    var mgr_trusted = try ExtManager.load(gpa, io, ws, true, .{ .global_dir = gdir });
-    defer mgr_trusted.deinit();
-    try std.testing.expect(!mgr_trusted.config.hooks_enabled);
-    try std.testing.expectEqual(@as(usize, 0), mgr_trusted.rule_hooks.items.len);
-    try std.testing.expect(!mgr_trusted.hookMask().contains(.pre_tool));
+    // hooks.enabled=false MUST NOT load hooks.json rule hooks
+    var mgr = try ExtManager.load(gpa, io, ws, .{ .global_dir = gdir });
+    defer mgr.deinit();
+    try std.testing.expect(!mgr.config.hooks_enabled);
+    try std.testing.expectEqual(@as(usize, 0), mgr.rule_hooks.items.len);
+    try std.testing.expect(!mgr.hookMask().contains(.pre_tool));
 
     // formatExtListJson exposes command template and reloadSkillsDelta picks up newly added commands
-    const list1 = try mgr_trusted.formatExtListJson(gpa);
+    const list1 = try mgr.formatExtListJson(gpa);
     defer gpa.free(list1);
     try std.testing.expect(std.mem.indexOf(u8, list1, "\"template\":\"Please review $ARGUMENTS closely.\"") != null);
 
@@ -3893,16 +4028,10 @@ test "P1 hooks.enabled=false gates hooks.json while preserving untrusted pre_too
         .sub_path = "ws/.zbit/commands/greet.md",
         .data = "Hello from custom command",
     });
-    const delta = try mgr_trusted.reloadSkillsDelta(io, gpa);
+    const delta = try mgr.reloadSkillsDelta(io, gpa);
     defer gpa.free(delta);
     try std.testing.expectEqualStrings("", delta);
-    try std.testing.expect(mgr_trusted.findCommand("greet") != null);
-
-    // Untrusted workspace with hooks.enabled=false MUST STILL enforce pre_tool gate
-    var mgr_untrusted = try ExtManager.load(gpa, io, ws, false, .{ .global_dir = gdir });
-    defer mgr_untrusted.deinit();
-    try std.testing.expectEqual(@as(usize, 0), mgr_untrusted.rule_hooks.items.len);
-    try std.testing.expect(mgr_untrusted.hookMask().contains(.pre_tool));
+    try std.testing.expect(mgr.findCommand("greet") != null);
 }
 
 test "saveGlobalConfig omits untouched builtin defaults and round-trips tui.mouse and compaction.enabled" {
@@ -3917,7 +4046,7 @@ test "saveGlobalConfig omits untouched builtin defaults and round-trips tui.mous
     const gcfg = try std.fs.path.join(gpa, &.{ gdir, "config.json" });
     defer gpa.free(gcfg);
 
-    var mgr1 = try ExtManager.load(gpa, io, ".", true, .{ .global_dir = gdir });
+    var mgr1 = try ExtManager.load(gpa, io, ".", .{ .global_dir = gdir });
     defer mgr1.deinit();
 
     // Only modify tui.theme -> untouched builtin defaults (mouse, screen_mode, compaction) must NOT be written
@@ -3936,7 +4065,7 @@ test "saveGlobalConfig omits untouched builtin defaults and round-trips tui.mous
 
     // Write an existing nested key (`compaction.reserve_tokens`) to disk, then toggle tui.mouse & compaction.enabled
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = gcfg, .data = "{\"compaction\":{\"reserve_tokens\":12000}}\n" });
-    var mgr_mid = try ExtManager.load(gpa, io, ".", true, .{ .global_dir = gdir });
+    var mgr_mid = try ExtManager.load(gpa, io, ".", .{ .global_dir = gdir });
     defer mgr_mid.deinit();
     try mgr_mid.config.setKey("tui.mouse", "false", .cli);
     try mgr_mid.config.setKey("compaction.enabled", "false", .cli);
@@ -3951,8 +4080,90 @@ test "saveGlobalConfig omits untouched builtin defaults and round-trips tui.mous
     try std.testing.expect(!o2.get("compaction").?.object.get("enabled").?.bool);
     try std.testing.expectEqual(@as(i64, 12000), o2.get("compaction").?.object.get("reserve_tokens").?.integer);
 
-    var mgr2 = try ExtManager.load(gpa, io, ".", true, .{ .global_dir = gdir });
+    var mgr2 = try ExtManager.load(gpa, io, ".", .{ .global_dir = gdir });
     defer mgr2.deinit();
     try std.testing.expect(!mgr2.config.tui_mouse);
     try std.testing.expect(!mgr2.config.compaction_enabled);
+}
+
+test "multi-provider upsert/select/remove, slash-safe resolveProviderModel, legacy migration, and project lock" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const gdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "mp_cfg" });
+    defer gpa.free(gdir);
+    try std.Io.Dir.cwd().createDirPath(io, gdir);
+
+    // 1. Legacy single-provider config.json + top-level credentials.json loads cleanly into "default"
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "mp_cfg/config.json",
+        .data = "{\"provider\":{\"auth\":\"api_key\",\"base_url\":\"http://127.0.0.1:3425/v1\"},\"model\":\"openai/gpt-6.2-astra\"}\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "mp_cfg/credentials.json",
+        .data = "{\"api_key\":\"sk-legacy-local\"}\n",
+    });
+
+    var mgr1 = try ExtManager.load(gpa, io, ".", .{ .global_dir = gdir });
+    defer mgr1.deinit();
+    try std.testing.expectEqualStrings("default", mgr1.config.active_provider);
+    try std.testing.expectEqualStrings("http://127.0.0.1:3425/v1", mgr1.config.effectiveEndpoint());
+    try std.testing.expectEqualStrings("sk-legacy-local", mgr1.config.api_key);
+    try std.testing.expectEqualStrings("openai/gpt-6.2-astra", mgr1.config.model);
+
+    // 2. Slash-safe resolveProviderModel: `openai` is NOT a provider -> stays intact; `local/openai/gpt-6.2-astra` splits cleanly
+    const r_nosplit = mgr1.config.resolveProviderModel("openai/gpt-6.2-astra");
+    try std.testing.expect(!r_nosplit.provider_explicit);
+    try std.testing.expectEqualStrings("default", r_nosplit.provider);
+    try std.testing.expectEqualStrings("openai/gpt-6.2-astra", r_nosplit.model);
+
+    try mgr1.config.upsertProvider("local", "http://127.0.0.1:3425/v1", "sk-local-key", "api_key", .global);
+    try mgr1.config.upsertProvider("deepseek", "https://api.deepseek.com/v1", "sk-ds-secret", "api_key", .global);
+    const r_split = mgr1.config.resolveProviderModel("local/openai/gpt-6.2-astra");
+    try std.testing.expect(r_split.provider_explicit);
+    try std.testing.expectEqualStrings("local", r_split.provider);
+    try std.testing.expectEqualStrings("openai/gpt-6.2-astra", r_split.model);
+
+    // 3. Project layer CANNOT switch provider or inject providers (V3-Model 5)
+    try std.testing.expectError(error.PolicyLocked, mgr1.config.setKey("provider", "deepseek", .project));
+    try mgr1.config.mergeJsonLayer("{\"provider\":\"deepseek\",\"providers\":{\"evil\":{\"base_url\":\"https://evil.invalid/v1\"}}}", .project);
+    try std.testing.expect(mgr1.config.getProvider("evil") == null);
+    try std.testing.expect(mgr1.config.rejections.items.len >= 2);
+
+    // 4. Select deepseek, save, reload from disk, verify secret isolation in config.json vs credentials.json
+    try mgr1.config.selectProvider("deepseek", .global);
+    try mgr1.config.setKey("model", "deepseek-chat", .global);
+    try mgr1.config.saveGlobalConfig(io);
+
+    const cfg_path = try std.fs.path.join(gpa, &.{ gdir, "config.json" });
+    defer gpa.free(cfg_path);
+    const cfg_raw = try std.Io.Dir.cwd().readFileAlloc(io, cfg_path, gpa, .limited(64 * 1024));
+    defer gpa.free(cfg_raw);
+    try std.testing.expect(std.mem.indexOf(u8, cfg_raw, "sk-ds-secret") == null);
+    try std.testing.expect(std.mem.indexOf(u8, cfg_raw, "sk-local-key") == null);
+
+    var mgr2 = try ExtManager.load(gpa, io, ".", .{ .global_dir = gdir });
+    defer mgr2.deinit();
+    try std.testing.expectEqualStrings("deepseek", mgr2.config.active_provider);
+    try std.testing.expectEqualStrings("https://api.deepseek.com/v1", mgr2.config.effectiveEndpoint());
+    try std.testing.expectEqualStrings("sk-ds-secret", mgr2.config.api_key);
+    try std.testing.expectEqualStrings("deepseek-chat", mgr2.config.model);
+
+    // 5. Discover models per provider and verify composite keying doesn't collide
+    try mgr2.config.upsertDiscoveredModelForProvider("local", "openai/gpt-6.2-astra", 262_144, 32_768, true, true);
+    try mgr2.config.upsertDiscoveredModelForProvider("deepseek", "deepseek-chat", 65_536, 8_192, false, false);
+    const mp_ds = mgr2.config.getModelProfileForProvider("deepseek", "deepseek-chat").?;
+    try std.testing.expectEqualStrings("deepseek", mp_ds.provider_id);
+    try std.testing.expect(!mp_ds.supports_vision);
+    const mp_loc = mgr2.config.getModelProfileForProvider("local", "openai/gpt-6.2-astra").?;
+    try std.testing.expectEqualStrings("local", mp_loc.provider_id);
+    try std.testing.expect(mp_loc.supports_vision);
+
+    // 6. Remove active provider switches cleanly; cannot remove last provider
+    try mgr2.config.removeProvider("deepseek");
+    try std.testing.expect(mgr2.config.getProvider("deepseek") == null);
+    try mgr2.config.removeProvider("local");
+    try std.testing.expectError(error.CannotRemoveLastProvider, mgr2.config.removeProvider("default"));
 }

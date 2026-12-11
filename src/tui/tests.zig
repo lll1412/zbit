@@ -369,9 +369,9 @@ test "ThemeTokens dark (#0F0F10), light (#FFFFFF), NO_COLOR, and thinking dim+it
     try std.testing.expect(vaxis.Color.eql(nc.link, .default));
 }
 
-test "17 built-in slash commands, /compact [focus], RunningQueue 3-state, and Command Data Panel" {
+test "18 built-in slash commands, /compact [focus], RunningQueue 3-state, and Command Data Panel" {
     const gpa = std.testing.allocator;
-    try std.testing.expectEqual(@as(usize, 17), BUILTIN_SLASH_COMMANDS.len);
+    try std.testing.expectEqual(@as(usize, 18), BUILTIN_SLASH_COMMANDS.len);
 
     const compact = resolveSlashCommand("/compact preserve exact file paths").?;
     try std.testing.expectEqual(SlashCommandId.compact, compact.spec.id);
@@ -547,12 +547,12 @@ test "TUI provider/models RPC hydration, model cycling, effort clamping, and /mo
     // /model refresh & /model gpt-4o-mini slash commands
     state.panel.open = false;
     try executeSlashCommand(gpa, &vx, &null_w, &client, &state, .{
-        .spec = BUILTIN_SLASH_COMMANDS[0],
+        .spec = resolveSlashCommand("/model").?.spec,
         .args = "refresh",
     });
     try std.testing.expectEqualStrings("refreshing models", state.notice());
     try executeSlashCommand(gpa, &vx, &null_w, &client, &state, .{
-        .spec = BUILTIN_SLASH_COMMANDS[0],
+        .spec = resolveSlashCommand("/model").?.spec,
         .args = "gpt-4o-mini",
     });
     try std.testing.expectEqualStrings("gpt-4o-mini", state.activeModel());
@@ -569,13 +569,12 @@ test "TUI config/get hydrates light theme, permission_mode, and running_queue_mo
 
     var client = serve.Client.connectFd(gpa, io, -1);
     state.req_config_get = 99;
-    try handleRpcEvent(gpa, &state, &client, "{\"jsonrpc\":\"2.0\",\"id\":99,\"result\":{\"tui_theme\":\"light\",\"permission_mode\":\"auto\",\"running_queue_mode\":\"steer\",\"trusted\":true,\"branch_generation\":2}}");
+    try handleRpcEvent(gpa, &state, &client, "{\"jsonrpc\":\"2.0\",\"id\":99,\"result\":{\"tui_theme\":\"light\",\"permission_mode\":\"auto\",\"running_queue_mode\":\"steer\",\"branch_generation\":2}}");
 
     try std.testing.expectEqual(ThemeMode.light, state.theme_mode);
     try std.testing.expectEqual(ThemeMode.light, state.panel.currentTheme());
     try std.testing.expectEqualStrings("auto", state.panel.currentPerm());
     try std.testing.expectEqual(QueueItemMode.steer, state.queue.default_mode);
-    try std.testing.expect(state.trusted);
     try std.testing.expectEqual(@as(u32, 2), state.branch_generation);
 }
 
@@ -698,11 +697,10 @@ test "TUI @ autocomplete, RPC hydration, multi-line composer, history, shortcuts
 
     // 1. Hydrate @ candidates from ext/list + workspace/files
     state.req_ext_list = 41;
-    try handleRpcEvent(gpa, &state, &client, "{\"jsonrpc\":\"2.0\",\"id\":41,\"result\":{\"trusted\":true,\"skills\":[{\"name\":\"zig-017-style\",\"description\":\"Zig style guide\"}]}}");
+    try handleRpcEvent(gpa, &state, &client, "{\"jsonrpc\":\"2.0\",\"id\":41,\"result\":{\"skills\":[{\"name\":\"zig-017-style\",\"description\":\"Zig style guide\"}]}}");
     state.req_workspace_files = 42;
     try handleRpcEvent(gpa, &state, &client, "{\"jsonrpc\":\"2.0\",\"id\":42,\"result\":{\"files\":[\"README.md\",\"src/serve.zig\",\"src/main.zig\"]}}");
 
-    try std.testing.expect(state.trusted);
     try std.testing.expectEqual(@as(usize, 4), state.at_candidates.items.len);
 
     // Type "check @RE" -> Tab completes to "check @README.md "
@@ -1198,7 +1196,7 @@ test "applyConfigPayload hydrates source, locked, tui.view, normalized permissio
     defer h.deinit();
     setFieldOptionByStr(h.state.panel.fieldPtr(.permission_mode), "full-access");
     try executeSlashCommand(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{
-        .spec = BUILTIN_SLASH_COMMANDS[2],
+        .spec = resolveSlashCommand("/permissions").?.spec,
         .args = "accept-edits",
     });
     try std.testing.expectEqualStrings("full-access", h.state.panel.currentPerm());
@@ -2456,7 +2454,7 @@ test "P1 copy full reply, /new reset, custom commands, paste routing, rollback, 
     const ext_parsed = try std.json.parseFromSlice(
         std.json.Value,
         gpa,
-        "{\"trusted\":true,\"skills\":[{\"name\":\"sk1\",\"description\":\"d\"}],\"commands\":[{\"name\":\"review\",\"description\":\"code review\",\"template\":\"Check $ARGUMENTS carefully\"}],\"rules\":[{\"id\":\"r1\",\"point\":\"pre_tool\",\"action\":\"deny\",\"source\":\"project\"}]}",
+        "{\"skills\":[{\"name\":\"sk1\",\"description\":\"d\"}],\"commands\":[{\"name\":\"review\",\"description\":\"code review\",\"template\":\"Check $ARGUMENTS carefully\"}],\"rules\":[{\"id\":\"r1\",\"point\":\"pre_tool\",\"action\":\"deny\",\"source\":\"project\"}]}",
         .{},
     );
     defer ext_parsed.deinit();
@@ -2591,4 +2589,75 @@ test "Config panel exposes tui.mouse and compaction.enabled and syncs via config
     const reqs = if (@as(isize, @bitCast(n1)) > 0) rbuf[0..n1] else "";
     try std.testing.expect(std.mem.indexOf(u8, reqs, "\"key\":\"compaction.enabled\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, reqs, "\"key\":\"tui.mouse\"") != null);
+}
+
+test "TUI multi-provider hydration, Config panel provider cycling, and slash-safe cross-provider /model selection" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var h = try TestRenderHarness.init(gpa, io, 100, 24);
+    defer h.deinit();
+
+    var fds: [2]i32 = undefined;
+    const rc = std.os.linux.socketpair(std.os.linux.AF.UNIX, std.os.linux.SOCK.STREAM | std.os.linux.SOCK.NONBLOCK, 0, &fds);
+    try std.testing.expectEqual(@as(usize, 0), rc);
+    const server_file: std.Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = true } };
+    defer server_file.close(io);
+    h.client = serve.Client.connectFd(gpa, io, fds[1]);
+    defer h.client.deinit();
+
+    h.state.req_provider_get = 950;
+    try handleRpcEvent(
+        gpa,
+        &h.state,
+        &h.client,
+        "{\"jsonrpc\":\"2.0\",\"id\":950,\"result\":{\"id\":\"local\",\"base_url\":\"http://127.0.0.1:3425/v1\",\"has_api_key\":true,\"model\":\"openai/gpt-6.2-astra\",\"effort\":\"high\",\"context_window\":262144,\"max_output_tokens\":32768,\"supports_vision\":true,\"supports_reasoning\":true,\"providers\":[{\"id\":\"deepseek\",\"base_url\":\"https://api.deepseek.com/v1\",\"has_api_key\":true,\"is_active\":false},{\"id\":\"local\",\"base_url\":\"http://127.0.0.1:3425/v1\",\"has_api_key\":true,\"is_active\":true}]}}",
+    );
+    try std.testing.expectEqualStrings("local", h.state.activeProvider());
+    try std.testing.expectEqual(@as(usize, 2), h.state.providers.items.len);
+
+    h.state.req_models_list = 951;
+    try handleRpcEvent(
+        gpa,
+        &h.state,
+        &h.client,
+        "{\"jsonrpc\":\"2.0\",\"id\":951,\"result\":{\"active_provider\":\"local\",\"active_model\":\"openai/gpt-6.2-astra\",\"active_effort\":\"high\",\"models\":[{\"id\":\"openai/gpt-6.2-astra\",\"provider_id\":\"local\",\"context_window\":262144,\"max_output_tokens\":32768,\"supports_vision\":true,\"supports_reasoning\":true,\"discovered\":true},{\"id\":\"deepseek-reasoner\",\"provider_id\":\"deepseek\",\"context_window\":131072,\"max_output_tokens\":16384,\"supports_vision\":false,\"supports_reasoning\":true,\"discovered\":true}]}}",
+    );
+    try std.testing.expectEqual(@as(usize, 2), h.state.models.items.len);
+
+    // /model arg picker lists both provider-bound models with qualified values
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const m_opts = try collectSlashArgOptions(arena.allocator(), &h.state, .{ .cmd_id = .model, .cmd_name = "model", .query = "" });
+    try std.testing.expect(m_opts.len >= 2);
+    try std.testing.expectEqualStrings("local/openai/gpt-6.2-astra", m_opts[0].value);
+    try std.testing.expect(m_opts[0].is_active);
+    try std.testing.expectEqualStrings("deepseek/deepseek-reasoner", m_opts[1].value);
+    try std.testing.expect(!m_opts[1].is_active);
+
+    // Cycle .provider in Config panel -> switches from local -> deepseek and emits provider/select
+    h.state.panel.openTab(.config);
+    h.state.panel.config_vp.selected = ConfigFieldId.provider.idx();
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "local")) != null);
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.right });
+    try std.testing.expectEqualStrings("deepseek", h.state.activeProvider());
+    try std.testing.expectEqualStrings("https://api.deepseek.com/v1", h.state.activeBaseUrl());
+
+    // Slash command `/model local/openai/gpt-6.2-astra` switches back to local while preserving `/` in model ID!
+    h.state.panel.open = false;
+    try executeSlashCommand(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{
+        .spec = resolveSlashCommand("/model").?.spec,
+        .args = "local/openai/gpt-6.2-astra",
+    });
+    try std.testing.expectEqualStrings("local", h.state.activeProvider());
+    try std.testing.expectEqualStrings("openai/gpt-6.2-astra", h.state.activeModel());
+
+    var rbuf: [4096]u8 = undefined;
+    const n1 = std.os.linux.read(fds[0], &rbuf, rbuf.len);
+    const reqs = if (@as(isize, @bitCast(n1)) > 0) rbuf[0..n1] else "";
+    try std.testing.expect(std.mem.indexOf(u8, reqs, "\"method\":\"provider/select\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, reqs, "\"method\":\"model/select\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, reqs, "\"provider\":\"local\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, reqs, "\"model\":\"openai/gpt-6.2-astra\"") != null);
 }

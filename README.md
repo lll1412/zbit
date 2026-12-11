@@ -21,15 +21,27 @@ gh api repos/lll1412/zbit/contents/install.sh -H "Accept: application/vnd.github
 
 Options: `--version TAG`, `--dir PATH` (default `~/.local/bin`), `--repo OWNER/REPO`, `--from-source`.
 
-### Self-Update (`zbit update`)
+### Self-Update (`zbit update` / `-u`)
 
 ```bash
-zbit update --check            # Check if a newer GitHub Release exists
+zbit -u --check                # Check if a newer GitHub Release exists
 zbit update                    # Download, verify SHA-256, and atomically update zbit
-zbit update --version v0.1.0   # Install a specific tag (--force to reinstall)
+zbit update v0.2.0 --force     # Install or reinstall a specific release tag
 ```
 
-For private repositories, `zbit update` automatically reads `GITHUB_TOKEN`, `GH_TOKEN`, or `gh auth token`.
+### Multi-Provider & CLI Overview
+
+```bash
+zbit -v                        # Print version (`zbit version --verbose` for details)
+zbit provider list             # List configured providers (`*` = active)
+zbit provider add deepseek --base-url https://api.deepseek.com/v1 --api-key sk-... --default
+zbit model list                # Discover /v1/models across all configured providers
+zbit model use deepseek/deepseek-reasoner --effort high
+zbit config                    # Show grouped configuration (`config set|get|unset|explain|path`)
+zbit rpc                       # Stdio JSON-RPC 2.0 host
+```
+
+Providers are stored in `~/.config/zbit/config.json` (`"provider"`, `"providers"`) with per-provider secrets isolated in `0600` `~/.config/zbit/credentials.json` (`"providers"`). For private repositories, `zbit update` automatically reads `GITHUB_TOKEN`, `GH_TOKEN`, or `gh auth token`.
 
 ## Architecture (`src/`)
 
@@ -38,11 +50,11 @@ For private repositories, `zbit update` automatically reads `GITHUB_TOKEN`, `GH_
 3. `net.zig` — `ConnPool` (`std.http.Client` & socket timeouts), `UnixSocketPair` (`AF_UNIX` `socketpair`), zero-alloc `SseScanner`
 4. `llm.zig` — `SendPart` request encoder, OpenAI Chat Completions streaming, `/v1/models` discovery, retry/backoff & usage tracker
 5. `tools.zig` — `Registry`, `JobManager` (`pgid=0`), `Scheduler`, chunked `read` (NUL binary check + `FileReadState`), `grep`/`find`, `edit`/`write`, `todo`, `ask_user_question`
-6. `ext.zig` — Trust/policy gate (`ask`/`auto`/`full_access`), two-tier config merge, rule hooks, `SKILL.md` index & on-demand loader
+6. `ext.zig` — Policy lock & permission baseline (`ask`/`auto`/`full_access`), two-tier config merge, rule hooks, `SKILL.md` index & on-demand loader
 7. `agent.zig` — Single-writer Session actor (`Io.Group.concurrent`), WAL turn state machine, context governance, `LoopGuard`
 8. `serve.zig` — JSON-RPC 2.0 server & client (`UnixSocketPair`, stdio, headless)
 9. `tui.zig` + `tui/*.zig` — `libvaxis` terminal client facade (`theme`, `markdown`, `composer`, `state`, `rpc`, `layout`, `input`, `render`, `tests`) (`serve.Client` only; enforced across 19 modules by AST-level `zig build check-arch`)
-10. `main.zig` — CLI dispatch, trust/handshake sequencing, `UnixSocketPair` TUI launch, and `zbit update` self-updater
+10. `main.zig` — CLI dispatch, session setup, `UnixSocketPair` TUI launch, and `zbit update` self-updater
 
 ## Documentation, Tests & Benchmarks
 

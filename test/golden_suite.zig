@@ -380,7 +380,7 @@ test "Compaction Probe Eval: 1/3/5-round consecutive compaction validates all 5 
     const spec = parsed_assertions.value.object;
 
     const allocs = mem_mod.Allocators.init(gpa);
-    var ext = try ext_mod.ExtManager.load(gpa, io, ".", true, .{});
+    var ext = try ext_mod.ExtManager.load(gpa, io, ".", .{});
     defer ext.deinit();
     var reg = try tools.Registry.init(gpa, false);
     defer reg.deinit();
@@ -527,7 +527,7 @@ test "Negative Control: compaction length truncation, emitted tool_call, missing
     defer gpa.free(blob_dir);
 
     const allocs = mem_mod.Allocators.init(gpa);
-    var ext = try ext_mod.ExtManager.load(gpa, io, ".", true, .{});
+    var ext = try ext_mod.ExtManager.load(gpa, io, ".", .{});
     defer ext.deinit();
     var reg = try tools.Registry.init(gpa, false);
     defer reg.deinit();

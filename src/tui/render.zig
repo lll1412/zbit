@@ -117,11 +117,21 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
     const bot_y: i17 = @intCast(win.height - Layout.bottom_bar_rows);
     const bot_bar = win.child(.{ .x_off = 0, .y_off = bot_y, .width = win.width, .height = Layout.bottom_bar_rows });
     bot_bar.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.barStyle() });
-    const bot_left = try fa.print(" {s} · {s} · {s}", .{
-        state.activeModel(),
-        state.activeEffortStr(),
-        state.panel.currentPerm(),
-    });
+    const show_prov_prefix = state.providers.items.len > 1 or
+        (state.activeProvider().len > 0 and !std.mem.eql(u8, state.activeProvider(), "default"));
+    const bot_left = if (show_prov_prefix)
+        try fa.print(" {s}/{s} · {s} · {s}", .{
+            state.activeProvider(),
+            state.activeModel(),
+            state.activeEffortStr(),
+            state.panel.currentPerm(),
+        })
+    else
+        try fa.print(" {s} · {s} · {s}", .{
+            state.activeModel(),
+            state.activeEffortStr(),
+            state.panel.currentPerm(),
+        });
     _ = bot_bar.printSegment(.{ .text = bot_left, .style = tokens.barStyle() }, .{});
 
     var ptok_buf: [24]u8 = undefined;
@@ -943,6 +953,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                     }
                     break :blk try fa.print("[{s}|]", .{state.inline_edit_buf.items});
                 } else if (fid) |field_id| switch (field_id) {
+                    .provider => state.activeProvider(),
                     .model => state.activeModel(),
                     .effort => state.activeEffortStr(),
                     .provider_base_url => state.activeBaseUrl(),
@@ -1096,12 +1107,12 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                 "  Unresolved 0 call(s) · WAL outcome tracking clean";
             const status_lines = [10][]const u8{
                 "  ── Runtime ──",
-                "  Engine   zbit 0.1.0 (zig 0.17.1) · serve via UnixSocketPair",
-                try fa.print("  State    {s} · running:{} · theme:{s} · view:{s}", .{
-                    if (state.trusted) "trusted workspace" else "untrusted workspace",
+                "  Engine   zbit 0.2.0 (zig 0.17.1) · serve via UnixSocketPair",
+                try fa.print("  State    running:{} · theme:{s} · view:{s} · perm:{s}", .{
                     state.is_running,
                     @tagName(state.panel.currentTheme()),
                     @tagName(state.view_mode),
+                    state.panel.currentPerm(),
                 }),
                 try fa.print("  Exts     skills:{d} · cmds:{d} · rules:{d}", .{
                     skill_cnt,
@@ -1121,7 +1132,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                 }),
                 "  TTY      0 probes · DECSCUSR 1 block · OSC 8/22 links active",
             };
-            const help_lines = [18][]const u8{
+            const help_lines = [19][]const u8{
                 "  ── Keybindings ──",
                 "  Ctrl+P         Toggle Config / Data panel",
                 "  Ctrl+T         Cycle turn fold (auto / all / off)",
@@ -1132,14 +1143,15 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                 "  Click ▸/▾      Expand or collapse Activity / Thinking / Tool",
                 "  Click >        Fold or unfold a turn block",
                 "  Ctrl+Click     Open URL or workspace file / directory",
-                "  ── Slash Commands ──",
-                "  /model         Switch or refresh provider models",
+                "  ── Slash Commands & CLI ──",
+                "  /provider      Switch active LLM provider (`zbit provider ...`)",
+                "  /model         Switch/refresh bound models (`zbit model use <p>/<m>`)",
                 "  /thinking      Set reasoning effort level",
                 "  /permissions   Set ask / auto / full-access",
                 "  /resume        Resume a saved workspace session",
                 "  /rewind        Rewind conversation & files [turn] [--files]",
                 "  /jobs /status  Inspect background jobs or runtime status",
-                "  /compact /new  Run 9-section compact, /fork, or fresh session",
+                "  CLI            `zbit run|provider|model|session|config|doctor|rpc|update`",
             };
             const ro_lines: []const []const u8 = switch (state.panel.tab) {
                 .context => &ctx_lines,

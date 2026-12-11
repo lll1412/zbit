@@ -64,6 +64,7 @@ const sendQuestionRespondRpc = rpc.sendQuestionRespondRpc;
 const sendJobsListRpc = rpc.sendJobsListRpc;
 const sendJobsKillRpc = rpc.sendJobsKillRpc;
 const sendProviderSetRpc = rpc.sendProviderSetRpc;
+const sendProviderSelectRpc = rpc.sendProviderSelectRpc;
 const stepConfigField = rpc.stepConfigField;
 
 pub fn handleMouseEvent(l0: std.mem.Allocator, vx: *vaxis.Vaxis, state: *TuiAppState, mouse: vaxis.Mouse) !void {
@@ -612,7 +613,7 @@ pub fn handleKeyPress(
         const effort_field = state.panel.fieldPtr(.effort);
         effort_field.selected_opt = (effort_field.selected_opt + 1) % effort_field.options.len;
         state.setNotice(effort_field.value());
-        try sendModelSelectRpc(l0, client, state, state.activeModel(), effort_field.value());
+        try sendModelSelectRpc(l0, client, state, state.activeProvider(), state.activeModel(), effort_field.value());
         return;
     }
 
@@ -1452,6 +1453,18 @@ pub fn executeSlashCommand(
 ) !void {
     switch (slash.spec.id) {
         .quit => state.should_quit = true,
+        .provider => {
+            const arg = std.mem.trim(u8, slash.args, " \t\r\n");
+            if (arg.len == 0) {
+                state.panel.openTab(.config);
+                state.panel.config_vp.selected = ConfigFieldId.provider.idx();
+            } else {
+                state.setActiveProviderBuf(arg);
+                state.syncSelectionToActiveProvider();
+                try sendProviderSelectRpc(l0, client, state, arg);
+                state.setNotice("provider selected");
+            }
+        },
         .model => {
             const arg = std.mem.trim(u8, slash.args, " \t\r\n");
             if (arg.len == 0) {
@@ -1462,9 +1475,27 @@ pub fn executeSlashCommand(
                 state.setNotice("refreshing models");
             } else {
                 state.savePrevModelForRollback();
-                state.setActiveModelBuf(arg);
+                var target_prov: ?[]const u8 = null;
+                var target_model: []const u8 = arg;
+                if (std.mem.indexOfScalar(u8, arg, '/')) |slash_idx| {
+                    if (slash_idx > 0 and slash_idx + 1 < arg.len) {
+                        const cand_p = arg[0..slash_idx];
+                        for (state.providers.items) |p| {
+                            if (std.mem.eql(u8, p.id, cand_p)) {
+                                target_prov = p.id;
+                                target_model = arg[slash_idx + 1 ..];
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (target_prov) |pid| {
+                    state.setActiveProviderBuf(pid);
+                    state.syncSelectionToActiveProvider();
+                }
+                state.setActiveModelBuf(target_model);
                 state.syncSelectionToActiveModel();
-                try sendModelSelectRpc(l0, client, state, arg, null);
+                try sendModelSelectRpc(l0, client, state, target_prov, target_model, null);
                 state.setNotice("model selected");
             }
         },
@@ -1480,7 +1511,7 @@ pub fn executeSlashCommand(
                 } else {
                     state.savePrevModelForRollback();
                     state.setEffortIdxByStr(norm_eff);
-                    try sendModelSelectRpc(l0, client, state, state.activeModel(), state.activeEffortStr());
+                    try sendModelSelectRpc(l0, client, state, state.activeProvider(), state.activeModel(), state.activeEffortStr());
                     state.setNotice(state.activeEffortStr());
                 }
             } else {
