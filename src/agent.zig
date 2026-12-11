@@ -205,8 +205,8 @@ pub const EventPayload = union(enum) {
     text_delta: []const u8,
     reasoning_delta: []const u8,
     attempt_discarded: struct { attempt_id: u64, reason: llm.DiscardReason },
-    tool_start: struct { call_id: []const u8, name: []const u8 },
-    tool_end: struct { call_id: []const u8, name: []const u8, content: []const u8, is_error: bool },
+    tool_start: struct { call_id: []const u8, name: []const u8, args_summary: []const u8 = "" },
+    tool_end: struct { call_id: []const u8, name: []const u8, args_summary: []const u8 = "", content: []const u8, is_error: bool },
     approval_required: struct {
         approval_id: u64,
         tool_name: []const u8,
@@ -1639,10 +1639,12 @@ pub const Session = struct {
             .tool_start => |ts| {
                 l0.free(ts.call_id);
                 l0.free(ts.name);
+                if (ts.args_summary.len > 0) l0.free(ts.args_summary);
             },
             .tool_end => |te| {
                 l0.free(te.call_id);
                 l0.free(te.name);
+                if (te.args_summary.len > 0) l0.free(te.args_summary);
                 l0.free(te.content);
             },
             .approval_required => |ar| {
@@ -1853,9 +1855,10 @@ pub const Session = struct {
                 },
                 .tool_committed => {
                     const tname = if (obj.get("name")) |nv| if (nv == .string) nv.string else "" else "";
+                    const args_sum = if (obj.get("args_summary")) |sv| if (sv == .string) sv.string else "" else "";
                     const content = if (obj.get("content")) |cv| if (cv == .string) cv.string else "" else "";
                     if (tname.len == 0) continue;
-                    try appendToolHistoryAndSegment(self, rec.turn_id, rec.step_idx, rec.call_id, tname, content);
+                    try appendToolHistoryAndSegmentWithSummary(self, rec.turn_id, rec.step_idx, rec.call_id, tname, args_sum, content);
                 },
                 else => {},
             }
@@ -1975,6 +1978,10 @@ pub const Session = struct {
             try std.json.Stringify.encodeJsonString(role_s, .{}, &w.writer);
             try w.writer.writeAll(",\"name\":");
             try std.json.Stringify.encodeJsonString(e.tool_name, .{}, &w.writer);
+            if (e.tool_args_summary.len > 0) {
+                try w.writer.writeAll(",\"args_summary\":");
+                try std.json.Stringify.encodeJsonString(e.tool_args_summary, .{}, &w.writer);
+            }
             try w.writer.writeAll(",\"content\":");
             try std.json.Stringify.encodeJsonString(e.content, .{}, &w.writer);
             try w.writer.writeByte('}');
@@ -2045,6 +2052,7 @@ const HistoryEntry = struct {
     content: []u8,
     tool_call_id: []u8 = &.{},
     tool_name: []u8 = &.{},
+    tool_args_summary: []u8 = &.{},
     tool_calls_json: []u8 = &.{},
     blob_id: ?u64 = null,
     pruned: bool = false,
@@ -2077,6 +2085,7 @@ fn freeHistoryEntry(l0: std.mem.Allocator, e: *HistoryEntry) void {
     if (e.content.len > 0) l0.free(e.content);
     if (e.tool_call_id.len > 0) l0.free(e.tool_call_id);
     if (e.tool_name.len > 0) l0.free(e.tool_name);
+    if (e.tool_args_summary.len > 0) l0.free(e.tool_args_summary);
     if (e.tool_calls_json.len > 0) l0.free(e.tool_calls_json);
 }
 
@@ -2089,6 +2098,8 @@ fn cloneHistoryEntry(l0: std.mem.Allocator, src: HistoryEntry) !HistoryEntry {
     errdefer if (call_id.len > 0) l0.free(call_id);
     const tname = if (src.tool_name.len > 0) try l0.dupe(u8, src.tool_name) else @as([]u8, &.{});
     errdefer if (tname.len > 0) l0.free(tname);
+    const args_sum = if (src.tool_args_summary.len > 0) try l0.dupe(u8, src.tool_args_summary) else @as([]u8, &.{});
+    errdefer if (args_sum.len > 0) l0.free(args_sum);
     const tc_json = if (src.tool_calls_json.len > 0) try l0.dupe(u8, src.tool_calls_json) else @as([]u8, &.{});
     errdefer if (tc_json.len > 0) l0.free(tc_json);
     return .{
@@ -2099,6 +2110,7 @@ fn cloneHistoryEntry(l0: std.mem.Allocator, src: HistoryEntry) !HistoryEntry {
         .content = content,
         .tool_call_id = call_id,
         .tool_name = tname,
+        .tool_args_summary = args_sum,
         .tool_calls_json = tc_json,
         .blob_id = src.blob_id,
         .pruned = src.pruned,
@@ -2408,10 +2420,12 @@ fn emitEvent(self: *Session, payload: EventPayload) !void {
         .tool_start => |ts| .{ .tool_start = .{
             .call_id = try l0.dupe(u8, ts.call_id),
             .name = try l0.dupe(u8, ts.name),
+            .args_summary = if (ts.args_summary.len > 0) try l0.dupe(u8, ts.args_summary) else "",
         } },
         .tool_end => |te| .{ .tool_end = .{
             .call_id = try l0.dupe(u8, te.call_id),
             .name = try l0.dupe(u8, te.name),
+            .args_summary = if (te.args_summary.len > 0) try l0.dupe(u8, te.args_summary) else "",
             .content = try l0.dupe(u8, te.content),
             .is_error = te.is_error,
         } },
@@ -2665,6 +2679,112 @@ fn extractJsonStrField(alloc: std.mem.Allocator, args_json: []const u8, field: [
     return null;
 }
 
+fn formatWorkspaceRelativePath(io: std.Io, alloc: std.mem.Allocator, cwd_raw: []const u8, raw_path: []const u8) ![]u8 {
+    var trimmed = std.mem.trim(u8, raw_path, " \t\r\n");
+    if (trimmed.len == 0) return alloc.dupe(u8, ".");
+    while (std.mem.startsWith(u8, trimmed, "./")) {
+        trimmed = trimmed[2..];
+    }
+    if (trimmed.len == 0) return alloc.dupe(u8, ".");
+    if (!std.fs.path.isAbsolute(trimmed)) {
+        return alloc.dupe(u8, trimmed);
+    }
+    const ws_norm = resolveWorkspaceRootAbs(io, alloc, cwd_raw) catch return alloc.dupe(u8, trimmed);
+    defer alloc.free(ws_norm);
+    const norm_target = normalizePathLexical(alloc, trimmed) catch return alloc.dupe(u8, trimmed);
+    defer alloc.free(norm_target);
+    if (std.mem.eql(u8, norm_target, ws_norm)) return alloc.dupe(u8, ".");
+    if (!std.mem.eql(u8, ws_norm, "/") and norm_target.len > ws_norm.len and
+        std.mem.startsWith(u8, norm_target, ws_norm) and norm_target[ws_norm.len] == '/')
+    {
+        return alloc.dupe(u8, norm_target[ws_norm.len + 1 ..]);
+    }
+    return alloc.dupe(u8, trimmed);
+}
+
+fn collapseInlineWhitespaceTruncated(alloc: std.mem.Allocator, raw: []const u8, max_bytes: usize) ![]u8 {
+    var w: std.Io.Writer.Allocating = .init(alloc);
+    errdefer w.deinit();
+    var prev_space = true;
+    for (std.mem.trim(u8, raw, " \t\r\n")) |ch| {
+        const is_ws = (ch == ' ' or ch == '\t' or ch == '\r' or ch == '\n');
+        if (is_ws) {
+            if (!prev_space) {
+                try w.writer.writeByte(' ');
+                prev_space = true;
+            }
+        } else {
+            try w.writer.writeByte(ch);
+            prev_space = false;
+        }
+    }
+    const s = std.mem.trimEnd(u8, w.written(), " ");
+    const out = if (s.len > max_bytes)
+        try alloc.print("{s}…", .{clampUtf8Bytes(s, max_bytes -| 3)})
+    else
+        try alloc.dupe(u8, s);
+    w.deinit();
+    return out;
+}
+
+fn extractToolDisplayTarget(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    cwd_raw: []const u8,
+    tool_name: []const u8,
+    args_json: []const u8,
+) ![]u8 {
+    if (std.mem.eql(u8, tool_name, "bash")) {
+        if (extractJsonStrField(alloc, args_json, "command")) |cmd| {
+            defer alloc.free(cmd);
+            return collapseInlineWhitespaceTruncated(alloc, cmd, 72);
+        }
+    } else if (std.mem.eql(u8, tool_name, "read") or std.mem.eql(u8, tool_name, "write") or std.mem.eql(u8, tool_name, "edit")) {
+        if (extractJsonStrField(alloc, args_json, "path")) |p| {
+            defer alloc.free(p);
+            const rel = try formatWorkspaceRelativePath(io, alloc, cwd_raw, p);
+            defer alloc.free(rel);
+            return collapseInlineWhitespaceTruncated(alloc, rel, 72);
+        }
+    } else if (std.mem.eql(u8, tool_name, "grep")) {
+        const pat = extractJsonStrField(alloc, args_json, "pattern");
+        defer if (pat) |pv| alloc.free(pv);
+        const path_f = extractJsonStrField(alloc, args_json, "path");
+        defer if (path_f) |pf| alloc.free(pf);
+        if (pat) |pv| {
+            if (path_f) |pf| {
+                const rel = try formatWorkspaceRelativePath(io, alloc, cwd_raw, pf);
+                defer alloc.free(rel);
+                if (rel.len > 0 and !std.mem.eql(u8, rel, ".")) {
+                    const combined = try alloc.print("{s} in {s}", .{ pv, rel });
+                    defer alloc.free(combined);
+                    return collapseInlineWhitespaceTruncated(alloc, combined, 72);
+                }
+            }
+            return collapseInlineWhitespaceTruncated(alloc, pv, 72);
+        }
+    } else if (std.mem.eql(u8, tool_name, "find")) {
+        const pat = extractJsonStrField(alloc, args_json, "pattern");
+        defer if (pat) |pv| alloc.free(pv);
+        const path_f = extractJsonStrField(alloc, args_json, "path");
+        defer if (path_f) |pf| alloc.free(pf);
+        if (pat) |pv| {
+            if (pv.len > 0) return collapseInlineWhitespaceTruncated(alloc, pv, 72);
+        }
+        if (path_f) |pf| {
+            const rel = try formatWorkspaceRelativePath(io, alloc, cwd_raw, pf);
+            defer alloc.free(rel);
+            return collapseInlineWhitespaceTruncated(alloc, rel, 72);
+        }
+    } else if (std.mem.eql(u8, tool_name, "job")) {
+        if (extractJsonStrField(alloc, args_json, "action")) |act| {
+            defer alloc.free(act);
+            return collapseInlineWhitespaceTruncated(alloc, act, 48);
+        }
+    }
+    return collapseInlineWhitespaceTruncated(alloc, args_json, 56);
+}
+
 fn extractToolArgsSummary(alloc: std.mem.Allocator, tool_name: []const u8, args_json: []const u8) ![]u8 {
     const raw_opt: ?[]const u8 = if (std.mem.eql(u8, tool_name, "bash"))
         extractJsonStrField(alloc, args_json, "command")
@@ -2908,7 +3028,7 @@ fn handleAskUserQuestionTool(
     }
 
     const reply = try l2.print("User response: {s}", .{final_answer});
-    const q_wal_payload = try makeToolCommittedPayload(l2, true, "ask_user_question", false, reply);
+    const q_wal_payload = try makeToolCommittedPayload(l2, true, "ask_user_question", "", false, reply);
     try appendWalWithPayload(self, .tool_committed, turn_id, step_idx, eff_attempt, call_id, q_wal_payload);
     try emitEvent(self, .{ .tool_end = .{
         .call_id = call_id,
@@ -2966,6 +3086,7 @@ fn makeToolCommittedPayload(
     alloc: std.mem.Allocator,
     read_only: bool,
     name: []const u8,
+    args_summary: []const u8,
     is_error: bool,
     content: []const u8,
 ) ![]u8 {
@@ -2973,6 +3094,10 @@ fn makeToolCommittedPayload(
     errdefer w.deinit();
     try w.writer.print("{{\"read_only\":{},\"name\":", .{read_only});
     try std.json.Stringify.encodeJsonString(name, .{}, &w.writer);
+    if (args_summary.len > 0) {
+        try w.writer.writeAll(",\"args_summary\":");
+        try std.json.Stringify.encodeJsonString(args_summary, .{}, &w.writer);
+    }
     try w.writer.print(",\"is_error\":{},\"content\":", .{is_error});
     try std.json.Stringify.encodeJsonString(clampUtf8Bytes(content, 8192), .{}, &w.writer);
     try w.writer.writeByte('}');
@@ -3408,13 +3533,15 @@ fn executeTurn(self: *Session, prompt: []const u8) !void {
             call_id: []const u8,
             name: []const u8,
             args_json: []const u8,
+            args_summary: []const u8,
             is_read_only: bool,
         };
         var approved: std.ArrayList(ApprovedCall) = .empty;
         var has_side_effect = false;
 
         for (step_ctx.calls.items) |tc| {
-            try emitEvent(self, .{ .tool_start = .{ .call_id = tc.id, .name = tc.name } });
+            var target_summary = try extractToolDisplayTarget(self.io, l2, self.ext.cwd, tc.name, tc.args.items);
+            try emitEvent(self, .{ .tool_start = .{ .call_id = tc.id, .name = tc.name, .args_summary = target_summary } });
 
             // 1. 畸形 tool_call JSON 自愈回灌（不中止整轮、不派发副作用）
             if (try validateToolCallArgsJson(l2, tc.name, tc.args.items)) |malformed_msg| {
@@ -3422,10 +3549,11 @@ fn executeTurn(self: *Session, prompt: []const u8) !void {
                 try emitEvent(self, .{ .tool_end = .{
                     .call_id = tc.id,
                     .name = tc.name,
+                    .args_summary = target_summary,
                     .content = malformed_msg,
                     .is_error = true,
                 } });
-                try appendToolHistoryAndSegment(self, turn_id, step_idx, tc.id, tc.name, malformed_msg);
+                try appendToolHistoryAndSegmentWithSummary(self, turn_id, step_idx, tc.id, tc.name, target_summary, malformed_msg);
                 continue;
             }
 
@@ -3437,8 +3565,14 @@ fn executeTurn(self: *Session, prompt: []const u8) !void {
                 self.ext.evalRuleHook(.pre_tool, .{ .tool_name = tc.name, .args_json = effective_args });
             switch (decision) {
                 .deny => |reason| {
-                    try emitEvent(self, .{ .tool_end = .{ .call_id = tc.id, .name = tc.name, .content = reason, .is_error = true } });
-                    try appendToolHistoryAndSegment(self, turn_id, step_idx, tc.id, tc.name, reason);
+                    try emitEvent(self, .{ .tool_end = .{
+                        .call_id = tc.id,
+                        .name = tc.name,
+                        .args_summary = target_summary,
+                        .content = reason,
+                        .is_error = true,
+                    } });
+                    try appendToolHistoryAndSegmentWithSummary(self, turn_id, step_idx, tc.id, tc.name, target_summary, reason);
                     continue;
                 },
                 .modify => |new_args| {
@@ -3447,13 +3581,15 @@ fn executeTurn(self: *Session, prompt: []const u8) !void {
                         try emitEvent(self, .{ .tool_end = .{
                             .call_id = tc.id,
                             .name = tc.name,
+                            .args_summary = target_summary,
                             .content = mod_err,
                             .is_error = true,
                         } });
-                        try appendToolHistoryAndSegment(self, turn_id, step_idx, tc.id, tc.name, mod_err);
+                        try appendToolHistoryAndSegmentWithSummary(self, turn_id, step_idx, tc.id, tc.name, target_summary, mod_err);
                         continue;
                     }
                     effective_args = new_args;
+                    target_summary = try extractToolDisplayTarget(self.io, l2, self.ext.cwd, tc.name, effective_args);
                 },
                 .inject_context => |ctx_note| {
                     try self.appendL1TailNote(ctx_note);
@@ -3466,10 +3602,11 @@ fn executeTurn(self: *Session, prompt: []const u8) !void {
                 try emitEvent(self, .{ .tool_end = .{
                     .call_id = tc.id,
                     .name = tc.name,
+                    .args_summary = target_summary,
                     .content = blocked_msg,
                     .is_error = true,
                 } });
-                try appendToolHistoryAndSegment(self, turn_id, step_idx, tc.id, tc.name, blocked_msg);
+                try appendToolHistoryAndSegmentWithSummary(self, turn_id, step_idx, tc.id, tc.name, target_summary, blocked_msg);
                 continue;
             }
 
@@ -3499,10 +3636,11 @@ fn executeTurn(self: *Session, prompt: []const u8) !void {
                     try emitEvent(self, .{ .tool_end = .{
                         .call_id = tc.id,
                         .name = tc.name,
+                        .args_summary = target_summary,
                         .content = denied_msg,
                         .is_error = true,
                     } });
-                    try appendToolHistoryAndSegment(self, turn_id, step_idx, tc.id, tc.name, denied_msg);
+                    try appendToolHistoryAndSegmentWithSummary(self, turn_id, step_idx, tc.id, tc.name, target_summary, denied_msg);
                     continue;
                 }
             }
@@ -3515,6 +3653,7 @@ fn executeTurn(self: *Session, prompt: []const u8) !void {
                 .call_id = tc.id,
                 .name = tc.name,
                 .args_json = effective_args,
+                .args_summary = target_summary,
                 .is_read_only = ro,
             });
         }
@@ -3555,7 +3694,14 @@ fn executeTurn(self: *Session, prompt: []const u8) !void {
                 try post_batch.append(l2, makeWalRecord(self, .step_assistant, turn_id, step_idx, eff_attempt, "", step_asst_payload));
             }
             for (results) |res| {
-                const payload = try makeToolCommittedPayload(l2, isPureReadOnlyBuiltin(res.name), res.name, res.is_error, res.content);
+                var args_sum: []const u8 = "";
+                for (approved.items) |ap| {
+                    if (std.mem.eql(u8, ap.call_id, res.call_id)) {
+                        args_sum = ap.args_summary;
+                        break;
+                    }
+                }
+                const payload = try makeToolCommittedPayload(l2, isPureReadOnlyBuiltin(res.name), res.name, args_sum, res.is_error, res.content);
                 try post_batch.append(l2, makeWalRecord(self, .tool_committed, turn_id, step_idx, eff_attempt, res.call_id, payload));
             }
             appendWalBatch(self, post_batch.items) catch |err| {
@@ -3564,13 +3710,21 @@ fn executeTurn(self: *Session, prompt: []const u8) !void {
             };
 
             for (results) |res| {
+                var args_sum: []const u8 = "";
+                for (approved.items) |ap| {
+                    if (std.mem.eql(u8, ap.call_id, res.call_id)) {
+                        args_sum = ap.args_summary;
+                        break;
+                    }
+                }
                 try emitEvent(self, .{ .tool_end = .{
                     .call_id = res.call_id,
                     .name = res.name,
+                    .args_summary = args_sum,
                     .content = res.content,
                     .is_error = res.is_error,
                 } });
-                try appendToolHistoryAndSegment(self, turn_id, step_idx, res.call_id, res.name, res.content);
+                try appendToolHistoryAndSegmentWithSummary(self, turn_id, step_idx, res.call_id, res.name, args_sum, res.content);
 
                 if (res.is_error and std.mem.startsWith(u8, res.content, "[MALFORMED_TOOL_CALL")) {
                     step_had_malformed = true;
@@ -3646,12 +3800,13 @@ fn buildChatTailJson(l2: std.mem.Allocator, self: *const Session) ![]u8 {
     return w.toOwnedSlice();
 }
 
-fn appendToolHistoryAndSegment(
+fn appendToolHistoryAndSegmentWithSummary(
     self: *Session,
     turn_id: u64,
     step_idx: u32,
     call_id: []const u8,
     tool_name: []const u8,
+    args_summary: []const u8,
     content: []const u8,
 ) !void {
     const l0 = self.allocs.l0;
@@ -3663,9 +3818,21 @@ fn appendToolHistoryAndSegment(
         .content = try l0.dupe(u8, content),
         .tool_call_id = try l0.dupe(u8, call_id),
         .tool_name = try l0.dupe(u8, tool_name),
+        .tool_args_summary = if (args_summary.len > 0) try l0.dupe(u8, args_summary) else &.{},
         .est_tokens = estimateTokens(content),
     });
     try appendSerializedHistoryEntry(&self.segments, l0, &self.history.items[self.history.items.len - 1]);
+}
+
+fn appendToolHistoryAndSegment(
+    self: *Session,
+    turn_id: u64,
+    step_idx: u32,
+    call_id: []const u8,
+    tool_name: []const u8,
+    content: []const u8,
+) !void {
+    return appendToolHistoryAndSegmentWithSummary(self, turn_id, step_idx, call_id, tool_name, "", content);
 }
 
 fn serializeToolCallsArray(l0: std.mem.Allocator, calls: []const CollectedCall) ![]u8 {
@@ -5414,4 +5581,37 @@ test "classifyBashEscalation detects destructive ops, outside redirects, key=val
 
     try ext.config.setKey("permission_mode", "auto", .global);
     try std.testing.expectEqual(PermissionOutcome.escalate, classifyToolPermission(sess, gpa, "write", "{\"path\":\"/tmp/outside.txt\"}").outcome);
+}
+
+test "extractToolDisplayTarget formats workspace-relative paths and collapses bash commands" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_rel = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(tmp_rel);
+    const ws_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, tmp_rel, gpa);
+    defer gpa.free(ws_abs);
+
+    const in_ws = try std.fs.path.join(gpa, &.{ ws_abs, "src", "main.zig" });
+    defer gpa.free(in_ws);
+    var json_buf: [std.fs.max_path_bytes + 32]u8 = undefined;
+    const in_ws_json = try std.fmt.bufPrint(&json_buf, "{{\"path\":\"{s}\"}}", .{in_ws});
+
+    const t_rel = try extractToolDisplayTarget(io, gpa, ws_abs, "read", in_ws_json);
+    defer gpa.free(t_rel);
+    try std.testing.expectEqualStrings("src/main.zig", t_rel);
+
+    const t_dot = try extractToolDisplayTarget(io, gpa, ws_abs, "read", "{\"path\":\"./src/tui.zig\"}");
+    defer gpa.free(t_dot);
+    try std.testing.expectEqualStrings("src/tui.zig", t_dot);
+
+    const t_out = try extractToolDisplayTarget(io, gpa, ws_abs, "read", "{\"path\":\"/etc/hosts\"}");
+    defer gpa.free(t_out);
+    try std.testing.expectEqualStrings("/etc/hosts", t_out);
+
+    const t_bash = try extractToolDisplayTarget(io, gpa, ws_abs, "bash", "{\"command\":\"  git status\\n  && echo ok  \"}");
+    defer gpa.free(t_bash);
+    try std.testing.expectEqualStrings("git status && echo ok", t_bash);
 }
