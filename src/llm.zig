@@ -128,25 +128,56 @@ pub fn streamChat(
     const max_attempts: usize = @as(usize, req_parts.opts.retry.max_retries) + 1;
     var attempt_idx: usize = 0;
 
-    while (attempt_idx < max_attempts) : (attempt_idx += 1) {
+    attempt_loop: while (attempt_idx < max_attempts) : (attempt_idx += 1) {
         const cur_attempt_id = attempt_id + attempt_idx;
         const attempt_start_ms = nowMs(io);
 
-        var request = try pool.client.request(.POST, uri, .{
+        var request = pool.client.request(.POST, uri, .{
             .redirect_behavior = .unhandled,
+            .keep_alive = false,
             .headers = .{
                 .authorization = auth_hdr,
                 .content_type = .{ .override = "application/json" },
                 .accept_encoding = .{ .override = "identity" },
             },
             .extra_headers = &.{.{ .name = "accept", .value = "text/event-stream" }},
-        });
+        }) catch |err| {
+            if (isRetryableTransportError(err) and attempt_idx + 1 < max_attempts) {
+                try on_delta(ctx, .{ .attempt_discarded = .{
+                    .attempt_id = cur_attempt_id,
+                    .reason = .retryable_http,
+                } });
+                try sleepTransportRetryBackoff(io, attempt_idx);
+                continue :attempt_loop;
+            }
+            return err;
+        };
         defer request.deinit();
 
-        try request.sendBodyComplete(payload);
+        request.sendBodyComplete(payload) catch |err| {
+            if (isRetryableTransportError(err) and attempt_idx + 1 < max_attempts) {
+                try on_delta(ctx, .{ .attempt_discarded = .{
+                    .attempt_id = cur_attempt_id,
+                    .reason = .retryable_http,
+                } });
+                try sleepTransportRetryBackoff(io, attempt_idx);
+                continue :attempt_loop;
+            }
+            return err;
+        };
 
         var redirect_buf: [1024]u8 = undefined;
-        var response = try request.receiveHead(&redirect_buf);
+        var response = request.receiveHead(&redirect_buf) catch |err| {
+            if (isRetryableTransportError(err) and attempt_idx + 1 < max_attempts) {
+                try on_delta(ctx, .{ .attempt_discarded = .{
+                    .attempt_id = cur_attempt_id,
+                    .reason = .retryable_http,
+                } });
+                try sleepTransportRetryBackoff(io, attempt_idx);
+                continue :attempt_loop;
+            }
+            return err;
+        };
 
         if (response.head.status == .too_many_requests or response.head.status == .service_unavailable) {
             // 必须在 response.reader() 覆盖 head buffer 之前解析 Retry-After！
@@ -208,7 +239,17 @@ pub fn streamChat(
                     raw_len += take_n;
                 } else |err| switch (err) {
                     error.EndOfStream => eof = true,
-                    else => return error.HttpBodyReadFailed,
+                    else => {
+                        if (isRetryableTransportError(err) and stats.sse_frames == 0 and attempt_idx + 1 < max_attempts) {
+                            try on_delta(ctx, .{ .attempt_discarded = .{
+                                .attempt_id = cur_attempt_id,
+                                .reason = .retryable_http,
+                            } });
+                            try sleepTransportRetryBackoff(io, attempt_idx);
+                            continue :attempt_loop;
+                        }
+                        return error.HttpBodyReadFailed;
+                    },
                 }
             }
 
@@ -288,7 +329,6 @@ pub fn fetchModels(
     base_url: []const u8,
     api_key: []const u8,
 ) ![]DiscoveredModel {
-    _ = io;
     const url = try buildModelsUrl(alloc, base_url);
     defer alloc.free(url);
     const uri = try std.Uri.parse(url);
@@ -304,45 +344,86 @@ pub fn fetchModels(
     else
         .omit;
 
-    var request = try pool.client.request(.GET, uri, .{
-        .redirect_behavior = .unhandled,
-        .headers = .{
-            .authorization = auth_hdr,
-            .accept_encoding = .{ .override = "identity" },
-        },
-        .extra_headers = &.{.{ .name = "accept", .value = "application/json" }},
-    });
-    defer request.deinit();
+    var attempt_idx: usize = 0;
+    const max_attempts: usize = 2;
+    while (attempt_idx < max_attempts) : (attempt_idx += 1) {
+        var request = pool.client.request(.GET, uri, .{
+            .redirect_behavior = .unhandled,
+            .keep_alive = false,
+            .headers = .{
+                .authorization = auth_hdr,
+                .accept_encoding = .{ .override = "identity" },
+            },
+            .extra_headers = &.{.{ .name = "accept", .value = "application/json" }},
+        }) catch |err| {
+            if (isRetryableTransportError(err) and attempt_idx + 1 < max_attempts) {
+                try sleepTransportRetryBackoff(io, attempt_idx);
+                continue;
+            }
+            return err;
+        };
+        defer request.deinit();
 
-    try request.sendBodiless();
+        request.sendBodiless() catch |err| {
+            if (isRetryableTransportError(err) and attempt_idx + 1 < max_attempts) {
+                try sleepTransportRetryBackoff(io, attempt_idx);
+                continue;
+            }
+            return err;
+        };
 
-    var redirect_buf: [1024]u8 = undefined;
-    var response = try request.receiveHead(&redirect_buf);
+        var redirect_buf: [1024]u8 = undefined;
+        var response = request.receiveHead(&redirect_buf) catch |err| {
+            if (isRetryableTransportError(err) and attempt_idx + 1 < max_attempts) {
+                try sleepTransportRetryBackoff(io, attempt_idx);
+                continue;
+            }
+            return err;
+        };
 
-    if (response.head.status == .unauthorized or response.head.status == .forbidden) {
-        return error.Unauthorized;
+        if (response.head.status == .unauthorized or response.head.status == .forbidden) {
+            return error.Unauthorized;
+        }
+        if (response.head.status != .ok) {
+            return error.HttpUnexpectedStatus;
+        }
+
+        var transfer_buf: [16 * 1024]u8 = undefined;
+        const body_reader = response.reader(&transfer_buf);
+        var body_w: std.Io.Writer.Allocating = .init(alloc);
+        defer body_w.deinit();
+
+        const max_body: usize = 4 * 1024 * 1024;
+        while (body_w.written().len < max_body) {
+            var chunk_buf: [8192]u8 = undefined;
+            const n = body_reader.readSliceShort(&chunk_buf) catch return error.HttpBodyReadFailed;
+            if (n == 0) break;
+            try body_w.writer.writeAll(chunk_buf[0..n]);
+        }
+
+        return parseModelsResponse(alloc, body_w.written());
     }
-    if (response.head.status != .ok) {
-        return error.HttpUnexpectedStatus;
-    }
-
-    var transfer_buf: [16 * 1024]u8 = undefined;
-    const body_reader = response.reader(&transfer_buf);
-    var body_w: std.Io.Writer.Allocating = .init(alloc);
-    defer body_w.deinit();
-
-    const max_body: usize = 4 * 1024 * 1024;
-    while (body_w.written().len < max_body) {
-        var chunk_buf: [8192]u8 = undefined;
-        const n = body_reader.readSliceShort(&chunk_buf) catch return error.HttpBodyReadFailed;
-        if (n == 0) break;
-        try body_w.writer.writeAll(chunk_buf[0..n]);
-    }
-
-    return parseModelsResponse(alloc, body_w.written());
+    return error.HttpBodyReadFailed;
 }
 
 // ════════════════ § 2 内部组装、解析与测试 ════════════════
+
+fn isRetryableTransportError(err: anyerror) bool {
+    return switch (err) {
+        error.HttpConnectionClosing,
+        error.ConnectionResetByPeer,
+        error.BrokenPipe,
+        error.EndOfStream,
+        error.UnexpectedEndOfStream,
+        => true,
+        else => false,
+    };
+}
+
+fn sleepTransportRetryBackoff(io: std.Io, attempt_idx: usize) !void {
+    const ms: u64 = @min(@as(u64, 1000), @as(u64, 100) * (@as(u64, attempt_idx) + 1));
+    try io.sleep(.fromMilliseconds(@intCast(ms)), .awake);
+}
 
 fn buildModelsUrl(alloc: std.mem.Allocator, base: []const u8) ![]u8 {
     const trimmed = std.mem.trimEnd(u8, base, "/");
@@ -820,7 +901,7 @@ test "encodeDataUriBase64 produces valid data URI" {
     try std.testing.expectEqualStrings("data:image/png;base64,UE5HIQ==", uri);
 }
 
-const MockLlmScenario = enum { retry_429_then_ok, overflow_400, truncated_length };
+const MockLlmScenario = enum { retry_429_then_ok, drop_conn_then_ok, overflow_400, truncated_length };
 
 const MockLlmServer = struct {
     io: std.Io,
@@ -833,10 +914,15 @@ const MockLlmServer = struct {
     }
 
     fn serve(self: *MockLlmServer) !void {
-        const count: usize = if (self.scenario == .retry_429_then_ok) 2 else 1;
+        const count: usize = if (self.scenario == .retry_429_then_ok or self.scenario == .drop_conn_then_ok) 2 else 1;
         for (0..count) |i| {
             const stream = try self.server.accept(self.io);
             defer stream.close(self.io);
+
+            if (self.scenario == .drop_conn_then_ok and i == 0) {
+                // Simulate premature EOF / HttpConnectionClosing before sending HTTP head
+                continue;
+            }
 
             var rbuf: [8192]u8 = undefined;
             var r = stream.reader(self.io, &rbuf);
@@ -858,6 +944,16 @@ const MockLlmServer = struct {
             }
 
             switch (self.scenario) {
+                .drop_conn_then_ok => {
+                    const sse =
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"ok_after_eof\"}}]}\n\n" ++
+                        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":8,\"completion_tokens\":2,\"total_tokens\":10},\"timings\":{\"cache_n\":6}}\n\n" ++
+                        "data: [DONE]\n\n";
+                    try w.interface.print(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                        .{ sse.len, sse },
+                    );
+                },
                 .retry_429_then_ok => {
                     if (i == 0) {
                         const err_body = "rate limited";
@@ -995,6 +1091,12 @@ test "streamChat handles 429 Retry-After, 400 ContextOverflow, and finish_reason
     try std.testing.expect(rlen.err == null);
     try std.testing.expect(rlen.saw_discarded_trunc);
     try std.testing.expect(!rlen.saw_tool_ready);
+
+    try std.testing.expect(isRetryableTransportError(error.HttpConnectionClosing));
+    const reof = try runLlmScenarioTest(.drop_conn_then_ok);
+    try std.testing.expect(reof.err == null);
+    try std.testing.expect(reof.saw_discarded_retry);
+    try std.testing.expectEqual(@as(u64, 6), reof.stats.?.usage.cache_n);
 }
 
 const MockModelsServer = struct {

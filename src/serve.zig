@@ -1148,11 +1148,12 @@ pub const RpcMessage = struct {
 };
 
 pub const Client = struct {
+    const max_rpc_line_bytes: usize = 16 * 1024 * 1024;
+
     io: std.Io,
     l0: std.mem.Allocator,
     file: std.Io.File,
-    read_buf: [64 * 1024]u8 = undefined,
-    read_len: usize = 0,
+    read_buf: std.ArrayList(u8) = .empty,
     next_id: u64 = 1,
 
     pub fn connectFd(l0: std.mem.Allocator, io: std.Io, fd: std.posix.fd_t) Client {
@@ -1170,6 +1171,7 @@ pub const Client = struct {
     }
 
     pub fn deinit(self: *Client) void {
+        self.read_buf.deinit(self.l0);
         self.file.close(self.io);
     }
 
@@ -1189,27 +1191,29 @@ pub const Client = struct {
 
     /// 阻塞读取下一条 NDJSON RPC 帧；EOF 返回 null。
     pub fn pollMessage(self: *Client) !?RpcMessage {
+        var chunk: [16 * 1024]u8 = undefined;
         while (true) {
-            if (std.mem.indexOfScalar(u8, self.read_buf[0..self.read_len], '\n')) |nl| {
-                const line = std.mem.trimEnd(u8, self.read_buf[0..nl], "\r");
+            if (std.mem.indexOfScalar(u8, self.read_buf.items, '\n')) |nl| {
+                const line = std.mem.trimEnd(u8, self.read_buf.items[0..nl], "\r");
                 const owned = try self.l0.dupe(u8, line);
-                const rem = self.read_len - (nl + 1);
-                if (rem > 0) std.mem.copyForwards(u8, self.read_buf[0..rem], self.read_buf[nl + 1 .. self.read_len]);
-                self.read_len = rem;
+                const rem = self.read_buf.items.len - (nl + 1);
+                if (rem > 0) std.mem.copyForwards(u8, self.read_buf.items[0..rem], self.read_buf.items[nl + 1 ..]);
+                self.read_buf.shrinkRetainingCapacity(rem);
                 if (owned.len == 0) {
                     self.l0.free(owned);
                     continue;
                 }
                 return RpcMessage{ .raw_json = owned };
             }
-            if (self.read_len >= self.read_buf.len) return error.RpcLineTooLarge;
-            const space = self.read_buf[self.read_len..];
-            var iov = [_][]u8{space};
+            if (self.read_buf.items.len >= max_rpc_line_bytes) return error.RpcLineTooLarge;
+            var iov = [_][]u8{&chunk};
             const n = self.file.readStreaming(self.io, &iov) catch |err| switch (err) {
                 error.EndOfStream => return null,
                 else => return err,
             };
-            self.read_len += n;
+            if (n == 0) return null;
+            if (self.read_buf.items.len + n > max_rpc_line_bytes) return error.RpcLineTooLarge;
+            try self.read_buf.appendSlice(self.l0, chunk[0..n]);
         }
     }
 
@@ -1307,6 +1311,7 @@ pub fn classifyHeadlessEventExit(ev: agent.Event, auto_approve: bool) ?u8 {
                 return ExitCode.outcome_unknown;
             }
             if (std.mem.indexOf(u8, d.err_msg, "max_steps_exceeded") != null or
+                std.mem.indexOf(u8, d.err_msg, "doom_loop_detected") != null or
                 std.mem.indexOf(u8, d.err_msg, "budget") != null)
             {
                 return ExitCode.budget_exceeded;
@@ -1512,18 +1517,19 @@ fn serverReaderTask(
         .role = role,
     };
 
-    var buf: [64 * 1024]u8 = undefined;
-    var len: usize = 0;
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(l0);
+    var chunk: [16 * 1024]u8 = undefined;
 
     while (!stop_flag.load(.acquire)) {
-        if (std.mem.indexOfScalar(u8, buf[0..len], '\n')) |nl| {
-            const line = std.mem.trimEnd(u8, buf[0..nl], "\r");
+        if (std.mem.indexOfScalar(u8, buf.items, '\n')) |nl| {
+            const line = std.mem.trimEnd(u8, buf.items[0..nl], "\r");
             const copy = l0.dupe(u8, line) catch return;
             defer l0.free(copy);
 
-            const rem = len - (nl + 1);
-            if (rem > 0) std.mem.copyForwards(u8, buf[0..rem], buf[nl + 1 .. len]);
-            len = rem;
+            const rem = buf.items.len - (nl + 1);
+            if (rem > 0) std.mem.copyForwards(u8, buf.items[0..rem], buf.items[nl + 1 ..]);
+            buf.shrinkRetainingCapacity(rem);
 
             if (copy.len == 0) continue;
             const res = dispatcher.dispatchLine(l0, copy) catch return;
@@ -1532,10 +1538,12 @@ fn serverReaderTask(
             if (res.should_stop) return;
             continue;
         }
-        if (len >= buf.len) return;
-        var iov = [_][]u8{buf[len..]};
+        if (buf.items.len >= Client.max_rpc_line_bytes) return;
+        var iov = [_][]u8{&chunk};
         const n = in_file.readStreaming(io, &iov) catch return;
-        len += n;
+        if (n == 0) return;
+        if (buf.items.len + n > Client.max_rpc_line_bytes) return;
+        buf.appendSlice(l0, chunk[0..n]) catch return;
     }
 }
 
@@ -2216,4 +2224,35 @@ test "serializeEventNotification includes effective cached_tokens, cache_n, elap
     try std.testing.expect(std.mem.indexOf(u8, json_line, "\"completion_tokens\":48") != null);
     try std.testing.expect(std.mem.indexOf(u8, json_line, "\"elapsed_ms\":320") != null);
     try std.testing.expect(std.mem.indexOf(u8, json_line, "\"tok_per_sec\":149") != null);
+}
+
+test "Client.pollMessage handles >128KB JSON-RPC lines cleanly over UnixSocketPair" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    const pair = try net.UnixSocketPair.create();
+    var client = Client.connectFd(gpa, io, pair.client_fd);
+    defer client.deinit();
+
+    const s_file: std.Io.File = .{ .handle = pair.server_fd, .flags = .{ .nonblocking = false } };
+
+    const Writer = struct {
+        fn run(io_w: std.Io, f: std.Io.File, alloc: std.mem.Allocator) void {
+            defer f.close(io_w);
+            const big = alloc.alloc(u8, 140 * 1024) catch return;
+            defer alloc.free(big);
+            @memset(big, 'x');
+            f.writeStreamingAll(io_w, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"blob\":\"") catch return;
+            f.writeStreamingAll(io_w, big) catch return;
+            f.writeStreamingAll(io_w, "\"}}\n") catch return;
+        }
+    };
+
+    var group: std.Io.Group = .init;
+    try group.concurrent(io, Writer.run, .{ io, s_file, gpa });
+    defer group.await(io) catch {};
+
+    const msg = (try client.pollMessage()).?;
+    defer client.freeMessage(msg);
+    try std.testing.expect(msg.raw_json.len > 140 * 1024);
 }
