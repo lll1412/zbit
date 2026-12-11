@@ -1129,7 +1129,7 @@ sequenceDiagram
 apps/zbit/
 ├── build.zig            # 目标: check-arch, run, mock, bench, bench-suite, test, test-e2e, test-dst, test-golden, test-pty, test-all；默认 Debug（发布传 -Doptimize=ReleaseFast）
 ├── build.zig.zon        # 固定 Zig 0.17.1、libvaxis v0.6.0 与 uucode hash
-├── check_arch.zig       # 机械架构门禁：@import 单向图、pub 边界、禁用 API 静态扫描
+├── check_arch.zig       # AST 级机械架构门禁：std.zig.Ast @import 单向图、pub 边界、禁用 API 与 src/ 递归覆盖（19 模块）
 ├── AGENTS.md            # 本地工程约束、禁忌清单与门禁命令
 ├── README.md            # 项目概览与构建命令
 ├── docs/
@@ -1143,7 +1143,10 @@ apps/zbit/
 │   ├── ext.zig          # 信任门控、两级白名单配置合并、PermissionMode、Skills/Rules
 │   ├── agent.zig        # 单写入者 Session Actor、WAL 状态机、Compaction、LoopGuard
 │   ├── serve.zig        # JSON-RPC 2.0 服务端/客户端（socketpair / stdio / headless）
-│   ├── tui.zig          # libvaxis 客户端（增量 Markdown、流式节拍、贴底统一面板）
+│   ├── tui.zig          # libvaxis 客户端统一门面（§ 1 公共重导出 + 主事件循环）
+│   ├── tui/             # TUI 无环子模块（禁止被外部直接 @import）
+│   │   ├── theme.zig / markdown.zig / composer.zig / state.zig
+│   │   ├── rpc.zig / layout.zig / input.zig / render.zig / tests.zig
 │   └── main.zig         # CLI 入口、正交命令树分发与握手顺序编排
 ├── test/
 │   ├── dst_suite.zig    # 跨模块确定性仿真测试
@@ -1292,7 +1295,7 @@ cd /home/l/AI/apps/zbit
 |---|---|---|
 | **架构门禁与阶段 1 全集** | ✅ **已交付并验证** | `zig build check-arch`、`zig build test-all`（含单元、DST、Golden、E2E、PTY）及 ReleaseFast 构建全绿；基准对比见 [bench/BASELINE_REPORT.md](../bench/BASELINE_REPORT.md)、[bench/FX_COMPARISON.md](../bench/FX_COMPARISON.md) |
 | **阶段 2 扩展与远程能力** | ⏳ **未启动（保留合同位）** | `daemon serve` 强制 TLS-WS + 多令牌 RBAC、`daemon acp`、`session fork/attach/export`、MCP 客户端、插件包、`task` 子代理、Landlock/seccomp/bwrap OS 沙箱、流式投机提前分发消融实验 |
-| **技术债 TD-1：`tui.zig` 体量膨胀** | 📝 **已登记（低风险，待拆分模块/分区时注意）** | 当前 `src/tui.zig` 约 10,200 行（含 ~2k 行测试），集成了 Markdown 解析、节拍器、行缓存、5-Tab 面板与全套交互弹窗；虽然未破坏单向 DAG 与 `check-arch`，后续扩展阶段 2 UI 前建议进一步清晰内部子系统划分或视需要按架构审批拆分 |
+| **技术债 TD-1：`tui.zig` 体量膨胀** | ✅ **已解决（Wave 3，`22747da`）** | [tui.zig](../src/tui.zig) 已瘦身为 `473` 行单一对外门面，内部拆分为 `src/tui/*.zig` 9 个无环子模块（`theme`/`markdown`/`composer`/`state`/`rpc`/`layout`/`input`/`render`/`tests`），并由 AST 级 `check_arch.zig` 机械强制门面边界 |
 | **技术债 TD-2：请求体零拷贝直写** | 📝 **已登记（按 §8 缓解策略延期）** | `src/llm.zig:assembleRequestJson` 目前在 L2 turn arena 组装完整 JSON body（每轮 `retain_with_limit` 回收），尚未实现由 `SegmentStore` 切片直接 `writev`/`iovec` 分段写出到 HTTP socket；实测阶段框架 CPU 开销已满足目标，列为后续极端大上下文优化项 |
 
 ### 10.8 ADR-7：统一存储派生、清理空壳命令与鼠标配置联动（`src/main.zig` + `src/agent.zig` + `src/serve.zig` + `src/tui.zig`）
@@ -1304,3 +1307,18 @@ cd /home/l/AI/apps/zbit
   - 在 `agent.zig` 增加 `Session.reloadSkills`（调用 `ext.reloadSkillsDelta` 并向 L1 尾部追加 `<skills_delta>`），并在 `serve.zig` 新增 `"ext/reload"` RPC 端点，使 TUI `/reload` 真实端到端刷新技能索引与 `@` 补全列表。
   - 从 `BUILTIN_SLASH_COMMANDS` 下架尚未实现的 4 个占位命令（`/diff`、`/rename`、`/export`、`/trust`），保留 16 个真实可用的斜杠命令，拒绝空壳菜单。
 - **`tui.mouse` 默认 `true` 并端到端联动**：`ext.ConfigStore.tui_mouse` 默认改为 `true`（与日常滚轮/点击折叠/链接交互一致），`tui.zig` 在启动及事件循环根据 `config/get` 下发的 `tui_mouse` 动态调用 `vx.setMouseMode`，确保用户显式配置 `tui.mouse = false` 时可恢复原生终端拖选。
+
+### 10.9 ADR-8：四波重构、零兼容硬清理、TUI 拆分与 AST 架构门禁（Waves 0–4）
+- **第 0 波（`013477b`）前置正确性与基准修复**：
+  - 修复 `agent.zig` `history.append` 错误路径双重释放，将 `main.zig` `execHeadlessRun` `.interactive_mode` 修正为 `false`，修复 `bench.zig` `benchInProcessGrep` 递归遍历 `src/`，并在 `run_benchmarks.py` / `compare_fx.py` 使用递增参数以测得真实多步工具链而不误触 `LoopGuard`。
+- **第 1 波（`397dc25`）零向后兼容硬清理**：
+  - 移除 `serve.zig`（7 处）与 `agent.zig`/`main.zig`（3 处）冗余 `@hasDecl` 垫片及未使用的 `RpcMessage.method`/`id`、`initPoolHelper`、`tryReadOptionalFile`、`StepToolDigest.content_sha256` 与重复 `approved.items` 扫描；
+  - 从 `ext.zig` / `main.zig` / `tui.zig` 硬删除旧配置键与权限别名（`tui.detail_level`、`tui.turn_fold`、`tui.activity_group`、`accept-edits`、`accept_edits`、`plan`、`full`），仅保留规范 `tui.view`（`compact|normal|verbose`）与 `permission_mode`（`ask|auto|full-access`），并保留运行时局部 `Ctrl+T` 折叠状态（`turn_fold_override`）。
+- **第 2 波（`d40d0fa`）核心超大函数拆分**：
+  - `serve.zig:dispatchLine` 收敛为 `65` 行表驱动路由器（`std.StaticStringMap` 映射 30 个 JSON-RPC 方法至独立域处理函数）；
+  - `agent.zig:executeTurn` 拆分为 `runModelStep`、`recordToolRejection`、`executeToolBatch`、`resolveGuardrailGate` 与 `evaluateStepGuardrails`，主循环降至 `123` 行且严格保留步级 L2 Arena 回收；
+  - `main.zig` 删除重复 `EffortArg` / `SandboxArg` 枚举并拆解 `execSessionCmd` / `execSetupCmd` / `execConfigCmd`。
+- **第 3 波（`22747da`）TUI 门面化与 AST 级 `check_arch.zig`**：
+  - `src/tui.zig` 拆分为 `src/tui/{theme,markdown,composer,state,rpc,layout,input,render,tests}.zig` 9 个无环子模块，由 `check_arch.zig`（升级至 `std.zig.Ast.parse` + `src/` 递归遍历 `19` 模块）机械守护。
+- **第 4 波实测体积与性能**：
+  - `ReleaseFast`（默认 strip）`zig-out/bin/zbit` 由 `3,046,656` 字节降至 **`3,029,888` 字节**（`2.89 MiB`，`.text = 0x266803` B，`.rodata = 0x06ab7a` B），所有零分配/高频热路径零退化，刷新结果见 [bench/BASELINE_REPORT.md](../bench/BASELINE_REPORT.md) 与 [bench/FX_COMPARISON.md](../bench/FX_COMPARISON.md)。
