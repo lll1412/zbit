@@ -118,7 +118,7 @@ pub const Config = struct {
     sessions_dir: []const u8 = "",
     auto_remove_empty_wal: bool = false,
     blob_dir: []const u8 = ".zbit/blobs",
-    max_steps_per_turn: u32 = 16,
+    max_steps_per_turn: u32 = 200,
     max_tokens_output: u32 = 4096,
     context_window: u32 = ext_mod.default_context_window,
     reserve_tokens: u32 = ext_mod.default_reserve_tokens,
@@ -1691,7 +1691,7 @@ pub const Session = struct {
                 const cmd = self.commands.orderedRemove(0);
                 self.mutex.unlock(self.io);
                 defer freeOwnedCommand(l0, cmd);
-                try dispatchOwnedCommand(self, cmd);
+                dispatchOwnedCommand(self, cmd) catch {};
                 continue;
             }
 
@@ -1704,9 +1704,12 @@ pub const Session = struct {
                     l0.free(st.client_op_id);
                     l0.free(st.text);
                 }
-                const wrapped = try l0.print("<user_steer seq=\"{d}\">{s}</user_steer>", .{ steer_seq, st.text });
-                defer l0.free(wrapped);
-                try executeTurn(self, wrapped);
+                if (l0.print("<user_steer seq=\"{d}\">{s}</user_steer>", .{ steer_seq, st.text })) |wrapped| {
+                    defer l0.free(wrapped);
+                    executeTurnSafe(self, wrapped);
+                } else |err| {
+                    emitEvent(self, .{ .done = .{ .turn_id = self.next_turn_id -| 1, .ok = false, .err_msg = @errorName(err) } }) catch {};
+                }
                 continue;
             }
 
@@ -1717,7 +1720,7 @@ pub const Session = struct {
                     l0.free(fu.client_op_id);
                     l0.free(fu.text);
                 }
-                try executeTurn(self, fu.text);
+                executeTurnSafe(self, fu.text);
                 continue;
             }
 
@@ -1729,7 +1732,7 @@ pub const Session = struct {
                     self.closed = true;
                     return;
                 }
-                try dispatchOwnedCommand(self, cmd);
+                dispatchOwnedCommand(self, cmd) catch {};
                 continue;
             }
 
@@ -2404,12 +2407,22 @@ fn buildFrozenSystemPrompt(
 
 fn dispatchOwnedCommand(self: *Session, cmd: OwnedCommand) !void {
     switch (cmd) {
-        .send_turn => |st| try executeTurn(self, st.prompt),
+        .send_turn => |st| executeTurnSafe(self, st.prompt),
         .rewind => |rw| _ = try self.rewindToTurnWithFiles(rw.turn_idx, rw.restore_files),
         .compact => |cp| _ = self.compactSession(cp.focus) catch {},
         .reconcile_unknown => |ru| _ = try self.reconcileUnknownCall(ru.call_id, ru.note),
         .interrupt, .close => {},
     }
+}
+
+fn executeTurnSafe(self: *Session, prompt: []const u8) void {
+    var emitted_done = false;
+    executeTurn(self, prompt, &emitted_done) catch |err| {
+        if (!emitted_done) {
+            const tid = self.next_turn_id -| 1;
+            emitEvent(self, .{ .done = .{ .turn_id = tid, .ok = false, .err_msg = @errorName(err) } }) catch {};
+        }
+    };
 }
 
 fn emitEvent(self: *Session, payload: EventPayload) !void {
@@ -3350,7 +3363,55 @@ fn expandAtReferences(self: *Session, prompt: []const u8) !void {
     }
 }
 
-fn executeTurn(self: *Session, prompt: []const u8) !void {
+const doom_loop_warn_threshold: u32 = 3;
+const doom_loop_abort_threshold: u32 = 5;
+
+const StepToolDigest = struct {
+    name: []const u8,
+    args_json: []const u8,
+    is_error: bool,
+    content_sha256: [32]u8,
+};
+
+fn computeSha256Bytes(bytes: []const u8) [32]u8 {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+    return digest;
+}
+
+fn computeStepLoopSignature(outcomes: []const StepToolDigest) [32]u8 {
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    for (outcomes) |o| {
+        hasher.update(o.name);
+        hasher.update("\x1f");
+        hasher.update(std.mem.trim(u8, o.args_json, " \t\r\n"));
+        hasher.update("\x1f");
+        hasher.update(if (o.is_error) "1" else "0");
+        hasher.update("\x1f");
+        hasher.update(&o.content_sha256);
+        hasher.update("\x1e");
+    }
+    var out: [32]u8 = undefined;
+    hasher.final(&out);
+    return out;
+}
+
+fn isAlternatingTwoStepCycle(ring: []const [32]u8, count: usize, min_repeats: usize) bool {
+    const need = min_repeats * 2;
+    if (count < need) return false;
+    const base = count - need;
+    const a = &ring[base];
+    const b = &ring[base + 1];
+    if (std.mem.eql(u8, a, b)) return false;
+    var k: usize = 1;
+    while (k < min_repeats) : (k += 1) {
+        if (!std.mem.eql(u8, &ring[base + k * 2], a)) return false;
+        if (!std.mem.eql(u8, &ring[base + k * 2 + 1], b)) return false;
+    }
+    return true;
+}
+
+fn executeTurn(self: *Session, prompt: []const u8, emitted_done: *bool) !void {
     try self.state_op_mutex.lock(self.io);
     defer self.state_op_mutex.unlock(self.io);
 
@@ -3371,6 +3432,7 @@ fn executeTurn(self: *Session, prompt: []const u8) !void {
     const turn_wal_payload = try makeTurnAcceptedPayload(self, l0, prompt);
     defer l0.free(turn_wal_payload);
     appendWalWithPayload(self, .turn_accepted, turn_id, 0, 0, "", turn_wal_payload) catch |err| {
+        emitted_done.* = true;
         try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = false, .err_msg = @errorName(err) } });
         return err;
     };
@@ -3388,9 +3450,17 @@ fn executeTurn(self: *Session, prompt: []const u8) !void {
     try expandAtReferences(self, prompt);
 
     var consecutive_malformed: u32 = 0;
+    var has_prev_sig = false;
+    var prev_step_sig: [32]u8 = @splat(0);
+    var consecutive_identical: u32 = 0;
+    var sig_ring: [8][32]u8 = @splat(@splat(0));
+    var sig_ring_len: usize = 0;
+    var loop_warned = false;
+
     var step_idx: u32 = 0;
     while (step_idx < self.cfg.max_steps_per_turn) : (step_idx += 1) {
         if (self.interrupted.load(.acquire)) {
+            emitted_done.* = true;
             try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = false, .err_msg = "interrupted" } });
             return;
         }
@@ -3453,6 +3523,7 @@ fn executeTurn(self: *Session, prompt: []const u8) !void {
             if (err == error.ContextOverflow) {
                 try emitEvent(self, .{ .context_overflow = .{ .context_tokens = self.estimateTotalTokens() } });
             }
+            emitted_done.* = true;
             try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = false, .err_msg = @errorName(err) } });
             return;
         };
@@ -3481,6 +3552,7 @@ fn executeTurn(self: *Session, prompt: []const u8) !void {
         try emitEvent(self, .{ .turn_stats = out_stats });
 
         if (stats.finish == .length) {
+            emitted_done.* = true;
             try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = false, .err_msg = "finish_reason=length truncated" } });
             return;
         }
@@ -3502,7 +3574,6 @@ fn executeTurn(self: *Session, prompt: []const u8) !void {
             .est_tokens = estimateTokens(assistant_text) + estimateTokens(tc_json),
         });
         try appendSerializedHistoryEntry(&self.segments, l0, &self.history.items[self.history.items.len - 1]);
-        try expandAtReferences(self, prompt);
         const step_asst_payload = try makeStepAssistantPayload(l2, assistant_text, tc_json);
 
         if (step_ctx.calls.items.len == 0) {
@@ -3510,6 +3581,7 @@ fn executeTurn(self: *Session, prompt: []const u8) !void {
                 makeWalRecord(self, .step_assistant, turn_id, step_idx, eff_attempt, "", step_asst_payload),
                 makeWalRecord(self, .turn_end, turn_id, step_idx, eff_attempt, "", "{}"),
             }) catch |err| {
+                emitted_done.* = true;
                 try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = false, .err_msg = @errorName(err) } });
                 return err;
             };
@@ -3518,6 +3590,7 @@ fn executeTurn(self: *Session, prompt: []const u8) !void {
                 .msg_count = self.history.items.len,
                 .edit_snapshot_idx = self.jobs.edit_snapshots.items.len,
             });
+            emitted_done.* = true;
             try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = true } });
             return;
         }
@@ -3537,6 +3610,7 @@ fn executeTurn(self: *Session, prompt: []const u8) !void {
             is_read_only: bool,
         };
         var approved: std.ArrayList(ApprovedCall) = .empty;
+        var step_outcomes: std.ArrayList(StepToolDigest) = .empty;
         var has_side_effect = false;
 
         for (step_ctx.calls.items) |tc| {
@@ -3554,6 +3628,7 @@ fn executeTurn(self: *Session, prompt: []const u8) !void {
                     .is_error = true,
                 } });
                 try appendToolHistoryAndSegmentWithSummary(self, turn_id, step_idx, tc.id, tc.name, target_summary, malformed_msg);
+                try step_outcomes.append(l2, .{ .name = tc.name, .args_json = tc.args.items, .is_error = true, .content_sha256 = computeSha256Bytes(malformed_msg) });
                 continue;
             }
 
@@ -3573,6 +3648,7 @@ fn executeTurn(self: *Session, prompt: []const u8) !void {
                         .is_error = true,
                     } });
                     try appendToolHistoryAndSegmentWithSummary(self, turn_id, step_idx, tc.id, tc.name, target_summary, reason);
+                    try step_outcomes.append(l2, .{ .name = tc.name, .args_json = effective_args, .is_error = true, .content_sha256 = computeSha256Bytes(reason) });
                     continue;
                 },
                 .modify => |new_args| {
@@ -3586,6 +3662,7 @@ fn executeTurn(self: *Session, prompt: []const u8) !void {
                             .is_error = true,
                         } });
                         try appendToolHistoryAndSegmentWithSummary(self, turn_id, step_idx, tc.id, tc.name, target_summary, mod_err);
+                        try step_outcomes.append(l2, .{ .name = tc.name, .args_json = new_args, .is_error = true, .content_sha256 = computeSha256Bytes(mod_err) });
                         continue;
                     }
                     effective_args = new_args;
@@ -3607,6 +3684,7 @@ fn executeTurn(self: *Session, prompt: []const u8) !void {
                     .is_error = true,
                 } });
                 try appendToolHistoryAndSegmentWithSummary(self, turn_id, step_idx, tc.id, tc.name, target_summary, blocked_msg);
+                try step_outcomes.append(l2, .{ .name = tc.name, .args_json = effective_args, .is_error = true, .content_sha256 = computeSha256Bytes(blocked_msg) });
                 continue;
             }
 
@@ -3641,6 +3719,7 @@ fn executeTurn(self: *Session, prompt: []const u8) !void {
                         .is_error = true,
                     } });
                     try appendToolHistoryAndSegmentWithSummary(self, turn_id, step_idx, tc.id, tc.name, target_summary, denied_msg);
+                    try step_outcomes.append(l2, .{ .name = tc.name, .args_json = effective_args, .is_error = true, .content_sha256 = computeSha256Bytes(denied_msg) });
                     continue;
                 }
             }
@@ -3660,6 +3739,7 @@ fn executeTurn(self: *Session, prompt: []const u8) !void {
 
         if (approved.items.len == 0) {
             appendWalWithPayload(self, .step_assistant, turn_id, step_idx, eff_attempt, "", step_asst_payload) catch |err| {
+                emitted_done.* = true;
                 try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = false, .err_msg = @errorName(err) } });
                 return err;
             };
@@ -3674,6 +3754,7 @@ fn executeTurn(self: *Session, prompt: []const u8) !void {
                     }
                 }
                 appendWalBatch(self, pre_batch.items) catch |err| {
+                    emitted_done.* = true;
                     try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = false, .err_msg = @errorName(err) } });
                     return err;
                 };
@@ -3705,15 +3786,18 @@ fn executeTurn(self: *Session, prompt: []const u8) !void {
                 try post_batch.append(l2, makeWalRecord(self, .tool_committed, turn_id, step_idx, eff_attempt, res.call_id, payload));
             }
             appendWalBatch(self, post_batch.items) catch |err| {
+                emitted_done.* = true;
                 try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = false, .err_msg = @errorName(err) } });
                 return err;
             };
 
             for (results) |res| {
                 var args_sum: []const u8 = "";
+                var eff_args: []const u8 = "{}";
                 for (approved.items) |ap| {
                     if (std.mem.eql(u8, ap.call_id, res.call_id)) {
                         args_sum = ap.args_summary;
+                        eff_args = ap.args_json;
                         break;
                     }
                 }
@@ -3725,6 +3809,7 @@ fn executeTurn(self: *Session, prompt: []const u8) !void {
                     .is_error = res.is_error,
                 } });
                 try appendToolHistoryAndSegmentWithSummary(self, turn_id, step_idx, res.call_id, res.name, args_sum, res.content);
+                try step_outcomes.append(l2, .{ .name = res.name, .args_json = eff_args, .is_error = res.is_error, .content_sha256 = computeSha256Bytes(res.content) });
 
                 if (res.is_error and std.mem.startsWith(u8, res.content, "[MALFORMED_TOOL_CALL")) {
                     step_had_malformed = true;
@@ -3737,6 +3822,7 @@ fn executeTurn(self: *Session, prompt: []const u8) !void {
         if (step_had_malformed and valid_non_error_count == 0) {
             consecutive_malformed += 1;
             if (consecutive_malformed >= max_malformed_retries) {
+                emitted_done.* = true;
                 try emitEvent(self, .{ .done = .{
                     .turn_id = turn_id,
                     .ok = false,
@@ -3747,8 +3833,51 @@ fn executeTurn(self: *Session, prompt: []const u8) !void {
         } else {
             consecutive_malformed = 0;
         }
+
+        // Doom-loop 检测：同一批工具签名+参数+输出连续重复才告警/熔断；健康进展每步都会重置计数
+        if (step_outcomes.items.len > 0) {
+            const step_sig = computeStepLoopSignature(step_outcomes.items);
+            if (has_prev_sig and std.mem.eql(u8, &prev_step_sig, &step_sig)) {
+                consecutive_identical += 1;
+            } else {
+                prev_step_sig = step_sig;
+                has_prev_sig = true;
+                consecutive_identical = 1;
+                loop_warned = false;
+            }
+            if (sig_ring_len < sig_ring.len) {
+                sig_ring[sig_ring_len] = step_sig;
+                sig_ring_len += 1;
+            } else {
+                for (0..sig_ring.len - 1) |ri| sig_ring[ri] = sig_ring[ri + 1];
+                sig_ring[sig_ring.len - 1] = step_sig;
+            }
+            const cycle_warn = isAlternatingTwoStepCycle(&sig_ring, sig_ring_len, 3);
+            const cycle_abort = isAlternatingTwoStepCycle(&sig_ring, sig_ring_len, 4);
+            if ((consecutive_identical == doom_loop_warn_threshold or cycle_warn) and !loop_warned) {
+                loop_warned = true;
+                try self.appendL1TailNote(
+                    "[LOOP_WARNING] Repeated identical tool call(s) and output detected. Change approach, inspect a different target, or explain what is blocking you to the user.",
+                );
+            }
+            if (consecutive_identical >= doom_loop_abort_threshold or cycle_abort) {
+                emitted_done.* = true;
+                try emitEvent(self, .{ .done = .{
+                    .turn_id = turn_id,
+                    .ok = false,
+                    .err_msg = "doom_loop_detected: identical tool calls and outputs repeated",
+                } });
+                return;
+            }
+        } else {
+            has_prev_sig = false;
+            consecutive_identical = 0;
+            sig_ring_len = 0;
+            loop_warned = false;
+        }
     }
 
+    emitted_done.* = true;
     try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = false, .err_msg = "max_steps_exceeded" } });
 }
 
@@ -5614,4 +5743,245 @@ test "extractToolDisplayTarget formats workspace-relative paths and collapses ba
     const t_bash = try extractToolDisplayTarget(io, gpa, ws_abs, "bash", "{\"command\":\"  git status\\n  && echo ok  \"}");
     defer gpa.free(t_bash);
     try std.testing.expectEqualStrings("git status && echo ok", t_bash);
+}
+
+test "switchToWal hydrates empty-tool-output session (405233 shape) and continues next turn cleanly" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const sdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "sess_405233" });
+    defer gpa.free(sdir);
+    try std.Io.Dir.cwd().createDirPath(io, sdir);
+
+    const wal_405233 = try std.fs.path.join(gpa, &.{ sdir, "s_1796967766_405233.wal" });
+    defer gpa.free(wal_405233);
+    {
+        var w = try store.WalWriter.open(io, wal_405233);
+        defer w.deinit(io);
+        _ = try w.appendBatchFsync(io, gpa, &.{
+            .{ .seq = 0, .kind = .turn_accepted, .turn_id = 7, .step_idx = 0, .payload_json = "{\"prompt\":\"delete demo\"}" },
+            .{ .seq = 0, .kind = .step_assistant, .turn_id = 7, .step_idx = 0, .payload_json = "{\"content\":\"\",\"tool_calls_json\":\"[{\\\"id\\\":\\\"c1\\\",\\\"type\\\":\\\"function\\\",\\\"function\\\":{\\\"name\\\":\\\"bash\\\",\\\"arguments\\\":\\\"{\\\\\\\"command\\\\\\\":\\\\\\\"true\\\\\\\"}\\\"}}]\"}" },
+            .{ .seq = 0, .kind = .tool_committed, .turn_id = 7, .step_idx = 0, .call_id = "c1", .payload_json = "{\"read_only\":false,\"name\":\"bash\",\"args_summary\":\"true\",\"is_error\":false,\"content\":\"\"}" },
+            .{ .seq = 0, .kind = .step_assistant, .turn_id = 7, .step_idx = 1, .payload_json = "{\"content\":\"Done.\"}" },
+            .{ .seq = 0, .kind = .turn_end, .turn_id = 7, .step_idx = 1, .payload_json = "{}" },
+        });
+    }
+
+    const sse_done =
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Follow-up OK\"}}]}\n\n" ++
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n" ++
+        "data: [DONE]\n\n";
+    const listen_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var server = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const endpoint = try gpa.print("http://127.0.0.1:{d}/v1", .{server.socket.address.getPort()});
+    defer gpa.free(endpoint);
+
+    var mock: ProviderCapMock = .{
+        .io = io,
+        .gpa = gpa,
+        .server = server,
+        .request_count = 1,
+        .models_json = "{\"data\":[]}",
+        .sse_done = sse_done,
+    };
+    defer mock.deinit();
+    var group: std.Io.Group = .init;
+    try group.concurrent(io, ProviderCapMock.serveTask, .{&mock});
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, "/tmp/proj", false, .{});
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const sess = try Session.create(&allocs, io, .{
+        .endpoint_url = endpoint,
+        .model = "qwen-35b",
+    }, &ext, &reg);
+    defer sess.deinit();
+
+    try sess.switchToWal(wal_405233);
+    try std.testing.expectEqual(@as(u64, 8), sess.next_turn_id);
+    const tx_json = try sess.exportTranscriptJson(gpa);
+    defer gpa.free(tx_json);
+    try std.testing.expect(std.mem.indexOf(u8, tx_json, "Follow-up") == null);
+    try std.testing.expect(std.mem.indexOf(u8, tx_json, "Done.") != null);
+
+    try sess.pushCommand(.{ .send_turn = .{ .client_op_id = "op_fup", .prompt = "next question" } });
+    try sess.pushCommand(.close);
+    try sess.run();
+    try group.await(io);
+
+    var saw_done_ok = false;
+    while (sess.pollEvent()) |ev| {
+        defer sess.freeEvent(ev);
+        if (ev.payload == .done and ev.payload.done.ok) saw_done_ok = true;
+    }
+    try std.testing.expect(saw_done_ok);
+    try std.testing.expectEqual(@as(u64, 9), sess.next_turn_id);
+}
+
+const MockLoopServer = struct {
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    server: std.Io.net.Server,
+    mode: enum { identical_loop, progressing_20_steps },
+    seen_warning: bool = false,
+
+    fn serveTask(self: *MockLoopServer) void {
+        self.serve() catch {};
+    }
+
+    fn serve(self: *MockLoopServer) !void {
+        const limit: usize = if (self.mode == .identical_loop) 5 else 21;
+        var req_idx: usize = 0;
+        while (req_idx < limit) : (req_idx += 1) {
+            const stream = try self.server.accept(self.io);
+            defer stream.close(self.io);
+
+            var rbuf: [8192]u8 = undefined;
+            var r = stream.reader(self.io, &rbuf);
+            var wbuf: [4096]u8 = undefined;
+            var w = stream.writer(self.io, &wbuf);
+
+            var clen: usize = 0;
+            while (try r.interface.takeDelimiter('\n')) |raw| {
+                const line = std.mem.trimEnd(u8, raw, "\r");
+                if (line.len == 0) break;
+                if (std.ascii.startsWithIgnoreCase(line, "Content-Length:")) {
+                    clen = std.fmt.parseInt(usize, std.mem.trim(u8, line["Content-Length:".len..], " \t"), 10) catch 0;
+                }
+            }
+            if (clen > 0) {
+                const body = try self.gpa.alloc(u8, clen);
+                defer self.gpa.free(body);
+                _ = try r.interface.readSliceAll(body);
+                if (std.mem.indexOf(u8, body, "[LOOP_WARNING]") != null) {
+                    self.seen_warning = true;
+                }
+            }
+
+            const sse = switch (self.mode) {
+                .identical_loop => try self.gpa.print(
+                    "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"call_{d}\",\"function\":{{\"name\":\"read\",\"arguments\":\"{{\\\"path\\\":\\\"same.txt\\\"}}\"}}}}]}}}}]}}\n\n" ++
+                        "data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}]}}\n\n" ++
+                        "data: [DONE]\n\n",
+                    .{req_idx},
+                ),
+                .progressing_20_steps => if (req_idx < 20)
+                    try self.gpa.print(
+                        "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"call_{d}\",\"function\":{{\"name\":\"read\",\"arguments\":\"{{\\\"path\\\":\\\"f_{d}.txt\\\"}}\"}}}}]}}}}]}}\n\n" ++
+                            "data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}]}}\n\n" ++
+                            "data: [DONE]\n\n",
+                        .{ req_idx, req_idx },
+                    )
+                else
+                    try self.gpa.dupe(
+                        u8,
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"All 20 files inspected.\"}}]}\n\n" ++
+                            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n" ++
+                            "data: [DONE]\n\n",
+                    ),
+            };
+            defer self.gpa.free(sse);
+
+            try w.interface.print(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                .{ sse.len, sse },
+            );
+            try w.interface.flush();
+        }
+    }
+};
+
+test "doom-loop detection warns on 3x repeat and aborts on 5x, while >16 progressing steps complete" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(tmp_path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "same.txt", .data = "constant\n" });
+    var idx: usize = 0;
+    while (idx < 20) : (idx += 1) {
+        var nb: [32]u8 = undefined;
+        const fname = try std.fmt.bufPrint(&nb, "f_{d}.txt", .{idx});
+        try tmp.dir.writeFile(io, .{ .sub_path = fname, .data = "ok\n" });
+    }
+
+    // 1. Identical loop aborts at step 5 after injecting [LOOP_WARNING] on step 3
+    {
+        const listen_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        var server = try listen_addr.listen(io, .{ .reuse_address = true });
+        defer server.deinit(io);
+        const endpoint = try gpa.print("http://127.0.0.1:{d}/v1", .{server.socket.address.getPort()});
+        defer gpa.free(endpoint);
+
+        var mock: MockLoopServer = .{ .io = io, .gpa = gpa, .server = server, .mode = .identical_loop };
+        var group: std.Io.Group = .init;
+        try group.concurrent(io, MockLoopServer.serveTask, .{&mock});
+
+        const allocs = mem_mod.Allocators.init(gpa);
+        var ext = try ext_mod.ExtManager.load(gpa, io, tmp_path, true, .{});
+        defer ext.deinit();
+        var reg = try tools.Registry.init(gpa, false);
+        defer reg.deinit();
+
+        const sess = try Session.create(&allocs, io, .{ .endpoint_url = endpoint }, &ext, &reg);
+        defer sess.deinit();
+        try std.testing.expectEqual(@as(u32, 200), sess.cfg.max_steps_per_turn);
+
+        try sess.pushCommand(.{ .send_turn = .{ .client_op_id = "op_loop", .prompt = "read loop" } });
+        try sess.pushCommand(.close);
+        try sess.run();
+        try group.await(io);
+
+        var saw_doom = false;
+        while (sess.pollEvent()) |ev| {
+            defer sess.freeEvent(ev);
+            if (ev.payload == .done and !ev.payload.done.ok and std.mem.indexOf(u8, ev.payload.done.err_msg, "doom_loop_detected") != null) {
+                saw_doom = true;
+            }
+        }
+        try std.testing.expect(mock.seen_warning);
+        try std.testing.expect(saw_doom);
+    }
+
+    // 2. 20 progressing read steps exceed old 16-step cap cleanly under default 200-step ceiling
+    {
+        const listen_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        var server = try listen_addr.listen(io, .{ .reuse_address = true });
+        defer server.deinit(io);
+        const endpoint = try gpa.print("http://127.0.0.1:{d}/v1", .{server.socket.address.getPort()});
+        defer gpa.free(endpoint);
+
+        var mock: MockLoopServer = .{ .io = io, .gpa = gpa, .server = server, .mode = .progressing_20_steps };
+        var group: std.Io.Group = .init;
+        try group.concurrent(io, MockLoopServer.serveTask, .{&mock});
+
+        const allocs = mem_mod.Allocators.init(gpa);
+        var ext = try ext_mod.ExtManager.load(gpa, io, tmp_path, true, .{});
+        defer ext.deinit();
+        var reg = try tools.Registry.init(gpa, false);
+        defer reg.deinit();
+
+        const sess = try Session.create(&allocs, io, .{ .endpoint_url = endpoint }, &ext, &reg);
+        defer sess.deinit();
+
+        try sess.pushCommand(.{ .send_turn = .{ .client_op_id = "op_prog", .prompt = "read 20" } });
+        try sess.pushCommand(.close);
+        try sess.run();
+        try group.await(io);
+
+        var saw_ok = false;
+        while (sess.pollEvent()) |ev| {
+            defer sess.freeEvent(ev);
+            if (ev.payload == .done and ev.payload.done.ok) saw_ok = true;
+        }
+        try std.testing.expect(saw_ok);
+    }
 }

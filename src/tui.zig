@@ -1919,7 +1919,7 @@ pub const DataPanelState = struct {
 
     pub fn init() DataPanelState {
         var s = DataPanelState{};
-        s.setStatusSlot("↑/↓ select · ←/→ change · Enter edit · r refresh · Tab switch · Esc close");
+        s.setStatusSlot("↑/↓ sel · ←/→ chg · Enter edit · r refresh");
         return s;
     }
 
@@ -1936,9 +1936,9 @@ pub const DataPanelState = struct {
         self.tab = tab;
         self.readonly_vp.scroll_offset = 0;
         self.setStatusSlot(switch (tab) {
-            .config => "↑/↓ select · ←/→ change · Enter edit · r refresh · Tab switch · Esc close",
-            .jobs => "↑/↓ select · x kill -pgid · r refresh · Tab switch · Esc close",
-            .context, .status, .help => "↑/↓ scroll · 1-5 jump · Tab switch · Esc close",
+            .config => "↑/↓ sel · ←/→ chg · Enter edit · r refresh",
+            .jobs => "↑/↓ select · x kill -pgid · r refresh",
+            .context, .status, .help => "↑/↓ scroll",
         });
     }
 
@@ -2115,6 +2115,7 @@ pub fn runWithPrompt(
     state.io_opt = io;
     state.md.io_opt = io;
     state.stream_pacing_enabled = true;
+    loadLocalTimezone(l0, io, env_map, &state);
     {
         var ws_buf: [std.fs.max_path_bytes]u8 = undefined;
         if (std.Io.Dir.cwd().realPath(io, &ws_buf)) |rp_n| {
@@ -2432,6 +2433,7 @@ const SlashArgOption = struct {
     value: []const u8,
     label: []const u8,
     detail: []const u8,
+    right_meta: []const u8 = "",
     is_active: bool = false,
 };
 
@@ -2828,6 +2830,8 @@ const TuiAppState = struct {
     last_opened_uri_len: usize = 0,
     suppress_system_open_for_test: bool = false,
     io_opt: ?std.Io = null,
+    local_tz: ?std.Tz = null,
+    local_tz_fixed_offset: ?i32 = null,
     turn_start_ms: i64 = 0,
     stream_bytes: usize = 0,
     in_paste: bool = false,
@@ -2880,6 +2884,7 @@ const TuiAppState = struct {
     req_jobs_kill: ?u64 = null,
     req_sessions_list: ?u64 = null,
     req_session_resume: ?u64 = null,
+    req_turn_send: ?u64 = null,
 
     fn init(no_color: bool) TuiAppState {
         const panel = DataPanelState.init();
@@ -2895,6 +2900,7 @@ const TuiAppState = struct {
     }
 
     fn deinit(self: *TuiAppState, alloc: std.mem.Allocator) void {
+        if (self.local_tz) |*tz| tz.deinit();
         if (self.pending_question) |*pq| pq.deinit(alloc);
         self.clearSessions(alloc);
         self.sessions.deinit(alloc);
@@ -3334,6 +3340,7 @@ fn collectSlashArgOptions(
             }
         },
         .resume_cmd => {
+            const tz_ptr: ?*const std.Tz = if (state.local_tz) |*tz| tz else null;
             for (state.sessions.items) |s| {
                 if (ctx.query.len > 0 and
                     std.mem.indexOf(u8, s.title, ctx.query) == null and
@@ -3341,11 +3348,14 @@ fn collectSlashArgOptions(
                 {
                     continue;
                 }
-                const detail = try alloc.print("{d} turns · {s}", .{ s.turns, s.id });
+                var ts_buf: [32]u8 = undefined;
+                const ts_str = formatEpochLocal(&ts_buf, s.updated_sec, tz_ptr, state.local_tz_fixed_offset);
+                const ts_dup = try alloc.dupe(u8, ts_str);
                 try out.append(alloc, .{
                     .value = s.id,
                     .label = s.title,
-                    .detail = detail,
+                    .detail = "",
+                    .right_meta = ts_dup,
                     .is_active = s.is_current,
                 });
             }
@@ -3441,6 +3451,9 @@ fn applySessionResumePayload(l0: std.mem.Allocator, state: *TuiAppState, client:
             }
         }
     };
+    state.is_running = false;
+    state.req_turn_send = null;
+    state.shimmer_active.store(false, .release);
     state.auto_scroll = true;
     state.setNotice("session resumed");
     sendSessionsListRpc(client, state);
@@ -3578,7 +3591,15 @@ fn dispatchAppEvent(
             defer client.freeMessage(msg);
             try handleRpcEvent(l0, state, client, msg.raw_json);
         },
-        .rpc_eof => state.setNotice("disconnected"),
+        .rpc_eof => {
+            state.is_running = false;
+            state.req_turn_send = null;
+            state.shimmer_active.store(false, .release);
+            state.setNotice("disconnected");
+            try state.md.feedText(l0, "\n[error] backend connection closed\n");
+            try state.md.flushPending(l0);
+            state.immediate_render_needed = true;
+        },
         .shimmer_tick => {
             state.tick_pending.store(false, .release);
             var changed = false;
@@ -3771,9 +3792,121 @@ fn sendPromptRpc(l0: std.mem.Allocator, client: *serve.Client, prompt: []const u
     try w.writer.writeAll("{\"prompt\":");
     try std.json.Stringify.encodeJsonString(prompt, .{}, &w.writer);
     try w.writer.writeByte('}');
-    _ = try client.request("turn/send", w.written());
+    state.req_turn_send = try client.request("turn/send", w.written());
     state.is_running = true;
     state.setNotice("turn sent");
+}
+
+fn parsePosixTzFixedOffsetSec(spec_raw: []const u8) ?i32 {
+    const spec = std.mem.trim(u8, spec_raw, " \t\r\n");
+    if (spec.len == 0) return null;
+    var i: usize = 0;
+    if (spec[0] == '<') {
+        i = 1;
+        while (i < spec.len and spec[i] != '>') : (i += 1) {}
+        if (i >= spec.len) return null;
+        i += 1;
+    } else {
+        while (i < spec.len and std.ascii.isAlphabetic(spec[i])) : (i += 1) {}
+        if (i < 3) return null;
+    }
+    if (i >= spec.len) return 0;
+
+    var west_sign: i32 = 1;
+    if (spec[i] == '-') {
+        west_sign = -1;
+        i += 1;
+    } else if (spec[i] == '+') {
+        west_sign = 1;
+        i += 1;
+    }
+    const h_start = i;
+    while (i < spec.len and std.ascii.isDigit(spec[i])) : (i += 1) {}
+    if (i == h_start) return null;
+    const hours = std.fmt.parseInt(i32, spec[h_start..i], 10) catch return null;
+    var mins: i32 = 0;
+    if (i < spec.len and spec[i] == ':') {
+        i += 1;
+        const m_start = i;
+        while (i < spec.len and std.ascii.isDigit(spec[i])) : (i += 1) {}
+        if (i > m_start) {
+            mins = std.fmt.parseInt(i32, spec[m_start..i], 10) catch return null;
+        }
+    }
+    // POSIX TZ offset is hours WEST of UTC (so CST-8 => west_sign=-1 => +8h east of UTC)
+    return -west_sign * (hours * 3600 + mins * 60);
+}
+
+fn parseTzFileAlloc(l0: std.mem.Allocator, io: std.Io, path: []const u8) ?std.Tz {
+    const f = std.Io.Dir.cwd().openFile(io, path, .{}) catch return null;
+    defer f.close(io);
+    var rbuf: [4096]u8 = undefined;
+    var r = f.reader(io, &rbuf);
+    return std.Tz.parse(l0, &r.interface) catch null;
+}
+
+fn loadLocalTimezone(l0: std.mem.Allocator, io: std.Io, env_map: *const std.process.Environ.Map, state: *TuiAppState) void {
+    if (env_map.get("TZ")) |tz_raw| {
+        const spec = std.mem.trimStart(u8, tz_raw, ":");
+        if (spec.len > 0) {
+            if (spec[0] == '/') {
+                if (parseTzFileAlloc(l0, io, spec)) |tz| {
+                    state.local_tz = tz;
+                    return;
+                }
+            } else {
+                var path_buf: [256]u8 = undefined;
+                if (std.fmt.bufPrint(&path_buf, "/usr/share/zoneinfo/{s}", .{spec})) |zp| {
+                    if (parseTzFileAlloc(l0, io, zp)) |tz| {
+                        state.local_tz = tz;
+                        return;
+                    }
+                } else |_| {}
+            }
+            if (parsePosixTzFixedOffsetSec(spec)) |off| {
+                state.local_tz_fixed_offset = off;
+                return;
+            }
+        }
+    }
+    if (parseTzFileAlloc(l0, io, "/etc/localtime")) |tz| {
+        state.local_tz = tz;
+    }
+}
+
+fn resolveTzOffsetSeconds(tz_opt: ?*const std.Tz, fixed_offset: ?i32, epoch_sec: i64) i64 {
+    if (tz_opt) |tz| {
+        var found: ?i32 = null;
+        for (tz.transitions) |tr| {
+            if (tr.ts <= epoch_sec) {
+                found = tr.timetype.offset;
+            } else {
+                break;
+            }
+        }
+        if (found) |off| return off;
+        if (tz.timetypes.len > 0) return tz.timetypes[0].offset;
+    }
+    if (fixed_offset) |off| return off;
+    return 0;
+}
+
+fn formatEpochLocal(buf: []u8, epoch_sec: i64, tz_opt: ?*const std.Tz, fixed_offset: ?i32) []const u8 {
+    if (epoch_sec <= 0) return "--";
+    const off = resolveTzOffsetSeconds(tz_opt, fixed_offset, epoch_sec);
+    const local_s: i64 = epoch_sec + off;
+    if (local_s < 0) return "--";
+    const es: std.time.epoch.EpochSeconds = .{ .secs = @intCast(local_s) };
+    const yd = es.getEpochDay().calculateYearDay();
+    const md = yd.calculateMonthDay();
+    const ds = es.getDaySeconds();
+    return std.fmt.bufPrint(buf, "{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}", .{
+        yd.year,
+        md.month.numeric(),
+        @as(u8, md.day_index) + 1,
+        ds.getHoursIntoDay(),
+        ds.getMinutesIntoHour(),
+    }) catch "--";
 }
 
 fn applyProviderPayload(state: *TuiAppState, obj: std.json.ObjectMap) void {
@@ -4215,8 +4348,28 @@ fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve.Cli
                     {
                         state.panel.setStatusSlot(msg);
                         state.setNotice(msg);
+                    } else if (state.req_session_resume != null and resp_id == state.req_session_resume.?) {
+                        state.req_session_resume = null;
+                        state.setNotice(msg);
+                        const err_line = try l0.print("\n[error] resume failed: {s}\n", .{msg});
+                        defer l0.free(err_line);
+                        try state.md.feedText(l0, err_line);
+                        try state.md.flushPending(l0);
+                    } else if (state.req_turn_send != null and resp_id == state.req_turn_send.?) {
+                        state.req_turn_send = null;
+                        state.is_running = false;
+                        state.shimmer_active.store(false, .release);
+                        state.setNotice(msg);
+                        const err_line = try l0.print("\n[error] send failed: {s}\n", .{msg});
+                        defer l0.free(err_line);
+                        try state.md.feedText(l0, err_line);
+                        try state.md.flushPending(l0);
+                    } else {
+                        if (state.panel.open) state.panel.setStatusSlot(msg);
+                        state.setNotice(msg);
                     }
                 }
+                state.immediate_render_needed = true;
                 return;
             }
             if (obj.get("result")) |resv| {
@@ -5313,7 +5466,10 @@ fn handleKeyPress(
         return;
     }
 
-    if (key.matches(vaxis.Key.enter, .{ .shift = true }) or key.matches(vaxis.Key.enter, .{ .alt = true })) {
+    if (key.matches(vaxis.Key.enter, .{ .shift = true }) or
+        key.matches(vaxis.Key.enter, .{ .alt = true }) or
+        key.matches('j', .{ .ctrl = true }))
+    {
         try state.composer.insert(l0, state.cursor, '\n');
         state.cursor += 1;
         state.history_idx = null;
@@ -6576,10 +6732,12 @@ fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *vaxis
         }
     }
 
-    // 3. Adaptive multi-line composer with comfortable vertical padding (hidden when Data Panel is open)
+    // 3. Adaptive multi-line composer with comfortable vertical padding (hidden when Data/Approval/Question panel is open)
     const margin_x: u16 = if (win.width > Layout.min_margin_width) Layout.composer_margin_x else 0;
     const comp_w: u16 = win.width - (margin_x * 2);
-    const show_composer: bool = !(state.panel.open and win.height >= Layout.panel_min_screen_height);
+    const has_bottom_panel: bool = (state.panel.open or state.pending_approval != null or state.pending_question != null) and
+        win.height >= Layout.panel_min_screen_height;
+    const show_composer: bool = !has_bottom_panel;
 
     const use_comp_gaps = (win.height >= Layout.composer_gap_min_height);
     const comp_bot_gap: u16 = if (use_comp_gaps) Layout.composer_bottom_gap else 0;
@@ -6646,12 +6804,7 @@ fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *vaxis
             }, .{ .row_offset = draw_row });
 
             if (state.composer.items.len == 0 and lidx == 0) {
-                const raw_placeholder: []const u8 = if (state.pending_question != null)
-                    "Question pending…"
-                else if (state.pending_approval != null)
-                    "Approval pending…"
-                else
-                    "Enter send · Shift/Alt+Enter newline · / cmd · @ ref · Ctrl+P panel";
+                const raw_placeholder: []const u8 = "Message zbit…  / cmd · @ ref · Ctrl+P panel";
                 const shown_ph = try truncateUtf8ToWidth(fa, raw_placeholder, text_avail_cols);
                 _ = comp_win.printSegment(.{
                     .text = shown_ph,
@@ -6697,10 +6850,13 @@ fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *vaxis
     }
 
     // Check optional compact strip above composer (queued prompt preview)
-    const has_strip: bool = (!state.panel.open and state.pending_approval == null and state.pending_question == null) and
+    const has_strip: bool = !has_bottom_panel and
         (state.queue.items.items.len > 0 and win.height >= Layout.panel_min_screen_height);
     const strip_rows: u16 = if (has_strip) 1 else 0;
-    const overlay_base_from_bottom = composer_chrome_from_bottom + strip_rows;
+    const popup_anchor_from_bottom: u16 = if (show_composer)
+        (if (has_strip) composer_chrome_from_bottom + strip_rows else composer_chrome_from_bottom -| comp_top_gap)
+    else
+        composer_chrome_from_bottom;
 
     if (has_strip and win.height > dynamic_chrome_rows) {
         const strip_y: i17 = @intCast(win.height - composer_chrome_from_bottom - 1);
@@ -7054,7 +7210,7 @@ fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *vaxis
     state.shimmer_active.store(has_visible_shimmer and state.shimmer_enabled and tokens.mode != .no_color, .release);
     state.ticker_active.store(state.pacer.hasPending() or state.shimmer_active.load(.acquire), .release);
 
-    // 5a. `@` reference autocomplete popup right above composer
+    // 5a. `@` reference autocomplete popup flush above composer
     if (isAtPopupOpen(state) and win.height >= Layout.slash_popup_min_screen_height) {
         if (findActiveAtQuery(state.composer.items, state.cursor)) |at_q| {
             var matches: [Layout.at_popup_candidates_cap]usize = undefined;
@@ -7065,7 +7221,7 @@ fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *vaxis
                 state.at_popup_vp.total_items = mcount;
                 state.at_popup_vp.ensureVisible(vis_rows);
                 const pop_h: u16 = @intCast(vis_rows + Layout.panel_border_rows);
-                const pop_y: i17 = @intCast(win.height - overlay_base_from_bottom - pop_h);
+                const pop_y: i17 = @intCast(win.height - popup_anchor_from_bottom - pop_h);
                 const pop_win = win.child(.{
                     .x_off = @intCast(margin_x),
                     .y_off = pop_y,
@@ -7074,13 +7230,15 @@ fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *vaxis
                     .border = .{ .where = .all, .style = .{ .fg = tokens.border, .bg = tokens.bg_surface } },
                 });
                 pop_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.barStyle() });
+                try renderPopupCounterBadge(fa, win, margin_x, comp_w, pop_y, state.at_popup_vp.selected, mcount, tokens);
+                const inner_w: usize = @max(@as(usize, 4), pop_win.width);
                 var r: usize = 0;
                 while (r < vis_rows and state.at_popup_vp.scroll_offset + r < mcount) : (r += 1) {
                     const idx = state.at_popup_vp.scroll_offset + r;
                     const cand = state.at_candidates.items[matches[idx]];
                     const is_sel = (idx == state.at_popup_vp.selected);
                     const tag = if (cand.kind == .skill) "skill" else "file";
-                    const line = if (cand.description.len > 0)
+                    const raw_line = if (cand.description.len > 0)
                         try fa.print(" {s} [{s}] @{s} — {s}", .{
                             if (is_sel) "▸" else " ",
                             tag,
@@ -7093,19 +7251,20 @@ fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *vaxis
                             tag,
                             cand.name,
                         });
-                    _ = pop_win.printSegment(.{
-                        .text = line,
-                        .style = if (is_sel)
-                            .{ .fg = tokens.fg_primary, .bg = tokens.selection_bg, .bold = true }
-                        else
-                            tokens.barStyle(),
-                    }, .{ .row_offset = @intCast(r) });
+                    const line = try truncateUtf8ToWidth(fa, raw_line, inner_w);
+                    const row_st: vaxis.Style = if (is_sel)
+                        (if (tokens.mode == .no_color) .{ .reverse = true, .bold = true } else .{ .fg = tokens.fg_primary, .bg = tokens.selection_bg, .bold = true })
+                    else
+                        tokens.barStyle();
+                    const rwin = pop_win.child(.{ .x_off = 0, .y_off = @intCast(r), .width = pop_win.width, .height = 1 });
+                    rwin.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = row_st });
+                    _ = rwin.printSegment(.{ .text = line, .style = row_st }, .{});
                 }
             }
         }
     }
 
-    // 5b. Slash command autocomplete popup right above composer
+    // 5b. Slash command autocomplete popup flush above composer
     if (isSlashPopupOpen(state) and win.height >= Layout.slash_popup_min_screen_height) {
         var matches: [BUILTIN_SLASH_COMMANDS.len]SlashCommandSpec = undefined;
         const mcount = filterSlashCommands(state.composer.items, &matches);
@@ -7115,7 +7274,7 @@ fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *vaxis
             state.slash_popup_vp.total_items = mcount;
             state.slash_popup_vp.ensureVisible(vis_rows);
             const pop_h: u16 = @intCast(vis_rows + Layout.panel_border_rows);
-            const pop_y: i17 = @intCast(win.height - overlay_base_from_bottom - pop_h);
+            const pop_y: i17 = @intCast(win.height - popup_anchor_from_bottom - pop_h);
             const pop_win = win.child(.{
                 .x_off = @intCast(margin_x),
                 .y_off = pop_y,
@@ -7124,29 +7283,32 @@ fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *vaxis
                 .border = .{ .where = .all, .style = .{ .fg = tokens.border, .bg = tokens.bg_surface } },
             });
             pop_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.barStyle() });
+            try renderPopupCounterBadge(fa, win, margin_x, comp_w, pop_y, state.slash_popup_vp.selected, mcount, tokens);
+            const inner_w: usize = @max(@as(usize, 4), pop_win.width);
             var r: usize = 0;
             while (r < vis_rows and state.slash_popup_vp.scroll_offset + r < mcount) : (r += 1) {
                 const idx = state.slash_popup_vp.scroll_offset + r;
                 const sp = matches[idx];
                 const is_sel = (idx == state.slash_popup_vp.selected);
-                const line = try fa.print(" {s} /{s} {s} — {s}", .{
+                const raw_line = try fa.print(" {s} /{s} {s} — {s}", .{
                     if (is_sel) "▸" else " ",
                     sp.name,
                     sp.args_hint,
                     sp.summary,
                 });
-                _ = pop_win.printSegment(.{
-                    .text = line,
-                    .style = if (is_sel)
-                        .{ .fg = tokens.fg_primary, .bg = tokens.selection_bg, .bold = true }
-                    else
-                        tokens.barStyle(),
-                }, .{ .row_offset = @intCast(r) });
+                const line = try truncateUtf8ToWidth(fa, raw_line, inner_w);
+                const row_st: vaxis.Style = if (is_sel)
+                    (if (tokens.mode == .no_color) .{ .reverse = true, .bold = true } else .{ .fg = tokens.fg_primary, .bg = tokens.selection_bg, .bold = true })
+                else
+                    tokens.barStyle();
+                const rwin = pop_win.child(.{ .x_off = 0, .y_off = @intCast(r), .width = pop_win.width, .height = 1 });
+                rwin.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = row_st });
+                _ = rwin.printSegment(.{ .text = line, .style = row_st }, .{});
             }
         }
     }
 
-    // 5c. Slash argument option picker right above composer
+    // 5c. Slash argument option picker flush above composer
     if (isSlashArgPopupOpen(state) and win.height >= Layout.slash_popup_min_screen_height) {
         const arg_ctx = findActiveSlashArgContext(state.composer.items).?;
         const opts = try collectSlashArgOptions(fa, state, arg_ctx);
@@ -7156,7 +7318,7 @@ fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *vaxis
             state.slash_arg_vp.total_items = opts.len;
             state.slash_arg_vp.ensureVisible(vis_rows);
             const pop_h: u16 = @intCast(vis_rows + Layout.panel_border_rows);
-            const pop_y: i17 = @intCast(win.height - overlay_base_from_bottom - pop_h);
+            const pop_y: i17 = @intCast(win.height - popup_anchor_from_bottom - pop_h);
             const pop_win = win.child(.{
                 .x_off = @intCast(margin_x),
                 .y_off = pop_y,
@@ -7165,37 +7327,57 @@ fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *vaxis
                 .border = .{ .where = .all, .style = .{ .fg = tokens.border, .bg = tokens.bg_surface } },
             });
             pop_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.barStyle() });
+            try renderPopupCounterBadge(fa, win, margin_x, comp_w, pop_y, state.slash_arg_vp.selected, opts.len, tokens);
             const inner_w: usize = @max(@as(usize, 8), pop_win.width);
             var r: usize = 0;
             while (r < vis_rows and state.slash_arg_vp.scroll_offset + r < opts.len) : (r += 1) {
                 const idx = state.slash_arg_vp.scroll_offset + r;
                 const opt = opts[idx];
                 const is_sel = (idx == state.slash_arg_vp.selected);
-                const raw_line = if (opt.detail.len > 0)
-                    try fa.print(" {s}{s} {s} — {s}", .{
-                        if (is_sel) "▸" else " ",
-                        if (opt.is_active) "*" else " ",
-                        opt.label,
-                        opt.detail,
-                    })
+                const row_st: vaxis.Style = if (is_sel)
+                    (if (tokens.mode == .no_color) .{ .reverse = true, .bold = true } else .{ .fg = tokens.fg_primary, .bg = tokens.selection_bg, .bold = true })
                 else
-                    try fa.print(" {s}{s} {s}", .{
+                    tokens.barStyle();
+                const rwin = pop_win.child(.{ .x_off = 0, .y_off = @intCast(r), .width = pop_win.width, .height = 1 });
+                rwin.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = row_st });
+
+                if (opt.right_meta.len > 0) {
+                    const meta_w = utf8DisplayWidth(opt.right_meta);
+                    const reserve_r = meta_w + 1;
+                    const left_budget: usize = if (inner_w > reserve_r + 2) inner_w - (reserve_r + 2) else @max(@as(usize, 4), inner_w / 2);
+                    const left_raw = try fa.print(" {s}{s} {s}", .{
                         if (is_sel) "▸" else " ",
                         if (opt.is_active) "*" else " ",
                         opt.label,
                     });
-                const line = try truncateUtf8ToWidth(fa, raw_line, inner_w);
-                _ = pop_win.printSegment(.{
-                    .text = line,
-                    .style = if (is_sel)
-                        .{ .fg = tokens.fg_primary, .bg = tokens.selection_bg, .bold = true }
+                    const left_line = try truncateUtf8ToWidth(fa, left_raw, left_budget);
+                    _ = rwin.printSegment(.{ .text = left_line, .style = row_st }, .{ .col_offset = 0 });
+                    if (inner_w > reserve_r + 1) {
+                        const meta_col: u16 = @intCast(inner_w - reserve_r);
+                        const meta_st: vaxis.Style = if (is_sel) row_st else .{ .fg = tokens.fg_muted, .bg = tokens.bg_surface };
+                        _ = rwin.printSegment(.{ .text = opt.right_meta, .style = meta_st }, .{ .col_offset = meta_col });
+                    }
+                } else {
+                    const raw_line = if (opt.detail.len > 0)
+                        try fa.print(" {s}{s} {s} — {s}", .{
+                            if (is_sel) "▸" else " ",
+                            if (opt.is_active) "*" else " ",
+                            opt.label,
+                            opt.detail,
+                        })
                     else
-                        tokens.barStyle(),
-                }, .{ .row_offset = @intCast(r) });
+                        try fa.print(" {s}{s} {s}", .{
+                            if (is_sel) "▸" else " ",
+                            if (opt.is_active) "*" else " ",
+                            opt.label,
+                        });
+                    const line = try truncateUtf8ToWidth(fa, raw_line, inner_w);
+                    _ = rwin.printSegment(.{ .text = line, .style = row_st }, .{});
+                }
             }
         } else if (arg_ctx.cmd_id == .resume_cmd) {
             const pop_h: u16 = 1 + Layout.panel_border_rows;
-            const pop_y: i17 = @intCast(win.height - overlay_base_from_bottom - pop_h);
+            const pop_y: i17 = @intCast(win.height - popup_anchor_from_bottom - pop_h);
             const pop_win = win.child(.{
                 .x_off = @intCast(margin_x),
                 .y_off = pop_y,
@@ -7494,23 +7676,59 @@ fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *vaxis
             }
         }
 
-        // Single unified bottom status slot (zero duplication with hidden composer!)
+        // Unified bottom status slot: left = tab-specific action/status, right = fixed-position navigation hints
         const slot_row: u16 = @intCast(panel_win.height -| 1);
-        const slot_txt = try truncateUtf8ToWidth(fa, state.panel.statusSlot(), @max(@as(usize, 4), pw -| 2));
-        _ = panel_win.printSegment(.{
-            .text = slot_txt,
-            .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_surface },
-        }, .{ .row_offset = slot_row, .col_offset = 1 });
+        const fixed_nav_hint: []const u8 = "Tab/1-5 switch · Esc close";
+        const nav_w: usize = utf8DisplayWidth(fixed_nav_hint);
+        const nav_col: u16 = if (pw > nav_w + 2) @intCast(pw -| 1 -| nav_w) else 1;
+        if (nav_col > 3) {
+            const left_budget: usize = nav_col - 3;
+            const slot_txt = try truncateUtf8ToWidth(fa, state.panel.statusSlot(), left_budget);
+            _ = panel_win.printSegment(.{
+                .text = slot_txt,
+                .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_surface },
+            }, .{ .row_offset = slot_row, .col_offset = 1 });
+        }
+        if (pw > nav_w + 1) {
+            _ = panel_win.printSegment(.{
+                .text = fixed_nav_hint,
+                .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_surface },
+            }, .{ .row_offset = slot_row, .col_offset = nav_col });
+        }
     }
 
-    // 7. Centered interactive modals (Approval/Escalation and ask_user_question)
-    if (state.pending_question) |pq| {
-        try renderQuestionModal(fa, win, tokens, &pq);
-    } else if (state.pending_approval) |ap| {
-        try renderApprovalModal(fa, win, tokens, &ap);
+    // 7. Bottom-docked interactive panels (Approval/Escalation and ask_user_question, covering composer cleanly like Ctrl+P)
+    if (win.height >= Layout.panel_min_screen_height) {
+        if (state.pending_question) |pq| {
+            try renderQuestionPanel(fa, win, tokens, &pq, margin_x, comp_w, composer_chrome_from_bottom);
+        } else if (state.pending_approval) |ap| {
+            try renderApprovalPanel(fa, win, tokens, &ap, margin_x, comp_w, composer_chrome_from_bottom);
+        }
     }
 
     try vx.render(tty_w);
+}
+
+fn renderPopupCounterBadge(
+    fa: std.mem.Allocator,
+    win: vaxis.Window,
+    margin_x: u16,
+    comp_w: u16,
+    pop_y: i17,
+    selected: usize,
+    total: usize,
+    tokens: ThemeTokens,
+) !void {
+    if (total == 0 or pop_y < 0) return;
+    const shown_idx: usize = @min(total, selected + 1);
+    const badge = try fa.print(" {d}/{d} ", .{ shown_idx, total });
+    const bw = utf8DisplayWidth(badge);
+    if (@as(usize, comp_w) <= bw + 3) return;
+    const col: u16 = @intCast(@as(usize, margin_x) + @as(usize, comp_w) - 1 - bw);
+    _ = win.printSegment(.{
+        .text = badge,
+        .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_surface },
+    }, .{ .row_offset = @intCast(pop_y), .col_offset = col });
 }
 
 fn renderHairlineDivider(
@@ -7545,44 +7763,58 @@ fn formatProgressBar(buf: []u8, pct: u32, width: usize) []const u8 {
     return buf[0..pos];
 }
 
-fn renderApprovalModal(
+fn renderApprovalPanel(
     fa: std.mem.Allocator,
     win: vaxis.Window,
     tokens: ThemeTokens,
     ap: *const PendingApproval,
+    margin_x: u16,
+    comp_w: u16,
+    composer_chrome_from_bottom: u16,
 ) !void {
-    if (win.width < 28 or win.height < 11) return;
-    const modal_w: u16 = @intCast(@min(@as(usize, 68), @max(@as(usize, 28), win.width -| 4)));
-    const modal_h: u16 = @intCast(@min(@as(usize, if (ap.deny_note_active) 15 else 14), win.height -| 2));
-    const mx: i17 = @intCast((win.width - modal_w) / 2);
-    const my: i17 = @intCast((win.height - modal_h) / 2);
+    const avail_h: u16 = win.height -| (Layout.top_bar_rows + composer_chrome_from_bottom);
+    if (comp_w < 20 or avail_h < 7) return;
+    const act_count: usize = if (ap.is_escalation) 3 else 4;
+    const has_args: usize = @intFromBool(ap.argsSummary().len > 0);
+    const has_reason: usize = @intFromBool(ap.reasonSlice().len > 0);
+    const has_deny_note: usize = @intFromBool(ap.deny_note_active);
+    const desired_h: usize = 8 + has_args + has_reason + act_count + has_deny_note;
+    const ph: u16 = @intCast(@min(desired_h, avail_h));
+    const py: i17 = @intCast(win.height - composer_chrome_from_bottom - ph);
     const border_fg = if (ap.is_escalation) tokens.err else tokens.warn;
     const mwin = win.child(.{
-        .x_off = mx,
-        .y_off = my,
-        .width = modal_w,
-        .height = modal_h,
+        .x_off = @intCast(margin_x),
+        .y_off = py,
+        .width = comp_w,
+        .height = ph,
         .border = .{ .where = .all, .style = .{ .fg = border_fg, .bg = tokens.bg_surface } },
     });
     mwin.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.barStyle() });
-    const inner_w: usize = @max(@as(usize, 12), @as(usize, mwin.width) -| 2);
+    const inner_w: usize = @max(@as(usize, 12), @as(usize, mwin.width));
     const body_limit: u16 = mwin.height -| 2;
 
     const title = if (ap.is_escalation) " ⚠ Escalation Required" else " ? Approval Required";
     _ = mwin.printSegment(.{
-        .text = title,
+        .text = try truncateUtf8ToWidth(fa, title, inner_w),
         .style = .{ .fg = border_fg, .bg = tokens.bg_surface, .bold = true },
     }, .{ .row_offset = 0 });
 
-    const tool_line = try fa.print(" Tool:   {s}", .{ap.toolName()});
-    _ = mwin.printSegment(.{
-        .text = try truncateUtf8ToWidth(fa, tool_line, inner_w),
-        .style = .{ .fg = tokens.fg_primary, .bg = tokens.bg_surface, .bold = true },
-    }, .{ .row_offset = 1 });
+    if (mwin.height >= 4) {
+        try renderHairlineDivider(fa, mwin, 1, tokens.border, tokens.bg_surface);
+        try renderHairlineDivider(fa, mwin, @intCast(mwin.height - 2), tokens.border, tokens.bg_surface);
+    }
 
     var cur_row: u16 = 2;
+    if (cur_row < body_limit) {
+        const tool_line = try fa.print("  Tool:   {s}", .{ap.toolName()});
+        _ = mwin.printSegment(.{
+            .text = try truncateUtf8ToWidth(fa, tool_line, inner_w),
+            .style = .{ .fg = tokens.fg_primary, .bg = tokens.bg_surface, .bold = true },
+        }, .{ .row_offset = cur_row });
+        cur_row += 1;
+    }
     if (ap.argsSummary().len > 0 and cur_row < body_limit) {
-        const arg_line = try fa.print(" Target: {s}", .{ap.argsSummary()});
+        const arg_line = try fa.print("  Target: {s}", .{ap.argsSummary()});
         _ = mwin.printSegment(.{
             .text = try truncateUtf8ToWidth(fa, arg_line, inner_w),
             .style = tokens.barStyle(),
@@ -7590,7 +7822,7 @@ fn renderApprovalModal(
         cur_row += 1;
     }
     if (ap.reasonSlice().len > 0 and cur_row < body_limit) {
-        const reason_line = try fa.print(" Reason: {s}", .{ap.reasonSlice()});
+        const reason_line = try fa.print("  Reason: {s}", .{ap.reasonSlice()});
         _ = mwin.printSegment(.{
             .text = try truncateUtf8ToWidth(fa, reason_line, inner_w),
             .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_surface, .italic = true },
@@ -7610,7 +7842,7 @@ fn renderApprovalModal(
         "[d] Deny with note...",
     };
     const actions: []const []const u8 = if (ap.is_escalation) &esc_actions else &std_actions;
-    cur_row += 1;
+    if (cur_row + 1 < body_limit) cur_row += 1;
     for (actions, 0..) |act_lbl, idx| {
         if (cur_row >= body_limit) break;
         const is_sel = (idx == ap.selected_opt);
@@ -7619,11 +7851,13 @@ fn renderApprovalModal(
             (if (tokens.mode == .no_color) .{ .reverse = true, .bold = true } else .{ .fg = tokens.fg_primary, .bg = tokens.selection_bg, .bold = true })
         else
             tokens.barStyle();
-        _ = mwin.printSegment(.{ .text = line, .style = st }, .{ .row_offset = cur_row });
+        const rwin = mwin.child(.{ .x_off = 0, .y_off = @intCast(cur_row), .width = mwin.width, .height = 1 });
+        rwin.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = st });
+        _ = rwin.printSegment(.{ .text = line, .style = st }, .{});
         cur_row += 1;
     }
     if (ap.deny_note_active and cur_row < body_limit) {
-        const nline = try fa.print(" Note: [{s}|]", .{ap.denyNote()});
+        const nline = try fa.print("  Note: [{s}|]", .{ap.denyNote()});
         _ = mwin.printSegment(.{
             .text = try truncateUtf8ToWidth(fa, nline, inner_w),
             .style = .{ .fg = tokens.fg_primary, .bg = tokens.bg_card, .bold = true },
@@ -7631,7 +7865,6 @@ fn renderApprovalModal(
     }
 
     if (mwin.height >= 4) {
-        try renderHairlineDivider(fa, mwin, @intCast(mwin.height - 2), tokens.border, tokens.bg_surface);
         const hint = if (ap.deny_note_active)
             "Type denial reason · Enter deny · Esc back"
         else if (ap.is_escalation)
@@ -7639,34 +7872,37 @@ fn renderApprovalModal(
         else
             "↑/↓ select · y allow · a session · n deny · d note · Enter";
         _ = mwin.printSegment(.{
-            .text = try truncateUtf8ToWidth(fa, hint, inner_w),
+            .text = try truncateUtf8ToWidth(fa, hint, @max(@as(usize, 4), inner_w -| 2)),
             .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_surface },
         }, .{ .row_offset = @intCast(mwin.height - 1), .col_offset = 1 });
     }
 }
 
-fn renderQuestionModal(
+fn renderQuestionPanel(
     fa: std.mem.Allocator,
     win: vaxis.Window,
     tokens: ThemeTokens,
     pq: *const PendingQuestion,
+    margin_x: u16,
+    comp_w: u16,
+    composer_chrome_from_bottom: u16,
 ) !void {
-    if (win.width < 28 or win.height < 11) return;
-    const modal_w: u16 = @intCast(@min(@as(usize, 68), @max(@as(usize, 28), win.width -| 4)));
-    const inner_w: usize = @max(@as(usize, 12), @as(usize, modal_w) -| 4);
+    const avail_h: u16 = win.height -| (Layout.top_bar_rows + composer_chrome_from_bottom);
+    if (comp_w < 20 or avail_h < 7) return;
+    const inner_w: usize = @max(@as(usize, 12), @as(usize, comp_w) -| 4);
     const q_lines = try wrapTextToWidth(fa, pq.questionText(), inner_w);
-    const desired_h: usize = 7 + q_lines.len + pq.options.items.len + 1;
-    const modal_h: u16 = @intCast(@min(desired_h, win.height -| 2));
-    const mx: i17 = @intCast((win.width - modal_w) / 2);
-    const my: i17 = @intCast((win.height - modal_h) / 2);
+    const desired_h: usize = 2 + 2 + q_lines.len + 1 + pq.options.items.len + 1 + 2;
+    const ph: u16 = @intCast(@min(desired_h, avail_h));
+    const py: i17 = @intCast(win.height - composer_chrome_from_bottom - ph);
     const mwin = win.child(.{
-        .x_off = mx,
-        .y_off = my,
-        .width = modal_w,
-        .height = modal_h,
-        .border = .{ .where = .all, .style = .{ .fg = tokens.fg_primary, .bg = tokens.bg_surface } },
+        .x_off = @intCast(margin_x),
+        .y_off = py,
+        .width = comp_w,
+        .height = ph,
+        .border = .{ .where = .all, .style = .{ .fg = tokens.border, .bg = tokens.bg_surface } },
     });
     mwin.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.barStyle() });
+    const row_w: usize = @max(@as(usize, 12), @as(usize, mwin.width));
     const body_limit: u16 = mwin.height -| 2;
 
     _ = mwin.printSegment(.{
@@ -7674,17 +7910,22 @@ fn renderQuestionModal(
         .style = .{ .fg = tokens.accent, .bg = tokens.bg_surface, .bold = true },
     }, .{ .row_offset = 0 });
 
-    var cur_row: u16 = 1;
+    if (mwin.height >= 4) {
+        try renderHairlineDivider(fa, mwin, 1, tokens.border, tokens.bg_surface);
+        try renderHairlineDivider(fa, mwin, @intCast(mwin.height - 2), tokens.border, tokens.bg_surface);
+    }
+
+    var cur_row: u16 = 2;
     for (q_lines) |ql| {
         if (cur_row + 1 >= body_limit) break;
-        const ql_txt = try truncateUtf8ToWidth(fa, try fa.print(" {s}", .{ql}), inner_w);
+        const ql_txt = try truncateUtf8ToWidth(fa, try fa.print("  {s}", .{ql}), row_w);
         _ = mwin.printSegment(.{
             .text = ql_txt,
             .style = .{ .fg = tokens.fg_primary, .bg = tokens.bg_surface, .bold = true },
         }, .{ .row_offset = cur_row });
         cur_row += 1;
     }
-    cur_row += 1;
+    if (cur_row + 1 < body_limit) cur_row += 1;
 
     for (pq.options.items, 0..) |opt, idx| {
         if (cur_row >= body_limit) break;
@@ -7697,19 +7938,21 @@ fn renderQuestionModal(
             (if (is_checked) "[x]" else "[ ]")
         else
             (if (is_checked) "(●)" else "(○)");
-        const row_s = try truncateUtf8ToWidth(fa, try fa.print(" {s} {s} {s}", .{ if (is_sel) "▸" else " ", glyph, opt }), inner_w);
+        const row_s = try truncateUtf8ToWidth(fa, try fa.print(" {s} {s} {s}", .{ if (is_sel) "▸" else " ", glyph, opt }), row_w);
         const qst: vaxis.Style = if (is_sel)
             (if (tokens.mode == .no_color) .{ .reverse = true, .bold = true } else .{ .fg = tokens.fg_primary, .bg = tokens.selection_bg, .bold = true })
         else
             tokens.barStyle();
-        _ = mwin.printSegment(.{ .text = row_s, .style = qst }, .{ .row_offset = cur_row });
+        const rwin = mwin.child(.{ .x_off = 0, .y_off = @intCast(cur_row), .width = mwin.width, .height = 1 });
+        rwin.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = qst });
+        _ = rwin.printSegment(.{ .text = row_s, .style = qst }, .{});
         cur_row += 1;
     }
 
     if (cur_row < body_limit) {
         const is_other_sel = (pq.selected_idx >= pq.options.items.len);
         const other_s = if (pq.other_active)
-            try fa.print(" ✎ Other: [{s}|]", .{pq.otherText()})
+            try fa.print("  ✎ Other: [{s}|]", .{pq.otherText()})
         else
             try fa.print(" {s} Other... (custom answer)", .{if (is_other_sel) "▸" else " "});
         const ost: vaxis.Style = if (pq.other_active)
@@ -7718,14 +7961,15 @@ fn renderQuestionModal(
             (if (tokens.mode == .no_color) .{ .reverse = true, .bold = true } else .{ .fg = tokens.fg_primary, .bg = tokens.selection_bg, .bold = true })
         else
             tokens.barStyle();
-        _ = mwin.printSegment(.{
-            .text = try truncateUtf8ToWidth(fa, other_s, inner_w),
+        const owin = mwin.child(.{ .x_off = 0, .y_off = @intCast(cur_row), .width = mwin.width, .height = 1 });
+        owin.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = ost });
+        _ = owin.printSegment(.{
+            .text = try truncateUtf8ToWidth(fa, other_s, row_w),
             .style = ost,
-        }, .{ .row_offset = cur_row });
+        }, .{});
     }
 
     if (mwin.height >= 4) {
-        try renderHairlineDivider(fa, mwin, @intCast(mwin.height - 2), tokens.border, tokens.bg_surface);
         const hint = if (pq.other_active)
             "Type custom answer · Enter submit · Esc back"
         else if (pq.multi_select)
@@ -7733,7 +7977,7 @@ fn renderQuestionModal(
         else
             "↑/↓ select · Enter confirm · Esc cancel";
         _ = mwin.printSegment(.{
-            .text = try truncateUtf8ToWidth(fa, hint, inner_w),
+            .text = try truncateUtf8ToWidth(fa, hint, @max(@as(usize, 4), row_w -| 2)),
             .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_surface },
         }, .{ .row_offset = @intCast(mwin.height - 1), .col_offset = 1 });
     }
@@ -8936,7 +9180,7 @@ test "renderFrame: composer has vertical padding and canvas breathing room and c
     const comp_txt = try extractRowText(gpa, screen, 20);
     defer gpa.free(comp_txt);
     try std.testing.expect(std.mem.indexOf(u8, comp_txt, ">") != null);
-    try std.testing.expect(std.mem.indexOf(u8, comp_txt, "Enter send") != null);
+    try std.testing.expect(std.mem.indexOf(u8, comp_txt, "Message zbit") != null);
     for ([_]u16{ 19, 20, 21 }) |pad_row| {
         const comp_cell = screen.readCell(Layout.composer_margin_x, pad_row).?;
         try std.testing.expectEqual(tokens.bg_canvas, comp_cell.style.bg);
@@ -9403,13 +9647,13 @@ test "auto-link detects URLs and existing workspace files/dirs with OSC 8 and Ct
     try std.testing.expectEqualStrings("https://ziglang.org/docs", h.state.lastOpenedUri());
 }
 
-test "centered Approval and Escalation modals render cleanly and resolve with deny note" {
+test "bottom-docked Approval and Escalation panels cover composer cleanly and resolve with deny note" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var h = try TestRenderHarness.init(gpa, io, 80, 24);
     defer h.deinit();
 
-    // 1. Escalation event renders amber/red Escalation modal & hides default placeholder
+    // 1. Escalation event renders bottom-docked panel covering composer (matches Ctrl+P width/docking)
     try handleRpcEvent(
         gpa,
         &h.state,
@@ -9423,6 +9667,10 @@ test "centered Approval and Escalation modals render cleanly and resolve with de
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "outside workspace write")) != null);
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "y allow")) != null);
     try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "Allow for session"));
+    try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "Message zbit"));
+    // Bottom border of panel sits at row 21 (flush above row 22 bottom gap & row 23 bottom bar)
+    const esc_hint_row = (try findRowContaining(gpa, &h.vx.screen, "d note")).?;
+    try std.testing.expectEqual(@as(u16, 20), esc_hint_row);
 
     // Pressing 'a' MUST NOT dismiss an escalation modal
     try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 'a' });
@@ -9454,7 +9702,7 @@ test "centered Approval and Escalation modals render cleanly and resolve with de
     try std.testing.expectEqualStrings("allowed once", h.state.notice());
 }
 
-test "centered ask_user_question modal supports multi-select checkboxes and custom Other answer" {
+test "bottom-docked ask_user_question panel covers composer and supports multi-select & Other" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var h = try TestRenderHarness.init(gpa, io, 80, 24);
@@ -9472,7 +9720,8 @@ test "centered ask_user_question modal supports multi-select checkboxes and cust
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "[ ] Auth")) != null);
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Other...")) != null);
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Space toggle")) != null);
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Question pending…")) != null);
+    try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "Question pending…"));
+    try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "Message zbit"));
 
     // Toggle first checkbox, navigate to Other..., enter custom text, submit
     try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = ' ' });
@@ -9491,7 +9740,7 @@ test "centered ask_user_question modal supports multi-select checkboxes and cust
     try std.testing.expectEqualStrings("answer sent", h.state.notice());
 }
 
-test "bottom bar shows cache%, panel hides composer with fixed tabs and single footer, and tabs render cleanly" {
+test "bottom bar shows cache%, panel hides composer with fixed tabs and stable footer across all tabs" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var h = try TestRenderHarness.init(gpa, io, 80, 26);
@@ -9509,15 +9758,44 @@ test "bottom bar shows cache%, panel hides composer with fixed tabs and single f
     try std.testing.expect(std.mem.indexOf(u8, bot, "cache 40%") != null);
     try std.testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, bot, "KV "));
 
-    // Context tab: composer hidden, fixed tab strip, single footer, progress bars
+    // Verify "Tab/1-5 switch · Esc close" sits at the exact same display column index across all 5 tabs
+    var expected_nav_col: ?usize = null;
+    for ([_]DataPanelTab{ .config, .context, .jobs, .status, .help }) |tab| {
+        h.state.panel.openTab(tab);
+        try h.render();
+        const nav_row = (try findRowContaining(gpa, &h.vx.screen, "Tab/1-5 switch · Esc close")).?;
+        const row_txt = try extractRowText(gpa, &h.vx.screen, nav_row);
+        defer gpa.free(row_txt);
+        const byte_col = std.mem.indexOf(u8, row_txt, "Tab/1-5 switch · Esc close").?;
+        const col = utf8DisplayWidth(row_txt[0..byte_col]);
+        if (expected_nav_col) |prev| {
+            try std.testing.expectEqual(prev, col);
+        } else {
+            expected_nav_col = col;
+        }
+    }
+
+    // Transient status message on left keeps right-hand nav hints at exact same display column
+    h.state.panel.openTab(.config);
+    h.state.panel.setStatusSlot("Config saved");
+    try h.render();
+    {
+        const nav_row = (try findRowContaining(gpa, &h.vx.screen, "Tab/1-5 switch · Esc close")).?;
+        const row_txt = try extractRowText(gpa, &h.vx.screen, nav_row);
+        defer gpa.free(row_txt);
+        try std.testing.expect(std.mem.indexOf(u8, row_txt, "Config saved") != null);
+        const byte_col = std.mem.indexOf(u8, row_txt, "Tab/1-5 switch · Esc close").?;
+        try std.testing.expectEqual(expected_nav_col.?, utf8DisplayWidth(row_txt[0..byte_col]));
+    }
+
+    // Context tab: composer hidden, fixed tab strip, progress bars
     h.state.panel.openTab(.context);
     try h.render();
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "1 config")) != null);
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "2 context")) != null);
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "── Context & Cache Telemetry ──")) != null);
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "cache hit rate")) != null);
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "1-5 jump")) != null);
-    try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "Enter send"));
+    try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "Message zbit"));
 
     // Jobs tab: table header & hydrated row
     h.state.req_jobs_list = 88;
@@ -9545,7 +9823,7 @@ test "bottom bar shows cache%, panel hides composer with fixed tabs and single f
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Toggle Config / Data panel")) != null);
 }
 
-test "ListViewport and slash popup wrap-around navigation" {
+test "ListViewport, flush popup positioning, 1/N counter, and slash popup wrap-around" {
     var vp: ListViewport = .{ .total_items = 4 };
     vp.moveUpWrap(4);
     try std.testing.expectEqual(@as(usize, 3), vp.selected);
@@ -9557,6 +9835,21 @@ test "ListViewport and slash popup wrap-around navigation" {
     var h = try TestRenderHarness.init(gpa, io, 80, 24);
     defer h.deinit();
 
+    // Default placeholder must not advertise newline hints
+    try h.render();
+    try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "newline"));
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Message zbit")) != null);
+
+    // Shift+Enter, Alt+Enter, and Ctrl+J all insert newlines into composer
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 'a' });
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.enter, .mods = .{ .shift = true } });
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 'b' });
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 'j', .mods = .{ .ctrl = true } });
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 'c' });
+    try std.testing.expectEqualStrings("a\nb\nc", h.state.composer.items);
+    h.state.composer.clearRetainingCapacity();
+    h.state.cursor = 0;
+
     try h.state.composer.appendSlice(gpa, "/");
     h.state.cursor = h.state.composer.items.len;
     try h.render();
@@ -9566,20 +9859,35 @@ test "ListViewport and slash popup wrap-around navigation" {
     try std.testing.expect(mcount > 1);
     try std.testing.expectEqual(@as(usize, 0), h.state.slash_popup_vp.selected);
 
-    // Up from 0 wraps to last command
+    // Top border includes 1/N index counter and bottom border sits flush above composer top divider (row 18 vs row 19)
+    var cnt_buf: [24]u8 = undefined;
+    const expect_cnt1 = try std.fmt.bufPrint(&cnt_buf, "1/{d}", .{mcount});
+    const badge_row = (try findRowContaining(gpa, &h.vx.screen, expect_cnt1)).?;
+    const vis_rows = @min(mcount, Layout.slash_popup_max_rows);
+    const bot_border_row = badge_row + @as(u16, @intCast(vis_rows)) + 1;
+    // Composer top hairline divider is at row 19 on an 80x24 screen -> popup bottom border MUST be at row 18
+    try std.testing.expectEqual(@as(u16, 18), bot_border_row);
+
+    // Up from 0 wraps to last command and updates badge to N/N
     try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.up });
     try std.testing.expectEqual(mcount - 1, h.state.slash_popup_vp.selected);
+    try h.render();
+    const expect_cnt_last = try std.fmt.bufPrint(&cnt_buf, "{d}/{d}", .{ mcount, mcount });
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, expect_cnt_last)) != null);
 
     // Down from last wraps back to 0
     try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.down });
     try std.testing.expectEqual(@as(usize, 0), h.state.slash_popup_vp.selected);
 }
 
-test "slash argument pickers and /resume transcript hydration" {
+test "slash argument pickers and /resume hides session ID and shows local TZ timestamp on right" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var h = try TestRenderHarness.init(gpa, io, 90, 24);
     defer h.deinit();
+    // CST-8 => UTC+8 so 1765411200 (2025-12-11 00:00 UTC) displays as 2025-12-11 08:00
+    h.state.local_tz_fixed_offset = parsePosixTzFixedOffsetSec("CST-8");
+    try std.testing.expectEqual(@as(?i32, 8 * 3600), h.state.local_tz_fixed_offset);
 
     // Hydrate /models/list and /session/list responses
     h.state.req_models_list = 41;
@@ -9594,7 +9902,7 @@ test "slash argument pickers and /resume transcript hydration" {
         gpa,
         &h.state,
         &h.client,
-        "{\"jsonrpc\":\"2.0\",\"id\":42,\"result\":{\"sessions\":[{\"id\":\"s_100_1\",\"title\":\"previous bugfix session\",\"turns\":2,\"mtime_ms\":1000,\"is_current\":false}]}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":42,\"result\":{\"sessions\":[{\"id\":\"s_1765411200_405233\",\"title\":\"previous bugfix session\",\"turns\":2,\"updated_sec\":1765411200,\"is_current\":false}]}}",
     );
 
     // 1. `/model ` opens argument picker listing both models + refresh, Enter selects qwen-27b
@@ -9619,25 +9927,41 @@ test "slash argument pickers and /resume transcript hydration" {
         try h.render();
     }
 
-    // 3. `/resume ` lists previous session and session/resume response hydrates timeline
+    // 3. `/resume ` hides session ID (`405233`), shows title on left & local-TZ time on right, and handles resume RPC error visibly
     h.state.composer.clearRetainingCapacity();
     try h.state.composer.appendSlice(gpa, "/resume ");
     h.state.cursor = h.state.composer.items.len;
     try h.render();
-    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "previous bugfix session")) != null);
+    const res_row = (try findRowContaining(gpa, &h.vx.screen, "previous bugfix session")).?;
+    const res_txt = try extractRowText(gpa, &h.vx.screen, res_row);
+    defer gpa.free(res_txt);
+    try std.testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, res_txt, "405233"));
+    try std.testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, res_txt, "turns"));
+    const title_col = std.mem.indexOf(u8, res_txt, "previous bugfix session").?;
+    const time_col = std.mem.indexOf(u8, res_txt, "2025-12-11 08:00").?;
+    try std.testing.expect(time_col > title_col + 20);
 
     try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.enter });
     try std.testing.expectEqualStrings("resuming session", h.state.notice());
     try std.testing.expectEqual(@as(usize, 0), h.state.composer.items.len);
+
+    // Verify RPC error on session/resume is surfaced visibly rather than silently dropped
+    h.state.req_session_resume = 99;
+    try handleRpcEvent(gpa, &h.state, &h.client, "{\"jsonrpc\":\"2.0\",\"id\":99,\"error\":{\"code\":-32003,\"message\":\"session is locked by another process\"}}");
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "session is locked")) != null);
+
+    // Now verify successful resume response hydrates timeline
     const resume_req: i64 = 43;
     h.state.req_session_resume = resume_req;
     var resp_buf: [512]u8 = undefined;
     const resp_json = try std.fmt.bufPrint(
         &resp_buf,
-        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"session_id\":\"s_100_1\",\"resumed\":true,\"messages\":[{{\"role\":\"user\",\"name\":\"\",\"content\":\"fix the bug\"}},{{\"role\":\"assistant\",\"name\":\"\",\"content\":\"Bug fixed in store.zig\\n\"}}]}}}}",
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"session_id\":\"s_1765411200_405233\",\"resumed\":true,\"messages\":[{{\"role\":\"user\",\"name\":\"\",\"content\":\"fix the bug\"}},{{\"role\":\"assistant\",\"name\":\"\",\"content\":\"Bug fixed in store.zig\\n\"}}]}}}}",
         .{resume_req},
     );
     try handleRpcEvent(gpa, &h.state, &h.client, resp_json);
+    try std.testing.expect(!h.state.is_running);
     try h.render();
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "fix the bug")) != null);
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Bug fixed in store.zig")) != null);

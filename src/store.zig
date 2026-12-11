@@ -616,12 +616,17 @@ pub fn listSessionsInDir(io: std.Io, alloc: std.mem.Allocator, dir_path: []const
         const title_owned = try truncateSingleLineTitle(alloc, raw_title orelse "(untitled)", 72);
         errdefer alloc.free(title_owned);
 
+        const updated_sec: i64 = if (dir.statFile(io, entry.name, .{})) |st| blk: {
+            const mtime_s: i64 = @intCast(@divFloor(st.mtime.nanoseconds, std.time.ns_per_s));
+            break :blk if (mtime_s > 0) mtime_s else parseUpdatedSecFromSessionId(id_slice);
+        } else |_| parseUpdatedSecFromSessionId(id_slice);
+
         try list.append(alloc, .{
             .id = id_owned,
             .path = full_path,
             .title = title_owned,
             .turns = turns,
-            .updated_sec = parseUpdatedSecFromSessionId(id_slice),
+            .updated_sec = updated_sec,
         });
     }
 

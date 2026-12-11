@@ -25,6 +25,7 @@ import http.server
 import json
 import os
 import pty
+import re
 import select
 import shutil
 import socketserver
@@ -695,7 +696,7 @@ def main() -> int:
             # 6. Ctrl+P Config panel (fixed tabs, single footer, composer hidden while panel open)
             pty_sess.write(b"\x10")
             pty_sess.wait_for(
-                lambda s: "1 config" in s.full_text() and "r refresh" in s.full_text() and "Enter send" not in s.full_text(),
+                lambda s: "1 config" in s.full_text() and "r refresh" in s.full_text() and "Message zbit" not in s.full_text(),
                 timeout=5.0,
                 desc="Config panel open with composer hidden",
             )
@@ -707,7 +708,7 @@ def main() -> int:
                 desc="Appearance group in Config panel",
             )
             pty_sess.write(b"\x1b")  # Esc close
-            pty_sess.wait_for(lambda s: "1 config" not in s.full_text() and "Enter send" in s.full_text(), timeout=5.0, desc="Config panel closed")
+            pty_sess.wait_for(lambda s: "1 config" not in s.full_text() and "Message zbit" in s.full_text(), timeout=5.0, desc="Config panel closed")
 
             pty_sess.close_and_assert_clean()
         except Exception as exc:
@@ -746,7 +747,10 @@ def main() -> int:
             )
             pty_resume.write(b"/resume ")
             pty_resume.wait_for(
-                lambda s: "check @demo-skill please" in s.full_text() and "3 turns" in s.full_text(),
+                lambda s: "check @demo-skill please" in s.full_text()
+                and "1/1" in s.full_text()
+                and "s_" not in s.row_text(17)
+                and re.search(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}", s.row_text(17)) is not None,
                 timeout=5.0,
                 desc="/resume workspace history picker",
             )
