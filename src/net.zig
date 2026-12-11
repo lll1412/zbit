@@ -8,10 +8,26 @@ const mem_mod = @import("mem.zig");
 // ════════════════ § 1 公共 API ════════════════
 
 pub const NetCaps = struct {
-    first_byte_timeout_ms: u32 = 30_000,
-    read_idle_timeout_ms: u32 = 60_000,
+    first_byte_timeout_ms: u32 = 300_000,
+    read_idle_timeout_ms: u32 = 120_000,
     max_sse_frame_bytes: usize = 2 * 1024 * 1024,
 };
+
+/// 为底层 TCP/Unix socket 设置接收超时（Linux SO_RCVTIMEO）；仅作尽最大努力保护，避免死连接永久挂死。
+pub fn setSocketRecvTimeout(fd: std.posix.fd_t, timeout_ms: u32) void {
+    if (@import("builtin").os.tag != .linux or fd < 0 or timeout_ms == 0) return;
+    const tv = std.os.linux.timeval{
+        .sec = @intCast(timeout_ms / 1000),
+        .usec = @intCast((timeout_ms % 1000) * 1000),
+    };
+    _ = std.os.linux.setsockopt(
+        fd,
+        std.os.linux.SOL.SOCKET,
+        std.os.linux.SO.RCVTIMEO,
+        std.mem.asBytes(&tv),
+        @sizeOf(std.os.linux.timeval),
+    );
+}
 
 pub const ConnPool = struct {
     client: std.http.Client,
@@ -202,6 +218,7 @@ test "UnixSocketPair creates bidirectional connected fds" {
     var r = s.reader(io, &buf);
     const line = try r.interface.take(4);
     try std.testing.expectEqualStrings("ping", line);
+    setSocketRecvTimeout(pair.client_fd, 50);
 }
 
 test "SseScanner handles split CRLF boundary and too_large with zero allocations" {

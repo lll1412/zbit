@@ -1495,6 +1495,18 @@ fn writeFrameLocked(io: std.Io, out_file: std.Io.File, write_mutex: *std.Io.Mute
     try out_file.writeStreamingAll(io, bytes);
 }
 
+fn extractLooseRpcId(line: []const u8) i64 {
+    const key = "\"id\"";
+    const kpos = std.mem.indexOf(u8, line, key) orelse return 0;
+    var i = kpos + key.len;
+    while (i < line.len and (line[i] == ' ' or line[i] == '\t' or line[i] == ':')) : (i += 1) {}
+    const start = i;
+    if (i < line.len and line[i] == '-') i += 1;
+    while (i < line.len and std.ascii.isDigit(line[i])) : (i += 1) {}
+    if (i <= start) return 0;
+    return std.fmt.parseInt(i64, line[start..i], 10) catch 0;
+}
+
 fn serverReaderTask(
     io: std.Io,
     l0: std.mem.Allocator,
@@ -1532,7 +1544,12 @@ fn serverReaderTask(
             buf.shrinkRetainingCapacity(rem);
 
             if (copy.len == 0) continue;
-            const res = dispatcher.dispatchLine(l0, copy) catch return;
+            const res = dispatcher.dispatchLine(l0, copy) catch |err| {
+                const err_frame = formatRpcError(l0, extractLooseRpcId(copy), RpcErrorCode.internal_error, @errorName(err)) catch return;
+                defer l0.free(err_frame);
+                writeFrameLocked(io, out_file, write_mutex, err_frame) catch return;
+                continue;
+            };
             defer l0.free(res.response_json);
             writeFrameLocked(io, out_file, write_mutex, res.response_json) catch return;
             if (res.should_stop) return;

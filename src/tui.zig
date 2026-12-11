@@ -889,6 +889,8 @@ pub const MarkdownStreamState = struct {
     lines: std.ArrayList(RenderedLine) = .empty,
     thinking_segments: std.ArrayList(ThinkingSegment) = .empty,
     active_thinking_seg: ?usize = null,
+    attempt_line_mark: usize = 0,
+    attempt_thinking_mark: usize = 0,
 
     pub fn init() MarkdownStreamState {
         return .{};
@@ -914,6 +916,31 @@ pub const MarkdownStreamState = struct {
         self.thinking_segments.clearRetainingCapacity();
         self.active_thinking_seg = null;
         self.turn_count = 0;
+        self.in_code_fence = false;
+        self.fence_lang_len = 0;
+        self.in_thinking = false;
+        self.attempt_line_mark = 0;
+        self.attempt_thinking_mark = 0;
+        self.content_generation +%= 1;
+        self.committed_generation +%= 1;
+    }
+
+    pub fn markAttemptBoundary(self: *MarkdownStreamState) void {
+        self.attempt_line_mark = self.lines.items.len;
+        self.attempt_thinking_mark = self.thinking_segments.items.len;
+    }
+
+    pub fn discardCurrentAttempt(self: *MarkdownStreamState, alloc: std.mem.Allocator) void {
+        const line_mark = @min(self.attempt_line_mark, self.lines.items.len);
+        for (self.lines.items[line_mark..]) |ln| {
+            alloc.free(ln.text);
+            if (ln.tool_target.len > 0) alloc.free(ln.tool_target);
+        }
+        self.lines.shrinkRetainingCapacity(line_mark);
+        const think_mark = @min(self.attempt_thinking_mark, self.thinking_segments.items.len);
+        self.thinking_segments.shrinkRetainingCapacity(think_mark);
+        self.active_thinking_seg = null;
+        self.line_buf.clearRetainingCapacity();
         self.in_code_fence = false;
         self.fence_lang_len = 0;
         self.in_thinking = false;
@@ -1172,6 +1199,7 @@ pub const MarkdownStreamState = struct {
         }
         self.content_generation +%= 1;
         self.committed_generation +%= 1;
+        self.markAttemptBoundary();
     }
 
     pub fn appendUserMessage(self: *MarkdownStreamState, alloc: std.mem.Allocator, text: []const u8) !void {
@@ -1196,6 +1224,7 @@ pub const MarkdownStreamState = struct {
         try self.lines.append(alloc, .{ .kind = .paragraph, .text = try alloc.dupe(u8, "") });
         self.content_generation +%= 1;
         self.committed_generation +%= 1;
+        self.markAttemptBoundary();
     }
 
     fn feedRaw(self: *MarkdownStreamState, alloc: std.mem.Allocator, chunk: []const u8) !void {
@@ -4529,6 +4558,12 @@ fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve.Cli
                 };
                 state.pending_question = pq;
                 state.setNotice("question required");
+            } else if (std.mem.eql(u8, ev_type, "attempt_discarded")) {
+                state.pacer.clearRetainingCapacity();
+                state.md.discardCurrentAttempt(l0);
+                state.immediate_render_needed = true;
+                const reason = if (p.get("reason")) |rv| if (rv == .string) rv.string else "retryable_http" else "retryable_http";
+                state.setNotice(if (std.mem.eql(u8, reason, "truncated_length")) "output truncated" else "retrying request...");
             } else if (std.mem.eql(u8, ev_type, "tool_end")) {
                 try flushStreamPacer(l0, state);
                 state.immediate_render_needed = true;
@@ -4566,9 +4601,11 @@ fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve.Cli
                 } else if (comp_tok > 0 and elapsed_ms > 0) {
                     state.tok_per_sec = @intCast((comp_tok * 1000) / elapsed_ms);
                 }
+                state.md.markAttemptBoundary();
             } else if (std.mem.eql(u8, ev_type, "done")) {
                 try flushStreamPacer(l0, state);
                 try state.md.flushPending(l0);
+                state.md.markAttemptBoundary();
                 state.immediate_render_needed = true;
                 state.is_running = false;
                 state.shimmer_active.store(false, .release);
@@ -7793,7 +7830,15 @@ fn renderApprovalPanel(
     const inner_w: usize = @max(@as(usize, 12), @as(usize, mwin.width));
     const body_limit: u16 = mwin.height -| 2;
 
-    const title = if (ap.is_escalation) " ⚠ Escalation Required" else " ? Approval Required";
+    const is_guardrail = std.mem.eql(u8, ap.toolName(), "doom_loop") or
+        std.mem.eql(u8, ap.toolName(), "step_checkpoint") or
+        std.mem.eql(u8, ap.toolName(), "budget_limit");
+    const title = if (is_guardrail)
+        " ⚠ Loop / Limit Guardrail"
+    else if (ap.is_escalation)
+        " ⚠ Escalation Required"
+    else
+        " ? Approval Required";
     _ = mwin.printSegment(.{
         .text = try truncateUtf8ToWidth(fa, title, inner_w),
         .style = .{ .fg = border_fg, .bg = tokens.bg_surface, .bold = true },
@@ -7830,6 +7875,11 @@ fn renderApprovalPanel(
         cur_row += 1;
     }
 
+    const guard_actions = [3][]const u8{
+        "[y] Continue anyway",
+        "[n] Stop turn",
+        "[d] Steer with instruction...",
+    };
     const esc_actions = [3][]const u8{
         "[y] Allow once",
         "[n] Deny",
@@ -7841,7 +7891,12 @@ fn renderApprovalPanel(
         "[n] Deny",
         "[d] Deny with note...",
     };
-    const actions: []const []const u8 = if (ap.is_escalation) &esc_actions else &std_actions;
+    const actions: []const []const u8 = if (is_guardrail)
+        &guard_actions
+    else if (ap.is_escalation)
+        &esc_actions
+    else
+        &std_actions;
     if (cur_row + 1 < body_limit) cur_row += 1;
     for (actions, 0..) |act_lbl, idx| {
         if (cur_row >= body_limit) break;
@@ -7866,7 +7921,9 @@ fn renderApprovalPanel(
 
     if (mwin.height >= 4) {
         const hint = if (ap.deny_note_active)
-            "Type denial reason · Enter deny · Esc back"
+            (if (is_guardrail) "Type steering instruction · Enter send · Esc back" else "Type denial reason · Enter deny · Esc back")
+        else if (is_guardrail)
+            "↑/↓ select · y continue · n stop · d steer · Enter"
         else if (ap.is_escalation)
             "↑/↓ select · y allow · n deny · d note · Enter"
         else
@@ -10094,4 +10151,35 @@ test "expanded long tool/thinking block renders clickable bottom collapse footer
     try h.render();
     try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "R1"));
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ ✓ bash (seq 1 8) · 8 lines")) != null);
+}
+
+test "attempt_discarded rolls back partial stream text cleanly and guardrail panel renders steer labels" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var h = try TestRenderHarness.init(gpa, io, 80, 24);
+    defer h.deinit();
+
+    // 1. Mid-stream partial text + thinking followed by attempt_discarded rolls back cleanly before retry text
+    try h.state.md.appendUserMessage(gpa, "hello retry");
+    try handleRpcEvent(gpa, &h.state, &h.client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"reasoning_delta\",\"reasoning\":\"stale thought\\n\"}}");
+    try handleRpcEvent(gpa, &h.state, &h.client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"text_delta\",\"text\":\"stale partial\\n\"}}");
+    try handleRpcEvent(gpa, &h.state, &h.client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"attempt_discarded\",\"attempt_id\":1,\"reason\":\"retryable_http\"}}");
+    try handleRpcEvent(gpa, &h.state, &h.client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"text_delta\",\"text\":\"fresh clean reply\\n\"}}");
+    try h.render();
+
+    try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "stale partial"));
+    try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "stale thought"));
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "fresh clean reply")) != null);
+
+    // 2. Guardrail approval_required("doom_loop") displays Guardrail title & steer action
+    try handleRpcEvent(
+        gpa,
+        &h.state,
+        &h.client,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"approval_required\",\"approval_id\":77,\"tool_name\":\"doom_loop\",\"is_escalation\":true,\"reason\":\"repeated identical tool calls\"}}",
+    );
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Loop / Limit Guardrail")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Steer with instruction")) != null);
+    h.state.pending_approval = null;
 }
