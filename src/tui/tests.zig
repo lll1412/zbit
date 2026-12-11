@@ -14,21 +14,21 @@ const layout = @import("layout.zig");
 const render = @import("render.zig");
 
 fn createTestSocketPair() ![2]std.posix.fd_t {
+    const native_sock_nonblock = comptime (@import("builtin").os.tag == .linux);
     var fds: [2]std.posix.fd_t = .{ -1, -1 };
-    const has_nonblock = @hasDecl(std.posix.SOCK, "NONBLOCK");
-    const stype: u32 = if (has_nonblock)
+    const stype: u32 = if (native_sock_nonblock)
         @intCast(std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK)
     else
         @intCast(std.posix.SOCK.STREAM);
     const rc = std.posix.system.socketpair(std.posix.AF.UNIX, stype, 0, &fds);
     if (std.posix.errno(rc) != .SUCCESS) return error.Unexpected;
-    if (!has_nonblock) {
+    if (comptime !native_sock_nonblock) {
         for (fds) |fd| {
-            const fl_rc = std.posix.system.fcntl(fd, std.posix.F.GETFL, @as(usize, 0));
+            const fl_rc = std.posix.system.fcntl(fd, std.posix.F.GETFL, @as(c_int, 0));
             if (std.posix.errno(fl_rc) == .SUCCESS) {
                 var o_flags: std.posix.O = @bitCast(@as(u32, @intCast(fl_rc)));
                 o_flags.NONBLOCK = true;
-                _ = std.posix.system.fcntl(fd, std.posix.F.SETFL, @as(usize, @as(u32, @bitCast(o_flags))));
+                _ = std.posix.system.fcntl(fd, std.posix.F.SETFL, @as(c_int, @bitCast(@as(u32, @bitCast(o_flags)))));
             }
         }
     }
