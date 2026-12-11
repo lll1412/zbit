@@ -2015,6 +2015,14 @@ fn serializeEventNotification(l0: std.mem.Allocator, ev: agent.Event) ![]u8 {
             try w.writer.print(",\"is_error\":{}", .{te.is_error});
             try w.writer.writeAll(",\"content\":");
             try std.json.Stringify.encodeJsonString(te.content, .{}, &w.writer);
+            if (te.duration_ms) |d| try w.writer.print(",\"duration_ms\":{d}", .{d});
+            if (te.exit_code) |c| try w.writer.print(",\"exit_code\":{d}", .{c});
+            if (te.output_truncated) try w.writer.writeAll(",\"output_truncated\":true");
+            if (te.output_total_lines) |n| try w.writer.print(",\"output_total_lines\":{d}", .{n});
+            if (te.display_json.len > 0) try w.writer.print(",\"display\":{s}", .{te.display_json});
+        },
+        .todo_updated => |tu| {
+            try w.writer.print(",\"items\":{s}", .{tu.items_json});
         },
         .approval_required => |ar| {
             try w.writer.print(",\"approval_id\":{d},\"is_escalation\":{},\"tool_name\":", .{ ar.approval_id, ar.is_escalation });
@@ -2023,6 +2031,7 @@ fn serializeEventNotification(l0: std.mem.Allocator, ev: agent.Event) ![]u8 {
             try std.json.Stringify.encodeJsonString(ar.args_summary, .{}, &w.writer);
             try w.writer.writeAll(",\"reason\":");
             try std.json.Stringify.encodeJsonString(ar.reason, .{}, &w.writer);
+            if (ar.preview_json.len > 0) try w.writer.print(",\"preview\":{s}", .{ar.preview_json});
         },
         .question_required => |qr| {
             try w.writer.writeAll(",\"question_id\":");
@@ -2415,6 +2424,10 @@ test "In-process Tracer Bullet: UnixSocketPair -> serve -> agent -> llm -> mock 
             std.mem.indexOf(u8, msg.raw_json, "ZBIT_TRACER_SECRET") != null)
         {
             saw_tool_end = true;
+            // Additive tool_end fields from the protocol contract are present on a real read.
+            try std.testing.expect(std.mem.indexOf(u8, msg.raw_json, "\"duration_ms\":") != null);
+            try std.testing.expect(std.mem.indexOf(u8, msg.raw_json, "\"output_total_lines\":1") != null);
+            try std.testing.expect(std.mem.indexOf(u8, msg.raw_json, "\"display\"") == null);
         }
         if (std.mem.indexOf(u8, msg.raw_json, "\"type\":\"text_delta\"") != null and
             std.mem.indexOf(u8, msg.raw_json, "Tracer OK") != null)
@@ -3025,4 +3038,51 @@ test "multi-provider RPC provider/upsert, provider/list, provider/select, provid
     const prem = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"provider/remove\",\"params\":{\"id\":\"deepseek\",\"persist\":false}}");
     defer gpa.free(prem.response_json);
     try std.testing.expect(std.mem.indexOf(u8, prem.response_json, "\"deepseek\"") == null);
+}
+
+test "serializeEventNotification emits tool_end extras, todo_updated and approval preview" {
+    const gpa = std.testing.allocator;
+    const te = try serializeEventNotification(gpa, .{ .seq = 1, .branch_generation = 0, .payload = .{ .tool_end = .{
+        .call_id = "c1",
+        .name = "bash",
+        .content = "ok",
+        .is_error = false,
+        .duration_ms = 12,
+        .exit_code = 0,
+        .output_truncated = true,
+        .output_total_lines = 3,
+        .display_json = "{\"kind\":\"todo\",\"items\":[]}",
+    } } });
+    defer gpa.free(te);
+    try std.testing.expect(std.mem.indexOf(u8, te, "\"duration_ms\":12") != null);
+    try std.testing.expect(std.mem.indexOf(u8, te, "\"exit_code\":0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, te, "\"output_truncated\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, te, "\"output_total_lines\":3") != null);
+    try std.testing.expect(std.mem.indexOf(u8, te, "\"display\":{\"kind\":\"todo\",\"items\":[]}") != null);
+
+    // Old-style event: none of the optional fields appear.
+    const plain = try serializeEventNotification(gpa, .{ .seq = 2, .branch_generation = 0, .payload = .{ .tool_end = .{
+        .call_id = "c2",
+        .name = "read",
+        .content = "x",
+        .is_error = false,
+    } } });
+    defer gpa.free(plain);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "duration_ms") == null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "\"display\"") == null);
+
+    const tu = try serializeEventNotification(gpa, .{ .seq = 3, .branch_generation = 0, .payload = .{ .todo_updated = .{
+        .items_json = "[{\"text\":\"x\",\"status\":\"pending\"}]",
+    } } });
+    defer gpa.free(tu);
+    try std.testing.expect(std.mem.indexOf(u8, tu, "\"type\":\"todo_updated\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tu, "\"items\":[{\"text\":\"x\",\"status\":\"pending\"}]") != null);
+
+    const ar = try serializeEventNotification(gpa, .{ .seq = 4, .branch_generation = 0, .payload = .{ .approval_required = .{
+        .approval_id = 9,
+        .tool_name = "bash",
+        .preview_json = "{\"kind\":\"command\",\"text\":\"ls -la\"}",
+    } } });
+    defer gpa.free(ar);
+    try std.testing.expect(std.mem.indexOf(u8, ar, "\"preview\":{\"kind\":\"command\",\"text\":\"ls -la\"}") != null);
 }
