@@ -300,7 +300,6 @@ def main() -> int:
                 check=True,
             )
 
-            wal_path = tmp_root / "bench.wal"
             e2e_cmd = [
                 str(ZBIT_BIN),
                 "run",
@@ -309,8 +308,6 @@ def main() -> int:
                 "--trust",
                 "--permission-mode",
                 "auto",
-                "--wal",
-                str(wal_path),
             ]
             t0 = time.perf_counter_ns()
             e2e_res = subprocess.run(
@@ -327,7 +324,8 @@ def main() -> int:
             m_rss = re.search(r"Maximum resident set size \(kbytes\):\s*(\d+)", e2e_res.stderr)
             e2e_rss_kib = int(m_rss.group(1)) if m_rss else 0
             e2e_wall_ms = (t1 - t0) / 1_000_000.0
-            wal_bytes = wal_path.stat().st_size if wal_path.exists() else 0
+            wal_files = sorted((cfg_dir / "sessions").rglob("*.wal"))
+            wal_bytes = wal_files[-1].stat().st_size if wal_files else 0
             layer3 = {
                 "tool_calls": 15,
                 "llm_hops": mock_state.step,

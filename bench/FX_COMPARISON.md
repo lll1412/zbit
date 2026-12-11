@@ -1,5 +1,7 @@
 # zbit vs fx.sh Head-to-Head Benchmark Report
 
+> Snapshot captured `2026-12-11 02:02 UTC` (prior to `ask_user_question`, `LoopGuard`, and unified `ZBIT_CONFIG_DIR` storage cleanup).
+
 - **`zbit`**: `zbit 0.1.0 (zig 0.17.1)` (`zig build -Doptimize=ReleaseFast`)
 - **`fx`**: `v0.0.20` (official Linux x86_64 release from `releases.fx.sh`)
 - Same host, isolated temp `HOME` / `XDG_CONFIG_HOME` / `ZBIT_CONFIG_DIR`, `/home/l/.config/zbit/config.json` untouched

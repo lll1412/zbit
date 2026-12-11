@@ -81,10 +81,9 @@ test "E2E Tracer Bullet: zbit run --json binary -> mock SSE -> read tool -> WAL 
     const fixture_path = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "target.txt" });
     defer gpa.free(fixture_path);
 
-    const wal_path = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "e2e.wal" });
-    defer gpa.free(wal_path);
-    const blob_dir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "blobs" });
-    defer gpa.free(blob_dir);
+    const cfg_dir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "cfg" });
+    defer gpa.free(cfg_dir);
+    try std.Io.Dir.cwd().createDirPath(io, cfg_dir);
 
     const listen_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
     var server = try listen_addr.listen(io, .{ .reuse_address = true });
@@ -103,6 +102,10 @@ test "E2E Tracer Bullet: zbit run --json binary -> mock SSE -> read tool -> WAL 
     var group: std.Io.Group = .init;
     try group.concurrent(io, MockE2ECtx.serveTask, .{&mock_ctx});
 
+    var child_env: std.process.Environ.Map = .init(gpa);
+    defer child_env.deinit();
+    try child_env.put("ZBIT_CONFIG_DIR", cfg_dir);
+
     const result = try std.process.run(gpa, io, .{
         .argv = &.{
             "zig-out/bin/zbit",
@@ -110,12 +113,9 @@ test "E2E Tracer Bullet: zbit run --json binary -> mock SSE -> read tool -> WAL 
             "--json",
             "--endpoint",
             endpoint,
-            "--wal",
-            wal_path,
-            "--blobs",
-            blob_dir,
             "please read target.txt",
         },
+        .environ_map = &child_env,
         .stdout_limit = .limited(256 * 1024),
         .stderr_limit = .limited(64 * 1024),
     });
@@ -137,10 +137,18 @@ test "E2E Tracer Bullet: zbit run --json binary -> mock SSE -> read tool -> WAL 
     try std.testing.expect(std.mem.indexOf(u8, result.stdout, "\"type\":\"turn_stats\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, result.stdout, "\"type\":\"done\"") != null);
 
-    // Verify WAL on disk is healthy and contains all 5 records:
+    // Verify WAL derived under ZBIT_CONFIG_DIR/sessions/<workspace_hash>/ is healthy and contains all 5 records:
     // turn_accepted, step_assistant(0), tool_committed(read_only), step_assistant(1), turn_end
     // (pure read-only built-in `read` skips the pre-dispatch barrier).
-    const wal_reader = store.WalReader.init(wal_path);
+    const canon_cwd = try std.Io.Dir.cwd().realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(canon_cwd);
+    const sessions_dir = try store.computeWorkspaceSessionsDir(io, gpa, cfg_dir, canon_cwd);
+    defer gpa.free(sessions_dir);
+    const summaries = try store.listSessionsInDir(io, gpa, sessions_dir);
+    defer store.freeSessionSummaries(gpa, summaries);
+    try std.testing.expectEqual(@as(usize, 1), summaries.len);
+
+    const wal_reader = store.WalReader.init(summaries[0].path);
     try std.testing.expectEqual(store.WalHealth.healthy, try wal_reader.auditHealth(io, gpa));
     const records = try wal_reader.replayRange(io, gpa, 1, 32);
     defer store.WalReader.freeReplay(gpa, records);
