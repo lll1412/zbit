@@ -560,22 +560,22 @@ def main() -> int:
         pty_sess = PtySession(ws_dir, env, cols=80, rows=24)
         try:
             pty_sess.wait_for(
-                lambda s: "zbit · " in s.row_text(0) and "trusted" in s.row_text(0) and "ctx " in s.row_text(23) and "cache " in s.row_text(23),
+                lambda s: "ctx " in s.row_text(23) and "cache " in s.row_text(23) and ">" in s.row_text(20),
                 timeout=8.0,
                 desc="initial TUI frame",
             )
-            top0 = pty_sess.screen.row_text(0)
-            assert "br_1" not in top0 and "🔒" not in top0, f"Unexpected top bar clutter: {top0}"
+            assert "zbit · " not in pty_sess.screen.row_text(0), f"Top bar should be removed: {pty_sess.screen.row_text(0)}"
             assert ">" in pty_sess.screen.row_text(20), f"Composer missing at row 20: {pty_sess.screen.row_text(20)}"
-            assert pty_sess.screen.row_text(19).strip() == "", f"Composer top pad row 19 not blank: {pty_sess.screen.row_text(19)!r}"
-            assert pty_sess.screen.row_text(21).strip() == "", f"Composer bottom pad row 21 not blank: {pty_sess.screen.row_text(21)!r}"
+            assert "────" in pty_sess.screen.row_text(19), f"Composer top divider missing at row 19: {pty_sess.screen.row_text(19)!r}"
+            assert "────" in pty_sess.screen.row_text(21), f"Composer bottom divider missing at row 21: {pty_sess.screen.row_text(21)!r}"
             assert pty_sess.screen.row_text(18).strip() == "", f"Row 18 top gap not blank: {pty_sess.screen.row_text(18)!r}"
             assert pty_sess.screen.row_text(22).strip() == "", f"Row 22 bottom gap not blank: {pty_sess.screen.row_text(22)!r}"
 
-            # Verify legacy semicolon SGR (;2;) and zero colon SGR (:2:) with monochrome black canvas
+            # Verify legacy semicolon SGR (;2;), zero colon SGR (:2:), monochrome black canvas, and thick block cursor (DECSCUSR 1)
             assert b";2;" in pty_sess.screen.raw_bytes, "Expected semicolon 24-bit SGR (;2;)"
             assert b"48;2;15;15;16m" in pty_sess.screen.raw_bytes, "Expected dark canvas RGB background"
             assert b":2:" not in pty_sess.screen.raw_bytes, "Forbidden colon SGR (:2:) emitted"
+            assert b"\x1b[1 q" in pty_sess.screen.raw_bytes, "Expected DECSCUSR 1 thick blinking block cursor"
 
             # 3. @ skill & file autocomplete popup
             pty_sess.write(b"@demo")
@@ -585,6 +585,23 @@ def main() -> int:
 
             pty_sess.write(b"@sample")
             pty_sess.wait_for(lambda s: "[file] @sample_notes.txt" in s.full_text(), timeout=5.0, desc="@file popup")
+            pty_sess.write(b"\x01\x0b")
+            pty_sess.drain(0.05)
+
+            # 3b. Slash command wrap-around navigation & `/model ` argument picker
+            pty_sess.write(b"/")
+            pty_sess.wait_for(lambda s: "/model" in s.full_text(), timeout=5.0, desc="slash popup")
+            pty_sess.write(b"\x1b[A")  # Up at index 0 wraps to last command (/quit)
+            pty_sess.wait_for(lambda s: "▸ /quit" in s.full_text(), timeout=5.0, desc="slash popup wrap-around to /quit")
+            pty_sess.write(b"\x01\x0b")
+            pty_sess.drain(0.05)
+
+            pty_sess.write(b"/model ")
+            pty_sess.wait_for(
+                lambda s: "mock-qwen4" in s.full_text() and "refresh" in s.full_text(),
+                timeout=5.0,
+                desc="/model argument picker",
+            )
             pty_sess.write(b"\x01\x0b")
             pty_sess.drain(0.05)
 
@@ -602,11 +619,11 @@ def main() -> int:
             for _ in range(5):
                 pty_sess.write(b"\x1b[<64;20;10M")
             pty_sess.wait_for(
-                lambda s: "↑ scrolled" in s.row_text(0) and "Turn #1" in s.row_text(1),
+                lambda s: "↑ scrolled" in s.row_text(23) and "Turn #1" in s.row_text(0),
                 timeout=5.0,
                 desc="sticky scrolled Turn #1 header and scroll indicator",
             )
-            assert "▸ check" in pty_sess.screen.row_text(1), f"Sticky row 1 missing prompt: {pty_sess.screen.row_text(1)}"
+            assert "▎ ▸ check" in pty_sess.screen.row_text(0), f"Sticky row 0 missing prompt: {pty_sess.screen.row_text(0)}"
 
             # Scroll slightly more up to see top of Turn 1 reply (Markdown + folded thinking & tool)
             for _ in range(5):
@@ -687,16 +704,46 @@ def main() -> int:
         pty_light = PtySession(ws_dir, env, cols=80, rows=24)
         try:
             pty_light.wait_for(
-                lambda s: "zbit · " in s.row_text(0) and "ctx " in s.row_text(23),
+                lambda s: "ctx " in s.row_text(23) and ">" in s.row_text(20),
                 timeout=8.0,
                 desc="light theme TUI frame",
             )
+            assert "zbit · " not in pty_light.screen.row_text(0), f"Top bar should be removed in light theme: {pty_light.screen.row_text(0)}"
             assert b"48;2;255;255;255m" in pty_light.screen.raw_bytes, "Expected light canvas RGB background"
             assert b":2:" not in pty_light.screen.raw_bytes, "Forbidden colon SGR (:2:) emitted in light mode"
             pty_light.close_and_assert_clean()
         except Exception:
             if pty_light.proc.poll() is None:
                 pty_light.proc.kill()
+            raise
+
+        # 8. CLI workspace session list & Session 3 cross-restart `/resume ` restoration
+        sess_out = run_cli(["session", "list"], ws_dir, env)
+        assert "check @demo-skill please" in sess_out and "3 turns" in sess_out, f"Missing Session 1 in zbit session list:\n{sess_out}"
+
+        pty_resume = PtySession(ws_dir, env, cols=80, rows=24)
+        try:
+            pty_resume.wait_for(
+                lambda s: "ctx " in s.row_text(23) and ">" in s.row_text(20),
+                timeout=8.0,
+                desc="Session 3 initial TUI frame",
+            )
+            pty_resume.write(b"/resume ")
+            pty_resume.wait_for(
+                lambda s: "check @demo-skill please" in s.full_text() and "3 turns" in s.full_text(),
+                timeout=5.0,
+                desc="/resume workspace history picker",
+            )
+            pty_resume.write(b"\r")
+            pty_resume.wait_for(
+                lambda s: "Reply three body" in s.full_text() and "check @demo-skill please" in s.full_text(),
+                timeout=8.0,
+                desc="/resume transcript restored",
+            )
+            pty_resume.close_and_assert_clean()
+        except Exception:
+            if pty_resume.proc.poll() is None:
+                pty_resume.proc.kill()
             raise
 
         print("tui_pty_e2e.py OK: all PTY, SGR, Markdown, folding, sticky-header, and leak checks passed")

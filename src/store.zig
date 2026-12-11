@@ -443,6 +443,198 @@ pub const WalReader = struct {
     }
 };
 
+pub const SessionSummary = struct {
+    id: []u8,
+    path: []u8,
+    title: []u8,
+    turns: usize,
+    updated_sec: i64,
+};
+
+pub fn freeSessionSummaries(alloc: std.mem.Allocator, items: []SessionSummary) void {
+    for (items) |it| {
+        alloc.free(it.id);
+        alloc.free(it.path);
+        alloc.free(it.title);
+    }
+    alloc.free(items);
+}
+
+pub fn computeWorkspaceSessionsDir(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    global_dir: []const u8,
+    cwd: []const u8,
+) ![]u8 {
+    var rp_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const target = if (cwd.len > 0) cwd else ".";
+    const resolved: []const u8 = if (std.Io.Dir.cwd().realPathFile(io, target, &rp_buf)) |n|
+        rp_buf[0..n]
+    else |_|
+        target;
+
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(resolved, &digest, .{});
+    const hex_chars = "0123456789abcdef";
+    var hex12: [12]u8 = undefined;
+    for (0..6) |i| {
+        hex12[i * 2] = hex_chars[digest[i] >> 4];
+        hex12[i * 2 + 1] = hex_chars[digest[i] & 0x0f];
+    }
+
+    const base_raw = std.fs.path.basename(resolved);
+    var safe_buf: [32]u8 = undefined;
+    var safe_len: usize = 0;
+    for (base_raw) |ch| {
+        if (safe_len >= safe_buf.len) break;
+        if (std.ascii.isAlphanumeric(ch) or ch == '_' or ch == '-') {
+            safe_buf[safe_len] = ch;
+            safe_len += 1;
+        } else {
+            safe_buf[safe_len] = '_';
+            safe_len += 1;
+        }
+    }
+    const base_clean = if (safe_len > 0) safe_buf[0..safe_len] else "workspace";
+    const root_dir = if (global_dir.len > 0) global_dir else ".zbit";
+    return alloc.print("{s}/sessions/{s}-{s}", .{
+        std.mem.trimEnd(u8, root_dir, "/"),
+        base_clean,
+        hex12[0..],
+    });
+}
+
+fn truncateSingleLineTitle(alloc: std.mem.Allocator, raw: []const u8, max_bytes: usize) ![]u8 {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return alloc.dupe(u8, "(untitled)");
+    var w: std.Io.Writer.Allocating = .init(alloc);
+    errdefer w.deinit();
+    var pos: usize = 0;
+    var last_was_space = false;
+    while (pos < trimmed.len) {
+        const sl = std.unicode.utf8ByteSequenceLength(trimmed[pos]) catch 1;
+        const next_pos = @min(trimmed.len, pos + sl);
+        const is_ws = (trimmed[pos] == ' ' or trimmed[pos] == '\n' or trimmed[pos] == '\r' or trimmed[pos] == '\t');
+        if (is_ws) {
+            if (!last_was_space) {
+                if (w.written().len + 1 > max_bytes) break;
+                try w.writer.writeByte(' ');
+                last_was_space = true;
+            }
+        } else {
+            const chunk = trimmed[pos..next_pos];
+            if (w.written().len + chunk.len > max_bytes) {
+                if (w.written().len + 3 <= max_bytes) {
+                    try w.writer.writeAll("...");
+                }
+                break;
+            }
+            try w.writer.writeAll(chunk);
+            last_was_space = false;
+        }
+        pos = next_pos;
+    }
+    const out = std.mem.trim(u8, w.written(), " ");
+    if (out.len == 0) {
+        w.deinit();
+        return alloc.dupe(u8, "(untitled)");
+    }
+    const dup = try alloc.dupe(u8, out);
+    w.deinit();
+    return dup;
+}
+
+fn parseUpdatedSecFromSessionId(id: []const u8) i64 {
+    if (!std.mem.startsWith(u8, id, "s_")) return 0;
+    const rest = id[2..];
+    const end = std.mem.indexOfScalar(u8, rest, '_') orelse rest.len;
+    if (end == 0) return 0;
+    return std.fmt.parseInt(i64, rest[0..end], 10) catch 0;
+}
+
+pub fn listSessionsInDir(io: std.Io, alloc: std.mem.Allocator, dir_path: []const u8) ![]SessionSummary {
+    var list: std.ArrayList(SessionSummary) = .empty;
+    errdefer {
+        for (list.items) |it| {
+            alloc.free(it.id);
+            alloc.free(it.path);
+            alloc.free(it.title);
+        }
+        list.deinit(alloc);
+    }
+
+    var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch {
+        return try list.toOwnedSlice(alloc);
+    };
+    defer dir.close(io);
+
+    const base_dir = std.mem.trimEnd(u8, dir_path, "/");
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".wal")) continue;
+        const id_slice = entry.name[0 .. entry.name.len - ".wal".len];
+        if (id_slice.len == 0) continue;
+
+        const full_path = try alloc.print("{s}/{s}", .{ base_dir, entry.name });
+        errdefer alloc.free(full_path);
+
+        const recs = WalReader.init(full_path).replayRange(io, alloc, 1, std.math.maxInt(usize)) catch {
+            alloc.free(full_path);
+            continue;
+        };
+        defer WalReader.freeReplay(alloc, recs);
+
+        var turns: usize = 0;
+        var raw_title: ?[]const u8 = null;
+        var parsed_title_holder: ?std.json.Parsed(std.json.Value) = null;
+        defer if (parsed_title_holder) |*ph| ph.deinit();
+
+        for (recs) |rec| {
+            if (rec.kind == .turn_accepted) {
+                turns += 1;
+                if (raw_title == null and rec.payload_json.len > 2) {
+                    if (std.json.parseFromSlice(std.json.Value, alloc, rec.payload_json, .{ .ignore_unknown_fields = true })) |p| {
+                        if (p.value == .object) {
+                            if (p.value.object.get("prompt")) |pv| if (pv == .string and pv.string.len > 0) {
+                                parsed_title_holder = p;
+                                raw_title = pv.string;
+                                continue;
+                            };
+                        }
+                        p.deinit();
+                    } else |_| {}
+                }
+            }
+        }
+        if (turns == 0) {
+            alloc.free(full_path);
+            continue;
+        }
+
+        const id_owned = try alloc.dupe(u8, id_slice);
+        errdefer alloc.free(id_owned);
+        const title_owned = try truncateSingleLineTitle(alloc, raw_title orelse "(untitled)", 72);
+        errdefer alloc.free(title_owned);
+
+        try list.append(alloc, .{
+            .id = id_owned,
+            .path = full_path,
+            .title = title_owned,
+            .turns = turns,
+            .updated_sec = parseUpdatedSecFromSessionId(id_slice),
+        });
+    }
+
+    const SortCtx = struct {
+        fn lessThan(_: void, a: SessionSummary, b: SessionSummary) bool {
+            if (a.updated_sec != b.updated_sec) return a.updated_sec > b.updated_sec;
+            return std.mem.order(u8, a.id, b.id) == .gt;
+        }
+    };
+    std.mem.sort(SessionSummary, list.items, {}, SortCtx.lessThan);
+    return try list.toOwnedSlice(alloc);
+}
+
 // ════════════════ § 2 内部实现与测试 ════════════════
 
 fn syncDir(dir: std.Io.Dir) !void {
@@ -698,4 +890,54 @@ test "WAL appendBatchFsync, pre-checkpoint unknown preservation, and BlobStore r
     try std.testing.expectEqual(@as(?u64, 3), summary.latest_compaction_seq);
     try std.testing.expectEqual(@as(usize, 1), summary.unknown_calls.len);
     try std.testing.expectEqualStrings("side_before_cp", summary.unknown_calls[0]);
+}
+
+test "computeWorkspaceSessionsDir and listSessionsInDir skip empty WALs and sort newest first" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const gdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "cfg" });
+    defer gpa.free(gdir);
+    const sdir = try computeWorkspaceSessionsDir(io, gpa, gdir, ".");
+    defer gpa.free(sdir);
+    try std.testing.expect(std.mem.startsWith(u8, sdir, gdir));
+    try std.testing.expect(std.mem.indexOf(u8, sdir, "/sessions/") != null);
+
+    try std.Io.Dir.cwd().createDirPath(io, sdir);
+    // Empty WAL with 0 turns should be ignored
+    const empty_p = try std.fs.path.join(gpa, &.{ sdir, "s_100_0.wal" });
+    defer gpa.free(empty_p);
+    {
+        var w = try WalWriter.open(io, empty_p);
+        w.deinit(io);
+    }
+
+    const old_p = try std.fs.path.join(gpa, &.{ sdir, "s_1000_1.wal" });
+    defer gpa.free(old_p);
+    {
+        var w = try WalWriter.open(io, old_p);
+        defer w.deinit(io);
+        _ = try w.appendFsync(io, gpa, .{ .seq = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"older task\\nsecond line\"}" });
+    }
+
+    const new_p = try std.fs.path.join(gpa, &.{ sdir, "s_2000_2.wal" });
+    defer gpa.free(new_p);
+    {
+        var w = try WalWriter.open(io, new_p);
+        defer w.deinit(io);
+        _ = try w.appendFsync(io, gpa, .{ .seq = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"newest prompt\"}" });
+        _ = try w.appendFsync(io, gpa, .{ .seq = 0, .kind = .turn_accepted, .turn_id = 2, .payload_json = "{\"prompt\":\"follow up\"}" });
+    }
+
+    const found = try listSessionsInDir(io, gpa, sdir);
+    defer freeSessionSummaries(gpa, found);
+    try std.testing.expectEqual(@as(usize, 2), found.len);
+    try std.testing.expectEqualStrings("s_2000_2", found[0].id);
+    try std.testing.expectEqual(@as(usize, 2), found[0].turns);
+    try std.testing.expectEqualStrings("newest prompt", found[0].title);
+    try std.testing.expectEqualStrings("s_1000_1", found[1].id);
+    try std.testing.expectEqual(@as(usize, 1), found[1].turns);
+    try std.testing.expectEqualStrings("older task second line", found[1].title);
 }

@@ -290,6 +290,34 @@ pub const ListViewport = struct {
         self.ensureVisible(visible_rows);
     }
 
+    pub fn moveUpWrap(self: *ListViewport, visible_rows: usize) void {
+        if (self.total_items == 0) {
+            self.selected = 0;
+            self.scroll_offset = 0;
+            return;
+        }
+        if (self.selected > 0) {
+            self.selected -= 1;
+        } else {
+            self.selected = self.total_items - 1;
+        }
+        self.ensureVisible(visible_rows);
+    }
+
+    pub fn moveDownWrap(self: *ListViewport, visible_rows: usize) void {
+        if (self.total_items == 0) {
+            self.selected = 0;
+            self.scroll_offset = 0;
+            return;
+        }
+        if (self.selected + 1 < self.total_items) {
+            self.selected += 1;
+        } else {
+            self.selected = 0;
+        }
+        self.ensureVisible(visible_rows);
+    }
+
     pub fn scrollBy(self: *ListViewport, delta: isize, visible_rows: usize) void {
         if (self.total_items <= visible_rows) {
             self.scroll_offset = 0;
@@ -1890,8 +1918,8 @@ pub fn runWithPrompt(
     if (tty.getWinsize()) |ws| {
         vx.resize(l0, tty.writer(), ws) catch {};
     } else |_| {}
-    // 输入框采用硬件闪烁细竖条光标（DECSCUSR 5）
-    try tty.writer().writeAll("\x1b[5 q");
+    // 输入框采用硬件闪烁粗方块光标（DECSCUSR 1）
+    try tty.writer().writeAll("\x1b[1 q");
     try tty.writer().flush();
 
     var state = TuiAppState.init(no_color);
@@ -1913,6 +1941,7 @@ pub fn runWithPrompt(
     state.req_provider_get = client.request("provider/get", "{}") catch null;
     state.req_models_list = client.request("models/list", "{}") catch null;
     state.req_models_refresh = client.request("models/refresh", "{}") catch null;
+    state.req_sessions_list = client.request("session/list", "{}") catch null;
     state.req_ext_list = client.request("ext/list", "{}") catch null;
     state.req_workspace_files = client.request("workspace/files", "{\"limit\":256}") catch null;
     if (initial_prompt) |p| {
@@ -2176,6 +2205,28 @@ const TrackedJobInfo = struct {
     command: []u8,
 };
 
+const SessionInfo = struct {
+    id: []u8,
+    path: []u8,
+    title: []u8,
+    turns: usize,
+    updated_sec: i64,
+    is_current: bool,
+};
+
+const SlashArgContext = struct {
+    cmd_id: SlashCommandId,
+    cmd_name: []const u8,
+    query: []const u8,
+};
+
+const SlashArgOption = struct {
+    value: []const u8,
+    label: []const u8,
+    detail: []const u8,
+    is_active: bool = false,
+};
+
 const VisualRow = struct {
     vkind: VisualRowKind,
     turn_num: usize = 0,
@@ -2248,7 +2299,7 @@ const VisualRowCache = struct {
 const Layout = struct {
     const min_width: u16 = 20;
     const min_height: u16 = 4;
-    const top_bar_rows: u16 = 1;
+    const top_bar_rows: u16 = 0;
     const bottom_bar_rows: u16 = 1;
     const composer_rows: u16 = 1;
     const composer_max_rows: u16 = 5;
@@ -2411,6 +2462,8 @@ const TuiAppState = struct {
     last_body_rows: usize = Layout.fallback_page_rows,
     slash_popup_vp: ListViewport = .{},
     slash_popup_dismissed: bool = false,
+    slash_arg_vp: ListViewport = .{},
+    slash_arg_dismissed: bool = false,
     at_candidates: std.ArrayList(AtCandidate) = .empty,
     at_popup_vp: ListViewport = .{},
     at_popup_dismissed: bool = false,
@@ -2467,6 +2520,7 @@ const TuiAppState = struct {
     // Live provider & model discovery state (updated via RPC)
     models: std.ArrayList(DiscoveredModelInfo) = .empty,
     jobs: std.ArrayList(TrackedJobInfo) = .empty,
+    sessions: std.ArrayList(SessionInfo) = .empty,
     selected_model_idx: usize = 0,
     active_model_buf: [128]u8 = @splat(0),
     active_model_len: usize = 0,
@@ -2499,6 +2553,8 @@ const TuiAppState = struct {
     req_question_respond: ?u64 = null,
     req_jobs_list: ?u64 = null,
     req_jobs_kill: ?u64 = null,
+    req_sessions_list: ?u64 = null,
+    req_session_resume: ?u64 = null,
 
     fn init(no_color: bool) TuiAppState {
         const panel = DataPanelState.init();
@@ -2515,6 +2571,8 @@ const TuiAppState = struct {
 
     fn deinit(self: *TuiAppState, alloc: std.mem.Allocator) void {
         if (self.pending_question) |*pq| pq.deinit(alloc);
+        self.clearSessions(alloc);
+        self.sessions.deinit(alloc);
         self.clearJobs(alloc);
         self.jobs.deinit(alloc);
         self.fold_overrides.deinit(alloc);
@@ -2539,6 +2597,15 @@ const TuiAppState = struct {
             alloc.free(j.command);
         }
         self.jobs.clearRetainingCapacity();
+    }
+
+    fn clearSessions(self: *TuiAppState, alloc: std.mem.Allocator) void {
+        for (self.sessions.items) |s| {
+            alloc.free(s.id);
+            alloc.free(s.path);
+            alloc.free(s.title);
+        }
+        self.sessions.clearRetainingCapacity();
     }
 
     fn setWorkspaceAbs(self: *TuiAppState, path: []const u8) void {
@@ -2786,6 +2853,239 @@ fn isSlashPopupOpen(state: *const TuiAppState) bool {
     if (state.panel.open or state.pending_approval != null or state.pending_question != null or state.queue.focused or state.slash_popup_dismissed) return false;
     if (state.composer.items.len == 0 or state.composer.items[0] != '/') return false;
     return std.mem.indexOfScalar(u8, state.composer.items, ' ') == null;
+}
+
+fn findActiveSlashArgContext(composer: []const u8) ?SlashArgContext {
+    if (composer.len < 3 or composer[0] != '/') return null;
+    const sp = std.mem.indexOfScalar(u8, composer, ' ') orelse return null;
+    if (sp <= 1) return null;
+    const cmd_prefix = composer[0..sp];
+    const parsed = resolveSlashCommand(cmd_prefix) orelse return null;
+    switch (parsed.spec.id) {
+        .model, .thinking, .permissions, .theme, .resume_cmd => {},
+        else => return null,
+    }
+    const query = std.mem.trimStart(u8, composer[sp + 1 ..], " \t");
+    if (std.mem.indexOfScalar(u8, query, '\n') != null) return null;
+    return .{
+        .cmd_id = parsed.spec.id,
+        .cmd_name = parsed.spec.name,
+        .query = query,
+    };
+}
+
+fn isSlashArgPopupOpen(state: *const TuiAppState) bool {
+    if (state.panel.open or state.pending_approval != null or state.pending_question != null or state.queue.focused or state.slash_arg_dismissed) return false;
+    return findActiveSlashArgContext(state.composer.items) != null;
+}
+
+fn slashCmdHasArgPicker(id: SlashCommandId) bool {
+    return switch (id) {
+        .model, .thinking, .permissions, .theme, .resume_cmd => true,
+        else => false,
+    };
+}
+
+fn collectSlashArgOptions(
+    alloc: std.mem.Allocator,
+    state: *const TuiAppState,
+    ctx: SlashArgContext,
+) ![]const SlashArgOption {
+    var out: std.ArrayList(SlashArgOption) = .empty;
+    switch (ctx.cmd_id) {
+        .model => {
+            if (state.models.items.len > 0) {
+                for (state.models.items) |m| {
+                    if (ctx.query.len > 0 and std.mem.indexOf(u8, m.id, ctx.query) == null) continue;
+                    const detail = try alloc.print("ctx {d}k · out {d}k", .{ m.context_window / 1000, m.max_output_tokens / 1000 });
+                    try out.append(alloc, .{
+                        .value = m.id,
+                        .label = m.id,
+                        .detail = detail,
+                        .is_active = std.mem.eql(u8, m.id, state.activeModel()),
+                    });
+                }
+            } else {
+                const mf = state.panel.field(.model);
+                for (mf.options) |opt| {
+                    if (ctx.query.len > 0 and std.mem.indexOf(u8, opt, ctx.query) == null) continue;
+                    try out.append(alloc, .{
+                        .value = opt,
+                        .label = opt,
+                        .detail = "profile",
+                        .is_active = std.mem.eql(u8, opt, state.activeModel()),
+                    });
+                }
+            }
+            if (ctx.query.len == 0 or std.mem.indexOf(u8, "refresh", ctx.query) != null) {
+                try out.append(alloc, .{
+                    .value = "refresh",
+                    .label = "refresh",
+                    .detail = "Reload models from provider /v1/models",
+                    .is_active = false,
+                });
+            }
+        },
+        .thinking => {
+            const cur = state.activeEffortStr();
+            const levels = [_]struct { name: []const u8, desc: []const u8 }{
+                .{ .name = "off", .desc = "Disable extended reasoning" },
+                .{ .name = "low", .desc = "Fast lightweight reasoning" },
+                .{ .name = "medium", .desc = "Balanced reasoning budget" },
+                .{ .name = "high", .desc = "Deep step-by-step reasoning" },
+                .{ .name = "xhigh", .desc = "Maximum reasoning budget" },
+            };
+            for (levels) |lv| {
+                if (ctx.query.len > 0 and std.mem.indexOf(u8, lv.name, ctx.query) == null) continue;
+                try out.append(alloc, .{
+                    .value = lv.name,
+                    .label = lv.name,
+                    .detail = lv.desc,
+                    .is_active = std.mem.eql(u8, lv.name, cur),
+                });
+            }
+        },
+        .permissions => {
+            const cur = state.panel.currentPerm();
+            const perms = [_]struct { name: []const u8, desc: []const u8 }{
+                .{ .name = "ask", .desc = "Read-only allowed; writes/bash require approval" },
+                .{ .name = "auto", .desc = "Workspace writes/bash allowed; outside prompts" },
+                .{ .name = "full-access", .desc = "Allow all except deny rules & hooks" },
+            };
+            for (perms) |pm| {
+                if (ctx.query.len > 0 and std.mem.indexOf(u8, pm.name, ctx.query) == null) continue;
+                try out.append(alloc, .{
+                    .value = pm.name,
+                    .label = pm.name,
+                    .detail = pm.desc,
+                    .is_active = std.mem.eql(u8, pm.name, cur),
+                });
+            }
+        },
+        .theme => {
+            const cur = @tagName(state.panel.currentTheme());
+            const themes = [_]struct { name: []const u8, desc: []const u8 }{
+                .{ .name = "dark", .desc = "Standard black monochrome + code/link highlights" },
+                .{ .name = "light", .desc = "Standard white monochrome + code/link highlights" },
+            };
+            for (themes) |th| {
+                if (ctx.query.len > 0 and std.mem.indexOf(u8, th.name, ctx.query) == null) continue;
+                try out.append(alloc, .{
+                    .value = th.name,
+                    .label = th.name,
+                    .detail = th.desc,
+                    .is_active = std.mem.eql(u8, th.name, cur),
+                });
+            }
+        },
+        .resume_cmd => {
+            for (state.sessions.items) |s| {
+                if (ctx.query.len > 0 and
+                    std.mem.indexOf(u8, s.title, ctx.query) == null and
+                    std.mem.indexOf(u8, s.id, ctx.query) == null)
+                {
+                    continue;
+                }
+                const detail = try alloc.print("{d} turns · {s}", .{ s.turns, s.id });
+                try out.append(alloc, .{
+                    .value = s.id,
+                    .label = s.title,
+                    .detail = detail,
+                    .is_active = s.is_current,
+                });
+            }
+        },
+        else => {},
+    }
+    return out.items;
+}
+
+fn sendSessionsListRpc(client: *serve.Client, state: *TuiAppState) void {
+    state.req_sessions_list = client.request("session/list", "{}") catch null;
+}
+
+fn sendSessionResumeRpc(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState, session_id: []const u8) !void {
+    var w: std.Io.Writer.Allocating = .init(l0);
+    defer w.deinit();
+    try w.writer.writeAll("{\"session_id\":");
+    try std.json.Stringify.encodeJsonString(session_id, .{}, &w.writer);
+    try w.writer.writeByte('}');
+    state.req_session_resume = client.request("session/resume", w.written()) catch null;
+}
+
+fn applySessionsListPayload(l0: std.mem.Allocator, state: *TuiAppState, obj: std.json.ObjectMap) !void {
+    state.clearSessions(l0);
+    const arr_val = obj.get("sessions") orelse return;
+    if (arr_val != .array) return;
+    for (arr_val.array.items) |item| {
+        if (item != .object) continue;
+        const so = item.object;
+        const id = if (so.get("id")) |v| if (v == .string) v.string else continue else continue;
+        const path = if (so.get("path")) |v| if (v == .string) v.string else "" else "";
+        const title = if (so.get("title")) |v| if (v == .string) v.string else "(untitled)" else "(untitled)";
+        const turns: usize = if (so.get("turns")) |v| if (v == .integer and v.integer >= 0) @intCast(v.integer) else 0 else 0;
+        const upd: i64 = if (so.get("updated_sec")) |v| if (v == .integer) v.integer else 0 else 0;
+        const is_cur: bool = if (so.get("is_current")) |v| if (v == .bool) v.bool else false else false;
+
+        const id_dup = try l0.dupe(u8, id);
+        errdefer l0.free(id_dup);
+        const path_dup = try l0.dupe(u8, path);
+        errdefer l0.free(path_dup);
+        const title_dup = try l0.dupe(u8, title);
+        try state.sessions.append(l0, .{
+            .id = id_dup,
+            .path = path_dup,
+            .title = title_dup,
+            .turns = turns,
+            .updated_sec = upd,
+            .is_current = is_cur,
+        });
+    }
+}
+
+fn applySessionResumePayload(l0: std.mem.Allocator, state: *TuiAppState, client: *serve.Client, obj: std.json.ObjectMap) !void {
+    state.md.reset(l0);
+    state.clearFoldOverrides();
+    state.pending_approval = null;
+    if (state.pending_question) |*pq| {
+        pq.deinit(l0);
+        state.pending_question = null;
+    }
+    state.prompt_tokens = 0;
+    state.cached_tokens = 0;
+    state.completion_tokens = 0;
+    state.ctx_pct = 0;
+    state.kv_pct = 0;
+    state.tok_per_sec = 0;
+    state.stream_bytes = 0;
+
+    if (obj.get("branch_generation")) |bg| if (bg == .integer and bg.integer >= 0) {
+        state.branch_generation = @intCast(bg.integer);
+    };
+
+    if (obj.get("messages")) |mv| if (mv == .array) {
+        for (mv.array.items) |item| {
+            if (item != .object) continue;
+            const mobj = item.object;
+            const role = if (mobj.get("role")) |rv| if (rv == .string) rv.string else "" else "";
+            const name = if (mobj.get("name")) |nv| if (nv == .string) nv.string else "tool" else "tool";
+            const content = if (mobj.get("content")) |cv| if (cv == .string) cv.string else "" else "";
+            if (std.mem.eql(u8, role, "user")) {
+                if (content.len > 0) try state.md.appendUserMessage(l0, content);
+            } else if (std.mem.eql(u8, role, "assistant")) {
+                if (content.len > 0) {
+                    try state.md.feedText(l0, content);
+                    try state.md.flushPending(l0);
+                }
+            } else if (std.mem.eql(u8, role, "tool")) {
+                try state.md.appendToolStart(l0, name);
+                try state.md.appendToolEnd(l0, name, false, content);
+            }
+        }
+    };
+    state.auto_scroll = true;
+    state.setNotice("session resumed");
+    sendSessionsListRpc(client, state);
 }
 
 fn isAtPopupOpen(state: *const TuiAppState) bool {
@@ -3057,6 +3357,9 @@ fn insertSanitizedText(l0: std.mem.Allocator, state: *TuiAppState, raw_txt: []co
     state.slash_popup_dismissed = false;
     state.slash_popup_vp.selected = 0;
     state.slash_popup_vp.scroll_offset = 0;
+    state.slash_arg_dismissed = false;
+    state.slash_arg_vp.selected = 0;
+    state.slash_arg_vp.scroll_offset = 0;
     state.at_popup_dismissed = false;
     state.at_popup_vp.selected = 0;
     state.at_popup_vp.scroll_offset = 0;
@@ -3594,6 +3897,12 @@ fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve.Cli
                     } else if (state.req_jobs_kill != null and resp_id == state.req_jobs_kill.?) {
                         state.req_jobs_kill = null;
                         sendJobsListRpc(client, state);
+                    } else if (state.req_sessions_list != null and resp_id == state.req_sessions_list.?) {
+                        state.req_sessions_list = null;
+                        try applySessionsListPayload(l0, state, robj);
+                    } else if (state.req_session_resume != null and resp_id == state.req_session_resume.?) {
+                        state.req_session_resume = null;
+                        try applySessionResumePayload(l0, state, client, robj);
                     }
                 }
             }
@@ -4193,9 +4502,9 @@ fn handleKeyPress(
                 return;
             }
             if (key.matches(vaxis.Key.up, .{}) or key.matches('k', .{})) {
-                state.panel.config_vp.moveUp(state.panel.bodyRows());
+                state.panel.config_vp.moveUpWrap(state.panel.bodyRows());
             } else if (key.matches(vaxis.Key.down, .{}) or key.matches('j', .{})) {
-                state.panel.config_vp.moveDown(state.panel.bodyRows());
+                state.panel.config_vp.moveDownWrap(state.panel.bodyRows());
             } else if (key.matches(vaxis.Key.left, .{}) or key.matches(vaxis.Key.right, .{})) {
                 const delta: i8 = if (key.matches(vaxis.Key.right, .{})) 1 else -1;
                 try stepConfigField(l0, client, state, field_id, delta);
@@ -4211,9 +4520,9 @@ fn handleKeyPress(
                 try sendJobsKillRpc(l0, client, state, job.id);
                 state.panel.setStatusSlot("Kill signal sent (-pgid)");
             } else if (key.matches(vaxis.Key.up, .{}) or key.matches('k', .{})) {
-                state.panel.jobs_vp.moveUp(state.panel.bodyRows());
+                state.panel.jobs_vp.moveUpWrap(state.panel.bodyRows());
             } else if (key.matches(vaxis.Key.down, .{}) or key.matches('j', .{})) {
-                state.panel.jobs_vp.moveDown(state.panel.bodyRows());
+                state.panel.jobs_vp.moveDownWrap(state.panel.bodyRows());
             }
         } else if (state.panel.tab.isReadOnly()) {
             if (key.matches(vaxis.Key.up, .{}) or key.matches('k', .{})) {
@@ -4236,11 +4545,11 @@ fn handleKeyPress(
             state.at_popup_vp.ensureVisible(Layout.at_popup_max_rows);
 
             if (key.matches(vaxis.Key.up, .{})) {
-                state.at_popup_vp.moveUp(Layout.at_popup_max_rows);
+                state.at_popup_vp.moveUpWrap(Layout.at_popup_max_rows);
                 return;
             }
             if (key.matches(vaxis.Key.down, .{})) {
-                state.at_popup_vp.moveDown(Layout.at_popup_max_rows);
+                state.at_popup_vp.moveDownWrap(Layout.at_popup_max_rows);
                 return;
             }
             if (key.matches(vaxis.Key.escape, .{})) {
@@ -4262,11 +4571,11 @@ fn handleKeyPress(
             return;
         }
         if (key.matches(vaxis.Key.up, .{})) {
-            state.queue.viewport.moveUp(Layout.queue_visible_rows);
+            state.queue.viewport.moveUpWrap(Layout.queue_visible_rows);
             return;
         }
         if (key.matches(vaxis.Key.down, .{})) {
-            state.queue.viewport.moveDown(Layout.queue_visible_rows);
+            state.queue.viewport.moveDownWrap(Layout.queue_visible_rows);
             return;
         }
         if (key.matches(vaxis.Key.tab, .{})) {
@@ -4306,11 +4615,11 @@ fn handleKeyPress(
         state.slash_popup_vp.ensureVisible(Layout.slash_popup_max_rows);
 
         if (key.matches(vaxis.Key.up, .{})) {
-            state.slash_popup_vp.moveUp(Layout.slash_popup_max_rows);
+            state.slash_popup_vp.moveUpWrap(Layout.slash_popup_max_rows);
             return;
         }
         if (key.matches(vaxis.Key.down, .{})) {
-            state.slash_popup_vp.moveDown(Layout.slash_popup_max_rows);
+            state.slash_popup_vp.moveDownWrap(Layout.slash_popup_max_rows);
             return;
         }
         if (key.matches(vaxis.Key.escape, .{})) {
@@ -4324,25 +4633,87 @@ fn handleKeyPress(
             try state.composer.appendSlice(l0, picked.name);
             if (picked.args_hint.len > 0) try state.composer.append(l0, ' ');
             state.cursor = state.composer.items.len;
+            state.slash_arg_dismissed = false;
+            state.slash_arg_vp.selected = 0;
+            state.slash_arg_vp.scroll_offset = 0;
+            if (picked.id == .resume_cmd) sendSessionsListRpc(client, state);
             return;
         }
         if (key.matches(vaxis.Key.enter, .{})) {
             const text = std.mem.trim(u8, state.composer.items, " \t\r\n");
-            if (resolveSlashCommand(text)) |slash| {
-                try executeSlashCommand(l0, vx, tty_w, client, state, slash);
+            const picked_spec: ?SlashCommandSpec = if (resolveSlashCommand(text)) |s|
+                s.spec
+            else if (mcount > 0)
+                matches[state.slash_popup_vp.selected]
+            else
+                null;
+            if (picked_spec) |sp| {
+                if (slashCmdHasArgPicker(sp.id)) {
+                    state.composer.clearRetainingCapacity();
+                    try state.composer.append(l0, '/');
+                    try state.composer.appendSlice(l0, sp.name);
+                    try state.composer.append(l0, ' ');
+                    state.cursor = state.composer.items.len;
+                    state.slash_popup_dismissed = false;
+                    state.slash_arg_dismissed = false;
+                    state.slash_arg_vp.selected = 0;
+                    state.slash_arg_vp.scroll_offset = 0;
+                    if (sp.id == .resume_cmd) sendSessionsListRpc(client, state);
+                    return;
+                }
+                try executeSlashCommand(l0, vx, tty_w, client, state, .{ .spec = sp, .args = "" });
                 state.composer.clearRetainingCapacity();
                 state.cursor = 0;
                 state.slash_popup_dismissed = false;
                 return;
             }
-            if (mcount > 0) {
-                const picked = matches[state.slash_popup_vp.selected];
-                try executeSlashCommand(l0, vx, tty_w, client, state, .{ .spec = picked, .args = "" });
-                state.composer.clearRetainingCapacity();
-                state.cursor = 0;
-                state.slash_popup_dismissed = false;
-                return;
-            }
+        }
+    }
+
+    // Slash argument option picker (`/model `, `/thinking `, `/permissions `, `/theme `, `/resume `)
+    if (isSlashArgPopupOpen(state)) {
+        const arg_ctx = findActiveSlashArgContext(state.composer.items).?;
+        var arg_arena: std.heap.ArenaAllocator = .init(l0);
+        defer arg_arena.deinit();
+        const opts = try collectSlashArgOptions(arg_arena.allocator(), state, arg_ctx);
+        state.slash_arg_vp.total_items = opts.len;
+        state.slash_arg_vp.ensureVisible(Layout.slash_popup_max_rows);
+
+        if (key.matches(vaxis.Key.up, .{})) {
+            state.slash_arg_vp.moveUpWrap(Layout.slash_popup_max_rows);
+            return;
+        }
+        if (key.matches(vaxis.Key.down, .{})) {
+            state.slash_arg_vp.moveDownWrap(Layout.slash_popup_max_rows);
+            return;
+        }
+        if (key.matches(vaxis.Key.escape, .{})) {
+            state.slash_arg_dismissed = true;
+            return;
+        }
+        if (key.matches(vaxis.Key.tab, .{}) and opts.len > 0) {
+            const picked = opts[state.slash_arg_vp.selected];
+            state.composer.clearRetainingCapacity();
+            try state.composer.append(l0, '/');
+            try state.composer.appendSlice(l0, arg_ctx.cmd_name);
+            try state.composer.append(l0, ' ');
+            try state.composer.appendSlice(l0, picked.value);
+            state.cursor = state.composer.items.len;
+            return;
+        }
+        if (key.matches(vaxis.Key.enter, .{}) and opts.len > 0) {
+            const picked = opts[state.slash_arg_vp.selected];
+            const val_dup = try l0.dupe(u8, picked.value);
+            defer l0.free(val_dup);
+            const cmd_spec = resolveSlashCommand(try arg_arena.allocator().print("/{s}", .{arg_ctx.cmd_name})).?.spec;
+            try executeSlashCommand(l0, vx, tty_w, client, state, .{ .spec = cmd_spec, .args = val_dup });
+            state.composer.clearRetainingCapacity();
+            state.cursor = 0;
+            state.slash_popup_dismissed = false;
+            state.slash_arg_dismissed = false;
+            state.slash_arg_vp.selected = 0;
+            state.slash_arg_vp.scroll_offset = 0;
+            return;
         }
     }
 
@@ -4355,11 +4726,11 @@ fn handleKeyPress(
         state.at_popup_vp.ensureVisible(Layout.at_popup_max_rows);
 
         if (key.matches(vaxis.Key.up, .{})) {
-            state.at_popup_vp.moveUp(Layout.at_popup_max_rows);
+            state.at_popup_vp.moveUpWrap(Layout.at_popup_max_rows);
             return;
         }
         if (key.matches(vaxis.Key.down, .{})) {
-            state.at_popup_vp.moveDown(Layout.at_popup_max_rows);
+            state.at_popup_vp.moveDownWrap(Layout.at_popup_max_rows);
             return;
         }
         if (key.matches(vaxis.Key.escape, .{})) {
@@ -4406,6 +4777,9 @@ fn handleKeyPress(
             state.slash_popup_dismissed = false;
             state.slash_popup_vp.selected = 0;
             state.slash_popup_vp.scroll_offset = 0;
+            state.slash_arg_dismissed = false;
+            state.slash_arg_vp.selected = 0;
+            state.slash_arg_vp.scroll_offset = 0;
             state.at_popup_dismissed = false;
             state.at_popup_vp.selected = 0;
             state.at_popup_vp.scroll_offset = 0;
@@ -4419,6 +4793,9 @@ fn handleKeyPress(
             state.slash_popup_dismissed = false;
             state.slash_popup_vp.selected = 0;
             state.slash_popup_vp.scroll_offset = 0;
+            state.slash_arg_dismissed = false;
+            state.slash_arg_vp.selected = 0;
+            state.slash_arg_vp.scroll_offset = 0;
             state.at_popup_dismissed = false;
             state.at_popup_vp.selected = 0;
             state.at_popup_vp.scroll_offset = 0;
@@ -4542,6 +4919,19 @@ fn handleKeyPress(
 
         try state.pushHistory(l0, text);
         if (resolveSlashCommand(text)) |slash| {
+            if (slash.args.len == 0 and slashCmdHasArgPicker(slash.spec.id)) {
+                state.composer.clearRetainingCapacity();
+                try state.composer.append(l0, '/');
+                try state.composer.appendSlice(l0, slash.spec.name);
+                try state.composer.append(l0, ' ');
+                state.cursor = state.composer.items.len;
+                state.slash_popup_dismissed = false;
+                state.slash_arg_dismissed = false;
+                state.slash_arg_vp.selected = 0;
+                state.slash_arg_vp.scroll_offset = 0;
+                if (slash.spec.id == .resume_cmd and state.sessions.items.len == 0) sendSessionsListRpc(client, state);
+                return;
+            }
             try executeSlashCommand(l0, vx, tty_w, client, state, slash);
         } else if (state.is_running) {
             try state.queue.enqueue(l0, text, null);
@@ -4552,6 +4942,9 @@ fn handleKeyPress(
         state.composer.clearRetainingCapacity();
         state.cursor = 0;
         state.slash_popup_dismissed = false;
+        state.slash_arg_dismissed = false;
+        state.slash_arg_vp.selected = 0;
+        state.slash_arg_vp.scroll_offset = 0;
         state.at_popup_dismissed = false;
         return;
     }
@@ -4559,6 +4952,9 @@ fn handleKeyPress(
     if (key.text) |txt| {
         if (txt.len > 0 and !key.mods.ctrl and !key.mods.alt and isAllowedInlineByte(txt[0])) {
             try insertSanitizedText(l0, state, txt);
+            if (findActiveSlashArgContext(state.composer.items)) |ctx| {
+                if (ctx.cmd_id == .resume_cmd and state.sessions.items.len == 0) sendSessionsListRpc(client, state);
+            }
             return;
         }
     }
@@ -4567,6 +4963,9 @@ fn handleKeyPress(
         const u8_len = std.unicode.utf8Encode(key.codepoint, &u8_buf) catch 0;
         if (u8_len > 0) {
             try insertSanitizedText(l0, state, u8_buf[0..u8_len]);
+            if (findActiveSlashArgContext(state.composer.items)) |ctx| {
+                if (ctx.cmd_id == .resume_cmd and state.sessions.items.len == 0) sendSessionsListRpc(client, state);
+            }
         }
     }
 }
@@ -4673,7 +5072,23 @@ fn executeSlashCommand(
             state.tok_per_sec = 0;
             state.stream_bytes = 0;
             _ = try client.request("session/new", "{}");
+            sendSessionsListRpc(client, state);
             state.setNotice("new session");
+        },
+        .resume_cmd => {
+            const arg = std.mem.trim(u8, slash.args, " \t\r\n");
+            if (arg.len == 0) {
+                sendSessionsListRpc(client, state);
+                state.composer.clearRetainingCapacity();
+                try state.composer.appendSlice(l0, "/resume ");
+                state.cursor = state.composer.items.len;
+                state.slash_arg_dismissed = false;
+                state.slash_arg_vp.selected = 0;
+                state.slash_arg_vp.scroll_offset = 0;
+            } else {
+                try sendSessionResumeRpc(l0, client, state, arg);
+                state.setNotice("resuming session");
+            }
         },
         .copy => {
             if (state.md.lines.items.len > 0) {
@@ -5596,44 +6011,7 @@ fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *vaxis
         return;
     }
 
-    // 1. Top status bar (row 0): workspace + trust/sandbox badge (+ branch when forked) + notice/scroll indicator
-    const top_bar = win.child(.{ .x_off = 0, .y_off = 0, .width = win.width, .height = Layout.top_bar_rows });
-    top_bar.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.barStyle() });
-    {
-        var tcol: u16 = 0;
-        const left_hdr = try fa.print(" zbit · {s}", .{state.workspaceName()});
-        _ = top_bar.printSegment(.{ .text = left_hdr, .style = .{ .fg = tokens.fg_primary, .bg = tokens.bg_surface, .bold = true } }, .{ .col_offset = tcol });
-        tcol +|= top_bar.gwidth(left_hdr);
-
-        const trust_lbl = if (state.trusted) " · trusted" else " · sandboxed";
-        _ = top_bar.printSegment(.{
-            .text = trust_lbl,
-            .style = .{ .fg = if (state.trusted) tokens.ok else tokens.warn, .bg = tokens.bg_surface },
-        }, .{ .col_offset = tcol });
-        tcol +|= top_bar.gwidth(trust_lbl);
-
-        if (state.branch_generation > 0) {
-            const br_lbl = try fa.print(" · branch #{d}", .{state.branch_generation});
-            _ = top_bar.printSegment(.{ .text = br_lbl, .style = tokens.barStyle() }, .{ .col_offset = tcol });
-        }
-    }
-    const notice = state.notice();
-    const scroll_hint: []const u8 = if (!state.auto_scroll and state.timeline_vp.total_items > state.last_body_rows) "↑ scrolled · PgDn/wheel" else "";
-    if (scroll_hint.len > 0 and win.width > scroll_hint.len + 2) {
-        const col: u16 = @intCast(win.width - scroll_hint.len - 1);
-        _ = top_bar.printSegment(.{
-            .text = scroll_hint,
-            .style = .{ .fg = tokens.warn, .bg = tokens.bg_surface, .bold = true },
-        }, .{ .col_offset = col });
-    } else if (notice.len > 0 and win.width > notice.len + 2) {
-        const col: u16 = @intCast(win.width - notice.len - 1);
-        _ = top_bar.printSegment(.{
-            .text = notice,
-            .style = .{ .fg = tokens.accent, .bg = tokens.bg_surface, .bold = true },
-        }, .{ .col_offset = col });
-    }
-
-    // 2. Bottom status bar (last row): left `model · effort · perm`, right `ctx · KV% · tok/s`
+    // 1. Bottom status bar (last row): left `model · effort · perm`, center scroll/notice, right `ctx · cache · tok/s`
     const bot_y: i17 = @intCast(win.height - Layout.bottom_bar_rows);
     const bot_bar = win.child(.{ .x_off = 0, .y_off = bot_y, .width = win.width, .height = Layout.bottom_bar_rows });
     bot_bar.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.barStyle() });
@@ -5659,9 +6037,29 @@ fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *vaxis
             state.kv_pct,
             state.tok_per_sec,
         });
-    if (win.width > bot_right.len + 2) {
-        const rcol: u16 = @intCast(win.width - bot_right.len);
-        _ = bot_bar.printSegment(.{ .text = bot_right, .style = tokens.barStyle() }, .{ .col_offset = rcol });
+    const right_start: u16 = if (win.width > bot_right.len + 2) @intCast(win.width - bot_right.len) else win.width;
+    if (right_start < win.width) {
+        _ = bot_bar.printSegment(.{ .text = bot_right, .style = tokens.barStyle() }, .{ .col_offset = right_start });
+    }
+    const left_end: u16 = bot_bar.gwidth(bot_left);
+    const is_scrolled = !state.auto_scroll and state.timeline_vp.total_items > state.last_body_rows;
+    const notice = state.notice();
+    if (right_start > left_end + 4) {
+        const gap_w: usize = right_start - left_end - 4;
+        const mid_msg: []const u8 = if (is_scrolled)
+            (if (gap_w >= 23) "↑ scrolled · PgDn/wheel" else if (gap_w >= 10) "↑ scrolled" else "↑")
+        else
+            notice;
+        if (mid_msg.len > 0) {
+            const shown_mid = try truncateUtf8ToWidth(fa, mid_msg, gap_w);
+            const shown_w: u16 = bot_bar.gwidth(shown_mid);
+            const mid_col: u16 = left_end + 2 + ((@as(u16, @intCast(gap_w)) -| shown_w) / 2);
+            const mid_fg = if (is_scrolled) tokens.warn else tokens.accent;
+            _ = bot_bar.printSegment(.{
+                .text = shown_mid,
+                .style = .{ .fg = mid_fg, .bg = tokens.bg_surface, .bold = true },
+            }, .{ .col_offset = mid_col });
+        }
     }
 
     // 3. Adaptive multi-line composer with comfortable vertical padding (hidden when Data Panel is open)
@@ -5708,7 +6106,11 @@ fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *vaxis
         dynamic_chrome_rows = Layout.top_bar_rows + composer_chrome_from_bottom;
         const comp_y: i17 = @intCast(win.height - (Layout.bottom_bar_rows + comp_bot_gap + comp_total_rows));
         const comp_win = win.child(.{ .x_off = @intCast(margin_x), .y_off = comp_y, .width = comp_w, .height = comp_total_rows });
-        comp_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.cardStyle() });
+        comp_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.primaryStyle() });
+        if (comp_pad_y > 0) {
+            try renderHairlineDivider(fa, comp_win, 0, tokens.border, tokens.bg_canvas);
+            try renderHairlineDivider(fa, comp_win, @intCast(comp_pad_y + comp_text_rows), tokens.border, tokens.bg_canvas);
+        }
 
         var comp_scroll: usize = 0;
         if (cur_line_idx >= comp_text_rows) {
@@ -5726,7 +6128,7 @@ fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *vaxis
             const draw_row: u16 = comp_pad_y + comp_r;
             _ = comp_win.printSegment(.{
                 .text = pfx,
-                .style = .{ .fg = tokens.accent, .bg = tokens.bg_card, .bold = true },
+                .style = .{ .fg = tokens.accent, .bg = tokens.bg_canvas, .bold = true },
             }, .{ .row_offset = draw_row });
 
             if (state.composer.items.len == 0 and lidx == 0) {
@@ -5739,7 +6141,7 @@ fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *vaxis
                 const shown_ph = try truncateUtf8ToWidth(fa, raw_placeholder, text_avail_cols);
                 _ = comp_win.printSegment(.{
                     .text = shown_ph,
-                    .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_card },
+                    .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_canvas },
                 }, .{ .row_offset = draw_row, .col_offset = Layout.composer_prompt_cols });
                 cursor_vis_row = 0;
                 cursor_vis_col = Layout.composer_prompt_cols;
@@ -5760,7 +6162,7 @@ fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *vaxis
                 }
                 _ = comp_win.printSegment(.{
                     .text = shown_line,
-                    .style = tokens.cardStyle(),
+                    .style = tokens.primaryStyle(),
                 }, .{ .row_offset = draw_row, .col_offset = Layout.composer_prompt_cols });
                 if (lidx == cur_line_idx) {
                     cursor_vis_row = comp_r;
@@ -5769,10 +6171,10 @@ fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *vaxis
             }
         }
 
-        // Hardware beam cursor (DECSCUSR 5) positioned by display width inside padded composer
+        // Hardware blinking block cursor (DECSCUSR 1) positioned by display width inside padded composer
         if (!state.queue.focused and state.pending_approval == null and state.pending_question == null) {
             comp_win.showCursor(cursor_vis_col, comp_pad_y + cursor_vis_row);
-            comp_win.setCursorShape(.beam_blink);
+            comp_win.setCursorShape(.block_blink);
         } else {
             win.hideCursor();
         }
@@ -5882,14 +6284,18 @@ fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *vaxis
             const hdr_meta = turn_meta[sticky_turn];
             const row_win = body.child(.{ .x_off = @intCast(card_x), .y_off = 0, .width = card_w, .height = 1 });
             row_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.cardStyle() });
+            _ = row_win.printSegment(.{
+                .text = "▎",
+                .style = .{ .fg = tokens.accent, .bg = tokens.bg_card, .bold = true },
+            }, .{ .col_offset = 0 });
             const right_tag = try fa.print("Turn #{d} ", .{sticky_turn});
-            const prompt_budget: usize = @as(usize, card_w) -| (right_tag.len + 5);
+            const prompt_budget: usize = @as(usize, card_w) -| (right_tag.len + 6);
             const short_p = try truncateUtf8ToWidth(fa, hdr_meta.prompt_snippet, @max(@as(usize, 4), prompt_budget));
-            const left_txt = try fa.print(" ▸ {s}", .{short_p});
+            const left_txt = try fa.print("▸ {s}", .{short_p});
             _ = row_win.printSegment(.{
                 .text = left_txt,
                 .style = .{ .fg = tokens.fg_primary, .bg = tokens.bg_card, .bold = true },
-            }, .{});
+            }, .{ .col_offset = 2 });
             if (card_w > right_tag.len + 4) {
                 const tag_col: u16 = @intCast(card_w - right_tag.len);
                 _ = row_win.printSegment(.{
@@ -5925,6 +6331,10 @@ fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *vaxis
                 .user_message => {
                     const row_win = body.child(.{ .x_off = @intCast(card_x), .y_off = @intCast(row), .width = card_w, .height = 1 });
                     row_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.cardStyle() });
+                    _ = row_win.printSegment(.{
+                        .text = "▎",
+                        .style = .{ .fg = tokens.accent, .bg = tokens.bg_card, .bold = true },
+                    }, .{ .col_offset = 0 });
                     _ = row_win.printSegment(.{
                         .text = vr.prefix,
                         .style = .{ .fg = tokens.accent, .bg = tokens.bg_card, .bold = true },
@@ -6213,6 +6623,71 @@ fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *vaxis
         }
     }
 
+    // 5c. Slash argument option picker right above composer
+    if (isSlashArgPopupOpen(state) and win.height >= Layout.slash_popup_min_screen_height) {
+        const arg_ctx = findActiveSlashArgContext(state.composer.items).?;
+        const opts = try collectSlashArgOptions(fa, state, arg_ctx);
+        if (opts.len > 0) {
+            const max_vis: usize = @min(Layout.slash_popup_max_rows, @as(usize, win.height -| (dynamic_chrome_rows + strip_rows + 1)));
+            const vis_rows: usize = @min(opts.len, @max(@as(usize, 1), max_vis));
+            state.slash_arg_vp.total_items = opts.len;
+            state.slash_arg_vp.ensureVisible(vis_rows);
+            const pop_h: u16 = @intCast(vis_rows + Layout.panel_border_rows);
+            const pop_y: i17 = @intCast(win.height - overlay_base_from_bottom - pop_h);
+            const pop_win = win.child(.{
+                .x_off = @intCast(margin_x),
+                .y_off = pop_y,
+                .width = comp_w,
+                .height = pop_h,
+                .border = .{ .where = .all, .style = .{ .fg = tokens.border, .bg = tokens.bg_surface } },
+            });
+            pop_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.barStyle() });
+            const inner_w: usize = @max(@as(usize, 8), pop_win.width);
+            var r: usize = 0;
+            while (r < vis_rows and state.slash_arg_vp.scroll_offset + r < opts.len) : (r += 1) {
+                const idx = state.slash_arg_vp.scroll_offset + r;
+                const opt = opts[idx];
+                const is_sel = (idx == state.slash_arg_vp.selected);
+                const raw_line = if (opt.detail.len > 0)
+                    try fa.print(" {s}{s} {s} — {s}", .{
+                        if (is_sel) "▸" else " ",
+                        if (opt.is_active) "*" else " ",
+                        opt.label,
+                        opt.detail,
+                    })
+                else
+                    try fa.print(" {s}{s} {s}", .{
+                        if (is_sel) "▸" else " ",
+                        if (opt.is_active) "*" else " ",
+                        opt.label,
+                    });
+                const line = try truncateUtf8ToWidth(fa, raw_line, inner_w);
+                _ = pop_win.printSegment(.{
+                    .text = line,
+                    .style = if (is_sel)
+                        .{ .fg = tokens.fg_primary, .bg = tokens.selection_bg, .bold = true }
+                    else
+                        tokens.barStyle(),
+                }, .{ .row_offset = @intCast(r) });
+            }
+        } else if (arg_ctx.cmd_id == .resume_cmd) {
+            const pop_h: u16 = 1 + Layout.panel_border_rows;
+            const pop_y: i17 = @intCast(win.height - overlay_base_from_bottom - pop_h);
+            const pop_win = win.child(.{
+                .x_off = @intCast(margin_x),
+                .y_off = pop_y,
+                .width = comp_w,
+                .height = pop_h,
+                .border = .{ .where = .all, .style = .{ .fg = tokens.border, .bg = tokens.bg_surface } },
+            });
+            pop_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.barStyle() });
+            _ = pop_win.printSegment(.{
+                .text = "  No saved workspace sessions yet",
+                .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_surface },
+            }, .{ .row_offset = 0 });
+        }
+    }
+
     // 6. Fixed-height Command Data Panel overlay (if open; composer hidden below for zero duplication)
     if (state.panel.open and win.height >= Layout.panel_min_screen_height) {
         const ph: u16 = @min(state.panel.fixed_height, win.height -| (Layout.top_bar_rows + composer_chrome_from_bottom));
@@ -6253,8 +6728,8 @@ fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *vaxis
 
         // Top & bottom hairline dividers (fixed geometry: row 1 and height-2)
         if (panel_win.height >= 4) {
-            try renderHairlineDivider(fa, panel_win, 1, tokens);
-            try renderHairlineDivider(fa, panel_win, @intCast(panel_win.height - 2), tokens);
+            try renderHairlineDivider(fa, panel_win, 1, tokens.border, tokens.bg_surface);
+            try renderHairlineDivider(fa, panel_win, @intCast(panel_win.height - 2), tokens.border, tokens.bg_surface);
         }
 
         const body_top: u16 = if (panel_win.height >= 4) 2 else 1;
@@ -6453,7 +6928,7 @@ fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *vaxis
                     state.row_cache.misses,
                     state.row_cache.last_build_bytes,
                 }),
-                "  TTY      0 probes · DECSCUSR 5 beam · OSC 8/22 links active",
+                "  TTY      0 probes · DECSCUSR 1 block · OSC 8/22 links active",
             };
             const help_lines = [16][]const u8{
                 "  ── Keybindings ──",
@@ -6519,7 +6994,8 @@ fn renderHairlineDivider(
     fa: std.mem.Allocator,
     win: vaxis.Window,
     row_off: u16,
-    tokens: ThemeTokens,
+    border_fg: vaxis.Color,
+    bg_color: vaxis.Color,
 ) !void {
     if (win.width == 0 or row_off >= win.height) return;
     const w: usize = @intCast(win.width);
@@ -6529,7 +7005,7 @@ fn renderHairlineDivider(
     }
     _ = win.printSegment(.{
         .text = buf,
-        .style = .{ .fg = tokens.border, .bg = tokens.bg_surface },
+        .style = .{ .fg = border_fg, .bg = bg_color },
     }, .{ .row_offset = row_off, .col_offset = 0 });
 }
 
@@ -6626,7 +7102,7 @@ fn renderApprovalModal(
     }
 
     if (mwin.height >= 4) {
-        try renderHairlineDivider(fa, mwin, @intCast(mwin.height - 2), tokens);
+        try renderHairlineDivider(fa, mwin, @intCast(mwin.height - 2), tokens.border, tokens.bg_surface);
         const hint = if (ap.deny_note_active)
             "Type denial reason · Enter deny · Esc back"
         else
@@ -6718,7 +7194,7 @@ fn renderQuestionModal(
     }
 
     if (mwin.height >= 4) {
-        try renderHairlineDivider(fa, mwin, @intCast(mwin.height - 2), tokens);
+        try renderHairlineDivider(fa, mwin, @intCast(mwin.height - 2), tokens.border, tokens.bg_surface);
         const hint = if (pq.other_active)
             "Type custom answer · Enter submit · Esc back"
         else if (pq.multi_select)
@@ -7813,36 +8289,36 @@ test "renderFrame: sticky scrolled user prompt header and unclipped bottom" {
     }
     try h.state.md.feedText(gpa, "FINAL_LINE_END\n");
 
-    // 1. scroll_offset == 0: original user_message at body row 0 (screen row 1), no sticky duplicate
+    // 1. scroll_offset == 0: original user_message at body row 0 (screen row 0, no top bar), no sticky duplicate
     h.state.auto_scroll = false;
     h.state.timeline_vp.scroll_offset = 0;
     try h.render();
-    const top_row_zero = try extractRowText(gpa, &h.vx.screen, 1);
+    const top_row_zero = try extractRowText(gpa, &h.vx.screen, 0);
     defer gpa.free(top_row_zero);
-    try std.testing.expect(std.mem.indexOf(u8, top_row_zero, "> First prompt alpha") != null);
+    try std.testing.expect(std.mem.indexOf(u8, top_row_zero, "▎> First prompt alpha") != null or std.mem.indexOf(u8, top_row_zero, "▎ > First prompt alpha") != null);
     try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "Turn #1"));
 
-    // 2. Scrolled into Turn 1 -> sticky Turn #1 header pinned at body row 0 (screen row 1)
+    // 2. Scrolled into Turn 1 -> sticky Turn #1 header pinned at body row 0 (screen row 0)
     h.state.timeline_vp.scroll_offset = 6;
     try h.render();
-    const sticky1 = try extractRowText(gpa, &h.vx.screen, 1);
+    const sticky1 = try extractRowText(gpa, &h.vx.screen, 0);
     defer gpa.free(sticky1);
-    try std.testing.expect(std.mem.indexOf(u8, sticky1, "▸ First prompt alpha") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sticky1, "▎ ▸ First prompt alpha") != null);
     try std.testing.expect(std.mem.indexOf(u8, sticky1, "Turn #1") != null);
 
     // 3. Scrolled into Turn 2 -> sticky switches to Turn #2
     h.state.timeline_vp.scroll_offset = 30;
     try h.render();
-    const sticky2 = try extractRowText(gpa, &h.vx.screen, 1);
+    const sticky2 = try extractRowText(gpa, &h.vx.screen, 0);
     defer gpa.free(sticky2);
-    try std.testing.expect(std.mem.indexOf(u8, sticky2, "▸ Second prompt beta") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sticky2, "▎ ▸ Second prompt beta") != null);
     try std.testing.expect(std.mem.indexOf(u8, sticky2, "Turn #2") != null);
 
     // 4. Auto-scroll to bottom: sticky Turn #2 shown AND FINAL_LINE_END is unclipped
     h.state.auto_scroll = true;
     try h.render();
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "FINAL_LINE_END")) != null);
-    const sticky_bot = try extractRowText(gpa, &h.vx.screen, 1);
+    const sticky_bot = try extractRowText(gpa, &h.vx.screen, 0);
     defer gpa.free(sticky_bot);
     try std.testing.expect(std.mem.indexOf(u8, sticky_bot, "Turn #2") != null);
 }
@@ -7857,10 +8333,17 @@ test "renderFrame: composer has vertical padding and canvas breathing room and c
     try h.render();
 
     const screen = &h.vx.screen;
-    // Row 23 = bottom status bar, Row 22 = blank bottom gap, Rows 19..21 = padded composer (text on row 20), Row 18 = blank top gap
+    // Row 23 = bottom status bar, Row 22 = blank bottom gap, Rows 19 & 21 = hairline dividers on bg_canvas, Row 20 = composer on bg_canvas, Row 18 = blank top gap
     const bar_txt = try extractRowText(gpa, screen, 23);
     defer gpa.free(bar_txt);
     try std.testing.expect(std.mem.indexOf(u8, bar_txt, "ctx ") != null);
+
+    const top_div = try extractRowText(gpa, screen, 19);
+    defer gpa.free(top_div);
+    const bot_div = try extractRowText(gpa, screen, 21);
+    defer gpa.free(bot_div);
+    try std.testing.expect(std.mem.indexOf(u8, top_div, "────") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bot_div, "────") != null);
 
     const comp_txt = try extractRowText(gpa, screen, 20);
     defer gpa.free(comp_txt);
@@ -7868,7 +8351,7 @@ test "renderFrame: composer has vertical padding and canvas breathing room and c
     try std.testing.expect(std.mem.indexOf(u8, comp_txt, "Enter send") != null);
     for ([_]u16{ 19, 20, 21 }) |pad_row| {
         const comp_cell = screen.readCell(Layout.composer_margin_x, pad_row).?;
-        try std.testing.expectEqual(tokens.bg_card, comp_cell.style.bg);
+        try std.testing.expectEqual(tokens.bg_canvas, comp_cell.style.bg);
     }
 
     for ([_]u16{ 18, 22 }) |gap_row| {
@@ -7887,10 +8370,10 @@ test "renderFrame: composer has vertical padding and canvas breathing room and c
     defer gpa.free(tiny_bar);
     try std.testing.expect(std.mem.indexOf(u8, tiny_bar, "ctx ") != null);
     const tiny_comp_cell = h.vx.screen.readCell(Layout.composer_margin_x, 6).?;
-    try std.testing.expectEqual(tokens.bg_card, tiny_comp_cell.style.bg);
+    try std.testing.expectEqual(tokens.bg_canvas, tiny_comp_cell.style.bg);
 }
 
-test "renderFrame: dark/light theme RGB cells, user > highlight, and clean top bar" {
+test "renderFrame: dark/light theme RGB cells, user > highlight, and no top bar" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var h = try TestRenderHarness.init(gpa, io, 80, 20);
@@ -7902,27 +8385,27 @@ test "renderFrame: dark/light theme RGB cells, user > highlight, and clean top b
     h.state.theme_mode = .dark;
     try h.render();
     const dark_tokens = themeTokens(.dark);
-    const top_txt = try extractRowText(gpa, &h.vx.screen, 0);
-    defer gpa.free(top_txt);
-    try std.testing.expect(std.mem.indexOf(u8, top_txt, "zbit · ") != null);
-    try std.testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, top_txt, "br_1"));
-    try std.testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, top_txt, "🔒"));
+    try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "zbit · "));
 
-    const u_row_d = (try findRowContaining(gpa, &h.vx.screen, "> hello user")).?;
+    const u_row_d = (try findRowContaining(gpa, &h.vx.screen, "hello user")).?;
+    const u_row_d_txt = try extractRowText(gpa, &h.vx.screen, u_row_d);
+    defer gpa.free(u_row_d_txt);
+    try std.testing.expect(std.mem.indexOf(u8, u_row_d_txt, "▎") != null);
     const u_cell_d = (try findCellAtText(gpa, &h.vx.screen, u_row_d, "hello")).?;
     try std.testing.expectEqual(dark_tokens.bg_card, u_cell_d.style.bg);
     try std.testing.expectEqual(dark_tokens.bg_canvas, h.vx.screen.readCell(0, 5).?.style.bg);
+    try std.testing.expectEqual(dark_tokens.bg_surface, h.vx.screen.readCell(0, 19).?.style.bg);
 
     // Light theme
     h.state.theme_mode = .light;
     try h.render();
     const light_tokens = themeTokens(.light);
-    const u_row_l = (try findRowContaining(gpa, &h.vx.screen, "> hello user")).?;
+    const u_row_l = (try findRowContaining(gpa, &h.vx.screen, "hello user")).?;
     const u_cell_l = (try findCellAtText(gpa, &h.vx.screen, u_row_l, "hello")).?;
     try std.testing.expectEqual(light_tokens.bg_card, u_cell_l.style.bg);
     try std.testing.expectEqual(light_tokens.fg_primary, u_cell_l.style.fg);
     try std.testing.expectEqual(light_tokens.bg_canvas, h.vx.screen.readCell(0, 5).?.style.bg);
-    try std.testing.expectEqual(light_tokens.bg_surface, h.vx.screen.readCell(0, 0).?.style.bg);
+    try std.testing.expectEqual(light_tokens.bg_surface, h.vx.screen.readCell(0, 19).?.style.bg);
 }
 
 test "renderFrame: Ctrl+P grouped Config panel exposes tui.view & editable 3-tier permissions and Esc closes" {
@@ -8229,7 +8712,7 @@ test "mouse click-to-fold toggles local activity and turn folding and sets hover
 
     try handleMouseEvent(gpa, &h.vx, &h.state, .{
         .col = 0,
-        .row = 0,
+        .row = 27,
         .button = .none,
         .mods = .{},
         .type = .motion,
@@ -8457,4 +8940,102 @@ test "bottom bar shows cache%, panel hides composer with fixed tabs and single f
     try h.render();
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "── Keybindings ──")) != null);
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Toggle Config / Data panel")) != null);
+}
+
+test "ListViewport and slash popup wrap-around navigation" {
+    var vp: ListViewport = .{ .total_items = 4 };
+    vp.moveUpWrap(4);
+    try std.testing.expectEqual(@as(usize, 3), vp.selected);
+    vp.moveDownWrap(4);
+    try std.testing.expectEqual(@as(usize, 0), vp.selected);
+
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var h = try TestRenderHarness.init(gpa, io, 80, 24);
+    defer h.deinit();
+
+    try h.state.composer.appendSlice(gpa, "/");
+    h.state.cursor = h.state.composer.items.len;
+    try h.render();
+
+    var matches: [BUILTIN_SLASH_COMMANDS.len]SlashCommandSpec = undefined;
+    const mcount = filterSlashCommands(h.state.composer.items, &matches);
+    try std.testing.expect(mcount > 1);
+    try std.testing.expectEqual(@as(usize, 0), h.state.slash_popup_vp.selected);
+
+    // Up from 0 wraps to last command
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.up });
+    try std.testing.expectEqual(mcount - 1, h.state.slash_popup_vp.selected);
+
+    // Down from last wraps back to 0
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.down });
+    try std.testing.expectEqual(@as(usize, 0), h.state.slash_popup_vp.selected);
+}
+
+test "slash argument pickers and /resume transcript hydration" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var h = try TestRenderHarness.init(gpa, io, 90, 24);
+    defer h.deinit();
+
+    // Hydrate /models/list and /session/list responses
+    h.state.req_models_list = 41;
+    try handleRpcEvent(
+        gpa,
+        &h.state,
+        &h.client,
+        "{\"jsonrpc\":\"2.0\",\"id\":41,\"result\":{\"models\":[{\"id\":\"qwen-35b\",\"context_window\":262144,\"max_output_tokens\":32768,\"supports_vision\":true,\"supports_reasoning\":true,\"default_effort\":\"high\"},{\"id\":\"qwen-27b\",\"context_window\":131072,\"max_output_tokens\":16384,\"supports_vision\":false,\"supports_reasoning\":true,\"default_effort\":\"medium\"}]}}",
+    );
+    h.state.req_sessions_list = 42;
+    try handleRpcEvent(
+        gpa,
+        &h.state,
+        &h.client,
+        "{\"jsonrpc\":\"2.0\",\"id\":42,\"result\":{\"sessions\":[{\"id\":\"s_100_1\",\"title\":\"previous bugfix session\",\"turns\":2,\"mtime_ms\":1000,\"is_current\":false}]}}",
+    );
+
+    // 1. `/model ` opens argument picker listing both models + refresh, Enter selects qwen-27b
+    try h.state.composer.appendSlice(gpa, "/model ");
+    h.state.cursor = h.state.composer.items.len;
+    try std.testing.expect(isSlashArgPopupOpen(&h.state));
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "qwen-27b")) != null);
+
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.down });
+    try std.testing.expectEqual(@as(usize, 1), h.state.slash_arg_vp.selected);
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.enter });
+    try std.testing.expectEqualStrings("qwen-27b", h.state.activeModel());
+    try std.testing.expectEqual(@as(usize, 0), h.state.composer.items.len);
+
+    // 2. `/thinking `, `/permissions `, `/theme ` open pickers
+    for ([_][]const u8{ "/thinking ", "/permissions ", "/theme " }) |prefix| {
+        h.state.composer.clearRetainingCapacity();
+        try h.state.composer.appendSlice(gpa, prefix);
+        h.state.cursor = h.state.composer.items.len;
+        try std.testing.expect(isSlashArgPopupOpen(&h.state));
+        try h.render();
+    }
+
+    // 3. `/resume ` lists previous session and session/resume response hydrates timeline
+    h.state.composer.clearRetainingCapacity();
+    try h.state.composer.appendSlice(gpa, "/resume ");
+    h.state.cursor = h.state.composer.items.len;
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "previous bugfix session")) != null);
+
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.enter });
+    try std.testing.expectEqualStrings("resuming session", h.state.notice());
+    try std.testing.expectEqual(@as(usize, 0), h.state.composer.items.len);
+    const resume_req: i64 = 43;
+    h.state.req_session_resume = resume_req;
+    var resp_buf: [512]u8 = undefined;
+    const resp_json = try std.fmt.bufPrint(
+        &resp_buf,
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"session_id\":\"s_100_1\",\"resumed\":true,\"messages\":[{{\"role\":\"user\",\"name\":\"\",\"content\":\"fix the bug\"}},{{\"role\":\"assistant\",\"name\":\"\",\"content\":\"Bug fixed in store.zig\\n\"}}]}}}}",
+        .{resume_req},
+    );
+    try handleRpcEvent(gpa, &h.state, &h.client, resp_json);
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "fix the bug")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Bug fixed in store.zig")) != null);
 }
