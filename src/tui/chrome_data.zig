@@ -66,9 +66,17 @@ pub const TodoItem = struct {
     status: TodoStatus,
 };
 
+pub const ModifiedFileStat = struct {
+    path: []u8,
+    added: u32 = 0,
+    removed: u32 = 0,
+};
+
 // ════════════════ Aggregate state embedded in TuiAppState ════════════════
 
 pub const ChromeState = struct {
+    pub const max_modified_files: usize = 16;
+
     /// Terminal focus (CSI ?1004). Assumed focused until the first focus-out report.
     focused: bool = true,
     notify_mode: NotifyMode = .auto,
@@ -77,13 +85,51 @@ pub const ChromeState = struct {
     /// `system` theme probe: false/null until an OSC 11 reply arrives.
     system_light: bool = false,
     system_bg: ?[3]u8 = null,
+    /// Wide-screen right sidebar visibility toggle (Ctrl+B).
+    sidebar_hidden: bool = false,
     todos: std.ArrayList(TodoItem) = .empty,
+    modified_files: std.ArrayList(ModifiedFileStat) = .empty,
     version_buf: [32]u8 = @splat(0),
     version_len: usize = 0,
 
     pub fn deinit(self: *ChromeState, alloc: std.mem.Allocator) void {
         self.clearTodos(alloc);
         self.todos.deinit(alloc);
+        self.clearModifiedFiles(alloc);
+        self.modified_files.deinit(alloc);
+    }
+
+    pub fn clearModifiedFiles(self: *ChromeState, alloc: std.mem.Allocator) void {
+        for (self.modified_files.items) |it| alloc.free(it.path);
+        self.modified_files.clearRetainingCapacity();
+    }
+
+    /// Records or accumulates diff stats for `path` (up to `max_modified_files` = 16 entries).
+    /// `path` is borrowed_in_cb; copied when inserted.
+    pub fn recordModifiedFile(self: *ChromeState, alloc: std.mem.Allocator, path: []const u8, added: u32, removed: u32) !void {
+        if (path.len == 0) return;
+        for (self.modified_files.items, 0..) |*it, idx| {
+            if (std.mem.eql(u8, it.path, path)) {
+                it.added +|= added;
+                it.removed +|= removed;
+                if (idx + 1 < self.modified_files.items.len) {
+                    const updated = self.modified_files.orderedRemove(idx);
+                    try self.modified_files.append(alloc, updated);
+                }
+                return;
+            }
+        }
+        if (self.modified_files.items.len >= max_modified_files) {
+            const oldest = self.modified_files.orderedRemove(0);
+            alloc.free(oldest.path);
+        }
+        const copy = try alloc.dupe(u8, path);
+        errdefer alloc.free(copy);
+        try self.modified_files.append(alloc, .{
+            .path = copy,
+            .added = added,
+            .removed = removed,
+        });
     }
 
     pub fn clearTodos(self: *ChromeState, alloc: std.mem.Allocator) void {
@@ -178,4 +224,29 @@ test "todo list progress and current item" {
     try std.testing.expectEqualStrings("b", cs.todoCurrent().?);
     try cs.setTodo(a, &.{"x"}, &.{.done});
     try std.testing.expect(cs.todoCurrent() == null);
+}
+
+test "recordModifiedFile accumulates duplicates, caps at 16, and frees cleanly" {
+    const a = std.testing.allocator;
+    var cs: ChromeState = .{};
+    defer cs.deinit(a);
+    try std.testing.expect(!cs.sidebar_hidden);
+
+    try cs.recordModifiedFile(a, "src/a.zig", 3, 1);
+    try cs.recordModifiedFile(a, "src/b.zig", 2, 0);
+    try cs.recordModifiedFile(a, "src/a.zig", 4, 2);
+    try std.testing.expectEqual(@as(usize, 2), cs.modified_files.items.len);
+    try std.testing.expectEqualStrings("src/b.zig", cs.modified_files.items[0].path);
+    try std.testing.expectEqualStrings("src/a.zig", cs.modified_files.items[1].path);
+    try std.testing.expectEqual(@as(u32, 7), cs.modified_files.items[1].added);
+    try std.testing.expectEqual(@as(u32, 3), cs.modified_files.items[1].removed);
+
+    var buf: [32]u8 = undefined;
+    for (0..18) |i| {
+        const p = try std.fmt.bufPrint(&buf, "src/f{d}.zig", .{i});
+        try cs.recordModifiedFile(a, p, 1, 0);
+    }
+    try std.testing.expectEqual(@as(usize, ChromeState.max_modified_files), cs.modified_files.items.len);
+    try std.testing.expectEqualStrings("src/f2.zig", cs.modified_files.items[0].path);
+    try std.testing.expectEqualStrings("src/f17.zig", cs.modified_files.items[15].path);
 }

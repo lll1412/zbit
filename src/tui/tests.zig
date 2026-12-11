@@ -355,25 +355,59 @@ test "MarkdownStreamState handles incremental headings, lists, code fences, thin
     try std.testing.expectEqual(CodeTokenKind.comment, toks[n - 1].kind);
 }
 
-test "ThemeTokens dark (#0F0F10), light (#FFFFFF), NO_COLOR, and thinking dim+italic" {
+test "ThemeTokens Cold Cyber 7 themes, semantic tokens, gradientRgb, effortColor, permColor/permSoftBg, and NO_COLOR" {
     const dark = themeTokens(.dark);
-    try std.testing.expect(vaxis.Color.eql(dark.bg_canvas, vaxis.Color.rgbFromUint(0x0F0F10)));
+    try std.testing.expect(vaxis.Color.eql(dark.bg_canvas, vaxis.Color.rgbFromUint(0x0B0E14)));
+    try std.testing.expect(vaxis.Color.eql(dark.bg_card_header, vaxis.Color.rgbFromUint(0x1D253A)));
+    try std.testing.expect(vaxis.Color.eql(dark.accent, vaxis.Color.rgbFromUint(0xA78BFA)));
+    try std.testing.expect(vaxis.Color.eql(dark.accent_alt, vaxis.Color.rgbFromUint(0x22D3EE)));
+    try std.testing.expect(vaxis.Color.eql(dark.border_focus, vaxis.Color.rgbFromUint(0x7C6AF6)));
     try std.testing.expect(!vaxis.Color.eql(dark.code_keyword, dark.fg_primary));
     try std.testing.expect(!vaxis.Color.eql(dark.link, dark.fg_primary));
     try std.testing.expect(dark.thinkingStyle().dim and dark.thinkingStyle().italic);
 
     const light = themeTokens(.light);
-    try std.testing.expect(vaxis.Color.eql(light.bg_canvas, vaxis.Color.rgbFromUint(0xFFFFFF)));
+    try std.testing.expect(vaxis.Color.eql(light.bg_canvas, vaxis.Color.rgbFromUint(0xF4F6FB)));
+    try std.testing.expect(vaxis.Color.eql(light.bg_card_header, vaxis.Color.rgbFromUint(0xD5DFEE)));
+    try std.testing.expect(vaxis.Color.eql(light.accent, vaxis.Color.rgbFromUint(0x6D28D9)));
+    try std.testing.expect(vaxis.Color.eql(light.accent_alt, vaxis.Color.rgbFromUint(0x0891B2)));
     try std.testing.expect(!vaxis.Color.eql(light.code_keyword, light.fg_primary));
     try std.testing.expect(!vaxis.Color.eql(light.link, light.fg_primary));
+
+    try std.testing.expect(vaxis.Color.eql(themeTokens(.tokyonight).bg_canvas, vaxis.Color.rgbFromUint(0x1A1B26)));
+    try std.testing.expect(vaxis.Color.eql(themeTokens(.catppuccin).bg_canvas, vaxis.Color.rgbFromUint(0x1E1E2E)));
+    try std.testing.expect(vaxis.Color.eql(themeTokens(.gruvbox).bg_canvas, vaxis.Color.rgbFromUint(0x1D2021)));
+    try std.testing.expect(vaxis.Color.eql(themeTokens(.nord).bg_canvas, vaxis.Color.rgbFromUint(0x2E3440)));
+
+    // Helpers: gradientRgb, effortColor, permColor, permSoftBg
+    try std.testing.expect(vaxis.Color.eql(theme.gradientRgb(dark.accent, dark.accent_alt, 0, 5), dark.accent));
+    try std.testing.expect(vaxis.Color.eql(theme.gradientRgb(dark.accent, dark.accent_alt, 4, 5), dark.accent_alt));
+    const mid = theme.gradientRgb(dark.accent, dark.accent_alt, 2, 5);
+    try std.testing.expect(!vaxis.Color.eql(mid, dark.accent) and !vaxis.Color.eql(mid, dark.accent_alt));
+    try std.testing.expect(vaxis.Color.eql(dark.effortColor("off"), dark.effort_off));
+    try std.testing.expect(vaxis.Color.eql(dark.effortColor("low"), dark.effort_low));
+    try std.testing.expect(vaxis.Color.eql(dark.effortColor("medium"), dark.effort_med));
+    try std.testing.expect(vaxis.Color.eql(dark.effortColor("high"), dark.effort_high));
+    try std.testing.expect(vaxis.Color.eql(dark.effortColor("xhigh"), dark.effort_xhigh));
+    try std.testing.expect(vaxis.Color.eql(dark.permColor("auto"), dark.ok));
+    try std.testing.expect(vaxis.Color.eql(dark.permSoftBg("auto"), dark.bg_ok_soft));
+    try std.testing.expect(vaxis.Color.eql(dark.permColor("full-access"), dark.err));
+    try std.testing.expect(vaxis.Color.eql(dark.permSoftBg("full-access"), dark.bg_err_soft));
+    try std.testing.expect(vaxis.Color.eql(dark.permColor("ask"), dark.accent_alt));
+    try std.testing.expect(vaxis.Color.eql(dark.permSoftBg("ask"), dark.bg_accent_soft));
 
     const nc = themeTokens(resolveTheme(.dark, true));
     try std.testing.expectEqual(ThemeMode.no_color, nc.mode);
     try std.testing.expect(vaxis.Color.eql(nc.bg_canvas, .default));
+    try std.testing.expect(vaxis.Color.eql(nc.bg_card_header, .default));
     try std.testing.expect(vaxis.Color.eql(nc.fg_primary, .default));
     try std.testing.expect(vaxis.Color.eql(nc.accent, .default));
+    try std.testing.expect(vaxis.Color.eql(nc.accent_alt, .default));
+    try std.testing.expect(vaxis.Color.eql(nc.bg_diff_add, .default));
+    try std.testing.expect(vaxis.Color.eql(nc.effort_xhigh, .default));
     try std.testing.expect(vaxis.Color.eql(nc.code_keyword, .default));
     try std.testing.expect(vaxis.Color.eql(nc.link, .default));
+    try std.testing.expect(vaxis.Color.eql(theme.gradientRgb(nc.accent, nc.accent_alt, 1, 3), .default));
 }
 
 test "18 built-in slash commands, /compact [focus], RunningQueue 3-state, and Command Data Panel" {
@@ -402,13 +436,14 @@ test "18 built-in slash commands, /compact [focus], RunningQueue 3-state, and Co
     var panel = DataPanelState.init();
     panel.openTab(.config);
     try std.testing.expect(panel.rendersSelectionCursor());
-    // Select tui.theme and cycle system -> dark -> light
+    // Select tui.theme and cycle all 7 themes: system -> dark -> light -> tokyonight -> catppuccin -> gruvbox -> nord -> system
     panel.config_vp.selected = ConfigFieldId.theme.idx();
     try std.testing.expectEqual(ThemeMode.system, panel.currentTheme());
-    try std.testing.expectEqual(ConfigEditOutcome.theme_changed, panel.editSelectedConfig(1));
-    try std.testing.expectEqual(ThemeMode.dark, panel.currentTheme());
-    try std.testing.expectEqual(ConfigEditOutcome.theme_changed, panel.editSelectedConfig(1));
-    try std.testing.expectEqual(ThemeMode.light, panel.currentTheme());
+    const expected_cycle = [_]ThemeMode{ .dark, .light, .tokyonight, .catppuccin, .gruvbox, .nord, .system };
+    for (expected_cycle) |want_theme| {
+        try std.testing.expectEqual(ConfigEditOutcome.theme_changed, panel.editSelectedConfig(1));
+        try std.testing.expectEqual(want_theme, panel.currentTheme());
+    }
     // Select locked field -> rejected with -32003 notice
     panel.config_vp.selected = ConfigFieldId.permission_mode.idx();
     panel.fieldPtr(.permission_mode).locked = true;
@@ -601,6 +636,21 @@ test "TUI config/get hydrates light theme, permission_mode, and running_queue_mo
     try std.testing.expectEqualStrings("auto", state.panel.currentPerm());
     try std.testing.expectEqual(QueueItemMode.steer, state.queue.default_mode);
     try std.testing.expectEqual(@as(u32, 2), state.branch_generation);
+
+    // Hydrate each of the additional curated themes via config/get
+    for ([_]struct { raw: []const u8, mode: ThemeMode }{
+        .{ .raw = "tokyonight", .mode = .tokyonight },
+        .{ .raw = "catppuccin", .mode = .catppuccin },
+        .{ .raw = "gruvbox", .mode = .gruvbox },
+        .{ .raw = "nord", .mode = .nord },
+    }) |tc| {
+        state.req_config_get = 100;
+        const msg = try gpa.print("{{\"jsonrpc\":\"2.0\",\"id\":100,\"result\":{{\"tui_theme\":\"{s}\"}}}}", .{tc.raw});
+        defer gpa.free(msg);
+        try handleRpcEvent(gpa, &state, &client, msg);
+        try std.testing.expectEqual(tc.mode, state.theme_mode);
+        try std.testing.expectEqual(tc.mode, state.panel.currentTheme());
+    }
 }
 
 test "TUI CJK UTF-8 input, backspace/arrow navigation, paste, user message display, and turn_stats telemetry" {
@@ -2538,7 +2588,26 @@ test "P1 copy full reply, /new reset, custom commands, paste routing, rollback, 
         .spec = resolveSlashCommand("/theme").?.spec,
         .args = "neon",
     });
-    try std.testing.expectEqualStrings("invalid theme (system|dark|light)", h.state.notice());
+    try std.testing.expectEqualStrings("invalid theme (system|dark|light|tokyonight|catppuccin|gruvbox|nord)", h.state.notice());
+
+    // /theme slash arg options expose all 7 curated themes and filter by query
+    {
+        var th_arena: std.heap.ArenaAllocator = .init(gpa);
+        defer th_arena.deinit();
+        const all_opts = try collectSlashArgOptions(th_arena.allocator(), &h.state, .{
+            .cmd_id = .theme,
+            .cmd_name = "theme",
+            .query = "",
+        });
+        try std.testing.expectEqual(@as(usize, 7), all_opts.len);
+        const filt_opts = try collectSlashArgOptions(th_arena.allocator(), &h.state, .{
+            .cmd_id = .theme,
+            .cmd_name = "theme",
+            .query = "tokyo",
+        });
+        try std.testing.expectEqual(@as(usize, 1), filt_opts.len);
+        try std.testing.expectEqualStrings("tokyonight", filt_opts[0].value);
+    }
 
     h.state.setActiveModelBuf("qwen-35b");
     try executeSlashCommand(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{

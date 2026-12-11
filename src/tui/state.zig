@@ -1291,8 +1291,13 @@ pub fn collectSlashArgOptions(
         .theme => {
             const cur = @tagName(state.panel.currentTheme());
             const themes = [_]struct { name: []const u8, desc: []const u8 }{
-                .{ .name = "dark", .desc = "Standard black monochrome + code/link highlights" },
-                .{ .name = "light", .desc = "Standard white monochrome + code/link highlights" },
+                .{ .name = "system", .desc = "Follow terminal background via OSC 11 (default)" },
+                .{ .name = "dark", .desc = "Cyber Midnight (#0B0E14) + Electric Violet/Cyan" },
+                .{ .name = "light", .desc = "Cyber Alabaster (#F4F6FB) crisp cool light" },
+                .{ .name = "tokyonight", .desc = "Tokyo Night Storm (#1A1B26) indigo & cyan" },
+                .{ .name = "catppuccin", .desc = "Catppuccin Mocha (#1E1E2E) mauve & sky" },
+                .{ .name = "gruvbox", .desc = "Gruvbox Dark (#1D2021) warm retro contrast" },
+                .{ .name = "nord", .desc = "Nord Polar Night (#2E3440) frost & aurora" },
             };
             for (themes) |th| {
                 if (ctx.query.len > 0 and std.mem.indexOf(u8, th.name, ctx.query) == null) continue;

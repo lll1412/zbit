@@ -1722,7 +1722,7 @@ fn executeTodo(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
     for (items_val.array.items, 0..) |entry, idx| {
         if (entry != .object) continue;
         const eo = entry.object;
-        const title = getOptStr(eo, "title") orelse getOptStr(eo, "content") orelse "untitled";
+        const title = getOptStr(eo, "title") orelse getOptStr(eo, "content") orelse getOptStr(eo, "text") orelse "untitled";
         const id_str = getOptStr(eo, "id");
         const st_str = getOptStr(eo, "status") orelse "pending";
         const status = std.meta.stringToEnum(TodoStatus, st_str) orelse if (std.mem.eql(u8, st_str, "done")) TodoStatus.completed else TodoStatus.pending;
@@ -1846,6 +1846,28 @@ test "read, edit, write enforce prior read, STALE_FILE guard, and BlobStore snap
         try std.testing.expect(!r[1].is_error);
         try std.testing.expectEqual(@as(usize, 1), jobs.edit_snapshots.items.len);
     }
+}
+
+test "executeTodo accepts title, content, and text fallbacks" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var reg = try Registry.init(gpa, false);
+    defer reg.deinit();
+    var jobs = JobManager.init(gpa, io);
+    defer jobs.deinit();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const l2 = arena.allocator();
+
+    var sched = Scheduler.init(l2, io, &jobs, &reg, null, null);
+    const args = "{\"items\":[{\"title\":\"from title\",\"status\":\"completed\"},{\"content\":\"from content\",\"status\":\"in_progress\"},{\"text\":\"from text\",\"status\":\"pending\"},{\"status\":\"pending\"}]}";
+    try sched.submitAtSlot(.{ .step_idx = 0, .tool_index = 0 }, .{ .call_id = "td1", .name = "todo", .args_json = args });
+    const r = try sched.joinAll();
+    try std.testing.expect(!r[0].is_error);
+    try std.testing.expect(std.mem.indexOf(u8, r[0].todo_items_json, "\"from title\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r[0].todo_items_json, "\"from content\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r[0].todo_items_json, "\"from text\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r[0].todo_items_json, "\"untitled\"") != null);
 }
 
 test "find, grep, and todo tools work in-process skipping ignored dirs" {

@@ -1708,7 +1708,7 @@ pub fn executeSlashCommand(
             } else if (themeOptionIndex(tf.options, arg)) |oi| {
                 tf.selected_opt = oi;
             } else {
-                state.setNotice("invalid theme (system|dark|light)");
+                state.setNotice("invalid theme (system|dark|light|tokyonight|catppuccin|gruvbox|nord)");
                 return;
             }
             state.theme_mode = resolveTheme(state.panel.currentTheme(), state.no_color);

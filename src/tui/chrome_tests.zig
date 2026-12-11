@@ -82,11 +82,33 @@ test "system theme: canvas is terminal default and every foreground clears 4.5:1
     for (bgs) |bg| {
         const t = theme.systemTokens(theme.isLightBackground(bg), bg);
         try std.testing.expectEqual(vaxis.Color.default, t.bg_canvas);
-        const fgs = [_]vaxis.Color{ t.fg_primary, t.fg_secondary, t.fg_muted, t.accent, t.link, t.ok, t.warn, t.err, t.code_keyword, t.code_string, t.code_number };
+        const fgs = [_]vaxis.Color{
+            t.fg_primary,
+            t.fg_secondary,
+            t.fg_muted,
+            t.accent,
+            t.accent_alt,
+            t.link,
+            t.ok,
+            t.warn,
+            t.err,
+            t.code_keyword,
+            t.code_string,
+            t.code_number,
+            t.effort_off,
+            t.effort_low,
+            t.effort_med,
+            t.effort_high,
+            t.effort_xhigh,
+        };
         for (fgs) |c| {
             try std.testing.expect(theme.contrastRatio(c.rgb, bg) >= theme.min_contrast);
             switch (t.bg_card) {
                 .rgb => |card| try std.testing.expect(theme.contrastRatio(c.rgb, card) >= theme.min_contrast),
+                else => {},
+            }
+            switch (t.bg_card_header) {
+                .rgb => |hdr| try std.testing.expect(theme.contrastRatio(c.rgb, hdr) >= theme.min_contrast),
                 else => {},
             }
         }
@@ -95,9 +117,9 @@ test "system theme: canvas is terminal default and every foreground clears 4.5:1
     const unknown = theme.systemTokens(false, null);
     try std.testing.expectEqual(vaxis.Color.default, unknown.bg_canvas);
     try std.testing.expectEqual(vaxis.Color.default, unknown.bg_surface);
-    // Explicit dark/light keep painting their canvas.
-    try std.testing.expectEqual(vaxis.Color.rgbFromUint(0x0F0F10), theme.themeTokens(.dark).bg_canvas);
-    try std.testing.expectEqual(vaxis.Color.rgbFromUint(0xFFFFFF), theme.themeTokens(.light).bg_canvas);
+    // Explicit dark/light keep painting their Cyber canvas.
+    try std.testing.expectEqual(vaxis.Color.rgbFromUint(0x0B0E14), theme.themeTokens(.dark).bg_canvas);
+    try std.testing.expectEqual(vaxis.Color.rgbFromUint(0xF4F6FB), theme.themeTokens(.light).bg_canvas);
 }
 
 test "clampContrast pushes low-contrast gray away from the background" {
