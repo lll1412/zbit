@@ -203,6 +203,12 @@ pub const RewindResult = struct {
     rewound_prompt: []const u8 = "", // borrowed from Session.last_rewound_prompt until next rewind/deinit
 };
 
+pub const RestoreBranchResult = struct {
+    restore_seq: u64,
+    new_branch_generation: u32,
+    turn_count: usize,
+};
+
 pub const EventPayload = union(enum) {
     text_delta: []const u8,
     reasoning_delta: []const u8,
@@ -223,6 +229,7 @@ pub const EventPayload = union(enum) {
         multi_select: bool = false,
     },
     turn_stats: llm.TurnStats,
+    approval_resolved: struct { approval_id: u64, decision: ApprovalDecision },
     cache_regression: struct { expected_sha256: [32]u8 },
     context_overflow: struct { context_tokens: usize },
     done: struct { turn_id: u64, ok: bool, err_msg: []const u8 = "" },
@@ -557,27 +564,7 @@ pub const Session = struct {
                 w.next_seq = summary.last_seq + 1;
             }
         }
-        if (summary.unknown_calls.len > 0) {
-            const all_recs = try reader.replayRange(io, l0, 1, std.math.maxInt(usize));
-            defer store.WalReader.freeReplay(l0, all_recs);
-            for (summary.unknown_calls) |cid| {
-                try sess.unknown_calls.append(l0, try l0.dupe(u8, cid));
-                var matched_meta: UnknownCallMeta = .{
-                    .branch_generation = sess.branch_generation,
-                    .turn_id = sess.next_turn_id,
-                    .step_idx = 0,
-                    .call_id = try l0.dupe(u8, cid),
-                };
-                for (all_recs) |rec| {
-                    if (rec.kind == .tool_dispatched and std.mem.eql(u8, rec.call_id, cid)) {
-                        matched_meta.branch_generation = rec.branch_generation;
-                        matched_meta.turn_id = rec.turn_id;
-                        matched_meta.step_idx = rec.step_idx;
-                    }
-                }
-                try sess.unknown_meta.append(l0, matched_meta);
-            }
-        }
+        try populateUnknownCallsFromWal(sess, log_path, &summary);
         _ = try sess.hydrateHistoryFromWal(log_path);
         return sess;
     }
@@ -686,6 +673,89 @@ pub const Session = struct {
 
     pub fn rewindToTurn(self: *Session, turn_idx: u32) !void {
         _ = try self.rewindToTurnWithFiles(turn_idx, false);
+    }
+
+    /// 检查回退到 turn_idx 是否会产生实际历史丢弃或文件还原（拦截无意义空转写入 WAL）。
+    pub fn hasRewindEffect(self: *Session, turn_idx: u32, restore_files: bool) !bool {
+        try self.state_op_mutex.lock(self.io);
+        defer self.state_op_mutex.unlock(self.io);
+
+        var target_msg_count: usize = self.history.items.len;
+        var target_snap_idx: usize = self.jobs.edit_snapshots.items.len;
+        var matched_checkpoint = false;
+
+        for (self.turn_checkpoints.items) |cp| {
+            if (cp.turn_idx == turn_idx) {
+                target_msg_count = cp.msg_count;
+                target_snap_idx = cp.edit_snapshot_idx;
+                matched_checkpoint = true;
+                break;
+            } else if (cp.turn_idx < turn_idx) {
+                target_msg_count = cp.msg_count;
+                target_snap_idx = cp.edit_snapshot_idx;
+                matched_checkpoint = true;
+            }
+        }
+        if (!matched_checkpoint and turn_idx == 0) {
+            target_msg_count = 0;
+            target_snap_idx = 0;
+        }
+
+        const cut_idx = @min(target_msg_count, self.history.items.len);
+        for (self.history.items[cut_idx..]) |entry| {
+            if (entry.kind != .system_note) return true;
+        }
+        if (restore_files and countRestorableSnapshotsAfter(self.jobs.edit_snapshots.items, target_snap_idx) > 0) {
+            return true;
+        }
+        return false;
+    }
+
+    /// WAL 内可逆分支切换：校验 target_seq 后追加 `.branch_restore`，重放恢复该分支全部历史与检查点。
+    pub fn restoreBranchToSeq(self: *Session, target_seq: u64) !RestoreBranchResult {
+        try self.state_op_mutex.lock(self.io);
+        defer self.state_op_mutex.unlock(self.io);
+        const l0 = self.allocs.l0;
+
+        if (self.active_wal_path.len == 0 or target_seq == 0) return error.InvalidBranchTarget;
+
+        const recs = try store.WalReader.init(self.active_wal_path).replayRange(self.io, l0, 1, std.math.maxInt(usize));
+        defer store.WalReader.freeReplay(l0, recs);
+
+        if (recs.len == 0 or target_seq > recs[recs.len - 1].seq) return error.InvalidBranchTarget;
+        const active_idxs = try store.computeActiveWalRecordIndices(l0, recs, target_seq);
+        defer l0.free(active_idxs);
+        if (active_idxs.len == 0) return error.InvalidBranchTarget;
+
+        var restored_last_turn_id: u64 = 0;
+        for (active_idxs) |ridx| {
+            if (recs[ridx].turn_id > restored_last_turn_id) restored_last_turn_id = recs[ridx].turn_id;
+        }
+
+        self.branch_generation += 1;
+        const wal_payload = try l0.print("{{\"target_seq\":{d}}}", .{target_seq});
+        defer l0.free(wal_payload);
+        try appendWalWithPayload(self, .branch_restore, restored_last_turn_id, 0, 0, "", wal_payload);
+
+        const last_seq = try self.hydrateHistoryFromWal(self.active_wal_path);
+        if (self.wal) |*w| w.next_seq = last_seq + 1;
+
+        const restore_tag = try l0.print(
+            "<branch_restore target_seq=\"{d}\" new_gen=\"{d}\">Session branch restored to WAL seq {d} (generation {d}). Continue from this restored context.</branch_restore>",
+            .{ target_seq, self.branch_generation, target_seq, self.branch_generation },
+        );
+        defer l0.free(restore_tag);
+        try self.appendL1TailNote(restore_tag);
+
+        var active_turn_count: usize = 0;
+        for (self.history.items) |e| {
+            if (e.kind == .user) active_turn_count += 1;
+        }
+        return .{
+            .restore_seq = target_seq,
+            .new_branch_generation = self.branch_generation,
+            .turn_count = active_turn_count,
+        };
     }
 
     /// 不可变分支分叉：递增 branch_generation、按需从 BlobStore 还原 EditSnapshotRef 文件快照并向 L1 尾部追加 `<branch_fork>`。
@@ -1044,7 +1114,7 @@ pub const Session = struct {
             blob_id_opt = bres.id;
         }
         const wal_payload = try l0.print(
-            "{{\"compaction_seq\":{d},\"mode\":\"{s}\",\"blob_id\":{d},\"before_tokens\":{d},\"after_tokens\":{d},\"kept_recent_tokens\":{d},\"rehydrated_files\":{d}}}",
+            "{{\"compaction_seq\":{d},\"mode\":\"{s}\",\"blob_id\":{d},\"before_tokens\":{d},\"after_tokens\":{d},\"kept_recent_tokens\":{d},\"kept_count\":{d},\"rehydrated_files\":{d}}}",
             .{
                 next_compaction_seq,
                 @tagName(mode),
@@ -1052,6 +1122,7 @@ pub const Session = struct {
                 before_tokens,
                 after_tokens,
                 plan.kept_recent_tokens,
+                self.history.items.len - plan.cut_idx,
                 rehydrated_count,
             },
         );
@@ -1405,9 +1476,42 @@ pub const Session = struct {
         }
     }
 
-    /// 运行时更新全局配置项并可选持久化（受 V3-Model 5 与策略锁约束）。
+    /// 运行时更新全局配置项并可选持久化（受 V3-Model 5 与策略锁约束），同步更新会话运行态配置。
     pub fn setConfigKey(self: *Session, key: []const u8, value: []const u8, persist: bool) !void {
+        const l0 = self.allocs.l0;
         try self.ext.config.setKey(key, value, .cli);
+
+        if (std.mem.eql(u8, key, "model")) {
+            const resolved_id: []const u8 = if (self.lookupModelProfile(self.ext.config.model)) |p|
+                p.api_model_id
+            else
+                self.ext.config.model;
+            const model_dup = try l0.dupe(u8, resolved_id);
+            if (self.owned_model) |old| l0.free(old);
+            self.owned_model = model_dup;
+            self.cfg.model = model_dup;
+            self.syncCapabilitiesFromProfile(true);
+        } else if (std.mem.eql(u8, key, "effort")) {
+            self.cfg.reasoning_effort = null;
+            self.active_effort = if (!self.active_supports_reasoning) .off else self.ext.config.effort;
+        } else if (std.mem.eql(u8, key, "llm.endpoint") or std.mem.eql(u8, key, "provider.base_url")) {
+            const ep_dup = try l0.dupe(u8, self.ext.config.endpoint);
+            if (self.owned_endpoint) |old| l0.free(old);
+            self.owned_endpoint = ep_dup;
+            self.cfg.endpoint_url = ep_dup;
+        } else if (std.mem.eql(u8, key, "llm.api_key") or std.mem.eql(u8, key, "api_key") or std.mem.eql(u8, key, "provider.api_key")) {
+            const key_dup = try l0.dupe(u8, self.ext.config.api_key);
+            if (self.owned_api_key) |old| l0.free(old);
+            self.owned_api_key = key_dup;
+            self.cfg.api_key = key_dup;
+        } else if (std.mem.eql(u8, key, "compaction.enabled")) {
+            self.cfg.compaction_enabled = self.ext.config.compaction_enabled;
+        } else if (std.mem.eql(u8, key, "compaction.reserve_tokens")) {
+            self.cfg.reserve_tokens = self.ext.config.compaction_reserve_tokens;
+        } else if (std.mem.eql(u8, key, "compaction.keep_recent_tokens")) {
+            self.cfg.keep_recent_tokens = self.ext.config.compaction_keep_recent_tokens;
+        }
+
         if (persist) {
             try self.ext.config.saveGlobalConfig(self.io);
         }
@@ -1810,21 +1914,27 @@ pub const Session = struct {
         note: []const u8,
     ) !bool {
         const l0 = self.allocs.l0;
-        self.interact_mutex.lockUncancelable(self.io);
-        defer self.interact_mutex.unlock(self.io);
-        if (self.pending_approval_id == null or self.pending_approval_id.? != approval_id) {
-            return false;
+        var resolved = false;
+        {
+            self.interact_mutex.lockUncancelable(self.io);
+            defer self.interact_mutex.unlock(self.io);
+            if (self.pending_approval_id != null and self.pending_approval_id.? == approval_id) {
+                self.pending_approval_decision = decision;
+                if (self.pending_approval_note.len > 0) {
+                    l0.free(self.pending_approval_note);
+                    self.pending_approval_note = &.{};
+                }
+                if (note.len > 0) {
+                    self.pending_approval_note = try l0.dupe(u8, note);
+                }
+                self.interact_cond.broadcast(self.io);
+                resolved = true;
+            }
         }
-        self.pending_approval_decision = decision;
-        if (self.pending_approval_note.len > 0) {
-            l0.free(self.pending_approval_note);
-            self.pending_approval_note = &.{};
+        if (resolved) {
+            emitEvent(self, .{ .approval_resolved = .{ .approval_id = approval_id, .decision = decision } }) catch {};
         }
-        if (note.len > 0) {
-            self.pending_approval_note = try l0.dupe(u8, note);
-        }
-        self.interact_cond.broadcast(self.io);
-        return true;
+        return resolved;
     }
 
     pub fn resolveQuestion(
@@ -1867,6 +1977,13 @@ pub const Session = struct {
             last_seq = rec.seq;
             bg = rec.branch_generation;
             if (rec.turn_id > max_turn) max_turn = rec.turn_id;
+        }
+
+        const active_idxs = try store.computeActiveWalRecordIndices(l0, recs, std.math.maxInt(u64));
+        defer l0.free(active_idxs);
+
+        for (active_idxs) |ridx| {
+            const rec = recs[ridx];
             if (rec.payload_json.len <= 2) continue;
 
             const parsed = std.json.parseFromSlice(std.json.Value, l0, rec.payload_json, .{ .ignore_unknown_fields = true }) catch continue;
@@ -1907,27 +2024,58 @@ pub const Session = struct {
                     const tname = if (obj.get("name")) |nv| if (nv == .string) nv.string else "" else "";
                     const args_sum = if (obj.get("args_summary")) |sv| if (sv == .string) sv.string else "" else "";
                     const content = if (obj.get("content")) |cv| if (cv == .string) cv.string else "" else "";
+                    const is_err = if (obj.get("is_error")) |ev| if (ev == .bool) ev.bool else false else false;
                     if (tname.len == 0) continue;
-                    try appendToolHistoryAndSegmentWithSummary(self, rec.turn_id, rec.step_idx, rec.call_id, tname, args_sum, content);
+                    try appendToolHistoryAndSegmentWithSummary(self, rec.turn_id, rec.step_idx, rec.call_id, tname, args_sum, is_err, content);
                 },
-                .branch_fork => {
-                    const from_turn: u64 = if (obj.get("from_turn")) |fv|
-                        if (fv == .integer and fv.integer >= 0) @intCast(fv.integer) else rec.turn_id
-                    else
-                        rec.turn_id;
-                    var truncated = false;
-                    while (self.history.items.len > 0 and self.history.items[self.history.items.len - 1].turn_id > from_turn) {
-                        var popped = self.history.pop().?;
-                        freeHistoryEntry(l0, &popped);
-                        truncated = true;
-                    }
-                    if (truncated) {
-                        try rebuildSegmentsFromHistory(self);
+                .compaction_checkpoint => {
+                    const cseq: u64 = if (obj.get("compaction_seq")) |sv| if (sv == .integer and sv.integer >= 0) @intCast(sv.integer) else 0 else 0;
+                    const blob_id: u64 = if (obj.get("blob_id")) |bv| if (bv == .integer and bv.integer >= 0) @intCast(bv.integer) else 0 else 0;
+                    const kept_count_opt: ?usize = if (obj.get("kept_count")) |kv| if (kv == .integer and kv.integer >= 0) @intCast(kv.integer) else null else null;
+                    const kept_tok_raw: u64 = if (obj.get("kept_recent_tokens")) |kv| if (kv == .integer and kv.integer >= 0) @intCast(kv.integer) else self.cfg.keep_recent_tokens else self.cfg.keep_recent_tokens;
+                    const kept_tok: u32 = @intCast(@min(kept_tok_raw, std.math.maxInt(u32)));
+                    self.compaction_count = @max(self.compaction_count, @as(u32, @intCast(@min(cseq, std.math.maxInt(u32)))));
+
+                    if (blob_id > 0 and self.blobs.root_dir.len > 0) {
+                        if (self.blobs.readImmutable(self.io, l0, blob_id) catch null) |handoff| {
+                            var new_history: std.ArrayList(HistoryEntry) = .empty;
+                            var owns_handoff = true;
+                            errdefer {
+                                if (owns_handoff) l0.free(handoff);
+                                new_history.deinit(l0);
+                            }
+                            const handoff_role = try l0.dupe(u8, "user");
+                            errdefer if (owns_handoff) l0.free(handoff_role);
+
+                            var cut_idx = if (kept_count_opt) |kc|
+                                self.history.items.len -| kc
+                            else
+                                computeKeepRecentCutIndex(self.history.items, kept_tok);
+                            while (cut_idx < self.history.items.len and self.history.items[cut_idx].kind == .tool_result) : (cut_idx += 1) {}
+
+                            try new_history.ensureTotalCapacity(l0, 1 + (self.history.items.len - cut_idx));
+                            new_history.appendAssumeCapacity(.{
+                                .turn_id = 0,
+                                .step_idx = 0,
+                                .kind = .system_note,
+                                .role = handoff_role,
+                                .content = handoff,
+                                .blob_id = blob_id,
+                                .est_tokens = estimateTokens(handoff),
+                            });
+                            owns_handoff = false;
+                            new_history.appendSliceAssumeCapacity(self.history.items[cut_idx..]);
+                            for (self.history.items[0..cut_idx]) |*old_e| freeHistoryEntry(l0, old_e);
+                            self.history.deinit(l0);
+                            self.history = new_history;
+                            try rebuildSegmentsFromHistory(self);
+                        }
                     }
                 },
                 else => {},
             }
         }
+        try repairHistoryToolPairing(self);
 
         if (self.history.items.len > 0) {
             try self.turn_checkpoints.append(l0, .{
@@ -1936,7 +2084,7 @@ pub const Session = struct {
                 .edit_snapshot_idx = 0,
             });
             for (self.history.items, 0..) |e, idx| {
-                if (e.turn_id == 0) continue;
+                if (e.turn_id == 0 or e.kind == .system_note) continue;
                 const t_idx: u32 = @intCast(e.turn_id);
                 if (self.turn_checkpoints.items.len > 0 and self.turn_checkpoints.items[self.turn_checkpoints.items.len - 1].turn_idx == t_idx) {
                     self.turn_checkpoints.items[self.turn_checkpoints.items.len - 1].msg_count = idx + 1;
@@ -1965,10 +2113,16 @@ pub const Session = struct {
         defer self.state_op_mutex.unlock(self.io);
 
         if (self.active_wal_path.len > 0 and std.mem.eql(u8, self.active_wal_path, target_wal_path)) {
+            resetPerSessionRuntimeState(self);
             const last_seq = try self.hydrateHistoryFromWal(self.active_wal_path);
             if (self.wal) |*w| w.next_seq = last_seq + 1;
+            var summary = try store.WalReader.init(self.active_wal_path).summarizeReplay(self.io, l0);
+            defer summary.deinit(l0);
+            try populateUnknownCallsFromWal(self, self.active_wal_path, &summary);
             return;
         }
+
+        try std.Io.Dir.cwd().access(self.io, target_wal_path, .{});
 
         const new_lock = try l0.print("{s}.lock", .{target_wal_path});
         defer l0.free(new_lock);
@@ -1994,8 +2148,12 @@ pub const Session = struct {
         self.active_wal_path = next_path_dup;
         self.auto_remove_empty_wal = false;
 
+        resetPerSessionRuntimeState(self);
         const last_seq = try self.hydrateHistoryFromWal(self.active_wal_path);
         if (self.wal) |*w| w.next_seq = last_seq + 1;
+        var summary = try store.WalReader.init(self.active_wal_path).summarizeReplay(self.io, l0);
+        defer summary.deinit(l0);
+        try populateUnknownCallsFromWal(self, self.active_wal_path, &summary);
     }
 
     pub fn startNewSessionWal(self: *Session) !void {
@@ -2015,6 +2173,7 @@ pub const Session = struct {
         }
         self.segments.deinit(l0);
         self.segments = mem_mod.SegmentStore.init();
+        resetPerSessionRuntimeState(self);
         self.next_turn_id = 1;
         self.branch_generation = 0;
 
@@ -2082,6 +2241,25 @@ pub const Session = struct {
             try std.json.Stringify.encodeJsonString(prompt, .{}, &w.writer);
             try w.writer.print(",\"edited_files_after\":{d}}}", .{edited_after});
         }
+        try w.writer.writeAll("],\"branches\":[");
+        if (self.active_wal_path.len > 0) {
+            if (store.WalReader.init(self.active_wal_path).replayRange(self.io, alloc, 1, std.math.maxInt(usize))) |recs| {
+                defer store.WalReader.freeReplay(alloc, recs);
+                if (store.collectRestorableBranches(alloc, recs)) |branches| {
+                    defer store.freeRestorableBranches(alloc, branches);
+                    for (branches, 0..) |b, bidx| {
+                        if (bidx > 0) try w.writer.writeByte(',');
+                        try w.writer.print("{{\"restore_seq\":{d},\"branch_generation\":{d},\"turn_count\":{d},\"prompt\":", .{
+                            b.restore_seq,
+                            b.branch_generation,
+                            b.turn_count,
+                        });
+                        try std.json.Stringify.encodeJsonString(b.prompt, .{}, &w.writer);
+                        try w.writer.writeByte('}');
+                    }
+                } else |_| {}
+            } else |_| {}
+        }
         try w.writer.writeAll("]}");
         return w.toOwnedSlice();
     }
@@ -2109,7 +2287,12 @@ pub const Session = struct {
 
         try w.writer.writeAll("{\"resumed\":true,\"session_id\":");
         try std.json.Stringify.encodeJsonString(stem, .{}, &w.writer);
-        try w.writer.print(",\"branch_generation\":{d},\"messages\":", .{self.branch_generation});
+        try w.writer.print(",\"branch_generation\":{d},\"unknown_calls\":[", .{self.branch_generation});
+        for (self.unknown_calls.items, 0..) |cid, idx| {
+            if (idx > 0) try w.writer.writeByte(',');
+            try std.json.Stringify.encodeJsonString(cid, .{}, &w.writer);
+        }
+        try w.writer.writeAll("],\"messages\":");
         try writeTranscriptMessagesJson(self.history.items, &w.writer);
         try w.writer.writeByte('}');
         return w.toOwnedSlice();
@@ -2117,6 +2300,44 @@ pub const Session = struct {
 };
 
 // ════════════════ § 2 内部调度、L0/L1/WAL/压缩实现与全面测试 ════════════════
+
+fn resetPerSessionRuntimeState(self: *Session) void {
+    const l0 = self.allocs.l0;
+    for (self.unknown_calls.items) |cid| l0.free(cid);
+    self.unknown_calls.clearRetainingCapacity();
+    for (self.unknown_meta.items) |m| l0.free(m.call_id);
+    self.unknown_meta.clearRetainingCapacity();
+    for (self.active_skills.items) |sk| l0.free(sk);
+    self.active_skills.clearRetainingCapacity();
+    var sat_it = self.session_allowed_tools.iterator();
+    while (sat_it.next()) |e| l0.free(e.key_ptr.*);
+    self.session_allowed_tools.clearRetainingCapacity();
+    self.jobs.clearSessionTracking();
+}
+
+fn populateUnknownCallsFromWal(self: *Session, wal_path: []const u8, summary: *const store.WalReplaySummary) !void {
+    if (summary.unknown_calls.len == 0) return;
+    const l0 = self.allocs.l0;
+    const all_recs = try store.WalReader.init(wal_path).replayRange(self.io, l0, 1, std.math.maxInt(usize));
+    defer store.WalReader.freeReplay(l0, all_recs);
+    for (summary.unknown_calls) |cid| {
+        try self.unknown_calls.append(l0, try l0.dupe(u8, cid));
+        var matched_meta: UnknownCallMeta = .{
+            .branch_generation = self.branch_generation,
+            .turn_id = self.next_turn_id,
+            .step_idx = 0,
+            .call_id = try l0.dupe(u8, cid),
+        };
+        for (all_recs) |rec| {
+            if (rec.kind == .tool_dispatched and std.mem.eql(u8, rec.call_id, cid)) {
+                matched_meta.branch_generation = rec.branch_generation;
+                matched_meta.turn_id = rec.turn_id;
+                matched_meta.step_idx = rec.step_idx;
+            }
+        }
+        try self.unknown_meta.append(l0, matched_meta);
+    }
+}
 
 fn countRestorableSnapshotsAfter(snaps: []const tools.EditSnapshotRef, start_idx: usize) usize {
     if (start_idx >= snaps.len) return 0;
@@ -2140,6 +2361,10 @@ fn writeTranscriptMessagesJson(history: []const HistoryEntry, writer: *std.Io.Wr
     var acc_bytes: usize = 512;
     while (start_idx > 0) {
         const e = history[start_idx - 1];
+        if (e.kind == .system_note) {
+            start_idx -= 1;
+            continue;
+        }
         const est_row_bytes = e.content.len + e.tool_name.len + e.tool_args_summary.len + 96;
         if (start_idx < history.len and acc_bytes + est_row_bytes > Session.max_export_transcript_bytes) {
             break;
@@ -2158,6 +2383,7 @@ fn writeTranscriptMessagesJson(history: []const HistoryEntry, writer: *std.Io.Wr
         wrote_any = true;
     }
     for (history[start_idx..]) |e| {
+        if (e.kind == .system_note) continue;
         if (wrote_any) try writer.writeByte(',');
         wrote_any = true;
         const role_s: []const u8 = switch (e.kind) {
@@ -2173,6 +2399,9 @@ fn writeTranscriptMessagesJson(history: []const HistoryEntry, writer: *std.Io.Wr
         if (e.tool_args_summary.len > 0) {
             try writer.writeAll(",\"args_summary\":");
             try std.json.Stringify.encodeJsonString(e.tool_args_summary, .{}, writer);
+        }
+        if (e.kind == .tool_result) {
+            try writer.print(",\"is_error\":{}", .{e.tool_is_error});
         }
         try writer.writeAll(",\"content\":");
         try std.json.Stringify.encodeJsonString(e.content, .{}, writer);
@@ -2238,6 +2467,7 @@ const HistoryEntry = struct {
     tool_name: []u8 = &.{},
     tool_args_summary: []u8 = &.{},
     tool_calls_json: []u8 = &.{},
+    tool_is_error: bool = false,
     blob_id: ?u64 = null,
     pruned: bool = false,
     est_tokens: usize = 0,
@@ -2296,6 +2526,7 @@ fn cloneHistoryEntry(l0: std.mem.Allocator, src: HistoryEntry) !HistoryEntry {
         .tool_name = tname,
         .tool_args_summary = args_sum,
         .tool_calls_json = tc_json,
+        .tool_is_error = src.tool_is_error,
         .blob_id = src.blob_id,
         .pruned = src.pruned,
         .est_tokens = src.est_tokens,
@@ -3111,20 +3342,27 @@ fn awaitInteractiveApproval(
     return .{ .allowed = false, .note = note_copy };
 }
 
+const DeferredToolWal = struct {
+    call_id: []const u8,
+    payload: []const u8,
+};
+
 fn handleAskUserQuestionTool(
     self: *Session,
     l2: std.mem.Allocator,
     turn_id: u64,
     step_idx: u32,
-    eff_attempt: u64,
     call_id: []const u8,
     args_json: []const u8,
+    pre_committed: *std.ArrayList(DeferredToolWal),
 ) !void {
     const l0 = self.allocs.l0;
     const parsed = std.json.parseFromSlice(std.json.Value, l2, args_json, .{ .ignore_unknown_fields = true }) catch {
         const msg = "[MALFORMED_TOOL_CALL] invalid JSON for ask_user_question";
+        const err_payload = try makeToolCommittedPayload(l2, true, "ask_user_question", "", true, msg);
+        try pre_committed.append(l2, .{ .call_id = call_id, .payload = err_payload });
         try emitEvent(self, .{ .tool_end = .{ .call_id = call_id, .name = "ask_user_question", .content = msg, .is_error = true } });
-        try appendToolHistoryAndSegment(self, turn_id, step_idx, call_id, "ask_user_question", msg);
+        try appendToolHistoryAndSegmentWithSummary(self, turn_id, step_idx, call_id, "ask_user_question", "", true, msg);
         return;
     };
     defer parsed.deinit();
@@ -3141,9 +3379,11 @@ fn handleAskUserQuestionTool(
             multi_select = mv.bool;
         };
         if (parsed.value.object.get("options")) |ov| if (ov == .array) {
-            for (ov.array.items, 0..) |item, idx| {
+            var wrote_opt = false;
+            for (ov.array.items) |item| {
                 if (item != .string) continue;
-                if (idx > 0) try opts_writer.writer.writeByte(',');
+                if (wrote_opt) try opts_writer.writer.writeByte(',');
+                wrote_opt = true;
                 try std.json.Stringify.encodeJsonString(item.string, .{}, &opts_writer.writer);
             }
         };
@@ -3192,7 +3432,7 @@ fn handleAskUserQuestionTool(
 
     const reply = try l2.print("User response: {s}", .{final_answer});
     const q_wal_payload = try makeToolCommittedPayload(l2, true, "ask_user_question", "", false, reply);
-    try appendWalWithPayload(self, .tool_committed, turn_id, step_idx, eff_attempt, call_id, q_wal_payload);
+    try pre_committed.append(l2, .{ .call_id = call_id, .payload = q_wal_payload });
     try emitEvent(self, .{ .tool_end = .{
         .call_id = call_id,
         .name = "ask_user_question",
@@ -3693,6 +3933,7 @@ fn runModelStep(
         try send_parts.append(l2, .{ .raw_json = seg.buf[0..seg.len] });
     }
     const tail_json = try buildChatTailJson(l2, self);
+    var http_err_detail: []u8 = &.{};
 
     const stats = llm.streamChat(
         self.io,
@@ -3706,7 +3947,10 @@ fn runModelStep(
             .parts = send_parts.items,
             .tools_json = self.l0_tools_json,
             .tail_json = tail_json,
-            .opts = .{ .cancel_flag = &self.interrupted },
+            .opts = .{
+                .cancel_flag = &self.interrupted,
+                .err_detail = &http_err_detail,
+            },
         },
         attempt_id,
         StepCollector.onDelta,
@@ -3721,7 +3965,8 @@ fn runModelStep(
             try emitEvent(self, .{ .context_overflow = .{ .context_tokens = self.estimateTotalTokens() } });
         }
         emitted_done.* = true;
-        try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = false, .err_msg = @errorName(err) } });
+        const err_text = if (http_err_detail.len > 0) http_err_detail else @errorName(err);
+        try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = false, .err_msg = err_text } });
         return null;
     };
 
@@ -3793,7 +4038,10 @@ fn recordToolRejection(
     effective_args: []const u8,
     err_msg: []const u8,
     step_outcomes: *std.ArrayList(StepToolDigest),
+    pre_committed: *std.ArrayList(DeferredToolWal),
 ) !void {
+    const payload = try makeToolCommittedPayload(l2, true, name, args_summary, true, err_msg);
+    try pre_committed.append(l2, .{ .call_id = call_id, .payload = payload });
     try emitEvent(self, .{ .tool_end = .{
         .call_id = call_id,
         .name = name,
@@ -3801,7 +4049,7 @@ fn recordToolRejection(
         .content = err_msg,
         .is_error = true,
     } });
-    try appendToolHistoryAndSegmentWithSummary(self, turn_id, step_idx, call_id, name, args_summary, err_msg);
+    try appendToolHistoryAndSegmentWithSummary(self, turn_id, step_idx, call_id, name, args_summary, true, err_msg);
     try step_outcomes.append(l2, .{ .name = name, .args_json = effective_args, .is_error = true });
 }
 
@@ -3835,6 +4083,7 @@ fn executeToolBatch(
         is_read_only: bool,
     };
     var approved: std.ArrayList(ApprovedCall) = .empty;
+    var pre_committed: std.ArrayList(DeferredToolWal) = .empty;
     var step_outcomes: std.ArrayList(StepToolDigest) = .empty;
     var has_side_effect = false;
 
@@ -3845,7 +4094,7 @@ fn executeToolBatch(
         // 1. 畸形 tool_call JSON 自愈回灌（不中止整轮、不派发副作用）
         if (try validateToolCallArgsJson(l2, tc.name, tc.args.items)) |malformed_msg| {
             step_had_malformed = true;
-            try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, tc.args.items, malformed_msg, &step_outcomes);
+            try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, tc.args.items, malformed_msg, &step_outcomes, &pre_committed);
             continue;
         }
 
@@ -3857,13 +4106,13 @@ fn executeToolBatch(
             self.ext.evalRuleHook(.pre_tool, .{ .tool_name = tc.name, .args_json = effective_args });
         switch (decision) {
             .deny => |reason| {
-                try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, effective_args, reason, &step_outcomes);
+                try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, effective_args, reason, &step_outcomes, &pre_committed);
                 continue;
             },
             .modify => |new_args| {
                 if (try validateToolCallArgsJson(l2, tc.name, new_args)) |mod_err| {
                     step_had_malformed = true;
-                    try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, new_args, mod_err, &step_outcomes);
+                    try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, new_args, mod_err, &step_outcomes, &pre_committed);
                     continue;
                 }
                 effective_args = new_args;
@@ -3877,13 +4126,13 @@ fn executeToolBatch(
 
         // 3. Durable outcome_unknown 恢复期阻塞（冲突/写入类操作必须先对账）
         if (self.checkToolDispatchBlocked(tc.name)) |blocked_msg| {
-            try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, effective_args, blocked_msg, &step_outcomes);
+            try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, effective_args, blocked_msg, &step_outcomes, &pre_committed);
             continue;
         }
 
         // 3b. ask_user_question 交互问答工具
         if (std.mem.eql(u8, tc.name, "ask_user_question")) {
-            try handleAskUserQuestionTool(self, l2, turn_id, step_idx, eff_attempt, tc.id, effective_args);
+            try handleAskUserQuestionTool(self, l2, turn_id, step_idx, tc.id, effective_args, &pre_committed);
             valid_non_error_count += 1;
             continue;
         }
@@ -3904,7 +4153,7 @@ fn executeToolBatch(
                     try l2.print("[POLICY_DENIED] {s}: {s}", .{ tc.name, wait_res.note })
                 else
                     try l2.print("[POLICY_DENIED] {s} rejected ({s})", .{ tc.name, verdict.reason });
-                try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, effective_args, denied_msg, &step_outcomes);
+                try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, effective_args, denied_msg, &step_outcomes, &pre_committed);
                 continue;
             }
         }
@@ -3923,7 +4172,12 @@ fn executeToolBatch(
     }
 
     if (approved.items.len == 0) {
-        appendWalWithPayload(self, .step_assistant, turn_id, step_idx, eff_attempt, "", step_asst_payload) catch |err| {
+        var zero_batch: std.ArrayList(store.WalRecord) = .empty;
+        try zero_batch.append(l2, makeWalRecord(self, .step_assistant, turn_id, step_idx, eff_attempt, "", step_asst_payload));
+        for (pre_committed.items) |pc| {
+            try zero_batch.append(l2, makeWalRecord(self, .tool_committed, turn_id, step_idx, eff_attempt, pc.call_id, pc.payload));
+        }
+        appendWalBatch(self, zero_batch.items) catch |err| {
             emitted_done.* = true;
             try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = false, .err_msg = @errorName(err) } });
             return err;
@@ -3959,6 +4213,9 @@ fn executeToolBatch(
         if (!has_side_effect) {
             try post_batch.append(l2, makeWalRecord(self, .step_assistant, turn_id, step_idx, eff_attempt, "", step_asst_payload));
         }
+        for (pre_committed.items) |pc| {
+            try post_batch.append(l2, makeWalRecord(self, .tool_committed, turn_id, step_idx, eff_attempt, pc.call_id, pc.payload));
+        }
         const matched = try l2.alloc(struct { sum: []const u8, args: []const u8 }, results.len);
         for (results, 0..) |res, ri| {
             var args_sum: []const u8 = "";
@@ -3989,7 +4246,7 @@ fn executeToolBatch(
                 .content = res.content,
                 .is_error = res.is_error,
             } });
-            try appendToolHistoryAndSegmentWithSummary(self, turn_id, step_idx, res.call_id, res.name, m.sum, res.content);
+            try appendToolHistoryAndSegmentWithSummary(self, turn_id, step_idx, res.call_id, res.name, m.sum, res.is_error, res.content);
             try step_outcomes.append(l2, .{ .name = res.name, .args_json = m.args, .is_error = res.is_error });
 
             if (res.is_error and std.mem.startsWith(u8, res.content, "[MALFORMED_TOOL_CALL")) {
@@ -4245,25 +4502,17 @@ fn buildChatTailJson(l2: std.mem.Allocator, self: *const Session) ![]u8 {
         try w.writer.writeAll(",\"reasoning_effort\":");
         try std.json.Stringify.encodeJsonString(eff, .{}, &w.writer);
     }
-    const emit_thinking = reasoning_active and self.cfg.enable_thinking != null;
-    if (eff_opt != null or emit_thinking or (reasoning_active and self.cfg.preserve_thinking != null)) {
+    const emit_thinking = reasoning_active and (self.cfg.enable_thinking != null or self.cfg.preserve_thinking != null);
+    if (emit_thinking) {
         try w.writer.writeAll(",\"chat_template_kwargs\":{");
         var first = true;
-        if (eff_opt) |eff| {
-            try w.writer.writeAll("\"reasoning_effort\":");
-            try std.json.Stringify.encodeJsonString(eff, .{}, &w.writer);
+        if (self.cfg.enable_thinking) |et| {
+            try w.writer.print("\"enable_thinking\":{}", .{et});
             first = false;
         }
-        if (reasoning_active) {
-            if (self.cfg.enable_thinking) |et| {
-                if (!first) try w.writer.writeByte(',');
-                try w.writer.print("\"enable_thinking\":{}", .{et});
-                first = false;
-            }
-            if (self.cfg.preserve_thinking) |pt| {
-                if (!first) try w.writer.writeByte(',');
-                try w.writer.print("\"preserve_thinking\":{}", .{pt});
-            }
+        if (self.cfg.preserve_thinking) |pt| {
+            if (!first) try w.writer.writeByte(',');
+            try w.writer.print("\"preserve_thinking\":{}", .{pt});
         }
         try w.writer.writeByte('}');
     }
@@ -4278,6 +4527,7 @@ fn appendToolHistoryAndSegmentWithSummary(
     call_id: []const u8,
     tool_name: []const u8,
     args_summary: []const u8,
+    is_error: bool,
     content: []const u8,
 ) !void {
     const l0 = self.allocs.l0;
@@ -4290,6 +4540,7 @@ fn appendToolHistoryAndSegmentWithSummary(
         .tool_call_id = try l0.dupe(u8, call_id),
         .tool_name = try l0.dupe(u8, tool_name),
         .tool_args_summary = if (args_summary.len > 0) try l0.dupe(u8, args_summary) else &.{},
+        .tool_is_error = is_error,
         .est_tokens = estimateTokens(content),
     });
     try appendSerializedHistoryEntry(&self.segments, l0, &self.history.items[self.history.items.len - 1]);
@@ -4303,7 +4554,7 @@ fn appendToolHistoryAndSegment(
     tool_name: []const u8,
     content: []const u8,
 ) !void {
-    return appendToolHistoryAndSegmentWithSummary(self, turn_id, step_idx, call_id, tool_name, "", content);
+    return appendToolHistoryAndSegmentWithSummary(self, turn_id, step_idx, call_id, tool_name, "", false, content);
 }
 
 fn serializeToolCallsArray(l0: std.mem.Allocator, calls: []const CollectedCall) ![]u8 {
@@ -4368,6 +4619,142 @@ fn rebuildSegmentsFromHistory(self: *Session) !void {
     var old = self.segments;
     self.segments = fresh;
     old.deinit(l0);
+}
+
+fn repairHistoryToolPairing(self: *Session) !void {
+    const l0 = self.allocs.l0;
+    const old_items = self.history.items;
+    var repaired: std.ArrayList(HistoryEntry) = .empty;
+    errdefer {
+        for (repaired.items) |*e| freeHistoryEntry(l0, e);
+        repaired.deinit(l0);
+    }
+
+    var changed = false;
+    var i: usize = 0;
+    while (i < old_items.len) {
+        const entry = old_items[i];
+        if (entry.kind == .tool_result) {
+            changed = true;
+            i += 1;
+            continue;
+        }
+
+        const cloned = try cloneHistoryEntry(l0, entry);
+        repaired.append(l0, cloned) catch |err| {
+            var tmp = cloned;
+            freeHistoryEntry(l0, &tmp);
+            return err;
+        };
+        i += 1;
+
+        if (entry.kind != .assistant or entry.tool_calls_json.len == 0) continue;
+
+        const parsed_opt: ?std.json.Parsed(std.json.Value) = std.json.parseFromSlice(
+            std.json.Value,
+            l0,
+            entry.tool_calls_json,
+            .{ .ignore_unknown_fields = true },
+        ) catch null;
+        defer if (parsed_opt) |*p| p.deinit();
+
+        const TcNeed = struct { id: []const u8, name: []const u8 };
+        var needed: std.ArrayList(TcNeed) = .empty;
+        defer needed.deinit(l0);
+
+        if (parsed_opt) |p| {
+            if (p.value == .array) {
+                for (p.value.array.items) |tc_val| {
+                    if (tc_val != .object) continue;
+                    const id_v = tc_val.object.get("id") orelse continue;
+                    if (id_v != .string or id_v.string.len == 0) continue;
+                    var fn_name: []const u8 = "tool";
+                    if (tc_val.object.get("function")) |fv| {
+                        if (fv == .object) {
+                            if (fv.object.get("name")) |nv| if (nv == .string and nv.string.len > 0) {
+                                fn_name = nv.string;
+                            };
+                        }
+                    }
+                    try needed.append(l0, .{ .id = id_v.string, .name = fn_name });
+                }
+            }
+        }
+
+        var matched_ids: std.ArrayList([]const u8) = .empty;
+        defer matched_ids.deinit(l0);
+        while (i < old_items.len and old_items[i].kind == .tool_result) : (i += 1) {
+            const tr = old_items[i];
+            var belongs = false;
+            for (needed.items) |nd| {
+                if (std.mem.eql(u8, nd.id, tr.tool_call_id)) {
+                    belongs = true;
+                    break;
+                }
+            }
+            var already = false;
+            for (matched_ids.items) |mid| {
+                if (std.mem.eql(u8, mid, tr.tool_call_id)) {
+                    already = true;
+                    break;
+                }
+            }
+            if (!belongs or already) {
+                changed = true;
+                continue;
+            }
+            try matched_ids.append(l0, tr.tool_call_id);
+            const tr_cloned = try cloneHistoryEntry(l0, tr);
+            repaired.append(l0, tr_cloned) catch |err| {
+                var tmp = tr_cloned;
+                freeHistoryEntry(l0, &tmp);
+                return err;
+            };
+        }
+
+        const synthetic_msg = "[tool call interrupted or rejected before WAL commit]";
+        for (needed.items) |nd| {
+            var found = false;
+            for (matched_ids.items) |mid| {
+                if (std.mem.eql(u8, mid, nd.id)) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                changed = true;
+                const role_d = try l0.dupe(u8, "tool");
+                errdefer l0.free(role_d);
+                const content_d = try l0.dupe(u8, synthetic_msg);
+                errdefer l0.free(content_d);
+                const cid_d = try l0.dupe(u8, nd.id);
+                errdefer l0.free(cid_d);
+                const tname_d = try l0.dupe(u8, nd.name);
+                errdefer l0.free(tname_d);
+                try repaired.append(l0, .{
+                    .turn_id = entry.turn_id,
+                    .step_idx = entry.step_idx,
+                    .kind = .tool_result,
+                    .role = role_d,
+                    .content = content_d,
+                    .tool_call_id = cid_d,
+                    .tool_name = tname_d,
+                    .est_tokens = estimateTokens(synthetic_msg),
+                });
+            }
+        }
+    }
+
+    if (!changed) {
+        for (repaired.items) |*e| freeHistoryEntry(l0, e);
+        repaired.deinit(l0);
+        return;
+    }
+
+    for (self.history.items) |*e| freeHistoryEntry(l0, e);
+    self.history.deinit(l0);
+    self.history = repaired;
+    try rebuildSegmentsFromHistory(self);
 }
 
 fn estimateTokens(bytes: []const u8) usize {
@@ -5824,16 +6211,18 @@ test "provider discovery, model switching, max_tokens clamp, and reasoning gatin
     try std.testing.expect(std.mem.startsWith(u8, mock.captured_paths.items[0], "GET "));
     try std.testing.expectEqualStrings("Bearer sk-test-1234", mock.captured_auths.items[0]);
 
-    // Turn 1 (gpt-4o-reason): max_tokens clamped to 2048, reasoning_effort = "high"
+    // Turn 1 (gpt-4o-reason): max_tokens clamped to 2048, reasoning_effort = "high", chat_template_kwargs omitted by default
     const body1 = mock.captured_bodies.items[1];
     try std.testing.expect(std.mem.indexOf(u8, body1, "\"max_tokens\":2048") != null);
     try std.testing.expect(std.mem.indexOf(u8, body1, "\"reasoning_effort\":\"high\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body1, "chat_template_kwargs") == null);
 
     // Turn 2 (plain-chat): max_tokens clamped to 1024, reasoning_effort omitted!
     const body2 = mock.captured_bodies.items[2];
     try std.testing.expect(std.mem.indexOf(u8, body2, "\"max_tokens\":1024") != null);
     try std.testing.expect(std.mem.indexOf(u8, body2, "reasoning_effort") == null);
     try std.testing.expect(std.mem.indexOf(u8, body2, "enable_thinking") == null);
+    try std.testing.expect(std.mem.indexOf(u8, body2, "chat_template_kwargs") == null);
 }
 
 test "listWorkspaceFilesJson and expandAtReferences inject skills and workspace files without mutating L0" {
@@ -5958,7 +6347,7 @@ test "Session hydrateHistoryFromWal, switchToWal, startNewSessionWal, and export
         defer w.deinit(io);
         _ = try w.appendBatchFsync(io, gpa, &.{
             .{ .seq = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"fix build\"}" },
-            .{ .seq = 0, .kind = .step_assistant, .turn_id = 1, .payload_json = "{\"content\":\"checking...\"}" },
+            .{ .seq = 0, .kind = .step_assistant, .turn_id = 1, .payload_json = "{\"content\":\"checking...\",\"tool_calls_json\":\"[{\\\"id\\\":\\\"c1\\\",\\\"type\\\":\\\"function\\\",\\\"function\\\":{\\\"name\\\":\\\"read\\\",\\\"arguments\\\":\\\"{}\\\"}}]\"}" },
             .{ .seq = 0, .kind = .tool_committed, .turn_id = 1, .call_id = "c1", .payload_json = "{\"read_only\":true,\"name\":\"read\",\"is_error\":false,\"content\":\"ok\"}" },
             .{ .seq = 0, .kind = .step_assistant, .turn_id = 1, .payload_json = "{\"content\":\"Build fixed.\"}" },
         });
@@ -6851,12 +7240,13 @@ test "exportTurnCheckpointsJson and rewindToTurnWithFiles capture rewound_prompt
     defer gpa.free(restored_bytes);
     try std.testing.expectEqualStrings("v0\n", restored_bytes);
 
-    // Truncated transcript messages preserve turn 1 and exclude turn 2
+    // Truncated transcript messages preserve turn 1, exclude turn 2, and omit internal .system_note tags
     const msgs_json = try sess.exportTranscriptMessagesJson(gpa);
     defer gpa.free(msgs_json);
     try std.testing.expect(std.mem.indexOf(u8, msgs_json, "first prompt") != null);
     try std.testing.expect(std.mem.indexOf(u8, msgs_json, "first reply") != null);
     try std.testing.expect(std.mem.indexOf(u8, msgs_json, "second prompt to edit file") == null);
+    try std.testing.expect(std.mem.indexOf(u8, msgs_json, "<branch_fork") == null);
 
     // 4. Subsequent rewind to turn 0 captures turn 1's prompt
     const rw0 = try sess.rewindToTurnWithFiles(0, false);
@@ -6910,7 +7300,328 @@ test "hydrateHistoryFromWal honors branch_fork records and discards rewound turn
 
     const turns_json = try sess.exportTurnCheckpointsJson(gpa);
     defer gpa.free(turns_json);
-    try std.testing.expect(std.mem.indexOf(u8, turns_json, "keep turn 1") != null);
-    try std.testing.expect(std.mem.indexOf(u8, turns_json, "new branch turn 3") != null);
-    try std.testing.expect(std.mem.indexOf(u8, turns_json, "abandoned turn 2") == null);
+    const parsed_turns = try std.json.parseFromSlice(std.json.Value, gpa, turns_json, .{});
+    defer parsed_turns.deinit();
+    const turns_arr = parsed_turns.value.object.get("turns").?.array.items;
+    var saw_turn1 = false;
+    var saw_turn3 = false;
+    var saw_abandoned_in_turns = false;
+    for (turns_arr) |item| {
+        const pr = item.object.get("prompt").?.string;
+        if (std.mem.eql(u8, pr, "keep turn 1")) saw_turn1 = true;
+        if (std.mem.eql(u8, pr, "new branch turn 3")) saw_turn3 = true;
+        if (std.mem.eql(u8, pr, "abandoned turn 2")) saw_abandoned_in_turns = true;
+    }
+    try std.testing.expect(saw_turn1);
+    try std.testing.expect(saw_turn3);
+    try std.testing.expect(!saw_abandoned_in_turns);
+
+    const branches_arr = parsed_turns.value.object.get("branches").?.array.items;
+    var saw_abandoned_in_branches = false;
+    for (branches_arr) |item| {
+        const pr = item.object.get("prompt").?.string;
+        if (std.mem.eql(u8, pr, "abandoned turn 2")) saw_abandoned_in_branches = true;
+    }
+    try std.testing.expect(saw_abandoned_in_branches);
+}
+
+test "buildChatTailJson, rejected tool WAL order, replay repair, and switchToWal missing check" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, ".", true, .{});
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    // 1. buildChatTailJson: omits chat_template_kwargs unless enable_thinking or preserve_thinking is configured
+    {
+        const s1 = try Session.create(&allocs, io, .{ .reasoning_effort = "medium" }, &ext, &reg);
+        defer s1.deinit();
+        s1.active_supports_reasoning = true;
+        s1.active_effort = .medium;
+        const t1 = try buildChatTailJson(gpa, s1);
+        defer gpa.free(t1);
+        try std.testing.expect(std.mem.indexOf(u8, t1, "\"reasoning_effort\":\"medium\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, t1, "chat_template_kwargs") == null);
+
+        const s2 = try Session.create(&allocs, io, .{ .enable_thinking = true, .preserve_thinking = false }, &ext, &reg);
+        defer s2.deinit();
+        s2.active_supports_reasoning = true;
+        s2.active_effort = .high;
+        const t2 = try buildChatTailJson(gpa, s2);
+        defer gpa.free(t2);
+        try std.testing.expect(std.mem.indexOf(u8, t2, "\"chat_template_kwargs\":{\"enable_thinking\":true,\"preserve_thinking\":false}") != null);
+    }
+
+    // 2. executeToolBatch writes step_assistant BEFORE rejected tool_committed in WAL
+    const rej_wal = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "rej.wal" });
+    defer gpa.free(rej_wal);
+    {
+        const sess = try Session.create(&allocs, io, .{ .wal_path = rej_wal }, &ext, &reg);
+        defer sess.deinit();
+        const asst_payload = try makeStepAssistantPayload(gpa, "", "[{\"id\":\"call_mal\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{bad\"}}]");
+        defer gpa.free(asst_payload);
+        var calls = [_]CollectedCall{.{ .index = 0, .id = "call_mal", .name = "bash", .args = .empty }};
+        try calls[0].args.appendSlice(gpa, "{bad");
+        defer calls[0].args.deinit(gpa);
+        var emitted_done = false;
+        var arena_inst: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_inst.deinit();
+        _ = try executeToolBatch(sess, arena_inst.allocator(), 1, 0, 1, asst_payload, &calls, &emitted_done);
+
+        const recs = try store.WalReader.init(rej_wal).replayRange(io, gpa, 1, 16);
+        defer store.WalReader.freeReplay(gpa, recs);
+        try std.testing.expectEqual(@as(usize, 2), recs.len);
+        try std.testing.expectEqual(store.WalRecordKind.step_assistant, recs[0].kind);
+        try std.testing.expectEqual(store.WalRecordKind.tool_committed, recs[1].kind);
+        try std.testing.expectEqualStrings("call_mal", recs[1].call_id);
+    }
+
+    // 3. Replaying legacy WAL with dangling assistant tool_calls synthesizes tool_result and pairs segments
+    const legacy_wal = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "legacy_dangling.wal" });
+    defer gpa.free(legacy_wal);
+    {
+        var w = try store.WalWriter.open(io, legacy_wal);
+        defer w.deinit(io);
+        _ = try w.appendBatchFsync(io, gpa, &.{
+            .{ .seq = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"run command\"}" },
+            .{ .seq = 0, .kind = .step_assistant, .turn_id = 1, .step_idx = 0, .payload_json = "{\"content\":\"\",\"tool_calls_json\":\"[{\\\"id\\\":\\\"call_miss\\\",\\\"type\\\":\\\"function\\\",\\\"function\\\":{\\\"name\\\":\\\"bash\\\",\\\"arguments\\\":\\\"{}\\\"}}]\"}" },
+            .{ .seq = 0, .kind = .step_assistant, .turn_id = 1, .step_idx = 1, .payload_json = "{\"content\":\"recovered\"}" },
+        });
+    }
+    {
+        const sess = try Session.create(&allocs, io, .{}, &ext, &reg);
+        defer sess.deinit();
+        try sess.switchToWal(legacy_wal);
+        try std.testing.expectEqual(@as(usize, 4), sess.history.items.len);
+        try std.testing.expectEqual(HistoryEntryKind.tool_result, sess.history.items[2].kind);
+        try std.testing.expectEqualStrings("call_miss", sess.history.items[2].tool_call_id);
+        try std.testing.expectEqualStrings("bash", sess.history.items[2].tool_name);
+        try std.testing.expect(sess.segments.segs.items.len >= 1);
+        var found_repaired_seg = false;
+        for (sess.segments.segs.items) |seg| {
+            if (std.mem.indexOf(u8, seg.buf[0..seg.len], "\"tool_call_id\":\"call_miss\"") != null) {
+                found_repaired_seg = true;
+                break;
+            }
+        }
+        try std.testing.expect(found_repaired_seg);
+
+        // 4. switchToWal on nonexistent path returns FileNotFound without creating .wal or .lock
+        const missing_wal = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "does_not_exist.wal" });
+        defer gpa.free(missing_wal);
+        try std.testing.expectError(error.FileNotFound, sess.switchToWal(missing_wal));
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, missing_wal, .{}));
+    }
+}
+
+test "restoreBranchToSeq restores abandoned WAL turns, hides <branch_restore> tag, and hasRewindEffect guards no-ops" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const sdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "restore_branch_dir" });
+    defer gpa.free(sdir);
+    try std.Io.Dir.cwd().createDirPath(io, sdir);
+
+    const wal_p = try std.fs.path.join(gpa, &.{ sdir, "s_950_1.wal" });
+    defer gpa.free(wal_p);
+    {
+        var w = try store.WalWriter.open(io, wal_p);
+        defer w.deinit(io);
+        _ = try w.appendBatchFsync(io, gpa, &.{
+            .{ .seq = 0, .branch_generation = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"turn one\"}" },
+            .{ .seq = 0, .branch_generation = 0, .kind = .step_assistant, .turn_id = 1, .payload_json = "{\"content\":\"reply one\"}" },
+            .{ .seq = 0, .branch_generation = 0, .kind = .turn_accepted, .turn_id = 2, .payload_json = "{\"prompt\":\"turn two\"}" },
+            .{ .seq = 0, .branch_generation = 0, .kind = .step_assistant, .turn_id = 2, .payload_json = "{\"content\":\"reply two\"}" },
+            .{ .seq = 0, .branch_generation = 1, .kind = .branch_fork, .turn_id = 0, .payload_json = "{\"from_turn\":0,\"files_restored\":false,\"restored_count\":0}" },
+        });
+    }
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, ".", true, .{});
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const sess = try Session.create(&allocs, io, .{ .sessions_dir = sdir }, &ext, &reg);
+    defer sess.deinit();
+    try sess.switchToWal(wal_p);
+
+    // Rewound-to-0 session has 0 active messages, hasRewindEffect is false, and branches lists seq 4
+    try std.testing.expectEqual(@as(usize, 0), sess.history.items.len);
+    try std.testing.expect(!(try sess.hasRewindEffect(0, false)));
+    const turns_before = try sess.exportTurnCheckpointsJson(gpa);
+    defer gpa.free(turns_before);
+    try std.testing.expect(std.mem.indexOf(u8, turns_before, "\"restore_seq\":4") != null);
+    try std.testing.expect(std.mem.indexOf(u8, turns_before, "\"turn_count\":2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, turns_before, "\"prompt\":\"turn two\"") != null);
+
+    // Restore branch back to seq 4
+    const res = try sess.restoreBranchToSeq(4);
+    try std.testing.expectEqual(@as(u64, 4), res.restore_seq);
+    try std.testing.expectEqual(@as(u32, 2), res.new_branch_generation);
+    try std.testing.expectEqual(@as(usize, 2), res.turn_count);
+    try std.testing.expectEqual(@as(usize, 5), sess.history.items.len); // 4 active + 1 internal <branch_restore> system_note
+
+    // Latest turn (turn 2) is a no-op; earlier turn (turn 1) has effect
+    try std.testing.expect(!(try sess.hasRewindEffect(2, false)));
+    try std.testing.expect(try sess.hasRewindEffect(1, false));
+
+    // <branch_restore> note is hidden from user transcript export
+    const msgs_json = try sess.exportTranscriptMessagesJson(gpa);
+    defer gpa.free(msgs_json);
+    try std.testing.expect(std.mem.indexOf(u8, msgs_json, "turn one") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msgs_json, "reply two") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msgs_json, "<branch_restore") == null);
+}
+
+test "switchToWal and startNewSessionWal reset per-session state and rebuild unknown_calls" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const sdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "sess_reset" });
+    defer gpa.free(sdir);
+    try std.Io.Dir.cwd().createDirPath(io, sdir);
+
+    const crash_wal = try std.fs.path.join(gpa, &.{ sdir, "s_400_crash.wal" });
+    defer gpa.free(crash_wal);
+    {
+        var w = try store.WalWriter.open(io, crash_wal);
+        defer w.deinit(io);
+        _ = try w.appendBatchFsync(io, gpa, &.{
+            .{ .seq = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"edit\"}" },
+            .{ .seq = 0, .kind = .tool_dispatched, .turn_id = 1, .call_id = "call_unk", .payload_json = "{}" },
+        });
+    }
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, ".", true, .{});
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const sess = try Session.create(&allocs, io, .{ .sessions_dir = sdir }, &ext, &reg);
+    defer sess.deinit();
+
+    // Seed per-session runtime state on session A
+    try sess.session_allowed_tools.put(gpa, try gpa.dupe(u8, "bash"), {});
+    try sess.active_skills.append(gpa, try gpa.dupe(u8, "zig-017-style"));
+    try sess.jobs.recordFileState("a.zig", .{ .mtime_ns = 1, .size = 10, .sha256 = @splat(1) });
+    try sess.jobs.todos.append(gpa, .{ .id = try gpa.dupe(u8, "t1"), .title = try gpa.dupe(u8, "old todo"), .status = .pending });
+
+    // switchToWal resets session A tracking and populates unknown_calls from crash_wal
+    try sess.switchToWal(crash_wal);
+    try std.testing.expectEqual(@as(usize, 0), sess.session_allowed_tools.count());
+    try std.testing.expectEqual(@as(usize, 0), sess.active_skills.items.len);
+    try std.testing.expectEqual(@as(usize, 0), sess.jobs.file_states.count());
+    try std.testing.expectEqual(@as(usize, 0), sess.jobs.todos.items.len);
+    try std.testing.expectEqual(@as(usize, 1), sess.unknown_calls.items.len);
+    try std.testing.expectEqualStrings("call_unk", sess.unknown_calls.items[0]);
+
+    // startNewSessionWal clears unknown_calls too
+    try sess.startNewSessionWal();
+    try std.testing.expectEqual(@as(usize, 0), sess.unknown_calls.items.len);
+    try std.testing.expectEqual(@as(usize, 0), sess.unknown_meta.items.len);
+}
+
+test "P1 setConfigKey syncs runtime, tool_is_error round-trips WAL, compaction_checkpoint hydrates, resolveApproval emits event" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const sdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "sess_p1" });
+    defer gpa.free(sdir);
+    const bdir = try std.fs.path.join(gpa, &.{ sdir, "blobs" });
+    defer gpa.free(bdir);
+    try std.Io.Dir.cwd().createDirPath(io, bdir);
+
+    const wal_p = try std.fs.path.join(gpa, &.{ sdir, "s_500_p1.wal" });
+    defer gpa.free(wal_p);
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, ".", true, .{});
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const sess = try Session.create(&allocs, io, .{
+        .wal_path = wal_p,
+        .sessions_dir = sdir,
+        .blob_dir = bdir,
+    }, &ext, &reg);
+    defer sess.deinit();
+
+    // 1. setConfigKey updates Session runtime fields immediately
+    try sess.setConfigKey("model", "qwen-27b", false);
+    try std.testing.expectEqualStrings("qwen-27b", sess.cfg.model);
+    try sess.setConfigKey("effort", "low", false);
+    try std.testing.expectEqual(EffortLevel.low, sess.active_effort);
+    try sess.setConfigKey("compaction.enabled", "false", false);
+    try std.testing.expect(!sess.cfg.compaction_enabled);
+    try sess.setConfigKey("compaction.reserve_tokens", "24000", false);
+    try std.testing.expectEqual(@as(u32, 24000), sess.cfg.reserve_tokens);
+
+    // 2. resolveApproval emits .approval_resolved outside interact_mutex
+    sess.interact_mutex.lockUncancelable(io);
+    sess.pending_approval_id = 42;
+    sess.interact_mutex.unlock(io);
+    try std.testing.expect(try sess.resolveApproval(42, .approved_once, ""));
+    const ev = sess.pollEvent().?;
+    defer sess.freeEvent(ev);
+    try std.testing.expect(ev.payload == .approval_resolved);
+    try std.testing.expectEqual(@as(u64, 42), ev.payload.approval_resolved.approval_id);
+
+    // 3. tool_is_error & compaction_checkpoint hydrate cleanly from WAL + BlobStore
+    const handoff_blob = try sess.blobs.writeAtomic(io, "<compaction_summary>\ncompacted checkpoint\n</compaction_summary>", "text/plain");
+    {
+        if (sess.wal) |*w| {
+            const tc_json = try std.json.Stringify.valueAlloc(gpa, [_]struct {
+                id: []const u8,
+                type: []const u8,
+                function: struct { name: []const u8, arguments: []const u8 },
+            }{.{
+                .id = "call_err_1",
+                .type = "function",
+                .function = .{ .name = "bash", .arguments = "{}" },
+            }}, .{});
+            defer gpa.free(tc_json);
+            var asst_w: std.Io.Writer.Allocating = .init(gpa);
+            defer asst_w.deinit();
+            try asst_w.writer.writeAll("{\"content\":\"\",\"tool_calls_json\":");
+            try std.json.Stringify.encodeJsonString(tc_json, .{}, &asst_w.writer);
+            try asst_w.writer.writeByte('}');
+
+            const cp_payload = try gpa.print(
+                "{{\"compaction_seq\":1,\"mode\":\"initial\",\"blob_id\":{d},\"kept_count\":3,\"kept_recent_tokens\":1024}}",
+                .{handoff_blob},
+            );
+            defer gpa.free(cp_payload);
+
+            _ = try w.appendBatchFsync(io, gpa, &.{
+                .{ .seq = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"old dropped\"}" },
+                .{ .seq = 0, .kind = .turn_accepted, .turn_id = 2, .payload_json = "{\"prompt\":\"run cmd\"}" },
+                .{ .seq = 0, .kind = .step_assistant, .turn_id = 2, .payload_json = asst_w.written() },
+                .{ .seq = 0, .kind = .tool_committed, .turn_id = 2, .call_id = "call_err_1", .payload_json = "{\"name\":\"bash\",\"is_error\":true,\"content\":\"exit 2\"}" },
+                .{ .seq = 0, .kind = .compaction_checkpoint, .turn_id = 3, .payload_json = cp_payload },
+            });
+        }
+    }
+    try sess.switchToWal(wal_p);
+    try std.testing.expectEqual(@as(u32, 1), sess.compaction_count);
+    try std.testing.expectEqual(@as(usize, 4), sess.history.items.len); // handoff system_note + turn 2 user/asst/tool
+    try std.testing.expectEqual(HistoryEntryKind.system_note, sess.history.items[0].kind);
+    try std.testing.expect(sess.history.items[3].tool_is_error);
+    const msgs_json = try sess.exportTranscriptMessagesJson(gpa);
+    defer gpa.free(msgs_json);
+    try std.testing.expect(std.mem.indexOf(u8, msgs_json, "\"is_error\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msgs_json, "old dropped") == null);
 }

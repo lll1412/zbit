@@ -133,15 +133,68 @@ pub const SessionInfo = struct {
     is_current: bool,
 };
 
+pub const RewindItemKind = enum {
+    turn,
+    restore_branch,
+};
+
 pub const RewindTurnInfo = struct {
-    turn_idx: u32,
+    kind: RewindItemKind = .turn,
+    turn_idx: u32 = 0,
+    restore_seq: u64 = 0,
+    branch_generation: u32 = 0,
+    turn_count: usize = 0,
     prompt: []u8,
-    edited_files_after: usize,
+    edited_files_after: usize = 0,
+};
+
+pub const CustomCommandItem = struct {
+    name: []u8,
+    description: []u8,
+    template: []u8,
+};
+
+pub const RuleHookSummary = struct {
+    id: []u8,
+    point: []u8,
+    action: []u8,
+    source: []u8,
+};
+
+pub const ContextTelemetry = struct {
+    loaded: bool = false,
+    context_window: u32 = Telemetry.default_context_window,
+    reserve_tokens: u32 = 0,
+    keep_recent_tokens: u32 = 0,
+    l0_a_bytes: usize = 0,
+    l0_b_bytes: usize = 0,
+    l0_tools_json_bytes: usize = 0,
+    l0_total_bytes: usize = 0,
+    l0_est_tokens: usize = 0,
+    l0_prefix_hex: [16]u8 = @splat(0),
+    l0_prefix_hex_len: usize = 0,
+    l1_bytes: usize = 0,
+    l1_est_tokens: usize = 0,
+    l1_segments: usize = 0,
+    l1_message_count: usize = 0,
+    total_est_tokens: usize = 0,
+    utilization_pct: u8 = 0,
+    last_prompt_tokens: u64 = 0,
+    last_cached_tokens: u64 = 0,
+    last_cache_n: u64 = 0,
+    kv_hit_pct: u8 = 0,
+    cache_regressions: u32 = 0,
+    prune_count: u32 = 0,
+    compaction_count: u32 = 0,
+    unknown_call_count: usize = 0,
+    follow_up_queued: usize = 0,
+    steer_queued: usize = 0,
 };
 
 pub const RewindStep = enum {
     pick_turn,
     pick_mode,
+    confirm_clear_all,
 };
 
 pub const VisualRow = struct {
@@ -493,9 +546,20 @@ pub const TuiAppState = struct {
     models: std.ArrayList(DiscoveredModelInfo) = .empty,
     jobs: std.ArrayList(TrackedJobInfo) = .empty,
     sessions: std.ArrayList(SessionInfo) = .empty,
+    unknown_calls: std.ArrayList([]u8) = .empty,
+    custom_commands: std.ArrayList(CustomCommandItem) = .empty,
+    loaded_rules: std.ArrayList(RuleHookSummary) = .empty,
+    ctx_telemetry: ContextTelemetry = .{},
     selected_model_idx: usize = 0,
     active_model_buf: [128]u8 = @splat(0),
     active_model_len: usize = 0,
+    prev_model_buf: [128]u8 = @splat(0),
+    prev_model_len: usize = 0,
+    prev_effort_idx: usize = 0,
+    has_prev_model: bool = false,
+    workspace_files_capped: bool = false,
+    last_file_query_buf: [128]u8 = @splat(0),
+    last_file_query_len: usize = 0,
     base_url_buf: [256]u8 = @splat(0),
     base_url_len: usize = 0,
     has_api_key: bool = false,
@@ -514,6 +578,7 @@ pub const TuiAppState = struct {
     // Outbound JSON-RPC correlation IDs
     req_config_get: ?u64 = null,
     req_config_set: ?u64 = null,
+    req_config_explain: ?u64 = null,
     req_provider_get: ?u64 = null,
     req_provider_set: ?u64 = null,
     req_models_list: ?u64 = null,
@@ -527,9 +592,13 @@ pub const TuiAppState = struct {
     req_jobs_list: ?u64 = null,
     req_jobs_kill: ?u64 = null,
     req_sessions_list: ?u64 = null,
+    req_session_new: ?u64 = null,
     req_session_resume: ?u64 = null,
+    req_session_compact: ?u64 = null,
     req_session_turns: ?u64 = null,
     req_session_rewind: ?u64 = null,
+    req_context_stats: ?u64 = null,
+    req_outcome_reconcile: ?u64 = null,
     req_turn_send: ?u64 = null,
 
     pub fn init(no_color: bool) TuiAppState {
@@ -550,6 +619,12 @@ pub const TuiAppState = struct {
         if (self.pending_question) |*pq| pq.deinit(alloc);
         self.clearSessions(alloc);
         self.sessions.deinit(alloc);
+        self.clearCustomCommands(alloc);
+        self.custom_commands.deinit(alloc);
+        self.clearLoadedRules(alloc);
+        self.loaded_rules.deinit(alloc);
+        self.clearUnknownCalls(alloc);
+        self.unknown_calls.deinit(alloc);
         self.clearRewindTurns(alloc);
         self.rewind_turns.deinit(alloc);
         self.clearJobs(alloc);
@@ -591,6 +666,65 @@ pub const TuiAppState = struct {
     pub fn clearRewindTurns(self: *TuiAppState, alloc: std.mem.Allocator) void {
         for (self.rewind_turns.items) |t| alloc.free(t.prompt);
         self.rewind_turns.clearRetainingCapacity();
+    }
+
+    pub fn clearUnknownCalls(self: *TuiAppState, alloc: std.mem.Allocator) void {
+        for (self.unknown_calls.items) |cid| alloc.free(cid);
+        self.unknown_calls.clearRetainingCapacity();
+    }
+
+    pub fn clearCustomCommands(self: *TuiAppState, alloc: std.mem.Allocator) void {
+        for (self.custom_commands.items) |c| {
+            alloc.free(c.name);
+            alloc.free(c.description);
+            alloc.free(c.template);
+        }
+        self.custom_commands.clearRetainingCapacity();
+    }
+
+    pub fn clearLoadedRules(self: *TuiAppState, alloc: std.mem.Allocator) void {
+        for (self.loaded_rules.items) |r| {
+            alloc.free(r.id);
+            alloc.free(r.point);
+            alloc.free(r.action);
+            alloc.free(r.source);
+        }
+        self.loaded_rules.clearRetainingCapacity();
+    }
+
+    pub fn findCustomCommand(self: *const TuiAppState, name: []const u8) ?CustomCommandItem {
+        for (self.custom_commands.items) |c| {
+            if (std.mem.eql(u8, c.name, name)) return c;
+        }
+        return null;
+    }
+
+    pub fn savePrevModelForRollback(self: *TuiAppState) void {
+        const cur = self.activeModel();
+        const len = @min(cur.len, self.prev_model_buf.len);
+        @memcpy(self.prev_model_buf[0..len], cur[0..len]);
+        self.prev_model_len = len;
+        self.prev_effort_idx = self.panel.field(.effort).selected_opt;
+        self.has_prev_model = true;
+    }
+
+    pub fn rollbackPrevModel(self: *TuiAppState) void {
+        if (!self.has_prev_model) return;
+        self.setActiveModelBuf(self.prev_model_buf[0..self.prev_model_len]);
+        const ef = self.panel.fieldPtr(.effort);
+        ef.selected_opt = @min(self.prev_effort_idx, ef.options.len -| 1);
+        self.syncSelectionToActiveModel();
+        self.has_prev_model = false;
+    }
+
+    pub fn setLastFileQuery(self: *TuiAppState, q: []const u8) void {
+        const n = @min(q.len, self.last_file_query_buf.len);
+        @memcpy(self.last_file_query_buf[0..n], q[0..n]);
+        self.last_file_query_len = n;
+    }
+
+    pub fn lastFileQuery(self: *const TuiAppState) []const u8 {
+        return self.last_file_query_buf[0..self.last_file_query_len];
     }
 
     pub fn setWorkspaceAbs(self: *TuiAppState, path: []const u8) void {
@@ -822,6 +956,10 @@ pub fn syncLocalStateFromPanelField(state: *TuiAppState, fid: ConfigFieldId) voi
             const sv = state.panel.field(.shimmer).value();
             state.shimmer_enabled = !(std.mem.eql(u8, sv, "false") or std.mem.eql(u8, sv, "off"));
         },
+        .mouse => {
+            const mv = state.panel.field(.mouse).value();
+            state.mouse_enabled = !(std.mem.eql(u8, mv, "false") or std.mem.eql(u8, mv, "off"));
+        },
         .running_queue_mode => {
             const qm = state.panel.field(.running_queue_mode).value();
             state.queue.default_mode = if (std.mem.eql(u8, qm, "steer")) .steer else .follow_up;
@@ -855,6 +993,19 @@ pub fn isAtPopupOpen(state: *const TuiAppState) bool {
     if (state.at_candidates.items.len == 0) return false;
     var tmp: [1]usize = undefined;
     return filterAtCandidates(state.at_candidates.items, q.query, &tmp) > 0;
+}
+
+pub fn filterCustomCommandIndices(cmds: []const CustomCommandItem, prefix_query: []const u8, out: []usize) usize {
+    const q = std.mem.trimStart(u8, prefix_query, "/");
+    var n: usize = 0;
+    for (cmds, 0..) |c, idx| {
+        if (n >= out.len) break;
+        if (q.len == 0 or std.mem.indexOf(u8, c.name, q) != null) {
+            out[n] = idx;
+            n += 1;
+        }
+    }
+    return n;
 }
 
 pub fn collectSlashArgOptions(
@@ -961,10 +1112,14 @@ pub fn collectSlashArgOptions(
                 var ts_buf: [32]u8 = undefined;
                 const ts_str = formatEpochLocal(&ts_buf, s.updated_sec, tz_ptr, state.local_tz_fixed_offset);
                 const ts_dup = try alloc.dupe(u8, ts_str);
+                const detail_dup = if (s.turns == 0)
+                    try alloc.dupe(u8, "rewound (0 active)")
+                else
+                    try alloc.print("{d} turns", .{s.turns});
                 try out.append(alloc, .{
                     .value = s.id,
                     .label = s.title,
-                    .detail = "",
+                    .detail = detail_dup,
                     .right_meta = ts_dup,
                     .is_active = s.is_current,
                 });
@@ -995,6 +1150,28 @@ pub fn updateLiveStreamTps(state: *TuiAppState, delta_len: usize) void {
 }
 
 pub fn insertSanitizedText(l0: std.mem.Allocator, state: *TuiAppState, raw_txt: []const u8) !void {
+    if (state.pending_question) |*pq| {
+        if (pq.other_active) {
+            for (raw_txt) |b| {
+                const ch: u8 = if (b == '\r' or b == '\n' or b == '\t') ' ' else if (b < 0x20 or b == 0x7F) continue else b;
+                if (pq.other_len >= pq.other_buf.len) break;
+                pq.other_buf[pq.other_len] = ch;
+                pq.other_len += 1;
+            }
+        }
+        return;
+    }
+    if (state.pending_approval) |*ap| {
+        if (ap.deny_note_active) {
+            for (raw_txt) |b| {
+                const ch: u8 = if (b == '\r' or b == '\n' or b == '\t') ' ' else if (b < 0x20 or b == 0x7F) continue else b;
+                if (ap.deny_note_len >= ap.deny_note_buf.len) break;
+                ap.deny_note_buf[ap.deny_note_len] = ch;
+                ap.deny_note_len += 1;
+            }
+        }
+        return;
+    }
     if (state.panel.open and state.panel.tab == .config and state.inline_edit_active) {
         for (raw_txt) |b| {
             if (b < 0x20 or b == 0x7F) continue;

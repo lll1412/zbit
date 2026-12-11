@@ -18,6 +18,8 @@ const AtCandidate = comp.AtCandidate;
 const ConfigFieldId = comp.ConfigFieldId;
 const ConfigField = comp.ConfigField;
 const TuiAppState = state_mod.TuiAppState;
+const CustomCommandItem = state_mod.CustomCommandItem;
+const RuleHookSummary = state_mod.RuleHookSummary;
 const PendingApproval = state_mod.PendingApproval;
 const PendingQuestion = state_mod.PendingQuestion;
 const CONFIG_SOURCE_LITERALS = state_mod.CONFIG_SOURCE_LITERALS;
@@ -30,6 +32,29 @@ const updateLiveStreamTps = state_mod.updateLiveStreamTps;
 
 pub fn sendSessionsListRpc(client: *serve.Client, state: *TuiAppState) void {
     state.req_sessions_list = client.request("session/list", "{}") catch null;
+}
+
+pub fn sendContextStatsRpc(client: *serve.Client, state: *TuiAppState) void {
+    state.req_context_stats = client.request("session/context_stats", "{}") catch null;
+}
+
+pub fn sendWorkspaceFilesRpc(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState, query: []const u8) !void {
+    state.setLastFileQuery(query);
+    var w: std.Io.Writer.Allocating = .init(l0);
+    defer w.deinit();
+    try w.writer.writeAll("{\"limit\":256,\"query\":");
+    try std.json.Stringify.encodeJsonString(query, .{}, &w.writer);
+    try w.writer.writeByte('}');
+    state.req_workspace_files = client.request("workspace/files", w.written()) catch null;
+}
+
+pub fn sendConfigExplainRpc(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState, key: []const u8) !void {
+    var w: std.Io.Writer.Allocating = .init(l0);
+    defer w.deinit();
+    try w.writer.writeAll("{\"key\":");
+    try std.json.Stringify.encodeJsonString(key, .{}, &w.writer);
+    try w.writer.writeByte('}');
+    state.req_config_explain = client.request("config/explain", w.written()) catch null;
 }
 
 pub fn sendSessionResumeRpc(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState, session_id: []const u8) !void {
@@ -57,6 +82,17 @@ pub fn sendSessionRewindRpc(
     state.req_session_rewind = client.request("session/rewind", body) catch null;
 }
 
+pub fn sendSessionRestoreBranchRpc(
+    l0: std.mem.Allocator,
+    client: *serve.Client,
+    state: *TuiAppState,
+    restore_seq: u64,
+) !void {
+    const body = try l0.print("{{\"restore_seq\":{d}}}", .{restore_seq});
+    defer l0.free(body);
+    state.req_session_rewind = client.request("session/rewind", body) catch null;
+}
+
 pub fn sendPromptRpc(l0: std.mem.Allocator, client: *serve.Client, prompt: []const u8, state: *TuiAppState) !void {
     try state.md.appendUserMessage(l0, prompt);
     state.auto_scroll = true;
@@ -71,6 +107,29 @@ pub fn sendPromptRpc(l0: std.mem.Allocator, client: *serve.Client, prompt: []con
     state.req_turn_send = try client.request("turn/send", w.written());
     state.is_running = true;
     state.setNotice("turn sent");
+}
+
+pub fn sendTurnInjectRpc(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState, mode: []const u8, text: []const u8) !void {
+    var w: std.Io.Writer.Allocating = .init(l0);
+    defer w.deinit();
+    try w.writer.writeAll("{\"mode\":");
+    try std.json.Stringify.encodeJsonString(mode, .{}, &w.writer);
+    try w.writer.writeAll(",\"text\":");
+    try std.json.Stringify.encodeJsonString(text, .{}, &w.writer);
+    try w.writer.writeByte('}');
+    _ = try client.request("turn/inject", w.written());
+    state.setNotice(if (std.mem.eql(u8, mode, "steer")) "steer injected" else "follow-up injected");
+}
+
+pub fn sendOutcomeReconcileRpc(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState, call_id: []const u8, note: []const u8) !void {
+    var w: std.Io.Writer.Allocating = .init(l0);
+    defer w.deinit();
+    try w.writer.writeAll("{\"call_id\":");
+    try std.json.Stringify.encodeJsonString(call_id, .{}, &w.writer);
+    try w.writer.writeAll(",\"note\":");
+    try std.json.Stringify.encodeJsonString(note, .{}, &w.writer);
+    try w.writer.writeByte('}');
+    state.req_outcome_reconcile = client.request("outcome/reconcile", w.written()) catch null;
 }
 
 pub fn sendConfigSetRpc(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState, key: []const u8, value: []const u8) !void {
@@ -173,6 +232,7 @@ pub fn stepConfigField(
     delta: i8,
 ) !void {
     if (field_id == .model and state.models.items.len > 0) {
+        state.savePrevModelForRollback();
         const n = state.models.items.len;
         state.selected_model_idx = if (delta > 0) (state.selected_model_idx + 1) % n else (state.selected_model_idx + n - 1) % n;
         const m = state.models.items[state.selected_model_idx];
@@ -189,6 +249,7 @@ pub fn stepConfigField(
         state.setEffortIdxByStr("off");
         state.panel.setStatusSlot("Reasoning disabled by active model capabilities");
     } else {
+        if (field_id == .model or field_id == .effort) state.savePrevModelForRollback();
         const outcome = state.panel.editSelectedConfig(delta);
         if (outcome == .theme_changed or outcome == .updated) {
             if (field_id) |fid| {
@@ -199,13 +260,14 @@ pub fn stepConfigField(
                         try sendModelSelectRpc(l0, client, state, state.activeModel(), state.activeEffortStr());
                     },
                     .effort => try sendModelSelectRpc(l0, client, state, state.activeModel(), state.activeEffortStr()),
-                    .theme, .view, .shimmer => {
+                    .theme, .view, .shimmer, .mouse => {
                         const f = state.panel.field(fid);
                         state.setNotice(f.value());
                         try sendConfigSetRpc(l0, client, state, f.key, f.value());
                     },
-                    .permission_mode, .running_queue_mode => {
+                    .permission_mode, .running_queue_mode, .compaction_enabled => {
                         const f = state.panel.field(fid);
+                        if (fid == .compaction_enabled) state.setNotice(f.value());
                         try sendConfigSetRpc(l0, client, state, f.key, f.value());
                     },
                     else => {},
@@ -296,9 +358,20 @@ pub fn applyConfigPayload(state: *TuiAppState, obj: std.json.ObjectMap) void {
     };
     if (obj.get("tui_mouse")) |v| {
         if (v == .bool) {
-            state.mouse_enabled = v.bool;
+            setFieldOptionByStr(state.panel.fieldPtr(.mouse), if (v.bool) "true" else "false");
+            syncLocalStateFromPanelField(state, .mouse);
         } else if (v == .string) {
-            state.mouse_enabled = !(std.mem.eql(u8, v.string, "false") or std.mem.eql(u8, v.string, "off"));
+            const norm = if (std.mem.eql(u8, v.string, "false") or std.mem.eql(u8, v.string, "off")) "false" else "true";
+            setFieldOptionByStr(state.panel.fieldPtr(.mouse), norm);
+            syncLocalStateFromPanelField(state, .mouse);
+        }
+    }
+    if (obj.get("compaction_enabled")) |v| {
+        if (v == .bool) {
+            setFieldOptionByStr(state.panel.fieldPtr(.compaction_enabled), if (v.bool) "true" else "false");
+        } else if (v == .string) {
+            const norm = if (std.mem.eql(u8, v.string, "false") or std.mem.eql(u8, v.string, "off")) "false" else "true";
+            setFieldOptionByStr(state.panel.fieldPtr(.compaction_enabled), norm);
         }
     }
     if (obj.get("trusted")) |v| if (v == .bool) {
@@ -378,34 +451,187 @@ pub fn applyExtListPayload(l0: std.mem.Allocator, state: *TuiAppState, obj: std.
     if (obj.get("trusted")) |tv| if (tv == .bool) {
         state.trusted = tv.bool;
     };
-    const skills_val = obj.get("skills") orelse return;
-    if (skills_val != .array) return;
 
-    var list: std.ArrayList(AtCandidate) = .empty;
-    errdefer {
-        for (list.items) |it| {
-            l0.free(it.name);
-            if (it.description.len > 0) l0.free(it.description);
+    if (obj.get("skills")) |skills_val| if (skills_val == .array) {
+        var list: std.ArrayList(AtCandidate) = .empty;
+        errdefer {
+            for (list.items) |it| {
+                l0.free(it.name);
+                if (it.description.len > 0) l0.free(it.description);
+            }
+            list.deinit(l0);
         }
+        for (skills_val.array.items) |item| {
+            if (item != .object) continue;
+            const name = if (item.object.get("name")) |nv| if (nv == .string) nv.string else continue else continue;
+            const desc = if (item.object.get("description")) |dv| if (dv == .string) dv.string else "" else "";
+            const dup_name = try l0.dupe(u8, name);
+            errdefer l0.free(dup_name);
+            const dup_desc = if (desc.len > 0) try l0.dupe(u8, desc) else "";
+            try list.append(l0, .{ .kind = .skill, .name = dup_name, .description = dup_desc });
+        }
+        try state.replaceAtCandidatesByKind(l0, .skill, list.items);
         list.deinit(l0);
-    }
+    };
 
-    for (skills_val.array.items) |item| {
-        if (item != .object) continue;
-        const name = if (item.object.get("name")) |nv| if (nv == .string) nv.string else continue else continue;
-        const desc = if (item.object.get("description")) |dv| if (dv == .string) dv.string else "" else "";
-        const dup_name = try l0.dupe(u8, name);
-        errdefer l0.free(dup_name);
-        const dup_desc = if (desc.len > 0) try l0.dupe(u8, desc) else "";
-        try list.append(l0, .{ .kind = .skill, .name = dup_name, .description = dup_desc });
+    if (obj.get("commands")) |cmds_val| if (cmds_val == .array) {
+        var cmds: std.ArrayList(CustomCommandItem) = .empty;
+        errdefer {
+            for (cmds.items) |c| {
+                l0.free(c.name);
+                l0.free(c.description);
+                l0.free(c.template);
+            }
+            cmds.deinit(l0);
+        }
+        for (cmds_val.array.items) |item| {
+            if (item != .object) continue;
+            const name = if (item.object.get("name")) |nv| if (nv == .string and nv.string.len > 0) nv.string else continue else continue;
+            const desc = if (item.object.get("description")) |dv| if (dv == .string) dv.string else "" else "";
+            const tpl = if (item.object.get("template")) |tv| if (tv == .string) tv.string else "" else "";
+            const d_name = try l0.dupe(u8, name);
+            errdefer l0.free(d_name);
+            const d_desc = try l0.dupe(u8, desc);
+            errdefer l0.free(d_desc);
+            const d_tpl = try l0.dupe(u8, tpl);
+            errdefer l0.free(d_tpl);
+            try cmds.append(l0, .{ .name = d_name, .description = d_desc, .template = d_tpl });
+        }
+        state.clearCustomCommands(l0);
+        state.custom_commands.deinit(l0);
+        state.custom_commands = cmds;
+    };
+
+    if (obj.get("rules")) |rules_val| if (rules_val == .array) {
+        var rules: std.ArrayList(RuleHookSummary) = .empty;
+        errdefer {
+            for (rules.items) |r| {
+                l0.free(r.id);
+                l0.free(r.point);
+                l0.free(r.action);
+                l0.free(r.source);
+            }
+            rules.deinit(l0);
+        }
+        for (rules_val.array.items) |item| {
+            if (item != .object) continue;
+            const id = if (item.object.get("id")) |iv| if (iv == .string) iv.string else continue else continue;
+            const pt = if (item.object.get("point")) |pv| if (pv == .string) pv.string else "" else "";
+            const act = if (item.object.get("action")) |av| if (av == .string) av.string else "" else "";
+            const src = if (item.object.get("source")) |sv| if (sv == .string) sv.string else "" else "";
+            const d_id = try l0.dupe(u8, id);
+            errdefer l0.free(d_id);
+            const d_pt = try l0.dupe(u8, pt);
+            errdefer l0.free(d_pt);
+            const d_act = try l0.dupe(u8, act);
+            errdefer l0.free(d_act);
+            const d_src = try l0.dupe(u8, src);
+            errdefer l0.free(d_src);
+            try rules.append(l0, .{ .id = d_id, .point = d_pt, .action = d_act, .source = d_src });
+        }
+        state.clearLoadedRules(l0);
+        state.loaded_rules.deinit(l0);
+        state.loaded_rules = rules;
+    };
+}
+
+pub fn applyContextStatsPayload(state: *TuiAppState, obj: std.json.ObjectMap) void {
+    var ct = state.ctx_telemetry;
+    ct.loaded = true;
+    if (obj.get("context_window")) |v| if (v == .integer and v.integer > 0) {
+        ct.context_window = @intCast(v.integer);
+    };
+    if (obj.get("reserve_tokens")) |v| if (v == .integer and v.integer >= 0) {
+        ct.reserve_tokens = @intCast(v.integer);
+    };
+    if (obj.get("keep_recent_tokens")) |v| if (v == .integer and v.integer >= 0) {
+        ct.keep_recent_tokens = @intCast(v.integer);
+    };
+    if (obj.get("l0_a_bytes")) |v| if (v == .integer and v.integer >= 0) {
+        ct.l0_a_bytes = @intCast(v.integer);
+    };
+    if (obj.get("l0_b_bytes")) |v| if (v == .integer and v.integer >= 0) {
+        ct.l0_b_bytes = @intCast(v.integer);
+    };
+    if (obj.get("l0_tools_json_bytes")) |v| if (v == .integer and v.integer >= 0) {
+        ct.l0_tools_json_bytes = @intCast(v.integer);
+    };
+    if (obj.get("l0_total_bytes")) |v| if (v == .integer and v.integer >= 0) {
+        ct.l0_total_bytes = @intCast(v.integer);
+    };
+    if (obj.get("l0_est_tokens")) |v| if (v == .integer and v.integer >= 0) {
+        ct.l0_est_tokens = @intCast(v.integer);
+    };
+    if (obj.get("l0_prefix_sha256")) |v| if (v == .string) {
+        const n = @min(v.string.len, ct.l0_prefix_hex.len);
+        @memcpy(ct.l0_prefix_hex[0..n], v.string[0..n]);
+        ct.l0_prefix_hex_len = n;
+    };
+    if (obj.get("l1_bytes")) |v| if (v == .integer and v.integer >= 0) {
+        ct.l1_bytes = @intCast(v.integer);
+    };
+    if (obj.get("l1_est_tokens")) |v| if (v == .integer and v.integer >= 0) {
+        ct.l1_est_tokens = @intCast(v.integer);
+    };
+    if (obj.get("l1_segments")) |v| if (v == .integer and v.integer >= 0) {
+        ct.l1_segments = @intCast(v.integer);
+    };
+    if (obj.get("l1_message_count")) |v| if (v == .integer and v.integer >= 0) {
+        ct.l1_message_count = @intCast(v.integer);
+    };
+    if (obj.get("total_est_tokens")) |v| if (v == .integer and v.integer >= 0) {
+        ct.total_est_tokens = @intCast(v.integer);
+    };
+    if (obj.get("utilization_pct")) |v| if (v == .integer and v.integer >= 0) {
+        ct.utilization_pct = @intCast(@min(v.integer, 100));
+    };
+    if (obj.get("last_prompt_tokens")) |v| if (v == .integer and v.integer >= 0) {
+        ct.last_prompt_tokens = @intCast(v.integer);
+    };
+    if (obj.get("last_cached_tokens")) |v| if (v == .integer and v.integer >= 0) {
+        ct.last_cached_tokens = @intCast(v.integer);
+    };
+    if (obj.get("last_cache_n")) |v| if (v == .integer and v.integer >= 0) {
+        ct.last_cache_n = @intCast(v.integer);
+    };
+    if (obj.get("kv_hit_pct")) |v| if (v == .integer and v.integer >= 0) {
+        ct.kv_hit_pct = @intCast(@min(v.integer, 100));
+    };
+    if (obj.get("cache_regressions")) |v| if (v == .integer and v.integer >= 0) {
+        ct.cache_regressions = @intCast(v.integer);
+    };
+    if (obj.get("prune_count")) |v| if (v == .integer and v.integer >= 0) {
+        ct.prune_count = @intCast(v.integer);
+    };
+    if (obj.get("compaction_count")) |v| if (v == .integer and v.integer >= 0) {
+        ct.compaction_count = @intCast(v.integer);
+    };
+    if (obj.get("unknown_call_count")) |v| if (v == .integer and v.integer >= 0) {
+        ct.unknown_call_count = @intCast(v.integer);
+    };
+    if (obj.get("follow_up_queued")) |v| if (v == .integer and v.integer >= 0) {
+        ct.follow_up_queued = @intCast(v.integer);
+    };
+    if (obj.get("steer_queued")) |v| if (v == .integer and v.integer >= 0) {
+        ct.steer_queued = @intCast(v.integer);
+    };
+    state.ctx_telemetry = ct;
+    if (ct.last_prompt_tokens > 0 and state.prompt_tokens == 0) {
+        state.prompt_tokens = ct.last_prompt_tokens;
+        state.cached_tokens = @max(ct.last_cached_tokens, ct.last_cache_n);
+        state.ctx_pct = ct.utilization_pct;
+        state.kv_pct = ct.kv_hit_pct;
+    } else if (state.prompt_tokens == 0 and ct.total_est_tokens > 0) {
+        state.ctx_pct = ct.utilization_pct;
     }
-    try state.replaceAtCandidatesByKind(l0, .skill, list.items);
-    list.deinit(l0);
 }
 
 pub fn applyWorkspaceFilesPayload(l0: std.mem.Allocator, state: *TuiAppState, obj: std.json.ObjectMap) !void {
     const files_val = obj.get("files") orelse return;
     if (files_val != .array) return;
+    if (state.lastFileQuery().len == 0) {
+        state.workspace_files_capped = (files_val.array.items.len >= Layout.at_popup_candidates_cap);
+    }
 
     var list: std.ArrayList(AtCandidate) = .empty;
     errdefer {
@@ -490,8 +716,15 @@ pub fn hydrateTranscriptMessages(l0: std.mem.Allocator, state: *TuiAppState, obj
                 }
             } else if (std.mem.eql(u8, role, "tool")) {
                 const args_sum = if (mobj.get("args_summary")) |sv| if (sv == .string) sv.string else "" else "";
+                const is_err = if (mobj.get("is_error")) |ev| if (ev == .bool) ev.bool else false else false;
                 try state.md.appendToolStartWithTarget(l0, "", name, args_sum);
-                try state.md.appendToolEndWithTarget(l0, "", name, args_sum, false, content);
+                try state.md.appendToolEndWithTarget(l0, "", name, args_sum, is_err, content);
+            } else if (std.mem.eql(u8, role, "system")) {
+                if (content.len > 0) {
+                    try state.md.feedText(l0, content);
+                    try state.md.feedText(l0, "\n");
+                    try state.md.flushPending(l0);
+                }
             }
         }
     };
@@ -502,54 +735,120 @@ pub fn hydrateTranscriptMessages(l0: std.mem.Allocator, state: *TuiAppState, obj
     state.row_cache.invalidate();
 }
 
+pub fn hydrateUnknownCallsFromArray(l0: std.mem.Allocator, state: *TuiAppState, obj: std.json.ObjectMap, key: []const u8) !void {
+    const uv = obj.get(key) orelse return;
+    if (uv != .array) return;
+    state.clearUnknownCalls(l0);
+    for (uv.array.items) |item| {
+        if (item == .string and item.string.len > 0) {
+            try state.unknown_calls.append(l0, try l0.dupe(u8, item.string));
+        }
+    }
+}
+
 pub fn applySessionResumePayload(l0: std.mem.Allocator, state: *TuiAppState, client: *serve.Client, obj: std.json.ObjectMap) !void {
     try hydrateTranscriptMessages(l0, state, obj);
+    try hydrateUnknownCallsFromArray(l0, state, obj, "unknown_calls");
     state.clearRewindTurns(l0);
     state.rewind_vp = .{};
     state.rewind_panel_open = false;
     state.rewind_step = .pick_turn;
     state.rewind_restore_files = false;
-    state.setNotice("session resumed");
+    const msg_count: usize = if (obj.get("messages")) |mv| if (mv == .array) mv.array.items.len else 0 else 0;
+    if (msg_count == 0) {
+        try state.md.feedText(l0, "\n[session resumed: 0 active messages (rewound to turn 0) · press Esc Esc or /rewind to restore a previous branch]\n");
+        try state.md.flushPending(l0);
+        state.setNotice("session resumed (0 active)");
+    } else {
+        state.setNotice("session resumed");
+    }
+    if (state.unknown_calls.items.len > 0) {
+        const warn = try l0.print(
+            "\n[warning] {d} unresolved tool call(s) blocking writes; run /reconcile <call_id> [note] or press Ctrl+P -> Status\n",
+            .{state.unknown_calls.items.len},
+        );
+        defer l0.free(warn);
+        try state.md.feedText(l0, warn);
+        try state.md.flushPending(l0);
+        state.setNotice("unresolved tool calls (use /reconcile)");
+    }
     sendSessionsListRpc(client, state);
+    sendContextStatsRpc(client, state);
 }
 
 pub fn applySessionTurnsPayload(l0: std.mem.Allocator, state: *TuiAppState, obj: std.json.ObjectMap) !void {
     state.clearRewindTurns(l0);
-    const arr_val = obj.get("turns") orelse {
-        state.rewind_vp = .{};
-        return;
+
+    var has_active_turns = false;
+    if (obj.get("turns")) |av| if (av == .array) {
+        for (av.array.items) |item| {
+            if (item != .object) continue;
+            const turn_idx: u32 = if (item.object.get("turn_idx")) |v| if (v == .integer and v.integer >= 0) @intCast(v.integer) else 0 else 0;
+            if (turn_idx > 0) {
+                has_active_turns = true;
+                break;
+            }
+        }
     };
-    if (arr_val != .array) {
-        state.rewind_vp = .{};
-        return;
-    }
-    for (arr_val.array.items) |item| {
-        if (item != .object) continue;
-        const to = item.object;
-        const turn_idx: u32 = if (to.get("turn_idx")) |v| if (v == .integer and v.integer >= 0) @intCast(v.integer) else 0 else 0;
-        const prompt = if (to.get("prompt")) |v| if (v == .string) v.string else "" else "";
-        const edited: usize = if (to.get("edited_files_after")) |v| if (v == .integer and v.integer >= 0) @intCast(v.integer) else 0 else 0;
-        const dup_prompt = try l0.dupe(u8, prompt);
-        errdefer l0.free(dup_prompt);
-        try state.rewind_turns.append(l0, .{
-            .turn_idx = turn_idx,
-            .prompt = dup_prompt,
-            .edited_files_after = edited,
-        });
-    }
+    const has_branches = blk: {
+        const bv = obj.get("branches") orelse break :blk false;
+        break :blk bv == .array and bv.array.items.len > 0;
+    };
+
+    if (obj.get("turns")) |arr_val| if (arr_val == .array) {
+        if (has_active_turns or !has_branches) {
+            for (arr_val.array.items) |item| {
+                if (item != .object) continue;
+                const to = item.object;
+                const turn_idx: u32 = if (to.get("turn_idx")) |v| if (v == .integer and v.integer >= 0) @intCast(v.integer) else 0 else 0;
+                const prompt = if (to.get("prompt")) |v| if (v == .string) v.string else "" else "";
+                const edited: usize = if (to.get("edited_files_after")) |v| if (v == .integer and v.integer >= 0) @intCast(v.integer) else 0 else 0;
+                const dup_prompt = try l0.dupe(u8, prompt);
+                errdefer l0.free(dup_prompt);
+                try state.rewind_turns.append(l0, .{
+                    .kind = .turn,
+                    .turn_idx = turn_idx,
+                    .prompt = dup_prompt,
+                    .edited_files_after = edited,
+                });
+            }
+        }
+    };
+
+    if (obj.get("branches")) |br_val| if (br_val == .array) {
+        for (br_val.array.items) |item| {
+            if (item != .object) continue;
+            const bo = item.object;
+            const restore_seq: u64 = if (bo.get("restore_seq")) |v| if (v == .integer and v.integer >= 0) @intCast(v.integer) else 0 else 0;
+            if (restore_seq == 0) continue;
+            const bgen: u32 = if (bo.get("branch_generation")) |v| if (v == .integer and v.integer >= 0) @intCast(v.integer) else 0 else 0;
+            const tcount: usize = if (bo.get("turn_count")) |v| if (v == .integer and v.integer >= 0) @intCast(v.integer) else 0 else 0;
+            const prompt = if (bo.get("prompt")) |v| if (v == .string) v.string else "" else "";
+            const dup_prompt = try l0.dupe(u8, prompt);
+            errdefer l0.free(dup_prompt);
+            try state.rewind_turns.append(l0, .{
+                .kind = .restore_branch,
+                .restore_seq = restore_seq,
+                .branch_generation = bgen,
+                .turn_count = tcount,
+                .prompt = dup_prompt,
+            });
+        }
+    };
+
     const n = state.rewind_turns.items.len;
     state.rewind_vp.total_items = n;
     state.rewind_vp.scroll_offset = 0;
-    if (n >= 2) {
+    if (has_active_turns) {
         var max_turn: u32 = 0;
         for (state.rewind_turns.items) |t| {
-            if (t.turn_idx > max_turn) max_turn = t.turn_idx;
+            if (t.kind == .turn and t.turn_idx > max_turn) max_turn = t.turn_idx;
         }
         var best_idx: ?usize = null;
         for (state.rewind_turns.items, 0..) |t, idx| {
-            if (t.turn_idx < max_turn) best_idx = idx;
+            if (t.kind == .turn and t.turn_idx < max_turn) best_idx = idx;
         }
-        state.rewind_vp.selected = best_idx orelse (n - 1);
+        state.rewind_vp.selected = best_idx orelse 0;
     } else {
         state.rewind_vp.selected = 0;
     }
@@ -573,11 +872,15 @@ pub fn applySessionRewindPayload(l0: std.mem.Allocator, state: *TuiAppState, obj
         state.history_idx = null;
     };
 
+    const restored_branch = if (obj.get("restored_branch")) |rb| if (rb == .bool) rb.bool else false else false;
     const turn_idx: u64 = if (obj.get("turn_idx")) |tv| if (tv == .integer and tv.integer >= 0) @intCast(tv.integer) else 0 else 0;
     const restored_count: u64 = if (obj.get("restored_count")) |rv| if (rv == .integer and rv.integer >= 0) @intCast(rv.integer) else 0 else 0;
+    const turn_count: u64 = if (obj.get("turn_count")) |tc| if (tc == .integer and tc.integer >= 0) @intCast(tc.integer) else 0 else 0;
     var nbuf: [96]u8 = undefined;
     var nw: std.Io.Writer = .fixed(&nbuf);
-    if (restored_count > 0) {
+    if (restored_branch) {
+        nw.print("restored branch (gen {d}, {d} turns)", .{ state.branch_generation, turn_count }) catch {};
+    } else if (restored_count > 0) {
         nw.print("rewound to turn {d} + restored {d} file(s)", .{ turn_idx, restored_count }) catch {};
     } else {
         nw.print("rewound to turn {d} (gen {d})", .{ turn_idx, state.branch_generation }) catch {};
@@ -601,10 +904,29 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         state.req_models_refresh = null;
                         state.panel.setStatusSlot("Model refresh failed (check base_url / api_key)");
                         state.setNotice(msg);
-                    } else if ((state.req_provider_set != null and resp_id == state.req_provider_set.?) or
-                        (state.req_model_select != null and resp_id == state.req_model_select.?))
-                    {
+                    } else if (state.req_provider_set != null and resp_id == state.req_provider_set.?) {
+                        state.req_provider_set = null;
                         state.panel.setStatusSlot(msg);
+                        state.setNotice(msg);
+                    } else if (state.req_model_select != null and resp_id == state.req_model_select.?) {
+                        state.req_model_select = null;
+                        state.rollbackPrevModel();
+                        state.panel.setStatusSlot(msg);
+                        state.setNotice(msg);
+                    } else if (state.req_session_compact != null and resp_id == state.req_session_compact.?) {
+                        state.req_session_compact = null;
+                        state.setNotice(msg);
+                        const err_line = try l0.print("\n[error] compact failed: {s}\n", .{msg});
+                        defer l0.free(err_line);
+                        try state.md.feedText(l0, err_line);
+                        try state.md.flushPending(l0);
+                    } else if (state.req_session_new != null and resp_id == state.req_session_new.?) {
+                        state.req_session_new = null;
+                        state.setNotice(msg);
+                    } else if (state.req_context_stats != null and resp_id == state.req_context_stats.?) {
+                        state.req_context_stats = null;
+                    } else if (state.req_config_explain != null and resp_id == state.req_config_explain.?) {
+                        state.req_config_explain = null;
                         state.setNotice(msg);
                     } else if (state.req_session_turns != null and resp_id == state.req_session_turns.?) {
                         state.req_session_turns = null;
@@ -644,6 +966,26 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                     if (state.req_config_get != null and resp_id == state.req_config_get.?) {
                         state.req_config_get = null;
                         applyConfigPayload(state, robj);
+                        try hydrateUnknownCallsFromArray(l0, state, robj, "unknown_calls");
+                        if (state.unknown_calls.items.len > 0) {
+                            const warn = try l0.print(
+                                "\n[warning] {d} unresolved tool call(s) blocking writes; run /reconcile <call_id> [note] or press Ctrl+P -> Status\n",
+                                .{state.unknown_calls.items.len},
+                            );
+                            defer l0.free(warn);
+                            try state.md.feedText(l0, warn);
+                            try state.md.flushPending(l0);
+                            state.setNotice("unresolved tool calls (use /reconcile)");
+                        }
+                    } else if (state.req_outcome_reconcile != null and resp_id == state.req_outcome_reconcile.?) {
+                        state.req_outcome_reconcile = null;
+                        const rec_ok = if (robj.get("reconciled")) |rv| if (rv == .bool) rv.bool else false else false;
+                        try hydrateUnknownCallsFromArray(l0, state, robj, "remaining_unknown_calls");
+                        if (rec_ok) {
+                            state.setNotice(if (state.unknown_calls.items.len == 0) "all tool calls reconciled" else "tool call reconciled");
+                        } else {
+                            state.setNotice("call_id not found in unknown_calls");
+                        }
                     } else if (state.req_config_set != null and resp_id == state.req_config_set.?) {
                         state.req_config_set = null;
                         state.panel.setStatusSlot("Config saved");
@@ -652,8 +994,45 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         applyProviderPayload(state, robj);
                     } else if (state.req_model_select != null and resp_id == state.req_model_select.?) {
                         state.req_model_select = null;
+                        state.has_prev_model = false;
                         applyProviderPayload(state, robj);
                         state.panel.setStatusSlot("Model updated");
+                    } else if (state.req_context_stats != null and resp_id == state.req_context_stats.?) {
+                        state.req_context_stats = null;
+                        applyContextStatsPayload(state, robj);
+                    } else if (state.req_config_explain != null and resp_id == state.req_config_explain.?) {
+                        state.req_config_explain = null;
+                        const expl = if (robj.get("explanation")) |ev| if (ev == .string) ev.string else "" else "";
+                        if (expl.len > 0) {
+                            const line = try l0.print("\n[config] {s}\n", .{expl});
+                            defer l0.free(line);
+                            try state.md.feedText(l0, line);
+                            try state.md.flushPending(l0);
+                            state.setNotice(expl);
+                        }
+                    } else if (state.req_session_new != null and resp_id == state.req_session_new.?) {
+                        state.req_session_new = null;
+                        if (robj.get("branch_generation")) |bg| if (bg == .integer and bg.integer >= 0) {
+                            state.branch_generation = @intCast(bg.integer);
+                        };
+                        sendSessionsListRpc(client, state);
+                        sendContextStatsRpc(client, state);
+                        state.setNotice("new session");
+                    } else if (state.req_session_compact != null and resp_id == state.req_session_compact.?) {
+                        state.req_session_compact = null;
+                        const cseq: u64 = if (robj.get("compaction_seq")) |v| if (v == .integer and v.integer >= 0) @intCast(v.integer) else 0 else 0;
+                        const btok: u64 = if (robj.get("before_tokens")) |v| if (v == .integer and v.integer >= 0) @intCast(v.integer) else 0 else 0;
+                        const atok: u64 = if (robj.get("after_tokens")) |v| if (v == .integer and v.integer >= 0) @intCast(v.integer) else 0 else 0;
+                        var nbuf: [80]u8 = undefined;
+                        var nw: std.Io.Writer = .fixed(&nbuf);
+                        nw.print("compacted #{d}: {d} -> {d} tok", .{ cseq, btok, atok }) catch {};
+                        const summary_line = nbuf[0..nw.end];
+                        const md_note = try l0.print("\n[{s}]\n", .{summary_line});
+                        defer l0.free(md_note);
+                        try state.md.feedText(l0, md_note);
+                        try state.md.flushPending(l0);
+                        state.setNotice(summary_line);
+                        sendContextStatsRpc(client, state);
                     } else if (state.req_provider_set != null and resp_id == state.req_provider_set.?) {
                         state.req_provider_set = null;
                         if (robj.get("provider")) |pv| if (pv == .object) applyProviderPayload(state, pv.object);
@@ -709,6 +1088,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                     } else if (state.req_session_rewind != null and resp_id == state.req_session_rewind.?) {
                         state.req_session_rewind = null;
                         try applySessionRewindPayload(l0, state, robj);
+                        sendContextStatsRpc(client, state);
                     }
                 }
             }
@@ -849,6 +1229,31 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                     state.tok_per_sec = @intCast((comp_tok * 1000) / elapsed_ms);
                 }
                 state.md.markAttemptBoundary();
+            } else if (std.mem.eql(u8, ev_type, "approval_resolved")) {
+                const aid: u64 = if (p.get("approval_id")) |av| if (av == .integer and av.integer >= 0) @intCast(av.integer) else 0 else 0;
+                if (state.pending_approval) |ap| {
+                    if (aid == 0 or ap.approval_id == aid) {
+                        state.pending_approval = null;
+                        state.setNotice("approval resolved");
+                        state.immediate_render_needed = true;
+                    }
+                }
+            } else if (std.mem.eql(u8, ev_type, "cache_regression")) {
+                try flushStreamPacer(l0, state);
+                state.ctx_telemetry.cache_regressions += 1;
+                try state.md.feedText(l0, "\n[warning] L0 KV prefix cache regression detected\n");
+                try state.md.flushPending(l0);
+                state.setNotice("L0 cache regression");
+                state.immediate_render_needed = true;
+            } else if (std.mem.eql(u8, ev_type, "context_overflow")) {
+                try flushStreamPacer(l0, state);
+                const ctok: u64 = if (p.get("context_tokens")) |cv| if (cv == .integer and cv.integer >= 0) @intCast(cv.integer) else 0 else 0;
+                const warn_line = try l0.print("\n[warning] context window limit reached ({d} tok); run /compact\n", .{ctok});
+                defer l0.free(warn_line);
+                try state.md.feedText(l0, warn_line);
+                try state.md.flushPending(l0);
+                state.setNotice("context overflow");
+                state.immediate_render_needed = true;
             } else if (std.mem.eql(u8, ev_type, "done")) {
                 try flushStreamPacer(l0, state);
                 try state.md.flushPending(l0);
@@ -872,6 +1277,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                 } else {
                     state.setNotice("ready");
                 }
+                sendContextStatsRpc(client, state);
                 if (state.queue.popNextSendable(l0)) |queued| {
                     defer l0.free(queued.text);
                     try sendPromptRpc(l0, client, queued.text, state);

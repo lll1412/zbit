@@ -632,6 +632,7 @@ pub const RpcDispatcher = struct {
             .session_state_get => dispatchSessionStateGet(self, ctx),
             .config_get => dispatchConfigGet(self, ctx),
             .config_set => dispatchConfigSet(self, ctx),
+            .config_explain => dispatchConfigExplain(self, ctx),
             .provider_get => dispatchProviderGet(self, ctx),
             .provider_set => dispatchProviderSet(self, ctx),
             .models_list => dispatchModelsList(self, ctx),
@@ -642,6 +643,7 @@ pub const RpcDispatcher = struct {
             .workspace_files => dispatchWorkspaceFiles(self, ctx),
             .outcome_reconcile => dispatchOutcomeReconcile(self, ctx),
             .session_compact => dispatchSessionCompact(self, ctx),
+            .session_context_stats => dispatchSessionContextStats(self, ctx),
             .session_turns => dispatchSessionTurns(self, ctx),
             .session_rewind => dispatchSessionRewind(self, ctx),
             .session_close => .{
@@ -975,6 +977,15 @@ fn getBoolParam(params_obj: ?std.json.ObjectMap, key: []const u8) ?bool {
     return if (val == .bool) val.bool else null;
 }
 
+fn writeJsonStringSlice(writer: *std.Io.Writer, items: []const []const u8) !void {
+    try writer.writeByte('[');
+    for (items, 0..) |it, idx| {
+        if (idx > 0) try writer.writeByte(',');
+        try std.json.Stringify.encodeJsonString(it, .{}, writer);
+    }
+    try writer.writeByte(']');
+}
+
 fn formatRpcResult(l0: std.mem.Allocator, id: i64, result_json: []const u8) ![]u8 {
     return l0.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{s}}}\n", .{ id, result_json });
 }
@@ -1006,6 +1017,7 @@ const RpcMethod = enum {
     session_state_get,
     config_get,
     config_set,
+    config_explain,
     provider_get,
     provider_set,
     models_list,
@@ -1016,6 +1028,7 @@ const RpcMethod = enum {
     workspace_files,
     outcome_reconcile,
     session_compact,
+    session_context_stats,
     session_turns,
     session_rewind,
     session_close,
@@ -1040,6 +1053,7 @@ const RPC_METHOD_MAP = std.StaticStringMap(RpcMethod).initComptime(.{
     .{ "session/state_get", .session_state_get },
     .{ "config/get", .config_get },
     .{ "config/set", .config_set },
+    .{ "config/explain", .config_explain },
     .{ "provider/get", .provider_get },
     .{ "provider/set", .provider_set },
     .{ "models/list", .models_list },
@@ -1050,6 +1064,7 @@ const RPC_METHOD_MAP = std.StaticStringMap(RpcMethod).initComptime(.{
     .{ "workspace/files", .workspace_files },
     .{ "outcome/reconcile", .outcome_reconcile },
     .{ "session/compact", .session_compact },
+    .{ "session/context_stats", .session_context_stats },
     .{ "session/turns", .session_turns },
     .{ "session/rewind", .session_rewind },
     .{ "session/close", .session_close },
@@ -1194,9 +1209,59 @@ fn dispatchSessionResume(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResu
         }
         const sdir = try resolveSessionDirAlloc(self.session, ctx.l0);
         defer if (sdir.owned) |d| ctx.l0.free(d);
-        const p = try ctx.l0.print("{s}/{s}.wal", .{ std.mem.trimEnd(u8, sdir.dir, "/"), sid });
-        owned_target = p;
-        break :blk p;
+        const direct_p = try ctx.l0.print("{s}/{s}.wal", .{ std.mem.trimEnd(u8, sdir.dir, "/"), sid });
+        const direct_exists = if (std.Io.Dir.cwd().access(self.session.io, direct_p, .{})) |_| true else |_| false;
+        if (direct_exists) {
+            owned_target = direct_p;
+            break :blk direct_p;
+        }
+        ctx.l0.free(direct_p);
+
+        const items = try store.listSessionsInDir(self.session.io, ctx.l0, sdir.dir);
+        defer store.freeSessionSummaries(ctx.l0, items);
+
+        var match_path: ?[]const u8 = null;
+        var match_count: usize = 0;
+        for (items) |it| {
+            if (std.mem.eql(u8, it.id, sid)) {
+                match_path = it.path;
+                match_count = 1;
+                break;
+            }
+        }
+        if (match_count == 0) {
+            for (items) |it| {
+                if (std.mem.endsWith(u8, it.id, sid) or std.mem.indexOf(u8, it.id, sid) != null) {
+                    match_path = it.path;
+                    match_count += 1;
+                }
+            }
+        }
+        if (match_count == 0) {
+            for (items) |it| {
+                if (std.mem.eql(u8, it.title, sid)) {
+                    match_path = it.path;
+                    match_count += 1;
+                }
+            }
+        }
+        if (match_count == 0) {
+            for (items) |it| {
+                if (std.mem.indexOf(u8, it.title, sid) != null) {
+                    match_path = it.path;
+                    match_count += 1;
+                }
+            }
+        }
+        if (match_count == 0) {
+            return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "session not found");
+        }
+        if (match_count > 1) {
+            return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "ambiguous session; pick from /resume list");
+        }
+        const resolved = try ctx.l0.dupe(u8, match_path.?);
+        owned_target = resolved;
+        break :blk resolved;
     };
 
     self.session.switchToWal(target_path) catch |err| switch (err) {
@@ -1285,10 +1350,13 @@ fn dispatchQuestionRespond(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchRe
         return rpcErr(ctx.l0, ctx.id, RpcErrorCode.policy_denied, "observer cannot answer questions");
     }
     const qid = getStringParam(ctx.params, "question_id") orelse "q_default";
-    const answer = getStringParam(ctx.params, "answer") orelse "";
-    try self.hub.recordQuestionAnswer(self.role, qid, answer);
-    _ = self.session.resolveQuestion(qid, answer) catch {};
-    const res = "{\"recorded\":true}";
+    const cancelled = getBoolParam(ctx.params, "cancelled") orelse false;
+    const raw_answer = getStringParam(ctx.params, "answer") orelse "";
+    const effective_answer: []const u8 = if (cancelled) "[cancelled]" else raw_answer;
+    try self.hub.recordQuestionAnswer(self.role, qid, effective_answer);
+    _ = self.session.resolveQuestion(qid, effective_answer) catch {};
+    const res = try ctx.l0.print("{{\"recorded\":true,\"cancelled\":{}}}", .{cancelled});
+    defer ctx.l0.free(res);
     try self.hub.recordClientOp(ctx.client_op_id, res);
     return rpcOk(ctx.l0, ctx.id, res);
 }
@@ -1362,7 +1430,7 @@ fn dispatchConfigGet(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
     try w.writer.writeAll(",\"fields\":");
     try self.session.ext.config.writeConfigDescriptorFieldsJson(&w.writer);
     try w.writer.print(
-        ",\"context_window\":{d},\"max_steps_per_turn\":{d},\"max_tokens_output\":{d},\"supports_vision\":{},\"supports_reasoning\":{},\"trusted\":{},\"branch_generation\":{d}}}",
+        ",\"context_window\":{d},\"max_steps_per_turn\":{d},\"max_tokens_output\":{d},\"supports_vision\":{},\"supports_reasoning\":{},\"trusted\":{},\"branch_generation\":{d},\"unknown_calls\":",
         .{
             self.session.cfg.context_window,
             self.session.cfg.max_steps_per_turn,
@@ -1373,6 +1441,8 @@ fn dispatchConfigGet(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
             self.session.branch_generation,
         },
     );
+    try writeJsonStringSlice(&w.writer, self.session.unknownCalls());
+    try w.writer.writeByte('}');
     return rpcOk(ctx.l0, ctx.id, w.written());
 }
 
@@ -1399,6 +1469,40 @@ fn dispatchConfigSet(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
     try std.json.Stringify.encodeJsonString(key, .{}, &w.writer);
     try w.writer.writeAll(",\"value\":");
     try std.json.Stringify.encodeJsonString(red_val, .{}, &w.writer);
+    try w.writer.writeByte('}');
+    return rpcOk(ctx.l0, ctx.id, w.written());
+}
+
+fn dispatchConfigExplain(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
+    const key = getStringParam(ctx.params, "key") orelse {
+        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "missing key");
+    };
+    const ex = (try self.session.ext.config.explainAlloc(ctx.l0, key)) orelse {
+        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "unknown config key");
+    };
+    defer ctx.l0.free(ex.value);
+
+    const explanation = try ctx.l0.print("{s} = {s} [source={s}{s}{s}]", .{
+        ex.key,
+        ex.value,
+        @tagName(ex.source),
+        if (ex.locked) ", locked" else "",
+        if (ex.rejected_project_override) ", project_override_rejected" else "",
+    });
+    defer ctx.l0.free(explanation);
+
+    var w: std.Io.Writer.Allocating = .init(ctx.l0);
+    defer w.deinit();
+    try w.writer.writeAll("{\"key\":");
+    try std.json.Stringify.encodeJsonString(ex.key, .{}, &w.writer);
+    try w.writer.writeAll(",\"value\":");
+    try std.json.Stringify.encodeJsonString(ex.value, .{}, &w.writer);
+    try w.writer.print(",\"source\":\"{s}\",\"locked\":{},\"rejected_project_override\":{},\"explanation\":", .{
+        @tagName(ex.source),
+        ex.locked,
+        ex.rejected_project_override,
+    });
+    try std.json.Stringify.encodeJsonString(explanation, .{}, &w.writer);
     try w.writer.writeByte('}');
     return rpcOk(ctx.l0, ctx.id, w.written());
 }
@@ -1528,10 +1632,13 @@ fn dispatchOutcomeReconcile(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchR
     };
     const note = getStringParam(ctx.params, "note") orelse "";
     const reconciled = try self.session.reconcileUnknownCall(call_id, note);
-    const res = try ctx.l0.print("{{\"ok\":true,\"reconciled\":{}}}", .{reconciled});
-    defer ctx.l0.free(res);
-    try self.hub.recordClientOp(ctx.client_op_id, res);
-    return rpcOk(ctx.l0, ctx.id, res);
+    var w: std.Io.Writer.Allocating = .init(ctx.l0);
+    defer w.deinit();
+    try w.writer.print("{{\"ok\":true,\"reconciled\":{},\"remaining_unknown_calls\":", .{reconciled});
+    try writeJsonStringSlice(&w.writer, self.session.unknownCalls());
+    try w.writer.writeByte('}');
+    try self.hub.recordClientOp(ctx.client_op_id, w.written());
+    return rpcOk(ctx.l0, ctx.id, w.written());
 }
 
 fn dispatchSessionCompact(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
@@ -1539,20 +1646,70 @@ fn dispatchSessionCompact(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchRes
         return rpcErr(ctx.l0, ctx.id, RpcErrorCode.policy_denied, "observer cannot compact session");
     }
     const focus = getStringParam(ctx.params, "focus") orelse "";
-    var compacted = false;
-    if (self.session.compactSession(focus)) |_| {
-        compacted = true;
-    } else |err| switch (err) {
+    const res = self.session.compactSession(focus) catch |err| switch (err) {
         error.WalPoisoned, error.WalSyncFailed, error.DirSyncFailed => return err,
-        else => {},
-    }
+        else => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.internal_error, @errorName(err)),
+    };
     var w: std.Io.Writer.Allocating = .init(ctx.l0);
     defer w.deinit();
-    try w.writer.print("{{\"ok\":true,\"compacted\":{},\"focus\":", .{compacted});
+    try w.writer.print(
+        "{{\"ok\":true,\"compacted\":{},\"compaction_seq\":{d},\"before_tokens\":{d},\"after_tokens\":{d},\"kept_recent_tokens\":{d},\"rehydrated_files\":{d},\"focus\":",
+        .{
+            res.applied,
+            res.compaction_seq,
+            res.before_tokens,
+            res.after_tokens,
+            res.kept_recent_tokens,
+            res.rehydrated_file_count,
+        },
+    );
     try std.json.Stringify.encodeJsonString(focus, .{}, &w.writer);
     try w.writer.writeByte('}');
     try self.hub.recordClientOp(ctx.client_op_id, w.written());
     return rpcOk(ctx.l0, ctx.id, w.written());
+}
+
+fn dispatchSessionContextStats(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
+    const cs = self.session.getContextStats();
+    const sha_hex = std.fmt.bytesToHex(cs.l0_prefix_sha256, .lower);
+    const res = try ctx.l0.print(
+        "{{\"context_window\":{d},\"reserve_tokens\":{d},\"keep_recent_tokens\":{d}," ++
+            "\"l0_a_bytes\":{d},\"l0_b_bytes\":{d},\"l0_tools_json_bytes\":{d},\"l0_total_bytes\":{d},\"l0_est_tokens\":{d},\"l0_prefix_sha256\":\"{s}\"," ++
+            "\"l1_bytes\":{d},\"l1_est_tokens\":{d},\"l1_segments\":{d},\"l1_message_count\":{d}," ++
+            "\"total_est_tokens\":{d},\"utilization_pct\":{d},\"last_prompt_tokens\":{d},\"last_cached_tokens\":{d},\"last_cache_n\":{d},\"kv_hit_pct\":{d}," ++
+            "\"cache_regressions\":{d},\"prune_count\":{d},\"compaction_count\":{d},\"branch_generation\":{d}," ++
+            "\"unknown_call_count\":{d},\"follow_up_queued\":{d},\"steer_queued\":{d}}}",
+        .{
+            cs.context_window,
+            cs.reserve_tokens,
+            cs.keep_recent_tokens,
+            cs.l0_a_bytes,
+            cs.l0_b_bytes,
+            cs.l0_tools_json_bytes,
+            cs.l0_total_bytes,
+            cs.l0_est_tokens,
+            sha_hex[0..],
+            cs.l1_bytes,
+            cs.l1_est_tokens,
+            cs.l1_segments,
+            cs.l1_message_count,
+            cs.total_est_tokens,
+            cs.utilization_pct,
+            cs.last_prompt_tokens,
+            cs.last_cached_tokens,
+            cs.last_cache_n,
+            cs.kv_hit_pct,
+            cs.cache_regressions,
+            cs.prune_count,
+            cs.compaction_count,
+            cs.branch_generation,
+            cs.unknown_call_count,
+            cs.follow_up_queued,
+            cs.steer_queued,
+        },
+    );
+    defer ctx.l0.free(res);
+    return rpcOk(ctx.l0, ctx.id, res);
 }
 
 fn dispatchSessionTurns(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
@@ -1565,8 +1722,37 @@ fn dispatchSessionRewind(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResu
     if (!self.role.canMutate()) {
         return rpcErr(ctx.l0, ctx.id, RpcErrorCode.policy_denied, "observer cannot rewind session");
     }
+    if (getU64Param(ctx.params, "restore_seq")) |rseq| {
+        if (rseq == 0) {
+            return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "invalid restore_seq");
+        }
+        const res = self.session.restoreBranchToSeq(rseq) catch |err| switch (err) {
+            error.InvalidBranchTarget => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "branch snapshot not found"),
+            else => return err,
+        };
+        self.hub.bumpBranchGeneration(res.new_branch_generation);
+
+        const msgs_json = try self.session.exportTranscriptMessagesJson(ctx.l0);
+        defer ctx.l0.free(msgs_json);
+
+        var w: std.Io.Writer.Allocating = .init(ctx.l0);
+        defer w.deinit();
+        try w.writer.print(
+            "{{\"ok\":true,\"restored_branch\":true,\"restore_seq\":{d},\"branch_generation\":{d},\"turn_count\":{d},\"rewound_prompt\":\"\",\"messages\":",
+            .{ res.restore_seq, res.new_branch_generation, res.turn_count },
+        );
+        try w.writer.writeAll(msgs_json);
+        try w.writer.writeByte('}');
+
+        try self.hub.recordClientOp(ctx.client_op_id, w.written());
+        return rpcOk(ctx.l0, ctx.id, w.written());
+    }
+
     const turn_idx: u32 = @intCast(getU64Param(ctx.params, "turn_idx") orelse 0);
     const restore_files = getBoolParam(ctx.params, "restore_files") orelse false;
+    if (!(try self.session.hasRewindEffect(turn_idx, restore_files))) {
+        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "nothing to rewind after selected turn");
+    }
     const rw = try self.session.rewindToTurnWithFiles(turn_idx, restore_files);
     self.hub.bumpBranchGeneration(rw.new_branch_generation);
 
@@ -1778,6 +1964,13 @@ fn serializeEventNotification(l0: std.mem.Allocator, ev: agent.Event) ![]u8 {
                 try w.writer.print(",\"reasoning_tokens\":{d}", .{rt});
             }
         },
+        .approval_resolved => |ar| {
+            try w.writer.print(",\"approval_id\":{d},\"decision\":\"{s}\"", .{ ar.approval_id, @tagName(ar.decision) });
+        },
+        .cache_regression => |cr| {
+            const hex = std.fmt.bytesToHex(cr.expected_sha256, .lower);
+            try w.writer.print(",\"expected_sha256\":\"{s}\"", .{hex[0..]});
+        },
         .context_overflow => |co| {
             try w.writer.print(",\"context_tokens\":{d}", .{co.context_tokens});
         },
@@ -1788,7 +1981,6 @@ fn serializeEventNotification(l0: std.mem.Allocator, ev: agent.Event) ![]u8 {
                 try std.json.Stringify.encodeJsonString(d.err_msg, .{}, &w.writer);
             }
         },
-        else => {},
     }
     try w.writer.writeAll("}}\n");
     return redactSecretsForWire(l0, w.written());
@@ -1947,7 +2139,7 @@ test "RBAC enforcement, client_op_id idempotency dedup, state fence, and handler
     defer ext.deinit();
     var reg = try agent.Registry.init(gpa, false);
     defer reg.deinit();
-    const session = try agent.Session.create(&allocs, io, .{}, &ext, &reg);
+    const session = try agent.Session.create(&allocs, io, .{ .endpoint_url = "http://127.0.0.1:1/v1" }, &ext, &reg);
     defer session.deinit();
 
     var hub = SubscriptionHub.init(gpa, io, 16);
@@ -2017,6 +2209,7 @@ test "RBAC enforcement, client_op_id idempotency dedup, state fence, and handler
         defer gpa.free(g1.response_json);
         try std.testing.expect(std.mem.indexOf(u8, g1.response_json, "\"value\":\"42\"") != null);
 
+        try session.appendUserMessage("seed turn");
         const rw = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"session/rewind\",\"params\":{\"turn_idx\":0,\"restore_files\":false}}");
         defer gpa.free(rw.response_json);
         try std.testing.expect(std.mem.indexOf(u8, rw.response_json, "\"branch_generation\":1") != null);
@@ -2035,7 +2228,7 @@ test "RBAC enforcement, client_op_id idempotency dedup, state fence, and handler
 
         const cp = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":18,\"method\":\"session/compact\",\"params\":{\"focus\":\"preserve build errors\"}}");
         defer gpa.free(cp.response_json);
-        try std.testing.expect(std.mem.indexOf(u8, cp.response_json, "preserve build errors") != null);
+        try std.testing.expect(std.mem.indexOf(u8, cp.response_json, "\"error\":") != null);
     }
 }
 
@@ -2464,4 +2657,230 @@ test "RPC session/turns (read-only) and enhanced session/rewind return rewound_p
     }
     try std.testing.expect(saw_turn1);
     try std.testing.expect(!saw_turn2);
+}
+
+test "RPC session/resume resolves unique ID suffix or title and rejects nonexistent without creating WAL" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const sdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "sess_resolve" });
+    defer gpa.free(sdir);
+    try std.Io.Dir.cwd().createDirPath(io, sdir);
+
+    const w1 = try std.fs.path.join(gpa, &.{ sdir, "s_100_405233.wal" });
+    defer gpa.free(w1);
+    {
+        var w = try store.WalWriter.open(io, w1);
+        defer w.deinit(io);
+        _ = try w.appendBatchFsync(io, gpa, &.{
+            .{ .seq = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"unique alpha goal\"}" },
+            .{ .seq = 0, .kind = .step_assistant, .turn_id = 1, .payload_json = "{\"content\":\"alpha reply\"}" },
+        });
+    }
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try agent.ExtManager.load(gpa, io, ".zig-cache", true, .{});
+    defer ext.deinit();
+    var reg = try agent.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const session = try agent.Session.create(&allocs, io, .{ .sessions_dir = sdir }, &ext, &reg);
+    defer session.deinit();
+
+    var hub = SubscriptionHub.init(gpa, io, 8);
+    defer hub.deinit();
+    var admin: RpcDispatcher = .{ .session = session, .hub = &hub, .role = .admin };
+
+    // 1. Unique ID suffix
+    const r_suffix = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/resume\",\"params\":{\"session_id\":\"405233\"}}");
+    defer gpa.free(r_suffix.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, r_suffix.response_json, "\"resumed\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r_suffix.response_json, "alpha reply") != null);
+
+    // 2. Unique title
+    const r_title = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/resume\",\"params\":{\"session_id\":\"unique alpha goal\"}}");
+    defer gpa.free(r_title.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, r_title.response_json, "\"resumed\":true") != null);
+
+    // 3. Nonexistent session returns RPC error and does NOT create bogus.wal
+    const r_missing = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/resume\",\"params\":{\"session_id\":\"bogus_missing\"}}");
+    defer gpa.free(r_missing.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, r_missing.response_json, "session not found") != null);
+    const bogus_wal = try std.fs.path.join(gpa, &.{ sdir, "bogus_missing.wal" });
+    defer gpa.free(bogus_wal);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, bogus_wal, .{}));
+}
+
+test "RPC session/rewind blocks no-op rewind and restores abandoned branch via restore_seq" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const sdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "sess_restore_rpc" });
+    defer gpa.free(sdir);
+    try std.Io.Dir.cwd().createDirPath(io, sdir);
+
+    const w1 = try std.fs.path.join(gpa, &.{ sdir, "s_200_1.wal" });
+    defer gpa.free(w1);
+    {
+        var w = try store.WalWriter.open(io, w1);
+        defer w.deinit(io);
+        _ = try w.appendBatchFsync(io, gpa, &.{
+            .{ .seq = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"alpha\"}" },
+            .{ .seq = 0, .kind = .step_assistant, .turn_id = 1, .payload_json = "{\"content\":\"alpha ans\"}" },
+        });
+    }
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try agent.ExtManager.load(gpa, io, ".zig-cache", true, .{});
+    defer ext.deinit();
+    var reg = try agent.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const session = try agent.Session.create(&allocs, io, .{ .sessions_dir = sdir }, &ext, &reg);
+    defer session.deinit();
+
+    var hub = SubscriptionHub.init(gpa, io, 8);
+    defer hub.deinit();
+    var admin: RpcDispatcher = .{ .session = session, .hub = &hub, .role = .admin };
+
+    const sr = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/resume\",\"params\":{\"session_id\":\"s_200_1\"}}");
+    defer gpa.free(sr.response_json);
+
+    // 1. No-op rewind to latest turn (turn 1) is rejected without bumping branch_generation
+    const r_noop = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/rewind\",\"params\":{\"turn_idx\":1,\"restore_files\":false}}");
+    defer gpa.free(r_noop.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, r_noop.response_json, "nothing to rewind") != null);
+    try std.testing.expectEqual(@as(u32, 0), session.branch_generation);
+
+    // 2. Rewind to turn 0 discards turn 1, then session/turns exposes branch seq 2
+    const r_clear = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/rewind\",\"params\":{\"turn_idx\":0,\"restore_files\":false}}");
+    defer gpa.free(r_clear.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, r_clear.response_json, "\"branch_generation\":1") != null);
+
+    const r_turns = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"session/turns\",\"params\":{}}");
+    defer gpa.free(r_turns.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, r_turns.response_json, "\"restore_seq\":2") != null);
+
+    // 3. Restore abandoned branch via restore_seq
+    const r_restore = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"session/rewind\",\"params\":{\"restore_seq\":2}}");
+    defer gpa.free(r_restore.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, r_restore.response_json, "\"restored_branch\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r_restore.response_json, "\"turn_count\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r_restore.response_json, "alpha ans") != null);
+}
+
+test "RPC question/respond cancelled flag, config/get unknown_calls, and outcome/reconcile remaining_unknown_calls" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const sdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "sess_p0" });
+    defer gpa.free(sdir);
+    try std.Io.Dir.cwd().createDirPath(io, sdir);
+
+    const w1 = try std.fs.path.join(gpa, &.{ sdir, "s_300_1.wal" });
+    defer gpa.free(w1);
+    {
+        var w = try store.WalWriter.open(io, w1);
+        defer w.deinit(io);
+        _ = try w.appendBatchFsync(io, gpa, &.{
+            .{ .seq = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"edit file\"}" },
+            .{ .seq = 0, .kind = .tool_dispatched, .turn_id = 1, .call_id = "call_pend_1", .payload_json = "{}" },
+        });
+    }
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try agent.ExtManager.load(gpa, io, ".zig-cache", true, .{});
+    defer ext.deinit();
+    var reg = try agent.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const session = try agent.Session.create(&allocs, io, .{ .sessions_dir = sdir }, &ext, &reg);
+    defer session.deinit();
+
+    var hub = SubscriptionHub.init(gpa, io, 8);
+    defer hub.deinit();
+    var admin: RpcDispatcher = .{ .session = session, .hub = &hub, .role = .admin };
+
+    // 1. question/respond with cancelled:true records "[cancelled]"
+    session.interact_mutex.lockUncancelable(io);
+    session.pending_question_id = try gpa.dupe(u8, "q_7");
+    session.interact_mutex.unlock(io);
+    const qr = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"question/respond\",\"params\":{\"question_id\":\"q_7\",\"answer\":\"\",\"cancelled\":true}}");
+    defer gpa.free(qr.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, qr.response_json, "\"cancelled\":true") != null);
+    session.interact_mutex.lockUncancelable(io);
+    const saved_ans = session.pending_question_answer;
+    session.pending_question_answer = null;
+    gpa.free(session.pending_question_id);
+    session.pending_question_id = &.{};
+    session.interact_mutex.unlock(io);
+    try std.testing.expect(saved_ans != null);
+    defer if (saved_ans) |a| gpa.free(a);
+    try std.testing.expectEqualStrings("[cancelled]", saved_ans.?);
+
+    // 2. Resuming crashed WAL populates unknown_calls in resume & config/get, then outcome/reconcile clears it
+    const sr = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/resume\",\"params\":{\"session_id\":\"s_300_1\"}}");
+    defer gpa.free(sr.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, sr.response_json, "\"unknown_calls\":[\"call_pend_1\"]") != null);
+
+    const cg = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"config/get\",\"params\":{}}");
+    defer gpa.free(cg.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, cg.response_json, "\"unknown_calls\":[\"call_pend_1\"]") != null);
+
+    const rec = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"outcome/reconcile\",\"params\":{\"call_id\":\"call_pend_1\",\"note\":\"checked\"}}");
+    defer gpa.free(rec.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, rec.response_json, "\"reconciled\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rec.response_json, "\"remaining_unknown_calls\":[]") != null);
+}
+
+test "P1 session/context_stats, config/explain, and approval_resolved / cache_regression event serialization" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try agent.ExtManager.load(gpa, io, ".zig-cache", true, .{});
+    defer ext.deinit();
+    var reg = try agent.Registry.init(gpa, false);
+    defer reg.deinit();
+    const session = try agent.Session.create(&allocs, io, .{ .endpoint_url = "http://127.0.0.1:1/v1" }, &ext, &reg);
+    defer session.deinit();
+
+    var hub = SubscriptionHub.init(gpa, io, 8);
+    defer hub.deinit();
+    var admin: RpcDispatcher = .{ .session = session, .hub = &hub, .role = .admin };
+
+    const cs_res = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/context_stats\",\"params\":{}}");
+    defer gpa.free(cs_res.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, cs_res.response_json, "\"l0_a_bytes\":") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cs_res.response_json, "\"l0_prefix_sha256\":") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cs_res.response_json, "\"l1_message_count\":") != null);
+
+    const ex_res = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"config/explain\",\"params\":{\"key\":\"wal.fsync_mode\"}}");
+    defer gpa.free(ex_res.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, ex_res.response_json, "wal.fsync_mode = full_barrier") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ex_res.response_json, "locked") != null);
+
+    const ev_ar = try serializeEventNotification(gpa, .{
+        .seq = 5,
+        .branch_generation = 0,
+        .payload = .{ .approval_resolved = .{ .approval_id = 12, .decision = .approved_once } },
+    });
+    defer gpa.free(ev_ar);
+    try std.testing.expect(std.mem.indexOf(u8, ev_ar, "\"type\":\"approval_resolved\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ev_ar, "\"approval_id\":12") != null);
+
+    const ev_cr = try serializeEventNotification(gpa, .{
+        .seq = 6,
+        .branch_generation = 0,
+        .payload = .{ .cache_regression = .{ .expected_sha256 = @splat(0xab) } },
+    });
+    defer gpa.free(ev_cr);
+    try std.testing.expect(std.mem.indexOf(u8, ev_cr, "\"type\":\"cache_regression\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ev_cr, "\"expected_sha256\":\"abab") != null);
 }
