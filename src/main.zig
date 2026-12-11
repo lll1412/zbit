@@ -1013,11 +1013,14 @@ fn execHeadlessRun(
         break :blk std.mem.trimEnd(u8, owned_stdin.?, "\r\n");
     } else opts.prompt;
 
-    const trusted = opts.explicit_trust or (try lookupPersistedTrust(gpa, io, env_map, opts.cwd));
+    const canon_cwd = try resolveCanonicalDirAlloc(gpa, io, opts.cwd);
+    defer gpa.free(canon_cwd);
+
+    const trusted = opts.explicit_trust or (try lookupPersistedTrust(gpa, io, env_map, canon_cwd));
     const auto_approve = opts.dangerously_bypass or opts.permission_mode == .full_access;
 
     const allocs = mem_mod.Allocators.init(gpa);
-    var ext = try loadRuntimeExt(gpa, io, env_map, opts.cwd, trusted, opts);
+    var ext = try loadRuntimeExt(gpa, io, env_map, canon_cwd, trusted, opts);
     defer ext.deinit();
     var reg = try tools_mod.Registry.init(gpa, opts.tools_profile == .minimal);
     defer reg.deinit();
@@ -1357,7 +1360,9 @@ fn execUseCmd(
     out: *std.Io.Writer,
     err_out: *std.Io.Writer,
 ) !u8 {
-    var ext = try loadRuntimeExt(gpa, io, env_map, cwd, try lookupPersistedTrust(gpa, io, env_map, cwd), .{});
+    const canon_cwd = try resolveCanonicalDirAlloc(gpa, io, cwd);
+    defer gpa.free(canon_cwd);
+    var ext = try loadRuntimeExt(gpa, io, env_map, canon_cwd, try lookupPersistedTrust(gpa, io, env_map, canon_cwd), .{});
     defer ext.deinit();
 
     ext.config.setKey("model", model, .global) catch {
@@ -1398,7 +1403,9 @@ fn execSetupCmd(
     out: *std.Io.Writer,
     err_out: *std.Io.Writer,
 ) !u8 {
-    var ext = try loadRuntimeExt(gpa, io, env_map, cwd, try lookupPersistedTrust(gpa, io, env_map, cwd), .{});
+    const canon_cwd = try resolveCanonicalDirAlloc(gpa, io, cwd);
+    defer gpa.free(canon_cwd);
+    var ext = try loadRuntimeExt(gpa, io, env_map, canon_cwd, try lookupPersistedTrust(gpa, io, env_map, canon_cwd), .{});
     defer ext.deinit();
 
     const interactive_wizard = !json_mode and
@@ -1737,6 +1744,15 @@ fn execConfigCmd(
     }
 }
 
+fn resolveCanonicalDirAlloc(gpa: std.mem.Allocator, io: std.Io, dir_path: []const u8) ![]u8 {
+    const raw = if (dir_path.len > 0) dir_path else ".";
+    if (std.Io.Dir.cwd().realPathFileAlloc(io, raw, gpa)) |rp| {
+        defer gpa.free(rp);
+        return gpa.dupe(u8, rp);
+    } else |_| {}
+    return gpa.dupe(u8, raw);
+}
+
 fn lookupPersistedTrust(
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -1750,6 +1766,11 @@ fn lookupPersistedTrust(
 
     var map = try loadSimpleKvJson(gpa, io, trust_path);
     defer freeKvMap(gpa, &map);
+    const canon = try resolveCanonicalDirAlloc(gpa, io, dir_path);
+    defer gpa.free(canon);
+    if (map.get(canon)) |state| {
+        return std.mem.eql(u8, state, "trusted");
+    }
     if (map.get(dir_path)) |state| {
         return std.mem.eql(u8, state, "trusted");
     }
@@ -1774,6 +1795,9 @@ fn execAuthCmd(
     var map = try loadSimpleKvJson(gpa, io, trust_path);
     defer freeKvMap(gpa, &map);
 
+    const canon_target = try resolveCanonicalDirAlloc(gpa, io, target_path);
+    defer gpa.free(canon_target);
+
     switch (action) {
         .trust => {
             if (std.mem.eql(u8, sub_op, "list")) {
@@ -1784,33 +1808,33 @@ fn execAuthCmd(
                 return serve_mod.ExitCode.ok;
             }
             const new_state: []const u8 = if (std.mem.eql(u8, sub_op, "rm")) "revoked" else "trusted";
-            if (map.fetchRemove(target_path)) |old| {
+            if (map.fetchRemove(canon_target)) |old| {
                 gpa.free(old.key);
                 gpa.free(old.value);
             }
-            try map.put(gpa, try gpa.dupe(u8, target_path), try gpa.dupe(u8, new_state));
+            try map.put(gpa, try gpa.dupe(u8, canon_target), try gpa.dupe(u8, new_state));
             try saveSimpleKvJson(gpa, io, trust_path, &map);
-            try out.print("auth trust {s}: {s}\n", .{ target_path, new_state });
+            try out.print("auth trust {s}: {s}\n", .{ canon_target, new_state });
             return serve_mod.ExitCode.ok;
         },
         .revoke => {
-            if (map.fetchRemove(target_path)) |old| {
+            if (map.fetchRemove(canon_target)) |old| {
                 gpa.free(old.key);
                 gpa.free(old.value);
             }
-            try map.put(gpa, try gpa.dupe(u8, target_path), try gpa.dupe(u8, "revoked"));
+            try map.put(gpa, try gpa.dupe(u8, canon_target), try gpa.dupe(u8, "revoked"));
             try saveSimpleKvJson(gpa, io, trust_path, &map);
-            try out.print("auth revoked: {s}\n", .{target_path});
+            try out.print("auth revoked: {s}\n", .{canon_target});
             return serve_mod.ExitCode.ok;
         },
         .status => {
-            const st = map.get(target_path) orelse "untrusted";
+            const st = map.get(canon_target) orelse map.get(target_path) orelse "untrusted";
             if (json_mode) {
                 try out.writeAll("{\"path\":");
-                try std.json.Stringify.encodeJsonString(target_path, .{}, out);
+                try std.json.Stringify.encodeJsonString(canon_target, .{}, out);
                 try out.print(",\"status\":\"{s}\"}}\n", .{st});
             } else {
-                try out.print("{s}: {s}\n", .{ target_path, st });
+                try out.print("{s}: {s}\n", .{ canon_target, st });
             }
             return serve_mod.ExitCode.ok;
         },
@@ -1826,7 +1850,9 @@ fn execExtCmd(
     cwd: []const u8,
     json_mode: bool,
 ) !u8 {
-    var ext = try loadRuntimeExt(gpa, io, env_map, cwd, try lookupPersistedTrust(gpa, io, env_map, cwd), .{});
+    const canon_cwd = try resolveCanonicalDirAlloc(gpa, io, cwd);
+    defer gpa.free(canon_cwd);
+    var ext = try loadRuntimeExt(gpa, io, env_map, canon_cwd, try lookupPersistedTrust(gpa, io, env_map, canon_cwd), .{});
     defer ext.deinit();
 
     var out_buf: [4096]u8 = undefined;
@@ -1889,7 +1915,9 @@ fn execDoctor(
     out: *std.Io.Writer,
 ) !u8 {
     const endpoint_valid = std.mem.startsWith(u8, endpoint, "http://") or std.mem.startsWith(u8, endpoint, "https://");
-    const trusted = try lookupPersistedTrust(gpa, io, env_map, cwd);
+    const canon_cwd = try resolveCanonicalDirAlloc(gpa, io, cwd);
+    defer gpa.free(canon_cwd);
+    const trusted = try lookupPersistedTrust(gpa, io, env_map, canon_cwd);
 
     var wal_status: []const u8 = "skipped";
     if (wal_path.len > 0) {
@@ -1916,8 +1944,10 @@ fn execDoctor(
 }
 
 fn execDaemonRpc(gpa: std.mem.Allocator, io: std.Io, env_map: *std.process.Environ.Map, cwd: []const u8) !void {
+    const canon_cwd = try resolveCanonicalDirAlloc(gpa, io, cwd);
+    defer gpa.free(canon_cwd);
     const allocs = mem_mod.Allocators.init(gpa);
-    var ext = try loadRuntimeExt(gpa, io, env_map, cwd, false, .{});
+    var ext = try loadRuntimeExt(gpa, io, env_map, canon_cwd, false, .{});
     defer ext.deinit();
     var reg = try tools_mod.Registry.init(gpa, false);
     defer reg.deinit();
@@ -1949,14 +1979,16 @@ fn execInteractiveTui(
     env_map: *std.process.Environ.Map,
     opts: RunOptions,
 ) !void {
-    const trusted = opts.explicit_trust or (try lookupPersistedTrust(gpa, io, env_map, opts.cwd));
+    const canon_cwd = try resolveCanonicalDirAlloc(gpa, io, opts.cwd);
+    defer gpa.free(canon_cwd);
+    const trusted = opts.explicit_trust or (try lookupPersistedTrust(gpa, io, env_map, canon_cwd));
     const allocs = mem_mod.Allocators.init(gpa);
-    var ext = try loadRuntimeExt(gpa, io, env_map, opts.cwd, trusted, opts);
+    var ext = try loadRuntimeExt(gpa, io, env_map, canon_cwd, trusted, opts);
     defer ext.deinit();
     var reg = try tools_mod.Registry.init(gpa, opts.tools_profile == .minimal);
     defer reg.deinit();
 
-    const sessions_dir = try store_mod.computeWorkspaceSessionsDir(io, gpa, ext.global_dir, opts.cwd);
+    const sessions_dir = try store_mod.computeWorkspaceSessionsDir(io, gpa, ext.global_dir, canon_cwd);
     defer gpa.free(sessions_dir);
     try std.Io.Dir.cwd().createDirPath(io, sessions_dir);
 

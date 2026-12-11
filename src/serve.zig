@@ -331,6 +331,30 @@ pub const SubscriptionHub = struct {
         }
     }
 
+    /// 仅记录后台事件泵发出的待决审批，供新接入或断线重连订阅者快照同步（不重复广播）。
+    pub fn trackPendingApproval(
+        self: *SubscriptionHub,
+        approval_id: u64,
+        branch_generation: u32,
+        tool_name: []const u8,
+        args_sha256: [32]u8,
+    ) !void {
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+
+        for (self.pending_approvals.items) |pa| {
+            if (pa.approval_id == approval_id) return;
+        }
+        if (self.resolved_approvals.contains(approval_id)) return;
+
+        try self.pending_approvals.append(self.l0, .{
+            .approval_id = approval_id,
+            .branch_generation = branch_generation,
+            .tool_name = try self.l0.dupe(u8, tool_name),
+            .args_sha256 = args_sha256,
+        });
+    }
+
     /// 登记待决审批并广播 approval_required 事件。
     pub fn registerApproval(
         self: *SubscriptionHub,
@@ -1527,6 +1551,10 @@ fn serverEventPumpTask(
     while (true) {
         if (session.pollEvent()) |ev| {
             defer session.freeEvent(ev);
+            if (ev.payload == .approval_required) {
+                const ar = ev.payload.approval_required;
+                hub.trackPendingApproval(ar.approval_id, ev.branch_generation, ar.tool_name, @splat(0)) catch {};
+            }
             const line = serializeEventNotification(l0, ev) catch return;
             defer l0.free(line);
             _ = hub.publishEvent(ev.seq, ev.branch_generation, std.mem.trimEnd(u8, line, "\n")) catch {};

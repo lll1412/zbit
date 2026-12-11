@@ -543,8 +543,7 @@ def main() -> int:
         env["COLORTERM"] = "truecolor"
         env.pop("NO_COLOR", None)
 
-        # 1. CLI setup & checks in isolated env
-        run_cli(["auth", "trust", "."], ws_dir, env)
+        # 1. CLI setup & checks in fresh untrusted workspace (no `auth trust` needed for interactive ask approval!)
         run_cli(["config", "set", "provider.base_url", f"http://127.0.0.1:{port}/v1"], ws_dir, env)
         run_cli(["config", "set", "provider.api_key", "test-key"], ws_dir, env)
         run_cli(["config", "set", "model", "mock-qwen4"], ws_dir, env)
@@ -614,6 +613,9 @@ def main() -> int:
             )
             pty_sess.write(b"y")
             pty_sess.wait_for(lambda s: "Line 20" in s.full_text(), timeout=10.0, desc="Turn 1 completion")
+            assert any(str(ws_dir.resolve()) in msg for _, msg in mock_state.reqs[0]), (
+                f"Expected canonical workspace {ws_dir.resolve()} in Turn 1 request: {mock_state.reqs[0]}"
+            )
 
             # Scroll up with SGR mouse wheel to inspect Markdown, default collapsed thinking/tool, and sticky prompt!
             for _ in range(5):
