@@ -748,6 +748,7 @@ pub const MarkdownStreamState = struct {
     in_thinking: bool = false,
     turn_count: usize = 0,
     content_generation: u64 = 0,
+    committed_generation: u64 = 0,
     io_opt: ?std.Io = null,
     clock_override_ms: ?i64 = null,
     line_buf: std.ArrayList(u8) = .empty,
@@ -777,6 +778,7 @@ pub const MarkdownStreamState = struct {
         self.fence_lang_len = 0;
         self.in_thinking = false;
         self.content_generation +%= 1;
+        self.committed_generation +%= 1;
     }
 
     pub fn currentMs(self: *const MarkdownStreamState) i64 {
@@ -811,6 +813,7 @@ pub const MarkdownStreamState = struct {
             }
             self.active_thinking_seg = null;
             self.content_generation +%= 1;
+            self.committed_generation +%= 1;
         }
     }
 
@@ -823,6 +826,7 @@ pub const MarkdownStreamState = struct {
                 seg.exact_tokens = tokens;
                 seg.tokens_attached = true;
                 self.content_generation +%= 1;
+                self.committed_generation +%= 1;
                 return;
             }
         }
@@ -850,6 +854,7 @@ pub const MarkdownStreamState = struct {
                 .raw_bytes = chunk.len,
             });
             self.active_thinking_seg = self.thinking_segments.items.len - 1;
+            self.committed_generation +%= 1;
         } else if (self.active_thinking_seg) |idx| {
             if (idx < self.thinking_segments.items.len) {
                 self.thinking_segments.items[idx].raw_bytes += chunk.len;
@@ -905,6 +910,7 @@ pub const MarkdownStreamState = struct {
         item.call_id_len = copyCallId(&item.call_id, call_id);
         try self.lines.append(alloc, item);
         self.content_generation +%= 1;
+        self.committed_generation +%= 1;
     }
 
     pub fn appendToolEnd(
@@ -988,6 +994,7 @@ pub const MarkdownStreamState = struct {
             }
         }
         self.content_generation +%= 1;
+        self.committed_generation +%= 1;
     }
 
     pub fn appendUserMessage(self: *MarkdownStreamState, alloc: std.mem.Allocator, text: []const u8) !void {
@@ -1011,6 +1018,7 @@ pub const MarkdownStreamState = struct {
         }
         try self.lines.append(alloc, .{ .kind = .paragraph, .text = try alloc.dupe(u8, "") });
         self.content_generation +%= 1;
+        self.committed_generation +%= 1;
     }
 
     fn feedRaw(self: *MarkdownStreamState, alloc: std.mem.Allocator, chunk: []const u8) !void {
@@ -1036,6 +1044,7 @@ pub const MarkdownStreamState = struct {
             try self.lines.append(alloc, .{ .kind = .thinking, .text = copy, .indent = indent, .thinking_seg_idx = seg_idx });
             self.line_buf.clearRetainingCapacity();
             self.content_generation +%= 1;
+            self.committed_generation +%= 1;
             return;
         }
 
@@ -1069,6 +1078,7 @@ pub const MarkdownStreamState = struct {
             }
             self.line_buf.clearRetainingCapacity();
             self.content_generation +%= 1;
+            self.committed_generation +%= 1;
             return;
         }
 
@@ -1083,6 +1093,7 @@ pub const MarkdownStreamState = struct {
             try self.lines.append(alloc, item);
             self.line_buf.clearRetainingCapacity();
             self.content_generation +%= 1;
+            self.committed_generation +%= 1;
             return;
         }
 
@@ -1102,6 +1113,7 @@ pub const MarkdownStreamState = struct {
         });
         self.line_buf.clearRetainingCapacity();
         self.content_generation +%= 1;
+        self.committed_generation +%= 1;
     }
 };
 
@@ -1925,6 +1937,7 @@ pub fn runWithPrompt(
     var state = TuiAppState.init(no_color);
     state.io_opt = io;
     state.md.io_opt = io;
+    state.stream_pacing_enabled = true;
     {
         var ws_buf: [std.fs.max_path_bytes]u8 = undefined;
         if (std.Io.Dir.cwd().realPath(io, &ws_buf)) |rp_n| {
@@ -1954,7 +1967,7 @@ pub fn runWithPrompt(
     var ticker_stop: std.atomic.Value(bool) = .init(false);
     var group: std.Io.Group = .init;
     try group.concurrent(io, rpcReaderTask, .{ client, &loop, &reader_stop });
-    try group.concurrent(io, shimmerTickerTask, .{ io, &loop, &ticker_stop, &state.shimmer_active, &state.tick_pending });
+    try group.concurrent(io, frameTickerTask, .{ io, &loop, &ticker_stop, &state.ticker_active, &state.tick_pending });
     defer {
         ticker_stop.store(true, .release);
         reader_stop.store(true, .release);
@@ -1970,21 +1983,39 @@ pub fn runWithPrompt(
     }
 
     try renderFrame(l0, &vx, tty.writer(), &state);
+    var last_render_ns: i96 = std.Io.Timestamp.now(io, .awake).nanoseconds;
 
     while (!state.should_quit) {
         const first_ev = loop.nextEvent() catch break;
+        state.immediate_render_needed = (first_ev != .rpc_msg and first_ev != .shimmer_tick);
+        state.paced_dirty = false;
         try dispatchAppEvent(l0, &vx, tty.writer(), client, &state, first_ev);
 
         var drained: usize = 0;
         while (!state.should_quit and drained < Layout.batch_drain_max_events) : (drained += 1) {
             const next_ev = (loop.tryEvent() catch null) orelse break;
+            if (next_ev != .rpc_msg and next_ev != .shimmer_tick) state.immediate_render_needed = true;
             try dispatchAppEvent(l0, &vx, tty.writer(), client, &state, next_ev);
         }
         if (state.needs_full_refresh) {
             vx.queueRefresh();
             state.needs_full_refresh = false;
+            state.immediate_render_needed = true;
         }
-        try renderFrame(l0, &vx, tty.writer(), &state);
+        const now_ns = std.Io.Timestamp.now(io, .awake).nanoseconds;
+        const frame_due = (now_ns - last_render_ns) >= Layout.frame_interval_ns;
+        if (state.paced_dirty and !state.immediate_render_needed and frame_due and state.pacer.hasPending()) {
+            if (try state.pacer.stepDrain(l0, &state.md)) {
+                state.immediate_render_needed = true;
+            }
+        }
+        if (state.immediate_render_needed or (state.paced_dirty and frame_due)) {
+            try renderFrame(l0, &vx, tty.writer(), &state);
+            last_render_ns = now_ns;
+            state.immediate_render_needed = false;
+            state.paced_dirty = false;
+        }
+        state.ticker_active.store(state.pacer.hasPending() or state.shimmer_active.load(.acquire), .release);
     }
 }
 
@@ -2248,7 +2279,7 @@ const TurnVisualMeta = struct {
 };
 
 const VisualRowCacheKey = struct {
-    content_generation: u64 = std.math.maxInt(u64),
+    committed_generation: u64 = std.math.maxInt(u64),
     card_w: u16 = 0,
     body_text_w: usize = 0,
     detail_level: DetailLevel = .compact,
@@ -2256,18 +2287,20 @@ const VisualRowCacheKey = struct {
     activity_group: ActivityGroupMode = .collapse,
     fold_override_gen: u64 = 0,
     active_thinking_tenth: ?u64 = null,
+    has_pending_thinking: bool = false,
     valid: bool = false,
 
     fn matches(a: VisualRowCacheKey, b: VisualRowCacheKey) bool {
         if (!a.valid or !b.valid) return false;
-        return a.content_generation == b.content_generation and
+        return a.committed_generation == b.committed_generation and
             a.card_w == b.card_w and
             a.body_text_w == b.body_text_w and
             a.detail_level == b.detail_level and
             a.turn_fold == b.turn_fold and
             a.activity_group == b.activity_group and
             a.fold_override_gen == b.fold_override_gen and
-            a.active_thinking_tenth == b.active_thinking_tenth;
+            a.active_thinking_tenth == b.active_thinking_tenth and
+            a.has_pending_thinking == b.has_pending_thinking;
     }
 };
 
@@ -2276,13 +2309,24 @@ const VisualRowCache = struct {
     key: VisualRowCacheKey = .{},
     rows: []const VisualRow = &.{},
     turn_meta: []const TurnVisualMeta = &.{},
+    total_turns: usize = 0,
+    last_turn_folded: bool = false,
     has_active_shimmer: bool = false,
     last_build_bytes: usize = 0,
     hits: usize = 0,
     misses: usize = 0,
 
+    // Incremental intra-line tail cache (avoids rebuilding past turns per streamed character)
+    tail_arena: ?std.heap.ArenaAllocator = null,
+    tail_rows: []const VisualRow = &.{},
+    tail_generation: u64 = std.math.maxInt(u64),
+    tail_body_w: usize = 0,
+    tail_card_w: u16 = 0,
+    tail_valid: bool = false,
+
     fn invalidate(self: *VisualRowCache) void {
         self.key.valid = false;
+        self.tail_valid = false;
     }
 
     fn deinit(self: *VisualRowCache) void {
@@ -2290,9 +2334,103 @@ const VisualRowCache = struct {
             ar.deinit();
             self.arena = null;
         }
+        if (self.tail_arena) |*tar| {
+            tar.deinit();
+            self.tail_arena = null;
+        }
         self.rows = &.{};
         self.turn_meta = &.{};
+        self.tail_rows = &.{};
         self.key.valid = false;
+        self.tail_valid = false;
+    }
+};
+
+/// Smooth 60 FPS UTF-8 stream pacer: drains irregular SSE/RPC bursts into even frame slices.
+const StreamPacer = struct {
+    text_buf: std.ArrayList(u8) = .empty,
+    text_head: usize = 0,
+    think_buf: std.ArrayList(u8) = .empty,
+    think_head: usize = 0,
+
+    fn deinit(self: *StreamPacer, alloc: std.mem.Allocator) void {
+        self.text_buf.deinit(alloc);
+        self.think_buf.deinit(alloc);
+    }
+
+    fn clearRetainingCapacity(self: *StreamPacer) void {
+        self.text_buf.clearRetainingCapacity();
+        self.text_head = 0;
+        self.think_buf.clearRetainingCapacity();
+        self.think_head = 0;
+    }
+
+    fn hasPending(self: *const StreamPacer) bool {
+        return self.think_head < self.think_buf.items.len or self.text_head < self.text_buf.items.len;
+    }
+
+    fn enqueueThinking(self: *StreamPacer, alloc: std.mem.Allocator, chunk: []const u8) !void {
+        if (chunk.len == 0) return;
+        try self.think_buf.appendSlice(alloc, chunk);
+    }
+
+    fn enqueueText(self: *StreamPacer, alloc: std.mem.Allocator, chunk: []const u8) !void {
+        if (chunk.len == 0) return;
+        try self.text_buf.appendSlice(alloc, chunk);
+    }
+
+    fn nextUtf8Slice(buf: []const u8, head: *usize) []const u8 {
+        if (head.* >= buf.len) return "";
+        const rem = buf.len - head.*;
+        const target = @min(rem, @max(@as(usize, 4), (rem + 2) / 3));
+        var end = head.* + target;
+        while (end < buf.len and (buf[end] & 0xC0) == 0x80) : (end += 1) {}
+        const slice = buf[head.*..end];
+        head.* = end;
+        return slice;
+    }
+
+    fn stepDrain(self: *StreamPacer, alloc: std.mem.Allocator, md: *MarkdownStreamState) !bool {
+        if (self.think_head < self.think_buf.items.len) {
+            const s = nextUtf8Slice(self.think_buf.items, &self.think_head);
+            var wrote = false;
+            if (s.len > 0) {
+                try md.feedThinking(alloc, s);
+                wrote = true;
+            }
+            if (self.think_head >= self.think_buf.items.len) {
+                self.think_buf.clearRetainingCapacity();
+                self.think_head = 0;
+            }
+            return wrote;
+        }
+        if (self.text_head < self.text_buf.items.len) {
+            const s = nextUtf8Slice(self.text_buf.items, &self.text_head);
+            var wrote = false;
+            if (s.len > 0) {
+                try md.feedText(alloc, s);
+                wrote = true;
+            }
+            if (self.text_head >= self.text_buf.items.len) {
+                self.text_buf.clearRetainingCapacity();
+                self.text_head = 0;
+            }
+            return wrote;
+        }
+        return false;
+    }
+
+    fn flushAll(self: *StreamPacer, alloc: std.mem.Allocator, md: *MarkdownStreamState) !void {
+        if (self.think_head < self.think_buf.items.len) {
+            try md.feedThinking(alloc, self.think_buf.items[self.think_head..]);
+        }
+        self.think_buf.clearRetainingCapacity();
+        self.think_head = 0;
+        if (self.text_head < self.text_buf.items.len) {
+            try md.feedText(alloc, self.text_buf.items[self.text_head..]);
+        }
+        self.text_buf.clearRetainingCapacity();
+        self.text_head = 0;
     }
 };
 
@@ -2326,6 +2464,10 @@ const Layout = struct {
     const at_popup_candidates_cap: usize = 512;
     const prompt_history_max: usize = 64;
     const batch_drain_max_events: usize = 64;
+    const frame_interval_ns: i96 = 16 * std.time.ns_per_ms;
+    const frame_tick_ms: i64 = 16;
+    const idle_tick_ms: i64 = 64;
+    const shimmer_tick_divisor: u8 = 7;
     const max_code_tokens_per_line: usize = 128;
     const max_inline_spans_per_line: usize = 64;
     const queue_visible_rows: usize = 4;
@@ -2491,7 +2633,13 @@ const TuiAppState = struct {
     cached_tokens: u64 = 0,
     completion_tokens: u64 = 0,
     shimmer_active: std.atomic.Value(bool) = .init(false),
+    ticker_active: std.atomic.Value(bool) = .init(false),
     tick_pending: std.atomic.Value(bool) = .init(false),
+    shimmer_tick_div: u8 = 0,
+    stream_pacing_enabled: bool = false,
+    paced_dirty: bool = false,
+    immediate_render_needed: bool = true,
+    pacer: StreamPacer = .{},
     row_cache: VisualRowCache = .{},
     visible_hits: [128]VisibleRowHit = @splat(.{}),
     visible_hit_top_y: u16 = 0,
@@ -2586,6 +2734,7 @@ const TuiAppState = struct {
         if (self.inline_edit_buf.items.len > 0) @memset(self.inline_edit_buf.items, 0);
         self.inline_edit_buf.deinit(alloc);
         self.queue.deinit(alloc);
+        self.pacer.deinit(alloc);
         self.row_cache.deinit();
         self.md.deinit(alloc);
         self.composer.deinit(alloc);
@@ -3044,6 +3193,8 @@ fn applySessionsListPayload(l0: std.mem.Allocator, state: *TuiAppState, obj: std
 }
 
 fn applySessionResumePayload(l0: std.mem.Allocator, state: *TuiAppState, client: *serve.Client, obj: std.json.ObjectMap) !void {
+    state.pacer.clearRetainingCapacity();
+    state.ticker_active.store(false, .release);
     state.md.reset(l0);
     state.clearFoldOverrides();
     state.pending_approval = null;
@@ -3223,9 +3374,19 @@ fn dispatchAppEvent(
         .rpc_eof => state.setNotice("disconnected"),
         .shimmer_tick => {
             state.tick_pending.store(false, .release);
-            if (state.shimmer_enabled and !state.no_color and (state.is_running or state.md.hasActiveActivity())) {
-                state.shimmer_phase +%= 1;
+            var changed = false;
+            if (try state.pacer.stepDrain(l0, &state.md)) {
+                changed = true;
             }
+            state.shimmer_tick_div +%= 1;
+            if (state.shimmer_tick_div >= Layout.shimmer_tick_divisor) {
+                state.shimmer_tick_div = 0;
+                if (state.shimmer_enabled and !state.no_color and (state.is_running or state.md.hasActiveActivity())) {
+                    state.shimmer_phase +%= 1;
+                    changed = true;
+                }
+            }
+            if (changed) state.immediate_render_needed = true;
         },
         .key_press => |key| try handleKeyPress(l0, vx, tty_w, client, state, key),
     }
@@ -3280,7 +3441,7 @@ fn rpcReaderTask(client: *serve.Client, loop: *vaxis.Loop(AppEvent), stop_flag: 
     }
 }
 
-fn shimmerTickerTask(
+fn frameTickerTask(
     io: std.Io,
     loop: *vaxis.Loop(AppEvent),
     stop_flag: *std.atomic.Value(bool),
@@ -3288,7 +3449,9 @@ fn shimmerTickerTask(
     tick_pending: *std.atomic.Value(bool),
 ) void {
     while (!stop_flag.load(.acquire)) {
-        io.sleep(.fromMilliseconds(120), .awake) catch return;
+        const active = active_flag.load(.acquire);
+        const sleep_ms: i64 = if (active) Layout.frame_tick_ms else Layout.idle_tick_ms;
+        io.sleep(.fromMilliseconds(sleep_ms), .awake) catch return;
         if (stop_flag.load(.acquire)) return;
         if (!active_flag.load(.acquire)) continue;
         if (tick_pending.cmpxchgStrong(false, true, .acq_rel, .acquire) == null) {
@@ -3299,6 +3462,13 @@ fn shimmerTickerTask(
             if (!posted) tick_pending.store(false, .release);
         }
     }
+}
+
+fn flushStreamPacer(l0: std.mem.Allocator, state: *TuiAppState) !void {
+    if (!state.pacer.hasPending()) return;
+    try state.pacer.flushAll(l0, &state.md);
+    state.paced_dirty = false;
+    state.ticker_active.store(state.shimmer_active.load(.acquire), .release);
 }
 
 fn nowTuiMs(io: std.Io) i64 {
@@ -3906,6 +4076,7 @@ fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve.Cli
                     }
                 }
             }
+            state.immediate_render_needed = true;
             return;
         }
     }
@@ -3922,20 +4093,41 @@ fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve.Cli
             };
 
             if (std.mem.eql(u8, ev_type, "text_delta")) {
-                if (p.get("text")) |tv| if (tv == .string) {
-                    try state.md.feedText(l0, tv.string);
+                if (p.get("text")) |tv| if (tv == .string and tv.string.len > 0) {
+                    if (state.stream_pacing_enabled) {
+                        try state.pacer.enqueueText(l0, tv.string);
+                        state.paced_dirty = true;
+                        state.ticker_active.store(true, .release);
+                    } else {
+                        try state.md.feedText(l0, tv.string);
+                        state.immediate_render_needed = true;
+                    }
                     updateLiveStreamTps(state, tv.string.len);
                 };
             } else if (std.mem.eql(u8, ev_type, "reasoning_delta")) {
-                if (p.get("reasoning")) |rv| if (rv == .string) {
-                    try state.md.feedThinking(l0, rv.string);
+                if (p.get("reasoning")) |rv| if (rv == .string and rv.string.len > 0) {
+                    if (state.stream_pacing_enabled) {
+                        if (state.pacer.text_head < state.pacer.text_buf.items.len) {
+                            try flushStreamPacer(l0, state);
+                        }
+                        try state.pacer.enqueueThinking(l0, rv.string);
+                        state.paced_dirty = true;
+                        state.ticker_active.store(true, .release);
+                    } else {
+                        try state.md.feedThinking(l0, rv.string);
+                        state.immediate_render_needed = true;
+                    }
                     updateLiveStreamTps(state, rv.string.len);
                 };
             } else if (std.mem.eql(u8, ev_type, "tool_start")) {
+                try flushStreamPacer(l0, state);
+                state.immediate_render_needed = true;
                 const name = if (p.get("name")) |nv| if (nv == .string) nv.string else "tool" else "tool";
                 const call_id = if (p.get("call_id")) |cv| if (cv == .string) cv.string else "" else "";
                 try state.md.appendToolStartWithId(l0, call_id, name);
             } else if (std.mem.eql(u8, ev_type, "approval_required")) {
+                try flushStreamPacer(l0, state);
+                state.immediate_render_needed = true;
                 const aid: u64 = if (p.get("approval_id")) |av| if (av == .integer and av.integer >= 0) @intCast(av.integer) else 0 else 0;
                 const tname = if (p.get("tool_name")) |nv| if (nv == .string) nv.string else "tool" else "tool";
                 const args_sum = if (p.get("args_summary")) |sv| if (sv == .string) sv.string else "" else "";
@@ -3944,6 +4136,8 @@ fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve.Cli
                 state.pending_approval = PendingApproval.init(aid, tname, args_sum, is_esc, reason);
                 state.setNotice(if (is_esc) "escalation required" else "approval required");
             } else if (std.mem.eql(u8, ev_type, "question_required")) {
+                try flushStreamPacer(l0, state);
+                state.immediate_render_needed = true;
                 const qid = if (p.get("question_id")) |qv| if (qv == .string) qv.string else "q1" else "q1";
                 const qtext = if (p.get("question")) |qv| if (qv == .string) qv.string else "Please choose:" else "Please choose:";
                 const multi = if (p.get("multi_select")) |mv2| if (mv2 == .bool) mv2.bool else false else false;
@@ -3975,12 +4169,16 @@ fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve.Cli
                 state.pending_question = pq;
                 state.setNotice("question required");
             } else if (std.mem.eql(u8, ev_type, "tool_end")) {
+                try flushStreamPacer(l0, state);
+                state.immediate_render_needed = true;
                 const name = if (p.get("name")) |nv| if (nv == .string) nv.string else "tool" else "tool";
                 const call_id = if (p.get("call_id")) |cv| if (cv == .string) cv.string else "" else "";
                 const is_err = if (p.get("is_error")) |ev| if (ev == .bool) ev.bool else false else false;
                 const content = if (p.get("content")) |cv| if (cv == .string) cv.string else "" else "";
                 try state.md.appendToolEndWithId(l0, call_id, name, is_err, content);
             } else if (std.mem.eql(u8, ev_type, "turn_stats")) {
+                try flushStreamPacer(l0, state);
+                state.immediate_render_needed = true;
                 state.md.freezeActiveThinking();
                 if (p.get("reasoning_tokens")) |rv| if (rv == .integer and rv.integer >= 0) {
                     state.md.attachTurnReasoningTokens(@intCast(rv.integer));
@@ -4007,9 +4205,12 @@ fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve.Cli
                     state.tok_per_sec = @intCast((comp_tok * 1000) / elapsed_ms);
                 }
             } else if (std.mem.eql(u8, ev_type, "done")) {
+                try flushStreamPacer(l0, state);
                 try state.md.flushPending(l0);
+                state.immediate_render_needed = true;
                 state.is_running = false;
                 state.shimmer_active.store(false, .release);
+                state.ticker_active.store(false, .release);
                 state.pending_approval = null;
                 if (state.pending_question) |*pq| {
                     pq.deinit(l0);
@@ -4241,12 +4442,13 @@ fn handleKeyPress(
         }
 
         if (!key.mods.ctrl and !key.mods.alt) {
+            const opt_count: u8 = if (ap.is_escalation) 3 else 4;
             if (key.matches(vaxis.Key.up, .{}) or key.matches('k', .{})) {
-                ap.selected_opt = if (ap.selected_opt > 0) ap.selected_opt - 1 else 3;
+                ap.selected_opt = if (ap.selected_opt > 0) ap.selected_opt - 1 else opt_count - 1;
                 return;
             }
             if (key.matches(vaxis.Key.down, .{}) or key.matches('j', .{})) {
-                ap.selected_opt = (ap.selected_opt + 1) % 4;
+                ap.selected_opt = (ap.selected_opt + 1) % opt_count;
                 return;
             }
             if (key.matches('y', .{})) {
@@ -4254,7 +4456,7 @@ fn handleKeyPress(
                 state.setNotice("allowed once");
                 return;
             }
-            if (key.matches('a', .{})) {
+            if (key.matches('a', .{}) and !ap.is_escalation) {
                 try sendApprovalResolveRpc(l0, client, state, ap.approval_id, "allow_session", null);
                 state.setNotice("allowed for session");
                 return;
@@ -4265,27 +4467,43 @@ fn handleKeyPress(
                 return;
             }
             if (key.matches('d', .{})) {
-                ap.selected_opt = 3;
+                ap.selected_opt = opt_count - 1;
                 ap.deny_note_active = true;
                 return;
             }
             if (key.matches(vaxis.Key.enter, .{})) {
-                switch (ap.selected_opt) {
-                    0 => {
-                        try sendApprovalResolveRpc(l0, client, state, ap.approval_id, "allow_once", null);
-                        state.setNotice("allowed once");
-                    },
-                    1 => {
-                        try sendApprovalResolveRpc(l0, client, state, ap.approval_id, "allow_session", null);
-                        state.setNotice("allowed for session");
-                    },
-                    2 => {
-                        try sendApprovalResolveRpc(l0, client, state, ap.approval_id, "deny", null);
-                        state.setNotice("tool denied");
-                    },
-                    else => {
-                        ap.deny_note_active = true;
-                    },
+                if (ap.is_escalation) {
+                    switch (ap.selected_opt) {
+                        0 => {
+                            try sendApprovalResolveRpc(l0, client, state, ap.approval_id, "allow_once", null);
+                            state.setNotice("allowed once");
+                        },
+                        1 => {
+                            try sendApprovalResolveRpc(l0, client, state, ap.approval_id, "deny", null);
+                            state.setNotice("tool denied");
+                        },
+                        else => {
+                            ap.deny_note_active = true;
+                        },
+                    }
+                } else {
+                    switch (ap.selected_opt) {
+                        0 => {
+                            try sendApprovalResolveRpc(l0, client, state, ap.approval_id, "allow_once", null);
+                            state.setNotice("allowed once");
+                        },
+                        1 => {
+                            try sendApprovalResolveRpc(l0, client, state, ap.approval_id, "allow_session", null);
+                            state.setNotice("allowed for session");
+                        },
+                        2 => {
+                            try sendApprovalResolveRpc(l0, client, state, ap.approval_id, "deny", null);
+                            state.setNotice("tool denied");
+                        },
+                        else => {
+                            ap.deny_note_active = true;
+                        },
+                    }
                 }
                 return;
             }
@@ -5057,6 +5275,8 @@ fn executeSlashCommand(
             state.setNotice("fork requested");
         },
         .new => {
+            state.pacer.clearRetainingCapacity();
+            state.ticker_active.store(false, .release);
             state.md.reset(l0);
             state.clearFoldOverrides();
             state.pending_approval = null;
@@ -5563,6 +5783,7 @@ fn rebuildVisualRowCache(
 
     var consumed_pending_thinking = false;
     const has_pending_thinking = state.md.line_buf.items.len > 0 and state.md.previewCurrentLine() == .thinking;
+    var last_turn_folded = false;
 
     for (turns.items) |t| {
         const turn_fk = makeFoldKey(1, t.turn_num);
@@ -5572,6 +5793,7 @@ fn rebuildVisualRowCache(
             .all => t.turn_num < total_turns,
         };
         const is_folded: bool = if (t.turn_num == 0) false else (state.fold_overrides.get(turn_fk) orelse default_turn_folded);
+        if (t.turn_num == total_turns and t.turn_num > 0) last_turn_folded = is_folded;
         turn_meta[t.turn_num] = .{
             .first_row = visual_rows.items.len,
             .has_rows = true,
@@ -5902,97 +6124,146 @@ fn rebuildVisualRowCache(
         }
     }
 
-    // Pending streaming line_buf preview (belongs to latest turn)
-    if (state.md.line_buf.items.len > 0) {
+    // Pending thinking preview when in active thinking block (prose/code tail uses incremental O(1) rebuildTailRows)
+    if (has_pending_thinking and !consumed_pending_thinking and !last_turn_folded) {
         const raw_p = try ca.dupe(u8, state.md.line_buf.items);
-        const pend_kind = state.md.previewCurrentLine();
-        switch (pend_kind) {
-            .thinking => if (!consumed_pending_thinking) {
-                var p_stats: ActivityRunStats = .{};
-                if (state.md.active_thinking_seg) |psi| {
-                    if (psi < segs.len) accumulateThinkingSeg(&p_stats, segs[psi], now_ms);
+        var p_stats: ActivityRunStats = .{};
+        if (state.md.active_thinking_seg) |psi| {
+            if (psi < segs.len) accumulateThinkingSeg(&p_stats, segs[psi], now_ms);
+        }
+        const is_act = p_stats.any_think_active or state.md.in_thinking;
+        if (is_act) has_active_shimmer = true;
+        const pend_act_fk = makeFoldKey(2, lines_slice.len);
+        const pend_act_collapsed = state.fold_overrides.get(pend_act_fk) orelse (state.activity_group == .collapse and state.detail_level == .compact);
+        if (pend_act_collapsed) {
+            const hdr = try truncateUtf8ToWidth(ca, try formatCollapsedActivityHeader(ca, p_stats), body_text_w);
+            try visual_rows.append(ca, .{
+                .vkind = .activity_summary,
+                .turn_num = total_turns,
+                .level = 0,
+                .is_active = is_act,
+                .fold_key = pend_act_fk,
+                .fold_is_folded = true,
+                .text = hdr,
+            });
+        } else {
+            const pend_think_fk = makeFoldKey(3, lines_slice.len);
+            const folded_think = state.fold_overrides.get(pend_think_fk) orelse (state.detail_level != .verbose and state.activity_group != .expand);
+            const hdr = try truncateUtf8ToWidth(ca, try formatThinkingHeader(ca, p_stats, folded_think, true), body_text_w);
+            try visual_rows.append(ca, .{
+                .vkind = .thinking_header,
+                .turn_num = total_turns,
+                .is_active = is_act,
+                .fold_key = pend_think_fk,
+                .fold_is_folded = folded_think,
+                .text = hdr,
+            });
+            if (!folded_think) {
+                const wrapped = try wrapTextToWidth(ca, raw_p, @max(@as(usize, 8), body_text_w -| 2));
+                for (wrapped) |chunk| {
+                    try visual_rows.append(ca, .{ .vkind = .thinking_line, .turn_num = total_turns, .text = chunk });
                 }
-                const is_act = p_stats.any_think_active or state.md.in_thinking;
-                if (is_act) has_active_shimmer = true;
-                const pend_act_fk = makeFoldKey(2, lines_slice.len);
-                const pend_act_collapsed = state.fold_overrides.get(pend_act_fk) orelse (state.activity_group == .collapse and state.detail_level == .compact);
-                if (pend_act_collapsed) {
-                    const hdr = try truncateUtf8ToWidth(ca, try formatCollapsedActivityHeader(ca, p_stats), body_text_w);
-                    try visual_rows.append(ca, .{
-                        .vkind = .activity_summary,
-                        .turn_num = total_turns,
-                        .level = 0,
-                        .is_active = is_act,
-                        .fold_key = pend_act_fk,
-                        .fold_is_folded = true,
-                        .text = hdr,
-                    });
-                } else {
-                    const pend_think_fk = makeFoldKey(3, lines_slice.len);
-                    const folded_think = state.fold_overrides.get(pend_think_fk) orelse (state.detail_level != .verbose and state.activity_group != .expand);
-                    const hdr = try truncateUtf8ToWidth(ca, try formatThinkingHeader(ca, p_stats, folded_think, true), body_text_w);
-                    try visual_rows.append(ca, .{
-                        .vkind = .thinking_header,
-                        .turn_num = total_turns,
-                        .is_active = is_act,
-                        .fold_key = pend_think_fk,
-                        .fold_is_folded = folded_think,
-                        .text = hdr,
-                    });
-                    if (!folded_think) {
-                        const wrapped = try wrapTextToWidth(ca, raw_p, @max(@as(usize, 8), body_text_w -| 2));
-                        for (wrapped) |chunk| {
-                            try visual_rows.append(ca, .{ .vkind = .thinking_line, .turn_num = total_turns, .text = chunk });
-                        }
-                    }
-                }
-            },
-            .code_line => {
-                const code_w: usize = @max(@as(usize, 8), @as(usize, card_w) -| 2);
-                var ctoks: [Layout.max_code_tokens_per_line]CodeToken = undefined;
-                const ccount = tokenizeCodeLine(raw_p, &ctoks);
-                const wrows = try wrapCodeTokensToWidth(ca, ctoks[0..ccount], code_w);
-                for (wrows) |crow| {
-                    try visual_rows.append(ca, .{ .vkind = .code_line, .turn_num = total_turns, .code_tokens = crow });
-                }
-            },
-            else => {
-                const ptrim = std.mem.trimStart(u8, raw_p, " \t");
-                const ptext: []const u8 = switch (pend_kind) {
-                    .heading1 => std.mem.trimStart(u8, ptrim[1..], " "),
-                    .heading2 => std.mem.trimStart(u8, ptrim[2..], " "),
-                    .heading3 => std.mem.trimStart(u8, ptrim[3..], " "),
-                    .heading4 => std.mem.trimStart(u8, ptrim[4..], " "),
-                    .blockquote => if (ptrim.len > 1) std.mem.trimStart(u8, ptrim[1..], " ") else "",
-                    else => raw_p,
-                };
-                const spans = try enrichSpansWithAutoLinks(ca, state.io_opt, ws_abs, try parseInlineMarkdown(ca, ptext));
-                const wrows = try wrapSpansToWidth(ca, spans, body_text_w);
-                for (wrows) |srow| {
-                    switch (pend_kind) {
-                        .heading1, .heading2, .heading3, .heading4 => {
-                            const lvl: u8 = switch (pend_kind) {
-                                .heading1 => 1,
-                                .heading2 => 2,
-                                .heading3 => 3,
-                                else => 4,
-                            };
-                            try visual_rows.append(ca, .{ .vkind = .heading, .turn_num = total_turns, .level = lvl, .prefix = if (lvl == 1) "▌ " else "", .spans = srow });
-                        },
-                        .blockquote => try visual_rows.append(ca, .{ .vkind = .blockquote, .turn_num = total_turns, .prefix = "│ ", .spans = srow }),
-                        else => try visual_rows.append(ca, .{ .vkind = .paragraph, .turn_num = total_turns, .spans = srow }),
-                    }
-                }
-            },
+            }
         }
     }
 
     state.row_cache.rows = visual_rows.items;
     state.row_cache.turn_meta = turn_meta;
+    state.row_cache.total_turns = total_turns;
+    state.row_cache.last_turn_folded = last_turn_folded;
     state.row_cache.key = cache_key;
     state.row_cache.has_active_shimmer = has_active_shimmer;
     state.row_cache.last_build_bytes = ca_counter.bytes_allocated;
     state.row_cache.misses += 1;
+}
+
+fn rebuildTailRows(
+    l0: std.mem.Allocator,
+    state: *TuiAppState,
+    body_text_w: usize,
+    card_w: u16,
+) !void {
+    const pend_kind = state.md.previewCurrentLine();
+    if (state.md.line_buf.items.len == 0 or pend_kind == .thinking or state.row_cache.last_turn_folded) {
+        state.row_cache.tail_rows = &.{};
+        state.row_cache.tail_valid = false;
+        return;
+    }
+    if (state.row_cache.tail_valid and
+        state.row_cache.tail_generation == state.md.content_generation and
+        state.row_cache.tail_body_w == body_text_w and
+        state.row_cache.tail_card_w == card_w)
+    {
+        return;
+    }
+
+    if (state.row_cache.tail_arena == null) {
+        state.row_cache.tail_arena = std.heap.ArenaAllocator.init(l0);
+    } else {
+        _ = state.row_cache.tail_arena.?.reset(.retain_capacity);
+    }
+    const ta = state.row_cache.tail_arena.?.allocator();
+    const total_turns = state.row_cache.total_turns;
+    var tail_list: std.ArrayList(VisualRow) = .empty;
+    const raw_p = try ta.dupe(u8, state.md.line_buf.items);
+
+    switch (pend_kind) {
+        .code_line => {
+            const code_w: usize = @max(@as(usize, 8), @as(usize, card_w) -| 2);
+            var ctoks: [Layout.max_code_tokens_per_line]CodeToken = undefined;
+            const ccount = tokenizeCodeLine(raw_p, &ctoks);
+            const wrows = try wrapCodeTokensToWidth(ta, ctoks[0..ccount], code_w);
+            for (wrows) |crow| {
+                try tail_list.append(ta, .{ .vkind = .code_line, .turn_num = total_turns, .code_tokens = crow });
+            }
+        },
+        else => {
+            const ptrim = std.mem.trimStart(u8, raw_p, " \t");
+            const ptext: []const u8 = switch (pend_kind) {
+                .heading1 => std.mem.trimStart(u8, ptrim[1..], " "),
+                .heading2 => std.mem.trimStart(u8, ptrim[2..], " "),
+                .heading3 => std.mem.trimStart(u8, ptrim[3..], " "),
+                .heading4 => std.mem.trimStart(u8, ptrim[4..], " "),
+                .blockquote => if (ptrim.len > 1) std.mem.trimStart(u8, ptrim[1..], " ") else "",
+                else => raw_p,
+            };
+            // Skip per-character workspace stat/access checks while typing intra-line; workspace links activate at '\n' commit
+            const spans = try enrichSpansWithAutoLinks(ta, null, "", try parseInlineMarkdown(ta, ptext));
+            const wrows = try wrapSpansToWidth(ta, spans, body_text_w);
+            for (wrows) |srow| {
+                switch (pend_kind) {
+                    .heading1, .heading2, .heading3, .heading4 => {
+                        const lvl: u8 = switch (pend_kind) {
+                            .heading1 => 1,
+                            .heading2 => 2,
+                            .heading3 => 3,
+                            else => 4,
+                        };
+                        try tail_list.append(ta, .{
+                            .vkind = .heading,
+                            .turn_num = total_turns,
+                            .level = lvl,
+                            .prefix = if (lvl == 1) "▌ " else "",
+                            .spans = srow,
+                        });
+                    },
+                    .blockquote => try tail_list.append(ta, .{ .vkind = .blockquote, .turn_num = total_turns, .prefix = "│ ", .spans = srow }),
+                    else => try tail_list.append(ta, .{ .vkind = .paragraph, .turn_num = total_turns, .spans = srow }),
+                }
+            }
+        },
+    }
+
+    state.row_cache.tail_rows = tail_list.items;
+    state.row_cache.tail_generation = state.md.content_generation;
+    state.row_cache.tail_body_w = body_text_w;
+    state.row_cache.tail_card_w = card_w;
+    state.row_cache.tail_valid = true;
+}
+
+fn visualRowAt(committed: []const VisualRow, tail: []const VisualRow, idx: usize) VisualRow {
+    if (idx < committed.len) return committed[idx];
+    return tail[idx - committed.len];
 }
 
 fn renderFrame(l0: std.mem.Allocator, vx: *vaxis.Vaxis, tty_w: *std.Io.Writer, state: *TuiAppState) !void {
@@ -6231,8 +6502,9 @@ fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *vaxis
             @divFloor(@as(u64, @intCast(@max(@as(i64, 0), ms))), 100)
         else
             null;
+        const has_pending_thinking = state.md.line_buf.items.len > 0 and state.md.previewCurrentLine() == .thinking;
         const cache_key: VisualRowCacheKey = .{
-            .content_generation = state.md.content_generation,
+            .committed_generation = state.md.committed_generation,
             .card_w = card_w,
             .body_text_w = body_text_w,
             .detail_level = state.detail_level,
@@ -6240,6 +6512,7 @@ fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *vaxis
             .activity_group = state.activity_group,
             .fold_override_gen = state.fold_override_gen,
             .active_thinking_tenth = active_thinking_tenth,
+            .has_pending_thinking = has_pending_thinking,
             .valid = true,
         };
         if (state.row_cache.key.matches(cache_key)) {
@@ -6247,10 +6520,12 @@ fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *vaxis
         } else {
             try rebuildVisualRowCache(l0, state, cache_key, body_text_w, card_w);
         }
-        const visual_rows = state.row_cache.rows;
+        try rebuildTailRows(l0, state, body_text_w, card_w);
+        const committed_rows = state.row_cache.rows;
+        const tail_rows = state.row_cache.tail_rows;
         const turn_meta = state.row_cache.turn_meta;
 
-        const total = visual_rows.len;
+        const total = committed_rows.len + tail_rows.len;
         state.timeline_vp.total_items = total;
         const probe_off: usize = if (state.auto_scroll)
             total -| body_h
@@ -6261,7 +6536,7 @@ fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *vaxis
 
         var sticky_turn: usize = 0;
         if (body_h >= 2 and total > body_h and probe_off > 0 and probe_off < total) {
-            const top_vr = visual_rows[probe_off];
+            const top_vr = visualRowAt(committed_rows, tail_rows, probe_off);
             if (top_vr.turn_num > 0 and top_vr.turn_num < turn_meta.len and turn_meta[top_vr.turn_num].has_rows) {
                 if (turn_meta[top_vr.turn_num].first_row < probe_off) {
                     sticky_turn = top_vr.turn_num;
@@ -6311,7 +6586,7 @@ fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *vaxis
             row += 1;
             idx += 1;
         }) {
-            const vr = visual_rows[idx];
+            const vr = visualRowAt(committed_rows, tail_rows, idx);
             if (vr.is_active) has_visible_shimmer = true;
             const hit_opt: ?*VisibleRowHit = if (row < state.visible_hits.len) &state.visible_hits[row] else null;
             if (hit_opt) |hp| {
@@ -6530,6 +6805,7 @@ fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *vaxis
     }
 
     state.shimmer_active.store(has_visible_shimmer and state.shimmer_enabled and tokens.mode != .no_color, .release);
+    state.ticker_active.store(state.pacer.hasPending() or state.shimmer_active.load(.acquire), .release);
 
     // 5a. `@` reference autocomplete popup right above composer
     if (isAtPopupOpen(state) and win.height >= Layout.slash_popup_min_screen_height) {
@@ -7075,12 +7351,18 @@ fn renderApprovalModal(
         cur_row += 1;
     }
 
-    const actions = [4][]const u8{
+    const esc_actions = [3][]const u8{
+        "[y] Allow once",
+        "[n] Deny",
+        "[d] Deny with note...",
+    };
+    const std_actions = [4][]const u8{
         "[y] Allow once",
         "[a] Allow for session",
         "[n] Deny",
         "[d] Deny with note...",
     };
+    const actions: []const []const u8 = if (ap.is_escalation) &esc_actions else &std_actions;
     cur_row += 1;
     for (actions, 0..) |act_lbl, idx| {
         if (cur_row >= body_limit) break;
@@ -7105,6 +7387,8 @@ fn renderApprovalModal(
         try renderHairlineDivider(fa, mwin, @intCast(mwin.height - 2), tokens.border, tokens.bg_surface);
         const hint = if (ap.deny_note_active)
             "Type denial reason · Enter deny · Esc back"
+        else if (ap.is_escalation)
+            "↑/↓ select · y allow · n deny · d note · Enter"
         else
             "↑/↓ select · y allow · a session · n deny · d note · Enter";
         _ = mwin.printSegment(.{
@@ -8824,6 +9108,11 @@ test "centered Approval and Escalation modals render cleanly and resolve with de
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Tool:   bash")) != null);
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "outside workspace write")) != null);
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "y allow")) != null);
+    try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "Allow for session"));
+
+    // Pressing 'a' MUST NOT dismiss an escalation modal
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 'a' });
+    try std.testing.expect(h.state.pending_approval != null);
 
     // 2. Press 'd', type denial reason, press Enter -> resolves and clears modal
     try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 'd' });
@@ -9038,4 +9327,60 @@ test "slash argument pickers and /resume transcript hydration" {
     try h.render();
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "fix the bug")) != null);
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Bug fixed in store.zig")) != null);
+}
+
+test "StreamPacer smooth UTF-8 CJK draining and immediate flush" {
+    const gpa = std.testing.allocator;
+    var pacer: StreamPacer = .{};
+    defer pacer.deinit(gpa);
+    var md = MarkdownStreamState.init();
+    defer md.deinit(gpa);
+
+    try md.appendUserMessage(gpa, "你好");
+    try pacer.enqueueThinking(gpa, "正在检查文件");
+    try pacer.enqueueText(gpa, "完成检查，准备输出第一行。\n第二行内容");
+    try std.testing.expect(pacer.hasPending());
+
+    // Step drain preserves valid UTF-8 codepoint boundaries and drains thinking before assistant text
+    var steps: usize = 0;
+    while (pacer.think_head < pacer.think_buf.items.len and steps < 20) : (steps += 1) {
+        try std.testing.expect(try pacer.stepDrain(gpa, &md));
+    }
+    try std.testing.expectEqual(@as(usize, 0), pacer.think_buf.items.len);
+    try std.testing.expect(md.thinking_segments.items.len == 1);
+
+    // Next step begins assistant prose without splitting multi-byte UTF-8 sequences
+    try std.testing.expect(try pacer.stepDrain(gpa, &md));
+    try pacer.flushAll(gpa, &md);
+    try std.testing.expect(!pacer.hasPending());
+    try md.flushPending(gpa);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(md.lines.items[md.lines.items.len - 1].text));
+}
+
+test "VisualRowCache incremental tail avoids full rebuild during intra-line streaming" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var h = try TestRenderHarness.init(gpa, io, 80, 24);
+    defer h.deinit();
+
+    try h.state.md.appendUserMessage(gpa, "stream tail perf");
+    try h.render();
+    try std.testing.expectEqual(@as(usize, 1), h.state.row_cache.misses);
+
+    // Stream 10 intra-line tokens without '\n': committed cache MUST hit while screen updates
+    for (0..10) |i| {
+        var buf: [16]u8 = undefined;
+        const tok = try std.fmt.bufPrint(&buf, "tok{d} ", .{i});
+        try h.state.md.feedText(gpa, tok);
+        try h.render();
+    }
+    try std.testing.expectEqual(@as(usize, 1), h.state.row_cache.misses);
+    try std.testing.expectEqual(@as(usize, 10), h.state.row_cache.hits);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "tok9")) != null);
+
+    // Committing newline promotes line and increments misses once
+    try h.state.md.feedText(gpa, "end\n");
+    try h.render();
+    try std.testing.expectEqual(@as(usize, 2), h.state.row_cache.misses);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "tok9 end")) != null);
 }

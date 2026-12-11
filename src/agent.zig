@@ -2582,11 +2582,28 @@ fn hasShellCommandWord(cmd: []const u8, word: []const u8) bool {
     return false;
 }
 
+fn checkEscalatedPathToken(tok: []const u8, ws_norm: ?[]const u8) ?[]const u8 {
+    if (tok.len >= 2 and tok[0] == '/') {
+        if (std.mem.startsWith(u8, tok, "/dev/null")) return null;
+        if (ws_norm) |ws| {
+            if (pathHasWorkspacePrefix(tok, ws)) return null;
+        }
+        return "command accesses absolute path outside workspace";
+    }
+    return null;
+}
+
 fn classifyBashEscalation(io: std.Io, alloc: std.mem.Allocator, cwd_raw: []const u8, cmd: []const u8) ?[]const u8 {
     for ([_][]const u8{ "sudo", "doas", "su", "pkexec", "mkfs", "chmod", "chown", "mount", "umount", "shutdown", "reboot" }) |kw| {
         if (hasShellCommandWord(cmd, kw)) return "privileged system command requires escalation";
     }
-    if (std.mem.indexOf(u8, cmd, "rm -rf /") != null or
+    if (std.mem.indexOf(u8, cmd, "rm -rf") != null or
+        std.mem.indexOf(u8, cmd, "rm -fr") != null or
+        std.mem.indexOf(u8, cmd, "git push --force") != null or
+        std.mem.indexOf(u8, cmd, "git push -f") != null or
+        std.mem.indexOf(u8, cmd, "git reset --hard") != null or
+        std.mem.indexOf(u8, cmd, "git clean -fd") != null or
+        std.mem.indexOf(u8, cmd, "git clean -fdx") != null or
         std.mem.indexOf(u8, cmd, "dd if=") != null or
         std.mem.indexOf(u8, cmd, "| sh") != null or
         std.mem.indexOf(u8, cmd, "| bash") != null or
@@ -2608,13 +2625,31 @@ fn classifyBashEscalation(io: std.Io, alloc: std.mem.Allocator, cwd_raw: []const
     var tok_it = std.mem.tokenizeAny(u8, cmd, " \t\r\n\"'`;|&()");
     while (tok_it.next()) |raw_tok| {
         var tok = raw_tok;
-        if (std.mem.startsWith(u8, tok, ">>")) tok = tok[2..] else if (std.mem.startsWith(u8, tok, ">")) tok = tok[1..];
-        if (tok.len >= 2 and tok[0] == '/') {
-            if (std.mem.startsWith(u8, tok, "/dev/null")) continue;
-            if (ws_norm) |ws| {
-                if (pathHasWorkspacePrefix(tok, ws)) continue;
+        for ([_][]const u8{ "2>>", "2>", "1>>", "1>", ">>", ">", "<" }) |pfx| {
+            if (std.mem.startsWith(u8, tok, pfx)) {
+                tok = tok[pfx.len..];
+                break;
             }
-            return "command accesses absolute path outside workspace";
+        }
+        if (std.mem.eql(u8, tok, "..") or
+            std.mem.eql(u8, tok, "~") or
+            std.mem.eql(u8, tok, "$HOME") or
+            std.mem.eql(u8, tok, "${HOME}"))
+        {
+            return "command references path outside workspace";
+        }
+        if (std.mem.indexOf(u8, tok, "://") != null) continue;
+        if (checkEscalatedPathToken(tok, ws_norm)) |msg| return msg;
+        if (std.mem.indexOfScalar(u8, tok, '=')) |eq| {
+            const val = tok[eq + 1 ..];
+            if (std.mem.eql(u8, val, "..") or
+                std.mem.eql(u8, val, "~") or
+                std.mem.eql(u8, val, "$HOME") or
+                std.mem.eql(u8, val, "${HOME}"))
+            {
+                return "command references path outside workspace";
+            }
+            if (checkEscalatedPathToken(val, ws_norm)) |msg| return msg;
         }
     }
     return null;
@@ -3394,9 +3429,12 @@ fn executeTurn(self: *Session, prompt: []const u8) !void {
                 continue;
             }
 
-            // 2. 同步 pre_tool 策略门控（若 modify 参数则再次校验 JSON 合法性）
+            // 2. 同步 pre_tool 策略门控（交互式会话忽略未信任硬拒绝，交由 Step 3c 弹审批/提权卡；无头会话严格拒绝）
             var effective_args: []const u8 = tc.args.items;
-            const decision = self.ext.evalRuleHook(.pre_tool, .{ .tool_name = tc.name, .args_json = effective_args });
+            const decision = if (self.cfg.interactive_mode)
+                self.ext.evalPolicyRuleHooks(.pre_tool, .{ .tool_name = tc.name, .args_json = effective_args })
+            else
+                self.ext.evalRuleHook(.pre_tool, .{ .tool_name = tc.name, .args_json = effective_args });
             switch (decision) {
                 .deny => |reason| {
                     try emitEvent(self, .{ .tool_end = .{ .call_id = tc.id, .name = tc.name, .content = reason, .is_error = true } });
@@ -5317,4 +5355,63 @@ test "Session hydrateHistoryFromWal, switchToWal, startNewSessionWal, and export
     try sess.startNewSessionWal();
     try std.testing.expectEqual(@as(usize, 0), sess.history.items.len);
     try std.testing.expectEqual(@as(u64, 1), sess.next_turn_id);
+}
+
+test "classifyBashEscalation detects destructive ops, outside redirects, key=val paths, and interactive untrusted approval gating" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(tmp_path);
+
+    // 1. Escalation detection for paths/redirects/destructive git/rm commands
+    for ([_][]const u8{
+        "cd ..",
+        "ls ~",
+        "echo $HOME",
+        "echo ${HOME}",
+        "echo x >/tmp/a",
+        "cmd 2>>/tmp/err",
+        "tool --out=/tmp/a",
+        "rm -rf build",
+        "git push --force origin main",
+        "git reset --hard HEAD~1",
+    }) |cmd| {
+        try std.testing.expect(classifyBashEscalation(io, gpa, tmp_path, cmd) != null);
+    }
+
+    // 2. Safe workspace commands & HTTP URLs MUST NOT falsely escalate
+    for ([_][]const u8{
+        "git status",
+        "echo ok >/dev/null",
+        "curl https://example.com/a",
+    }) |cmd| {
+        try std.testing.expectEqual(@as(?[]const u8, null), classifyBashEscalation(io, gpa, tmp_path, cmd));
+    }
+
+    // 3. Untrusted workspace in interactive mode bypasses untrusted pre_tool hard-deny so approval/escalation triggers
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, tmp_path, false, .{});
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    // Headless evalRuleHook still denies untrusted mutating tools; evalPolicyRuleHooks allows reaching Step 3c
+    try std.testing.expect(ext.evalRuleHook(.pre_tool, .{ .tool_name = "bash", .args_json = "{\"command\":\"echo hi\"}" }) == .deny);
+    try std.testing.expect(ext.evalPolicyRuleHooks(.pre_tool, .{ .tool_name = "bash", .args_json = "{\"command\":\"echo hi\"}" }) == .allow);
+
+    const sess = try Session.create(&allocs, io, .{
+        .endpoint_url = "http://127.0.0.1:9/v1",
+        .model = "mock-model",
+        .interactive_mode = true,
+    }, &ext, &reg);
+    defer sess.deinit();
+
+    try ext.config.setKey("permission_mode", "ask", .global);
+    try std.testing.expectEqual(PermissionOutcome.approve, classifyToolPermission(sess, gpa, "bash", "{\"command\":\"echo hi\"}").outcome);
+
+    try ext.config.setKey("permission_mode", "auto", .global);
+    try std.testing.expectEqual(PermissionOutcome.escalate, classifyToolPermission(sess, gpa, "write", "{\"path\":\"/tmp/outside.txt\"}").outcome);
 }

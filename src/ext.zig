@@ -1622,23 +1622,16 @@ pub const ExtManager = struct {
     }
 
     /// § 2 全局横切安全门控（先于普通扩展）：
-    /// 1) 未信任工作区拦截写入/执行类工具；
-    /// 2) 全局 deny 规则恒压过项目 allow；
-    /// 3) 依次匹配声明式 rule 钩子（allow / deny / modify / inject_context）。
-    pub fn evalRuleHook(self: *const ExtManager, point: HookPoint, payload: HookPayload) HookDecision {
-        // 1. Untrusted workspace baseline gate
-        if (!self.trusted and point == .pre_tool) {
-            if (isMutatingTool(payload.tool_name)) {
-                return .{ .deny = "Untrusted workspace: mutating tools disabled until approved." };
-            }
-        }
-
-        // 2. Global deny list (locked across all layers)
+    /// 1) 全局 deny 规则恒压过项目 allow；
+    /// 2) 依次匹配声明式 rule 钩子（allow / deny / modify / inject_context）。
+    /// 不含“未信任工作区直接拒绝修改类工具”基线，供交互式会话后续进入 ask/auto 审批弹框。
+    pub fn evalPolicyRuleHooks(self: *const ExtManager, point: HookPoint, payload: HookPayload) HookDecision {
+        // 1. Global deny list (locked across all layers)
         if (point == .pre_tool and self.config.isGloballyDenied(payload.tool_name)) {
             return .{ .deny = "Tool blocked by global deny policy." };
         }
 
-        // 3. Global/builtin/env/cli deny rules ALWAYS beat project allow rules (V3-Model 5)
+        // 2. Global/builtin/env/cli deny rules ALWAYS beat project allow rules (V3-Model 5)
         for (self.rule_hooks.items) |rule| {
             if (rule.point != point or rule.action != .deny) continue;
             if (rule.source == .project) continue;
@@ -1647,7 +1640,7 @@ pub const ExtManager = struct {
             }
         }
 
-        // 4. Project rules (only present when trusted) take precedence over global non-deny rules
+        // 3. Project rules (only present when trusted) take precedence over global non-deny rules
         for (self.rule_hooks.items) |rule| {
             if (rule.point != point or rule.source != .project) continue;
             if (ruleMatchesPayload(rule, payload)) {
@@ -1655,7 +1648,7 @@ pub const ExtManager = struct {
             }
         }
 
-        // 5. Global / builtin / plugin non-deny rules
+        // 4. Global / builtin / plugin non-deny rules
         for (self.rule_hooks.items) |rule| {
             if (rule.point != point or rule.source == .project or rule.action == .deny) continue;
             if (ruleMatchesPayload(rule, payload)) {
@@ -1664,6 +1657,17 @@ pub const ExtManager = struct {
         }
 
         return .allow;
+    }
+
+    /// 完整横切安全门控：在 `evalPolicyRuleHooks` 前叠加“未信任工作区硬拒绝写入/执行类工具”（供无头与策略测试使用）。
+    pub fn evalRuleHook(self: *const ExtManager, point: HookPoint, payload: HookPayload) HookDecision {
+        // Untrusted workspace baseline gate
+        if (!self.trusted and point == .pre_tool) {
+            if (isMutatingTool(payload.tool_name)) {
+                return .{ .deny = "Untrusted workspace: mutating tools disabled until approved." };
+            }
+        }
+        return self.evalPolicyRuleHooks(point, payload);
     }
 
     pub fn findSkill(self: *const ExtManager, name: []const u8) ?*const SkillEntry {
