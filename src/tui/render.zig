@@ -1645,17 +1645,17 @@ pub fn collectComposerSpans(fa: std.mem.Allocator, line_idx: usize, line: []cons
 fn composerSpanStyle(tokens: ThemeTokens, kind: ComposerSpanKind) vaxis.Style {
     if (tokens.mode == .no_color) {
         return switch (kind) {
-            .plain => tokens.inputStyle(),
+            .plain => tokens.primaryStyle(),
             .paste_pill => .{ .bold = true, .ul_style = .single },
             .at_ref => .{ .bold = true, .ul_style = .single },
             .slash_cmd => .{ .bold = true },
         };
     }
     return switch (kind) {
-        .plain => tokens.inputStyle(),
+        .plain => tokens.primaryStyle(),
         .paste_pill => .{ .fg = tokens.fg_primary, .bg = tokens.bg_accent_soft, .bold = true },
-        .at_ref => .{ .fg = tokens.link, .bg = tokens.bg_input, .bold = true },
-        .slash_cmd => .{ .fg = tokens.accent, .bg = tokens.bg_input, .bold = true },
+        .at_ref => .{ .fg = tokens.link, .bg = tokens.bg_canvas, .bold = true },
+        .slash_cmd => .{ .fg = tokens.accent, .bg = tokens.bg_canvas, .bold = true },
     };
 }
 
@@ -1771,15 +1771,32 @@ pub fn renderComposerCard(
     }
     const cur_prefix_slice = state.composer.items[cur_line_start..clamped_cur];
 
-    const fixed_chrome_rows: u16 = top_hdr_rows + Layout.bottom_bar_rows + comp_bot_gap + comp_top_gap + (comp_pad_y * 2);
+    const border_y: u16 = if (win.height >= Layout.composer_border_min_height) 1 else 0;
+    const inner_top: u16 = border_y + comp_pad_y;
+
+    const fixed_chrome_rows: u16 = top_hdr_rows + Layout.bottom_bar_rows + comp_bot_gap + comp_top_gap + (inner_top * 2);
     const max_avail_comp_h: u16 = @max(@as(u16, 1), win.height -| (fixed_chrome_rows + 1));
     const desired_comp_rows: u16 = @intCast(@min(@as(usize, Layout.composer_max_rows), comp_lines.items.len));
     const comp_text_rows: u16 = @min(desired_comp_rows, max_avail_comp_h);
-    const comp_total_rows: u16 = comp_text_rows + (comp_pad_y * 2);
+    const comp_total_rows: u16 = comp_text_rows + (inner_top * 2);
 
     const comp_y: i17 = @intCast(win.height - (Layout.bottom_bar_rows + comp_bot_gap + comp_total_rows));
     const comp_win = win.child(.{ .x_off = @intCast(margin_x), .y_off = comp_y, .width = comp_w, .height = comp_total_rows });
-    comp_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.inputStyle() });
+    comp_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.primaryStyle() });
+
+    if (border_y > 0 and comp_total_rows >= 2) {
+        const rule_fg: vaxis.Color = if (state.is_running and state.shimmer_enabled and tokens.mode != .no_color)
+            theme.breatheColor(tokens.border, tokens.accent, state.shimmer_phase, 8)
+        else
+            tokens.border;
+        const top_rule_style: vaxis.Style = .{ .fg = rule_fg, .bg = tokens.bg_canvas };
+        const bot_rule_style: vaxis.Style = .{ .fg = tokens.border, .bg = tokens.bg_canvas };
+        var rx: u16 = 0;
+        while (rx < comp_w) : (rx += 1) {
+            comp_win.writeCell(rx, 0, .{ .char = .{ .grapheme = "─", .width = 1 }, .style = top_rule_style });
+            comp_win.writeCell(rx, comp_total_rows - 1, .{ .char = .{ .grapheme = "─", .width = 1 }, .style = bot_rule_style });
+        }
+    }
 
     const prompt_fg: vaxis.Color = if (state.is_running) blk: {
         if (state.shimmer_enabled and tokens.mode != .no_color) {
@@ -1804,20 +1821,20 @@ pub fn renderComposerCard(
 
     while (comp_r < comp_text_rows and comp_scroll + comp_r < comp_lines.items.len) : (comp_r += 1) {
         const lidx = comp_scroll + comp_r;
-        const draw_row: u16 = comp_pad_y + comp_r;
+        const draw_row: u16 = inner_top + comp_r;
         if (lidx == 0) {
             if (comp_w >= prompt_cols) {
-                const glyph: []const u8 = if (state.is_running) md_mod.brailleSpinner(state.shimmer_phase) else "❯";
-                const lead_txt = try fa.print("  {s}  ", .{glyph});
+                const glyph: []const u8 = if (state.is_running) md_mod.brailleSpinner(state.shimmer_phase) else ">";
+                const lead_txt = try fa.print(" {s} ", .{glyph});
                 _ = comp_win.printSegment(.{
                     .text = lead_txt,
-                    .style = .{ .fg = prompt_fg, .bg = tokens.bg_input, .bold = true },
+                    .style = .{ .fg = prompt_fg, .bg = tokens.bg_canvas, .bold = true },
                 }, .{ .row_offset = draw_row, .col_offset = 0 });
             }
         } else if (comp_w >= prompt_cols) {
             _ = comp_win.printSegment(.{
                 .text = Layout.composer_cont_prompt,
-                .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_input, .bold = true },
+                .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_canvas, .bold = true },
             }, .{ .row_offset = draw_row, .col_offset = 0 });
         }
 
@@ -1830,7 +1847,7 @@ pub fn renderComposerCard(
             if (comp_w > prompt_cols) {
                 _ = comp_win.printSegment(.{
                     .text = shown_ph,
-                    .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_input },
+                    .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_canvas },
                 }, .{ .row_offset = draw_row, .col_offset = @intCast(prompt_cols) });
             }
             cursor_vis_row = 0;
@@ -1869,9 +1886,9 @@ pub fn renderComposerCard(
         }
     }
 
-    // Hardware blinking block cursor (DECSCUSR 1) positioned by display width inside elevated composer card
+    // Hardware blinking block cursor (DECSCUSR 1) positioned by display width inside transparent ruled composer
     if (!state.queue.focused and state.pending_approval == null and state.pending_question == null and !state.rewind_panel_open) {
-        comp_win.showCursor(cursor_vis_col, comp_pad_y + cursor_vis_row);
+        comp_win.showCursor(cursor_vis_col, inner_top + cursor_vis_row);
         comp_win.setCursorShape(.block_blink);
     } else {
         win.hideCursor();

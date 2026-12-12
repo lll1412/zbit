@@ -1385,4 +1385,7 @@ cd /home/l/AI/apps/zbit
 10. **实时未确认预览（含代码块配色预览）与跨会话持久化输入历史（`src/tui*`）**：
    - **`/theme ` 等可预览选项实时预览**：在 `/theme ` 浮窗、`Ctrl+P` `theme`/`view` 选择器及 `/thinking ` / `/permissions ` 浮窗内上下移动或过滤时即刻刷新渲染预览，`*` / `✓ current` 保留在已保存项上；`/theme ` 底部与 `Ctrl+P` 主题选择器内置 `renderThemeCodePreviewBlock` 实时语法高亮代码块（含关键词/字符串/数字/注释、行内代码胶囊及 Diff 增删色样）；按 `Esc`、关闭面板或退格离开参数区自动完整回退，仅按 `Enter` 时提交并持久化。
    - **跨会话/跨重启输入历史（`history.jsonl`）**：将 `Layout.prompt_history_max` 提升至 `2048`；`TuiAppState` 启动时从 `$ZBIT_CONFIG_DIR/history.jsonl`（默认 `~/.config/zbit/history.jsonl`）加载历史，每次发送非退出消息按 JSONL 增量追加写入磁盘（超出容量上限时原子重写压缩）；`/new`、退出会话或关闭应用后重开，按 `↑`/`↓` 方向键仍可随时调回历次发送内容（包含多行与中文），且回忆 `/...` 历史项时不会误弹自动补全列表拦截方向键。
+11. **透明上下边界线宽敞输入区与靠左 `>` 提示符（`src/tui*`）**：
+   - **去背景改上下分割线 + 上下内边距**：移除输入区独立 `bg_input` 底色填充，整体直接绘制于 `tokens.bg_canvas` 画布之上；开启 `Layout.composer_border_min_height = 10`（上下 `─` 横向边界线，运行态顶线随 `breatheColor` 轻呼吸）与 `Layout.composer_pad_y = 1`（`win.height >= 14` 时上下各 1 行空白内边距，`composer_top_gap = 0`，单行输入总高 5 行），高度极小时自动平滑退化为 3 行或 1 行。
+   - **靠左 `>` 提示符**：将 `Layout.composer_prompt` 设为 `" > "`（`Layout.composer_prompt_cols = 3`，续行 `" · "`），使 `>` 更贴近输入区左缘。
 

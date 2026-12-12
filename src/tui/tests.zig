@@ -1130,7 +1130,7 @@ test "renderFrame: sticky scrolled user prompt header and unclipped bottom" {
     try std.testing.expect(std.mem.indexOf(u8, sticky_bot, "Turn #2") != null);
 }
 
-test "renderFrame: composer card has bg_card, effort rail, metadata bar, and collapses on short height" {
+test "renderFrame: transparent composer has top/bottom rules, inner padding, left > prompt, and collapses on short height" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var h = try TestRenderHarness.init(gpa, io, 80, 24);
@@ -1140,43 +1140,52 @@ test "renderFrame: composer card has bg_card, effort rail, metadata bar, and col
     try h.render();
 
     const screen = &h.vx.screen;
-    // Row 23 = unified bottom status bar, Row 22 = single-row spacious composer (bg_input, zero ┃ rail), Row 21 = top gap (bg_canvas)
+    // Row 23 = status bar; rows 18..22 = 5-row transparent ruled composer (top ─, top pad, " > " input, bottom pad, bottom ─)
     const bar_txt = try extractRowText(gpa, screen, 23);
     defer gpa.free(bar_txt);
     try std.testing.expect(std.mem.indexOf(u8, bar_txt, "[ASK]") != null);
     try std.testing.expect(std.mem.indexOf(u8, bar_txt, "ctx ") != null);
     try std.testing.expect(std.mem.indexOf(u8, bar_txt, "░░░░") != null);
 
-    const comp_txt = try extractRowText(gpa, screen, 22);
+    const top_rule = try extractRowText(gpa, screen, 18);
+    defer gpa.free(top_rule);
+    try std.testing.expect(std.mem.indexOf(u8, top_rule, "────") != null);
+    const bot_rule = try extractRowText(gpa, screen, 22);
+    defer gpa.free(bot_rule);
+    try std.testing.expect(std.mem.indexOf(u8, bot_rule, "────") != null);
+
+    const comp_txt = try extractRowText(gpa, screen, 20);
     defer gpa.free(comp_txt);
-    try std.testing.expect(std.mem.indexOf(u8, comp_txt, "  ❯  ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, comp_txt, " > ") != null);
     try std.testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, comp_txt, "┃"));
     try std.testing.expect(std.mem.indexOf(u8, comp_txt, "Message zbit") != null);
 
-    const lead_cell = screen.readCell(0, 22).?;
-    try std.testing.expectEqual(tokens.bg_input, lead_cell.style.bg);
+    const lead_cell = screen.readCell(0, 20).?;
+    try std.testing.expectEqual(tokens.bg_canvas, lead_cell.style.bg);
     try std.testing.expectEqualStrings(" ", lead_cell.char.grapheme);
-    const chevron_cell = screen.readCell(2, 22).?;
-    try std.testing.expectEqualStrings("❯", chevron_cell.char.grapheme);
+    const chevron_cell = screen.readCell(1, 20).?;
+    try std.testing.expectEqualStrings(">", chevron_cell.char.grapheme);
     try std.testing.expectEqual(tokens.accent, chevron_cell.style.fg);
-    try std.testing.expectEqual(tokens.bg_input, chevron_cell.style.bg);
+    try std.testing.expectEqual(tokens.bg_canvas, chevron_cell.style.bg);
 
-    var c: u16 = 0;
-    while (c < screen.width) : (c += 1) {
-        const cell = screen.readCell(c, 21).?;
-        try std.testing.expectEqualStrings(" ", cell.char.grapheme);
-        try std.testing.expectEqual(tokens.bg_canvas, cell.style.bg);
+    for ([_]u16{ 19, 21 }) |pad_row| {
+        var c: u16 = 0;
+        while (c < screen.width) : (c += 1) {
+            const cell = screen.readCell(c, pad_row).?;
+            try std.testing.expectEqualStrings(" ", cell.char.grapheme);
+            try std.testing.expectEqual(tokens.bg_canvas, cell.style.bg);
+        }
     }
 
-    // Tiny terminal height (< composer_gap_min_height): top gap collapses cleanly, 1-row composer stays crisp at row 6
+    // Tiny terminal height (< composer_border_min_height): rules & pad collapse cleanly, 1-row composer stays crisp at row 6
     try h.vx.resize(gpa, &h.out.writer, .{ .rows = 8, .cols = 80, .x_pixel = 0, .y_pixel = 0 });
     try h.render();
     const tiny_bar = try extractRowText(gpa, &h.vx.screen, 7);
     defer gpa.free(tiny_bar);
     try std.testing.expect(std.mem.indexOf(u8, tiny_bar, "ctx ") != null);
-    const tiny_comp_cell = h.vx.screen.readCell(2, 6).?;
-    try std.testing.expectEqual(tokens.bg_input, tiny_comp_cell.style.bg);
-    try std.testing.expectEqualStrings("❯", tiny_comp_cell.char.grapheme);
+    const tiny_comp_cell = h.vx.screen.readCell(1, 6).?;
+    try std.testing.expectEqual(tokens.bg_canvas, tiny_comp_cell.style.bg);
+    try std.testing.expectEqualStrings(">", tiny_comp_cell.char.grapheme);
 }
 
 test "renderFrame: dark/light theme RGB cells, user > highlight, and no top bar" {
@@ -1846,14 +1855,14 @@ test "ListViewport, flush popup positioning, 1/N counter, and slash popup wrap-a
     try std.testing.expect(mcount > 1);
     try std.testing.expectEqual(@as(usize, 0), h.state.slash_popup_vp.selected);
 
-    // Rounded popup top border holds 1/N index counter and last item sits inside bottom border flush above composer row 22
+    // Rounded popup top border holds 1/N index counter and last item sits inside bottom border flush above composer top rule (row 18)
     var cnt_buf: [24]u8 = undefined;
     const expect_cnt1 = try std.fmt.bufPrint(&cnt_buf, "1/{d}", .{mcount});
     const badge_row = (try findRowContaining(gpa, &h.vx.screen, expect_cnt1)).?;
     const vis_rows = @min(mcount, Layout.slash_popup_max_rows);
     const bot_item_row = badge_row + @as(u16, @intCast(vis_rows));
-    // Composer is at row 22 on an 80x24 screen; popup bottom border is at row 21 -> last popup item sits at row 20
-    try std.testing.expectEqual(@as(u16, 20), bot_item_row);
+    // Composer starts at row 18 on an 80x24 screen; popup bottom border is at row 17 -> last popup item sits at row 16
+    try std.testing.expectEqual(@as(u16, 16), bot_item_row);
 
     // Up from 0 wraps to last command and updates badge to N/N
     try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.up });
@@ -3736,38 +3745,41 @@ test "renderComposerCard: active border, running pulsing rail & hints, inline pi
     h.state.cursor = h.state.composer.items.len;
     try h.render();
 
-    // Single-row spacious composer at row 22 on bg_input (row 21 is clean bg_canvas top gap)
-    const gap_cell = h.vx.screen.readCell(1, 21).?;
-    try std.testing.expectEqual(tokens.bg_canvas, gap_cell.style.bg);
-    try std.testing.expectEqualStrings(" ", gap_cell.char.grapheme);
+    // Transparent ruled composer spans rows 18..22 on bg_canvas; input sits at row 20 with top/bottom rules at 18/22 and inner padding at 19/21
+    const top_rule_cell = h.vx.screen.readCell(1, 18).?;
+    try std.testing.expectEqual(tokens.bg_canvas, top_rule_cell.style.bg);
+    try std.testing.expectEqualStrings("─", top_rule_cell.char.grapheme);
+    const pad_cell = h.vx.screen.readCell(1, 19).?;
+    try std.testing.expectEqual(tokens.bg_canvas, pad_cell.style.bg);
+    try std.testing.expectEqualStrings(" ", pad_cell.char.grapheme);
 
-    // Inline styling on row 22: col_base = Layout.composer_prompt_cols ("  ❯  ") = 5
+    // Inline styling on row 20: col_base = Layout.composer_prompt_cols (" > ") = 3
     const text_x0: u16 = @as(u16, @intCast(Layout.composer_prompt_cols));
-    const slash_cell = h.vx.screen.readCell(text_x0, 22).?;
+    const slash_cell = h.vx.screen.readCell(text_x0, 20).?;
     try std.testing.expectEqualStrings("/", slash_cell.char.grapheme);
     try std.testing.expectEqual(tokens.accent, slash_cell.style.fg);
-    try std.testing.expectEqual(tokens.bg_input, slash_cell.style.bg);
+    try std.testing.expectEqual(tokens.bg_canvas, slash_cell.style.bg);
     try std.testing.expect(slash_cell.style.bold);
 
-    const at_cell = h.vx.screen.readCell(text_x0 + 7, 22).?;
+    const at_cell = h.vx.screen.readCell(text_x0 + 7, 20).?;
     try std.testing.expectEqualStrings("@", at_cell.char.grapheme);
     try std.testing.expectEqual(tokens.link, at_cell.style.fg);
-    try std.testing.expectEqual(tokens.bg_input, at_cell.style.bg);
+    try std.testing.expectEqual(tokens.bg_canvas, at_cell.style.bg);
     try std.testing.expect(at_cell.style.bold);
 
-    const paste_cell = h.vx.screen.readCell(text_x0 + 18, 22).?;
+    const paste_cell = h.vx.screen.readCell(text_x0 + 18, 20).?;
     try std.testing.expectEqualStrings("[", paste_cell.char.grapheme);
     try std.testing.expectEqual(tokens.fg_primary, paste_cell.style.fg);
     try std.testing.expectEqual(tokens.bg_accent_soft, paste_cell.style.bg);
     try std.testing.expect(paste_cell.style.bold);
 
-    // Hardware cursor sits right after "[paste #1 +12 lines]" on row 22
+    // Hardware cursor sits right after "[paste #1 +12 lines]" on row 20
     const expected_col: u16 = text_x0 + @as(u16, @intCast(utf8DisplayWidth(h.state.composer.items)));
     try std.testing.expect(h.vx.screen.cursor_vis);
     try std.testing.expectEqual(expected_col, h.vx.screen.cursor.col);
-    try std.testing.expectEqual(@as(u16, 22), h.vx.screen.cursor.row);
+    try std.testing.expectEqual(@as(u16, 20), h.vx.screen.cursor.row);
 
-    // Running state: prompt glyph becomes breathing braille spinner, status bar shows spinner & telemetry
+    // Running state: prompt glyph at col 1 becomes breathing braille spinner, status bar shows spinner & telemetry
     h.state.is_running = true;
     h.state.shimmer_phase = 4;
     h.state.prompt_tokens = 63_000;
@@ -3776,7 +3788,7 @@ test "renderComposerCard: active border, running pulsing rail & hints, inline pi
     h.state.tok_per_sec = 42;
     try h.render();
 
-    const run_prompt = h.vx.screen.readCell(2, 22).?;
+    const run_prompt = h.vx.screen.readCell(1, 20).?;
     try std.testing.expectEqualStrings(render.BRAILLE_SPINNER_FRAMES[4], run_prompt.char.grapheme);
     try std.testing.expectEqual(tokens.accent, run_prompt.style.fg);
 
@@ -3820,12 +3832,12 @@ test "renderComposerCard preserves exact hardware cursor col across scrolled inl
     h.state.cursor = h.state.composer.items.len;
     try h.render();
 
-    const comp_txt = try extractRowText(gpa, &h.vx.screen, 22);
+    const comp_txt = try extractRowText(gpa, &h.vx.screen, 20);
     defer gpa.free(comp_txt);
     const tail_byte_idx = std.mem.indexOf(u8, comp_txt, "tail").?;
     const tail_col: u16 = @intCast(utf8DisplayWidth(comp_txt[0..tail_byte_idx]) + 4);
     try std.testing.expectEqual(tail_col, h.vx.screen.cursor.col);
-    try std.testing.expectEqual(@as(u16, 22), h.vx.screen.cursor.row);
+    try std.testing.expectEqual(@as(u16, 20), h.vx.screen.cursor.row);
 }
 
 test "renderComposerCard respects sidebar main_w split and deduplicates model in bottom bar" {
@@ -3837,13 +3849,16 @@ test "renderComposerCard respects sidebar main_w split and deduplicates model in
     const tokens = themeTokens(.dark);
     try h.render();
 
-    // Sidebar is open at 140x40 (width 30 -> main_w = 110), separated cleanly via tonal bg_surface vs bg_input on composer row 38.
-    const side_cell = h.vx.screen.readCell(110, 38).?;
+    // Sidebar is open at 140x40 (width 30 -> main_w = 110), separated cleanly via tonal bg_surface vs bg_canvas on composer rows 34..38.
+    const side_cell = h.vx.screen.readCell(110, 36).?;
     try std.testing.expectEqualStrings(" ", side_cell.char.grapheme);
     try std.testing.expectEqual(tokens.bg_surface, side_cell.style.bg);
 
-    const comp_edge = h.vx.screen.readCell(109, 38).?;
-    try std.testing.expectEqual(tokens.bg_input, comp_edge.style.bg);
+    const comp_rule_edge = h.vx.screen.readCell(109, 34).?;
+    try std.testing.expectEqualStrings("─", comp_rule_edge.char.grapheme);
+    try std.testing.expectEqual(tokens.bg_canvas, comp_rule_edge.style.bg);
+    const comp_edge = h.vx.screen.readCell(109, 36).?;
+    try std.testing.expectEqual(tokens.bg_canvas, comp_edge.style.bg);
 
     // Unified bottom bar (row 39) shows [ASK], effort dots, and keycap hints, WITHOUT model name when sidebar is open.
     const bar_open = try extractRowText(gpa, &h.vx.screen, 39);
@@ -3855,8 +3870,11 @@ test "renderComposerCard respects sidebar main_w split and deduplicates model in
     // Toggle sidebar hidden -> composer expands across full 140 cols and status bar restores model & ctx telemetry.
     h.state.chrome.sidebar_hidden = true;
     try h.render();
-    const expanded_cell = h.vx.screen.readCell(139, 38).?;
-    try std.testing.expectEqual(tokens.bg_input, expanded_cell.style.bg);
+    const expanded_rule = h.vx.screen.readCell(139, 34).?;
+    try std.testing.expectEqualStrings("─", expanded_rule.char.grapheme);
+    try std.testing.expectEqual(tokens.bg_canvas, expanded_rule.style.bg);
+    const expanded_cell = h.vx.screen.readCell(139, 36).?;
+    try std.testing.expectEqual(tokens.bg_canvas, expanded_cell.style.bg);
     const bar_closed = try extractRowText(gpa, &h.vx.screen, 39);
     defer gpa.free(bar_closed);
     try std.testing.expect(std.mem.indexOf(u8, bar_closed, DefaultStrings.model) != null);
@@ -4065,35 +4083,48 @@ test "thinking fold block renders tonal surface without loud [Ctrl+O] pill, expa
     try std.testing.expectEqual(tokens.bg_surface, body_rail.style.bg);
 }
 
-test "single-row composer grows smoothly on multiline input with zero ┃ bars and clean Light mode separation" {
+test "transparent ruled composer grows smoothly on multiline input with > prompt and Light mode bg_canvas" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var h = try TestRenderHarness.init(gpa, io, 80, 24);
     defer h.deinit();
 
-    // Light mode surface separation: bg_canvas != bg_surface != bg_card != bg_input
+    // Light mode surface separation: bg_canvas != bg_surface != bg_card
     h.state.theme_mode = .light;
     const light = themeTokens(.light);
     try std.testing.expect(!std.meta.eql(light.bg_canvas, light.bg_surface));
     try std.testing.expect(!std.meta.eql(light.bg_surface, light.bg_card));
-    try std.testing.expect(!std.meta.eql(light.bg_surface, light.bg_input));
 
-    // Multiline draft expands composer height cleanly without triple ┃ bars
+    // Multiline draft expands composer cleanly inside top/bottom ─ rules (rows 17 & 22) + 1-row padding (rows 18 & 21)
     try h.state.composer.appendSlice(gpa, "line one\nline two");
     h.state.cursor = h.state.composer.items.len;
     try h.render();
 
+    const r17 = try extractRowText(gpa, &h.vx.screen, 17);
+    defer gpa.free(r17);
+    const r18 = try extractRowText(gpa, &h.vx.screen, 18);
+    defer gpa.free(r18);
+    const r19 = try extractRowText(gpa, &h.vx.screen, 19);
+    defer gpa.free(r19);
+    const r20 = try extractRowText(gpa, &h.vx.screen, 20);
+    defer gpa.free(r20);
     const r21 = try extractRowText(gpa, &h.vx.screen, 21);
     defer gpa.free(r21);
     const r22 = try extractRowText(gpa, &h.vx.screen, 22);
     defer gpa.free(r22);
-    try std.testing.expect(std.mem.indexOf(u8, r21, "  ❯  line one") != null);
-    try std.testing.expect(std.mem.indexOf(u8, r22, "  ·  line two") != null);
-    try std.testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, r21, "┃"));
-    try std.testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, r22, "┃"));
-    try std.testing.expectEqual(light.bg_input, h.vx.screen.readCell(0, 21).?.style.bg);
-    try std.testing.expectEqual(light.bg_input, h.vx.screen.readCell(0, 22).?.style.bg);
+
+    try std.testing.expect(std.mem.indexOf(u8, r17, "────") != null);
+    try std.testing.expectEqualStrings("", std.mem.trim(u8, r18, " "));
+    try std.testing.expect(std.mem.indexOf(u8, r19, " > line one") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r20, " · line two") != null);
+    try std.testing.expectEqualStrings("", std.mem.trim(u8, r21, " "));
+    try std.testing.expect(std.mem.indexOf(u8, r22, "────") != null);
+    try std.testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, r19, "┃"));
+    try std.testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, r20, "┃"));
+    try std.testing.expectEqual(light.bg_canvas, h.vx.screen.readCell(0, 19).?.style.bg);
     try std.testing.expectEqual(light.bg_canvas, h.vx.screen.readCell(0, 20).?.style.bg);
+    try std.testing.expectEqual(light.bg_canvas, h.vx.screen.readCell(0, 17).?.style.bg);
+    try std.testing.expectEqual(light.bg_canvas, h.vx.screen.readCell(0, 22).?.style.bg);
 }
 
 test "/theme, /thinking, /permissions slash-arg popups support live unconfirmed preview, code theme preview, Esc/edit-away revert, and Enter commit" {

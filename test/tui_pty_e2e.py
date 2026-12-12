@@ -564,17 +564,20 @@ def main() -> int:
         pty_sess = PtySession(ws_dir, env, cols=80, rows=24)
         try:
             pty_sess.wait_for(
-                lambda s: "ctx " in s.row_text(23) and "cache " in s.row_text(23) and "❯" in s.row_text(22),
+                lambda s: "ctx " in s.row_text(23) and "cache " in s.row_text(23) and " > " in s.row_text(20),
                 timeout=8.0,
                 desc="initial TUI frame",
             )
             assert "zbit · " not in pty_sess.screen.row_text(0), f"Top bar should be removed: {pty_sess.screen.row_text(0)}"
-            assert "  ❯  " in pty_sess.screen.row_text(22), f"Single-row spacious composer missing at row 22: {pty_sess.screen.row_text(22)!r}"
-            assert "┃" not in pty_sess.screen.row_text(22), f"Triple vertical bars should be removed from composer: {pty_sess.screen.row_text(22)!r}"
+            assert "────" in pty_sess.screen.row_text(18), f"Top composer border missing at row 18: {pty_sess.screen.row_text(18)!r}"
+            assert pty_sess.screen.row_text(19).strip() == "", f"Row 19 top pad not blank: {pty_sess.screen.row_text(19)!r}"
+            assert " > " in pty_sess.screen.row_text(20), f"Transparent ruled composer missing at row 20: {pty_sess.screen.row_text(20)!r}"
+            assert "┃" not in pty_sess.screen.row_text(20), f"Triple vertical bars should be removed from composer: {pty_sess.screen.row_text(20)!r}"
+            assert pty_sess.screen.row_text(21).strip() == "", f"Row 21 bottom pad not blank: {pty_sess.screen.row_text(21)!r}"
+            assert "────" in pty_sess.screen.row_text(22), f"Bottom composer border missing at row 22: {pty_sess.screen.row_text(22)!r}"
             assert "[ASK]" in pty_sess.screen.row_text(23), (
                 f"Permission badge missing in unified status bar at row 23: {pty_sess.screen.row_text(23)!r}"
             )
-            assert pty_sess.screen.row_text(21).strip() == "", f"Row 21 top gap not blank: {pty_sess.screen.row_text(21)!r}"
 
             # Verify legacy semicolon SGR (;2;), zero colon SGR (:2:), Warm Obsidian dark canvas RGB, and thick block cursor (DECSCUSR 1)
             assert b";2;" in pty_sess.screen.raw_bytes, "Expected semicolon 24-bit SGR (;2;)"
@@ -738,7 +741,7 @@ def main() -> int:
         pty_theme_prev = PtySession(ws_dir, env, cols=80, rows=24)
         try:
             pty_theme_prev.wait_for(
-                lambda s: "ctx " in s.row_text(23) and "❯" in s.row_text(22),
+                lambda s: "ctx " in s.row_text(23) and " > " in s.row_text(20),
                 timeout=8.0,
                 desc="dark theme ready for /theme live preview",
             )
@@ -773,7 +776,7 @@ def main() -> int:
         pty_light = PtySession(ws_dir, env, cols=80, rows=24)
         try:
             pty_light.wait_for(
-                lambda s: "ctx " in s.row_text(23) and "❯" in s.row_text(22),
+                lambda s: "ctx " in s.row_text(23) and " > " in s.row_text(20),
                 timeout=8.0,
                 desc="light theme TUI frame",
             )
@@ -793,14 +796,14 @@ def main() -> int:
         pty_resume = PtySession(ws_dir, env, cols=80, rows=24)
         try:
             pty_resume.wait_for(
-                lambda s: "ctx " in s.row_text(23) and "❯" in s.row_text(22),
+                lambda s: "ctx " in s.row_text(23) and " > " in s.row_text(20),
                 timeout=8.0,
                 desc="Session 3 initial TUI frame",
             )
             # Persistent cross-session input history: pressing Up arrow immediately recalls last prompt from Session 1!
             pty_resume.write(b"\x1b[A")
             pty_resume.wait_for(
-                lambda s: "third prompt" in s.row_text(22),
+                lambda s: "third prompt" in s.row_text(20),
                 timeout=5.0,
                 desc="Cross-restart Up arrow recalls Session 1 prompt",
             )
@@ -811,8 +814,8 @@ def main() -> int:
             pty_resume.wait_for(
                 lambda s: "check @demo-skill please" in s.full_text()
                 and "1/1" in s.full_text()
-                and "s_" not in s.row_text(20)
-                and re.search(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}", s.row_text(20)) is not None,
+                and "s_" not in s.row_text(16)
+                and re.search(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}", s.row_text(16)) is not None,
                 timeout=5.0,
                 desc="/resume workspace history picker",
             )
@@ -836,7 +839,7 @@ def main() -> int:
             pty_resume.write(b"\r")
             pty_resume.wait_for(
                 lambda s: "rewound to turn 2" in s.full_text()
-                and "third prompt" in s.row_text(22)
+                and "third prompt" in s.row_text(20)
                 and "Reply three body" not in s.full_text()
                 and "Reply two body" in s.full_text(),
                 timeout=8.0,
