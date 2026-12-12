@@ -258,6 +258,11 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
 
+    if (args.len >= 2 and std.mem.eql(u8, args[1], "--internal-sandbox")) {
+        const code = tools_mod.runInternalSandboxLauncher(io, gpa, args[2..], init.environ_map);
+        std.process.exit(code);
+    }
+
     const cmd = parseCliArgs(args) catch |err| {
         var ebuf: [512]u8 = undefined;
         var stderr = std.Io.File.stderr().writer(io, &ebuf);

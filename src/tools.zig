@@ -3,6 +3,7 @@
 //! 内存：tools_json 与会话级文件状态/Todo/JobManager 在 L0；单步调度、结果与临时搜索缓冲在 L2/L3。严禁活动工作区 mmap。
 
 const std = @import("std");
+const builtin = @import("builtin");
 const mem_mod = @import("mem.zig");
 const store = @import("store.zig");
 
@@ -481,6 +482,216 @@ pub fn todoItemsJson(alloc: std.mem.Allocator, items: []const TodoItem) ![]u8 {
     }
     try w.writer.writeByte(']');
     return w.toOwnedSlice();
+}
+
+// ── Cross-Platform OS Sandbox Engine (Landlock ABI >= 3 / macOS Seatbelt) ──
+
+pub const SandboxEnforcement = enum { auto, off, strict };
+pub const SandboxScope = enum { read_only, workspace_write, unrestricted };
+pub const SandboxBackend = enum { none, landlock, seatbelt };
+
+pub const SandboxCapability = struct {
+    backend: SandboxBackend,
+    available: bool,
+    linux_landlock_abi: u32 = 0,
+    /// immutable_shared static diagnostic reason when `available == false`.
+    reason: []const u8 = "",
+};
+
+pub const SandboxPolicy = struct {
+    scope: SandboxScope,
+    enforcement: SandboxEnforcement,
+    /// borrowed_in_cb canonical/absolute workspace directory path.
+    workspace_root: []const u8,
+    /// borrowed_in_cb additional absolute writable roots (directories or files).
+    extra_write_roots: []const []const u8 = &.{},
+    /// borrowed_in_cb optional private temporary directory (mode 0700).
+    private_tmp_dir: ?[]const u8 = null,
+    /// borrowed_in_cb optional private cache directory (mode 0700).
+    private_cache_dir: ?[]const u8 = null,
+};
+
+pub const SandboxDirs = struct {
+    /// owned_transfer paths allocated with caller's allocator.
+    root_dir: []u8,
+    tmp_dir: []u8,
+    cache_dir: []u8,
+
+    pub fn deinit(self: *SandboxDirs, alloc: std.mem.Allocator) void {
+        alloc.free(self.root_dir);
+        alloc.free(self.tmp_dir);
+        alloc.free(self.cache_dir);
+        self.* = undefined;
+    }
+};
+
+pub const SandboxSpawnOptions = struct {
+    stdin: std.process.SpawnOptions.StdIo = .ignore,
+    stdout: std.process.SpawnOptions.StdIo = .pipe,
+    stderr: std.process.SpawnOptions.StdIo = .pipe,
+    /// borrowed_in_cb optional absolute path to the `zbit` binary for self-reexec (Linux).
+    launcher_exe_path: ?[]const u8 = null,
+    /// Optional capability override (primarily for deterministic unit tests).
+    capability_override: ?SandboxCapability = null,
+};
+
+pub const SandboxError = error{
+    SandboxUnavailable,
+    InvalidSandboxPolicy,
+    SandboxSetupFailed,
+};
+
+pub const sandbox_launcher_exit_code: u8 = 125;
+pub const landlock_min_abi: u32 = 3;
+
+pub const LandlockFsAccess = struct {
+    pub const execute: u64 = 1 << 0;
+    pub const write_file: u64 = 1 << 1;
+    pub const read_file: u64 = 1 << 2;
+    pub const read_dir: u64 = 1 << 3;
+    pub const remove_dir: u64 = 1 << 4;
+    pub const remove_file: u64 = 1 << 5;
+    pub const make_char: u64 = 1 << 6;
+    pub const make_dir: u64 = 1 << 7;
+    pub const make_reg: u64 = 1 << 8;
+    pub const make_sock: u64 = 1 << 9;
+    pub const make_fifo: u64 = 1 << 10;
+    pub const make_block: u64 = 1 << 11;
+    pub const make_sym: u64 = 1 << 12;
+    pub const refer: u64 = 1 << 13;
+    pub const truncate: u64 = 1 << 14;
+    pub const ioctl_dev: u64 = 1 << 15;
+};
+
+pub const LandlockRulesetAttr = extern struct {
+    handled_access_fs: u64,
+};
+
+pub const LandlockPathBeneathAttr = extern struct {
+    allowed_access: u64 align(1),
+    parent_fd: i32 align(1),
+};
+
+comptime {
+    if (@sizeOf(LandlockRulesetAttr) != 8) @compileError("LandlockRulesetAttr must be 8 bytes");
+    if (@sizeOf(LandlockPathBeneathAttr) != 12) @compileError("LandlockPathBeneathAttr must be 12 bytes");
+    if (@offsetOf(LandlockPathBeneathAttr, "allowed_access") != 0) @compileError("LandlockPathBeneathAttr.allowed_access offset must be 0");
+    if (@offsetOf(LandlockPathBeneathAttr, "parent_fd") != 8) @compileError("LandlockPathBeneathAttr.parent_fd offset must be 8");
+}
+
+pub const SeatbeltPlan = struct {
+    /// owned_transfer static SBPL profile referencing only named `(param "...")` keys.
+    profile: []u8,
+    /// owned_transfer `-D` argument values (`KEY=VALUE`) paired with the profile.
+    params: [][]u8,
+
+    pub fn deinit(self: *SeatbeltPlan, alloc: std.mem.Allocator) void {
+        alloc.free(self.profile);
+        for (self.params) |p| alloc.free(p);
+        alloc.free(self.params);
+        self.* = undefined;
+    }
+};
+
+/// Returns all Landlock filesystem access bits supported by kernel ABI version `abi`.
+pub fn landlockSupportedFsMask(abi: u32) u64 {
+    return landlockSupportedFsMaskImpl(abi);
+}
+
+/// Returns the handled filesystem access mask enforced by zbit for kernel ABI version `abi`.
+pub fn landlockHandledFsMask(abi: u32) u64 {
+    return landlockHandledFsMaskImpl(abi);
+}
+
+/// Returns read-only (+execute) access bits granted on `/` under `abi`.
+pub fn landlockReadOnlyFsMask(abi: u32) u64 {
+    return landlockReadOnlyFsMaskImpl(abi);
+}
+
+/// Returns file-only write access bits (valid for non-directory anchors like `/dev/null`).
+pub fn landlockFileWriteFsMask(abi: u32) u64 {
+    return landlockFileWriteFsMaskImpl(abi);
+}
+
+/// Probes OS sandbox backend availability (Linux Landlock ABI >= 3; macOS `/usr/bin/sandbox-exec`).
+pub fn probeSandboxCapability(io: std.Io) SandboxCapability {
+    return probeSandboxCapabilityImpl(io);
+}
+
+/// Validates a `SandboxPolicy` (absolute paths, no embedded NULs, bounded roots).
+pub fn validateSandboxPolicy(policy: SandboxPolicy) SandboxError!void {
+    return validateSandboxPolicyImpl(policy);
+}
+
+/// Creates private `0700` sandbox tmp/cache directories under `base_parent/<label>`.
+/// Returned `SandboxDirs` is `owned_transfer` (caller frees with `deinit`).
+pub fn prepareSandboxDirs(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    base_parent: []const u8,
+    label: []const u8,
+) !SandboxDirs {
+    return prepareSandboxDirsImpl(io, alloc, base_parent, label);
+}
+
+/// Returns true if an environment variable name holds sensitive credentials or loader-injection hooks.
+pub fn isSensitiveEnvKey(key: []const u8) bool {
+    return isSensitiveEnvKeyImpl(key);
+}
+
+/// Builds a filtered child `Environ.Map` stripping sensitive credentials/hooks and configuring
+/// isolated `TMPDIR`/`TMP`/`TEMP` and `ZIG_*_CACHE_DIR`/`XDG_CACHE_HOME`.
+/// Returned map is `owned_transfer` (caller calls `deinit`).
+pub fn buildSanitizedChildEnv(
+    alloc: std.mem.Allocator,
+    base_env: *const std.process.Environ.Map,
+    policy: SandboxPolicy,
+) !std.process.Environ.Map {
+    return buildSanitizedChildEnvImpl(alloc, base_env, policy);
+}
+
+/// Canonicalizes macOS firmlink/symlink prefixes (`/tmp` -> `/private/tmp`, `/var` -> `/private/var`,
+/// `/etc` -> `/private/etc`) and rejects invalid/control-character paths. Returned slice is `owned_transfer`.
+pub fn canonicalizeMacosPath(alloc: std.mem.Allocator, path: []const u8) ![]u8 {
+    return canonicalizeMacosPathImpl(alloc, path);
+}
+
+/// Escapes a string literal for Seatbelt SBPL (`\` and `"`); rejects NUL/CR/LF. Returned slice is `owned_transfer`.
+pub fn escapeSeatbeltString(alloc: std.mem.Allocator, raw: []const u8) ![]u8 {
+    return escapeSeatbeltStringImpl(alloc, raw);
+}
+
+/// Builds the fixed, audited macOS Seatbelt profile and `-D KEY=VALUE` parameter bindings.
+/// Returned `SeatbeltPlan` is `owned_transfer` (caller calls `deinit`).
+pub fn buildSeatbeltPlan(alloc: std.mem.Allocator, policy: SandboxPolicy) !SeatbeltPlan {
+    return buildSeatbeltPlanImpl(alloc, policy);
+}
+
+/// Spawns `/bin/sh -c <command>` inside the active OS sandbox (`.pgid = 0`).
+/// Fails closed with `error.SandboxUnavailable` for both `.strict` and `.auto` when no supported
+/// backend is available; only `.off` or `.unrestricted` bypasses OS sandboxing.
+pub fn spawnSandboxedShell(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    policy: SandboxPolicy,
+    command: []const u8,
+    cwd_path: ?[]const u8,
+    env_map: ?*const std.process.Environ.Map,
+    opts: SandboxSpawnOptions,
+) !std.process.Child {
+    return spawnSandboxedShellImpl(io, alloc, policy, command, cwd_path, env_map, opts);
+}
+
+/// Early entry point for `zbit --internal-sandbox` (Linux Landlock launcher).
+/// On success replaces the current process image via `execve` and never returns;
+/// on failure reports diagnostics over `--err-fd` (if supplied) or stderr and returns exit code 125.
+pub fn runInternalSandboxLauncher(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    args: []const []const u8,
+    env_map: *const std.process.Environ.Map,
+) u8 {
+    return runInternalSandboxLauncherImpl(io, gpa, args, env_map);
 }
 
 // ════════════════ § 3 Diff display / approval preview ════════════════
@@ -2207,4 +2418,1507 @@ test "approval preview is computed in memory without writing; bash shows full co
     defer gpa.free(bad);
     try std.testing.expect((try buildApprovalPreviewJson(io, gpa, "edit", bad)) == null);
     try std.testing.expect((try buildApprovalPreviewJson(io, gpa, "edit", "not json")) == null);
+}
+
+// ── Cross-Platform OS Sandbox Engine Implementation (§ 2 private) ──
+
+const sandbox_max_path_bytes: usize = 4096;
+const sandbox_max_extra_roots: usize = 128;
+const sandbox_max_policy_bytes: usize = 64 * 1024;
+const landlock_create_ruleset_version_flag: usize = 1 << 0;
+const landlock_rule_path_beneath: usize = 1;
+
+const landlock_abi1_fs_mask: u64 =
+    LandlockFsAccess.execute |
+    LandlockFsAccess.write_file |
+    LandlockFsAccess.read_file |
+    LandlockFsAccess.read_dir |
+    LandlockFsAccess.remove_dir |
+    LandlockFsAccess.remove_file |
+    LandlockFsAccess.make_char |
+    LandlockFsAccess.make_dir |
+    LandlockFsAccess.make_reg |
+    LandlockFsAccess.make_sock |
+    LandlockFsAccess.make_fifo |
+    LandlockFsAccess.make_block |
+    LandlockFsAccess.make_sym;
+
+const landlock_abi2_fs_mask: u64 = landlock_abi1_fs_mask | LandlockFsAccess.refer;
+const landlock_abi3_fs_mask: u64 = landlock_abi2_fs_mask | LandlockFsAccess.truncate;
+const landlock_abi5_fs_mask: u64 = landlock_abi3_fs_mask | LandlockFsAccess.ioctl_dev;
+
+fn landlockSupportedFsMaskImpl(abi: u32) u64 {
+    return switch (abi) {
+        0 => 0,
+        1 => landlock_abi1_fs_mask,
+        2 => landlock_abi2_fs_mask,
+        3, 4 => landlock_abi3_fs_mask,
+        else => landlock_abi5_fs_mask,
+    };
+}
+
+fn landlockHandledFsMaskImpl(abi: u32) u64 {
+    // Handle all read/execute/write/create/remove/refer/truncate bits up to the kernel ABI.
+    // `ioctl_dev` is intentionally omitted from handled_access_fs so standard terminal/device
+    // ioctls remain functional while filesystem content & namespace mutations stay strictly gated.
+    return landlock_abi3_fs_mask & landlockSupportedFsMaskImpl(abi);
+}
+
+fn landlockReadOnlyFsMaskImpl(abi: u32) u64 {
+    const ro = LandlockFsAccess.execute | LandlockFsAccess.read_file | LandlockFsAccess.read_dir;
+    return ro & landlockHandledFsMaskImpl(abi);
+}
+
+fn landlockFileWriteFsMaskImpl(abi: u32) u64 {
+    // Non-directory anchors (e.g. /dev/null or single extra files) may ONLY carry file rights;
+    // passing directory-only bits causes the kernel to reject landlock_add_rule with EINVAL.
+    const rw_file = LandlockFsAccess.read_file | LandlockFsAccess.write_file | LandlockFsAccess.truncate;
+    return rw_file & landlockHandledFsMaskImpl(abi);
+}
+
+fn probeSandboxCapabilityImpl(io: std.Io) SandboxCapability {
+    if (comptime builtin.os.tag == .linux) {
+        const rc = std.os.linux.syscall3(
+            .landlock_create_ruleset,
+            0,
+            0,
+            landlock_create_ruleset_version_flag,
+        );
+        switch (std.os.linux.errno(rc)) {
+            .SUCCESS => {
+                const abi: u32 = @intCast(rc);
+                if (abi >= landlock_min_abi) {
+                    return .{
+                        .backend = .landlock,
+                        .available = true,
+                        .linux_landlock_abi = abi,
+                        .reason = "",
+                    };
+                }
+                return .{
+                    .backend = .landlock,
+                    .available = false,
+                    .linux_landlock_abi = abi,
+                    .reason = "linux landlock ABI < 3 (TRUNCATE enforcement unavailable)",
+                };
+            },
+            .NOSYS => return .{
+                .backend = .none,
+                .available = false,
+                .reason = "landlock syscall unsupported by kernel",
+            },
+            .OPNOTSUPP => return .{
+                .backend = .none,
+                .available = false,
+                .reason = "landlock disabled by kernel LSM configuration",
+            },
+            .PERM, .ACCES => return .{
+                .backend = .none,
+                .available = false,
+                .reason = "landlock blocked by security policy or seccomp",
+            },
+            else => return .{
+                .backend = .none,
+                .available = false,
+                .reason = "landlock capability probe failed",
+            },
+        }
+    } else if (comptime builtin.os.tag == .macos) {
+        std.Io.Dir.accessAbsolute(io, "/usr/bin/sandbox-exec", .{ .execute = true }) catch {
+            return .{
+                .backend = .none,
+                .available = false,
+                .reason = "/usr/bin/sandbox-exec not found or not executable",
+            };
+        };
+        return .{
+            .backend = .seatbelt,
+            .available = true,
+            .reason = "",
+        };
+    } else {
+        return .{
+            .backend = .none,
+            .available = false,
+            .reason = "OS sandbox backend unsupported on this platform",
+        };
+    }
+}
+
+fn isValidSandboxPath(p: []const u8) bool {
+    if (p.len == 0 or p.len > sandbox_max_path_bytes) return false;
+    if (p[0] != '/') return false;
+    for (p) |c| {
+        if (c == 0 or c == '\r' or c == '\n') return false;
+    }
+    return true;
+}
+
+fn validateSandboxPolicyImpl(policy: SandboxPolicy) SandboxError!void {
+    if (!isValidSandboxPath(policy.workspace_root)) return error.InvalidSandboxPolicy;
+    if (policy.private_tmp_dir) |p| {
+        if (!isValidSandboxPath(p)) return error.InvalidSandboxPolicy;
+    }
+    if (policy.private_cache_dir) |p| {
+        if (!isValidSandboxPath(p)) return error.InvalidSandboxPolicy;
+    }
+    if (policy.extra_write_roots.len > sandbox_max_extra_roots) return error.InvalidSandboxPolicy;
+    for (policy.extra_write_roots) |r| {
+        if (!isValidSandboxPath(r)) return error.InvalidSandboxPolicy;
+    }
+}
+
+fn isSafeSandboxLabel(label: []const u8) bool {
+    if (label.len == 0 or label.len > 128) return false;
+    if (std.mem.eql(u8, label, ".") or std.mem.eql(u8, label, "..")) return false;
+    for (label) |c| {
+        const ok = (c >= 'a' and c <= 'z') or
+            (c >= 'A' and c <= 'Z') or
+            (c >= '0' and c <= '9') or
+            c == '-' or c == '_' or c == '.';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+fn createPrivateDir0700(io: std.Io, abs_path: []const u8) !void {
+    const mode_0700: std.Io.Dir.Permissions = .fromMode(0o700);
+    _ = try std.Io.Dir.createDirPathStatus(.cwd(), io, abs_path, mode_0700);
+    var d = try std.Io.Dir.openDirAbsolute(io, abs_path, .{ .iterate = true });
+    defer d.close(io);
+    try d.setPermissions(io, mode_0700);
+}
+
+fn canonicalizeExistingPath(io: std.Io, alloc: std.mem.Allocator, abs_path: []const u8) ![]u8 {
+    if (!isValidSandboxPath(abs_path)) return error.InvalidSandboxPolicy;
+    const real_z = std.Io.Dir.realPathFileAbsoluteAlloc(io, abs_path, alloc) catch {
+        return error.InvalidSandboxPolicy;
+    };
+    defer alloc.free(real_z);
+    if (!isValidSandboxPath(real_z)) return error.InvalidSandboxPolicy;
+    if (comptime builtin.os.tag == .macos) {
+        return canonicalizeMacosPathImpl(alloc, real_z);
+    }
+    return try alloc.dupe(u8, real_z);
+}
+
+fn ensureExistingDir(io: std.Io, abs_path: []const u8) SandboxError!void {
+    var d = std.Io.Dir.openDirAbsolute(io, abs_path, .{}) catch return error.InvalidSandboxPolicy;
+    d.close(io);
+}
+
+fn prepareSandboxDirsImpl(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    base_parent: []const u8,
+    label: []const u8,
+) !SandboxDirs {
+    if (!isValidSandboxPath(base_parent) or !isSafeSandboxLabel(label)) {
+        return error.InvalidSandboxPolicy;
+    }
+
+    const root_raw = try std.fs.path.join(alloc, &.{ base_parent, label });
+    defer alloc.free(root_raw);
+    const tmp_raw = try std.fs.path.join(alloc, &.{ root_raw, "tmp" });
+    defer alloc.free(tmp_raw);
+    const cache_raw = try std.fs.path.join(alloc, &.{ root_raw, "cache" });
+    defer alloc.free(cache_raw);
+    const zig_local_raw = try std.fs.path.join(alloc, &.{ cache_raw, "zig-local" });
+    defer alloc.free(zig_local_raw);
+    const zig_global_raw = try std.fs.path.join(alloc, &.{ cache_raw, "zig-global" });
+    defer alloc.free(zig_global_raw);
+    const xdg_raw = try std.fs.path.join(alloc, &.{ cache_raw, "xdg" });
+    defer alloc.free(xdg_raw);
+
+    try createPrivateDir0700(io, root_raw);
+    try createPrivateDir0700(io, tmp_raw);
+    try createPrivateDir0700(io, cache_raw);
+    try createPrivateDir0700(io, zig_local_raw);
+    try createPrivateDir0700(io, zig_global_raw);
+    try createPrivateDir0700(io, xdg_raw);
+
+    const root_dir = try canonicalizeExistingPath(io, alloc, root_raw);
+    errdefer alloc.free(root_dir);
+    const tmp_dir = try canonicalizeExistingPath(io, alloc, tmp_raw);
+    errdefer alloc.free(tmp_dir);
+    const cache_dir = try canonicalizeExistingPath(io, alloc, cache_raw);
+    errdefer alloc.free(cache_dir);
+
+    return .{
+        .root_dir = root_dir,
+        .tmp_dir = tmp_dir,
+        .cache_dir = cache_dir,
+    };
+}
+
+fn eqlIgnoreCaseAscii(a: []const u8, b: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(a, b);
+}
+
+fn startsWithIgnoreCaseAscii(haystack: []const u8, prefix: []const u8) bool {
+    if (haystack.len < prefix.len) return false;
+    return std.ascii.eqlIgnoreCase(haystack[0..prefix.len], prefix);
+}
+
+fn endsWithIgnoreCaseAscii(haystack: []const u8, suffix: []const u8) bool {
+    if (haystack.len < suffix.len) return false;
+    return std.ascii.eqlIgnoreCase(haystack[haystack.len - suffix.len ..], suffix);
+}
+
+fn isSensitiveEnvKeyImpl(key: []const u8) bool {
+    const exact_keys = [_][]const u8{
+        "OPENAI_API_KEY",
+        "ZBIT_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "OPENROUTER_API_KEY",
+        "DEEPSEEK_API_KEY",
+        "GROQ_API_KEY",
+        "MISTRAL_API_KEY",
+        "XAI_API_KEY",
+        "COHERE_API_KEY",
+        "HF_TOKEN",
+        "HUGGING_FACE_HUB_TOKEN",
+        "GITHUB_TOKEN",
+        "GH_TOKEN",
+        "GITLAB_TOKEN",
+        "NPM_TOKEN",
+        "PYPI_TOKEN",
+        "CARGO_REGISTRY_TOKEN",
+        "DOCKER_PASSWORD",
+        "SSH_AUTH_SOCK",
+        "SSH_AGENT_PID",
+        "GPG_AGENT_INFO",
+        "LD_PRELOAD",
+        "LD_AUDIT",
+    };
+    for (exact_keys) |k| {
+        if (eqlIgnoreCaseAscii(key, k)) return true;
+    }
+
+    const prefixes = [_][]const u8{
+        "AWS_",
+        "DYLD_",
+        "OPENAI_",
+        "ANTHROPIC_",
+        "AZURE_",
+    };
+    for (prefixes) |p| {
+        if (startsWithIgnoreCaseAscii(key, p)) return true;
+    }
+
+    const suffixes = [_][]const u8{
+        "_API_KEY",
+        "_SECRET_KEY",
+        "_ACCESS_TOKEN",
+    };
+    for (suffixes) |s| {
+        if (endsWithIgnoreCaseAscii(key, s)) return true;
+    }
+
+    return false;
+}
+
+fn buildSanitizedChildEnvImpl(
+    alloc: std.mem.Allocator,
+    base_env: *const std.process.Environ.Map,
+    policy: SandboxPolicy,
+) !std.process.Environ.Map {
+    var out: std.process.Environ.Map = .init(alloc);
+    errdefer out.deinit();
+
+    var it = base_env.iterator();
+    while (it.next()) |entry| {
+        const k = entry.key_ptr.*;
+        const v = entry.value_ptr.*;
+        if (isSensitiveEnvKeyImpl(k)) continue;
+        try out.put(k, v);
+    }
+
+    if (policy.private_tmp_dir) |tmp| {
+        try out.put("TMPDIR", tmp);
+        try out.put("TMP", tmp);
+        try out.put("TEMP", tmp);
+    }
+
+    if (policy.private_cache_dir) |cache| {
+        const zig_local = try std.fs.path.join(alloc, &.{ cache, "zig-local" });
+        defer alloc.free(zig_local);
+        const zig_global = try std.fs.path.join(alloc, &.{ cache, "zig-global" });
+        defer alloc.free(zig_global);
+        const xdg_cache = try std.fs.path.join(alloc, &.{ cache, "xdg" });
+        defer alloc.free(xdg_cache);
+
+        try out.put("XDG_CACHE_HOME", xdg_cache);
+        try out.put("ZIG_LOCAL_CACHE_DIR", zig_local);
+        try out.put("ZIG_GLOBAL_CACHE_DIR", zig_global);
+    }
+
+    if (policy.scope == .read_only) {
+        try out.put("GIT_OPTIONAL_LOCKS", "0");
+    }
+
+    return out;
+}
+
+fn canonicalizeMacosPathImpl(alloc: std.mem.Allocator, path: []const u8) ![]u8 {
+    if (!isValidSandboxPath(path)) return error.InvalidSandboxPolicy;
+
+    var trimmed = path;
+    while (trimmed.len > 1 and trimmed[trimmed.len - 1] == '/') {
+        trimmed = trimmed[0 .. trimmed.len - 1];
+    }
+
+    const aliases = [_]struct { from: []const u8, to: []const u8 }{
+        .{ .from = "/tmp", .to = "/private/tmp" },
+        .{ .from = "/var", .to = "/private/var" },
+        .{ .from = "/etc", .to = "/private/etc" },
+    };
+
+    for (aliases) |alias| {
+        if (std.mem.eql(u8, trimmed, alias.from)) {
+            return try alloc.dupe(u8, alias.to);
+        }
+        if (trimmed.len > alias.from.len and
+            std.mem.startsWith(u8, trimmed, alias.from) and
+            trimmed[alias.from.len] == '/')
+        {
+            return try alloc.print("{s}{s}", .{ alias.to, trimmed[alias.from.len..] });
+        }
+    }
+
+    return try alloc.dupe(u8, trimmed);
+}
+
+fn escapeSeatbeltStringImpl(alloc: std.mem.Allocator, raw: []const u8) ![]u8 {
+    for (raw) |c| {
+        if (c == 0 or c == '\r' or c == '\n') return error.InvalidSandboxPolicy;
+    }
+    var w: std.Io.Writer.Allocating = .init(alloc);
+    errdefer w.deinit();
+    for (raw) |c| {
+        switch (c) {
+            '\\', '"' => {
+                try w.writer.writeByte('\\');
+                try w.writer.writeByte(c);
+            },
+            else => try w.writer.writeByte(c),
+        }
+    }
+    return try w.toOwnedSlice();
+}
+
+fn buildSeatbeltPlanImpl(alloc: std.mem.Allocator, policy: SandboxPolicy) !SeatbeltPlan {
+    try validateSandboxPolicyImpl(policy);
+    if (policy.scope == .unrestricted) return error.InvalidSandboxPolicy;
+
+    var profile: std.Io.Writer.Allocating = .init(alloc);
+    errdefer profile.deinit();
+
+    var params: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (params.items) |p| alloc.free(p);
+        params.deinit(alloc);
+    }
+
+    // Audited fixed SBPL profile: reads/exec allowed by default; ALL writes denied except
+    // exact /dev/null and named runtime (param "...") subpaths passed via `-D KEY=VALUE`.
+    try profile.writer.writeAll(
+        "(version 1)\n" ++
+            "(allow default)\n" ++
+            "(deny file-write*)\n" ++
+            "(allow file-write* (literal \"/dev/null\"))\n",
+    );
+
+    if (policy.scope == .workspace_write) {
+        const ws = try canonicalizeMacosPathImpl(alloc, policy.workspace_root);
+        defer alloc.free(ws);
+        try params.append(alloc, try alloc.print("WORKSPACE={s}", .{ws}));
+        try profile.writer.writeAll("(allow file-write* (subpath (param \"WORKSPACE\")))\n");
+    }
+
+    if (policy.private_tmp_dir) |tmp_raw| {
+        const tmp = try canonicalizeMacosPathImpl(alloc, tmp_raw);
+        defer alloc.free(tmp);
+        try params.append(alloc, try alloc.print("TMPDIR={s}", .{tmp}));
+        try profile.writer.writeAll("(allow file-write* (subpath (param \"TMPDIR\")))\n");
+    }
+
+    if (policy.private_cache_dir) |cache_raw| {
+        const cache = try canonicalizeMacosPathImpl(alloc, cache_raw);
+        defer alloc.free(cache);
+        try params.append(alloc, try alloc.print("CACHEDIR={s}", .{cache}));
+        try profile.writer.writeAll("(allow file-write* (subpath (param \"CACHEDIR\")))\n");
+    }
+
+    for (policy.extra_write_roots, 0..) |extra_raw, idx| {
+        const extra = try canonicalizeMacosPathImpl(alloc, extra_raw);
+        defer alloc.free(extra);
+        try params.append(alloc, try alloc.print("EXTRA_{d}={s}", .{ idx, extra }));
+        try profile.writer.print("(allow file-write* (subpath (param \"EXTRA_{d}\")))\n", .{idx});
+    }
+
+    const prof_slice = try profile.toOwnedSlice();
+    errdefer alloc.free(prof_slice);
+    const params_slice = try params.toOwnedSlice(alloc);
+    return .{
+        .profile = prof_slice,
+        .params = params_slice,
+    };
+}
+
+const SandboxWirePolicy = struct {
+    version: u32 = 1,
+    scope: []const u8,
+    min_abi: u32 = landlock_min_abi,
+    workspace_root: []const u8,
+    private_tmp_dir: ?[]const u8 = null,
+    private_cache_dir: ?[]const u8 = null,
+    extra_write_roots: []const []const u8 = &.{},
+};
+
+fn serializeWirePolicyJson(alloc: std.mem.Allocator, policy: SandboxPolicy) ![]u8 {
+    if (policy.scope == .unrestricted) return error.InvalidSandboxPolicy;
+    const wire: SandboxWirePolicy = .{
+        .version = 1,
+        .scope = @tagName(policy.scope),
+        .min_abi = landlock_min_abi,
+        .workspace_root = policy.workspace_root,
+        .private_tmp_dir = policy.private_tmp_dir,
+        .private_cache_dir = policy.private_cache_dir,
+        .extra_write_roots = policy.extra_write_roots,
+    };
+    const encoded = try std.json.Stringify.valueAlloc(alloc, wire, .{});
+    if (encoded.len > sandbox_max_policy_bytes) {
+        alloc.free(encoded);
+        return error.InvalidSandboxPolicy;
+    }
+    return encoded;
+}
+
+fn spawnDirectShell(
+    io: std.Io,
+    command: []const u8,
+    cwd_path: ?[]const u8,
+    env_map: *const std.process.Environ.Map,
+    opts: SandboxSpawnOptions,
+) !std.process.Child {
+    return std.process.spawn(io, .{
+        .exe = .{ .explicit = .{ .dir = std.Io.Dir.cwd(), .path = "/bin/sh" } },
+        .argv = &.{ "/bin/sh", "-c", command },
+        .cwd = if (cwd_path) |p| .{ .path = p } else .inherit,
+        .environ_map = env_map,
+        .pgid = 0,
+        .stdin = opts.stdin,
+        .stdout = opts.stdout,
+        .stderr = opts.stderr,
+    });
+}
+
+fn prepareSanitizedEnvOrMinimal(
+    alloc: std.mem.Allocator,
+    base_env: ?*const std.process.Environ.Map,
+    policy: SandboxPolicy,
+) !std.process.Environ.Map {
+    if (base_env) |em| {
+        return buildSanitizedChildEnvImpl(alloc, em, policy);
+    }
+    var minimal: std.process.Environ.Map = .init(alloc);
+    defer minimal.deinit();
+    try minimal.put("PATH", "/usr/local/bin:/usr/bin:/bin");
+    return buildSanitizedChildEnvImpl(alloc, &minimal, policy);
+}
+
+fn spawnSandboxedShellImpl(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    policy: SandboxPolicy,
+    command: []const u8,
+    cwd_path: ?[]const u8,
+    env_map: ?*const std.process.Environ.Map,
+    opts: SandboxSpawnOptions,
+) !std.process.Child {
+    if (std.mem.indexOfScalar(u8, command, 0) != null) return error.InvalidSandboxPolicy;
+    if (cwd_path) |p| {
+        if (!isValidSandboxPath(p)) return error.InvalidSandboxPolicy;
+    }
+
+    if (policy.enforcement == .off or policy.scope == .unrestricted) {
+        var sanitized = try prepareSanitizedEnvOrMinimal(alloc, env_map, policy);
+        defer sanitized.deinit();
+        return spawnDirectShell(io, command, cwd_path, &sanitized, opts);
+    }
+
+    try validateSandboxPolicyImpl(policy);
+
+    const cap = opts.capability_override orelse probeSandboxCapabilityImpl(io);
+    if (!cap.available) return error.SandboxUnavailable;
+
+    // Canonicalize all policy roots on the host before spawning so symlinked paths
+    // (including macOS /tmp -> /private/tmp and /var -> /private/var) are enforced accurately.
+    const ws_real = try canonicalizeExistingPath(io, alloc, policy.workspace_root);
+    defer alloc.free(ws_real);
+    try ensureExistingDir(io, ws_real);
+
+    const tmp_real: ?[]u8 = if (policy.private_tmp_dir) |p| blk: {
+        const r = try canonicalizeExistingPath(io, alloc, p);
+        errdefer alloc.free(r);
+        try ensureExistingDir(io, r);
+        break :blk r;
+    } else null;
+    defer if (tmp_real) |p| alloc.free(p);
+
+    const cache_real: ?[]u8 = if (policy.private_cache_dir) |p| blk: {
+        const r = try canonicalizeExistingPath(io, alloc, p);
+        errdefer alloc.free(r);
+        try ensureExistingDir(io, r);
+        break :blk r;
+    } else null;
+    defer if (cache_real) |p| alloc.free(p);
+
+    var extra_reals: std.ArrayList([]u8) = .empty;
+    defer {
+        for (extra_reals.items) |r| alloc.free(r);
+        extra_reals.deinit(alloc);
+    }
+    for (policy.extra_write_roots) |er| {
+        try extra_reals.append(alloc, try canonicalizeExistingPath(io, alloc, er));
+    }
+
+    const extra_slices = try alloc.alloc([]const u8, extra_reals.items.len);
+    defer alloc.free(extra_slices);
+    for (extra_reals.items, 0..) |item, i| extra_slices[i] = item;
+
+    const canon_policy: SandboxPolicy = .{
+        .scope = policy.scope,
+        .enforcement = policy.enforcement,
+        .workspace_root = ws_real,
+        .extra_write_roots = extra_slices,
+        .private_tmp_dir = tmp_real,
+        .private_cache_dir = cache_real,
+    };
+
+    var sanitized = try prepareSanitizedEnvOrMinimal(alloc, env_map, canon_policy);
+    defer sanitized.deinit();
+
+    if (comptime builtin.os.tag == .linux) {
+        if (cap.backend != .landlock or cap.linux_landlock_abi < landlock_min_abi) {
+            return error.SandboxUnavailable;
+        }
+        return spawnLinuxLandlockShell(io, alloc, canon_policy, command, cwd_path, &sanitized, opts);
+    } else if (comptime builtin.os.tag == .macos) {
+        if (cap.backend != .seatbelt) {
+            return error.SandboxUnavailable;
+        }
+        return spawnMacosSeatbeltShell(io, alloc, canon_policy, command, cwd_path, &sanitized, opts);
+    } else {
+        return error.SandboxUnavailable;
+    }
+}
+
+fn spawnMacosSeatbeltShell(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    policy: SandboxPolicy,
+    command: []const u8,
+    cwd_path: ?[]const u8,
+    env_map: *const std.process.Environ.Map,
+    opts: SandboxSpawnOptions,
+) !std.process.Child {
+    if (comptime builtin.os.tag != .macos) {
+        return error.SandboxUnavailable;
+    }
+
+    var plan = try buildSeatbeltPlanImpl(alloc, policy);
+    defer plan.deinit(alloc);
+
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(alloc);
+
+    try argv.append(alloc, "/usr/bin/sandbox-exec");
+    try argv.append(alloc, "-p");
+    try argv.append(alloc, plan.profile);
+    for (plan.params) |param_kv| {
+        try argv.append(alloc, "-D");
+        try argv.append(alloc, param_kv);
+    }
+    try argv.append(alloc, "/bin/sh");
+    try argv.append(alloc, "-c");
+    try argv.append(alloc, command);
+
+    return std.process.spawn(io, .{
+        .exe = .{ .explicit = .{ .dir = std.Io.Dir.cwd(), .path = "/usr/bin/sandbox-exec" } },
+        .argv = argv.items,
+        .cwd = if (cwd_path) |p| .{ .path = p } else .inherit,
+        .environ_map = env_map,
+        .pgid = 0,
+        .stdin = opts.stdin,
+        .stdout = opts.stdout,
+        .stderr = opts.stderr,
+    });
+}
+
+fn linuxPipeCloexec() SandboxError![2]std.posix.fd_t {
+    if (comptime builtin.os.tag != .linux) return error.SandboxUnavailable;
+    var fds: [2]std.os.linux.fd_t = undefined;
+    const rc = std.os.linux.pipe2(&fds, .{ .CLOEXEC = true });
+    if (std.os.linux.errno(rc) != .SUCCESS) return error.SandboxSetupFailed;
+    return fds;
+}
+
+fn linuxCloseFd(fd: std.posix.fd_t) void {
+    if (comptime builtin.os.tag != .linux) return;
+    if (fd >= 0) _ = std.os.linux.close(fd);
+}
+
+fn linuxWriteAllFd(fd: std.posix.fd_t, data: []const u8) bool {
+    if (comptime builtin.os.tag != .linux) return false;
+    var off: usize = 0;
+    while (off < data.len) {
+        const rc = std.os.linux.write(fd, data.ptr + off, data.len - off);
+        switch (std.os.linux.errno(rc)) {
+            .SUCCESS => {
+                if (rc == 0) return false;
+                off += rc;
+            },
+            .INTR => continue,
+            else => return false,
+        }
+    }
+    return true;
+}
+
+fn linuxReadUpToFd(fd: std.posix.fd_t, out_buf: []u8) usize {
+    if (comptime builtin.os.tag != .linux) return 0;
+    var total: usize = 0;
+    while (total < out_buf.len) {
+        const rc = std.os.linux.read(fd, out_buf.ptr + total, out_buf.len - total);
+        switch (std.os.linux.errno(rc)) {
+            .SUCCESS => {
+                if (rc == 0) break;
+                total += rc;
+            },
+            .INTR => continue,
+            else => break,
+        }
+    }
+    return total;
+}
+
+fn linuxCreatePolicyMemfd(data: []const u8) ?std.posix.fd_t {
+    if (comptime builtin.os.tag != .linux) return null;
+    const rc = std.os.linux.memfd_create("zbit-sandbox-policy", std.os.linux.MFD.CLOEXEC);
+    if (std.os.linux.errno(rc) != .SUCCESS) return null;
+    const fd: std.posix.fd_t = @intCast(rc);
+    if (!linuxWriteAllFd(fd, data)) {
+        linuxCloseFd(fd);
+        return null;
+    }
+    const seek_rc = std.os.linux.lseek(fd, 0, std.os.linux.SEEK.SET);
+    if (std.os.linux.errno(seek_rc) != .SUCCESS) {
+        linuxCloseFd(fd);
+        return null;
+    }
+    return fd;
+}
+
+fn linuxSocketPairCloexec() SandboxError![2]std.posix.fd_t {
+    if (comptime builtin.os.tag != .linux) return error.SandboxUnavailable;
+    var fds: [2]std.os.linux.fd_t = undefined;
+    const rc = std.os.linux.socketpair(
+        std.os.linux.AF.UNIX,
+        std.os.linux.SOCK.STREAM | std.os.linux.SOCK.CLOEXEC,
+        0,
+        &fds,
+    );
+    if (std.os.linux.errno(rc) != .SUCCESS) return error.SandboxSetupFailed;
+    return fds;
+}
+
+fn linuxSendAllNoSigpipe(fd: std.posix.fd_t, data: []const u8) bool {
+    if (comptime builtin.os.tag != .linux) return false;
+    var off: usize = 0;
+    while (off < data.len) {
+        const rc = std.os.linux.sendto(
+            fd,
+            data.ptr + off,
+            data.len - off,
+            std.os.linux.MSG.NOSIGNAL,
+            null,
+            0,
+        );
+        switch (std.os.linux.errno(rc)) {
+            .SUCCESS => {
+                if (rc == 0) return false;
+                off += rc;
+            },
+            .INTR => continue,
+            else => return false,
+        }
+    }
+    return true;
+}
+
+fn spawnLinuxLandlockShell(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    policy: SandboxPolicy,
+    command: []const u8,
+    cwd_path: ?[]const u8,
+    env_map: *const std.process.Environ.Map,
+    opts: SandboxSpawnOptions,
+) !std.process.Child {
+    if (comptime builtin.os.tag != .linux) {
+        return error.SandboxUnavailable;
+    }
+
+    const wire_json = try serializeWirePolicyJson(alloc, policy);
+    defer alloc.free(wire_json);
+
+    // Prefer memfd_create (pre-populated before spawn -> zero SIGPIPE, zero buffer deadlock).
+    // Fall back to AF_UNIX socketpair with MSG_NOSIGNAL if memfd_create is blocked by seccomp.
+    var policy_child_fd: std.posix.fd_t = -1;
+    var policy_parent_fd: std.posix.fd_t = -1;
+    errdefer {
+        linuxCloseFd(policy_child_fd);
+        linuxCloseFd(policy_parent_fd);
+    }
+    if (linuxCreatePolicyMemfd(wire_json)) |mfd| {
+        policy_child_fd = mfd;
+    } else {
+        const sp = try linuxSocketPairCloexec();
+        policy_child_fd = sp[0];
+        policy_parent_fd = sp[1];
+    }
+
+    var err_pipe = try linuxPipeCloexec();
+    errdefer {
+        linuxCloseFd(err_pipe[0]);
+        linuxCloseFd(err_pipe[1]);
+    }
+
+    var self_exe_file: ?std.Io.File = null;
+    defer if (self_exe_file) |f| f.close(io);
+    var fallback_exe_path: ?[:0]u8 = null;
+    defer if (fallback_exe_path) |p| alloc.free(p);
+
+    const exe_spec: std.process.ReplaceOptions.Exe = if (opts.launcher_exe_path) |explicit_path| blk: {
+        if (!isValidSandboxPath(explicit_path)) return error.InvalidSandboxPolicy;
+        break :blk .{ .explicit = .{ .dir = std.Io.Dir.cwd(), .path = explicit_path } };
+    } else blk: {
+        if (std.process.openExecutable(io, .{})) |f| {
+            self_exe_file = f;
+            break :blk .{ .file = f };
+        } else |_| {
+            const p = std.process.executablePathAlloc(io, alloc) catch return error.SandboxSetupFailed;
+            fallback_exe_path = p;
+            break :blk .{ .explicit = .{ .dir = std.Io.Dir.cwd(), .path = p } };
+        }
+    };
+
+    var pfd_buf: [24]u8 = undefined;
+    var efd_buf: [24]u8 = undefined;
+    const pfd_str = std.fmt.bufPrint(&pfd_buf, "{d}", .{policy_child_fd}) catch unreachable;
+    const efd_str = std.fmt.bufPrint(&efd_buf, "{d}", .{err_pipe[1]}) catch unreachable;
+
+    const argv = [_][]const u8{
+        "zbit",
+        "--internal-sandbox",
+        "--policy-fd",
+        pfd_str,
+        "--err-fd",
+        efd_str,
+        "--",
+        "/bin/sh",
+        "-c",
+        command,
+    };
+
+    const inherit_files = [_]std.Io.File{
+        .{ .handle = policy_child_fd, .flags = .{ .nonblocking = false } },
+        .{ .handle = err_pipe[1], .flags = .{ .nonblocking = false } },
+    };
+
+    var child = try std.process.spawn(io, .{
+        .exe = exe_spec,
+        .argv = &argv,
+        .cwd = if (cwd_path) |p| .{ .path = p } else .inherit,
+        .environ_map = env_map,
+        .pgid = 0,
+        .stdin = opts.stdin,
+        .stdout = opts.stdout,
+        .stderr = opts.stderr,
+        .inherit_files = &inherit_files,
+    });
+
+    // Parent immediately closes child ends of policy channel and error pipe.
+    linuxCloseFd(policy_child_fd);
+    policy_child_fd = -1;
+    linuxCloseFd(err_pipe[1]);
+    err_pipe[1] = -1;
+
+    var policy_sent_ok = true;
+    if (policy_parent_fd >= 0) {
+        policy_sent_ok = linuxSendAllNoSigpipe(policy_parent_fd, wire_json);
+        linuxCloseFd(policy_parent_fd);
+        policy_parent_fd = -1;
+    }
+
+    // Wait for either CLOEXEC EOF (execve succeeded) or structured launcher error payload.
+    var err_buf: [512]u8 = undefined;
+    const err_n = linuxReadUpToFd(err_pipe[0], &err_buf);
+    linuxCloseFd(err_pipe[0]);
+    err_pipe[0] = -1;
+
+    if (err_n > 0) {
+        if (child.id) |pid| killProcessGroup(io, pid);
+        _ = child.wait(io) catch {};
+        const msg = err_buf[0..err_n];
+        if (std.mem.startsWith(u8, msg, "UNAVAILABLE:")) return error.SandboxUnavailable;
+        if (std.mem.startsWith(u8, msg, "INVALID_POLICY:")) return error.InvalidSandboxPolicy;
+        return error.SandboxSetupFailed;
+    }
+
+    if (!policy_sent_ok) {
+        if (child.id) |pid| killProcessGroup(io, pid);
+        _ = child.wait(io) catch {};
+        return error.SandboxSetupFailed;
+    }
+
+    return child;
+}
+
+fn launcherReportError(err_fd: ?std.posix.fd_t, comptime tag: []const u8, detail: []const u8) u8 {
+    if (comptime builtin.os.tag == .linux) {
+        var buf: [384]u8 = undefined;
+        const line = std.fmt.bufPrint(&buf, "{s}:{s}\n", .{ tag, detail }) catch "SETUP:error\n";
+        const target_fd: std.posix.fd_t = err_fd orelse 2;
+        _ = linuxWriteAllFd(target_fd, line);
+        if (err_fd) |fd| linuxCloseFd(fd);
+    }
+    return sandbox_launcher_exit_code;
+}
+
+fn setFdCloexecLinux(fd: std.posix.fd_t) bool {
+    if (comptime builtin.os.tag != .linux) return false;
+    const rc = std.posix.system.fcntl(fd, std.posix.F.SETFD, @as(u32, std.posix.FD_CLOEXEC));
+    return std.posix.errno(rc) == .SUCCESS;
+}
+
+fn markExtraFdsCloexecLinux(err_fd: ?std.posix.fd_t) void {
+    if (comptime builtin.os.tag != .linux) return;
+    const rc = std.os.linux.close_range(3, -1, .{ .UNSHARE = false, .CLOEXEC = true });
+    if (std.os.linux.errno(rc) == .SUCCESS) return;
+    // Fallback if close_range is unavailable or blocked: ensure err_fd itself is CLOEXEC.
+    if (err_fd) |fd| _ = setFdCloexecLinux(fd);
+}
+
+fn addLandlockRuleForPathLinux(
+    alloc: std.mem.Allocator,
+    ruleset_fd: std.os.linux.fd_t,
+    path: []const u8,
+    dir_access: u64,
+    file_access: u64,
+    require_dir: bool,
+) !void {
+    if (comptime builtin.os.tag != .linux) return error.SandboxUnavailable;
+    const path_z = try alloc.dupeSentinel(u8, path, 0);
+    defer alloc.free(path_z);
+
+    var open_rc = std.os.linux.openat(
+        std.os.linux.AT.FDCWD,
+        path_z.ptr,
+        .{ .PATH = true, .CLOEXEC = true, .DIRECTORY = true },
+        0,
+    );
+    var is_dir = true;
+    switch (std.os.linux.errno(open_rc)) {
+        .SUCCESS => {},
+        .NOTDIR => {
+            if (require_dir) return error.InvalidSandboxPolicy;
+            is_dir = false;
+            open_rc = std.os.linux.openat(
+                std.os.linux.AT.FDCWD,
+                path_z.ptr,
+                .{ .PATH = true, .CLOEXEC = true },
+                0,
+            );
+            if (std.os.linux.errno(open_rc) != .SUCCESS) return error.SandboxSetupFailed;
+        },
+        else => return error.SandboxSetupFailed,
+    }
+    const anchor_fd: std.os.linux.fd_t = @intCast(open_rc);
+    defer _ = std.os.linux.close(anchor_fd);
+
+    const rule: LandlockPathBeneathAttr = .{
+        .allowed_access = if (is_dir) dir_access else file_access,
+        .parent_fd = anchor_fd,
+    };
+    const add_rc = std.os.linux.syscall4(
+        .landlock_add_rule,
+        @as(usize, @intCast(ruleset_fd)),
+        landlock_rule_path_beneath,
+        @intFromPtr(&rule),
+        0,
+    );
+    if (std.os.linux.errno(add_rc) != .SUCCESS) return error.SandboxSetupFailed;
+}
+
+fn runInternalSandboxLauncherImpl(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    args: []const []const u8,
+    env_map: *const std.process.Environ.Map,
+) u8 {
+    if (comptime builtin.os.tag != .linux) {
+        return sandbox_launcher_exit_code;
+    }
+
+    var policy_fd: ?std.posix.fd_t = null;
+    var err_fd: ?std.posix.fd_t = null;
+    var sep_idx: ?usize = null;
+
+    // Pre-scan for --err-fd so even early argument validation errors report on the error channel.
+    {
+        var k: usize = 0;
+        while (k < args.len) : (k += 1) {
+            if (std.mem.eql(u8, args[k], "--")) break;
+            if (std.mem.eql(u8, args[k], "--err-fd") and k + 1 < args.len) {
+                if (std.fmt.parseInt(std.posix.fd_t, args[k + 1], 10)) |parsed_fd| {
+                    if (parsed_fd >= 3) {
+                        err_fd = parsed_fd;
+                        _ = setFdCloexecLinux(parsed_fd);
+                    }
+                } else |_| {}
+                k += 1;
+            }
+        }
+    }
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--")) {
+            sep_idx = i;
+            break;
+        } else if (std.mem.eql(u8, arg, "--policy-fd")) {
+            if (policy_fd != null or i + 1 >= args.len) {
+                return launcherReportError(err_fd, "INVALID_POLICY", "duplicate_or_missing_policy_fd");
+            }
+            i += 1;
+            const parsed_fd = std.fmt.parseInt(std.posix.fd_t, args[i], 10) catch {
+                return launcherReportError(err_fd, "INVALID_POLICY", "invalid_policy_fd");
+            };
+            if (parsed_fd < 3) {
+                return launcherReportError(err_fd, "INVALID_POLICY", "reserved_policy_fd");
+            }
+            policy_fd = parsed_fd;
+            _ = setFdCloexecLinux(parsed_fd);
+        } else if (std.mem.eql(u8, arg, "--err-fd")) {
+            if (i + 1 >= args.len) {
+                return launcherReportError(err_fd, "INVALID_POLICY", "missing_err_fd");
+            }
+            i += 1;
+            const parsed_fd = std.fmt.parseInt(std.posix.fd_t, args[i], 10) catch {
+                return launcherReportError(err_fd, "INVALID_POLICY", "invalid_err_fd");
+            };
+            if (parsed_fd < 3) {
+                return launcherReportError(err_fd, "INVALID_POLICY", "reserved_err_fd");
+            }
+            if (err_fd != null and err_fd.? != parsed_fd) {
+                return launcherReportError(err_fd, "INVALID_POLICY", "duplicate_err_fd");
+            }
+            err_fd = parsed_fd;
+            _ = setFdCloexecLinux(parsed_fd);
+        } else {
+            return launcherReportError(err_fd, "INVALID_POLICY", "unknown_launcher_flag");
+        }
+    }
+
+    const pfd = policy_fd orelse return launcherReportError(err_fd, "INVALID_POLICY", "missing_policy_fd");
+    if (err_fd) |efd| {
+        if (efd == pfd) return launcherReportError(err_fd, "INVALID_POLICY", "overlapping_fds");
+    }
+    const sep = sep_idx orelse {
+        linuxCloseFd(pfd);
+        return launcherReportError(err_fd, "INVALID_POLICY", "missing_argv_separator");
+    };
+    const target_argv = args[sep + 1 ..];
+    if (target_argv.len == 0 or !isValidSandboxPath(target_argv[0])) {
+        linuxCloseFd(pfd);
+        return launcherReportError(err_fd, "INVALID_POLICY", "invalid_target_executable");
+    }
+    for (target_argv) |t_arg| {
+        if (std.mem.indexOfScalar(u8, t_arg, 0) != null) {
+            linuxCloseFd(pfd);
+            return launcherReportError(err_fd, "INVALID_POLICY", "nul_in_target_argv");
+        }
+    }
+
+    // Read full policy payload from policy_fd (bounded) and close policy_fd immediately.
+    var raw_policy: std.ArrayList(u8) = .empty;
+    defer raw_policy.deinit(gpa);
+    {
+        defer linuxCloseFd(pfd);
+        var chunk: [4096]u8 = undefined;
+        while (true) {
+            const rc = std.os.linux.read(pfd, &chunk, chunk.len);
+            switch (std.os.linux.errno(rc)) {
+                .SUCCESS => {
+                    if (rc == 0) break;
+                    if (raw_policy.items.len + rc > sandbox_max_policy_bytes) {
+                        return launcherReportError(err_fd, "INVALID_POLICY", "policy_too_large");
+                    }
+                    raw_policy.appendSlice(gpa, chunk[0..rc]) catch {
+                        return launcherReportError(err_fd, "SETUP", "oom");
+                    };
+                },
+                .INTR => continue,
+                else => return launcherReportError(err_fd, "INVALID_POLICY", "policy_read_failed"),
+            }
+        }
+    }
+
+    if (raw_policy.items.len == 0) {
+        return launcherReportError(err_fd, "INVALID_POLICY", "empty_policy");
+    }
+
+    const parsed = std.json.parseFromSlice(SandboxWirePolicy, gpa, raw_policy.items, .{
+        .ignore_unknown_fields = false,
+    }) catch {
+        return launcherReportError(err_fd, "INVALID_POLICY", "malformed_policy_json");
+    };
+    defer parsed.deinit();
+    const wire = parsed.value;
+
+    if (wire.version != 1) {
+        return launcherReportError(err_fd, "INVALID_POLICY", "unsupported_policy_version");
+    }
+    if (wire.min_abi < landlock_min_abi) {
+        return launcherReportError(err_fd, "INVALID_POLICY", "min_abi_below_3");
+    }
+
+    const scope: SandboxScope = if (std.mem.eql(u8, wire.scope, "read_only"))
+        .read_only
+    else if (std.mem.eql(u8, wire.scope, "workspace_write"))
+        .workspace_write
+    else
+        return launcherReportError(err_fd, "INVALID_POLICY", "forbidden_or_unknown_scope");
+
+    const policy: SandboxPolicy = .{
+        .scope = scope,
+        .enforcement = .strict,
+        .workspace_root = wire.workspace_root,
+        .extra_write_roots = wire.extra_write_roots,
+        .private_tmp_dir = wire.private_tmp_dir,
+        .private_cache_dir = wire.private_cache_dir,
+    };
+    validateSandboxPolicyImpl(policy) catch {
+        return launcherReportError(err_fd, "INVALID_POLICY", "invalid_policy_paths");
+    };
+
+    // Verify kernel Landlock ABI >= max(3, wire.min_abi).
+    const cap = probeSandboxCapabilityImpl(io);
+    if (!cap.available or cap.backend != .landlock or cap.linux_landlock_abi < wire.min_abi) {
+        return launcherReportError(err_fd, "UNAVAILABLE", "landlock_abi_insufficient");
+    }
+
+    // Install PR_SET_NO_NEW_PRIVS (required before landlock_restrict_self).
+    const prctl_rc = std.os.linux.prctl(
+        @backingInt(std.os.linux.PR.SET_NO_NEW_PRIVS),
+        1,
+        0,
+        0,
+        0,
+    );
+    if (std.os.linux.errno(prctl_rc) != .SUCCESS) {
+        return launcherReportError(err_fd, "SETUP", "prctl_no_new_privs_failed");
+    }
+
+    const handled = landlockHandledFsMaskImpl(cap.linux_landlock_abi);
+    const ro_mask = landlockReadOnlyFsMaskImpl(cap.linux_landlock_abi);
+    const file_rw_mask = landlockFileWriteFsMaskImpl(cap.linux_landlock_abi);
+
+    var ruleset_attr: LandlockRulesetAttr = .{ .handled_access_fs = handled };
+    const ruleset_rc = std.os.linux.syscall3(
+        .landlock_create_ruleset,
+        @intFromPtr(&ruleset_attr),
+        @sizeOf(LandlockRulesetAttr),
+        0,
+    );
+    if (std.os.linux.errno(ruleset_rc) != .SUCCESS) {
+        return launcherReportError(err_fd, "SETUP", "landlock_create_ruleset_failed");
+    }
+    const ruleset_fd: std.os.linux.fd_t = @intCast(ruleset_rc);
+    _ = setFdCloexecLinux(ruleset_fd);
+
+    // 1. Read-only + execute on `/`.
+    addLandlockRuleForPathLinux(gpa, ruleset_fd, "/", ro_mask, ro_mask, true) catch {
+        linuxCloseFd(ruleset_fd);
+        return launcherReportError(err_fd, "SETUP", "root_rule_failed");
+    };
+
+    // 2. Exact `/dev/null` file write exception.
+    addLandlockRuleForPathLinux(gpa, ruleset_fd, "/dev/null", file_rw_mask, file_rw_mask, false) catch {
+        linuxCloseFd(ruleset_fd);
+        return launcherReportError(err_fd, "SETUP", "dev_null_rule_failed");
+    };
+
+    // 3. Workspace write root (only under workspace_write; read_only denies workspace writes).
+    if (policy.scope == .workspace_write) {
+        const ws_canon = canonicalizeExistingPath(io, gpa, policy.workspace_root) catch {
+            linuxCloseFd(ruleset_fd);
+            return launcherReportError(err_fd, "INVALID_POLICY", "workspace_canonicalize_failed");
+        };
+        defer gpa.free(ws_canon);
+        addLandlockRuleForPathLinux(gpa, ruleset_fd, ws_canon, handled, file_rw_mask, true) catch {
+            linuxCloseFd(ruleset_fd);
+            return launcherReportError(err_fd, "SETUP", "workspace_rule_failed");
+        };
+    } else {
+        // Still validate workspace_root exists as a directory even in read_only mode.
+        const ws_canon = canonicalizeExistingPath(io, gpa, policy.workspace_root) catch {
+            linuxCloseFd(ruleset_fd);
+            return launcherReportError(err_fd, "INVALID_POLICY", "workspace_canonicalize_failed");
+        };
+        defer gpa.free(ws_canon);
+        ensureExistingDir(io, ws_canon) catch {
+            linuxCloseFd(ruleset_fd);
+            return launcherReportError(err_fd, "INVALID_POLICY", "workspace_not_dir");
+        };
+    }
+
+    // 4. Private TMPDIR & cache roots.
+    if (policy.private_tmp_dir) |tmp_p| {
+        const tmp_canon = canonicalizeExistingPath(io, gpa, tmp_p) catch {
+            linuxCloseFd(ruleset_fd);
+            return launcherReportError(err_fd, "INVALID_POLICY", "tmp_canonicalize_failed");
+        };
+        defer gpa.free(tmp_canon);
+        addLandlockRuleForPathLinux(gpa, ruleset_fd, tmp_canon, handled, file_rw_mask, true) catch {
+            linuxCloseFd(ruleset_fd);
+            return launcherReportError(err_fd, "SETUP", "tmp_rule_failed");
+        };
+    }
+    if (policy.private_cache_dir) |cache_p| {
+        const cache_canon = canonicalizeExistingPath(io, gpa, cache_p) catch {
+            linuxCloseFd(ruleset_fd);
+            return launcherReportError(err_fd, "INVALID_POLICY", "cache_canonicalize_failed");
+        };
+        defer gpa.free(cache_canon);
+        addLandlockRuleForPathLinux(gpa, ruleset_fd, cache_canon, handled, file_rw_mask, true) catch {
+            linuxCloseFd(ruleset_fd);
+            return launcherReportError(err_fd, "SETUP", "cache_rule_failed");
+        };
+    }
+
+    // 5. Extra write roots (directories or individual files).
+    for (policy.extra_write_roots) |extra_p| {
+        const extra_canon = canonicalizeExistingPath(io, gpa, extra_p) catch {
+            linuxCloseFd(ruleset_fd);
+            return launcherReportError(err_fd, "INVALID_POLICY", "extra_root_canonicalize_failed");
+        };
+        defer gpa.free(extra_canon);
+        addLandlockRuleForPathLinux(gpa, ruleset_fd, extra_canon, handled, file_rw_mask, false) catch {
+            linuxCloseFd(ruleset_fd);
+            return launcherReportError(err_fd, "SETUP", "extra_root_rule_failed");
+        };
+    }
+
+    // 6. Enforce Landlock on current process and close ruleset fd.
+    const restrict_rc = std.os.linux.syscall2(
+        .landlock_restrict_self,
+        @as(usize, @intCast(ruleset_fd)),
+        0,
+    );
+    linuxCloseFd(ruleset_fd);
+    if (std.os.linux.errno(restrict_rc) != .SUCCESS) {
+        return launcherReportError(err_fd, "SETUP", "landlock_restrict_self_failed");
+    }
+
+    // Defense-in-depth: sanitize child environment inside the launcher as well so even direct
+    // `--internal-sandbox` invocations strip sensitive provider/credential environment variables.
+    var sanitized_env = buildSanitizedChildEnvImpl(gpa, env_map, policy) catch {
+        return launcherReportError(err_fd, "SETUP", "env_sanitize_failed");
+    };
+    defer sanitized_env.deinit();
+
+    // Ensure all FDs >= 3 (including err_fd and any unexpected inherited FDs) are CLOEXEC
+    // so `execve` atomically closes them and signals setup success to the parent.
+    markExtraFdsCloexecLinux(err_fd);
+
+    const exec_err = std.process.replace(io, .{
+        .exe = .{ .explicit = .{ .dir = std.Io.Dir.cwd(), .path = target_argv[0] } },
+        .argv = target_argv,
+        .environ_map = &sanitized_env,
+    });
+    return launcherReportError(err_fd, "SETUP", @errorName(exec_err));
+}
+
+test "sandbox: Landlock ABI struct layout and ABI 1/2/3/5/8 access masks" {
+    try std.testing.expectEqual(@as(usize, 8), @sizeOf(LandlockRulesetAttr));
+    try std.testing.expectEqual(@as(usize, 12), @sizeOf(LandlockPathBeneathAttr));
+    try std.testing.expectEqual(@as(usize, 0), @offsetOf(LandlockPathBeneathAttr, "allowed_access"));
+    try std.testing.expectEqual(@as(usize, 8), @offsetOf(LandlockPathBeneathAttr, "parent_fd"));
+
+    try std.testing.expectEqual(@as(u64, 0), landlockSupportedFsMask(0));
+
+    const abi1 = landlockSupportedFsMask(1);
+    try std.testing.expect((abi1 & LandlockFsAccess.write_file) != 0);
+    try std.testing.expect((abi1 & LandlockFsAccess.refer) == 0);
+    try std.testing.expect((abi1 & LandlockFsAccess.truncate) == 0);
+    try std.testing.expect((abi1 & LandlockFsAccess.ioctl_dev) == 0);
+
+    const abi2 = landlockSupportedFsMask(2);
+    try std.testing.expect((abi2 & LandlockFsAccess.refer) != 0);
+    try std.testing.expect((abi2 & LandlockFsAccess.truncate) == 0);
+
+    const abi3 = landlockSupportedFsMask(3);
+    try std.testing.expect((abi3 & LandlockFsAccess.refer) != 0);
+    try std.testing.expect((abi3 & LandlockFsAccess.truncate) != 0);
+    try std.testing.expect((abi3 & LandlockFsAccess.ioctl_dev) == 0);
+
+    const abi5 = landlockSupportedFsMask(5);
+    const abi8 = landlockSupportedFsMask(8);
+    try std.testing.expect((abi5 & LandlockFsAccess.ioctl_dev) != 0);
+    try std.testing.expectEqual(abi5, abi8);
+
+    // Handled mask includes TRUNCATE & REFER at ABI >= 3, omits directory bits from file-only mask.
+    const handled8 = landlockHandledFsMask(8);
+    try std.testing.expect((handled8 & LandlockFsAccess.truncate) != 0);
+    try std.testing.expect((handled8 & LandlockFsAccess.refer) != 0);
+    try std.testing.expect((handled8 & LandlockFsAccess.ioctl_dev) == 0);
+
+    const ro8 = landlockReadOnlyFsMask(8);
+    try std.testing.expect((ro8 & LandlockFsAccess.read_file) != 0);
+    try std.testing.expect((ro8 & LandlockFsAccess.read_dir) != 0);
+    try std.testing.expect((ro8 & LandlockFsAccess.execute) != 0);
+    try std.testing.expect((ro8 & LandlockFsAccess.write_file) == 0);
+    try std.testing.expect((ro8 & LandlockFsAccess.truncate) == 0);
+
+    const file_rw = landlockFileWriteFsMask(8);
+    try std.testing.expect((file_rw & LandlockFsAccess.write_file) != 0);
+    try std.testing.expect((file_rw & LandlockFsAccess.truncate) != 0);
+    try std.testing.expect((file_rw & LandlockFsAccess.read_dir) == 0);
+    try std.testing.expect((file_rw & LandlockFsAccess.make_reg) == 0);
+    try std.testing.expect((file_rw & LandlockFsAccess.refer) == 0);
+}
+
+test "sandbox: macOS Seatbelt profile rendering, canonicalization, and injection resistance" {
+    const gpa = std.testing.allocator;
+
+    // Canonicalize /tmp -> /private/tmp, /var -> /private/var, strip trailing slash.
+    const c_tmp = try canonicalizeMacosPath(gpa, "/tmp/zbit-ws/");
+    defer gpa.free(c_tmp);
+    try std.testing.expectEqualStrings("/private/tmp/zbit-ws", c_tmp);
+
+    const c_var = try canonicalizeMacosPath(gpa, "/var/folders/ab/cd");
+    defer gpa.free(c_var);
+    try std.testing.expectEqualStrings("/private/var/folders/ab/cd", c_var);
+
+    // Escaping handles spaces, quotes, backslashes, and rejects NUL/newlines.
+    const esc = try escapeSeatbeltString(gpa, "/Users/dev/dir \"quoted\" \\ name");
+    defer gpa.free(esc);
+    try std.testing.expectEqualStrings("/Users/dev/dir \\\"quoted\\\" \\\\ name", esc);
+    try std.testing.expectError(error.InvalidSandboxPolicy, escapeSeatbeltString(gpa, "/tmp/bad\x00path"));
+    try std.testing.expectError(error.InvalidSandboxPolicy, escapeSeatbeltString(gpa, "/tmp/bad\n(allow file-write*)"));
+    try std.testing.expectError(error.InvalidSandboxPolicy, canonicalizeMacosPath(gpa, "relative/path"));
+    try std.testing.expectError(error.InvalidSandboxPolicy, canonicalizeMacosPath(gpa, "/tmp/has\x00nul"));
+
+    // Workspace write plan uses parameterized (param "...") only — never interpolates path bytes.
+    const ws_tricky = "/tmp/ws with spaces & \"quotes\" (allow file-write*)";
+    var plan = try buildSeatbeltPlan(gpa, .{
+        .scope = .workspace_write,
+        .enforcement = .strict,
+        .workspace_root = ws_tricky,
+        .private_tmp_dir = "/var/folders/sandbox/tmp",
+        .private_cache_dir = "/tmp/sandbox/cache",
+        .extra_write_roots = &.{"/tmp/extra out"},
+    });
+    defer plan.deinit(gpa);
+
+    try std.testing.expect(std.mem.indexOf(u8, plan.profile, "(deny file-write*)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plan.profile, "(allow file-write* (literal \"/dev/null\"))") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plan.profile, "(allow file-write* (subpath (param \"WORKSPACE\")))") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plan.profile, "(allow file-write* (subpath (param \"TMPDIR\")))") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plan.profile, "(allow file-write* (subpath (param \"CACHEDIR\")))") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plan.profile, "(allow file-write* (subpath (param \"EXTRA_0\")))") != null);
+    // Crucial: raw path content MUST NOT appear inside SBPL profile source.
+    try std.testing.expect(std.mem.indexOf(u8, plan.profile, "ws with spaces") == null);
+    try std.testing.expectEqual(@as(usize, 4), plan.params.len);
+    try std.testing.expectEqualStrings("WORKSPACE=/private/tmp/ws with spaces & \"quotes\" (allow file-write*)", plan.params[0]);
+    try std.testing.expectEqualStrings("TMPDIR=/private/var/folders/sandbox/tmp", plan.params[1]);
+    try std.testing.expectEqualStrings("CACHEDIR=/private/tmp/sandbox/cache", plan.params[2]);
+    try std.testing.expectEqualStrings("EXTRA_0=/private/tmp/extra out", plan.params[3]);
+
+    // read_only plan denies workspace writes (no WORKSPACE allow rule).
+    var ro_plan = try buildSeatbeltPlan(gpa, .{
+        .scope = .read_only,
+        .enforcement = .strict,
+        .workspace_root = "/tmp/ro-ws",
+    });
+    defer ro_plan.deinit(gpa);
+    try std.testing.expect(std.mem.indexOf(u8, ro_plan.profile, "WORKSPACE") == null);
+    try std.testing.expectEqual(@as(usize, 0), ro_plan.params.len);
+}
+
+test "sandbox: environment filtering strips secrets and configures private tmp/cache" {
+    const gpa = std.testing.allocator;
+    var base: std.process.Environ.Map = .init(gpa);
+    defer base.deinit();
+
+    try base.put("PATH", "/usr/bin:/bin");
+    try base.put("HOME", "/home/dev");
+    try base.put("OPENAI_API_KEY", "sk-canary-openai");
+    try base.put("ZBIT_API_KEY", "zbit-canary-secret");
+    try base.put("ANTHROPIC_API_KEY", "sk-ant-canary");
+    try base.put("AWS_SECRET_ACCESS_KEY", "aws-secret");
+    try base.put("AWS_SESSION_TOKEN", "aws-tok");
+    try base.put("SSH_AUTH_SOCK", "/tmp/ssh-agent.sock");
+    try base.put("LD_PRELOAD", "/tmp/evil.so");
+    try base.put("DYLD_INSERT_LIBRARIES", "/tmp/evil.dylib");
+    try base.put("CUSTOM_SERVICE_API_KEY", "custom-canary");
+
+    var filtered = try buildSanitizedChildEnv(gpa, &base, .{
+        .scope = .read_only,
+        .enforcement = .strict,
+        .workspace_root = "/tmp/ws",
+        .private_tmp_dir = "/tmp/sb/tmp",
+        .private_cache_dir = "/tmp/sb/cache",
+    });
+    defer filtered.deinit();
+
+    try std.testing.expectEqualStrings("/usr/bin:/bin", filtered.get("PATH").?);
+    try std.testing.expectEqualStrings("/home/dev", filtered.get("HOME").?);
+    try std.testing.expect(filtered.get("OPENAI_API_KEY") == null);
+    try std.testing.expect(filtered.get("ZBIT_API_KEY") == null);
+    try std.testing.expect(filtered.get("ANTHROPIC_API_KEY") == null);
+    try std.testing.expect(filtered.get("AWS_SECRET_ACCESS_KEY") == null);
+    try std.testing.expect(filtered.get("AWS_SESSION_TOKEN") == null);
+    try std.testing.expect(filtered.get("SSH_AUTH_SOCK") == null);
+    try std.testing.expect(filtered.get("LD_PRELOAD") == null);
+    try std.testing.expect(filtered.get("DYLD_INSERT_LIBRARIES") == null);
+    try std.testing.expect(filtered.get("CUSTOM_SERVICE_API_KEY") == null);
+
+    try std.testing.expectEqualStrings("/tmp/sb/tmp", filtered.get("TMPDIR").?);
+    try std.testing.expectEqualStrings("/tmp/sb/tmp", filtered.get("TMP").?);
+    try std.testing.expectEqualStrings("/tmp/sb/tmp", filtered.get("TEMP").?);
+    try std.testing.expectEqualStrings("/tmp/sb/cache/xdg", filtered.get("XDG_CACHE_HOME").?);
+    try std.testing.expectEqualStrings("/tmp/sb/cache/zig-local", filtered.get("ZIG_LOCAL_CACHE_DIR").?);
+    try std.testing.expectEqualStrings("/tmp/sb/cache/zig-global", filtered.get("ZIG_GLOBAL_CACHE_DIR").?);
+    try std.testing.expectEqualStrings("0", filtered.get("GIT_OPTIONAL_LOCKS").?);
+}
+
+test "sandbox: strict and auto fail closed when unavailable; off runs with filtered env; 0700 dirs" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const base_rel = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(base_rel);
+    const base_abs_z = try std.Io.Dir.cwd().realPathFileAlloc(io, base_rel, gpa);
+    defer gpa.free(base_abs_z);
+
+    var sb_dirs = try prepareSandboxDirs(io, gpa, base_abs_z, "unit-sb-1");
+    defer sb_dirs.deinit(gpa);
+
+    const st_tmp = try std.Io.Dir.cwd().statFile(io, sb_dirs.tmp_dir, .{});
+    try std.testing.expectEqual(std.Io.File.Kind.directory, st_tmp.kind);
+    try std.testing.expectEqual(@as(u32, 0o700), @as(u32, @intCast(st_tmp.permissions.toMode())) & 0o777);
+
+    const unavail: SandboxCapability = .{
+        .backend = .landlock,
+        .available = false,
+        .linux_landlock_abi = 2,
+        .reason = "ABI 2 < 3",
+    };
+
+    // Both `strict` and `auto` MUST fail closed with SandboxUnavailable (never silent bypass).
+    try std.testing.expectError(error.SandboxUnavailable, spawnSandboxedShell(
+        io,
+        gpa,
+        .{
+            .scope = .workspace_write,
+            .enforcement = .strict,
+            .workspace_root = base_abs_z,
+        },
+        "echo should-not-run",
+        base_abs_z,
+        null,
+        .{ .capability_override = unavail },
+    ));
+    try std.testing.expectError(error.SandboxUnavailable, spawnSandboxedShell(
+        io,
+        gpa,
+        .{
+            .scope = .workspace_write,
+            .enforcement = .auto,
+            .workspace_root = base_abs_z,
+        },
+        "echo should-not-run",
+        base_abs_z,
+        null,
+        .{ .capability_override = unavail },
+    ));
+
+    // Invalid policy (relative path / embedded NUL) rejected immediately.
+    try std.testing.expectError(error.InvalidSandboxPolicy, spawnSandboxedShell(
+        io,
+        gpa,
+        .{
+            .scope = .workspace_write,
+            .enforcement = .strict,
+            .workspace_root = "relative/ws",
+        },
+        "true",
+        null,
+        null,
+        .{ .capability_override = unavail },
+    ));
+
+    // `off` bypasses OS sandbox but STILL strips sensitive environment variables.
+    var dirty_env: std.process.Environ.Map = .init(gpa);
+    defer dirty_env.deinit();
+    try dirty_env.put("PATH", "/usr/bin:/bin");
+    try dirty_env.put("OPENAI_API_KEY", "sk-must-be-stripped");
+    try dirty_env.put("ZBIT_API_KEY", "zbit-must-be-stripped");
+
+    var child = try spawnSandboxedShell(
+        io,
+        gpa,
+        .{
+            .scope = .workspace_write,
+            .enforcement = .off,
+            .workspace_root = base_abs_z,
+            .private_tmp_dir = sb_dirs.tmp_dir,
+            .private_cache_dir = sb_dirs.cache_dir,
+        },
+        "printf '%s|%s|%s' \"$TMPDIR\" \"$OPENAI_API_KEY\" \"$ZBIT_API_KEY\"",
+        base_abs_z,
+        &dirty_env,
+        .{ .capability_override = unavail },
+    );
+    var out_buf: [512]u8 = undefined;
+    var out_len: usize = 0;
+    if (child.stdout) |f| {
+        var iov = [_][]u8{out_buf[0..]};
+        out_len = f.readStreaming(io, &iov) catch 0;
+    }
+    const term = try child.wait(io);
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, term);
+    const expected = try gpa.print("{s}||", .{sb_dirs.tmp_dir});
+    defer gpa.free(expected);
+    try std.testing.expectEqualStrings(expected, out_buf[0..out_len]);
+
+    // Sanity check live capability probe doesn't crash on any OS.
+    const live_cap = probeSandboxCapability(io);
+    if (comptime builtin.os.tag == .linux) {
+        if (live_cap.available) {
+            try std.testing.expectEqual(SandboxBackend.landlock, live_cap.backend);
+            try std.testing.expect(live_cap.linux_landlock_abi >= landlock_min_abi);
+        }
+    }
 }
