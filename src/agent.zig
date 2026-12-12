@@ -537,8 +537,10 @@ pub const Session = struct {
         if (self.pending_question_answer) |qa| l0.free(qa);
 
         if (self.wal) |*w| w.deinit(self.io);
+        self.wal = null;
+        if (should_rm_empty and self.flock != null) deleteEmptyWalLocked(self.io, self.active_wal_path);
         if (self.flock) |*fg| fg.release();
-        if (should_rm_empty) deleteWalAndLock(self.io, l0, self.active_wal_path);
+        self.flock = null;
         if (self.active_wal_path.len > 0) l0.free(self.active_wal_path);
         if (self.sessions_dir_owned.len > 0) l0.free(self.sessions_dir_owned);
         if (self.blob_dir_owned.len > 0) l0.free(self.blob_dir_owned);
@@ -561,8 +563,8 @@ pub const Session = struct {
         const lock_path = try l0.print("{s}.lock", .{log_path});
         defer l0.free(lock_path);
 
-        var flock = try store.FlockGuard.acquire(io, lock_path);
-        errdefer flock.release();
+        var flock: ?store.FlockGuard = try store.FlockGuard.acquire(io, lock_path);
+        errdefer if (flock) |*fg| fg.release();
 
         const reader = store.WalReader.init(log_path);
         const health = try reader.auditHealth(io, l0);
@@ -581,7 +583,8 @@ pub const Session = struct {
             .wal_path = log_path,
             .blob_dir = derived_blob_dir,
         }, ext, reg, flock, health);
-        // createInternal 已接管 flock 所有权，后续失败需销毁 sess
+        // createInternal 已接管 flock 所有权，解除局部 errdefer，后续失败由 sess.deinit() 统一释放
+        flock = null;
         errdefer sess.deinit();
 
         sess.branch_generation = summary.branch_generation;
@@ -2541,195 +2544,10 @@ pub const Session = struct {
 
     pub fn hydrateHistoryFromWal(self: *Session, wal_path: []const u8) !u64 {
         const l0 = self.allocs.l0;
-        const recs = try store.WalReader.init(wal_path).replayRange(self.io, l0, 1, std.math.maxInt(usize));
-        defer store.WalReader.freeReplay(l0, recs);
-
-        {
-            self.history_mutex.lockUncancelable(self.io);
-            defer self.history_mutex.unlock(self.io);
-            for (self.history.items) |*e| freeHistoryEntry(l0, e);
-            self.history.clearRetainingCapacity();
-            self.turn_checkpoints.clearRetainingCapacity();
-            if (self.last_rewound_prompt.len > 0) {
-                l0.free(self.last_rewound_prompt);
-                self.last_rewound_prompt = &.{};
-            }
-            self.segments.deinit(l0);
-            self.segments = mem_mod.SegmentStore.init();
-        }
-
-        var last_seq: u64 = 0;
-        var max_turn: u64 = 0;
-        var bg: u32 = 0;
-
-        for (recs) |rec| {
-            last_seq = rec.seq;
-            bg = rec.branch_generation;
-            if (rec.turn_id > max_turn) max_turn = rec.turn_id;
-        }
-
-        const active_idxs = try store.computeActiveWalRecordIndices(l0, recs, std.math.maxInt(u64));
-        defer l0.free(active_idxs);
-
-        const default_keep_recent = blk: {
-            self.config_mutex.lockUncancelable(self.io);
-            defer self.config_mutex.unlock(self.io);
-            break :blk self.cfg.keep_recent_tokens;
-        };
-
-        for (active_idxs) |ridx| {
-            const rec = recs[ridx];
-            if (rec.payload_json.len <= 2) continue;
-
-            const parsed = std.json.parseFromSlice(std.json.Value, l0, rec.payload_json, .{ .ignore_unknown_fields = true }) catch continue;
-            defer parsed.deinit();
-            if (parsed.value != .object) continue;
-            const obj = parsed.value.object;
-
-            switch (rec.kind) {
-                .turn_accepted => {
-                    const prompt = if (obj.get("prompt")) |pv| if (pv == .string) pv.string else "" else "";
-                    if (prompt.len == 0) continue;
-                    var owned_in_history = false;
-                    const role_d = try l0.dupe(u8, "user");
-                    errdefer if (!owned_in_history) l0.free(role_d);
-                    const content_d = try l0.dupe(u8, prompt);
-                    errdefer if (!owned_in_history) l0.free(content_d);
-
-                    self.history_mutex.lockUncancelable(self.io);
-                    defer self.history_mutex.unlock(self.io);
-                    try self.history.append(l0, .{
-                        .turn_id = rec.turn_id,
-                        .step_idx = rec.step_idx,
-                        .kind = .user,
-                        .role = role_d,
-                        .content = content_d,
-                        .est_tokens = estimateTokens(prompt),
-                    });
-                    owned_in_history = true;
-                    try appendSerializedHistoryEntry(&self.segments, l0, &self.history.items[self.history.items.len - 1]);
-                },
-                .step_assistant => {
-                    const content = if (obj.get("content")) |cv| if (cv == .string) cv.string else "" else "";
-                    const tc_json = if (obj.get("tool_calls_json")) |tv| if (tv == .string) tv.string else "" else "";
-                    if (content.len == 0 and tc_json.len == 0) continue;
-                    var owned_in_history = false;
-                    const role_d = try l0.dupe(u8, "assistant");
-                    errdefer if (!owned_in_history) l0.free(role_d);
-                    const content_d = try l0.dupe(u8, content);
-                    errdefer if (!owned_in_history) l0.free(content_d);
-                    const tc_d: []u8 = if (tc_json.len > 0) try l0.dupe(u8, tc_json) else &.{};
-                    errdefer if (!owned_in_history and tc_d.len > 0) l0.free(tc_d);
-
-                    self.history_mutex.lockUncancelable(self.io);
-                    defer self.history_mutex.unlock(self.io);
-                    try self.history.append(l0, .{
-                        .turn_id = rec.turn_id,
-                        .step_idx = rec.step_idx,
-                        .kind = .assistant,
-                        .role = role_d,
-                        .content = content_d,
-                        .tool_calls_json = tc_d,
-                        .est_tokens = estimateTokens(content) + estimateTokens(tc_json),
-                    });
-                    owned_in_history = true;
-                    try appendSerializedHistoryEntry(&self.segments, l0, &self.history.items[self.history.items.len - 1]);
-                },
-                .tool_committed => {
-                    const tname = if (obj.get("name")) |nv| if (nv == .string) nv.string else "" else "";
-                    const args_sum = if (obj.get("args_summary")) |sv| if (sv == .string) sv.string else "" else "";
-                    const content = if (obj.get("content")) |cv| if (cv == .string) cv.string else "" else "";
-                    const is_err = if (obj.get("is_error")) |ev| if (ev == .bool) ev.bool else false else false;
-                    if (tname.len == 0) continue;
-                    try appendToolHistoryAndSegmentWithSummary(self, rec.turn_id, rec.step_idx, rec.call_id, tname, args_sum, is_err, content);
-                },
-                .compaction_checkpoint => {
-                    const cseq: u64 = if (obj.get("compaction_seq")) |sv| if (sv == .integer and sv.integer >= 0) @intCast(sv.integer) else 0 else 0;
-                    const blob_id: u64 = if (obj.get("blob_id")) |bv| if (bv == .integer and bv.integer >= 0) @intCast(bv.integer) else 0 else 0;
-                    const kept_count_opt: ?usize = if (obj.get("kept_count")) |kv| if (kv == .integer and kv.integer >= 0) @intCast(kv.integer) else null else null;
-                    const kept_tok_raw: u64 = if (obj.get("kept_recent_tokens")) |kv| if (kv == .integer and kv.integer >= 0) @intCast(kv.integer) else default_keep_recent else default_keep_recent;
-                    const kept_tok: u32 = @intCast(@min(kept_tok_raw, std.math.maxInt(u32)));
-                    {
-                        self.history_mutex.lockUncancelable(self.io);
-                        self.compaction_count = @max(self.compaction_count, @as(u32, @intCast(@min(cseq, std.math.maxInt(u32)))));
-                        self.history_mutex.unlock(self.io);
-                    }
-
-                    if (blob_id > 0 and self.blobs.root_dir.len > 0) {
-                        if (self.blobs.readImmutable(self.io, l0, blob_id) catch null) |handoff| {
-                            var new_history: std.ArrayList(HistoryEntry) = .empty;
-                            var owns_handoff = true;
-                            errdefer {
-                                if (owns_handoff) l0.free(handoff);
-                                new_history.deinit(l0);
-                            }
-                            const handoff_role = try l0.dupe(u8, "user");
-                            errdefer if (owns_handoff) l0.free(handoff_role);
-
-                            self.history_mutex.lockUncancelable(self.io);
-                            defer self.history_mutex.unlock(self.io);
-
-                            var cut_idx = if (kept_count_opt) |kc|
-                                self.history.items.len -| kc
-                            else
-                                computeKeepRecentCutIndex(self.history.items, kept_tok);
-                            while (cut_idx < self.history.items.len and self.history.items[cut_idx].kind == .tool_result) : (cut_idx += 1) {}
-
-                            try new_history.ensureTotalCapacity(l0, 1 + (self.history.items.len - cut_idx));
-                            new_history.appendAssumeCapacity(.{
-                                .turn_id = 0,
-                                .step_idx = 0,
-                                .kind = .system_note,
-                                .role = handoff_role,
-                                .content = handoff,
-                                .blob_id = blob_id,
-                                .est_tokens = estimateTokens(handoff),
-                            });
-                            owns_handoff = false;
-                            new_history.appendSliceAssumeCapacity(self.history.items[cut_idx..]);
-                            for (self.history.items[0..cut_idx]) |*old_e| freeHistoryEntry(l0, old_e);
-                            self.history.deinit(l0);
-                            self.history = new_history;
-                            try rebuildSegmentsFromHistory(self);
-                        }
-                    }
-                },
-                else => {},
-            }
-        }
-        try repairHistoryToolPairing(self);
-
-        if (self.history.items.len > 0) {
-            try self.turn_checkpoints.append(l0, .{
-                .turn_idx = 0,
-                .msg_count = 0,
-                .edit_snapshot_idx = 0,
-            });
-            for (self.history.items, 0..) |e, idx| {
-                if (e.turn_id == 0 or e.kind == .system_note) continue;
-                const t_idx: u32 = @intCast(e.turn_id);
-                if (self.turn_checkpoints.items.len > 0 and self.turn_checkpoints.items[self.turn_checkpoints.items.len - 1].turn_idx == t_idx) {
-                    self.turn_checkpoints.items[self.turn_checkpoints.items.len - 1].msg_count = idx + 1;
-                } else {
-                    try self.turn_checkpoints.append(l0, .{
-                        .turn_idx = t_idx,
-                        .msg_count = idx + 1,
-                        .edit_snapshot_idx = 0,
-                    });
-                }
-            }
-        }
-
-        {
-            self.history_mutex.lockUncancelable(self.io);
-            defer self.history_mutex.unlock(self.io);
-            self.last_prompt_tokens = 0;
-            self.last_cached_tokens = 0;
-            self.last_cache_n = 0;
-            self.session_total_tokens = 0;
-            self.branch_generation = bg;
-        }
-        self.next_turn_id = max_turn + 1;
+        var staged = try stageWalHydration(self, wal_path, false);
+        errdefer staged.deinit(l0);
+        const last_seq = staged.last_seq;
+        commitStagedWalHydration(self, &staged, false);
         return last_seq;
     }
 
@@ -2750,12 +2568,21 @@ pub const Session = struct {
         const l0 = self.allocs.l0;
 
         if (self.active_wal_path.len > 0 and std.mem.eql(u8, self.active_wal_path, target_wal_path)) {
+            const reader = store.WalReader.init(self.active_wal_path);
+            const health = try reader.auditHealth(self.io, l0);
+            if (health == .halted_corrupt) return error.WalCorrupt;
+
+            const refreshed_offset: ?u64 = if (self.wal) |*w| try w.file.length(self.io) else null;
+            var staged = try stageWalHydration(self, self.active_wal_path, true);
+            errdefer staged.deinit(l0);
+
+            self.wal_health = health;
+            if (self.wal) |*w| {
+                if (refreshed_offset) |off| w.offset = off;
+                w.next_seq = staged.last_seq + 1;
+            }
             resetPerSessionRuntimeState(self);
-            const last_seq = try self.hydrateHistoryFromWal(self.active_wal_path);
-            if (self.wal) |*w| w.next_seq = last_seq + 1;
-            var summary = try store.WalReader.init(self.active_wal_path).summarizeReplay(self.io, l0);
-            defer summary.deinit(l0);
-            try populateUnknownCallsFromWal(self, self.active_wal_path, &summary);
+            commitStagedWalHydration(self, &staged, true);
             return;
         }
 
@@ -2763,34 +2590,50 @@ pub const Session = struct {
 
         const new_lock = try l0.print("{s}.lock", .{target_wal_path});
         defer l0.free(new_lock);
-        var new_flock = try store.FlockGuard.acquire(self.io, new_lock);
-        errdefer new_flock.release();
+        var new_flock: ?store.FlockGuard = try store.FlockGuard.acquire(self.io, new_lock);
+        errdefer if (new_flock) |*fg| fg.release();
 
-        var new_wal = try store.WalWriter.open(self.io, target_wal_path);
-        errdefer new_wal.deinit(self.io);
+        // 在持有目标独占锁之后、打开 WalWriter 与水合之前完成尾部截断修复，避免在半行后追加导致永久损坏。
+        const reader = store.WalReader.init(target_wal_path);
+        const health = try reader.auditHealth(self.io, l0);
+        if (health == .halted_corrupt) return error.WalCorrupt;
 
-        const next_path_dup = try l0.dupe(u8, target_wal_path);
-        errdefer l0.free(next_path_dup);
+        var new_wal: ?store.WalWriter = try store.WalWriter.open(self.io, target_wal_path);
+        errdefer if (new_wal) |*w| w.deinit(self.io);
+
+        var next_path_dup: ?[]u8 = try l0.dupe(u8, target_wal_path);
+        errdefer if (next_path_dup) |p| l0.free(p);
+
+        // 先在局部暂存区完成全部可失败水合，再无错发布到 self；任意失败均保持旧会话完好。
+        var staged = try stageWalHydration(self, target_wal_path, true);
+        errdefer staged.deinit(l0);
 
         const old_empty = (self.auto_remove_empty_wal and self.history.items.len == 0 and self.next_turn_id == 1 and self.active_wal_path.len > 0);
         const old_path = self.active_wal_path;
 
+        var committed_wal = new_wal.?;
+        committed_wal.next_seq = staged.last_seq + 1;
+        new_wal = null;
+        const committed_flock = new_flock.?;
+        new_flock = null;
+        const committed_path = next_path_dup.?;
+        next_path_dup = null;
+
         if (self.wal) |*w| w.deinit(self.io);
+        self.wal = null;
+        if (old_empty and self.flock != null) deleteEmptyWalLocked(self.io, old_path);
         if (self.flock) |*fg| fg.release();
-        if (old_empty) deleteWalAndLock(self.io, l0, old_path);
+        self.flock = null;
         if (old_path.len > 0) l0.free(old_path);
 
-        self.wal = new_wal;
-        self.flock = new_flock;
-        self.active_wal_path = next_path_dup;
+        self.wal = committed_wal;
+        self.flock = committed_flock;
+        self.active_wal_path = committed_path;
+        self.wal_health = health;
         self.auto_remove_empty_wal = false;
 
         resetPerSessionRuntimeState(self);
-        const last_seq = try self.hydrateHistoryFromWal(self.active_wal_path);
-        if (self.wal) |*w| w.next_seq = last_seq + 1;
-        var summary = try store.WalReader.init(self.active_wal_path).summarizeReplay(self.io, l0);
-        defer summary.deinit(l0);
-        try populateUnknownCallsFromWal(self, self.active_wal_path, &summary);
+        commitStagedWalHydration(self, &staged, true);
     }
 
     pub fn startNewSessionWal(self: *Session) !void {
@@ -2798,8 +2641,47 @@ pub const Session = struct {
         if (!self.state_op_mutex.tryLock()) return error.SessionBusy;
         defer self.state_op_mutex.unlock(self.io);
 
+        var acquired: ?AcquiredNewWal = null;
+        errdefer if (acquired) |*a| {
+            a.wal.deinit(self.io);
+            a.flock.release();
+            l0.free(a.path);
+        };
+
+        if (self.sessions_dir_owned.len > 0) {
+            try std.Io.Dir.cwd().createDirPath(self.io, self.sessions_dir_owned);
+            var attempt: usize = 0;
+            while (attempt < 32) : (attempt += 1) {
+                const seq_num = self.next_session_seq;
+                self.next_session_seq += 1;
+                const cand_path = try store.formatNewSessionWalPath(self.io, l0, self.sessions_dir_owned, seq_num);
+                defer l0.free(cand_path);
+                if (try tryAcquireExclusiveNewWal(self.io, l0, cand_path)) |acq| {
+                    acquired = acq;
+                    break;
+                }
+            }
+            if (acquired == null) return error.PathAlreadyExists;
+        }
+
         const old_empty = (self.auto_remove_empty_wal and self.history.items.len == 0 and self.next_turn_id == 1 and self.active_wal_path.len > 0);
         const old_path = self.active_wal_path;
+
+        if (acquired) |acq| {
+            acquired = null;
+            if (self.wal) |*w| w.deinit(self.io);
+            self.wal = null;
+            if (old_empty and self.flock != null) deleteEmptyWalLocked(self.io, old_path);
+            if (self.flock) |*fg| fg.release();
+            self.flock = null;
+            if (old_path.len > 0) l0.free(old_path);
+
+            self.wal = acq.wal;
+            self.flock = acq.flock;
+            self.active_wal_path = acq.path;
+            self.wal_health = .healthy;
+            self.auto_remove_empty_wal = true;
+        }
 
         {
             self.history_mutex.lockUncancelable(self.io);
@@ -2815,6 +2697,7 @@ pub const Session = struct {
             self.segments = mem_mod.SegmentStore.init();
             self.next_turn_id = 1;
             self.branch_generation = 0;
+            self.compaction_count = 0;
 
             self.last_prompt_tokens = 0;
             self.last_cached_tokens = 0;
@@ -2822,37 +2705,6 @@ pub const Session = struct {
             self.session_total_tokens = 0;
         }
         resetPerSessionRuntimeState(self);
-
-        if (self.sessions_dir_owned.len == 0) return;
-
-        try std.Io.Dir.cwd().createDirPath(self.io, self.sessions_dir_owned);
-        const now_sec: i64 = @intCast(@divFloor(std.Io.Timestamp.now(self.io, .real).nanoseconds, std.time.ns_per_s));
-        const seq_num = self.next_session_seq;
-        self.next_session_seq += 1;
-        const new_path = try l0.print("{s}/s_{d}_{d}.wal", .{
-            std.mem.trimEnd(u8, self.sessions_dir_owned, "/"),
-            now_sec,
-            seq_num,
-        });
-        errdefer l0.free(new_path);
-
-        const new_lock = try l0.print("{s}.lock", .{new_path});
-        defer l0.free(new_lock);
-        var new_flock = try store.FlockGuard.acquire(self.io, new_lock);
-        errdefer new_flock.release();
-
-        var new_wal = try store.WalWriter.open(self.io, new_path);
-        errdefer new_wal.deinit(self.io);
-
-        if (self.wal) |*w| w.deinit(self.io);
-        if (self.flock) |*fg| fg.release();
-        if (old_empty) deleteWalAndLock(self.io, l0, old_path);
-        if (old_path.len > 0) l0.free(old_path);
-
-        self.wal = new_wal;
-        self.flock = new_flock;
-        self.active_wal_path = new_path;
-        self.auto_remove_empty_wal = true;
     }
 
     const max_export_transcript_bytes: usize = 4 * 1024 * 1024;
@@ -2944,6 +2796,353 @@ pub const Session = struct {
 };
 
 // ════════════════ § 2 内部调度、L0/L1/WAL/压缩实现与全面测试 ════════════════
+
+const AcquiredNewWal = struct {
+    path: []u8,
+    flock: store.FlockGuard,
+    wal: store.WalWriter,
+};
+
+fn tryAcquireExclusiveNewWal(
+    io: std.Io,
+    l0: std.mem.Allocator,
+    cand_path: []const u8,
+) !?AcquiredNewWal {
+    const owned_path = try l0.dupe(u8, cand_path);
+    errdefer l0.free(owned_path);
+
+    const cand_lock = try l0.print("{s}.lock", .{cand_path});
+    defer l0.free(cand_lock);
+
+    var cand_flock = store.FlockGuard.acquire(io, cand_lock) catch |err| switch (err) {
+        error.SessionLocked => {
+            l0.free(owned_path);
+            return null;
+        },
+        else => return err,
+    };
+    errdefer cand_flock.release();
+
+    const cand_wal = store.WalWriter.openExclusive(io, cand_path) catch |err| switch (err) {
+        error.PathAlreadyExists => {
+            cand_flock.release();
+            l0.free(owned_path);
+            return null;
+        },
+        else => return err,
+    };
+
+    return .{
+        .path = owned_path,
+        .flock = cand_flock,
+        .wal = cand_wal,
+    };
+}
+
+const StagedWalHydration = struct {
+    history: std.ArrayList(HistoryEntry) = .empty,
+    segments: mem_mod.SegmentStore = mem_mod.SegmentStore.init(),
+    turn_checkpoints: std.ArrayList(TurnCheckpoint) = .empty,
+    unknown_calls: std.ArrayList([]const u8) = .empty,
+    unknown_meta: std.ArrayList(UnknownCallMeta) = .empty,
+    last_seq: u64 = 0,
+    next_turn_id: u64 = 1,
+    branch_generation: u32 = 0,
+    compaction_count: u32 = 0,
+
+    fn deinit(self: *StagedWalHydration, l0: std.mem.Allocator) void {
+        for (self.history.items) |*e| freeHistoryEntry(l0, e);
+        self.history.deinit(l0);
+        self.segments.deinit(l0);
+        self.turn_checkpoints.deinit(l0);
+        for (self.unknown_calls.items) |cid| l0.free(cid);
+        self.unknown_calls.deinit(l0);
+        for (self.unknown_meta.items) |m| l0.free(m.call_id);
+        self.unknown_meta.deinit(l0);
+        self.* = .{};
+    }
+};
+
+fn stageWalHydration(self: *Session, wal_path: []const u8, include_unknown: bool) !StagedWalHydration {
+    const l0 = self.allocs.l0;
+    const recs = try store.WalReader.init(wal_path).replayRange(self.io, l0, 1, std.math.maxInt(usize));
+    defer store.WalReader.freeReplay(l0, recs);
+
+    var staged: StagedWalHydration = .{};
+    errdefer staged.deinit(l0);
+
+    var last_seq: u64 = 0;
+    var max_turn: u64 = 0;
+    var bg: u32 = 0;
+
+    for (recs) |rec| {
+        last_seq = rec.seq;
+        bg = rec.branch_generation;
+        if (rec.turn_id > max_turn) max_turn = rec.turn_id;
+    }
+
+    const active_idxs = try store.computeActiveWalRecordIndices(l0, recs, std.math.maxInt(u64));
+    defer l0.free(active_idxs);
+
+    const default_keep_recent = blk: {
+        self.config_mutex.lockUncancelable(self.io);
+        defer self.config_mutex.unlock(self.io);
+        break :blk self.cfg.keep_recent_tokens;
+    };
+
+    for (active_idxs) |ridx| {
+        const rec = recs[ridx];
+        if (rec.payload_json.len <= 2) continue;
+
+        const parsed = std.json.parseFromSlice(std.json.Value, l0, rec.payload_json, .{ .ignore_unknown_fields = true }) catch continue;
+        defer parsed.deinit();
+        if (parsed.value != .object) continue;
+        const obj = parsed.value.object;
+
+        switch (rec.kind) {
+            .turn_accepted => {
+                const prompt = if (obj.get("prompt")) |pv| if (pv == .string) pv.string else "" else "";
+                if (prompt.len == 0) continue;
+                const role_d = try l0.dupe(u8, "user");
+                errdefer l0.free(role_d);
+                const content_d = try l0.dupe(u8, prompt);
+                errdefer l0.free(content_d);
+
+                try staged.history.append(l0, .{
+                    .turn_id = rec.turn_id,
+                    .step_idx = rec.step_idx,
+                    .kind = .user,
+                    .role = role_d,
+                    .content = content_d,
+                    .est_tokens = estimateTokens(prompt),
+                });
+            },
+            .step_assistant => {
+                const content = if (obj.get("content")) |cv| if (cv == .string) cv.string else "" else "";
+                const tc_json = if (obj.get("tool_calls_json")) |tv| if (tv == .string) tv.string else "" else "";
+                if (content.len == 0 and tc_json.len == 0) continue;
+                const role_d = try l0.dupe(u8, "assistant");
+                errdefer l0.free(role_d);
+                const content_d = try l0.dupe(u8, content);
+                errdefer l0.free(content_d);
+                const tc_d: []u8 = if (tc_json.len > 0) try l0.dupe(u8, tc_json) else &.{};
+                errdefer if (tc_d.len > 0) l0.free(tc_d);
+
+                try staged.history.append(l0, .{
+                    .turn_id = rec.turn_id,
+                    .step_idx = rec.step_idx,
+                    .kind = .assistant,
+                    .role = role_d,
+                    .content = content_d,
+                    .tool_calls_json = tc_d,
+                    .est_tokens = estimateTokens(content) + estimateTokens(tc_json),
+                });
+            },
+            .tool_committed => {
+                const tname = if (obj.get("name")) |nv| if (nv == .string) nv.string else "" else "";
+                const args_sum = if (obj.get("args_summary")) |sv| if (sv == .string) sv.string else "" else "";
+                const content = if (obj.get("content")) |cv| if (cv == .string) cv.string else "" else "";
+                const is_err = if (obj.get("is_error")) |ev| if (ev == .bool) ev.bool else false else false;
+                if (tname.len == 0) continue;
+
+                const role_d = try l0.dupe(u8, "tool");
+                errdefer l0.free(role_d);
+                const content_d = try l0.dupe(u8, content);
+                errdefer l0.free(content_d);
+                const cid_d = try l0.dupe(u8, rec.call_id);
+                errdefer l0.free(cid_d);
+                const tname_d = try l0.dupe(u8, tname);
+                errdefer l0.free(tname_d);
+                const sum_d: []u8 = if (args_sum.len > 0) try l0.dupe(u8, args_sum) else &.{};
+                errdefer if (sum_d.len > 0) l0.free(sum_d);
+
+                try staged.history.append(l0, .{
+                    .turn_id = rec.turn_id,
+                    .step_idx = rec.step_idx,
+                    .kind = .tool_result,
+                    .role = role_d,
+                    .content = content_d,
+                    .tool_call_id = cid_d,
+                    .tool_name = tname_d,
+                    .tool_args_summary = sum_d,
+                    .tool_is_error = is_err,
+                    .est_tokens = estimateTokens(content),
+                });
+            },
+            .compaction_checkpoint => {
+                const cseq: u64 = if (obj.get("compaction_seq")) |sv| if (sv == .integer and sv.integer >= 0) @intCast(sv.integer) else 0 else 0;
+                const blob_id: u64 = if (obj.get("blob_id")) |bv| if (bv == .integer and bv.integer >= 0) @intCast(bv.integer) else 0 else 0;
+                const kept_count_opt: ?usize = if (obj.get("kept_count")) |kv| if (kv == .integer and kv.integer >= 0) @intCast(kv.integer) else null else null;
+                const kept_tok_raw: u64 = if (obj.get("kept_recent_tokens")) |kv| if (kv == .integer and kv.integer >= 0) @intCast(kv.integer) else default_keep_recent else default_keep_recent;
+                const kept_tok: u32 = @intCast(@min(kept_tok_raw, std.math.maxInt(u32)));
+                staged.compaction_count = @max(staged.compaction_count, @as(u32, @intCast(@min(cseq, std.math.maxInt(u32)))));
+
+                if (blob_id > 0 and self.blobs.root_dir.len > 0) {
+                    if (self.blobs.readImmutable(self.io, l0, blob_id) catch null) |handoff| {
+                        var new_history: std.ArrayList(HistoryEntry) = .empty;
+                        var owns_handoff = true;
+                        errdefer {
+                            if (owns_handoff) l0.free(handoff);
+                            new_history.deinit(l0);
+                        }
+                        const handoff_role = try l0.dupe(u8, "user");
+                        errdefer if (owns_handoff) l0.free(handoff_role);
+
+                        var cut_idx = if (kept_count_opt) |kc|
+                            staged.history.items.len -| kc
+                        else
+                            computeKeepRecentCutIndex(staged.history.items, kept_tok);
+                        while (cut_idx < staged.history.items.len and staged.history.items[cut_idx].kind == .tool_result) : (cut_idx += 1) {}
+
+                        try new_history.ensureTotalCapacity(l0, 1 + (staged.history.items.len - cut_idx));
+                        new_history.appendAssumeCapacity(.{
+                            .turn_id = 0,
+                            .step_idx = 0,
+                            .kind = .system_note,
+                            .role = handoff_role,
+                            .content = handoff,
+                            .blob_id = blob_id,
+                            .est_tokens = estimateTokens(handoff),
+                        });
+                        owns_handoff = false;
+                        new_history.appendSliceAssumeCapacity(staged.history.items[cut_idx..]);
+                        for (staged.history.items[0..cut_idx]) |*old_e| freeHistoryEntry(l0, old_e);
+                        staged.history.deinit(l0);
+                        staged.history = new_history;
+                    }
+                }
+            },
+            else => {},
+        }
+    }
+
+    if (try buildRepairedHistoryList(l0, staged.history.items)) |repaired| {
+        for (staged.history.items) |*e| freeHistoryEntry(l0, e);
+        staged.history.deinit(l0);
+        staged.history = repaired;
+    }
+
+    staged.segments = try buildSegmentsFromHistory(l0, staged.history.items);
+
+    if (staged.history.items.len > 0) {
+        try staged.turn_checkpoints.append(l0, .{
+            .turn_idx = 0,
+            .msg_count = 0,
+            .edit_snapshot_idx = 0,
+        });
+        for (staged.history.items, 0..) |e, idx| {
+            if (e.turn_id == 0 or e.kind == .system_note) continue;
+            const t_idx: u32 = @intCast(e.turn_id);
+            if (staged.turn_checkpoints.items.len > 0 and staged.turn_checkpoints.items[staged.turn_checkpoints.items.len - 1].turn_idx == t_idx) {
+                staged.turn_checkpoints.items[staged.turn_checkpoints.items.len - 1].msg_count = idx + 1;
+            } else {
+                try staged.turn_checkpoints.append(l0, .{
+                    .turn_idx = t_idx,
+                    .msg_count = idx + 1,
+                    .edit_snapshot_idx = 0,
+                });
+            }
+        }
+    }
+
+    staged.last_seq = last_seq;
+    staged.next_turn_id = max_turn + 1;
+    staged.branch_generation = bg;
+
+    if (include_unknown) {
+        var summary = try store.WalReader.init(wal_path).summarizeReplay(self.io, l0);
+        defer summary.deinit(l0);
+        for (summary.unknown_calls) |cid| {
+            const cid_dup = try l0.dupe(u8, cid);
+            staged.unknown_calls.append(l0, cid_dup) catch |err| {
+                l0.free(cid_dup);
+                return err;
+            };
+            var matched_meta: UnknownCallMeta = .{
+                .branch_generation = staged.branch_generation,
+                .turn_id = staged.next_turn_id,
+                .step_idx = 0,
+                .call_id = try l0.dupe(u8, cid),
+            };
+            for (recs) |rec| {
+                if (rec.kind == .tool_dispatched and std.mem.eql(u8, rec.call_id, cid)) {
+                    matched_meta.branch_generation = rec.branch_generation;
+                    matched_meta.turn_id = rec.turn_id;
+                    matched_meta.step_idx = rec.step_idx;
+                }
+            }
+            staged.unknown_meta.append(l0, matched_meta) catch |err| {
+                l0.free(matched_meta.call_id);
+                return err;
+            };
+        }
+    }
+
+    return staged;
+}
+
+fn commitStagedWalHydration(
+    self: *Session,
+    staged: *StagedWalHydration,
+    replace_unknown_and_compaction: bool,
+) void {
+    const l0 = self.allocs.l0;
+    var old_history: std.ArrayList(HistoryEntry) = .empty;
+    var old_segments = mem_mod.SegmentStore.init();
+    var old_checkpoints: std.ArrayList(TurnCheckpoint) = .empty;
+    var old_rewound_prompt: []u8 = &.{};
+    var old_unknown_calls: std.ArrayList([]const u8) = .empty;
+
+    {
+        self.history_mutex.lockUncancelable(self.io);
+        defer self.history_mutex.unlock(self.io);
+
+        old_history = self.history;
+        self.history = staged.history;
+        staged.history = .empty;
+
+        old_segments = self.segments;
+        self.segments = staged.segments;
+        staged.segments = mem_mod.SegmentStore.init();
+
+        old_checkpoints = self.turn_checkpoints;
+        self.turn_checkpoints = staged.turn_checkpoints;
+        staged.turn_checkpoints = .empty;
+
+        old_rewound_prompt = self.last_rewound_prompt;
+        self.last_rewound_prompt = &.{};
+
+        self.last_prompt_tokens = 0;
+        self.last_cached_tokens = 0;
+        self.last_cache_n = 0;
+        self.session_total_tokens = 0;
+        self.branch_generation = staged.branch_generation;
+        if (replace_unknown_and_compaction) {
+            self.compaction_count = staged.compaction_count;
+            old_unknown_calls = self.unknown_calls;
+            self.unknown_calls = staged.unknown_calls;
+            staged.unknown_calls = .empty;
+        } else {
+            self.compaction_count = @max(self.compaction_count, staged.compaction_count);
+        }
+    }
+
+    self.next_turn_id = staged.next_turn_id;
+    if (replace_unknown_and_compaction) {
+        for (self.unknown_meta.items) |m| l0.free(m.call_id);
+        self.unknown_meta.deinit(l0);
+        self.unknown_meta = staged.unknown_meta;
+        staged.unknown_meta = .empty;
+    }
+
+    for (old_history.items) |*e| freeHistoryEntry(l0, e);
+    old_history.deinit(l0);
+    old_segments.deinit(l0);
+    old_checkpoints.deinit(l0);
+    if (old_rewound_prompt.len > 0) l0.free(old_rewound_prompt);
+    for (old_unknown_calls.items) |cid| l0.free(cid);
+    old_unknown_calls.deinit(l0);
+}
 
 fn resetPerSessionRuntimeState(self: *Session) void {
     const l0 = self.allocs.l0;
@@ -4232,12 +4431,13 @@ fn handleAskUserQuestionTool(
     try appendToolHistoryAndSegment(self, turn_id, step_idx, call_id, "ask_user_question", reply);
 }
 
-fn deleteWalAndLock(io: std.Io, alloc: std.mem.Allocator, wal_path: []const u8) void {
+/// 仅在持有对应 `<wal>.lock` 独占锁期间调用：再次校验 WAL 确为 0 字节普通文件后删除 `.wal`，
+/// 绝不删除 `.wal.lock`，避免 POSIX flock 跨 inode 分裂锁竞态。
+fn deleteEmptyWalLocked(io: std.Io, wal_path: []const u8) void {
     if (wal_path.len == 0) return;
+    const st = std.Io.Dir.cwd().statFile(io, wal_path, .{}) catch return;
+    if (st.kind != .file or st.size != 0) return;
     std.Io.Dir.cwd().deleteFile(io, wal_path) catch {};
-    const lock_path = alloc.print("{s}.lock", .{wal_path}) catch return;
-    defer alloc.free(lock_path);
-    std.Io.Dir.cwd().deleteFile(io, lock_path) catch {};
 }
 
 fn clampUtf8Bytes(s: []const u8, max_bytes: usize) []const u8 {
@@ -5581,21 +5781,24 @@ fn appendSerializedHistoryEntry(segments: *mem_mod.SegmentStore, l0: std.mem.All
     _ = try segments.append(l0, w.written());
 }
 
-fn rebuildSegmentsFromHistory(self: *Session) !void {
-    const l0 = self.allocs.l0;
+fn buildSegmentsFromHistory(l0: std.mem.Allocator, history: []const HistoryEntry) !mem_mod.SegmentStore {
     var fresh = mem_mod.SegmentStore.init();
     errdefer fresh.deinit(l0);
-    for (self.history.items) |*e| {
+    for (history) |*e| {
         try appendSerializedHistoryEntry(&fresh, l0, e);
     }
+    return fresh;
+}
+
+fn rebuildSegmentsFromHistory(self: *Session) !void {
+    const l0 = self.allocs.l0;
+    const fresh = try buildSegmentsFromHistory(l0, self.history.items);
     var old = self.segments;
     self.segments = fresh;
     old.deinit(l0);
 }
 
-fn repairHistoryToolPairing(self: *Session) !void {
-    const l0 = self.allocs.l0;
-    const old_items = self.history.items;
+fn buildRepairedHistoryList(l0: std.mem.Allocator, old_items: []const HistoryEntry) !?std.ArrayList(HistoryEntry) {
     var repaired: std.ArrayList(HistoryEntry) = .empty;
     errdefer {
         for (repaired.items) |*e| freeHistoryEntry(l0, e);
@@ -5720,15 +5923,36 @@ fn repairHistoryToolPairing(self: *Session) !void {
     if (!changed) {
         for (repaired.items) |*e| freeHistoryEntry(l0, e);
         repaired.deinit(l0);
-        return;
+        return null;
     }
+    return repaired;
+}
 
-    self.history_mutex.lockUncancelable(self.io);
-    defer self.history_mutex.unlock(self.io);
-    for (self.history.items) |*e| freeHistoryEntry(l0, e);
-    self.history.deinit(l0);
-    self.history = repaired;
-    try rebuildSegmentsFromHistory(self);
+fn repairHistoryToolPairing(self: *Session) !void {
+    const l0 = self.allocs.l0;
+    var repaired = (try buildRepairedHistoryList(l0, self.history.items)) orelse return;
+    errdefer {
+        for (repaired.items) |*e| freeHistoryEntry(l0, e);
+        repaired.deinit(l0);
+    }
+    var fresh = try buildSegmentsFromHistory(l0, repaired.items);
+    errdefer fresh.deinit(l0);
+
+    var old_history: std.ArrayList(HistoryEntry) = .empty;
+    var old_segments = mem_mod.SegmentStore.init();
+    {
+        self.history_mutex.lockUncancelable(self.io);
+        defer self.history_mutex.unlock(self.io);
+        old_history = self.history;
+        self.history = repaired;
+        repaired = .empty;
+        old_segments = self.segments;
+        self.segments = fresh;
+        fresh = mem_mod.SegmentStore.init();
+    }
+    for (old_history.items) |*e| freeHistoryEntry(l0, e);
+    old_history.deinit(l0);
+    old_segments.deinit(l0);
 }
 
 fn estimateTokens(bytes: []const u8) usize {
@@ -8904,5 +9128,250 @@ test "writeTranscriptMessagesJson: exact encoded byte budget for control chars, 
         try std.testing.expectEqual(@as(i64, 2), arr[2].object.get("turn_id").?.integer);
         try std.testing.expectEqual(@as(i64, 5), arr[3].object.get("turn_id").?.integer);
         try std.testing.expectEqual(@as(i64, 6), arr[4].object.get("turn_id").?.integer);
+    }
+}
+
+test "switchToWal repairs torn tail before append, preserves .wal.lock, and guards non-empty WAL removal" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const sdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "torn_switch" });
+    defer gpa.free(sdir);
+    try std.Io.Dir.cwd().createDirPath(io, sdir);
+
+    const torn_wal = try std.fs.path.join(gpa, &.{ sdir, "s_1000_torn.wal" });
+    defer gpa.free(torn_wal);
+    {
+        var w = try store.WalWriter.openExclusive(io, torn_wal);
+        defer w.deinit(io);
+        _ = try w.appendFsync(io, gpa, .{
+            .seq = 1,
+            .kind = .turn_accepted,
+            .turn_id = 1,
+            .payload_json = "{\"prompt\":\"before crash\"}",
+        });
+    }
+    // Simulate mid-write crash leaving a partial line without trailing newline
+    {
+        var f = try std.Io.Dir.cwd().openFile(io, torn_wal, .{ .mode = .read_write });
+        defer f.close(io);
+        const len = try f.length(io);
+        try f.writePositionalAll(io, "deadbeef|{\"partial\":", len);
+    }
+
+    const empty_init_wal = try std.fs.path.join(gpa, &.{ sdir, "s_2000_empty.wal" });
+    defer gpa.free(empty_init_wal);
+    const empty_init_lock = try gpa.print("{s}.lock", .{empty_init_wal});
+    defer gpa.free(empty_init_lock);
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, ".", .{});
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const sess = try Session.create(&allocs, io, .{
+        .endpoint_url = "http://127.0.0.1:9/v1",
+        .model = "mock-model",
+        .wal_path = empty_init_wal,
+        .sessions_dir = sdir,
+        .auto_remove_empty_wal = true,
+    }, &ext, &reg);
+    defer sess.deinit();
+
+    // Switching to torn_wal must repair the torn tail under lock BEFORE opening WalWriter
+    try sess.switchToWal(torn_wal);
+    try std.testing.expectEqual(store.WalHealth.recovered_torn_tail, sess.wal_health);
+    try std.testing.expectEqual(@as(usize, 1), sess.history.items.len);
+    try std.testing.expectEqualStrings("before crash", sess.history.items[0].content);
+
+    // Unused 0-byte WAL was removed while locked, and its .wal.lock file remains stable (not unlinked)
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, empty_init_wal, .{}));
+    try std.Io.Dir.cwd().access(io, empty_init_lock, .{});
+
+    // Appending after repair must land cleanly on a new line and keep WAL healthy
+    _ = try sess.wal.?.appendFsync(io, gpa, .{
+        .seq = 0,
+        .kind = .turn_accepted,
+        .turn_id = 2,
+        .payload_json = "{\"prompt\":\"after repair\"}",
+    });
+    const reader = store.WalReader.init(torn_wal);
+    try std.testing.expectEqual(store.WalHealth.healthy, try reader.auditHealthReadOnly(io, gpa));
+    const recs = try reader.replayRange(io, gpa, 1, 16);
+    defer store.WalReader.freeReplay(gpa, recs);
+    try std.testing.expectEqual(@as(usize, 2), recs.len);
+    try std.testing.expectEqual(@as(u64, 2), recs[1].seq);
+
+    // Non-empty WAL must never be deleted by deleteEmptyWalLocked even when auto_remove_empty_wal=true
+    const non_empty_wal = try std.fs.path.join(gpa, &.{ sdir, "s_3000_nonempty.wal" });
+    defer gpa.free(non_empty_wal);
+    {
+        var w = try store.WalWriter.openExclusive(io, non_empty_wal);
+        defer w.deinit(io);
+        _ = try w.appendFsync(io, gpa, .{ .seq = 1, .kind = .turn_end, .turn_id = 1 });
+    }
+    {
+        const sess2 = try Session.create(&allocs, io, .{
+            .endpoint_url = "http://127.0.0.1:9/v1",
+            .model = "mock-model",
+            .wal_path = non_empty_wal,
+            .sessions_dir = sdir,
+            .auto_remove_empty_wal = true,
+        }, &ext, &reg);
+        sess2.deinit();
+    }
+    try std.Io.Dir.cwd().access(io, non_empty_wal, .{});
+}
+
+test "failed switchToWal preserves prior session state, lock, and WAL without double-free" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const sdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "failed_switch" });
+    defer gpa.free(sdir);
+    try std.Io.Dir.cwd().createDirPath(io, sdir);
+
+    const wal_a = try std.fs.path.join(gpa, &.{ sdir, "s_1000_a.wal" });
+    defer gpa.free(wal_a);
+    {
+        var w = try store.WalWriter.openExclusive(io, wal_a);
+        defer w.deinit(io);
+        _ = try w.appendFsync(io, gpa, .{
+            .seq = 1,
+            .kind = .turn_accepted,
+            .turn_id = 1,
+            .payload_json = "{\"prompt\":\"session A intact\"}",
+        });
+    }
+
+    const corrupt_wal = try std.fs.path.join(gpa, &.{ sdir, "s_1001_corrupt.wal" });
+    defer gpa.free(corrupt_wal);
+    {
+        var f = try std.Io.Dir.cwd().createFile(io, corrupt_wal, .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io, "XXXXXXXX|{\"seq\":1,\"kind\":\"turn_accepted\"}\n");
+    }
+
+    const locked_wal = try std.fs.path.join(gpa, &.{ sdir, "s_1002_locked.wal" });
+    defer gpa.free(locked_wal);
+    {
+        var w = try store.WalWriter.openExclusive(io, locked_wal);
+        defer w.deinit(io);
+        _ = try w.appendFsync(io, gpa, .{ .seq = 1, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"locked\"}" });
+    }
+    const locked_wal_lock = try gpa.print("{s}.lock", .{locked_wal});
+    defer gpa.free(locked_wal_lock);
+    var external_lock = try store.FlockGuard.acquire(io, locked_wal_lock);
+    defer external_lock.release();
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, ".", .{});
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const sess = try Session.resumeFromLog(&allocs, io, wal_a, &ext, &reg);
+    defer sess.deinit();
+
+    try sess.active_skills.append(gpa, try gpa.dupe(u8, "keep-skill"));
+    try sess.session_allowed_tools.put(gpa, try gpa.dupe(u8, "read"), {});
+
+    // 1. Corrupt target -> error.WalCorrupt, prior session untouched
+    try std.testing.expectError(error.WalCorrupt, sess.switchToWal(corrupt_wal));
+    // 2. Locked target -> error.SessionLocked, prior session untouched
+    try std.testing.expectError(error.SessionLocked, sess.switchToWal(locked_wal));
+    // 3. Missing target -> error.FileNotFound, prior session untouched
+    const missing_wal = try std.fs.path.join(gpa, &.{ sdir, "s_missing.wal" });
+    defer gpa.free(missing_wal);
+    try std.testing.expectError(error.FileNotFound, sess.switchToWal(missing_wal));
+
+    // Verify prior session A state, lock, and WAL writer are 100% intact
+    try std.testing.expectEqualStrings(wal_a, sess.active_wal_path);
+    try std.testing.expectEqual(@as(usize, 1), sess.history.items.len);
+    try std.testing.expectEqualStrings("session A intact", sess.history.items[0].content);
+    try std.testing.expectEqual(@as(usize, 1), sess.active_skills.items.len);
+    try std.testing.expectEqual(@as(usize, 1), sess.session_allowed_tools.count());
+
+    const wal_a_lock = try gpa.print("{s}.lock", .{wal_a});
+    defer gpa.free(wal_a_lock);
+    try std.testing.expectError(error.SessionLocked, store.FlockGuard.acquire(io, wal_a_lock));
+
+    _ = try sess.wal.?.appendFsync(io, gpa, .{
+        .seq = 0,
+        .kind = .turn_accepted,
+        .turn_id = 2,
+        .payload_json = "{\"prompt\":\"session A continues\"}",
+    });
+    try std.testing.expectEqual(store.WalHealth.healthy, try store.WalReader.init(wal_a).auditHealthReadOnly(io, gpa));
+}
+
+test "startNewSessionWal creates collision-safe exclusive WALs and retries collisions" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const sdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "collision_safe" });
+    defer gpa.free(sdir);
+    try std.Io.Dir.cwd().createDirPath(io, sdir);
+
+    // 1. Direct collision tests for tryAcquireExclusiveNewWal (PathAlreadyExists & SessionLocked)
+    const existing_p = try std.fs.path.join(gpa, &.{ sdir, "s_1_existing.wal" });
+    defer gpa.free(existing_p);
+    {
+        var w = try store.WalWriter.openExclusive(io, existing_p);
+        defer w.deinit(io);
+        _ = try w.appendFsync(io, gpa, .{ .seq = 1, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"orig\"}" });
+    }
+    try std.testing.expect((try tryAcquireExclusiveNewWal(io, gpa, existing_p)) == null);
+
+    const busy_p = try std.fs.path.join(gpa, &.{ sdir, "s_2_locked.wal" });
+    defer gpa.free(busy_p);
+    const busy_lock = try gpa.print("{s}.lock", .{busy_p});
+    defer gpa.free(busy_lock);
+    var holder = try store.FlockGuard.acquire(io, busy_lock);
+    defer holder.release();
+    try std.testing.expect((try tryAcquireExclusiveNewWal(io, gpa, busy_p)) == null);
+
+    const fresh_p = try std.fs.path.join(gpa, &.{ sdir, "s_3_fresh.wal" });
+    defer gpa.free(fresh_p);
+    var acq = (try tryAcquireExclusiveNewWal(io, gpa, fresh_p)).?;
+    defer {
+        acq.wal.deinit(io);
+        acq.flock.release();
+        gpa.free(acq.path);
+    }
+    try std.testing.expectEqualStrings(fresh_p, acq.path);
+
+    // 2. Two independent Sessions sharing the same sessions_dir produce distinct exclusive WAL paths
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, ".", .{});
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const s1 = try Session.create(&allocs, io, .{ .sessions_dir = sdir }, &ext, &reg);
+    defer s1.deinit();
+    const s2 = try Session.create(&allocs, io, .{ .sessions_dir = sdir }, &ext, &reg);
+    defer s2.deinit();
+
+    for (0..4) |_| {
+        try s1.startNewSessionWal();
+        try s2.startNewSessionWal();
+        try std.testing.expect(s1.active_wal_path.len > 0);
+        try std.testing.expect(s2.active_wal_path.len > 0);
+        try std.testing.expect(!std.mem.eql(u8, s1.active_wal_path, s2.active_wal_path));
+
+        const l1 = try gpa.print("{s}.lock", .{s1.active_wal_path});
+        defer gpa.free(l1);
+        const l2 = try gpa.print("{s}.lock", .{s2.active_wal_path});
+        defer gpa.free(l2);
+        try std.testing.expectError(error.SessionLocked, store.FlockGuard.acquire(io, l1));
+        try std.testing.expectError(error.SessionLocked, store.FlockGuard.acquire(io, l2));
     }
 }
