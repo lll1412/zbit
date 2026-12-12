@@ -66,7 +66,7 @@ Use `zig build <step> -Doptimize=Debug` to run a specific check during developme
 
 - Never develop features or fixes directly on `main`; use short-lived branches (`feat/<topic>`, `fix/<topic>`, `refactor/<topic>`, `ci/<topic>`, `docs/<topic>`, `release/vX.Y.Z`) and merge via PR after CI passes.
 - Follow Conventional Commits (`<type>(<scope>)[!]: <summary>`) and SemVer `0.y.z` versioning.
-- Keep Git Author/Committer strictly set to the current human developer (e.g. `lll1412 <920595557ljz@gmail.com>`; never set AI/agent/placeholder names like `zbit-integrator` or `*@local` as `user.name`/`user.email`). Credit AI assistants (Claude Code, Codex, Antigravity, etc.) via standard `Co-authored-by:` commit trailers.
+- Keep Git Author/Committer strictly set to the current human developer (e.g. `lll1412 <920595557ljz@gmail.com>`; never set AI/agent/placeholder names like `zbit-integrator` or `*@local` as `user.name`/`user.email`). When crediting AI collaboration via `Co-authored-by:`, attribute the actual collaborating tool/agent (never unify all tools to a single name) and prefer each tool's native/default trailer format when supported.
 - Keep versions synchronized across `build.zig.zon`, `src/main.zig`, `src/ext.zig`, and `src/tui/render.zig` (checked by `./scripts/check-version.sh`), plus example tags in [README.md](README.md).
 - Merge PRs per logical change; only cut a `release/vX.Y.Z` tag for user-facing milestones or hotfixes (never for docs/tests/CI/refactor-only PRs, and never without user approval).
 - Full branching, hooks, CI, PR-vs-release policy, and automated release workflow rules live in [CONTRIBUTING.md](CONTRIBUTING.md).
