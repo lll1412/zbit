@@ -260,6 +260,16 @@ pub const VisualRow = struct {
     diff_idx: u32 = 0,
     /// Repeats another row's fold key (e.g. a `collapse` footer): clickable but skipped by block focus.
     no_focus: bool = false,
+    /// Stable source line/block identifier and byte/line offset for ScrollAnchor.
+    source_id: u64 = 0,
+    source_offset: usize = 0,
+};
+
+pub const FocusableItem = struct {
+    key: u64,
+    /// Visual row offset within its owning segment (`prefix_rows` or `rows`).
+    row: usize,
+    folded: bool,
 };
 
 pub const TurnVisualMeta = struct {
@@ -431,7 +441,9 @@ pub const VisualRowCache = struct {
     arena: ?std.heap.ArenaAllocator = null,
     key: VisualRowCacheKey = .{},
     rows: []const VisualRow = &.{},
+    footer_rows: []const VisualRow = &.{},
     turn_meta: []const TurnVisualMeta = &.{},
+    focus_items: []const FocusableItem = &.{},
     total_turns: usize = 0,
     last_turn_folded: bool = false,
     has_active_shimmer: bool = false,
@@ -444,6 +456,7 @@ pub const VisualRowCache = struct {
     prefix_key: PrefixRowCacheKey = .{},
     prefix_rows: []const VisualRow = &.{},
     prefix_turn_meta: []const TurnVisualMeta = &.{},
+    prefix_focus_items: []const FocusableItem = &.{},
     prefix_has_active_shimmer: bool = false,
     prefix_hits: usize = 0,
 
@@ -459,6 +472,11 @@ pub const VisualRowCache = struct {
     tail_working_tenth: ?u64 = null,
     tail_valid: bool = false,
 
+    // Last rendered viewport snapshot for ScrollAnchor vs user scroll disambiguation
+    last_scroll_offset: usize = 0,
+    last_vis_body_h: u16 = 0,
+    last_total_rows: usize = 0,
+
     pub fn invalidate(self: *VisualRowCache) void {
         self.key.valid = false;
         self.prefix_key.valid = false;
@@ -472,11 +490,17 @@ pub const VisualRowCache = struct {
         if (self.prefix_arena) |*par| _ = par.reset(.{ .retain_with_limit = limit });
         if (self.tail_arena) |*tar| _ = tar.reset(.{ .retain_with_limit = limit });
         self.rows = &.{};
+        self.footer_rows = &.{};
         self.turn_meta = &.{};
+        self.focus_items = &.{};
         self.prefix_rows = &.{};
         self.prefix_turn_meta = &.{};
+        self.prefix_focus_items = &.{};
         self.tail_rows = &.{};
         self.total_turns = 0;
+        self.last_scroll_offset = 0;
+        self.last_vis_body_h = 0;
+        self.last_total_rows = 0;
         self.invalidate();
     }
 
@@ -494,10 +518,16 @@ pub const VisualRowCache = struct {
             self.tail_arena = null;
         }
         self.rows = &.{};
+        self.footer_rows = &.{};
         self.turn_meta = &.{};
+        self.focus_items = &.{};
         self.prefix_rows = &.{};
         self.prefix_turn_meta = &.{};
+        self.prefix_focus_items = &.{};
         self.tail_rows = &.{};
+        self.last_scroll_offset = 0;
+        self.last_vis_body_h = 0;
+        self.last_total_rows = 0;
         self.key.valid = false;
         self.prefix_key.valid = false;
         self.tail_valid = false;

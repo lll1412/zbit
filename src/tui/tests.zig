@@ -4588,17 +4588,17 @@ test "OpenCode Timeline presets, Advanced group/fold/hide toggles, timeline tab,
         try h.render();
         try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ Used 4 Thought, Shell, Edit, Read")) != null);
 
-        // Expand group with Ctrl+O -> col-0 continuous outer rail (╭ -> │ -> ╰) + col-6 inner rails inside bg_surface
+        // Expand group with Ctrl+O -> col-2 continuous outer rail (╭ -> │ -> ╰) + col-6 inner rails inside bg_surface
         try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 'o', .mods = .{ .ctrl = true } });
         try h.render();
         const grp_hdr_r = (try findRowContaining(gpa, &h.vx.screen, "╭ ▾ Used 4")).?;
         try std.testing.expectEqualStrings("╭", h.vx.screen.readCell(2, grp_hdr_r).?.char.grapheme);
         const out2_r = (try findRowContaining(gpa, &h.vx.screen, "out2")).?;
         try std.testing.expectEqualStrings("│", h.vx.screen.readCell(2, out2_r).?.char.grapheme);
-        try std.testing.expectEqualStrings("╰", h.vx.screen.readCell(8, out2_r).?.char.grapheme);
+        try std.testing.expectEqualStrings("╰", h.vx.screen.readCell(6, out2_r).?.char.grapheme);
         const readme_r = (try findRowContaining(gpa, &h.vx.screen, "readme content")).?;
         try std.testing.expectEqualStrings("╰", h.vx.screen.readCell(2, readme_r).?.char.grapheme);
-        try std.testing.expectEqualStrings("╰", h.vx.screen.readCell(8, readme_r).?.char.grapheme);
+        try std.testing.expectEqualStrings("╰", h.vx.screen.readCell(6, readme_r).?.char.grapheme);
 
         // Toggle Ctrl+O back to collapsed
         try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 'o', .mods = .{ .ctrl = true } });
