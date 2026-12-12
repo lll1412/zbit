@@ -191,21 +191,20 @@ const IntraPair = struct { a: []const Span, b: []const Span };
 
 /// Word-level changed byte ranges for a paired removed/added line. Empty when the lines share no word
 /// (a whole-line replacement carries no extra information) or are too long to compare cheaply.
-fn intraSpans(arena: std.mem.Allocator, a: []const u8, b: []const u8) !IntraPair {
+/// Temporary tokenization and DP tables use `scratch`; only the final `Span` slices are allocated in `out_arena`.
+fn intraSpans(out_arena: std.mem.Allocator, scratch: std.mem.Allocator, a: []const u8, b: []const u8) !IntraPair {
     const none: IntraPair = .{ .a = &.{}, .b = &.{} };
-    const ta = try tokenize(arena, a);
-    const tb = try tokenize(arena, b);
+    const ta = try tokenize(scratch, a);
+    const tb = try tokenize(scratch, b);
     if (ta.len == 0 or tb.len == 0 or ta.len > max_intra_tokens or tb.len > max_intra_tokens or ta.len * tb.len > max_intra_cells) return none;
     const n = ta.len;
     const m = tb.len;
     const w = m + 1;
-    const dp = try arena.alloc(u16, (n + 1) * w);
+    const dp = try scratch.alloc(u16, (n + 1) * w);
     @memset(dp, 0);
-    var i: usize = n;
-    while (i > 0) : (i -= 1) {
-        var j: usize = m;
-        while (j > 0) : (j -= 1) {
-            const sa = a[ta[i - 1].start..ta[i - 1].end];
+    for (1..n + 1) |i| {
+        const sa = a[ta[i - 1].start..ta[i - 1].end];
+        for (1..m + 1) |j| {
             const sb = b[tb[j - 1].start..tb[j - 1].end];
             dp[i * w + j] = if (std.mem.eql(u8, sa, sb))
                 dp[(i - 1) * w + (j - 1)] + 1
@@ -213,8 +212,8 @@ fn intraSpans(arena: std.mem.Allocator, a: []const u8, b: []const u8) !IntraPair
                 @max(dp[(i - 1) * w + j], dp[i * w + (j - 1)]);
         }
     }
-    const ma = try arena.alloc(bool, n);
-    const mb = try arena.alloc(bool, m);
+    const ma = try scratch.alloc(bool, n);
+    const mb = try scratch.alloc(bool, m);
     @memset(ma, false);
     @memset(mb, false);
     var x = n;
@@ -236,7 +235,12 @@ fn intraSpans(arena: std.mem.Allocator, a: []const u8, b: []const u8) !IntraPair
         }
     }
     if (!real_match) return none;
-    return .{ .a = try unmatchedSpans(arena, ta, ma), .b = try unmatchedSpans(arena, tb, mb) };
+    const sa_tmp = try unmatchedSpans(scratch, ta, ma);
+    const sb_tmp = try unmatchedSpans(scratch, tb, mb);
+    return .{
+        .a = if (sa_tmp.len == 0) &.{} else try out_arena.dupe(Span, sa_tmp),
+        .b = if (sb_tmp.len == 0) &.{} else try out_arena.dupe(Span, sb_tmp),
+    };
 }
 
 fn unmatchedSpans(arena: std.mem.Allocator, toks: []const Span, matched: []const bool) ![]const Span {
@@ -344,31 +348,49 @@ pub fn layoutRows(arena: std.mem.Allocator, d: *const Diff, opts: Options) !Layo
         max_no = @max(max_no, h.new_start +| h.new_lines);
     }
     var rows: std.ArrayList(Row) = .empty;
+    var scratch_arena = std.heap.ArenaAllocator.init(arena);
+    defer scratch_arena.deinit();
+    var extra_rows: usize = 0;
+
     if (opts.include_file_header) {
-        try rows.append(arena, .{ .file_header = .{
-            .path = d.path,
-            .added = d.added,
-            .removed = d.removed,
-            .new_file = d.new_file,
-            .split = opts.split,
-            .show_toggle_hint = opts.show_toggle_hint,
-        } });
+        if (opts.max_rows == 0 or rows.items.len < opts.max_rows) {
+            try rows.append(arena, .{ .file_header = .{
+                .path = d.path,
+                .added = d.added,
+                .removed = d.removed,
+                .new_file = d.new_file,
+                .split = opts.split,
+                .show_toggle_hint = opts.show_toggle_hint,
+            } });
+        } else {
+            extra_rows += 1;
+        }
     }
     for (d.hunks, 0..) |h, hi| {
-        if (hi > 0) try rows.append(arena, .{ .hunk = try hunkHeader(arena, h) });
+        if (hi > 0) {
+            if (opts.max_rows == 0 or rows.items.len < opts.max_rows) {
+                try rows.append(arena, .{ .hunk = try hunkHeader(arena, h) });
+            } else {
+                extra_rows += 1;
+            }
+        }
         var old_no = h.old_start;
         var new_no = h.new_start;
         var i: usize = 0;
         while (i < h.lines.len) {
             const ln = h.lines[i];
             if (ln.op == .ctx) {
-                if (opts.split) {
-                    try rows.append(arena, .{ .pair = .{
-                        .left = .{ .lineno = old_no, .op = .ctx, .text = ln.text },
-                        .right = .{ .lineno = new_no, .op = .ctx, .text = ln.text },
-                    } });
+                if (opts.max_rows == 0 or rows.items.len < opts.max_rows) {
+                    if (opts.split) {
+                        try rows.append(arena, .{ .pair = .{
+                            .left = .{ .lineno = old_no, .op = .ctx, .text = ln.text },
+                            .right = .{ .lineno = new_no, .op = .ctx, .text = ln.text },
+                        } });
+                    } else {
+                        try rows.append(arena, .{ .line = .{ .old_no = old_no, .new_no = new_no, .op = .ctx, .text = ln.text } });
+                    }
                 } else {
-                    try rows.append(arena, .{ .line = .{ .old_no = old_no, .new_no = new_no, .op = .ctx, .text = ln.text } });
+                    extra_rows += 1;
                 }
                 old_no +|= 1;
                 new_no +|= 1;
@@ -381,25 +403,42 @@ pub fn layoutRows(arena: std.mem.Allocator, d: *const Diff, opts: Options) !Layo
             while (k < h.lines.len and h.lines[k].op == .add) k += 1;
             const dels = h.lines[i..j];
             const adds = h.lines[j..k];
+            const total_block_rows: usize = if (opts.split) @max(dels.len, adds.len) else dels.len + adds.len;
+            const rem_budget: usize = if (opts.max_rows > 0) opts.max_rows -| rows.items.len else total_block_rows;
+            if (rem_budget == 0) {
+                extra_rows += total_block_rows;
+                old_no +|= @intCast(dels.len);
+                new_no +|= @intCast(adds.len);
+                i = k;
+                continue;
+            }
+
+            const take: usize = @min(total_block_rows, rem_budget);
+            extra_rows += total_block_rows - take;
+
             const np = @min(dels.len, adds.len);
-            const dspans = try arena.alloc([]const Span, dels.len);
-            const aspans = try arena.alloc([]const Span, adds.len);
+            const intra_limit: usize = @min(np, take);
+            const dspans = try arena.alloc([]const Span, @min(dels.len, take));
+            const aspans = try arena.alloc([]const Span, if (opts.split) @min(adds.len, take) else @min(adds.len, take -| @min(dels.len, take)));
             @memset(dspans, &.{});
             @memset(aspans, &.{});
-            for (0..np) |p| {
-                const ip = try intraSpans(arena, dels[p].text, adds[p].text);
-                dspans[p] = ip.a;
-                aspans[p] = ip.b;
+            for (0..intra_limit) |p| {
+                const ip = try intraSpans(arena, scratch_arena.allocator(), dels[p].text, adds[p].text);
+                _ = scratch_arena.reset(.retain_capacity);
+                if (p < dspans.len) dspans[p] = ip.a;
+                if (p < aspans.len) aspans[p] = ip.b;
             }
             if (opts.split) {
-                for (0..@max(dels.len, adds.len)) |p| {
+                for (0..take) |p| {
                     const l: ?Cell = if (p < dels.len) .{ .lineno = old_no +| @as(u32, @intCast(p)), .op = .del, .text = dels[p].text, .spans = dspans[p] } else null;
                     const r: ?Cell = if (p < adds.len) .{ .lineno = new_no +| @as(u32, @intCast(p)), .op = .add, .text = adds[p].text, .spans = aspans[p] } else null;
                     try rows.append(arena, .{ .pair = .{ .left = l, .right = r } });
                 }
             } else {
-                for (dels, 0..) |dl, p| try rows.append(arena, .{ .line = .{ .old_no = old_no +| @as(u32, @intCast(p)), .op = .del, .text = dl.text, .spans = dspans[p] } });
-                for (adds, 0..) |al, p| try rows.append(arena, .{ .line = .{ .new_no = new_no +| @as(u32, @intCast(p)), .op = .add, .text = al.text, .spans = aspans[p] } });
+                const dels_take = @min(dels.len, take);
+                const adds_take = @min(adds.len, take - dels_take);
+                for (dels[0..dels_take], 0..) |dl, p| try rows.append(arena, .{ .line = .{ .old_no = old_no +| @as(u32, @intCast(p)), .op = .del, .text = dl.text, .spans = dspans[p] } });
+                for (adds[0..adds_take], 0..) |al, p| try rows.append(arena, .{ .line = .{ .new_no = new_no +| @as(u32, @intCast(p)), .op = .add, .text = al.text, .spans = aspans[p] } });
             }
             old_no +|= @intCast(dels.len);
             new_no +|= @intCast(adds.len);
@@ -407,10 +446,8 @@ pub fn layoutRows(arena: std.mem.Allocator, d: *const Diff, opts: Options) !Layo
         }
     }
     var capped = false;
-    if (opts.max_rows > 0 and rows.items.len > opts.max_rows) {
-        const rest = rows.items.len - opts.max_rows;
-        try rows.resize(arena, opts.max_rows);
-        try rows.append(arena, .{ .more = rest });
+    if (extra_rows > 0) {
+        try rows.append(arena, .{ .more = extra_rows });
         capped = true;
     }
     if (d.truncated and !capped) try rows.append(arena, .truncated);
@@ -542,17 +579,105 @@ fn drawNo(win: vaxis.Window, n: u32, g: usize, style: vaxis.Style, col: usize) u
     return drawNum(win, n, g, style, col, true);
 }
 
-fn drawText(win: vaxis.Window, text: []const u8, spans: []const Span, st: OpStyles, col: usize) void {
-    var c = col;
+fn exceedsDisplayCols(text: []const u8, limit_cols: usize) bool {
+    var cols: usize = 0;
     var pos: usize = 0;
-    for (spans) |sp| {
-        const s: usize = @min(sp.start, text.len);
-        const e: usize = @min(sp.end, text.len);
-        if (s > pos) c = printAt(win, text[pos..s], st.line, c);
-        if (e > s) c = printAt(win, text[s..e], st.hl, c);
-        pos = @max(pos, e);
+    while (pos < text.len) {
+        const sl = std.unicode.utf8ByteSequenceLength(text[pos]) catch 1;
+        const next_pos = @min(text.len, pos + sl);
+        const cp: u21 = if (next_pos - pos == sl) (std.unicode.utf8Decode(text[pos..next_pos]) catch text[pos]) else text[pos];
+        cols += theme.codepointDisplayWidth(cp);
+        if (cols > limit_cols) return true;
+        pos = next_pos;
     }
-    if (pos < text.len) _ = printAt(win, text[pos..], st.line, c);
+    return false;
+}
+
+fn drawTextScrolled(
+    win: vaxis.Window,
+    text: []const u8,
+    spans: []const Span,
+    line_style: vaxis.Style,
+    hl_style: vaxis.Style,
+    overflow_style: vaxis.Style,
+    start_col: usize,
+    hscroll: usize,
+    show_overflow: bool,
+) void {
+    if (start_col >= win.width) return;
+    const avail: usize = win.width - start_col;
+    const has_left = show_overflow and hscroll > 0 and text.len > 0;
+    if (has_left and avail < 3) {
+        _ = printAt(win, "‹", overflow_style, start_col);
+        return;
+    }
+    const draw_x0: usize = if (has_left) start_col + 1 else start_col;
+    const min_src_col: usize = if (has_left) hscroll + 1 else hscroll;
+    const max_vis_cols: usize = win.width - draw_x0;
+    const has_right = show_overflow and max_vis_cols >= 2 and exceedsDisplayCols(text, min_src_col + max_vis_cols);
+    const draw_avail: usize = if (has_right) max_vis_cols - 1 else max_vis_cols;
+
+    if (has_left) _ = printAt(win, "‹", overflow_style, start_col);
+    if (has_right) _ = printAt(win, "›", overflow_style, win.width - 1);
+
+    var src_col: usize = 0;
+    var sp_idx: usize = 0;
+    var pos: usize = 0;
+    var run_start: usize = 0;
+    var run_draw_col: usize = draw_x0;
+    var run_hl: bool = false;
+    var run_active: bool = false;
+
+    while (pos < text.len) {
+        const sl = std.unicode.utf8ByteSequenceLength(text[pos]) catch 1;
+        const next_pos = @min(text.len, pos + sl);
+        const cp: u21 = if (next_pos - pos == sl) (std.unicode.utf8Decode(text[pos..next_pos]) catch text[pos]) else text[pos];
+        const cw = theme.codepointDisplayWidth(cp);
+        while (sp_idx < spans.len and spans[sp_idx].end <= pos) : (sp_idx += 1) {}
+        const is_hl = sp_idx < spans.len and pos >= spans[sp_idx].start and pos < spans[sp_idx].end;
+        const cp_start = src_col;
+        const cp_end = src_col + cw;
+        src_col = cp_end;
+
+        if (cw == 0) {
+            pos = next_pos;
+            continue;
+        }
+        if (cp_end <= min_src_col) {
+            pos = next_pos;
+            continue;
+        }
+        if (cp_start < min_src_col) {
+            const pad = @min(cp_end - min_src_col, draw_avail);
+            _ = spaces(win, pad, if (is_hl) hl_style else line_style, draw_x0);
+            pos = next_pos;
+            continue;
+        }
+        const rel_col = cp_start - min_src_col;
+        if (rel_col + cw > draw_avail) break;
+
+        if (!run_active) {
+            run_start = pos;
+            run_draw_col = draw_x0 + rel_col;
+            run_hl = is_hl;
+            run_active = true;
+        } else if (is_hl != run_hl) {
+            _ = win.printSegment(
+                .{ .text = text[run_start..pos], .style = if (run_hl) hl_style else line_style },
+                .{ .col_offset = @intCast(run_draw_col), .wrap = .none },
+            );
+            run_start = pos;
+            run_draw_col = draw_x0 + rel_col;
+            run_hl = is_hl;
+        }
+        pos = next_pos;
+    }
+    if (run_active and pos > run_start) {
+        _ = win.printSegment(
+            .{ .text = text[run_start..pos], .style = if (run_hl) hl_style else line_style },
+            .{ .col_offset = @intCast(run_draw_col), .wrap = .none },
+        );
+    }
 }
 
 fn fillRow(win: vaxis.Window, style: vaxis.Style) void {
@@ -641,7 +766,7 @@ pub fn drawFileHeader(win: vaxis.Window, t: theme.ThemeTokens, fh: FileHeader) v
     }
 }
 
-fn drawSideCell(win: vaxis.Window, t: theme.ThemeTokens, cell: ?Cell, g: usize) void {
+fn drawSideCell(win: vaxis.Window, t: theme.ThemeTokens, cell: ?Cell, g: usize, hscroll: usize, show_overflow: bool) void {
     const c = cell orelse {
         fillRow(win, .{ .fg = t.fg_muted, .bg = t.bg_canvas });
         return;
@@ -654,10 +779,11 @@ fn drawSideCell(win: vaxis.Window, t: theme.ThemeTokens, cell: ?Cell, g: usize) 
     col = spaces(win, 1, st.line, col);
     col = printAt(win, c.op.marker(), st.marker, col);
     col = spaces(win, 1, st.line, col);
-    drawText(win, c.text, c.spans, st, col);
+    const ov_st: vaxis.Style = .{ .fg = t.accent_alt, .bg = st.line.bg, .bold = true };
+    drawTextScrolled(win, c.text, c.spans, st.line, st.hl, ov_st, col, hscroll, show_overflow);
 }
 
-fn drawRow(win: vaxis.Window, t: theme.ThemeTokens, lay: Layout, row: Row) void {
+fn drawRow(win: vaxis.Window, t: theme.ThemeTokens, lay: Layout, row: Row, hscroll: usize, show_overflow: bool) void {
     const g: usize = lay.gutter;
     const dim: vaxis.Style = .{ .fg = t.fg_muted, .bg = t.bg_canvas, .dim = true };
     switch (row) {
@@ -666,7 +792,7 @@ fn drawRow(win: vaxis.Window, t: theme.ThemeTokens, lay: Layout, row: Row) void 
             const hunk_st: vaxis.Style = .{ .fg = t.accent_alt, .bg = t.bg_card_header, .bold = true };
             fillRow(win, hunk_st);
             _ = printAt(win, " ", hunk_st, 0);
-            _ = printAt(win, text, hunk_st, 1);
+            drawTextScrolled(win, text, &.{}, hunk_st, hunk_st, hunk_st, 1, hscroll, show_overflow);
         },
         .more => |n| {
             fillRow(win, dim);
@@ -689,34 +815,86 @@ fn drawRow(win: vaxis.Window, t: theme.ThemeTokens, lay: Layout, row: Row) void 
             col = spaces(win, 1, st.line, col);
             col = printAt(win, l.op.marker(), st.marker, col);
             col = spaces(win, 1, st.line, col);
-            drawText(win, l.text, l.spans, st, col);
+            const ov_st: vaxis.Style = .{ .fg = t.accent_alt, .bg = st.line.bg, .bold = true };
+            drawTextScrolled(win, l.text, l.spans, st.line, st.hl, ov_st, col, hscroll, show_overflow);
         },
         .pair => |p| {
             const half: u16 = (win.width -| 1) / 2;
             const left = win.child(.{ .width = half, .height = 1 });
             const sep = win.child(.{ .x_off = half, .width = 1, .height = 1 });
             const right = win.child(.{ .x_off = half + 1, .width = win.width -| (half + 1), .height = 1 });
-            drawSideCell(left, t, p.left, g);
+            drawSideCell(left, t, p.left, g, hscroll, show_overflow);
             fillRow(sep, .{ .fg = t.border, .bg = t.bg_canvas });
             _ = printAt(sep, "│", .{ .fg = t.border, .bg = t.bg_canvas }, 0);
-            drawSideCell(right, t, p.right, g);
+            drawSideCell(right, t, p.right, g, hscroll, show_overflow);
         },
     }
 }
 
-/// Draw rows `scroll..` into `win` (one row per window line, text clipped, never wrapped).
-/// Returns the number of rows drawn. `lay` is borrowed_in_cb.
-pub fn draw(win: vaxis.Window, t: theme.ThemeTokens, lay: Layout, scroll: usize) usize {
+pub const DrawOptions = struct {
+    scroll: usize = 0,
+    hscroll: usize = 0,
+    /// Show `‹` / `›` overflow indicators when horizontal content extends outside the viewport.
+    show_overflow: bool = true,
+};
+
+/// Maximum display width of line/hunk text across all rows in `lay` (useful for clamping `hscroll`).
+pub fn maxLineWidth(lay: Layout) usize {
+    var max_w: usize = 0;
+    for (lay.rows) |row| {
+        switch (row) {
+            .line => |l| max_w = @max(max_w, theme.utf8DisplayWidth(l.text)),
+            .hunk => |h| max_w = @max(max_w, theme.utf8DisplayWidth(h)),
+            .pair => |p| {
+                if (p.left) |c| max_w = @max(max_w, theme.utf8DisplayWidth(c.text));
+                if (p.right) |c| max_w = @max(max_w, theme.utf8DisplayWidth(c.text));
+            },
+            else => {},
+        }
+    }
+    return max_w;
+}
+
+/// Returns true if any visible row in `scroll..` overflows horizontally at `win_width` and `hscroll`.
+pub fn hasHorizontalOverflow(lay: Layout, win_width: usize, scroll: usize, hscroll: usize, vis_rows: usize) bool {
+    if (hscroll > 0) return true;
+    const g: usize = lay.gutter;
+    const prefix_w: usize = if (lay.split) g + 5 else (2 * g) + 6;
+    const pane_w: usize = if (lay.split) (win_width -| 1) / 2 else win_width;
+    const text_w: usize = pane_w -| prefix_w;
+    const end = @min(lay.rows.len, scroll + vis_rows);
+    for (lay.rows[scroll..end]) |row| {
+        switch (row) {
+            .line => |l| if (theme.utf8DisplayWidth(l.text) > text_w) return true,
+            .hunk => |h| if (theme.utf8DisplayWidth(h) > win_width -| 1) return true,
+            .pair => |p| {
+                if (p.left) |c| if (theme.utf8DisplayWidth(c.text) > text_w) return true;
+                if (p.right) |c| if (theme.utf8DisplayWidth(c.text) > text_w) return true;
+            },
+            else => {},
+        }
+    }
+    return false;
+}
+
+/// Draw rows with vertical and horizontal scroll options and optional `‹` / `›` overflow indicators.
+pub fn drawWithOptions(win: vaxis.Window, t: theme.ThemeTokens, lay: Layout, opts: DrawOptions) usize {
     var y: usize = 0;
-    var idx = scroll;
+    var idx = opts.scroll;
     while (y < win.height and idx < lay.rows.len) : ({
         y += 1;
         idx += 1;
     }) {
         const rw = win.child(.{ .y_off = @intCast(y), .height = 1 });
-        drawRow(rw, t, lay, lay.rows[idx]);
+        drawRow(rw, t, lay, lay.rows[idx], opts.hscroll, opts.show_overflow);
     }
     return y;
+}
+
+/// Draw rows `scroll..` into `win` (one row per window line, text clipped, never wrapped).
+/// Returns the number of rows drawn. `lay` is borrowed_in_cb.
+pub fn draw(win: vaxis.Window, t: theme.ThemeTokens, lay: Layout, scroll: usize) usize {
+    return drawWithOptions(win, t, lay, .{ .scroll = scroll, .hscroll = 0, .show_overflow = false });
 }
 
 // ── Tests ───────────────────────────────────────────────────────────────
@@ -929,4 +1107,135 @@ test "draw split shows both panes" {
     try std.testing.expect(std.mem.indexOf(u8, r, "compute(a, b)") != null);
     try std.testing.expect(std.mem.indexOf(u8, r, "│") != null);
     try std.testing.expect(std.mem.indexOf(u8, r, "compute(a, c)") != null);
+}
+
+test "intra-line LCS forward DP handles append, suffix, insert, repeated tokens, and CJK" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    // 1. a b -> a b c
+    {
+        const lines = [_]Line{ .{ .op = .del, .text = "a b" }, .{ .op = .add, .text = "a b c" } };
+        const d: Diff = .{ .hunks = &.{.{ .old_start = 1, .old_lines = 1, .new_start = 1, .new_lines = 1, .lines = &lines }} };
+        const lay = try layoutRows(a, &d, .{});
+        try std.testing.expectEqual(@as(usize, 0), lay.rows[0].line.spans.len);
+        try std.testing.expectEqual(@as(usize, 1), lay.rows[1].line.spans.len);
+        try std.testing.expectEqualStrings(" c", lay.rows[1].line.text[lay.rows[1].line.spans[0].start..lay.rows[1].line.spans[0].end]);
+    }
+    // 2. x=y -> x=y+z
+    {
+        const lines = [_]Line{ .{ .op = .del, .text = "x=y" }, .{ .op = .add, .text = "x=y+z" } };
+        const d: Diff = .{ .hunks = &.{.{ .old_start = 1, .old_lines = 1, .new_start = 1, .new_lines = 1, .lines = &lines }} };
+        const lay = try layoutRows(a, &d, .{});
+        try std.testing.expectEqual(@as(usize, 0), lay.rows[0].line.spans.len);
+        try std.testing.expectEqual(@as(usize, 1), lay.rows[1].line.spans.len);
+        try std.testing.expectEqualStrings("+z", lay.rows[1].line.text[lay.rows[1].line.spans[0].start..lay.rows[1].line.spans[0].end]);
+    }
+    // 3. x=y; -> x=y+z;
+    {
+        const lines = [_]Line{ .{ .op = .del, .text = "x=y;" }, .{ .op = .add, .text = "x=y+z;" } };
+        const d: Diff = .{ .hunks = &.{.{ .old_start = 1, .old_lines = 1, .new_start = 1, .new_lines = 1, .lines = &lines }} };
+        const lay = try layoutRows(a, &d, .{});
+        try std.testing.expectEqual(@as(usize, 0), lay.rows[0].line.spans.len);
+        try std.testing.expectEqual(@as(usize, 1), lay.rows[1].line.spans.len);
+        try std.testing.expectEqualStrings("+z", lay.rows[1].line.text[lay.rows[1].line.spans[0].start..lay.rows[1].line.spans[0].end]);
+    }
+    // 4. pure middle insert: foo(a) -> foo(x, a)
+    {
+        const lines = [_]Line{ .{ .op = .del, .text = "foo(a)" }, .{ .op = .add, .text = "foo(x, a)" } };
+        const d: Diff = .{ .hunks = &.{.{ .old_start = 1, .old_lines = 1, .new_start = 1, .new_lines = 1, .lines = &lines }} };
+        const lay = try layoutRows(a, &d, .{});
+        try std.testing.expectEqual(@as(usize, 0), lay.rows[0].line.spans.len);
+        try std.testing.expectEqual(@as(usize, 1), lay.rows[1].line.spans.len);
+        try std.testing.expectEqualStrings("x, ", lay.rows[1].line.text[lay.rows[1].line.spans[0].start..lay.rows[1].line.spans[0].end]);
+    }
+    // 5. repeated tokens: a + a -> a + b + a
+    {
+        const lines = [_]Line{ .{ .op = .del, .text = "a + a" }, .{ .op = .add, .text = "a + b + a" } };
+        const d: Diff = .{ .hunks = &.{.{ .old_start = 1, .old_lines = 1, .new_start = 1, .new_lines = 1, .lines = &lines }} };
+        const lay = try layoutRows(a, &d, .{});
+        try std.testing.expectEqual(@as(usize, 0), lay.rows[0].line.spans.len);
+        try std.testing.expectEqual(@as(usize, 1), lay.rows[1].line.spans.len);
+        try std.testing.expectEqualStrings(" + b", lay.rows[1].line.text[lay.rows[1].line.spans[0].start..lay.rows[1].line.spans[0].end]);
+    }
+    // 6. CJK tokens & mixed CJK string literal
+    {
+        const lines = [_]Line{ .{ .op = .del, .text = "你好 世界" }, .{ .op = .add, .text = "你好 新 世界" } };
+        const d: Diff = .{ .hunks = &.{.{ .old_start = 1, .old_lines = 1, .new_start = 1, .new_lines = 1, .lines = &lines }} };
+        const lay = try layoutRows(a, &d, .{});
+        try std.testing.expectEqual(@as(usize, 0), lay.rows[0].line.spans.len);
+        try std.testing.expectEqual(@as(usize, 1), lay.rows[1].line.spans.len);
+        try std.testing.expectEqualStrings(" 新", lay.rows[1].line.text[lay.rows[1].line.spans[0].start..lay.rows[1].line.spans[0].end]);
+    }
+    {
+        const lines = [_]Line{ .{ .op = .del, .text = "const msg = \"你好\";" }, .{ .op = .add, .text = "const msg = \"你好世界\";" } };
+        const d: Diff = .{ .hunks = &.{.{ .old_start = 1, .old_lines = 1, .new_start = 1, .new_lines = 1, .lines = &lines }} };
+        const lay = try layoutRows(a, &d, .{});
+        try std.testing.expectEqual(@as(usize, 1), lay.rows[0].line.spans.len);
+        try std.testing.expectEqualStrings("你好", lay.rows[0].line.text[lay.rows[0].line.spans[0].start..lay.rows[0].line.spans[0].end]);
+        try std.testing.expectEqual(@as(usize, 1), lay.rows[1].line.spans.len);
+        try std.testing.expectEqualStrings("你好世界", lay.rows[1].line.text[lay.rows[1].line.spans[0].start..lay.rows[1].line.spans[0].end]);
+    }
+}
+
+test "max_rows budget keeps exact more count and skips invisible pairs" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const lines = [_]Line{
+        .{ .op = .del, .text = "alpha one" },
+        .{ .op = .del, .text = "beta two" },
+        .{ .op = .add, .text = "alpha ONE" },
+        .{ .op = .add, .text = "beta TWO" },
+        .{ .op = .ctx, .text = "end" },
+    };
+    const d: Diff = .{ .hunks = &.{.{ .old_start = 1, .old_lines = 3, .new_start = 1, .new_lines = 3, .lines = &lines }} };
+    const lay = try layoutRows(a, &d, .{ .max_rows = 2 });
+    try std.testing.expectEqual(@as(usize, 3), lay.rows.len);
+    try std.testing.expectEqual(@as(usize, 1), lay.rows[0].line.spans.len);
+    try std.testing.expectEqualStrings("one", lay.rows[0].line.text[lay.rows[0].line.spans[0].start..lay.rows[0].line.spans[0].end]);
+    try std.testing.expectEqual(@as(usize, 3), lay.rows[2].more);
+}
+
+test "drawWithOptions horizontal scroll and overflow indicators handle ASCII, split, and CJK" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const d = (try parseText(a, fixture)).?;
+    const lay = try layoutRows(a, &d, .{});
+    const t = theme.themeTokens(.dark);
+
+    var screen = try vaxis.Screen.init(alloc, .{ .rows = 8, .cols = 24, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(alloc);
+
+    // At hscroll = 0 with show_overflow = true, right edge displays ›
+    _ = drawWithOptions(testWin(&screen), t, lay, .{ .scroll = 0, .hscroll = 0, .show_overflow = true });
+    const r0_right = try screenRow(a, &screen, 1);
+    try std.testing.expectEqualStrings(" 9    │ - const value =›", r0_right);
+
+    // At hscroll = 6 with show_overflow = true, both ‹ and › show
+    _ = drawWithOptions(testWin(&screen), t, lay, .{ .scroll = 0, .hscroll = 6, .show_overflow = true });
+    const r1_mid = try screenRow(a, &screen, 1);
+    try std.testing.expectEqualStrings(" 9    │ - ‹alue = compu›", r1_mid);
+
+    // At hscroll = 15, right indicator disappears once end of line fits
+    _ = drawWithOptions(testWin(&screen), t, lay, .{ .scroll = 0, .hscroll = 15, .show_overflow = true });
+    const r1_end = try screenRow(a, &screen, 1);
+    try std.testing.expect(std.mem.indexOf(u8, r1_end, "‹mpute(a, b);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r1_end, "›") == null);
+
+    // CJK character straddling hscroll pads cleanly without splitting wide glyph
+    const cjk_lines = [_]Line{.{ .op = .del, .text = "你好abc" }};
+    const cjk_d: Diff = .{ .hunks = &.{.{ .old_start = 1, .old_lines = 1, .new_start = 1, .new_lines = 0, .lines = &cjk_lines }} };
+    const cjk_lay = try layoutRows(a, &cjk_d, .{});
+    var cjk_screen = try vaxis.Screen.init(alloc, .{ .rows = 1, .cols = 16, .x_pixel = 0, .y_pixel = 0 });
+    defer cjk_screen.deinit(alloc);
+    _ = drawWithOptions(testWin(&cjk_screen), t, cjk_lay, .{ .scroll = 0, .hscroll = 2, .show_overflow = true });
+    // Prefix is 8 cols (" 1    │ "), col 8 is '‹', col 9 is padded space for second half of '好', col 10..12 is "abc"
+    try std.testing.expectEqualStrings("‹", cjk_screen.readCell(8, 0).?.char.grapheme);
+    try std.testing.expectEqualStrings(" ", cjk_screen.readCell(9, 0).?.char.grapheme);
+    try std.testing.expectEqualStrings("a", cjk_screen.readCell(10, 0).?.char.grapheme);
+    try std.testing.expect(maxLineWidth(lay) >= 28);
 }

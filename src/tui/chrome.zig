@@ -136,6 +136,38 @@ pub fn withPlan(fa: std.mem.Allocator, state: *const TuiAppState, status_lines: 
     return out.items;
 }
 
+/// Returns the composer placeholder tailored to `avail_cols`, keeping `/ · @` discovery at 36 cols (`text_avail_cols >= 22`).
+pub fn composerPlaceholder(avail_cols: usize) []const u8 {
+    if (avail_cols >= 38) return "Message zbit…  (/ commands · @ files)";
+    if (avail_cols >= 22) return "Message zbit…  / · @";
+    return "Message zbit…";
+}
+
+/// Formats a narrow-chrome status segment that preserves permission badge and running/Esc priority over model name.
+pub fn narrowStatusCue(
+    fa: std.mem.Allocator,
+    width: usize,
+    is_running: bool,
+    perm_badge: []const u8,
+    model_label: []const u8,
+) ![]const u8 {
+    const candidates = if (is_running) [_][]const u8{
+        try fa.print(" {s} · Esc stop · {s}", .{ perm_badge, model_label }),
+        try fa.print(" {s} · Esc stop", .{perm_badge}),
+        try fa.print(" {s} · Esc", .{perm_badge}),
+        try fa.print(" {s}", .{perm_badge}),
+    } else [_][]const u8{
+        try fa.print(" {s} · {s}", .{ perm_badge, model_label }),
+        try fa.print(" {s}", .{perm_badge}),
+        try fa.print(" {s}", .{perm_badge}),
+        try fa.print(" {s}", .{perm_badge}),
+    };
+    for (candidates) |cand| {
+        if (utf8DisplayWidth(cand) <= width) return cand;
+    }
+    return try truncateUtf8ToWidth(fa, perm_badge, width);
+}
+
 // ════════════════ Welcome screen ════════════════
 
 pub fn welcomeVisible(state: *const TuiAppState) bool {
@@ -162,20 +194,6 @@ const ZBIT_LOGO = [5][]const u8{
     "███████  ██████▀  ██    ██  ",
 };
 const zbit_logo_cols: usize = 28;
-
-fn effortDots(effort: []const u8) []const u8 {
-    if (std.mem.eql(u8, effort, "xhigh")) return "●●●●●";
-    if (std.mem.eql(u8, effort, "high")) return "●●●●○";
-    if (std.mem.eql(u8, effort, "medium") or std.mem.eql(u8, effort, "med")) return "●●●○○";
-    if (std.mem.eql(u8, effort, "low")) return "●●○○○";
-    return "○○○○○";
-}
-
-fn permPillText(perm: []const u8) []const u8 {
-    if (std.mem.eql(u8, perm, "auto")) return " AUTO ";
-    if (std.mem.eql(u8, perm, "full-access") or std.mem.eql(u8, perm, "full_access") or std.mem.eql(u8, perm, "full")) return " FULL ";
-    return " ASK ";
-}
 
 fn tailTruncate(fa: std.mem.Allocator, s: []const u8, max_cols: usize) ![]const u8 {
     var rem_w = utf8DisplayWidth(s);
@@ -359,7 +377,6 @@ fn renderWorkspaceCard(
     card: vaxis.Window,
     tokens: ThemeTokens,
     state: *const TuiAppState,
-    sidebar_visible: bool,
 ) !void {
     drawElevatedCardSurface(card, "◈ Workspace", tokens.accent, tokens);
     if (card.width < 12 or card.height < 4) return;
@@ -381,52 +398,10 @@ fn renderWorkspaceCard(
         row += 1;
     }
 
-    // 2. Model + [262k] context pill (only when sidebar is hidden; avoids duplication)
-    if (!sidebar_visible and row < max_r) {
-        const ctx_k = state.active_context_window / 1000;
-        const ctx_pill = try fa.print(" {d}k ", .{ctx_k});
-        const pill_w = utf8DisplayWidth(ctx_pill);
-        const mod_budget = inner_w -| @as(u16, @intCast(pill_w + 1));
-        const mod_shown = try truncateUtf8ToWidth(fa, state.activeModel(), mod_budget);
-        _ = card.printSegment(.{
-            .text = mod_shown,
-            .style = .{ .fg = tokens.fg_primary, .bg = tokens.bg_card, .bold = true },
-        }, .{ .row_offset = row, .col_offset = x0 });
-        if (inner_w > pill_w + 4) {
-            const pcol: u16 = x0 + @as(u16, @intCast(utf8DisplayWidth(mod_shown))) + 1;
-            const pst: vaxis.Style = if (tokens.mode == .no_color)
-                .{ .reverse = true }
-            else
-                .{ .fg = tokens.fg_secondary, .bg = tokens.bg_card_header, .bold = true };
-            _ = card.printSegment(.{ .text = ctx_pill, .style = pst }, .{ .row_offset = row, .col_offset = pcol });
-        }
-        row += 1;
-    }
+    // Model, effort, and permission live in the bottom status bar (<120 cols) and sidebar (>=120 cols)
+    // to avoid duplicating them in the welcome workspace card.
 
-    // 3. Effort dot meter + Permission pill (only when sidebar is hidden; effort & perm sit in status bar)
-    if (!sidebar_visible and row < max_r) {
-        const effort = state.activeEffortStr();
-        const eff_s = try fa.print("{s} {s}", .{ effortDots(effort), effort });
-        const perm = state.panel.currentPerm();
-        const ptxt = permPillText(perm);
-        const pw = utf8DisplayWidth(ptxt);
-        const eff_shown = try truncateUtf8ToWidth(fa, eff_s, inner_w -| @as(u16, @intCast(pw + 2)));
-        _ = card.printSegment(.{
-            .text = eff_shown,
-            .style = .{ .fg = tokens.effortColor(effort), .bg = tokens.bg_card, .bold = true },
-        }, .{ .row_offset = row, .col_offset = x0 });
-        if (inner_w > pw + 4) {
-            const pcol: u16 = x0 + @as(u16, @intCast(utf8DisplayWidth(eff_shown))) + 2;
-            const pst: vaxis.Style = if (tokens.mode == .no_color)
-                .{ .reverse = true, .bold = true }
-            else
-                .{ .fg = tokens.permColor(perm), .bg = tokens.permSoftBg(perm), .bold = true };
-            _ = card.printSegment(.{ .text = ptxt, .style = pst }, .{ .row_offset = row, .col_offset = pcol });
-        }
-        row += 1;
-    }
-
-    // 4. Theme & notify
+    // 2. Theme & notify
     if (row < max_r) {
         const tn_line = try fa.print("theme: {s} · notify: {s}", .{
             @tagName(state.panel.currentTheme()),
@@ -439,7 +414,7 @@ fn renderWorkspaceCard(
         row += 1;
     }
 
-    // 5. Provider & view (if room)
+    // 3. Provider & view (if room)
     if (row < max_r) {
         const pv_line = try fa.print("provider: {s} · view: {s}", .{
             state.activeProvider(),
@@ -452,9 +427,10 @@ fn renderWorkspaceCard(
         row += 1;
     }
 
-    // 6. Output & capability summary (if room)
+    // 4. Context window, output & capability summary (if room)
     if (row < max_r) {
-        const cap_line = try fa.print("out {d}k · vision:{s} · reason:{s}", .{
+        const cap_line = try fa.print("ctx {d}k · out {d}k · vision:{s} · reason:{s}", .{
+            state.active_context_window / 1000,
             state.active_max_output_tokens / 1000,
             if (state.active_supports_vision) "on" else "off",
             if (state.active_supports_reasoning) "on" else "off",
@@ -490,7 +466,7 @@ fn renderRecentAndKeysCard(
         if (s.is_current or s.turns == 0) continue;
         if (shown >= max_sessions or row >= max_r -| key_rows) break;
         var ts_buf: [32]u8 = undefined;
-        const ts = state_mod.formatEpochLocal(&ts_buf, s.updated_sec, tz_ptr, state.local_tz_fixed_offset);
+        const ts = try fa.dupe(u8, state_mod.formatEpochLocal(&ts_buf, s.updated_sec, tz_ptr, state.local_tz_fixed_offset));
         const title = if (s.title.len > 0) s.title else "(untitled)";
         const ts_w = utf8DisplayWidth(ts);
         const title_budget: usize = if (inner_w > ts_w + 4) inner_w - ts_w - 2 else 6;
@@ -541,7 +517,6 @@ fn renderStackedCard(
     card: vaxis.Window,
     tokens: ThemeTokens,
     state: *const TuiAppState,
-    sidebar_visible: bool,
 ) !void {
     drawElevatedCardSurface(card, "◈ Workspace & Keys", tokens.accent, tokens);
     if (card.width < 12 or card.height < 5) return;
@@ -560,46 +535,6 @@ fn renderStackedCard(
         }, .{ .row_offset = row, .col_offset = x0 });
         row += 1;
     }
-    if (!sidebar_visible and row < max_r) {
-        const ctx_k = state.active_context_window / 1000;
-        const ctx_pill = try fa.print(" {d}k ", .{ctx_k});
-        const pill_w = utf8DisplayWidth(ctx_pill);
-        const mod_shown = try truncateUtf8ToWidth(fa, state.activeModel(), inner_w -| @as(u16, @intCast(pill_w + 1)));
-        _ = card.printSegment(.{
-            .text = mod_shown,
-            .style = .{ .fg = tokens.fg_primary, .bg = tokens.bg_card, .bold = true },
-        }, .{ .row_offset = row, .col_offset = x0 });
-        if (inner_w > pill_w + 4) {
-            const pcol: u16 = x0 + @as(u16, @intCast(utf8DisplayWidth(mod_shown))) + 1;
-            const pst: vaxis.Style = if (tokens.mode == .no_color)
-                .{ .reverse = true }
-            else
-                .{ .fg = tokens.fg_secondary, .bg = tokens.bg_card_header, .bold = true };
-            _ = card.printSegment(.{ .text = ctx_pill, .style = pst }, .{ .row_offset = row, .col_offset = pcol });
-        }
-        row += 1;
-    }
-    if (!sidebar_visible and row < max_r) {
-        const effort = state.activeEffortStr();
-        const perm = state.panel.currentPerm();
-        const ptxt = permPillText(perm);
-        const eff_s = try fa.print("{s} {s}", .{ effortDots(effort), effort });
-        const pw = utf8DisplayWidth(ptxt);
-        const eff_shown = try truncateUtf8ToWidth(fa, eff_s, inner_w -| @as(u16, @intCast(pw + 2)));
-        _ = card.printSegment(.{
-            .text = eff_shown,
-            .style = .{ .fg = tokens.effortColor(effort), .bg = tokens.bg_card, .bold = true },
-        }, .{ .row_offset = row, .col_offset = x0 });
-        if (inner_w > pw + 4) {
-            const pcol: u16 = x0 + @as(u16, @intCast(utf8DisplayWidth(eff_shown))) + 2;
-            const pst: vaxis.Style = if (tokens.mode == .no_color)
-                .{ .reverse = true, .bold = true }
-            else
-                .{ .fg = tokens.permColor(perm), .bg = tokens.permSoftBg(perm), .bold = true };
-            _ = card.printSegment(.{ .text = ptxt, .style = pst }, .{ .row_offset = row, .col_offset = pcol });
-        }
-        row += 1;
-    }
     if (row < max_r) {
         const tn_line = try fa.print("theme: {s} · notify: {s}", .{
             @tagName(state.panel.currentTheme()),
@@ -608,6 +543,18 @@ fn renderStackedCard(
         _ = card.printSegment(.{
             .text = try truncateUtf8ToWidth(fa, tn_line, inner_w),
             .style = .{ .fg = tokens.fg_secondary, .bg = tokens.bg_card },
+        }, .{ .row_offset = row, .col_offset = x0 });
+        row += 1;
+    }
+    if (row < max_r) {
+        const ctx_line = try fa.print("ctx {d}k · provider: {s} · view: {s}", .{
+            state.active_context_window / 1000,
+            state.activeProvider(),
+            @tagName(state.view_mode),
+        });
+        _ = card.printSegment(.{
+            .text = try truncateUtf8ToWidth(fa, ctx_line, inner_w),
+            .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_card },
         }, .{ .row_offset = row, .col_offset = x0 });
         row += 1;
     }
@@ -645,6 +592,7 @@ fn renderStackedCard(
 
 /// Draws the centered Cold Cyber welcome block into `body` (bounded by `x0 .. x0 + card_w`).
 pub fn renderWelcome(fa: std.mem.Allocator, body: vaxis.Window, tokens: ThemeTokens, state: *const TuiAppState, x0: u16, card_w: u16, sidebar_visible: bool) !void {
+    _ = sidebar_visible;
     if (card_w < 8 or body.height == 0 or x0 >= body.width) return;
     const area_w: u16 = @min(card_w, body.width - x0);
     const area_h: u16 = body.height;
@@ -656,18 +604,16 @@ pub fn renderWelcome(fa: std.mem.Allocator, body: vaxis.Window, tokens: ThemeTok
     if (mode == .ultra_compact) {
         const brand_hdr = "◆ Z B I T";
         const hdr_total_w = utf8DisplayWidth(brand_hdr) + 1 + utf8DisplayWidth(ver_pill);
-        const mod_line = if (!sidebar_visible)
-            try truncateUtf8ToWidth(fa, try fa.print("{s} · {s} · {s}", .{
-                state.activeModel(),
-                state.activeEffortStr(),
-                state.panel.currentPerm(),
-            }), area_w)
+        const raw_tips: []const u8 = if (area_w >= 36)
+            "/ commands · @ files · Ctrl+P panel"
+        else if (area_w >= 24)
+            "/ cmd · @ files · Ctrl+P"
         else
-            "";
-        const tips_line = try truncateUtf8ToWidth(fa, "/ commands · @ files · Ctrl+P panel", area_w);
+            "/ · @ · Ctrl+P";
+        const tips_line = try truncateUtf8ToWidth(fa, raw_tips, area_w);
         const cwd = state.workspaceAbs();
         const cwd_line = if (cwd.len > 0) try tailTruncate(fa, cwd, area_w) else "";
-        const want_rows: u16 = 2 + @as(u16, @intFromBool(mod_line.len > 0)) + @as(u16, @intFromBool(cwd_line.len > 0));
+        const want_rows: u16 = 2 + @as(u16, @intFromBool(cwd_line.len > 0));
         const line_count: u16 = @min(area_h, want_rows);
         const top: u16 = (area_h -| line_count) / 2;
         var urow: u16 = top;
@@ -683,11 +629,6 @@ pub fn renderWelcome(fa: std.mem.Allocator, body: vaxis.Window, tokens: ThemeTok
                     .{ .fg = tokens.fg_secondary, .bg = tokens.bg_card_header, .bold = true };
                 _ = body.printSegment(.{ .text = try truncateUtf8ToWidth(fa, ver_pill, (x0 + area_w) -| pcol), .style = pst }, .{ .row_offset = urow, .col_offset = pcol });
             }
-            urow += 1;
-        }
-        if (urow < area_h and mod_line.len > 0) {
-            const mcol: u16 = x0 + @as(u16, @intCast((@as(usize, area_w) -| utf8DisplayWidth(mod_line)) / 2));
-            _ = body.printSegment(.{ .text = mod_line, .style = .{ .fg = tokens.fg_primary, .bg = tokens.bg_canvas } }, .{ .row_offset = urow, .col_offset = mcol });
             urow += 1;
         }
         if (urow < area_h) {
@@ -784,14 +725,14 @@ pub fn renderWelcome(fa: std.mem.Allocator, body: vaxis.Window, tokens: ThemeTok
         paintElevatedCardShadow(body, bx + left_w + gap, row, right_w, avail_bento_h, tokens);
         const left_card = body.child(.{ .x_off = @intCast(bx), .y_off = @intCast(row), .width = left_w, .height = avail_bento_h });
         const right_card = body.child(.{ .x_off = @intCast(bx + left_w + gap), .y_off = @intCast(row), .width = right_w, .height = avail_bento_h });
-        try renderWorkspaceCard(fa, left_card, tokens, state, sidebar_visible);
+        try renderWorkspaceCard(fa, left_card, tokens, state);
         try renderRecentAndKeysCard(fa, right_card, tokens, state);
     } else {
         const stack_w: u16 = @min(area_w, @as(u16, 64));
         const sx: u16 = x0 + (area_w - stack_w) / 2;
         paintElevatedCardShadow(body, sx, row, stack_w, avail_bento_h, tokens);
         const stack_card = body.child(.{ .x_off = @intCast(sx), .y_off = @intCast(row), .width = stack_w, .height = avail_bento_h });
-        try renderStackedCard(fa, stack_card, tokens, state, sidebar_visible);
+        try renderStackedCard(fa, stack_card, tokens, state);
     }
 }
 
@@ -862,4 +803,19 @@ test "welcome hidden once the transcript has content" {
     try std.testing.expect(welcomeVisible(&st));
     try st.md.appendUserMessage(std.testing.allocator, "hi");
     try std.testing.expect(!welcomeVisible(&st));
+}
+
+test "composerPlaceholder preserves / and @ cue at 36 cols and narrowStatusCue prioritizes perm and Esc" {
+    try std.testing.expect(std.mem.indexOf(u8, composerPlaceholder(31), "/") != null);
+    try std.testing.expect(std.mem.indexOf(u8, composerPlaceholder(31), "@") != null);
+    try std.testing.expect(utf8DisplayWidth(composerPlaceholder(31)) <= 31);
+    try std.testing.expectEqualStrings("Message zbit…", composerPlaceholder(18));
+
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const fa = arena.allocator();
+    const cue = try narrowStatusCue(fa, 24, true, "[ASK]", "very-long-model-name");
+    try std.testing.expect(std.mem.indexOf(u8, cue, "[ASK]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cue, "Esc") != null);
+    try std.testing.expect(utf8DisplayWidth(cue) <= 24);
 }

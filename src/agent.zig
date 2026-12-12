@@ -209,6 +209,18 @@ pub const RestoreBranchResult = struct {
     turn_count: usize,
 };
 
+pub const RefreshModelsOptions = struct {
+    timeout_ms: u32 = 5_000,
+    ttl_ms: u64 = 0,
+    force: bool = false,
+    cancel_flag: ?*const std.atomic.Value(bool) = null,
+};
+
+pub const RefreshModelsResult = struct {
+    discovered_count: usize,
+    from_cache: bool,
+};
+
 pub const EventPayload = union(enum) {
     text_delta: []const u8,
     reasoning_delta: []const u8,
@@ -437,8 +449,13 @@ pub const Session = struct {
 
     mutex: std.Io.Mutex = .init,
     state_op_mutex: std.Io.Mutex = .init,
+    config_mutex: std.Io.Mutex = .init,
+    history_mutex: std.Io.Mutex = .init,
+    refresh_mutex: std.Io.Mutex = .init,
     interact_mutex: std.Io.Mutex = .init,
     interact_cond: std.Io.Condition = .init,
+    turn_active: std.atomic.Value(bool) = .init(false),
+    last_models_refresh_ms: std.StringHashMapUnmanaged(i64) = .empty,
     next_approval_id: u64 = 1,
     next_question_id: u64 = 1,
     pending_approval_id: ?u64 = null,
@@ -507,6 +524,10 @@ pub const Session = struct {
         if (self.owned_endpoint) |ep| l0.free(ep);
         if (self.owned_api_key) |ak| l0.free(ak);
         if (self.owned_model) |md| l0.free(md);
+
+        var mr_it = self.last_models_refresh_ms.iterator();
+        while (mr_it.next()) |e| l0.free(e.key_ptr.*);
+        self.last_models_refresh_ms.deinit(l0);
 
         if (self.pending_approval_note.len > 0) l0.free(self.pending_approval_note);
         var sat_it = self.session_allowed_tools.iterator();
@@ -587,11 +608,40 @@ pub const Session = struct {
         return self.l0_system_prompt;
     }
 
+    /// 返回当前是否有 turn 正在执行（无锁原子读取，用于 RPC 忙检测避免阻塞读线程）。
+    pub fn isTurnActive(self: *const Session) bool {
+        return self.turn_active.load(.acquire);
+    }
+
+    /// 线程安全读取当前 branch_generation。
+    pub fn getBranchGeneration(self: *Session) u32 {
+        self.history_mutex.lockUncancelable(self.io);
+        defer self.history_mutex.unlock(self.io);
+        return self.branch_generation;
+    }
+
+    /// 线程安全导出当前未对账 outcome_unknown 列表（owned_transfer 切片及元素）。
+    pub fn exportUnknownCallsJson(self: *Session, alloc: std.mem.Allocator) ![]u8 {
+        self.history_mutex.lockUncancelable(self.io);
+        defer self.history_mutex.unlock(self.io);
+        var w: std.Io.Writer.Allocating = .init(alloc);
+        errdefer w.deinit();
+        try w.writer.writeByte('[');
+        for (self.unknown_calls.items, 0..) |cid, idx| {
+            if (idx > 0) try w.writer.writeByte(',');
+            try std.json.Stringify.encodeJsonString(cid, .{}, &w.writer);
+        }
+        try w.writer.writeByte(']');
+        return w.toOwnedSlice();
+    }
+
     /// 请求前校验 L0 冻结前缀 SHA256；若发生漂移立即发布 `cache_regression` 并返回 false。
     pub fn verifyL0PrefixLock(self: *Session) !bool {
         const cur_sha = computeL0PrefixSha256(self.l0_system_prompt, self.l0_tools_json);
         if (!std.mem.eql(u8, &cur_sha, &self.l0_prefix_sha256)) {
+            self.history_mutex.lockUncancelable(self.io);
             self.cache_regressions += 1;
+            self.history_mutex.unlock(self.io);
             try emitEvent(self, .{ .cache_regression = .{ .expected_sha256 = self.l0_prefix_sha256 } });
             return false;
         }
@@ -621,7 +671,7 @@ pub const Session = struct {
 
     /// 对账单个 outcome_unknown 调用：保留原分支/turn/step 元数据持久化 tool_committed WAL 并解除其阻塞；找到返回 true。
     pub fn reconcileUnknownCall(self: *Session, call_id: []const u8, resolution_note: []const u8) !bool {
-        try self.state_op_mutex.lock(self.io);
+        if (!self.state_op_mutex.tryLock()) return error.SessionBusy;
         defer self.state_op_mutex.unlock(self.io);
 
         const l0 = self.allocs.l0;
@@ -667,8 +717,12 @@ pub const Session = struct {
             }});
         }
 
-        const removed = self.unknown_calls.orderedRemove(idx);
-        l0.free(removed);
+        {
+            self.history_mutex.lockUncancelable(self.io);
+            defer self.history_mutex.unlock(self.io);
+            const removed = self.unknown_calls.orderedRemove(idx);
+            l0.free(removed);
+        }
 
         const note_tag = try l0.print(
             "<outcome_reconciled call_id=\"{s}\">{s}</outcome_reconciled>",
@@ -685,7 +739,7 @@ pub const Session = struct {
 
     /// 检查回退到 turn_idx 是否会产生实际历史丢弃或文件还原（拦截无意义空转写入 WAL）。
     pub fn hasRewindEffect(self: *Session, turn_idx: u32, restore_files: bool) !bool {
-        try self.state_op_mutex.lock(self.io);
+        if (!self.state_op_mutex.tryLock()) return error.SessionBusy;
         defer self.state_op_mutex.unlock(self.io);
 
         var target_msg_count: usize = self.history.items.len;
@@ -721,7 +775,7 @@ pub const Session = struct {
 
     /// WAL 内可逆分支切换：校验 target_seq 后追加 `.branch_restore`，重放恢复该分支全部历史与检查点。
     pub fn restoreBranchToSeq(self: *Session, target_seq: u64) !RestoreBranchResult {
-        try self.state_op_mutex.lock(self.io);
+        if (!self.state_op_mutex.tryLock()) return error.SessionBusy;
         defer self.state_op_mutex.unlock(self.io);
         const l0 = self.allocs.l0;
 
@@ -740,7 +794,11 @@ pub const Session = struct {
             if (recs[ridx].turn_id > restored_last_turn_id) restored_last_turn_id = recs[ridx].turn_id;
         }
 
-        self.branch_generation += 1;
+        {
+            self.history_mutex.lockUncancelable(self.io);
+            self.branch_generation += 1;
+            self.history_mutex.unlock(self.io);
+        }
         const wal_payload = try l0.print("{{\"target_seq\":{d}}}", .{target_seq});
         defer l0.free(wal_payload);
         try appendWalWithPayload(self, .branch_restore, restored_last_turn_id, 0, 0, "", wal_payload);
@@ -768,7 +826,7 @@ pub const Session = struct {
 
     /// 不可变分支分叉：递增 branch_generation、按需从 BlobStore 还原 EditSnapshotRef 文件快照并向 L1 尾部追加 `<branch_fork>`。
     pub fn rewindToTurnWithFiles(self: *Session, turn_idx: u32, restore_files: bool) !RewindResult {
-        try self.state_op_mutex.lock(self.io);
+        if (!self.state_op_mutex.tryLock()) return error.SessionBusy;
         defer self.state_op_mutex.unlock(self.io);
         const l0 = self.allocs.l0;
 
@@ -831,12 +889,17 @@ pub const Session = struct {
         const next_rewound_prompt: []u8 = if (captured_prompt.len > 0) try l0.dupe(u8, captured_prompt) else &.{};
         errdefer if (next_rewound_prompt.len > 0) l0.free(next_rewound_prompt);
 
-        if (target_msg_count < self.history.items.len) {
-            while (self.history.items.len > target_msg_count) {
-                var popped = self.history.pop().?;
-                freeHistoryEntry(l0, &popped);
+        {
+            self.history_mutex.lockUncancelable(self.io);
+            defer self.history_mutex.unlock(self.io);
+            if (target_msg_count < self.history.items.len) {
+                while (self.history.items.len > target_msg_count) {
+                    var popped = self.history.pop().?;
+                    freeHistoryEntry(l0, &popped);
+                }
+                try rebuildSegmentsFromHistory(self);
             }
-            try rebuildSegmentsFromHistory(self);
+            self.branch_generation += 1;
         }
 
         if (self.last_rewound_prompt.len > 0) l0.free(self.last_rewound_prompt);
@@ -851,7 +914,6 @@ pub const Session = struct {
             }
         }
 
-        self.branch_generation += 1;
         const files_restored_flag = restore_files and restored_count > 0;
 
         if (self.ext.hookMask().contains(.rewind)) {
@@ -884,10 +946,19 @@ pub const Session = struct {
     /// Stage A：触达 80% 窗口或剩余 < reserve_tokens 时，批量剪枝保护带（keep_recent_tokens）外的旧大 tool_result，并写 prune_checkpoint WAL。
     pub fn pruneObservationsIfNeeded(self: *Session) !PruneResult {
         const l0 = self.allocs.l0;
+        const cfg_snap = blk: {
+            self.config_mutex.lockUncancelable(self.io);
+            defer self.config_mutex.unlock(self.io);
+            break :blk .{
+                .context_window = self.cfg.context_window,
+                .reserve_tokens = self.cfg.reserve_tokens,
+                .keep_recent_tokens = self.cfg.keep_recent_tokens,
+            };
+        };
         const before_tokens = self.estimateTotalTokens();
-        const trigger_tokens = (@as(usize, self.cfg.context_window) * prune_trigger_pct) / 100;
-        const reserve_limit = if (self.cfg.context_window > self.cfg.reserve_tokens)
-            @as(usize, self.cfg.context_window - self.cfg.reserve_tokens)
+        const trigger_tokens = (@as(usize, cfg_snap.context_window) * prune_trigger_pct) / 100;
+        const reserve_limit = if (cfg_snap.context_window > cfg_snap.reserve_tokens)
+            @as(usize, cfg_snap.context_window - cfg_snap.reserve_tokens)
         else
             0;
 
@@ -900,7 +971,7 @@ pub const Session = struct {
             };
         }
 
-        const protect_start = computeKeepRecentCutIndex(self.history.items, self.cfg.keep_recent_tokens);
+        const protect_start = computeKeepRecentCutIndex(self.history.items, cfg_snap.keep_recent_tokens);
         var pruned_count: usize = 0;
         var saved_bytes: usize = 0;
 
@@ -930,15 +1001,21 @@ pub const Session = struct {
                 continue;
             }
 
-            l0.free(entry.content);
-            entry.content = replacement;
-            entry.pruned = true;
-            entry.est_tokens = estimateTokens(entry.content);
+            {
+                self.history_mutex.lockUncancelable(self.io);
+                defer self.history_mutex.unlock(self.io);
+                l0.free(entry.content);
+                entry.content = replacement;
+                entry.pruned = true;
+                entry.est_tokens = estimateTokens(entry.content);
+            }
             pruned_count += 1;
             saved_bytes += (orig_len - replacement.len);
         }
 
         if (pruned_count > 0) {
+            self.history_mutex.lockUncancelable(self.io);
+            defer self.history_mutex.unlock(self.io);
             try rebuildSegmentsFromHistory(self);
             self.prune_count += 1;
         }
@@ -953,7 +1030,7 @@ pub const Session = struct {
             try appendWalWithPayload(self, .prune_checkpoint, self.next_turn_id, 0, 0, "", payload);
         }
 
-        const stage_b_limit = (@as(usize, self.cfg.context_window) * compact_after_prune_pct) / 100;
+        const stage_b_limit = (@as(usize, cfg_snap.context_window) * compact_after_prune_pct) / 100;
         const needs_stage_b = after_tokens > stage_b_limit or after_tokens >= reserve_limit;
         return .{
             .triggered = true,
@@ -967,7 +1044,7 @@ pub const Session = struct {
 
     /// Stage B：无工具独立旁路请求（temperature=0.1, max_tokens=4096, cache_retention=none）执行三模板 9 段压缩，失败原子回滚。
     pub fn compactSession(self: *Session, focus: []const u8) !CompactionResult {
-        try self.state_op_mutex.lock(self.io);
+        if (!self.state_op_mutex.tryLock()) return error.SessionBusy;
         defer self.state_op_mutex.unlock(self.io);
         return self.compactSessionLocked(focus);
     }
@@ -984,7 +1061,8 @@ pub const Session = struct {
             }
         }
 
-        const plan = computeCompactionSplit(self);
+        const cfg_snap = try snapshotRuntimeConfig(self, l2);
+        const plan = computeCompactionSplit(self, cfg_snap.keep_recent_tokens);
         const sys_prompt: []const u8 = switch (plan.mode) {
             .initial => INITIAL_COMPACT_PROMPT,
             .update => UPDATE_COMPACT_PROMPT,
@@ -995,7 +1073,7 @@ pub const Session = struct {
 
         var hdr_w: std.Io.Writer.Allocating = .init(l2);
         try hdr_w.writer.writeAll("{\"model\":");
-        try std.json.Stringify.encodeJsonString(self.cfg.model, .{}, &hdr_w.writer);
+        try std.json.Stringify.encodeJsonString(cfg_snap.model, .{}, &hdr_w.writer);
         try hdr_w.writer.writeAll(",\"messages\":[{\"role\":\"system\",\"content\":");
         try std.json.Stringify.encodeJsonString(sys_prompt, .{}, &hdr_w.writer);
         try hdr_w.writer.writeAll("},{\"role\":\"user\",\"content\":");
@@ -1014,8 +1092,8 @@ pub const Session = struct {
             l2,
             &self.frame_buf,
             .{
-                .endpoint_url = self.cfg.endpoint_url,
-                .api_key = self.cfg.api_key,
+                .endpoint_url = cfg_snap.endpoint_url,
+                .api_key = cfg_snap.api_key,
                 .header_json = hdr_w.written(),
                 .parts = &.{},
                 .tools_json = "[]",
@@ -1052,7 +1130,12 @@ pub const Session = struct {
         const clean_summary = try extractAndValidateSummary(l0, raw_response, mode);
         errdefer l0.free(clean_summary);
 
-        const plan = computeCompactionSplit(self);
+        const keep_recent = blk: {
+            self.config_mutex.lockUncancelable(self.io);
+            defer self.config_mutex.unlock(self.io);
+            break :blk self.cfg.keep_recent_tokens;
+        };
+        const plan = computeCompactionSplit(self, keep_recent);
         const before_tokens = self.estimateTotalTokens();
         const compacted_slice_tokens = sumHistoryTokens(self.history.items[0..plan.cut_idx]);
 
@@ -1138,18 +1221,24 @@ pub const Session = struct {
         try appendWalWithPayload(self, .compaction_checkpoint, self.next_turn_id, 0, 0, "", wal_payload);
 
         // 6. 全部校验与落盘成功后再原子替换旧 SegmentStore / history
-        var old_segments = self.segments;
-        self.segments = new_segments;
-        old_segments.deinit(l0);
+        var old_segments: mem_mod.SegmentStore = undefined;
+        var old_history: std.ArrayList(HistoryEntry) = undefined;
+        {
+            self.history_mutex.lockUncancelable(self.io);
+            defer self.history_mutex.unlock(self.io);
+            old_segments = self.segments;
+            self.segments = new_segments;
 
-        var old_history = self.history;
-        self.history = new_history;
+            old_history = self.history;
+            self.history = new_history;
+            self.compaction_count += 1;
+        }
+        old_segments.deinit(l0);
         for (old_history.items) |*e| freeHistoryEntry(l0, e);
         old_history.deinit(l0);
 
         if (self.last_compaction_summary.len > 0) l0.free(self.last_compaction_summary);
         self.last_compaction_summary = clean_summary;
-        self.compaction_count += 1;
 
         return .{
             .applied = true,
@@ -1269,54 +1358,152 @@ pub const Session = struct {
         return rehydrateActiveFilesTracked(self, alloc, budget_tokens, &ignored_count);
     }
 
-    /// 供 `/context` 面板使用的上下文遥测快照。
-    pub fn getContextStats(self: *const Session) ContextStats {
+    /// 供 `/context` 面板使用的上下文遥测快照（短锁读取配置/历史/队列，绝不阻塞在 state_op_mutex 上）。
+    pub fn getContextStats(self: *Session) ContextStats {
         const l0_tokens = self.estimateL0Tokens();
-        const l1_tokens = sumHistoryTokens(self.history.items);
-        const total_tokens = l0_tokens + l1_tokens;
-        const win: usize = @max(@as(usize, 1), @as(usize, self.cfg.context_window));
+        const cfg_snap = blk: {
+            self.config_mutex.lockUncancelable(self.io);
+            defer self.config_mutex.unlock(self.io);
+            break :blk .{
+                .context_window = self.cfg.context_window,
+                .reserve_tokens = self.cfg.reserve_tokens,
+                .keep_recent_tokens = self.cfg.keep_recent_tokens,
+            };
+        };
+        const queue_snap = blk: {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            break :blk .{
+                .follow_up_queued = self.follow_up_queue.items.len,
+                .steer_queued = self.steer_queue.items.len,
+            };
+        };
+        const hist_snap = blk: {
+            self.history_mutex.lockUncancelable(self.io);
+            defer self.history_mutex.unlock(self.io);
+            break :blk .{
+                .l1_tokens = sumHistoryTokens(self.history.items),
+                .l1_bytes = self.segments.total_bytes,
+                .l1_segments = self.segments.segs.items.len,
+                .l1_message_count = self.history.items.len,
+                .last_prompt_tokens = self.last_prompt_tokens,
+                .last_cached_tokens = self.last_cached_tokens,
+                .last_cache_n = self.last_cache_n,
+                .cache_regressions = self.cache_regressions,
+                .prune_count = self.prune_count,
+                .compaction_count = self.compaction_count,
+                .branch_generation = self.branch_generation,
+                .unknown_call_count = self.unknown_calls.items.len,
+            };
+        };
+
+        const total_tokens = l0_tokens + hist_snap.l1_tokens;
+        const win: usize = @max(@as(usize, 1), @as(usize, cfg_snap.context_window));
         const util_raw = (total_tokens * 100) / win;
         const util_pct: u8 = @intCast(@min(@as(usize, 100), util_raw));
 
         const kv_pct: u8 = blk: {
-            if (self.last_prompt_tokens == 0) break :blk 0;
-            const hit = @max(self.last_cached_tokens, self.last_cache_n);
-            const pct = (hit * 100) / self.last_prompt_tokens;
+            if (hist_snap.last_prompt_tokens == 0) break :blk 0;
+            const hit = @max(hist_snap.last_cached_tokens, hist_snap.last_cache_n);
+            const pct = (hit * 100) / hist_snap.last_prompt_tokens;
             break :blk @intCast(@min(@as(u64, 100), pct));
         };
 
         return .{
-            .context_window = self.cfg.context_window,
-            .reserve_tokens = self.cfg.reserve_tokens,
-            .keep_recent_tokens = self.cfg.keep_recent_tokens,
+            .context_window = cfg_snap.context_window,
+            .reserve_tokens = cfg_snap.reserve_tokens,
+            .keep_recent_tokens = cfg_snap.keep_recent_tokens,
             .l0_a_bytes = self.l0_breakdown.l0_a_bytes,
             .l0_b_bytes = self.l0_breakdown.l0_b_bytes,
             .l0_tools_json_bytes = self.l0_breakdown.tools_json_bytes,
             .l0_total_bytes = self.l0_breakdown.total_bytes,
             .l0_est_tokens = l0_tokens,
             .l0_prefix_sha256 = self.l0_prefix_sha256,
-            .l1_bytes = self.segments.total_bytes,
-            .l1_est_tokens = l1_tokens,
-            .l1_segments = self.segments.segs.items.len,
-            .l1_message_count = self.history.items.len,
+            .l1_bytes = hist_snap.l1_bytes,
+            .l1_est_tokens = hist_snap.l1_tokens,
+            .l1_segments = hist_snap.l1_segments,
+            .l1_message_count = hist_snap.l1_message_count,
             .total_est_tokens = total_tokens,
             .utilization_pct = util_pct,
-            .last_prompt_tokens = self.last_prompt_tokens,
-            .last_cached_tokens = self.last_cached_tokens,
-            .last_cache_n = self.last_cache_n,
+            .last_prompt_tokens = hist_snap.last_prompt_tokens,
+            .last_cached_tokens = hist_snap.last_cached_tokens,
+            .last_cache_n = hist_snap.last_cache_n,
             .kv_hit_pct = kv_pct,
-            .cache_regressions = self.cache_regressions,
-            .prune_count = self.prune_count,
-            .compaction_count = self.compaction_count,
-            .branch_generation = self.branch_generation,
-            .unknown_call_count = self.unknown_calls.items.len,
-            .follow_up_queued = self.follow_up_queue.items.len,
-            .steer_queued = self.steer_queue.items.len,
+            .cache_regressions = hist_snap.cache_regressions,
+            .prune_count = hist_snap.prune_count,
+            .compaction_count = hist_snap.compaction_count,
+            .branch_generation = hist_snap.branch_generation,
+            .unknown_call_count = hist_snap.unknown_call_count,
+            .follow_up_queued = queue_snap.follow_up_queued,
+            .steer_queued = queue_snap.steer_queued,
         };
     }
 
+    /// 线程安全导出 config/get 完整 JSON（owned_transfer，API key 永远脱敏）。
+    pub fn exportConfigJson(self: *Session, alloc: std.mem.Allocator) ![]u8 {
+        var w: std.Io.Writer.Allocating = .init(alloc);
+        errdefer w.deinit();
+
+        {
+            self.config_mutex.lockUncancelable(self.io);
+            defer self.config_mutex.unlock(self.io);
+            try w.writer.print("{{\"version\":\"{s}\",\"provider\":", .{self.ext.config.zbitVersion()});
+            try std.json.Stringify.encodeJsonString(self.ext.config.active_provider, .{}, &w.writer);
+            try w.writer.writeAll(",\"model\":");
+            try std.json.Stringify.encodeJsonString(self.cfg.model, .{}, &w.writer);
+            try w.writer.writeAll(",\"endpoint\":");
+            try std.json.Stringify.encodeJsonString(self.cfg.endpoint_url, .{}, &w.writer);
+            try self.ext.config.writeRpcScalarFieldsJson(&w.writer, self.active_effort);
+            try w.writer.writeAll(",\"fields\":");
+            try self.ext.config.writeConfigDescriptorFieldsJson(&w.writer);
+            try w.writer.print(
+                ",\"context_window\":{d},\"max_steps_per_turn\":{d},\"max_tokens_output\":{d},\"supports_vision\":{},\"supports_reasoning\":{}",
+                .{
+                    self.cfg.context_window,
+                    self.cfg.max_steps_per_turn,
+                    self.active_max_output_tokens,
+                    self.active_supports_vision,
+                    self.active_supports_reasoning,
+                },
+            );
+        }
+
+        {
+            self.history_mutex.lockUncancelable(self.io);
+            defer self.history_mutex.unlock(self.io);
+            try w.writer.print(",\"branch_generation\":{d},\"unknown_calls\":[", .{self.branch_generation});
+            for (self.unknown_calls.items, 0..) |cid, idx| {
+                if (idx > 0) try w.writer.writeByte(',');
+                try std.json.Stringify.encodeJsonString(cid, .{}, &w.writer);
+            }
+            try w.writer.writeAll("]}");
+        }
+        return w.toOwnedSlice();
+    }
+
+    pub fn getConfigRedactedValueAlloc(self: *Session, alloc: std.mem.Allocator, key: []const u8) !?[]u8 {
+        self.config_mutex.lockUncancelable(self.io);
+        defer self.config_mutex.unlock(self.io);
+        return self.ext.config.getAlloc(alloc, key);
+    }
+
+    pub fn explainConfigAlloc(self: *Session, alloc: std.mem.Allocator, key: []const u8) !?ext_mod.ConfigExplain {
+        self.config_mutex.lockUncancelable(self.io);
+        defer self.config_mutex.unlock(self.io);
+        return self.ext.config.explainAlloc(alloc, key);
+    }
+
+    pub fn getActiveProviderAlloc(self: *Session, alloc: std.mem.Allocator) ![]u8 {
+        self.config_mutex.lockUncancelable(self.io);
+        defer self.config_mutex.unlock(self.io);
+        return alloc.dupe(u8, self.ext.config.active_provider);
+    }
+
     /// 返回当前 Provider 与活动模型能力配置 JSON（owned_transfer，API key 永远脱敏）。
-    pub fn getProviderJson(self: *const Session, alloc: std.mem.Allocator) ![]u8 {
+    pub fn getProviderJson(self: *Session, alloc: std.mem.Allocator) ![]u8 {
+        self.config_mutex.lockUncancelable(self.io);
+        defer self.config_mutex.unlock(self.io);
+
         var w: std.Io.Writer.Allocating = .init(alloc);
         errdefer w.deinit();
         const active_prov = self.ext.config.active_provider;
@@ -1349,7 +1536,10 @@ pub const Session = struct {
     }
 
     /// 返回所有已配置 Provider 列表 JSON（owned_transfer，API key 永远脱敏）。
-    pub fn listProvidersJson(self: *const Session, alloc: std.mem.Allocator) ![]u8 {
+    pub fn listProvidersJson(self: *Session, alloc: std.mem.Allocator) ![]u8 {
+        self.config_mutex.lockUncancelable(self.io);
+        defer self.config_mutex.unlock(self.io);
+
         var w: std.Io.Writer.Allocating = .init(alloc);
         errdefer w.deinit();
         try w.writer.writeAll("{\"active_provider\":");
@@ -1363,6 +1553,9 @@ pub const Session = struct {
     /// 新增或更新指定 Provider（默认作用于当前活动 Provider），并可选持久化至全局配置。
     pub fn upsertProvider(self: *Session, provider_id_opt: ?[]const u8, base_url: []const u8, api_key: ?[]const u8, persist: bool) !void {
         const l0 = self.allocs.l0;
+        self.config_mutex.lockUncancelable(self.io);
+        defer self.config_mutex.unlock(self.io);
+
         const raw_id = if (provider_id_opt) |pid| std.mem.trim(u8, pid, " \t\r\n") else self.ext.config.active_provider;
         const target_id = if (raw_id.len > 0) raw_id else self.ext.config.active_provider;
         const trimmed_url = std.mem.trim(u8, base_url, " \t\r\n");
@@ -1380,6 +1573,7 @@ pub const Session = struct {
         defer l0.free(id_copy);
 
         try self.ext.config.upsertProvider(id_copy, trimmed_url, norm_key, null, .cli);
+        invalidateModelRefreshCacheLocked(self, id_copy);
         if (std.mem.eql(u8, id_copy, self.ext.config.active_provider)) {
             try self.ext.config.setKey("provider.base_url", trimmed_url, .cli);
             const ep_dup = try l0.dupe(u8, trimmed_url);
@@ -1408,16 +1602,24 @@ pub const Session = struct {
 
     /// 切换活动 Provider，并原子同步 endpoint、api_key 与当前模型能力上限。
     pub fn selectProvider(self: *Session, provider_id: []const u8, persist: bool) !void {
+        self.config_mutex.lockUncancelable(self.io);
+        defer self.config_mutex.unlock(self.io);
+        return self.selectProviderLocked(provider_id, persist);
+    }
+
+    fn selectProviderLocked(self: *Session, provider_id: []const u8, persist: bool) !void {
         const l0 = self.allocs.l0;
         const p = self.ext.config.getProvider(std.mem.trim(u8, provider_id, " \t\r\n")) orelse return error.ProviderNotFound;
         try self.ext.config.selectProvider(p.id, .cli);
         // Ensure endpoint & api_key reflect the newly selected provider immediately
         const ep_dup = try l0.dupe(u8, p.base_url);
+        errdefer l0.free(ep_dup);
+        const key_dup = try l0.dupe(u8, p.api_key);
+
         if (self.owned_endpoint) |old| l0.free(old);
         self.owned_endpoint = ep_dup;
         self.cfg.endpoint_url = ep_dup;
 
-        const key_dup = try l0.dupe(u8, p.api_key);
         if (self.owned_api_key) |old| l0.free(old);
         self.owned_api_key = key_dup;
         self.cfg.api_key = key_dup;
@@ -1431,13 +1633,19 @@ pub const Session = struct {
     /// 移除指定 Provider，并同步回退后的活动 Provider 与配置。
     pub fn removeProvider(self: *Session, provider_id: []const u8, persist: bool) !void {
         const l0 = self.allocs.l0;
+        self.config_mutex.lockUncancelable(self.io);
+        defer self.config_mutex.unlock(self.io);
+
         try self.ext.config.removeProvider(provider_id);
+        invalidateModelRefreshCacheLocked(self, std.mem.trim(u8, provider_id, " \t\r\n"));
         const ep_dup = try l0.dupe(u8, self.ext.config.effectiveEndpoint());
+        errdefer l0.free(ep_dup);
+        const key_dup = try l0.dupe(u8, self.ext.config.api_key);
+
         if (self.owned_endpoint) |old| l0.free(old);
         self.owned_endpoint = ep_dup;
         self.cfg.endpoint_url = ep_dup;
 
-        const key_dup = try l0.dupe(u8, self.ext.config.api_key);
         if (self.owned_api_key) |old| l0.free(old);
         self.owned_api_key = key_dup;
         self.cfg.api_key = key_dup;
@@ -1450,71 +1658,175 @@ pub const Session = struct {
 
     /// 主动请求 GET {base_url}/models，更新指定 Provider（或全部 Provider）已发现模型与能力列表。
     pub fn refreshModelsForProvider(self: *Session, provider_id_opt: ?[]const u8) !usize {
+        const res = try self.refreshModelsForProviderWithOptions(provider_id_opt, .{});
+        return res.discovered_count;
+    }
+
+    /// 带超时、缓存 TTL 与取消标记的模型发现；网络请求期间不持有 config_mutex，避免阻塞其它配置/轮次读取。
+    pub fn refreshModelsForProviderWithOptions(
+        self: *Session,
+        provider_id_opt: ?[]const u8,
+        opts: RefreshModelsOptions,
+    ) !RefreshModelsResult {
         const l0 = self.allocs.l0;
+        self.refresh_mutex.lockUncancelable(self.io);
+        defer self.refresh_mutex.unlock(self.io);
+
         if (provider_id_opt) |raw_pid| {
             const pid = std.mem.trim(u8, raw_pid, " \t\r\n");
             if (pid.len > 0 and !std.mem.eql(u8, pid, "all")) {
-                const p = self.ext.config.getProvider(pid) orelse return error.ProviderNotFound;
-                return self.refreshSingleProviderModels(p.id);
+                const owned_pid = blk: {
+                    self.config_mutex.lockUncancelable(self.io);
+                    defer self.config_mutex.unlock(self.io);
+                    const p = self.ext.config.getProvider(pid) orelse return error.ProviderNotFound;
+                    break :blk try l0.dupe(u8, p.id);
+                };
+                defer l0.free(owned_pid);
+                return self.refreshSingleProviderModelsWithOptions(owned_pid, opts);
             }
         }
 
-        const prov_ids = try self.ext.config.listProviderIdsAlloc(l0);
-        defer l0.free(prov_ids);
+        const owned_pids = blk: {
+            self.config_mutex.lockUncancelable(self.io);
+            defer self.config_mutex.unlock(self.io);
+            const raw_ids = try self.ext.config.listProviderIdsAlloc(l0);
+            defer l0.free(raw_ids);
+            var out: std.ArrayList([]u8) = .empty;
+            errdefer {
+                for (out.items) |it| l0.free(it);
+                out.deinit(l0);
+            }
+            for (raw_ids) |rid| {
+                try out.append(l0, try l0.dupe(u8, rid));
+            }
+            break :blk try out.toOwnedSlice(l0);
+        };
+        defer {
+            for (owned_pids) |it| l0.free(it);
+            l0.free(owned_pids);
+        }
+
         var total: usize = 0;
         var successes: usize = 0;
+        var all_from_cache = owned_pids.len > 0;
         var first_err: ?anyerror = null;
         var active_err: ?anyerror = null;
-        for (prov_ids) |pid| {
-            if (self.refreshSingleProviderModels(pid)) |cnt| {
-                total += cnt;
+        for (owned_pids) |pid| {
+            if (opts.cancel_flag) |cf| {
+                if (cf.load(.acquire)) return error.Interrupted;
+            }
+            if (self.refreshSingleProviderModelsWithOptions(pid, opts)) |r| {
+                total += r.discovered_count;
                 successes += 1;
+                if (!r.from_cache) all_from_cache = false;
             } else |err| {
+                if (err == error.Interrupted) return err;
+                all_from_cache = false;
                 if (first_err == null) first_err = err;
-                if (std.mem.eql(u8, pid, self.ext.config.active_provider)) active_err = err;
+                const is_act = blk: {
+                    self.config_mutex.lockUncancelable(self.io);
+                    defer self.config_mutex.unlock(self.io);
+                    break :blk std.mem.eql(u8, pid, self.ext.config.active_provider);
+                };
+                if (is_act) active_err = err;
             }
         }
         if (successes == 0) {
             if (active_err) |e| return e;
             if (first_err) |e| return e;
-            return 0;
+            return .{ .discovered_count = 0, .from_cache = false };
         }
-        return total;
+        return .{ .discovered_count = total, .from_cache = all_from_cache };
     }
 
-    fn refreshSingleProviderModels(self: *Session, pid: []const u8) !usize {
+    fn refreshSingleProviderModelsWithOptions(self: *Session, pid: []const u8, opts: RefreshModelsOptions) !RefreshModelsResult {
         const l0 = self.allocs.l0;
-        const p = self.ext.config.getProvider(pid) orelse return error.ProviderNotFound;
-        const is_active = std.mem.eql(u8, pid, self.ext.config.active_provider);
-        const eff_url = if (is_active) self.cfg.endpoint_url else p.base_url;
-        const eff_key = if (is_active) self.cfg.api_key else p.api_key;
-        const models = try llm.fetchModels(self.io, &self.pool_real, l0, eff_url, eff_key);
+        const now_ms: i64 = @intCast(@divTrunc(std.Io.Timestamp.now(self.io, .awake).nanoseconds, std.time.ns_per_ms));
+
+        var eff_url: []u8 = &.{};
+        var eff_key: []u8 = &.{};
+        defer {
+            if (eff_url.len > 0) l0.free(eff_url);
+            if (eff_key.len > 0) l0.free(eff_key);
+        }
+
+        {
+            self.config_mutex.lockUncancelable(self.io);
+            defer self.config_mutex.unlock(self.io);
+
+            const p = self.ext.config.getProvider(pid) orelse return error.ProviderNotFound;
+            if (!opts.force and opts.ttl_ms > 0) {
+                if (self.last_models_refresh_ms.get(pid)) |last_ms| {
+                    if (now_ms >= last_ms and @as(u64, @intCast(now_ms - last_ms)) < opts.ttl_ms) {
+                        var cached_cnt: usize = 0;
+                        var it = self.ext.config.models.iterator();
+                        while (it.next()) |e| {
+                            if (e.value_ptr.discovered and std.mem.eql(u8, e.value_ptr.provider_id, pid)) {
+                                cached_cnt += 1;
+                            }
+                        }
+                        if (cached_cnt > 0) {
+                            return .{ .discovered_count = cached_cnt, .from_cache = true };
+                        }
+                    }
+                }
+            }
+
+            const is_active = std.mem.eql(u8, pid, self.ext.config.active_provider);
+            const url_src = if (is_active) self.cfg.endpoint_url else p.base_url;
+            const key_src = if (is_active) self.cfg.api_key else p.api_key;
+            eff_url = try l0.dupe(u8, url_src);
+            eff_key = if (key_src.len > 0) try l0.dupe(u8, key_src) else &.{};
+        }
+
+        const models = try llm.fetchModelsWithOptions(self.io, &self.pool_real, l0, eff_url, eff_key, .{
+            .timeout_ms = opts.timeout_ms,
+            .max_attempts = 1,
+            .cancel_flag = opts.cancel_flag,
+        });
         defer llm.freeDiscoveredModels(l0, models);
 
-        self.ext.config.clearDiscoveredModelsForProvider(pid);
-        var current_in_discovered = false;
-        for (models) |m| {
-            if (is_active and std.mem.eql(u8, m.id, self.cfg.model)) current_in_discovered = true;
-            try self.ext.config.upsertDiscoveredModelForProvider(
-                pid,
-                m.id,
-                m.context_window,
-                m.max_output_tokens,
-                m.supports_vision,
-                m.supports_reasoning,
-            );
-        }
+        {
+            self.config_mutex.lockUncancelable(self.io);
+            defer self.config_mutex.unlock(self.io);
 
-        if (is_active) {
-            if (current_in_discovered) {
-                self.syncCapabilitiesFromProfile(true);
-            } else if (models.len > 0 and !self.hasCliModelOverride()) {
-                try self.selectModelForProvider(pid, models[0].id, null, false);
+            if (self.ext.config.getProvider(pid) == null) return error.ProviderNotFound;
+            const is_active = std.mem.eql(u8, pid, self.ext.config.active_provider);
+
+            self.ext.config.clearDiscoveredModelsForProvider(pid);
+            var current_in_discovered = false;
+            for (models) |m| {
+                if (is_active and std.mem.eql(u8, m.id, self.cfg.model)) current_in_discovered = true;
+                try self.ext.config.upsertDiscoveredModelForProvider(
+                    pid,
+                    m.id,
+                    m.context_window,
+                    m.max_output_tokens,
+                    m.supports_vision,
+                    m.supports_reasoning,
+                );
+            }
+
+            if (is_active) {
+                if (current_in_discovered) {
+                    self.syncCapabilitiesFromProfile(true);
+                } else if (models.len > 0 and !self.hasCliModelOverride()) {
+                    try self.selectModelForProviderLocked(pid, models[0].id, null, false);
+                } else {
+                    self.syncCapabilitiesFromProfile(true);
+                }
+            }
+
+            const done_ms: i64 = @intCast(@divTrunc(std.Io.Timestamp.now(self.io, .awake).nanoseconds, std.time.ns_per_ms));
+            if (self.last_models_refresh_ms.getPtr(pid)) |vp| {
+                vp.* = done_ms;
             } else {
-                self.syncCapabilitiesFromProfile(true);
+                const k = try l0.dupe(u8, pid);
+                errdefer l0.free(k);
+                try self.last_models_refresh_ms.put(l0, k, done_ms);
             }
         }
-        return models.len;
+        return .{ .discovered_count = models.len, .from_cache = false };
     }
 
     /// 主动请求 GET {base_url}/models，更新已发现模型与能力列表。
@@ -1523,7 +1835,10 @@ pub const Session = struct {
     }
 
     /// 列出所有可用模型及其能力（owned_transfer，按活跃 Provider 优先排序）。
-    pub fn listModelsJson(self: *const Session, alloc: std.mem.Allocator) ![]u8 {
+    pub fn listModelsJson(self: *Session, alloc: std.mem.Allocator) ![]u8 {
+        self.config_mutex.lockUncancelable(self.io);
+        defer self.config_mutex.unlock(self.io);
+
         var prov_has_discovered: std.StringHashMapUnmanaged(void) = .empty;
         defer prov_has_discovered.deinit(alloc);
         var chk_it = self.ext.config.models.iterator();
@@ -1586,6 +1901,18 @@ pub const Session = struct {
         effort: ?ext_mod.EffortLevel,
         persist: bool,
     ) !void {
+        self.config_mutex.lockUncancelable(self.io);
+        defer self.config_mutex.unlock(self.io);
+        return self.selectModelForProviderLocked(provider_id_opt, model_id, effort, persist);
+    }
+
+    fn selectModelForProviderLocked(
+        self: *Session,
+        provider_id_opt: ?[]const u8,
+        model_id: []const u8,
+        effort: ?ext_mod.EffortLevel,
+        persist: bool,
+    ) !void {
         const l0 = self.allocs.l0;
         const trimmed = std.mem.trim(u8, model_id, " \t\r\n");
         if (trimmed.len == 0) return error.InvalidConfigValue;
@@ -1611,7 +1938,7 @@ pub const Session = struct {
         defer l0.free(model_in_owned);
 
         if (!std.mem.eql(u8, prov_owned, self.ext.config.active_provider)) {
-            try self.selectProvider(prov_owned, false);
+            try self.selectProviderLocked(prov_owned, false);
         }
 
         const resolved_prof = self.ext.config.getModelProfileForProvider(prov_owned, model_in_owned);
@@ -1656,8 +1983,11 @@ pub const Session = struct {
     /// 运行时更新全局配置项并可选持久化（受 V3-Model 5 与策略锁约束），同步更新会话运行态配置。
     pub fn setConfigKey(self: *Session, key: []const u8, value: []const u8, persist: bool) !void {
         const l0 = self.allocs.l0;
+        self.config_mutex.lockUncancelable(self.io);
+        defer self.config_mutex.unlock(self.io);
+
         if (std.mem.eql(u8, key, "provider")) {
-            try self.selectProvider(value, persist);
+            try self.selectProviderLocked(value, persist);
             return;
         }
         try self.ext.config.setKey(key, value, .cli);
@@ -1665,11 +1995,13 @@ pub const Session = struct {
         if (std.mem.eql(u8, key, "model")) {
             if (self.ext.config.getProvider(self.ext.config.active_provider)) |p| {
                 const ep_dup = try l0.dupe(u8, p.base_url);
+                errdefer l0.free(ep_dup);
+                const key_dup = try l0.dupe(u8, p.api_key);
+
                 if (self.owned_endpoint) |old| l0.free(old);
                 self.owned_endpoint = ep_dup;
                 self.cfg.endpoint_url = ep_dup;
 
-                const key_dup = try l0.dupe(u8, p.api_key);
                 if (self.owned_api_key) |old| l0.free(old);
                 self.owned_api_key = key_dup;
                 self.cfg.api_key = key_dup;
@@ -1688,6 +2020,7 @@ pub const Session = struct {
             self.active_effort = if (!self.active_supports_reasoning) .off else self.ext.config.effort;
         } else if (std.mem.eql(u8, key, "llm.endpoint") or std.mem.eql(u8, key, "provider.base_url")) {
             try self.ext.config.upsertProvider(self.ext.config.active_provider, self.ext.config.endpoint, null, null, .cli);
+            invalidateModelRefreshCacheLocked(self, self.ext.config.active_provider);
             const ep_dup = try l0.dupe(u8, self.ext.config.endpoint);
             if (self.owned_endpoint) |old| l0.free(old);
             self.owned_endpoint = ep_dup;
@@ -1695,6 +2028,7 @@ pub const Session = struct {
         } else if (std.mem.eql(u8, key, "llm.api_key") or std.mem.eql(u8, key, "api_key") or std.mem.eql(u8, key, "provider.api_key")) {
             if (self.ext.config.getProvider(self.ext.config.active_provider)) |p| {
                 try self.ext.config.upsertProvider(p.id, p.base_url, self.ext.config.api_key, p.auth, .cli);
+                invalidateModelRefreshCacheLocked(self, p.id);
             }
             const key_dup = try l0.dupe(u8, self.ext.config.api_key);
             if (self.owned_api_key) |old| l0.free(old);
@@ -1739,44 +2073,75 @@ pub const Session = struct {
     /// 向 L1 尾部追加动态运行态注记（如 `<skills_delta>` / `<skill>` / `<plan_mode>`），严禁修改 L0。
     pub fn appendL1TailNote(self: *Session, note: []const u8) !void {
         const l0 = self.allocs.l0;
+        var owned_in_history = false;
+        const role_d = try l0.dupe(u8, "user");
+        errdefer if (!owned_in_history) l0.free(role_d);
+        const content_d = try l0.dupe(u8, note);
+        errdefer if (!owned_in_history) l0.free(content_d);
+
+        self.history_mutex.lockUncancelable(self.io);
+        defer self.history_mutex.unlock(self.io);
         try self.history.append(l0, .{
             .turn_id = self.next_turn_id,
             .step_idx = 0,
             .kind = .system_note,
-            .role = try l0.dupe(u8, "user"),
-            .content = try l0.dupe(u8, note),
+            .role = role_d,
+            .content = content_d,
             .est_tokens = estimateTokens(note),
         });
+        owned_in_history = true;
         try appendSerializedHistoryEntry(&self.segments, l0, &self.history.items[self.history.items.len - 1]);
     }
 
     /// 向 L1 追加一条普通用户消息（供回放、探针与测试使用）。
     pub fn appendUserMessage(self: *Session, text: []const u8) !void {
         const l0 = self.allocs.l0;
+        var owned_in_history = false;
+        const role_d = try l0.dupe(u8, "user");
+        errdefer if (!owned_in_history) l0.free(role_d);
+        const content_d = try l0.dupe(u8, text);
+        errdefer if (!owned_in_history) l0.free(content_d);
+
+        self.history_mutex.lockUncancelable(self.io);
+        defer self.history_mutex.unlock(self.io);
         try self.history.append(l0, .{
             .turn_id = self.next_turn_id,
             .step_idx = 0,
             .kind = .user,
-            .role = try l0.dupe(u8, "user"),
-            .content = try l0.dupe(u8, text),
+            .role = role_d,
+            .content = content_d,
             .est_tokens = estimateTokens(text),
         });
+        owned_in_history = true;
         try appendSerializedHistoryEntry(&self.segments, l0, &self.history.items[self.history.items.len - 1]);
     }
 
     /// 向 L1 追加一条工具观察结果（供剪枝/压缩探针与测试使用）。
     pub fn appendToolObservation(self: *Session, call_id: []const u8, tool_name: []const u8, content: []const u8) !void {
         const l0 = self.allocs.l0;
+        var owned_in_history = false;
+        const role_d = try l0.dupe(u8, "tool");
+        errdefer if (!owned_in_history) l0.free(role_d);
+        const content_d = try l0.dupe(u8, content);
+        errdefer if (!owned_in_history) l0.free(content_d);
+        const cid_d = try l0.dupe(u8, call_id);
+        errdefer if (!owned_in_history) l0.free(cid_d);
+        const tname_d = try l0.dupe(u8, tool_name);
+        errdefer if (!owned_in_history) l0.free(tname_d);
+
+        self.history_mutex.lockUncancelable(self.io);
+        defer self.history_mutex.unlock(self.io);
         try self.history.append(l0, .{
             .turn_id = self.next_turn_id,
             .step_idx = 0,
             .kind = .tool_result,
-            .role = try l0.dupe(u8, "tool"),
-            .content = try l0.dupe(u8, content),
-            .tool_call_id = try l0.dupe(u8, call_id),
-            .tool_name = try l0.dupe(u8, tool_name),
+            .role = role_d,
+            .content = content_d,
+            .tool_call_id = cid_d,
+            .tool_name = tname_d,
             .est_tokens = estimateTokens(content),
         });
+        owned_in_history = true;
         try appendSerializedHistoryEntry(&self.segments, l0, &self.history.items[self.history.items.len - 1]);
     }
 
@@ -1883,6 +2248,7 @@ pub const Session = struct {
         }.lt);
 
         const out_n = @min(effective_limit, files.items.len);
+        const has_more = files.items.len > out_n;
         var w: std.Io.Writer.Allocating = .init(alloc);
         errdefer w.deinit();
         try w.writer.writeAll("{\"files\":[");
@@ -1890,7 +2256,7 @@ pub const Session = struct {
             if (idx > 0) try w.writer.writeByte(',');
             try std.json.Stringify.encodeJsonString(f, .{}, &w.writer);
         }
-        try w.writer.writeAll("]}");
+        try w.writer.print("],\"has_more\":{}}}", .{has_more});
         return w.toOwnedSlice();
     }
 
@@ -2151,15 +2517,19 @@ pub const Session = struct {
         const recs = try store.WalReader.init(wal_path).replayRange(self.io, l0, 1, std.math.maxInt(usize));
         defer store.WalReader.freeReplay(l0, recs);
 
-        for (self.history.items) |*e| freeHistoryEntry(l0, e);
-        self.history.clearRetainingCapacity();
-        self.turn_checkpoints.clearRetainingCapacity();
-        if (self.last_rewound_prompt.len > 0) {
-            l0.free(self.last_rewound_prompt);
-            self.last_rewound_prompt = &.{};
+        {
+            self.history_mutex.lockUncancelable(self.io);
+            defer self.history_mutex.unlock(self.io);
+            for (self.history.items) |*e| freeHistoryEntry(l0, e);
+            self.history.clearRetainingCapacity();
+            self.turn_checkpoints.clearRetainingCapacity();
+            if (self.last_rewound_prompt.len > 0) {
+                l0.free(self.last_rewound_prompt);
+                self.last_rewound_prompt = &.{};
+            }
+            self.segments.deinit(l0);
+            self.segments = mem_mod.SegmentStore.init();
         }
-        self.segments.deinit(l0);
-        self.segments = mem_mod.SegmentStore.init();
 
         var last_seq: u64 = 0;
         var max_turn: u64 = 0;
@@ -2174,6 +2544,12 @@ pub const Session = struct {
         const active_idxs = try store.computeActiveWalRecordIndices(l0, recs, std.math.maxInt(u64));
         defer l0.free(active_idxs);
 
+        const default_keep_recent = blk: {
+            self.config_mutex.lockUncancelable(self.io);
+            defer self.config_mutex.unlock(self.io);
+            break :blk self.cfg.keep_recent_tokens;
+        };
+
         for (active_idxs) |ridx| {
             const rec = recs[ridx];
             if (rec.payload_json.len <= 2) continue;
@@ -2187,29 +2563,49 @@ pub const Session = struct {
                 .turn_accepted => {
                     const prompt = if (obj.get("prompt")) |pv| if (pv == .string) pv.string else "" else "";
                     if (prompt.len == 0) continue;
+                    var owned_in_history = false;
+                    const role_d = try l0.dupe(u8, "user");
+                    errdefer if (!owned_in_history) l0.free(role_d);
+                    const content_d = try l0.dupe(u8, prompt);
+                    errdefer if (!owned_in_history) l0.free(content_d);
+
+                    self.history_mutex.lockUncancelable(self.io);
+                    defer self.history_mutex.unlock(self.io);
                     try self.history.append(l0, .{
                         .turn_id = rec.turn_id,
                         .step_idx = rec.step_idx,
                         .kind = .user,
-                        .role = try l0.dupe(u8, "user"),
-                        .content = try l0.dupe(u8, prompt),
+                        .role = role_d,
+                        .content = content_d,
                         .est_tokens = estimateTokens(prompt),
                     });
+                    owned_in_history = true;
                     try appendSerializedHistoryEntry(&self.segments, l0, &self.history.items[self.history.items.len - 1]);
                 },
                 .step_assistant => {
                     const content = if (obj.get("content")) |cv| if (cv == .string) cv.string else "" else "";
                     const tc_json = if (obj.get("tool_calls_json")) |tv| if (tv == .string) tv.string else "" else "";
                     if (content.len == 0 and tc_json.len == 0) continue;
+                    var owned_in_history = false;
+                    const role_d = try l0.dupe(u8, "assistant");
+                    errdefer if (!owned_in_history) l0.free(role_d);
+                    const content_d = try l0.dupe(u8, content);
+                    errdefer if (!owned_in_history) l0.free(content_d);
+                    const tc_d: []u8 = if (tc_json.len > 0) try l0.dupe(u8, tc_json) else &.{};
+                    errdefer if (!owned_in_history and tc_d.len > 0) l0.free(tc_d);
+
+                    self.history_mutex.lockUncancelable(self.io);
+                    defer self.history_mutex.unlock(self.io);
                     try self.history.append(l0, .{
                         .turn_id = rec.turn_id,
                         .step_idx = rec.step_idx,
                         .kind = .assistant,
-                        .role = try l0.dupe(u8, "assistant"),
-                        .content = try l0.dupe(u8, content),
-                        .tool_calls_json = if (tc_json.len > 0) try l0.dupe(u8, tc_json) else &.{},
+                        .role = role_d,
+                        .content = content_d,
+                        .tool_calls_json = tc_d,
                         .est_tokens = estimateTokens(content) + estimateTokens(tc_json),
                     });
+                    owned_in_history = true;
                     try appendSerializedHistoryEntry(&self.segments, l0, &self.history.items[self.history.items.len - 1]);
                 },
                 .tool_committed => {
@@ -2224,9 +2620,13 @@ pub const Session = struct {
                     const cseq: u64 = if (obj.get("compaction_seq")) |sv| if (sv == .integer and sv.integer >= 0) @intCast(sv.integer) else 0 else 0;
                     const blob_id: u64 = if (obj.get("blob_id")) |bv| if (bv == .integer and bv.integer >= 0) @intCast(bv.integer) else 0 else 0;
                     const kept_count_opt: ?usize = if (obj.get("kept_count")) |kv| if (kv == .integer and kv.integer >= 0) @intCast(kv.integer) else null else null;
-                    const kept_tok_raw: u64 = if (obj.get("kept_recent_tokens")) |kv| if (kv == .integer and kv.integer >= 0) @intCast(kv.integer) else self.cfg.keep_recent_tokens else self.cfg.keep_recent_tokens;
+                    const kept_tok_raw: u64 = if (obj.get("kept_recent_tokens")) |kv| if (kv == .integer and kv.integer >= 0) @intCast(kv.integer) else default_keep_recent else default_keep_recent;
                     const kept_tok: u32 = @intCast(@min(kept_tok_raw, std.math.maxInt(u32)));
-                    self.compaction_count = @max(self.compaction_count, @as(u32, @intCast(@min(cseq, std.math.maxInt(u32)))));
+                    {
+                        self.history_mutex.lockUncancelable(self.io);
+                        self.compaction_count = @max(self.compaction_count, @as(u32, @intCast(@min(cseq, std.math.maxInt(u32)))));
+                        self.history_mutex.unlock(self.io);
+                    }
 
                     if (blob_id > 0 and self.blobs.root_dir.len > 0) {
                         if (self.blobs.readImmutable(self.io, l0, blob_id) catch null) |handoff| {
@@ -2238,6 +2638,9 @@ pub const Session = struct {
                             }
                             const handoff_role = try l0.dupe(u8, "user");
                             errdefer if (owns_handoff) l0.free(handoff_role);
+
+                            self.history_mutex.lockUncancelable(self.io);
+                            defer self.history_mutex.unlock(self.io);
 
                             var cut_idx = if (kept_count_opt) |kc|
                                 self.history.items.len -| kc
@@ -2290,19 +2693,34 @@ pub const Session = struct {
             }
         }
 
-        self.last_prompt_tokens = 0;
-        self.last_cached_tokens = 0;
-        self.last_cache_n = 0;
-        self.session_total_tokens = 0;
-        self.branch_generation = bg;
+        {
+            self.history_mutex.lockUncancelable(self.io);
+            defer self.history_mutex.unlock(self.io);
+            self.last_prompt_tokens = 0;
+            self.last_cached_tokens = 0;
+            self.last_cache_n = 0;
+            self.session_total_tokens = 0;
+            self.branch_generation = bg;
+        }
         self.next_turn_id = max_turn + 1;
         return last_seq;
     }
 
     pub fn switchToWal(self: *Session, target_wal_path: []const u8) !void {
-        const l0 = self.allocs.l0;
-        self.state_op_mutex.lockUncancelable(self.io);
+        if (!self.state_op_mutex.tryLock()) return error.SessionBusy;
         defer self.state_op_mutex.unlock(self.io);
+        return self.switchToWalLocked(target_wal_path);
+    }
+
+    pub fn switchToWalAndExportTranscriptJson(self: *Session, target_wal_path: []const u8, alloc: std.mem.Allocator) ![]u8 {
+        if (!self.state_op_mutex.tryLock()) return error.SessionBusy;
+        defer self.state_op_mutex.unlock(self.io);
+        try self.switchToWalLocked(target_wal_path);
+        return self.exportTranscriptJsonLocked(alloc);
+    }
+
+    fn switchToWalLocked(self: *Session, target_wal_path: []const u8) !void {
+        const l0 = self.allocs.l0;
 
         if (self.active_wal_path.len > 0 and std.mem.eql(u8, self.active_wal_path, target_wal_path)) {
             resetPerSessionRuntimeState(self);
@@ -2350,29 +2768,33 @@ pub const Session = struct {
 
     pub fn startNewSessionWal(self: *Session) !void {
         const l0 = self.allocs.l0;
-        self.state_op_mutex.lockUncancelable(self.io);
+        if (!self.state_op_mutex.tryLock()) return error.SessionBusy;
         defer self.state_op_mutex.unlock(self.io);
 
         const old_empty = (self.auto_remove_empty_wal and self.history.items.len == 0 and self.next_turn_id == 1 and self.active_wal_path.len > 0);
         const old_path = self.active_wal_path;
 
-        for (self.history.items) |*e| freeHistoryEntry(l0, e);
-        self.history.clearRetainingCapacity();
-        self.turn_checkpoints.clearRetainingCapacity();
-        if (self.last_rewound_prompt.len > 0) {
-            l0.free(self.last_rewound_prompt);
-            self.last_rewound_prompt = &.{};
-        }
-        self.segments.deinit(l0);
-        self.segments = mem_mod.SegmentStore.init();
-        resetPerSessionRuntimeState(self);
-        self.next_turn_id = 1;
-        self.branch_generation = 0;
+        {
+            self.history_mutex.lockUncancelable(self.io);
+            defer self.history_mutex.unlock(self.io);
+            for (self.history.items) |*e| freeHistoryEntry(l0, e);
+            self.history.clearRetainingCapacity();
+            self.turn_checkpoints.clearRetainingCapacity();
+            if (self.last_rewound_prompt.len > 0) {
+                l0.free(self.last_rewound_prompt);
+                self.last_rewound_prompt = &.{};
+            }
+            self.segments.deinit(l0);
+            self.segments = mem_mod.SegmentStore.init();
+            self.next_turn_id = 1;
+            self.branch_generation = 0;
 
-        self.last_prompt_tokens = 0;
-        self.last_cached_tokens = 0;
-        self.last_cache_n = 0;
-        self.session_total_tokens = 0;
+            self.last_prompt_tokens = 0;
+            self.last_cached_tokens = 0;
+            self.last_cache_n = 0;
+            self.session_total_tokens = 0;
+        }
+        resetPerSessionRuntimeState(self);
 
         if (self.sessions_dir_owned.len == 0) return;
 
@@ -2410,7 +2832,7 @@ pub const Session = struct {
 
     /// 导出全部可回退检查点 JSON（覆盖 turn 0 与 turn_checkpoints），返回 owned_transfer 切片。
     pub fn exportTurnCheckpointsJson(self: *Session, alloc: std.mem.Allocator) ![]u8 {
-        try self.state_op_mutex.lock(self.io);
+        if (!self.state_op_mutex.tryLock()) return error.SessionBusy;
         defer self.state_op_mutex.unlock(self.io);
 
         var w: std.Io.Writer.Allocating = .init(alloc);
@@ -2458,7 +2880,7 @@ pub const Session = struct {
 
     /// 导出当前历史消息数组 JSON（与 exportTranscriptJson 的 messages 字段格式完全一致），返回 owned_transfer 切片。
     pub fn exportTranscriptMessagesJson(self: *Session, alloc: std.mem.Allocator) ![]u8 {
-        try self.state_op_mutex.lock(self.io);
+        if (!self.state_op_mutex.tryLock()) return error.SessionBusy;
         defer self.state_op_mutex.unlock(self.io);
 
         var w: std.Io.Writer.Allocating = .init(alloc);
@@ -2468,9 +2890,12 @@ pub const Session = struct {
     }
 
     pub fn exportTranscriptJson(self: *Session, alloc: std.mem.Allocator) ![]u8 {
-        try self.state_op_mutex.lock(self.io);
+        if (!self.state_op_mutex.tryLock()) return error.SessionBusy;
         defer self.state_op_mutex.unlock(self.io);
+        return self.exportTranscriptJsonLocked(alloc);
+    }
 
+    fn exportTranscriptJsonLocked(self: *Session, alloc: std.mem.Allocator) ![]u8 {
         var w: std.Io.Writer.Allocating = .init(alloc);
         errdefer w.deinit();
 
@@ -2495,8 +2920,12 @@ pub const Session = struct {
 
 fn resetPerSessionRuntimeState(self: *Session) void {
     const l0 = self.allocs.l0;
-    for (self.unknown_calls.items) |cid| l0.free(cid);
-    self.unknown_calls.clearRetainingCapacity();
+    {
+        self.history_mutex.lockUncancelable(self.io);
+        defer self.history_mutex.unlock(self.io);
+        for (self.unknown_calls.items) |cid| l0.free(cid);
+        self.unknown_calls.clearRetainingCapacity();
+    }
     for (self.unknown_meta.items) |m| l0.free(m.call_id);
     self.unknown_meta.clearRetainingCapacity();
     for (self.active_skills.items) |sk| l0.free(sk);
@@ -2513,7 +2942,13 @@ fn populateUnknownCallsFromWal(self: *Session, wal_path: []const u8, summary: *c
     const all_recs = try store.WalReader.init(wal_path).replayRange(self.io, l0, 1, std.math.maxInt(usize));
     defer store.WalReader.freeReplay(l0, all_recs);
     for (summary.unknown_calls) |cid| {
-        try self.unknown_calls.append(l0, try l0.dupe(u8, cid));
+        const cid_dup = try l0.dupe(u8, cid);
+        {
+            self.history_mutex.lockUncancelable(self.io);
+            defer self.history_mutex.unlock(self.io);
+            errdefer l0.free(cid_dup);
+            try self.unknown_calls.append(l0, cid_dup);
+        }
         var matched_meta: UnknownCallMeta = .{
             .branch_generation = self.branch_generation,
             .turn_id = self.next_turn_id,
@@ -3043,13 +3478,14 @@ fn emitEvent(self: *Session, payload: EventPayload) !void {
         else => payload,
     };
 
+    const bg = self.getBranchGeneration();
     try self.mutex.lock(self.io);
     defer self.mutex.unlock(self.io);
     const seq = self.next_seq;
     self.next_seq += 1;
     try self.events.append(l0, .{
         .seq = seq,
-        .branch_generation = self.branch_generation,
+        .branch_generation = bg,
         .payload = copied,
     });
 }
@@ -3398,7 +3834,7 @@ fn classifyToolPermission(
     tool_name: []const u8,
     args_json: []const u8,
 ) PermissionVerdict {
-    const perm = self.ext.config.permission_mode;
+    const perm = getPermissionMode(self);
 
     // 1. Always allow read-only tools across ask / auto / full-access
     if (isPureReadOnlyBuiltin(tool_name) or std.mem.eql(u8, tool_name, "todo")) {
@@ -3506,7 +3942,7 @@ fn awaitInteractiveApproval(
         .preview_json = preview_json,
     } });
 
-    if (!self.cfg.interactive_mode) {
+    if (!isInteractiveMode(self)) {
         self.interact_mutex.lockUncancelable(self.io);
         if (self.pending_approval_id == aid) {
             self.pending_approval_id = null;
@@ -3594,7 +4030,7 @@ fn handleAskUserQuestionTool(
     const options_json = opts_writer.written();
 
     var final_answer: []const u8 = "Interactive user prompt is unavailable in headless mode; proceed with your best judgment.";
-    if (self.cfg.interactive_mode) {
+    if (isInteractiveMode(self)) {
         self.interact_mutex.lockUncancelable(self.io);
         const qnum = self.next_question_id;
         self.next_question_id += 1;
@@ -4123,9 +4559,11 @@ fn runModelStep(
     const attempt_id = self.next_attempt_id;
     self.next_attempt_id += 1;
 
+    const cfg_snap = try snapshotRuntimeConfig(self, l2);
+
     var hdr_w: std.Io.Writer.Allocating = .init(l2);
     try hdr_w.writer.writeAll("{\"model\":");
-    try std.json.Stringify.encodeJsonString(self.cfg.model, .{}, &hdr_w.writer);
+    try std.json.Stringify.encodeJsonString(cfg_snap.model, .{}, &hdr_w.writer);
     try hdr_w.writer.writeAll(",\"messages\":[{\"role\":\"system\",\"content\":");
     try std.json.Stringify.encodeJsonString(self.l0_system_prompt, .{}, &hdr_w.writer);
     try hdr_w.writer.writeAll("},");
@@ -4134,7 +4572,7 @@ fn runModelStep(
     for (self.segments.segs.items) |seg| {
         try send_parts.append(l2, .{ .raw_json = seg.buf[0..seg.len] });
     }
-    const tail_json = try buildChatTailJson(l2, self);
+    const tail_json = try buildChatTailJsonFromSnap(l2, cfg_snap);
     var http_err_detail: []u8 = &.{};
 
     const stats = llm.streamChat(
@@ -4143,8 +4581,8 @@ fn runModelStep(
         l2,
         &self.frame_buf,
         .{
-            .endpoint_url = self.cfg.endpoint_url,
-            .api_key = self.cfg.api_key,
+            .endpoint_url = cfg_snap.endpoint_url,
+            .api_key = cfg_snap.api_key,
             .header_json = hdr_w.written(),
             .parts = send_parts.items,
             .tools_json = self.l0_tools_json,
@@ -4189,9 +4627,13 @@ fn runModelStep(
             @as(f64, @floatFromInt(ms));
     }
 
-    if (out_stats.usage.prompt_tokens > 0) self.last_prompt_tokens = out_stats.usage.prompt_tokens;
-    if (out_stats.usage.cached_tokens > 0) self.last_cached_tokens = out_stats.usage.cached_tokens;
-    if (out_stats.usage.cache_n > 0) self.last_cache_n = out_stats.usage.cache_n;
+    {
+        self.history_mutex.lockUncancelable(self.io);
+        defer self.history_mutex.unlock(self.io);
+        if (out_stats.usage.prompt_tokens > 0) self.last_prompt_tokens = out_stats.usage.prompt_tokens;
+        if (out_stats.usage.cached_tokens > 0) self.last_cached_tokens = out_stats.usage.cached_tokens;
+        if (out_stats.usage.cache_n > 0) self.last_cache_n = out_stats.usage.cache_n;
+    }
     self.session_total_tokens += out_stats.usage.prompt_tokens + out_stats.usage.completion_tokens;
     try emitEvent(self, .{ .turn_stats = out_stats });
 
@@ -4203,14 +4645,18 @@ fn runModelStep(
 
     const l0 = self.allocs.l0;
     // 序列化助手消息并写入 history + L1 SegmentStore（原子移交所有权，防止后续 WAL 失败触发双重释放）
-    const asst_entry = blk: {
-        const tc_json = try serializeToolCallsArray(l0, step_ctx.calls.items);
-        errdefer if (tc_json.len > 0) l0.free(tc_json);
-        const assistant_text = try l0.dupe(u8, step_ctx.text.items);
-        errdefer l0.free(assistant_text);
-        const asst_role = try l0.dupe(u8, "assistant");
-        errdefer l0.free(asst_role);
+    var owned_in_history = false;
+    const tc_json = try serializeToolCallsArray(l0, step_ctx.calls.items);
+    errdefer if (!owned_in_history and tc_json.len > 0) l0.free(tc_json);
+    const assistant_text = try l0.dupe(u8, step_ctx.text.items);
+    errdefer if (!owned_in_history) l0.free(assistant_text);
+    const asst_role = try l0.dupe(u8, "assistant");
+    errdefer if (!owned_in_history) l0.free(asst_role);
 
+    const asst_payload = try makeStepAssistantPayload(l2, assistant_text, tc_json);
+    {
+        self.history_mutex.lockUncancelable(self.io);
+        defer self.history_mutex.unlock(self.io);
         try self.history.append(l0, .{
             .turn_id = turn_id,
             .step_idx = step_idx,
@@ -4220,12 +4666,12 @@ fn runModelStep(
             .tool_calls_json = tc_json,
             .est_tokens = estimateTokens(assistant_text) + estimateTokens(tc_json),
         });
-        break :blk &self.history.items[self.history.items.len - 1];
-    };
-    try appendSerializedHistoryEntry(&self.segments, l0, asst_entry);
+        owned_in_history = true;
+        try appendSerializedHistoryEntry(&self.segments, l0, &self.history.items[self.history.items.len - 1]);
+    }
     return .{
         .eff_attempt = stats.attempt_id,
-        .step_asst_payload = try makeStepAssistantPayload(l2, asst_entry.content, asst_entry.tool_calls_json),
+        .step_asst_payload = asst_payload,
     };
 }
 
@@ -4482,7 +4928,7 @@ fn resolveGuardrailGate(
     abort_err_msg: ?[]const u8,
     emitted_done: *bool,
 ) !bool {
-    if (self.cfg.interactive_mode) {
+    if (isInteractiveMode(self)) {
         const wait_res = try awaitInteractiveApproval(self, l2, gate_name, "{}", true, reason);
         if (wait_res.allowed) return true;
         if (wait_res.note.len > 0) {
@@ -4549,11 +4995,11 @@ fn evaluateStepGuardrails(
         if (!try resolveGuardrailGate(self, l2, turn_id, "budget_limit", "token budget reached; allow (+50% budget) or deny to stop", "budget_tokens_exceeded", emitted_done)) {
             return .aborted;
         }
-        effective_budget_tokens.* += @max(@as(u64, 50_000), self.cfg.max_budget_tokens / 2);
+        effective_budget_tokens.* += @max(@as(u64, 50_000), getMaxBudgetTokens(self) / 2);
     }
 
     // 交互式步数 checkpoint：触达上限前询问继续 (+50 步) / steer 纠偏 / 停止，不粗暴丢弃进行中的上下文
-    if (step_idx + 1 >= effective_max_steps.* and self.cfg.interactive_mode) {
+    if (step_idx + 1 >= effective_max_steps.* and isInteractiveMode(self)) {
         if (!try resolveGuardrailGate(self, l2, turn_id, "step_checkpoint", "reached step checkpoint; allow (+50 steps) or deny to stop", null, emitted_done)) {
             return .break_max_steps;
         }
@@ -4566,6 +5012,8 @@ fn evaluateStepGuardrails(
 fn executeTurn(self: *Session, prompt: []const u8, emitted_done: *bool) !void {
     try self.state_op_mutex.lock(self.io);
     defer self.state_op_mutex.unlock(self.io);
+    self.turn_active.store(true, .release);
+    defer self.turn_active.store(false, .release);
 
     const l0 = self.allocs.l0;
     const turn_id = self.next_turn_id;
@@ -4590,21 +5038,41 @@ fn executeTurn(self: *Session, prompt: []const u8, emitted_done: *bool) !void {
     };
 
     // 将用户消息写入 history 与 L1 SegmentStore
-    try self.history.append(l0, .{
-        .turn_id = turn_id,
-        .step_idx = 0,
-        .kind = .user,
-        .role = try l0.dupe(u8, "user"),
-        .content = try l0.dupe(u8, prompt),
-        .est_tokens = estimateTokens(prompt),
-    });
-    try appendSerializedHistoryEntry(&self.segments, l0, &self.history.items[self.history.items.len - 1]);
+    {
+        var owned_in_history = false;
+        const role_d = try l0.dupe(u8, "user");
+        errdefer if (!owned_in_history) l0.free(role_d);
+        const content_d = try l0.dupe(u8, prompt);
+        errdefer if (!owned_in_history) l0.free(content_d);
+
+        self.history_mutex.lockUncancelable(self.io);
+        defer self.history_mutex.unlock(self.io);
+        try self.history.append(l0, .{
+            .turn_id = turn_id,
+            .step_idx = 0,
+            .kind = .user,
+            .role = role_d,
+            .content = content_d,
+            .est_tokens = estimateTokens(prompt),
+        });
+        owned_in_history = true;
+        try appendSerializedHistoryEntry(&self.segments, l0, &self.history.items[self.history.items.len - 1]);
+    }
     try expandAtReferences(self, prompt);
+
+    const init_cfg = blk: {
+        self.config_mutex.lockUncancelable(self.io);
+        defer self.config_mutex.unlock(self.io);
+        break :blk .{
+            .max_steps_per_turn = self.cfg.max_steps_per_turn,
+            .max_budget_tokens = self.cfg.max_budget_tokens,
+        };
+    };
 
     var consecutive_malformed: u32 = 0;
     var loop_guard: LoopGuard = .{};
-    var effective_max_steps: u32 = self.cfg.max_steps_per_turn;
-    var effective_budget_tokens: u64 = self.cfg.max_budget_tokens;
+    var effective_max_steps: u32 = init_cfg.max_steps_per_turn;
+    var effective_budget_tokens: u64 = init_cfg.max_budget_tokens;
 
     var step_idx: u32 = 0;
     while (step_idx < effective_max_steps) : (step_idx += 1) {
@@ -4620,7 +5088,12 @@ fn executeTurn(self: *Session, prompt: []const u8, emitted_done: *bool) !void {
         }
 
         // 两阶段上下文治理：正常 <80% 零开销零改动
-        if (self.cfg.compaction_enabled and self.history.items.len > 0) {
+        const compaction_enabled = blk: {
+            self.config_mutex.lockUncancelable(self.io);
+            defer self.config_mutex.unlock(self.io);
+            break :blk self.cfg.compaction_enabled;
+        };
+        if (compaction_enabled and self.history.items.len > 0) {
             const prune_res = try self.pruneObservationsIfNeeded();
             if (prune_res.triggered and prune_res.needs_stage_b) {
                 _ = self.compactSessionLocked("") catch {};
@@ -4714,32 +5187,122 @@ fn compareModelProfileWithActive(active_provider: []const u8, a: ext_mod.ModelPr
     return std.mem.order(u8, a.alias, b.alias) == .lt;
 }
 
-fn buildChatTailJson(l2: std.mem.Allocator, self: *const Session) ![]u8 {
+const RuntimeConfigSnapshot = struct {
+    endpoint_url: []const u8,
+    api_key: []const u8,
+    model: []const u8,
+    context_window: u32,
+    reserve_tokens: u32,
+    keep_recent_tokens: u32,
+    compaction_enabled: bool,
+    max_tokens_output: u32,
+    active_effort: ext_mod.EffortLevel,
+    active_max_output_tokens: u32,
+    active_supports_vision: bool,
+    active_supports_reasoning: bool,
+    reasoning_effort: ?[]const u8,
+    enable_thinking: ?bool,
+    preserve_thinking: ?bool,
+};
+
+fn snapshotRuntimeConfig(self: *Session, alloc: std.mem.Allocator) !RuntimeConfigSnapshot {
+    self.config_mutex.lockUncancelable(self.io);
+    defer self.config_mutex.unlock(self.io);
+    const ep = try alloc.dupe(u8, self.cfg.endpoint_url);
+    const ak = if (self.cfg.api_key.len > 0) try alloc.dupe(u8, self.cfg.api_key) else @as([]const u8, "");
+    const md = try alloc.dupe(u8, self.cfg.model);
+    const re: ?[]const u8 = if (self.cfg.reasoning_effort) |r| try alloc.dupe(u8, r) else null;
+    return .{
+        .endpoint_url = ep,
+        .api_key = ak,
+        .model = md,
+        .context_window = self.cfg.context_window,
+        .reserve_tokens = self.cfg.reserve_tokens,
+        .keep_recent_tokens = self.cfg.keep_recent_tokens,
+        .compaction_enabled = self.cfg.compaction_enabled,
+        .max_tokens_output = self.cfg.max_tokens_output,
+        .active_effort = self.active_effort,
+        .active_max_output_tokens = self.active_max_output_tokens,
+        .active_supports_vision = self.active_supports_vision,
+        .active_supports_reasoning = self.active_supports_reasoning,
+        .reasoning_effort = re,
+        .enable_thinking = self.cfg.enable_thinking,
+        .preserve_thinking = self.cfg.preserve_thinking,
+    };
+}
+
+fn invalidateModelRefreshCacheLocked(self: *Session, pid: []const u8) void {
+    if (self.last_models_refresh_ms.fetchRemove(pid)) |kv| {
+        self.allocs.l0.free(kv.key);
+    }
+}
+
+fn getPermissionMode(self: *Session) ext_mod.PermissionMode {
+    self.config_mutex.lockUncancelable(self.io);
+    defer self.config_mutex.unlock(self.io);
+    return self.ext.config.permission_mode;
+}
+
+fn isInteractiveMode(self: *Session) bool {
+    self.config_mutex.lockUncancelable(self.io);
+    defer self.config_mutex.unlock(self.io);
+    return self.cfg.interactive_mode;
+}
+
+fn getMaxBudgetTokens(self: *Session) u64 {
+    self.config_mutex.lockUncancelable(self.io);
+    defer self.config_mutex.unlock(self.io);
+    return self.cfg.max_budget_tokens;
+}
+
+fn buildChatTailJsonFromSnap(l2: std.mem.Allocator, snap: RuntimeConfigSnapshot) ![]u8 {
+    return buildChatTailJsonFromFields(
+        l2,
+        snap.max_tokens_output,
+        snap.active_max_output_tokens,
+        snap.active_supports_reasoning,
+        snap.active_effort,
+        snap.reasoning_effort,
+        snap.enable_thinking,
+        snap.preserve_thinking,
+    );
+}
+
+fn buildChatTailJsonFromFields(
+    l2: std.mem.Allocator,
+    max_tokens_output: u32,
+    active_max_output_tokens: u32,
+    active_supports_reasoning: bool,
+    active_effort: ext_mod.EffortLevel,
+    reasoning_effort: ?[]const u8,
+    enable_thinking: ?bool,
+    preserve_thinking: ?bool,
+) ![]u8 {
     var w: std.Io.Writer.Allocating = .init(l2);
-    const eff_max_tokens = @min(self.cfg.max_tokens_output, @max(@as(u32, 1), self.active_max_output_tokens));
+    const eff_max_tokens = @min(max_tokens_output, @max(@as(u32, 1), active_max_output_tokens));
     try w.writer.print(",\"max_tokens\":{d}", .{eff_max_tokens});
 
-    const reasoning_active = self.active_supports_reasoning and self.active_effort != .off;
+    const reasoning_active = active_supports_reasoning and active_effort != .off;
     const eff_opt: ?[]const u8 = if (!reasoning_active)
         null
-    else if (self.cfg.reasoning_effort) |explicit_eff|
+    else if (reasoning_effort) |explicit_eff|
         if (std.mem.eql(u8, explicit_eff, "off")) null else explicit_eff
     else
-        @tagName(self.active_effort);
+        @tagName(active_effort);
 
     if (eff_opt) |eff| {
         try w.writer.writeAll(",\"reasoning_effort\":");
         try std.json.Stringify.encodeJsonString(eff, .{}, &w.writer);
     }
-    const emit_thinking = reasoning_active and (self.cfg.enable_thinking != null or self.cfg.preserve_thinking != null);
+    const emit_thinking = reasoning_active and (enable_thinking != null or preserve_thinking != null);
     if (emit_thinking) {
         try w.writer.writeAll(",\"chat_template_kwargs\":{");
         var first = true;
-        if (self.cfg.enable_thinking) |et| {
+        if (enable_thinking) |et| {
             try w.writer.print("\"enable_thinking\":{}", .{et});
             first = false;
         }
-        if (self.cfg.preserve_thinking) |pt| {
+        if (preserve_thinking) |pt| {
             if (!first) try w.writer.writeByte(',');
             try w.writer.print("\"preserve_thinking\":{}", .{pt});
         }
@@ -4747,6 +5310,19 @@ fn buildChatTailJson(l2: std.mem.Allocator, self: *const Session) ![]u8 {
     }
     try w.writer.writeAll(",\"stream\":true,\"stream_options\":{\"include_usage\":true}}");
     return w.toOwnedSlice();
+}
+
+fn buildChatTailJson(l2: std.mem.Allocator, self: *const Session) ![]u8 {
+    return buildChatTailJsonFromFields(
+        l2,
+        self.cfg.max_tokens_output,
+        self.active_max_output_tokens,
+        self.active_supports_reasoning,
+        self.active_effort,
+        self.cfg.reasoning_effort,
+        self.cfg.enable_thinking,
+        self.cfg.preserve_thinking,
+    );
 }
 
 fn appendToolHistoryAndSegmentWithSummary(
@@ -4760,18 +5336,33 @@ fn appendToolHistoryAndSegmentWithSummary(
     content: []const u8,
 ) !void {
     const l0 = self.allocs.l0;
+    var owned_in_history = false;
+    const role_d = try l0.dupe(u8, "tool");
+    errdefer if (!owned_in_history) l0.free(role_d);
+    const content_d = try l0.dupe(u8, content);
+    errdefer if (!owned_in_history) l0.free(content_d);
+    const cid_d = try l0.dupe(u8, call_id);
+    errdefer if (!owned_in_history) l0.free(cid_d);
+    const tname_d = try l0.dupe(u8, tool_name);
+    errdefer if (!owned_in_history) l0.free(tname_d);
+    const sum_d: []u8 = if (args_summary.len > 0) try l0.dupe(u8, args_summary) else &.{};
+    errdefer if (!owned_in_history and sum_d.len > 0) l0.free(sum_d);
+
+    self.history_mutex.lockUncancelable(self.io);
+    defer self.history_mutex.unlock(self.io);
     try self.history.append(l0, .{
         .turn_id = turn_id,
         .step_idx = step_idx,
         .kind = .tool_result,
-        .role = try l0.dupe(u8, "tool"),
-        .content = try l0.dupe(u8, content),
-        .tool_call_id = try l0.dupe(u8, call_id),
-        .tool_name = try l0.dupe(u8, tool_name),
-        .tool_args_summary = if (args_summary.len > 0) try l0.dupe(u8, args_summary) else &.{},
+        .role = role_d,
+        .content = content_d,
+        .tool_call_id = cid_d,
+        .tool_name = tname_d,
+        .tool_args_summary = sum_d,
         .tool_is_error = is_error,
         .est_tokens = estimateTokens(content),
     });
+    owned_in_history = true;
     try appendSerializedHistoryEntry(&self.segments, l0, &self.history.items[self.history.items.len - 1]);
 }
 
@@ -4980,6 +5571,8 @@ fn repairHistoryToolPairing(self: *Session) !void {
         return;
     }
 
+    self.history_mutex.lockUncancelable(self.io);
+    defer self.history_mutex.unlock(self.io);
     for (self.history.items) |*e| freeHistoryEntry(l0, e);
     self.history.deinit(l0);
     self.history = repaired;
@@ -5017,9 +5610,9 @@ const CompactionSplitPlan = struct {
     mode: CompactMode,
 };
 
-fn computeCompactionSplit(self: *const Session) CompactionSplitPlan {
+fn computeCompactionSplit(self: *const Session, keep_recent_tokens: u32) CompactionSplitPlan {
     const items = self.history.items;
-    var cut_idx = computeKeepRecentCutIndex(items, self.cfg.keep_recent_tokens);
+    var cut_idx = computeKeepRecentCutIndex(items, keep_recent_tokens);
     // 手动 /compact 在短会话上全量归档
     if (cut_idx == 0 and items.len > 0) {
         cut_idx = items.len;
@@ -7851,4 +8444,68 @@ test "P1 setConfigKey syncs runtime, tool_is_error round-trips WAL, compaction_c
     defer gpa.free(msgs_json);
     try std.testing.expect(std.mem.indexOf(u8, msgs_json, "\"is_error\":true") != null);
     try std.testing.expect(std.mem.indexOf(u8, msgs_json, "old dropped") == null);
+}
+
+test "P0-03 P0-05 P1-12: SessionBusy non-blocking tryLock, config snapshot isolation, context_stats non-blocking, and workspace has_more" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const ws = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "ws_p0" });
+    defer gpa.free(ws);
+    try std.Io.Dir.cwd().createDirPath(io, ws);
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws_p0/a.zig", .data = "const a = 1;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws_p0/b.zig", .data = "const b = 2;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws_p0/c.zig", .data = "const c = 3;\n" });
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, ws, .{ .global_dir = ws });
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const sess = try Session.create(&allocs, io, .{
+        .endpoint_url = "http://127.0.0.1:1/v1",
+        .model = "mock-a",
+    }, &ext, &reg);
+    defer sess.deinit();
+
+    // 1. P1-12: workspace/files has_more flag
+    const lim_json = try sess.listWorkspaceFilesJson(gpa, "", 2);
+    defer gpa.free(lim_json);
+    try std.testing.expect(std.mem.indexOf(u8, lim_json, "\"has_more\":true") != null);
+
+    const all_json = try sess.listWorkspaceFilesJson(gpa, "", 16);
+    defer gpa.free(all_json);
+    try std.testing.expect(std.mem.indexOf(u8, all_json, "\"has_more\":false") != null);
+
+    // 2. P0-05: snapshotRuntimeConfig creates immutable copy before setConfigKey mutates owned_model/endpoint/api_key
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const snap = try snapshotRuntimeConfig(sess, arena_state.allocator());
+    try sess.setConfigKey("model", "mock-b", false);
+    try sess.setConfigKey("llm.endpoint", "http://127.0.0.1:2/v1", false);
+    try sess.setConfigKey("llm.api_key", "sk-new-secret", false);
+    try std.testing.expectEqualStrings("mock-a", snap.model);
+    try std.testing.expectEqualStrings("http://127.0.0.1:1/v1", snap.endpoint_url);
+    try std.testing.expectEqualStrings("", snap.api_key);
+
+    // 3. P0-03 & P0-05: when state_op_mutex is held, state mutations return SessionBusy without blocking,
+    // while getContextStats and exportConfigJson succeed without acquiring state_op_mutex.
+    try sess.appendUserMessage("active turn seed");
+    try sess.state_op_mutex.lock(io);
+    defer sess.state_op_mutex.unlock(io);
+
+    try std.testing.expectError(error.SessionBusy, sess.compactSession(""));
+    try std.testing.expectError(error.SessionBusy, sess.switchToWal("/tmp/nonexistent.wal"));
+    try std.testing.expectError(error.SessionBusy, sess.startNewSessionWal());
+    try std.testing.expectError(error.SessionBusy, sess.exportTurnCheckpointsJson(gpa));
+
+    const cs = sess.getContextStats();
+    try std.testing.expectEqual(@as(usize, 1), cs.l1_message_count);
+
+    const cfg_json = try sess.exportConfigJson(gpa);
+    defer gpa.free(cfg_json);
+    try std.testing.expect(std.mem.indexOf(u8, cfg_json, "\"model\":\"mock-b\"") != null);
 }

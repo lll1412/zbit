@@ -80,7 +80,16 @@ fn event(h: *Harness, json: []const u8) !void {
 }
 
 test "system theme: canvas is terminal default and every foreground clears 4.5:1 on light, dark and mid-gray" {
-    const bgs = [_][3]u8{ .{ 255, 255, 255 }, .{ 0x0F, 0x0F, 0x10 }, .{ 0x80, 0x80, 0x80 }, .{ 0xFA, 0xF7, 0xF2 }, .{ 0x1E, 0x1E, 0x2E } };
+    const bgs = [_][3]u8{
+        .{ 255, 255, 255 },
+        .{ 0x0F, 0x0F, 0x10 },
+        .{ 0x70, 0x70, 0x70 },
+        .{ 0x75, 0x75, 0x75 },
+        .{ 0x7A, 0x7A, 0x7A },
+        .{ 0x80, 0x80, 0x80 },
+        .{ 0xFA, 0xF7, 0xF2 },
+        .{ 0x1E, 0x1E, 0x2E },
+    };
     for (bgs) |bg| {
         const t = theme.systemTokens(theme.isLightBackground(bg), bg);
         try std.testing.expectEqual(vaxis.Color.default, t.bg_canvas);
@@ -88,6 +97,7 @@ test "system theme: canvas is terminal default and every foreground clears 4.5:1
             t.fg_primary,
             t.fg_secondary,
             t.fg_muted,
+            t.fg_subtle_text,
             t.accent,
             t.accent_alt,
             t.link,
@@ -97,6 +107,7 @@ test "system theme: canvas is terminal default and every foreground clears 4.5:1
             t.code_keyword,
             t.code_string,
             t.code_number,
+            t.code_comment,
             t.effort_off,
             t.effort_low,
             t.effort_med,
@@ -105,6 +116,10 @@ test "system theme: canvas is terminal default and every foreground clears 4.5:1
         };
         for (fgs) |c| {
             try std.testing.expect(theme.contrastRatio(c.rgb, bg) >= theme.min_contrast);
+            switch (t.bg_surface) {
+                .rgb => |surf| try std.testing.expect(theme.contrastRatio(c.rgb, surf) >= theme.min_contrast),
+                else => {},
+            }
             switch (t.bg_card) {
                 .rgb => |card| try std.testing.expect(theme.contrastRatio(c.rgb, card) >= theme.min_contrast),
                 else => {},
@@ -122,6 +137,36 @@ test "system theme: canvas is terminal default and every foreground clears 4.5:1
     // Explicit dark/light keep painting their Warm Obsidian / Alabaster Ink canvas.
     try std.testing.expectEqual(vaxis.Color.rgbFromUint(0x141312), theme.themeTokens(.dark).bg_canvas);
     try std.testing.expectEqual(vaxis.Color.rgbFromUint(0xF5F2EB), theme.themeTokens(.light).bg_canvas);
+}
+
+test "all 7 themes clear 4.5:1 contrast for text, muted, link, and Nord code tokens" {
+    const explicit_modes = [_]theme.ThemeMode{ .dark, .light, .tokyonight, .catppuccin, .gruvbox, .nord };
+    for (explicit_modes) |m| {
+        const t = theme.themeTokens(m);
+        const text_bgs = [_][3]u8{ t.bg_canvas.rgb, t.bg_surface.rgb, t.bg_card.rgb };
+        const text_fgs = [_][3]u8{ t.fg_primary.rgb, t.fg_secondary.rgb, t.fg_muted.rgb, t.fg_subtle_text.rgb };
+        for (text_bgs) |bg| {
+            for (text_fgs) |fg| {
+                try std.testing.expect(theme.contrastRatio(fg, bg) >= theme.min_contrast);
+            }
+        }
+        try std.testing.expect(theme.contrastRatio(t.link.rgb, t.bg_canvas.rgb) >= theme.min_contrast);
+        const card_code_fgs = [_][3]u8{ t.code_keyword.rgb, t.code_string.rgb, t.code_number.rgb, t.code_comment.rgb };
+        for (card_code_fgs) |fg| {
+            try std.testing.expect(theme.contrastRatio(fg, t.bg_card.rgb) >= theme.min_contrast);
+        }
+    }
+    // Explicit Nord check + 7th theme (system on mid-luminance #707070)
+    const nord = theme.themeTokens(.nord);
+    try std.testing.expect(theme.contrastRatio(nord.code_keyword.rgb, nord.bg_card.rgb) >= theme.min_contrast);
+    try std.testing.expect(theme.contrastRatio(nord.code_number.rgb, nord.bg_card.rgb) >= theme.min_contrast);
+
+    const mid_bg = [3]u8{ 0x70, 0x70, 0x70 };
+    const sys_mid = theme.systemTokens(theme.isLightBackground(mid_bg), mid_bg);
+    try std.testing.expect(theme.contrastRatio(sys_mid.fg_primary.rgb, mid_bg) >= theme.min_contrast);
+    try std.testing.expect(theme.contrastRatio(sys_mid.link.rgb, mid_bg) >= theme.min_contrast);
+    try std.testing.expect(theme.contrastRatio(sys_mid.code_keyword.rgb, sys_mid.bg_card.rgb) >= theme.min_contrast);
+    try std.testing.expect(theme.contrastRatio(sys_mid.code_number.rgb, sys_mid.bg_card.rgb) >= theme.min_contrast);
 }
 
 test "clampContrast pushes low-contrast gray away from the background" {
@@ -338,4 +383,37 @@ test "bg_shadow provides tonal depth contrast across dark, light, and system OSC
     try std.testing.expect(sys_light.bg_shadow == .rgb);
     try std.testing.expect(!std.meta.eql(sys_dark.bg_shadow, sys_dark.bg_card));
     try std.testing.expect(!std.meta.eql(sys_light.bg_shadow, sys_light.bg_card));
+}
+
+test "welcome recent sessions preserve distinct formatted timestamps without stack corruption" {
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa, std.testing.io, 100, 26);
+    defer h.deinit();
+    try h.state.sessions.append(gpa, .{
+        .id = try gpa.dupe(u8, "s1"),
+        .path = try gpa.dupe(u8, "/tmp/s1.wal"),
+        .title = try gpa.dupe(u8, "First"),
+        .turns = 2,
+        .updated_sec = 1_700_000_000,
+        .is_current = false,
+    });
+    try h.state.sessions.append(gpa, .{
+        .id = try gpa.dupe(u8, "s2"),
+        .path = try gpa.dupe(u8, "/tmp/s2.wal"),
+        .title = try gpa.dupe(u8, "Second"),
+        .turns = 3,
+        .updated_sec = 1_700_086_400,
+        .is_current = false,
+    });
+    const tz_ptr: ?*const std.Tz = if (h.state.local_tz) |*tz| tz else null;
+    var b1: [32]u8 = undefined;
+    var b2: [32]u8 = undefined;
+    const ts1 = state_mod.formatEpochLocal(&b1, 1_700_000_000, tz_ptr, h.state.local_tz_fixed_offset);
+    const ts2 = state_mod.formatEpochLocal(&b2, 1_700_086_400, tz_ptr, h.state.local_tz_fixed_offset);
+
+    try h.render();
+    try std.testing.expect(try h.screenHas("First"));
+    try std.testing.expect(try h.screenHas("Second"));
+    try std.testing.expect(try h.screenHas(ts1));
+    try std.testing.expect(try h.screenHas(ts2));
 }

@@ -313,11 +313,13 @@ pub const ThemeTokens = struct {
     fg_primary: vaxis.Color,
     fg_secondary: vaxis.Color,
     fg_muted: vaxis.Color,
+    fg_subtle_text: vaxis.Color,
     accent: vaxis.Color,
     accent_alt: vaxis.Color,
     code_keyword: vaxis.Color,
     code_string: vaxis.Color,
     code_number: vaxis.Color,
+    code_comment: vaxis.Color,
     link: vaxis.Color,
     ok: vaxis.Color,
     warn: vaxis.Color,
@@ -465,12 +467,14 @@ pub fn themeTokens(mode: ThemeMode) ThemeTokens {
             .bg_card_header = vaxis.Color.rgbFromUint(0x2D2A26),
             .fg_primary = vaxis.Color.rgbFromUint(0xECE8E1),
             .fg_secondary = vaxis.Color.rgbFromUint(0xACA499),
-            .fg_muted = vaxis.Color.rgbFromUint(0x766F66),
+            .fg_muted = vaxis.Color.rgbFromUint(0x928A7F),
+            .fg_subtle_text = vaxis.Color.rgbFromUint(0x928A7F),
             .accent = vaxis.Color.rgbFromUint(0xE08B5B),
             .accent_alt = vaxis.Color.rgbFromUint(0x8EA6D4),
             .code_keyword = vaxis.Color.rgbFromUint(0xC594C5),
             .code_string = vaxis.Color.rgbFromUint(0x8CC49B),
             .code_number = vaxis.Color.rgbFromUint(0xE5A96F),
+            .code_comment = vaxis.Color.rgbFromUint(0x928A7F),
             .link = vaxis.Color.rgbFromUint(0x79B4E2),
             .ok = vaxis.Color.rgbFromUint(0x7CC48E),
             .warn = vaxis.Color.rgbFromUint(0xE5B567),
@@ -486,7 +490,7 @@ pub fn themeTokens(mode: ThemeMode) ThemeTokens {
             .bg_diff_del = vaxis.Color.rgbFromUint(0x2B191B),
             .bg_diff_add_word = vaxis.Color.rgbFromUint(0x24422E),
             .bg_diff_del_word = vaxis.Color.rgbFromUint(0x4A2328),
-            .effort_off = vaxis.Color.rgbFromUint(0x6B655D),
+            .effort_off = vaxis.Color.rgbFromUint(0x928A7F),
             .effort_low = vaxis.Color.rgbFromUint(0x88A6C2),
             .effort_med = vaxis.Color.rgbFromUint(0x7CC48E),
             .effort_high = vaxis.Color.rgbFromUint(0xE5B567),
@@ -502,12 +506,14 @@ pub fn themeTokens(mode: ThemeMode) ThemeTokens {
             .bg_card_header = vaxis.Color.rgbFromUint(0xE4DED2),
             .fg_primary = vaxis.Color.rgbFromUint(0x1E1B18),
             .fg_secondary = vaxis.Color.rgbFromUint(0x565048),
-            .fg_muted = vaxis.Color.rgbFromUint(0x7A7369),
+            .fg_muted = vaxis.Color.rgbFromUint(0x686158),
+            .fg_subtle_text = vaxis.Color.rgbFromUint(0x686158),
             .accent = vaxis.Color.rgbFromUint(0xC25E34),
             .accent_alt = vaxis.Color.rgbFromUint(0x466599),
             .code_keyword = vaxis.Color.rgbFromUint(0x7A3E8F),
             .code_string = vaxis.Color.rgbFromUint(0x2B734B),
             .code_number = vaxis.Color.rgbFromUint(0xB35E1E),
+            .code_comment = vaxis.Color.rgbFromUint(0x686158),
             .link = vaxis.Color.rgbFromUint(0x25659C),
             .ok = vaxis.Color.rgbFromUint(0x2B734B),
             .warn = vaxis.Color.rgbFromUint(0xA66714),
@@ -523,7 +529,7 @@ pub fn themeTokens(mode: ThemeMode) ThemeTokens {
             .bg_diff_del = vaxis.Color.rgbFromUint(0xF5E0E2),
             .bg_diff_add_word = vaxis.Color.rgbFromUint(0xC3E2CE),
             .bg_diff_del_word = vaxis.Color.rgbFromUint(0xEBC0C5),
-            .effort_off = vaxis.Color.rgbFromUint(0x8A8379),
+            .effort_off = vaxis.Color.rgbFromUint(0x686158),
             .effort_low = vaxis.Color.rgbFromUint(0x466599),
             .effort_med = vaxis.Color.rgbFromUint(0x2B734B),
             .effort_high = vaxis.Color.rgbFromUint(0xA66714),
@@ -539,12 +545,14 @@ pub fn themeTokens(mode: ThemeMode) ThemeTokens {
             .bg_card_header = vaxis.Color.rgbFromUint(0x292E42),
             .fg_primary = vaxis.Color.rgbFromUint(0xC0CAF5),
             .fg_secondary = vaxis.Color.rgbFromUint(0xA9B1D6),
-            .fg_muted = vaxis.Color.rgbFromUint(0x737AA2),
+            .fg_muted = vaxis.Color.rgbFromUint(0x8B93BD),
+            .fg_subtle_text = vaxis.Color.rgbFromUint(0x8B93BD),
             .accent = vaxis.Color.rgbFromUint(0x7AA2F7),
             .accent_alt = vaxis.Color.rgbFromUint(0xBB9AF7),
             .code_keyword = vaxis.Color.rgbFromUint(0xBB9AF7),
             .code_string = vaxis.Color.rgbFromUint(0x9ECE6A),
             .code_number = vaxis.Color.rgbFromUint(0xFF9E64),
+            .code_comment = vaxis.Color.rgbFromUint(0x8B93BD),
             .link = vaxis.Color.rgbFromUint(0x7DCFFF),
             .ok = vaxis.Color.rgbFromUint(0x9ECE6A),
             .warn = vaxis.Color.rgbFromUint(0xE0AF68),
@@ -560,7 +568,7 @@ pub fn themeTokens(mode: ThemeMode) ThemeTokens {
             .bg_diff_del = vaxis.Color.rgbFromUint(0x36222E),
             .bg_diff_add_word = vaxis.Color.rgbFromUint(0x2D4B43),
             .bg_diff_del_word = vaxis.Color.rgbFromUint(0x5A3042),
-            .effort_off = vaxis.Color.rgbFromUint(0x737AA2),
+            .effort_off = vaxis.Color.rgbFromUint(0x8B93BD),
             .effort_low = vaxis.Color.rgbFromUint(0x7DCFFF),
             .effort_med = vaxis.Color.rgbFromUint(0x9ECE6A),
             .effort_high = vaxis.Color.rgbFromUint(0x7AA2F7),
@@ -576,12 +584,14 @@ pub fn themeTokens(mode: ThemeMode) ThemeTokens {
             .bg_card_header = vaxis.Color.rgbFromUint(0x313244),
             .fg_primary = vaxis.Color.rgbFromUint(0xCDD6F4),
             .fg_secondary = vaxis.Color.rgbFromUint(0xBAC2DE),
-            .fg_muted = vaxis.Color.rgbFromUint(0x7F849C),
+            .fg_muted = vaxis.Color.rgbFromUint(0x9399B2),
+            .fg_subtle_text = vaxis.Color.rgbFromUint(0x9399B2),
             .accent = vaxis.Color.rgbFromUint(0xCBA6F7),
             .accent_alt = vaxis.Color.rgbFromUint(0x89DCEB),
             .code_keyword = vaxis.Color.rgbFromUint(0xCBA6F7),
             .code_string = vaxis.Color.rgbFromUint(0xA6E3A1),
             .code_number = vaxis.Color.rgbFromUint(0xFAB387),
+            .code_comment = vaxis.Color.rgbFromUint(0x9399B2),
             .link = vaxis.Color.rgbFromUint(0x89B4FA),
             .ok = vaxis.Color.rgbFromUint(0xA6E3A1),
             .warn = vaxis.Color.rgbFromUint(0xF9E2AF),
@@ -597,7 +607,7 @@ pub fn themeTokens(mode: ThemeMode) ThemeTokens {
             .bg_diff_del = vaxis.Color.rgbFromUint(0x382534),
             .bg_diff_add_word = vaxis.Color.rgbFromUint(0x2E5246),
             .bg_diff_del_word = vaxis.Color.rgbFromUint(0x5E344B),
-            .effort_off = vaxis.Color.rgbFromUint(0x7F849C),
+            .effort_off = vaxis.Color.rgbFromUint(0x9399B2),
             .effort_low = vaxis.Color.rgbFromUint(0x89DCEB),
             .effort_med = vaxis.Color.rgbFromUint(0xA6E3A1),
             .effort_high = vaxis.Color.rgbFromUint(0xCBA6F7),
@@ -613,12 +623,14 @@ pub fn themeTokens(mode: ThemeMode) ThemeTokens {
             .bg_card_header = vaxis.Color.rgbFromUint(0x3C3836),
             .fg_primary = vaxis.Color.rgbFromUint(0xEBDBB2),
             .fg_secondary = vaxis.Color.rgbFromUint(0xD5C4A1),
-            .fg_muted = vaxis.Color.rgbFromUint(0x928374),
+            .fg_muted = vaxis.Color.rgbFromUint(0xADA08E),
+            .fg_subtle_text = vaxis.Color.rgbFromUint(0xADA08E),
             .accent = vaxis.Color.rgbFromUint(0xD3869B),
             .accent_alt = vaxis.Color.rgbFromUint(0x83A598),
             .code_keyword = vaxis.Color.rgbFromUint(0xD3869B),
             .code_string = vaxis.Color.rgbFromUint(0xB8BB26),
             .code_number = vaxis.Color.rgbFromUint(0xFE8019),
+            .code_comment = vaxis.Color.rgbFromUint(0xADA08E),
             .link = vaxis.Color.rgbFromUint(0x83A598),
             .ok = vaxis.Color.rgbFromUint(0xB8BB26),
             .warn = vaxis.Color.rgbFromUint(0xFABD2F),
@@ -634,7 +646,7 @@ pub fn themeTokens(mode: ThemeMode) ThemeTokens {
             .bg_diff_del = vaxis.Color.rgbFromUint(0x3B211E),
             .bg_diff_add_word = vaxis.Color.rgbFromUint(0x3D4728),
             .bg_diff_del_word = vaxis.Color.rgbFromUint(0x632E28),
-            .effort_off = vaxis.Color.rgbFromUint(0x928374),
+            .effort_off = vaxis.Color.rgbFromUint(0xADA08E),
             .effort_low = vaxis.Color.rgbFromUint(0x83A598),
             .effort_med = vaxis.Color.rgbFromUint(0xB8BB26),
             .effort_high = vaxis.Color.rgbFromUint(0xD3869B),
@@ -650,12 +662,14 @@ pub fn themeTokens(mode: ThemeMode) ThemeTokens {
             .bg_card_header = vaxis.Color.rgbFromUint(0x434C5E),
             .fg_primary = vaxis.Color.rgbFromUint(0xECEFF4),
             .fg_secondary = vaxis.Color.rgbFromUint(0xD8DEE9),
-            .fg_muted = vaxis.Color.rgbFromUint(0x8C96AA),
+            .fg_muted = vaxis.Color.rgbFromUint(0xA8B2C6),
+            .fg_subtle_text = vaxis.Color.rgbFromUint(0xA8B2C6),
             .accent = vaxis.Color.rgbFromUint(0x88C0D0),
             .accent_alt = vaxis.Color.rgbFromUint(0x81A1C1),
-            .code_keyword = vaxis.Color.rgbFromUint(0x81A1C1),
+            .code_keyword = vaxis.Color.rgbFromUint(0x96B6D8),
             .code_string = vaxis.Color.rgbFromUint(0xA3BE8C),
-            .code_number = vaxis.Color.rgbFromUint(0xB48EAD),
+            .code_number = vaxis.Color.rgbFromUint(0xCFAAC8),
+            .code_comment = vaxis.Color.rgbFromUint(0xA8B2C6),
             .link = vaxis.Color.rgbFromUint(0x88C0D0),
             .ok = vaxis.Color.rgbFromUint(0xA3BE8C),
             .warn = vaxis.Color.rgbFromUint(0xEBCB8B),
@@ -671,7 +685,7 @@ pub fn themeTokens(mode: ThemeMode) ThemeTokens {
             .bg_diff_del = vaxis.Color.rgbFromUint(0x46323B),
             .bg_diff_add_word = vaxis.Color.rgbFromUint(0x456055),
             .bg_diff_del_word = vaxis.Color.rgbFromUint(0x6A3F4B),
-            .effort_off = vaxis.Color.rgbFromUint(0x8C96AA),
+            .effort_off = vaxis.Color.rgbFromUint(0xA8B2C6),
             .effort_low = vaxis.Color.rgbFromUint(0x88C0D0),
             .effort_med = vaxis.Color.rgbFromUint(0xA3BE8C),
             .effort_high = vaxis.Color.rgbFromUint(0x81A1C1),
@@ -690,11 +704,13 @@ pub fn themeTokens(mode: ThemeMode) ThemeTokens {
             .fg_primary = .default,
             .fg_secondary = .default,
             .fg_muted = .default,
+            .fg_subtle_text = .default,
             .accent = .default,
             .accent_alt = .default,
             .code_keyword = .default,
             .code_string = .default,
             .code_number = .default,
+            .code_comment = .default,
             .link = .default,
             .ok = .default,
             .warn = .default,
@@ -768,9 +784,37 @@ pub fn isLightBackground(bg: [3]u8) bool {
 fn clampColor(c: vaxis.Color, bgs: []const [3]u8) vaxis.Color {
     switch (c) {
         .rgb => |rgb| {
-            var out = rgb;
-            for (bgs) |bg| out = clampContrast(out, bg);
-            return .{ .rgb = out };
+            if (bgs.len == 0) return c;
+            var all_ok = true;
+            for (bgs) |bg| {
+                if (contrastRatio(rgb, bg) < min_contrast) {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if (all_ok) return c;
+            const white: [3]u8 = .{ 255, 255, 255 };
+            const black: [3]u8 = .{ 0, 0, 0 };
+            var min_w: f64 = std.math.inf(f64);
+            var min_k: f64 = std.math.inf(f64);
+            for (bgs) |bg| {
+                min_w = @min(min_w, contrastRatio(white, bg));
+                min_k = @min(min_k, contrastRatio(black, bg));
+            }
+            const target = if (min_w >= min_k) white else black;
+            var t: u32 = 1;
+            while (t <= 32) : (t += 1) {
+                const cand = mixRgb(rgb, target, t, 32);
+                var ok = true;
+                for (bgs) |bg| {
+                    if (contrastRatio(cand, bg) < min_contrast) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ok) return .{ .rgb = cand };
+            }
+            return .{ .rgb = target };
         },
         else => return c,
     }
@@ -792,19 +836,28 @@ pub fn systemTokens(light: bool, bg_rgb: ?[3]u8) ThemeTokens {
     t.mode = .system;
     t.bg_canvas = .default;
     const bg: [3]u8 = bg_rgb orelse colorRgb(themeTokens(if (light) .light else .dark).bg_canvas);
+    var surface: [3]u8 = bg;
     var card: [3]u8 = bg;
     var card_header: [3]u8 = bg;
     if (bg_rgb) |b| {
         const fgp = colorRgb(t.fg_primary);
-        const surface = mixRgb(b, fgp, 1, 32);
-        card = mixRgb(b, fgp, 1, 16);
-        card_header = mixRgb(b, fgp, 3, 32);
+        const lum = relativeLuminance(b);
+        // On mid-luminance backgrounds (e.g. #707070 or #7A7A7A), tinting towards fg_primary
+        // pushes surfaces across the 0.179 luminance boundary so no foreground can clear 4.5:1
+        // on both canvas and card_header; tint away from mid-gray instead.
+        const tint_target: [3]u8 = if (!isLightBackground(b))
+            (if (lum >= 0.10) .{ 0, 0, 0 } else fgp)
+        else
+            (if (lum <= 0.28) .{ 255, 255, 255 } else fgp);
+        surface = mixRgb(b, tint_target, 1, 32);
+        card = mixRgb(b, tint_target, 1, 16);
+        card_header = mixRgb(b, tint_target, 3, 32);
         t.bg_shadow = .{ .rgb = mixRgb(b, .{ 0, 0, 0 }, 1, if (light) 9 else 4) };
         t.bg_surface = .{ .rgb = surface };
         t.bg_card = .{ .rgb = card };
         t.bg_input = .{ .rgb = card };
         t.bg_card_header = .{ .rgb = card_header };
-        t.selection_bg = .{ .rgb = mixRgb(b, fgp, 3, 20) };
+        t.selection_bg = .{ .rgb = mixRgb(b, tint_target, 3, 20) };
         t.border = .{ .rgb = mixRgb(b, fgp, 3, 20) };
         t.bg_ok_soft = .{ .rgb = mixRgb(b, colorRgb(t.ok), 1, 8) };
         t.bg_warn_soft = .{ .rgb = mixRgb(b, colorRgb(t.warn), 1, 8) };
@@ -831,15 +884,17 @@ pub fn systemTokens(light: bool, bg_rgb: ?[3]u8) ThemeTokens {
         t.bg_diff_add_word = .default;
         t.bg_diff_del_word = .default;
     }
-    const bgs = [_][3]u8{ bg, card, card_header };
+    const bgs = [_][3]u8{ bg, surface, card, card_header };
     t.fg_primary = clampColor(t.fg_primary, &bgs);
     t.fg_secondary = clampColor(t.fg_secondary, &bgs);
     t.fg_muted = clampColor(t.fg_muted, &bgs);
+    t.fg_subtle_text = clampColor(t.fg_subtle_text, &bgs);
     t.accent = clampColor(t.accent, &bgs);
     t.accent_alt = clampColor(t.accent_alt, &bgs);
     t.code_keyword = clampColor(t.code_keyword, &bgs);
     t.code_string = clampColor(t.code_string, &bgs);
     t.code_number = clampColor(t.code_number, &bgs);
+    t.code_comment = clampColor(t.code_comment, &bgs);
     t.link = clampColor(t.link, &bgs);
     t.ok = clampColor(t.ok, &bgs);
     t.warn = clampColor(t.warn, &bgs);
@@ -976,7 +1031,6 @@ pub const Layout = struct {
     pub const bottom_bar_rows: u16 = 1;
     pub const composer_rows: u16 = 1;
     pub const composer_max_rows: u16 = 5;
-    pub const composer_bottom_gap: u16 = 1;
     pub const composer_top_gap: u16 = 0;
     pub const composer_pad_y: u16 = 0;
     pub const composer_pad_min_height: u16 = 14;
