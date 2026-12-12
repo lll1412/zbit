@@ -18,6 +18,32 @@ set -eu
 ROOT_DIR="$(git rev-parse --show-toplevel)"
 cd "$ROOT_DIR"
 
+AUTHOR_NAME="${GIT_AUTHOR_NAME:-$(git config user.name 2>/dev/null || true)}"
+AUTHOR_EMAIL="${GIT_AUTHOR_EMAIL:-$(git config user.email 2>/dev/null || true)}"
+
+if [ -z "$AUTHOR_NAME" ] || [ -z "$AUTHOR_EMAIL" ]; then
+    echo "pre-commit: Git user.name and user.email must be set to the human developer." >&2
+    echo "  Run: git config user.name \"<your-github-username>\" && git config user.email \"<your-github-email>\"" >&2
+    echo "  Credit AI assistants using 'Co-authored-by:' trailers instead." >&2
+    exit 1
+fi
+
+case "$AUTHOR_NAME" in
+    zbit-integrator|codex|claude|antigravity)
+        echo "pre-commit: invalid commit author '$AUTHOR_NAME'; set user.name to the human developer." >&2
+        echo "  Credit AI assistants using 'Co-authored-by:' trailers instead." >&2
+        exit 1
+        ;;
+esac
+
+case "$AUTHOR_EMAIL" in
+    *@local)
+        echo "pre-commit: invalid placeholder email '$AUTHOR_EMAIL'; set user.email to the human developer." >&2
+        echo "  Credit AI assistants using 'Co-authored-by:' trailers instead." >&2
+        exit 1
+        ;;
+esac
+
 if command -v zig >/dev/null 2>&1; then
     zig fmt --check src/ build.zig check_arch.zig
 fi

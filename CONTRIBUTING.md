@@ -47,6 +47,22 @@
 
 PR 合入 `main` 前，`ci.yml` 的 `pr-lint` 作业会自动校验 PR 标题格式。
 
+### 提交人身份与协作人标注（Author & Co-Authored-By）
+
+- **Author / Committer 必须统一为当前人类开发者本人**（例如仓库维护者 `lll1412 <920595557ljz@gmail.com>`），禁止把 AI Agent、自动化脚本或临时占位身份（如 `zbit-integrator <zbit@local>`、`codex`、`claude`、`antigravity` 等）设为 Git `user.name` / `user.email` 或 `--author`。
+- 首次在本仓库提交前，请确认本地仓库或全局 Git 身份已配置为开发者本人：
+  ```bash
+  git config user.name "<your-github-username>"
+  git config user.email "<your-github-email>"
+  ```
+- **协作工具/模型通过标准 Git `Co-authored-by:` trailer 标注**（放在提交正文末尾，与正文空一行）：
+  ```text
+  Co-authored-by: Claude Code <noreply@anthropic.com>
+  Co-authored-by: Codex <noreply@openai.com>
+  Co-authored-by: Antigravity <noreply@google.com>
+  ```
+- PR 标题与 Squash 合并提交说明也遵循同一原则：主提交人保持为当前开发者，并按需在正文保留 `Co-authored-by:`。
+
 ---
 
 ## 3. 版本号规范（SemVer 2.0.0）
