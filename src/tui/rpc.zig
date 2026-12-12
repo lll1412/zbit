@@ -787,6 +787,7 @@ pub fn applySessionsListPayload(l0: std.mem.Allocator, state: *TuiAppState, obj:
 pub fn hydrateTranscriptMessages(l0: std.mem.Allocator, state: *TuiAppState, obj: std.json.ObjectMap) !void {
     state.pacer.clearRetainingCapacity();
     state.ticker_active.store(false, .release);
+    state.path_exists_cache.clear();
     state.md.reset(l0);
     state.clearHistory(l0);
     state.chrome.clearTodos(l0);
@@ -1077,6 +1078,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                 state.immediate_render_needed = true;
                 return;
             }
+            var is_bg_metadata = false;
             if (obj.get("result")) |resv| {
                 if (resv == .object) {
                     const robj = resv.object;
@@ -1126,6 +1128,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                     } else if (state.req_context_stats != null and resp_id == state.req_context_stats.?) {
                         state.req_context_stats = null;
                         applyContextStatsPayload(state, robj);
+                        is_bg_metadata = !state.panel.open;
                     } else if (state.req_config_explain != null and resp_id == state.req_config_explain.?) {
                         state.req_config_explain = null;
                         const expl = if (robj.get("explanation")) |ev| if (ev == .string) ev.string else "" else "";
@@ -1174,6 +1177,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                     } else if (state.req_models_list != null and resp_id == state.req_models_list.?) {
                         state.req_models_list = null;
                         try applyModelsPayload(l0, state, robj);
+                        is_bg_metadata = !state.panel.open and !state_mod.isSlashArgPopupOpen(state);
                     } else if (state.req_models_refresh != null and resp_id == state.req_models_refresh.?) {
                         state.req_models_refresh = null;
                         try applyModelsPayload(l0, state, robj);
@@ -1182,9 +1186,11 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         mw.print("Discovered {d} model(s)", .{state.models.items.len}) catch {};
                         state.panel.setStatusSlot(msg_buf[0..mw.end]);
                         state.setNotice("models refreshed");
+                        is_bg_metadata = !state.panel.open and !state_mod.isSlashArgPopupOpen(state);
                     } else if (state.req_ext_list != null and resp_id == state.req_ext_list.?) {
                         state.req_ext_list = null;
                         try applyExtListPayload(l0, state, robj);
+                        is_bg_metadata = !state.panel.open and !state_mod.isAtPopupOpen(state) and !state_mod.isSlashPopupOpen(state);
                     } else if (state.req_ext_reload != null and resp_id == state.req_ext_reload.?) {
                         state.req_ext_reload = null;
                         const changed = if (robj.get("changed")) |cv| if (cv == .bool) cv.bool else false else false;
@@ -1192,6 +1198,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                     } else if (state.req_workspace_files != null and resp_id == state.req_workspace_files.?) {
                         state.req_workspace_files = null;
                         try applyWorkspaceFilesPayload(l0, state, robj);
+                        is_bg_metadata = !state.panel.open and !state_mod.isAtPopupOpen(state);
                     } else if (state.req_approval_resolve != null and resp_id == state.req_approval_resolve.?) {
                         state.req_approval_resolve = null;
                     } else if (state.req_question_respond != null and resp_id == state.req_question_respond.?) {
@@ -1205,6 +1212,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                     } else if (state.req_sessions_list != null and resp_id == state.req_sessions_list.?) {
                         state.req_sessions_list = null;
                         try applySessionsListPayload(l0, state, robj);
+                        is_bg_metadata = !state.panel.open and !state_mod.isSlashArgPopupOpen(state);
                     } else if (state.req_session_resume != null and resp_id == state.req_session_resume.?) {
                         state.req_session_resume = null;
                         try applySessionResumePayload(l0, state, client, robj);
@@ -1218,7 +1226,11 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                     }
                 }
             }
-            state.immediate_render_needed = true;
+            if (is_bg_metadata) {
+                state.paced_dirty = true;
+            } else {
+                state.immediate_render_needed = true;
+            }
             return;
         }
     }
@@ -1333,6 +1345,14 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                 defer if (display_json) |dj| l0.free(dj);
                 if (display_json) |dj| end_info.display_json = dj;
                 if (!is_err) {
+                    if (md_mod.isShellToolName(name) or
+                        std.mem.eql(u8, name, "edit") or
+                        std.mem.eql(u8, name, "write") or
+                        std.mem.eql(u8, name, "patch") or
+                        std.mem.eql(u8, name, "replace"))
+                    {
+                        state.path_exists_cache.clear();
+                    }
                     if (p.get("display")) |dv| if (dv == .object) {
                         if (dv.object.get("kind")) |kv| if (kv == .string and std.mem.eql(u8, kv.string, "diff")) {
                             const path_raw: []const u8 = if (dv.object.get("path")) |pv|

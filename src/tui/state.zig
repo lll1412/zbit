@@ -265,9 +265,7 @@ pub const VisualRowCacheKey = struct {
     effective_turn_fold: TurnFoldMode = .auto,
     fold_override_gen: u64 = 0,
     timeline_prefs_gen: u64 = 0,
-    active_thinking_tenth: ?u64 = null,
     has_pending_thinking: bool = false,
-    pending_thinking_len: usize = 0,
     is_running: bool = false,
     valid: bool = false,
 
@@ -281,11 +279,62 @@ pub const VisualRowCacheKey = struct {
             a.effective_turn_fold == b.effective_turn_fold and
             a.fold_override_gen == b.fold_override_gen and
             a.timeline_prefs_gen == b.timeline_prefs_gen and
-            a.active_thinking_tenth == b.active_thinking_tenth and
             a.has_pending_thinking == b.has_pending_thinking and
-            a.pending_thinking_len == b.pending_thinking_len and
             a.is_running == b.is_running;
     }
+};
+
+pub const PrefixRowCacheKey = struct {
+    prefix_end_li: usize = 0,
+    total_turns: usize = 0,
+    prefix_generation: u64 = std.math.maxInt(u64),
+    card_w: u16 = 0,
+    body_text_w: usize = 0,
+    view_mode: ViewMode = .compact,
+    details_expanded: bool = false,
+    effective_turn_fold: TurnFoldMode = .auto,
+    fold_override_gen: u64 = 0,
+    timeline_prefs_gen: u64 = 0,
+    valid: bool = false,
+
+    pub fn matches(a: PrefixRowCacheKey, b: PrefixRowCacheKey) bool {
+        if (!a.valid or !b.valid) return false;
+        return a.prefix_end_li == b.prefix_end_li and
+            a.total_turns == b.total_turns and
+            a.prefix_generation == b.prefix_generation and
+            a.card_w == b.card_w and
+            a.body_text_w == b.body_text_w and
+            a.view_mode == b.view_mode and
+            a.details_expanded == b.details_expanded and
+            a.effective_turn_fold == b.effective_turn_fold and
+            a.fold_override_gen == b.fold_override_gen and
+            a.timeline_prefs_gen == b.timeline_prefs_gen;
+    }
+};
+
+pub const ActiveThinkingLiveKind = enum(u8) {
+    none,
+    standalone,
+    grouped_thinking_only,
+};
+
+pub const ActiveThinkingLiveMeta = struct {
+    kind: ActiveThinkingLiveKind = .none,
+    fold_is_folded: bool = true,
+    in_group: bool = false,
+    outer_rail: FoldRail = .none,
+    think_fk: u64 = 0,
+    turn_num: usize = 0,
+    think_w: usize = 40,
+    hdr_budget: usize = 40,
+    base_dur_ms: u64 = 0,
+    grouped_header_active: bool = false,
+    grouped_steps: usize = 0,
+    grouped_base_dur_ms: u64 = 0,
+    grouped_hdr_budget: usize = 40,
+    last_committed_thought_li: ?usize = null,
+    committed_body_rows: usize = 0,
+    tail_open: bool = false,
 };
 
 pub const VisualRowCache = struct {
@@ -300,6 +349,17 @@ pub const VisualRowCache = struct {
     hits: usize = 0,
     misses: usize = 0,
 
+    // Turn-incremental prefix cache (avoids re-parsing & re-wrapping completed earlier turns)
+    prefix_arena: ?std.heap.ArenaAllocator = null,
+    prefix_key: PrefixRowCacheKey = .{},
+    prefix_rows: []const VisualRow = &.{},
+    prefix_turn_meta: []const TurnVisualMeta = &.{},
+    prefix_has_active_shimmer: bool = false,
+    prefix_hits: usize = 0,
+
+    // Live thinking metadata so timer ticks & intra-line chunks avoid full cache rebuilds
+    active_thinking: ActiveThinkingLiveMeta = .{},
+
     // Incremental intra-line tail cache (avoids rebuilding past turns per streamed character)
     tail_arena: ?std.heap.ArenaAllocator = null,
     tail_rows: []const VisualRow = &.{},
@@ -311,7 +371,9 @@ pub const VisualRowCache = struct {
 
     pub fn invalidate(self: *VisualRowCache) void {
         self.key.valid = false;
+        self.prefix_key.valid = false;
         self.tail_valid = false;
+        self.active_thinking = .{};
     }
 
     pub fn deinit(self: *VisualRowCache) void {
@@ -319,15 +381,52 @@ pub const VisualRowCache = struct {
             ar.deinit();
             self.arena = null;
         }
+        if (self.prefix_arena) |*par| {
+            par.deinit();
+            self.prefix_arena = null;
+        }
         if (self.tail_arena) |*tar| {
             tar.deinit();
             self.tail_arena = null;
         }
         self.rows = &.{};
         self.turn_meta = &.{};
+        self.prefix_rows = &.{};
+        self.prefix_turn_meta = &.{};
         self.tail_rows = &.{};
         self.key.valid = false;
+        self.prefix_key.valid = false;
         self.tail_valid = false;
+        self.active_thinking = .{};
+    }
+};
+
+pub const PathExistsCache = struct {
+    pub const max_entries: usize = 1024;
+    arena: ?std.heap.ArenaAllocator = null,
+    map: std.StringHashMapUnmanaged(bool) = .empty,
+
+    pub fn clear(self: *PathExistsCache) void {
+        self.map.clearRetainingCapacity();
+        if (self.arena) |*ar| _ = ar.reset(.retain_capacity);
+    }
+
+    pub fn deinit(self: *PathExistsCache, alloc: std.mem.Allocator) void {
+        self.map.deinit(alloc);
+        if (self.arena) |*ar| {
+            ar.deinit();
+            self.arena = null;
+        }
+    }
+
+    pub fn check(self: *PathExistsCache, alloc: std.mem.Allocator, io: std.Io, abs_path: []const u8) bool {
+        if (self.map.get(abs_path)) |exists| return exists;
+        if (self.map.count() >= max_entries) self.clear();
+        const exists = if (std.Io.Dir.accessAbsolute(io, abs_path, .{})) |_| true else |_| false;
+        if (self.arena == null) self.arena = std.heap.ArenaAllocator.init(alloc);
+        const k = self.arena.?.allocator().dupe(u8, abs_path) catch return exists;
+        self.map.put(alloc, k, exists) catch {};
+        return exists;
     }
 };
 
@@ -490,6 +589,7 @@ pub const PendingApproval = struct {
 /// Preview (diff or full command) attached to the current approval request. Owns its own arena;
 /// matched to a PendingApproval by `approval_id`, so stale data is ignored once the approval changes.
 pub const ApprovalPreview = struct {
+    alloc: ?std.mem.Allocator = null,
     arena: ?std.heap.ArenaAllocator = null,
     approval_id: u64 = 0,
     preview: ?diff_mod.Preview = null,
@@ -499,7 +599,25 @@ pub const ApprovalPreview = struct {
     fullscreen: bool = false,
     scroll: usize = 0,
 
+    // Cached diff/command layout so shimmer/scroll frames do not recompute LCS DP
+    layout_arena: ?std.heap.ArenaAllocator = null,
+    layout_valid: bool = false,
+    layout_split: bool = false,
+    layout_width: usize = 0,
+    layout_max_rows: usize = 0,
+    layout_header: []const u8 = "",
+    layout_is_diff: bool = false,
+    layout_path: []const u8 = "",
+    layout_added: usize = 0,
+    layout_removed: usize = 0,
+    layout_new_file: bool = false,
+    layout_diff: diff_mod.Layout = .{},
+    layout_cmd: []const []const u8 = &.{},
+    layout_rows: usize = 0,
+    layout_hits: usize = 0,
+
     pub fn clear(self: *ApprovalPreview) void {
+        if (self.layout_arena) |*la| la.deinit();
         if (self.arena) |*a| a.deinit();
         self.* = .{};
     }
@@ -507,6 +625,7 @@ pub const ApprovalPreview = struct {
     /// `v` is borrowed_in_cb (copied into the owned arena); null or malformed previews leave no preview.
     pub fn set(self: *ApprovalPreview, alloc: std.mem.Allocator, id: u64, v: ?std.json.Value) void {
         self.clear();
+        self.alloc = alloc;
         self.approval_id = id;
         const val = v orelse return;
         self.arena = std.heap.ArenaAllocator.init(alloc);
@@ -572,6 +691,7 @@ pub const TuiAppState = struct {
     slash_arg_vp: ListViewport = .{},
     slash_arg_dismissed: bool = false,
     at_candidates: std.ArrayList(AtCandidate) = .empty,
+    at_skill_count: usize = 0,
     at_popup_vp: ListViewport = .{},
     at_popup_dismissed: bool = false,
     pending_approval: ?PendingApproval = null,
@@ -605,13 +725,16 @@ pub const TuiAppState = struct {
     completion_tokens: u64 = 0,
     shimmer_active: std.atomic.Value(bool) = .init(false),
     ticker_active: std.atomic.Value(bool) = .init(false),
+    ticker_fast: std.atomic.Value(bool) = .init(false),
     tick_pending: std.atomic.Value(bool) = .init(false),
     shimmer_tick_div: u8 = 0,
+    last_shimmer_ms: i64 = 0,
     stream_pacing_enabled: bool = false,
     paced_dirty: bool = false,
     immediate_render_needed: bool = true,
     pacer: StreamPacer = .{},
     row_cache: VisualRowCache = .{},
+    path_exists_cache: PathExistsCache = .{},
     visible_hits: [128]VisibleRowHit = @splat(.{}),
     visible_hit_top_y: u16 = 0,
     visible_hit_rows: usize = 0,
@@ -699,8 +822,13 @@ pub const TuiAppState = struct {
     // OpenCode-style Timeline preferences + disk persistence (`timeline.json`)
     timeline_prefs: theme.TimelinePrefs = .{},
     timeline_prefs_gen: u64 = 0,
+    timeline_prefs_dirty: bool = false,
     timeline_prefs_path_buf: [std.fs.max_path_bytes]u8 = @splat(0),
     timeline_prefs_path_len: usize = 0,
+    frame_arena: ?std.heap.ArenaAllocator = null,
+    cached_system_tokens: ?theme.ThemeTokens = null,
+    cached_system_light: bool = false,
+    cached_system_bg: ?[3]u8 = null,
 
     // Outbound JSON-RPC correlation IDs
     req_config_get: ?u64 = null,
@@ -741,10 +869,16 @@ pub const TuiAppState = struct {
         s.setActiveModelBuf(DefaultStrings.model);
         s.setBaseUrlBuf(DefaultStrings.base_url);
         s.refreshCapsSummary();
+        s.refreshSystemTokensCache();
         return s;
     }
 
     pub fn deinit(self: *TuiAppState, alloc: std.mem.Allocator) void {
+        self.flushTimelinePrefsToDisk(alloc);
+        if (self.frame_arena) |*fa| {
+            fa.deinit();
+            self.frame_arena = null;
+        }
         if (self.local_tz) |*tz| tz.deinit();
         self.clearPastes(alloc);
         self.pastes.deinit(alloc);
@@ -779,6 +913,7 @@ pub const TuiAppState = struct {
         self.queue.deinit(alloc);
         self.pacer.deinit(alloc);
         self.row_cache.deinit();
+        self.path_exists_cache.deinit(alloc);
         self.md.deinit(alloc);
         self.composer.deinit(alloc);
     }
@@ -868,6 +1003,9 @@ pub const TuiAppState = struct {
         const clean = std.mem.trimEnd(u8, path, "/");
         const src = if (clean.len > 0) clean else if (path.len > 0) "/" else "";
         const n = @min(src.len, self.workspace_abs_buf.len);
+        if (n != self.workspace_abs_len or !std.mem.eql(u8, self.workspace_abs_buf[0..self.workspace_abs_len], src[0..n])) {
+            self.path_exists_cache.clear();
+        }
         @memcpy(self.workspace_abs_buf[0..n], src[0..n]);
         self.workspace_abs_len = n;
     }
@@ -908,6 +1046,7 @@ pub const TuiAppState = struct {
             if (c.description.len > 0) alloc.free(c.description);
         }
         self.at_candidates.clearRetainingCapacity();
+        self.at_skill_count = 0;
     }
 
     pub fn replaceAtCandidatesByKind(
@@ -931,9 +1070,11 @@ pub const TuiAppState = struct {
         if (kind == .skill) {
             for (items) |it| try self.at_candidates.append(alloc, it);
             for (kept.items) |it| try self.at_candidates.append(alloc, it);
+            self.at_skill_count = items.len;
         } else {
             for (kept.items) |it| try self.at_candidates.append(alloc, it);
             for (items) |it| try self.at_candidates.append(alloc, it);
+            self.at_skill_count = kept.items.len;
         }
         kept.deinit(alloc);
     }
@@ -1072,8 +1213,13 @@ pub const TuiAppState = struct {
         var atomic = dir.createFileAtomic(io, base, .{ .make_path = true, .replace = true }) catch return;
         defer atomic.deinit(io);
         atomic.file.writeStreamingAll(io, w.written()) catch return;
-        atomic.file.sync(io) catch {};
         atomic.replace(io) catch return;
+    }
+
+    pub fn flushTimelinePrefsToDisk(self: *TuiAppState, alloc: std.mem.Allocator) void {
+        if (!self.timeline_prefs_dirty) return;
+        self.timeline_prefs_dirty = false;
+        if (self.io_opt) |io| self.saveTimelinePrefsToDisk(alloc, io);
     }
 
     pub fn clearHistory(self: *TuiAppState, alloc: std.mem.Allocator) void {
@@ -1216,9 +1362,26 @@ pub const TuiAppState = struct {
         self.refreshCapsSummary();
     }
 
+    pub fn refreshSystemTokensCache(self: *TuiAppState) void {
+        self.cached_system_light = self.chrome.system_light;
+        self.cached_system_bg = self.chrome.system_bg;
+        self.cached_system_tokens = theme.systemTokens(self.chrome.system_light, self.chrome.system_bg);
+    }
+
+    pub fn systemPalette(self: *const TuiAppState) theme.ThemeTokens {
+        if (self.cached_system_tokens) |tok| {
+            if (self.cached_system_light == self.chrome.system_light and
+                std.meta.eql(self.cached_system_bg, self.chrome.system_bg))
+            {
+                return tok;
+            }
+        }
+        return theme.systemTokens(self.chrome.system_light, self.chrome.system_bg);
+    }
+
     /// Active palette: `system` is resolved from the OSC 11 probe, other modes are static.
     pub fn tokens(self: *const TuiAppState) theme.ThemeTokens {
-        if (self.theme_mode == .system) return theme.systemTokens(self.chrome.system_light, self.chrome.system_bg);
+        if (self.theme_mode == .system) return self.systemPalette();
         return theme.themeTokens(self.theme_mode);
     }
 
@@ -1844,15 +2007,20 @@ pub fn loadLocalTimezone(l0: std.mem.Allocator, io: std.Io, env_map: *const std.
 
 pub fn resolveTzOffsetSeconds(tz_opt: ?*const std.Tz, fixed_offset: ?i32, epoch_sec: i64) i64 {
     if (tz_opt) |tz| {
-        var found: ?i32 = null;
-        for (tz.transitions) |tr| {
-            if (tr.ts <= epoch_sec) {
-                found = tr.timetype.offset;
-            } else {
-                break;
+        const trans = tz.transitions;
+        if (trans.len > 0 and trans[0].ts <= epoch_sec) {
+            var lo: usize = 0;
+            var hi: usize = trans.len;
+            while (lo + 1 < hi) {
+                const mid = lo + (hi - lo) / 2;
+                if (trans[mid].ts <= epoch_sec) {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
             }
+            return trans[lo].timetype.offset;
         }
-        if (found) |off| return off;
         if (tz.timetypes.len > 0) return tz.timetypes[0].offset;
     }
     if (fixed_offset) |off| return off;

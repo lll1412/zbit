@@ -107,9 +107,11 @@ pub fn renderShimmerText(
 
 pub fn renderFrame(l0: std.mem.Allocator, vx: *vaxis.Vaxis, tty_w: *std.Io.Writer, state: *TuiAppState) !void {
     // 全部每帧临时切片在 frame_arena 上分配，保证借用至 vx.render() 完结（消除 UAF）
-    var frame_arena: std.heap.ArenaAllocator = .init(l0);
-    defer frame_arena.deinit();
-    try renderFrameWithArena(l0, frame_arena.allocator(), vx, tty_w, state);
+    if (state.frame_arena == null) {
+        state.frame_arena = std.heap.ArenaAllocator.init(l0);
+    }
+    defer _ = state.frame_arena.?.reset(.{ .retain_with_limit = 512 * 1024 });
+    try renderFrameWithArena(l0, state.frame_arena.?.allocator(), vx, tty_w, state);
 }
 
 /// Block-focus highlight: selection background across the card width plus a left marker.
@@ -244,10 +246,24 @@ fn renderTimelineActivityBar(
     card_x: u16,
     card_w: u16,
 ) !void {
-    const shown_txt: []const u8 = if (vr.is_active and std.mem.startsWith(u8, vr.text, "◐"))
-        try fa.print("{s}{s}", .{ md_mod.brailleSpinner(state.shimmer_phase), vr.text[3..] })
+    const at = state.row_cache.active_thinking;
+    const base_txt: []const u8 = if (vr.is_active and at.grouped_header_active) blk: {
+        if (state.md.activeThinkingElapsedMs()) |ems| {
+            const live_dur: u64 = at.grouped_base_dur_ms + @as(u64, @intCast(@max(@as(i64, 0), ems)));
+            var dbuf: [32]u8 = undefined;
+            const raw_live = try fa.print("◐ Thinking · {s} · {d} steps", .{
+                formatDurationCompact(&dbuf, live_dur),
+                at.grouped_steps,
+            });
+            break :blk try truncateUtf8ToWidth(fa, raw_live, at.grouped_hdr_budget);
+        }
+        break :blk vr.text;
+    } else vr.text;
+
+    const shown_txt: []const u8 = if (vr.is_active and std.mem.startsWith(u8, base_txt, "◐"))
+        try fa.print("{s}{s}", .{ md_mod.brailleSpinner(state.shimmer_phase), base_txt[3..] })
     else
-        vr.text;
+        base_txt;
 
     const band = paintFoldBandBackground(body, tokens, state, vr, row, card_x, card_w);
     const left_pad: u16 = if (vr.in_group) 4 else 2;
@@ -318,13 +334,35 @@ fn renderTimelineThinkingHeader(
 
     const band = paintFoldBandBackground(body, tokens, state, vr, row, card_x, card_w);
     const left_pad: u16 = if (vr.in_group) 4 else 2;
+    const at = state.row_cache.active_thinking;
+    const base_txt: []const u8 = if (vr.is_active and at.kind == .standalone and vr.fold_key != null and vr.fold_key.? == at.think_fk) blk: {
+        if (state.md.activeThinkingElapsedMs()) |ems| {
+            const live_dur: u64 = at.base_dur_ms + @as(u64, @intCast(@max(@as(i64, 0), ems)));
+            const live_stats: md_mod.ActivityRunStats = .{
+                .has_thinking = true,
+                .any_think_active = true,
+                .think_dur_ms = live_dur,
+            };
+            const pt = std.mem.trim(u8, state.md.line_buf.items, " \t\r\n");
+            const live_thought: []const u8 = if (pt.len > 0)
+                pt
+            else if (at.last_committed_thought_li) |li|
+                (if (li < state.md.lines.items.len) std.mem.trim(u8, state.md.lines.items[li].text, " \t\r\n") else "")
+            else
+                "";
+            const raw_live = try md_mod.formatThinkingHeader(fa, live_stats, at.fold_is_folded, false, live_thought);
+            break :blk try truncateUtf8ToWidth(fa, raw_live, at.hdr_budget);
+        }
+        break :blk vr.text;
+    } else vr.text;
+
     const raw_shown: []const u8 = if (vr.is_active)
-        if (std.mem.indexOf(u8, vr.text, "◐")) |idx|
-            try fa.print("{s}{s}{s}", .{ vr.text[0..idx], md_mod.brailleSpinner(state.shimmer_phase), vr.text[idx + 3 ..] })
+        if (std.mem.indexOf(u8, base_txt, "◐")) |idx|
+            try fa.print("{s}{s}{s}", .{ base_txt[0..idx], md_mod.brailleSpinner(state.shimmer_phase), base_txt[idx + 3 ..] })
         else
-            vr.text
+            base_txt
     else
-        vr.text;
+        base_txt;
     const text_budget: u16 = card_w -| left_pad;
     const shown_txt = try truncateUtf8ToWidth(fa, raw_shown, text_budget);
 
@@ -829,8 +867,13 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
     state.visible_body_x1 = tl_margin_x +| tl_w;
 
     var has_visible_shimmer = false;
+    const fullscreen_approval_open: bool = win.height >= Layout.panel_min_screen_height and
+        state.pending_approval != null and
+        !state.pending_approval.?.deny_note_active and
+        state.approval_preview.fullscreen and
+        state.approval_preview.forApproval(state.pending_approval.?.approval_id) != null;
     const body_h: u16 = if (win.height > dynamic_chrome_rows + strip_rows) win.height - (dynamic_chrome_rows + strip_rows) else 0;
-    if (body_h > 0) {
+    if (body_h > 0 and !fullscreen_approval_open) {
         state.last_body_rows = body_h;
         state.visible_hit_rows = @min(@as(usize, body_h), state.visible_hits.len);
         const body = win.child(.{ .x_off = 0, .y_off = top_hdr_rows, .width = main_w, .height = body_h });
@@ -838,10 +881,6 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
         const card_w: u16 = tl_w;
         const body_text_w: usize = @max(@as(usize, 8), @as(usize, card_w) -| 2);
 
-        const active_thinking_tenth: ?u64 = if (state.md.activeThinkingElapsedMs()) |ms|
-            @divFloor(@as(u64, @intCast(@max(@as(i64, 0), ms))), 100)
-        else
-            null;
         const has_pending_thinking = state.md.in_thinking and (state.md.line_buf.items.len > 0 or state.md.active_thinking_seg != null);
         const cache_key: VisualRowCacheKey = .{
             .committed_generation = state.md.committed_generation,
@@ -852,9 +891,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
             .effective_turn_fold = state.effectiveTurnFold(),
             .fold_override_gen = state.fold_override_gen,
             .timeline_prefs_gen = state.timeline_prefs_gen,
-            .active_thinking_tenth = active_thinking_tenth,
             .has_pending_thinking = has_pending_thinking,
-            .pending_thinking_len = if (has_pending_thinking) state.md.line_buf.items.len else 0,
             .is_running = state.is_running,
             .valid = true,
         };
@@ -930,7 +967,18 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
             row += 1;
             idx += 1;
         }) {
-            const vr = visualRowAt(committed_rows, tail_rows, idx);
+            var vr = visualRowAt(committed_rows, tail_rows, idx);
+            if (idx + 1 < total) {
+                const next_vr = visualRowAt(committed_rows, tail_rows, idx + 1);
+                if (vr.vkind == .thinking_header and vr.fold_rail == .none and next_vr.vkind == .thinking_line) {
+                    vr.fold_rail = .top;
+                } else if (vr.vkind == .thinking_line and vr.fold_rail == .bottom and next_vr.vkind == .thinking_line) {
+                    vr.fold_rail = .middle;
+                }
+                if (vr.in_group and vr.outer_rail == .bottom and next_vr.in_group) {
+                    vr.outer_rail = .middle;
+                }
+            }
             if (vr.is_active) has_visible_shimmer = true;
             const hit_opt: ?*VisibleRowHit = if (row < state.visible_hits.len) &state.visible_hits[row] else null;
             if (hit_opt) |hp| {
@@ -1139,11 +1187,18 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
         }
     }
 
-    state.shimmer_active.store((has_visible_shimmer or state.is_running) and state.shimmer_enabled and tokens.mode != .no_color, .release);
-    state.ticker_active.store(state.pacer.hasPending() or state.shimmer_active.load(.acquire) or state.is_running, .release);
+    const need_anim = (has_visible_shimmer or state.is_running) and state.shimmer_enabled and tokens.mode != .no_color;
+    const need_fast = state.pacer.hasPending() or state.paced_dirty;
+    state.shimmer_active.store(need_anim, .release);
+    state.ticker_fast.store(need_fast, .release);
+    state.ticker_active.store(need_fast or need_anim, .release);
 
     // 5a. `@` reference autocomplete popup flush above composer
-    if (isAtPopupOpen(state) and win.height >= Layout.slash_popup_min_screen_height) {
+    if (!state.panel.open and state.pending_approval == null and state.pending_question == null and
+        !state.rewind_panel_open and !state.queue.focused and !state.at_popup_dismissed and
+        !isSlashPopupOpen(state) and state.at_candidates.items.len > 0 and
+        win.height >= Layout.slash_popup_min_screen_height)
+    {
         if (findActiveAtQuery(state.composer.items, state.cursor)) |at_q| {
             var matches: [Layout.at_popup_candidates_cap]usize = undefined;
             const mcount = filterAtCandidates(state.at_candidates.items, at_q.query, &matches);
@@ -1339,7 +1394,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                     printSegAdv(rwin, " ", row_st, 0, &col, max_col);
                     if (is_theme_arg and tokens.mode != .no_color) {
                         if (ThemeMode.fromStr(opt.value)) |tm| {
-                            const sw = if (tm == .system) theme.systemTokens(state.chrome.system_light, state.chrome.system_bg) else themeTokens(tm);
+                            const sw = if (tm == .system) state.systemPalette() else themeTokens(tm);
                             printSegAdv(rwin, "■", .{ .fg = sw.accent, .bg = row_bg }, 0, &col, max_col);
                             printSegAdv(rwin, "■", .{ .fg = sw.accent_alt, .bg = row_bg }, 0, &col, max_col);
                             printSegAdv(rwin, "■ ", .{ .fg = sw.ok, .bg = row_bg }, 0, &col, max_col);
@@ -2082,44 +2137,44 @@ pub fn renderStatusBar(
         @intCast(@min(@as(u64, 100), (state.prompt_tokens * 100) / state.active_context_window))
     else
         0;
-    var meter_buf: [16]u8 = undefined;
-    const meter = formatMiniMeter(&meter_buf, eff_ctx_pct, 4);
-    var ptok_buf: [24]u8 = undefined;
-    var wtok_buf: [24]u8 = undefined;
-    const ctx_compact = try fa.print("ctx {s} {d}%", .{ meter, eff_ctx_pct });
-    const ctx_tiny = try fa.print("{s} {d}%", .{ meter, eff_ctx_pct });
-    const ctx_full = if (state.prompt_tokens > 0)
-        try fa.print("ctx {s} {d}% · {s}/{s}", .{
-            meter,
-            eff_ctx_pct,
-            formatCompactTokens(&ptok_buf, state.prompt_tokens),
-            formatCompactTokens(&wtok_buf, state.active_context_window),
-        })
-    else
-        ctx_compact;
 
     const idle_tiers = [_][]const KeycapPair{ &IDLE_HINT_TIER0, &IDLE_HINT_TIER1, &IDLE_HINT_TIER2, &IDLE_HINT_TIER3, &.{} };
     const run_tiers = [_][]const KeycapPair{ &RUN_HINT_TIER0, &RUN_HINT_TIER1, &RUN_HINT_TIER2, &.{} };
     const hint_tiers: []const []const KeycapPair = if (state.is_running) &run_tiers else &idle_tiers;
 
     var hint_strings_buf: [5][]const u8 = undefined;
-    if (sidebar_visible) {
+    var telemetry_variants_buf: [6][]const u8 = undefined;
+    const right_variants: []const []const u8 = if (sidebar_visible) blk: {
         for (hint_tiers, 0..) |t, idx| {
             hint_strings_buf[idx] = try formatKeycapTier(fa, t);
         }
-    }
-    const telemetry_variants = [_][]const u8{
-        try fa.print("{s} · cache {d}% · {d} tok/s ", .{ ctx_full, state.kv_pct, state.tok_per_sec }),
-        try fa.print("{s} · cache {d}% · {d} tok/s ", .{ ctx_compact, state.kv_pct, state.tok_per_sec }),
-        try fa.print("{s} · cache {d}% ", .{ ctx_compact, state.kv_pct }),
-        try fa.print("{s} ", .{ctx_compact}),
-        try fa.print("{s} ", .{ctx_tiny}),
-        "",
+        break :blk hint_strings_buf[0..hint_tiers.len];
+    } else blk: {
+        var meter_buf: [16]u8 = undefined;
+        const meter = formatMiniMeter(&meter_buf, eff_ctx_pct, 4);
+        var ptok_buf: [24]u8 = undefined;
+        var wtok_buf: [24]u8 = undefined;
+        const ctx_compact = try fa.print("ctx {s} {d}%", .{ meter, eff_ctx_pct });
+        const ctx_tiny = try fa.print("{s} {d}%", .{ meter, eff_ctx_pct });
+        const ctx_full = if (state.prompt_tokens > 0)
+            try fa.print("ctx {s} {d}% · {s}/{s}", .{
+                meter,
+                eff_ctx_pct,
+                formatCompactTokens(&ptok_buf, state.prompt_tokens),
+                formatCompactTokens(&wtok_buf, state.active_context_window),
+            })
+        else
+            ctx_compact;
+        telemetry_variants_buf = .{
+            try fa.print("{s} · cache {d}% · {d} tok/s ", .{ ctx_full, state.kv_pct, state.tok_per_sec }),
+            try fa.print("{s} · cache {d}% · {d} tok/s ", .{ ctx_compact, state.kv_pct, state.tok_per_sec }),
+            try fa.print("{s} · cache {d}% ", .{ ctx_compact, state.kv_pct }),
+            try fa.print("{s} ", .{ctx_compact}),
+            try fa.print("{s} ", .{ctx_tiny}),
+            "",
+        };
+        break :blk &telemetry_variants_buf;
     };
-    const right_variants: []const []const u8 = if (sidebar_visible)
-        hint_strings_buf[0..hint_tiers.len]
-    else
-        &telemetry_variants;
 
     const is_scrolled = !state.auto_scroll and state.timeline_vp.total_items > state.last_body_rows;
     const notice = state.notice();
@@ -2302,7 +2357,7 @@ pub fn renderApprovalPanel(
     if (preview) |pvw| {
         const room: usize = @min(@as(usize, avail_h) -| base_h, 16);
         if (room >= 4) {
-            block = try buildApprovalPreviewBlock(fa, pvw, pv_state.split_toggled, @as(usize, comp_w) -| 4, room - 1);
+            block = try getOrBuildApprovalPreviewBlock(fa, pv_state, pvw, @as(usize, comp_w) -| 4, room - 1);
         }
     }
     const preview_h: usize = if (block) |b| 1 + b.rows + 1 else 0;
@@ -2571,6 +2626,65 @@ fn buildApprovalPreviewBlock(
     }
 }
 
+fn getOrBuildApprovalPreviewBlock(
+    fa: std.mem.Allocator,
+    pv_state: *state_mod.ApprovalPreview,
+    pvw: *const diff_mod.Preview,
+    width: usize,
+    max_rows: usize,
+) !ApprovalPreviewBlock {
+    const split = switch (pvw.*) {
+        .diff => diff_mod.chooseSplit(width, pv_state.split_toggled),
+        .command => false,
+    };
+    if (pv_state.layout_valid and
+        pv_state.layout_split == split and
+        pv_state.layout_width == width and
+        pv_state.layout_max_rows == max_rows)
+    {
+        pv_state.layout_hits += 1;
+        return .{
+            .header = pv_state.layout_header,
+            .is_diff = pv_state.layout_is_diff,
+            .path = pv_state.layout_path,
+            .added = pv_state.layout_added,
+            .removed = pv_state.layout_removed,
+            .new_file = pv_state.layout_new_file,
+            .split = pv_state.layout_split,
+            .body = if (pv_state.layout_is_diff)
+                .{ .diff = pv_state.layout_diff }
+            else
+                .{ .cmd = pv_state.layout_cmd },
+            .rows = pv_state.layout_rows,
+        };
+    }
+
+    const base_alloc = pv_state.alloc orelse return buildApprovalPreviewBlock(fa, pvw, pv_state.split_toggled, width, max_rows);
+    if (pv_state.layout_arena == null) {
+        pv_state.layout_arena = std.heap.ArenaAllocator.init(base_alloc);
+    } else {
+        _ = pv_state.layout_arena.?.reset(.retain_capacity);
+    }
+    const la = pv_state.layout_arena.?.allocator();
+    const blk = try buildApprovalPreviewBlock(la, pvw, pv_state.split_toggled, width, max_rows);
+    pv_state.layout_valid = true;
+    pv_state.layout_split = split;
+    pv_state.layout_width = width;
+    pv_state.layout_max_rows = max_rows;
+    pv_state.layout_header = blk.header;
+    pv_state.layout_is_diff = blk.is_diff;
+    pv_state.layout_path = blk.path;
+    pv_state.layout_added = blk.added;
+    pv_state.layout_removed = blk.removed;
+    pv_state.layout_new_file = blk.new_file;
+    pv_state.layout_rows = blk.rows;
+    switch (blk.body) {
+        .diff => |d| pv_state.layout_diff = d,
+        .cmd => |c| pv_state.layout_cmd = c,
+    }
+    return blk;
+}
+
 fn drawApprovalPreviewBody(pw: vaxis.Window, tokens: ThemeTokens, b: ApprovalPreviewBlock, scroll: usize) void {
     switch (b.body) {
         .diff => |lay| _ = diff_mod.draw(pw, tokens, lay, scroll),
@@ -2615,7 +2729,7 @@ fn renderApprovalFullscreen(
     });
     mwin.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.cardStyle() });
     const inner_w: usize = mwin.width;
-    const b = try buildApprovalPreviewBlock(fa, pvw, pv_state.split_toggled, inner_w -| 2, 0);
+    const b = try getOrBuildApprovalPreviewBlock(fa, pv_state, pvw, inner_w -| 2, 0);
     const body_h: usize = @as(usize, mwin.height) -| 2;
     const max_scroll = b.rows -| body_h;
     pv_state.scroll = @min(pv_state.scroll, max_scroll);
@@ -3244,7 +3358,7 @@ fn renderConfigPicker(
             const name = tf.options[i];
             if (tokens.mode != .no_color) {
                 if (ThemeMode.fromStr(name)) |tm| {
-                    const sw = if (tm == .system) theme.systemTokens(state.chrome.system_light, state.chrome.system_bg) else themeTokens(tm);
+                    const sw = if (tm == .system) state.systemPalette() else themeTokens(tm);
                     printSegAdv(row_w, "■", .{ .fg = sw.accent, .bg = row_bg }, 0, &col, max_c);
                     printSegAdv(row_w, "■", .{ .fg = sw.accent_alt, .bg = row_bg }, 0, &col, max_c);
                     printSegAdv(row_w, "■ ", .{ .fg = sw.ok, .bg = row_bg }, 0, &col, max_c);
@@ -3616,10 +3730,7 @@ fn renderCtrlPStatusTab(
     rows: usize,
     pw: usize,
 ) !void {
-    var skill_cnt: usize = 0;
-    for (state.at_candidates.items) |ac| {
-        if (ac.kind == .skill) skill_cnt += 1;
-    }
+    const skill_cnt: usize = state.at_skill_count;
     const ver = if (state.chrome.version().len > 0) state.chrome.version() else "0.2.0";
     const unknown_line: []const u8 = if (state.unknown_calls.items.len > 0)
         try fa.print("  Unresolved {d} call(s): {s} (run /reconcile)", .{ state.unknown_calls.items.len, state.unknown_calls.items[0] })

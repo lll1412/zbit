@@ -41,12 +41,20 @@ pub fn permBadgeLabel(perm: []const u8) []const u8 {
 }
 
 fn tailTruncate(fa: std.mem.Allocator, s: []const u8, max_cols: usize) ![]const u8 {
-    if (utf8DisplayWidth(s) <= max_cols) return s;
+    var rem_w = utf8DisplayWidth(s);
+    if (rem_w <= max_cols) return s;
     if (max_cols == 0) return "";
     if (max_cols == 1) return "…";
     var start: usize = 0;
-    while (start < s.len and utf8DisplayWidth(s[start..]) + 1 > max_cols) {
-        start += std.unicode.utf8ByteSequenceLength(s[start]) catch 1;
+    while (start < s.len and rem_w + 1 > max_cols) {
+        const sl = std.unicode.utf8ByteSequenceLength(s[start]) catch 1;
+        const next_s = @min(s.len, start + sl);
+        const cp: u21 = if (next_s - start == sl)
+            (std.unicode.utf8Decode(s[start..next_s]) catch s[start])
+        else
+            s[start];
+        rem_w -|= theme.codepointDisplayWidth(cp);
+        start = next_s;
     }
     start = @min(start, s.len);
     return fa.print("…{s}", .{s[start..]});

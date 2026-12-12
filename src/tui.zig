@@ -161,11 +161,11 @@ pub fn runWithPrompt(
     state.req_config_get = client.request("config/get", "{}") catch null;
     state.req_provider_get = client.request("provider/get", "{}") catch null;
     state.req_models_list = client.request("models/list", "{}") catch null;
-    state.req_models_refresh = client.request("models/refresh", "{}") catch null;
     state.req_sessions_list = client.request("session/list", "{}") catch null;
     state.req_ext_list = client.request("ext/list", "{}") catch null;
     state.req_workspace_files = client.request("workspace/files", "{\"limit\":256}") catch null;
     state.req_context_stats = client.request("session/context_stats", "{}") catch null;
+    state.req_models_refresh = client.request("models/refresh", "{}") catch null;
     if (initial_prompt) |p| {
         if (p.len > 0) {
             try state.pushHistory(l0, p);
@@ -177,7 +177,7 @@ pub fn runWithPrompt(
     var ticker_stop: std.atomic.Value(bool) = .init(false);
     var group: std.Io.Group = .init;
     try group.concurrent(io, rpcReaderTask, .{ io, client, &loop, &reader_stop });
-    try group.concurrent(io, frameTickerTask, .{ io, &loop, &ticker_stop, &state.ticker_active, &state.tick_pending });
+    try group.concurrent(io, frameTickerTask, .{ io, &loop, &ticker_stop, &state.ticker_active, &state.ticker_fast, &state.tick_pending });
     defer {
         ticker_stop.store(true, .release);
         reader_stop.store(true, .release);
@@ -197,14 +197,12 @@ pub fn runWithPrompt(
 
     while (!state.should_quit) {
         const first_ev = loop.nextEvent() catch break;
-        state.immediate_render_needed = (first_ev != .rpc_msg and first_ev != .shimmer_tick);
-        state.paced_dirty = false;
+        state.immediate_render_needed = false;
         try dispatchAppEvent(l0, &vx, tty.writer(), client, &state, first_ev);
 
         var drained: usize = 0;
         while (!state.should_quit and drained < Layout.batch_drain_max_events) : (drained += 1) {
             const next_ev = (loop.tryEvent() catch null) orelse break;
-            if (next_ev != .rpc_msg and next_ev != .shimmer_tick) state.immediate_render_needed = true;
             try dispatchAppEvent(l0, &vx, tty.writer(), client, &state, next_ev);
         }
         if (state.editor_requested) {
@@ -236,7 +234,10 @@ pub fn runWithPrompt(
             state.immediate_render_needed = false;
             state.paced_dirty = false;
         }
-        state.ticker_active.store(state.pacer.hasPending() or state.shimmer_active.load(.acquire) or state.is_running, .release);
+        const need_fast = state.pacer.hasPending() or state.paced_dirty;
+        const need_anim = state.shimmer_enabled and !state.no_color and (state.shimmer_active.load(.acquire) or state.is_running);
+        state.ticker_fast.store(need_fast, .release);
+        state.ticker_active.store(need_fast or need_anim, .release);
     }
 }
 
@@ -402,9 +403,17 @@ fn applyColorReport(state: *TuiAppState, report: vaxis.Color.Report) void {
         .bg => {},
         else => return,
     }
+    const new_light = theme.isLightBackground(report.value);
+    if (std.meta.eql(state.chrome.system_bg, report.value) and state.chrome.system_light == new_light) {
+        return;
+    }
     state.chrome.system_bg = report.value;
-    state.chrome.system_light = theme.isLightBackground(report.value);
-    if (state.theme_mode == .system) state.needs_full_refresh = true;
+    state.chrome.system_light = new_light;
+    state.refreshSystemTokensCache();
+    if (state.theme_mode == .system) {
+        state.needs_full_refresh = true;
+        state.immediate_render_needed = true;
+    }
 }
 
 fn dispatchAppEvent(
@@ -416,7 +425,10 @@ fn dispatchAppEvent(
     ev: AppEvent,
 ) !void {
     switch (ev) {
-        .winsize => |ws| try vx.resize(l0, tty_w, ws),
+        .winsize => |ws| {
+            try vx.resize(l0, tty_w, ws);
+            state.immediate_render_needed = true;
+        },
         .mouse => |mouse| try handleMouseEvent(l0, vx, state, mouse),
         .paste_start => {
             state.in_paste = true;
@@ -425,11 +437,15 @@ fn dispatchAppEvent(
         .paste_end => {
             state.in_paste = false;
             defer state.paste_buf.clearRetainingCapacity();
-            if (state.paste_buf.items.len > 0) try state_mod.insertPastedText(l0, state, state.paste_buf.items);
+            if (state.paste_buf.items.len > 0) {
+                try state_mod.insertPastedText(l0, state, state.paste_buf.items);
+                state.immediate_render_needed = true;
+            }
         },
         .paste => |txt| {
             defer l0.free(txt);
             try state_mod.insertPastedText(l0, state, txt);
+            state.immediate_render_needed = true;
         },
         .rpc_msg => |msg| {
             defer client.freeMessage(msg);
@@ -450,10 +466,26 @@ fn dispatchAppEvent(
             if (try state.pacer.stepDrain(l0, &state.md)) {
                 changed = true;
             }
-            state.shimmer_tick_div +%= 1;
-            if (state.shimmer_tick_div >= Layout.shimmer_tick_divisor) {
-                state.shimmer_tick_div = 0;
-                if (state.shimmer_enabled and !state.no_color and (state.is_running or state.md.hasActiveActivity())) {
+            if (state.paced_dirty) {
+                changed = true;
+            }
+            if (state.shimmer_enabled and !state.no_color and (state.is_running or state.md.hasActiveActivity())) {
+                const anim_period_ms: i64 = Layout.frame_tick_ms * @as(i64, Layout.shimmer_tick_divisor);
+                var due = false;
+                if (state.io_opt) |io| {
+                    const now_ms = theme.nowTuiMs(io);
+                    if (state.last_shimmer_ms == 0 or (now_ms - state.last_shimmer_ms) >= anim_period_ms - 4) {
+                        state.last_shimmer_ms = now_ms;
+                        due = true;
+                    }
+                } else {
+                    state.shimmer_tick_div +%= 1;
+                    if (state.shimmer_tick_div >= Layout.shimmer_tick_divisor) {
+                        state.shimmer_tick_div = 0;
+                        due = true;
+                    }
+                }
+                if (due) {
                     state.shimmer_phase +%= 1;
                     changed = true;
                 }
@@ -462,14 +494,16 @@ fn dispatchAppEvent(
         },
         .focus_in => {
             state.chrome.focused = true;
-            vx.queryColor(tty_w, .bg) catch {};
+            if (state.theme_mode == .system) vx.queryColor(tty_w, .bg) catch {};
         },
         .focus_out => state.chrome.focused = false,
         .color_report => |report| applyColorReport(state, report),
         .key_press => |key| if (state.in_paste)
             try state_mod.accumulatePasteKey(l0, state, key)
-        else
-            try handleKeyPress(l0, vx, tty_w, client, state, key),
+        else {
+            try handleKeyPress(l0, vx, tty_w, client, state, key);
+            state.immediate_render_needed = true;
+        },
     }
 }
 
@@ -611,11 +645,18 @@ fn frameTickerTask(
     loop: *vaxis.Loop(AppEvent),
     stop_flag: *std.atomic.Value(bool),
     active_flag: *std.atomic.Value(bool),
+    fast_flag: *std.atomic.Value(bool),
     tick_pending: *std.atomic.Value(bool),
 ) void {
+    const anim_tick_ms: i64 = Layout.frame_tick_ms * @as(i64, Layout.shimmer_tick_divisor);
     while (!stop_flag.load(.acquire)) {
         const active = active_flag.load(.acquire);
-        const sleep_ms: i64 = if (active) Layout.frame_tick_ms else Layout.idle_tick_ms;
+        const sleep_ms: i64 = if (!active)
+            Layout.idle_tick_ms
+        else if (fast_flag.load(.acquire))
+            Layout.frame_tick_ms
+        else
+            anim_tick_ms;
         io.sleep(.fromMilliseconds(sleep_ms), .awake) catch return;
         if (stop_flag.load(.acquire)) return;
         if (!active_flag.load(.acquire)) continue;
@@ -639,6 +680,24 @@ test "benchmarkRenderFrames measures 80x24 TUI frames cleanly with zero leaks" {
     try std.testing.expect(m.frame_allocs > 0);
     try std.testing.expectEqual(@as(usize, 1), m.cache_misses);
     try std.testing.expect(m.cache_hits >= 5);
+}
+
+test "perf: duplicate OSC 11 color report skips full refresh and reuses cached system palette" {
+    var st = TuiAppState.init(false);
+    defer st.deinit(std.testing.allocator);
+    st.theme_mode = .system;
+
+    const bg_report: vaxis.Color.Report = .{ .kind = .bg, .value = .{ 0x10, 0x14, 0x18 } };
+    applyColorReport(&st, bg_report);
+    try std.testing.expect(st.needs_full_refresh);
+    try std.testing.expect(st.immediate_render_needed);
+    try std.testing.expectEqualDeep(theme.systemTokens(st.chrome.system_light, st.chrome.system_bg), st.systemPalette());
+
+    st.needs_full_refresh = false;
+    st.immediate_render_needed = false;
+    applyColorReport(&st, bg_report);
+    try std.testing.expect(!st.needs_full_refresh);
+    try std.testing.expect(!st.immediate_render_needed);
 }
 
 test {

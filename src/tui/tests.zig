@@ -4552,3 +4552,105 @@ test "OpenCode Timeline presets, Advanced group/fold/hide toggles, timeline tab,
         try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h2.vx.screen, "_END = 42"));
     }
 }
+
+test "perf: live thinking ticks and intra-line deltas reuse VisualRowCache" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var h = try TestRenderHarness.init(gpa, io, 80, 24);
+    defer h.deinit();
+
+    // 1. Folded live thinking (quiet/compact default folds thinking): 100ms timer ticks & intra-line deltas stay O(1)
+    h.state.md.clock_override_ms = 1_000;
+    try h.state.md.appendUserMessage(gpa, "check perf");
+    try h.state.md.feedThinking(gpa, "alpha ");
+    try h.render();
+    const misses_after_first = h.state.row_cache.misses;
+
+    h.state.md.clock_override_ms = 1_100;
+    try h.render();
+    try h.state.md.feedThinking(gpa, "beta ");
+    h.state.md.clock_override_ms = 1_200;
+    try h.render();
+    try std.testing.expectEqual(misses_after_first, h.state.row_cache.misses);
+    try std.testing.expect(h.state.row_cache.hits >= 2);
+
+    // 2. Expanded live thinking: intra-line append and +100ms clock tick keep full cache intact via rebuildTailRows
+    h.state.md.clock_override_ms = 2_000;
+    if (h.state.row_cache.active_thinking.fold_is_folded) {
+        try h.state.toggleFoldOverride(gpa, h.state.row_cache.active_thinking.think_fk, true);
+    }
+    try h.render();
+    const misses_expanded = h.state.row_cache.misses;
+    h.state.md.clock_override_ms = 2_300;
+    try h.state.md.feedThinking(gpa, "gamma");
+    try h.render();
+    try std.testing.expectEqual(misses_expanded, h.state.row_cache.misses);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "alpha beta gamma")) != null);
+}
+
+test "perf: multi-turn prefix cache hits during last-turn newline streaming" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var h = try TestRenderHarness.init(gpa, io, 80, 24);
+    defer h.deinit();
+
+    try h.state.md.appendUserMessage(gpa, "turn 1");
+    try h.state.md.feedText(gpa, "answer 1 line\n");
+    try h.state.md.appendUserMessage(gpa, "turn 2");
+    try h.state.md.feedText(gpa, "answer 2 line\n");
+    try h.state.md.appendUserMessage(gpa, "turn 3");
+    try h.state.md.feedText(gpa, "streaming line 1\n");
+    try h.render();
+    const hits_before = h.state.row_cache.prefix_hits;
+
+    try h.state.md.feedText(gpa, "streaming line 2\nstreaming line 3\n");
+    try h.render();
+    try std.testing.expect(h.state.row_cache.prefix_hits > hits_before);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "streaming line 3")) != null);
+}
+
+test "perf: approval preview layout cache reuses LCS layout across unchanged frames" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var h = try TestRenderHarness.init(gpa, io, 100, 30);
+    defer h.deinit();
+
+    const ev = try approvalEvent(gpa, 11, "edit", approval_diff_preview);
+    defer gpa.free(ev);
+    try handleRpcEvent(gpa, &h.state, &h.client, ev);
+    try h.render();
+    const hits_first = h.state.approval_preview.layout_hits;
+    try h.render();
+    try std.testing.expect(h.state.approval_preview.layout_hits > hits_first);
+}
+
+test "perf: no-op mouse motion skips immediate_render_needed while hover transitions trigger it" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var h = try TestRenderHarness.init(gpa, io, 90, 28);
+    defer h.deinit();
+
+    try h.state.md.appendUserMessage(gpa, "q");
+    try h.state.md.feedThinking(gpa, "inner thought\n");
+    try h.state.md.feedText(gpa, "final answer\n");
+    try h.render();
+
+    const thought_row = (try findRowContaining(gpa, &h.vx.screen, "◇ Thought")).?;
+
+    // Clear flag and emit off-target motion while hover_pointer is already false -> no redraw
+    h.state.immediate_render_needed = false;
+    try handleMouseEvent(gpa, &h.vx, &h.state, .{ .col = 0, .row = 25, .button = .none, .mods = .{}, .type = .motion });
+    try std.testing.expect(!h.state.hover_pointer);
+    try std.testing.expect(!h.state.immediate_render_needed);
+
+    // Motion onto foldable thinking header transitions hover_pointer -> triggers redraw
+    try handleMouseEvent(gpa, &h.vx, &h.state, .{ .col = 4, .row = @intCast(thought_row), .button = .none, .mods = .{}, .type = .motion });
+    try std.testing.expect(h.state.hover_pointer);
+    try std.testing.expect(h.state.immediate_render_needed);
+
+    // Steady-state motion on the same hover state -> no redundant redraw
+    h.state.immediate_render_needed = false;
+    try handleMouseEvent(gpa, &h.vx, &h.state, .{ .col = 5, .row = @intCast(thought_row), .button = .none, .mods = .{}, .type = .motion });
+    try std.testing.expect(h.state.hover_pointer);
+    try std.testing.expect(!h.state.immediate_render_needed);
+}

@@ -470,6 +470,9 @@ pub const MarkdownStreamState = struct {
     turn_count: usize = 0,
     content_generation: u64 = 0,
     committed_generation: u64 = 0,
+    prefix_generation: u64 = 0,
+    last_turn_start_li: usize = 0,
+    active_tool_count: usize = 0,
     io_opt: ?std.Io = null,
     clock_override_ms: ?i64 = null,
     line_buf: std.ArrayList(u8) = .empty,
@@ -510,8 +513,11 @@ pub const MarkdownStreamState = struct {
         self.in_thinking = false;
         self.attempt_line_mark = 0;
         self.attempt_thinking_mark = 0;
+        self.last_turn_start_li = 0;
+        self.active_tool_count = 0;
         self.content_generation +%= 1;
         self.committed_generation +%= 1;
+        self.prefix_generation +%= 1;
     }
 
     pub fn markAttemptBoundary(self: *MarkdownStreamState) void {
@@ -534,8 +540,25 @@ pub const MarkdownStreamState = struct {
         self.in_code_fence = false;
         self.fence_lang_len = 0;
         self.in_thinking = false;
+        var active_tools: usize = 0;
+        var last_user_li: usize = 0;
+        var in_user_run = false;
+        for (self.lines.items, 0..) |ln, idx| {
+            if (ln.kind == .tool_running) active_tools += 1;
+            if (ln.kind == .user_message) {
+                if (!in_user_run) {
+                    last_user_li = idx;
+                    in_user_run = true;
+                }
+            } else {
+                in_user_run = false;
+            }
+        }
+        self.active_tool_count = active_tools;
+        self.last_turn_start_li = last_user_li;
         self.content_generation +%= 1;
         self.committed_generation +%= 1;
+        self.prefix_generation +%= 1;
     }
 
     pub fn currentMs(self: *const MarkdownStreamState) i64 {
@@ -553,17 +576,15 @@ pub const MarkdownStreamState = struct {
     }
 
     pub fn hasActiveActivity(self: *const MarkdownStreamState) bool {
-        if (self.activeThinkingElapsedMs() != null) return true;
-        for (self.lines.items) |ln| {
-            if (ln.kind == .tool_running) return true;
-        }
-        return false;
+        return self.activeThinkingElapsedMs() != null or self.active_tool_count > 0;
     }
 
     pub fn freezeActiveThinking(self: *MarkdownStreamState) void {
         if (self.active_thinking_seg) |idx| {
+            var seg_turn = self.turn_count;
             if (idx < self.thinking_segments.items.len) {
                 const seg = &self.thinking_segments.items[idx];
+                seg_turn = seg.turn_num;
                 if (seg.end_ms == null) {
                     seg.end_ms = @max(seg.start_ms, self.currentMs());
                 }
@@ -571,6 +592,7 @@ pub const MarkdownStreamState = struct {
             self.active_thinking_seg = null;
             self.content_generation +%= 1;
             self.committed_generation +%= 1;
+            if (seg_turn < self.turn_count) self.prefix_generation +%= 1;
         }
     }
 
@@ -684,6 +706,7 @@ pub const MarkdownStreamState = struct {
         };
         item.call_id_len = copyCallId(&item.call_id, call_id);
         try self.lines.append(alloc, item);
+        self.active_tool_count += 1;
         self.content_generation +%= 1;
         self.committed_generation +%= 1;
     }
@@ -760,6 +783,7 @@ pub const MarkdownStreamState = struct {
         if (matched_idx) |mi| {
             hdr_idx = mi;
             self.lines.items[mi].kind = end_kind;
+            self.active_tool_count -|= 1;
             if (target.len > 0 and self.lines.items[mi].tool_target.len == 0) {
                 self.lines.items[mi].tool_target = try alloc.dupe(u8, target);
             }
@@ -811,6 +835,11 @@ pub const MarkdownStreamState = struct {
             const skip: usize = if (keep_tail and total > tool_store_max_lines) total - tool_store_max_lines else 0;
             var seen: usize = 0;
             var shown: usize = 0;
+            var out_lines: std.ArrayList(RenderedLine) = .empty;
+            defer {
+                for (out_lines.items) |ol| alloc.free(ol.text);
+                out_lines.deinit(alloc);
+            }
             var it = std.mem.splitScalar(u8, clean, '\n');
             while (it.next()) |raw_ln| {
                 const tr = std.mem.trim(u8, raw_ln, " \t\r");
@@ -820,15 +849,19 @@ pub const MarkdownStreamState = struct {
                 if (shown >= tool_store_max_lines) break;
                 const out_txt = try alloc.dupe(u8, tr);
                 errdefer alloc.free(out_txt);
-                try self.lines.insert(alloc, insert_idx, .{ .kind = .tool_output, .text = out_txt });
-                insert_idx += 1;
+                try out_lines.append(alloc, .{ .kind = .tool_output, .text = out_txt });
                 shown += 1;
+            }
+            if (out_lines.items.len > 0) {
+                try self.lines.insertSlice(alloc, insert_idx, out_lines.items);
+                out_lines.clearRetainingCapacity();
             }
             const tot32: u32 = @intCast(@min(total, std.math.maxInt(u32)));
             self.lines.items[hdr_idx].output_total = @max(tot32, info.output_total_lines orelse 0);
         }
         self.content_generation +%= 1;
         self.committed_generation +%= 1;
+        if (hdr_idx < self.last_turn_start_li) self.prefix_generation +%= 1;
         self.markAttemptBoundary();
     }
 
@@ -840,7 +873,9 @@ pub const MarkdownStreamState = struct {
         self.turn_count += 1;
         if (self.lines.items.len > 0) {
             try self.lines.append(alloc, .{ .kind = .paragraph, .text = try alloc.dupe(u8, "") });
+            self.prefix_generation +%= 1;
         }
+        self.last_turn_start_li = self.lines.items.len;
         const clean = try sanitizeTerminalText(alloc, text);
         defer alloc.free(clean);
 

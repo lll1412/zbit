@@ -78,6 +78,7 @@ pub fn handleMouseEvent(l0: std.mem.Allocator, vx: *vaxis.Vaxis, state: *TuiAppS
         if (hover != state.hover_pointer) {
             state.hover_pointer = hover;
             vx.setMouseShape(if (hover) .pointer else .default);
+            state.immediate_render_needed = true;
         }
         return;
     }
@@ -89,16 +90,19 @@ pub fn handleMouseEvent(l0: std.mem.Allocator, vx: *vaxis.Vaxis, state: *TuiAppS
                 if (mouse.mods.ctrl) {
                     if (hit.linkAt(ucol)) |uri| {
                         openUriWithSystemDefault(l0, state, uri);
+                        state.immediate_render_needed = true;
                         return;
                     }
                 }
                 if (hit.fold_key) |fk| {
                     try state.toggleFoldOverride(l0, fk, hit.fold_is_folded);
+                    state.immediate_render_needed = true;
                     return;
                 }
                 if (hit.linkAt(ucol)) |uri| {
                     if (mouse.mods.alt) {
                         openUriWithSystemDefault(l0, state, uri);
+                        state.immediate_render_needed = true;
                     }
                 }
             }
@@ -106,57 +110,95 @@ pub fn handleMouseEvent(l0: std.mem.Allocator, vx: *vaxis.Vaxis, state: *TuiAppS
         .wheel_up => {
             if (state.rewind_panel_open) {
                 if (state.rewind_step == .pick_turn) {
+                    const prev_sel = state.rewind_vp.selected;
+                    const prev_off = state.rewind_vp.scroll_offset;
                     state.rewind_vp.total_items = state.rewind_turns.items.len;
                     state.rewind_vp.moveUp(Layout.slash_popup_max_rows);
-                } else {
+                    if (state.rewind_vp.selected != prev_sel or state.rewind_vp.scroll_offset != prev_off) {
+                        state.immediate_render_needed = true;
+                    }
+                } else if (state.rewind_restore_files) {
                     state.rewind_restore_files = false;
+                    state.immediate_render_needed = true;
                 }
                 return;
             }
             if (state.panel.open) {
                 if (state.panel.tab == .config) {
+                    const prev = state.panel.config_vp;
                     state.panel.config_vp.moveUp(state.panel.bodyRows());
+                    if (!std.meta.eql(prev, state.panel.config_vp)) state.immediate_render_needed = true;
                 } else if (state.panel.tab == .jobs) {
+                    const prev = state.panel.jobs_vp;
                     state.panel.jobs_vp.moveUp(state.panel.bodyRows());
+                    if (!std.meta.eql(prev, state.panel.jobs_vp)) state.immediate_render_needed = true;
                 } else if (state.panel.tab == .timeline) {
+                    const prev = state.panel.timeline_vp;
                     state.panel.timeline_vp.total_items = if (state.panel.timeline_advanced_open) 11 else 7;
                     state.panel.timeline_vp.moveUp(state.panel.bodyRows());
+                    if (!std.meta.eql(prev, state.panel.timeline_vp)) state.immediate_render_needed = true;
                 } else if (state.panel.tab.isReadOnly()) {
+                    const prev = state.panel.readonly_vp;
                     state.panel.readonly_vp.scrollBy(-Layout.mouse_scroll_step, state.panel.bodyRows());
+                    if (!std.meta.eql(prev, state.panel.readonly_vp)) state.immediate_render_needed = true;
                 }
                 return;
             }
+            const prev_auto = state.auto_scroll;
+            const prev_off = state.timeline_vp.scroll_offset;
             state.auto_scroll = false;
             state.timeline_vp.scrollBy(-Layout.mouse_scroll_step, state.last_body_rows);
+            if (state.auto_scroll != prev_auto or state.timeline_vp.scroll_offset != prev_off) {
+                state.immediate_render_needed = true;
+            }
         },
         .wheel_down => {
             if (state.rewind_panel_open) {
                 if (state.rewind_step == .pick_turn) {
+                    const prev_sel = state.rewind_vp.selected;
+                    const prev_off = state.rewind_vp.scroll_offset;
                     state.rewind_vp.total_items = state.rewind_turns.items.len;
                     state.rewind_vp.moveDown(Layout.slash_popup_max_rows);
-                } else {
+                    if (state.rewind_vp.selected != prev_sel or state.rewind_vp.scroll_offset != prev_off) {
+                        state.immediate_render_needed = true;
+                    }
+                } else if (!state.rewind_restore_files) {
                     state.rewind_restore_files = true;
+                    state.immediate_render_needed = true;
                 }
                 return;
             }
             if (state.panel.open) {
                 if (state.panel.tab == .config) {
+                    const prev = state.panel.config_vp;
                     state.panel.config_vp.moveDown(state.panel.bodyRows());
+                    if (!std.meta.eql(prev, state.panel.config_vp)) state.immediate_render_needed = true;
                 } else if (state.panel.tab == .jobs) {
+                    const prev = state.panel.jobs_vp;
                     state.panel.jobs_vp.moveDown(state.panel.bodyRows());
+                    if (!std.meta.eql(prev, state.panel.jobs_vp)) state.immediate_render_needed = true;
                 } else if (state.panel.tab == .timeline) {
+                    const prev = state.panel.timeline_vp;
                     state.panel.timeline_vp.total_items = if (state.panel.timeline_advanced_open) 11 else 7;
                     state.panel.timeline_vp.moveDown(state.panel.bodyRows());
+                    if (!std.meta.eql(prev, state.panel.timeline_vp)) state.immediate_render_needed = true;
                 } else if (state.panel.tab.isReadOnly()) {
+                    const prev = state.panel.readonly_vp;
                     state.panel.readonly_vp.scrollBy(Layout.mouse_scroll_step, state.panel.bodyRows());
+                    if (!std.meta.eql(prev, state.panel.readonly_vp)) state.immediate_render_needed = true;
                 }
                 return;
             }
+            const prev_auto = state.auto_scroll;
+            const prev_off = state.timeline_vp.scroll_offset;
             state.timeline_vp.scrollBy(Layout.mouse_scroll_step, state.last_body_rows);
             if (state.timeline_vp.total_items <= state.last_body_rows or
                 state.timeline_vp.scroll_offset + state.last_body_rows >= state.timeline_vp.total_items)
             {
                 state.auto_scroll = true;
+            }
+            if (state.auto_scroll != prev_auto or state.timeline_vp.scroll_offset != prev_off) {
+                state.immediate_render_needed = true;
             }
         },
         else => {},
@@ -586,6 +628,7 @@ fn handleKeyPressInner(
             state.revertAllPreviews();
             state.cfg_picker = null;
             state.panel.open = false;
+            state.flushTimelinePrefsToDisk(l0);
         } else {
             state.revertSlashArgPreviews();
             state.panel.openTab(.config);
@@ -753,16 +796,19 @@ fn handleKeyPressInner(
         }
         if (key.matches(vaxis.Key.escape, .{}) or key.matches('q', .{})) {
             state.panel.open = false;
+            state.flushTimelinePrefsToDisk(l0);
             return;
         }
         if (key.matches(vaxis.Key.tab, .{ .shift = true })) {
             state.panel.prevTab();
+            if (state.panel.tab != .timeline) state.flushTimelinePrefsToDisk(l0);
             if (state.panel.tab == .jobs) sendJobsListRpc(client, state);
             if (state.panel.tab == .context) sendContextStatsRpc(client, state);
             return;
         }
         if (key.matches(vaxis.Key.tab, .{})) {
             state.panel.nextTab();
+            if (state.panel.tab != .timeline) state.flushTimelinePrefsToDisk(l0);
             if (state.panel.tab == .jobs) sendJobsListRpc(client, state);
             if (state.panel.tab == .context) sendContextStatsRpc(client, state);
             return;
@@ -770,6 +816,7 @@ fn handleKeyPressInner(
         if (key.codepoint >= '1' and key.codepoint <= '6' and !key.mods.ctrl and !key.mods.alt) {
             const idx: u8 = @intCast(key.codepoint - '1');
             state.panel.openTab(@fromBackingInt(@intCast(idx)));
+            if (state.panel.tab != .timeline) state.flushTimelinePrefsToDisk(l0);
             if (state.panel.tab == .jobs) sendJobsListRpc(client, state);
             if (state.panel.tab == .context) sendContextStatsRpc(client, state);
             return;
@@ -1592,6 +1639,7 @@ fn handleConfigPickerKey(l0: std.mem.Allocator, client: *serve.Client, state: *T
 }
 
 fn handleTimelinePanelKey(l0: std.mem.Allocator, state: *TuiAppState, key: vaxis.Key) !void {
+    _ = l0;
     const item_count: usize = if (state.panel.timeline_advanced_open) 11 else 7;
     state.panel.timeline_vp.total_items = item_count;
     if (key.matches(vaxis.Key.up, .{}) or key.matches('k', .{})) {
@@ -1684,8 +1732,8 @@ fn handleTimelinePanelKey(l0: std.mem.Allocator, state: *TuiAppState, key: vaxis
 
     if (changed) {
         state.bumpTimelinePrefs();
-        if (state.io_opt) |io| state.saveTimelinePrefsToDisk(l0, io);
-        state.panel.setStatusSlot("Timeline updated (saved)");
+        state.timeline_prefs_dirty = true;
+        state.panel.setStatusSlot("Timeline updated");
     }
 }
 
@@ -2146,6 +2194,7 @@ fn parseRewindArgs(raw: []const u8) ?ParsedRewindArgs {
 
 fn openRewindPanel(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState) void {
     state.panel.open = false;
+    state.flushTimelinePrefsToDisk(l0);
     state.queue.focused = false;
     state.clearRewindTurns(l0);
     state.rewind_vp = .{};
