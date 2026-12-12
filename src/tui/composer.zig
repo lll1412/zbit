@@ -716,7 +716,8 @@ pub const ConfigFieldId = enum(usize) {
     mouse = 9,
     running_queue_mode = 10,
     notify = 11,
-    permission_mode = 12,
+    exit_summary = 12,
+    permission_mode = 13,
 
     pub const count = @typeInfo(ConfigFieldId).@"enum".field_names.len;
 
@@ -733,7 +734,7 @@ pub const ConfigFieldId = enum(usize) {
         return switch (self) {
             .provider, .provider_base_url, .provider_api_key => .provider,
             .model, .effort, .compaction_enabled => .model,
-            .theme, .view, .shimmer, .mouse, .running_queue_mode, .notify => .appearance,
+            .theme, .view, .shimmer, .mouse, .running_queue_mode, .notify, .exit_summary => .appearance,
             .permission_mode => .safety,
         };
     }
@@ -752,6 +753,7 @@ pub const ConfigFieldId = enum(usize) {
             .mouse => "mouse",
             .running_queue_mode => "queue mode",
             .notify => "notify",
+            .exit_summary => "exit summary",
             .permission_mode => "permissions",
         };
     }
@@ -902,6 +904,7 @@ pub fn defaultConfigFields() [ConfigFieldId.count]ConfigField {
         .{ .key = "tui.mouse", .locked = false, .source = "default", .options = &.{ "true", "false" }, .selected_opt = 0 },
         .{ .key = "input.running_queue_mode", .locked = false, .source = "default", .options = &.{ "follow_up", "steer" }, .selected_opt = 0 },
         .{ .key = "tui.notify", .locked = false, .source = "default", .options = &.{ "auto", "osc9", "bell", "off" }, .selected_opt = 0 },
+        .{ .key = "tui.exit_summary", .locked = false, .source = "default", .options = &.{ "true", "false" }, .selected_opt = 0 },
         .{ .key = "permission_mode", .locked = false, .source = "default", .options = &.{ "ask", "auto", "full-access" }, .selected_opt = 0 },
     };
 }
@@ -1297,6 +1300,7 @@ pub fn formatConfigNotice(buf: []u8, key: []const u8, value: []const u8) []const
     if (std.mem.startsWith(u8, k, "input.")) k = k["input.".len..];
     if (std.mem.eql(u8, k, "compaction.enabled")) k = "compaction";
     if (std.mem.eql(u8, k, "running_queue_mode")) k = "queue mode";
+    if (std.mem.eql(u8, k, "exit_summary")) k = "exit summary";
     if (std.mem.eql(u8, k, "permission_mode")) k = "permissions";
     const v: []const u8 = if (std.mem.eql(u8, value, "true")) "on" else if (std.mem.eql(u8, value, "false")) "off" else value;
     return std.fmt.bufPrint(buf, "{s}: {s}", .{ k, v }) catch buf[0..0];
@@ -1374,6 +1378,7 @@ test "formatConfigNotice never emits a bare boolean" {
     try std.testing.expectEqualStrings("shimmer: off", formatConfigNotice(&buf, "tui.shimmer", "false"));
     try std.testing.expectEqualStrings("view: verbose", formatConfigNotice(&buf, "tui.view", "verbose"));
     try std.testing.expectEqualStrings("compaction: on", formatConfigNotice(&buf, "compaction.enabled", "true"));
+    try std.testing.expectEqualStrings("exit summary: off", formatConfigNotice(&buf, "tui.exit_summary", "false"));
     try std.testing.expect(configFieldUsesPicker(.model) and !configFieldUsesPicker(.theme));
 }
 

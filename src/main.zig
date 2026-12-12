@@ -2225,9 +2225,59 @@ fn execInteractiveTui(
     server_started = true;
 
     const initial: ?[]const u8 = if (opts.prompt.len > 0) opts.prompt else null;
-    try tui_mod.runWithPrompt(gpa, io, env_map, &client, initial);
+    var exit_summary = try tui_mod.runWithPrompt(gpa, io, env_map, &client, initial);
     client.deinit();
     try group.await(io);
+
+    // Populate authoritative persisted session state before `session.deinit()` runs.
+    const will_remove_empty = session.auto_remove_empty_wal and
+        session.history.items.len == 0 and
+        session.next_turn_id == 1 and
+        session.active_wal_path.len > 0;
+    exit_summary.session_saved = !will_remove_empty and session.active_wal_path.len > 0;
+    if (exit_summary.session_saved) {
+        const wal_base = std.fs.path.basename(session.active_wal_path);
+        const sid = if (std.mem.endsWith(u8, wal_base, ".wal"))
+            wal_base[0 .. wal_base.len - ".wal".len]
+        else
+            wal_base;
+        exit_summary.setSessionId(sid);
+    }
+
+    var turn_count: usize = 0;
+    var title_set = false;
+    for (session.history.items) |h| {
+        if (h.kind != .user) continue;
+        const trimmed = std.mem.trim(u8, h.content, " \t\r\n");
+        if (trimmed.len == 0) continue;
+        if (std.mem.startsWith(u8, trimmed, "<skill ") or
+            std.mem.startsWith(u8, trimmed, "<branch_fork") or
+            std.mem.startsWith(u8, trimmed, "<system-reminder>"))
+        {
+            continue;
+        }
+        turn_count += 1;
+        if (!title_set) {
+            exit_summary.setTitle(trimmed);
+            title_set = true;
+        }
+    }
+    exit_summary.turns = turn_count;
+    if (exit_summary.version().len == 0) exit_summary.setVersion(ZBIT_VERSION);
+    if (exit_summary.total_prompt_tokens == 0 and session.last_prompt_tokens > 0) {
+        const eff_cached = @max(session.last_cached_tokens, session.last_cache_n);
+        exit_summary.total_prompt_tokens = session.last_prompt_tokens;
+        exit_summary.total_cached_tokens = eff_cached;
+        exit_summary.kv_hit_pct = @intCast(@min(@as(u64, 100), (eff_cached * 100) / session.last_prompt_tokens));
+    }
+    exit_summary.enabled = ext.config.tui_exit_summary;
+
+    if (exit_summary.enabled) {
+        var exit_buf: [8192]u8 = undefined;
+        var stdout = std.Io.File.stdout().writer(io, &exit_buf);
+        tui_mod.formatExitSummary(&stdout.interface, &exit_summary) catch {};
+        stdout.interface.flush() catch {};
+    }
 }
 
 test "parseCliArgs covers orthogonal CLI hierarchy, help topics, strict version/update separation, and error code 2 cases" {

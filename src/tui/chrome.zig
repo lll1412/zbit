@@ -819,3 +819,525 @@ test "composerPlaceholder preserves / and @ cue at 36 cols and narrowStatusCue p
     try std.testing.expect(std.mem.indexOf(u8, cue, "Esc") != null);
     try std.testing.expect(utf8DisplayWidth(cue) <= 24);
 }
+
+// ════════════════ Terminal exit summary card ════════════════
+
+pub const ExitSummary = struct {
+    enabled: bool = true,
+    no_color: bool = false,
+    cols: u16 = 80,
+    tokens: ThemeTokens = theme.themeTokens(.dark),
+
+    version_buf: [32]u8 = @splat(0),
+    version_len: usize = 0,
+    workspace_buf: [128]u8 = @splat(0),
+    workspace_len: usize = 0,
+    session_id_buf: [128]u8 = @splat(0),
+    session_id_len: usize = 0,
+    session_saved: bool = false,
+    title_buf: [160]u8 = @splat(0),
+    title_len: usize = 0,
+    provider_buf: [64]u8 = @splat(0),
+    provider_len: usize = 0,
+    model_buf: [128]u8 = @splat(0),
+    model_len: usize = 0,
+
+    turns: usize = 0,
+    duration_ms: u64 = 0,
+    total_prompt_tokens: u64 = 0,
+    total_cached_tokens: u64 = 0,
+    total_completion_tokens: u64 = 0,
+    kv_hit_pct: u8 = 0,
+    ctx_pct: u8 = 0,
+    modified_files_count: usize = 0,
+    modified_added: u32 = 0,
+    modified_removed: u32 = 0,
+
+    fn copyUtf8Truncated(dst: []u8, src: []const u8) usize {
+        if (src.len <= dst.len) {
+            @memcpy(dst[0..src.len], src);
+            return src.len;
+        }
+        var end = dst.len;
+        while (end > 0 and (src[end] & 0xC0) == 0x80) : (end -= 1) {}
+        if (end > 0) @memcpy(dst[0..end], src[0..end]);
+        return end;
+    }
+
+    pub fn setVersion(self: *ExitSummary, s: []const u8) void {
+        self.version_len = copyUtf8Truncated(&self.version_buf, s);
+    }
+    pub fn version(self: *const ExitSummary) []const u8 {
+        return self.version_buf[0..self.version_len];
+    }
+
+    pub fn setWorkspace(self: *ExitSummary, s: []const u8) void {
+        self.workspace_len = copyUtf8Truncated(&self.workspace_buf, s);
+    }
+    pub fn workspace(self: *const ExitSummary) []const u8 {
+        return self.workspace_buf[0..self.workspace_len];
+    }
+
+    pub fn setSessionId(self: *ExitSummary, s: []const u8) void {
+        self.session_id_len = copyUtf8Truncated(&self.session_id_buf, s);
+    }
+    pub fn sessionId(self: *const ExitSummary) []const u8 {
+        return self.session_id_buf[0..self.session_id_len];
+    }
+
+    pub fn setTitle(self: *ExitSummary, s: []const u8) void {
+        self.title_len = copyUtf8Truncated(&self.title_buf, s);
+    }
+    pub fn title(self: *const ExitSummary) []const u8 {
+        return self.title_buf[0..self.title_len];
+    }
+
+    pub fn setProvider(self: *ExitSummary, s: []const u8) void {
+        self.provider_len = copyUtf8Truncated(&self.provider_buf, s);
+    }
+    pub fn provider(self: *const ExitSummary) []const u8 {
+        return self.provider_buf[0..self.provider_len];
+    }
+
+    pub fn setModel(self: *ExitSummary, s: []const u8) void {
+        self.model_len = copyUtf8Truncated(&self.model_buf, s);
+    }
+    pub fn model(self: *const ExitSummary) []const u8 {
+        return self.model_buf[0..self.model_len];
+    }
+};
+
+pub fn formatCompactTokens(buf: []u8, n: u64) []const u8 {
+    if (n >= 1_000_000) {
+        const tenths = (n + 50_000) / 100_000;
+        return std.fmt.bufPrint(buf, "{d}.{d}M", .{ tenths / 10, tenths % 10 }) catch "0";
+    }
+    if (n >= 1_000) {
+        const tenths = (n + 50) / 100;
+        if (tenths >= 1000) {
+            return std.fmt.bufPrint(buf, "{d}k", .{tenths / 10}) catch "0";
+        }
+        return std.fmt.bufPrint(buf, "{d}.{d}k", .{ tenths / 10, tenths % 10 }) catch "0";
+    }
+    return std.fmt.bufPrint(buf, "{d}", .{n}) catch "0";
+}
+
+pub fn formatCompactDuration(buf: []u8, ms: u64) []const u8 {
+    if (ms < 1000) return "<1s";
+    const total_sec = ms / 1000;
+    if (total_sec < 60) {
+        return std.fmt.bufPrint(buf, "{d}s", .{total_sec}) catch "<1s";
+    }
+    const mins = total_sec / 60;
+    const secs = total_sec % 60;
+    if (mins < 60) {
+        if (secs == 0) return std.fmt.bufPrint(buf, "{d}m", .{mins}) catch "<1s";
+        return std.fmt.bufPrint(buf, "{d}m {d}s", .{ mins, secs }) catch "<1s";
+    }
+    const hours = mins / 60;
+    const rem_mins = mins % 60;
+    return std.fmt.bufPrint(buf, "{d}h {d:0>2}m", .{ hours, rem_mins }) catch "<1s";
+}
+
+fn sanitizeInlineInto(dst: []u8, raw: []const u8) []const u8 {
+    var tmp: [256]u8 = undefined;
+    var n: usize = 0;
+    var prev_space = false;
+    var i: usize = 0;
+    while (i < raw.len and n < tmp.len) {
+        const b = raw[i];
+        if (b == '\x1b') {
+            i += 1;
+            if (i < raw.len and raw[i] == '[') {
+                i += 1;
+                while (i < raw.len and !(raw[i] >= 0x40 and raw[i] <= 0x7E)) : (i += 1) {}
+                if (i < raw.len) i += 1;
+            }
+            continue;
+        }
+        if (b == '\r' or b == '\n' or b == '\t' or b == ' ') {
+            if (n > 0 and !prev_space) {
+                tmp[n] = ' ';
+                n += 1;
+                prev_space = true;
+            }
+            i += 1;
+            continue;
+        }
+        if (b < 0x20 or b == 0x7F) {
+            i += 1;
+            continue;
+        }
+        const sl = std.unicode.utf8ByteSequenceLength(b) catch 1;
+        if (i + sl <= raw.len) {
+            if (n + sl > tmp.len) break;
+            @memcpy(tmp[n .. n + sl], raw[i .. i + sl]);
+            n += sl;
+            i += sl;
+        } else {
+            tmp[n] = '?';
+            n += 1;
+            i += 1;
+        }
+        prev_space = false;
+    }
+    while (n > 0 and tmp[n - 1] == ' ') : (n -= 1) {}
+    const end: usize = if (n <= dst.len) n else blk: {
+        var e = dst.len;
+        while (e > 0 and (tmp[e] & 0xC0) == 0x80) : (e -= 1) {}
+        break :blk e;
+    };
+    if (end > 0) @memcpy(dst[0..end], tmp[0..end]);
+    return dst[0..end];
+}
+
+fn truncateSliceToCols(s: []const u8, max_cols: usize, buf: []u8) []const u8 {
+    if (max_cols == 0) return "";
+    if (utf8DisplayWidth(s) <= max_cols) return s;
+    if (max_cols == 1) return "…";
+    const budget = max_cols - 1;
+    var used: usize = 0;
+    var i: usize = 0;
+    while (i < s.len) {
+        const sl = std.unicode.utf8ByteSequenceLength(s[i]) catch 1;
+        const next_i = @min(s.len, i + sl);
+        const cp: u21 = if (next_i - i == sl) (std.unicode.utf8Decode(s[i..next_i]) catch s[i]) else s[i];
+        const cw = theme.codepointDisplayWidth(cp);
+        if (used + cw > budget) break;
+        used += cw;
+        i = next_i;
+    }
+    const copy_n = @min(i, buf.len -| 3);
+    if (copy_n > 0) @memcpy(buf[0..copy_n], s[0..copy_n]);
+    const ell = "…";
+    if (copy_n + ell.len <= buf.len) {
+        @memcpy(buf[copy_n .. copy_n + ell.len], ell);
+        return buf[0 .. copy_n + ell.len];
+    }
+    return buf[0..copy_n];
+}
+
+fn writeFgSgr(writer: *std.Io.Writer, use_color: bool, color: vaxis.Color, is_bold: bool) !void {
+    if (!use_color) return;
+    switch (color) {
+        .rgb => |rgb| {
+            if (is_bold) {
+                try writer.print("\x1b[1;38;2;{d};{d};{d}m", .{ rgb[0], rgb[1], rgb[2] });
+            } else {
+                try writer.print("\x1b[38;2;{d};{d};{d}m", .{ rgb[0], rgb[1], rgb[2] });
+            }
+        },
+        else => {
+            if (is_bold) try writer.writeAll("\x1b[1m");
+        },
+    }
+}
+
+fn writeResetSgr(writer: *std.Io.Writer, use_color: bool) !void {
+    if (use_color) try writer.writeAll("\x1b[0m");
+}
+
+fn writeGradientLogoRow(writer: *std.Io.Writer, row_text: []const u8, use_color: bool, tokens: ThemeTokens) !void {
+    if (!use_color) {
+        try writer.writeAll(row_text);
+        return;
+    }
+    var prev_rgb: ?[3]u8 = null;
+    var vis_idx: usize = 0;
+    var i: usize = 0;
+    while (i < row_text.len) {
+        const slen = std.unicode.utf8ByteSequenceLength(row_text[i]) catch 1;
+        const next_i = @min(row_text.len, i + slen);
+        const ch = row_text[i..next_i];
+        const gw = utf8DisplayWidth(ch);
+        if (std.mem.eql(u8, ch, " ")) {
+            try writer.writeByte(' ');
+        } else {
+            const fg = if (vis_idx * 2 < zbit_logo_cols)
+                theme.gradientRgb(tokens.fg_primary, tokens.accent, vis_idx, (zbit_logo_cols + 1) / 2)
+            else
+                theme.gradientRgb(tokens.accent, tokens.accent_alt, vis_idx -| (zbit_logo_cols / 2), zbit_logo_cols -| (zbit_logo_cols / 2));
+            switch (fg) {
+                .rgb => |rgb| {
+                    if (prev_rgb == null or !std.meta.eql(prev_rgb.?, rgb)) {
+                        try writer.print("\x1b[1;38;2;{d};{d};{d}m", .{ rgb[0], rgb[1], rgb[2] });
+                        prev_rgb = rgb;
+                    }
+                },
+                else => {},
+            }
+            try writer.writeAll(ch);
+        }
+        vis_idx += gw;
+        i = next_i;
+    }
+    if (prev_rgb != null) try writer.writeAll("\x1b[0m");
+}
+
+fn writeExitLabel(writer: *std.Io.Writer, use_color: bool, tokens: ThemeTokens, label: []const u8) !void {
+    try writeFgSgr(writer, use_color, tokens.fg_muted, false);
+    try writer.print("{s:<9}", .{label});
+    try writeResetSgr(writer, use_color);
+}
+
+pub fn formatExitSummary(writer: *std.Io.Writer, summary: *const ExitSummary) !void {
+    if (!summary.enabled) return;
+
+    const tokens = summary.tokens;
+    const use_color = !summary.no_color and tokens.mode != .no_color;
+
+    var ver_raw: [32]u8 = undefined;
+    const ver_clean = sanitizeInlineInto(&ver_raw, summary.version());
+    const ver_str = if (ver_clean.len > 0) ver_clean else "0.3.0";
+
+    var ws_raw: [128]u8 = undefined;
+    const ws_str = sanitizeInlineInto(&ws_raw, summary.workspace());
+
+    var sid_raw: [128]u8 = undefined;
+    const sid_str = sanitizeInlineInto(&sid_raw, summary.sessionId());
+
+    var title_raw: [160]u8 = undefined;
+    const title_str = sanitizeInlineInto(&title_raw, summary.title());
+
+    var prov_raw: [64]u8 = undefined;
+    const prov_str = sanitizeInlineInto(&prov_raw, summary.provider());
+
+    var model_raw: [128]u8 = undefined;
+    const model_clean = sanitizeInlineInto(&model_raw, summary.model());
+    const model_base = if (model_clean.len > 0) model_clean else "default";
+
+    var model_full_buf: [196]u8 = undefined;
+    const model_full = if (prov_str.len > 0 and std.mem.indexOfScalar(u8, model_base, '/') == null)
+        std.fmt.bufPrint(&model_full_buf, "{s}/{s}", .{ prov_str, model_base }) catch model_base
+    else
+        model_base;
+
+    // Empty unsaved session: emit a crisp single line and omit dead `--resume`.
+    if (!summary.session_saved and summary.turns == 0) {
+        try writer.writeAll("\n  ");
+        try writeFgSgr(writer, use_color, tokens.accent, true);
+        try writer.writeAll("zbit");
+        try writeResetSgr(writer, use_color);
+        try writer.writeByte(' ');
+        try writeFgSgr(writer, use_color, tokens.fg_muted, false);
+        try writer.print("v{s} · exited (no messages sent)", .{ver_str});
+        try writeResetSgr(writer, use_color);
+        try writer.writeByte('\n');
+        return;
+    }
+
+    var in_tok_buf: [24]u8 = undefined;
+    var out_tok_buf: [24]u8 = undefined;
+    var dur_buf: [32]u8 = undefined;
+    const in_str = formatCompactTokens(&in_tok_buf, summary.total_prompt_tokens);
+    const out_str = formatCompactTokens(&out_tok_buf, summary.total_completion_tokens);
+    const dur_str = formatCompactDuration(&dur_buf, summary.duration_ms);
+    const turn_noun: []const u8 = if (summary.turns == 1) "turn" else "turns";
+
+    const wide = summary.cols >= 72;
+    const right_budget: usize = if (wide) @max(@as(usize, 32), @as(usize, summary.cols) -| 33) else @max(@as(usize, 24), @as(usize, summary.cols) -| 13);
+
+    try writer.writeByte('\n');
+
+    if (wide) {
+        // Row 0: logo[0] + vX.Y.Z · workspace
+        try writer.writeAll("  ");
+        try writeGradientLogoRow(writer, ZBIT_LOGO[0], use_color, tokens);
+        try writer.writeAll("   ");
+        try writeFgSgr(writer, use_color, tokens.accent, true);
+        try writer.print("v{s}", .{ver_str});
+        try writeResetSgr(writer, use_color);
+        if (ws_str.len > 0) {
+            var ws_trunc_buf: [132]u8 = undefined;
+            const ws_budget = right_budget -| (ver_str.len + 4);
+            const ws_disp = truncateSliceToCols(ws_str, @max(@as(usize, 8), ws_budget), &ws_trunc_buf);
+            try writeFgSgr(writer, use_color, tokens.fg_muted, false);
+            try writer.writeAll(" · ");
+            try writeFgSgr(writer, use_color, tokens.fg_primary, false);
+            try writer.writeAll(ws_disp);
+            try writeResetSgr(writer, use_color);
+        }
+        try writer.writeByte('\n');
+
+        // Row 1: logo[1] + Session  <id> · "<title>"
+        try writer.writeAll("  ");
+        try writeGradientLogoRow(writer, ZBIT_LOGO[1], use_color, tokens);
+        try writer.writeAll("   ");
+        try writeExitLabel(writer, use_color, tokens, "Session");
+        if (sid_str.len > 0) {
+            try writeFgSgr(writer, use_color, tokens.fg_primary, false);
+            try writer.writeAll(sid_str);
+            try writeResetSgr(writer, use_color);
+            if (title_str.len > 0 and right_budget > 9 + sid_str.len + 8) {
+                var t_trunc_buf: [164]u8 = undefined;
+                const t_budget = @min(@as(usize, 36), right_budget -| (9 + sid_str.len + 5));
+                const t_disp = truncateSliceToCols(title_str, t_budget, &t_trunc_buf);
+                if (t_disp.len > 0) {
+                    try writeFgSgr(writer, use_color, tokens.fg_muted, false);
+                    try writer.print(" · \"{s}\"", .{t_disp});
+                    try writeResetSgr(writer, use_color);
+                }
+            }
+        } else if (title_str.len > 0) {
+            var t_trunc_buf: [164]u8 = undefined;
+            const t_disp = truncateSliceToCols(title_str, right_budget -| 11, &t_trunc_buf);
+            try writeFgSgr(writer, use_color, tokens.fg_primary, false);
+            try writer.print("\"{s}\"", .{t_disp});
+            try writeResetSgr(writer, use_color);
+        } else {
+            try writeFgSgr(writer, use_color, tokens.fg_muted, false);
+            try writer.writeAll("(ephemeral)");
+            try writeResetSgr(writer, use_color);
+        }
+        try writer.writeByte('\n');
+
+        // Row 2: logo[2] + Model  <provider/model> · <N> turns · <duration>
+        try writer.writeAll("  ");
+        try writeGradientLogoRow(writer, ZBIT_LOGO[2], use_color, tokens);
+        try writer.writeAll("   ");
+        try writeExitLabel(writer, use_color, tokens, "Model");
+        {
+            var m_trunc_buf: [200]u8 = undefined;
+            const tail_meta_reserve: usize = 22;
+            const m_budget = @max(@as(usize, 12), right_budget -| (9 + tail_meta_reserve));
+            const m_disp = truncateSliceToCols(model_full, m_budget, &m_trunc_buf);
+            try writeFgSgr(writer, use_color, tokens.fg_primary, false);
+            try writer.writeAll(m_disp);
+            try writeFgSgr(writer, use_color, tokens.fg_muted, false);
+            try writer.print(" · {d} {s} · {s}", .{ summary.turns, turn_noun, dur_str });
+            try writeResetSgr(writer, use_color);
+        }
+        try writer.writeByte('\n');
+
+        // Row 3: logo[3] + Usage
+        try writer.writeAll("  ");
+        try writeGradientLogoRow(writer, ZBIT_LOGO[3], use_color, tokens);
+        try writer.writeAll("   ");
+        try writeExitLabel(writer, use_color, tokens, "Usage");
+        if (summary.total_prompt_tokens > 0 or summary.total_completion_tokens > 0) {
+            try writeFgSgr(writer, use_color, tokens.fg_primary, false);
+            try writer.print("{s} in", .{in_str});
+            try writeFgSgr(writer, use_color, tokens.fg_muted, false);
+            try writer.print(" ({d}% KV cache)", .{summary.kv_hit_pct});
+            try writeFgSgr(writer, use_color, tokens.fg_primary, false);
+            try writer.print(" · {s} out", .{out_str});
+            try writeFgSgr(writer, use_color, tokens.fg_muted, false);
+            try writer.print(" · ctx {d}%", .{summary.ctx_pct});
+            try writeResetSgr(writer, use_color);
+        } else if (summary.ctx_pct > 0) {
+            try writeFgSgr(writer, use_color, tokens.fg_muted, false);
+            try writer.print("ctx {d}%", .{summary.ctx_pct});
+            try writeResetSgr(writer, use_color);
+        } else {
+            try writeFgSgr(writer, use_color, tokens.fg_muted, false);
+            try writer.writeAll("—");
+            try writeResetSgr(writer, use_color);
+        }
+        try writer.writeByte('\n');
+
+        // Row 4: logo[4] + optional summary-only Files row
+        try writer.writeAll("  ");
+        try writeGradientLogoRow(writer, ZBIT_LOGO[4], use_color, tokens);
+        if (summary.modified_files_count > 0) {
+            try writer.writeAll("   ");
+            try writeExitLabel(writer, use_color, tokens, "Files");
+            try writeFgSgr(writer, use_color, tokens.fg_primary, false);
+            try writer.print("{d} modified (", .{summary.modified_files_count});
+            try writeFgSgr(writer, use_color, tokens.ok, false);
+            try writer.print("+{d}", .{summary.modified_added});
+            try writeResetSgr(writer, use_color);
+            try writer.writeByte(' ');
+            try writeFgSgr(writer, use_color, tokens.err, false);
+            try writer.print("-{d}", .{summary.modified_removed});
+            try writeFgSgr(writer, use_color, tokens.fg_primary, false);
+            try writer.writeByte(')');
+            try writeResetSgr(writer, use_color);
+        }
+        try writer.writeByte('\n');
+    } else {
+        // Narrow (< 72 cols) stacked compact summary
+        try writer.writeAll("  ");
+        try writeFgSgr(writer, use_color, tokens.accent, true);
+        try writer.print("zbit v{s}", .{ver_str});
+        try writeResetSgr(writer, use_color);
+        if (ws_str.len > 0) {
+            var ws_trunc_buf: [132]u8 = undefined;
+            const ws_disp = truncateSliceToCols(ws_str, @max(@as(usize, 8), right_budget), &ws_trunc_buf);
+            try writeFgSgr(writer, use_color, tokens.fg_muted, false);
+            try writer.print(" · {s}", .{ws_disp});
+            try writeResetSgr(writer, use_color);
+        }
+        try writer.writeByte('\n');
+
+        try writer.writeAll("  ");
+        try writeExitLabel(writer, use_color, tokens, "Session");
+        if (sid_str.len > 0) {
+            var s_trunc_buf: [132]u8 = undefined;
+            const s_disp = truncateSliceToCols(sid_str, right_budget, &s_trunc_buf);
+            try writeFgSgr(writer, use_color, tokens.fg_primary, false);
+            try writer.writeAll(s_disp);
+            try writeResetSgr(writer, use_color);
+        } else {
+            try writeFgSgr(writer, use_color, tokens.fg_muted, false);
+            try writer.writeAll("(ephemeral)");
+            try writeResetSgr(writer, use_color);
+        }
+        try writer.writeByte('\n');
+
+        try writer.writeAll("  ");
+        try writeExitLabel(writer, use_color, tokens, "Model");
+        {
+            var m_trunc_buf: [200]u8 = undefined;
+            const m_disp = truncateSliceToCols(model_full, @max(@as(usize, 10), right_budget -| 16), &m_trunc_buf);
+            try writeFgSgr(writer, use_color, tokens.fg_primary, false);
+            try writer.print("{s} · {d} {s} · {s}", .{ m_disp, summary.turns, turn_noun, dur_str });
+            try writeResetSgr(writer, use_color);
+        }
+        try writer.writeByte('\n');
+
+        try writer.writeAll("  ");
+        try writeExitLabel(writer, use_color, tokens, "Usage");
+        if (summary.total_prompt_tokens > 0 or summary.total_completion_tokens > 0) {
+            try writeFgSgr(writer, use_color, tokens.fg_primary, false);
+            try writer.print("{s} in ({d}% cache) · {s} out · ctx {d}%", .{ in_str, summary.kv_hit_pct, out_str, summary.ctx_pct });
+            try writeResetSgr(writer, use_color);
+        } else {
+            try writeFgSgr(writer, use_color, tokens.fg_muted, false);
+            try writer.print("ctx {d}%", .{summary.ctx_pct});
+            try writeResetSgr(writer, use_color);
+        }
+        try writer.writeByte('\n');
+
+        if (summary.modified_files_count > 0) {
+            try writer.writeAll("  ");
+            try writeExitLabel(writer, use_color, tokens, "Files");
+            try writeFgSgr(writer, use_color, tokens.fg_primary, false);
+            try writer.print("{d} modified (", .{summary.modified_files_count});
+            try writeFgSgr(writer, use_color, tokens.ok, false);
+            try writer.print("+{d}", .{summary.modified_added});
+            try writeResetSgr(writer, use_color);
+            try writer.writeByte(' ');
+            try writeFgSgr(writer, use_color, tokens.err, false);
+            try writer.print("-{d}", .{summary.modified_removed});
+            try writeFgSgr(writer, use_color, tokens.fg_primary, false);
+            try writer.writeByte(')');
+            try writeResetSgr(writer, use_color);
+            try writer.writeByte('\n');
+        }
+    }
+
+    if (summary.session_saved and sid_str.len > 0) {
+        try writer.writeAll("\n  ");
+        try writeFgSgr(writer, use_color, tokens.fg_muted, false);
+        try writer.writeAll("Resume: ");
+        try writeFgSgr(writer, use_color, tokens.accent, true);
+        try writer.print("zbit --resume {s}", .{sid_str});
+        try writeResetSgr(writer, use_color);
+        if (summary.cols >= 68) {
+            try writeFgSgr(writer, use_color, tokens.fg_muted, false);
+            try writer.writeAll("  (or zbit -c for latest)");
+            try writeResetSgr(writer, use_color);
+        }
+        try writer.writeByte('\n');
+    }
+}

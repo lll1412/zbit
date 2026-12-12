@@ -769,6 +769,13 @@ def main() -> int:
             pty_sess.wait_for(lambda s: "1 config" not in s.full_text() and "Message zbit" in s.full_text(), timeout=5.0, desc="Config panel closed")
 
             pty_sess.close_and_assert_clean()
+            exit1_raw = pty_sess.screen.raw_bytes.decode("utf-8", errors="replace")
+            exit1_plain = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", exit1_raw)
+            assert "███████  ██████▄  ██  ██████" in exit1_plain, f"Expected full 5-line ZBIT exit logo:\n{exit1_plain[-800:]}"
+            assert "3 turns" in exit1_plain and "Resume: zbit --resume s_" in exit1_plain, (
+                f"Expected session resume line and turns in exit summary:\n{exit1_plain[-800:]}"
+            )
+            assert "check @demo-skill please" in exit1_plain, f"Expected first-turn title in exit summary:\n{exit1_plain[-800:]}"
         except Exception as exc:
             if pty_sess.proc.poll() is None:
                 pty_sess.proc.kill()
@@ -804,12 +811,17 @@ def main() -> int:
             )
             pty_theme_prev.write(b"\x01\x0b")
             pty_theme_prev.close_and_assert_clean()
+            exit_empty_raw = pty_theme_prev.screen.raw_bytes.decode("utf-8", errors="replace")
+            exit_empty_plain = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", exit_empty_raw)
+            assert "exited (no messages sent)" in exit_empty_plain, f"Expected compact empty-session exit line:\n{exit_empty_plain[-400:]}"
+            assert "zbit --resume" not in exit_empty_plain, f"Empty session should not print dead --resume:\n{exit_empty_plain[-400:]}"
         except Exception:
             if pty_theme_prev.proc.poll() is None:
                 pty_theme_prev.proc.kill()
             raise
 
         run_cli(["config", "set", "tui.theme", "light"], ws_dir, env)
+        run_cli(["config", "set", "tui.exit_summary", "false"], ws_dir, env)
         pty_light = PtySession(ws_dir, env, cols=80, rows=24)
         try:
             pty_light.wait_for(
@@ -821,10 +833,17 @@ def main() -> int:
             assert b"48;2;245;242;235m" in pty_light.screen.raw_bytes, "Expected Alabaster Ink light canvas RGB background"
             assert b":2:" not in pty_light.screen.raw_bytes, "Forbidden colon SGR (:2:) emitted in light mode"
             pty_light.close_and_assert_clean()
+            exit_off_raw = pty_light.screen.raw_bytes.decode("utf-8", errors="replace")
+            exit_off_plain = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", exit_off_raw)
+            assert "exited (no messages sent)" not in exit_off_plain and "Resume:" not in exit_off_plain, (
+                f"tui.exit_summary=false should suppress exit output:\n{exit_off_plain[-400:]}"
+            )
         except Exception:
             if pty_light.proc.poll() is None:
                 pty_light.proc.kill()
             raise
+        finally:
+            run_cli(["config", "unset", "tui.exit_summary"], ws_dir, env)
 
         # 8. CLI workspace session list & Session 3 cross-restart `/resume ` restoration
         sess_out = run_cli(["session", "list"], ws_dir, env)

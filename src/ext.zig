@@ -287,6 +287,21 @@ pub const SCALAR_CONFIG_SPECS = [_]ConfigScalarSpec{
         .expose_in_panel = true,
     },
     .{
+        .field_name = "tui_exit_summary",
+        .key = "tui.exit_summary",
+        .rpc_key = "tui_exit_summary",
+        .cli_label = "tui.exit_summary",
+        .panel_label = "exit summary",
+        .json_section = "tui",
+        .json_leaf = "exit_summary",
+        .group = .appearance,
+        .bool_on_off = true,
+        .save_in_global_json = true,
+        .expose_in_cli_show = true,
+        .expose_in_rpc_flat = true,
+        .expose_in_panel = true,
+    },
+    .{
         .field_name = "wal_fsync_mode",
         .key = "wal.fsync_mode",
         .rpc_key = "wal_fsync_mode",
@@ -402,6 +417,7 @@ pub const ConfigStore = struct {
     tui_shimmer: bool = true,
     tui_screen_mode: TuiScreenMode = .alt,
     tui_mouse: bool = true,
+    tui_exit_summary: bool = true,
     wal_fsync_mode: WalFsyncMode = .full_barrier,
     speculative_enabled: bool = false,
     hooks_enabled: bool = true,
@@ -2075,6 +2091,7 @@ const CANONICAL_CONFIG_ALIAS_MAP = std.StaticStringMap([]const u8).initComptime(
     .{ "view", "tui.view" },
     .{ "permissions", "permission_mode" },
     .{ "shimmer", "tui.shimmer" },
+    .{ "exit_summary", "tui.exit_summary" },
 });
 
 fn canonicalConfigKey(raw: []const u8) []const u8 {
@@ -4179,6 +4196,16 @@ test "saveGlobalConfig omits untouched builtin defaults and round-trips tui.mous
     defer mgr2.deinit();
     try std.testing.expect(!mgr2.config.tui_mouse);
     try std.testing.expect(!mgr2.config.compaction_enabled);
+    try std.testing.expect(mgr2.config.tui_exit_summary);
+
+    // Toggle tui.exit_summary false -> save -> reload -> unset restores true
+    try mgr2.config.setKey("tui.exit_summary", "false", .cli);
+    try mgr2.config.saveGlobalConfig(io);
+    var mgr3 = try ExtManager.load(gpa, io, ".", .{ .global_dir = gdir });
+    defer mgr3.deinit();
+    try std.testing.expect(!mgr3.config.tui_exit_summary);
+    try mgr3.config.unsetKey("tui.exit_summary");
+    try std.testing.expect(mgr3.config.tui_exit_summary);
 }
 
 test "multi-provider upsert/select/remove, slash-safe resolveProviderModel, legacy migration, and project lock" {

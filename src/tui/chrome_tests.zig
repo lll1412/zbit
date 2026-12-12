@@ -7,6 +7,7 @@ const theme = @import("theme.zig");
 const state_mod = @import("state.zig");
 const rpc = @import("rpc.zig");
 const input = @import("input.zig");
+const chrome = @import("chrome.zig");
 const render = @import("render.zig");
 const sidebar = @import("sidebar.zig");
 
@@ -416,4 +417,145 @@ test "welcome recent sessions preserve distinct formatted timestamps without sta
     try std.testing.expect(try h.screenHas("Second"));
     try std.testing.expect(try h.screenHas(ts1));
     try std.testing.expect(try h.screenHas(ts2));
+}
+
+test "formatCompactTokens and formatCompactDuration produce concise human strings" {
+    var b: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("0", chrome.formatCompactTokens(&b, 0));
+    try std.testing.expectEqualStrings("420", chrome.formatCompactTokens(&b, 420));
+    try std.testing.expectEqualStrings("18.4k", chrome.formatCompactTokens(&b, 18_400));
+    try std.testing.expectEqualStrings("1.2M", chrome.formatCompactTokens(&b, 1_240_000));
+
+    try std.testing.expectEqualStrings("<1s", chrome.formatCompactDuration(&b, 500));
+    try std.testing.expectEqualStrings("12s", chrome.formatCompactDuration(&b, 12_300));
+    try std.testing.expectEqualStrings("3m 12s", chrome.formatCompactDuration(&b, 192_000));
+    try std.testing.expectEqualStrings("1h 05m", chrome.formatCompactDuration(&b, 3_900_000));
+}
+
+test "formatExitSummary renders 5-line ZBIT logo, transparent SGR, summary files, narrow fallback, empty, and toggle" {
+    const gpa = std.testing.allocator;
+
+    // 1. Wide active session with modified files (5-line logo + zero bg SGR + zero :2: SGR)
+    {
+        var s: chrome.ExitSummary = .{
+            .cols = 100,
+            .tokens = theme.themeTokens(.dark),
+            .session_saved = true,
+            .turns = 4,
+            .duration_ms = 192_000,
+            .total_prompt_tokens = 18_400,
+            .total_cached_tokens = 15_100,
+            .total_completion_tokens = 2_100,
+            .kv_hit_pct = 82,
+            .ctx_pct = 14,
+            .modified_files_count = 3,
+            .modified_added = 48,
+            .modified_removed = 12,
+        };
+        s.setVersion("0.3.0");
+        s.setWorkspace("zbit");
+        s.setSessionId("s_1796984611_4821");
+        s.setTitle("optimize exit card\nsecond line");
+        s.setProvider("openai");
+        s.setModel("gpt-6.2-astra");
+
+        var w: std.Io.Writer.Allocating = .init(gpa);
+        defer w.deinit();
+        try chrome.formatExitSummary(&w.writer, &s);
+        const out = w.written();
+        try std.testing.expect(std.mem.indexOf(u8, out, "\x1b[1;38;2;") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out, "\x1b[48;") == null);
+        try std.testing.expect(std.mem.indexOf(u8, out, ";48;") == null);
+        try std.testing.expect(std.mem.indexOf(u8, out, ":2:") == null);
+
+        var plain: std.ArrayList(u8) = .empty;
+        defer plain.deinit(gpa);
+        var pi: usize = 0;
+        while (pi < out.len) {
+            if (out[pi] == '\x1b' and pi + 1 < out.len and out[pi + 1] == '[') {
+                pi += 2;
+                while (pi < out.len and out[pi] != 'm') : (pi += 1) {}
+                if (pi < out.len) pi += 1;
+                continue;
+            }
+            try plain.append(gpa, out[pi]);
+            pi += 1;
+        }
+        const p = plain.items;
+        try std.testing.expect(std.mem.indexOf(u8, p, "███████  ██████▄  ██  ██████") != null);
+        try std.testing.expect(std.mem.indexOf(u8, p, "███████  ██████▀  ██    ██  ") != null);
+        try std.testing.expect(std.mem.indexOf(u8, p, "v0.3.0 · zbit") != null);
+        try std.testing.expect(std.mem.indexOf(u8, p, "s_1796984611_4821") != null);
+        try std.testing.expect(std.mem.indexOf(u8, p, "optimize exit card second line") != null);
+        try std.testing.expect(std.mem.indexOf(u8, p, "openai/gpt-6.2-astra · 4 turns · 3m 12s") != null);
+        try std.testing.expect(std.mem.indexOf(u8, p, "18.4k in (82% KV cache) · 2.1k out · ctx 14%") != null);
+        try std.testing.expect(std.mem.indexOf(u8, p, "3 modified (+48 -12)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, p, "Resume: zbit --resume s_1796984611_4821") != null);
+    }
+
+    // 2. Zero modified files -> Files row omitted, 5th logo line still rendered
+    {
+        var s: chrome.ExitSummary = .{
+            .cols = 90,
+            .no_color = true,
+            .session_saved = true,
+            .turns = 1,
+            .duration_ms = 2_000,
+            .modified_files_count = 0,
+        };
+        s.setVersion("0.3.0");
+        s.setSessionId("s_99");
+        s.setModel("qwen");
+        var w: std.Io.Writer.Allocating = .init(gpa);
+        defer w.deinit();
+        try chrome.formatExitSummary(&w.writer, &s);
+        const out = w.written();
+        try std.testing.expect(std.mem.indexOf(u8, out, "\x1b[") == null);
+        try std.testing.expect(std.mem.indexOf(u8, out, "███████  ██████▀  ██    ██  ") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out, "Files") == null);
+        try std.testing.expect(std.mem.indexOf(u8, out, "1 turn") != null);
+    }
+
+    // 3. Narrow terminal (< 72 cols) -> compact stacked layout without 5-line ASCII logo
+    {
+        var s: chrome.ExitSummary = .{
+            .cols = 58,
+            .no_color = true,
+            .session_saved = true,
+            .turns = 2,
+            .duration_ms = 5_000,
+        };
+        s.setVersion("0.3.0");
+        s.setSessionId("s_narrow_1");
+        s.setModel("gpt");
+        var w: std.Io.Writer.Allocating = .init(gpa);
+        defer w.deinit();
+        try chrome.formatExitSummary(&w.writer, &s);
+        const out = w.written();
+        try std.testing.expect(std.mem.indexOf(u8, out, "███████  ██████▄") == null);
+        try std.testing.expect(std.mem.indexOf(u8, out, "zbit v0.3.0") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out, "zbit --resume s_narrow_1") != null);
+    }
+
+    // 4. Empty unsaved session -> concise line, no dead --resume
+    {
+        var s: chrome.ExitSummary = .{ .no_color = true, .session_saved = false, .turns = 0 };
+        s.setVersion("0.3.0");
+        s.setSessionId("s_unused");
+        var w: std.Io.Writer.Allocating = .init(gpa);
+        defer w.deinit();
+        try chrome.formatExitSummary(&w.writer, &s);
+        const out = w.written();
+        try std.testing.expect(std.mem.indexOf(u8, out, "exited (no messages sent)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out, "Resume:") == null);
+    }
+
+    // 5. Disabled via tui.exit_summary = false -> empty output
+    {
+        var s: chrome.ExitSummary = .{ .enabled = false, .turns = 2, .session_saved = true };
+        var w: std.Io.Writer.Allocating = .init(gpa);
+        defer w.deinit();
+        try chrome.formatExitSummary(&w.writer, &s);
+        try std.testing.expectEqual(@as(usize, 0), w.written().len);
+    }
 }
