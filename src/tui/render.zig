@@ -2937,9 +2937,14 @@ fn renderApprovalFullscreen(
     const max_scroll = b.rows -| body_h;
     pv_state.scroll = @min(pv_state.scroll, max_scroll);
     if (b.body == .diff) {
-        const max_lw = diff_mod.maxLineWidth(b.body.diff);
-        const vis_w = @max(@as(usize, 8), (inner_w -| 2));
-        const max_hs = max_lw -| @min(max_lw, vis_w -| 4);
+        const lay = b.body.diff;
+        const max_lw = diff_mod.maxLineWidth(lay);
+        const vis_w: usize = mwin.width -| 2;
+        const g: usize = lay.gutter;
+        const pane_w: usize = if (lay.split) (vis_w -| 1) / 2 else vis_w;
+        const prefix_w: usize = if (lay.split) g + 5 else (2 * g) + 6;
+        const text_vis_w: usize = @max(@as(usize, 4), pane_w -| prefix_w);
+        const max_hs = max_lw -| @min(max_lw, text_vis_w);
         pv_state.hscroll = @min(pv_state.hscroll, max_hs);
     }
     const title = if (pv_state.hscroll > 0)

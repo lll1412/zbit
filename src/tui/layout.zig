@@ -579,9 +579,10 @@ pub fn formatAlignedTableVisualsCached(
         }
         var stacked_out: std.ArrayList(FormattedTableRow) = .empty;
         const card_w_budget = @max(@as(usize, 4), max_width);
-        const div_dashes = @min(card_w_budget, @as(usize, 16));
-        const div_txt = try fa.alloc(u8, div_dashes * 3);
-        for (0..div_dashes) |di| @memcpy(div_txt[di * 3 .. di * 3 + 3], "─");
+        const div_dashes: usize = @min(card_w_budget, @as(usize, 16));
+        var div_w: std.Io.Writer.Allocating = .init(fa);
+        for (0..div_dashes) |_| try div_w.writer.writeAll("─");
+        const div_txt = try div_w.toOwnedSlice();
 
         if (data_rows.items.len == 0) {
             if (hdr_cells) |hc| {

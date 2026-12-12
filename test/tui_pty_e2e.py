@@ -653,14 +653,14 @@ def main() -> int:
             assert "secret thought line 1" not in screen_t1
             assert "L1" not in screen_t1
 
-            # 5. Ctrl+O is a simple global toggle expanding group + nested children with continuous outer & inner rails
+            # 5. Ctrl+O cycles global detail fold expanding group + nested children with continuous outer & inner rails
             pty_sess.write(b"\x0f")
             pty_sess.wait_for(
                 lambda s: "╭ ▾ Used 2 Thought, Shell" in s.full_text()
                 and "▾ ◇ Thought" in s.full_text()
                 and "secret thought line 1" in s.full_text()
                 and "▾ ⌘ bash" in s.full_text()
-                and "│ L1" in s.full_text(),
+                and "│   │   L1" in s.full_text(),
                 timeout=5.0,
                 desc="Ctrl+O expands grouped activity & nested children with continuous rails",
             )
@@ -668,7 +668,7 @@ def main() -> int:
             pty_sess.wait_for(
                 lambda s: "▸ Used 2 Thought, Shell" in s.full_text()
                 and "secret thought line 1" not in s.full_text()
-                and "│ L1" not in s.full_text(),
+                and "│   │   L1" not in s.full_text(),
                 timeout=5.0,
                 desc="Ctrl+O collapses grouped details",
             )
@@ -700,13 +700,13 @@ def main() -> int:
             tool_row = next(r for r in range(24) if "▸ ⌘ bash" in pty_sess.screen.row_text(r))
             pty_sess.write(f"\x1b[<0;8;{tool_row + 1}M\x1b[<0;8;{tool_row + 1}m".encode("ascii"))
             pty_sess.wait_for(
-                lambda s: "▾ ⌘ bash" in s.full_text() and "│ L1" in s.full_text() and "╰     ╰ L5" in s.full_text(),
+                lambda s: "▾ ⌘ bash" in s.full_text() and "│   │   L1" in s.full_text() and "╰   ╰   L5" in s.full_text(),
                 timeout=5.0,
                 desc="Click expands tool output inside group with continuous outer+inner rails",
             )
             pty_sess.write(f"\x1b[<0;8;{tool_row + 1}M\x1b[<0;8;{tool_row + 1}m".encode("ascii"))
             pty_sess.wait_for(
-                lambda s: "▸ ⌘ bash" in s.full_text() and "│ L1" not in s.full_text(),
+                lambda s: "▸ ⌘ bash" in s.full_text() and "│   │   L1" not in s.full_text(),
                 timeout=5.0,
                 desc="Second click collapses tool output symmetrically",
             )
