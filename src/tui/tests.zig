@@ -5723,4 +5723,36 @@ test "P2: 36/60/80-col code line completeness, >128 token .plain tail, Markdown 
         const newly_written = h.out.written()[before_len..];
         try std.testing.expect(std.mem.indexOf(u8, newly_written, "\x1b]11;?") != null);
     }
+
+    // 6. tui.exit_summary hydrates from config/get and toggles cleanly in Config panel
+    {
+        var h = try TestRenderHarness.init(gpa, io, 80, 24);
+        defer h.deinit();
+
+        const fds = try createTestSocketPair();
+        const server_file: std.Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = true } };
+        defer server_file.close(io);
+        h.client = serve.Client.connectFd(gpa, io, fds[1]);
+        defer h.client.deinit();
+
+        try std.testing.expect(h.state.exit_summary_enabled);
+        h.state.req_config_get = 911;
+        try handleRpcEvent(
+            gpa,
+            &h.state,
+            &h.client,
+            "{\"jsonrpc\":\"2.0\",\"id\":911,\"result\":{\"tui_exit_summary\":false}}",
+        );
+        try std.testing.expect(!h.state.exit_summary_enabled);
+        try std.testing.expectEqualStrings("false", h.state.panel.field(.exit_summary).value());
+
+        h.state.panel.openTab(.config);
+        h.state.panel.config_vp.selected = ConfigFieldId.exit_summary.idx();
+        try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.right });
+        try std.testing.expect(h.state.exit_summary_enabled);
+        var rbuf: [4096]u8 = undefined;
+        const reqs = readTestNonBlock(fds[0], &rbuf);
+        try std.testing.expect(std.mem.indexOf(u8, reqs, "\"key\":\"tui.exit_summary\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, reqs, "\"value\":\"true\"") != null);
+    }
 }

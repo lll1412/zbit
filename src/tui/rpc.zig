@@ -447,7 +447,7 @@ pub fn stepConfigField(
                         state.setNotice(comp.formatConfigNotice(&nb, "effort", state.activeEffortStr()));
                         try sendModelSelectRpc(l0, client, state, state.activeProvider(), state.activeModel(), state.activeEffortStr());
                     },
-                    .theme, .view, .shimmer, .mouse, .notify, .permission_mode, .running_queue_mode, .compaction_enabled => {
+                    .theme, .view, .shimmer, .mouse, .notify, .exit_summary, .permission_mode, .running_queue_mode, .compaction_enabled => {
                         const f = state.panel.field(fid);
                         var nb: [96]u8 = undefined;
                         state.setNotice(comp.formatConfigNotice(&nb, f.key, f.value()));
@@ -589,6 +589,16 @@ pub fn applyConfigPayload(state: *TuiAppState, obj: std.json.ObjectMap) void {
             const norm = if (std.mem.eql(u8, v.string, "false") or std.mem.eql(u8, v.string, "off")) "false" else "true";
             setFieldOptionByStr(state.panel.fieldPtr(.mouse), norm);
             syncLocalStateFromPanelField(state, .mouse);
+        }
+    }
+    if (obj.get("tui_exit_summary")) |v| {
+        if (v == .bool) {
+            setFieldOptionByStr(state.panel.fieldPtr(.exit_summary), if (v.bool) "true" else "false");
+            syncLocalStateFromPanelField(state, .exit_summary);
+        } else if (v == .string) {
+            const norm = if (std.mem.eql(u8, v.string, "false") or std.mem.eql(u8, v.string, "off")) "false" else "true";
+            setFieldOptionByStr(state.panel.fieldPtr(.exit_summary), norm);
+            syncLocalStateFromPanelField(state, .exit_summary);
         }
     }
     if (obj.get("compaction_enabled")) |v| {
@@ -942,6 +952,10 @@ pub fn hydrateTranscriptMessages(l0: std.mem.Allocator, state: *TuiAppState, obj
     state.prompt_tokens = 0;
     state.cached_tokens = 0;
     state.completion_tokens = 0;
+    state.session_total_prompt_tokens = 0;
+    state.session_total_cached_tokens = 0;
+    state.session_total_completion_tokens = 0;
+    state.session_start_ms = if (state.io_opt) |io| theme.nowTuiMs(io) else 0;
     state.ctx_pct = 0;
     state.kv_pct = 0;
     state.tok_per_sec = 0;
@@ -1736,6 +1750,9 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                 const tps: u64 = if (p.get("tok_per_sec")) |v| if (v == .integer and v.integer >= 0) @intCast(v.integer) else 0 else 0;
 
                 const eff_cached = @max(cached_tok, cache_n);
+                state.session_total_prompt_tokens += prompt_tok;
+                state.session_total_cached_tokens += eff_cached;
+                state.session_total_completion_tokens += comp_tok;
                 if (prompt_tok > 0) {
                     state.prompt_tokens = prompt_tok;
                     state.cached_tokens = eff_cached;
