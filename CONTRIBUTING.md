@@ -49,19 +49,16 @@ PR 合入 `main` 前，`ci.yml` 的 `pr-lint` 作业会自动校验 PR 标题格
 
 ### 提交人身份与协作人标注（Author & Co-Authored-By）
 
-- **Author / Committer 必须统一为当前人类开发者本人**（例如仓库维护者 `lll1412 <920595557ljz@gmail.com>`），禁止把 AI Agent、自动化脚本或临时占位身份（如 `zbit-integrator <zbit@local>`、`codex`、`claude`、`antigravity` 等）设为 Git `user.name` / `user.email` 或 `--author`。
+- **Author / Committer 必须统一为当前人类开发者本人**（例如仓库维护者 `lll1412 <920595557ljz@gmail.com>`），禁止把 AI Agent、自动化脚本或临时占位身份（如 `zbit-integrator <zbit@local>` 等）设为 Git `user.name` / `user.email` 或 `--author`。
 - 首次在本仓库提交前，请确认本地仓库或全局 Git 身份已配置为开发者本人：
   ```bash
   git config user.name "<your-github-username>"
   git config user.email "<your-github-email>"
   ```
-- **协作工具/模型通过标准 Git `Co-authored-by:` trailer 标注**（放在提交正文末尾，与正文空一行）：
-  ```text
-  Co-authored-by: Claude Code <noreply@anthropic.com>
-  Co-authored-by: Codex <noreply@openai.com>
-  Co-authored-by: Antigravity <noreply@google.com>
-  ```
-- PR 标题与 Squash 合并提交说明也遵循同一原则：主提交人保持为当前开发者，并按需在正文保留 `Co-authored-by:`。
+- **协作标注按实际参与工具如实记录，不固定单一名称或邮箱**：
+  - 实际由哪个代理/工具协助完成，就署名对应的工具（例如 Codex、Claude Code、Pi、Antigravity 等，切勿统一改写成同一个工具）。
+  - 优先保留或沿用对应代理工具自身默认生成的标准 Git `Co-authored-by: <Name> <email>` trailer；若工具默认不自动附加，可按需在提交正文末尾（空一行后）手动补充标准 `Co-authored-by:`。
+- PR 与 Squash 合并提交说明遵循同一原则：主提交人保持为当前人类开发者，正文按需保留实际协作人的 `Co-authored-by:`。
 
 ---
 
