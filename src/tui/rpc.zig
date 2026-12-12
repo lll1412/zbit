@@ -41,6 +41,8 @@ pub fn sendContextStatsRpc(client: *serve.Client, state: *TuiAppState) void {
 
 pub fn sendWorkspaceFilesRpc(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState, query: []const u8) !void {
     state.setLastFileQuery(query);
+    state.setAtRequestedQuery(query);
+    state.at_inflight_gen = state.at_query_gen;
     var w: std.Io.Writer.Allocating = .init(l0);
     defer w.deinit();
     try w.writer.writeAll("{\"limit\":256,\"query\":");
@@ -59,12 +61,17 @@ pub fn sendConfigExplainRpc(l0: std.mem.Allocator, client: *serve.Client, state:
 }
 
 pub fn sendSessionResumeRpc(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState, session_id: []const u8) !void {
+    state.switching_session = true;
     var w: std.Io.Writer.Allocating = .init(l0);
     defer w.deinit();
     try w.writer.writeAll("{\"session_id\":");
     try std.json.Stringify.encodeJsonString(session_id, .{}, &w.writer);
     try w.writer.writeByte('}');
     state.req_session_resume = client.request("session/resume", w.written()) catch null;
+    if (state.req_session_resume == null) {
+        state.switching_session = false;
+        state.setNotice("session resume failed to send");
+    }
 }
 
 pub fn sendSessionTurnsRpc(client: *serve.Client, state: *TuiAppState) void {
@@ -78,9 +85,14 @@ pub fn sendSessionRewindRpc(
     turn_idx: u32,
     restore_files: bool,
 ) !void {
+    state.switching_session = true;
     const body = try l0.print("{{\"turn_idx\":{d},\"restore_files\":{}}}", .{ turn_idx, restore_files });
     defer l0.free(body);
     state.req_session_rewind = client.request("session/rewind", body) catch null;
+    if (state.req_session_rewind == null) {
+        state.switching_session = false;
+        state.setNotice("rewind failed to send");
+    }
 }
 
 pub fn sendSessionRestoreBranchRpc(
@@ -89,14 +101,24 @@ pub fn sendSessionRestoreBranchRpc(
     state: *TuiAppState,
     restore_seq: u64,
 ) !void {
+    state.switching_session = true;
     const body = try l0.print("{{\"restore_seq\":{d}}}", .{restore_seq});
     defer l0.free(body);
     state.req_session_rewind = client.request("session/rewind", body) catch null;
+    if (state.req_session_rewind == null) {
+        state.switching_session = false;
+        state.setNotice("branch restore failed to send");
+    }
 }
 
 pub fn sendPromptRpc(l0: std.mem.Allocator, client: *serve.Client, prompt: []const u8, state: *TuiAppState) !void {
+    try flushStreamPacer(l0, state);
+    try state.md.flushPending(l0);
     try state.md.appendUserMessage(l0, prompt);
-    if (state.timeline_prefs.scroll_on_submit) state.auto_scroll = true;
+    if (state.timeline_prefs.scroll_on_submit) {
+        state.auto_scroll = true;
+        state.scroll_anchor = null;
+    }
     state.stream_bytes = 0;
     state.turn_start_ms = if (state.io_opt) |io| nowTuiMs(io) else 0;
 
@@ -106,9 +128,15 @@ pub fn sendPromptRpc(l0: std.mem.Allocator, client: *serve.Client, prompt: []con
     try std.json.Stringify.encodeJsonString(prompt, .{}, &w.writer);
     try w.writer.writeByte('}');
     state.req_turn_send = try client.request("turn/send", w.written());
+    try state.setPendingTurnPrompt(l0, prompt);
+    try state.pushHistory(l0, prompt);
     state.is_running = true;
+    state.active_turn_epoch = state.session_epoch;
+    state.turn_interrupt_requested = false;
+    state.queue_auto_paused = false;
     state.immediate_render_needed = true;
     state.ticker_active.store(true, .release);
+    state.wakeTicker();
     state.setNotice("turn sent");
 }
 
@@ -120,7 +148,12 @@ pub fn sendTurnInjectRpc(l0: std.mem.Allocator, client: *serve.Client, state: *T
     try w.writer.writeAll(",\"text\":");
     try std.json.Stringify.encodeJsonString(text, .{}, &w.writer);
     try w.writer.writeByte('}');
-    _ = try client.request("turn/inject", w.written());
+    const rid = try client.request("turn/inject", w.written());
+    state.req_turn_inject = rid;
+    if (std.mem.eql(u8, mode, "steer")) {
+        try state.setPendingSteerPrompt(l0, text);
+        try state.pushHistory(l0, text);
+    }
     state.setNotice(if (std.mem.eql(u8, mode, "steer")) "steer injected" else "follow-up injected");
 }
 
@@ -146,6 +179,39 @@ pub fn sendConfigSetRpc(l0: std.mem.Allocator, client: *serve.Client, state: *Tu
     state.req_config_set = client.request("config/set", w.written()) catch null;
 }
 
+pub fn sendConfigSetFieldRpc(
+    l0: std.mem.Allocator,
+    client: *serve.Client,
+    state: *TuiAppState,
+    fid: ConfigFieldId,
+    prev_opt: usize,
+    new_opt: usize,
+) !void {
+    const f = state.panel.field(fid);
+    var w: std.Io.Writer.Allocating = .init(l0);
+    defer w.deinit();
+    try w.writer.writeAll("{\"key\":");
+    try std.json.Stringify.encodeJsonString(f.key, .{}, &w.writer);
+    try w.writer.writeAll(",\"value\":");
+    try std.json.Stringify.encodeJsonString(f.value(), .{}, &w.writer);
+    try w.writer.writeAll(",\"persist\":true}");
+    const rid_opt = client.request("config/set", w.written()) catch null;
+    if (rid_opt) |rid| {
+        state.req_config_set = rid;
+        state.pending_config_txs[fid.idx()] = .{
+            .req_id = rid,
+            .prev_opt = prev_opt,
+            .new_opt = new_opt,
+        };
+    } else {
+        const cf = state.panel.fieldPtr(fid);
+        if (cf.options.len > 0) cf.selected_opt = @min(prev_opt, cf.options.len - 1);
+        syncLocalStateFromPanelField(state, fid);
+        state.setNotice("config save failed");
+        if (state.panel.open) state.panel.setStatusSlot("Config save failed (reverted)");
+    }
+}
+
 pub fn sendModelSelectRpc(
     l0: std.mem.Allocator,
     client: *serve.Client,
@@ -169,7 +235,14 @@ pub fn sendModelSelectRpc(
         try std.json.Stringify.encodeJsonString(eff, .{}, &w.writer);
     }
     try w.writer.writeAll(",\"persist\":true}");
-    state.req_model_select = client.request("model/select", w.written()) catch null;
+    const rid_opt = client.request("model/select", w.written()) catch null;
+    state.req_model_select = rid_opt;
+    state.pending_model_req_id = rid_opt;
+    if (rid_opt == null) {
+        state.rollbackPrevModel();
+        state.setNotice("model/select failed (reverted)");
+        if (state.panel.open) state.panel.setStatusSlot("Model switch failed (reverted)");
+    }
 }
 
 pub fn sendApprovalResolveRpc(
@@ -191,8 +264,17 @@ pub fn sendApprovalResolveRpc(
         }
     }
     try w.writer.writeByte('}');
-    state.req_approval_resolve = client.request("approval/resolve", w.written()) catch null;
-    state.pending_approval = null;
+    const rid_opt = client.request("approval/resolve", w.written()) catch null;
+    state.req_approval_resolve = rid_opt;
+    if (state.pending_approval) |*ap| {
+        if (rid_opt != null) {
+            ap.submit_state = .submitting;
+            state.setNotice("submitting approval...");
+        } else {
+            ap.submit_state = .failed;
+            state.setNotice("approval send failed (retry / Esc deny / Ctrl+C interrupt)");
+        }
+    }
 }
 
 pub fn sendQuestionRespondRpc(
@@ -210,10 +292,16 @@ pub fn sendQuestionRespondRpc(
     try w.writer.writeAll(",\"answer\":");
     try std.json.Stringify.encodeJsonString(answer, .{}, &w.writer);
     try w.writer.print(",\"cancelled\":{}}}", .{cancelled});
-    state.req_question_respond = client.request("question/respond", w.written()) catch null;
+    const rid_opt = client.request("question/respond", w.written()) catch null;
+    state.req_question_respond = rid_opt;
     if (state.pending_question) |*pq| {
-        pq.deinit(l0);
-        state.pending_question = null;
+        if (rid_opt != null) {
+            pq.submit_state = .submitting;
+            state.setNotice("submitting answer...");
+        } else {
+            pq.submit_state = .failed;
+            state.setNotice("question send failed (retry / Ctrl+C interrupt)");
+        }
     }
 }
 
@@ -239,7 +327,14 @@ pub fn sendProviderSetRpc(l0: std.mem.Allocator, client: *serve.Client, state: *
         try std.json.Stringify.encodeJsonString(k, .{}, &w.writer);
     }
     try w.writer.writeAll(",\"persist\":true,\"refresh\":true}");
-    state.req_provider_set = client.request("provider/set", w.written()) catch null;
+    const rid_opt = client.request("provider/set", w.written()) catch null;
+    state.req_provider_set = rid_opt;
+    state.pending_provider_req_id = rid_opt;
+    if (rid_opt == null) {
+        state.rollbackPrevModel();
+        state.setNotice("provider/set failed (reverted)");
+        if (state.panel.open) state.panel.setStatusSlot("Provider update failed (reverted)");
+    }
 }
 
 pub fn sendProviderSelectRpc(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState, provider_id: []const u8) !void {
@@ -248,12 +343,20 @@ pub fn sendProviderSelectRpc(l0: std.mem.Allocator, client: *serve.Client, state
     try w.writer.writeAll("{\"id\":");
     try std.json.Stringify.encodeJsonString(provider_id, .{}, &w.writer);
     try w.writer.writeAll(",\"persist\":true,\"refresh\":true}");
-    state.req_provider_select = client.request("provider/select", w.written()) catch null;
+    const rid_opt = client.request("provider/select", w.written()) catch null;
+    state.req_provider_select = rid_opt;
+    state.pending_provider_req_id = rid_opt;
+    if (rid_opt == null) {
+        state.rollbackPrevModel();
+        state.setNotice("provider/select failed (reverted)");
+        if (state.panel.open) state.panel.setStatusSlot("Provider switch failed (reverted)");
+    }
 }
 
 /// A8: 选中第 idx 个 provider 并通知后端。
 pub fn applyProviderIdx(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState, idx: usize) !void {
     if (idx >= state.providers.items.len) return;
+    state.savePrevModelForRollback();
     state.selected_provider_idx = idx;
     const p = state.providers.items[idx];
     state.setActiveProviderBuf(p.id);
@@ -289,11 +392,11 @@ pub fn applyModelIdx(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAp
     state.active_supports_reasoning = m.supports_reasoning;
     if (!m.supports_reasoning) state.setEffortIdxByStr("off") else if (std.mem.eql(u8, state.panel.currentEffort(), "off")) state.setEffortIdxByStr("high");
     state.refreshCapsSummary();
-    state.panel.setStatusSlot("Model switched");
+    state.panel.setStatusSlot("Switching model...");
     const prov_opt: ?[]const u8 = if (m.provider_id.len > 0) m.provider_id else null;
-    try sendModelSelectRpc(l0, client, state, prov_opt, state.activeModel(), state.activeEffortStr());
     var nb: [112]u8 = undefined;
-    state.setNotice(std.fmt.bufPrint(&nb, "model \u{2192} {s}", .{m.id[0..@min(m.id.len, 96)]}) catch "model switched");
+    state.setNotice(std.fmt.bufPrint(&nb, "model \u{2192} {s}", .{m.id[0..@min(m.id.len, 96)]}) catch "switching model");
+    try sendModelSelectRpc(l0, client, state, prov_opt, state.activeModel(), state.activeEffortStr());
 }
 
 pub fn applyPickedConfigOption(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState, fid: ConfigFieldId, idx: usize) !void {
@@ -324,6 +427,12 @@ pub fn stepConfigField(
         state.panel.setStatusSlot("Reasoning disabled by active model capabilities");
     } else {
         if (field_id == .model or field_id == .effort) state.savePrevModelForRollback();
+        const prev_opt: usize = if (field_id) |fid| blk: {
+            if (fid == .permission_mode and state.pending_config_txs[fid.idx()] != null) {
+                break :blk state.committed_perm_opt;
+            }
+            break :blk state.panel.field(fid).selected_opt;
+        } else 0;
         const outcome = state.panel.editSelectedConfig(delta);
         if (outcome == .theme_changed or outcome == .updated) {
             if (field_id) |fid| {
@@ -338,11 +447,11 @@ pub fn stepConfigField(
                         state.setNotice(comp.formatConfigNotice(&nb, "effort", state.activeEffortStr()));
                         try sendModelSelectRpc(l0, client, state, state.activeProvider(), state.activeModel(), state.activeEffortStr());
                     },
-                    .theme, .view, .shimmer, .mouse, .permission_mode, .running_queue_mode, .compaction_enabled => {
+                    .theme, .view, .shimmer, .mouse, .notify, .permission_mode, .running_queue_mode, .compaction_enabled => {
                         const f = state.panel.field(fid);
                         var nb: [96]u8 = undefined;
                         state.setNotice(comp.formatConfigNotice(&nb, f.key, f.value()));
-                        try sendConfigSetRpc(l0, client, state, f.key, f.value());
+                        try sendConfigSetFieldRpc(l0, client, state, fid, prev_opt, f.selected_opt);
                     },
                     else => {},
                 }
@@ -399,9 +508,12 @@ pub fn applyProviderPayload(l0: std.mem.Allocator, state: *TuiAppState, obj: std
     if (!state.active_supports_reasoning) state.setEffortIdxByStr("off");
     state.syncSelectionToActiveProvider();
     state.syncSelectionToActiveModel();
+    state.committed_effort_opt = state.panel.field(.effort).selected_opt;
+    state.commitModelProviderSnapshot();
 }
 
 pub fn applyConfigPayload(state: *TuiAppState, obj: std.json.ObjectMap) void {
+    var applied_view_from_fields: ?[]const u8 = null;
     // 1. Hydrate from self-describing `"fields"` descriptors if provided by serve.zig
     if (obj.get("fields")) |fv| if (fv == .array) {
         for (fv.array.items) |item| {
@@ -412,9 +524,13 @@ pub fn applyConfigPayload(state: *TuiAppState, obj: std.json.ObjectMap) void {
                 if (!std.mem.eql(u8, cf.key, k)) continue;
                 if (fobj.get("value")) |vv| if (vv == .string) {
                     if (std.mem.eql(u8, k, "permission_mode")) {
-                        if (parseCanonicalPermStr(vv.string)) |norm| setFieldOptionByStr(cf, norm);
+                        if (parseCanonicalPermStr(vv.string)) |norm| {
+                            setFieldOptionByStr(cf, norm);
+                            state.committed_perm_opt = cf.selected_opt;
+                        }
                     } else {
                         setFieldOptionByStr(cf, vv.string);
+                        if (std.mem.eql(u8, k, "tui.view")) applied_view_from_fields = vv.string;
                     }
                 };
                 if (fobj.get("source")) |sv| if (sv == .string) {
@@ -440,8 +556,10 @@ pub fn applyConfigPayload(state: *TuiAppState, obj: std.json.ObjectMap) void {
     };
     if (obj.get("version")) |v| if (v == .string) state.chrome.setVersion(v.string);
     if (obj.get("tui_view")) |v| if (v == .string) {
-        setFieldOptionByStr(state.panel.fieldPtr(.view), v.string);
-        syncLocalStateFromPanelField(state, .view);
+        if (applied_view_from_fields == null or !std.mem.eql(u8, applied_view_from_fields.?, v.string)) {
+            setFieldOptionByStr(state.panel.fieldPtr(.view), v.string);
+            syncLocalStateFromPanelField(state, .view);
+        }
     };
     if (obj.get("tui_shimmer")) |v| {
         if (v == .bool) {
@@ -456,6 +574,7 @@ pub fn applyConfigPayload(state: *TuiAppState, obj: std.json.ObjectMap) void {
     if (obj.get("permission_mode")) |v| if (v == .string) {
         if (parseCanonicalPermStr(v.string)) |norm| {
             setFieldOptionByStr(state.panel.fieldPtr(.permission_mode), norm);
+            state.committed_perm_opt = state.panel.field(.permission_mode).selected_opt;
         }
     };
     if (obj.get("running_queue_mode")) |v| if (v == .string) {
@@ -518,6 +637,8 @@ pub fn applyModelsPayload(l0: std.mem.Allocator, state: *TuiAppState, obj: std.j
     };
     state.syncSelectionToActiveProvider();
     state.syncSelectionToActiveModel();
+    state.committed_effort_opt = state.panel.field(.effort).selected_opt;
+    state.commitModelProviderSnapshot();
 }
 
 pub fn applyJobsListPayload(l0: std.mem.Allocator, state: *TuiAppState, obj: std.json.ObjectMap) !void {
@@ -736,7 +857,15 @@ pub fn applyWorkspaceFilesPayload(l0: std.mem.Allocator, state: *TuiAppState, ob
     const files_val = obj.get("files") orelse return;
     if (files_val != .array) return;
     if (state.lastFileQuery().len == 0) {
-        state.workspace_files_capped = (files_val.array.items.len >= Layout.at_popup_candidates_cap);
+        if (obj.get("has_more")) |hm| {
+            if (hm == .bool) {
+                state.workspace_files_capped = hm.bool;
+            } else {
+                state.workspace_files_capped = (files_val.array.items.len >= 256);
+            }
+        } else {
+            state.workspace_files_capped = (files_val.array.items.len >= 256);
+        }
     }
 
     var list: std.ArrayList(AtCandidate) = .empty;
@@ -785,16 +914,27 @@ pub fn applySessionsListPayload(l0: std.mem.Allocator, state: *TuiAppState, obj:
 }
 
 pub fn hydrateTranscriptMessages(l0: std.mem.Allocator, state: *TuiAppState, obj: std.json.ObjectMap) !void {
+    state.session_epoch +%= 1;
+    state.switching_session = false;
+    state.active_turn_epoch = null;
+    state.turn_interrupt_requested = false;
+    state.queue_auto_paused = false;
+    state.clearPendingTurnPrompt(l0);
+    state.clearPendingSteerPrompt(l0);
+    state.queue.clearOtherEpochs(l0, state.session_epoch);
     state.pacer.clearRetainingCapacity();
     state.ticker_active.store(false, .release);
-    state.path_exists_cache.clear();
+    state.invalidatePathCache();
     state.md.reset(l0);
     state.clearHistory(l0);
     state.chrome.clearTodos(l0);
     state.chrome.clearModifiedFiles(l0);
-    state.details_expanded = false;
+    state.setGlobalDetailFold(.inherit);
     state.clearFoldOverrides();
+    state.focus_key = null;
     state.pending_approval = null;
+    state.presented_approval_id = null;
+    state.approval_preview.clear();
     if (state.pending_question) |*pq| {
         pq.deinit(l0);
         state.pending_question = null;
@@ -846,7 +986,8 @@ pub fn hydrateTranscriptMessages(l0: std.mem.Allocator, state: *TuiAppState, obj
     state.req_turn_send = null;
     state.shimmer_active.store(false, .release);
     state.auto_scroll = true;
-    state.row_cache.invalidate();
+    state.scroll_anchor = null;
+    state.row_cache.resetForNewSession();
 }
 
 pub fn hydrateUnknownCallsFromArray(l0: std.mem.Allocator, state: *TuiAppState, obj: std.json.ObjectMap, key: []const u8) !void {
@@ -1014,56 +1155,140 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
             if (obj.get("error")) |errv| {
                 if (errv == .object) {
                     const msg = if (errv.object.get("message")) |mv| if (mv == .string) mv.string else "rpc error" else "rpc error";
-                    if (state.req_models_refresh != null and resp_id == state.req_models_refresh.?) {
+                    const err_code: ?i64 = if (errv.object.get("code")) |cv| if (cv == .integer) cv.integer else null else null;
+                    const is_busy = (err_code != null and err_code.? == serve.RpcErrorCode.session_busy);
+                    const busy_notice = "session busy: turn in progress (Esc to interrupt)";
+
+                    var handled_config_tx = false;
+                    for (&state.pending_config_txs, 0..) |*slot, idx| {
+                        if (slot.*) |tx| {
+                            if (tx.req_id == resp_id) {
+                                slot.* = null;
+                                if (ConfigFieldId.fromIdx(idx)) |fid| {
+                                    const cf = state.panel.fieldPtr(fid);
+                                    if (cf.options.len > 0) cf.selected_opt = @min(tx.prev_opt, cf.options.len - 1);
+                                    syncLocalStateFromPanelField(state, fid);
+                                }
+                                if (state.req_config_set != null and state.req_config_set.? == resp_id) {
+                                    state.req_config_set = null;
+                                }
+                                if (state.panel.open) state.panel.setStatusSlot(msg);
+                                state.setNotice(msg);
+                                handled_config_tx = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (handled_config_tx) {
+                        // Rolled back above
+                    } else if (state.req_models_refresh != null and resp_id == state.req_models_refresh.?) {
                         state.req_models_refresh = null;
                         state.panel.setStatusSlot("Model refresh failed (check base_url / api_key)");
                         state.setNotice(msg);
                     } else if (state.req_provider_set != null and resp_id == state.req_provider_set.?) {
                         state.req_provider_set = null;
+                        if (state.pending_provider_req_id != null and state.pending_provider_req_id.? == resp_id) {
+                            state.pending_provider_req_id = null;
+                            state.rollbackPrevModel();
+                        }
                         state.panel.setStatusSlot(msg);
                         state.setNotice(msg);
                     } else if (state.req_provider_select != null and resp_id == state.req_provider_select.?) {
                         state.req_provider_select = null;
+                        if (state.pending_provider_req_id != null and state.pending_provider_req_id.? == resp_id) {
+                            state.pending_provider_req_id = null;
+                            state.rollbackPrevModel();
+                        }
                         state.panel.setStatusSlot(msg);
                         state.setNotice(msg);
                     } else if (state.req_model_select != null and resp_id == state.req_model_select.?) {
                         state.req_model_select = null;
+                        if (state.pending_model_req_id != null and state.pending_model_req_id.? == resp_id) {
+                            state.pending_model_req_id = null;
+                        }
                         state.rollbackPrevModel();
                         state.panel.setStatusSlot(msg);
                         state.setNotice(msg);
+                    } else if ((state.pending_model_req_id != null and resp_id < state.pending_model_req_id.?) or
+                        (state.pending_provider_req_id != null and resp_id < state.pending_provider_req_id.?) or
+                        (state.req_config_set != null and resp_id < state.req_config_set.?))
+                    {
+                        // Stale superseded config/model/provider error: do not overwrite newer local intent.
+                        return;
+                    } else if (state.req_config_set != null and resp_id == state.req_config_set.?) {
+                        state.req_config_set = null;
+                        if (state.panel.open) state.panel.setStatusSlot(msg);
+                        state.setNotice(msg);
+                    } else if (state.req_workspace_files != null and resp_id == state.req_workspace_files.?) {
+                        state.req_workspace_files = null;
+                    } else if (state.req_approval_resolve != null and resp_id == state.req_approval_resolve.?) {
+                        state.req_approval_resolve = null;
+                        if (state.pending_approval) |*ap| {
+                            ap.submit_state = .failed;
+                        }
+                        state.setNotice(msg);
+                    } else if (state.req_question_respond != null and resp_id == state.req_question_respond.?) {
+                        state.req_question_respond = null;
+                        if (state.pending_question) |*pq| {
+                            pq.submit_state = .failed;
+                        }
+                        state.setNotice(msg);
                     } else if (state.req_session_compact != null and resp_id == state.req_session_compact.?) {
                         state.req_session_compact = null;
-                        state.setNotice(msg);
-                        const err_line = try l0.print("\n[error] compact failed: {s}\n", .{msg});
-                        defer l0.free(err_line);
-                        try state.md.feedText(l0, err_line);
-                        try state.md.flushPending(l0);
+                        state.setNotice(if (is_busy) busy_notice else msg);
+                        if (!is_busy) {
+                            const err_line = try l0.print("\n[error] compact failed: {s}\n", .{msg});
+                            defer l0.free(err_line);
+                            try state.md.feedText(l0, err_line);
+                            try state.md.flushPending(l0);
+                        }
                     } else if (state.req_session_new != null and resp_id == state.req_session_new.?) {
                         state.req_session_new = null;
-                        state.setNotice(msg);
+                        state.switching_session = false;
+                        state.setNotice(if (is_busy) busy_notice else msg);
                     } else if (state.req_context_stats != null and resp_id == state.req_context_stats.?) {
                         state.req_context_stats = null;
                     } else if (state.req_config_explain != null and resp_id == state.req_config_explain.?) {
                         state.req_config_explain = null;
                         state.setNotice(msg);
+                    } else if (state.req_outcome_reconcile != null and resp_id == state.req_outcome_reconcile.?) {
+                        state.req_outcome_reconcile = null;
+                        state.setNotice(if (is_busy) busy_notice else msg);
                     } else if (state.req_session_turns != null and resp_id == state.req_session_turns.?) {
                         state.req_session_turns = null;
                         state.rewind_panel_open = false;
-                        state.setNotice(msg);
+                        state.setNotice(if (is_busy) busy_notice else msg);
                     } else if (state.req_session_rewind != null and resp_id == state.req_session_rewind.?) {
                         state.req_session_rewind = null;
+                        state.switching_session = false;
                         state.rewind_panel_open = false;
-                        state.setNotice(msg);
+                        state.setNotice(if (is_busy) busy_notice else msg);
                     } else if (state.req_session_resume != null and resp_id == state.req_session_resume.?) {
                         state.req_session_resume = null;
+                        state.switching_session = false;
+                        state.setNotice(if (is_busy) busy_notice else msg);
+                        if (!is_busy) {
+                            const err_line = try l0.print("\n[error] resume failed: {s}\n", .{msg});
+                            defer l0.free(err_line);
+                            try state.md.feedText(l0, err_line);
+                            try state.md.flushPending(l0);
+                        }
+                    } else if (state.req_turn_inject != null and resp_id == state.req_turn_inject.?) {
+                        state.req_turn_inject = null;
+                        if (state.pending_steer_prompt != null) {
+                            state.popLatestHistory(l0);
+                            state.clearPendingSteerPrompt(l0);
+                        }
                         state.setNotice(msg);
-                        const err_line = try l0.print("\n[error] resume failed: {s}\n", .{msg});
-                        defer l0.free(err_line);
-                        try state.md.feedText(l0, err_line);
-                        try state.md.flushPending(l0);
                     } else if (state.req_turn_send != null and resp_id == state.req_turn_send.?) {
                         state.req_turn_send = null;
+                        if (state.pending_turn_prompt != null) {
+                            state.popLatestHistory(l0);
+                            state.clearPendingTurnPrompt(l0);
+                        }
                         state.is_running = false;
+                        state.active_turn_epoch = null;
                         state.shimmer_active.store(false, .release);
                         state.setNotice(msg);
                         const err_line = try l0.print("\n[error] send failed: {s}\n", .{msg});
@@ -1071,8 +1296,8 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         try state.md.feedText(l0, err_line);
                         try state.md.flushPending(l0);
                     } else {
-                        if (state.panel.open) state.panel.setStatusSlot(msg);
-                        state.setNotice(msg);
+                        if (state.panel.open) state.panel.setStatusSlot(if (is_busy) busy_notice else msg);
+                        state.setNotice(if (is_busy) busy_notice else msg);
                     }
                 }
                 state.immediate_render_needed = true;
@@ -1082,9 +1307,33 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
             if (obj.get("result")) |resv| {
                 if (resv == .object) {
                     const robj = resv.object;
-                    if (state.req_config_get != null and resp_id == state.req_config_get.?) {
+                    var matched_config_tx = false;
+                    for (&state.pending_config_txs, 0..) |*slot, idx| {
+                        if (slot.*) |tx| {
+                            if (tx.req_id == resp_id) {
+                                slot.* = null;
+                                if (ConfigFieldId.fromIdx(idx)) |fid| {
+                                    if (fid == .permission_mode) state.committed_perm_opt = tx.new_opt;
+                                }
+                                matched_config_tx = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (matched_config_tx) {
+                        if (state.req_config_set != null and state.req_config_set.? == resp_id) {
+                            state.req_config_set = null;
+                        }
+                        state.panel.setStatusSlot("Config saved");
+                    } else if (state.req_config_get != null and resp_id == state.req_config_get.?) {
                         state.req_config_get = null;
                         applyConfigPayload(state, robj);
+                        if (!state.initial_config_hydrated) {
+                            state.initial_config_hydrated = true;
+                            if (!state.timeline_prefs_dirty) {
+                                if (state.io_opt) |io| state.loadTimelinePrefsFromDisk(l0, io);
+                            }
+                        }
                         try hydrateUnknownCallsFromArray(l0, state, robj, "unknown_calls");
                         if (state.unknown_calls.items.len > 0) {
                             const warn = try l0.print(
@@ -1107,6 +1356,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         }
                     } else if (state.req_config_set != null and resp_id == state.req_config_set.?) {
                         state.req_config_set = null;
+                        state.committed_perm_opt = state.panel.field(.permission_mode).selected_opt;
                         state.panel.setStatusSlot("Config saved");
                     } else if (state.req_provider_get != null and resp_id == state.req_provider_get.?) {
                         state.req_provider_get = null;
@@ -1116,15 +1366,29 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         applyProviderPayload(l0, state, robj);
                     } else if (state.req_provider_select != null and resp_id == state.req_provider_select.?) {
                         state.req_provider_select = null;
+                        if (state.pending_provider_req_id != null and state.pending_provider_req_id.? == resp_id) {
+                            state.pending_provider_req_id = null;
+                        }
                         if (robj.get("provider")) |pv| if (pv == .object) applyProviderPayload(l0, state, pv.object);
                         if (robj.get("models_info")) |mv| if (mv == .object) try applyModelsPayload(l0, state, mv.object);
+                        state.commitModelProviderSnapshot();
                         state.panel.setStatusSlot("Provider switched");
                         state.setNotice(state.activeProvider());
                     } else if (state.req_model_select != null and resp_id == state.req_model_select.?) {
                         state.req_model_select = null;
+                        if (state.pending_model_req_id != null and state.pending_model_req_id.? == resp_id) {
+                            state.pending_model_req_id = null;
+                        }
                         state.has_prev_model = false;
                         applyProviderPayload(l0, state, robj);
+                        state.commitModelProviderSnapshot();
                         state.panel.setStatusSlot("Model updated");
+                    } else if (state.req_turn_send != null and resp_id == state.req_turn_send.?) {
+                        state.req_turn_send = null;
+                        state.clearPendingTurnPrompt(l0);
+                    } else if (state.req_turn_inject != null and resp_id == state.req_turn_inject.?) {
+                        state.req_turn_inject = null;
+                        state.clearPendingSteerPrompt(l0);
                     } else if (state.req_context_stats != null and resp_id == state.req_context_stats.?) {
                         state.req_context_stats = null;
                         applyContextStatsPayload(state, robj);
@@ -1141,6 +1405,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         }
                     } else if (state.req_session_new != null and resp_id == state.req_session_new.?) {
                         state.req_session_new = null;
+                        state.switching_session = false;
                         if (robj.get("branch_generation")) |bg| if (bg == .integer and bg.integer >= 0) {
                             state.branch_generation = @intCast(bg.integer);
                         };
@@ -1164,8 +1429,12 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         sendContextStatsRpc(client, state);
                     } else if (state.req_provider_set != null and resp_id == state.req_provider_set.?) {
                         state.req_provider_set = null;
+                        if (state.pending_provider_req_id != null and state.pending_provider_req_id.? == resp_id) {
+                            state.pending_provider_req_id = null;
+                        }
                         if (robj.get("provider")) |pv| if (pv == .object) applyProviderPayload(l0, state, pv.object);
                         if (robj.get("models_info")) |mv| if (mv == .object) try applyModelsPayload(l0, state, mv.object);
+                        state.commitModelProviderSnapshot();
                         const ok_ref = if (robj.get("refreshed")) |rv| if (rv == .bool) rv.bool else false else false;
                         if (ok_ref) {
                             state.panel.setStatusSlot("Provider saved & models refreshed");
@@ -1198,11 +1467,60 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                     } else if (state.req_workspace_files != null and resp_id == state.req_workspace_files.?) {
                         state.req_workspace_files = null;
                         try applyWorkspaceFilesPayload(l0, state, robj);
+                        if (!std.mem.eql(u8, state.atLatestQuery(), state.atRequestedQuery()) and
+                            !state.isModalOpen() and !state.queue.focused)
+                        {
+                            if (comp.findActiveAtQuery(state.composer.items, state.cursor)) |aq| {
+                                if (std.mem.eql(u8, aq.query, state.atLatestQuery())) {
+                                    sendWorkspaceFilesRpc(l0, client, state, aq.query) catch {};
+                                }
+                            }
+                        }
                         is_bg_metadata = !state.panel.open and !state_mod.isAtPopupOpen(state);
                     } else if (state.req_approval_resolve != null and resp_id == state.req_approval_resolve.?) {
                         state.req_approval_resolve = null;
+                        const sess_resolved = if (robj.get("session_resolved")) |sv| if (sv == .bool) sv.bool else true else true;
+                        const already_res = if (robj.get("already_resolved")) |av| if (av == .bool) av.bool else false else false;
+                        if (!sess_resolved and !already_res) {
+                            if (state.pending_approval) |*ap| {
+                                ap.submit_state = .failed;
+                            }
+                            state.setNotice("approval not resolved by session (retry / interrupt)");
+                        } else {
+                            state.pending_approval = null;
+                            state.presented_approval_id = null;
+                            state.approval_preview.clear();
+                            if (already_res) {
+                                state.setNotice("approval already resolved");
+                            } else {
+                                const dec = if (robj.get("status")) |sv| if (sv == .string) sv.string else "resolved" else "resolved";
+                                if (std.mem.eql(u8, dec, "approved_once")) {
+                                    state.setNotice("allowed once");
+                                } else if (std.mem.eql(u8, dec, "approved_session")) {
+                                    state.setNotice("allowed for session");
+                                } else if (std.mem.eql(u8, dec, "denied")) {
+                                    state.setNotice("tool denied");
+                                } else {
+                                    state.setNotice("approval resolved");
+                                }
+                            }
+                        }
                     } else if (state.req_question_respond != null and resp_id == state.req_question_respond.?) {
                         state.req_question_respond = null;
+                        const sess_resolved = if (robj.get("session_resolved")) |sv| if (sv == .bool) sv.bool else true else true;
+                        const was_cancelled = if (robj.get("cancelled")) |cv| if (cv == .bool) cv.bool else false else false;
+                        if (!sess_resolved) {
+                            if (state.pending_question) |*pq| {
+                                pq.submit_state = .failed;
+                            }
+                            state.setNotice("question not resolved by session (retry / interrupt)");
+                        } else {
+                            if (state.pending_question) |*pq| {
+                                pq.deinit(l0);
+                                state.pending_question = null;
+                            }
+                            state.setNotice(if (was_cancelled) "question cancelled" else "answer sent");
+                        }
                     } else if (state.req_jobs_list != null and resp_id == state.req_jobs_list.?) {
                         state.req_jobs_list = null;
                         try applyJobsListPayload(l0, state, robj);
@@ -1249,9 +1567,20 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
             if (std.mem.eql(u8, ev_type, "text_delta")) {
                 if (p.get("text")) |tv| if (tv == .string and tv.string.len > 0) {
                     if (state.stream_pacing_enabled) {
+                        const was_empty = !state.pacer.hasPending();
                         try state.pacer.enqueueText(l0, tv.string);
-                        state.paced_dirty = true;
-                        state.ticker_active.store(true, .release);
+                        if (was_empty) {
+                            _ = try state.pacer.stepDrain(l0, &state.md);
+                            state.paced_dirty = state.pacer.hasPending();
+                            state.immediate_render_needed = true;
+                            state.ticker_fast.store(true, .release);
+                            state.ticker_active.store(true, .release);
+                            state.wakeTicker();
+                        } else {
+                            state.paced_dirty = true;
+                            state.ticker_fast.store(true, .release);
+                            state.ticker_active.store(true, .release);
+                        }
                     } else {
                         try state.md.feedText(l0, tv.string);
                         state.immediate_render_needed = true;
@@ -1264,9 +1593,20 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         if (state.pacer.text_head < state.pacer.text_buf.items.len) {
                             try flushStreamPacer(l0, state);
                         }
+                        const was_empty = !state.pacer.hasPending();
                         try state.pacer.enqueueThinking(l0, rv.string);
-                        state.paced_dirty = true;
-                        state.ticker_active.store(true, .release);
+                        if (was_empty) {
+                            _ = try state.pacer.stepDrain(l0, &state.md);
+                            state.paced_dirty = state.pacer.hasPending();
+                            state.immediate_render_needed = true;
+                            state.ticker_fast.store(true, .release);
+                            state.ticker_active.store(true, .release);
+                            state.wakeTicker();
+                        } else {
+                            state.paced_dirty = true;
+                            state.ticker_fast.store(true, .release);
+                            state.ticker_active.store(true, .release);
+                        }
                     } else {
                         try state.md.feedThinking(l0, rv.string);
                         state.immediate_render_needed = true;
@@ -1283,6 +1623,8 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
             } else if (std.mem.eql(u8, ev_type, "approval_required")) {
                 try flushStreamPacer(l0, state);
                 state.immediate_render_needed = true;
+                state.break_event_batch = true;
+                state.presented_approval_id = null;
                 const aid: u64 = if (p.get("approval_id")) |av| if (av == .integer and av.integer >= 0) @intCast(av.integer) else 0 else 0;
                 const tname = if (p.get("tool_name")) |nv| if (nv == .string) nv.string else "tool" else "tool";
                 const args_sum = if (p.get("args_summary")) |sv| if (sv == .string) sv.string else "" else "";
@@ -1320,14 +1662,19 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         else
                             null;
                         if (label_str) |lbl| {
-                            if (lbl.len > 0) try pq.options.append(l0, try l0.dupe(u8, lbl));
+                            if (lbl.len > 0) {
+                                try pq.options.append(l0, try l0.dupe(u8, lbl));
+                                try pq.checked.append(l0, false);
+                            }
                         }
                     }
                 };
+                pq.vp.total_items = pq.options.items.len + 1;
                 state.pending_question = pq;
                 state.setNotice("question required");
             } else if (std.mem.eql(u8, ev_type, "attempt_discarded")) {
                 state.pacer.clearRetainingCapacity();
+                state.pruneDiscardedFoldOverrides();
                 state.md.discardCurrentAttempt(l0);
                 state.immediate_render_needed = true;
                 const reason = if (p.get("reason")) |rv| if (rv == .string) rv.string else "retryable_http" else "retryable_http";
@@ -1344,15 +1691,15 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                 const display_json: ?[]u8 = if (p.get("display")) |dv| (if (dv == .object) std.json.Stringify.valueAlloc(l0, dv, .{}) catch null else null) else null;
                 defer if (display_json) |dj| l0.free(dj);
                 if (display_json) |dj| end_info.display_json = dj;
-                if (!is_err) {
-                    if (md_mod.isShellToolName(name) or
-                        std.mem.eql(u8, name, "edit") or
+                if (md_mod.isShellToolName(name) or
+                    (!is_err and (std.mem.eql(u8, name, "edit") or
                         std.mem.eql(u8, name, "write") or
                         std.mem.eql(u8, name, "patch") or
-                        std.mem.eql(u8, name, "replace"))
-                    {
-                        state.path_exists_cache.clear();
-                    }
+                        std.mem.eql(u8, name, "replace"))))
+                {
+                    state.invalidatePathCache();
+                }
+                if (!is_err) {
                     if (p.get("display")) |dv| if (dv == .object) {
                         if (dv.object.get("kind")) |kv| if (kv == .string and std.mem.eql(u8, kv.string, "diff")) {
                             const path_raw: []const u8 = if (dv.object.get("path")) |pv|
@@ -1375,6 +1722,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                 try state.md.appendToolEndInfo(l0, call_id, name, args_sum, is_err, content, end_info);
             } else if (std.mem.eql(u8, ev_type, "turn_stats")) {
                 try flushStreamPacer(l0, state);
+                try state.md.flushPending(l0);
                 state.immediate_render_needed = true;
                 state.md.freezeActiveThinking();
                 if (p.get("reasoning_tokens")) |rv| if (rv == .integer and rv.integer >= 0) {
@@ -1410,6 +1758,9 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                 if (state.pending_approval) |ap| {
                     if (aid == 0 or ap.approval_id == aid) {
                         state.pending_approval = null;
+                        state.presented_approval_id = null;
+                        state.req_approval_resolve = null;
+                        state.approval_preview.clear();
                         state.setNotice("approval resolved");
                         state.immediate_render_needed = true;
                     }
@@ -1431,33 +1782,55 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                 state.setNotice("context overflow");
                 state.immediate_render_needed = true;
             } else if (std.mem.eql(u8, ev_type, "done")) {
+                const ok = if (p.get("ok")) |ov| if (ov == .bool) ov.bool else true else true;
+                const err_msg = if (p.get("err_msg")) |ev| if (ev == .string) ev.string else "" else "";
+                const epoch_matches = (state.active_turn_epoch == null or state.active_turn_epoch.? == state.session_epoch);
+                const outcome: md_mod.TurnOutcome = if (ok)
+                    .completed
+                else if (state.turn_interrupt_requested or std.mem.indexOf(u8, err_msg, "interrupt") != null)
+                    .interrupted
+                else
+                    .failed;
+
                 try flushStreamPacer(l0, state);
-                try state.md.flushPending(l0);
+                try state.md.finalizeIncompleteTurn(l0, outcome);
+                state.turn_interrupt_requested = false;
                 state.md.markAttemptBoundary();
                 state.immediate_render_needed = true;
                 state.is_running = false;
+                state.active_turn_epoch = null;
                 state.shimmer_active.store(false, .release);
                 state.ticker_active.store(false, .release);
                 state.pending_approval = null;
+                state.presented_approval_id = null;
+                state.req_approval_resolve = null;
+                state.approval_preview.clear();
                 if (state.pending_question) |*pq| {
                     pq.deinit(l0);
                     state.pending_question = null;
                 }
-                const ok = if (p.get("ok")) |ov| if (ov == .bool) ov.bool else true else true;
-                const err_msg = if (p.get("err_msg")) |ev| if (ev == .string) ev.string else "" else "";
+                state.req_question_respond = null;
                 state.chrome.requestNotify(if (ok) .turn_done else .turn_error);
+                if (!ok) {
+                    state.queue_auto_paused = true;
+                }
                 if (!ok and err_msg.len > 0) {
                     state.setNotice(err_msg);
                     const err_line = try l0.print("\n[error] {s}\n", .{err_msg});
                     defer l0.free(err_line);
                     try state.md.feedText(l0, err_line);
+                    try state.md.flushPending(l0);
+                } else if (!ok) {
+                    state.setNotice("turn failed");
                 } else {
                     state.setNotice("ready");
                 }
                 sendContextStatsRpc(client, state);
-                if (state.queue.popNextSendable(l0)) |queued| {
-                    defer l0.free(queued.text);
-                    try sendPromptRpc(l0, client, queued.text, state);
+                if (ok and epoch_matches and !state.switching_session and !state.queue_auto_paused) {
+                    if (state.queue.popNextSendableForEpoch(l0, state.session_epoch)) |queued| {
+                        defer l0.free(queued.text);
+                        try sendPromptRpc(l0, client, queued.text, state);
+                    }
                 }
             }
         }
@@ -1503,4 +1876,118 @@ fn applyTodoUpdated(l0: std.mem.Allocator, state: *TuiAppState, p: std.json.Obje
         errdefer l0.free(clean);
         try state.chrome.todos.append(l0, .{ .text = clean, .status = chrome_data.TodoStatus.fromStr(st_s) });
     }
+}
+
+test "Wave 2a rpc: P0-03/P0-04 session_busy, epoch queue isolation, done(ok=false) pause & turn finalization" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const dev_null = try std.Io.Dir.openFileAbsolute(io, "/dev/null", .{ .mode = .write_only });
+    defer dev_null.close(io);
+    var client = serve.Client.connectFd(gpa, io, dev_null.handle);
+    var state = TuiAppState.init(false);
+    defer state.deinit(gpa);
+
+    // P0-04: enqueue items across epoch 1 & epoch 2; old-epoch item must not auto-send on epoch 2 done
+    try state.queue.enqueueWithEpoch(gpa, "stale-epoch-1", .follow_up, 1);
+    state.session_epoch = 2;
+    try state.queue.enqueueWithEpoch(gpa, "fresh-epoch-2", .follow_up, 2);
+    state.is_running = true;
+    state.active_turn_epoch = 2;
+    try state.md.appendToolStartWithTarget(gpa, "c1", "bash", "ls");
+    try state.pacer.enqueueText(gpa, "buffered text");
+
+    // P1-04 & P1-16: done(ok=false) finalizes running tool and pauses auto-dequeue
+    try handleRpcEvent(gpa, &state, &client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"done\",\"ok\":false,\"error\":\"boom\"}}");
+    try std.testing.expect(!state.is_running);
+    try std.testing.expect(state.queue_auto_paused);
+    try std.testing.expectEqual(@as(usize, 2), state.queue.items.items.len);
+    for (state.md.lines.items) |ln| {
+        try std.testing.expect(ln.kind != .tool_running);
+    }
+
+    // Resume auto-dequeue with ok=true -> pops only matching epoch 2 item, leaving stale epoch 1 item un-sent
+    state.queue_auto_paused = false;
+    state.is_running = true;
+    state.active_turn_epoch = 2;
+    try handleRpcEvent(gpa, &state, &client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"done\",\"ok\":true}}");
+    try std.testing.expectEqual(@as(usize, 1), state.queue.items.items.len);
+    try std.testing.expectEqualStrings("stale-epoch-1", state.queue.items.items[0].text);
+    try std.testing.expectEqual(@as(usize, 1), state.historyLen());
+    try std.testing.expectEqualStrings("fresh-epoch-2", state.historyAt(0));
+
+    // P0-03: -32011 session_busy surfaces clean notice
+    state.req_session_compact = 77;
+    try handleRpcEvent(gpa, &state, &client, "{\"jsonrpc\":\"2.0\",\"id\":77,\"error\":{\"code\":-32011,\"message\":\"turn active\"}}");
+    try std.testing.expect(std.mem.indexOf(u8, state.notice(), "busy") != null);
+    try std.testing.expectEqual(@as(?u64, null), state.req_session_compact);
+}
+
+test "Wave 2a rpc: P1-01 tool_end path_gen, P1-12 has_more+reissue, P1-14 full model rollback, P1-15 modal retry" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const dev_null = try std.Io.Dir.openFileAbsolute(io, "/dev/null", .{ .mode = .write_only });
+    defer dev_null.close(io);
+    var client = serve.Client.connectFd(gpa, io, dev_null.handle);
+    var state = TuiAppState.init(false);
+    defer state.deinit(gpa);
+
+    // P1-01: write & failed bash tool_end bump path_generation
+    const gen0 = state.path_generation;
+    try handleRpcEvent(gpa, &state, &client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"tool_end\",\"name\":\"bash\",\"is_error\":true,\"content\":\"fail\"}}");
+    try std.testing.expect(state.path_generation > gen0);
+    const gen1 = state.path_generation;
+    try handleRpcEvent(gpa, &state, &client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"tool_end\",\"name\":\"write\",\"is_error\":false,\"content\":\"ok\"}}");
+    try std.testing.expect(state.path_generation > gen1);
+
+    // P1-14: Full ModelProviderSnapshot rollback on model/select error + ignore stale older response
+    state.setActiveProviderBuf("openai");
+    state.setBaseUrlBuf("https://a.example/v1");
+    state.has_api_key = true;
+    state.setActiveModelBuf("m1");
+    state.active_context_window = 128_000;
+    state.active_supports_vision = true;
+    state.active_supports_reasoning = true;
+    state.setEffortIdxByStr("high");
+    state.committed_model_snap = state.captureModelProviderSnapshot();
+
+    state.savePrevModelForRollback();
+    state.setActiveProviderBuf("anthropic");
+    state.setBaseUrlBuf("https://b.example/v1");
+    state.has_api_key = false;
+    state.setActiveModelBuf("m2");
+    state.active_context_window = 64_000;
+    state.active_supports_vision = false;
+    state.setEffortIdxByStr("low");
+    state.req_model_select = 20;
+    state.pending_model_req_id = 20;
+    // Older superseded id=19 must be ignored
+    try handleRpcEvent(gpa, &state, &client, "{\"jsonrpc\":\"2.0\",\"id\":19,\"error\":{\"code\":-32602,\"message\":\"stale\"}}");
+    try std.testing.expectEqualStrings("m2", state.activeModel());
+    // Matching id=20 rolls back full snapshot
+    try handleRpcEvent(gpa, &state, &client, "{\"jsonrpc\":\"2.0\",\"id\":20,\"error\":{\"code\":-32602,\"message\":\"bad model\"}}");
+    try std.testing.expectEqualStrings("m1", state.activeModel());
+    try std.testing.expectEqualStrings("openai", state.activeProvider());
+    try std.testing.expectEqualStrings("https://a.example/v1", state.activeBaseUrl());
+    try std.testing.expect(state.has_api_key);
+    try std.testing.expectEqual(@as(usize, 128_000), state.active_context_window);
+    try std.testing.expectEqualStrings("high", state.activeEffortStr());
+
+    // P1-12: workspace/files reads has_more and re-issues atLatestQuery on completion
+    try state.composer.appendSlice(gpa, "@zig");
+    state.cursor = state.composer.items.len;
+    state.setAtRequestedQuery("z");
+    state.setAtLatestQuery("zig");
+    state.req_workspace_files = 31;
+    try handleRpcEvent(gpa, &state, &client, "{\"jsonrpc\":\"2.0\",\"id\":31,\"result\":{\"files\":[\"a.zig\"],\"has_more\":true}}");
+    try std.testing.expect(state.workspace_files_capped);
+    try std.testing.expect(state.req_workspace_files != null);
+    try std.testing.expectEqualStrings("zig", state.atRequestedQuery());
+
+    // P1-15: session_resolved=false keeps approval alive in .failed for retry
+    try handleRpcEvent(gpa, &state, &client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"approval_required\",\"approval_id\":501,\"tool_name\":\"bash\"}}");
+    state.pending_approval.?.submit_state = .submitting;
+    state.req_approval_resolve = 41;
+    try handleRpcEvent(gpa, &state, &client, "{\"jsonrpc\":\"2.0\",\"id\":41,\"result\":{\"ok\":false,\"session_resolved\":false}}");
+    try std.testing.expect(state.pending_approval != null);
+    try std.testing.expectEqual(state_mod.ModalSubmitState.failed, state.pending_approval.?.submit_state);
 }

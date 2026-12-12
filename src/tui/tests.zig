@@ -562,7 +562,9 @@ test "TUI provider/models RPC hydration, model cycling, effort clamping, and /mo
     var null_buf: [64]u8 = undefined;
     var null_w: std.Io.Writer = .fixed(&null_buf);
     defer vx.deinit(gpa, &null_w);
-    var client = serve.Client.connectFd(gpa, io, -1);
+    const dev_null = try std.Io.Dir.openFileAbsolute(io, "/dev/null", .{ .mode = .write_only });
+    defer dev_null.close(io);
+    var client = serve.Client.connectFd(gpa, io, dev_null.handle);
 
     // 1. Hydrate provider/get response
     state.req_provider_get = 10;
@@ -824,13 +826,27 @@ test "TUI @ autocomplete, RPC hydration, multi-line composer, history, shortcuts
     try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = vaxis.Key.down });
     try std.testing.expectEqualStrings("", state.composer.items);
 
-    // approval_required event sets pending_approval and 'y' clears/resolves it
-    try handleRpcEvent(gpa, &state, &client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"approval_required\",\"approval_id\":77,\"tool_name\":\"bash\"}}");
+    // approval_required event sets pending_approval; P0-01 barrier blocks 'y' until presented_approval_id is rendered;
+    // P1-15 keeps pending_approval alive through .submitting until RPC ack clears it.
+    const dev_null = try std.Io.Dir.openFileAbsolute(io, "/dev/null", .{ .mode = .write_only });
+    defer dev_null.close(io);
+    var live_client = serve.Client.connectFd(gpa, io, dev_null.handle);
+    try handleRpcEvent(gpa, &state, &live_client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"approval_required\",\"approval_id\":77,\"tool_name\":\"bash\"}}");
     try std.testing.expect(state.pending_approval != null);
     try std.testing.expectEqualStrings("bash", state.pending_approval.?.toolName());
-    try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = 'y' });
+    try handleKeyPress(gpa, &vx, &null_w, &live_client, &state, .{ .codepoint = 'y' });
+    try std.testing.expect(state.pending_approval != null);
+    try std.testing.expectEqual(state_mod.ModalSubmitState.pending, state.pending_approval.?.submit_state);
+
+    state.presented_approval_id = 77;
+    try handleKeyPress(gpa, &vx, &null_w, &live_client, &state, .{ .codepoint = 'y' });
+    try std.testing.expect(state.pending_approval != null);
+    try std.testing.expectEqual(state_mod.ModalSubmitState.submitting, state.pending_approval.?.submit_state);
+    const ack_id = state.req_approval_resolve.?;
+    var ack_buf: [96]u8 = undefined;
+    const ack_json = try std.fmt.bufPrint(&ack_buf, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"ok\":true,\"session_resolved\":true}}}}", .{ack_id});
+    try handleRpcEvent(gpa, &state, &live_client, ack_json);
     try std.testing.expect(state.pending_approval == null);
-    try std.testing.expectEqualStrings("allowed once", state.notice());
 }
 
 test "wrapSpansToWidth preserves inline styles across CJK and ASCII wraps, plus tool blocks and mouse scroll" {
@@ -1218,6 +1234,9 @@ test "renderFrame: Ctrl+P grouped Config panel exposes tui.view & editable 3-tie
     const io = std.testing.io;
     var h = try TestRenderHarness.init(gpa, io, 80, 24);
     defer h.deinit();
+    const dev_null = try std.Io.Dir.openFileAbsolute(io, "/dev/null", .{ .mode = .write_only });
+    defer dev_null.close(io);
+    h.client = serve.Client.connectFd(gpa, io, dev_null.handle);
 
     // Open Config panel via Ctrl+P
     try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 'p', .mods = .{ .ctrl = true } });
@@ -1502,7 +1521,7 @@ test "mouse click-to-fold toggles local activity and turn folding symmetrically 
     try h.state.md.feedText(gpa, "Turn reply line\n");
     try h.render();
 
-    // 1. Motion over grouped `▸ Used 2 Thought, Read` row (even at left margin col 0!) sets pointer hover; off-target resets
+    // 1. Motion over left outer margin col 0 (< visible_body_x0) must not trigger hover; col inside visible body sets pointer hover; off-target resets
     const grp_row = (try findRowContaining(gpa, &h.vx.screen, "▸ Used 2 Thought, Read")).?;
     try handleMouseEvent(gpa, &h.vx, &h.state, .{
         .col = 0,
@@ -1511,10 +1530,18 @@ test "mouse click-to-fold toggles local activity and turn folding symmetrically 
         .mods = .{},
         .type = .motion,
     });
+    try std.testing.expect(!h.state.hover_pointer);
+    try handleMouseEvent(gpa, &h.vx, &h.state, .{
+        .col = 4,
+        .row = @intCast(grp_row),
+        .button = .none,
+        .mods = .{},
+        .type = .motion,
+    });
     try std.testing.expect(h.state.hover_pointer);
 
     try handleMouseEvent(gpa, &h.vx, &h.state, .{
-        .col = 0,
+        .col = 4,
         .row = 27,
         .button = .none,
         .mods = .{},
@@ -1522,13 +1549,20 @@ test "mouse click-to-fold toggles local activity and turn folding symmetrically 
     });
     try std.testing.expect(!h.state.hover_pointer);
 
-    // 1b. Single left click expands group revealing child Thinking & read headers
+    // 1b. Single left click (.press + .release) expands group revealing child Thinking & read headers
     try handleMouseEvent(gpa, &h.vx, &h.state, .{
-        .col = 0,
+        .col = 4,
         .row = @intCast(grp_row),
         .button = .left,
         .mods = .{},
         .type = .press,
+    });
+    try handleMouseEvent(gpa, &h.vx, &h.state, .{
+        .col = 4,
+        .row = @intCast(grp_row),
+        .button = .left,
+        .mods = .{},
+        .type = .release,
     });
     try h.render();
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▾ Used 2 Thought, Read")) != null);
@@ -1542,16 +1576,30 @@ test "mouse click-to-fold toggles local activity and turn folding symmetrically 
         .mods = .{},
         .type = .press,
     });
+    try handleMouseEvent(gpa, &h.vx, &h.state, .{
+        .col = 6,
+        .row = @intCast(think_row),
+        .button = .left,
+        .mods = .{},
+        .type = .release,
+    });
     try std.testing.expectEqual(ViewMode.compact, h.state.view_mode);
     try h.render();
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▾ ◇ Thought")) != null);
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "inner thought body")) != null);
     try handleMouseEvent(gpa, &h.vx, &h.state, .{
-        .col = 0,
+        .col = 6,
         .row = @intCast(think_row),
         .button = .left,
         .mods = .{},
         .type = .press,
+    });
+    try handleMouseEvent(gpa, &h.vx, &h.state, .{
+        .col = 6,
+        .row = @intCast(think_row),
+        .button = .left,
+        .mods = .{},
+        .type = .release,
     });
     try h.render();
     try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "inner thought body"));
@@ -1565,6 +1613,13 @@ test "mouse click-to-fold toggles local activity and turn folding symmetrically 
         .mods = .{},
         .type = .press,
     });
+    try handleMouseEvent(gpa, &h.vx, &h.state, .{
+        .col = 6,
+        .row = @intCast(tool_row),
+        .button = .left,
+        .mods = .{},
+        .type = .release,
+    });
     try h.render();
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▾ ▤ read src/tui.zig")) != null);
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "line one content")) != null);
@@ -1576,17 +1631,31 @@ test "mouse click-to-fold toggles local activity and turn folding symmetrically 
         .mods = .{},
         .type = .press,
     });
+    try handleMouseEvent(gpa, &h.vx, &h.state, .{
+        .col = 6,
+        .row = @intCast(tool_row),
+        .button = .left,
+        .mods = .{},
+        .type = .release,
+    });
     try h.render();
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ ▤ read src/tui.zig")) != null);
     try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "line one content"));
 
     // Collapse group back cleanly
     try handleMouseEvent(gpa, &h.vx, &h.state, .{
-        .col = 0,
+        .col = 4,
         .row = @intCast(grp_row),
         .button = .left,
         .mods = .{},
         .type = .press,
+    });
+    try handleMouseEvent(gpa, &h.vx, &h.state, .{
+        .col = 4,
+        .row = @intCast(grp_row),
+        .button = .left,
+        .mods = .{},
+        .type = .release,
     });
     try h.render();
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ Used 2 Thought, Read")) != null);
@@ -1599,6 +1668,13 @@ test "mouse click-to-fold toggles local activity and turn folding symmetrically 
         .button = .left,
         .mods = .{},
         .type = .press,
+    });
+    try handleMouseEvent(gpa, &h.vx, &h.state, .{
+        .col = 4,
+        .row = @intCast(user_row),
+        .button = .left,
+        .mods = .{},
+        .type = .release,
     });
     try h.render();
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ Turn 1: foldable turn prompt")) != null);
@@ -1691,10 +1767,17 @@ test "bottom-docked Approval and Escalation panels cover composer cleanly and re
         try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = ch });
     }
     try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.enter });
+    // P1-15: fd=-1 write failure keeps modal & deny note alive with .failed so user can retry or see error
+    try std.testing.expect(h.state.pending_approval != null);
+    try std.testing.expectEqual(state_mod.ModalSubmitState.failed, h.state.pending_approval.?.submit_state);
+    try std.testing.expectEqualStrings("use read only", h.state.pending_approval.?.denyNote());
+    try handleRpcEvent(gpa, &h.state, &h.client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"approval_resolved\",\"approval_id\":42}}");
     try std.testing.expect(h.state.pending_approval == null);
-    try std.testing.expectEqualStrings("tool denied", h.state.notice());
 
-    // 3. Standard approval card with 'y' quick accept
+    // 3. Standard approval card with 'y' quick accept (submitting -> resolved)
+    const dev_null = try std.Io.Dir.openFileAbsolute(io, "/dev/null", .{ .mode = .write_only });
+    defer dev_null.close(io);
+    h.client = serve.Client.connectFd(gpa, io, dev_null.handle);
     try handleRpcEvent(
         gpa,
         &h.state,
@@ -1704,8 +1787,13 @@ test "bottom-docked Approval and Escalation panels cover composer cleanly and re
     try h.render();
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Approval Required")) != null);
     try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 'y' });
+    try std.testing.expect(h.state.pending_approval != null);
+    try std.testing.expectEqual(state_mod.ModalSubmitState.submitting, h.state.pending_approval.?.submit_state);
+    const ack_id = h.state.req_approval_resolve.?;
+    var ack_buf: [96]u8 = undefined;
+    const ack_json = try std.fmt.bufPrint(&ack_buf, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"ok\":true,\"session_resolved\":true}}}}", .{ack_id});
+    try handleRpcEvent(gpa, &h.state, &h.client, ack_json);
     try std.testing.expect(h.state.pending_approval == null);
-    try std.testing.expectEqualStrings("allowed once", h.state.notice());
 }
 
 test "bottom-docked ask_user_question panel covers composer and supports multi-select & Other" {
@@ -1741,9 +1829,17 @@ test "bottom-docked ask_user_question panel covers composer and supports multi-s
     try h.render();
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "✎ Other: [TLS|]")) != null);
 
+    const dev_null = try std.Io.Dir.openFileAbsolute(io, "/dev/null", .{ .mode = .write_only });
+    defer dev_null.close(io);
+    h.client = serve.Client.connectFd(gpa, io, dev_null.handle);
     try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.enter });
+    try std.testing.expect(h.state.pending_question != null);
+    try std.testing.expectEqual(state_mod.ModalSubmitState.submitting, h.state.pending_question.?.submit_state);
+    const qack_id = h.state.req_question_respond.?;
+    var qack_buf: [96]u8 = undefined;
+    const qack_json = try std.fmt.bufPrint(&qack_buf, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"ok\":true,\"session_resolved\":true}}}}", .{qack_id});
+    try handleRpcEvent(gpa, &h.state, &h.client, qack_json);
     try std.testing.expect(h.state.pending_question == null);
-    try std.testing.expectEqualStrings("answer sent", h.state.notice());
 }
 
 test "bottom bar shows cache%, panel hides composer with fixed tabs and stable footer across all tabs" {
@@ -1893,6 +1989,9 @@ test "slash argument pickers and /resume hides session ID and shows local TZ tim
     const io = std.testing.io;
     var h = try TestRenderHarness.init(gpa, io, 90, 24);
     defer h.deinit();
+    const dev_null = try std.Io.Dir.openFileAbsolute(io, "/dev/null", .{ .mode = .write_only });
+    defer dev_null.close(io);
+    h.client = serve.Client.connectFd(gpa, io, dev_null.handle);
     // CST-8 => UTC+8 so 1765411200 (2025-12-11 00:00 UTC) displays as 2025-12-11 08:00
     h.state.local_tz_fixed_offset = parsePosixTzFixedOffsetSec("CST-8");
     try std.testing.expectEqual(@as(?i32, 8 * 3600), h.state.local_tz_fixed_offset);
@@ -2098,6 +2197,13 @@ test "expanded long tool/thinking block renders clickable bottom collapse footer
         .button = .left,
         .mods = .{},
         .type = .press,
+    });
+    try handleMouseEvent(gpa, &h.vx, &h.state, .{
+        .col = 8,
+        .row = @intCast(foot_row),
+        .button = .left,
+        .mods = .{},
+        .type = .release,
     });
     try h.render();
     try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "R1"));
@@ -3110,14 +3216,21 @@ test "A5 large paste becomes an atomic marker expanded on submit" {
     try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = vaxis.Key.right });
     try std.testing.expectEqual(state.composer.items.len, state.cursor);
 
-    // Submit while running -> queued with the marker expanded.
+    // Submit while running -> queued with the marker expanded; history records when dequeued and sent via turn/send.
+    const dev_null = try std.Io.Dir.openFileAbsolute(io, "/dev/null", .{ .mode = .write_only });
+    defer dev_null.close(io);
+    var live_client = serve.Client.connectFd(gpa, io, dev_null.handle);
     state.is_running = true;
-    try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = vaxis.Key.enter });
+    state.active_turn_epoch = state.session_epoch;
+    try handleKeyPress(gpa, &vx, &null_w, &live_client, &state, .{ .codepoint = vaxis.Key.enter });
     try std.testing.expectEqual(@as(usize, 1), state.queue.items.items.len);
     try std.testing.expectEqualStrings("a" ++ big, state.queue.items.items[0].text);
-    try std.testing.expectEqualStrings("a" ++ big, state.history.items[state.history.items.len - 1]);
+    try std.testing.expectEqual(@as(usize, 0), state.historyLen());
     try std.testing.expectEqual(@as(usize, 0), state.pastes.items.len);
     try std.testing.expectEqual(@as(usize, 0), state.composer.items.len);
+    try handleRpcEvent(gpa, &state, &live_client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"done\",\"ok\":true}}");
+    try std.testing.expectEqual(@as(usize, 1), state.historyLen());
+    try std.testing.expectEqualStrings("a" ++ big, state.historyAt(0));
 
     // Backspace over a marker deletes it atomically.
     try state_mod.insertPastedText(gpa, &state, big);
@@ -3188,7 +3301,9 @@ test "A8 provider picker never changes provider on Left/Right" {
     var null_buf: [64]u8 = undefined;
     var null_w: std.Io.Writer = .fixed(&null_buf);
     defer vx.deinit(gpa, &null_w);
-    var client = serve.Client.connectFd(gpa, io, -1);
+    const dev_null = try std.Io.Dir.openFileAbsolute(io, "/dev/null", .{ .mode = .write_only });
+    defer dev_null.close(io);
+    var client = serve.Client.connectFd(gpa, io, dev_null.handle);
     state.panel.openTab(.config);
     state.panel.config_vp.selected = ConfigFieldId.provider.idx();
     try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = vaxis.Key.right });
@@ -4334,15 +4449,18 @@ test "composer history is strictly session-scoped per turn, ignores built-in sla
         try h1.state.composer.appendSlice(gpa, "继续");
         h1.state.cursor = h1.state.composer.items.len;
         try handleKeyPress(gpa, &h1.vx, &h1.out.writer, &h1.client, &h1.state, .{ .codepoint = vaxis.Key.enter });
+        try handleRpcEvent(gpa, &h1.state, &h1.client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"done\",\"ok\":true}}");
 
         try h1.state.composer.appendSlice(gpa, "line1\nline2");
         h1.state.cursor = h1.state.composer.items.len;
         try handleKeyPress(gpa, &h1.vx, &h1.out.writer, &h1.client, &h1.state, .{ .codepoint = vaxis.Key.enter });
+        try handleRpcEvent(gpa, &h1.state, &h1.client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"done\",\"ok\":true}}");
 
         // Consecutive identical turn prompt is still recorded as its own turn
         try h1.state.composer.appendSlice(gpa, "继续");
         h1.state.cursor = h1.state.composer.items.len;
         try handleKeyPress(gpa, &h1.vx, &h1.out.writer, &h1.client, &h1.state, .{ .codepoint = vaxis.Key.enter });
+        try handleRpcEvent(gpa, &h1.state, &h1.client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"done\",\"ok\":true}}");
 
         // Built-in slash commands must NOT enter session turn history
         for ([_][]const u8{ "/timeline compact", "/status", "/quit" }) |cmd_txt| {

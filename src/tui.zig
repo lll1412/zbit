@@ -165,23 +165,30 @@ pub fn runWithPrompt(
     state.req_ext_list = client.request("ext/list", "{}") catch null;
     state.req_workspace_files = client.request("workspace/files", "{\"limit\":256}") catch null;
     state.req_context_stats = client.request("session/context_stats", "{}") catch null;
-    state.req_models_refresh = client.request("models/refresh", "{}") catch null;
     if (initial_prompt) |p| {
         if (p.len > 0) {
-            try state.pushHistory(l0, p);
             try sendPromptRpc(l0, client, p, &state);
         }
     }
+    state.req_models_refresh = client.request("models/refresh", "{}") catch null;
 
     var reader_stop: std.atomic.Value(bool) = .init(false);
     var ticker_stop: std.atomic.Value(bool) = .init(false);
     var group: std.Io.Group = .init;
     try group.concurrent(io, rpcReaderTask, .{ io, client, &loop, &reader_stop });
-    try group.concurrent(io, frameTickerTask, .{ io, &loop, &ticker_stop, &state.ticker_active, &state.ticker_fast, &state.tick_pending });
     defer {
         ticker_stop.store(true, .release);
         reader_stop.store(true, .release);
+        state.wakeTicker();
         _ = client.request("session/close", "{}") catch {};
+        loop.stop();
+        while (loop.tryEvent() catch null) |pending_ev| {
+            switch (pending_ev) {
+                .rpc_msg => |msg| client.freeMessage(msg),
+                .paste => |txt| l0.free(txt),
+                else => {},
+            }
+        }
         group.await(io) catch {};
         while (loop.tryEvent() catch null) |pending_ev| {
             switch (pending_ev) {
@@ -191,6 +198,7 @@ pub fn runWithPrompt(
             }
         }
     }
+    try group.concurrent(io, frameTickerTask, .{ io, &loop, &ticker_stop, &state.ticker_active, &state.ticker_fast, &state.tick_pending, &state.ticker_wake });
 
     try renderFrame(l0, &vx, tty.writer(), &state);
     var last_render_ns: i96 = std.Io.Timestamp.now(io, .awake).nanoseconds;
@@ -198,13 +206,15 @@ pub fn runWithPrompt(
     while (!state.should_quit) {
         const first_ev = loop.nextEvent() catch break;
         state.immediate_render_needed = false;
+        state.break_event_batch = false;
         try dispatchAppEvent(l0, &vx, tty.writer(), client, &state, first_ev);
 
         var drained: usize = 0;
-        while (!state.should_quit and drained < Layout.batch_drain_max_events) : (drained += 1) {
+        while (!state.should_quit and !state.break_event_batch and drained < Layout.batch_drain_max_events) : (drained += 1) {
             const next_ev = (loop.tryEvent() catch null) orelse break;
             try dispatchAppEvent(l0, &vx, tty.writer(), client, &state, next_ev);
         }
+        state.break_event_batch = false;
         if (state.editor_requested) {
             state.editor_requested = false;
             runExternalEditor(l0, io, env_map, &vx, &tty, &loop, &state);
@@ -236,8 +246,13 @@ pub fn runWithPrompt(
         }
         const need_fast = state.pacer.hasPending() or state.paced_dirty;
         const need_anim = state.shimmer_enabled and !state.no_color and (state.shimmer_active.load(.acquire) or state.is_running);
-        state.ticker_fast.store(need_fast, .release);
-        state.ticker_active.store(need_fast or need_anim, .release);
+        const need_elapsed = state.is_running or state.md.hasActiveActivity();
+        const next_active = need_fast or need_anim or need_elapsed;
+        const prev_fast = state.ticker_fast.swap(need_fast, .acq_rel);
+        const prev_active = state.ticker_active.swap(next_active, .acq_rel);
+        if ((!prev_active and next_active) or (!prev_fast and need_fast)) {
+            state.wakeTicker();
+        }
     }
 }
 
@@ -453,8 +468,21 @@ fn dispatchAppEvent(
         },
         .rpc_eof => {
             state.is_running = false;
+            state.active_turn_epoch = null;
             state.req_turn_send = null;
+            state.req_turn_inject = null;
+            state.clearPendingTurnPrompt(l0);
+            state.clearPendingSteerPrompt(l0);
+            state.pending_approval = null;
+            state.presented_approval_id = null;
+            state.approval_preview.clear();
+            if (state.pending_question) |*pq| {
+                pq.deinit(l0);
+                state.pending_question = null;
+            }
             state.shimmer_active.store(false, .release);
+            try state_mod.flushStreamPacer(l0, state);
+            try state.md.finalizeIncompleteTurn(l0, .failed);
             state.setNotice("disconnected");
             try state.md.feedText(l0, "\n[error] backend connection closed\n");
             try state.md.flushPending(l0);
@@ -468,6 +496,17 @@ fn dispatchAppEvent(
             }
             if (state.paced_dirty) {
                 changed = true;
+            }
+            if (state.is_running or state.md.hasActiveActivity()) {
+                if (state.io_opt) |io| {
+                    const now_ms = theme.nowTuiMs(io);
+                    if (state.last_elapsed_tick_ms == 0 or (now_ms - state.last_elapsed_tick_ms) >= 150) {
+                        state.last_elapsed_tick_ms = now_ms;
+                        changed = true;
+                    }
+                } else {
+                    changed = true;
+                }
             }
             if (state.shimmer_enabled and !state.no_color and (state.is_running or state.md.hasActiveActivity())) {
                 const anim_period_ms: i64 = Layout.frame_tick_ms * @as(i64, Layout.shimmer_tick_divisor);
@@ -596,8 +635,7 @@ fn runExternalEditor(
     };
     defer l0.free(edited);
     const clean = std.mem.trimEnd(u8, edited, "\r\n");
-    state.composer.clearRetainingCapacity();
-    state.clearPastes(l0);
+    state.clearComposerDraft(l0);
     state.composer.appendSlice(l0, clean) catch {
         state.setNotice("editor: out of memory");
         return;
@@ -647,9 +685,12 @@ fn frameTickerTask(
     active_flag: *std.atomic.Value(bool),
     fast_flag: *std.atomic.Value(bool),
     tick_pending: *std.atomic.Value(bool),
+    ticker_wake: *std.Io.Event,
 ) void {
     const anim_tick_ms: i64 = Layout.frame_tick_ms * @as(i64, Layout.shimmer_tick_divisor);
-    while (!stop_flag.load(.acquire)) {
+    while (true) {
+        ticker_wake.reset();
+        if (stop_flag.load(.acquire)) return;
         const active = active_flag.load(.acquire);
         const sleep_ms: i64 = if (!active)
             Layout.idle_tick_ms
@@ -657,7 +698,13 @@ fn frameTickerTask(
             Layout.frame_tick_ms
         else
             anim_tick_ms;
-        io.sleep(.fromMilliseconds(sleep_ms), .awake) catch return;
+        ticker_wake.waitTimeout(io, .{ .duration = .{
+            .raw = .fromMilliseconds(sleep_ms),
+            .clock = .awake,
+        } }) catch |err| switch (err) {
+            error.Timeout => {},
+            error.Canceled => return,
+        };
         if (stop_flag.load(.acquire)) return;
         if (!active_flag.load(.acquire)) continue;
         if (tick_pending.cmpxchgStrong(false, true, .acq_rel, .acquire) == null) {
@@ -700,7 +747,64 @@ test "perf: duplicate OSC 11 color report skips full refresh and reuses cached s
     try std.testing.expect(!st.immediate_render_needed);
 }
 
+test "Wave 2a tui: approval_required sets batch barrier, rpc_eof finalizes, non-color elapsed tick, and frameTickerTask wakes immediately" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var env_map: std.process.Environ.Map = .init(gpa);
+    defer env_map.deinit();
+    var vx = try vaxis.init(io, gpa, &env_map, .{});
+    var null_buf: [64]u8 = undefined;
+    var null_w: std.Io.Writer = .fixed(&null_buf);
+    defer vx.deinit(gpa, &null_w);
+    var state = TuiAppState.init(true);
+    defer state.deinit(gpa);
+    state.io_opt = io;
+    var client = serve.Client.connectFd(gpa, io, -1);
+
+    const raw = try gpa.dupe(u8, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"approval_required\",\"approval_id\":88,\"tool_name\":\"bash\"}}");
+    try dispatchAppEvent(gpa, &vx, &null_w, &client, &state, .{ .rpc_msg = .{ .raw_json = raw } });
+    try std.testing.expect(state.break_event_batch);
+    try std.testing.expectEqual(@as(?u64, null), state.presented_approval_id);
+
+    // P1-06: shimmer disabled / NO_COLOR still triggers elapsed redraw on shimmer_tick
+    state.shimmer_enabled = false;
+    state.is_running = true;
+    state.last_elapsed_tick_ms = 0;
+    state.immediate_render_needed = false;
+    try dispatchAppEvent(gpa, &vx, &null_w, &client, &state, .shimmer_tick);
+    try std.testing.expect(state.immediate_render_needed);
+
+    // P1-04 & P1-05 & P2-11: rpc_eof flushes pacer, finalizes running tool, and clears modal/preview
+    try state.md.appendToolStartWithTarget(gpa, "t1", "bash", "sleep 5");
+    try state.pacer.enqueueText(gpa, "partial tail");
+    try dispatchAppEvent(gpa, &vx, &null_w, &client, &state, .rpc_eof);
+    try std.testing.expect(!state.is_running);
+    try std.testing.expect(state.pending_approval == null);
+    try std.testing.expectEqual(@as(?u64, null), state.presented_approval_id);
+    for (state.md.lines.items) |ln| {
+        try std.testing.expect(ln.kind != .tool_running);
+    }
+
+    // frameTickerTask wakes promptly on ticker_wake without waiting full idle_tick_ms
+    var dummy_tty: vaxis.Tty = undefined;
+    var loop: vaxis.Loop(AppEvent) = .init(io, &dummy_tty, &vx);
+    var stop_flag: std.atomic.Value(bool) = .init(false);
+    state.ticker_active.store(true, .release);
+    var group: std.Io.Group = .init;
+    try group.concurrent(io, frameTickerTask, .{ io, &loop, &stop_flag, &state.ticker_active, &state.ticker_fast, &state.tick_pending, &state.ticker_wake });
+    state.wakeTicker();
+    const t_ev = try loop.nextEvent();
+    try std.testing.expect(t_ev == .shimmer_tick);
+    stop_flag.store(true, .release);
+    state.wakeTicker();
+    loop.stop();
+    group.await(io) catch {};
+}
+
 test {
+    _ = @import("tui/state.zig");
+    _ = @import("tui/rpc.zig");
+    _ = @import("tui/input.zig");
     _ = @import("tui/tests.zig");
     _ = @import("tui/chrome.zig");
     _ = @import("tui/chrome_data.zig");

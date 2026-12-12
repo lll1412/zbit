@@ -888,9 +888,11 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
             .body_text_w = body_text_w,
             .view_mode = state.view_mode,
             .details_expanded = state.details_expanded,
+            .global_detail_fold = state.global_detail_fold,
             .effective_turn_fold = state.effectiveTurnFold(),
             .fold_override_gen = state.fold_override_gen,
             .timeline_prefs_gen = state.timeline_prefs_gen,
+            .path_generation = state.path_generation,
             .has_pending_thinking = has_pending_thinking,
             .is_running = state.is_running,
             .valid = true,
@@ -1526,15 +1528,23 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
     }
 
     // 7. Bottom-docked interactive panels (Question, Approval/Escalation, Rewind — covering composer cleanly like Ctrl+P)
+    var rendered_approval_id: ?u64 = null;
     if (win.height >= Layout.panel_min_screen_height) {
         if (state.pending_question) |*pq| {
             try renderQuestionPanel(fa, win, tokens, pq, comp_x, comp_w, top_hdr_rows, composer_chrome_from_bottom);
         } else if (state.pending_approval) |*ap| {
             try renderApprovalPanel(fa, win, tokens, ap, &state.approval_preview, comp_x, comp_w, top_hdr_rows, composer_chrome_from_bottom);
+            const avail_h: u16 = win.height -| (top_hdr_rows + composer_chrome_from_bottom);
+            const is_full = state.approval_preview.forApproval(ap.approval_id) != null and state.approval_preview.fullscreen and !ap.deny_note_active;
+            const full_h: u16 = win.height -| (top_hdr_rows + 1);
+            if (comp_w >= 20 and avail_h >= 7 and (!is_full or full_h >= 6)) {
+                rendered_approval_id = ap.approval_id;
+            }
         } else if (state.rewind_panel_open) {
             try renderRewindPanel(fa, win, tokens, state, comp_x, comp_w, top_hdr_rows, composer_chrome_from_bottom);
         }
     }
+    state.presented_approval_id = rendered_approval_id;
 
     try vx.render(tty_w);
 }
@@ -2429,7 +2439,7 @@ pub fn renderApprovalPanel(
         const pvw_hdr = pw.child(.{ .x_off = 0, .y_off = 0, .width = pw.width, .height = 1 });
         pvw_hdr.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = .{ .fg = tokens.fg_primary, .bg = hdr_bg } });
         try renderApprovalPreviewHeader(fa, pvw_hdr, tokens, b, hdr_bg);
-        drawApprovalPreviewBody(pw.child(.{ .y_off = 1 }), tokens, b, 0);
+        drawApprovalPreviewBody(pw.child(.{ .y_off = 1 }), tokens, b, 0, 0);
         cur_row += @intCast(1 + b.rows);
     }
 
@@ -2685,9 +2695,13 @@ fn getOrBuildApprovalPreviewBlock(
     return blk;
 }
 
-fn drawApprovalPreviewBody(pw: vaxis.Window, tokens: ThemeTokens, b: ApprovalPreviewBlock, scroll: usize) void {
+fn drawApprovalPreviewBody(pw: vaxis.Window, tokens: ThemeTokens, b: ApprovalPreviewBlock, scroll: usize, hscroll: usize) void {
     switch (b.body) {
-        .diff => |lay| _ = diff_mod.draw(pw, tokens, lay, scroll),
+        .diff => |lay| _ = diff_mod.drawWithOptions(pw, tokens, lay, .{
+            .scroll = scroll,
+            .hscroll = hscroll,
+            .show_overflow = hscroll > 0,
+        }),
         .cmd => |lines| {
             const st: vaxis.Style = .{ .fg = tokens.fg_primary, .bg = tokens.bg_card };
             var y: u16 = 0;
@@ -2747,7 +2761,7 @@ fn renderApprovalFullscreen(
         .style = .{ .fg = border_fg, .bg = hdr_bg, .bold = true },
     }, .{});
     const body = mwin.child(.{ .x_off = 1, .y_off = 1, .width = mwin.width -| 2, .height = @intCast(body_h) });
-    drawApprovalPreviewBody(body, tokens, b, pv_state.scroll);
+    drawApprovalPreviewBody(body, tokens, b, pv_state.scroll, pv_state.hscroll);
     const foot_win = mwin.child(.{ .x_off = 0, .y_off = @intCast(mwin.height - 1), .width = mwin.width, .height = 1 });
     foot_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = .{ .fg = tokens.fg_muted, .bg = hdr_bg } });
     const hint_shown = try truncateUtf8ToWidth(fa, "↑/↓/PgUp/PgDn scroll · t split · f/Esc back · y allow · n deny", @max(@as(usize, 4), inner_w -| 2));
@@ -2810,8 +2824,8 @@ pub fn renderQuestionPanel(
     for (pq.options.items, 0..) |opt, idx| {
         if (cur_row >= body_limit) break;
         const is_sel = (idx == pq.selected_idx);
-        const is_checked = if (pq.multi_select and idx < 32)
-            (pq.checked_mask & (@as(u32, 1) << @intCast(idx))) != 0
+        const is_checked = if (pq.multi_select)
+            pq.isOptionChecked(idx)
         else
             is_sel;
         const glyph: []const u8 = if (pq.multi_select)

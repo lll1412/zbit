@@ -620,7 +620,7 @@ fn emitThinkingItem(
     const outer: state_mod.FoldRail = if (in_group) .middle else .none;
     const t_stats = summarizeActivityRange(lines_slice[li..run_end], segs, tail_pending_seg, now_ms);
     const think_fk = makeFoldKey(3, li);
-    const default_folded_think = !(state.details_expanded or setting.details == .expanded);
+    const default_folded_think = !state.effectiveDefaultExpanded(setting.details);
     const folded_think = state.fold_overrides.get(think_fk) orelse default_folded_think;
     const live_thought = latestThoughtLine(
         lines_slice[li..run_end],
@@ -727,7 +727,7 @@ fn emitToolItem(
     };
     if (st_lvl == 0) has_active_shimmer.* = true;
     const tool_fk = makeFoldKey(4, li);
-    const default_expanded = state.details_expanded or setting.details == .expanded;
+    const default_expanded = state.effectiveDefaultExpanded(setting.details);
     const default_tool_folded = !default_expanded;
     const tool_folded = state.fold_overrides.get(tool_fk) orelse default_tool_folded;
     const expand_outputs = !tool_folded;
@@ -1141,7 +1141,7 @@ fn appendTurnRows(
                 }
             }
             const group_fk = makeFoldKey(2, li);
-            const group_folded = state.fold_overrides.get(group_fk) orelse !state.details_expanded;
+            const group_folded = state.fold_overrides.get(group_fk) orelse (state.global_detail_fold != .expanded);
             const raw_grp_hdr: []const u8 = if (any_active) blk: {
                 if (only_thinking) {
                     var dbuf: [32]u8 = undefined;
@@ -1507,9 +1507,11 @@ pub fn rebuildVisualRowCache(
             .body_text_w = body_text_w,
             .view_mode = state.view_mode,
             .details_expanded = state.details_expanded,
+            .global_detail_fold = state.global_detail_fold,
             .effective_turn_fold = eff_fold,
             .fold_override_gen = state.fold_override_gen,
             .timeline_prefs_gen = state.timeline_prefs_gen,
+            .path_generation = state.path_generation,
             .valid = true,
         };
         if (state.row_cache.prefix_key.matches(pkey)) {
@@ -1617,7 +1619,7 @@ pub fn rebuildVisualRowCache(
         const is_act = p_stats.any_think_active or state.md.in_thinking;
         if (is_act) has_active_shimmer = true;
         const pend_think_fk = makeFoldKey(3, lines_slice.len);
-        const folded_think = state.fold_overrides.get(pend_think_fk) orelse !(state.details_expanded or state.timeline_prefs.detail.thinking.details == .expanded);
+        const folded_think = state.fold_overrides.get(pend_think_fk) orelse !state.effectiveDefaultExpanded(state.timeline_prefs.detail.thinking.details);
         const hdr = try truncateUtf8ToWidth(ca, try formatThinkingHeader(ca, p_stats, folded_think, true, std.mem.trim(u8, raw_p, " \t\r\n")), body_text_w);
         try visual_rows.append(ca, .{
             .vkind = .thinking_header,
@@ -1942,10 +1944,14 @@ pub fn focusToggle(l0: std.mem.Allocator, state: *TuiAppState) !bool {
     return false;
 }
 
-/// Ctrl+O: simple global toggle expanding or collapsing all thinking & tool details.
+/// Ctrl+O: 3-state global fold toggle (inherit -> expanded -> collapsed -> inherit), preserving manual overrides.
 pub fn toggleLatestActivity(l0: std.mem.Allocator, state: *TuiAppState) !bool {
     _ = l0;
-    state.details_expanded = !state.details_expanded;
-    state.clearFoldOverrides();
+    const next_fold: state_mod.GlobalDetailFold = switch (state.global_detail_fold) {
+        .inherit => .expanded,
+        .expanded => .collapsed,
+        .collapsed => .inherit,
+    };
+    state.setGlobalDetailFold(next_fold);
     return true;
 }

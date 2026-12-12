@@ -77,6 +77,7 @@ pub const LinkHit = struct {
     col_end: u16 = 0,
     uri_buf: [512]u8 = @splat(0),
     uri_len: usize = 0,
+    truncated: bool = false,
 
     pub fn uriSlice(self: *const LinkHit) []const u8 {
         return self.uri_buf[0..self.uri_len];
@@ -100,21 +101,32 @@ pub const VisibleRowHit = struct {
         var slot = &self.links[self.link_count];
         slot.col_start = col_start;
         slot.col_end = col_end;
-        const n = @min(uri.len, slot.uri_buf.len);
-        @memcpy(slot.uri_buf[0..n], uri[0..n]);
-        slot.uri_len = n;
+        if (uri.len > slot.uri_buf.len) {
+            slot.uri_len = 0;
+            slot.truncated = true;
+        } else {
+            @memcpy(slot.uri_buf[0..uri.len], uri);
+            slot.uri_len = uri.len;
+            slot.truncated = false;
+        }
         self.link_count += 1;
     }
 
-    pub fn linkAt(self: *const VisibleRowHit, col: u16) ?[]const u8 {
+    pub fn linkHitAt(self: *const VisibleRowHit, col: u16) ?*const LinkHit {
         var i: usize = 0;
         while (i < self.link_count) : (i += 1) {
             const lk = &self.links[i];
             if (col >= lk.col_start and col < lk.col_end) {
-                return lk.uriSlice();
+                return lk;
             }
         }
         return null;
+    }
+
+    pub fn linkAt(self: *const VisibleRowHit, col: u16) ?[]const u8 {
+        const lk = self.linkHitAt(col) orelse return null;
+        if (lk.truncated) return null;
+        return lk.uriSlice();
     }
 };
 
@@ -256,15 +268,87 @@ pub const TurnVisualMeta = struct {
     prompt_snippet: []const u8 = "",
 };
 
+pub const ScrollAnchor = struct {
+    turn_id: u64 = 0,
+    block_id: u64 = 0,
+    source_offset: usize = 0,
+    screen_row: u16 = 0,
+};
+
+pub const GlobalDetailFold = enum(u8) {
+    inherit,
+    collapsed,
+    expanded,
+};
+
+pub const ScreenRect = struct {
+    x0: u16 = 0,
+    y0: u16 = 0,
+    x1: u16 = 0,
+    y1: u16 = 0,
+    active: bool = false,
+
+    pub fn contains(self: ScreenRect, col: u16, row: u16) bool {
+        return self.active and col >= self.x0 and col < self.x1 and row >= self.y0 and row < self.y1;
+    }
+};
+
+pub const ModalSubmitState = enum(u8) {
+    pending,
+    submitting,
+    resolved,
+    failed,
+};
+
+pub const PendingConfigTx = struct {
+    req_id: u64,
+    prev_opt: usize,
+    new_opt: usize,
+};
+
+pub const ModelProviderSnapshot = struct {
+    provider_buf: [64]u8 = @splat(0),
+    provider_len: usize = 0,
+    selected_provider_idx: usize = 0,
+    model_buf: [128]u8 = @splat(0),
+    model_len: usize = 0,
+    selected_model_idx: usize = 0,
+    base_url_buf: [256]u8 = @splat(0),
+    base_url_len: usize = 0,
+    has_api_key: bool = false,
+    context_window: u32 = Telemetry.default_context_window,
+    max_output_tokens: u32 = Telemetry.default_max_output_tokens,
+    supports_vision: bool = true,
+    supports_reasoning: bool = true,
+    effort_idx: usize = 0,
+    valid: bool = false,
+};
+
+pub const ViewPreviewSnapshot = struct {
+    selected_opt: usize,
+    view_mode: ViewMode,
+    global_detail_fold: GlobalDetailFold,
+    details_expanded: bool,
+    turn_fold_override: ?TurnFoldMode,
+    timeline_detail: theme.TimelineDetail,
+    fold_overrides: std.AutoHashMapUnmanaged(u64, bool) = .empty,
+
+    pub fn deinit(self: *ViewPreviewSnapshot, alloc: std.mem.Allocator) void {
+        self.fold_overrides.deinit(alloc);
+    }
+};
+
 pub const VisualRowCacheKey = struct {
     committed_generation: u64 = std.math.maxInt(u64),
     card_w: u16 = 0,
     body_text_w: usize = 0,
     view_mode: ViewMode = .compact,
     details_expanded: bool = false,
+    global_detail_fold: GlobalDetailFold = .inherit,
     effective_turn_fold: TurnFoldMode = .auto,
     fold_override_gen: u64 = 0,
     timeline_prefs_gen: u64 = 0,
+    path_generation: u64 = 0,
     has_pending_thinking: bool = false,
     is_running: bool = false,
     valid: bool = false,
@@ -276,9 +360,11 @@ pub const VisualRowCacheKey = struct {
             a.body_text_w == b.body_text_w and
             a.view_mode == b.view_mode and
             a.details_expanded == b.details_expanded and
+            a.global_detail_fold == b.global_detail_fold and
             a.effective_turn_fold == b.effective_turn_fold and
             a.fold_override_gen == b.fold_override_gen and
             a.timeline_prefs_gen == b.timeline_prefs_gen and
+            a.path_generation == b.path_generation and
             a.has_pending_thinking == b.has_pending_thinking and
             a.is_running == b.is_running;
     }
@@ -292,9 +378,11 @@ pub const PrefixRowCacheKey = struct {
     body_text_w: usize = 0,
     view_mode: ViewMode = .compact,
     details_expanded: bool = false,
+    global_detail_fold: GlobalDetailFold = .inherit,
     effective_turn_fold: TurnFoldMode = .auto,
     fold_override_gen: u64 = 0,
     timeline_prefs_gen: u64 = 0,
+    path_generation: u64 = 0,
     valid: bool = false,
 
     pub fn matches(a: PrefixRowCacheKey, b: PrefixRowCacheKey) bool {
@@ -306,9 +394,11 @@ pub const PrefixRowCacheKey = struct {
             a.body_text_w == b.body_text_w and
             a.view_mode == b.view_mode and
             a.details_expanded == b.details_expanded and
+            a.global_detail_fold == b.global_detail_fold and
             a.effective_turn_fold == b.effective_turn_fold and
             a.fold_override_gen == b.fold_override_gen and
-            a.timeline_prefs_gen == b.timeline_prefs_gen;
+            a.timeline_prefs_gen == b.timeline_prefs_gen and
+            a.path_generation == b.path_generation;
     }
 };
 
@@ -376,6 +466,20 @@ pub const VisualRowCache = struct {
         self.active_thinking = .{};
     }
 
+    pub fn resetForNewSession(self: *VisualRowCache) void {
+        const limit: usize = 256 * 1024;
+        if (self.arena) |*ar| _ = ar.reset(.{ .retain_with_limit = limit });
+        if (self.prefix_arena) |*par| _ = par.reset(.{ .retain_with_limit = limit });
+        if (self.tail_arena) |*tar| _ = tar.reset(.{ .retain_with_limit = limit });
+        self.rows = &.{};
+        self.turn_meta = &.{};
+        self.prefix_rows = &.{};
+        self.prefix_turn_meta = &.{};
+        self.tail_rows = &.{};
+        self.total_turns = 0;
+        self.invalidate();
+    }
+
     pub fn deinit(self: *VisualRowCache) void {
         if (self.arena) |*ar| {
             ar.deinit();
@@ -401,36 +505,123 @@ pub const VisualRowCache = struct {
     }
 };
 
+pub const PathCacheEntry = struct {
+    exists: bool,
+    checked_ms: i64,
+    last_used_seq: u64,
+};
+
 pub const PathExistsCache = struct {
     pub const max_entries: usize = 1024;
-    arena: ?std.heap.ArenaAllocator = null,
-    map: std.StringHashMapUnmanaged(bool) = .empty,
+    pub const negative_ttl_ms: i64 = 2000;
+    pub const evict_batch: usize = 128;
+
+    alloc_opt: ?std.mem.Allocator = null,
+    map: std.StringHashMapUnmanaged(PathCacheEntry) = .empty,
+    access_seq: u64 = 0,
 
     pub fn clear(self: *PathExistsCache) void {
+        if (self.alloc_opt) |alloc| {
+            var it = self.map.keyIterator();
+            while (it.next()) |k| alloc.free(k.*);
+        }
         self.map.clearRetainingCapacity();
-        if (self.arena) |*ar| _ = ar.reset(.retain_capacity);
     }
 
     pub fn deinit(self: *PathExistsCache, alloc: std.mem.Allocator) void {
+        var it = self.map.keyIterator();
+        while (it.next()) |k| alloc.free(k.*);
         self.map.deinit(alloc);
-        if (self.arena) |*ar| {
-            ar.deinit();
-            self.arena = null;
+        self.alloc_opt = null;
+    }
+
+    fn evictOldestBatch(self: *PathExistsCache, alloc: std.mem.Allocator, now_ms: i64, batch_max: usize) void {
+        var victims: [evict_batch][]const u8 = undefined;
+        var vcount: usize = 0;
+        const cap = @min(batch_max, victims.len);
+
+        // 1. Reclaim expired negative entries first.
+        var it = self.map.iterator();
+        while (it.next()) |kv| {
+            if (vcount >= cap) break;
+            if (!kv.value_ptr.exists and (now_ms - kv.value_ptr.checked_ms) >= negative_ttl_ms) {
+                victims[vcount] = kv.key_ptr.*;
+                vcount += 1;
+            }
+        }
+        for (victims[0..vcount]) |k| {
+            if (self.map.fetchRemove(k)) |removed| alloc.free(removed.key);
+        }
+        if (self.map.count() < max_entries) return;
+
+        // 2. Evict oldest-accessed entries in a bounded batch without full-cache thrashing.
+        var min_seq: u64 = std.math.maxInt(u64);
+        var max_seq: u64 = 0;
+        var sit = self.map.valueIterator();
+        while (sit.next()) |v| {
+            if (v.last_used_seq < min_seq) min_seq = v.last_used_seq;
+            if (v.last_used_seq > max_seq) max_seq = v.last_used_seq;
+        }
+        const span = max_seq -| min_seq;
+        const cutoff = min_seq + @max(@as(u64, 1), span / 4);
+        vcount = 0;
+        var cit = self.map.iterator();
+        while (cit.next()) |kv| {
+            if (vcount >= cap) break;
+            if (kv.value_ptr.last_used_seq <= cutoff) {
+                victims[vcount] = kv.key_ptr.*;
+                vcount += 1;
+            }
+        }
+        if (vcount == 0) {
+            var fit = self.map.keyIterator();
+            while (fit.next()) |kp| {
+                if (vcount >= cap) break;
+                victims[vcount] = kp.*;
+                vcount += 1;
+            }
+        }
+        for (victims[0..vcount]) |k| {
+            if (self.map.fetchRemove(k)) |removed| alloc.free(removed.key);
         }
     }
 
     pub fn check(self: *PathExistsCache, alloc: std.mem.Allocator, io: std.Io, abs_path: []const u8) bool {
-        if (self.map.get(abs_path)) |exists| return exists;
-        if (self.map.count() >= max_entries) self.clear();
+        self.alloc_opt = alloc;
+        const now_ms = nowTuiMs(io);
+        self.access_seq +%= 1;
+
+        if (self.map.getPtr(abs_path)) |entry| {
+            if (entry.exists or (now_ms - entry.checked_ms) < negative_ttl_ms) {
+                entry.last_used_seq = self.access_seq;
+                return entry.exists;
+            }
+            const refreshed = if (std.Io.Dir.accessAbsolute(io, abs_path, .{})) |_| true else |_| false;
+            entry.exists = refreshed;
+            entry.checked_ms = now_ms;
+            entry.last_used_seq = self.access_seq;
+            return refreshed;
+        }
+
+        if (self.map.count() >= max_entries) {
+            self.evictOldestBatch(alloc, now_ms, evict_batch);
+        }
         const exists = if (std.Io.Dir.accessAbsolute(io, abs_path, .{})) |_| true else |_| false;
-        if (self.arena == null) self.arena = std.heap.ArenaAllocator.init(alloc);
-        const k = self.arena.?.allocator().dupe(u8, abs_path) catch return exists;
-        self.map.put(alloc, k, exists) catch {};
+        const k = alloc.dupe(u8, abs_path) catch return exists;
+        self.map.put(alloc, k, .{
+            .exists = exists,
+            .checked_ms = now_ms,
+            .last_used_seq = self.access_seq,
+        }) catch {
+            alloc.free(k);
+        };
         return exists;
     }
 };
 
 pub const StreamPacer = struct {
+    pub const compact_threshold: usize = 4096;
+
     text_buf: std.ArrayList(u8) = .empty,
     text_head: usize = 0,
     think_buf: std.ArrayList(u8) = .empty,
@@ -452,13 +643,29 @@ pub const StreamPacer = struct {
         return self.think_head < self.think_buf.items.len or self.text_head < self.text_buf.items.len;
     }
 
+    fn compactIfNeeded(buf: *std.ArrayList(u8), head: *usize) void {
+        if (head.* >= buf.items.len) {
+            buf.clearRetainingCapacity();
+            head.* = 0;
+            return;
+        }
+        if (head.* >= compact_threshold and head.* * 2 >= buf.items.len) {
+            const rem = buf.items.len - head.*;
+            std.mem.copyForwards(u8, buf.items[0..rem], buf.items[head.*..]);
+            buf.items.len = rem;
+            head.* = 0;
+        }
+    }
+
     pub fn enqueueThinking(self: *StreamPacer, alloc: std.mem.Allocator, chunk: []const u8) !void {
         if (chunk.len == 0) return;
+        compactIfNeeded(&self.think_buf, &self.think_head);
         try self.think_buf.appendSlice(alloc, chunk);
     }
 
     pub fn enqueueText(self: *StreamPacer, alloc: std.mem.Allocator, chunk: []const u8) !void {
         if (chunk.len == 0) return;
+        compactIfNeeded(&self.text_buf, &self.text_head);
         try self.text_buf.appendSlice(alloc, chunk);
     }
 
@@ -481,10 +688,7 @@ pub const StreamPacer = struct {
                 try md.feedThinking(alloc, s);
                 wrote = true;
             }
-            if (self.think_head >= self.think_buf.items.len) {
-                self.think_buf.clearRetainingCapacity();
-                self.think_head = 0;
-            }
+            compactIfNeeded(&self.think_buf, &self.think_head);
             return wrote;
         }
         if (self.text_head < self.text_buf.items.len) {
@@ -494,10 +698,7 @@ pub const StreamPacer = struct {
                 try md.feedText(alloc, s);
                 wrote = true;
             }
-            if (self.text_head >= self.text_buf.items.len) {
-                self.text_buf.clearRetainingCapacity();
-                self.text_head = 0;
-            }
+            compactIfNeeded(&self.text_buf, &self.text_head);
             return wrote;
         }
         return false;
@@ -547,6 +748,7 @@ pub const PendingApproval = struct {
     deny_note_active: bool = false,
     deny_note_buf: [160]u8 = @splat(0),
     deny_note_len: usize = 0,
+    submit_state: ModalSubmitState = .pending,
 
     pub fn init(id: u64, name: []const u8, args_summary: []const u8, is_escalation: bool, reason: []const u8) PendingApproval {
         var pa: PendingApproval = .{
@@ -595,9 +797,10 @@ pub const ApprovalPreview = struct {
     preview: ?diff_mod.Preview = null,
     /// `t`: invert the automatic unified/split choice.
     split_toggled: bool = false,
-    /// `f`: fullscreen preview; scroll applies in fullscreen only.
+    /// `f`: fullscreen preview; scroll and hscroll apply in fullscreen only.
     fullscreen: bool = false,
     scroll: usize = 0,
+    hscroll: usize = 0,
 
     // Cached diff/command layout so shimmer/scroll frames do not recompute LCS DP
     layout_arena: ?std.heap.ArenaAllocator = null,
@@ -652,6 +855,9 @@ pub const PendingQuestion = struct {
     multi_select: bool = false,
     selected_idx: usize = 0,
     checked_mask: u32 = 0,
+    checked: std.ArrayList(bool) = .empty,
+    vp: ListViewport = .{},
+    submit_state: ModalSubmitState = .pending,
     other_active: bool = false,
     other_buf: [256]u8 = @splat(0),
     other_len: usize = 0,
@@ -659,6 +865,30 @@ pub const PendingQuestion = struct {
     pub fn deinit(self: *PendingQuestion, alloc: std.mem.Allocator) void {
         for (self.options.items) |opt| alloc.free(opt);
         self.options.deinit(alloc);
+        self.checked.deinit(alloc);
+    }
+
+    pub fn isOptionChecked(self: *const PendingQuestion, idx: usize) bool {
+        if (idx < self.checked.items.len) return self.checked.items[idx];
+        if (idx < 32) return (self.checked_mask & (@as(u32, 1) << @intCast(idx))) != 0;
+        return false;
+    }
+
+    pub fn toggleOptionChecked(self: *PendingQuestion, alloc: std.mem.Allocator, idx: usize) !void {
+        if (idx >= self.options.items.len) return;
+        while (self.checked.items.len <= idx) {
+            const bit = if (self.checked.items.len < 32)
+                (self.checked_mask & (@as(u32, 1) << @intCast(self.checked.items.len))) != 0
+            else
+                false;
+            try self.checked.append(alloc, bit);
+        }
+        const next = !self.checked.items[idx];
+        self.checked.items[idx] = next;
+        if (idx < 32) {
+            const mask = @as(u32, 1) << @intCast(idx);
+            if (next) self.checked_mask |= mask else self.checked_mask &= ~mask;
+        }
     }
 
     pub fn questionId(self: *const PendingQuestion) []const u8 {
@@ -695,6 +925,8 @@ pub const TuiAppState = struct {
     at_popup_vp: ListViewport = .{},
     at_popup_dismissed: bool = false,
     pending_approval: ?PendingApproval = null,
+    presented_approval_id: ?u64 = null,
+    break_event_batch: bool = false,
     approval_preview: ApprovalPreview = .{},
     pending_question: ?PendingQuestion = null,
     rewind_panel_open: bool = false,
@@ -703,12 +935,22 @@ pub const TuiAppState = struct {
     rewind_vp: ListViewport = .{},
     rewind_restore_files: bool = false,
     history: std.ArrayList([]u8) = .empty,
+    history_head: usize = 0,
     history_idx: ?usize = null,
     history_draft: std.ArrayList(u8) = .empty,
+    pending_turn_prompt: ?[]u8 = null,
+    pending_steer_prompt: ?[]u8 = null,
+    session_epoch: u64 = 1,
+    switching_session: bool = false,
+    active_turn_epoch: ?u64 = null,
+    turn_interrupt_requested: bool = false,
+    queue_auto_paused: bool = false,
     auto_scroll: bool = true,
+    scroll_anchor: ?ScrollAnchor = null,
     is_running: bool = false,
     view_mode: ViewMode = .compact,
     details_expanded: bool = false,
+    global_detail_fold: GlobalDetailFold = .inherit,
     turn_fold_override: ?TurnFoldMode = null,
     fold_overrides: std.AutoHashMapUnmanaged(u64, bool) = .empty,
     fold_override_gen: u64 = 0,
@@ -727,23 +969,35 @@ pub const TuiAppState = struct {
     ticker_active: std.atomic.Value(bool) = .init(false),
     ticker_fast: std.atomic.Value(bool) = .init(false),
     tick_pending: std.atomic.Value(bool) = .init(false),
+    ticker_wake: std.Io.Event = .unset,
     shimmer_tick_div: u8 = 0,
     last_shimmer_ms: i64 = 0,
+    last_elapsed_tick_ms: i64 = 0,
     stream_pacing_enabled: bool = false,
     paced_dirty: bool = false,
     immediate_render_needed: bool = true,
     pacer: StreamPacer = .{},
     row_cache: VisualRowCache = .{},
     path_exists_cache: PathExistsCache = .{},
+    path_generation: u64 = 0,
     visible_hits: [128]VisibleRowHit = @splat(.{}),
     visible_hit_top_y: u16 = 0,
     visible_hit_rows: usize = 0,
     visible_body_x0: u16 = 0,
     visible_body_x1: u16 = 0,
+    modal_rect: ScreenRect = .{},
+    popup_rect: ScreenRect = .{},
+    queue_rect: ScreenRect = .{},
+    last_mouse_col: ?i16 = null,
+    last_mouse_row: ?i16 = null,
+    mouse_press_col: ?i16 = null,
+    mouse_press_row: ?i16 = null,
+    mouse_drag_moved: bool = false,
     hover_pointer: bool = false,
     last_opened_uri_buf: [256]u8 = @splat(0),
     last_opened_uri_len: usize = 0,
     suppress_system_open_for_test: bool = false,
+    open_child_pids: std.ArrayList(std.process.Child.Id) = .empty,
     io_opt: ?std.Io = null,
     local_tz: ?std.Tz = null,
     local_tz_fixed_offset: ?i32 = null,
@@ -754,6 +1008,7 @@ pub const TuiAppState = struct {
     pastes: std.ArrayList([]u8) = .empty,
     /// A5: 括号粘贴期间累积的字节（vaxis 把括号粘贴内容当作按键事件送来）。
     paste_buf: std.ArrayList(u8) = .empty,
+    accepted_at_spans: std.ArrayList(comp.TokenSpan) = .empty,
     /// A6: Ctrl+G 请求；由 tui.zig 事件循环在 dispatch 后挂起终端并启动编辑器。
     editor_requested: bool = false,
     /// A10: Alt+Enter 本次提交使用的非默认队列模式（仅在 Enter 分支内有效）。
@@ -765,6 +1020,11 @@ pub const TuiAppState = struct {
     effort_preview_orig_opt: ?usize = null,
     perm_preview_orig_opt: ?usize = null,
     view_preview_orig_opt: ?usize = null,
+    committed_perm_opt: usize = 0,
+    preview_perm_opt: ?usize = null,
+    committed_effort_opt: usize = 4,
+    preview_effort_opt: ?usize = null,
+    view_preview_snapshot: ?ViewPreviewSnapshot = null,
     notice_buf: [96]u8 = @splat(0),
     notice_len: usize = 0,
     /// Monotonic ms when the current notice was set (0 = unknown → treated as fresh).
@@ -801,9 +1061,19 @@ pub const TuiAppState = struct {
     prev_model_len: usize = 0,
     prev_effort_idx: usize = 0,
     has_prev_model: bool = false,
+    committed_model_snap: ModelProviderSnapshot = .{},
+    pending_model_req_id: ?u64 = null,
+    pending_provider_req_id: ?u64 = null,
+    pending_config_txs: [16]?PendingConfigTx = @splat(null),
     workspace_files_capped: bool = false,
     last_file_query_buf: [128]u8 = @splat(0),
     last_file_query_len: usize = 0,
+    at_requested_query_buf: [128]u8 = @splat(0),
+    at_requested_query_len: usize = 0,
+    at_latest_query_buf: [128]u8 = @splat(0),
+    at_latest_query_len: usize = 0,
+    at_query_gen: u64 = 0,
+    at_inflight_gen: u64 = 0,
     base_url_buf: [256]u8 = @splat(0),
     base_url_len: usize = 0,
     has_api_key: bool = false,
@@ -823,6 +1093,7 @@ pub const TuiAppState = struct {
     timeline_prefs: theme.TimelinePrefs = .{},
     timeline_prefs_gen: u64 = 0,
     timeline_prefs_dirty: bool = false,
+    initial_config_hydrated: bool = false,
     timeline_prefs_path_buf: [std.fs.max_path_bytes]u8 = @splat(0),
     timeline_prefs_path_len: usize = 0,
     frame_arena: ?std.heap.ArenaAllocator = null,
@@ -857,6 +1128,7 @@ pub const TuiAppState = struct {
     req_context_stats: ?u64 = null,
     req_outcome_reconcile: ?u64 = null,
     req_turn_send: ?u64 = null,
+    req_turn_inject: ?u64 = null,
 
     pub fn init(no_color: bool) TuiAppState {
         const panel = DataPanelState.init();
@@ -865,16 +1137,34 @@ pub const TuiAppState = struct {
             .theme_mode = resolveTheme(panel.currentTheme(), no_color),
             .panel = panel,
         };
+        s.committed_perm_opt = s.panel.field(.permission_mode).selected_opt;
+        s.committed_effort_opt = s.panel.field(.effort).selected_opt;
         s.setActiveProviderBuf("default");
         s.setActiveModelBuf(DefaultStrings.model);
         s.setBaseUrlBuf(DefaultStrings.base_url);
         s.refreshCapsSummary();
         s.refreshSystemTokensCache();
+        s.commitModelProviderSnapshot();
         return s;
     }
 
     pub fn deinit(self: *TuiAppState, alloc: std.mem.Allocator) void {
-        self.flushTimelinePrefsToDisk(alloc);
+        _ = self.flushTimelinePrefsToDisk(alloc);
+        if (self.view_preview_snapshot) |*snap| {
+            snap.deinit(alloc);
+            self.view_preview_snapshot = null;
+        }
+        if (self.pending_turn_prompt) |p| {
+            alloc.free(p);
+            self.pending_turn_prompt = null;
+        }
+        if (self.pending_steer_prompt) |p| {
+            alloc.free(p);
+            self.pending_steer_prompt = null;
+        }
+        self.reapOpenChildren();
+        self.open_child_pids.deinit(alloc);
+        self.accepted_at_spans.deinit(alloc);
         if (self.frame_arena) |*fa| {
             fa.deinit();
             self.frame_arena = null;
@@ -971,7 +1261,142 @@ pub const TuiAppState = struct {
         return null;
     }
 
+    pub fn wakeTicker(self: *TuiAppState) void {
+        if (self.io_opt) |io| self.ticker_wake.set(io);
+    }
+
+    pub fn invalidatePathCache(self: *TuiAppState) void {
+        self.path_exists_cache.clear();
+        self.path_generation +%= 1;
+        self.row_cache.invalidate();
+    }
+
+    pub fn isModalOpen(self: *const TuiAppState) bool {
+        return self.pending_question != null or
+            self.pending_approval != null or
+            self.panel.open or
+            self.rewind_panel_open;
+    }
+
+    pub fn clearComposerDraft(self: *TuiAppState, alloc: std.mem.Allocator) void {
+        self.composer.clearRetainingCapacity();
+        self.clearPastes(alloc);
+        self.accepted_at_spans.clearRetainingCapacity();
+        self.cursor = 0;
+        self.history_idx = null;
+        self.history_draft.clearRetainingCapacity();
+        self.unknown_slash_confirm_hash = 0;
+        self.slash_popup_dismissed = false;
+        self.slash_popup_vp.selected = 0;
+        self.slash_popup_vp.scroll_offset = 0;
+        self.slash_arg_dismissed = false;
+        self.slash_arg_vp.selected = 0;
+        self.slash_arg_vp.scroll_offset = 0;
+        self.at_popup_dismissed = false;
+        self.at_popup_vp.selected = 0;
+        self.at_popup_vp.scroll_offset = 0;
+    }
+
+    pub fn setPendingTurnPrompt(self: *TuiAppState, alloc: std.mem.Allocator, prompt: []const u8) !void {
+        if (self.pending_turn_prompt) |old| {
+            alloc.free(old);
+            self.pending_turn_prompt = null;
+        }
+        self.pending_turn_prompt = try alloc.dupe(u8, prompt);
+    }
+
+    pub fn clearPendingTurnPrompt(self: *TuiAppState, alloc: std.mem.Allocator) void {
+        if (self.pending_turn_prompt) |old| {
+            alloc.free(old);
+            self.pending_turn_prompt = null;
+        }
+    }
+
+    pub fn setPendingSteerPrompt(self: *TuiAppState, alloc: std.mem.Allocator, prompt: []const u8) !void {
+        if (self.pending_steer_prompt) |old| {
+            alloc.free(old);
+            self.pending_steer_prompt = null;
+        }
+        self.pending_steer_prompt = try alloc.dupe(u8, prompt);
+    }
+
+    pub fn clearPendingSteerPrompt(self: *TuiAppState, alloc: std.mem.Allocator) void {
+        if (self.pending_steer_prompt) |old| {
+            alloc.free(old);
+            self.pending_steer_prompt = null;
+        }
+    }
+
+    pub fn reapOpenChildren(self: *TuiAppState) void {
+        var i = self.open_child_pids.items.len;
+        while (i > 0) {
+            i -= 1;
+            const pid = self.open_child_pids.items[i];
+            var status: if (builtin.link_libc) c_int else i32 = undefined;
+            const rc = std.posix.system.waitpid(pid, &status, std.posix.W.NOHANG);
+            const eno = std.posix.errno(rc);
+            if ((eno == .SUCCESS and rc > 0) or eno == .CHILD) {
+                _ = self.open_child_pids.swapRemove(i);
+            }
+        }
+    }
+
+    pub fn captureModelProviderSnapshot(self: *const TuiAppState) ModelProviderSnapshot {
+        var snap: ModelProviderSnapshot = .{
+            .selected_provider_idx = self.selected_provider_idx,
+            .selected_model_idx = self.selected_model_idx,
+            .has_api_key = self.has_api_key,
+            .context_window = self.active_context_window,
+            .max_output_tokens = self.active_max_output_tokens,
+            .supports_vision = self.active_supports_vision,
+            .supports_reasoning = self.active_supports_reasoning,
+            .effort_idx = self.panel.field(.effort).selected_opt,
+            .valid = true,
+        };
+        const prov = self.activeProvider();
+        const pn = @min(prov.len, snap.provider_buf.len);
+        @memcpy(snap.provider_buf[0..pn], prov[0..pn]);
+        snap.provider_len = pn;
+
+        const mod = self.activeModel();
+        const mn = @min(mod.len, snap.model_buf.len);
+        @memcpy(snap.model_buf[0..mn], mod[0..mn]);
+        snap.model_len = mn;
+
+        const burl = self.activeBaseUrl();
+        const bn = @min(burl.len, snap.base_url_buf.len);
+        @memcpy(snap.base_url_buf[0..bn], burl[0..bn]);
+        snap.base_url_len = bn;
+        return snap;
+    }
+
+    pub fn commitModelProviderSnapshot(self: *TuiAppState) void {
+        self.committed_model_snap = self.captureModelProviderSnapshot();
+        self.has_prev_model = false;
+    }
+
+    pub fn restoreModelProviderSnapshot(self: *TuiAppState, snap: ModelProviderSnapshot) void {
+        if (!snap.valid) return;
+        self.setActiveProviderBuf(snap.provider_buf[0..snap.provider_len]);
+        self.setActiveModelBuf(snap.model_buf[0..snap.model_len]);
+        self.setBaseUrlBuf(snap.base_url_buf[0..snap.base_url_len]);
+        self.selected_provider_idx = snap.selected_provider_idx;
+        self.selected_model_idx = snap.selected_model_idx;
+        self.has_api_key = snap.has_api_key;
+        self.active_context_window = snap.context_window;
+        self.active_max_output_tokens = snap.max_output_tokens;
+        self.active_supports_vision = snap.supports_vision;
+        self.active_supports_reasoning = snap.supports_reasoning;
+        const ef = self.panel.fieldPtr(.effort);
+        ef.selected_opt = @min(snap.effort_idx, ef.options.len -| 1);
+        self.committed_effort_opt = ef.selected_opt;
+        self.refreshCapsSummary();
+    }
+
     pub fn savePrevModelForRollback(self: *TuiAppState) void {
+        if (self.pending_model_req_id == null and self.pending_provider_req_id == null) {
+            self.committed_model_snap = self.captureModelProviderSnapshot();
+        }
         const cur = self.activeModel();
         const len = @min(cur.len, self.prev_model_buf.len);
         @memcpy(self.prev_model_buf[0..len], cur[0..len]);
@@ -981,12 +1406,37 @@ pub const TuiAppState = struct {
     }
 
     pub fn rollbackPrevModel(self: *TuiAppState) void {
+        if (self.committed_model_snap.valid) {
+            self.restoreModelProviderSnapshot(self.committed_model_snap);
+            self.has_prev_model = false;
+            return;
+        }
         if (!self.has_prev_model) return;
         self.setActiveModelBuf(self.prev_model_buf[0..self.prev_model_len]);
         const ef = self.panel.fieldPtr(.effort);
         ef.selected_opt = @min(self.prev_effort_idx, ef.options.len -| 1);
         self.syncSelectionToActiveModel();
         self.has_prev_model = false;
+    }
+
+    pub fn setAtRequestedQuery(self: *TuiAppState, q: []const u8) void {
+        const n = @min(q.len, self.at_requested_query_buf.len);
+        @memcpy(self.at_requested_query_buf[0..n], q[0..n]);
+        self.at_requested_query_len = n;
+    }
+
+    pub fn atRequestedQuery(self: *const TuiAppState) []const u8 {
+        return self.at_requested_query_buf[0..self.at_requested_query_len];
+    }
+
+    pub fn setAtLatestQuery(self: *TuiAppState, q: []const u8) void {
+        const n = @min(q.len, self.at_latest_query_buf.len);
+        @memcpy(self.at_latest_query_buf[0..n], q[0..n]);
+        self.at_latest_query_len = n;
+    }
+
+    pub fn atLatestQuery(self: *const TuiAppState) []const u8 {
+        return self.at_latest_query_buf[0..self.at_latest_query_len];
     }
 
     pub fn setLastFileQuery(self: *TuiAppState, q: []const u8) void {
@@ -1004,7 +1454,7 @@ pub const TuiAppState = struct {
         const src = if (clean.len > 0) clean else if (path.len > 0) "/" else "";
         const n = @min(src.len, self.workspace_abs_buf.len);
         if (n != self.workspace_abs_len or !std.mem.eql(u8, self.workspace_abs_buf[0..self.workspace_abs_len], src[0..n])) {
-            self.path_exists_cache.clear();
+            self.invalidatePathCache();
         }
         @memcpy(self.workspace_abs_buf[0..n], src[0..n]);
         self.workspace_abs_len = n;
@@ -1035,6 +1485,41 @@ pub const TuiAppState = struct {
         }
     }
 
+    pub fn setGlobalDetailFold(self: *TuiAppState, fold: GlobalDetailFold) void {
+        self.global_detail_fold = fold;
+        self.details_expanded = (fold == .expanded);
+        self.row_cache.invalidate();
+    }
+
+    pub fn effectiveDefaultExpanded(self: *const TuiAppState, cat_details: theme.TimelineExpansion) bool {
+        return switch (self.global_detail_fold) {
+            .inherit => cat_details == .expanded,
+            .collapsed => false,
+            .expanded => true,
+        };
+    }
+
+    /// Prunes fold overrides (and focus_key) belonging to lines discarded during retry/attempt rollback.
+    pub fn pruneDiscardedFoldOverrides(self: *TuiAppState) void {
+        if (self.md.attempt_line_mark >= self.md.lines.items.len) return;
+        var changed = false;
+        const tags = [_]u8{ 2, 3, 4, 5, 6 };
+        for (self.md.attempt_line_mark..self.md.lines.items.len) |li| {
+            const sid = self.md.lines.items[li].stable_id;
+            for (tags) |tag| {
+                const k_li = (@as(u64, tag) << 48) | (@as(u64, li) & 0x0000_FFFF_FFFF_FFFF);
+                if (self.fold_overrides.remove(k_li)) changed = true;
+                if (self.focus_key != null and self.focus_key.? == k_li) self.focus_key = null;
+                if (sid != 0) {
+                    const k_sid = (@as(u64, tag) << 48) | (sid & 0x0000_FFFF_FFFF_FFFF);
+                    if (self.fold_overrides.remove(k_sid)) changed = true;
+                    if (self.focus_key != null and self.focus_key.? == k_sid) self.focus_key = null;
+                }
+            }
+        }
+        if (changed) self.fold_override_gen +%= 1;
+    }
+
     pub fn toggleFoldOverride(self: *TuiAppState, alloc: std.mem.Allocator, key: u64, current_folded: bool) !void {
         try self.fold_overrides.put(alloc, key, !current_folded);
         self.fold_override_gen +%= 1;
@@ -1055,28 +1540,42 @@ pub const TuiAppState = struct {
         kind: AtCandidateKind,
         items: []const AtCandidate,
     ) !void {
-        // Partition-keep the other kind, rebuild keeping skills before files
-        var kept: std.ArrayList(AtCandidate) = .empty;
-        errdefer kept.deinit(alloc);
+        var next_list: std.ArrayList(AtCandidate) = .empty;
+        errdefer next_list.deinit(alloc);
+
+        var kept_count: usize = 0;
+        for (self.at_candidates.items) |c| {
+            if (c.kind != kind) kept_count += 1;
+        }
+        try next_list.ensureTotalCapacity(alloc, items.len + kept_count);
+
+        var skill_count: usize = 0;
+        if (kind == .skill) {
+            for (items) |it| next_list.appendAssumeCapacity(it);
+            for (self.at_candidates.items) |c| {
+                if (c.kind != kind) next_list.appendAssumeCapacity(c);
+            }
+            skill_count = items.len;
+        } else {
+            for (self.at_candidates.items) |c| {
+                if (c.kind != kind) {
+                    next_list.appendAssumeCapacity(c);
+                    if (c.kind == .skill) skill_count += 1;
+                }
+            }
+            for (items) |it| next_list.appendAssumeCapacity(it);
+        }
+
+        // Commit point: all allocations succeeded; swap before freeing old items.
         for (self.at_candidates.items) |c| {
             if (c.kind == kind) {
                 alloc.free(c.name);
                 if (c.description.len > 0) alloc.free(c.description);
-            } else {
-                try kept.append(alloc, c);
             }
         }
-        self.at_candidates.clearRetainingCapacity();
-        if (kind == .skill) {
-            for (items) |it| try self.at_candidates.append(alloc, it);
-            for (kept.items) |it| try self.at_candidates.append(alloc, it);
-            self.at_skill_count = items.len;
-        } else {
-            for (kept.items) |it| try self.at_candidates.append(alloc, it);
-            for (items) |it| try self.at_candidates.append(alloc, it);
-            self.at_skill_count = kept.items.len;
-        }
-        kept.deinit(alloc);
+        self.at_candidates.deinit(alloc);
+        self.at_candidates = next_list;
+        self.at_skill_count = skill_count;
     }
 
     pub fn clearPastes(self: *TuiAppState, alloc: std.mem.Allocator) void {
@@ -1178,17 +1677,17 @@ pub const TuiAppState = struct {
         self.bumpTimelinePrefs();
     }
 
-    pub fn saveTimelinePrefsToDisk(self: *const TuiAppState, alloc: std.mem.Allocator, io: std.Io) void {
+    pub fn saveTimelinePrefsToDisk(self: *const TuiAppState, alloc: std.mem.Allocator, io: std.Io) !void {
         const path = self.timelinePrefsPath();
-        if (path.len == 0) return;
+        if (path.len == 0) return error.MissingTimelinePrefsPath;
         const parent = std.fs.path.dirname(path) orelse ".";
         if (!std.mem.eql(u8, parent, ".")) {
-            std.Io.Dir.cwd().createDirPath(io, parent) catch return;
+            try std.Io.Dir.cwd().createDirPath(io, parent);
         }
         var w: std.Io.Writer.Allocating = .init(alloc);
         defer w.deinit();
         const p = self.timeline_prefs;
-        w.writer.print(
+        try w.writer.print(
             \\{{"detail":{{"shell":{{"placement":"{s}","details":"{s}"}},"edit":{{"placement":"{s}","details":"{s}"}},"thinking":{{"placement":"{s}","details":"{s}"}},"tools":{{"placement":"{s}","details":"{s}"}}}},"width":"{s}","fold_long_messages":{},"changed_files":{},"wrap_code":{},"scroll_on_submit":{}}}
             \\
         , .{
@@ -1205,37 +1704,79 @@ pub const TuiAppState = struct {
             p.changed_files,
             p.wrap_code,
             p.scroll_on_submit,
-        }) catch return;
+        });
 
-        var dir = std.Io.Dir.cwd().openDir(io, parent, .{ .iterate = true }) catch return;
+        var dir = try std.Io.Dir.cwd().openDir(io, parent, .{ .iterate = true });
         defer dir.close(io);
         const base = std.fs.path.basename(path);
-        var atomic = dir.createFileAtomic(io, base, .{ .make_path = true, .replace = true }) catch return;
+        var atomic = try dir.createFileAtomic(io, base, .{ .make_path = true, .replace = true });
         defer atomic.deinit(io);
-        atomic.file.writeStreamingAll(io, w.written()) catch return;
-        atomic.replace(io) catch return;
+        try atomic.file.writeStreamingAll(io, w.written());
+        try atomic.replace(io);
     }
 
-    pub fn flushTimelinePrefsToDisk(self: *TuiAppState, alloc: std.mem.Allocator) void {
-        if (!self.timeline_prefs_dirty) return;
+    pub fn flushTimelinePrefsToDisk(self: *TuiAppState, alloc: std.mem.Allocator) bool {
+        if (!self.timeline_prefs_dirty) return true;
+        const io = self.io_opt orelse return false;
+        self.saveTimelinePrefsToDisk(alloc, io) catch {
+            self.setNotice("failed to save timeline prefs");
+            return false;
+        };
         self.timeline_prefs_dirty = false;
-        if (self.io_opt) |io| self.saveTimelinePrefsToDisk(alloc, io);
+        return true;
     }
 
     pub fn clearHistory(self: *TuiAppState, alloc: std.mem.Allocator) void {
         for (self.history.items) |h| alloc.free(h);
         self.history.clearRetainingCapacity();
+        self.history_head = 0;
         self.history_idx = null;
         self.history_draft.clearRetainingCapacity();
     }
 
+    pub fn historyLen(self: *const TuiAppState) usize {
+        return self.history.items.len;
+    }
+
+    pub fn historyAt(self: *const TuiAppState, idx: usize) []const u8 {
+        const n = self.history.items.len;
+        std.debug.assert(idx < n);
+        return self.history.items[(self.history_head + idx) % n];
+    }
+
     pub fn pushHistory(self: *TuiAppState, alloc: std.mem.Allocator, text: []const u8) !void {
         if (text.len == 0) return;
+        const duped = try alloc.dupe(u8, text);
         if (self.history.items.len >= Layout.prompt_history_max) {
-            const oldest = self.history.orderedRemove(0);
-            alloc.free(oldest);
+            alloc.free(self.history.items[self.history_head]);
+            self.history.items[self.history_head] = duped;
+            self.history_head = (self.history_head + 1) % self.history.items.len;
+        } else {
+            errdefer alloc.free(duped);
+            try self.history.append(alloc, duped);
         }
-        try self.history.append(alloc, try alloc.dupe(u8, text));
+        self.history_idx = null;
+    }
+
+    pub fn popLatestHistory(self: *TuiAppState, alloc: std.mem.Allocator) void {
+        const n = self.history.items.len;
+        if (n == 0) return;
+        if (self.history_head == 0) {
+            const last = self.history.pop().?;
+            alloc.free(last);
+        } else {
+            const last_idx = (self.history_head + n - 1) % n;
+            alloc.free(self.history.items[last_idx]);
+            var i = last_idx;
+            while (i + 1 < n) : (i += 1) {
+                self.history.items[i] = self.history.items[i + 1];
+            }
+            self.history.items.len = n - 1;
+            if (last_idx < self.history_head) {
+                self.history_head -= 1;
+            }
+            if (self.history_head >= self.history.items.len) self.history_head = 0;
+        }
         self.history_idx = null;
     }
 
@@ -1410,14 +1951,18 @@ pub const TuiAppState = struct {
         const ef = self.panel.fieldPtr(.effort);
         if (ef.options.len == 0) return;
         if (self.effort_preview_orig_opt == null) {
-            self.effort_preview_orig_opt = ef.selected_opt;
+            self.effort_preview_orig_opt = self.committed_effort_opt;
+            ef.selected_opt = @min(self.committed_effort_opt, ef.options.len - 1);
         }
-        ef.selected_opt = @min(opt_idx, ef.options.len - 1);
+        const target = @min(opt_idx, ef.options.len - 1);
+        self.preview_effort_opt = target;
+        ef.selected_opt = target;
     }
 
     pub fn revertEffortPreview(self: *TuiAppState) void {
         const orig = self.effort_preview_orig_opt orelse return;
         self.effort_preview_orig_opt = null;
+        self.preview_effort_opt = null;
         const ef = self.panel.fieldPtr(.effort);
         if (ef.options.len == 0) return;
         ef.selected_opt = @min(orig, ef.options.len - 1);
@@ -1427,33 +1972,85 @@ pub const TuiAppState = struct {
         const pf = self.panel.fieldPtr(.permission_mode);
         if (pf.options.len == 0) return;
         if (self.perm_preview_orig_opt == null) {
-            self.perm_preview_orig_opt = pf.selected_opt;
+            self.perm_preview_orig_opt = self.committed_perm_opt;
+            pf.selected_opt = @min(self.committed_perm_opt, pf.options.len - 1);
         }
-        pf.selected_opt = @min(opt_idx, pf.options.len - 1);
+        const target = @min(opt_idx, pf.options.len - 1);
+        self.preview_perm_opt = target;
+        pf.selected_opt = target;
     }
 
     pub fn revertPermPreview(self: *TuiAppState) void {
         const orig = self.perm_preview_orig_opt orelse return;
         self.perm_preview_orig_opt = null;
+        self.preview_perm_opt = null;
         const pf = self.panel.fieldPtr(.permission_mode);
         if (pf.options.len == 0) return;
         pf.selected_opt = @min(orig, pf.options.len - 1);
     }
 
-    pub fn previewViewOption(self: *TuiAppState, opt_idx: usize) void {
-        const vf = self.panel.fieldPtr(.view);
-        if (vf.options.len == 0) return;
+    pub fn beginViewPreview(self: *TuiAppState, alloc: std.mem.Allocator) void {
+        const vf = self.panel.field(.view);
         if (self.view_preview_orig_opt == null) {
             self.view_preview_orig_opt = vf.selected_opt;
         }
+        if (self.view_preview_snapshot == null) {
+            var snap: ViewPreviewSnapshot = .{
+                .selected_opt = vf.selected_opt,
+                .view_mode = self.view_mode,
+                .global_detail_fold = self.global_detail_fold,
+                .details_expanded = self.details_expanded,
+                .turn_fold_override = self.turn_fold_override,
+                .timeline_detail = self.timeline_prefs.detail,
+            };
+            snap.fold_overrides = self.fold_overrides.clone(alloc) catch .{};
+            self.view_preview_snapshot = snap;
+        }
+    }
+
+    pub fn commitViewPreview(self: *TuiAppState, alloc: std.mem.Allocator) void {
+        self.view_preview_orig_opt = null;
+        if (self.view_preview_snapshot) |*snap| {
+            snap.deinit(alloc);
+            self.view_preview_snapshot = null;
+        }
+    }
+
+    pub fn previewViewOption(self: *TuiAppState, alloc: std.mem.Allocator, opt_idx: usize) void {
+        const vf = self.panel.fieldPtr(.view);
+        if (vf.options.len == 0) return;
+        self.beginViewPreview(alloc);
         vf.selected_opt = @min(opt_idx, vf.options.len - 1);
         syncLocalStateFromPanelField(self, .view);
     }
 
-    pub fn revertViewPreview(self: *TuiAppState) void {
-        const orig = self.view_preview_orig_opt orelse return;
+    pub fn revertViewPreview(self: *TuiAppState, alloc: std.mem.Allocator) void {
+        const orig = self.view_preview_orig_opt orelse {
+            if (self.view_preview_snapshot) |*snap| {
+                snap.deinit(alloc);
+                self.view_preview_snapshot = null;
+            }
+            return;
+        };
         self.view_preview_orig_opt = null;
         const vf = self.panel.fieldPtr(.view);
+        if (self.view_preview_snapshot) |*snap| {
+            if (vf.options.len > 0) {
+                vf.selected_opt = @min(snap.selected_opt, vf.options.len - 1);
+            }
+            self.view_mode = snap.view_mode;
+            self.global_detail_fold = snap.global_detail_fold;
+            self.details_expanded = snap.details_expanded;
+            self.turn_fold_override = snap.turn_fold_override;
+            self.timeline_prefs.detail = snap.timeline_detail;
+            self.fold_overrides.deinit(alloc);
+            self.fold_overrides = snap.fold_overrides;
+            snap.fold_overrides = .{};
+            self.view_preview_snapshot = null;
+            self.fold_override_gen +%= 1;
+            self.bumpTimelinePrefs();
+            return;
+        }
         if (vf.options.len == 0) return;
         vf.selected_opt = @min(orig, vf.options.len - 1);
         syncLocalStateFromPanelField(self, .view);
@@ -1475,11 +2072,13 @@ pub const TuiAppState = struct {
         self.theme_preview_orig_opt = null;
         self.effort_preview_orig_opt = null;
         self.perm_preview_orig_opt = null;
+        self.preview_effort_opt = null;
+        self.preview_perm_opt = null;
     }
 
-    pub fn revertAllPreviews(self: *TuiAppState) void {
+    pub fn revertAllPreviews(self: *TuiAppState, alloc: std.mem.Allocator) void {
         self.revertSlashArgPreviews();
-        self.revertViewPreview();
+        self.revertViewPreview(alloc);
     }
 
     pub fn setNotice(self: *TuiAppState, msg: []const u8) void {
@@ -1542,7 +2141,7 @@ pub fn setFieldOptionByStr(field: *ConfigField, val: []const u8) void {
 
 pub fn syncViewSubModes(state: *TuiAppState, vm: ViewMode) void {
     state.view_mode = vm;
-    state.details_expanded = false;
+    state.setGlobalDetailFold(.inherit);
     state.turn_fold_override = null;
     state.clearFoldOverrides();
     state.timeline_prefs.detail = theme.TimelineDetail.fromViewMode(vm);
@@ -1849,12 +2448,15 @@ pub fn insertPastedText(l0: std.mem.Allocator, state: *TuiAppState, raw_txt: []c
         const owned = try l0.dupe(u8, norm);
         errdefer l0.free(owned);
         try state.pastes.append(l0, owned);
+        errdefer _ = state.pastes.pop();
         var mb: [48]u8 = undefined;
         const marker = comp.formatPasteMarker(&mb, state.pastes.items.len, norm);
         try state.composer.insertSlice(l0, state.cursor, marker);
+        comp.adjustAcceptedAtSpans(&state.accepted_at_spans, state.cursor, 0, marker.len);
         state.cursor += marker.len;
     } else {
         try state.composer.insertSlice(l0, state.cursor, norm);
+        comp.adjustAcceptedAtSpans(&state.accepted_at_spans, state.cursor, 0, norm.len);
         state.cursor += norm.len;
     }
     state.history_idx = null;
@@ -1915,6 +2517,7 @@ pub fn insertSanitizedText(l0: std.mem.Allocator, state: *TuiAppState, raw_txt: 
     if (clean_buf.items.len == 0) return;
 
     try state.composer.insertSlice(l0, state.cursor, clean_buf.items);
+    comp.adjustAcceptedAtSpans(&state.accepted_at_spans, state.cursor, 0, clean_buf.items.len);
     state.cursor += clean_buf.items.len;
     state.history_idx = null;
     state.slash_popup_dismissed = false;
@@ -2046,14 +2649,32 @@ pub fn formatEpochLocal(buf: []u8, epoch_sec: i64, tz_opt: ?*const std.Tz, fixed
 }
 
 pub fn openUriWithSystemDefault(l0: std.mem.Allocator, state: *TuiAppState, uri: []const u8) void {
-    _ = l0;
     if (uri.len == 0) return;
+    if (uri.len > 512) {
+        state.setNotice("URI too long (>512B); refused");
+        return;
+    }
+    if (std.mem.startsWith(u8, uri, "file://")) {
+        const fpath = uri["file://".len..];
+        if (fpath.len == 0 or fpath[0] != '/') {
+            state.setNotice("invalid file link");
+            return;
+        }
+        if (state.io_opt) |io| {
+            std.Io.Dir.accessAbsolute(io, fpath, .{}) catch {
+                state.invalidatePathCache();
+                state.setNotice("file no longer exists");
+                return;
+            };
+        }
+    }
     state.setLastOpenedUri(uri);
     state.setNotice(uri);
     if (state.suppress_system_open_for_test) return;
     const io = state.io_opt orelse return;
+    state.reapOpenChildren();
     const opener: []const u8 = if (builtin.os.tag == .macos) "open" else "xdg-open";
-    var child = std.process.spawn(io, .{
+    const child = std.process.spawn(io, .{
         .argv = &.{ opener, uri },
         .stdin = .ignore,
         .stdout = .ignore,
@@ -2062,17 +2683,189 @@ pub fn openUriWithSystemDefault(l0: std.mem.Allocator, state: *TuiAppState, uri:
         state.setNotice("open failed");
         return;
     };
-    _ = &child;
+    if (child.id) |pid| {
+        if (state.open_child_pids.items.len >= 16) state.reapOpenChildren();
+        state.open_child_pids.append(l0, pid) catch {};
+    }
 }
 
 pub fn hitForMousePos(state: *const TuiAppState, row_in: i16, col_in: i16) ?*const VisibleRowHit {
     if (row_in < 0 or col_in < 0) return null;
     const row: u16 = @intCast(row_in);
     const col: u16 = @intCast(col_in);
-    if (state.panel.open or state.pending_approval != null or state.pending_question != null or state.rewind_panel_open) return null;
-    if (col >= state.visible_body_x1) return null;
+    if (state.isModalOpen()) return null;
+    if (state.modal_rect.contains(col, row)) return null;
+    if (state.popup_rect.contains(col, row)) return null;
+    if (state.queue_rect.contains(col, row)) return null;
+    if (col < state.visible_body_x0 or col >= state.visible_body_x1) return null;
     if (row < state.visible_hit_top_y) return null;
     const rel = row - state.visible_hit_top_y;
     if (rel >= state.visible_hit_rows or rel >= state.visible_hits.len) return null;
     return &state.visible_hits[rel];
+}
+
+pub fn recomputeHoverAtLastMousePos(vx: *vaxis.Vaxis, state: *TuiAppState) void {
+    const r = state.last_mouse_row orelse return;
+    const c = state.last_mouse_col orelse return;
+    const hover = if (hitForMousePos(state, r, c)) |hit|
+        (hit.linkHitAt(@intCast(c)) != null or hit.fold_key != null)
+    else
+        false;
+    if (hover != state.hover_pointer) {
+        state.hover_pointer = hover;
+        vx.setMouseShape(if (hover) .pointer else .default);
+    }
+}
+
+test "Wave 2a state: O(1) history ring wraps above max and StreamPacer compacts head" {
+    const gpa = std.testing.allocator;
+    var state = TuiAppState.init(false);
+    defer state.deinit(gpa);
+
+    const total = Layout.prompt_history_max + 5;
+    var buf: [24]u8 = undefined;
+    var i: usize = 0;
+    while (i < total) : (i += 1) {
+        const s = try std.fmt.bufPrint(&buf, "p-{d}", .{i});
+        try state.pushHistory(gpa, s);
+    }
+    try std.testing.expectEqual(Layout.prompt_history_max, state.historyLen());
+    try std.testing.expectEqualStrings("p-5", state.historyAt(0));
+    try std.testing.expectEqualStrings("p-2052", state.historyAt(state.historyLen() - 1));
+    state.popLatestHistory(gpa);
+    try std.testing.expectEqual(Layout.prompt_history_max - 1, state.historyLen());
+    try std.testing.expectEqualStrings("p-2051", state.historyAt(state.historyLen() - 1));
+
+    var md = md_mod.MarkdownStreamState.init();
+    defer md.deinit(gpa);
+    const big_chunk = try gpa.alloc(u8, StreamPacer.compact_threshold * 3);
+    defer gpa.free(big_chunk);
+    @memset(big_chunk, 'x');
+    try state.pacer.enqueueText(gpa, big_chunk);
+    // Step 1 (~1/3) stays at head=compact_threshold; Step 2 passes 50% and triggers mid-stream compaction (head -> 0).
+    try std.testing.expect(try state.pacer.stepDrain(gpa, &md));
+    try std.testing.expect(state.pacer.text_head >= StreamPacer.compact_threshold);
+    try std.testing.expect(try state.pacer.stepDrain(gpa, &md));
+    try std.testing.expectEqual(@as(usize, 0), state.pacer.text_head);
+    try std.testing.expect(state.pacer.text_buf.items.len < big_chunk.len);
+    while (try state.pacer.stepDrain(gpa, &md)) {}
+    try std.testing.expectEqual(@as(usize, 0), state.pacer.text_head);
+}
+
+test "Wave 2a state: PathExistsCache negative TTL, batched eviction, link >512B cap, and file check" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var cache: PathExistsCache = .{};
+    defer cache.deinit(gpa);
+    cache.alloc_opt = gpa;
+
+    const now = nowTuiMs(io);
+    const miss_key = try gpa.dupe(u8, "/tmp/missing-wave2a");
+    try cache.map.put(gpa, miss_key, .{ .exists = false, .checked_ms = now, .last_used_seq = 1 });
+    try std.testing.expect(!cache.check(gpa, io, "/tmp/missing-wave2a"));
+    // Advance checked_ms past negative_ttl_ms -> negative entry is expired and reclaimed by eviction
+    cache.map.getPtr("/tmp/missing-wave2a").?.checked_ms = now - PathExistsCache.negative_ttl_ms - 10;
+
+    var idx: usize = 0;
+    var kbuf: [48]u8 = undefined;
+    while (idx < PathExistsCache.max_entries + 10) : (idx += 1) {
+        const k = try std.fmt.bufPrint(&kbuf, "/tmp/entry-{d}", .{idx});
+        const dup = try gpa.dupe(u8, k);
+        try cache.map.put(gpa, dup, .{ .exists = true, .checked_ms = now, .last_used_seq = @intCast(idx + 2) });
+        if (cache.map.count() >= PathExistsCache.max_entries) {
+            cache.evictOldestBatch(gpa, now, PathExistsCache.evict_batch);
+        }
+    }
+    try std.testing.expect(cache.map.count() < PathExistsCache.max_entries);
+    try std.testing.expect(cache.map.get("/tmp/missing-wave2a") == null);
+
+    var state = TuiAppState.init(false);
+    defer state.deinit(gpa);
+    state.io_opt = io;
+    state.suppress_system_open_for_test = true;
+    var long_uri: [600]u8 = undefined;
+    @memcpy(long_uri[0.."https://example.com/".len], "https://example.com/");
+    @memset(long_uri["https://example.com/".len..], 'a');
+    var row_hit: VisibleRowHit = .{};
+    row_hit.addLink(0, 600, &long_uri);
+    try std.testing.expect(row_hit.links[0].truncated);
+    try std.testing.expectEqual(@as(?[]const u8, null), row_hit.linkAt(5));
+
+    openUriWithSystemDefault(gpa, &state, &long_uri);
+    try std.testing.expectEqualStrings("URI too long (>512B); refused", state.notice());
+
+    const prev_gen = state.path_generation;
+    openUriWithSystemDefault(gpa, &state, "file:///definitely/not/here/wave2a_missing.zig");
+    try std.testing.expect(state.path_generation > prev_gen);
+    try std.testing.expectEqualStrings("file no longer exists", state.notice());
+}
+
+test "Wave 2a state: OOM rollback on large paste and replaceAtCandidatesByKind" {
+    const gpa = std.testing.allocator;
+    var state = TuiAppState.init(false);
+    defer state.deinit(gpa);
+
+    var big_paste: [512]u8 = undefined;
+    @memset(&big_paste, 'z');
+    big_paste[100] = '\n';
+    big_paste[200] = '\n';
+    big_paste[300] = '\n';
+    big_paste[400] = '\n';
+    big_paste[450] = '\n';
+
+    const existing_cand = AtCandidate{
+        .kind = .file,
+        .name = try gpa.dupe(u8, "keep.zig"),
+    };
+    try state.at_candidates.append(gpa, existing_cand);
+
+    // Trigger OOM during second allocation of insertPastedText / replaceAtCandidatesByKind
+    var fail_alloc = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 1 });
+    const fa = fail_alloc.allocator();
+    try std.testing.expectError(error.OutOfMemory, insertPastedText(fa, &state, &big_paste));
+    try std.testing.expectEqual(@as(usize, 0), state.pastes.items.len);
+
+    const new_cand = AtCandidate{
+        .kind = .file,
+        .name = try gpa.dupe(u8, "a.zig"),
+    };
+    var freed_on_err = true;
+    defer if (freed_on_err) {
+        gpa.free(new_cand.name);
+    };
+    var f2 = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, state.replaceAtCandidatesByKind(f2.allocator(), .file, &.{new_cand}));
+    _ = &freed_on_err;
+    try std.testing.expectEqual(@as(usize, 1), state.at_candidates.items.len);
+    try std.testing.expectEqualStrings("keep.zig", state.at_candidates.items[0].name);
+}
+
+test "Wave 2a state: flushTimelinePrefsToDisk dirty on error, PendingQuestion >32 options, hitForMousePos occlusion" {
+    const gpa = std.testing.allocator;
+    var state = TuiAppState.init(false);
+    defer state.deinit(gpa);
+
+    state.timeline_prefs_dirty = true;
+    try std.testing.expect(!state.flushTimelinePrefsToDisk(gpa));
+    try std.testing.expect(state.timeline_prefs_dirty);
+
+    var pq: PendingQuestion = .{ .multi_select = true };
+    defer pq.deinit(gpa);
+    var i: usize = 0;
+    while (i < 40) : (i += 1) {
+        try pq.options.append(gpa, try gpa.dupe(u8, "opt"));
+    }
+    try pq.toggleOptionChecked(gpa, 37);
+    try std.testing.expect(pq.isOptionChecked(37));
+    try std.testing.expect(!pq.isOptionChecked(36));
+
+    state.visible_hits[0] = .{ .fold_key = 123 };
+    state.visible_hit_top_y = 5;
+    state.visible_hit_rows = 1;
+    state.visible_body_x0 = 2;
+    state.visible_body_x1 = 80;
+    state.popup_rect = .{ .x0 = 10, .y0 = 5, .x1 = 30, .y1 = 8, .active = true };
+    try std.testing.expect(hitForMousePos(&state, 5, 1) == null);
+    try std.testing.expect(hitForMousePos(&state, 5, 15) == null);
+    try std.testing.expect(hitForMousePos(&state, 5, 5) != null);
 }
