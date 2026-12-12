@@ -9,6 +9,8 @@ ZBIT_REPO="${ZBIT_REPO:-lll1412/zbit}"
 ZBIT_VERSION="${ZBIT_VERSION:-latest}"
 ZBIT_INSTALL_DIR="${ZBIT_INSTALL_DIR:-$HOME/.local/bin}"
 FROM_SOURCE=0
+AUTO_YES=0
+SPINNER_PID=""
 
 if [ -t 2 ] && [ -z "${NO_COLOR:-}" ]; then
     C_BOLD="$(printf '\033[1m')"
@@ -67,6 +69,7 @@ Options:
   --dir PATH        Installation directory (default: ~/.local/bin)
   --repo OWNER/REPO GitHub repository slug (default: lll1412/zbit)
   --from-source     Clone and build ReleaseFast from source with zig 0.17.1
+  -y, --yes         Skip interactive [Y/n] confirmation prompt
   -h, --help        Show this help message
 
 Environment variables:
@@ -95,6 +98,10 @@ while [ "$#" -gt 0 ]; do
             ;;
         --from-source)
             FROM_SOURCE=1
+            shift
+            ;;
+        -y|--yes)
+            AUTO_YES=1
             shift
             ;;
         -h|--help)
@@ -313,14 +320,136 @@ TMPDIR="$(mktemp -d "$BASE_TMP/zbit-install.XXXXXX")"
 chmod 0700 "$TMPDIR"
 
 cleanup() {
+    stop_spinner
     rm -rf "$TMPDIR"
 }
 on_interrupt() {
+    stop_spinner
     printf '\n%s✗ Installation cancelled.%s\n' "$C_RED" "$C_RESET" >&2
     exit 130
 }
 trap cleanup EXIT
 trap on_interrupt INT TERM
+
+stop_spinner() {
+    if [ -n "${SPINNER_PID:-}" ]; then
+        kill "$SPINNER_PID" 2>/dev/null || true
+        wait "$SPINNER_PID" 2>/dev/null || true
+        SPINNER_PID=""
+        if [ -t 2 ]; then
+            printf '\r\033[2K' >&2
+        fi
+    fi
+}
+
+if sleep 0.2 >/dev/null 2>&1; then
+    SP_SLEEP="0.2"
+    SP_TENTHS=2
+else
+    SP_SLEEP="1"
+    SP_TENTHS=10
+fi
+
+run_with_spinner() {
+    sp_label="$1"
+    shift
+    if [ -t 2 ]; then
+        (
+            i=0
+            while :; do
+                case $((i % 4)) in
+                    0) ch="-" ;;
+                    1) ch="\\" ;;
+                    2) ch="|" ;;
+                    3) ch="/" ;;
+                esac
+                tenths=$((i * SP_TENTHS))
+                printf '\r\033[2K      %s %s (%d.%ds)' "$ch" "$sp_label" "$((tenths / 10))" "$((tenths % 10))" >&2
+                i=$((i + 1))
+                sleep "$SP_SLEEP" 2>/dev/null || sleep 1
+            done
+        ) &
+        SPINNER_PID=$!
+    fi
+    sp_rc=0
+    "$@" || sp_rc=$?
+    stop_spinner
+    return "$sp_rc"
+}
+
+is_yes_answer() {
+    case "${1:-}" in
+        ""|y|Y|yes|YES|Yes) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+preview_release_notes() {
+    json_file="$1"
+    command -v python3 >/dev/null 2>&1 || return 0
+    python3 - "$json_file" <<'PY' >&2 || true
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    body = (json.load(f).get("body") or "").strip()
+lines = [ln.strip() for ln in body.splitlines() if ln.strip()]
+if lines:
+    print("      Notes:")
+    for ln in lines[:5]:
+        print("        " + (ln[:100] + "..." if len(ln) > 100 else ln))
+    if len(lines) > 5:
+        print("        ...")
+PY
+}
+
+fetch_release_metadata_cmd() {
+    api_url="$1"
+    meta_out="$2"
+    code_out="$3"
+    err_out="$4"
+    cfg="$5"
+    if [ -n "$cfg" ]; then
+        curl -sSL --max-time 30 -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28" -H "User-Agent: zbit-installer" -K "$cfg" -o "$meta_out" -w '%{http_code}' "$api_url" >"$code_out" 2>"$err_out"
+    else
+        curl -sSL --max-time 30 -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28" -H "User-Agent: zbit-installer" -o "$meta_out" -w '%{http_code}' "$api_url" >"$code_out" 2>"$err_out"
+    fi
+}
+
+build_from_source_cmd() {
+    src_dir="$1"
+    log_file="$2"
+    (cd "$src_dir" && zig build -Doptimize=ReleaseFast) >"$log_file" 2>&1
+}
+
+clone_repo_cmd() {
+    tool="$1"
+    repo="$2"
+    dst="$3"
+    log_file="$4"
+    if [ "$tool" = "gh" ]; then
+        gh repo clone "$repo" "$dst" -- --depth=1 >"$log_file" 2>&1
+    else
+        git clone --depth=1 "https://github.com/$repo.git" "$dst" >"$log_file" 2>&1
+    fi
+}
+
+fetch_sums_cmd() {
+    sums_url="$1"
+    sums_out="$2"
+    err_out="$3"
+    cfg="$4"
+    if [ -n "$cfg" ]; then
+        curl -fsSL --max-time 30 -H "Accept: application/octet-stream" -H "X-GitHub-Api-Version: 2022-11-28" -H "User-Agent: zbit-installer" -K "$cfg" "$sums_url" -o "$sums_out" 2>"$err_out"
+    else
+        curl -fsSL --max-time 30 -H "Accept: application/octet-stream" -H "X-GitHub-Api-Version: 2022-11-28" -H "User-Agent: zbit-installer" "$sums_url" -o "$sums_out" 2>"$err_out"
+    fi
+}
+
+extract_archive_cmd() {
+    archive="$1"
+    dst="$2"
+    err_out="$3"
+    tar -xzf "$archive" -C "$dst" 2>"$err_out"
+}
 
 printf '%szbit installer%s (%s)\n' "$C_BOLD" "$C_RESET" "$ZBIT_REPO" >&2
 
@@ -340,14 +469,12 @@ if [ "$FROM_SOURCE" -eq 1 ]; then
     info "zig $ZIG_VER · clone via $CLONE_TOOL · target $ZBIT_INSTALL_DIR/zbit"
 
     step 2 "$TOTAL_STEPS" "Cloning $ZBIT_REPO"
-    if [ "$CLONE_TOOL" = "gh" ]; then
-        if ! gh repo clone "$ZBIT_REPO" "$TMPDIR/src" -- --depth=1 >"$TMPDIR/clone.err" 2>&1; then
+    if ! run_with_spinner "Cloning $ZBIT_REPO (--depth=1)..." clone_repo_cmd "$CLONE_TOOL" "$ZBIT_REPO" "$TMPDIR/src" "$TMPDIR/clone.err"; then
+        if [ "$CLONE_TOOL" = "gh" ]; then
             fail "Failed to clone $ZBIT_REPO via gh." \
                 "Verify repository name and run 'gh auth status' if the repository is private." \
                 "$TMPDIR/clone.err"
-        fi
-    else
-        if ! git clone --depth=1 "https://github.com/$ZBIT_REPO.git" "$TMPDIR/src" >"$TMPDIR/clone.err" 2>&1; then
+        else
             fail "Failed to clone https://github.com/$ZBIT_REPO.git." \
                 "Check network connectivity, or authenticate with 'gh auth login' if this repository is private." \
                 "$TMPDIR/clone.err"
@@ -356,7 +483,7 @@ if [ "$FROM_SOURCE" -eq 1 ]; then
 
     step 3 "$TOTAL_STEPS" "Building ReleaseFast binary & installing"
     info "Compiling with zig build -Doptimize=ReleaseFast (this may take a minute)..."
-    if ! (cd "$TMPDIR/src" && zig build -Doptimize=ReleaseFast) >"$TMPDIR/build.err" 2>&1; then
+    if ! run_with_spinner "Building zbit (ReleaseFast)..." build_from_source_cmd "$TMPDIR/src" "$TMPDIR/build.err"; then
         fail "Source build failed." \
             "zbit requires Zig 0.17.1 (detected: $ZIG_VER)." \
             "$TMPDIR/build.err"
@@ -380,6 +507,10 @@ if [ -n "$TOKEN" ]; then
     CURL_CFG="$TMPDIR/curl.cfg"
     (umask 077 && printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" > "$CURL_CFG")
 fi
+EXISTING_VER=""
+if [ -x "$ZBIT_INSTALL_DIR/zbit" ]; then
+    EXISTING_VER="$("$ZBIT_INSTALL_DIR/zbit" --version 2>/dev/null | head -n 1 || true)"
+fi
 info "Target: $TRIPLE · Auth: $TOKEN_SRC · Dest: $ZBIT_INSTALL_DIR/zbit"
 
 step 2 "$TOTAL_STEPS" "Fetching release metadata ($ZBIT_VERSION)"
@@ -394,13 +525,10 @@ else
 fi
 
 META_JSON="$TMPDIR/release.json"
-HTTP_CODE=""
+HTTP_CODE_FILE="$TMPDIR/http_code"
 CURL_RC=0
-if [ -n "$CURL_CFG" ]; then
-    HTTP_CODE="$(curl -sSL --max-time 30 -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28" -H "User-Agent: zbit-installer" -K "$CURL_CFG" -o "$META_JSON" -w '%{http_code}' "$API_URL" 2>"$TMPDIR/curl.err")" || CURL_RC=$?
-else
-    HTTP_CODE="$(curl -sSL --max-time 30 -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28" -H "User-Agent: zbit-installer" -o "$META_JSON" -w '%{http_code}' "$API_URL" 2>"$TMPDIR/curl.err")" || CURL_RC=$?
-fi
+run_with_spinner "Connecting to api.github.com..." fetch_release_metadata_cmd "$API_URL" "$META_JSON" "$HTTP_CODE_FILE" "$TMPDIR/curl.err" "$CURL_CFG" || CURL_RC=$?
+HTTP_CODE="$(tr -d ' \r\n' < "$HTTP_CODE_FILE" 2>/dev/null || true)"
 
 if [ "$CURL_RC" -ne 0 ]; then
     fail "Could not reach GitHub API ($API_URL)." \
@@ -451,7 +579,22 @@ if [ -z "$ASSET_URL" ]; then
     fail "Release $TAG does not contain binary asset '$ASSET_NAME'." \
         "Available assets: ${AVAIL_ASSETS:-none}. Try building from source with --from-source."
 fi
-info "Resolved $TAG ($ASSET_NAME, $(format_bytes "$ASSET_SIZE"))"
+ok "Resolved $TAG ($ASSET_NAME, $(format_bytes "$ASSET_SIZE"))"
+if [ -n "$EXISTING_VER" ]; then
+    info "Plan: $EXISTING_VER -> $TAG ($ZBIT_INSTALL_DIR/zbit)"
+else
+    info "Plan: fresh install $TAG -> $ZBIT_INSTALL_DIR/zbit"
+fi
+
+if [ -t 0 ] && [ -t 2 ] && [ "$AUTO_YES" -eq 0 ]; then
+    preview_release_notes "$META_JSON"
+    printf '      %sProceed with installation? [Y/n]%s ' "$C_BOLD" "$C_RESET" >&2
+    IFS= read -r CONFIRM_ANS || CONFIRM_ANS="n"
+    if ! is_yes_answer "$CONFIRM_ANS"; then
+        warn "Installation cancelled."
+        exit 0
+    fi
+fi
 
 step 3 "$TOTAL_STEPS" "Downloading $ASSET_NAME ($(format_bytes "$ASSET_SIZE"))"
 ARCHIVE_PATH="$TMPDIR/$ASSET_NAME"
@@ -481,11 +624,7 @@ step 4 "$TOTAL_STEPS" "Verifying SHA-256 checksum"
 if [ -n "$SUMS_URL" ]; then
     SUMS_PATH="$TMPDIR/SHA256SUMS.txt"
     SUMS_RC=0
-    if [ -n "$CURL_CFG" ]; then
-        curl -fsSL --max-time 30 -H "Accept: application/octet-stream" -H "X-GitHub-Api-Version: 2022-11-28" -H "User-Agent: zbit-installer" -K "$CURL_CFG" "$SUMS_URL" -o "$SUMS_PATH" 2>"$TMPDIR/curl.err" || SUMS_RC=$?
-    else
-        curl -fsSL --max-time 30 -H "Accept: application/octet-stream" -H "X-GitHub-Api-Version: 2022-11-28" -H "User-Agent: zbit-installer" "$SUMS_URL" -o "$SUMS_PATH" 2>"$TMPDIR/curl.err" || SUMS_RC=$?
-    fi
+    run_with_spinner "Downloading SHA256SUMS.txt..." fetch_sums_cmd "$SUMS_URL" "$SUMS_PATH" "$TMPDIR/curl.err" "$CURL_CFG" || SUMS_RC=$?
     if [ "$SUMS_RC" -ne 0 ]; then
         fail "Failed to download SHA256SUMS.txt for $TAG." \
             "Retry shortly or check token permissions." \
@@ -511,7 +650,7 @@ else
 fi
 
 step 5 "$TOTAL_STEPS" "Extracting & installing"
-if ! tar -xzf "$ARCHIVE_PATH" -C "$TMPDIR" 2>"$TMPDIR/tar.err"; then
+if ! run_with_spinner "Extracting archive & installing..." extract_archive_cmd "$ARCHIVE_PATH" "$TMPDIR" "$TMPDIR/tar.err"; then
     fail "Failed to extract '$ASSET_NAME'." \
         "The downloaded archive may be incomplete; please retry." \
         "$TMPDIR/tar.err"
