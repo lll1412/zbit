@@ -5805,3 +5805,286 @@ test "P2: 36/60/80-col code line completeness, >128 token .plain tail, Markdown 
         try std.testing.expect(h.state.deferred_initial_prompt == null);
     }
 }
+
+test "PR4: authoritative turn_id badges, sticky header, folded turns, and live turn reconciliation with branch gaps" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var h = try TestRenderHarness.init(gpa, io, 92, 24);
+    defer h.deinit();
+
+    const fds = try createTestSocketPair();
+    const server_file: std.Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = true } };
+    defer server_file.close(io);
+    h.client = serve.Client.connectFd(gpa, io, fds[1]);
+    defer h.client.deinit();
+
+    // 1. Hydrate transcript with branch gaps (turns 1, 2, 5, 6) and verify badges + top header + sticky header.
+    const gap_resume =
+        "{\"resumed\":true,\"session_id\":\"s_gap\",\"branch_generation\":2,\"messages\":[" ++
+        "{\"role\":\"user\",\"turn_id\":1,\"name\":\"\",\"content\":\"first branch q\"}," ++
+        "{\"role\":\"assistant\",\"turn_id\":1,\"name\":\"\",\"content\":\"first answer\"}," ++
+        "{\"role\":\"user\",\"turn_id\":2,\"name\":\"\",\"content\":\"second branch q\"}," ++
+        "{\"role\":\"assistant\",\"turn_id\":2,\"name\":\"\",\"content\":\"second answer\"}," ++
+        "{\"role\":\"user\",\"turn_id\":5,\"name\":\"\",\"content\":\"fifth after rewind\"}," ++
+        "{\"role\":\"assistant\",\"turn_id\":5,\"name\":\"\",\"content\":\"line1\\nline2\\nline3\\nline4\\nline5\\nline6\\nline7\\nline8\\nline9\\nline10\\nline11\\nline12\\nline13\\nline14\\nline15\\nline16\\nline17\\nline18\\nline19\\nline20\"}," ++
+        "{\"role\":\"user\",\"turn_id\":6,\"name\":\"\",\"content\":\"sixth latest q\"}," ++
+        "{\"role\":\"assistant\",\"turn_id\":6,\"name\":\"\",\"content\":\"sixth answer\"}" ++
+        "]}";
+    const parsed = try std.json.parseFromSlice(std.json.Value, gpa, gap_resume, .{});
+    defer parsed.deinit();
+    try applySessionResumePayload(gpa, &h.state, &h.client, parsed.value.object);
+
+    try std.testing.expectEqual(@as(usize, 4), h.state.md.turn_starts.items.len);
+    try std.testing.expectEqualSlices(u64, &.{ 1, 2, 5, 6 }, h.state.md.turn_ids.items);
+
+    h.state.turn_fold_override = .off;
+    h.state.auto_scroll = false;
+    h.state.timeline_vp.scroll_offset = 0;
+    try h.render();
+
+    // Top session header reflects authoritative last turn_id (#6), not ordinal count (#4)
+    const hdr_row = try extractRowText(gpa, &h.vx.screen, 0);
+    defer gpa.free(hdr_row);
+    try std.testing.expect(std.mem.indexOf(u8, hdr_row, "Turn #6") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hdr_row, "Turn #4") == null);
+
+    // User card badges show authoritative IDs (1, 2, 5), never synthetic #3
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Turn #1")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Turn #2")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Turn #5")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Turn #3")) == null);
+
+    // Scroll into the middle of Turn #5 -> sticky header displays "Turn #5"
+    const t5_meta = layout.turnMetaAt(&h.state.row_cache, 3); // 3rd visual turn = authoritative Turn #5
+    try std.testing.expectEqual(@as(u64, 5), t5_meta.turn_id);
+    h.state.timeline_vp.scroll_offset = t5_meta.first_row + 3;
+    try h.render();
+    const sticky_row = try extractRowText(gpa, &h.vx.screen, 1);
+    defer gpa.free(sticky_row);
+    try std.testing.expect(std.mem.indexOf(u8, sticky_row, "Turn #5") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sticky_row, "Turn #3") == null);
+
+    // Fold all earlier turns -> folded summary row displays "▸ Turn 5:" (not "▸ Turn 3:")
+    h.state.turn_fold_override = .all;
+    h.state.timeline_vp.scroll_offset = 0;
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ Turn 5:")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "▸ Turn 3:")) == null);
+
+    // Next live prompt starts as Turn #7, and authoritative done.turn_id=9 reconciles badge to Turn #9
+    h.state.turn_fold_override = .off;
+    try sendPromptRpc(gpa, &h.client, "live follow up", &h.state);
+    try std.testing.expectEqual(@as(u64, 7), h.state.md.turn_ids.items[h.state.md.turn_ids.items.len - 1]);
+    try handleRpcEvent(gpa, &h.state, &h.client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"done\",\"turn_id\":9,\"ok\":true}}");
+    try std.testing.expectEqual(@as(u64, 9), h.state.md.turn_ids.items[h.state.md.turn_ids.items.len - 1]);
+    h.state.auto_scroll = true;
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Turn #9")) != null);
+
+    // 2. Tail-sliced transcript starting at Turn #11 after omission notice preserves Turn #11 / #12
+    const sliced_resume =
+        "{\"resumed\":true,\"session_id\":\"s_tail\",\"branch_generation\":0,\"messages\":[" ++
+        "{\"role\":\"system\",\"turn_id\":0,\"name\":\"\",\"content\":\"[20 earlier message(s) omitted from view; full history preserved in WAL]\"}," ++
+        "{\"role\":\"user\",\"turn_id\":11,\"name\":\"\",\"content\":\"eleventh prompt\"}," ++
+        "{\"role\":\"assistant\",\"turn_id\":11,\"name\":\"\",\"content\":\"eleventh reply\"}," ++
+        "{\"role\":\"user\",\"turn_id\":12,\"name\":\"\",\"content\":\"twelfth prompt\"}" ++
+        "]}";
+    const parsed_tail = try std.json.parseFromSlice(std.json.Value, gpa, sliced_resume, .{});
+    defer parsed_tail.deinit();
+    try applySessionResumePayload(gpa, &h.state, &h.client, parsed_tail.value.object);
+    try std.testing.expectEqualSlices(u64, &.{ 11, 12 }, h.state.md.turn_ids.items);
+    h.state.turn_fold_override = .off;
+    h.state.auto_scroll = false;
+    h.state.timeline_vp.scroll_offset = 0;
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Turn #11")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Turn #12")) != null);
+}
+
+test "PR4: deferred startup workspace/files, lazy @ catalog state machine, paste/skill/retry triggers, and coalesced session/list" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. Plain startup: NO workspace/files before @, YES session/list for welcome screen recents
+    {
+        var h = try TestRenderHarness.init(gpa, io, 100, 26);
+        defer h.deinit();
+
+        const fds = try createTestSocketPair();
+        const server_file: std.Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = true } };
+        defer server_file.close(io);
+        h.client = serve.Client.connectFd(gpa, io, fds[1]);
+        defer h.client.deinit();
+
+        try rpc.sendStartupRpcs(gpa, &h.client, &h.state, .{});
+        try std.testing.expectEqual(state_mod.WorkspaceFilesState.unloaded, h.state.workspace_files_state);
+        try std.testing.expect(h.state.req_workspace_files == null);
+        try std.testing.expect(h.state.req_sessions_list != null);
+
+        var rbuf: [8192]u8 = undefined;
+        const sent = readTestNonBlock(fds[0], &rbuf);
+        try std.testing.expect(std.mem.indexOf(u8, sent, "\"method\":\"initialize\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, sent, "\"method\":\"session/subscribe\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, sent, "\"method\":\"session/list\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, sent, "\"method\":\"workspace/files\"") == null);
+
+        // Welcome screen recent sessions render cleanly once session/list responds
+        const sl_resp = try gpa.print(
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"sessions\":[{{\"id\":\"s_recent\",\"path\":\"/tmp/s_recent.wal\",\"title\":\"recent welcome task\",\"turns\":3,\"updated_sec\":1700000000,\"is_current\":false}}]}}}}",
+            .{h.state.req_sessions_list.?},
+        );
+        defer gpa.free(sl_resp);
+        try handleRpcEvent(gpa, &h.state, &h.client, sl_resp);
+        try h.render();
+        try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "recent welcome task")) != null);
+
+        // First bare '@' interaction triggers workspace/files: unloaded -> loading -> loaded
+        try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = '@', .text = "@" });
+        try std.testing.expectEqual(state_mod.WorkspaceFilesState.loading, h.state.workspace_files_state);
+        try std.testing.expect(h.state.req_workspace_files != null);
+        const wf_sent = readTestNonBlock(fds[0], &rbuf);
+        try std.testing.expect(std.mem.indexOf(u8, wf_sent, "\"method\":\"workspace/files\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, wf_sent, "\"query\":\"\"") != null);
+
+        // RPC error transitions loading -> failed, and next '@' edit retries cleanly -> loading -> loaded
+        const wf_err = try gpa.print(
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"error\":{{\"code\":-32603,\"message\":\"scan failed\"}}}}",
+            .{h.state.req_workspace_files.?},
+        );
+        defer gpa.free(wf_err);
+        try handleRpcEvent(gpa, &h.state, &h.client, wf_err);
+        try std.testing.expectEqual(state_mod.WorkspaceFilesState.failed, h.state.workspace_files_state);
+        try std.testing.expect(h.state.req_workspace_files == null);
+
+        try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 's', .text = "s" });
+        try std.testing.expectEqual(state_mod.WorkspaceFilesState.loading, h.state.workspace_files_state);
+        try std.testing.expect(h.state.req_workspace_files != null);
+        const retry_sent = readTestNonBlock(fds[0], &rbuf);
+        try std.testing.expect(std.mem.indexOf(u8, retry_sent, "\"method\":\"workspace/files\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, retry_sent, "\"query\":\"s\"") != null);
+
+        // While "s" is in flight, type "rc" -> newer-query follow-up preserved after response
+        try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 'r', .text = "r" });
+        try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 'c', .text = "c" });
+        try std.testing.expectEqualStrings("", readTestNonBlock(fds[0], &rbuf));
+
+        const wf_ok1 = try gpa.print(
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"files\":[\"src/main.zig\"],\"has_more\":true}}}}",
+            .{h.state.req_workspace_files.?},
+        );
+        defer gpa.free(wf_ok1);
+        try handleRpcEvent(gpa, &h.state, &h.client, wf_ok1);
+        try std.testing.expectEqual(state_mod.WorkspaceFilesState.loading, h.state.workspace_files_state);
+        try std.testing.expect(h.state.req_workspace_files != null);
+        const followup_sent = readTestNonBlock(fds[0], &rbuf);
+        try std.testing.expect(std.mem.indexOf(u8, followup_sent, "\"query\":\"src\"") != null);
+
+        const wf_ok2 = try gpa.print(
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"files\":[\"src/main.zig\"],\"has_more\":false}}}}",
+            .{h.state.req_workspace_files.?},
+        );
+        defer gpa.free(wf_ok2);
+        try handleRpcEvent(gpa, &h.state, &h.client, wf_ok2);
+        try std.testing.expectEqual(state_mod.WorkspaceFilesState.loaded, h.state.workspace_files_state);
+        try std.testing.expect(h.state.req_workspace_files == null);
+    }
+
+    // 2. First @ interaction matching an already-loaded skill STILL triggers workspace/files
+    {
+        var h = try TestRenderHarness.init(gpa, io, 90, 24);
+        defer h.deinit();
+
+        const fds = try createTestSocketPair();
+        const server_file: std.Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = true } };
+        defer server_file.close(io);
+        h.client = serve.Client.connectFd(gpa, io, fds[1]);
+        defer h.client.deinit();
+
+        h.state.req_ext_list = 10;
+        try handleRpcEvent(gpa, &h.state, &h.client, "{\"jsonrpc\":\"2.0\",\"id\":10,\"result\":{\"skills\":[{\"name\":\"demo-skill\",\"description\":\"Demo\"}]}}");
+        try std.testing.expectEqual(state_mod.WorkspaceFilesState.unloaded, h.state.workspace_files_state);
+
+        // Paste "@demo" directly (matches demo-skill locally!) -> must still fire workspace/files
+        try input.handlePastedText(gpa, &h.client, &h.state, "@demo");
+        try std.testing.expectEqual(state_mod.WorkspaceFilesState.loading, h.state.workspace_files_state);
+        try std.testing.expect(h.state.req_workspace_files != null);
+        var rbuf: [4096]u8 = undefined;
+        const sent = readTestNonBlock(fds[0], &rbuf);
+        try std.testing.expect(std.mem.indexOf(u8, sent, "\"method\":\"workspace/files\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, sent, "\"query\":\"demo\"") != null);
+    }
+
+    // 3. Startup with --resume skips eager workspace/files AND startup session/list,
+    //    and applySessionResumePayload skips duplicate session/list unless /resume picker is open.
+    {
+        var h = try TestRenderHarness.init(gpa, io, 90, 24);
+        defer h.deinit();
+
+        const fds = try createTestSocketPair();
+        const server_file: std.Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = true } };
+        defer server_file.close(io);
+        h.client = serve.Client.connectFd(gpa, io, fds[1]);
+        defer h.client.deinit();
+
+        try rpc.sendStartupRpcs(gpa, &h.client, &h.state, .{ .initial_resume_target = "s_prev" });
+        var rbuf: [8192]u8 = undefined;
+        const sent1 = readTestNonBlock(fds[0], &rbuf);
+        try std.testing.expect(std.mem.indexOf(u8, sent1, "\"method\":\"session/resume\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, sent1, "\"method\":\"workspace/files\"") == null);
+        try std.testing.expect(std.mem.indexOf(u8, sent1, "\"method\":\"session/list\"") == null);
+        try std.testing.expect(h.state.req_sessions_list == null);
+
+        // Resume response completes -> NO redundant session/list fired (welcome is hidden, /resume closed)
+        const resume_ok = try gpa.print(
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"resumed\":true,\"session_id\":\"s_prev\",\"branch_generation\":0,\"messages\":[{{\"role\":\"user\",\"turn_id\":1,\"content\":\"hello\"}}]}}}}",
+            .{h.state.req_session_resume.?},
+        );
+        defer gpa.free(resume_ok);
+        try handleRpcEvent(gpa, &h.state, &h.client, resume_ok);
+        const sent2 = readTestNonBlock(fds[0], &rbuf);
+        try std.testing.expect(std.mem.indexOf(u8, sent2, "\"method\":\"session/context_stats\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, sent2, "\"method\":\"session/list\"") == null);
+        try std.testing.expect(h.state.req_sessions_list == null);
+
+        // Opening /resume picker fetches fresh session/list and coalesces duplicate requests while in flight
+        try executeSlashCommand(gpa, &h.vx, &h.out.writer, &h.client, &h.state, resolveSlashCommand("/resume").?);
+        try std.testing.expect(h.state.req_sessions_list != null);
+        const first_sl_id = h.state.req_sessions_list.?;
+        const sent3 = readTestNonBlock(fds[0], &rbuf);
+        try std.testing.expect(std.mem.indexOf(u8, sent3, "\"method\":\"session/list\"") != null);
+
+        // Duplicate trigger while in flight is coalesced (same req id, no second wire request)
+        rpc.sendSessionsListRpc(&h.client, &h.state);
+        try std.testing.expectEqual(first_sl_id, h.state.req_sessions_list.?);
+        try std.testing.expectEqualStrings("", readTestNonBlock(fds[0], &rbuf));
+
+        // Error clears req_sessions_list so subsequent open refreshes cleanly
+        const sl_err = try gpa.print(
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"error\":{{\"code\":-32603,\"message\":\"list failed\"}}}}",
+            .{first_sl_id},
+        );
+        defer gpa.free(sl_err);
+        try handleRpcEvent(gpa, &h.state, &h.client, sl_err);
+        try std.testing.expect(h.state.req_sessions_list == null);
+    }
+
+    // 4. Startup with initial_prompt also skips eager workspace/files and startup session/list
+    {
+        var h = try TestRenderHarness.init(gpa, io, 90, 24);
+        defer h.deinit();
+
+        const fds = try createTestSocketPair();
+        const server_file: std.Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = true } };
+        defer server_file.close(io);
+        h.client = serve.Client.connectFd(gpa, io, fds[1]);
+        defer h.client.deinit();
+
+        try rpc.sendStartupRpcs(gpa, &h.client, &h.state, .{ .initial_prompt = "run tests" });
+        var rbuf: [8192]u8 = undefined;
+        const sent = readTestNonBlock(fds[0], &rbuf);
+        try std.testing.expect(std.mem.indexOf(u8, sent, "\"method\":\"turn/send\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, sent, "\"method\":\"workspace/files\"") == null);
+        try std.testing.expect(std.mem.indexOf(u8, sent, "\"method\":\"session/list\"") == null);
+    }
+}

@@ -3009,57 +3009,182 @@ fn findTurnUserPrompt(history: []const HistoryEntry, turn_idx: u32) []const u8 {
     return "";
 }
 
-fn writeTranscriptMessagesJson(history: []const HistoryEntry, writer: *std.Io.Writer) !void {
-    // 限制单次恢复回传大小不超过 4 MiB：从末尾向前纳入完整历史，超出时保留尾部并在首条补省略提示（完整记录仍在 WAL）
-    var start_idx: usize = history.len;
-    var acc_bytes: usize = 512;
-    while (start_idx > 0) {
-        const e = history[start_idx - 1];
-        if (e.kind == .system_note) {
-            start_idx -= 1;
-            continue;
+fn encodedJsonByteLen(b: u8) usize {
+    return switch (b) {
+        '\\', '"', 0x08, 0x0C, '\n', '\r', '\t' => 2,
+        0x00...0x07, 0x0B, 0x0E...0x1F => 6,
+        else => 1,
+    };
+}
+
+fn fitUtf8PrefixToJsonBudget(s: []const u8, max_encoded_bytes: usize) usize {
+    var i: usize = 0;
+    var enc_bytes: usize = 0;
+    while (i < s.len) {
+        const cp_len: usize = std.unicode.utf8ByteSequenceLength(s[i]) catch 1;
+        const seq_end: usize = if (cp_len > 1 and i + cp_len <= s.len and
+            std.unicode.utf8ValidateSlice(s[i .. i + cp_len]))
+            i + cp_len
+        else
+            i + 1;
+        var seq_enc: usize = 0;
+        for (s[i..seq_end]) |cb| {
+            seq_enc += encodedJsonByteLen(cb);
         }
-        const est_row_bytes = e.content.len + e.tool_name.len + e.tool_args_summary.len + 96;
-        if (start_idx < history.len and acc_bytes + est_row_bytes > Session.max_export_transcript_bytes) {
+        if (enc_bytes + seq_enc > max_encoded_bytes) break;
+        enc_bytes += seq_enc;
+        i = seq_end;
+    }
+    return i;
+}
+
+fn writeOmissionNoticeJson(omitted_count: usize, writer: *std.Io.Writer) !void {
+    try writer.print(
+        "{{\"role\":\"system\",\"turn_id\":0,\"name\":\"\",\"content\":\"[{d} earlier message(s) omitted from view; full history preserved in WAL]\"}}",
+        .{omitted_count},
+    );
+}
+
+fn measureOmissionNoticeJson(omitted_count: usize) usize {
+    var discard_buf: [256]u8 = undefined;
+    var disc: std.Io.Writer.Discarding = .init(&discard_buf);
+    writeOmissionNoticeJson(omitted_count, &disc.writer) catch unreachable;
+    return @intCast(disc.fullCount());
+}
+
+fn writeTranscriptEntryJson(
+    e: HistoryEntry,
+    args_summary: []const u8,
+    content_prefix: []const u8,
+    content_suffix: []const u8,
+    writer: *std.Io.Writer,
+) !void {
+    const role_s: []const u8 = switch (e.kind) {
+        .user => "user",
+        .assistant => "assistant",
+        .tool_result => "tool",
+        .system_note => "system",
+    };
+    try writer.writeAll("{\"role\":");
+    try std.json.Stringify.encodeJsonString(role_s, .{}, writer);
+    try writer.print(",\"turn_id\":{d}", .{e.turn_id});
+    try writer.writeAll(",\"name\":");
+    try std.json.Stringify.encodeJsonString(e.tool_name, .{}, writer);
+    if (args_summary.len > 0) {
+        try writer.writeAll(",\"args_summary\":");
+        try std.json.Stringify.encodeJsonString(args_summary, .{}, writer);
+    }
+    if (e.kind == .tool_result) {
+        try writer.print(",\"is_error\":{}", .{e.tool_is_error});
+    }
+    try writer.writeAll(",\"content\":\"");
+    try std.json.Stringify.encodeJsonStringChars(content_prefix, .{}, writer);
+    if (content_suffix.len > 0) {
+        try std.json.Stringify.encodeJsonStringChars(content_suffix, .{}, writer);
+    }
+    try writer.writeAll("\"}");
+}
+
+fn measureTranscriptEntryJson(
+    e: HistoryEntry,
+    args_summary: []const u8,
+    content_prefix: []const u8,
+    content_suffix: []const u8,
+) usize {
+    var discard_buf: [256]u8 = undefined;
+    var disc: std.Io.Writer.Discarding = .init(&discard_buf);
+    writeTranscriptEntryJson(e, args_summary, content_prefix, content_suffix, &disc.writer) catch unreachable;
+    return @intCast(disc.fullCount());
+}
+
+fn writeTranscriptMessagesJson(history: []const HistoryEntry, writer: *std.Io.Writer) !void {
+    try writeTranscriptMessagesJsonWithBudget(history, Session.max_export_transcript_bytes, writer);
+}
+
+fn writeTranscriptMessagesJsonWithBudget(
+    history: []const HistoryEntry,
+    max_bytes: usize,
+    writer: *std.Io.Writer,
+) !void {
+    const trunc_suffix = "\n...[truncated; full message preserved in WAL]";
+    // 精确按 JSON 编码后字节数限制单次恢复回传 <= max_bytes（默认 4 MiB，远低于 16 MiB RPC 帧上限）：
+    // 从末尾向前纳入完整消息；若单条最新消息本身超出预算，按 UTF-8 码点与转义后字节边界安全截断。
+    var total_visible: usize = 0;
+    for (history) |e| {
+        if (e.kind != .system_note) total_visible += 1;
+    }
+
+    var start_idx: usize = history.len;
+    var included_count: usize = 0;
+    var included_bytes: usize = 0;
+    var truncate_single_idx: ?usize = null;
+
+    var scan: usize = history.len;
+    while (scan > 0) {
+        scan -= 1;
+        const e = history[scan];
+        if (e.kind == .system_note) continue;
+
+        const entry_bytes = measureTranscriptEntryJson(e, e.tool_args_summary, e.content, "");
+        const omitted_if_included = total_visible - (included_count + 1);
+        const omission_bytes: usize = if (omitted_if_included > 0)
+            measureOmissionNoticeJson(omitted_if_included) + 1
+        else
+            0;
+        const comma_bytes: usize = if (included_count > 0) 1 else 0;
+        const projected = 2 + omission_bytes + included_bytes + comma_bytes + entry_bytes;
+        if (projected <= max_bytes) {
+            included_bytes += comma_bytes + entry_bytes;
+            included_count += 1;
+            start_idx = scan;
+        } else if (included_count > 0) {
+            break;
+        } else {
+            // Single newest visible message alone exceeds max_bytes: include it truncated safely.
+            included_count = 1;
+            start_idx = scan;
+            truncate_single_idx = scan;
             break;
         }
-        acc_bytes += est_row_bytes;
-        start_idx -= 1;
     }
 
     try writer.writeByte('[');
     var wrote_any = false;
-    if (start_idx > 0) {
-        try writer.print(
-            "{{\"role\":\"system\",\"name\":\"\",\"content\":\"[{d} earlier message(s) omitted from view; full history preserved in WAL]\"}}",
-            .{start_idx},
-        );
+    const omitted_visible = total_visible - included_count;
+    const omission_overhead: usize = if (omitted_visible > 0) measureOmissionNoticeJson(omitted_visible) + 1 else 0;
+    if (omitted_visible > 0) {
+        try writeOmissionNoticeJson(omitted_visible, writer);
         wrote_any = true;
     }
-    for (history[start_idx..]) |e| {
+
+    for (history[start_idx..], start_idx..) |e, idx| {
         if (e.kind == .system_note) continue;
         if (wrote_any) try writer.writeByte(',');
         wrote_any = true;
-        const role_s: []const u8 = switch (e.kind) {
-            .user => "user",
-            .assistant => "assistant",
-            .tool_result => "tool",
-            .system_note => "system",
-        };
-        try writer.writeAll("{\"role\":");
-        try std.json.Stringify.encodeJsonString(role_s, .{}, writer);
-        try writer.writeAll(",\"name\":");
-        try std.json.Stringify.encodeJsonString(e.tool_name, .{}, writer);
-        if (e.tool_args_summary.len > 0) {
-            try writer.writeAll(",\"args_summary\":");
-            try std.json.Stringify.encodeJsonString(e.tool_args_summary, .{}, writer);
+
+        if (truncate_single_idx != null and truncate_single_idx.? == idx) {
+            const fixed_overhead = 2 + omission_overhead;
+            var args_slice = e.tool_args_summary;
+            var suffix: []const u8 = trunc_suffix;
+            var shell_bytes = measureTranscriptEntryJson(e, args_slice, "", suffix);
+            if (fixed_overhead + shell_bytes > max_bytes) {
+                args_slice = "";
+                shell_bytes = measureTranscriptEntryJson(e, args_slice, "", suffix);
+            }
+            if (fixed_overhead + shell_bytes > max_bytes) {
+                suffix = "...";
+                shell_bytes = measureTranscriptEntryJson(e, args_slice, "", suffix);
+            }
+            if (fixed_overhead + shell_bytes > max_bytes) {
+                suffix = "";
+                shell_bytes = measureTranscriptEntryJson(e, args_slice, "", suffix);
+            }
+            const avail_content_encoded = max_bytes -| (fixed_overhead + shell_bytes);
+            const cut = fitUtf8PrefixToJsonBudget(e.content, avail_content_encoded);
+            try writeTranscriptEntryJson(e, args_slice, e.content[0..cut], suffix, writer);
+        } else {
+            try writeTranscriptEntryJson(e, e.tool_args_summary, e.content, "", writer);
         }
-        if (e.kind == .tool_result) {
-            try writer.print(",\"is_error\":{}", .{e.tool_is_error});
-        }
-        try writer.writeAll(",\"content\":");
-        try std.json.Stringify.encodeJsonString(e.content, .{}, writer);
-        try writer.writeByte('}');
     }
     try writer.writeByte(']');
 }
@@ -8632,4 +8757,152 @@ test "P0-03 P0-05 P1-12: SessionBusy non-blocking tryLock, config snapshot isola
     const cfg_json = try sess.exportConfigJson(gpa);
     defer gpa.free(cfg_json);
     try std.testing.expect(std.mem.indexOf(u8, cfg_json, "\"model\":\"mock-b\"") != null);
+}
+
+test "writeTranscriptMessagesJson: exact encoded byte budget for control chars, UTF-8 safe truncation, and authoritative turn_id" {
+    const gpa = std.testing.allocator;
+
+    // 1. Control-char 6x expansion: a 3.2 MB \x01 payload encodes to ~19.2 MB JSON (> 16 MiB RPC limit).
+    //    Exact encoded-byte budgeting must omit it when a newer message exists and stay strictly <= 4 MiB.
+    {
+        const ctrl_payload = try gpa.alloc(u8, 3_200_000);
+        defer gpa.free(ctrl_payload);
+        @memset(ctrl_payload, 0x01);
+
+        const hist = [_]HistoryEntry{
+            .{
+                .turn_id = 1,
+                .step_idx = 0,
+                .kind = .tool_result,
+                .role = @constCast("tool"),
+                .tool_name = @constCast("bash"),
+                .content = ctrl_payload,
+            },
+            .{
+                .turn_id = 5,
+                .step_idx = 0,
+                .kind = .user,
+                .role = @constCast("user"),
+                .content = @constCast("after gap"),
+            },
+        };
+
+        var w: std.Io.Writer.Allocating = .init(gpa);
+        defer w.deinit();
+        try writeTranscriptMessagesJson(&hist, &w.writer);
+        const out = w.written();
+        try std.testing.expect(out.len <= Session.max_export_transcript_bytes);
+        try std.testing.expect(out.len < 1024);
+
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, out, .{});
+        defer parsed.deinit();
+        const arr = parsed.value.array.items;
+        try std.testing.expectEqual(@as(usize, 2), arr.len);
+        try std.testing.expectEqualStrings("system", arr[0].object.get("role").?.string);
+        try std.testing.expectEqual(@as(i64, 0), arr[0].object.get("turn_id").?.integer);
+        try std.testing.expect(std.mem.indexOf(u8, arr[0].object.get("content").?.string, "1 earlier message(s) omitted") != null);
+        try std.testing.expectEqualStrings("user", arr[1].object.get("role").?.string);
+        try std.testing.expectEqual(@as(i64, 5), arr[1].object.get("turn_id").?.integer);
+        try std.testing.expectEqualStrings("after gap", arr[1].object.get("content").?.string);
+    }
+
+    // 2. Single oversized control-char message alone must truncate strictly <= 4 MiB and remain valid JSON & UTF-8.
+    {
+        const ctrl_payload = try gpa.alloc(u8, 3_200_000);
+        defer gpa.free(ctrl_payload);
+        @memset(ctrl_payload, 0x01);
+
+        const hist = [_]HistoryEntry{
+            .{
+                .turn_id = 7,
+                .step_idx = 0,
+                .kind = .assistant,
+                .role = @constCast("assistant"),
+                .content = ctrl_payload,
+            },
+        };
+
+        var w: std.Io.Writer.Allocating = .init(gpa);
+        defer w.deinit();
+        try writeTranscriptMessagesJson(&hist, &w.writer);
+        const out = w.written();
+        try std.testing.expect(out.len <= Session.max_export_transcript_bytes);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(out));
+
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, out, .{});
+        defer parsed.deinit();
+        const arr = parsed.value.array.items;
+        try std.testing.expectEqual(@as(usize, 1), arr.len);
+        try std.testing.expectEqual(@as(i64, 7), arr[0].object.get("turn_id").?.integer);
+        const content = arr[0].object.get("content").?.string;
+        try std.testing.expect(std.unicode.utf8ValidateSlice(content));
+        try std.testing.expect(std.mem.endsWith(u8, content, "...[truncated; full message preserved in WAL]"));
+    }
+
+    // 3. UTF-8 multi-byte (CJK 3-byte + emoji 4-byte) + control-char truncation boundary sweep.
+    {
+        var mixed_buf: std.ArrayList(u8) = .empty;
+        defer mixed_buf.deinit(gpa);
+        for (0..12) |_| {
+            try mixed_buf.appendSlice(gpa, "中文测试🚀\x01\"\\你好世界🎉\x02再见测试🔥");
+        }
+        const hist = [_]HistoryEntry{
+            .{
+                .turn_id = 1,
+                .step_idx = 0,
+                .kind = .user,
+                .role = @constCast("user"),
+                .content = @constCast("earlier"),
+            },
+            .{
+                .turn_id = 6,
+                .step_idx = 0,
+                .kind = .assistant,
+                .role = @constCast("assistant"),
+                .content = mixed_buf.items,
+            },
+        };
+
+        var budget: usize = 240;
+        while (budget <= 290) : (budget += 1) {
+            var w: std.Io.Writer.Allocating = .init(gpa);
+            defer w.deinit();
+            try writeTranscriptMessagesJsonWithBudget(&hist, budget, &w.writer);
+            const out = w.written();
+            try std.testing.expect(out.len <= budget);
+            try std.testing.expect(std.unicode.utf8ValidateSlice(out));
+
+            const parsed = try std.json.parseFromSlice(std.json.Value, gpa, out, .{});
+            defer parsed.deinit();
+            const arr = parsed.value.array.items;
+            try std.testing.expectEqual(@as(usize, 2), arr.len);
+            try std.testing.expectEqual(@as(i64, 6), arr[1].object.get("turn_id").?.integer);
+            const decoded = arr[1].object.get("content").?.string;
+            try std.testing.expect(std.unicode.utf8ValidateSlice(decoded));
+            try std.testing.expect(std.mem.endsWith(u8, decoded, "...[truncated; full message preserved in WAL]"));
+        }
+    }
+
+    // 4. Authoritative turn_id preserved with branch gaps (1, 2, 5, 6).
+    {
+        const hist = [_]HistoryEntry{
+            .{ .turn_id = 1, .step_idx = 0, .kind = .user, .role = @constCast("user"), .content = @constCast("q1") },
+            .{ .turn_id = 1, .step_idx = 0, .kind = .assistant, .role = @constCast("assistant"), .content = @constCast("a1") },
+            .{ .turn_id = 2, .step_idx = 0, .kind = .user, .role = @constCast("user"), .content = @constCast("q2") },
+            .{ .turn_id = 5, .step_idx = 0, .kind = .user, .role = @constCast("user"), .content = @constCast("q5") },
+            .{ .turn_id = 6, .step_idx = 0, .kind = .user, .role = @constCast("user"), .content = @constCast("q6") },
+        };
+        var w: std.Io.Writer.Allocating = .init(gpa);
+        defer w.deinit();
+        try writeTranscriptMessagesJson(&hist, &w.writer);
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, w.written(), .{});
+        defer parsed.deinit();
+        const arr = parsed.value.array.items;
+        try std.testing.expectEqual(@as(usize, 5), arr.len);
+        try std.testing.expectEqual(@as(i64, 1), arr[0].object.get("turn_id").?.integer);
+        try std.testing.expectEqual(@as(i64, 1), arr[1].object.get("turn_id").?.integer);
+        try std.testing.expectEqual(@as(i64, 2), arr[2].object.get("turn_id").?.integer);
+        try std.testing.expectEqual(@as(i64, 5), arr[3].object.get("turn_id").?.integer);
+        try std.testing.expectEqual(@as(i64, 6), arr[4].object.get("turn_id").?.integer);
+    }
 }

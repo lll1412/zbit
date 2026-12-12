@@ -1301,6 +1301,7 @@ fn handleKeyPressInner(
             comp.adjustAcceptedAtSpans(&state.accepted_at_spans, state.cursor, removed_len, 0);
             state.history_idx = null;
             state.at_popup_dismissed = false;
+            maybeRefreshAtWorkspaceFiles(l0, client, state);
         }
         return;
     }
@@ -1370,6 +1371,7 @@ fn handleKeyPressInner(
             }
         }
         state.cursor = comp.pasteMarkerJump(state.composer.items, state.cursor, true) orelse next_p;
+        maybeRefreshAtWorkspaceFiles(l0, client, state);
         return;
     }
     if (key.matches(vaxis.Key.right, .{}) and state.cursor < state.composer.items.len) {
@@ -1384,6 +1386,7 @@ fn handleKeyPressInner(
             }
         }
         state.cursor = comp.pasteMarkerJump(state.composer.items, state.cursor, false) orelse next_p;
+        maybeRefreshAtWorkspaceFiles(l0, client, state);
         return;
     }
     if (key.matches(vaxis.Key.page_up, .{})) {
@@ -1913,14 +1916,31 @@ fn tryExecuteCustomSlashCommand(l0: std.mem.Allocator, client: *serve.Client, st
     return true;
 }
 
-fn maybeRefreshAtWorkspaceFiles(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState) void {
+pub fn handlePastedText(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState, raw_txt: []const u8) !void {
+    try state_mod.insertPastedText(l0, state, raw_txt);
+    if (findActiveSlashArgContext(state.composer.items)) |ctx| {
+        if (ctx.cmd_id == .resume_cmd and (ctx.query.len == 0 or state.sessions.items.len == 0)) {
+            sendSessionsListRpc(client, state);
+        }
+    }
+    maybeRefreshAtWorkspaceFiles(l0, client, state);
+}
+
+pub fn maybeRefreshAtWorkspaceFiles(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState) void {
     if (isSlashPopupOpen(state) or state.isModalOpen() or state.queue.focused) return;
     const at_q = findActiveAtQuery(state.composer.items, state.cursor) orelse return;
     if (!std.mem.eql(u8, at_q.query, state.atLatestQuery())) {
         state.setAtLatestQuery(at_q.query);
         state.at_query_gen +%= 1;
     }
-    if (state.req_workspace_files != null) return;
+    if (state.req_workspace_files != null or state.workspace_files_state == .loading) return;
+
+    // Initial lazy load or retry after failure always fires regardless of local skill hits.
+    if (state.workspace_files_state != .loaded) {
+        sendWorkspaceFilesRpc(l0, client, state, at_q.query) catch {};
+        return;
+    }
+
     if (at_q.query.len == 0) {
         if (state.lastFileQuery().len > 0) {
             sendWorkspaceFilesRpc(l0, client, state, "") catch {};
@@ -1928,9 +1948,10 @@ fn maybeRefreshAtWorkspaceFiles(l0: std.mem.Allocator, client: *serve.Client, st
         return;
     }
     if (std.mem.eql(u8, at_q.query, state.lastFileQuery())) return;
+    if (state.lastFileQuery().len == 0 and !state.workspace_files_capped) return;
     var tmp: [1]usize = undefined;
     const local_hits = filterAtCandidates(state.at_candidates.items, at_q.query, &tmp);
-    if (state.workspace_files_capped or local_hits == 0) {
+    if (state.workspace_files_capped or state.lastFileQuery().len > 0 or local_hits == 0) {
         sendWorkspaceFilesRpc(l0, client, state, at_q.query) catch {};
     }
 }

@@ -668,7 +668,7 @@ pub const Client = struct {
     io: std.Io,
     l0: std.mem.Allocator,
     file: std.Io.File,
-    read_buf: std.ArrayList(u8) = .empty,
+    reader: NdjsonFrameReader = .{},
     next_id: u64 = 1,
 
     pub fn connectFd(l0: std.mem.Allocator, io: std.Io, fd: std.posix.fd_t) Client {
@@ -686,7 +686,7 @@ pub const Client = struct {
     }
 
     pub fn deinit(self: *Client) void {
-        self.read_buf.deinit(self.l0);
+        self.reader.deinit(self.l0);
         self.file.close(self.io);
     }
 
@@ -706,30 +706,8 @@ pub const Client = struct {
 
     /// 阻塞读取下一条 NDJSON RPC 帧；EOF 返回 null。
     pub fn pollMessage(self: *Client) !?RpcMessage {
-        var chunk: [16 * 1024]u8 = undefined;
-        while (true) {
-            if (std.mem.indexOfScalar(u8, self.read_buf.items, '\n')) |nl| {
-                const line = std.mem.trimEnd(u8, self.read_buf.items[0..nl], "\r");
-                const owned = try self.l0.dupe(u8, line);
-                const rem = self.read_buf.items.len - (nl + 1);
-                if (rem > 0) std.mem.copyForwards(u8, self.read_buf.items[0..rem], self.read_buf.items[nl + 1 ..]);
-                self.read_buf.shrinkRetainingCapacity(rem);
-                if (owned.len == 0) {
-                    self.l0.free(owned);
-                    continue;
-                }
-                return RpcMessage{ .raw_json = owned };
-            }
-            if (self.read_buf.items.len >= max_rpc_line_bytes) return error.RpcLineTooLarge;
-            var iov = [_][]u8{&chunk};
-            const n = self.file.readStreaming(self.io, &iov) catch |err| switch (err) {
-                error.EndOfStream => return null,
-                else => return err,
-            };
-            if (n == 0) return null;
-            if (self.read_buf.items.len + n > max_rpc_line_bytes) return error.RpcLineTooLarge;
-            try self.read_buf.appendSlice(self.l0, chunk[0..n]);
-        }
+        const owned = (try self.reader.nextLine(self.io, self.l0, self.file)) orelse return null;
+        return RpcMessage{ .raw_json = owned };
     }
 
     pub fn freeMessage(self: *const Client, msg: RpcMessage) void {
@@ -2026,6 +2004,104 @@ fn trySpawnAsyncModelsRefresh(
     return true;
 }
 
+/// Linear O(N) NDJSON frame reader: scans each unread byte at most once and enforces
+/// `max_line_bytes` per individual frame (so adjacent valid frames sharing a read chunk
+/// never trigger false RpcLineTooLarge rejections).
+const NdjsonFrameReader = struct {
+    const shrink_threshold_bytes: usize = 256 * 1024;
+
+    buf: std.ArrayList(u8) = .empty,
+    head: usize = 0,
+    scan_pos: usize = 0,
+    max_line_bytes: usize = Client.max_rpc_line_bytes,
+    bytes_scanned: usize = 0,
+
+    fn deinit(self: *NdjsonFrameReader, alloc: std.mem.Allocator) void {
+        self.buf.deinit(alloc);
+    }
+
+    fn compactIfNeeded(self: *NdjsonFrameReader, alloc: std.mem.Allocator) void {
+        if (self.head == 0) return;
+        const rem = self.buf.items.len - self.head;
+        if (rem == 0) {
+            if (self.buf.capacity > shrink_threshold_bytes) {
+                self.buf.clearAndFree(alloc);
+            } else {
+                self.buf.clearRetainingCapacity();
+            }
+            self.head = 0;
+            self.scan_pos = 0;
+            return;
+        }
+        if (self.head >= 64 * 1024 or self.head * 2 >= self.buf.items.len) {
+            std.mem.copyForwards(u8, self.buf.items[0..rem], self.buf.items[self.head..]);
+            self.buf.shrinkRetainingCapacity(rem);
+            self.scan_pos -= self.head;
+            self.head = 0;
+        }
+    }
+
+    fn extractFrameAt(self: *NdjsonFrameReader, alloc: std.mem.Allocator, nl: usize) !?[]u8 {
+        const frame_len = nl - self.head;
+        if (frame_len > self.max_line_bytes) return error.RpcLineTooLarge;
+        const line = std.mem.trimEnd(u8, self.buf.items[self.head..nl], "\r");
+        if (line.len == 0) {
+            self.head = nl + 1;
+            self.scan_pos = self.head;
+            self.compactIfNeeded(alloc);
+            return null;
+        }
+        const owned = try alloc.dupe(u8, line);
+        self.head = nl + 1;
+        self.scan_pos = self.head;
+        self.compactIfNeeded(alloc);
+        return owned;
+    }
+
+    fn nextLine(self: *NdjsonFrameReader, io: std.Io, alloc: std.mem.Allocator, file: std.Io.File) !?[]u8 {
+        var chunk: [16 * 1024]u8 = undefined;
+        while (true) {
+            if (self.scan_pos < self.buf.items.len) {
+                const slice = self.buf.items[self.scan_pos..];
+                if (std.mem.indexOfScalar(u8, slice, '\n')) |rel_nl| {
+                    self.bytes_scanned += rel_nl + 1;
+                    const nl = self.scan_pos + rel_nl;
+                    if (try self.extractFrameAt(alloc, nl)) |owned| return owned;
+                    continue;
+                }
+                self.bytes_scanned += slice.len;
+                self.scan_pos = self.buf.items.len;
+            }
+
+            const cur_line_len = self.buf.items.len - self.head;
+            if (cur_line_len > self.max_line_bytes) return error.RpcLineTooLarge;
+            self.compactIfNeeded(alloc);
+
+            var iov = [_][]u8{&chunk};
+            const n = file.readStreaming(io, &iov) catch |err| switch (err) {
+                error.EndOfStream => return null,
+                else => return err,
+            };
+            if (n == 0) return null;
+
+            const read_slice = chunk[0..n];
+            if (std.mem.indexOfScalar(u8, read_slice, '\n')) |nl_in_chunk| {
+                self.bytes_scanned += nl_in_chunk + 1;
+                if (cur_line_len + nl_in_chunk > self.max_line_bytes) return error.RpcLineTooLarge;
+                const nl = self.buf.items.len + nl_in_chunk;
+                try self.buf.appendSlice(alloc, read_slice);
+                if (try self.extractFrameAt(alloc, nl)) |owned| return owned;
+                continue;
+            }
+
+            self.bytes_scanned += n;
+            if (cur_line_len + n > self.max_line_bytes) return error.RpcLineTooLarge;
+            try self.buf.appendSlice(alloc, read_slice);
+            self.scan_pos = self.buf.items.len;
+        }
+    }
+};
+
 fn serverReaderTask(
     io: std.Io,
     l0: std.mem.Allocator,
@@ -2050,41 +2126,25 @@ fn serverReaderTask(
         .role = role,
     };
 
-    var buf: std.ArrayList(u8) = .empty;
-    defer buf.deinit(l0);
-    var chunk: [16 * 1024]u8 = undefined;
+    var reader: NdjsonFrameReader = .{};
+    defer reader.deinit(l0);
 
     while (!stop_flag.load(.acquire)) {
-        if (std.mem.indexOfScalar(u8, buf.items, '\n')) |nl| {
-            const line = std.mem.trimEnd(u8, buf.items[0..nl], "\r");
-            const copy = l0.dupe(u8, line) catch return;
-            defer l0.free(copy);
+        const copy = (reader.nextLine(io, l0, in_file) catch return) orelse return;
+        defer l0.free(copy);
 
-            const rem = buf.items.len - (nl + 1);
-            if (rem > 0) std.mem.copyForwards(u8, buf.items[0..rem], buf.items[nl + 1 ..]);
-            buf.shrinkRetainingCapacity(rem);
-
-            if (copy.len == 0) continue;
-            if (trySpawnAsyncModelsRefresh(io, l0, session, hub, role, out_file, write_mutex, stop_flag, &refresh_group, copy) catch false) {
-                continue;
-            }
-            const res = dispatcher.dispatchLine(l0, copy) catch |err| {
-                const err_frame = formatRpcError(l0, extractLooseRpcId(copy), RpcErrorCode.internal_error, @errorName(err)) catch return;
-                defer l0.free(err_frame);
-                writeFrameLocked(io, out_file, write_mutex, err_frame) catch return;
-                continue;
-            };
-            defer l0.free(res.response_json);
-            writeFrameLocked(io, out_file, write_mutex, res.response_json) catch return;
-            if (res.should_stop) return;
+        if (trySpawnAsyncModelsRefresh(io, l0, session, hub, role, out_file, write_mutex, stop_flag, &refresh_group, copy) catch false) {
             continue;
         }
-        if (buf.items.len >= Client.max_rpc_line_bytes) return;
-        var iov = [_][]u8{&chunk};
-        const n = in_file.readStreaming(io, &iov) catch return;
-        if (n == 0) return;
-        if (buf.items.len + n > Client.max_rpc_line_bytes) return;
-        buf.appendSlice(l0, chunk[0..n]) catch return;
+        const res = dispatcher.dispatchLine(l0, copy) catch |err| {
+            const err_frame = formatRpcError(l0, extractLooseRpcId(copy), RpcErrorCode.internal_error, @errorName(err)) catch return;
+            defer l0.free(err_frame);
+            writeFrameLocked(io, out_file, write_mutex, err_frame) catch return;
+            continue;
+        };
+        defer l0.free(res.response_json);
+        writeFrameLocked(io, out_file, write_mutex, res.response_json) catch return;
+        if (res.should_stop) return;
     }
 }
 
@@ -3591,4 +3651,134 @@ test "P1-22: models/refresh runs off-reader without starving subsequent RPC requ
 
     _ = try client.request("session/close", "{}");
     try group.await(io);
+}
+
+test "NdjsonFrameReader: O(N) fragmented scanning, adjacent multi-frame cap safety, and oversized frame rejection" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    // 1. Adjacent valid frames whose aggregate exceeds max_line_bytes must NOT be falsely rejected,
+    //    and an exact-cap frame followed immediately by another valid frame must both succeed.
+    {
+        const pair = try net.UnixSocketPair.create();
+        const wr_file: std.Io.File = .{ .handle = pair.server_fd, .flags = .{ .nonblocking = false } };
+        const rd_file: std.Io.File = .{ .handle = pair.client_fd, .flags = .{ .nonblocking = false } };
+        defer rd_file.close(io);
+
+        var reader: NdjsonFrameReader = .{ .max_line_bytes = 64 };
+        defer reader.deinit(gpa);
+
+        const f1: [50]u8 = @splat('a');
+        const f2: [50]u8 = @splat('b');
+        const f_exact: [64]u8 = @splat('c');
+        const f_after = "{\"ok\":true}";
+        var payload_w: std.Io.Writer.Allocating = .init(gpa);
+        defer payload_w.deinit();
+        try payload_w.writer.writeAll(&f1);
+        try payload_w.writer.writeAll("\n");
+        try payload_w.writer.writeAll(&f2);
+        try payload_w.writer.writeAll("\r\n\n");
+        try payload_w.writer.writeAll(&f_exact);
+        try payload_w.writer.writeAll("\n");
+        try payload_w.writer.writeAll(f_after);
+        try payload_w.writer.writeAll("\n");
+        const payload = payload_w.written();
+        try wr_file.writeStreamingAll(io, payload);
+        wr_file.close(io);
+
+        const r1 = (try reader.nextLine(io, gpa, rd_file)).?;
+        defer gpa.free(r1);
+        try std.testing.expectEqualStrings(&f1, r1);
+
+        const r2 = (try reader.nextLine(io, gpa, rd_file)).?;
+        defer gpa.free(r2);
+        try std.testing.expectEqualStrings(&f2, r2);
+
+        const r3 = (try reader.nextLine(io, gpa, rd_file)).?;
+        defer gpa.free(r3);
+        try std.testing.expectEqualStrings(&f_exact, r3);
+
+        const r4 = (try reader.nextLine(io, gpa, rd_file)).?;
+        defer gpa.free(r4);
+        try std.testing.expectEqualStrings(f_after, r4);
+
+        try std.testing.expect((try reader.nextLine(io, gpa, rd_file)) == null);
+        try std.testing.expect(reader.bytes_scanned <= payload.len);
+    }
+
+    // 2. Valid frame followed in the same read by an oversized frame (> max_line_bytes):
+    //    first frame succeeds, second returns RpcLineTooLarge.
+    {
+        const pair = try net.UnixSocketPair.create();
+        const wr_file: std.Io.File = .{ .handle = pair.server_fd, .flags = .{ .nonblocking = false } };
+        const rd_file: std.Io.File = .{ .handle = pair.client_fd, .flags = .{ .nonblocking = false } };
+        defer rd_file.close(io);
+
+        var reader: NdjsonFrameReader = .{ .max_line_bytes = 64 };
+        defer reader.deinit(gpa);
+
+        const ok_frame: [40]u8 = @splat('x');
+        const bad_frame: [65]u8 = @splat('y');
+        var payload_w: std.Io.Writer.Allocating = .init(gpa);
+        defer payload_w.deinit();
+        try payload_w.writer.writeAll(&ok_frame);
+        try payload_w.writer.writeAll("\n");
+        try payload_w.writer.writeAll(&bad_frame);
+        try payload_w.writer.writeAll("\n");
+        try wr_file.writeStreamingAll(io, payload_w.written());
+        wr_file.close(io);
+
+        const r1 = (try reader.nextLine(io, gpa, rd_file)).?;
+        defer gpa.free(r1);
+        try std.testing.expectEqualStrings(&ok_frame, r1);
+        try std.testing.expectError(error.RpcLineTooLarge, reader.nextLine(io, gpa, rd_file));
+    }
+
+    // 3. Fragmented large frame across many chunks verifies linear O(N) newline scanning via Client.pollMessage.
+    {
+        const pair = try net.UnixSocketPair.create();
+        const total_payload_len: usize = 256 * 1024;
+        const big_body = try gpa.alloc(u8, total_payload_len);
+        defer gpa.free(big_body);
+        @memset(big_body, 'z');
+        const tail_frame = "{\"tail\":1}";
+
+        const WriterTask = struct {
+            fn run(task_io: std.Io, fd: std.posix.fd_t, body: []const u8, tail: []const u8) void {
+                const f: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
+                defer f.close(task_io);
+                var off: usize = 0;
+                while (off < body.len) {
+                    const step = @min(@as(usize, 4096), body.len - off);
+                    f.writeStreamingAll(task_io, body[off .. off + step]) catch return;
+                    off += step;
+                }
+                f.writeStreamingAll(task_io, "\n") catch return;
+                f.writeStreamingAll(task_io, tail) catch return;
+                f.writeStreamingAll(task_io, "\n") catch return;
+            }
+        };
+
+        var group: std.Io.Group = .init;
+        try group.concurrent(io, WriterTask.run, .{ io, pair.server_fd, big_body, tail_frame });
+
+        var client = Client.connectFd(gpa, io, pair.client_fd);
+        defer client.deinit();
+
+        const m1 = (try client.pollMessage()) orelse return error.UnexpectedEof;
+        defer client.freeMessage(m1);
+        try std.testing.expectEqual(total_payload_len, m1.raw_json.len);
+        try std.testing.expectEqualStrings(big_body, m1.raw_json);
+
+        const m2 = (try client.pollMessage()) orelse return error.UnexpectedEof;
+        defer client.freeMessage(m2);
+        try std.testing.expectEqualStrings(tail_frame, m2.raw_json);
+
+        try std.testing.expect((try client.pollMessage()) == null);
+        try group.await(io);
+
+        // Strictly linear O(N) scan: bytes scanned must not exceed total wire bytes.
+        const total_wire = total_payload_len + 1 + tail_frame.len + 1;
+        try std.testing.expect(client.reader.bytes_scanned <= total_wire);
+    }
 }

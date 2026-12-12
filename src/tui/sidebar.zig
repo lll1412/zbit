@@ -133,7 +133,7 @@ pub fn renderSessionHeader(
     const right_lbl: []const u8 = if (show_sidebar_hint)
         " sidebar"
     else if (state.row_cache.total_turns > 0)
-        try fa.print("Turn #{d}", .{state.row_cache.total_turns})
+        try fa.print("Turn #{d}", .{if (state.row_cache.last_turn_id > 0) state.row_cache.last_turn_id else state.row_cache.total_turns})
     else
         "";
 
