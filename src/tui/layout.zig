@@ -1205,6 +1205,7 @@ fn latestThoughtLine(lines: []const md_mod.RenderedLine, pending: []const u8) []
 
 const TurnSlice = struct {
     turn_num: usize,
+    turn_id: u64,
     start_li: usize,
     end_li: usize,
     user_end_li: usize,
@@ -1233,7 +1234,8 @@ fn appendTurnRows(
     last_turn_folded: *bool,
     emit_changed_files: bool,
 ) !void {
-    const turn_fk = makeFoldKey(1, t.turn_num);
+    const shown_turn: u64 = if (t.turn_id > 0) t.turn_id else @as(u64, @intCast(t.turn_num));
+    const turn_fk = makeFoldKey(1, @as(usize, @intCast(shown_turn)));
     const default_turn_folded: bool = if (t.turn_num == 0) false else switch (state.effectiveTurnFold()) {
         .off => false,
         .auto => t.turn_num + Layout.auto_fold_keep_recent_turns <= total_turns,
@@ -1245,6 +1247,7 @@ fn appendTurnRows(
     turn_meta_slot.* = .{
         .first_row = row_base_offset + visual_rows.items.len,
         .has_rows = true,
+        .turn_id = shown_turn,
         .prompt_snippet = snip_owned,
     };
 
@@ -1263,12 +1266,13 @@ fn appendTurnRows(
         const max_snip_cols: usize = @max(@as(usize, 10), body_text_w -| 36);
         const short_p = try truncateUtf8ToWidth(ca, if (snip_owned.len > 0) snip_owned else "(prompt)", max_snip_cols);
         const summary = if (tool_count > 0)
-            try ca.print("▸ Turn {d}: {s} ({d} lines · {d} tools · Ctrl+T)", .{ t.turn_num, short_p, reply_lines, tool_count })
+            try ca.print("▸ Turn {d}: {s} ({d} lines · {d} tools · Ctrl+T)", .{ shown_turn, short_p, reply_lines, tool_count })
         else
-            try ca.print("▸ Turn {d}: {s} ({d} lines · Ctrl+T)", .{ t.turn_num, short_p, reply_lines });
+            try ca.print("▸ Turn {d}: {s} ({d} lines · Ctrl+T)", .{ shown_turn, short_p, reply_lines });
         try visual_rows.append(ca, .{
             .vkind = .folded_turn,
             .turn_num = t.turn_num,
+            .turn_id = shown_turn,
             .fold_key = turn_fk,
             .fold_is_folded = true,
             .text = summary,
@@ -1623,6 +1627,7 @@ fn appendTurnRows(
                         try u_rows.append(ca, .{
                             .vkind = .user_message,
                             .turn_num = t.turn_num,
+                            .turn_id = shown_turn,
                             .fold_key = if (t.turn_num > 0 and u_li == t.start_li and ci == 0) turn_fk else null,
                             .fold_is_folded = false,
                             .prefix = if (is_first and ci == 0) "> " else "  ",
@@ -1643,6 +1648,7 @@ fn appendTurnRows(
                     try visual_rows.append(ca, .{
                         .vkind = .user_message,
                         .turn_num = t.turn_num,
+                        .turn_id = shown_turn,
                         .fold_key = msg_fk,
                         .fold_is_folded = msg_folded,
                         .no_focus = true,
@@ -1826,6 +1832,7 @@ fn boundUtf8PrefixBytes(s: []const u8, max_bytes: usize) []const u8 {
 fn getTurnSlice(
     lines_slice: []const RenderedLine,
     turn_starts: []const usize,
+    turn_ids: []const u64,
     has_pre_turn: bool,
     slice_idx: usize,
 ) TurnSlice {
@@ -1833,6 +1840,7 @@ fn getTurnSlice(
         const end_li = if (turn_starts.len > 0) @min(lines_slice.len, turn_starts[0]) else lines_slice.len;
         return .{
             .turn_num = 0,
+            .turn_id = 0,
             .start_li = 0,
             .end_li = end_li,
             .user_end_li = 0,
@@ -1846,8 +1854,10 @@ fn getTurnSlice(
     while (u_end < end_li and lines_slice[u_end].kind == .user_message) : (u_end += 1) {}
     const first_u = if (start_li < end_li) lines_slice[start_li].text else "";
     const raw_snippet = std.mem.trim(u8, if (std.mem.startsWith(u8, first_u, "> ")) first_u[2..] else first_u, " \t\r\n");
+    const resolved_tid: u64 = if (ti < turn_ids.len and turn_ids[ti] > 0) turn_ids[ti] else @as(u64, @intCast(ti + 1));
     return .{
         .turn_num = ti + 1,
+        .turn_id = resolved_tid,
         .start_li = start_li,
         .end_li = end_li,
         .user_end_li = u_end,
@@ -1890,6 +1900,7 @@ pub fn rebuildVisualRowCache(
     const lines_slice = state.md.lines.items;
     const segs = state.md.thinking_segments.items;
     const turn_starts = state.md.turn_starts.items;
+    const turn_ids = state.md.turn_ids.items;
     const has_pre_turn = lines_slice.len > 0 and (turn_starts.len == 0 or turn_starts[0] > 0);
     const total_turns = turn_starts.len;
     const num_slices: usize = (if (has_pre_turn) @as(usize, 1) else 0) + total_turns;
@@ -1898,7 +1909,7 @@ pub fn rebuildVisualRowCache(
     var dummy_consumed = false;
     var dummy_last_folded = false;
     if (num_slices > 1) {
-        const last_t = getTurnSlice(lines_slice, turn_starts, has_pre_turn, num_slices - 1);
+        const last_t = getTurnSlice(lines_slice, turn_starts, turn_ids, has_pre_turn, num_slices - 1);
         const pkey: state_mod.PrefixRowCacheKey = .{
             .prefix_end_li = last_t.start_li,
             .total_turns = total_turns,
@@ -1981,7 +1992,7 @@ pub fn rebuildVisualRowCache(
 
             var slice_i: usize = 0;
             while (slice_i < num_slices - 1) : (slice_i += 1) {
-                const pt = getTurnSlice(lines_slice, turn_starts, has_pre_turn, slice_i);
+                const pt = getTurnSlice(lines_slice, turn_starts, turn_ids, has_pre_turn, slice_i);
                 if (kept_row_count > 0 and pt.turn_num < first_dirty_turn) continue;
                 if (pt.turn_num >= p_meta.len) continue;
                 try appendTurnRows(
@@ -2048,7 +2059,7 @@ pub fn rebuildVisualRowCache(
     var last_turn_folded = false;
 
     if (num_slices > 0) {
-        const last_t = getTurnSlice(lines_slice, turn_starts, has_pre_turn, num_slices - 1);
+        const last_t = getTurnSlice(lines_slice, turn_starts, turn_ids, has_pre_turn, num_slices - 1);
         try appendTurnRows(
             l0,
             ca,
@@ -2133,6 +2144,7 @@ pub fn rebuildVisualRowCache(
     state.row_cache.turn_meta = turn_meta_cur;
     state.row_cache.focus_items = focus_list.items;
     state.row_cache.total_turns = total_turns;
+    state.row_cache.last_turn_id = if (total_turns > 0) state.md.turnIdAt(total_turns - 1) else 0;
     state.row_cache.last_turn_folded = last_turn_folded;
     state.row_cache.key = cache_key;
     state.row_cache.has_active_shimmer = has_active_shimmer;

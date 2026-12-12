@@ -171,7 +171,7 @@ pub fn narrowStatusCue(
 // ════════════════ Welcome screen ════════════════
 
 pub fn welcomeVisible(state: *const TuiAppState) bool {
-    return state.md.lines.items.len == 0 and state.md.line_buf.items.len == 0 and !state.is_running;
+    return state.isWelcomeVisible();
 }
 
 pub const WelcomeLayoutMode = enum {

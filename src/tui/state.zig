@@ -232,9 +232,17 @@ pub const FoldRail = enum(u8) {
     footer,
 };
 
+pub const WorkspaceFilesState = enum(u8) {
+    unloaded,
+    loading,
+    loaded,
+    failed,
+};
+
 pub const VisualRow = struct {
     vkind: VisualRowKind,
     turn_num: usize = 0,
+    turn_id: u64 = 0,
     level: u8 = 0,
     is_active: bool = false,
     fold_key: ?u64 = null,
@@ -275,6 +283,7 @@ pub const FocusableItem = struct {
 pub const TurnVisualMeta = struct {
     first_row: usize = 0,
     has_rows: bool = false,
+    turn_id: u64 = 0,
     prompt_snippet: []const u8 = "",
 };
 
@@ -445,6 +454,7 @@ pub const VisualRowCache = struct {
     turn_meta: []const TurnVisualMeta = &.{},
     focus_items: []const FocusableItem = &.{},
     total_turns: usize = 0,
+    last_turn_id: u64 = 0,
     last_turn_folded: bool = false,
     has_active_shimmer: bool = false,
     last_build_bytes: usize = 0,
@@ -498,6 +508,7 @@ pub const VisualRowCache = struct {
         self.prefix_focus_items = &.{};
         self.tail_rows = &.{};
         self.total_turns = 0;
+        self.last_turn_id = 0;
         self.last_scroll_offset = 0;
         self.last_vis_body_h = 0;
         self.last_total_rows = 0;
@@ -1101,6 +1112,7 @@ pub const TuiAppState = struct {
     pending_model_req_id: ?u64 = null,
     pending_provider_req_id: ?u64 = null,
     pending_config_txs: [16]?PendingConfigTx = @splat(null),
+    workspace_files_state: WorkspaceFilesState = .unloaded,
     workspace_files_capped: bool = false,
     last_file_query_buf: [128]u8 = @splat(0),
     last_file_query_len: usize = 0,
@@ -1309,6 +1321,10 @@ pub const TuiAppState = struct {
         self.path_exists_cache.clear();
         self.path_generation +%= 1;
         self.row_cache.invalidate();
+    }
+
+    pub fn isWelcomeVisible(self: *const TuiAppState) bool {
+        return self.md.lines.items.len == 0 and self.md.line_buf.items.len == 0 and !self.is_running;
     }
 
     pub fn isModalOpen(self: *const TuiAppState) bool {
