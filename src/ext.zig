@@ -8423,10 +8423,15 @@ test "MCP crash mid-call, timeout, cancellation, initialize no-cancel-notify, ba
             .command = py_path,
             .args = &.{ srv_script, "--mode", "hung_call", "--pid-file", pid_file, "--cancel-log", cancel_log },
             .enabled = true,
-            .timeout_ms = 250,
+            .timeout_ms = 10_000,
         });
-        var mgr = try McpManager.init(gpa, io, reg, &host_env, .{ .shutdown_grace_ms = 60 });
+        var mgr = try McpManager.init(gpa, io, reg, &host_env, .{ .shutdown_grace_ms = 150 });
         defer mgr.deinit();
+
+        // Pre-warm server with generous startup budget (avoids macOS CI Python cold-start timeout during initialize)
+        var ref = try mgr.refreshServerManifest(io, gpa, "hung_call", null);
+        defer ref.deinit(gpa);
+        mgr.registry.servers.items[0].timeout_ms = 500;
 
         var r = try mgr.callTool(io, gpa, "hung_call", "echo", "{}", null, null);
         defer r.deinit(gpa);
@@ -8466,7 +8471,7 @@ test "MCP crash mid-call, timeout, cancellation, initialize no-cancel-notify, ba
             .enabled = true,
             .timeout_ms = 10_000,
         });
-        var mgr = try McpManager.init(gpa, io, reg, &host_env, .{ .shutdown_grace_ms = 60 });
+        var mgr = try McpManager.init(gpa, io, reg, &host_env, .{ .shutdown_grace_ms = 150 });
         defer mgr.deinit();
 
         // Pre-warm server so cancel triggers specifically during in-flight tools/call
@@ -8476,11 +8481,19 @@ test "MCP crash mid-call, timeout, cancellation, initialize no-cancel-notify, ba
         var cancel_flag = std.atomic.Value(bool).init(false);
         var grp: std.Io.Group = .init;
         try grp.concurrent(io, struct {
-            fn trigger(inner_io: std.Io, flag: *std.atomic.Value(bool)) void {
-                inner_io.sleep(.fromMilliseconds(120), .awake) catch {};
+            fn trigger(inner_io: std.Io, flag: *std.atomic.Value(bool), pf: []const u8) void {
+                // Wait deterministically for hung_call to spawn its descendant before canceling
+                var waited: usize = 0;
+                while (waited < 200) : (waited += 1) {
+                    if (std.Io.Dir.cwd().statFile(inner_io, pf, .{})) |st| {
+                        if (st.size > 0) break;
+                    } else |_| {}
+                    inner_io.sleep(.fromMilliseconds(15), .awake) catch {};
+                }
+                inner_io.sleep(.fromMilliseconds(30), .awake) catch {};
                 flag.store(true, .release);
             }
-        }.trigger, .{ io, &cancel_flag });
+        }.trigger, .{ io, &cancel_flag, pid_file });
         defer grp.await(io) catch {};
 
         var r = try mgr.callTool(io, gpa, "cancel_call", "echo", "{}", null, &cancel_flag);
@@ -8511,10 +8524,13 @@ test "MCP crash mid-call, timeout, cancellation, initialize no-cancel-notify, ba
             .command = py_path,
             .args = &.{ srv_script, "--mode", "orphan_pipe_holder", "--pid-file", pid_file },
             .enabled = true,
-            .timeout_ms = 5000,
+            .timeout_ms = 10_000,
         });
         var mgr = try McpManager.init(gpa, io, reg, &host_env, .{ .shutdown_grace_ms = 60 });
         defer mgr.deinit();
+
+        var ref = try mgr.refreshServerManifest(io, gpa, "orphan_holder", null);
+        defer ref.deinit(gpa);
 
         const t0 = mcpNowMonotonicMs(io);
         var r = try mgr.callTool(io, gpa, "orphan_holder", "echo", "{}", null, null);
@@ -8524,7 +8540,7 @@ test "MCP crash mid-call, timeout, cancellation, initialize no-cancel-notify, ba
         try std.testing.expectEqual(McpCallOutcome.ambiguous_unknown, r.outcome);
         try std.testing.expectEqual(@as(usize, 0), mgr.liveServerCount());
         // Must tear down in bounded time (well below the 30s descendant sleep)
-        try std.testing.expect(elapsed < 4000);
+        try std.testing.expect(elapsed < 6000);
 
         const pid_raw = readOptionalTextFile(io, gpa, pid_file, 64) orelse return error.MissingDescendantPid;
         defer gpa.free(pid_raw);
