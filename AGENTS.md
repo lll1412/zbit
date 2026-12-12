@@ -66,5 +66,6 @@ Use `zig build <step> -Doptimize=Debug` to run a specific check during developme
 
 - Never develop features or fixes directly on `main`; use short-lived branches (`feat/<topic>`, `fix/<topic>`, `refactor/<topic>`, `ci/<topic>`, `docs/<topic>`, `release/vX.Y.Z`) and merge via PR after CI passes.
 - Follow Conventional Commits (`<type>(<scope>)[!]: <summary>`) and SemVer `0.y.z` versioning.
-- Keep versions synchronized across `build.zig.zon`, `src/main.zig`, and `src/tui/render.zig` (checked by `./scripts/check-version.sh`).
-- Full branching, hooks, CI, and automated release workflow rules live in [CONTRIBUTING.md](CONTRIBUTING.md).
+- Keep versions synchronized across `build.zig.zon`, `src/main.zig`, `src/ext.zig`, and `src/tui/render.zig` (checked by `./scripts/check-version.sh`), plus example tags in [README.md](README.md).
+- Merge PRs per logical change; only cut a `release/vX.Y.Z` tag for user-facing milestones or hotfixes (never for docs/tests/CI/refactor-only PRs, and never without user approval).
+- Full branching, hooks, CI, PR-vs-release policy, and automated release workflow rules live in [CONTRIBUTING.md](CONTRIBUTING.md).
