@@ -211,6 +211,14 @@ pub const ToolRowMeta = struct {
     cancelled: bool = false,
 };
 
+pub const FoldRail = enum(u8) {
+    none,
+    top,
+    middle,
+    bottom,
+    footer,
+};
+
 pub const VisualRow = struct {
     vkind: VisualRowKind,
     turn_num: usize = 0,
@@ -218,6 +226,7 @@ pub const VisualRow = struct {
     is_active: bool = false,
     fold_key: ?u64 = null,
     fold_is_folded: bool = false,
+    fold_rail: FoldRail = .none,
     prefix: []const u8 = "",
     text: []const u8 = "",
     spans: []const InlineSpan = &.{},

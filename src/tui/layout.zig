@@ -381,6 +381,7 @@ fn appendDisplayRows(
     rows: *std.ArrayList(VisualRow),
     json: []const u8,
     turn_num: usize,
+    child_level: u8,
 ) !bool {
     if (try diff_mod.parseText(ca, json)) |d| {
         const dp = try ca.create(diff_mod.Diff);
@@ -394,7 +395,14 @@ fn appendDisplayRows(
         });
         if (lay.rows.len == 0) return false;
         for (0..lay.rows.len) |i| {
-            try rows.append(ca, .{ .vkind = .diff_row, .turn_num = turn_num, .diff_lay = lay, .diff_idx = @intCast(i) });
+            try rows.append(ca, .{
+                .vkind = .diff_row,
+                .turn_num = turn_num,
+                .level = child_level,
+                .fold_rail = .middle,
+                .diff_lay = lay,
+                .diff_idx = @intCast(i),
+            });
         }
         return true;
     }
@@ -412,7 +420,13 @@ fn appendDisplayRows(
         const st = if (it.object.get("status")) |sv| (if (sv == .string) sv.string else "") else "";
         const glyph: []const u8 = if (std.mem.eql(u8, st, "done")) "☑" else if (std.mem.eql(u8, st, "in_progress")) "◐" else "☐";
         const clean = try theme.sanitizeTerminalText(ca, txt);
-        try rows.append(ca, .{ .vkind = .tool_output, .turn_num = turn_num, .text = try ca.print("{s} {s}", .{ glyph, clean }) });
+        try rows.append(ca, .{
+            .vkind = .tool_output,
+            .turn_num = turn_num,
+            .level = child_level,
+            .fold_rail = .middle,
+            .text = try ca.print("{s} {s}", .{ glyph, clean }),
+        });
         any = true;
     }
     return any;
@@ -602,6 +616,7 @@ pub fn rebuildVisualRowCache(
                 const raw_hdr = try formatThinkingHeader(ca, t_stats, folded_think, false, live_thought);
                 const hdr = try truncateUtf8ToWidth(ca, raw_hdr, body_text_w);
                 if (t_stats.any_think_active) has_active_shimmer = true;
+                const hdr_idx = visual_rows.items.len;
                 try visual_rows.append(ca, .{
                     .vkind = .thinking_header,
                     .turn_num = t.turn_num,
@@ -611,13 +626,13 @@ pub fn rebuildVisualRowCache(
                     .text = hdr,
                 });
                 if (!folded_think) {
-                    const think_w: usize = @max(@as(usize, 8), prose_w -| 2);
+                    const think_w: usize = @max(@as(usize, 8), @as(usize, card_w) -| 5);
                     var body_rows: usize = 0;
                     for (lines_slice[li..run_end]) |tln| {
                         const t_owned = try ca.dupe(u8, tln.text);
                         const wrapped = try wrapTextToWidth(ca, t_owned, think_w);
                         for (wrapped) |chunk| {
-                            try visual_rows.append(ca, .{ .vkind = .thinking_line, .turn_num = t.turn_num, .text = chunk });
+                            try visual_rows.append(ca, .{ .vkind = .thinking_line, .turn_num = t.turn_num, .fold_rail = .middle, .text = chunk });
                             body_rows += 1;
                         }
                     }
@@ -625,7 +640,7 @@ pub fn rebuildVisualRowCache(
                         const pend_owned = try ca.dupe(u8, state.md.line_buf.items);
                         const wrapped_p = try wrapTextToWidth(ca, pend_owned, think_w);
                         for (wrapped_p) |chunk| {
-                            try visual_rows.append(ca, .{ .vkind = .thinking_line, .turn_num = t.turn_num, .text = chunk });
+                            try visual_rows.append(ca, .{ .vkind = .thinking_line, .turn_num = t.turn_num, .fold_rail = .middle, .text = chunk });
                             body_rows += 1;
                         }
                     }
@@ -635,9 +650,16 @@ pub fn rebuildVisualRowCache(
                             .turn_num = t.turn_num,
                             .fold_key = think_fk,
                             .fold_is_folded = false,
+                            .fold_rail = .footer,
                             .no_focus = true,
-                            .text = "╰─ ▴ collapse thinking",
+                            .text = "▴ collapse thinking",
                         });
+                    }
+                    if (visual_rows.items.len > hdr_idx + 1) {
+                        visual_rows.items[hdr_idx].fold_rail = .top;
+                        if (visual_rows.items[visual_rows.items.len - 1].fold_rail == .middle) {
+                            visual_rows.items[visual_rows.items.len - 1].fold_rail = .bottom;
+                        }
                     }
                 }
                 if (run_end < t.end_li) {
@@ -668,10 +690,12 @@ pub fn rebuildVisualRowCache(
                 const tool_folded = state.fold_overrides.get(tool_fk) orelse default_tool_folded;
                 const expand_outputs = !tool_folded;
                 const hdr_text = try formatToolRowText(ca, ln);
+                const child_level: u8 = if (ln.cancelled) 3 else st_lvl;
+                const hdr_idx = visual_rows.items.len;
                 try visual_rows.append(ca, .{
                     .vkind = .tool_header,
                     .turn_num = t.turn_num,
-                    .level = if (ln.cancelled) 3 else st_lvl,
+                    .level = child_level,
                     .is_active = (st_lvl == 0),
                     .fold_key = if (st_lvl != 0 and (out_count > 0 or ln.display_json.len > 0)) tool_fk else null,
                     .fold_is_folded = tool_folded,
@@ -689,7 +713,7 @@ pub fn rebuildVisualRowCache(
 
                 var shown_display = false;
                 if (expand_outputs and ln.display_json.len > 0) {
-                    shown_display = try appendDisplayRows(ca, &visual_rows, ln.display_json, t.turn_num);
+                    shown_display = try appendDisplayRows(ca, &visual_rows, ln.display_json, t.turn_num, child_level);
                 }
                 if (expand_outputs and out_count > 0 and !shown_display) {
                     const all_fk = makeFoldKey(5, li);
@@ -699,13 +723,15 @@ pub fn rebuildVisualRowCache(
                     const from_tail = isShellToolName(ln.text);
                     const first = if (from_tail) li + 1 + (out_count - cap) else li + 1;
                     const hidden: usize = total_out - cap;
-                    const out_w: usize = @max(@as(usize, 8), @as(usize, card_w) -| 6);
+                    const out_w: usize = @max(@as(usize, 8), @as(usize, card_w) -| 5);
                     if (hidden > 0 and from_tail) {
                         try visual_rows.append(ca, .{
                             .vkind = .tool_output,
                             .turn_num = t.turn_num,
+                            .level = child_level,
                             .fold_key = if (hidden > 0 and out_count > cap) all_fk else null,
                             .fold_is_folded = true,
+                            .fold_rail = .middle,
                             .text = try ca.print("… {d} more {s} above{s}", .{ hidden, if (hidden == 1) "line" else "lines", if (out_count > cap) " · Enter: show all" else "" }),
                         });
                     }
@@ -714,34 +740,46 @@ pub fn rebuildVisualRowCache(
                         const wrapped = try wrapTextToWidth(ca, o_owned, out_w);
                         for (wrapped) |chunk| {
                             const olinks = try detectLinksInText(ca, state.io_opt, ws_abs, chunk);
-                            try visual_rows.append(ca, .{ .vkind = .tool_output, .turn_num = t.turn_num, .text = chunk, .links = olinks });
+                            try visual_rows.append(ca, .{ .vkind = .tool_output, .turn_num = t.turn_num, .level = child_level, .fold_rail = .middle, .text = chunk, .links = olinks });
                         }
                     }
                     if (hidden > 0 and !from_tail) {
                         try visual_rows.append(ca, .{
                             .vkind = .tool_output,
                             .turn_num = t.turn_num,
+                            .level = child_level,
                             .fold_key = if (out_count > cap) all_fk else null,
                             .fold_is_folded = true,
+                            .fold_rail = .middle,
                             .text = try ca.print("… {d} more {s}{s}", .{ hidden, if (hidden == 1) "line" else "lines", if (out_count > cap) " · Enter: show all" else "" }),
                         });
                     } else if (show_all and out_count > Layout.tool_output_cap_lines) {
                         try visual_rows.append(ca, .{
                             .vkind = .tool_output,
                             .turn_num = t.turn_num,
+                            .level = child_level,
                             .fold_key = all_fk,
                             .fold_is_folded = false,
-                            .text = "╰─ ▴ show less",
+                            .fold_rail = .footer,
+                            .text = "▴ show less",
                         });
                     } else if (cap > 6) {
                         try visual_rows.append(ca, .{
                             .vkind = .tool_output,
                             .turn_num = t.turn_num,
+                            .level = child_level,
                             .fold_key = tool_fk,
                             .fold_is_folded = false,
+                            .fold_rail = .footer,
                             .no_focus = true,
-                            .text = "╰─ ▴ collapse",
+                            .text = "▴ collapse",
                         });
+                    }
+                }
+                if (visual_rows.items.len > hdr_idx + 1) {
+                    visual_rows.items[hdr_idx].fold_rail = .top;
+                    if (visual_rows.items[visual_rows.items.len - 1].fold_rail == .middle) {
+                        visual_rows.items[visual_rows.items.len - 1].fold_rail = .bottom;
                     }
                 }
 
@@ -825,12 +863,12 @@ pub fn rebuildVisualRowCache(
                 .tool_running, .tool_ok, .tool_err => unreachable,
                 .tool_output => {
                     if (state.view_mode != .compact) {
-                        const out_w: usize = @max(@as(usize, 8), @as(usize, card_w) -| 6);
+                        const out_w: usize = @max(@as(usize, 8), @as(usize, card_w) -| 5);
                         const t_owned = try ca.dupe(u8, ln.text);
                         const wrapped = try wrapTextToWidth(ca, t_owned, out_w);
                         for (wrapped) |chunk| {
                             const olinks = try detectLinksInText(ca, state.io_opt, ws_abs, chunk);
-                            try visual_rows.append(ca, .{ .vkind = .tool_output, .turn_num = t.turn_num, .text = chunk, .links = olinks });
+                            try visual_rows.append(ca, .{ .vkind = .tool_output, .turn_num = t.turn_num, .fold_rail = .middle, .text = chunk, .links = olinks });
                         }
                     }
                 },
@@ -959,6 +997,7 @@ pub fn rebuildVisualRowCache(
         const pend_think_fk = makeFoldKey(3, lines_slice.len);
         const folded_think = state.fold_overrides.get(pend_think_fk) orelse !(state.details_expanded or state.view_mode == .verbose);
         const hdr = try truncateUtf8ToWidth(ca, try formatThinkingHeader(ca, p_stats, folded_think, true, std.mem.trim(u8, raw_p, " \t\r\n")), body_text_w);
+        const hdr_idx = visual_rows.items.len;
         try visual_rows.append(ca, .{
             .vkind = .thinking_header,
             .turn_num = total_turns,
@@ -968,9 +1007,13 @@ pub fn rebuildVisualRowCache(
             .text = hdr,
         });
         if (!folded_think) {
-            const wrapped = try wrapTextToWidth(ca, raw_p, @max(@as(usize, 8), prose_w -| 2));
+            const wrapped = try wrapTextToWidth(ca, raw_p, @max(@as(usize, 8), @as(usize, card_w) -| 5));
             for (wrapped) |chunk| {
-                try visual_rows.append(ca, .{ .vkind = .thinking_line, .turn_num = total_turns, .text = chunk });
+                try visual_rows.append(ca, .{ .vkind = .thinking_line, .turn_num = total_turns, .fold_rail = .middle, .text = chunk });
+            }
+            if (visual_rows.items.len > hdr_idx + 1) {
+                visual_rows.items[hdr_idx].fold_rail = .top;
+                visual_rows.items[visual_rows.items.len - 1].fold_rail = .bottom;
             }
         }
     }

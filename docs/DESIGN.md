@@ -1388,4 +1388,7 @@ cd /home/l/AI/apps/zbit
 11. **透明上下边界线宽敞输入区与靠左 `>` 提示符（`src/tui*`）**：
    - **去背景改上下分割线 + 上下内边距**：移除输入区独立 `bg_input` 底色填充，整体直接绘制于 `tokens.bg_canvas` 画布之上；开启 `Layout.composer_border_min_height = 10`（上下 `─` 横向边界线，运行态顶线随 `breatheColor` 轻呼吸）与 `Layout.composer_pad_y = 1`（`win.height >= 14` 时上下各 1 行空白内边距，`composer_top_gap = 0`，单行输入总高 5 行），高度极小时自动平滑退化为 3 行或 1 行。
    - **靠左 `>` 提示符**：将 `Layout.composer_prompt` 设为 `" > "`（`Layout.composer_prompt_cols = 3`，续行 `" · "`），使 `>` 更贴近输入区左缘。
+12. **折叠块连续细线导轨与父子层级感（`src/tui*`）**：
+   - **单一连续 1px 细线导轨（`FoldRail`）**：在 `VisualRow` 新增 `fold_rail`（`none`/`top`/`middle`/`bottom`/`footer`），移除原先粗宽 `▎` 导轨与错位 `   │ ` 竖线；折叠块展开后从标题第 0 列 `╭` 起垂直向下贯通子行 `│` 至末行 `╰`（超长折叠尾为 `╰─ ▴ collapse`），无论 Thinking 还是 Tool 块均与 `▸`/`▾` 列位对齐且收起/展开不抖动。
+   - **父子色阶与 4 列缩进层级**：展开后的思考与工具父标题统一抬升至 `tokens.bg_card`，其展开内容区统一沉降至 `tokens.bg_surface`（高于画布 `bg_canvas`、低于父标题 `bg_card`）并统一缩进至第 4 列与父图标对齐，直观形成可辨识的母子嵌套层次。
 

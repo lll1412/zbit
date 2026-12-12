@@ -654,18 +654,24 @@ def main() -> int:
             assert "Activity" not in screen_t1 and "ran 1 cmd" not in screen_t1 and "[Ctrl+O]" not in screen_t1
             assert "tok" in screen_t1
             assert "secret thought line 1" not in screen_t1
-            assert "│ L1" not in screen_t1
+            assert "│   L1" not in screen_t1
 
             # 5. Ctrl+O is a simple global toggle; symmetric 1-click mouse toggles individual thinking or tool blocks cleanly
             pty_sess.write(b"\x0f")
             pty_sess.wait_for(
-                lambda s: "▾ ◇ Thought" in s.full_text() and "secret thought line 1" in s.full_text() and "▾ ⌘ bash" in s.full_text() and "│ L1" in s.full_text(),
+                lambda s: "╭ ▾ ◇ Thought" in s.full_text()
+                and "secret thought line 1" in s.full_text()
+                and "╭ ▾ ⌘ bash" in s.full_text()
+                and "│   L1" in s.full_text(),
                 timeout=5.0,
-                desc="Ctrl+O expands all thinking & tool details",
+                desc="Ctrl+O expands all thinking & tool details with continuous thin rail",
             )
             pty_sess.write(b"\x0f")
             pty_sess.wait_for(
-                lambda s: "▸ ◇ Thought" in s.full_text() and "secret thought line 1" not in s.full_text() and "▸ ⌘ bash" in s.full_text() and "│ L1" not in s.full_text(),
+                lambda s: "▸ ◇ Thought" in s.full_text()
+                and "secret thought line 1" not in s.full_text()
+                and "▸ ⌘ bash" in s.full_text()
+                and "│   L1" not in s.full_text(),
                 timeout=5.0,
                 desc="Ctrl+O collapses all thinking & tool details",
             )
@@ -673,9 +679,11 @@ def main() -> int:
             think_row = next(r for r in range(24) if "▸ ◇ Thought" in pty_sess.screen.row_text(r))
             pty_sess.write(f"\x1b[<0;6;{think_row + 1}M\x1b[<0;6;{think_row + 1}m".encode("ascii"))
             pty_sess.wait_for(
-                lambda s: "▾ ◇ Thought" in s.full_text() and "secret thought line 1" in s.full_text(),
+                lambda s: "╭ ▾ ◇ Thought" in s.full_text()
+                and "secret thought line 1" in s.full_text()
+                and "▎   secret thought line 1" not in s.full_text(),
                 timeout=5.0,
-                desc="Click expands ▾ ◇ Thought in 1 click",
+                desc="Click expands ╭ ▾ ◇ Thought in 1 click",
             )
             pty_sess.write(f"\x1b[<0;6;{think_row + 1}M\x1b[<0;6;{think_row + 1}m".encode("ascii"))
             pty_sess.wait_for(
@@ -687,13 +695,13 @@ def main() -> int:
             tool_row = next(r for r in range(24) if "▸ ⌘ bash" in pty_sess.screen.row_text(r))
             pty_sess.write(f"\x1b[<0;6;{tool_row + 1}M\x1b[<0;6;{tool_row + 1}m".encode("ascii"))
             pty_sess.wait_for(
-                lambda s: "▾ ⌘ bash" in s.full_text() and "│ L1" in s.full_text() and "│ L5" in s.full_text(),
+                lambda s: "╭ ▾ ⌘ bash" in s.full_text() and "│   L1" in s.full_text() and "╰   L5" in s.full_text(),
                 timeout=5.0,
-                desc="Click expands tool output and flips to ▾",
+                desc="Click expands tool output with continuous ╭ -> │ -> ╰ rail",
             )
             pty_sess.write(f"\x1b[<0;6;{tool_row + 1}M\x1b[<0;6;{tool_row + 1}m".encode("ascii"))
             pty_sess.wait_for(
-                lambda s: "▸ ⌘ bash" in s.full_text() and "│ L1" not in s.full_text(),
+                lambda s: "▸ ⌘ bash" in s.full_text() and "│   L1" not in s.full_text(),
                 timeout=5.0,
                 desc="Second click collapses tool output symmetrically",
             )

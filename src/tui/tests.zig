@@ -4044,10 +4044,10 @@ test "status bar degrades cleanly at 80x24 and 40x24 without overlap" {
     }
 }
 
-test "thinking fold block renders tonal surface without loud [Ctrl+O] pill, expands via Ctrl+O, and handles multi-line composer" {
+test "thinking and tool fold blocks render continuous thin tree rail with bg_card header and bg_surface body" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    var h = try TestRenderHarness.init(gpa, io, 100, 26);
+    var h = try TestRenderHarness.init(gpa, io, 100, 30);
     defer h.deinit();
 
     const tokens = themeTokens(.dark);
@@ -4055,32 +4055,72 @@ test "thinking fold block renders tonal surface without loud [Ctrl+O] pill, expa
     h.state.is_running = true;
     try h.state.md.appendUserMessage(gpa, "reason deeply");
 
-    // 1. Streaming thinking right after newline (line_buf empty, active_thinking_seg active)
-    try h.state.md.feedThinking(gpa, "checking edge cases\n");
+    // 1. Collapsed streaming thinking has NO thick ▎ bar at col 0 (card_x = 2) and sits on bg_surface
+    try h.state.md.feedThinking(gpa, "checking edge cases\nsecond thought line\n");
     h.state.md.clock_override_ms = 1500;
     try h.render();
     const act_row = (try findRowContaining(gpa, &h.vx.screen, "Thinking · 0.5s")).?;
-    const rail_cell = h.vx.screen.readCell(2, act_row).?;
-    try std.testing.expectEqualStrings("▎", rail_cell.char.grapheme);
-    try std.testing.expectEqual(tokens.bg_surface, rail_cell.style.bg);
+    const act_col0 = h.vx.screen.readCell(2, act_row).?;
+    try std.testing.expectEqualStrings(" ", act_col0.char.grapheme);
+    try std.testing.expectEqual(tokens.bg_surface, act_col0.style.bg);
     try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "[Ctrl+O]"));
 
-    // 2. Finished thinking turn retains tonal fold strip (accent_alt rail & ◇) and expands via Ctrl+O into bg_surface lines
+    // 2. Finished thinking + multi-line tool block remain clean collapsed strips; Ctrl+O expands both with continuous ╭ -> │ -> ╰ rails
+    try h.state.md.appendToolStartWithTarget(gpa, "c1", "bash", "echo ok");
+    try h.state.md.appendToolEndWithTarget(gpa, "c1", "bash", "echo ok", false, "out one\nout two\nout three");
     try h.state.md.feedText(gpa, "Final answer.\n");
     h.state.is_running = false;
     try h.render();
     const done_row = (try findRowContaining(gpa, &h.vx.screen, "◇ Thought · 0.5s")).?;
     try std.testing.expectEqual(tokens.bg_surface, h.vx.screen.readCell(2, done_row).?.style.bg);
-    try std.testing.expectEqual(tokens.accent_alt, h.vx.screen.readCell(2, done_row).?.style.fg);
+    try std.testing.expectEqualStrings(" ", h.vx.screen.readCell(2, done_row).?.char.grapheme);
+    const dia_cell = (try findCellAtText(gpa, &h.vx.screen, done_row, "◇")).?;
+    try std.testing.expectEqual(tokens.accent_alt, dia_cell.style.fg);
     try std.testing.expect((try findCellAtText(gpa, &h.vx.screen, done_row, "[Ctrl+O]")) == null);
 
     try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 'o', .mods = .{ .ctrl = true } });
     try h.render();
-    const exp_body_row = (try findRowContaining(gpa, &h.vx.screen, "checking edge cases")).?;
-    const body_rail = h.vx.screen.readCell(2, exp_body_row).?;
-    try std.testing.expectEqualStrings("▎", body_rail.char.grapheme);
-    try std.testing.expectEqual(tokens.accent_alt, body_rail.style.fg);
-    try std.testing.expectEqual(tokens.bg_surface, body_rail.style.bg);
+
+    // Expanded Thinking block: header elevated to bg_card with thin ╭; children recessed to bg_surface with │ then ╰, text indented at card_x + 4 (= 6)
+    const exp_think_hdr = (try findRowContaining(gpa, &h.vx.screen, "▾ ◇ Thought")).?;
+    const think_top = h.vx.screen.readCell(2, exp_think_hdr).?;
+    try std.testing.expectEqualStrings("╭", think_top.char.grapheme);
+    try std.testing.expectEqual(tokens.accent_alt, think_top.style.fg);
+    try std.testing.expectEqual(tokens.bg_card, think_top.style.bg);
+    try std.testing.expect(!think_top.style.bold);
+
+    const think_row1 = (try findRowContaining(gpa, &h.vx.screen, "checking edge cases")).?;
+    const think_mid = h.vx.screen.readCell(2, think_row1).?;
+    try std.testing.expectEqualStrings("│", think_mid.char.grapheme);
+    try std.testing.expectEqual(tokens.accent_alt, think_mid.style.fg);
+    try std.testing.expectEqual(tokens.bg_surface, think_mid.style.bg);
+    try std.testing.expectEqualStrings("c", h.vx.screen.readCell(6, think_row1).?.char.grapheme);
+
+    const think_row2 = (try findRowContaining(gpa, &h.vx.screen, "second thought line")).?;
+    const think_bot = h.vx.screen.readCell(2, think_row2).?;
+    try std.testing.expectEqualStrings("╰", think_bot.char.grapheme);
+    try std.testing.expectEqual(tokens.accent_alt, think_bot.style.fg);
+    try std.testing.expectEqual(tokens.bg_surface, think_bot.style.bg);
+
+    // Expanded Tool block: header on bg_card with thin ╭; outputs recessed on bg_surface with continuous │ -> ╰ at col 0 (= 2) and text at col 4 (= 6)
+    const exp_tool_hdr = (try findRowContaining(gpa, &h.vx.screen, "▾ ⌘ bash echo ok")).?;
+    const tool_top = h.vx.screen.readCell(2, exp_tool_hdr).?;
+    try std.testing.expectEqualStrings("╭", tool_top.char.grapheme);
+    try std.testing.expectEqual(tokens.border_focus, tool_top.style.fg);
+    try std.testing.expectEqual(tokens.bg_card, tool_top.style.bg);
+
+    const tool_out1 = (try findRowContaining(gpa, &h.vx.screen, "out one")).?;
+    const tool_mid = h.vx.screen.readCell(2, tool_out1).?;
+    try std.testing.expectEqualStrings("│", tool_mid.char.grapheme);
+    try std.testing.expectEqual(tokens.border_focus, tool_mid.style.fg);
+    try std.testing.expectEqual(tokens.bg_surface, tool_mid.style.bg);
+    try std.testing.expectEqualStrings("o", h.vx.screen.readCell(6, tool_out1).?.char.grapheme);
+
+    const tool_out3 = (try findRowContaining(gpa, &h.vx.screen, "out three")).?;
+    const tool_bot = h.vx.screen.readCell(2, tool_out3).?;
+    try std.testing.expectEqualStrings("╰", tool_bot.char.grapheme);
+    try std.testing.expectEqual(tokens.border_focus, tool_bot.style.fg);
+    try std.testing.expectEqual(tokens.bg_surface, tool_bot.style.bg);
 }
 
 test "transparent ruled composer grows smoothly on multiline input with > prompt and Light mode bg_canvas" {
