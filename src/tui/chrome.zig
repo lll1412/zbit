@@ -1088,7 +1088,7 @@ pub fn formatExitSummary(writer: *std.Io.Writer, summary: *const ExitSummary) !v
 
     var ver_raw: [32]u8 = undefined;
     const ver_clean = sanitizeInlineInto(&ver_raw, summary.version());
-    const ver_str = if (ver_clean.len > 0) ver_clean else "0.3.0";
+    const ver_str = if (ver_clean.len > 0) ver_clean else "0.4.0";
 
     var ws_raw: [128]u8 = undefined;
     const ws_str = sanitizeInlineInto(&ws_raw, summary.workspace());
