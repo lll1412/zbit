@@ -1123,6 +1123,100 @@ pub const MarkdownStreamState = struct {
         return turn_idx_zero_based + 1;
     }
 
+    /// Prepends all committed lines, turns, and thinking segments from `older` in front of `self`,
+    /// preserving every existing `stable_id` and authoritative `turn_id` in `self`.
+    /// Transfers line ownership out of `older` atomically after pre-allocating capacity.
+    pub fn prependFrom(self: *MarkdownStreamState, alloc: std.mem.Allocator, older: *MarkdownStreamState) !void {
+        try older.flushPending(alloc);
+        if (older.lines.items.len == 0) return;
+
+        if (self.lines.items.len > 0) {
+            _ = try older.appendLineWithId(alloc, .{ .kind = .paragraph, .text = try alloc.dupe(u8, "") });
+        }
+
+        const old_line_count = older.lines.items.len;
+        const old_turn_count = older.turn_starts.items.len;
+        const old_tid_count = older.turn_ids.items.len;
+        const old_seg_count = older.thinking_segments.items.len;
+
+        try self.lines.ensureUnusedCapacity(alloc, old_line_count);
+        try self.turn_starts.ensureUnusedCapacity(alloc, old_turn_count);
+        try self.turn_ids.ensureUnusedCapacity(alloc, old_tid_count);
+        try self.thinking_segments.ensureUnusedCapacity(alloc, old_seg_count);
+
+        // Shift indices in existing `self` entries
+        if (old_seg_count > 0) {
+            const seg_shift: u32 = @intCast(old_seg_count);
+            for (self.lines.items) |*ln| {
+                if (ln.thinking_seg_idx) |si| ln.thinking_seg_idx = si + seg_shift;
+            }
+            if (self.active_thinking_seg) |si| self.active_thinking_seg = si + old_seg_count;
+        }
+        if (old_turn_count > 0) {
+            for (self.thinking_segments.items) |*seg| {
+                if (seg.turn_num > 0) seg.turn_num += old_turn_count;
+            }
+        }
+        for (self.turn_starts.items) |*ts| ts.* += old_line_count;
+        for (self.active_tools.items) |*at| at.line_idx += old_line_count;
+        var map_it = self.active_tool_map.valueIterator();
+        while (map_it.next()) |ref| ref.line_idx += old_line_count;
+        if (self.lines.items.len > 0) {
+            self.last_turn_start_li += old_line_count;
+            self.attempt_line_mark += old_line_count;
+        } else if (old_turn_count > 0) {
+            self.last_turn_start_li = older.turn_starts.items[old_turn_count - 1];
+            self.attempt_line_mark = old_line_count;
+        }
+        self.attempt_thinking_mark += old_seg_count;
+
+        // Prepend lines (ownership transferred)
+        const prev_lines_len = self.lines.items.len;
+        self.lines.items.len = prev_lines_len + old_line_count;
+        if (prev_lines_len > 0) {
+            std.mem.copyBackwards(RenderedLine, self.lines.items[old_line_count..], self.lines.items[0..prev_lines_len]);
+        }
+        @memcpy(self.lines.items[0..old_line_count], older.lines.items);
+        older.lines.clearRetainingCapacity();
+
+        // Prepend turn_starts
+        if (old_turn_count > 0) {
+            const prev_ts_len = self.turn_starts.items.len;
+            self.turn_starts.items.len = prev_ts_len + old_turn_count;
+            if (prev_ts_len > 0) {
+                std.mem.copyBackwards(usize, self.turn_starts.items[old_turn_count..], self.turn_starts.items[0..prev_ts_len]);
+            }
+            @memcpy(self.turn_starts.items[0..old_turn_count], older.turn_starts.items);
+        }
+
+        // Prepend turn_ids
+        if (old_tid_count > 0) {
+            const prev_tid_len = self.turn_ids.items.len;
+            self.turn_ids.items.len = prev_tid_len + old_tid_count;
+            if (prev_tid_len > 0) {
+                std.mem.copyBackwards(u64, self.turn_ids.items[old_tid_count..], self.turn_ids.items[0..prev_tid_len]);
+            }
+            @memcpy(self.turn_ids.items[0..old_tid_count], older.turn_ids.items);
+        }
+
+        // Prepend thinking_segments
+        if (old_seg_count > 0) {
+            const prev_seg_len = self.thinking_segments.items.len;
+            self.thinking_segments.items.len = prev_seg_len + old_seg_count;
+            if (prev_seg_len > 0) {
+                std.mem.copyBackwards(ThinkingSegment, self.thinking_segments.items[old_seg_count..], self.thinking_segments.items[0..prev_seg_len]);
+            }
+            @memcpy(self.thinking_segments.items[0..old_seg_count], older.thinking_segments.items);
+        }
+
+        self.turn_count = self.turn_starts.items.len;
+        if (older.next_line_id > self.next_line_id) self.next_line_id = older.next_line_id;
+        for (older.turn_ids.items) |tid| self.noteSeenTurnId(tid);
+        self.content_generation +%= 1;
+        self.committed_generation +%= 1;
+        self.prefix_generation +%= 1;
+    }
+
     pub fn appendUserMessage(self: *MarkdownStreamState, alloc: std.mem.Allocator, text: []const u8) !void {
         return self.appendUserMessageWithTurnId(alloc, text, null);
     }

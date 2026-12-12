@@ -49,6 +49,8 @@ const insertSanitizedText = state_mod.insertSanitizedText;
 const openUriWithSystemDefault = state_mod.openUriWithSystemDefault;
 const hitForMousePos = state_mod.hitForMousePos;
 const sendSessionsListRpc = rpc.sendSessionsListRpc;
+const sendSessionsListPageRpc = rpc.sendSessionsListPageRpc;
+const sendSessionMessagesRpc = rpc.sendSessionMessagesRpc;
 const sendContextStatsRpc = rpc.sendContextStatsRpc;
 const sendWorkspaceFilesRpc = rpc.sendWorkspaceFilesRpc;
 const sendConfigExplainRpc = rpc.sendConfigExplainRpc;
@@ -70,6 +72,16 @@ const sendProviderSelectRpc = rpc.sendProviderSelectRpc;
 const stepConfigField = rpc.stepConfigField;
 
 pub fn handleMouseEvent(l0: std.mem.Allocator, vx: *vaxis.Vaxis, state: *TuiAppState, mouse: vaxis.Mouse) !void {
+    try handleMouseEventWithClient(l0, vx, null, state, mouse);
+}
+
+pub fn handleMouseEventWithClient(
+    l0: std.mem.Allocator,
+    vx: *vaxis.Vaxis,
+    client_opt: ?*serve.Client,
+    state: *TuiAppState,
+    mouse: vaxis.Mouse,
+) !void {
     state.last_mouse_col = mouse.col;
     state.last_mouse_row = mouse.row;
 
@@ -179,6 +191,7 @@ pub fn handleMouseEvent(l0: std.mem.Allocator, vx: *vaxis.Vaxis, state: *TuiAppS
                     state_mod.recomputeHoverAtLastMousePos(vx, state);
                 }
             }
+            maybeTriggerOlderMessagesLoad(l0, client_opt, state);
         },
         .wheel_down => {
             if (state.pending_question != null or state.pending_approval != null) return;
@@ -1069,6 +1082,23 @@ fn handleKeyPressInner(
         }
         if (key.matches(vaxis.Key.down, .{})) {
             state.slash_arg_vp.moveDownWrap(max_arg_vis);
+            if (arg_ctx.cmd_id == .resume_cmd and
+                state.sessions_has_more and
+                state.req_sessions_list == null and
+                state.sessionsNextCursor().len > 0 and
+                opts.len > 0 and
+                state.slash_arg_vp.selected + 3 >= opts.len)
+            {
+                sendSessionsListPageRpc(
+                    l0,
+                    client,
+                    state,
+                    arg_ctx.query,
+                    state.sessionsNextCursor(),
+                    rpc.resume_sessions_page_limit,
+                    true,
+                ) catch {};
+            }
             if (arg_ctx.cmd_id == .theme or arg_ctx.cmd_id == .thinking or arg_ctx.cmd_id == .permissions) {
                 var nb: [64]u8 = undefined;
                 if (opts.len > 0) state.setNotice(std.fmt.bufPrint(&nb, "preview: {s} · Enter apply · Esc revert", .{opts[state.slash_arg_vp.selected].label}) catch "preview");
@@ -1244,6 +1274,7 @@ fn handleKeyPressInner(
             state.at_popup_dismissed = false;
             state.at_popup_vp.selected = 0;
             state.at_popup_vp.scroll_offset = 0;
+            maybeRefreshResumeSessionsList(l0, client, state);
             maybeRefreshAtWorkspaceFiles(l0, client, state);
         }
         return;
@@ -1261,6 +1292,7 @@ fn handleKeyPressInner(
             state.at_popup_dismissed = false;
             state.at_popup_vp.selected = 0;
             state.at_popup_vp.scroll_offset = 0;
+            maybeRefreshResumeSessionsList(l0, client, state);
             maybeRefreshAtWorkspaceFiles(l0, client, state);
         }
         return;
@@ -1396,6 +1428,7 @@ fn handleKeyPressInner(
                 state.auto_scroll = false;
             }
         }
+        maybeTriggerOlderMessagesLoad(l0, client, state);
         return;
     }
     if (key.matches(vaxis.Key.page_down, .{})) {
@@ -1479,9 +1512,7 @@ fn handleKeyPressInner(
             const was_arg_open = isSlashArgPopupOpen(state);
             try insertSanitizedText(l0, state, txt);
             if (!was_arg_open) selectCurrentSlashArgOption(l0, state);
-            if (findActiveSlashArgContext(state.composer.items)) |ctx| {
-                if (ctx.cmd_id == .resume_cmd and (ctx.query.len == 0 or state.sessions.items.len == 0)) sendSessionsListRpc(client, state);
-            }
+            maybeRefreshResumeSessionsList(l0, client, state);
             maybeRefreshAtWorkspaceFiles(l0, client, state);
             return;
         }
@@ -1493,9 +1524,7 @@ fn handleKeyPressInner(
             const was_arg_open = isSlashArgPopupOpen(state);
             try insertSanitizedText(l0, state, u8_buf[0..u8_len]);
             if (!was_arg_open) selectCurrentSlashArgOption(l0, state);
-            if (findActiveSlashArgContext(state.composer.items)) |ctx| {
-                if (ctx.cmd_id == .resume_cmd and (ctx.query.len == 0 or state.sessions.items.len == 0)) sendSessionsListRpc(client, state);
-            }
+            maybeRefreshResumeSessionsList(l0, client, state);
             maybeRefreshAtWorkspaceFiles(l0, client, state);
         }
     }
@@ -1916,13 +1945,37 @@ fn tryExecuteCustomSlashCommand(l0: std.mem.Allocator, client: *serve.Client, st
     return true;
 }
 
+fn maybeTriggerOlderMessagesLoad(l0: std.mem.Allocator, client_opt: ?*serve.Client, state: *TuiAppState) void {
+    const client = client_opt orelse return;
+    if (!state.transcript_has_more_before) return;
+    if (state.is_running or state.switching_session or state.req_session_messages != null) return;
+    if (state.timeline_vp.total_items > state.last_body_rows and state.timeline_vp.scroll_offset > 0) return;
+    state.auto_scroll = false;
+    layout_mod.captureScrollAnchor(state);
+    sendSessionMessagesRpc(l0, client, state) catch {};
+    state.immediate_render_needed = true;
+}
+
+fn maybeRefreshResumeSessionsList(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState) void {
+    if (state.slash_arg_dismissed or state.isModalOpen() or state.queue.focused) return;
+    const ctx = findActiveSlashArgContext(state.composer.items) orelse return;
+    if (ctx.cmd_id != .resume_cmd) return;
+    const query_changed = !std.mem.eql(u8, ctx.query, state.sessionsQuery());
+    const needs_upgrade = (state.sessions_req_limit < rpc.resume_sessions_page_limit and state.sessions_has_more);
+    if (ctx.query.len == 0) {
+        if (query_changed or state.sessions.items.len == 0 or needs_upgrade) {
+            sendSessionsListPageRpc(l0, client, state, "", null, rpc.resume_sessions_page_limit, false) catch {};
+        }
+        return;
+    }
+    if (query_changed or state.sessions.items.len == 0) {
+        sendSessionsListPageRpc(l0, client, state, ctx.query, null, rpc.resume_sessions_page_limit, false) catch {};
+    }
+}
+
 pub fn handlePastedText(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState, raw_txt: []const u8) !void {
     try state_mod.insertPastedText(l0, state, raw_txt);
-    if (findActiveSlashArgContext(state.composer.items)) |ctx| {
-        if (ctx.cmd_id == .resume_cmd and (ctx.query.len == 0 or state.sessions.items.len == 0)) {
-            sendSessionsListRpc(client, state);
-        }
-    }
+    maybeRefreshResumeSessionsList(l0, client, state);
     maybeRefreshAtWorkspaceFiles(l0, client, state);
 }
 

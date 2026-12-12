@@ -31,6 +31,10 @@ const parseCanonicalPermStr = state_mod.parseCanonicalPermStr;
 const flushStreamPacer = state_mod.flushStreamPacer;
 const updateLiveStreamTps = state_mod.updateLiveStreamTps;
 
+pub const welcome_sessions_limit: usize = 6;
+pub const resume_sessions_page_limit: usize = 25;
+pub const transcript_older_page_turns: usize = 30;
+
 pub const StartupOptions = struct {
     initial_prompt: ?[]const u8 = null,
     initial_resume_target: ?[]const u8 = null,
@@ -48,8 +52,82 @@ pub fn needsSessionsListRefresh(state: *const TuiAppState) bool {
 }
 
 pub fn sendSessionsListRpc(client: *serve.Client, state: *TuiAppState) void {
+    sendSessionsListSimple(client, state, resume_sessions_page_limit);
+}
+
+pub fn sendWelcomeSessionsListRpc(client: *serve.Client, state: *TuiAppState) void {
+    sendSessionsListSimple(client, state, welcome_sessions_limit);
+}
+
+fn sendSessionsListSimple(client: *serve.Client, state: *TuiAppState, limit: usize) void {
+    state.setSessionsLatestQuery("");
     if (state.req_sessions_list != null) return;
-    state.req_sessions_list = client.request("session/list", "{}") catch null;
+    state.setSessionsQuery("");
+    state.sessions_req_append = false;
+    state.sessions_req_limit = limit;
+    var pbuf: [64]u8 = undefined;
+    const params = std.fmt.bufPrint(&pbuf, "{{\"limit\":{d}}}", .{limit}) catch "{}";
+    state.req_sessions_list = client.request("session/list", params) catch null;
+}
+
+pub fn sendSessionsListPageRpc(
+    l0: std.mem.Allocator,
+    client: *serve.Client,
+    state: *TuiAppState,
+    query: []const u8,
+    cursor_opt: ?[]const u8,
+    limit: usize,
+    append: bool,
+) !void {
+    state.setSessionsLatestQuery(query);
+    if (state.req_sessions_list != null) return;
+    state.setSessionsQuery(query);
+    state.sessions_req_append = append;
+    state.sessions_req_limit = limit;
+
+    var w: std.Io.Writer.Allocating = .init(l0);
+    defer w.deinit();
+    try w.writer.print("{{\"limit\":{d}", .{limit});
+    if (query.len > 0) {
+        try w.writer.writeAll(",\"query\":");
+        try std.json.Stringify.encodeJsonString(query, .{}, &w.writer);
+    }
+    if (cursor_opt) |cur| {
+        if (cur.len > 0) {
+            try w.writer.writeAll(",\"cursor\":");
+            try std.json.Stringify.encodeJsonString(cur, .{}, &w.writer);
+        }
+    }
+    try w.writer.writeByte('}');
+    state.req_sessions_list = client.request("session/list", w.written()) catch null;
+}
+
+pub fn sendSessionMessagesRpc(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState) !void {
+    if (!state.transcript_has_more_before) return;
+    if (state.is_running or state.switching_session or state.req_session_messages != null) return;
+
+    var w: std.Io.Writer.Allocating = .init(l0);
+    defer w.deinit();
+    try w.writer.print("{{\"branch_generation\":{d},\"before_index\":{d},\"limit_turns\":{d}", .{
+        state.branch_generation,
+        state.transcript_oldest_msg_index,
+        transcript_older_page_turns,
+    });
+    const sid = state.transcriptSessionId();
+    if (sid.len > 0) {
+        try w.writer.writeAll(",\"session_id\":");
+        try std.json.Stringify.encodeJsonString(sid, .{}, &w.writer);
+    }
+    const cur = state.transcriptBeforeCursor();
+    if (cur.len > 0) {
+        try w.writer.writeAll(",\"cursor\":");
+        try std.json.Stringify.encodeJsonString(cur, .{}, &w.writer);
+    }
+    try w.writer.writeByte('}');
+
+    state.transcript_messages_req_epoch = state.session_epoch;
+    state.transcript_messages_req_gen = state.branch_generation;
+    state.req_session_messages = client.request("session/messages", w.written()) catch null;
 }
 
 pub fn sendContextStatsRpc(client: *serve.Client, state: *TuiAppState) void {
@@ -117,7 +195,7 @@ pub fn sendStartupRpcs(
         if (msg.len > 0) state.setNotice(msg);
     }
     if (!has_initial_resume and !has_initial_prompt and state.isWelcomeVisible()) {
-        sendSessionsListRpc(client, state);
+        sendWelcomeSessionsListRpc(client, state);
     }
     if (!has_initial_resume) {
         sendContextStatsRpc(client, state);
@@ -983,8 +1061,27 @@ pub fn applyWorkspaceFilesPayload(l0: std.mem.Allocator, state: *TuiAppState, ob
 }
 
 pub fn applySessionsListPayload(l0: std.mem.Allocator, state: *TuiAppState, obj: std.json.ObjectMap) !void {
-    state.clearSessions(l0);
-    const arr_val = obj.get("sessions") orelse return;
+    try applySessionsListPagePayload(l0, state, obj, false);
+}
+
+pub fn applySessionsListPagePayload(l0: std.mem.Allocator, state: *TuiAppState, obj: std.json.ObjectMap, append: bool) !void {
+    if (!append) {
+        state.clearSessions(l0);
+    }
+    state.sessions_has_more = if (obj.get("has_more")) |v| if (v == .bool) v.bool else false else false;
+    if (obj.get("next_cursor")) |v| {
+        if (v == .string and v.string.len > 0) {
+            state.setSessionsNextCursor(v.string);
+        } else {
+            state.setSessionsNextCursor("");
+        }
+    } else {
+        state.setSessionsNextCursor("");
+    }
+    const arr_val = obj.get("sessions") orelse {
+        if (!append) state.sessions_total = 0;
+        return;
+    };
     if (arr_val != .array) return;
     for (arr_val.array.items) |item| {
         if (item != .object) continue;
@@ -995,6 +1092,28 @@ pub fn applySessionsListPayload(l0: std.mem.Allocator, state: *TuiAppState, obj:
         const turns: usize = if (so.get("turns")) |v| if (v == .integer and v.integer >= 0) @intCast(v.integer) else 0 else 0;
         const upd: i64 = if (so.get("updated_sec")) |v| if (v == .integer) v.integer else 0 else 0;
         const is_cur: bool = if (so.get("is_current")) |v| if (v == .bool) v.bool else false else false;
+
+        // ID-based deduplication across paginated/refreshed session lists
+        var existing_idx: ?usize = null;
+        for (state.sessions.items, 0..) |ex, idx| {
+            if (std.mem.eql(u8, ex.id, id)) {
+                existing_idx = idx;
+                break;
+            }
+        }
+        if (existing_idx) |eidx| {
+            const path_dup = try l0.dupe(u8, path);
+            errdefer l0.free(path_dup);
+            const title_dup = try l0.dupe(u8, title);
+            l0.free(state.sessions.items[eidx].path);
+            l0.free(state.sessions.items[eidx].title);
+            state.sessions.items[eidx].path = path_dup;
+            state.sessions.items[eidx].title = title_dup;
+            state.sessions.items[eidx].turns = turns;
+            state.sessions.items[eidx].updated_sec = upd;
+            state.sessions.items[eidx].is_current = is_cur;
+            continue;
+        }
 
         const id_dup = try l0.dupe(u8, id);
         errdefer l0.free(id_dup);
@@ -1010,6 +1129,80 @@ pub fn applySessionsListPayload(l0: std.mem.Allocator, state: *TuiAppState, obj:
             .is_current = is_cur,
         });
     }
+    state.sessions_total = if (obj.get("total")) |v|
+        if (v == .integer and v.integer >= 0) @intCast(v.integer) else state.sessions.items.len
+    else
+        state.sessions.items.len;
+}
+
+fn feedTranscriptMessagesIntoMarkdown(
+    l0: std.mem.Allocator,
+    md: *md_mod.MarkdownStreamState,
+    state_for_history: ?*TuiAppState,
+    items: []const std.json.Value,
+) !void {
+    for (items) |item| {
+        if (item != .object) continue;
+        const mobj = item.object;
+        const role = if (mobj.get("role")) |rv| if (rv == .string) rv.string else "" else "";
+        const name = if (mobj.get("name")) |nv| if (nv == .string) nv.string else "tool" else "tool";
+        const content = if (mobj.get("content")) |cv| if (cv == .string) cv.string else "" else "";
+        const msg_turn_id: ?u64 = if (mobj.get("turn_id")) |tv|
+            if (tv == .integer and tv.integer > 0) @intCast(tv.integer) else null
+        else
+            null;
+        if (msg_turn_id) |tid| md.noteSeenTurnId(tid);
+        if (std.mem.eql(u8, role, "user")) {
+            if (content.len > 0) {
+                try md.appendUserMessageWithTurnId(l0, content, msg_turn_id);
+                if (state_for_history) |st| try st.pushHistory(l0, content);
+            }
+        } else if (std.mem.eql(u8, role, "assistant")) {
+            if (content.len > 0) {
+                try md.feedText(l0, content);
+                try md.flushPending(l0);
+            }
+        } else if (std.mem.eql(u8, role, "tool")) {
+            const args_sum = if (mobj.get("args_summary")) |sv| if (sv == .string) sv.string else "" else "";
+            const is_err = if (mobj.get("is_error")) |ev| if (ev == .bool) ev.bool else false else false;
+            try md.appendToolStartWithTarget(l0, "", name, args_sum);
+            try md.appendToolEndWithTarget(l0, "", name, args_sum, is_err, content);
+        } else if (std.mem.eql(u8, role, "system")) {
+            if (content.len > 0) {
+                try md.feedText(l0, content);
+                try md.feedText(l0, "\n");
+                try md.flushPending(l0);
+            }
+        }
+    }
+}
+
+fn updateTranscriptPaginationMeta(state: *TuiAppState, obj: std.json.ObjectMap) void {
+    if (obj.get("session_id")) |sv| if (sv == .string and sv.string.len > 0) {
+        state.setTranscriptSessionId(sv.string);
+    };
+    state.transcript_has_more_before = if (obj.get("has_more_before")) |v| if (v == .bool) v.bool else false else false;
+    state.transcript_oldest_msg_index = if (obj.get("oldest_msg_index")) |v|
+        if (v == .integer and v.integer >= 0) @intCast(v.integer) else 0
+    else
+        0;
+    state.transcript_earlier_messages = if (obj.get("earlier_messages")) |v|
+        if (v == .integer and v.integer >= 0) @intCast(v.integer) else 0
+    else
+        0;
+    state.transcript_total_messages = if (obj.get("total_messages")) |v|
+        if (v == .integer and v.integer >= 0) @intCast(v.integer) else 0
+    else
+        0;
+    if (obj.get("before_cursor")) |v| {
+        if (v == .string and v.string.len > 0) {
+            state.setTranscriptBeforeCursor(v.string);
+        } else {
+            state.setTranscriptBeforeCursor("");
+        }
+    } else {
+        state.setTranscriptBeforeCursor("");
+    }
 }
 
 pub fn hydrateTranscriptMessages(l0: std.mem.Allocator, state: *TuiAppState, obj: std.json.ObjectMap) !void {
@@ -1018,6 +1211,7 @@ pub fn hydrateTranscriptMessages(l0: std.mem.Allocator, state: *TuiAppState, obj
     state.active_turn_epoch = null;
     state.turn_interrupt_requested = false;
     state.queue_auto_paused = false;
+    state.resetTranscriptPagination();
     state.clearPendingTurnPrompt(l0);
     state.clearPendingSteerPrompt(l0);
     state.queue.clearOtherEpochs(l0, state.session_epoch);
@@ -1053,42 +1247,26 @@ pub fn hydrateTranscriptMessages(l0: std.mem.Allocator, state: *TuiAppState, obj
     if (obj.get("branch_generation")) |bg| if (bg == .integer and bg.integer >= 0) {
         state.branch_generation = @intCast(bg.integer);
     };
+    updateTranscriptPaginationMeta(state, obj);
 
-    if (obj.get("messages")) |mv| if (mv == .array) {
-        for (mv.array.items) |item| {
-            if (item != .object) continue;
-            const mobj = item.object;
-            const role = if (mobj.get("role")) |rv| if (rv == .string) rv.string else "" else "";
-            const name = if (mobj.get("name")) |nv| if (nv == .string) nv.string else "tool" else "tool";
-            const content = if (mobj.get("content")) |cv| if (cv == .string) cv.string else "" else "";
-            const msg_turn_id: ?u64 = if (mobj.get("turn_id")) |tv|
-                if (tv == .integer and tv.integer > 0) @intCast(tv.integer) else null
-            else
-                null;
-            if (msg_turn_id) |tid| state.md.noteSeenTurnId(tid);
-            if (std.mem.eql(u8, role, "user")) {
-                if (content.len > 0) {
-                    try state.md.appendUserMessageWithTurnId(l0, content, msg_turn_id);
-                    try state.pushHistory(l0, content);
-                }
-            } else if (std.mem.eql(u8, role, "assistant")) {
-                if (content.len > 0) {
-                    try state.md.feedText(l0, content);
-                    try state.md.flushPending(l0);
-                }
-            } else if (std.mem.eql(u8, role, "tool")) {
-                const args_sum = if (mobj.get("args_summary")) |sv| if (sv == .string) sv.string else "" else "";
-                const is_err = if (mobj.get("is_error")) |ev| if (ev == .bool) ev.bool else false else false;
-                try state.md.appendToolStartWithTarget(l0, "", name, args_sum);
-                try state.md.appendToolEndWithTarget(l0, "", name, args_sum, is_err, content);
-            } else if (std.mem.eql(u8, role, "system")) {
-                if (content.len > 0) {
-                    try state.md.feedText(l0, content);
-                    try state.md.feedText(l0, "\n");
-                    try state.md.flushPending(l0);
-                }
+    // Prefer dedicated prompt_history array when provided so composer Up/Down stays complete even on tail-bounded resume
+    var hydrated_prompt_history = false;
+    if (obj.get("prompt_history")) |phv| if (phv == .array) {
+        hydrated_prompt_history = true;
+        for (phv.array.items) |pitem| {
+            if (pitem == .string and pitem.string.len > 0) {
+                try state.pushHistory(l0, pitem.string);
             }
         }
+    };
+
+    if (obj.get("messages")) |mv| if (mv == .array) {
+        try feedTranscriptMessagesIntoMarkdown(
+            l0,
+            &state.md,
+            if (hydrated_prompt_history) null else state,
+            mv.array.items,
+        );
     };
     state.is_running = false;
     state.req_turn_send = null;
@@ -1096,6 +1274,34 @@ pub fn hydrateTranscriptMessages(l0: std.mem.Allocator, state: *TuiAppState, obj
     state.auto_scroll = true;
     state.scroll_anchor = null;
     state.row_cache.resetForNewSession();
+}
+
+/// Applies an older-page `session/messages` response cleanly without resetting composer history,
+/// fold overrides, timeline preferences, or running queue. Keeps `tui/rpc.zig` decoupled from `tui/layout.zig`.
+pub fn applySessionMessagesPayload(l0: std.mem.Allocator, state: *TuiAppState, obj: std.json.ObjectMap) !void {
+    if (state.transcript_messages_req_epoch != state.session_epoch or
+        state.transcript_messages_req_gen != state.branch_generation)
+    {
+        return;
+    }
+    if (obj.get("branch_generation")) |bg| if (bg == .integer and bg.integer >= 0) {
+        if (@as(u32, @intCast(bg.integer)) != state.branch_generation) return;
+    };
+    if (obj.get("session_id")) |sv| if (sv == .string and sv.string.len > 0) {
+        if (state.transcriptSessionId().len > 0 and !std.mem.eql(u8, sv.string, state.transcriptSessionId())) return;
+    };
+
+    if (obj.get("messages")) |mv| if (mv == .array and mv.array.items.len > 0) {
+        var older_md = md_mod.MarkdownStreamState.init();
+        defer older_md.deinit(l0);
+        older_md.io_opt = state.io_opt;
+        older_md.next_line_id = state.md.next_line_id;
+        try feedTranscriptMessagesIntoMarkdown(l0, &older_md, null, mv.array.items);
+        try state.md.prependFrom(l0, &older_md);
+        state.row_cache.invalidate();
+        state.preserve_scroll_anchor_once = true;
+    };
+    updateTranscriptPaginationMeta(state, obj);
 }
 
 pub fn hydrateUnknownCallsFromArray(l0: std.mem.Allocator, state: *TuiAppState, obj: std.json.ObjectMap, key: []const u8) !void {
@@ -1340,6 +1546,20 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         state.workspace_files_state = .failed;
                     } else if (state.req_sessions_list != null and resp_id == state.req_sessions_list.?) {
                         state.req_sessions_list = null;
+                        state.sessions_req_append = false;
+                    } else if (state.req_session_messages != null and resp_id == state.req_session_messages.?) {
+                        state.req_session_messages = null;
+                        if (is_busy) {
+                            state.setNotice(busy_notice);
+                        } else if (err_code != null and
+                            (err_code.? == serve.RpcErrorCode.stale_branch_gen or err_code.? == serve.RpcErrorCode.invalid_params))
+                        {
+                            state.transcript_has_more_before = false;
+                            state.setTranscriptBeforeCursor("");
+                            state.setNotice(msg);
+                        } else {
+                            state.setNotice(msg);
+                        }
                     } else if (state.req_approval_resolve != null and resp_id == state.req_approval_resolve.?) {
                         state.req_approval_resolve = null;
                         if (state.pending_approval) |*ap| {
@@ -1531,8 +1751,9 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         if (robj.get("branch_generation")) |bg| if (bg == .integer and bg.integer >= 0) {
                             state.branch_generation = @intCast(bg.integer);
                         };
+                        state.resetTranscriptPagination();
                         if (needsSessionsListRefresh(state)) {
-                            sendSessionsListRpc(client, state);
+                            sendWelcomeSessionsListRpc(client, state);
                         }
                         sendContextStatsRpc(client, state);
                         state.setNotice("new session");
@@ -1655,8 +1876,20 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         sendJobsListRpc(client, state);
                     } else if (state.req_sessions_list != null and resp_id == state.req_sessions_list.?) {
                         state.req_sessions_list = null;
-                        try applySessionsListPayload(l0, state, robj);
+                        const was_append = state.sessions_req_append;
+                        state.sessions_req_append = false;
+                        try applySessionsListPagePayload(l0, state, robj, was_append);
+                        if (!state.slash_arg_dismissed and !state.isModalOpen() and !state.queue.focused) {
+                            if (comp.findActiveSlashArgContext(state.composer.items)) |ctx| {
+                                if (ctx.cmd_id == .resume_cmd and !std.mem.eql(u8, ctx.query, state.sessionsQuery())) {
+                                    sendSessionsListPageRpc(l0, client, state, ctx.query, null, resume_sessions_page_limit, false) catch {};
+                                }
+                            }
+                        }
                         is_bg_metadata = !state.panel.open and !state_mod.isSlashArgPopupOpen(state);
+                    } else if (state.req_session_messages != null and resp_id == state.req_session_messages.?) {
+                        state.req_session_messages = null;
+                        try applySessionMessagesPayload(l0, state, robj);
                     } else if (state.req_session_resume != null and resp_id == state.req_session_resume.?) {
                         state.req_session_resume = null;
                         try applySessionResumePayload(l0, state, client, robj);
