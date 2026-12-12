@@ -2200,15 +2200,25 @@ fn execInteractiveTui(
     defer session.deinit();
 
     const pair = try net_mod.UnixSocketPair.create();
+    var client = serve_mod.Client.connectFd(gpa, io, pair.client_fd);
     var group: std.Io.Group = .init;
+    var server_started = false;
+    errdefer {
+        if (!server_started) {
+            const sf: std.Io.File = .{ .handle = pair.server_fd, .flags = .{ .nonblocking = false } };
+            sf.close(io);
+        }
+        client.deinit();
+        session.pushCommand(.close) catch {};
+        group.await(io) catch {};
+    }
     try group.concurrent(io, sessionRunEntry, .{session});
     try group.concurrent(io, embeddedServerEntry, .{ io, gpa, session, pair.server_fd });
-
-    var client = serve_mod.Client.connectFd(gpa, io, pair.client_fd);
-    defer client.deinit();
+    server_started = true;
 
     const initial: ?[]const u8 = if (opts.prompt.len > 0) opts.prompt else null;
     try tui_mod.runWithPrompt(gpa, io, env_map, &client, initial);
+    client.deinit();
     try group.await(io);
 }
 
@@ -3254,4 +3264,8 @@ test "parseCliArgs update flags, compareSemver, release JSON parsing, and SHA256
     const copied_bytes = try std.Io.Dir.cwd().readFileAlloc(io, dst_p, gpa, .limited(1024));
     defer gpa.free(copied_bytes);
     try std.testing.expectEqualStrings("abc", copied_bytes);
+}
+
+test "ZBIT_VERSION literal stays in sync with ext.ZBIT_VERSION exposed over config/get" {
+    try std.testing.expectEqualStrings(ZBIT_VERSION, ext_mod.ZBIT_VERSION);
 }

@@ -42,7 +42,26 @@ fn nsToUs(ns: u64) f64 {
     return @as(f64, @floatFromInt(ns)) / 1000.0;
 }
 
+const TuiStreamingMetrics = struct {
+    history_turns: usize = 500,
+    history_lines: usize = 0,
+    delta_samples: usize = 0,
+    delta_committed_bumps: usize = 0,
+    delta_wall: Percentiles = undefined,
+    delta_cpu: Percentiles = undefined,
+    newline_samples: usize = 0,
+    newline_prefix_bumps: usize = 0,
+    newline_wall: Percentiles = undefined,
+    newline_cpu: Percentiles = undefined,
+    tool_lookup_samples: usize = 0,
+    tool_lookup_cpu: Percentiles = undefined,
+    unclosed_bracket_bytes: usize = 0,
+    unclosed_bracket_cpu: Percentiles = undefined,
+};
+
 const BenchReport = struct {
+    tui_only: bool = false,
+
     // 1. 1MB (~256K tokens) SegmentStore append + fillIovecs (pure CPU, 0 fsync)
     seg_logical_bytes: usize = 0,
     seg_segments: usize = 0,
@@ -94,6 +113,9 @@ const BenchReport = struct {
     tui_100_off: tui_mod.TuiBenchMetrics = undefined,
     tui_1000_auto: tui_mod.TuiBenchMetrics = undefined,
     tui_1000_off: tui_mod.TuiBenchMetrics = undefined,
+
+    // 7. TUI streaming-delta / newline incremental rebuild & inline O(L) guard
+    tui_streaming: TuiStreamingMetrics = .{},
 };
 
 pub fn main(init: std.process.Init) !void {
@@ -102,17 +124,22 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
 
     var json_mode = false;
+    var tui_only = false;
     for (args[1..]) |a| {
         if (std.mem.eql(u8, a, "--json")) json_mode = true;
+        if (std.mem.eql(u8, a, "--tui-only")) tui_only = true;
     }
 
-    var report: BenchReport = .{};
-    try benchSegmentStore1MB(io, gpa, &report);
-    try benchSseScannerZeroAlloc(io, gpa, &report);
-    try benchArena1000Turns(io, gpa, &report);
-    try benchInProcessGrep(io, gpa, &report);
-    try benchWalAppendFsync(io, gpa, &report);
+    var report: BenchReport = .{ .tui_only = tui_only };
+    if (!tui_only) {
+        try benchSegmentStore1MB(io, gpa, &report);
+        try benchSseScannerZeroAlloc(io, gpa, &report);
+        try benchArena1000Turns(io, gpa, &report);
+        try benchInProcessGrep(io, gpa, &report);
+        try benchWalAppendFsync(io, gpa, &report);
+    }
     try benchTuiRenderFrames(io, gpa, &report);
+    try benchTuiStreamingDeltas(io, gpa, &report);
 
     var out_buf: [8192]u8 = undefined;
     var stdout = std.Io.File.stdout().writer(io, &out_buf);
@@ -463,113 +490,220 @@ fn benchTuiRenderFrames(io: std.Io, gpa: std.mem.Allocator, report: *BenchReport
     report.tui_1000_off = try tui_mod.benchmarkRenderFrames(io, gpa, 1000, .off, 15);
 }
 
+fn benchTuiStreamingDeltas(io: std.Io, gpa: std.mem.Allocator, report: *BenchReport) !void {
+    const history_turns: usize = 500;
+    const delta_iters: usize = 200;
+    const newline_iters: usize = 200;
+    const tool_iters: usize = 100;
+    const bracket_bytes: usize = 16 * 1024;
+
+    var md = tui_mod.MarkdownStreamState.init();
+    defer md.deinit(gpa);
+
+    for (0..history_turns) |ti| {
+        var ubuf: [48]u8 = undefined;
+        const umsg = try std.fmt.bufPrint(&ubuf, "Turn {d}: verify streaming incremental state", .{ti + 1});
+        try md.appendUserMessage(gpa, umsg);
+        try md.feedThinking(gpa, "analyzing incremental turn index\n");
+        try md.feedText(gpa, "## Notes\n```zig\nconst v = 1;\n```\n");
+    }
+    try md.flushPending(gpa);
+    try md.appendUserMessage(gpa, "Active streaming turn");
+
+    const history_lines = md.lines.items.len;
+
+    // A. Intra-line reasoning/text delta ingestion (must not bump committed_generation)
+    var delta_wall: [delta_iters]u64 = undefined;
+    var delta_cpu: [delta_iters]u64 = undefined;
+    const committed_before = md.committed_generation;
+    for (0..delta_iters) |i| {
+        const w0 = std.Io.Clock.awake.now(io);
+        const c0 = std.Io.Clock.cpu_thread.now(io);
+        if (i < delta_iters / 2) {
+            try md.feedThinking(gpa, "token ");
+        } else {
+            if (i == delta_iters / 2) try md.feedText(gpa, "\n");
+            try md.feedText(gpa, "delta ");
+        }
+        const c1 = std.Io.Clock.cpu_thread.now(io);
+        const w1 = std.Io.Clock.awake.now(io);
+        delta_wall[i] = nsDelta(w0, w1);
+        delta_cpu[i] = nsDelta(c0, c1);
+    }
+    const delta_committed_bumps = @as(usize, @intCast(md.committed_generation -% committed_before)) -| 2;
+
+    // B. Newline-terminated incremental commits inside active turn (must not bump prefix_generation)
+    try md.feedText(gpa, "\n```zig\n");
+    var nl_wall: [newline_iters]u64 = undefined;
+    var nl_cpu: [newline_iters]u64 = undefined;
+    const prefix_before = md.prefix_generation;
+    for (0..newline_iters) |i| {
+        const line_txt = if (i % 4 == 0) "const alpha = 42;\n" else "    sum += alpha;\n";
+        const w0 = std.Io.Clock.awake.now(io);
+        const c0 = std.Io.Clock.cpu_thread.now(io);
+        try md.feedText(gpa, line_txt);
+        const c1 = std.Io.Clock.cpu_thread.now(io);
+        const w1 = std.Io.Clock.awake.now(io);
+        nl_wall[i] = nsDelta(w0, w1);
+        nl_cpu[i] = nsDelta(c0, c1);
+    }
+    try md.feedText(gpa, "```\n");
+    const nl_prefix_bumps = @as(usize, @intCast(md.prefix_generation -% prefix_before));
+
+    // C. O(1) active-tool map lookup over large history
+    var tool_cpu: [tool_iters]u64 = undefined;
+    for (0..tool_iters) |i| {
+        var cid_buf: [32]u8 = undefined;
+        const cid = try std.fmt.bufPrint(&cid_buf, "bench_call_{d}", .{i});
+        const c0 = std.Io.Clock.cpu_thread.now(io);
+        try md.appendToolStartWithId(gpa, cid, "read");
+        try md.appendToolEndWithId(gpa, cid, "read", false, "ok");
+        const c1 = std.Io.Clock.cpu_thread.now(io);
+        tool_cpu[i] = nsDelta(c0, c1);
+    }
+
+    // D. Unclosed '[' inline parse linear-time check (P1-21)
+    const brackets = try gpa.alloc(u8, bracket_bytes);
+    defer gpa.free(brackets);
+    @memset(brackets, '[');
+    const bracket_samples: usize = 20;
+    var br_cpu: [bracket_samples]u64 = undefined;
+    for (0..bracket_samples) |i| {
+        const c0 = std.Io.Clock.cpu_thread.now(io);
+        const spans = try tui_mod.parseInlineMarkdown(gpa, brackets);
+        const c1 = std.Io.Clock.cpu_thread.now(io);
+        std.mem.doNotOptimizeAway(spans.len);
+        gpa.free(spans);
+        br_cpu[i] = nsDelta(c0, c1);
+    }
+
+    report.tui_streaming = .{
+        .history_turns = history_turns,
+        .history_lines = history_lines,
+        .delta_samples = delta_iters,
+        .delta_committed_bumps = delta_committed_bumps,
+        .delta_wall = computePercentiles(&delta_wall),
+        .delta_cpu = computePercentiles(&delta_cpu),
+        .newline_samples = newline_iters,
+        .newline_prefix_bumps = nl_prefix_bumps,
+        .newline_wall = computePercentiles(&nl_wall),
+        .newline_cpu = computePercentiles(&nl_cpu),
+        .tool_lookup_samples = tool_iters,
+        .tool_lookup_cpu = computePercentiles(&tool_cpu),
+        .unclosed_bracket_bytes = bracket_bytes,
+        .unclosed_bracket_cpu = computePercentiles(&br_cpu),
+    };
+}
+
 fn printHumanReport(w: *std.Io.Writer, r: *const BenchReport) !void {
     try w.writeAll("=== zbit Reproducible Microbenchmarks (explicit CPU vs fsync & logical vs retained bytes) ===\n");
-    try w.writeAll("Context spec: 256K tokens ~= 1,048,576 bytes (256 x 4096B pure-text messages, 0 attachments)\n\n");
+    if (!r.tui_only) {
+        try w.writeAll("Context spec: 256K tokens ~= 1,048,576 bytes (256 x 4096B pure-text messages, 0 attachments)\n\n");
 
-    try w.print(
-        "[1] SegmentStore (1MB+ context, append 4KB + fillIovecs, fsync=excluded, n={d})\n" ++
-            "    logical_bytes={d}  segments={d}\n" ++
-            "    wall_us : p50={d:.2}  p95={d:.2}  p99={d:.2}\n" ++
-            "    cpu_us  : p50={d:.2}  p95={d:.2}  p99={d:.2}  (target < 1000.00 us)\n\n",
-        .{
-            r.seg_samples,
-            r.seg_logical_bytes,
-            r.seg_segments,
-            nsToUs(r.seg_wall.p50_ns),
-            nsToUs(r.seg_wall.p95_ns),
-            nsToUs(r.seg_wall.p99_ns),
-            nsToUs(r.seg_cpu.p50_ns),
-            nsToUs(r.seg_cpu.p95_ns),
-            nsToUs(r.seg_cpu.p99_ns),
-        },
-    );
+        try w.print(
+            "[1] SegmentStore (1MB+ context, append 4KB + fillIovecs, fsync=excluded, n={d})\n" ++
+                "    logical_bytes={d}  segments={d}\n" ++
+                "    wall_us : p50={d:.2}  p95={d:.2}  p99={d:.2}\n" ++
+                "    cpu_us  : p50={d:.2}  p95={d:.2}  p99={d:.2}  (target < 1000.00 us)\n\n",
+            .{
+                r.seg_samples,
+                r.seg_logical_bytes,
+                r.seg_segments,
+                nsToUs(r.seg_wall.p50_ns),
+                nsToUs(r.seg_wall.p95_ns),
+                nsToUs(r.seg_wall.p99_ns),
+                nsToUs(r.seg_cpu.p50_ns),
+                nsToUs(r.seg_cpu.p95_ns),
+                nsToUs(r.seg_cpu.p99_ns),
+            },
+        );
 
-    try w.print(
-        "[2] SseScanner throughput + 0 heap allocs (CountingAllocator, n={d})\n" ++
-            "    payload_bytes={d}  frames_per_scan={d}  heap_allocs={d} (target=0)\n" ++
-            "    wall_us : p50={d:.2}  p95={d:.2}  p99={d:.2}\n" ++
-            "    cpu_us  : p50={d:.2}  p95={d:.2}  p99={d:.2}\n" ++
-            "    throughput: {d:.1} MB/s  ({d:.0} frames/s at p50)\n\n",
-        .{
-            r.sse_samples,
-            r.sse_payload_bytes,
-            r.sse_frames_per_scan,
-            r.sse_heap_allocs,
-            nsToUs(r.sse_wall.p50_ns),
-            nsToUs(r.sse_wall.p95_ns),
-            nsToUs(r.sse_wall.p99_ns),
-            nsToUs(r.sse_cpu.p50_ns),
-            nsToUs(r.sse_cpu.p95_ns),
-            nsToUs(r.sse_cpu.p99_ns),
-            r.sse_mb_per_sec,
-            r.sse_frames_per_sec,
-        },
-    );
+        try w.print(
+            "[2] SseScanner throughput + 0 heap allocs (CountingAllocator, n={d})\n" ++
+                "    payload_bytes={d}  frames_per_scan={d}  heap_allocs={d} (target=0)\n" ++
+                "    wall_us : p50={d:.2}  p95={d:.2}  p99={d:.2}\n" ++
+                "    cpu_us  : p50={d:.2}  p95={d:.2}  p99={d:.2}\n" ++
+                "    throughput: {d:.1} MB/s  ({d:.0} frames/s at p50)\n\n",
+            .{
+                r.sse_samples,
+                r.sse_payload_bytes,
+                r.sse_frames_per_scan,
+                r.sse_heap_allocs,
+                nsToUs(r.sse_wall.p50_ns),
+                nsToUs(r.sse_wall.p95_ns),
+                nsToUs(r.sse_wall.p99_ns),
+                nsToUs(r.sse_cpu.p50_ns),
+                nsToUs(r.sse_cpu.p95_ns),
+                nsToUs(r.sse_cpu.p99_ns),
+                r.sse_mb_per_sec,
+                r.sse_frames_per_sec,
+            },
+        );
 
-    try w.print(
-        "[3] ArenaAllocator retain_with_limit stability ({d} turns, spike@500={d}B, limit={d}B)\n" ++
-            "    normal_logical_bytes={d}  peak_backing_bytes={d}  retained_capacity_bytes={d}\n" ++
-            "    post_stabilize_backing_allocs={d} (turns 502..999, target=0)\n" ++
-            "    per_turn_cpu_us: p50={d:.2}  p95={d:.2}  p99={d:.2}\n\n",
-        .{
-            r.arena_turns,
-            r.arena_spike_logical_bytes,
-            r.arena_retain_limit_bytes,
-            r.arena_normal_logical_bytes,
-            r.arena_peak_backing_bytes,
-            r.arena_retained_capacity_bytes,
-            r.arena_post_stabilize_allocs,
-            nsToUs(r.arena_turn_cpu.p50_ns),
-            nsToUs(r.arena_turn_cpu.p95_ns),
-            nsToUs(r.arena_turn_cpu.p99_ns),
-        },
-    );
+        try w.print(
+            "[3] ArenaAllocator retain_with_limit stability ({d} turns, spike@500={d}B, limit={d}B)\n" ++
+                "    normal_logical_bytes={d}  peak_backing_bytes={d}  retained_capacity_bytes={d}\n" ++
+                "    post_stabilize_backing_allocs={d} (turns 502..999, target=0)\n" ++
+                "    per_turn_cpu_us: p50={d:.2}  p95={d:.2}  p99={d:.2}\n\n",
+            .{
+                r.arena_turns,
+                r.arena_spike_logical_bytes,
+                r.arena_retain_limit_bytes,
+                r.arena_normal_logical_bytes,
+                r.arena_peak_backing_bytes,
+                r.arena_retained_capacity_bytes,
+                r.arena_post_stabilize_allocs,
+                nsToUs(r.arena_turn_cpu.p50_ns),
+                nsToUs(r.arena_turn_cpu.p95_ns),
+                nsToUs(r.arena_turn_cpu.p99_ns),
+            },
+        );
 
-    try w.print(
-        "[4] In-process grep literal scan on src/ (n={d})\n" ++
-            "    files_scanned={d}  total_bytes={d}  matches={d}\n" ++
-            "    wall_us : p50={d:.2}  p95={d:.2}  p99={d:.2}  ({d:.1} MB/s at p50)\n" ++
-            "    cpu_us  : p50={d:.2}  p95={d:.2}  p99={d:.2}\n\n",
-        .{
-            r.grep_samples,
-            r.grep_files_scanned,
-            r.grep_total_bytes,
-            r.grep_matches,
-            nsToUs(r.grep_wall.p50_ns),
-            nsToUs(r.grep_wall.p95_ns),
-            nsToUs(r.grep_wall.p99_ns),
-            r.grep_mb_per_sec,
-            nsToUs(r.grep_cpu.p50_ns),
-            nsToUs(r.grep_cpu.p95_ns),
-            nsToUs(r.grep_cpu.p99_ns),
-        },
-    );
+        try w.print(
+            "[4] In-process grep literal scan on src/ (n={d})\n" ++
+                "    files_scanned={d}  total_bytes={d}  matches={d}\n" ++
+                "    wall_us : p50={d:.2}  p95={d:.2}  p99={d:.2}  ({d:.1} MB/s at p50)\n" ++
+                "    cpu_us  : p50={d:.2}  p95={d:.2}  p99={d:.2}\n\n",
+            .{
+                r.grep_samples,
+                r.grep_files_scanned,
+                r.grep_total_bytes,
+                r.grep_matches,
+                nsToUs(r.grep_wall.p50_ns),
+                nsToUs(r.grep_wall.p95_ns),
+                nsToUs(r.grep_wall.p99_ns),
+                r.grep_mb_per_sec,
+                nsToUs(r.grep_cpu.p50_ns),
+                nsToUs(r.grep_cpu.p95_ns),
+                nsToUs(r.grep_cpu.p99_ns),
+            },
+        );
 
-    try w.print(
-        "[5] WalWriter.appendFsync latency (fsync=included, separated from pure serialize+CRC32 CPU, n={d})\n" ++
-            "    record_bytes={d}\n" ++
-            "    serialize_crc32_cpu_us : p50={d:.2}  p95={d:.2}  p99={d:.2}  (fsync=excluded)\n" ++
-            "    append_fsync_cpu_us    : p50={d:.2}  p95={d:.2}  p99={d:.2}\n" ++
-            "    append_fsync_wall_us   : p50={d:.2}  p95={d:.2}  p99={d:.2}  (fsync=included)\n" ++
-            "    derived_fsync_wait_us  : p50={d:.2}  p95={d:.2}  p99={d:.2}\n",
-        .{
-            r.wal_samples,
-            r.wal_record_bytes,
-            nsToUs(r.wal_serialize_cpu.p50_ns),
-            nsToUs(r.wal_serialize_cpu.p95_ns),
-            nsToUs(r.wal_serialize_cpu.p99_ns),
-            nsToUs(r.wal_append_fsync_cpu.p50_ns),
-            nsToUs(r.wal_append_fsync_cpu.p95_ns),
-            nsToUs(r.wal_append_fsync_cpu.p99_ns),
-            nsToUs(r.wal_append_fsync_wall.p50_ns),
-            nsToUs(r.wal_append_fsync_wall.p95_ns),
-            nsToUs(r.wal_append_fsync_wall.p99_ns),
-            nsToUs(r.wal_fsync_wait_p50_ns),
-            nsToUs(r.wal_fsync_wait_p95_ns),
-            nsToUs(r.wal_fsync_wait_p99_ns),
-        },
-    );
+        try w.print(
+            "[5] WalWriter.appendFsync latency (fsync=included, separated from pure serialize+CRC32 CPU, n={d})\n" ++
+                "    record_bytes={d}\n" ++
+                "    serialize_crc32_cpu_us : p50={d:.2}  p95={d:.2}  p99={d:.2}  (fsync=excluded)\n" ++
+                "    append_fsync_cpu_us    : p50={d:.2}  p95={d:.2}  p99={d:.2}\n" ++
+                "    append_fsync_wall_us   : p50={d:.2}  p95={d:.2}  p99={d:.2}  (fsync=included)\n" ++
+                "    derived_fsync_wait_us  : p50={d:.2}  p95={d:.2}  p99={d:.2}\n",
+            .{
+                r.wal_samples,
+                r.wal_record_bytes,
+                nsToUs(r.wal_serialize_cpu.p50_ns),
+                nsToUs(r.wal_serialize_cpu.p95_ns),
+                nsToUs(r.wal_serialize_cpu.p99_ns),
+                nsToUs(r.wal_append_fsync_cpu.p50_ns),
+                nsToUs(r.wal_append_fsync_cpu.p95_ns),
+                nsToUs(r.wal_append_fsync_cpu.p99_ns),
+                nsToUs(r.wal_append_fsync_wall.p50_ns),
+                nsToUs(r.wal_append_fsync_wall.p95_ns),
+                nsToUs(r.wal_append_fsync_wall.p99_ns),
+                nsToUs(r.wal_fsync_wait_p50_ns),
+                nsToUs(r.wal_fsync_wait_p95_ns),
+                nsToUs(r.wal_fsync_wait_p99_ns),
+            },
+        );
+    }
 
     const tui_cases = [_]tui_mod.TuiBenchMetrics{
         r.tui_100_auto,
@@ -599,84 +733,121 @@ fn printHumanReport(w: *std.Io.Writer, r: *const BenchReport) !void {
             },
         );
     }
+
+    const ts = r.tui_streaming;
+    try w.print(
+        "\n[7] TUI streaming-delta / newline incremental rebuild (history={d} turns / {d} lines)\n" ++
+            "    intra_line_delta (n={d}, committed_bumps={d}) : wall_p50={d:.2}us p95={d:.2}us p99={d:.2}us | cpu_p50={d:.2}us\n" ++
+            "    newline_commit   (n={d}, prefix_bumps={d})    : wall_p50={d:.2}us p95={d:.2}us p99={d:.2}us | cpu_p50={d:.2}us\n" ++
+            "    active_tool_map  (n={d})                     : cpu_p50={d:.2}us p95={d:.2}us p99={d:.2}us\n" ++
+            "    unclosed_bracket ({d}B)                      : cpu_p50={d:.2}us p95={d:.2}us p99={d:.2}us\n",
+        .{
+            ts.history_turns,
+            ts.history_lines,
+            ts.delta_samples,
+            ts.delta_committed_bumps,
+            nsToUs(ts.delta_wall.p50_ns),
+            nsToUs(ts.delta_wall.p95_ns),
+            nsToUs(ts.delta_wall.p99_ns),
+            nsToUs(ts.delta_cpu.p50_ns),
+            ts.newline_samples,
+            ts.newline_prefix_bumps,
+            nsToUs(ts.newline_wall.p50_ns),
+            nsToUs(ts.newline_wall.p95_ns),
+            nsToUs(ts.newline_wall.p99_ns),
+            nsToUs(ts.newline_cpu.p50_ns),
+            ts.tool_lookup_samples,
+            nsToUs(ts.tool_lookup_cpu.p50_ns),
+            nsToUs(ts.tool_lookup_cpu.p95_ns),
+            nsToUs(ts.tool_lookup_cpu.p99_ns),
+            ts.unclosed_bracket_bytes,
+            nsToUs(ts.unclosed_bracket_cpu.p50_ns),
+            nsToUs(ts.unclosed_bracket_cpu.p95_ns),
+            nsToUs(ts.unclosed_bracket_cpu.p99_ns),
+        },
+    );
 }
 
 fn printJsonReport(w: *std.Io.Writer, r: *const BenchReport) !void {
-    try w.print(
-        "{{\"schema_ver\":1,\"segment_store_1mb\":{{\"logical_bytes\":{d},\"segments\":{d},\"samples\":{d},\"fsync\":false,\"wall_p50_ns\":{d},\"wall_p95_ns\":{d},\"wall_p99_ns\":{d},\"cpu_p50_ns\":{d},\"cpu_p95_ns\":{d},\"cpu_p99_ns\":{d}}},",
-        .{
-            r.seg_logical_bytes,
-            r.seg_segments,
-            r.seg_samples,
-            r.seg_wall.p50_ns,
-            r.seg_wall.p95_ns,
-            r.seg_wall.p99_ns,
-            r.seg_cpu.p50_ns,
-            r.seg_cpu.p95_ns,
-            r.seg_cpu.p99_ns,
-        },
-    );
-    try w.print(
-        "\"sse_scanner\":{{\"payload_bytes\":{d},\"frames_per_scan\":{d},\"samples\":{d},\"heap_allocs\":{d},\"wall_p50_ns\":{d},\"wall_p95_ns\":{d},\"wall_p99_ns\":{d},\"cpu_p50_ns\":{d},\"mb_per_sec\":{d:.2},\"frames_per_sec\":{d:.0}}},",
-        .{
-            r.sse_payload_bytes,
-            r.sse_frames_per_scan,
-            r.sse_samples,
-            r.sse_heap_allocs,
-            r.sse_wall.p50_ns,
-            r.sse_wall.p95_ns,
-            r.sse_wall.p99_ns,
-            r.sse_cpu.p50_ns,
-            r.sse_mb_per_sec,
-            r.sse_frames_per_sec,
-        },
-    );
-    try w.print(
-        "\"arena_1000_turns\":{{\"turns\":{d},\"retain_limit_bytes\":{d},\"normal_logical_bytes\":{d},\"spike_logical_bytes\":{d},\"peak_backing_bytes\":{d},\"retained_capacity_bytes\":{d},\"post_stabilize_allocs\":{d},\"cpu_p50_ns\":{d},\"cpu_p95_ns\":{d},\"cpu_p99_ns\":{d}}},",
-        .{
-            r.arena_turns,
-            r.arena_retain_limit_bytes,
-            r.arena_normal_logical_bytes,
-            r.arena_spike_logical_bytes,
-            r.arena_peak_backing_bytes,
-            r.arena_retained_capacity_bytes,
-            r.arena_post_stabilize_allocs,
-            r.arena_turn_cpu.p50_ns,
-            r.arena_turn_cpu.p95_ns,
-            r.arena_turn_cpu.p99_ns,
-        },
-    );
-    try w.print(
-        "\"grep_src_literal\":{{\"files_scanned\":{d},\"total_bytes\":{d},\"matches\":{d},\"samples\":{d},\"wall_p50_ns\":{d},\"wall_p95_ns\":{d},\"wall_p99_ns\":{d},\"cpu_p50_ns\":{d},\"mb_per_sec\":{d:.2}}},",
-        .{
-            r.grep_files_scanned,
-            r.grep_total_bytes,
-            r.grep_matches,
-            r.grep_samples,
-            r.grep_wall.p50_ns,
-            r.grep_wall.p95_ns,
-            r.grep_wall.p99_ns,
-            r.grep_cpu.p50_ns,
-            r.grep_mb_per_sec,
-        },
-    );
-    try w.print(
-        "\"wal_append_fsync\":{{\"samples\":{d},\"record_bytes\":{d},\"serialize_cpu_p50_ns\":{d},\"serialize_cpu_p95_ns\":{d},\"serialize_cpu_p99_ns\":{d},\"append_fsync_wall_p50_ns\":{d},\"append_fsync_wall_p95_ns\":{d},\"append_fsync_wall_p99_ns\":{d},\"append_fsync_cpu_p50_ns\":{d},\"derived_fsync_wait_p50_ns\":{d},\"derived_fsync_wait_p95_ns\":{d},\"derived_fsync_wait_p99_ns\":{d}}},",
-        .{
-            r.wal_samples,
-            r.wal_record_bytes,
-            r.wal_serialize_cpu.p50_ns,
-            r.wal_serialize_cpu.p95_ns,
-            r.wal_serialize_cpu.p99_ns,
-            r.wal_append_fsync_wall.p50_ns,
-            r.wal_append_fsync_wall.p95_ns,
-            r.wal_append_fsync_wall.p99_ns,
-            r.wal_append_fsync_cpu.p50_ns,
-            r.wal_fsync_wait_p50_ns,
-            r.wal_fsync_wait_p95_ns,
-            r.wal_fsync_wait_p99_ns,
-        },
-    );
+    if (r.tui_only) {
+        try w.writeAll("{\"schema_ver\":1,\"tui_only\":true,");
+    } else {
+        try w.print(
+            "{{\"schema_ver\":1,\"segment_store_1mb\":{{\"logical_bytes\":{d},\"segments\":{d},\"samples\":{d},\"fsync\":false,\"wall_p50_ns\":{d},\"wall_p95_ns\":{d},\"wall_p99_ns\":{d},\"cpu_p50_ns\":{d},\"cpu_p95_ns\":{d},\"cpu_p99_ns\":{d}}},",
+            .{
+                r.seg_logical_bytes,
+                r.seg_segments,
+                r.seg_samples,
+                r.seg_wall.p50_ns,
+                r.seg_wall.p95_ns,
+                r.seg_wall.p99_ns,
+                r.seg_cpu.p50_ns,
+                r.seg_cpu.p95_ns,
+                r.seg_cpu.p99_ns,
+            },
+        );
+        try w.print(
+            "\"sse_scanner\":{{\"payload_bytes\":{d},\"frames_per_scan\":{d},\"samples\":{d},\"heap_allocs\":{d},\"wall_p50_ns\":{d},\"wall_p95_ns\":{d},\"wall_p99_ns\":{d},\"cpu_p50_ns\":{d},\"mb_per_sec\":{d:.2},\"frames_per_sec\":{d:.0}}},",
+            .{
+                r.sse_payload_bytes,
+                r.sse_frames_per_scan,
+                r.sse_samples,
+                r.sse_heap_allocs,
+                r.sse_wall.p50_ns,
+                r.sse_wall.p95_ns,
+                r.sse_wall.p99_ns,
+                r.sse_cpu.p50_ns,
+                r.sse_mb_per_sec,
+                r.sse_frames_per_sec,
+            },
+        );
+        try w.print(
+            "\"arena_1000_turns\":{{\"turns\":{d},\"retain_limit_bytes\":{d},\"normal_logical_bytes\":{d},\"spike_logical_bytes\":{d},\"peak_backing_bytes\":{d},\"retained_capacity_bytes\":{d},\"post_stabilize_allocs\":{d},\"cpu_p50_ns\":{d},\"cpu_p95_ns\":{d},\"cpu_p99_ns\":{d}}},",
+            .{
+                r.arena_turns,
+                r.arena_retain_limit_bytes,
+                r.arena_normal_logical_bytes,
+                r.arena_spike_logical_bytes,
+                r.arena_peak_backing_bytes,
+                r.arena_retained_capacity_bytes,
+                r.arena_post_stabilize_allocs,
+                r.arena_turn_cpu.p50_ns,
+                r.arena_turn_cpu.p95_ns,
+                r.arena_turn_cpu.p99_ns,
+            },
+        );
+        try w.print(
+            "\"grep_src_literal\":{{\"files_scanned\":{d},\"total_bytes\":{d},\"matches\":{d},\"samples\":{d},\"wall_p50_ns\":{d},\"wall_p95_ns\":{d},\"wall_p99_ns\":{d},\"cpu_p50_ns\":{d},\"mb_per_sec\":{d:.2}}},",
+            .{
+                r.grep_files_scanned,
+                r.grep_total_bytes,
+                r.grep_matches,
+                r.grep_samples,
+                r.grep_wall.p50_ns,
+                r.grep_wall.p95_ns,
+                r.grep_wall.p99_ns,
+                r.grep_cpu.p50_ns,
+                r.grep_mb_per_sec,
+            },
+        );
+        try w.print(
+            "\"wal_append_fsync\":{{\"samples\":{d},\"record_bytes\":{d},\"serialize_cpu_p50_ns\":{d},\"serialize_cpu_p95_ns\":{d},\"serialize_cpu_p99_ns\":{d},\"append_fsync_wall_p50_ns\":{d},\"append_fsync_wall_p95_ns\":{d},\"append_fsync_wall_p99_ns\":{d},\"append_fsync_cpu_p50_ns\":{d},\"derived_fsync_wait_p50_ns\":{d},\"derived_fsync_wait_p95_ns\":{d},\"derived_fsync_wait_p99_ns\":{d}}},",
+            .{
+                r.wal_samples,
+                r.wal_record_bytes,
+                r.wal_serialize_cpu.p50_ns,
+                r.wal_serialize_cpu.p95_ns,
+                r.wal_serialize_cpu.p99_ns,
+                r.wal_append_fsync_wall.p50_ns,
+                r.wal_append_fsync_wall.p95_ns,
+                r.wal_append_fsync_wall.p99_ns,
+                r.wal_append_fsync_cpu.p50_ns,
+                r.wal_fsync_wait_p50_ns,
+                r.wal_fsync_wait_p95_ns,
+                r.wal_fsync_wait_p99_ns,
+            },
+        );
+    }
     const tui_cases = [_]tui_mod.TuiBenchMetrics{
         r.tui_100_auto,
         r.tui_100_off,
@@ -709,5 +880,33 @@ fn printJsonReport(w: *std.Io.Writer, r: *const BenchReport) !void {
             },
         );
     }
-    try w.writeAll("]}\n");
+    const ts = r.tui_streaming;
+    try w.print(
+        "],\"tui_streaming\":{{\"history_turns\":{d},\"history_lines\":{d},\"delta_samples\":{d},\"delta_committed_bumps\":{d},\"delta_wall_p50_ns\":{d},\"delta_wall_p95_ns\":{d},\"delta_wall_p99_ns\":{d},\"delta_cpu_p50_ns\":{d},\"newline_samples\":{d},\"newline_prefix_bumps\":{d},\"newline_wall_p50_ns\":{d},\"newline_wall_p95_ns\":{d},\"newline_wall_p99_ns\":{d},\"newline_cpu_p50_ns\":{d},\"tool_lookup_samples\":{d},\"tool_lookup_cpu_p50_ns\":{d},\"tool_lookup_cpu_p95_ns\":{d},\"tool_lookup_cpu_p99_ns\":{d},\"unclosed_bracket_bytes\":{d},\"unclosed_bracket_cpu_p50_ns\":{d},\"unclosed_bracket_cpu_p95_ns\":{d},\"unclosed_bracket_cpu_p99_ns\":{d}}}}}",
+        .{
+            ts.history_turns,
+            ts.history_lines,
+            ts.delta_samples,
+            ts.delta_committed_bumps,
+            ts.delta_wall.p50_ns,
+            ts.delta_wall.p95_ns,
+            ts.delta_wall.p99_ns,
+            ts.delta_cpu.p50_ns,
+            ts.newline_samples,
+            ts.newline_prefix_bumps,
+            ts.newline_wall.p50_ns,
+            ts.newline_wall.p95_ns,
+            ts.newline_wall.p99_ns,
+            ts.newline_cpu.p50_ns,
+            ts.tool_lookup_samples,
+            ts.tool_lookup_cpu.p50_ns,
+            ts.tool_lookup_cpu.p95_ns,
+            ts.tool_lookup_cpu.p99_ns,
+            ts.unclosed_bracket_bytes,
+            ts.unclosed_bracket_cpu.p50_ns,
+            ts.unclosed_bracket_cpu.p95_ns,
+            ts.unclosed_bracket_cpu.p99_ns,
+        },
+    );
+    try w.writeByte('\n');
 }

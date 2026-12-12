@@ -372,6 +372,12 @@ pub fn freeDiscoveredModels(alloc: std.mem.Allocator, models: []DiscoveredModel)
     alloc.free(models);
 }
 
+pub const FetchModelsOptions = struct {
+    timeout_ms: u32 = 5_000,
+    max_attempts: u8 = 1,
+    cancel_flag: ?*const std.atomic.Value(bool) = null,
+};
+
 /// 从 OpenAI 兼容 `{base_url}/models` 拉取可用模型列表，并解析或按家族推断上下文窗口、最大输出、视觉与思考能力。
 /// owned_transfer: 返回切片及内部字符串需调用 freeDiscoveredModels(alloc, models) 释放。
 pub fn fetchModels(
@@ -381,6 +387,21 @@ pub fn fetchModels(
     base_url: []const u8,
     api_key: []const u8,
 ) ![]DiscoveredModel {
+    return fetchModelsWithOptions(io, pool, alloc, base_url, api_key, .{});
+}
+
+/// 带超时、重试次数与取消标记的模型目录拉取（用于后台非阻塞发现，避免单个慢 Provider 卡死调度）。
+/// owned_transfer: 返回切片及内部字符串需调用 freeDiscoveredModels(alloc, models) 释放。
+pub fn fetchModelsWithOptions(
+    io: std.Io,
+    pool: *net.ConnPool,
+    alloc: std.mem.Allocator,
+    base_url: []const u8,
+    api_key: []const u8,
+    opts: FetchModelsOptions,
+) ![]DiscoveredModel {
+    if (isCancelRequested(opts.cancel_flag)) return error.Interrupted;
+
     const url = try buildModelsUrl(alloc, base_url);
     defer alloc.free(url);
     const uri = try std.Uri.parse(url);
@@ -396,9 +417,16 @@ pub fn fetchModels(
     else
         .omit;
 
+    const eff_timeout_ms: u32 = @max(@as(u32, 100), opts.timeout_ms);
+    const start_ms = nowMs(io);
     var attempt_idx: usize = 0;
-    const max_attempts: usize = 2;
+    const max_attempts: usize = @max(@as(usize, 1), @as(usize, opts.max_attempts));
     while (attempt_idx < max_attempts) : (attempt_idx += 1) {
+        if (isCancelRequested(opts.cancel_flag)) return error.Interrupted;
+        if (attempt_idx > 0 and nowMs(io) - start_ms >= eff_timeout_ms) {
+            return error.ConnectionTimedOut;
+        }
+
         var request = pool.client.request(.GET, uri, .{
             .redirect_behavior = .unhandled,
             .keep_alive = false,
@@ -409,7 +437,7 @@ pub fn fetchModels(
             .extra_headers = &.{.{ .name = "accept", .value = "application/json" }},
         }) catch |err| {
             if (isRetryableTransportError(err) and attempt_idx + 1 < max_attempts) {
-                try sleepCancelable(io, computeRetryDelayMs(.{}, attempt_idx, null), null);
+                try sleepCancelable(io, computeRetryDelayMs(.{}, attempt_idx, null), opts.cancel_flag);
                 continue;
             }
             return err;
@@ -417,12 +445,12 @@ pub fn fetchModels(
         defer request.deinit();
 
         if (request.connection) |conn| {
-            net.setSocketRecvTimeout(conn.stream_reader.stream.socket.handle, @min(pool.caps.first_byte_timeout_ms, 30_000));
+            net.setSocketRecvTimeout(conn.stream_reader.stream.socket.handle, @min(pool.caps.first_byte_timeout_ms, eff_timeout_ms));
         }
 
         request.sendBodiless() catch |err| {
             if (isRetryableTransportError(err) and attempt_idx + 1 < max_attempts) {
-                try sleepCancelable(io, computeRetryDelayMs(.{}, attempt_idx, null), null);
+                try sleepCancelable(io, computeRetryDelayMs(.{}, attempt_idx, null), opts.cancel_flag);
                 continue;
             }
             return err;
@@ -431,14 +459,14 @@ pub fn fetchModels(
         var redirect_buf: [1024]u8 = undefined;
         var response = request.receiveHead(&redirect_buf) catch |err| {
             if (isRetryableTransportError(err) and attempt_idx + 1 < max_attempts) {
-                try sleepCancelable(io, computeRetryDelayMs(.{}, attempt_idx, null), null);
+                try sleepCancelable(io, computeRetryDelayMs(.{}, attempt_idx, null), opts.cancel_flag);
                 continue;
             }
             return err;
         };
 
         if (isRetryableHttpStatus(response.head.status) and attempt_idx + 1 < max_attempts) {
-            try sleepCancelable(io, computeRetryDelayMs(.{}, attempt_idx, null), null);
+            try sleepCancelable(io, computeRetryDelayMs(.{}, attempt_idx, null), opts.cancel_flag);
             continue;
         }
 
@@ -456,6 +484,8 @@ pub fn fetchModels(
 
         const max_body: usize = 4 * 1024 * 1024;
         while (body_w.written().len < max_body) {
+            if (isCancelRequested(opts.cancel_flag)) return error.Interrupted;
+            if (nowMs(io) - start_ms >= eff_timeout_ms) return error.ConnectionTimedOut;
             var chunk_buf: [8192]u8 = undefined;
             const n = body_reader.readSliceShort(&chunk_buf) catch return error.HttpBodyReadFailed;
             if (n == 0) break;
@@ -1585,5 +1615,22 @@ test "streamChat populates redacted err_detail on HTTP 400 and 422" {
     try std.testing.expectEqualStrings(
         "HttpUnexpectedStatus (422): invalid model parameters",
         r422.err_detail,
+    );
+}
+
+test "fetchModelsWithOptions honors cancel_flag immediately before network request" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    var pool = try initConnPool(gpa, io);
+    defer pool.deinit();
+
+    var canceled: std.atomic.Value(bool) = .init(true);
+    try std.testing.expectError(
+        error.Interrupted,
+        fetchModelsWithOptions(io, &pool, gpa, "http://127.0.0.1:9/v1", "", .{
+            .timeout_ms = 500,
+            .cancel_flag = &canceled,
+        }),
     );
 }

@@ -34,7 +34,9 @@ pub const EffortLevel = enum { off, low, medium, high, xhigh };
 pub const PermissionMode = enum { ask, auto, full_access };
 pub const SandboxMode = enum { read_only, workspace_write, full };
 pub const RunningQueueMode = enum { follow_up, steer };
-pub const TuiTheme = enum { dark, light };
+pub const ZBIT_VERSION: []const u8 = "0.2.2";
+pub const TuiTheme = enum { system, dark, light, tokyonight, catppuccin, gruvbox, nord };
+pub const TuiNotify = enum { auto, osc9, bell, off };
 pub const TuiViewMode = enum { compact, normal, verbose };
 pub const TuiScreenMode = enum { alt, inline_mode };
 pub const WalFsyncMode = enum { full_barrier };
@@ -217,6 +219,20 @@ pub const SCALAR_CONFIG_SPECS = [_]ConfigScalarSpec{
         .include_in_format_json = true,
     },
     .{
+        .field_name = "tui_notify",
+        .key = "tui.notify",
+        .rpc_key = "tui_notify",
+        .cli_label = "tui.notify",
+        .panel_label = "notify",
+        .json_section = "tui",
+        .json_leaf = "notify",
+        .group = .appearance,
+        .save_in_global_json = true,
+        .expose_in_cli_show = true,
+        .expose_in_rpc_flat = true,
+        .expose_in_panel = true,
+    },
+    .{
         .field_name = "tui_view",
         .key = "tui.view",
         .rpc_key = "tui_view",
@@ -380,7 +396,8 @@ pub const ConfigStore = struct {
     compaction_reserve_tokens: u32 = default_reserve_tokens,
     compaction_keep_recent_tokens: u32 = default_keep_recent_tokens,
     running_queue_mode: RunningQueueMode = .follow_up,
-    tui_theme: TuiTheme = .dark,
+    tui_theme: TuiTheme = .system,
+    tui_notify: TuiNotify = .auto,
     tui_view: TuiViewMode = .compact,
     tui_shimmer: bool = true,
     tui_screen_mode: TuiScreenMode = .alt,
@@ -1289,6 +1306,11 @@ pub const ConfigStore = struct {
         }
         try w.writer.print(",\"rejections\":{d}}}", .{self.rejections.items.len});
         return w.toOwnedSlice();
+    }
+
+    /// Build version string exposed to the TUI via config/get `version` (serve.zig may not import ext.zig).
+    pub fn zbitVersion(_: *const ConfigStore) []const u8 {
+        return ZBIT_VERSION;
     }
 
     /// Writes `,key:val,...` for flat RPC `config/get` scalar fields (comptime derived from SCALAR_CONFIG_SPECS).
@@ -4166,4 +4188,47 @@ test "multi-provider upsert/select/remove, slash-safe resolveProviderModel, lega
     try std.testing.expect(mgr2.config.getProvider("deepseek") == null);
     try mgr2.config.removeProvider("local");
     try std.testing.expectError(error.CannotRemoveLastProvider, mgr2.config.removeProvider("default"));
+}
+
+test "tui.theme defaults to system, round-trips all 7 themes, and tui.notify parses, defaults to auto, rejects junk" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var cfg = try ConfigStore.initDefaults(gpa);
+    defer cfg.deinit();
+    try std.testing.expectEqual(TuiTheme.system, cfg.tui_theme);
+    try std.testing.expectEqual(TuiNotify.auto, cfg.tui_notify);
+
+    const names = [_][]const u8{ "system", "dark", "light", "tokyonight", "catppuccin", "gruvbox", "nord" };
+    const vals = [_]TuiTheme{ .system, .dark, .light, .tokyonight, .catppuccin, .gruvbox, .nord };
+    for (names, vals) |raw, want| {
+        try cfg.setKey("tui.theme", raw, .cli);
+        try std.testing.expectEqual(want, cfg.tui_theme);
+        const got = (try cfg.getAlloc(gpa, "tui.theme")).?;
+        defer gpa.free(got);
+        try std.testing.expectEqualStrings(raw, got);
+    }
+    try std.testing.expectError(error.InvalidConfigValue, cfg.setKey("tui.theme", "neon", .cli));
+
+    // Save + reload round-trip for every curated theme
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const gdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "theme_rt" });
+    defer gpa.free(gdir);
+    try std.Io.Dir.cwd().createDirPath(io, gdir);
+    for (names, vals) |raw, want| {
+        var ext1 = try ExtManager.load(gpa, io, "/tmp/no_proj", .{ .global_dir = gdir });
+        defer ext1.deinit();
+        try ext1.config.setKey("tui.theme", raw, .global);
+        try ext1.config.saveGlobalConfig(io);
+
+        var ext2 = try ExtManager.load(gpa, io, "/tmp/no_proj", .{ .global_dir = gdir });
+        defer ext2.deinit();
+        try std.testing.expectEqual(want, ext2.config.tui_theme);
+    }
+
+    inline for (.{ "osc9", "bell", "off", "auto" }, .{ TuiNotify.osc9, TuiNotify.bell, TuiNotify.off, TuiNotify.auto }) |raw, want| {
+        try cfg.setKey("tui.notify", raw, .cli);
+        try std.testing.expectEqual(want, cfg.tui_notify);
+    }
+    try std.testing.expectError(error.InvalidConfigValue, cfg.setKey("tui.notify", "loud", .cli));
 }
