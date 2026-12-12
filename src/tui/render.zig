@@ -159,7 +159,8 @@ fn renderTimelineUserBubble(
 
     var text_limit: u16 = card_w;
     if (vr.fold_key != null and !vr.no_focus and vr.turn_num > 0 and card_w >= 28) {
-        const badge = try fa.print(" Turn #{d} ", .{vr.turn_num});
+        const shown_turn: u64 = if (vr.turn_id > 0) vr.turn_id else @as(u64, @intCast(vr.turn_num));
+        const badge = try fa.print(" Turn #{d} ", .{shown_turn});
         const badge_w = row_win.gwidth(badge);
         if (card_w > badge_w + 5) {
             text_limit = card_w -| badge_w -| 1;
@@ -1000,7 +1001,8 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                 .text = "▎",
                 .style = .{ .fg = tokens.accent, .bg = tokens.bg_card, .bold = true },
             }, .{ .col_offset = 0 });
-            const right_tag = try fa.print("Turn #{d} ", .{sticky_turn});
+            const shown_turn: u64 = if (hdr_meta.turn_id > 0) hdr_meta.turn_id else @as(u64, @intCast(sticky_turn));
+            const right_tag = try fa.print("Turn #{d} ", .{shown_turn});
             const prompt_budget: usize = @as(usize, card_w) -| (right_tag.len + 6);
             const short_p = try truncateUtf8ToWidth(fa, hdr_meta.prompt_snippet, @max(@as(usize, 4), prompt_budget));
             const left_txt = try fa.print("▸ {s}", .{short_p});

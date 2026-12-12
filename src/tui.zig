@@ -77,11 +77,7 @@ pub const DataPanelState = comp.DataPanelState;
 pub const ExitSummary = chrome.ExitSummary;
 pub const formatExitSummary = chrome.formatExitSummary;
 
-pub const RunTuiOptions = struct {
-    initial_prompt: ?[]const u8 = null,
-    initial_resume_target: ?[]const u8 = null,
-    startup_notice: ?[]const u8 = null,
-};
+pub const RunTuiOptions = rpc.StartupOptions;
 
 pub fn run(l0: std.mem.Allocator, io: std.Io, env_map: *std.process.Environ.Map, client: *serve.Client) !ExitSummary {
     return runWithOptions(l0, io, env_map, client, .{});
@@ -176,35 +172,7 @@ pub fn runWithOptions(
     }
     defer state.deinit(l0);
 
-    _ = try client.request("initialize", "{}");
-    _ = try client.request("session/subscribe", "{\"from_seq\":0}");
-    state.req_config_get = client.request("config/get", "{}") catch null;
-    state.req_provider_get = client.request("provider/get", "{}") catch null;
-    state.req_models_list = client.request("models/list", "{}") catch null;
-    state.req_ext_list = client.request("ext/list", "{}") catch null;
-    state.req_workspace_files = client.request("workspace/files", "{\"limit\":256}") catch null;
-    if (opts.initial_resume_target) |rt| {
-        if (rt.len > 0) {
-            if (opts.initial_prompt) |p| {
-                if (p.len > 0) {
-                    state.deferred_initial_prompt = try l0.dupe(u8, p);
-                }
-            }
-            try rpc.sendSessionResumeRpc(l0, client, &state, rt);
-        } else if (opts.initial_prompt) |p| {
-            if (p.len > 0) try sendPromptRpc(l0, client, p, &state);
-        }
-    } else if (opts.initial_prompt) |p| {
-        if (p.len > 0) {
-            try sendPromptRpc(l0, client, p, &state);
-        }
-    }
-    if (opts.startup_notice) |msg| {
-        if (msg.len > 0) state.setNotice(msg);
-    }
-    state.req_sessions_list = client.request("session/list", "{}") catch null;
-    state.req_context_stats = client.request("session/context_stats", "{}") catch null;
-    state.req_models_refresh = client.request("models/refresh", "{}") catch null;
+    try rpc.sendStartupRpcs(l0, client, &state, opts);
 
     var reader_stop: std.atomic.Value(bool) = .init(false);
     var ticker_stop: std.atomic.Value(bool) = .init(false);
@@ -518,13 +486,13 @@ fn dispatchAppEvent(
             state.in_paste = false;
             defer state.paste_buf.clearRetainingCapacity();
             if (state.paste_buf.items.len > 0) {
-                try state_mod.insertPastedText(l0, state, state.paste_buf.items);
+                try input.handlePastedText(l0, client, state, state.paste_buf.items);
                 state.immediate_render_needed = true;
             }
         },
         .paste => |txt| {
             defer l0.free(txt);
-            try state_mod.insertPastedText(l0, state, txt);
+            try input.handlePastedText(l0, client, state, txt);
             state.immediate_render_needed = true;
         },
         .rpc_msg => |msg| {

@@ -31,7 +31,24 @@ const parseCanonicalPermStr = state_mod.parseCanonicalPermStr;
 const flushStreamPacer = state_mod.flushStreamPacer;
 const updateLiveStreamTps = state_mod.updateLiveStreamTps;
 
+pub const StartupOptions = struct {
+    initial_prompt: ?[]const u8 = null,
+    initial_resume_target: ?[]const u8 = null,
+    startup_notice: ?[]const u8 = null,
+};
+
+pub fn needsSessionsListRefresh(state: *const TuiAppState) bool {
+    if (state.isWelcomeVisible()) return true;
+    if (!state.slash_arg_dismissed) {
+        if (comp.findActiveSlashArgContext(state.composer.items)) |ctx| {
+            if (ctx.cmd_id == .resume_cmd) return true;
+        }
+    }
+    return false;
+}
+
 pub fn sendSessionsListRpc(client: *serve.Client, state: *TuiAppState) void {
+    if (state.req_sessions_list != null) return;
     state.req_sessions_list = client.request("session/list", "{}") catch null;
 }
 
@@ -48,7 +65,64 @@ pub fn sendWorkspaceFilesRpc(l0: std.mem.Allocator, client: *serve.Client, state
     try w.writer.writeAll("{\"limit\":256,\"query\":");
     try std.json.Stringify.encodeJsonString(query, .{}, &w.writer);
     try w.writer.writeByte('}');
-    state.req_workspace_files = client.request("workspace/files", w.written()) catch null;
+    if (client.request("workspace/files", w.written())) |req_id| {
+        state.req_workspace_files = req_id;
+        state.workspace_files_state = .loading;
+    } else |_| {
+        state.req_workspace_files = null;
+        state.workspace_files_state = .failed;
+    }
+}
+
+/// Sends prioritized TUI startup RPCs.
+/// Defers `workspace/files` until the first `@` interaction and only fires startup
+/// `session/list` when the welcome screen will be visible (no immediate resume/prompt).
+pub fn sendStartupRpcs(
+    l0: std.mem.Allocator,
+    client: *serve.Client,
+    state: *TuiAppState,
+    opts: StartupOptions,
+) !void {
+    _ = try client.request("initialize", "{}");
+    _ = try client.request("session/subscribe", "{\"from_seq\":0}");
+    state.req_config_get = client.request("config/get", "{}") catch null;
+    state.req_provider_get = client.request("provider/get", "{}") catch null;
+    state.req_models_list = client.request("models/list", "{}") catch null;
+    state.req_ext_list = client.request("ext/list", "{}") catch null;
+
+    var has_initial_resume = false;
+    var has_initial_prompt = false;
+    if (opts.initial_resume_target) |rt| {
+        if (rt.len > 0) {
+            has_initial_resume = true;
+            if (opts.initial_prompt) |p| {
+                if (p.len > 0) {
+                    state.deferred_initial_prompt = try l0.dupe(u8, p);
+                }
+            }
+            try sendSessionResumeRpc(l0, client, state, rt);
+        } else if (opts.initial_prompt) |p| {
+            if (p.len > 0) {
+                has_initial_prompt = true;
+                try sendPromptRpc(l0, client, p, state);
+            }
+        }
+    } else if (opts.initial_prompt) |p| {
+        if (p.len > 0) {
+            has_initial_prompt = true;
+            try sendPromptRpc(l0, client, p, state);
+        }
+    }
+    if (opts.startup_notice) |msg| {
+        if (msg.len > 0) state.setNotice(msg);
+    }
+    if (!has_initial_resume and !has_initial_prompt and state.isWelcomeVisible()) {
+        sendSessionsListRpc(client, state);
+    }
+    if (!has_initial_resume) {
+        sendContextStatsRpc(client, state);
+    }
+    state.req_models_refresh = client.request("models/refresh", "{}") catch null;
 }
 
 pub fn sendConfigExplainRpc(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState, key: []const u8) !void {
@@ -872,8 +946,14 @@ pub fn applyContextStatsPayload(state: *TuiAppState, obj: std.json.ObjectMap) vo
 }
 
 pub fn applyWorkspaceFilesPayload(l0: std.mem.Allocator, state: *TuiAppState, obj: std.json.ObjectMap) !void {
-    const files_val = obj.get("files") orelse return;
-    if (files_val != .array) return;
+    const files_val = obj.get("files") orelse {
+        state.workspace_files_state = .failed;
+        return;
+    };
+    if (files_val != .array) {
+        state.workspace_files_state = .failed;
+        return;
+    }
     if (state.lastFileQuery().len == 0) {
         if (obj.get("has_more")) |hm| {
             if (hm == .bool) {
@@ -899,6 +979,7 @@ pub fn applyWorkspaceFilesPayload(l0: std.mem.Allocator, state: *TuiAppState, ob
     }
     try state.replaceAtCandidatesByKind(l0, .file, list.items);
     list.deinit(l0);
+    state.workspace_files_state = .loaded;
 }
 
 pub fn applySessionsListPayload(l0: std.mem.Allocator, state: *TuiAppState, obj: std.json.ObjectMap) !void {
@@ -980,9 +1061,14 @@ pub fn hydrateTranscriptMessages(l0: std.mem.Allocator, state: *TuiAppState, obj
             const role = if (mobj.get("role")) |rv| if (rv == .string) rv.string else "" else "";
             const name = if (mobj.get("name")) |nv| if (nv == .string) nv.string else "tool" else "tool";
             const content = if (mobj.get("content")) |cv| if (cv == .string) cv.string else "" else "";
+            const msg_turn_id: ?u64 = if (mobj.get("turn_id")) |tv|
+                if (tv == .integer and tv.integer > 0) @intCast(tv.integer) else null
+            else
+                null;
+            if (msg_turn_id) |tid| state.md.noteSeenTurnId(tid);
             if (std.mem.eql(u8, role, "user")) {
                 if (content.len > 0) {
-                    try state.md.appendUserMessage(l0, content);
+                    try state.md.appendUserMessageWithTurnId(l0, content, msg_turn_id);
                     try state.pushHistory(l0, content);
                 }
             } else if (std.mem.eql(u8, role, "assistant")) {
@@ -1049,7 +1135,9 @@ pub fn applySessionResumePayload(l0: std.mem.Allocator, state: *TuiAppState, cli
         try state.md.flushPending(l0);
         state.setNotice("unresolved tool calls (use /reconcile)");
     }
-    sendSessionsListRpc(client, state);
+    if (needsSessionsListRefresh(state)) {
+        sendSessionsListRpc(client, state);
+    }
     sendContextStatsRpc(client, state);
     if (state.deferred_initial_prompt) |dp| {
         state.deferred_initial_prompt = null;
@@ -1249,6 +1337,9 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         state.setNotice(msg);
                     } else if (state.req_workspace_files != null and resp_id == state.req_workspace_files.?) {
                         state.req_workspace_files = null;
+                        state.workspace_files_state = .failed;
+                    } else if (state.req_sessions_list != null and resp_id == state.req_sessions_list.?) {
+                        state.req_sessions_list = null;
                     } else if (state.req_approval_resolve != null and resp_id == state.req_approval_resolve.?) {
                         state.req_approval_resolve = null;
                         if (state.pending_approval) |*ap| {
@@ -1440,7 +1531,9 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         if (robj.get("branch_generation")) |bg| if (bg == .integer and bg.integer >= 0) {
                             state.branch_generation = @intCast(bg.integer);
                         };
-                        sendSessionsListRpc(client, state);
+                        if (needsSessionsListRefresh(state)) {
+                            sendSessionsListRpc(client, state);
+                        }
                         sendContextStatsRpc(client, state);
                         state.setNotice("new session");
                     } else if (state.req_session_compact != null and resp_id == state.req_session_compact.?) {
@@ -1498,7 +1591,9 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                     } else if (state.req_workspace_files != null and resp_id == state.req_workspace_files.?) {
                         state.req_workspace_files = null;
                         try applyWorkspaceFilesPayload(l0, state, robj);
-                        if (!std.mem.eql(u8, state.atLatestQuery(), state.atRequestedQuery()) and
+                        const full_uncapped = (state.atRequestedQuery().len == 0 and !state.workspace_files_capped and state.workspace_files_state == .loaded);
+                        if (!full_uncapped and
+                            !std.mem.eql(u8, state.atLatestQuery(), state.atRequestedQuery()) and
                             !state.isModalOpen() and !state.queue.focused)
                         {
                             if (comp.findActiveAtQuery(state.composer.items, state.cursor)) |aq| {
@@ -1816,6 +1911,9 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                 state.setNotice("context overflow");
                 state.immediate_render_needed = true;
             } else if (std.mem.eql(u8, ev_type, "done")) {
+                if (p.get("turn_id")) |tv| if (tv == .integer and tv.integer > 0) {
+                    state.md.setLastTurnId(@intCast(tv.integer));
+                };
                 const ok = if (p.get("ok")) |ov| if (ov == .bool) ov.bool else true else true;
                 const err_msg = if (p.get("err_msg")) |ev| if (ev == .string) ev.string else "" else "";
                 const epoch_matches = (state.active_turn_epoch == null or state.active_turn_epoch.? == state.session_epoch);

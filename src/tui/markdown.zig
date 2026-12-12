@@ -536,6 +536,8 @@ pub const MarkdownStreamState = struct {
     line_buf: std.ArrayList(u8) = .empty,
     lines: std.ArrayList(RenderedLine) = .empty,
     turn_starts: TurnIndex = .empty,
+    turn_ids: std.ArrayList(u64) = .empty,
+    next_turn_id_hint: u64 = 1,
     active_tools: std.ArrayList(ActiveToolEntry) = .empty,
     active_tool_map: std.StringHashMapUnmanaged(ActiveToolRef) = .empty,
     thinking_segments: std.ArrayList(ThinkingSegment) = .empty,
@@ -600,6 +602,7 @@ pub const MarkdownStreamState = struct {
         }
         self.lines.deinit(alloc);
         self.turn_starts.deinit(alloc);
+        self.turn_ids.deinit(alloc);
         self.active_tools.deinit(alloc);
         var map_it = self.active_tool_map.keyIterator();
         while (map_it.next()) |k| alloc.free(k.*);
@@ -616,6 +619,8 @@ pub const MarkdownStreamState = struct {
         }
         self.lines.clearRetainingCapacity();
         self.turn_starts.clearRetainingCapacity();
+        self.turn_ids.clearRetainingCapacity();
+        self.next_turn_id_hint = 1;
         self.active_tools.clearRetainingCapacity();
         self.freeActiveToolMap(alloc);
         self.thinking_segments.clearRetainingCapacity();
@@ -673,6 +678,9 @@ pub const MarkdownStreamState = struct {
         }
         while (self.turn_starts.items.len > 0 and self.turn_starts.items[self.turn_starts.items.len - 1] >= line_mark) {
             _ = self.turn_starts.pop();
+        }
+        if (self.turn_ids.items.len > self.turn_starts.items.len) {
+            self.turn_ids.shrinkRetainingCapacity(self.turn_starts.items.len);
         }
         self.active_tool_count = self.active_tools.items.len;
         self.last_turn_start_li = if (self.turn_starts.items.len > 0) self.turn_starts.items[self.turn_starts.items.len - 1] else 0;
@@ -1092,12 +1100,50 @@ pub const MarkdownStreamState = struct {
         self.markAttemptBoundary();
     }
 
+    pub fn noteSeenTurnId(self: *MarkdownStreamState, turn_id: u64) void {
+        if (turn_id > 0 and turn_id + 1 > self.next_turn_id_hint) {
+            self.next_turn_id_hint = turn_id + 1;
+        }
+    }
+
+    pub fn setLastTurnId(self: *MarkdownStreamState, turn_id: u64) void {
+        if (turn_id == 0) return;
+        self.noteSeenTurnId(turn_id);
+        if (self.turn_ids.items.len > 0 and self.turn_ids.items[self.turn_ids.items.len - 1] != turn_id) {
+            self.turn_ids.items[self.turn_ids.items.len - 1] = turn_id;
+            self.content_generation +%= 1;
+            self.committed_generation +%= 1;
+        }
+    }
+
+    pub fn turnIdAt(self: *const MarkdownStreamState, turn_idx_zero_based: usize) u64 {
+        if (turn_idx_zero_based < self.turn_ids.items.len and self.turn_ids.items[turn_idx_zero_based] > 0) {
+            return self.turn_ids.items[turn_idx_zero_based];
+        }
+        return turn_idx_zero_based + 1;
+    }
+
     pub fn appendUserMessage(self: *MarkdownStreamState, alloc: std.mem.Allocator, text: []const u8) !void {
+        return self.appendUserMessageWithTurnId(alloc, text, null);
+    }
+
+    pub fn appendUserMessageWithTurnId(
+        self: *MarkdownStreamState,
+        alloc: std.mem.Allocator,
+        text: []const u8,
+        explicit_turn_id: ?u64,
+    ) !void {
         try self.flushPending(alloc);
         self.freezeActiveThinking();
         self.in_thinking = false;
         self.in_code_fence = false;
         self.current_code_line_no = 0;
+        const resolved_tid: u64 = if (explicit_turn_id) |tid|
+            (if (tid > 0) tid else @max(@as(u64, @intCast(self.turn_count + 1)), self.next_turn_id_hint))
+        else
+            @max(@as(u64, @intCast(self.turn_count + 1)), self.next_turn_id_hint);
+        try self.turn_starts.ensureUnusedCapacity(alloc, 1);
+        try self.turn_ids.ensureUnusedCapacity(alloc, 1);
         self.turn_count += 1;
         if (self.lines.items.len > 0) {
             _ = try self.appendLineWithId(alloc, .{ .kind = .paragraph, .text = try alloc.dupe(u8, "") });
@@ -1105,10 +1151,13 @@ pub const MarkdownStreamState = struct {
         }
         self.last_turn_start_li = self.lines.items.len;
         const prev_turns_len = self.turn_starts.items.len;
-        try self.turn_starts.append(alloc, self.last_turn_start_li);
-        errdefer if (self.turn_starts.items.len > prev_turns_len) {
-            _ = self.turn_starts.pop();
-        };
+        self.turn_starts.appendAssumeCapacity(self.last_turn_start_li);
+        self.turn_ids.appendAssumeCapacity(resolved_tid);
+        errdefer {
+            if (self.turn_starts.items.len > prev_turns_len) _ = self.turn_starts.pop();
+            if (self.turn_ids.items.len > prev_turns_len) _ = self.turn_ids.pop();
+        }
+        self.noteSeenTurnId(resolved_tid);
         const clean = try sanitizeTerminalText(alloc, text);
         defer alloc.free(clean);
 
