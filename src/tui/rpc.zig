@@ -64,12 +64,20 @@ pub fn sendSessionResumeRpc(l0: std.mem.Allocator, client: *serve.Client, state:
     state.switching_session = true;
     var w: std.Io.Writer.Allocating = .init(l0);
     defer w.deinit();
-    try w.writer.writeAll("{\"session_id\":");
+    if (std.mem.indexOfScalar(u8, session_id, '/') != null or std.mem.endsWith(u8, session_id, ".wal")) {
+        try w.writer.writeAll("{\"path\":");
+    } else {
+        try w.writer.writeAll("{\"session_id\":");
+    }
     try std.json.Stringify.encodeJsonString(session_id, .{}, &w.writer);
     try w.writer.writeByte('}');
     state.req_session_resume = client.request("session/resume", w.written()) catch null;
     if (state.req_session_resume == null) {
         state.switching_session = false;
+        if (state.deferred_initial_prompt) |dp| {
+            l0.free(dp);
+            state.deferred_initial_prompt = null;
+        }
         state.setNotice("session resume failed to send");
     }
 }
@@ -1043,6 +1051,11 @@ pub fn applySessionResumePayload(l0: std.mem.Allocator, state: *TuiAppState, cli
     }
     sendSessionsListRpc(client, state);
     sendContextStatsRpc(client, state);
+    if (state.deferred_initial_prompt) |dp| {
+        state.deferred_initial_prompt = null;
+        defer l0.free(dp);
+        try sendPromptRpc(l0, client, dp, state);
+    }
 }
 
 pub fn applySessionTurnsPayload(l0: std.mem.Allocator, state: *TuiAppState, obj: std.json.ObjectMap) !void {
@@ -1281,6 +1294,10 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                     } else if (state.req_session_resume != null and resp_id == state.req_session_resume.?) {
                         state.req_session_resume = null;
                         state.switching_session = false;
+                        if (state.deferred_initial_prompt) |dp| {
+                            l0.free(dp);
+                            state.deferred_initial_prompt = null;
+                        }
                         state.setNotice(if (is_busy) busy_notice else msg);
                         if (!is_busy) {
                             const err_line = try l0.print("\n[error] resume failed: {s}\n", .{msg});
