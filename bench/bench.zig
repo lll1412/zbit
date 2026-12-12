@@ -6,6 +6,9 @@ const mem_mod = zbit.modules.mem;
 const store = zbit.modules.store;
 const net = zbit.modules.net;
 const tools = zbit.modules.tools;
+const ext_mod = zbit.modules.ext;
+const agent = zbit.modules.agent;
+const serve = zbit.modules.serve;
 const tui_mod = zbit.modules.tui;
 
 const Percentiles = struct {
@@ -41,6 +44,54 @@ fn nsDelta(start: std.Io.Timestamp, end: std.Io.Timestamp) u64 {
 fn nsToUs(ns: u64) f64 {
     return @as(f64, @floatFromInt(ns)) / 1000.0;
 }
+
+fn nsToMs(ns: u64) f64 {
+    return @as(f64, @floatFromInt(ns)) / 1_000_000.0;
+}
+
+const SessionListBenchMetrics = struct {
+    total_wal_files: usize = 0,
+    visible_sessions: usize = 0,
+    active_sessions: usize = 0,
+    rewound_zero_turn_sessions: usize = 0,
+    empty_wal_files: usize = 0,
+    total_wal_bytes: usize = 0,
+    cold_samples: usize = 0,
+    warm_samples: usize = 0,
+    modified_one_samples: usize = 0,
+    cold_wall: Percentiles = undefined,
+    cold_cpu: Percentiles = undefined,
+    warm_wall: Percentiles = undefined,
+    warm_cpu: Percentiles = undefined,
+    modified_one_wall: Percentiles = undefined,
+    modified_one_cpu: Percentiles = undefined,
+};
+
+const WalReplayBenchMetrics = struct {
+    wal_bytes: usize = 0,
+    record_count: usize = 0,
+    hydrated_messages: usize = 0,
+    unknown_calls: usize = 0,
+    samples: usize = 0,
+    resume_wall: Percentiles = undefined,
+    resume_cpu: Percentiles = undefined,
+    switch_wall: Percentiles = undefined,
+    switch_cpu: Percentiles = undefined,
+};
+
+const RpcFrameCaseMetrics = struct {
+    frame_bytes: usize = 0,
+    chunk_bytes: usize = 16 * 1024,
+    samples: usize = 0,
+    wall: Percentiles = undefined,
+    cpu: Percentiles = undefined,
+    mb_per_sec: f64 = 0,
+};
+
+const RpcFrameBenchMetrics = struct {
+    frame_1mb: RpcFrameCaseMetrics = .{},
+    frame_4mb: RpcFrameCaseMetrics = .{},
+};
 
 const TuiStreamingMetrics = struct {
     history_turns: usize = 500,
@@ -116,6 +167,15 @@ const BenchReport = struct {
 
     // 7. TUI streaming-delta / newline incremental rebuild & inline O(L) guard
     tui_streaming: TuiStreamingMetrics = .{},
+
+    // 8. Workspace session listing baseline (100 WALs: cold / warm / 1-modified)
+    session_list_bench: SessionListBenchMetrics = .{},
+
+    // 9. ~1 MiB realistic WAL replay baseline (resumeFromLog + switchToWal)
+    wal_replay_bench: WalReplayBenchMetrics = .{},
+
+    // 10. serve.Client JSON-RPC line framing baseline (1 MiB & 4 MiB in 16 KiB chunks)
+    rpc_frame_bench: RpcFrameBenchMetrics = .{},
 };
 
 pub fn main(init: std.process.Init) !void {
@@ -137,6 +197,9 @@ pub fn main(init: std.process.Init) !void {
         try benchArena1000Turns(io, gpa, &report);
         try benchInProcessGrep(io, gpa, &report);
         try benchWalAppendFsync(io, gpa, &report);
+        try benchSessionList(io, gpa, &report);
+        try benchWalReplay(io, gpa, &report);
+        try benchRpcFraming(io, gpa, &report);
     }
     try benchTuiRenderFrames(io, gpa, &report);
     try benchTuiStreamingDeltas(io, gpa, &report);
@@ -483,6 +546,466 @@ fn benchWalAppendFsync(io: std.Io, gpa: std.mem.Allocator, report: *BenchReport)
     report.wal_fsync_wait_p99_ns = wall_p.p99_ns -| cpu_p.p99_ns;
 }
 
+fn appendBenchWalLine(
+    gpa: std.mem.Allocator,
+    out: *std.Io.Writer.Allocating,
+    seq: u64,
+    branch_gen: u32,
+    kind: []const u8,
+    turn_id: u64,
+    step_idx: u32,
+    call_id: []const u8,
+    payload_json: []const u8,
+) !void {
+    var body_w: std.Io.Writer.Allocating = .init(gpa);
+    defer body_w.deinit();
+    try body_w.writer.print(
+        "{{\"schema_ver\":1,\"seq\":{d},\"branch_generation\":{d},\"kind\":\"{s}\",\"turn_id\":{d},\"step_idx\":{d},\"attempt_id\":1,\"call_id\":\"{s}\",\"payload\":{s}}}",
+        .{ seq, branch_gen, kind, turn_id, step_idx, call_id, payload_json },
+    );
+    const body = body_w.written();
+    const crc = std.hash.Crc32.hash(body);
+    try out.writer.print("{x:0>8}|{s}\n", .{ crc, body });
+}
+
+fn benchSessionList(io: std.Io, gpa: std.mem.Allocator, report: *BenchReport) !void {
+    const tmp_dir = ".zig-cache/bench-session-list-tmp";
+    std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
+    try std.Io.Dir.cwd().createDirPath(io, tmp_dir);
+
+    var dir = try std.Io.Dir.cwd().openDir(io, tmp_dir, .{ .iterate = true });
+    defer dir.close(io);
+
+    const active_count: usize = 80;
+    const rewound_count: usize = 10;
+    const empty_count: usize = 10;
+    const total_files: usize = active_count + rewound_count + empty_count;
+    const expected_visible: usize = active_count + rewound_count;
+
+    // Reusable ~1.2 KiB realistic tool output snippet so each multi-turn WAL is ~14-18 KiB.
+    var snippet_buf: [1024]u8 = undefined;
+    @memset(&snippet_buf, 'x');
+    const tool_payload = try gpa.print(
+        "{{\"name\":\"read\",\"args_summary\":\"src/store.zig:1-80\",\"content\":\"{s}\",\"is_error\":false}}",
+        .{&snippet_buf},
+    );
+    defer gpa.free(tool_payload);
+    const assistant_payload = "{\"content\":\"Inspected WAL records and verified CRC framing integrity across turns.\"}";
+
+    var total_wal_bytes: usize = 0;
+    var first_wal_next_seq: u64 = 1;
+    var first_wal_next_turn: u64 = 1;
+
+    var buf_w: std.Io.Writer.Allocating = .init(gpa);
+    defer buf_w.deinit();
+
+    // 1. 80 active multi-turn sessions (~15 KiB each)
+    for (0..active_count) |idx| {
+        buf_w.clearRetainingCapacity();
+        const turns: usize = 8 + (idx % 4);
+        var seq: u64 = 1;
+        for (1..turns + 1) |t| {
+            var pbuf: [128]u8 = undefined;
+            const prompt_payload = try std.fmt.bufPrint(&pbuf, "{{\"prompt\":\"Bench session {d} turn {d}: audit WAL replay and index\"}}", .{ idx, t });
+            try appendBenchWalLine(gpa, &buf_w, seq, 0, "turn_accepted", t, 0, "", prompt_payload);
+            seq += 1;
+            var cid_buf: [32]u8 = undefined;
+            const cid = try std.fmt.bufPrint(&cid_buf, "c_{d}_{d}", .{ idx, t });
+            try appendBenchWalLine(gpa, &buf_w, seq, 0, "tool_dispatched", t, 0, cid, "{\"name\":\"read\"}");
+            seq += 1;
+            try appendBenchWalLine(gpa, &buf_w, seq, 0, "tool_committed", t, 0, cid, tool_payload);
+            seq += 1;
+            try appendBenchWalLine(gpa, &buf_w, seq, 0, "step_assistant", t, 1, "", assistant_payload);
+            seq += 1;
+            try appendBenchWalLine(gpa, &buf_w, seq, 0, "turn_end", t, 1, "", "{}");
+            seq += 1;
+        }
+        var fname_buf: [64]u8 = undefined;
+        const fname = try std.fmt.bufPrint(&fname_buf, "s_{d}_{d:0>3}.wal", .{ 1700000000 + idx, idx });
+        try dir.writeFile(io, .{ .sub_path = fname, .data = buf_w.written() });
+        total_wal_bytes += buf_w.written().len;
+        if (idx == 0) {
+            first_wal_next_seq = seq;
+            first_wal_next_turn = turns + 1;
+        }
+    }
+
+    // 2. 10 zero-turn rewound sessions (~14 KiB each, visible with turns=0)
+    for (0..rewound_count) |ridx| {
+        buf_w.clearRetainingCapacity();
+        const idx = active_count + ridx;
+        var seq: u64 = 1;
+        for (1..9) |t| {
+            var pbuf: [128]u8 = undefined;
+            const prompt_payload = try std.fmt.bufPrint(&pbuf, "{{\"prompt\":\"Rewound session {d} turn {d}: branch fork baseline\"}}", .{ idx, t });
+            try appendBenchWalLine(gpa, &buf_w, seq, 0, "turn_accepted", t, 0, "", prompt_payload);
+            seq += 1;
+            var cid_buf: [32]u8 = undefined;
+            const cid = try std.fmt.bufPrint(&cid_buf, "r_{d}_{d}", .{ idx, t });
+            try appendBenchWalLine(gpa, &buf_w, seq, 0, "tool_committed", t, 0, cid, tool_payload);
+            seq += 1;
+            try appendBenchWalLine(gpa, &buf_w, seq, 0, "turn_end", t, 0, "", "{}");
+            seq += 1;
+        }
+        try appendBenchWalLine(gpa, &buf_w, seq, 1, "branch_fork", 0, 0, "", "{\"from_turn\":0}");
+        var fname_buf: [64]u8 = undefined;
+        const fname = try std.fmt.bufPrint(&fname_buf, "s_{d}_{d:0>3}.wal", .{ 1700000000 + idx, idx });
+        try dir.writeFile(io, .{ .sub_path = fname, .data = buf_w.written() });
+        total_wal_bytes += buf_w.written().len;
+    }
+
+    // 3. 10 empty WALs (0 bytes, skipped by listSessionsInDir)
+    for (0..empty_count) |eidx| {
+        const idx = active_count + rewound_count + eidx;
+        var fname_buf: [64]u8 = undefined;
+        const fname = try std.fmt.bufPrint(&fname_buf, "s_{d}_{d:0>3}.wal", .{ 1700000000 + idx, idx });
+        try dir.writeFile(io, .{ .sub_path = fname, .data = "" });
+    }
+
+    // Cold listing: clear any advisory index before each sample.
+    const cold_samples: usize = 5;
+    var cold_wall: [cold_samples]u64 = undefined;
+    var cold_cpu: [cold_samples]u64 = undefined;
+    for (0..cold_samples) |i| {
+        dir.deleteFile(io, "sessions_index.json") catch {};
+        const w0 = std.Io.Clock.awake.now(io);
+        const c0 = std.Io.Clock.cpu_thread.now(io);
+        const found = try store.listSessionsInDir(io, gpa, tmp_dir);
+        const c1 = std.Io.Clock.cpu_thread.now(io);
+        const w1 = std.Io.Clock.awake.now(io);
+        defer store.freeSessionSummaries(gpa, found);
+        if (found.len != expected_visible) return error.SessionListBenchCountMismatch;
+        cold_wall[i] = nsDelta(w0, w1);
+        cold_cpu[i] = nsDelta(c0, c1);
+    }
+
+    // Warm repeated listing (index preserved if present).
+    {
+        const warm_init = try store.listSessionsInDir(io, gpa, tmp_dir);
+        store.freeSessionSummaries(gpa, warm_init);
+    }
+    const warm_samples: usize = 10;
+    var warm_wall: [warm_samples]u64 = undefined;
+    var warm_cpu: [warm_samples]u64 = undefined;
+    for (0..warm_samples) |i| {
+        const w0 = std.Io.Clock.awake.now(io);
+        const c0 = std.Io.Clock.cpu_thread.now(io);
+        const found = try store.listSessionsInDir(io, gpa, tmp_dir);
+        const c1 = std.Io.Clock.cpu_thread.now(io);
+        const w1 = std.Io.Clock.awake.now(io);
+        defer store.freeSessionSummaries(gpa, found);
+        if (found.len != expected_visible) return error.SessionListBenchCountMismatch;
+        warm_wall[i] = nsDelta(w0, w1);
+        warm_cpu[i] = nsDelta(c0, c1);
+    }
+
+    // 1-modified-WAL listing: append one valid turn record to s_1700000000_000.wal before each sample.
+    const mod_samples: usize = 5;
+    var mod_wall: [mod_samples]u64 = undefined;
+    var mod_cpu: [mod_samples]u64 = undefined;
+    for (0..mod_samples) |i| {
+        buf_w.clearRetainingCapacity();
+        var pbuf: [96]u8 = undefined;
+        const prompt_payload = try std.fmt.bufPrint(&pbuf, "{{\"prompt\":\"Incremental WAL update {d}\"}}", .{i + 1});
+        try appendBenchWalLine(gpa, &buf_w, first_wal_next_seq, 0, "turn_accepted", first_wal_next_turn, 0, "", prompt_payload);
+        first_wal_next_seq += 1;
+        first_wal_next_turn += 1;
+
+        var f = try dir.openFile(io, "s_1700000000_000.wal", .{ .mode = .read_write });
+        defer f.close(io);
+        const end_off = try f.length(io);
+        try f.writePositionalAll(io, buf_w.written(), end_off);
+
+        const w0 = std.Io.Clock.awake.now(io);
+        const c0 = std.Io.Clock.cpu_thread.now(io);
+        const found = try store.listSessionsInDir(io, gpa, tmp_dir);
+        const c1 = std.Io.Clock.cpu_thread.now(io);
+        const w1 = std.Io.Clock.awake.now(io);
+        defer store.freeSessionSummaries(gpa, found);
+        if (found.len != expected_visible) return error.SessionListBenchCountMismatch;
+        mod_wall[i] = nsDelta(w0, w1);
+        mod_cpu[i] = nsDelta(c0, c1);
+    }
+
+    report.session_list_bench = .{
+        .total_wal_files = total_files,
+        .visible_sessions = expected_visible,
+        .active_sessions = active_count,
+        .rewound_zero_turn_sessions = rewound_count,
+        .empty_wal_files = empty_count,
+        .total_wal_bytes = total_wal_bytes,
+        .cold_samples = cold_samples,
+        .warm_samples = warm_samples,
+        .modified_one_samples = mod_samples,
+        .cold_wall = computePercentiles(&cold_wall),
+        .cold_cpu = computePercentiles(&cold_cpu),
+        .warm_wall = computePercentiles(&warm_wall),
+        .warm_cpu = computePercentiles(&warm_cpu),
+        .modified_one_wall = computePercentiles(&mod_wall),
+        .modified_one_cpu = computePercentiles(&mod_cpu),
+    };
+}
+
+fn benchWalReplay(io: std.Io, gpa: std.mem.Allocator, report: *BenchReport) !void {
+    const tmp_dir = ".zig-cache/bench-wal-replay-tmp";
+    const wal_path = ".zig-cache/bench-wal-replay-tmp/replay_1mb.wal";
+    const dummy_wal_path = ".zig-cache/bench-wal-replay-tmp/dummy.wal";
+    std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
+    try std.Io.Dir.cwd().createDirPath(io, tmp_dir);
+
+    // Build a realistic ~1 MiB WAL with turns, tool dispatches/commits, branch fork + restore, and an unresolved unknown_call.
+    var content_buf: [3584]u8 = undefined;
+    @memset(&content_buf, 'm');
+    const tool_commit_payload = try gpa.print(
+        "{{\"name\":\"read\",\"args_summary\":\"src/agent.zig:1-120\",\"content\":\"{s}\",\"is_error\":false}}",
+        .{&content_buf},
+    );
+    defer gpa.free(tool_commit_payload);
+
+    var wal_w: std.Io.Writer.Allocating = .init(gpa);
+    defer wal_w.deinit();
+
+    var seq: u64 = 1;
+    var branch_gen: u32 = 0;
+    var turn_id: u64 = 1;
+    var restore_target_seq: u64 = 0;
+    var forked = false;
+    var restored = false;
+
+    const target_bytes: usize = 1024 * 1024;
+    while (wal_w.written().len < target_bytes) {
+        var pbuf: [128]u8 = undefined;
+        const prompt_payload = try std.fmt.bufPrint(&pbuf, "{{\"prompt\":\"Turn {d}: inspect storage pipeline and replay state\"}}", .{turn_id});
+        try appendBenchWalLine(gpa, &wal_w, seq, branch_gen, "turn_accepted", turn_id, 0, "", prompt_payload);
+        seq += 1;
+
+        var cid_buf: [32]u8 = undefined;
+        const cid = try std.fmt.bufPrint(&cid_buf, "call_replay_{d}", .{seq});
+        var tc_buf: [256]u8 = undefined;
+        const step_payload = try std.fmt.bufPrint(
+            &tc_buf,
+            "{{\"content\":\"Checking file chunk for turn {d}.\",\"tool_calls_json\":\"[{{\\\"id\\\":\\\"{s}\\\",\\\"name\\\":\\\"read\\\",\\\"arguments\\\":\\\"{{\\\\\\\"path\\\\\\\":\\\\\\\"src/agent.zig\\\\\\\"}}\\\"}}]\"}}",
+            .{ turn_id, cid },
+        );
+        try appendBenchWalLine(gpa, &wal_w, seq, branch_gen, "step_assistant", turn_id, 0, "", step_payload);
+        seq += 1;
+
+        try appendBenchWalLine(gpa, &wal_w, seq, branch_gen, "tool_dispatched", turn_id, 0, cid, "{\"name\":\"read\"}");
+        seq += 1;
+
+        try appendBenchWalLine(gpa, &wal_w, seq, branch_gen, "tool_committed", turn_id, 0, cid, tool_commit_payload);
+        seq += 1;
+
+        try appendBenchWalLine(gpa, &wal_w, seq, branch_gen, "step_assistant", turn_id, 1, "", "{\"content\":\"Verified chunk and summarized delta.\"}");
+        seq += 1;
+
+        try appendBenchWalLine(gpa, &wal_w, seq, branch_gen, "turn_end", turn_id, 1, "", "{}");
+        const turn_end_seq = seq;
+        seq += 1;
+
+        if (!forked and turn_id == 40) {
+            restore_target_seq = turn_end_seq;
+            branch_gen = 1;
+            try appendBenchWalLine(gpa, &wal_w, seq, branch_gen, "branch_fork", 35, 0, "", "{\"from_turn\":35}");
+            seq += 1;
+            forked = true;
+            turn_id = 36;
+            continue;
+        }
+        if (forked and !restored and turn_id == 40) {
+            branch_gen = 2;
+            var rb_buf: [64]u8 = undefined;
+            const rb_payload = try std.fmt.bufPrint(&rb_buf, "{{\"target_seq\":{d}}}", .{restore_target_seq});
+            try appendBenchWalLine(gpa, &wal_w, seq, branch_gen, "branch_restore", 40, 0, "", rb_payload);
+            seq += 1;
+            restored = true;
+        }
+
+        turn_id += 1;
+    }
+
+    // Append one unresolved tool_dispatched at tail so unknown_calls path is exercised.
+    try appendBenchWalLine(gpa, &wal_w, seq, branch_gen, "turn_accepted", turn_id, 0, "", "{\"prompt\":\"Pending tool call before crash\"}");
+    seq += 1;
+    try appendBenchWalLine(gpa, &wal_w, seq, branch_gen, "tool_dispatched", turn_id, 0, "call_unresolved_bench", "{\"name\":\"bash\",\"args_summary\":\"echo ok\"}");
+    const total_records: usize = @intCast(seq);
+
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = wal_path, .data = wal_w.written() });
+
+    // Create a minimal non-empty anchor WAL for switchToWal iterations.
+    var dummy_w: std.Io.Writer.Allocating = .init(gpa);
+    defer dummy_w.deinit();
+    try appendBenchWalLine(gpa, &dummy_w, 1, 0, "turn_accepted", 1, 0, "", "{\"prompt\":\"dummy anchor\"}");
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dummy_wal_path, .data = dummy_w.written() });
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, tmp_dir, .{});
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const warmup_iters: usize = 1;
+    const sample_iters: usize = 8;
+
+    // Part A: Session.resumeFromLog
+    var resume_wall: [sample_iters]u64 = undefined;
+    var resume_cpu: [sample_iters]u64 = undefined;
+    var hydrated_messages: usize = 0;
+    var unknown_calls: usize = 0;
+
+    for (0..warmup_iters + sample_iters) |iter| {
+        const w0 = std.Io.Clock.awake.now(io);
+        const c0 = std.Io.Clock.cpu_thread.now(io);
+        const sess = try agent.Session.resumeFromLog(&allocs, io, wal_path, &ext, &reg);
+        const c1 = std.Io.Clock.cpu_thread.now(io);
+        const w1 = std.Io.Clock.awake.now(io);
+
+        hydrated_messages = sess.history.items.len;
+        unknown_calls = sess.unknown_calls.items.len;
+        sess.deinit();
+
+        if (hydrated_messages == 0 or unknown_calls != 1) return error.WalReplayBenchInvalidState;
+        if (iter >= warmup_iters) {
+            const idx = iter - warmup_iters;
+            resume_wall[idx] = nsDelta(w0, w1);
+            resume_cpu[idx] = nsDelta(c0, c1);
+        }
+    }
+
+    // Part B: Session.switchToWal
+    var switch_wall: [sample_iters]u64 = undefined;
+    var switch_cpu: [sample_iters]u64 = undefined;
+    const sw_sess = try agent.Session.resumeFromLog(&allocs, io, dummy_wal_path, &ext, &reg);
+    defer sw_sess.deinit();
+
+    for (0..warmup_iters + sample_iters) |iter| {
+        const w0 = std.Io.Clock.awake.now(io);
+        const c0 = std.Io.Clock.cpu_thread.now(io);
+        try sw_sess.switchToWal(wal_path);
+        const c1 = std.Io.Clock.cpu_thread.now(io);
+        const w1 = std.Io.Clock.awake.now(io);
+
+        if (sw_sess.history.items.len != hydrated_messages or sw_sess.unknown_calls.items.len != 1) {
+            return error.WalReplayBenchInvalidState;
+        }
+        try sw_sess.switchToWal(dummy_wal_path);
+
+        if (iter >= warmup_iters) {
+            const idx = iter - warmup_iters;
+            switch_wall[idx] = nsDelta(w0, w1);
+            switch_cpu[idx] = nsDelta(c0, c1);
+        }
+    }
+
+    report.wal_replay_bench = .{
+        .wal_bytes = wal_w.written().len,
+        .record_count = total_records,
+        .hydrated_messages = hydrated_messages,
+        .unknown_calls = unknown_calls,
+        .samples = sample_iters,
+        .resume_wall = computePercentiles(&resume_wall),
+        .resume_cpu = computePercentiles(&resume_cpu),
+        .switch_wall = computePercentiles(&switch_wall),
+        .switch_cpu = computePercentiles(&switch_cpu),
+    };
+}
+
+fn buildRpcTranscriptFrame(gpa: std.mem.Allocator, total_bytes: usize) ![]u8 {
+    const prefix = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"messages\":[{\"role\":\"assistant\",\"content\":\"";
+    const suffix = "\"}]}}\n";
+    if (total_bytes <= prefix.len + suffix.len) return error.InvalidFrameSize;
+    const buf = try gpa.alloc(u8, total_bytes);
+    @memcpy(buf[0..prefix.len], prefix);
+    @memset(buf[prefix.len .. total_bytes - suffix.len], 'a');
+    @memcpy(buf[total_bytes - suffix.len ..], suffix);
+    return buf;
+}
+
+fn runRpcFrameCase(io: std.Io, gpa: std.mem.Allocator, frame_bytes: usize, sample_iters: usize) !RpcFrameCaseMetrics {
+    const chunk_bytes: usize = 16 * 1024;
+    const frame = try buildRpcTranscriptFrame(gpa, frame_bytes);
+    defer gpa.free(frame);
+
+    const WriterCtx = struct {
+        io: std.Io,
+        file: std.Io.File,
+        data: []const u8,
+        chunk_bytes: usize,
+        err: ?anyerror = null,
+
+        fn run(ctx: *@This()) void {
+            defer ctx.file.close(ctx.io);
+            var off: usize = 0;
+            while (off < ctx.data.len) {
+                const end = @min(ctx.data.len, off + ctx.chunk_bytes);
+                ctx.file.writeStreamingAll(ctx.io, ctx.data[off..end]) catch |e| {
+                    ctx.err = e;
+                    return;
+                };
+                off = end;
+            }
+        }
+    };
+
+    const warmup_iters: usize = 1;
+    const wall_samples = try gpa.alloc(u64, sample_iters);
+    defer gpa.free(wall_samples);
+    const cpu_samples = try gpa.alloc(u64, sample_iters);
+    defer gpa.free(cpu_samples);
+
+    for (0..warmup_iters + sample_iters) |iter| {
+        const pair = try net.UnixSocketPair.create();
+        var client = serve.Client.connectFd(gpa, io, pair.client_fd);
+        defer client.deinit();
+
+        var writer_ctx: WriterCtx = .{
+            .io = io,
+            .file = pair.serverFile(),
+            .data = frame,
+            .chunk_bytes = chunk_bytes,
+        };
+        var group: std.Io.Group = .init;
+        try group.concurrent(io, WriterCtx.run, .{&writer_ctx});
+
+        const w0 = std.Io.Clock.awake.now(io);
+        const c0 = std.Io.Clock.cpu_thread.now(io);
+        const msg = (try client.pollMessage()) orelse return error.RpcBenchUnexpectedEof;
+        const c1 = std.Io.Clock.cpu_thread.now(io);
+        const w1 = std.Io.Clock.awake.now(io);
+        defer client.freeMessage(msg);
+
+        try group.await(io);
+        if (writer_ctx.err) |we| return we;
+        if (msg.raw_json.len != frame.len - 1) return error.RpcBenchLengthMismatch;
+
+        if (iter >= warmup_iters) {
+            const idx = iter - warmup_iters;
+            wall_samples[idx] = nsDelta(w0, w1);
+            cpu_samples[idx] = nsDelta(c0, c1);
+        }
+    }
+
+    const wall_p = computePercentiles(wall_samples);
+    const p50_sec = @max(1e-9, @as(f64, @floatFromInt(wall_p.p50_ns)) / 1e9);
+    return .{
+        .frame_bytes = frame_bytes,
+        .chunk_bytes = chunk_bytes,
+        .samples = sample_iters,
+        .wall = wall_p,
+        .cpu = computePercentiles(cpu_samples),
+        .mb_per_sec = (@as(f64, @floatFromInt(frame_bytes)) / (1024.0 * 1024.0)) / p50_sec,
+    };
+}
+
+fn benchRpcFraming(io: std.Io, gpa: std.mem.Allocator, report: *BenchReport) !void {
+    report.rpc_frame_bench = .{
+        .frame_1mb = try runRpcFrameCase(io, gpa, 1 * 1024 * 1024, 10),
+        .frame_4mb = try runRpcFrameCase(io, gpa, 4 * 1024 * 1024, 6),
+    };
+}
+
 fn benchTuiRenderFrames(io: std.Io, gpa: std.mem.Allocator, report: *BenchReport) !void {
     report.tui_100_auto = try tui_mod.benchmarkRenderFrames(io, gpa, 100, .auto, 25);
     report.tui_100_off = try tui_mod.benchmarkRenderFrames(io, gpa, 100, .off, 25);
@@ -766,6 +1289,78 @@ fn printHumanReport(w: *std.Io.Writer, r: *const BenchReport) !void {
             nsToUs(ts.unclosed_bracket_cpu.p99_ns),
         },
     );
+
+    if (!r.tui_only) {
+        const sl = r.session_list_bench;
+        try w.print(
+            "\n[8] Workspace Session Listing (files={d}, visible={d}, active={d}, rewound_0turn={d}, empty={d}, total_bytes={d})\n" ++
+                "    cold        (n={d}) : wall_p50={d:.2}ms p95={d:.2}ms | cpu_p50={d:.2}ms\n" ++
+                "    warm        (n={d}) : wall_p50={d:.2}ms p95={d:.2}ms | cpu_p50={d:.2}ms\n" ++
+                "    modified_1  (n={d}) : wall_p50={d:.2}ms p95={d:.2}ms | cpu_p50={d:.2}ms\n",
+            .{
+                sl.total_wal_files,
+                sl.visible_sessions,
+                sl.active_sessions,
+                sl.rewound_zero_turn_sessions,
+                sl.empty_wal_files,
+                sl.total_wal_bytes,
+                sl.cold_samples,
+                nsToMs(sl.cold_wall.p50_ns),
+                nsToMs(sl.cold_wall.p95_ns),
+                nsToMs(sl.cold_cpu.p50_ns),
+                sl.warm_samples,
+                nsToMs(sl.warm_wall.p50_ns),
+                nsToMs(sl.warm_wall.p95_ns),
+                nsToMs(sl.warm_cpu.p50_ns),
+                sl.modified_one_samples,
+                nsToMs(sl.modified_one_wall.p50_ns),
+                nsToMs(sl.modified_one_wall.p95_ns),
+                nsToMs(sl.modified_one_cpu.p50_ns),
+            },
+        );
+
+        const wr = r.wal_replay_bench;
+        try w.print(
+            "\n[9] WAL Replay ~1 MiB (bytes={d}, records={d}, messages={d}, unknown_calls={d}, n={d})\n" ++
+                "    resumeFromLog : wall_p50={d:.2}ms p95={d:.2}ms | cpu_p50={d:.2}ms\n" ++
+                "    switchToWal   : wall_p50={d:.2}ms p95={d:.2}ms | cpu_p50={d:.2}ms\n",
+            .{
+                wr.wal_bytes,
+                wr.record_count,
+                wr.hydrated_messages,
+                wr.unknown_calls,
+                wr.samples,
+                nsToMs(wr.resume_wall.p50_ns),
+                nsToMs(wr.resume_wall.p95_ns),
+                nsToMs(wr.resume_cpu.p50_ns),
+                nsToMs(wr.switch_wall.p50_ns),
+                nsToMs(wr.switch_wall.p95_ns),
+                nsToMs(wr.switch_cpu.p50_ns),
+            },
+        );
+
+        const rf1 = r.rpc_frame_bench.frame_1mb;
+        const rf4 = r.rpc_frame_bench.frame_4mb;
+        try w.print(
+            "\n[10] serve.Client JSON-RPC Line Framing (socketpair, 16 KiB chunks)\n" ++
+                "    1 MiB ({d}B, n={d}) : wall_p50={d:.2}ms p95={d:.2}ms | cpu_p50={d:.2}ms | {d:.1} MB/s\n" ++
+                "    4 MiB ({d}B, n={d}) : wall_p50={d:.2}ms p95={d:.2}ms | cpu_p50={d:.2}ms | {d:.1} MB/s\n",
+            .{
+                rf1.frame_bytes,
+                rf1.samples,
+                nsToMs(rf1.wall.p50_ns),
+                nsToMs(rf1.wall.p95_ns),
+                nsToMs(rf1.cpu.p50_ns),
+                rf1.mb_per_sec,
+                rf4.frame_bytes,
+                rf4.samples,
+                nsToMs(rf4.wall.p50_ns),
+                nsToMs(rf4.wall.p95_ns),
+                nsToMs(rf4.cpu.p50_ns),
+                rf4.mb_per_sec,
+            },
+        );
+    }
 }
 
 fn printJsonReport(w: *std.Io.Writer, r: *const BenchReport) !void {
@@ -845,6 +1440,82 @@ fn printJsonReport(w: *std.Io.Writer, r: *const BenchReport) !void {
                 r.wal_fsync_wait_p50_ns,
                 r.wal_fsync_wait_p95_ns,
                 r.wal_fsync_wait_p99_ns,
+            },
+        );
+        const sl = r.session_list_bench;
+        try w.print(
+            "\"session_list_bench\":{{\"total_wal_files\":{d},\"visible_sessions\":{d},\"active_sessions\":{d},\"rewound_zero_turn_sessions\":{d},\"empty_wal_files\":{d},\"total_wal_bytes\":{d},\"cold_samples\":{d},\"cold_p50_ns\":{d},\"cold_p95_ns\":{d},\"cold_p50_ms\":{d:.3},\"cold_p95_ms\":{d:.3},\"cold_cpu_p50_ns\":{d},\"warm_samples\":{d},\"warm_p50_ns\":{d},\"warm_p95_ns\":{d},\"warm_p50_ms\":{d:.3},\"warm_p95_ms\":{d:.3},\"warm_cpu_p50_ns\":{d},\"modified_one_samples\":{d},\"modified_one_p50_ns\":{d},\"modified_one_p95_ns\":{d},\"modified_one_p50_ms\":{d:.3},\"modified_one_p95_ms\":{d:.3},\"modified_one_cpu_p50_ns\":{d}}},",
+            .{
+                sl.total_wal_files,
+                sl.visible_sessions,
+                sl.active_sessions,
+                sl.rewound_zero_turn_sessions,
+                sl.empty_wal_files,
+                sl.total_wal_bytes,
+                sl.cold_samples,
+                sl.cold_wall.p50_ns,
+                sl.cold_wall.p95_ns,
+                nsToMs(sl.cold_wall.p50_ns),
+                nsToMs(sl.cold_wall.p95_ns),
+                sl.cold_cpu.p50_ns,
+                sl.warm_samples,
+                sl.warm_wall.p50_ns,
+                sl.warm_wall.p95_ns,
+                nsToMs(sl.warm_wall.p50_ns),
+                nsToMs(sl.warm_wall.p95_ns),
+                sl.warm_cpu.p50_ns,
+                sl.modified_one_samples,
+                sl.modified_one_wall.p50_ns,
+                sl.modified_one_wall.p95_ns,
+                nsToMs(sl.modified_one_wall.p50_ns),
+                nsToMs(sl.modified_one_wall.p95_ns),
+                sl.modified_one_cpu.p50_ns,
+            },
+        );
+        const wr = r.wal_replay_bench;
+        try w.print(
+            "\"wal_replay_bench\":{{\"wal_bytes\":{d},\"record_count\":{d},\"hydrated_messages\":{d},\"unknown_calls\":{d},\"samples\":{d},\"resume_wall_p50_ns\":{d},\"resume_wall_p95_ns\":{d},\"resume_wall_p50_ms\":{d:.3},\"resume_wall_p95_ms\":{d:.3},\"resume_cpu_p50_ns\":{d},\"switch_wall_p50_ns\":{d},\"switch_wall_p95_ns\":{d},\"switch_wall_p50_ms\":{d:.3},\"switch_wall_p95_ms\":{d:.3},\"switch_cpu_p50_ns\":{d}}},",
+            .{
+                wr.wal_bytes,
+                wr.record_count,
+                wr.hydrated_messages,
+                wr.unknown_calls,
+                wr.samples,
+                wr.resume_wall.p50_ns,
+                wr.resume_wall.p95_ns,
+                nsToMs(wr.resume_wall.p50_ns),
+                nsToMs(wr.resume_wall.p95_ns),
+                wr.resume_cpu.p50_ns,
+                wr.switch_wall.p50_ns,
+                wr.switch_wall.p95_ns,
+                nsToMs(wr.switch_wall.p50_ns),
+                nsToMs(wr.switch_wall.p95_ns),
+                wr.switch_cpu.p50_ns,
+            },
+        );
+        const rf1 = r.rpc_frame_bench.frame_1mb;
+        const rf4 = r.rpc_frame_bench.frame_4mb;
+        try w.print(
+            "\"rpc_frame_bench\":{{\"frame_1mb\":{{\"frame_bytes\":{d},\"chunk_bytes\":{d},\"samples\":{d},\"wall_p50_ns\":{d},\"wall_p95_ns\":{d},\"wall_p50_ms\":{d:.3},\"wall_p95_ms\":{d:.3},\"cpu_p50_ns\":{d},\"mb_per_sec\":{d:.2}}},\"frame_4mb\":{{\"frame_bytes\":{d},\"chunk_bytes\":{d},\"samples\":{d},\"wall_p50_ns\":{d},\"wall_p95_ns\":{d},\"wall_p50_ms\":{d:.3},\"wall_p95_ms\":{d:.3},\"cpu_p50_ns\":{d},\"mb_per_sec\":{d:.2}}}}},",
+            .{
+                rf1.frame_bytes,
+                rf1.chunk_bytes,
+                rf1.samples,
+                rf1.wall.p50_ns,
+                rf1.wall.p95_ns,
+                nsToMs(rf1.wall.p50_ns),
+                nsToMs(rf1.wall.p95_ns),
+                rf1.cpu.p50_ns,
+                rf1.mb_per_sec,
+                rf4.frame_bytes,
+                rf4.chunk_bytes,
+                rf4.samples,
+                rf4.wall.p50_ns,
+                rf4.wall.p95_ns,
+                nsToMs(rf4.wall.p50_ns),
+                nsToMs(rf4.wall.p95_ns),
+                rf4.cpu.p50_ns,
+                rf4.mb_per_sec,
             },
         );
     }
