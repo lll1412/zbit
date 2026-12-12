@@ -292,6 +292,68 @@ pub const CountingAllocator = struct {
     }
 };
 
+var g_trace_enabled: std.atomic.Value(bool) = .init(false);
+var g_trace_mutex: std.Io.Mutex = .init;
+var g_trace_file: ?std.Io.File = null;
+var g_trace_pos: u64 = 0;
+
+/// 启用可选 L1 体验追踪（仅当环境变量 `ZBIT_TRACE_FILE` 存在且非空时生效，默认 0 开销）。
+pub fn initTraceFromEnv(io: std.Io, env_map: *const std.process.Environ.Map) void {
+    const raw_path = env_map.get("ZBIT_TRACE_FILE") orelse return;
+    if (raw_path.len == 0) return;
+    g_trace_mutex.lockUncancelable(io);
+    defer g_trace_mutex.unlock(io);
+    if (g_trace_file != null) return;
+    if (std.fs.path.dirname(raw_path)) |parent| {
+        std.Io.Dir.cwd().createDirPath(io, parent) catch {};
+    }
+    const f = std.Io.Dir.cwd().createFile(io, raw_path, .{ .truncate = false }) catch return;
+    const end_pos = f.length(io) catch 0;
+    g_trace_file = f;
+    g_trace_pos = end_pos;
+    g_trace_enabled.store(true, .release);
+}
+
+pub fn deinitTrace(io: std.Io) void {
+    g_trace_mutex.lockUncancelable(io);
+    defer g_trace_mutex.unlock(io);
+    g_trace_enabled.store(false, .release);
+    if (g_trace_file) |f| {
+        f.close(io);
+        g_trace_file = null;
+    }
+    g_trace_pos = 0;
+}
+
+pub inline fn isTraceEnabled() bool {
+    return g_trace_enabled.load(.acquire);
+}
+
+pub fn traceNowMs(io: std.Io) i64 {
+    return @intCast(@divTrunc(std.Io.Timestamp.now(io, .real).nanoseconds, std.time.ns_per_ms));
+}
+
+/// 向 `ZBIT_TRACE_FILE` 追加一行完整 JSON（调用方保证为单行 JSON，末尾无需换行）。
+pub fn writeTraceJsonLine(io: std.Io, json_line: []const u8) void {
+    if (!isTraceEnabled()) return;
+    if (json_line.len == 0) return;
+    g_trace_mutex.lockUncancelable(io);
+    defer g_trace_mutex.unlock(io);
+    const f = g_trace_file orelse return;
+    var buf: [4096]u8 = undefined;
+    if (json_line.len + 1 <= buf.len) {
+        @memcpy(buf[0..json_line.len], json_line);
+        buf[json_line.len] = '\n';
+        f.writePositionalAll(io, buf[0 .. json_line.len + 1], g_trace_pos) catch return;
+        g_trace_pos += json_line.len + 1;
+        return;
+    }
+    f.writePositionalAll(io, json_line, g_trace_pos) catch return;
+    g_trace_pos += json_line.len;
+    f.writePositionalAll(io, "\n", g_trace_pos) catch return;
+    g_trace_pos += 1;
+}
+
 // ════════════════ § 2 内部辅助与测试 ════════════════
 
 test "SegmentStore keeps immutable addresses across appends and fills iovecs" {
@@ -367,4 +429,30 @@ test "CountingAllocator negative-control canary catches 1-byte violation" {
     defer a.free(byte);
     try std.testing.expect(counting.alloc_calls > 0);
     try std.testing.expectEqual(@as(usize, 1), counting.bytes_allocated);
+}
+
+test "L1 trace writes JSONL only when enabled via ZBIT_TRACE_FILE" {
+    const io = std.testing.io;
+    try std.testing.expect(!isTraceEnabled());
+    writeTraceJsonLine(io, "{\"type\":\"ignored\"}");
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [256]u8 = undefined;
+    const trace_path = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}/trace.jsonl", .{tmp.sub_path});
+
+    var env_map: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env_map.deinit();
+    try env_map.put("ZBIT_TRACE_FILE", trace_path);
+    initTraceFromEnv(io, &env_map);
+    defer deinitTrace(io);
+
+    try std.testing.expect(isTraceEnabled());
+    writeTraceJsonLine(io, "{\"type\":\"hello\",\"ok\":true}");
+    deinitTrace(io);
+    try std.testing.expect(!isTraceEnabled());
+
+    const got = try std.Io.Dir.cwd().readFileAlloc(io, trace_path, std.testing.allocator, .limited(4096));
+    defer std.testing.allocator.free(got);
+    try std.testing.expectEqualStrings("{\"type\":\"hello\",\"ok\":true}\n", got);
 }

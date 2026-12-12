@@ -476,6 +476,16 @@ fn dispatchAppEvent(
         .winsize => |ws| {
             try vx.resize(l0, tty_w, ws);
             state.immediate_render_needed = true;
+            if (mem_mod.isTraceEnabled()) {
+                if (state.io_opt) |io| {
+                    var buf: [160]u8 = undefined;
+                    if (std.fmt.bufPrint(&buf, "{{\"type\":\"ui_action\",\"ts_ms\":{d},\"action\":\"resize\",\"cols\":{d},\"rows\":{d}}}", .{
+                        mem_mod.traceNowMs(io),
+                        ws.cols,
+                        ws.rows,
+                    })) |line| mem_mod.writeTraceJsonLine(io, line) else |_| {}
+                }
+            }
         },
         .mouse => |mouse| try input.handleMouseEventWithClient(l0, vx, client, state, mouse),
         .paste_start => {
@@ -486,6 +496,15 @@ fn dispatchAppEvent(
             state.in_paste = false;
             defer state.paste_buf.clearRetainingCapacity();
             if (state.paste_buf.items.len > 0) {
+                if (mem_mod.isTraceEnabled()) {
+                    if (state.io_opt) |io| {
+                        var buf: [160]u8 = undefined;
+                        if (std.fmt.bufPrint(&buf, "{{\"type\":\"ui_action\",\"ts_ms\":{d},\"action\":\"paste\",\"bytes\":{d}}}", .{
+                            mem_mod.traceNowMs(io),
+                            state.paste_buf.items.len,
+                        })) |line| mem_mod.writeTraceJsonLine(io, line) else |_| {}
+                    }
+                }
                 try input.handlePastedText(l0, client, state, state.paste_buf.items);
                 state.immediate_render_needed = true;
             }

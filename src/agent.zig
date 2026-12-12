@@ -2639,6 +2639,7 @@ pub const Session = struct {
 
         resetPerSessionRuntimeState(self);
         commitStagedWalHydration(self, &staged, true);
+        traceEmitSessionWal(self);
     }
 
     pub fn startNewSessionWal(self: *Session) !void {
@@ -2686,6 +2687,7 @@ pub const Session = struct {
             self.active_wal_path = acq.path;
             self.wal_health = .healthy;
             self.auto_remove_empty_wal = true;
+            traceEmitSessionWal(self);
         }
 
         {
@@ -3834,6 +3836,7 @@ fn createInternal(
         s.active_effort = ext.config.effort;
     }
     s.syncCapabilitiesFromProfile(cfg.context_window == ext_mod.default_context_window);
+    traceEmitSessionWal(s);
     return s;
 }
 
@@ -4078,15 +4081,322 @@ fn emitEvent(self: *Session, payload: EventPayload) !void {
     };
 
     const bg = self.getBranchGeneration();
-    try self.mutex.lock(self.io);
-    defer self.mutex.unlock(self.io);
-    const seq = self.next_seq;
-    self.next_seq += 1;
-    try self.events.append(l0, .{
-        .seq = seq,
-        .branch_generation = bg,
-        .payload = copied,
-    });
+    const seq: u64 = blk: {
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+        const s = self.next_seq;
+        self.next_seq += 1;
+        try self.events.append(l0, .{
+            .seq = s,
+            .branch_generation = bg,
+            .payload = copied,
+        });
+        break :blk s;
+    };
+    traceEmitEvent(self, seq, copied);
+}
+
+fn traceEmitSessionWal(self: *Session) void {
+    if (!mem_mod.isTraceEnabled()) return;
+    var aw: std.Io.Writer.Allocating = .init(self.allocs.l0);
+    defer aw.deinit();
+    const w = &aw.writer;
+    w.print("{{\"type\":\"session_wal\",\"ts_ms\":{d},\"wal_path\":", .{mem_mod.traceNowMs(self.io)}) catch return;
+    std.json.Stringify.encodeJsonString(self.active_wal_path, .{}, w) catch return;
+    w.writeAll(",\"model\":") catch return;
+    std.json.Stringify.encodeJsonString(self.cfg.model, .{}, w) catch return;
+    w.print(",\"context_window\":{d}}}", .{self.cfg.context_window}) catch return;
+    mem_mod.writeTraceJsonLine(self.io, aw.written());
+}
+
+fn traceEmitEvent(self: *Session, seq: u64, payload: EventPayload) void {
+    if (!mem_mod.isTraceEnabled()) return;
+    switch (payload) {
+        .tool_start, .tool_end, .approval_required, .approval_resolved, .attempt_discarded, .cache_regression, .done => {},
+        else => return,
+    }
+    var aw: std.Io.Writer.Allocating = .init(self.allocs.l0);
+    defer aw.deinit();
+    const w = &aw.writer;
+    const ts = mem_mod.traceNowMs(self.io);
+    switch (payload) {
+        .tool_start => |ts_ev| {
+            w.print("{{\"type\":\"tool_start\",\"ts_ms\":{d},\"seq\":{d},\"call_id\":", .{ ts, seq }) catch return;
+            std.json.Stringify.encodeJsonString(ts_ev.call_id, .{}, w) catch return;
+            w.writeAll(",\"name\":") catch return;
+            std.json.Stringify.encodeJsonString(ts_ev.name, .{}, w) catch return;
+            w.writeAll(",\"args_summary\":") catch return;
+            std.json.Stringify.encodeJsonString(ts_ev.args_summary, .{}, w) catch return;
+            w.writeByte('}') catch return;
+        },
+        .tool_end => |te| {
+            w.print("{{\"type\":\"tool_end\",\"ts_ms\":{d},\"seq\":{d},\"call_id\":", .{ ts, seq }) catch return;
+            std.json.Stringify.encodeJsonString(te.call_id, .{}, w) catch return;
+            w.writeAll(",\"name\":") catch return;
+            std.json.Stringify.encodeJsonString(te.name, .{}, w) catch return;
+            w.writeAll(",\"args_summary\":") catch return;
+            std.json.Stringify.encodeJsonString(te.args_summary, .{}, w) catch return;
+            w.print(",\"is_error\":{s}", .{if (te.is_error) "true" else "false"}) catch return;
+            if (te.duration_ms) |dm| w.print(",\"duration_ms\":{d}", .{dm}) catch return;
+            if (te.exit_code) |ec| w.print(",\"exit_code\":{d}", .{ec}) catch return;
+            w.print(",\"output_bytes\":{d},\"output_truncated\":{s}}}", .{
+                te.content.len,
+                if (te.output_truncated) "true" else "false",
+            }) catch return;
+        },
+        .approval_required => |ar| {
+            w.print("{{\"type\":\"approval_required\",\"ts_ms\":{d},\"seq\":{d},\"approval_id\":{d},\"tool_name\":", .{ ts, seq, ar.approval_id }) catch return;
+            std.json.Stringify.encodeJsonString(ar.tool_name, .{}, w) catch return;
+            w.writeAll(",\"args_summary\":") catch return;
+            std.json.Stringify.encodeJsonString(ar.args_summary, .{}, w) catch return;
+            w.print(",\"is_escalation\":{s}}}", .{if (ar.is_escalation) "true" else "false"}) catch return;
+        },
+        .approval_resolved => |ar| {
+            w.print("{{\"type\":\"approval_resolved\",\"ts_ms\":{d},\"seq\":{d},\"approval_id\":{d},\"decision\":\"{s}\"}}", .{
+                ts,
+                seq,
+                ar.approval_id,
+                @tagName(ar.decision),
+            }) catch return;
+        },
+        .attempt_discarded => |ad| {
+            w.print("{{\"type\":\"attempt_discarded\",\"ts_ms\":{d},\"seq\":{d},\"attempt_id\":{d},\"reason\":\"{s}\"}}", .{
+                ts,
+                seq,
+                ad.attempt_id,
+                @tagName(ad.reason),
+            }) catch return;
+        },
+        .cache_regression => {
+            w.print("{{\"type\":\"cache_regression\",\"ts_ms\":{d},\"seq\":{d}}}", .{ ts, seq }) catch return;
+        },
+        .done => |d| {
+            w.print("{{\"type\":\"turn_done\",\"ts_ms\":{d},\"seq\":{d},\"turn_id\":{d},\"ok\":{s},\"err_msg\":", .{
+                ts,
+                seq,
+                d.turn_id,
+                if (d.ok) "true" else "false",
+            }) catch return;
+            std.json.Stringify.encodeJsonString(d.err_msg, .{}, w) catch return;
+            w.writeByte('}') catch return;
+        },
+        else => return,
+    }
+    mem_mod.writeTraceJsonLine(self.io, aw.written());
+}
+
+fn sanitizeTraceUrl(url: []const u8) []const u8 {
+    // Strip query string and fragment if present; never expose credentials.
+    const q = std.mem.indexOfAny(u8, url, "?#") orelse url.len;
+    return url[0..q];
+}
+
+fn traceEmitLlmRequest(
+    self: *Session,
+    l2: std.mem.Allocator,
+    turn_id: u64,
+    step_idx: u32,
+    attempt_id: u64,
+    cfg_snap: RuntimeConfigSnapshot,
+    stats_opt: ?llm.TurnStats,
+    ok: bool,
+    err_msg: []const u8,
+) void {
+    if (!mem_mod.isTraceEnabled()) return;
+    var aw: std.Io.Writer.Allocating = .init(l2);
+    const w = &aw.writer;
+    const ts = mem_mod.traceNowMs(self.io);
+    const st = stats_opt orelse llm.TurnStats{};
+    const effort_str = cfg_snap.reasoning_effort orelse @tagName(cfg_snap.active_effort);
+
+    w.print(
+        "{{\"type\":\"llm_request\",\"ts_ms\":{d},\"turn_id\":{d},\"step_idx\":{d},\"attempt_id\":{d},\"ok\":{s},\"err\":",
+        .{ ts, turn_id, step_idx, attempt_id, if (ok) "true" else "false" },
+    ) catch return;
+    std.json.Stringify.encodeJsonString(err_msg, .{}, w) catch return;
+    w.writeAll(",\"model\":") catch return;
+    std.json.Stringify.encodeJsonString(cfg_snap.model, .{}, w) catch return;
+    w.writeAll(",\"endpoint\":") catch return;
+    std.json.Stringify.encodeJsonString(sanitizeTraceUrl(cfg_snap.endpoint_url), .{}, w) catch return;
+    w.writeAll(",\"reasoning_effort\":") catch return;
+    std.json.Stringify.encodeJsonString(effort_str, .{}, w) catch return;
+    w.print(
+        ",\"context_window\":{d},\"elapsed_ms\":{d},\"headers_ms\":{d},\"ttft_ms\":{d},\"first_text_ms\":{d},\"decode_ms\":{d},\"retry_count\":{d},\"tok_per_sec\":{d:.2},\"finish\":\"{s}\",\"prompt_tokens\":{d},\"completion_tokens\":{d},\"cached_tokens\":{d},\"cache_n\":{d}",
+        .{
+            cfg_snap.context_window,
+            st.elapsed_ms,
+            st.headers_ms,
+            st.ttft_ms,
+            st.first_text_ms,
+            st.decode_ms,
+            st.retry_count,
+            st.tok_per_sec,
+            @tagName(st.finish),
+            st.usage.prompt_tokens,
+            st.usage.completion_tokens,
+            st.usage.cached_tokens,
+            st.usage.cache_n,
+        },
+    ) catch return;
+
+    w.print(
+        ",\"l0_breakdown\":{{\"l0_a_bytes\":{d},\"l0_b_bytes\":{d},\"tools_json_bytes\":{d},\"project_context_bytes\":{d},\"skills_index_bytes\":{d},\"environment_bytes\":{d},\"memory_index_bytes\":{d},\"total_bytes\":{d}}}",
+        .{
+            self.l0_breakdown.l0_a_bytes,
+            self.l0_breakdown.l0_b_bytes,
+            self.l0_breakdown.tools_json_bytes,
+            self.l0_breakdown.project_context_bytes,
+            self.l0_breakdown.skills_index_bytes,
+            self.l0_breakdown.environment_bytes,
+            self.l0_breakdown.memory_index_bytes,
+            self.l0_breakdown.total_bytes,
+        },
+    ) catch return;
+
+    // Emit per-tool schema sizes from l0_tools_json
+    w.writeAll(",\"tools\":[") catch return;
+    if (std.json.parseFromSlice(std.json.Value, l2, self.l0_tools_json, .{})) |parsed| {
+        if (parsed.value == .array) {
+            var first_tool = true;
+            for (parsed.value.array.items) |item| {
+                if (item != .object) continue;
+                var tool_name: []const u8 = "";
+                if (item.object.get("function")) |fn_val| {
+                    if (fn_val == .object) {
+                        if (fn_val.object.get("name")) |n_val| {
+                            if (n_val == .string) tool_name = n_val.string;
+                        }
+                    }
+                } else if (item.object.get("name")) |n_val| {
+                    if (n_val == .string) tool_name = n_val.string;
+                }
+                if (tool_name.len == 0) continue;
+                var item_w: std.Io.Writer.Allocating = .init(l2);
+                std.json.Stringify.value(item, .{}, &item_w.writer) catch continue;
+                if (!first_tool) w.writeByte(',') catch return;
+                first_tool = false;
+                w.writeAll("{\"name\":") catch return;
+                std.json.Stringify.encodeJsonString(tool_name, .{}, w) catch return;
+                w.print(",\"bytes\":{d}}}", .{item_w.written().len}) catch return;
+            }
+        }
+    } else |_| {}
+    w.writeByte(']') catch return;
+
+    w.writeAll(",\"active_skills\":[") catch return;
+    for (self.active_skills.items, 0..) |sk, idx| {
+        if (idx > 0) w.writeByte(',') catch return;
+        std.json.Stringify.encodeJsonString(sk, .{}, w) catch return;
+    }
+    w.writeByte(']') catch return;
+
+    // Aggregate history items for context composition breakdown
+    var user_bytes: usize = 0;
+    var asst_bytes: usize = 0;
+    var tool_res_bytes: usize = 0;
+    var sys_note_bytes: usize = 0;
+    const AggItem = struct {
+        category: []const u8,
+        name: []const u8,
+        detail: []const u8,
+        count: u32,
+        bytes: usize,
+        tokens: usize,
+    };
+    var agg: std.ArrayList(AggItem) = .empty;
+    {
+        self.history_mutex.lockUncancelable(self.io);
+        defer self.history_mutex.unlock(self.io);
+        for (self.history.items) |entry| {
+            if (entry.pruned) continue;
+            const b = entry.content.len;
+            const tok = if (entry.est_tokens > 0) entry.est_tokens else (b + 3) / 4;
+            switch (entry.kind) {
+                .user => {
+                    user_bytes += b;
+                    const label = l2.print("第 {d} 轮", .{entry.turn_id}) catch "对话";
+                    var found = false;
+                    for (agg.items) |*it| {
+                        if (std.mem.eql(u8, it.category, "conversation") and std.mem.eql(u8, it.name, label)) {
+                            it.bytes += b;
+                            it.tokens += tok;
+                            it.count += 1;
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found and agg.items.len < 64) {
+                        agg.append(l2, .{ .category = "conversation", .name = label, .detail = "用户/助手对话", .count = 1, .bytes = b, .tokens = tok }) catch {};
+                    }
+                },
+                .assistant => {
+                    asst_bytes += b;
+                    const label = l2.print("第 {d} 轮", .{entry.turn_id}) catch "对话";
+                    var found = false;
+                    for (agg.items) |*it| {
+                        if (std.mem.eql(u8, it.category, "conversation") and std.mem.eql(u8, it.name, label)) {
+                            it.bytes += b;
+                            it.tokens += tok;
+                            it.count += 1;
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found and agg.items.len < 64) {
+                        agg.append(l2, .{ .category = "conversation", .name = label, .detail = "用户/助手对话", .count = 1, .bytes = b, .tokens = tok }) catch {};
+                    }
+                },
+                .tool_result => {
+                    tool_res_bytes += b;
+                    const is_file = std.mem.eql(u8, entry.tool_name, "read") or std.mem.eql(u8, entry.tool_name, "read_file");
+                    const cat: []const u8 = if (is_file) "file" else "tool_result";
+                    const name = if (is_file and entry.tool_args_summary.len > 0)
+                        std.fs.path.basename(entry.tool_args_summary)
+                    else if (entry.tool_name.len > 0)
+                        entry.tool_name
+                    else
+                        "tool";
+                    const detail = if (is_file) entry.tool_args_summary else "result";
+                    var found = false;
+                    for (agg.items) |*it| {
+                        if (std.mem.eql(u8, it.category, cat) and std.mem.eql(u8, it.name, name) and std.mem.eql(u8, it.detail, detail)) {
+                            it.bytes += b;
+                            it.tokens += tok;
+                            it.count += 1;
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found and agg.items.len < 64) {
+                        agg.append(l2, .{ .category = cat, .name = name, .detail = detail, .count = 1, .bytes = b, .tokens = tok }) catch {};
+                    }
+                },
+                .system_note => {
+                    sys_note_bytes += b;
+                },
+            }
+        }
+    }
+
+    w.print(
+        ",\"history_summary\":{{\"user_bytes\":{d},\"assistant_bytes\":{d},\"tool_result_bytes\":{d},\"system_note_bytes\":{d},\"items\":[",
+        .{ user_bytes, asst_bytes, tool_res_bytes, sys_note_bytes },
+    ) catch return;
+    for (agg.items, 0..) |it, idx| {
+        if (idx > 0) w.writeByte(',') catch return;
+        w.writeAll("{\"category\":") catch return;
+        std.json.Stringify.encodeJsonString(it.category, .{}, w) catch return;
+        w.writeAll(",\"name\":") catch return;
+        std.json.Stringify.encodeJsonString(it.name, .{}, w) catch return;
+        w.writeAll(",\"detail\":") catch return;
+        std.json.Stringify.encodeJsonString(it.detail, .{}, w) catch return;
+        w.print(",\"count\":{d},\"bytes\":{d},\"tokens\":{d}}}", .{ it.count, it.bytes, it.tokens }) catch return;
+    }
+    w.writeAll("]}}\n") catch return;
+    const written = aw.written();
+    if (written.len > 1) {
+        mem_mod.writeTraceJsonLine(self.io, written[0 .. written.len - 1]);
+    }
 }
 
 fn makeWalRecord(
@@ -5197,6 +5507,7 @@ fn runModelStep(
         step_ctx,
     ) catch |err| {
         if (err == error.Interrupted) {
+            traceEmitLlmRequest(self, l2, turn_id, step_idx, attempt_id, cfg_snap, null, false, "interrupted");
             emitted_done.* = true;
             try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = false, .err_msg = "interrupted" } });
             return null;
@@ -5206,6 +5517,7 @@ fn runModelStep(
         }
         emitted_done.* = true;
         const err_text = if (http_err_detail.len > 0) http_err_detail else @errorName(err);
+        traceEmitLlmRequest(self, l2, turn_id, step_idx, attempt_id, cfg_snap, null, false, err_text);
         try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = false, .err_msg = err_text } });
         return null;
     };
@@ -5235,6 +5547,7 @@ fn runModelStep(
         if (out_stats.usage.cache_n > 0) self.last_cache_n = out_stats.usage.cache_n;
     }
     self.session_total_tokens += out_stats.usage.prompt_tokens + out_stats.usage.completion_tokens;
+    traceEmitLlmRequest(self, l2, turn_id, step_idx, attempt_id, cfg_snap, out_stats, true, "");
     try emitEvent(self, .{ .turn_stats = out_stats });
 
     if (stats.finish == .length) {
