@@ -26,7 +26,7 @@ Options: `--version TAG`, `--dir PATH` (default `~/.local/bin`), `--repo OWNER/R
 ```bash
 zbit -u --check                # Check if a newer GitHub Release exists
 zbit update                    # Download, verify SHA-256, and atomically update zbit
-zbit update v0.2.2 --force     # Install or reinstall a specific release tag
+zbit update v0.3.0 --force     # Install or reinstall a specific release tag
 ```
 
 ### Multi-Provider & CLI Overview

@@ -1,6 +1,6 @@
 .{
     .name = .zbit,
-    .version = "0.2.2",
+    .version = "0.3.0",
     .fingerprint = 0x8dc2e561278c8a05,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
