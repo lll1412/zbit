@@ -3,6 +3,7 @@
 //! 内存：已冻结策略、配置与扩展索引在 L0；按需加载的 SKILL.md 正文注入 L1 尾部。
 
 const std = @import("std");
+const builtin = @import("builtin");
 const mem_mod = @import("mem.zig");
 const net = @import("net.zig");
 
@@ -2063,6 +2064,612 @@ pub const ExtManager = struct {
     }
 };
 
+// ──────────────── MCP Client Engine (PR B: Registry, Stdio 2025-11-25 Pool, Manifest Cache) ────────────────
+
+pub const mcp_protocol_2025_11_25: []const u8 = "2025-11-25";
+pub const mcp_protocol_2026_07_28: []const u8 = "2026-07-28";
+pub const mcp_cache_format_version: u32 = 1;
+pub const mcp_max_frame_bytes: usize = 1024 * 1024;
+pub const mcp_max_manifest_bytes: usize = 4 * 1024 * 1024;
+pub const mcp_max_manifest_pages: usize = 64;
+pub const mcp_max_tools_per_server: usize = 512;
+pub const mcp_max_json_depth: usize = 64;
+pub const mcp_max_live_servers: usize = 8;
+pub const mcp_max_search_result_bytes: usize = 16 * 1024;
+pub const mcp_max_notifications_per_call: usize = 256;
+pub const mcp_default_timeout_ms: u64 = 30_000;
+pub const mcp_default_cache_ttl_ms: i64 = 3_600_000;
+
+/// Structural adapter capabilities distinguishing legacy `2025-11-25` handshake
+/// from future `2026-07-28` discovery + per-request version metadata.
+pub const McpAdapterCapabilities = struct {
+    uses_legacy_initialize_handshake: bool,
+    per_request_version_metadata: bool,
+    supports_cache_directives: bool,
+    supports_list_changed_notification: bool,
+    implemented: bool,
+};
+
+/// Versioned MCP protocol adapter boundary (shared stdio NDJSON transport,
+/// version-specific bootstrap/discovery, request metadata, notifications, and error handling).
+pub const McpProtocolAdapter = enum {
+    v2025_11_25,
+    v2026_07_28,
+
+    pub fn versionString(self: McpProtocolAdapter) []const u8 {
+        return switch (self) {
+            .v2025_11_25 => mcp_protocol_2025_11_25,
+            .v2026_07_28 => mcp_protocol_2026_07_28,
+        };
+    }
+
+    pub fn parse(raw: []const u8) ?McpProtocolAdapter {
+        if (std.mem.eql(u8, raw, mcp_protocol_2025_11_25)) return .v2025_11_25;
+        if (std.mem.eql(u8, raw, mcp_protocol_2026_07_28)) return .v2026_07_28;
+        return null;
+    }
+
+    pub fn capabilities(self: McpProtocolAdapter) McpAdapterCapabilities {
+        return switch (self) {
+            .v2025_11_25 => .{
+                .uses_legacy_initialize_handshake = true,
+                .per_request_version_metadata = false,
+                .supports_cache_directives = false,
+                .supports_list_changed_notification = true,
+                .implemented = true,
+            },
+            .v2026_07_28 => .{
+                .uses_legacy_initialize_handshake = false,
+                .per_request_version_metadata = true,
+                .supports_cache_directives = true,
+                .supports_list_changed_notification = true,
+                .implemented = false,
+            },
+        };
+    }
+
+    pub fn isImplemented(self: McpProtocolAdapter) bool {
+        return self.capabilities().implemented;
+    }
+};
+
+/// Explicit execution certainty classification for MCP tool calls so WAL reconciliation
+/// can distinguish definite pre-transmission failures from ambiguous in-flight outcomes.
+pub const McpCallOutcome = enum {
+    known_ok,
+    known_tool_error,
+    not_started_error,
+    ambiguous_unknown,
+};
+
+pub const McpServerState = enum {
+    dormant,
+    starting,
+    ready,
+    stopping,
+    failed,
+};
+
+pub const McpSchemaValidation = enum {
+    matched,
+    schema_mismatch,
+    tool_not_found,
+    manifest_missing,
+};
+
+/// Named environment variable reference resolved outside model-visible data at spawn time.
+pub const McpEnvRef = struct {
+    env_name: []const u8,
+    source_var: []const u8,
+};
+
+/// Input descriptor for programmatic registration (`copied_by_callee`).
+pub const McpServerSpec = struct {
+    id: []const u8,
+    command: []const u8,
+    args: []const []const u8 = &.{},
+    cwd: ?[]const u8 = null,
+    env_allow: []const []const u8 = &.{},
+    env_refs: []const McpEnvRef = &.{},
+    protocol_version: []const u8 = mcp_protocol_2025_11_25,
+    enabled: bool = false,
+    timeout_ms: u64 = mcp_default_timeout_ms,
+    auth_scope_id: []const u8 = "default",
+    auth_generation: u64 = 1,
+};
+
+/// Verified, L0-owned MCP server registration (never embeds raw secret values).
+pub const McpServerConfig = struct {
+    id: []u8,
+    command: []u8,
+    resolved_command: []u8,
+    args: [][]u8,
+    cwd: ?[]u8 = null,
+    env_allow: [][]u8,
+    env_refs: []McpEnvRefOwned,
+    protocol: McpProtocolAdapter = .v2025_11_25,
+    enabled: bool = false,
+    timeout_ms: u64 = mcp_default_timeout_ms,
+    auth_scope_id: []u8,
+    auth_generation: u64 = 1,
+
+    pub const McpEnvRefOwned = struct {
+        env_name: []u8,
+        source_var: []u8,
+    };
+
+    pub fn deinit(self: *McpServerConfig, alloc: std.mem.Allocator) void {
+        alloc.free(self.id);
+        alloc.free(self.command);
+        alloc.free(self.resolved_command);
+        for (self.args) |a| alloc.free(a);
+        alloc.free(self.args);
+        if (self.cwd) |c| alloc.free(c);
+        for (self.env_allow) |k| alloc.free(k);
+        alloc.free(self.env_allow);
+        for (self.env_refs) |r| {
+            alloc.free(r.env_name);
+            alloc.free(r.source_var);
+        }
+        alloc.free(self.env_refs);
+        alloc.free(self.auth_scope_id);
+    }
+};
+
+/// Trusted user-level MCP server registry loaded strictly from an absolute,
+/// permission-verified user config root (`<trusted_config_dir>/mcp.json`).
+/// Never reads project-level `.mcp.json` or `.zbit/mcp.json`.
+pub const McpRegistry = struct {
+    l0: std.mem.Allocator,
+    trusted_config_dir: []u8,
+    servers: std.ArrayList(McpServerConfig) = .empty,
+
+    /// Create an empty registry bound to a verified absolute trusted config root (`copied_by_callee`).
+    pub fn initEmpty(l0: std.mem.Allocator, io: std.Io, trusted_config_dir: []const u8) !McpRegistry {
+        const canonical_root = try verifyTrustedConfigRootAlloc(l0, io, trusted_config_dir);
+        return .{
+            .l0 = l0,
+            .trusted_config_dir = canonical_root,
+        };
+    }
+
+    /// Load registrations exclusively from `<trusted_config_dir>/mcp.json`.
+    /// Rejects relative config roots, world/group-writable directories/files, wrong ownership,
+    /// symlink escapes outside `trusted_config_dir`, inline raw `"env"` secrets, and invalid IDs.
+    pub fn loadFromTrustedDir(
+        l0: std.mem.Allocator,
+        io: std.Io,
+        trusted_config_dir: []const u8,
+        host_env: []const EnvPair,
+    ) !McpRegistry {
+        var reg = try initEmpty(l0, io, trusted_config_dir);
+        errdefer reg.deinit();
+
+        const mcp_path = try std.fs.path.join(l0, &.{ reg.trusted_config_dir, "mcp.json" });
+        defer l0.free(mcp_path);
+
+        const raw = (try readVerifiedTrustedFileAlloc(l0, io, reg.trusted_config_dir, mcp_path, mcp_max_frame_bytes)) orelse return reg;
+        defer l0.free(raw);
+
+        try parseTrustedMcpJsonInto(&reg, io, host_env, raw);
+        return reg;
+    }
+
+    pub fn deinit(self: *McpRegistry) void {
+        for (self.servers.items) |*s| s.deinit(self.l0);
+        self.servers.deinit(self.l0);
+        self.l0.free(self.trusted_config_dir);
+    }
+
+    /// Register or replace a server entry after validating ID, executable, cwd, env refs, and protocol (`copied_by_callee`).
+    pub fn registerServer(
+        self: *McpRegistry,
+        io: std.Io,
+        host_env: []const EnvPair,
+        spec: McpServerSpec,
+    ) !void {
+        var cfg = try buildValidatedServerConfig(self.l0, io, host_env, spec);
+        errdefer cfg.deinit(self.l0);
+
+        for (self.servers.items) |*existing| {
+            if (std.mem.eql(u8, existing.id, cfg.id)) {
+                existing.deinit(self.l0);
+                existing.* = cfg;
+                return;
+            }
+        }
+        try self.servers.append(self.l0, cfg);
+    }
+
+    /// Lookup server config by ID (`immutable_shared` until registry mutation/deinit).
+    pub fn findServer(self: *const McpRegistry, id: []const u8) ?*const McpServerConfig {
+        for (self.servers.items) |*s| {
+            if (std.mem.eql(u8, s.id, id)) return s;
+        }
+        return null;
+    }
+
+    pub fn removeServer(self: *McpRegistry, id: []const u8) bool {
+        for (self.servers.items, 0..) |*s, i| {
+            if (std.mem.eql(u8, s.id, id)) {
+                s.deinit(self.l0);
+                _ = self.servers.orderedRemove(i);
+                return true;
+            }
+        }
+        return false;
+    }
+};
+
+/// Strict server identifier validation (`[A-Za-z0-9_-]`, 1..64 bytes).
+pub fn isValidMcpServerId(id: []const u8) bool {
+    if (id.len == 0 or id.len > 64) return false;
+    for (id) |ch| {
+        if (std.ascii.isAlphanumeric(ch) or ch == '_' or ch == '-') continue;
+        return false;
+    }
+    return true;
+}
+
+/// Returns true for sensitive credentials, agent sockets, and loader/runtime injection variables
+/// stripped from MCP child processes by default.
+pub fn isBlockedMcpEnvKey(key: []const u8) bool {
+    return isBlockedMcpEnvKeyImpl(key);
+}
+
+/// Independently resolves an MCP executable to a canonical absolute path (never relying on
+/// `std.process.spawn`'s implicit parent PATH lookup; `owned_transfer`).
+pub fn resolveMcpExecutableAlloc(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    command: []const u8,
+    host_env: []const EnvPair,
+) ![]u8 {
+    return resolveMcpExecutableImpl(alloc, io, command, host_env);
+}
+
+/// Builds a fresh filtered `std.process.Environ.Map` for an MCP subprocess, stripping
+/// provider/cloud secrets, SSH sockets, and dynamic-loader variables (`owned_transfer`).
+pub fn buildFilteredMcpEnvironMap(
+    alloc: std.mem.Allocator,
+    host_env: []const EnvPair,
+    cfg: *const McpServerConfig,
+) !std.process.Environ.Map {
+    return buildFilteredMcpEnvironMapImpl(alloc, host_env, cfg);
+}
+
+/// Sanitizes untrusted MCP descriptions/results/diagnostics: strips terminal escape sequences
+/// and control chars, then redacts secrets via `redactSecrets` (`owned_transfer`).
+pub fn sanitizeMcpText(
+    alloc: std.mem.Allocator,
+    input: []const u8,
+    extra_secrets: []const []const u8,
+) ![]u8 {
+    return sanitizeMcpTextImpl(alloc, input, extra_secrets);
+}
+
+/// Complete 9-field advisory manifest cache key.
+pub const McpCacheKey = struct {
+    cache_format_ver: u32 = mcp_cache_format_version,
+    server_id: []u8,
+    canonical_exe_identity: []u8,
+    ordered_argv_digest: [64]u8,
+    cwd_scope: []u8,
+    env_ref_digest: [64]u8,
+    auth_scope_id: []u8,
+    protocol_adapter_ver: []u8,
+    auth_generation: u64,
+    key_hash: [64]u8,
+
+    pub fn deinit(self: *McpCacheKey, alloc: std.mem.Allocator) void {
+        alloc.free(self.server_id);
+        alloc.free(self.canonical_exe_identity);
+        alloc.free(self.cwd_scope);
+        alloc.free(self.auth_scope_id);
+        alloc.free(self.protocol_adapter_ver);
+    }
+
+    pub fn eql(self: *const McpCacheKey, other: *const McpCacheKey) bool {
+        return self.cache_format_ver == other.cache_format_ver and
+            self.auth_generation == other.auth_generation and
+            std.mem.eql(u8, &self.key_hash, &other.key_hash) and
+            std.mem.eql(u8, &self.ordered_argv_digest, &other.ordered_argv_digest) and
+            std.mem.eql(u8, &self.env_ref_digest, &other.env_ref_digest) and
+            std.mem.eql(u8, self.server_id, other.server_id) and
+            std.mem.eql(u8, self.canonical_exe_identity, other.canonical_exe_identity) and
+            std.mem.eql(u8, self.cwd_scope, other.cwd_scope) and
+            std.mem.eql(u8, self.auth_scope_id, other.auth_scope_id) and
+            std.mem.eql(u8, self.protocol_adapter_ver, other.protocol_adapter_ver);
+    }
+};
+
+pub const McpToolMeta = struct {
+    name: []u8,
+    description: []u8,
+    input_schema_json: []u8,
+    schema_hash: [64]u8,
+
+    pub fn deinit(self: *McpToolMeta, alloc: std.mem.Allocator) void {
+        alloc.free(self.name);
+        alloc.free(self.description);
+        alloc.free(self.input_schema_json);
+    }
+};
+
+pub const McpServerManifest = struct {
+    cache_key: McpCacheKey,
+    fetched_at_ms: i64,
+    expires_at_ms: i64,
+    server_name: []u8,
+    server_version: []u8,
+    complete: bool,
+    tools: []McpToolMeta,
+
+    pub fn deinit(self: *McpServerManifest, alloc: std.mem.Allocator) void {
+        self.cache_key.deinit(alloc);
+        alloc.free(self.server_name);
+        alloc.free(self.server_version);
+        for (self.tools) |*t| t.deinit(alloc);
+        alloc.free(self.tools);
+    }
+
+    pub fn findTool(self: *const McpServerManifest, tool_name: []const u8) ?*const McpToolMeta {
+        for (self.tools) |*t| {
+            if (std.mem.eql(u8, t.name, tool_name)) return t;
+        }
+        return null;
+    }
+};
+
+/// Compare an expected cached tool schema hash against a live server manifest before invocation.
+pub fn validateToolSchemaMatch(
+    expected_schema_hash: []const u8,
+    live_manifest: ?*const McpServerManifest,
+    tool_name: []const u8,
+) McpSchemaValidation {
+    const manifest = live_manifest orelse return .manifest_missing;
+    const tool = manifest.findTool(tool_name) orelse return .tool_not_found;
+    if (expected_schema_hash.len != tool.schema_hash.len) return .schema_mismatch;
+    if (!std.mem.eql(u8, expected_schema_hash, &tool.schema_hash)) return .schema_mismatch;
+    return .matched;
+}
+
+pub const McpSearchHit = struct {
+    server_id: []u8,
+    tool_name: []u8,
+    description: []u8,
+    input_schema_json: []u8,
+    schema_hash: [64]u8,
+    score: u32,
+};
+
+pub const McpServerDiscoveryStatus = struct {
+    server_id: []u8,
+    needs_discovery: bool,
+    cached_tool_count: usize,
+};
+
+pub const McpSearchReport = struct {
+    hits: []McpSearchHit,
+    servers: []McpServerDiscoveryStatus,
+    truncated: bool = false,
+
+    pub fn deinit(self: *McpSearchReport, alloc: std.mem.Allocator) void {
+        for (self.hits) |h| {
+            alloc.free(h.server_id);
+            alloc.free(h.tool_name);
+            alloc.free(h.description);
+            alloc.free(h.input_schema_json);
+        }
+        alloc.free(self.hits);
+        for (self.servers) |s| {
+            alloc.free(s.server_id);
+        }
+        alloc.free(self.servers);
+    }
+};
+
+pub const McpCallResult = struct {
+    outcome: McpCallOutcome,
+    content: []u8,
+    stderr_summary: []u8,
+    rpc_error_code: ?i64 = null,
+    schema_mismatch: bool = false,
+    list_changed_observed: bool = false,
+    generation: u64 = 0,
+
+    pub fn deinit(self: *McpCallResult, alloc: std.mem.Allocator) void {
+        alloc.free(self.content);
+        alloc.free(self.stderr_summary);
+    }
+};
+
+pub const McpRefreshResult = struct {
+    server_id: []u8,
+    tool_count: usize,
+    server_name: []u8,
+    server_version: []u8,
+    generation: u64,
+
+    pub fn deinit(self: *McpRefreshResult, alloc: std.mem.Allocator) void {
+        alloc.free(self.server_id);
+        alloc.free(self.server_name);
+        alloc.free(self.server_version);
+    }
+};
+
+pub const McpManagerOptions = struct {
+    max_frame_bytes: usize = mcp_max_frame_bytes,
+    max_manifest_bytes: usize = mcp_max_manifest_bytes,
+    max_manifest_pages: usize = mcp_max_manifest_pages,
+    max_tools_per_server: usize = mcp_max_tools_per_server,
+    max_json_depth: usize = mcp_max_json_depth,
+    max_live_servers: usize = mcp_max_live_servers,
+    max_notifications_per_call: usize = mcp_max_notifications_per_call,
+    cache_ttl_ms: i64 = mcp_default_cache_ttl_ms,
+    base_backoff_ms: u64 = 200,
+    max_backoff_ms: u64 = 30_000,
+    shutdown_grace_ms: u64 = 100,
+};
+
+/// Self-contained MCP client engine: trusted registry, `2025-11-25` stdio NDJSON process pool
+/// with `-pgid` supervision, bounded exponential backoff, cancellation, and atomic disk manifest cache.
+pub const McpManager = struct {
+    l0: std.mem.Allocator,
+    io: std.Io,
+    registry: McpRegistry,
+    host_env: std.ArrayList(OwnedEnvPair) = .empty,
+    opts: McpManagerOptions,
+    pool_mutex: std.Io.Mutex = .init,
+    slots: std.StringHashMapUnmanaged(*McpServerSlot) = .empty,
+    manifests: std.StringHashMapUnmanaged(*McpServerManifest) = .empty,
+    cache_loaded: bool = false,
+    next_generation: std.atomic.Value(u64) = .init(1),
+    spawn_counter: std.atomic.Value(u64) = .init(0),
+
+    const OwnedEnvPair = struct {
+        key: []u8,
+        value: []u8,
+    };
+
+    /// Takes ownership of `registry`; copies `host_env` into L0 (`copied_by_callee`).
+    pub fn init(
+        l0: std.mem.Allocator,
+        io: std.Io,
+        registry: McpRegistry,
+        host_env: []const EnvPair,
+        opts: McpManagerOptions,
+    ) !McpManager {
+        var mgr: McpManager = .{
+            .l0 = l0,
+            .io = io,
+            .registry = registry,
+            .opts = opts,
+        };
+        errdefer mgr.deinit();
+
+        try mgr.host_env.ensureTotalCapacity(l0, host_env.len);
+        for (host_env) |pair| {
+            const k = try l0.dupe(u8, pair.key);
+            errdefer l0.free(k);
+            const v = try l0.dupe(u8, pair.value);
+            errdefer l0.free(v);
+            mgr.host_env.appendAssumeCapacity(.{ .key = k, .value = v });
+        }
+        return mgr;
+    }
+
+    pub fn deinit(self: *McpManager) void {
+        self.shutdownAll();
+
+        var sit = self.slots.iterator();
+        while (sit.next()) |e| {
+            self.l0.free(e.key_ptr.*);
+            destroyServerSlot(self.l0, self.io, e.value_ptr.*);
+        }
+        self.slots.deinit(self.l0);
+
+        var mit = self.manifests.iterator();
+        while (mit.next()) |e| {
+            self.l0.free(e.key_ptr.*);
+            e.value_ptr.*.deinit(self.l0);
+            self.l0.destroy(e.value_ptr.*);
+        }
+        self.manifests.deinit(self.l0);
+
+        for (self.host_env.items) |p| {
+            self.l0.free(p.key);
+            self.l0.free(p.value);
+        }
+        self.host_env.deinit(self.l0);
+
+        self.registry.deinit();
+    }
+
+    /// Tear down all live MCP server process groups cleanly.
+    pub fn shutdownAll(self: *McpManager) void {
+        mcpShutdownAllImpl(self);
+    }
+
+    /// Explicit teardown boundary for session replacement, resume, `/new`, or disconnect.
+    pub fn onSessionReset(self: *McpManager) void {
+        self.shutdownAll();
+    }
+
+    /// Tear down any live process for `server_id` and invalidate its in-memory cached manifest.
+    pub fn invalidateServer(self: *McpManager, server_id: []const u8) void {
+        mcpInvalidateServerImpl(self, server_id);
+    }
+
+    pub fn serverState(self: *McpManager, server_id: []const u8) McpServerState {
+        return mcpServerStateImpl(self, server_id);
+    }
+
+    pub fn liveServerCount(self: *McpManager) usize {
+        return mcpLiveServerCountImpl(self);
+    }
+
+    pub fn totalSpawns(self: *const McpManager) u64 {
+        return self.spawn_counter.load(.acquire);
+    }
+
+    /// Compute the complete 9-field cache key for a server configuration (`owned_transfer`).
+    pub fn computeServerCacheKey(
+        self: *const McpManager,
+        io: std.Io,
+        alloc: std.mem.Allocator,
+        cfg: *const McpServerConfig,
+    ) !McpCacheKey {
+        _ = self;
+        return computeMcpCacheKeyImpl(io, alloc, cfg);
+    }
+
+    /// Pure local search over approved cached manifests (ZERO subprocess spawns).
+    /// Servers without a valid matching cache entry are reported with `needs_discovery = true`.
+    /// Returned `McpSearchReport` is `owned_transfer`.
+    pub fn searchCachedTools(
+        self: *McpManager,
+        io: std.Io,
+        alloc: std.mem.Allocator,
+        query: []const u8,
+        limit: usize,
+    ) !McpSearchReport {
+        return mcpSearchCachedToolsImpl(self, io, alloc, query, limit);
+    }
+
+    /// Explicit authorized live discovery (`initialize` -> `notifications/initialized` -> paginated `tools/list`)
+    /// updating in-memory and atomic 0600 disk manifest cache (`owned_transfer`).
+    pub fn refreshServerManifest(
+        self: *McpManager,
+        io: std.Io,
+        alloc: std.mem.Allocator,
+        server_id: []const u8,
+        cancel_flag: ?*const std.atomic.Value(bool),
+    ) !McpRefreshResult {
+        return mcpRefreshServerManifestImpl(self, io, alloc, server_id, cancel_flag);
+    }
+
+    /// Invoke an MCP tool on an enabled server with optional live schema verification and cancellation.
+    /// Returns `McpCallResult` (`owned_transfer`) with explicit `McpCallOutcome` classification.
+    pub fn callTool(
+        self: *McpManager,
+        io: std.Io,
+        alloc: std.mem.Allocator,
+        server_id: []const u8,
+        tool_name: []const u8,
+        arguments_json: []const u8,
+        expected_schema_hash: ?[]const u8,
+        cancel_flag: ?*const std.atomic.Value(bool),
+    ) !McpCallResult {
+        return mcpCallToolImpl(self, io, alloc, server_id, tool_name, arguments_json, expected_schema_hash, cancel_flag);
+    }
+
+    /// Return cached manifest pointer if present and matching current server cache key (`immutable_shared`).
+    pub fn getCachedManifest(self: *McpManager, io: std.Io, server_id: []const u8) ?*const McpServerManifest {
+        return mcpGetCachedManifestImpl(self, io, server_id);
+    }
+};
+
 // ════════════════ § 2 内部实现、策略门控与单元测试 ════════════════
 
 fn resolveHomeDir(cli_cfg: CliOverrides) []const u8 {
@@ -3253,6 +3860,2895 @@ fn writeXmlAttrEscaped(writer: *std.Io.Writer, s: []const u8) !void {
     }
 }
 
+// ──────────────── MCP Client Engine Internal Implementation (§ 2, zero top-level pub) ────────────────
+
+fn mcpNowMonotonicMs(io: std.Io) i64 {
+    return @intCast(@divTrunc(std.Io.Timestamp.now(io, .awake).nanoseconds, std.time.ns_per_ms));
+}
+
+fn mcpNowRealtimeMs(io: std.Io) i64 {
+    return @intCast(@divFloor(std.Io.Timestamp.now(io, .real).nanoseconds, std.time.ns_per_ms));
+}
+
+fn hasDotDotComponent(path: []const u8) bool {
+    var it = std.mem.splitScalar(u8, path, '/');
+    while (it.next()) |seg| {
+        if (std.mem.eql(u8, seg, "..")) return true;
+    }
+    return false;
+}
+
+fn checkPosixFdUidMatchesCurrent(fd: std.posix.fd_t) !void {
+    if (comptime builtin.os.tag == .linux) {
+        var stx = std.mem.zeroes(std.os.linux.Statx);
+        const rc = std.os.linux.statx(fd, "", std.os.linux.AT.EMPTY_PATH, .{ .UID = true }, &stx);
+        if (std.os.linux.errno(rc) != .SUCCESS) return error.UnsafeConfigOwnership;
+        const euid = std.os.linux.geteuid();
+        if (stx.uid != euid) return error.UnsafeConfigOwnership;
+    } else if (comptime builtin.os.tag.isDarwin()) {
+        var st = std.mem.zeroes(std.posix.Stat);
+        const rc = std.posix.system.fstat(fd, &st);
+        if (std.posix.errno(rc) != .SUCCESS) return error.UnsafeConfigOwnership;
+        const euid = std.posix.system.geteuid();
+        if (st.uid != euid) return error.UnsafeConfigOwnership;
+    }
+}
+
+fn verifyTrustedConfigRootAlloc(alloc: std.mem.Allocator, io: std.Io, dir_path: []const u8) ![]u8 {
+    if (dir_path.len == 0 or !std.fs.path.isAbsolute(dir_path) or hasDotDotComponent(dir_path)) {
+        return error.UntrustedConfigRoot;
+    }
+
+    var dir = std.Io.Dir.openDirAbsolute(io, dir_path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return error.UntrustedConfigRoot,
+        else => return err,
+    };
+    defer dir.close(io);
+
+    const st = try dir.stat(io);
+    if (st.kind != .directory) return error.UntrustedConfigRoot;
+    const mode = st.permissions.toMode();
+    if ((mode & 0o022) != 0) return error.UnsafeConfigPermissions;
+    try checkPosixFdUidMatchesCurrent(dir.handle);
+
+    const canonical = try std.Io.Dir.realPathFileAbsoluteAlloc(io, dir_path, alloc);
+    errdefer alloc.free(canonical);
+    const owned = try alloc.dupe(u8, canonical);
+    alloc.free(canonical);
+    errdefer alloc.free(owned);
+
+    if (!std.fs.path.isAbsolute(owned)) return error.UntrustedConfigRoot;
+    var cdir = try std.Io.Dir.openDirAbsolute(io, owned, .{});
+    defer cdir.close(io);
+    const cst = try cdir.stat(io);
+    if (cst.kind != .directory) return error.UntrustedConfigRoot;
+    if ((cst.permissions.toMode() & 0o022) != 0) return error.UnsafeConfigPermissions;
+    try checkPosixFdUidMatchesCurrent(cdir.handle);
+
+    return owned;
+}
+
+fn readFileHandleBoundedAlloc(alloc: std.mem.Allocator, io: std.Io, file: std.Io.File, max_bytes: usize) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var buf: [8192]u8 = undefined;
+    while (true) {
+        var iov = [_][]u8{&buf};
+        const n = file.readStreaming(io, &iov) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => return err,
+        };
+        if (n == 0) break;
+        if (out.items.len + n > max_bytes) return error.ConfigFileTooLarge;
+        try out.appendSlice(alloc, buf[0..n]);
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+fn readVerifiedTrustedFileAlloc(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    canonical_root: []const u8,
+    file_path: []const u8,
+    max_bytes: usize,
+) !?[]u8 {
+    if (!std.fs.path.isAbsolute(file_path)) return error.UntrustedConfigRoot;
+
+    const lstat = std.Io.Dir.cwd().statFile(io, file_path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+
+    if (lstat.kind == .sym_link) {
+        const real_z = std.Io.Dir.realPathFileAbsoluteAlloc(io, file_path, alloc) catch return error.UnsafeSymlinkEscape;
+        defer alloc.free(real_z);
+        if (!isStrictDescendantPath(real_z, canonical_root)) {
+            return error.UnsafeSymlinkEscape;
+        }
+    } else if (lstat.kind != .file) {
+        return error.UnsafeConfigPermissions;
+    }
+
+    const file = std.Io.Dir.openFileAbsolute(io, file_path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    defer file.close(io);
+
+    const st = try file.stat(io);
+    if (st.kind != .file) return error.UnsafeConfigPermissions;
+    if ((st.permissions.toMode() & 0o022) != 0) return error.UnsafeConfigPermissions;
+    try checkPosixFdUidMatchesCurrent(file.handle);
+    if (st.size > max_bytes) return error.ConfigFileTooLarge;
+
+    // Also verify resolved path of the opened target remains under canonical_root
+    const real_target = std.Io.Dir.realPathFileAbsoluteAlloc(io, file_path, alloc) catch return error.UnsafeSymlinkEscape;
+    defer alloc.free(real_target);
+    if (!isStrictDescendantPath(real_target, canonical_root)) {
+        return error.UnsafeSymlinkEscape;
+    }
+
+    return try readFileHandleBoundedAlloc(alloc, io, file, max_bytes);
+}
+
+fn isBlockedMcpEnvKeyImpl(key: []const u8) bool {
+    if (key.len == 0) return true;
+    const exact_blocked = [_][]const u8{
+        "OPENAI_API_KEY",
+        "ZBIT_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "AZURE_OPENAI_API_KEY",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "SSH_AUTH_SOCK",
+        "SSH_AGENT_PID",
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "LD_AUDIT",
+        "PYTHONSTARTUP",
+        "PYTHONPATH",
+        "NODE_OPTIONS",
+        "RUBYOPT",
+        "PERL5OPT",
+        "BASH_ENV",
+        "ENV",
+        "ZDOTDIR",
+    };
+    for (exact_blocked) |b| {
+        if (std.mem.eql(u8, key, b)) return true;
+    }
+    const prefix_blocked = [_][]const u8{
+        "AWS_",
+        "DYLD_",
+        "LD_",
+        "ZBIT_",
+        "GCP_",
+    };
+    for (prefix_blocked) |p| {
+        if (std.mem.startsWith(u8, key, p)) return true;
+    }
+    return false;
+}
+
+fn isSafeRuntimeTargetEnvKey(key: []const u8) bool {
+    if (key.len == 0 or key.len > 128) return false;
+    if (!std.process.Environ.Map.validateKeyForPut(key)) return false;
+    // Never allow dynamic loader or runtime startup injection even through env_refs
+    const forbidden_prefixes = [_][]const u8{ "LD_", "DYLD_" };
+    for (forbidden_prefixes) |p| {
+        if (std.mem.startsWith(u8, key, p)) return false;
+    }
+    const forbidden_exact = [_][]const u8{
+        "PYTHONSTARTUP",
+        "NODE_OPTIONS",
+        "RUBYOPT",
+        "PERL5OPT",
+        "BASH_ENV",
+        "ENV",
+        "SSH_AUTH_SOCK",
+    };
+    for (forbidden_exact) |f| {
+        if (std.mem.eql(u8, key, f)) return false;
+    }
+    return true;
+}
+
+fn findHostEnvValue(host_env: []const EnvPair, key: []const u8) ?[]const u8 {
+    var i: usize = host_env.len;
+    while (i > 0) {
+        i -= 1;
+        if (std.mem.eql(u8, host_env[i].key, key)) return host_env[i].value;
+    }
+    return null;
+}
+
+fn verifyExecutableFileAbsoluteAlloc(alloc: std.mem.Allocator, io: std.Io, abs_path: []const u8) ![]u8 {
+    if (!std.fs.path.isAbsolute(abs_path)) return error.RelativeExecutablePath;
+    const st = std.Io.Dir.cwd().statFile(io, abs_path, .{ .follow_symlinks = true }) catch return error.ExecutableNotFound;
+    if (st.kind != .file) return error.InvalidExecutable;
+    if ((st.permissions.toMode() & 0o111) == 0) return error.ExecutableNotExecutable;
+    const real_z = std.Io.Dir.realPathFileAbsoluteAlloc(io, abs_path, alloc) catch return error.ExecutableNotFound;
+    defer alloc.free(real_z);
+    return alloc.dupe(u8, real_z);
+}
+
+fn resolveMcpExecutableImpl(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    command: []const u8,
+    host_env: []const EnvPair,
+) ![]u8 {
+    if (command.len == 0) return error.InvalidExecutable;
+    if (std.mem.indexOfScalar(u8, command, 0) != null) return error.InvalidExecutable;
+
+    if (std.mem.indexOfScalar(u8, command, '/') != null) {
+        if (!std.fs.path.isAbsolute(command) or hasDotDotComponent(command)) {
+            return error.RelativeExecutablePath;
+        }
+        return verifyExecutableFileAbsoluteAlloc(alloc, io, command);
+    }
+
+    const path_env = findHostEnvValue(host_env, "PATH") orelse "/usr/bin:/bin";
+    var it = std.mem.splitScalar(u8, path_env, ':');
+    while (it.next()) |dir_entry| {
+        // Security: skip empty or relative PATH segments (like "." or "") to prevent repo hijacking
+        if (dir_entry.len == 0 or !std.fs.path.isAbsolute(dir_entry)) continue;
+        const candidate = try std.fs.path.join(alloc, &.{ dir_entry, command });
+        defer alloc.free(candidate);
+        if (verifyExecutableFileAbsoluteAlloc(alloc, io, candidate)) |resolved| {
+            return resolved;
+        } else |_| {}
+    }
+    return error.ExecutableNotFound;
+}
+
+fn buildFilteredMcpEnvironMapImpl(
+    alloc: std.mem.Allocator,
+    host_env: []const EnvPair,
+    cfg: *const McpServerConfig,
+) !std.process.Environ.Map {
+    var env_map = std.process.Environ.Map.init(alloc);
+    errdefer env_map.deinit();
+
+    // 1. Safe minimal baseline POSIX environment only (never inherit full host env)
+    const minimal_keys = [_][]const u8{ "PATH", "HOME", "USER", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TMPDIR", "TZ" };
+    for (minimal_keys) |mk| {
+        if (findHostEnvValue(host_env, mk)) |v| {
+            try env_map.put(mk, v);
+        }
+    }
+    if (env_map.get("PATH") == null) {
+        try env_map.put("PATH", "/usr/bin:/bin");
+    }
+
+    // 2. Explicitly allowed non-blocked env vars
+    for (cfg.env_allow) |allow_key| {
+        if (isBlockedMcpEnvKeyImpl(allow_key)) continue;
+        if (!std.process.Environ.Map.validateKeyForPut(allow_key)) continue;
+        if (findHostEnvValue(host_env, allow_key)) |v| {
+            try env_map.put(allow_key, v);
+        }
+    }
+
+    // 3. Named env_refs resolved outside model-visible structures
+    for (cfg.env_refs) |ref| {
+        if (!isSafeRuntimeTargetEnvKey(ref.env_name)) continue;
+        if (isBlockedMcpEnvKeyImpl(ref.source_var)) continue;
+        if (findHostEnvValue(host_env, ref.source_var)) |v| {
+            try env_map.put(ref.env_name, v);
+        }
+    }
+
+    return env_map;
+}
+
+fn validateMcpCwdAlloc(alloc: std.mem.Allocator, io: std.Io, cwd_opt: ?[]const u8) !?[]u8 {
+    const raw = cwd_opt orelse return null;
+    if (raw.len == 0) return null;
+    if (!std.fs.path.isAbsolute(raw) or hasDotDotComponent(raw)) return error.InvalidMcpCwd;
+    var d = std.Io.Dir.openDirAbsolute(io, raw, .{}) catch return error.InvalidMcpCwd;
+    defer d.close(io);
+    const st = try d.stat(io);
+    if (st.kind != .directory) return error.InvalidMcpCwd;
+    const real_z = std.Io.Dir.realPathFileAbsoluteAlloc(io, raw, alloc) catch return error.InvalidMcpCwd;
+    defer alloc.free(real_z);
+    return try alloc.dupe(u8, real_z);
+}
+
+fn buildValidatedServerConfig(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    host_env: []const EnvPair,
+    spec: McpServerSpec,
+) !McpServerConfig {
+    if (!isValidMcpServerId(spec.id)) return error.InvalidMcpServerId;
+    const proto = McpProtocolAdapter.parse(spec.protocol_version) orelse return error.UnsupportedProtocolVersion;
+
+    const resolved_cmd = try resolveMcpExecutableImpl(alloc, io, spec.command, host_env);
+    errdefer alloc.free(resolved_cmd);
+
+    const cwd_owned = try validateMcpCwdAlloc(alloc, io, spec.cwd);
+    errdefer if (cwd_owned) |c| alloc.free(c);
+
+    const id_owned = try alloc.dupe(u8, spec.id);
+    errdefer alloc.free(id_owned);
+    const cmd_owned = try alloc.dupe(u8, spec.command);
+    errdefer alloc.free(cmd_owned);
+
+    var args_list: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (args_list.items) |a| alloc.free(a);
+        args_list.deinit(alloc);
+    }
+    try args_list.ensureTotalCapacity(alloc, spec.args.len);
+    for (spec.args) |a| {
+        if (std.mem.indexOfScalar(u8, a, 0) != null) return error.InvalidConfigValue;
+        args_list.appendAssumeCapacity(try alloc.dupe(u8, a));
+    }
+
+    var allow_list: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (allow_list.items) |k| alloc.free(k);
+        allow_list.deinit(alloc);
+    }
+    for (spec.env_allow) |k| {
+        if (k.len == 0 or !std.process.Environ.Map.validateKeyForPut(k)) return error.InvalidConfigValue;
+        try allow_list.append(alloc, try alloc.dupe(u8, k));
+    }
+
+    var refs_list: std.ArrayList(McpServerConfig.McpEnvRefOwned) = .empty;
+    errdefer {
+        for (refs_list.items) |r| {
+            alloc.free(r.env_name);
+            alloc.free(r.source_var);
+        }
+        refs_list.deinit(alloc);
+    }
+    for (spec.env_refs) |r| {
+        if (!isSafeRuntimeTargetEnvKey(r.env_name) or !std.process.Environ.Map.validateKeyForPut(r.source_var)) {
+            return error.InvalidConfigValue;
+        }
+        const en = try alloc.dupe(u8, r.env_name);
+        errdefer alloc.free(en);
+        const sv = try alloc.dupe(u8, r.source_var);
+        errdefer alloc.free(sv);
+        try refs_list.append(alloc, .{ .env_name = en, .source_var = sv });
+    }
+
+    const scope_str = if (spec.auth_scope_id.len > 0) spec.auth_scope_id else "default";
+    const scope_owned = try alloc.dupe(u8, scope_str);
+    errdefer alloc.free(scope_owned);
+
+    const clamped_timeout = std.math.clamp(spec.timeout_ms, 50, 600_000);
+
+    return .{
+        .id = id_owned,
+        .command = cmd_owned,
+        .resolved_command = resolved_cmd,
+        .args = try args_list.toOwnedSlice(alloc),
+        .cwd = cwd_owned,
+        .env_allow = try allow_list.toOwnedSlice(alloc),
+        .env_refs = try refs_list.toOwnedSlice(alloc),
+        .protocol = proto,
+        .enabled = spec.enabled,
+        .timeout_ms = clamped_timeout,
+        .auth_scope_id = scope_owned,
+        .auth_generation = spec.auth_generation,
+    };
+}
+
+fn parseTrustedMcpJsonInto(
+    reg: *McpRegistry,
+    io: std.Io,
+    host_env: []const EnvPair,
+    raw: []const u8,
+) !void {
+    if (!std.unicode.utf8ValidateSlice(raw)) return error.InvalidConfigJson;
+    if (!validateJsonNestingDepth(raw, mcp_max_json_depth)) return error.JsonNestingTooDeep;
+
+    const parsed = std.json.parseFromSlice(std.json.Value, reg.l0, raw, .{
+        .ignore_unknown_fields = true,
+    }) catch return error.InvalidConfigJson;
+    defer parsed.deinit();
+
+    if (parsed.value != .object) return error.InvalidConfigJson;
+    const servers_val = parsed.value.object.get("mcpServers") orelse return;
+    if (servers_val != .object) return error.InvalidConfigJson;
+
+    var it = servers_val.object.iterator();
+    while (it.next()) |entry| {
+        const id = entry.key_ptr.*;
+        if (!isValidMcpServerId(id)) return error.InvalidMcpServerId;
+        if (entry.value_ptr.* != .object) return error.InvalidConfigJson;
+        const obj = entry.value_ptr.*.object;
+
+        // Prohibit raw inline "env" secret values in mcp.json; require env_allow / env_refs
+        if (obj.get("env")) |env_val| {
+            if (env_val == .object and env_val.object.count() > 0) {
+                return error.InlineEnvSecretsForbidden;
+            }
+        }
+
+        const command = getJsonStr(obj, "command") orelse return error.InvalidConfigJson;
+        const cwd_opt = getJsonStr(obj, "cwd");
+        const proto_ver = getJsonStr(obj, "protocol_version") orelse
+            getJsonStr(obj, "protocolVersion") orelse
+            mcp_protocol_2025_11_25;
+        const enabled = getJsonBool(obj, "enabled") orelse false;
+        const timeout_ms: u64 = blk: {
+            if (obj.get("timeout_ms") orelse obj.get("timeoutMs")) |tv| {
+                if (tv == .integer and tv.integer > 0) break :blk @intCast(tv.integer);
+            }
+            break :blk mcp_default_timeout_ms;
+        };
+        const auth_scope = getJsonStr(obj, "auth_scope_id") orelse
+            getJsonStr(obj, "auth_scope") orelse
+            "default";
+        const auth_gen: u64 = blk: {
+            if (obj.get("auth_generation")) |gv| {
+                if (gv == .integer and gv.integer >= 0) break :blk @intCast(gv.integer);
+            }
+            break :blk 1;
+        };
+
+        var args_buf: std.ArrayList([]const u8) = .empty;
+        defer args_buf.deinit(reg.l0);
+        if (obj.get("args")) |av| {
+            if (av != .array) return error.InvalidConfigJson;
+            for (av.array.items) |item| {
+                if (item != .string) return error.InvalidConfigJson;
+                try args_buf.append(reg.l0, item.string);
+            }
+        }
+
+        var allow_buf: std.ArrayList([]const u8) = .empty;
+        defer allow_buf.deinit(reg.l0);
+        if (obj.get("env_allow")) |eav| {
+            if (eav != .array) return error.InvalidConfigJson;
+            for (eav.array.items) |item| {
+                if (item != .string) return error.InvalidConfigJson;
+                try allow_buf.append(reg.l0, item.string);
+            }
+        }
+
+        var refs_buf: std.ArrayList(McpEnvRef) = .empty;
+        defer refs_buf.deinit(reg.l0);
+        if (obj.get("env_refs")) |erv| {
+            switch (erv) {
+                .object => |robj| {
+                    var rit = robj.iterator();
+                    while (rit.next()) |re| {
+                        if (re.value_ptr.* != .string) return error.InvalidConfigJson;
+                        try refs_buf.append(reg.l0, .{
+                            .env_name = re.key_ptr.*,
+                            .source_var = re.value_ptr.*.string,
+                        });
+                    }
+                },
+                .array => |rarr| {
+                    for (rarr.items) |item| {
+                        if (item != .object) return error.InvalidConfigJson;
+                        const en = getJsonStr(item.object, "env_name") orelse getJsonStr(item.object, "name") orelse return error.InvalidConfigJson;
+                        const sv = getJsonStr(item.object, "source_var") orelse getJsonStr(item.object, "from_env") orelse return error.InvalidConfigJson;
+                        try refs_buf.append(reg.l0, .{ .env_name = en, .source_var = sv });
+                    }
+                },
+                else => return error.InvalidConfigJson,
+            }
+        }
+
+        try reg.registerServer(io, host_env, .{
+            .id = id,
+            .command = command,
+            .args = args_buf.items,
+            .cwd = cwd_opt,
+            .env_allow = allow_buf.items,
+            .env_refs = refs_buf.items,
+            .protocol_version = proto_ver,
+            .enabled = enabled,
+            .timeout_ms = timeout_ms,
+            .auth_scope_id = auth_scope,
+            .auth_generation = auth_gen,
+        });
+    }
+}
+
+/// Strip ANSI/VT terminal escape sequences (CSI, OSC, DCS/APC/PM, 2-byte ESC) and C0/C1 control chars
+/// (preserving `\n`, `\r`, `\t`), then run `redactSecrets`.
+fn sanitizeMcpTextImpl(
+    alloc: std.mem.Allocator,
+    input: []const u8,
+    extra_secrets: []const []const u8,
+) ![]u8 {
+    var clean: std.ArrayList(u8) = .empty;
+    defer clean.deinit(alloc);
+    try clean.ensureTotalCapacity(alloc, input.len);
+
+    var i: usize = 0;
+    while (i < input.len) {
+        const b = input[i];
+        if (b == 0x1b) {
+            // ESC sequence
+            if (i + 1 >= input.len) {
+                i += 1;
+                continue;
+            }
+            const next = input[i + 1];
+            if (next == '[') {
+                // CSI: ESC [ ... final byte 0x40..0x7E
+                i += 2;
+                while (i < input.len) : (i += 1) {
+                    if (input[i] >= 0x40 and input[i] <= 0x7e) {
+                        i += 1;
+                        break;
+                    }
+                }
+                continue;
+            } else if (next == ']') {
+                // OSC: ESC ] ... BEL (0x07) or ST (ESC \)
+                i += 2;
+                while (i < input.len) : (i += 1) {
+                    if (input[i] == 0x07) {
+                        i += 1;
+                        break;
+                    }
+                    if (input[i] == 0x1b and i + 1 < input.len and input[i + 1] == '\\') {
+                        i += 2;
+                        break;
+                    }
+                }
+                continue;
+            } else if (next == 'P' or next == '^' or next == '_') {
+                // DCS / PM / APC terminated by ST (ESC \)
+                i += 2;
+                while (i < input.len) : (i += 1) {
+                    if (input[i] == 0x1b and i + 1 < input.len and input[i + 1] == '\\') {
+                        i += 2;
+                        break;
+                    }
+                }
+                continue;
+            } else {
+                // 2-byte ESC sequence
+                i += 2;
+                continue;
+            }
+        }
+        // UTF-8 C1 control characters: U+0080..U+009F (0xC2 0x80..0x9F)
+        if (b == 0xc2 and i + 1 < input.len and input[i + 1] >= 0x80 and input[i + 1] <= 0x9f) {
+            i += 2;
+            continue;
+        }
+        // C0 controls (except \t, \n, \r) and DEL (0x7f)
+        if ((b < 0x20 and b != '\n' and b != '\r' and b != '\t') or b == 0x7f) {
+            i += 1;
+            continue;
+        }
+        clean.appendAssumeCapacity(b);
+        i += 1;
+    }
+
+    return redactSecrets(alloc, clean.items, extra_secrets);
+}
+
+fn validateJsonNestingDepth(bytes: []const u8, max_depth: usize) bool {
+    var depth: usize = 0;
+    var in_string = false;
+    var escape = false;
+    for (bytes) |b| {
+        if (in_string) {
+            if (escape) {
+                escape = false;
+            } else if (b == '\\') {
+                escape = true;
+            } else if (b == '"') {
+                in_string = false;
+            }
+            continue;
+        }
+        switch (b) {
+            '"' => in_string = true,
+            '{', '[' => {
+                depth += 1;
+                if (depth > max_depth) return false;
+            },
+            '}', ']' => {
+                if (depth == 0) return false;
+                depth -= 1;
+            },
+            else => {},
+        }
+    }
+    return !in_string;
+}
+
+fn writeCanonicalJsonValue(alloc: std.mem.Allocator, w: *std.Io.Writer, val: std.json.Value, depth: usize, max_depth: usize) !void {
+    if (depth > max_depth) return error.JsonNestingTooDeep;
+    switch (val) {
+        .null => try w.writeAll("null"),
+        .bool => |b| try w.writeAll(if (b) "true" else "false"),
+        .integer => |n| try w.print("{d}", .{n}),
+        .float => |f| {
+            const s = try std.json.Stringify.valueAlloc(alloc, f, .{});
+            defer alloc.free(s);
+            try w.writeAll(s);
+        },
+        .number_string => |s| try w.writeAll(s),
+        .string => |s| try std.json.Stringify.encodeJsonString(s, .{}, w),
+        .array => |arr| {
+            try w.writeByte('[');
+            for (arr.items, 0..) |item, i| {
+                if (i > 0) try w.writeByte(',');
+                try writeCanonicalJsonValue(alloc, w, item, depth + 1, max_depth);
+            }
+            try w.writeByte(']');
+        },
+        .object => |obj| {
+            var keys: std.ArrayList([]const u8) = .empty;
+            defer keys.deinit(alloc);
+            try keys.ensureTotalCapacity(alloc, obj.count());
+            var it = obj.iterator();
+            while (it.next()) |e| keys.appendAssumeCapacity(e.key_ptr.*);
+            std.mem.sort([]const u8, keys.items, {}, struct {
+                fn lt(_: void, a: []const u8, b: []const u8) bool {
+                    return std.mem.order(u8, a, b) == .lt;
+                }
+            }.lt);
+            try w.writeByte('{');
+            for (keys.items, 0..) |k, i| {
+                if (i > 0) try w.writeByte(',');
+                try std.json.Stringify.encodeJsonString(k, .{}, w);
+                try w.writeByte(':');
+                try writeCanonicalJsonValue(alloc, w, obj.get(k).?, depth + 1, max_depth);
+            }
+            try w.writeByte('}');
+        },
+    }
+}
+
+fn sha256HexBytes(data: []const u8) [64]u8 {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(data, &digest, .{});
+    return std.fmt.bytesToHex(digest, .lower);
+}
+
+fn hashLengthPrefixedField(h: *std.crypto.hash.sha2.Sha256, s: []const u8) void {
+    var len_le: [8]u8 = undefined;
+    std.mem.writeInt(u64, &len_le, @intCast(s.len), .little);
+    h.update(&len_le);
+    h.update(s);
+}
+
+fn computeOrderedArgvDigest(args: []const []const u8) [64]u8 {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    for (args) |a| hashLengthPrefixedField(&h, a);
+    var digest: [32]u8 = undefined;
+    h.final(&digest);
+    return std.fmt.bytesToHex(digest, .lower);
+}
+
+fn computeEnvRefDigest(alloc: std.mem.Allocator, cfg: *const McpServerConfig) ![64]u8 {
+    var allow_sorted: std.ArrayList([]const u8) = .empty;
+    defer allow_sorted.deinit(alloc);
+    for (cfg.env_allow) |k| try allow_sorted.append(alloc, k);
+    std.mem.sort([]const u8, allow_sorted.items, {}, struct {
+        fn lt(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.lt);
+
+    var refs_sorted: std.ArrayList(usize) = .empty;
+    defer refs_sorted.deinit(alloc);
+    for (0..cfg.env_refs.len) |idx| try refs_sorted.append(alloc, idx);
+    std.mem.sort(usize, refs_sorted.items, cfg.env_refs, struct {
+        fn lt(refs: []const McpServerConfig.McpEnvRefOwned, a: usize, b: usize) bool {
+            const ord = std.mem.order(u8, refs[a].env_name, refs[b].env_name);
+            if (ord != .eq) return ord == .lt;
+            return std.mem.order(u8, refs[a].source_var, refs[b].source_var) == .lt;
+        }
+    }.lt);
+
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    hashLengthPrefixedField(&h, "allow");
+    for (allow_sorted.items) |k| hashLengthPrefixedField(&h, k);
+    hashLengthPrefixedField(&h, "refs");
+    for (refs_sorted.items) |idx| {
+        hashLengthPrefixedField(&h, cfg.env_refs[idx].env_name);
+        hashLengthPrefixedField(&h, cfg.env_refs[idx].source_var);
+    }
+    var digest: [32]u8 = undefined;
+    h.final(&digest);
+    return std.fmt.bytesToHex(digest, .lower);
+}
+
+fn computeExecutableIdentityAlloc(io: std.Io, alloc: std.mem.Allocator, resolved_path: []const u8) ![]u8 {
+    // Fast stat-only identity (no eager whole-binary hashing on startup) while still detecting replacement/edit
+    const st = std.Io.Dir.cwd().statFile(io, resolved_path, .{ .follow_symlinks = true }) catch {
+        return alloc.print("path={s}|missing", .{resolved_path});
+    };
+    return alloc.print("path={s}|ino={d}|sz={d}|mt={d}", .{
+        resolved_path,
+        st.inode,
+        st.size,
+        st.mtime.nanoseconds,
+    });
+}
+
+fn computeMcpCacheKeyImpl(io: std.Io, alloc: std.mem.Allocator, cfg: *const McpServerConfig) !McpCacheKey {
+    const exe_id = try computeExecutableIdentityAlloc(io, alloc, cfg.resolved_command);
+    errdefer alloc.free(exe_id);
+
+    const server_id = try alloc.dupe(u8, cfg.id);
+    errdefer alloc.free(server_id);
+
+    const cwd_scope = try alloc.dupe(u8, cfg.cwd orelse "");
+    errdefer alloc.free(cwd_scope);
+
+    const auth_scope = try alloc.dupe(u8, cfg.auth_scope_id);
+    errdefer alloc.free(auth_scope);
+
+    const proto_ver = try alloc.dupe(u8, cfg.protocol.versionString());
+    errdefer alloc.free(proto_ver);
+
+    const argv_digest = computeOrderedArgvDigest(cfg.args);
+    const env_digest = try computeEnvRefDigest(alloc, cfg);
+
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    var ver_le: [4]u8 = undefined;
+    std.mem.writeInt(u32, &ver_le, mcp_cache_format_version, .little);
+    h.update(&ver_le);
+    hashLengthPrefixedField(&h, server_id);
+    hashLengthPrefixedField(&h, exe_id);
+    hashLengthPrefixedField(&h, &argv_digest);
+    hashLengthPrefixedField(&h, cwd_scope);
+    hashLengthPrefixedField(&h, &env_digest);
+    hashLengthPrefixedField(&h, auth_scope);
+    hashLengthPrefixedField(&h, proto_ver);
+    var gen_le: [8]u8 = undefined;
+    std.mem.writeInt(u64, &gen_le, cfg.auth_generation, .little);
+    h.update(&gen_le);
+
+    var digest: [32]u8 = undefined;
+    h.final(&digest);
+
+    return .{
+        .cache_format_ver = mcp_cache_format_version,
+        .server_id = server_id,
+        .canonical_exe_identity = exe_id,
+        .ordered_argv_digest = argv_digest,
+        .cwd_scope = cwd_scope,
+        .env_ref_digest = env_digest,
+        .auth_scope_id = auth_scope,
+        .protocol_adapter_ver = proto_ver,
+        .auth_generation = cfg.auth_generation,
+        .key_hash = std.fmt.bytesToHex(digest, .lower),
+    };
+}
+
+fn cloneMcpCacheKey(alloc: std.mem.Allocator, src: *const McpCacheKey) !McpCacheKey {
+    const sid = try alloc.dupe(u8, src.server_id);
+    errdefer alloc.free(sid);
+    const eid = try alloc.dupe(u8, src.canonical_exe_identity);
+    errdefer alloc.free(eid);
+    const cwd = try alloc.dupe(u8, src.cwd_scope);
+    errdefer alloc.free(cwd);
+    const auth = try alloc.dupe(u8, src.auth_scope_id);
+    errdefer alloc.free(auth);
+    const pver = try alloc.dupe(u8, src.protocol_adapter_ver);
+    errdefer alloc.free(pver);
+    return .{
+        .cache_format_ver = src.cache_format_ver,
+        .server_id = sid,
+        .canonical_exe_identity = eid,
+        .ordered_argv_digest = src.ordered_argv_digest,
+        .cwd_scope = cwd,
+        .env_ref_digest = src.env_ref_digest,
+        .auth_scope_id = auth,
+        .protocol_adapter_ver = pver,
+        .auth_generation = src.auth_generation,
+        .key_hash = src.key_hash,
+    };
+}
+
+fn cloneMcpManifest(alloc: std.mem.Allocator, src: *const McpServerManifest) !*McpServerManifest {
+    const m = try alloc.create(McpServerManifest);
+    errdefer alloc.destroy(m);
+
+    var ck = try cloneMcpCacheKey(alloc, &src.cache_key);
+    errdefer ck.deinit(alloc);
+    const sname = try alloc.dupe(u8, src.server_name);
+    errdefer alloc.free(sname);
+    const sver = try alloc.dupe(u8, src.server_version);
+    errdefer alloc.free(sver);
+
+    var tools: std.ArrayList(McpToolMeta) = .empty;
+    errdefer {
+        for (tools.items) |*t| t.deinit(alloc);
+        tools.deinit(alloc);
+    }
+    try tools.ensureTotalCapacity(alloc, src.tools.len);
+    for (src.tools) |t| {
+        const tn = try alloc.dupe(u8, t.name);
+        errdefer alloc.free(tn);
+        const td = try alloc.dupe(u8, t.description);
+        errdefer alloc.free(td);
+        const ts = try alloc.dupe(u8, t.input_schema_json);
+        errdefer alloc.free(ts);
+        tools.appendAssumeCapacity(.{
+            .name = tn,
+            .description = td,
+            .input_schema_json = ts,
+            .schema_hash = t.schema_hash,
+        });
+    }
+
+    m.* = .{
+        .cache_key = ck,
+        .fetched_at_ms = src.fetched_at_ms,
+        .expires_at_ms = src.expires_at_ms,
+        .server_name = sname,
+        .server_version = sver,
+        .complete = src.complete,
+        .tools = try tools.toOwnedSlice(alloc),
+    };
+    return m;
+}
+
+/// Linear O(N) bounded NDJSON frame reader for MCP stdio transport.
+/// Rejects oversized frames, unterminated trailing data on EOF, invalid UTF-8,
+/// legacy `Content-Length:` framing, and non-JSON stdout pollution.
+const McpNdjsonReader = struct {
+    const shrink_threshold_bytes: usize = 256 * 1024;
+
+    buf: std.ArrayList(u8) = .empty,
+    head: usize = 0,
+    scan_pos: usize = 0,
+    max_line_bytes: usize = mcp_max_frame_bytes,
+    bytes_scanned: usize = 0,
+
+    fn deinit(self: *McpNdjsonReader, alloc: std.mem.Allocator) void {
+        self.buf.deinit(alloc);
+    }
+
+    fn compactIfNeeded(self: *McpNdjsonReader, alloc: std.mem.Allocator) void {
+        if (self.head == 0) return;
+        const rem = self.buf.items.len - self.head;
+        if (rem == 0) {
+            if (self.buf.capacity > shrink_threshold_bytes) {
+                self.buf.clearAndFree(alloc);
+            } else {
+                self.buf.clearRetainingCapacity();
+            }
+            self.head = 0;
+            self.scan_pos = 0;
+            return;
+        }
+        if (self.head >= 64 * 1024 or self.head * 2 >= self.buf.items.len) {
+            std.mem.copyForwards(u8, self.buf.items[0..rem], self.buf.items[self.head..]);
+            self.buf.shrinkRetainingCapacity(rem);
+            self.scan_pos -= self.head;
+            self.head = 0;
+        }
+    }
+
+    fn validateAndExtractFrame(self: *McpNdjsonReader, alloc: std.mem.Allocator, nl: usize) !?[]u8 {
+        const frame_len = nl - self.head;
+        if (frame_len > self.max_line_bytes) return error.McpFrameTooLarge;
+        const line = std.mem.trimEnd(u8, self.buf.items[self.head..nl], "\r");
+        self.head = nl + 1;
+        self.scan_pos = self.head;
+
+        if (line.len == 0) {
+            self.compactIfNeeded(alloc);
+            return null;
+        }
+
+        if (!std.unicode.utf8ValidateSlice(line)) {
+            return error.InvalidUtf8Frame;
+        }
+
+        const trimmed = std.mem.trimStart(u8, line, " \t");
+        if (trimmed.len >= "content-length:".len and
+            std.ascii.eqlIgnoreCase(trimmed[0.."content-length:".len], "content-length:"))
+        {
+            return error.LegacyContentLengthUnsupported;
+        }
+
+        // Strict JSON-RPC 2.0 object framing: never scan ahead to recover from stdout pollution
+        if (trimmed.len == 0 or trimmed[0] != '{') {
+            return error.StdoutProtocolPollution;
+        }
+
+        const owned = try alloc.dupe(u8, trimmed);
+        self.compactIfNeeded(alloc);
+        return owned;
+    }
+
+    fn feedChunk(self: *McpNdjsonReader, alloc: std.mem.Allocator, data: []const u8) !void {
+        const cur_line_len = self.buf.items.len - self.head;
+        if (std.mem.indexOfScalar(u8, data, '\n')) |nl_in_chunk| {
+            if (cur_line_len + nl_in_chunk > self.max_line_bytes) return error.McpFrameTooLarge;
+        } else if (cur_line_len + data.len > self.max_line_bytes) {
+            return error.McpFrameTooLarge;
+        }
+        try self.buf.appendSlice(alloc, data);
+    }
+
+    fn popBufferedFrame(self: *McpNdjsonReader, alloc: std.mem.Allocator) !?[]u8 {
+        while (self.scan_pos < self.buf.items.len) {
+            const slice = self.buf.items[self.scan_pos..];
+            if (std.mem.indexOfScalar(u8, slice, '\n')) |rel_nl| {
+                self.bytes_scanned += rel_nl + 1;
+                const nl = self.scan_pos + rel_nl;
+                if (try self.validateAndExtractFrame(alloc, nl)) |owned| return owned;
+                continue;
+            }
+            self.bytes_scanned += slice.len;
+            self.scan_pos = self.buf.items.len;
+        }
+        if (self.buf.items.len - self.head > self.max_line_bytes) return error.McpFrameTooLarge;
+        return null;
+    }
+
+    fn checkEof(self: *const McpNdjsonReader) !void {
+        const rem = std.mem.trim(u8, self.buf.items[self.head..], " \t\r");
+        if (rem.len > 0) return error.UnterminatedFrame;
+    }
+
+    fn nextFrame(self: *McpNdjsonReader, io: std.Io, alloc: std.mem.Allocator, file: std.Io.File) !?[]u8 {
+        var chunk: [16 * 1024]u8 = undefined;
+        while (true) {
+            if (try self.popBufferedFrame(alloc)) |owned| return owned;
+            self.compactIfNeeded(alloc);
+
+            var iov = [_][]u8{&chunk};
+            const n = file.readStreaming(io, &iov) catch |err| switch (err) {
+                error.EndOfStream => {
+                    try self.checkEof();
+                    return null;
+                },
+                else => return err,
+            };
+            if (n == 0) {
+                try self.checkEof();
+                return null;
+            }
+            try self.feedChunk(alloc, chunk[0..n]);
+        }
+    }
+};
+
+const McpLiveServer = struct {
+    io: std.Io,
+    l0: std.mem.Allocator,
+    generation: u64,
+    pgid: std.posix.pid_t,
+    child: std.process.Child,
+    max_frame_bytes: usize,
+    max_json_depth: usize,
+    max_notifications_per_call: usize,
+
+    write_mutex: std.Io.Mutex = .init,
+    stdin_file: ?std.Io.File = null,
+
+    mutex: std.Io.Mutex = .init,
+    cond: std.Io.Condition = .init,
+    join_mutex: std.Io.Mutex = .init,
+
+    state: McpServerState = .starting,
+    next_req_id: u64 = 1,
+    pending_active: bool = false,
+    pending_id: u64 = 0,
+    pending_notifications: usize = 0,
+    pending_done: bool = false,
+    pending_response_raw: ?[]u8 = null,
+
+    canceled_ids: [32]u64 = @splat(0),
+    canceled_count: usize = 0,
+
+    transport_err: ?anyerror = null,
+    stdout_done: bool = false,
+    stderr_done: bool = false,
+    reaped: bool = false,
+    pgid_killed: bool = false,
+    tasks_awaited: bool = false,
+    exit_code: ?u8 = null,
+    term_signal: bool = false,
+
+    manifest_dirty: bool = false,
+    list_changed_count: u64 = 0,
+    stderr_output: mem_mod.BoundedOutput,
+
+    server_name: []u8,
+    server_version: []u8,
+    live_manifest: ?*McpServerManifest = null,
+
+    tasks: std.Io.Group = .init,
+
+    fn isCanceledIdLocked(self: *const McpLiveServer, id: u64) bool {
+        const lim = @min(self.canceled_count, self.canceled_ids.len);
+        for (self.canceled_ids[0..lim]) |cid| {
+            if (cid == id) return true;
+        }
+        return false;
+    }
+
+    fn recordCanceledIdLocked(self: *McpLiveServer, id: u64) void {
+        const idx = self.canceled_count % self.canceled_ids.len;
+        self.canceled_ids[idx] = id;
+        self.canceled_count += 1;
+    }
+};
+
+const McpServerSlot = struct {
+    call_mutex: std.Io.Mutex = .init,
+    in_use: std.atomic.Value(bool) = .init(false),
+    is_live: std.atomic.Value(bool) = .init(false),
+    live: ?*McpLiveServer = null,
+    consecutive_failures: u32 = 0,
+    next_allowed_start_ms: i64 = 0,
+
+    fn setLiveLocked(self: *McpServerSlot, srv: ?*McpLiveServer) void {
+        self.live = srv;
+        self.is_live.store(srv != null, .release);
+    }
+};
+
+fn writeLineToLiveServer(srv: *McpLiveServer, payload: []const u8) !void {
+    srv.write_mutex.lockUncancelable(srv.io);
+    defer srv.write_mutex.unlock(srv.io);
+    const f = srv.stdin_file orelse return error.McpTransportClosed;
+    try f.writeStreamingAll(srv.io, payload);
+}
+
+fn closeLiveServerStdin(srv: *McpLiveServer) void {
+    srv.write_mutex.lockUncancelable(srv.io);
+    defer srv.write_mutex.unlock(srv.io);
+    if (srv.stdin_file) |f| {
+        f.close(srv.io);
+        srv.stdin_file = null;
+    }
+}
+
+fn shutdownAndDestroyLiveServer(l0: std.mem.Allocator, io: std.Io, srv: *McpLiveServer, grace_ms: u64) void {
+    srv.mutex.lockUncancelable(io);
+    srv.state = .stopping;
+    srv.mutex.unlock(io);
+
+    // 1. Close stdin to invite graceful EOF exit
+    closeLiveServerStdin(srv);
+
+    // 2. Brief grace wait for full voluntary exit (leader reaped AND stdout/stderr pipes closed)
+    const step_grace = @max(@as(u64, 15), grace_ms / 2);
+    waitFullyStoppedGrace(io, srv, step_grace);
+
+    // 3. Escalate to SIGTERM(-pgid) -> grace -> SIGKILL(-pgid) whenever leader OR any descendant holding pipes remains active
+    srv.mutex.lockUncancelable(io);
+    const need_kill = (!srv.reaped or !srv.stdout_done or !srv.stderr_done) and !srv.pgid_killed and srv.pgid > 0;
+    if (need_kill) srv.pgid_killed = true;
+    const pgid = srv.pgid;
+    srv.mutex.unlock(io);
+
+    if (need_kill) {
+        std.posix.kill(-pgid, .TERM) catch {};
+        waitFullyStoppedGrace(io, srv, @max(@as(u64, 30), grace_ms));
+        srv.mutex.lockUncancelable(io);
+        const still_active = !srv.reaped or !srv.stdout_done or !srv.stderr_done;
+        srv.mutex.unlock(io);
+        if (still_active) {
+            std.posix.kill(-pgid, .KILL) catch {};
+        }
+    }
+
+    // 4. Join reader, stderr drainer, and reaper tasks
+    srv.join_mutex.lockUncancelable(io);
+    if (!srv.tasks_awaited) {
+        srv.tasks.await(io) catch {};
+        srv.tasks_awaited = true;
+    }
+    srv.join_mutex.unlock(io);
+
+    // 5. Free all L0 allocations owned by McpLiveServer
+    if (srv.pending_response_raw) |raw| l0.free(raw);
+    l0.free(srv.server_name);
+    l0.free(srv.server_version);
+    if (srv.live_manifest) |m| {
+        m.deinit(l0);
+        l0.destroy(m);
+    }
+    l0.destroy(srv);
+}
+
+fn waitFullyStoppedGrace(io: std.Io, srv: *McpLiveServer, wait_ms: u64) void {
+    const deadline = mcpNowMonotonicMs(io) + @as(i64, @intCast(wait_ms));
+    srv.mutex.lockUncancelable(io);
+    defer srv.mutex.unlock(io);
+    while (!srv.reaped or !srv.stdout_done or !srv.stderr_done) {
+        const now = mcpNowMonotonicMs(io);
+        if (now >= deadline) break;
+        const rem: u64 = @intCast(deadline - now);
+        srv.cond.waitTimeout(io, &srv.mutex, .{
+            .duration = .{
+                .raw = .fromMilliseconds(@intCast(rem)),
+                .clock = .awake,
+            },
+        }) catch break;
+    }
+}
+
+fn destroyServerSlot(l0: std.mem.Allocator, io: std.Io, slot: *McpServerSlot) void {
+    if (slot.live) |srv| {
+        shutdownAndDestroyLiveServer(l0, io, srv, 80);
+        slot.setLiveLocked(null);
+    }
+    l0.destroy(slot);
+}
+
+fn formatJsonRpcIdAlloc(alloc: std.mem.Allocator, id_val: std.json.Value) ![]u8 {
+    return switch (id_val) {
+        .integer => |n| alloc.print("{d}", .{n}),
+        .string => |s| blk: {
+            var w: std.Io.Writer.Allocating = .init(alloc);
+            errdefer w.deinit();
+            try std.json.Stringify.encodeJsonString(s, .{}, &w.writer);
+            break :blk w.toOwnedSlice();
+        },
+        else => error.MalformedJsonRpcId,
+    };
+}
+
+fn mcpStdoutReaderTask(srv: *McpLiveServer, file_opt: ?std.Io.File) void {
+    defer {
+        if (file_opt) |f| f.close(srv.io);
+        srv.mutex.lockUncancelable(srv.io);
+        srv.stdout_done = true;
+        srv.cond.broadcast(srv.io);
+        srv.mutex.unlock(srv.io);
+    }
+    const file = file_opt orelse return;
+    var reader: McpNdjsonReader = .{ .max_line_bytes = srv.max_frame_bytes };
+    defer reader.deinit(srv.l0);
+
+    while (true) {
+        const frame_opt = reader.nextFrame(srv.io, srv.l0, file) catch |err| {
+            srv.mutex.lockUncancelable(srv.io);
+            if (srv.transport_err == null) srv.transport_err = err;
+            srv.cond.broadcast(srv.io);
+            srv.mutex.unlock(srv.io);
+            return;
+        };
+        const frame = frame_opt orelse return;
+        defer srv.l0.free(frame);
+
+        if (!validateJsonNestingDepth(frame, srv.max_json_depth)) {
+            srv.mutex.lockUncancelable(srv.io);
+            if (srv.transport_err == null) srv.transport_err = error.JsonNestingTooDeep;
+            srv.cond.broadcast(srv.io);
+            srv.mutex.unlock(srv.io);
+            return;
+        }
+
+        const parsed = std.json.parseFromSlice(std.json.Value, srv.l0, frame, .{
+            .ignore_unknown_fields = true,
+        }) catch {
+            srv.mutex.lockUncancelable(srv.io);
+            if (srv.transport_err == null) srv.transport_err = error.MalformedJsonRpcEnvelope;
+            srv.cond.broadcast(srv.io);
+            srv.mutex.unlock(srv.io);
+            return;
+        };
+        defer parsed.deinit();
+
+        if (parsed.value != .object) {
+            srv.mutex.lockUncancelable(srv.io);
+            if (srv.transport_err == null) srv.transport_err = error.MalformedJsonRpcEnvelope;
+            srv.cond.broadcast(srv.io);
+            srv.mutex.unlock(srv.io);
+            return;
+        }
+        const obj = parsed.value.object;
+        const jver = getJsonStr(obj, "jsonrpc") orelse {
+            srv.mutex.lockUncancelable(srv.io);
+            if (srv.transport_err == null) srv.transport_err = error.MalformedJsonRpcEnvelope;
+            srv.cond.broadcast(srv.io);
+            srv.mutex.unlock(srv.io);
+            return;
+        };
+        if (!std.mem.eql(u8, jver, "2.0")) {
+            srv.mutex.lockUncancelable(srv.io);
+            if (srv.transport_err == null) srv.transport_err = error.MalformedJsonRpcEnvelope;
+            srv.cond.broadcast(srv.io);
+            srv.mutex.unlock(srv.io);
+            return;
+        }
+
+        const method_opt = getJsonStr(obj, "method");
+        const id_opt = obj.get("id");
+
+        if (method_opt) |method| {
+            // Track bounded message volume while a call is in flight
+            var flood_exceeded = false;
+            srv.mutex.lockUncancelable(srv.io);
+            if (srv.pending_active) {
+                srv.pending_notifications += 1;
+                if (srv.pending_notifications > srv.max_notifications_per_call) {
+                    if (srv.transport_err == null) srv.transport_err = error.ExcessiveServerMessages;
+                    srv.cond.broadcast(srv.io);
+                    flood_exceeded = true;
+                }
+            }
+            srv.mutex.unlock(srv.io);
+            if (flood_exceeded) return;
+
+            if (id_opt) |id_val| {
+                // Server-initiated request: respond to `ping`, return -32601 MethodNotFound for unsupported requests
+                const id_json = formatJsonRpcIdAlloc(srv.l0, id_val) catch {
+                    srv.mutex.lockUncancelable(srv.io);
+                    if (srv.transport_err == null) srv.transport_err = error.MalformedJsonRpcEnvelope;
+                    srv.cond.broadcast(srv.io);
+                    srv.mutex.unlock(srv.io);
+                    return;
+                };
+                defer srv.l0.free(id_json);
+
+                const reply = if (std.mem.eql(u8, method, "ping"))
+                    srv.l0.print("{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{}}}}\n", .{id_json}) catch return
+                else
+                    srv.l0.print("{{\"jsonrpc\":\"2.0\",\"id\":{s},\"error\":{{\"code\":-32601,\"message\":\"Method not found\"}}}}\n", .{id_json}) catch return;
+                defer srv.l0.free(reply);
+
+                writeLineToLiveServer(srv, reply) catch {};
+                continue;
+            } else {
+                // Server-initiated notification
+                if (std.mem.eql(u8, method, "notifications/tools/list_changed")) {
+                    srv.mutex.lockUncancelable(srv.io);
+                    srv.manifest_dirty = true;
+                    srv.list_changed_count += 1;
+                    srv.mutex.unlock(srv.io);
+                }
+                continue;
+            }
+        }
+
+        // Response envelope (must carry id and result or error)
+        const id_val = id_opt orelse {
+            srv.mutex.lockUncancelable(srv.io);
+            if (srv.transport_err == null) srv.transport_err = error.MalformedJsonRpcEnvelope;
+            srv.cond.broadcast(srv.io);
+            srv.mutex.unlock(srv.io);
+            return;
+        };
+        if (obj.get("result") == null and obj.get("error") == null) {
+            srv.mutex.lockUncancelable(srv.io);
+            if (srv.transport_err == null) srv.transport_err = error.MalformedJsonRpcEnvelope;
+            srv.cond.broadcast(srv.io);
+            srv.mutex.unlock(srv.io);
+            return;
+        }
+
+        const resp_id: u64 = switch (id_val) {
+            .integer => |n| if (n >= 0) @intCast(n) else {
+                srv.mutex.lockUncancelable(srv.io);
+                if (srv.transport_err == null) srv.transport_err = error.MismatchedResponseId;
+                srv.cond.broadcast(srv.io);
+                srv.mutex.unlock(srv.io);
+                return;
+            },
+            else => {
+                srv.mutex.lockUncancelable(srv.io);
+                if (srv.transport_err == null) srv.transport_err = error.MismatchedResponseId;
+                srv.cond.broadcast(srv.io);
+                srv.mutex.unlock(srv.io);
+                return;
+            },
+        };
+
+        srv.mutex.lockUncancelable(srv.io);
+        if (srv.isCanceledIdLocked(resp_id)) {
+            // Late reply to an explicitly canceled request in this generation: ignore cleanly
+            srv.mutex.unlock(srv.io);
+            continue;
+        }
+        if (srv.pending_active and !srv.pending_done and srv.pending_id == resp_id) {
+            const dup = srv.l0.dupe(u8, frame) catch {
+                if (srv.transport_err == null) srv.transport_err = error.OutOfMemory;
+                srv.cond.broadcast(srv.io);
+                srv.mutex.unlock(srv.io);
+                return;
+            };
+            if (srv.pending_response_raw) |old| srv.l0.free(old);
+            srv.pending_response_raw = dup;
+            srv.pending_done = true;
+            srv.cond.broadcast(srv.io);
+            srv.mutex.unlock(srv.io);
+            continue;
+        }
+
+        // Unsolicited or mismatched response ID -> reject transport
+        if (srv.transport_err == null) srv.transport_err = error.MismatchedResponseId;
+        srv.cond.broadcast(srv.io);
+        srv.mutex.unlock(srv.io);
+        return;
+    }
+}
+
+fn mcpStderrDrainerTask(srv: *McpLiveServer, file_opt: ?std.Io.File) void {
+    defer {
+        if (file_opt) |f| f.close(srv.io);
+        srv.mutex.lockUncancelable(srv.io);
+        srv.stderr_done = true;
+        srv.cond.broadcast(srv.io);
+        srv.mutex.unlock(srv.io);
+    }
+    const file = file_opt orelse return;
+    var buf: [4096]u8 = undefined;
+    while (true) {
+        var iov = [_][]u8{&buf};
+        const n = file.readStreaming(srv.io, &iov) catch break;
+        if (n == 0) break;
+        srv.mutex.lockUncancelable(srv.io);
+        srv.stderr_output.append(buf[0..n]);
+        srv.mutex.unlock(srv.io);
+    }
+}
+
+fn mcpReaperTask(srv: *McpLiveServer) void {
+    const term = srv.child.wait(srv.io) catch null;
+    srv.mutex.lockUncancelable(srv.io);
+    if (term) |t| switch (t) {
+        .exited => |c| srv.exit_code = @intCast(c),
+        else => srv.term_signal = true,
+    };
+    srv.reaped = true;
+    srv.cond.broadcast(srv.io);
+    srv.mutex.unlock(srv.io);
+}
+
+fn collectHostEnvSlice(alloc: std.mem.Allocator, mgr: *const McpManager) ![]EnvPair {
+    var list: std.ArrayList(EnvPair) = .empty;
+    errdefer list.deinit(alloc);
+    try list.ensureTotalCapacity(alloc, mgr.host_env.items.len);
+    for (mgr.host_env.items) |p| {
+        list.appendAssumeCapacity(.{ .key = p.key, .value = p.value });
+    }
+    return list.toOwnedSlice(alloc);
+}
+
+fn collectExtraSecretsAlloc(alloc: std.mem.Allocator, mgr: *const McpManager, cfg: *const McpServerConfig) ![][]const u8 {
+    var secrets: std.ArrayList([]const u8) = .empty;
+    errdefer secrets.deinit(alloc);
+    const host_slice = try collectHostEnvSlice(alloc, mgr);
+    defer alloc.free(host_slice);
+    for (cfg.env_refs) |ref| {
+        if (findHostEnvValue(host_slice, ref.source_var)) |val| {
+            if (val.len >= 6) try secrets.append(alloc, val);
+        }
+    }
+    return secrets.toOwnedSlice(alloc);
+}
+
+fn snapshotStderrSanitizedAlloc(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    srv: *McpLiveServer,
+    extra_secrets: []const []const u8,
+) ![]u8 {
+    srv.mutex.lockUncancelable(io);
+    const raw = srv.stderr_output.writeSpillSummary(alloc, null) catch {
+        srv.mutex.unlock(io);
+        return alloc.dupe(u8, "");
+    };
+    srv.mutex.unlock(io);
+    defer alloc.free(raw);
+    return sanitizeMcpTextImpl(alloc, raw, extra_secrets);
+}
+
+const McpRpcResponse = struct {
+    raw_frame: []u8,
+    transmitted: bool,
+    canceled: bool = false,
+    timed_out: bool = false,
+    transport_err: ?anyerror = null,
+};
+
+fn sendRpcRequestLocked(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    srv: *McpLiveServer,
+    method: []const u8,
+    params_json: []const u8,
+    timeout_ms: u64,
+    allow_cancel_notification: bool,
+    cancel_flag: ?*const std.atomic.Value(bool),
+) !McpRpcResponse {
+    if (cancel_flag) |cf| {
+        if (cf.load(.acquire)) {
+            return .{ .raw_frame = try alloc.dupe(u8, ""), .transmitted = false, .canceled = true };
+        }
+    }
+
+    const req_id = srv.next_req_id;
+    srv.next_req_id += 1;
+
+    var frame_w: std.Io.Writer.Allocating = .init(alloc);
+    defer frame_w.deinit();
+    try frame_w.writer.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":", .{req_id});
+    try std.json.Stringify.encodeJsonString(method, .{}, &frame_w.writer);
+    try frame_w.writer.writeAll(",\"params\":");
+    try frame_w.writer.writeAll(params_json);
+    try frame_w.writer.writeAll("}\n");
+
+    // Register pending request before writing so fast replies cannot race
+    srv.mutex.lockUncancelable(io);
+    if (srv.transport_err != null or srv.stdout_done or srv.reaped) {
+        const err = srv.transport_err orelse error.McpTransportClosed;
+        srv.mutex.unlock(io);
+        return .{ .raw_frame = try alloc.dupe(u8, ""), .transmitted = false, .transport_err = err };
+    }
+    if (srv.pending_response_raw) |old| {
+        srv.l0.free(old);
+        srv.pending_response_raw = null;
+    }
+    srv.pending_active = true;
+    srv.pending_id = req_id;
+    srv.pending_notifications = 0;
+    srv.pending_done = false;
+    srv.mutex.unlock(io);
+
+    defer {
+        srv.mutex.lockUncancelable(io);
+        srv.pending_active = false;
+        if (srv.pending_response_raw) |leftover| {
+            srv.l0.free(leftover);
+            srv.pending_response_raw = null;
+        }
+        srv.mutex.unlock(io);
+    }
+
+    writeLineToLiveServer(srv, frame_w.written()) catch |err| {
+        return .{ .raw_frame = try alloc.dupe(u8, ""), .transmitted = true, .transport_err = err };
+    };
+
+    const deadline_ms = mcpNowMonotonicMs(io) + @as(i64, @intCast(timeout_ms));
+
+    while (true) {
+        if (cancel_flag) |cf| {
+            if (cf.load(.acquire)) {
+                srv.mutex.lockUncancelable(io);
+                srv.recordCanceledIdLocked(req_id);
+                srv.mutex.unlock(io);
+                if (allow_cancel_notification) {
+                    sendBestEffortCancelNotification(alloc, srv, req_id, "client_cancelled");
+                }
+                return .{ .raw_frame = try alloc.dupe(u8, ""), .transmitted = true, .canceled = true };
+            }
+        }
+
+        srv.mutex.lockUncancelable(io);
+        if (srv.pending_done) {
+            const taken = srv.pending_response_raw.?;
+            srv.pending_response_raw = null;
+            srv.mutex.unlock(io);
+            defer srv.l0.free(taken);
+            return .{ .raw_frame = try alloc.dupe(u8, taken), .transmitted = true };
+        }
+        if (srv.transport_err) |terr| {
+            srv.mutex.unlock(io);
+            return .{ .raw_frame = try alloc.dupe(u8, ""), .transmitted = true, .transport_err = terr };
+        }
+        if (srv.stdout_done or srv.reaped) {
+            srv.mutex.unlock(io);
+            return .{ .raw_frame = try alloc.dupe(u8, ""), .transmitted = true, .transport_err = error.McpServerExited };
+        }
+
+        const now_ms = mcpNowMonotonicMs(io);
+        if (now_ms >= deadline_ms) {
+            srv.recordCanceledIdLocked(req_id);
+            srv.mutex.unlock(io);
+            if (allow_cancel_notification) {
+                sendBestEffortCancelNotification(alloc, srv, req_id, "client_timeout");
+            }
+            return .{ .raw_frame = try alloc.dupe(u8, ""), .transmitted = true, .timed_out = true };
+        }
+
+        const rem_ms: u64 = @intCast(deadline_ms - now_ms);
+        const slice_ms: u64 = if (cancel_flag != null) @min(rem_ms, 15) else @min(rem_ms, 50);
+        srv.cond.waitTimeout(io, &srv.mutex, .{
+            .duration = .{
+                .raw = .fromMilliseconds(@intCast(@max(@as(u64, 1), slice_ms))),
+                .clock = .awake,
+            },
+        }) catch {};
+        srv.mutex.unlock(io);
+    }
+}
+
+fn sendBestEffortCancelNotification(alloc: std.mem.Allocator, srv: *McpLiveServer, req_id: u64, reason: []const u8) void {
+    const msg = alloc.print(
+        "{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{{\"requestId\":{d},\"reason\":\"{s}\"}}}}\n",
+        .{ req_id, reason },
+    ) catch return;
+    defer alloc.free(msg);
+    writeLineToLiveServer(srv, msg) catch {};
+}
+
+fn getOrCreateSlot(mgr: *McpManager, server_id: []const u8) !*McpServerSlot {
+    mgr.pool_mutex.lockUncancelable(mgr.io);
+    defer mgr.pool_mutex.unlock(mgr.io);
+    if (mgr.slots.get(server_id)) |slot| return slot;
+    const slot = try mgr.l0.create(McpServerSlot);
+    errdefer mgr.l0.destroy(slot);
+    slot.* = .{};
+    const owned_key = try mgr.l0.dupe(u8, server_id);
+    errdefer mgr.l0.free(owned_key);
+    try mgr.slots.put(mgr.l0, owned_key, slot);
+    return slot;
+}
+
+fn recordSlotFailureAndBackoff(mgr: *McpManager, slot: *McpServerSlot, server_id: []const u8) void {
+    slot.consecutive_failures +|= 1;
+    const shift: u6 = @intCast(@min(slot.consecutive_failures - 1, 10));
+    const exp_delay = mgr.opts.base_backoff_ms *| (@as(u64, 1) << shift);
+    const capped = @min(exp_delay, mgr.opts.max_backoff_ms);
+    const now_ms = mcpNowMonotonicMs(mgr.io);
+
+    // Deterministic-seeded jitter in [0, capped/2]
+    const seed: u64 = @as(u64, @bitCast(now_ms)) ^ std.hash.Wyhash.hash(slot.consecutive_failures, server_id);
+    var prng = std.Random.DefaultPrng.init(seed);
+    const jitter: u64 = if (capped >= 2) prng.random().intRangeAtMost(u64, 0, capped / 2) else 0;
+    slot.next_allowed_start_ms = now_ms + @as(i64, @intCast(capped + jitter));
+}
+
+fn evictIdleServerIfAtLimit(mgr: *McpManager, exclude_slot: *McpServerSlot) !void {
+    while (true) {
+        var live_count: usize = 0;
+        var candidate: ?*McpServerSlot = null;
+
+        mgr.pool_mutex.lockUncancelable(mgr.io);
+        var it = mgr.slots.iterator();
+        while (it.next()) |e| {
+            const s = e.value_ptr.*;
+            if (s.is_live.load(.acquire)) {
+                live_count += 1;
+                if (s != exclude_slot and !s.in_use.load(.acquire) and candidate == null) {
+                    candidate = s;
+                }
+            }
+        }
+        mgr.pool_mutex.unlock(mgr.io);
+
+        if (live_count < mgr.opts.max_live_servers) return;
+        const victim = candidate orelse return error.TooManyLiveServers;
+
+        victim.call_mutex.lockUncancelable(mgr.io);
+        if (victim.live) |old| {
+            victim.setLiveLocked(null);
+            victim.call_mutex.unlock(mgr.io);
+            shutdownAndDestroyLiveServer(mgr.l0, mgr.io, old, mgr.opts.shutdown_grace_ms);
+        } else {
+            victim.call_mutex.unlock(mgr.io);
+        }
+    }
+}
+
+fn spawnLiveServerProcess(mgr: *McpManager, io: std.Io, cfg: *const McpServerConfig) !*McpLiveServer {
+    const host_slice = try collectHostEnvSlice(mgr.l0, mgr);
+    defer mgr.l0.free(host_slice);
+
+    var filtered_env = try buildFilteredMcpEnvironMapImpl(mgr.l0, host_slice, cfg);
+    defer filtered_env.deinit();
+
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(mgr.l0);
+    try argv.ensureTotalCapacity(mgr.l0, 1 + cfg.args.len);
+    // Always pass resolved canonical absolute path as argv[0]
+    argv.appendAssumeCapacity(cfg.resolved_command);
+    for (cfg.args) |a| argv.appendAssumeCapacity(a);
+
+    const child_cwd: std.process.Child.Cwd = if (cfg.cwd) |c| .{ .path = c } else .inherit;
+
+    var child = try std.process.spawn(io, .{
+        .exe = .{ .explicit = .{ .dir = std.Io.Dir.cwd(), .path = cfg.resolved_command } },
+        .argv = argv.items,
+        .cwd = child_cwd,
+        .environ_map = &filtered_env,
+        .pgid = 0,
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .pipe,
+    });
+    const pgid: std.posix.pid_t = child.id orelse {
+        _ = child.wait(io) catch {};
+        return error.MissingChildPgid;
+    };
+
+    // Transfer pipe fd ownership BEFORE launching background tasks
+    const stdin_file = child.stdin;
+    child.stdin = null;
+    const stdout_file = child.stdout;
+    child.stdout = null;
+    const stderr_file = child.stderr;
+    child.stderr = null;
+
+    const gen = mgr.next_generation.fetchAdd(1, .acq_rel);
+    _ = mgr.spawn_counter.fetchAdd(1, .acq_rel);
+
+    const sname = try mgr.l0.dupe(u8, "");
+    errdefer mgr.l0.free(sname);
+    const sver = try mgr.l0.dupe(u8, "");
+    errdefer mgr.l0.free(sver);
+
+    const srv = try mgr.l0.create(McpLiveServer);
+    srv.* = .{
+        .io = io,
+        .l0 = mgr.l0,
+        .generation = gen,
+        .pgid = pgid,
+        .child = child,
+        .max_frame_bytes = mgr.opts.max_frame_bytes,
+        .max_json_depth = mgr.opts.max_json_depth,
+        .max_notifications_per_call = mgr.opts.max_notifications_per_call,
+        .stdin_file = stdin_file,
+        .stderr_output = mem_mod.BoundedOutput.init(),
+        .server_name = sname,
+        .server_version = sver,
+    };
+
+    var out_started = false;
+    var err_started = false;
+    var reap_started = false;
+    errdefer {
+        closeLiveServerStdin(srv);
+        if (!out_started) if (stdout_file) |f| f.close(io);
+        if (!err_started) if (stderr_file) |f| f.close(io);
+        if (pgid > 0) std.posix.kill(-pgid, .KILL) catch {};
+        if (!reap_started) _ = srv.child.wait(io) catch {};
+        if (out_started or err_started or reap_started) srv.tasks.await(io) catch {};
+        mgr.l0.free(srv.server_name);
+        mgr.l0.free(srv.server_version);
+        mgr.l0.destroy(srv);
+    }
+
+    try srv.tasks.concurrent(io, mcpStdoutReaderTask, .{ srv, stdout_file });
+    out_started = true;
+    try srv.tasks.concurrent(io, mcpStderrDrainerTask, .{ srv, stderr_file });
+    err_started = true;
+    try srv.tasks.concurrent(io, mcpReaperTask, .{srv});
+    reap_started = true;
+
+    return srv;
+}
+
+/// Versioned adapter dispatch: bootstrap (`2025-11-25` handshake vs future `2026-07-28` discovery).
+fn runAdapterBootstrapLocked(
+    mgr: *McpManager,
+    io: std.Io,
+    srv: *McpLiveServer,
+    cfg: *const McpServerConfig,
+    extra_secrets: []const []const u8,
+    cancel_flag: ?*const std.atomic.Value(bool),
+) !void {
+    switch (cfg.protocol) {
+        .v2025_11_25 => {
+            var params_w: std.Io.Writer.Allocating = .init(mgr.l0);
+            defer params_w.deinit();
+            // Advertise ONLY implemented client capabilities (empty object; sampling/elicitation/roots/tasks disabled)
+            try params_w.writer.print(
+                "{{\"protocolVersion\":\"{s}\",\"capabilities\":{{}},\"clientInfo\":{{\"name\":\"zbit\",\"version\":\"{s}\"}}}}",
+                .{ mcp_protocol_2025_11_25, ZBIT_VERSION },
+            );
+
+            // CRITICAL: NEVER send notifications/cancelled for initialize (MCP 2025-11-25 spec)
+            const resp = try sendRpcRequestLocked(
+                io,
+                mgr.l0,
+                srv,
+                "initialize",
+                params_w.written(),
+                cfg.timeout_ms,
+                false,
+                cancel_flag,
+            );
+            defer mgr.l0.free(resp.raw_frame);
+
+            if (resp.canceled) return error.McpCanceled;
+            if (resp.timed_out) return error.McpTimeout;
+            if (resp.transport_err) |e| return e;
+
+            const parsed = std.json.parseFromSlice(std.json.Value, mgr.l0, resp.raw_frame, .{
+                .ignore_unknown_fields = true,
+            }) catch return error.MalformedJsonRpcEnvelope;
+            defer parsed.deinit();
+
+            const obj = parsed.value.object;
+            if (obj.get("error") != null) return error.McpInitializeFailed;
+            const res_val = obj.get("result") orelse return error.McpInitializeFailed;
+            if (res_val != .object) return error.McpInitializeFailed;
+            const res_obj = res_val.object;
+
+            // Validate negotiated protocol version strictly
+            const neg_ver = getJsonStr(res_obj, "protocolVersion") orelse return error.UnsupportedProtocolVersion;
+            if (!std.mem.eql(u8, neg_ver, mcp_protocol_2025_11_25)) {
+                return error.UnsupportedProtocolVersion;
+            }
+
+            // Validate server advertises `tools` capability
+            const caps_val = res_obj.get("capabilities") orelse return error.ToolsCapabilityMissing;
+            if (caps_val != .object or caps_val.object.get("tools") == null) {
+                return error.ToolsCapabilityMissing;
+            }
+
+            if (res_obj.get("serverInfo")) |siv| {
+                if (siv == .object) {
+                    if (getJsonStr(siv.object, "name")) |sn| {
+                        const clean_name = try sanitizeMcpTextImpl(mgr.l0, sn, extra_secrets);
+                        mgr.l0.free(srv.server_name);
+                        srv.server_name = clean_name;
+                    }
+                    if (getJsonStr(siv.object, "version")) |sv| {
+                        const clean_ver = try sanitizeMcpTextImpl(mgr.l0, sv, extra_secrets);
+                        mgr.l0.free(srv.server_version);
+                        srv.server_version = clean_ver;
+                    }
+                }
+            }
+
+            // Send notifications/initialized
+            try writeLineToLiveServer(srv, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n");
+        },
+        .v2026_07_28 => return error.ProtocolAdapterNotImplemented,
+    }
+}
+
+/// Versioned adapter dispatch: paginated `tools/list` discovery and manifest normalization.
+fn runAdapterFetchManifestLocked(
+    mgr: *McpManager,
+    io: std.Io,
+    srv: *McpLiveServer,
+    cfg: *const McpServerConfig,
+    extra_secrets: []const []const u8,
+    cancel_flag: ?*const std.atomic.Value(bool),
+) !*McpServerManifest {
+    switch (cfg.protocol) {
+        .v2025_11_25 => {},
+        .v2026_07_28 => return error.ProtocolAdapterNotImplemented,
+    }
+
+    var tools_list: std.ArrayList(McpToolMeta) = .empty;
+    errdefer {
+        for (tools_list.items) |*t| t.deinit(mgr.l0);
+        tools_list.deinit(mgr.l0);
+    }
+
+    var seen_cursors: std.ArrayList([]u8) = .empty;
+    defer {
+        for (seen_cursors.items) |c| mgr.l0.free(c);
+        seen_cursors.deinit(mgr.l0);
+    }
+
+    var next_cursor: ?[]u8 = null;
+    defer if (next_cursor) |c| mgr.l0.free(c);
+
+    var total_manifest_bytes: usize = 0;
+    var page_idx: usize = 0;
+    var complete = false;
+
+    while (page_idx < mgr.opts.max_manifest_pages) : (page_idx += 1) {
+        var params_w: std.Io.Writer.Allocating = .init(mgr.l0);
+        defer params_w.deinit();
+        if (next_cursor) |cur| {
+            try params_w.writer.writeAll("{\"cursor\":");
+            try std.json.Stringify.encodeJsonString(cur, .{}, &params_w.writer);
+            try params_w.writer.writeByte('}');
+        } else {
+            try params_w.writer.writeAll("{}");
+        }
+
+        const resp = try sendRpcRequestLocked(
+            io,
+            mgr.l0,
+            srv,
+            "tools/list",
+            params_w.written(),
+            cfg.timeout_ms,
+            true,
+            cancel_flag,
+        );
+        defer mgr.l0.free(resp.raw_frame);
+
+        if (resp.canceled) return error.McpCanceled;
+        if (resp.timed_out) return error.McpTimeout;
+        if (resp.transport_err) |e| return e;
+
+        total_manifest_bytes += resp.raw_frame.len;
+        if (total_manifest_bytes > mgr.opts.max_manifest_bytes) return error.ManifestTooLarge;
+
+        const parsed = std.json.parseFromSlice(std.json.Value, mgr.l0, resp.raw_frame, .{
+            .ignore_unknown_fields = true,
+        }) catch return error.MalformedJsonRpcEnvelope;
+        defer parsed.deinit();
+
+        const obj = parsed.value.object;
+        if (obj.get("error") != null) return error.McpToolsListFailed;
+        const res_val = obj.get("result") orelse return error.McpToolsListFailed;
+        if (res_val != .object) return error.McpToolsListFailed;
+        const res_obj = res_val.object;
+
+        const tools_val = res_obj.get("tools") orelse return error.McpToolsListFailed;
+        if (tools_val != .array) return error.McpToolsListFailed;
+
+        for (tools_val.array.items) |item| {
+            if (item != .object) return error.McpToolsListFailed;
+            if (tools_list.items.len >= mgr.opts.max_tools_per_server) return error.ManifestTooManyTools;
+
+            const tobj = item.object;
+            const raw_name = getJsonStr(tobj, "name") orelse return error.McpToolsListFailed;
+            if (raw_name.len == 0 or raw_name.len > 128) return error.McpToolsListFailed;
+
+            const clean_name = try sanitizeMcpTextImpl(mgr.l0, raw_name, extra_secrets);
+            errdefer mgr.l0.free(clean_name);
+
+            // Reject duplicate tool names so a server cannot shadow schemas between lookup & search
+            for (tools_list.items) |existing_tool| {
+                if (std.mem.eql(u8, existing_tool.name, clean_name)) return error.DuplicateToolName;
+            }
+
+            const raw_desc = getJsonStr(tobj, "description") orelse "";
+            const clean_desc = try sanitizeMcpTextImpl(mgr.l0, raw_desc, extra_secrets);
+            errdefer mgr.l0.free(clean_desc);
+
+            // Normalize inputSchema deterministically to canonical JSON
+            var schema_w: std.Io.Writer.Allocating = .init(mgr.l0);
+            defer schema_w.deinit();
+            if (tobj.get("inputSchema")) |sv| {
+                if (sv != .object) return error.McpToolsListFailed;
+                try writeCanonicalJsonValue(mgr.l0, &schema_w.writer, sv, 0, mgr.opts.max_json_depth);
+            } else {
+                try schema_w.writer.writeAll("{\"type\":\"object\"}");
+            }
+            const schema_json = try schema_w.toOwnedSlice();
+            errdefer mgr.l0.free(schema_json);
+            const schema_hash = sha256HexBytes(schema_json);
+
+            try tools_list.append(mgr.l0, .{
+                .name = clean_name,
+                .description = clean_desc,
+                .input_schema_json = schema_json,
+                .schema_hash = schema_hash,
+            });
+        }
+
+        if (res_obj.get("nextCursor")) |ncv| {
+            if (ncv == .string and ncv.string.len > 0) {
+                // Reject cyclic pagination cursors immediately
+                for (seen_cursors.items) |prev| {
+                    if (std.mem.eql(u8, prev, ncv.string)) return error.CyclicPaginationCursor;
+                }
+                try seen_cursors.append(mgr.l0, try mgr.l0.dupe(u8, ncv.string));
+                if (next_cursor) |old| mgr.l0.free(old);
+                next_cursor = try mgr.l0.dupe(u8, ncv.string);
+                continue;
+            } else if (ncv != .null and !(ncv == .string and ncv.string.len == 0)) {
+                return error.McpToolsListFailed;
+            }
+        }
+        complete = true;
+        break;
+    }
+
+    if (!complete) return error.ManifestTooManyPages;
+
+    var ck = try computeMcpCacheKeyImpl(io, mgr.l0, cfg);
+    errdefer ck.deinit(mgr.l0);
+    const sname = try mgr.l0.dupe(u8, srv.server_name);
+    errdefer mgr.l0.free(sname);
+    const sver = try mgr.l0.dupe(u8, srv.server_version);
+    errdefer mgr.l0.free(sver);
+
+    const now_real = mcpNowRealtimeMs(io);
+    const manifest = try mgr.l0.create(McpServerManifest);
+    manifest.* = .{
+        .cache_key = ck,
+        .fetched_at_ms = now_real,
+        .expires_at_ms = now_real + mgr.opts.cache_ttl_ms,
+        .server_name = sname,
+        .server_version = sver,
+        .complete = true,
+        .tools = try tools_list.toOwnedSlice(mgr.l0),
+    };
+    return manifest;
+}
+
+fn ensureServerReadyLocked(
+    mgr: *McpManager,
+    io: std.Io,
+    slot: *McpServerSlot,
+    cfg: *const McpServerConfig,
+    extra_secrets: []const []const u8,
+    force_refresh_manifest: bool,
+    cancel_flag: ?*const std.atomic.Value(bool),
+) !*McpLiveServer {
+    if (!cfg.enabled) return error.McpServerDisabled;
+    if (!cfg.protocol.isImplemented()) return error.ProtocolAdapterNotImplemented;
+
+    // Check if existing live server is healthy
+    if (slot.live) |srv| {
+        srv.mutex.lockUncancelable(io);
+        const healthy = srv.state == .ready and srv.transport_err == null and !srv.stdout_done and !srv.reaped;
+        const dirty = srv.manifest_dirty;
+        srv.mutex.unlock(io);
+
+        if (healthy) {
+            if (force_refresh_manifest or dirty or srv.live_manifest == null) {
+                const fresh = runAdapterFetchManifestLocked(mgr, io, srv, cfg, extra_secrets, cancel_flag) catch |err| {
+                    slot.setLiveLocked(null);
+                    shutdownAndDestroyLiveServer(mgr.l0, io, srv, mgr.opts.shutdown_grace_ms);
+                    recordSlotFailureAndBackoff(mgr, slot, cfg.id);
+                    return err;
+                };
+                if (srv.live_manifest) |old| {
+                    old.deinit(mgr.l0);
+                    mgr.l0.destroy(old);
+                }
+                srv.live_manifest = fresh;
+                srv.mutex.lockUncancelable(io);
+                srv.manifest_dirty = false;
+                srv.mutex.unlock(io);
+                try storeAndPersistManifest(mgr, io, cfg.id, fresh);
+            }
+            return srv;
+        }
+
+        // Unhealthy live server -> tear down cleanly before restarting
+        slot.setLiveLocked(null);
+        shutdownAndDestroyLiveServer(mgr.l0, io, srv, mgr.opts.shutdown_grace_ms);
+    }
+
+    // Enforce bounded exponential backoff cooldown on repeated failures
+    const now_ms = mcpNowMonotonicMs(io);
+    if (slot.next_allowed_start_ms > now_ms) {
+        return error.ServerInBackoffCooldown;
+    }
+
+    try evictIdleServerIfAtLimit(mgr, slot);
+
+    const srv = spawnLiveServerProcess(mgr, io, cfg) catch |err| {
+        recordSlotFailureAndBackoff(mgr, slot, cfg.id);
+        return err;
+    };
+    errdefer {
+        shutdownAndDestroyLiveServer(mgr.l0, io, srv, mgr.opts.shutdown_grace_ms);
+        recordSlotFailureAndBackoff(mgr, slot, cfg.id);
+    }
+
+    try runAdapterBootstrapLocked(mgr, io, srv, cfg, extra_secrets, cancel_flag);
+    const manifest = try runAdapterFetchManifestLocked(mgr, io, srv, cfg, extra_secrets, cancel_flag);
+    srv.live_manifest = manifest;
+
+    srv.mutex.lockUncancelable(io);
+    srv.state = .ready;
+    srv.manifest_dirty = false;
+    srv.mutex.unlock(io);
+
+    slot.setLiveLocked(srv);
+    slot.consecutive_failures = 0;
+    slot.next_allowed_start_ms = 0;
+
+    try storeAndPersistManifest(mgr, io, cfg.id, manifest);
+    return srv;
+}
+
+// ──────────────── Advisory Atomic Disk Manifest Cache & Local Search ────────────────
+
+fn mcpCacheFilePathAlloc(alloc: std.mem.Allocator, trusted_config_dir: []const u8) ![]u8 {
+    return std.fs.path.join(alloc, &.{ trusted_config_dir, "cache", "mcp_manifests.json" });
+}
+
+fn storeManifestInMemory(mgr: *McpManager, server_id: []const u8, manifest_src: *const McpServerManifest) !void {
+    const copy = try cloneMcpManifest(mgr.l0, manifest_src);
+    errdefer {
+        copy.deinit(mgr.l0);
+        mgr.l0.destroy(copy);
+    }
+
+    mgr.pool_mutex.lockUncancelable(mgr.io);
+    defer mgr.pool_mutex.unlock(mgr.io);
+    if (mgr.manifests.fetchRemove(server_id)) |old| {
+        mgr.l0.free(old.key);
+        old.value.deinit(mgr.l0);
+        mgr.l0.destroy(old.value);
+    }
+    const key_dup = try mgr.l0.dupe(u8, server_id);
+    errdefer mgr.l0.free(key_dup);
+    try mgr.manifests.put(mgr.l0, key_dup, copy);
+}
+
+fn persistManifestCacheToDisk(mgr: *McpManager, io: std.Io) !void {
+    // Verify trusted config root is still absolute and safe
+    const cache_dir = try std.fs.path.join(mgr.l0, &.{ mgr.registry.trusted_config_dir, "cache" });
+    defer mgr.l0.free(cache_dir);
+
+    std.Io.Dir.cwd().createDirPath(io, cache_dir) catch return;
+    if (std.Io.Dir.openDirAbsolute(io, cache_dir, .{ .iterate = true })) |cd| {
+        defer cd.close(io);
+        cd.setPermissions(io, .fromMode(0o700)) catch {};
+    } else |_| {}
+    // Refuse to write if cache_dir symlink-escapes trusted_config_dir
+    const real_cache_dir = std.Io.Dir.realPathFileAbsoluteAlloc(io, cache_dir, mgr.l0) catch return;
+    defer mgr.l0.free(real_cache_dir);
+    if (!isStrictDescendantPath(real_cache_dir, mgr.registry.trusted_config_dir)) return;
+
+    const cache_path = try mcpCacheFilePathAlloc(mgr.l0, mgr.registry.trusted_config_dir);
+    defer mgr.l0.free(cache_path);
+
+    var w: std.Io.Writer.Allocating = .init(mgr.l0);
+    defer w.deinit();
+
+    mgr.pool_mutex.lockUncancelable(io);
+    defer mgr.pool_mutex.unlock(io);
+
+    try w.writer.print("{{\"cache_format_ver\":{d},\"entries\":{{", .{mcp_cache_format_version});
+    var first_entry = true;
+    var it = mgr.manifests.iterator();
+    while (it.next()) |e| {
+        if (!first_entry) try w.writer.writeByte(',');
+        first_entry = false;
+        const m = e.value_ptr.*;
+        try std.json.Stringify.encodeJsonString(e.key_ptr.*, .{}, &w.writer);
+        try w.writer.writeAll(":{\"cache_key\":{");
+        try w.writer.print("\"cache_format_ver\":{d},\"server_id\":", .{m.cache_key.cache_format_ver});
+        try std.json.Stringify.encodeJsonString(m.cache_key.server_id, .{}, &w.writer);
+        try w.writer.writeAll(",\"canonical_exe_identity\":");
+        try std.json.Stringify.encodeJsonString(m.cache_key.canonical_exe_identity, .{}, &w.writer);
+        try w.writer.writeAll(",\"ordered_argv_digest\":");
+        try std.json.Stringify.encodeJsonString(&m.cache_key.ordered_argv_digest, .{}, &w.writer);
+        try w.writer.writeAll(",\"cwd_scope\":");
+        try std.json.Stringify.encodeJsonString(m.cache_key.cwd_scope, .{}, &w.writer);
+        try w.writer.writeAll(",\"env_ref_digest\":");
+        try std.json.Stringify.encodeJsonString(&m.cache_key.env_ref_digest, .{}, &w.writer);
+        try w.writer.writeAll(",\"auth_scope_id\":");
+        try std.json.Stringify.encodeJsonString(m.cache_key.auth_scope_id, .{}, &w.writer);
+        try w.writer.writeAll(",\"protocol_adapter_ver\":");
+        try std.json.Stringify.encodeJsonString(m.cache_key.protocol_adapter_ver, .{}, &w.writer);
+        try w.writer.print(",\"auth_generation\":{d},\"key_hash\":", .{m.cache_key.auth_generation});
+        try std.json.Stringify.encodeJsonString(&m.cache_key.key_hash, .{}, &w.writer);
+        try w.writer.print("}},\"fetched_at_ms\":{d},\"expires_at_ms\":{d},\"server_name\":", .{ m.fetched_at_ms, m.expires_at_ms });
+        try std.json.Stringify.encodeJsonString(m.server_name, .{}, &w.writer);
+        try w.writer.writeAll(",\"server_version\":");
+        try std.json.Stringify.encodeJsonString(m.server_version, .{}, &w.writer);
+        try w.writer.print(",\"complete\":{},\"tools\":[", .{m.complete});
+        for (m.tools, 0..) |t, ti| {
+            if (ti > 0) try w.writer.writeByte(',');
+            try w.writer.writeAll("{\"name\":");
+            try std.json.Stringify.encodeJsonString(t.name, .{}, &w.writer);
+            try w.writer.writeAll(",\"description\":");
+            try std.json.Stringify.encodeJsonString(t.description, .{}, &w.writer);
+            try w.writer.writeAll(",\"input_schema_json\":");
+            try std.json.Stringify.encodeJsonString(t.input_schema_json, .{}, &w.writer);
+            try w.writer.writeAll(",\"schema_hash\":");
+            try std.json.Stringify.encodeJsonString(&t.schema_hash, .{}, &w.writer);
+            try w.writer.writeByte('}');
+        }
+        try w.writer.writeAll("]}");
+    }
+    try w.writer.writeAll("}}\n");
+
+    // Atomic temp + fchmod(0600) + fsync + rename
+    writeAtomicTextFile(io, cache_path, w.written(), true) catch {};
+}
+
+fn storeAndPersistManifest(mgr: *McpManager, io: std.Io, server_id: []const u8, manifest_src: *const McpServerManifest) !void {
+    try storeManifestInMemory(mgr, server_id, manifest_src);
+    try persistManifestCacheToDisk(mgr, io);
+}
+
+fn copyFixed64(dst: *[64]u8, src: []const u8) bool {
+    if (src.len != 64) return false;
+    @memcpy(dst, src);
+    return true;
+}
+
+/// Lazily loads advisory disk cache into memory. Corrupt, oversized, symlink-escaping,
+/// or incompatible cache files silently degrade to cache miss.
+fn loadDiskManifestCacheIfNeeded(mgr: *McpManager, io: std.Io) void {
+    mgr.pool_mutex.lockUncancelable(io);
+    if (mgr.cache_loaded) {
+        mgr.pool_mutex.unlock(io);
+        return;
+    }
+    mgr.cache_loaded = true;
+    mgr.pool_mutex.unlock(io);
+
+    const cache_path = mcpCacheFilePathAlloc(mgr.l0, mgr.registry.trusted_config_dir) catch return;
+    defer mgr.l0.free(cache_path);
+
+    // Bounded read with symlink-escape + permission + ownership check; any error degrades to cache miss
+    const raw = (readVerifiedTrustedFileAlloc(
+        mgr.l0,
+        io,
+        mgr.registry.trusted_config_dir,
+        cache_path,
+        mgr.opts.max_manifest_bytes * 2,
+    ) catch return) orelse return;
+    defer mgr.l0.free(raw);
+
+    if (!std.unicode.utf8ValidateSlice(raw)) return;
+    if (!validateJsonNestingDepth(raw, mgr.opts.max_json_depth)) return;
+
+    const parsed = std.json.parseFromSlice(std.json.Value, mgr.l0, raw, .{
+        .ignore_unknown_fields = true,
+    }) catch return;
+    defer parsed.deinit();
+
+    if (parsed.value != .object) return;
+    const root = parsed.value.object;
+    const fver_val = root.get("cache_format_ver") orelse return;
+    if (fver_val != .integer or fver_val.integer != mcp_cache_format_version) return;
+
+    const entries_val = root.get("entries") orelse return;
+    if (entries_val != .object) return;
+
+    const now_ms = mcpNowRealtimeMs(io);
+    var it = entries_val.object.iterator();
+    while (it.next()) |e| {
+        const sid = e.key_ptr.*;
+        if (e.value_ptr.* != .object) continue;
+        const eobj = e.value_ptr.*.object;
+
+        const fetched_v = eobj.get("fetched_at_ms") orelse continue;
+        const expires_v = eobj.get("expires_at_ms") orelse continue;
+        if (fetched_v != .integer or expires_v != .integer) continue;
+        if (now_ms >= expires_v.integer) continue; // Stale entry -> cache miss
+
+        const complete = getJsonBool(eobj, "complete") orelse false;
+        if (!complete) continue;
+
+        const ck_val = eobj.get("cache_key") orelse continue;
+        if (ck_val != .object) continue;
+        const ck_obj = ck_val.object;
+        const ck_fver = ck_obj.get("cache_format_ver") orelse continue;
+        const ck_agen = ck_obj.get("auth_generation") orelse continue;
+        if (ck_fver != .integer or ck_fver.integer != mcp_cache_format_version) continue;
+        if (ck_agen != .integer or ck_agen.integer < 0) continue;
+
+        const ck_sid = getJsonStr(ck_obj, "server_id") orelse continue;
+        const ck_exe = getJsonStr(ck_obj, "canonical_exe_identity") orelse continue;
+        const ck_argv = getJsonStr(ck_obj, "ordered_argv_digest") orelse continue;
+        const ck_cwd = getJsonStr(ck_obj, "cwd_scope") orelse continue;
+        const ck_env = getJsonStr(ck_obj, "env_ref_digest") orelse continue;
+        const ck_auth = getJsonStr(ck_obj, "auth_scope_id") orelse continue;
+        const ck_pver = getJsonStr(ck_obj, "protocol_adapter_ver") orelse continue;
+        const ck_hash = getJsonStr(ck_obj, "key_hash") orelse continue;
+
+        var argv_dig: [64]u8 = undefined;
+        var env_dig: [64]u8 = undefined;
+        var key_dig: [64]u8 = undefined;
+        if (!copyFixed64(&argv_dig, ck_argv) or !copyFixed64(&env_dig, ck_env) or !copyFixed64(&key_dig, ck_hash)) continue;
+
+        const tools_val = eobj.get("tools") orelse continue;
+        if (tools_val != .array) continue;
+        if (tools_val.array.items.len > mgr.opts.max_tools_per_server) continue;
+
+        const m = mgr.l0.create(McpServerManifest) catch continue;
+        var tools_list: std.ArrayList(McpToolMeta) = .empty;
+        var ok_tools = true;
+        for (tools_val.array.items) |tv| {
+            if (tv != .object) {
+                ok_tools = false;
+                break;
+            }
+            const tname = getJsonStr(tv.object, "name") orelse {
+                ok_tools = false;
+                break;
+            };
+            const tdesc = getJsonStr(tv.object, "description") orelse "";
+            const tschema = getJsonStr(tv.object, "input_schema_json") orelse "{\"type\":\"object\"}";
+            const thash_s = getJsonStr(tv.object, "schema_hash") orelse {
+                ok_tools = false;
+                break;
+            };
+            var thash: [64]u8 = undefined;
+            if (!copyFixed64(&thash, thash_s)) {
+                ok_tools = false;
+                break;
+            }
+            const name_dup = sanitizeMcpTextImpl(mgr.l0, tname, &.{}) catch {
+                ok_tools = false;
+                break;
+            };
+            var dup_cached_name = false;
+            for (tools_list.items) |existing_tool| {
+                if (std.mem.eql(u8, existing_tool.name, name_dup)) {
+                    dup_cached_name = true;
+                    break;
+                }
+            }
+            if (dup_cached_name) {
+                mgr.l0.free(name_dup);
+                ok_tools = false;
+                break;
+            }
+            const desc_dup = sanitizeMcpTextImpl(mgr.l0, tdesc, &.{}) catch {
+                mgr.l0.free(name_dup);
+                ok_tools = false;
+                break;
+            };
+            const schema_dup = mgr.l0.dupe(u8, tschema) catch {
+                mgr.l0.free(name_dup);
+                mgr.l0.free(desc_dup);
+                ok_tools = false;
+                break;
+            };
+            tools_list.append(mgr.l0, .{
+                .name = name_dup,
+                .description = desc_dup,
+                .input_schema_json = schema_dup,
+                .schema_hash = thash,
+            }) catch {
+                mgr.l0.free(name_dup);
+                mgr.l0.free(desc_dup);
+                mgr.l0.free(schema_dup);
+                ok_tools = false;
+                break;
+            };
+        }
+
+        if (!ok_tools) {
+            for (tools_list.items) |*t| t.deinit(mgr.l0);
+            tools_list.deinit(mgr.l0);
+            mgr.l0.destroy(m);
+            continue;
+        }
+
+        const owned_sid = mgr.l0.dupe(u8, ck_sid) catch {
+            for (tools_list.items) |*t| t.deinit(mgr.l0);
+            tools_list.deinit(mgr.l0);
+            mgr.l0.destroy(m);
+            continue;
+        };
+        const owned_exe = mgr.l0.dupe(u8, ck_exe) catch {
+            mgr.l0.free(owned_sid);
+            for (tools_list.items) |*t| t.deinit(mgr.l0);
+            tools_list.deinit(mgr.l0);
+            mgr.l0.destroy(m);
+            continue;
+        };
+        const owned_cwd = mgr.l0.dupe(u8, ck_cwd) catch {
+            mgr.l0.free(owned_sid);
+            mgr.l0.free(owned_exe);
+            for (tools_list.items) |*t| t.deinit(mgr.l0);
+            tools_list.deinit(mgr.l0);
+            mgr.l0.destroy(m);
+            continue;
+        };
+        const owned_auth = mgr.l0.dupe(u8, ck_auth) catch {
+            mgr.l0.free(owned_sid);
+            mgr.l0.free(owned_exe);
+            mgr.l0.free(owned_cwd);
+            for (tools_list.items) |*t| t.deinit(mgr.l0);
+            tools_list.deinit(mgr.l0);
+            mgr.l0.destroy(m);
+            continue;
+        };
+        const owned_pver = mgr.l0.dupe(u8, ck_pver) catch {
+            mgr.l0.free(owned_sid);
+            mgr.l0.free(owned_exe);
+            mgr.l0.free(owned_cwd);
+            mgr.l0.free(owned_auth);
+            for (tools_list.items) |*t| t.deinit(mgr.l0);
+            tools_list.deinit(mgr.l0);
+            mgr.l0.destroy(m);
+            continue;
+        };
+        const owned_sname = sanitizeMcpTextImpl(mgr.l0, getJsonStr(eobj, "server_name") orelse "", &.{}) catch {
+            mgr.l0.free(owned_sid);
+            mgr.l0.free(owned_exe);
+            mgr.l0.free(owned_cwd);
+            mgr.l0.free(owned_auth);
+            mgr.l0.free(owned_pver);
+            for (tools_list.items) |*t| t.deinit(mgr.l0);
+            tools_list.deinit(mgr.l0);
+            mgr.l0.destroy(m);
+            continue;
+        };
+        const owned_sver = sanitizeMcpTextImpl(mgr.l0, getJsonStr(eobj, "server_version") orelse "", &.{}) catch {
+            mgr.l0.free(owned_sid);
+            mgr.l0.free(owned_exe);
+            mgr.l0.free(owned_cwd);
+            mgr.l0.free(owned_auth);
+            mgr.l0.free(owned_pver);
+            mgr.l0.free(owned_sname);
+            for (tools_list.items) |*t| t.deinit(mgr.l0);
+            tools_list.deinit(mgr.l0);
+            mgr.l0.destroy(m);
+            continue;
+        };
+        const owned_tools = tools_list.toOwnedSlice(mgr.l0) catch {
+            mgr.l0.free(owned_sid);
+            mgr.l0.free(owned_exe);
+            mgr.l0.free(owned_cwd);
+            mgr.l0.free(owned_auth);
+            mgr.l0.free(owned_pver);
+            mgr.l0.free(owned_sname);
+            mgr.l0.free(owned_sver);
+            for (tools_list.items) |*t| t.deinit(mgr.l0);
+            tools_list.deinit(mgr.l0);
+            mgr.l0.destroy(m);
+            continue;
+        };
+
+        m.* = .{
+            .cache_key = .{
+                .cache_format_ver = mcp_cache_format_version,
+                .server_id = owned_sid,
+                .canonical_exe_identity = owned_exe,
+                .ordered_argv_digest = argv_dig,
+                .cwd_scope = owned_cwd,
+                .env_ref_digest = env_dig,
+                .auth_scope_id = owned_auth,
+                .protocol_adapter_ver = owned_pver,
+                .auth_generation = @intCast(ck_agen.integer),
+                .key_hash = key_dig,
+            },
+            .fetched_at_ms = fetched_v.integer,
+            .expires_at_ms = expires_v.integer,
+            .server_name = owned_sname,
+            .server_version = owned_sver,
+            .complete = true,
+            .tools = owned_tools,
+        };
+
+        mgr.pool_mutex.lockUncancelable(io);
+        if (mgr.manifests.contains(sid)) {
+            mgr.pool_mutex.unlock(io);
+            m.deinit(mgr.l0);
+            mgr.l0.destroy(m);
+            continue;
+        }
+        const map_key = mgr.l0.dupe(u8, sid) catch {
+            mgr.pool_mutex.unlock(io);
+            m.deinit(mgr.l0);
+            mgr.l0.destroy(m);
+            continue;
+        };
+        mgr.manifests.put(mgr.l0, map_key, m) catch {
+            mgr.l0.free(map_key);
+            mgr.pool_mutex.unlock(io);
+            m.deinit(mgr.l0);
+            mgr.l0.destroy(m);
+            continue;
+        };
+        mgr.pool_mutex.unlock(io);
+    }
+}
+
+fn mcpGetCachedManifestImpl(mgr: *McpManager, io: std.Io, server_id: []const u8) ?*const McpServerManifest {
+    const cfg = mgr.registry.findServer(server_id) orelse return null;
+    if (!cfg.enabled) return null;
+
+    loadDiskManifestCacheIfNeeded(mgr, io);
+
+    var cur_key = computeMcpCacheKeyImpl(io, mgr.l0, cfg) catch return null;
+    defer cur_key.deinit(mgr.l0);
+
+    const now_ms = mcpNowRealtimeMs(io);
+    mgr.pool_mutex.lockUncancelable(io);
+    defer mgr.pool_mutex.unlock(io);
+
+    const m = mgr.manifests.get(server_id) orelse return null;
+    if (!m.complete or now_ms >= m.expires_at_ms) return null;
+    if (!m.cache_key.eql(&cur_key)) return null;
+    return m;
+}
+
+fn scoreToolAgainstQuery(server_id: []const u8, tool: *const McpToolMeta, query: []const u8) u32 {
+    const trimmed = std.mem.trim(u8, query, " \t\r\n");
+    if (trimmed.len == 0) return 1;
+
+    var total: u32 = 0;
+    var tok_it = std.mem.tokenizeAny(u8, trimmed, " \t\r\n");
+    while (tok_it.next()) |tok| {
+        var tok_score: u32 = 0;
+        if (std.ascii.eqlIgnoreCase(tool.name, tok)) {
+            tok_score += 20;
+        } else if (indexOfIgnoreCase(tool.name, tok) != null) {
+            tok_score += 10;
+        }
+        if (indexOfIgnoreCase(server_id, tok) != null) {
+            tok_score += 6;
+        }
+        if (indexOfIgnoreCase(tool.description, tok) != null) {
+            tok_score += 4;
+        }
+        if (tok_score == 0) return 0; // Require all query tokens to match
+        total += tok_score;
+    }
+    return total;
+}
+
+fn mcpSearchCachedToolsImpl(
+    mgr: *McpManager,
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    query: []const u8,
+    limit: usize,
+) !McpSearchReport {
+    loadDiskManifestCacheIfNeeded(mgr, io);
+
+    var hits: std.ArrayList(McpSearchHit) = .empty;
+    errdefer {
+        for (hits.items) |h| {
+            alloc.free(h.server_id);
+            alloc.free(h.tool_name);
+            alloc.free(h.description);
+            alloc.free(h.input_schema_json);
+        }
+        hits.deinit(alloc);
+    }
+
+    var statuses: std.ArrayList(McpServerDiscoveryStatus) = .empty;
+    errdefer {
+        for (statuses.items) |s| alloc.free(s.server_id);
+        statuses.deinit(alloc);
+    }
+
+    const now_ms = mcpNowRealtimeMs(io);
+
+    for (mgr.registry.servers.items) |*cfg| {
+        if (!cfg.enabled) continue;
+
+        var cur_key = try computeMcpCacheKeyImpl(io, alloc, cfg);
+        defer cur_key.deinit(alloc);
+
+        mgr.pool_mutex.lockUncancelable(io);
+        const cached_opt = mgr.manifests.get(cfg.id);
+        const valid_cache = if (cached_opt) |m|
+            (m.complete and now_ms < m.expires_at_ms and m.cache_key.eql(&cur_key))
+        else
+            false;
+
+        if (!valid_cache) {
+            mgr.pool_mutex.unlock(io);
+            try statuses.append(alloc, .{
+                .server_id = try alloc.dupe(u8, cfg.id),
+                .needs_discovery = true,
+                .cached_tool_count = 0,
+            });
+            continue;
+        }
+
+        const manifest = cached_opt.?;
+        const tool_count = manifest.tools.len;
+        for (manifest.tools) |*tool| {
+            const sc = scoreToolAgainstQuery(cfg.id, tool, query);
+            if (sc == 0) continue;
+            const sid = try alloc.dupe(u8, cfg.id);
+            errdefer alloc.free(sid);
+            const tname = try alloc.dupe(u8, tool.name);
+            errdefer alloc.free(tname);
+            const tdesc = try alloc.dupe(u8, tool.description);
+            errdefer alloc.free(tdesc);
+            const tschema = try alloc.dupe(u8, tool.input_schema_json);
+            errdefer alloc.free(tschema);
+            try hits.append(alloc, .{
+                .server_id = sid,
+                .tool_name = tname,
+                .description = tdesc,
+                .input_schema_json = tschema,
+                .schema_hash = tool.schema_hash,
+                .score = sc,
+            });
+        }
+        mgr.pool_mutex.unlock(io);
+
+        try statuses.append(alloc, .{
+            .server_id = try alloc.dupe(u8, cfg.id),
+            .needs_discovery = false,
+            .cached_tool_count = tool_count,
+        });
+    }
+
+    std.mem.sort(McpSearchHit, hits.items, {}, struct {
+        fn lt(_: void, a: McpSearchHit, b: McpSearchHit) bool {
+            if (a.score != b.score) return a.score > b.score;
+            const s_ord = std.mem.order(u8, a.server_id, b.server_id);
+            if (s_ord != .eq) return s_ord == .lt;
+            return std.mem.order(u8, a.tool_name, b.tool_name) == .lt;
+        }
+    }.lt);
+
+    const eff_limit = if (limit == 0) 20 else limit;
+    var truncated = false;
+    var used_bytes: usize = 0;
+    var kept: usize = 0;
+    for (hits.items) |h| {
+        const approx = h.server_id.len + h.tool_name.len + h.description.len + h.input_schema_json.len + 96;
+        if (kept >= eff_limit or (kept > 0 and used_bytes + approx > mcp_max_search_result_bytes)) {
+            truncated = true;
+            break;
+        }
+        used_bytes += approx;
+        kept += 1;
+    }
+    if (kept < hits.items.len) {
+        for (hits.items[kept..]) |h| {
+            alloc.free(h.server_id);
+            alloc.free(h.tool_name);
+            alloc.free(h.description);
+            alloc.free(h.input_schema_json);
+        }
+        hits.shrinkRetainingCapacity(kept);
+    }
+
+    return .{
+        .hits = try hits.toOwnedSlice(alloc),
+        .servers = try statuses.toOwnedSlice(alloc),
+        .truncated = truncated,
+    };
+}
+
+fn mcpRefreshServerManifestImpl(
+    mgr: *McpManager,
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    server_id: []const u8,
+    cancel_flag: ?*const std.atomic.Value(bool),
+) !McpRefreshResult {
+    const cfg = mgr.registry.findServer(server_id) orelse return error.McpServerNotFound;
+    if (!cfg.enabled) return error.McpServerDisabled;
+    if (!cfg.protocol.isImplemented()) return error.ProtocolAdapterNotImplemented;
+
+    const slot = try getOrCreateSlot(mgr, server_id);
+    try slot.call_mutex.lock(io);
+    defer slot.call_mutex.unlock(io);
+    slot.in_use.store(true, .release);
+    defer slot.in_use.store(false, .release);
+
+    const extra_secrets = try collectExtraSecretsAlloc(alloc, mgr, cfg);
+    defer alloc.free(extra_secrets);
+
+    const srv = try ensureServerReadyLocked(mgr, io, slot, cfg, extra_secrets, true, cancel_flag);
+    const manifest = srv.live_manifest orelse return error.McpToolsListFailed;
+
+    const sid = try alloc.dupe(u8, cfg.id);
+    errdefer alloc.free(sid);
+    const sname = try alloc.dupe(u8, manifest.server_name);
+    errdefer alloc.free(sname);
+    const sver = try alloc.dupe(u8, manifest.server_version);
+    errdefer alloc.free(sver);
+
+    return .{
+        .server_id = sid,
+        .tool_count = manifest.tools.len,
+        .server_name = sname,
+        .server_version = sver,
+        .generation = srv.generation,
+    };
+}
+
+fn extractToolCallContentAlloc(
+    alloc: std.mem.Allocator,
+    res_obj: std.json.ObjectMap,
+    extra_secrets: []const []const u8,
+) ![]u8 {
+    var raw_w: std.Io.Writer.Allocating = .init(alloc);
+    defer raw_w.deinit();
+
+    if (res_obj.get("content")) |cv| {
+        if (cv == .array) {
+            for (cv.array.items, 0..) |item, idx| {
+                if (idx > 0) try raw_w.writer.writeByte('\n');
+                if (item != .object) continue;
+                const itype = getJsonStr(item.object, "type") orelse "unknown";
+                if (std.mem.eql(u8, itype, "text")) {
+                    if (getJsonStr(item.object, "text")) |txt| {
+                        try raw_w.writer.writeAll(txt);
+                    }
+                } else {
+                    try raw_w.writer.print("[mcp content type={s}]", .{itype});
+                }
+            }
+        }
+    }
+    return sanitizeMcpTextImpl(alloc, raw_w.written(), extra_secrets);
+}
+
+fn mcpCallToolImpl(
+    mgr: *McpManager,
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    server_id: []const u8,
+    tool_name: []const u8,
+    arguments_json: []const u8,
+    expected_schema_hash: ?[]const u8,
+    cancel_flag: ?*const std.atomic.Value(bool),
+) !McpCallResult {
+    const cfg = mgr.registry.findServer(server_id) orelse {
+        return .{
+            .outcome = .not_started_error,
+            .content = try alloc.print("MCP server '{s}' not registered.", .{server_id}),
+            .stderr_summary = try alloc.dupe(u8, ""),
+        };
+    };
+    if (!cfg.enabled) {
+        return .{
+            .outcome = .not_started_error,
+            .content = try alloc.print("MCP server '{s}' is disabled.", .{server_id}),
+            .stderr_summary = try alloc.dupe(u8, ""),
+        };
+    }
+    if (!cfg.protocol.isImplemented()) {
+        return .{
+            .outcome = .not_started_error,
+            .content = try alloc.print("MCP protocol adapter '{s}' is not yet implemented.", .{cfg.protocol.versionString()}),
+            .stderr_summary = try alloc.dupe(u8, ""),
+        };
+    }
+
+    // Validate arguments JSON is an object within depth limits BEFORE starting/transmitting
+    const eff_args = if (std.mem.trim(u8, arguments_json, " \t\r\n").len == 0) "{}" else arguments_json;
+    if (!std.unicode.utf8ValidateSlice(eff_args) or !validateJsonNestingDepth(eff_args, mgr.opts.max_json_depth)) {
+        return .{
+            .outcome = .not_started_error,
+            .content = try alloc.dupe(u8, "Invalid MCP tool arguments JSON."),
+            .stderr_summary = try alloc.dupe(u8, ""),
+        };
+    }
+    {
+        const parsed_args = std.json.parseFromSlice(std.json.Value, alloc, eff_args, .{}) catch {
+            return .{
+                .outcome = .not_started_error,
+                .content = try alloc.dupe(u8, "Malformed MCP tool arguments JSON."),
+                .stderr_summary = try alloc.dupe(u8, ""),
+            };
+        };
+        defer parsed_args.deinit();
+        if (parsed_args.value != .object) {
+            return .{
+                .outcome = .not_started_error,
+                .content = try alloc.dupe(u8, "MCP tool arguments must be a JSON object."),
+                .stderr_summary = try alloc.dupe(u8, ""),
+            };
+        }
+    }
+
+    const slot = try getOrCreateSlot(mgr, server_id);
+    try slot.call_mutex.lock(io);
+    defer slot.call_mutex.unlock(io);
+    slot.in_use.store(true, .release);
+    defer slot.in_use.store(false, .release);
+
+    const extra_secrets = try collectExtraSecretsAlloc(alloc, mgr, cfg);
+    defer alloc.free(extra_secrets);
+
+    const srv = ensureServerReadyLocked(mgr, io, slot, cfg, extra_secrets, false, cancel_flag) catch |err| {
+        return .{
+            .outcome = .not_started_error,
+            .content = try alloc.print("Failed to start MCP server '{s}': {s}", .{ server_id, @errorName(err) }),
+            .stderr_summary = try alloc.dupe(u8, ""),
+        };
+    };
+
+    // Live schema mismatch gate BEFORE transmitting tools/call
+    if (expected_schema_hash) |exp_hash| {
+        const val = validateToolSchemaMatch(exp_hash, srv.live_manifest, tool_name);
+        if (val != .matched) {
+            // Update advisory cache with the live manifest (or invalidate on missing)
+            if (srv.live_manifest) |lm| {
+                storeAndPersistManifest(mgr, io, cfg.id, lm) catch {};
+            }
+            const stderr_sum = try snapshotStderrSanitizedAlloc(alloc, io, srv, extra_secrets);
+            return .{
+                .outcome = .not_started_error,
+                .content = try alloc.print("MCP tool '{s}' schema validation failed ({s}); invocation refused before dispatch.", .{ tool_name, @tagName(val) }),
+                .stderr_summary = stderr_sum,
+                .schema_mismatch = (val == .schema_mismatch),
+                .generation = srv.generation,
+            };
+        }
+    }
+
+    var params_w: std.Io.Writer.Allocating = .init(alloc);
+    defer params_w.deinit();
+    try params_w.writer.writeAll("{\"name\":");
+    try std.json.Stringify.encodeJsonString(tool_name, .{}, &params_w.writer);
+    try params_w.writer.writeAll(",\"arguments\":");
+    try params_w.writer.writeAll(eff_args);
+    try params_w.writer.writeByte('}');
+
+    const gen = srv.generation;
+    srv.mutex.lockUncancelable(io);
+    const list_changed_before = srv.list_changed_count;
+    srv.mutex.unlock(io);
+
+    const resp = try sendRpcRequestLocked(
+        io,
+        alloc,
+        srv,
+        "tools/call",
+        params_w.written(),
+        cfg.timeout_ms,
+        true,
+        cancel_flag,
+    );
+    defer alloc.free(resp.raw_frame);
+
+    const stderr_sum = try snapshotStderrSanitizedAlloc(alloc, io, srv, extra_secrets);
+    errdefer alloc.free(stderr_sum);
+
+    srv.mutex.lockUncancelable(io);
+    const list_changed_after = srv.list_changed_count;
+    srv.mutex.unlock(io);
+    const list_changed = list_changed_after > list_changed_before;
+
+    // Any cancellation, timeout, crash, disconnect, or framing/protocol error AFTER possible transmission -> ambiguous_unknown!
+    if (resp.canceled or resp.timed_out or resp.transport_err != null) {
+        const reason: []const u8 = if (resp.canceled)
+            "canceled"
+        else if (resp.timed_out)
+            "timeout"
+        else
+            @errorName(resp.transport_err.?);
+
+        // Tear down wedged/corrupted/crashed server process group cleanly
+        slot.setLiveLocked(null);
+        shutdownAndDestroyLiveServer(mgr.l0, io, srv, mgr.opts.shutdown_grace_ms);
+        if (!resp.canceled) {
+            recordSlotFailureAndBackoff(mgr, slot, cfg.id);
+        }
+
+        return .{
+            .outcome = if (resp.transmitted) .ambiguous_unknown else .not_started_error,
+            .content = try alloc.print("MCP call '{s}.{s}' failed ({s}); execution outcome is {s}.", .{
+                server_id,
+                tool_name,
+                reason,
+                if (resp.transmitted) "unknown" else "not_started",
+            }),
+            .stderr_summary = stderr_sum,
+            .list_changed_observed = list_changed,
+            .generation = gen,
+        };
+    }
+
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, resp.raw_frame, .{
+        .ignore_unknown_fields = true,
+    }) catch {
+        slot.setLiveLocked(null);
+        shutdownAndDestroyLiveServer(mgr.l0, io, srv, mgr.opts.shutdown_grace_ms);
+        recordSlotFailureAndBackoff(mgr, slot, cfg.id);
+        return .{
+            .outcome = .ambiguous_unknown,
+            .content = try alloc.dupe(u8, "Malformed JSON-RPC response to tools/call."),
+            .stderr_summary = stderr_sum,
+            .list_changed_observed = list_changed,
+            .generation = gen,
+        };
+    };
+    defer parsed.deinit();
+
+    const obj = parsed.value.object;
+    if (obj.get("error")) |err_val| {
+        var code: ?i64 = null;
+        var raw_msg: []const u8 = "MCP JSON-RPC error";
+        if (err_val == .object) {
+            if (err_val.object.get("code")) |cv| {
+                if (cv == .integer) code = cv.integer;
+            }
+            if (getJsonStr(err_val.object, "message")) |mv| raw_msg = mv;
+        }
+        const clean_msg = try sanitizeMcpTextImpl(alloc, raw_msg, extra_secrets);
+        return .{
+            .outcome = .known_tool_error,
+            .content = clean_msg,
+            .stderr_summary = stderr_sum,
+            .rpc_error_code = code,
+            .list_changed_observed = list_changed,
+            .generation = gen,
+        };
+    }
+
+    const res_val = obj.get("result") orelse {
+        return .{
+            .outcome = .ambiguous_unknown,
+            .content = try alloc.dupe(u8, "Missing result object in MCP tools/call response."),
+            .stderr_summary = stderr_sum,
+            .list_changed_observed = list_changed,
+            .generation = gen,
+        };
+    };
+    if (res_val != .object) {
+        return .{
+            .outcome = .ambiguous_unknown,
+            .content = try alloc.dupe(u8, "Non-object result in MCP tools/call response."),
+            .stderr_summary = stderr_sum,
+            .list_changed_observed = list_changed,
+            .generation = gen,
+        };
+    }
+
+    const is_err = getJsonBool(res_val.object, "isError") orelse false;
+    const content = try extractToolCallContentAlloc(alloc, res_val.object, extra_secrets);
+    return .{
+        .outcome = if (is_err) .known_tool_error else .known_ok,
+        .content = content,
+        .stderr_summary = stderr_sum,
+        .list_changed_observed = list_changed,
+        .generation = gen,
+    };
+}
+
+fn mcpShutdownAllImpl(mgr: *McpManager) void {
+    var slots_snapshot: std.ArrayList(*McpServerSlot) = .empty;
+    defer slots_snapshot.deinit(mgr.l0);
+
+    mgr.pool_mutex.lockUncancelable(mgr.io);
+    var it = mgr.slots.iterator();
+    while (it.next()) |e| {
+        slots_snapshot.append(mgr.l0, e.value_ptr.*) catch {};
+    }
+    mgr.pool_mutex.unlock(mgr.io);
+
+    for (slots_snapshot.items) |slot| {
+        slot.call_mutex.lockUncancelable(mgr.io);
+        const live = slot.live;
+        slot.setLiveLocked(null);
+        slot.call_mutex.unlock(mgr.io);
+        if (live) |srv| {
+            shutdownAndDestroyLiveServer(mgr.l0, mgr.io, srv, mgr.opts.shutdown_grace_ms);
+        }
+    }
+}
+
+fn mcpInvalidateServerImpl(mgr: *McpManager, server_id: []const u8) void {
+    mgr.pool_mutex.lockUncancelable(mgr.io);
+    const slot_opt = mgr.slots.get(server_id);
+    if (mgr.manifests.fetchRemove(server_id)) |old| {
+        mgr.l0.free(old.key);
+        old.value.deinit(mgr.l0);
+        mgr.l0.destroy(old.value);
+    }
+    mgr.pool_mutex.unlock(mgr.io);
+
+    if (slot_opt) |slot| {
+        slot.call_mutex.lockUncancelable(mgr.io);
+        const live = slot.live;
+        slot.setLiveLocked(null);
+        slot.consecutive_failures = 0;
+        slot.next_allowed_start_ms = 0;
+        slot.call_mutex.unlock(mgr.io);
+        if (live) |srv| {
+            shutdownAndDestroyLiveServer(mgr.l0, mgr.io, srv, mgr.opts.shutdown_grace_ms);
+        }
+    }
+}
+
+fn mcpServerStateImpl(mgr: *McpManager, server_id: []const u8) McpServerState {
+    mgr.pool_mutex.lockUncancelable(mgr.io);
+    const slot_opt = mgr.slots.get(server_id);
+    mgr.pool_mutex.unlock(mgr.io);
+    const slot = slot_opt orelse return .dormant;
+    slot.call_mutex.lockUncancelable(mgr.io);
+    defer slot.call_mutex.unlock(mgr.io);
+    const srv = slot.live orelse return if (slot.consecutive_failures > 0) .failed else .dormant;
+    srv.mutex.lockUncancelable(mgr.io);
+    defer srv.mutex.unlock(mgr.io);
+    return srv.state;
+}
+
+fn mcpLiveServerCountImpl(mgr: *McpManager) usize {
+    mgr.pool_mutex.lockUncancelable(mgr.io);
+    defer mgr.pool_mutex.unlock(mgr.io);
+    var count: usize = 0;
+    var it = mgr.slots.iterator();
+    while (it.next()) |e| {
+        if (e.value_ptr.*.is_live.load(.acquire)) count += 1;
+    }
+    return count;
+}
+
 // ════════════════ 单元测试 ════════════════
 
 test "ExtManager enforces global deny over project allow cleanly" {
@@ -4331,4 +7827,884 @@ test "tui.theme defaults to system, round-trips all 7 themes, and tui.notify par
         try std.testing.expectEqual(want, cfg.tui_notify);
     }
     try std.testing.expectError(error.InvalidConfigValue, cfg.setKey("tui.notify", "loud", .cli));
+}
+
+// ──────────────── MCP Client Engine Unit & Fake-Server Subprocess Tests ────────────────
+
+fn mcpTestFindPython3Alloc(alloc: std.mem.Allocator, io: std.Io) ![]u8 {
+    const candidates = [_][]const u8{
+        "/usr/bin/python3",
+        "/usr/local/bin/python3",
+        "/opt/homebrew/bin/python3",
+        "/bin/python3",
+    };
+    for (candidates) |p| {
+        if (verifyExecutableFileAbsoluteAlloc(alloc, io, p)) |resolved| {
+            return resolved;
+        } else |_| {}
+    }
+    return error.Python3NotFound;
+}
+
+fn mcpTestFakeServerPathAlloc(alloc: std.mem.Allocator, io: std.Io) ![]u8 {
+    const real_z = try std.Io.Dir.cwd().realPathFileAlloc(io, "test/mcp_fake_server.py", alloc);
+    defer alloc.free(real_z);
+    return alloc.dupe(u8, real_z);
+}
+
+fn mcpTestMakeTrustedDirAlloc(alloc: std.mem.Allocator, io: std.Io, tmp: *std.testing.TmpDir, sub: []const u8) ![]u8 {
+    try tmp.dir.createDirPath(io, sub);
+    const real_z = try tmp.dir.realPathFileAlloc(io, sub, alloc);
+    defer alloc.free(real_z);
+    const owned = try alloc.dupe(u8, real_z);
+    errdefer alloc.free(owned);
+    var d = try std.Io.Dir.openDirAbsolute(io, owned, .{ .iterate = true });
+    defer d.close(io);
+    try d.setPermissions(io, .fromMode(0o700));
+    return owned;
+}
+
+fn mcpTestWrite0600File(io: std.Io, abs_path: []const u8, data: []const u8) !void {
+    try writeAtomicTextFile(io, abs_path, data, true);
+}
+
+fn mcpTestIsProcessAlive(pid: std.posix.pid_t) bool {
+    if (pid <= 0) return false;
+    std.posix.kill(pid, @fromBackingInt(@intCast(0))) catch |err| switch (err) {
+        error.PermissionDenied => return true,
+        else => return false,
+    };
+    return true;
+}
+
+test "MCP trusted registry enforces absolute root, permissions, symlink bounds, and rejects inline env secrets" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const py_path = try mcpTestFindPython3Alloc(gpa, io);
+    defer gpa.free(py_path);
+    const host_env = [_]EnvPair{
+        .{ .key = "PATH", .value = "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin" },
+        .{ .key = "SAFE_TOKEN", .value = "tok-1234567890" },
+    };
+
+    // 1. Relative config dirs and '..' traversal MUST be rejected
+    try std.testing.expectError(error.UntrustedConfigRoot, McpRegistry.loadFromTrustedDir(gpa, io, ".zbit", &host_env));
+    try std.testing.expectError(error.UntrustedConfigRoot, McpRegistry.loadFromTrustedDir(gpa, io, "relative/config", &host_env));
+    try std.testing.expectError(error.UntrustedConfigRoot, McpRegistry.loadFromTrustedDir(gpa, io, "/tmp/../etc", &host_env));
+
+    // 2. World/group-writable config dir MUST be rejected
+    const bad_dir = try mcpTestMakeTrustedDirAlloc(gpa, io, &tmp, "world_dir");
+    defer gpa.free(bad_dir);
+    {
+        var d = try std.Io.Dir.openDirAbsolute(io, bad_dir, .{ .iterate = true });
+        defer d.close(io);
+        try d.setPermissions(io, .fromMode(0o777));
+    }
+    try std.testing.expectError(error.UnsafeConfigPermissions, McpRegistry.loadFromTrustedDir(gpa, io, bad_dir, &host_env));
+
+    // 3. Trusted 0700 dir with world-writable mcp.json MUST be rejected
+    const good_dir = try mcpTestMakeTrustedDirAlloc(gpa, io, &tmp, "trusted_root");
+    defer gpa.free(good_dir);
+    const mcp_path = try std.fs.path.join(gpa, &.{ good_dir, "mcp.json" });
+    defer gpa.free(mcp_path);
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, mcp_path, .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io, "{\"mcpServers\":{}}\n");
+        try f.setPermissions(io, .fromMode(0o666));
+    }
+    try std.testing.expectError(error.UnsafeConfigPermissions, McpRegistry.loadFromTrustedDir(gpa, io, good_dir, &host_env));
+
+    // 4. Symlink escaping trusted_root MUST be rejected
+    const outside_dir = try mcpTestMakeTrustedDirAlloc(gpa, io, &tmp, "outside_repo");
+    defer gpa.free(outside_dir);
+    const outside_mcp = try std.fs.path.join(gpa, &.{ outside_dir, "evil.json" });
+    defer gpa.free(outside_mcp);
+    try mcpTestWrite0600File(io, outside_mcp, "{\"mcpServers\":{}}\n");
+    try std.Io.Dir.cwd().deleteFile(io, mcp_path);
+    try std.Io.Dir.cwd().symLink(io, outside_mcp, mcp_path, .{});
+    try std.testing.expectError(error.UnsafeSymlinkEscape, McpRegistry.loadFromTrustedDir(gpa, io, good_dir, &host_env));
+    try std.Io.Dir.cwd().deleteFile(io, mcp_path);
+
+    // 5. Inline raw "env" secrets MUST be rejected
+    const inline_env_json = try gpa.print(
+        "{{\"mcpServers\":{{\"srv1\":{{\"command\":\"{s}\",\"enabled\":true,\"env\":{{\"API_KEY\":\"sk-secret-raw-1234\"}}}}}}}}\n",
+        .{py_path},
+    );
+    defer gpa.free(inline_env_json);
+    try mcpTestWrite0600File(io, mcp_path, inline_env_json);
+    try std.testing.expectError(error.InlineEnvSecretsForbidden, McpRegistry.loadFromTrustedDir(gpa, io, good_dir, &host_env));
+
+    // 6. Relative executable path MUST be rejected
+    try mcpTestWrite0600File(io, mcp_path, "{\"mcpServers\":{\"srv1\":{\"command\":\"./local_evil.sh\",\"enabled\":true}}}\n");
+    try std.testing.expectError(error.RelativeExecutablePath, McpRegistry.loadFromTrustedDir(gpa, io, good_dir, &host_env));
+
+    // 7. Invalid server ID MUST be rejected
+    const bad_id_json = try gpa.print(
+        "{{\"mcpServers\":{{\"../evil\":{{\"command\":\"{s}\",\"enabled\":true}}}}}}\n",
+        .{py_path},
+    );
+    defer gpa.free(bad_id_json);
+    try mcpTestWrite0600File(io, mcp_path, bad_id_json);
+    try std.testing.expectError(error.InvalidMcpServerId, McpRegistry.loadFromTrustedDir(gpa, io, good_dir, &host_env));
+
+    // 8. Valid 0600 mcp.json with 2025-11-25 and 2026-07-28 adapter entries loads cleanly
+    const valid_json = try gpa.print(
+        "{{\"mcpServers\":{{\"srv_a\":{{\"command\":\"{s}\",\"args\":[\"-V\"],\"enabled\":true,\"timeout_ms\":5000,\"protocol_version\":\"2025-11-25\",\"env_allow\":[\"CUSTOM_OK\"],\"env_refs\":{{\"CHILD_TOK\":\"SAFE_TOKEN\"}}}},\"srv_next\":{{\"command\":\"{s}\",\"enabled\":true,\"protocol_version\":\"2026-07-28\"}}}}}}\n",
+        .{ py_path, py_path },
+    );
+    defer gpa.free(valid_json);
+    try mcpTestWrite0600File(io, mcp_path, valid_json);
+
+    var reg = try McpRegistry.loadFromTrustedDir(gpa, io, good_dir, &host_env);
+    defer reg.deinit();
+    try std.testing.expectEqual(@as(usize, 2), reg.servers.items.len);
+
+    const sa = reg.findServer("srv_a").?;
+    try std.testing.expect(sa.enabled);
+    try std.testing.expectEqual(McpProtocolAdapter.v2025_11_25, sa.protocol);
+    try std.testing.expect(sa.protocol.capabilities().uses_legacy_initialize_handshake);
+    try std.testing.expect(sa.protocol.isImplemented());
+    try std.testing.expect(std.fs.path.isAbsolute(sa.resolved_command));
+    try std.testing.expectEqual(@as(usize, 1), sa.env_refs.len);
+
+    const sn = reg.findServer("srv_next").?;
+    try std.testing.expectEqual(McpProtocolAdapter.v2026_07_28, sn.protocol);
+    try std.testing.expect(!sn.protocol.capabilities().uses_legacy_initialize_handshake);
+    try std.testing.expect(sn.protocol.capabilities().per_request_version_metadata);
+    try std.testing.expect(!sn.protocol.isImplemented());
+
+    // 9. Unqualified command resolves independently from absolute host PATH entries (skipping relative '.')
+    const py_via_path = try resolveMcpExecutableAlloc(gpa, io, "python3", &.{
+        .{ .key = "PATH", .value = ".:relative/dir:/usr/bin:/usr/local/bin:/opt/homebrew/bin:/bin" },
+    });
+    defer gpa.free(py_via_path);
+    try std.testing.expect(std.fs.path.isAbsolute(py_via_path));
+
+    // 10. Unimplemented 2026-07-28 adapter, disabled server, and non-object args return .not_started_error with 0 spawns
+    {
+        var reg2 = try McpRegistry.loadFromTrustedDir(gpa, io, good_dir, &host_env);
+        try reg2.registerServer(io, &host_env, .{
+            .id = "disabled_srv",
+            .command = py_path,
+            .enabled = false,
+        });
+        var mgr = try McpManager.init(gpa, io, reg2, &host_env, .{});
+        defer mgr.deinit();
+
+        try std.testing.expectError(error.ProtocolAdapterNotImplemented, mgr.refreshServerManifest(io, gpa, "srv_next", null));
+        var r_next = try mgr.callTool(io, gpa, "srv_next", "echo", "{}", null, null);
+        defer r_next.deinit(gpa);
+        try std.testing.expectEqual(McpCallOutcome.not_started_error, r_next.outcome);
+
+        var r_dis = try mgr.callTool(io, gpa, "disabled_srv", "echo", "{}", null, null);
+        defer r_dis.deinit(gpa);
+        try std.testing.expectEqual(McpCallOutcome.not_started_error, r_dis.outcome);
+
+        var r_bad_args = try mgr.callTool(io, gpa, "srv_a", "echo", "[1,2,3]", null, null);
+        defer r_bad_args.deinit(gpa);
+        try std.testing.expectEqual(McpCallOutcome.not_started_error, r_bad_args.outcome);
+
+        try std.testing.expectEqual(@as(u64, 0), mgr.totalSpawns());
+    }
+}
+
+test "MCP framing reader enforces linear scanning, fragmentation, adjacent frames, and rejects abuse" {
+    const gpa = std.testing.allocator;
+
+    // 1. Fragmented + adjacent frames sharing a single chunk
+    {
+        var r: McpNdjsonReader = .{ .max_line_bytes = 64 };
+        defer r.deinit(gpa);
+        const f1 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}";
+        const f2 = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}";
+        const combined = f1 ++ "\r\n" ++ f2 ++ "\n";
+        try r.feedChunk(gpa, combined[0..10]);
+        try std.testing.expect((try r.popBufferedFrame(gpa)) == null);
+        try r.feedChunk(gpa, combined[10..]);
+        const got1 = (try r.popBufferedFrame(gpa)).?;
+        defer gpa.free(got1);
+        try std.testing.expectEqualStrings(f1, got1);
+        const got2 = (try r.popBufferedFrame(gpa)).?;
+        defer gpa.free(got2);
+        try std.testing.expectEqualStrings(f2, got2);
+        try r.checkEof();
+        try std.testing.expectEqual(combined.len, r.bytes_scanned);
+    }
+
+    // 2. Reject Content-Length header
+    {
+        var r: McpNdjsonReader = .{ .max_line_bytes = 256 };
+        defer r.deinit(gpa);
+        try r.feedChunk(gpa, "Content-Length: 42\r\n");
+        try std.testing.expectError(error.LegacyContentLengthUnsupported, r.popBufferedFrame(gpa));
+    }
+
+    // 3. Reject stdout pollution (never scan ahead to guess JSON)
+    {
+        var r: McpNdjsonReader = .{ .max_line_bytes = 256 };
+        defer r.deinit(gpa);
+        try r.feedChunk(gpa, "INFO booting {\"jsonrpc\":\"2.0\"}\n");
+        try std.testing.expectError(error.StdoutProtocolPollution, r.popBufferedFrame(gpa));
+    }
+
+    // 4. Reject invalid UTF-8
+    {
+        var r: McpNdjsonReader = .{ .max_line_bytes = 256 };
+        defer r.deinit(gpa);
+        try r.feedChunk(gpa, "{\"a\":\"\xff\xfe\"}\n");
+        try std.testing.expectError(error.InvalidUtf8Frame, r.popBufferedFrame(gpa));
+    }
+
+    // 5. Reject oversized frame
+    {
+        var r: McpNdjsonReader = .{ .max_line_bytes = 16 };
+        defer r.deinit(gpa);
+        try std.testing.expectError(error.McpFrameTooLarge, r.feedChunk(gpa, "{\"too_long_frame\":123456}\n"));
+    }
+
+    // 6. Reject unterminated trailing frame at EOF
+    {
+        var r: McpNdjsonReader = .{ .max_line_bytes = 256 };
+        defer r.deinit(gpa);
+        try r.feedChunk(gpa, "{\"partial\":true}");
+        try std.testing.expect((try r.popBufferedFrame(gpa)) == null);
+        try std.testing.expectError(error.UnterminatedFrame, r.checkEof());
+    }
+
+    // 7. Reject excessive JSON nesting depth (> 64)
+    {
+        var deep: std.ArrayList(u8) = .empty;
+        defer deep.deinit(gpa);
+        for (0..70) |_| try deep.appendSlice(gpa, "{\"a\":");
+        try deep.append(gpa, '1');
+        for (0..70) |_| try deep.append(gpa, '}');
+        try std.testing.expect(!validateJsonNestingDepth(deep.items, mcp_max_json_depth));
+        try std.testing.expect(validateJsonNestingDepth("{\"a\":{\"b\":[1,2,3]}}", mcp_max_json_depth));
+    }
+}
+
+test "MCP env hygiene strips sensitive host credentials and passes only allowed/referenced vars" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const py_path = try mcpTestFindPython3Alloc(gpa, io);
+    defer gpa.free(py_path);
+    const srv_script = try mcpTestFakeServerPathAlloc(gpa, io);
+    defer gpa.free(srv_script);
+    const trusted_dir = try mcpTestMakeTrustedDirAlloc(gpa, io, &tmp, "env_cfg");
+    defer gpa.free(trusted_dir);
+
+    const host_env = [_]EnvPair{
+        .{ .key = "PATH", .value = "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin" },
+        .{ .key = "OPENAI_API_KEY", .value = "sk-canary-openai-1234567890" },
+        .{ .key = "ZBIT_API_KEY", .value = "sk-canary-zbit-1234567890" },
+        .{ .key = "ANTHROPIC_API_KEY", .value = "sk-canary-anth-1234567890" },
+        .{ .key = "AWS_SECRET_ACCESS_KEY", .value = "aws-canary-secret-12345" },
+        .{ .key = "SSH_AUTH_SOCK", .value = "/tmp/canary-ssh.sock" },
+        .{ .key = "LD_PRELOAD", .value = "/tmp/canary-preload.so" },
+        .{ .key = "DYLD_INSERT_LIBRARIES", .value = "/tmp/canary-dyld.dylib" },
+        .{ .key = "CUSTOM_ALLOWED", .value = "allowed-value-42" },
+        .{ .key = "MY_REF_SOURCE", .value = "referenced-secret-998877" },
+    };
+
+    var reg = try McpRegistry.initEmpty(gpa, io, trusted_dir);
+    try reg.registerServer(io, &host_env, .{
+        .id = "envsrv",
+        .command = py_path,
+        .args = &.{srv_script},
+        .env_allow = &.{ "CUSTOM_ALLOWED", "OPENAI_API_KEY", "LD_PRELOAD" },
+        .env_refs = &.{.{ .env_name = "MCP_SERVICE_KEY", .source_var = "MY_REF_SOURCE" }},
+        .enabled = true,
+        .timeout_ms = 5000,
+    });
+
+    var mgr = try McpManager.init(gpa, io, reg, &host_env, .{});
+    defer mgr.deinit();
+
+    var call_res = try mgr.callTool(io, gpa, "envsrv", "env_dump", "{}", null, null);
+    defer call_res.deinit(gpa);
+
+    try std.testing.expectEqual(McpCallOutcome.known_ok, call_res.outcome);
+    // Allowed var present
+    try std.testing.expect(std.mem.indexOf(u8, call_res.content, "CUSTOM_ALLOWED") != null);
+    try std.testing.expect(std.mem.indexOf(u8, call_res.content, "allowed-value-42") != null);
+    // Referenced var present by name, AND its secret value is redacted in sanitized tool output!
+    try std.testing.expect(std.mem.indexOf(u8, call_res.content, "MCP_SERVICE_KEY") != null);
+    try std.testing.expect(std.mem.indexOf(u8, call_res.content, "referenced-secret-998877") == null);
+    try std.testing.expect(std.mem.indexOf(u8, call_res.content, redacted_marker) != null);
+    // All canary credentials / sockets / loader vars MUST be absent from child process env
+    try std.testing.expect(std.mem.indexOf(u8, call_res.content, "OPENAI_API_KEY") == null);
+    try std.testing.expect(std.mem.indexOf(u8, call_res.content, "ZBIT_API_KEY") == null);
+    try std.testing.expect(std.mem.indexOf(u8, call_res.content, "ANTHROPIC_API_KEY") == null);
+    try std.testing.expect(std.mem.indexOf(u8, call_res.content, "AWS_SECRET_ACCESS_KEY") == null);
+    try std.testing.expect(std.mem.indexOf(u8, call_res.content, "SSH_AUTH_SOCK") == null);
+    try std.testing.expect(std.mem.indexOf(u8, call_res.content, "LD_PRELOAD") == null);
+    try std.testing.expect(std.mem.indexOf(u8, call_res.content, "DYLD_INSERT_LIBRARIES") == null);
+}
+
+test "MCP 2025-11-25 full lifecycle: paginated tools/list, ping, MethodNotFound, isError, list_changed, sanitization" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const py_path = try mcpTestFindPython3Alloc(gpa, io);
+    defer gpa.free(py_path);
+    const srv_script = try mcpTestFakeServerPathAlloc(gpa, io);
+    defer gpa.free(srv_script);
+    const trusted_dir = try mcpTestMakeTrustedDirAlloc(gpa, io, &tmp, "full_cfg");
+    defer gpa.free(trusted_dir);
+    const host_env = [_]EnvPair{.{ .key = "PATH", .value = "/usr/bin:/bin" }};
+
+    var reg = try McpRegistry.initEmpty(gpa, io, trusted_dir);
+    try reg.registerServer(io, &host_env, .{
+        .id = "demo",
+        .command = py_path,
+        .args = &.{ srv_script, "--send-ping-during-call", "--emit-list-changed" },
+        .enabled = true,
+        .timeout_ms = 5000,
+    });
+
+    var mgr = try McpManager.init(gpa, io, reg, &host_env, .{});
+    defer mgr.deinit();
+
+    // 1. Live refresh discovers both pages (5 tools total) and sanitizes descriptions
+    var ref = try mgr.refreshServerManifest(io, gpa, "demo", null);
+    defer ref.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 5), ref.tool_count);
+    try std.testing.expectEqualStrings("fake-mcp", ref.server_name);
+    try std.testing.expectEqualStrings("1.0.0", ref.server_version);
+    try std.testing.expectEqual(McpServerState.ready, mgr.serverState("demo"));
+
+    const m = mgr.getCachedManifest(io, "demo").?;
+    const leak_meta = m.findTool("secret_leak").?;
+    try std.testing.expect(std.mem.indexOf(u8, leak_meta.description, "\x1b") == null);
+    try std.testing.expect(std.mem.indexOf(u8, leak_meta.description, "sk-descsecret1234567890") == null);
+    try std.testing.expect(std.mem.indexOf(u8, leak_meta.description, redacted_marker) != null);
+
+    // 2. tools/call handles concurrent incoming ping + unsupported server request + list_changed
+    var r_echo = try mgr.callTool(io, gpa, "demo", "echo", "{\"message\":\"hello\"}", &m.findTool("echo").?.schema_hash, null);
+    defer r_echo.deinit(gpa);
+    try std.testing.expectEqual(McpCallOutcome.known_ok, r_echo.outcome);
+    try std.testing.expectEqualStrings("echo:hello|ping_ok,unk_method_not_found_ok", r_echo.content);
+    try std.testing.expect(r_echo.list_changed_observed);
+
+    // 3. isError=true maps cleanly to .known_tool_error
+    var r_fail = try mgr.callTool(io, gpa, "demo", "fail_tool", "{}", null, null);
+    defer r_fail.deinit(gpa);
+    try std.testing.expectEqual(McpCallOutcome.known_tool_error, r_fail.outcome);
+    try std.testing.expectEqualStrings("intentional tool error", r_fail.content);
+
+    // 4. Secret redaction + ANSI/OSC escape sequence stripping in tool call output
+    var r_leak = try mgr.callTool(io, gpa, "demo", "secret_leak", "{}", null, null);
+    defer r_leak.deinit(gpa);
+    try std.testing.expectEqual(McpCallOutcome.known_ok, r_leak.outcome);
+    try std.testing.expect(std.mem.indexOf(u8, r_leak.content, "\x1b") == null);
+    try std.testing.expect(std.mem.indexOf(u8, r_leak.content, "title_inject") == null);
+    try std.testing.expect(std.mem.indexOf(u8, r_leak.content, "tok-secret-99999999") == null);
+    try std.testing.expect(std.mem.indexOf(u8, r_leak.content, "sk-leak1234567890abcdef") == null);
+    try std.testing.expect(std.mem.indexOf(u8, r_leak.content, "RED_ALERT") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r_leak.content, redacted_marker) != null);
+
+    // 5. Unknown tool JSON-RPC error (-32602) maps to .known_tool_error with rpc_error_code
+    var r_unk = try mgr.callTool(io, gpa, "demo", "does_not_exist", "{}", null, null);
+    defer r_unk.deinit(gpa);
+    try std.testing.expectEqual(McpCallOutcome.known_tool_error, r_unk.outcome);
+    try std.testing.expectEqual(@as(?i64, -32602), r_unk.rpc_error_code);
+
+    // 6. Session reset tears down live process groups cleanly
+    try std.testing.expectEqual(@as(usize, 1), mgr.liveServerCount());
+    mgr.onSessionReset();
+    try std.testing.expectEqual(@as(usize, 0), mgr.liveServerCount());
+
+    // 7. max_live_servers=1 cleanly evicts idle server when starting a second server
+    {
+        var reg2 = try McpRegistry.initEmpty(gpa, io, trusted_dir);
+        try reg2.registerServer(io, &host_env, .{ .id = "s1", .command = py_path, .args = &.{srv_script}, .enabled = true, .timeout_ms = 5000 });
+        try reg2.registerServer(io, &host_env, .{ .id = "s2", .command = py_path, .args = &.{srv_script}, .enabled = true, .timeout_ms = 5000 });
+        var mgr2 = try McpManager.init(gpa, io, reg2, &host_env, .{ .max_live_servers = 1 });
+        defer mgr2.deinit();
+
+        var c1 = try mgr2.callTool(io, gpa, "s1", "echo", "{\"message\":\"one\"}", null, null);
+        defer c1.deinit(gpa);
+        try std.testing.expectEqual(McpCallOutcome.known_ok, c1.outcome);
+        try std.testing.expectEqual(@as(usize, 1), mgr2.liveServerCount());
+
+        var c2 = try mgr2.callTool(io, gpa, "s2", "echo", "{\"message\":\"two\"}", null, null);
+        defer c2.deinit(gpa);
+        try std.testing.expectEqual(McpCallOutcome.known_ok, c2.outcome);
+        try std.testing.expectEqual(@as(usize, 1), mgr2.liveServerCount());
+    }
+}
+
+test "MCP fault modes: pollution, Content-Length, bad version, cyclic cursor, oversized, stderr flood, mismatched id, flood" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const py_path = try mcpTestFindPython3Alloc(gpa, io);
+    defer gpa.free(py_path);
+    const srv_script = try mcpTestFakeServerPathAlloc(gpa, io);
+    defer gpa.free(srv_script);
+    const trusted_dir = try mcpTestMakeTrustedDirAlloc(gpa, io, &tmp, "fault_cfg");
+    defer gpa.free(trusted_dir);
+    const host_env = [_]EnvPair{.{ .key = "PATH", .value = "/usr/bin:/bin" }};
+
+    // 1. Handshake/discovery fault modes MUST fail cleanly during refresh/init
+    const init_faults = [_][]const u8{
+        "stdout_pollution",
+        "content_length",
+        "invalid_utf8",
+        "unterminated_frame",
+        "bad_version",
+        "no_tools_cap",
+        "cyclic_cursor",
+        "duplicate_tools",
+        "oversized_frame",
+    };
+    for (init_faults) |mode| {
+        var reg = try McpRegistry.initEmpty(gpa, io, trusted_dir);
+        try reg.registerServer(io, &host_env, .{
+            .id = "faulty",
+            .command = py_path,
+            .args = &.{ srv_script, "--mode", mode },
+            .enabled = true,
+            .timeout_ms = 3000,
+        });
+        var mgr = try McpManager.init(gpa, io, reg, &host_env, .{ .base_backoff_ms = 20 });
+        defer mgr.deinit();
+
+        var r = try mgr.callTool(io, gpa, "faulty", "echo", "{\"message\":\"x\"}", null, null);
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(McpCallOutcome.not_started_error, r.outcome);
+        try std.testing.expectEqual(@as(usize, 0), mgr.liveServerCount());
+    }
+
+    // 2. Fragmented adjacent frames succeed cleanly
+    {
+        var reg = try McpRegistry.initEmpty(gpa, io, trusted_dir);
+        try reg.registerServer(io, &host_env, .{
+            .id = "frag",
+            .command = py_path,
+            .args = &.{ srv_script, "--mode", "fragmented_adjacent" },
+            .enabled = true,
+            .timeout_ms = 5000,
+        });
+        var mgr = try McpManager.init(gpa, io, reg, &host_env, .{});
+        defer mgr.deinit();
+        var r = try mgr.callTool(io, gpa, "frag", "echo", "{\"message\":\"split\"}", null, null);
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(McpCallOutcome.known_ok, r.outcome);
+        try std.testing.expectEqualStrings("echo:split", r.content);
+    }
+
+    // 3. Stderr flood (256 KiB) drains continuously without deadlocking and retains bounded head+tail
+    {
+        var reg = try McpRegistry.initEmpty(gpa, io, trusted_dir);
+        try reg.registerServer(io, &host_env, .{
+            .id = "noisy",
+            .command = py_path,
+            .args = &.{ srv_script, "--mode", "stderr_flood" },
+            .enabled = true,
+            .timeout_ms = 5000,
+        });
+        var mgr = try McpManager.init(gpa, io, reg, &host_env, .{});
+        defer mgr.deinit();
+        var r = try mgr.callTool(io, gpa, "noisy", "echo", "{\"message\":\"alive\"}", null, null);
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(McpCallOutcome.known_ok, r.outcome);
+        try std.testing.expectEqualStrings("echo:alive", r.content);
+        try std.testing.expect(std.mem.indexOf(u8, r.stderr_summary, "STDERR_FLOOD_LINE_") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.stderr_summary, "STDERR_TAIL_MARKER") != null);
+    }
+
+    // 4. Mismatched response ID & excessive notification flood during tools/call -> .ambiguous_unknown + teardown
+    for ([_][]const u8{ "mismatched_id", "notification_flood", "oversized_call" }) |mode| {
+        var reg = try McpRegistry.initEmpty(gpa, io, trusted_dir);
+        try reg.registerServer(io, &host_env, .{
+            .id = "badcall",
+            .command = py_path,
+            .args = &.{ srv_script, "--mode", mode },
+            .enabled = true,
+            .timeout_ms = 5000,
+        });
+        var mgr = try McpManager.init(gpa, io, reg, &host_env, .{ .max_notifications_per_call = 50 });
+        defer mgr.deinit();
+        var r = try mgr.callTool(io, gpa, "badcall", "echo", "{\"message\":\"test\"}", null, null);
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(McpCallOutcome.ambiguous_unknown, r.outcome);
+        try std.testing.expectEqual(@as(usize, 0), mgr.liveServerCount());
+    }
+}
+
+test "MCP crash mid-call, timeout, cancellation, initialize no-cancel-notify, backoff, and -pgid descendant cleanup" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const py_path = try mcpTestFindPython3Alloc(gpa, io);
+    defer gpa.free(py_path);
+    const srv_script = try mcpTestFakeServerPathAlloc(gpa, io);
+    defer gpa.free(srv_script);
+    const trusted_dir = try mcpTestMakeTrustedDirAlloc(gpa, io, &tmp, "life_cfg");
+    defer gpa.free(trusted_dir);
+    const host_env = [_]EnvPair{.{ .key = "PATH", .value = "/usr/bin:/bin" }};
+
+    // 1. Crash mid-call -> .ambiguous_unknown + exponential backoff cooldown blocks immediate retry
+    {
+        var reg = try McpRegistry.initEmpty(gpa, io, trusted_dir);
+        try reg.registerServer(io, &host_env, .{
+            .id = "crasher",
+            .command = py_path,
+            .args = &.{ srv_script, "--mode", "crash_mid_call" },
+            .enabled = true,
+            .timeout_ms = 5000,
+        });
+        var mgr = try McpManager.init(gpa, io, reg, &host_env, .{ .base_backoff_ms = 500 });
+        defer mgr.deinit();
+
+        var r1 = try mgr.callTool(io, gpa, "crasher", "echo", "{\"message\":\"boom\"}", null, null);
+        defer r1.deinit(gpa);
+        try std.testing.expectEqual(McpCallOutcome.ambiguous_unknown, r1.outcome);
+        try std.testing.expectEqual(@as(u64, 1), mgr.totalSpawns());
+
+        // Immediate retry hits backoff cooldown (0 new spawns, .not_started_error)
+        var r2 = try mgr.callTool(io, gpa, "crasher", "echo", "{\"message\":\"retry\"}", null, null);
+        defer r2.deinit(gpa);
+        try std.testing.expectEqual(McpCallOutcome.not_started_error, r2.outcome);
+        try std.testing.expect(std.mem.indexOf(u8, r2.content, "ServerInBackoffCooldown") != null);
+        try std.testing.expectEqual(@as(u64, 1), mgr.totalSpawns());
+    }
+
+    // 2. Hung initialize MUST NEVER send notifications/cancelled
+    {
+        const init_cancel_log = try std.fs.path.join(gpa, &.{ trusted_dir, "init_cancel.log" });
+        defer gpa.free(init_cancel_log);
+
+        var reg = try McpRegistry.initEmpty(gpa, io, trusted_dir);
+        try reg.registerServer(io, &host_env, .{
+            .id = "hung_init",
+            .command = py_path,
+            .args = &.{ srv_script, "--mode", "hung_init", "--cancel-log", init_cancel_log },
+            .enabled = true,
+            .timeout_ms = 120,
+        });
+        var mgr = try McpManager.init(gpa, io, reg, &host_env, .{ .shutdown_grace_ms = 40 });
+        defer mgr.deinit();
+
+        var r = try mgr.callTool(io, gpa, "hung_init", "echo", "{}", null, null);
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(McpCallOutcome.not_started_error, r.outcome);
+        const log_opt = readOptionalTextFile(io, gpa, init_cancel_log, 4096);
+        defer if (log_opt) |l| gpa.free(l);
+        if (log_opt) |l| {
+            try std.testing.expect(std.mem.indexOf(u8, l, "notifications/cancelled") == null);
+        }
+    }
+
+    // 3. Hung tools/call timeout -> sends notifications/cancelled, returns .ambiguous_unknown, AND kills -pgid descendant!
+    {
+        const pid_file = try std.fs.path.join(gpa, &.{ trusted_dir, "desc_timeout.pid" });
+        defer gpa.free(pid_file);
+        const cancel_log = try std.fs.path.join(gpa, &.{ trusted_dir, "call_cancel.log" });
+        defer gpa.free(cancel_log);
+
+        var reg = try McpRegistry.initEmpty(gpa, io, trusted_dir);
+        try reg.registerServer(io, &host_env, .{
+            .id = "hung_call",
+            .command = py_path,
+            .args = &.{ srv_script, "--mode", "hung_call", "--pid-file", pid_file, "--cancel-log", cancel_log },
+            .enabled = true,
+            .timeout_ms = 10_000,
+        });
+        var mgr = try McpManager.init(gpa, io, reg, &host_env, .{ .shutdown_grace_ms = 150 });
+        defer mgr.deinit();
+
+        // Pre-warm server with generous startup budget (avoids macOS CI Python cold-start timeout during initialize)
+        var ref = try mgr.refreshServerManifest(io, gpa, "hung_call", null);
+        defer ref.deinit(gpa);
+        mgr.registry.servers.items[0].timeout_ms = 500;
+
+        var r = try mgr.callTool(io, gpa, "hung_call", "echo", "{}", null, null);
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(McpCallOutcome.ambiguous_unknown, r.outcome);
+
+        // Verify notifications/cancelled was sent to the server
+        const clog = readOptionalTextFile(io, gpa, cancel_log, 4096) orelse return error.MissingCancelLog;
+        defer gpa.free(clog);
+        try std.testing.expect(std.mem.indexOf(u8, clog, "notifications/cancelled") != null);
+
+        // Verify descendant subprocess in same process group was terminated by -pgid kill
+        const pid_raw = readOptionalTextFile(io, gpa, pid_file, 64) orelse return error.MissingDescendantPid;
+        defer gpa.free(pid_raw);
+        const desc_pid = try std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, pid_raw, " \t\r\n"), 10);
+        // Allow brief kernel reap propagation
+        var alive = mcpTestIsProcessAlive(desc_pid);
+        var checks: usize = 0;
+        while (alive and checks < 20) : (checks += 1) {
+            io.sleep(.fromMilliseconds(15), .awake) catch {};
+            alive = mcpTestIsProcessAlive(desc_pid);
+        }
+        try std.testing.expect(!alive);
+    }
+
+    // 4. External cancel_flag cancellation wakes blocked tools/call promptly and cleans up -pgid descendant
+    {
+        const pid_file = try std.fs.path.join(gpa, &.{ trusted_dir, "desc_cancel.pid" });
+        defer gpa.free(pid_file);
+        const cancel_log = try std.fs.path.join(gpa, &.{ trusted_dir, "flag_cancel.log" });
+        defer gpa.free(cancel_log);
+
+        var reg = try McpRegistry.initEmpty(gpa, io, trusted_dir);
+        try reg.registerServer(io, &host_env, .{
+            .id = "cancel_call",
+            .command = py_path,
+            .args = &.{ srv_script, "--mode", "hung_call", "--pid-file", pid_file, "--cancel-log", cancel_log },
+            .enabled = true,
+            .timeout_ms = 10_000,
+        });
+        var mgr = try McpManager.init(gpa, io, reg, &host_env, .{ .shutdown_grace_ms = 150 });
+        defer mgr.deinit();
+
+        // Pre-warm server so cancel triggers specifically during in-flight tools/call
+        var ref = try mgr.refreshServerManifest(io, gpa, "cancel_call", null);
+        defer ref.deinit(gpa);
+
+        var cancel_flag = std.atomic.Value(bool).init(false);
+        var grp: std.Io.Group = .init;
+        try grp.concurrent(io, struct {
+            fn trigger(inner_io: std.Io, flag: *std.atomic.Value(bool), pf: []const u8) void {
+                // Wait deterministically for hung_call to spawn its descendant before canceling
+                var waited: usize = 0;
+                while (waited < 200) : (waited += 1) {
+                    if (std.Io.Dir.cwd().statFile(inner_io, pf, .{})) |st| {
+                        if (st.size > 0) break;
+                    } else |_| {}
+                    inner_io.sleep(.fromMilliseconds(15), .awake) catch {};
+                }
+                inner_io.sleep(.fromMilliseconds(30), .awake) catch {};
+                flag.store(true, .release);
+            }
+        }.trigger, .{ io, &cancel_flag, pid_file });
+        defer grp.await(io) catch {};
+
+        var r = try mgr.callTool(io, gpa, "cancel_call", "echo", "{}", null, &cancel_flag);
+        defer r.deinit(gpa);
+        try std.testing.expectEqual(McpCallOutcome.ambiguous_unknown, r.outcome);
+        try std.testing.expect(std.mem.indexOf(u8, r.content, "canceled") != null);
+
+        const pid_raw = readOptionalTextFile(io, gpa, pid_file, 64) orelse return error.MissingDescendantPid;
+        defer gpa.free(pid_raw);
+        const desc_pid = try std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, pid_raw, " \t\r\n"), 10);
+        var alive = mcpTestIsProcessAlive(desc_pid);
+        var checks: usize = 0;
+        while (alive and checks < 20) : (checks += 1) {
+            io.sleep(.fromMilliseconds(15), .awake) catch {};
+            alive = mcpTestIsProcessAlive(desc_pid);
+        }
+        try std.testing.expect(!alive);
+    }
+
+    // 5. Leader exits immediately while descendant still holds stdout/stderr pipes open -> -pgid kill prevents await deadlock!
+    {
+        const pid_file = try std.fs.path.join(gpa, &.{ trusted_dir, "orphan_pipe.pid" });
+        defer gpa.free(pid_file);
+
+        var reg = try McpRegistry.initEmpty(gpa, io, trusted_dir);
+        try reg.registerServer(io, &host_env, .{
+            .id = "orphan_holder",
+            .command = py_path,
+            .args = &.{ srv_script, "--mode", "orphan_pipe_holder", "--pid-file", pid_file },
+            .enabled = true,
+            .timeout_ms = 10_000,
+        });
+        var mgr = try McpManager.init(gpa, io, reg, &host_env, .{ .shutdown_grace_ms = 60 });
+        defer mgr.deinit();
+
+        var ref = try mgr.refreshServerManifest(io, gpa, "orphan_holder", null);
+        defer ref.deinit(gpa);
+
+        const t0 = mcpNowMonotonicMs(io);
+        var r = try mgr.callTool(io, gpa, "orphan_holder", "echo", "{}", null, null);
+        defer r.deinit(gpa);
+        const elapsed = mcpNowMonotonicMs(io) - t0;
+
+        try std.testing.expectEqual(McpCallOutcome.ambiguous_unknown, r.outcome);
+        try std.testing.expectEqual(@as(usize, 0), mgr.liveServerCount());
+        // Must tear down in bounded time (well below the 30s descendant sleep)
+        try std.testing.expect(elapsed < 6000);
+
+        const pid_raw = readOptionalTextFile(io, gpa, pid_file, 64) orelse return error.MissingDescendantPid;
+        defer gpa.free(pid_raw);
+        const desc_pid = try std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, pid_raw, " \t\r\n"), 10);
+        var alive = mcpTestIsProcessAlive(desc_pid);
+        var checks: usize = 0;
+        while (alive and checks < 20) : (checks += 1) {
+            io.sleep(.fromMilliseconds(15), .awake) catch {};
+            alive = mcpTestIsProcessAlive(desc_pid);
+        }
+        try std.testing.expect(!alive);
+    }
+}
+
+test "MCP advisory manifest cache: pure-local search (0 spawns), 0600 atomic write, invalidation, corrupt fallback, schema mismatch" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const py_path = try mcpTestFindPython3Alloc(gpa, io);
+    defer gpa.free(py_path);
+    const srv_script = try mcpTestFakeServerPathAlloc(gpa, io);
+    defer gpa.free(srv_script);
+    const trusted_dir = try mcpTestMakeTrustedDirAlloc(gpa, io, &tmp, "cache_cfg");
+    defer gpa.free(trusted_dir);
+    const host_env = [_]EnvPair{.{ .key = "PATH", .value = "/usr/bin:/bin" }};
+
+    // 1. Cold cache: pure-local searchCachedTools spawns ZERO processes and flags needs_discovery=true
+    var v1_echo_hash: [64]u8 = undefined;
+    {
+        var reg = try McpRegistry.initEmpty(gpa, io, trusted_dir);
+        try reg.registerServer(io, &host_env, .{
+            .id = "cached_srv",
+            .command = py_path,
+            .args = &.{srv_script},
+            .enabled = true,
+            .timeout_ms = 5000,
+            .auth_scope_id = "scope_a",
+            .auth_generation = 1,
+        });
+        var mgr = try McpManager.init(gpa, io, reg, &host_env, .{});
+        defer mgr.deinit();
+
+        var miss = try mgr.searchCachedTools(io, gpa, "echo", 10);
+        defer miss.deinit(gpa);
+        try std.testing.expectEqual(@as(u64, 0), mgr.totalSpawns());
+        try std.testing.expectEqual(@as(usize, 0), miss.hits.len);
+        try std.testing.expectEqual(@as(usize, 1), miss.servers.len);
+        try std.testing.expectEqualStrings("cached_srv", miss.servers[0].server_id);
+        try std.testing.expect(miss.servers[0].needs_discovery);
+
+        // Explicit authorized live discovery populates atomic 0600 disk cache
+        var ref = try mgr.refreshServerManifest(io, gpa, "cached_srv", null);
+        defer ref.deinit(gpa);
+        try std.testing.expectEqual(@as(u64, 1), mgr.totalSpawns());
+        try std.testing.expectEqual(@as(usize, 5), ref.tool_count);
+
+        const m = mgr.getCachedManifest(io, "cached_srv").?;
+        v1_echo_hash = m.findTool("echo").?.schema_hash;
+    }
+
+    // Verify cache file exists with strict 0600 permissions
+    const cache_path = try mcpCacheFilePathAlloc(gpa, trusted_dir);
+    defer gpa.free(cache_path);
+    {
+        const st = try std.Io.Dir.cwd().statFile(io, cache_path, .{});
+        try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), st.permissions.toMode() & 0o777);
+    }
+
+    // 2. Fresh McpManager reads advisory disk cache with ZERO subprocess spawns!
+    {
+        var reg = try McpRegistry.initEmpty(gpa, io, trusted_dir);
+        try reg.registerServer(io, &host_env, .{
+            .id = "cached_srv",
+            .command = py_path,
+            .args = &.{srv_script},
+            .enabled = true,
+            .timeout_ms = 5000,
+            .auth_scope_id = "scope_a",
+            .auth_generation = 1,
+        });
+        var mgr = try McpManager.init(gpa, io, reg, &host_env, .{});
+        defer mgr.deinit();
+
+        var hit = try mgr.searchCachedTools(io, gpa, "echo", 10);
+        defer hit.deinit(gpa);
+        try std.testing.expectEqual(@as(u64, 0), mgr.totalSpawns());
+        try std.testing.expectEqual(@as(usize, 1), hit.hits.len);
+        try std.testing.expectEqualStrings("echo", hit.hits[0].tool_name);
+        try std.testing.expectEqualStrings(&v1_echo_hash, &hit.hits[0].schema_hash);
+        try std.testing.expect(!hit.servers[0].needs_discovery);
+        try std.testing.expectEqual(@as(usize, 5), hit.servers[0].cached_tool_count);
+    }
+
+    // 3. Changing auth_generation / auth_scope_id invalidates cache key cleanly (0 spawns, needs_discovery=true)
+    {
+        var reg = try McpRegistry.initEmpty(gpa, io, trusted_dir);
+        try reg.registerServer(io, &host_env, .{
+            .id = "cached_srv",
+            .command = py_path,
+            .args = &.{srv_script},
+            .enabled = true,
+            .timeout_ms = 5000,
+            .auth_scope_id = "scope_a",
+            .auth_generation = 2,
+        });
+        var mgr = try McpManager.init(gpa, io, reg, &host_env, .{});
+        defer mgr.deinit();
+
+        var inv = try mgr.searchCachedTools(io, gpa, "echo", 10);
+        defer inv.deinit(gpa);
+        try std.testing.expectEqual(@as(u64, 0), mgr.totalSpawns());
+        try std.testing.expectEqual(@as(usize, 0), inv.hits.len);
+        try std.testing.expect(inv.servers[0].needs_discovery);
+    }
+
+    // 4. Live schema mismatch refuses tools/call BEFORE dispatch and refreshes advisory cache
+    {
+        var reg = try McpRegistry.initEmpty(gpa, io, trusted_dir);
+        try reg.registerServer(io, &host_env, .{
+            .id = "cached_srv",
+            .command = py_path,
+            .args = &.{ srv_script, "--schema-v2" },
+            .enabled = true,
+            .timeout_ms = 5000,
+            .auth_scope_id = "scope_a",
+            .auth_generation = 1,
+        });
+        var mgr = try McpManager.init(gpa, io, reg, &host_env, .{});
+        defer mgr.deinit();
+
+        var mismatch = try mgr.callTool(io, gpa, "cached_srv", "echo", "{\"message\":\"stale\"}", &v1_echo_hash, null);
+        defer mismatch.deinit(gpa);
+        try std.testing.expectEqual(McpCallOutcome.not_started_error, mismatch.outcome);
+        try std.testing.expect(mismatch.schema_mismatch);
+
+        // Live manifest updated to v2 schema hash, so calling with new hash succeeds
+        const v2_hash = mgr.getCachedManifest(io, "cached_srv").?.findTool("echo").?.schema_hash;
+        try std.testing.expect(!std.mem.eql(u8, &v1_echo_hash, &v2_hash));
+        var ok_call = try mgr.callTool(io, gpa, "cached_srv", "echo", "{\"message\":\"fresh\",\"strict_v2\":true}", &v2_hash, null);
+        defer ok_call.deinit(gpa);
+        try std.testing.expectEqual(McpCallOutcome.known_ok, ok_call.outcome);
+        try std.testing.expectEqualStrings("echo:fresh", ok_call.content);
+    }
+
+    // 5. Corrupt disk cache degrades silently to cache miss (0 spawns, no crash)
+    try mcpTestWrite0600File(io, cache_path, "{corrupt json!!!");
+    {
+        var reg = try McpRegistry.initEmpty(gpa, io, trusted_dir);
+        try reg.registerServer(io, &host_env, .{
+            .id = "cached_srv",
+            .command = py_path,
+            .args = &.{srv_script},
+            .enabled = true,
+            .timeout_ms = 5000,
+        });
+        var mgr = try McpManager.init(gpa, io, reg, &host_env, .{});
+        defer mgr.deinit();
+
+        var corrupt_rep = try mgr.searchCachedTools(io, gpa, "echo", 10);
+        defer corrupt_rep.deinit(gpa);
+        try std.testing.expectEqual(@as(u64, 0), mgr.totalSpawns());
+        try std.testing.expectEqual(@as(usize, 0), corrupt_rep.hits.len);
+        try std.testing.expect(corrupt_rep.servers[0].needs_discovery);
+    }
 }
