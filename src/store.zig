@@ -10,8 +10,13 @@ const Crc32 = std.hash.Crc32;
 
 pub const WalHealth = enum {
     healthy,
+    torn_tail,
     recovered_torn_tail,
     halted_corrupt,
+};
+
+pub const WalAuditOptions = struct {
+    repair_torn_tail: bool = false,
 };
 
 pub const WalRecordKind = enum(u8) {
@@ -222,6 +227,15 @@ pub const WalWriter = struct {
     poisoned: bool = false,
 
     pub fn open(io: std.Io, path: []const u8) !WalWriter {
+        return openInternal(io, path, false);
+    }
+
+    /// 以 O_CREAT|O_EXCL 独占创建全新 WAL；若路径已存在则返回 error.PathAlreadyExists。
+    pub fn openExclusive(io: std.Io, path: []const u8) !WalWriter {
+        return openInternal(io, path, true);
+    }
+
+    fn openInternal(io: std.Io, path: []const u8, exclusive: bool) !WalWriter {
         const cwd = std.Io.Dir.cwd();
         const parent_sub = std.fs.path.dirname(path) orelse ".";
         if (!std.mem.eql(u8, parent_sub, ".")) {
@@ -234,6 +248,7 @@ pub const WalWriter = struct {
         const file = try parent_dir.createFile(io, base, .{
             .read = true,
             .truncate = false,
+            .exclusive = exclusive,
         });
         errdefer file.close(io);
         try syncDir(parent_dir);
@@ -327,8 +342,25 @@ pub const WalReader = struct {
         return .{ .path = path };
     }
 
-    /// 检验全部记录：仅当最后一行不完整或缺换行时修复截断为 recovered_torn_tail；中段损坏立即 halted_corrupt
+    /// 锁定恢复路径校验：仅当调用方已持有对应 `<wal>.lock` 独占 FlockGuard 时可调用。
+    /// 若最后一行不完整或缺换行，则原地截断并 fsync 返回 `.recovered_torn_tail`；中段损坏或 seq 非严格递增返回 `.halted_corrupt`。
     pub fn auditHealth(self: *const WalReader, io: std.Io, gpa: std.mem.Allocator) !WalHealth {
+        return self.auditHealthWithOptions(io, gpa, .{ .repair_torn_tail = true });
+    }
+
+    /// 只读健康校验（绝不打开写入句柄、绝不截断或修改文件）：适用于 `session inspect`、`doctor` 等无锁读路径。
+    /// 尾部半行返回 `.torn_tail`；中段损坏或 seq 非严格递增返回 `.halted_corrupt`。
+    pub fn auditHealthReadOnly(self: *const WalReader, io: std.Io, gpa: std.mem.Allocator) !WalHealth {
+        return self.auditHealthWithOptions(io, gpa, .{ .repair_torn_tail = false });
+    }
+
+    /// 可配置 WAL 健康校验：仅当 `opts.repair_torn_tail == true` 时在尾部半行处截断并 fsync。
+    pub fn auditHealthWithOptions(
+        self: *const WalReader,
+        io: std.Io,
+        gpa: std.mem.Allocator,
+        opts: WalAuditOptions,
+    ) !WalHealth {
         const bytes = std.Io.Dir.cwd().readFileAlloc(io, self.path, gpa, .limited(128 * 1024 * 1024)) catch |err| switch (err) {
             error.FileNotFound => return .healthy,
             else => return err,
@@ -345,25 +377,27 @@ pub const WalReader = struct {
         while (pos < bytes.len) {
             const nl_opt = std.mem.indexOfScalarPos(u8, bytes, pos, '\n');
             if (nl_opt == null) {
-                // 尾部半行，可安全截断恢复
+                // 尾部半行，只读路径报告 torn_tail，锁定恢复路径可安全截断恢复
                 saw_torn_tail = true;
                 break;
             }
             const nl = nl_opt.?;
             const line = bytes[pos..nl];
             const parsed = parseAndVerifyLine(gpa, line) catch {
-                // 仅当此行之后没有任何字节（不可能，因含\n）或若已到达末尾前则属中段损坏
                 return .halted_corrupt;
             };
+            defer {
+                gpa.free(parsed.call_id);
+                gpa.free(parsed.payload_json);
+            }
             if (parsed.seq <= prev_seq) return .halted_corrupt;
             prev_seq = parsed.seq;
-            gpa.free(parsed.call_id);
-            gpa.free(parsed.payload_json);
             last_valid_end = nl + 1;
             pos = nl + 1;
         }
 
         if (saw_torn_tail) {
+            if (!opts.repair_torn_tail) return .torn_tail;
             var file = try std.Io.Dir.cwd().openFile(io, self.path, .{ .mode = .read_write });
             defer file.close(io);
             try file.setLength(io, last_valid_end);
@@ -522,6 +556,27 @@ pub fn freeSessionSummaries(alloc: std.mem.Allocator, items: []SessionSummary) v
         alloc.free(it.title);
     }
     alloc.free(items);
+}
+
+/// 生成抗碰撞的新会话 WAL 路径（`s_<sec>_<pid>_<rand8>_<seq>.wal`），返回 owned_transfer 切片。
+pub fn formatNewSessionWalPath(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    sessions_dir: []const u8,
+    seq: u64,
+) ![]u8 {
+    const now_sec: i64 = @intCast(@divFloor(std.Io.Timestamp.now(io, .real).nanoseconds, std.time.ns_per_s));
+    const pid: i32 = std.posix.system.getpid();
+    var rand_bytes: [4]u8 = undefined;
+    io.random(&rand_bytes);
+    const rand_val = std.mem.readInt(u32, &rand_bytes, .big);
+    return alloc.print("{s}/s_{d}_{d}_{x:0>8}_{d}.wal", .{
+        std.mem.trimEnd(u8, sessions_dir, "/"),
+        now_sec,
+        pid,
+        rand_val,
+        seq,
+    });
 }
 
 pub fn computeWorkspaceSessionsDir(
@@ -996,12 +1051,30 @@ fn parseAndVerifyLine(alloc: std.mem.Allocator, line: []const u8) !WalRecord {
     } else return error.CorruptWalLine;
 
     const kind = std.meta.stringToEnum(WalRecordKind, kind_str) orelse return error.CorruptWalLine;
-    const seq: u64 = if (obj.get("seq")) |v| @intCast(v.integer) else return error.CorruptWalLine;
-    const schema_ver: u16 = if (obj.get("schema_ver")) |v| @intCast(v.integer) else 1;
-    const branch_gen: u32 = if (obj.get("branch_generation")) |v| @intCast(v.integer) else 0;
-    const turn_id: u64 = if (obj.get("turn_id")) |v| @intCast(v.integer) else 0;
-    const step_idx: u32 = if (obj.get("step_idx")) |v| @intCast(v.integer) else 0;
-    const attempt_id: u64 = if (obj.get("attempt_id")) |v| @intCast(v.integer) else 0;
+    const seq: u64 = if (obj.get("seq")) |v| switch (v) {
+        .integer => |n| if (n >= 0) @intCast(n) else return error.CorruptWalLine,
+        else => return error.CorruptWalLine,
+    } else return error.CorruptWalLine;
+    const schema_ver: u16 = if (obj.get("schema_ver")) |v| switch (v) {
+        .integer => |n| if (n >= 0 and n <= std.math.maxInt(u16)) @intCast(n) else return error.CorruptWalLine,
+        else => return error.CorruptWalLine,
+    } else 1;
+    const branch_gen: u32 = if (obj.get("branch_generation")) |v| switch (v) {
+        .integer => |n| if (n >= 0 and n <= std.math.maxInt(u32)) @intCast(n) else return error.CorruptWalLine,
+        else => return error.CorruptWalLine,
+    } else 0;
+    const turn_id: u64 = if (obj.get("turn_id")) |v| switch (v) {
+        .integer => |n| if (n >= 0) @intCast(n) else return error.CorruptWalLine,
+        else => return error.CorruptWalLine,
+    } else 0;
+    const step_idx: u32 = if (obj.get("step_idx")) |v| switch (v) {
+        .integer => |n| if (n >= 0 and n <= std.math.maxInt(u32)) @intCast(n) else return error.CorruptWalLine,
+        else => return error.CorruptWalLine,
+    } else 0;
+    const attempt_id: u64 = if (obj.get("attempt_id")) |v| switch (v) {
+        .integer => |n| if (n >= 0) @intCast(n) else return error.CorruptWalLine,
+        else => return error.CorruptWalLine,
+    } else 0;
     const call_id_src = if (obj.get("call_id")) |v| switch (v) {
         .string => |s| s,
         else => "",
@@ -1472,4 +1545,88 @@ test "computeWorkspaceSessionsDir and listSessionsInDir skip empty WALs and sort
     const post_branches = try collectRestorableBranches(gpa, post_recs);
     defer freeRestorableBranches(gpa, post_branches);
     try std.testing.expectEqual(@as(usize, 0), post_branches.len);
+}
+
+test "auditHealthReadOnly does not mutate torn WAL and enforces strictly increasing seq" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const wal_path = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "ro_torn.wal" });
+    defer gpa.free(wal_path);
+
+    {
+        var w = try WalWriter.openExclusive(io, wal_path);
+        defer w.deinit(io);
+        _ = try w.appendFsync(io, gpa, .{ .seq = 1, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"one\"}" });
+        _ = try w.appendFsync(io, gpa, .{ .seq = 2, .kind = .turn_end, .turn_id = 1 });
+    }
+
+    // Append torn partial line without trailing newline
+    {
+        var f = try std.Io.Dir.cwd().openFile(io, wal_path, .{ .mode = .read_write });
+        defer f.close(io);
+        const len = try f.length(io);
+        try f.writePositionalAll(io, "deadbeef|{\"partial\":", len);
+    }
+
+    const before_bytes = try std.Io.Dir.cwd().readFileAlloc(io, wal_path, gpa, .limited(1024 * 1024));
+    defer gpa.free(before_bytes);
+
+    const reader = WalReader.init(wal_path);
+    try std.testing.expectEqual(WalHealth.torn_tail, try reader.auditHealthReadOnly(io, gpa));
+
+    const after_ro_bytes = try std.Io.Dir.cwd().readFileAlloc(io, wal_path, gpa, .limited(1024 * 1024));
+    defer gpa.free(after_ro_bytes);
+    try std.testing.expectEqualSlices(u8, before_bytes, after_ro_bytes);
+
+    // Locked repair mode truncates torn tail and fsyncs
+    try std.testing.expectEqual(WalHealth.recovered_torn_tail, try reader.auditHealth(io, gpa));
+    try std.testing.expectEqual(WalHealth.healthy, try reader.auditHealthReadOnly(io, gpa));
+
+    // Non-increasing seq (seq=2 repeated) must halt_corrupt without leaking parsed record slices
+    {
+        var w = try WalWriter.open(io, wal_path);
+        defer w.deinit(io);
+        _ = try w.appendFsync(io, gpa, .{ .seq = 2, .kind = .turn_end, .turn_id = 1, .call_id = "dup_seq" });
+    }
+    try std.testing.expectEqual(WalHealth.halted_corrupt, try reader.auditHealthReadOnly(io, gpa));
+    try std.testing.expectEqual(WalHealth.halted_corrupt, try reader.auditHealth(io, gpa));
+}
+
+test "WalWriter.openExclusive rejects existing file without mutating and formatNewSessionWalPath is unique" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const sdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "excl_sessions" });
+    defer gpa.free(sdir);
+    try std.Io.Dir.cwd().createDirPath(io, sdir);
+
+    const p1 = try formatNewSessionWalPath(io, gpa, sdir, 1);
+    defer gpa.free(p1);
+    const p2 = try formatNewSessionWalPath(io, gpa, sdir, 1);
+    defer gpa.free(p2);
+    try std.testing.expect(!std.mem.eql(u8, p1, p2));
+
+    const base1 = std.fs.path.basename(p1);
+    try std.testing.expect(std.mem.startsWith(u8, base1, "s_"));
+    try std.testing.expect(std.mem.endsWith(u8, base1, ".wal"));
+    try std.testing.expect(parseUpdatedSecFromSessionId(base1[0 .. base1.len - ".wal".len]) > 0);
+
+    {
+        var w = try WalWriter.openExclusive(io, p1);
+        defer w.deinit(io);
+        _ = try w.appendFsync(io, gpa, .{ .seq = 1, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"keep\"}" });
+    }
+    const orig = try std.Io.Dir.cwd().readFileAlloc(io, p1, gpa, .limited(1024 * 1024));
+    defer gpa.free(orig);
+
+    try std.testing.expectError(error.PathAlreadyExists, WalWriter.openExclusive(io, p1));
+
+    const after = try std.Io.Dir.cwd().readFileAlloc(io, p1, gpa, .limited(1024 * 1024));
+    defer gpa.free(after);
+    try std.testing.expectEqualSlices(u8, orig, after);
 }

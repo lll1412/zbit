@@ -1023,10 +1023,8 @@ fn execHeadlessRun(
         const bdir = try gpa.print("{s}/blobs", .{trimmed_dir});
         errdefer gpa.free(bdir);
         const now_ns = std.Io.Timestamp.now(io, .real).nanoseconds;
-        const now_sec: i64 = @intCast(@divFloor(now_ns, std.time.ns_per_s));
         const usec: u64 = @intCast(@mod(@divFloor(now_ns, 1000), 1_000_000));
-        const pid: i32 = std.posix.system.getpid();
-        const wpath = try gpa.print("{s}/s_{d}_{d}_{d}.wal", .{ trimmed_dir, now_sec, pid, usec });
+        const wpath = try store_mod.formatNewSessionWalPath(io, gpa, sdir, usec);
         break :blk .{
             .sessions_dir = sdir,
             .blob_dir = bdir,
@@ -1091,6 +1089,7 @@ fn execHeadlessRun(
                 stderr.interface.flush() catch {};
                 return serve_mod.ExitCode.session_locked;
             },
+            error.WalCorrupt => return serve_mod.ExitCode.wal_corrupt,
             else => return err,
         };
         gpa.free(tr);
@@ -1166,7 +1165,7 @@ fn execSessionInspect(
     out: *std.Io.Writer,
 ) !u8 {
     const reader = store_mod.WalReader.init(target);
-    const health = reader.auditHealth(io, gpa) catch {
+    const health = reader.auditHealthReadOnly(io, gpa) catch {
         var ebuf: [256]u8 = undefined;
         var stderr = std.Io.File.stderr().writer(io, &ebuf);
         try stderr.interface.print("session inspect failed: cannot read {s}\n", .{target});
@@ -1207,15 +1206,8 @@ fn execSessionResume(
     json_mode: bool,
     prompt: []const u8,
     out: *std.Io.Writer,
+    err_out: *std.Io.Writer,
 ) !u8 {
-    const lock_path = try gpa.print("{s}.lock", .{target});
-    defer gpa.free(lock_path);
-    var guard = store_mod.FlockGuard.acquire(io, lock_path) catch |err| switch (err) {
-        error.SessionLocked => return serve_mod.ExitCode.session_locked,
-        else => return err,
-    };
-    defer guard.release();
-
     const allocs = mem_mod.Allocators.init(gpa);
     var ext = try loadRuntimeExt(gpa, io, env_map, ".", .{});
     defer ext.deinit();
@@ -1223,6 +1215,11 @@ fn execSessionResume(
     defer reg.deinit();
 
     const session = agent_mod.Session.resumeFromLog(&allocs, io, target, &ext, &reg) catch |err| switch (err) {
+        error.SessionLocked => {
+            err_out.print("zbit: session '{s}' is locked by another process\n", .{target}) catch {};
+            err_out.flush() catch {};
+            return serve_mod.ExitCode.session_locked;
+        },
         error.WalCorrupt => return serve_mod.ExitCode.wal_corrupt,
         else => return err,
     };
@@ -1251,10 +1248,12 @@ fn execSessionCmd(
 ) !u8 {
     var out_buf: [4096]u8 = undefined;
     var stdout = std.Io.File.stdout().writer(io, &out_buf);
+    var err_buf: [256]u8 = undefined;
+    var stderr = std.Io.File.stderr().writer(io, &err_buf);
     return switch (action) {
         .list => execSessionList(gpa, io, env_map, dir_path, json_mode, &stdout.interface),
         .inspect => execSessionInspect(gpa, io, target, json_mode, &stdout.interface),
-        .resume_cmd => execSessionResume(gpa, io, env_map, target, json_mode, prompt, &stdout.interface),
+        .resume_cmd => execSessionResume(gpa, io, env_map, target, json_mode, prompt, &stdout.interface, &stderr.interface),
     };
 }
 
@@ -2237,7 +2236,7 @@ fn execDoctor(
     var wal_status: []const u8 = "none";
     if (summaries.len > 0) {
         const reader = store_mod.WalReader.init(summaries[0].path);
-        const health = reader.auditHealth(io, gpa) catch null;
+        const health = reader.auditHealthReadOnly(io, gpa) catch null;
         wal_status = if (health) |h| @tagName(h) else "unreadable";
     }
 
@@ -2344,10 +2343,8 @@ fn execInteractiveTui(
     defer gpa.free(blob_dir);
 
     const now_ns = std.Io.Timestamp.now(io, .real).nanoseconds;
-    const now_sec: i64 = @intCast(@divFloor(now_ns, std.time.ns_per_s));
     const usec: u64 = @intCast(@mod(@divFloor(now_ns, 1000), 1_000_000));
-    const pid: i32 = std.posix.system.getpid();
-    const eff_wal_path = try gpa.print("{s}/s_{d}_{d}_{d}.wal", .{ trimmed_dir, now_sec, pid, usec });
+    const eff_wal_path = try store_mod.formatNewSessionWalPath(io, gpa, sessions_dir, usec);
     defer gpa.free(eff_wal_path);
 
     const max_out: u32 = if (ext.config.activeModelProfile()) |p| p.max_output_tokens else ext_mod.default_max_output_tokens;
@@ -4113,4 +4110,130 @@ test "resolveWorkspaceResumeTarget resolves continue_latest, exact ID, partial I
         defer r_wal.deinit(gpa);
         try std.testing.expectEqualStrings("s_1700000100_1_111", r_wal.matched.id);
     }
+}
+
+test "execSessionInspect and execDoctor are read-only on torn-tail WAL" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const cfg_dir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "cfg" });
+    defer gpa.free(cfg_dir);
+    const work_dir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "repo" });
+    defer gpa.free(work_dir);
+    try std.Io.Dir.cwd().createDirPath(io, cfg_dir);
+    try std.Io.Dir.cwd().createDirPath(io, work_dir);
+
+    const sdir = try store_mod.computeWorkspaceSessionsDir(io, gpa, cfg_dir, work_dir);
+    defer gpa.free(sdir);
+    try std.Io.Dir.cwd().createDirPath(io, sdir);
+
+    const wal_path = try std.fs.path.join(gpa, &.{ sdir, "s_1700000900_1_torn.wal" });
+    defer gpa.free(wal_path);
+    {
+        var w = try store_mod.WalWriter.openExclusive(io, wal_path);
+        defer w.deinit(io);
+        _ = try w.appendFsync(io, gpa, .{
+            .seq = 1,
+            .kind = .turn_accepted,
+            .turn_id = 1,
+            .payload_json = "{\"prompt\":\"active writer\"}",
+        });
+    }
+    {
+        var f = try std.Io.Dir.cwd().openFile(io, wal_path, .{ .mode = .read_write });
+        defer f.close(io);
+        const len = try f.length(io);
+        try f.writePositionalAll(io, "deadbeef|{\"in_progress\":", len);
+    }
+    const before_bytes = try std.Io.Dir.cwd().readFileAlloc(io, wal_path, gpa, .limited(1024 * 1024));
+    defer gpa.free(before_bytes);
+
+    // 1. execSessionInspect reports torn_tail without modifying the WAL file
+    var inspect_out: std.Io.Writer.Allocating = .init(gpa);
+    defer inspect_out.deinit();
+    const inspect_rc = try execSessionInspect(gpa, io, wal_path, true, &inspect_out.writer);
+    try std.testing.expectEqual(serve_mod.ExitCode.ok, inspect_rc);
+    try std.testing.expect(std.mem.indexOf(u8, inspect_out.written(), "\"health\":\"torn_tail\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, inspect_out.written(), "\"last_seq\":1") != null);
+
+    const after_inspect = try std.Io.Dir.cwd().readFileAlloc(io, wal_path, gpa, .limited(1024 * 1024));
+    defer gpa.free(after_inspect);
+    try std.testing.expectEqualSlices(u8, before_bytes, after_inspect);
+
+    // 2. execDoctor reports torn_tail without modifying the WAL file
+    var env_map: std.process.Environ.Map = .init(gpa);
+    defer env_map.deinit();
+    try env_map.put("ZBIT_CONFIG_DIR", cfg_dir);
+
+    var doc_out: std.Io.Writer.Allocating = .init(gpa);
+    defer doc_out.deinit();
+    const doc_rc = try execDoctor(gpa, io, &env_map, "", "http://127.0.0.1:8083/v1", work_dir, true, &doc_out.writer);
+    try std.testing.expectEqual(serve_mod.ExitCode.ok, doc_rc);
+    try std.testing.expect(std.mem.indexOf(u8, doc_out.written(), "\"wal_health\":\"torn_tail\"") != null);
+
+    const after_doctor = try std.Io.Dir.cwd().readFileAlloc(io, wal_path, gpa, .limited(1024 * 1024));
+    defer gpa.free(after_doctor);
+    try std.testing.expectEqualSlices(u8, before_bytes, after_doctor);
+}
+
+test "execSessionResume acquires single lock without self-deadlock and maps contention to session_locked" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const cfg_dir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "cfg_resume" });
+    defer gpa.free(cfg_dir);
+    try std.Io.Dir.cwd().createDirPath(io, cfg_dir);
+
+    const wal_path = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "s_resume.wal" });
+    defer gpa.free(wal_path);
+    {
+        var w = try store_mod.WalWriter.openExclusive(io, wal_path);
+        defer w.deinit(io);
+        _ = try w.appendFsync(io, gpa, .{
+            .seq = 1,
+            .kind = .turn_accepted,
+            .turn_id = 1,
+            .payload_json = "{\"prompt\":\"resume me\"}",
+        });
+    }
+    // Append torn tail to also verify locked resume repairs it cleanly
+    {
+        var f = try std.Io.Dir.cwd().openFile(io, wal_path, .{ .mode = .read_write });
+        defer f.close(io);
+        const len = try f.length(io);
+        try f.writePositionalAll(io, "deadbeef|{\"torn\":", len);
+    }
+
+    var env_map: std.process.Environ.Map = .init(gpa);
+    defer env_map.deinit();
+    try env_map.put("ZBIT_CONFIG_DIR", cfg_dir);
+
+    // 1. Unlocked WAL -> execSessionResume succeeds (no double-lock self-conflict) and repairs torn tail
+    var out_w: std.Io.Writer.Allocating = .init(gpa);
+    defer out_w.deinit();
+    var err_w: std.Io.Writer.Allocating = .init(gpa);
+    defer err_w.deinit();
+    const rc = try execSessionResume(gpa, io, &env_map, wal_path, false, "", &out_w.writer, &err_w.writer);
+    try std.testing.expectEqual(serve_mod.ExitCode.ok, rc);
+    try std.testing.expect(std.mem.indexOf(u8, out_w.written(), "Resumed session") != null);
+    try std.testing.expectEqual(@as(usize, 0), err_w.written().len);
+    try std.testing.expectEqual(store_mod.WalHealth.healthy, try store_mod.WalReader.init(wal_path).auditHealthReadOnly(io, gpa));
+
+    // 2. Externally locked WAL -> execSessionResume returns ExitCode.session_locked with lock message
+    const lock_path = try gpa.print("{s}.lock", .{wal_path});
+    defer gpa.free(lock_path);
+    var holder = try store_mod.FlockGuard.acquire(io, lock_path);
+    defer holder.release();
+
+    var out_locked: std.Io.Writer.Allocating = .init(gpa);
+    defer out_locked.deinit();
+    var err_locked: std.Io.Writer.Allocating = .init(gpa);
+    defer err_locked.deinit();
+    const locked_rc = try execSessionResume(gpa, io, &env_map, wal_path, false, "", &out_locked.writer, &err_locked.writer);
+    try std.testing.expectEqual(serve_mod.ExitCode.session_locked, locked_rc);
+    try std.testing.expect(std.mem.indexOf(u8, err_locked.written(), "is locked by another process") != null);
 }
