@@ -28,8 +28,8 @@
   - `pre-commit`：`zig fmt --check`、版本一致性检查（`./scripts/check-version.sh`）以及 `install.sh` / `scripts/*.sh` 语法检查；
   - `commit-msg`：强制校验 Conventional Commits 提交标题；
   - `pre-push`：默认拦截直接推送 `main`（紧急自举或特定维护操作可显式 `ALLOW_MAIN_PUSH=1 git push`）。
-- **GitHub Branch Protection（仓库改为 Public 或开通 GitHub Pro 后建议开启）**：
-  - 保护 `main`：Require a pull request before merging（禁止直推）、Require status checks to pass before merging（必选 `PR Title (Conventional Commits)`、`Lint & Arch Gate`、`Linux Test Suite`、`macOS (Apple Silicon) Test Suite`、`Cross-Build Check`）、Require linear history（Squash/Rebase）。
+- **GitHub Branch Protection（已于公开仓库 `lll1412/zbit` 服务端启用）**：
+  - 保护 `main`（含管理员 `enforce_admins: true`）：Require a pull request before merging（禁止直推、`required_approving_review_count: 0`）、Require status checks to pass before merging + strict up-to-date branch（必选 6 项：`PR Title (Conventional Commits)`、`Lint & Arch Gate`、`Linux Test Suite`、`macOS (Apple Silicon) Test Suite`、`Cross-Build (aarch64-linux)`、`Cross-Build (x86_64-macos)`）、Require linear history（Squash merge 后自动删除源分支）、禁止强推与删分支。
 
 ---
 
@@ -59,11 +59,23 @@ PR 合入 `main` 前，`ci.yml` 的 `pr-lint` 作业会自动校验 PR 标题格
 | `MINOR`（`0.2.x` → `0.3.0`） | 第二位 `y` | 新特性，或 `0.x` 阶段包含不兼容的 CLI/配置/协议变更 |
 | `MAJOR`（`0.x.y` → `1.0.0`） | 第一位 `x` | 公开 CLI、RPC 与持久化格式进入长期稳定承诺 |
 
-版本必须在以下位置保持严格一致（由 `./scripts/check-version.sh` 自动检查）：
+版本必须在以下源码位置保持严格一致（由 `./scripts/check-version.sh` 自动检查）：
 1. [build.zig.zon](build.zig.zon)（`.version`）
 2. [src/main.zig](src/main.zig)（`ZBIT_VERSION`）
-3. [src/tui/render.zig](src/tui/render.zig)（Status 面板 `Engine   zbit X.Y.Z`）
-4. [README.md](README.md)（示例 tag）
+3. [src/ext.zig](src/ext.zig)（`ZBIT_VERSION`）
+4. [src/tui/render.zig](src/tui/render.zig)（fallback `version` / Status 面板版本展示）
+5. [README.md](README.md)（文档示例 tag，发版时同步检查更新）
+
+### PR 合并 vs Release 发布决策标准
+
+- **核心原则**：**PR 合并**是高频代码集成边界（每个逻辑独立的功能、修复或重构完成后经 CI 全绿即合入 `main`）；**Release 发布**是面向最终用户的二进制交付边界（触发 4 平台构建、校验并更新 `zbit update`），**不要每个 PR 都发一版 Release**。
+
+| 场景 | 操作 | 判断标准 |
+|---|---|---|
+| **仅合 PR，不发 Release** | Merge 到 `main` 即可 | 纯文档（`README`/`CONTRIBUTING`/`AGENTS`）、纯测试/Benchmark、CI/Workflow 调整、`install.sh` 脚本改动（脚本从 `main` 直拉即生效）、纯内部 `refactor`、大特性拆分中的中间 PR，或非紧急小优化仍在连续迭代期间 |
+| **紧急修复 / Hotfix** | 合 PR 后发 `PATCH`（`0.y.z → 0.y.(z+1)`） | 已发布版本存在阻断性 Bug、崩溃、跨平台无法启动或核心 CLI 失效，需要用户立即通过 `zbit update` 升级修复；或累计一批面向用户的 `fix` |
+| **功能里程碑打包** | 合 PR 后发 `MINOR`（`0.y.z → 0.(y+1).0`） | `main` 已累计 1 个或多个完整面向用户的 `feat` 里程碑且 CI 全绿稳定，准备统一打包交付全平台二进制 |
+| **常规节奏兜底** | 按里程碑或每周定时评估 | 活跃迭代期若累计多项体验优化而未触发热修，按“功能里程碑闭环”或每周一次统一打包发布；遇阻断问题可随时插队发 `PATCH` |
 
 ---
 
@@ -96,7 +108,7 @@ sh -n install.sh scripts/check-version.sh scripts/install-hooks.sh
 
 发版标准步骤：
 1. 新建发布分支 `git checkout -b release/vX.Y.Z`；
-2. 更新上述 4 处版本号并运行 `./scripts/check-version.sh vX.Y.Z` 验证；
+2. 更新上述 4 处源码版本号（及 [README.md](README.md) 示例 tag），并运行 `./scripts/check-version.sh vX.Y.Z` 验证；
 3. 提交 PR 并合并至 `main`，等待 `CI` 全绿；
 4. 拉取最新 `main` 并打附注标签推送（或在 GitHub Actions 手动触发 `Release` 工作流）：
    ```bash
