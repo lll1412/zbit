@@ -145,6 +145,7 @@ pub fn runWithPrompt(
     state.md.io_opt = io;
     state.stream_pacing_enabled = true;
     loadLocalTimezone(l0, io, env_map, &state);
+    state.initPersistentHistory(l0, io, env_map);
     {
         var ws_buf: [std.fs.max_path_bytes]u8 = undefined;
         if (std.Io.Dir.cwd().realPath(io, &ws_buf)) |rp_n| {
@@ -167,6 +168,7 @@ pub fn runWithPrompt(
     state.req_context_stats = client.request("session/context_stats", "{}") catch null;
     if (initial_prompt) |p| {
         if (p.len > 0) {
+            try state.pushHistory(l0, p);
             try sendPromptRpc(l0, client, p, &state);
         }
     }

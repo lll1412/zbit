@@ -165,6 +165,18 @@ pub fn handleKeyPress(
     state: *TuiAppState,
     key: vaxis.Key,
 ) !void {
+    try handleKeyPressInner(l0, vx, tty_w, client, state, key);
+    syncSlashArgLivePreview(l0, state);
+}
+
+fn handleKeyPressInner(
+    l0: std.mem.Allocator,
+    vx: *vaxis.Vaxis,
+    tty_w: *std.Io.Writer,
+    client: *serve.Client,
+    state: *TuiAppState,
+    key: vaxis.Key,
+) !void {
     // Ctrl+C: clear composer first -> interrupt if running -> double Ctrl+C exits
     if (key.matches('c', .{ .ctrl = true })) {
         if (state.composer.items.len > 0) {
@@ -562,13 +574,14 @@ pub fn handleKeyPress(
         return;
     }
 
-    // Ctrl+P: toggle Command Data Panel (revert any active theme preview if closing)
+    // Ctrl+P: toggle Command Data Panel (revert any active live preview)
     if (key.matches('p', .{ .ctrl = true })) {
         if (state.panel.open) {
-            state.revertThemePreview();
+            state.revertAllPreviews();
             state.cfg_picker = null;
             state.panel.open = false;
         } else {
+            state.revertSlashArgPreviews();
             state.panel.openTab(.config);
         }
         return;
@@ -776,7 +789,7 @@ pub fn handleKeyPress(
                         }
                         state.inline_edit_field = fid;
                         state.inline_edit_active = true;
-                    } else if (comp.configFieldUsesPicker(fid) or fid == .theme) {
+                    } else if (comp.configFieldUsesPicker(fid) or fid == .theme or fid == .view) {
                         openConfigPicker(state, fid);
                     } else {
                         try stepConfigField(l0, client, state, field_id, 1);
@@ -938,6 +951,7 @@ pub fn handleKeyPress(
                 state.slash_arg_dismissed = false;
                 state.slash_arg_vp.selected = 0;
                 state.slash_arg_vp.scroll_offset = 0;
+                selectCurrentSlashArgOption(l0, state);
                 if (picked.id == .resume_cmd) sendSessionsListRpc(client, state);
             } else {
                 const cc = state.custom_commands.items[custom_matches[sel - bcount]];
@@ -963,6 +977,7 @@ pub fn handleKeyPress(
                     state.slash_arg_dismissed = false;
                     state.slash_arg_vp.selected = 0;
                     state.slash_arg_vp.scroll_offset = 0;
+                    selectCurrentSlashArgOption(l0, state);
                     if (s.spec.id == .resume_cmd) sendSessionsListRpc(client, state);
                     return;
                 }
@@ -997,6 +1012,7 @@ pub fn handleKeyPress(
                         state.slash_arg_dismissed = false;
                         state.slash_arg_vp.selected = 0;
                         state.slash_arg_vp.scroll_offset = 0;
+                        selectCurrentSlashArgOption(l0, state);
                         if (sp.id == .resume_cmd) sendSessionsListRpc(client, state);
                         return;
                     }
@@ -1025,18 +1041,28 @@ pub fn handleKeyPress(
         var arg_arena: std.heap.ArenaAllocator = .init(l0);
         defer arg_arena.deinit();
         const opts = try collectSlashArgOptions(arg_arena.allocator(), state, arg_ctx);
+        const max_arg_vis: usize = if (arg_ctx.cmd_id == .theme) 7 else Layout.slash_popup_max_rows;
         state.slash_arg_vp.total_items = opts.len;
-        state.slash_arg_vp.ensureVisible(Layout.slash_popup_max_rows);
+        state.slash_arg_vp.ensureVisible(max_arg_vis);
 
         if (key.matches(vaxis.Key.up, .{})) {
-            state.slash_arg_vp.moveUpWrap(Layout.slash_popup_max_rows);
+            state.slash_arg_vp.moveUpWrap(max_arg_vis);
+            if (arg_ctx.cmd_id == .theme or arg_ctx.cmd_id == .thinking or arg_ctx.cmd_id == .permissions) {
+                var nb: [64]u8 = undefined;
+                if (opts.len > 0) state.setNotice(std.fmt.bufPrint(&nb, "preview: {s} · Enter apply · Esc revert", .{opts[state.slash_arg_vp.selected].label}) catch "preview");
+            }
             return;
         }
         if (key.matches(vaxis.Key.down, .{})) {
-            state.slash_arg_vp.moveDownWrap(Layout.slash_popup_max_rows);
+            state.slash_arg_vp.moveDownWrap(max_arg_vis);
+            if (arg_ctx.cmd_id == .theme or arg_ctx.cmd_id == .thinking or arg_ctx.cmd_id == .permissions) {
+                var nb: [64]u8 = undefined;
+                if (opts.len > 0) state.setNotice(std.fmt.bufPrint(&nb, "preview: {s} · Enter apply · Esc revert", .{opts[state.slash_arg_vp.selected].label}) catch "preview");
+            }
             return;
         }
         if (key.matches(vaxis.Key.escape, .{})) {
+            if (state.hasAnySlashArgPreview()) state.setNotice("preview reverted");
             state.slash_arg_dismissed = true;
             return;
         }
@@ -1055,6 +1081,7 @@ pub fn handleKeyPress(
             const val_dup = try l0.dupe(u8, picked.value);
             defer l0.free(val_dup);
             const cmd_spec = resolveSlashCommand(try arg_arena.allocator().print("/{s}", .{arg_ctx.cmd_name})).?.spec;
+            state.commitSlashArgPreviews();
             try executeSlashCommand(l0, vx, tty_w, client, state, .{ .spec = cmd_spec, .args = val_dup });
             state.composer.clearRetainingCapacity();
             state.cursor = 0;
@@ -1212,6 +1239,9 @@ pub fn handleKeyPress(
             state.composer.clearRetainingCapacity();
             try state.composer.appendSlice(l0, state.history.items[state.history_idx.?]);
             state.cursor = state.composer.items.len;
+            state.slash_popup_dismissed = true;
+            state.slash_arg_dismissed = true;
+            state.at_popup_dismissed = true;
         }
         return;
     }
@@ -1225,9 +1255,15 @@ pub fn handleKeyPress(
             if (hidx + 1 < state.history.items.len) {
                 state.history_idx = hidx + 1;
                 try state.composer.appendSlice(l0, state.history.items[hidx + 1]);
+                state.slash_popup_dismissed = true;
+                state.slash_arg_dismissed = true;
+                state.at_popup_dismissed = true;
             } else {
                 state.history_idx = null;
                 try state.composer.appendSlice(l0, state.history_draft.items);
+                state.slash_popup_dismissed = true;
+                state.slash_arg_dismissed = true;
+                state.at_popup_dismissed = true;
             }
             state.cursor = state.composer.items.len;
         }
@@ -1285,7 +1321,6 @@ pub fn handleKeyPress(
         const text = std.mem.trim(u8, expanded_draft, " \t\r\n");
         if (text.len == 0) return;
 
-        try state.pushHistory(l0, text);
         if (resolveSlashCommand(text)) |slash| {
             if (slash.args.len == 0 and slashCmdHasArgPicker(slash.spec.id)) {
                 state.composer.clearRetainingCapacity();
@@ -1297,12 +1332,15 @@ pub fn handleKeyPress(
                 state.slash_arg_dismissed = false;
                 state.slash_arg_vp.selected = 0;
                 state.slash_arg_vp.scroll_offset = 0;
+                selectCurrentSlashArgOption(l0, state);
                 if (slash.spec.id == .resume_cmd) sendSessionsListRpc(client, state);
                 return;
             }
+            if (slash.spec.id != .quit) try state.pushHistory(l0, text);
+            state.commitSlashArgPreviews();
             try executeSlashCommand(l0, vx, tty_w, client, state, slash);
         } else if (try tryExecuteCustomSlashCommand(l0, client, state, text)) {
-            // expanded custom prompt dispatched or queued
+            try state.pushHistory(l0, text);
         } else if (unknownSlashCommandName(text)) |bad_name| {
             // Typo guard: never silently send `/typo` to the model. Second Enter on the same text sends it.
             const h = std.hash.Wyhash.hash(0x2f, text);
@@ -1315,8 +1353,10 @@ pub fn handleKeyPress(
                 return;
             }
             state.unknown_slash_confirm_hash = 0;
+            try state.pushHistory(l0, text);
             try submitOrQueuePrompt(l0, client, state, text);
         } else {
+            try state.pushHistory(l0, text);
             try submitOrQueuePrompt(l0, client, state, text);
         }
         state.composer.clearRetainingCapacity();
@@ -1332,7 +1372,9 @@ pub fn handleKeyPress(
 
     if (key.text) |txt| {
         if (txt.len > 0 and !key.mods.ctrl and !key.mods.alt and isAllowedInlineByte(txt[0])) {
+            const was_arg_open = isSlashArgPopupOpen(state);
             try insertSanitizedText(l0, state, txt);
+            if (!was_arg_open) selectCurrentSlashArgOption(l0, state);
             if (findActiveSlashArgContext(state.composer.items)) |ctx| {
                 if (ctx.cmd_id == .resume_cmd and (ctx.query.len == 0 or state.sessions.items.len == 0)) sendSessionsListRpc(client, state);
             }
@@ -1344,7 +1386,9 @@ pub fn handleKeyPress(
         var u8_buf: [4]u8 = undefined;
         const u8_len = std.unicode.utf8Encode(key.codepoint, &u8_buf) catch 0;
         if (u8_len > 0) {
+            const was_arg_open = isSlashArgPopupOpen(state);
             try insertSanitizedText(l0, state, u8_buf[0..u8_len]);
+            if (!was_arg_open) selectCurrentSlashArgOption(l0, state);
             if (findActiveSlashArgContext(state.composer.items)) |ctx| {
                 if (ctx.cmd_id == .resume_cmd and (ctx.query.len == 0 or state.sessions.items.len == 0)) sendSessionsListRpc(client, state);
             }
@@ -1445,18 +1489,22 @@ pub fn collectLatestAssistantReplyAlloc(alloc: std.mem.Allocator, md: *const md_
 }
 
 fn openConfigPicker(state: *TuiAppState, fid: ConfigFieldId) void {
-    if (fid == .theme) {
-        const tf = state.panel.field(.theme);
-        if (tf.locked) {
+    if (fid == .theme or fid == .view) {
+        const cf = state.panel.field(fid);
+        if (cf.locked) {
             state.panel.setStatusSlot("-32003 Policy locked: field cannot be modified interactively");
-            state.setNotice("theme locked");
+            state.setNotice(if (fid == .theme) "theme locked" else "view locked");
             return;
         }
-        if (tf.options.len == 0) return;
-        state.theme_preview_orig_opt = tf.selected_opt;
-        var picker: comp.ConfigPicker = .{ .field = .theme };
-        picker.vp.total_items = tf.options.len;
-        picker.vp.selected = @min(tf.selected_opt, tf.options.len - 1);
+        if (cf.options.len == 0) return;
+        if (fid == .theme) {
+            state.theme_preview_orig_opt = cf.selected_opt;
+        } else {
+            state.view_preview_orig_opt = cf.selected_opt;
+        }
+        var picker: comp.ConfigPicker = .{ .field = fid };
+        picker.vp.total_items = cf.options.len;
+        picker.vp.selected = @min(cf.selected_opt, cf.options.len - 1);
         state.cfg_picker = picker;
         state.panel.setStatusSlot("↑/↓ preview · Enter save · Esc revert");
         return;
@@ -1476,42 +1524,52 @@ fn openConfigPicker(state: *TuiAppState, fid: ConfigFieldId) void {
 fn handleConfigPickerKey(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState, key: vaxis.Key) !void {
     const pk = &state.cfg_picker.?;
     const is_theme = (pk.field == .theme);
+    const is_view = (pk.field == .view);
+    const is_preview = is_theme or is_view;
     const rows = state.panel.bodyRows();
     if (key.matches(vaxis.Key.escape, .{}) or key.matches('q', .{})) {
-        if (is_theme) state.revertThemePreview();
+        if (is_theme) state.revertThemePreview() else if (is_view) state.revertViewPreview();
         state.cfg_picker = null;
         state.panel.openTab(.config);
-        state.setNotice(if (is_theme) "theme preview reverted" else "picker cancelled");
+        state.setNotice(if (is_theme) "theme preview reverted" else if (is_view) "view preview reverted" else "picker cancelled");
         return;
     }
-    if (key.matches(vaxis.Key.up, .{}) or key.matches('k', .{}) or (is_theme and key.matches(vaxis.Key.left, .{}))) {
+    if (key.matches(vaxis.Key.up, .{}) or key.matches('k', .{}) or (is_preview and key.matches(vaxis.Key.left, .{}))) {
         pk.vp.moveUpWrap(rows);
         if (is_theme) {
             state.previewThemeOption(pk.vp.selected);
             var nb: [48]u8 = undefined;
             state.setNotice(std.fmt.bufPrint(&nb, "preview: {s}", .{state.panel.field(.theme).value()}) catch "theme preview");
+        } else if (is_view) {
+            state.previewViewOption(pk.vp.selected);
+            var nb: [48]u8 = undefined;
+            state.setNotice(std.fmt.bufPrint(&nb, "preview: {s}", .{state.panel.field(.view).value()}) catch "view preview");
         }
-    } else if (key.matches(vaxis.Key.down, .{}) or key.matches('j', .{}) or (is_theme and key.matches(vaxis.Key.right, .{}))) {
+    } else if (key.matches(vaxis.Key.down, .{}) or key.matches('j', .{}) or (is_preview and key.matches(vaxis.Key.right, .{}))) {
         pk.vp.moveDownWrap(rows);
         if (is_theme) {
             state.previewThemeOption(pk.vp.selected);
             var nb: [48]u8 = undefined;
             state.setNotice(std.fmt.bufPrint(&nb, "preview: {s}", .{state.panel.field(.theme).value()}) catch "theme preview");
+        } else if (is_view) {
+            state.previewViewOption(pk.vp.selected);
+            var nb: [48]u8 = undefined;
+            state.setNotice(std.fmt.bufPrint(&nb, "preview: {s}", .{state.panel.field(.view).value()}) catch "view preview");
         }
     } else if (key.matches(vaxis.Key.enter, .{})) {
         const fid = pk.field;
         const idx = pk.vp.selected;
-        if (is_theme) {
-            state.theme_preview_orig_opt = null;
+        if (is_preview) {
+            if (is_theme) state.theme_preview_orig_opt = null else state.view_preview_orig_opt = null;
             state.cfg_picker = null;
             state.panel.openTab(.config);
-            const tf = state.panel.fieldPtr(.theme);
-            if (tf.options.len > 0) {
-                tf.selected_opt = @min(idx, tf.options.len - 1);
-                state_mod.syncLocalStateFromPanelField(state, .theme);
+            const cf = state.panel.fieldPtr(fid);
+            if (cf.options.len > 0) {
+                cf.selected_opt = @min(idx, cf.options.len - 1);
+                state_mod.syncLocalStateFromPanelField(state, fid);
                 var nb: [96]u8 = undefined;
-                state.setNotice(comp.formatConfigNotice(&nb, tf.key, tf.value()));
-                try sendConfigSetRpc(l0, client, state, tf.key, tf.value());
+                state.setNotice(comp.formatConfigNotice(&nb, cf.key, cf.value()));
+                try sendConfigSetRpc(l0, client, state, cf.key, cf.value());
                 state.panel.setStatusSlot("Config updated");
             }
             return;
@@ -1519,6 +1577,79 @@ fn handleConfigPickerKey(l0: std.mem.Allocator, client: *serve.Client, state: *T
         state.cfg_picker = null;
         state.panel.openTab(.config);
         try rpc.applyPickedConfigOption(l0, client, state, fid, idx);
+    }
+}
+
+fn findPanelOptionIdx(options: []const []const u8, val: []const u8) ?usize {
+    for (options, 0..) |opt, idx| {
+        if (std.mem.eql(u8, opt, val)) return idx;
+    }
+    return null;
+}
+
+fn selectCurrentSlashArgOption(l0: std.mem.Allocator, state: *TuiAppState) void {
+    const arg_ctx = findActiveSlashArgContext(state.composer.items) orelse return;
+    if (arg_ctx.query.len > 0) return;
+    if (arg_ctx.cmd_id != .theme and arg_ctx.cmd_id != .thinking and arg_ctx.cmd_id != .permissions) return;
+    var arena: std.heap.ArenaAllocator = .init(l0);
+    defer arena.deinit();
+    const opts = collectSlashArgOptions(arena.allocator(), state, arg_ctx) catch return;
+    const max_vis: usize = if (arg_ctx.cmd_id == .theme) 7 else Layout.slash_popup_max_rows;
+    state.slash_arg_vp.total_items = opts.len;
+    for (opts, 0..) |opt, idx| {
+        if (opt.is_active) {
+            state.slash_arg_vp.selected = idx;
+            state.slash_arg_vp.ensureVisible(max_vis);
+            return;
+        }
+    }
+}
+
+fn syncSlashArgLivePreview(l0: std.mem.Allocator, state: *TuiAppState) void {
+    if (state.cfg_picker != null or state.panel.open) return;
+    if (!isSlashArgPopupOpen(state)) {
+        state.revertSlashArgPreviews();
+        return;
+    }
+    const arg_ctx = findActiveSlashArgContext(state.composer.items) orelse {
+        state.revertSlashArgPreviews();
+        return;
+    };
+    if (arg_ctx.cmd_id != .theme) state.revertThemePreview();
+    if (arg_ctx.cmd_id != .thinking) state.revertEffortPreview();
+    if (arg_ctx.cmd_id != .permissions) state.revertPermPreview();
+
+    if (arg_ctx.cmd_id != .theme and arg_ctx.cmd_id != .thinking and arg_ctx.cmd_id != .permissions) return;
+    var arena: std.heap.ArenaAllocator = .init(l0);
+    defer arena.deinit();
+    const opts = collectSlashArgOptions(arena.allocator(), state, arg_ctx) catch return;
+    if (opts.len == 0) {
+        state.revertSlashArgPreviews();
+        return;
+    }
+    const max_vis: usize = if (arg_ctx.cmd_id == .theme) 7 else Layout.slash_popup_max_rows;
+    state.slash_arg_vp.total_items = opts.len;
+    state.slash_arg_vp.ensureVisible(max_vis);
+    const val = opts[state.slash_arg_vp.selected].value;
+    switch (arg_ctx.cmd_id) {
+        .theme => {
+            const tf = state.panel.field(.theme);
+            if (findPanelOptionIdx(tf.options, val)) |oi| {
+                const prev_tm = state.theme_mode;
+                state.previewThemeOption(oi);
+                if (state.theme_mode != prev_tm) state.needs_full_refresh = true;
+            }
+        },
+        .thinking => {
+            if (!state.active_supports_reasoning) return;
+            const ef = state.panel.field(.effort);
+            if (findPanelOptionIdx(ef.options, val)) |oi| state.previewEffortOption(oi);
+        },
+        .permissions => {
+            const pf = state.panel.field(.permission_mode);
+            if (findPanelOptionIdx(pf.options, val)) |oi| state.previewPermOption(oi);
+        },
+        else => {},
     }
 }
 

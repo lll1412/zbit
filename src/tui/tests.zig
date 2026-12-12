@@ -4095,3 +4095,198 @@ test "single-row composer grows smoothly on multiline input with zero ┃ bars a
     try std.testing.expectEqual(light.bg_input, h.vx.screen.readCell(0, 22).?.style.bg);
     try std.testing.expectEqual(light.bg_canvas, h.vx.screen.readCell(0, 20).?.style.bg);
 }
+
+test "/theme, /thinking, /permissions slash-arg popups support live unconfirmed preview, code theme preview, Esc/edit-away revert, and Enter commit" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var h = try TestRenderHarness.init(gpa, io, 90, 26);
+    defer h.deinit();
+
+    var fds: [2]i32 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), std.os.linux.socketpair(std.os.linux.AF.UNIX, std.os.linux.SOCK.STREAM | std.os.linux.SOCK.NONBLOCK, 0, &fds));
+    const server_file: std.Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = true } };
+    defer server_file.close(io);
+    h.client = serve.Client.connectFd(gpa, io, fds[1]);
+    defer h.client.deinit();
+
+    // 1. Start on `dark`; type `/theme ` -> pre-selects `dark`, renders live code block preview
+    state_mod.setFieldOptionByStr(h.state.panel.fieldPtr(.theme), "dark");
+    state_mod.syncLocalStateFromPanelField(&h.state, .theme);
+    for ("/theme ") |ch| {
+        try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = ch, .text = &.{ch} });
+    }
+    try std.testing.expect(isSlashArgPopupOpen(&h.state));
+    try std.testing.expectEqual(ThemeMode.dark, h.state.theme_mode);
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Themes — live preview")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "code theme preview")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "const theme = \"warm\"")) != null);
+
+    // Down arrow moves to `light` and previews light palette + code syntax colors WITHOUT sending config/set
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.down });
+    try std.testing.expectEqual(ThemeMode.light, h.state.theme_mode);
+    try h.render();
+    const light = themeTokens(.light);
+    const code_row = (try findRowContaining(gpa, &h.vx.screen, "const theme")).?;
+    const kw_cell = (try findCellAtText(gpa, &h.vx.screen, code_row, "const")).?;
+    try std.testing.expectEqual(light.code_keyword, kw_cell.style.fg);
+    var rbuf: [1024]u8 = undefined;
+    try std.testing.expectEqual(@as(isize, -11), @as(isize, @bitCast(std.os.linux.read(fds[0], &rbuf, rbuf.len))));
+
+    // Esc reverts cleanly back to `dark`
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.escape });
+    try std.testing.expectEqual(ThemeMode.dark, h.state.theme_mode);
+    try std.testing.expectEqualStrings("preview reverted", h.state.notice());
+
+    // Edit-away test: `/theme li` previews `light`, backspacing space back to `/theme` reverts to `dark`
+    h.state.composer.clearRetainingCapacity();
+    h.state.cursor = 0;
+    for ("/theme li") |ch| {
+        try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = ch, .text = &.{ch} });
+    }
+    try std.testing.expectEqual(ThemeMode.light, h.state.theme_mode);
+    for (0..3) |_| {
+        try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.backspace });
+    }
+    try std.testing.expectEqualStrings("/theme", h.state.composer.items);
+    try std.testing.expectEqual(ThemeMode.dark, h.state.theme_mode);
+
+    // Confirm with Enter persists to config/set
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = ' ', .text = " " });
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.down });
+    try std.testing.expectEqual(ThemeMode.light, h.state.theme_mode);
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.enter });
+    try std.testing.expectEqual(ThemeMode.light, h.state.theme_mode);
+    const n_post = std.os.linux.read(fds[0], &rbuf, rbuf.len);
+    const sent = if (@as(isize, @bitCast(n_post)) > 0) rbuf[0..n_post] else "";
+    try std.testing.expect(std.mem.indexOf(u8, sent, "\"tui.theme\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sent, "\"light\"") != null);
+
+    // 2. `/permissions ` live preview & Esc revert
+    h.state.composer.clearRetainingCapacity();
+    h.state.cursor = 0;
+    for ("/permissions ") |ch| {
+        try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = ch, .text = &.{ch} });
+    }
+    try std.testing.expectEqualStrings("ask", h.state.panel.currentPerm());
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.down });
+    try std.testing.expectEqualStrings("auto", h.state.panel.currentPerm());
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.escape });
+    try std.testing.expectEqualStrings("ask", h.state.panel.currentPerm());
+
+    // 3. `/thinking ` live preview & Esc revert
+    h.state.composer.clearRetainingCapacity();
+    h.state.cursor = 0;
+    const orig_eff = try gpa.dupe(u8, h.state.activeEffortStr());
+    defer gpa.free(orig_eff);
+    for ("/thinking ") |ch| {
+        try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = ch, .text = &.{ch} });
+    }
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.down });
+    try std.testing.expect(!std.mem.eql(u8, h.state.activeEffortStr(), orig_eff));
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.escape });
+    try std.testing.expectEqualStrings(orig_eff, h.state.activeEffortStr());
+}
+
+test "Ctrl+P view picker supports live unconfirmed preview with Esc revert and Enter persist" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var h = try TestRenderHarness.init(gpa, io, 96, 28);
+    defer h.deinit();
+
+    var fds: [2]i32 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), std.os.linux.socketpair(std.os.linux.AF.UNIX, std.os.linux.SOCK.STREAM | std.os.linux.SOCK.NONBLOCK, 0, &fds));
+    const server_file: std.Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = true } };
+    defer server_file.close(io);
+    h.client = serve.Client.connectFd(gpa, io, fds[1]);
+    defer h.client.deinit();
+
+    h.state.panel.openTab(.config);
+    h.state.panel.config_vp.selected = ConfigFieldId.view.idx();
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.enter });
+    try std.testing.expect(h.state.cfg_picker != null);
+    try std.testing.expectEqual(ConfigFieldId.view, h.state.cfg_picker.?.field);
+    try std.testing.expectEqual(ViewMode.compact, h.state.view_mode);
+
+    // Move to `verbose` -> live preview updates view_mode immediately without RPC
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.down });
+    try std.testing.expectEqual(ViewMode.normal, h.state.view_mode);
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.down });
+    try std.testing.expectEqual(ViewMode.verbose, h.state.view_mode);
+    var rbuf: [1024]u8 = undefined;
+    try std.testing.expectEqual(@as(isize, -11), @as(isize, @bitCast(std.os.linux.read(fds[0], &rbuf, rbuf.len))));
+
+    // Esc reverts cleanly back to `compact`
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.escape });
+    try std.testing.expect(h.state.cfg_picker == null);
+    try std.testing.expectEqual(ViewMode.compact, h.state.view_mode);
+
+    // Re-open, move to `normal`, Enter commits & sends config/set
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.enter });
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.down });
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.enter });
+    try std.testing.expectEqual(ViewMode.normal, h.state.view_mode);
+    const n_post = std.os.linux.read(fds[0], &rbuf, rbuf.len);
+    const sent = if (@as(isize, @bitCast(n_post)) > 0) rbuf[0..n_post] else "";
+    try std.testing.expect(std.mem.indexOf(u8, sent, "\"tui.view\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sent, "\"normal\"") != null);
+}
+
+test "persistent prompt history saves across sessions & restarts, handles CJK/newlines, and ignores /new or /quit" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const hist_path = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "cfg", "history.jsonl" });
+    defer gpa.free(hist_path);
+
+    // Session 1: submit CJK + multiline prompt, plus `/new` & `/quit` (only real messages should remain)
+    {
+        var h1 = try TestRenderHarness.init(gpa, io, 80, 24);
+        defer h1.deinit();
+        h1.state.io_opt = io;
+        h1.state.setHistoryPath(hist_path);
+
+        const dev_null = try std.Io.Dir.openFileAbsolute(io, "/dev/null", .{ .mode = .write_only });
+        defer dev_null.close(io);
+        h1.client = serve.Client.connectFd(gpa, io, dev_null.handle);
+
+        try h1.state.composer.appendSlice(gpa, "继续");
+        h1.state.cursor = h1.state.composer.items.len;
+        try handleKeyPress(gpa, &h1.vx, &h1.out.writer, &h1.client, &h1.state, .{ .codepoint = vaxis.Key.enter });
+
+        try h1.state.composer.appendSlice(gpa, "line1\nline2");
+        h1.state.cursor = h1.state.composer.items.len;
+        try handleKeyPress(gpa, &h1.vx, &h1.out.writer, &h1.client, &h1.state, .{ .codepoint = vaxis.Key.enter });
+
+        // Running `/quit` must NOT pollute prompt history
+        try h1.state.composer.appendSlice(gpa, "/quit");
+        h1.state.cursor = h1.state.composer.items.len;
+        try handleKeyPress(gpa, &h1.vx, &h1.out.writer, &h1.client, &h1.state, .{ .codepoint = vaxis.Key.enter });
+        try std.testing.expect(h1.state.should_quit);
+        try std.testing.expectEqual(@as(usize, 2), h1.state.history.items.len);
+    }
+
+    // Session 2 (fresh TuiAppState after app restart): Up arrow recalls newest -> oldest
+    {
+        var h2 = try TestRenderHarness.init(gpa, io, 80, 24);
+        defer h2.deinit();
+        h2.state.io_opt = io;
+        h2.state.setHistoryPath(hist_path);
+        h2.state.loadHistoryFromDisk(gpa, io);
+
+        try std.testing.expectEqual(@as(usize, 2), h2.state.history.items.len);
+        try handleKeyPress(gpa, &h2.vx, &h2.out.writer, &h2.client, &h2.state, .{ .codepoint = vaxis.Key.up });
+        try std.testing.expectEqualStrings("line1\nline2", h2.state.composer.items);
+
+        // On multi-line draft, first Up moves cursor to line 0, second Up recalls previous item `"继续"`
+        try handleKeyPress(gpa, &h2.vx, &h2.out.writer, &h2.client, &h2.state, .{ .codepoint = vaxis.Key.up });
+        try handleKeyPress(gpa, &h2.vx, &h2.out.writer, &h2.client, &h2.state, .{ .codepoint = vaxis.Key.up });
+        try std.testing.expectEqualStrings("继续", h2.state.composer.items);
+
+        // /new does NOT clear persistent history
+        h2.state.md.reset(gpa);
+        try std.testing.expectEqual(@as(usize, 2), h2.state.history.items.len);
+    }
+}

@@ -734,7 +734,41 @@ def main() -> int:
                 pty_sess.proc.kill()
             raise RuntimeError(f"PTY Session 1 failed ({exc}); mock reqs={mock_state.reqs}") from exc
 
-        # 7. Light theme persistence across restart
+        # 7. `/theme ` live unconfirmed preview (with code block preview + Esc revert) + Light theme persistence across restart
+        pty_theme_prev = PtySession(ws_dir, env, cols=80, rows=24)
+        try:
+            pty_theme_prev.wait_for(
+                lambda s: "ctx " in s.row_text(23) and "❯" in s.row_text(22),
+                timeout=8.0,
+                desc="dark theme ready for /theme live preview",
+            )
+            pty_theme_prev.screen.raw_bytes.clear()
+            pty_theme_prev.write(b"/theme ")
+            pty_theme_prev.wait_for(
+                lambda s: "Themes" in s.full_text() and "const theme" in s.full_text(),
+                timeout=5.0,
+                desc="/theme popup with code preview",
+            )
+            pty_theme_prev.write(b"\x1b[B")  # Down -> preview `light` live
+            pty_theme_prev.wait_for(
+                lambda s: b"48;2;245;242;235m" in s.raw_bytes,
+                timeout=5.0,
+                desc="/theme live preview switches to light RGB",
+            )
+            pty_theme_prev.screen.raw_bytes.clear()
+            pty_theme_prev.write(b"\x1b")  # Esc -> revert without saving
+            pty_theme_prev.wait_for(
+                lambda s: b"48;2;20;19;18m" in s.raw_bytes and "const theme" not in s.full_text(),
+                timeout=5.0,
+                desc="Esc reverts theme preview back to dark",
+            )
+            pty_theme_prev.write(b"\x01\x0b")
+            pty_theme_prev.close_and_assert_clean()
+        except Exception:
+            if pty_theme_prev.proc.poll() is None:
+                pty_theme_prev.proc.kill()
+            raise
+
         run_cli(["config", "set", "tui.theme", "light"], ws_dir, env)
         pty_light = PtySession(ws_dir, env, cols=80, rows=24)
         try:
@@ -763,6 +797,16 @@ def main() -> int:
                 timeout=8.0,
                 desc="Session 3 initial TUI frame",
             )
+            # Persistent cross-session input history: pressing Up arrow immediately recalls last prompt from Session 1!
+            pty_resume.write(b"\x1b[A")
+            pty_resume.wait_for(
+                lambda s: "third prompt" in s.row_text(22),
+                timeout=5.0,
+                desc="Cross-restart Up arrow recalls Session 1 prompt",
+            )
+            pty_resume.write(b"\x01\x0b")
+            pty_resume.drain(0.05)
+
             pty_resume.write(b"/resume ")
             pty_resume.wait_for(
                 lambda s: "check @demo-skill please" in s.full_text()

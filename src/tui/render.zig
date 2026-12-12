@@ -1159,13 +1159,23 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
         const arg_ctx = findActiveSlashArgContext(state.composer.items).?;
         const opts = try collectSlashArgOptions(fa, state, arg_ctx);
         if (opts.len > 0) {
-            const max_vis: usize = @min(Layout.slash_popup_max_rows, @as(usize, win.height -| (dynamic_chrome_rows + strip_rows + 2)));
+            const is_theme_arg = (arg_ctx.cmd_id == .theme);
+            const show_code_preview = is_theme_arg and win.height >= 16 and comp_w >= 36;
+            const preview_h: usize = if (show_code_preview) 3 else 0;
+            const max_rows_cap: usize = if (is_theme_arg) 7 else Layout.slash_popup_max_rows;
+            const max_vis: usize = @min(max_rows_cap, @as(usize, win.height -| (dynamic_chrome_rows + strip_rows + 2 + @as(u16, @intCast(preview_h)))));
             const vis_rows: usize = @min(opts.len, @max(@as(usize, 1), max_vis));
             state.slash_arg_vp.total_items = opts.len;
             state.slash_arg_vp.ensureVisible(vis_rows);
-            const pop_h: u16 = @intCast(vis_rows + 2);
+            const pop_h: u16 = @intCast(vis_rows + preview_h + 2);
             const pop_y: i17 = @max(@as(i17, @intCast(top_hdr_rows)), @as(i17, @intCast(win.height)) - @as(i17, @intCast(popup_anchor_from_bottom)) - @as(i17, @intCast(pop_h)));
-            const arg_title: []const u8 = if (arg_ctx.cmd_id == .resume_cmd) "Sessions" else "Options";
+            const arg_title: []const u8 = switch (arg_ctx.cmd_id) {
+                .resume_cmd => "Sessions",
+                .theme => "Themes — live preview",
+                .thinking => "Thinking — live preview",
+                .permissions => "Permissions — live preview",
+                else => "Options",
+            };
             const pop_win = try createRoundedPopupWindow(win, comp_x, comp_w, pop_y, pop_h, top_hdr_rows, arg_title, state.slash_arg_vp.selected, opts.len, tokens, fa);
             const inner_w: usize = @max(@as(usize, 8), pop_win.width);
             var r: usize = 0;
@@ -1209,6 +1219,14 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                     printSegAdv(rwin, if (is_sel) " ▸" else "  ", ptr_st, 0, &col, max_col);
                     printSegAdv(rwin, if (opt.is_active) "*" else " ", act_st, 0, &col, max_col);
                     printSegAdv(rwin, " ", row_st, 0, &col, max_col);
+                    if (is_theme_arg and tokens.mode != .no_color) {
+                        if (ThemeMode.fromStr(opt.value)) |tm| {
+                            const sw = if (tm == .system) theme.systemTokens(state.chrome.system_light, state.chrome.system_bg) else themeTokens(tm);
+                            printSegAdv(rwin, "■", .{ .fg = sw.accent, .bg = row_bg }, 0, &col, max_col);
+                            printSegAdv(rwin, "■", .{ .fg = sw.accent_alt, .bg = row_bg }, 0, &col, max_col);
+                            printSegAdv(rwin, "■ ", .{ .fg = sw.ok, .bg = row_bg }, 0, &col, max_col);
+                        }
+                    }
                     const lbl_shown = try truncateUtf8ToWidth(fa, opt.label, max_col -| col);
                     printMatchedText(rwin, lbl_shown, arg_ctx.query, row_st, match_st, 0, &col, max_col);
                     if (opt.detail.len > 0 and col + 4 < max_col) {
@@ -1218,6 +1236,9 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                         printSegAdv(rwin, det_shown, det_st, 0, &col, max_col);
                     }
                 }
+            }
+            if (show_code_preview) {
+                try renderThemeCodePreviewBlock(fa, pop_win, tokens, @intCast(vis_rows), pop_win.width);
             }
         } else if (arg_ctx.cmd_id == .resume_cmd) {
             const pop_h: u16 = 3;
@@ -2951,7 +2972,83 @@ pub fn renderWrappedSpansRow(
     }
 }
 
-/// A8 + Live Theme Preview: Ctrl+P 配置页内的 model / provider / theme 选择器（Enter 打开，Enter 应用，Esc 取消/回退）。
+fn renderThemeCodePreviewBlock(
+    fa: std.mem.Allocator,
+    win: vaxis.Window,
+    tokens: ThemeTokens,
+    row_start: u16,
+    width: u16,
+) !void {
+    if (width < 20 or row_start + 3 > win.height) return;
+    const hdr_bg = if (tokens.mode == .no_color or tokens.bg_card_header == .default) tokens.bg_card else tokens.bg_card_header;
+    const border_st: vaxis.Style = .{ .fg = tokens.border, .bg = hdr_bg };
+
+    const hdr_w = win.child(.{ .x_off = 0, .y_off = @intCast(row_start), .width = width, .height = 1 });
+    hdr_w.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = .{ .fg = tokens.border, .bg = hdr_bg } });
+    hdr_w.writeCell(0, 0, .{ .char = .{ .grapheme = "╭", .width = 1 }, .style = border_st });
+    hdr_w.writeCell(width - 1, 0, .{ .char = .{ .grapheme = "╮", .width = 1 }, .style = border_st });
+    var col: u16 = 1;
+    if (col + 4 < width - 1) {
+        _ = hdr_w.printSegment(.{ .text = "─ ", .style = border_st }, .{ .col_offset = col });
+        col += 2;
+        const lang_lbl = try truncateUtf8ToWidth(fa, "zig · code theme preview", width -| 8);
+        _ = hdr_w.printSegment(.{ .text = lang_lbl, .style = .{ .fg = tokens.accent, .bg = hdr_bg, .bold = true } }, .{ .col_offset = col });
+        col +|= hdr_w.gwidth(lang_lbl);
+        if (col < width - 1) {
+            hdr_w.writeCell(col, 0, .{ .char = .{ .grapheme = " ", .width = 1 }, .style = border_st });
+            col += 1;
+        }
+    }
+    const right_lbl = " 2 lines ─";
+    const rw = hdr_w.gwidth(right_lbl);
+    const rcol: u16 = if (width > col + rw + 1) width -| (rw + 1) else width - 1;
+    while (col < rcol) : (col += 1) {
+        hdr_w.writeCell(col, 0, .{ .char = .{ .grapheme = "─", .width = 1 }, .style = border_st });
+    }
+    if (rcol + rw <= width - 1) {
+        _ = hdr_w.printSegment(.{ .text = right_lbl, .style = .{ .fg = tokens.fg_muted, .bg = hdr_bg } }, .{ .col_offset = rcol });
+    }
+
+    const sample_lines = [_][]const u8{
+        "const theme = \"warm\"; // live 42",
+        "return ok(100);",
+    };
+    const lnos = [_][]const u8{ " 1 │ ", " 2 │ " };
+    for (sample_lines, 0..) |line_txt, li| {
+        const y: u16 = row_start + 1 + @as(u16, @intCast(li));
+        const rwin = win.child(.{ .x_off = 0, .y_off = @intCast(y), .width = width, .height = 1 });
+        rwin.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.cardStyle() });
+        _ = rwin.printSegment(.{ .text = lnos[li], .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_card } }, .{ .col_offset = 1 });
+        var c: u16 = 6;
+        var toks: [Layout.max_code_tokens_per_line]md_mod.CodeToken = undefined;
+        const ntok = md_mod.tokenizeCodeLine(line_txt, &toks);
+        for (toks[0..ntok]) |tok| {
+            if (c + 1 >= width) break;
+            const st: vaxis.Style = switch (tok.kind) {
+                .keyword => .{ .fg = tokens.code_keyword, .bg = tokens.bg_card, .bold = true },
+                .string => .{ .fg = tokens.code_string, .bg = tokens.bg_card },
+                .number => .{ .fg = tokens.code_number, .bg = tokens.bg_card },
+                .comment => .{ .fg = tokens.fg_muted, .bg = tokens.bg_card, .italic = true },
+                .plain => tokens.cardStyle(),
+            };
+            const shown = try truncateUtf8ToWidth(fa, tok.text, width -| (c + 1));
+            _ = rwin.printSegment(.{ .text = shown, .style = st }, .{ .col_offset = c });
+            c +|= rwin.gwidth(shown);
+        }
+        if (li == 1 and tokens.mode != .no_color and c + 18 < width) {
+            c +|= 2;
+            _ = rwin.printSegment(.{ .text = "`fn`", .style = .{ .fg = tokens.accent, .bg = tokens.bg_accent_soft, .bold = true } }, .{ .col_offset = c });
+            c +|= 5;
+            if (c + 12 < width) {
+                _ = rwin.printSegment(.{ .text = " +add ", .style = .{ .fg = tokens.ok, .bg = tokens.bg_diff_add, .bold = true } }, .{ .col_offset = c });
+                c +|= 7;
+                _ = rwin.printSegment(.{ .text = " −del ", .style = .{ .fg = tokens.err, .bg = tokens.bg_diff_del, .bold = true } }, .{ .col_offset = c });
+            }
+        }
+    }
+}
+
+/// A8 + Live Theme Preview: Ctrl+P 配置页内的 model / provider / theme / view 选择器（Enter 打开，↑/↓ 实时预览，Enter 应用，Esc 取消/回退）。
 fn renderConfigPicker(
     fa: std.mem.Allocator,
     panel_win: vaxis.Window,
@@ -2964,13 +3061,18 @@ fn renderConfigPicker(
     const pk = &state.cfg_picker.?;
     const is_model = pk.field == .model;
     const is_theme = pk.field == .theme;
+    const is_view = pk.field == .view;
     const tf = state.panel.field(.theme);
-    const total: usize = if (is_theme) tf.options.len else if (is_model) state.models.items.len else state.providers.items.len;
+    const vf = state.panel.field(.view);
+    const total: usize = if (is_theme) tf.options.len else if (is_view) vf.options.len else if (is_model) state.models.items.len else state.providers.items.len;
     pk.vp.total_items = total;
-    const list_rows = if (rows > 1) rows - 1 else 1;
+    const preview_h: usize = if (is_theme and rows >= 12 and pw >= 36) 3 else 0;
+    const list_rows = if (rows > 1 + preview_h) rows - 1 - preview_h else 1;
     pk.vp.ensureVisible(list_rows);
     const hdr_txt = if (is_theme)
         "  ▎ Select theme — live preview · Enter save · Esc revert"
+    else if (is_view)
+        "  ▎ Select view — live preview · Enter save · Esc revert"
     else if (is_model)
         "  ▎ Select model — Enter apply · Esc cancel"
     else
@@ -2981,6 +3083,7 @@ fn renderConfigPicker(
     }, .{ .row_offset = body_top });
 
     const active_orig_theme: usize = state.theme_preview_orig_opt orelse tf.selected_opt;
+    const active_orig_view: usize = state.view_preview_orig_opt orelse vf.selected_opt;
     var r: usize = 0;
     while (r < list_rows and pk.vp.scroll_offset + r < total) : (r += 1) {
         const i = pk.vp.scroll_offset + r;
@@ -3009,9 +3112,24 @@ fn renderConfigPicker(
                     printSegAdv(row_w, "■ ", .{ .fg = sw.ok, .bg = row_bg }, 0, &col, max_c);
                 }
             }
-            const name_st: vaxis.Style = if (tokens.mode == .no_color) row_st else .{ .fg = if (is_sel) tokens.fg_primary else tokens.fg_primary, .bg = row_bg, .bold = is_sel };
+            const name_st: vaxis.Style = if (tokens.mode == .no_color) row_st else .{ .fg = tokens.fg_primary, .bg = row_bg, .bold = is_sel };
             printSegAdv(row_w, try truncateUtf8ToWidth(fa, name, max_c -| col), name_st, 0, &col, max_c);
             if (i == active_orig_theme) {
+                const cur_st: vaxis.Style = if (tokens.mode == .no_color) row_st else .{ .fg = tokens.ok, .bg = row_bg, .bold = true };
+                printSegAdv(row_w, "  ✓ current", cur_st, 0, &col, max_c);
+            }
+        } else if (is_view) {
+            const name = vf.options[i];
+            const desc = if (std.mem.eql(u8, name, "compact"))
+                " — collapsed thinking & tools"
+            else if (std.mem.eql(u8, name, "normal"))
+                " — clean headers + quick overview"
+            else
+                " — all thinking & tool outputs expanded";
+            printSegAdv(row_w, name, row_st, 0, &col, max_c);
+            const det_st: vaxis.Style = if (tokens.mode == .no_color) row_st else .{ .fg = if (is_sel) tokens.fg_secondary else tokens.fg_muted, .bg = row_bg };
+            printSegAdv(row_w, try truncateUtf8ToWidth(fa, desc, max_c -| col), det_st, 0, &col, max_c);
+            if (i == active_orig_view) {
                 const cur_st: vaxis.Style = if (tokens.mode == .no_color) row_st else .{ .fg = tokens.ok, .bg = row_bg, .bold = true };
                 printSegAdv(row_w, "  ✓ current", cur_st, 0, &col, max_c);
             }
@@ -3027,6 +3145,10 @@ fn renderConfigPicker(
                 printSegAdv(row_w, "  ✓ current", cur_st, 0, &col, max_c);
             }
         }
+    }
+    if (preview_h == 3) {
+        const py: u16 = body_top + 1 + @as(u16, @intCast(@min(list_rows, total)));
+        try renderThemeCodePreviewBlock(fa, panel_win, tokens, py, panel_win.width);
     }
 }
 
