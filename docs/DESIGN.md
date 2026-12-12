@@ -1288,8 +1288,8 @@ cd /home/l/AI/apps/zbit
 
 | 模块 / 领域 | 当前状态 | 说明与引用 |
 |---|---|---|
-| **架构门禁与阶段 1 全集** | ✅ **已交付并验证** | `zig build check-arch`、`zig build test-all`（含单元、DST、Golden、E2E、PTY）及 ReleaseFast 构建全绿；基准对比见 [bench/BASELINE_REPORT.md](../bench/BASELINE_REPORT.md)、[bench/FX_COMPARISON.md](../bench/FX_COMPARISON.md) |
-| **阶段 2 扩展与远程能力** | ⏳ **未启动（保留合同位）** | `daemon serve` 强制 TLS-WS + 多令牌 RBAC、`daemon acp`、`session fork/attach/export`、MCP 客户端、插件包、`task` 子代理、Landlock/seccomp/bwrap OS 沙箱、流式投机提前分发消融实验 |
+| **架构门禁与阶段 1 全集** | ✅ **已交付并验证（v0.4.0）** | `zig build check-arch`（24 模块）、`zig build test-all`（含单元、DST、Golden、E2E、PTY）、`v0.4.0` 存储并发修复/单次重放/`sessions_index.json`/分页加载及 `ZBIT_TRACE_FILE` 已合入 `main`；基准对比见 [bench/BASELINE_REPORT.md](../bench/BASELINE_REPORT.md)、[bench/FX_COMPARISON.md](../bench/FX_COMPARISON.md) |
+| **阶段 2 扩展与远程能力** | 📝 **子代理设计定稿，其余待启动** | `task` 子代理已完成统一架构设计与 ADR-11 ~ ADR-20 定稿（见 [docs/SUBAGENT_DESIGN.md](SUBAGENT_DESIGN.md)）；`daemon serve` 强制 TLS-WS + 多令牌 RBAC、`daemon acp`、`session fork/attach/export`、MCP 客户端、插件包、Landlock/seccomp/bwrap OS 沙箱、流式投机提前分发消融实验待实施 |
 | **技术债 TD-1：`tui.zig` 体量膨胀** | ✅ **已解决（Wave 3，`22747da`）** | [tui.zig](../src/tui.zig) 已瘦身为 `473` 行单一对外门面，内部拆分为 `src/tui/*.zig` 9 个无环子模块（`theme`/`markdown`/`composer`/`state`/`rpc`/`layout`/`input`/`render`/`tests`），并由 AST 级 `check_arch.zig` 机械强制门面边界 |
 | **技术债 TD-2：请求体零拷贝直写** | 📝 **已登记（按 §8 缓解策略延期）** | `src/llm.zig:assembleRequestJson` 目前在 L2 turn arena 组装完整 JSON body（每轮 `retain_with_limit` 回收），尚未实现由 `SegmentStore` 切片直接 `writev`/`iovec` 分段写出到 HTTP socket；实测阶段框架 CPU 开销已满足目标，列为后续极端大上下文优化项 |
 
@@ -1395,4 +1395,9 @@ cd /home/l/AI/apps/zbit
    - **3 行紧致输入区**：将 `Layout.composer_pad_y` 从 `1` 调回 `0`，保留上下 `─` 横向边界线与靠左 `" > "` 提示符（默认总高 3 行：顶线 + 输入行 + 底线），兼顾透明通透感与不臃肿的屏占比。
    - **OpenCode 风格时间轴分组与 5 档预设**：参照 `anomalyco/opencode` 的 `timeline/{detail,place}.ts` 与 `context-group-label.ts` 建立 `TimelinePreset`（`text-only` / `quiet` / `compact` / `detailed` / `everything`）与分类策略（`shell` / `edit` / `thinking` / `tools` 各自支持显示/隐藏、分组/独立与默认折叠/展开）。默认 `compact` 下将连续多个思考与工具自动收敛为 `▸ Used N <Categories> · <dur>` 摘要组，展开后呈现第 0 列连续外导轨与第 6 列内嵌细线层级；活动中的调用与错误项始终不被隐藏。
    - **时间轴设置标签页（`Ctrl+P` `6 timeline` / `/timeline`）与 `timeline.json` 持久化**：提供 5 档可视化滑条（`●───●───◉───○───○`）、可展开 `Advanced` 矩阵（`Show / Group / Fold`）以及 **Timeline width**（`focused` 76 列 / `comfortable` 104 列 / `wide` 全宽）、**Fold long messages（>12 行）**、**Changed files per turn**（每轮底部变更文件摘要）、**Code block word wrap**（代码块自动换行开关）与 **Scroll to bottom on submit**，所有修改实时生效并持久化至 `$ZBIT_CONFIG_DIR/timeline.json`。
+
+### 10.13 阶段 2 子代理架构定稿（ADR-11 ~ ADR-20）
+
+结合 Codex / OpenCode / Claude Code / Crush / Pi 的设计取舍与 `zbit` 现网实现，确认阶段 2 子代理不引入第二套 Runner 或独立子进程，而是直接采用**「统一一等 `agent.Session` + 带血缘元数据（`SessionLineage`）+ 同源 WAL」**方案，完整规格、5 项主会话前置加固（中断穿透、持久化非正常终态 `turn_end`、运行时工具校验、独立 `cwd` 贯通、128-bit `host_op_id`）、无死锁信箱与 FIFO `InferenceGate`、4 类崩溃恢复协议及 4 个 PR 交付路线见 [docs/SUBAGENT_DESIGN.md](SUBAGENT_DESIGN.md)。
+
 
