@@ -34,7 +34,7 @@ pub const EffortLevel = enum { off, low, medium, high, xhigh };
 pub const PermissionMode = enum { ask, auto, full_access };
 pub const SandboxMode = enum { read_only, workspace_write, full };
 pub const RunningQueueMode = enum { follow_up, steer };
-pub const ZBIT_VERSION: []const u8 = "0.2.0";
+pub const ZBIT_VERSION: []const u8 = "0.2.2";
 pub const TuiTheme = enum { system, dark, light, tokyonight, catppuccin, gruvbox, nord };
 pub const TuiNotify = enum { auto, osc9, bell, off };
 pub const TuiViewMode = enum { compact, normal, verbose };
@@ -2599,12 +2599,12 @@ fn writeAtomicTextFile(io: std.Io, path: []const u8, bytes: []const u8, secret_0
     defer atomic.deinit(io);
 
     if (secret_0600) {
-        _ = std.os.linux.fchmod(atomic.file.handle, 0o600);
+        _ = std.posix.system.fchmod(atomic.file.handle, 0o600);
     }
     try atomic.file.writeStreamingAll(io, bytes);
     try atomic.file.sync(io);
     try atomic.replace(io);
-    _ = std.os.linux.fsync(dir.handle);
+    _ = std.posix.system.fsync(dir.handle);
 }
 
 fn indexOfIgnoreCase(haystack: []const u8, needle: []const u8) ?usize {

@@ -494,10 +494,24 @@ class PtySession:
         except AssertionError:
             pass
         self.write(b"\x03")
-        rc = self.proc.wait(timeout=8.0)
+        # Keep draining PTY master while waiting for exit: on macOS, TCSAFLUSH in
+        # PosixTty.deinit() blocks until pending slave output is read by the master.
+        deadline = time.monotonic() + 8.0
+        rc = self.proc.poll()
+        while rc is None and time.monotonic() < deadline:
+            t0 = time.monotonic()
+            self.drain(0.05)
+            rc = self.proc.poll()
+            if rc is None and (time.monotonic() - t0) < 0.01:
+                time.sleep(0.01)
         self.drain(0.1)
         os.close(self.master)
         raw_str = self.screen.raw_bytes.decode("utf-8", errors="replace")
+        if rc is None:
+            raise AssertionError(
+                f"Timed out after 8.0s waiting for zbit exit after double Ctrl+C.\n"
+                f"Screen:\n{self.screen.full_text()}\nTail output: {raw_str[-600:]}"
+            )
         assert rc == 0, f"Expected exit code 0, got {rc}. Tail output: {raw_str[-600:]}"
         assert "SafeAllocator" not in raw_str and "leaked" not in raw_str, f"Allocator leak detected:\n{raw_str[-800:]}"
 

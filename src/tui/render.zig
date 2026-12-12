@@ -4030,7 +4030,7 @@ fn renderCtrlPStatusTab(
     pw: usize,
 ) !void {
     const skill_cnt: usize = state.at_skill_count;
-    const ver = if (state.chrome.version().len > 0) state.chrome.version() else "0.2.0";
+    const ver = if (state.chrome.version().len > 0) state.chrome.version() else "0.2.2";
     const unknown_line: []const u8 = if (state.unknown_calls.items.len > 0)
         try fa.print("  Unresolved {d} call(s): {s} (run /reconcile)", .{ state.unknown_calls.items.len, state.unknown_calls.items[0] })
     else

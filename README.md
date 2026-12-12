@@ -19,14 +19,14 @@ gh api repos/lll1412/zbit/contents/install.sh -H "Accept: application/vnd.github
 ./install.sh --from-source
 ```
 
-Options: `--version TAG`, `--dir PATH` (default `~/.local/bin`), `--repo OWNER/REPO`, `--from-source`.
+Options: `--version TAG`, `--dir PATH` (default `~/.local/bin`), `--repo OWNER/REPO`, `--from-source`. Prebuilt binaries are published for Linux (`x86_64`, `aarch64`) and macOS (`aarch64` Apple Silicon, `x86_64` Intel).
 
 ### Self-Update (`zbit update` / `-u`)
 
 ```bash
 zbit -u --check                # Check if a newer GitHub Release exists
 zbit update                    # Download, verify SHA-256, and atomically update zbit
-zbit update v0.2.0 --force     # Install or reinstall a specific release tag
+zbit update v0.2.2 --force     # Install or reinstall a specific release tag
 ```
 
 ### Multi-Provider & CLI Overview
@@ -77,6 +77,7 @@ Config: `zbit config set tui.theme system|dark|light|tokyonight|catppuccin|gruvb
 ## Documentation, Tests & Benchmarks
 
 - [docs/DESIGN.md](docs/DESIGN.md) — Authoritative architecture spec, memory/WAL/KV contracts, ADRs, and Stage 2 roadmap
+- [CONTRIBUTING.md](CONTRIBUTING.md) — Branching model, Conventional Commits, SemVer policy, local git hooks, and GitHub Actions CI/CD ([ci.yml](.github/workflows/ci.yml), [release.yml](.github/workflows/release.yml))
 - [test/](test/) — Cross-module DST (`dst_suite.zig`), Golden Traces (`golden_suite.zig`), tracer (`e2e_tracer.zig`), and real PTY E2E (`tui_pty_e2e.py`)
 - [bench/](bench/) — Microbenchmarks and comparison reports ([BASELINE_REPORT.md](bench/BASELINE_REPORT.md), [FX_COMPARISON.md](bench/FX_COMPARISON.md))
 

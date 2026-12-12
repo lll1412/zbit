@@ -68,7 +68,7 @@ const RULES = [_]FileRule{
     .{ .name = "tui/layout.zig", .allowed_imports = &.{ "std", "../mem.zig", "theme.zig", "markdown.zig", "composer.zig", "state.zig", "diff.zig" }, .require_section_boundary = false },
     .{ .name = "tui/render.zig", .allowed_imports = &.{ "std", "vaxis", "theme.zig", "markdown.zig", "composer.zig", "state.zig", "layout.zig", "diff.zig", "chrome.zig", "sidebar.zig" }, .require_section_boundary = false },
     .{ .name = "tui/chrome_tests.zig", .allowed_imports = &.{ "std", "vaxis", "../serve.zig", "theme.zig", "state.zig", "rpc.zig", "input.zig", "render.zig", "chrome_data.zig", "chrome.zig", "sidebar.zig" }, .require_section_boundary = false },
-    .{ .name = "tui/tests.zig", .allowed_imports = &.{ "std", "vaxis", "../mem.zig", "../serve.zig", "theme.zig", "markdown.zig", "composer.zig", "state.zig", "rpc.zig", "input.zig", "layout.zig", "render.zig", "diff.zig" }, .require_section_boundary = false },
+    .{ .name = "tui/tests.zig", .allowed_imports = &.{ "std", "builtin", "vaxis", "../mem.zig", "../serve.zig", "theme.zig", "markdown.zig", "composer.zig", "state.zig", "rpc.zig", "input.zig", "layout.zig", "render.zig", "diff.zig" }, .require_section_boundary = false },
 };
 
 fn isAllowed(list: []const []const u8, name: []const u8) bool {

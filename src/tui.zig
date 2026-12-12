@@ -595,7 +595,11 @@ fn runExternalEditor(
     loop.stop();
     vx.resetState(tty.writer()) catch {};
     tty.writer().flush() catch {};
-    _ = std.os.linux.tcsetattr(tty.fd.handle, .FLUSH, &tty.termios);
+    if (comptime @import("builtin").os.tag == .linux) {
+        _ = std.os.linux.tcsetattr(tty.fd.handle, .FLUSH, &tty.termios);
+    } else {
+        std.posix.tcsetattr(tty.fd.handle, .FLUSH, tty.termios) catch {};
+    }
 
     var ok = false;
     spawn: {

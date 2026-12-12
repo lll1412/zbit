@@ -1,51 +1,175 @@
-name: Release zbit
+name: Release
 
 on:
   push:
     tags:
-      - 'v*'
+      - 'v*.*.*'
   workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish (e.g. v0.2.3)'
+        required: true
+        type: string
+      draft:
+        description: 'Publish as a draft release'
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: write
 
 jobs:
-  release:
+  verify:
+    name: Verify Release Gates
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
     steps:
+      - name: Resolve release tag
+        id: resolve
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="$REF_NAME"
+          fi
+          case "$TAG" in
+            v*) ;;
+            *) TAG="v$TAG" ;;
+          esac
+          if ! printf '%s\n' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "Invalid release tag '$TAG' (expected vX.Y.Z)" >&2
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.resolve.outputs.tag }}
 
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
 
-      - name: Check architecture invariants
-        run: zig build check-arch
-
-      - name: Build & package linux binaries
+      - name: Verify shell scripts & version tag consistency
         env:
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ steps.resolve.outputs.tag }}
+        run: |
+          sh -n install.sh scripts/*.sh
+          sh scripts/check-version.sh "$TAG"
+
+      - name: Verify formatting, architecture, and full test suite
+        run: |
+          zig fmt --check src/ build.zig check_arch.zig
+          zig build check-arch
+          zig build test-all -Doptimize=Debug
+
+  build:
+    name: Build (${{ matrix.name }})
+    needs: verify
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-latest
+            target: x86_64-linux
+            native_check: true
+            macho_sig_check: false
+          - name: linux-aarch64
+            os: ubuntu-latest
+            target: aarch64-linux
+            native_check: false
+            macho_sig_check: false
+          - name: macos-aarch64
+            os: macos-15
+            target: aarch64-macos
+            native_check: true
+            macho_sig_check: true
+          - name: macos-x86_64
+            os: ubuntu-latest
+            target: x86_64-macos
+            native_check: false
+            macho_sig_check: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.verify.outputs.tag }}
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Build & package ${{ matrix.name }}
+        env:
+          TAG: ${{ needs.verify.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+          ASSET_OS_ARCH: ${{ matrix.name }}
+          NATIVE_CHECK: ${{ matrix.native_check }}
+          MACHO_SIG_CHECK: ${{ matrix.macho_sig_check }}
         run: |
           mkdir -p dist
-          zig build -Dtarget=x86_64-linux -Doptimize=ReleaseFast
+          zig build -Dtarget="$TARGET" -Doptimize=ReleaseFast
+          if [ "$NATIVE_CHECK" = "true" ]; then
+            ./zig-out/bin/zbit -v
+            ./zig-out/bin/zbit --help >/dev/null
+          fi
+          if [ "$MACHO_SIG_CHECK" = "true" ]; then
+            python3 -c 'import struct; data = open("zig-out/bin/zbit", "rb").read(); magic, cputype, cpusub, filetype, ncmds, sizeofcmds, flags, res = struct.unpack("<IIIIIIII", data[:32]); assert magic == 0xfeedfacf, f"bad magic {hex(magic)}"; off = 32; cmds = []; [cmds.append(struct.unpack("<II", data[off:off+8])[0]) or (off := off + struct.unpack("<II", data[off:off+8])[1]) for _ in range(ncmds)]; assert 0x1d in cmds, "missing LC_CODE_SIGNATURE (0x1d) on macos-aarch64"; print("Mach-O arm64 verified with LC_CODE_SIGNATURE")'
+          fi
           cp zig-out/bin/zbit dist/zbit
-          tar -C dist -czf "dist/zbit-${TAG}-linux-x86_64.tar.gz" zbit
+          tar -C dist -czf "dist/zbit-${TAG}-${ASSET_OS_ARCH}.tar.gz" zbit
           rm -f dist/zbit
 
-          if zig build -Dtarget=aarch64-linux -Doptimize=ReleaseFast; then
-            cp zig-out/bin/zbit dist/zbit
-            tar -C dist -czf "dist/zbit-${TAG}-linux-aarch64.tar.gz" zbit
-            rm -f dist/zbit
-          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.name }}
+          path: dist/zbit-*.tar.gz
+          if-no-files-found: error
 
-          (cd dist && sha256sum *.tar.gz > SHA256SUMS.txt)
+  publish:
+    name: Publish GitHub Release
+    needs: [verify, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.verify.outputs.tag }}
 
-      - name: Publish GitHub Release
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: release-*
+          merge-multiple: true
+
+      - name: Generate & verify SHA256SUMS.txt
+        run: |
+          cd dist
+          sha256sum *.tar.gz | LC_ALL=C sort > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ needs.verify.outputs.tag }}
+          DRAFT_FLAG: ${{ inputs.draft == true && '--draft' || '' }}
         run: |
-          gh release create "$TAG" dist/* \
-            --title "zbit $TAG" \
-            --generate-notes \
-            --clobber
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --title "zbit $TAG" \
+              --generate-notes \
+              $DRAFT_FLAG
+          fi
