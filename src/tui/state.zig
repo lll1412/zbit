@@ -970,6 +970,7 @@ pub const TuiAppState = struct {
     history_draft: std.ArrayList(u8) = .empty,
     pending_turn_prompt: ?[]u8 = null,
     pending_steer_prompt: ?[]u8 = null,
+    deferred_initial_prompt: ?[]u8 = null,
     session_epoch: u64 = 1,
     switching_session: bool = false,
     active_turn_epoch: ?u64 = null,
@@ -1196,6 +1197,10 @@ pub const TuiAppState = struct {
         if (self.pending_steer_prompt) |p| {
             alloc.free(p);
             self.pending_steer_prompt = null;
+        }
+        if (self.deferred_initial_prompt) |p| {
+            alloc.free(p);
+            self.deferred_initial_prompt = null;
         }
         self.reapOpenChildren();
         self.open_child_pids.deinit(alloc);

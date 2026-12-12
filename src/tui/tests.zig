@@ -5755,4 +5755,53 @@ test "P2: 36/60/80-col code line completeness, >128 token .plain tail, Markdown 
         try std.testing.expect(std.mem.indexOf(u8, reqs, "\"key\":\"tui.exit_summary\"") != null);
         try std.testing.expect(std.mem.indexOf(u8, reqs, "\"value\":\"true\"") != null);
     }
+
+    // 7. Startup --continue/--resume with prompt defers turn/send until session/resume completes, and frees cleanly on error
+    {
+        var h = try TestRenderHarness.init(gpa, io, 80, 24);
+        defer h.deinit();
+
+        const fds = try createTestSocketPair();
+        const server_file: std.Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = true } };
+        defer server_file.close(io);
+        h.client = serve.Client.connectFd(gpa, io, fds[1]);
+        defer h.client.deinit();
+
+        h.state.deferred_initial_prompt = try gpa.dupe(u8, "follow up prompt");
+        try sendSessionResumeRpc(gpa, &h.client, &h.state, "/tmp/ws/s_100.wal");
+        var rbuf1: [4096]u8 = undefined;
+        const sent1 = readTestNonBlock(fds[0], &rbuf1);
+        try std.testing.expect(std.mem.indexOf(u8, sent1, "\"method\":\"session/resume\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, sent1, "\"path\":\"/tmp/ws/s_100.wal\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, sent1, "\"method\":\"turn/send\"") == null);
+
+        const rid = h.state.req_session_resume.?;
+        const resume_ok = try gpa.print(
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"ok\":true,\"messages\":[{{\"role\":\"user\",\"content\":\"prior question\"}},{{\"role\":\"assistant\",\"content\":\"prior answer\"}}]}}}}",
+            .{rid},
+        );
+        defer gpa.free(resume_ok);
+        try handleRpcEvent(gpa, &h.state, &h.client, resume_ok);
+
+        try std.testing.expect(h.state.deferred_initial_prompt == null);
+        try h.render();
+        try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "prior question")) != null);
+        try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "follow up prompt")) != null);
+        var rbuf2: [4096]u8 = undefined;
+        const sent2 = readTestNonBlock(fds[0], &rbuf2);
+        try std.testing.expect(std.mem.indexOf(u8, sent2, "\"method\":\"turn/send\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, sent2, "follow up prompt") != null);
+
+        // Error case frees deferred_initial_prompt without leak
+        h.state.deferred_initial_prompt = try gpa.dupe(u8, "aborted prompt");
+        try sendSessionResumeRpc(gpa, &h.client, &h.state, "s_bad");
+        const err_rid = h.state.req_session_resume.?;
+        const resume_err = try gpa.print(
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"error\":{{\"code\":-32602,\"message\":\"session not found\"}}}}",
+            .{err_rid},
+        );
+        defer gpa.free(resume_err);
+        try handleRpcEvent(gpa, &h.state, &h.client, resume_err);
+        try std.testing.expect(h.state.deferred_initial_prompt == null);
+    }
 }

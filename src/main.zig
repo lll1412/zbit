@@ -783,10 +783,7 @@ fn dispatchCommand(
             return serve_mod.ExitCode.ok;
         },
         .run => |opts| return execHeadlessRun(gpa, io, env_map, opts),
-        .interactive => |opts| {
-            try execInteractiveTui(gpa, io, env_map, opts);
-            return serve_mod.ExitCode.ok;
-        },
+        .interactive => |opts| return execInteractiveTui(gpa, io, env_map, opts),
         .session => |s| return execSessionCmd(gpa, io, env_map, s.action, s.target, s.dir, s.json_mode, s.prompt),
         .ext => |e| return execExtCmd(gpa, io, env_map, e.action, e.target, e.cwd, e.json_mode),
         .rpc => |r| {
@@ -879,6 +876,107 @@ fn readStdinAll(gpa: std.mem.Allocator, io: std.Io) ![]u8 {
     return out.toOwnedSlice(gpa);
 }
 
+const ResumeResolution = union(enum) {
+    none,
+    no_previous_for_continue,
+    matched: struct { id: []u8, path: []u8 },
+    not_found,
+    ambiguous,
+
+    fn deinit(self: *ResumeResolution, gpa: std.mem.Allocator) void {
+        switch (self.*) {
+            .matched => |m| {
+                gpa.free(m.id);
+                gpa.free(m.path);
+            },
+            else => {},
+        }
+        self.* = .none;
+    }
+};
+
+fn resolveWorkspaceResumeTarget(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    sessions_dir: []const u8,
+    resume_id: []const u8,
+    continue_latest: bool,
+) !ResumeResolution {
+    if (resume_id.len > 0) {
+        if (std.mem.indexOfScalar(u8, resume_id, '/') != null or std.mem.endsWith(u8, resume_id, ".wal")) {
+            const exists = if (std.Io.Dir.cwd().access(io, resume_id, .{})) |_| true else |_| false;
+            if (!exists) return .not_found;
+            const base = std.fs.path.basename(resume_id);
+            const id_slice = if (std.mem.endsWith(u8, base, ".wal")) base[0 .. base.len - ".wal".len] else base;
+            const id_dup = try gpa.dupe(u8, id_slice);
+            errdefer gpa.free(id_dup);
+            const path_dup = try gpa.dupe(u8, resume_id);
+            return .{ .matched = .{ .id = id_dup, .path = path_dup } };
+        }
+
+        const items = try store_mod.listSessionsInDir(io, gpa, sessions_dir);
+        defer store_mod.freeSessionSummaries(gpa, items);
+
+        for (items) |it| {
+            if (std.mem.eql(u8, it.id, resume_id)) {
+                const id_dup = try gpa.dupe(u8, it.id);
+                errdefer gpa.free(id_dup);
+                const path_dup = try gpa.dupe(u8, it.path);
+                return .{ .matched = .{ .id = id_dup, .path = path_dup } };
+            }
+        }
+
+        const Tiers = enum { id_partial, title_exact, title_substr };
+        inline for ([_]Tiers{ .id_partial, .title_exact, .title_substr }) |tier| {
+            var match_idx: ?usize = null;
+            var match_count: usize = 0;
+            for (items, 0..) |it, idx| {
+                const hit = switch (tier) {
+                    .id_partial => std.mem.endsWith(u8, it.id, resume_id) or std.mem.indexOf(u8, it.id, resume_id) != null,
+                    .title_exact => std.mem.eql(u8, it.title, resume_id),
+                    .title_substr => std.mem.indexOf(u8, it.title, resume_id) != null,
+                };
+                if (hit) {
+                    match_idx = idx;
+                    match_count += 1;
+                }
+            }
+            if (match_count > 1) return .ambiguous;
+            if (match_count == 1) {
+                const it = items[match_idx.?];
+                const id_dup = try gpa.dupe(u8, it.id);
+                errdefer gpa.free(id_dup);
+                const path_dup = try gpa.dupe(u8, it.path);
+                return .{ .matched = .{ .id = id_dup, .path = path_dup } };
+            }
+        }
+        return .not_found;
+    }
+
+    if (continue_latest) {
+        const items = try store_mod.listSessionsInDir(io, gpa, sessions_dir);
+        defer store_mod.freeSessionSummaries(gpa, items);
+        if (items.len == 0) return .no_previous_for_continue;
+        const id_dup = try gpa.dupe(u8, items[0].id);
+        errdefer gpa.free(id_dup);
+        const path_dup = try gpa.dupe(u8, items[0].path);
+        return .{ .matched = .{ .id = id_dup, .path = path_dup } };
+    }
+
+    return .none;
+}
+
+fn printResumeError(io: std.Io, resume_id: []const u8, ambiguous: bool) void {
+    var ebuf: [512]u8 = undefined;
+    var stderr = std.Io.File.stderr().writer(io, &ebuf);
+    if (ambiguous) {
+        stderr.interface.print("zbit: session '{s}' matches multiple sessions (run `zbit session list` to pick an exact ID)\n", .{resume_id}) catch {};
+    } else {
+        stderr.interface.print("zbit: session '{s}' not found in workspace (run `zbit session list`)\n", .{resume_id}) catch {};
+    }
+    stderr.interface.flush() catch {};
+}
+
 fn execHeadlessRun(
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -937,6 +1035,34 @@ fn execHeadlessRun(
     } else null;
     defer if (storage_opt) |s| s.deinit(gpa);
 
+    var lookup_sdir_owned: ?[]u8 = null;
+    defer if (lookup_sdir_owned) |d| gpa.free(d);
+    var resume_res: ResumeResolution = .none;
+    defer resume_res.deinit(gpa);
+    if (!opts.dump_system_prompt and (opts.resume_id.len > 0 or opts.continue_latest)) {
+        const sdir = if (storage_opt) |s| s.sessions_dir else blk: {
+            const d = try store_mod.computeWorkspaceSessionsDir(io, gpa, ext.global_dir, canon_cwd);
+            lookup_sdir_owned = d;
+            break :blk d;
+        };
+        resume_res = try resolveWorkspaceResumeTarget(gpa, io, sdir, opts.resume_id, opts.continue_latest);
+        switch (resume_res) {
+            .not_found => {
+                printResumeError(io, opts.resume_id, false);
+                return serve_mod.ExitCode.runtime_error;
+            },
+            .ambiguous => {
+                printResumeError(io, opts.resume_id, true);
+                return serve_mod.ExitCode.runtime_error;
+            },
+            else => {},
+        }
+    }
+    const resume_path_opt: ?[]const u8 = switch (resume_res) {
+        .matched => |m| m.path,
+        else => null,
+    };
+
     const max_out: u32 = if (ext.config.activeModelProfile()) |p| p.max_output_tokens else ext_mod.default_max_output_tokens;
     const session = try agent_mod.Session.create(&allocs, io, .{
         .endpoint_url = ext.config.effectiveEndpoint(),
@@ -944,7 +1070,7 @@ fn execHeadlessRun(
         .model = ext.config.model,
         .wal_path = if (storage_opt) |s| s.wal_path else "",
         .sessions_dir = if (storage_opt) |s| s.sessions_dir else "",
-        .auto_remove_empty_wal = false,
+        .auto_remove_empty_wal = (resume_path_opt != null),
         .blob_dir = if (storage_opt) |s| s.blob_dir else "",
         .interactive_mode = false,
         .max_steps_per_turn = opts.max_turns,
@@ -955,6 +1081,20 @@ fn execHeadlessRun(
         .keep_recent_tokens = ext.config.compaction_keep_recent_tokens,
     }, &ext, &reg);
     defer session.deinit();
+
+    if (resume_path_opt) |rpath| {
+        const tr = session.switchToWalAndExportTranscriptJson(rpath, gpa) catch |err| switch (err) {
+            error.SessionLocked => {
+                var ebuf: [256]u8 = undefined;
+                var stderr = std.Io.File.stderr().writer(io, &ebuf);
+                stderr.interface.print("zbit: session '{s}' is locked by another process\n", .{rpath}) catch {};
+                stderr.interface.flush() catch {};
+                return serve_mod.ExitCode.session_locked;
+            },
+            else => return err,
+        };
+        gpa.free(tr);
+    }
 
     if (opts.dump_system_prompt) {
         var buf: [4096]u8 = undefined;
@@ -2164,7 +2304,7 @@ fn execInteractiveTui(
     io: std.Io,
     env_map: *std.process.Environ.Map,
     opts: RunOptions,
-) !void {
+) !u8 {
     const canon_cwd = try resolveCanonicalDirAlloc(gpa, io, opts.cwd);
     defer gpa.free(canon_cwd);
     const allocs = mem_mod.Allocators.init(gpa);
@@ -2176,6 +2316,28 @@ fn execInteractiveTui(
     const sessions_dir = try store_mod.computeWorkspaceSessionsDir(io, gpa, ext.global_dir, canon_cwd);
     defer gpa.free(sessions_dir);
     try std.Io.Dir.cwd().createDirPath(io, sessions_dir);
+
+    var resume_res = try resolveWorkspaceResumeTarget(gpa, io, sessions_dir, opts.resume_id, opts.continue_latest);
+    defer resume_res.deinit(gpa);
+    var resume_target_opt: ?[]const u8 = null;
+    var startup_notice_opt: ?[]const u8 = null;
+    switch (resume_res) {
+        .none => {},
+        .no_previous_for_continue => {
+            startup_notice_opt = "no previous session; started new";
+        },
+        .matched => |m| {
+            resume_target_opt = m.path;
+        },
+        .not_found => {
+            printResumeError(io, opts.resume_id, false);
+            return serve_mod.ExitCode.runtime_error;
+        },
+        .ambiguous => {
+            printResumeError(io, opts.resume_id, true);
+            return serve_mod.ExitCode.runtime_error;
+        },
+    }
 
     const trimmed_dir = std.mem.trimEnd(u8, sessions_dir, "/");
     const blob_dir = try gpa.print("{s}/blobs", .{trimmed_dir});
@@ -2225,7 +2387,11 @@ fn execInteractiveTui(
     server_started = true;
 
     const initial: ?[]const u8 = if (opts.prompt.len > 0) opts.prompt else null;
-    var exit_summary = try tui_mod.runWithPrompt(gpa, io, env_map, &client, initial);
+    var exit_summary = try tui_mod.runWithOptions(gpa, io, env_map, &client, .{
+        .initial_prompt = initial,
+        .initial_resume_target = resume_target_opt,
+        .startup_notice = startup_notice_opt,
+    });
     client.deinit();
     try group.await(io);
 
@@ -2278,6 +2444,7 @@ fn execInteractiveTui(
         tui_mod.formatExitSummary(&stdout.interface, &exit_summary) catch {};
         stdout.interface.flush() catch {};
     }
+    return serve_mod.ExitCode.ok;
 }
 
 test "parseCliArgs covers orthogonal CLI hierarchy, help topics, strict version/update separation, and error code 2 cases" {
@@ -3882,4 +4049,68 @@ test "parseCliArgs update flags, compareSemver, release JSON parsing, and SHA256
 
 test "ZBIT_VERSION literal stays in sync with ext.ZBIT_VERSION exposed over config/get" {
     try std.testing.expectEqualStrings(ZBIT_VERSION, ext_mod.ZBIT_VERSION);
+}
+
+test "resolveWorkspaceResumeTarget resolves continue_latest, exact ID, partial ID, title, missing, and ambiguous" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const sdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "sessions" });
+    defer gpa.free(sdir);
+    try std.Io.Dir.cwd().createDirPath(io, sdir);
+
+    // 1. Empty workspace -> -c reports no_previous_for_continue; --resume reports not_found
+    {
+        var r_empty = try resolveWorkspaceResumeTarget(gpa, io, sdir, "", true);
+        defer r_empty.deinit(gpa);
+        try std.testing.expect(r_empty == .no_previous_for_continue);
+
+        var r_miss = try resolveWorkspaceResumeTarget(gpa, io, sdir, "s_missing", false);
+        defer r_miss.deinit(gpa);
+        try std.testing.expect(r_miss == .not_found);
+    }
+
+    // 2. Two sessions -> -c picks newest; exact, suffix, title, ambiguous all behave cleanly
+    const p1 = try std.fs.path.join(gpa, &.{ sdir, "s_1700000100_1_111.wal" });
+    defer gpa.free(p1);
+    {
+        var w1 = try store_mod.WalWriter.open(io, p1);
+        defer w1.deinit(io);
+        _ = try w1.appendFsync(io, gpa, .{ .seq = 1, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"alpha task\"}" });
+    }
+    const p2 = try std.fs.path.join(gpa, &.{ sdir, "s_1700000200_1_222.wal" });
+    defer gpa.free(p2);
+    {
+        var w2 = try store_mod.WalWriter.open(io, p2);
+        defer w2.deinit(io);
+        _ = try w2.appendFsync(io, gpa, .{ .seq = 1, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"beta task\"}" });
+    }
+
+    {
+        var r_cont = try resolveWorkspaceResumeTarget(gpa, io, sdir, "", true);
+        defer r_cont.deinit(gpa);
+        try std.testing.expectEqualStrings("s_1700000200_1_222", r_cont.matched.id);
+
+        var r_exact = try resolveWorkspaceResumeTarget(gpa, io, sdir, "s_1700000100_1_111", false);
+        defer r_exact.deinit(gpa);
+        try std.testing.expectEqualStrings(p1, r_exact.matched.path);
+
+        var r_suffix = try resolveWorkspaceResumeTarget(gpa, io, sdir, "111", false);
+        defer r_suffix.deinit(gpa);
+        try std.testing.expectEqualStrings("s_1700000100_1_111", r_suffix.matched.id);
+
+        var r_title = try resolveWorkspaceResumeTarget(gpa, io, sdir, "beta", false);
+        defer r_title.deinit(gpa);
+        try std.testing.expectEqualStrings("s_1700000200_1_222", r_title.matched.id);
+
+        var r_ambig = try resolveWorkspaceResumeTarget(gpa, io, sdir, "1700000", false);
+        defer r_ambig.deinit(gpa);
+        try std.testing.expect(r_ambig == .ambiguous);
+
+        var r_wal = try resolveWorkspaceResumeTarget(gpa, io, sdir, p1, false);
+        defer r_wal.deinit(gpa);
+        try std.testing.expectEqualStrings("s_1700000100_1_111", r_wal.matched.id);
+    }
 }
