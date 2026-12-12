@@ -53,6 +53,7 @@ pub const VisualRowKind = enum {
     tool_header,
     tool_output,
     diff_row,
+    turn_files,
     heading,
     code_open,
     code_line,
@@ -227,6 +228,8 @@ pub const VisualRow = struct {
     fold_key: ?u64 = null,
     fold_is_folded: bool = false,
     fold_rail: FoldRail = .none,
+    in_group: bool = false,
+    outer_rail: FoldRail = .none,
     prefix: []const u8 = "",
     text: []const u8 = "",
     spans: []const InlineSpan = &.{},
@@ -261,6 +264,7 @@ pub const VisualRowCacheKey = struct {
     details_expanded: bool = false,
     effective_turn_fold: TurnFoldMode = .auto,
     fold_override_gen: u64 = 0,
+    timeline_prefs_gen: u64 = 0,
     active_thinking_tenth: ?u64 = null,
     has_pending_thinking: bool = false,
     pending_thinking_len: usize = 0,
@@ -276,6 +280,7 @@ pub const VisualRowCacheKey = struct {
             a.details_expanded == b.details_expanded and
             a.effective_turn_fold == b.effective_turn_fold and
             a.fold_override_gen == b.fold_override_gen and
+            a.timeline_prefs_gen == b.timeline_prefs_gen and
             a.active_thinking_tenth == b.active_thinking_tenth and
             a.has_pending_thinking == b.has_pending_thinking and
             a.pending_thinking_len == b.pending_thinking_len and
@@ -694,6 +699,12 @@ pub const TuiAppState = struct {
     inline_edit_field: ?ConfigFieldId = null,
     inline_edit_buf: std.ArrayList(u8) = .empty,
 
+    // OpenCode-style Timeline preferences + disk persistence (`timeline.json`)
+    timeline_prefs: theme.TimelinePrefs = .{},
+    timeline_prefs_gen: u64 = 0,
+    timeline_prefs_path_buf: [std.fs.max_path_bytes]u8 = @splat(0),
+    timeline_prefs_path_len: usize = 0,
+
     // Outbound JSON-RPC correlation IDs
     req_config_get: ?u64 = null,
     req_config_set: ?u64 = null,
@@ -952,20 +963,141 @@ pub const TuiAppState = struct {
 
     pub fn initPersistentHistory(self: *TuiAppState, l0: std.mem.Allocator, io: std.Io, env_map: *std.process.Environ.Map) void {
         var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        var tl_buf: [std.fs.max_path_bytes]u8 = undefined;
         const p: []const u8 = if (env_map.get("ZBIT_CONFIG_DIR")) |dir| blk: {
             if (dir.len == 0) break :blk "";
             const trimmed = std.mem.trimEnd(u8, dir, "/");
             const base = if (trimmed.len > 0) trimmed else "/";
+            const tl_p = std.fmt.bufPrint(&tl_buf, "{s}/timeline.json", .{base}) catch "";
+            if (tl_p.len > 0) {
+                self.setTimelinePrefsPath(tl_p);
+                self.loadTimelinePrefsFromDisk(l0, io);
+            }
             break :blk std.fmt.bufPrint(&path_buf, "{s}/history.jsonl", .{base}) catch return;
         } else if (env_map.get("HOME")) |home| blk: {
             if (home.len == 0) break :blk "";
             const trimmed = std.mem.trimEnd(u8, home, "/");
             const base = if (trimmed.len > 0) trimmed else "";
+            const tl_p = std.fmt.bufPrint(&tl_buf, "{s}/.config/zbit/timeline.json", .{base}) catch "";
+            if (tl_p.len > 0) {
+                self.setTimelinePrefsPath(tl_p);
+                self.loadTimelinePrefsFromDisk(l0, io);
+            }
             break :blk std.fmt.bufPrint(&path_buf, "{s}/.config/zbit/history.jsonl", .{base}) catch return;
         } else "";
         if (p.len == 0) return;
         self.setHistoryPath(p);
         self.loadHistoryFromDisk(l0, io);
+    }
+
+    pub fn bumpTimelinePrefs(self: *TuiAppState) void {
+        self.timeline_prefs_gen +%= 1;
+        self.row_cache.invalidate();
+    }
+
+    pub fn setTimelinePrefsPath(self: *TuiAppState, path: []const u8) void {
+        const len = @min(path.len, self.timeline_prefs_path_buf.len);
+        @memcpy(self.timeline_prefs_path_buf[0..len], path[0..len]);
+        self.timeline_prefs_path_len = len;
+    }
+
+    pub fn timelinePrefsPath(self: *const TuiAppState) []const u8 {
+        return self.timeline_prefs_path_buf[0..self.timeline_prefs_path_len];
+    }
+
+    fn applyCatJson(dst: *theme.TimelineCategorySetting, obj: std.json.ObjectMap) void {
+        if (obj.get("placement")) |pv| {
+            if (pv == .string) {
+                if (theme.TimelinePlacement.fromStr(pv.string)) |pl| {
+                    dst.placement = pl;
+                    if (pl != .hidden) dst.last_visible = pl;
+                }
+            }
+        }
+        if (obj.get("details")) |dv| {
+            if (dv == .string) {
+                if (theme.TimelineExpansion.fromStr(dv.string)) |ex| dst.details = ex;
+            }
+        }
+    }
+
+    pub fn loadTimelinePrefsFromDisk(self: *TuiAppState, l0: std.mem.Allocator, io: std.Io) void {
+        const path = self.timelinePrefsPath();
+        if (path.len == 0) return;
+        const data = std.Io.Dir.cwd().readFileAlloc(io, path, l0, .limited(64 * 1024)) catch return;
+        defer l0.free(data);
+
+        const parsed = std.json.parseFromSlice(std.json.Value, l0, data, .{}) catch return;
+        defer parsed.deinit();
+        if (parsed.value != .object) return;
+        const root = parsed.value.object;
+
+        if (root.get("detail")) |dv| {
+            if (dv == .object) {
+                const do = dv.object;
+                if (do.get("shell")) |v| if (v == .object) applyCatJson(&self.timeline_prefs.detail.shell, v.object);
+                if (do.get("edit")) |v| if (v == .object) applyCatJson(&self.timeline_prefs.detail.edit, v.object);
+                if (do.get("thinking")) |v| if (v == .object) applyCatJson(&self.timeline_prefs.detail.thinking, v.object);
+                if (do.get("tools")) |v| if (v == .object) applyCatJson(&self.timeline_prefs.detail.tools, v.object);
+            }
+        }
+        if (root.get("width")) |wv| {
+            if (wv == .string) {
+                if (theme.TimelineWidth.fromStr(wv.string)) |tw| self.timeline_prefs.width = tw;
+            }
+        }
+        if (root.get("fold_long_messages")) |v| if (v == .bool) {
+            self.timeline_prefs.fold_long_messages = v.bool;
+        };
+        if (root.get("changed_files")) |v| if (v == .bool) {
+            self.timeline_prefs.changed_files = v.bool;
+        };
+        if (root.get("wrap_code")) |v| if (v == .bool) {
+            self.timeline_prefs.wrap_code = v.bool;
+        };
+        if (root.get("scroll_on_submit")) |v| if (v == .bool) {
+            self.timeline_prefs.scroll_on_submit = v.bool;
+        };
+        self.bumpTimelinePrefs();
+    }
+
+    pub fn saveTimelinePrefsToDisk(self: *const TuiAppState, alloc: std.mem.Allocator, io: std.Io) void {
+        const path = self.timelinePrefsPath();
+        if (path.len == 0) return;
+        const parent = std.fs.path.dirname(path) orelse ".";
+        if (!std.mem.eql(u8, parent, ".")) {
+            std.Io.Dir.cwd().createDirPath(io, parent) catch return;
+        }
+        var w: std.Io.Writer.Allocating = .init(alloc);
+        defer w.deinit();
+        const p = self.timeline_prefs;
+        w.writer.print(
+            \\{{"detail":{{"shell":{{"placement":"{s}","details":"{s}"}},"edit":{{"placement":"{s}","details":"{s}"}},"thinking":{{"placement":"{s}","details":"{s}"}},"tools":{{"placement":"{s}","details":"{s}"}}}},"width":"{s}","fold_long_messages":{},"changed_files":{},"wrap_code":{},"scroll_on_submit":{}}}
+            \\
+        , .{
+            p.detail.shell.placement.toStr(),
+            p.detail.shell.details.toStr(),
+            p.detail.edit.placement.toStr(),
+            p.detail.edit.details.toStr(),
+            p.detail.thinking.placement.toStr(),
+            p.detail.thinking.details.toStr(),
+            p.detail.tools.placement.toStr(),
+            p.detail.tools.details.toStr(),
+            p.width.toStr(),
+            p.fold_long_messages,
+            p.changed_files,
+            p.wrap_code,
+            p.scroll_on_submit,
+        }) catch return;
+
+        var dir = std.Io.Dir.cwd().openDir(io, parent, .{ .iterate = true }) catch return;
+        defer dir.close(io);
+        const base = std.fs.path.basename(path);
+        var atomic = dir.createFileAtomic(io, base, .{ .make_path = true, .replace = true }) catch return;
+        defer atomic.deinit(io);
+        atomic.file.writeStreamingAll(io, w.written()) catch return;
+        atomic.file.sync(io) catch {};
+        atomic.replace(io) catch return;
     }
 
     pub fn loadHistoryFromDisk(self: *TuiAppState, l0: std.mem.Allocator, io: std.Io) void {
@@ -1355,6 +1487,8 @@ pub fn syncViewSubModes(state: *TuiAppState, vm: ViewMode) void {
     state.details_expanded = false;
     state.turn_fold_override = null;
     state.clearFoldOverrides();
+    state.timeline_prefs.detail = theme.TimelineDetail.fromViewMode(vm);
+    state.bumpTimelinePrefs();
 }
 
 pub fn syncLocalStateFromPanelField(state: *TuiAppState, fid: ConfigFieldId) void {

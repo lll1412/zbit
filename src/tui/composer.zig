@@ -27,6 +27,7 @@ pub const SlashCommandId = enum {
     permissions,
     config,
     theme,
+    timeline,
     new,
     resume_cmd,
     fork,
@@ -56,8 +57,9 @@ pub const BUILTIN_SLASH_COMMANDS = [_]SlashCommandSpec{
     .{ .id = .model, .name = "model", .args_hint = "<[provider/]model>", .domain = .model_runtime, .summary = "Switch active model profile" },
     .{ .id = .thinking, .name = "thinking", .alias = "effort", .args_hint = "<off|low|medium|high|xhigh>", .domain = .model_runtime, .summary = "Set reasoning effort level" },
     .{ .id = .permissions, .name = "permissions", .args_hint = "<ask|auto|full-access>", .domain = .model_runtime, .summary = "Switch permission mode (ask/auto/full-access)" },
-    .{ .id = .config, .name = "config", .alias = "settings", .args_hint = "[set|explain]", .domain = .model_runtime, .summary = "Open 5-tab config & policy panel" },
+    .{ .id = .config, .name = "config", .alias = "settings", .args_hint = "[set|explain]", .domain = .model_runtime, .summary = "Open 6-tab config & policy panel" },
     .{ .id = .theme, .name = "theme", .args_hint = "[system|dark|light|tokyonight|catppuccin|gruvbox|nord]", .domain = .model_runtime, .summary = "Switch TUI theme (system follows the terminal)" },
+    .{ .id = .timeline, .name = "timeline", .args_hint = "[text-only|quiet|compact|detailed|everything]", .domain = .model_runtime, .summary = "Configure timeline detail, grouping & layout" },
     // 会话生命周期 (4)
     .{ .id = .new, .name = "new", .alias = "clear", .domain = .session_lifecycle, .summary = "Start a fresh session" },
     .{ .id = .resume_cmd, .name = "resume", .args_hint = "[title]", .domain = .session_lifecycle, .summary = "Resume an existing WAL session" },
@@ -473,6 +475,7 @@ pub const DataPanelTab = enum(u8) {
     jobs = 2,
     status = 3,
     help = 4,
+    timeline = 5,
 
     pub fn label(self: DataPanelTab) []const u8 {
         return switch (self) {
@@ -481,13 +484,14 @@ pub const DataPanelTab = enum(u8) {
             .jobs => "jobs",
             .status => "status",
             .help => "help",
+            .timeline => "timeline",
         };
     }
 
     pub fn isReadOnly(self: DataPanelTab) bool {
         return switch (self) {
             .context, .status, .help => true,
-            .config, .jobs => false,
+            .config, .jobs, .timeline => false,
         };
     }
 };
@@ -593,6 +597,8 @@ pub const DataPanelState = struct {
     config_vp: ListViewport = .{ .total_items = ConfigFieldId.count },
     jobs_vp: ListViewport = .{},
     readonly_vp: ListViewport = .{},
+    timeline_vp: ListViewport = .{ .total_items = 7 },
+    timeline_advanced_open: bool = false,
     status_slot_buf: [128]u8 = @splat(0),
     status_slot_len: usize = 0,
     config_fields: [ConfigFieldId.count]ConfigField = defaultConfigFields(),
@@ -618,6 +624,7 @@ pub const DataPanelState = struct {
         self.setStatusSlot(switch (tab) {
             .config => "↑/↓ sel · ←/→ chg · Enter edit · r refresh",
             .jobs => "↑/↓ select · x kill -pgid · r refresh",
+            .timeline => "↑/↓ sel · ←/→ adj · v show · g group · f fold · Esc close",
             .context, .status, .help => "↑/↓ scroll",
         });
     }

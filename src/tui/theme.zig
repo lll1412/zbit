@@ -69,6 +69,239 @@ pub const ViewMode = enum {
     }
 };
 
+pub const TimelinePlacement = enum(u8) {
+    separate,
+    grouped,
+    hidden,
+
+    pub fn toStr(self: TimelinePlacement) []const u8 {
+        return switch (self) {
+            .separate => "separate",
+            .grouped => "grouped",
+            .hidden => "hidden",
+        };
+    }
+
+    pub fn fromStr(s: []const u8) ?TimelinePlacement {
+        if (std.mem.eql(u8, s, "separate")) return .separate;
+        if (std.mem.eql(u8, s, "grouped")) return .grouped;
+        if (std.mem.eql(u8, s, "hidden")) return .hidden;
+        return null;
+    }
+};
+
+pub const TimelineExpansion = enum(u8) {
+    collapsed,
+    expanded,
+
+    pub fn toStr(self: TimelineExpansion) []const u8 {
+        return switch (self) {
+            .collapsed => "collapsed",
+            .expanded => "expanded",
+        };
+    }
+
+    pub fn fromStr(s: []const u8) ?TimelineExpansion {
+        if (std.mem.eql(u8, s, "collapsed")) return .collapsed;
+        if (std.mem.eql(u8, s, "expanded")) return .expanded;
+        return null;
+    }
+};
+
+pub const TimelineCategory = enum(u8) {
+    shell,
+    edit,
+    thinking,
+    tools,
+
+    pub fn label(self: TimelineCategory) []const u8 {
+        return switch (self) {
+            .shell => "Shell",
+            .edit => "Edit",
+            .thinking => "Thinking",
+            .tools => "Other tools",
+        };
+    }
+};
+
+pub const TimelineCategorySetting = struct {
+    placement: TimelinePlacement = .grouped,
+    details: TimelineExpansion = .collapsed,
+    last_visible: TimelinePlacement = .grouped,
+
+    pub fn eqlForCat(a: TimelineCategorySetting, b: TimelineCategorySetting, cat: TimelineCategory) bool {
+        if (a.placement != b.placement) return false;
+        if (a.placement == .hidden or cat == .tools) return true;
+        return a.details == b.details;
+    }
+};
+
+pub const TimelinePreset = enum(u8) {
+    text_only = 0,
+    quiet = 1,
+    compact = 2,
+    detailed = 3,
+    everything = 4,
+
+    pub const all = [_]TimelinePreset{ .text_only, .quiet, .compact, .detailed, .everything };
+
+    pub fn toStr(self: TimelinePreset) []const u8 {
+        return switch (self) {
+            .text_only => "text-only",
+            .quiet => "quiet",
+            .compact => "compact",
+            .detailed => "detailed",
+            .everything => "everything",
+        };
+    }
+
+    pub fn fromStr(s: []const u8) ?TimelinePreset {
+        if (std.mem.eql(u8, s, "text-only") or std.mem.eql(u8, s, "text_only")) return .text_only;
+        if (std.mem.eql(u8, s, "quiet")) return .quiet;
+        if (std.mem.eql(u8, s, "compact")) return .compact;
+        if (std.mem.eql(u8, s, "detailed") or std.mem.eql(u8, s, "normal")) return .detailed;
+        if (std.mem.eql(u8, s, "everything") or std.mem.eql(u8, s, "verbose")) return .everything;
+        return null;
+    }
+
+    pub fn summaryDesc(self: TimelinePreset) []const u8 {
+        return switch (self) {
+            .text_only => "Show messages only; hide shell, edits, thinking & tools.",
+            .quiet => "Group file edits only; hide shell, thinking & other tools.",
+            .compact => "Group activities and collapse details. Messages always shown.",
+            .detailed => "Show shell & edits separately; group thinking & tools.",
+            .everything => "Show all shell, edits, thinking & tools expanded separately.",
+        };
+    }
+};
+
+pub const TimelineWidth = enum(u8) {
+    focused = 0,
+    comfortable = 1,
+    wide = 2,
+
+    pub fn toStr(self: TimelineWidth) []const u8 {
+        return switch (self) {
+            .focused => "focused",
+            .comfortable => "comfortable",
+            .wide => "wide",
+        };
+    }
+
+    pub fn fromStr(s: []const u8) ?TimelineWidth {
+        if (std.mem.eql(u8, s, "focused")) return .focused;
+        if (std.mem.eql(u8, s, "comfortable")) return .comfortable;
+        if (std.mem.eql(u8, s, "wide")) return .wide;
+        return null;
+    }
+
+    pub fn next(self: TimelineWidth) TimelineWidth {
+        return switch (self) {
+            .focused => .comfortable,
+            .comfortable => .wide,
+            .wide => .focused,
+        };
+    }
+
+    pub fn prev(self: TimelineWidth) TimelineWidth {
+        return switch (self) {
+            .focused => .wide,
+            .comfortable => .focused,
+            .wide => .comfortable,
+        };
+    }
+};
+
+pub const TimelineDetail = struct {
+    shell: TimelineCategorySetting = .{ .placement = .grouped, .details = .collapsed, .last_visible = .grouped },
+    edit: TimelineCategorySetting = .{ .placement = .grouped, .details = .collapsed, .last_visible = .grouped },
+    thinking: TimelineCategorySetting = .{ .placement = .grouped, .details = .collapsed, .last_visible = .grouped },
+    tools: TimelineCategorySetting = .{ .placement = .grouped, .details = .collapsed, .last_visible = .grouped },
+
+    pub fn fromPreset(p: TimelinePreset) TimelineDetail {
+        return switch (p) {
+            .text_only => .{
+                .shell = .{ .placement = .hidden, .details = .collapsed, .last_visible = .grouped },
+                .edit = .{ .placement = .hidden, .details = .collapsed, .last_visible = .grouped },
+                .thinking = .{ .placement = .hidden, .details = .collapsed, .last_visible = .grouped },
+                .tools = .{ .placement = .hidden, .details = .collapsed, .last_visible = .grouped },
+            },
+            .quiet => .{
+                .shell = .{ .placement = .hidden, .details = .collapsed, .last_visible = .grouped },
+                .edit = .{ .placement = .grouped, .details = .collapsed, .last_visible = .grouped },
+                .thinking = .{ .placement = .hidden, .details = .collapsed, .last_visible = .grouped },
+                .tools = .{ .placement = .hidden, .details = .collapsed, .last_visible = .grouped },
+            },
+            .compact => .{},
+            .detailed => .{
+                .shell = .{ .placement = .separate, .details = .expanded, .last_visible = .separate },
+                .edit = .{ .placement = .separate, .details = .expanded, .last_visible = .separate },
+                .thinking = .{ .placement = .grouped, .details = .collapsed, .last_visible = .grouped },
+                .tools = .{ .placement = .grouped, .details = .collapsed, .last_visible = .grouped },
+            },
+            .everything => .{
+                .shell = .{ .placement = .separate, .details = .expanded, .last_visible = .separate },
+                .edit = .{ .placement = .separate, .details = .expanded, .last_visible = .separate },
+                .thinking = .{ .placement = .separate, .details = .expanded, .last_visible = .separate },
+                .tools = .{ .placement = .separate, .details = .expanded, .last_visible = .separate },
+            },
+        };
+    }
+
+    pub fn fromViewMode(vm: ViewMode) TimelineDetail {
+        return switch (vm) {
+            .compact => fromPreset(.compact),
+            .normal => fromPreset(.detailed),
+            .verbose => fromPreset(.everything),
+        };
+    }
+
+    pub fn matchedPreset(self: TimelineDetail) ?TimelinePreset {
+        for (TimelinePreset.all) |p| {
+            const exp = fromPreset(p);
+            if (self.shell.eqlForCat(exp.shell, .shell) and
+                self.edit.eqlForCat(exp.edit, .edit) and
+                self.thinking.eqlForCat(exp.thinking, .thinking) and
+                self.tools.eqlForCat(exp.tools, .tools))
+            {
+                return p;
+            }
+        }
+        return null;
+    }
+
+    pub fn category(self: TimelineDetail, cat: TimelineCategory) TimelineCategorySetting {
+        return switch (cat) {
+            .shell => self.shell,
+            .edit => self.edit,
+            .thinking => self.thinking,
+            .tools => self.tools,
+        };
+    }
+
+    pub fn categoryPtr(self: *TimelineDetail, cat: TimelineCategory) *TimelineCategorySetting {
+        return switch (cat) {
+            .shell => &self.shell,
+            .edit => &self.edit,
+            .thinking => &self.thinking,
+            .tools => &self.tools,
+        };
+    }
+
+    pub fn hasDetailsToggle(cat: TimelineCategory) bool {
+        return cat != .tools;
+    }
+};
+
+pub const TimelinePrefs = struct {
+    detail: TimelineDetail = TimelineDetail.fromPreset(.compact),
+    width: TimelineWidth = .comfortable,
+    fold_long_messages: bool = false,
+    changed_files: bool = false,
+    wrap_code: bool = true,
+    scroll_on_submit: bool = true,
+};
+
 pub const ThemeTokens = struct {
     mode: ThemeMode,
     bg_shadow: vaxis.Color,
@@ -745,10 +978,13 @@ pub const Layout = struct {
     pub const composer_max_rows: u16 = 5;
     pub const composer_bottom_gap: u16 = 1;
     pub const composer_top_gap: u16 = 0;
-    pub const composer_pad_y: u16 = 1;
+    pub const composer_pad_y: u16 = 0;
     pub const composer_pad_min_height: u16 = 14;
     pub const composer_border_min_height: u16 = 10;
     pub const composer_gap_min_height: u16 = 10;
+    pub const user_msg_fold_lines: usize = 12;
+    pub const timeline_width_focused: u16 = 76;
+    pub const timeline_width_comfortable: u16 = 104;
     pub const normal_tool_preview_lines: usize = 3;
     pub const tool_output_cap_lines: usize = 10;
     pub const auto_fold_keep_recent_turns: usize = 2;

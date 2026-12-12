@@ -118,6 +118,9 @@ pub fn handleMouseEvent(l0: std.mem.Allocator, vx: *vaxis.Vaxis, state: *TuiAppS
                     state.panel.config_vp.moveUp(state.panel.bodyRows());
                 } else if (state.panel.tab == .jobs) {
                     state.panel.jobs_vp.moveUp(state.panel.bodyRows());
+                } else if (state.panel.tab == .timeline) {
+                    state.panel.timeline_vp.total_items = if (state.panel.timeline_advanced_open) 11 else 7;
+                    state.panel.timeline_vp.moveUp(state.panel.bodyRows());
                 } else if (state.panel.tab.isReadOnly()) {
                     state.panel.readonly_vp.scrollBy(-Layout.mouse_scroll_step, state.panel.bodyRows());
                 }
@@ -141,6 +144,9 @@ pub fn handleMouseEvent(l0: std.mem.Allocator, vx: *vaxis.Vaxis, state: *TuiAppS
                     state.panel.config_vp.moveDown(state.panel.bodyRows());
                 } else if (state.panel.tab == .jobs) {
                     state.panel.jobs_vp.moveDown(state.panel.bodyRows());
+                } else if (state.panel.tab == .timeline) {
+                    state.panel.timeline_vp.total_items = if (state.panel.timeline_advanced_open) 11 else 7;
+                    state.panel.timeline_vp.moveDown(state.panel.bodyRows());
                 } else if (state.panel.tab.isReadOnly()) {
                     state.panel.readonly_vp.scrollBy(Layout.mouse_scroll_step, state.panel.bodyRows());
                 }
@@ -761,7 +767,7 @@ fn handleKeyPressInner(
             if (state.panel.tab == .context) sendContextStatsRpc(client, state);
             return;
         }
-        if (key.codepoint >= '1' and key.codepoint <= '5' and !key.mods.ctrl and !key.mods.alt) {
+        if (key.codepoint >= '1' and key.codepoint <= '6' and !key.mods.ctrl and !key.mods.alt) {
             const idx: u8 = @intCast(key.codepoint - '1');
             state.panel.openTab(@fromBackingInt(@intCast(idx)));
             if (state.panel.tab == .jobs) sendJobsListRpc(client, state);
@@ -825,6 +831,8 @@ fn handleKeyPressInner(
             } else if (key.matches(vaxis.Key.down, .{}) or key.matches('j', .{})) {
                 state.panel.jobs_vp.moveDownWrap(state.panel.bodyRows());
             }
+        } else if (state.panel.tab == .timeline) {
+            try handleTimelinePanelKey(l0, state, key);
         } else if (state.panel.tab.isReadOnly()) {
             if (key.matches(vaxis.Key.up, .{}) or key.matches('k', .{})) {
                 state.panel.readonly_vp.scrollBy(-1, state.panel.bodyRows());
@@ -1580,6 +1588,104 @@ fn handleConfigPickerKey(l0: std.mem.Allocator, client: *serve.Client, state: *T
     }
 }
 
+fn handleTimelinePanelKey(l0: std.mem.Allocator, state: *TuiAppState, key: vaxis.Key) !void {
+    const item_count: usize = if (state.panel.timeline_advanced_open) 11 else 7;
+    state.panel.timeline_vp.total_items = item_count;
+    if (key.matches(vaxis.Key.up, .{}) or key.matches('k', .{})) {
+        state.panel.timeline_vp.moveUpWrap(state.panel.bodyRows());
+        return;
+    }
+    if (key.matches(vaxis.Key.down, .{}) or key.matches('j', .{})) {
+        state.panel.timeline_vp.moveDownWrap(state.panel.bodyRows());
+        return;
+    }
+
+    const sel = @min(state.panel.timeline_vp.selected, item_count - 1);
+    const is_left = key.matches(vaxis.Key.left, .{});
+    const is_right = key.matches(vaxis.Key.right, .{});
+    const is_enter = key.matches(vaxis.Key.enter, .{});
+    const is_space = (key.codepoint == ' ' and !key.mods.ctrl and !key.mods.alt);
+    var changed = false;
+
+    if (sel == 0) {
+        if (is_left or is_right or is_enter or is_space) {
+            const cur_idx: isize = if (state.timeline_prefs.detail.matchedPreset()) |mp| @intCast(@backingInt(mp)) else 2;
+            const next_idx: usize = if (is_left)
+                @intCast(@max(@as(isize, 0), cur_idx - 1))
+            else if (is_right)
+                @intCast(@min(@as(isize, 4), cur_idx + 1))
+            else
+                @intCast(@mod(cur_idx + 1, 5));
+            const new_p: theme.TimelinePreset = @fromBackingInt(@intCast(@as(u8, @intCast(next_idx))));
+            state.timeline_prefs.detail = theme.TimelineDetail.fromPreset(new_p);
+            state.clearFoldOverrides();
+            var nb: [48]u8 = undefined;
+            state.setNotice(std.fmt.bufPrint(&nb, "timeline: {s}", .{new_p.toStr()}) catch "timeline updated");
+            changed = true;
+        }
+    } else if (sel == 1) {
+        if (is_enter or is_space or is_left or is_right) {
+            state.panel.timeline_advanced_open = !state.panel.timeline_advanced_open;
+            state.panel.timeline_vp.total_items = if (state.panel.timeline_advanced_open) 11 else 7;
+        }
+    } else if (state.panel.timeline_advanced_open and sel >= 2 and sel <= 5) {
+        const cat: theme.TimelineCategory = @fromBackingInt(@intCast(@as(u8, @intCast(sel - 2))));
+        const cs = state.timeline_prefs.detail.categoryPtr(cat);
+        if (key.matches('v', .{}) or is_space) {
+            if (cs.placement == .hidden) {
+                cs.placement = cs.last_visible;
+            } else {
+                cs.last_visible = cs.placement;
+                cs.placement = .hidden;
+            }
+            changed = true;
+        } else if (key.matches('g', .{}) or is_left or is_right) {
+            cs.placement = if (cs.placement == .grouped) .separate else .grouped;
+            cs.last_visible = cs.placement;
+            changed = true;
+        } else if (key.matches('f', .{}) or is_enter) {
+            if (theme.TimelineDetail.hasDetailsToggle(cat)) {
+                cs.details = if (cs.details == .collapsed) .expanded else .collapsed;
+                state.clearFoldOverrides();
+                changed = true;
+            }
+        }
+    } else {
+        const opt_idx: usize = if (state.panel.timeline_advanced_open) sel - 6 else sel - 2;
+        if (is_left or is_right or is_enter or is_space) {
+            switch (opt_idx) {
+                0 => {
+                    state.timeline_prefs.width = if (is_left) state.timeline_prefs.width.prev() else state.timeline_prefs.width.next();
+                    changed = true;
+                },
+                1 => {
+                    state.timeline_prefs.fold_long_messages = !state.timeline_prefs.fold_long_messages;
+                    changed = true;
+                },
+                2 => {
+                    state.timeline_prefs.changed_files = !state.timeline_prefs.changed_files;
+                    changed = true;
+                },
+                3 => {
+                    state.timeline_prefs.wrap_code = !state.timeline_prefs.wrap_code;
+                    changed = true;
+                },
+                4 => {
+                    state.timeline_prefs.scroll_on_submit = !state.timeline_prefs.scroll_on_submit;
+                    changed = true;
+                },
+                else => {},
+            }
+        }
+    }
+
+    if (changed) {
+        state.bumpTimelinePrefs();
+        if (state.io_opt) |io| state.saveTimelinePrefsToDisk(l0, io);
+        state.panel.setStatusSlot("Timeline updated (saved)");
+    }
+}
+
 fn findPanelOptionIdx(options: []const []const u8, val: []const u8) ?usize {
     for (options, 0..) |opt, idx| {
         if (std.mem.eql(u8, opt, val)) return idx;
@@ -1668,7 +1774,7 @@ fn submitOrQueuePrompt(l0: std.mem.Allocator, client: *serve.Client, state: *Tui
         const mode = state.submit_mode_override orelse state.queue.default_mode;
         if (mode == .steer) {
             try state.md.appendUserMessage(l0, text);
-            state.auto_scroll = true;
+            if (state.timeline_prefs.scroll_on_submit) state.auto_scroll = true;
             try sendTurnInjectRpc(l0, client, state, "steer", text);
         } else {
             try state.queue.enqueue(l0, text, .follow_up);
@@ -1898,6 +2004,22 @@ pub fn executeSlashCommand(
             state.needs_full_refresh = true;
             state.setNotice(tf.value());
             try sendConfigSetRpc(l0, client, state, "tui.theme", tf.value());
+        },
+        .timeline => {
+            const arg = std.mem.trim(u8, slash.args, " \t\r\n");
+            if (arg.len > 0) {
+                if (theme.TimelinePreset.fromStr(arg)) |preset| {
+                    state.timeline_prefs.detail = theme.TimelineDetail.fromPreset(preset);
+                    state.clearFoldOverrides();
+                    state.bumpTimelinePrefs();
+                    if (state.io_opt) |io| state.saveTimelinePrefsToDisk(l0, io);
+                    var nb: [48]u8 = undefined;
+                    state.setNotice(std.fmt.bufPrint(&nb, "timeline: {s}", .{preset.toStr()}) catch "timeline updated");
+                    return;
+                }
+            }
+            state.panel.openTab(.timeline);
+            state.setNotice("timeline settings");
         },
         .compact => {
             var w: std.Io.Writer.Allocating = .init(l0);

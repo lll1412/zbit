@@ -1391,4 +1391,8 @@ cd /home/l/AI/apps/zbit
 12. **折叠块连续细线导轨与父子层级感（`src/tui*`）**：
    - **单一连续 1px 细线导轨（`FoldRail`）**：在 `VisualRow` 新增 `fold_rail`（`none`/`top`/`middle`/`bottom`/`footer`），移除原先粗宽 `▎` 导轨与错位 `   │ ` 竖线；折叠块展开后从标题第 0 列 `╭` 起垂直向下贯通子行 `│` 至末行 `╰`（超长折叠尾为 `╰─ ▴ collapse`），无论 Thinking 还是 Tool 块均与 `▸`/`▾` 列位对齐且收起/展开不抖动。
    - **父子色阶与 4 列缩进层级**：展开后的思考与工具父标题统一抬升至 `tokens.bg_card`，其展开内容区统一沉降至 `tokens.bg_surface`（高于画布 `bg_canvas`、低于父标题 `bg_card`）并统一缩进至第 4 列与父图标对齐，直观形成可辨识的母子嵌套层次。
+13. **3 行轻盈输入区与 OpenCode 同款时间表分组及详细度设置（`src/tui*`）**：
+   - **3 行紧致输入区**：将 `Layout.composer_pad_y` 从 `1` 调回 `0`，保留上下 `─` 横向边界线与靠左 `" > "` 提示符（默认总高 3 行：顶线 + 输入行 + 底线），兼顾透明通透感与不臃肿的屏占比。
+   - **OpenCode 风格时间轴分组与 5 档预设**：参照 `anomalyco/opencode` 的 `timeline/{detail,place}.ts` 与 `context-group-label.ts` 建立 `TimelinePreset`（`text-only` / `quiet` / `compact` / `detailed` / `everything`）与分类策略（`shell` / `edit` / `thinking` / `tools` 各自支持显示/隐藏、分组/独立与默认折叠/展开）。默认 `compact` 下将连续多个思考与工具自动收敛为 `▸ Used N <Categories> · <dur>` 摘要组，展开后呈现第 0 列连续外导轨与第 6 列内嵌细线层级；活动中的调用与错误项始终不被隐藏。
+   - **时间轴设置标签页（`Ctrl+P` `6 timeline` / `/timeline`）与 `timeline.json` 持久化**：提供 5 档可视化滑条（`●───●───◉───○───○`）、可展开 `Advanced` 矩阵（`Show / Group / Fold`）以及 **Timeline width**（`focused` 76 列 / `comfortable` 104 列 / `wide` 全宽）、**Fold long messages（>12 行）**、**Changed files per turn**（每轮底部变更文件摘要）、**Code block word wrap**（代码块自动换行开关）与 **Scroll to bottom on submit**，所有修改实时生效并持久化至 `$ZBIT_CONFIG_DIR/timeline.json`。
 

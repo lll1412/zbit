@@ -564,16 +564,14 @@ def main() -> int:
         pty_sess = PtySession(ws_dir, env, cols=80, rows=24)
         try:
             pty_sess.wait_for(
-                lambda s: "ctx " in s.row_text(23) and "cache " in s.row_text(23) and " > " in s.row_text(20),
+                lambda s: "ctx " in s.row_text(23) and "cache " in s.row_text(23) and " > " in s.row_text(21),
                 timeout=8.0,
                 desc="initial TUI frame",
             )
             assert "zbit · " not in pty_sess.screen.row_text(0), f"Top bar should be removed: {pty_sess.screen.row_text(0)}"
-            assert "────" in pty_sess.screen.row_text(18), f"Top composer border missing at row 18: {pty_sess.screen.row_text(18)!r}"
-            assert pty_sess.screen.row_text(19).strip() == "", f"Row 19 top pad not blank: {pty_sess.screen.row_text(19)!r}"
-            assert " > " in pty_sess.screen.row_text(20), f"Transparent ruled composer missing at row 20: {pty_sess.screen.row_text(20)!r}"
-            assert "┃" not in pty_sess.screen.row_text(20), f"Triple vertical bars should be removed from composer: {pty_sess.screen.row_text(20)!r}"
-            assert pty_sess.screen.row_text(21).strip() == "", f"Row 21 bottom pad not blank: {pty_sess.screen.row_text(21)!r}"
+            assert "────" in pty_sess.screen.row_text(20), f"Top composer border missing at row 20: {pty_sess.screen.row_text(20)!r}"
+            assert " > " in pty_sess.screen.row_text(21), f"Transparent 3-row composer missing at row 21: {pty_sess.screen.row_text(21)!r}"
+            assert "┃" not in pty_sess.screen.row_text(21), f"Triple vertical bars should be removed from composer: {pty_sess.screen.row_text(21)!r}"
             assert "────" in pty_sess.screen.row_text(22), f"Bottom composer border missing at row 22: {pty_sess.screen.row_text(22)!r}"
             assert "[ASK]" in pty_sess.screen.row_text(23), (
                 f"Permission badge missing in unified status bar at row 23: {pty_sess.screen.row_text(23)!r}"
@@ -636,10 +634,10 @@ def main() -> int:
             )
             assert "▎ ▸ check" in pty_sess.screen.row_text(1), f"Sticky row 1 missing prompt: {pty_sess.screen.row_text(1)}"
 
-            # Scroll slightly more up to see top of Turn 1 reply (Markdown + flat thinking & tool blocks)
+            # Scroll slightly more up to see top of Turn 1 reply (Markdown + OpenCode grouped activity block)
             for _ in range(7):
                 pty_sess.write(b"\x1b[<64;20;10M")
-            pty_sess.wait_for(lambda s: "▸ ◇ Thought" in s.full_text() and "▸ ⌘ bash" in s.full_text() and "Mock Heading" in s.full_text(), timeout=5.0, desc="Mock Heading and flat thinking/tool folds visible")
+            pty_sess.wait_for(lambda s: "▸ Used 2 Thought, Shell" in s.full_text() and "Mock Heading" in s.full_text(), timeout=5.0, desc="Mock Heading and grouped Thought/Shell activity visible")
             screen_t1 = pty_sess.screen.full_text()
             assert "▌ Mock Heading" in screen_t1
             assert "Paragraph with bold and code here." in screen_t1
@@ -650,42 +648,49 @@ def main() -> int:
             assert "ColA │ ColB" in screen_t1
             assert "这是v" in screen_t1
             assert "─┼─" in screen_t1
-            assert "▸ ◇ Thought" in screen_t1 and "▸ ⌘ bash" in screen_t1
+            assert "▸ Used 2 Thought, Shell" in screen_t1
             assert "Activity" not in screen_t1 and "ran 1 cmd" not in screen_t1 and "[Ctrl+O]" not in screen_t1
-            assert "tok" in screen_t1
             assert "secret thought line 1" not in screen_t1
-            assert "│   L1" not in screen_t1
+            assert "L1" not in screen_t1
 
-            # 5. Ctrl+O is a simple global toggle; symmetric 1-click mouse toggles individual thinking or tool blocks cleanly
+            # 5. Ctrl+O is a simple global toggle expanding group + nested children with continuous outer & inner rails
             pty_sess.write(b"\x0f")
             pty_sess.wait_for(
-                lambda s: "╭ ▾ ◇ Thought" in s.full_text()
+                lambda s: "╭ ▾ Used 2 Thought, Shell" in s.full_text()
+                and "▾ ◇ Thought" in s.full_text()
                 and "secret thought line 1" in s.full_text()
-                and "╭ ▾ ⌘ bash" in s.full_text()
-                and "│   L1" in s.full_text(),
+                and "▾ ⌘ bash" in s.full_text()
+                and "│ L1" in s.full_text(),
                 timeout=5.0,
-                desc="Ctrl+O expands all thinking & tool details with continuous thin rail",
+                desc="Ctrl+O expands grouped activity & nested children with continuous rails",
             )
             pty_sess.write(b"\x0f")
             pty_sess.wait_for(
-                lambda s: "▸ ◇ Thought" in s.full_text()
+                lambda s: "▸ Used 2 Thought, Shell" in s.full_text()
                 and "secret thought line 1" not in s.full_text()
-                and "▸ ⌘ bash" in s.full_text()
-                and "│   L1" not in s.full_text(),
+                and "│ L1" not in s.full_text(),
                 timeout=5.0,
-                desc="Ctrl+O collapses all thinking & tool details",
+                desc="Ctrl+O collapses grouped details",
+            )
+
+            grp_row = next(r for r in range(24) if "▸ Used 2 Thought, Shell" in pty_sess.screen.row_text(r))
+            pty_sess.write(f"\x1b[<0;6;{grp_row + 1}M\x1b[<0;6;{grp_row + 1}m".encode("ascii"))
+            pty_sess.wait_for(
+                lambda s: "╭ ▾ Used 2 Thought, Shell" in s.full_text() and "▸ ◇ Thought" in s.full_text() and "▸ ⌘ bash" in s.full_text(),
+                timeout=5.0,
+                desc="Click expands group revealing child Thinking & bash headers",
             )
 
             think_row = next(r for r in range(24) if "▸ ◇ Thought" in pty_sess.screen.row_text(r))
-            pty_sess.write(f"\x1b[<0;6;{think_row + 1}M\x1b[<0;6;{think_row + 1}m".encode("ascii"))
+            pty_sess.write(f"\x1b[<0;8;{think_row + 1}M\x1b[<0;8;{think_row + 1}m".encode("ascii"))
             pty_sess.wait_for(
-                lambda s: "╭ ▾ ◇ Thought" in s.full_text()
+                lambda s: "▾ ◇ Thought" in s.full_text()
                 and "secret thought line 1" in s.full_text()
-                and "▎   secret thought line 1" not in s.full_text(),
+                and "▎" not in s.row_text(think_row + 1),
                 timeout=5.0,
-                desc="Click expands ╭ ▾ ◇ Thought in 1 click",
+                desc="Click expands ◇ Thought inside group in 1 click",
             )
-            pty_sess.write(f"\x1b[<0;6;{think_row + 1}M\x1b[<0;6;{think_row + 1}m".encode("ascii"))
+            pty_sess.write(f"\x1b[<0;8;{think_row + 1}M\x1b[<0;8;{think_row + 1}m".encode("ascii"))
             pty_sess.wait_for(
                 lambda s: "▸ ◇ Thought" in s.full_text() and "secret thought line 1" not in s.full_text(),
                 timeout=5.0,
@@ -693,17 +698,23 @@ def main() -> int:
             )
 
             tool_row = next(r for r in range(24) if "▸ ⌘ bash" in pty_sess.screen.row_text(r))
-            pty_sess.write(f"\x1b[<0;6;{tool_row + 1}M\x1b[<0;6;{tool_row + 1}m".encode("ascii"))
+            pty_sess.write(f"\x1b[<0;8;{tool_row + 1}M\x1b[<0;8;{tool_row + 1}m".encode("ascii"))
             pty_sess.wait_for(
-                lambda s: "╭ ▾ ⌘ bash" in s.full_text() and "│   L1" in s.full_text() and "╰   L5" in s.full_text(),
+                lambda s: "▾ ⌘ bash" in s.full_text() and "│ L1" in s.full_text() and "╰     ╰ L5" in s.full_text(),
                 timeout=5.0,
-                desc="Click expands tool output with continuous ╭ -> │ -> ╰ rail",
+                desc="Click expands tool output inside group with continuous outer+inner rails",
             )
-            pty_sess.write(f"\x1b[<0;6;{tool_row + 1}M\x1b[<0;6;{tool_row + 1}m".encode("ascii"))
+            pty_sess.write(f"\x1b[<0;8;{tool_row + 1}M\x1b[<0;8;{tool_row + 1}m".encode("ascii"))
             pty_sess.wait_for(
-                lambda s: "▸ ⌘ bash" in s.full_text() and "│   L1" not in s.full_text(),
+                lambda s: "▸ ⌘ bash" in s.full_text() and "│ L1" not in s.full_text(),
                 timeout=5.0,
                 desc="Second click collapses tool output symmetrically",
+            )
+            pty_sess.write(f"\x1b[<0;6;{grp_row + 1}M\x1b[<0;6;{grp_row + 1}m".encode("ascii"))
+            pty_sess.wait_for(
+                lambda s: "▸ Used 2 Thought, Shell" in s.full_text(),
+                timeout=5.0,
+                desc="Click collapses group header symmetrically",
             )
 
             # Scroll back to bottom, submit Turn 2 & Turn 3 -> verify multi-turn fold & Ctrl+T
@@ -749,7 +760,7 @@ def main() -> int:
         pty_theme_prev = PtySession(ws_dir, env, cols=80, rows=24)
         try:
             pty_theme_prev.wait_for(
-                lambda s: "ctx " in s.row_text(23) and " > " in s.row_text(20),
+                lambda s: "ctx " in s.row_text(23) and " > " in s.row_text(21),
                 timeout=8.0,
                 desc="dark theme ready for /theme live preview",
             )
@@ -784,7 +795,7 @@ def main() -> int:
         pty_light = PtySession(ws_dir, env, cols=80, rows=24)
         try:
             pty_light.wait_for(
-                lambda s: "ctx " in s.row_text(23) and " > " in s.row_text(20),
+                lambda s: "ctx " in s.row_text(23) and " > " in s.row_text(21),
                 timeout=8.0,
                 desc="light theme TUI frame",
             )
@@ -804,14 +815,14 @@ def main() -> int:
         pty_resume = PtySession(ws_dir, env, cols=80, rows=24)
         try:
             pty_resume.wait_for(
-                lambda s: "ctx " in s.row_text(23) and " > " in s.row_text(20),
+                lambda s: "ctx " in s.row_text(23) and " > " in s.row_text(21),
                 timeout=8.0,
                 desc="Session 3 initial TUI frame",
             )
             # Persistent cross-session input history: pressing Up arrow immediately recalls last prompt from Session 1!
             pty_resume.write(b"\x1b[A")
             pty_resume.wait_for(
-                lambda s: "third prompt" in s.row_text(20),
+                lambda s: "third prompt" in s.row_text(21),
                 timeout=5.0,
                 desc="Cross-restart Up arrow recalls Session 1 prompt",
             )
@@ -822,8 +833,8 @@ def main() -> int:
             pty_resume.wait_for(
                 lambda s: "check @demo-skill please" in s.full_text()
                 and "1/1" in s.full_text()
-                and "s_" not in s.row_text(16)
-                and re.search(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}", s.row_text(16)) is not None,
+                and "s_" not in s.row_text(18)
+                and re.search(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}", s.row_text(18)) is not None,
                 timeout=5.0,
                 desc="/resume workspace history picker",
             )
@@ -847,7 +858,7 @@ def main() -> int:
             pty_resume.write(b"\r")
             pty_resume.wait_for(
                 lambda s: "rewound to turn 2" in s.full_text()
-                and "third prompt" in s.row_text(20)
+                and "third prompt" in s.row_text(21)
                 and "Reply three body" not in s.full_text()
                 and "Reply two body" in s.full_text(),
                 timeout=8.0,

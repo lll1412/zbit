@@ -96,7 +96,7 @@ pub fn sendSessionRestoreBranchRpc(
 
 pub fn sendPromptRpc(l0: std.mem.Allocator, client: *serve.Client, prompt: []const u8, state: *TuiAppState) !void {
     try state.md.appendUserMessage(l0, prompt);
-    state.auto_scroll = true;
+    if (state.timeline_prefs.scroll_on_submit) state.auto_scroll = true;
     state.stream_bytes = 0;
     state.turn_start_ms = if (state.io_opt) |io| nowTuiMs(io) else 0;
 
