@@ -266,6 +266,9 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(serve_mod.ExitCode.cli_error);
     };
 
+    mem_mod.initTraceFromEnv(io, init.environ_map);
+    defer mem_mod.deinitTrace(io);
+
     const code = try dispatchCommand(gpa, io, init.environ_map, cmd);
     if (code != serve_mod.ExitCode.ok) {
         std.process.exit(code);

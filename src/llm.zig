@@ -53,6 +53,10 @@ pub const TurnStats = struct {
     sse_frames: u32 = 0,
     elapsed_ms: u64 = 0,
     decode_ms: u64 = 0,
+    headers_ms: u64 = 0,
+    ttft_ms: u64 = 0,
+    first_text_ms: u64 = 0,
+    retry_count: u8 = 0,
     tok_per_sec: f64 = 0,
 };
 
@@ -189,6 +193,7 @@ pub fn streamChat(
             }
             return err;
         };
+        const headers_ms: u64 = @intCast(@max(@as(i64, 0), nowMs(io) - attempt_start_ms));
 
         if (isRetryableHttpStatus(response.head.status)) {
             // 必须在 response.reader() 覆盖 head buffer 之前解析 Retry-After！
@@ -258,6 +263,7 @@ pub fn streamChat(
         var stats: TurnStats = .{ .attempt_id = cur_attempt_id };
         var saw_done = false;
         var first_delta_ms: ?i64 = null;
+        var first_text_abs_ms: ?i64 = null;
 
         while (true) {
             if (isCancelRequested(req_parts.opts.cancel_flag)) return error.Interrupted;
@@ -307,6 +313,9 @@ pub fn streamChat(
                             }
                         }
                         try processSseJson(turn_arena, data, &acc, &stats, on_delta, ctx);
+                        if (first_text_abs_ms == null and stats.first_text_ms != 0) {
+                            first_text_abs_ms = nowMs(io);
+                        }
                     },
                     .need_more => break,
                     .too_large => return error.SseFrameTooLarge,
@@ -331,7 +340,17 @@ pub fn streamChat(
         }
 
         const end_ms = nowMs(io);
+        stats.headers_ms = headers_ms;
+        stats.retry_count = @intCast(attempt_idx);
         stats.elapsed_ms = @intCast(@max(@as(i64, 1), end_ms - attempt_start_ms));
+        stats.ttft_ms = if (first_delta_ms) |fm|
+            @intCast(@max(@as(i64, 0), fm - attempt_start_ms))
+        else
+            stats.elapsed_ms;
+        stats.first_text_ms = if (first_text_abs_ms) |ftm|
+            @intCast(@max(@as(i64, 0), ftm - attempt_start_ms))
+        else
+            stats.ttft_ms;
         stats.decode_ms = if (first_delta_ms) |fm|
             @intCast(@max(@as(i64, 1), end_ms - fm))
         else
@@ -1029,12 +1048,15 @@ fn processSseJson(
     if (ch0.get("delta")) |dv| if (dv == .object) {
         const do = dv.object;
         if (do.get("reasoning_content")) |rv| if (rv == .string and rv.string.len > 0) {
+            if (stats.first_text_ms == 0) stats.first_text_ms = 1;
             try on_delta(ctx, .{ .reasoning = rv.string });
         };
         if (do.get("reasoning")) |rv| if (rv == .string and rv.string.len > 0) {
+            if (stats.first_text_ms == 0) stats.first_text_ms = 1;
             try on_delta(ctx, .{ .reasoning = rv.string });
         };
         if (do.get("content")) |cv| if (cv == .string and cv.string.len > 0) {
+            if (stats.first_text_ms == 0) stats.first_text_ms = 1;
             try on_delta(ctx, .{ .text = cv.string });
         };
         if (do.get("tool_calls")) |tcv| if (tcv == .array) {
