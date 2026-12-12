@@ -914,6 +914,21 @@ fn resolveWorkspaceResumeTarget(
             return .{ .matched = .{ .id = id_dup, .path = path_dup } };
         }
 
+        // Exact-ID direct-path fast path (matches serve.zig:1221-1226), skipping full dir scan/index read.
+        if (std.mem.indexOf(u8, resume_id, "..") == null) {
+            const direct_p = try gpa.print("{s}/{s}.wal", .{ std.mem.trimEnd(u8, sessions_dir, "/"), resume_id });
+            const direct_ok = if (std.Io.Dir.cwd().statFile(io, direct_p, .{ .follow_symlinks = false })) |st|
+                st.kind == .file and st.size > 0
+            else |_|
+                false;
+            if (direct_ok) {
+                errdefer gpa.free(direct_p);
+                const id_dup = try gpa.dupe(u8, resume_id);
+                return .{ .matched = .{ .id = id_dup, .path = direct_p } };
+            }
+            gpa.free(direct_p);
+        }
+
         const items = try store_mod.listSessionsInDir(io, gpa, sessions_dir);
         defer store_mod.freeSessionSummaries(gpa, items);
 
@@ -1081,7 +1096,7 @@ fn execHeadlessRun(
     defer session.deinit();
 
     if (resume_path_opt) |rpath| {
-        const tr = session.switchToWalAndExportTranscriptJson(rpath, gpa) catch |err| switch (err) {
+        session.switchToWal(rpath) catch |err| switch (err) {
             error.SessionLocked => {
                 var ebuf: [256]u8 = undefined;
                 var stderr = std.Io.File.stderr().writer(io, &ebuf);
@@ -1092,7 +1107,6 @@ fn execHeadlessRun(
             error.WalCorrupt => return serve_mod.ExitCode.wal_corrupt,
             else => return err,
         };
-        gpa.free(tr);
     }
 
     if (opts.dump_system_prompt) {
@@ -1165,14 +1179,15 @@ fn execSessionInspect(
     out: *std.Io.Writer,
 ) !u8 {
     const reader = store_mod.WalReader.init(target);
-    const health = reader.auditHealthReadOnly(io, gpa) catch {
+    var replay = reader.replayVerified(io, gpa, .{ .repair_torn_tail = false }) catch {
         var ebuf: [256]u8 = undefined;
         var stderr = std.Io.File.stderr().writer(io, &ebuf);
         try stderr.interface.print("session inspect failed: cannot read {s}\n", .{target});
         try stderr.interface.flush();
         return serve_mod.ExitCode.runtime_error;
     };
-    if (health == .halted_corrupt) {
+    defer replay.deinit(gpa);
+    if (replay.health == .halted_corrupt) {
         if (json_mode) {
             try out.writeAll("{\"health\":\"halted_corrupt\"}\n");
         } else {
@@ -1181,17 +1196,16 @@ fn execSessionInspect(
         try out.flush();
         return serve_mod.ExitCode.wal_corrupt;
     }
-    var summary = try reader.summarizeReplay(io, gpa);
-    defer summary.deinit(gpa);
+    const summary = replay.summary;
     if (json_mode) {
         try out.print(
             "{{\"health\":\"{s}\",\"last_seq\":{d},\"branch_generation\":{d},\"last_turn_id\":{d},\"committed_calls\":{d},\"unknown_calls\":{d}}}\n",
-            .{ @tagName(health), summary.last_seq, summary.branch_generation, summary.last_turn_id, summary.committed_calls.len, summary.unknown_calls.len },
+            .{ @tagName(replay.health), summary.last_seq, summary.branch_generation, summary.last_turn_id, summary.committed_calls.len, summary.unknown_calls.len },
         );
     } else {
         try out.print(
             "WAL {s}: health={s} last_seq={d} branch_gen={d} committed={d} unknown={d}\n",
-            .{ target, @tagName(health), summary.last_seq, summary.branch_generation, summary.committed_calls.len, summary.unknown_calls.len },
+            .{ target, @tagName(replay.health), summary.last_seq, summary.branch_generation, summary.committed_calls.len, summary.unknown_calls.len },
         );
     }
     try out.flush();
@@ -4236,4 +4250,38 @@ test "execSessionResume acquires single lock without self-deadlock and maps cont
     const locked_rc = try execSessionResume(gpa, io, &env_map, wal_path, false, "", &out_locked.writer, &err_locked.writer);
     try std.testing.expectEqual(serve_mod.ExitCode.session_locked, locked_rc);
     try std.testing.expect(std.mem.indexOf(u8, err_locked.written(), "is locked by another process") != null);
+}
+
+test "resolveWorkspaceResumeTarget exact-ID fast path skips directory WAL scan" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const sdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "fast_resume" });
+    defer gpa.free(sdir);
+    try std.Io.Dir.cwd().createDirPath(io, sdir);
+
+    const p1 = try std.fs.path.join(gpa, &.{ sdir, "s_1700001000_exact.wal" });
+    defer gpa.free(p1);
+    {
+        var w = try store_mod.WalWriter.openExclusive(io, p1);
+        defer w.deinit(io);
+        _ = try w.appendFsync(io, gpa, .{ .seq = 1, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"fast path\"}" });
+    }
+    const p2 = try std.fs.path.join(gpa, &.{ sdir, "s_1700002000_other.wal" });
+    defer gpa.free(p2);
+    {
+        var w = try store_mod.WalWriter.openExclusive(io, p2);
+        defer w.deinit(io);
+        _ = try w.appendFsync(io, gpa, .{ .seq = 1, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"other\"}" });
+    }
+
+    // Exact session_id match with cold dir (no sessions_index.json yet) must perform 0 WAL reads
+    const r0 = store_mod.walReadCount();
+    var res = try resolveWorkspaceResumeTarget(gpa, io, sdir, "s_1700001000_exact", false);
+    defer res.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 0), store_mod.walReadCount() - r0);
+    try std.testing.expectEqualStrings("s_1700001000_exact", res.matched.id);
+    try std.testing.expectEqualStrings(p1, res.matched.path);
 }
