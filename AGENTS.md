@@ -53,16 +53,14 @@ Encapsulated `src/tui/*.zig` submodules (behind the `src/tui.zig` facade; extern
 
 ## 4. Mandatory Verification Commands
 
-Run before concluding any milestone:
+Run the unified check once before concluding a milestone.
+
 ```bash
-zig build check-arch
-zig build test -Doptimize=Debug
-zig build test-dst -Doptimize=Debug
-zig build test-golden -Doptimize=Debug
-zig build test-e2e -Doptimize=Debug
-zig build test-pty
 zig build test-all -Doptimize=Debug
 ```
+
+`build.zig` includes `check-arch`, `test`, `test-dst`, `test-golden`, `test-e2e`, and `test-pty` in `test-all`.
+Use `zig build <step> -Doptimize=Debug` to run a specific check during development or diagnose a failure.
 
 ## 5. Git Branching, PR & Release Discipline
 
