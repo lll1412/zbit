@@ -429,7 +429,7 @@ class VirtualScreen:
 
 
 class PtySession:
-    def __init__(self, cwd: Path, env: dict[str, str], cols: int = 80, rows: int = 24) -> None:
+    def __init__(self, cwd: Path, env: dict[str, str], cols: int = 80, rows: int = 24, extra_args: list[str] | None = None) -> None:
         master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
 
@@ -437,8 +437,9 @@ class PtySession:
             os.setsid()
             fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 
+        cmd = [str(ZBIT_BIN)] + (extra_args or [])
         self.proc = subprocess.Popen(
-            [str(ZBIT_BIN)],
+            cmd,
             cwd=str(cwd),
             env=env,
             stdin=slave,
@@ -776,6 +777,9 @@ def main() -> int:
                 f"Expected session resume line and turns in exit summary:\n{exit1_plain[-800:]}"
             )
             assert "check @demo-skill please" in exit1_plain, f"Expected first-turn title in exit summary:\n{exit1_plain[-800:]}"
+            m_sid = re.search(r"zbit --resume (s_[A-Za-z0-9_]+)", exit1_plain)
+            assert m_sid is not None, f"Could not extract saved session ID from exit summary:\n{exit1_plain[-800:]}"
+            saved_sid = m_sid.group(1)
         except Exception as exc:
             if pty_sess.proc.poll() is None:
                 pty_sess.proc.kill()
@@ -845,9 +849,57 @@ def main() -> int:
         finally:
             run_cli(["config", "unset", "tui.exit_summary"], ws_dir, env)
 
-        # 8. CLI workspace session list & Session 3 cross-restart `/resume ` restoration
+        # 8. CLI `-c` / `--continue`, CLI `--resume <id>`, missing `--resume` error, and `session list`
         sess_out = run_cli(["session", "list"], ws_dir, env)
         assert "check @demo-skill please" in sess_out and "3 turns" in sess_out, f"Missing Session 1 in zbit session list:\n{sess_out}"
+
+        pty_cont = PtySession(ws_dir, env, cols=80, rows=24, extra_args=["-c"])
+        try:
+            pty_cont.wait_for(
+                lambda s: "Reply three body" in s.full_text() and "check @demo-skill please" in s.full_text(),
+                timeout=8.0,
+                desc="zbit -c auto-restores latest workspace transcript",
+            )
+            pty_cont.write(b"\x1b[A")
+            pty_cont.wait_for(
+                lambda s: "third prompt" in s.row_text(21),
+                timeout=5.0,
+                desc="zbit -c restores Up-arrow prompt history",
+            )
+            pty_cont.write(b"\x01\x0b")
+            pty_cont.drain(0.05)
+            pty_cont.close_and_assert_clean()
+        except Exception:
+            if pty_cont.proc.poll() is None:
+                pty_cont.proc.kill()
+            raise
+
+        pty_cli_res = PtySession(ws_dir, env, cols=80, rows=24, extra_args=["--resume", saved_sid])
+        try:
+            pty_cli_res.wait_for(
+                lambda s: "Reply three body" in s.full_text() and "check @demo-skill please" in s.full_text(),
+                timeout=8.0,
+                desc="zbit --resume <id> auto-restores targeted session transcript",
+            )
+            pty_cli_res.close_and_assert_clean()
+        except Exception:
+            if pty_cli_res.proc.poll() is None:
+                pty_cli_res.proc.kill()
+            raise
+
+        miss_res = subprocess.run(
+            [str(ZBIT_BIN), "--resume", "nonexistent_xyz_999"],
+            cwd=str(ws_dir),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+        )
+        assert miss_res.returncode != 0 and "not found" in miss_res.stderr, (
+            f"Expected missing --resume error, got rc={miss_res.returncode}, stderr={miss_res.stderr!r}"
+        )
+
+        # 9. Session cross-restart `/resume ` picker restoration
 
         pty_resume = PtySession(ws_dir, env, cols=80, rows=24)
         try:

@@ -77,8 +77,14 @@ pub const DataPanelState = comp.DataPanelState;
 pub const ExitSummary = chrome.ExitSummary;
 pub const formatExitSummary = chrome.formatExitSummary;
 
+pub const RunTuiOptions = struct {
+    initial_prompt: ?[]const u8 = null,
+    initial_resume_target: ?[]const u8 = null,
+    startup_notice: ?[]const u8 = null,
+};
+
 pub fn run(l0: std.mem.Allocator, io: std.Io, env_map: *std.process.Environ.Map, client: *serve.Client) !ExitSummary {
-    return runWithPrompt(l0, io, env_map, client, null);
+    return runWithOptions(l0, io, env_map, client, .{});
 }
 
 pub fn runWithPrompt(
@@ -87,6 +93,16 @@ pub fn runWithPrompt(
     env_map: *std.process.Environ.Map,
     client: *serve.Client,
     initial_prompt: ?[]const u8,
+) !ExitSummary {
+    return runWithOptions(l0, io, env_map, client, .{ .initial_prompt = initial_prompt });
+}
+
+pub fn runWithOptions(
+    l0: std.mem.Allocator,
+    io: std.Io,
+    env_map: *std.process.Environ.Map,
+    client: *serve.Client,
+    opts: RunTuiOptions,
 ) !ExitSummary {
     const no_color = env_map.get("NO_COLOR") != null;
 
@@ -165,15 +181,29 @@ pub fn runWithPrompt(
     state.req_config_get = client.request("config/get", "{}") catch null;
     state.req_provider_get = client.request("provider/get", "{}") catch null;
     state.req_models_list = client.request("models/list", "{}") catch null;
-    state.req_sessions_list = client.request("session/list", "{}") catch null;
     state.req_ext_list = client.request("ext/list", "{}") catch null;
     state.req_workspace_files = client.request("workspace/files", "{\"limit\":256}") catch null;
-    state.req_context_stats = client.request("session/context_stats", "{}") catch null;
-    if (initial_prompt) |p| {
+    if (opts.initial_resume_target) |rt| {
+        if (rt.len > 0) {
+            if (opts.initial_prompt) |p| {
+                if (p.len > 0) {
+                    state.deferred_initial_prompt = try l0.dupe(u8, p);
+                }
+            }
+            try rpc.sendSessionResumeRpc(l0, client, &state, rt);
+        } else if (opts.initial_prompt) |p| {
+            if (p.len > 0) try sendPromptRpc(l0, client, p, &state);
+        }
+    } else if (opts.initial_prompt) |p| {
         if (p.len > 0) {
             try sendPromptRpc(l0, client, p, &state);
         }
     }
+    if (opts.startup_notice) |msg| {
+        if (msg.len > 0) state.setNotice(msg);
+    }
+    state.req_sessions_list = client.request("session/list", "{}") catch null;
+    state.req_context_stats = client.request("session/context_stats", "{}") catch null;
     state.req_models_refresh = client.request("models/refresh", "{}") catch null;
 
     var reader_stop: std.atomic.Value(bool) = .init(false);
