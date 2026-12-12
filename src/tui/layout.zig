@@ -2484,6 +2484,33 @@ pub fn turnMetaAt(cache: *const state_mod.VisualRowCache, turn_num: usize) TurnV
     return .{};
 }
 
+pub fn turnMetaByTurnId(cache: *const state_mod.VisualRowCache, target_turn_id: u64) TurnVisualMeta {
+    if (target_turn_id == 0) {
+        if (cache.prefix_turn_meta.len > 0 and cache.prefix_turn_meta[0].has_rows) return cache.prefix_turn_meta[0];
+        if (cache.turn_meta.len > 0 and cache.total_turns == 0 and cache.turn_meta[0].has_rows) return cache.turn_meta[0];
+        return .{};
+    }
+    for (cache.prefix_turn_meta, 0..) |tm, idx| {
+        if (!tm.has_rows) continue;
+        const tid: u64 = if (tm.turn_id > 0) tm.turn_id else @as(u64, @intCast(idx));
+        if (tid == target_turn_id) return tm;
+    }
+    if (cache.turn_meta.len > 0 and cache.turn_meta[0].has_rows) {
+        const tm = cache.turn_meta[0];
+        const tid: u64 = if (tm.turn_id > 0) tm.turn_id else @as(u64, @intCast(cache.total_turns));
+        if (tid == target_turn_id) return tm;
+    }
+    return .{};
+}
+
+fn visualRowAuthoritativeTurnId(cache: *const state_mod.VisualRowCache, vr: VisualRow) u64 {
+    if (vr.turn_id > 0) return vr.turn_id;
+    if (vr.turn_num == 0) return 0;
+    const tm = turnMetaAt(cache, vr.turn_num);
+    if (tm.turn_id > 0) return tm.turn_id;
+    return @as(u64, @intCast(vr.turn_num));
+}
+
 pub fn captureScrollAnchor(state: *TuiAppState) void {
     const cache = &state.row_cache;
     const total = cacheTotalRows(cache);
@@ -2500,7 +2527,7 @@ pub fn captureScrollAnchor(state: *TuiAppState) void {
         chosen = cacheVisualRowAt(cache, probe);
     }
     state.scroll_anchor = .{
-        .turn_id = chosen.turn_num,
+        .turn_id = visualRowAuthoritativeTurnId(cache, chosen),
         .block_id = chosen.source_id,
         .source_offset = chosen.source_offset,
         .screen_row = @intCast(probe - off),
@@ -2517,7 +2544,7 @@ pub fn restoreScrollAnchor(state: *TuiAppState, anch: state_mod.ScrollAnchor, vi
     const max_off = total -| @as(usize, @max(@as(u16, 1), vis_body_h));
 
     var start_idx: usize = 0;
-    const meta = turnMetaAt(cache, @intCast(anch.turn_id));
+    const meta = turnMetaByTurnId(cache, anch.turn_id);
     if (meta.has_rows and meta.first_row < total) {
         start_idx = meta.first_row;
     }
@@ -2529,8 +2556,9 @@ pub fn restoreScrollAnchor(state: *TuiAppState, anch: state_mod.ScrollAnchor, vi
     var i = start_idx;
     while (i < total) : (i += 1) {
         const vr = cacheVisualRowAt(cache, i);
-        if (vr.turn_num > anch.turn_id and best_row != null) break;
-        if (turn_first_row == null and vr.turn_num == anch.turn_id) turn_first_row = i;
+        const vr_tid = visualRowAuthoritativeTurnId(cache, vr);
+        if (vr_tid > anch.turn_id and best_row != null) break;
+        if (turn_first_row == null and vr_tid == anch.turn_id) turn_first_row = i;
         if (anch.block_id != 0 and vr.source_id == anch.block_id) {
             if (vr.source_offset == anch.source_offset) {
                 best_row = i;

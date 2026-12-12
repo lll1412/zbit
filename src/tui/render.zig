@@ -903,7 +903,9 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
         const card_w: u16 = tl_w;
         const body_text_w: usize = @max(@as(usize, 8), @as(usize, card_w) -| 2);
 
-        if (state.auto_scroll) {
+        if (state.preserve_scroll_anchor_once) {
+            state.preserve_scroll_anchor_once = false;
+        } else if (state.auto_scroll) {
             state.scroll_anchor = null;
         } else if (state.row_cache.last_total_rows > 0 and
             (state.scroll_anchor == null or state.timeline_vp.scroll_offset != state.row_cache.last_scroll_offset))
@@ -973,7 +975,9 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
             }
         }
 
-        const vis_body_h: u16 = if (sticky_turn > 0) body_h - 1 else body_h;
+        const show_older_banner = (sticky_turn == 0 and body_h >= 2 and total > 0 and state.transcript_has_more_before and probe_off == 0);
+        const top_banner_rows: u16 = if (sticky_turn > 0 or show_older_banner) 1 else 0;
+        const vis_body_h: u16 = body_h - top_banner_rows;
         state.last_body_rows = vis_body_h;
         if (!state.auto_scroll and state.row_cache.last_vis_body_h != 0 and state.row_cache.last_vis_body_h != vis_body_h) {
             if (state.scroll_anchor) |anch| layout.restoreScrollAnchor(state, anch, vis_body_h);
@@ -993,7 +997,21 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
         }
 
         var row: u16 = 0;
-        if (sticky_turn > 0) {
+        if (show_older_banner) {
+            const row_win = body.child(.{ .x_off = @intCast(card_x), .y_off = 0, .width = card_w, .height = 1 });
+            row_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.barStyle() });
+            const banner_txt = if (state.req_session_messages != null)
+                " ↑ Loading older messages..."
+            else if (state.transcript_earlier_messages > 0)
+                try fa.print(" ↑ Scroll up to load older messages ({d} earlier)", .{state.transcript_earlier_messages})
+            else
+                " ↑ Scroll up to load older messages";
+            _ = row_win.printSegment(.{
+                .text = try truncateUtf8ToWidth(fa, banner_txt, card_w),
+                .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_surface, .italic = true },
+            }, .{ .col_offset = 0 });
+            row = 1;
+        } else if (sticky_turn > 0) {
             const hdr_meta = layout.turnMetaAt(&state.row_cache, sticky_turn);
             const row_win = body.child(.{ .x_off = @intCast(card_x), .y_off = 0, .width = card_w, .height = 1 });
             row_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.cardStyle() });
@@ -1431,7 +1449,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
             const pop_h: u16 = @intCast(vis_rows + preview_h + 2);
             const pop_y: i17 = @max(@as(i17, @intCast(top_hdr_rows)), @as(i17, @intCast(win.height)) - @as(i17, @intCast(popup_anchor_from_bottom)) - @as(i17, @intCast(pop_h)));
             const arg_title: []const u8 = switch (arg_ctx.cmd_id) {
-                .resume_cmd => "Sessions",
+                .resume_cmd => if (state.sessions_has_more) "Sessions (more ↓)" else "Sessions",
                 .theme => "Themes — live preview",
                 .thinking => "Thinking — live preview",
                 .permissions => "Permissions — live preview",
