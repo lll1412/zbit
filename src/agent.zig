@@ -567,11 +567,9 @@ pub const Session = struct {
         errdefer if (flock) |*fg| fg.release();
 
         const reader = store.WalReader.init(log_path);
-        const health = try reader.auditHealth(io, l0);
-        if (health == .halted_corrupt) return error.WalCorrupt;
-
-        var summary = try reader.summarizeReplay(io, l0);
-        defer summary.deinit(l0);
+        var replay = try reader.replayVerified(io, l0, .{ .repair_torn_tail = true });
+        defer replay.deinit(l0);
+        if (replay.health == .halted_corrupt) return error.WalCorrupt;
 
         const derived_blob_dir: []u8 = if (std.fs.path.dirname(log_path)) |dir|
             try std.fs.path.join(l0, &.{ dir, "blobs" })
@@ -582,22 +580,20 @@ pub const Session = struct {
         const sess = try createInternal(allocs, io, .{
             .wal_path = log_path,
             .blob_dir = derived_blob_dir,
-        }, ext, reg, flock, health);
+        }, ext, reg, flock, replay.health);
         // createInternal 已接管 flock 所有权，解除局部 errdefer，后续失败由 sess.deinit() 统一释放
         flock = null;
         errdefer sess.deinit();
 
-        sess.branch_generation = summary.branch_generation;
-        if (summary.last_turn_id >= sess.next_turn_id) {
-            sess.next_turn_id = summary.last_turn_id + 1;
-        }
+        var staged = try stageWalHydrationFromRecords(sess, replay.records, replay.unknown_meta);
+        errdefer staged.deinit(l0);
+
         if (sess.wal) |*w| {
-            if (summary.last_seq + 1 > w.next_seq) {
-                w.next_seq = summary.last_seq + 1;
+            if (staged.last_seq + 1 > w.next_seq) {
+                w.next_seq = staged.last_seq + 1;
             }
         }
-        try populateUnknownCallsFromWal(sess, log_path, &summary);
-        _ = try sess.hydrateHistoryFromWal(log_path);
+        commitStagedWalHydration(sess, &staged, true);
         return sess;
     }
 
@@ -690,13 +686,13 @@ pub const Session = struct {
         var rec_branch: u32 = self.branch_generation;
         var rec_turn: u64 = self.next_turn_id;
         var rec_step: u32 = 0;
+        var meta_idx: ?usize = null;
         for (self.unknown_meta.items, 0..) |meta, mi| {
             if (std.mem.eql(u8, meta.call_id, call_id)) {
                 rec_branch = meta.branch_generation;
                 rec_turn = meta.turn_id;
                 rec_step = meta.step_idx;
-                const removed_m = self.unknown_meta.orderedRemove(mi);
-                l0.free(removed_m.call_id);
+                meta_idx = mi;
                 break;
             }
         }
@@ -720,6 +716,11 @@ pub const Session = struct {
             }});
         }
 
+        // 仅在 WAL 持久化成功后才移除 unknown_meta 与 unknown_calls
+        if (meta_idx) |mi| {
+            const removed_m = self.unknown_meta.orderedRemove(mi);
+            l0.free(removed_m.call_id);
+        }
         {
             self.history_mutex.lockUncancelable(self.io);
             defer self.history_mutex.unlock(self.io);
@@ -2544,7 +2545,9 @@ pub const Session = struct {
 
     pub fn hydrateHistoryFromWal(self: *Session, wal_path: []const u8) !u64 {
         const l0 = self.allocs.l0;
-        var staged = try stageWalHydration(self, wal_path, false);
+        const recs = try store.WalReader.init(wal_path).replayRange(self.io, l0, 1, std.math.maxInt(usize));
+        defer store.WalReader.freeReplay(l0, recs);
+        var staged = try stageWalHydrationFromRecords(self, recs, null);
         errdefer staged.deinit(l0);
         const last_seq = staged.last_seq;
         commitStagedWalHydration(self, &staged, false);
@@ -2569,14 +2572,15 @@ pub const Session = struct {
 
         if (self.active_wal_path.len > 0 and std.mem.eql(u8, self.active_wal_path, target_wal_path)) {
             const reader = store.WalReader.init(self.active_wal_path);
-            const health = try reader.auditHealth(self.io, l0);
-            if (health == .halted_corrupt) return error.WalCorrupt;
+            var replay = try reader.replayVerified(self.io, l0, .{ .repair_torn_tail = true });
+            defer replay.deinit(l0);
+            if (replay.health == .halted_corrupt) return error.WalCorrupt;
 
             const refreshed_offset: ?u64 = if (self.wal) |*w| try w.file.length(self.io) else null;
-            var staged = try stageWalHydration(self, self.active_wal_path, true);
+            var staged = try stageWalHydrationFromRecords(self, replay.records, replay.unknown_meta);
             errdefer staged.deinit(l0);
 
-            self.wal_health = health;
+            self.wal_health = replay.health;
             if (self.wal) |*w| {
                 if (refreshed_offset) |off| w.offset = off;
                 w.next_seq = staged.last_seq + 1;
@@ -2593,10 +2597,11 @@ pub const Session = struct {
         var new_flock: ?store.FlockGuard = try store.FlockGuard.acquire(self.io, new_lock);
         errdefer if (new_flock) |*fg| fg.release();
 
-        // 在持有目标独占锁之后、打开 WalWriter 与水合之前完成尾部截断修复，避免在半行后追加导致永久损坏。
+        // 在持有目标独占锁之后、打开 WalWriter 之前单遍读取并修复尾部半行，避免在半行后追加导致永久损坏。
         const reader = store.WalReader.init(target_wal_path);
-        const health = try reader.auditHealth(self.io, l0);
-        if (health == .halted_corrupt) return error.WalCorrupt;
+        var replay = try reader.replayVerified(self.io, l0, .{ .repair_torn_tail = true });
+        defer replay.deinit(l0);
+        if (replay.health == .halted_corrupt) return error.WalCorrupt;
 
         var new_wal: ?store.WalWriter = try store.WalWriter.open(self.io, target_wal_path);
         errdefer if (new_wal) |*w| w.deinit(self.io);
@@ -2605,7 +2610,7 @@ pub const Session = struct {
         errdefer if (next_path_dup) |p| l0.free(p);
 
         // 先在局部暂存区完成全部可失败水合，再无错发布到 self；任意失败均保持旧会话完好。
-        var staged = try stageWalHydration(self, target_wal_path, true);
+        var staged = try stageWalHydrationFromRecords(self, replay.records, replay.unknown_meta);
         errdefer staged.deinit(l0);
 
         const old_empty = (self.auto_remove_empty_wal and self.history.items.len == 0 and self.next_turn_id == 1 and self.active_wal_path.len > 0);
@@ -2629,7 +2634,7 @@ pub const Session = struct {
         self.wal = committed_wal;
         self.flock = committed_flock;
         self.active_wal_path = committed_path;
-        self.wal_health = health;
+        self.wal_health = replay.health;
         self.auto_remove_empty_wal = false;
 
         resetPerSessionRuntimeState(self);
@@ -2863,10 +2868,12 @@ const StagedWalHydration = struct {
     }
 };
 
-fn stageWalHydration(self: *Session, wal_path: []const u8, include_unknown: bool) !StagedWalHydration {
+fn stageWalHydrationFromRecords(
+    self: *Session,
+    recs: []const store.WalRecord,
+    unknown_meta_opt: ?[]const store.PendingDispatchMeta,
+) !StagedWalHydration {
     const l0 = self.allocs.l0;
-    const recs = try store.WalReader.init(wal_path).replayRange(self.io, l0, 1, std.math.maxInt(usize));
-    defer store.WalReader.freeReplay(l0, recs);
 
     var staged: StagedWalHydration = .{};
     errdefer staged.deinit(l0);
@@ -2877,7 +2884,7 @@ fn stageWalHydration(self: *Session, wal_path: []const u8, include_unknown: bool
 
     for (recs) |rec| {
         last_seq = rec.seq;
-        bg = rec.branch_generation;
+        if (rec.branch_generation > bg) bg = rec.branch_generation;
         if (rec.turn_id > max_turn) max_turn = rec.turn_id;
     }
 
@@ -3049,30 +3056,21 @@ fn stageWalHydration(self: *Session, wal_path: []const u8, include_unknown: bool
     staged.next_turn_id = max_turn + 1;
     staged.branch_generation = bg;
 
-    if (include_unknown) {
-        var summary = try store.WalReader.init(wal_path).summarizeReplay(self.io, l0);
-        defer summary.deinit(l0);
-        for (summary.unknown_calls) |cid| {
-            const cid_dup = try l0.dupe(u8, cid);
+    if (unknown_meta_opt) |unknown_meta| {
+        for (unknown_meta) |meta| {
+            const cid_dup = try l0.dupe(u8, meta.call_id);
             staged.unknown_calls.append(l0, cid_dup) catch |err| {
                 l0.free(cid_dup);
                 return err;
             };
-            var matched_meta: UnknownCallMeta = .{
-                .branch_generation = staged.branch_generation,
-                .turn_id = staged.next_turn_id,
-                .step_idx = 0,
-                .call_id = try l0.dupe(u8, cid),
-            };
-            for (recs) |rec| {
-                if (rec.kind == .tool_dispatched and std.mem.eql(u8, rec.call_id, cid)) {
-                    matched_meta.branch_generation = rec.branch_generation;
-                    matched_meta.turn_id = rec.turn_id;
-                    matched_meta.step_idx = rec.step_idx;
-                }
-            }
-            staged.unknown_meta.append(l0, matched_meta) catch |err| {
-                l0.free(matched_meta.call_id);
+            const meta_cid_dup = try l0.dupe(u8, meta.call_id);
+            staged.unknown_meta.append(l0, .{
+                .branch_generation = meta.branch_generation,
+                .turn_id = meta.turn_id,
+                .step_idx = meta.step_idx,
+                .call_id = meta_cid_dup,
+            }) catch |err| {
+                l0.free(meta_cid_dup);
                 return err;
             };
         }
@@ -3151,45 +3149,25 @@ fn resetPerSessionRuntimeState(self: *Session) void {
         defer self.history_mutex.unlock(self.io);
         for (self.unknown_calls.items) |cid| l0.free(cid);
         self.unknown_calls.clearRetainingCapacity();
+        self.compaction_count = 0;
+        self.prune_count = 0;
     }
     for (self.unknown_meta.items) |m| l0.free(m.call_id);
     self.unknown_meta.clearRetainingCapacity();
     for (self.active_skills.items) |sk| l0.free(sk);
     self.active_skills.clearRetainingCapacity();
+    if (self.last_compaction_summary.len > 0) {
+        l0.free(self.last_compaction_summary);
+        self.last_compaction_summary = &.{};
+    }
+    if (self.latest_verification.len > 0) {
+        l0.free(self.latest_verification);
+        self.latest_verification = &.{};
+    }
     var sat_it = self.session_allowed_tools.iterator();
     while (sat_it.next()) |e| l0.free(e.key_ptr.*);
     self.session_allowed_tools.clearRetainingCapacity();
     self.jobs.clearSessionTracking();
-}
-
-fn populateUnknownCallsFromWal(self: *Session, wal_path: []const u8, summary: *const store.WalReplaySummary) !void {
-    if (summary.unknown_calls.len == 0) return;
-    const l0 = self.allocs.l0;
-    const all_recs = try store.WalReader.init(wal_path).replayRange(self.io, l0, 1, std.math.maxInt(usize));
-    defer store.WalReader.freeReplay(l0, all_recs);
-    for (summary.unknown_calls) |cid| {
-        const cid_dup = try l0.dupe(u8, cid);
-        {
-            self.history_mutex.lockUncancelable(self.io);
-            defer self.history_mutex.unlock(self.io);
-            errdefer l0.free(cid_dup);
-            try self.unknown_calls.append(l0, cid_dup);
-        }
-        var matched_meta: UnknownCallMeta = .{
-            .branch_generation = self.branch_generation,
-            .turn_id = self.next_turn_id,
-            .step_idx = 0,
-            .call_id = try l0.dupe(u8, cid),
-        };
-        for (all_recs) |rec| {
-            if (rec.kind == .tool_dispatched and std.mem.eql(u8, rec.call_id, cid)) {
-                matched_meta.branch_generation = rec.branch_generation;
-                matched_meta.turn_id = rec.turn_id;
-                matched_meta.step_idx = rec.step_idx;
-            }
-        }
-        try self.unknown_meta.append(l0, matched_meta);
-    }
 }
 
 fn countRestorableSnapshotsAfter(snaps: []const tools.EditSnapshotRef, start_idx: usize) usize {
@@ -5798,7 +5776,71 @@ fn rebuildSegmentsFromHistory(self: *Session) !void {
     old.deinit(l0);
 }
 
+fn historyNeedsToolPairingRepair(l0: std.mem.Allocator, old_items: []const HistoryEntry) !bool {
+    var i: usize = 0;
+    while (i < old_items.len) {
+        const entry = old_items[i];
+        if (entry.kind == .tool_result) return true;
+        i += 1;
+
+        if (entry.kind != .assistant or entry.tool_calls_json.len == 0) continue;
+
+        const parsed_opt: ?std.json.Parsed(std.json.Value) = std.json.parseFromSlice(
+            std.json.Value,
+            l0,
+            entry.tool_calls_json,
+            .{ .ignore_unknown_fields = true },
+        ) catch null;
+        defer if (parsed_opt) |*p| p.deinit();
+
+        var needed_ids: std.ArrayList([]const u8) = .empty;
+        defer needed_ids.deinit(l0);
+
+        if (parsed_opt) |p| {
+            if (p.value == .array) {
+                for (p.value.array.items) |tc_val| {
+                    if (tc_val != .object) continue;
+                    const id_v = tc_val.object.get("id") orelse continue;
+                    if (id_v != .string or id_v.string.len == 0) continue;
+                    try needed_ids.append(l0, id_v.string);
+                }
+            }
+        }
+
+        var matched_ids: std.ArrayList([]const u8) = .empty;
+        defer matched_ids.deinit(l0);
+        while (i < old_items.len and old_items[i].kind == .tool_result) : (i += 1) {
+            const tr = old_items[i];
+            var belongs = false;
+            for (needed_ids.items) |nid| {
+                if (std.mem.eql(u8, nid, tr.tool_call_id)) {
+                    belongs = true;
+                    break;
+                }
+            }
+            if (!belongs) return true;
+            for (matched_ids.items) |mid| {
+                if (std.mem.eql(u8, mid, tr.tool_call_id)) return true;
+            }
+            try matched_ids.append(l0, tr.tool_call_id);
+        }
+
+        for (needed_ids.items) |nid| {
+            var found = false;
+            for (matched_ids.items) |mid| {
+                if (std.mem.eql(u8, mid, nid)) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) return true;
+        }
+    }
+    return false;
+}
+
 fn buildRepairedHistoryList(l0: std.mem.Allocator, old_items: []const HistoryEntry) !?std.ArrayList(HistoryEntry) {
+    if (!try historyNeedsToolPairingRepair(l0, old_items)) return null;
     var repaired: std.ArrayList(HistoryEntry) = .empty;
     errdefer {
         for (repaired.items) |*e| freeHistoryEntry(l0, e);
@@ -9374,4 +9416,141 @@ test "startNewSessionWal creates collision-safe exclusive WALs and retries colli
         try std.testing.expectError(error.SessionLocked, store.FlockGuard.acquire(io, l1));
         try std.testing.expectError(error.SessionLocked, store.FlockGuard.acquire(io, l2));
     }
+}
+
+test "single-pass resume/switch (1 WAL read), reused call_id reconciliation without generation regression, and unknown_meta preservation on WAL failure" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const sdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "single_pass" });
+    defer gpa.free(sdir);
+    try std.Io.Dir.cwd().createDirPath(io, sdir);
+
+    const wal_path = try std.fs.path.join(gpa, &.{ sdir, "s_5000_single.wal" });
+    defer gpa.free(wal_path);
+    {
+        var w = try store.WalWriter.openExclusive(io, wal_path);
+        defer w.deinit(io);
+        _ = try w.appendBatchFsync(io, gpa, &.{
+            .{ .seq = 0, .branch_generation = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"orig\"}" },
+            .{ .seq = 0, .branch_generation = 0, .kind = .tool_dispatched, .turn_id = 1, .step_idx = 3, .call_id = "call_dup", .payload_json = "{}" },
+            .{ .seq = 0, .branch_generation = 1, .kind = .branch_fork, .turn_id = 0, .payload_json = "{\"from_turn\":0}" },
+            .{ .seq = 0, .branch_generation = 1, .kind = .turn_accepted, .turn_id = 2, .payload_json = "{\"prompt\":\"forked\"}" },
+            .{ .seq = 0, .branch_generation = 1, .kind = .tool_dispatched, .turn_id = 2, .step_idx = 9, .call_id = "call_dup", .payload_json = "{}" },
+            .{ .seq = 0, .branch_generation = 1, .kind = .tool_committed, .turn_id = 2, .step_idx = 9, .call_id = "call_dup", .payload_json = "{\"read_only\":false,\"name\":\"bash\",\"content\":\"done\"}" },
+        });
+    }
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, ".", .{});
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    // 1. Session.resumeFromLog performs EXACTLY 1 physical WAL read even with unknown_calls
+    {
+        const r_before = store.walReadCount();
+        const sess = try Session.resumeFromLog(&allocs, io, wal_path, &ext, &reg);
+        defer sess.deinit();
+        try std.testing.expectEqual(@as(usize, 1), store.walReadCount() - r_before);
+        try std.testing.expectEqual(@as(u32, 1), sess.branch_generation);
+        try std.testing.expectEqual(@as(usize, 1), sess.unknown_calls.items.len);
+        try std.testing.expectEqual(@as(usize, 1), sess.unknown_meta.items.len);
+        try std.testing.expectEqual(@as(u32, 0), sess.unknown_meta.items[0].branch_generation);
+        try std.testing.expectEqual(@as(u64, 1), sess.unknown_meta.items[0].turn_id);
+        try std.testing.expectEqual(@as(u32, 3), sess.unknown_meta.items[0].step_idx);
+
+        // If WAL append fails during reconcileUnknownCall, unknown_meta MUST NOT be removed
+        sess.wal.?.poisoned = true;
+        try std.testing.expectError(error.WalPoisoned, sess.reconcileUnknownCall("call_dup", "should not drop meta"));
+        try std.testing.expectEqual(@as(usize, 1), sess.unknown_calls.items.len);
+        try std.testing.expectEqual(@as(usize, 1), sess.unknown_meta.items.len);
+        try std.testing.expectEqual(@as(u32, 0), sess.unknown_meta.items[0].branch_generation);
+
+        // Once WAL is healthy again, reconcileUnknownCall commits with branch_generation=0 and removes both
+        sess.wal.?.poisoned = false;
+        try std.testing.expect(try sess.reconcileUnknownCall("call_dup", "verified on branch 0"));
+        try std.testing.expectEqual(@as(usize, 0), sess.unknown_calls.items.len);
+        try std.testing.expectEqual(@as(usize, 0), sess.unknown_meta.items.len);
+    }
+
+    // 2. Subsequent switchToWal also performs EXACTLY 1 WAL read, sees 0 unknown_calls, and branch_generation stays 1 (no regression)
+    {
+        const sess2 = try Session.create(&allocs, io, .{ .sessions_dir = sdir }, &ext, &reg);
+        defer sess2.deinit();
+        const r_before = store.walReadCount();
+        try sess2.switchToWal(wal_path);
+        try std.testing.expectEqual(@as(usize, 1), store.walReadCount() - r_before);
+        try std.testing.expectEqual(@as(usize, 0), sess2.unknown_calls.items.len);
+        try std.testing.expectEqual(@as(u32, 1), sess2.branch_generation);
+    }
+}
+
+test "resetPerSessionRuntimeState isolates compaction/prune/verification across switches and preserves them on failed switch" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const sdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "state_iso" });
+    defer gpa.free(sdir);
+    try std.Io.Dir.cwd().createDirPath(io, sdir);
+
+    const wal_b = try std.fs.path.join(gpa, &.{ sdir, "s_6000_b.wal" });
+    defer gpa.free(wal_b);
+    {
+        var w = try store.WalWriter.openExclusive(io, wal_b);
+        defer w.deinit(io);
+        _ = try w.appendFsync(io, gpa, .{ .seq = 1, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"session B\"}" });
+    }
+
+    const corrupt_wal = try std.fs.path.join(gpa, &.{ sdir, "s_6001_bad.wal" });
+    defer gpa.free(corrupt_wal);
+    {
+        var f = try std.Io.Dir.cwd().createFile(io, corrupt_wal, .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io, "BADBAD00|{\"seq\":1,\"kind\":\"turn_accepted\"}\n");
+    }
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, ".", .{});
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const sess = try Session.create(&allocs, io, .{ .sessions_dir = sdir }, &ext, &reg);
+    defer sess.deinit();
+
+    // Seed session A runtime state
+    sess.last_compaction_summary = try gpa.dupe(u8, "summary from A");
+    sess.latest_verification = try gpa.dupe(u8, "zig build test OK");
+    sess.compaction_count = 3;
+    sess.prune_count = 5;
+
+    // Failed switch must leave all 4 fields untouched on session A
+    try std.testing.expectError(error.WalCorrupt, sess.switchToWal(corrupt_wal));
+    try std.testing.expectEqualStrings("summary from A", sess.last_compaction_summary);
+    try std.testing.expectEqualStrings("zig build test OK", sess.latest_verification);
+    try std.testing.expectEqual(@as(u32, 3), sess.compaction_count);
+    try std.testing.expectEqual(@as(u32, 5), sess.prune_count);
+
+    // Successful switch to session B resets all 4 fields
+    try sess.switchToWal(wal_b);
+    try std.testing.expectEqual(@as(usize, 0), sess.last_compaction_summary.len);
+    try std.testing.expectEqual(@as(usize, 0), sess.latest_verification.len);
+    try std.testing.expectEqual(@as(u32, 0), sess.compaction_count);
+    try std.testing.expectEqual(@as(u32, 0), sess.prune_count);
+
+    // Re-seed on session B and verify startNewSessionWal also resets all 4 fields
+    sess.last_compaction_summary = try gpa.dupe(u8, "summary from B");
+    sess.latest_verification = try gpa.dupe(u8, "passed B");
+    sess.compaction_count = 2;
+    sess.prune_count = 4;
+    try sess.startNewSessionWal();
+    try std.testing.expectEqual(@as(usize, 0), sess.last_compaction_summary.len);
+    try std.testing.expectEqual(@as(usize, 0), sess.latest_verification.len);
+    try std.testing.expectEqual(@as(u32, 0), sess.compaction_count);
+    try std.testing.expectEqual(@as(u32, 0), sess.prune_count);
 }
