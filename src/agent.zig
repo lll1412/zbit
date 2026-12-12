@@ -2713,6 +2713,14 @@ pub const Session = struct {
     }
 
     const max_export_transcript_bytes: usize = 4 * 1024 * 1024;
+    pub const default_transcript_page_turns: usize = 30;
+    const max_export_prompt_history_count: usize = 256;
+    const max_export_prompt_history_bytes: usize = 256 * 1024;
+
+    fn sessionStem(self: *const Session) []const u8 {
+        const base = if (self.active_wal_path.len > 0) std.fs.path.basename(self.active_wal_path) else "session";
+        return if (std.mem.endsWith(u8, base, ".wal")) base[0 .. base.len - ".wal".len] else base;
+    }
 
     /// 导出全部可回退检查点 JSON（覆盖 turn 0 与 turn_checkpoints），返回 owned_transfer 切片。
     pub fn exportTurnCheckpointsJson(self: *Session, alloc: std.mem.Allocator) ![]u8 {
@@ -2773,6 +2781,83 @@ pub const Session = struct {
         return w.toOwnedSlice();
     }
 
+    /// 导出带分页元数据与独立 prompt_history 的尾部字段片段（供 session/rewind 复用，以逗号开头），返回 owned_transfer 切片。
+    pub fn exportTranscriptTailFieldsJson(self: *Session, alloc: std.mem.Allocator) ![]u8 {
+        if (!self.state_op_mutex.tryLock()) return error.SessionBusy;
+        defer self.state_op_mutex.unlock(self.io);
+
+        var w: std.Io.Writer.Allocating = .init(alloc);
+        errdefer w.deinit();
+        const stem = self.sessionStem();
+        try w.writer.writeAll(",\"session_id\":");
+        try std.json.Stringify.encodeJsonString(stem, .{}, &w.writer);
+        try w.writer.writeAll(",\"messages\":");
+        const page_meta = try writeTranscriptWindowJson(
+            self.history.items,
+            self.history.items.len,
+            default_transcript_page_turns,
+            max_export_transcript_bytes,
+            &w.writer,
+        );
+        try writeTranscriptPaginationFieldsJson(stem, self.branch_generation, page_meta, &w.writer);
+        try w.writer.writeAll(",\"prompt_history\":");
+        try writePromptHistoryJson(
+            self.history.items,
+            max_export_prompt_history_count,
+            max_export_prompt_history_bytes,
+            &w.writer,
+        );
+        return w.toOwnedSlice();
+    }
+
+    /// 按 `(session_id, branch_generation, before_index, limit_turns)` 分页导出更早历史消息，返回 owned_transfer 切片。
+    pub fn exportTranscriptPageJson(
+        self: *Session,
+        alloc: std.mem.Allocator,
+        expected_session_id: ?[]const u8,
+        expected_branch_gen: ?u32,
+        before_index_opt: ?usize,
+        limit_turns_opt: ?usize,
+    ) ![]u8 {
+        if (!self.state_op_mutex.tryLock()) return error.SessionBusy;
+        defer self.state_op_mutex.unlock(self.io);
+
+        const stem = self.sessionStem();
+        if (expected_session_id) |exp_sid| {
+            if (exp_sid.len > 0 and !std.mem.eql(u8, exp_sid, stem)) {
+                return error.StaleSessionId;
+            }
+        }
+        if (expected_branch_gen) |exp_bg| {
+            if (exp_bg != self.branch_generation) {
+                return error.StaleBranchGeneration;
+            }
+        }
+        const end_exclusive: usize = before_index_opt orelse self.history.items.len;
+        if (end_exclusive > self.history.items.len) {
+            return error.InvalidBeforeIndex;
+        }
+        const raw_limit = limit_turns_opt orelse default_transcript_page_turns;
+        const limit_turns = @max(@as(usize, 1), @min(raw_limit, 200));
+
+        var w: std.Io.Writer.Allocating = .init(alloc);
+        errdefer w.deinit();
+
+        try w.writer.writeAll("{\"session_id\":");
+        try std.json.Stringify.encodeJsonString(stem, .{}, &w.writer);
+        try w.writer.print(",\"branch_generation\":{d},\"messages\":", .{self.branch_generation});
+        const page_meta = try writeTranscriptWindowJson(
+            self.history.items,
+            end_exclusive,
+            limit_turns,
+            max_export_transcript_bytes,
+            &w.writer,
+        );
+        try writeTranscriptPaginationFieldsJson(stem, self.branch_generation, page_meta, &w.writer);
+        try w.writer.writeByte('}');
+        return w.toOwnedSlice();
+    }
+
     pub fn exportTranscriptJson(self: *Session, alloc: std.mem.Allocator) ![]u8 {
         if (!self.state_op_mutex.tryLock()) return error.SessionBusy;
         defer self.state_op_mutex.unlock(self.io);
@@ -2783,8 +2868,7 @@ pub const Session = struct {
         var w: std.Io.Writer.Allocating = .init(alloc);
         errdefer w.deinit();
 
-        const base = if (self.active_wal_path.len > 0) std.fs.path.basename(self.active_wal_path) else "session";
-        const stem = if (std.mem.endsWith(u8, base, ".wal")) base[0 .. base.len - ".wal".len] else base;
+        const stem = self.sessionStem();
 
         try w.writer.writeAll("{\"resumed\":true,\"session_id\":");
         try std.json.Stringify.encodeJsonString(stem, .{}, &w.writer);
@@ -2794,7 +2878,21 @@ pub const Session = struct {
             try std.json.Stringify.encodeJsonString(cid, .{}, &w.writer);
         }
         try w.writer.writeAll("],\"messages\":");
-        try writeTranscriptMessagesJson(self.history.items, &w.writer);
+        const page_meta = try writeTranscriptWindowJson(
+            self.history.items,
+            self.history.items.len,
+            default_transcript_page_turns,
+            max_export_transcript_bytes,
+            &w.writer,
+        );
+        try writeTranscriptPaginationFieldsJson(stem, self.branch_generation, page_meta, &w.writer);
+        try w.writer.writeAll(",\"prompt_history\":");
+        try writePromptHistoryJson(
+            self.history.items,
+            max_export_prompt_history_count,
+            max_export_prompt_history_bytes,
+            &w.writer,
+        );
         try w.writer.writeByte('}');
         return w.toOwnedSlice();
     }
@@ -3272,6 +3370,178 @@ fn measureTranscriptEntryJson(
     var disc: std.Io.Writer.Discarding = .init(&discard_buf);
     writeTranscriptEntryJson(e, args_summary, content_prefix, content_suffix, &disc.writer) catch unreachable;
     return @intCast(disc.fullCount());
+}
+
+const TranscriptWindowMeta = struct {
+    has_more_before: bool = false,
+    oldest_msg_index: usize = 0,
+    earlier_messages: usize = 0,
+    total_messages: usize = 0,
+};
+
+fn writeTranscriptPaginationFieldsJson(
+    session_id: []const u8,
+    branch_generation: u32,
+    meta: TranscriptWindowMeta,
+    writer: *std.Io.Writer,
+) !void {
+    try writer.print(
+        ",\"has_more_before\":{},\"oldest_msg_index\":{d},\"earlier_messages\":{d},\"total_messages\":{d},\"before_cursor\":",
+        .{ meta.has_more_before, meta.oldest_msg_index, meta.earlier_messages, meta.total_messages },
+    );
+    if (meta.has_more_before) {
+        var cur_buf: [192]u8 = undefined;
+        const cur = std.fmt.bufPrint(&cur_buf, "{s}:{d}:{d}", .{ session_id, branch_generation, meta.oldest_msg_index }) catch "";
+        try std.json.Stringify.encodeJsonString(cur, .{}, writer);
+    } else {
+        try writer.writeAll("null");
+    }
+}
+
+fn writeTranscriptWindowJson(
+    history: []const HistoryEntry,
+    end_exclusive_in: usize,
+    limit_turns: usize,
+    max_bytes: usize,
+    writer: *std.Io.Writer,
+) !TranscriptWindowMeta {
+    const trunc_suffix = "\n...[truncated; full message preserved in WAL]";
+    const end_exclusive = @min(end_exclusive_in, history.len);
+
+    var total_visible: usize = 0;
+    for (history) |e| {
+        if (e.kind != .system_note) total_visible += 1;
+    }
+
+    var visible_up_to_end: usize = 0;
+    for (history[0..end_exclusive]) |e| {
+        if (e.kind != .system_note) visible_up_to_end += 1;
+    }
+
+    var start_idx: usize = end_exclusive;
+    var included_count: usize = 0;
+    var included_bytes: usize = 0;
+    var user_turns_included: usize = 0;
+    var truncate_single_idx: ?usize = null;
+
+    var scan: usize = end_exclusive;
+    while (scan > 0) {
+        scan -= 1;
+        const e = history[scan];
+        if (e.kind == .system_note) continue;
+
+        const entry_bytes = measureTranscriptEntryJson(e, e.tool_args_summary, e.content, "");
+        const comma_bytes: usize = if (included_count > 0) 1 else 0;
+        const projected = 2 + included_bytes + comma_bytes + entry_bytes;
+        if (projected <= max_bytes) {
+            included_bytes += comma_bytes + entry_bytes;
+            included_count += 1;
+            start_idx = scan;
+            if (e.kind == .user) {
+                user_turns_included += 1;
+                if (limit_turns > 0 and user_turns_included >= limit_turns) break;
+            }
+        } else if (included_count > 0) {
+            break;
+        } else {
+            included_count = 1;
+            start_idx = scan;
+            truncate_single_idx = scan;
+            break;
+        }
+    }
+
+    try writer.writeByte('[');
+    var wrote_any = false;
+    for (history[start_idx..end_exclusive], start_idx..) |e, idx| {
+        if (e.kind == .system_note) continue;
+        if (wrote_any) try writer.writeByte(',');
+        wrote_any = true;
+
+        if (truncate_single_idx != null and truncate_single_idx.? == idx) {
+            const fixed_overhead: usize = 2;
+            var args_slice = e.tool_args_summary;
+            var suffix: []const u8 = trunc_suffix;
+            var shell_bytes = measureTranscriptEntryJson(e, args_slice, "", suffix);
+            if (fixed_overhead + shell_bytes > max_bytes) {
+                args_slice = "";
+                shell_bytes = measureTranscriptEntryJson(e, args_slice, "", suffix);
+            }
+            if (fixed_overhead + shell_bytes > max_bytes) {
+                suffix = "...";
+                shell_bytes = measureTranscriptEntryJson(e, args_slice, "", suffix);
+            }
+            if (fixed_overhead + shell_bytes > max_bytes) {
+                suffix = "";
+                shell_bytes = measureTranscriptEntryJson(e, args_slice, "", suffix);
+            }
+            const avail_content_encoded = max_bytes -| (fixed_overhead + shell_bytes);
+            const cut = fitUtf8PrefixToJsonBudget(e.content, avail_content_encoded);
+            try writeTranscriptEntryJson(e, args_slice, e.content[0..cut], suffix, writer);
+        } else {
+            try writeTranscriptEntryJson(e, e.tool_args_summary, e.content, "", writer);
+        }
+    }
+    try writer.writeByte(']');
+
+    const earlier_visible = visible_up_to_end -| included_count;
+    const has_more = earlier_visible > 0;
+    return .{
+        .has_more_before = has_more,
+        .oldest_msg_index = if (has_more) start_idx else 0,
+        .earlier_messages = earlier_visible,
+        .total_messages = total_visible,
+    };
+}
+
+fn measureJsonStringBytes(s: []const u8) usize {
+    var total: usize = 2; // quotes
+    for (s) |b| total += encodedJsonByteLen(b);
+    return total;
+}
+
+fn writePromptHistoryJson(
+    history: []const HistoryEntry,
+    max_count: usize,
+    max_bytes: usize,
+    writer: *std.Io.Writer,
+) !void {
+    const per_entry_max_bytes: usize = 4096;
+    var start_idx: usize = history.len;
+    var count: usize = 0;
+    var acc_bytes: usize = 2; // "[]"
+
+    var scan: usize = history.len;
+    while (scan > 0) {
+        scan -= 1;
+        const e = history[scan];
+        if (e.kind != .user or e.content.len == 0) continue;
+        const raw_enc = measureJsonStringBytes(e.content);
+        const enc_len = @min(raw_enc, per_entry_max_bytes + 2);
+        const comma: usize = if (count > 0) 1 else 0;
+        if (count >= max_count or (count > 0 and acc_bytes + comma + enc_len > max_bytes)) break;
+        acc_bytes += comma + enc_len;
+        count += 1;
+        start_idx = scan;
+    }
+
+    try writer.writeByte('[');
+    var wrote_any = false;
+    var remaining_budget = max_bytes -| 2;
+    for (history[start_idx..]) |e| {
+        if (e.kind != .user or e.content.len == 0) continue;
+        const comma: usize = if (wrote_any) 1 else 0;
+        if (remaining_budget < comma + 2) break;
+        const max_entry_enc = @min(per_entry_max_bytes, remaining_budget - comma - 2);
+        const cut = fitUtf8PrefixToJsonBudget(e.content, max_entry_enc);
+        if (cut == 0) continue;
+        if (wrote_any) try writer.writeByte(',');
+        wrote_any = true;
+        try std.json.Stringify.encodeJsonString(e.content[0..cut], .{}, writer);
+        const used = comma + measureJsonStringBytes(e.content[0..cut]);
+        remaining_budget -|= used;
+    }
+    try writer.writeByte(']');
 }
 
 fn writeTranscriptMessagesJson(history: []const HistoryEntry, writer: *std.Io.Writer) !void {

@@ -1094,6 +1094,28 @@ pub const TuiAppState = struct {
     models: std.ArrayList(DiscoveredModelInfo) = .empty,
     jobs: std.ArrayList(TrackedJobInfo) = .empty,
     sessions: std.ArrayList(SessionInfo) = .empty,
+    sessions_has_more: bool = false,
+    sessions_total: usize = 0,
+    sessions_next_cursor_buf: [160]u8 = @splat(0),
+    sessions_next_cursor_len: usize = 0,
+    sessions_query_buf: [128]u8 = @splat(0),
+    sessions_query_len: usize = 0,
+    sessions_latest_query_buf: [128]u8 = @splat(0),
+    sessions_latest_query_len: usize = 0,
+    sessions_req_append: bool = false,
+    sessions_req_limit: usize = 0,
+    // Bounded transcript pagination state (session/resume + session/messages)
+    transcript_session_id_buf: [128]u8 = @splat(0),
+    transcript_session_id_len: usize = 0,
+    transcript_has_more_before: bool = false,
+    transcript_oldest_msg_index: usize = 0,
+    transcript_total_messages: usize = 0,
+    transcript_earlier_messages: usize = 0,
+    transcript_before_cursor_buf: [192]u8 = @splat(0),
+    transcript_before_cursor_len: usize = 0,
+    transcript_messages_req_epoch: u64 = 0,
+    transcript_messages_req_gen: u32 = 0,
+    preserve_scroll_anchor_once: bool = false,
     unknown_calls: std.ArrayList([]u8) = .empty,
     custom_commands: std.ArrayList(CustomCommandItem) = .empty,
     loaded_rules: std.ArrayList(RuleHookSummary) = .empty,
@@ -1170,6 +1192,7 @@ pub const TuiAppState = struct {
     req_sessions_list: ?u64 = null,
     req_session_new: ?u64 = null,
     req_session_resume: ?u64 = null,
+    req_session_messages: ?u64 = null,
     req_session_compact: ?u64 = null,
     req_session_turns: ?u64 = null,
     req_session_rewind: ?u64 = null,
@@ -1325,6 +1348,67 @@ pub const TuiAppState = struct {
 
     pub fn isWelcomeVisible(self: *const TuiAppState) bool {
         return self.md.lines.items.len == 0 and self.md.line_buf.items.len == 0 and !self.is_running;
+    }
+
+    pub fn sessionsNextCursor(self: *const TuiAppState) []const u8 {
+        return self.sessions_next_cursor_buf[0..self.sessions_next_cursor_len];
+    }
+
+    pub fn setSessionsNextCursor(self: *TuiAppState, s: []const u8) void {
+        const n = @min(s.len, self.sessions_next_cursor_buf.len);
+        @memcpy(self.sessions_next_cursor_buf[0..n], s[0..n]);
+        self.sessions_next_cursor_len = n;
+    }
+
+    pub fn sessionsQuery(self: *const TuiAppState) []const u8 {
+        return self.sessions_query_buf[0..self.sessions_query_len];
+    }
+
+    pub fn setSessionsQuery(self: *TuiAppState, s: []const u8) void {
+        const n = @min(s.len, self.sessions_query_buf.len);
+        @memcpy(self.sessions_query_buf[0..n], s[0..n]);
+        self.sessions_query_len = n;
+    }
+
+    pub fn sessionsLatestQuery(self: *const TuiAppState) []const u8 {
+        return self.sessions_latest_query_buf[0..self.sessions_latest_query_len];
+    }
+
+    pub fn setSessionsLatestQuery(self: *TuiAppState, s: []const u8) void {
+        const n = @min(s.len, self.sessions_latest_query_buf.len);
+        @memcpy(self.sessions_latest_query_buf[0..n], s[0..n]);
+        self.sessions_latest_query_len = n;
+    }
+
+    pub fn transcriptSessionId(self: *const TuiAppState) []const u8 {
+        return self.transcript_session_id_buf[0..self.transcript_session_id_len];
+    }
+
+    pub fn setTranscriptSessionId(self: *TuiAppState, s: []const u8) void {
+        const n = @min(s.len, self.transcript_session_id_buf.len);
+        @memcpy(self.transcript_session_id_buf[0..n], s[0..n]);
+        self.transcript_session_id_len = n;
+    }
+
+    pub fn transcriptBeforeCursor(self: *const TuiAppState) []const u8 {
+        return self.transcript_before_cursor_buf[0..self.transcript_before_cursor_len];
+    }
+
+    pub fn setTranscriptBeforeCursor(self: *TuiAppState, s: []const u8) void {
+        const n = @min(s.len, self.transcript_before_cursor_buf.len);
+        @memcpy(self.transcript_before_cursor_buf[0..n], s[0..n]);
+        self.transcript_before_cursor_len = n;
+    }
+
+    pub fn resetTranscriptPagination(self: *TuiAppState) void {
+        self.transcript_session_id_len = 0;
+        self.transcript_has_more_before = false;
+        self.transcript_oldest_msg_index = 0;
+        self.transcript_total_messages = 0;
+        self.transcript_earlier_messages = 0;
+        self.transcript_before_cursor_len = 0;
+        self.req_session_messages = null;
+        self.preserve_scroll_anchor_once = false;
     }
 
     pub fn isModalOpen(self: *const TuiAppState) bool {
@@ -2279,6 +2363,16 @@ pub fn filterCustomCommandIndices(cmds: []const CustomCommandItem, prefix_query:
     return n;
 }
 
+fn containsAsciiIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (needle.len > haystack.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+    }
+    return false;
+}
+
 pub fn collectSlashArgOptions(
     alloc: std.mem.Allocator,
     state: *const TuiAppState,
@@ -2432,8 +2526,8 @@ pub fn collectSlashArgOptions(
             const tz_ptr: ?*const std.Tz = if (state.local_tz) |*tz| tz else null;
             for (state.sessions.items) |s| {
                 if (ctx.query.len > 0 and
-                    std.mem.indexOf(u8, s.title, ctx.query) == null and
-                    std.mem.indexOf(u8, s.id, ctx.query) == null)
+                    !containsAsciiIgnoreCase(s.title, ctx.query) and
+                    !containsAsciiIgnoreCase(s.id, ctx.query))
                 {
                     continue;
                 }

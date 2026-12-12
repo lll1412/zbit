@@ -622,6 +622,7 @@ pub const RpcDispatcher = struct {
             .session_new => dispatchSessionNew(self, ctx),
             .session_list => dispatchSessionList(self, ctx),
             .session_resume => dispatchSessionResume(self, ctx),
+            .session_messages => dispatchSessionMessages(self, ctx),
             .turn_send => dispatchTurnSend(self, ctx),
             .turn_inject => dispatchTurnInject(self, ctx),
             .turn_interrupt => dispatchTurnInterrupt(self, ctx),
@@ -977,6 +978,7 @@ const RpcMethod = enum {
     session_new,
     session_list,
     session_resume,
+    session_messages,
     turn_send,
     turn_inject,
     turn_interrupt,
@@ -1015,6 +1017,7 @@ const RPC_METHOD_MAP = std.StaticStringMap(RpcMethod).initComptime(.{
     .{ "session/new", .session_new },
     .{ "session/list", .session_list },
     .{ "session/resume", .session_resume },
+    .{ "session/messages", .session_messages },
     .{ "turn/send", .turn_send },
     .{ "turn/inject", .turn_inject },
     .{ "turn/interrupt", .turn_interrupt },
@@ -1151,6 +1154,54 @@ fn dispatchSessionNew(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult 
     return rpcOk(ctx.l0, ctx.id, res);
 }
 
+const SessionListCursor = struct {
+    updated_sec: i64,
+    id: []const u8,
+};
+
+fn parseSessionListCursor(raw: []const u8) ?SessionListCursor {
+    const sep = std.mem.indexOfScalar(u8, raw, ':') orelse return null;
+    if (sep == 0 or sep + 1 >= raw.len) return null;
+    const upd = std.fmt.parseInt(i64, raw[0..sep], 10) catch return null;
+    return .{ .updated_sec = upd, .id = raw[sep + 1 ..] };
+}
+
+fn isStrictlyAfterSessionCursor(it: store.SessionSummary, cur: SessionListCursor) bool {
+    if (it.updated_sec != cur.updated_sec) return it.updated_sec < cur.updated_sec;
+    return std.mem.order(u8, it.id, cur.id) == .lt;
+}
+
+const TranscriptPageCursor = struct {
+    session_id: []const u8,
+    branch_generation: u32,
+    before_index: usize,
+};
+
+fn parseTranscriptPageCursor(raw: []const u8) ?TranscriptPageCursor {
+    const last_sep = std.mem.lastIndexOfScalar(u8, raw, ':') orelse return null;
+    if (last_sep == 0 or last_sep + 1 >= raw.len) return null;
+    const before_index = std.fmt.parseInt(usize, raw[last_sep + 1 ..], 10) catch return null;
+    const head = raw[0..last_sep];
+    const mid_sep = std.mem.lastIndexOfScalar(u8, head, ':') orelse return null;
+    if (mid_sep == 0 or mid_sep + 1 >= head.len) return null;
+    const branch_gen = std.fmt.parseInt(u32, head[mid_sep + 1 ..], 10) catch return null;
+    return .{
+        .session_id = head[0..mid_sep],
+        .branch_generation = branch_gen,
+        .before_index = before_index,
+    };
+}
+
+fn containsAsciiIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (needle.len > haystack.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+    }
+    return false;
+}
+
 fn dispatchSessionList(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
     const io = self.session.io;
     const sdir = try resolveSessionDirAlloc(self.session, ctx.l0);
@@ -1158,11 +1209,48 @@ fn dispatchSessionList(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult
     const items = try store.listSessionsInDir(io, ctx.l0, sdir.dir);
     defer store.freeSessionSummaries(ctx.l0, items);
 
+    const limit_param = getU64Param(ctx.params, "limit");
+    const cursor_str = getStringParam(ctx.params, "cursor") orelse "";
+    const query_raw = getStringParam(ctx.params, "query") orelse "";
+    const query = std.mem.trim(u8, query_raw, " \t\r\n");
+
+    const parsed_cursor: ?SessionListCursor = if (cursor_str.len > 0)
+        parseSessionListCursor(cursor_str) orelse {
+            return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "invalid session/list cursor");
+        }
+    else
+        null;
+
+    const paginated = (limit_param != null or parsed_cursor != null);
+    const page_limit: usize = if (paginated)
+        @max(@as(usize, 1), @min(@as(usize, @intCast(limit_param orelse 50)), 500))
+    else
+        items.len;
+
     var w: std.Io.Writer.Allocating = .init(ctx.l0);
     defer w.deinit();
     try w.writer.writeAll("{\"sessions\":[");
-    for (items, 0..) |it, idx| {
-        if (idx > 0) try w.writer.writeByte(',');
+    var total_matching: usize = 0;
+    var emitted: usize = 0;
+    var has_more = false;
+    var last_emitted: ?store.SessionSummary = null;
+
+    for (items) |it| {
+        if (query.len > 0 and
+            !containsAsciiIgnoreCase(it.title, query) and
+            !containsAsciiIgnoreCase(it.id, query))
+        {
+            continue;
+        }
+        total_matching += 1;
+        if (parsed_cursor) |cur| {
+            if (!isStrictlyAfterSessionCursor(it, cur)) continue;
+        }
+        if (paginated and emitted >= page_limit) {
+            has_more = true;
+            continue;
+        }
+        if (emitted > 0) try w.writer.writeByte(',');
         const is_cur = self.session.active_wal_path.len > 0 and std.mem.eql(u8, self.session.active_wal_path, it.path);
         try w.writer.writeAll("{\"id\":");
         try std.json.Stringify.encodeJsonString(it.id, .{}, &w.writer);
@@ -1171,9 +1259,81 @@ fn dispatchSessionList(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult
         try w.writer.writeAll(",\"title\":");
         try std.json.Stringify.encodeJsonString(it.title, .{}, &w.writer);
         try w.writer.print(",\"turns\":{d},\"updated_sec\":{d},\"is_current\":{}}}", .{ it.turns, it.updated_sec, is_cur });
+        emitted += 1;
+        last_emitted = it;
     }
-    try w.writer.writeAll("]}");
+
+    try w.writer.print("],\"total\":{d},\"has_more\":{},\"next_cursor\":", .{ total_matching, has_more });
+    if (has_more) {
+        if (last_emitted) |le| {
+            var cbuf: [160]u8 = undefined;
+            const cstr = std.fmt.bufPrint(&cbuf, "{d}:{s}", .{ le.updated_sec, le.id }) catch "";
+            try std.json.Stringify.encodeJsonString(cstr, .{}, &w.writer);
+        } else {
+            try w.writer.writeAll("null");
+        }
+    } else {
+        try w.writer.writeAll("null");
+    }
+    try w.writer.writeByte('}');
     return rpcOk(ctx.l0, ctx.id, w.written());
+}
+
+fn dispatchSessionMessages(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
+    if (self.session.isTurnActive()) {
+        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_busy, "session is busy with an active turn");
+    }
+    var expected_sid: ?[]const u8 = getStringParam(ctx.params, "session_id");
+    var expected_bg: ?u32 = if (getU64Param(ctx.params, "branch_generation")) |v|
+        std.math.cast(u32, v) orelse return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "invalid branch_generation")
+    else
+        null;
+    var before_index: ?usize = if (getU64Param(ctx.params, "before_index")) |v|
+        std.math.cast(usize, v) orelse return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "invalid before_index")
+    else
+        null;
+
+    if (getStringParam(ctx.params, "cursor")) |cur_raw| {
+        if (cur_raw.len > 0) {
+            const parsed_cur = parseTranscriptPageCursor(cur_raw) orelse {
+                return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "invalid session/messages cursor");
+            };
+            if (expected_sid) |sid| {
+                if (sid.len > 0 and !std.mem.eql(u8, sid, parsed_cur.session_id)) {
+                    return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "stale session_id");
+                }
+            }
+            if (expected_bg) |bg| {
+                if (bg != parsed_cur.branch_generation) {
+                    return rpcErr(ctx.l0, ctx.id, RpcErrorCode.stale_branch_gen, "stale branch_generation");
+                }
+            }
+            expected_sid = parsed_cur.session_id;
+            expected_bg = parsed_cur.branch_generation;
+            before_index = parsed_cur.before_index;
+        }
+    }
+
+    const limit_turns: ?usize = if (getU64Param(ctx.params, "limit_turns")) |v|
+        std.math.cast(usize, v) orelse return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "invalid limit_turns")
+    else
+        null;
+
+    const page_json = self.session.exportTranscriptPageJson(
+        ctx.l0,
+        expected_sid,
+        expected_bg,
+        before_index,
+        limit_turns,
+    ) catch |err| switch (err) {
+        error.SessionBusy => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_busy, "session is busy with an active turn"),
+        error.StaleBranchGeneration => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.stale_branch_gen, "stale branch_generation"),
+        error.StaleSessionId => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "stale session_id"),
+        error.InvalidBeforeIndex => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "before_index out of range"),
+        else => return err,
+    };
+    defer ctx.l0.free(page_json);
+    return rpcOk(ctx.l0, ctx.id, page_json);
 }
 
 fn dispatchSessionResume(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
@@ -1813,19 +1973,19 @@ fn dispatchSessionRewind(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResu
         };
         self.hub.bumpBranchGeneration(res.new_branch_generation);
 
-        const msgs_json = self.session.exportTranscriptMessagesJson(ctx.l0) catch |err| switch (err) {
+        const tail_fields = self.session.exportTranscriptTailFieldsJson(ctx.l0) catch |err| switch (err) {
             error.SessionBusy => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_busy, "session is busy with an active turn"),
             else => return err,
         };
-        defer ctx.l0.free(msgs_json);
+        defer ctx.l0.free(tail_fields);
 
         var w: std.Io.Writer.Allocating = .init(ctx.l0);
         defer w.deinit();
         try w.writer.print(
-            "{{\"ok\":true,\"restored_branch\":true,\"restore_seq\":{d},\"branch_generation\":{d},\"turn_count\":{d},\"rewound_prompt\":\"\",\"messages\":",
+            "{{\"ok\":true,\"restored_branch\":true,\"restore_seq\":{d},\"branch_generation\":{d},\"turn_count\":{d},\"rewound_prompt\":\"\"",
             .{ res.restore_seq, res.new_branch_generation, res.turn_count },
         );
-        try w.writer.writeAll(msgs_json);
+        try w.writer.writeAll(tail_fields);
         try w.writer.writeByte('}');
 
         try self.hub.recordClientOp(ctx.client_op_id, w.written());
@@ -1846,11 +2006,11 @@ fn dispatchSessionRewind(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResu
     };
     self.hub.bumpBranchGeneration(rw.new_branch_generation);
 
-    const msgs_json = self.session.exportTranscriptMessagesJson(ctx.l0) catch |err| switch (err) {
+    const tail_fields = self.session.exportTranscriptTailFieldsJson(ctx.l0) catch |err| switch (err) {
         error.SessionBusy => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_busy, "session is busy with an active turn"),
         else => return err,
     };
-    defer ctx.l0.free(msgs_json);
+    defer ctx.l0.free(tail_fields);
 
     var w: std.Io.Writer.Allocating = .init(ctx.l0);
     defer w.deinit();
@@ -1859,8 +2019,7 @@ fn dispatchSessionRewind(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResu
         .{ turn_idx, restore_files, rw.restored_file_count, rw.new_branch_generation },
     );
     try std.json.Stringify.encodeJsonString(rw.rewound_prompt, .{}, &w.writer);
-    try w.writer.writeAll(",\"messages\":");
-    try w.writer.writeAll(msgs_json);
+    try w.writer.writeAll(tail_fields);
     try w.writer.writeByte('}');
 
     try self.hub.recordClientOp(ctx.client_op_id, w.written());
@@ -3780,5 +3939,225 @@ test "NdjsonFrameReader: O(N) fragmented scanning, adjacent multi-frame cap safe
         // Strictly linear O(N) scan: bytes scanned must not exceed total wire bytes.
         const total_wire = total_payload_len + 1 + tail_frame.len + 1;
         try std.testing.expect(client.reader.bytes_scanned <= total_wire);
+    }
+}
+
+test "PR5: session/list cursor pagination, server-side query filter, and session/messages older-page & error contracts" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const ws = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "ws_pr5" });
+    defer gpa.free(ws);
+    try std.Io.Dir.cwd().createDirPath(io, ws);
+
+    const sdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "sessions_pr5" });
+    defer gpa.free(sdir);
+    try std.Io.Dir.cwd().createDirPath(io, sdir);
+
+    // Seed 5 sessions with distinct & tied timestamps (to test strict descending (updated_sec, id) cursor order)
+    const specs = [_]struct { id: []const u8, prompt: []const u8 }{
+        .{ .id = "s_1000_a", .prompt = "Alpha design doc" },
+        .{ .id = "s_1000_b", .prompt = "Beta build issue" },
+        .{ .id = "s_2000_a", .prompt = "Alpha follow up" },
+        .{ .id = "s_2000_b", .prompt = "Gamma release" },
+        .{ .id = "s_3000_a", .prompt = "Delta alpha patch" },
+    };
+    for (specs) |sp| {
+        const p = try gpa.print("{s}/{s}.wal", .{ sdir, sp.id });
+        defer gpa.free(p);
+        var ww = try store.WalWriter.open(io, p);
+        defer ww.deinit(io);
+        const payload = try gpa.print("{{\"prompt\":\"{s}\"}}", .{sp.prompt});
+        defer gpa.free(payload);
+        _ = try ww.appendBatchFsync(io, gpa, &.{
+            .{ .seq = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = payload },
+            .{ .seq = 0, .kind = .step_assistant, .turn_id = 1, .payload_json = "{\"content\":\"done\"}" },
+        });
+    }
+
+    // Seed one 40-turn session with a rewind gap to test bounded tail + session/messages paging + prompt_history
+    const long_id = "s_4000_long";
+    const long_path = try gpa.print("{s}/{s}.wal", .{ sdir, long_id });
+    defer gpa.free(long_path);
+    {
+        var ww = try store.WalWriter.open(io, long_path);
+        defer ww.deinit(io);
+        var t: u64 = 1;
+        while (t <= 40) : (t += 1) {
+            // Introduce a turn_id gap (skip 3, 4 -> turn IDs 1, 2, 5..42)
+            const tid: u64 = if (t <= 2) t else t + 2;
+            const up = try gpa.print("{{\"prompt\":\"prompt number {d}\"}}", .{tid});
+            defer gpa.free(up);
+            const ap = try gpa.print("{{\"content\":\"answer number {d}\"}}", .{tid});
+            defer gpa.free(ap);
+            _ = try ww.appendBatchFsync(io, gpa, &.{
+                .{ .seq = 0, .kind = .turn_accepted, .turn_id = tid, .payload_json = up },
+                .{ .seq = 0, .kind = .step_assistant, .turn_id = tid, .payload_json = ap },
+            });
+        }
+    }
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try agent.ExtManager.load(gpa, io, ws, .{ .global_dir = ws });
+    defer ext.deinit();
+    var reg = try agent.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const session = try agent.Session.create(&allocs, io, .{}, &ext, &reg);
+    defer session.deinit();
+    session.sessions_dir_owned = try gpa.dupe(u8, sdir);
+
+    var hub = SubscriptionHub.init(gpa, io, 64);
+    defer hub.deinit();
+    var admin: RpcDispatcher = .{ .session = session, .hub = &hub, .role = .admin };
+
+    // 1. Unpaginated session/list returns all 6 sessions (backward-compatible)
+    {
+        const out = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/list\",\"params\":{}}");
+        defer gpa.free(out.response_json);
+        const p = try std.json.parseFromSlice(std.json.Value, gpa, out.response_json, .{});
+        defer p.deinit();
+        const res = p.value.object.get("result").?.object;
+        try std.testing.expectEqual(@as(usize, 6), res.get("sessions").?.array.items.len);
+        try std.testing.expectEqual(@as(i64, 6), res.get("total").?.integer);
+        try std.testing.expect(!res.get("has_more").?.bool);
+        try std.testing.expect(res.get("next_cursor").? == .null);
+    }
+
+    // 2. Cursor-paginated session/list walks all 6 sessions across 3 pages of limit=2 with exact descending order & zero dupes
+    {
+        var seen_ids: std.ArrayList([]u8) = .empty;
+        defer {
+            for (seen_ids.items) |id| gpa.free(id);
+            seen_ids.deinit(gpa);
+        }
+        var cur_owned: ?[]u8 = null;
+        defer if (cur_owned) |c| gpa.free(c);
+
+        var page_num: usize = 0;
+        while (page_num < 5) : (page_num += 1) {
+            const req = if (cur_owned) |c|
+                try gpa.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"session/list\",\"params\":{{\"limit\":2,\"cursor\":\"{s}\"}}}}", .{ 10 + page_num, c })
+            else
+                try gpa.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"session/list\",\"params\":{{\"limit\":2}}}}", .{10 + page_num});
+            defer gpa.free(req);
+            const out = try admin.dispatchLine(gpa, req);
+            defer gpa.free(out.response_json);
+            const p = try std.json.parseFromSlice(std.json.Value, gpa, out.response_json, .{});
+            defer p.deinit();
+            const res = p.value.object.get("result").?.object;
+            try std.testing.expectEqual(@as(i64, 6), res.get("total").?.integer);
+            for (res.get("sessions").?.array.items) |it| {
+                const sid = it.object.get("id").?.string;
+                for (seen_ids.items) |prev| try std.testing.expect(!std.mem.eql(u8, prev, sid));
+                try seen_ids.append(gpa, try gpa.dupe(u8, sid));
+            }
+            const has_more = res.get("has_more").?.bool;
+            if (cur_owned) |c| {
+                gpa.free(c);
+                cur_owned = null;
+            }
+            if (!has_more) break;
+            cur_owned = try gpa.dupe(u8, res.get("next_cursor").?.string);
+        }
+        try std.testing.expectEqual(@as(usize, 2), page_num); // 3 pages: 0, 1, 2
+        try std.testing.expectEqual(@as(usize, 6), seen_ids.items.len);
+        // Verify tied timestamps break strictly descending by id (s_2000_b before s_2000_a, s_1000_b before s_1000_a)
+        const idx_2000_b = for (seen_ids.items, 0..) |id, i| {
+            if (std.mem.eql(u8, id, "s_2000_b")) break i;
+        } else unreachable;
+        const idx_2000_a = for (seen_ids.items, 0..) |id, i| {
+            if (std.mem.eql(u8, id, "s_2000_a")) break i;
+        } else unreachable;
+        try std.testing.expect(idx_2000_b < idx_2000_a);
+    }
+
+    // 3. Server-side case-insensitive query filtering + pagination + invalid cursor rejection
+    {
+        const out = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"session/list\",\"params\":{\"query\":\"ALPHA\",\"limit\":2}}");
+        defer gpa.free(out.response_json);
+        const p = try std.json.parseFromSlice(std.json.Value, gpa, out.response_json, .{});
+        defer p.deinit();
+        const res = p.value.object.get("result").?.object;
+        try std.testing.expectEqual(@as(i64, 3), res.get("total").?.integer);
+        try std.testing.expectEqual(@as(usize, 2), res.get("sessions").?.array.items.len);
+        try std.testing.expect(res.get("has_more").?.bool);
+
+        const bad_cur = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"session/list\",\"params\":{\"cursor\":\"not_a_cursor\"}}");
+        defer gpa.free(bad_cur.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, bad_cur.response_json, "\"error\"") != null);
+    }
+
+    // 4. session/resume returns bounded tail (30 turns), full prompt_history (40 prompts), and valid before_cursor
+    var before_cursor: []u8 = &.{};
+    defer if (before_cursor.len > 0) gpa.free(before_cursor);
+    var oldest_idx: i64 = 0;
+    {
+        const req = try gpa.print("{{\"jsonrpc\":\"2.0\",\"id\":30,\"method\":\"session/resume\",\"params\":{{\"session_id\":\"{s}\"}}}}", .{long_id});
+        defer gpa.free(req);
+        const out = try admin.dispatchLine(gpa, req);
+        defer gpa.free(out.response_json);
+        const p = try std.json.parseFromSlice(std.json.Value, gpa, out.response_json, .{});
+        defer p.deinit();
+        const res = p.value.object.get("result").?.object;
+        const msgs = res.get("messages").?.array.items;
+        try std.testing.expectEqual(@as(usize, 60), msgs.len); // last 30 turns * 2 msgs
+        try std.testing.expect(res.get("has_more_before").?.bool);
+        oldest_idx = res.get("oldest_msg_index").?.integer;
+        try std.testing.expectEqual(@as(i64, 20), oldest_idx);
+        try std.testing.expectEqual(@as(i64, 20), res.get("earlier_messages").?.integer);
+        try std.testing.expectEqual(@as(i64, 80), res.get("total_messages").?.integer);
+        before_cursor = try gpa.dupe(u8, res.get("before_cursor").?.string);
+
+        // First message of tail page is authoritative turn_id 13 (turns 1,2,5..12 = 10 turns omitted -> 11th turn has tid 13)
+        try std.testing.expectEqual(@as(i64, 13), msgs[0].object.get("turn_id").?.integer);
+
+        // prompt_history has ALL 40 prompts independently of tail slicing
+        const ph = res.get("prompt_history").?.array.items;
+        try std.testing.expectEqual(@as(usize, 40), ph.len);
+        try std.testing.expectEqualStrings("prompt number 1", ph[0].string);
+        try std.testing.expectEqualStrings("prompt number 42", ph[39].string);
+    }
+
+    // 5. session/messages loads preceding page cleanly and rejects stale cursor / stale branch_generation / SessionBusy
+    {
+        const req = try gpa.print(
+            "{{\"jsonrpc\":\"2.0\",\"id\":31,\"method\":\"session/messages\",\"params\":{{\"cursor\":\"{s}\",\"limit_turns\":30}}}}",
+            .{before_cursor},
+        );
+        defer gpa.free(req);
+        const out = try admin.dispatchLine(gpa, req);
+        defer gpa.free(out.response_json);
+        const p = try std.json.parseFromSlice(std.json.Value, gpa, out.response_json, .{});
+        defer p.deinit();
+        const res = p.value.object.get("result").?.object;
+        const msgs = res.get("messages").?.array.items;
+        try std.testing.expectEqual(@as(usize, 20), msgs.len); // remaining 10 turns * 2 msgs
+        try std.testing.expect(!res.get("has_more_before").?.bool);
+        try std.testing.expectEqual(@as(i64, 0), res.get("oldest_msg_index").?.integer);
+        try std.testing.expect(res.get("before_cursor").? == .null);
+        // Preserves branch gap turn IDs: 1, 2, 5...
+        try std.testing.expectEqual(@as(i64, 1), msgs[0].object.get("turn_id").?.integer);
+        try std.testing.expectEqual(@as(i64, 2), msgs[2].object.get("turn_id").?.integer);
+        try std.testing.expectEqual(@as(i64, 5), msgs[4].object.get("turn_id").?.integer);
+
+        // Stale session_id rejected
+        const stale_sid = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":32,\"method\":\"session/messages\",\"params\":{\"session_id\":\"s_wrong\",\"branch_generation\":0,\"before_index\":20}}");
+        defer gpa.free(stale_sid.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, stale_sid.response_json, "stale session_id") != null);
+
+        // Stale branch_generation rejected with stale_branch_gen code (-32010)
+        const stale_bg = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":33,\"method\":\"session/messages\",\"params\":{\"branch_generation\":99,\"before_index\":20}}");
+        defer gpa.free(stale_bg.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, stale_bg.response_json, "-32010") != null);
+
+        // SessionBusy when state_op_mutex is held (simulating active turn)
+        try session.state_op_mutex.lock(io);
+        defer session.state_op_mutex.unlock(io);
+        const busy_out = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":34,\"method\":\"session/messages\",\"params\":{\"branch_generation\":0,\"before_index\":20}}");
+        defer gpa.free(busy_out.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, busy_out.response_json, "-32011") != null);
     }
 }

@@ -477,7 +477,7 @@ fn dispatchAppEvent(
             try vx.resize(l0, tty_w, ws);
             state.immediate_render_needed = true;
         },
-        .mouse => |mouse| try handleMouseEvent(l0, vx, state, mouse),
+        .mouse => |mouse| try input.handleMouseEventWithClient(l0, vx, client, state, mouse),
         .paste_start => {
             state.in_paste = true;
             state.paste_buf.clearRetainingCapacity();

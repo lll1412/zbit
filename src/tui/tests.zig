@@ -6088,3 +6088,238 @@ test "PR4: deferred startup workspace/files, lazy @ catalog state machine, paste
         try std.testing.expect(std.mem.indexOf(u8, sent, "\"method\":\"session/list\"") == null);
     }
 }
+
+test "PR5: welcome limited session/list, /resume pagination+dedup+query, independent prompt_history, and older-page scroll anchoring" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. Welcome startup sends limit:6; /resume upgrades to limit:25, filters server-side, pages with cursor, and deduplicates by id
+    {
+        var h = try TestRenderHarness.init(gpa, io, 92, 24);
+        defer h.deinit();
+
+        const fds = try createTestSocketPair();
+        const server_file: std.Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = true } };
+        defer server_file.close(io);
+        h.client = serve.Client.connectFd(gpa, io, fds[1]);
+        defer h.client.deinit();
+
+        try rpc.sendStartupRpcs(gpa, &h.client, &h.state, .{});
+        var rbuf: [8192]u8 = undefined;
+        const startup_sent = readTestNonBlock(fds[0], &rbuf);
+        try std.testing.expect(std.mem.indexOf(u8, startup_sent, "\"method\":\"session/list\",\"params\":{\"limit\":6}") != null);
+
+        // Complete startup welcome list with has_more=true
+        const sl_welcome = try gpa.print(
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"sessions\":[{{\"id\":\"s_3\",\"path\":\"/p/3.wal\",\"title\":\"Alpha three\",\"turns\":2,\"updated_sec\":300,\"is_current\":false}}],\"total\":5,\"has_more\":true,\"next_cursor\":\"300:s_3\"}}}}",
+            .{h.state.req_sessions_list.?},
+        );
+        defer gpa.free(sl_welcome);
+        try handleRpcEvent(gpa, &h.state, &h.client, sl_welcome);
+        try std.testing.expect(h.state.sessions_has_more);
+
+        // Open /resume picker -> sends limit:25
+        try executeSlashCommand(gpa, &h.vx, &h.out.writer, &h.client, &h.state, resolveSlashCommand("/resume").?);
+        const open_sent = readTestNonBlock(fds[0], &rbuf);
+        try std.testing.expect(std.mem.indexOf(u8, open_sent, "\"limit\":25") != null);
+
+        const sl_p1 = try gpa.print(
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"sessions\":[" ++
+                "{{\"id\":\"s_3\",\"path\":\"/p/3.wal\",\"title\":\"Alpha three\",\"turns\":2,\"updated_sec\":300,\"is_current\":false}}," ++
+                "{{\"id\":\"s_2\",\"path\":\"/p/2.wal\",\"title\":\"Beta two\",\"turns\":1,\"updated_sec\":200,\"is_current\":false}}" ++
+                "],\"total\":3,\"has_more\":true,\"next_cursor\":\"200:s_2\"}}}}",
+            .{h.state.req_sessions_list.?},
+        );
+        defer gpa.free(sl_p1);
+        try handleRpcEvent(gpa, &h.state, &h.client, sl_p1);
+        try std.testing.expectEqual(@as(usize, 2), h.state.sessions.items.len);
+
+        // Pressing Down near bottom triggers cursor-paginated append
+        try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.down });
+        try std.testing.expect(h.state.req_sessions_list != null);
+        try std.testing.expect(h.state.sessions_req_append);
+        const page2_sent = readTestNonBlock(fds[0], &rbuf);
+        try std.testing.expect(std.mem.indexOf(u8, page2_sent, "\"cursor\":\"200:s_2\"") != null);
+
+        // Page 2 includes overlapping s_2 (updated title) + new s_1 -> dedup keeps count=3 and updates s_2 in place
+        const sl_p2 = try gpa.print(
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"sessions\":[" ++
+                "{{\"id\":\"s_2\",\"path\":\"/p/2.wal\",\"title\":\"Beta two updated\",\"turns\":2,\"updated_sec\":200,\"is_current\":false}}," ++
+                "{{\"id\":\"s_1\",\"path\":\"/p/1.wal\",\"title\":\"Gamma one\",\"turns\":4,\"updated_sec\":100,\"is_current\":false}}" ++
+                "],\"total\":3,\"has_more\":false,\"next_cursor\":null}}}}",
+            .{h.state.req_sessions_list.?},
+        );
+        defer gpa.free(sl_p2);
+        try handleRpcEvent(gpa, &h.state, &h.client, sl_p2);
+        try std.testing.expectEqual(@as(usize, 3), h.state.sessions.items.len);
+        try std.testing.expectEqualStrings("Beta two updated", h.state.sessions.items[1].title);
+        try std.testing.expectEqualStrings("s_1", h.state.sessions.items[2].id);
+        try std.testing.expect(!h.state.sessions_has_more);
+
+        // Typing filter query sends server-side query param
+        try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 'a', .text = "a" });
+        const q_sent = readTestNonBlock(fds[0], &rbuf);
+        try std.testing.expect(std.mem.indexOf(u8, q_sent, "\"query\":\"a\"") != null);
+    }
+
+    // 2. Bounded tail resume + independent prompt_history recall + older-page load via PageUp (page < viewport)
+    //    preserving scroll anchor, fold overrides, queue, prefs, and authoritative branch-gap turn IDs (1, 2, 5, 6)
+    {
+        var h = try TestRenderHarness.init(gpa, io, 92, 22);
+        defer h.deinit();
+
+        const fds = try createTestSocketPair();
+        const server_file: std.Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = true } };
+        defer server_file.close(io);
+        h.client = serve.Client.connectFd(gpa, io, fds[1]);
+        defer h.client.deinit();
+
+        const tail_resume =
+            "{\"resumed\":true,\"session_id\":\"s_paged\",\"branch_generation\":2,\"messages\":[" ++
+            "{\"role\":\"user\",\"turn_id\":5,\"name\":\"\",\"content\":\"fifth after rewind\"}," ++
+            "{\"role\":\"assistant\",\"turn_id\":5,\"name\":\"\",\"content\":\"fifth reply line\"}," ++
+            "{\"role\":\"user\",\"turn_id\":6,\"name\":\"\",\"content\":\"sixth latest\"}," ++
+            "{\"role\":\"assistant\",\"turn_id\":6,\"name\":\"\",\"content\":\"sixth reply line\"}" ++
+            "],\"has_more_before\":true,\"oldest_msg_index\":4,\"earlier_messages\":4,\"total_messages\":8,\"before_cursor\":\"s_paged:2:4\"," ++
+            "\"prompt_history\":[\"first q\",\"second q\",\"fifth after rewind\",\"sixth latest\"]}";
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, tail_resume, .{});
+        defer parsed.deinit();
+        try applySessionResumePayload(gpa, &h.state, &h.client, parsed.value.object);
+        var rbuf: [8192]u8 = undefined;
+        _ = readTestNonBlock(fds[0], &rbuf); // drain context_stats
+
+        // Independent composer prompt history has all 4 prompts BEFORE loading older pages
+        try std.testing.expectEqual(@as(usize, 4), h.state.historyLen());
+        try std.testing.expectEqualStrings("first q", h.state.historyAt(0));
+        try std.testing.expectEqualStrings("second q", h.state.historyAt(1));
+        try std.testing.expectEqualStrings("fifth after rewind", h.state.historyAt(2));
+        try std.testing.expectEqualStrings("sixth latest", h.state.historyAt(3));
+
+        // Up arrow recalls all 4 prompts across restarts
+        try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.up });
+        try std.testing.expectEqualStrings("sixth latest", h.state.composer.items);
+        try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.up });
+        try std.testing.expectEqualStrings("fifth after rewind", h.state.composer.items);
+        try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.up });
+        try std.testing.expectEqualStrings("second q", h.state.composer.items);
+        try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.up });
+        try std.testing.expectEqualStrings("first q", h.state.composer.items);
+        h.state.clearComposerDraft(gpa);
+
+        // Render initial short tail page (< viewport): top banner indicates older messages available
+        h.state.turn_fold_override = .off;
+        try h.render();
+        try std.testing.expect(h.state.timeline_vp.total_items <= h.state.last_body_rows);
+        try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Scroll up to load older messages (4 earlier)")) != null);
+
+        // Record fold override on Turn #5 and a preference & queued item before loading older page
+        const t5_fk = makeFoldKey(1, 5);
+        try h.state.fold_overrides.put(gpa, t5_fk, false);
+        h.state.timeline_prefs.changed_files = false;
+        try h.state.queue.enqueueWithEpoch(gpa, "queued follow-up", .follow_up, h.state.session_epoch);
+
+        // Press PageUp even though page < viewport -> triggers session/messages and captures anchor on Turn #5
+        try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.page_up });
+        try std.testing.expect(h.state.req_session_messages != null);
+        try std.testing.expect(h.state.scroll_anchor != null);
+        try std.testing.expectEqual(@as(u64, 5), h.state.scroll_anchor.?.turn_id);
+        const sm_sent = readTestNonBlock(fds[0], &rbuf);
+        try std.testing.expect(std.mem.indexOf(u8, sm_sent, "\"method\":\"session/messages\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, sm_sent, "\"before_index\":4") != null);
+        try std.testing.expect(std.mem.indexOf(u8, sm_sent, "\"cursor\":\"s_paged:2:4\"") != null);
+
+        // While loading, banner shows Loading state
+        try h.render();
+        try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Loading older messages")) != null);
+
+        // Deliver older page containing Turns 1 & 2 (enough lines to exceed viewport so scroll offset > 0!)
+        const older_resp = try gpa.print(
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"session_id\":\"s_paged\",\"branch_generation\":2,\"messages\":[" ++
+                "{{\"role\":\"user\",\"turn_id\":1,\"name\":\"\",\"content\":\"first q\"}}," ++
+                "{{\"role\":\"assistant\",\"turn_id\":1,\"name\":\"\",\"content\":\"a1\\na2\\na3\\na4\\na5\\na6\\na7\\na8\\na9\\na10\"}}," ++
+                "{{\"role\":\"user\",\"turn_id\":2,\"name\":\"\",\"content\":\"second q\"}}," ++
+                "{{\"role\":\"assistant\",\"turn_id\":2,\"name\":\"\",\"content\":\"b1\\nb2\\nb3\\nb4\\nb5\\nb6\\nb7\\nb8\\nb9\\nb10\"}}" ++
+                "],\"has_more_before\":false,\"oldest_msg_index\":0,\"earlier_messages\":0,\"total_messages\":8,\"before_cursor\":null}}}}",
+            .{h.state.req_session_messages.?},
+        );
+        defer gpa.free(older_resp);
+        try handleRpcEvent(gpa, &h.state, &h.client, older_resp);
+
+        // Authoritative turn IDs are now [1, 2, 5, 6]; composer history, fold overrides, prefs, queue all preserved!
+        try std.testing.expectEqualSlices(u64, &.{ 1, 2, 5, 6 }, h.state.md.turn_ids.items);
+        try std.testing.expectEqual(@as(usize, 4), h.state.historyLen());
+        try std.testing.expectEqual(false, h.state.fold_overrides.get(t5_fk).?);
+        try std.testing.expect(!h.state.timeline_prefs.changed_files);
+        try std.testing.expectEqual(@as(usize, 1), h.state.queue.items.items.len);
+        try std.testing.expect(!h.state.transcript_has_more_before);
+
+        // Render after prepend -> scroll anchor keeps Turn #5 in view (scroll_offset > 0, NOT jumped to Turn #1!)
+        try h.render();
+        try std.testing.expect(h.state.timeline_vp.scroll_offset > 0);
+        try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "fifth after rewind")) != null);
+        try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Turn #5")) != null);
+
+        // Scrolling to top reveals older Turns #1 and #2 and removes the older-messages banner
+        h.state.timeline_vp.scroll_offset = 0;
+        try h.render();
+        try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Turn #1")) != null);
+        try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "first q")) != null);
+        try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Scroll up to load older")) == null);
+    }
+
+    // 3. Mouse wheel_up triggers session/messages at top, and SessionBusy vs stale_branch_gen errors behave cleanly
+    {
+        var h = try TestRenderHarness.init(gpa, io, 90, 22);
+        defer h.deinit();
+
+        const fds = try createTestSocketPair();
+        const server_file: std.Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = true } };
+        defer server_file.close(io);
+        h.client = serve.Client.connectFd(gpa, io, fds[1]);
+        defer h.client.deinit();
+
+        const tail_resume =
+            "{\"resumed\":true,\"session_id\":\"s_wheel\",\"branch_generation\":1,\"messages\":[" ++
+            "{\"role\":\"user\",\"turn_id\":10,\"content\":\"tenth q\"}" ++
+            "],\"has_more_before\":true,\"oldest_msg_index\":18,\"earlier_messages\":18,\"total_messages\":19,\"before_cursor\":\"s_wheel:1:18\"}";
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, tail_resume, .{});
+        defer parsed.deinit();
+        try applySessionResumePayload(gpa, &h.state, &h.client, parsed.value.object);
+        var rbuf: [4096]u8 = undefined;
+        _ = readTestNonBlock(fds[0], &rbuf);
+        try h.render();
+
+        try input.handleMouseEventWithClient(gpa, &h.vx, &h.client, &h.state, .{
+            .col = 10,
+            .row = 5,
+            .button = .wheel_up,
+            .mods = .{},
+            .type = .press,
+        });
+        try std.testing.expect(h.state.req_session_messages != null);
+        const rid_busy = h.state.req_session_messages.?;
+        _ = readTestNonBlock(fds[0], &rbuf);
+
+        // SessionBusy error keeps has_more_before=true so user can retry once idle
+        const busy_err = try gpa.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"error\":{{\"code\":-32011,\"message\":\"busy\"}}}}", .{rid_busy});
+        defer gpa.free(busy_err);
+        try handleRpcEvent(gpa, &h.state, &h.client, busy_err);
+        try std.testing.expect(h.state.req_session_messages == null);
+        try std.testing.expect(h.state.transcript_has_more_before);
+
+        // Retry via wheel_up, then stale_branch_gen clears has_more_before
+        try input.handleMouseEventWithClient(gpa, &h.vx, &h.client, &h.state, .{
+            .col = 10,
+            .row = 5,
+            .button = .wheel_up,
+            .mods = .{},
+            .type = .press,
+        });
+        const rid_stale = h.state.req_session_messages.?;
+        const stale_err = try gpa.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"error\":{{\"code\":-32010,\"message\":\"stale branch_generation\"}}}}", .{rid_stale});
+        defer gpa.free(stale_err);
+        try handleRpcEvent(gpa, &h.state, &h.client, stale_err);
+        try std.testing.expect(h.state.req_session_messages == null);
+        try std.testing.expect(!h.state.transcript_has_more_before);
+    }
+}
