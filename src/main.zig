@@ -174,6 +174,7 @@ pub const ParsedCommand = union(enum) {
     update: struct {
         check_only: bool = false,
         force: bool = false,
+        yes: bool = false,
         target_version: []const u8 = "",
         repo: []const u8 = "",
         json_mode: bool = false,
@@ -802,7 +803,7 @@ fn dispatchCommand(
                 .doctor => |doc| try execDoctor(gpa, io, env_map, doc.provider, doc.endpoint, doc.cwd, doc.json_mode, &stdout.interface),
                 .provider => |p| try execProviderCmd(gpa, io, env_map, p.action, p.id, p.base_url, p.api_key, p.set_default, p.cwd, p.json_mode, &stdout.interface, &stderr.interface),
                 .model => |m| try execModelCmd(gpa, io, env_map, m.action, m.target, m.provider, m.effort, m.cwd, m.json_mode, &stdout.interface, &stderr.interface),
-                .update => |up| try execUpdateCmd(gpa, io, env_map, up.check_only, up.force, up.target_version, up.repo, up.json_mode, &stdout.interface, &stderr.interface),
+                .update => |up| try execUpdateCmd(gpa, io, env_map, up.check_only, up.force, up.yes, up.target_version, up.repo, up.json_mode, &stdout.interface, &stderr.interface),
                 else => unreachable,
             };
             try stdout.interface.flush();
@@ -1270,11 +1271,18 @@ fn printHelpTopic(topic: HelpTopic, out: *std.Io.Writer) !void {
             \\
         ),
         .update => try out.writeAll(
-            \\Usage: zbit update [TAG] [--check] [--force] [--repo OWNER/REPO] [--json]
-            \\       (or `zbit -u [TAG] [--check] [--force] ...`)
+            \\Usage: zbit update [TAG] [--check] [--force] [-y|--yes] [--repo OWNER/REPO] [--json]
+            \\       (or `zbit -u [TAG] [--check] [--force] [-y|--yes] ...`)
             \\
-            \\Check or install a zbit GitHub Release binary.
-            \\Pass TAG as a positional argument (e.g. `zbit update v0.2.0`).
+            \\Check or install a zbit GitHub Release binary with step-by-step progress.
+            \\Pass TAG as a positional argument (e.g. `zbit update v0.3.0`).
+            \\
+            \\Flags:
+            \\  --check          Check for updates without downloading or installing
+            \\  --force          Reinstall or switch version without confirmation prompt
+            \\  -y, --yes        Skip the interactive [Y/n] confirmation prompt
+            \\  --repo SLUG      Override GitHub OWNER/REPO (default: lll1412/zbit)
+            \\  --json           Emit machine-readable JSON only (suppress progress UI)
             \\
         ),
     }
@@ -2616,6 +2624,7 @@ fn parseUpdateArgs(sub_args: []const []const u8) CliParseError!ParsedCommand {
     if (hasHelpFlag(sub_args)) return .{ .help = .update };
     var check_only = false;
     var force = false;
+    var yes = false;
     var target_version: []const u8 = "";
     var repo: []const u8 = "";
     var json_mode = false;
@@ -2626,6 +2635,8 @@ fn parseUpdateArgs(sub_args: []const []const u8) CliParseError!ParsedCommand {
             check_only = true;
         } else if (std.mem.eql(u8, a, "--force")) {
             force = true;
+        } else if (std.mem.eql(u8, a, "-y") or std.mem.eql(u8, a, "--yes")) {
+            yes = true;
         } else if (std.mem.eql(u8, a, "--json")) {
             json_mode = true;
         } else if (std.mem.eql(u8, a, "--repo")) {
@@ -2643,6 +2654,7 @@ fn parseUpdateArgs(sub_args: []const []const u8) CliParseError!ParsedCommand {
     return .{ .update = .{
         .check_only = check_only,
         .force = force,
+        .yes = yes,
         .target_version = target_version,
         .repo = repo,
         .json_mode = json_mode,
@@ -2714,8 +2726,11 @@ const ReleaseInfo = struct {
     tag_name: []u8,
     asset_api_url: ?[]u8 = null,
     asset_browser_url: ?[]u8 = null,
+    asset_size: u64 = 0,
     checksums_api_url: ?[]u8 = null,
     checksums_browser_url: ?[]u8 = null,
+    body: ?[]u8 = null,
+    available_assets: ?[]u8 = null,
 
     fn deinit(self: *ReleaseInfo, gpa: std.mem.Allocator) void {
         gpa.free(self.tag_name);
@@ -2723,6 +2738,8 @@ const ReleaseInfo = struct {
         if (self.asset_browser_url) |s| gpa.free(s);
         if (self.checksums_api_url) |s| gpa.free(s);
         if (self.checksums_browser_url) |s| gpa.free(s);
+        if (self.body) |s| gpa.free(s);
+        if (self.available_assets) |s| gpa.free(s);
     }
 };
 
@@ -2740,18 +2757,36 @@ fn parseReleaseMetadataJson(gpa: std.mem.Allocator, raw_json: []const u8, expect
     };
     errdefer info.deinit(gpa);
 
+    if (root.get("body")) |bv| if (bv == .string) {
+        const trimmed_body = std.mem.trim(u8, bv.string, " \t\r\n");
+        if (trimmed_body.len > 0) {
+            const capped = trimmed_body[0..@min(trimmed_body.len, 4096)];
+            info.body = try gpa.dupe(u8, capped);
+        }
+    };
+
+    var names_buf: std.ArrayList(u8) = .empty;
+    errdefer names_buf.deinit(gpa);
+
     if (root.get("assets")) |av| if (av == .array) {
         for (av.array.items) |item| {
             if (item != .object) continue;
             const obj = item.object;
             const name_v = obj.get("name") orelse continue;
             if (name_v != .string) continue;
+            if (name_v.string.len > 0) {
+                if (names_buf.items.len > 0) try names_buf.appendSlice(gpa, ", ");
+                try names_buf.appendSlice(gpa, name_v.string);
+            }
             const api_url = if (obj.get("url")) |uv| if (uv == .string and uv.string.len > 0) uv.string else null else null;
             const dl_url = if (obj.get("browser_download_url")) |bv| if (bv == .string and bv.string.len > 0) bv.string else null else null;
 
-            if (std.mem.eql(u8, name_v.string, expected_asset_name)) {
+            if (expected_asset_name.len > 0 and std.mem.eql(u8, name_v.string, expected_asset_name)) {
                 if (api_url) |u| info.asset_api_url = try gpa.dupe(u8, u);
                 if (dl_url) |u| info.asset_browser_url = try gpa.dupe(u8, u);
+                if (obj.get("size")) |sv| if (sv == .integer and sv.integer >= 0) {
+                    info.asset_size = @intCast(sv.integer);
+                };
             } else if (std.mem.eql(u8, name_v.string, "SHA256SUMS.txt") or std.mem.eql(u8, name_v.string, "SHA256SUMS")) {
                 if (api_url) |u| info.checksums_api_url = try gpa.dupe(u8, u);
                 if (dl_url) |u| info.checksums_browser_url = try gpa.dupe(u8, u);
@@ -2759,7 +2794,54 @@ fn parseReleaseMetadataJson(gpa: std.mem.Allocator, raw_json: []const u8, expect
         }
     };
 
+    if (names_buf.items.len > 0) {
+        info.available_assets = try names_buf.toOwnedSlice(gpa);
+    } else {
+        names_buf.deinit(gpa);
+    }
+
     return info;
+}
+
+fn formatBytesHuman(buf: []u8, bytes: u64) []const u8 {
+    if (bytes == 0) return "unknown size";
+    if (bytes >= 1024 * 1024) {
+        const tenths = (bytes * 10 + 524288) / 1048576;
+        return std.fmt.bufPrint(buf, "{d}.{d} MiB", .{ tenths / 10, tenths % 10 }) catch "unknown size";
+    }
+    if (bytes >= 1024) {
+        return std.fmt.bufPrint(buf, "{d} KiB", .{(bytes + 512) / 1024}) catch "unknown size";
+    }
+    return std.fmt.bufPrint(buf, "{d} B", .{bytes}) catch "unknown size";
+}
+
+fn parseConfirmAnswer(raw: []const u8) bool {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return true;
+    return std.ascii.eqlIgnoreCase(trimmed, "y") or std.ascii.eqlIgnoreCase(trimmed, "yes");
+}
+
+const CurlBodyAndCode = struct {
+    body: []const u8,
+    http_code: ?u16,
+};
+
+fn splitCurlBodyAndHttpCode(raw: []const u8) CurlBodyAndCode {
+    const trimmed_end = std.mem.trimEnd(u8, raw, "\r\n");
+    if (trimmed_end.len < 3) return .{ .body = raw, .http_code = null };
+    const code_slice = trimmed_end[trimmed_end.len - 3 ..];
+    for (code_slice) |ch| {
+        if (!std.ascii.isDigit(ch)) return .{ .body = raw, .http_code = null };
+    }
+    const parsed_code = std.fmt.parseInt(u16, code_slice, 10) catch return .{ .body = raw, .http_code = null };
+    if (parsed_code < 100 or parsed_code > 599) return .{ .body = raw, .http_code = null };
+    if (trimmed_end.len == 3) return .{ .body = "", .http_code = parsed_code };
+    const before = trimmed_end[0 .. trimmed_end.len - 3];
+    if (before[before.len - 1] == '\n') {
+        const body_slice = std.mem.trimEnd(u8, before[0 .. before.len - 1], "\r");
+        return .{ .body = body_slice, .http_code = parsed_code };
+    }
+    return .{ .body = raw, .http_code = null };
 }
 
 fn extractExpectedSha256(checksums_raw: []const u8, asset_name: []const u8) ?[64]u8 {
@@ -2819,11 +2901,20 @@ fn computeFileSha256Hex(io: std.Io, file_path: []const u8) ![64]u8 {
     return std.fmt.bytesToHex(digest, .lower);
 }
 
-fn resolveGitHubAuthToken(gpa: std.mem.Allocator, io: std.Io, env_map: *std.process.Environ.Map) ?[]u8 {
+const AuthTokenResult = struct {
+    token: ?[]u8,
+    source: []const u8,
+};
+
+fn resolveGitHubAuthTokenWithSource(gpa: std.mem.Allocator, io: std.Io, env_map: *std.process.Environ.Map) AuthTokenResult {
     for ([_][]const u8{ "GITHUB_TOKEN", "GH_TOKEN" }) |env_k| {
         if (env_map.get(env_k)) |raw| {
             const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-            if (trimmed.len > 0) return gpa.dupe(u8, trimmed) catch null;
+            if (trimmed.len > 0) {
+                if (gpa.dupe(u8, trimmed)) |tok| {
+                    return .{ .token = tok, .source = env_k };
+                } else |_| {}
+            }
         }
     }
     const res = std.process.run(gpa, io, .{
@@ -2831,17 +2922,21 @@ fn resolveGitHubAuthToken(gpa: std.mem.Allocator, io: std.Io, env_map: *std.proc
         .environ_map = env_map,
         .stdout_limit = .limited(8192),
         .stderr_limit = .limited(8192),
-    }) catch return null;
+    }) catch return .{ .token = null, .source = "none" };
     defer gpa.free(res.stdout);
     defer gpa.free(res.stderr);
     switch (res.term) {
         .exited => |code| if (code == 0) {
             const trimmed = std.mem.trim(u8, res.stdout, " \t\r\n");
-            if (trimmed.len > 0) return gpa.dupe(u8, trimmed) catch null;
+            if (trimmed.len > 0) {
+                if (gpa.dupe(u8, trimmed)) |tok| {
+                    return .{ .token = tok, .source = "gh auth token" };
+                } else |_| {}
+            }
         },
         else => {},
     }
-    return null;
+    return .{ .token = null, .source = "none" };
 }
 
 fn writeCurlAuthConfig(io: std.Io, gpa: std.mem.Allocator, tmp_dir: []const u8, token: []const u8) ![]u8 {
@@ -2868,7 +2963,19 @@ fn writeCurlAuthConfig(io: std.Io, gpa: std.mem.Allocator, tmp_dir: []const u8, 
     return cfg_path;
 }
 
-fn curlFetchBytes(
+const CurlFetchResult = struct {
+    stdout_body: []u8,
+    http_code: ?u16,
+    stderr_text: []u8,
+    exit_code: u8,
+
+    fn deinit(self: *CurlFetchResult, gpa: std.mem.Allocator) void {
+        gpa.free(self.stdout_body);
+        gpa.free(self.stderr_text);
+    }
+};
+
+fn curlFetchWithStatus(
     gpa: std.mem.Allocator,
     io: std.Io,
     env_map: *std.process.Environ.Map,
@@ -2876,7 +2983,7 @@ fn curlFetchBytes(
     accept_header: []const u8,
     curl_cfg: ?[]const u8,
     timeout_sec: []const u8,
-) ![]u8 {
+) !CurlFetchResult {
     var argv_list: std.ArrayList([]const u8) = .empty;
     defer argv_list.deinit(gpa);
     const accept_val = try gpa.print("Accept: {s}", .{accept_header});
@@ -2884,7 +2991,7 @@ fn curlFetchBytes(
 
     try argv_list.appendSlice(gpa, &.{
         "curl",
-        "-fsSL",
+        "-sSL",
         "--max-time",
         timeout_sec,
         "-H",
@@ -2893,6 +3000,8 @@ fn curlFetchBytes(
         "X-GitHub-Api-Version: 2022-11-28",
         "-H",
         "User-Agent: zbit-updater",
+        "-w",
+        "\n%{http_code}",
     });
     if (curl_cfg) |cfg| {
         try argv_list.appendSlice(gpa, &.{ "-K", cfg });
@@ -2905,14 +3014,33 @@ fn curlFetchBytes(
         .stdout_limit = .limited(8 * 1024 * 1024),
         .stderr_limit = .limited(32 * 1024),
     });
-    defer gpa.free(res.stderr);
-    switch (res.term) {
-        .exited => |code| if (code == 0) return res.stdout,
-        else => {},
-    }
+    errdefer gpa.free(res.stdout);
+    errdefer gpa.free(res.stderr);
+
+    const exit_code: u8 = switch (res.term) {
+        .exited => |code| code,
+        else => 255,
+    };
+    const split = splitCurlBodyAndHttpCode(res.stdout);
+    const body_owned = try gpa.dupe(u8, split.body);
     gpa.free(res.stdout);
-    return error.HttpRequestFailed;
+    return .{
+        .stdout_body = body_owned,
+        .http_code = split.http_code,
+        .stderr_text = res.stderr,
+        .exit_code = exit_code,
+    };
 }
+
+const CurlDownloadResult = struct {
+    ok: bool,
+    exit_code: u8,
+    stderr_text: ?[]u8 = null,
+
+    fn deinit(self: *CurlDownloadResult, gpa: std.mem.Allocator) void {
+        if (self.stderr_text) |s| gpa.free(s);
+    }
+};
 
 fn curlDownloadFile(
     gpa: std.mem.Allocator,
@@ -2922,7 +3050,8 @@ fn curlDownloadFile(
     accept_header: []const u8,
     curl_cfg: ?[]const u8,
     out_path: []const u8,
-) !void {
+    show_progress: bool,
+) !CurlDownloadResult {
     var argv_list: std.ArrayList([]const u8) = .empty;
     defer argv_list.deinit(gpa);
     const accept_val = try gpa.print("Accept: {s}", .{accept_header});
@@ -2930,7 +3059,12 @@ fn curlDownloadFile(
 
     try argv_list.appendSlice(gpa, &.{
         "curl",
-        "-fsSL",
+        if (show_progress) "-fL" else "-fsSL",
+    });
+    if (show_progress) {
+        try argv_list.append(gpa, "-#");
+    }
+    try argv_list.appendSlice(gpa, &.{
         "--max-time",
         "180",
         "-H",
@@ -2945,19 +3079,235 @@ fn curlDownloadFile(
     }
     try argv_list.appendSlice(gpa, &.{ "-o", out_path, url });
 
+    if (show_progress) {
+        var child = try std.process.spawn(io, .{
+            .argv = argv_list.items,
+            .environ_map = env_map,
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .inherit,
+        });
+        const term = try child.wait(io);
+        const exit_code: u8 = switch (term) {
+            .exited => |c| c,
+            else => 255,
+        };
+        return .{ .ok = (exit_code == 0), .exit_code = exit_code, .stderr_text = null };
+    }
+
     const res = try std.process.run(gpa, io, .{
         .argv = argv_list.items,
         .environ_map = env_map,
         .stdout_limit = .limited(64 * 1024),
         .stderr_limit = .limited(32 * 1024),
     });
-    defer gpa.free(res.stdout);
-    defer gpa.free(res.stderr);
-    switch (res.term) {
-        .exited => |code| if (code == 0) return,
-        else => {},
+    gpa.free(res.stdout);
+    const exit_code: u8 = switch (res.term) {
+        .exited => |c| c,
+        else => 255,
+    };
+    return .{
+        .ok = (exit_code == 0),
+        .exit_code = exit_code,
+        .stderr_text = if (res.stderr.len > 0) res.stderr else blk: {
+            gpa.free(res.stderr);
+            break :blk null;
+        },
+    };
+}
+
+fn spinnerTask(io: std.Io, stop_flag: *std.atomic.Value(bool), use_color: bool, label: []const u8) void {
+    const frames = [_][]const u8{ "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" };
+    const start_ns = std.Io.Timestamp.now(io, .awake).nanoseconds;
+    const stderr_file = std.Io.File.stderr();
+    var idx: usize = 0;
+    while (!stop_flag.load(.acquire)) : (idx +%= 1) {
+        const elapsed_ms: u64 = @intCast(@max(0, @divFloor(std.Io.Timestamp.now(io, .awake).nanoseconds - start_ns, 1_000_000)));
+        const tenths = elapsed_ms / 100;
+        var buf: [256]u8 = undefined;
+        const line = if (use_color)
+            std.fmt.bufPrint(&buf, "\r\x1b[2K      \x1b[36m{s}\x1b[0m {s} \x1b[2m({d}.{d}s)\x1b[0m", .{
+                frames[idx % frames.len], label, tenths / 10, tenths % 10,
+            }) catch ""
+        else
+            std.fmt.bufPrint(&buf, "\r\x1b[2K      {s} {s} ({d}.{d}s)", .{
+                frames[idx % frames.len], label, tenths / 10, tenths % 10,
+            }) catch "";
+        if (line.len > 0) stderr_file.writeStreamingAll(io, line) catch {};
+        io.sleep(.fromMilliseconds(80), .awake) catch return;
     }
-    return error.DownloadFailed;
+}
+
+const SpinnerGuard = struct {
+    io: std.Io,
+    is_tty: bool,
+    use_color: bool,
+    label: []const u8,
+    active: bool = false,
+    stop_flag: std.atomic.Value(bool) = .init(false),
+    group: std.Io.Group = .init,
+
+    fn init(io: std.Io, is_tty: bool, use_color: bool, label: []const u8) SpinnerGuard {
+        return .{
+            .io = io,
+            .is_tty = is_tty,
+            .use_color = use_color,
+            .label = label,
+        };
+    }
+
+    fn start(self: *SpinnerGuard) void {
+        if (!self.is_tty or self.active) return;
+        self.stop_flag.store(false, .release);
+        self.group.concurrent(self.io, spinnerTask, .{ self.io, &self.stop_flag, self.use_color, self.label }) catch return;
+        self.active = true;
+    }
+
+    fn stop(self: *SpinnerGuard) void {
+        if (!self.active) return;
+        self.stop_flag.store(true, .release);
+        self.group.await(self.io) catch {};
+        self.active = false;
+        std.Io.File.stderr().writeStreamingAll(self.io, "\r\x1b[2K") catch {};
+    }
+};
+
+const UpdateUi = struct {
+    err_out: *std.Io.Writer,
+    enabled: bool,
+    is_tty: bool,
+    use_color: bool,
+
+    fn init(io: std.Io, env_map: *std.process.Environ.Map, err_out: *std.Io.Writer, json_mode: bool) UpdateUi {
+        if (json_mode) {
+            return .{ .err_out = err_out, .enabled = false, .is_tty = false, .use_color = false };
+        }
+        const is_tty = std.Io.File.stderr().isTty(io) catch false;
+        const no_color = env_map.get("NO_COLOR") != null;
+        return .{
+            .err_out = err_out,
+            .enabled = true,
+            .is_tty = is_tty,
+            .use_color = is_tty and !no_color,
+        };
+    }
+
+    fn bold(self: UpdateUi) []const u8 {
+        return if (self.use_color) "\x1b[1m" else "";
+    }
+    fn dim(self: UpdateUi) []const u8 {
+        return if (self.use_color) "\x1b[2m" else "";
+    }
+    fn green(self: UpdateUi) []const u8 {
+        return if (self.use_color) "\x1b[32m" else "";
+    }
+    fn yellow(self: UpdateUi) []const u8 {
+        return if (self.use_color) "\x1b[33m" else "";
+    }
+    fn red(self: UpdateUi) []const u8 {
+        return if (self.use_color) "\x1b[31m" else "";
+    }
+    fn reset(self: UpdateUi) []const u8 {
+        return if (self.use_color) "\x1b[0m" else "";
+    }
+
+    fn header(self: UpdateUi, repo: []const u8) void {
+        if (!self.enabled) return;
+        self.err_out.print("{s}zbit updater{s} {s}({s}){s}\n", .{
+            self.bold(), self.reset(), self.dim(), repo, self.reset(),
+        }) catch {};
+        self.err_out.flush() catch {};
+    }
+
+    fn step(self: UpdateUi, cur: u8, total: u8, title: []const u8) void {
+        if (!self.enabled) return;
+        self.err_out.print("{s}[{d}/{d}]{s} {s}\n", .{
+            self.bold(), cur, total, self.reset(), title,
+        }) catch {};
+        self.err_out.flush() catch {};
+    }
+
+    fn info(self: UpdateUi, msg: []const u8) void {
+        if (!self.enabled) return;
+        self.err_out.print("      {s}{s}{s}\n", .{ self.dim(), msg, self.reset() }) catch {};
+        self.err_out.flush() catch {};
+    }
+
+    fn kvLine(self: UpdateUi, label: []const u8, value: []const u8) void {
+        if (!self.enabled) return;
+        self.err_out.print("      {s}{s}:{s} {s}\n", .{ self.dim(), label, self.reset(), value }) catch {};
+        self.err_out.flush() catch {};
+    }
+
+    fn ok(self: UpdateUi, msg: []const u8) void {
+        if (!self.enabled) return;
+        self.err_out.print("      {s}✓{s} {s}\n", .{ self.green(), self.reset(), msg }) catch {};
+        self.err_out.flush() catch {};
+    }
+
+    fn warn(self: UpdateUi, msg: []const u8) void {
+        if (!self.enabled) return;
+        self.err_out.print("      {s}!{s} {s}\n", .{ self.yellow(), self.reset(), msg }) catch {};
+        self.err_out.flush() catch {};
+    }
+
+    fn notesPreview(self: UpdateUi, body: []const u8) void {
+        if (!self.enabled) return;
+        var lines = std.mem.tokenizeAny(u8, body, "\r\n");
+        var shown: usize = 0;
+        var header_printed = false;
+        while (lines.next()) |raw| {
+            const line = std.mem.trim(u8, raw, " \t");
+            if (line.len == 0) continue;
+            if (!header_printed) {
+                self.err_out.print("      {s}Notes:{s}\n", .{ self.dim(), self.reset() }) catch {};
+                header_printed = true;
+            }
+            if (shown >= 5) {
+                self.err_out.print("        {s}...{s}\n", .{ self.dim(), self.reset() }) catch {};
+                break;
+            }
+            const capped = line[0..@min(line.len, 100)];
+            const ell: []const u8 = if (line.len > 100) "..." else "";
+            self.err_out.print("        {s}{s}{s}{s}\n", .{ self.dim(), capped, ell, self.reset() }) catch {};
+            shown += 1;
+        }
+        self.err_out.flush() catch {};
+    }
+
+    fn fail(self: UpdateUi, headline: []const u8, hint: []const u8, detail: []const u8) void {
+        if (!self.enabled) {
+            self.err_out.print("zbit update: {s}\n", .{headline}) catch {};
+            self.err_out.flush() catch {};
+            return;
+        }
+        self.err_out.print("\n{s}✗ {s}{s}\n", .{ self.red(), headline, self.reset() }) catch {};
+        const d_trim = std.mem.trim(u8, detail, " \t\r\n");
+        if (d_trim.len > 0) {
+            self.err_out.print("{s}Details:{s}\n", .{ self.dim(), self.reset() }) catch {};
+            var it = std.mem.tokenizeAny(u8, d_trim, "\r\n");
+            var count: usize = 0;
+            while (it.next()) |raw| {
+                const ln = std.mem.trim(u8, raw, " \t");
+                if (ln.len == 0) continue;
+                const capped = ln[0..@min(ln.len, 160)];
+                self.err_out.print("  {s}\n", .{capped}) catch {};
+                count += 1;
+                if (count >= 4) break;
+            }
+        }
+        if (hint.len > 0) {
+            self.err_out.print("{s}Hint:{s} {s}\n", .{ self.yellow(), self.reset(), hint }) catch {};
+        }
+        self.err_out.flush() catch {};
+    }
+};
+
+fn statFileSize(io: std.Io, path: []const u8) u64 {
+    const f = std.Io.Dir.cwd().openFile(io, path, .{}) catch return 0;
+    defer f.close(io);
+    const st = f.stat(io) catch return 0;
+    return st.size;
 }
 
 fn isValidRepoSlug(repo: []const u8) bool {
@@ -3008,14 +3358,22 @@ fn execUpdateCmd(
     env_map: *std.process.Environ.Map,
     check_only: bool,
     force: bool,
+    yes: bool,
     target_version: []const u8,
     repo_override: []const u8,
     json_mode: bool,
     out: *std.Io.Writer,
     err_out: *std.Io.Writer,
 ) !u8 {
+    const ui = UpdateUi.init(io, env_map, err_out, json_mode);
+    const total_steps: u8 = if (check_only) 2 else 5;
+
     const triple = hostReleaseTriple() orelse {
-        try err_out.writeAll("zbit update: unsupported OS/architecture\n");
+        ui.fail(
+            "Unsupported OS or architecture for prebuilt binary updates.",
+            "Install from source with `zig build -Doptimize=ReleaseFast` or `install.sh --from-source`.",
+            "",
+        );
         return serve_mod.ExitCode.runtime_error;
     };
 
@@ -3026,9 +3384,14 @@ fn execUpdateCmd(
     else
         DEFAULT_UPDATE_REPO;
     if (!isValidRepoSlug(repo_raw)) {
-        try err_out.print("zbit update: invalid repository '{s}' (expected owner/repo)\n", .{repo_raw});
+        const msg = try gpa.print("invalid repository '{s}' (expected OWNER/REPO)", .{repo_raw});
+        defer gpa.free(msg);
+        ui.fail(msg, "Pass --repo OWNER/REPO, e.g. --repo lll1412/zbit.", "");
         return serve_mod.ExitCode.cli_error;
     }
+
+    ui.header(repo_raw);
+    ui.step(1, total_steps, "Detecting platform & authentication");
 
     const now_ns = std.Io.Timestamp.now(io, .awake).nanoseconds;
     const pid = std.posix.system.getpid();
@@ -3041,16 +3404,34 @@ fn execUpdateCmd(
     } else |_| {}
     defer std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
 
-    const token_opt = resolveGitHubAuthToken(gpa, io, env_map);
-    defer if (token_opt) |t| {
+    const auth = blk: {
+        var sp = SpinnerGuard.init(io, ui.is_tty, ui.use_color, "Checking GitHub credentials...");
+        sp.start();
+        defer sp.stop();
+        break :blk resolveGitHubAuthTokenWithSource(gpa, io, env_map);
+    };
+    defer if (auth.token) |t| {
         @memset(t, 0);
         gpa.free(t);
     };
 
+    {
+        const summary = try gpa.print("Target: {s} · Current: v{s} · Auth: {s}", .{ triple, ZBIT_VERSION, auth.source });
+        defer gpa.free(summary);
+        ui.info(summary);
+    }
+
     var curl_cfg_opt: ?[]u8 = null;
     defer if (curl_cfg_opt) |p| gpa.free(p);
-    if (token_opt) |tok| {
+    if (auth.token) |tok| {
         curl_cfg_opt = try writeCurlAuthConfig(io, gpa, tmp_dir, tok);
+    }
+
+    const req_label: []const u8 = if (target_version.len > 0) target_version else "latest";
+    {
+        const s2 = try gpa.print("Fetching release metadata ({s})", .{req_label});
+        defer gpa.free(s2);
+        ui.step(2, total_steps, s2);
     }
 
     const api_url = if (target_version.len > 0) blk: {
@@ -3062,18 +3443,54 @@ fn execUpdateCmd(
     } else try gpa.print("https://api.github.com/repos/{s}/releases/latest", .{repo_raw});
     defer gpa.free(api_url);
 
-    const meta_raw = curlFetchBytes(gpa, io, env_map, api_url, "application/vnd.github+json", curl_cfg_opt, "30") catch {
-        try err_out.print(
-            "zbit update: failed to fetch release metadata from {s} (for private repos set GITHUB_TOKEN or run `gh auth login`)\n",
-            .{api_url},
-        );
-        return serve_mod.ExitCode.runtime_error;
+    var meta_res = blk: {
+        var sp = SpinnerGuard.init(io, ui.is_tty, ui.use_color, "Connecting to api.github.com...");
+        sp.start();
+        defer sp.stop();
+        break :blk curlFetchWithStatus(gpa, io, env_map, api_url, "application/vnd.github+json", curl_cfg_opt, "30") catch |err| {
+            const msg = try gpa.print("Failed to launch curl for {s} ({s}).", .{ api_url, @errorName(err) });
+            defer gpa.free(msg);
+            ui.fail(msg, "Ensure `curl` is installed and check network/proxy settings.", "");
+            return serve_mod.ExitCode.runtime_error;
+        };
     };
-    defer gpa.free(meta_raw);
+    defer meta_res.deinit(gpa);
+
+    if (meta_res.exit_code != 0) {
+        const msg = try gpa.print("Could not reach GitHub API ({s}, curl exit {d}).", .{ api_url, meta_res.exit_code });
+        defer gpa.free(msg);
+        ui.fail(msg, "Check your network connection or proxy settings (HTTPS_PROXY / https_proxy).", meta_res.stderr_text);
+        return serve_mod.ExitCode.runtime_error;
+    }
+
+    const http_code = meta_res.http_code orelse 0;
+    if (http_code != 200) {
+        if (http_code == 404) {
+            const msg = if (auth.token == null)
+                try gpa.print("Release not found or repository '{s}' is private (HTTP 404).", .{repo_raw})
+            else
+                try gpa.print("Release '{s}' not found in '{s}' (HTTP 404).", .{ req_label, repo_raw });
+            defer gpa.free(msg);
+            const hint = if (auth.token == null)
+                "Verify the tag name, or run `gh auth login` / set GITHUB_TOKEN for private repos."
+            else
+                "Verify the repository slug and release tag (`zbit update v0.3.0`).";
+            ui.fail(msg, hint, meta_res.stdout_body);
+        } else if (http_code == 401 or http_code == 403) {
+            const msg = try gpa.print("GitHub API access denied (HTTP {d}).", .{http_code});
+            defer gpa.free(msg);
+            ui.fail(msg, "Refresh your token (`gh auth refresh` / GITHUB_TOKEN) or wait if unauthenticated rate-limited.", meta_res.stdout_body);
+        } else {
+            const msg = try gpa.print("GitHub API returned unexpected HTTP {d} for {s}.", .{ http_code, api_url });
+            defer gpa.free(msg);
+            ui.fail(msg, "Retry shortly or check GitHub service status.", meta_res.stdout_body);
+        }
+        return serve_mod.ExitCode.runtime_error;
+    }
 
     // First pass: extract tag_name, then build exact asset filename `zbit-<tag>-<triple>.tar.gz`
-    var tag_probe = parseReleaseMetadataJson(gpa, meta_raw, "") catch {
-        try err_out.writeAll("zbit update: invalid release metadata from GitHub API\n");
+    var tag_probe = parseReleaseMetadataJson(gpa, meta_res.stdout_body, "") catch {
+        ui.fail("Invalid release metadata from GitHub API.", "Ensure the repository has a published GitHub Release.", meta_res.stdout_body);
         return serve_mod.ExitCode.runtime_error;
     };
     const tag_owned = try gpa.dupe(u8, tag_probe.tag_name);
@@ -3083,13 +3500,22 @@ fn execUpdateCmd(
     const asset_name = try gpa.print("zbit-{s}-{s}.tar.gz", .{ tag_owned, triple });
     defer gpa.free(asset_name);
 
-    var info = parseReleaseMetadataJson(gpa, meta_raw, asset_name) catch {
-        try err_out.writeAll("zbit update: failed to parse release assets\n");
+    var info = parseReleaseMetadataJson(gpa, meta_res.stdout_body, asset_name) catch {
+        ui.fail("Failed to parse release assets from GitHub API response.", "Retry shortly or check release packaging.", "");
         return serve_mod.ExitCode.runtime_error;
     };
     defer info.deinit(gpa);
 
-    const has_newer = compareSemver(info.tag_name, ZBIT_VERSION) == .gt;
+    var size_buf: [32]u8 = undefined;
+    const size_str = formatBytesHuman(&size_buf, info.asset_size);
+    {
+        const resolved = try gpa.print("Resolved {s} ({s}, {s})", .{ info.tag_name, asset_name, size_str });
+        defer gpa.free(resolved);
+        ui.ok(resolved);
+    }
+
+    const ver_cmp = compareSemver(info.tag_name, ZBIT_VERSION);
+    const has_newer = (ver_cmp == .gt);
 
     if (check_only) {
         if (json_mode) {
@@ -3101,7 +3527,9 @@ fn execUpdateCmd(
             try std.json.Stringify.encodeJsonString(repo_raw, .{}, out);
             try out.writeAll("}\n");
         } else if (has_newer) {
-            try out.print("update available: {s} -> {s} (run `zbit update`)\n", .{ ZBIT_VERSION, info.tag_name });
+            try out.print("update available: {s} -> {s}\n", .{ ZBIT_VERSION, info.tag_name });
+            if (info.body) |body| ui.notesPreview(body);
+            ui.info("Run `zbit update` to download and install.");
         } else {
             try out.print("zbit is up to date (current={s}, latest={s})\n", .{ ZBIT_VERSION, info.tag_name });
         }
@@ -3118,62 +3546,157 @@ fn execUpdateCmd(
             try std.json.Stringify.encodeJsonString(repo_raw, .{}, out);
             try out.writeAll("}\n");
         } else {
+            const up_msg = try gpa.print("zbit is already up to date ({s})", .{info.tag_name});
+            defer gpa.free(up_msg);
+            ui.ok(up_msg);
+            ui.info("Pass --force to reinstall or specify a tag (e.g. `zbit update v0.3.0`).");
             try out.print("zbit is already up to date ({s})\n", .{info.tag_name});
         }
         return serve_mod.ExitCode.ok;
     }
 
     const asset_url = info.asset_api_url orelse info.asset_browser_url orelse {
-        try err_out.print("zbit update: release {s} has no asset '{s}'\n", .{ info.tag_name, asset_name });
+        const msg = try gpa.print("Release {s} has no asset '{s}'.", .{ info.tag_name, asset_name });
+        defer gpa.free(msg);
+        const hint = if (info.available_assets) |avail|
+            try gpa.print("Available assets: {s}. Try building from source.", .{avail})
+        else
+            try gpa.dupe(u8, "No release assets attached. Try building from source.");
+        defer gpa.free(hint);
+        ui.fail(msg, hint, "");
         return serve_mod.ExitCode.runtime_error;
     };
     const asset_accept: []const u8 = if (info.asset_api_url != null) "application/octet-stream" else "*/*";
 
+    const self_exe = try std.process.executablePathAlloc(io, gpa);
+    defer gpa.free(self_exe);
+
+    const stdin_is_tty = std.Io.File.stdin().isTty(io) catch false;
+    if (!json_mode and !yes and !force and stdin_is_tty and ui.is_tty) {
+        const action_label: []const u8 = switch (ver_cmp) {
+            .gt => "upgrade",
+            .lt => "downgrade",
+            .eq => "reinstall",
+        };
+        const plan_str = try gpa.print("v{s} -> {s} ({s})", .{ ZBIT_VERSION, info.tag_name, action_label });
+        defer gpa.free(plan_str);
+        const asset_desc = try gpa.print("{s} ({s})", .{ asset_name, size_str });
+        defer gpa.free(asset_desc);
+        ui.kvLine("Plan", plan_str);
+        ui.kvLine("Asset", asset_desc);
+        ui.kvLine("Install", self_exe);
+        if (info.body) |body| ui.notesPreview(body);
+
+        err_out.print("      {s}Proceed with update? [Y/n] {s}", .{ ui.bold(), ui.reset() }) catch {};
+        err_out.flush() catch {};
+        var confirm_buf: [64]u8 = undefined;
+        const ans_opt = readInteractiveLine(io, &confirm_buf);
+        if (ans_opt == null or !parseConfirmAnswer(ans_opt.?)) {
+            ui.warn("Update cancelled.");
+            return serve_mod.ExitCode.ok;
+        }
+    }
+
+    {
+        const s3 = try gpa.print("Downloading {s} ({s})", .{ asset_name, size_str });
+        defer gpa.free(s3);
+        ui.step(3, total_steps, s3);
+    }
+
     const archive_path = try std.fs.path.join(gpa, &.{ tmp_dir, asset_name });
     defer gpa.free(archive_path);
-    curlDownloadFile(gpa, io, env_map, asset_url, asset_accept, curl_cfg_opt, archive_path) catch {
-        try err_out.print("zbit update: failed to download '{s}'\n", .{asset_name});
+    const show_dl_progress = (!json_mode and ui.is_tty);
+    var dl_res = curlDownloadFile(gpa, io, env_map, asset_url, asset_accept, curl_cfg_opt, archive_path, show_dl_progress) catch |err| {
+        const msg = try gpa.print("Failed to invoke curl downloading '{s}' ({s}).", .{ asset_name, @errorName(err) });
+        defer gpa.free(msg);
+        ui.fail(msg, "Check your network connection or proxy settings and retry.", "");
         return serve_mod.ExitCode.runtime_error;
     };
+    defer dl_res.deinit(gpa);
+    if (!dl_res.ok) {
+        const msg = try gpa.print("Failed to download '{s}' (curl exit {d}).", .{ asset_name, dl_res.exit_code });
+        defer gpa.free(msg);
+        ui.fail(msg, "Check your network connection, proxy, or GitHub token permissions and retry.", dl_res.stderr_text orelse "");
+        return serve_mod.ExitCode.runtime_error;
+    }
 
+    {
+        var dl_size_buf: [32]u8 = undefined;
+        const actual_sz = statFileSize(io, archive_path);
+        const dl_ok = try gpa.print("Downloaded {s}", .{formatBytesHuman(&dl_size_buf, actual_sz)});
+        defer gpa.free(dl_ok);
+        ui.ok(dl_ok);
+    }
+
+    ui.step(4, total_steps, "Verifying SHA-256 checksum");
     const sums_url_opt = info.checksums_api_url orelse info.checksums_browser_url;
     if (sums_url_opt) |sums_url| {
         const sums_accept: []const u8 = if (info.checksums_api_url != null) "application/octet-stream" else "*/*";
-        const sums_raw = curlFetchBytes(gpa, io, env_map, sums_url, sums_accept, curl_cfg_opt, "30") catch {
-            try err_out.writeAll("zbit update: failed to download SHA256SUMS.txt\n");
-            return serve_mod.ExitCode.runtime_error;
+        var sums_res = blk: {
+            var sp = SpinnerGuard.init(io, ui.is_tty, ui.use_color, "Downloading SHA256SUMS.txt...");
+            sp.start();
+            defer sp.stop();
+            break :blk curlFetchWithStatus(gpa, io, env_map, sums_url, sums_accept, curl_cfg_opt, "30") catch {
+                ui.fail("Failed to download SHA256SUMS.txt.", "Retry shortly or check network connectivity.", "");
+                return serve_mod.ExitCode.runtime_error;
+            };
         };
-        defer gpa.free(sums_raw);
+        defer sums_res.deinit(gpa);
+        const sums_http = sums_res.http_code orelse 0;
+        if (sums_res.exit_code != 0 or sums_http != 200) {
+            const msg = try gpa.print("Failed to download SHA256SUMS.txt (exit {d}, HTTP {d}).", .{ sums_res.exit_code, sums_http });
+            defer gpa.free(msg);
+            ui.fail(msg, "Retry shortly or check token permissions.", sums_res.stderr_text);
+            return serve_mod.ExitCode.runtime_error;
+        }
 
-        const expected_sha = extractExpectedSha256(sums_raw, asset_name) orelse {
-            try err_out.print("zbit update: missing checksum entry for '{s}' in SHA256SUMS.txt\n", .{asset_name});
+        const expected_sha = extractExpectedSha256(sums_res.stdout_body, asset_name) orelse {
+            const msg = try gpa.print("Missing checksum entry for '{s}' in SHA256SUMS.txt.", .{asset_name});
+            defer gpa.free(msg);
+            ui.fail(msg, "Report this release packaging issue or install with --from-source.", "");
             return serve_mod.ExitCode.runtime_error;
         };
         const actual_sha = try computeFileSha256Hex(io, archive_path);
         if (!std.mem.eql(u8, &expected_sha, &actual_sha)) {
-            try err_out.print(
-                "zbit update: SHA-256 mismatch for '{s}' (expected {s}, got {s})\n",
-                .{ asset_name, expected_sha[0..], actual_sha[0..] },
-            );
+            const msg = try gpa.print("SHA-256 mismatch for '{s}'.", .{asset_name});
+            defer gpa.free(msg);
+            const detail = try gpa.print("expected: {s}\ngot:      {s}", .{ expected_sha[0..], actual_sha[0..] });
+            defer gpa.free(detail);
+            ui.fail(msg, "The download may be corrupted or incomplete; aborting without modifying existing binary.", detail);
             return serve_mod.ExitCode.runtime_error;
         }
+        const ok_sha = try gpa.print("SHA-256 verified ({s}...)", .{actual_sha[0..12]});
+        defer gpa.free(ok_sha);
+        ui.ok(ok_sha);
+    } else {
+        ui.warn("SHA256SUMS.txt not attached; skipping checksum verification");
     }
 
-    const extract_res = try std.process.run(gpa, io, .{
-        .argv = &.{ "tar", "-xzf", archive_path, "-C", tmp_dir },
-        .environ_map = env_map,
-        .stdout_limit = .limited(16 * 1024),
-        .stderr_limit = .limited(16 * 1024),
-    });
+    ui.step(5, total_steps, "Extracting & installing");
+    const extract_res = blk: {
+        var sp = SpinnerGuard.init(io, ui.is_tty, ui.use_color, "Extracting archive & replacing binary...");
+        sp.start();
+        defer sp.stop();
+        break :blk try std.process.run(gpa, io, .{
+            .argv = &.{ "tar", "-xzf", archive_path, "-C", tmp_dir },
+            .environ_map = env_map,
+            .stdout_limit = .limited(16 * 1024),
+            .stderr_limit = .limited(16 * 1024),
+        });
+    };
     defer gpa.free(extract_res.stdout);
     defer gpa.free(extract_res.stderr);
     switch (extract_res.term) {
         .exited => |code| if (code != 0) {
-            try err_out.print("zbit update: failed to extract archive '{s}'\n", .{asset_name});
+            const msg = try gpa.print("Failed to extract archive '{s}'.", .{asset_name});
+            defer gpa.free(msg);
+            ui.fail(msg, "The downloaded archive may be incomplete; please retry.", extract_res.stderr);
             return serve_mod.ExitCode.runtime_error;
         },
         else => {
-            try err_out.print("zbit update: tar terminated abnormally on '{s}'\n", .{asset_name});
+            const msg = try gpa.print("tar terminated abnormally on '{s}'.", .{asset_name});
+            defer gpa.free(msg);
+            ui.fail(msg, "Please retry `zbit update`.", extract_res.stderr);
             return serve_mod.ExitCode.runtime_error;
         },
     }
@@ -3181,17 +3704,28 @@ fn execUpdateCmd(
     const new_bin_path = try std.fs.path.join(gpa, &.{ tmp_dir, "zbit" });
     defer gpa.free(new_bin_path);
     std.Io.Dir.cwd().access(io, new_bin_path, .{}) catch {
-        try err_out.writeAll("zbit update: extracted archive does not contain 'zbit' binary\n");
+        ui.fail("Extracted archive does not contain 'zbit' binary.", "Try another release tag or install from source.", "");
         return serve_mod.ExitCode.runtime_error;
     };
-
-    const self_exe = try std.process.executablePathAlloc(io, gpa);
-    defer gpa.free(self_exe);
 
     installBinaryAtomic(io, new_bin_path, self_exe) catch |err| {
-        try err_out.print("zbit update: failed to replace '{s}' ({s})\n", .{ self_exe, @errorName(err) });
+        const msg = try gpa.print("Failed to replace '{s}' ({s}).", .{ self_exe, @errorName(err) });
+        defer gpa.free(msg);
+        ui.fail(msg, "Check write permissions on the installation directory (or use sudo / reinstall to ~/.local/bin).", "");
         return serve_mod.ExitCode.runtime_error;
     };
+
+    if (comptime builtin.os.tag == .macos) {
+        if (std.process.run(gpa, io, .{
+            .argv = &.{ "xattr", "-d", "com.apple.quarantine", self_exe },
+            .environ_map = env_map,
+            .stdout_limit = .limited(1024),
+            .stderr_limit = .limited(1024),
+        })) |xr| {
+            gpa.free(xr.stdout);
+            gpa.free(xr.stderr);
+        } else |_| {}
+    }
 
     if (json_mode) {
         try out.writeAll("{\"updated\":true,\"from\":");
@@ -3204,7 +3738,9 @@ fn execUpdateCmd(
         try std.json.Stringify.encodeJsonString(repo_raw, .{}, out);
         try out.writeAll("}\n");
     } else {
-        try out.print("updated zbit: {s} -> {s} ({s})\n", .{ ZBIT_VERSION, info.tag_name, self_exe });
+        const done_msg = try gpa.print("Updated zbit: v{s} -> {s} ({s})", .{ ZBIT_VERSION, info.tag_name, self_exe });
+        defer gpa.free(done_msg);
+        ui.ok(done_msg);
     }
     return serve_mod.ExitCode.ok;
 }
@@ -3213,15 +3749,18 @@ test "parseCliArgs update flags, compareSemver, release JSON parsing, and SHA256
     const gpa = std.testing.allocator;
 
     const up1 = try parseCliArgs(&.{ "zbit", "update" });
-    try std.testing.expect(up1 == .update and !up1.update.check_only and !up1.update.force and !up1.update.json_mode);
+    try std.testing.expect(up1 == .update and !up1.update.check_only and !up1.update.force and !up1.update.yes and !up1.update.json_mode);
 
-    const up2 = try parseCliArgs(&.{ "zbit", "-u", "--check", "--force", "v0.2.0", "--repo", "foo/bar", "--json" });
+    const up2 = try parseCliArgs(&.{ "zbit", "-u", "--check", "--force", "-y", "v0.2.0", "--repo", "foo/bar", "--json" });
     try std.testing.expect(up2 == .update);
     try std.testing.expect(up2.update.check_only);
     try std.testing.expect(up2.update.force);
+    try std.testing.expect(up2.update.yes);
     try std.testing.expect(up2.update.json_mode);
     try std.testing.expectEqualStrings("v0.2.0", up2.update.target_version);
     try std.testing.expectEqualStrings("foo/bar", up2.update.repo);
+    const up3 = try parseCliArgs(&.{ "zbit", "update", "--yes" });
+    try std.testing.expect(up3 == .update and up3.update.yes);
     try std.testing.expectError(error.InvalidFlag, parseCliArgs(&.{ "zbit", "update", "--bogus" }));
     try std.testing.expectError(error.InvalidFlag, parseCliArgs(&.{ "zbit", "update", "--version" }));
     try std.testing.expectError(error.InvalidFlag, parseCliArgs(&.{ "zbit", "update", "-v" }));
@@ -3233,17 +3772,42 @@ test "parseCliArgs update flags, compareSemver, release JSON parsing, and SHA256
     const sample_json =
         \\{
         \\  "tag_name": "v0.2.0",
+        \\  "body": "  Highlights:\n- Added updater UX\n- Fixed bug  ",
         \\  "assets": [
-        \\    {"name": "zbit-v0.2.0-linux-x86_64.tar.gz", "url": "https://api.github.com/repos/lll1412/zbit/releases/assets/101", "browser_download_url": "https://github.com/lll1412/zbit/releases/download/v0.2.0/zbit-v0.2.0-linux-x86_64.tar.gz"},
-        \\    {"name": "SHA256SUMS.txt", "url": "https://api.github.com/repos/lll1412/zbit/releases/assets/102", "browser_download_url": "https://github.com/lll1412/zbit/releases/download/v0.2.0/SHA256SUMS.txt"}
+        \\    {"name": "zbit-v0.2.0-linux-x86_64.tar.gz", "size": 5033165, "url": "https://api.github.com/repos/lll1412/zbit/releases/assets/101", "browser_download_url": "https://github.com/lll1412/zbit/releases/download/v0.2.0/zbit-v0.2.0-linux-x86_64.tar.gz"},
+        \\    {"name": "SHA256SUMS.txt", "size": 256, "url": "https://api.github.com/repos/lll1412/zbit/releases/assets/102", "browser_download_url": "https://github.com/lll1412/zbit/releases/download/v0.2.0/SHA256SUMS.txt"}
         \\  ]
         \\}
     ;
     var rinfo = try parseReleaseMetadataJson(gpa, sample_json, "zbit-v0.2.0-linux-x86_64.tar.gz");
     defer rinfo.deinit(gpa);
     try std.testing.expectEqualStrings("v0.2.0", rinfo.tag_name);
+    try std.testing.expectEqual(@as(u64, 5033165), rinfo.asset_size);
+    try std.testing.expectEqualStrings("Highlights:\n- Added updater UX\n- Fixed bug", rinfo.body.?);
+    try std.testing.expectEqualStrings("zbit-v0.2.0-linux-x86_64.tar.gz, SHA256SUMS.txt", rinfo.available_assets.?);
     try std.testing.expectEqualStrings("https://api.github.com/repos/lll1412/zbit/releases/assets/101", rinfo.asset_api_url.?);
     try std.testing.expectEqualStrings("https://api.github.com/repos/lll1412/zbit/releases/assets/102", rinfo.checksums_api_url.?);
+
+    var sz_buf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("unknown size", formatBytesHuman(&sz_buf, 0));
+    try std.testing.expectEqualStrings("512 B", formatBytesHuman(&sz_buf, 512));
+    try std.testing.expectEqualStrings("2 KiB", formatBytesHuman(&sz_buf, 2048));
+    try std.testing.expectEqualStrings("4.8 MiB", formatBytesHuman(&sz_buf, 5033165));
+
+    try std.testing.expect(parseConfirmAnswer(""));
+    try std.testing.expect(parseConfirmAnswer("  y\n"));
+    try std.testing.expect(parseConfirmAnswer("YES"));
+    try std.testing.expect(!parseConfirmAnswer("n"));
+    try std.testing.expect(!parseConfirmAnswer("no"));
+
+    const sp1 = splitCurlBodyAndHttpCode("{\"tag_name\":\"v0.3.0\"}\n200\n");
+    try std.testing.expectEqualStrings("{\"tag_name\":\"v0.3.0\"}", sp1.body);
+    try std.testing.expectEqual(@as(?u16, 200), sp1.http_code);
+    const sp2 = splitCurlBodyAndHttpCode("404\n");
+    try std.testing.expectEqualStrings("", sp2.body);
+    try std.testing.expectEqual(@as(?u16, 404), sp2.http_code);
+    const sp3 = splitCurlBodyAndHttpCode("corrupt-body");
+    try std.testing.expectEqual(@as(?u16, null), sp3.http_code);
 
     const sums = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  zbit-v0.2.0-linux-x86_64.tar.gz\n";
     const parsed_sha = extractExpectedSha256(sums, "zbit-v0.2.0-linux-x86_64.tar.gz").?;
