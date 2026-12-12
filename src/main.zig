@@ -19,7 +19,7 @@ const tui_mod = @import("tui.zig");
 
 pub const panic = vaxis.Panic;
 
-pub const ZBIT_VERSION: []const u8 = "0.3.0";
+pub const ZBIT_VERSION: []const u8 = "0.4.0";
 pub const DEFAULT_UPDATE_REPO: []const u8 = "lll1412/zbit";
 
 /// 统一模块命名空间导出（供 test-dst / test-golden / bench 通过单一 zbit 模块引用，避免 Zig 0.17 多模块重复归属冲突）。
@@ -1428,7 +1428,7 @@ fn printHelpTopic(topic: HelpTopic, out: *std.Io.Writer) !void {
             \\       (or `zbit -u [TAG] [--check] [--force] [-y|--yes] ...`)
             \\
             \\Check or install a zbit GitHub Release binary with step-by-step progress.
-            \\Pass TAG as a positional argument (e.g. `zbit update v0.3.0`).
+            \\Pass TAG as a positional argument (e.g. `zbit update v0.4.0`).
             \\
             \\Flags:
             \\  --check          Check for updates without downloading or installing
@@ -3702,7 +3702,7 @@ fn execUpdateCmd(
             const hint = if (auth.token == null)
                 "Verify the tag name, or run `gh auth login` / set GITHUB_TOKEN for private repos."
             else
-                "Verify the repository slug and release tag (`zbit update v0.3.0`).";
+                "Verify the repository slug and release tag (`zbit update v0.4.0`).";
             ui.fail(msg, hint, meta_res.stdout_body);
         } else if (http_code == 401 or http_code == 403) {
             const msg = try gpa.print("GitHub API access denied (HTTP {d}).", .{http_code});
@@ -3777,7 +3777,7 @@ fn execUpdateCmd(
             const up_msg = try gpa.print("zbit is already up to date ({s})", .{info.tag_name});
             defer gpa.free(up_msg);
             ui.ok(up_msg);
-            ui.info("Pass --force to reinstall or specify a tag (e.g. `zbit update v0.3.0`).");
+            ui.info("Pass --force to reinstall or specify a tag (e.g. `zbit update v0.4.0`).");
             try out.print("zbit is already up to date ({s})\n", .{info.tag_name});
         }
         return serve_mod.ExitCode.ok;
