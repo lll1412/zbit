@@ -2670,36 +2670,51 @@ fn readOptionalTextFile(io: std.Io, alloc: std.mem.Allocator, path: []const u8, 
     return std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(max_bytes)) catch null;
 }
 
-fn dirExists(io: std.Io, path: []const u8) bool {
-    var d = std.Io.Dir.cwd().openDir(io, path, .{}) catch return false;
-    d.close(io);
-    return true;
+fn isProjectRoot(io: std.Io, path: []const u8) bool {
+    const dir = std.Io.Dir.cwd().openDir(io, path, .{}) catch return false;
+    defer dir.close(io);
+    if (dir.statFile(io, ".zbit", .{}) catch null) |marker| {
+        if (marker.kind == .directory) return true;
+    }
+
+    // Worktrees and submodules can point to an absolute or checkout-relative gitdir.
+    const git = dir.statFile(io, ".git", .{}) catch return false;
+    const prefix = "gitdir: ";
+    var buf: [std.fs.max_path_bytes + prefix.len + 2]u8 = undefined;
+    const target = switch (git.kind) {
+        .directory => ".git",
+        .file => blk: {
+            const data = dir.readFile(io, ".git", &buf) catch return false;
+            if (data.len == buf.len or !std.mem.startsWith(u8, data, prefix)) return false;
+            const dest = std.mem.trimEnd(u8, data[prefix.len..], "\r\n");
+            if (dest.len == 0 or std.mem.findAny(u8, dest, "\x00\r\n") != null) return false;
+            break :blk dest;
+        },
+        else => return false,
+    };
+
+    // A directory containing only .git/info/exclude is not a repository.
+    const git_dir = dir.openDir(io, target, .{}) catch return false;
+    defer git_dir.close(io);
+    const head = git_dir.statFile(io, "HEAD", .{}) catch return false;
+    return head.kind == .file;
 }
 
 fn findRepoRootAlloc(alloc: std.mem.Allocator, io: std.Io, cwd: []const u8) ![]u8 {
-    var cur = try normalizePathAlloc(alloc, cwd);
-    errdefer alloc.free(cur);
+    const normalized = try normalizePathAlloc(alloc, cwd);
+    errdefer alloc.free(normalized);
 
+    var cur: []const u8 = normalized;
     var depth: usize = 0;
     while (depth < 32) : (depth += 1) {
-        const zbit_path = try std.fs.path.join(alloc, &.{ cur, ".zbit" });
-        defer alloc.free(zbit_path);
-        if (dirExists(io, zbit_path)) return cur;
-
-        const git_path = try std.fs.path.join(alloc, &.{ cur, ".git" });
-        defer alloc.free(git_path);
-        if (dirExists(io, git_path)) return cur;
-
+        if (isProjectRoot(io, cur)) return alloc.realloc(normalized, cur.len);
         const parent = std.fs.path.dirname(cur) orelse break;
         if (std.mem.eql(u8, parent, cur)) break;
-        const next = try alloc.dupe(u8, parent);
-        alloc.free(cur);
-        cur = next;
+        cur = parent;
     }
 
-    // No .zbit/.git root found: treat cwd itself as root
-    alloc.free(cur);
-    return normalizePathAlloc(alloc, cwd);
+    // Without a project marker, only load context from cwd.
+    return normalized;
 }
 
 fn collectParentToChildChain(alloc: std.mem.Allocator, io: std.Io, cwd: []const u8, out: *std.ArrayList([]const u8)) !void {
@@ -3378,6 +3393,64 @@ test "loadProjectContext walks global -> parent -> child deterministically" {
     const pos_s = std.mem.indexOf(u8, ctx_all, "SUB_RULE").?;
     const pos_l = std.mem.indexOf(u8, ctx_all, "LEAF_RULE").?;
     try std.testing.expect(pos_g < pos_r and pos_r < pos_s and pos_s < pos_l);
+}
+
+test "project context respects checkout boundaries for relative and absolute gitdir files" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, ".zbit");
+    try tmp.dir.createDirPath(io, "meta/worktrees/branch");
+    try tmp.dir.createDirPath(io, "checkout/sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "meta/worktrees/branch/HEAD", .data = "ref: refs/heads/branch\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "AGENTS.md", .data = "OUTER_RULE" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "checkout/AGENTS.md", .data = "CHECKOUT_RULE" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "checkout/sub/ZBIT.md", .data = "INNER_RULE" });
+
+    const leaf = try tmp.dir.realPathFileAlloc(io, "checkout/sub", gpa);
+    defer gpa.free(leaf);
+    const meta = try tmp.dir.realPathFileAlloc(io, "meta/worktrees/branch", gpa);
+    defer gpa.free(meta);
+    const absolute = try gpa.print("gitdir: {s}\n", .{meta});
+    defer gpa.free(absolute);
+    for ([_][]const u8{ "gitdir: ../meta/worktrees/branch\r\n", absolute }) |data| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "checkout/.git", .data = data });
+        const ctx = try loadProjectContext(gpa, io, leaf, null);
+        defer gpa.free(ctx);
+        try std.testing.expect(std.mem.find(u8, ctx, "OUTER_RULE") == null);
+        const root_pos = std.mem.find(u8, ctx, "CHECKOUT_RULE") orelse return error.MissingCheckoutContext;
+        const leaf_pos = std.mem.find(u8, ctx, "INNER_RULE") orelse return error.MissingLeafContext;
+        try std.testing.expect(root_pos < leaf_pos);
+    }
+}
+
+test "root discovery skips exclude-only directories and invalid gitfiles and falls back to cwd" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "repo/sub/.git/info");
+    try tmp.dir.createDirPath(io, "repo/sub/leaf");
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/sub/.git/info/exclude", .data = "ignored\n" });
+    const repo = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "repo" });
+    defer gpa.free(repo);
+    const leaf = try std.fs.path.join(gpa, &.{ repo, "sub", "leaf" });
+    defer gpa.free(leaf);
+    const fallback = try findRepoRootAlloc(gpa, io, leaf);
+    defer gpa.free(fallback);
+    try std.testing.expectEqualStrings(leaf, fallback);
+
+    try tmp.dir.createDirPath(io, "repo/.git");
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/.git/HEAD", .data = "ref: refs/heads/main\n" });
+    for ([_][]const u8{ "bad: ../../.git", "gitdir: ", "gitdir: ../.git", "gitdir: missing", "gitdir: ../../.git\ninvalid" }) |data| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "repo/sub/leaf/.git", .data = data });
+        const root = try findRepoRootAlloc(gpa, io, leaf);
+        defer gpa.free(root);
+        try std.testing.expectEqualStrings(repo, root);
+    }
 }
 
 test "loadMemoryIndex enforces 150-line and 16KB hard caps and omits empty files" {

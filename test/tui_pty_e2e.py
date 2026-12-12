@@ -48,6 +48,7 @@ class MockOpenAIState:
     def __init__(self) -> None:
         self.lock = threading.Lock()
         self.chat_requests = 0
+        self.first_request_text: list[str] = []
         self.reqs: list[list[tuple[str, str]]] = []
 
 
@@ -102,7 +103,7 @@ def make_handler(mock_state: MockOpenAIState):
             last_role = msgs[-1].get("role") if msgs else ""
             has_recent_tool = False
             last_user = ""
-            summary = []
+            messages = []
             for m in msgs:
                 r = str(m.get("role", ""))
                 c = m.get("content", "")
@@ -112,7 +113,7 @@ def make_handler(mock_state: MockOpenAIState):
                     )
                 else:
                     c_str = c if isinstance(c, str) else ""
-                summary.append((r, c_str[:120]))
+                messages.append((r, c_str))
             turn_user_parts: list[str] = []
             for m in reversed(msgs):
                 r = m.get("role")
@@ -134,7 +135,10 @@ def make_handler(mock_state: MockOpenAIState):
             last_user = "\n".join(reversed(turn_user_parts))
 
             with mock_state.lock:
-                mock_state.reqs.append(summary)
+                # Keep full paths for assertions, even under a long TMPDIR.
+                if not mock_state.reqs:
+                    mock_state.first_request_text = [text for _, text in messages]
+                mock_state.reqs.append([(role, text[:120]) for role, text in messages])
 
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
@@ -634,7 +638,7 @@ def main() -> int:
             )
             pty_sess.write(b"y")
             pty_sess.wait_for(lambda s: "Line 20" in s.full_text(), timeout=10.0, desc="Turn 1 completion")
-            assert any(str(ws_dir.resolve()) in msg for _, msg in mock_state.reqs[0]), (
+            assert any(str(ws_dir.resolve()) in msg for msg in mock_state.first_request_text), (
                 f"Expected canonical workspace {ws_dir.resolve()} in Turn 1 request: {mock_state.reqs[0]}"
             )
 
