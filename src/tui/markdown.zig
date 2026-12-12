@@ -155,6 +155,17 @@ pub fn parseInlineRecursive(
     const plain_kind = kindFromFlags(inherited);
     var i: usize = 0;
     var plain_start: usize = 0;
+    var cached_close_br: ?usize = null;
+    var no_more_brackets = false;
+    var failed_paren_br: ?usize = null;
+    var no_more_parens_from: usize = text.len;
+    var no_more_backtick = false;
+    var no_more_triple_star = false;
+    var no_more_dbl_star = false;
+    var no_more_dbl_under = false;
+    var no_more_tilde = false;
+    var no_more_italic_star = false;
+    var no_more_italic_under = false;
 
     while (i < text.len) {
         // 0. Backslash escape for Markdown punctuation
@@ -172,7 +183,7 @@ pub fn parseInlineRecursive(
         }
 
         // 1. Inline code: `...` (preserves outer bold/italic/strike)
-        if (text[i] == '`') {
+        if (text[i] == '`' and !no_more_backtick) {
             if (std.mem.indexOfScalarPos(u8, text, i + 1, '`')) |close_idx| {
                 if (close_idx > i + 1) {
                     if (i > plain_start) {
@@ -185,27 +196,38 @@ pub fn parseInlineRecursive(
                     plain_start = i;
                     continue;
                 }
+            } else {
+                no_more_backtick = true;
             }
         }
 
-        // 2. Link: [label](url)
-        if (text[i] == '[') {
-            if (std.mem.indexOfScalarPos(u8, text, i + 1, ']')) |close_br| {
-                if (close_br + 1 < text.len and text[close_br + 1] == '(') {
+        // 2. Link: [label](url) — O(L) cached bracket/paren lookahead to prevent O(L^2) on unclosed `[`
+        if (text[i] == '[' and !no_more_brackets) {
+            if (cached_close_br == null or i >= cached_close_br.?) {
+                cached_close_br = std.mem.indexOfScalarPos(u8, text, i + 1, ']');
+                if (cached_close_br == null) no_more_brackets = true;
+            }
+            if (cached_close_br) |close_br| {
+                if (close_br > i + 1 and close_br + 1 < text.len and text[close_br + 1] == '(' and
+                    (failed_paren_br == null or failed_paren_br.? != close_br) and
+                    close_br + 2 < no_more_parens_from)
+                {
                     if (std.mem.indexOfScalarPos(u8, text, close_br + 2, ')')) |close_par| {
-                        if (close_br > i + 1) {
-                            if (i > plain_start) {
-                                try spans.append(alloc, .{ .kind = plain_kind, .text = text[plain_start..i], .flags = inherited });
-                            }
-                            const raw_url = text[close_br + 2 .. close_par];
-                            try spans.append(alloc, .{ .kind = .link_label, .text = text[i + 1 .. close_br], .uri = raw_url, .flags = inherited });
-                            if (close_par > close_br + 2) {
-                                try spans.append(alloc, .{ .kind = .link_url, .text = raw_url, .uri = raw_url, .flags = inherited });
-                            }
-                            i = close_par + 1;
-                            plain_start = i;
-                            continue;
+                        if (i > plain_start) {
+                            try spans.append(alloc, .{ .kind = plain_kind, .text = text[plain_start..i], .flags = inherited });
                         }
+                        const raw_url = text[close_br + 2 .. close_par];
+                        try spans.append(alloc, .{ .kind = .link_label, .text = text[i + 1 .. close_br], .uri = raw_url, .flags = inherited });
+                        if (close_par > close_br + 2) {
+                            try spans.append(alloc, .{ .kind = .link_url, .text = raw_url, .uri = raw_url, .flags = inherited });
+                        }
+                        i = close_par + 1;
+                        plain_start = i;
+                        cached_close_br = null;
+                        continue;
+                    } else {
+                        failed_paren_br = close_br;
+                        no_more_parens_from = @min(no_more_parens_from, close_br + 2);
                     }
                 }
             }
@@ -213,7 +235,7 @@ pub fn parseInlineRecursive(
 
         if (depth < 4) {
             // 3. Bold italic: ***...***
-            if (i + 5 < text.len and text[i] == '*' and text[i + 1] == '*' and text[i + 2] == '*') {
+            if (!no_more_triple_star and i + 5 < text.len and text[i] == '*' and text[i + 1] == '*' and text[i + 2] == '*') {
                 if (findClosingDelimSkippingCode(text, i + 3, "***")) |close_idx| {
                     if (close_idx > i + 3) {
                         if (i > plain_start) {
@@ -227,11 +249,15 @@ pub fn parseInlineRecursive(
                         plain_start = i;
                         continue;
                     }
+                } else {
+                    no_more_triple_star = true;
                 }
             }
 
             // 4. Bold: **...** or __...__
-            if (i + 3 < text.len and ((text[i] == '*' and text[i + 1] == '*') or (text[i] == '_' and text[i + 1] == '_'))) {
+            if (i + 3 < text.len and ((text[i] == '*' and text[i + 1] == '*' and !no_more_dbl_star) or
+                (text[i] == '_' and text[i + 1] == '_' and !no_more_dbl_under)))
+            {
                 const delim = text[i .. i + 2];
                 if (findClosingDelimSkippingCode(text, i + 2, delim)) |close_idx| {
                     if (close_idx > i + 2) {
@@ -245,11 +271,13 @@ pub fn parseInlineRecursive(
                         plain_start = i;
                         continue;
                     }
+                } else {
+                    if (text[i] == '*') no_more_dbl_star = true else no_more_dbl_under = true;
                 }
             }
 
             // 5. Strikethrough: ~~...~~
-            if (i + 3 < text.len and text[i] == '~' and text[i + 1] == '~') {
+            if (!no_more_tilde and i + 3 < text.len and text[i] == '~' and text[i + 1] == '~') {
                 if (findClosingDelimSkippingCode(text, i + 2, "~~")) |close_idx| {
                     if (close_idx > i + 2) {
                         if (i > plain_start) {
@@ -262,11 +290,13 @@ pub fn parseInlineRecursive(
                         plain_start = i;
                         continue;
                     }
+                } else {
+                    no_more_tilde = true;
                 }
             }
 
             // 6. Italic: *...* (supports `*这是\`test\`*` and `* 这是\`test\`*` while rejecting `a * b * c`) or word-boundary _..._
-            const allow_star_open = text[i] == '*' and i + 2 < text.len and text[i + 1] != '*' and
+            const allow_star_open = !no_more_italic_star and text[i] == '*' and i + 2 < text.len and text[i + 1] != '*' and
                 (text[i + 1] != ' ' or (i == 0 and text[i + 2] != ' '));
             if (allow_star_open) {
                 if (findClosingItalicStar(text, i + 1)) |close_idx| {
@@ -281,9 +311,11 @@ pub fn parseInlineRecursive(
                         plain_start = i;
                         continue;
                     }
+                } else {
+                    no_more_italic_star = true;
                 }
             }
-            if (text[i] == '_' and i + 2 < text.len and text[i + 1] != '_' and text[i + 1] != ' ' and
+            if (!no_more_italic_under and text[i] == '_' and i + 2 < text.len and text[i + 1] != '_' and text[i + 1] != ' ' and
                 (i == 0 or !isInlineWordByte(text[i - 1])))
             {
                 if (findClosingItalicUnderscore(text, i + 1)) |close_idx| {
@@ -296,6 +328,8 @@ pub fn parseInlineRecursive(
                     i = close_idx + 1;
                     plain_start = i;
                     continue;
+                } else {
+                    no_more_italic_under = true;
                 }
             }
         }
@@ -419,6 +453,17 @@ pub const RenderedLine = struct {
     call_id: [64]u8 = @splat(0),
     call_id_len: u8 = 0,
     thinking_seg_idx: ?u32 = null,
+    stable_id: u64 = 0,
+    code_line_no: usize = 0,
+    // Tool-row metadata (tool_* lines only); all optional so old fixtures/replays render as before.
+    start_ms: i64 = 0,
+    duration_ms: ?u64 = null,
+    exit_code: ?i32 = null,
+    diff_added: ?u32 = null,
+    diff_removed: ?u32 = null,
+    output_total: u32 = 0, // total non-empty output lines (>= stored tool_output lines)
+    cancelled: bool = false,
+    display_json: []u8 = &.{}, // raw protocol `display` object (diff/todo); owned when len > 0
 
     pub fn langSlice(self: *const RenderedLine) []const u8 {
         return self.fence_lang[0..self.fence_lang_len];
@@ -427,6 +472,37 @@ pub const RenderedLine = struct {
     pub fn callIdSlice(self: *const RenderedLine) []const u8 {
         return self.call_id[0..self.call_id_len];
     }
+};
+
+pub const TurnOutcome = enum {
+    completed,
+    failed,
+    interrupted,
+};
+
+pub const TurnIndex = std.ArrayList(usize);
+
+pub const ActiveToolEntry = struct {
+    line_idx: usize,
+    stable_id: u64,
+    call_id: [64]u8 = @splat(0),
+    call_id_len: u8 = 0,
+};
+
+pub const ActiveToolRef = struct {
+    line_idx: usize,
+    stable_id: u64,
+};
+
+/// Optional metadata carried by a `tool_end` event (all fields additive in the wire protocol).
+pub const ToolEndInfo = struct {
+    duration_ms: ?u64 = null,
+    exit_code: ?i32 = null,
+    output_total_lines: ?u32 = null,
+    diff_added: ?u32 = null,
+    diff_removed: ?u32 = null,
+    /// Raw JSON of the protocol `display` object; borrowed_in_cb, copied_by_callee.
+    display_json: []const u8 = "",
 };
 
 pub const CodeTokenKind = enum {
@@ -450,10 +526,18 @@ pub const MarkdownStreamState = struct {
     turn_count: usize = 0,
     content_generation: u64 = 0,
     committed_generation: u64 = 0,
+    prefix_generation: u64 = 0,
+    last_turn_start_li: usize = 0,
+    active_tool_count: usize = 0,
+    next_line_id: u64 = 1,
+    current_code_line_no: usize = 0,
     io_opt: ?std.Io = null,
     clock_override_ms: ?i64 = null,
     line_buf: std.ArrayList(u8) = .empty,
     lines: std.ArrayList(RenderedLine) = .empty,
+    turn_starts: TurnIndex = .empty,
+    active_tools: std.ArrayList(ActiveToolEntry) = .empty,
+    active_tool_map: std.StringHashMapUnmanaged(ActiveToolRef) = .empty,
     thinking_segments: std.ArrayList(ThinkingSegment) = .empty,
     active_thinking_seg: ?usize = null,
     attempt_line_mark: usize = 0,
@@ -463,13 +547,63 @@ pub const MarkdownStreamState = struct {
         return .{};
     }
 
+    fn allocLineId(self: *MarkdownStreamState) u64 {
+        const id = self.next_line_id;
+        self.next_line_id += 1;
+        return id;
+    }
+
+    fn appendLineWithId(self: *MarkdownStreamState, alloc: std.mem.Allocator, item_in: RenderedLine) !usize {
+        var item = item_in;
+        if (item.stable_id == 0) item.stable_id = self.allocLineId();
+        const idx = self.lines.items.len;
+        try self.lines.append(alloc, item);
+        return idx;
+    }
+
+    fn freeActiveToolMap(self: *MarkdownStreamState, alloc: std.mem.Allocator) void {
+        var it = self.active_tool_map.keyIterator();
+        while (it.next()) |k| alloc.free(k.*);
+        self.active_tool_map.clearRetainingCapacity();
+    }
+
+    fn registerActiveTool(self: *MarkdownStreamState, alloc: std.mem.Allocator, line_idx: usize, line: *const RenderedLine) !void {
+        try self.active_tools.ensureUnusedCapacity(alloc, 1);
+        if (line.call_id_len > 0) {
+            const cid = line.callIdSlice();
+            if (self.active_tool_map.getPtr(cid)) |existing| {
+                existing.* = .{ .line_idx = line_idx, .stable_id = line.stable_id };
+            } else {
+                const key_copy = try alloc.dupe(u8, cid);
+                errdefer alloc.free(key_copy);
+                try self.active_tool_map.put(alloc, key_copy, .{ .line_idx = line_idx, .stable_id = line.stable_id });
+            }
+        }
+        self.active_tools.appendAssumeCapacity(.{
+            .line_idx = line_idx,
+            .stable_id = line.stable_id,
+            .call_id = line.call_id,
+            .call_id_len = line.call_id_len,
+        });
+    }
+
+    pub fn pendingCodeLineNo(self: *const MarkdownStreamState) usize {
+        return self.current_code_line_no + 1;
+    }
+
     pub fn deinit(self: *MarkdownStreamState, alloc: std.mem.Allocator) void {
         self.line_buf.deinit(alloc);
         for (self.lines.items) |ln| {
             alloc.free(ln.text);
             if (ln.tool_target.len > 0) alloc.free(ln.tool_target);
+            if (ln.display_json.len > 0) alloc.free(ln.display_json);
         }
         self.lines.deinit(alloc);
+        self.turn_starts.deinit(alloc);
+        self.active_tools.deinit(alloc);
+        var map_it = self.active_tool_map.keyIterator();
+        while (map_it.next()) |k| alloc.free(k.*);
+        self.active_tool_map.deinit(alloc);
         self.thinking_segments.deinit(alloc);
     }
 
@@ -478,18 +612,26 @@ pub const MarkdownStreamState = struct {
         for (self.lines.items) |ln| {
             alloc.free(ln.text);
             if (ln.tool_target.len > 0) alloc.free(ln.tool_target);
+            if (ln.display_json.len > 0) alloc.free(ln.display_json);
         }
         self.lines.clearRetainingCapacity();
+        self.turn_starts.clearRetainingCapacity();
+        self.active_tools.clearRetainingCapacity();
+        self.freeActiveToolMap(alloc);
         self.thinking_segments.clearRetainingCapacity();
         self.active_thinking_seg = null;
         self.turn_count = 0;
         self.in_code_fence = false;
         self.fence_lang_len = 0;
+        self.current_code_line_no = 0;
         self.in_thinking = false;
         self.attempt_line_mark = 0;
         self.attempt_thinking_mark = 0;
+        self.last_turn_start_li = 0;
+        self.active_tool_count = 0;
         self.content_generation +%= 1;
         self.committed_generation +%= 1;
+        self.prefix_generation +%= 1;
     }
 
     pub fn markAttemptBoundary(self: *MarkdownStreamState) void {
@@ -502,6 +644,7 @@ pub const MarkdownStreamState = struct {
         for (self.lines.items[line_mark..]) |ln| {
             alloc.free(ln.text);
             if (ln.tool_target.len > 0) alloc.free(ln.tool_target);
+            if (ln.display_json.len > 0) alloc.free(ln.display_json);
         }
         self.lines.shrinkRetainingCapacity(line_mark);
         const think_mark = @min(self.attempt_thinking_mark, self.thinking_segments.items.len);
@@ -510,9 +653,32 @@ pub const MarkdownStreamState = struct {
         self.line_buf.clearRetainingCapacity();
         self.in_code_fence = false;
         self.fence_lang_len = 0;
+        self.current_code_line_no = 0;
         self.in_thinking = false;
+        var ai: usize = self.active_tools.items.len;
+        while (ai > 0) {
+            ai -= 1;
+            const entry = self.active_tools.items[ai];
+            if (entry.line_idx >= line_mark) {
+                _ = self.active_tools.orderedRemove(ai);
+                if (entry.call_id_len > 0) {
+                    const cid = entry.call_id[0..entry.call_id_len];
+                    if (self.active_tool_map.get(cid)) |ref| {
+                        if (ref.stable_id == entry.stable_id) {
+                            if (self.active_tool_map.fetchRemove(cid)) |kv| alloc.free(kv.key);
+                        }
+                    }
+                }
+            }
+        }
+        while (self.turn_starts.items.len > 0 and self.turn_starts.items[self.turn_starts.items.len - 1] >= line_mark) {
+            _ = self.turn_starts.pop();
+        }
+        self.active_tool_count = self.active_tools.items.len;
+        self.last_turn_start_li = if (self.turn_starts.items.len > 0) self.turn_starts.items[self.turn_starts.items.len - 1] else 0;
         self.content_generation +%= 1;
         self.committed_generation +%= 1;
+        self.prefix_generation +%= 1;
     }
 
     pub fn currentMs(self: *const MarkdownStreamState) i64 {
@@ -530,17 +696,15 @@ pub const MarkdownStreamState = struct {
     }
 
     pub fn hasActiveActivity(self: *const MarkdownStreamState) bool {
-        if (self.activeThinkingElapsedMs() != null) return true;
-        for (self.lines.items) |ln| {
-            if (ln.kind == .tool_running) return true;
-        }
-        return false;
+        return self.activeThinkingElapsedMs() != null or self.active_tool_count > 0;
     }
 
     pub fn freezeActiveThinking(self: *MarkdownStreamState) void {
         if (self.active_thinking_seg) |idx| {
+            var seg_turn = self.turn_count;
             if (idx < self.thinking_segments.items.len) {
                 const seg = &self.thinking_segments.items[idx];
+                seg_turn = seg.turn_num;
                 if (seg.end_ms == null) {
                     seg.end_ms = @max(seg.start_ms, self.currentMs());
                 }
@@ -548,6 +712,7 @@ pub const MarkdownStreamState = struct {
             self.active_thinking_seg = null;
             self.content_generation +%= 1;
             self.committed_generation +%= 1;
+            if (seg_turn < self.turn_count) self.prefix_generation +%= 1;
         }
     }
 
@@ -623,7 +788,49 @@ pub const MarkdownStreamState = struct {
         if (changed) self.content_generation +%= 1;
     }
 
-    pub const tool_preview_max_lines: usize = 8;
+    /// Finalizes a turn at completion, failure, interruption, or EOF:
+    /// flushes `line_buf` BEFORE freezing active thinking, transitions any remaining `.tool_running`
+    /// lines to `.tool_err` (marked `cancelled` on `.interrupted`), and resets `active_tool_count = 0`.
+    pub fn finalizeIncompleteTurn(
+        self: *MarkdownStreamState,
+        alloc: std.mem.Allocator,
+        outcome: TurnOutcome,
+    ) !void {
+        try self.flushPending(alloc);
+        self.in_code_fence = false;
+        self.fence_lang_len = 0;
+        self.current_code_line_no = 0;
+
+        const now = self.currentMs();
+        var changed = false;
+        var prefix_changed = false;
+        for (self.active_tools.items) |entry| {
+            if (entry.line_idx >= self.lines.items.len) continue;
+            const ln = &self.lines.items[entry.line_idx];
+            if (ln.stable_id != entry.stable_id or ln.kind != .tool_running) continue;
+            ln.kind = .tool_err;
+            ln.cancelled = (outcome == .interrupted);
+            if (ln.duration_ms == null and (ln.start_ms != 0 or self.clock_override_ms != null)) {
+                ln.duration_ms = @intCast(@max(@as(i64, 0), now - ln.start_ms));
+            }
+            changed = true;
+            if (entry.line_idx < self.last_turn_start_li) prefix_changed = true;
+        }
+        self.active_tools.clearRetainingCapacity();
+        self.freeActiveToolMap(alloc);
+        if (self.active_tool_count != 0) {
+            self.active_tool_count = 0;
+            changed = true;
+        }
+        if (changed) {
+            self.content_generation +%= 1;
+            self.committed_generation +%= 1;
+            if (prefix_changed) self.prefix_generation +%= 1;
+        }
+    }
+
+    /// Max output lines stored per tool call; the layout caps what is displayed.
+    pub const tool_store_max_lines: usize = 400;
 
     pub fn copyCallId(dst: *[64]u8, call_id: []const u8) u8 {
         const len: usize = @min(call_id.len, dst.len);
@@ -650,15 +857,33 @@ pub const MarkdownStreamState = struct {
         self.freezeActiveThinking();
         self.in_thinking = false;
         self.in_code_fence = false;
+        self.current_code_line_no = 0;
+
+        const name_owned = try alloc.dupe(u8, name);
+        var name_transferred = false;
+        errdefer if (!name_transferred) alloc.free(name_owned);
+
         const t_owned = if (target.len > 0) try alloc.dupe(u8, target) else @as([]u8, &.{});
-        errdefer if (t_owned.len > 0) alloc.free(t_owned);
+        var target_transferred = false;
+        errdefer if (!target_transferred and t_owned.len > 0) alloc.free(t_owned);
+
         var item: RenderedLine = .{
             .kind = .tool_running,
-            .text = try alloc.dupe(u8, name),
+            .text = name_owned,
             .tool_target = t_owned,
+            .start_ms = self.currentMs(),
         };
         item.call_id_len = copyCallId(&item.call_id, call_id);
-        try self.lines.append(alloc, item);
+        const line_idx = try self.appendLineWithId(alloc, item);
+        name_transferred = true;
+        target_transferred = true;
+        errdefer {
+            const popped = self.lines.pop().?;
+            alloc.free(popped.text);
+            if (popped.tool_target.len > 0) alloc.free(popped.tool_target);
+        }
+        try self.registerActiveTool(alloc, line_idx, &self.lines.items[line_idx]);
+        self.active_tool_count += 1;
         self.content_generation +%= 1;
         self.committed_generation +%= 1;
     }
@@ -693,79 +918,177 @@ pub const MarkdownStreamState = struct {
         is_err: bool,
         content: []const u8,
     ) !void {
+        return self.appendToolEndInfo(alloc, call_id, name, target, is_err, content, .{});
+    }
+
+    pub fn appendToolEndInfo(
+        self: *MarkdownStreamState,
+        alloc: std.mem.Allocator,
+        call_id: []const u8,
+        name: []const u8,
+        target: []const u8,
+        is_err: bool,
+        content: []const u8,
+        info: ToolEndInfo,
+    ) !void {
         try self.flushPending(alloc);
         self.freezeActiveThinking();
         self.in_thinking = false;
         self.in_code_fence = false;
+        self.current_code_line_no = 0;
         const end_kind: LineKind = if (is_err) .tool_err else .tool_ok;
 
         var matched_idx: ?usize = null;
-        var i = self.lines.items.len;
-        while (i > 0) {
-            i -= 1;
-            const ln = self.lines.items[i];
-            if (ln.kind != .tool_running) continue;
-            if (call_id.len > 0) {
-                const cid = call_id[0..@min(call_id.len, 64)];
-                if (std.mem.eql(u8, ln.callIdSlice(), cid)) {
-                    matched_idx = i;
+        if (call_id.len > 0) {
+            const cid = call_id[0..@min(call_id.len, 64)];
+            if (self.active_tool_map.fetchRemove(cid)) |kv| {
+                alloc.free(kv.key);
+                const ref = kv.value;
+                if (ref.line_idx < self.lines.items.len and
+                    self.lines.items[ref.line_idx].stable_id == ref.stable_id and
+                    self.lines.items[ref.line_idx].kind == .tool_running)
+                {
+                    matched_idx = ref.line_idx;
+                    for (self.active_tools.items, 0..) |entry, ai| {
+                        if (entry.stable_id == ref.stable_id) {
+                            _ = self.active_tools.orderedRemove(ai);
+                            break;
+                        }
+                    }
+                }
+            }
+            if (matched_idx == null) {
+                var ai = self.active_tools.items.len;
+                while (ai > 0) {
+                    ai -= 1;
+                    const entry = self.active_tools.items[ai];
+                    if (entry.line_idx < self.lines.items.len and
+                        self.lines.items[entry.line_idx].stable_id == entry.stable_id and
+                        self.lines.items[entry.line_idx].kind == .tool_running and
+                        std.mem.eql(u8, self.lines.items[entry.line_idx].callIdSlice(), cid))
+                    {
+                        matched_idx = entry.line_idx;
+                        _ = self.active_tools.orderedRemove(ai);
+                        break;
+                    }
+                }
+            }
+        } else {
+            var ai = self.active_tools.items.len;
+            while (ai > 0) {
+                ai -= 1;
+                const entry = self.active_tools.items[ai];
+                if (entry.line_idx < self.lines.items.len and
+                    self.lines.items[entry.line_idx].stable_id == entry.stable_id and
+                    self.lines.items[entry.line_idx].kind == .tool_running and
+                    std.mem.eql(u8, self.lines.items[entry.line_idx].text, name))
+                {
+                    matched_idx = entry.line_idx;
+                    _ = self.active_tools.orderedRemove(ai);
                     break;
                 }
-            } else if (std.mem.eql(u8, ln.text, name)) {
-                matched_idx = i;
-                break;
             }
         }
 
         var insert_idx: usize = self.lines.items.len;
+        var hdr_idx: usize = 0;
         if (matched_idx) |mi| {
+            hdr_idx = mi;
             self.lines.items[mi].kind = end_kind;
+            self.active_tool_count -|= 1;
             if (target.len > 0 and self.lines.items[mi].tool_target.len == 0) {
                 self.lines.items[mi].tool_target = try alloc.dupe(u8, target);
             }
             insert_idx = mi + 1;
             while (insert_idx < self.lines.items.len and self.lines.items[insert_idx].kind == .tool_output) : (insert_idx += 1) {}
         } else {
+            const name_owned = try alloc.dupe(u8, name);
+            errdefer alloc.free(name_owned);
             const t_owned = if (target.len > 0) try alloc.dupe(u8, target) else @as([]u8, &.{});
             errdefer if (t_owned.len > 0) alloc.free(t_owned);
             var item: RenderedLine = .{
                 .kind = end_kind,
-                .text = try alloc.dupe(u8, name),
+                .text = name_owned,
                 .tool_target = t_owned,
             };
             item.call_id_len = copyCallId(&item.call_id, call_id);
-            try self.lines.append(alloc, item);
+            hdr_idx = try self.appendLineWithId(alloc, item);
             insert_idx = self.lines.items.len;
+        }
+        {
+            const h = &self.lines.items[hdr_idx];
+            h.duration_ms = info.duration_ms orelse if (h.start_ms != 0 or self.clock_override_ms != null)
+                @as(?u64, @intCast(@max(@as(i64, 0), self.currentMs() - h.start_ms)))
+            else
+                null;
+            h.exit_code = info.exit_code;
+            h.diff_added = info.diff_added;
+            h.diff_removed = info.diff_removed;
+            h.cancelled = is_err and isCancelledContent(content);
+            if (info.display_json.len > 0) {
+                const dj = try alloc.dupe(u8, info.display_json);
+                if (h.display_json.len > 0) alloc.free(h.display_json);
+                h.display_json = dj;
+            }
         }
 
         if (content.len > 0) {
             const clean = try sanitizeTerminalText(alloc, content);
             defer alloc.free(clean);
 
+            // Keep the first N lines, except shell-like tools where the tail is what matters.
+            const keep_tail = isShellToolName(name);
+            var total: usize = 0;
+            {
+                var cnt = std.mem.splitScalar(u8, clean, '\n');
+                while (cnt.next()) |raw_ln| {
+                    if (std.mem.trim(u8, raw_ln, " \t\r").len > 0) total += 1;
+                }
+            }
+            const skip: usize = if (keep_tail and total > tool_store_max_lines) total - tool_store_max_lines else 0;
+            var seen: usize = 0;
             var shown: usize = 0;
-            var extra: usize = 0;
+            var out_lines: std.ArrayList(RenderedLine) = .empty;
+            defer {
+                for (out_lines.items) |ol| alloc.free(ol.text);
+                out_lines.deinit(alloc);
+            }
             var it = std.mem.splitScalar(u8, clean, '\n');
             while (it.next()) |raw_ln| {
                 const tr = std.mem.trim(u8, raw_ln, " \t\r");
                 if (tr.len == 0) continue;
-                if (shown < tool_preview_max_lines) {
-                    const out_txt = try alloc.dupe(u8, tr);
-                    errdefer alloc.free(out_txt);
-                    try self.lines.insert(alloc, insert_idx, .{ .kind = .tool_output, .text = out_txt });
-                    insert_idx += 1;
-                    shown += 1;
-                } else {
-                    extra += 1;
+                defer seen += 1;
+                if (seen < skip) continue;
+                if (shown >= tool_store_max_lines) break;
+                const out_txt = try alloc.dupe(u8, tr);
+                errdefer alloc.free(out_txt);
+                try out_lines.append(alloc, .{
+                    .kind = .tool_output,
+                    .text = out_txt,
+                    .stable_id = self.allocLineId(),
+                });
+                shown += 1;
+            }
+            if (out_lines.items.len > 0) {
+                try self.lines.insertSlice(alloc, insert_idx, out_lines.items);
+                const inserted = out_lines.items.len;
+                out_lines.clearRetainingCapacity();
+                if (insert_idx < self.lines.items.len - inserted) {
+                    for (self.active_tools.items) |*e| {
+                        if (e.line_idx >= insert_idx) e.line_idx += inserted;
+                    }
+                    var map_it = self.active_tool_map.valueIterator();
+                    while (map_it.next()) |v| {
+                        if (v.line_idx >= insert_idx) v.line_idx += inserted;
+                    }
                 }
             }
-            if (extra > 0) {
-                const more = try alloc.print("… (+{d} more lines)", .{extra});
-                errdefer alloc.free(more);
-                try self.lines.insert(alloc, insert_idx, .{ .kind = .tool_output, .text = more });
-            }
+            const tot32: u32 = @intCast(@min(total, std.math.maxInt(u32)));
+            self.lines.items[hdr_idx].output_total = @max(tot32, info.output_total_lines orelse 0);
         }
         self.content_generation +%= 1;
         self.committed_generation +%= 1;
+        if (hdr_idx < self.last_turn_start_li) self.prefix_generation +%= 1;
         self.markAttemptBoundary();
     }
 
@@ -774,10 +1097,18 @@ pub const MarkdownStreamState = struct {
         self.freezeActiveThinking();
         self.in_thinking = false;
         self.in_code_fence = false;
+        self.current_code_line_no = 0;
         self.turn_count += 1;
         if (self.lines.items.len > 0) {
-            try self.lines.append(alloc, .{ .kind = .paragraph, .text = try alloc.dupe(u8, "") });
+            _ = try self.appendLineWithId(alloc, .{ .kind = .paragraph, .text = try alloc.dupe(u8, "") });
+            self.prefix_generation +%= 1;
         }
+        self.last_turn_start_li = self.lines.items.len;
+        const prev_turns_len = self.turn_starts.items.len;
+        try self.turn_starts.append(alloc, self.last_turn_start_li);
+        errdefer if (self.turn_starts.items.len > prev_turns_len) {
+            _ = self.turn_starts.pop();
+        };
         const clean = try sanitizeTerminalText(alloc, text);
         defer alloc.free(clean);
 
@@ -786,9 +1117,9 @@ pub const MarkdownStreamState = struct {
         while (it.next()) |seg| : (line_idx += 1) {
             const prefix = if (line_idx == 0) "> " else "  ";
             const owned = try alloc.print("{s}{s}", .{ prefix, seg });
-            try self.lines.append(alloc, .{ .kind = .user_message, .text = owned });
+            _ = try self.appendLineWithId(alloc, .{ .kind = .user_message, .text = owned });
         }
-        try self.lines.append(alloc, .{ .kind = .paragraph, .text = try alloc.dupe(u8, "") });
+        _ = try self.appendLineWithId(alloc, .{ .kind = .paragraph, .text = try alloc.dupe(u8, "") });
         self.content_generation +%= 1;
         self.committed_generation +%= 1;
         self.markAttemptBoundary();
@@ -813,8 +1144,9 @@ pub const MarkdownStreamState = struct {
 
         if (self.in_thinking) {
             const copy = try alloc.dupe(u8, raw);
+            errdefer alloc.free(copy);
             const seg_idx: ?u32 = if (self.active_thinking_seg) |si| @intCast(si) else null;
-            try self.lines.append(alloc, .{ .kind = .thinking, .text = copy, .indent = indent, .thinking_seg_idx = seg_idx });
+            _ = try self.appendLineWithId(alloc, .{ .kind = .thinking, .text = copy, .indent = indent, .thinking_seg_idx = seg_idx });
             self.line_buf.clearRetainingCapacity();
             self.content_generation +%= 1;
             self.committed_generation +%= 1;
@@ -824,30 +1156,36 @@ pub const MarkdownStreamState = struct {
         if (std.mem.startsWith(u8, trimmed, "```")) {
             if (!self.in_code_fence) {
                 self.in_code_fence = true;
+                self.current_code_line_no = 0;
                 const lang_raw = std.mem.trim(u8, trimmed[3..], " \t\r");
                 const lang_len = @min(lang_raw.len, self.fence_lang.len);
                 @memcpy(self.fence_lang[0..lang_len], lang_raw[0..lang_len]);
                 self.fence_lang_len = lang_len;
 
+                const txt_copy = try alloc.dupe(u8, lang_raw[0..lang_len]);
+                errdefer alloc.free(txt_copy);
                 var item: RenderedLine = .{
                     .kind = .code_fence_open,
-                    .text = try alloc.dupe(u8, lang_raw[0..lang_len]),
+                    .text = txt_copy,
                     .fence_lang_len = lang_len,
                     .indent = indent,
                 };
                 @memcpy(item.fence_lang[0..lang_len], lang_raw[0..lang_len]);
-                try self.lines.append(alloc, item);
+                _ = try self.appendLineWithId(alloc, item);
             } else {
+                const txt_copy = try alloc.dupe(u8, "");
+                errdefer alloc.free(txt_copy);
                 var item: RenderedLine = .{
                     .kind = .code_fence_close,
-                    .text = try alloc.dupe(u8, ""),
+                    .text = txt_copy,
                     .fence_lang_len = self.fence_lang_len,
                     .indent = indent,
                 };
                 @memcpy(item.fence_lang[0..self.fence_lang_len], self.fence_lang[0..self.fence_lang_len]);
-                try self.lines.append(alloc, item);
+                _ = try self.appendLineWithId(alloc, item);
                 self.in_code_fence = false;
                 self.fence_lang_len = 0;
+                self.current_code_line_no = 0;
             }
             self.line_buf.clearRetainingCapacity();
             self.content_generation +%= 1;
@@ -856,14 +1194,18 @@ pub const MarkdownStreamState = struct {
         }
 
         if (self.in_code_fence) {
+            self.current_code_line_no += 1;
+            const txt_copy = try alloc.dupe(u8, raw);
+            errdefer alloc.free(txt_copy);
             var item: RenderedLine = .{
                 .kind = .code_line,
-                .text = try alloc.dupe(u8, raw),
+                .text = txt_copy,
                 .fence_lang_len = self.fence_lang_len,
                 .indent = indent,
+                .code_line_no = self.current_code_line_no,
             };
             @memcpy(item.fence_lang[0..self.fence_lang_len], self.fence_lang[0..self.fence_lang_len]);
-            try self.lines.append(alloc, item);
+            _ = try self.appendLineWithId(alloc, item);
             self.line_buf.clearRetainingCapacity();
             self.content_generation +%= 1;
             self.committed_generation +%= 1;
@@ -879,9 +1221,11 @@ pub const MarkdownStreamState = struct {
             .blockquote => if (trimmed.len > 1) std.mem.trimStart(u8, trimmed[1..], " ") else "",
             else => raw,
         };
-        try self.lines.append(alloc, .{
+        const txt_copy = try alloc.dupe(u8, text_slice);
+        errdefer alloc.free(txt_copy);
+        _ = try self.appendLineWithId(alloc, .{
             .kind = kind,
-            .text = try alloc.dupe(u8, text_slice),
+            .text = txt_copy,
             .indent = indent,
         });
         self.line_buf.clearRetainingCapacity();
@@ -891,6 +1235,7 @@ pub const MarkdownStreamState = struct {
 };
 
 pub fn tokenizeCodeLine(line: []const u8, out: []CodeToken) usize {
+    if (out.len == 0 or line.len == 0) return 0;
     var count: usize = 0;
     var i: usize = 0;
     while (i < line.len and count < out.len) {
@@ -898,6 +1243,7 @@ pub fn tokenizeCodeLine(line: []const u8, out: []CodeToken) usize {
         if ((line[i] == '/' and i + 1 < line.len and line[i + 1] == '/') or line[i] == '#') {
             out[count] = .{ .kind = .comment, .text = line[i..] };
             count += 1;
+            i = line.len;
             break;
         }
         // String literal "..." or '...'
@@ -951,6 +1297,12 @@ pub fn tokenizeCodeLine(line: []const u8, out: []CodeToken) usize {
         out[count] = .{ .kind = .plain, .text = line[i..j] };
         count += 1;
         i = j;
+    }
+    // Never silently drop tail text when hitting the token array capacity: fold remaining bytes into the final slot as .plain.
+    if (i < line.len and count > 0) {
+        const last = &out[count - 1];
+        const tail_start = i - last.text.len;
+        last.* = .{ .kind = .plain, .text = line[tail_start..] };
     }
     return count;
 }
@@ -1071,6 +1423,15 @@ pub fn wrapCodeTokensToWidth(fa: std.mem.Allocator, toks: []const CodeToken, max
     return try rows.toOwnedSlice(fa);
 }
 
+pub fn isShellToolName(name: []const u8) bool {
+    return std.mem.eql(u8, name, "bash") or std.mem.eql(u8, name, "shell") or std.mem.eql(u8, name, "job");
+}
+
+pub fn isCancelledContent(content: []const u8) bool {
+    const head = content[0..@min(content.len, 64)];
+    return std.ascii.findIgnoreCase(head, "cancel") != null or std.ascii.findIgnoreCase(head, "interrupted") != null;
+}
+
 pub fn isActivityLineKind(kind: LineKind) bool {
     return kind == .thinking or kind == .tool_running or kind == .tool_ok or kind == .tool_err or kind == .tool_output;
 }
@@ -1168,7 +1529,112 @@ pub fn summarizeActivityRange(
     return stats;
 }
 
-pub fn formatThinkingHeader(alloc: std.mem.Allocator, stats: ActivityRunStats, folded: bool, streaming_only: bool) ![]const u8 {
+pub const LiveActivityPreview = struct {
+    running_tool_name: []const u8 = "",
+    running_tool_target: []const u8 = "",
+    last_tool_name: []const u8 = "",
+    last_tool_target: []const u8 = "",
+    latest_thought: []const u8 = "",
+    latest_is_thought: bool = false,
+    block_still_open: bool = false,
+};
+
+/// Extracts the latest executing/recent tool and latest non-empty thinking line from an activity slice.
+/// Borrowed slices reference `lines` or `pending_thought` (borrowed_in_cb); not owned.
+pub fn inspectActivityRun(lines: []const RenderedLine, pending_thought: []const u8) LiveActivityPreview {
+    var out: LiveActivityPreview = .{};
+    var run_idx: ?usize = null;
+    var tool_idx: ?usize = null;
+    var thought_idx: ?usize = null;
+    var i = lines.len;
+    while (i > 0) {
+        i -= 1;
+        const ln = lines[i];
+        if (run_idx == null and ln.kind == .tool_running) {
+            run_idx = i;
+            out.running_tool_name = ln.text;
+            out.running_tool_target = ln.tool_target;
+        }
+        if (tool_idx == null and (ln.kind == .tool_running or ln.kind == .tool_ok or ln.kind == .tool_err)) {
+            tool_idx = i;
+            out.last_tool_name = ln.text;
+            out.last_tool_target = ln.tool_target;
+        }
+        if (thought_idx == null and ln.kind == .thinking) {
+            const tt = std.mem.trim(u8, ln.text, " \t\r\n");
+            if (tt.len > 0) {
+                thought_idx = i;
+                out.latest_thought = tt;
+            }
+        }
+        if (run_idx != null and tool_idx != null and thought_idx != null) break;
+    }
+    const pt = std.mem.trim(u8, pending_thought, " \t\r\n");
+    if (pt.len > 0) {
+        out.latest_thought = pt;
+        out.latest_is_thought = true;
+    } else if (thought_idx) |ti| {
+        const cmp_tool = run_idx orelse tool_idx;
+        out.latest_is_thought = (cmp_tool == null or ti > cmp_tool.?);
+    }
+    return out;
+}
+
+pub const default_live_summary_cols: usize = 256;
+
+/// Scans at most `max_cols` display columns of `text` in O(max_cols) time with zero allocations.
+pub fn boundDisplayWidthPrefix(text: []const u8, max_cols: usize) struct { slice: []const u8, truncated: bool } {
+    if (max_cols == 0) return .{ .slice = "", .truncated = text.len > 0 };
+    var used: usize = 0;
+    var pos: usize = 0;
+    while (pos < text.len) {
+        const seq_len = std.unicode.utf8ByteSequenceLength(text[pos]) catch 1;
+        const next_pos = @min(text.len, pos + seq_len);
+        const cp: u21 = if (next_pos - pos == seq_len)
+            (std.unicode.utf8Decode(text[pos..next_pos]) catch text[pos])
+        else
+            text[pos];
+        const w = codepointDisplayWidth(cp);
+        if (used + w > max_cols) {
+            return .{ .slice = text[0..pos], .truncated = true };
+        }
+        used += w;
+        pos = next_pos;
+    }
+    return .{ .slice = text, .truncated = false };
+}
+
+fn boundSummaryForHeader(raw: []const u8, summary_budget: usize) struct { slice: []const u8, ellipsis: bool } {
+    const trimmed_start = std.mem.trimStart(u8, raw, " \t\r\n");
+    if (trimmed_start.len == 0 or summary_budget == 0) return .{ .slice = "", .ellipsis = false };
+    const full = boundDisplayWidthPrefix(trimmed_start, summary_budget);
+    if (!full.truncated) {
+        return .{ .slice = std.mem.trimEnd(u8, full.slice, " \t\r\n"), .ellipsis = false };
+    }
+    if (summary_budget == 1) return .{ .slice = "", .ellipsis = true };
+    const capped = boundDisplayWidthPrefix(trimmed_start, summary_budget - 1);
+    return .{ .slice = std.mem.trimEnd(u8, capped.slice, " \t\r\n"), .ellipsis = true };
+}
+
+pub fn formatThinkingHeader(
+    alloc: std.mem.Allocator,
+    stats: ActivityRunStats,
+    folded: bool,
+    streaming_only: bool,
+    live_thought: []const u8,
+) ![]const u8 {
+    return formatThinkingHeaderBounded(alloc, stats, folded, streaming_only, live_thought, default_live_summary_cols);
+}
+
+/// Bounded variant of `formatThinkingHeader`: scans at most `max_summary_cols` display columns of `live_thought`.
+pub fn formatThinkingHeaderBounded(
+    alloc: std.mem.Allocator,
+    stats: ActivityRunStats,
+    folded: bool,
+    streaming_only: bool,
+    live_thought: []const u8,
+    max_summary_cols: usize,
+) ![]const u8 {
     var dur_buf: [32]u8 = undefined;
     const dur_str = formatDurationCompact(&dur_buf, stats.think_dur_ms);
     var tok_buf: [32]u8 = undefined;
@@ -1176,19 +1642,45 @@ pub fn formatThinkingHeader(alloc: std.mem.Allocator, stats: ActivityRunStats, f
     writeActivityTokCount(&tw, stats);
     const tok_str = tok_buf[0..tw.end];
 
-    if (folded) {
-        if (streaming_only) {
-            return alloc.print("▸ ◇ Thinking · {s} · {s} · streaming", .{ dur_str, tok_str });
+    // Live: `▸ ◐ Thinking · 3.2s — <thought>`; finished: `▸ ◇ Thought · 12.0s · ~840 tok`.
+    const live = streaming_only or stats.any_think_active;
+    const marker: []const u8 = if (folded) "▸ " else "▾ ";
+    if (live) {
+        if (folded and live_thought.len > 0) {
+            const bounded = boundSummaryForHeader(live_thought, max_summary_cols);
+            if (bounded.slice.len > 0 or bounded.ellipsis) {
+                const suffix: []const u8 = if (bounded.ellipsis) "…" else "";
+                return alloc.print("{s}◐ Thinking · {s} — {s}{s}", .{ marker, dur_str, bounded.slice, suffix });
+            }
         }
-        return alloc.print("▸ ◇ Thinking · {s} · {s} · {d} lines", .{ dur_str, tok_str, stats.think_line_count });
+        return alloc.print("{s}◐ Thinking · {s}", .{ marker, dur_str });
     }
-    if (stats.has_thinking) {
-        return alloc.print("▾ ◇ Thinking · {s} · {s}", .{ dur_str, tok_str });
-    }
-    return alloc.dupe(u8, "▾ ◇ Thinking");
+    if (stats.has_thinking) return alloc.print("{s}◇ Thought · {s} · {s}", .{ marker, dur_str, tok_str });
+    return alloc.print("{s}◇ Thought", .{marker});
 }
 
-pub fn formatCollapsedActivityHeader(alloc: std.mem.Allocator, stats: ActivityRunStats, expanded: bool) ![]const u8 {
+pub const braille_spinner_frames = [10][]const u8{ "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" };
+
+pub fn brailleSpinner(phase: u32) []const u8 {
+    return braille_spinner_frames[phase % braille_spinner_frames.len];
+}
+
+pub fn toolSemanticIcon(name: []const u8) []const u8 {
+    if (std.mem.eql(u8, name, "bash") or std.mem.eql(u8, name, "shell") or std.mem.eql(u8, name, "job")) return "⌘";
+    if (std.mem.eql(u8, name, "read")) return "▤";
+    if (std.mem.eql(u8, name, "edit")) return "✎";
+    if (std.mem.eql(u8, name, "write")) return "✚";
+    if (std.mem.eql(u8, name, "grep") or std.mem.eql(u8, name, "find") or std.mem.eql(u8, name, "glob") or std.mem.eql(u8, name, "search")) return "⌕";
+    if (std.mem.eql(u8, name, "todo")) return "☑";
+    return "⚙";
+}
+
+pub fn formatCollapsedActivityHeader(
+    alloc: std.mem.Allocator,
+    stats: ActivityRunStats,
+    expanded: bool,
+    live: LiveActivityPreview,
+) ![]const u8 {
     var dur_buf: [32]u8 = undefined;
     const dur_str = formatDurationCompact(&dur_buf, stats.think_dur_ms);
     var tok_buf: [32]u8 = undefined;
@@ -1197,28 +1689,246 @@ pub fn formatCollapsedActivityHeader(alloc: std.mem.Allocator, stats: ActivityRu
     const tok_str = tok_buf[0..tw.end];
 
     if (stats.total_tools == 0) {
-        if (expanded) return alloc.print("▾ ◇ Thinking · {s} · {s}", .{ dur_str, tok_str });
-        return alloc.print("▸ ◇ Thinking · {s} · {s}", .{ dur_str, tok_str });
+        return formatThinkingHeader(alloc, stats, !expanded, false, live.latest_thought);
+    }
+
+    const block_active = (stats.running > 0 or stats.any_think_active or live.block_still_open);
+    if (block_active) {
+        const prefix: []const u8 = if (expanded) "▾ " else "◐ ";
+        if (stats.running > 0 and (!stats.any_think_active or !live.latest_is_thought) and live.running_tool_name.len > 0) {
+            const icon = toolSemanticIcon(live.running_tool_name);
+            if (live.running_tool_target.len > 0) {
+                return alloc.print("{s}{s} {s} {s}", .{ prefix, icon, live.running_tool_name, live.running_tool_target });
+            }
+            return alloc.print("{s}{s} {s}", .{ prefix, icon, live.running_tool_name });
+        }
+        if (stats.any_think_active) {
+            if (live.latest_thought.len > 0) {
+                const bounded = boundSummaryForHeader(live.latest_thought, default_live_summary_cols);
+                if (bounded.slice.len > 0 or bounded.ellipsis) {
+                    const suffix: []const u8 = if (bounded.ellipsis) "…" else "";
+                    return alloc.print("{s}Thinking · {s} — {s}{s}", .{ prefix, dur_str, bounded.slice, suffix });
+                }
+            }
+            return alloc.print("{s}Thinking · {s}", .{ prefix, dur_str });
+        }
+        if (live.block_still_open and live.last_tool_name.len > 0) {
+            if (live.latest_is_thought and live.latest_thought.len > 0) {
+                const bounded = boundSummaryForHeader(live.latest_thought, default_live_summary_cols);
+                if (bounded.slice.len > 0 or bounded.ellipsis) {
+                    const suffix: []const u8 = if (bounded.ellipsis) "…" else "";
+                    return alloc.print("{s}Thinking · {s} — {s}{s}", .{ prefix, dur_str, bounded.slice, suffix });
+                }
+            }
+            const icon = toolSemanticIcon(live.last_tool_name);
+            if (live.last_tool_target.len > 0) {
+                return alloc.print("{s}{s} {s} {s}", .{ prefix, icon, live.last_tool_name, live.last_tool_target });
+            }
+            return alloc.print("{s}{s} {s}", .{ prefix, icon, live.last_tool_name });
+        }
+        return alloc.print("{s}Working", .{prefix});
     }
 
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     const w = &out.writer;
     if (expanded) {
-        try w.writeAll("▾ Activity");
-    } else if (stats.running > 0 or stats.any_think_active) {
-        try w.writeAll("◐ Activity");
+        try w.writeAll("▾ ");
     } else if (stats.failed > 0) {
-        try w.writeAll("✕ Activity");
+        try w.writeAll("✕ ");
     } else {
-        try w.writeAll("▸ Activity");
+        try w.writeAll("▸ ");
     }
-    if (stats.cmds > 0) try w.print(" · ran {d} {s}", .{ stats.cmds, if (stats.cmds == 1) "cmd" else "cmds" });
-    if (stats.reads > 0) try w.print(" · read {d} {s}", .{ stats.reads, if (stats.reads == 1) "file" else "files" });
-    if (stats.edits > 0) try w.print(" · edited {d} {s}", .{ stats.edits, if (stats.edits == 1) "file" else "files" });
-    if (stats.searches > 0) try w.print(" · searched {d}", .{stats.searches});
-    if (stats.others > 0) try w.print(" · {d} {s}", .{ stats.others, if (stats.others == 1) "tool" else "tools" });
-    if (stats.failed > 0) try w.print(" · {d} failed", .{stats.failed});
-    if (stats.has_thinking) try w.print(" · thought {s} ({s})", .{ dur_str, tok_str });
-    return alloc.dupe(u8, out.written());
+    var has_part = false;
+    if (stats.cmds > 0) {
+        try w.print("ran {d} {s}", .{ stats.cmds, if (stats.cmds == 1) "cmd" else "cmds" });
+        has_part = true;
+    }
+    if (stats.reads > 0) {
+        if (has_part) try w.writeAll(" · ");
+        try w.print("read {d} {s}", .{ stats.reads, if (stats.reads == 1) "file" else "files" });
+        has_part = true;
+    }
+    if (stats.edits > 0) {
+        if (has_part) try w.writeAll(" · ");
+        try w.print("edited {d} {s}", .{ stats.edits, if (stats.edits == 1) "file" else "files" });
+        has_part = true;
+    }
+    if (stats.searches > 0) {
+        if (has_part) try w.writeAll(" · ");
+        try w.print("searched {d}", .{stats.searches});
+        has_part = true;
+    }
+    if (stats.others > 0) {
+        if (has_part) try w.writeAll(" · ");
+        try w.print("{d} {s}", .{ stats.others, if (stats.others == 1) "tool" else "tools" });
+        has_part = true;
+    }
+    if (stats.failed > 0) {
+        if (has_part) try w.writeAll(" · ");
+        try w.print("{d} failed", .{stats.failed});
+        has_part = true;
+    }
+    if (stats.has_thinking) {
+        if (has_part) try w.writeAll(" · ");
+        try w.print("thought {s} ({s})", .{ dur_str, tok_str });
+        has_part = true;
+    }
+    if (!has_part) try w.writeAll("completed");
+    return out.toOwnedSlice();
+}
+
+test "RenderedLine assigns monotonic stable_id and incremental code_line_no" {
+    const a = std.testing.allocator;
+    var md = MarkdownStreamState.init();
+    defer md.deinit(a);
+
+    try md.appendUserMessage(a, "turn 1");
+    try md.feedText(a, "```zig\nconst x = 1;\nconst y = 2;\n```\n");
+    try md.flushPending(a);
+
+    // Every line has strictly increasing stable_id
+    var prev_id: u64 = 0;
+    var code_nos: [2]usize = .{ 0, 0 };
+    var ci: usize = 0;
+    for (md.lines.items) |ln| {
+        try std.testing.expect(ln.stable_id > prev_id);
+        prev_id = ln.stable_id;
+        if (ln.kind == .code_line) {
+            code_nos[ci] = ln.code_line_no;
+            ci += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 2), ci);
+    try std.testing.expectEqual(@as(usize, 1), code_nos[0]);
+    try std.testing.expectEqual(@as(usize, 2), code_nos[1]);
+
+    // stable_id stays monotonic even after discardCurrentAttempt and reset
+    md.markAttemptBoundary();
+    try md.feedText(a, "temp\n");
+    md.discardCurrentAttempt(a);
+    md.reset(a);
+    try md.appendUserMessage(a, "fresh");
+    try std.testing.expect(md.lines.items[0].stable_id > prev_id);
+}
+
+test "turn_starts tracks appendUserMessage, discardCurrentAttempt, and reset" {
+    const a = std.testing.allocator;
+    var md = MarkdownStreamState.init();
+    defer md.deinit(a);
+
+    try md.appendUserMessage(a, "first");
+    try md.feedText(a, "reply 1\n");
+    const after_first_len = md.lines.items.len;
+    try md.appendUserMessage(a, "second");
+    try md.feedText(a, "reply 2\n");
+    try std.testing.expectEqual(@as(usize, 2), md.turn_starts.items.len);
+    try std.testing.expectEqual(LineKind.user_message, md.lines.items[md.turn_starts.items[0]].kind);
+    try std.testing.expectEqual(LineKind.user_message, md.lines.items[md.turn_starts.items[1]].kind);
+
+    // appendUserMessage advances attempt_line_mark, so discarding drops only reply 2
+    md.discardCurrentAttempt(a);
+    try std.testing.expectEqual(@as(usize, 2), md.turn_starts.items.len);
+    try std.testing.expectEqual(md.turn_starts.items[1], md.last_turn_start_li);
+
+    // Discarding back before the second turn boundary shrinks turn_starts cleanly
+    md.attempt_line_mark = after_first_len;
+    md.discardCurrentAttempt(a);
+    try std.testing.expectEqual(@as(usize, 1), md.turn_starts.items.len);
+    try std.testing.expectEqual(md.turn_starts.items[0], md.last_turn_start_li);
+
+    md.reset(a);
+    try std.testing.expectEqual(@as(usize, 0), md.turn_starts.items.len);
+}
+
+test "active tool map tracks out-of-order completions and slice insertions" {
+    const a = std.testing.allocator;
+    var md = MarkdownStreamState.init();
+    defer md.deinit(a);
+
+    try md.appendToolStartWithId(a, "c1", "bash");
+    try md.appendToolStartWithId(a, "c2", "read");
+    try std.testing.expectEqual(@as(usize, 2), md.active_tool_count);
+
+    // c1 finishes first with output lines inserted before c2
+    try md.appendToolEndWithId(a, "c1", "bash", false, "out1\nout2\n");
+    try std.testing.expectEqual(@as(usize, 1), md.active_tool_count);
+
+    // c2 index was shifted by insertion and still matches cleanly
+    try md.appendToolEndWithId(a, "c2", "read", true, "err");
+    try std.testing.expectEqual(@as(usize, 0), md.active_tool_count);
+    try std.testing.expectEqual(LineKind.tool_ok, md.lines.items[0].kind);
+    try std.testing.expectEqual(LineKind.tool_err, md.lines.items[3].kind);
+}
+
+test "finalizeIncompleteTurn flushes line_buf before freezing thinking and ends running tools" {
+    const a = std.testing.allocator;
+    var md = MarkdownStreamState.init();
+    defer md.deinit(a);
+    md.clock_override_ms = 1000;
+
+    try md.appendToolStartWithId(a, "stuck", "bash");
+    md.clock_override_ms = 1500;
+    try md.feedThinking(a, "trailing line without newline");
+    try std.testing.expectEqual(@as(usize, 1), md.active_tool_count);
+    try std.testing.expect(md.active_thinking_seg != null);
+
+    md.clock_override_ms = 2200;
+    try md.finalizeIncompleteTurn(a, .interrupted);
+
+    try std.testing.expectEqual(@as(usize, 0), md.active_tool_count);
+    try std.testing.expect(md.active_thinking_seg == null);
+    try std.testing.expect(!md.in_thinking);
+    try std.testing.expectEqual(@as(usize, 0), md.line_buf.items.len);
+    try std.testing.expectEqual(LineKind.tool_err, md.lines.items[0].kind);
+    try std.testing.expect(md.lines.items[0].cancelled);
+    try std.testing.expectEqual(LineKind.thinking, md.lines.items[1].kind);
+    try std.testing.expectEqual(@as(?u32, 0), md.lines.items[1].thinking_seg_idx);
+}
+
+test "tokenizeCodeLine preserves tail bytes when hitting token capacity" {
+    const a = std.testing.allocator;
+    var line_buf: std.ArrayList(u8) = .empty;
+    defer line_buf.deinit(a);
+    // > 128 tokens on a single line
+    for (0..80) |idx| {
+        if (idx > 0) try line_buf.appendSlice(a, " + ");
+        try line_buf.appendSlice(a, "v");
+    }
+
+    var toks: [Layout.max_code_tokens_per_line]CodeToken = undefined;
+    const count = tokenizeCodeLine(line_buf.items, &toks);
+    try std.testing.expectEqual(Layout.max_code_tokens_per_line, count);
+    try std.testing.expectEqual(CodeTokenKind.plain, toks[count - 1].kind);
+
+    var joined: std.ArrayList(u8) = .empty;
+    defer joined.deinit(a);
+    for (toks[0..count]) |tok| try joined.appendSlice(a, tok.text);
+    try std.testing.expectEqualStrings(line_buf.items, joined.items);
+}
+
+test "parseInlineRecursive handles massive unclosed brackets and formatThinkingHeaderBounded caps summary" {
+    const a = std.testing.allocator;
+
+    // Unclosed '[' sequence must stay linear and emit intact text
+    const brackets = try a.alloc(u8, 4096);
+    defer a.free(brackets);
+    @memset(brackets, '[');
+    const spans = try parseInlineMarkdown(a, brackets);
+    defer a.free(spans);
+    try std.testing.expectEqual(@as(usize, 1), spans.len);
+    try std.testing.expectEqualStrings(brackets, spans[0].text);
+
+    // Long live_thought is bounded to budget + ellipsis
+    const huge = try a.alloc(u8, 8192);
+    defer a.free(huge);
+    @memset(huge, 'x');
+    const hdr = try formatThinkingHeaderBounded(a, .{
+        .has_thinking = true,
+        .any_think_active = true,
+        .think_dur_ms = 1200,
+    }, true, false, huge, 20);
+    defer a.free(hdr);
+    try std.testing.expect(utf8DisplayWidth(hdr) <= 45);
+    try std.testing.expect(std.mem.endsWith(u8, hdr, "…"));
 }

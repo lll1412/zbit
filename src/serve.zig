@@ -32,6 +32,7 @@ pub const RpcErrorCode = struct {
     pub const session_locked: i32 = -32008;
     pub const wal_corrupt: i32 = -32009;
     pub const stale_branch_gen: i32 = -32010;
+    pub const session_busy: i32 = -32011;
 };
 
 pub const ClientRole = enum {
@@ -978,15 +979,6 @@ fn getBoolParam(params_obj: ?std.json.ObjectMap, key: []const u8) ?bool {
     return if (val == .bool) val.bool else null;
 }
 
-fn writeJsonStringSlice(writer: *std.Io.Writer, items: []const []const u8) !void {
-    try writer.writeByte('[');
-    for (items, 0..) |it, idx| {
-        if (idx > 0) try writer.writeByte(',');
-        try std.json.Stringify.encodeJsonString(it, .{}, writer);
-    }
-    try writer.writeByte(']');
-}
-
 fn formatRpcResult(l0: std.mem.Allocator, id: i64, result_json: []const u8) ![]u8 {
     return l0.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{s}}}\n", .{ id, result_json });
 }
@@ -1105,7 +1097,7 @@ fn dispatchInitialize(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult 
     const snap = self.hub.currentSeq();
     const res = try ctx.l0.print(
         "{{\"protocol_version\":1,\"schema_ver\":1,\"role\":\"{s}\",\"snapshot_at_seq\":{d},\"branch_generation\":{d}}}",
-        .{ @tagName(self.role), snap, self.session.branch_generation },
+        .{ @tagName(self.role), snap, self.session.getBranchGeneration() },
     );
     defer ctx.l0.free(res);
     return rpcOk(ctx.l0, ctx.id, res);
@@ -1169,8 +1161,14 @@ fn dispatchSessionNew(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult 
     if (!self.role.canMutate()) {
         return rpcErr(ctx.l0, ctx.id, RpcErrorCode.policy_denied, "observer cannot reset session");
     }
-    try self.session.startNewSessionWal();
-    const res = try ctx.l0.print("{{\"session_ready\":true,\"branch_generation\":{d}}}", .{self.session.branch_generation});
+    if (self.session.isTurnActive()) {
+        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_busy, "session is busy with an active turn");
+    }
+    self.session.startNewSessionWal() catch |err| switch (err) {
+        error.SessionBusy => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_busy, "session is busy with an active turn"),
+        else => return err,
+    };
+    const res = try ctx.l0.print("{{\"session_ready\":true,\"branch_generation\":{d}}}", .{self.session.getBranchGeneration()});
     defer ctx.l0.free(res);
     return rpcOk(ctx.l0, ctx.id, res);
 }
@@ -1203,6 +1201,9 @@ fn dispatchSessionList(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult
 fn dispatchSessionResume(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
     if (!self.role.canMutate()) {
         return rpcErr(ctx.l0, ctx.id, RpcErrorCode.policy_denied, "observer cannot resume session");
+    }
+    if (self.session.isTurnActive()) {
+        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_busy, "session is busy with an active turn");
     }
     const explicit_path = getStringParam(ctx.params, "path") orelse "";
     const sid = getStringParam(ctx.params, "session_id") orelse "";
@@ -1272,11 +1273,11 @@ fn dispatchSessionResume(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResu
         break :blk resolved;
     };
 
-    self.session.switchToWal(target_path) catch |err| switch (err) {
+    const res = self.session.switchToWalAndExportTranscriptJson(target_path, ctx.l0) catch |err| switch (err) {
+        error.SessionBusy => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_busy, "session is busy with an active turn"),
         error.SessionLocked => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.policy_denied, "session is locked by another process"),
         else => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, @errorName(err)),
     };
-    const res = try self.session.exportTranscriptJson(ctx.l0);
     defer ctx.l0.free(res);
     return rpcOk(ctx.l0, ctx.id, res);
 }
@@ -1343,10 +1344,12 @@ fn dispatchApprovalRespond(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchRe
         .approved_session => .approved_session,
         else => .denied,
     };
-    _ = self.session.resolveApproval(approval_id, ag_dec, note) catch {};
+    const session_resolved = self.session.resolveApproval(approval_id, ag_dec, note) catch |err| {
+        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.internal_error, @errorName(err));
+    };
     const res = try ctx.l0.print(
-        "{{\"approval_id\":{d},\"status\":\"{s}\",\"already_resolved\":{},\"resolved_seq\":{d}}}",
-        .{ approval_id, @tagName(resolved.status), resolved.already_resolved, resolved.resolved_seq },
+        "{{\"approval_id\":{d},\"status\":\"{s}\",\"already_resolved\":{},\"resolved_seq\":{d},\"session_resolved\":{}}}",
+        .{ approval_id, @tagName(resolved.status), resolved.already_resolved, resolved.resolved_seq, session_resolved },
     );
     defer ctx.l0.free(res);
     try self.hub.recordClientOp(ctx.client_op_id, res);
@@ -1361,9 +1364,11 @@ fn dispatchQuestionRespond(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchRe
     const cancelled = getBoolParam(ctx.params, "cancelled") orelse false;
     const raw_answer = getStringParam(ctx.params, "answer") orelse "";
     const effective_answer: []const u8 = if (cancelled) "[cancelled]" else raw_answer;
+    const session_resolved = self.session.resolveQuestion(qid, effective_answer) catch |err| {
+        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.internal_error, @errorName(err));
+    };
     try self.hub.recordQuestionAnswer(self.role, qid, effective_answer);
-    _ = self.session.resolveQuestion(qid, effective_answer) catch {};
-    const res = try ctx.l0.print("{{\"recorded\":true,\"cancelled\":{}}}", .{cancelled});
+    const res = try ctx.l0.print("{{\"recorded\":true,\"cancelled\":{},\"session_resolved\":{}}}", .{ cancelled, session_resolved });
     defer ctx.l0.free(res);
     try self.hub.recordClientOp(ctx.client_op_id, res);
     return rpcOk(ctx.l0, ctx.id, res);
@@ -1396,7 +1401,7 @@ fn dispatchSessionStateSet(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchRe
         return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "missing key");
     };
     const val = getStringParam(ctx.params, "value") orelse "null";
-    const req_gen: u32 = @intCast(getU64Param(ctx.params, "branch_generation") orelse self.session.branch_generation);
+    const req_gen: u32 = @intCast(getU64Param(ctx.params, "branch_generation") orelse self.session.getBranchGeneration());
     // 宿主注入命名空间（忽略客户端自报的 plugin_id）
     self.hub.setState(self.role, self.host_namespace, key, val, req_gen) catch |err| switch (err) {
         error.Forbidden => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.policy_denied, "state mutation forbidden"),
@@ -1428,31 +1433,9 @@ fn dispatchSessionStateGet(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchRe
 }
 
 fn dispatchConfigGet(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
-    var w: std.Io.Writer.Allocating = .init(ctx.l0);
-    defer w.deinit();
-    try w.writer.writeAll("{\"provider\":");
-    try std.json.Stringify.encodeJsonString(self.session.ext.config.active_provider, .{}, &w.writer);
-    try w.writer.writeAll(",\"model\":");
-    try std.json.Stringify.encodeJsonString(self.session.cfg.model, .{}, &w.writer);
-    try w.writer.writeAll(",\"endpoint\":");
-    try std.json.Stringify.encodeJsonString(self.session.cfg.endpoint_url, .{}, &w.writer);
-    try self.session.ext.config.writeRpcScalarFieldsJson(&w.writer, self.session.active_effort);
-    try w.writer.writeAll(",\"fields\":");
-    try self.session.ext.config.writeConfigDescriptorFieldsJson(&w.writer);
-    try w.writer.print(
-        ",\"context_window\":{d},\"max_steps_per_turn\":{d},\"max_tokens_output\":{d},\"supports_vision\":{},\"supports_reasoning\":{},\"branch_generation\":{d},\"unknown_calls\":",
-        .{
-            self.session.cfg.context_window,
-            self.session.cfg.max_steps_per_turn,
-            self.session.active_max_output_tokens,
-            self.session.active_supports_vision,
-            self.session.active_supports_reasoning,
-            self.session.branch_generation,
-        },
-    );
-    try writeJsonStringSlice(&w.writer, self.session.unknownCalls());
-    try w.writer.writeByte('}');
-    return rpcOk(ctx.l0, ctx.id, w.written());
+    const res = try self.session.exportConfigJson(ctx.l0);
+    defer ctx.l0.free(res);
+    return rpcOk(ctx.l0, ctx.id, res);
 }
 
 fn dispatchConfigSet(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
@@ -1470,7 +1453,7 @@ fn dispatchConfigSet(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
         error.PolicyLocked => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.policy_denied, "policy locked"),
         else => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, @errorName(err)),
     };
-    const red_val = (try self.session.ext.config.getAlloc(ctx.l0, key)) orelse try ctx.l0.dupe(u8, val);
+    const red_val = (try self.session.getConfigRedactedValueAlloc(ctx.l0, key)) orelse try ctx.l0.dupe(u8, val);
     defer ctx.l0.free(red_val);
     var w: std.Io.Writer.Allocating = .init(ctx.l0);
     defer w.deinit();
@@ -1486,7 +1469,7 @@ fn dispatchConfigExplain(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResu
     const key = getStringParam(ctx.params, "key") orelse {
         return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "missing key");
     };
-    const ex = (try self.session.ext.config.explainAlloc(ctx.l0, key)) orelse {
+    const ex = (try self.session.explainConfigAlloc(ctx.l0, key)) orelse {
         return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "unknown config key");
     };
     defer ctx.l0.free(ex.value);
@@ -1544,7 +1527,13 @@ fn dispatchProviderSet(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult
     self.session.upsertProvider(provider_id_opt, base_url, api_key, if (set_default) false else persist) catch |err| {
         return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, @errorName(err));
     };
-    const eff_id = if (provider_id_opt) |pid| std.mem.trim(u8, pid, " \t\r\n") else self.session.ext.config.active_provider;
+    var owned_active_prov: ?[]u8 = null;
+    defer if (owned_active_prov) |ap| ctx.l0.free(ap);
+    const eff_id = if (provider_id_opt) |pid| std.mem.trim(u8, pid, " \t\r\n") else blk: {
+        const ap = try self.session.getActiveProviderAlloc(ctx.l0);
+        owned_active_prov = ap;
+        break :blk ap;
+    };
     if (set_default and eff_id.len > 0) {
         self.session.selectProvider(eff_id, persist) catch |err| {
             return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, @errorName(err));
@@ -1653,7 +1642,13 @@ fn dispatchModelsRefresh(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResu
         return rpcErr(ctx.l0, ctx.id, RpcErrorCode.policy_denied, "observer cannot refresh models");
     }
     const provider_opt = getStringParam(ctx.params, "provider") orelse getStringParam(ctx.params, "id");
-    _ = self.session.refreshModelsForProvider(provider_opt) catch |err| {
+    const ttl_ms = getU64Param(ctx.params, "ttl_ms") orelse 0;
+    const force = getBoolParam(ctx.params, "force") orelse false;
+    _ = self.session.refreshModelsForProviderWithOptions(provider_opt, .{
+        .timeout_ms = 5_000,
+        .ttl_ms = ttl_ms,
+        .force = force,
+    }) catch |err| {
         return rpcErr(ctx.l0, ctx.id, RpcErrorCode.internal_error, @errorName(err));
     };
     const res_json = try self.session.listModelsJson(ctx.l0);
@@ -1715,16 +1710,22 @@ fn dispatchOutcomeReconcile(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchR
     if (!self.role.canMutate()) {
         return rpcErr(ctx.l0, ctx.id, RpcErrorCode.policy_denied, "observer cannot reconcile outcomes");
     }
+    if (self.session.isTurnActive()) {
+        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_busy, "session is busy with an active turn");
+    }
     const call_id = getStringParam(ctx.params, "call_id") orelse {
         return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "missing call_id");
     };
     const note = getStringParam(ctx.params, "note") orelse "";
-    const reconciled = try self.session.reconcileUnknownCall(call_id, note);
+    const reconciled = self.session.reconcileUnknownCall(call_id, note) catch |err| switch (err) {
+        error.SessionBusy => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_busy, "session is busy with an active turn"),
+        else => return err,
+    };
+    const rem_json = try self.session.exportUnknownCallsJson(ctx.l0);
+    defer ctx.l0.free(rem_json);
     var w: std.Io.Writer.Allocating = .init(ctx.l0);
     defer w.deinit();
-    try w.writer.print("{{\"ok\":true,\"reconciled\":{},\"remaining_unknown_calls\":", .{reconciled});
-    try writeJsonStringSlice(&w.writer, self.session.unknownCalls());
-    try w.writer.writeByte('}');
+    try w.writer.print("{{\"ok\":true,\"reconciled\":{},\"remaining_unknown_calls\":{s}}}", .{ reconciled, rem_json });
     try self.hub.recordClientOp(ctx.client_op_id, w.written());
     return rpcOk(ctx.l0, ctx.id, w.written());
 }
@@ -1733,8 +1734,12 @@ fn dispatchSessionCompact(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchRes
     if (!self.role.canMutate()) {
         return rpcErr(ctx.l0, ctx.id, RpcErrorCode.policy_denied, "observer cannot compact session");
     }
+    if (self.session.isTurnActive()) {
+        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_busy, "session is busy with an active turn");
+    }
     const focus = getStringParam(ctx.params, "focus") orelse "";
     const res = self.session.compactSession(focus) catch |err| switch (err) {
+        error.SessionBusy => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_busy, "session is busy with an active turn"),
         error.WalPoisoned, error.WalSyncFailed, error.DirSyncFailed => return err,
         else => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.internal_error, @errorName(err)),
     };
@@ -1801,7 +1806,13 @@ fn dispatchSessionContextStats(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispat
 }
 
 fn dispatchSessionTurns(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
-    const res = try self.session.exportTurnCheckpointsJson(ctx.l0);
+    if (self.session.isTurnActive()) {
+        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_busy, "session is busy with an active turn");
+    }
+    const res = self.session.exportTurnCheckpointsJson(ctx.l0) catch |err| switch (err) {
+        error.SessionBusy => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_busy, "session is busy with an active turn"),
+        else => return err,
+    };
     defer ctx.l0.free(res);
     return rpcOk(ctx.l0, ctx.id, res);
 }
@@ -1810,17 +1821,24 @@ fn dispatchSessionRewind(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResu
     if (!self.role.canMutate()) {
         return rpcErr(ctx.l0, ctx.id, RpcErrorCode.policy_denied, "observer cannot rewind session");
     }
+    if (self.session.isTurnActive()) {
+        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_busy, "session is busy with an active turn");
+    }
     if (getU64Param(ctx.params, "restore_seq")) |rseq| {
         if (rseq == 0) {
             return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "invalid restore_seq");
         }
         const res = self.session.restoreBranchToSeq(rseq) catch |err| switch (err) {
+            error.SessionBusy => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_busy, "session is busy with an active turn"),
             error.InvalidBranchTarget => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "branch snapshot not found"),
             else => return err,
         };
         self.hub.bumpBranchGeneration(res.new_branch_generation);
 
-        const msgs_json = try self.session.exportTranscriptMessagesJson(ctx.l0);
+        const msgs_json = self.session.exportTranscriptMessagesJson(ctx.l0) catch |err| switch (err) {
+            error.SessionBusy => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_busy, "session is busy with an active turn"),
+            else => return err,
+        };
         defer ctx.l0.free(msgs_json);
 
         var w: std.Io.Writer.Allocating = .init(ctx.l0);
@@ -1838,13 +1856,22 @@ fn dispatchSessionRewind(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResu
 
     const turn_idx: u32 = @intCast(getU64Param(ctx.params, "turn_idx") orelse 0);
     const restore_files = getBoolParam(ctx.params, "restore_files") orelse false;
-    if (!(try self.session.hasRewindEffect(turn_idx, restore_files))) {
+    const has_effect = self.session.hasRewindEffect(turn_idx, restore_files) catch |err| switch (err) {
+        error.SessionBusy => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_busy, "session is busy with an active turn"),
+    };
+    if (!has_effect) {
         return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "nothing to rewind after selected turn");
     }
-    const rw = try self.session.rewindToTurnWithFiles(turn_idx, restore_files);
+    const rw = self.session.rewindToTurnWithFiles(turn_idx, restore_files) catch |err| switch (err) {
+        error.SessionBusy => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_busy, "session is busy with an active turn"),
+        else => return err,
+    };
     self.hub.bumpBranchGeneration(rw.new_branch_generation);
 
-    const msgs_json = try self.session.exportTranscriptMessagesJson(ctx.l0);
+    const msgs_json = self.session.exportTranscriptMessagesJson(ctx.l0) catch |err| switch (err) {
+        error.SessionBusy => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_busy, "session is busy with an active turn"),
+        else => return err,
+    };
     defer ctx.l0.free(msgs_json);
 
     var w: std.Io.Writer.Allocating = .init(ctx.l0);
@@ -1888,6 +1915,117 @@ fn extractLooseRpcId(line: []const u8) i64 {
     return std.fmt.parseInt(i64, line[start..i], 10) catch 0;
 }
 
+const AsyncModelsRefreshCtx = struct {
+    io: std.Io,
+    l0: std.mem.Allocator,
+    session: *agent.Session,
+    hub: *SubscriptionHub,
+    out_file: std.Io.File,
+    write_mutex: *std.Io.Mutex,
+    stop_flag: *const std.atomic.Value(bool),
+    id: i64,
+    provider_opt: ?[]u8,
+    ttl_ms: u64,
+    force: bool,
+    client_op_id: []u8,
+};
+
+fn asyncModelsRefreshWorker(ctx: AsyncModelsRefreshCtx) void {
+    defer {
+        if (ctx.provider_opt) |p| ctx.l0.free(p);
+        if (ctx.client_op_id.len > 0) ctx.l0.free(ctx.client_op_id);
+    }
+
+    if (ctx.stop_flag.load(.acquire)) return;
+
+    _ = ctx.session.refreshModelsForProviderWithOptions(ctx.provider_opt, .{
+        .timeout_ms = 5_000,
+        .ttl_ms = ctx.ttl_ms,
+        .force = ctx.force,
+        .cancel_flag = ctx.stop_flag,
+    }) catch |err| {
+        if (ctx.stop_flag.load(.acquire)) return;
+        const err_frame = formatRpcError(ctx.l0, ctx.id, RpcErrorCode.internal_error, @errorName(err)) catch return;
+        defer ctx.l0.free(err_frame);
+        writeFrameLocked(ctx.io, ctx.out_file, ctx.write_mutex, err_frame) catch {};
+        return;
+    };
+
+    if (ctx.stop_flag.load(.acquire)) return;
+    const res_json = ctx.session.listModelsJson(ctx.l0) catch |err| {
+        if (ctx.stop_flag.load(.acquire)) return;
+        const err_frame = formatRpcError(ctx.l0, ctx.id, RpcErrorCode.internal_error, @errorName(err)) catch return;
+        defer ctx.l0.free(err_frame);
+        writeFrameLocked(ctx.io, ctx.out_file, ctx.write_mutex, err_frame) catch {};
+        return;
+    };
+    defer ctx.l0.free(res_json);
+
+    if (ctx.client_op_id.len > 0) {
+        ctx.hub.recordClientOp(ctx.client_op_id, res_json) catch {};
+    }
+    const ok_frame = formatRpcResult(ctx.l0, ctx.id, res_json) catch return;
+    defer ctx.l0.free(ok_frame);
+    if (ctx.stop_flag.load(.acquire)) return;
+    writeFrameLocked(ctx.io, ctx.out_file, ctx.write_mutex, ok_frame) catch {};
+}
+
+fn trySpawnAsyncModelsRefresh(
+    io: std.Io,
+    l0: std.mem.Allocator,
+    session: *agent.Session,
+    hub: *SubscriptionHub,
+    role: ClientRole,
+    out_file: std.Io.File,
+    write_mutex: *std.Io.Mutex,
+    stop_flag: *const std.atomic.Value(bool),
+    refresh_group: *std.Io.Group,
+    line: []const u8,
+) !bool {
+    if (!role.canMutate()) return false;
+    const parsed = std.json.parseFromSlice(std.json.Value, l0, line, .{ .ignore_unknown_fields = true }) catch return false;
+    defer parsed.deinit();
+    if (parsed.value != .object) return false;
+    const obj = parsed.value.object;
+    const method_str = if (obj.get("method")) |mv| if (mv == .string) mv.string else return false else return false;
+    if (!std.mem.eql(u8, method_str, "models/refresh")) return false;
+
+    const id: i64 = if (obj.get("id")) |iv| if (iv == .integer) iv.integer else 0 else 0;
+    const params_obj: ?std.json.ObjectMap = if (obj.get("params")) |pv| if (pv == .object) pv.object else null else null;
+    const client_op_raw = getStringParam(params_obj, "client_op_id") orelse "";
+    if (client_op_raw.len > 0) {
+        if (try hub.lookupClientOp(l0, client_op_raw)) |cached| {
+            l0.free(cached);
+            return false;
+        }
+    }
+
+    const prov_raw = getStringParam(params_obj, "provider") orelse getStringParam(params_obj, "id");
+    const ttl_ms = getU64Param(params_obj, "ttl_ms") orelse 0;
+    const force = getBoolParam(params_obj, "force") orelse false;
+
+    const prov_dup: ?[]u8 = if (prov_raw) |p| try l0.dupe(u8, p) else null;
+    errdefer if (prov_dup) |p| l0.free(p);
+    const op_dup: []u8 = if (client_op_raw.len > 0) try l0.dupe(u8, client_op_raw) else &.{};
+    errdefer if (op_dup.len > 0) l0.free(op_dup);
+
+    try refresh_group.concurrent(io, asyncModelsRefreshWorker, .{AsyncModelsRefreshCtx{
+        .io = io,
+        .l0 = l0,
+        .session = session,
+        .hub = hub,
+        .out_file = out_file,
+        .write_mutex = write_mutex,
+        .stop_flag = stop_flag,
+        .id = id,
+        .provider_opt = prov_dup,
+        .ttl_ms = ttl_ms,
+        .force = force,
+        .client_op_id = op_dup,
+    }});
+    return true;
+}
+
 fn serverReaderTask(
     io: std.Io,
     l0: std.mem.Allocator,
@@ -1899,8 +2037,10 @@ fn serverReaderTask(
     role: ClientRole,
     stop_flag: *std.atomic.Value(bool),
 ) void {
+    var refresh_group: std.Io.Group = .init;
     defer {
         stop_flag.store(true, .release);
+        refresh_group.cancel(io);
         session.pushCommand(.close) catch {};
     }
 
@@ -1925,6 +2065,9 @@ fn serverReaderTask(
             buf.shrinkRetainingCapacity(rem);
 
             if (copy.len == 0) continue;
+            if (trySpawnAsyncModelsRefresh(io, l0, session, hub, role, out_file, write_mutex, stop_flag, &refresh_group, copy) catch false) {
+                continue;
+            }
             const res = dispatcher.dispatchLine(l0, copy) catch |err| {
                 const err_frame = formatRpcError(l0, extractLooseRpcId(copy), RpcErrorCode.internal_error, @errorName(err)) catch return;
                 defer l0.free(err_frame);
@@ -2015,6 +2158,14 @@ fn serializeEventNotification(l0: std.mem.Allocator, ev: agent.Event) ![]u8 {
             try w.writer.print(",\"is_error\":{}", .{te.is_error});
             try w.writer.writeAll(",\"content\":");
             try std.json.Stringify.encodeJsonString(te.content, .{}, &w.writer);
+            if (te.duration_ms) |d| try w.writer.print(",\"duration_ms\":{d}", .{d});
+            if (te.exit_code) |c| try w.writer.print(",\"exit_code\":{d}", .{c});
+            if (te.output_truncated) try w.writer.writeAll(",\"output_truncated\":true");
+            if (te.output_total_lines) |n| try w.writer.print(",\"output_total_lines\":{d}", .{n});
+            if (te.display_json.len > 0) try w.writer.print(",\"display\":{s}", .{te.display_json});
+        },
+        .todo_updated => |tu| {
+            try w.writer.print(",\"items\":{s}", .{tu.items_json});
         },
         .approval_required => |ar| {
             try w.writer.print(",\"approval_id\":{d},\"is_escalation\":{},\"tool_name\":", .{ ar.approval_id, ar.is_escalation });
@@ -2023,6 +2174,7 @@ fn serializeEventNotification(l0: std.mem.Allocator, ev: agent.Event) ![]u8 {
             try std.json.Stringify.encodeJsonString(ar.args_summary, .{}, &w.writer);
             try w.writer.writeAll(",\"reason\":");
             try std.json.Stringify.encodeJsonString(ar.reason, .{}, &w.writer);
+            if (ar.preview_json.len > 0) try w.writer.print(",\"preview\":{s}", .{ar.preview_json});
         },
         .question_required => |qr| {
             try w.writer.writeAll(",\"question_id\":");
@@ -2415,6 +2567,10 @@ test "In-process Tracer Bullet: UnixSocketPair -> serve -> agent -> llm -> mock 
             std.mem.indexOf(u8, msg.raw_json, "ZBIT_TRACER_SECRET") != null)
         {
             saw_tool_end = true;
+            // Additive tool_end fields from the protocol contract are present on a real read.
+            try std.testing.expect(std.mem.indexOf(u8, msg.raw_json, "\"duration_ms\":") != null);
+            try std.testing.expect(std.mem.indexOf(u8, msg.raw_json, "\"output_total_lines\":1") != null);
+            try std.testing.expect(std.mem.indexOf(u8, msg.raw_json, "\"display\"") == null);
         }
         if (std.mem.indexOf(u8, msg.raw_json, "\"type\":\"text_delta\"") != null and
             std.mem.indexOf(u8, msg.raw_json, "Tracer OK") != null)
@@ -2560,6 +2716,8 @@ test "RPC provider/get, provider/set, models/refresh, models/list, model/select 
     defer gpa.free(cfg_get_out.response_json);
     try std.testing.expect(std.mem.indexOf(u8, cfg_get_out.response_json, "\"tui_theme\":\"light\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, cfg_get_out.response_json, "\"tui_view\":\"compact\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cfg_get_out.response_json, "\"tui_notify\":\"auto\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cfg_get_out.response_json, "\"version\":\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, cfg_get_out.response_json, "\"permission_mode\":") != null);
     try std.testing.expect(std.mem.indexOf(u8, cfg_get_out.response_json, "\"running_queue_mode\":") != null);
     try std.testing.expect(std.mem.indexOf(u8, cfg_get_out.response_json, "\"fields\":[") != null);
@@ -3023,4 +3181,414 @@ test "multi-provider RPC provider/upsert, provider/list, provider/select, provid
     const prem = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"provider/remove\",\"params\":{\"id\":\"deepseek\",\"persist\":false}}");
     defer gpa.free(prem.response_json);
     try std.testing.expect(std.mem.indexOf(u8, prem.response_json, "\"deepseek\"") == null);
+}
+
+test "serializeEventNotification emits tool_end extras, todo_updated and approval preview" {
+    const gpa = std.testing.allocator;
+    const te = try serializeEventNotification(gpa, .{ .seq = 1, .branch_generation = 0, .payload = .{ .tool_end = .{
+        .call_id = "c1",
+        .name = "bash",
+        .content = "ok",
+        .is_error = false,
+        .duration_ms = 12,
+        .exit_code = 0,
+        .output_truncated = true,
+        .output_total_lines = 3,
+        .display_json = "{\"kind\":\"todo\",\"items\":[]}",
+    } } });
+    defer gpa.free(te);
+    try std.testing.expect(std.mem.indexOf(u8, te, "\"duration_ms\":12") != null);
+    try std.testing.expect(std.mem.indexOf(u8, te, "\"exit_code\":0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, te, "\"output_truncated\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, te, "\"output_total_lines\":3") != null);
+    try std.testing.expect(std.mem.indexOf(u8, te, "\"display\":{\"kind\":\"todo\",\"items\":[]}") != null);
+
+    // Old-style event: none of the optional fields appear.
+    const plain = try serializeEventNotification(gpa, .{ .seq = 2, .branch_generation = 0, .payload = .{ .tool_end = .{
+        .call_id = "c2",
+        .name = "read",
+        .content = "x",
+        .is_error = false,
+    } } });
+    defer gpa.free(plain);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "duration_ms") == null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "\"display\"") == null);
+
+    const tu = try serializeEventNotification(gpa, .{ .seq = 3, .branch_generation = 0, .payload = .{ .todo_updated = .{
+        .items_json = "[{\"text\":\"x\",\"status\":\"pending\"}]",
+    } } });
+    defer gpa.free(tu);
+    try std.testing.expect(std.mem.indexOf(u8, tu, "\"type\":\"todo_updated\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tu, "\"items\":[{\"text\":\"x\",\"status\":\"pending\"}]") != null);
+
+    const ar = try serializeEventNotification(gpa, .{ .seq = 4, .branch_generation = 0, .payload = .{ .approval_required = .{
+        .approval_id = 9,
+        .tool_name = "bash",
+        .preview_json = "{\"kind\":\"command\",\"text\":\"ls -la\"}",
+    } } });
+    defer gpa.free(ar);
+    try std.testing.expect(std.mem.indexOf(u8, ar, "\"preview\":{\"kind\":\"command\",\"text\":\"ls -la\"}") != null);
+}
+
+test "P0-03 P0-05: session/compact and session/resume return session_busy during active approval without deadlocking RPC reader" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const ws = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "ws_busy" });
+    defer gpa.free(ws);
+    try std.Io.Dir.cwd().createDirPath(io, ws);
+
+    const listen_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var server = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const base_url = try gpa.print("http://127.0.0.1:{d}/v1", .{server.socket.address.getPort()});
+    defer gpa.free(base_url);
+
+    const out_path = try std.fs.path.join(gpa, &.{ ws, "out.txt" });
+    defer gpa.free(out_path);
+
+    const MockApprovalSse = struct {
+        io: std.Io,
+        gpa: std.mem.Allocator,
+        server: std.Io.net.Server,
+        out_path: []const u8,
+
+        fn serveTask(self: *@This()) void {
+            self.serve() catch {};
+        }
+
+        fn serve(self: *@This()) !void {
+            for (0..2) |req_idx| {
+                const stream = try self.server.accept(self.io);
+                defer stream.close(self.io);
+
+                var rbuf: [16 * 1024]u8 = undefined;
+                var r = stream.reader(self.io, &rbuf);
+                var wbuf: [4096]u8 = undefined;
+                var w = stream.writer(self.io, &wbuf);
+
+                var content_len: usize = 0;
+                while (try r.interface.takeDelimiter('\n')) |raw_line| {
+                    const line = std.mem.trimEnd(u8, raw_line, "\r");
+                    if (line.len == 0) break;
+                    if (std.ascii.startsWithIgnoreCase(line, "Content-Length:")) {
+                        const v = std.mem.trim(u8, line["Content-Length:".len..], " \t");
+                        content_len = std.fmt.parseInt(usize, v, 10) catch 0;
+                    }
+                }
+                if (content_len > 0) {
+                    const body = try self.gpa.alloc(u8, content_len);
+                    defer self.gpa.free(body);
+                    _ = try r.interface.readSliceAll(body);
+                }
+
+                var sse_body: std.Io.Writer.Allocating = .init(self.gpa);
+                defer sse_body.deinit();
+
+                if (req_idx == 0) {
+                    const args_inner = try std.json.Stringify.valueAlloc(self.gpa, .{ .path = self.out_path, .content = "hi" }, .{});
+                    defer self.gpa.free(args_inner);
+                    const args_escaped = try std.json.Stringify.valueAlloc(self.gpa, args_inner, .{});
+                    defer self.gpa.free(args_escaped);
+                    try sse_body.writer.print(
+                        "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"call_w_1\",\"function\":{{\"name\":\"write\",\"arguments\":{s}}}}}]}}}}]}}\n\n" ++
+                            "data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}]}}\n\n" ++
+                            "data: [DONE]\n\n",
+                        .{args_escaped},
+                    );
+                } else {
+                    try sse_body.writer.writeAll(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"approved ok\"}}]}\n\n" ++
+                            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n" ++
+                            "data: [DONE]\n\n",
+                    );
+                }
+
+                const payload = sse_body.written();
+                try w.interface.print(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                    .{ payload.len, payload },
+                );
+                try w.interface.flush();
+            }
+        }
+    };
+
+    var mock: MockApprovalSse = .{ .io = io, .gpa = gpa, .server = server, .out_path = out_path };
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try agent.ExtManager.load(gpa, io, ws, .{ .global_dir = ws });
+    defer ext.deinit();
+    try ext.config.setKey("permission_mode", "ask", .global);
+    var reg = try agent.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const session = try agent.Session.create(&allocs, io, .{
+        .endpoint_url = base_url,
+        .model = "mock-model",
+        .interactive_mode = true,
+    }, &ext, &reg);
+    defer session.deinit();
+
+    const pair = try net.UnixSocketPair.create();
+    var group: std.Io.Group = .init;
+    try group.concurrent(io, MockApprovalSse.serveTask, .{&mock});
+    try group.concurrent(io, sessionRunnerTask, .{session});
+    try group.concurrent(io, embeddedServerTask, .{ io, gpa, session, pair.server_fd });
+
+    var client = Client.connectFd(gpa, io, pair.client_fd);
+    defer client.deinit();
+
+    _ = try client.request("turn/send", "{\"prompt\":\"write out.txt\"}");
+
+    // Wait for approval_required while executeTurn holds state_op_mutex
+    var approval_id: u64 = 0;
+    while (approval_id == 0) {
+        const msg = (try client.pollMessage()) orelse return error.UnexpectedEof;
+        defer client.freeMessage(msg);
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, msg.raw_json, .{ .ignore_unknown_fields = true });
+        defer parsed.deinit();
+        if (parsed.value == .object) {
+            if (parsed.value.object.get("params")) |pv| if (pv == .object) {
+                if (pv.object.get("type")) |tv| if (tv == .string and std.mem.eql(u8, tv.string, "approval_required")) {
+                    if (pv.object.get("approval_id")) |av| if (av == .integer and av.integer >= 0) {
+                        approval_id = @intCast(av.integer);
+                    };
+                };
+            };
+        }
+    }
+
+    // While executeTurn is blocked waiting for approval, compact/resume must return session_busy (-32011) immediately
+    // and context_stats must succeed without deadlocking the RPC reader thread.
+    const id_compact = try client.request("session/compact", "{\"focus\":\"\"}");
+    const id_resume = try client.request("session/resume", "{\"session_id\":\"nonexistent\"}");
+    const id_stats = try client.request("session/context_stats", "{}");
+
+    var got_compact = false;
+    var got_resume = false;
+    var got_stats = false;
+    while (!got_compact or !got_resume or !got_stats) {
+        const msg = (try client.pollMessage()) orelse return error.UnexpectedEof;
+        defer client.freeMessage(msg);
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, msg.raw_json, .{ .ignore_unknown_fields = true });
+        defer parsed.deinit();
+        if (parsed.value != .object) continue;
+        const id_v = parsed.value.object.get("id") orelse continue;
+        if (id_v != .integer) continue;
+        const rid: u64 = @intCast(id_v.integer);
+        if (rid == id_compact) {
+            got_compact = true;
+            const err_obj = parsed.value.object.get("error").?.object;
+            try std.testing.expectEqual(@as(i64, RpcErrorCode.session_busy), err_obj.get("code").?.integer);
+        } else if (rid == id_resume) {
+            got_resume = true;
+            const err_obj = parsed.value.object.get("error").?.object;
+            try std.testing.expectEqual(@as(i64, RpcErrorCode.session_busy), err_obj.get("code").?.integer);
+        } else if (rid == id_stats) {
+            got_stats = true;
+            const res_obj = parsed.value.object.get("result").?.object;
+            try std.testing.expect(res_obj.get("context_window") != null);
+        }
+    }
+
+    // Now approval/resolve must still be processed promptly and unblock the turn
+    const app_params = try gpa.print("{{\"approval_id\":{d},\"decision\":\"allow_once\"}}", .{approval_id});
+    defer gpa.free(app_params);
+    const id_app = try client.request("approval/resolve", app_params);
+
+    var got_app = false;
+    var got_done = false;
+    while (!got_app or !got_done) {
+        const msg = (try client.pollMessage()) orelse return error.UnexpectedEof;
+        defer client.freeMessage(msg);
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, msg.raw_json, .{ .ignore_unknown_fields = true });
+        defer parsed.deinit();
+        if (parsed.value != .object) continue;
+        if (parsed.value.object.get("id")) |id_v| if (id_v == .integer and @as(u64, @intCast(id_v.integer)) == id_app) {
+            got_app = true;
+            const res_obj = parsed.value.object.get("result").?.object;
+            try std.testing.expect(res_obj.get("session_resolved").?.bool);
+        };
+        if (parsed.value.object.get("params")) |pv| if (pv == .object) {
+            if (pv.object.get("type")) |tv| if (tv == .string and std.mem.eql(u8, tv.string, "done")) {
+                got_done = true;
+                try std.testing.expect(pv.object.get("ok").?.bool);
+            };
+        };
+    }
+
+    _ = try client.request("session/close", "{}");
+    try group.await(io);
+}
+
+test "P1-12 P1-15: workspace/files reports has_more and approval/question resolve propagate session errors" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const ws = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "ws_p1_12" });
+    defer gpa.free(ws);
+    try std.Io.Dir.cwd().createDirPath(io, ws);
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws_p1_12/f1.zig", .data = "1\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws_p1_12/f2.zig", .data = "2\n" });
+
+    var allocs = mem_mod.Allocators.init(gpa);
+    var ext = try agent.ExtManager.load(gpa, io, ws, .{ .global_dir = ws });
+    defer ext.deinit();
+    var reg = try agent.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const session = try agent.Session.create(&allocs, io, .{ .endpoint_url = "http://127.0.0.1:1/v1" }, &ext, &reg);
+    defer session.deinit();
+
+    var hub = SubscriptionHub.init(gpa, io, 8);
+    defer hub.deinit();
+    var admin: RpcDispatcher = .{ .session = session, .hub = &hub, .role = .admin };
+
+    // P1-12: workspace/files has_more true vs false
+    const wf_trunc = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"workspace/files\",\"params\":{\"limit\":1}}");
+    defer gpa.free(wf_trunc.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, wf_trunc.response_json, "\"has_more\":true") != null);
+
+    const wf_full = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"workspace/files\",\"params\":{\"limit\":16}}");
+    defer gpa.free(wf_full.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, wf_full.response_json, "\"has_more\":false") != null);
+
+    // P1-15: propagate resolveApproval / resolveQuestion errors via RPC error response
+    var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+    session.interact_mutex.lockUncancelable(io);
+    session.pending_approval_id = 77;
+    session.pending_question_id = try gpa.dupe(u8, "q_err");
+    session.interact_mutex.unlock(io);
+
+    allocs.l0 = failing.allocator();
+    const err_app = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"approval/resolve\",\"params\":{\"approval_id\":77,\"decision\":\"deny\",\"note\":\"reason\"}}");
+    defer gpa.free(err_app.response_json);
+    const err_q = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"question/respond\",\"params\":{\"question_id\":\"q_err\",\"answer\":\"yes\"}}");
+    allocs.l0 = gpa;
+    defer gpa.free(err_q.response_json);
+
+    try std.testing.expect(std.mem.indexOf(u8, err_app.response_json, "\"error\":") != null);
+    try std.testing.expect(std.mem.indexOf(u8, err_app.response_json, "OutOfMemory") != null);
+    try std.testing.expect(std.mem.indexOf(u8, err_q.response_json, "\"error\":") != null);
+    try std.testing.expect(std.mem.indexOf(u8, err_q.response_json, "OutOfMemory") != null);
+
+    // Clear pending state cleanly
+    session.interact_mutex.lockUncancelable(io);
+    session.pending_approval_id = null;
+    gpa.free(session.pending_question_id);
+    session.pending_question_id = &.{};
+    session.interact_mutex.unlock(io);
+}
+
+test "P1-22: models/refresh runs off-reader without starving subsequent RPC requests and honors ttl_ms" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    const listen_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var server = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const base_url = try gpa.print("http://127.0.0.1:{d}/v1", .{server.socket.address.getPort()});
+    defer gpa.free(base_url);
+
+    const GatedModelsMock = struct {
+        io: std.Io,
+        server: std.Io.net.Server,
+        gate: std.atomic.Value(bool) = .init(false),
+        hits: std.atomic.Value(u32) = .init(0),
+
+        fn serveTask(self: *@This()) void {
+            self.serve() catch {};
+        }
+
+        fn serve(self: *@This()) !void {
+            const stream = try self.server.accept(self.io);
+            defer stream.close(self.io);
+            _ = self.hits.fetchAdd(1, .acq_rel);
+
+            var rbuf: [4096]u8 = undefined;
+            var r = stream.reader(self.io, &rbuf);
+            while (try r.interface.takeDelimiter('\n')) |raw_line| {
+                if (std.mem.trimEnd(u8, raw_line, "\r").len == 0) break;
+            }
+
+            var waited_ms: u32 = 0;
+            while (!self.gate.load(.acquire) and waited_ms < 2000) : (waited_ms += 5) {
+                try self.io.sleep(.fromMilliseconds(5), .awake);
+            }
+
+            const payload = "{\"object\":\"list\",\"data\":[{\"id\":\"gated-model\",\"context_length\":65536}]}";
+            var wbuf: [4096]u8 = undefined;
+            var w = stream.writer(self.io, &wbuf);
+            try w.interface.print(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                .{ payload.len, payload },
+            );
+            try w.interface.flush();
+        }
+    };
+
+    var mock: GatedModelsMock = .{ .io = io, .server = server };
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const ws = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "ws_p1_22" });
+    defer gpa.free(ws);
+    try std.Io.Dir.cwd().createDirPath(io, ws);
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try agent.ExtManager.load(gpa, io, ws, .{ .global_dir = ws });
+    defer ext.deinit();
+    var reg = try agent.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const session = try agent.Session.create(&allocs, io, .{ .endpoint_url = base_url }, &ext, &reg);
+    defer session.deinit();
+    try session.setProvider(base_url, null, false);
+
+    const pair = try net.UnixSocketPair.create();
+    var group: std.Io.Group = .init;
+    try group.concurrent(io, GatedModelsMock.serveTask, .{&mock});
+    try group.concurrent(io, sessionRunnerTask, .{session});
+    try group.concurrent(io, embeddedServerTask, .{ io, gpa, session, pair.server_fd });
+
+    var client = Client.connectFd(gpa, io, pair.client_fd);
+    defer client.deinit();
+
+    // Send slow models/refresh (id=1), then immediately send session/context_stats (id=2).
+    // id=2 MUST return before the mock gate is released!
+    const id_ref = try client.request("models/refresh", "{}");
+    const id_stats = try client.request("session/context_stats", "{}");
+
+    const msg_first = (try client.pollMessage()) orelse return error.UnexpectedEof;
+    defer client.freeMessage(msg_first);
+    const p_first = try std.json.parseFromSlice(std.json.Value, gpa, msg_first.raw_json, .{ .ignore_unknown_fields = true });
+    defer p_first.deinit();
+    try std.testing.expectEqual(@as(i64, @intCast(id_stats)), p_first.value.object.get("id").?.integer);
+
+    // Now unblock /v1/models and receive id=1
+    mock.gate.store(true, .release);
+    const msg_ref = (try client.pollMessage()) orelse return error.UnexpectedEof;
+    defer client.freeMessage(msg_ref);
+    const p_ref = try std.json.parseFromSlice(std.json.Value, gpa, msg_ref.raw_json, .{ .ignore_unknown_fields = true });
+    defer p_ref.deinit();
+    try std.testing.expectEqual(@as(i64, @intCast(id_ref)), p_ref.value.object.get("id").?.integer);
+    try std.testing.expect(std.mem.indexOf(u8, msg_ref.raw_json, "gated-model") != null);
+
+    // Subsequent models/refresh with ttl_ms=60000 hits cached catalog without hitting mock server again
+    const id_cached = try client.request("models/refresh", "{\"ttl_ms\":60000}");
+    const msg_cached = (try client.pollMessage()) orelse return error.UnexpectedEof;
+    defer client.freeMessage(msg_cached);
+    const p_cached = try std.json.parseFromSlice(std.json.Value, gpa, msg_cached.raw_json, .{ .ignore_unknown_fields = true });
+    defer p_cached.deinit();
+    try std.testing.expectEqual(@as(i64, @intCast(id_cached)), p_cached.value.object.get("id").?.integer);
+    try std.testing.expect(std.mem.indexOf(u8, msg_cached.raw_json, "gated-model") != null);
+    try std.testing.expectEqual(@as(u32, 1), mock.hits.load(.acquire));
+
+    _ = try client.request("session/close", "{}");
+    try group.await(io);
 }

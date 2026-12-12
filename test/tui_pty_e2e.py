@@ -8,7 +8,7 @@ Verifies:
 3. Legacy semicolon 24-bit SGR (;2;) output with zero colon SGR (:2:).
 4. `@` skill & file completion popup (`demo-skill`, `sample_notes.txt`).
 5. Mock OpenAI SSE turn with reasoning_content + real `bash` tool call + rich Markdown
-   (H1, bold, inline code, fenced zig card, aligned table) and default-collapsed thinking/tool + Ctrl+O cycling.
+   (H1, bold, inline code, fenced zig card, aligned table) and default-collapsed thinking/tool + Ctrl+O toggling the latest Activity group.
 6. Mouse wheel scrolling, `↑ scrolled` notice, and sticky scrolled user prompt header pinned at top.
 7. Multi-turn folding (`auto` folds Turn 1 across 3 turns, `Ctrl+T` -> `all` folds Turns 1 & 2).
 8. `Ctrl+P` grouped Config panel (`── Appearance ──`, `detail level`, `turn fold`) & `Esc` close.
@@ -564,6 +564,8 @@ def main() -> int:
         run_cli(["config", "set", "provider.base_url", f"http://127.0.0.1:{port}/v1"], ws_dir, env)
         run_cli(["config", "set", "provider.api_key", "test-key"], ws_dir, env)
         run_cli(["config", "set", "model", "mock-qwen4"], ws_dir, env)
+        # Default theme is `system` (no painted canvas); the dark-canvas assertions below need an explicit `dark`.
+        run_cli(["config", "set", "tui.theme", "dark"], ws_dir, env)
 
         cfg_out = run_cli(["config"], ws_dir, env)
         assert "tui.view" in cfg_out and "compact" in cfg_out, f"Missing tui.view in zbit config:\n{cfg_out}"
@@ -576,20 +578,22 @@ def main() -> int:
         pty_sess = PtySession(ws_dir, env, cols=80, rows=24)
         try:
             pty_sess.wait_for(
-                lambda s: "ctx " in s.row_text(23) and "cache " in s.row_text(23) and ">" in s.row_text(20),
+                lambda s: "ctx " in s.row_text(23) and "cache " in s.row_text(23) and " > " in s.row_text(21),
                 timeout=8.0,
                 desc="initial TUI frame",
             )
             assert "zbit · " not in pty_sess.screen.row_text(0), f"Top bar should be removed: {pty_sess.screen.row_text(0)}"
-            assert ">" in pty_sess.screen.row_text(20), f"Composer missing at row 20: {pty_sess.screen.row_text(20)}"
-            assert "────" in pty_sess.screen.row_text(19), f"Composer top divider missing at row 19: {pty_sess.screen.row_text(19)!r}"
-            assert "────" in pty_sess.screen.row_text(21), f"Composer bottom divider missing at row 21: {pty_sess.screen.row_text(21)!r}"
-            assert pty_sess.screen.row_text(18).strip() == "", f"Row 18 top gap not blank: {pty_sess.screen.row_text(18)!r}"
-            assert pty_sess.screen.row_text(22).strip() == "", f"Row 22 bottom gap not blank: {pty_sess.screen.row_text(22)!r}"
+            assert "────" in pty_sess.screen.row_text(20), f"Top composer border missing at row 20: {pty_sess.screen.row_text(20)!r}"
+            assert " > " in pty_sess.screen.row_text(21), f"Transparent 3-row composer missing at row 21: {pty_sess.screen.row_text(21)!r}"
+            assert "┃" not in pty_sess.screen.row_text(21), f"Triple vertical bars should be removed from composer: {pty_sess.screen.row_text(21)!r}"
+            assert "────" in pty_sess.screen.row_text(22), f"Bottom composer border missing at row 22: {pty_sess.screen.row_text(22)!r}"
+            assert "[ASK]" in pty_sess.screen.row_text(23), (
+                f"Permission badge missing in unified status bar at row 23: {pty_sess.screen.row_text(23)!r}"
+            )
 
-            # Verify legacy semicolon SGR (;2;), zero colon SGR (:2:), monochrome black canvas, and thick block cursor (DECSCUSR 1)
+            # Verify legacy semicolon SGR (;2;), zero colon SGR (:2:), Warm Obsidian dark canvas RGB, and thick block cursor (DECSCUSR 1)
             assert b";2;" in pty_sess.screen.raw_bytes, "Expected semicolon 24-bit SGR (;2;)"
-            assert b"48;2;15;15;16m" in pty_sess.screen.raw_bytes, "Expected dark canvas RGB background"
+            assert b"48;2;20;19;18m" in pty_sess.screen.raw_bytes, "Expected Warm Obsidian dark canvas RGB background"
             assert b":2:" not in pty_sess.screen.raw_bytes, "Forbidden colon SGR (:2:) emitted"
             assert b"\x1b[1 q" in pty_sess.screen.raw_bytes, "Expected DECSCUSR 1 thick blinking block cursor"
 
@@ -638,57 +642,93 @@ def main() -> int:
             for _ in range(5):
                 pty_sess.write(b"\x1b[<64;20;10M")
             pty_sess.wait_for(
-                lambda s: "↑ scrolled" in s.row_text(23) and "Turn #1" in s.row_text(0),
+                lambda s: "↑ scrolled" in s.row_text(23) and "◈ zbit" in s.row_text(0) and "Turn #1" in s.row_text(1),
                 timeout=5.0,
                 desc="sticky scrolled Turn #1 header and scroll indicator",
             )
-            assert "▎ ▸ check" in pty_sess.screen.row_text(0), f"Sticky row 0 missing prompt: {pty_sess.screen.row_text(0)}"
+            assert "▎ ▸ check" in pty_sess.screen.row_text(1), f"Sticky row 1 missing prompt: {pty_sess.screen.row_text(1)}"
 
-            # Scroll slightly more up to see top of Turn 1 reply (Markdown + folded thinking & tool)
+            # Scroll slightly more up to see top of Turn 1 reply (Markdown + OpenCode grouped activity block)
             for _ in range(7):
                 pty_sess.write(b"\x1b[<64;20;10M")
-            pty_sess.wait_for(lambda s: "▸ Activity · ran 1 cmd" in s.full_text() and "Mock Heading" in s.full_text(), timeout=5.0, desc="Mock Heading and Activity visible")
+            pty_sess.wait_for(lambda s: "▸ Used 2 Thought, Shell" in s.full_text() and "Mock Heading" in s.full_text(), timeout=5.0, desc="Mock Heading and grouped Thought/Shell activity visible")
             screen_t1 = pty_sess.screen.full_text()
             assert "▌ Mock Heading" in screen_t1
             assert "Paragraph with bold and code here." in screen_t1
             assert "这是test" in screen_t1
             assert "**bold**" not in screen_t1 and "**k**" not in screen_t1 and "`v`" not in screen_t1
-            assert "╭─ zig" in screen_t1
+            assert "╭─ zig" in screen_t1 and "1 line" in screen_t1
+            assert "╰───" in screen_t1
             assert "ColA │ ColB" in screen_t1
             assert "这是v" in screen_t1
             assert "─┼─" in screen_t1
-            assert "▸ Activity · ran 1 cmd · thought " in screen_t1
-            assert "tok" in screen_t1
+            assert "▸ Used 2 Thought, Shell" in screen_t1
+            assert "Activity" not in screen_t1 and "ran 1 cmd" not in screen_t1 and "[Ctrl+O]" not in screen_t1
             assert "secret thought line 1" not in screen_t1
             assert "L1" not in screen_t1
 
-            # 5. Ctrl+O is removed; symmetric mouse click expands & collapses Activity / tool cleanly with bash (cmd) target
+            # 5. Ctrl+O cycles global detail fold expanding group + nested children with continuous outer & inner rails
             pty_sess.write(b"\x0f")
-            pty_sess.drain(0.05)
-            assert "L1" not in pty_sess.screen.full_text(), "Ctrl+O should no longer toggle view/outputs"
-
-            act_row = next(r for r in range(24) if "▸ Activity · ran 1 cmd" in pty_sess.screen.row_text(r))
-            pty_sess.write(f"\x1b[<0;6;{act_row + 1}M\x1b[<0;6;{act_row + 1}m".encode("ascii"))
             pty_sess.wait_for(
-                lambda s: "▾ Activity" in s.full_text() and "bash (" in s.full_text(),
+                lambda s: "╭ ▾ Used 2 Thought, Shell" in s.full_text()
+                and "▾ ◇ Thought" in s.full_text()
+                and "secret thought line 1" in s.full_text()
+                and "▾ ⌘ bash" in s.full_text()
+                and "│   │   L1" in s.full_text(),
                 timeout=5.0,
-                desc="Click expands ▾ Activity and shows bash (cmd)",
+                desc="Ctrl+O expands grouped activity & nested children with continuous rails",
+            )
+            pty_sess.write(b"\x0f")
+            pty_sess.wait_for(
+                lambda s: "▸ Used 2 Thought, Shell" in s.full_text()
+                and "secret thought line 1" not in s.full_text()
+                and "│   │   L1" not in s.full_text(),
+                timeout=5.0,
+                desc="Ctrl+O collapses grouped details",
             )
 
-            tool_row = next(r for r in range(24) if "bash (" in pty_sess.screen.row_text(r))
-            pty_sess.write(f"\x1b[<0;6;{tool_row + 1}M\x1b[<0;6;{tool_row + 1}m".encode("ascii"))
+            grp_row = next(r for r in range(24) if "▸ Used 2 Thought, Shell" in pty_sess.screen.row_text(r))
+            pty_sess.write(f"\x1b[<0;6;{grp_row + 1}M\x1b[<0;6;{grp_row + 1}m".encode("ascii"))
             pty_sess.wait_for(
-                lambda s: "▾ ✓ bash (" in s.full_text() and "L1" in s.full_text() and "L5" in s.full_text(),
+                lambda s: "╭ ▾ Used 2 Thought, Shell" in s.full_text() and "▸ ◇ Thought" in s.full_text() and "▸ ⌘ bash" in s.full_text(),
                 timeout=5.0,
-                desc="Click expands tool output and flips to ▾",
+                desc="Click expands group revealing child Thinking & bash headers",
             )
 
-            act_exp_row = next(r for r in range(24) if "▾ Activity" in pty_sess.screen.row_text(r))
-            pty_sess.write(f"\x1b[<0;6;{act_exp_row + 1}M\x1b[<0;6;{act_exp_row + 1}m".encode("ascii"))
+            think_row = next(r for r in range(24) if "▸ ◇ Thought" in pty_sess.screen.row_text(r))
+            pty_sess.write(f"\x1b[<0;8;{think_row + 1}M\x1b[<0;8;{think_row + 1}m".encode("ascii"))
             pty_sess.wait_for(
-                lambda s: "▸ Activity · ran 1 cmd" in s.full_text() and "L1" not in s.full_text(),
+                lambda s: "▾ ◇ Thought" in s.full_text()
+                and "secret thought line 1" in s.full_text()
+                and "▎" not in s.row_text(think_row + 1),
                 timeout=5.0,
-                desc="Click ▾ Activity collapses symmetrically",
+                desc="Click expands ◇ Thought inside group in 1 click",
+            )
+            pty_sess.write(f"\x1b[<0;8;{think_row + 1}M\x1b[<0;8;{think_row + 1}m".encode("ascii"))
+            pty_sess.wait_for(
+                lambda s: "▸ ◇ Thought" in s.full_text() and "secret thought line 1" not in s.full_text(),
+                timeout=5.0,
+                desc="Second click collapses ◇ Thought symmetrically",
+            )
+
+            tool_row = next(r for r in range(24) if "▸ ⌘ bash" in pty_sess.screen.row_text(r))
+            pty_sess.write(f"\x1b[<0;8;{tool_row + 1}M\x1b[<0;8;{tool_row + 1}m".encode("ascii"))
+            pty_sess.wait_for(
+                lambda s: "▾ ⌘ bash" in s.full_text() and "│   │   L1" in s.full_text() and "╰   ╰   L5" in s.full_text(),
+                timeout=5.0,
+                desc="Click expands tool output inside group with continuous outer+inner rails",
+            )
+            pty_sess.write(f"\x1b[<0;8;{tool_row + 1}M\x1b[<0;8;{tool_row + 1}m".encode("ascii"))
+            pty_sess.wait_for(
+                lambda s: "▸ ⌘ bash" in s.full_text() and "│   │   L1" not in s.full_text(),
+                timeout=5.0,
+                desc="Second click collapses tool output symmetrically",
+            )
+            pty_sess.write(f"\x1b[<0;6;{grp_row + 1}M\x1b[<0;6;{grp_row + 1}m".encode("ascii"))
+            pty_sess.wait_for(
+                lambda s: "▸ Used 2 Thought, Shell" in s.full_text(),
+                timeout=5.0,
+                desc="Click collapses group header symmetrically",
             )
 
             # Scroll back to bottom, submit Turn 2 & Turn 3 -> verify multi-turn fold & Ctrl+T
@@ -717,7 +757,7 @@ def main() -> int:
             for _ in range(7):
                 pty_sess.write(b"\x1b[B")
             pty_sess.wait_for(
-                lambda s: "── Appearance ──" in s.full_text() and "view" in s.full_text() and "compact (" in s.full_text(),
+                lambda s: "▎ Appearance" in s.full_text() and "view" in s.full_text() and "compact (" in s.full_text(),
                 timeout=5.0,
                 desc="Appearance group in Config panel",
             )
@@ -730,17 +770,51 @@ def main() -> int:
                 pty_sess.proc.kill()
             raise RuntimeError(f"PTY Session 1 failed ({exc}); mock reqs={mock_state.reqs}") from exc
 
-        # 7. Light theme persistence across restart
+        # 7. `/theme ` live unconfirmed preview (with code block preview + Esc revert) + Light theme persistence across restart
+        pty_theme_prev = PtySession(ws_dir, env, cols=80, rows=24)
+        try:
+            pty_theme_prev.wait_for(
+                lambda s: "ctx " in s.row_text(23) and " > " in s.row_text(21),
+                timeout=8.0,
+                desc="dark theme ready for /theme live preview",
+            )
+            pty_theme_prev.screen.raw_bytes.clear()
+            pty_theme_prev.write(b"/theme ")
+            pty_theme_prev.wait_for(
+                lambda s: "Themes" in s.full_text() and "const theme" in s.full_text(),
+                timeout=5.0,
+                desc="/theme popup with code preview",
+            )
+            pty_theme_prev.write(b"\x1b[B")  # Down -> preview `light` live
+            pty_theme_prev.wait_for(
+                lambda s: b"48;2;245;242;235m" in s.raw_bytes,
+                timeout=5.0,
+                desc="/theme live preview switches to light RGB",
+            )
+            pty_theme_prev.screen.raw_bytes.clear()
+            pty_theme_prev.write(b"\x1b")  # Esc -> revert without saving
+            pty_theme_prev.wait_for(
+                lambda s: b"48;2;20;19;18m" in s.raw_bytes and "const theme" not in s.full_text(),
+                timeout=5.0,
+                desc="Esc reverts theme preview back to dark",
+            )
+            pty_theme_prev.write(b"\x01\x0b")
+            pty_theme_prev.close_and_assert_clean()
+        except Exception:
+            if pty_theme_prev.proc.poll() is None:
+                pty_theme_prev.proc.kill()
+            raise
+
         run_cli(["config", "set", "tui.theme", "light"], ws_dir, env)
         pty_light = PtySession(ws_dir, env, cols=80, rows=24)
         try:
             pty_light.wait_for(
-                lambda s: "ctx " in s.row_text(23) and ">" in s.row_text(20),
+                lambda s: "ctx " in s.row_text(23) and " > " in s.row_text(21),
                 timeout=8.0,
                 desc="light theme TUI frame",
             )
             assert "zbit · " not in pty_light.screen.row_text(0), f"Top bar should be removed in light theme: {pty_light.screen.row_text(0)}"
-            assert b"48;2;255;255;255m" in pty_light.screen.raw_bytes, "Expected light canvas RGB background"
+            assert b"48;2;245;242;235m" in pty_light.screen.raw_bytes, "Expected Alabaster Ink light canvas RGB background"
             assert b":2:" not in pty_light.screen.raw_bytes, "Forbidden colon SGR (:2:) emitted in light mode"
             pty_light.close_and_assert_clean()
         except Exception:
@@ -755,16 +829,23 @@ def main() -> int:
         pty_resume = PtySession(ws_dir, env, cols=80, rows=24)
         try:
             pty_resume.wait_for(
-                lambda s: "ctx " in s.row_text(23) and ">" in s.row_text(20),
+                lambda s: "ctx " in s.row_text(23) and " > " in s.row_text(21),
                 timeout=8.0,
                 desc="Session 3 initial TUI frame",
             )
+            # Fresh session starts with empty session-scoped Up-arrow history (no cross-session bleed)
+            pty_resume.write(b"\x1b[A")
+            pty_resume.drain(0.1)
+            assert "third prompt" not in pty_resume.screen.row_text(21), (
+                f"Fresh session must not inherit unrelated previous session history: {pty_resume.screen.row_text(21)!r}"
+            )
+
             pty_resume.write(b"/resume ")
             pty_resume.wait_for(
                 lambda s: "check @demo-skill please" in s.full_text()
                 and "1/1" in s.full_text()
-                and "s_" not in s.row_text(17)
-                and re.search(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}", s.row_text(17)) is not None,
+                and "s_" not in s.row_text(18)
+                and re.search(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}", s.row_text(18)) is not None,
                 timeout=5.0,
                 desc="/resume workspace history picker",
             )
@@ -774,6 +855,28 @@ def main() -> int:
                 timeout=8.0,
                 desc="/resume transcript restored",
             )
+
+            # After /resume, Up arrow recalls every turn of the resumed session in reverse chronological order
+            pty_resume.write(b"\x1b[A")
+            pty_resume.wait_for(
+                lambda s: "third prompt" in s.row_text(21),
+                timeout=5.0,
+                desc="/resume restores Turn 3 prompt into Up history",
+            )
+            pty_resume.write(b"\x1b[A")
+            pty_resume.wait_for(
+                lambda s: "second prompt" in s.row_text(21),
+                timeout=5.0,
+                desc="/resume restores Turn 2 prompt into Up history",
+            )
+            pty_resume.write(b"\x1b[A")
+            pty_resume.wait_for(
+                lambda s: "check @demo-skill please" in s.row_text(21),
+                timeout=5.0,
+                desc="/resume restores Turn 1 prompt into Up history",
+            )
+            pty_resume.write(b"\x01\x0b")
+            pty_resume.drain(0.05)
 
             # 9. End-to-end Rewind panel via /rewind: pick Turn 2, truncate Turn 3, prefill composer
             pty_resume.write(b"/rewind\r")
@@ -788,13 +891,21 @@ def main() -> int:
             pty_resume.write(b"\r")
             pty_resume.wait_for(
                 lambda s: "rewound to turn 2" in s.full_text()
-                and "third prompt" in s.row_text(20)
+                and "third prompt" in s.row_text(21)
                 and "Reply three body" not in s.full_text()
                 and "Reply two body" in s.full_text(),
                 timeout=8.0,
                 desc="Rewind to turn 2 truncates timeline and prefills composer",
             )
-            pty_resume.write(b"\x03")  # clear prefilled composer before clean double-Ctrl+C exit
+            pty_resume.write(b"\x03")  # clear prefilled composer, then verify Up arrow now recalls Turn 2 (Turn 3 trimmed!)
+            pty_resume.drain(0.05)
+            pty_resume.write(b"\x1b[A")
+            pty_resume.wait_for(
+                lambda s: "second prompt" in s.row_text(21),
+                timeout=5.0,
+                desc="After /rewind to turn 2, Up recalls Turn 2 prompt cleanly",
+            )
+            pty_resume.write(b"\x03")
             pty_resume.drain(0.1)
             pty_resume.close_and_assert_clean()
         except Exception:

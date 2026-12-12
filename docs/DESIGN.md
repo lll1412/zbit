@@ -1317,3 +1317,82 @@ cd /home/l/AI/apps/zbit
   - `src/tui.zig` 拆分为 `src/tui/{theme,markdown,composer,state,rpc,layout,input,render,tests}.zig` 9 个无环子模块，由 `check_arch.zig`（升级至 `std.zig.Ast.parse` + `src/` 递归遍历 `19` 模块）机械守护。
 - **第 4 波实测体积与性能**：
   - `ReleaseFast`（默认 strip）`zig-out/bin/zbit` 由 `3,046,656` 字节降至 **`3,029,888` 字节**（`2.89 MiB`，`.text = 0x266803` B，`.rodata = 0x06ab7a` B），所有零分配/高频热路径零退化，刷新结果见 [bench/BASELINE_REPORT.md](../bench/BASELINE_REPORT.md) 与 [bench/FX_COMPARISON.md](../bench/FX_COMPARISON.md)。
+
+### 10.10 协议增量：工具展示数据、待办事件与审批预览（TUI UX 整改，`src/tools.zig` + `src/agent.zig` + `src/serve.zig` + `src/ext.zig`）
+
+全部为**可选追加字段**，旧客户端与旧 fixture 不受影响；展示数据**不写入 WAL**，resume/回放时缺失，TUI 回退到原渲染。
+
+- `tool_end` 新增可选字段：`duration_ms`、`exit_code`（仅 bash）、`output_truncated`、`output_total_lines`，以及 `display`：
+  - diff（edit/write）：`{"kind":"diff","path","new_file","added","removed","truncated","hunks":[{"old_start","old_lines","new_start","new_lines","lines":[{"op":" |-|+","text"}]}]}`，行级 LCS（公共前后缀裁剪 + DP，超大中段退化为整体替换），每 hunk 3 行上下文，总计至多 400 行（超出置 `truncated`）；文本去掉行尾 `\r`/`\n`；含 NUL 或非 UTF-8 的文件无 `display`。
+  - todo：`{"kind":"todo","items":[{"text","status":"pending|in_progress|done"}]}`。
+- 新广播事件 `{"type":"todo_updated","items":[...]}`，每次 todo 工具成功后发出。
+- `approval_required` 新增可选 `preview`：与 diff 同形（针对当前文件**内存计算，不写盘**），bash 为 `{"kind":"command","text":完整命令}`；同样 400 行上限。
+- 配置：`tui.theme` 增加 `system` 且为默认；新增 `tui.notify = auto|osc9|bell|off`（默认 auto，`config/get.tui_notify`）；`config/get.version` 暴露构建版本（`ext.ZBIT_VERSION`，`main.ZBIT_VERSION` 同源）。
+- 说明：diff 展示去掉行尾 `\r`，纯 LF↔CRLF 转换会显示为内容相同的 -/+ 行；预览仅对 <4MiB 的普通文件（或不存在的新文件）生成，否则省略 `preview`。
+
+### 10.11 ADR-9：TUI UX 整改（A 交互/呈现 + B 协议联动，`src/tui/*` + §10.10）
+
+**A 组（TUI）**：
+- A1/A2/A3 折叠与工具行：`Ctrl+O` 切换最新 Activity 组；`Alt+↑/↓` 进入块焦点模式（选中背景 + `▌` 标记，`Enter`/`Space` 折叠，`Esc` 或任意可打印键退出，视口跟随），鼠标点击折叠保留。工具行 `<glyph> <tool> <target> [· +A −R] [· exit N] · <dur>`（◐ ✓ ✗ ⊘）；展开输出上限 10 行（bash 取最后 10 行，`… N more lines`，焦点上 `Enter` 展开全部）；edit/write 内联 diff（统一视图，≤40 行）。Thinking：进行中 `◐ Thinking · 3.2s` + 单行预览，完成 `◇ Thought · 12.0s · ~840 tok` 默认折叠。视图模式：compact=每轮一行 Activity 摘要；normal=逐工具行、输出折叠；verbose=逐工具行且展开受限输出。正文换行上限 110 列（代码块/表格/diff 可用全宽）。
+- A4 欢迎屏（仅空 transcript）：版本、模型、cwd、权限模式、≤3 个近期会话（提示 `/resume`）、3 条 tips。
+- A5 大粘贴（>10 行或 >1000 字节）折叠为原子标记 `[paste #N +L lines]` / `[paste #N C chars]`，光标/退格/删除按整体处理，提交与历史中展开为原文。
+- A6 `Ctrl+G` 用 `$VISUAL`/`$EDITOR`（回退 vi）编辑草稿；挂起/恢复 vaxis（含鼠标、粘贴、kitty、焦点上报）。
+- A7 通知：`tui.notify = auto|osc9|bell|off`，启用 CSI ?1004 焦点上报，仅在终端失焦时于回合结束/approval/question/错误时发送（auto=OSC 9+BEL）。
+- A8 `Ctrl+P` 配置面板：model/provider 行不再随 ←/→ 变化，`Enter` 打开选择器；所有修改给出明确提示（`shimmer: off`、`model → <id>`、`view: verbose`）。
+- A9 `system` 主题（默认）：OSC 11 查询背景（超时回退 dark）选 light/dark 调色板，不绘制显式画布背景，前景/背景对比度 ≥4.5:1；显式 `dark`/`light` 不变。
+- A10 `Alt+Enter`：运行中且 composer 非空时以非默认队列模式发送（steer↔follow_up），否则仍为换行；运行中 `Esc` 中断并把仍排队的 follow_up 放回 composer（草稿在前，空行连接）；`Ctrl+Q` 队列编辑保留。
+- A11 窄宽适配：面板页脚、弹窗、提示按宽度降级。
+
+**B 组（协议联动）**：B1 `tool_end` 增补 duration/exit/output 统计与 `display`；B2 审批面板显示 diff/完整命令预览，`t` 切换 unified/split（≥120 列默认 split），`f` 全屏预览（↑↓/PgUp/PgDn 滚动，`Esc`/`f` 退出），y/a/n/d/Enter/Esc 不变（`src/tui/diff.zig` 负责布局与词级高亮）；B3 `todo_updated` 事件 → composer 上方 pill 行 `☐ d/t · 当前项` + `⧗ N queued · Ctrl+Q`（按宽度降级）及 `Ctrl+P` 状态页 `── Plan ──`。协议字段见 §10.10。
+
+新增模块 `tui/diff.zig`、`tui/chrome.zig`、`tui/chrome_data.zig`、`tui/chrome_tests.zig` 已登记于 `check_arch.zig` 与 `AGENTS.md`；tui/* 仍不得导入 agent/llm/tools/ext/store/net。
+
+### 10.12 ADR-10：Cold Cyber 视觉重塑与宽屏交互升级（`src/tui/*` + `src/ext.zig` + `src/tools.zig`）
+
+在 ADR-9（§10.11）全部功能与协议基线之上，进一步引入 Cold Cyber（深海蓝黑 + 电光紫/青）视觉体系与宽屏结构化布局：
+
+1. **7 套主题与实时预览（`src/tui/theme.zig` + `src/ext.zig` + `src/tui/{state,input,render}.zig`）**：
+   - `TuiTheme` / `ThemeMode` 扩展为 7 套主题：`system`（默认，OSC 11 探测终端背景并派生对比度 ≥4.5:1 调色板）、`dark`（Cyber Midnight `#0B0E14`）、`light`（Cyber Alabaster `#F4F6FB`）、`tokyonight`、`catppuccin`、`gruvbox`、`nord`，并保留 `no_color`（`NO_COLOR=1`）；
+   - 新增语义色槽：`bg_card_header`、`accent_alt`、`border_focus`、软底色（`bg_ok_soft`/`bg_warn_soft`/`bg_err_soft`/`bg_accent_soft`）、diff 底色与词级高亮（`bg_diff_add`/`bg_diff_del`/`bg_diff_add_word`/`bg_diff_del_word`）、思考档位色（`effort_off/low/med/high/xhigh`）以及 `gradientRgb` / `effortColor` / `permColor` / `permSoftBg` 辅助函数；
+   - `Ctrl+P` 配置面板打开主题选择器或在该行按 `←`/`→` 时实时更新 `state.theme_mode` 预览，`Esc`/`Ctrl+P` 取消回退原主题，`Enter` 确认后通过 `config/set` 持久化。
+2. **欢迎屏与宽屏可折叠右侧边栏（`src/tui/chrome.zig` + `src/tui/sidebar.zig` + `src/tui/chrome_data.zig`）**：
+   - 欢迎屏改为居中布局：5 行水平真彩渐变 `ZBIT` 块状字标 + `[v0.2.0]` 徽章 + 宽屏双栏圆角 Bento 卡片（`◈ Workspace` 与 `◷ Recent & Keys` 按键芯片），窄屏（`<76` 列）堆叠与矮屏（`<18` 行）单行紧凑降级；
+   - 新增 `src/tui/sidebar.zig`（第 24 个注册模块，已登记于 `check_arch.zig` 与 `AGENTS.md`）：终端 `>= 120` 列且未隐藏时自动展示右侧边栏（120–149 列宽 `30`，`>=150` 列宽 `34`），`Ctrl+B` 随时切换显隐；含 `MODEL & CONTEXT`（思考点阵、权限徽章、16 格 Context 与 KV Cache 进度条）、`PLAN`（实时待办清单 + 进度条）、`FILES CHANGED`（由 `tool_end` diff 记录的最多 16 个文件累计 `+A −R`）、`QUEUE & JOBS` 与底部快捷键；
+   - 存在对话记录时主区顶部固定 1 行 Session Header Bar（`◈ zbit` + 工作区 + 模型 + `[Ctrl+B]` / `Turn #N`），滚屏粘滞用户轮次头锚定于第 1 行；边栏隐藏时输入框上方渲染着色 Pill 行（`[ ☑ d/t · 当前任务 ]` / `[ ⧗ N queued · Ctrl+Q ]`）。
+3. **状态感知输入框卡片与底栏（`src/tui/render.zig`）**：
+   - `renderComposerCard` 尊重主区宽度 `main_w`，以 `bg_card` 衬底、按 `effortColor`（运行态脉冲 `accent`/`accent_alt`）着色的加粗左竖线 `┃`、焦点变色顶边线及 `bg_card_header` 底行元信息栏（权限徽章、思考点阵、窄/无边栏时显示模型短名、上下文动态快捷键提示）重构输入区；
+   - `collectComposerSpans` 内联高亮 `[paste #N ...]`（`bg_accent_soft` + `accent_alt` 粗体）、`@ref`（`link` 粗体）与首行 `/cmd`（`accent` 粗体），同时保持水平滚动与多字节字符下的硬件光标列精确对齐；
+   - `renderStatusBar` 运行时显示盲文动画指示器、4 格迷你上下文进度条（`▓░░░ 24%`）、`cache %` 与 `tok/s`，继续按 `planStatusBar` 在 `>=40` 列零重叠降级。
+4. **对话时间线、Diff 与弹窗统一升级（`src/tui/{diff,markdown,layout,render}.zig`）**：
+   - 用户气泡改用 `bg_card` 块 + `┃` `accent` 竖线 + 右对齐 `bg_card_header` `Turn #N` 徽章；工具执行卡采用状态软底色（`bg_accent_soft`/`bg_ok_soft`/`bg_err_soft`）、语义图标（`⌘`/`▤`/`✎`/`✚`/`⌕`/`☑`/`⚙`）、`+A −R` / `exit N` 徽章、右对齐耗时与展开内容左侧 `│` 树形线；Activity 栏升级为 `▸ ◈ Activity`（最新轮附 `[Ctrl+O]` 提示）；实时 Thinking 使用盲文帧旋转动画；Markdown 升级 H1/H2、引用块、带行号槽（` 1 │ `）与顶/底框的代码卡片，以及斑马纹表格；
+   - `src/tui/diff.zig` 升级为 `bg_diff_add`/`bg_diff_del` 整行软底色、paired 行 `bg_diff_add_word`/`bg_diff_del_word` 词级高亮、`│` 分割槽与 `bg_card_header` hunk/文件头栏；
+   - `Ctrl+P` 弹窗（`border_focus` 圆角框、反转高亮 Tab 胶囊、语义值着色、Context 16 格进度条、Status/Jobs 状态徽章、`>=96` 列双栏按键芯片 Help 页）、`/`/`@` 补全框（分类胶囊与匹配子串粗体高亮）与 Approval/Question/Rewind 模态框统一使用 `bg_card_header` 标题条、语义边框与 `top_hdr_rows` 避让，防止全屏预览遮挡顶部会话栏。
+5. **工具字段兼容修复（`src/tools.zig`）**：`executeTodo` 在读取每条待办名称时在 `"title"`、`"content"` 之后补充 `"text"` 兜底，避免部分模型传 `{"text": ...}` 时显示为 `untitled`。
+6. **去霓虹化精修（Swiss Machined Graphite 调色体系）**：将默认 `dark`（`#111214`/`#16181B`/`#1C1F23`）、`light`（`#F7F7F6`/`#EFEFED`/`#FFFFFF`）与 `system` 调色板收敛为「90% 中性石墨/白灰阶 + 10% 单一低饱和冷钢蓝信号（`#6E95BE` / `#345E8C`）」，移除紫青霓虹渐变、紫色聚焦边框与全行彩色工具底色；`Ctrl+P` 激活 Tab 改为高对比单色反转胶囊（`ThemeTokens.activeTabStyle`），仅高危权限 `full-access`、错误行与 Diff 增删保留语义底色，思考强度轨道改为灰度明暗递进。
+7. **即时反馈、全宽贴合底栏、零重复与实时折叠头**：
+   - `sendPromptRpc` 提交即激活 `ticker_active` 与 `immediate_render_needed`，`rebuildTailRows` 在收到首个 SSE token 前即刻呈现脉冲动画行 `◐ Working · 0.xs`；
+   - 输入区与顶部交互弹窗/条带占满主区全宽（`x=0, width=main_w`）并移除内嵌元信息条与底部空行，紧贴唯一底部状态栏；
+   - 信息零重复分区：模型/上下文遥测在宽屏下仅驻留右侧边栏，思考档位/权限与操作按键提示在底栏，顶栏仅保留工作区与（边栏隐藏时的）`[Ctrl+B] sidebar`；
+   - 移除折叠头 `Activity` / `◈ Activity` 前缀，折叠块进行中直接展示最新正在执行的命令（`⌘ bash ...`）或最新思考片段（`Thinking · ... — ...`），仅当整块彻底完毕后才收敛为 `▸ ran ...` / `✕ ...` 汇总行。
+8. **去边框色阶层级、阴影景深与克制呼吸/流光微动效**：
+   - 新增 `ThemeTokens.bg_shadow` 与 `breatheColor`：移除欢迎页 Bento 卡片、右侧边栏分隔墙、代码块头尾框线、输入框静态顶线、`/`/`@` 补全框及 `Ctrl+P` 面板的装饰性框线，改用 `bg_canvas` → `bg_surface` → `bg_card` → `bg_card_header` 色阶与 `bg_shadow` 投影表达层级，仅在 Approval / Question / Rewind 强调性模态框保留圆角边框；
+   - 折叠块（含独立 Thinking 折叠头与展开 `.thinking_line`）统一置于 `bg_surface` 色带并带 `▎` 引导边与最新轮 `[Ctrl+O]` 提示，同时修复 `has_pending_thinking` 在换行后 `line_buf` 为空时漏判问题；
+   - 运行态引入克制微动效：输入区顶边 10 格高光流光彗星（`▔`）、3 段镜面扫光（`renderShimmerText`）、顶栏/边栏 `◈` 菱形呼吸与进度条单格扫光、以及侧边栏活跃待办旋转指示，空闲态零重绘开销。
+9. **单行舒展输入、Warm Obsidian & Alabaster Ink 调色体系、SGR 单元格鼠标与扁平零嵌套折叠（`src/tui*`）**：
+   - **单行舒展输入区**：`Layout.composer_pad_y = 0`，移除左侧三竖线 `┃` 栏；默认单行（换行增高），通过左侧 5 列宽裕内边距（`"  ❯  "`）与右侧 2 列留白搭配独立 `ThemeTokens.bg_input` 烘托宽松输入感，运行态 `❯` 化作呼吸色盲文旋转指示。
+   - **Warm Obsidian & Alabaster Ink 双模式配色 + 轻量圆角**：重构默认 `dark`（`#141312` / `#1B1A18` / `#22201E` / `#282522` / `#2D2A26` 暖石色阶 + 陶土暖橙 `accent` `#E08B5B` + 石青 `accent_alt` `#8EA6D4`）与 `light`（`#F5F2EB` 暖宣纸画布 / `#EBE6DC` 表面 / `#FDFCF9` 卡片 / `#FFFFFF` 输入框 / `#E4DED2` 头栏 + 陶土红 `#C25E34` + 钴蓝 `#466599`）；为欢迎页 Bento 卡片、代码块上下帽、`@`/`/` 补全浮窗及 `Ctrl+P` 面板恢复柔和的 `tokens.border` 圆角（`╭ ╮ ╰ ╯`）与丰富的标题/行内代码/工具分类语义色彩。
+   - **SGR 单元格鼠标与零嵌套扁平折叠**：`src/tui.zig` 在启用鼠标模式前显式关闭 `vx.caps.sgr_pixels = false`，强制使用标准 SGR 单元格坐标（`?1006h`），解决 tmux/SSH/VS Code 等终端因 `x_pixel/y_pixel == 0` 导致点击坐标漂移的问题；`hitForMousePos` 放宽至覆盖整行左边缘；`layout.zig` 移除嵌套 `.activity_summary` 包装层，使思考块（`◇ Thought`）与工具行按时间线扁平并列展示，单击 1 次即可直接展开/收起任一思考或工具块；移除时间线行尾张扬的 `[Ctrl+O]` 徽章，将 `Ctrl+O` 简化为全局切换 `details_expanded`（一键展开或收起所有思考与工具详情）。
+10. **实时未确认预览（含代码块配色预览）与跨会话持久化输入历史（`src/tui*`）**：
+   - **`/theme ` 等可预览选项实时预览**：在 `/theme ` 浮窗、`Ctrl+P` `theme`/`view` 选择器及 `/thinking ` / `/permissions ` 浮窗内上下移动或过滤时即刻刷新渲染预览，`*` / `✓ current` 保留在已保存项上；`/theme ` 底部与 `Ctrl+P` 主题选择器内置 `renderThemeCodePreviewBlock` 实时语法高亮代码块（含关键词/字符串/数字/注释、行内代码胶囊及 Diff 增删色样）；按 `Esc`、关闭面板或退格离开参数区自动完整回退，仅按 `Enter` 时提交并持久化。
+   - **当前会话按轮次同步的输入历史（与 WAL `/resume` / `/rewind` 联动）**：`Layout.prompt_history_max` 为 `2048`，严格按当前会话每一轮真实用户输入顺序记录（跳过内置斜杠命令，`/new` 重置清空，移除全局跨会话 `history.jsonl` 串扰）；重启或 `/resume` 恢复会话时 `hydrateTranscriptMessages` 自动从会话 WAL 重建该会话所有轮次输入到 `↑`/`↓` 历史，`/rewind` 自动裁剪至回退后保留轮次，多行历史浏览期间按 `↑`/`↓` 可逐轮直跳而不在多行末尾卡住。
+11. **透明上下边界线宽敞输入区与靠左 `>` 提示符（`src/tui*`）**：
+   - **去背景改上下分割线 + 上下内边距**：移除输入区独立 `bg_input` 底色填充，整体直接绘制于 `tokens.bg_canvas` 画布之上；开启 `Layout.composer_border_min_height = 10`（上下 `─` 横向边界线，运行态顶线随 `breatheColor` 轻呼吸）与 `Layout.composer_pad_y = 1`（`win.height >= 14` 时上下各 1 行空白内边距，`composer_top_gap = 0`，单行输入总高 5 行），高度极小时自动平滑退化为 3 行或 1 行。
+   - **靠左 `>` 提示符**：将 `Layout.composer_prompt` 设为 `" > "`（`Layout.composer_prompt_cols = 3`，续行 `" · "`），使 `>` 更贴近输入区左缘。
+12. **折叠块连续细线导轨与父子层级感（`src/tui*`）**：
+   - **单一连续 1px 细线导轨（`FoldRail`）**：在 `VisualRow` 新增 `fold_rail`（`none`/`top`/`middle`/`bottom`/`footer`），移除原先粗宽 `▎` 导轨与错位 `   │ ` 竖线；折叠块展开后从标题第 0 列 `╭` 起垂直向下贯通子行 `│` 至末行 `╰`（超长折叠尾为 `╰─ ▴ collapse`），无论 Thinking 还是 Tool 块均与 `▸`/`▾` 列位对齐且收起/展开不抖动。
+   - **父子色阶与 4 列缩进层级**：展开后的思考与工具父标题统一抬升至 `tokens.bg_card`，其展开内容区统一沉降至 `tokens.bg_surface`（高于画布 `bg_canvas`、低于父标题 `bg_card`）并统一缩进至第 4 列与父图标对齐，直观形成可辨识的母子嵌套层次。
+13. **3 行轻盈输入区与 OpenCode 同款时间表分组及详细度设置（`src/tui*`）**：
+   - **3 行紧致输入区**：将 `Layout.composer_pad_y` 从 `1` 调回 `0`，保留上下 `─` 横向边界线与靠左 `" > "` 提示符（默认总高 3 行：顶线 + 输入行 + 底线），兼顾透明通透感与不臃肿的屏占比。
+   - **OpenCode 风格时间轴分组与 5 档预设**：参照 `anomalyco/opencode` 的 `timeline/{detail,place}.ts` 与 `context-group-label.ts` 建立 `TimelinePreset`（`text-only` / `quiet` / `compact` / `detailed` / `everything`）与分类策略（`shell` / `edit` / `thinking` / `tools` 各自支持显示/隐藏、分组/独立与默认折叠/展开）。默认 `compact` 下将连续多个思考与工具自动收敛为 `▸ Used N <Categories> · <dur>` 摘要组，展开后呈现第 0 列连续外导轨与第 6 列内嵌细线层级；活动中的调用与错误项始终不被隐藏。
+   - **时间轴设置标签页（`Ctrl+P` `6 timeline` / `/timeline`）与 `timeline.json` 持久化**：提供 5 档可视化滑条（`●───●───◉───○───○`）、可展开 `Advanced` 矩阵（`Show / Group / Fold`）以及 **Timeline width**（`focused` 76 列 / `comfortable` 104 列 / `wide` 全宽）、**Fold long messages（>12 行）**、**Changed files per turn**（每轮底部变更文件摘要）、**Code block word wrap**（代码块自动换行开关）与 **Scroll to bottom on submit**，所有修改实时生效并持久化至 `$ZBIT_CONFIG_DIR/timeline.json`。
+
