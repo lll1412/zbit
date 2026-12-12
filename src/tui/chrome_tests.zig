@@ -119,9 +119,9 @@ test "system theme: canvas is terminal default and every foreground clears 4.5:1
     const unknown = theme.systemTokens(false, null);
     try std.testing.expectEqual(vaxis.Color.default, unknown.bg_canvas);
     try std.testing.expectEqual(vaxis.Color.default, unknown.bg_surface);
-    // Explicit dark/light keep painting their Swiss Machined Graphite/Alabaster canvas.
-    try std.testing.expectEqual(vaxis.Color.rgbFromUint(0x111214), theme.themeTokens(.dark).bg_canvas);
-    try std.testing.expectEqual(vaxis.Color.rgbFromUint(0xF7F7F6), theme.themeTokens(.light).bg_canvas);
+    // Explicit dark/light keep painting their Warm Obsidian / Alabaster Ink canvas.
+    try std.testing.expectEqual(vaxis.Color.rgbFromUint(0x141312), theme.themeTokens(.dark).bg_canvas);
+    try std.testing.expectEqual(vaxis.Color.rgbFromUint(0xF5F2EB), theme.themeTokens(.light).bg_canvas);
 }
 
 test "clampContrast pushes low-contrast gray away from the background" {
@@ -317,8 +317,8 @@ test "welcome screen renders cleanly across 60x24, 80x24, 120x40 and 160x45" {
         try h.render();
         try std.testing.expect(try h.screenHas("v0.2.0"));
         try std.testing.expect(try h.screenHas("Workspace"));
-        try std.testing.expect(!(try h.screenHas("╭")));
-        try std.testing.expect(!(try h.screenHas("╰")));
+        try std.testing.expect(try h.screenHas("╭"));
+        try std.testing.expect(try h.screenHas("╰"));
         if (sz[0] >= 120) {
             try std.testing.expect(try h.screenHas("◈ SESSION"));
         } else {

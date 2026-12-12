@@ -790,6 +790,7 @@ pub fn hydrateTranscriptMessages(l0: std.mem.Allocator, state: *TuiAppState, obj
     state.md.reset(l0);
     state.chrome.clearTodos(l0);
     state.chrome.clearModifiedFiles(l0);
+    state.details_expanded = false;
     state.clearFoldOverrides();
     state.pending_approval = null;
     if (state.pending_question) |*pq| {

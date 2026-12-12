@@ -1378,4 +1378,8 @@ cd /home/l/AI/apps/zbit
    - 新增 `ThemeTokens.bg_shadow` 与 `breatheColor`：移除欢迎页 Bento 卡片、右侧边栏分隔墙、代码块头尾框线、输入框静态顶线、`/`/`@` 补全框及 `Ctrl+P` 面板的装饰性框线，改用 `bg_canvas` → `bg_surface` → `bg_card` → `bg_card_header` 色阶与 `bg_shadow` 投影表达层级，仅在 Approval / Question / Rewind 强调性模态框保留圆角边框；
    - 折叠块（含独立 Thinking 折叠头与展开 `.thinking_line`）统一置于 `bg_surface` 色带并带 `▎` 引导边与最新轮 `[Ctrl+O]` 提示，同时修复 `has_pending_thinking` 在换行后 `line_buf` 为空时漏判问题；
    - 运行态引入克制微动效：输入区顶边 10 格高光流光彗星（`▔`）、3 段镜面扫光（`renderShimmerText`）、顶栏/边栏 `◈` 菱形呼吸与进度条单格扫光、以及侧边栏活跃待办旋转指示，空闲态零重绘开销。
+9. **单行舒展输入、Warm Obsidian & Alabaster Ink 调色体系、SGR 单元格鼠标与扁平零嵌套折叠（`src/tui*`）**：
+   - **单行舒展输入区**：`Layout.composer_pad_y = 0`，移除左侧三竖线 `┃` 栏；默认单行（换行增高），通过左侧 5 列宽裕内边距（`"  ❯  "`）与右侧 2 列留白搭配独立 `ThemeTokens.bg_input` 烘托宽松输入感，运行态 `❯` 化作呼吸色盲文旋转指示。
+   - **Warm Obsidian & Alabaster Ink 双模式配色 + 轻量圆角**：重构默认 `dark`（`#141312` / `#1B1A18` / `#22201E` / `#282522` / `#2D2A26` 暖石色阶 + 陶土暖橙 `accent` `#E08B5B` + 石青 `accent_alt` `#8EA6D4`）与 `light`（`#F5F2EB` 暖宣纸画布 / `#EBE6DC` 表面 / `#FDFCF9` 卡片 / `#FFFFFF` 输入框 / `#E4DED2` 头栏 + 陶土红 `#C25E34` + 钴蓝 `#466599`）；为欢迎页 Bento 卡片、代码块上下帽、`@`/`/` 补全浮窗及 `Ctrl+P` 面板恢复柔和的 `tokens.border` 圆角（`╭ ╮ ╰ ╯`）与丰富的标题/行内代码/工具分类语义色彩。
+   - **SGR 单元格鼠标与零嵌套扁平折叠**：`src/tui.zig` 在启用鼠标模式前显式关闭 `vx.caps.sgr_pixels = false`，强制使用标准 SGR 单元格坐标（`?1006h`），解决 tmux/SSH/VS Code 等终端因 `x_pixel/y_pixel == 0` 导致点击坐标漂移的问题；`hitForMousePos` 放宽至覆盖整行左边缘；`layout.zig` 移除嵌套 `.activity_summary` 包装层，使思考块（`◇ Thought`）与工具行按时间线扁平并列展示，单击 1 次即可直接展开/收起任一思考或工具块；移除时间线行尾张扬的 `[Ctrl+O]` 徽章，将 `Ctrl+O` 简化为全局切换 `details_expanded`（一键展开或收起所有思考与工具详情）。
 

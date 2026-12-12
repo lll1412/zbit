@@ -120,6 +120,10 @@ pub fn runWithPrompt(
     try vx.queryTerminal(tty.writer(), .fromSeconds(1));
     // 统一使用分号 SGR truecolor (\x1b[38;2;R;G;Bm)，消除不同终端对冒号分隔解析差异导致的背景错乱
     vx.sgr = .legacy;
+    // Force standard SGR cell-coordinate mouse mode (?1006h) instead of SGR pixel mode (?1016h).
+    // Terminals/multiplexers (tmux, SSH, Rex, VS Code) often report x_pixel/y_pixel == 0 via TIOCGWINSZ,
+    // causing vaxis.translateMouse() to pass raw pixel coordinates that miss cell-based hit testing.
+    vx.caps.sgr_pixels = false;
     vx.setMouseMode(tty.writer(), true) catch {};
     // Focus reporting (CSI ?1004) drives unfocused-only notifications; restored on exit.
     tty.writer().writeAll("\x1b[?1004h") catch {};

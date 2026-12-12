@@ -75,6 +75,7 @@ pub const ThemeTokens = struct {
     bg_canvas: vaxis.Color,
     bg_surface: vaxis.Color,
     bg_card: vaxis.Color,
+    bg_input: vaxis.Color,
     bg_card_header: vaxis.Color,
     fg_primary: vaxis.Color,
     fg_secondary: vaxis.Color,
@@ -111,10 +112,10 @@ pub const ThemeTokens = struct {
         const fg_on_pill: vaxis.Color = if (self.bg_canvas != .default)
             self.bg_canvas
         else switch (self.fg_primary) {
-            .rgb => |f| if (contrastRatio(f, .{ 0x11, 0x12, 0x14 }) >= contrastRatio(f, .{ 0xF7, 0xF7, 0xF6 }))
-                vaxis.Color.rgbFromUint(0x111214)
+            .rgb => |f| if (contrastRatio(f, .{ 0x14, 0x13, 0x12 }) >= contrastRatio(f, .{ 0xF5, 0xF2, 0xEB }))
+                vaxis.Color.rgbFromUint(0x141312)
             else
-                vaxis.Color.rgbFromUint(0xF7F7F6),
+                vaxis.Color.rgbFromUint(0xF5F2EB),
             else => .default,
         };
         return .{ .fg = fg_on_pill, .bg = self.fg_primary, .bold = true };
@@ -160,6 +161,13 @@ pub const ThemeTokens = struct {
         return .{
             .fg = self.fg_primary,
             .bg = self.bg_card,
+        };
+    }
+
+    pub fn inputStyle(self: ThemeTokens) vaxis.Style {
+        return .{
+            .fg = self.fg_primary,
+            .bg = self.bg_input,
         };
     }
 
@@ -216,75 +224,77 @@ pub fn themeTokens(mode: ThemeMode) ThemeTokens {
     return switch (mode) {
         .dark => .{
             .mode = .dark,
-            .bg_shadow = vaxis.Color.rgbFromUint(0x090A0C),
-            .bg_canvas = vaxis.Color.rgbFromUint(0x111214),
-            .bg_surface = vaxis.Color.rgbFromUint(0x16181B),
-            .bg_card = vaxis.Color.rgbFromUint(0x1C1F23),
-            .bg_card_header = vaxis.Color.rgbFromUint(0x23272D),
-            .fg_primary = vaxis.Color.rgbFromUint(0xE6E7E9),
-            .fg_secondary = vaxis.Color.rgbFromUint(0x9DA3AE),
-            .fg_muted = vaxis.Color.rgbFromUint(0x686F7A),
-            .accent = vaxis.Color.rgbFromUint(0x6E95BE),
-            .accent_alt = vaxis.Color.rgbFromUint(0x9AA5B4),
-            .code_keyword = vaxis.Color.rgbFromUint(0xB594C8),
-            .code_string = vaxis.Color.rgbFromUint(0x87B89A),
-            .code_number = vaxis.Color.rgbFromUint(0xD4A86A),
-            .link = vaxis.Color.rgbFromUint(0x7AA2CC),
-            .ok = vaxis.Color.rgbFromUint(0x6BAE87),
-            .warn = vaxis.Color.rgbFromUint(0xCFA45A),
-            .err = vaxis.Color.rgbFromUint(0xD47272),
-            .border = vaxis.Color.rgbFromUint(0x2B3038),
-            .border_focus = vaxis.Color.rgbFromUint(0x525A66),
-            .selection_bg = vaxis.Color.rgbFromUint(0x2C313A),
-            .bg_ok_soft = vaxis.Color.rgbFromUint(0x18211C),
-            .bg_warn_soft = vaxis.Color.rgbFromUint(0x221E17),
-            .bg_err_soft = vaxis.Color.rgbFromUint(0x251819),
-            .bg_accent_soft = vaxis.Color.rgbFromUint(0x1B2129),
-            .bg_diff_add = vaxis.Color.rgbFromUint(0x14231B),
-            .bg_diff_del = vaxis.Color.rgbFromUint(0x271719),
-            .bg_diff_add_word = vaxis.Color.rgbFromUint(0x1E3A2C),
-            .bg_diff_del_word = vaxis.Color.rgbFromUint(0x422126),
-            .effort_off = vaxis.Color.rgbFromUint(0x5B616B),
-            .effort_low = vaxis.Color.rgbFromUint(0x7A828E),
-            .effort_med = vaxis.Color.rgbFromUint(0x9DA4B0),
-            .effort_high = vaxis.Color.rgbFromUint(0xC7CDD6),
-            .effort_xhigh = vaxis.Color.rgbFromUint(0x6E95BE),
+            .bg_shadow = vaxis.Color.rgbFromUint(0x0C0B0A),
+            .bg_canvas = vaxis.Color.rgbFromUint(0x141312),
+            .bg_surface = vaxis.Color.rgbFromUint(0x1B1A18),
+            .bg_card = vaxis.Color.rgbFromUint(0x22201E),
+            .bg_input = vaxis.Color.rgbFromUint(0x282522),
+            .bg_card_header = vaxis.Color.rgbFromUint(0x2D2A26),
+            .fg_primary = vaxis.Color.rgbFromUint(0xECE8E1),
+            .fg_secondary = vaxis.Color.rgbFromUint(0xACA499),
+            .fg_muted = vaxis.Color.rgbFromUint(0x766F66),
+            .accent = vaxis.Color.rgbFromUint(0xE08B5B),
+            .accent_alt = vaxis.Color.rgbFromUint(0x8EA6D4),
+            .code_keyword = vaxis.Color.rgbFromUint(0xC594C5),
+            .code_string = vaxis.Color.rgbFromUint(0x8CC49B),
+            .code_number = vaxis.Color.rgbFromUint(0xE5A96F),
+            .link = vaxis.Color.rgbFromUint(0x79B4E2),
+            .ok = vaxis.Color.rgbFromUint(0x7CC48E),
+            .warn = vaxis.Color.rgbFromUint(0xE5B567),
+            .err = vaxis.Color.rgbFromUint(0xE06C75),
+            .border = vaxis.Color.rgbFromUint(0x34302C),
+            .border_focus = vaxis.Color.rgbFromUint(0xD98A5F),
+            .selection_bg = vaxis.Color.rgbFromUint(0x36302A),
+            .bg_ok_soft = vaxis.Color.rgbFromUint(0x1A261E),
+            .bg_warn_soft = vaxis.Color.rgbFromUint(0x282117),
+            .bg_err_soft = vaxis.Color.rgbFromUint(0x2B1A1C),
+            .bg_accent_soft = vaxis.Color.rgbFromUint(0x2A211B),
+            .bg_diff_add = vaxis.Color.rgbFromUint(0x18271D),
+            .bg_diff_del = vaxis.Color.rgbFromUint(0x2B191B),
+            .bg_diff_add_word = vaxis.Color.rgbFromUint(0x24422E),
+            .bg_diff_del_word = vaxis.Color.rgbFromUint(0x4A2328),
+            .effort_off = vaxis.Color.rgbFromUint(0x6B655D),
+            .effort_low = vaxis.Color.rgbFromUint(0x88A6C2),
+            .effort_med = vaxis.Color.rgbFromUint(0x7CC48E),
+            .effort_high = vaxis.Color.rgbFromUint(0xE5B567),
+            .effort_xhigh = vaxis.Color.rgbFromUint(0xE08B5B),
         },
         .light => .{
             .mode = .light,
-            .bg_shadow = vaxis.Color.rgbFromUint(0xDDDCD8),
-            .bg_canvas = vaxis.Color.rgbFromUint(0xF7F7F6),
-            .bg_surface = vaxis.Color.rgbFromUint(0xEFEFED),
-            .bg_card = vaxis.Color.rgbFromUint(0xFFFFFF),
-            .bg_card_header = vaxis.Color.rgbFromUint(0xEAEAE7),
-            .fg_primary = vaxis.Color.rgbFromUint(0x17181A),
-            .fg_secondary = vaxis.Color.rgbFromUint(0x4E535B),
-            .fg_muted = vaxis.Color.rgbFromUint(0x7D838C),
-            .accent = vaxis.Color.rgbFromUint(0x345E8C),
-            .accent_alt = vaxis.Color.rgbFromUint(0x55606E),
-            .code_keyword = vaxis.Color.rgbFromUint(0x6E4E8C),
-            .code_string = vaxis.Color.rgbFromUint(0x2E6F50),
-            .code_number = vaxis.Color.rgbFromUint(0x946224),
-            .link = vaxis.Color.rgbFromUint(0x2D5B8A),
-            .ok = vaxis.Color.rgbFromUint(0x2B7450),
-            .warn = vaxis.Color.rgbFromUint(0x946822),
-            .err = vaxis.Color.rgbFromUint(0xB34242),
-            .border = vaxis.Color.rgbFromUint(0xD8D8D4),
-            .border_focus = vaxis.Color.rgbFromUint(0x7A808A),
-            .selection_bg = vaxis.Color.rgbFromUint(0xE0E2E6),
-            .bg_ok_soft = vaxis.Color.rgbFromUint(0xEBF4EF),
-            .bg_warn_soft = vaxis.Color.rgbFromUint(0xF6F0E4),
-            .bg_err_soft = vaxis.Color.rgbFromUint(0xF7EBEB),
-            .bg_accent_soft = vaxis.Color.rgbFromUint(0xEAEFF5),
-            .bg_diff_add = vaxis.Color.rgbFromUint(0xE7F4EC),
-            .bg_diff_del = vaxis.Color.rgbFromUint(0xF8E9EB),
-            .bg_diff_add_word = vaxis.Color.rgbFromUint(0xC6E6D3),
-            .bg_diff_del_word = vaxis.Color.rgbFromUint(0xEFC8CE),
-            .effort_off = vaxis.Color.rgbFromUint(0x9EA3AB),
-            .effort_low = vaxis.Color.rgbFromUint(0x7D838C),
-            .effort_med = vaxis.Color.rgbFromUint(0x5B616A),
-            .effort_high = vaxis.Color.rgbFromUint(0x2C3036),
-            .effort_xhigh = vaxis.Color.rgbFromUint(0x345E8C),
+            .bg_shadow = vaxis.Color.rgbFromUint(0xDCD5C9),
+            .bg_canvas = vaxis.Color.rgbFromUint(0xF5F2EB),
+            .bg_surface = vaxis.Color.rgbFromUint(0xEBE6DC),
+            .bg_card = vaxis.Color.rgbFromUint(0xFDFCF9),
+            .bg_input = vaxis.Color.rgbFromUint(0xFFFFFF),
+            .bg_card_header = vaxis.Color.rgbFromUint(0xE4DED2),
+            .fg_primary = vaxis.Color.rgbFromUint(0x1E1B18),
+            .fg_secondary = vaxis.Color.rgbFromUint(0x565048),
+            .fg_muted = vaxis.Color.rgbFromUint(0x7A7369),
+            .accent = vaxis.Color.rgbFromUint(0xC25E34),
+            .accent_alt = vaxis.Color.rgbFromUint(0x466599),
+            .code_keyword = vaxis.Color.rgbFromUint(0x7A3E8F),
+            .code_string = vaxis.Color.rgbFromUint(0x2B734B),
+            .code_number = vaxis.Color.rgbFromUint(0xB35E1E),
+            .link = vaxis.Color.rgbFromUint(0x25659C),
+            .ok = vaxis.Color.rgbFromUint(0x2B734B),
+            .warn = vaxis.Color.rgbFromUint(0xA66714),
+            .err = vaxis.Color.rgbFromUint(0xBA3844),
+            .border = vaxis.Color.rgbFromUint(0xCFC7B9),
+            .border_focus = vaxis.Color.rgbFromUint(0xC25E34),
+            .selection_bg = vaxis.Color.rgbFromUint(0xE5DDCE),
+            .bg_ok_soft = vaxis.Color.rgbFromUint(0xE3F0E7),
+            .bg_warn_soft = vaxis.Color.rgbFromUint(0xF5ECDA),
+            .bg_err_soft = vaxis.Color.rgbFromUint(0xF5E2E4),
+            .bg_accent_soft = vaxis.Color.rgbFromUint(0xF3E7DF),
+            .bg_diff_add = vaxis.Color.rgbFromUint(0xE1F0E6),
+            .bg_diff_del = vaxis.Color.rgbFromUint(0xF5E0E2),
+            .bg_diff_add_word = vaxis.Color.rgbFromUint(0xC3E2CE),
+            .bg_diff_del_word = vaxis.Color.rgbFromUint(0xEBC0C5),
+            .effort_off = vaxis.Color.rgbFromUint(0x8A8379),
+            .effort_low = vaxis.Color.rgbFromUint(0x466599),
+            .effort_med = vaxis.Color.rgbFromUint(0x2B734B),
+            .effort_high = vaxis.Color.rgbFromUint(0xA66714),
+            .effort_xhigh = vaxis.Color.rgbFromUint(0xC25E34),
         },
         .tokyonight => .{
             .mode = .tokyonight,
@@ -292,6 +302,7 @@ pub fn themeTokens(mode: ThemeMode) ThemeTokens {
             .bg_canvas = vaxis.Color.rgbFromUint(0x1A1B26),
             .bg_surface = vaxis.Color.rgbFromUint(0x1F2335),
             .bg_card = vaxis.Color.rgbFromUint(0x24283B),
+            .bg_input = vaxis.Color.rgbFromUint(0x282E44),
             .bg_card_header = vaxis.Color.rgbFromUint(0x292E42),
             .fg_primary = vaxis.Color.rgbFromUint(0xC0CAF5),
             .fg_secondary = vaxis.Color.rgbFromUint(0xA9B1D6),
@@ -328,6 +339,7 @@ pub fn themeTokens(mode: ThemeMode) ThemeTokens {
             .bg_canvas = vaxis.Color.rgbFromUint(0x1E1E2E),
             .bg_surface = vaxis.Color.rgbFromUint(0x181825),
             .bg_card = vaxis.Color.rgbFromUint(0x262637),
+            .bg_input = vaxis.Color.rgbFromUint(0x36384C),
             .bg_card_header = vaxis.Color.rgbFromUint(0x313244),
             .fg_primary = vaxis.Color.rgbFromUint(0xCDD6F4),
             .fg_secondary = vaxis.Color.rgbFromUint(0xBAC2DE),
@@ -364,6 +376,7 @@ pub fn themeTokens(mode: ThemeMode) ThemeTokens {
             .bg_canvas = vaxis.Color.rgbFromUint(0x1D2021),
             .bg_surface = vaxis.Color.rgbFromUint(0x282828),
             .bg_card = vaxis.Color.rgbFromUint(0x32302F),
+            .bg_input = vaxis.Color.rgbFromUint(0x3C3836),
             .bg_card_header = vaxis.Color.rgbFromUint(0x3C3836),
             .fg_primary = vaxis.Color.rgbFromUint(0xEBDBB2),
             .fg_secondary = vaxis.Color.rgbFromUint(0xD5C4A1),
@@ -400,6 +413,7 @@ pub fn themeTokens(mode: ThemeMode) ThemeTokens {
             .bg_canvas = vaxis.Color.rgbFromUint(0x2E3440),
             .bg_surface = vaxis.Color.rgbFromUint(0x353C4A),
             .bg_card = vaxis.Color.rgbFromUint(0x3B4252),
+            .bg_input = vaxis.Color.rgbFromUint(0x434C5E),
             .bg_card_header = vaxis.Color.rgbFromUint(0x434C5E),
             .fg_primary = vaxis.Color.rgbFromUint(0xECEFF4),
             .fg_secondary = vaxis.Color.rgbFromUint(0xD8DEE9),
@@ -438,6 +452,7 @@ pub fn themeTokens(mode: ThemeMode) ThemeTokens {
             .bg_canvas = .default,
             .bg_surface = .default,
             .bg_card = .default,
+            .bg_input = .default,
             .bg_card_header = .default,
             .fg_primary = .default,
             .fg_secondary = .default,
@@ -554,6 +569,7 @@ pub fn systemTokens(light: bool, bg_rgb: ?[3]u8) ThemeTokens {
         t.bg_shadow = .{ .rgb = mixRgb(b, .{ 0, 0, 0 }, 1, if (light) 9 else 4) };
         t.bg_surface = .{ .rgb = surface };
         t.bg_card = .{ .rgb = card };
+        t.bg_input = .{ .rgb = card };
         t.bg_card_header = .{ .rgb = card_header };
         t.selection_bg = .{ .rgb = mixRgb(b, fgp, 3, 20) };
         t.border = .{ .rgb = mixRgb(b, fgp, 3, 20) };
@@ -569,6 +585,7 @@ pub fn systemTokens(light: bool, bg_rgb: ?[3]u8) ThemeTokens {
         t.bg_shadow = .default;
         t.bg_surface = .default;
         t.bg_card = .default;
+        t.bg_input = .default;
         t.bg_card_header = .default;
         t.selection_bg = .default;
         t.border = .default;
@@ -728,7 +745,7 @@ pub const Layout = struct {
     pub const composer_max_rows: u16 = 5;
     pub const composer_bottom_gap: u16 = 1;
     pub const composer_top_gap: u16 = 1;
-    pub const composer_pad_y: u16 = 1;
+    pub const composer_pad_y: u16 = 0;
     pub const composer_pad_min_height: u16 = 12;
     pub const composer_gap_min_height: u16 = 10;
     pub const normal_tool_preview_lines: usize = 3;
@@ -737,9 +754,9 @@ pub const Layout = struct {
     pub const chrome_rows: u16 = top_bar_rows + composer_rows + bottom_bar_rows;
     pub const composer_margin_x: u16 = 2;
     pub const min_margin_width: u16 = 10;
-    pub const composer_prompt: []const u8 = " > ";
-    pub const composer_cont_prompt: []const u8 = " · ";
-    pub const composer_prompt_cols: usize = 3;
+    pub const composer_prompt: []const u8 = "  ❯  ";
+    pub const composer_cont_prompt: []const u8 = "  ·  ";
+    pub const composer_prompt_cols: usize = 5;
     pub const timeline_col_offset: u16 = 2;
     pub const panel_min_screen_height: u16 = 6;
     pub const panel_height: u16 = 18;

@@ -249,6 +249,7 @@ pub const VisualRowCacheKey = struct {
     card_w: u16 = 0,
     body_text_w: usize = 0,
     view_mode: ViewMode = .compact,
+    details_expanded: bool = false,
     effective_turn_fold: TurnFoldMode = .auto,
     fold_override_gen: u64 = 0,
     active_thinking_tenth: ?u64 = null,
@@ -263,6 +264,7 @@ pub const VisualRowCacheKey = struct {
             a.card_w == b.card_w and
             a.body_text_w == b.body_text_w and
             a.view_mode == b.view_mode and
+            a.details_expanded == b.details_expanded and
             a.effective_turn_fold == b.effective_turn_fold and
             a.fold_override_gen == b.fold_override_gen and
             a.active_thinking_tenth == b.active_thinking_tenth and
@@ -572,6 +574,7 @@ pub const TuiAppState = struct {
     auto_scroll: bool = true,
     is_running: bool = false,
     view_mode: ViewMode = .compact,
+    details_expanded: bool = false,
     turn_fold_override: ?TurnFoldMode = null,
     fold_overrides: std.AutoHashMapUnmanaged(u64, bool) = .empty,
     fold_override_gen: u64 = 0,
@@ -1146,6 +1149,7 @@ pub fn setFieldOptionByStr(field: *ConfigField, val: []const u8) void {
 
 pub fn syncViewSubModes(state: *TuiAppState, vm: ViewMode) void {
     state.view_mode = vm;
+    state.details_expanded = false;
     state.turn_fold_override = null;
     state.clearFoldOverrides();
 }
@@ -1652,7 +1656,7 @@ pub fn hitForMousePos(state: *const TuiAppState, row_in: i16, col_in: i16) ?*con
     const row: u16 = @intCast(row_in);
     const col: u16 = @intCast(col_in);
     if (state.panel.open or state.pending_approval != null or state.pending_question != null or state.rewind_panel_open) return null;
-    if (col < state.visible_body_x0 or col >= state.visible_body_x1) return null;
+    if (col >= state.visible_body_x1) return null;
     if (row < state.visible_hit_top_y) return null;
     const rel = row - state.visible_hit_top_y;
     if (rel >= state.visible_hit_rows or rel >= state.visible_hits.len) return null;

@@ -25,15 +25,11 @@ const CodeToken = md_mod.CodeToken;
 const tokenizeCodeLine = md_mod.tokenizeCodeLine;
 const splitListMarker = md_mod.splitListMarker;
 const wrapCodeTokensToWidth = md_mod.wrapCodeTokensToWidth;
-const isActivityLineKind = md_mod.isActivityLineKind;
 const isShellToolName = md_mod.isShellToolName;
 const ActivityRunStats = md_mod.ActivityRunStats;
-const LiveActivityPreview = md_mod.LiveActivityPreview;
 const accumulateThinkingSeg = md_mod.accumulateThinkingSeg;
 const summarizeActivityRange = md_mod.summarizeActivityRange;
-const inspectActivityRun = md_mod.inspectActivityRun;
 const formatThinkingHeader = md_mod.formatThinkingHeader;
-const formatCollapsedActivityHeader = md_mod.formatCollapsedActivityHeader;
 const DetectedLink = state_mod.DetectedLink;
 const VisualRow = state_mod.VisualRow;
 const TurnVisualMeta = state_mod.TurnVisualMeta;
@@ -582,78 +578,12 @@ pub fn rebuildVisualRowCache(
         }
 
         var li: usize = t.start_li;
-        var expanded_act_until: usize = 0;
         var active_code_line_no: u32 = 0;
         var active_code_gutter_w: u8 = 2;
         while (li < t.end_li) {
             const ln = &lines_slice[li];
 
-            // Collapse adjacent activity (thinking + tool blocks) when run includes tools or >1 items
-            if (isActivityLineKind(ln.kind)) {
-                var run_end = li + 1;
-                while (run_end < t.end_li and isActivityLineKind(lines_slice[run_end].kind)) : (run_end += 1) {}
-                const tail_pending_seg: ?usize = if (has_pending_thinking and t.turn_num == total_turns and run_end == lines_slice.len)
-                    state.md.active_thinking_seg
-                else
-                    null;
-                const a_stats = summarizeActivityRange(lines_slice[li..run_end], segs, tail_pending_seg, now_ms);
-                var live_preview = inspectActivityRun(
-                    lines_slice[li..run_end],
-                    if (tail_pending_seg != null) state.md.line_buf.items else "",
-                );
-                live_preview.block_still_open = (state.is_running and t.turn_num == total_turns and run_end == lines_slice.len and state.md.line_buf.items.len == 0);
-                if (a_stats.total_tools > 0) {
-                    const act_fk = makeFoldKey(2, li);
-                    const default_act_collapse = (state.view_mode == .compact);
-                    const act_override = if (li < expanded_act_until) null else state.fold_overrides.get(act_fk);
-                    const act_collapsed = act_override orelse default_act_collapse;
-                    if (act_collapsed and li >= expanded_act_until) {
-                        if (tail_pending_seg != null) consumed_pending_thinking = true;
-                        const is_act = (a_stats.any_think_active or a_stats.running > 0 or live_preview.block_still_open);
-                        if (is_act) has_active_shimmer = true;
-                        const raw_hdr = try formatCollapsedActivityHeader(ca, a_stats, false, live_preview);
-                        const hdr = try truncateUtf8ToWidth(ca, raw_hdr, body_text_w);
-                        const lvl: u8 = if (is_act) 0 else if (a_stats.failed > 0) 2 else 1;
-                        try visual_rows.append(ca, .{
-                            .vkind = .activity_summary,
-                            .turn_num = t.turn_num,
-                            .level = lvl,
-                            .is_active = is_act,
-                            .fold_key = act_fk,
-                            .fold_is_folded = true,
-                            .text = hdr,
-                        });
-                        if (run_end < t.end_li) {
-                            const nxt = lines_slice[run_end];
-                            if (nxt.kind != .paragraph or nxt.text.len > 0) {
-                                try visual_rows.append(ca, .{ .vkind = .blank, .turn_num = t.turn_num });
-                            }
-                        }
-                        li = run_end;
-                        continue;
-                    } else if (li >= expanded_act_until) {
-                        expanded_act_until = run_end;
-                        {
-                            const raw_hdr = try formatCollapsedActivityHeader(ca, a_stats, true, live_preview);
-                            const hdr = try truncateUtf8ToWidth(ca, raw_hdr, body_text_w);
-                            const is_act = (a_stats.any_think_active or a_stats.running > 0 or live_preview.block_still_open);
-                            if (is_act) has_active_shimmer = true;
-                            const lvl: u8 = if (is_act) 0 else if (a_stats.failed > 0) 2 else 1;
-                            try visual_rows.append(ca, .{
-                                .vkind = .activity_summary,
-                                .turn_num = t.turn_num,
-                                .level = lvl,
-                                .is_active = is_act,
-                                .fold_key = act_fk,
-                                .fold_is_folded = false,
-                                .text = hdr,
-                            });
-                        }
-                    }
-                }
-            }
-
-            // Group A: contiguous .thinking run
+            // Group A: contiguous .thinking run (flat, first-class chronological block)
             if (ln.kind == .thinking) {
                 var run_end = li + 1;
                 while (run_end < t.end_li and lines_slice[run_end].kind == .thinking) : (run_end += 1) {}
@@ -663,7 +593,7 @@ pub fn rebuildVisualRowCache(
                 } else null;
                 const t_stats = summarizeActivityRange(lines_slice[li..run_end], segs, tail_pending_seg, now_ms);
                 const think_fk = makeFoldKey(3, li);
-                const default_folded_think = (state.view_mode != .verbose);
+                const default_folded_think = !(state.details_expanded or state.view_mode == .verbose);
                 const folded_think = state.fold_overrides.get(think_fk) orelse default_folded_think;
                 const live_thought = latestThoughtLine(
                     lines_slice[li..run_end],
@@ -734,7 +664,7 @@ pub fn rebuildVisualRowCache(
                 };
                 if (st_lvl == 0) has_active_shimmer = true;
                 const tool_fk = makeFoldKey(4, li);
-                const default_tool_folded = (state.view_mode != .verbose);
+                const default_tool_folded = !(state.details_expanded or state.view_mode == .verbose);
                 const tool_folded = state.fold_overrides.get(tool_fk) orelse default_tool_folded;
                 const expand_outputs = !tool_folded;
                 const hdr_text = try formatToolRowText(ca, ln);
@@ -1026,37 +956,21 @@ pub fn rebuildVisualRowCache(
         }
         const is_act = p_stats.any_think_active or state.md.in_thinking;
         if (is_act) has_active_shimmer = true;
-        const pend_act_fk = makeFoldKey(2, lines_slice.len);
-        const pend_act_collapsed = state.fold_overrides.get(pend_act_fk) orelse false;
-        const pend_live: LiveActivityPreview = inspectActivityRun(&.{}, raw_p);
-        if (pend_act_collapsed) {
-            const hdr = try truncateUtf8ToWidth(ca, try formatCollapsedActivityHeader(ca, p_stats, false, pend_live), body_text_w);
-            try visual_rows.append(ca, .{
-                .vkind = .activity_summary,
-                .turn_num = total_turns,
-                .level = 0,
-                .is_active = is_act,
-                .fold_key = pend_act_fk,
-                .fold_is_folded = true,
-                .text = hdr,
-            });
-        } else {
-            const pend_think_fk = makeFoldKey(3, lines_slice.len);
-            const folded_think = state.fold_overrides.get(pend_think_fk) orelse (state.view_mode != .verbose);
-            const hdr = try truncateUtf8ToWidth(ca, try formatThinkingHeader(ca, p_stats, folded_think, true, pend_live.latest_thought), body_text_w);
-            try visual_rows.append(ca, .{
-                .vkind = .thinking_header,
-                .turn_num = total_turns,
-                .is_active = is_act,
-                .fold_key = pend_think_fk,
-                .fold_is_folded = folded_think,
-                .text = hdr,
-            });
-            if (!folded_think) {
-                const wrapped = try wrapTextToWidth(ca, raw_p, @max(@as(usize, 8), prose_w -| 2));
-                for (wrapped) |chunk| {
-                    try visual_rows.append(ca, .{ .vkind = .thinking_line, .turn_num = total_turns, .text = chunk });
-                }
+        const pend_think_fk = makeFoldKey(3, lines_slice.len);
+        const folded_think = state.fold_overrides.get(pend_think_fk) orelse !(state.details_expanded or state.view_mode == .verbose);
+        const hdr = try truncateUtf8ToWidth(ca, try formatThinkingHeader(ca, p_stats, folded_think, true, std.mem.trim(u8, raw_p, " \t\r\n")), body_text_w);
+        try visual_rows.append(ca, .{
+            .vkind = .thinking_header,
+            .turn_num = total_turns,
+            .is_active = is_act,
+            .fold_key = pend_think_fk,
+            .fold_is_folded = folded_think,
+            .text = hdr,
+        });
+        if (!folded_think) {
+            const wrapped = try wrapTextToWidth(ca, raw_p, @max(@as(usize, 8), prose_w -| 2));
+            for (wrapped) |chunk| {
+                try visual_rows.append(ca, .{ .vkind = .thinking_line, .turn_num = total_turns, .text = chunk });
             }
         }
     }
@@ -1290,24 +1204,10 @@ pub fn focusToggle(l0: std.mem.Allocator, state: *TuiAppState) !bool {
     return false;
 }
 
-/// Ctrl+O: toggles the most recent Activity group (falls back to the latest thinking block).
+/// Ctrl+O: simple global toggle expanding or collapsing all thinking & tool details.
 pub fn toggleLatestActivity(l0: std.mem.Allocator, state: *TuiAppState) !bool {
-    const rows = state.row_cache.rows;
-    var i = rows.len;
-    var fallback: ?usize = null;
-    while (i > 0) {
-        i -= 1;
-        const r = rows[i];
-        if (r.fold_key == null) continue;
-        if (r.vkind == .activity_summary) {
-            try state.toggleFoldOverride(l0, r.fold_key.?, r.fold_is_folded);
-            return true;
-        }
-        if (r.vkind == .thinking_header and fallback == null) fallback = i;
-    }
-    if (fallback) |f| {
-        try state.toggleFoldOverride(l0, rows[f].fold_key.?, rows[f].fold_is_folded);
-        return true;
-    }
-    return false;
+    _ = l0;
+    state.details_expanded = !state.details_expanded;
+    state.clearFoldOverrides();
+    return true;
 }

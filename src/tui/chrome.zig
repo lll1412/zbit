@@ -212,7 +212,7 @@ fn drawGradientLine(
             else if (total_cols > 2 and vis_idx * 2 < total_cols)
                 theme.gradientRgb(tokens.fg_primary, tokens.accent, vis_idx, (total_cols + 1) / 2)
             else
-                theme.gradientRgb(tokens.accent, tokens.fg_secondary, vis_idx -| (total_cols / 2), total_cols -| (total_cols / 2));
+                theme.gradientRgb(tokens.accent, tokens.accent_alt, vis_idx -| (total_cols / 2), total_cols -| (total_cols / 2));
             _ = win.printSegment(.{
                 .text = ch,
                 .style = .{ .fg = fg, .bg = tokens.bg_canvas, .bold = true },
@@ -256,26 +256,58 @@ fn drawElevatedCardSurface(
     tokens: ThemeTokens,
 ) void {
     if (win.width < 6 or win.height < 3) return;
-    const has_tonal = (tokens.mode != .no_color and !std.meta.eql(tokens.bg_card, tokens.bg_canvas));
     win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.cardStyle() });
+    const border_st: vaxis.Style = .{ .fg = tokens.border, .bg = tokens.bg_card };
+    const title_st: vaxis.Style = .{ .fg = title_fg, .bg = tokens.bg_card, .bold = true };
 
-    const hdr_bg = if (has_tonal and tokens.bg_card_header != .default) tokens.bg_card_header else tokens.bg_card;
-    const hdr_win = win.child(.{ .x_off = 0, .y_off = 0, .width = win.width, .height = 1 });
-    hdr_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = .{ .fg = title_fg, .bg = hdr_bg } });
-
-    if (title.len > 0 and win.width > 4) {
-        if (!has_tonal) {
-            _ = hdr_win.printSegment(.{
-                .text = "▎",
-                .style = .{ .fg = tokens.border_focus, .bg = hdr_bg, .bold = true },
-            }, .{ .row_offset = 0, .col_offset = 0 });
+    // Top rounded edge: ╭─ Title ────────╮
+    win.writeCell(0, 0, .{ .char = .{ .grapheme = "╭", .width = 1 }, .style = border_st });
+    win.writeCell(win.width - 1, 0, .{ .char = .{ .grapheme = "╮", .width = 1 }, .style = border_st });
+    var col: u16 = 1;
+    const trimmed_title = std.mem.trim(u8, title, " ");
+    if (trimmed_title.len > 0 and win.width > 8) {
+        win.writeCell(col, 0, .{ .char = .{ .grapheme = "─", .width = 1 }, .style = border_st });
+        col += 1;
+        win.writeCell(col, 0, .{ .char = .{ .grapheme = " ", .width = 1 }, .style = border_st });
+        col += 1;
+        const max_title_cols = win.width -| 6;
+        var ti: usize = 0;
+        var used: u16 = 0;
+        while (ti < trimmed_title.len and col < win.width - 1) {
+            const slen = std.unicode.utf8ByteSequenceLength(trimmed_title[ti]) catch 1;
+            const next_ti = @min(trimmed_title.len, ti + slen);
+            const ch = trimmed_title[ti..next_ti];
+            const cw = win.gwidth(ch);
+            if (used + cw > max_title_cols) break;
+            _ = win.printSegment(.{ .text = ch, .style = title_st }, .{ .row_offset = 0, .col_offset = col });
+            col +|= cw;
+            used +|= cw;
+            ti = next_ti;
         }
-        const trimmed_title = std.mem.trim(u8, title, " ");
-        _ = hdr_win.printSegment(.{
-            .text = trimmed_title,
-            .style = .{ .fg = title_fg, .bg = hdr_bg, .bold = true },
-        }, .{ .row_offset = 0, .col_offset = 2 });
+        if (col < win.width - 1) {
+            win.writeCell(col, 0, .{ .char = .{ .grapheme = " ", .width = 1 }, .style = border_st });
+            col += 1;
+        }
     }
+    while (col < win.width - 1) : (col += 1) {
+        win.writeCell(col, 0, .{ .char = .{ .grapheme = "─", .width = 1 }, .style = border_st });
+    }
+
+    // Quiet rounded side rails
+    var r: u16 = 1;
+    while (r + 1 < win.height) : (r += 1) {
+        win.writeCell(0, r, .{ .char = .{ .grapheme = "│", .width = 1 }, .style = border_st });
+        win.writeCell(win.width - 1, r, .{ .char = .{ .grapheme = "│", .width = 1 }, .style = border_st });
+    }
+
+    // Bottom rounded edge: ╰────────────────╯
+    const bot_y = win.height - 1;
+    win.writeCell(0, bot_y, .{ .char = .{ .grapheme = "╰", .width = 1 }, .style = border_st });
+    var bc: u16 = 1;
+    while (bc < win.width - 1) : (bc += 1) {
+        win.writeCell(bc, bot_y, .{ .char = .{ .grapheme = "─", .width = 1 }, .style = border_st });
+    }
+    win.writeCell(win.width - 1, bot_y, .{ .char = .{ .grapheme = "╯", .width = 1 }, .style = border_st });
 }
 
 const KeyChip = struct {
@@ -321,7 +353,7 @@ fn renderWorkspaceCard(
     state: *const TuiAppState,
     sidebar_visible: bool,
 ) !void {
-    drawElevatedCardSurface(card, "◈ Workspace", tokens.fg_primary, tokens);
+    drawElevatedCardSurface(card, "◈ Workspace", tokens.accent, tokens);
     if (card.width < 12 or card.height < 4) return;
     const x0: u16 = 2;
     const inner_w: u16 = card.width -| 4;
@@ -432,7 +464,7 @@ fn renderRecentAndKeysCard(
     tokens: ThemeTokens,
     state: *const TuiAppState,
 ) !void {
-    drawElevatedCardSurface(card, "◷ Recent & Keys", tokens.fg_primary, tokens);
+    drawElevatedCardSurface(card, "◷ Recent & Keys", tokens.accent_alt, tokens);
     if (card.width < 12 or card.height < 5) return;
     const x0: u16 = 2;
     const inner_w: u16 = card.width -| 4;
@@ -489,7 +521,7 @@ fn renderRecentAndKeysCard(
     };
     const chips2 = [_]KeyChip{
         .{ .key = "[Ctrl+G]", .label = "edit" },
-        .{ .key = "[Ctrl+O]", .label = "act" },
+        .{ .key = "[Ctrl+O]", .label = "det" },
         .{ .key = "[Ctrl+B]", .label = "side" },
     };
     if (row1_y < max_r) renderKeyChipsLine(card, row1_y, x0, inner_w, &chips1, tokens);
@@ -503,7 +535,7 @@ fn renderStackedCard(
     state: *const TuiAppState,
     sidebar_visible: bool,
 ) !void {
-    drawElevatedCardSurface(card, "◈ Workspace & Keys", tokens.fg_primary, tokens);
+    drawElevatedCardSurface(card, "◈ Workspace & Keys", tokens.accent, tokens);
     if (card.width < 12 or card.height < 5) return;
     const x0: u16 = 2;
     const inner_w: u16 = card.width -| 4;
@@ -596,7 +628,7 @@ fn renderStackedCard(
     };
     const chips2 = [_]KeyChip{
         .{ .key = "[Ctrl+G]", .label = "edit" },
-        .{ .key = "[Ctrl+O]", .label = "act" },
+        .{ .key = "[Ctrl+O]", .label = "det" },
         .{ .key = "[Ctrl+B]", .label = "side" },
     };
     if (div_row + 1 < max_r) renderKeyChipsLine(card, div_row + 1, x0, inner_w, &chips1, tokens);

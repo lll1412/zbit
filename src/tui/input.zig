@@ -1806,6 +1806,7 @@ pub fn executeSlashCommand(
             state.md.reset(l0);
             state.chrome.clearTodos(l0);
             state.chrome.clearModifiedFiles(l0);
+            state.details_expanded = false;
             state.clearFoldOverrides();
             state.clearRewindTurns(l0);
             state.clearUnknownCalls(l0);
@@ -1902,7 +1903,8 @@ fn openRewindPanel(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppS
 /// `key` is borrowed_in_cb. Focus mode ends on Esc or any printable key (which then reaches the composer).
 fn handleTranscriptFocusKey(l0: std.mem.Allocator, state: *TuiAppState, key: vaxis.Key) !bool {
     if (key.matches('o', .{ .ctrl = true })) {
-        if (!try layout_mod.toggleLatestActivity(l0, state)) state.setNotice("no activity to toggle");
+        _ = try layout_mod.toggleLatestActivity(l0, state);
+        state.setNotice(if (state.details_expanded) "details: expanded" else "details: collapsed");
         return true;
     }
     if (key.matches(vaxis.Key.up, .{ .alt = true })) {
