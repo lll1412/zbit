@@ -1289,7 +1289,7 @@ cd /home/l/AI/apps/zbit
 | 模块 / 领域 | 当前状态 | 说明与引用 |
 |---|---|---|
 | **架构门禁与阶段 1 全集** | ✅ **已交付并验证（v0.4.0）** | `zig build check-arch`（24 模块）、`zig build test-all`（含单元、DST、Golden、E2E、PTY）、`v0.4.0` 存储并发修复/单次重放/`sessions_index.json`/分页加载及 `ZBIT_TRACE_FILE` 已合入 `main`；基准对比见 [bench/BASELINE_REPORT.md](../bench/BASELINE_REPORT.md)、[bench/FX_COMPARISON.md](../bench/FX_COMPARISON.md) |
-| **阶段 2 扩展与远程能力** | 📝 **子代理设计定稿，其余待启动** | `task` 子代理已完成统一架构设计与 ADR-11 ~ ADR-20 定稿（见 [docs/SUBAGENT_DESIGN.md](SUBAGENT_DESIGN.md)）；`daemon serve` 强制 TLS-WS + 多令牌 RBAC、`daemon acp`、`session fork/attach/export`、MCP 客户端、插件包、Landlock/seccomp/bwrap OS 沙箱、流式投机提前分发消融实验待实施 |
+| **阶段 2 扩展与远程能力** | 📝 **子代理 / OS 沙箱 / MCP 设计定稿，待实施** | `task` 子代理（ADR-11 ~ ADR-20，见 [docs/SUBAGENT_DESIGN.md](SUBAGENT_DESIGN.md)）与跨平台 OS 沙箱 / MCP 客户端 Phase 2A（ADR-21 ~ ADR-30，见 [docs/SANDBOX_MCP_DESIGN.md](SANDBOX_MCP_DESIGN.md)）均已完成架构定稿；实施与 `daemon serve` 强制 TLS-WS + 多令牌 RBAC、`daemon acp`、`session fork/attach/export`、插件包、流式投机提前分发消融实验待启动 |
 | **技术债 TD-1：`tui.zig` 体量膨胀** | ✅ **已解决（Wave 3，`22747da`）** | [tui.zig](../src/tui.zig) 已瘦身为 `473` 行单一对外门面，内部拆分为 `src/tui/*.zig` 9 个无环子模块（`theme`/`markdown`/`composer`/`state`/`rpc`/`layout`/`input`/`render`/`tests`），并由 AST 级 `check_arch.zig` 机械强制门面边界 |
 | **技术债 TD-2：请求体零拷贝直写** | 📝 **已登记（按 §8 缓解策略延期）** | `src/llm.zig:assembleRequestJson` 目前在 L2 turn arena 组装完整 JSON body（每轮 `retain_with_limit` 回收），尚未实现由 `SegmentStore` 切片直接 `writev`/`iovec` 分段写出到 HTTP socket；实测阶段框架 CPU 开销已满足目标，列为后续极端大上下文优化项 |
 
@@ -1400,4 +1400,6 @@ cd /home/l/AI/apps/zbit
 
 结合 Codex / OpenCode / Claude Code / Crush / Pi 的设计取舍与 `zbit` 现网实现，确认阶段 2 子代理不引入第二套 Runner 或独立子进程，而是直接采用**「统一一等 `agent.Session` + 带血缘元数据（`SessionLineage`）+ 同源 WAL」**方案，完整规格、5 项主会话前置加固（中断穿透、持久化非正常终态 `turn_end`、运行时工具校验、独立 `cwd` 贯通、128-bit `host_op_id`）、无死锁信箱与 FIFO `InferenceGate`、4 类崩溃恢复协议及 4 个 PR 交付路线见 [docs/SUBAGENT_DESIGN.md](SUBAGENT_DESIGN.md)。
 
+### 10.14 阶段 2 OS 沙箱与 MCP 客户端架构定稿
 
+基于 `main @ f169af2` 逐行代码审计与 Zig `0.17.1` / Linux Landlock / macOS Seatbelt / MCP 规范核验，锁定阶段 2 **Track 1（跨平台 OS 沙箱）** 与 **Track 2（MCP 客户端 Phase 2A）** 架构（ADR-21 ~ ADR-30）：严守 10 文件核心 / 24 模块门禁（不新增 `src/sandbox.zig` / `src/mcp.zig`），采取**「共享基础加固串行（PR C）→ 引擎双轨并行（PR A `src/tools.zig` ∥ PR B `src/ext.zig`）→ 集成与跨平台验收串行（PR D / PR E）」**交付顺序；明确补齐 `Registry.freeze()` 与 `tid >= builtin_count` 错配、缺失 `HOME` `.zbit` 信任提权、`--sandbox` 断链、会话级 `cwd`、`CancelScope`/`JobManager` 泄漏、`host_op_id` 及 `outcome_unknown` 等 7 项 P0 基础陷阱；Track 1 锁定 Linux `zbit --internal-sandbox` self-reexec（最低 Landlock ABI 3 含 `TRUNCATE`）+ macOS 固定经审计 Seatbelt profile（含非 SIP 负控）+ `SandboxEnforcement`（禁 `auto` 静默降级）与不可变单次 `Grant`；Track 2 锁定用户级可信 `mcp.json`、`2025-11-25` stdio NDJSON（预留 `2026-07-28` 适配器边界）、静态冻结 `mcp_search`/`mcp_call`（`refresh=true` 消解懒发现悖论）、9 元组缓存键、实时 Schema 失配拒执行、`readOnlyHint` 零授权效力及强制 WAL（`--no-save` 拒绝）。完整规格、PR 路线与安全/性能门禁见 [docs/SANDBOX_MCP_DESIGN.md](SANDBOX_MCP_DESIGN.md)。
