@@ -788,6 +788,7 @@ pub fn hydrateTranscriptMessages(l0: std.mem.Allocator, state: *TuiAppState, obj
     state.pacer.clearRetainingCapacity();
     state.ticker_active.store(false, .release);
     state.md.reset(l0);
+    state.clearHistory(l0);
     state.chrome.clearTodos(l0);
     state.chrome.clearModifiedFiles(l0);
     state.details_expanded = false;
@@ -817,7 +818,10 @@ pub fn hydrateTranscriptMessages(l0: std.mem.Allocator, state: *TuiAppState, obj
             const name = if (mobj.get("name")) |nv| if (nv == .string) nv.string else "tool" else "tool";
             const content = if (mobj.get("content")) |cv| if (cv == .string) cv.string else "" else "";
             if (std.mem.eql(u8, role, "user")) {
-                if (content.len > 0) try state.md.appendUserMessage(l0, content);
+                if (content.len > 0) {
+                    try state.md.appendUserMessage(l0, content);
+                    try state.pushHistory(l0, content);
+                }
             } else if (std.mem.eql(u8, role, "assistant")) {
                 if (content.len > 0) {
                     try state.md.feedText(l0, content);

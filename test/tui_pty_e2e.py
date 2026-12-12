@@ -819,15 +819,12 @@ def main() -> int:
                 timeout=8.0,
                 desc="Session 3 initial TUI frame",
             )
-            # Persistent cross-session input history: pressing Up arrow immediately recalls last prompt from Session 1!
+            # Fresh session starts with empty session-scoped Up-arrow history (no cross-session bleed)
             pty_resume.write(b"\x1b[A")
-            pty_resume.wait_for(
-                lambda s: "third prompt" in s.row_text(21),
-                timeout=5.0,
-                desc="Cross-restart Up arrow recalls Session 1 prompt",
+            pty_resume.drain(0.1)
+            assert "third prompt" not in pty_resume.screen.row_text(21), (
+                f"Fresh session must not inherit unrelated previous session history: {pty_resume.screen.row_text(21)!r}"
             )
-            pty_resume.write(b"\x01\x0b")
-            pty_resume.drain(0.05)
 
             pty_resume.write(b"/resume ")
             pty_resume.wait_for(
@@ -844,6 +841,28 @@ def main() -> int:
                 timeout=8.0,
                 desc="/resume transcript restored",
             )
+
+            # After /resume, Up arrow recalls every turn of the resumed session in reverse chronological order
+            pty_resume.write(b"\x1b[A")
+            pty_resume.wait_for(
+                lambda s: "third prompt" in s.row_text(21),
+                timeout=5.0,
+                desc="/resume restores Turn 3 prompt into Up history",
+            )
+            pty_resume.write(b"\x1b[A")
+            pty_resume.wait_for(
+                lambda s: "second prompt" in s.row_text(21),
+                timeout=5.0,
+                desc="/resume restores Turn 2 prompt into Up history",
+            )
+            pty_resume.write(b"\x1b[A")
+            pty_resume.wait_for(
+                lambda s: "check @demo-skill please" in s.row_text(21),
+                timeout=5.0,
+                desc="/resume restores Turn 1 prompt into Up history",
+            )
+            pty_resume.write(b"\x01\x0b")
+            pty_resume.drain(0.05)
 
             # 9. End-to-end Rewind panel via /rewind: pick Turn 2, truncate Turn 3, prefill composer
             pty_resume.write(b"/rewind\r")
@@ -864,7 +883,15 @@ def main() -> int:
                 timeout=8.0,
                 desc="Rewind to turn 2 truncates timeline and prefills composer",
             )
-            pty_resume.write(b"\x03")  # clear prefilled composer before clean double-Ctrl+C exit
+            pty_resume.write(b"\x03")  # clear prefilled composer, then verify Up arrow now recalls Turn 2 (Turn 3 trimmed!)
+            pty_resume.drain(0.05)
+            pty_resume.write(b"\x1b[A")
+            pty_resume.wait_for(
+                lambda s: "second prompt" in s.row_text(21),
+                timeout=5.0,
+                desc="After /rewind to turn 2, Up recalls Turn 2 prompt cleanly",
+            )
+            pty_resume.write(b"\x03")
             pty_resume.drain(0.1)
             pty_resume.close_and_assert_clean()
         except Exception:

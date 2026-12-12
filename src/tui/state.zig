@@ -642,9 +642,6 @@ pub const TuiAppState = struct {
     effort_preview_orig_opt: ?usize = null,
     perm_preview_orig_opt: ?usize = null,
     view_preview_orig_opt: ?usize = null,
-    history_path_buf: [std.fs.max_path_bytes]u8 = @splat(0),
-    history_path_len: usize = 0,
-    history_disk_lines: usize = 0,
     notice_buf: [96]u8 = @splat(0),
     notice_len: usize = 0,
     /// Monotonic ms when the current notice was set (0 = unknown → treated as fresh).
@@ -951,43 +948,22 @@ pub const TuiAppState = struct {
         return comp.expandPasteMarkers(alloc, self.composer.items, @ptrCast(self.pastes.items));
     }
 
-    pub fn setHistoryPath(self: *TuiAppState, path: []const u8) void {
-        const n = @min(path.len, self.history_path_buf.len);
-        @memcpy(self.history_path_buf[0..n], path[0..n]);
-        self.history_path_len = n;
-    }
-
-    pub fn historyPath(self: *const TuiAppState) []const u8 {
-        return self.history_path_buf[0..self.history_path_len];
-    }
-
-    pub fn initPersistentHistory(self: *TuiAppState, l0: std.mem.Allocator, io: std.Io, env_map: *std.process.Environ.Map) void {
-        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    pub fn initPersistentPrefs(self: *TuiAppState, l0: std.mem.Allocator, io: std.Io, env_map: *std.process.Environ.Map) void {
         var tl_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const p: []const u8 = if (env_map.get("ZBIT_CONFIG_DIR")) |dir| blk: {
+        const tl_p: []const u8 = if (env_map.get("ZBIT_CONFIG_DIR")) |dir| blk: {
             if (dir.len == 0) break :blk "";
             const trimmed = std.mem.trimEnd(u8, dir, "/");
             const base = if (trimmed.len > 0) trimmed else "/";
-            const tl_p = std.fmt.bufPrint(&tl_buf, "{s}/timeline.json", .{base}) catch "";
-            if (tl_p.len > 0) {
-                self.setTimelinePrefsPath(tl_p);
-                self.loadTimelinePrefsFromDisk(l0, io);
-            }
-            break :blk std.fmt.bufPrint(&path_buf, "{s}/history.jsonl", .{base}) catch return;
+            break :blk std.fmt.bufPrint(&tl_buf, "{s}/timeline.json", .{base}) catch "";
         } else if (env_map.get("HOME")) |home| blk: {
             if (home.len == 0) break :blk "";
             const trimmed = std.mem.trimEnd(u8, home, "/");
             const base = if (trimmed.len > 0) trimmed else "";
-            const tl_p = std.fmt.bufPrint(&tl_buf, "{s}/.config/zbit/timeline.json", .{base}) catch "";
-            if (tl_p.len > 0) {
-                self.setTimelinePrefsPath(tl_p);
-                self.loadTimelinePrefsFromDisk(l0, io);
-            }
-            break :blk std.fmt.bufPrint(&path_buf, "{s}/.config/zbit/history.jsonl", .{base}) catch return;
+            break :blk std.fmt.bufPrint(&tl_buf, "{s}/.config/zbit/timeline.json", .{base}) catch "";
         } else "";
-        if (p.len == 0) return;
-        self.setHistoryPath(p);
-        self.loadHistoryFromDisk(l0, io);
+        if (tl_p.len == 0) return;
+        self.setTimelinePrefsPath(tl_p);
+        self.loadTimelinePrefsFromDisk(l0, io);
     }
 
     pub fn bumpTimelinePrefs(self: *TuiAppState) void {
@@ -1100,102 +1076,21 @@ pub const TuiAppState = struct {
         atomic.replace(io) catch return;
     }
 
-    pub fn loadHistoryFromDisk(self: *TuiAppState, l0: std.mem.Allocator, io: std.Io) void {
-        const path = self.historyPath();
-        if (path.len == 0) return;
-        const data = std.Io.Dir.cwd().readFileAlloc(io, path, l0, .limited(4 * 1024 * 1024)) catch return;
-        defer l0.free(data);
-
-        var line_cnt: usize = 0;
-        var it = std.mem.splitScalar(u8, data, '\n');
-        while (it.next()) |raw_line| {
-            const line = std.mem.trim(u8, raw_line, " \t\r");
-            if (line.len == 0) continue;
-            line_cnt += 1;
-            const parsed = std.json.parseFromSlice([]u8, l0, line, .{}) catch continue;
-            defer parsed.deinit();
-            if (parsed.value.len == 0) continue;
-            if (self.history.items.len > 0 and std.mem.eql(u8, self.history.items[self.history.items.len - 1], parsed.value)) continue;
-            if (self.history.items.len >= Layout.prompt_history_max) {
-                const oldest = self.history.orderedRemove(0);
-                l0.free(oldest);
-            }
-            const dup = l0.dupe(u8, parsed.value) catch continue;
-            self.history.append(l0, dup) catch {
-                l0.free(dup);
-                continue;
-            };
-        }
-        self.history_disk_lines = line_cnt;
+    pub fn clearHistory(self: *TuiAppState, alloc: std.mem.Allocator) void {
+        for (self.history.items) |h| alloc.free(h);
+        self.history.clearRetainingCapacity();
         self.history_idx = null;
-        if (self.history_disk_lines >= Layout.prompt_history_max + 256) {
-            self.rewriteHistoryFileAtomic(l0, io);
-        }
-    }
-
-    fn appendHistoryLineToDisk(self: *TuiAppState, alloc: std.mem.Allocator, io: std.Io, text: []const u8) void {
-        const path = self.historyPath();
-        if (path.len == 0) return;
-        const parent = std.fs.path.dirname(path) orelse ".";
-        if (!std.mem.eql(u8, parent, ".")) {
-            std.Io.Dir.cwd().createDirPath(io, parent) catch return;
-        }
-        var w: std.Io.Writer.Allocating = .init(alloc);
-        defer w.deinit();
-        std.json.Stringify.encodeJsonString(text, .{}, &w.writer) catch return;
-        w.writer.writeByte('\n') catch return;
-
-        var file = std.Io.Dir.cwd().createFile(io, path, .{ .read = true, .truncate = false }) catch return;
-        defer file.close(io);
-        const st = file.stat(io) catch return;
-        file.writePositionalAll(io, w.written(), st.size) catch return;
-        self.history_disk_lines += 1;
-        if (self.history_disk_lines >= Layout.prompt_history_max + 256) {
-            self.rewriteHistoryFileAtomic(alloc, io);
-        }
-    }
-
-    pub fn rewriteHistoryFileAtomic(self: *TuiAppState, alloc: std.mem.Allocator, io: std.Io) void {
-        const path = self.historyPath();
-        if (path.len == 0) return;
-        const parent = std.fs.path.dirname(path) orelse ".";
-        if (!std.mem.eql(u8, parent, ".")) {
-            std.Io.Dir.cwd().createDirPath(io, parent) catch return;
-        }
-        var w: std.Io.Writer.Allocating = .init(alloc);
-        defer w.deinit();
-        for (self.history.items) |entry| {
-            std.json.Stringify.encodeJsonString(entry, .{}, &w.writer) catch return;
-            w.writer.writeByte('\n') catch return;
-        }
-        var dir = std.Io.Dir.cwd().openDir(io, parent, .{ .iterate = true }) catch return;
-        defer dir.close(io);
-        const base = std.fs.path.basename(path);
-        var atomic = dir.createFileAtomic(io, base, .{ .make_path = true, .replace = true }) catch return;
-        defer atomic.deinit(io);
-        atomic.file.writeStreamingAll(io, w.written()) catch return;
-        atomic.file.sync(io) catch {};
-        atomic.replace(io) catch return;
-        self.history_disk_lines = self.history.items.len;
+        self.history_draft.clearRetainingCapacity();
     }
 
     pub fn pushHistory(self: *TuiAppState, alloc: std.mem.Allocator, text: []const u8) !void {
         if (text.len == 0) return;
-        if (self.history.items.len > 0 and std.mem.eql(u8, self.history.items[self.history.items.len - 1], text)) {
-            self.history_idx = null;
-            return;
-        }
         if (self.history.items.len >= Layout.prompt_history_max) {
             const oldest = self.history.orderedRemove(0);
             alloc.free(oldest);
         }
         try self.history.append(alloc, try alloc.dupe(u8, text));
         self.history_idx = null;
-        if (self.historyPath().len > 0) {
-            if (self.io_opt) |io| {
-                self.appendHistoryLineToDisk(alloc, io, text);
-            }
-        }
     }
 
     pub fn clearProviders(self: *TuiAppState, alloc: std.mem.Allocator) void {

@@ -1232,9 +1232,11 @@ fn handleKeyPressInner(
         return;
     }
     if (key.matches(vaxis.Key.up, .{})) {
-        if (moveCursorVertical(state.composer.items, state.cursor, -1)) |new_cur| {
-            state.cursor = new_cur;
-            return;
+        if (!(state.history_idx != null and state.cursor == state.composer.items.len)) {
+            if (moveCursorVertical(state.composer.items, state.cursor, -1)) |new_cur| {
+                state.cursor = new_cur;
+                return;
+            }
         }
         if (state.history.items.len > 0) {
             if (state.history_idx == null) {
@@ -1254,9 +1256,11 @@ fn handleKeyPressInner(
         return;
     }
     if (key.matches(vaxis.Key.down, .{})) {
-        if (moveCursorVertical(state.composer.items, state.cursor, 1)) |new_cur| {
-            state.cursor = new_cur;
-            return;
+        if (!(state.history_idx != null and state.cursor == state.composer.items.len)) {
+            if (moveCursorVertical(state.composer.items, state.cursor, 1)) |new_cur| {
+                state.cursor = new_cur;
+                return;
+            }
         }
         if (state.history_idx) |hidx| {
             state.composer.clearRetainingCapacity();
@@ -1344,7 +1348,6 @@ fn handleKeyPressInner(
                 if (slash.spec.id == .resume_cmd) sendSessionsListRpc(client, state);
                 return;
             }
-            if (slash.spec.id != .quit) try state.pushHistory(l0, text);
             state.commitSlashArgPreviews();
             try executeSlashCommand(l0, vx, tty_w, client, state, slash);
         } else if (try tryExecuteCustomSlashCommand(l0, client, state, text)) {
@@ -2057,6 +2060,7 @@ pub fn executeSlashCommand(
             state.pacer.clearRetainingCapacity();
             state.ticker_active.store(false, .release);
             state.md.reset(l0);
+            state.clearHistory(l0);
             state.chrome.clearTodos(l0);
             state.chrome.clearModifiedFiles(l0);
             state.details_expanded = false;

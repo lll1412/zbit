@@ -145,7 +145,7 @@ pub fn runWithPrompt(
     state.md.io_opt = io;
     state.stream_pacing_enabled = true;
     loadLocalTimezone(l0, io, env_map, &state);
-    state.initPersistentHistory(l0, io, env_map);
+    state.initPersistentPrefs(l0, io, env_map);
     {
         var ws_buf: [std.fs.max_path_bytes]u8 = undefined;
         if (std.Io.Dir.cwd().realPath(io, &ws_buf)) |rp_n| {

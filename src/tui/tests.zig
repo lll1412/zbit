@@ -4317,21 +4317,15 @@ test "Ctrl+P view picker supports live unconfirmed preview with Esc revert and E
     try std.testing.expect(std.mem.indexOf(u8, sent, "\"normal\"") != null);
 }
 
-test "persistent prompt history saves across sessions & restarts, handles CJK/newlines, and ignores /new or /quit" {
+test "composer history is strictly session-scoped per turn, ignores built-in slash commands, clears on /new, and syncs on /resume and /rewind" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const hist_path = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "cfg", "history.jsonl" });
-    defer gpa.free(hist_path);
-
-    // Session 1: submit CJK + multiline prompt, plus `/new` & `/quit` (only real messages should remain)
+    // Session 1: repeated & multiline turn inputs enter history 1-to-1; built-in slash commands do not; /new resets history
     {
         var h1 = try TestRenderHarness.init(gpa, io, 80, 24);
         defer h1.deinit();
         h1.state.io_opt = io;
-        h1.state.setHistoryPath(hist_path);
 
         const dev_null = try std.Io.Dir.openFileAbsolute(io, "/dev/null", .{ .mode = .write_only });
         defer dev_null.close(io);
@@ -4345,34 +4339,104 @@ test "persistent prompt history saves across sessions & restarts, handles CJK/ne
         h1.state.cursor = h1.state.composer.items.len;
         try handleKeyPress(gpa, &h1.vx, &h1.out.writer, &h1.client, &h1.state, .{ .codepoint = vaxis.Key.enter });
 
-        // Running `/quit` must NOT pollute prompt history
-        try h1.state.composer.appendSlice(gpa, "/quit");
+        // Consecutive identical turn prompt is still recorded as its own turn
+        try h1.state.composer.appendSlice(gpa, "继续");
         h1.state.cursor = h1.state.composer.items.len;
         try handleKeyPress(gpa, &h1.vx, &h1.out.writer, &h1.client, &h1.state, .{ .codepoint = vaxis.Key.enter });
+
+        // Built-in slash commands must NOT enter session turn history
+        for ([_][]const u8{ "/timeline compact", "/status", "/quit" }) |cmd_txt| {
+            h1.state.panel.open = false;
+            h1.state.composer.clearRetainingCapacity();
+            try h1.state.composer.appendSlice(gpa, cmd_txt);
+            h1.state.cursor = h1.state.composer.items.len;
+            try handleKeyPress(gpa, &h1.vx, &h1.out.writer, &h1.client, &h1.state, .{ .codepoint = vaxis.Key.enter });
+        }
         try std.testing.expect(h1.state.should_quit);
-        try std.testing.expectEqual(@as(usize, 2), h1.state.history.items.len);
+        h1.state.panel.open = false;
+        h1.state.should_quit = false;
+        try std.testing.expectEqual(@as(usize, 3), h1.state.history.items.len);
+
+        // Unsent draft preserved; Up steps 1 turn per keypress even across multi-line turn "line1\nline2"
+        h1.state.composer.clearRetainingCapacity();
+        try h1.state.composer.appendSlice(gpa, "unsent draft");
+        h1.state.cursor = h1.state.composer.items.len;
+
+        try handleKeyPress(gpa, &h1.vx, &h1.out.writer, &h1.client, &h1.state, .{ .codepoint = vaxis.Key.up });
+        try std.testing.expectEqualStrings("继续", h1.state.composer.items);
+        try handleKeyPress(gpa, &h1.vx, &h1.out.writer, &h1.client, &h1.state, .{ .codepoint = vaxis.Key.up });
+        try std.testing.expectEqualStrings("line1\nline2", h1.state.composer.items);
+        try handleKeyPress(gpa, &h1.vx, &h1.out.writer, &h1.client, &h1.state, .{ .codepoint = vaxis.Key.up });
+        try std.testing.expectEqualStrings("继续", h1.state.composer.items);
+
+        // Down steps forward through turns and restores unsent draft
+        try handleKeyPress(gpa, &h1.vx, &h1.out.writer, &h1.client, &h1.state, .{ .codepoint = vaxis.Key.down });
+        try std.testing.expectEqualStrings("line1\nline2", h1.state.composer.items);
+        try handleKeyPress(gpa, &h1.vx, &h1.out.writer, &h1.client, &h1.state, .{ .codepoint = vaxis.Key.down });
+        try std.testing.expectEqualStrings("继续", h1.state.composer.items);
+        try handleKeyPress(gpa, &h1.vx, &h1.out.writer, &h1.client, &h1.state, .{ .codepoint = vaxis.Key.down });
+        try std.testing.expectEqualStrings("unsent draft", h1.state.composer.items);
+
+        // /new clears session turn history cleanly
+        h1.state.composer.clearRetainingCapacity();
+        try h1.state.composer.appendSlice(gpa, "/new");
+        h1.state.cursor = h1.state.composer.items.len;
+        try handleKeyPress(gpa, &h1.vx, &h1.out.writer, &h1.client, &h1.state, .{ .codepoint = vaxis.Key.enter });
+        try std.testing.expectEqual(@as(usize, 0), h1.state.history.items.len);
     }
 
-    // Session 2 (fresh TuiAppState after app restart): Up arrow recalls newest -> oldest
+    // Session 2 (fresh app state): starts empty, /resume restores resumed session's per-turn prompts, /rewind trims them
     {
         var h2 = try TestRenderHarness.init(gpa, io, 80, 24);
         defer h2.deinit();
-        h2.state.io_opt = io;
-        h2.state.setHistoryPath(hist_path);
-        h2.state.loadHistoryFromDisk(gpa, io);
 
-        try std.testing.expectEqual(@as(usize, 2), h2.state.history.items.len);
+        // Fresh session has empty Up history (no bleed from unrelated sessions)
+        try std.testing.expectEqual(@as(usize, 0), h2.state.history.items.len);
+        try handleKeyPress(gpa, &h2.vx, &h2.out.writer, &h2.client, &h2.state, .{ .codepoint = vaxis.Key.up });
+        try std.testing.expectEqualStrings("", h2.state.composer.items);
+
+        // Simulate `session/resume` response with 3 turns
+        h2.state.req_session_resume = 91;
+        try handleRpcEvent(
+            gpa,
+            &h2.state,
+            &h2.client,
+            "{\"jsonrpc\":\"2.0\",\"id\":91,\"result\":{\"resumed\":true,\"session_id\":\"s_1\",\"branch_generation\":0,\"messages\":[" ++
+                "{\"role\":\"user\",\"content\":\"turn one prompt\"}," ++
+                "{\"role\":\"assistant\",\"content\":\"reply one\"}," ++
+                "{\"role\":\"user\",\"content\":\"line1\\nline2\"}," ++
+                "{\"role\":\"assistant\",\"content\":\"reply two\"}," ++
+                "{\"role\":\"user\",\"content\":\"turn three prompt\"}," ++
+                "{\"role\":\"assistant\",\"content\":\"reply three\"}" ++
+                "]}}",
+        );
+        try std.testing.expectEqual(@as(usize, 3), h2.state.history.items.len);
+        try handleKeyPress(gpa, &h2.vx, &h2.out.writer, &h2.client, &h2.state, .{ .codepoint = vaxis.Key.up });
+        try std.testing.expectEqualStrings("turn three prompt", h2.state.composer.items);
         try handleKeyPress(gpa, &h2.vx, &h2.out.writer, &h2.client, &h2.state, .{ .codepoint = vaxis.Key.up });
         try std.testing.expectEqualStrings("line1\nline2", h2.state.composer.items);
-
-        // On multi-line draft, first Up moves cursor to line 0, second Up recalls previous item `"继续"`
         try handleKeyPress(gpa, &h2.vx, &h2.out.writer, &h2.client, &h2.state, .{ .codepoint = vaxis.Key.up });
-        try handleKeyPress(gpa, &h2.vx, &h2.out.writer, &h2.client, &h2.state, .{ .codepoint = vaxis.Key.up });
-        try std.testing.expectEqualStrings("继续", h2.state.composer.items);
+        try std.testing.expectEqualStrings("turn one prompt", h2.state.composer.items);
 
-        // /new does NOT clear persistent history
-        h2.state.md.reset(gpa);
+        // Simulate `session/rewind` back to Turn 2: prefills Turn 3 prompt and trims history to Turn 1..2
+        h2.state.req_session_rewind = 92;
+        try handleRpcEvent(
+            gpa,
+            &h2.state,
+            &h2.client,
+            "{\"jsonrpc\":\"2.0\",\"id\":92,\"result\":{\"turn_idx\":2,\"turn_count\":2,\"branch_generation\":1,\"rewound_prompt\":\"turn three prompt\",\"messages\":[" ++
+                "{\"role\":\"user\",\"content\":\"turn one prompt\"}," ++
+                "{\"role\":\"assistant\",\"content\":\"reply one\"}," ++
+                "{\"role\":\"user\",\"content\":\"line1\\nline2\"}," ++
+                "{\"role\":\"assistant\",\"content\":\"reply two\"}" ++
+                "]}}",
+        );
+        try std.testing.expectEqualStrings("turn three prompt", h2.state.composer.items);
         try std.testing.expectEqual(@as(usize, 2), h2.state.history.items.len);
+        h2.state.composer.clearRetainingCapacity();
+        h2.state.cursor = 0;
+        try handleKeyPress(gpa, &h2.vx, &h2.out.writer, &h2.client, &h2.state, .{ .codepoint = vaxis.Key.up });
+        try std.testing.expectEqualStrings("line1\nline2", h2.state.composer.items);
     }
 }
 
