@@ -853,6 +853,27 @@ pub const Session = struct {
 
         var restored_count: usize = 0;
         if (restore_files and target_snap_idx < self.jobs.edit_snapshots.items.len) {
+            // Preflight: verify every snapshot blob exists and matches prev_sha256 before
+            // modifying any workspace file or mutating session state.
+            {
+                var vi: usize = self.jobs.edit_snapshots.items.len;
+                while (vi > target_snap_idx) {
+                    vi -= 1;
+                    const snap = self.jobs.edit_snapshots.items[vi];
+                    if (snap.prev_blob_id) |bid| {
+                        const orig_bytes = try self.blobs.readImmutable(self.io, l0, bid);
+                        defer l0.free(orig_bytes);
+                        if (snap.prev_sha256) |expected_sha| {
+                            var actual_sha: [32]u8 = undefined;
+                            std.crypto.hash.sha2.Sha256.hash(orig_bytes, &actual_sha, .{});
+                            if (!std.mem.eql(u8, &actual_sha, &expected_sha)) {
+                                return error.BlobDigestMismatch;
+                            }
+                        }
+                    }
+                }
+            }
+
             var i: usize = self.jobs.edit_snapshots.items.len;
             while (i > target_snap_idx) {
                 i -= 1;
@@ -860,10 +881,16 @@ pub const Session = struct {
                 if (snap.prev_blob_id) |bid| {
                     const orig_bytes = try self.blobs.readImmutable(self.io, l0, bid);
                     defer l0.free(orig_bytes);
-                    try writeFileAtomicSync(self.io, snap.path, orig_bytes);
 
                     var sha: [32]u8 = undefined;
                     std.crypto.hash.sha2.Sha256.hash(orig_bytes, &sha, .{});
+                    if (snap.prev_sha256) |expected_sha| {
+                        if (!std.mem.eql(u8, &sha, &expected_sha)) {
+                            return error.BlobDigestMismatch;
+                        }
+                    }
+
+                    try writeFileAtomicSync(self.io, snap.path, orig_bytes);
                     try self.jobs.recordFileState(snap.path, .{
                         .mtime_ns = std.Io.Timestamp.now(self.io, .real).nanoseconds,
                         .size = orig_bytes.len,
@@ -6567,6 +6594,102 @@ test "rewindToTurnWithFiles restores EditSnapshotRef file snapshot and appends <
     // <branch_fork> appended to L1 tail
     const last_entry = sess.history.items[sess.history.items.len - 1];
     try std.testing.expect(std.mem.indexOf(u8, last_entry.content, "<branch_fork from_turn=\"0\" new_gen=\"1\" files_restored=\"true\">") != null);
+}
+
+test "rewindToTurnWithFiles rejects tampered blob digest without clobbering workspace files" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "first.txt", .data = "first original\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "second.txt", .data = "second original\n" });
+    const first_path = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "first.txt" });
+    defer gpa.free(first_path);
+    const second_path = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "second.txt" });
+    defer gpa.free(second_path);
+    const wal_path = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "tamper.wal" });
+    defer gpa.free(wal_path);
+    const blob_dir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "blobs" });
+    defer gpa.free(blob_dir);
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, "/tmp/proj", .{});
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const sess = try Session.create(&allocs, io, .{
+        .wal_path = wal_path,
+        .blob_dir = blob_dir,
+    }, &ext, &reg);
+    defer sess.deinit();
+
+    var arena_inst: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_inst.deinit();
+    const l2 = arena_inst.allocator();
+    var sched = tools.Scheduler.init(l2, io, &sess.jobs, &reg, null, null);
+
+    // Read + edit both files so two EditSnapshotRef entries exist (snapshot 0 -> first.txt, snapshot 1 -> second.txt).
+    const read1 = try std.json.Stringify.valueAlloc(l2, .{ .path = first_path }, .{});
+    const read2 = try std.json.Stringify.valueAlloc(l2, .{ .path = second_path }, .{});
+    try sched.submitAtSlot(.{ .step_idx = 0, .tool_index = 0 }, .{ .call_id = "r1", .name = "read", .args_json = read1 });
+    try sched.submitAtSlot(.{ .step_idx = 0, .tool_index = 1 }, .{ .call_id = "r2", .name = "read", .args_json = read2 });
+    _ = try sched.joinAll();
+
+    const edit1 = try std.json.Stringify.valueAlloc(l2, .{ .path = first_path, .old_text = "first original", .new_text = "first mutated" }, .{});
+    try sched.submitAtSlot(.{ .step_idx = 1, .tool_index = 0 }, .{ .call_id = "e1", .name = "edit", .args_json = edit1 });
+    const e1_res = try sched.joinAll();
+    try std.testing.expect(!e1_res[e1_res.len - 1].is_error);
+
+    const edit2 = try std.json.Stringify.valueAlloc(l2, .{ .path = second_path, .old_text = "second original", .new_text = "second mutated" }, .{});
+    try sched.submitAtSlot(.{ .step_idx = 2, .tool_index = 0 }, .{ .call_id = "e2", .name = "edit", .args_json = edit2 });
+    const e2_res = try sched.joinAll();
+    try std.testing.expect(!e2_res[e2_res.len - 1].is_error);
+
+    try std.testing.expectEqual(@as(usize, 2), sess.jobs.edit_snapshots.items.len);
+    const first_bid = sess.jobs.edit_snapshots.items[0].prev_blob_id.?;
+
+    // Tamper with snapshot 0's blob on disk (visited after snapshot 1 in reverse walk).
+    var blob_name_buf: [64]u8 = undefined;
+    const first_blob_name = try std.fmt.bufPrint(&blob_name_buf, "blob_{d}.dat", .{first_bid});
+    {
+        var bdir = try std.Io.Dir.cwd().openDir(io, blob_dir, .{});
+        defer bdir.close(io);
+        try bdir.writeFile(io, .{ .sub_path = first_blob_name, .data = "WRONG CONTENT FROM COLLISION\n" });
+    }
+
+    // Rewind MUST fail with BlobDigestMismatch and leave BOTH workspace files and session state un-clobbered.
+    try std.testing.expectError(error.BlobDigestMismatch, sess.rewindToTurnWithFiles(0, true));
+
+    const first_after_fail = try std.Io.Dir.cwd().readFileAlloc(io, first_path, gpa, .limited(4096));
+    defer gpa.free(first_after_fail);
+    try std.testing.expectEqualStrings("first mutated\n", first_after_fail);
+
+    const second_after_fail = try std.Io.Dir.cwd().readFileAlloc(io, second_path, gpa, .limited(4096));
+    defer gpa.free(second_after_fail);
+    try std.testing.expectEqualStrings("second mutated\n", second_after_fail);
+
+    try std.testing.expectEqual(@as(u32, 0), sess.branch_generation);
+    try std.testing.expectEqual(@as(usize, 2), sess.jobs.edit_snapshots.items.len);
+
+    // Once valid blob bytes are in place, rewind succeeds and restores both files cleanly.
+    {
+        var bdir = try std.Io.Dir.cwd().openDir(io, blob_dir, .{});
+        defer bdir.close(io);
+        try bdir.writeFile(io, .{ .sub_path = first_blob_name, .data = "first original\n" });
+    }
+    const rw = try sess.rewindToTurnWithFiles(0, true);
+    try std.testing.expectEqual(@as(u32, 1), rw.new_branch_generation);
+    try std.testing.expectEqual(@as(usize, 2), rw.restored_file_count);
+
+    const first_restored = try std.Io.Dir.cwd().readFileAlloc(io, first_path, gpa, .limited(4096));
+    defer gpa.free(first_restored);
+    try std.testing.expectEqualStrings("first original\n", first_restored);
+
+    const second_restored = try std.Io.Dir.cwd().readFileAlloc(io, second_path, gpa, .limited(4096));
+    defer gpa.free(second_restored);
+    try std.testing.expectEqualStrings("second original\n", second_restored);
 }
 
 test "steer injects <user_steer> into L1 tail on next step without altering in-flight step 0" {

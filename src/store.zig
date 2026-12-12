@@ -83,58 +83,121 @@ pub const BlobStore = struct {
     root_dir: []const u8,
     next_id: u64 = 1,
     id_synced: bool = false,
+    mutex: std.Io.Mutex = .init,
 
     pub fn init(root_dir: []const u8) BlobStore {
         return .{ .root_dir = root_dir };
     }
 
-    fn syncNextIdLocked(self: *BlobStore, io: std.Io, dir: std.Io.Dir) void {
-        if (self.id_synced) return;
-        self.id_synced = true;
+    fn scanMaxBlobId(io: std.Io, dir: std.Io.Dir) !u64 {
         var it = dir.iterate();
         var max_id: u64 = 0;
-        while (it.next(io) catch null) |ent| {
-            if (ent.kind != .file) continue;
+        while (try it.next(io)) |ent| {
             if (std.mem.startsWith(u8, ent.name, "blob_") and std.mem.endsWith(u8, ent.name, ".dat")) {
                 const num_slice = ent.name["blob_".len .. ent.name.len - ".dat".len];
                 const parsed = std.fmt.parseInt(u64, num_slice, 10) catch continue;
                 if (parsed > max_id) max_id = parsed;
             }
         }
-        if (max_id >= self.next_id) self.next_id = max_id + 1;
+        return max_id;
     }
 
-    /// 严格持久化序：write -> fsync(blob) -> atomic replace -> fsync(dir) -> 返回 blob_id + sha256
+    fn syncNextIdLocked(self: *BlobStore, io: std.Io, dir: std.Io.Dir, force_rescan: bool) !void {
+        if (self.id_synced and !force_rescan) return;
+        const max_id = try scanMaxBlobId(io, dir);
+        if (max_id >= self.next_id) {
+            self.next_id = std.math.add(u64, max_id, 1) catch return error.BlobIdOverflow;
+        }
+        self.id_synced = true;
+    }
+
+    /// 严格持久化序：write(unique tmp) -> fsync(tmp) -> atomic no-replace link(retry on collision) -> unlink(tmp) -> fsync(dir) -> 返回 blob_id + sha256
     pub fn writeAtomicWithSha256(self: *BlobStore, io: std.Io, bytes: []const u8, mime: []const u8) !BlobWriteResult {
         _ = mime;
-        try std.Io.Dir.cwd().createDirPath(io, self.root_dir);
-        var dir = try std.Io.Dir.cwd().openDir(io, self.root_dir, .{ .iterate = true });
-        defer dir.close(io);
-        self.syncNextIdLocked(io, dir);
-
-        const id = self.next_id;
-        self.next_id += 1;
-
         var sha: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(bytes, &sha, .{});
 
-        var name_buf: [64]u8 = undefined;
-        const name = try std.fmt.bufPrint(&name_buf, "blob_{d}.dat", .{id});
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
 
-        var atomic = try dir.createFileAtomic(io, name, .{
-            .make_path = true,
-            .replace = true,
-        });
-        defer atomic.deinit(io);
+        try std.Io.Dir.cwd().createDirPath(io, self.root_dir);
+        var dir = try std.Io.Dir.cwd().openDir(io, self.root_dir, .{ .iterate = true });
+        defer dir.close(io);
+        try self.syncNextIdLocked(io, dir, false);
 
-        try atomic.file.writeStreamingAll(io, bytes);
-        try atomic.file.sync(io);
-        try atomic.replace(io);
-        try syncDir(dir);
-        return .{ .id = id, .sha256 = sha };
+        var tmp_name_buf: [64]u8 = undefined;
+        var tmp_name: []const u8 = &.{};
+        var tmp_file: std.Io.File = undefined;
+        var tmp_created = false;
+        defer if (tmp_created) {
+            dir.deleteFile(io, tmp_name) catch {};
+        };
+
+        var tmp_attempts: usize = 0;
+        while (true) : (tmp_attempts += 1) {
+            var rand_id: u64 = undefined;
+            io.random(std.mem.asBytes(&rand_id));
+            tmp_name = try std.fmt.bufPrint(&tmp_name_buf, ".blob_{x:0>16}.tmp", .{rand_id});
+            tmp_file = dir.createFile(io, tmp_name, .{ .exclusive = true }) catch |err| switch (err) {
+                error.PathAlreadyExists => {
+                    if (tmp_attempts >= 64) return err;
+                    continue;
+                },
+                else => return err,
+            };
+            tmp_created = true;
+            break;
+        }
+
+        {
+            defer tmp_file.close(io);
+            try tmp_file.writeStreamingAll(io, bytes);
+            try tmp_file.sync(io);
+        }
+
+        const max_publish_attempts: usize = 4096;
+        var attempt: usize = 0;
+        while (attempt < max_publish_attempts) : (attempt += 1) {
+            const id = self.next_id;
+            var name_buf: [64]u8 = undefined;
+            const name = try std.fmt.bufPrint(&name_buf, "blob_{d}.dat", .{id});
+
+            const published = blk: {
+                if (dir.hardLink(tmp_name, dir, name, io, .{ .follow_symlinks = false })) |_| {
+                    break :blk true;
+                } else |err| switch (err) {
+                    error.PathAlreadyExists => break :blk false,
+                    error.OperationUnsupported => {
+                        if (dir.renamePreserve(tmp_name, dir, name, io)) |_| {
+                            tmp_created = false;
+                            break :blk true;
+                        } else |rerr| switch (rerr) {
+                            error.PathAlreadyExists => break :blk false,
+                            else => return rerr,
+                        }
+                    },
+                    else => return err,
+                }
+            };
+
+            if (published) {
+                self.next_id = std.math.add(u64, id, 1) catch std.math.maxInt(u64);
+                if (tmp_created) {
+                    dir.deleteFile(io, tmp_name) catch {};
+                    tmp_created = false;
+                }
+                try syncDir(dir);
+                return .{ .id = id, .sha256 = sha };
+            }
+
+            self.next_id = std.math.add(u64, id, 1) catch return error.BlobIdOverflow;
+            try self.syncNextIdLocked(io, dir, true);
+        }
+
+        return error.BlobPublishExhausted;
     }
 
-    /// 严格持久化序：write -> fsync(blob) -> atomic replace -> fsync(dir) -> 返回 blob_id
+    /// 严格持久化序：write(unique tmp) -> fsync(tmp) -> atomic no-replace link -> unlink(tmp) -> fsync(dir) -> 返回 blob_id
     pub fn writeAtomic(self: *BlobStore, io: std.Io, bytes: []const u8, mime: []const u8) !u64 {
         const res = try self.writeAtomicWithSha256(io, bytes, mime);
         return res.id;
@@ -1028,6 +1091,192 @@ test "BlobStore atomic write and WAL torn_tail recovery vs mid_corrupt halt" {
         try f.writePositionalAll(io, "XXXX", 0);
     }
     try std.testing.expectEqual(WalHealth.halted_corrupt, try reader.auditHealth(io, gpa));
+}
+
+test "BlobStore interleaved cross-session writes never collide and leave no temp files" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const blob_dir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "shared_blobs" });
+    defer gpa.free(blob_dir);
+
+    var sess_a = BlobStore.init(blob_dir);
+    var sess_b = BlobStore.init(blob_dir);
+
+    // Interleave writes across two independent BlobStore instances sharing one blobs/ directory.
+    // After sess_a writes id=1 and sess_b writes id=2, sess_a still caches next_id=2 and MUST
+    // detect PathAlreadyExists, rescan, and advance without overwriting sess_b's blob_2.dat.
+    const r_a1 = try sess_a.writeAtomicWithSha256(io, "session-A-payload-1", "text/plain");
+    const r_b1 = try sess_b.writeAtomicWithSha256(io, "session-B-payload-1", "text/plain");
+    const r_a2 = try sess_a.writeAtomicWithSha256(io, "session-A-payload-2", "text/plain");
+    const r_b2 = try sess_b.writeAtomicWithSha256(io, "session-B-payload-2", "text/plain");
+    const r_a3 = try sess_a.writeAtomicWithSha256(io, "session-A-payload-3", "text/plain");
+    const r_b3 = try sess_b.writeAtomicWithSha256(io, "session-B-payload-3", "text/plain");
+
+    const results = [_]struct { res: BlobWriteResult, expected: []const u8 }{
+        .{ .res = r_a1, .expected = "session-A-payload-1" },
+        .{ .res = r_b1, .expected = "session-B-payload-1" },
+        .{ .res = r_a2, .expected = "session-A-payload-2" },
+        .{ .res = r_b2, .expected = "session-B-payload-2" },
+        .{ .res = r_a3, .expected = "session-A-payload-3" },
+        .{ .res = r_b3, .expected = "session-B-payload-3" },
+    };
+
+    // Every write gets a strictly distinct monotonic ID and its content + SHA-256 remain intact.
+    for (results, 0..) |item, i| {
+        try std.testing.expectEqual(@as(u64, i + 1), item.res.id);
+        var expected_sha: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(item.expected, &expected_sha, .{});
+        try std.testing.expectEqualSlices(u8, &expected_sha, &item.res.sha256);
+
+        const got = try sess_a.readImmutable(io, gpa, item.res.id);
+        defer gpa.free(got);
+        try std.testing.expectEqualStrings(item.expected, got);
+    }
+
+    // Reopen monotonicity after interleaved writes.
+    var sess_c = BlobStore.init(blob_dir);
+    const r_c1 = try sess_c.writeAtomicWithSha256(io, "session-C-reopen", "text/plain");
+    try std.testing.expectEqual(@as(u64, 7), r_c1.id);
+    const got_c1 = try sess_b.readImmutable(io, gpa, r_c1.id);
+    defer gpa.free(got_c1);
+    try std.testing.expectEqualStrings("session-C-reopen", got_c1);
+
+    // Concurrent writes from two independent instances via Io.Group never collide or corrupt.
+    const WorkerCtx = struct {
+        store: *BlobStore,
+        io: std.Io,
+        prefix: []const u8,
+        ids: [8]u64 = @splat(0),
+        err: ?anyerror = null,
+
+        fn run(ctx: *@This()) void {
+            for (0..ctx.ids.len) |idx| {
+                var buf: [64]u8 = undefined;
+                const payload = std.fmt.bufPrint(&buf, "{s}-{d}", .{ ctx.prefix, idx }) catch |e| {
+                    ctx.err = e;
+                    return;
+                };
+                ctx.ids[idx] = ctx.store.writeAtomic(ctx.io, payload, "text/plain") catch |e| {
+                    ctx.err = e;
+                    return;
+                };
+            }
+        }
+    };
+
+    var conc_a = BlobStore.init(blob_dir);
+    var conc_b = BlobStore.init(blob_dir);
+    var wa: WorkerCtx = .{ .store = &conc_a, .io = io, .prefix = "conc-A" };
+    var wb: WorkerCtx = .{ .store = &conc_b, .io = io, .prefix = "conc-B" };
+    var group: std.Io.Group = .init;
+    try group.concurrent(io, WorkerCtx.run, .{&wa});
+    try group.concurrent(io, WorkerCtx.run, .{&wb});
+    try group.await(io);
+    try std.testing.expect(wa.err == null);
+    try std.testing.expect(wb.err == null);
+
+    var seen_ids: std.AutoHashMap(u64, void) = .init(gpa);
+    defer seen_ids.deinit();
+    for (0..8) |idx| {
+        try std.testing.expect(!seen_ids.contains(wa.ids[idx]));
+        try seen_ids.put(wa.ids[idx], {});
+        var exp_buf: [64]u8 = undefined;
+        const exp = try std.fmt.bufPrint(&exp_buf, "conc-A-{d}", .{idx});
+        const got = try conc_a.readImmutable(io, gpa, wa.ids[idx]);
+        defer gpa.free(got);
+        try std.testing.expectEqualStrings(exp, got);
+    }
+    for (0..8) |idx| {
+        try std.testing.expect(!seen_ids.contains(wb.ids[idx]));
+        try seen_ids.put(wb.ids[idx], {});
+        var exp_buf: [64]u8 = undefined;
+        const exp = try std.fmt.bufPrint(&exp_buf, "conc-B-{d}", .{idx});
+        const got = try conc_b.readImmutable(io, gpa, wb.ids[idx]);
+        defer gpa.free(got);
+        try std.testing.expectEqualStrings(exp, got);
+    }
+
+    // Verify no stray .tmp files exist in the blob directory.
+    var dir = try std.Io.Dir.cwd().openDir(io, blob_dir, .{ .iterate = true });
+    defer dir.close(io);
+    var it = dir.iterate();
+    var blob_count: usize = 0;
+    while (try it.next(io)) |ent| {
+        try std.testing.expect(!std.mem.endsWith(u8, ent.name, ".tmp"));
+        try std.testing.expect(std.mem.startsWith(u8, ent.name, "blob_"));
+        try std.testing.expect(std.mem.endsWith(u8, ent.name, ".dat"));
+        blob_count += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 7 + 16), blob_count);
+}
+
+test "BlobStore propagates dir errors and cleans up temp file on interrupted publish" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // 1. Root path blocked by a regular file propagates creation/open error cleanly.
+    try tmp.dir.writeFile(io, .{ .sub_path = "not_a_dir", .data = "blocker" });
+    const bad_root = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "not_a_dir" });
+    defer gpa.free(bad_root);
+    var bad_bs = BlobStore.init(bad_root);
+    try std.testing.expect(std.meta.isError(bad_bs.writeAtomic(io, "x", "text/plain")));
+
+    // 2. Unreadable directory propagates enumeration/open error instead of swallowing it (non-root POSIX).
+    if (@import("builtin").os.tag != .windows and std.posix.system.geteuid() != 0) {
+        const perm_dir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "no_read_blobs" });
+        defer gpa.free(perm_dir);
+        try std.Io.Dir.cwd().createDirPath(io, perm_dir);
+        var d = try std.Io.Dir.cwd().openDir(io, perm_dir, .{ .iterate = true });
+        defer {
+            d.setPermissions(io, .fromMode(0o755)) catch {};
+            d.close(io);
+        }
+        try d.writeFile(io, .{ .sub_path = "blob_1.dat", .data = "existing-protected" });
+        try d.setPermissions(io, .fromMode(0o300)); // write+exec only, no read for directory scan
+
+        var perm_bs = BlobStore.init(perm_dir);
+        try std.testing.expectError(error.AccessDenied, perm_bs.writeAtomic(io, "should-fail", "text/plain"));
+
+        try d.setPermissions(io, .fromMode(0o755));
+        const intact = try perm_bs.readImmutable(io, gpa, 1);
+        defer gpa.free(intact);
+        try std.testing.expectEqualStrings("existing-protected", intact);
+    }
+
+    // 3. Interrupted publish after temp file staging + collision rescan cleans up .tmp file and preserves existing blobs.
+    const blob_dir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "cleanup_blobs" });
+    defer gpa.free(blob_dir);
+    var bs = BlobStore.init(blob_dir);
+    const id1 = try bs.writeAtomic(io, "initial", "text/plain");
+    try std.testing.expectEqual(@as(u64, 1), id1);
+
+    // Externally occupy blob_2.dat (next_id) and maxInt(u64) so bs stages a temp file, hits
+    // PathAlreadyExists on blob_2.dat, rescans, and fails with BlobIdOverflow.
+    {
+        var dir = try std.Io.Dir.cwd().openDir(io, blob_dir, .{ .iterate = true });
+        defer dir.close(io);
+        try dir.writeFile(io, .{ .sub_path = "blob_2.dat", .data = "external-owner" });
+        try dir.writeFile(io, .{ .sub_path = "blob_18446744073709551615.dat", .data = "max-sentinel" });
+    }
+
+    try std.testing.expectError(error.BlobIdOverflow, bs.writeAtomic(io, "must-cleanup-tmp", "text/plain"));
+
+    // Confirm blob_2.dat was NOT overwritten and ZERO .tmp files leaked.
+    const owner = try bs.readImmutable(io, gpa, 2);
+    defer gpa.free(owner);
+    try std.testing.expectEqualStrings("external-owner", owner);
+
+    var dir = try std.Io.Dir.cwd().openDir(io, blob_dir, .{ .iterate = true });
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (try it.next(io)) |ent| {
+        try std.testing.expect(!std.mem.endsWith(u8, ent.name, ".tmp"));
+    }
 }
 
 test "WAL forward compatibility and outcome_unknown replay summary" {
