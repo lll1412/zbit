@@ -12,6 +12,7 @@ const md_mod = @import("tui/markdown.zig");
 const comp = @import("tui/composer.zig");
 const state_mod = @import("tui/state.zig");
 const chrome_data = @import("tui/chrome_data.zig");
+const chrome = @import("tui/chrome.zig");
 const rpc = @import("tui/rpc.zig");
 const input = @import("tui/input.zig");
 const render = @import("tui/render.zig");
@@ -73,8 +74,10 @@ pub const ConfigGroup = comp.ConfigGroup;
 pub const ConfigFieldId = comp.ConfigFieldId;
 pub const ConfigField = comp.ConfigField;
 pub const DataPanelState = comp.DataPanelState;
+pub const ExitSummary = chrome.ExitSummary;
+pub const formatExitSummary = chrome.formatExitSummary;
 
-pub fn run(l0: std.mem.Allocator, io: std.Io, env_map: *std.process.Environ.Map, client: *serve.Client) !void {
+pub fn run(l0: std.mem.Allocator, io: std.Io, env_map: *std.process.Environ.Map, client: *serve.Client) !ExitSummary {
     return runWithPrompt(l0, io, env_map, client, null);
 }
 
@@ -84,7 +87,7 @@ pub fn runWithPrompt(
     env_map: *std.process.Environ.Map,
     client: *serve.Client,
     initial_prompt: ?[]const u8,
-) !void {
+) !ExitSummary {
     const no_color = env_map.get("NO_COLOR") != null;
 
     var tty_buf: [8192]u8 = undefined;
@@ -143,6 +146,7 @@ pub fn runWithPrompt(
     var state = TuiAppState.init(no_color);
     state.io_opt = io;
     state.md.io_opt = io;
+    state.session_start_ms = theme.nowTuiMs(io);
     state.stream_pacing_enabled = true;
     loadLocalTimezone(l0, io, env_map, &state);
     state.initPersistentPrefs(l0, io, env_map);
@@ -254,6 +258,37 @@ pub fn runWithPrompt(
             state.wakeTicker();
         }
     }
+
+    var summary: ExitSummary = .{
+        .enabled = state.exit_summary_enabled,
+        .no_color = no_color,
+        .cols = vx.window().width,
+        .tokens = state.tokens(),
+        .total_prompt_tokens = state.session_total_prompt_tokens,
+        .total_cached_tokens = state.session_total_cached_tokens,
+        .total_completion_tokens = state.session_total_completion_tokens,
+        .ctx_pct = @intCast(@min(@as(u32, 100), state.ctx_pct)),
+    };
+    summary.setVersion(state.chrome.version());
+    if (state.workspace_name_len > 0) summary.setWorkspace(state.workspaceName());
+    summary.setProvider(state.activeProvider());
+    summary.setModel(state.activeModel());
+
+    const end_ms = theme.nowTuiMs(io);
+    if (state.session_start_ms > 0 and end_ms >= state.session_start_ms) {
+        summary.duration_ms = @intCast(end_ms - state.session_start_ms);
+    }
+    if (summary.total_prompt_tokens > 0) {
+        summary.kv_hit_pct = @intCast(@min(@as(u64, 100), (summary.total_cached_tokens * 100) / summary.total_prompt_tokens));
+    } else {
+        summary.kv_hit_pct = @intCast(@min(@as(u32, 100), state.kv_pct));
+    }
+    summary.modified_files_count = state.chrome.modified_files.items.len;
+    for (state.chrome.modified_files.items) |mf| {
+        summary.modified_added +|= mf.added;
+        summary.modified_removed +|= mf.removed;
+    }
+    return summary;
 }
 
 pub const TuiBenchMetrics = struct {

@@ -995,6 +995,11 @@ pub const TuiAppState = struct {
     prompt_tokens: u64 = 0,
     cached_tokens: u64 = 0,
     completion_tokens: u64 = 0,
+    session_start_ms: i64 = 0,
+    session_total_prompt_tokens: u64 = 0,
+    session_total_cached_tokens: u64 = 0,
+    session_total_completion_tokens: u64 = 0,
+    exit_summary_enabled: bool = true,
     shimmer_active: std.atomic.Value(bool) = .init(false),
     ticker_active: std.atomic.Value(bool) = .init(false),
     ticker_fast: std.atomic.Value(bool) = .init(false),
@@ -2204,6 +2209,10 @@ pub fn syncLocalStateFromPanelField(state: *TuiAppState, fid: ConfigFieldId) voi
         },
         .notify => {
             if (chrome_data.NotifyMode.fromStr(state.panel.field(.notify).value())) |nm| state.chrome.notify_mode = nm;
+        },
+        .exit_summary => {
+            const ev = state.panel.field(.exit_summary).value();
+            state.exit_summary_enabled = !(std.mem.eql(u8, ev, "false") or std.mem.eql(u8, ev, "off"));
         },
         else => {},
     }
