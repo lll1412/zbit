@@ -154,9 +154,11 @@ pub const SCALAR_CONFIG_SPECS = [_]ConfigScalarSpec{
         .rpc_key = "sandbox",
         .cli_label = "sandbox",
         .panel_label = "sandbox",
-        .json_leaf = "sandbox",
+        .json_section = "sandbox",
+        .json_leaf = "mode",
         .group = .internal,
         .always_project_locked = true,
+        .save_in_global_json = true,
         .include_in_format_json = true,
     },
     .{
@@ -1004,7 +1006,9 @@ pub const ConfigStore = struct {
             if (prov.source != .builtin) return true;
         }
         const er = existing_root orelse return false;
-        if (er.get(spec.key) != null) return true;
+        if (er.get(spec.key)) |v| {
+            if (spec.json_section == null or v != .object) return true;
+        }
         if (spec.json_section) |sec| {
             if (er.get(sec)) |sv| if (sv == .object) {
                 return sv.object.get(spec.json_leaf) != null;
@@ -1102,13 +1106,13 @@ pub const ConfigStore = struct {
                 }
             }
             if (comptime std.mem.eql(u8, sec, "sandbox")) {
-                if (sec_w.written().len > 0) {
-                    if (existing_root) |er| {
-                        if (er.get("sandbox")) |sv| if (sv == .string) {
-                            try sec_w.writer.writeAll(",\"mode\":");
-                            try std.json.Stringify.encodeJsonString(sv.string, .{}, &sec_w.writer);
-                        };
-                    }
+                if (existing_root) |er| {
+                    if (er.get("sandbox")) |sv| if (sv == .string) {
+                        if (!first) try sec_w.writer.writeByte(',');
+                        first = false;
+                        try sec_w.writer.writeAll("\"mode\":");
+                        try std.json.Stringify.encodeJsonString(sv.string, .{}, &sec_w.writer);
+                    };
                 }
             }
             if (existing_root) |er| {
@@ -1139,7 +1143,19 @@ pub const ConfigStore = struct {
             }
         }
 
-        // 4. Preserve all non-TUI top-level sections/keys (models, deny, hooks, mcp, net, sandbox, etc.)
+        // 3b. Global deny tool list (`deny`), persisted whenever populated
+        var emitted_deny = false;
+        if (self.global_deny_tools.items.len > 0) {
+            emitted_deny = true;
+            try w.writer.writeAll(",\"deny\":[");
+            for (self.global_deny_tools.items, 0..) |tool, idx| {
+                if (idx > 0) try w.writer.writeByte(',');
+                try std.json.Stringify.encodeJsonString(tool, .{}, &w.writer);
+            }
+            try w.writer.writeByte(']');
+        }
+
+        // 4. Preserve all non-TUI top-level sections/keys (models, hooks, mcp, net, etc.)
         if (existing_root) |er| {
             var rit = er.iterator();
             while (rit.next()) |re| {
@@ -1150,7 +1166,8 @@ pub const ConfigStore = struct {
                     std.mem.eql(u8, k, "tui") or
                     std.mem.eql(u8, k, "input") or
                     std.mem.eql(u8, k, "compaction") or
-                    (emitted_sandbox_section and (std.mem.eql(u8, k, "sandbox") or std.mem.eql(u8, k, "sandbox.enforcement"))))
+                    (emitted_sandbox_section and (std.mem.eql(u8, k, "sandbox") or std.mem.eql(u8, k, "sandbox.enforcement"))) or
+                    (emitted_deny and std.mem.eql(u8, k, "deny")))
                 {
                     continue;
                 }
@@ -8870,4 +8887,30 @@ test "sandbox.enforcement defaults, project lock, permission decoupling, env/CLI
         .deny => {},
         else => return error.TestUnexpectedResult,
     }
+}
+
+test "saveGlobalConfig persists deny list and sandbox mode + enforcement round-trip" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const gdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "cfg_persist" });
+    defer gpa.free(gdir);
+    try std.Io.Dir.cwd().createDirPath(io, gdir);
+
+    var ext1 = try ExtManager.load(gpa, io, ".", .{ .global_dir = gdir });
+    defer ext1.deinit();
+    try ext1.config.setKey("deny", "bash", .global);
+    try ext1.config.setKey("sandbox", "read_only", .global);
+    try ext1.config.setKey("sandbox.enforcement", "strict", .global);
+    try ext1.config.saveGlobalConfig(io);
+
+    var ext2 = try ExtManager.load(gpa, io, ".", .{ .global_dir = gdir });
+    defer ext2.deinit();
+    try std.testing.expectEqual(SandboxMode.read_only, ext2.config.sandbox);
+    try std.testing.expectEqual(SandboxEnforcement.strict, ext2.config.sandbox_enforcement);
+    try std.testing.expectEqual(@as(usize, 1), ext2.config.global_deny_tools.items.len);
+    try std.testing.expectEqualStrings("bash", ext2.config.global_deny_tools.items[0]);
+    try std.testing.expect(ext2.evalRuleHook(.pre_tool, .{ .tool_name = "bash", .args_json = "{}" }) == .deny);
 }

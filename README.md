@@ -74,6 +74,16 @@ Large pastes (>10 lines or >1000 bytes) show as `[paste #N +L lines]` (highlight
 
 Config: `zbit config set tui.theme system|dark|light|tokyonight|catppuccin|gruvbox|nord` (default `system`: follows the terminal background via OSC 11 without painting a canvas; also supports `NO_COLOR=1`); `zbit config set tui.notify auto|osc9|bell|off` (default `auto`; notifies only while the terminal is unfocused, on turn finished / approval / question / error). View modes: `compact`, `normal`, `verbose`.
 
+### OS Sandbox & Permissions
+
+- **Permission modes** (`--permission-mode` / `permission_mode`):
+  - `ask` — Mutating calls ask first; approved `bash` runs inside the OS workspace sandbox (`workspace_write`).
+  - `auto` (default) — Workspace reads/writes and workspace-confined `bash` run directly inside the OS kernel sandbox without brittle shell-string heuristics; outside writes/truncation/symlinks hit kernel `EACCES`/`EPERM` unless explicitly approved via a one-shot `extra_write_roots` or `sandbox_unrestricted` grant.
+  - `full_access` — Runs unrestricted (still respecting global `deny` rules and secret env scrubbing).
+- **OS Sandbox enforcement** (`--sandbox-enforcement` / `zbit config set sandbox.enforcement auto|strict|off`, default `auto`):
+  - Linux enforces Landlock ABI ≥ 3 (`zbit --internal-sandbox`) + `PR_SET_NO_NEW_PRIVS` + private `0700` `$TMPDIR`/`$XDG_CACHE_HOME` + credential env stripping; macOS enforces fixed parameterized Seatbelt profiles via `/usr/bin/sandbox-exec`.
+  - Both `auto` and `strict` fail closed (`[SANDBOX_UNAVAILABLE]`) when kernel support is missing—never silently downgrading to unsandboxed execution. Run `zbit doctor --json` to probe host sandbox support.
+
 ## Documentation, Tests & Benchmarks
 
 - [docs/DESIGN.md](docs/DESIGN.md) — Authoritative architecture spec, memory/WAL/KV contracts, ADRs, and Stage 2 roadmap

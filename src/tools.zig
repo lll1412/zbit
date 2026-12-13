@@ -1860,11 +1860,16 @@ fn executeBash(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
         job_owned_by_list = true;
     }
 
+    const sandbox_restricted: ?SandboxScope = if (effective_policy.enforcement != .off and effective_policy.scope != .unrestricted)
+        effective_policy.scope
+    else
+        null;
+
     if (background) {
         return makeOk(self.l2, slot, call, try self.l2.print("started background job {s} (pgid={d})", .{ job.label, job.pgid }));
     }
 
-    return waitForJobOrTimeout(self, slot, call, job, idle_ms, hard_ms, guard_note);
+    return waitForJobOrTimeout(self, slot, call, job, idle_ms, hard_ms, guard_note, sandbox_restricted);
 }
 
 fn waitForJobOrTimeout(
@@ -1875,6 +1880,7 @@ fn waitForJobOrTimeout(
     idle_ms: u64,
     hard_ms: u64,
     guard_note: []const u8,
+    sandbox_restricted: ?SandboxScope,
 ) !ToolResult {
     var last_cpu = sampleProcCpuTicks(self.io, job.pgid) orelse 0;
     const poll_tick_ms: u64 = 20;
@@ -1964,11 +1970,23 @@ fn waitForJobOrTimeout(
         return r;
     }
     if (code != 0) {
+        const hint: []const u8 = if (sandbox_restricted) |sb_scope| blk: {
+            if (std.mem.indexOf(u8, text, "Permission denied") != null or
+                std.mem.indexOf(u8, text, "Operation not permitted") != null or
+                std.mem.indexOf(u8, text, "Read-only file system") != null)
+            {
+                break :blk try self.l2.print(
+                    "\n[sandbox_hint] Blocked by OS sandbox (scope={s}). If writing outside the workspace is intended, retry with extra_write_roots or sandbox_unrestricted to request one-shot approval.",
+                    .{@tagName(sb_scope)},
+                );
+            }
+            break :blk "";
+        } else "";
         return .{
             .slot = slot,
             .call_id = try self.l2.dupe(u8, call.call_id),
             .name = try self.l2.dupe(u8, call.name),
-            .content = try self.l2.print("exit={d}\n{s}", .{ code, text }),
+            .content = try self.l2.print("exit={d}\n{s}{s}", .{ code, text, hint }),
             .is_error = true,
             .exit_code = code,
             .output_truncated = was_truncated,
@@ -4210,6 +4228,21 @@ test "executeBash enforces kernel OS sandbox (write/truncate/symlink/extra_write
                 });
                 const r = try sched.joinAll();
                 try std.testing.expect(r[0].is_error);
+                try std.testing.expect(std.mem.indexOf(u8, r[0].content, "[sandbox_hint]") != null);
+            }
+            // Control: unrestricted scope emits NO [sandbox_hint] even when failing with EACCES/nonzero
+            {
+                const fail_args = try std.json.Stringify.valueAlloc(l2, .{ .command = "exit 7" }, .{});
+                var sched_u = Scheduler.init(l2, io, &jobs, &reg, null, null);
+                try sched_u.submitAtSlot(.{ .step_idx = 31, .tool_index = 0 }, .{
+                    .call_id = "unres_fail",
+                    .name = "bash",
+                    .args_json = fail_args,
+                    .sandbox_policy = .{ .scope = .unrestricted, .enforcement = .off, .workspace_root = ws_abs },
+                });
+                const r_u = try sched_u.joinAll();
+                try std.testing.expect(r_u[0].is_error);
+                try std.testing.expect(std.mem.indexOf(u8, r_u[0].content, "[sandbox_hint]") == null);
             }
             try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, outside_new, .{}));
             const keep = try tmp.dir.readFileAlloc(io, "outside/precious.txt", gpa, .limited(64));
