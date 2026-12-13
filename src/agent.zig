@@ -110,6 +110,27 @@ pub const CompactMode = enum { initial, update, turn_prefix };
 
 pub const ApprovalDecision = enum { approved_once, approved_session, denied };
 
+/// Immutable one-shot execution grant bound to a single tool invocation.
+/// Approving an escalated or unsandboxed bash call binds `(op_id, call_id, cmd_sha256, scope,
+/// enforcement, extra_write_roots)` strictly to that call so it NEVER widens session config
+/// or leaks to concurrent/subsequent calls.
+pub const ExecutionGrant = struct {
+    op_id: u64,
+    call_id: []const u8,
+    cmd_sha256: [32]u8,
+    scope: tools.SandboxScope,
+    enforcement: tools.SandboxEnforcement,
+    /// borrowed_in_cb additional absolute writable roots for this single invocation.
+    extra_write_roots: []const []const u8 = &.{},
+
+    pub fn matches(self: ExecutionGrant, call_id: []const u8, command: []const u8) bool {
+        if (!std.mem.eql(u8, self.call_id, call_id)) return false;
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(command, &digest, .{});
+        return std.mem.eql(u8, &self.cmd_sha256, &digest);
+    }
+};
+
 pub const Config = struct {
     endpoint_url: []const u8 = ext_mod.default_endpoint_url,
     api_key: []const u8 = "",
@@ -132,6 +153,8 @@ pub const Config = struct {
     project_context: ?[]const u8 = null,
     memory_index: ?[]const u8 = null,
     shell: []const u8 = "/bin/bash",
+    /// immutable_shared optional host environment map (sanitized before every sandboxed child spawn).
+    host_env: ?*const std.process.Environ.Map = null,
 };
 
 pub const L0PrefixBreakdown = struct {
@@ -458,6 +481,7 @@ pub const Session = struct {
     last_models_refresh_ms: std.StringHashMapUnmanaged(i64) = .empty,
     next_approval_id: u64 = 1,
     next_question_id: u64 = 1,
+    next_op_id: u64 = 1,
     pending_approval_id: ?u64 = null,
     pending_approval_decision: ?ApprovalDecision = null,
     pending_approval_note: []u8 = &.{},
@@ -3820,6 +3844,7 @@ fn createInternal(
     if (owned_blob_dir.len > 0) {
         s.jobs.attachBlobStore(&s.blobs);
     }
+    s.jobs.host_env = cfg.host_env;
     if (s.cfg.reasoning_effort) |re_str| {
         if (std.mem.eql(u8, re_str, "off")) {
             s.active_effort = .off;
@@ -4510,7 +4535,8 @@ fn isPathInsideWorkspace(io: std.Io, alloc: std.mem.Allocator, cwd_raw: []const 
     defer alloc.free(norm);
     if (!pathHasWorkspacePrefix(norm, ws_norm)) return false;
 
-    // Follow realpath of existing target or nearest existing parent to block symlink escapes
+    // Follow realpath of existing target or nearest existing parent to block symlink escapes.
+    // Fail closed if no ancestor can be resolved.
     var probe: []const u8 = norm;
     while (probe.len > 0) {
         if (std.Io.Dir.cwd().realPathFileAlloc(io, probe, alloc)) |rp| {
@@ -4519,92 +4545,214 @@ fn isPathInsideWorkspace(io: std.Io, alloc: std.mem.Allocator, cwd_raw: []const 
         } else |_| {}
         probe = std.fs.path.dirname(probe) orelse break;
     }
-    return true;
-}
-
-fn hasShellCommandWord(cmd: []const u8, word: []const u8) bool {
-    var i: usize = 0;
-    while (std.mem.indexOfPos(u8, cmd, i, word)) |pos| {
-        const prev_ok = (pos == 0 or cmd[pos - 1] == ' ' or cmd[pos - 1] == '\t' or cmd[pos - 1] == ';' or cmd[pos - 1] == '&' or cmd[pos - 1] == '|');
-        const end = pos + word.len;
-        const next_ok = (end == cmd.len or cmd[end] == ' ' or cmd[end] == '\t' or cmd[end] == ';' or cmd[end] == '&' or cmd[end] == '|');
-        if (prev_ok and next_ok) return true;
-        i = pos + 1;
-    }
     return false;
 }
 
-fn checkEscalatedPathToken(tok: []const u8, ws_norm: ?[]const u8) ?[]const u8 {
-    if (tok.len >= 2 and tok[0] == '/') {
-        if (std.mem.startsWith(u8, tok, "/dev/null")) return null;
-        if (ws_norm) |ws| {
-            if (pathHasWorkspacePrefix(tok, ws)) return null;
-        }
-        return "command accesses absolute path outside workspace";
-    }
-    return null;
+const SafetyPolicySnapshot = struct {
+    perm: ext_mod.PermissionMode,
+    sandbox: ext_mod.SandboxMode,
+    enforcement: ext_mod.SandboxEnforcement,
+};
+
+fn getSafetyPolicySnapshot(self: *Session) SafetyPolicySnapshot {
+    self.config_mutex.lockUncancelable(self.io);
+    defer self.config_mutex.unlock(self.io);
+    return .{
+        .perm = self.ext.config.permission_mode,
+        .sandbox = self.ext.config.sandbox,
+        .enforcement = self.ext.config.sandbox_enforcement,
+    };
 }
 
-fn classifyBashEscalation(io: std.Io, alloc: std.mem.Allocator, cwd_raw: []const u8, cmd: []const u8) ?[]const u8 {
-    for ([_][]const u8{ "sudo", "doas", "su", "pkexec", "mkfs", "chmod", "chown", "mount", "umount", "shutdown", "reboot" }) |kw| {
-        if (hasShellCommandWord(cmd, kw)) return "privileged system command requires escalation";
+fn toToolsEnforcement(e: ext_mod.SandboxEnforcement) tools.SandboxEnforcement {
+    return switch (e) {
+        .auto => .auto,
+        .off => .off,
+        .strict => .strict,
+    };
+}
+
+fn probeEffectiveSandboxCapability(self: *Session) tools.SandboxCapability {
+    if (self.jobs.sandbox_spawn_opts.capability_override) |cap| return cap;
+    return tools.probeSandboxCapability(self.io);
+}
+
+fn ensureSessionSandboxDirs(self: *Session) ?tools.SandboxDirs {
+    if (self.jobs.sandbox_dirs) |d| return d;
+    const l0 = self.allocs.l0;
+    const base_parent: []u8 = if (self.ext.global_dir.len > 0 and self.ext.global_dir[0] == '/')
+        std.fs.path.join(l0, &.{ self.ext.global_dir, "sandbox" }) catch return null
+    else
+        l0.dupe(u8, "/tmp/zbit-sandbox") catch return null;
+    defer l0.free(base_parent);
+
+    const now_ns: u64 = @intCast(@max(@as(i128, 0), std.Io.Timestamp.now(self.io, .real).nanoseconds));
+    var label_buf: [64]u8 = undefined;
+    const label = std.fmt.bufPrint(&label_buf, "s_{x}_{x}", .{ now_ns, @intFromPtr(self) }) catch return null;
+    return self.jobs.ensureSandboxDirs(base_parent, label) catch null;
+}
+
+const ParsedBashRequest = struct {
+    command: []const u8 = "",
+    sandbox_unrestricted: bool = false,
+    extra_write_roots: []const []const u8 = &.{},
+    invalid_extra_roots: bool = false,
+};
+
+fn isValidExtraWriteRoot(p: []const u8) bool {
+    if (p.len == 0 or p.len > 4096 or p[0] != '/') return false;
+    for (p) |c| {
+        if (c == 0 or c == '\r' or c == '\n') return false;
     }
-    if (std.mem.indexOf(u8, cmd, "rm -rf") != null or
-        std.mem.indexOf(u8, cmd, "rm -fr") != null or
-        std.mem.indexOf(u8, cmd, "git push --force") != null or
-        std.mem.indexOf(u8, cmd, "git push -f") != null or
-        std.mem.indexOf(u8, cmd, "git reset --hard") != null or
-        std.mem.indexOf(u8, cmd, "git clean -fd") != null or
-        std.mem.indexOf(u8, cmd, "git clean -fdx") != null or
-        std.mem.indexOf(u8, cmd, "dd if=") != null or
-        std.mem.indexOf(u8, cmd, "| sh") != null or
-        std.mem.indexOf(u8, cmd, "| bash") != null or
-        std.mem.indexOf(u8, cmd, "|sh") != null or
-        std.mem.indexOf(u8, cmd, "|bash") != null)
-    {
-        return "high-risk shell pattern requires escalation";
+    return true;
+}
+
+fn parseBashSandboxRequest(alloc: std.mem.Allocator, args_json: []const u8) !ParsedBashRequest {
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, args_json, .{ .ignore_unknown_fields = true }) catch return .{};
+    defer parsed.deinit();
+    if (parsed.value != .object) return .{};
+    const obj = parsed.value.object;
+
+    var out: ParsedBashRequest = .{};
+    if (obj.get("command")) |cv| {
+        if (cv == .string) out.command = try alloc.dupe(u8, cv.string);
     }
-    if (std.mem.indexOf(u8, cmd, "../") != null or
-        std.mem.indexOf(u8, cmd, "~/") != null or
-        std.mem.indexOf(u8, cmd, "$HOME/") != null)
-    {
-        return "command references path outside workspace";
+    if (obj.get("sandbox_unrestricted")) |uv| {
+        if (uv == .bool) out.sandbox_unrestricted = uv.bool;
+    }
+    if (obj.get("extra_write_roots")) |rv| {
+        if (rv != .array) {
+            out.invalid_extra_roots = true;
+            return out;
+        }
+        var roots: std.ArrayList([]const u8) = .empty;
+        errdefer {
+            for (roots.items) |r| alloc.free(r);
+            roots.deinit(alloc);
+        }
+        for (rv.array.items) |item| {
+            if (item != .string or !isValidExtraWriteRoot(item.string)) {
+                out.invalid_extra_roots = true;
+                for (roots.items) |r| alloc.free(r);
+                roots.deinit(alloc);
+                return out;
+            }
+            try roots.append(alloc, try alloc.dupe(u8, item.string));
+        }
+        out.extra_write_roots = try roots.toOwnedSlice(alloc);
+    }
+    return out;
+}
+
+fn freeParsedBashRequest(alloc: std.mem.Allocator, req: ParsedBashRequest) void {
+    if (req.command.len > 0) alloc.free(req.command);
+    for (req.extra_write_roots) |r| alloc.free(r);
+    if (req.extra_write_roots.len > 0) alloc.free(req.extra_write_roots);
+}
+
+const BashDecision = struct {
+    outcome: PermissionOutcome,
+    reason: []const u8 = "",
+    command: []const u8 = "",
+    target_scope: tools.SandboxScope,
+    target_enforcement: tools.SandboxEnforcement,
+    extra_write_roots: []const []const u8 = &.{},
+    fallback_unsandboxed_on_approve: bool = false,
+};
+
+const BashPlan = union(enum) {
+    reject: []const u8,
+    decision: BashDecision,
+};
+
+fn planBashExecution(
+    self: *Session,
+    alloc: std.mem.Allocator,
+    args_json: []const u8,
+    hook_ask_reason: ?[]const u8,
+) !BashPlan {
+    const snap = getSafetyPolicySnapshot(self);
+    const req = try parseBashSandboxRequest(alloc, args_json);
+    errdefer freeParsedBashRequest(alloc, req);
+
+    if (req.invalid_extra_roots) {
+        freeParsedBashRequest(alloc, req);
+        return .{ .reject = "[SANDBOX_ERROR code=INVALID_POLICY] extra_write_roots must be an array of valid absolute paths." };
     }
 
-    const ws_norm = resolveWorkspaceRootAbs(io, alloc, cwd_raw) catch null;
-    defer if (ws_norm) |w| alloc.free(w);
+    const base_scope: tools.SandboxScope = if (snap.sandbox == .read_only)
+        .read_only
+    else if (snap.perm == .full_access or snap.sandbox == .full)
+        .unrestricted
+    else
+        .workspace_write;
 
-    var tok_it = std.mem.tokenizeAny(u8, cmd, " \t\r\n\"'`;|&()");
-    while (tok_it.next()) |raw_tok| {
-        var tok = raw_tok;
-        for ([_][]const u8{ "2>>", "2>", "1>>", "1>", ">>", ">", "<" }) |pfx| {
-            if (std.mem.startsWith(u8, tok, pfx)) {
-                tok = tok[pfx.len..];
-                break;
+    const eff_enforcement = toToolsEnforcement(snap.enforcement);
+    var target_scope = base_scope;
+    var needs_escalation = false;
+    var esc_reason: []const u8 = "";
+    var fallback_unsandboxed = false;
+
+    if (req.sandbox_unrestricted and target_scope != .unrestricted) {
+        target_scope = .unrestricted;
+        needs_escalation = true;
+        esc_reason = "bash requested unrestricted execution outside OS sandbox";
+    } else if (req.extra_write_roots.len > 0 and target_scope != .unrestricted) {
+        needs_escalation = true;
+        esc_reason = "bash requested extra write roots outside workspace";
+    }
+
+    // Kernel-enforced OS sandbox availability check (fail-closed in strict & auto; never silent fallback).
+    if (target_scope != .unrestricted and eff_enforcement != .off) {
+        const cap = probeEffectiveSandboxCapability(self);
+        if (!cap.available) {
+            if (eff_enforcement == .strict) {
+                freeParsedBashRequest(alloc, req);
+                return .{ .reject = "[SANDBOX_UNAVAILABLE enforcement=strict] OS sandbox unavailable; refusing unsandboxed execution." };
             }
-        }
-        if (std.mem.eql(u8, tok, "..") or
-            std.mem.eql(u8, tok, "~") or
-            std.mem.eql(u8, tok, "$HOME") or
-            std.mem.eql(u8, tok, "${HOME}"))
-        {
-            return "command references path outside workspace";
-        }
-        if (std.mem.indexOf(u8, tok, "://") != null) continue;
-        if (checkEscalatedPathToken(tok, ws_norm)) |msg| return msg;
-        if (std.mem.indexOfScalar(u8, tok, '=')) |eq| {
-            const val = tok[eq + 1 ..];
-            if (std.mem.eql(u8, val, "..") or
-                std.mem.eql(u8, val, "~") or
-                std.mem.eql(u8, val, "$HOME") or
-                std.mem.eql(u8, val, "${HOME}"))
-            {
-                return "command references path outside workspace";
-            }
-            if (checkEscalatedPathToken(val, ws_norm)) |msg| return msg;
+            needs_escalation = true;
+            fallback_unsandboxed = true;
+            esc_reason = "OS sandbox unavailable; approve unsandboxed one-shot fallback";
         }
     }
-    return null;
+
+    const verdict: PermissionVerdict = if (needs_escalation)
+        .{ .outcome = .escalate, .reason = esc_reason }
+    else if (hook_ask_reason) |hr|
+        .{ .outcome = .escalate, .reason = hr }
+    else if (snap.perm == .ask)
+        .{ .outcome = .approve, .reason = if (eff_enforcement == .off or target_scope == .unrestricted) "execute shell command" else "execute shell command (OS sandboxed)" }
+    else
+        .{ .outcome = .allow };
+
+    return .{ .decision = .{
+        .outcome = verdict.outcome,
+        .reason = verdict.reason,
+        .command = req.command,
+        .target_scope = target_scope,
+        .target_enforcement = eff_enforcement,
+        .extra_write_roots = req.extra_write_roots,
+        .fallback_unsandboxed_on_approve = fallback_unsandboxed,
+    } };
+}
+
+fn buildExecutionGrant(
+    self: *Session,
+    call_id: []const u8,
+    dec: BashDecision,
+) ExecutionGrant {
+    const op_id = self.next_op_id;
+    self.next_op_id += 1;
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(dec.command, &digest, .{});
+    return .{
+        .op_id = op_id,
+        .call_id = call_id,
+        .cmd_sha256 = digest,
+        .scope = dec.target_scope,
+        .enforcement = if (dec.fallback_unsandboxed_on_approve) .off else dec.target_enforcement,
+        .extra_write_roots = dec.extra_write_roots,
+    };
 }
 
 fn extractJsonStrField(alloc: std.mem.Allocator, args_json: []const u8, field: []const u8) ?[]const u8 {
@@ -4777,17 +4925,18 @@ fn classifyToolPermission(
     }
 
     if (std.mem.eql(u8, tool_name, "bash")) {
-        const c = extractJsonStrField(alloc, args_json, "command");
-        defer if (c) |cv| alloc.free(cv);
-        if (c) |cmd| {
-            if (classifyBashEscalation(self.io, alloc, self.ext.cwd, cmd)) |esc_reason| {
-                return .{ .outcome = .escalate, .reason = esc_reason };
-            }
+        const plan = planBashExecution(self, alloc, args_json, null) catch return .{ .outcome = .escalate, .reason = "failed to evaluate bash sandbox policy" };
+        switch (plan) {
+            .reject => |reason| return .{ .outcome = .escalate, .reason = reason },
+            .decision => |dec| {
+                defer {
+                    if (dec.command.len > 0) alloc.free(dec.command);
+                    for (dec.extra_write_roots) |r| alloc.free(r);
+                    if (dec.extra_write_roots.len > 0) alloc.free(dec.extra_write_roots);
+                }
+                return .{ .outcome = dec.outcome, .reason = dec.reason };
+            },
         }
-        return if (perm == .auto)
-            .{ .outcome = .allow }
-        else
-            .{ .outcome = .approve, .reason = "execute shell command" };
     }
 
     if (std.mem.eql(u8, tool_name, "job")) {
@@ -5642,6 +5791,8 @@ fn executeToolBatch(
         args_json: []const u8,
         args_summary: []const u8,
         is_read_only: bool,
+        bash_grant: ?ExecutionGrant = null,
+        bash_command: []const u8 = "",
     };
     var approved: std.ArrayList(ApprovedCall) = .empty;
     var pre_committed: std.ArrayList(DeferredToolWal) = .empty;
@@ -5659,13 +5810,17 @@ fn executeToolBatch(
             continue;
         }
 
-        // 2. 同步 pre_tool 策略门控
+        // 2. 同步 pre_tool 策略门控（全局 deny 恒压过 full_access；rule hook ask 强制审批）
         var effective_args: []const u8 = tc.args.items;
+        var hook_ask_reason: ?[]const u8 = null;
         const decision = self.ext.evalRuleHook(.pre_tool, .{ .tool_name = tc.name, .args_json = effective_args });
         switch (decision) {
             .deny => |reason| {
                 try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, effective_args, reason, &step_outcomes, &pre_committed);
                 continue;
+            },
+            .ask => |reason| {
+                hook_ask_reason = reason;
             },
             .modify => |new_args| {
                 if (try validateToolCallArgsJson(l2, tc.name, new_args)) |mod_err| {
@@ -5695,24 +5850,62 @@ fn executeToolBatch(
             continue;
         }
 
-        // 3c. 单一 permission_mode (ask / auto / full-access) 与工作区外提权门控
-        const verdict = classifyToolPermission(self, l2, tc.name, effective_args);
-        if (verdict.outcome != .allow) {
-            const wait_res = try awaitInteractiveApproval(
-                self,
-                l2,
-                tc.name,
-                effective_args,
-                verdict.outcome == .escalate,
-                verdict.reason,
-            );
-            if (!wait_res.allowed) {
-                const denied_msg = if (wait_res.note.len > 0)
-                    try l2.print("[POLICY_DENIED] {s}: {s}", .{ tc.name, wait_res.note })
-                else
-                    try l2.print("[POLICY_DENIED] {s} rejected ({s})", .{ tc.name, verdict.reason });
-                try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, effective_args, denied_msg, &step_outcomes, &pre_committed);
-                continue;
+        // 3c. 单一 permission_mode (ask / auto / full-access) 与 OS 沙箱单次授权 Grant 门控
+        var bash_grant: ?ExecutionGrant = null;
+        var bash_command: []const u8 = "";
+        if (std.mem.eql(u8, tc.name, "bash")) {
+            const plan = try planBashExecution(self, l2, effective_args, hook_ask_reason);
+            switch (plan) {
+                .reject => |rej_msg| {
+                    try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, effective_args, rej_msg, &step_outcomes, &pre_committed);
+                    continue;
+                },
+                .decision => |dec| {
+                    if (dec.outcome != .allow) {
+                        const wait_res = try awaitInteractiveApproval(
+                            self,
+                            l2,
+                            tc.name,
+                            effective_args,
+                            dec.outcome == .escalate,
+                            dec.reason,
+                        );
+                        if (!wait_res.allowed) {
+                            const denied_msg = if (wait_res.note.len > 0)
+                                try l2.print("[POLICY_DENIED] {s}: {s}", .{ tc.name, wait_res.note })
+                            else
+                                try l2.print("[POLICY_DENIED] {s} rejected ({s})", .{ tc.name, dec.reason });
+                            try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, effective_args, denied_msg, &step_outcomes, &pre_committed);
+                            continue;
+                        }
+                    }
+                    bash_grant = buildExecutionGrant(self, tc.id, dec);
+                    bash_command = dec.command;
+                },
+            }
+        } else {
+            const base_verdict = classifyToolPermission(self, l2, tc.name, effective_args);
+            const verdict: PermissionVerdict = if (hook_ask_reason) |hr|
+                .{ .outcome = .escalate, .reason = hr }
+            else
+                base_verdict;
+            if (verdict.outcome != .allow) {
+                const wait_res = try awaitInteractiveApproval(
+                    self,
+                    l2,
+                    tc.name,
+                    effective_args,
+                    verdict.outcome == .escalate,
+                    verdict.reason,
+                );
+                if (!wait_res.allowed) {
+                    const denied_msg = if (wait_res.note.len > 0)
+                        try l2.print("[POLICY_DENIED] {s}: {s}", .{ tc.name, wait_res.note })
+                    else
+                        try l2.print("[POLICY_DENIED] {s} rejected ({s})", .{ tc.name, verdict.reason });
+                    try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, effective_args, denied_msg, &step_outcomes, &pre_committed);
+                    continue;
+                }
             }
         }
 
@@ -5726,6 +5919,8 @@ fn executeToolBatch(
             .args_json = effective_args,
             .args_summary = target_summary,
             .is_read_only = ro,
+            .bash_grant = bash_grant,
+            .bash_command = bash_command,
         });
     }
 
@@ -5757,14 +5952,50 @@ fn executeToolBatch(
             };
         }
 
+        var ws_abs_cache: ?[]u8 = null;
         for (approved.items) |ap| {
+            var sb_policy: ?tools.SandboxPolicy = null;
+            if (ap.bash_grant) |grant| {
+                std.debug.assert(grant.matches(ap.call_id, ap.bash_command));
+                const ws_root = ws_abs_cache orelse blk: {
+                    const resolved = try resolveWorkspaceRootAbs(self.io, l2, self.ext.cwd);
+                    ws_abs_cache = resolved;
+                    break :blk resolved;
+                };
+                const sb_dirs: ?tools.SandboxDirs = if (grant.enforcement != .off and grant.scope != .unrestricted)
+                    ensureSessionSandboxDirs(self)
+                else
+                    null;
+                sb_policy = .{
+                    .scope = grant.scope,
+                    .enforcement = grant.enforcement,
+                    .workspace_root = ws_root,
+                    .extra_write_roots = grant.extra_write_roots,
+                    .private_tmp_dir = if (sb_dirs) |d| d.tmp_dir else null,
+                    .private_cache_dir = if (sb_dirs) |d| d.cache_dir else null,
+                };
+            }
             try sched.submitAtSlot(
                 .{ .step_idx = ap.step_idx, .tool_index = @intCast(ap.tool_index) },
-                .{ .call_id = ap.call_id, .name = ap.name, .args_json = ap.args_json },
+                .{
+                    .call_id = ap.call_id,
+                    .name = ap.name,
+                    .args_json = ap.args_json,
+                    .sandbox_policy = sb_policy,
+                },
             );
         }
 
         const results = try sched.joinAll();
+
+        // Redact any secrets from tool outputs before WAL commit, events, and L1 history.
+        const extra_sec_buf = [_][]const u8{self.cfg.api_key};
+        const extra_secrets: []const []const u8 = if (self.cfg.api_key.len >= 6) &extra_sec_buf else &.{};
+        for (results) |*res| {
+            if (ext_mod.containsPotentialSecret(res.content, extra_secrets)) {
+                res.content = try ext_mod.redactSecrets(l2, res.content, extra_secrets);
+            }
+        }
 
         // 5. 完成后 Group-Commit 屏障：纯只读批合并 step_assistant + tool_committed(read_only)；含副作用批合并 tool_committed
         var post_batch: std.ArrayList(store.WalRecord) = .empty;
@@ -8228,27 +8459,32 @@ test "3-tier permission_mode (ask, auto, full-access) classifies workspace scope
     }, &ext, &reg);
     defer sess.deinit();
 
-    // 1. ask mode: read-only allowed, workspace edit/bash approve, outside edit/sudo escalate
+    // 1. ask mode: read-only allowed, workspace edit/bash approve, outside edit & explicit bash escalation escalate
     try ext.config.setKey("permission_mode", "ask", .global);
     try std.testing.expectEqual(PermissionOutcome.allow, classifyToolPermission(sess, gpa, "read", "{\"path\":\"src/main.zig\"}").outcome);
     try std.testing.expectEqual(PermissionOutcome.allow, classifyToolPermission(sess, gpa, "ask_user_question", "{\"question\":\"ok?\"}").outcome);
     try std.testing.expectEqual(PermissionOutcome.approve, classifyToolPermission(sess, gpa, "write", "{\"path\":\"foo.txt\"}").outcome);
     try std.testing.expectEqual(PermissionOutcome.approve, classifyToolPermission(sess, gpa, "bash", "{\"command\":\"echo hi\"}").outcome);
     try std.testing.expectEqual(PermissionOutcome.escalate, classifyToolPermission(sess, gpa, "write", "{\"path\":\"/etc/passwd\"}").outcome);
-    try std.testing.expectEqual(PermissionOutcome.escalate, classifyToolPermission(sess, gpa, "bash", "{\"command\":\"sudo ls\"}").outcome);
+    try std.testing.expectEqual(PermissionOutcome.escalate, classifyToolPermission(sess, gpa, "bash", "{\"command\":\"echo hi\",\"sandbox_unrestricted\":true}").outcome);
+    try std.testing.expectEqual(PermissionOutcome.escalate, classifyToolPermission(sess, gpa, "bash", "{\"command\":\"echo hi\",\"extra_write_roots\":[\"/tmp\"]}").outcome);
 
-    // 2. auto mode: in-workspace write/bash allowed, outside write/bash/sudo escalate, read-only still allowed
+    // 2. auto mode: in-workspace write & sandboxed bash allowed (ZERO shell string heuristics!),
+    // outside filesystem write & explicit bash sandbox escalation escalate, read-only still allowed
     try ext.config.setKey("permission_mode", "auto", .global);
     try std.testing.expectEqual(PermissionOutcome.allow, classifyToolPermission(sess, gpa, "read", "{\"path\":\"/etc/hosts\"}").outcome);
     try std.testing.expectEqual(PermissionOutcome.allow, classifyToolPermission(sess, gpa, "write", "{\"path\":\"sub/a.txt\"}").outcome);
     try std.testing.expectEqual(PermissionOutcome.allow, classifyToolPermission(sess, gpa, "bash", "{\"command\":\"echo ok\"}").outcome);
+    try std.testing.expectEqual(PermissionOutcome.allow, classifyToolPermission(sess, gpa, "bash", "{\"command\":\"cat /etc/passwd\"}").outcome);
+    try std.testing.expectEqual(PermissionOutcome.allow, classifyToolPermission(sess, gpa, "bash", "{\"command\":\"echo x >/tmp/a\"}").outcome);
     try std.testing.expectEqual(PermissionOutcome.escalate, classifyToolPermission(sess, gpa, "write", "{\"path\":\"../escape.txt\"}").outcome);
-    try std.testing.expectEqual(PermissionOutcome.escalate, classifyToolPermission(sess, gpa, "bash", "{\"command\":\"cat /etc/passwd\"}").outcome);
+    try std.testing.expectEqual(PermissionOutcome.escalate, classifyToolPermission(sess, gpa, "bash", "{\"command\":\"echo x\",\"sandbox_unrestricted\":true}").outcome);
+    try std.testing.expectEqual(PermissionOutcome.escalate, classifyToolPermission(sess, gpa, "bash", "{\"command\":\"echo x\",\"extra_write_roots\":[\"/tmp/out\"]}").outcome);
 
-    // 3. full-access mode: all non-denied operations allowed
+    // 3. full-access mode: all non-denied operations allowed (still subject to global deny rules)
     try ext.config.setKey("permission_mode", "full-access", .global);
     try std.testing.expectEqual(PermissionOutcome.allow, classifyToolPermission(sess, gpa, "write", "{\"path\":\"/tmp/out.txt\"}").outcome);
-    try std.testing.expectEqual(PermissionOutcome.allow, classifyToolPermission(sess, gpa, "bash", "{\"command\":\"sudo id\"}").outcome);
+    try std.testing.expectEqual(PermissionOutcome.allow, classifyToolPermission(sess, gpa, "bash", "{\"command\":\"echo ok\",\"sandbox_unrestricted\":true}").outcome);
 }
 
 test "Session hydrateHistoryFromWal, switchToWal, startNewSessionWal, and exportTranscriptJson" {
@@ -8308,7 +8544,7 @@ test "Session hydrateHistoryFromWal, switchToWal, startNewSessionWal, and export
     try std.testing.expectEqual(@as(u64, 1), sess.next_turn_id);
 }
 
-test "classifyBashEscalation detects destructive ops, outside redirects, key=val paths, and permission gating" {
+test "permission_mode x sandbox.enforcement matrix, fail-closed SandboxUnavailable, and one-shot Grant binding" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
@@ -8317,39 +8553,11 @@ test "classifyBashEscalation detects destructive ops, outside redirects, key=val
     const tmp_path = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
     defer gpa.free(tmp_path);
 
-    // 1. Escalation detection for paths/redirects/destructive git/rm commands
-    for ([_][]const u8{
-        "cd ..",
-        "ls ~",
-        "echo $HOME",
-        "echo ${HOME}",
-        "echo x >/tmp/a",
-        "cmd 2>>/tmp/err",
-        "tool --out=/tmp/a",
-        "rm -rf build",
-        "git push --force origin main",
-        "git reset --hard HEAD~1",
-    }) |cmd| {
-        try std.testing.expect(classifyBashEscalation(io, gpa, tmp_path, cmd) != null);
-    }
-
-    // 2. Safe workspace commands & HTTP URLs MUST NOT falsely escalate
-    for ([_][]const u8{
-        "git status",
-        "echo ok >/dev/null",
-        "curl https://example.com/a",
-    }) |cmd| {
-        try std.testing.expectEqual(@as(?[]const u8, null), classifyBashEscalation(io, gpa, tmp_path, cmd));
-    }
-
-    // 3. pre_tool rule hooks allow reaching Step 3c ask/auto permission checks cleanly
     const allocs = mem_mod.Allocators.init(gpa);
     var ext = try ext_mod.ExtManager.load(gpa, io, tmp_path, .{});
     defer ext.deinit();
     var reg = try tools.Registry.init(gpa, false);
     defer reg.deinit();
-
-    try std.testing.expect(ext.evalRuleHook(.pre_tool, .{ .tool_name = "bash", .args_json = "{\"command\":\"echo hi\"}" }) == .allow);
 
     const sess = try Session.create(&allocs, io, .{
         .endpoint_url = "http://127.0.0.1:9/v1",
@@ -8358,11 +8566,118 @@ test "classifyBashEscalation detects destructive ops, outside redirects, key=val
     }, &ext, &reg);
     defer sess.deinit();
 
-    try ext.config.setKey("permission_mode", "ask", .global);
-    try std.testing.expectEqual(PermissionOutcome.approve, classifyToolPermission(sess, gpa, "bash", "{\"command\":\"echo hi\"}").outcome);
+    const avail_cap: tools.SandboxCapability = .{
+        .backend = .landlock,
+        .available = true,
+        .linux_landlock_abi = 8,
+    };
+    const unavail_cap: tools.SandboxCapability = .{
+        .backend = .none,
+        .available = false,
+        .reason = "simulated missing Landlock ABI >= 3",
+    };
 
+    // 1. Matrix with sandbox AVAILABLE: ask/auto/full_access x enforcement(auto/strict/off)
+    sess.jobs.sandbox_spawn_opts.capability_override = avail_cap;
+
+    for ([_]ext_mod.SandboxEnforcement{ .auto, .strict, .off }) |enf| {
+        try ext.config.setKey("sandbox.enforcement", @tagName(enf), .global);
+
+        try ext.config.setKey("permission_mode", "ask", .global);
+        {
+            const p = try planBashExecution(sess, gpa, "{\"command\":\"echo hi\"}", null);
+            defer switch (p) {
+                .decision => |d| {
+                    if (d.command.len > 0) gpa.free(d.command);
+                    for (d.extra_write_roots) |r| gpa.free(r);
+                    if (d.extra_write_roots.len > 0) gpa.free(d.extra_write_roots);
+                },
+                .reject => {},
+            };
+            try std.testing.expect(p == .decision);
+            try std.testing.expectEqual(PermissionOutcome.approve, p.decision.outcome);
+            try std.testing.expectEqual(tools.SandboxScope.workspace_write, p.decision.target_scope);
+            try std.testing.expectEqual(toToolsEnforcement(enf), p.decision.target_enforcement);
+        }
+
+        try ext.config.setKey("permission_mode", "auto", .global);
+        {
+            const p = try planBashExecution(sess, gpa, "{\"command\":\"echo hi > /tmp/escape\"}", null);
+            defer switch (p) {
+                .decision => |d| {
+                    if (d.command.len > 0) gpa.free(d.command);
+                    for (d.extra_write_roots) |r| gpa.free(r);
+                    if (d.extra_write_roots.len > 0) gpa.free(d.extra_write_roots);
+                },
+                .reject => {},
+            };
+            try std.testing.expect(p == .decision);
+            try std.testing.expectEqual(PermissionOutcome.allow, p.decision.outcome);
+            try std.testing.expectEqual(tools.SandboxScope.workspace_write, p.decision.target_scope);
+            try std.testing.expectEqual(toToolsEnforcement(enf), p.decision.target_enforcement);
+        }
+
+        try ext.config.setKey("permission_mode", "full-access", .global);
+        {
+            const p = try planBashExecution(sess, gpa, "{\"command\":\"echo hi\"}", null);
+            defer switch (p) {
+                .decision => |d| {
+                    if (d.command.len > 0) gpa.free(d.command);
+                    for (d.extra_write_roots) |r| gpa.free(r);
+                    if (d.extra_write_roots.len > 0) gpa.free(d.extra_write_roots);
+                },
+                .reject => {},
+            };
+            try std.testing.expect(p == .decision);
+            try std.testing.expectEqual(PermissionOutcome.allow, p.decision.outcome);
+            try std.testing.expectEqual(tools.SandboxScope.unrestricted, p.decision.target_scope);
+        }
+    }
+
+    // 2. Matrix with sandbox UNAVAILABLE: strict hard-rejects, auto escalates (NEVER silent allow), off allows/asks
+    sess.jobs.sandbox_spawn_opts.capability_override = unavail_cap;
+
+    try ext.config.setKey("sandbox.enforcement", "strict", .global);
+    for ([_][]const u8{ "ask", "auto" }) |pm| {
+        try ext.config.setKey("permission_mode", pm, .global);
+        const p = try planBashExecution(sess, gpa, "{\"command\":\"echo hi\"}", null);
+        try std.testing.expect(p == .reject);
+        try std.testing.expect(std.mem.indexOf(u8, p.reject, "SANDBOX_UNAVAILABLE") != null);
+    }
+
+    try ext.config.setKey("sandbox.enforcement", "auto", .global);
+    for ([_][]const u8{ "ask", "auto" }) |pm| {
+        try ext.config.setKey("permission_mode", pm, .global);
+        const p = try planBashExecution(sess, gpa, "{\"command\":\"echo hi\"}", null);
+        defer switch (p) {
+            .decision => |d| {
+                if (d.command.len > 0) gpa.free(d.command);
+                for (d.extra_write_roots) |r| gpa.free(r);
+                if (d.extra_write_roots.len > 0) gpa.free(d.extra_write_roots);
+            },
+            .reject => {},
+        };
+        try std.testing.expect(p == .decision);
+        try std.testing.expectEqual(PermissionOutcome.escalate, p.decision.outcome);
+        try std.testing.expect(p.decision.fallback_unsandboxed_on_approve);
+        const grant = buildExecutionGrant(sess, "call_fallback", p.decision);
+        try std.testing.expectEqual(tools.SandboxEnforcement.off, grant.enforcement);
+        try std.testing.expect(grant.matches("call_fallback", "echo hi"));
+        try std.testing.expect(!grant.matches("call_other", "echo hi"));
+        try std.testing.expect(!grant.matches("call_fallback", "echo different"));
+        // Session config MUST NOT have been widened!
+        try std.testing.expectEqual(ext_mod.SandboxEnforcement.auto, ext.config.sandbox_enforcement);
+        try std.testing.expectEqual(ext_mod.SandboxMode.workspace_write, ext.config.sandbox);
+    }
+
+    // 3. Invalid extra_write_roots rejected fail-closed
+    sess.jobs.sandbox_spawn_opts.capability_override = avail_cap;
     try ext.config.setKey("permission_mode", "auto", .global);
-    try std.testing.expectEqual(PermissionOutcome.escalate, classifyToolPermission(sess, gpa, "write", "{\"path\":\"/tmp/outside.txt\"}").outcome);
+    {
+        const p = try planBashExecution(sess, gpa, "{\"command\":\"echo hi\",\"extra_write_roots\":[\"relative/path\"]}", null);
+        try std.testing.expect(p == .reject);
+        try std.testing.expect(std.mem.indexOf(u8, p.reject, "INVALID_POLICY") != null);
+    }
 }
 
 test "extractToolDisplayTarget formats workspace-relative paths and collapses bash commands" {
@@ -10136,4 +10451,413 @@ test "resetPerSessionRuntimeState isolates compaction/prune/verification across 
     try std.testing.expectEqual(@as(usize, 0), sess.latest_verification.len);
     try std.testing.expectEqual(@as(u32, 0), sess.compaction_count);
     try std.testing.expectEqual(@as(u32, 0), sess.prune_count);
+}
+
+fn testApproveNextPending(sess: *Session, decision: ApprovalDecision) void {
+    var tries: usize = 0;
+    while (tries < 500) : (tries += 1) {
+        sess.interact_mutex.lockUncancelable(sess.io);
+        const maybe_aid = sess.pending_approval_id;
+        sess.interact_mutex.unlock(sess.io);
+        if (maybe_aid) |aid| {
+            _ = sess.resolveApproval(aid, decision, "") catch {};
+            return;
+        }
+        sess.io.sleep(.fromMilliseconds(2), .awake) catch return;
+    }
+}
+
+test "auto mode executes bash inside kernel OS sandbox blocking outside write/truncate/symlink with zero heuristics" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    if (!tools.probeSandboxCapability(io).available) return;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "ws");
+    try tmp.dir.createDirPath(io, "outside");
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside/keep.txt", .data = "UNCHANGED" });
+
+    const base_rel = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(base_rel);
+    const base_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, base_rel, gpa);
+    defer gpa.free(base_abs);
+    const ws_abs = try std.fs.path.join(gpa, &.{ base_abs, "ws" });
+    defer gpa.free(ws_abs);
+    const outside_abs = try std.fs.path.join(gpa, &.{ base_abs, "outside" });
+    defer gpa.free(outside_abs);
+    const keep_abs = try std.fs.path.join(gpa, &.{ outside_abs, "keep.txt" });
+    defer gpa.free(keep_abs);
+    try tmp.dir.symLink(io, keep_abs, "ws/sym_escape", .{});
+
+    var host_env: std.process.Environ.Map = .init(gpa);
+    defer host_env.deinit();
+    try host_env.put("PATH", "/usr/local/bin:/usr/bin:/bin");
+    try host_env.put("OPENAI_API_KEY", "sk-env-secret-999999");
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, ws_abs, .{ .permission_mode = .auto, .sandbox_enforcement = .auto });
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    // Non-interactive + auto mode: ZERO heuristic prompts; kernel enforces write boundaries directly.
+    const sess = try Session.create(&allocs, io, .{
+        .endpoint_url = "http://127.0.0.1:9/v1",
+        .api_key = "sk-configured-secret-424242",
+        .model = "mock-model",
+        .interactive_mode = false,
+        .host_env = &host_env,
+    }, &ext, &reg);
+    defer sess.deinit();
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const l2 = arena.allocator();
+
+    const outside_pwn = try l2.print("{s}/pwn.txt", .{outside_abs});
+    const cmds = [_]struct { id: []const u8, cmd: []const u8, expect_err: bool }{
+        .{ .id = "c_in", .cmd = "printf 'in_ws_ok' > inside.txt && echo Bearer tok-secret-111111 sk-configured-secret-424242", .expect_err = false },
+        .{ .id = "c_out", .cmd = try l2.print("echo pwn > '{s}'", .{outside_pwn}), .expect_err = true },
+        .{ .id = "c_trunc", .cmd = try l2.print(": > '{s}'", .{keep_abs}), .expect_err = true },
+        .{ .id = "c_sym", .cmd = "echo pwn > sym_escape", .expect_err = true },
+    };
+
+    var calls: [cmds.len]CollectedCall = undefined;
+    for (cmds, 0..) |c, idx| {
+        const aj = try std.json.Stringify.valueAlloc(l2, .{ .command = c.cmd }, .{});
+        var buf: std.ArrayList(u8) = .empty;
+        try buf.appendSlice(l2, aj);
+        calls[idx] = .{ .index = @intCast(idx), .id = c.id, .name = "bash", .args = buf };
+    }
+
+    var emitted_done = false;
+    const outcome = try executeToolBatch(sess, l2, 1, 0, 1, "{}", &calls, &emitted_done);
+    try std.testing.expectEqual(@as(usize, 1), outcome.valid_non_error_count);
+    for (cmds, 0..) |c, idx| {
+        try std.testing.expectEqual(c.expect_err, outcome.step_outcomes[idx].is_error);
+    }
+
+    // Verify in-workspace write succeeded, outside writes/truncate/symlink were kernel-blocked
+    const in_bytes = try tmp.dir.readFileAlloc(io, "ws/inside.txt", gpa, .limited(64));
+    defer gpa.free(in_bytes);
+    try std.testing.expectEqualStrings("in_ws_ok", in_bytes);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, outside_pwn, .{}));
+    const keep_bytes = try tmp.dir.readFileAlloc(io, "outside/keep.txt", gpa, .limited(64));
+    defer gpa.free(keep_bytes);
+    try std.testing.expectEqualStrings("UNCHANGED", keep_bytes);
+
+    // Verify secrets printed by bash were redacted before L1 history/events
+    try std.testing.expect(sess.history.items.len >= 1);
+    try std.testing.expect(std.mem.indexOf(u8, sess.history.items[0].content, "tok-secret-111111") == null);
+    try std.testing.expect(std.mem.indexOf(u8, sess.history.items[0].content, "sk-configured-secret-424242") == null);
+    try std.testing.expect(std.mem.indexOf(u8, sess.history.items[0].content, ext_mod.redacted_marker) != null);
+}
+
+test "one-shot ExecutionGrant isolation: escalated bash never widens session or leaks to concurrent/subsequent bash" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    if (!tools.probeSandboxCapability(io).available) return;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "ws");
+    try tmp.dir.createDirPath(io, "outside_a");
+    try tmp.dir.createDirPath(io, "outside_b");
+
+    const base_rel = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(base_rel);
+    const base_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, base_rel, gpa);
+    defer gpa.free(base_abs);
+    const ws_abs = try std.fs.path.join(gpa, &.{ base_abs, "ws" });
+    defer gpa.free(ws_abs);
+    const out_a_abs = try std.fs.path.join(gpa, &.{ base_abs, "outside_a" });
+    defer gpa.free(out_a_abs);
+    const out_b_abs = try std.fs.path.join(gpa, &.{ base_abs, "outside_b" });
+    defer gpa.free(out_b_abs);
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, ws_abs, .{ .permission_mode = .auto, .sandbox_enforcement = .auto });
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const sess = try Session.create(&allocs, io, .{
+        .endpoint_url = "http://127.0.0.1:9/v1",
+        .model = "mock-model",
+        .interactive_mode = true,
+    }, &ext, &reg);
+    defer sess.deinit();
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const l2 = arena.allocator();
+
+    // 1. Same-batch isolation: call 0 gets escalated extra_write_roots (even approved with .approved_session),
+    //    call 1 in the SAME batch has NO grant and MUST stay locked in workspace_write OS sandbox.
+    const a_ok = try l2.print("{s}/ok.txt", .{out_a_abs});
+    const a_leak = try l2.print("{s}/leak.txt", .{out_a_abs});
+    const b_leak = try l2.print("{s}/leak.txt", .{out_b_abs});
+
+    const args_granted = try std.json.Stringify.valueAlloc(l2, .{
+        .command = try l2.print("printf 'ONE_SHOT' > '{s}'", .{a_ok}),
+        .extra_write_roots = [_][]const u8{out_a_abs},
+    }, .{});
+    const args_locked = try std.json.Stringify.valueAlloc(l2, .{
+        .command = try l2.print("echo leak > '{s}'", .{a_leak}),
+    }, .{});
+
+    var buf0: std.ArrayList(u8) = .empty;
+    try buf0.appendSlice(l2, args_granted);
+    var buf1: std.ArrayList(u8) = .empty;
+    try buf1.appendSlice(l2, args_locked);
+    var calls = [_]CollectedCall{
+        .{ .index = 0, .id = "call_grant", .name = "bash", .args = buf0 },
+        .{ .index = 1, .id = "call_locked", .name = "bash", .args = buf1 },
+    };
+
+    var group: std.Io.Group = .init;
+    try group.concurrent(io, testApproveNextPending, .{ sess, .approved_session });
+    var emitted_done = false;
+    const outcome = try executeToolBatch(sess, l2, 1, 0, 1, "{}", &calls, &emitted_done);
+    try group.await(io);
+
+    try std.testing.expect(!outcome.step_outcomes[0].is_error);
+    try std.testing.expect(outcome.step_outcomes[1].is_error);
+    const ok_data = try tmp.dir.readFileAlloc(io, "outside_a/ok.txt", gpa, .limited(64));
+    defer gpa.free(ok_data);
+    try std.testing.expectEqualStrings("ONE_SHOT", ok_data);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, a_leak, .{}));
+
+    // Session config & session_allowed_tools MUST remain completely untouched!
+    try std.testing.expectEqual(ext_mod.SandboxMode.workspace_write, ext.config.sandbox);
+    try std.testing.expectEqual(ext_mod.SandboxEnforcement.auto, ext.config.sandbox_enforcement);
+    try std.testing.expect(!sess.session_allowed_tools.contains("bash"));
+
+    // 2. Concurrent execution isolation: parallel granted (unrestricted) + non-granted (workspace_write)
+    //    bash invocations running simultaneously via separate Schedulers never leak grants across threads.
+    const Runner = struct {
+        fn runOne(
+            io_arg: std.Io,
+            jobs_arg: *tools.JobManager,
+            reg_arg: *const tools.Registry,
+            alloc_arg: std.mem.Allocator,
+            call: tools.ToolCall,
+            out_err: *bool,
+        ) void {
+            var local_arena: std.heap.ArenaAllocator = .init(alloc_arg);
+            defer local_arena.deinit();
+            var sched = tools.Scheduler.init(local_arena.allocator(), io_arg, jobs_arg, reg_arg, null, null);
+            sched.submitAtSlot(.{ .step_idx = 0, .tool_index = 0 }, call) catch {
+                out_err.* = true;
+                return;
+            };
+            const res = sched.joinAll() catch {
+                out_err.* = true;
+                return;
+            };
+            out_err.* = res[0].is_error;
+        }
+    };
+
+    const unres_ok = try l2.print("{s}/unres_ok.txt", .{out_b_abs});
+    const unres_args = try std.json.Stringify.valueAlloc(l2, .{
+        .command = try l2.print("sleep 0.05 && printf 'UNRES' > '{s}'", .{unres_ok}),
+    }, .{});
+    const locked_args = try std.json.Stringify.valueAlloc(l2, .{
+        .command = try l2.print("sleep 0.02 && echo bad > '{s}'", .{b_leak}),
+    }, .{});
+
+    var err_unres = true;
+    var err_locked = false;
+    var cg: std.Io.Group = .init;
+    try cg.concurrent(io, Runner.runOne, .{
+        io,
+        &sess.jobs,
+        &reg,
+        gpa,
+        tools.ToolCall{
+            .call_id = "conc_unres",
+            .name = "bash",
+            .args_json = unres_args,
+            .sandbox_policy = .{ .scope = .unrestricted, .enforcement = .auto, .workspace_root = ws_abs },
+        },
+        &err_unres,
+    });
+    try cg.concurrent(io, Runner.runOne, .{
+        io,
+        &sess.jobs,
+        &reg,
+        gpa,
+        tools.ToolCall{
+            .call_id = "conc_locked",
+            .name = "bash",
+            .args_json = locked_args,
+            .sandbox_policy = .{ .scope = .workspace_write, .enforcement = .auto, .workspace_root = ws_abs },
+        },
+        &err_locked,
+    });
+    try cg.await(io);
+
+    try std.testing.expect(!err_unres);
+    try std.testing.expect(err_locked);
+    const unres_data = try tmp.dir.readFileAlloc(io, "outside_b/unres_ok.txt", gpa, .limited(64));
+    defer gpa.free(unres_data);
+    try std.testing.expectEqualStrings("UNRES", unres_data);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, b_leak, .{}));
+}
+
+test "global deny overrides full_access, rule hook ask gates auto, and SandboxUnavailable fails closed" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "ws");
+    try tmp.dir.createDirPath(io, "outside");
+
+    const base_rel = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(base_rel);
+    const base_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, base_rel, gpa);
+    defer gpa.free(base_abs);
+    const ws_abs = try std.fs.path.join(gpa, &.{ base_abs, "ws" });
+    defer gpa.free(ws_abs);
+    const outside_abs = try std.fs.path.join(gpa, &.{ base_abs, "outside" });
+    defer gpa.free(outside_abs);
+
+    var host_env: std.process.Environ.Map = .init(gpa);
+    defer host_env.deinit();
+    try host_env.put("PATH", "/usr/local/bin:/usr/bin:/bin");
+    try host_env.put("OPENAI_API_KEY", "sk-full-access-scrub-999");
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, ws_abs, .{ .permission_mode = .full_access, .sandbox_enforcement = .auto });
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const sess = try Session.create(&allocs, io, .{
+        .endpoint_url = "http://127.0.0.1:9/v1",
+        .model = "mock-model",
+        .interactive_mode = false,
+        .host_env = &host_env,
+    }, &ext, &reg);
+    defer sess.deinit();
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const l2 = arena.allocator();
+
+    // 1. full_access runs unrestricted (can write outside) while STILL scrubbing sensitive env vars
+    {
+        const out_f = try l2.print("{s}/full_ok.txt", .{outside_abs});
+        const aj = try std.json.Stringify.valueAlloc(l2, .{
+            .command = try l2.print("printf 'FULL|%s' \"$OPENAI_API_KEY\" > '{s}'", .{out_f}),
+        }, .{});
+        var buf: std.ArrayList(u8) = .empty;
+        try buf.appendSlice(l2, aj);
+        var calls = [_]CollectedCall{.{ .index = 0, .id = "c_full", .name = "bash", .args = buf }};
+        var done = false;
+        const out = try executeToolBatch(sess, l2, 1, 0, 1, "{}", &calls, &done);
+        try std.testing.expect(!out.step_outcomes[0].is_error);
+        const bytes = try tmp.dir.readFileAlloc(io, "outside/full_ok.txt", gpa, .limited(64));
+        defer gpa.free(bytes);
+        try std.testing.expectEqualStrings("FULL|", bytes);
+    }
+
+    // 2. Global deny rule MUST override full_access
+    try ext.config.setKey("deny", "bash", .global);
+    {
+        const denied_f = try l2.print("{s}/denied_full.txt", .{outside_abs});
+        const aj = try std.json.Stringify.valueAlloc(l2, .{
+            .command = try l2.print("echo bad > '{s}'", .{denied_f}),
+        }, .{});
+        var buf: std.ArrayList(u8) = .empty;
+        try buf.appendSlice(l2, aj);
+        var calls = [_]CollectedCall{.{ .index = 0, .id = "c_deny", .name = "bash", .args = buf }};
+        var done = false;
+        const out = try executeToolBatch(sess, l2, 2, 0, 1, "{}", &calls, &done);
+        try std.testing.expect(out.step_outcomes[0].is_error);
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, denied_f, .{}));
+    }
+
+    // 3. Separate session: rule hook `ask` gates `auto`, and `SandboxUnavailable` fails closed
+    var ext2 = try ext_mod.ExtManager.load(gpa, io, ws_abs, .{ .permission_mode = .auto, .sandbox_enforcement = .auto });
+    defer ext2.deinit();
+    try ext2.addRuleHook(.{
+        .id = "ask_deploy",
+        .point = .pre_tool,
+        .tool_pattern = "bash",
+        .args_contains = "DEPLOY_MARKER",
+        .action = .ask,
+        .value = "deployment requires confirmation",
+        .source = .global,
+    });
+    const sess2 = try Session.create(&allocs, io, .{
+        .endpoint_url = "http://127.0.0.1:9/v1",
+        .model = "mock-model",
+        .interactive_mode = false,
+        .host_env = &host_env,
+    }, &ext2, &reg);
+    defer sess2.deinit();
+
+    // 3a. Non-interactive auto + rule hook `ask` -> rejected (marker not created)
+    {
+        const m = try l2.print("{s}/ask_blocked.txt", .{ws_abs});
+        const aj = try std.json.Stringify.valueAlloc(l2, .{
+            .command = try l2.print("echo DEPLOY_MARKER > '{s}'", .{m}),
+        }, .{});
+        var buf: std.ArrayList(u8) = .empty;
+        try buf.appendSlice(l2, aj);
+        var calls = [_]CollectedCall{.{ .index = 0, .id = "c_ask", .name = "bash", .args = buf }};
+        var done = false;
+        const out = try executeToolBatch(sess2, l2, 1, 0, 1, "{}", &calls, &done);
+        try std.testing.expect(out.step_outcomes[0].is_error);
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, m, .{}));
+    }
+
+    // 3b. SandboxUnavailable in strict and auto (non-interactive) -> NEVER silent fallback!
+    sess2.jobs.sandbox_spawn_opts.capability_override = .{
+        .backend = .none,
+        .available = false,
+        .reason = "simulated ABI < 3",
+    };
+    for ([_][]const u8{ "strict", "auto" }) |enf_str| {
+        try ext2.config.setKey("sandbox.enforcement", enf_str, .global);
+        const m = try l2.print("{s}/unavail_{s}.txt", .{ ws_abs, enf_str });
+        const aj = try std.json.Stringify.valueAlloc(l2, .{
+            .command = try l2.print("echo ran > '{s}'", .{m}),
+        }, .{});
+        var buf: std.ArrayList(u8) = .empty;
+        try buf.appendSlice(l2, aj);
+        var calls = [_]CollectedCall{.{ .index = 0, .id = "c_unavail", .name = "bash", .args = buf }};
+        var done = false;
+        const out = try executeToolBatch(sess2, l2, 2, 0, 1, "{}", &calls, &done);
+        try std.testing.expect(out.step_outcomes[0].is_error);
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, m, .{}));
+    }
+
+    // 3c. Interactive auto + SandboxUnavailable + explicit approved_once -> runs THAT ONE call only
+    sess2.cfg.interactive_mode = true;
+    try ext2.config.setKey("sandbox.enforcement", "auto", .global);
+    {
+        const m = try l2.print("{s}/approved_fallback.txt", .{ws_abs});
+        const aj = try std.json.Stringify.valueAlloc(l2, .{
+            .command = try l2.print("printf 'FALLBACK_OK' > '{s}'", .{m}),
+        }, .{});
+        var buf: std.ArrayList(u8) = .empty;
+        try buf.appendSlice(l2, aj);
+        var calls = [_]CollectedCall{.{ .index = 0, .id = "c_fb", .name = "bash", .args = buf }};
+        var grp: std.Io.Group = .init;
+        try grp.concurrent(io, testApproveNextPending, .{ sess2, .approved_once });
+        var done = false;
+        const out = try executeToolBatch(sess2, l2, 3, 0, 1, "{}", &calls, &done);
+        try grp.await(io);
+        try std.testing.expect(!out.step_outcomes[0].is_error);
+        const bytes = try tmp.dir.readFileAlloc(io, "ws/approved_fallback.txt", gpa, .limited(64));
+        defer gpa.free(bytes);
+        try std.testing.expectEqualStrings("FALLBACK_OK", bytes);
+        // Enforcement MUST stay .auto (never globally weakened)
+        try std.testing.expectEqual(ext_mod.SandboxEnforcement.auto, ext2.config.sandbox_enforcement);
+    }
 }

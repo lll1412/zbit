@@ -110,6 +110,9 @@ pub const RunOptions = struct {
     permission_mode_explicit: bool = false,
     dangerously_bypass: bool = false,
     sandbox: ext_mod.SandboxMode = .workspace_write,
+    sandbox_explicit: bool = false,
+    sandbox_enforcement: ext_mod.SandboxEnforcement = .auto,
+    sandbox_enforcement_explicit: bool = false,
     max_turns: u32 = 200,
     max_budget_tokens: u64 = 0,
     no_save: bool = false,
@@ -368,6 +371,12 @@ fn parseRunOptions(sub_args: []const []const u8, is_run: bool) CliParseError!Run
             if (i + 1 >= sub_args.len) return error.MissingValue;
             i += 1;
             opts.sandbox = ext_mod.parseEnumValue(ext_mod.SandboxMode, sub_args[i]) orelse return error.InvalidEnumValue;
+            opts.sandbox_explicit = true;
+        } else if (std.mem.eql(u8, a, "--sandbox-enforcement")) {
+            if (i + 1 >= sub_args.len) return error.MissingValue;
+            i += 1;
+            opts.sandbox_enforcement = ext_mod.parseEnumValue(ext_mod.SandboxEnforcement, sub_args[i]) orelse return error.InvalidEnumValue;
+            opts.sandbox_enforcement_explicit = true;
         } else if (std.mem.eql(u8, a, "--tools")) {
             if (i + 1 >= sub_args.len) return error.MissingValue;
             i += 1;
@@ -840,6 +849,7 @@ fn loadRuntimeExt(
         "ZBIT_PROXY",
         "ZBIT_PERMISSION_MODE",
         "ZBIT_SANDBOX",
+        "ZBIT_SANDBOX_ENFORCEMENT",
         "ZBIT_THEME",
     };
     var env_buf: [env_keys.len]ext_mod.EnvPair = undefined;
@@ -863,6 +873,8 @@ fn loadRuntimeExt(
         .model = if (opts.model_explicit) opts.model else null,
         .effort = if (opts.effort_explicit) opts.effort else null,
         .permission_mode = if (opts.dangerously_bypass) .full_access else if (opts.permission_mode_explicit) opts.permission_mode else null,
+        .sandbox = if (opts.sandbox_explicit) opts.sandbox else null,
+        .sandbox_enforcement = if (opts.sandbox_enforcement_explicit) opts.sandbox_enforcement else null,
     });
 }
 
@@ -1100,6 +1112,7 @@ fn execHeadlessRun(
         .compaction_enabled = ext.config.compaction_enabled,
         .reserve_tokens = ext.config.compaction_reserve_tokens,
         .keep_recent_tokens = ext.config.compaction_keep_recent_tokens,
+        .host_env = env_map,
     }, &ext, &reg);
     defer session.deinit();
 
@@ -1339,6 +1352,7 @@ fn printHelpTopic(topic: HelpTopic, out: *std.Io.Writer) !void {
             \\  --permission-mode <ask|auto|full-access>
             \\  --dangerously-bypass-approvals         Auto-approve all tool calls
             \\  --sandbox <read-only|workspace-write|full>
+            \\  --sandbox-enforcement <auto|strict|off>
             \\  --tools <full|minimal>                 Tool profile
             \\  --max-turns <N>  --max-budget-tokens <N>
             \\  --no-save  --json  -p, --print  -C, --cwd <DIR>
@@ -2262,18 +2276,40 @@ fn execDoctor(
         wal_status = if (health) |h| @tagName(h) else "unreadable";
     }
 
+    const sb_cap = tools_mod.probeSandboxCapability(io);
     if (json_mode) {
         try out.writeAll("{\"ok\":");
         try out.print("{},\"provider\":", .{endpoint_valid});
         try std.json.Stringify.encodeJsonString(eff_provider, .{}, out);
         try out.writeAll(",\"endpoint\":");
         try std.json.Stringify.encodeJsonString(eff_endpoint, .{}, out);
-        try out.print(",\"wal_health\":\"{s}\",\"inference_requests_sent\":0}}\n", .{wal_status});
+        try out.print(",\"wal_health\":\"{s}\",\"sandbox\":{{\"mode\":\"{s}\",\"enforcement\":\"{s}\",\"backend\":\"{s}\",\"available\":{},\"linux_landlock_abi\":{d},\"reason\":", .{
+            wal_status,
+            @tagName(ext.config.sandbox),
+            @tagName(ext.config.sandbox_enforcement),
+            @tagName(sb_cap.backend),
+            sb_cap.available,
+            sb_cap.linux_landlock_abi,
+        });
+        try std.json.Stringify.encodeJsonString(sb_cap.reason, .{}, out);
+        try out.writeAll("},\"inference_requests_sent\":0}\n");
     } else {
         try out.print(
-            "zbit doctor OK: read-only probe passed (0 inference requests sent, provider={s}, endpoint_valid={}, wal={s})\n",
-            .{ eff_provider, endpoint_valid, wal_status },
+            "zbit doctor OK: read-only probe passed (0 inference requests sent, provider={s}, endpoint_valid={}, wal={s}, sandbox={s}/{s} backend={s} available={}",
+            .{
+                eff_provider,
+                endpoint_valid,
+                wal_status,
+                @tagName(ext.config.sandbox),
+                @tagName(ext.config.sandbox_enforcement),
+                @tagName(sb_cap.backend),
+                sb_cap.available,
+            },
         );
+        if (sb_cap.linux_landlock_abi > 0) {
+            try out.print(" abi={d}", .{sb_cap.linux_landlock_abi});
+        }
+        try out.writeAll(")\n");
     }
     return if (endpoint_valid) serve_mod.ExitCode.ok else serve_mod.ExitCode.cli_error;
 }
@@ -2306,6 +2342,7 @@ fn execDaemonRpc(gpa: std.mem.Allocator, io: std.Io, env_map: *std.process.Envir
         .compaction_enabled = ext.config.compaction_enabled,
         .reserve_tokens = ext.config.compaction_reserve_tokens,
         .keep_recent_tokens = ext.config.compaction_keep_recent_tokens,
+        .host_env = env_map,
     }, &ext, &reg);
     defer session.deinit();
 
@@ -2385,6 +2422,7 @@ fn execInteractiveTui(
         .compaction_enabled = ext.config.compaction_enabled,
         .reserve_tokens = ext.config.compaction_reserve_tokens,
         .keep_recent_tokens = ext.config.compaction_keep_recent_tokens,
+        .host_env = env_map,
     }, &ext, &reg);
     defer session.deinit();
 
@@ -4292,4 +4330,60 @@ test "resolveWorkspaceResumeTarget exact-ID fast path skips directory WAL scan" 
     try std.testing.expectEqual(@as(usize, 0), store_mod.walReadCount() - r0);
     try std.testing.expectEqualStrings("s_1700001000_exact", res.matched.id);
     try std.testing.expectEqualStrings(p1, res.matched.path);
+}
+
+test "CLI parses --sandbox and --sandbox-enforcement with explicit overrides and doctor reports sandbox status" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // 1. CLI parsing for --sandbox and --sandbox-enforcement
+    const parsed = try parseCliArgs(&.{
+        "zbit", "run", "hello", "--sandbox", "read-only", "--sandbox-enforcement", "strict",
+    });
+    try std.testing.expect(parsed == .run);
+    try std.testing.expect(parsed.run.sandbox_explicit);
+    try std.testing.expectEqual(ext_mod.SandboxMode.read_only, parsed.run.sandbox);
+    try std.testing.expect(parsed.run.sandbox_enforcement_explicit);
+    try std.testing.expectEqual(ext_mod.SandboxEnforcement.strict, parsed.run.sandbox_enforcement);
+    try std.testing.expectError(error.InvalidEnumValue, parseCliArgs(&.{ "zbit", "run", "hi", "--sandbox-enforcement", "bogus" }));
+
+    // 2. loadRuntimeExt preserves global config when flags are omitted and overrides when explicit
+    const gdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "cfg_dir" });
+    defer gpa.free(gdir);
+    try std.Io.Dir.cwd().createDirPath(io, gdir);
+    const gcfg = try std.fs.path.join(gpa, &.{ gdir, "config.json" });
+    defer gpa.free(gcfg);
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = gcfg,
+        .data = "{\"sandbox\":{\"enforcement\":\"strict\"}}\n",
+    });
+
+    var env_map: std.process.Environ.Map = .init(gpa);
+    defer env_map.deinit();
+    try env_map.put("ZBIT_CONFIG_DIR", gdir);
+
+    var ext_keep = try loadRuntimeExt(gpa, io, &env_map, ".", .{});
+    defer ext_keep.deinit();
+    try std.testing.expectEqual(ext_mod.SandboxEnforcement.strict, ext_keep.config.sandbox_enforcement);
+
+    var ext_cli = try loadRuntimeExt(gpa, io, &env_map, ".", parsed.run);
+    defer ext_cli.deinit();
+    try std.testing.expectEqual(ext_mod.SandboxMode.read_only, ext_cli.config.sandbox);
+    try std.testing.expectEqual(ext_mod.SandboxEnforcement.strict, ext_cli.config.sandbox_enforcement);
+
+    // 3. doctor reports sandbox status in both JSON and text modes without inference requests
+    var json_w: std.Io.Writer.Allocating = .init(gpa);
+    defer json_w.deinit();
+    const rc_j = try execDoctor(gpa, io, &env_map, "", "", ".", true, &json_w.writer);
+    try std.testing.expectEqual(serve_mod.ExitCode.ok, rc_j);
+    try std.testing.expect(std.mem.indexOf(u8, json_w.written(), "\"sandbox\":{\"mode\":\"workspace_write\",\"enforcement\":\"strict\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json_w.written(), "\"inference_requests_sent\":0") != null);
+
+    var text_w: std.Io.Writer.Allocating = .init(gpa);
+    defer text_w.deinit();
+    const rc_t = try execDoctor(gpa, io, &env_map, "", "", ".", false, &text_w.writer);
+    try std.testing.expectEqual(serve_mod.ExitCode.ok, rc_t);
+    try std.testing.expect(std.mem.indexOf(u8, text_w.written(), "sandbox=workspace_write/strict") != null);
 }

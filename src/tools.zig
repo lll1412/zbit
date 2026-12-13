@@ -80,6 +80,9 @@ pub const ToolCall = struct {
     call_id: []const u8,
     name: []const u8,
     args_json: []const u8,
+    /// Optional per-call OS sandbox policy (`borrowed_in_cb`, valid for duration of `Scheduler.joinAll`).
+    /// Used by `bash` to enforce immutable per-call write boundaries without mutating shared config.
+    sandbox_policy: ?SandboxPolicy = null,
 };
 
 pub const ToolResult = struct {
@@ -120,12 +123,12 @@ pub const Registry = struct {
     pub fn init(l0: std.mem.Allocator, minimal: bool) !Registry {
         var r: Registry = .{ .l0 = l0, .minimal = minimal };
         if (minimal) {
-            try r.addBuiltin("bash", "Run shell command in isolated pgid=0 process group", "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"},\"background\":{\"type\":\"boolean\"}},\"required\":[\"command\"]}", .{ .exclusive = true, .required_perm = .danger });
+            try r.addBuiltin("bash", "Run shell command in OS-sandboxed pgid=0 process group", "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"},\"background\":{\"type\":\"boolean\"},\"sandbox_unrestricted\":{\"type\":\"boolean\"},\"extra_write_roots\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"command\"]}", .{ .exclusive = true, .required_perm = .danger });
             try r.addBuiltin("job", "Manage pgid=0 background jobs (list, wait, tail, kill)", "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\"},\"job_id\":{\"type\":\"string\"}},\"required\":[\"action\"]}", .{ .exclusive = false, .required_perm = .safe_read });
         } else {
             const builtins = [_]ExternalToolDef{
                 .{ .name = "ask_user_question", .description = "Ask the user a structured question with choices", .parameters_json = "{\"type\":\"object\",\"properties\":{\"question\":{\"type\":\"string\"},\"options\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"multi_select\":{\"type\":\"boolean\"}},\"required\":[\"question\"]}", .effect = .{ .exclusive = false, .required_perm = .safe_read } },
-                .{ .name = "bash", .description = "Run shell command in isolated pgid=0 process group", .parameters_json = "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"},\"background\":{\"type\":\"boolean\"}},\"required\":[\"command\"]}", .effect = .{ .exclusive = true, .required_perm = .danger } },
+                .{ .name = "bash", .description = "Run shell command in OS-sandboxed pgid=0 process group", .parameters_json = "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"},\"background\":{\"type\":\"boolean\"},\"sandbox_unrestricted\":{\"type\":\"boolean\"},\"extra_write_roots\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"command\"]}", .effect = .{ .exclusive = true, .required_perm = .danger } },
                 .{ .name = "edit", .description = "Apply exact targeted replacements (requires prior read)", .parameters_json = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"old_text\":{\"type\":\"string\"},\"new_text\":{\"type\":\"string\"}},\"required\":[\"path\",\"old_text\",\"new_text\"]}", .effect = .{ .writes = .all, .exclusive = true, .required_perm = .workspace_write } },
                 .{ .name = "find", .description = "Find files by glob pattern respecting ignore rules", .parameters_json = "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"max_results\":{\"type\":\"integer\"}},\"required\":[\"pattern\"]}", .effect = .{ .reads = .all, .exclusive = false, .speculative_ok = true, .required_perm = .safe_read } },
                 .{ .name = "grep", .description = "Search file contents (ripgrep / SIMD literal fast path)", .parameters_json = "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"glob\":{\"type\":\"string\"},\"max_results\":{\"type\":\"integer\"}},\"required\":[\"pattern\"]}", .effect = .{ .reads = .all, .exclusive = false, .speculative_ok = true, .required_perm = .safe_read } },
@@ -245,9 +248,35 @@ pub const JobManager = struct {
     edit_snapshots: std.ArrayList(EditSnapshotRef) = .empty,
     todos: std.ArrayList(TodoItem) = .empty,
     guard_warnings: usize = 0,
+    workspace_root: ?[]u8 = null,
+    sandbox_dirs: ?SandboxDirs = null,
+    sandbox_cleanup_dirs: bool = false,
+    /// immutable_shared optional host environment map (sanitized before every child spawn).
+    host_env: ?*const std.process.Environ.Map = null,
+    sandbox_spawn_opts: SandboxSpawnOptions = .{},
 
     pub fn init(l0: std.mem.Allocator, io: std.Io) JobManager {
         return .{ .l0 = l0, .io = io };
+    }
+
+    pub fn setWorkspaceRoot(self: *JobManager, path: []const u8) !void {
+        self.state_mutex.lockUncancelable(self.io);
+        defer self.state_mutex.unlock(self.io);
+        const dup = try self.l0.dupe(u8, path);
+        if (self.workspace_root) |old| self.l0.free(old);
+        self.workspace_root = dup;
+    }
+
+    /// Lazily prepares private `0700` sandbox tmp/cache directories owned by this `JobManager`.
+    /// Returned slices are `immutable_shared` until `JobManager.deinit()`.
+    pub fn ensureSandboxDirs(self: *JobManager, base_parent: []const u8, label: []const u8) !SandboxDirs {
+        self.state_mutex.lockUncancelable(self.io);
+        defer self.state_mutex.unlock(self.io);
+        if (self.sandbox_dirs) |dirs| return dirs;
+        const dirs = try prepareSandboxDirsImpl(self.io, self.l0, base_parent, label);
+        self.sandbox_dirs = dirs;
+        self.sandbox_cleanup_dirs = true;
+        return dirs;
     }
 
     pub fn attachBlobStore(self: *JobManager, blobs: *store.BlobStore) void {
@@ -286,6 +315,17 @@ pub const JobManager = struct {
         self.file_states.deinit(self.l0);
         self.edit_snapshots.deinit(self.l0);
         self.todos.deinit(self.l0);
+        if (self.workspace_root) |ws| {
+            self.l0.free(ws);
+            self.workspace_root = null;
+        }
+        if (self.sandbox_dirs) |*dirs| {
+            if (self.sandbox_cleanup_dirs and dirs.root_dir.len > 0) {
+                std.Io.Dir.cwd().deleteTree(self.io, dirs.root_dir) catch {};
+            }
+            dirs.deinit(self.l0);
+            self.sandbox_dirs = null;
+        }
     }
 
     pub fn activeCount(self: *const JobManager) usize {
@@ -1556,7 +1596,7 @@ fn nowMonotonicMs(io: std.Io) i64 {
 
 fn killJobGroupOnce(io: std.Io, job: *ManagedJob) void {
     job.mutex.lockUncancelable(io);
-    const should_kill = (job.running.load(.acquire) or !job.reaped) and !job.pgid_killed and job.pgid > 0;
+    const should_kill = !job.isCompleteUnlocked() and !job.pgid_killed and job.pgid > 0;
     if (should_kill) job.pgid_killed = true;
     const pgid = job.pgid;
     job.mutex.unlock(io);
@@ -1670,35 +1710,111 @@ fn executeBash(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
         guard_note = warn;
     }
 
-    const child = try std.process.spawn(self.io, .{
-        .argv = &.{ "/bin/sh", "-c", command },
-        .pgid = 0,
-        .stdin = .ignore,
-        .stdout = .pipe,
-        .stderr = .pipe,
-    });
-    const pgid: std.posix.pid_t = child.id orelse return makeError(self.l2, slot, call, "[BASH_ERROR] Missing child pgid.", .{});
+    // Resolve effective per-call sandbox policy (fail-closed by default: workspace_write + auto).
+    var fallback_ws_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const default_ws: []const u8 = if (self.jobs.workspace_root) |ws|
+        ws
+    else if (std.Io.Dir.cwd().realPath(self.io, &fallback_ws_buf)) |n|
+        fallback_ws_buf[0..n]
+    else |_|
+        return makeError(self.l2, slot, call, "[SANDBOX_ERROR code=INVALID_POLICY] Unable to resolve workspace root.", .{});
 
+    const sb_dirs = blk: {
+        self.jobs.state_mutex.lockUncancelable(self.io);
+        defer self.jobs.state_mutex.unlock(self.io);
+        break :blk self.jobs.sandbox_dirs;
+    };
+
+    var effective_policy: SandboxPolicy = if (call.sandbox_policy) |p| p else .{
+        .scope = .workspace_write,
+        .enforcement = .auto,
+        .workspace_root = default_ws,
+    };
+    if (effective_policy.private_tmp_dir == null) {
+        if (sb_dirs) |d| effective_policy.private_tmp_dir = d.tmp_dir;
+    }
+    if (effective_policy.private_cache_dir == null) {
+        if (sb_dirs) |d| effective_policy.private_cache_dir = d.cache_dir;
+    }
+
+    const cwd_path: ?[]const u8 = if (effective_policy.enforcement == .off or effective_policy.scope == .unrestricted)
+        (if (isValidSandboxPath(effective_policy.workspace_root) and (ensureExistingDir(self.io, effective_policy.workspace_root) catch null) != null)
+            effective_policy.workspace_root
+        else
+            null)
+    else
+        effective_policy.workspace_root;
+
+    var spawn_opts = self.jobs.sandbox_spawn_opts;
+    spawn_opts.stdin = .ignore;
+    spawn_opts.stdout = .pipe;
+    spawn_opts.stderr = .pipe;
+
+    // Pre-allocate job ledger BEFORE spawning so post-spawn OOM cannot leak child processes or pipes.
+    self.jobs.state_mutex.lockUncancelable(self.io);
     const jnum = self.jobs.next_job_id;
     self.jobs.next_job_id += 1;
+    self.jobs.state_mutex.unlock(self.io);
+
+    var job_owned_by_list = false;
+    const label = try self.jobs.l0.print("job_{d}", .{jnum});
+    defer if (!job_owned_by_list) self.jobs.l0.free(label);
+    const cmd_copy = try self.jobs.l0.dupe(u8, command);
+    defer if (!job_owned_by_list) self.jobs.l0.free(cmd_copy);
+    const job = try self.jobs.l0.create(ManagedJob);
+    defer if (!job_owned_by_list) self.jobs.l0.destroy(job);
+
+    var owned_child = spawnSandboxedShellImpl(
+        self.io,
+        self.l2,
+        effective_policy,
+        command,
+        cwd_path,
+        self.jobs.host_env,
+        spawn_opts,
+    ) catch |err| switch (err) {
+        error.SandboxUnavailable => {
+            const cap = spawn_opts.capability_override orelse probeSandboxCapabilityImpl(self.io);
+            const reason = if (cap.reason.len > 0) cap.reason else "no supported OS sandbox backend available";
+            return makeError(
+                self.l2,
+                slot,
+                call,
+                "[SANDBOX_UNAVAILABLE enforcement={s}] OS sandbox unavailable ({s}). Refusing unsandboxed execution.",
+                .{ @tagName(effective_policy.enforcement), reason },
+            );
+        },
+        error.InvalidSandboxPolicy => return makeError(
+            self.l2,
+            slot,
+            call,
+            "[SANDBOX_ERROR code=INVALID_POLICY] Invalid sandbox policy; refusing execution.",
+            .{},
+        ),
+        error.SandboxSetupFailed => return makeError(
+            self.l2,
+            slot,
+            call,
+            "[SANDBOX_ERROR code=SETUP_FAILED] OS sandbox launcher setup failed; refusing execution.",
+            .{},
+        ),
+        else => return err,
+    };
+    const pgid: std.posix.pid_t = owned_child.id orelse {
+        if (owned_child.stdout) |f| f.close(self.io);
+        if (owned_child.stderr) |f| f.close(self.io);
+        _ = owned_child.wait(self.io) catch {};
+        return makeError(self.l2, slot, call, "[BASH_ERROR] Missing child pgid.", .{});
+    };
+
     const now_ms = nowMonotonicMs(self.io);
 
-    // Pre-reserve list slot so ownership transfer after task spawn cannot OOM
-    try self.jobs.jobs.ensureUnusedCapacity(self.jobs.l0, 1);
-
-    const label = try self.jobs.l0.print("job_{d}", .{jnum});
-    errdefer self.jobs.l0.free(label);
-    const cmd_copy = try self.jobs.l0.dupe(u8, command);
-    errdefer self.jobs.l0.free(cmd_copy);
-
-    var owned_child = child;
     // Transfer pipe fd ownership BEFORE launching reapChildTask so Zig's childCleanupPosix never closes active reader fds
     const out_file = owned_child.stdout;
     owned_child.stdout = null;
     const err_file = owned_child.stderr;
     owned_child.stderr = null;
 
-    const job = try self.jobs.l0.create(ManagedJob);
     job.* = .{
         .id_num = jnum,
         .label = label,
@@ -1715,13 +1831,19 @@ fn executeBash(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
     var out_started = false;
     var err_started = false;
     var reap_started = false;
-    errdefer {
+    errdefer if (!job_owned_by_list) {
         if (!out_started) if (out_file) |f| f.close(self.io);
         if (!err_started) if (err_file) |f| f.close(self.io);
         killProcessGroup(self.io, pgid);
         if (!reap_started) _ = job.child.wait(self.io) catch {};
         if (out_started or err_started or reap_started) job.drain_group.await(self.io) catch {};
-        self.jobs.l0.destroy(job);
+    };
+
+    // Reserve list capacity under mutex before launching drain/reap tasks so publish is infallible.
+    {
+        self.jobs.state_mutex.lockUncancelable(self.io);
+        defer self.jobs.state_mutex.unlock(self.io);
+        try self.jobs.jobs.ensureUnusedCapacity(self.jobs.l0, 1);
     }
 
     try job.drain_group.concurrent(self.io, drainPipeTask, .{ job, out_file, false });
@@ -1731,13 +1853,23 @@ fn executeBash(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
     try job.drain_group.concurrent(self.io, reapChildTask, .{job});
     reap_started = true;
 
-    self.jobs.jobs.appendAssumeCapacity(job);
+    {
+        self.jobs.state_mutex.lockUncancelable(self.io);
+        defer self.jobs.state_mutex.unlock(self.io);
+        try self.jobs.jobs.append(self.jobs.l0, job);
+        job_owned_by_list = true;
+    }
+
+    const sandbox_restricted: ?SandboxScope = if (effective_policy.enforcement != .off and effective_policy.scope != .unrestricted)
+        effective_policy.scope
+    else
+        null;
 
     if (background) {
         return makeOk(self.l2, slot, call, try self.l2.print("started background job {s} (pgid={d})", .{ job.label, job.pgid }));
     }
 
-    return waitForJobOrTimeout(self, slot, call, job, idle_ms, hard_ms, guard_note);
+    return waitForJobOrTimeout(self, slot, call, job, idle_ms, hard_ms, guard_note, sandbox_restricted);
 }
 
 fn waitForJobOrTimeout(
@@ -1748,6 +1880,7 @@ fn waitForJobOrTimeout(
     idle_ms: u64,
     hard_ms: u64,
     guard_note: []const u8,
+    sandbox_restricted: ?SandboxScope,
 ) !ToolResult {
     var last_cpu = sampleProcCpuTicks(self.io, job.pgid) orelse 0;
     const poll_tick_ms: u64 = 20;
@@ -1806,7 +1939,11 @@ fn waitForJobOrTimeout(
 
         wait_res catch |err| switch (err) {
             error.Timeout => {},
-            error.Canceled => return error.Canceled,
+            error.Canceled => {
+                killJobGroupOnce(self.io, job);
+                joinJobOnce(self.io, job);
+                return error.Canceled;
+            },
         };
         if (completed_now) break;
     }
@@ -1833,11 +1970,23 @@ fn waitForJobOrTimeout(
         return r;
     }
     if (code != 0) {
+        const hint: []const u8 = if (sandbox_restricted) |sb_scope| blk: {
+            if (std.mem.indexOf(u8, text, "Permission denied") != null or
+                std.mem.indexOf(u8, text, "Operation not permitted") != null or
+                std.mem.indexOf(u8, text, "Read-only file system") != null)
+            {
+                break :blk try self.l2.print(
+                    "\n[sandbox_hint] Blocked by OS sandbox (scope={s}). If writing outside the workspace is intended, retry with extra_write_roots or sandbox_unrestricted to request one-shot approval.",
+                    .{@tagName(sb_scope)},
+                );
+            }
+            break :blk "";
+        } else "";
         return .{
             .slot = slot,
             .call_id = try self.l2.dupe(u8, call.call_id),
             .name = try self.l2.dupe(u8, call.name),
-            .content = try self.l2.print("exit={d}\n{s}", .{ code, text }),
+            .content = try self.l2.print("exit={d}\n{s}{s}", .{ code, text, hint }),
             .is_error = true,
             .exit_code = code,
             .output_truncated = was_truncated,
@@ -3207,6 +3356,13 @@ fn spawnLinuxLandlockShell(
     const exe_spec: std.process.ReplaceOptions.Exe = if (opts.launcher_exe_path) |explicit_path| blk: {
         if (!isValidSandboxPath(explicit_path)) return error.InvalidSandboxPolicy;
         break :blk .{ .explicit = .{ .dir = std.Io.Dir.cwd(), .path = explicit_path } };
+    } else if (comptime builtin.is_test) blk: {
+        // Never self-reexec the Zig unit-test runner binary; locate the built `zbit` executable.
+        const built_bin = std.Io.Dir.cwd().realPathFileAlloc(io, "zig-out/bin/zbit", alloc) catch {
+            return error.SandboxUnavailable;
+        };
+        fallback_exe_path = built_bin;
+        break :blk .{ .explicit = .{ .dir = std.Io.Dir.cwd(), .path = built_bin } };
     } else blk: {
         if (std.process.openExecutable(io, .{})) |f| {
             self_exe_file = f;
@@ -3919,6 +4075,212 @@ test "sandbox: strict and auto fail closed when unavailable; off runs with filte
         if (live_cap.available) {
             try std.testing.expectEqual(SandboxBackend.landlock, live_cap.backend);
             try std.testing.expect(live_cap.linux_landlock_abi >= landlock_min_abi);
+        }
+    }
+}
+
+test "executeBash enforces kernel OS sandbox (write/truncate/symlink/extra_write_roots/env/fail-closed)" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "ws");
+    try tmp.dir.createDirPath(io, "outside");
+    try tmp.dir.createDirPath(io, "extra_ok");
+    try tmp.dir.createDirPath(io, "sb_base");
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside/precious.txt", .data = "KEEP_INTACT" });
+
+    const base_rel = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(base_rel);
+    const base_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, base_rel, gpa);
+    defer gpa.free(base_abs);
+    const ws_abs = try std.fs.path.join(gpa, &.{ base_abs, "ws" });
+    defer gpa.free(ws_abs);
+    const outside_abs = try std.fs.path.join(gpa, &.{ base_abs, "outside" });
+    defer gpa.free(outside_abs);
+    const extra_abs = try std.fs.path.join(gpa, &.{ base_abs, "extra_ok" });
+    defer gpa.free(extra_abs);
+    const sb_base_abs = try std.fs.path.join(gpa, &.{ base_abs, "sb_base" });
+    defer gpa.free(sb_base_abs);
+
+    // Create an in-workspace symlink pointing to outside/precious.txt
+    const precious_abs = try std.fs.path.join(gpa, &.{ outside_abs, "precious.txt" });
+    defer gpa.free(precious_abs);
+    try tmp.dir.symLink(io, precious_abs, "ws/escape_link", .{});
+
+    var reg = try Registry.init(gpa, false);
+    defer reg.deinit();
+    var jobs = JobManager.init(gpa, io);
+    defer jobs.deinit();
+    try jobs.setWorkspaceRoot(ws_abs);
+    const sb_dirs = try jobs.ensureSandboxDirs(sb_base_abs, "exec-bash-sb");
+
+    var dirty_env: std.process.Environ.Map = .init(gpa);
+    defer dirty_env.deinit();
+    try dirty_env.put("PATH", "/usr/local/bin:/usr/bin:/bin");
+    try dirty_env.put("OPENAI_API_KEY", "sk-canary-never-leak-123456");
+    try dirty_env.put("ZBIT_API_KEY", "zbit-canary-never-leak-789");
+    jobs.host_env = &dirty_env;
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const l2 = arena.allocator();
+
+    // 1. Fail-closed on SandboxUnavailable for BOTH .auto and .strict (NEVER silent fallback!)
+    const unavail: SandboxCapability = .{
+        .backend = .none,
+        .available = false,
+        .reason = "simulated missing sandbox",
+    };
+    jobs.sandbox_spawn_opts.capability_override = unavail;
+    for ([_]SandboxEnforcement{ .auto, .strict }) |enf| {
+        const marker = try l2.print("{s}/should_not_exist_{s}", .{ ws_abs, @tagName(enf) });
+        const args = try std.json.Stringify.valueAlloc(l2, .{
+            .command = try l2.print("echo ran > '{s}'", .{marker}),
+        }, .{});
+        var sched = Scheduler.init(l2, io, &jobs, &reg, null, null);
+        try sched.submitAtSlot(.{ .step_idx = 0, .tool_index = 0 }, .{
+            .call_id = "unavail_call",
+            .name = "bash",
+            .args_json = args,
+            .sandbox_policy = .{
+                .scope = .workspace_write,
+                .enforcement = enf,
+                .workspace_root = ws_abs,
+                .private_tmp_dir = sb_dirs.tmp_dir,
+                .private_cache_dir = sb_dirs.cache_dir,
+            },
+        });
+        const r = try sched.joinAll();
+        try std.testing.expect(r[0].is_error);
+        try std.testing.expect(std.mem.indexOf(u8, r[0].content, "SANDBOX_UNAVAILABLE") != null);
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, marker, .{}));
+    }
+
+    // 2. enforcement=.off runs with sanitized env (canary secrets STILL stripped)
+    {
+        var sched = Scheduler.init(l2, io, &jobs, &reg, null, null);
+        try sched.submitAtSlot(.{ .step_idx = 1, .tool_index = 0 }, .{
+            .call_id = "off_call",
+            .name = "bash",
+            .args_json = "{\"command\":\"printf 'K=%s|%s' \\\"$OPENAI_API_KEY\\\" \\\"$ZBIT_API_KEY\\\"\"}",
+            .sandbox_policy = .{
+                .scope = .workspace_write,
+                .enforcement = .off,
+                .workspace_root = ws_abs,
+                .private_tmp_dir = sb_dirs.tmp_dir,
+                .private_cache_dir = sb_dirs.cache_dir,
+            },
+        });
+        const r = try sched.joinAll();
+        try std.testing.expect(!r[0].is_error);
+        try std.testing.expect(std.mem.indexOf(u8, r[0].content, "K=|") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r[0].content, "sk-canary") == null);
+    }
+
+    // 3. Real kernel enforcement (Linux Landlock ABI >= 3 / macOS Seatbelt)
+    jobs.sandbox_spawn_opts.capability_override = null;
+    const live_cap = probeSandboxCapability(io);
+    if (live_cap.available) {
+        const ws_policy: SandboxPolicy = .{
+            .scope = .workspace_write,
+            .enforcement = .auto,
+            .workspace_root = ws_abs,
+            .private_tmp_dir = sb_dirs.tmp_dir,
+            .private_cache_dir = sb_dirs.cache_dir,
+        };
+
+        // 3a. Inside workspace write + private TMPDIR write succeed; secrets stripped
+        {
+            var sched = Scheduler.init(l2, io, &jobs, &reg, null, null);
+            try sched.submitAtSlot(.{ .step_idx = 2, .tool_index = 0 }, .{
+                .call_id = "ws_ok",
+                .name = "bash",
+                .args_json = "{\"command\":\"printf 'hello_ws' > inside.txt && printf 'tmp_ok' > \\\"$TMPDIR/t.txt\\\" && printf 'ENV=%s' \\\"$OPENAI_API_KEY\\\"\"}",
+                .sandbox_policy = ws_policy,
+            });
+            const r = try sched.joinAll();
+            try std.testing.expect(!r[0].is_error);
+            try std.testing.expect(std.mem.indexOf(u8, r[0].content, "ENV=") != null);
+            try std.testing.expect(std.mem.indexOf(u8, r[0].content, "sk-canary") == null);
+            const in_data = try tmp.dir.readFileAlloc(io, "ws/inside.txt", gpa, .limited(64));
+            defer gpa.free(in_data);
+            try std.testing.expectEqualStrings("hello_ws", in_data);
+        }
+
+        // 3b. Outside workspace write, truncate, and symlink escape ALL denied by OS kernel
+        {
+            const outside_new = try l2.print("{s}/pwn.txt", .{outside_abs});
+            const cmds = [_][]const u8{
+                try l2.print("echo pwn > '{s}'", .{outside_new}),
+                try l2.print(": > '{s}'", .{precious_abs}),
+                "echo pwn > escape_link",
+            };
+            for (cmds, 0..) |cmd, ci| {
+                const args = try std.json.Stringify.valueAlloc(l2, .{ .command = cmd }, .{});
+                var sched = Scheduler.init(l2, io, &jobs, &reg, null, null);
+                try sched.submitAtSlot(.{ .step_idx = 3, .tool_index = @intCast(ci) }, .{
+                    .call_id = try l2.print("deny_{d}", .{ci}),
+                    .name = "bash",
+                    .args_json = args,
+                    .sandbox_policy = ws_policy,
+                });
+                const r = try sched.joinAll();
+                try std.testing.expect(r[0].is_error);
+                try std.testing.expect(std.mem.indexOf(u8, r[0].content, "[sandbox_hint]") != null);
+            }
+            // Control: unrestricted scope emits NO [sandbox_hint] even when failing with EACCES/nonzero
+            {
+                const fail_args = try std.json.Stringify.valueAlloc(l2, .{ .command = "exit 7" }, .{});
+                var sched_u = Scheduler.init(l2, io, &jobs, &reg, null, null);
+                try sched_u.submitAtSlot(.{ .step_idx = 31, .tool_index = 0 }, .{
+                    .call_id = "unres_fail",
+                    .name = "bash",
+                    .args_json = fail_args,
+                    .sandbox_policy = .{ .scope = .unrestricted, .enforcement = .off, .workspace_root = ws_abs },
+                });
+                const r_u = try sched_u.joinAll();
+                try std.testing.expect(r_u[0].is_error);
+                try std.testing.expect(std.mem.indexOf(u8, r_u[0].content, "[sandbox_hint]") == null);
+            }
+            try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, outside_new, .{}));
+            const keep = try tmp.dir.readFileAlloc(io, "outside/precious.txt", gpa, .limited(64));
+            defer gpa.free(keep);
+            try std.testing.expectEqualStrings("KEEP_INTACT", keep);
+        }
+
+        // 3c. Per-call extra_write_roots grants exact outside dir while sibling outside remains locked
+        {
+            const extra_file = try l2.print("{s}/granted.txt", .{extra_abs});
+            const denied_file = try l2.print("{s}/still_denied.txt", .{outside_abs});
+            const extra_roots = [_][]const u8{extra_abs};
+            const granted_policy: SandboxPolicy = .{
+                .scope = .workspace_write,
+                .enforcement = .auto,
+                .workspace_root = ws_abs,
+                .extra_write_roots = &extra_roots,
+                .private_tmp_dir = sb_dirs.tmp_dir,
+                .private_cache_dir = sb_dirs.cache_dir,
+            };
+            const args = try std.json.Stringify.valueAlloc(l2, .{
+                .command = try l2.print("printf 'GRANTED' > '{s}' && (echo bad > '{s}' 2>/dev/null && echo LEAKED || echo BLOCKED)", .{ extra_file, denied_file }),
+            }, .{});
+            var sched = Scheduler.init(l2, io, &jobs, &reg, null, null);
+            try sched.submitAtSlot(.{ .step_idx = 4, .tool_index = 0 }, .{
+                .call_id = "extra_grant",
+                .name = "bash",
+                .args_json = args,
+                .sandbox_policy = granted_policy,
+            });
+            const r = try sched.joinAll();
+            try std.testing.expect(!r[0].is_error);
+            try std.testing.expect(std.mem.indexOf(u8, r[0].content, "BLOCKED") != null);
+            try std.testing.expect(std.mem.indexOf(u8, r[0].content, "LEAKED") == null);
+            const gdata = try tmp.dir.readFileAlloc(io, "extra_ok/granted.txt", gpa, .limited(64));
+            defer gpa.free(gdata);
+            try std.testing.expectEqualStrings("GRANTED", gdata);
+            try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, denied_file, .{}));
         }
     }
 }
