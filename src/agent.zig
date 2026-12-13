@@ -8022,6 +8022,7 @@ fn hasTrustedMcpAllowRule(self: *Session, alloc: std.mem.Allocator, args_json: [
 const McpHookOutcome = union(enum) {
     allow,
     deny: []const u8,
+    ask: []const u8,
     modify: []const u8,
     inject_context: []const u8,
 };
@@ -8044,6 +8045,7 @@ fn evalMcpTargetRuleHooks(self: *const Session, alloc: std.mem.Allocator, args_j
         });
         switch (dec) {
             .deny => |reason| return .{ .deny = reason },
+            .ask => |reason| return .{ .ask = reason },
             .modify => |new_args| return .{ .modify = new_args },
             .inject_context => |note| return .{ .inject_context = note },
             .allow => {},

@@ -84,6 +84,12 @@ Config: `zbit config set tui.theme system|dark|light|tokyonight|catppuccin|gruvb
   - Linux enforces Landlock ABI ≥ 3 (`zbit --internal-sandbox`) + `PR_SET_NO_NEW_PRIVS` + private `0700` `$TMPDIR`/`$XDG_CACHE_HOME` + credential env stripping; macOS enforces fixed parameterized Seatbelt profiles via `/usr/bin/sandbox-exec`.
   - Both `auto` and `strict` fail closed (`[SANDBOX_UNAVAILABLE]`) when kernel support is missing—never silently downgrading to unsandboxed execution. Run `zbit doctor --json` to probe host sandbox support.
 
+### Trusted MCP Client (`mcp.enabled`)
+
+- Disabled by default (`zbit config set mcp.enabled true` or toggle `mcp enabled` in `Ctrl+P -> Config`).
+- Reads **only** the absolute user-level registry (`~/.config/zbit/mcp.json`, required file mode without `0o022` group/other write bits); project `.mcp.json` / `.zbit/mcp.json` and raw inline `env` secrets are rejected fail-closed (use `env_refs`).
+- Exposes frozen L0 meta-tools `mcp_search` (local `0600` 9-tuple disk cache; `refresh=true` to re-discover) and `mcp_call` (checks `schema_hash` pre-spawn, ignores external `readOnlyHint` for authorization, writes WAL `outcome_unknown` on ambiguous crashes, reaps `-pgid` descendants). Run `/mcp` or `/reload` inside TUI.
+
 ## Documentation, Tests & Benchmarks
 
 - [docs/DESIGN.md](docs/DESIGN.md) — Authoritative architecture spec, memory/WAL/KV contracts, ADRs, and Stage 2 roadmap

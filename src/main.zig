@@ -1962,7 +1962,13 @@ fn execConfigShow(
             if (spec.group == .safety and spec.expose_in_cli_show) {
                 if (!first_safe) try out.writeByte(',');
                 first_safe = false;
-                try out.print("\"{s}\":\"{s}\"", .{ spec.rpc_key, @tagName(@field(ext.config, spec.field_name)) });
+                const val = @field(ext.config, spec.field_name);
+                switch (@typeInfo(@TypeOf(val))) {
+                    .@"enum" => try out.print("\"{s}\":\"{s}\"", .{ spec.rpc_key, @tagName(val) }),
+                    .bool => try out.print("\"{s}\":{}", .{ spec.rpc_key, val }),
+                    .int => try out.print("\"{s}\":{d}", .{ spec.rpc_key, val }),
+                    else => @compileError("unsupported safety config type"),
+                }
             }
         }
         try out.writeAll("}}\n");
@@ -1994,7 +2000,13 @@ fn execConfigShow(
     inline for (ext_mod.SCALAR_CONFIG_SPECS) |spec| {
         if (spec.group == .safety and spec.expose_in_cli_show) {
             const suffix = if (spec.permanently_locked) " [locked]" else "";
-            try out.print("  {s:<15} {s}{s}\n", .{ spec.cli_label, @tagName(@field(ext.config, spec.field_name)), suffix });
+            const val = @field(ext.config, spec.field_name);
+            switch (@typeInfo(@TypeOf(val))) {
+                .@"enum" => try out.print("  {s:<15} {s}{s}\n", .{ spec.cli_label, @tagName(val), suffix }),
+                .bool => try out.print("  {s:<15} {s}{s}\n", .{ spec.cli_label, if (val) "true" else "false", suffix }),
+                .int => try out.print("  {s:<15} {d}{s}\n", .{ spec.cli_label, val, suffix }),
+                else => @compileError("unsupported safety config type"),
+            }
         }
     }
     try out.writeAll("\nCommands: `zbit provider` | `zbit model use <[provider/]model>` | `zbit config set <key> <val>`\n");

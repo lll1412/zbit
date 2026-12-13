@@ -848,6 +848,67 @@ pub fn applyJobsListPayload(l0: std.mem.Allocator, state: *TuiAppState, obj: std
     state.panel.jobs_vp.ensureVisible(state.panel.bodyRows());
 }
 
+pub fn handleMcpStatusResponse(l0: std.mem.Allocator, state: *TuiAppState, robj: std.json.ObjectMap) !void {
+    const enabled = if (robj.get("enabled")) |v| if (v == .bool) v.bool else false else false;
+    const load_error = if (robj.get("load_error")) |v| if (v == .string) v.string else "" else "";
+    const live_servers: u64 = if (robj.get("live_servers")) |v| if (v == .integer and v.integer >= 0) @intCast(v.integer) else 0 else 0;
+
+    if (!enabled) {
+        try state.md.feedText(l0, "\n[mcp] disabled — enable via Ctrl+P (mcp enabled) or `zbit config set mcp.enabled true`\n");
+        try state.md.flushPending(l0);
+        state.setNotice("mcp disabled");
+        return;
+    }
+    if (load_error.len > 0) {
+        const line = try l0.print("\n[mcp] load error: {s}\n", .{load_error});
+        defer l0.free(line);
+        try state.md.feedText(l0, line);
+        try state.md.flushPending(l0);
+        state.setNotice("mcp load error");
+        return;
+    }
+
+    var w: std.Io.Writer.Allocating = .init(l0);
+    defer w.deinit();
+
+    var srv_count: usize = 0;
+    var total_tools: u64 = 0;
+    const servers_opt: ?[]const std.json.Value = if (robj.get("servers")) |sv| if (sv == .array) sv.array.items else null else null;
+    if (servers_opt) |items| {
+        srv_count = items.len;
+        for (items) |it| {
+            if (it != .object) continue;
+            if (it.object.get("cached_tools")) |tv| if (tv == .integer and tv.integer >= 0) {
+                total_tools += @intCast(tv.integer);
+            };
+        }
+    }
+
+    try w.writer.print("\n[mcp] enabled ({d} server(s), {d} live, {d} cached tool(s))\n", .{ srv_count, live_servers, total_tools });
+    if (servers_opt) |items| {
+        for (items) |it| {
+            if (it != .object) continue;
+            const sobj = it.object;
+            const id = if (sobj.get("id")) |v| if (v == .string) v.string else "?" else "?";
+            const srv_enabled = if (sobj.get("enabled")) |v| if (v == .bool) v.bool else false else false;
+            const st = if (sobj.get("state")) |v| if (v == .string) v.string else "unknown" else "unknown";
+            const proto = if (sobj.get("protocol")) |v| if (v == .string) v.string else "" else "";
+            const tools_n: u64 = if (sobj.get("cached_tools")) |v| if (v == .integer and v.integer >= 0) @intCast(v.integer) else 0 else 0;
+            const needs_disc = if (sobj.get("needs_discovery")) |v| if (v == .bool) v.bool else false else false;
+            if (!srv_enabled) {
+                try w.writer.print("- {s} [disabled]\n", .{id});
+            } else if (needs_disc) {
+                try w.writer.print("- {s} [{s}] needs discovery ({s})\n", .{ id, st, proto });
+            } else {
+                try w.writer.print("- {s} [{s}] tools={d} ({s})\n", .{ id, st, tools_n, proto });
+            }
+        }
+    }
+    try state.md.feedText(l0, w.written());
+    try state.md.flushPending(l0);
+    state.setNotice("mcp status loaded");
+}
+
 pub fn applyExtListPayload(l0: std.mem.Allocator, state: *TuiAppState, obj: std.json.ObjectMap) !void {
     if (obj.get("skills")) |skills_val| if (skills_val == .array) {
         var list: std.ArrayList(AtCandidate) = .empty;
@@ -1541,6 +1602,12 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         state.req_config_set = null;
                         if (state.panel.open) state.panel.setStatusSlot(msg);
                         state.setNotice(msg);
+                    } else if (state.req_ext_reload != null and resp_id == state.req_ext_reload.?) {
+                        state.req_ext_reload = null;
+                        state.setNotice(msg);
+                    } else if (state.req_mcp_status != null and resp_id == state.req_mcp_status.?) {
+                        state.req_mcp_status = null;
+                        state.setNotice(msg);
                     } else if (state.req_workspace_files != null and resp_id == state.req_workspace_files.?) {
                         state.req_workspace_files = null;
                         state.workspace_files_state = .failed;
@@ -1808,7 +1875,10 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                     } else if (state.req_ext_reload != null and resp_id == state.req_ext_reload.?) {
                         state.req_ext_reload = null;
                         const changed = if (robj.get("changed")) |cv| if (cv == .bool) cv.bool else false else false;
-                        state.setNotice(if (changed) "skills reloaded" else "skills up to date");
+                        state.setNotice(if (changed) "extensions reloaded" else "extensions up to date");
+                    } else if (state.req_mcp_status != null and resp_id == state.req_mcp_status.?) {
+                        state.req_mcp_status = null;
+                        try handleMcpStatusResponse(l0, state, robj);
                     } else if (state.req_workspace_files != null and resp_id == state.req_workspace_files.?) {
                         state.req_workspace_files = null;
                         try applyWorkspaceFilesPayload(l0, state, robj);

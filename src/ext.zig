@@ -356,10 +356,16 @@ pub const SCALAR_CONFIG_SPECS = [_]ConfigScalarSpec{
         .field_name = "mcp_enabled",
         .key = "mcp.enabled",
         .rpc_key = "mcp_enabled",
+        .cli_label = "mcp.enabled",
+        .panel_label = "mcp enabled",
         .json_section = "mcp",
         .json_leaf = "enabled",
-        .group = .internal,
+        .group = .safety,
         .always_project_locked = true,
+        .save_in_global_json = true,
+        .expose_in_cli_show = true,
+        .expose_in_rpc_flat = true,
+        .expose_in_panel = true,
         .include_in_format_json = true,
         .unset_supported = false,
     },
@@ -1091,9 +1097,10 @@ pub const ConfigStore = struct {
             }
         }
 
-        // 3. Managed sections (`tui`, `input`, `compaction`, `sandbox`), preserving unknown keys inside each section without snapshotting untouched defaults
+        // 3. Managed sections (`tui`, `input`, `compaction`, `sandbox`, `mcp`), preserving unknown keys inside each section without snapshotting untouched defaults
         var emitted_sandbox_section = false;
-        inline for ([_][]const u8{ "tui", "input", "compaction", "sandbox" }) |sec| {
+        var emitted_mcp_section = false;
+        inline for ([_][]const u8{ "tui", "input", "compaction", "sandbox", "mcp" }) |sec| {
             var sec_w: std.Io.Writer.Allocating = .init(self.l0);
             defer sec_w.deinit();
             var first = true;
@@ -1139,6 +1146,7 @@ pub const ConfigStore = struct {
             }
             if (sec_w.written().len > 0) {
                 if (comptime std.mem.eql(u8, sec, "sandbox")) emitted_sandbox_section = true;
+                if (comptime std.mem.eql(u8, sec, "mcp")) emitted_mcp_section = true;
                 try w.writer.print(",\"{s}\":{{{s}}}", .{ sec, sec_w.written() });
             }
         }
@@ -1167,6 +1175,7 @@ pub const ConfigStore = struct {
                     std.mem.eql(u8, k, "input") or
                     std.mem.eql(u8, k, "compaction") or
                     (emitted_sandbox_section and (std.mem.eql(u8, k, "sandbox") or std.mem.eql(u8, k, "sandbox.enforcement"))) or
+                    (emitted_mcp_section and (std.mem.eql(u8, k, "mcp") or std.mem.eql(u8, k, "mcp.enabled"))) or
                     (emitted_deny and std.mem.eql(u8, k, "deny")))
                 {
                     continue;
@@ -8949,6 +8958,7 @@ test "saveGlobalConfig persists deny list and sandbox mode + enforcement round-t
 
     var ext1 = try ExtManager.load(gpa, io, ".", .{ .global_dir = gdir });
     defer ext1.deinit();
+    try ext1.config.setKey("mcp.enabled", "true", .global);
     try ext1.config.setKey("deny", "bash", .global);
     try ext1.config.setKey("sandbox", "read_only", .global);
     try ext1.config.setKey("sandbox.enforcement", "strict", .global);
@@ -8956,6 +8966,7 @@ test "saveGlobalConfig persists deny list and sandbox mode + enforcement round-t
 
     var ext2 = try ExtManager.load(gpa, io, ".", .{ .global_dir = gdir });
     defer ext2.deinit();
+    try std.testing.expect(ext2.config.mcp_enabled);
     try std.testing.expectEqual(SandboxMode.read_only, ext2.config.sandbox);
     try std.testing.expectEqual(SandboxEnforcement.strict, ext2.config.sandbox_enforcement);
     try std.testing.expectEqual(@as(usize, 1), ext2.config.global_deny_tools.items.len);

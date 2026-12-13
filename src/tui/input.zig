@@ -2351,6 +2351,10 @@ pub fn executeSlashCommand(
                 state.setNotice("copied");
             }
         },
+        .mcp => {
+            state.req_mcp_status = client.request("mcp/status", "{}") catch null;
+            state.setNotice("loading mcp status");
+        },
         .reload => {
             state.invalidatePathCache();
             state.req_ext_reload = client.request("ext/reload", "{}") catch null;
