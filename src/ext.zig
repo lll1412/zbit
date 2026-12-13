@@ -34,6 +34,7 @@ pub const ConfigSource = enum(u8) {
 pub const EffortLevel = enum { off, low, medium, high, xhigh };
 pub const PermissionMode = enum { ask, auto, full_access };
 pub const SandboxMode = enum { read_only, workspace_write, full };
+pub const SandboxEnforcement = enum { auto, off, strict };
 pub const RunningQueueMode = enum { follow_up, steer };
 pub const ZBIT_VERSION: []const u8 = "0.4.0";
 pub const TuiTheme = enum { system, dark, light, tokyonight, catppuccin, gruvbox, nord };
@@ -156,6 +157,22 @@ pub const SCALAR_CONFIG_SPECS = [_]ConfigScalarSpec{
         .json_leaf = "sandbox",
         .group = .internal,
         .always_project_locked = true,
+        .include_in_format_json = true,
+    },
+    .{
+        .field_name = "sandbox_enforcement",
+        .key = "sandbox.enforcement",
+        .rpc_key = "sandbox_enforcement",
+        .cli_label = "sandbox.enforcement",
+        .panel_label = "sandbox enforcement",
+        .json_section = "sandbox",
+        .json_leaf = "enforcement",
+        .group = .safety,
+        .always_project_locked = true,
+        .save_in_global_json = true,
+        .expose_in_cli_show = true,
+        .expose_in_rpc_flat = true,
+        .expose_in_panel = true,
         .include_in_format_json = true,
     },
     .{
@@ -408,6 +425,7 @@ pub const ConfigStore = struct {
     effort: EffortLevel = .xhigh,
     permission_mode: PermissionMode = .ask,
     sandbox: SandboxMode = .workspace_write,
+    sandbox_enforcement: SandboxEnforcement = .auto,
     compaction_enabled: bool = true,
     compaction_reserve_tokens: u32 = default_reserve_tokens,
     compaction_keep_recent_tokens: u32 = default_keep_recent_tokens,
@@ -435,6 +453,7 @@ pub const ConfigStore = struct {
             .endpoint = try l0.dupe(u8, default_endpoint_url),
             .api_key = try l0.dupe(u8, ""),
             .sandbox = .workspace_write,
+            .sandbox_enforcement = .auto,
             .hooks_enabled = true,
             .mcp_enabled = false,
         };
@@ -796,9 +815,6 @@ pub const ConfigStore = struct {
                     .@"enum" => {
                         const parsed = parseEnumValue(FieldT, value) orelse return error.InvalidConfigValue;
                         @field(self, spec.field_name) = parsed;
-                        if (comptime std.mem.eql(u8, spec.field_name, "permission_mode")) {
-                            self.sandbox = if (parsed == .full_access) .full else .workspace_write;
-                        }
                     },
                     .bool => {
                         @field(self, spec.field_name) = parseBool(value) orelse return error.InvalidConfigValue;
@@ -912,6 +928,8 @@ pub const ConfigStore = struct {
                 self.setKey("permission_mode", pair.value, .env) catch {};
             } else if (std.mem.eql(u8, pair.key, "ZBIT_SANDBOX")) {
                 self.setKey("sandbox", pair.value, .env) catch {};
+            } else if (std.mem.eql(u8, pair.key, "ZBIT_SANDBOX_ENFORCEMENT")) {
+                self.setKey("sandbox.enforcement", pair.value, .env) catch {};
             } else if (std.mem.eql(u8, pair.key, "ZBIT_THEME")) {
                 self.setKey("tui.theme", pair.value, .env) catch {};
             }
@@ -1069,8 +1087,9 @@ pub const ConfigStore = struct {
             }
         }
 
-        // 3. Managed sections (`tui`, `input`, `compaction`), preserving unknown keys inside each section without snapshotting untouched defaults
-        inline for ([_][]const u8{ "tui", "input", "compaction" }) |sec| {
+        // 3. Managed sections (`tui`, `input`, `compaction`, `sandbox`), preserving unknown keys inside each section without snapshotting untouched defaults
+        var emitted_sandbox_section = false;
+        inline for ([_][]const u8{ "tui", "input", "compaction", "sandbox" }) |sec| {
             var sec_w: std.Io.Writer.Allocating = .init(self.l0);
             defer sec_w.deinit();
             var first = true;
@@ -1080,6 +1099,16 @@ pub const ConfigStore = struct {
                     first = false;
                     try sec_w.writer.print("\"{s}\":", .{spec.json_leaf});
                     try writeScalarJsonValue(self, spec, &sec_w.writer);
+                }
+            }
+            if (comptime std.mem.eql(u8, sec, "sandbox")) {
+                if (sec_w.written().len > 0) {
+                    if (existing_root) |er| {
+                        if (er.get("sandbox")) |sv| if (sv == .string) {
+                            try sec_w.writer.writeAll(",\"mode\":");
+                            try std.json.Stringify.encodeJsonString(sv.string, .{}, &sec_w.writer);
+                        };
+                    }
                 }
             }
             if (existing_root) |er| {
@@ -1105,6 +1134,7 @@ pub const ConfigStore = struct {
                 };
             }
             if (sec_w.written().len > 0) {
+                if (comptime std.mem.eql(u8, sec, "sandbox")) emitted_sandbox_section = true;
                 try w.writer.print(",\"{s}\":{{{s}}}", .{ sec, sec_w.written() });
             }
         }
@@ -1119,7 +1149,8 @@ pub const ConfigStore = struct {
                     std.mem.eql(u8, k, "model") or
                     std.mem.eql(u8, k, "tui") or
                     std.mem.eql(u8, k, "input") or
-                    std.mem.eql(u8, k, "compaction"))
+                    std.mem.eql(u8, k, "compaction") or
+                    (emitted_sandbox_section and (std.mem.eql(u8, k, "sandbox") or std.mem.eql(u8, k, "sandbox.enforcement"))))
                 {
                     continue;
                 }
@@ -1616,6 +1647,7 @@ pub const HookMask = std.EnumSet(HookPoint);
 
 pub const HookDecision = union(enum) {
     allow,
+    ask: []const u8,
     deny: []const u8,
     modify: []const u8,
     inject_context: []const u8,
@@ -1631,6 +1663,7 @@ pub const HookPayload = struct {
 
 pub const RuleAction = enum {
     allow,
+    ask,
     deny,
     modify,
     inject_context,
@@ -1654,6 +1687,7 @@ pub const CliOverrides = struct {
     effort: ?EffortLevel = null,
     permission_mode: ?PermissionMode = null,
     sandbox: ?SandboxMode = null,
+    sandbox_enforcement: ?SandboxEnforcement = null,
     api_key: ?[]const u8 = null,
     global_dir: ?[]const u8 = null,
     home_dir: ?[]const u8 = null,
@@ -1758,6 +1792,7 @@ pub const ExtManager = struct {
         if (cli_cfg.effort) |ef| try cfg.setKey("effort", @tagName(ef), .cli);
         if (cli_cfg.permission_mode) |pm| try cfg.setKey("permission_mode", @tagName(pm), .cli);
         if (cli_cfg.sandbox) |sb| try cfg.setKey("sandbox", @tagName(sb), .cli);
+        if (cli_cfg.sandbox_enforcement) |se| try cfg.setKey("sandbox.enforcement", @tagName(se), .cli);
         if (cli_cfg.api_key) |ak| try cfg.setKey("llm.api_key", ak, .cli);
         if (cli_cfg.speculative_enabled) |sp| try cfg.setKey("speculative_enabled", if (sp) "true" else "false", .cli);
         if (cli_cfg.running_queue_mode) |rq| try cfg.setKey("input.running_queue_mode", @tagName(rq), .cli);
@@ -1848,7 +1883,16 @@ pub const ExtManager = struct {
             }
         }
 
-        // 3. Project rules take precedence over global non-deny rules
+        // 2b. Global/builtin/env/cli ask rules also beat project allow rules
+        for (self.rule_hooks.items) |rule| {
+            if (rule.point != point or rule.action != .ask) continue;
+            if (rule.source == .project) continue;
+            if (ruleMatchesPayload(rule, payload)) {
+                return .{ .ask = if (rule.value.len > 0) rule.value else "Approval required by global rule hook." };
+            }
+        }
+
+        // 3. Project rules take precedence over global non-deny/ask rules
         for (self.rule_hooks.items) |rule| {
             if (rule.point != point or rule.source != .project) continue;
             if (ruleMatchesPayload(rule, payload)) {
@@ -1856,9 +1900,9 @@ pub const ExtManager = struct {
             }
         }
 
-        // 4. Global / builtin / plugin non-deny rules
+        // 4. Global / builtin / plugin non-deny/ask rules
         for (self.rule_hooks.items) |rule| {
-            if (rule.point != point or rule.source == .project or rule.action == .deny) continue;
+            if (rule.point != point or rule.source == .project or rule.action == .deny or rule.action == .ask) continue;
             if (ruleMatchesPayload(rule, payload)) {
                 return ruleToDecision(point, rule);
             }
@@ -2697,6 +2741,7 @@ const CANONICAL_CONFIG_ALIAS_MAP = std.StaticStringMap([]const u8).initComptime(
     .{ "theme", "tui.theme" },
     .{ "view", "tui.view" },
     .{ "permissions", "permission_mode" },
+    .{ "sandbox_enforcement", "sandbox.enforcement" },
     .{ "shimmer", "tui.shimmer" },
     .{ "exit_summary", "tui.exit_summary" },
 });
@@ -2999,6 +3044,14 @@ fn mergeJsonObject(store: *ConfigStore, obj: std.json.ObjectMap, source: ConfigS
                         try applyJsonScalarValue(store, spec.key, lv, source);
                     }
                 }
+            }
+        }
+    }
+
+    if (obj.get("sandbox")) |sb_val| {
+        if (sb_val == .object) {
+            if (sb_val.object.get("mode")) |mv| {
+                try applyJsonScalarValue(store, "sandbox", mv, source);
             }
         }
     }
@@ -3481,6 +3534,7 @@ fn ruleMatchesPayload(rule: RuleHook, payload: HookPayload) bool {
 fn ruleToDecision(point: HookPoint, rule: RuleHook) HookDecision {
     return switch (rule.action) {
         .allow => .allow,
+        .ask => .{ .ask = if (rule.value.len > 0) rule.value else "Approval required by rule hook." },
         .deny => .{ .deny = if (rule.value.len > 0) rule.value else "Blocked by rule hook." },
         .modify => if (point == .pre_tool or point == .post_tool)
             .{ .modify = rule.value }
@@ -3528,6 +3582,7 @@ fn parseHookPoint(s: []const u8) ?HookPoint {
 
 fn parseRuleAction(s: []const u8) ?RuleAction {
     if (std.mem.eql(u8, s, "allow")) return .allow;
+    if (std.mem.eql(u8, s, "ask")) return .ask;
     if (std.mem.eql(u8, s, "deny")) return .deny;
     if (std.mem.eql(u8, s, "modify")) return .modify;
     if (std.mem.eql(u8, s, "inject_context")) return .inject_context;
@@ -8706,5 +8761,113 @@ test "MCP advisory manifest cache: pure-local search (0 spawns), 0600 atomic wri
         try std.testing.expectEqual(@as(u64, 0), mgr.totalSpawns());
         try std.testing.expectEqual(@as(usize, 0), corrupt_rep.hits.len);
         try std.testing.expect(corrupt_rep.servers[0].needs_discovery);
+    }
+}
+
+test "sandbox.enforcement defaults, project lock, permission decoupling, env/CLI overrides, save round-trip, and rule hook ask" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const gdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "sb_global" });
+    defer gpa.free(gdir);
+    try std.Io.Dir.cwd().createDirPath(io, gdir);
+
+    const pdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "sb_proj" });
+    defer gpa.free(pdir);
+    const pzbit = try std.fs.path.join(gpa, &.{ pdir, ".zbit" });
+    defer gpa.free(pzbit);
+    try std.Io.Dir.cwd().createDirPath(io, pzbit);
+
+    // 1. Project layer attempts to weaken sandbox.enforcement and sandbox -> MUST be rejected (PolicyLocked)
+    const pcfg = try std.fs.path.join(gpa, &.{ pzbit, "config.json" });
+    defer gpa.free(pcfg);
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = pcfg,
+        .data =
+        \\{"sandbox":{"enforcement":"off","mode":"full"},"sandbox.enforcement":"off"}
+        ,
+    });
+
+    var ext1 = try ExtManager.load(gpa, io, pdir, .{ .global_dir = gdir });
+    defer ext1.deinit();
+    try std.testing.expectEqual(SandboxEnforcement.auto, ext1.config.sandbox_enforcement);
+    try std.testing.expectEqual(SandboxMode.workspace_write, ext1.config.sandbox);
+    try std.testing.expect(ext1.config.rejections.items.len >= 2);
+    try std.testing.expectError(error.PolicyLocked, ext1.config.setKey("sandbox.enforcement", "off", .project));
+
+    // 2. ADR-25 decoupling: changing permission_mode MUST NOT mutate sandbox or sandbox_enforcement
+    try ext1.config.setKey("permission_mode", "full-access", .global);
+    try std.testing.expectEqual(PermissionMode.full_access, ext1.config.permission_mode);
+    try std.testing.expectEqual(SandboxMode.workspace_write, ext1.config.sandbox);
+    try std.testing.expectEqual(SandboxEnforcement.auto, ext1.config.sandbox_enforcement);
+
+    // 3. Global setKey, alias, saveGlobalConfig round-trip, RPC scalar/panel metadata, and unsetKey
+    try ext1.config.setKey("sandbox_enforcement", "strict", .global);
+    try std.testing.expectEqual(SandboxEnforcement.strict, ext1.config.sandbox_enforcement);
+    try ext1.config.saveGlobalConfig(io);
+
+    var rpc_w: std.Io.Writer.Allocating = .init(gpa);
+    defer rpc_w.deinit();
+    try ext1.config.writeRpcScalarFieldsJson(&rpc_w.writer, ext1.config.effort);
+    try std.testing.expect(std.mem.indexOf(u8, rpc_w.written(), "\"sandbox_enforcement\":\"strict\"") != null);
+
+    var desc_w: std.Io.Writer.Allocating = .init(gpa);
+    defer desc_w.deinit();
+    try ext1.config.writeConfigDescriptorFieldsJson(&desc_w.writer);
+    try std.testing.expect(std.mem.indexOf(u8, desc_w.written(), "\"key\":\"sandbox.enforcement\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, desc_w.written(), "\"options\":[\"auto\",\"off\",\"strict\"]") != null);
+
+    var ext2 = try ExtManager.load(gpa, io, pdir, .{ .global_dir = gdir });
+    defer ext2.deinit();
+    try std.testing.expectEqual(SandboxEnforcement.strict, ext2.config.sandbox_enforcement);
+
+    try ext2.config.unsetKey("sandbox.enforcement");
+    try std.testing.expectEqual(SandboxEnforcement.auto, ext2.config.sandbox_enforcement);
+
+    // 4. Env and CLI overrides (CLI beats env beats global)
+    var ext3 = try ExtManager.load(gpa, io, pdir, .{
+        .global_dir = gdir,
+        .env_pairs = &.{.{ .key = "ZBIT_SANDBOX_ENFORCEMENT", .value = "off" }},
+    });
+    defer ext3.deinit();
+    try std.testing.expectEqual(SandboxEnforcement.off, ext3.config.sandbox_enforcement);
+
+    var ext4 = try ExtManager.load(gpa, io, pdir, .{
+        .global_dir = gdir,
+        .env_pairs = &.{.{ .key = "ZBIT_SANDBOX_ENFORCEMENT", .value = "off" }},
+        .sandbox = .read_only,
+        .sandbox_enforcement = .strict,
+    });
+    defer ext4.deinit();
+    try std.testing.expectEqual(SandboxMode.read_only, ext4.config.sandbox);
+    try std.testing.expectEqual(SandboxEnforcement.strict, ext4.config.sandbox_enforcement);
+
+    // 5. RuleAction.ask: global ask beats project allow; global deny beats global ask
+    try ext4.addRuleHook(.{
+        .id = "proj_allow",
+        .point = .pre_tool,
+        .tool_pattern = "bash",
+        .action = .allow,
+        .source = .project,
+    });
+    try ext4.addRuleHook(.{
+        .id = "global_ask",
+        .point = .pre_tool,
+        .tool_pattern = "bash",
+        .args_contains = "deploy",
+        .action = .ask,
+        .value = "Confirm deployment command",
+        .source = .global,
+    });
+    switch (ext4.evalRuleHook(.pre_tool, .{ .tool_name = "bash", .args_json = "{\"command\":\"./deploy.sh\"}" })) {
+        .ask => |msg| try std.testing.expectEqualStrings("Confirm deployment command", msg),
+        else => return error.TestUnexpectedResult,
+    }
+    try ext4.config.setKey("deny", "bash", .global);
+    switch (ext4.evalRuleHook(.pre_tool, .{ .tool_name = "bash", .args_json = "{\"command\":\"./deploy.sh\"}" })) {
+        .deny => {},
+        else => return error.TestUnexpectedResult,
     }
 }

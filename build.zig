@@ -113,6 +113,10 @@ pub fn build(b: *std.Build) void {
         });
         const unit_tests = b.addTest(.{ .root_module = mod });
         const run_unit_tests = b.addRunArtifact(unit_tests);
+        if (std.mem.eql(u8, src_file, "src/tools.zig") or std.mem.eql(u8, src_file, "src/agent.zig")) {
+            // Real Linux Landlock sandbox tests invoke zig-out/bin/zbit --internal-sandbox
+            run_unit_tests.step.dependOn(b.getInstallStep());
+        }
         test_step.dependOn(&run_unit_tests.step);
     }
 
@@ -173,12 +177,18 @@ pub fn build(b: *std.Build) void {
     run_pty.step.dependOn(b.getInstallStep());
     b.step("test-pty", "Run real PTY + mock OpenAI SSE E2E test suite").dependOn(&run_pty.step);
 
+    // 8b. Real OS Sandbox E2E suite (Linux Landlock ABI >= 3 / macOS Seatbelt)
+    const run_sandbox = b.addSystemCommand(&.{ "python3", "test/sandbox_e2e.py" });
+    run_sandbox.step.dependOn(b.getInstallStep());
+    b.step("test-sandbox", "Run real OS sandbox security & enforcement E2E suite").dependOn(&run_sandbox.step);
+
     // 9. Unified verification entry point
-    const test_all = b.step("test-all", "Run check-arch, unit, E2E, DST, golden, and PTY suites");
+    const test_all = b.step("test-all", "Run check-arch, unit, E2E, DST, golden, sandbox, and PTY suites");
     test_all.dependOn(&run_check_arch.step);
     test_all.dependOn(test_step);
     test_all.dependOn(&run_e2e.step);
     test_all.dependOn(&run_dst.step);
     test_all.dependOn(&run_golden.step);
+    test_all.dependOn(&run_sandbox.step);
     test_all.dependOn(&run_pty.step);
 }
