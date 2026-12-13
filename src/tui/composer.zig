@@ -36,6 +36,7 @@ pub const SlashCommandId = enum {
     context,
     jobs,
     status,
+    mcp,
     reconcile,
     reload,
     copy,
@@ -70,9 +71,10 @@ pub const BUILTIN_SLASH_COMMANDS = [_]SlashCommandSpec{
     .{ .id = .context, .name = "context", .domain = .inspect_security, .summary = "Inspect 256K window, cache% & L0-L4" },
     .{ .id = .jobs, .name = "jobs", .domain = .inspect_security, .summary = "Inspect/kill -pgid background jobs" },
     .{ .id = .status, .name = "status", .domain = .inspect_security, .summary = "Open read-only status panel" },
+    .{ .id = .mcp, .name = "mcp", .domain = .ext_utility, .summary = "Show trusted MCP servers and cached tool counts" },
     .{ .id = .reconcile, .name = "reconcile", .args_hint = "[call_id] [note]", .domain = .inspect_security, .summary = "Reconcile unresolved WAL tool call(s)" },
-    // 扩展与实用 (4)
-    .{ .id = .reload, .name = "reload", .domain = .ext_utility, .summary = "Rescan skills and append <skills_delta>" },
+    // 扩展与实用 (5)
+    .{ .id = .reload, .name = "reload", .domain = .ext_utility, .summary = "Rescan skills/MCP and emit L1 delta" },
     .{ .id = .copy, .name = "copy", .domain = .ext_utility, .summary = "Copy latest response via OSC 52" },
     .{ .id = .help, .name = "help", .alias = "hotkeys", .domain = .ext_utility, .summary = "Show shortcuts & Tier 1 CLI overview" },
     .{ .id = .quit, .name = "quit", .alias = "exit", .domain = .ext_utility, .summary = "Cleanly exit and restore TTY" },
@@ -718,6 +720,8 @@ pub const ConfigFieldId = enum(usize) {
     notify = 11,
     exit_summary = 12,
     permission_mode = 13,
+    sandbox_enforcement = 14,
+    mcp_enabled = 15,
 
     pub const count = @typeInfo(ConfigFieldId).@"enum".field_names.len;
 
@@ -735,7 +739,7 @@ pub const ConfigFieldId = enum(usize) {
             .provider, .provider_base_url, .provider_api_key => .provider,
             .model, .effort, .compaction_enabled => .model,
             .theme, .view, .shimmer, .mouse, .running_queue_mode, .notify, .exit_summary => .appearance,
-            .permission_mode => .safety,
+            .permission_mode, .sandbox_enforcement, .mcp_enabled => .safety,
         };
     }
 
@@ -755,6 +759,8 @@ pub const ConfigFieldId = enum(usize) {
             .notify => "notify",
             .exit_summary => "exit summary",
             .permission_mode => "permissions",
+            .sandbox_enforcement => "sandbox enforcement",
+            .mcp_enabled => "mcp enabled",
         };
     }
 };
@@ -906,6 +912,8 @@ pub fn defaultConfigFields() [ConfigFieldId.count]ConfigField {
         .{ .key = "tui.notify", .locked = false, .source = "default", .options = &.{ "auto", "osc9", "bell", "off" }, .selected_opt = 0 },
         .{ .key = "tui.exit_summary", .locked = false, .source = "default", .options = &.{ "true", "false" }, .selected_opt = 0 },
         .{ .key = "permission_mode", .locked = false, .source = "default", .options = &.{ "ask", "auto", "full-access" }, .selected_opt = 0 },
+        .{ .key = "sandbox.enforcement", .locked = false, .source = "default", .options = &.{ "auto", "strict", "off" }, .selected_opt = 0 },
+        .{ .key = "mcp.enabled", .locked = false, .source = "default", .options = &.{ "false", "true" }, .selected_opt = 0 },
     };
 }
 

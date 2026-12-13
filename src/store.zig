@@ -30,6 +30,7 @@ pub const WalRecordKind = enum(u8) {
     compaction_checkpoint = 8,
     branch_fork = 9,
     branch_restore = 10,
+    outcome_unknown = 11,
 };
 
 pub const WalRecord = struct {
@@ -534,17 +535,28 @@ pub const WalReader = struct {
             }
 
             if (rec.call_id.len > 0) {
-                if (rec.kind == .tool_dispatched) {
-                    const cid_dup = try alloc.dupe(u8, rec.call_id);
-                    pending.append(alloc, .{
-                        .branch_generation = rec.branch_generation,
-                        .turn_id = rec.turn_id,
-                        .step_idx = rec.step_idx,
-                        .call_id = cid_dup,
-                    }) catch |err| {
-                        alloc.free(cid_dup);
-                        return err;
-                    };
+                if (rec.kind == .tool_dispatched or rec.kind == .outcome_unknown) {
+                    var already_pending = false;
+                    if (rec.kind == .outcome_unknown) {
+                        for (pending.items) |p| {
+                            if (p.branch_generation == rec.branch_generation and std.mem.eql(u8, p.call_id, rec.call_id)) {
+                                already_pending = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!already_pending) {
+                        const cid_dup = try alloc.dupe(u8, rec.call_id);
+                        pending.append(alloc, .{
+                            .branch_generation = rec.branch_generation,
+                            .turn_id = rec.turn_id,
+                            .step_idx = rec.step_idx,
+                            .call_id = cid_dup,
+                        }) catch |err| {
+                            alloc.free(cid_dup);
+                            return err;
+                        };
+                    }
                 } else if (rec.kind == .tool_committed) {
                     const is_read_only = std.mem.indexOf(u8, rec.payload_json, "\"read_only\":true") != null;
                     if (!is_read_only) {
@@ -732,11 +744,22 @@ pub const WalReader = struct {
             }
 
             if (rec.call_id.len > 0) {
-                if (rec.kind == .tool_dispatched) {
-                    try pending.append(alloc, .{
-                        .branch_generation = rec.branch_generation,
-                        .call_id = try alloc.dupe(u8, rec.call_id),
-                    });
+                if (rec.kind == .tool_dispatched or rec.kind == .outcome_unknown) {
+                    var already_pending = false;
+                    if (rec.kind == .outcome_unknown) {
+                        for (pending.items) |p| {
+                            if (p.branch_generation == rec.branch_generation and std.mem.eql(u8, p.call_id, rec.call_id)) {
+                                already_pending = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!already_pending) {
+                        try pending.append(alloc, .{
+                            .branch_generation = rec.branch_generation,
+                            .call_id = try alloc.dupe(u8, rec.call_id),
+                        });
+                    }
                 } else if (rec.kind == .tool_committed) {
                     const is_read_only = std.mem.indexOf(u8, rec.payload_json, "\"read_only\":true") != null;
                     if (!is_read_only) {
@@ -2482,4 +2505,52 @@ test "replayVerified single-pass, non-regressing branch_generation, and cross-br
     try std.testing.expectEqual(@as(usize, 0), rep2.summary.unknown_calls.len);
     try std.testing.expectEqual(@as(usize, 0), rep2.unknown_meta.len);
     try std.testing.expectEqual(@as(u32, 1), rep2.summary.branch_generation);
+}
+
+test "WalRecordKind.outcome_unknown preserves unknown fence across replay until reconciled" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const wal_path = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "mcp_unknown.wal" });
+    defer gpa.free(wal_path);
+
+    {
+        var w = try WalWriter.open(io, wal_path);
+        defer w.deinit(io);
+        _ = try w.appendBatchFsync(io, gpa, &.{
+            .{ .seq = 0, .kind = .tool_dispatched, .turn_id = 1, .step_idx = 0, .call_id = "mcp_c1", .payload_json = "{}" },
+            .{ .seq = 0, .kind = .outcome_unknown, .turn_id = 1, .step_idx = 0, .call_id = "mcp_c1", .payload_json = "{\"outcome\":\"unknown\",\"name\":\"mcp_call\"}" },
+        });
+    }
+
+    var rep = try WalReader.init(wal_path).replayVerified(io, gpa, .{ .repair_torn_tail = false });
+    defer rep.deinit(gpa);
+    try std.testing.expectEqual(WalHealth.healthy, rep.health);
+    try std.testing.expectEqual(@as(usize, 1), rep.summary.unknown_calls.len);
+    try std.testing.expectEqualStrings("mcp_c1", rep.summary.unknown_calls[0]);
+
+    var sum = try WalReader.init(wal_path).summarizeReplay(io, gpa);
+    defer sum.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 1), sum.unknown_calls.len);
+    try std.testing.expectEqualStrings("mcp_c1", sum.unknown_calls[0]);
+
+    {
+        var w = try WalWriter.open(io, wal_path);
+        defer w.deinit(io);
+        w.next_seq = rep.summary.last_seq + 1;
+        _ = try w.appendFsync(io, gpa, .{
+            .seq = 0,
+            .kind = .tool_committed,
+            .turn_id = 1,
+            .step_idx = 0,
+            .call_id = "mcp_c1",
+            .payload_json = "{\"reconciled\":true,\"note\":\"inspected\"}",
+        });
+    }
+
+    var rep2 = try WalReader.init(wal_path).replayVerified(io, gpa, .{ .repair_torn_tail = false });
+    defer rep2.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 0), rep2.summary.unknown_calls.len);
 }

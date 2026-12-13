@@ -356,10 +356,16 @@ pub const SCALAR_CONFIG_SPECS = [_]ConfigScalarSpec{
         .field_name = "mcp_enabled",
         .key = "mcp.enabled",
         .rpc_key = "mcp_enabled",
+        .cli_label = "mcp.enabled",
+        .panel_label = "mcp enabled",
         .json_section = "mcp",
         .json_leaf = "enabled",
-        .group = .internal,
+        .group = .safety,
         .always_project_locked = true,
+        .save_in_global_json = true,
+        .expose_in_cli_show = true,
+        .expose_in_rpc_flat = true,
+        .expose_in_panel = true,
         .include_in_format_json = true,
         .unset_supported = false,
     },
@@ -1091,9 +1097,10 @@ pub const ConfigStore = struct {
             }
         }
 
-        // 3. Managed sections (`tui`, `input`, `compaction`, `sandbox`), preserving unknown keys inside each section without snapshotting untouched defaults
+        // 3. Managed sections (`tui`, `input`, `compaction`, `sandbox`, `mcp`), preserving unknown keys inside each section without snapshotting untouched defaults
         var emitted_sandbox_section = false;
-        inline for ([_][]const u8{ "tui", "input", "compaction", "sandbox" }) |sec| {
+        var emitted_mcp_section = false;
+        inline for ([_][]const u8{ "tui", "input", "compaction", "sandbox", "mcp" }) |sec| {
             var sec_w: std.Io.Writer.Allocating = .init(self.l0);
             defer sec_w.deinit();
             var first = true;
@@ -1139,6 +1146,7 @@ pub const ConfigStore = struct {
             }
             if (sec_w.written().len > 0) {
                 if (comptime std.mem.eql(u8, sec, "sandbox")) emitted_sandbox_section = true;
+                if (comptime std.mem.eql(u8, sec, "mcp")) emitted_mcp_section = true;
                 try w.writer.print(",\"{s}\":{{{s}}}", .{ sec, sec_w.written() });
             }
         }
@@ -1167,6 +1175,7 @@ pub const ConfigStore = struct {
                     std.mem.eql(u8, k, "input") or
                     std.mem.eql(u8, k, "compaction") or
                     (emitted_sandbox_section and (std.mem.eql(u8, k, "sandbox") or std.mem.eql(u8, k, "sandbox.enforcement"))) or
+                    (emitted_mcp_section and (std.mem.eql(u8, k, "mcp") or std.mem.eql(u8, k, "mcp.enabled"))) or
                     (emitted_deny and std.mem.eql(u8, k, "deny")))
                 {
                     continue;
@@ -1739,6 +1748,7 @@ pub const ExtManager = struct {
     rule_hooks: std.ArrayList(RuleHook) = .empty,
     skills: std.ArrayList(SkillEntry) = .empty,
     commands: std.ArrayList(CommandEntry) = .empty,
+    host_env: std.ArrayList(EnvPair) = .empty,
 
     /// 加载分层配置、策略基线与扩展索引。
     pub fn load(l0: std.mem.Allocator, io: std.Io, cwd: []const u8, cli_cfg: CliOverrides) !ExtManager {
@@ -1824,6 +1834,17 @@ pub const ExtManager = struct {
         };
         errdefer mgr.deinit();
 
+        if (cli_cfg.env_pairs.len > 0) {
+            try mgr.host_env.ensureTotalCapacity(l0, cli_cfg.env_pairs.len);
+            for (cli_cfg.env_pairs) |pair| {
+                const k = try l0.dupe(u8, pair.key);
+                errdefer l0.free(k);
+                const v = try l0.dupe(u8, pair.value);
+                errdefer l0.free(v);
+                mgr.host_env.appendAssumeCapacity(.{ .key = k, .value = v });
+            }
+        }
+
         if (mgr.config.global_deny_tools.items.len > 0) {
             mgr.hooks.insert(.pre_tool);
         }
@@ -1868,6 +1889,25 @@ pub const ExtManager = struct {
 
         freeSkillList(self.l0, &self.skills);
         freeCommandList(self.l0, &self.commands);
+        for (self.host_env.items) |p| {
+            self.l0.free(p.key);
+            self.l0.free(p.value);
+        }
+        self.host_env.deinit(self.l0);
+    }
+
+    /// Host environment pairs captured at load time (`immutable_shared` until `ExtManager.deinit`).
+    pub fn hostEnv(self: *const ExtManager) []const EnvPair {
+        return self.host_env.items;
+    }
+
+    /// Returns true if an explicit trusted (non-project) `.allow` rule hook matches `payload`.
+    pub fn hasTrustedAllowRule(self: *const ExtManager, point: HookPoint, payload: HookPayload) bool {
+        for (self.rule_hooks.items) |rule| {
+            if (rule.point != point or rule.action != .allow or rule.source == .project) continue;
+            if (ruleMatchesPayload(rule, payload)) return true;
+        }
+        return false;
     }
 
     pub fn hookMask(self: *const ExtManager) HookMask {
@@ -2695,7 +2735,20 @@ pub const McpManager = struct {
         query: []const u8,
         limit: usize,
     ) !McpSearchReport {
-        return mcpSearchCachedToolsImpl(self, io, alloc, query, limit);
+        return mcpSearchCachedToolsFilteredImpl(self, io, alloc, query, null, limit);
+    }
+
+    /// Pure local search over approved cached manifests optionally restricted to `server_filter` (ZERO spawns).
+    /// Returned `McpSearchReport` is `owned_transfer`.
+    pub fn searchCachedToolsFiltered(
+        self: *McpManager,
+        io: std.Io,
+        alloc: std.mem.Allocator,
+        query: []const u8,
+        server_filter: ?[]const u8,
+        limit: usize,
+    ) !McpSearchReport {
+        return mcpSearchCachedToolsFilteredImpl(self, io, alloc, query, server_filter, limit);
     }
 
     /// Explicit authorized live discovery (`initialize` -> `notifications/initialized` -> paginated `tools/list`)
@@ -6340,11 +6393,12 @@ fn scoreToolAgainstQuery(server_id: []const u8, tool: *const McpToolMeta, query:
     return total;
 }
 
-fn mcpSearchCachedToolsImpl(
+fn mcpSearchCachedToolsFilteredImpl(
     mgr: *McpManager,
     io: std.Io,
     alloc: std.mem.Allocator,
     query: []const u8,
+    server_filter: ?[]const u8,
     limit: usize,
 ) !McpSearchReport {
     loadDiskManifestCacheIfNeeded(mgr, io);
@@ -6370,6 +6424,9 @@ fn mcpSearchCachedToolsImpl(
 
     for (mgr.registry.servers.items) |*cfg| {
         if (!cfg.enabled) continue;
+        if (server_filter) |sf| {
+            if (sf.len > 0 and !std.mem.eql(u8, cfg.id, sf)) continue;
+        }
 
         var cur_key = try computeMcpCacheKeyImpl(io, alloc, cfg);
         defer cur_key.deinit(alloc);
@@ -8901,6 +8958,7 @@ test "saveGlobalConfig persists deny list and sandbox mode + enforcement round-t
 
     var ext1 = try ExtManager.load(gpa, io, ".", .{ .global_dir = gdir });
     defer ext1.deinit();
+    try ext1.config.setKey("mcp.enabled", "true", .global);
     try ext1.config.setKey("deny", "bash", .global);
     try ext1.config.setKey("sandbox", "read_only", .global);
     try ext1.config.setKey("sandbox.enforcement", "strict", .global);
@@ -8908,6 +8966,7 @@ test "saveGlobalConfig persists deny list and sandbox mode + enforcement round-t
 
     var ext2 = try ExtManager.load(gpa, io, ".", .{ .global_dir = gdir });
     defer ext2.deinit();
+    try std.testing.expect(ext2.config.mcp_enabled);
     try std.testing.expectEqual(SandboxMode.read_only, ext2.config.sandbox);
     try std.testing.expectEqual(SandboxEnforcement.strict, ext2.config.sandbox_enforcement);
     try std.testing.expectEqual(@as(usize, 1), ext2.config.global_deny_tools.items.len);

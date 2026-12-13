@@ -448,9 +448,9 @@ test "ThemeTokens Warm Obsidian & Alabaster Ink 7 themes, semantic tokens, gradi
     try std.testing.expect(vaxis.Color.eql(theme.gradientRgb(nc.accent, nc.accent_alt, 1, 3), .default));
 }
 
-test "19 built-in slash commands, /compact [focus], RunningQueue 3-state, and Command Data Panel" {
+test "20 built-in slash commands, /compact [focus], RunningQueue 3-state, and Command Data Panel" {
     const gpa = std.testing.allocator;
-    try std.testing.expectEqual(@as(usize, 19), BUILTIN_SLASH_COMMANDS.len);
+    try std.testing.expectEqual(@as(usize, 20), BUILTIN_SLASH_COMMANDS.len);
 
     const compact = resolveSlashCommand("/compact preserve exact file paths").?;
     try std.testing.expectEqual(SlashCommandId.compact, compact.spec.id);
@@ -6322,4 +6322,47 @@ test "PR5: welcome limited session/list, /resume pagination+dedup+query, indepen
         try std.testing.expect(h.state.req_session_messages == null);
         try std.testing.expect(!h.state.transcript_has_more_before);
     }
+}
+
+test "/mcp slash command, mcp/status response rendering, and Ctrl+P safety toggles" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const parsed_mcp = resolveSlashCommand("/mcp").?;
+    try std.testing.expectEqual(SlashCommandId.mcp, parsed_mcp.spec.id);
+
+    const dev_null = try std.Io.Dir.openFileAbsolute(io, "/dev/null", .{ .mode = .write_only });
+    defer dev_null.close(io);
+    var client = serve.Client.connectFd(gpa, io, dev_null.handle);
+    var state = TuiAppState.init(false);
+    defer state.deinit(gpa);
+
+    // 1. Hydrate sandbox.enforcement and mcp.enabled from config/get descriptor fields
+    const cfg_json =
+        "{\"fields\":[" ++
+        "{\"key\":\"sandbox.enforcement\",\"value\":\"strict\",\"source\":\"global\",\"locked\":false}," ++
+        "{\"key\":\"mcp.enabled\",\"value\":\"true\",\"source\":\"global\",\"locked\":false}" ++
+        "]}";
+    const parsed_cfg = try std.json.parseFromSlice(std.json.Value, gpa, cfg_json, .{});
+    defer parsed_cfg.deinit();
+    applyConfigPayload(&state, parsed_cfg.value.object);
+    try std.testing.expectEqualStrings("strict", state.panel.field(.sandbox_enforcement).value());
+    try std.testing.expectEqualStrings("true", state.panel.field(.mcp_enabled).value());
+    try std.testing.expect(!state.panel.field(.mcp_enabled).locked);
+
+    // 2. mcp/status disabled, error, and enabled 2-server payloads render cleanly
+    state.req_mcp_status = 71;
+    try handleRpcEvent(gpa, &state, &client, "{\"jsonrpc\":\"2.0\",\"id\":71,\"result\":{\"enabled\":false,\"loaded\":false,\"load_error\":\"\",\"live_servers\":0,\"total_spawns\":0,\"servers\":[]}}");
+    try std.testing.expect(state.req_mcp_status == null);
+    try std.testing.expectEqualStrings("mcp disabled", state.notice());
+
+    state.req_mcp_status = 72;
+    try handleRpcEvent(gpa, &state, &client, "{\"jsonrpc\":\"2.0\",\"id\":72,\"result\":{\"enabled\":true,\"loaded\":true,\"load_error\":\"\",\"live_servers\":1,\"total_spawns\":2,\"servers\":[{\"id\":\"fs\",\"enabled\":true,\"state\":\"live\",\"protocol\":\"2025-11-25\",\"cached_tools\":16,\"needs_discovery\":false},{\"id\":\"mem\",\"enabled\":true,\"state\":\"idle\",\"protocol\":\"2025-11-25\",\"cached_tools\":0,\"needs_discovery\":true}]}}");
+    try std.testing.expect(state.req_mcp_status == null);
+    try std.testing.expectEqualStrings("mcp status loaded", state.notice());
+
+    state.req_mcp_status = 73;
+    try handleRpcEvent(gpa, &state, &client, "{\"jsonrpc\":\"2.0\",\"id\":73,\"error\":{\"code\":-32603,\"message\":\"mcp err\"}}");
+    try std.testing.expect(state.req_mcp_status == null);
+    try std.testing.expectEqualStrings("mcp err", state.notice());
 }

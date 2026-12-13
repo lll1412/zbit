@@ -837,36 +837,20 @@ fn loadRuntimeExt(
     const cfg_dir = try resolveConfigDir(gpa, env_map);
     defer gpa.free(cfg_dir);
 
-    const env_keys = [_][]const u8{
-        "OPENAI_BASE_URL",
-        "OPENAI_API_KEY",
-        "ZBIT_PROVIDER",
-        "ZBIT_BASE_URL",
-        "ZBIT_API_KEY",
-        "ZBIT_ENDPOINT",
-        "ZBIT_MODEL",
-        "ZBIT_EFFORT",
-        "ZBIT_PROXY",
-        "ZBIT_PERMISSION_MODE",
-        "ZBIT_SANDBOX",
-        "ZBIT_SANDBOX_ENFORCEMENT",
-        "ZBIT_THEME",
-    };
-    var env_buf: [env_keys.len]ext_mod.EnvPair = undefined;
-    var env_n: usize = 0;
-    for (env_keys) |k| {
-        if (env_map.get(k)) |v| {
-            if (v.len > 0) {
-                env_buf[env_n] = .{ .key = k, .value = v };
-                env_n += 1;
-            }
-        }
+    var env_pairs: std.ArrayList(ext_mod.EnvPair) = .empty;
+    defer env_pairs.deinit(gpa);
+    var env_it = env_map.iterator();
+    while (env_it.next()) |entry| {
+        const k = entry.key_ptr.*;
+        const v = entry.value_ptr.*;
+        if (k.len == 0 or v.len == 0) continue;
+        try env_pairs.append(gpa, .{ .key = k, .value = v });
     }
 
     return ext_mod.ExtManager.load(gpa, io, cwd, .{
         .global_dir = cfg_dir,
         .home_dir = env_map.get("HOME"),
-        .env_pairs = env_buf[0..env_n],
+        .env_pairs = env_pairs.items,
         .provider = if (opts.provider_explicit) opts.provider else null,
         .endpoint_override = if (opts.endpoint_explicit) opts.endpoint else null,
         .api_key = if (opts.api_key.len > 0) opts.api_key else null,
@@ -1978,7 +1962,13 @@ fn execConfigShow(
             if (spec.group == .safety and spec.expose_in_cli_show) {
                 if (!first_safe) try out.writeByte(',');
                 first_safe = false;
-                try out.print("\"{s}\":\"{s}\"", .{ spec.rpc_key, @tagName(@field(ext.config, spec.field_name)) });
+                const val = @field(ext.config, spec.field_name);
+                switch (@typeInfo(@TypeOf(val))) {
+                    .@"enum" => try out.print("\"{s}\":\"{s}\"", .{ spec.rpc_key, @tagName(val) }),
+                    .bool => try out.print("\"{s}\":{}", .{ spec.rpc_key, val }),
+                    .int => try out.print("\"{s}\":{d}", .{ spec.rpc_key, val }),
+                    else => @compileError("unsupported safety config type"),
+                }
             }
         }
         try out.writeAll("}}\n");
@@ -2010,7 +2000,13 @@ fn execConfigShow(
     inline for (ext_mod.SCALAR_CONFIG_SPECS) |spec| {
         if (spec.group == .safety and spec.expose_in_cli_show) {
             const suffix = if (spec.permanently_locked) " [locked]" else "";
-            try out.print("  {s:<15} {s}{s}\n", .{ spec.cli_label, @tagName(@field(ext.config, spec.field_name)), suffix });
+            const val = @field(ext.config, spec.field_name);
+            switch (@typeInfo(@TypeOf(val))) {
+                .@"enum" => try out.print("  {s:<15} {s}{s}\n", .{ spec.cli_label, @tagName(val), suffix }),
+                .bool => try out.print("  {s:<15} {s}{s}\n", .{ spec.cli_label, if (val) "true" else "false", suffix }),
+                .int => try out.print("  {s:<15} {d}{s}\n", .{ spec.cli_label, val, suffix }),
+                else => @compileError("unsupported safety config type"),
+            }
         }
     }
     try out.writeAll("\nCommands: `zbit provider` | `zbit model use <[provider/]model>` | `zbit config set <key> <val>`\n");
@@ -2327,15 +2323,22 @@ fn execDaemonRpc(gpa: std.mem.Allocator, io: std.Io, env_map: *std.process.Envir
     defer gpa.free(gdir);
     const sessions_dir = try store_mod.computeWorkspaceSessionsDir(io, gpa, gdir, canon_cwd);
     defer gpa.free(sessions_dir);
+    try std.Io.Dir.cwd().createDirPath(io, sessions_dir);
     const blob_dir = try gpa.print("{s}/blobs", .{std.mem.trimEnd(u8, sessions_dir, "/")});
     defer gpa.free(blob_dir);
+    const now_ns = std.Io.Timestamp.now(io, .real).nanoseconds;
+    const usec: u64 = @intCast(@mod(@divFloor(now_ns, 1000), 1_000_000));
+    const eff_wal_path = try store_mod.formatNewSessionWalPath(io, gpa, sessions_dir, usec);
+    defer gpa.free(eff_wal_path);
 
     const max_out: u32 = if (ext.config.activeModelProfile()) |p| p.max_output_tokens else ext_mod.default_max_output_tokens;
     const session = try agent_mod.Session.create(&allocs, io, .{
         .endpoint_url = ext.config.effectiveEndpoint(),
         .api_key = ext.config.api_key,
         .model = ext.config.model,
+        .wal_path = eff_wal_path,
         .sessions_dir = sessions_dir,
+        .auto_remove_empty_wal = true,
         .blob_dir = blob_dir,
         .interactive_mode = true,
         .max_tokens_output = max_out,
