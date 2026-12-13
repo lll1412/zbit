@@ -324,6 +324,84 @@ pub fn validateToolCallArgsJson(alloc: std.mem.Allocator, tool_name: []const u8,
             .{tool_name},
         );
     }
+    const obj = parsed.value.object;
+    if (std.mem.eql(u8, tool_name, "mcp_search")) {
+        const qv = obj.get("query") orelse {
+            return try alloc.print(
+                "[MALFORMED_TOOL_CALL tool=\"{s}\"] Missing required string field 'query'. Re-emit valid arguments matching the schema.",
+                .{tool_name},
+            );
+        };
+        if (qv != .string) {
+            return try alloc.print(
+                "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field 'query' must be a string. Re-emit valid arguments matching the schema.",
+                .{tool_name},
+            );
+        }
+        if (obj.get("server")) |sv| {
+            if (sv != .null) {
+                if (sv != .string or (sv.string.len > 0 and !ext_mod.isValidMcpServerId(sv.string))) {
+                    return try alloc.print(
+                        "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field 'server' must be a valid MCP server id string. Re-emit valid arguments matching the schema.",
+                        .{tool_name},
+                    );
+                }
+            }
+        }
+        if (obj.get("refresh")) |rv| {
+            if (rv != .null and rv != .bool) {
+                return try alloc.print(
+                    "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field 'refresh' must be a boolean. Re-emit valid arguments matching the schema.",
+                    .{tool_name},
+                );
+            }
+        }
+    } else if (std.mem.eql(u8, tool_name, "mcp_call")) {
+        const sv = obj.get("server") orelse {
+            return try alloc.print(
+                "[MALFORMED_TOOL_CALL tool=\"{s}\"] Missing required string field 'server'. Re-emit valid arguments matching the schema.",
+                .{tool_name},
+            );
+        };
+        if (sv != .string or !ext_mod.isValidMcpServerId(sv.string)) {
+            return try alloc.print(
+                "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field 'server' must be a valid MCP server id string. Re-emit valid arguments matching the schema.",
+                .{tool_name},
+            );
+        }
+        const tv = obj.get("tool") orelse {
+            return try alloc.print(
+                "[MALFORMED_TOOL_CALL tool=\"{s}\"] Missing required string field 'tool'. Re-emit valid arguments matching the schema.",
+                .{tool_name},
+            );
+        };
+        if (tv != .string or tv.string.len == 0) {
+            return try alloc.print(
+                "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field 'tool' must be a non-empty string. Re-emit valid arguments matching the schema.",
+                .{tool_name},
+            );
+        }
+        const hv = obj.get("schema_hash") orelse {
+            return try alloc.print(
+                "[MALFORMED_TOOL_CALL tool=\"{s}\"] Missing required string field 'schema_hash'. Call mcp_search first and pass the exact schema_hash.",
+                .{tool_name},
+            );
+        };
+        if (hv != .string or hv.string.len == 0) {
+            return try alloc.print(
+                "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field 'schema_hash' must be a non-empty string from mcp_search.",
+                .{tool_name},
+            );
+        }
+        if (obj.get("arguments")) |av| {
+            if (av != .null and av != .object) {
+                return try alloc.print(
+                    "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field 'arguments' must be a JSON object. Re-emit valid arguments matching the schema.",
+                    .{tool_name},
+                );
+            }
+        }
+    }
     return null;
 }
 
@@ -419,6 +497,11 @@ pub const Session = struct {
     reg: *tools.Registry,
     pool_real: llm.ConnPoolAlias = undefined,
     jobs: tools.JobManager,
+    mcp: ?*ext_mod.McpManager = null,
+    mcp_load_error: []u8 = &.{},
+    mcp_mutex: std.Io.Mutex = .init,
+    mcp_search_ext_id: ?u32 = null,
+    mcp_call_ext_id: ?u32 = null,
     blobs: store.BlobStore,
     flock: ?store.FlockGuard = null,
     wal: ?store.WalWriter = null,
@@ -569,6 +652,15 @@ pub const Session = struct {
         if (self.sessions_dir_owned.len > 0) l0.free(self.sessions_dir_owned);
         if (self.blob_dir_owned.len > 0) l0.free(self.blob_dir_owned);
         self.segments.deinit(l0);
+        if (self.mcp) |m| {
+            m.deinit();
+            l0.destroy(m);
+            self.mcp = null;
+        }
+        if (self.mcp_load_error.len > 0) {
+            l0.free(self.mcp_load_error);
+            self.mcp_load_error = &.{};
+        }
         self.jobs.deinit();
         deinitPoolRuntime(&self.pool_real);
         self.allocs.destroyPinnedArena(self.turn_arena);
@@ -2207,14 +2299,56 @@ pub const Session = struct {
         try self.active_skills.append(self.allocs.l0, try self.allocs.l0.dupe(u8, name));
     }
 
-    /// 重扫技能目录；若有增删则向 L1 尾部追加 `<skills_delta>`（严禁修改 L0 前缀），返回 owned_transfer 切片。
+    /// 重扫技能目录与受信任 `mcp.json`；若有增删或变更则向 L1 尾部追加 `<skills_delta>` / `<mcp_delta>`（严禁修改 L0 前缀），返回 owned_transfer 切片。
     pub fn reloadSkills(self: *Session, alloc: std.mem.Allocator) ![]u8 {
-        const delta = try self.ext.reloadSkillsDelta(self.io, alloc);
-        errdefer alloc.free(delta);
-        if (delta.len > 0) {
-            try self.appendL1TailNote(delta);
+        const skills_delta = try self.ext.reloadSkillsDelta(self.io, alloc);
+        defer alloc.free(skills_delta);
+        if (skills_delta.len > 0) {
+            try self.appendL1TailNote(skills_delta);
         }
-        return delta;
+
+        const mcp_delta = try reloadSessionMcpDelta(self, alloc);
+        defer alloc.free(mcp_delta);
+        if (mcp_delta.len > 0) {
+            try self.appendL1TailNote(mcp_delta);
+        }
+
+        if (skills_delta.len > 0 and mcp_delta.len > 0) {
+            return alloc.print("{s}\n{s}", .{ skills_delta, mcp_delta });
+        }
+        if (mcp_delta.len > 0) return alloc.dupe(u8, mcp_delta);
+        return alloc.dupe(u8, skills_delta);
+    }
+
+    /// 返回当前 MCP 运行状态与受信任服务列表 JSON（零子进程启动；owned_transfer）。
+    pub fn formatMcpStatusJson(self: *Session, alloc: std.mem.Allocator) ![]u8 {
+        return formatSessionMcpStatusJson(self, alloc);
+    }
+
+    /// 返回扩展（skills/commands/rules）与 MCP 状态汇总 JSON（供 `ext/list` RPC；owned_transfer）。
+    pub fn formatExtListJson(self: *Session, alloc: std.mem.Allocator) ![]u8 {
+        const base = try self.ext.formatExtListJson(alloc);
+        defer alloc.free(base);
+        const mcp_json = try formatSessionMcpStatusJson(self, alloc);
+        defer alloc.free(mcp_json);
+        if (base.len >= 2 and base[base.len - 1] == '}') {
+            return alloc.print("{s},\"mcp\":{s}}}", .{ base[0 .. base.len - 1], mcp_json });
+        }
+        return alloc.dupe(u8, base);
+    }
+
+    /// 返回当前会话累计启动的 MCP 服务进程次数（线程安全）。
+    pub fn mcpTotalSpawns(self: *Session) u64 {
+        self.mcp_mutex.lockUncancelable(self.io);
+        defer self.mcp_mutex.unlock(self.io);
+        return if (self.mcp) |m| m.totalSpawns() else 0;
+    }
+
+    /// 返回当前存活的 MCP 服务进程数量（线程安全）。
+    pub fn mcpLiveServerCount(self: *Session) usize {
+        self.mcp_mutex.lockUncancelable(self.io);
+        defer self.mcp_mutex.unlock(self.io);
+        return if (self.mcp) |m| m.liveServerCount() else 0;
     }
 
     pub const workspace_scan_default_limit: usize = 128;
@@ -2369,6 +2503,7 @@ pub const Session = struct {
                 .note = try l0.dupe(u8, ru.note),
             } },
             .close => blk: {
+                self.interrupted.store(true, .release);
                 self.cancelPendingInteractions();
                 break :blk .close;
             },
@@ -2489,6 +2624,7 @@ pub const Session = struct {
                 self.mutex.unlock(self.io);
                 defer freeOwnedCommand(l0, cmd);
                 if (cmd == .close) {
+                    shutdownSessionMcp(self);
                     self.closed = true;
                     return;
                 }
@@ -3291,6 +3427,9 @@ fn resetPerSessionRuntimeState(self: *Session) void {
     var sat_it = self.session_allowed_tools.iterator();
     while (sat_it.next()) |e| l0.free(e.key_ptr.*);
     self.session_allowed_tools.clearRetainingCapacity();
+    self.mcp_mutex.lockUncancelable(self.io);
+    if (self.mcp) |m| m.onSessionReset();
+    self.mcp_mutex.unlock(self.io);
     self.jobs.clearSessionTracking();
 }
 
@@ -3785,6 +3924,61 @@ fn cloneHistoryEntry(l0: std.mem.Allocator, src: HistoryEntry) !HistoryEntry {
     };
 }
 
+const MCP_SEARCH_TOOL_DEF: tools.ExternalToolDef = .{
+    .name = "mcp_search",
+    .description = "Search cached MCP tool manifests locally (0 spawns by default); set refresh=true to connect and refresh manifests",
+    .parameters_json = "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Search keywords matching tool name, server id, or description\"},\"server\":{\"type\":\"string\",\"description\":\"Optional trusted MCP server id to filter or refresh\"},\"refresh\":{\"type\":\"boolean\",\"description\":\"When true, connect to server(s) and refresh tool manifests\"}},\"required\":[\"query\"]}",
+    .effect = .{
+        .reads = .all,
+        .writes = .none,
+        .exclusive = false,
+        .speculative_ok = false,
+        .retryable = false,
+        .required_perm = .safe_read,
+    },
+};
+
+const MCP_CALL_TOOL_DEF: tools.ExternalToolDef = .{
+    .name = "mcp_call",
+    .description = "Invoke a tool on a trusted MCP server using the exact schema_hash from mcp_search",
+    .parameters_json = "{\"type\":\"object\",\"properties\":{\"server\":{\"type\":\"string\",\"description\":\"Trusted MCP server id\"},\"tool\":{\"type\":\"string\",\"description\":\"Tool name on the MCP server\"},\"arguments\":{\"type\":\"object\",\"description\":\"Tool arguments object\"},\"schema_hash\":{\"type\":\"string\",\"description\":\"Exact 64-char hex schema_hash from mcp_search\"}},\"required\":[\"server\",\"tool\",\"schema_hash\"]}",
+    .effect = .{
+        .reads = .all,
+        .writes = .all,
+        .exclusive = true,
+        .speculative_ok = false,
+        .retryable = false,
+        .required_perm = .danger,
+    },
+};
+
+fn registerFrozenMcpMetaTools(reg: *tools.Registry) !struct { search_id: ?u32, call_id: ?u32 } {
+    var search_id: ?u32 = null;
+    var call_id: ?u32 = null;
+    if (reg.minimal) return .{ .search_id = null, .call_id = null };
+
+    if (!reg.frozen) {
+        if (reg.findDef("mcp_search")) |d| {
+            if (d.backend == .external) search_id = d.backend.external;
+        } else {
+            search_id = try reg.addExternal(MCP_SEARCH_TOOL_DEF);
+        }
+        if (reg.findDef("mcp_call")) |d| {
+            if (d.backend == .external) call_id = d.backend.external;
+        } else {
+            call_id = try reg.addExternal(MCP_CALL_TOOL_DEF);
+        }
+    } else {
+        if (reg.findDef("mcp_search")) |d| {
+            if (d.backend == .external) search_id = d.backend.external;
+        }
+        if (reg.findDef("mcp_call")) |d| {
+            if (d.backend == .external) call_id = d.backend.external;
+        }
+    }
+    return .{ .search_id = search_id, .call_id = call_id };
+}
+
 fn createInternal(
     allocs: *const mem_mod.Allocators,
     io: std.Io,
@@ -3798,6 +3992,7 @@ fn createInternal(
     const s = try l0.create(Session);
     errdefer l0.destroy(s);
 
+    const mcp_ids = try registerFrozenMcpMetaTools(reg);
     const tools_json = try reg.freeze();
     const built = try buildFrozenSystemPrompt(l0, io, cfg, ext, reg, tools_json);
     errdefer l0.free(built.prompt);
@@ -3826,6 +4021,8 @@ fn createInternal(
         .reg = reg,
         .pool_real = try initPoolRuntime(l0, io),
         .jobs = tools.JobManager.init(l0, io),
+        .mcp_search_ext_id = mcp_ids.search_id,
+        .mcp_call_ext_id = mcp_ids.call_id,
         .blobs = store.BlobStore.init(owned_blob_dir),
         .flock = flock,
         .wal = wal,
@@ -3861,6 +4058,11 @@ fn createInternal(
         s.active_effort = ext.config.effort;
     }
     s.syncCapabilitiesFromProfile(cfg.context_window == ext_mod.default_context_window);
+    if (ext.config.mcp_enabled) {
+        s.mcp_mutex.lockUncancelable(io);
+        loadSessionMcpLocked(s);
+        s.mcp_mutex.unlock(io);
+    }
     traceEmitSessionWal(s);
     return s;
 }
@@ -4867,11 +5069,46 @@ fn extractToolDisplayTarget(
             defer alloc.free(act);
             return collapseInlineWhitespaceTruncated(alloc, act, 48);
         }
+    } else if (std.mem.eql(u8, tool_name, "mcp_call")) {
+        const srv = extractJsonStrField(alloc, args_json, "server");
+        defer if (srv) |s| alloc.free(s);
+        const tl = extractJsonStrField(alloc, args_json, "tool");
+        defer if (tl) |t| alloc.free(t);
+        if (srv != null and tl != null) {
+            const combined = try alloc.print("{s}.{s}", .{ srv.?, tl.? });
+            defer alloc.free(combined);
+            return collapseInlineWhitespaceTruncated(alloc, combined, 72);
+        }
+    } else if (std.mem.eql(u8, tool_name, "mcp_search")) {
+        const q = extractJsonStrField(alloc, args_json, "query");
+        defer if (q) |qv| alloc.free(qv);
+        const srv = extractJsonStrField(alloc, args_json, "server");
+        defer if (srv) |sv| alloc.free(sv);
+        const raw = if (srv != null and srv.?.len > 0)
+            try alloc.print("{s}:{s}", .{ srv.?, q orelse "" })
+        else
+            try alloc.dupe(u8, q orelse "");
+        defer alloc.free(raw);
+        const redacted = try ext_mod.redactSecrets(alloc, raw, &.{});
+        defer alloc.free(redacted);
+        return collapseInlineWhitespaceTruncated(alloc, redacted, 72);
     }
     return collapseInlineWhitespaceTruncated(alloc, args_json, 56);
 }
 
 fn extractToolArgsSummary(alloc: std.mem.Allocator, tool_name: []const u8, args_json: []const u8) ![]u8 {
+    if (std.mem.eql(u8, tool_name, "mcp_call")) {
+        if (try parseMcpCallArgsAlloc(alloc, args_json)) |parsed_const| {
+            var parsed = parsed_const;
+            defer parsed.deinit(alloc);
+            const raw = try alloc.print("{s}.{s} {s}", .{ parsed.server, parsed.tool, parsed.arguments_json });
+            defer alloc.free(raw);
+            const redacted = try ext_mod.redactSecrets(alloc, raw, &.{});
+            defer alloc.free(redacted);
+            const cap: usize = @min(redacted.len, 220);
+            return alloc.dupe(u8, redacted[0..cap]);
+        }
+    }
     const raw_opt: ?[]const u8 = if (std.mem.eql(u8, tool_name, "bash"))
         extractJsonStrField(alloc, args_json, "command")
     else if (std.mem.eql(u8, tool_name, "edit") or std.mem.eql(u8, tool_name, "write"))
@@ -4894,7 +5131,7 @@ fn classifyToolPermission(
     const perm = getPermissionMode(self);
 
     // 1. Always allow read-only tools across ask / auto / full-access
-    if (isPureReadOnlyBuiltin(tool_name) or std.mem.eql(u8, tool_name, "todo")) {
+    if (isPureReadOnlyBuiltin(tool_name) or std.mem.eql(u8, tool_name, "todo") or std.mem.eql(u8, tool_name, "mcp_search")) {
         return .{ .outcome = .allow };
     }
     if (std.mem.eql(u8, tool_name, "job")) {
@@ -4908,6 +5145,15 @@ fn classifyToolPermission(
     // 2. full-access permits everything else (subject only to global deny/hooks evaluated earlier)
     if (perm == .full_access) {
         return .{ .outcome = .allow };
+    }
+
+    // 2b. mcp_call is ALWAYS side-effecting (ignoring external annotations.readOnlyHint):
+    // requires approval in both ask and auto unless explicitly allowed by a trusted rule hook.
+    if (std.mem.eql(u8, tool_name, "mcp_call")) {
+        if (hasTrustedMcpAllowRule(self, alloc, args_json)) {
+            return .{ .outcome = .allow };
+        }
+        return .{ .outcome = .escalate, .reason = "MCP external tool call requires approval" };
     }
 
     // 3. Evaluate scope / escalation for edit, write, bash, job(kill), external tools
@@ -5779,7 +6025,8 @@ fn executeToolBatch(
     calls: []const CollectedCall,
     emitted_done: *bool,
 ) !ToolBatchOutcome {
-    var sched = tools.Scheduler.init(l2, self.io, &self.jobs, self.reg, null, null);
+    var ext_dispatch_ctx: ExternalDispatchCtx = .{ .session = self, .l2 = l2 };
+    var sched = tools.Scheduler.init(l2, self.io, &self.jobs, self.reg, dispatchExternalToolCb, &ext_dispatch_ctx);
     var step_had_malformed = false;
     var valid_non_error_count: usize = 0;
 
@@ -5837,8 +6084,48 @@ fn executeToolBatch(
             .allow => {},
         }
 
-        // 3. Durable outcome_unknown 恢复期阻塞（冲突/写入类操作必须先对账）
-        if (self.checkToolDispatchBlocked(tc.name)) |blocked_msg| {
+        // 2b. Target-level pre_tool deny & hooks for mcp_call (after parsing server + tool)
+        if (std.mem.eql(u8, tc.name, "mcp_call")) {
+            const mcp_dec = try evalMcpTargetRuleHooks(self, l2, effective_args);
+            switch (mcp_dec) {
+                .deny => |reason| {
+                    try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, effective_args, reason, &step_outcomes, &pre_committed);
+                    continue;
+                },
+                .ask => |reason| {
+                    hook_ask_reason = reason;
+                },
+                .modify => |new_args| {
+                    if (try validateToolCallArgsJson(l2, tc.name, new_args)) |mod_err| {
+                        step_had_malformed = true;
+                        try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, new_args, mod_err, &step_outcomes, &pre_committed);
+                        continue;
+                    }
+                    // Re-verify modified target against global deny/ask rules
+                    const recheck = try evalMcpTargetRuleHooks(self, l2, new_args);
+                    switch (recheck) {
+                        .deny => |r| {
+                            try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, new_args, r, &step_outcomes, &pre_committed);
+                            continue;
+                        },
+                        .ask => |r| {
+                            hook_ask_reason = r;
+                        },
+                        else => {},
+                    }
+                    effective_args = new_args;
+                    target_summary = try extractToolDisplayTarget(self.io, l2, self.ext.cwd, tc.name, effective_args);
+                },
+                .inject_context => |ctx_note| {
+                    try self.appendL1TailNote(ctx_note);
+                },
+                .allow => {},
+            }
+        }
+
+        // 3. Durable outcome_unknown 恢复期阻塞（冲突/写入/外部调用必须先对账）
+        if (self.unknown_calls.items.len > 0 and !isPureReadOnlyCall(l2, tc.name, effective_args)) {
+            const blocked_msg = "[TOOL_DENIED code=OUTCOME_UNKNOWN source=durable_recovery] Mutating/exclusive tool blocked while unresolved outcome_unknown call(s) remain from WAL replay. Inspect state and call reconcileUnknownCall first. Do NOT retry identical arguments.";
             try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, effective_args, blocked_msg, &step_outcomes, &pre_committed);
             continue;
         }
@@ -5848,6 +6135,14 @@ fn executeToolBatch(
             try handleAskUserQuestionTool(self, l2, turn_id, step_idx, tc.id, effective_args, &pre_committed);
             valid_non_error_count += 1;
             continue;
+        }
+
+        // 3b-mcp. Pre-spawn cached schema_hash, Trust Gate, and WAL requirement verification for mcp_call
+        if (std.mem.eql(u8, tc.name, "mcp_call")) {
+            if (try validateMcpCallPreDispatch(self, l2, effective_args)) |pre_err| {
+                try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, effective_args, pre_err, &step_outcomes, &pre_committed);
+                continue;
+            }
         }
 
         // 3c. 单一 permission_mode (ask / auto / full-access) 与 OS 沙箱单次授权 Grant 门控
@@ -5909,7 +6204,7 @@ fn executeToolBatch(
             }
         }
 
-        const ro = isPureReadOnlyBuiltin(tc.name);
+        const ro = isPureReadOnlyCall(l2, tc.name, effective_args);
         if (!ro) has_side_effect = true;
         try approved.append(l2, .{
             .step_idx = step_idx,
@@ -6017,14 +6312,40 @@ fn executeToolBatch(
                 }
             }
             matched[ri] = .{ .sum = args_sum, .args = eff_args };
-            const payload = try makeToolCommittedPayload(l2, isPureReadOnlyBuiltin(res.name), res.name, args_sum, res.is_error, res.content);
-            try post_batch.append(l2, makeWalRecord(self, .tool_committed, turn_id, step_idx, eff_attempt, res.call_id, payload));
+            if (res.outcome_unknown) {
+                const payload = try makeOutcomeUnknownPayload(l2, res.name, args_sum, res.content);
+                try post_batch.append(l2, makeWalRecord(self, .outcome_unknown, turn_id, step_idx, eff_attempt, res.call_id, payload));
+            } else {
+                const payload = try makeToolCommittedPayload(l2, isPureReadOnlyCall(l2, res.name, eff_args), res.name, args_sum, res.is_error, res.content);
+                try post_batch.append(l2, makeWalRecord(self, .tool_committed, turn_id, step_idx, eff_attempt, res.call_id, payload));
+            }
         }
         appendWalBatch(self, post_batch.items) catch |err| {
             emitted_done.* = true;
             try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = false, .err_msg = @errorName(err) } });
             return err;
         };
+
+        for (results) |res| {
+            if (res.outcome_unknown) {
+                try recordLiveUnknownCall(self, turn_id, step_idx, res.call_id);
+            }
+        }
+
+        if (ext_dispatch_ctx.saw_schema_drift and ext_dispatch_ctx.drift_server_id.len > 0) {
+            var dw: std.Io.Writer.Allocating = .init(l2);
+            try dw.writer.writeAll("<mcp_delta changed=\"");
+            try writeXmlAttrEscapedLocal(&dw.writer, ext_dispatch_ctx.drift_server_id);
+            try dw.writer.writeAll("\" reason=\"schema_mismatch\"/>");
+            try self.appendL1TailNote(dw.written());
+        }
+        if (ext_dispatch_ctx.saw_list_changed and ext_dispatch_ctx.list_changed_server_id.len > 0) {
+            var lw: std.Io.Writer.Allocating = .init(l2);
+            try lw.writer.writeAll("<mcp_delta changed=\"");
+            try writeXmlAttrEscapedLocal(&lw.writer, ext_dispatch_ctx.list_changed_server_id);
+            try lw.writer.writeAll("\" reason=\"tools_list_changed\"/>");
+            try self.appendL1TailNote(lw.written());
+        }
 
         for (results, 0..) |res, ri| {
             const m = matched[ri];
@@ -7359,6 +7680,736 @@ const SAMPLE_UPDATED_9_SECTION_RAW: []const u8 =
     \\None.
     \\</summary>
 ;
+
+// ──────────────── MCP Runtime Lifecycle, Gating, Dispatch & WAL Helpers ────────────────
+
+fn isPureReadOnlyCall(alloc: std.mem.Allocator, tool_name: []const u8, args_json: []const u8) bool {
+    if (isPureReadOnlyBuiltin(tool_name)) return true;
+    if (std.mem.eql(u8, tool_name, "mcp_search")) {
+        const parsed = std.json.parseFromSlice(std.json.Value, alloc, args_json, .{ .ignore_unknown_fields = true }) catch return false;
+        defer parsed.deinit();
+        if (parsed.value != .object) return false;
+        if (parsed.value.object.get("refresh")) |rv| {
+            if (rv == .bool and rv.bool) return false;
+        }
+        return true;
+    }
+    return false;
+}
+
+fn getMcpEnabled(self: *Session) bool {
+    self.config_mutex.lockUncancelable(self.io);
+    defer self.config_mutex.unlock(self.io);
+    return self.ext.config.mcp_enabled;
+}
+
+fn setMcpLoadErrorLocked(self: *Session, err_name: []const u8) void {
+    const l0 = self.allocs.l0;
+    if (self.mcp_load_error.len > 0) {
+        l0.free(self.mcp_load_error);
+        self.mcp_load_error = &.{};
+    }
+    if (err_name.len > 0) {
+        self.mcp_load_error = l0.dupe(u8, err_name) catch &.{};
+    }
+}
+
+fn loadSessionMcpLocked(self: *Session) void {
+    const l0 = self.allocs.l0;
+    if (self.mcp) |old| {
+        old.deinit();
+        l0.destroy(old);
+        self.mcp = null;
+    }
+    setMcpLoadErrorLocked(self, "");
+
+    if (self.ext.global_dir.len == 0) {
+        setMcpLoadErrorLocked(self, "UntrustedConfigRoot");
+        return;
+    }
+
+    var reg = ext_mod.McpRegistry.loadFromTrustedDir(l0, self.io, self.ext.global_dir, self.ext.hostEnv()) catch |err| {
+        setMcpLoadErrorLocked(self, @errorName(err));
+        return;
+    };
+    const mgr_ptr = l0.create(ext_mod.McpManager) catch |err| {
+        reg.deinit();
+        setMcpLoadErrorLocked(self, @errorName(err));
+        return;
+    };
+    mgr_ptr.* = ext_mod.McpManager.init(l0, self.io, reg, self.ext.hostEnv(), .{}) catch |err| {
+        l0.destroy(mgr_ptr);
+        setMcpLoadErrorLocked(self, @errorName(err));
+        return;
+    };
+    self.mcp = mgr_ptr;
+}
+
+fn ensureSessionMcpLoadedLocked(self: *Session) void {
+    if (self.mcp != null) return;
+    if (self.mcp_load_error.len > 0) return;
+    loadSessionMcpLocked(self);
+}
+
+fn shutdownSessionMcp(self: *Session) void {
+    self.mcp_mutex.lockUncancelable(self.io);
+    defer self.mcp_mutex.unlock(self.io);
+    if (self.mcp) |m| m.shutdownAll();
+}
+
+const McpServerFingerprint = struct {
+    id: []u8,
+    enabled: bool,
+    digest: [32]u8,
+
+    fn deinit(self: *McpServerFingerprint, alloc: std.mem.Allocator) void {
+        alloc.free(self.id);
+    }
+};
+
+fn computeMcpServerFingerprint(alloc: std.mem.Allocator, cfg: *const ext_mod.McpServerConfig) !McpServerFingerprint {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    h.update(cfg.id);
+    h.update(&.{0});
+    h.update(cfg.resolved_command);
+    h.update(&.{0});
+    for (cfg.args) |a| {
+        h.update(a);
+        h.update(&.{0});
+    }
+    if (cfg.cwd) |c| h.update(c);
+    h.update(&.{0});
+    for (cfg.env_allow) |k| {
+        h.update(k);
+        h.update(&.{0});
+    }
+    for (cfg.env_refs) |r| {
+        h.update(r.env_name);
+        h.update("=");
+        h.update(r.source_var);
+        h.update(&.{0});
+    }
+    h.update(cfg.protocol.versionString());
+    h.update(cfg.auth_scope_id);
+    var gen_buf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &gen_buf, cfg.auth_generation, .little);
+    h.update(&gen_buf);
+    var t_buf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &t_buf, cfg.timeout_ms, .little);
+    h.update(&t_buf);
+    h.update(&.{@intFromBool(cfg.enabled)});
+    var digest: [32]u8 = undefined;
+    h.final(&digest);
+    return .{
+        .id = try alloc.dupe(u8, cfg.id),
+        .enabled = cfg.enabled,
+        .digest = digest,
+    };
+}
+
+fn findFingerprintById(list: []const McpServerFingerprint, id: []const u8) ?McpServerFingerprint {
+    for (list) |fp| {
+        if (std.mem.eql(u8, fp.id, id)) return fp;
+    }
+    return null;
+}
+
+fn reloadSessionMcpDelta(self: *Session, alloc: std.mem.Allocator) ![]u8 {
+    const enabled = getMcpEnabled(self);
+
+    var old_fps: std.ArrayList(McpServerFingerprint) = .empty;
+    defer {
+        for (old_fps.items) |*fp| fp.deinit(alloc);
+        old_fps.deinit(alloc);
+    }
+    var new_fps: std.ArrayList(McpServerFingerprint) = .empty;
+    defer {
+        for (new_fps.items) |*fp| fp.deinit(alloc);
+        new_fps.deinit(alloc);
+    }
+
+    self.mcp_mutex.lockUncancelable(self.io);
+    defer self.mcp_mutex.unlock(self.io);
+
+    if (self.mcp) |old_mgr| {
+        for (old_mgr.registry.servers.items) |*s| {
+            try old_fps.append(alloc, try computeMcpServerFingerprint(alloc, s));
+        }
+    }
+
+    if (!enabled) {
+        if (self.mcp) |old_mgr| {
+            old_mgr.deinit();
+            self.allocs.l0.destroy(old_mgr);
+            self.mcp = null;
+        }
+        setMcpLoadErrorLocked(self, "");
+    } else {
+        loadSessionMcpLocked(self);
+        if (self.mcp) |new_mgr| {
+            for (new_mgr.registry.servers.items) |*s| {
+                try new_fps.append(alloc, try computeMcpServerFingerprint(alloc, s));
+            }
+        }
+    }
+
+    var added: std.ArrayList([]const u8) = .empty;
+    defer added.deinit(alloc);
+    var removed: std.ArrayList([]const u8) = .empty;
+    defer removed.deinit(alloc);
+    var changed: std.ArrayList([]const u8) = .empty;
+    defer changed.deinit(alloc);
+
+    for (new_fps.items) |nfp| {
+        if (findFingerprintById(old_fps.items, nfp.id)) |ofp| {
+            if (!std.mem.eql(u8, &ofp.digest, &nfp.digest)) {
+                try changed.append(alloc, nfp.id);
+            }
+        } else {
+            try added.append(alloc, nfp.id);
+        }
+    }
+    for (old_fps.items) |ofp| {
+        if (findFingerprintById(new_fps.items, ofp.id) == null) {
+            try removed.append(alloc, ofp.id);
+        }
+    }
+
+    if (added.items.len == 0 and removed.items.len == 0 and changed.items.len == 0) {
+        return alloc.dupe(u8, "");
+    }
+
+    const strLess = struct {
+        fn lt(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.lt;
+    std.mem.sort([]const u8, added.items, {}, strLess);
+    std.mem.sort([]const u8, removed.items, {}, strLess);
+    std.mem.sort([]const u8, changed.items, {}, strLess);
+
+    var w: std.Io.Writer.Allocating = .init(alloc);
+    errdefer w.deinit();
+    try w.writer.writeAll("<mcp_delta added=\"");
+    for (added.items, 0..) |id, idx| {
+        if (idx > 0) try w.writer.writeByte(',');
+        try writeXmlAttrEscapedLocal(&w.writer, id);
+    }
+    try w.writer.writeAll("\" removed=\"");
+    for (removed.items, 0..) |id, idx| {
+        if (idx > 0) try w.writer.writeByte(',');
+        try writeXmlAttrEscapedLocal(&w.writer, id);
+    }
+    if (changed.items.len > 0) {
+        try w.writer.writeAll("\" changed=\"");
+        for (changed.items, 0..) |id, idx| {
+            if (idx > 0) try w.writer.writeByte(',');
+            try writeXmlAttrEscapedLocal(&w.writer, id);
+        }
+    }
+    try w.writer.writeAll("\"/>");
+    return w.toOwnedSlice();
+}
+
+fn formatSessionMcpStatusJson(self: *Session, alloc: std.mem.Allocator) ![]u8 {
+    const enabled = getMcpEnabled(self);
+    self.mcp_mutex.lockUncancelable(self.io);
+    defer self.mcp_mutex.unlock(self.io);
+
+    if (enabled and self.mcp == null and self.mcp_load_error.len == 0) {
+        loadSessionMcpLocked(self);
+    }
+
+    var w: std.Io.Writer.Allocating = .init(alloc);
+    errdefer w.deinit();
+
+    const loaded = (self.mcp != null);
+    const live_count: usize = if (self.mcp) |m| m.liveServerCount() else 0;
+    const total_spawns: u64 = if (self.mcp) |m| m.totalSpawns() else 0;
+
+    try w.writer.print("{{\"enabled\":{},\"loaded\":{},\"load_error\":", .{ enabled, loaded });
+    try std.json.Stringify.encodeJsonString(self.mcp_load_error, .{}, &w.writer);
+    try w.writer.print(",\"live_servers\":{d},\"total_spawns\":{d},\"servers\":[", .{ live_count, total_spawns });
+
+    if (self.mcp) |m| {
+        for (m.registry.servers.items, 0..) |*srv, idx| {
+            if (idx > 0) try w.writer.writeByte(',');
+            const st = m.serverState(srv.id);
+            const cached_opt = if (srv.enabled) m.getCachedManifest(self.io, srv.id) else null;
+            const cached_tools: usize = if (cached_opt) |cm| cm.tools.len else 0;
+            const needs_disc = srv.enabled and (cached_opt == null);
+            try w.writer.writeAll("{\"id\":");
+            try std.json.Stringify.encodeJsonString(srv.id, .{}, &w.writer);
+            try w.writer.print(",\"enabled\":{},\"state\":\"{s}\",\"protocol\":\"{s}\",\"cached_tools\":{d},\"needs_discovery\":{}}}", .{
+                srv.enabled,
+                @tagName(st),
+                srv.protocol.versionString(),
+                cached_tools,
+                needs_disc,
+            });
+        }
+    }
+    try w.writer.writeAll("]}");
+    return w.toOwnedSlice();
+}
+
+const ParsedMcpCallArgs = struct {
+    server: []u8,
+    tool: []u8,
+    schema_hash: []u8,
+    arguments_json: []u8,
+
+    fn deinit(self: *ParsedMcpCallArgs, alloc: std.mem.Allocator) void {
+        alloc.free(self.server);
+        alloc.free(self.tool);
+        alloc.free(self.schema_hash);
+        alloc.free(self.arguments_json);
+    }
+};
+
+fn parseMcpCallArgsAlloc(alloc: std.mem.Allocator, args_json: []const u8) !?ParsedMcpCallArgs {
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, args_json, .{ .ignore_unknown_fields = true }) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const obj = parsed.value.object;
+    const sv = obj.get("server") orelse return null;
+    const tv = obj.get("tool") orelse return null;
+    const hv = obj.get("schema_hash") orelse return null;
+    if (sv != .string or tv != .string or hv != .string) return null;
+
+    const args_str: []u8 = if (obj.get("arguments")) |av| blk: {
+        if (av == .null) break :blk try alloc.dupe(u8, "{}");
+        if (av != .object) return null;
+        break :blk try std.json.Stringify.valueAlloc(alloc, av, .{});
+    } else try alloc.dupe(u8, "{}");
+    errdefer alloc.free(args_str);
+
+    const s_dup = try alloc.dupe(u8, sv.string);
+    errdefer alloc.free(s_dup);
+    const t_dup = try alloc.dupe(u8, tv.string);
+    errdefer alloc.free(t_dup);
+    const h_dup = try alloc.dupe(u8, hv.string);
+    errdefer alloc.free(h_dup);
+
+    return .{
+        .server = s_dup,
+        .tool = t_dup,
+        .schema_hash = h_dup,
+        .arguments_json = args_str,
+    };
+}
+
+fn hasTrustedMcpAllowRule(self: *Session, alloc: std.mem.Allocator, args_json: []const u8) bool {
+    if (self.ext.hasTrustedAllowRule(.pre_tool, .{ .tool_name = "mcp_call", .args_json = args_json })) return true;
+    var parsed = (parseMcpCallArgsAlloc(alloc, args_json) catch return false) orelse return false;
+    defer parsed.deinit(alloc);
+
+    const targets = [_]?[]u8{
+        alloc.print("mcp:{s}", .{parsed.server}) catch null,
+        alloc.print("mcp:{s}:{s}", .{ parsed.server, parsed.tool }) catch null,
+        alloc.print("{s}.{s}", .{ parsed.server, parsed.tool }) catch null,
+    };
+    defer for (targets) |t| if (t) |s| alloc.free(s);
+    for (targets) |t_opt| {
+        const target = t_opt orelse continue;
+        if (self.ext.hasTrustedAllowRule(.pre_tool, .{ .tool_name = target, .args_json = parsed.arguments_json })) {
+            return true;
+        }
+    }
+    return false;
+}
+
+const McpHookOutcome = union(enum) {
+    allow,
+    deny: []const u8,
+    modify: []const u8,
+    inject_context: []const u8,
+};
+
+fn evalMcpTargetRuleHooks(self: *const Session, alloc: std.mem.Allocator, args_json: []const u8) !McpHookOutcome {
+    var parsed = (try parseMcpCallArgsAlloc(alloc, args_json)) orelse return .allow;
+    defer parsed.deinit(alloc);
+
+    const targets = [_][]u8{
+        try alloc.print("mcp:{s}", .{parsed.server}),
+        try alloc.print("mcp:{s}:{s}", .{ parsed.server, parsed.tool }),
+        try alloc.print("{s}.{s}", .{ parsed.server, parsed.tool }),
+    };
+    defer for (targets) |t| alloc.free(t);
+
+    for (targets) |target| {
+        const dec = self.ext.evalRuleHook(.pre_tool, .{
+            .tool_name = target,
+            .args_json = parsed.arguments_json,
+        });
+        switch (dec) {
+            .deny => |reason| return .{ .deny = reason },
+            .modify => |new_args| return .{ .modify = new_args },
+            .inject_context => |note| return .{ .inject_context = note },
+            .allow => {},
+        }
+    }
+    return .allow;
+}
+
+/// Pre-dispatch gate for `mcp_call` BEFORE approval, WAL `tool_dispatched`, and server spawn:
+/// checks `mcp.enabled`, Trust Gate load status, server registration/enabled flag,
+/// cached manifest `schema_hash` match (0 spawns on stale hash!), and active healthy WAL.
+fn validateMcpCallPreDispatch(self: *Session, alloc: std.mem.Allocator, args_json: []const u8) !?[]u8 {
+    if (!getMcpEnabled(self)) {
+        return try alloc.dupe(u8, "[MCP_DISABLED] MCP is disabled (set mcp.enabled=true in trusted global config).");
+    }
+
+    var parsed = (try parseMcpCallArgsAlloc(alloc, args_json)) orelse {
+        return try alloc.dupe(u8, "[MALFORMED_TOOL_CALL tool=\"mcp_call\"] Invalid arguments.");
+    };
+    defer parsed.deinit(alloc);
+
+    {
+        self.mcp_mutex.lockUncancelable(self.io);
+        defer self.mcp_mutex.unlock(self.io);
+
+        ensureSessionMcpLoadedLocked(self);
+        const mgr = self.mcp orelse {
+            const reason = if (self.mcp_load_error.len > 0) self.mcp_load_error else "UntrustedConfigRoot";
+            return try alloc.print("[MCP_UNAVAILABLE] Trusted MCP registry unavailable ({s}).", .{reason});
+        };
+
+        const srv_cfg = mgr.registry.findServer(parsed.server) orelse {
+            return try alloc.print("[MCP_SERVER_NOT_FOUND] MCP server '{s}' is not registered in trusted mcp.json.", .{parsed.server});
+        };
+        if (!srv_cfg.enabled) {
+            return try alloc.print("[MCP_SERVER_DISABLED] MCP server '{s}' is disabled in trusted mcp.json.", .{parsed.server});
+        }
+
+        const cached = mgr.getCachedManifest(self.io, parsed.server);
+        const val = ext_mod.validateToolSchemaMatch(parsed.schema_hash, cached, parsed.tool);
+        switch (val) {
+            .matched => {},
+            .manifest_missing => {
+                return try alloc.print(
+                    "[MCP_MANIFEST_MISSING] No valid cached manifest for server '{s}'. Run mcp_search(query=\"\", server=\"{s}\", refresh=true) first to discover tools and obtain schema_hash.",
+                    .{ parsed.server, parsed.server },
+                );
+            },
+            .tool_not_found => {
+                return try alloc.print(
+                    "[MCP_TOOL_NOT_FOUND] Tool '{s}' not found in cached manifest for server '{s}'. Run mcp_search(query=\"{s}\", server=\"{s}\", refresh=true) to refresh.",
+                    .{ parsed.tool, parsed.server, parsed.tool, parsed.server },
+                );
+            },
+            .schema_mismatch => {
+                return try alloc.print(
+                    "[MCP_SCHEMA_MISMATCH] Stale schema_hash for '{s}.{s}'; rejected before server spawn. Re-run mcp_search to obtain the current schema_hash.",
+                    .{ parsed.server, parsed.tool },
+                );
+            },
+        }
+    }
+
+    if (self.wal == null or self.wal_health == .halted_corrupt) {
+        return try alloc.dupe(
+            u8,
+            "[POLICY_DENIED code=WAL_REQUIRED] Side-effecting mcp_call requires an active healthy WAL (disabled under --no-save).",
+        );
+    }
+
+    return null;
+}
+
+const ExternalDispatchCtx = struct {
+    session: *Session,
+    l2: std.mem.Allocator,
+    saw_schema_drift: bool = false,
+    drift_server_id: []const u8 = "",
+    saw_list_changed: bool = false,
+    list_changed_server_id: []const u8 = "",
+};
+
+fn dispatchExternalToolCb(
+    raw_ctx: *anyopaque,
+    tool_id: u32,
+    args_json: []const u8,
+    out: *mem_mod.BoundedOutput,
+) anyerror!tools.ExternalHandle {
+    const ctx: *ExternalDispatchCtx = @ptrCast(@alignCast(raw_ctx));
+    if (ctx.session.mcp_search_ext_id != null and tool_id == ctx.session.mcp_search_ext_id.?) {
+        return executeMcpSearchTool(ctx, args_json, out);
+    }
+    if (ctx.session.mcp_call_ext_id != null and tool_id == ctx.session.mcp_call_ext_id.?) {
+        return executeMcpCallTool(ctx, args_json, out);
+    }
+    out.append("[TOOL_DENIED] Unknown external tool id.");
+    return .{ .status = .completed, .is_error = true };
+}
+
+fn executeMcpSearchTool(
+    ctx: *ExternalDispatchCtx,
+    args_json: []const u8,
+    out: *mem_mod.BoundedOutput,
+) !tools.ExternalHandle {
+    const self = ctx.session;
+    const l2 = ctx.l2;
+
+    if (!getMcpEnabled(self)) {
+        out.append("[MCP_DISABLED] MCP is disabled (set mcp.enabled=true in trusted global config).");
+        return .{ .status = .completed, .is_error = true };
+    }
+
+    const parsed = std.json.parseFromSlice(std.json.Value, l2, args_json, .{ .ignore_unknown_fields = true }) catch {
+        out.append("[MALFORMED_TOOL_CALL tool=\"mcp_search\"] Invalid JSON arguments.");
+        return .{ .status = .completed, .is_error = true };
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) {
+        out.append("[MALFORMED_TOOL_CALL tool=\"mcp_search\"] Arguments must be a JSON object.");
+        return .{ .status = .completed, .is_error = true };
+    }
+    const obj = parsed.value.object;
+    const query: []const u8 = if (obj.get("query")) |qv| (if (qv == .string) qv.string else "") else "";
+    const server_filter: ?[]const u8 = if (obj.get("server")) |sv| (if (sv == .string and sv.string.len > 0) sv.string else null) else null;
+    const do_refresh: bool = if (obj.get("refresh")) |rv| (if (rv == .bool) rv.bool else false) else false;
+
+    self.mcp_mutex.lockUncancelable(self.io);
+    defer self.mcp_mutex.unlock(self.io);
+
+    ensureSessionMcpLoadedLocked(self);
+    const mgr = self.mcp orelse {
+        const reason = if (self.mcp_load_error.len > 0) self.mcp_load_error else "UntrustedConfigRoot";
+        const msg = try l2.print("[MCP_UNAVAILABLE] Trusted MCP registry unavailable ({s}).", .{reason});
+        out.append(msg);
+        return .{ .status = .completed, .is_error = true };
+    };
+
+    if (server_filter) |sid| {
+        if (mgr.registry.findServer(sid) == null) {
+            const msg = try l2.print("[MCP_SERVER_NOT_FOUND] MCP server '{s}' is not registered in trusted mcp.json.", .{sid});
+            out.append(msg);
+            return .{ .status = .completed, .is_error = true };
+        }
+    }
+
+    var refresh_errors: std.ArrayList([]const u8) = .empty;
+    if (do_refresh) {
+        if (server_filter) |sid| {
+            var rres = mgr.refreshServerManifest(self.io, l2, sid, &self.interrupted) catch |err| {
+                const msg = try l2.print("[MCP_REFRESH_FAILED] Failed to refresh MCP server '{s}': {s}", .{ sid, @errorName(err) });
+                out.append(msg);
+                return .{ .status = .completed, .is_error = true };
+            };
+            rres.deinit(l2);
+        } else {
+            for (mgr.registry.servers.items) |*srv| {
+                if (!srv.enabled) continue;
+                var rres = mgr.refreshServerManifest(self.io, l2, srv.id, &self.interrupted) catch |err| {
+                    try refresh_errors.append(l2, try l2.print("{s}: {s}", .{ srv.id, @errorName(err) }));
+                    continue;
+                };
+                rres.deinit(l2);
+            }
+        }
+    }
+
+    var report = try mgr.searchCachedToolsFiltered(self.io, l2, query, server_filter, 20);
+    defer report.deinit(l2);
+
+    var w: std.Io.Writer.Allocating = .init(l2);
+    defer w.deinit();
+    try w.writer.writeAll("{\"query\":");
+    try std.json.Stringify.encodeJsonString(query, .{}, &w.writer);
+    try w.writer.print(",\"refreshed\":{},\"truncated\":{},\"hits\":[", .{ do_refresh, report.truncated });
+    for (report.hits, 0..) |hit, idx| {
+        if (idx > 0) try w.writer.writeByte(',');
+        try w.writer.writeAll("{\"server\":");
+        try std.json.Stringify.encodeJsonString(hit.server_id, .{}, &w.writer);
+        try w.writer.writeAll(",\"tool\":");
+        try std.json.Stringify.encodeJsonString(hit.tool_name, .{}, &w.writer);
+        try w.writer.writeAll(",\"description\":");
+        try std.json.Stringify.encodeJsonString(hit.description, .{}, &w.writer);
+        try w.writer.print(",\"schema_hash\":\"{s}\",\"input_schema\":", .{&hit.schema_hash});
+        if (hit.input_schema_json.len > 0) {
+            try w.writer.writeAll(hit.input_schema_json);
+        } else {
+            try w.writer.writeAll("{}");
+        }
+        try w.writer.writeByte('}');
+    }
+    try w.writer.writeAll("],\"servers\":[");
+    for (report.servers, 0..) |srv, idx| {
+        if (idx > 0) try w.writer.writeByte(',');
+        try w.writer.writeAll("{\"server\":");
+        try std.json.Stringify.encodeJsonString(srv.server_id, .{}, &w.writer);
+        try w.writer.print(",\"needs_discovery\":{},\"cached_tools\":{d}}}", .{ srv.needs_discovery, srv.cached_tool_count });
+    }
+    try w.writer.writeByte(']');
+    if (refresh_errors.items.len > 0) {
+        try w.writer.writeAll(",\"refresh_errors\":[");
+        for (refresh_errors.items, 0..) |re, idx| {
+            if (idx > 0) try w.writer.writeByte(',');
+            try std.json.Stringify.encodeJsonString(re, .{}, &w.writer);
+        }
+        try w.writer.writeByte(']');
+    }
+    try w.writer.writeByte('}');
+
+    out.append(w.written());
+    return .{
+        .status = .completed,
+        .is_error = false,
+        .output_truncated = report.truncated or out.truncated,
+    };
+}
+
+fn executeMcpCallTool(
+    ctx: *ExternalDispatchCtx,
+    args_json: []const u8,
+    out: *mem_mod.BoundedOutput,
+) !tools.ExternalHandle {
+    const self = ctx.session;
+    const l2 = ctx.l2;
+
+    var parsed = (try parseMcpCallArgsAlloc(l2, args_json)) orelse {
+        out.append("[MALFORMED_TOOL_CALL tool=\"mcp_call\"] Invalid arguments.");
+        return .{ .status = .completed, .is_error = true };
+    };
+    defer parsed.deinit(l2);
+
+    self.mcp_mutex.lockUncancelable(self.io);
+    defer self.mcp_mutex.unlock(self.io);
+
+    const mgr = self.mcp orelse {
+        out.append("[MCP_UNAVAILABLE] Trusted MCP registry unavailable.");
+        return .{ .status = .completed, .is_error = true };
+    };
+
+    var call_res = try mgr.callTool(
+        self.io,
+        l2,
+        parsed.server,
+        parsed.tool,
+        parsed.arguments_json,
+        parsed.schema_hash,
+        &self.interrupted,
+    );
+    defer call_res.deinit(l2);
+
+    if (call_res.schema_mismatch) {
+        ctx.saw_schema_drift = true;
+        ctx.drift_server_id = try l2.dupe(u8, parsed.server);
+    }
+    if (call_res.list_changed_observed) {
+        ctx.saw_list_changed = true;
+        ctx.list_changed_server_id = try l2.dupe(u8, parsed.server);
+    }
+
+    switch (call_res.outcome) {
+        .known_ok => {
+            out.append(call_res.content);
+            return .{
+                .id = call_res.generation,
+                .status = .completed,
+                .is_error = false,
+                .output_truncated = out.truncated,
+                .outcome_unknown = false,
+            };
+        },
+        .known_tool_error => {
+            if (call_res.rpc_error_code) |code| {
+                const msg = try l2.print("[MCP_TOOL_ERROR code={d}] {s}", .{ code, call_res.content });
+                out.append(msg);
+            } else {
+                const msg = try l2.print("[MCP_TOOL_ERROR] {s}", .{call_res.content});
+                out.append(msg);
+            }
+            return .{
+                .id = call_res.generation,
+                .status = .completed,
+                .is_error = true,
+                .output_truncated = out.truncated,
+                .outcome_unknown = false,
+            };
+        },
+        .not_started_error => {
+            const prefix: []const u8 = if (call_res.schema_mismatch) "[MCP_SCHEMA_MISMATCH]" else "[MCP_NOT_STARTED]";
+            const msg = try l2.print("{s} {s}", .{ prefix, call_res.content });
+            out.append(msg);
+            return .{
+                .id = call_res.generation,
+                .status = .completed,
+                .is_error = true,
+                .output_truncated = out.truncated,
+                .outcome_unknown = false,
+            };
+        },
+        .ambiguous_unknown => {
+            const msg = try l2.print(
+                "[MCP_OUTCOME_UNKNOWN] {s} Side-effecting tools are now blocked until reconciled; do NOT automatically retry.",
+                .{call_res.content},
+            );
+            out.append(msg);
+            return .{
+                .id = call_res.generation,
+                .status = .completed,
+                .is_error = true,
+                .output_truncated = out.truncated,
+                .outcome_unknown = true,
+            };
+        },
+    }
+}
+
+fn makeOutcomeUnknownPayload(
+    alloc: std.mem.Allocator,
+    name: []const u8,
+    args_summary: []const u8,
+    content: []const u8,
+) ![]u8 {
+    var w: std.Io.Writer.Allocating = .init(alloc);
+    errdefer w.deinit();
+    try w.writer.writeAll("{\"outcome\":\"unknown\",\"read_only\":false,\"name\":");
+    try std.json.Stringify.encodeJsonString(name, .{}, &w.writer);
+    if (args_summary.len > 0) {
+        try w.writer.writeAll(",\"args_summary\":");
+        try std.json.Stringify.encodeJsonString(args_summary, .{}, &w.writer);
+    }
+    try w.writer.writeAll(",\"is_error\":true,\"content\":");
+    try std.json.Stringify.encodeJsonString(clampUtf8Bytes(content, 8192), .{}, &w.writer);
+    try w.writer.writeByte('}');
+    return w.toOwnedSlice();
+}
+
+fn recordLiveUnknownCall(self: *Session, turn_id: u64, step_idx: u32, call_id: []const u8) !void {
+    const l0 = self.allocs.l0;
+    {
+        self.history_mutex.lockUncancelable(self.io);
+        defer self.history_mutex.unlock(self.io);
+        var exists = false;
+        for (self.unknown_calls.items) |cid| {
+            if (std.mem.eql(u8, cid, call_id)) {
+                exists = true;
+                break;
+            }
+        }
+        if (!exists) {
+            try self.unknown_calls.append(l0, try l0.dupe(u8, call_id));
+        }
+    }
+    var meta_exists = false;
+    for (self.unknown_meta.items) |m| {
+        if (m.branch_generation == self.branch_generation and std.mem.eql(u8, m.call_id, call_id)) {
+            meta_exists = true;
+            break;
+        }
+    }
+    if (!meta_exists) {
+        try self.unknown_meta.append(l0, .{
+            .branch_generation = self.branch_generation,
+            .turn_id = turn_id,
+            .step_idx = step_idx,
+            .call_id = try l0.dupe(u8, call_id),
+        });
+    }
+}
 
 test "Session create computes deterministic dual-layer L0 prefix, SHA256 lock detects drift, and supports rewind" {
     const io = std.testing.io;
@@ -10860,4 +11911,915 @@ test "global deny overrides full_access, rule hook ask gates auto, and SandboxUn
         // Enforcement MUST stay .auto (never globally weakened)
         try std.testing.expectEqual(ext_mod.SandboxEnforcement.auto, ext2.config.sandbox_enforcement);
     }
+}
+
+// ──────────────── MCP Runtime Wiring E2E Tests (test/mcp_fake_server.py) ────────────────
+
+fn agentTestFindPython3Alloc(alloc: std.mem.Allocator, io: std.Io) ![]u8 {
+    const candidates = [_][]const u8{
+        "/usr/bin/python3",
+        "/usr/local/bin/python3",
+        "/opt/homebrew/bin/python3",
+        "/bin/python3",
+    };
+    for (candidates) |p| {
+        if (ext_mod.resolveMcpExecutableAlloc(alloc, io, p, &.{})) |resolved| {
+            return resolved;
+        } else |_| {}
+    }
+    return error.Python3NotFound;
+}
+
+fn agentTestFakeMcpServerPathAlloc(alloc: std.mem.Allocator, io: std.Io) ![]u8 {
+    const real_z = try std.Io.Dir.cwd().realPathFileAlloc(io, "test/mcp_fake_server.py", alloc);
+    defer alloc.free(real_z);
+    return alloc.dupe(u8, real_z);
+}
+
+fn agentTestMakeTrustedGlobalDirAlloc(alloc: std.mem.Allocator, io: std.Io, tmp: *std.testing.TmpDir, sub: []const u8) ![]u8 {
+    try tmp.dir.createDirPath(io, sub);
+    const real_z = try tmp.dir.realPathFileAlloc(io, sub, alloc);
+    defer alloc.free(real_z);
+    const owned = try alloc.dupe(u8, real_z);
+    errdefer alloc.free(owned);
+    var d = try std.Io.Dir.openDirAbsolute(io, owned, .{ .iterate = true });
+    defer d.close(io);
+    try d.setPermissions(io, .fromMode(0o700));
+    return owned;
+}
+
+fn agentTestWrite0600File(io: std.Io, abs_path: []const u8, data: []const u8) !void {
+    const f = try std.Io.Dir.createFileAbsolute(io, abs_path, .{ .truncate = true, .permissions = .fromMode(0o600) });
+    defer f.close(io);
+    try f.writeStreamingAll(io, data);
+    try f.setPermissions(io, .fromMode(0o600));
+}
+
+fn agentTestReadHttpBodyAlloc(io: std.Io, alloc: std.mem.Allocator, stream: std.Io.net.Stream) ![]u8 {
+    var rbuf: [8192]u8 = undefined;
+    var r = stream.reader(io, &rbuf);
+    var clen: usize = 0;
+    while (try r.interface.takeDelimiter('\n')) |raw| {
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        if (line.len == 0) break;
+        if (std.ascii.startsWithIgnoreCase(line, "Content-Length:")) {
+            clen = std.fmt.parseInt(usize, std.mem.trim(u8, line["Content-Length:".len..], " \t"), 10) catch 0;
+        }
+    }
+    if (clen == 0) return alloc.dupe(u8, "");
+    const body = try alloc.alloc(u8, clen);
+    errdefer alloc.free(body);
+    try r.interface.readSliceAll(body);
+    return body;
+}
+
+fn agentTestWriteSseToolCall(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    stream: std.Io.net.Stream,
+    call_id: []const u8,
+    tool_name: []const u8,
+    args_json: []const u8,
+) !void {
+    var sse_w: std.Io.Writer.Allocating = .init(alloc);
+    defer sse_w.deinit();
+    try sse_w.writer.writeAll("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":");
+    try std.json.Stringify.encodeJsonString(call_id, .{}, &sse_w.writer);
+    try sse_w.writer.writeAll(",\"function\":{\"name\":");
+    try std.json.Stringify.encodeJsonString(tool_name, .{}, &sse_w.writer);
+    try sse_w.writer.writeAll(",\"arguments\":");
+    try std.json.Stringify.encodeJsonString(args_json, .{}, &sse_w.writer);
+    try sse_w.writer.writeAll("}}]}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n");
+
+    const sse = sse_w.written();
+    var wbuf: [4096]u8 = undefined;
+    var w = stream.writer(io, &wbuf);
+    try w.interface.print(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+        .{ sse.len, sse },
+    );
+    try w.interface.flush();
+}
+
+fn agentTestWriteSseStop(io: std.Io, stream: std.Io.net.Stream, text: []const u8) !void {
+    var wbuf: [4096]u8 = undefined;
+    var w = stream.writer(io, &wbuf);
+    var sse_buf: [1024]u8 = undefined;
+    const sse = std.fmt.bufPrint(
+        &sse_buf,
+        "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{s}\"}}}}]}}\n\ndata: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n",
+        .{text},
+    ) catch unreachable;
+    try w.interface.print(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+        .{ sse.len, sse },
+    );
+    try w.interface.flush();
+}
+
+fn agentTestExtractSchemaHashForEcho(body: []const u8) ?[64]u8 {
+    // Request body contains JSON-encoded tool result string with escaped \"schema_hash\":\"<64 hex>\"
+    const needle = "\\\"schema_hash\\\":\\\"";
+    const pos = std.mem.indexOf(u8, body, needle) orelse return null;
+    const start = pos + needle.len;
+    if (start + 64 > body.len) return null;
+    var out: [64]u8 = undefined;
+    @memcpy(&out, body[start .. start + 64]);
+    return out;
+}
+
+test "MCP runtime E2E: frozen L0 tools_json, disk cache 0-spawn search, mcp_call, stale hash rejection, and --no-save WAL gate" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const py = try agentTestFindPython3Alloc(gpa, io);
+    defer gpa.free(py);
+    const fake_script = try agentTestFakeMcpServerPathAlloc(gpa, io);
+    defer gpa.free(fake_script);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const gdir = try agentTestMakeTrustedGlobalDirAlloc(gpa, io, &tmp, "g_e2e_1");
+    defer gpa.free(gdir);
+    const gdir_empty = try agentTestMakeTrustedGlobalDirAlloc(gpa, io, &tmp, "g_e2e_empty");
+    defer gpa.free(gdir_empty);
+    const tmp_path = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(tmp_path);
+
+    const cfg_path = try std.fs.path.join(gpa, &.{ gdir, "config.json" });
+    defer gpa.free(cfg_path);
+    try agentTestWrite0600File(io, cfg_path, "{\"mcp\":{\"enabled\":true}}");
+
+    const mcp_path = try std.fs.path.join(gpa, &.{ gdir, "mcp.json" });
+    defer gpa.free(mcp_path);
+    {
+        var mw: std.Io.Writer.Allocating = .init(gpa);
+        defer mw.deinit();
+        try mw.writer.writeAll("{\"mcpServers\":{\"fake\":{\"command\":");
+        try std.json.Stringify.encodeJsonString(py, .{}, &mw.writer);
+        try mw.writer.writeAll(",\"args\":[");
+        try std.json.Stringify.encodeJsonString(fake_script, .{}, &mw.writer);
+        try mw.writer.writeAll(",\"--mode\",\"normal\"],\"enabled\":true,\"timeout_ms\":10000}}}");
+        try agentTestWrite0600File(io, mcp_path, mw.written());
+    }
+
+    // 1. Verify frozen L0 tools_json contains ONLY the 2 static MCP meta-tools and is byte-identical across 0 vs N servers!
+    const allocs = mem_mod.Allocators.init(gpa);
+    {
+        var ext_empty = try ext_mod.ExtManager.load(gpa, io, tmp_path, .{ .global_dir = gdir_empty });
+        defer ext_empty.deinit();
+        var reg_empty = try tools.Registry.init(gpa, false);
+        defer reg_empty.deinit();
+        const s_empty = try Session.create(&allocs, io, .{}, &ext_empty, &reg_empty);
+        defer s_empty.deinit();
+
+        var ext_with = try ext_mod.ExtManager.load(gpa, io, tmp_path, .{ .global_dir = gdir });
+        defer ext_with.deinit();
+        var reg_with = try tools.Registry.init(gpa, false);
+        defer reg_with.deinit();
+        const s_with = try Session.create(&allocs, io, .{}, &ext_with, &reg_with);
+        defer s_with.deinit();
+
+        try std.testing.expectEqualStrings(s_empty.l0_tools_json, s_with.l0_tools_json);
+        try std.testing.expect(std.mem.indexOf(u8, s_with.l0_tools_json, "\"name\":\"mcp_search\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, s_with.l0_tools_json, "\"name\":\"mcp_call\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, s_with.l0_tools_json, "fake") == null);
+    }
+
+    // 2. Session 1: search(refresh=false, 0 spawns) -> search(refresh=true, populates 0600 disk cache) -> mcp_call(echo) succeeds + WAL recorded
+    const wal1 = try std.fs.path.join(gpa, &.{ tmp_path, "mcp_e2e_1.wal" });
+    defer gpa.free(wal1);
+
+    const listen1 = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var srv1 = try listen1.listen(io, .{ .reuse_address = true });
+    defer srv1.deinit(io);
+    const ep1 = try gpa.print("http://127.0.0.1:{d}/v1", .{srv1.socket.address.getPort()});
+    defer gpa.free(ep1);
+
+    const Mock1 = struct {
+        io: std.Io,
+        gpa: std.mem.Allocator,
+        server: std.Io.net.Server,
+        saw_needs_disc: bool = false,
+        saw_echo_result: bool = false,
+        captured_hash: ?[64]u8 = null,
+
+        fn run(self: *@This()) void {
+            // Step 0: mcp_search(refresh=false) -> cold cache needs_discovery
+            {
+                const st = self.server.accept(self.io) catch return;
+                defer st.close(self.io);
+                const b = agentTestReadHttpBodyAlloc(self.io, self.gpa, st) catch return;
+                defer self.gpa.free(b);
+                agentTestWriteSseToolCall(self.io, self.gpa, st, "s1", "mcp_search", "{\"query\":\"echo\"}") catch return;
+            }
+            // Step 1: verify needs_discovery=true, then mcp_search(server="fake", refresh=true)
+            {
+                const st = self.server.accept(self.io) catch return;
+                defer st.close(self.io);
+                const b = agentTestReadHttpBodyAlloc(self.io, self.gpa, st) catch return;
+                defer self.gpa.free(b);
+                if (std.mem.indexOf(u8, b, "needs_discovery") != null and std.mem.indexOf(u8, b, "true") != null) {
+                    self.saw_needs_disc = true;
+                }
+                agentTestWriteSseToolCall(self.io, self.gpa, st, "s2", "mcp_search", "{\"query\":\"echo\",\"server\":\"fake\",\"refresh\":true}") catch return;
+            }
+            // Step 2: extract real schema_hash, call mcp_call(fake.echo)
+            {
+                const st = self.server.accept(self.io) catch return;
+                defer st.close(self.io);
+                const b = agentTestReadHttpBodyAlloc(self.io, self.gpa, st) catch return;
+                defer self.gpa.free(b);
+                self.captured_hash = agentTestExtractSchemaHashForEcho(b);
+                if (self.captured_hash) |h| {
+                    const call_args = self.gpa.print(
+                        "{{\"server\":\"fake\",\"tool\":\"echo\",\"arguments\":{{\"message\":\"hello-zbit-mcp\"}},\"schema_hash\":\"{s}\"}}",
+                        .{&h},
+                    ) catch return;
+                    defer self.gpa.free(call_args);
+                    agentTestWriteSseToolCall(self.io, self.gpa, st, "c1", "mcp_call", call_args) catch return;
+                } else {
+                    agentTestWriteSseStop(self.io, st, "missing_hash") catch return;
+                    return;
+                }
+            }
+            // Step 3: verify echo:hello-zbit-mcp returned
+            {
+                const st = self.server.accept(self.io) catch return;
+                defer st.close(self.io);
+                const b = agentTestReadHttpBodyAlloc(self.io, self.gpa, st) catch return;
+                defer self.gpa.free(b);
+                if (std.mem.indexOf(u8, b, "echo:hello-zbit-mcp") != null) {
+                    self.saw_echo_result = true;
+                }
+                agentTestWriteSseStop(self.io, st, "done1") catch return;
+            }
+        }
+    };
+
+    var ext1 = try ext_mod.ExtManager.load(gpa, io, tmp_path, .{
+        .global_dir = gdir,
+        .permission_mode = .full_access,
+    });
+    defer ext1.deinit();
+    var reg1 = try tools.Registry.init(gpa, false);
+    defer reg1.deinit();
+    const sess1 = try Session.create(&allocs, io, .{
+        .endpoint_url = ep1,
+        .wal_path = wal1,
+        .interactive_mode = false,
+    }, &ext1, &reg1);
+    defer sess1.deinit();
+
+    var mock1: Mock1 = .{ .io = io, .gpa = gpa, .server = srv1 };
+    var g1: std.Io.Group = .init;
+    try g1.concurrent(io, Mock1.run, .{&mock1});
+    try sess1.pushCommand(.{ .send_turn = .{ .client_op_id = "op1", .prompt = "discover and echo" } });
+    try sess1.pushCommand(.close);
+    try sess1.run();
+    try g1.await(io);
+
+    try std.testing.expect(mock1.saw_needs_disc);
+    try std.testing.expect(mock1.captured_hash != null);
+    try std.testing.expect(mock1.saw_echo_result);
+    try std.testing.expectEqual(@as(u64, 1), sess1.mcpTotalSpawns());
+    try std.testing.expect(!sess1.hasUnknownCalls());
+
+    // Verify WAL recorded both tool_dispatched and tool_committed for c1
+    {
+        const recs = try store.WalReader.init(wal1).replayRange(io, gpa, 1, std.math.maxInt(usize));
+        defer store.WalReader.freeReplay(gpa, recs);
+        var saw_disp = false;
+        var saw_comm = false;
+        for (recs) |r| {
+            if (std.mem.eql(u8, r.call_id, "c1")) {
+                if (r.kind == .tool_dispatched) saw_disp = true;
+                if (r.kind == .tool_committed and std.mem.indexOf(u8, r.payload_json, "echo:hello-zbit-mcp") != null) saw_comm = true;
+            }
+        }
+        try std.testing.expect(saw_disp);
+        try std.testing.expect(saw_comm);
+    }
+
+    // 3. Cold-start Session 2: mcp_search(refresh=false) hits 0600 disk cache with 0 spawns,
+    //    AND stale schema_hash mcp_call is rejected BEFORE spawn (still 0 spawns!)
+    const wal2 = try std.fs.path.join(gpa, &.{ tmp_path, "mcp_e2e_2.wal" });
+    defer gpa.free(wal2);
+    const listen2 = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var srv2 = try listen2.listen(io, .{ .reuse_address = true });
+    defer srv2.deinit(io);
+    const ep2 = try gpa.print("http://127.0.0.1:{d}/v1", .{srv2.socket.address.getPort()});
+    defer gpa.free(ep2);
+
+    const Mock2 = struct {
+        io: std.Io,
+        gpa: std.mem.Allocator,
+        server: std.Io.net.Server,
+        expected_hash: [64]u8,
+        saw_cached_hash: bool = false,
+        saw_stale_rejection: bool = false,
+
+        fn run(self: *@This()) void {
+            {
+                const st = self.server.accept(self.io) catch return;
+                defer st.close(self.io);
+                const b = agentTestReadHttpBodyAlloc(self.io, self.gpa, st) catch return;
+                defer self.gpa.free(b);
+                agentTestWriteSseToolCall(self.io, self.gpa, st, "s_cold", "mcp_search", "{\"query\":\"echo\"}") catch return;
+            }
+            {
+                const st = self.server.accept(self.io) catch return;
+                defer st.close(self.io);
+                const b = agentTestReadHttpBodyAlloc(self.io, self.gpa, st) catch return;
+                defer self.gpa.free(b);
+                if (std.mem.indexOf(u8, b, &self.expected_hash) != null) {
+                    self.saw_cached_hash = true;
+                }
+                const stale_args = "{\"server\":\"fake\",\"tool\":\"echo\",\"arguments\":{\"message\":\"x\"},\"schema_hash\":\"0000000000000000000000000000000000000000000000000000000000000000\"}";
+                agentTestWriteSseToolCall(self.io, self.gpa, st, "c_stale", "mcp_call", stale_args) catch return;
+            }
+            {
+                const st = self.server.accept(self.io) catch return;
+                defer st.close(self.io);
+                const b = agentTestReadHttpBodyAlloc(self.io, self.gpa, st) catch return;
+                defer self.gpa.free(b);
+                if (std.mem.indexOf(u8, b, "MCP_SCHEMA_MISMATCH") != null) {
+                    self.saw_stale_rejection = true;
+                }
+                agentTestWriteSseStop(self.io, st, "done2") catch return;
+            }
+        }
+    };
+
+    var ext2 = try ext_mod.ExtManager.load(gpa, io, tmp_path, .{
+        .global_dir = gdir,
+        .permission_mode = .full_access,
+    });
+    defer ext2.deinit();
+    var reg2 = try tools.Registry.init(gpa, false);
+    defer reg2.deinit();
+    const sess2 = try Session.create(&allocs, io, .{
+        .endpoint_url = ep2,
+        .wal_path = wal2,
+        .interactive_mode = false,
+    }, &ext2, &reg2);
+    defer sess2.deinit();
+
+    var mock2: Mock2 = .{ .io = io, .gpa = gpa, .server = srv2, .expected_hash = mock1.captured_hash.? };
+    var g2: std.Io.Group = .init;
+    try g2.concurrent(io, Mock2.run, .{&mock2});
+    try sess2.pushCommand(.{ .send_turn = .{ .client_op_id = "op2", .prompt = "cold search and stale call" } });
+    try sess2.pushCommand(.close);
+    try sess2.run();
+    try g2.await(io);
+
+    try std.testing.expect(mock2.saw_cached_hash);
+    try std.testing.expect(mock2.saw_stale_rejection);
+    try std.testing.expectEqual(@as(u64, 0), sess2.mcpTotalSpawns());
+
+    // 4. --no-save (wal_path == "") refuses side-effecting mcp_call even with valid schema_hash (0 spawns)
+    var ext3 = try ext_mod.ExtManager.load(gpa, io, tmp_path, .{
+        .global_dir = gdir,
+        .permission_mode = .full_access,
+    });
+    defer ext3.deinit();
+    var reg3 = try tools.Registry.init(gpa, false);
+    defer reg3.deinit();
+    const sess3 = try Session.create(&allocs, io, .{
+        .wal_path = "",
+        .interactive_mode = false,
+    }, &ext3, &reg3);
+    defer sess3.deinit();
+
+    const valid_args = try gpa.print(
+        "{{\"server\":\"fake\",\"tool\":\"echo\",\"arguments\":{{\"message\":\"x\"}},\"schema_hash\":\"{s}\"}}",
+        .{&mock1.captured_hash.?},
+    );
+    defer gpa.free(valid_args);
+    const wal_rej = try validateMcpCallPreDispatch(sess3, gpa, valid_args);
+    defer if (wal_rej) |r| gpa.free(r);
+    try std.testing.expect(wal_rej != null);
+    try std.testing.expect(std.mem.indexOf(u8, wal_rej.?, "WAL_REQUIRED") != null);
+    try std.testing.expectEqual(@as(u64, 0), sess3.mcpTotalSpawns());
+}
+
+test "MCP runtime E2E: approval gating ignores readOnlyHint=true, enforces global deny in full_access, and enforces Trust Gate" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const py = try agentTestFindPython3Alloc(gpa, io);
+    defer gpa.free(py);
+    const fake_script = try agentTestFakeMcpServerPathAlloc(gpa, io);
+    defer gpa.free(fake_script);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const gdir = try agentTestMakeTrustedGlobalDirAlloc(gpa, io, &tmp, "g_e2e_auth");
+    defer gpa.free(gdir);
+    const tmp_path = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(tmp_path);
+
+    const cfg_path = try std.fs.path.join(gpa, &.{ gdir, "config.json" });
+    defer gpa.free(cfg_path);
+    try agentTestWrite0600File(io, cfg_path, "{\"mcp\":{\"enabled\":true}}");
+
+    const mcp_path = try std.fs.path.join(gpa, &.{ gdir, "mcp.json" });
+    defer gpa.free(mcp_path);
+    {
+        var mw: std.Io.Writer.Allocating = .init(gpa);
+        defer mw.deinit();
+        try mw.writer.writeAll("{\"mcpServers\":{\"fake\":{\"command\":");
+        try std.json.Stringify.encodeJsonString(py, .{}, &mw.writer);
+        try mw.writer.writeAll(",\"args\":[");
+        try std.json.Stringify.encodeJsonString(fake_script, .{}, &mw.writer);
+        try mw.writer.writeAll(",\"--mode\",\"normal\"],\"enabled\":true,\"timeout_ms\":10000}}}");
+        try agentTestWrite0600File(io, mcp_path, mw.written());
+    }
+
+    // Warm 0600 disk cache via McpManager so echo (which sets annotations.readOnlyHint=true) is cached
+    var echo_hash: [64]u8 = undefined;
+    {
+        const reg_w = try ext_mod.McpRegistry.loadFromTrustedDir(gpa, io, gdir, &.{});
+        var mgr_w = try ext_mod.McpManager.init(gpa, io, reg_w, &.{}, .{});
+        defer mgr_w.deinit();
+        var rr = try mgr_w.refreshServerManifest(io, gpa, "fake", null);
+        rr.deinit(gpa);
+        const cm = mgr_w.getCachedManifest(io, "fake").?;
+        echo_hash = cm.findTool("echo").?.schema_hash;
+    }
+
+    const valid_call_args = try gpa.print(
+        "{{\"server\":\"fake\",\"tool\":\"echo\",\"arguments\":{{\"message\":\"gated\"}},\"schema_hash\":\"{s}\"}}",
+        .{&echo_hash},
+    );
+    defer gpa.free(valid_call_args);
+
+    const allocs = mem_mod.Allocators.init(gpa);
+
+    // 1. In `auto` mode (non-interactive), `mcp_call` on fake.echo (with readOnlyHint=true!) MUST require approval -> DENIED with 0 spawns
+    {
+        const wal_auto = try std.fs.path.join(gpa, &.{ tmp_path, "mcp_auto.wal" });
+        defer gpa.free(wal_auto);
+        const listen = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        var srv = try listen.listen(io, .{ .reuse_address = true });
+        defer srv.deinit(io);
+        const ep = try gpa.print("http://127.0.0.1:{d}/v1", .{srv.socket.address.getPort()});
+        defer gpa.free(ep);
+
+        const AutoMock = struct {
+            io: std.Io,
+            gpa: std.mem.Allocator,
+            server: std.Io.net.Server,
+            args: []const u8,
+            saw_denied: bool = false,
+            fn run(self: *@This()) void {
+                {
+                    const st = self.server.accept(self.io) catch return;
+                    defer st.close(self.io);
+                    const b = agentTestReadHttpBodyAlloc(self.io, self.gpa, st) catch return;
+                    defer self.gpa.free(b);
+                    agentTestWriteSseToolCall(self.io, self.gpa, st, "c_auto", "mcp_call", self.args) catch return;
+                }
+                {
+                    const st = self.server.accept(self.io) catch return;
+                    defer st.close(self.io);
+                    const b = agentTestReadHttpBodyAlloc(self.io, self.gpa, st) catch return;
+                    defer self.gpa.free(b);
+                    if (std.mem.indexOf(u8, b, "POLICY_DENIED") != null) self.saw_denied = true;
+                    agentTestWriteSseStop(self.io, st, "blocked_auto") catch return;
+                }
+            }
+        };
+
+        var ext = try ext_mod.ExtManager.load(gpa, io, tmp_path, .{ .global_dir = gdir, .permission_mode = .auto });
+        defer ext.deinit();
+        var reg = try tools.Registry.init(gpa, false);
+        defer reg.deinit();
+        const sess = try Session.create(&allocs, io, .{
+            .endpoint_url = ep,
+            .wal_path = wal_auto,
+            .interactive_mode = false,
+        }, &ext, &reg);
+        defer sess.deinit();
+
+        var mock: AutoMock = .{ .io = io, .gpa = gpa, .server = srv, .args = valid_call_args };
+        var grp: std.Io.Group = .init;
+        try grp.concurrent(io, AutoMock.run, .{&mock});
+        try sess.pushCommand(.{ .send_turn = .{ .client_op_id = "op_auto", .prompt = "call echo" } });
+        try sess.pushCommand(.close);
+        try sess.run();
+        try grp.await(io);
+
+        try std.testing.expect(mock.saw_denied);
+        try std.testing.expectEqual(@as(u64, 0), sess.mcpTotalSpawns());
+    }
+
+    // 2. In `ask` mode (interactive), `mcp_call` emits `approval_required` (is_escalation=true) and runs once approved
+    {
+        const wal_ask = try std.fs.path.join(gpa, &.{ tmp_path, "mcp_ask.wal" });
+        defer gpa.free(wal_ask);
+        const listen = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        var srv = try listen.listen(io, .{ .reuse_address = true });
+        defer srv.deinit(io);
+        const ep = try gpa.print("http://127.0.0.1:{d}/v1", .{srv.socket.address.getPort()});
+        defer gpa.free(ep);
+
+        const AskMock = struct {
+            io: std.Io,
+            gpa: std.mem.Allocator,
+            server: std.Io.net.Server,
+            args: []const u8,
+            saw_ok: bool = false,
+            fn run(self: *@This()) void {
+                {
+                    const st = self.server.accept(self.io) catch return;
+                    defer st.close(self.io);
+                    const b = agentTestReadHttpBodyAlloc(self.io, self.gpa, st) catch return;
+                    defer self.gpa.free(b);
+                    agentTestWriteSseToolCall(self.io, self.gpa, st, "c_ask", "mcp_call", self.args) catch return;
+                }
+                {
+                    const st = self.server.accept(self.io) catch return;
+                    defer st.close(self.io);
+                    const b = agentTestReadHttpBodyAlloc(self.io, self.gpa, st) catch return;
+                    defer self.gpa.free(b);
+                    if (std.mem.indexOf(u8, b, "echo:gated") != null) self.saw_ok = true;
+                    agentTestWriteSseStop(self.io, st, "ok_ask") catch return;
+                }
+            }
+        };
+
+        var ext = try ext_mod.ExtManager.load(gpa, io, tmp_path, .{ .global_dir = gdir, .permission_mode = .ask });
+        defer ext.deinit();
+        var reg = try tools.Registry.init(gpa, false);
+        defer reg.deinit();
+        const sess = try Session.create(&allocs, io, .{
+            .endpoint_url = ep,
+            .wal_path = wal_ask,
+            .interactive_mode = true,
+        }, &ext, &reg);
+        defer sess.deinit();
+
+        const Approver = struct {
+            io: std.Io,
+            sess: *Session,
+            saw_escalation: bool = false,
+            fn run(self: *@This()) void {
+                var loops: usize = 0;
+                while (loops < 400) : (loops += 1) {
+                    while (self.sess.pollEvent()) |ev| {
+                        defer self.sess.freeEvent(ev);
+                        if (ev.payload == .approval_required) {
+                            self.saw_escalation = ev.payload.approval_required.is_escalation;
+                            _ = self.sess.resolveApproval(ev.payload.approval_required.approval_id, .approved_once, "") catch {};
+                            return;
+                        }
+                        if (ev.payload == .done) return;
+                    }
+                    self.io.sleep(std.Io.Duration.fromMilliseconds(10), .awake) catch {};
+                }
+            }
+        };
+
+        var mock: AskMock = .{ .io = io, .gpa = gpa, .server = srv, .args = valid_call_args };
+        var approver: Approver = .{ .io = io, .sess = sess };
+        var grp: std.Io.Group = .init;
+        try grp.concurrent(io, AskMock.run, .{&mock});
+        try grp.concurrent(io, Approver.run, .{&approver});
+        try sess.pushCommand(.{ .send_turn = .{ .client_op_id = "op_ask", .prompt = "call echo" } });
+        try sess.pushCommand(.close);
+        try sess.run();
+        try grp.await(io);
+
+        try std.testing.expect(approver.saw_escalation);
+        try std.testing.expect(mock.saw_ok);
+        try std.testing.expectEqual(@as(u64, 1), sess.mcpTotalSpawns());
+    }
+
+    // 3. In `full_access` mode, global `deny` targeting `mcp:fake:echo` MUST still block `mcp_call`!
+    {
+        try agentTestWrite0600File(io, cfg_path, "{\"mcp\":{\"enabled\":true},\"deny\":[\"mcp:fake:echo\"]}");
+        const wal_deny = try std.fs.path.join(gpa, &.{ tmp_path, "mcp_deny.wal" });
+        defer gpa.free(wal_deny);
+        const listen = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        var srv = try listen.listen(io, .{ .reuse_address = true });
+        defer srv.deinit(io);
+        const ep = try gpa.print("http://127.0.0.1:{d}/v1", .{srv.socket.address.getPort()});
+        defer gpa.free(ep);
+
+        const DenyMock = struct {
+            io: std.Io,
+            gpa: std.mem.Allocator,
+            server: std.Io.net.Server,
+            args: []const u8,
+            saw_global_deny: bool = false,
+            fn run(self: *@This()) void {
+                {
+                    const st = self.server.accept(self.io) catch return;
+                    defer st.close(self.io);
+                    const b = agentTestReadHttpBodyAlloc(self.io, self.gpa, st) catch return;
+                    defer self.gpa.free(b);
+                    agentTestWriteSseToolCall(self.io, self.gpa, st, "c_deny", "mcp_call", self.args) catch return;
+                }
+                {
+                    const st = self.server.accept(self.io) catch return;
+                    defer st.close(self.io);
+                    const b = agentTestReadHttpBodyAlloc(self.io, self.gpa, st) catch return;
+                    defer self.gpa.free(b);
+                    if (std.mem.indexOf(u8, b, "global deny") != null) self.saw_global_deny = true;
+                    agentTestWriteSseStop(self.io, st, "denied_global") catch return;
+                }
+            }
+        };
+
+        var ext = try ext_mod.ExtManager.load(gpa, io, tmp_path, .{ .global_dir = gdir, .permission_mode = .full_access });
+        defer ext.deinit();
+        var reg = try tools.Registry.init(gpa, false);
+        defer reg.deinit();
+        const sess = try Session.create(&allocs, io, .{
+            .endpoint_url = ep,
+            .wal_path = wal_deny,
+            .interactive_mode = false,
+        }, &ext, &reg);
+        defer sess.deinit();
+
+        var mock: DenyMock = .{ .io = io, .gpa = gpa, .server = srv, .args = valid_call_args };
+        var grp: std.Io.Group = .init;
+        try grp.concurrent(io, DenyMock.run, .{&mock});
+        try sess.pushCommand(.{ .send_turn = .{ .client_op_id = "op_deny", .prompt = "call denied echo" } });
+        try sess.pushCommand(.close);
+        try sess.run();
+        try grp.await(io);
+
+        try std.testing.expect(mock.saw_global_deny);
+        try std.testing.expectEqual(@as(u64, 0), sess.mcpTotalSpawns());
+    }
+
+    // 4. Trust Gate: group-writable 0664 mcp.json is rejected safely (session still starts, mcp status reports UnsafeConfigPermissions)
+    {
+        try agentTestWrite0600File(io, cfg_path, "{\"mcp\":{\"enabled\":true}}");
+        const f = try std.Io.Dir.openFileAbsolute(io, mcp_path, .{ .mode = .read_write });
+        defer f.close(io);
+        try f.setPermissions(io, .fromMode(0o664));
+
+        var ext = try ext_mod.ExtManager.load(gpa, io, tmp_path, .{ .global_dir = gdir, .permission_mode = .full_access });
+        defer ext.deinit();
+        var reg = try tools.Registry.init(gpa, false);
+        defer reg.deinit();
+        const sess = try Session.create(&allocs, io, .{}, &ext, &reg);
+        defer sess.deinit();
+
+        const st_json = try sess.formatMcpStatusJson(gpa);
+        defer gpa.free(st_json);
+        try std.testing.expect(std.mem.indexOf(u8, st_json, "\"loaded\":false") != null);
+        try std.testing.expect(std.mem.indexOf(u8, st_json, "UnsafeConfigPermissions") != null);
+    }
+}
+
+test "MCP runtime E2E: mid-call crash records WAL outcome_unknown and activates reconciliation fence" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const py = try agentTestFindPython3Alloc(gpa, io);
+    defer gpa.free(py);
+    const fake_script = try agentTestFakeMcpServerPathAlloc(gpa, io);
+    defer gpa.free(fake_script);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const gdir = try agentTestMakeTrustedGlobalDirAlloc(gpa, io, &tmp, "g_e2e_crash");
+    defer gpa.free(gdir);
+    const tmp_path = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(tmp_path);
+
+    const cfg_path = try std.fs.path.join(gpa, &.{ gdir, "config.json" });
+    defer gpa.free(cfg_path);
+    try agentTestWrite0600File(io, cfg_path, "{\"mcp\":{\"enabled\":true}}");
+
+    const mcp_path = try std.fs.path.join(gpa, &.{ gdir, "mcp.json" });
+    defer gpa.free(mcp_path);
+    {
+        var mw: std.Io.Writer.Allocating = .init(gpa);
+        defer mw.deinit();
+        try mw.writer.writeAll("{\"mcpServers\":{\"crasher\":{\"command\":");
+        try std.json.Stringify.encodeJsonString(py, .{}, &mw.writer);
+        try mw.writer.writeAll(",\"args\":[");
+        try std.json.Stringify.encodeJsonString(fake_script, .{}, &mw.writer);
+        try mw.writer.writeAll(",\"--mode\",\"crash_mid_call\"],\"enabled\":true,\"timeout_ms\":10000}}}");
+        try agentTestWrite0600File(io, mcp_path, mw.written());
+    }
+
+    const wal_path = try std.fs.path.join(gpa, &.{ tmp_path, "mcp_crash.wal" });
+    defer gpa.free(wal_path);
+    const listen = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var srv = try listen.listen(io, .{ .reuse_address = true });
+    defer srv.deinit(io);
+    const ep = try gpa.print("http://127.0.0.1:{d}/v1", .{srv.socket.address.getPort()});
+    defer gpa.free(ep);
+
+    const CrashMock = struct {
+        io: std.Io,
+        gpa: std.mem.Allocator,
+        server: std.Io.net.Server,
+        saw_unknown_err: bool = false,
+        saw_fence_block: bool = false,
+
+        fn run(self: *@This()) void {
+            var hash_opt: ?[64]u8 = null;
+            // Step 0: refresh manifest on crasher (initialize + tools/list succeed)
+            {
+                const st = self.server.accept(self.io) catch return;
+                defer st.close(self.io);
+                const b = agentTestReadHttpBodyAlloc(self.io, self.gpa, st) catch return;
+                defer self.gpa.free(b);
+                agentTestWriteSseToolCall(self.io, self.gpa, st, "sc1", "mcp_search", "{\"query\":\"echo\",\"server\":\"crasher\",\"refresh\":true}") catch return;
+            }
+            // Step 1: call crasher.echo -> mid-call os._exit(42) -> outcome_unknown
+            {
+                const st = self.server.accept(self.io) catch return;
+                defer st.close(self.io);
+                const b = agentTestReadHttpBodyAlloc(self.io, self.gpa, st) catch return;
+                defer self.gpa.free(b);
+                hash_opt = agentTestExtractSchemaHashForEcho(b);
+                if (hash_opt) |h| {
+                    const call_args = self.gpa.print(
+                        "{{\"server\":\"crasher\",\"tool\":\"echo\",\"arguments\":{{\"message\":\"boom\"}},\"schema_hash\":\"{s}\"}}",
+                        .{&h},
+                    ) catch return;
+                    defer self.gpa.free(call_args);
+                    agentTestWriteSseToolCall(self.io, self.gpa, st, "c_boom", "mcp_call", call_args) catch return;
+                } else {
+                    agentTestWriteSseStop(self.io, st, "no_hash") catch return;
+                    return;
+                }
+            }
+            // Step 2: verify [MCP_OUTCOME_UNKNOWN] returned, then attempt a second mcp_call (must be blocked by fence!)
+            {
+                const st = self.server.accept(self.io) catch return;
+                defer st.close(self.io);
+                const b = agentTestReadHttpBodyAlloc(self.io, self.gpa, st) catch return;
+                defer self.gpa.free(b);
+                if (std.mem.indexOf(u8, b, "MCP_OUTCOME_UNKNOWN") != null) self.saw_unknown_err = true;
+                const call_args = self.gpa.print(
+                    "{{\"server\":\"crasher\",\"tool\":\"echo\",\"arguments\":{{\"message\":\"retry\"}},\"schema_hash\":\"{s}\"}}",
+                    .{&hash_opt.?},
+                ) catch return;
+                defer self.gpa.free(call_args);
+                agentTestWriteSseToolCall(self.io, self.gpa, st, "c_blocked", "mcp_call", call_args) catch return;
+            }
+            // Step 3: verify second call was blocked by OUTCOME_UNKNOWN fence
+            {
+                const st = self.server.accept(self.io) catch return;
+                defer st.close(self.io);
+                const b = agentTestReadHttpBodyAlloc(self.io, self.gpa, st) catch return;
+                defer self.gpa.free(b);
+                if (std.mem.indexOf(u8, b, "OUTCOME_UNKNOWN") != null) self.saw_fence_block = true;
+                agentTestWriteSseStop(self.io, st, "fenced") catch return;
+            }
+        }
+    };
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    {
+        var ext = try ext_mod.ExtManager.load(gpa, io, tmp_path, .{ .global_dir = gdir, .permission_mode = .full_access });
+        defer ext.deinit();
+        var reg = try tools.Registry.init(gpa, false);
+        defer reg.deinit();
+        const sess = try Session.create(&allocs, io, .{
+            .endpoint_url = ep,
+            .wal_path = wal_path,
+            .interactive_mode = false,
+        }, &ext, &reg);
+        defer sess.deinit();
+
+        var mock: CrashMock = .{ .io = io, .gpa = gpa, .server = srv };
+        var grp: std.Io.Group = .init;
+        try grp.concurrent(io, CrashMock.run, .{&mock});
+        try sess.pushCommand(.{ .send_turn = .{ .client_op_id = "op_crash", .prompt = "trigger crash" } });
+        try sess.pushCommand(.close);
+        try sess.run();
+        try grp.await(io);
+
+        try std.testing.expect(mock.saw_unknown_err);
+        try std.testing.expect(mock.saw_fence_block);
+        try std.testing.expect(sess.hasUnknownCalls());
+        try std.testing.expectEqual(@as(usize, 1), sess.unknownCalls().len);
+        try std.testing.expectEqualStrings("c_boom", sess.unknownCalls()[0]);
+        // Only 1 spawn total (the 2nd mcp_call was blocked by the fence before spawning!)
+        try std.testing.expectEqual(@as(u64, 1), sess.mcpTotalSpawns());
+    }
+
+    // Verify WAL contains explicit tool_dispatched + outcome_unknown (and NO tool_committed) for c_boom
+    {
+        const recs = try store.WalReader.init(wal_path).replayRange(io, gpa, 1, std.math.maxInt(usize));
+        defer store.WalReader.freeReplay(gpa, recs);
+        var saw_disp = false;
+        var saw_unk = false;
+        var saw_comm = false;
+        for (recs) |r| {
+            if (std.mem.eql(u8, r.call_id, "c_boom")) {
+                if (r.kind == .tool_dispatched) saw_disp = true;
+                if (r.kind == .outcome_unknown) saw_unk = true;
+                if (r.kind == .tool_committed) saw_comm = true;
+            }
+        }
+        try std.testing.expect(saw_disp);
+        try std.testing.expect(saw_unk);
+        try std.testing.expect(!saw_comm);
+    }
+
+    // Resume from WAL: unknown fence must persist across restart until reconciled
+    {
+        var ext_r = try ext_mod.ExtManager.load(gpa, io, tmp_path, .{ .global_dir = gdir, .permission_mode = .full_access });
+        defer ext_r.deinit();
+        var reg_r = try tools.Registry.init(gpa, false);
+        defer reg_r.deinit();
+        const sess_r = try Session.resumeFromLog(&allocs, io, wal_path, &ext_r, &reg_r);
+        defer sess_r.deinit();
+
+        try std.testing.expect(sess_r.hasUnknownCalls());
+        try std.testing.expect(!sess_r.canDispatchTool("mcp_call"));
+        try std.testing.expect(try sess_r.reconcileUnknownCall("c_boom", "verified external state"));
+        try std.testing.expect(!sess_r.hasUnknownCalls());
+        try std.testing.expect(sess_r.canDispatchTool("mcp_call"));
+    }
+}
+
+test "MCP runtime E2E: /reload emits <mcp_delta> in L1 without mutating frozen L0 tools_json hash and session reset shuts down live servers" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const py = try agentTestFindPython3Alloc(gpa, io);
+    defer gpa.free(py);
+    const fake_script = try agentTestFakeMcpServerPathAlloc(gpa, io);
+    defer gpa.free(fake_script);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const gdir = try agentTestMakeTrustedGlobalDirAlloc(gpa, io, &tmp, "g_e2e_reload");
+    defer gpa.free(gdir);
+    const sdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "sessions" });
+    defer gpa.free(sdir);
+    try std.Io.Dir.cwd().createDirPath(io, sdir);
+
+    const cfg_path = try std.fs.path.join(gpa, &.{ gdir, "config.json" });
+    defer gpa.free(cfg_path);
+    try agentTestWrite0600File(io, cfg_path, "{\"mcp\":{\"enabled\":true}}");
+
+    const mcp_path = try std.fs.path.join(gpa, &.{ gdir, "mcp.json" });
+    defer gpa.free(mcp_path);
+    {
+        var mw: std.Io.Writer.Allocating = .init(gpa);
+        defer mw.deinit();
+        try mw.writer.writeAll("{\"mcpServers\":{\"alpha\":{\"command\":");
+        try std.json.Stringify.encodeJsonString(py, .{}, &mw.writer);
+        try mw.writer.writeAll(",\"args\":[");
+        try std.json.Stringify.encodeJsonString(fake_script, .{}, &mw.writer);
+        try mw.writer.writeAll(",\"--mode\",\"normal\"],\"enabled\":true,\"timeout_ms\":10000}}}");
+        try agentTestWrite0600File(io, mcp_path, mw.written());
+    }
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, ".", .{ .global_dir = gdir });
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+    const sess = try Session.create(&allocs, io, .{ .sessions_dir = sdir }, &ext, &reg);
+    defer sess.deinit();
+
+    const sha_before = sess.l0_prefix_sha256;
+    const tools_json_before = try gpa.dupe(u8, sess.l0_tools_json);
+    defer gpa.free(tools_json_before);
+
+    // Start live server "alpha", then verify session reset tears it down cleanly
+    {
+        sess.mcp_mutex.lockUncancelable(io);
+        defer sess.mcp_mutex.unlock(io);
+        var rr = try sess.mcp.?.refreshServerManifest(io, gpa, "alpha", null);
+        rr.deinit(gpa);
+    }
+    try std.testing.expectEqual(@as(usize, 1), sess.mcpLiveServerCount());
+    try sess.startNewSessionWal();
+    try std.testing.expectEqual(@as(usize, 0), sess.mcpLiveServerCount());
+
+    // Update mcp.json (remove alpha, add beta) and run /reload
+    {
+        var mw: std.Io.Writer.Allocating = .init(gpa);
+        defer mw.deinit();
+        try mw.writer.writeAll("{\"mcpServers\":{\"beta\":{\"command\":");
+        try std.json.Stringify.encodeJsonString(py, .{}, &mw.writer);
+        try mw.writer.writeAll(",\"args\":[");
+        try std.json.Stringify.encodeJsonString(fake_script, .{}, &mw.writer);
+        try mw.writer.writeAll(",\"--mode\",\"normal\"],\"enabled\":true,\"timeout_ms\":10000}}}");
+        try agentTestWrite0600File(io, mcp_path, mw.written());
+    }
+
+    const delta = try sess.reloadSkills(gpa);
+    defer gpa.free(delta);
+    try std.testing.expectEqualStrings("<mcp_delta added=\"beta\" removed=\"alpha\"/>", delta);
+
+    // L1 tail must contain <mcp_delta>, while frozen L0 tools_json & SHA256 remain 100% unchanged!
+    try std.testing.expect(sess.history.items.len >= 1);
+    const tail = sess.history.items[sess.history.items.len - 1];
+    try std.testing.expectEqual(HistoryEntryKind.system_note, tail.kind);
+    try std.testing.expectEqualStrings("<mcp_delta added=\"beta\" removed=\"alpha\"/>", tail.content);
+    try std.testing.expect(try sess.verifyL0PrefixLock());
+    try std.testing.expectEqualSlices(u8, &sha_before, &sess.l0_prefix_sha256);
+    try std.testing.expectEqualStrings(tools_json_before, sess.l0_tools_json);
 }

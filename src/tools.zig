@@ -51,16 +51,25 @@ pub const Effect = struct {
 
 pub const GuardMode = enum { observe, enforce };
 
+pub const ToolBackend = union(enum) {
+    builtin,
+    external: u32,
+};
+
 pub const ExternalToolDef = struct {
     name: []const u8,
     description: []const u8,
     parameters_json: []const u8 = "{\"type\":\"object\",\"properties\":{}}",
     effect: Effect = .{},
+    backend: ToolBackend = .builtin,
 };
 
 pub const ExternalHandle = struct {
-    id: u64,
-    status: enum { running, waiting_input, completed, cancelled },
+    id: u64 = 0,
+    status: enum { running, waiting_input, completed, cancelled } = .completed,
+    is_error: bool = false,
+    output_truncated: bool = false,
+    outcome_unknown: bool = false,
 };
 
 pub const ExternalDispatch = *const fn (
@@ -97,6 +106,8 @@ pub const ToolResult = struct {
     exit_code: ?i32 = null,
     /// True when the tool output was truncated (bash spill).
     output_truncated: bool = false,
+    /// True when an external side-effecting call ended ambiguously (mid-call crash/timeout/cancel).
+    outcome_unknown: bool = false,
     /// Line count of `content` (set by the scheduler).
     output_total_lines: u32 = 0,
     /// Optional structured display object JSON (diff / todo); owned_by_l2, empty when absent.
@@ -117,6 +128,7 @@ pub const Registry = struct {
     l0: std.mem.Allocator,
     minimal: bool,
     frozen: bool = false,
+    next_external_id: u32 = 1,
     defs: std.ArrayList(ExternalToolDef) = .empty,
     tools_json_buf: []u8 = &.{},
 
@@ -158,9 +170,12 @@ pub const Registry = struct {
 
     pub fn addExternal(self: *Registry, def: ExternalToolDef) !u32 {
         if (self.frozen) return error.Frozen;
-        const idx: u32 = @intCast(self.defs.items.len);
-        try self.defs.append(self.l0, def);
-        return idx;
+        const ext_id = self.next_external_id;
+        self.next_external_id += 1;
+        var owned_def = def;
+        owned_def.backend = .{ .external = ext_id };
+        try self.defs.append(self.l0, owned_def);
+        return ext_id;
     }
 
     /// 冻结工具表并按字典序排序生成不可变 tools_json（保 KV 缓存跨会话字节一致）
@@ -196,6 +211,11 @@ pub const Registry = struct {
         for (self.defs.items, 0..) |def, i| {
             if (std.mem.eql(u8, def.name, name)) return @intCast(i);
         }
+        return null;
+    }
+
+    pub fn findDef(self: *const Registry, name: []const u8) ?ExternalToolDef {
+        if (self.findIndex(name)) |idx| return self.defs.items[idx];
         return null;
     }
 
@@ -475,8 +495,20 @@ pub const Scheduler = struct {
             try group.await(self.io);
             for (out_slots) |r| try self.results.append(self.l2, r);
         } else {
+            var saw_outcome_unknown = false;
             for (items) |p| {
+                if (saw_outcome_unknown and self.reg.effectOf(p.call.name).required_perm != .safe_read) {
+                    try self.results.append(self.l2, .{
+                        .slot = p.slot,
+                        .call_id = try self.l2.dupe(u8, p.call.call_id),
+                        .name = try self.l2.dupe(u8, p.call.name),
+                        .content = "[TOOL_DENIED code=OUTCOME_UNKNOWN source=durable_recovery] Aborted remaining side-effecting call in batch after prior outcome_unknown.",
+                        .is_error = true,
+                    });
+                    continue;
+                }
                 const res = executeCallSafe(self, p.slot, p.call);
+                if (res.outcome_unknown) saw_outcome_unknown = true;
                 try self.results.append(self.l2, res);
             }
         }
@@ -1011,33 +1043,49 @@ fn executeCallInner(self: *Scheduler, slot: ToolSlot, call: ToolCall) ToolResult
 }
 
 fn executeCall(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
-    if (std.mem.eql(u8, call.name, "read")) return executeRead(self, slot, call);
-    if (std.mem.eql(u8, call.name, "edit")) return executeEdit(self, slot, call);
-    if (std.mem.eql(u8, call.name, "write")) return executeWrite(self, slot, call);
-    if (std.mem.eql(u8, call.name, "find")) return executeFind(self, slot, call);
-    if (std.mem.eql(u8, call.name, "grep")) return executeGrep(self, slot, call);
-    if (std.mem.eql(u8, call.name, "bash")) return executeBash(self, slot, call);
-    if (std.mem.eql(u8, call.name, "job")) return executeJob(self, slot, call);
-    if (std.mem.eql(u8, call.name, "todo")) return executeTodo(self, slot, call);
-    if (std.mem.eql(u8, call.name, "ask_user_question")) return makeOk(self.l2, slot, call, "Interactive user prompt handled by session.");
+    const def = self.reg.findDef(call.name) orelse
+        return makeError(self.l2, slot, call, "[TOOL_DENIED] Unknown or disabled tool '{s}'.", .{call.name});
 
-    if (self.reg.findIndex(call.name)) |tid| {
-        const builtin_count: u32 = if (self.reg.minimal) 2 else 9;
-        if (tid >= builtin_count) {
-            if (self.ext_cb) |cb| {
-                var out = mem_mod.BoundedOutput.init();
-                _ = try cb(self.ext_ctx.?, tid, call.args_json, &out);
-                return .{
-                    .slot = slot,
-                    .call_id = try self.l2.dupe(u8, call.call_id),
-                    .name = try self.l2.dupe(u8, call.name),
-                    .content = try self.l2.dupe(u8, out.headSlice()),
-                    .is_error = false,
-                };
-            }
-        }
+    switch (def.backend) {
+        .external => |ext_id| {
+            const cb = self.ext_cb orelse
+                return makeError(self.l2, slot, call, "[TOOL_DENIED] External tool '{s}' has no runtime dispatcher.", .{call.name});
+            const ctx = self.ext_ctx orelse
+                return makeError(self.l2, slot, call, "[TOOL_DENIED] External tool '{s}' missing dispatcher context.", .{call.name});
+            var out = mem_mod.BoundedOutput.init();
+            const handle = try cb(ctx, ext_id, call.args_json, &out);
+            const content = if (out.truncated) blk: {
+                var tail_tmp: [mem_mod.BoundedOutput.preview_cap]u8 = undefined;
+                const tail_n = out.copyTail(&tail_tmp);
+                break :blk try self.l2.print("{s}\n... [truncated {d} bytes] ...\n{s}", .{
+                    out.headSlice(),
+                    out.total_bytes -| (out.headSlice().len + tail_n),
+                    tail_tmp[0..tail_n],
+                });
+            } else try self.l2.dupe(u8, out.headSlice());
+            return .{
+                .slot = slot,
+                .call_id = try self.l2.dupe(u8, call.call_id),
+                .name = try self.l2.dupe(u8, call.name),
+                .content = content,
+                .is_error = handle.is_error,
+                .output_truncated = handle.output_truncated or out.truncated,
+                .outcome_unknown = handle.outcome_unknown,
+            };
+        },
+        .builtin => {
+            if (std.mem.eql(u8, call.name, "read")) return executeRead(self, slot, call);
+            if (std.mem.eql(u8, call.name, "edit")) return executeEdit(self, slot, call);
+            if (std.mem.eql(u8, call.name, "write")) return executeWrite(self, slot, call);
+            if (std.mem.eql(u8, call.name, "find")) return executeFind(self, slot, call);
+            if (std.mem.eql(u8, call.name, "grep")) return executeGrep(self, slot, call);
+            if (std.mem.eql(u8, call.name, "bash")) return executeBash(self, slot, call);
+            if (std.mem.eql(u8, call.name, "job")) return executeJob(self, slot, call);
+            if (std.mem.eql(u8, call.name, "todo")) return executeTodo(self, slot, call);
+            if (std.mem.eql(u8, call.name, "ask_user_question")) return makeOk(self.l2, slot, call, "Interactive user prompt handled by session.");
+            return makeError(self.l2, slot, call, "[TOOL_DENIED] Unknown or disabled tool '{s}'.", .{call.name});
+        },
     }
-    return makeError(self.l2, slot, call, "[TOOL_DENIED] Unknown or disabled tool '{s}'.", .{call.name});
 }
 
 fn makeError(l2: std.mem.Allocator, slot: ToolSlot, call: ToolCall, comptime fmt: []const u8, args: anytype) !ToolResult {
@@ -4283,4 +4331,97 @@ test "executeBash enforces kernel OS sandbox (write/truncate/symlink/extra_write
             try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, denied_file, .{}));
         }
     }
+}
+
+test "ADR-27: external tools preserve Backend.external identity across alphabetical freeze and propagate outcome_unknown" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    var reg = try Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const id_call = try reg.addExternal(.{
+        .name = "mcp_call",
+        .description = "call mcp",
+        .effect = .{ .exclusive = true, .required_perm = .danger },
+    });
+    const id_search = try reg.addExternal(.{
+        .name = "mcp_search",
+        .description = "search mcp",
+        .effect = .{ .exclusive = false, .required_perm = .safe_read },
+    });
+    _ = try reg.freeze();
+
+    // Alphabetically mcp_call (6) and mcp_search (7) sort below builtin count (9),
+    // yet Backend.external must still route both to ext_cb with stable IDs!
+    const idx_call = reg.findIndex("mcp_call").?;
+    const idx_search = reg.findIndex("mcp_search").?;
+    try std.testing.expect(idx_call < 9);
+    try std.testing.expect(idx_search < 9);
+    try std.testing.expectEqual(ToolBackend{ .external = id_call }, reg.findDef("mcp_call").?.backend);
+    try std.testing.expectEqual(ToolBackend{ .external = id_search }, reg.findDef("mcp_search").?.backend);
+
+    const ExtTestCtx = struct {
+        id_call: u32,
+        id_search: u32,
+        seen_ids: [4]u32 = .{ 0, 0, 0, 0 },
+        seen_n: usize = 0,
+
+        fn cb(raw: *anyopaque, tool_id: u32, args_json: []const u8, out: *mem_mod.BoundedOutput) anyerror!ExternalHandle {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.seen_n < self.seen_ids.len) {
+                self.seen_ids[self.seen_n] = tool_id;
+                self.seen_n += 1;
+            }
+            if (tool_id == self.id_search) {
+                out.append("search_ok");
+                return .{ .status = .completed, .is_error = false };
+            }
+            if (tool_id == self.id_call) {
+                if (std.mem.indexOf(u8, args_json, "crash") != null) {
+                    out.append("ambiguous_crash");
+                    return .{ .status = .completed, .is_error = true, .outcome_unknown = true };
+                }
+                out.append("call_ok");
+                return .{ .status = .completed, .is_error = false };
+            }
+            out.append("unexpected");
+            return .{ .status = .completed, .is_error = true };
+        }
+    };
+
+    var ctx: ExtTestCtx = .{ .id_call = id_call, .id_search = id_search };
+    var jobs = JobManager.init(gpa, io);
+    defer jobs.deinit();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const l2 = arena.allocator();
+
+    var sched = Scheduler.init(l2, io, &jobs, &reg, ExtTestCtx.cb, &ctx);
+    try sched.submitAtSlot(.{ .step_idx = 0, .tool_index = 0 }, .{ .call_id = "c1", .name = "mcp_search", .args_json = "{}" });
+    try sched.submitAtSlot(.{ .step_idx = 0, .tool_index = 1 }, .{ .call_id = "c2", .name = "mcp_call", .args_json = "{\"mode\":\"crash\"}" });
+    try sched.submitAtSlot(.{ .step_idx = 0, .tool_index = 2 }, .{ .call_id = "c3", .name = "mcp_call", .args_json = "{\"mode\":\"ok\"}" });
+    const res = try sched.joinAll();
+
+    try std.testing.expectEqual(@as(usize, 3), res.len);
+    try std.testing.expectEqual(@as(usize, 2), ctx.seen_n); // 3rd side-effecting call aborted after outcome_unknown!
+    try std.testing.expectEqual(id_search, ctx.seen_ids[0]);
+    try std.testing.expectEqual(id_call, ctx.seen_ids[1]);
+    try std.testing.expect(!res[0].is_error);
+    try std.testing.expectEqualStrings("search_ok", res[0].content);
+    try std.testing.expect(res[1].is_error);
+    try std.testing.expect(res[1].outcome_unknown);
+    try std.testing.expect(res[2].is_error);
+    try std.testing.expect(!res[2].outcome_unknown);
+    try std.testing.expect(std.mem.indexOf(u8, res[2].content, "OUTCOME_UNKNOWN") != null);
+
+    // Minimal registry rejects unregistered builtin 'read'
+    var reg_min = try Registry.init(gpa, true);
+    defer reg_min.deinit();
+    _ = try reg_min.freeze();
+    var sched_min = Scheduler.init(l2, io, &jobs, &reg_min, null, null);
+    try sched_min.submitAtSlot(.{ .step_idx = 0, .tool_index = 0 }, .{ .call_id = "m1", .name = "read", .args_json = "{\"path\":\"a\"}" });
+    const min_res = try sched_min.joinAll();
+    try std.testing.expect(min_res[0].is_error);
+    try std.testing.expect(std.mem.indexOf(u8, min_res[0].content, "Unknown or disabled tool") != null);
 }

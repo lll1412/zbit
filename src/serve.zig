@@ -645,6 +645,7 @@ pub const RpcDispatcher = struct {
             .model_select => dispatchModelSelect(self, ctx),
             .ext_list => dispatchExtList(self, ctx),
             .ext_reload => dispatchExtReload(self, ctx),
+            .mcp_status => dispatchMcpStatus(self, ctx),
             .workspace_files => dispatchWorkspaceFiles(self, ctx),
             .outcome_reconcile => dispatchOutcomeReconcile(self, ctx),
             .session_compact => dispatchSessionCompact(self, ctx),
@@ -1001,6 +1002,7 @@ const RpcMethod = enum {
     model_select,
     ext_list,
     ext_reload,
+    mcp_status,
     workspace_files,
     outcome_reconcile,
     session_compact,
@@ -1042,6 +1044,8 @@ const RPC_METHOD_MAP = std.StaticStringMap(RpcMethod).initComptime(.{
     .{ "model/select", .model_select },
     .{ "ext/list", .ext_list },
     .{ "ext/reload", .ext_reload },
+    .{ "mcp/status", .mcp_status },
+    .{ "mcp/list", .mcp_status },
     .{ "workspace/files", .workspace_files },
     .{ "outcome/reconcile", .outcome_reconcile },
     .{ "session/compact", .session_compact },
@@ -1816,7 +1820,13 @@ fn dispatchModelSelect(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult
 }
 
 fn dispatchExtList(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
-    const json_out = try self.session.ext.formatExtListJson(ctx.l0);
+    const json_out = try self.session.formatExtListJson(ctx.l0);
+    defer ctx.l0.free(json_out);
+    return rpcOk(ctx.l0, ctx.id, json_out);
+}
+
+fn dispatchMcpStatus(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
+    const json_out = try self.session.formatMcpStatusJson(ctx.l0);
     defer ctx.l0.free(json_out);
     return rpcOk(ctx.l0, ctx.id, json_out);
 }
@@ -4160,4 +4170,83 @@ test "PR5: session/list cursor pagination, server-side query filter, and session
         defer gpa.free(busy_out.response_json);
         try std.testing.expect(std.mem.indexOf(u8, busy_out.response_json, "-32011") != null);
     }
+}
+
+test "mcp/status, mcp/list, ext/list, and ext/reload expose MCP state and emit <mcp_delta>" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "gcfg");
+    const gdir_z = try tmp.dir.realPathFileAlloc(io, "gcfg", gpa);
+    defer gpa.free(gdir_z);
+    {
+        var d = try std.Io.Dir.openDirAbsolute(io, gdir_z, .{ .iterate = true });
+        defer d.close(io);
+        try d.setPermissions(io, .fromMode(0o700));
+    }
+
+    const cfg_path = try std.fs.path.join(gpa, &.{ gdir_z, "config.json" });
+    defer gpa.free(cfg_path);
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, cfg_path, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, "{\"mcp\":{\"enabled\":true}}");
+    }
+
+    const mcp_path = try std.fs.path.join(gpa, &.{ gdir_z, "mcp.json" });
+    defer gpa.free(mcp_path);
+    const sh_bin = "/bin/sh";
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, mcp_path, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        const raw = try gpa.print("{{\"mcpServers\":{{\"srv1\":{{\"command\":\"{s}\",\"enabled\":true}}}}}}", .{sh_bin});
+        defer gpa.free(raw);
+        try f.writeStreamingAll(io, raw);
+    }
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try agent.ExtManager.load(gpa, io, ".", .{ .global_dir = gdir_z });
+    defer ext.deinit();
+    var reg = try agent.Registry.init(gpa, false);
+    defer reg.deinit();
+    const session = try agent.Session.create(&allocs, io, .{}, &ext, &reg);
+    defer session.deinit();
+
+    var hub = SubscriptionHub.init(gpa, io, 16);
+    defer hub.deinit();
+    var obs: RpcDispatcher = .{ .session = session, .hub = &hub, .role = .observer };
+    var admin: RpcDispatcher = .{ .session = session, .hub = &hub, .role = .admin };
+
+    // Observer can query mcp/status, mcp/list, and ext/list (with embedded mcp section)
+    const st_out = try obs.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"mcp/status\",\"params\":{}}");
+    defer gpa.free(st_out.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, st_out.response_json, "\"enabled\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, st_out.response_json, "\"id\":\"srv1\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, st_out.response_json, "\"total_spawns\":0") != null);
+
+    const ls_out = try obs.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"mcp/list\",\"params\":{}}");
+    defer gpa.free(ls_out.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, ls_out.response_json, "\"id\":\"srv1\"") != null);
+
+    const ext_out = try obs.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ext/list\",\"params\":{}}");
+    defer gpa.free(ext_out.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, ext_out.response_json, "\"mcp\":{") != null);
+
+    // Update mcp.json (remove srv1, add srv2) and call ext/reload -> returns <mcp_delta>
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, mcp_path, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        const raw = try gpa.print("{{\"mcpServers\":{{\"srv2\":{{\"command\":\"{s}\",\"enabled\":true}}}}}}", .{sh_bin});
+        defer gpa.free(raw);
+        try f.writeStreamingAll(io, raw);
+    }
+    const rel_out = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"ext/reload\",\"params\":{}}");
+    defer gpa.free(rel_out.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, rel_out.response_json, "\"changed\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rel_out.response_json, "<mcp_delta") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rel_out.response_json, "srv2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rel_out.response_json, "srv1") != null);
+    try std.testing.expect(try session.verifyL0PrefixLock());
 }

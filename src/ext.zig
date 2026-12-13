@@ -1739,6 +1739,7 @@ pub const ExtManager = struct {
     rule_hooks: std.ArrayList(RuleHook) = .empty,
     skills: std.ArrayList(SkillEntry) = .empty,
     commands: std.ArrayList(CommandEntry) = .empty,
+    host_env: std.ArrayList(EnvPair) = .empty,
 
     /// 加载分层配置、策略基线与扩展索引。
     pub fn load(l0: std.mem.Allocator, io: std.Io, cwd: []const u8, cli_cfg: CliOverrides) !ExtManager {
@@ -1824,6 +1825,17 @@ pub const ExtManager = struct {
         };
         errdefer mgr.deinit();
 
+        if (cli_cfg.env_pairs.len > 0) {
+            try mgr.host_env.ensureTotalCapacity(l0, cli_cfg.env_pairs.len);
+            for (cli_cfg.env_pairs) |pair| {
+                const k = try l0.dupe(u8, pair.key);
+                errdefer l0.free(k);
+                const v = try l0.dupe(u8, pair.value);
+                errdefer l0.free(v);
+                mgr.host_env.appendAssumeCapacity(.{ .key = k, .value = v });
+            }
+        }
+
         if (mgr.config.global_deny_tools.items.len > 0) {
             mgr.hooks.insert(.pre_tool);
         }
@@ -1868,6 +1880,25 @@ pub const ExtManager = struct {
 
         freeSkillList(self.l0, &self.skills);
         freeCommandList(self.l0, &self.commands);
+        for (self.host_env.items) |p| {
+            self.l0.free(p.key);
+            self.l0.free(p.value);
+        }
+        self.host_env.deinit(self.l0);
+    }
+
+    /// Host environment pairs captured at load time (`immutable_shared` until `ExtManager.deinit`).
+    pub fn hostEnv(self: *const ExtManager) []const EnvPair {
+        return self.host_env.items;
+    }
+
+    /// Returns true if an explicit trusted (non-project) `.allow` rule hook matches `payload`.
+    pub fn hasTrustedAllowRule(self: *const ExtManager, point: HookPoint, payload: HookPayload) bool {
+        for (self.rule_hooks.items) |rule| {
+            if (rule.point != point or rule.action != .allow or rule.source == .project) continue;
+            if (ruleMatchesPayload(rule, payload)) return true;
+        }
+        return false;
     }
 
     pub fn hookMask(self: *const ExtManager) HookMask {
@@ -2695,7 +2726,20 @@ pub const McpManager = struct {
         query: []const u8,
         limit: usize,
     ) !McpSearchReport {
-        return mcpSearchCachedToolsImpl(self, io, alloc, query, limit);
+        return mcpSearchCachedToolsFilteredImpl(self, io, alloc, query, null, limit);
+    }
+
+    /// Pure local search over approved cached manifests optionally restricted to `server_filter` (ZERO spawns).
+    /// Returned `McpSearchReport` is `owned_transfer`.
+    pub fn searchCachedToolsFiltered(
+        self: *McpManager,
+        io: std.Io,
+        alloc: std.mem.Allocator,
+        query: []const u8,
+        server_filter: ?[]const u8,
+        limit: usize,
+    ) !McpSearchReport {
+        return mcpSearchCachedToolsFilteredImpl(self, io, alloc, query, server_filter, limit);
     }
 
     /// Explicit authorized live discovery (`initialize` -> `notifications/initialized` -> paginated `tools/list`)
@@ -6340,11 +6384,12 @@ fn scoreToolAgainstQuery(server_id: []const u8, tool: *const McpToolMeta, query:
     return total;
 }
 
-fn mcpSearchCachedToolsImpl(
+fn mcpSearchCachedToolsFilteredImpl(
     mgr: *McpManager,
     io: std.Io,
     alloc: std.mem.Allocator,
     query: []const u8,
+    server_filter: ?[]const u8,
     limit: usize,
 ) !McpSearchReport {
     loadDiskManifestCacheIfNeeded(mgr, io);
@@ -6370,6 +6415,9 @@ fn mcpSearchCachedToolsImpl(
 
     for (mgr.registry.servers.items) |*cfg| {
         if (!cfg.enabled) continue;
+        if (server_filter) |sf| {
+            if (sf.len > 0 and !std.mem.eql(u8, cfg.id, sf)) continue;
+        }
 
         var cur_key = try computeMcpCacheKeyImpl(io, alloc, cfg);
         defer cur_key.deinit(alloc);
