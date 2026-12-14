@@ -16547,3 +16547,31 @@ test "PR1 BudgetLedger rejects unaffordable estimates and settles discarded retr
         try std.testing.expect(mgr_r.shared.budget.spent_tokens > 0);
     }
 }
+
+test "rewind transaction: failed WAL append preserves branch, prompt and history" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const allocs = mem_mod.Allocators.init(gpa);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(dir);
+    const path = try std.fs.path.join(gpa, &.{ dir, "rewind.wal" });
+    defer gpa.free(path);
+    var ext = try ExtManager.load(gpa, io, dir, .{ .global_dir = dir });
+    defer ext.deinit();
+    var reg = try Registry.init(gpa, false);
+    defer reg.deinit();
+    const session = try Session.create(&allocs, io, .{ .wal_path = path }, &ext, &reg);
+    defer session.deinit();
+    try session.appendUserMessage("keep this turn");
+    const offset = session.wal.?.offset;
+    session.wal.?.poisoned = true;
+
+    try std.testing.expectError(error.WalPoisoned, session.rewindToTurn(0));
+    try std.testing.expectEqual(offset, session.wal.?.offset);
+    try std.testing.expectEqual(@as(u32, 0), session.getBranchGeneration());
+    try std.testing.expectEqual(@as(usize, 1), session.history.items.len);
+    try std.testing.expectEqualStrings("keep this turn", session.history.items[0].content);
+    try std.testing.expectEqual(@as(usize, 0), session.last_rewound_prompt.len);
+}

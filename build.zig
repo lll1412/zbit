@@ -195,9 +195,12 @@ pub fn build(b: *std.Build) void {
     b.step("test-sandbox", "Run real OS sandbox security & enforcement E2E suite").dependOn(&run_sandbox.step);
 
     // Exercise the built CLI over stdio with isolated configuration and loopback SSE.
-    const run_quality = b.addSystemCommand(&.{ "python3", "-B", "test/quality_e2e.py" });
-    run_quality.addArtifactArg2(exe, .{});
-    b.step("test-quality", "Check CLI, RPC and session recovery across processes").dependOn(&run_quality.step);
+    const quality_step = b.step("test-quality", "Check CLI, RPC and session recovery across processes");
+    for ([_][]const u8{ "test/quality_e2e.py", "test/session_rpc.py", "test/session_cli.py", "test/routing_cli.py" }) |script| {
+        const check = b.addSystemCommand(&.{ "python3", "-B", script });
+        check.addArtifactArg2(exe, .{});
+        quality_step.dependOn(&check.step);
+    }
 
     // Opt in to longer runs, e.g. zig build test-soak -- --sessions 100 --turns 20
     const run_soak = b.addSystemCommand(&.{ "python3", "-B", "test/soak.py" });
@@ -214,5 +217,5 @@ pub fn build(b: *std.Build) void {
     test_all.dependOn(&run_golden.step);
     test_all.dependOn(&run_sandbox.step);
     test_all.dependOn(&run_pty.step);
-    test_all.dependOn(&run_quality.step);
+    test_all.dependOn(quality_step);
 }

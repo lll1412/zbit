@@ -4407,3 +4407,138 @@ test "mcp/status, mcp/list, ext/list, and ext/reload expose MCP state and emit <
     try std.testing.expect(std.mem.indexOf(u8, rel_out.response_json, "srv1") != null);
     try std.testing.expect(try session.verifyL0PrefixLock());
 }
+
+test "Session integrity: a second approval decision cannot overwrite the first in a pending session" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try agent.ExtManager.load(gpa, io, ".", .{});
+    defer ext.deinit();
+    var reg = try agent.Registry.init(gpa, false);
+    defer reg.deinit();
+    const session = try agent.Session.create(&allocs, io, .{}, &ext, &reg);
+    defer session.deinit();
+    var hub = SubscriptionHub.init(gpa, io, 16);
+    defer hub.deinit();
+    _ = try hub.registerApproval(99, 0, "write", @splat(0));
+    session.pending_approval_id = 99;
+    var admin = RpcDispatcher{ .session = session, .hub = &hub, .role = .admin };
+    const first = try admin.dispatchLine(gpa,
+        \\{"jsonrpc":"2.0","id":1,"method":"approval/respond","params":{"client_op_id":"decision-a","approval_id":99,"decision":"deny"}}
+    );
+    defer gpa.free(first.response_json);
+    try std.testing.expect(session.pending_approval_decision == .denied);
+    const second = try admin.dispatchLine(gpa,
+        \\{"jsonrpc":"2.0","id":2,"method":"approval/respond","params":{"client_op_id":"decision-b","approval_id":99,"decision":"allow_once"}}
+    );
+    defer gpa.free(second.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, second.response_json, "\"already_resolved\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, second.response_json, "\"status\":\"denied\"") != null);
+    try std.testing.expectEqual(agent.ApprovalDecision.denied, session.pending_approval_decision.?);
+    try std.testing.expectEqual(@as(usize, 1), session.events.items.len);
+}
+
+test "Session integrity: session switch cannot carry accepted input to another session" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const allocs = mem_mod.Allocators.init(gpa);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(dir);
+    const path = try std.fs.path.join(gpa, &.{ dir, "old.wal" });
+    defer gpa.free(path);
+    var ext = try agent.ExtManager.load(gpa, io, ".", .{});
+    defer ext.deinit();
+    var reg = try agent.Registry.init(gpa, false);
+    defer reg.deinit();
+    const session = try agent.Session.create(&allocs, io, .{ .endpoint_url = "http://127.0.0.1:1/v1", .sessions_dir = dir, .wal_path = path }, &ext, &reg);
+    defer session.deinit();
+    var hub = SubscriptionHub.init(gpa, io, 16);
+    defer hub.deinit();
+    var admin = RpcDispatcher{ .session = session, .hub = &hub, .role = .admin };
+    const first = try admin.dispatchLine(gpa,
+        \\{"jsonrpc":"2.0","id":1,"method":"turn/send","params":{"prompt":"belongs to old session","client_op_id":"old-send"}}
+    );
+    defer gpa.free(first.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, first.response_json, "\"accepted\":true") != null);
+    // The runner has not dequeued the accepted command yet.
+    const second = try admin.dispatchLine(gpa,
+        \\{"jsonrpc":"2.0","id":2,"method":"session/new","params":{}}
+    );
+    defer gpa.free(second.response_json);
+    try std.testing.expectEqual(@as(usize, 1), session.commands.items.len);
+    try std.testing.expectEqualStrings(path, session.active_wal_path);
+    try std.testing.expect(std.mem.indexOf(u8, second.response_json, "\"error\"") != null);
+}
+
+test "Session integrity: failed approval allocation leaves the request pending for retry" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var allocs = mem_mod.Allocators.init(gpa);
+    var ext = try agent.ExtManager.load(gpa, io, ".", .{});
+    defer ext.deinit();
+    var reg = try agent.Registry.init(gpa, false);
+    defer reg.deinit();
+    const session = try agent.Session.create(&allocs, io, .{}, &ext, &reg);
+    defer session.deinit();
+    var hub = SubscriptionHub.init(gpa, io, 16);
+    defer hub.deinit();
+    _ = try hub.registerApproval(7, 0, "write", @splat(0));
+    session.pending_approval_id = 7;
+    var admin = RpcDispatcher{ .session = session, .hub = &hub, .role = .admin };
+    const request =
+        \\{"jsonrpc":"2.0","id":1,"method":"approval/respond","params":{"approval_id":7,"decision":"deny","note":"reason"}}
+    ;
+    {
+        var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+        allocs.l0 = failing.allocator();
+        defer allocs.l0 = gpa;
+        const failed = try admin.dispatchLine(gpa, request);
+        defer gpa.free(failed.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, failed.response_json, "OutOfMemory") != null);
+    }
+    try std.testing.expect(session.pending_approval_decision == null);
+    try std.testing.expectEqual(@as(usize, 1), hub.pending_approvals.items.len);
+    try std.testing.expectEqual(@as(usize, 0), session.events.items.len);
+    const retry = try admin.dispatchLine(gpa, request);
+    defer gpa.free(retry.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, retry.response_json, "\"already_resolved\":false") != null);
+    try std.testing.expectEqualStrings("reason", session.pending_approval_note);
+    try std.testing.expect(!try session.resolveApproval(7, .approved_once, ""));
+    try std.testing.expectEqual(agent.ApprovalDecision.denied, session.pending_approval_decision.?);
+}
+
+test "Session integrity: replay has a bounded window and reports stale cursors" {
+    const gpa = std.testing.allocator;
+    var hub = SubscriptionHub.init(gpa, std.testing.io, 4);
+    defer hub.deinit();
+    var slow = try hub.subscribe(gpa, 0, .observer);
+    defer slow.deinit(gpa);
+    for (0..5000) |_| _ = try hub.publishEvent(0, 0, "{\"type\":\"text_delta\"}");
+    try std.testing.expect(hub.history.items.len <= 4096);
+    try std.testing.expectError(error.SnapshotRequired, hub.pollCatchUpPage(slow.sub_id, 2, gpa));
+    try std.testing.expectError(error.SnapshotRequired, hub.subscribe(gpa, 0, .observer));
+    var recent = try hub.subscribe(gpa, 4998, .observer);
+    defer recent.deinit(gpa);
+    var page = try hub.pollCatchUpPage(recent.sub_id, 4, gpa);
+    defer page.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 2), page.events.len);
+    try std.testing.expectEqual(@as(u64, 4999), page.events[0].seq);
+    try std.testing.expectEqual(@as(u64, 5000), page.events[1].seq);
+    try std.testing.expect(!page.has_more);
+}
+
+test "Session integrity: repeated state writes cannot grow operation response storage indefinitely" {
+    const gpa = std.testing.allocator;
+    var hub = SubscriptionHub.init(gpa, std.testing.io, 16);
+    defer hub.deinit();
+    for (0..5000) |i| {
+        var buf: [32]u8 = undefined;
+        try hub.recordClientOp(try std.fmt.bufPrint(&buf, "test-{d}", .{i}), "{\"ok\":true}");
+    }
+    try std.testing.expect(hub.client_op_cache.count() <= 4096);
+    const latest = (try hub.lookupClientOp(gpa, "test-4999")).?;
+    defer gpa.free(latest);
+    try std.testing.expectEqualStrings("{\"ok\":true}", latest);
+}
