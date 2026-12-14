@@ -411,7 +411,7 @@ pub fn sendOutcomeReconcileRpc(l0: std.mem.Allocator, client: *serve.Client, sta
     try w.writer.writeAll(",\"note\":");
     try std.json.Stringify.encodeJsonString(note, .{}, &w.writer);
     try w.writer.writeByte('}');
-    state.req_outcome_reconcile = client.request("outcome/reconcile", w.written()) catch null;
+    state.req_outcome_reconcile = try client.request("outcome/reconcile", w.written());
 }
 
 pub fn sendConfigSetRpc(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState, key: []const u8, value: []const u8) !void {
@@ -1575,7 +1575,7 @@ pub fn applySessionResumePayload(l0: std.mem.Allocator, state: *TuiAppState, cli
     }
     if (state.unknown_calls.items.len > 0) {
         const warn = try l0.print(
-            "\n[warning] {d} unresolved tool call(s) blocking writes; run /reconcile <call_id> [note] or press Ctrl+P -> Status\n",
+            "\n[warning] {d} unresolved tool call(s) blocking writes; review each call with /reconcile\n",
             .{state.unknown_calls.items.len},
         );
         defer l0.free(warn);
@@ -1669,6 +1669,25 @@ pub fn applySessionTurnsPayload(l0: std.mem.Allocator, state: *TuiAppState, obj:
         state.rewind_vp.selected = best_idx orelse 0;
     } else {
         state.rewind_vp.selected = 0;
+    }
+    if (state.rewind_request) |request| {
+        state.rewind_request = null;
+        if (state.rewind_panel_open) {
+            for (state.rewind_turns.items, 0..) |turn, i| {
+                if (turn.kind == .turn and turn.turn_idx == request.turn) {
+                    state.rewind_vp.selected = i;
+                    state.rewind_scope = if (request.files) 2 else 0;
+                    if (request.files) {
+                        state.rewind_step = .pick_mode;
+                        state.restore_preview = .{};
+                    } else state.rewind_step = .confirm_chat;
+                    break;
+                }
+            } else {
+                state.rewind_panel_open = false;
+                state.setNotice(state.language().text("Turn unavailable", "未找到该轮次"));
+            }
+        }
     }
     state.rewind_vp.ensureVisible(Layout.slash_popup_max_rows);
 }
@@ -2004,7 +2023,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         try hydrateUnknownCallsFromArray(l0, state, robj, "unknown_calls");
                         if (state.unknown_calls.items.len > 0) {
                             const warn = try l0.print(
-                                "\n[warning] {d} unresolved tool call(s) blocking writes; run /reconcile <call_id> [note] or press Ctrl+P -> Status\n",
+                                "\n[warning] {d} unresolved tool call(s) blocking writes; review each call with /reconcile\n",
                                 .{state.unknown_calls.items.len},
                             );
                             defer l0.free(warn);
@@ -2289,6 +2308,8 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                     } else if (state.req_session_turns != null and resp_id == state.req_session_turns.?) {
                         state.req_session_turns = null;
                         try applySessionTurnsPayload(l0, state, robj);
+                        if (state.rewind_panel_open and state.rewind_step == .pick_mode and state.focus_layout and state.rewind_vp.selected < state.rewind_turns.items.len)
+                            requestRestorePreview(client, state, state.rewind_turns.items[state.rewind_vp.selected].turn_idx);
                     } else if (state.req_session_rewind != null and resp_id == state.req_session_rewind.?) {
                         state.req_session_rewind = null;
                         try applySessionRewindPayload(l0, state, robj);

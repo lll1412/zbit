@@ -1185,8 +1185,8 @@ test "command search keeps anchors, completes by mouse and returns from settings
         try press(&h, .{ .codepoint = vaxis.Key.enter });
         try std.testing.expect(h.state.panel.open and h.state.panel.tab == .config);
         try press(&h, .{ .codepoint = vaxis.Key.escape });
-        try std.testing.expectEqualStrings("/config", h.state.composer.items);
-        try state_mod.insertSanitizedText(h.alloc, &h.state, "无结果");
+        try std.testing.expectEqualStrings("", h.state.composer.items);
+        try state_mod.insertSanitizedText(h.alloc, &h.state, "/config无结果");
         try h.render();
         try expectCompletionAnchor(&h, rect);
         try std.testing.expect(try h.screenHas("没有匹配项"));
@@ -1409,8 +1409,7 @@ test "command search matches shortcuts and bilingual intent and cancels direct p
         try press(&h, .{ .codepoint = vaxis.Key.escape });
         try std.testing.expect(!h.state.panel.open and std.meta.eql(before, h.state.timeline_prefs));
         try std.testing.expectEqualStrings("dark", h.state.panel.field(.theme).value());
-        try std.testing.expectEqualStrings(query, h.state.composer.items);
-        try press(&h, .{ .codepoint = vaxis.Key.escape });
+        try std.testing.expectEqualStrings("", h.state.composer.items);
     }
 }
 
@@ -1549,7 +1548,7 @@ test "focus settings: timeline belongs to Config, read-only pages scroll, empty 
     try std.testing.expect(h.state.panel.tab == .config);
     try press(&h, .{ .codepoint = vaxis.Key.enter });
     try std.testing.expect(h.state.panel.tab == .timeline);
-    try press(&h, .{ .codepoint = vaxis.Key.down });
+    try press(&h, .{ .codepoint = vaxis.Key.right });
     try std.testing.expect(h.state.timeline_before_edit != null);
     try press(&h, .{ .codepoint = '5' });
     try std.testing.expect(h.state.panel.tab == .timeline);
@@ -1769,7 +1768,7 @@ test "settings is one flat list, skips headings, and restores the selected field
     try press(&h, .{ .codepoint = 't' });
     const before = h.state.timeline_prefs;
     try press(&h, .{ .codepoint = vaxis.Key.right });
-    try std.testing.expectEqualDeep(before, h.state.timeline_prefs);
+    try std.testing.expect(!std.meta.eql(before, h.state.timeline_prefs));
     try press(&h, .{ .codepoint = vaxis.Key.down });
     try press(&h, .{ .codepoint = 'p', .mods = .{ .ctrl = true } });
     try std.testing.expect(!p.open and std.meta.eql(before, h.state.timeline_prefs));
@@ -2334,12 +2333,18 @@ test "settings click targets follow their visible rows, preview does not commit 
         try h.render();
         try std.testing.expect(h.state.panel.timeline_nested);
         try std.testing.expect(try h.screenHas("修复测试"));
-        const rect = h.state.picker_rect;
-        try clickAt(&h, rect.x0 + 4, rect.y1 - 1);
+        const preset = try locate(&h, "预设");
+        const width = try locate(&h, "时间线宽度");
+        try clickAt(&h, width.col, width.row);
         try h.render();
+        try std.testing.expect(h.state.timeline_prefs.width != initial.width);
+        for (0..2) |_| {
+            try clickAt(&h, preset.col, preset.row);
+            try h.render();
+        }
         try std.testing.expect(try h.screenHas("zig build test"));
         try std.testing.expect(try h.screenHas("+ expect(n == 3)"));
-        try clickAt(&h, rect.x0 + 4, rect.y0);
+        try clickAt(&h, preset.col, preset.row);
         try h.render();
         try std.testing.expect(!try h.screenHas("zig build test"));
         try std.testing.expect(try h.screenHas("测试已全部通过"));
@@ -2436,5 +2441,263 @@ test "settings overlay retains the same coordinates across a first draft, subpag
         try h.render();
         try std.testing.expectEqual(scroll, h.state.timeline_vp.scroll_offset);
         try std.testing.expectEqual(@as(usize, 2), h.state.cursor);
+    }
+}
+
+test "discoverability: every setting, action and timeline option has a searchable entry in both languages" {
+    var h = try Harness.init(std.testing.allocator, std.testing.io, 100, 28);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    for (0..2) |locale| {
+        h.state.panel.fieldPtr(.language).selected_opt = locale;
+        for (state_mod.discoverable, 0..) |entry, i| {
+            for ([_][]const u8{ entry.shortcut, entry.name, entry.label(h.state.language()) }) |q| {
+                try state_mod.insertSanitizedText(h.alloc, &h.state, "/");
+                try state_mod.insertSanitizedText(h.alloc, &h.state, q);
+                const menu = state_mod.CommandMenu.collect(&h.state);
+                for (menu.items[0..menu.len]) |item| {
+                    if (item.action == .shortcut and item.action.shortcut == i) break;
+                } else return error.UnreachableShortcut;
+                h.state.clearComposerDraft(h.alloc);
+            }
+        }
+        for (settings_fields) |id| {
+            try state_mod.insertSanitizedText(h.alloc, &h.state, "/");
+            try state_mod.insertSanitizedText(h.alloc, &h.state, render.settingLabel(h.state.language(), id));
+            const menu = state_mod.CommandMenu.collect(&h.state);
+            for (menu.items[0..menu.len]) |item| {
+                if (item.action == .setting and item.action.setting == id) break;
+                if (item.action == .builtin and item.action.builtin == switch (id) {
+                    .view => @as(@TypeOf(item.action.builtin), .timeline),
+                    .effort => .thinking,
+                    .model => .model,
+                    .provider => .provider,
+                    .permission_mode => .permissions,
+                    .theme => .theme,
+                    else => continue,
+                }) break;
+            } else return error.UnreachableSetting;
+            h.state.clearComposerDraft(h.alloc);
+        }
+        for (state_mod.timeline_options, 0..) |entry, i| {
+            try state_mod.insertSanitizedText(h.alloc, &h.state, "/");
+            try state_mod.insertSanitizedText(h.alloc, &h.state, if (h.state.language() == .zh) entry.zh else entry.en);
+            try press(&h, .{ .codepoint = vaxis.Key.enter });
+            try std.testing.expect(h.state.panel.timeline_nested);
+            try std.testing.expectEqual(i + 1, h.state.panel.timeline_vp.selected);
+            try press(&h, .{ .codepoint = vaxis.Key.escape });
+            h.state.clearComposerDraft(h.alloc);
+        }
+    }
+}
+
+test "search intent never sends on first Enter, exact command closes cleanly and locked reasoning cannot preview" {
+    var h = try Harness.init(std.testing.allocator, std.testing.io, 86, 24);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    for ([_][]const u8{ "/Ctrl+P 9", "/无法 匹配", "/help/provider/help" }) |q| {
+        try state_mod.insertSanitizedText(h.alloc, &h.state, q);
+        try press(&h, .{ .codepoint = vaxis.Key.enter });
+        try std.testing.expect(h.state.unknown_slash_confirm_hash != 0);
+        try std.testing.expectEqualStrings(q, h.state.composer.items);
+        try std.testing.expect(h.state.req_turn_send == null and h.state.queue.items.items.len == 0);
+        try press(&h, .{ .codepoint = vaxis.Key.escape });
+        try std.testing.expectEqualStrings("", h.state.notice());
+        try std.testing.expectEqual(0, h.state.composer.items.len);
+    }
+    try state_mod.insertSanitizedText(h.alloc, &h.state, "/Ctrl+P 9");
+    try press(&h, .{ .codepoint = vaxis.Key.enter });
+    try state_mod.insertSanitizedText(h.alloc, &h.state, "x");
+    try std.testing.expectEqualStrings("", h.state.notice());
+    try std.testing.expectEqual(0, h.state.unknown_slash_confirm_hash);
+    try press(&h, .{ .codepoint = vaxis.Key.enter });
+    h.state.setNotice("a newer notification");
+    try press(&h, .{ .codepoint = vaxis.Key.enter });
+    try std.testing.expect(h.state.unknown_slash_confirm_hash != 0 and h.state.req_turn_send == null);
+    try press(&h, .{ .codepoint = vaxis.Key.escape });
+    try state_mod.insertSanitizedText(h.alloc, &h.state, "/help");
+    try press(&h, .{ .codepoint = vaxis.Key.enter });
+    try h.render();
+    try std.testing.expect(try h.screenHas("引用文件或技能"));
+    try press(&h, .{ .codepoint = vaxis.Key.escape });
+    try std.testing.expectEqual(0, h.state.composer.items.len);
+    h.state.active_supports_reasoning = false;
+    for ([_][]const u8{ "/thinking", "/thinking ", "/thinking high" }) |q| {
+        try state_mod.insertSanitizedText(h.alloc, &h.state, q);
+        try std.testing.expect(!state_mod.isSlashArgPopupOpen(&h.state));
+        try press(&h, .{ .codepoint = vaxis.Key.enter });
+        try std.testing.expectEqualStrings("当前模型的思考强度不可调整", h.state.notice());
+        try std.testing.expectEqual(0, h.state.composer.items.len);
+    }
+}
+
+test "settings: narrow windows reveal the timeline layout and theme preview keys" {
+    var h = try Harness.init(std.testing.allocator, std.testing.io, 42, 32);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    h.state.panel.openTab(.config);
+    for (0..2) |locale| {
+        h.state.panel.fieldPtr(.language).selected_opt = locale;
+        const lang = h.state.language();
+        for ([_]u16{ 32, 42, 120 }) |cols| {
+            try h.vx.resize(h.alloc, &h.out.writer, .{ .rows = 32, .cols = cols, .x_pixel = 0, .y_pixel = 0 });
+            h.state.panel.selectConfig(.theme);
+            try h.render();
+            try std.testing.expect(try h.screenHas(lang.text("Enter Preview", "Enter 预览")));
+            h.state.panel.selectConfig(.view);
+            try h.render();
+            try std.testing.expect(try h.screenHas(if (cols == 120) lang.text("Enter Width & layout", "Enter 宽度与布局") else lang.text("Enter Layout", "Enter 布局")));
+        }
+    }
+}
+
+test "timeline: every entry opens the same cancellable page and a narrow screen shows fold changes" {
+    var h = try Harness.init(std.testing.allocator, std.testing.io, 38, 11);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    h.state.timeline_prefs = TuiAppState.focus_defaults;
+    const before = h.state.timeline_prefs;
+    for ([_][]const u8{ "/timeline", "/timeline ", "/Ctrl+P 6", "/宽度" }) |q| {
+        try state_mod.insertSanitizedText(h.alloc, &h.state, q);
+        try press(&h, .{ .codepoint = vaxis.Key.enter });
+        try h.render();
+        try std.testing.expect(h.state.panel.timeline_nested and try h.screenHas("时间线宽度"));
+        if (h.state.panel.timeline_vp.selected == 0) {
+            try press(&h, .{ .codepoint = vaxis.Key.down });
+            try press(&h, .{ .codepoint = vaxis.Key.down });
+        }
+        try press(&h, .{ .codepoint = vaxis.Key.right });
+        try std.testing.expect(before.width != h.state.timeline_prefs.width);
+        try press(&h, .{ .codepoint = vaxis.Key.escape });
+        try std.testing.expectEqualDeep(before, h.state.timeline_prefs);
+        h.state.clearComposerDraft(h.alloc);
+    }
+    try press(&h, .{ .codepoint = 'p', .mods = .{ .ctrl = true } });
+    try press(&h, .{ .codepoint = '6' });
+    try press(&h, .{ .codepoint = vaxis.Key.down });
+    try press(&h, .{ .codepoint = ' ' });
+    try press(&h, .{ .codepoint = vaxis.Key.down });
+    try h.render();
+    const p = try locate(&h, "终端命令");
+    try press(&h, .{ .codepoint = 'f' });
+    try h.render();
+    try std.testing.expectEqual(p, try locate(&h, "终端命令"));
+    try std.testing.expect(try h.screenHas("[ ]"));
+    try std.testing.expect(try h.screenHas("f折"));
+    try press(&h, .{ .codepoint = vaxis.Key.escape });
+    try std.testing.expectEqualDeep(before, h.state.timeline_prefs);
+}
+
+test "mouse: file hint inserts a mention, and approval, question and rewind selections never submit" {
+    var h = try Harness.init(std.testing.allocator, std.testing.io, 110, 34);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    try h.render();
+    const ref = try locate(&h, "@ 文件");
+    try clickAt(&h, ref.col, ref.row);
+    try std.testing.expectEqualStrings("@", h.state.composer.items);
+    h.state.clearComposerDraft(h.alloc);
+    h.state.pending_approval = .{ .approval_id = 32 };
+    try h.render();
+    const allow = try locate(&h, "本次会话允许");
+    try modalClick(&h, allow);
+    try std.testing.expectEqual(1, h.state.pending_approval.?.selected_opt);
+    try std.testing.expect(h.state.pending_approval.?.submit_state == .pending);
+    h.state.pending_approval = null;
+    h.state.pending_question = .{};
+    for ([_][]const u8{ "a-111", "b-222" }) |opt| try h.state.pending_question.?.options.append(h.alloc, try h.alloc.dupe(u8, opt));
+    try h.render();
+    try modalClick(&h, try locate(&h, "b-222"));
+    try std.testing.expectEqual(1, h.state.pending_question.?.selected_idx);
+    try std.testing.expect(h.state.pending_question.?.submit_state == .pending);
+    h.state.pending_question.?.deinit(h.alloc);
+    h.state.pending_question = null;
+    h.state.rewind_panel_open = true;
+    for ([_][]const u8{ "first-example", "second-example", "third-example" }, 1..) |str, i| try h.state.rewind_turns.append(h.alloc, .{ .prompt = try h.alloc.dupe(u8, str), .turn_idx = @intCast(i) });
+    h.state.rewind_vp.total_items = 3;
+    try h.render();
+    try modalClick(&h, try locate(&h, "second-example"));
+    try std.testing.expectEqual(1, h.state.rewind_vp.selected);
+    try press(&h, .{ .codepoint = vaxis.Key.enter });
+    try h.render();
+    try std.testing.expect(try h.screenHas("确认回退"));
+    try std.testing.expect(h.state.req_session_rewind == null);
+}
+
+fn modalClick(h: *Harness, p: ScreenPoint) !void {
+    for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| try input.handleMouseEventWithClient(h.alloc, &h.vx, &h.client, &h.state, .{ .col = @intCast(p.col), .row = @intCast(p.row), .mods = .{}, .button = .left, .type = kind });
+}
+
+test "workbench: compatibility keys, mouse timeline apply and provider selection use visible paths" {
+    var h = try Harness.init(std.testing.allocator, std.testing.io, 110, 32);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    h.state.io_opt = std.testing.io;
+    h.state.timeline_prefs = TuiAppState.focus_defaults;
+    const tab_ids = [_]@TypeOf(h.state.panel.tab){ .config, .context, .jobs, .status, .help, .timeline };
+    for (tab_ids, 0..) |tab, i| {
+        h.state.panel.openTab(.config);
+        try press(&h, .{ .codepoint = @intCast('1' + i) });
+        try std.testing.expectEqual(tab, h.state.panel.tab);
+    }
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try h.alloc.print(".zig-cache/tmp/{s}/prefs.json", .{tmp.sub_path});
+    defer h.alloc.free(path);
+    h.state.setTimelinePrefsPath(path);
+    try h.render();
+    const width = try locate(&h, "时间线宽度");
+    try clickAt(&h, width.col, width.row);
+    try h.render();
+    try std.testing.expectEqual(theme.TimelineWidth.wide, h.state.timeline_prefs.width);
+    const apply = try locate(&h, "Enter 应用");
+    try clickAt(&h, apply.col, apply.row);
+    try std.testing.expect(h.state.panel.tab == .config and !h.state.timeline_prefs_dirty);
+    try std.testing.expectEqualStrings("Saved", h.state.timelineSource());
+    h.state.provider_setup = .choice;
+    try h.render();
+    try modalClick(&h, try locate(&h, "api.deepseek.com"));
+    try std.testing.expectEqual(1, h.state.connection.preset);
+    try std.testing.expect(h.state.provider_setup == .choice);
+}
+
+test "outcome review: select another ID, invalidate stale confirmation, never reuse another note" {
+    var h = try Harness.init(std.testing.allocator, std.testing.io, 100, 28);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    for ([_][]const u8{ "alpha-call", "beta-call" }) |id| try h.state.unknown_calls.append(h.alloc, try h.alloc.dupe(u8, id));
+    try state_mod.insertSanitizedText(h.alloc, &h.state, "/reconcile beta-call observed");
+    try press(&h, .{ .codepoint = vaxis.Key.enter });
+    try h.render();
+    try std.testing.expectEqual(1, h.state.reconcile_review.?.index);
+    try std.testing.expect(try h.screenHas("observed"));
+    try modalClick(&h, try locate(&h, "alpha-call"));
+    try std.testing.expectEqual(0, h.state.reconcile_review.?.index);
+    try std.testing.expect(h.state.reconcile_review.?.note.len == 0);
+    try press(&h, .{ .codepoint = vaxis.Key.enter });
+    try h.render();
+    try std.testing.expect(h.state.reconcile_review.?.presented);
+    h.state.clearUnknownCalls(h.alloc);
+    try press(&h, .{ .codepoint = 'y' });
+    try std.testing.expect(h.state.reconcile_review == null and h.state.req_outcome_reconcile == null);
+}
+
+test "explicit rewind parameters require a matching target and confirmation" {
+    var h = try Harness.init(std.testing.allocator, std.testing.io, 100, 28);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    const turns = try std.json.parseFromSlice(std.json.Value, h.alloc,
+        \\{"turns":[{"turn_idx":1,"prompt":"A"},{"turn_idx":2,"prompt":"B"}]}
+    , .{});
+    defer turns.deinit();
+    for ([_][]const u8{ "/rewind 1", "/rewind 1 --files", "/rewind 77" }, 0..) |q, i| {
+        try state_mod.insertSanitizedText(h.alloc, &h.state, q);
+        try press(&h, .{ .codepoint = vaxis.Key.enter });
+        try rpc.applySessionTurnsPayload(h.alloc, &h.state, turns.value.object);
+        try std.testing.expect(h.state.req_session_rewind == null);
+        if (i == 0) try std.testing.expect(h.state.rewind_step == .confirm_chat);
+        if (i == 1) try std.testing.expect(h.state.rewind_step == .pick_mode and h.state.rewind_scope == 2);
+        if (i == 2) try std.testing.expect(!h.state.rewind_panel_open);
+        h.state.rewind_panel_open = false;
     }
 }

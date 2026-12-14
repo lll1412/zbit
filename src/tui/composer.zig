@@ -177,7 +177,7 @@ pub fn commandLabel(spec: SlashCommandSpec) []const u8 {
         .config => "打开配置",
         .context => "查看速度、缓存和上下文",
         .theme => "预览终端主题",
-        .timeline => "设置时间线详细度",
+        .timeline => "时间线预设与布局",
         .jobs => "查看后台任务",
         .status => "查看会话状态",
         .help => "查看可用命令与按键",
@@ -198,7 +198,7 @@ pub fn commandDescription(lang: theme.Language, spec: SlashCommandSpec) []const 
         .config => "Open settings",
         .context => "Inspect speed, cache and context",
         .theme => "Preview terminal theme",
-        .timeline => "Choose timeline detail",
+        .timeline => "Timeline presets and layout",
         .jobs => "Manage background jobs",
         .status => "Inspect session",
         .help => "Show commands and shortcuts",
@@ -220,6 +220,7 @@ pub fn commandShortcut(id: SlashCommandId) []const u8 {
         .config => "Ctrl+P",
         .context => "",
         .timeline => "Ctrl+P t",
+        .copy => "Ctrl+Y",
         .jobs => "",
         .status => "",
         .help => "",
@@ -966,6 +967,33 @@ pub const ConfigField = struct {
         return self.options[self.selected_opt];
     }
 };
+
+/// Localized display name (immutable_shared) shared by search and settings.
+pub fn settingLabel(lang: theme.Language, id: ConfigFieldId) []const u8 {
+    return switch (id) {
+        .model => lang.text("Model", "模型"),
+        .effort => lang.text("Reasoning", "思考强度"),
+        .theme => lang.text("Theme", "主题"),
+        .view => lang.text("Timeline", "时间线"),
+        .language => lang.text("Language", "界面语言"),
+        .running_queue_mode => lang.text("While running", "生成时发送"),
+        .shimmer => lang.text("Motion", "动态高亮"),
+        .smooth_timeline => lang.text("Smooth output", "平滑输出"),
+        .code_line_numbers => lang.text("Code line numbers", "代码块行号"),
+        .cursor_shape => lang.text("Cursor shape", "输入光标"),
+        .cursor_blink => lang.text("Blink cursor", "光标闪烁"),
+        .mouse => lang.text("Mouse", "鼠标操作"),
+        .notify => lang.text("Notifications", "完成通知"),
+        .exit_summary => lang.text("Exit summary", "退出摘要"),
+        .permission_mode => lang.text("Approvals", "操作审批"),
+        .sandbox_enforcement => lang.text("Command sandbox", "命令沙箱"),
+        .mcp_enabled => lang.text("MCP client", "MCP 客户端"),
+        .compaction_enabled => lang.text("Compress context", "上下文压缩"),
+        .provider => lang.text("Providers", "模型服务"),
+        .provider_base_url => lang.text("Base URL", "服务地址"),
+        .provider_api_key => lang.text("API key", "API 密钥"),
+    };
+}
 
 pub fn settingsHeading(id: ConfigFieldId, lang: theme.Language) ?[]const u8 {
     return switch (id) {

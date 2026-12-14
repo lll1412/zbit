@@ -2483,10 +2483,10 @@ test "Rewind panel UI renders counter badge, file indicator, pick_mode choice, a
     try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.down });
     try std.testing.expectEqual(@as(usize, 0), h.state.rewind_vp.selected);
 
-    // Enter on Turn 0 with 1 active turn enters confirm_clear_all step; Esc returns, Enter confirms and dispatches session/rewind
+    // Enter on Turn 0 with 1 active turn enters confirm_chat step; Esc returns, Enter confirms and dispatches session/rewind
     try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.enter });
     try std.testing.expect(h.state.rewind_panel_open);
-    try std.testing.expectEqual(state_mod.RewindStep.confirm_clear_all, h.state.rewind_step);
+    try std.testing.expectEqual(state_mod.RewindStep.confirm_chat, h.state.rewind_step);
     try h.render();
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Discard all 1 active turn")) != null);
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Enter/y confirm clear · Esc/n back")) != null);
@@ -2673,6 +2673,18 @@ test "P0 running steer injection (turn/inject), unknown_calls warning, and /reco
 
     _ = readTestNonBlock(fds[0], &rbuf); // drain session/list sent by applySessionResumePayload
     try executeSlashCommand(gpa, &h.vx, &h.out.writer, &h.client, &h.state, resolveSlashCommand("/reconcile").?);
+    try std.testing.expect(h.state.req_outcome_reconcile == null);
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "call_u1")) != null);
+    for ([_]u21{ vaxis.Key.enter, vaxis.Key.escape }) |cp| try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = cp });
+    try std.testing.expect(h.state.req_outcome_reconcile == null and h.state.reconcile_review == null);
+    try executeSlashCommand(gpa, &h.vx, &h.out.writer, &h.client, &h.state, resolveSlashCommand("/reconcile call_u1 checked").?);
+    for ([_]u21{ 'y', vaxis.Key.enter, vaxis.Key.enter }) |cp| try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = cp });
+    try std.testing.expect(h.state.req_outcome_reconcile == null);
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 'y' });
+    try std.testing.expect(h.state.req_outcome_reconcile == null);
+    try h.render();
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 'y' });
     const rec_id = h.state.req_outcome_reconcile.?;
     const rec_req = readTestNonBlock(fds[0], &rbuf);
     try std.testing.expect(std.mem.indexOf(u8, rec_req, "\"method\":\"outcome/reconcile\"") != null);

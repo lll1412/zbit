@@ -105,7 +105,7 @@ pub fn handleMouseEventWithClient(
     mouse: vaxis.Mouse,
 ) !void {
     if (state.preview != null) return;
-    if (!state.mouse_enabled or state.editingProviderSetup()) {
+    if (!state.mouse_enabled) {
         state.mouse_press_col = null;
         state.mouse_press_row = null;
         return;
@@ -127,7 +127,16 @@ pub fn handleMouseEventWithClient(
         return;
     }
 
+    if (state.editingProviderSetup() and mouse.button != .left) return;
     const wheel = mouse.button == .wheel_up or mouse.button == .wheel_down;
+    if (wheel and state.reconcile_review != null) {
+        if (client_opt) |client| {
+            var sink: std.Io.Writer = .fixed(&.{});
+            try handleKeyPressInner(l0, vx, &sink, client, state, .{ .codepoint = if (mouse.button == .wheel_up) vaxis.Key.up else vaxis.Key.down });
+            state.immediate_render_needed = true;
+        }
+        return;
+    }
     if (wheel and state.focus_layout and state.rewind_panel_open and state.rewind_step != .pick_turn) {
         if (state.rewind_confirm) return;
         const old = state.rewind_scope;
@@ -178,6 +187,12 @@ pub fn handleMouseEventWithClient(
                 const target = state_mod.mouseTarget(state, mouse.row, mouse.col);
                 switch (target) {
                     .none => {},
+                    .reference => {
+                        try insertSanitizedText(l0, state, "@");
+                        if (client_opt) |client| maybeRefreshAtWorkspaceFiles(l0, client, state);
+                        state.immediate_render_needed = true;
+                    },
+                    .control => |hit| return activatePanelControl(l0, vx, client_opt, state, hit),
                     .composer, .commands => {
                         if (state.focus_key != null) leaveInspection(state);
                         if (target == .commands) {
@@ -218,13 +233,7 @@ pub fn handleMouseEventWithClient(
                     },
                     .picker => |index| {
                         // Browsing a value, including a theme, never persists it.
-                        if (state.panel.timeline_nested) {
-                            if (index >= theme.TimelinePreset.all.len) return;
-                            const before = state.timeline_prefs;
-                            state.timeline_prefs.detail = theme.TimelineDetail.fromPreset(theme.TimelinePreset.all[index]);
-                            recordTimelineChange(state, before, false);
-                            state.immediate_render_needed = true;
-                        } else if (index < state.cfg_picker.?.vp.total_items) {
+                        if (index < state.cfg_picker.?.vp.total_items) {
                             state.confirm_remove = false;
                             state.cfg_picker.?.vp.selected = index;
                             previewConfigPicker(l0, state);
@@ -292,11 +301,6 @@ pub fn handleMouseEventWithClient(
                     state.panel.jobs_vp.moveUp(state.panel.bodyRows());
                     if (!std.meta.eql(prev, state.panel.jobs_vp)) state.immediate_render_needed = true;
                 } else if (state.panel.tab == .timeline) {
-                    if (state.panel.timeline_nested) {
-                        try handleTimelinePanelKey(l0, state, .{ .codepoint = vaxis.Key.up });
-                        state.immediate_render_needed = true;
-                        return;
-                    }
                     const prev = state.panel.timeline_vp;
                     state.panel.timeline_vp.total_items = if (state.panel.timeline_advanced_open) 11 else 7;
                     state.panel.timeline_vp.moveUp(state.panel.bodyRows());
@@ -350,11 +354,6 @@ pub fn handleMouseEventWithClient(
                     state.panel.jobs_vp.moveDown(state.panel.bodyRows());
                     if (!std.meta.eql(prev, state.panel.jobs_vp)) state.immediate_render_needed = true;
                 } else if (state.panel.tab == .timeline) {
-                    if (state.panel.timeline_nested) {
-                        try handleTimelinePanelKey(l0, state, .{ .codepoint = vaxis.Key.down });
-                        state.immediate_render_needed = true;
-                        return;
-                    }
                     const prev = state.panel.timeline_vp;
                     state.panel.timeline_vp.total_items = if (state.panel.timeline_advanced_open) 11 else 7;
                     state.panel.timeline_vp.moveDown(state.panel.bodyRows());
@@ -382,6 +381,87 @@ pub fn handleMouseEventWithClient(
         },
         else => {},
     }
+}
+
+fn activatePanelControl(l0: std.mem.Allocator, vx: *vaxis.Vaxis, client_opt: ?*serve.Client, state: *TuiAppState, hit: state_mod.PanelHit) !void {
+    if (state.pending_question != null and hit.kind != .question) return;
+    if (state.pending_approval != null and state.pending_question == null and hit.kind != .approval) return;
+    state.hit_count = 0;
+    state.immediate_render_needed = true;
+    if (hit.kind == .timeline and state.panel.open and state.panel.timeline_nested and state.reconcile_review == null) {
+        if (hit.index) |index| state.panel.timeline_vp.selected = index;
+        if (hit.key == vaxis.Key.escape) {
+            if (state.direct_command_picker) closeDataPanel(l0, state) else {
+                undoTimelinePreview(state);
+                state.panel.openTab(.config);
+            }
+        } else try handleTimelinePanelKey(l0, state, .{ .codepoint = hit.key });
+        return;
+    }
+    const client = client_opt orelse return;
+    // No mouse selection grants permission or discards a turn.
+    // Only an explicit footer action dispatches a submit key.
+    switch (hit.kind) {
+        .timeline => return,
+        .question => {
+            const pq = if (state.pending_question) |*q| q else return;
+            if (hit.request != std.hash.Wyhash.hash(0, pq.questionId()) or pq.submit_state == .submitting) return;
+            if (hit.index) |i| {
+                if (i > pq.options.items.len or pq.other_active) return;
+                pq.selected_idx = i;
+                pq.vp.selected = i;
+                if (pq.multi_select and i < pq.options.items.len) try pq.toggleOptionChecked(l0, i);
+                return;
+            }
+        },
+        .approval => {
+            const ap = if (state.pending_approval) |*a| a else return;
+            if (state.pending_question != null or ap.approval_id != hit.request or ap.submit_state == .submitting) return;
+            if (hit.index) |i| {
+                if (!ap.deny_note_active) ap.selected_opt = @intCast(i);
+                return;
+            }
+        },
+        else => {
+            if (state.pending_question != null or state.pending_approval != null) return;
+            switch (hit.kind) {
+                .rewind => {
+                    if (!state.rewind_panel_open or hit.request != @backingInt(state.rewind_step)) return;
+                    if (hit.index) |i| {
+                        if (state.rewind_step == .pick_turn and i < state.rewind_turns.items.len) state.rewind_vp.selected = i;
+                        if (state.rewind_step == .pick_mode and !state.rewind_confirm) state.rewind_scope = @intCast(i);
+                        return;
+                    }
+                },
+                .review => if (state.review_line == null or state.rewind_panel_open) return,
+                .reconcile => {
+                    const r = if (state.reconcile_review) |*review| review else return;
+                    if (hit.index) |i| {
+                        if (!r.confirming and i < state.unknown_calls.items.len and r.index != i) {
+                            l0.free(r.note);
+                            r.note = "";
+                            r.index = i;
+                        }
+                        return;
+                    }
+                },
+                .picker => if (state.cfg_picker == null) return,
+                .connection => {
+                    if (!state.editingProviderSetup() or hit.request != @backingInt(state.provider_setup)) return;
+                    if (hit.index) |i| {
+                        if (state.provider_setup == .choice) state.connection.preset = i;
+                        if (state.provider_setup == .models) state.connection.selected = i;
+                        return;
+                    }
+                },
+                else => unreachable,
+            }
+        },
+    }
+    // Modal keys only change UI state or issue RPCs. The outer
+    // event loop handles terminal color changes for mouse input.
+    var sink: std.Io.Writer = .fixed(&.{});
+    try handleKeyPressInner(l0, vx, &sink, client, state, .{ .codepoint = hit.key });
 }
 
 fn undoTimelinePreview(state: *TuiAppState) void {
@@ -552,6 +632,7 @@ fn editPickerText(l0: std.mem.Allocator, state: *TuiAppState, key: vaxis.Key) !v
 }
 
 fn closeDataPanel(l0: std.mem.Allocator, state: *TuiAppState) void {
+    state.cancelReconcile(l0);
     if (state.panel.timeline_nested) undoTimelinePreview(state);
     if (state.editingProviderSetup()) {
         if (state.provider_setup == .saving) return;
@@ -593,8 +674,15 @@ pub fn handleKeyPress(
     state: *TuiAppState,
     key: vaxis.Key,
 ) !void {
+    state.hit_count = 0;
+    const cancelling_text_send = state.unknown_slash_confirm_hash != 0 and key.matches(vaxis.Key.escape, .{});
+    if (!key.matches(vaxis.Key.enter, .{})) state.cancelSlashConfirmation();
     if (state.preview != null) {
         if (key.matches(vaxis.Key.escape, .{}) or key.matches('i', .{ .alt = true }) or key.matches('q', .{})) state.preview = null;
+        return;
+    }
+    if (state.focus_layout and cancelling_text_send and !state.isModalOpen()) {
+        state.clearComposerDraft(l0);
         return;
     }
     if (state.req_attachment != null and key.matches(vaxis.Key.escape, .{})) {
@@ -985,8 +1073,8 @@ fn handleKeyPressInner(
                     state.rewind_restore_files = false;
                     state.rewind_scope = 0;
                     if (state.focus_layout) rpc.requestRestorePreview(client, state, target.turn_idx);
-                } else if (target.turn_idx == 0 and active_turn_count > 0) {
-                    state.rewind_step = .confirm_clear_all;
+                } else if (state.focus_layout or (target.turn_idx == 0 and active_turn_count > 0)) {
+                    state.rewind_step = .confirm_chat;
                 } else {
                     try sendSessionRewindRpc(l0, client, state, target.turn_idx, false);
                     state.rewind_panel_open = false;
@@ -998,7 +1086,7 @@ fn handleKeyPressInner(
             return;
         }
 
-        if (state.rewind_step == .confirm_clear_all) {
+        if (state.rewind_step == .confirm_chat) {
             if (key.matches(vaxis.Key.escape, .{}) or
                 (!key.mods.ctrl and !key.mods.alt and (key.matches('n', .{}) or key.matches('q', .{}))))
             {
@@ -1008,7 +1096,10 @@ fn handleKeyPressInner(
             if (key.matches(vaxis.Key.enter, .{}) or
                 (!key.mods.ctrl and !key.mods.alt and key.matches('y', .{})))
             {
-                try sendSessionRewindRpc(l0, client, state, 0, false);
+                if (state.rewind_vp.selected >= state.rewind_turns.items.len) return;
+                const target = state.rewind_turns.items[state.rewind_vp.selected];
+                if (target.kind != .turn) return;
+                try sendSessionRewindRpc(l0, client, state, target.turn_idx, false);
                 state.rewind_panel_open = false;
                 state.rewind_step = .pick_turn;
                 state.rewind_restore_files = false;
@@ -1221,6 +1312,36 @@ fn handleKeyPressInner(
 
     if (state.editingProviderSetup()) return handleConnectionKey(l0, client, state, key);
 
+    if (state.reconcile_review) |*review| {
+        if (key.matches(vaxis.Key.escape, .{}) or key.matches('q', .{}) or key.matches('n', .{})) {
+            closeDataPanel(l0, state);
+        } else if (review.confirming) {
+            if (key.matches('y', .{}) and review.presented and !state.is_running and state.req_outcome_reconcile == null) {
+                const id = state.unknown_calls.items[review.index];
+                sendOutcomeReconcileRpc(l0, client, state, id, if (review.note.len > 0) review.note else "verified by user") catch {
+                    review.confirming = false;
+                    return state.setNotice(state.language().text("Cannot submit review", "无法提交核对结果"));
+                };
+                state.command_origin.deinit(l0);
+                closeDataPanel(l0, state);
+                state.setNotice(state.language().text("Recording review…", "正在记录核对结果…"));
+            }
+        } else if (key.matches(vaxis.Key.enter, .{})) {
+            review.confirming = true;
+            review.presented = false;
+        } else if (key.matches(vaxis.Key.up, .{}) or key.matches(vaxis.Key.down, .{})) {
+            const n = state.unknown_calls.items.len;
+            const next = (review.index + if (key.codepoint == vaxis.Key.up) n - 1 else @as(usize, 1)) % n;
+            if (next != review.index) {
+                // A note supplied for one call must never be applied to another.
+                l0.free(review.note);
+                review.note = "";
+                review.index = next;
+            }
+        }
+        return;
+    }
+
     // Priority modal capture 4: Command Data Panel
     if (state.panel.open) {
         if (state.cfg_picker != null) {
@@ -1252,7 +1373,12 @@ fn handleKeyPressInner(
             return;
         }
         if (key.codepoint >= '1' and key.codepoint <= '6' and !key.mods.ctrl and !key.mods.alt) {
-            if (state.focus_layout and key.codepoint != '6') return;
+            if (state.focus_layout) {
+                if (state.panel.tab != .config) return;
+                // Compatibility shortcuts enter the same pages as /context,
+                // /jobs, /status, /help and /timeline. No second set of tabs.
+                if (key.codepoint == '6') return openTimelinePicker(state);
+            }
             const idx: u8 = @intCast(key.codepoint - '1');
             switchPanelTab(l0, client, state, @fromBackingInt(@intCast(idx)));
             return;
@@ -1479,6 +1605,10 @@ fn handleKeyPressInner(
                             state.clearComposerDraft(l0);
                             return;
                         }
+                        if (state.focus_layout and id == .thinking and state.settingLocked(.effort)) {
+                            state.clearComposerDraft(l0);
+                            return state.setNotice(state.language().text("Reasoning unavailable for this model", "当前模型的思考强度不可调整"));
+                        }
                         if (state.focus_layout and (id == .theme or id == .model or id == .provider)) {
                             openSettings(state);
                             const field: ConfigFieldId = switch (id) {
@@ -1505,21 +1635,49 @@ fn handleKeyPressInner(
                         if (!try submitOrQueuePrompt(l0, client, state, expanded)) return;
                         state.clearComposerDraft(l0);
                     },
+                    .setting => |id| {
+                        openSettings(state);
+                        state.panel.selectConfig(id);
+                        finishPaletteCommand(l0, state);
+                    },
+                    .timeline_option => |i| {
+                        openTimelinePicker(state);
+                        state.direct_command_picker = true;
+                        state.panel.timeline_advanced_open = i == 0;
+                        state.panel.timeline_vp.selected = i + 1;
+                        finishPaletteCommand(l0, state);
+                    },
+                    .shortcut => |i| {
+                        state.clearComposerDraft(l0);
+                        const action_key = state_mod.discoverable[i].key;
+                        if (action_key.codepoint == '@') {
+                            try insertSanitizedText(l0, state, "@");
+                            maybeRefreshAtWorkspaceFiles(l0, client, state);
+                        } else if (action_key.codepoint == 'r' and (state.retry_prompt == null or state.is_running)) {
+                            state.setNotice(state.language().text("No failed request to recall", "暂无可取回的失败请求"));
+                        } else if (action_key.codepoint == 'z' and state.removed_queue == null) {
+                            state.setNotice(state.language().text("No removal to undo", "暂无可撤销的移除操作"));
+                        } else try handleKeyPressInner(l0, vx, tty_w, client, state, action_key);
+                    },
                     .diff => {
+                        state.clearComposerDraft(l0);
+                        if (state.chrome.modified_files.items.len == 0) return state.setNotice(state.language().text("No file changes yet", "暂无文件改动"));
                         selectReview(state, 0, state.md.lines.items.len, false);
                     },
                     .queue => {
                         state.clearComposerDraft(l0);
+                        if (state.queue.items.items.len == 0) return state.setNotice(state.language().text("Send while running to queue a message", "生成时发送消息即可加入队列"));
                         state.queue.focused = true;
                     },
                     .stash => {
                         state.clearComposerDraft(l0);
+                        if (state.stash.text.items.len == 0) return state.setNotice(state.language().text("Type a draft and press Ctrl+S to stash it", "输入草稿后按 Ctrl+S 暂存，再按一次取回"));
                         state.stash.exchange(state);
                     },
                 }
                 return;
             }
-            if (state.focus_layout and resolveSlashCommand(state.composer.items) == null and unknownSlashCommandName(state.composer.items) == null) return;
+            if (state.focus_layout and state.composer.items.len == 1) return;
         }
     }
 
@@ -1736,10 +1894,23 @@ fn selectReview(state: *TuiAppState, start: usize, end: usize, forward: bool) vo
 }
 
 fn finishPaletteCommand(l0: std.mem.Allocator, state: *TuiAppState) void {
-    if (state.focus_layout and state.panel.open and state.composer.items.len > 0) {
+    if (state.focus_layout and state.panel.open and state.composer.items.len > 0 and
+        resolveSlashCommand(state.composer.items) == null)
+    {
         state.command_viewport = state.slash_popup_vp;
         state.command_origin.exchange(state);
     } else state.clearComposerDraft(l0);
+}
+
+// Guard failed intent searches as well as ASCII command names. Keep literal
+// paths such as /tmp/a.txt available as prompts without a second Enter.
+fn unrecognizedCommand(focus: bool, text: []const u8) ?[]const u8 {
+    if (unknownSlashCommandName(text)) |name| return name;
+    if (!focus or text.len < 2 or text[0] != '/') return null;
+    if (std.mem.indexOfScalar(u8, text[1..], '/')) |end| {
+        if (resolveSlashCommand(text[0 .. end + 1]) == null) return null;
+    }
+    return text[1..];
 }
 
 fn handleComposerKey(l0: std.mem.Allocator, vx: *vaxis.Vaxis, tty_w: *std.Io.Writer, client: *serve.Client, state: *TuiAppState, key: vaxis.Key) !void {
@@ -1956,6 +2127,10 @@ fn handleComposerKey(l0: std.mem.Allocator, vx: *vaxis.Vaxis, tty_w: *std.Io.Wri
         if (text.len == 0) return;
 
         if (resolveSlashCommand(text)) |slash| {
+            if (state.focus_layout and slash.spec.id == .thinking and state.settingLocked(.effort)) {
+                state.clearComposerDraft(l0);
+                return state.setNotice(state.language().text("Reasoning unavailable for this model", "当前模型的思考强度不可调整"));
+            }
             if (slash.args.len == 0 and slash.spec.id != .provider and slashCmdHasArgPicker(slash.spec.id)) {
                 state.clearComposerDraft(l0);
                 try state.composer.append(l0, '/');
@@ -1971,21 +2146,19 @@ fn handleComposerKey(l0: std.mem.Allocator, vx: *vaxis.Vaxis, tty_w: *std.Io.Wri
         } else if (try tryExecuteCustomSlashCommand(l0, client, state, text)) {
             if (state.provider_setup != .configured) return;
             // Custom slash command submits expanded prompt; sendPromptRpc / steer records history.
-        } else if (unknownSlashCommandName(text)) |bad_name| {
+        } else if (unrecognizedCommand(state.focus_layout, text)) |bad_name| {
             // Typo guard: never silently send `/typo` to the model. Second Enter on the same text sends it.
             const h = std.hash.Wyhash.hash(0x2f, text);
             if (state.unknown_slash_confirm_hash != h) {
-                state.unknown_slash_confirm_hash = h;
                 var nb: [96]u8 = undefined;
                 const msg = if (state.language() == .zh)
                     "未知命令 · 再按 Enter 作为文本发送"
-                else
-                    std.fmt.bufPrint(&nb, "unknown command /{s} · Enter again to send as text", .{bad_name[0..@min(bad_name.len, 24)]}) catch "unknown command · Enter again to send as text";
-                state.setNotice(msg);
+                else if (bad_name.len > 20) "unknown command · Enter again to send as text" else std.fmt.bufPrint(&nb, "unknown command /{s} · Enter again to send as text", .{bad_name}) catch "unknown command · Enter again to send as text";
+                state.confirmSlashAsText(h, msg);
                 state.slash_popup_dismissed = true;
                 return;
             }
-            state.unknown_slash_confirm_hash = 0;
+            state.cancelSlashConfirmation();
             if (!try submitOrQueuePrompt(l0, client, state, text)) return;
         } else {
             if (!try submitOrQueuePrompt(l0, client, state, text)) return;
@@ -2398,7 +2571,13 @@ fn handleConfigPickerKey(l0: std.mem.Allocator, client: *serve.Client, state: *T
 
 fn handleTimelinePanelKey(l0: std.mem.Allocator, state: *TuiAppState, key: vaxis.Key) !void {
     if (state.panel.timeline_nested and key.matches(vaxis.Key.enter, .{})) {
+        const changed = state.timeline_prefs_dirty;
+        if (changed and !state.flushTimelinePrefsToDisk(l0)) {
+            state.setNotice("failed to save timeline prefs");
+            return;
+        }
         finishTimelineEdit(l0, state);
+        if (changed) state.setFeedback(.transient, "Timeline saved");
         if (state.direct_command_picker) {
             state.command_origin.deinit(l0);
             closeDataPanel(l0, state);
@@ -2409,21 +2588,18 @@ fn handleTimelinePanelKey(l0: std.mem.Allocator, state: *TuiAppState, key: vaxis
     state.panel.timeline_vp.total_items = item_count;
     const up = key.matches(vaxis.Key.up, .{}) or key.matches('k', .{});
     const down = key.matches(vaxis.Key.down, .{}) or key.matches('j', .{});
-    if (up and !state.panel.timeline_nested) {
+    if (up) {
         state.panel.timeline_vp.moveUpWrap(state.panel.bodyRows());
         return;
     }
-    if (down and !state.panel.timeline_nested) {
+    if (down) {
         state.panel.timeline_vp.moveDownWrap(state.panel.bodyRows());
         return;
     }
 
-    const sel = if (state.panel.timeline_nested) 0 else @min(state.panel.timeline_vp.selected, item_count - 1);
-    // The nested list is a preview. In the advanced panel only single-value rows step.
-    const can_step = !state.focus_layout or (!state.panel.timeline_nested and
-        (sel == 0 or sel >= @as(usize, if (state.panel.timeline_advanced_open) 6 else 2)));
-    const is_left = up or (can_step and key.matches(vaxis.Key.left, .{}));
-    const is_right = down or (can_step and key.matches(vaxis.Key.right, .{}));
+    const sel = @min(state.panel.timeline_vp.selected, item_count - 1);
+    const is_left = key.matches(vaxis.Key.left, .{});
+    const is_right = key.matches(vaxis.Key.right, .{});
     const is_enter = key.matches(vaxis.Key.enter, .{});
     const is_space = (key.codepoint == ' ' and !key.mods.ctrl and !key.mods.alt);
     var changed = false;
@@ -2434,14 +2610,12 @@ fn handleTimelinePanelKey(l0: std.mem.Allocator, state: *TuiAppState, key: vaxis
         return;
     }
     if (state.focus_layout and key.matches('r', .{})) {
-        if (state.panel.timeline_nested) {
-            state.timeline_prefs.detail = TuiAppState.focus_defaults.detail;
-        } else state.timeline_prefs = TuiAppState.focus_defaults;
+        state.timeline_prefs = TuiAppState.focus_defaults;
         changed = true;
     } else if (sel == 0) {
         if (is_left or is_right or is_enter or is_space) {
             const current = state.timeline_prefs.detail.matchedPreset() orelse theme.TimelinePreset.compact;
-            const wrap = (state.focus_layout and !state.panel.timeline_nested) or is_enter or is_space;
+            const wrap = state.focus_layout or is_enter or is_space;
             const new_p = current.step(is_left, wrap);
             state.timeline_prefs.detail = theme.TimelineDetail.fromPreset(new_p);
             if (!state.focus_layout) state.clearFoldOverrides();
@@ -2465,6 +2639,8 @@ fn handleTimelinePanelKey(l0: std.mem.Allocator, state: *TuiAppState, key: vaxis
                 cs.placement = .hidden;
             }
             changed = true;
+        } else if (state.panel.timeline_nested and cs.placement == .hidden) {
+            return;
         } else if (key.matches('g', .{}) or is_left or is_right) {
             cs.placement = if (cs.placement == .grouped) .separate else .grouped;
             cs.last_visible = cs.placement;
@@ -2535,6 +2711,8 @@ fn openTimelinePicker(state: *TuiAppState) void {
     state.panel.selectConfig(.view);
     state.panel.openTab(.timeline);
     state.panel.timeline_nested = true;
+    state.panel.timeline_top = 0;
+    state.panel.timeline_advanced_open = false;
     state.panel.timeline_vp.selected = 0;
 }
 
@@ -3069,27 +3247,17 @@ pub fn executeSlashCommand(
                 state.setNotice("cannot reconcile while running (Esc to interrupt)");
                 return;
             }
+            const lang = state.language();
+            if (state.req_outcome_reconcile != null) return state.setNotice(lang.text("Review in progress", "正在核对，请稍候"));
+            if (state.unknown_calls.items.len == 0) return state.setNotice(lang.text("No unresolved calls", "没有待核对的工具调用"));
             const arg = std.mem.trim(u8, slash.args, " \t\r\n");
-            if (arg.len == 0) {
-                if (state.unknown_calls.items.len == 0) {
-                    state.setNotice("no unresolved tool calls");
-                } else {
-                    try sendOutcomeReconcileRpc(l0, client, state, state.unknown_calls.items[0], "verified by user");
-                    state.setNotice("reconciling tool call...");
-                }
-            } else {
-                var split_idx = arg.len;
-                for (arg, 0..) |c, idx| {
-                    if (c == ' ' or c == '\t') {
-                        split_idx = idx;
-                        break;
-                    }
-                }
-                const cid = arg[0..split_idx];
-                const note = std.mem.trim(u8, arg[split_idx..], " \t");
-                try sendOutcomeReconcileRpc(l0, client, state, cid, note);
-                state.setNotice("reconciling tool call...");
-            }
+            const end = std.mem.indexOfAny(u8, arg, " \t") orelse arg.len;
+            const index: usize = if (end == 0) 0 else for (state.unknown_calls.items, 0..) |id, i| {
+                if (std.mem.eql(u8, id, arg[0..end])) break i;
+            } else return state.setNotice(lang.text("Unknown call ID", "找不到该调用 ID"));
+            state.cancelReconcile(l0);
+            state.reconcile_review = .{ .index = index, .note = try l0.dupe(u8, std.mem.trim(u8, arg[end..], " \t")) };
+            state.panel.openTab(.status);
         },
         .help => state.panel.openTab(.help),
         .theme => {
@@ -3132,7 +3300,11 @@ pub fn executeSlashCommand(
                     return;
                 }
             }
-            state.panel.openTab(.timeline);
+            if (state.focus_layout) {
+                if (arg.len > 0) return state.setNotice(state.language().text("Unknown preset. Use /timeline", "未知预设，请使用 /timeline 选择"));
+                openTimelinePicker(state);
+                state.direct_command_picker = true;
+            } else state.panel.openTab(.timeline);
             state.setFeedback(.routine, "timeline settings");
         },
         .compact => {
@@ -3157,6 +3329,11 @@ pub fn executeSlashCommand(
             if (arg.len == 0) {
                 openRewindPanel(l0, client, state);
             } else if (parseRewindArgs(arg)) |parsed| {
+                if (state.focus_layout) {
+                    openRewindPanel(l0, client, state);
+                    state.rewind_request = .{ .turn = parsed.turn_idx, .files = parsed.restore_files };
+                    return;
+                }
                 try sendSessionRewindRpc(l0, client, state, parsed.turn_idx, parsed.restore_files);
                 state.setNotice("rewinding...");
             } else {
@@ -3296,6 +3473,8 @@ fn openRewindPanel(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppS
     _ = state.flushTimelinePrefsToDisk(l0);
     state.queue.focused = false;
     state.clearRewindTurns(l0);
+    state.rewind_request = null;
+    state.rewind_confirm = false;
     state.rewind_vp = .{};
     state.rewind_panel_open = true;
     state.rewind_step = .pick_turn;

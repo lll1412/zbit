@@ -991,8 +991,31 @@ def check_focus_content(root: Path, env: dict[str, str], port: int, mock: MockOp
         wait("每次询问")
         snapshot("status")
         session.write(esc)
-        wait("── 命令")
-        assert "/status" in session.screen.full_text() and "▸ /status" not in session.screen.full_text()
+        wait("问点什么")
+        assert "/status" not in session.screen.full_text()
+        # Keyword and shortcut searches are local, even when the query contains spaces.
+        requests_before = len(mock.focus_requests)
+        for query in ("/Ctrl+P 6", "/宽度"):
+            session.write(query.encode() + b"\r")
+            wait("▸ 时间线宽度")
+            if query == "/宽度":
+                snapshot("timeline-width")
+            session.write(b"\x1b[C")
+            wait("宽屏")
+            session.write(esc)
+            wait("── 命令")
+            session.write(esc)
+            wait("问点什么")
+        session.write(b"/Ctrl+P 9\r")
+        wait("作为文本发送")
+        snapshot("local-command-guard")
+        session.write(esc)
+        wait("问点什么")
+        assert "作为文本发送" not in session.screen.full_text()
+        assert len(mock.focus_requests) == requests_before
+        session.write(b"/timeline \r")
+        wait("时间线宽度")
+        assert "适中" in session.screen.full_text()
         session.write(esc)
         wait("问点什么")
         # Excluded names must not appear even before the query is narrowed.
@@ -1037,11 +1060,14 @@ def check_focus_content(root: Path, env: dict[str, str], port: int, mock: MockOp
             info_row = 30 if width < 90 else 31
             assert "询问 · fixture-vision" in session.screen.row_text(info_row)
             if width == 42:
+                assert "@ 文件" in view and "/ 命令" in view
                 # Real input, a transient notice, overlays and Esc must all
                 # preserve the editor rules, model row and telemetry columns.
                 identity = session.screen.row_text(30)
                 speed_col = session.screen.grid[31].index("»")
                 for keys, label in ((b"draft", "draft"), (b"\x13", "已暂存"), (b"\x10", "▸ 模型"),
+                                    (b"\x1b[B" * 4, "Enter 预览"), (b"\x1b[B", "Enter 布局"),
+                                    (b"\r", "时间线宽度"), (esc, "Enter 布局"),
                                     (esc, "END_1"), (b"/", "── 命令"), (esc, "END_1"),
                                     (clear + b"@chart", "@assets/chart.png"), (esc, "END_1")):
                     session.write(keys)
@@ -1288,8 +1314,6 @@ def main() -> int:
                 dock.wait_for(lambda s: "设置 / 主题" in s.full_text(), timeout=4, desc="direct theme picker")
                 assert "深色" in dock.screen.full_text() and "dark" not in dock.screen.full_text()
                 dock.write(b"\x1b")
-                dock.wait_for(lambda s: home_query(s, "/theme"), timeout=4, desc="restore theme query")
-                dock.write(b"\x1b")
                 dock.wait_for(lambda s: "问点什么" in s.row_text(entry_row), timeout=4, desc="close theme search")
                 dock.write(b"/theme ")
                 dock.wait_for(lambda s: home_query(s, "/theme ") and "fn retry" in s.full_text()
@@ -1435,7 +1459,8 @@ def main() -> int:
                 dock.write(b"t")
                 dock.wait_for(lambda s: "设置 / 时间线" in s.full_text() and "修复测试" in s.full_text(),
                               timeout=4, desc="timeline preview")
-                dock.write(b"\x1b[B" * 4)
+                assert "时间线宽度" in dock.screen.full_text()
+                dock.write(b"\x1b[C" * 2)
                 dock.wait_for(lambda s: "zig build test" in s.full_text() and "+ expect(n == 3)" in s.full_text(),
                               timeout=4, desc="expanded timeline preview")
                 dock.write(b"\x1b")
