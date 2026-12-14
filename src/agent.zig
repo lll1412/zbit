@@ -4887,7 +4887,61 @@ fn commitStagedWalHydration(
     old_unknown_calls.deinit(l0);
 }
 
+fn resetDelegationStateForRootSwitch(self: *Session) void {
+    const l0 = self.allocs.l0;
+    const mgr = self.manager orelse self.owned_manager;
+    var old_ids: std.ArrayList([]u8) = .empty;
+    defer {
+        for (old_ids.items) |id| l0.free(id);
+        old_ids.deinit(l0);
+    }
+
+    {
+        self.mailbox_mutex.lockUncancelable(self.io);
+        defer self.mailbox_mutex.unlock(self.io);
+
+        for (self.children.items) |*cr| {
+            const dup = l0.dupe(u8, cr.child_session_id) catch null;
+            if (dup) |d| {
+                old_ids.append(l0, d) catch l0.free(d);
+            }
+            cr.deinit(l0);
+        }
+        self.children.clearRetainingCapacity();
+
+        for (self.pending_completions.items) |*pc| pc.deinit(l0);
+        self.pending_completions.clearRetainingCapacity();
+
+        var sck_it = self.seen_completion_keys.iterator();
+        while (sck_it.next()) |e| l0.free(e.key_ptr.*);
+        self.seen_completion_keys.clearRetainingCapacity();
+
+        self.total_spawns = 0;
+        self.mailbox_cond.broadcast(self.io);
+    }
+
+    {
+        self.mutex.lockUncancelable(self.io);
+        for (self.subagent_events.items) |*sev| sev.deinit(l0);
+        self.subagent_events.clearRetainingCapacity();
+        self.mutex.unlock(self.io);
+    }
+
+    if (mgr) |m| {
+        for (old_ids.items) |cid| {
+            if (m.acquireLease(cid)) |entry| {
+                defer m.releaseLease(entry);
+                entry.session.pushCommand(.close) catch {
+                    entry.session.cancel_scope.cancel(self.io);
+                    entry.session.cancelPendingInteractions();
+                };
+            }
+        }
+    }
+}
+
 fn resetPerSessionRuntimeState(self: *Session) void {
+    resetDelegationStateForRootSwitch(self);
     const l0 = self.allocs.l0;
     {
         self.history_mutex.lockUncancelable(self.io);
@@ -6007,12 +6061,36 @@ fn executeTurnSafe(self: *Session, prompt: []const u8, cmd_epoch: u64) void {
 
 fn executeTurnSafeWithInput(self: *Session, prompt: []const u8, cmd_epoch: u64, input_meta: TurnInputMeta) void {
     var emitted_done = false;
-    executeTurnWithInput(self, prompt, cmd_epoch, input_meta, &emitted_done) catch |err| {
+    var attempted_turn_id: u64 = self.next_turn_id;
+    executeTurnWithInput(self, prompt, cmd_epoch, input_meta, &emitted_done, &attempted_turn_id) catch |err| {
+        if (self.lineage != null) {
+            finalizeChildPreLoopFailure(self, attempted_turn_id, @errorName(err));
+        }
         if (!emitted_done) {
-            const tid = self.next_turn_id -| 1;
-            emitEvent(self, .{ .done = .{ .turn_id = tid, .ok = false, .err_msg = @errorName(err) } }) catch {};
+            emitEvent(self, .{ .done = .{ .turn_id = attempted_turn_id, .ok = false, .err_msg = @errorName(err) } }) catch {};
         }
     };
+}
+
+fn finalizeChildPreLoopFailure(self: *Session, turn_id: u64, err_name: []const u8) void {
+    const l0 = self.allocs.l0;
+    {
+        self.mailbox_mutex.lockUncancelable(self.io);
+        self.turn_active_for_steer = false;
+        self.mailbox_mutex.unlock(self.io);
+    }
+
+    if (self.last_turn_unclosed) {
+        persistTurnEnd(self, l0, turn_id, 0, 0, .failed, err_name) catch {};
+    }
+
+    var prepared = prepareChildReportAndRef(self, l0, .failed, err_name) catch {
+        const empty_ref: store.OwnedPayloadRef = .{};
+        deliverChildCompletionToParent(self, turn_id, .failed, err_name, &empty_ref, "{}");
+        return;
+    };
+    defer prepared.deinit(l0);
+    deliverChildCompletionToParent(self, turn_id, .failed, err_name, &prepared.report_ref, prepared.inline_json);
 }
 
 fn emitEvent(self: *Session, payload: EventPayload) !void {
@@ -9272,7 +9350,7 @@ fn evaluateStepGuardrails(
 }
 
 fn executeTurn(self: *Session, prompt: []const u8, cmd_epoch: u64, emitted_done: *bool) !void {
-    return executeTurnWithInput(self, prompt, cmd_epoch, .{}, emitted_done);
+    return executeTurnWithInput(self, prompt, cmd_epoch, .{}, emitted_done, null);
 }
 
 fn executeTurnWithInput(
@@ -9281,6 +9359,7 @@ fn executeTurnWithInput(
     cmd_epoch: u64,
     input_meta: TurnInputMeta,
     emitted_done: *bool,
+    attempted_turn_id_out: ?*u64,
 ) !void {
     try self.state_op_mutex.lock(self.io);
     defer self.state_op_mutex.unlock(self.io);
@@ -9308,6 +9387,7 @@ fn executeTurnWithInput(
 
     const turn_id = self.next_turn_id;
     self.next_turn_id += 1;
+    if (attempted_turn_id_out) |p_tid| p_tid.* = turn_id;
 
     const cancel_token = self.cancel_scope.beginEpoch(self.io, cmd_epoch);
     defer self.cancel_scope.clearActiveEpoch(self.io, cancel_token.epoch);
@@ -10792,9 +10872,12 @@ fn resolveSubagentConfigImpl(
     const ceiling_perm = opts.launch_permission_ceiling orelse parent_perm;
     const eff_perm = minPermMode(parent_perm, minPermMode(role_perm, ceiling_perm));
 
-    const has_isolated_cwd = (opts.isolated_cwd != null and opts.isolated_cwd.?.len > 0) or
-        (opts.worktree_id != null and opts.worktree_id.?.len > 0);
-    const eff_isolation: ext_mod.AgentIsolation = if (has_isolated_cwd) .worktree else role_def.isolation;
+    const parent_cwd = self.effectiveCwd();
+    const has_isolated_cwd = if (opts.isolated_cwd) |ic|
+        (ic.len > 0 and !std.mem.eql(u8, std.mem.trimEnd(u8, ic, "/\\"), std.mem.trimEnd(u8, parent_cwd, "/\\")))
+    else
+        false;
+    const eff_isolation: ext_mod.AgentIsolation = if (has_isolated_cwd) .worktree else .shared_readonly;
     const is_shared_ws = (eff_isolation == .shared_readonly);
     const eff_sb: ext_mod.SandboxMode = if (is_shared_ws) .read_only else parent_sb;
 
@@ -10844,10 +10927,7 @@ fn resolveSubagentConfigImpl(
     const role_dup = try alloc.dupe(u8, role_def.name);
     errdefer alloc.free(role_dup);
 
-    const raw_cwd = if (opts.isolated_cwd) |ic|
-        (if (ic.len > 0) ic else self.effectiveCwd())
-    else
-        self.effectiveCwd();
+    const raw_cwd = if (has_isolated_cwd) opts.isolated_cwd.? else parent_cwd;
     const cwd_dup = try alloc.dupe(u8, raw_cwd);
     errdefer alloc.free(cwd_dup);
 
@@ -11805,8 +11885,10 @@ fn deliverChildCompletionToParent(
         parent.seen_completion_keys.put(pl0, dedup_key, {}) catch return;
         owns_dedup_key = false;
 
+        var found_cr = false;
         for (parent.children.items) |*cr| {
             if (std.mem.eql(u8, cr.child_session_id, lin.session_id)) {
+                found_cr = true;
                 host_op = cr.host_op_id;
                 is_bg = cr.background;
                 parent_bg = cr.parent_branch_generation;
@@ -11826,6 +11908,9 @@ fn deliverChildCompletionToParent(
                 call_id_copy = if (cr.call_id.len > 0) pl0.dupe(u8, cr.call_id) catch &.{} else &.{};
                 break;
             }
+        }
+        if (!found_cr) {
+            return;
         }
 
         const cur_parent_gen = parent.getBranchGeneration();
@@ -20181,16 +20266,22 @@ test "PR2 monotonic permission & tool clamping, ext.AgentDef, depth/quota limits
         \\disallowed_tools:
         \\  - bash
         \\permission_mode: auto
+        \\isolation: worktree
         \\max_steps: 12
         \\max_budget_tokens: 15000
         \\---
         \\Write carefully.
         ,
     });
+    try tmp.dir.createDirPath(io, "ws_iso");
     const ws_rel = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "ws" });
     defer gpa.free(ws_rel);
     const ws_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, ws_rel, gpa);
     defer gpa.free(ws_abs);
+    const iso_rel = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "ws_iso" });
+    defer gpa.free(iso_rel);
+    const iso_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, iso_rel, gpa);
+    defer gpa.free(iso_abs);
 
     const allocs = mem_mod.Allocators.init(gpa);
     var ext = try ext_mod.ExtManager.load(gpa, io, ws_abs, .{ .permission_mode = .full_access, .sandbox = .full });
@@ -20235,14 +20326,27 @@ test "PR2 monotonic permission & tool clamping, ext.AgentDef, depth/quota limits
     try std.testing.expectEqual(@as(u32, 12), shared_rw_cfg.max_steps);
     try std.testing.expectEqual(@as(u64, 15000), shared_rw_cfg.max_budget_tokens);
 
-    // 3. Isolated worktree custom_rw permits `write`, still blocks `bash` (disallowed_tools) & `task` (depth=1 == max_depth=1)
+    // 3. Isolated worktree custom_rw requires actual distinct `isolated_cwd`! Passing worktree_id alone stays shared_readonly!
+    var wt_no_dir_cfg = try parent.resolveSubagentConfig(gpa, .{
+        .objective = "missing dir",
+        .role = "custom_rw",
+        .worktree_id = "wt-no-dir",
+    });
+    defer wt_no_dir_cfg.deinit(gpa);
+    try std.testing.expectEqual(ext_mod.AgentIsolation.shared_readonly, wt_no_dir_cfg.isolation);
+    try std.testing.expectEqual(ext_mod.SandboxMode.read_only, wt_no_dir_cfg.effective_sandbox_mode);
+    try std.testing.expectEqual(@as(usize, 1), wt_no_dir_cfg.effective_tools.len);
+    try std.testing.expectEqualStrings("read", wt_no_dir_cfg.effective_tools[0]);
+
+    // With actual distinct `isolated_cwd`, custom_rw permits `write`, still blocks `bash` (disallowed_tools) & `task` (depth=1 == max_depth=1)
     var iso_cfg = try parent.resolveSubagentConfig(gpa, .{
         .objective = "isolated write",
         .role = "custom_rw",
-        .isolated_cwd = ws_abs,
+        .isolated_cwd = iso_abs,
         .worktree_id = "wt-1",
     });
     defer iso_cfg.deinit(gpa);
+    try std.testing.expectEqual(ext_mod.AgentIsolation.worktree, iso_cfg.isolation);
     try std.testing.expectEqual(ext_mod.PermissionMode.auto, iso_cfg.effective_permission_mode);
     try std.testing.expectEqual(@as(usize, 2), iso_cfg.effective_tools.len);
     try std.testing.expectEqualStrings("read", iso_cfg.effective_tools[0]);
@@ -20450,4 +20554,62 @@ test "PR2 BudgetLedger enforces tree budget across concurrent children and cance
     try std.testing.expectError(error.Interrupted, root2.session.waitAny(gpa, &cids, null));
     try igrp.await(io);
     try hgrp.await(io);
+}
+
+test "PR2 pre-loop child failure delivers completion and startNewSessionWal resets delegation quotas" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "ws/sessions");
+    const ws_rel = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "ws" });
+    defer gpa.free(ws_rel);
+    const ws_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, ws_rel, gpa);
+    defer gpa.free(ws_abs);
+    const sdir = try std.fs.path.join(gpa, &.{ ws_abs, "sessions" });
+    defer gpa.free(sdir);
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, ws_abs, .{});
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const parent = try Session.create(&allocs, io, .{
+        .cwd = ws_abs,
+        .sessions_dir = sdir,
+        .endpoint_url = "http://127.0.0.1:9/v1",
+        .model = "mock-model",
+        .max_total_spawns = 1,
+    }, &ext, &reg);
+    defer parent.deinit();
+
+    // 1. Pre-loop failure (`@nonexistent_missing_ref.txt` in prepareReferences) must NOT hang `waitAny`; delivers `.failed`
+    var c1 = try parent.spawn(gpa, .{
+        .objective = "inspect @nonexistent_missing_ref.txt",
+        .role = "explore",
+        .mode = .background,
+    });
+    defer c1.deinit(gpa);
+
+    const wait_ids = [_][]const u8{c1.child_session_id};
+    var comp = (try parent.waitAny(gpa, &wait_ids, null)).?;
+    defer comp.deinit(gpa);
+    try std.testing.expectEqual(TurnEndStatus.failed, comp.status);
+    try std.testing.expect(comp.err_msg.len > 0);
+
+    // Exhausted max_total_spawns=1 now blocks second spawn on the same root session
+    try std.testing.expectError(error.SubagentQuotaExceeded, parent.resolveSubagentConfig(gpa, .{ .objective = "second" }));
+
+    // 2. Starting a new root session resets delegation quotas & child table cleanly
+    try parent.startNewSessionWal();
+    var c2_cfg = try parent.resolveSubagentConfig(gpa, .{
+        .objective = "new root session child",
+        .role = "explore",
+    });
+    defer c2_cfg.deinit(gpa);
+    const kids = try parent.listChildrenAlloc(gpa);
+    defer Session.freeChildSummaries(gpa, kids);
+    try std.testing.expectEqual(@as(usize, 0), kids.len);
 }
