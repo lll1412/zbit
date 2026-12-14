@@ -7,10 +7,8 @@ import subprocess
 import sys
 import unittest
 import zlib
-from unittest.mock import patch
 
 import quality_e2e as q
-import tui_pty_e2e as terminal
 
 
 class SessionCli(unittest.TestCase):
@@ -131,19 +129,19 @@ class SessionCli(unittest.TestCase):
         self.assertFalse((self.workspace / selected["id"]).exists())
 
     def interactive(self, args):
-        # Use a real TTY so failure cannot be mistaken for a missing terminal.
+        # Keep stdin and stdout attached to a terminal. Argument errors go to
+        # stderr before the TUI starts, so read that pipe to EOF even on fast exit.
         env = dict(self.env, TERM="xterm-256color", LANG="en_US.UTF-8")
-        with patch.object(terminal, "ZBIT_BIN", binary):
-            pty = terminal.PtySession(self.workspace, env, extra_args=args)
+        master, slave = os.openpty()
         try:
-            pty.wait_for(lambda s: pty.proc.poll() is not None or "END_" in s.full_text(),
-                         timeout=6, desc="argument rejection or model reply")
+            result = subprocess.run(
+                [binary, *args], cwd=self.workspace, env=env, stdin=slave, stdout=slave,
+                stderr=subprocess.PIPE, text=True, timeout=6,
+            )
+            return result.returncode, result.stderr
         finally:
-            if pty.proc.poll() is None:
-                pty.close_and_assert_clean()
-            else:
-                os.close(pty.master)
-        return pty.proc.returncode, pty.screen.raw_bytes.decode(errors="replace")
+            os.close(slave)
+            os.close(master)
 
     def reject_mode(self, flag, *, resume=None, interactive=False, shorthand=False):
         args = [flag]
