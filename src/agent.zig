@@ -1423,7 +1423,7 @@ pub const Session = struct {
         self.next_attempt_id += 1;
 
         const compact_prompt_est: u64 = @as(u64, estimateTokens(sys_prompt)) + @as(u64, estimateTokens(user_payload));
-        const est_compact_tokens: u64 = compact_prompt_est + 1024;
+        const est_compact_tokens: u64 = compact_prompt_est + 4096;
         var budget_tracker = StreamBudgetTracker.init(self, compact_prompt_est, est_compact_tokens);
         defer budget_tracker.deinit();
         try budget_tracker.prepareNextAttempt();
@@ -7374,8 +7374,10 @@ fn runModelStep(
     const attempt_id = self.next_attempt_id;
     self.next_attempt_id += 1;
 
+    const cfg_snap = try snapshotRuntimeConfig(self, l2);
     const prompt_est: u64 = @as(u64, self.estimateTotalTokens());
-    var budget_tracker = StreamBudgetTracker.init(self, prompt_est, prompt_est + 1024);
+    const out_cap: u64 = @as(u64, effectiveOutputTokensCap(cfg_snap.max_tokens_output, cfg_snap.active_max_output_tokens));
+    var budget_tracker = StreamBudgetTracker.init(self, prompt_est, prompt_est + out_cap);
     defer budget_tracker.deinit();
     budget_tracker.prepareNextAttempt() catch {
         return .{ .stopped = .{
@@ -7387,8 +7389,6 @@ fn runModelStep(
     };
     step_ctx.budget_tracker = &budget_tracker;
     defer step_ctx.budget_tracker = null;
-
-    const cfg_snap = try snapshotRuntimeConfig(self, l2);
 
     var hdr_w: std.Io.Writer.Allocating = .init(l2);
     try hdr_w.writer.writeAll("{\"model\":");
@@ -8433,6 +8433,10 @@ fn getMaxBudgetTokens(self: *Session) u64 {
     return self.cfg.max_budget_tokens;
 }
 
+fn effectiveOutputTokensCap(max_tokens_output: u32, active_max_output_tokens: u32) u32 {
+    return @min(max_tokens_output, @max(@as(u32, 1), active_max_output_tokens));
+}
+
 fn buildChatTailJsonFromSnap(l2: std.mem.Allocator, snap: RuntimeConfigSnapshot) ![]u8 {
     return buildChatTailJsonFromFields(
         l2,
@@ -8457,7 +8461,7 @@ fn buildChatTailJsonFromFields(
     preserve_thinking: ?bool,
 ) ![]u8 {
     var w: std.Io.Writer.Allocating = .init(l2);
-    const eff_max_tokens = @min(max_tokens_output, @max(@as(u32, 1), active_max_output_tokens));
+    const eff_max_tokens = effectiveOutputTokensCap(max_tokens_output, active_max_output_tokens);
     try w.writer.print(",\"max_tokens\":{d}", .{eff_max_tokens});
 
     const reasoning_active = active_supports_reasoning and active_effort != .off;
@@ -16504,9 +16508,27 @@ test "PR1 BudgetLedger rejects unaffordable estimates and settles discarded retr
         try srv_grp_r.concurrent(io, SingleConnRetryReject.serveTask, .{&mock_r});
 
         // Probe exact session estimate first so budget allows attempt 0, NOT attempt 1
+        var probe_arena = std.heap.ArenaAllocator.init(gpa);
+        defer probe_arena.deinit();
         const probe_sess = try Session.create(&allocs, io, .{ .cwd = tmp_abs }, &ext, &reg);
-        const est_once: u64 = @as(u64, probe_sess.estimateTotalTokens()) + 1024;
+        const probe_snap = try snapshotRuntimeConfig(probe_sess, probe_arena.allocator());
+        const probe_out = effectiveOutputTokensCap(probe_snap.max_tokens_output, probe_snap.active_max_output_tokens);
+        const est_once: u64 = @as(u64, probe_sess.estimateTotalTokens()) + @as(u64, probe_out);
         probe_sess.deinit();
+
+        // Also verify prompt_est + 2000 (< prompt_est + probe_out) is rejected before dispatching.
+        const mgr_tight = try SessionManager.create(&allocs, io, .{ .budget_limit_tokens = est_once -| 1 });
+        defer mgr_tight.deinit();
+        const entry_tight = try mgr_tight.createRootSession("tight_output_cap", .{
+            .cwd = tmp_abs,
+            .endpoint_url = "http://127.0.0.1:9/v1",
+            .model = "mock-model",
+        }, &ext, &reg);
+        try entry_tight.session.pushCommand(.{ .send_turn = .{ .client_op_id = "op_tight", .prompt = "one" } });
+        try entry_tight.session.pushCommand(.close);
+        try entry_tight.session.run();
+        try std.testing.expectEqual(@as(?TurnEndStatus, .failed), entry_tight.session.lastTurnEndStatus());
+        try std.testing.expectEqual(@as(u64, 0), mgr_tight.shared.budget.spent_tokens);
 
         const mgr_r = try SessionManager.create(&allocs, io, .{ .budget_limit_tokens = est_once + 20 });
         defer mgr_r.deinit();
