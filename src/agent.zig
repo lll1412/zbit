@@ -6089,6 +6089,23 @@ fn executeTurnSafeWithInput(self: *Session, prompt: []const u8, cmd_epoch: u64, 
     };
 }
 
+fn discardEnvelopeSteersOnTerminalChildExit(self: *Session) void {
+    const l0 = self.allocs.l0;
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
+    var idx: usize = 0;
+    while (idx < self.steer_queue.items.len) {
+        if (self.steer_queue.items[idx].is_envelope) {
+            const st = self.steer_queue.orderedRemove(idx);
+            l0.free(st.client_op_id);
+            l0.free(st.text);
+            if (st.sender_id.len > 0) l0.free(st.sender_id);
+        } else {
+            idx += 1;
+        }
+    }
+}
+
 fn finalizeChildPreLoopFailure(self: *Session, turn_id: u64, err_name: []const u8) void {
     const l0 = self.allocs.l0;
     {
@@ -6096,21 +6113,7 @@ fn finalizeChildPreLoopFailure(self: *Session, turn_id: u64, err_name: []const u
         self.turn_active_for_steer = false;
         self.mailbox_mutex.unlock(self.io);
     }
-    {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        var idx: usize = 0;
-        while (idx < self.steer_queue.items.len) {
-            if (self.steer_queue.items[idx].is_envelope) {
-                const st = self.steer_queue.orderedRemove(idx);
-                l0.free(st.client_op_id);
-                l0.free(st.text);
-                if (st.sender_id.len > 0) l0.free(st.sender_id);
-            } else {
-                idx += 1;
-            }
-        }
-    }
+    discardEnvelopeSteersOnTerminalChildExit(self);
 
     if (self.last_turn_unclosed) {
         persistTurnEnd(self, l0, turn_id, 0, 0, .failed, err_name) catch {};
@@ -8093,6 +8096,7 @@ fn persistTurnEnd(
     self.mailbox_mutex.unlock(self.io);
 
     if (self.lineage != null) {
+        discardEnvelopeSteersOnTerminalChildExit(self);
         var prepared = try prepareChildReportAndRef(self, alloc, status, reason);
         defer prepared.deinit(alloc);
 
@@ -10783,22 +10787,29 @@ fn wakeMailboxWaiters(self: *Session) void {
 fn cancelActiveChildren(self: *Session) void {
     const l0 = self.allocs.l0;
     const mgr = self.manager orelse self.owned_manager orelse return;
-    var ids: std.ArrayList([]u8) = .empty;
+    const ChildCancelTarget = struct { id: []u8, active: bool };
+    var targets: std.ArrayList(ChildCancelTarget) = .empty;
     defer {
-        for (ids.items) |id| l0.free(id);
-        ids.deinit(l0);
+        for (targets.items) |t| l0.free(t.id);
+        targets.deinit(l0);
     }
     self.mailbox_mutex.lockUncancelable(self.io);
     for (self.children.items) |cr| {
-        if (cr.status == .running or cr.status == .waiting) {
-            const dup = l0.dupe(u8, cr.child_session_id) catch continue;
-            ids.append(l0, dup) catch l0.free(dup);
-        }
+        const dup = l0.dupe(u8, cr.child_session_id) catch continue;
+        targets.append(l0, .{
+            .id = dup,
+            .active = (cr.status == .running or cr.status == .waiting),
+        }) catch l0.free(dup);
     }
     self.mailbox_mutex.unlock(self.io);
 
-    for (ids.items) |cid| {
-        _ = mgr.cancelSession(cid);
+    for (targets.items) |t| {
+        if (t.active) {
+            _ = mgr.cancelSession(t.id);
+        } else if (mgr.acquireLease(t.id)) |entry| {
+            defer mgr.releaseLease(entry);
+            cancelActiveChildren(entry.session);
+        }
     }
 }
 
@@ -20762,4 +20773,181 @@ test "PR2 pre-loop child failure delivers completion and startNewSessionWal rese
     try grp_b.await(io);
     try std.testing.expectEqual(@as(usize, 1), mock_b.http_calls);
     try std.testing.expect(mock_b.saw_both_in_single_turn);
+}
+
+test "PR2 terminal loop exit discards pending child steers and root interrupt cascades through completed intermediate children" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "ws/.zbit/agents");
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/a.txt", .data = "alpha\n" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "ws/.zbit/agents/lead.md",
+        .data =
+        \\---
+        \\name: lead
+        \\description: Coordinator role
+        \\tools:
+        \\  - read
+        \\  - task
+        \\  - send_input
+        \\  - wait_agent
+        \\max_steps: 1
+        \\---
+        \\Delegate or read.
+        ,
+    });
+    const ws_rel = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "ws" });
+    defer gpa.free(ws_rel);
+    const ws_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, ws_rel, gpa);
+    defer gpa.free(ws_abs);
+
+    // 1. Child hits max_steps_exceeded on final step while a steer arrives during tool execution:
+    // steer MUST be discarded on terminal exit instead of launching an extra orphan HTTP turn!
+    const MaxStepsSteerServer = struct {
+        io: std.Io,
+        gpa: std.mem.Allocator,
+        server: std.Io.net.Server,
+        parent_ref: *Session,
+        child_id: []const u8 = "",
+        http_calls: usize = 0,
+        fn serveTask(self: *@This()) void {
+            const stream = self.server.accept(self.io) catch return;
+            defer stream.close(self.io);
+            var rbuf: [16 * 1024]u8 = undefined;
+            var r = stream.reader(self.io, &rbuf);
+            var wbuf: [4096]u8 = undefined;
+            var w = stream.writer(self.io, &wbuf);
+            var clen: usize = 0;
+            while (r.interface.takeDelimiter('\n') catch null) |raw| {
+                const line = std.mem.trimEnd(u8, raw, "\r");
+                if (line.len == 0) break;
+                if (std.ascii.startsWithIgnoreCase(line, "Content-Length:")) {
+                    clen = std.fmt.parseInt(usize, std.mem.trim(u8, line["Content-Length:".len..], " \t"), 10) catch 0;
+                }
+            }
+            const body = self.gpa.alloc(u8, clen) catch return;
+            defer self.gpa.free(body);
+            if (clen > 0) _ = r.interface.readSliceAll(body) catch {};
+            self.http_calls += 1;
+
+            // Inject mid-turn steer during step 0 (child's ONLY step since max_steps = 1)
+            var sr = self.parent_ref.sendInput(self.gpa, .{
+                .message_id = "msg_steer_on_last_step",
+                .sender_session_id = self.parent_ref.sessionId(),
+                .target_session_id = self.child_id,
+                .generation = 0,
+                .mode = .steer,
+                .text = "late last-step steer",
+            }) catch unreachable;
+            sr.deinit(self.gpa);
+
+            const sse =
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"r_ms\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}}]}}]}\n\n" ++
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
+                "data: [DONE]\n\n";
+            w.interface.print(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                .{ sse.len, sse },
+            ) catch {};
+            w.interface.flush() catch {};
+        }
+    };
+
+    const addr1 = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var srv1 = try addr1.listen(io, .{ .reuse_address = true });
+    defer srv1.deinit(io);
+    const ep1 = try gpa.print("http://127.0.0.1:{d}/v1", .{srv1.socket.address.getPort()});
+    defer gpa.free(ep1);
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, ws_abs, .{});
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const parent1 = try Session.create(&allocs, io, .{
+        .cwd = ws_abs,
+        .endpoint_url = ep1,
+        .model = "mock-model",
+        .max_child_depth = 2,
+    }, &ext, &reg);
+    defer parent1.deinit();
+
+    var sub_cfg1 = try parent1.resolveSubagentConfig(gpa, .{ .objective = "one step", .role = "lead", .mode = .background });
+    defer sub_cfg1.deinit(gpa);
+
+    var mock1: MaxStepsSteerServer = .{ .io = io, .gpa = gpa, .server = srv1, .parent_ref = parent1, .child_id = sub_cfg1.child_session_id };
+    var grp1: std.Io.Group = .init;
+    try grp1.concurrent(io, MaxStepsSteerServer.serveTask, .{&mock1});
+    errdefer grp1.cancel(io);
+
+    var child1 = try spawnChildFromConfig(parent1, gpa, &sub_cfg1, "one step", "c_ms", .background);
+    defer child1.deinit(gpa);
+    const ids1 = [_][]const u8{child1.child_session_id};
+    var comp1 = (try parent1.waitAny(gpa, &ids1, null)).?;
+    defer comp1.deinit(gpa);
+    try std.testing.expectEqual(TurnEndStatus.failed, comp1.status);
+    try std.testing.expectEqualStrings("max_steps_exceeded", comp1.err_msg);
+    try grp1.await(io);
+    try io.sleep(.fromMilliseconds(30), .awake);
+    try std.testing.expectEqual(@as(usize, 1), mock1.http_calls);
+
+    // 2. Completed intermediate child with active background grandchild cascades root interrupt!
+    const HangGrandchildServer = struct {
+        io: std.Io,
+        server: std.Io.net.Server,
+        accepted: std.atomic.Value(bool) = .init(false),
+        fn serveTask(self: *@This()) void {
+            const stream = self.server.accept(self.io) catch return;
+            self.accepted.store(true, .release);
+            self.io.sleep(.fromMilliseconds(400), .awake) catch {};
+            stream.close(self.io);
+        }
+    };
+    const addr2 = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var srv2 = try addr2.listen(io, .{ .reuse_address = true });
+    defer srv2.deinit(io);
+    const ep2 = try gpa.print("http://127.0.0.1:{d}/v1", .{srv2.socket.address.getPort()});
+    defer gpa.free(ep2);
+    var mock2: HangGrandchildServer = .{ .io = io, .server = srv2 };
+    var grp2: std.Io.Group = .init;
+    try grp2.concurrent(io, HangGrandchildServer.serveTask, .{&mock2});
+    errdefer grp2.cancel(io);
+
+    const mgr2 = try SessionManager.create(&allocs, io, .{});
+    defer mgr2.deinit();
+    const root2 = try mgr2.createRootSession("root_cascade", .{
+        .cwd = ws_abs,
+        .endpoint_url = ep2,
+        .model = "mock-model",
+        .max_child_depth = 2,
+    }, &ext, &reg);
+
+    var mid = try root2.session.spawn(gpa, .{ .objective = "inspect @nonexistent_mid.txt", .role = "lead", .mode = .background });
+    defer mid.deinit(gpa);
+    const mid_ids = [_][]const u8{mid.child_session_id};
+    var mid_done = (try root2.session.waitAny(gpa, &mid_ids, null)).?;
+    mid_done.deinit(gpa);
+
+    // Intermediate child is now terminal (.failed), yet spawns an active background grandchild
+    const mid_entry = mgr2.acquireLease(mid.child_session_id).?;
+    defer mgr2.releaseLease(mid_entry);
+    var grand = try mid_entry.session.spawn(gpa, .{ .objective = "hang grandchild", .role = "explore", .mode = .background });
+    defer grand.deinit(gpa);
+
+    var nwait: usize = 0;
+    while (nwait < 200 and !mock2.accepted.load(.acquire)) : (nwait += 1) {
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+    try root2.session.pushCommand(.interrupt);
+
+    // Grandchild MUST receive the cascaded interrupt through completed intermediate child!
+    const gids = [_][]const u8{grand.child_session_id};
+    var gcomp = (try mid_entry.session.waitAny(gpa, &gids, null)).?;
+    defer gcomp.deinit(gpa);
+    try std.testing.expectEqual(TurnEndStatus.interrupted, gcomp.status);
+    try grp2.await(io);
 }
