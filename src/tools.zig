@@ -159,8 +159,15 @@ pub const CancelScope = struct {
 
     pub fn cancel(self: *CancelScope, io: std.Io) void {
         self.mutex.lockUncancelable(io);
-        const target = @max(self.next_epoch, @max(self.active_epoch, @as(u64, 1)));
-        self.cancelLocked(io, target);
+        const target = @max(self.next_epoch, self.active_epoch);
+        if (target > 0) {
+            self.cancelLocked(io, target);
+        } else {
+            if (self.wake_cb) |cb| {
+                if (self.wake_ctx) |ctx| cb(ctx, 0);
+            }
+            self.cond.broadcast(io);
+        }
         self.mutex.unlock(io);
     }
 
@@ -251,6 +258,7 @@ pub const TodoItem = struct {
 pub const Registry = struct {
     l0: std.mem.Allocator,
     minimal: bool,
+    filtered: bool = false,
     frozen: bool = false,
     next_external_id: u32 = 1,
     defs: std.ArrayList(ExternalToolDef) = .empty,
@@ -269,7 +277,7 @@ pub const Registry = struct {
 
     /// 构造仅包含白名单内置工具的子集 Registry（`allowed_builtins` 为 `borrowed_in_cb`）。
     pub fn initFiltered(l0: std.mem.Allocator, allowed_builtins: []const []const u8) !Registry {
-        var r: Registry = .{ .l0 = l0, .minimal = false };
+        var r: Registry = .{ .l0 = l0, .minimal = false, .filtered = true };
         errdefer r.deinit();
         for (allBuiltinDefs()) |b| {
             for (allowed_builtins) |name| {
@@ -5376,4 +5384,19 @@ test "Independent workspace cwd resolves relative paths for read, write, edit, f
     defer gpa.free(disk_b);
     try std.testing.expectEqualStrings("BETA_TWO\n", disk_b);
     try std.testing.expectError(error.FileNotFound, tmp_b.dir.access(io, "created_rel.txt", .{}));
+}
+
+test "CancelScope idle cancel does not cancel future unissued epochs" {
+    const io = std.testing.io;
+    var compat: std.atomic.Value(bool) = .init(false);
+    var scope = CancelScope.init();
+    scope.attachCompatFlag(io, &compat);
+
+    // Idle cancel before any turn epoch is issued must not pre-cancel epoch 1
+    scope.cancel(io);
+    const ep1 = scope.issueEpoch(io);
+    const tok1 = scope.beginEpoch(io, ep1);
+    try std.testing.expect(!tok1.isCancelled());
+    try std.testing.expect(!compat.load(.acquire));
+    scope.clearActiveEpoch(io, ep1);
 }

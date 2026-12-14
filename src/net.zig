@@ -209,6 +209,99 @@ pub fn waitReadableOrCancel(io: std.Io, sock_fd: std.posix.fd_t, watch: CancelWa
     }
 }
 
+/// Enforces a hard deadline on blocking socket reads (`receiveHead`, error-body reads, `fetchModels`)
+/// without `SO_RCVTIMEO` (which triggers `EAGAIN` panics in Zig 0.17.1 Debug `netReadPosix`).
+/// `watch` holds borrowed pointers valid between `begin()` and `end()`.
+pub const SocketDeadlineGuard = struct {
+    io: std.Io,
+    sock_fd: std.posix.fd_t,
+    timeout_ms: u32,
+    watch: CancelWatch = .{},
+    done_read_fd: std.posix.fd_t = -1,
+    done_write_fd: std.posix.fd_t = -1,
+    timed_out: std.atomic.Value(bool) = .init(false),
+    group: std.Io.Group = .init,
+    started: bool = false,
+
+    pub fn begin(self: *SocketDeadlineGuard) void {
+        if (self.sock_fd < 0 or self.timeout_ms == 0) return;
+        const os_tag = @import("builtin").os.tag;
+        if (os_tag != .linux and !os_tag.isDarwin()) return;
+        const fds = createNonBlockingPipe(self.io) catch return;
+        self.done_read_fd = fds[0];
+        self.done_write_fd = fds[1];
+        self.started = true;
+        self.group.concurrent(self.io, watchTask, .{self}) catch {
+            self.started = false;
+            (std.Io.File{ .handle = self.done_read_fd, .flags = .{ .nonblocking = true } }).close(self.io);
+            (std.Io.File{ .handle = self.done_write_fd, .flags = .{ .nonblocking = true } }).close(self.io);
+            self.done_read_fd = -1;
+            self.done_write_fd = -1;
+        };
+    }
+
+    pub fn end(self: *SocketDeadlineGuard) void {
+        if (self.started) {
+            if (self.done_write_fd >= 0) {
+                const byte = [1]u8{1};
+                while (true) {
+                    const rc = std.posix.system.write(self.done_write_fd, &byte, 1);
+                    switch (std.posix.errno(rc)) {
+                        .INTR => continue,
+                        else => break,
+                    }
+                }
+            }
+            self.group.await(self.io) catch {};
+            self.started = false;
+        }
+        if (self.done_read_fd >= 0) {
+            (std.Io.File{ .handle = self.done_read_fd, .flags = .{ .nonblocking = true } }).close(self.io);
+            self.done_read_fd = -1;
+        }
+        if (self.done_write_fd >= 0) {
+            (std.Io.File{ .handle = self.done_write_fd, .flags = .{ .nonblocking = true } }).close(self.io);
+            self.done_write_fd = -1;
+        }
+    }
+
+    pub fn didTimeOut(self: *const SocketDeadlineGuard) bool {
+        return self.timed_out.load(.acquire);
+    }
+
+    fn watchTask(self: *SocketDeadlineGuard) void {
+        const start_ms = nowMonotonicMsNet(self.io);
+        while (true) {
+            if (self.watch.isCancelled()) {
+                if (self.sock_fd >= 0) _ = std.posix.system.shutdown(self.sock_fd, std.posix.SHUT.RDWR);
+                return;
+            }
+            const elapsed_i64 = nowMonotonicMsNet(self.io) - start_ms;
+            const elapsed: u64 = @intCast(@max(@as(i64, 0), elapsed_i64));
+            if (elapsed >= self.timeout_ms) {
+                self.timed_out.store(true, .release);
+                if (self.sock_fd >= 0) _ = std.posix.system.shutdown(self.sock_fd, std.posix.SHUT.RDWR);
+                return;
+            }
+            const rem: u64 = @as(u64, self.timeout_ms) - elapsed;
+            const slice_ms: i32 = if (self.watch.cancel_flag != null or self.watch.signal != null)
+                @intCast(@min(rem, @as(u64, 25)))
+            else
+                @intCast(@min(rem, @as(u64, std.math.maxInt(i32))));
+
+            var fds = [_]std.posix.pollfd{.{
+                .fd = self.done_read_fd,
+                .events = std.posix.POLL.IN,
+                .revents = 0,
+            }};
+            const ready = std.posix.poll(&fds, slice_ms) catch return;
+            if (ready > 0 and (fds[0].revents & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR)) != 0) {
+                return;
+            }
+        }
+    }
+};
+
 /// 为底层 TCP/Unix socket 设置接收超时（POSIX SO_RCVTIMEO）；仅作尽最大努力保护，避免死连接永久挂死。
 pub fn setSocketRecvTimeout(fd: std.posix.fd_t, timeout_ms: u32) void {
     const os_tag = @import("builtin").os.tag;
@@ -538,4 +631,28 @@ test "CancelSignal wakes waitReadableOrCancel immediately on stalled socket and 
     try std.testing.expect(!sig.isCancelledFor(2));
     try c.writeStreamingAll(io, "ok");
     try waitReadableOrCancel(io, pair.server_fd, .{ .signal = &sig, .epoch = 2 }, 500);
+}
+
+test "SocketDeadlineGuard shuts down stalled blocking read after timeout" {
+    const io = std.testing.io;
+    const pair = try UnixSocketPair.create();
+    const s = pair.serverFile();
+    const c = pair.clientFile();
+    defer s.close(io);
+    defer c.close(io);
+
+    var guard: SocketDeadlineGuard = .{
+        .io = io,
+        .sock_fd = pair.server_fd,
+        .timeout_ms = 30,
+    };
+    guard.begin();
+    defer guard.end();
+
+    var buf: [16]u8 = undefined;
+    var r = s.reader(io, &buf);
+    var dst: [8]u8 = undefined;
+    const n = r.interface.readSliceShort(&dst) catch 0;
+    try std.testing.expectEqual(@as(usize, 0), n);
+    try std.testing.expect(guard.didTimeOut());
 }

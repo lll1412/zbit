@@ -456,13 +456,36 @@ fn runSingleStreamAttempt(
         };
     }
 
-    var redirect_buf: [1024]u8 = undefined;
-    var response = request.receiveHead(&redirect_buf) catch |err| {
-        if (watch.isCancelled()) return error.Interrupted;
-        if (isRetryableTransportError(err) and attempt_idx + 1 < max_attempts) {
+    const head_wait_ms = remainingAttemptTimeoutMs(pool.caps.first_byte_timeout_ms, attempt_cap_ms, attempt_start_ms, io) orelse {
+        if (attempt_idx + 1 < max_attempts) {
             return .{ .retry = .{ .delay_ms = computeRetryDelayMs(req_parts.opts.retry, attempt_idx, null) } };
         }
-        return err;
+        return error.ConnectionTimedOut;
+    };
+
+    var redirect_buf: [1024]u8 = undefined;
+    var response = blk: {
+        var head_guard: net.SocketDeadlineGuard = .{
+            .io = io,
+            .sock_fd = sock_fd,
+            .timeout_ms = head_wait_ms,
+            .watch = watch,
+        };
+        head_guard.begin();
+        defer head_guard.end();
+        break :blk request.receiveHead(&redirect_buf) catch |err| {
+            if (watch.isCancelled()) return error.Interrupted;
+            if (head_guard.didTimeOut()) {
+                if (attempt_idx + 1 < max_attempts) {
+                    return .{ .retry = .{ .delay_ms = computeRetryDelayMs(req_parts.opts.retry, attempt_idx, null) } };
+                }
+                return error.ConnectionTimedOut;
+            }
+            if (isRetryableTransportError(err) and attempt_idx + 1 < max_attempts) {
+                return .{ .retry = .{ .delay_ms = computeRetryDelayMs(req_parts.opts.retry, attempt_idx, null) } };
+            }
+            return err;
+        };
     };
     const headers_ms: u64 = @intCast(@max(@as(i64, 0), nowMs(io) - attempt_start_ms));
 
@@ -470,10 +493,12 @@ fn runSingleStreamAttempt(
         // 必须在 response.reader() 覆盖 head buffer 之前解析 Retry-After！
         const explicit_ra = extractExplicitRetryAfterMs(response.head, req_parts.opts.retry);
         const delay_ms = computeRetryDelayMs(req_parts.opts.retry, attempt_idx, explicit_ra);
-        var err_tbuf: [4096]u8 = undefined;
-        const er = response.reader(&err_tbuf);
+        const err_wait_ms = remainingAttemptTimeoutMs(pool.caps.read_idle_timeout_ms, attempt_cap_ms, attempt_start_ms, io) orelse 1;
         var sink: [1024]u8 = undefined;
-        const sn = er.readSliceShort(&sink) catch 0;
+        const sn = readErrorBodyBounded(io, sock_fd, watch, err_wait_ms, &response, &sink) catch |err| switch (err) {
+            error.Interrupted => return error.Interrupted,
+            else => 0,
+        };
 
         if (attempt_idx + 1 >= max_attempts) {
             const is_rate = response.head.status == .too_many_requests or response.head.status == .service_unavailable;
@@ -491,10 +516,12 @@ fn runSingleStreamAttempt(
     }
 
     if (response.head.status == .bad_request) {
-        var err_tbuf: [4096]u8 = undefined;
-        const er = response.reader(&err_tbuf);
+        const err_wait_ms = remainingAttemptTimeoutMs(pool.caps.read_idle_timeout_ms, attempt_cap_ms, attempt_start_ms, io) orelse 1;
         var body_buf: [4096]u8 = undefined;
-        const bn = er.readSliceShort(&body_buf) catch 0;
+        const bn = readErrorBodyBounded(io, sock_fd, watch, err_wait_ms, &response, &body_buf) catch |err| switch (err) {
+            error.Interrupted => return error.Interrupted,
+            else => 0,
+        };
         const err_body = body_buf[0..bn];
         if (isContextOverflowBody(err_body)) return error.ContextOverflow;
         if (req_parts.opts.err_detail) |ed| {
@@ -504,10 +531,12 @@ fn runSingleStreamAttempt(
     }
 
     if (response.head.status != .ok) {
-        var err_tbuf: [4096]u8 = undefined;
-        const er = response.reader(&err_tbuf);
+        const err_wait_ms = remainingAttemptTimeoutMs(pool.caps.read_idle_timeout_ms, attempt_cap_ms, attempt_start_ms, io) orelse 1;
         var body_buf: [4096]u8 = undefined;
-        const bn = er.readSliceShort(&body_buf) catch 0;
+        const bn = readErrorBodyBounded(io, sock_fd, watch, err_wait_ms, &response, &body_buf) catch |err| switch (err) {
+            error.Interrupted => return error.Interrupted,
+            else => 0,
+        };
         const err_body = body_buf[0..bn];
         if (req_parts.opts.err_detail) |ed| {
             ed.* = formatHttpErrorDetail(turn_arena, "HttpUnexpectedStatus", response.head.status, err_body) catch &.{};
@@ -536,16 +565,16 @@ fn runSingleStreamAttempt(
         var eof = false;
         const space = raw_buf[raw_len..];
         if (space.len > 0) {
+            const phase_cap = if (first_delta_ms == null) pool.caps.first_byte_timeout_ms else pool.caps.read_idle_timeout_ms;
+            const wait_ms = remainingAttemptTimeoutMs(phase_cap, attempt_cap_ms, attempt_start_ms, io) orelse {
+                if (attempt_idx + 1 < max_attempts) {
+                    return .{ .retry = .{ .delay_ms = computeRetryDelayMs(req_parts.opts.retry, attempt_idx, null) } };
+                }
+                return error.ConnectionTimedOut;
+            };
             const has_buffered = body_reader.bufferedLen() > 0 or
                 (if (request.connection) |conn| conn.reader().bufferedLen() > 0 or conn.stream_reader.interface.bufferedLen() > 0 else false);
             if (!has_buffered and sock_fd >= 0) {
-                const phase_cap = if (first_delta_ms == null) pool.caps.first_byte_timeout_ms else pool.caps.read_idle_timeout_ms;
-                const wait_ms = remainingAttemptTimeoutMs(phase_cap, attempt_cap_ms, attempt_start_ms, io) orelse {
-                    if (attempt_idx + 1 < max_attempts) {
-                        return .{ .retry = .{ .delay_ms = computeRetryDelayMs(req_parts.opts.retry, attempt_idx, null) } };
-                    }
-                    return error.ConnectionTimedOut;
-                };
                 net.waitReadableOrCancel(io, sock_fd, watch, wait_ms) catch |err| switch (err) {
                     error.Interrupted => return error.Interrupted,
                     error.ConnectionTimedOut => {
@@ -561,15 +590,40 @@ fn runSingleStreamAttempt(
                 };
             }
 
+            var read_guard: net.SocketDeadlineGuard = .{
+                .io = io,
+                .sock_fd = sock_fd,
+                .timeout_ms = wait_ms,
+                .watch = watch,
+            };
+            const need_guard = (body_reader.bufferedLen() == 0 and sock_fd >= 0);
+            if (need_guard) read_guard.begin();
+            defer if (need_guard) read_guard.end();
+
             if (body_reader.peekGreedy(1)) |chunk| {
                 const take_n = @min(space.len, chunk.len);
                 @memcpy(space[0..take_n], chunk[0..take_n]);
                 body_reader.toss(take_n);
                 raw_len += take_n;
             } else |err| switch (err) {
-                error.EndOfStream => eof = true,
+                error.EndOfStream => {
+                    if (watch.isCancelled()) return error.Interrupted;
+                    if (need_guard and read_guard.didTimeOut()) {
+                        if (attempt_idx + 1 < max_attempts) {
+                            return .{ .retry = .{ .delay_ms = computeRetryDelayMs(req_parts.opts.retry, attempt_idx, null) } };
+                        }
+                        return error.ConnectionTimedOut;
+                    }
+                    eof = true;
+                },
                 else => {
                     if (watch.isCancelled()) return error.Interrupted;
+                    if (need_guard and read_guard.didTimeOut()) {
+                        if (attempt_idx + 1 < max_attempts) {
+                            return .{ .retry = .{ .delay_ms = computeRetryDelayMs(req_parts.opts.retry, attempt_idx, null) } };
+                        }
+                        return error.ConnectionTimedOut;
+                    }
                     if (isRetryableTransportError(err) and attempt_idx + 1 < max_attempts) {
                         return .{ .retry = .{ .delay_ms = computeRetryDelayMs(req_parts.opts.retry, attempt_idx, null) } };
                     }
@@ -756,21 +810,37 @@ pub fn fetchModelsWithOptions(
             return err;
         };
 
+        const head_rem_ms = remainingFetchTimeoutMs(io, start_ms, eff_timeout_ms, pool.caps.first_byte_timeout_ms) orelse
+            return error.ConnectionTimedOut;
         if (sock_fd >= 0) {
-            const elapsed_i64 = nowMs(io) - start_ms;
-            const elapsed: u64 = @intCast(@max(@as(i64, 0), elapsed_i64));
-            if (elapsed >= eff_timeout_ms) return error.ConnectionTimedOut;
-            const rem_ms: u32 = @intCast(@min(@as(u64, eff_timeout_ms) - elapsed, @as(u64, pool.caps.first_byte_timeout_ms)));
-            try net.waitReadableOrCancel(io, sock_fd, .{ .cancel_flag = opts.cancel_flag }, rem_ms);
+            try net.waitReadableOrCancel(io, sock_fd, .{ .cancel_flag = opts.cancel_flag }, head_rem_ms);
         }
 
         var redirect_buf: [1024]u8 = undefined;
-        var response = request.receiveHead(&redirect_buf) catch |err| {
-            if (isRetryableTransportError(err) and attempt_idx + 1 < max_attempts) {
-                try sleepCancelable(io, computeRetryDelayMs(.{}, attempt_idx, null), opts.cancel_flag);
-                continue;
-            }
-            return err;
+        var response = blk: {
+            var head_guard: net.SocketDeadlineGuard = .{
+                .io = io,
+                .sock_fd = sock_fd,
+                .timeout_ms = head_rem_ms,
+                .watch = .{ .cancel_flag = opts.cancel_flag },
+            };
+            head_guard.begin();
+            defer head_guard.end();
+            break :blk request.receiveHead(&redirect_buf) catch |err| {
+                if (isCancelRequested(opts.cancel_flag)) return error.Interrupted;
+                if (head_guard.didTimeOut()) {
+                    if (attempt_idx + 1 < max_attempts and remainingFetchTimeoutMs(io, start_ms, eff_timeout_ms, eff_timeout_ms) != null) {
+                        try sleepCancelable(io, computeRetryDelayMs(.{}, attempt_idx, null), opts.cancel_flag);
+                        continue;
+                    }
+                    return error.ConnectionTimedOut;
+                }
+                if (isRetryableTransportError(err) and attempt_idx + 1 < max_attempts) {
+                    try sleepCancelable(io, computeRetryDelayMs(.{}, attempt_idx, null), opts.cancel_flag);
+                    continue;
+                }
+                return err;
+            };
         };
 
         if (isRetryableHttpStatus(response.head.status) and attempt_idx + 1 < max_attempts) {
@@ -796,17 +866,31 @@ pub fn fetchModelsWithOptions(
         const max_body: usize = 4 * 1024 * 1024;
         while (body_w.written().len < max_body) {
             if (isCancelRequested(opts.cancel_flag)) return error.Interrupted;
-            const elapsed_i64 = nowMs(io) - start_ms;
-            const elapsed: u64 = @intCast(@max(@as(i64, 0), elapsed_i64));
-            if (elapsed >= eff_timeout_ms) return error.ConnectionTimedOut;
+            const rem_ms = remainingFetchTimeoutMs(io, start_ms, eff_timeout_ms, eff_timeout_ms) orelse
+                return error.ConnectionTimedOut;
             const has_buf = body_reader.bufferedLen() > 0 or
                 (if (request.connection) |conn| conn.reader().bufferedLen() > 0 or conn.stream_reader.interface.bufferedLen() > 0 else false);
             if (!has_buf and sock_fd >= 0) {
-                const rem_ms: u32 = @intCast(@as(u64, eff_timeout_ms) - elapsed);
                 try net.waitReadableOrCancel(io, sock_fd, .{ .cancel_flag = opts.cancel_flag }, rem_ms);
             }
+            var body_guard: net.SocketDeadlineGuard = .{
+                .io = io,
+                .sock_fd = sock_fd,
+                .timeout_ms = rem_ms,
+                .watch = .{ .cancel_flag = opts.cancel_flag },
+            };
+            const need_guard = (body_reader.bufferedLen() == 0 and sock_fd >= 0);
+            if (need_guard) body_guard.begin();
+            defer if (need_guard) body_guard.end();
+
             var chunk_buf: [8192]u8 = undefined;
-            const n = body_reader.readSliceShort(&chunk_buf) catch return error.HttpBodyReadFailed;
+            const n = body_reader.readSliceShort(&chunk_buf) catch {
+                if (isCancelRequested(opts.cancel_flag)) return error.Interrupted;
+                if (need_guard and body_guard.didTimeOut()) return error.ConnectionTimedOut;
+                return error.HttpBodyReadFailed;
+            };
+            if (isCancelRequested(opts.cancel_flag)) return error.Interrupted;
+            if (need_guard and body_guard.didTimeOut() and n == 0) return error.ConnectionTimedOut;
             if (n == 0) break;
             try body_w.writer.writeAll(chunk_buf[0..n]);
         }
@@ -817,6 +901,42 @@ pub fn fetchModelsWithOptions(
 }
 
 // ════════════════ § 2 内部组装、解析与测试 ════════════════
+
+fn readErrorBodyBounded(
+    io: std.Io,
+    sock_fd: std.posix.fd_t,
+    watch: CancelWatch,
+    timeout_ms: u32,
+    response: *std.http.Client.Response,
+    out_buf: []u8,
+) !usize {
+    var err_tbuf: [4096]u8 = undefined;
+    const er = response.reader(&err_tbuf);
+    var guard: net.SocketDeadlineGuard = .{
+        .io = io,
+        .sock_fd = sock_fd,
+        .timeout_ms = timeout_ms,
+        .watch = watch,
+    };
+    guard.begin();
+    defer guard.end();
+    const n = er.readSliceShort(out_buf) catch |err| {
+        if (watch.isCancelled()) return error.Interrupted;
+        if (guard.didTimeOut()) return error.ConnectionTimedOut;
+        return err;
+    };
+    if (watch.isCancelled()) return error.Interrupted;
+    if (guard.didTimeOut()) return error.ConnectionTimedOut;
+    return n;
+}
+
+fn remainingFetchTimeoutMs(io: std.Io, start_ms: i64, total_timeout_ms: u32, phase_cap_ms: u32) ?u32 {
+    const elapsed_i64 = nowMs(io) - start_ms;
+    const elapsed: u64 = @intCast(@max(@as(i64, 0), elapsed_i64));
+    if (elapsed >= total_timeout_ms) return null;
+    const rem: u64 = @as(u64, total_timeout_ms) - elapsed;
+    return @intCast(@max(@as(u64, 1), @min(rem, @as(u64, phase_cap_ms))));
+}
 
 fn isCancelRequested(cancel_flag: ?*const std.atomic.Value(bool)) bool {
     const cf = cancel_flag orelse return false;
@@ -2225,4 +2345,107 @@ test "streamChat cancels stalled SSE inference immediately via CancelSignal" {
     try std.testing.expectError(error.Interrupted, res);
     try std.testing.expect(trig.saw_text.load(.acquire));
     try std.testing.expect(elapsed < 2_000);
+}
+
+test "streamChat and fetchModelsWithOptions bound partial-header stalls and release InferenceGate" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const PartialHeadMock = struct {
+        io: std.Io,
+        gpa: std.mem.Allocator,
+        server: std.Io.net.Server,
+        stop: std.atomic.Value(bool) = .init(false),
+        expected_conns: usize,
+
+        fn run(s: *@This()) void {
+            var idx: usize = 0;
+            while (idx < s.expected_conns) : (idx += 1) {
+                const stream = s.server.accept(s.io) catch break;
+                defer stream.close(s.io);
+
+                var rbuf: [4096]u8 = undefined;
+                var r = stream.reader(s.io, &rbuf);
+                var wbuf: [1024]u8 = undefined;
+                var w = stream.writer(s.io, &wbuf);
+                var clen: usize = 0;
+                while (r.interface.takeDelimiter('\n') catch null) |raw| {
+                    const line = std.mem.trimEnd(u8, raw, "\r");
+                    if (line.len == 0) break;
+                    if (std.ascii.startsWithIgnoreCase(line, "Content-Length:")) {
+                        clen = std.fmt.parseInt(usize, std.mem.trim(u8, line["Content-Length:".len..], " \t"), 10) catch 0;
+                    }
+                }
+                if (clen > 0) {
+                    const body = s.gpa.alloc(u8, clen) catch break;
+                    defer s.gpa.free(body);
+                    _ = r.interface.readSliceAll(body) catch {};
+                }
+                // Send ONLY partial HTTP status line without final CRLFCRLF so poll succeeds but receiveHead blocks
+                w.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n") catch {};
+                w.interface.flush() catch {};
+
+                var wait_i: usize = 0;
+                while (!s.stop.load(.acquire) and wait_i < 200) : (wait_i += 1) {
+                    var tmp: [8]u8 = undefined;
+                    const got = r.interface.readSliceShort(&tmp) catch 0;
+                    if (got == 0) break;
+                    s.io.sleep(.fromMilliseconds(10), .awake) catch {};
+                }
+            }
+        }
+    };
+
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var srv = try addr.listen(io, .{ .reuse_address = true });
+    defer srv.deinit(io);
+    const endpoint = try gpa.print("http://127.0.0.1:{d}/v1", .{srv.socket.address.getPort()});
+    defer gpa.free(endpoint);
+
+    var mock: PartialHeadMock = .{ .io = io, .gpa = gpa, .server = srv, .expected_conns = 2 };
+    var grp: std.Io.Group = .init;
+    try grp.concurrent(io, PartialHeadMock.run, .{&mock});
+
+    var pool = try initConnPoolWithCaps(gpa, io, .{ .first_byte_timeout_ms = 60, .read_idle_timeout_ms = 60 });
+    defer pool.deinit();
+    var gate = InferenceGate.init(1);
+    var arena_inst: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_inst.deinit();
+    var frame_buf: [16 * 1024]u8 = undefined;
+
+    const NoopCb = struct {
+        fn onDelta(_: *anyopaque, _: Delta) !void {}
+    };
+    var dummy: u8 = 0;
+
+    // 1. streamChat partial-header stall times out cleanly and releases InferenceGate permit
+    const chat_res = streamChat(
+        io,
+        &pool,
+        arena_inst.allocator(),
+        &frame_buf,
+        .{
+            .endpoint_url = endpoint,
+            .header_json = "{\"model\":\"m\",\"messages\":[",
+            .parts = &.{.{ .escaped_text = "hi" }},
+            .tail_json = ",\"stream\":true}",
+            .opts = .{
+                .inference_gate = &gate,
+                .attempt_timeout_ms = 80,
+                .retry = .{ .max_retries = 0 },
+            },
+        },
+        1,
+        NoopCb.onDelta,
+        &dummy,
+    );
+    try std.testing.expectError(error.ConnectionTimedOut, chat_res);
+    try std.testing.expectEqual(@as(u32, 0), gate.activeCount(io));
+
+    // 2. fetchModelsWithOptions partial-header stall also times out cleanly
+    const mod_res = fetchModelsWithOptions(io, &pool, gpa, endpoint, "", .{ .timeout_ms = 100, .max_attempts = 1 });
+    try std.testing.expectError(error.ConnectionTimedOut, mod_res);
+
+    mock.stop.store(true, .release);
+    try grp.await(io);
 }

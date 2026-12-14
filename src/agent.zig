@@ -4860,7 +4860,7 @@ fn registerFrozenMcpMetaTools(reg: *tools.Registry) !struct { search_id: ?u32, c
     var call_id: ?u32 = null;
     if (reg.minimal) return .{ .search_id = null, .call_id = null };
 
-    if (!reg.frozen) {
+    if (!reg.frozen and !reg.filtered) {
         if (reg.findDef("mcp_search")) |d| {
             if (d.backend == .external) search_id = d.backend.external;
         } else {
@@ -15130,7 +15130,8 @@ test "PR1 runtime frozen Registry denies unlisted tools and ask_user_question wi
                     "data: {\"choices\":[{\"delta\":{\"tool_calls\":[" ++
                         "{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"blocked.txt\\\",\\\"content\\\":\\\"x\\\"}\"}}," ++
                         "{\"index\":1,\"id\":\"c2\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"touch bash_blocked.txt\\\"}\"}}," ++
-                        "{\"index\":2,\"id\":\"c3\",\"function\":{\"name\":\"ask_user_question\",\"arguments\":\"{\\\"question\\\":\\\"ok?\\\"}\"}" ++
+                        "{\"index\":2,\"id\":\"c3\",\"function\":{\"name\":\"ask_user_question\",\"arguments\":\"{\\\"question\\\":\\\"ok?\\\"}\"}}," ++
+                        "{\"index\":3,\"id\":\"c4\",\"function\":{\"name\":\"mcp_call\",\"arguments\":\"{\\\"server\\\":\\\"s\\\",\\\"tool\\\":\\\"t\\\",\\\"schema_hash\\\":\\\"00\\\",\\\"arguments\\\":{}}\"}" ++
                         "}]}}]}\n\n" ++
                         "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
                         "data: [DONE]\n\n"
@@ -15171,6 +15172,9 @@ test "PR1 runtime frozen Registry denies unlisted tools and ask_user_question wi
     }, &ext, &reg);
     defer sess.deinit();
 
+    try std.testing.expect(std.mem.indexOf(u8, sess.l0_tools_json, "mcp_search") == null);
+    try std.testing.expect(std.mem.indexOf(u8, sess.l0_tools_json, "mcp_call") == null);
+
     try sess.pushCommand(.{ .send_turn = .{ .client_op_id = "op_filt", .prompt = "try blocked" } });
     try sess.pushCommand(.close);
     try sess.run();
@@ -15193,7 +15197,7 @@ test "PR1 runtime frozen Registry denies unlisted tools and ask_user_question wi
         }
     }
     try std.testing.expect(!saw_prompt);
-    try std.testing.expectEqual(@as(usize, 3), denied_count);
+    try std.testing.expectEqual(@as(usize, 4), denied_count);
     try std.testing.expect(saw_done_ok);
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "blocked.txt", .{}));
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "bash_blocked.txt", .{}));
@@ -15718,4 +15722,95 @@ test "PR1 mid-batch interrupt cancels remaining tool calls without emitting furt
         if (r.kind == .tool_committed) committed_cnt += 1;
     }
     try std.testing.expectEqual(@as(usize, 2), committed_cnt);
+}
+
+test "PR1 idle interrupt before any turn does not cancel subsequent send_turn" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_rel = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(tmp_rel);
+    const tmp_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, tmp_rel, gpa);
+    defer gpa.free(tmp_abs);
+
+    const OkServer = struct {
+        io: std.Io,
+        gpa: std.mem.Allocator,
+        server: std.Io.net.Server,
+
+        fn serveTask(s: *@This()) void {
+            s.serve() catch {};
+        }
+
+        fn serve(s: *@This()) !void {
+            const stream = try s.server.accept(s.io);
+            defer stream.close(s.io);
+            var rbuf: [4096]u8 = undefined;
+            var r = stream.reader(s.io, &rbuf);
+            var wbuf: [4096]u8 = undefined;
+            var w = stream.writer(s.io, &wbuf);
+            var clen: usize = 0;
+            while (try r.interface.takeDelimiter('\n')) |raw| {
+                const line = std.mem.trimEnd(u8, raw, "\r");
+                if (line.len == 0) break;
+                if (std.ascii.startsWithIgnoreCase(line, "Content-Length:")) {
+                    clen = std.fmt.parseInt(usize, std.mem.trim(u8, line["Content-Length:".len..], " \t"), 10) catch 0;
+                }
+            }
+            if (clen > 0) {
+                const body = try s.gpa.alloc(u8, clen);
+                defer s.gpa.free(body);
+                _ = try r.interface.readSliceAll(body);
+            }
+            const sse =
+                "data: {\"choices\":[{\"delta\":{\"content\":\"ok_after_idle_interrupt\"}}]}\n\n" ++
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n" ++
+                "data: [DONE]\n\n";
+            try w.interface.print(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                .{ sse.len, sse },
+            );
+            try w.interface.flush();
+        }
+    };
+
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var srv = try addr.listen(io, .{ .reuse_address = true });
+    defer srv.deinit(io);
+    const endpoint = try gpa.print("http://127.0.0.1:{d}/v1", .{srv.socket.address.getPort()});
+    defer gpa.free(endpoint);
+
+    var mock: OkServer = .{ .io = io, .gpa = gpa, .server = srv };
+    var grp: std.Io.Group = .init;
+    try grp.concurrent(io, OkServer.serveTask, .{&mock});
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, tmp_abs, .{});
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const sess = try Session.create(&allocs, io, .{
+        .cwd = tmp_abs,
+        .endpoint_url = endpoint,
+        .model = "mock-model",
+    }, &ext, &reg);
+    defer sess.deinit();
+
+    // Idle interrupt BEFORE any send_turn must not cancel the subsequent turn
+    try sess.pushCommand(.interrupt);
+    try sess.pushCommand(.{ .send_turn = .{ .client_op_id = "op_after_idle", .prompt = "hi" } });
+    try sess.pushCommand(.close);
+    try sess.run();
+    try grp.await(io);
+
+    var saw_done_ok = false;
+    while (sess.pollEvent()) |ev| {
+        defer sess.freeEvent(ev);
+        if (ev.payload == .done and ev.payload.done.ok) saw_done_ok = true;
+    }
+    try std.testing.expect(saw_done_ok);
+    try std.testing.expectEqual(@as(?TurnEndStatus, .completed), sess.lastTurnEndStatus());
 }
