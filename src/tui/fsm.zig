@@ -2408,14 +2408,417 @@ test "shortest key path per user task" {
 
 // ════════════════ § 6 view component ════════════════
 
-fn viewStep(v: View, e: Event, l: Layout) View {
-    _ = l;
+/// Advances the view component. It only sees events the interaction machine let through
+/// (`Succ.view`), plus window events which always arrive.
+pub fn viewStep(v: View, e: Event, l: Layout) View {
     var n = v;
     switch (e) {
         .resize_narrow => n.size = .narrow,
         .resize_normal => n.size = .normal,
         .resize_wide => n.size = .wide,
+        // Focus layout refuses to toggle a sidebar that cannot be shown (needs 120 cols x 10 rows).
+        .ctrl_b => if (l == .classic or v.size == .wide) {
+            n.sidebar_hidden = !v.sidebar_hidden;
+        },
+        .ctrl_o => n.details = switch (v.details) {
+            .inherit => .expanded,
+            .expanded => .collapsed,
+            .collapsed => .inherit,
+        },
+        .ctrl_t => n.turns = switch (v.turns) {
+            .auto => .all,
+            .all => .off,
+            .off => .auto,
+        },
         else => {},
     }
     return n;
+}
+
+pub fn sidebarVisible(v: View) bool {
+    return !v.sidebar_hidden and v.size == .wide;
+}
+
+pub fn isViewEvent(e: Event) bool {
+    return switch (e) {
+        .ctrl_b, .ctrl_o, .ctrl_t, .resize_narrow, .resize_normal, .resize_wide => true,
+        else => false,
+    };
+}
+
+test "view component: exhaustive reachability and independence" {
+    const gpa = std.testing.allocator;
+    for ([_]Layout{ .classic, .focus }) |l| {
+        var seen: std.AutoHashMapUnmanaged(u16, void) = .empty;
+        defer seen.deinit(gpa);
+        var queue: std.ArrayList(View) = .empty;
+        defer queue.deinit(gpa);
+        try queue.append(gpa, initialView(l));
+        try seen.put(gpa, @as(u16, @as(@Int(.unsigned, @bitSizeOf(View)), @bitCast(initialView(l)))), {});
+        var head: usize = 0;
+        while (head < queue.items.len) : (head += 1) {
+            const v = queue.items[head];
+            for (std.enums.values(Event)) |e| {
+                const n = viewStep(v, e, l);
+                if (!isViewEvent(e)) try std.testing.expectEqual(v, n); // everything else is invisible to the view
+                const k: u16 = @as(@Int(.unsigned, @bitSizeOf(View)), @bitCast(n));
+                if ((try seen.getOrPut(gpa, k)).found_existing) continue;
+                try queue.append(gpa, n);
+            }
+        }
+        // 3 sizes x sidebar x 3 detail x 3 turn-fold modes, all reachable in both layouts
+        try std.testing.expectEqual(@as(usize, 3 * 2 * 3 * 3), queue.items.len);
+        for (queue.items) |v| {
+            // resize never touches the logical (non-size) view state
+            for ([_]Event{ .resize_narrow, .resize_normal, .resize_wide }) |e| {
+                var a = viewStep(v, e, l);
+                a.size = v.size;
+                try std.testing.expectEqual(v, a);
+            }
+        }
+    }
+    // the focus layout cannot toggle a sidebar on a narrow terminal
+    const v = viewStep(initialView(.focus), .ctrl_b, .focus);
+    try std.testing.expectEqual(initialView(.focus), v);
+    try std.testing.expect(!sidebarVisible(viewStep(initialView(.focus), .resize_wide, .focus)));
+    try std.testing.expect(sidebarVisible(viewStep(viewStep(initialView(.focus), .resize_wide, .focus), .ctrl_b, .focus)));
+}
+
+// ════════════════ § 7 export (docs/tui_fsm.json) ════════════════
+
+/// Stable, screen-level name of a state (the quotient used by the JSON export and by e2e tests).
+pub const Label = enum(u8) {
+    quit,
+    welcome,
+    welcome_typing,
+    idle,
+    idle_typing,
+    streaming,
+    streaming_typing,
+    interrupting,
+    slash_popup,
+    slash_arg_popup,
+    at_popup,
+    queue_list,
+    queue_edit,
+    block_focus,
+    preview,
+    q_list,
+    q_other,
+    q_submit,
+    ap_unseen,
+    ap_list,
+    ap_note,
+    ap_submit,
+    review,
+    rewind_turns,
+    rewind_mode,
+    rewind_clear,
+    rewind_scope,
+    rewind_confirm,
+    panel_config,
+    panel_context,
+    panel_jobs,
+    panel_status,
+    panel_help,
+    panel_timeline,
+    panel_timeline_edit,
+    pick_plain,
+    pick_preview,
+    pick_models,
+    pick_providers,
+    prov_detail,
+    prov_confirm,
+    setup_name,
+    setup_rename,
+    setup_choice,
+    setup_address,
+    setup_key,
+    setup_checking,
+    setup_failed,
+    setup_models,
+    setup_manual,
+    setup_saving,
+};
+
+pub fn label(s: State) Label {
+    if (s.quit) return .quit;
+    switch (s.overlay) {
+        .none => {},
+        .preview => return .preview,
+        .q_list => return .q_list,
+        .q_other => return .q_other,
+        .q_submit => return .q_submit,
+        .ap_unseen => return .ap_unseen,
+        .ap_list => return .ap_list,
+        .ap_note => return .ap_note,
+        .ap_submit => return .ap_submit,
+    }
+    if (s.base != .main) return std.meta.stringToEnum(Label, @tagName(s.base)).?;
+    if (s.qf == .list) return .queue_list;
+    if (s.qf == .edit) return .queue_edit;
+    if (s.block) return .block_focus;
+    const popup = !s.dismissed;
+    switch (s.composer) {
+        .s1, .s1o, .sx => if (popup) return .slash_popup,
+        .arg => if (popup) return .slash_arg_popup,
+        .at => if (popup and s.layout == .focus) return .at_popup,
+        else => {},
+    }
+    const typing = s.composer != .empty;
+    return switch (s.phase) {
+        .welcome => if (typing) .welcome_typing else .welcome,
+        .idle => if (typing) .idle_typing else .idle,
+        .running => if (typing) .streaming_typing else .streaming,
+        .interrupting => .interrupting,
+    };
+}
+
+/// Bytes the terminal sends for an event (Python-escaped), or null for environment events.
+pub fn keyBytes(e: Event) ?[]const u8 {
+    return switch (e) {
+        .esc => "\\x1b",
+        .enter => "\\r",
+        .alt_enter => "\\x1b\\r",
+        .tab => "\\t",
+        .shift_tab => "\\x1b[Z",
+        .up => "\\x1b[A",
+        .down => "\\x1b[B",
+        .right => "\\x1b[C",
+        .left => "\\x1b[D",
+        .backspace => "\\x7f",
+        .page_up => "\\x1b[5~",
+        .page_down => "\\x1b[6~",
+        .ctrl_c => "\\x03",
+        .ctrl_p => "\\x10",
+        .ctrl_b => "\\x02",
+        .ctrl_o => "\\x0f",
+        .ctrl_t => "\\x14",
+        .ctrl_q => "\\x11",
+        .ctrl_d => "\\x04",
+        .ctrl_s => "\\x13",
+        .ctrl_z => "\\x1a",
+        .ctrl_r => "\\x12",
+        .ctrl_g => "\\x07",
+        .ctrl_y => "\\x19",
+        .ctrl_l => "\\x0c",
+        .ctrl_v => "\\x16",
+        .alt_up => "\\x1b[1;3A",
+        .alt_down => "\\x1b[1;3B",
+        .alt_e => "\\x1be",
+        .alt_i => "\\x1bi",
+        .space => " ",
+        .ch_slash => "/",
+        .ch_at => "@",
+        .ch_x => "9",
+        .ch_y => "y",
+        .ch_n => "n",
+        .ch_a => "a",
+        .ch_d => "d",
+        .ch_q => "q",
+        .ch_r => "r",
+        .ch_s => "s",
+        .ch_j => "j",
+        .ch_k => "k",
+        .ch_f => "f",
+        .ch_t => "t",
+        .ch_1 => "1",
+        .ch_2 => "2",
+        .ch_3 => "3",
+        .ch_6 => "6",
+        .paste => "\\x1b[200~pasted text\\x1b[201~",
+        .cmd_config => "/config\\r",
+        .cmd_model => "/model\\r",
+        .cmd_provider => "/provider\\r",
+        .cmd_rewind => "/rewind\\r",
+        .cmd_status => "/status\\r",
+        .cmd_diff => "/diff\\r",
+        .cmd_quit => "/quit\\r",
+        else => null,
+    };
+}
+
+/// How an end-to-end test drives a non-key event.
+pub fn serverMarker(e: Event) ?[]const u8 {
+    return switch (e) {
+        .sse_text => "echo",
+        .sse_diff => "tool",
+        .sse_approval => "approval",
+        .sse_question => "question",
+        .sse_done_ok => "echo",
+        .sse_done_err => "http500",
+        .rpc_error => "http500",
+        .rpc_eof => "drop",
+        .rsp_turns, .rsp_preview, .rsp_unconfigured, .rsp_probe_ok, .rsp_probe_fail, .frame => "internal",
+        else => null,
+    };
+}
+
+fn rootName(g: *const Graph, i: u32) []const u8 {
+    var cur = i;
+    while (g.parent.items[cur] != std.math.maxInt(u32)) cur = g.parent.items[cur];
+    const r = g.states.items[cur];
+    const rl = if (r.layout == .focus) "" else "";
+    _ = rl;
+    if (r.base == .setup_choice) return "first_run";
+    return switch (r.phase) {
+        .welcome => "initial",
+        .idle => "idle_session",
+        else => "running_session",
+    };
+}
+
+fn describe(w: *std.Io.Writer, s: State) !void {
+    try w.print("phase={s} composer={s} queue={d} qf={s}", .{ @tagName(s.phase), @tagName(s.composer), s.queue, @tagName(s.qf) });
+    if (s.prov == .deferred) try w.writeAll(" provider=deferred");
+    if (s.diff) try w.writeAll(" diff");
+    if (s.stash) try w.writeAll(" stash");
+    if (s.retry) try w.writeAll(" retry");
+    if (!s.link) try w.writeAll(" disconnected");
+    if (s.esc_armed) try w.writeAll(" esc_armed");
+    if (s.cc_armed) try w.writeAll(" ctrl_c_armed");
+}
+
+const Trans = struct { from: Label, ev: Event, to: Label, fx: Fx, witness: State, path: std.ArrayList(Event), root: []const u8, pick: bool };
+
+fn transLess(_: void, a: Trans, b: Trans) bool {
+    if (a.from != b.from) return @backingInt(a.from) < @backingInt(b.from);
+    if (a.ev != b.ev) return @backingInt(a.ev) < @backingInt(b.ev);
+    if (a.to != b.to) return @backingInt(a.to) < @backingInt(b.to);
+    return @backingInt(a.fx) < @backingInt(b.fx);
+}
+
+fn writePath(w: *std.Io.Writer, events: []const Event) !void {
+    try w.writeAll("[");
+    for (events, 0..) |pe, k| try w.print("{s}\"{s}\"", .{ if (k > 0) ", " else "", @tagName(pe) });
+    try w.writeAll("]");
+}
+
+/// Writes the machine-readable spec. Deterministic: the same model always yields the same bytes.
+pub fn writeJson(gpa: std.mem.Allocator, w: *std.Io.Writer) !void {
+    try w.writeAll("{\n  \"version\": 1,\n  \"generated_by\": \"src/tui/fsm.zig; regenerate with ZBIT_FSM_UPDATE=1 zig build test -Doptimize=Debug (see docs/TUI_FSM.md)\",\n");
+    try w.writeAll("  \"events\": [\n");
+    var first = true;
+    for (std.enums.values(Event)) |e| {
+        if (!first) try w.writeAll(",\n");
+        first = false;
+        try w.print("    {{\"id\": \"{s}\", \"kind\": \"{s}\", \"keys\": ", .{ @tagName(e), @tagName(kindOf(e)) });
+        if (keyBytes(e)) |k| try w.print("\"{s}\"", .{k}) else try w.writeAll("null");
+        try w.writeAll(", \"server\": ");
+        if (serverMarker(e)) |m| try w.print("\"{s}\"", .{m}) else try w.writeAll("null");
+        if (e == .resize_narrow) try w.writeAll(", \"resize\": [40, 20]");
+        if (e == .resize_normal) try w.writeAll(", \"resize\": [80, 24]");
+        if (e == .resize_wide) try w.writeAll(", \"resize\": [120, 40]");
+        try w.print(", \"key_cost\": {d}}}", .{keyCost(e)});
+    }
+    try w.writeAll("\n  ],\n  \"layouts\": {\n");
+    for ([_]Layout{ .focus, .classic }) |layout| {
+        var present: [64]bool = @splat(false);
+        var trans: std.ArrayList(Trans) = .empty;
+        defer {
+            for (trans.items) |*t| t.path.deinit(gpa);
+            trans.deinit(gpa);
+        }
+        var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        defer seen.deinit(gpa);
+        var self_loops: u64 = 0;
+        for (test_slices) |sl| {
+            var g = try explore(gpa, &test_roots, sl, 2_000_000);
+            defer g.deinit();
+            for (g.states.items, 0..) |s, si| {
+                if (s.layout != layout) continue;
+                const from = label(s);
+                present[@backingInt(from)] = true;
+                for (std.enums.values(Event)) |e| {
+                    for (step(s, e).slice()) |succ| {
+                        if (succ.ignored or succ.s.layout != layout) continue;
+                        const to = label(succ.s);
+                        if (from == to and succ.fx == .none) {
+                            self_loops += 1;
+                            continue;
+                        }
+                        const k: u32 = (@as(u32, @backingInt(from)) << 24) | (@as(u32, @backingInt(e)) << 16) | (@as(u32, @backingInt(to)) << 8) | @backingInt(succ.fx);
+                        if ((try seen.getOrPut(gpa, k)).found_existing) continue;
+                        var path: std.ArrayList(Event) = .empty;
+                        try g.pathTo(@intCast(si), &path, gpa);
+                        try trans.append(gpa, .{ .from = from, .ev = e, .to = to, .fx = succ.fx, .witness = s, .path = path, .root = rootName(&g, @intCast(si)), .pick = succ.pick });
+                    }
+                }
+            }
+        }
+        try w.print("    \"{s}\": {{\n      \"initial\": \"welcome\",\n      \"first_run\": \"setup_choice\",\n      \"states\": [\n", .{@tagName(layout)});
+        var wrote = false;
+        for (std.enums.values(Label)) |lb| {
+            if (!present[@backingInt(lb)]) continue;
+            if (wrote) try w.writeAll(",\n");
+            wrote = true;
+            try w.print("        {{\"id\": \"{s}\", \"screen\": {s}}}", .{ @tagName(lb), screenHint(lb) });
+        }
+        try w.writeAll("\n      ],\n");
+        try w.print("      \"state_independent_self_loops\": {d},\n      \"transitions\": [\n", .{self_loops});
+        std.mem.sort(Trans, trans.items, {}, transLess);
+        for (trans.items, 0..) |t, i| {
+            try w.print("        {{\"id\": \"{s}.t{d}\", \"from\": \"{s}\", \"event\": \"{s}\", \"to\": \"{s}\", \"fx\": \"{s}\", \"mode\": \"{s}\", \"nondeterministic\": {s}, \"guard\": \"", .{
+                @tagName(layout),                                                                        i,                               @tagName(t.from), @tagName(t.ev), @tagName(t.to), @tagName(t.fx),
+                if (isUserEvent(t.ev)) "input" else if (kindOf(t.ev) == .window) "resize" else "server", if (t.pick) "true" else "false",
+            });
+            try describe(w, t.witness);
+            try w.print("\", \"witness\": {{\"root\": \"{s}\", \"path\": ", .{t.root});
+            try writePath(w, t.path.items);
+            try w.print("}}}}{s}\n", .{if (i + 1 < trans.items.len) "," else ""});
+        }
+        try w.writeAll("      ],\n      \"tasks\": [\n");
+        const ts = tasks(layout);
+        for (ts, 0..) |t, i| {
+            try w.print("        {{\"name\": \"{s}\", \"keys\": ", .{t.name});
+            if (try shortestPath(gpa, t)) |r| {
+                try w.print("{d}, \"path\": ", .{r.cost});
+                try writePath(w, r.events[0..r.len]);
+            } else try w.writeAll("null, \"path\": null");
+            try w.print("}}{s}\n", .{if (i + 1 < ts.len) "," else ""});
+        }
+        try w.print("      ]\n    }}{s}\n", .{if (layout == .focus) "," else ""});
+    }
+    try w.writeAll("  }\n}\n");
+}
+
+/// Best-effort anchors on the emulated screen (regexes, English or Chinese UI). `all` must match, `none` must not.
+fn screenHint(l: Label) []const u8 {
+    return switch (l) {
+        .welcome, .welcome_typing => "{\"all\": [\"Ask anything|问点什么\"], \"none\": []}",
+        .idle, .idle_typing => "{\"all\": [], \"none\": [\"Approval Required|等待授权\"]}",
+        .ap_unseen, .ap_list, .ap_note, .ap_submit => "{\"all\": [\"Approval Required|等待授权\"], \"none\": []}",
+        .rewind_turns, .rewind_mode, .rewind_clear, .rewind_scope, .rewind_confirm => "{\"all\": [\"Rewind|回退\"], \"none\": []}",
+        .setup_choice, .setup_address, .setup_key, .setup_name, .setup_rename, .setup_checking, .setup_failed, .setup_models, .setup_manual, .setup_saving => "{\"all\": [\"/provider|Connect|连接\"], \"none\": []}",
+        else => "{\"all\": [], \"none\": []}",
+    };
+}
+
+test "docs/tui_fsm.json is in sync with fsm.zig" {
+    const gpa = std.testing.allocator;
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    try writeJson(gpa, &aw.writer);
+    const io = std.testing.io;
+    const dir = std.Io.Dir.cwd();
+    const path = "docs/tui_fsm.json";
+    const on_disk = dir.readFileAlloc(io, path, gpa, .limited(64 * 1024 * 1024)) catch |err| {
+        std.debug.print("cannot read {s}: {}; run `ZBIT_FSM_UPDATE=1 zig build test -Doptimize=Debug` once\n", .{ path, err });
+        return error.JsonMissing;
+    };
+    defer gpa.free(on_disk);
+    if (!std.mem.eql(u8, on_disk, aw.written())) {
+        std.debug.print("docs/tui_fsm.json is stale; regenerate it with the update test (see docs/TUI_FSM.md)\n", .{});
+        return error.JsonStale;
+    }
+}
+
+test "update docs/tui_fsm.json (only when ZBIT_FSM_UPDATE=1)" {
+    const gpa = std.testing.allocator;
+    const flag = std.testing.environ.getPosix("ZBIT_FSM_UPDATE") orelse return;
+    if (!std.mem.eql(u8, flag, "1")) return;
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    try writeJson(gpa, &aw.writer);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = "docs/tui_fsm.json", .data = aw.written() });
 }
