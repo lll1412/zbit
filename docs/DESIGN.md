@@ -5,7 +5,7 @@
 
 ## 目标
 
-`zbit` 是一个用 Zig 编写的高性能 coding agent，对接本机或远端 OpenAI 兼容 Chat Completions 后端（如 Basalt `127.0.0.1:8083/v1`）。它的**核心与入口分离**：终端 TUI 只是入口之一，无头 CLI、以后的 WebUI、GUI 和编辑器都通过同一套前端协议接入，见 §3.8。
+`zbit` 是一个用 Zig 编写的高性能 coding agent，对接本机或远端 OpenAI 兼容 Chat Completions 后端。它的**核心与入口分离**：终端 TUI 只是入口之一，无头 CLI、以后的 WebUI、GUI 和编辑器都通过同一套前端协议接入，见 §3.8。
 
 设计原则：**保持简单、追求极致性能、大文件组织但职责边界清晰**。
 
@@ -206,7 +206,7 @@ pub const SseScanner = struct {
 pub const SendPart = union(enum) { // 带类型的请求分段，替代原始字节切片
     raw_json: []const u8,          // immutable_shared (已在 L1 预序列化)
     escaped_text: []const u8,      // 发送时流式 JSON 转义
-    attachment_blob: AttachmentId, // 通过私有不可变 blob 读取并流式 base64 编码
+    attachment_blob: struct { id: u64, mime: []const u8, bytes: []const u8 }, // borrowed_in_cb，已校验的私有 blob
 };
 pub const Delta = union(enum) {
     text: []const u8,      // borrowed_in_cb
@@ -378,7 +378,8 @@ pub const SegmentStore = struct {
 ### 3.2 KV 前缀稳定（`agent.zig` 配合 `llm.zig`）
 
 - **L1 `Segment` 有效长度与零拷贝目标**：`SegmentStore` 每个段显式记录 `{ buf, len }`，请求组装只读取 `0..len`（绝不把 `capacity` 中未初始化字节发给服务端）。首条定稿消息不带前导逗号，之后每条带前导 `,`。（注：当前首版在 `llm.zig` 仍经 `assembleRequestJson` 在 L2 Arena 组装请求体，见 §10.7 技术债登记。）
-- **多模态私密导入与流式编码**：前端或工具提交图片时，由 `Session.importAttachment()` 校验路径/大小权限后导入私有不可变 blob（记录 SHA256、长度与 MIME），并签发宿主 `AttachmentId`。请求发送时通过 `SendPart.attachment_blob` 读取并 base64 编码进 `image_url`，既防越权读也防二次发送内容漂移。
+- **多模态附件**。TUI 对含空格或标点歧义的引用使用 `@"path with spaces"`，引号内遵循 JSON 字符串转义。工作区引用逐级打开目录，拒绝越界或符号链接。`attachment/import` 接收剪贴板 PNG 的 Base64，签发当前运行期的随机引用。`attachment/preview` 仅向可操作会话的客户端返回工作区图片或已签发的剪贴板图片，不请求远程 URL。发送前检查模型能力、格式和大小，图片导入不可变私有 blob。每轮最多 4 张，每张 4 MiB，每轮 8 MiB，活动历史最多 24 MiB。
+- **重放与传输**。`turn_accepted.images` 保存 ID、字节数和 SHA-256，旧记录缺少该字段时按纯文本处理。L1 只保留文本及插入位置。每次模型请求重新核对私有 blob 的长度和摘要，按完整三字节组分块编码到同一条用户消息的 `image_url`。完整请求体仍在 L2 组装。更改原文件不影响历史图片，校验失败时中止请求。
 - 系统提示和工具表在会话内冻结；状态信息只追加在尾部。
 
 #### 3.2b Basalt / OpenAI 线协议、3 层解帧与错误语义
@@ -628,7 +629,7 @@ flowchart LR
 
 | 字段路径 | 类型 | 当前默认 / 说明 | `policy` 锁定规则 |
 |---|---|---|---|
-| `llm.endpoint` | `[]const u8` | `"http://127.0.0.1:8083/v1"`（兼容 `llm.base_url` / `base_url` / `provider.base_url` 别名） | **锁定不可项目覆盖** |
+| `llm.endpoint` | `[]const u8` | 空字符串，首次使用 TUI 时引导填写服务地址和可选密钥（兼容 `llm.base_url` / `base_url` / `provider.base_url` 别名） | **锁定不可项目覆盖** |
 | `llm.api_key` | `[]const u8` | `""`（env / `credentials.json`） | **锁定不可项目覆盖** |
 | `model` | `[]const u8` | `"qwen-35b"`（可经 `/v1/models` 动态发现叠加 Profile） | 允许项目/CLI 覆盖 |
 | `effort` | `enum { off, low, medium, high, xhigh }` | `.xhigh` | 允许覆盖，按模型能力透传 |
@@ -637,7 +638,8 @@ flowchart LR
 | `llm.proxy` / `net.allow_hosts` | `?[]const u8` / `[]const []const u8` | `null` / `&.{"127.0.0.1"}` | **锁定不可项目覆盖** |
 | `compaction.enabled` / `reserve_tokens` / `keep_recent_tokens` | `bool` / `u32` / `u32` | `true` / `16384` / `20000` | 允许覆盖（触发水位 80%） |
 | `input.running_queue_mode` | `enum { follow_up, steer }` | `.follow_up` | 允许覆盖 |
-| `tui.theme` / `tui.view` / `tui.shimmer` | `enum` / `enum` / `bool` | `.dark` / `.compact` / `true` | 仅限终端显示，不进 L0 提示词 |
+| `tui.language` | `enum { zh, en }` | 未指定时依次读取 `LC_ALL`、`LC_MESSAGES`、`LANGUAGE`、`LANG`，中文环境使用简体中文，否则使用英文 | 显式配置优先，取消配置后恢复跟随系统 |
+| `tui.theme` / `tui.view` / `tui.shimmer` | `enum` / `enum` / `bool` | `.system` / `.compact` / `true` | 仅限终端显示，不进 L0 提示词 |
 | `tui.screen_mode` / `tui.mouse` | `enum` / `bool` | `.alt`（阶段 1 全屏，`inline` 归阶段 2）/ `true` | 仅限终端显示，不进 L0 提示词 |
 | `hooks.enabled` / `mcp.enabled` | `bool` | `true` / `true` | 未信任目录锁定禁用 |
 | `wal.fsync_mode` | `enum { full_barrier }` | `.full_barrier` | **核心不变量永久锁定** |
@@ -684,7 +686,7 @@ flowchart LR
 
 | 方向 | 方法 / 通知 |
 |---|---|
-| 前端 → 核心（请求） | `initialize`、`session/new\|list\|resume\|catch_up\|compact\|rewind\|close`、`turn/send`（`client_op_id`, `[]ContentPart`）、`turn/inject`（`client_op_id`, `steer`/`follow_up` FIFO）、`turn/interrupt`、`approval/respond`（兼容 `approval/resolve`，幂等 `approval_id`）、`question/respond`、`session/state_get\|set`、`config/get\|set\|explain`、`provider/get\|list\|set\|upsert\|select\|remove`、`models/list\|refresh`、`model/select`、`jobs/list\|kill`、`ext/list\|reload`、`workspace/files`、`outcome/reconcile`、`session/subscribe`（`from_seq`）；阶段 2 增加 `session/fork` |
+| 前端 → 核心（请求） | `initialize`、`session/new\|list\|resume\|catch_up\|compact\|rewind\|close`、`turn/send`（`client_op_id`, `[]ContentPart`）、`turn/inject`（`client_op_id`, `steer`/`follow_up` FIFO）、`turn/interrupt`、`approval/respond`（兼容 `approval/resolve`，幂等 `approval_id`）、`question/respond`、`session/state_get\|set`、`config/get\|set\|explain`、`provider/get\|list\|probe\|set\|upsert\|select\|remove`、`models/list\|refresh`、`model/select`、`jobs/list\|kill`、`ext/list\|reload`、`workspace/files`、`outcome/reconcile`、`session/subscribe`（`from_seq`）；阶段 2 增加 `session/fork` |
 | 核心 → 前端（通知） | `event`：统一事件流（`seq`、`attempt_id`），含 text/reasoning 增量、`attempt_discarded`、tool 开始/`tool_progress`/结束、`approval_required`/`approval_resolved`、`question_required`/`question_resolved`、`turn_stats`、`cache_regression`、`context_overflow`、subagent/ext 状态、`ui_resource`、`done` |
 
 **原子快照切点与持续 `catching_up`（V3-Model 3）**：每个会话事件带单调递增 `seq`。重连时 `session/subscribe {from_seq}` 在同一个会话状态锁内原子取得 **`{ snapshot_at_seq: H, current_state, pending_approvals }`** 并登记从 `H+1` 起的新事件订阅。客户端先校验游标并用 `H` 快照同步待决审批；若 `from_seq < H`，进入 **`catching_up` 分页追赶态**（受队列上限 `Q` 约束），**必须连续分页追平到当前最新 `seq` 才允许切回 `online`**，绝不会滞留在 `seq < core_seq` 却被标为 `online` 从而永久漏掉尾事件。
@@ -808,7 +810,7 @@ TUI 是 `serve.zig` 的等价客户端之一，采用**全宽单主时间线 + �
 │                                                         [↓ 回到最新 (3 条)]  │ ← 上翻锁视口
 ├──────────────────────────────────────────────────────────────────────────────┤ ← 上下细线分割的无背景输入框
 │ ▸ 队列 · 1  (↑ 管理)                                                         │
-│ > Message zbit…  / cmd · @ ref · Ctrl+P panel                                │ ← 粗反白光标；/ · @ 弹窗贴底紧挨输入框
+│ > Message zbit…  / cmd · @ ref · Ctrl+P panel                                │ ← 默认闪烁竖线，/ · @ 弹窗贴底紧挨输入框
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ qwen-35b · xhigh · ask                 ctx 42.8k/256k (17%) · KV 96% · 491 t/s │ ← 底栏遥测与单行状态槽
 └──────────────────────────────────────────────────────────────────────────────┘
@@ -821,12 +823,32 @@ TUI 是 `serve.zig` 的等价客户端之一，采用**全宽单主时间线 + �
 3. **崩溃/损坏恢复横幅**：遇到 `outcome_unknown`（`-32005`）或 `mid_corrupt`（`-32009`）时直接提供对账与 `/rewind` 分叉引导，无需记忆底层 RPC 方法。
 4. **命令数据专显面板（Command Data Panel · 自动焦点捕获 & 固定高度零抖动）**：执行只读/检查型命令（`/config`、`/context`、`/jobs`、`/status`、`/help`，或按 `Ctrl+P`）时，结果**不污染主对话时间线**且**自动将键盘焦点切入面板**：
    - 面板主体严格锁定固定高度，底栏快捷提示列位置 across 5 Tabs 稳定对齐，不随切换跳动；
-   - **`Tab` / `Shift+Tab` / `1–5` 专门切换子页**，绝不与修改选项抢键；
-   - **`/config` 页**：`↑↓`/`jk` 移动光标（视口自动跟随），**`←/→` 直接左右切换枚举值**（含 `tui.theme` 实时切 `dark`/`light`、Provider `base_url`/`api_key` 编辑与模型列表刷新），锁死字段触发 `-32003` 提示，`r` 刷新；
+   - 默认工作台用 `1–5` 切换设置、用量、任务、状态和帮助，`6` 打开时间线高级选项。在设置列表内，`Tab` 和 `Shift+Tab` 移到下一项和上一项。
+   - 在 `/config` 中用 `↑↓` 或 `j/k` 选择，`Enter` 打开子页、选项或文本编辑器。选项列表保留“当前”标记，选好后再按 `Enter` 应用，`Esc` 取消并回到原行。主题和时间线预设支持上下预览。锁定字段保持只读。
+   - `←→` 只用于移动光标、浏览不同回合或文件变更，以及平移宽预览。设置、预览选项和回退范围均使用纵向选择。
    - **`/jobs` 页**：`↑↓`/`jk` 选作业，`x` 强杀 `-pgid`，`r` 刷新；
    - **只读检查页（`/context`、`/status`、`/help`）**：格式化组件展示（非杂乱纯文本），仅当行数超出面板固定高度时允许 `↑↓`/`jk`/`PgUp`/`PgDn` 平滑滚屏。
    - **单条临时操作提示（Anti-Spam）**：所有模式切换（权限/思考/主题）、复制回执、`Ctrl+C` 清空、队列消费均只刷新单条临时状态槽，绝不向主对话时间线刷屏。
-5. **纯键盘三态队列、无背景输入框与引用原子删除**：终端画面内**不渲染任何发送按钮或嵌套次级 `<input>`**。输入框采用**上下细分割线 + 无独立背景**设计，使用清晰可见的**粗块反白光标**，并与斜杠参数/`@` 补全弹窗（支持首尾循环滚动与右上角 `idx/total` 计数）无缝贴合：
+**新会话首页**
+
+- 默认工作台在空会话中显示居中的五行渐变 `ZBIT` 原字标和输入区。宽度最多 76 列，两侧至少各留 2 列。终端高度不足 10 行时沿用紧凑输入区。输入框使用主题的输入底色和左侧强调线。权限、模型和可用的思考强度与输入内容分行显示。
+- 工作区路径保留末端，启动时读取当前工作区的 Git 分支。非仓库或分离 HEAD 时只显示路径。当前帧的命令和设置快捷键可点击。命令和配置面板保持全宽。首页和对话共用输入文本、滚动位置、光标设置与鼠标定位。
+- 发送首条消息后切换为全宽底部输入框，显示本轮指标。新会话首页不展示空指标。
+
+**命令搜索与显示名称**
+
+- 默认工作台在原输入框内键入 `/` 搜索命令，键入 `@` 引用文件或技能。两者共用原输入框正上方的候选列表，底边和输入位置固定，按匹配数显示 1 到 9 行。正在加载、无匹配或读取失败时显示一行说明。首条消息发送前保持居中，进入会话后使用全宽输入框。内置命令、当前会话可用的操作和自定义命令按显示的命令名统一升序排列，区分大小写，采用 ASCII 顺序。按名称、用途或快捷键筛选时保持顺序，默认选中最匹配的命令。
+- ↑↓ 或滚轮选择，单击和 Tab 补全。Enter 打开命令或插入引用。Esc 关闭引用列表时保留草稿。Esc 取消主题或时间线预览，回到原查询。通过 Ctrl+P 进入预览时，取消返回设置。宽屏下可点击标题行的设置、用量、任务、状态和帮助，按 1 到 5 也能切换。单击设置行打开选项，单击选项只选中或预览，Enter 应用。Ctrl+P 后按 6 进入时间线高级选项。
+- 主题、思考强度和操作权限在工作台中共用本地化名称。中英文切换只改变界面文案，配置值和 `/theme dark` 等命令参数保持兼容。手动输入 `/theme ` 可以继续使用参数补全。
+
+**输入定位和鼠标反馈**
+
+- Ctrl+P → a 定位到「外观与动效」中的主题。终端默认通过 OSC 11 跟随终端背景，未收到回复时沿用终端前景和背景。其他主题使用各自的配色。旧的 `tui.color_scheme` 不再参与主题解析。
+- `tui.cursor_shape`（`beam`、`block`、`underline`）和 `tui.cursor_blink` 分别控制光标形状和闪烁，选中行提供预览。支持 OSC 12 的终端使用主题正文色绘制光标。终端默认仅在原光标与背景对比度不足时调整颜色。闪烁交给终端，退出或切换到外部编辑器时还原光标颜色。
+- 悬停、重绘和单击共用当前帧的区域。输入区用 I 形指针，命令、折叠、差异、指标和可用的顶栏操作用手形。拖动和弹窗遮挡不会移动草稿插入点。命令行单击与 Tab 共用补全逻辑，Enter 确认。
+- 输入行记录可见范围的字节偏移。点击按字素显示宽度定位，已接受的文件引用和粘贴标记保持完整。光标在当前视口内移动时，横向和纵向滚动位置保持稳定。
+
+5. **纯键盘三态队列、无背景输入框与引用原子删除**：终端画面内**不渲染任何发送按钮或嵌套次级 `<input>`**。输入框采用**上下细分割线 + 无独立背景**设计，默认使用终端绘制的**闪烁竖线**，并与斜杠参数/`@` 补全弹窗（支持首尾循环滚动与右上角 `idx/total` 计数）无缝贴合：
    - **统一 `@` 触发与原子整体删除**：技能与工作区文件统一通过无前缀 **`@`** 触发（`@<skill>` 与 `@<path>` 共用补全下拉框，带 `Skill` / `File` 类型徽章）。当补全弹窗关闭时，在已插入的 `@<skill>` / `@<path>` 令牌末尾或内部按 `Backspace`/`Delete` 时**单次按键整体删除整块 `@token`**。
    - **三态队列与输入**：运行中输入遵循配置 `input.running_queue_mode`（默认 `follow_up` 或 `steer`）先落入可折叠队列；在后端消费前，输入为空按 **`↑`**（或 **`Ctrl+Q`**）进入队列：`↑↓` 选条目、**`Tab` 循环切换三态（`↳ follow_up` → `⚡ steer` → `✕ cancel`）**、**`Enter` 修改**。
 
@@ -1094,7 +1116,7 @@ sequenceDiagram
 |---|---|---|
 | **CLI 与入口** | Tier 0：`zbit [PROMPT]`（同进程 `UnixSocketPair` TUI）、`zbit run [PROMPT\|-]` / `-p --json --no-save`；Tier 1：`zbit provider [list\|add\|set\|remove\|default\|test]`、`zbit model [list\|use\|refresh]`、`zbit session [list\|inspect\|resume]`、`zbit config [show\|get\|set\|unset\|list\|explain\|path]`、`zbit ext [list\|inspect\|reload]`、`zbit rpc`、`zbit doctor`、`zbit version` (`-v`)、`zbit update [TAG]` (`-u`)、正交标志与退出码表 | `zbit session fork\|attach\|export`、`zbit config profile`、`zbit auth token`、`zbit ext plugin`、`zbit daemon serve\|acp`、`zbit completion`、`--allowed-tools`、`--profile` |
 | **内置工具** | 完整档：`read`、`write`、`edit`、`grep`、`find`、`bash`、`job`、`todo`、`ask_user_question`；`--tools minimal` 档：`bash` + `job`（`skill` 改由 `@` 与 `read` 承担） | `task`（子代理工具）、`mcp_search`、`mcp_call` |
-| **RPC 与事件** | `initialize`、`session/new\|list\|resume\|catch_up\|compact\|rewind\|close`、`turn/send`、`turn/inject`、`turn/interrupt`、`approval/respond`、`question/respond`、`session/state_get\|set`、`config/get\|set\|explain`、`provider/get\|list\|set\|upsert\|select\|remove`、`models/list\|refresh`、`model/select`、`jobs/list\|kill`、`ext/list\|reload`、`workspace/files`、`outcome/reconcile`、`session/subscribe`；事件：`text_delta`、`reasoning_delta`、`attempt_discarded`、`tool_start\|progress\|end`、`approval_required\|resolved`、`question_required\|resolved`、`turn_stats`、`cache_regression`、`context_overflow`、`done` | `session/fork`、`ui_resource`（MCP Apps）、多客户端 RBAC 令牌鉴权与 `catching_up` 远程重连扇出 |
+| **RPC 与事件** | `initialize`、`session/new\|list\|resume\|catch_up\|compact\|rewind\|close`、`turn/send`、`turn/inject`、`turn/interrupt`、`approval/respond`、`question/respond`、`session/state_get\|set`、`config/get\|set\|explain`、`provider/get\|list\|probe\|set\|upsert\|select\|remove`、`models/list\|refresh`、`model/select`、`jobs/list\|kill`、`ext/list\|reload`、`workspace/files`、`outcome/reconcile`、`session/subscribe`；事件：`text_delta`、`reasoning_delta`、`attempt_discarded`、`tool_start\|progress\|end`、`approval_required\|resolved`、`question_required\|resolved`、`turn_stats`、`cache_regression`、`context_overflow`、`done` | `session/fork`、`ui_resource`（MCP Apps）、多客户端 RBAC 令牌鉴权与 `catching_up` 远程重连扇出 |
 | **扩展与上下文** | 两级配置合并与项目高危锁、`AGENTS.md`、薄只读 `MEMORY.md` 索引槽（`L0-B.7`）、`SKILL.md` 按需加载（`@` / `/reload` `<skills_delta>`）、`rule` 类钩子、防脏写 `file_read_state`、轻量 `edit`/`write` 快照与两阶段 Pruning→三模板 9 段 `/compact [focus]` + 压后重注 | `command`/`mcp` 钩子、MCP 客户端、插件包、`rewindToTurn` 跨钩子扩展恢复 |
 
 ### 阶段 1 实施路线图（已完成）
@@ -1278,7 +1300,7 @@ cd /home/l/AI/apps/zbit
   3. 交互模式下触发 `doom_loop`、`budget_limit` 或 `step_checkpoint` 不直接硬报错终止，而是通过统一审批卡机制弹出 **Guardrail 续跑卡**，允许用户选择继续、注入 `<user_steer>` 纠偏或安全中止；无头模式仍严格遵守退出码 `79`。
 
 ### 10.6 ADR-6：TUI 极简化骨架、统一贴底面板与提前落地的阶段 2 体验（`src/tui.zig`）
-- **骨架收紧**：移除顶栏状态条（释放首行空间）、移除输入框背景改为上下细分割线、去掉多余说明噪声、使用粗块反白光标；`/model` / `/thinking` / `/permissions` / `/resume` 空格直接触发选项列表，支持首尾循环与右上角 `idx/total` 计数；`/resume` 隐藏内部 UUID，左侧展示标题、最右侧以本地时区展示更新时间。
+- **骨架收紧**：移除顶栏状态条（释放首行空间）、移除输入框背景改为上下细分割线、去掉多余说明噪声、使用可配置的输入光标。`/model` / `/thinking` / `/permissions` / `/resume` 空格直接触发选项列表，支持首尾循环与右上角 `idx/total` 计数；`/resume` 隐藏内部 UUID，左侧展示标题、最右侧以本地时区展示更新时间。
 - **提前落地的阶段 2 能力**：
   - **完整交互式 `ask_user_question` 工具与选单面板**（支持单选、多选与 `Other` 自由输入）；
   - **统一贴底弹窗设计**：审批/提权卡、Guardrail 卡、`ask_user_question` 卡全部采用与 `Ctrl+P` 相同的贴底面板（直接覆盖输入框、固定稳定页脚）；
@@ -1354,7 +1376,7 @@ cd /home/l/AI/apps/zbit
 1. **7 套主题与实时预览（`src/tui/theme.zig` + `src/ext.zig` + `src/tui/{state,input,render}.zig`）**：
    - `TuiTheme` / `ThemeMode` 扩展为 7 套主题：`system`（默认，OSC 11 探测终端背景并派生对比度 ≥4.5:1 调色板）、`dark`（Cyber Midnight `#0B0E14`）、`light`（Cyber Alabaster `#F4F6FB`）、`tokyonight`、`catppuccin`、`gruvbox`、`nord`，并保留 `no_color`（`NO_COLOR=1`）；
    - 新增语义色槽：`bg_card_header`、`accent_alt`、`border_focus`、软底色（`bg_ok_soft`/`bg_warn_soft`/`bg_err_soft`/`bg_accent_soft`）、diff 底色与词级高亮（`bg_diff_add`/`bg_diff_del`/`bg_diff_add_word`/`bg_diff_del_word`）、思考档位色（`effort_off/low/med/high/xhigh`）以及 `gradientRgb` / `effortColor` / `permColor` / `permSoftBg` 辅助函数；
-   - `Ctrl+P` 配置面板打开主题选择器或在该行按 `←`/`→` 时实时更新 `state.theme_mode` 预览，`Esc`/`Ctrl+P` 取消回退原主题，`Enter` 确认后通过 `config/set` 持久化。
+   - `Ctrl+P` 配置面板按 Enter 打开主题选择器，按 `↑↓` 实时更新 `state.theme_mode` 预览，`Esc`/`Ctrl+P` 取消回退原主题，`Enter` 确认后通过 `config/set` 持久化。
 2. **欢迎屏与宽屏可折叠右侧边栏（`src/tui/chrome.zig` + `src/tui/sidebar.zig` + `src/tui/chrome_data.zig`）**：
    - 欢迎屏改为居中布局：5 行水平真彩渐变 `ZBIT` 块状字标 + `[v0.2.0]` 徽章 + 宽屏双栏圆角 Bento 卡片（`◈ Workspace` 与 `◷ Recent & Keys` 按键芯片），窄屏（`<76` 列）堆叠与矮屏（`<18` 行）单行紧凑降级；
    - 新增 `src/tui/sidebar.zig`（第 24 个注册模块，已登记于 `check_arch.zig` 与 `AGENTS.md`）：终端 `>= 120` 列且未隐藏时自动展示右侧边栏（120–149 列宽 `30`，`>=150` 列宽 `34`），`Ctrl+B` 随时切换显隐；含 `MODEL & CONTEXT`（思考点阵、权限徽章、16 格 Context 与 KV Cache 进度条）、`PLAN`（实时待办清单 + 进度条）、`FILES CHANGED`（由 `tool_end` diff 记录的最多 16 个文件累计 `+A −R`）、`QUEUE & JOBS` 与底部快捷键；
@@ -1383,7 +1405,7 @@ cd /home/l/AI/apps/zbit
    - **Warm Obsidian & Alabaster Ink 双模式配色 + 轻量圆角**：重构默认 `dark`（`#141312` / `#1B1A18` / `#22201E` / `#282522` / `#2D2A26` 暖石色阶 + 陶土暖橙 `accent` `#E08B5B` + 石青 `accent_alt` `#8EA6D4`）与 `light`（`#F5F2EB` 暖宣纸画布 / `#EBE6DC` 表面 / `#FDFCF9` 卡片 / `#FFFFFF` 输入框 / `#E4DED2` 头栏 + 陶土红 `#C25E34` + 钴蓝 `#466599`）；为欢迎页 Bento 卡片、代码块上下帽、`@`/`/` 补全浮窗及 `Ctrl+P` 面板恢复柔和的 `tokens.border` 圆角（`╭ ╮ ╰ ╯`）与丰富的标题/行内代码/工具分类语义色彩。
    - **SGR 单元格鼠标与零嵌套扁平折叠**：`src/tui.zig` 在启用鼠标模式前显式关闭 `vx.caps.sgr_pixels = false`，强制使用标准 SGR 单元格坐标（`?1006h`），解决 tmux/SSH/VS Code 等终端因 `x_pixel/y_pixel == 0` 导致点击坐标漂移的问题；`hitForMousePos` 放宽至覆盖整行左边缘；`layout.zig` 移除嵌套 `.activity_summary` 包装层，使思考块（`◇ Thought`）与工具行按时间线扁平并列展示，单击 1 次即可直接展开/收起任一思考或工具块；移除时间线行尾张扬的 `[Ctrl+O]` 徽章，将 `Ctrl+O` 简化为全局切换 `details_expanded`（一键展开或收起所有思考与工具详情）。
 10. **实时未确认预览（含代码块配色预览）与跨会话持久化输入历史（`src/tui*`）**：
-   - **`/theme ` 等可预览选项实时预览**：在 `/theme ` 浮窗、`Ctrl+P` `theme`/`view` 选择器及 `/thinking ` / `/permissions ` 浮窗内上下移动或过滤时即刻刷新渲染预览，`*` / `✓ current` 保留在已保存项上；`/theme ` 底部与 `Ctrl+P` 主题选择器内置 `renderThemeCodePreviewBlock` 实时语法高亮代码块（含关键词/字符串/数字/注释、行内代码胶囊及 Diff 增删色样）；按 `Esc`、关闭面板或退格离开参数区自动完整回退，仅按 `Enter` 时提交并持久化。
+   - **`/theme ` 等可预览选项实时预览**：在 `/theme ` 浮窗、`Ctrl+P` `theme`/`view` 选择器及 `/thinking ` / `/permissions ` 浮窗内上下移动或过滤时即刻刷新渲染预览，工作台用“当前”或“Current”标记已保存项；`/theme ` 底部与 `Ctrl+P` 主题选择器内置 `renderThemeCodePreviewBlock` 实时语法高亮代码块（含关键词/字符串/数字/注释、行内代码胶囊及 Diff 增删色样）；按 `Esc`、关闭面板或退格离开参数区自动完整回退，仅按 `Enter` 时提交并持久化。
    - **当前会话按轮次同步的输入历史（与 WAL `/resume` / `/rewind` 联动）**：`Layout.prompt_history_max` 为 `2048`，严格按当前会话每一轮真实用户输入顺序记录（跳过内置斜杠命令，`/new` 重置清空，移除全局跨会话 `history.jsonl` 串扰）；重启或 `/resume` 恢复会话时 `hydrateTranscriptMessages` 自动从会话 WAL 重建该会话所有轮次输入到 `↑`/`↓` 历史，`/rewind` 自动裁剪至回退后保留轮次，多行历史浏览期间按 `↑`/`↓` 可逐轮直跳而不在多行末尾卡住。
 11. **透明上下边界线宽敞输入区与靠左 `>` 提示符（`src/tui*`）**：
    - **去背景改上下分割线 + 上下内边距**：移除输入区独立 `bg_input` 底色填充，整体直接绘制于 `tokens.bg_canvas` 画布之上；开启 `Layout.composer_border_min_height = 10`（上下 `─` 横向边界线，运行态顶线随 `breatheColor` 轻呼吸）与 `Layout.composer_pad_y = 1`（`win.height >= 14` 时上下各 1 行空白内边距，`composer_top_gap = 0`，单行输入总高 5 行），高度极小时自动平滑退化为 3 行或 1 行。

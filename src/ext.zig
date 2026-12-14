@@ -14,7 +14,7 @@ pub const max_memory_index_bytes: usize = 16 * 1024;
 pub const max_skill_body_bytes: usize = 256 * 1024;
 pub const max_context_file_bytes: usize = 256 * 1024;
 pub const redacted_marker: []const u8 = "sk-***REDACTED***";
-pub const default_endpoint_url: []const u8 = "http://127.0.0.1:8083/v1";
+pub const default_endpoint_url: []const u8 = "";
 pub const default_provider_id: []const u8 = "default";
 pub const default_model_alias: []const u8 = "qwen-35b";
 pub const default_context_window: u32 = 262_144;
@@ -37,6 +37,29 @@ pub const SandboxMode = enum { read_only, workspace_write, full };
 pub const SandboxEnforcement = enum { auto, off, strict };
 pub const RunningQueueMode = enum { follow_up, steer };
 pub const ZBIT_VERSION: []const u8 = "0.4.0";
+pub const TuiLanguage = enum {
+    zh,
+    en,
+
+    // A locale is a fallback, never an override of an explicit tui.language.
+    fn fromEnvironment(pairs: []const EnvPair) TuiLanguage {
+        for ([_][]const u8{ "LC_ALL", "LC_MESSAGES", "LANGUAGE", "LANG" }) |key| {
+            for (pairs) |pair| {
+                if (!std.mem.eql(u8, key, pair.key)) continue;
+                var locales = std.mem.tokenizeScalar(u8, pair.value, ':');
+                while (locales.next()) |locale| {
+                    const tag = std.mem.trim(u8, locale, " \t");
+                    if (tag.len == 0) continue;
+                    const code = tag[0 .. std.mem.indexOfAny(u8, tag, "_-.@") orelse tag.len];
+                    if (std.ascii.eqlIgnoreCase(code, "zh")) return .zh;
+                    if (std.ascii.eqlIgnoreCase(code, "en") or !std.mem.eql(u8, key, "LANGUAGE")) return .en;
+                }
+            }
+        }
+        return .en;
+    }
+};
+pub const TuiCursorShape = enum { beam, block, underline };
 pub const TuiTheme = enum { system, dark, light, tokyonight, catppuccin, gruvbox, nord };
 pub const TuiNotify = enum { auto, osc9, bell, off };
 pub const TuiViewMode = enum { compact, normal, verbose };
@@ -49,6 +72,9 @@ pub const EnvPair = struct {
 };
 
 pub const ProviderConfig = struct {
+    enabled: bool = true,
+    display_name: []const u8 = "",
+    manual_model: []const u8 = "",
     id: []const u8,
     base_url: []const u8,
     api_key: []const u8 = "",
@@ -224,6 +250,36 @@ pub const SCALAR_CONFIG_SPECS = [_]ConfigScalarSpec{
         .expose_in_panel = true,
     },
     .{
+        .field_name = "tui_language",
+        .key = "tui.language",
+        .rpc_key = "tui_language",
+        .cli_label = "tui.language",
+        .panel_label = "language",
+        .json_section = "tui",
+        .json_leaf = "language",
+        .group = .appearance,
+        .save_in_global_json = true,
+        .expose_in_cli_show = true,
+        .expose_in_rpc_flat = true,
+        .expose_in_panel = true,
+        .include_in_format_json = true,
+    },
+    .{
+        .field_name = "tui_cursor_shape",
+        .key = "tui.cursor_shape",
+        .rpc_key = "tui_cursor_shape",
+        .cli_label = "tui.cursor_shape",
+        .panel_label = "cursor_shape",
+        .json_section = "tui",
+        .json_leaf = "cursor_shape",
+        .group = .appearance,
+        .save_in_global_json = true,
+        .expose_in_cli_show = true,
+        .expose_in_rpc_flat = true,
+        .expose_in_panel = true,
+        .include_in_format_json = true,
+    },
+    .{
         .field_name = "tui_theme",
         .key = "tui.theme",
         .rpc_key = "tui_theme",
@@ -261,6 +317,51 @@ pub const SCALAR_CONFIG_SPECS = [_]ConfigScalarSpec{
         .json_section = "tui",
         .json_leaf = "view",
         .group = .appearance,
+        .save_in_global_json = true,
+        .expose_in_cli_show = true,
+        .expose_in_rpc_flat = true,
+        .expose_in_panel = true,
+    },
+    .{
+        .field_name = "tui_smooth_timeline",
+        .key = "tui.smooth_timeline",
+        .rpc_key = "tui_smooth_timeline",
+        .cli_label = "tui.smooth_timeline",
+        .panel_label = "smooth_timeline",
+        .json_section = "tui",
+        .json_leaf = "smooth_timeline",
+        .group = .appearance,
+        .bool_on_off = true,
+        .save_in_global_json = true,
+        .expose_in_cli_show = true,
+        .expose_in_rpc_flat = true,
+        .expose_in_panel = true,
+    },
+    .{
+        .field_name = "tui_code_line_numbers",
+        .key = "tui.code_line_numbers",
+        .rpc_key = "tui_code_line_numbers",
+        .cli_label = "tui.code_line_numbers",
+        .panel_label = "code_line_numbers",
+        .json_section = "tui",
+        .json_leaf = "code_line_numbers",
+        .group = .appearance,
+        .bool_on_off = true,
+        .save_in_global_json = true,
+        .expose_in_cli_show = true,
+        .expose_in_rpc_flat = true,
+        .expose_in_panel = true,
+    },
+    .{
+        .field_name = "tui_cursor_blink",
+        .key = "tui.cursor_blink",
+        .rpc_key = "tui_cursor_blink",
+        .cli_label = "tui.cursor_blink",
+        .panel_label = "cursor_blink",
+        .json_section = "tui",
+        .json_leaf = "cursor_blink",
+        .group = .appearance,
+        .bool_on_off = true,
         .save_in_global_json = true,
         .expose_in_cli_show = true,
         .expose_in_rpc_flat = true,
@@ -419,6 +520,9 @@ pub const ConfigStore = struct {
     l0: std.mem.Allocator,
     global_config_path: []const u8 = "",
     project_config_path: []const u8 = "",
+    // Additive, session-owned patterns for workspace references. Projects
+    // may exclude more files but cannot undo global exclusions.
+    reference_excludes: std.ArrayList([]const u8) = .empty,
 
     active_provider: []const u8 = "",
     model: []const u8 = "",
@@ -439,6 +543,12 @@ pub const ConfigStore = struct {
     compaction_keep_recent_tokens: u32 = default_keep_recent_tokens,
     running_queue_mode: RunningQueueMode = .follow_up,
     tui_theme: TuiTheme = .system,
+    system_language: TuiLanguage = .en,
+    tui_language: TuiLanguage = .en,
+    tui_cursor_shape: TuiCursorShape = .beam,
+    tui_cursor_blink: bool = true,
+    tui_smooth_timeline: bool = true,
+    tui_code_line_numbers: bool = true,
     tui_notify: TuiNotify = .auto,
     tui_view: TuiViewMode = .compact,
     tui_shimmer: bool = true,
@@ -504,6 +614,8 @@ pub const ConfigStore = struct {
     pub fn deinit(self: *ConfigStore) void {
         if (self.global_config_path.len > 0) self.l0.free(self.global_config_path);
         if (self.project_config_path.len > 0) self.l0.free(self.project_config_path);
+        for (self.reference_excludes.items) |pattern| self.l0.free(pattern);
+        self.reference_excludes.deinit(self.l0);
         if (self.active_provider.len > 0) self.l0.free(self.active_provider);
         if (self.model.len > 0) self.l0.free(self.model);
         if (self.endpoint.len > 0) self.l0.free(self.endpoint);
@@ -605,6 +717,9 @@ pub const ConfigStore = struct {
             .base_url = url_tmp,
             .api_key = key_tmp,
             .auth = auth_tmp,
+            .enabled = if (existing) |e| e.enabled else true,
+            .display_name = if (existing) |e| e.display_name else "",
+            .manual_model = if (existing) |e| (if (std.mem.eql(u8, base_url, e.base_url)) e.manual_model else "") else "",
             .source = source,
         });
 
@@ -624,9 +739,32 @@ pub const ConfigStore = struct {
         }
     }
 
+    /// id/name borrowed_in_cb. The stable provider ID also identifies its credentials.
+    pub fn setProviderOptions(self: *ConfigStore, id: []const u8, enabled: ?bool, name: ?[]const u8) !void {
+        const p = self.providers.getPtr(id) orelse return error.ProviderNotFound;
+        if (name) |raw| {
+            const label = std.mem.trim(u8, raw, " \t\r\n");
+            if (label.len > 96 or !std.unicode.utf8ValidateSlice(label)) return error.InvalidConfigValue;
+            for (label) |ch| if (ch < 32 or ch == 127) return error.InvalidConfigValue;
+            const owned = try self.l0.dupe(u8, label);
+            self.l0.free(p.display_name);
+            p.display_name = owned;
+        }
+        if (enabled) |value| p.enabled = value;
+    }
+
+    /// id/model borrowed_in_cb. Keep an explicit fallback only for services without discovery.
+    pub fn setManualModel(self: *ConfigStore, id: []const u8, model: []const u8) !void {
+        const provider = self.providers.getPtr(id) orelse return error.ProviderNotFound;
+        const owned = try self.l0.dupe(u8, model);
+        self.l0.free(provider.manual_model);
+        provider.manual_model = owned;
+    }
+
     pub fn selectProvider(self: *ConfigStore, raw_id: []const u8, source: ConfigSource) !void {
         const id = std.mem.trim(u8, raw_id, " \t\r\n");
-        if (!self.providers.contains(id)) return error.ProviderNotFound;
+        const provider = self.providers.get(id) orelse return error.ProviderNotFound;
+        if (!provider.enabled) return error.ProviderDisabled;
         if (source == .project) {
             try recordRejection(self, "provider", source, "Locked by V3-Model 5: project layer cannot switch provider");
             return error.PolicyLocked;
@@ -645,6 +783,12 @@ pub const ConfigStore = struct {
         const id = std.mem.trim(u8, raw_id, " \t\r\n");
         if (!self.providers.contains(id)) return error.ProviderNotFound;
         if (self.providers.count() <= 1) return error.CannotRemoveLastProvider;
+        if (std.mem.eql(u8, self.active_provider, id)) {
+            var providers = self.providers.valueIterator();
+            while (providers.next()) |p| {
+                if (p.enabled and !std.mem.eql(u8, p.id, id)) break;
+            } else return error.CannotRemoveLastProvider;
+        }
 
         self.clearDiscoveredModelsForProvider(id);
         // Remove any configured models bound strictly to this provider
@@ -672,7 +816,11 @@ pub const ConfigStore = struct {
             const ids = try self.listProviderIdsAlloc(self.l0);
             defer self.l0.free(ids);
             if (ids.len > 0) {
-                try self.selectProvider(ids[0], .cli);
+                for (ids) |candidate| {
+                    if (!self.providers.get(candidate).?.enabled) continue;
+                    try self.selectProvider(candidate, .cli);
+                    break;
+                }
             }
         }
     }
@@ -691,6 +839,8 @@ pub const ConfigStore = struct {
         errdefer list.deinit(alloc);
         var it = self.providers.iterator();
         while (it.next()) |e| {
+            // Keep the internal default slot available for legacy keys and the first provider/set.
+            if (e.value_ptr.base_url.len == 0 and e.value_ptr.api_key.len == 0 and self.effectiveEndpoint().len == 0) continue;
             try list.append(alloc, e.key_ptr.*);
         }
         std.mem.sort([]const u8, list.items, {}, struct {
@@ -878,6 +1028,8 @@ pub const ConfigStore = struct {
                 if (!spec.unset_supported) return error.UnknownConfigKey;
                 if (comptime std.mem.eql(u8, spec.field_name, "sandbox")) {
                     self.sandbox = .workspace_write;
+                } else if (comptime std.mem.eql(u8, spec.field_name, "tui_language")) {
+                    self.tui_language = self.system_language;
                 } else {
                     @field(self, spec.field_name) = @field(defaults, spec.field_name);
                 }
@@ -1010,6 +1162,8 @@ pub const ConfigStore = struct {
     fn shouldPersistScalar(self: *const ConfigStore, existing_root: ?std.json.ObjectMap, comptime spec: ConfigScalarSpec) bool {
         if (self.provenance.get(spec.key)) |prov| {
             if (prov.source != .builtin) return true;
+            // Unsetting language restores locale detection on every launch.
+            if (comptime std.mem.eql(u8, spec.field_name, "tui_language")) return false;
         }
         const er = existing_root orelse return false;
         if (er.get(spec.key)) |v| {
@@ -1025,6 +1179,15 @@ pub const ConfigStore = struct {
     }
 
     pub fn saveGlobalConfig(self: *const ConfigStore, io: std.Io) !void {
+        return self.saveConfig(io, true);
+    }
+
+    /// Selection changes never edit credentials. Only replace config.json.
+    pub fn saveSelection(self: *const ConfigStore, io: std.Io) !void {
+        return self.saveConfig(io, false);
+    }
+
+    fn saveConfig(self: *const ConfigStore, io: std.Io, credentials: bool) !void {
         if (self.global_config_path.len == 0) return;
 
         var existing_raw: ?[]u8 = null;
@@ -1045,14 +1208,30 @@ pub const ConfigStore = struct {
         var w: std.Io.Writer.Allocating = .init(self.l0);
         defer w.deinit();
 
+        // Migrate inline legacy keys even on a selection-only save.
+        var migrate_inline = false;
         // 1. Multi-provider active pointer + providers map (preserve extra non-secret fields per provider)
-        try w.writer.writeAll("{\"provider\":");
-        try std.json.Stringify.encodeJsonString(self.active_provider, .{}, &w.writer);
-        try w.writer.writeAll(",\"model\":");
-        try std.json.Stringify.encodeJsonString(self.model, .{}, &w.writer);
-        try w.writer.writeAll(",\"providers\":{");
         const prov_ids = try self.listProviderIdsAlloc(self.l0);
         defer self.l0.free(prov_ids);
+        try w.writer.writeByte('{');
+        if (prov_ids.len != 0) {
+            try w.writer.writeAll("\"provider\":");
+            try std.json.Stringify.encodeJsonString(self.active_provider, .{}, &w.writer);
+            try w.writer.writeByte(',');
+        }
+        if (self.provenance.get("model")) |pr| {
+            if (pr.source != .builtin) {
+                try w.writer.writeAll("\"model\":");
+                // Retain an unambiguous provider for IDs such as local/vendor/model.
+                if (self.resolveProviderModel(self.model).provider_explicit) {
+                    const pair = try self.l0.print("{s}/{s}", .{ self.active_provider, self.model });
+                    defer self.l0.free(pair);
+                    try std.json.Stringify.encodeJsonString(pair, .{}, &w.writer);
+                } else try std.json.Stringify.encodeJsonString(self.model, .{}, &w.writer);
+                try w.writer.writeByte(',');
+            }
+        }
+        try w.writer.writeAll("\"providers\":{");
         for (prov_ids, 0..) |pid, pi| {
             if (pi > 0) try w.writer.writeByte(',');
             const p = self.providers.get(pid).?;
@@ -1061,6 +1240,15 @@ pub const ConfigStore = struct {
             try std.json.Stringify.encodeJsonString(p.auth, .{}, &w.writer);
             try w.writer.writeAll(",\"base_url\":");
             try std.json.Stringify.encodeJsonString(p.base_url, .{}, &w.writer);
+            if (!p.enabled) try w.writer.writeAll(",\"enabled\":false");
+            if (p.manual_model.len != 0) {
+                try w.writer.writeAll(",\"manual_model\":");
+                try std.json.Stringify.encodeJsonString(p.manual_model, .{}, &w.writer);
+            }
+            if (p.display_name.len != 0) {
+                try w.writer.writeAll(",\"display_name\":");
+                try std.json.Stringify.encodeJsonString(p.display_name, .{}, &w.writer);
+            }
             if (existing_root) |er| {
                 const extra_obj: ?std.json.ObjectMap = blk: {
                     if (er.get("providers")) |psv| if (psv == .object) {
@@ -1072,10 +1260,11 @@ pub const ConfigStore = struct {
                     break :blk null;
                 };
                 if (extra_obj) |pobj| {
+                    if (pobj.contains("api_key")) migrate_inline = true;
                     var pit = pobj.iterator();
                     while (pit.next()) |pe| {
                         const k = pe.key_ptr.*;
-                        if (std.mem.eql(u8, k, "auth") or std.mem.eql(u8, k, "base_url") or std.mem.eql(u8, k, "api_key")) continue;
+                        if (std.mem.eql(u8, k, "manual_model") or std.mem.eql(u8, k, "enabled") or std.mem.eql(u8, k, "display_name") or std.mem.eql(u8, k, "auth") or std.mem.eql(u8, k, "base_url") or std.mem.eql(u8, k, "api_key")) continue;
                         try w.writer.writeByte(',');
                         try std.json.Stringify.encodeJsonString(k, .{}, &w.writer);
                         try w.writer.writeByte(':');
@@ -1170,6 +1359,7 @@ pub const ConfigStore = struct {
                 {
                     continue;
                 }
+                if (std.mem.eql(u8, k, "tui.language")) continue;
                 var is_top_scalar = false;
                 inline for (SCALAR_CONFIG_SPECS) |spec| {
                     if (spec.save_in_global_json and spec.json_section == null and std.mem.eql(u8, spec.json_leaf, k)) {
@@ -1187,6 +1377,7 @@ pub const ConfigStore = struct {
         }
         try w.writer.writeAll("}\n");
         try writeAtomicTextFile(io, self.global_config_path, w.written(), false);
+        if (!credentials and !migrate_inline) return;
 
         if (std.fs.path.dirname(self.global_config_path)) |dir_path| {
             const cred_path = try std.fs.path.join(self.l0, &.{ dir_path, "credentials.json" });
@@ -1759,6 +1950,9 @@ pub const ExtManager = struct {
 
         var cfg = try ConfigStore.initDefaults(l0);
         errdefer cfg.deinit();
+
+        cfg.system_language = TuiLanguage.fromEnvironment(cli_cfg.env_pairs);
+        cfg.tui_language = cfg.system_language;
 
         // Layer 4 -> Global config.json (and credentials.json)
         if (owned_global.len > 0) {
@@ -2897,6 +3091,10 @@ fn putProviderOwned(store: *ConfigStore, cfg: ProviderConfig) !void {
     errdefer store.l0.free(key_owned);
     const auth_owned = try store.l0.dupe(u8, cfg.auth);
     errdefer store.l0.free(auth_owned);
+    const name_owned = try store.l0.dupe(u8, cfg.display_name);
+    errdefer store.l0.free(name_owned);
+    const manual_owned = try store.l0.dupe(u8, cfg.manual_model);
+    errdefer store.l0.free(manual_owned);
 
     if (store.providers.fetchRemove(id_owned)) |old| {
         freeProviderConfig(store.l0, old.value);
@@ -2906,6 +3104,9 @@ fn putProviderOwned(store: *ConfigStore, cfg: ProviderConfig) !void {
         .base_url = url_owned,
         .api_key = key_owned,
         .auth = auth_owned,
+        .enabled = cfg.enabled,
+        .display_name = name_owned,
+        .manual_model = manual_owned,
         .source = cfg.source,
     });
 }
@@ -2915,6 +3116,8 @@ fn freeProviderConfig(l0: std.mem.Allocator, p: ProviderConfig) void {
     l0.free(p.base_url);
     l0.free(p.api_key);
     l0.free(p.auth);
+    l0.free(p.display_name);
+    l0.free(p.manual_model);
 }
 
 fn syncActiveEndpointAndKeyFromProvider(store: *ConfigStore, provider_id: []const u8, source: ConfigSource) !void {
@@ -3024,6 +3227,9 @@ fn appendUniqueString(list: *std.ArrayList([]const u8), l0: std.mem.Allocator, v
 }
 
 fn applyKeyIgnorePolicy(store: *ConfigStore, key: []const u8, value: []const u8, source: ConfigSource) !void {
+    // A blank legacy alias must not mask a provider URL saved by setup.
+    if (source == .global and std.mem.eql(u8, canonicalConfigKey(key), "llm.endpoint") and
+        std.mem.trim(u8, value, " \t\r\n").len == 0) return;
     store.setKey(key, value, source) catch |err| switch (err) {
         error.PolicyLocked, error.UnknownConfigKey, error.InvalidConfigValue => return,
         else => return err,
@@ -3043,7 +3249,33 @@ fn applyJsonScalarValue(store: *ConfigStore, key: []const u8, val: std.json.Valu
     }
 }
 
+fn appendFileExcludes(store: *ConfigStore, value: std.json.Value) !void {
+    switch (value) {
+        .array => |list| for (list.items) |entry| {
+            if (entry == .string) try appendFileExcludes(store, entry);
+        },
+        .object => |map| {
+            var it = map.iterator();
+            while (it.next()) |pair| {
+                if (pair.value_ptr.* == .bool and pair.value_ptr.bool)
+                    try appendFileExcludes(store, .{ .string = pair.key_ptr.* });
+            }
+        },
+        .string => |text| {
+            if (text.len == 0) return;
+            const copy = try store.l0.dupe(u8, text);
+            errdefer store.l0.free(copy);
+            try store.reference_excludes.append(store.l0, copy);
+        },
+        else => {},
+    }
+}
+
 fn mergeJsonObject(store: *ConfigStore, obj: std.json.ObjectMap, source: ConfigSource) !void {
+    if (obj.get("files.exclude")) |v| try appendFileExcludes(store, v);
+    if (obj.get("files")) |files| {
+        if (files == .object) if (files.object.get("exclude")) |v| try appendFileExcludes(store, v);
+    }
     if (obj.get("providers")) |provs_val| {
         if (source == .project) {
             try recordRejection(store, "providers", source, "Locked by V3-Model 5: project layer cannot configure providers");
@@ -3056,7 +3288,9 @@ fn mergeJsonObject(store: *ConfigStore, obj: std.json.ObjectMap, source: ConfigS
                 const burl = getJsonStr(pobj, "base_url") orelse getJsonStr(pobj, "endpoint") orelse continue;
                 const auth = getJsonStr(pobj, "auth");
                 const akey = getJsonStr(pobj, "api_key");
-                store.upsertProvider(pid, burl, akey, auth, source) catch {};
+                store.upsertProvider(pid, burl, akey, auth, source) catch continue;
+                try store.setProviderOptions(pid, getJsonBool(pobj, "enabled"), getJsonStr(pobj, "display_name"));
+                if (getJsonStr(pobj, "manual_model")) |model| try store.setManualModel(pid, model);
             }
         }
     }
@@ -3073,7 +3307,11 @@ fn mergeJsonObject(store: *ConfigStore, obj: std.json.ObjectMap, source: ConfigS
                 const burl = getJsonStr(pobj, "base_url") orelse getJsonStr(pobj, "endpoint") orelse default_endpoint_url;
                 const auth = getJsonStr(pobj, "auth");
                 const akey = getJsonStr(pobj, "api_key");
-                store.upsertProvider(default_provider_id, burl, akey, auth, source) catch {};
+                if (burl.len == 0 and akey != null and obj.get("providers") == null) {
+                    try applyKeyIgnorePolicy(store, "llm.api_key", akey.?, source);
+                } else {
+                    store.upsertProvider(default_provider_id, burl, akey, auth, source) catch {};
+                }
                 if (obj.get("providers") == null) {
                     store.selectProvider(default_provider_id, source) catch {};
                 }
@@ -7326,7 +7564,7 @@ test "Fixture workspace test/fixtures/ext locks high-risk keys while loading ski
     var ext = try ExtManager.load(gpa, io, "test/fixtures/ext", .{});
     defer ext.deinit();
 
-    try std.testing.expectEqualStrings("http://127.0.0.1:8083/v1", ext.config.effectiveEndpoint());
+    try std.testing.expectEqualStrings("", ext.config.effectiveEndpoint());
     try std.testing.expectEqualStrings("", ext.config.api_key);
     try std.testing.expectEqual(SandboxMode.workspace_write, ext.config.sandbox);
     try std.testing.expect(ext.config.rejections.items.len >= 5);
@@ -7455,6 +7693,30 @@ test "loadMemoryIndex preserves valid UTF-8 at 16KB cap, duplicate skill precede
         .deny => {},
         else => return error.TestUnexpectedResult,
     }
+}
+
+test "locale chooses the initial TUI language without overriding an explicit preference" {
+    const gpa = std.testing.allocator;
+    const pairs = [_]EnvPair{
+        .{ .key = "LANG", .value = "en_US.UTF-8" },
+        .{ .key = "LANGUAGE", .value = "fr:zh_Hans:en" },
+        .{ .key = "LC_MESSAGES", .value = "en_GB" },
+        .{ .key = "LC_ALL", .value = "ZH-TW.UTF-8" },
+    };
+    try std.testing.expectEqual(TuiLanguage.en, TuiLanguage.fromEnvironment(&.{}));
+    try std.testing.expectEqual(TuiLanguage.en, TuiLanguage.fromEnvironment(pairs[0..1]));
+    try std.testing.expectEqual(TuiLanguage.zh, TuiLanguage.fromEnvironment(pairs[0..2]));
+    try std.testing.expectEqual(TuiLanguage.en, TuiLanguage.fromEnvironment(pairs[0..3]));
+    try std.testing.expectEqual(TuiLanguage.zh, TuiLanguage.fromEnvironment(&pairs));
+    try std.testing.expectEqual(TuiLanguage.en, TuiLanguage.fromEnvironment(&.{.{ .key = "LANG", .value = "zhx" }}));
+    var mgr = try ExtManager.load(gpa, std.testing.io, "", .{ .env_pairs = &pairs });
+    defer mgr.deinit();
+    try std.testing.expectEqual(TuiLanguage.zh, mgr.config.tui_language);
+    try mgr.config.setKey("tui.language", "en", .global);
+    try std.testing.expectEqual(TuiLanguage.en, mgr.config.tui_language);
+    try mgr.config.unsetKey("tui.language");
+    try std.testing.expectEqual(TuiLanguage.zh, mgr.config.tui_language);
+    try std.testing.expectEqualStrings("", mgr.config.effectiveEndpoint());
 }
 
 test "ConfigStore maps OPENAI_BASE_URL/provider.base_url, persists 0600 credentials, and ingests discovered models" {
@@ -7638,6 +7900,23 @@ test "SCALAR_CONFIG_SPECS comptime schema roundtrip and descriptor serialization
 
     try cfg.setKey("tui.view", "verbose", .global);
     try cfg.setKey("tui.shimmer", "false", .global);
+    try std.testing.expectEqual(TuiCursorShape.beam, cfg.tui_cursor_shape);
+    try std.testing.expect(cfg.tui_cursor_blink);
+    try cfg.setKey("tui.cursor_shape", "underline", .global);
+    try cfg.setKey("tui.cursor_blink", "off", .global);
+    try std.testing.expectEqual(TuiCursorShape.underline, cfg.tui_cursor_shape);
+    try std.testing.expect(!cfg.tui_cursor_blink);
+    try std.testing.expectError(error.InvalidConfigValue, cfg.setKey("tui.cursor_shape", "invalid", .global));
+    try std.testing.expect(cfg.tui_code_line_numbers);
+    try cfg.setKey("tui.code_line_numbers", "off", .global);
+    try std.testing.expect(!cfg.tui_code_line_numbers);
+    try cfg.setKey("tui.smooth_timeline", "off", .global);
+    try std.testing.expectEqual(TuiLanguage.en, cfg.tui_language);
+    try cfg.setKey("tui.language", "en", .global);
+    try std.testing.expectEqual(TuiLanguage.en, cfg.tui_language);
+    try std.testing.expectError(error.InvalidConfigValue, cfg.setKey("tui.language", "invalid", .global));
+    try std.testing.expectError(error.UnknownConfigKey, cfg.setKey("tui.color_scheme", "light", .global));
+    try std.testing.expect(!cfg.tui_smooth_timeline);
     try cfg.setKey("permission_mode", "full-access", .global);
 
     var dw: std.Io.Writer.Allocating = .init(gpa);

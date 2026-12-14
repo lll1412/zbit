@@ -34,6 +34,11 @@ pub const Segment = struct {
 pub const SegmentStore = struct {
     pub const default_segment_bytes: usize = 1024 * 1024;
 
+    /// Offsets in the serialized history where the transport inserts private
+    /// immutable attachments. Binary content never lives in L1.
+    pub const Attachment = struct { id: u64, sha256: [32]u8, size: usize };
+    pub const Insertion = struct { offset: usize, attachment: Attachment };
+    insertions: std.ArrayList(Insertion) = .empty,
     segs: std.ArrayList(Segment) = .empty,
     total_bytes: usize = 0,
 
@@ -45,6 +50,7 @@ pub const SegmentStore = struct {
         for (self.segs.items) |seg| {
             l0.free(seg.buf);
         }
+        self.insertions.deinit(l0);
         self.segs.deinit(l0);
         self.total_bytes = 0;
     }

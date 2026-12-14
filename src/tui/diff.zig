@@ -720,15 +720,15 @@ pub fn drawFileHeader(win: vaxis.Window, t: theme.ThemeTokens, fh: FileHeader) v
     const path_limit: usize = right_start -| (stats_w + 1);
 
     const icon: []const u8 = if (fh.new_file) " ✚ " else " ✎ ";
-    const icon_fg = if (fh.new_file) t.ok else t.fg_secondary;
+    const icon_fg = if (fh.new_file) t.ok else if (t.workbench) t.accent else t.fg_secondary;
     var col = printAt(win, icon, .{ .fg = icon_fg, .bg = bg, .bold = true }, 0);
     const p = if (fh.path.len > 0) fh.path else "(file)";
     if (col < path_limit) {
         const pw = theme.utf8DisplayWidth(p);
         if (col + pw <= path_limit) {
-            col = printAt(win, p, .{ .fg = t.fg_primary, .bg = bg, .bold = true }, col);
+            col = printAt(win, p, .{ .fg = if (t.workbench) t.link else t.fg_primary, .bg = bg, .bold = true }, col);
         } else if (path_limit > col + 1) {
-            col = printBounded(win, p, .{ .fg = t.fg_primary, .bg = bg, .bold = true }, col, path_limit - 1);
+            col = printBounded(win, p, .{ .fg = if (t.workbench) t.link else t.fg_primary, .bg = bg, .bold = true }, col, path_limit - 1);
             col = printAt(win, "…", .{ .fg = t.fg_muted, .bg = bg }, col);
         }
     }
@@ -769,6 +769,8 @@ pub fn drawFileHeader(win: vaxis.Window, t: theme.ThemeTokens, fh: FileHeader) v
 fn drawSideCell(win: vaxis.Window, t: theme.ThemeTokens, cell: ?Cell, g: usize, hscroll: usize, show_overflow: bool) void {
     const c = cell orelse {
         fillRow(win, .{ .fg = t.fg_muted, .bg = t.bg_canvas });
+        // Keep the number divider on both sides of an uneven split.
+        if (t.workbench) _ = printAt(win, "│", .{ .fg = t.border, .bg = t.bg_canvas }, g + 1);
         return;
     };
     const st = opStyles(t, c.op);

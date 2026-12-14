@@ -996,6 +996,8 @@ fn printResumeError(io: std.Io, resume_id: []const u8, ambiguous: bool) void {
     stderr.interface.flush() catch {};
 }
 
+const provider_setup_hint = "No provider configured. Open zbit to set up a provider, or run `zbit provider add NAME --base-url URL --default`.\n";
+
 fn execHeadlessRun(
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -1020,6 +1022,11 @@ fn execHeadlessRun(
     defer ext.deinit();
     var reg = try tools_mod.Registry.init(gpa, opts.tools_profile == .minimal);
     defer reg.deinit();
+
+    if (!opts.dump_system_prompt and ext.config.effectiveEndpoint().len == 0) {
+        std.Io.File.stderr().writeStreamingAll(io, provider_setup_hint) catch {};
+        return serve_mod.ExitCode.cli_error;
+    }
 
     const WorkspaceStoragePaths = struct {
         sessions_dir: []u8,
@@ -1502,7 +1509,7 @@ fn execProviderCmd(
             defer gpa.free(ids);
             if (json_mode) {
                 try out.writeAll("{\"active_provider\":");
-                try std.json.Stringify.encodeJsonString(ext.config.active_provider, .{}, out);
+                try std.json.Stringify.encodeJsonString(if (ids.len == 0) "" else ext.config.active_provider, .{}, out);
                 try out.writeAll(",\"providers\":[");
                 for (ids, 0..) |pid, idx| {
                     if (idx > 0) try out.writeByte(',');
@@ -1510,6 +1517,8 @@ fn execProviderCmd(
                     try writeProviderJsonObj(p, std.mem.eql(u8, pid, ext.config.active_provider), out);
                 }
                 try out.writeAll("]}\n");
+            } else if (ids.len == 0) {
+                try out.writeAll(provider_setup_hint);
             } else {
                 try out.print("Providers ({d}, active={s}):\n\n", .{ ids.len, ext.config.active_provider });
                 try out.print("  {s:<2} {s:<16} {s:<38} {s:<10} {s}\n", .{ " ", "ID", "BASE_URL", "API_KEY", "AUTH" });
@@ -1532,10 +1541,10 @@ fn execProviderCmd(
                 try err_out.print("invalid provider id '{s}' (use [A-Za-z0-9._-])\n", .{id});
                 return serve_mod.ExitCode.cli_error;
             }
-            if (ext.config.getProvider(id) != null) {
+            if (ext.config.getProvider(id)) |existing| if (existing.base_url.len != 0) {
                 try err_out.print("provider '{s}' already exists; use `zbit provider set {s}`\n", .{ id, id });
                 return serve_mod.ExitCode.cli_error;
-            }
+            };
 
             var line_url: [512]u8 = undefined;
             var line_key: [512]u8 = undefined;
@@ -1543,12 +1552,12 @@ fn execProviderCmd(
             var chosen_key = api_key_arg;
             if (chosen_url.len == 0 and !json_mode) {
                 try out.print("Add provider '{s}':\n", .{id});
-                try out.print("Base URL [{s}]: ", .{ext_mod.default_endpoint_url});
+                try out.writeAll("Base URL (required): ");
                 try out.flush();
                 if (readInteractiveLine(io, &line_url)) |ln| {
-                    chosen_url = if (ln.len > 0) ln else ext_mod.default_endpoint_url;
+                    chosen_url = ln;
                 }
-                if (chosen_key.len == 0) {
+                if (chosen_url.len > 0 and chosen_key.len == 0) {
                     try out.writeAll("API Key (optional, Enter to skip): ");
                     try out.flush();
                     if (readInteractiveLine(io, &line_key)) |ln| {
@@ -1680,15 +1689,21 @@ fn execProviderCmd(
             };
             var pool = try net_mod.ConnPool.init(gpa, io, .{});
             defer pool.deinit();
-            const models = llm_mod.fetchModels(io, &pool, gpa, p.base_url, p.api_key) catch |err| {
+            const active = std.mem.eql(u8, p.id, ext.config.active_provider);
+            const url = if (active) ext.config.effectiveEndpoint() else p.base_url;
+            if (url.len == 0) {
+                try err_out.writeAll(provider_setup_hint);
+                return serve_mod.ExitCode.cli_error;
+            }
+            const models = llm_mod.fetchModels(io, &pool, gpa, url, if (active) ext.config.api_key else p.api_key) catch |err| {
                 if (json_mode) {
                     try out.writeAll("{\"ok\":false,\"provider\":");
                     try std.json.Stringify.encodeJsonString(p.id, .{}, out);
                     try out.writeAll(",\"base_url\":");
-                    try std.json.Stringify.encodeJsonString(p.base_url, .{}, out);
+                    try std.json.Stringify.encodeJsonString(url, .{}, out);
                     try out.print(",\"error\":\"{s}\"}}\n", .{@errorName(err)});
                 } else {
-                    try err_out.print("provider '{s}' unreachable ({s}): {s}\n", .{ p.id, @errorName(err), p.base_url });
+                    try err_out.print("provider '{s}' unreachable ({s}): {s}\n", .{ p.id, @errorName(err), url });
                 }
                 return serve_mod.ExitCode.runtime_error;
             };
@@ -1698,10 +1713,10 @@ fn execProviderCmd(
                 try out.writeAll("{\"ok\":true,\"provider\":");
                 try std.json.Stringify.encodeJsonString(p.id, .{}, out);
                 try out.writeAll(",\"base_url\":");
-                try std.json.Stringify.encodeJsonString(p.base_url, .{}, out);
+                try std.json.Stringify.encodeJsonString(url, .{}, out);
                 try out.print(",\"models_count\":{d}}}\n", .{models.len});
             } else {
-                try out.print("Provider '{s}' OK: {s} ({d} model(s))\n", .{ p.id, p.base_url, models.len });
+                try out.print("Provider '{s}' OK: {s} ({d} model(s))\n", .{ p.id, url, models.len });
             }
             return serve_mod.ExitCode.ok;
         },
@@ -1798,6 +1813,10 @@ fn execModelCmd(
     var pool = try net_mod.ConnPool.init(gpa, io, .{});
     defer pool.deinit();
 
+    if (target_ids.items.len == 0 or (target_ids.items.len == 1 and ext.config.effectiveEndpoint().len == 0 and std.mem.eql(u8, target_ids.items[0], ext.config.active_provider))) {
+        try err_out.writeAll(provider_setup_hint);
+        return serve_mod.ExitCode.cli_error;
+    }
     const ProviderProbe = struct {
         provider_id: []const u8,
         base_url: []const u8,
@@ -1815,11 +1834,13 @@ fn execModelCmd(
     var any_ok = false;
     for (target_ids.items, 0..) |pid, idx| {
         const p = ext.config.providers.get(pid).?;
+        const active = std.mem.eql(u8, p.id, ext.config.active_provider);
+        const url = if (active) ext.config.effectiveEndpoint() else p.base_url;
         probes[idx] = .{
             .provider_id = p.id,
-            .base_url = p.base_url,
+            .base_url = url,
         };
-        if (llm_mod.fetchModels(io, &pool, gpa, p.base_url, p.api_key)) |ms| {
+        if (llm_mod.fetchModels(io, &pool, gpa, url, if (active) ext.config.api_key else p.api_key)) |ms| {
             probes[idx].models = ms;
             any_ok = true;
         } else |err| {
@@ -2275,7 +2296,9 @@ fn execDoctor(
     const sb_cap = tools_mod.probeSandboxCapability(io);
     if (json_mode) {
         try out.writeAll("{\"ok\":");
-        try out.print("{},\"provider\":", .{endpoint_valid});
+        try out.print("{}", .{endpoint_valid});
+        if (eff_endpoint.len == 0) try out.writeAll(",\"error\":\"provider_not_configured\"");
+        try out.writeAll(",\"provider\":");
         try std.json.Stringify.encodeJsonString(eff_provider, .{}, out);
         try out.writeAll(",\"endpoint\":");
         try std.json.Stringify.encodeJsonString(eff_endpoint, .{}, out);
@@ -2290,9 +2313,11 @@ fn execDoctor(
         try std.json.Stringify.encodeJsonString(sb_cap.reason, .{}, out);
         try out.writeAll("},\"inference_requests_sent\":0}\n");
     } else {
+        if (eff_endpoint.len == 0) try out.writeAll(provider_setup_hint);
         try out.print(
-            "zbit doctor OK: read-only probe passed (0 inference requests sent, provider={s}, endpoint_valid={}, wal={s}, sandbox={s}/{s} backend={s} available={}",
+            "zbit doctor {s} (0 inference requests sent, provider={s}, endpoint_valid={}, wal={s}, sandbox={s}/{s} backend={s} available={}",
             .{
+                if (endpoint_valid) "OK: read-only probe passed" else "FAIL",
                 eff_provider,
                 endpoint_valid,
                 wal_status,
@@ -2449,6 +2474,11 @@ fn execInteractiveTui(
     const initial: ?[]const u8 = if (opts.prompt.len > 0) opts.prompt else null;
     var exit_summary = try tui_mod.runWithOptions(gpa, io, env_map, &client, .{
         .initial_prompt = initial,
+        .initial_language = switch (ext.config.tui_language) {
+            .zh => .zh,
+            .en => .en,
+        },
+        .needs_provider = ext.config.effectiveEndpoint().len == 0,
         .initial_resume_target = resume_target_opt,
         .startup_notice = startup_notice_opt,
     });
@@ -4380,13 +4410,15 @@ test "CLI parses --sandbox and --sandbox-enforcement with explicit overrides and
     var json_w: std.Io.Writer.Allocating = .init(gpa);
     defer json_w.deinit();
     const rc_j = try execDoctor(gpa, io, &env_map, "", "", ".", true, &json_w.writer);
-    try std.testing.expectEqual(serve_mod.ExitCode.ok, rc_j);
+    try std.testing.expectEqual(serve_mod.ExitCode.cli_error, rc_j);
+    try std.testing.expect(std.mem.indexOf(u8, json_w.written(), "\"error\":\"provider_not_configured\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, json_w.written(), "\"sandbox\":{\"mode\":\"workspace_write\",\"enforcement\":\"strict\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, json_w.written(), "\"inference_requests_sent\":0") != null);
 
     var text_w: std.Io.Writer.Allocating = .init(gpa);
     defer text_w.deinit();
     const rc_t = try execDoctor(gpa, io, &env_map, "", "", ".", false, &text_w.writer);
-    try std.testing.expectEqual(serve_mod.ExitCode.ok, rc_t);
+    try std.testing.expectEqual(serve_mod.ExitCode.cli_error, rc_t);
+    try std.testing.expect(std.mem.indexOf(u8, text_w.written(), "No provider configured") != null);
     try std.testing.expect(std.mem.indexOf(u8, text_w.written(), "sandbox=workspace_write/strict") != null);
 }

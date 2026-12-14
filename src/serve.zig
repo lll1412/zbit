@@ -637,6 +637,7 @@ pub const RpcDispatcher = struct {
             .config_explain => dispatchConfigExplain(self, ctx),
             .provider_get => dispatchProviderGet(self, ctx),
             .provider_list => dispatchProviderList(self, ctx),
+            .provider_probe => dispatchProviderProbe(self, ctx),
             .provider_set => dispatchProviderSet(self, ctx),
             .provider_select => dispatchProviderSelect(self, ctx),
             .provider_remove => dispatchProviderRemove(self, ctx),
@@ -647,6 +648,8 @@ pub const RpcDispatcher = struct {
             .ext_reload => dispatchExtReload(self, ctx),
             .mcp_status => dispatchMcpStatus(self, ctx),
             .workspace_files => dispatchWorkspaceFiles(self, ctx),
+            .attachment_import => dispatchAttachment(self, ctx, true),
+            .attachment_preview => dispatchAttachment(self, ctx, false),
             .outcome_reconcile => dispatchOutcomeReconcile(self, ctx),
             .session_compact => dispatchSessionCompact(self, ctx),
             .session_context_stats => dispatchSessionContextStats(self, ctx),
@@ -994,6 +997,7 @@ const RpcMethod = enum {
     config_explain,
     provider_get,
     provider_list,
+    provider_probe,
     provider_set,
     provider_select,
     provider_remove,
@@ -1004,6 +1008,8 @@ const RpcMethod = enum {
     ext_reload,
     mcp_status,
     workspace_files,
+    attachment_import,
+    attachment_preview,
     outcome_reconcile,
     session_compact,
     session_context_stats,
@@ -1035,6 +1041,7 @@ const RPC_METHOD_MAP = std.StaticStringMap(RpcMethod).initComptime(.{
     .{ "config/explain", .config_explain },
     .{ "provider/get", .provider_get },
     .{ "provider/list", .provider_list },
+    .{ "provider/probe", .provider_probe },
     .{ "provider/set", .provider_set },
     .{ "provider/upsert", .provider_set },
     .{ "provider/select", .provider_select },
@@ -1047,6 +1054,8 @@ const RPC_METHOD_MAP = std.StaticStringMap(RpcMethod).initComptime(.{
     .{ "mcp/status", .mcp_status },
     .{ "mcp/list", .mcp_status },
     .{ "workspace/files", .workspace_files },
+    .{ "attachment/import", .attachment_import },
+    .{ "attachment/preview", .attachment_preview },
     .{ "outcome/reconcile", .outcome_reconcile },
     .{ "session/compact", .session_compact },
     .{ "session/context_stats", .session_context_stats },
@@ -1429,6 +1438,9 @@ fn dispatchTurnSend(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
         return rpcErr(ctx.l0, ctx.id, RpcErrorCode.policy_denied, "observer cannot execute turn/send");
     }
     const prompt = getStringParam(ctx.params, "prompt") orelse "";
+    if (!self.session.hasProviderEndpoint()) {
+        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "No provider configured. Set base_url with provider/set before sending a turn.");
+    }
     const op = if (ctx.client_op_id.len > 0) ctx.client_op_id else "rpc_op";
     try self.session.pushCommand(.{ .send_turn = .{ .client_op_id = op, .prompt = prompt } });
     const res = "{\"accepted\":true}";
@@ -1653,11 +1665,35 @@ fn dispatchProviderList(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResul
     return rpcOk(ctx.l0, ctx.id, res_json);
 }
 
+fn dispatchProviderProbe(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
+    if (!self.role.canMutate()) return rpcErr(ctx.l0, ctx.id, RpcErrorCode.policy_denied, "observer cannot probe provider");
+    const url = getStringParam(ctx.params, "base_url") orelse return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "missing base_url");
+    const key = if (getBoolParam(ctx.params, "use_existing") orelse false) null else getStringParam(ctx.params, "api_key") orelse "";
+    const json = self.session.probeProviderJson(ctx.l0, getStringParam(ctx.params, "id"), url, key) catch |err| {
+        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, @errorName(err));
+    };
+    defer ctx.l0.free(json);
+    return rpcOk(ctx.l0, ctx.id, json);
+}
+
 fn dispatchProviderSet(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
     if (!self.role.canMutate()) {
         return rpcErr(ctx.l0, ctx.id, RpcErrorCode.policy_denied, "observer cannot modify provider");
     }
     const provider_id_opt = getStringParam(ctx.params, "id") orelse getStringParam(ctx.params, "provider");
+    if (getBoolParam(ctx.params, "manage") orelse false) {
+        const id = provider_id_opt orelse return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "missing id");
+        self.session.manageProvider(id, getBoolParam(ctx.params, "enabled"), getStringParam(ctx.params, "display_name"), getBoolParam(ctx.params, "remove") orelse false) catch |err| {
+            return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, @errorName(err));
+        };
+        const provider = try self.session.getProviderJson(ctx.l0);
+        defer ctx.l0.free(provider);
+        const models = try self.session.listModelsJson(ctx.l0);
+        defer ctx.l0.free(models);
+        const payload = try ctx.l0.print("{{\"provider\":{s},\"models_info\":{s}}}", .{ provider, models });
+        defer ctx.l0.free(payload);
+        return rpcOk(ctx.l0, ctx.id, payload);
+    }
     const base_url = getStringParam(ctx.params, "base_url") orelse getStringParam(ctx.params, "endpoint") orelse {
         return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "missing base_url");
     };
@@ -1666,7 +1702,19 @@ fn dispatchProviderSet(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult
     const persist = getBoolParam(ctx.params, "persist") orelse true;
     const do_refresh = getBoolParam(ctx.params, "refresh") orelse true;
 
-    self.session.upsertProvider(provider_id_opt, base_url, api_key, if (set_default) false else persist) catch |err| {
+    const first_connection = persist and !self.session.hasProviderEndpoint();
+    const probe_id = getU64Param(ctx.params, "probe_id");
+    if (ctx.params) |params| {
+        if (params.contains("probe_id") and probe_id == null) return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "invalid probe_id");
+    }
+    var discovered_count: usize = 0;
+    if (probe_id) |ticket| {
+        const model = getStringParam(ctx.params, "model") orelse return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "missing model");
+        const key = if (getBoolParam(ctx.params, "use_existing") orelse false) null else api_key orelse "";
+        discovered_count = self.session.connectProvider(ticket, provider_id_opt, base_url, key, model) catch |err| {
+            return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, @errorName(err));
+        };
+    } else self.session.upsertProvider(provider_id_opt, base_url, api_key, if (set_default) false else persist) catch |err| {
         return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, @errorName(err));
     };
     var owned_active_prov: ?[]u8 = null;
@@ -1676,19 +1724,20 @@ fn dispatchProviderSet(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult
         owned_active_prov = ap;
         break :blk ap;
     };
-    if (set_default and eff_id.len > 0) {
+    if (probe_id == null and set_default and eff_id.len > 0) {
         self.session.selectProvider(eff_id, persist) catch |err| {
             return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, @errorName(err));
         };
     }
 
-    var refreshed = false;
-    var discovered_count: usize = 0;
+    var refreshed = discovered_count > 0;
     var refresh_err_name: ?[]const u8 = null;
-    if (do_refresh) {
-        if (self.session.refreshModelsForProvider(if (eff_id.len > 0) eff_id else null)) |cnt| {
+    if (probe_id == null and do_refresh) {
+        if (self.session.refreshModelsForProviderWithOptions(if (eff_id.len > 0) eff_id else null, .{
+            .persist_first_model = first_connection,
+        })) |result| {
             refreshed = true;
-            discovered_count = cnt;
+            discovered_count = result.discovered_count;
         } else |err| {
             refresh_err_name = @errorName(err);
         }
@@ -1811,7 +1860,9 @@ fn dispatchModelSelect(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult
     else
         null;
     const persist = getBoolParam(ctx.params, "persist") orelse true;
-    self.session.selectModelForProvider(provider_opt, model_id, eff_opt, persist) catch |err| {
+    const verify = getBoolParam(ctx.params, "verify") orelse false;
+    const result = if (verify) self.session.selectVerifiedModel(provider_opt, model_id, eff_opt, persist) else self.session.selectModelForProvider(provider_opt, model_id, eff_opt, persist);
+    result catch |err| {
         return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, @errorName(err));
     };
     const res_json = try self.session.getProviderJson(ctx.l0);
@@ -1843,6 +1894,33 @@ fn dispatchExtReload(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
     try std.json.Stringify.encodeJsonString(delta, .{}, &w.writer);
     try w.writer.writeByte('}');
     return rpcOk(ctx.l0, ctx.id, w.written());
+}
+
+fn dispatchAttachment(self: *RpcDispatcher, ctx: RpcCallCtx, importing: bool) !RpcDispatchResult {
+    if (!self.role.canMutate()) return rpcErr(ctx.l0, ctx.id, RpcErrorCode.policy_denied, "attachment access denied");
+    if (importing) {
+        const encoded = getStringParam(ctx.params, "png") orelse return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "InvalidImage");
+        const decoder = std.base64.standard.Decoder;
+        const len = decoder.calcSizeForSlice(encoded) catch return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "InvalidImage");
+        if (len > 4 * 1024 * 1024) return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "ImageTooLarge");
+        const bytes = try ctx.l0.alloc(u8, len);
+        defer ctx.l0.free(bytes);
+        decoder.decode(bytes, encoded) catch return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "InvalidImage");
+        const name = self.session.importClipboard(ctx.l0, bytes) catch |err| return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, @errorName(err));
+        defer ctx.l0.free(name);
+        const result = try ctx.l0.print("{{\"name\":\"{s}\"}}", .{name});
+        defer ctx.l0.free(result);
+        return rpcOk(ctx.l0, ctx.id, result);
+    }
+    const path = getStringParam(ctx.params, "path") orelse return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "ImageUnavailable");
+    const bytes = self.session.previewImage(ctx.l0, path) catch |err| return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, @errorName(err));
+    defer ctx.l0.free(bytes);
+    const encoder = std.base64.standard.Encoder;
+    const encoded = try ctx.l0.alloc(u8, encoder.calcSize(bytes.len));
+    defer ctx.l0.free(encoded);
+    const result = try ctx.l0.print("{{\"data\":\"{s}\"}}", .{encoder.encode(encoded, bytes)});
+    defer ctx.l0.free(result);
+    return rpcOk(ctx.l0, ctx.id, result);
 }
 
 fn dispatchWorkspaceFiles(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
@@ -1957,6 +2035,14 @@ fn dispatchSessionTurns(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResul
     if (self.session.isTurnActive()) {
         return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_busy, "session is busy with an active turn");
     }
+    if (getU64Param(ctx.params, "preview_turn")) |idx| {
+        if (!self.role.canMutate()) return rpcErr(ctx.l0, ctx.id, RpcErrorCode.policy_denied, "observer cannot preview files");
+        const turn = std.math.cast(u32, idx) orelse return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "invalid turn");
+        const preview = self.session.previewRestoreJson(ctx.l0, turn) catch |err|
+            return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, @errorName(err));
+        defer ctx.l0.free(preview);
+        return rpcOk(ctx.l0, ctx.id, preview);
+    }
     const res = self.session.exportTurnCheckpointsJson(ctx.l0) catch |err| switch (err) {
         error.SessionBusy => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_busy, "session is busy with an active turn"),
         else => return err,
@@ -2010,10 +2096,20 @@ fn dispatchSessionRewind(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResu
     if (!has_effect) {
         return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "nothing to rewind after selected turn");
     }
-    const rw = self.session.rewindToTurnWithFiles(turn_idx, restore_files) catch |err| switch (err) {
+    const files_only = getBoolParam(ctx.params, "files_only") orelse false;
+    if (files_only and !restore_files) return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "files_only requires restore_files");
+    const rw = self.session.rewindScoped(turn_idx, restore_files, files_only) catch |err| switch (err) {
+        error.ExternalEdit => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "文件已被修改，停止恢复。请核对工作区或仅回退对话。"),
+        error.NoFileSnapshots => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "没有可恢复的文件快照"),
         error.SessionBusy => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_busy, "session is busy with an active turn"),
         else => return err,
     };
+    if (files_only) {
+        const result = try ctx.l0.print("{{\"ok\":true,\"files_only\":true,\"restored_count\":{d},\"branch_generation\":{d}}}", .{ rw.restored_file_count, rw.new_branch_generation });
+        defer ctx.l0.free(result);
+        try self.hub.recordClientOp(ctx.client_op_id, result);
+        return rpcOk(ctx.l0, ctx.id, result);
+    }
     self.hub.bumpBranchGeneration(rw.new_branch_generation);
 
     const tail_fields = self.session.exportTranscriptTailFieldsJson(ctx.l0) catch |err| switch (err) {
@@ -2284,7 +2380,7 @@ fn serverReaderTask(
 ) void {
     var refresh_group: std.Io.Group = .init;
     defer {
-        stop_flag.store(true, .release);
+        session.stopEventPump(stop_flag);
         refresh_group.cancel(io);
         session.pushCommand(.close) catch {};
     }
@@ -2326,21 +2422,16 @@ fn serverEventPumpTask(
     write_mutex: *std.Io.Mutex,
     stop_flag: *std.atomic.Value(bool),
 ) void {
-    while (true) {
-        if (session.pollEvent()) |ev| {
-            defer session.freeEvent(ev);
-            if (ev.payload == .approval_required) {
-                const ar = ev.payload.approval_required;
-                hub.trackPendingApproval(ar.approval_id, ev.branch_generation, ar.tool_name, @splat(0)) catch {};
-            }
-            const line = serializeEventNotification(l0, ev) catch return;
-            defer l0.free(line);
-            _ = hub.publishEvent(ev.seq, ev.branch_generation, std.mem.trimEnd(u8, line, "\n")) catch {};
-            writeFrameLocked(io, out_file, write_mutex, line) catch return;
-            continue;
+    while (session.waitEvent(stop_flag) catch return) |ev| {
+        defer session.freeEvent(ev);
+        if (ev.payload == .approval_required) {
+            const ar = ev.payload.approval_required;
+            hub.trackPendingApproval(ar.approval_id, ev.branch_generation, ar.tool_name, @splat(0)) catch {};
         }
-        if (stop_flag.load(.acquire)) return;
-        io.sleep(.fromMilliseconds(2), .awake) catch return;
+        const line = serializeEventNotification(l0, ev) catch return;
+        defer l0.free(line);
+        _ = hub.publishEvent(ev.seq, ev.branch_generation, std.mem.trimEnd(u8, line, "\n")) catch {};
+        writeFrameLocked(io, out_file, write_mutex, line) catch return;
     }
 }
 
@@ -2429,6 +2520,10 @@ fn serializeEventNotification(l0: std.mem.Allocator, ev: agent.Event) ![]u8 {
                     tps_int,
                 },
             );
+            if (!st.usage.cache_reported and effective_cached == 0) try w.writer.writeAll(",\"cache_reported\":false");
+            if (st.usage.prompt_estimated) try w.writer.writeAll(",\"prompt_estimated\":true");
+            if (st.usage.completion_estimated) try w.writer.writeAll(",\"completion_estimated\":true");
+            if (st.rate_estimated) try w.writer.writeAll(",\"rate_estimated\":true");
             if (st.usage.reasoning_tokens) |rt| {
                 try w.writer.print(",\"reasoning_tokens\":{d}", .{rt});
             }
@@ -2875,7 +2970,7 @@ test "RPC provider/get, provider/set, models/refresh, models/list, model/select 
         \\  {"id":"o3-mini","context_length":200000,"max_output_tokens":16384,"supports_vision":false,"supported_parameters":["reasoning_effort"]}
         \\]}
     ;
-    var mock: RpcProviderMock = .{ .io = io, .server = server, .count = 2, .payload = models_payload };
+    var mock: RpcProviderMock = .{ .io = io, .server = server, .count = 3, .payload = models_payload };
 
     const allocs = mem_mod.Allocators.init(gpa);
     var ext = try agent.ExtManager.load(gpa, io, ".zig-cache", .{});
@@ -2902,7 +2997,22 @@ test "RPC provider/get, provider/set, models/refresh, models/list, model/select 
     defer gpa.free(obs_out.response_json);
     try std.testing.expect(std.mem.indexOf(u8, obs_out.response_json, "-32003") != null);
 
-    // Admin provider/set + auto refresh (request #1)
+    const probe_req = try gpa.print("{{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"provider/probe\",\"params\":{{\"base_url\":\"{s}\",\"api_key\":\"demo-trial\"}}}}", .{base_url});
+    defer gpa.free(probe_req);
+    const denied = try observer.dispatchLine(gpa, probe_req);
+    defer gpa.free(denied.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, denied.response_json, "-32003") != null);
+    const probe = try admin.dispatchLine(gpa, probe_req);
+    defer gpa.free(probe.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, probe.response_json, "\"probe_id\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, probe.response_json, "o3-mini") != null);
+    try std.testing.expect(std.mem.indexOf(u8, probe.response_json, "demo-trial") == null);
+    try std.testing.expectError(error.ExpiredProbe, session.connectProvider(1, null, base_url, "wrong", "o3-mini"));
+    try std.testing.expectError(error.ExpiredProbe, session.connectProvider(2, null, base_url, "demo-trial", "o3-mini"));
+    try std.testing.expectError(error.ModelNotFound, session.connectProvider(1, null, base_url, "demo-trial", "other"));
+    try std.testing.expect(!session.hasProviderEndpoint());
+
+    // Admin provider/set + auto refresh
     const set_req = try gpa.print("{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"provider/set\",\"params\":{{\"base_url\":\"{s}\",\"api_key\":\"sk-rpc-999\",\"persist\":false,\"refresh\":true}}}}", .{base_url});
     defer gpa.free(set_req);
     const set_out = try admin.dispatchLine(gpa, set_req);
@@ -2911,7 +3021,7 @@ test "RPC provider/get, provider/set, models/refresh, models/list, model/select 
     try std.testing.expect(std.mem.indexOf(u8, set_out.response_json, "gpt-4o-mini") != null);
     try std.testing.expect(std.mem.indexOf(u8, set_out.response_json, "sk-rpc-999") == null);
 
-    // Admin models/refresh (request #2)
+    // Admin models/refresh
     const ref_out = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"models/refresh\",\"params\":{}}");
     defer gpa.free(ref_out.response_json);
     try std.testing.expect(std.mem.indexOf(u8, ref_out.response_json, "o3-mini") != null);

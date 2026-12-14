@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import codecs
 import errno
+import base64
 import fcntl
 import http.server
 import json
@@ -28,6 +29,7 @@ import pty
 import re
 import select
 import shutil
+import socket
 import socketserver
 import struct
 import subprocess
@@ -37,6 +39,7 @@ import termios
 import threading
 import time
 import unicodedata
+import zlib
 from pathlib import Path
 
 
@@ -44,10 +47,18 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 ZBIT_BIN = ROOT_DIR / "zig-out" / "bin" / "zbit"
 
 
+BURST_REPLY = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+
+
 class MockOpenAIState:
     def __init__(self) -> None:
         self.lock = threading.Lock()
         self.chat_requests = 0
+        self.model_requests = 0
+        self.used_env_key = False
+        self.reject_second = False
+        self.focus_requests: list[list[dict]] = []
+        self.pair_requests = []
         self.first_request_text: list[str] = []
         self.reqs: list[list[tuple[str, str]]] = []
 
@@ -68,7 +79,34 @@ def make_handler(mock_state: MockOpenAIState):
             self.wfile.write(body)
 
         def do_GET(self) -> None:
+            if self.path == "/focus/models":
+                return self._send_json(200, {"data": [
+                    {"id": "fixture-vision", "supports_vision": True},
+                    {"id": "fixture-text", "supports_vision": False},
+                ]})
+            if self.path in ("/one/models", "/two/models"):
+                service = self.path.split("/")[1]
+                if self.headers.get("Authorization") != f"Bearer demo-{service}":
+                    return self._send_json(401, {"error": "wrong credentials"})
+                if service == "two" and mock_state.reject_second:
+                    return self._send_json(503, {"error": "unavailable"})
+                return self._send_json(200, {"data": [{"id": "shared"}, {"id": f"{service}/nested"}]})
+            if self.path == "/locked/models":
+                if self.headers.get("Authorization") != "Bearer demo-valid":
+                    return self._send_json(401, {"error": "denied"})
+                return self._send_json(200, {"data": [{"id": "auto/first"}, {"id": "local/second"}]})
+            if self.path == "/empty/models":
+                return self._send_json(200, {"data": []})
+            if self.path == "/broken/models":
+                return self._send_json(502, {"error": "down"})
+            if self.path == "/noauth/models":
+                if self.headers.get("Authorization"):
+                    return self._send_json(401, {"error": "unexpected credentials"})
+                return self._send_json(200, {"data": [{"id": "no-key-model"}]})
             if self.path.startswith("/v1/models") or self.path == "/models":
+                with mock_state.lock:
+                    mock_state.model_requests += 1
+                    mock_state.used_env_key = self.headers.get("Authorization") == "Bearer demo-env-key"
                 self._send_json(
                     200,
                     {
@@ -92,6 +130,38 @@ def make_handler(mock_state: MockOpenAIState):
             length = int(self.headers.get("Content-Length", "0"))
             raw = self.rfile.read(length) if length > 0 else b"{}"
             req = json.loads(raw.decode("utf-8"))
+            if self.path == "/focus/chat/completions":
+                with mock_state.lock:
+                    mock_state.focus_requests.append(req["messages"])
+                    number = len(mock_state.focus_requests)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                if "paced-burst" in str(req["messages"][-1]["content"]):
+                    # One packet and immediate completion, with no trailing newline.
+                    choice = {"index": 0, "delta": {"content": BURST_REPLY}, "finish_reason": "stop"}
+                    self.wfile.write(("data: " + json.dumps({"choices": [choice]}) + "\n\ndata: [DONE]\n\n").encode())
+                    return
+                for content in ["1. Outer\n   - inner\n2. Finish\n\n", "| Route | Status | Info |\n|---|---:|:---:|\n",
+                                "| alpha | 201 | A\\|B |\n| 中文 | 42 | OK |\n\n",
+                                "![Chart](assets/chart.png)\n", f"END_{number}\n"]:
+                    choice = {"index": 0, "delta": {"content": content},
+                              "finish_reason": "stop" if content.startswith("END_") else None}
+                    self.wfile.write(("data: " + json.dumps({"choices": [choice]}) + "\n\n").encode())
+                self.wfile.write(b"data: [DONE]\n\n")
+                return
+            if self.path in ("/one/chat/completions", "/two/chat/completions"):
+                service = self.path.split("/")[1]
+                valid = self.headers.get("Authorization") == f"Bearer demo-{service}"
+                mock_state.pair_requests.append((service, req.get("model"), valid))
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                chunk = {"choices": [{"index": 0, "delta": {"content": "ROUTE_OK\n"}, "finish_reason": "stop"}]}
+                self.wfile.write(("data: " + json.dumps(chunk) + "\n\ndata: [DONE]\n\n").encode())
+                return
             if not (self.path.startswith("/v1/chat/completions") or self.path == "/chat/completions"):
                 self._send_json(404, {"error": "not found"})
                 return
@@ -495,7 +565,7 @@ class PtySession:
         # First Ctrl+C sets quit notice; wait then send second Ctrl+C
         self.write(b"\x03")
         try:
-            self.wait_for(lambda s: "again to quit" in s.full_text(), timeout=3.0, desc="double Ctrl+C notice")
+            self.wait_for(lambda s: "again to quit" in s.full_text() or "再按 Ctrl+C 退出" in s.full_text(), timeout=3.0, desc="double Ctrl+C notice")
         except AssertionError:
             pass
         self.write(b"\x03")
@@ -534,6 +604,554 @@ def run_cli(args: list[str], cwd: Path, env: dict[str, str]) -> str:
     return res.stdout + res.stderr
 
 
+def check_first_launch(ws: Path, env: dict[str, str], port: int, mock: MockOpenAIState) -> None:
+    cfg = ws.parent / "first-run"
+    fresh = dict(env, ZBIT_CONFIG_DIR=str(cfg), LC_ALL="en_US.UTF-8")
+    fresh.pop("ZBIT_FOCUS", None)
+    url = f"http://127.0.0.1:{port}/v1"
+    assert not run_cli(["config", "get", "provider.base_url"], ws, fresh).strip()
+    assert json.loads(run_cli(["provider", "list", "--json"], ws, fresh))["providers"] == []
+    assert run_cli(["config", "get", "tui.language"], ws, fresh).strip() == "en"
+    run_cli(["config", "set", "tui.language", "zh"], ws, fresh)
+    assert run_cli(["config", "get", "tui.language"], ws, fresh).strip() == "zh"
+    run_cli(["config", "unset", "tui.language"], ws, fresh)
+    assert run_cli(["config", "get", "tui.language"], ws, fresh).strip() == "en"
+
+    first = PtySession(ws, fresh, cols=80, rows=24, extra_args=["keep this draft"])
+    try:
+        first.wait_for(lambda s: "Set up a provider" in s.full_text() and "Esc Skip" in s.full_text())
+        assert "8083" not in first.screen.full_text()
+        first.write(b"\x1b")
+        first.wait_for(lambda s: "keep this draft" in s.full_text() and "Esc Skip" not in s.full_text())
+        first.write(b"\r")
+        first.wait_for(lambda s: "Esc Skip" in s.full_text())
+        first.write(b"\rinvalid\r")
+        first.wait_for(lambda s: "valid http" in s.full_text())
+        first.write(b"\x15\x1b[200~" + url.encode() + b"\x1b[201~\r")
+        first.wait_for(lambda s: "Enter Test" in s.full_text())
+        first.write(b"discard")
+        first.wait_for(lambda s: "*******" in s.full_text())
+        first.write(b"\x1b")
+        first.wait_for(lambda s: "Enter Next" in s.full_text() and url in s.full_text())
+        assert mock.model_requests == mock.chat_requests == 0
+        assert not (cfg / "credentials.json").exists()
+        first.write(b"\r")
+        first.wait_for(lambda s: "Enter Test" in s.full_text())
+        first.write(b"\x15\x1b[200~demo-first-key\x1b[201~\r")
+        first.wait_for(lambda s: "mock-qwen4" in s.full_text() and "keep this draft" in s.full_text())
+        assert not any(word in first.screen.raw_bytes for word in (b"demo-first-key", b"discard"))
+        assert mock.model_requests == 1 and mock.chat_requests == 0
+        first.write(b"\x01\x0b")
+        first.drain(.15)
+    finally:
+        first.close_and_assert_clean()
+    saved = (cfg / "config.json").read_text()
+    assert "demo-first-key" not in saved and "language" not in saved
+    assert (cfg / "credentials.json").stat().st_mode & 0o777 == 0o600
+    assert run_cli(["config", "get", "provider.base_url"], ws, fresh).strip() == url
+    assert run_cli(["config", "get", "model"], ws, fresh).strip() == "mock-qwen4"
+
+    # The saved provider bypasses setup. An unset preference follows the new locale.
+    again = PtySession(ws, dict(fresh, LC_ALL="zh_CN.UTF-8"), cols=80, rows=24)
+    try:
+        again.wait_for(lambda s: "问点什么" in s.full_text() and "mock-qwen4" in s.full_text())
+        assert "配置模型服务" not in again.screen.full_text()
+    finally:
+        again.close_and_assert_clean()
+
+    # An environment key alone is not a configured provider. Retain it only in memory.
+    key_dir = ws.parent / "key-only"
+    key_env = dict(fresh, ZBIT_CONFIG_DIR=str(key_dir), OPENAI_API_KEY="demo-env-key")
+    key_only = PtySession(ws, key_env, cols=40, rows=12)
+    try:
+        key_only.wait_for(lambda s: "Set up a provider" in s.full_text() and "Enter Next" in s.full_text())
+        key_only.write(b"\r" + url.encode() + b"\r")
+        key_only.wait_for(lambda s: "Environment key" in s.full_text() and "Enter Test" in s.full_text())
+        key_only.write(b"\r")
+        # At 40 columns the model name is ellipsized, so verify its ID in config.
+        key_only.wait_for(lambda s: "Provider ready" in s.full_text())
+        assert run_cli(["config", "get", "model"], ws, key_env).strip() == "mock-qwen4"
+        assert mock.used_env_key
+        assert not (key_dir / "credentials.json").exists()
+        assert "demo-env-key" not in (key_dir / "config.json").read_text()
+    finally:
+        key_only.close_and_assert_clean()
+
+
+def check_connection_dialog(ws: Path, env: dict[str, str], port: int, mock: MockOpenAIState) -> None:
+    cfg = ws.parent / "connect"
+    fresh = dict(env, ZBIT_CONFIG_DIR=str(cfg), LC_ALL="en_US.UTF-8")
+    fresh.pop("ZBIT_FOCUS", None)
+    root = f"http://127.0.0.1:{port}/".encode()
+    p = PtySession(ws, fresh, cols=80, rows=24)
+
+    def see(text: str) -> None:
+        p.wait_for(lambda s: text in s.full_text(), timeout=4, desc=text)
+
+    def untouched() -> None:
+        assert not run_cli(["config", "get", "provider.base_url"], ws, fresh).strip()
+        assert not (cfg / "credentials.json").exists()
+        assert mock.chat_requests == 0
+
+    try:
+        see("Esc Skip")
+        p.write(b"\x1b[B\r")
+        see("https://api.deepseek.com/v1")
+        p.write(b"\r")
+        see("Enter a valid API key")
+        p.write(b"\x1b")
+        see("Esc Skip")
+        p.write(b"\x1b")
+        see("/provider to connect")
+        p.write(b"/provider\r")
+        see("Esc Skip")
+        untouched()
+        # A socket bound without listen reliably refuses connections on loopback.
+        with socket.socket() as blocked:
+            blocked.bind(("127.0.0.1", 0))
+            offline = f"http://127.0.0.1:{blocked.getsockname()[1]}/v1"
+            p.write(b"\r" + offline.encode() + b"\rtest-offline\r")
+            see("Cannot connect")
+            assert offline in p.screen.full_text()
+            untouched()
+            p.write(b"\t\x15")
+            see("Enter Next")
+            assert "********" not in p.screen.full_text()
+        # Insert the missing letter with the caret, then exercise 401 and retry.
+        p.write(root + b"lockd\x1b[De\rwrong-key\r")
+        see("Access denied")
+        assert "qwen-35b" not in p.screen.full_text()
+        assert "*********" in p.screen.full_text()
+        untouched()
+        p.write(b"\r")
+        p.drain(.25)
+        see("Access denied")
+        p.write(b"\t\x15demo-valid\r")
+        see("Choose a model")
+        assert "1/2" in p.screen.full_text()
+        untouched()
+        p.write(b"\x1b[B")
+        see("2/2")
+        p.write(b"absent\r")
+        see("No matching models")
+        p.write(b"\x15LOCAL")
+        see("1/1")
+        untouched()
+        p.write(b"\r")
+        see("Provider ready")
+        see("local/second")
+        assert b"wrong-key" not in p.screen.raw_bytes and b"demo-valid" not in p.screen.raw_bytes
+        assert run_cli(["config", "get", "model"], ws, fresh).strip() == "local/second"
+        assert mock.chat_requests == 0
+        # An unsuccessful edit cannot replace a working connection.
+        p.write(b"/provider\r")
+        see("Settings / Providers")
+        p.write(b"\r")
+        see("Edit connection")
+        p.write(b"\r\x15" + root + b"broken\r\r")
+        see("Cannot read models")
+        assert run_cli(["config", "get", "provider.base_url"], ws, fresh).strip() == root.decode() + "locked"
+        p.write(b"\t\x15" + root + b"noauth\r\r")
+        see("Saved · /model")
+        assert run_cli(["config", "get", "model"], ws, fresh).strip() == "no-key-model"
+    finally:
+        p.close_and_assert_clean()
+
+    # The new credential-free endpoint must remain credential-free after restart.
+    again = PtySession(ws, fresh, cols=80, rows=24)
+    try:
+        again.wait_for(lambda s: "no-key-model" in s.full_text())
+        assert "demo-valid" not in (cfg / "credentials.json").read_text()
+    finally:
+        again.close_and_assert_clean()
+
+    for route in ("missing", "empty"):
+        manual = dict(fresh, ZBIT_CONFIG_DIR=str(ws.parent / route))
+        p = PtySession(ws, manual, cols=60, rows=16)
+        try:
+            see("Esc Skip")
+            p.write(b"\r" + root + route.encode() + b"\r\r")
+            see("Enter a model ID")
+            assert not run_cli(["config", "get", "provider.base_url"], ws, manual).strip()
+            p.write(b"local/manual\r")
+            see("Not verified")
+            assert run_cli(["config", "get", "model"], ws, manual).strip() == "local/manual"
+            assert mock.chat_requests == 0
+        finally:
+            p.close_and_assert_clean()
+
+
+def check_model_picker(ws: Path, env: dict[str, str], port: int, mock: MockOpenAIState) -> None:
+    cfg = ws.parent / "model-picker"
+    cfg.mkdir()
+    fresh = dict(env, ZBIT_CONFIG_DIR=str(cfg), LC_ALL="en_US.UTF-8", ZBIT_FOCUS="1")
+    providers = {name: {"base_url": f"http://127.0.0.1:{port}/{name}"} for name in ("one", "two")}
+    config = cfg / "config.json"
+    config.write_text(json.dumps({"provider": "one", "model": "shared", "providers": providers}))
+    credentials = cfg / "credentials.json"
+    credentials.write_text(json.dumps({"providers": {n: {"api_key": f"demo-{n}"} for n in providers}}))
+    credentials.chmod(0o600)
+    down = b"\x1b[B"
+
+    def see(label: str) -> None:
+        p.wait_for(lambda s: label in s.full_text(), timeout=4, desc=label)
+
+    p = PtySession(ws, fresh, cols=110, rows=32)
+    try:
+        see("shared")
+        assert "Reasoning " not in p.screen.full_text()
+        p.write(b"/model\r")
+        see("two/nested")
+        p.write(b"shared")
+        p.wait_for(lambda s: s.full_text().count("shared") == 3, desc="two providers with the same ID")
+        p.write(down + b"*")
+        see("★")
+        assert json.loads((cfg / "model-picker.json").read_text())["favorites"] == ["two/shared"]
+        before = config.read_bytes(), credentials.read_bytes()
+        mock.reject_second = True
+        p.write(b"\r")
+        see("Model unchanged")
+        assert (config.read_bytes(), credentials.read_bytes()) == before
+        mock.reject_second = False
+        p.write(b"\r")
+        p.wait_for(lambda s: "two/shared" in s.row_text(19) and "╭" not in s.full_text(), desc="active model on home")
+        assert json.loads(config.read_text())["provider"] == "two"
+        assert json.loads((cfg / "model-picker.json").read_text())["recent"] == ["two/shared"]
+        # Left/right on the model row uses the full discovered list, including
+        # providers sharing a model ID. Failed checks must keep the old pair.
+        p.write(b"\x10")
+        see("▸ Model")
+        p.write(b"\x1b[D")
+        p.wait_for(lambda s: "one/shared" in s.row_text(11), desc="previous provider/model")
+        assert json.loads(config.read_text())["provider"] == "one"
+        before = config.read_bytes(), credentials.read_bytes()
+        mock.reject_second = True
+        p.write(b"\x1b[C")
+        see("Model unchanged")
+        assert "one/shared" in p.screen.row_text(11)
+        assert (config.read_bytes(), credentials.read_bytes()) == before
+        mock.reject_second = False
+        p.write(b"\x1b[C")
+        p.wait_for(lambda s: "two/shared" in s.row_text(11), desc="verified quick switch")
+        assert json.loads(config.read_text())["provider"] == "two"
+        p.write(b"\x1b")
+        p.wait_for(lambda s: "two/shared" in s.row_text(19) and "╭" not in s.full_text())
+        p.write(b"check routing\r")
+        see("ROUTE_OK")
+        assert mock.pair_requests == [("two", "shared", True)]
+    finally:
+        mock.reject_second = False
+        p.close_and_assert_clean()
+
+    p = PtySession(ws, fresh, cols=100, rows=28)
+    try:
+        see("two/shared")
+        p.write(b"\x10\r")
+        see("★")
+        p.write(b"\x06")
+        p.wait_for(lambda s: "one/nested" in s.full_text() and "two/nested" not in s.full_text(), desc="filter by provider")
+        p.write(b"nested\r")
+        see("one/one/nested")
+        p.write(b"\x1b")
+        see("· one/one/nested")
+        p.write(b"/provider\r")
+        see("+ Add provider")
+        p.write(down + b"\r" + down * 3 + b"\r")
+        see("Provider updated")
+        saved = json.loads(config.read_text())
+        assert saved["provider"] == "one" and saved["providers"]["two"]["enabled"] is False
+        assert "demo-" not in config.read_text() and "demo-" not in p.screen.full_text()
+        p.write(b"\x1b")
+        p.drain(.1)
+        p.write(b"\x01\x0b")
+        p.drain(.1)
+    finally:
+        p.close_and_assert_clean()
+
+    p = PtySession(ws, fresh, cols=80, rows=24)
+    try:
+        see("· one/one/nested")
+        p.write(b"/model\r")
+        see("one/nested")
+        assert "two/nested" not in p.screen.full_text() and "★" not in p.screen.full_text()
+    finally:
+        p.close_and_assert_clean()
+
+
+def check_focus_content(root: Path, env: dict[str, str], port: int, mock: MockOpenAIState) -> None:
+    """Real default-layout operations, comparing both screen cells and HTTP content."""
+    ws = root / "focus"
+    assets = ws / "assets"
+    cfg = root / "focus-config"
+    assets.mkdir(parents=True)
+    cfg.mkdir()
+    local = dict(env, ZBIT_CONFIG_DIR=str(cfg), HOME=str(ws))
+    local.pop("ZBIT_FOCUS", None)
+    (cfg / "config.json").write_text(json.dumps({
+        "provider": "fixture", "model": "fixture-vision",
+        "providers": {"fixture": {"base_url": f"http://127.0.0.1:{port}/focus"}},
+        "tui": {"theme": "dark"},
+    }))
+    # A portable PNG fixture crossing multiple base64 chunks.
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    pixels = b"".join(b"\0" + bytes([i, 50, 100]) * 64 for i in range(64))
+    png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 64, 64, 8, 2, 0, 0, 0))
+           + chunk(b"IDAT", zlib.compress(pixels, 0)) + chunk(b"IEND", b""))
+    (assets / "chart.png").write_bytes(png)
+    (assets / "other image.png").write_bytes(png)
+    (assets / "bad.png").write_bytes(png[:-7])
+    (ws / ".gitignore").write_text("*.private\nassets/hidden*.png\n!keep.private\n")
+    (ws / ".zbit").mkdir()
+    (ws / ".zbit" / "config.json").write_text(json.dumps({"files": {"exclude": ["assets/never*.txt"]}}))
+    (ws / "blocked.private").write_text("DO_NOT_FORWARD")
+    (ws / "keep.private").write_text("PUBLIC_FILE")
+    (assets / "hidden.png").write_bytes(png)
+    (assets / "never send.txt").write_text("DO_NOT_FORWARD")
+    (assets / "large.png").write_bytes(b"0" * (4 * 1024 * 1024 + 1))
+    (assets / "report").write_text("WRONG_PREFIX")
+    (assets / "report daily.md").write_text("RIGHT_CONTENT")
+    (assets / '数据 "说明".md').write_text("RIGHT_CJK")
+    (assets / "escape").symlink_to(root, target_is_directory=True)
+    (root / "secret.png").write_bytes(png)
+    # Never access the developer's clipboard, even when DISPLAY is set.
+    reader = root / "wl-paste"
+    reader.write_text("#!/bin/sh\ncat assets/chart.png\n")
+    reader.chmod(0o700)
+    local["PATH"] = str(root) + os.pathsep + local["PATH"]
+    for name in ("DISPLAY", "WAYLAND_DISPLAY"):
+        local.pop(name, None)
+    esc, clear = b"\x1b", b"\x01\x0b"
+    session = PtySession(ws, local, 120, 32)
+
+    def wait(label: str) -> str:
+        session.wait_for(lambda screen: label in screen.full_text(), timeout=6, desc=label)
+        session.drain(.06)
+        return session.screen.full_text()
+
+    def send(data: bytes) -> list:
+        n = len(mock.focus_requests) + 1
+        session.write(data + b"\r")
+        wait(f"END_{n}")
+        assert len(mock.focus_requests) == n
+        return [m["content"] for m in mock.focus_requests[-1] if m["role"] == "user"]
+
+    def snapshot(name: str) -> str:
+        screen = session.screen.full_text()
+        # Optional CI artifacts contain only the isolated fixture's visible cells.
+        directory = os.environ.get("ZBIT_PTY_SNAPSHOTS")
+        if directory:
+            target = Path(directory)
+            target.mkdir(parents=True, exist_ok=True)
+            (target / (name + ".txt")).write_text(screen.replace(str(root), "<fixture>"))
+        return screen
+
+    def images(messages: list) -> list[bytes]:
+        data = []
+        for content in messages:
+            if isinstance(content, list):
+                for part in content:
+                    if part["type"] == "image_url":
+                        prefix, payload = part["image_url"]["url"].split(",", 1)
+                        assert prefix == "data:image/png;base64"
+                        data.append(base64.b64decode(payload, validate=True))
+        return data
+
+    try:
+        wait("问点什么")
+        session.write(b"stable")
+        wait("stable")
+        before = snapshot("home")
+        assert "询问 · fixture-vision" in session.screen.row_text(19)
+        for row in (16, 18):
+            assert session.screen.row_text(row).strip() == "─" * 76
+        session.write(b"\x10")
+        wait("设置")
+        session.wait_for(lambda s: "▸ 模型" in s.row_text(11), desc="active settings row")
+        def check_settings_geometry():
+            # The transcript beside the overlay can contain double-width glyphs.
+            # Inspect terminal cells, not indices in the resulting Unicode string.
+            grid = session.screen.grid
+            assert "".join(grid[9][23:27]) == "设置"
+            assert "".join(grid[11][21:27]) == "▸ 模型"
+            assert grid[8][19:101] == grid[23][19:101] == [" "] * 82
+
+        check_settings_geometry()
+        snapshot("settings")
+        session.write(esc)
+        session.wait_for(lambda screen: screen.full_text() == before, desc="exact home restoration")
+        session.write(clear + b"/status\r")
+        wait("每次询问")
+        snapshot("status")
+        session.write(esc)
+        wait("── 命令")
+        assert "/status" in session.screen.full_text() and "▸ /status" not in session.screen.full_text()
+        session.write(esc)
+        wait("问点什么")
+        # Excluded names must not appear even before the query is narrowed.
+        session.write(b"@")
+        all_refs = wait("@keep.private")
+        for name in ("blocked.private", ".gitignore", "assets/never send.txt", "assets/hidden.png"):
+            assert name not in all_refs
+        assert "▸ @" not in all_refs
+        session.write(b"daily")
+        wait("@assets/report daily.md")
+        assert "▸ @assets/report daily.md" not in session.screen.full_text()
+        session.write(b"\r")
+        wait('@"assets/report daily.md"')
+        assert not mock.focus_requests
+        session.write(b"\x13")
+        wait("已暂存")
+        session.write(b"\x13")
+        wait('@"assets/report daily.md"')
+        users = send('@"assets/数据 \\"说明\\".md"'.encode())
+        assert "RIGHT_CONTENT" in str(users) and "RIGHT_CJK" in str(users) and "WRONG_PREFIX" not in str(users)
+        md = snapshot("markdown")
+        assert "▧ Chart [Alt+I]" in md and "│         42 │" in md and "A|B" in md
+        lines = md.splitlines()
+        indent = lambda needle: next(row.index(needle) for row in lines if needle in row)
+        assert indent("• inner") - indent("1. Outer") == 3
+        session.write(b"\x10")
+        wait("▸ 模型")
+        check_settings_geometry()
+        snapshot("chat-settings")
+        session.write(esc)
+        session.wait_for(lambda s: s.full_text() == md, desc="exact chat restoration")
+        session.write(b"\x02")
+        wait("累计用量")
+        for width in (119, 90, 89, 42, 120):
+            session.screen = VirtualScreen(width, 32)
+            fcntl.ioctl(session.master, termios.TIOCSWINSZ, struct.pack("HHHH", 32, width, 0, 0))
+            wait("END_1")
+            view = snapshot(f"resize-{width}")
+            assert ("累计用量" in view) == (width >= 120) and "侧栏已展开" not in view
+            assert "Ctrl+P" not in session.screen.row_text(0)
+            assert "Ctrl+O" not in view and "第 1 轮" not in view
+            info_row = 30 if width < 90 else 31
+            assert "询问 · fixture-vision" in session.screen.row_text(info_row)
+            if width == 42:
+                # Real input, a transient notice, overlays and Esc must all
+                # preserve the editor rules, model row and telemetry columns.
+                identity = session.screen.row_text(30)
+                speed_col = session.screen.grid[31].index("»")
+                for keys, label in ((b"draft", "draft"), (b"\x13", "已暂存"), (b"\x10", "▸ 模型"),
+                                    (esc, "END_1"), (b"/", "── 命令"), (esc, "END_1"),
+                                    (clear + b"@chart", "@assets/chart.png"), (esc, "END_1")):
+                    session.write(keys)
+                    wait(label)
+                    assert session.screen.row_text(30) == identity
+                    assert session.screen.grid[31].index("»") == speed_col
+                    assert session.screen.row_text(27) == session.screen.row_text(29) == "─" * width
+                session.write(clear)
+                session.drain(.1)
+                # At 60x18 the left padding overlaps a wide permission label.
+                # Check physical cells for either half of a stale glyph.
+                session.screen = VirtualScreen(60, 18)
+                fcntl.ioctl(session.master, termios.TIOCSWINSZ, struct.pack("HHHH", 18, 60, 0, 0))
+                wait("询问 · fixture-vision")
+                session.write(b"\x10")
+                wait("设置")
+                assert session.screen.grid[16] == [" "] * 60
+                assert session.screen.grid[2][6] == "设"
+                session.write(esc)
+                wait("询问 · fixture-vision")
+        session.write(b"\x02")
+        session.drain(.1)
+
+        for separator in (b"\n", b"\r\n", b"\r"):
+            rows = [f"row-{i}" for i in range(13)]
+            text = separator.join(s.encode() for s in rows)
+            session.write(b"\x1b[200~" + text[:6])
+            session.drain(.04)  # split the CR/LF pair across PTY reads
+            session.write(text[6:] + b"\x1b[201~")
+            wait("+13 行")
+            assert send(b"")[-1] == "\n".join(rows)
+
+        session.write(b"@chart")
+        wait("@assets/chart.png")
+        session.write(b"\r")
+        wait("Alt+I 预览")
+        draft = snapshot("image")
+        if sys.platform.startswith("linux") and shutil.which("ffmpeg"):
+            session.write(esc + b"i")
+            wait("图片预览")
+            snapshot("image-preview")
+            session.write(esc)
+            session.wait_for(lambda s: s.full_text() == draft, desc="image preview restoration")
+        session.write(b"\x7f")
+        session.wait_for(lambda s: "❯ @assets" not in s.full_text())
+        assert images(send(b"removed")) == []
+        for ref in ("@blocked.private", '@"assets/never send.txt"', "@assets/hidden.png"):
+            count = len(mock.focus_requests)
+            session.write((ref + " test\r").encode())
+            session.wait_for(lambda s: ref in s.full_text() and "文件已被排除" in s.full_text(), desc="refuse excluded reference")
+            session.drain(.15)
+            assert len(mock.focus_requests) == count
+        for name, reason in [("bad.png", "已损坏"), ("large.png", "单张图片上限"),
+                             ("escape/secret.png", "无法读取图片")]:
+            count = len(mock.focus_requests)
+            session.write(f"@assets/{name} test\r".encode())
+            wait(reason)
+            assert len(mock.focus_requests) == count
+            session.write(b"\x12")
+            wait(f"❯ @assets/{name}")
+            session.write(clear)
+            session.drain(.06)
+        session.write(b"\x16")
+        wait("❯ @paste-")
+        assert images(send(b"clipboard")) == [png]
+        session.write(b"\x1b[200~assets/other image.png\x1b[201~")
+        wait('❯ @"assets/other image.png"')
+        assert images(send(b"plus @assets/chart.png inspect")) == [png, png, png]
+        (assets / "chart.png").unlink()
+        (assets / "other image.png").unlink()
+        # Image replay uses private blobs, including across --continue.
+        assert images(send(b"after delete")) == [png, png, png]
+        session.close_and_assert_clean()
+        session = PtySession(ws, local, 120, 32, extra_args=["--continue"])
+        wait("after delete")
+        assert images(send(b"resumed")) == [png, png, png]
+        session.close_and_assert_clean()
+
+        session = PtySession(ws, local, 120, 32)
+        wait("fixture-vision")
+        session.write(b"paced-burst\r")
+        wait(BURST_REPLY)
+        # Replay complete synchronized frames independently of PTY read sizes.
+        # Catch a one-shot dump on done, disappearing text or a jump on commit.
+        replay = VirtualScreen(120, 32)
+        prefixes = []
+        row = None
+        for frame in session.screen.raw_bytes.split(b"\x1b[?2026l")[:-1]:
+            replay.feed(frame + b"\x1b[?2026l", lambda _: None)
+            if row is None:
+                row = next((i for i in range(32) if replay.row_text(i).strip().startswith("ABC")), None)
+            if row is not None:
+                text = replay.row_text(row).strip()
+                assert text and BURST_REPLY.startswith(text) and (not prefixes or text.startswith(prefixes[-1]))
+                if not prefixes or text != prefixes[-1]:
+                    prefixes.append(text)
+        assert len(prefixes) >= 3 and prefixes[-1] == BURST_REPLY, prefixes
+        session.close_and_assert_clean()
+
+        settings = json.loads((cfg / "config.json").read_text())
+        settings["model"] = "fixture-text"
+        (cfg / "config.json").write_text(json.dumps(settings))
+        (assets / "chart.png").write_bytes(png)
+        session = PtySession(ws, local, 120, 32)
+        wait("fixture-text")
+        count = len(mock.focus_requests)
+        session.write(b"@assets/chart.png check\r")
+        wait("不支持图片")
+        assert len(mock.focus_requests) == count
+        session.close_and_assert_clean()
+    finally:
+        if session.proc.poll() is None:
+            session.proc.kill()
+            session.proc.wait(timeout=5)
+
+
 def main() -> int:
     assert ZBIT_BIN.exists(), f"Missing binary {ZBIT_BIN}; run zig build first"
 
@@ -558,12 +1176,19 @@ def main() -> int:
         )
         (ws_dir / "sample_notes.txt").write_text("hello notes\n", encoding="utf-8")
 
-        env = os.environ.copy()
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("ZBIT_", "OPENAI_"))}
+        env["LC_ALL"] = "zh_CN.UTF-8"
         env["HOME"] = str(home_dir)
         env["ZBIT_CONFIG_DIR"] = str(cfg_dir)
         env["TERM"] = "xterm-256color"
         env["COLORTERM"] = "truecolor"
         env.pop("NO_COLOR", None)
+        # Preserve the original layout's geometry checks alongside the default dock below.
+        env["ZBIT_FOCUS"] = "0"
+
+        check_first_launch(ws_dir, env, port, mock_state)
+        check_connection_dialog(ws_dir, env, port, mock_state)
+        check_model_picker(ws_dir, env, port, mock_state)
 
         # 1. CLI setup & checks in fresh workspace (no trust gate needed for interactive ask approval!)
         run_cli(["config", "set", "provider.base_url", f"http://127.0.0.1:{port}/v1"], ws_dir, env)
@@ -578,6 +1203,292 @@ def main() -> int:
 
         ext_out = run_cli(["ext", "list"], ws_dir, env)
         assert "demo-skill" in ext_out, f"Missing demo-skill in zbit ext list:\n{ext_out}"
+
+        # Exercise the production default (no layout override) on all Web reference sizes.
+        workbench_env = env.copy()
+        workbench_env.pop("ZBIT_FOCUS")
+        next_option = b"\x1b[C"
+        previous_option = b"\x1b[D"
+        for cols, rows in [(80, 24), (120, 32), (152, 36)]:
+            dock = PtySession(ws_dir, workbench_env, cols=cols, rows=rows)
+            try:
+                entry_row = rows // 2 + 1
+                entry_col = (cols - 76) // 2 + 2
+                dock.wait_for(lambda s: "问点什么" in s.row_text(entry_row) and "mock-qwen4" in s.row_text(entry_row+2),
+                              timeout=8, desc="default composer")
+                assert "MODEL & CONTEXT" not in dock.screen.full_text()
+                assert "Ctrl+P" in dock.screen.row_text(entry_row+4)
+                assert "»" not in dock.screen.full_text()
+                assert dock.screen.row_text(entry_row).index("❯") == dock.screen.row_text(entry_row - 1).index("─") == entry_col - 2
+                # Both completion lists grow above the centered card. Its model, path
+                # and editable line stay in their original cells even for a single result.
+                def home_query(screen, query):
+                    return (screen.row_text(entry_row).startswith(" " * (entry_col - 2) + "❯ " + query)
+                            and "mock-qwen4" in screen.row_text(entry_row + 2)
+                            and "Ctrl+P" in screen.row_text(entry_row + 4))
+
+                if cols == 120:
+                    # A burst can truncate the terminal before the last resize arrives.
+                    # The final frame must stand alone, even with no subsequent input.
+                    dock.write("中文abc".encode())
+                    dock.wait_for(lambda s: home_query(s, "中文abc"), desc="draft before resize")
+                    for width, height in ((92, 26), (cols, rows)):
+                        # Keep the terminal's byte history (including startup OSC replies).
+                        history = dock.screen.raw_bytes
+                        start = len(history)
+                        dock.screen = VirtualScreen(width, height)
+                        dock.screen.raw_bytes = history
+                        for w, h in [(40, 12), (152, 40), (63, 20)] * 6 + [(width, height)]:
+                            fcntl.ioctl(dock.master, termios.TIOCSWINSZ, struct.pack("HHHH", h, w, w * 8, h * 20))
+                        row, col = height // 2 + 1, (width - 76) // 2
+                        dock.wait_for(lambda s: s.row_text(row).startswith(" " * col + "❯ 中文abc")
+                                      and "mock-qwen4" in s.row_text(row + 2), desc="last resize settles")
+                        dock.drain(.08)
+                        raw = dock.screen.raw_bytes[start:]
+                        assert raw.count(b"\x1b[?2026h") == raw.count(b"\x1b[?2026l") > 0
+                        assert b"\x1b[J" not in raw
+                        assert dock.screen.row_text(row - 1).strip() == "─" * 76
+                    assert home_query(dock.screen, "中文abc")
+                    dock.write(b"\x01\x0b")
+                    dock.wait_for(lambda s: "问点什么" in s.row_text(entry_row), desc="clear resized draft")
+
+                dock.write(b"/")
+                dock.wait_for(lambda s: home_query(s, "/") and "命令" in s.row_text(entry_row-12), timeout=4, desc="command search")
+                first_page = ("config", "context", "help", "jobs", "mcp", "model", "new", "permissions", "provider")
+                for i, name in enumerate(first_page):
+                    assert ("/" + name) in dock.screen.row_text(entry_row - 11 + i), dock.screen.full_text()
+                assert "输入命令" not in dock.screen.full_text()
+                dock.write(b"\x1b[A")
+                dock.wait_for(lambda s: "/timeline" in s.row_text(entry_row - 3) and "▸ /" not in s.full_text(), timeout=4, desc="wrap to last command")
+                dock.write(b"\x1b[B")
+                dock.wait_for(lambda s: "/config" in s.row_text(entry_row - 11) and "▸ /" not in s.full_text(), timeout=4, desc="wrap to first command")
+                dock.write("缓存".encode())
+                dock.wait_for(lambda s: "1/1" in s.row_text(entry_row-4) and home_query(s, "/缓存") and "/context" in s.row_text(entry_row-3),
+                              timeout=4, desc="search by purpose")
+                dock.write(b"\r")
+                dock.wait_for(lambda s: "用量与速度" in s.full_text(), timeout=4, desc="open usage")
+                dock.write(b"\x1b")
+                dock.wait_for(lambda s: home_query(s, "/缓存"), timeout=4, desc="restore search")
+                dock.write(b"\x1b")
+                dock.wait_for(lambda s: "问点什么" in s.row_text(entry_row), timeout=4, desc="close search")
+                dock.write(b"@demo")
+                # A skill and its source file can both match after file discovery.
+                dock.wait_for(lambda s: home_query(s, "@demo") and any(
+                    "引用" in s.row_text(entry_row-n) and "@demo-skill" in s.row_text(entry_row-n+1)
+                    for n in (4, 5)), timeout=4, desc="reference in same dock")
+                dock.write(b"\r")
+                dock.wait_for(lambda s: "@demo-skill" in s.row_text(entry_row),timeout=4,desc="insert reference")
+                dock.write(b"\x01\x0b/theme\r")
+                dock.wait_for(lambda s: "设置 / 主题" in s.full_text(), timeout=4, desc="direct theme picker")
+                assert "深色" in dock.screen.full_text() and "dark" not in dock.screen.full_text()
+                dock.write(b"\x1b")
+                dock.wait_for(lambda s: home_query(s, "/theme"), timeout=4, desc="restore theme query")
+                dock.write(b"\x1b")
+                dock.wait_for(lambda s: "问点什么" in s.row_text(entry_row), timeout=4, desc="close theme search")
+                dock.write(b"/theme ")
+                dock.wait_for(lambda s: home_query(s, "/theme ") and "fn retry" in s.full_text()
+                              and "Enter 应用" in s.full_text(), timeout=4, desc="anchored theme preview")
+                dock.write(b"\x01\x0b")
+                dock.wait_for(lambda s: "问点什么" in s.row_text(entry_row), timeout=4, desc="clear theme")
+                # SGR mouse positions are one-based. Click after two wide characters.
+                mouse_x, mouse_y = entry_col + 5, entry_row + 1
+                dock.write("中文abc".encode())
+                dock.wait_for(lambda s: "中文abc" in s.row_text(entry_row), timeout=4, desc="wide draft")
+                dock.write(f"\x1b[<35;{mouse_x};{mouse_y}M".encode())
+                dock.wait_for(lambda s: b"\x1b]22;text" in s.raw_bytes, timeout=4, desc="input I-beam")
+                dock.write(f"\x1b[<0;{mouse_x};{mouse_y}M\x1b[<0;{mouse_x};{mouse_y}m!".encode())
+                dock.wait_for(lambda s: "中文!abc" in s.row_text(entry_row), timeout=4, desc="mouse insertion point")
+                dock.write(b"\x01\x0bkeep-draft\x13")
+                dock.wait_for(lambda s: "Ctrl+S" in s.row_text(entry_row+4) and "keep-draft" not in s.row_text(entry_row),
+                              timeout=4, desc="stash")
+                dock.write(b"\x13")
+                dock.wait_for(lambda s: "keep-draft" in s.row_text(entry_row),timeout=4,desc="restore draft")
+                dock.write(b"\x01\x0b\x10")
+                top = (rows - 16) // 2
+                left = (cols - min(cols - 4, 82)) // 2
+                def anchored(s):
+                    right = left + min(cols - 4, 82)
+                    title = "".join(s.grid[top + 1][left + 4:right])
+                    return (title.startswith(("设置", "Settings"))
+                            and all(s.grid[y][left:right] == [" "] * (right-left) for y in (top, top + 15)))
+                dock.wait_for(lambda s: anchored(s) and "设置" in s.row_text(top + 1), timeout=4, desc="centered settings")
+                assert not any(t in dock.screen.full_text() for t in ("1 config", "base_url", "API 密钥", "5 帮助"))
+                assert all(t in dock.screen.full_text() for t in ("思考强度", "主题", "时间线", "上下文压缩", "外观与动效"))
+                dock.write(b"\x1b[B" * 3 + next_option)
+                dock.wait_for(lambda s: "▸ 上下文压缩" in s.row_text(top+6) and "手动" in s.row_text(top+6)
+                              and "已保存" in s.full_text(), desc="manual compaction")
+                dock.write(b"\r")
+                dock.wait_for(lambda s: "/compact" in s.full_text() and "手动" in s.full_text(),desc="manual hint")
+                dock.write(b"\x1b")
+                dock.wait_for(lambda s: "▸ 上下文压缩" in s.full_text(), desc="return to compaction")
+                dock.write(previous_option)
+                dock.wait_for(lambda s: "自动" in s.row_text(top+6) and "已保存" in s.full_text(), desc="automatic compaction")
+                page_x, page_y = left + 6, top + 6
+                dock.write(f"\x1b[<0;{page_x};{page_y}M\x1b[<0;{page_x};{page_y}m".encode())
+                dock.wait_for(lambda s: anchored(s) and "+ 添加服务商" in s.full_text(),timeout=4,desc="click provider")
+                assert "test-key" not in dock.screen.full_text()
+                dock.write(b"\x1b")
+                dock.wait_for(lambda s: anchored(s) and "▸ 模型服务" in s.full_text(),timeout=4,desc="return to provider")
+                dock.write(b"\x1b[A" * 3)
+                dock.wait_for(lambda s: anchored(s) and "▸ MCP 客户端" in s.full_text(), timeout=4, desc="wrap to permissions")
+                assert "命令沙箱" in dock.screen.full_text() and "操作审批" in dock.screen.full_text()
+                # Each safety row switches in place and persists both directions.
+                for label, before, after, path, value, restored in (
+                    ("MCP 客户端", "关闭", "开启", ("mcp", "enabled"), True, False),
+                    ("命令沙箱", "自动", "严格", ("sandbox", "enforcement"), "strict", "auto"),
+                    ("操作审批", "每次询问", "自动", ("permission_mode",), "auto", "ask"),
+                ):
+                    if label != "MCP 客户端":
+                        dock.write(b"\x1b[A")
+                    dock.wait_for(lambda s: "▸ " + label in s.full_text(), desc=label)
+                    row = next(i for i in range(rows) if "▸ " + label in dock.screen.row_text(i))
+                    for key, expected, persisted in ((next_option, after, value), (previous_option, before, restored)):
+                        dock.write(key)
+                        dock.wait_for(lambda s: anchored(s) and "已保存" in s.full_text()
+                                      and all(part in s.row_text(row) for part in ("▸ " + label, "‹  ›", expected)),
+                                      desc="inline change " + label + " " + expected)
+                        saved = json.loads((cfg_dir / "config.json").read_text())
+                        for part in path:
+                            saved = saved[part]
+                        assert saved == persisted, (path, saved, persisted)
+                dock.write(b"\x1b[B\r")
+                dock.wait_for(lambda s: "无法隔离时拒绝执行" in s.full_text(), desc="sandbox explanations")
+                dock.write(b"\x1b")
+                dock.wait_for(lambda s: "▸ 命令沙箱" in s.full_text(),desc="cancel sandbox options")
+                dock.write(b"\x1b[B")
+                dock.write(b"\x1b[A" * 6)
+                dock.wait_for(lambda s: anchored(s) and "▸ 生成时发送" in s.full_text(), timeout=4, desc="behavior on same page")
+                dock.write(b"a")
+                dock.wait_for(lambda s: "平滑输出" in s.full_text() and "▸ 主题" in s.full_text(),
+                              timeout=4, desc="appearance group")
+                assert "明暗模式" not in dock.screen.full_text()
+                # Theme, preview, cancellation and the caret all follow one palette.
+                def selected_theme(s, value):
+                    return (anchored(s) and "▸ 主题" in s.row_text(top + 8)
+                            and "‹  ›" in s.row_text(top + 8) and value in s.row_text(top + 8)
+                            and "平滑输出" in s.full_text() and "←→ 切换" in s.row_text(top + 14))
+                assert selected_theme(dock.screen, "深色")
+                hint_col = dock.screen.row_text(top + 14).index("←→ 切换")
+                arrow_x, arrow_y = left + min(cols - 4, 82) - 2, top + 9
+                dark_cursor = b"\x1b]12;rgb:ecec/e8e8/e1e1\x1b\\"
+                light_cursor = b"\x1b]12;rgb:1e1e/1b1b/1818\x1b\\"
+                assert dark_cursor in dock.screen.raw_bytes
+                original_cursor = b"\x1b]12;rgb:1212/3434/5656\x1b\\"
+                dock.write(original_cursor)  # Terminal reply to the startup OSC 12 query.
+                start = len(dock.screen.raw_bytes)
+                dock.write(f"\x1b[<0;{arrow_x};{arrow_y}M\x1b[<0;{arrow_x};{arrow_y}m".encode())
+                dock.wait_for(lambda s: selected_theme(s, "浅色") and "已保存" in s.full_text()
+                              and light_cursor in s.raw_bytes[start:], timeout=4, desc="light palette and cursor")
+                assert dock.screen.row_text(top + 14).index("←→ 切换") == hint_col
+                start = len(dock.screen.raw_bytes)
+                dock.write(previous_option)
+                dock.wait_for(lambda s: selected_theme(s, "深色") and "已保存" in s.full_text()
+                              and dark_cursor in s.raw_bytes[start:], timeout=4, desc="dark palette and cursor")
+                start = len(dock.screen.raw_bytes)
+                dock.write(b"\r\x1b[B")
+                dock.wait_for(lambda s: "设置 / 主题" in s.full_text() and light_cursor in s.raw_bytes[start:],
+                              timeout=4, desc="preview light cursor")
+                start = len(dock.screen.raw_bytes)
+                dock.write(b"\x1b")
+                dock.wait_for(lambda s: selected_theme(s, "深色") and dark_cursor in s.raw_bytes[start:],
+                              timeout=4, desc="cancel preview restores dark cursor")
+                dock.write(b"\x1b[B" * 3 + next_option)
+                dock.wait_for(lambda s: "关闭" in s.full_text() and "已保存" in s.full_text(),
+                              timeout=4, desc="pacing off")
+                dock.write(previous_option)
+                dock.wait_for(lambda s: "开启" in s.full_text() and "已保存" in s.full_text(),
+                              timeout=4, desc="pacing restored")
+                dock.write(b"\x1b[B" + next_option)
+                dock.wait_for(lambda s: any("代码块行号" in line and "关闭" in line for line in s.full_text().splitlines()) and "已保存" in s.full_text(),
+                              timeout=4, desc="code line numbers off")
+                dock.write(previous_option)
+                dock.wait_for(lambda s: any("代码块行号" in line and "开启" in line for line in s.full_text().splitlines()) and "已保存" in s.full_text(),
+                              timeout=4, desc="code line numbers restored")
+                # Exercise all six DECSCUSR styles in the live sample, without closing settings.
+                assert b"\x1b[5 q" in dock.screen.raw_bytes
+                for keys, shape, label in [
+                    (b"\x1b[B" + next_option, 1, "方块"), (next_option, 3, "下划线"),
+                    (b"\x1b[B" + next_option, 4, "关闭"), (b"\x1b[A" + previous_option, 2, "方块"),
+                    (previous_option, 6, "竖线"), (b"\x1b[B" + previous_option, 5, "开启"),
+                ]:
+                    start = len(dock.screen.raw_bytes)
+                    dock.write(keys)
+                    dock.wait_for(lambda s: f"\x1b[{shape} q".encode() in s.raw_bytes[start:]
+                                  and any("zbit" in line and label in line for line in s.full_text().splitlines())
+                                  and "已保存" in s.full_text(), timeout=4, desc=f"preview cursor style {shape}")
+                # Switching the UI language is independent from the layout and model.
+                dock.write(b"\x1b[B" + next_option)
+                dock.wait_for(lambda s: anchored(s) and "Settings" in s.row_text(top + 1) and
+                              "English" in s.full_text() and "Saved" in s.full_text(),
+                              timeout=4, desc="live English settings")
+                assert anchored(dock.screen) and "»" not in dock.screen.row_text(rows-1)
+                assert "中文" not in dock.screen.full_text()
+                dock.write(previous_option)
+                dock.wait_for(lambda s: "界面语言" in s.full_text() and "简体中文" in s.full_text()
+                              and "已保存" in s.full_text(), timeout=4, desc="live Chinese settings")
+                dock.write(b"t")
+                dock.wait_for(lambda s: "设置 / 时间线" in s.full_text() and "修复测试" in s.full_text(),
+                              timeout=4, desc="timeline preview")
+                dock.write(b"\x1b[B" * 4)
+                dock.wait_for(lambda s: "zig build test" in s.full_text() and "+ expect(n == 3)" in s.full_text(),
+                              timeout=4, desc="expanded timeline preview")
+                dock.write(b"\x1b")
+                dock.wait_for(lambda s: "▸ 时间线" in s.full_text(),timeout=4,desc="return to config")
+                dock.write(b"\x1b")
+                dock.wait_for(lambda s: "问点什么" in s.row_text(entry_row),timeout=4,desc="return to input")
+                dock.close_and_assert_clean()
+                assert original_cursor in dock.screen.raw_bytes
+                assert b"\x1b]112" not in dock.screen.raw_bytes.split(original_cursor)[-1]
+            finally:
+                if dock.proc.poll() is None:
+                    dock.proc.kill()
+                    dock.proc.wait(timeout=4)
+
+        # Verify persistence across process boundaries, preserving Unicode input.
+        run_cli(["config", "set", "tui.language", "en"], ws_dir, env)
+        for language in ("en", "zh"):
+            session = PtySession(ws_dir, workbench_env, cols=120, rows=32)
+            try:
+                label = "Ask  ·" if language == "en" else "询问 ·"
+                session.wait_for(lambda s: label in s.row_text(19) and "mock-qwen4" in s.full_text(),
+                                 timeout=8, desc="persisted UI language " + language)
+                if language == "en":
+                    session.write("保留这个 draft".encode())
+                    session.wait_for(lambda s: "保留这个 draft" in s.row_text(17),timeout=4,desc="Unicode draft")
+                    session.write(b"\x10a")
+                    session.wait_for(lambda s: "Appearance and motion" in s.full_text(),timeout=4,desc="English panel")
+                    session.write(b"\x1b[B" * 4 + next_option)
+                    session.wait_for(lambda s: any("Code line numbers" in line and "Off" in line for line in s.full_text().splitlines())
+                                     and "Saved" in s.full_text(), timeout=4, desc="save hidden line numbers")
+                    session.write(b"\x1b[B" + previous_option)
+                    session.wait_for(lambda s: "Underline" in s.full_text() and "Saved" in s.full_text(), timeout=4, desc="save underline")
+                    session.write(b"\x1b[B" + next_option)
+                    session.wait_for(lambda s: b"\x1b[4 q" in s.raw_bytes and "Saved" in s.full_text(), timeout=4, desc="save steady cursor")
+                    session.write(b"\x1b[B" + next_option)
+                    session.wait_for(lambda s: "简体中文" in s.full_text() and "已保存" in s.full_text(),timeout=4,desc="persist Chinese")
+                    session.write(b"\x1b")
+                    session.wait_for(lambda s: "保留这个 draft" in s.full_text() and "▸ 界面语言" not in s.full_text(),timeout=4,desc="restore draft")
+                    session.write(b"\x01\x0b")
+                    session.drain(.15)
+                else:
+                    session.write(b"\x10a" + b"\x1b[B" * 5)
+                    session.wait_for(lambda s: "▸ 输入光标" in s.full_text() and any("代码块行号" in line and "关闭" in line for line in s.full_text().splitlines()),
+                                     timeout=4, desc="line number preference after restart")
+                    assert b"\x1b[4 q" in session.screen.raw_bytes and "下划线" in session.screen.full_text()
+                    session.write(b"\x1b[B" + previous_option)
+                    session.wait_for(lambda s: b"\x1b[3 q" in s.raw_bytes and "已保存" in s.full_text(), timeout=4, desc="restore blink")
+                    session.write(b"\x1b[A" + next_option)
+                    session.wait_for(lambda s: "竖线" in s.full_text() and "已保存" in s.full_text(), timeout=4, desc="restore beam")
+                    session.write(b"\x1b[A" + previous_option)
+                    session.wait_for(lambda s: any("代码块行号" in line and "开启" in line for line in s.full_text().splitlines())
+                                     and "已保存" in s.full_text(), timeout=4, desc="restore visible line numbers")
+                    session.write(b"\x1b")
+                    session.drain(.18)
+                session.close_and_assert_clean()
+            finally:
+                if session.proc.poll() is None:
+                    session.proc.kill()
+                    session.proc.wait(timeout=4)
 
         # 2. Session 1: dark theme real 80x24 PTY verification
         pty_sess = PtySession(ws_dir, env, cols=80, rows=24)
@@ -596,11 +1507,11 @@ def main() -> int:
                 f"Permission badge missing in unified status bar at row 23: {pty_sess.screen.row_text(23)!r}"
             )
 
-            # Verify legacy semicolon SGR (;2;), zero colon SGR (:2:), Warm Obsidian dark canvas RGB, and thick block cursor (DECSCUSR 1)
+            # Verify legacy semicolon SGR (;2;), zero colon SGR (:2:), Warm Obsidian dark canvas RGB, and blinking beam (DECSCUSR 5)
             assert b";2;" in pty_sess.screen.raw_bytes, "Expected semicolon 24-bit SGR (;2;)"
             assert b"48;2;20;19;18m" in pty_sess.screen.raw_bytes, "Expected Warm Obsidian dark canvas RGB background"
             assert b":2:" not in pty_sess.screen.raw_bytes, "Forbidden colon SGR (:2:) emitted"
-            assert b"\x1b[1 q" in pty_sess.screen.raw_bytes, "Expected DECSCUSR 1 thick blinking block cursor"
+            assert b"\x1b[5 q" in pty_sess.screen.raw_bytes, "Expected DECSCUSR 5 blinking beam"
 
             # 3. @ skill & file autocomplete popup
             pty_sess.write(b"@demo")
@@ -615,9 +1526,9 @@ def main() -> int:
 
             # 3b. Slash command wrap-around navigation & `/model ` argument picker
             pty_sess.write(b"/")
-            pty_sess.wait_for(lambda s: "/model" in s.full_text(), timeout=5.0, desc="slash popup")
-            pty_sess.write(b"\x1b[A")  # Up at index 0 wraps to last command (/quit)
-            pty_sess.wait_for(lambda s: "▸ /quit" in s.full_text(), timeout=5.0, desc="slash popup wrap-around to /quit")
+            pty_sess.wait_for(lambda s: "▸ /compact" in s.full_text(), timeout=5.0, desc="classic slash popup")
+            pty_sess.write(b"\x1b[A")
+            pty_sess.wait_for(lambda s: "▸ /timeline" in s.full_text(), timeout=5.0, desc="classic slash wrap to /timeline")
             pty_sess.write(b"\x01\x0b")
             pty_sess.drain(0.05)
 
@@ -988,6 +1899,7 @@ def main() -> int:
                 pty_resume.proc.kill()
             raise
 
+        check_focus_content(tmp_root, env, port, mock_state)
         print("tui_pty_e2e.py OK: all PTY, SGR, Markdown, folding, sticky-header, and leak checks passed")
         return 0
     finally:

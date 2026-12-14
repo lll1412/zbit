@@ -3,6 +3,21 @@
 const std = @import("std");
 const vaxis = @import("vaxis");
 
+/// Static workbench copy. text returns immutable_shared literals, print
+/// returns an owned_transfer string in the caller's existing frame arena.
+pub const Language = enum {
+    zh,
+    en,
+
+    pub inline fn text(self: Language, comptime en: []const u8, comptime zh: []const u8) []const u8 {
+        return if (self == .en) en else zh;
+    }
+
+    pub fn print(self: Language, alloc: std.mem.Allocator, comptime en: []const u8, comptime zh: []const u8, args: anytype) ![]u8 {
+        return if (self == .en) alloc.print(en, args) else alloc.print(zh, args);
+    }
+};
+
 pub const ThemeMode = enum {
     /// Follows the terminal: light/dark Cyber palette picked from the OSC 11 reply, canvas left to the terminal default bg.
     system,
@@ -13,6 +28,20 @@ pub const ThemeMode = enum {
     gruvbox,
     nord,
     no_color,
+
+    /// Display labels are immutable_shared. Keys and command arguments stay canonical.
+    pub fn label(self: ThemeMode, lang: Language) []const u8 {
+        return switch (self) {
+            .system => lang.text("System", "终端默认"),
+            .dark => lang.text("Dark", "深色"),
+            .light => lang.text("Light", "浅色"),
+            .tokyonight => "Tokyo Night",
+            .catppuccin => "Catppuccin",
+            .gruvbox => "Gruvbox",
+            .nord => "Nord",
+            .no_color => lang.text("No color", "无色"),
+        };
+    }
 
     /// Parses one of the 7 user-selectable theme names (`no_color` is controlled via NO_COLOR).
     pub fn fromStr(s: []const u8) ?ThemeMode {
@@ -144,6 +173,12 @@ pub const TimelinePreset = enum(u8) {
     everything = 4,
 
     pub const all = [_]TimelinePreset{ .text_only, .quiet, .compact, .detailed, .everything };
+
+    pub fn step(self: TimelinePreset, backwards: bool, wrap: bool) TimelinePreset {
+        const i: usize = @backingInt(self);
+        if (backwards) return if (i > 0) all[i - 1] else if (wrap) all[all.len - 1] else self;
+        return if (i + 1 < all.len) all[i + 1] else if (wrap) all[0] else self;
+    }
 
     pub fn toStr(self: TimelinePreset) []const u8 {
         return switch (self) {
@@ -341,6 +376,67 @@ pub const ThemeTokens = struct {
     effort_high: vaxis.Color,
     effort_xhigh: vaxis.Color,
 
+    workbench: bool = false,
+    bg_overlay: vaxis.Color = .default,
+    bg_backdrop: vaxis.Color = .default,
+
+    /// Restore the palette's card color only inside a popup or modal.
+    pub fn forOverlay(self: ThemeTokens) ThemeTokens {
+        if (!self.workbench) return self;
+        var t = self;
+        t.bg_canvas = t.bg_overlay;
+        t.bg_surface = t.bg_overlay;
+        t.bg_card = t.bg_overlay;
+        t.bg_card_header = t.bg_overlay;
+        return t;
+    }
+
+    /// The composer and replies share the canvas. Sent prompts, selection
+    /// and changed words retain their own backgrounds.
+    pub fn forWorkbench(self: ThemeTokens) ThemeTokens {
+        var t = self;
+        t.workbench = true;
+        t.bg_overlay = self.bg_card;
+        // System has a transparent canvas. Its shadow is already derived from OSC 11.
+        t.bg_backdrop = if (self.mode == .system) self.bg_shadow else mixRgbColor(self.bg_canvas, self.bg_shadow, if (self.mode == .light) 3 else 4, 5);
+        t.bg_surface = t.bg_canvas;
+        t.bg_card = t.bg_canvas;
+        t.bg_card_header = t.bg_canvas;
+        t.bg_shadow = t.bg_canvas;
+        t.bg_diff_add = t.bg_canvas;
+        t.bg_diff_del = t.bg_canvas;
+        switch (t.mode) {
+            .dark => {
+                t.fg_secondary = vaxis.Color.rgbFromUint(0xC5BFB5);
+                t.fg_muted = vaxis.Color.rgbFromUint(0xA49D93);
+                t.bg_input = vaxis.Color.rgbFromUint(0x262421);
+                t.border = vaxis.Color.rgbFromUint(0x49443E);
+                t.accent = vaxis.Color.rgbFromUint(0xF0A371);
+                t.link = vaxis.Color.rgbFromUint(0x91B8CF);
+                t.code_keyword = vaxis.Color.rgbFromUint(0xB9A5D0);
+                t.code_number = t.fg_secondary;
+            },
+            .light => {
+                t.accent = vaxis.Color.rgbFromUint(0x9A4414);
+                t.link = vaxis.Color.rgbFromUint(0x315F87);
+                t.code_number = t.fg_secondary;
+            },
+            else => {},
+        }
+        // Status labels and actions also appear on the selected row. Keep the
+        // palette hue, adjusting only colors that are hard to read there.
+        if (t.bg_canvas == .rgb) {
+            const surfaces = [_][3]u8{ t.bg_canvas.rgb, t.bg_input.rgb, t.selection_bg.rgb, t.bg_overlay.rgb };
+            inline for (.{ "fg_secondary", "accent", "ok", "warn", "err" }) |key| {
+                @field(t, key) = clampColor(@field(t, key), &surfaces);
+            }
+            t.border_focus = t.accent;
+            t.effort_high = clampColor(t.effort_high, surfaces[0..1]);
+            t.effort_xhigh = clampColor(t.effort_xhigh, surfaces[0..1]);
+        }
+        return t;
+    }
+
     /// High-contrast monochrome style for active tabs (ivory pill on dark, obsidian pill on light).
     pub fn activeTabStyle(self: ThemeTokens) vaxis.Style {
         if (self.mode == .no_color) return .{ .reverse = true, .bold = true };
@@ -453,6 +549,16 @@ pub fn breatheColor(a: vaxis.Color, b: vaxis.Color, phase: u32, period: u32) vax
     const step: u32 = phase % period;
     const num: u32 = if (step <= half) step else (period - step);
     return mixRgbColor(a, b, num, half);
+}
+
+/// Named palettes are fixed. Do the contrast calculations once at compile
+/// time, never in the render loop or while drawing each picker swatch.
+pub fn namedWorkbenchTokens(mode: ThemeMode) ThemeTokens {
+    @setEvalBranchQuota(250_000);
+    return switch (mode) {
+        .system => unreachable,
+        inline else => |m| comptime themeTokens(m).forWorkbench(),
+    };
 }
 
 pub fn themeTokens(mode: ThemeMode) ThemeTokens {
@@ -884,7 +990,7 @@ pub fn systemTokens(light: bool, bg_rgb: ?[3]u8) ThemeTokens {
         t.bg_diff_add_word = .default;
         t.bg_diff_del_word = .default;
     }
-    const bgs = [_][3]u8{ bg, surface, card, card_header };
+    const bgs = [_][3]u8{ bg, surface, card, card_header, if (t.selection_bg == .rgb) t.selection_bg.rgb else bg };
     t.fg_primary = clampColor(t.fg_primary, &bgs);
     t.fg_secondary = clampColor(t.fg_secondary, &bgs);
     t.fg_muted = clampColor(t.fg_muted, &bgs);
@@ -1038,6 +1144,8 @@ pub const Layout = struct {
     pub const composer_gap_min_height: u16 = 10;
     pub const user_msg_fold_lines: usize = 12;
     pub const timeline_width_focused: u16 = 76;
+    pub const sidebar_min_cols: u16 = 120;
+    pub const sidebar_min_rows: u16 = 10;
     pub const timeline_width_comfortable: u16 = 104;
     pub const normal_tool_preview_lines: usize = 3;
     pub const tool_output_cap_lines: usize = 10;
@@ -1045,22 +1153,28 @@ pub const Layout = struct {
     pub const chrome_rows: u16 = top_bar_rows + composer_rows + bottom_bar_rows;
     pub const composer_margin_x: u16 = 2;
     pub const min_margin_width: u16 = 10;
-    pub const composer_prompt: []const u8 = " > ";
-    pub const composer_cont_prompt: []const u8 = " · ";
-    pub const composer_prompt_cols: usize = 3;
+    // One glyph and a space. The legacy layout also has a leading space.
+    pub fn composerPromptCols(focus_layout: bool) u16 {
+        return if (focus_layout) 2 else 3;
+    }
     pub const timeline_col_offset: u16 = 2;
     pub const panel_min_screen_height: u16 = 6;
     pub const panel_height: u16 = 18;
+    pub const focus_panel_height: u16 = 14;
+    pub const settings_width: u16 = 82;
+    // Two three-cell click targets at the right edge of a settings row.
+    pub const setting_controls_width: u16 = 6;
+    pub const settings_height: u16 = 16;
     pub const panel_border_rows: u16 = 2;
     pub const slash_popup_max_rows: usize = 6;
+    pub const completion_rows: u16 = 9;
     pub const slash_popup_min_screen_height: u16 = 6;
     pub const at_popup_max_rows: usize = 6;
     pub const at_popup_candidates_cap: usize = 512;
     pub const prompt_history_max: usize = 2048;
     pub const batch_drain_max_events: usize = 64;
-    pub const frame_interval_ns: i96 = 16 * std.time.ns_per_ms;
+    pub const frame_interval_ns: i96 = std.time.ns_per_s / 60;
     pub const frame_tick_ms: i64 = 16;
-    pub const idle_tick_ms: i64 = 128;
     pub const shimmer_tick_divisor: u8 = 7;
     pub const max_code_tokens_per_line: usize = 128;
     pub const max_inline_spans_per_line: usize = 64;
@@ -1089,7 +1203,7 @@ pub const Unicode = struct {
 
 pub const DefaultStrings = struct {
     pub const model: []const u8 = "qwen-35b";
-    pub const base_url: []const u8 = "http://127.0.0.1:8083/v1";
+    pub const base_url: []const u8 = "";
     pub const redacted_key: []const u8 = "sk-***REDACTED***";
     pub const unset_key: []const u8 = "(not set)";
 };

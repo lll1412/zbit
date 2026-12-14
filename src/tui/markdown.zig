@@ -145,7 +145,8 @@ pub fn findClosingItalicUnderscore(text: []const u8, start: usize) ?usize {
     return null;
 }
 
-pub fn parseInlineRecursive(
+fn parseInlineRecursive(
+    preview: bool,
     alloc: std.mem.Allocator,
     text: []const u8,
     inherited: InlineStyleFlags,
@@ -208,17 +209,25 @@ pub fn parseInlineRecursive(
                 if (cached_close_br == null) no_more_brackets = true;
             }
             if (cached_close_br) |close_br| {
-                if (close_br > i + 1 and close_br + 1 < text.len and text[close_br + 1] == '(' and
+                const image = i > plain_start and text[i - 1] == '!';
+                if ((image or close_br > i + 1) and close_br + 1 < text.len and text[close_br + 1] == '(' and
                     (failed_paren_br == null or failed_paren_br.? != close_br) and
                     close_br + 2 < no_more_parens_from)
                 {
                     if (std.mem.indexOfScalarPos(u8, text, close_br + 2, ')')) |close_par| {
-                        if (i > plain_start) {
-                            try spans.append(alloc, .{ .kind = plain_kind, .text = text[plain_start..i], .flags = inherited });
+                        const before = if (image) i - 1 else i;
+                        if (before > plain_start) {
+                            try spans.append(alloc, .{ .kind = plain_kind, .text = text[plain_start..before], .flags = inherited });
                         }
                         const raw_url = text[close_br + 2 .. close_par];
-                        try spans.append(alloc, .{ .kind = .link_label, .text = text[i + 1 .. close_br], .uri = raw_url, .flags = inherited });
-                        if (close_par > close_br + 2) {
+                        const label = text[i + 1 .. close_br];
+                        if (image) {
+                            // Never auto-load an image URL from assistant output.
+                            try spans.append(alloc, .{ .kind = .link_label, .text = try alloc.print("▧ {s}", .{if (label.len > 0) label else std.fs.path.basename(raw_url)}), .uri = raw_url, .flags = inherited });
+                            if (std.mem.indexOf(u8, raw_url, "://") == null and !std.fs.path.isAbsolute(raw_url))
+                                try spans.append(alloc, .{ .kind = .plain, .text = " [Alt+I]", .flags = inherited });
+                        } else try spans.append(alloc, .{ .kind = .link_label, .text = label, .uri = raw_url, .flags = inherited });
+                        if (close_par > close_br + 2 and !image) {
                             try spans.append(alloc, .{ .kind = .link_url, .text = raw_url, .uri = raw_url, .flags = inherited });
                         }
                         i = close_par + 1;
@@ -244,7 +253,7 @@ pub fn parseInlineRecursive(
                         var nf = inherited;
                         nf.bold = true;
                         nf.italic = true;
-                        try parseInlineRecursive(alloc, text[i + 3 .. close_idx], nf, depth + 1, spans);
+                        try parseInlineRecursive(false, alloc, text[i + 3 .. close_idx], nf, depth + 1, spans);
                         i = close_idx + 3;
                         plain_start = i;
                         continue;
@@ -266,7 +275,7 @@ pub fn parseInlineRecursive(
                         }
                         var nf = inherited;
                         nf.bold = true;
-                        try parseInlineRecursive(alloc, text[i + 2 .. close_idx], nf, depth + 1, spans);
+                        try parseInlineRecursive(false, alloc, text[i + 2 .. close_idx], nf, depth + 1, spans);
                         i = close_idx + 2;
                         plain_start = i;
                         continue;
@@ -285,7 +294,7 @@ pub fn parseInlineRecursive(
                         }
                         var nf = inherited;
                         nf.strike = true;
-                        try parseInlineRecursive(alloc, text[i + 2 .. close_idx], nf, depth + 1, spans);
+                        try parseInlineRecursive(false, alloc, text[i + 2 .. close_idx], nf, depth + 1, spans);
                         i = close_idx + 2;
                         plain_start = i;
                         continue;
@@ -306,7 +315,7 @@ pub fn parseInlineRecursive(
                         }
                         var nf = inherited;
                         nf.italic = true;
-                        try parseInlineRecursive(alloc, text[i + 1 .. close_idx], nf, depth + 1, spans);
+                        try parseInlineRecursive(false, alloc, text[i + 1 .. close_idx], nf, depth + 1, spans);
                         i = close_idx + 1;
                         plain_start = i;
                         continue;
@@ -324,13 +333,68 @@ pub fn parseInlineRecursive(
                     }
                     var nf = inherited;
                     nf.italic = true;
-                    try parseInlineRecursive(alloc, text[i + 1 .. close_idx], nf, depth + 1, spans);
+                    try parseInlineRecursive(false, alloc, text[i + 1 .. close_idx], nf, depth + 1, spans);
                     i = close_idx + 1;
                     plain_start = i;
                     continue;
                 } else {
                     no_more_italic_under = true;
                 }
+            }
+        }
+
+        // Only the live, unfinished line may have an opening delimiter
+        // without its closer. Style its contents in place, retaining the
+        // original bytes for normal parsing when the line is committed.
+        if (preview and depth < 4) {
+            const rest = text[i..];
+            const c = rest[0];
+            const word = i > 0 and isInlineWordByte(text[i - 1]);
+            // A partial link has no clickable URI. Show the label in its final
+            // position, and keep a long image path from flashing on screen.
+            if (c == '[' and !word) {
+                const close = std.mem.indexOfScalar(u8, rest, ']') orelse rest.len;
+                const next = @min(close + 1, rest.len);
+                if (next == rest.len or rest[next] == '(') {
+                    const image = i > plain_start and text[i - 1] == '!';
+                    const prefix = i - @as(usize, @intFromBool(image));
+                    if (prefix > plain_start) try spans.append(alloc, .{ .kind = plain_kind, .text = text[plain_start..prefix], .flags = inherited });
+                    if (image) try spans.append(alloc, .{ .kind = .plain, .text = "▧ ", .flags = inherited });
+                    if (close > 1) try spans.append(alloc, .{ .kind = .link_label, .text = rest[1..close], .flags = inherited });
+                    if (!image and next < rest.len) {
+                        try spans.append(alloc, .{ .kind = .plain, .text = " ", .flags = inherited });
+                        try spans.append(alloc, .{ .kind = .plain, .text = rest[next..], .flags = inherited });
+                    }
+                    return;
+                }
+            }
+            var flags = inherited;
+            var n: usize = 0;
+            if (c == '`') {
+                flags.code = true;
+                n = 1;
+            } else if (std.mem.startsWith(u8, rest, "***")) {
+                flags.bold = true;
+                flags.italic = true;
+                n = 3;
+            } else if (std.mem.startsWith(u8, rest, "**") or std.mem.startsWith(u8, rest, "__")) {
+                flags.bold = true;
+                n = 2;
+            } else if (std.mem.startsWith(u8, rest, "~~")) {
+                flags.strike = true;
+                n = 2;
+            } else if ((c == '*' or c == '_') and !word and (rest.len == 1 or rest[1] != ' ')) {
+                flags.italic = true;
+                n = 1;
+            }
+            if (n != 0) {
+                if (i > plain_start) try spans.append(alloc, .{ .kind = plain_kind, .text = text[plain_start..i], .flags = inherited });
+                var body = rest[n..];
+                if (n > 1 and body.len > 0 and body[body.len - 1] == c) body = body[0 .. body.len - 1];
+                if (flags.code) {
+                    if (body.len > 0) try spans.append(alloc, .{ .kind = .code, .text = body, .flags = flags });
+                } else try parseInlineRecursive(true, alloc, body, flags, depth + 1, spans);
+                return;
             }
         }
 
@@ -343,10 +407,18 @@ pub fn parseInlineRecursive(
     }
 }
 
+/// Preview spans borrow their text from the current tail arena (borrowed_in_cb).
+pub fn previewInlineMarkdown(alloc: std.mem.Allocator, text: []const u8) ![]InlineSpan {
+    var spans: std.ArrayList(InlineSpan) = .empty;
+    errdefer spans.deinit(alloc);
+    try parseInlineRecursive(true, alloc, text, .{}, 0, &spans);
+    return spans.toOwnedSlice(alloc);
+}
+
 pub fn parseInlineMarkdown(alloc: std.mem.Allocator, text: []const u8) ![]InlineSpan {
     var spans: std.ArrayList(InlineSpan) = .empty;
     errdefer spans.deinit(alloc);
-    try parseInlineRecursive(alloc, text, .{}, 0, &spans);
+    try parseInlineRecursive(false, alloc, text, .{}, 0, &spans);
     return spans.toOwnedSlice(alloc);
 }
 
@@ -465,6 +537,10 @@ pub const RenderedLine = struct {
     cancelled: bool = false,
     display_json: []u8 = &.{}, // raw protocol `display` object (diff/todo); owned when len > 0
 
+    pub fn hasReviewDiff(self: *const RenderedLine) bool {
+        return self.kind == .tool_ok and self.display_json.len > 0 and (self.diff_added != null or self.diff_removed != null);
+    }
+
     pub fn langSlice(self: *const RenderedLine) []const u8 {
         return self.fence_lang[0..self.fence_lang_len];
     }
@@ -518,6 +594,53 @@ pub const CodeToken = struct {
     text: []const u8, // borrowed from input line
 };
 
+/// One user turn may include several model calls. Keep its snapshot separate
+/// from the transcript text so rendering a rate never invalidates wrapped rows.
+pub const TurnMetrics = struct {
+    tracked: bool = false,
+    prompt: u64 = 0,
+    window: u32 = 0,
+    prompt_estimated: bool = false,
+    cache_inputs: u64 = 0,
+    cache_hits: u64 = 0,
+    output: u64 = 0,
+    output_estimated: bool = false,
+    timed_tokens: u64 = 0,
+    started_ms: ?i64 = null,
+    first_delta_ms: ?u64 = null,
+    tool_ms: ?u64 = null,
+    reasoning: ?u64 = null,
+    decode_seconds: f64 = 0,
+    last_rate: u32 = 0,
+    live_rate: u32 = 0,
+    rate_estimated: bool = false,
+
+    pub fn rate(self: TurnMetrics) u32 {
+        if (self.live_rate > 0) return self.live_rate;
+        if (self.decode_seconds <= 0) return self.last_rate;
+        return @intFromFloat(@round(@as(f64, @floatFromInt(self.timed_tokens)) / self.decode_seconds));
+    }
+
+    pub fn record(self: *TurnMetrics, prompt: u64, window: u32, estimated_prompt: bool, hits: ?u64, output: u64, estimated_output: bool, speed: u32) void {
+        self.tracked = true;
+        self.live_rate = 0;
+        self.prompt = prompt;
+        self.window = window;
+        self.prompt_estimated = estimated_prompt;
+        if (hits) |n| {
+            self.cache_inputs +|= prompt;
+            self.cache_hits +|= @min(prompt, n);
+        }
+        self.output +|= output;
+        self.output_estimated = self.output_estimated or estimated_output;
+        self.last_rate = speed;
+        if (speed > 0 and output > 0) {
+            self.timed_tokens +|= output;
+            self.decode_seconds += @as(f64, @floatFromInt(output)) / @as(f64, @floatFromInt(speed));
+        }
+    }
+};
+
 pub const MarkdownStreamState = struct {
     in_code_fence: bool = false,
     fence_lang: [32]u8 = @splat(0),
@@ -536,6 +659,7 @@ pub const MarkdownStreamState = struct {
     line_buf: std.ArrayList(u8) = .empty,
     lines: std.ArrayList(RenderedLine) = .empty,
     turn_starts: TurnIndex = .empty,
+    turn_metrics: std.ArrayList(TurnMetrics) = .empty,
     turn_ids: std.ArrayList(u64) = .empty,
     next_turn_id_hint: u64 = 1,
     active_tools: std.ArrayList(ActiveToolEntry) = .empty,
@@ -602,6 +726,7 @@ pub const MarkdownStreamState = struct {
         }
         self.lines.deinit(alloc);
         self.turn_starts.deinit(alloc);
+        self.turn_metrics.deinit(alloc);
         self.turn_ids.deinit(alloc);
         self.active_tools.deinit(alloc);
         var map_it = self.active_tool_map.keyIterator();
@@ -619,6 +744,7 @@ pub const MarkdownStreamState = struct {
         }
         self.lines.clearRetainingCapacity();
         self.turn_starts.clearRetainingCapacity();
+        self.turn_metrics.clearRetainingCapacity();
         self.turn_ids.clearRetainingCapacity();
         self.next_turn_id_hint = 1;
         self.active_tools.clearRetainingCapacity();
@@ -679,6 +805,7 @@ pub const MarkdownStreamState = struct {
         while (self.turn_starts.items.len > 0 and self.turn_starts.items[self.turn_starts.items.len - 1] >= line_mark) {
             _ = self.turn_starts.pop();
         }
+        self.turn_metrics.shrinkRetainingCapacity(self.turn_starts.items.len);
         if (self.turn_ids.items.len > self.turn_starts.items.len) {
             self.turn_ids.shrinkRetainingCapacity(self.turn_starts.items.len);
         }
@@ -687,6 +814,11 @@ pub const MarkdownStreamState = struct {
         self.content_generation +%= 1;
         self.committed_generation +%= 1;
         self.prefix_generation +%= 1;
+    }
+
+    pub fn currentMetrics(self: *MarkdownStreamState) ?*TurnMetrics {
+        if (self.turn_metrics.items.len == 0) return null;
+        return &self.turn_metrics.items[self.turn_metrics.items.len - 1];
     }
 
     pub fn currentMs(self: *const MarkdownStreamState) i64 {
@@ -1141,6 +1273,7 @@ pub const MarkdownStreamState = struct {
 
         try self.lines.ensureUnusedCapacity(alloc, old_line_count);
         try self.turn_starts.ensureUnusedCapacity(alloc, old_turn_count);
+        try self.turn_metrics.ensureUnusedCapacity(alloc, old_turn_count);
         try self.turn_ids.ensureUnusedCapacity(alloc, old_tid_count);
         try self.thinking_segments.ensureUnusedCapacity(alloc, old_seg_count);
 
@@ -1182,6 +1315,9 @@ pub const MarkdownStreamState = struct {
         // Prepend turn_starts
         if (old_turn_count > 0) {
             const prev_ts_len = self.turn_starts.items.len;
+            self.turn_metrics.items.len += old_turn_count;
+            std.mem.copyBackwards(TurnMetrics, self.turn_metrics.items[old_turn_count..], self.turn_metrics.items[0..prev_ts_len]);
+            @memcpy(self.turn_metrics.items[0..old_turn_count], older.turn_metrics.items);
             self.turn_starts.items.len = prev_ts_len + old_turn_count;
             if (prev_ts_len > 0) {
                 std.mem.copyBackwards(usize, self.turn_starts.items[old_turn_count..], self.turn_starts.items[0..prev_ts_len]);
@@ -1238,6 +1374,7 @@ pub const MarkdownStreamState = struct {
             @max(@as(u64, @intCast(self.turn_count + 1)), self.next_turn_id_hint);
         try self.turn_starts.ensureUnusedCapacity(alloc, 1);
         try self.turn_ids.ensureUnusedCapacity(alloc, 1);
+        try self.turn_metrics.ensureUnusedCapacity(alloc, 1);
         self.turn_count += 1;
         if (self.lines.items.len > 0) {
             _ = try self.appendLineWithId(alloc, .{ .kind = .paragraph, .text = try alloc.dupe(u8, "") });
@@ -1247,9 +1384,11 @@ pub const MarkdownStreamState = struct {
         const prev_turns_len = self.turn_starts.items.len;
         self.turn_starts.appendAssumeCapacity(self.last_turn_start_li);
         self.turn_ids.appendAssumeCapacity(resolved_tid);
+        self.turn_metrics.appendAssumeCapacity(.{});
         errdefer {
             if (self.turn_starts.items.len > prev_turns_len) _ = self.turn_starts.pop();
             if (self.turn_ids.items.len > prev_turns_len) _ = self.turn_ids.pop();
+            if (self.turn_metrics.items.len > prev_turns_len) _ = self.turn_metrics.pop();
         }
         self.noteSeenTurnId(resolved_tid);
         const clean = try sanitizeTerminalText(alloc, text);
@@ -1766,17 +1905,19 @@ pub fn formatThinkingHeader(
     streaming_only: bool,
     live_thought: []const u8,
 ) ![]const u8 {
-    return formatThinkingHeaderBounded(alloc, stats, folded, streaming_only, live_thought, default_live_summary_cols);
+    return formatThinkingHeaderBounded(.en, alloc, stats, folded, streaming_only, live_thought, default_live_summary_cols, false);
 }
 
 /// Bounded variant of `formatThinkingHeader`: scans at most `max_summary_cols` display columns of `live_thought`.
 pub fn formatThinkingHeaderBounded(
+    lang: theme.Language,
     alloc: std.mem.Allocator,
     stats: ActivityRunStats,
     folded: bool,
     streaming_only: bool,
     live_thought: []const u8,
     max_summary_cols: usize,
+    focus: bool,
 ) ![]const u8 {
     var dur_buf: [32]u8 = undefined;
     const dur_str = formatDurationCompact(&dur_buf, stats.think_dur_ms);
@@ -1793,11 +1934,14 @@ pub fn formatThinkingHeaderBounded(
             const bounded = boundSummaryForHeader(live_thought, max_summary_cols);
             if (bounded.slice.len > 0 or bounded.ellipsis) {
                 const suffix: []const u8 = if (bounded.ellipsis) "…" else "";
+                if (focus) return lang.print(alloc, "{s}◐ ◇ Thinking · {s} — {s}{s}", "{s}◐ ◇ 思考中 · {s} — {s}{s}", .{ marker, dur_str, bounded.slice, suffix });
                 return alloc.print("{s}◐ Thinking · {s} — {s}{s}", .{ marker, dur_str, bounded.slice, suffix });
             }
         }
+        if (focus) return lang.print(alloc, "{s}◐ ◇ Thinking · {s}", "{s}◐ ◇ 思考中 · {s}", .{ marker, dur_str });
         return alloc.print("{s}◐ Thinking · {s}", .{ marker, dur_str });
     }
+    if (focus) return if (stats.has_thinking) lang.print(alloc, "{s}◇ Thought · {s} · {s}", "{s}◇ 思考完成 · {s} · {s}", .{ marker, dur_str, tok_str }) else lang.print(alloc, "{s}◇ Thought", "{s}◇ 思考", .{marker});
     if (stats.has_thinking) return alloc.print("{s}◇ Thought · {s} · {s}", .{ marker, dur_str, tok_str });
     return alloc.print("{s}◇ Thought", .{marker});
 }
@@ -1808,6 +1952,37 @@ pub fn brailleSpinner(phase: u32) []const u8 {
     return braille_spinner_frames[phase % braille_spinner_frames.len];
 }
 
+pub const Action = struct { icon: []const u8, label: []const u8 };
+pub fn thinking(lang: theme.Language) Action {
+    return .{ .icon = "◇", .label = lang.text("Thinking", "思考中") };
+}
+
+/// The name is borrowed for this call. Custom tool identifiers remain verbatim.
+pub fn toolAction(lang: theme.Language, name: []const u8) Action {
+    const labels = .{
+        .{ "bash", lang.text("Run", "执行命令") },
+        .{ "shell", lang.text("Run", "执行命令") },
+        .{ "job", lang.text("Jobs", "后台任务") },
+        .{ "read", lang.text("Read", "读取文件") },
+        .{ "edit", lang.text("Edit", "修改文件") },
+        .{ "write", lang.text("Write", "写入文件") },
+        .{ "grep", lang.text("Grep", "搜索内容") },
+        .{ "find", lang.text("Find", "查找文件") },
+        .{ "glob", lang.text("Glob", "匹配路径") },
+        .{ "search", lang.text("Search", "搜索") },
+        .{ "todo", lang.text("Plan", "更新计划") },
+        .{ "ls", lang.text("List", "列出目录") },
+        .{ "ask", lang.text("Ask", "提问") },
+        .{ "question", lang.text("Ask", "提问") },
+        .{ "web_fetch", lang.text("Fetch", "读取网页") },
+        .{ "web_search", lang.text("Web search", "搜索网页") },
+        .{ "task", lang.text("Task", "执行任务") },
+    };
+    const icon = toolSemanticIcon(name);
+    inline for (labels) |pair| if (std.mem.eql(u8, name, pair[0])) return .{ .icon = icon, .label = pair[1] };
+    return .{ .icon = icon, .label = name };
+}
+
 pub fn toolSemanticIcon(name: []const u8) []const u8 {
     if (std.mem.eql(u8, name, "bash") or std.mem.eql(u8, name, "shell") or std.mem.eql(u8, name, "job")) return "⌘";
     if (std.mem.eql(u8, name, "read")) return "▤";
@@ -1815,6 +1990,9 @@ pub fn toolSemanticIcon(name: []const u8) []const u8 {
     if (std.mem.eql(u8, name, "write")) return "✚";
     if (std.mem.eql(u8, name, "grep") or std.mem.eql(u8, name, "find") or std.mem.eql(u8, name, "glob") or std.mem.eql(u8, name, "search")) return "⌕";
     if (std.mem.eql(u8, name, "todo")) return "☑";
+    if (std.mem.eql(u8, name, "ls")) return "▥";
+    if (std.mem.eql(u8, name, "ask") or std.mem.eql(u8, name, "question")) return "?";
+    if (std.mem.startsWith(u8, name, "web_")) return "◎";
     return "⚙";
 }
 
@@ -2066,12 +2244,28 @@ test "parseInlineRecursive handles massive unclosed brackets and formatThinkingH
     const huge = try a.alloc(u8, 8192);
     defer a.free(huge);
     @memset(huge, 'x');
-    const hdr = try formatThinkingHeaderBounded(a, .{
+    const hdr = try formatThinkingHeaderBounded(.en, a, .{
         .has_thinking = true,
         .any_think_active = true,
         .think_dur_ms = 1200,
-    }, true, false, huge, 20);
+    }, true, false, huge, 20, false);
     defer a.free(hdr);
     try std.testing.expect(utf8DisplayWidth(hdr) <= 45);
     try std.testing.expect(std.mem.endsWith(u8, hdr, "…"));
+}
+
+test "paging older history never reassigns a live turn's decode metrics" {
+    const a = std.testing.allocator;
+    var current: MarkdownStreamState = .{};
+    defer current.deinit(a);
+    var older: MarkdownStreamState = .{};
+    defer older.deinit(a);
+    try current.appendUserMessage(a, "latest");
+    current.currentMetrics().?.record(1280, 131072, false, 1024, 320, false, 222);
+    try older.appendUserMessage(a, "old 1");
+    try older.appendUserMessage(a, "old 2");
+    try current.prependFrom(a, &older);
+    try std.testing.expectEqual(@as(usize, 3), current.turn_metrics.items.len);
+    try std.testing.expect(!current.turn_metrics.items[0].tracked);
+    try std.testing.expectEqual(@as(u32, 222), current.currentMetrics().?.rate());
 }

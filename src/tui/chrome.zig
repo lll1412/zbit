@@ -16,7 +16,9 @@ const truncateUtf8ToWidth = theme.truncateUtf8ToWidth;
 // ════════════════ Pill row (todo progress + queue count) ════════════════
 
 pub fn hasPill(state: *const TuiAppState) bool {
-    return state.queue.items.items.len > 0 or state.chrome.todos.items.len > 0;
+    if (state.queue.items.items.len > 0) return true;
+    if (state.focus_layout) return state.chrome.todoDone() < state.chrome.todos.items.len;
+    return state.chrome.todos.items.len > 0;
 }
 
 pub const PillPlan = struct {
@@ -31,12 +33,15 @@ pub const PillPlan = struct {
 /// queue ` ⧗ N queued · Ctrl+Q ` → ` ⧗ N queued ` → ` ⧗ N ` → hidden; todo item text is truncated, then ` ☑ d/t ` stays.
 /// Returned slices are allocated in `fa` (frame arena).
 pub fn planPill(fa: std.mem.Allocator, width: u16, todo_done: usize, todo_total: usize, current: ?[]const u8, queued: usize) !PillPlan {
+    return planPillFor(false, fa, width, todo_done, todo_total, current, queued);
+}
+fn planPillFor(focus: bool, fa: std.mem.Allocator, width: u16, todo_done: usize, todo_total: usize, current: ?[]const u8, queued: usize) !PillPlan {
     const w: usize = width;
     const badge: []const u8 = if (todo_total > 0) try fa.print(" ☑ {d}/{d} ", .{ todo_done, todo_total }) else "";
     const badge_w = utf8DisplayWidth(badge);
     const rights = [_][]const u8{
-        if (queued > 0) try fa.print(" ⧗ {d} queued · Ctrl+Q ", .{queued}) else "",
-        if (queued > 0) try fa.print(" ⧗ {d} queued ", .{queued}) else "",
+        if (queued > 0 and focus) try fa.print(" ⧗ 待发 {d} · Ctrl+Q ", .{queued}) else if (queued > 0) try fa.print(" ⧗ {d} queued · Ctrl+Q ", .{queued}) else "",
+        if (queued > 0 and focus) try fa.print(" ⧗ 待发 {d} ", .{queued}) else if (queued > 0) try fa.print(" ⧗ {d} queued ", .{queued}) else "",
         if (queued > 0) try fa.print(" ⧗ {d} ", .{queued}) else "",
         "",
     };
@@ -77,11 +82,12 @@ pub fn planPill(fa: std.mem.Allocator, width: u16, todo_done: usize, todo_total:
 pub fn renderPill(fa: std.mem.Allocator, strip_win: vaxis.Window, tokens: ThemeTokens, state: *const TuiAppState) !void {
     const done = state.chrome.todoDone();
     const total = state.chrome.todos.items.len;
-    const plan = try planPill(
+    const plan = try planPillFor(
+        state.language() == .zh,
         fa,
         strip_win.width,
         done,
-        total,
+        if (state.focus_layout and done == total) 0 else total,
         state.chrome.todoCurrent(),
         state.queue.items.items.len,
     );
@@ -99,9 +105,11 @@ pub fn renderPill(fa: std.mem.Allocator, strip_win: vaxis.Window, tokens: ThemeT
             };
         _ = strip_win.printSegment(.{ .text = plan.left_badge, .style = badge_st }, .{});
         if (plan.left_task.len > 0) {
-            const task_col: u16 = @intCast(utf8DisplayWidth(plan.left_badge));
+            const reserve: usize = if (state.focus_layout and strip_win.width >= 48) 11 else 0;
+            const task_col: u16 = @intCast(@max(reserve, utf8DisplayWidth(plan.left_badge)));
+            const task_end = if (plan.right.len > 0) plan.right_col -| 1 else strip_win.width;
             _ = strip_win.printSegment(.{
-                .text = plan.left_task,
+                .text = try truncateUtf8ToWidth(fa, plan.left_task, task_end -| task_col),
                 .style = .{ .fg = tokens.fg_secondary, .bg = tokens.bg_canvas },
             }, .{ .col_offset = task_col });
         }
@@ -117,13 +125,14 @@ pub fn renderPill(fa: std.mem.Allocator, strip_win: vaxis.Window, tokens: ThemeT
 
 // ════════════════ Plan section (Ctrl+P status tab) ════════════════
 
-/// Returns `status_lines` prefixed by a `── Plan ──` section when a todo list exists.
+/// Keep runtime rows anchored in focus mode by listing the plan below them.
 /// `status_lines` is borrowed_in_cb; the returned slice and its text live in `fa`.
 pub fn withPlan(fa: std.mem.Allocator, state: *const TuiAppState, status_lines: []const []const u8) ![]const []const u8 {
     const todos = state.chrome.todos.items;
     if (todos.len == 0) return status_lines;
     var out: std.ArrayList([]const u8) = .empty;
-    try out.append(fa, try fa.print("  ── Plan ({d}/{d}) ──", .{ state.chrome.todoDone(), todos.len }));
+    if (state.focus_layout) try out.appendSlice(fa, status_lines);
+    try out.append(fa, if (state.language() == .zh) try fa.print("  ── 计划 ({d}/{d}) ──", .{ state.chrome.todoDone(), todos.len }) else try fa.print("  ── Plan ({d}/{d}) ──", .{ state.chrome.todoDone(), todos.len }));
     for (todos) |it| {
         const mark: []const u8 = switch (it.status) {
             .done => "☑",
@@ -132,7 +141,7 @@ pub fn withPlan(fa: std.mem.Allocator, state: *const TuiAppState, status_lines: 
         };
         try out.append(fa, try fa.print("  {s} {s}", .{ mark, it.text }));
     }
-    try out.appendSlice(fa, status_lines);
+    if (!state.focus_layout) try out.appendSlice(fa, status_lines);
     return out.items;
 }
 
@@ -195,7 +204,8 @@ const ZBIT_LOGO = [5][]const u8{
 };
 const zbit_logo_cols: usize = 28;
 
-fn tailTruncate(fa: std.mem.Allocator, s: []const u8, max_cols: usize) ![]const u8 {
+/// Input borrowed_in_cb. The result borrows it or lives in the frame arena.
+pub fn tailTruncate(fa: std.mem.Allocator, s: []const u8, max_cols: usize) ![]const u8 {
     var rem_w = utf8DisplayWidth(s);
     if (rem_w <= max_cols) return s;
     if (max_cols == 0) return "";
@@ -590,6 +600,15 @@ fn renderStackedCard(
     if (div_row + 2 < max_r and key_rows >= 3) renderKeyChipsLine(card, div_row + 2, x0, inner_w, &chips2, tokens);
 }
 
+/// Center the original welcome wordmark above the workbench composer.
+pub fn renderHomeLogo(win: vaxis.Window, tokens: ThemeTokens, y: u16) void {
+    if (win.width < zbit_logo_cols or win.height -| y < ZBIT_LOGO.len) return;
+    const x = (win.width - @as(u16, zbit_logo_cols)) / 2;
+    for (ZBIT_LOGO, 0..) |line, i| {
+        drawGradientLine(win, y + @as(u16, @intCast(i)), x, line, zbit_logo_cols, tokens);
+    }
+}
+
 /// Draws the centered Cold Cyber welcome block into `body` (bounded by `x0 .. x0 + card_w`).
 pub fn renderWelcome(fa: std.mem.Allocator, body: vaxis.Window, tokens: ThemeTokens, state: *const TuiAppState, x0: u16, card_w: u16, sidebar_visible: bool) !void {
     _ = sidebar_visible;
@@ -823,6 +842,8 @@ test "composerPlaceholder preserves / and @ cue at 36 cols and narrowStatusCue p
 // ════════════════ Terminal exit summary card ════════════════
 
 pub const ExitSummary = struct {
+    focus_layout: bool = false,
+    language: theme.Language = .zh,
     enabled: bool = true,
     no_color: bool = false,
     cols: u16 = 80,
@@ -848,6 +869,7 @@ pub const ExitSummary = struct {
     total_cached_tokens: u64 = 0,
     total_completion_tokens: u64 = 0,
     kv_hit_pct: u8 = 0,
+    cache_known: bool = true,
     ctx_pct: u8 = 0,
     modified_files_count: usize = 0,
     modified_added: u32 = 0,
@@ -1076,7 +1098,8 @@ fn writeGradientLogoRow(writer: *std.Io.Writer, row_text: []const u8, use_color:
 
 fn writeExitLabel(writer: *std.Io.Writer, use_color: bool, tokens: ThemeTokens, label: []const u8) !void {
     try writeFgSgr(writer, use_color, tokens.fg_muted, false);
-    try writer.print("{s:<9}", .{label});
+    try writer.writeAll(label);
+    try writer.splatByteAll(' ', 9 -| utf8DisplayWidth(label));
     try writeResetSgr(writer, use_color);
 }
 
@@ -1120,7 +1143,7 @@ pub fn formatExitSummary(writer: *std.Io.Writer, summary: *const ExitSummary) !v
         try writeResetSgr(writer, use_color);
         try writer.writeByte(' ');
         try writeFgSgr(writer, use_color, tokens.fg_muted, false);
-        try writer.print("v{s} · exited (no messages sent)", .{ver_str});
+        if (summary.focus_layout and summary.language == .zh) try writer.print("v{s} · 未发送消息，已退出", .{ver_str}) else try writer.print("v{s} · exited (no messages sent)", .{ver_str});
         try writeResetSgr(writer, use_color);
         try writer.writeByte('\n');
         return;
@@ -1129,10 +1152,12 @@ pub fn formatExitSummary(writer: *std.Io.Writer, summary: *const ExitSummary) !v
     var in_tok_buf: [24]u8 = undefined;
     var out_tok_buf: [24]u8 = undefined;
     var dur_buf: [32]u8 = undefined;
+    var kv_buf: [8]u8 = undefined;
+    const kv = if (summary.cache_known) try std.fmt.bufPrint(&kv_buf, "{d}%", .{summary.kv_hit_pct}) else "—";
     const in_str = formatCompactTokens(&in_tok_buf, summary.total_prompt_tokens);
     const out_str = formatCompactTokens(&out_tok_buf, summary.total_completion_tokens);
     const dur_str = formatCompactDuration(&dur_buf, summary.duration_ms);
-    const turn_noun: []const u8 = if (summary.turns == 1) "turn" else "turns";
+    const turn_noun: []const u8 = if (summary.focus_layout and summary.language == .zh) "轮" else if (summary.turns == 1) "turn" else "turns";
 
     const wide = summary.cols >= 72;
     const right_budget: usize = if (wide) @max(@as(usize, 32), @as(usize, summary.cols) -| 33) else @max(@as(usize, 24), @as(usize, summary.cols) -| 13);
@@ -1163,7 +1188,7 @@ pub fn formatExitSummary(writer: *std.Io.Writer, summary: *const ExitSummary) !v
         try writer.writeAll("  ");
         try writeGradientLogoRow(writer, ZBIT_LOGO[1], use_color, tokens);
         try writer.writeAll("   ");
-        try writeExitLabel(writer, use_color, tokens, "Session");
+        try writeExitLabel(writer, use_color, tokens, if (summary.focus_layout and summary.language == .zh) "会话" else "Session");
         if (sid_str.len > 0) {
             try writeFgSgr(writer, use_color, tokens.fg_primary, false);
             try writer.writeAll(sid_str);
@@ -1186,7 +1211,7 @@ pub fn formatExitSummary(writer: *std.Io.Writer, summary: *const ExitSummary) !v
             try writeResetSgr(writer, use_color);
         } else {
             try writeFgSgr(writer, use_color, tokens.fg_muted, false);
-            try writer.writeAll("(ephemeral)");
+            try writer.writeAll(if (summary.focus_layout and summary.language == .zh) "（临时会话）" else "(ephemeral)");
             try writeResetSgr(writer, use_color);
         }
         try writer.writeByte('\n');
@@ -1195,7 +1220,7 @@ pub fn formatExitSummary(writer: *std.Io.Writer, summary: *const ExitSummary) !v
         try writer.writeAll("  ");
         try writeGradientLogoRow(writer, ZBIT_LOGO[2], use_color, tokens);
         try writer.writeAll("   ");
-        try writeExitLabel(writer, use_color, tokens, "Model");
+        try writeExitLabel(writer, use_color, tokens, if (summary.focus_layout and summary.language == .zh) "模型" else "Model");
         {
             var m_trunc_buf: [200]u8 = undefined;
             const tail_meta_reserve: usize = 22;
@@ -1213,12 +1238,23 @@ pub fn formatExitSummary(writer: *std.Io.Writer, summary: *const ExitSummary) !v
         try writer.writeAll("  ");
         try writeGradientLogoRow(writer, ZBIT_LOGO[3], use_color, tokens);
         try writer.writeAll("   ");
-        try writeExitLabel(writer, use_color, tokens, "Usage");
-        if (summary.total_prompt_tokens > 0 or summary.total_completion_tokens > 0) {
+        try writeExitLabel(writer, use_color, tokens, if (summary.focus_layout and summary.language == .zh) "用量" else "Usage");
+        const has_usage = summary.total_prompt_tokens > 0 or summary.total_completion_tokens > 0;
+        if (summary.focus_layout and has_usage) {
+            var usage_buf: [96]u8 = undefined;
+            const usage = if (summary.language == .en) try std.fmt.bufPrint(&usage_buf, "{s} in · {s} out · KV {s} · ctx {d}%", .{ in_str, out_str, kv, summary.ctx_pct }) else try std.fmt.bufPrint(&usage_buf, "输入 {s} · 输出 {s} · 命中 {s} · 上下文 {d}%", .{ in_str, out_str, kv, summary.ctx_pct });
+            try writeFgSgr(writer, use_color, tokens.fg_primary, false);
+            if (utf8DisplayWidth(usage) <= right_budget -| 9) {
+                try writer.writeAll(usage);
+            } else {
+                if (summary.language == .en) try writer.print("↓{s} ↑{s} KV{s} ctx{d}%", .{ in_str, out_str, kv, summary.ctx_pct }) else try writer.print("↓{s} ↑{s} 命中{s} 窗{d}%", .{ in_str, out_str, kv, summary.ctx_pct });
+            }
+            try writeResetSgr(writer, use_color);
+        } else if (has_usage) {
             try writeFgSgr(writer, use_color, tokens.fg_primary, false);
             try writer.print("{s} in", .{in_str});
             try writeFgSgr(writer, use_color, tokens.fg_muted, false);
-            try writer.print(" ({d}% KV cache)", .{summary.kv_hit_pct});
+            try writer.print(" ({s} KV cache)", .{kv});
             try writeFgSgr(writer, use_color, tokens.fg_primary, false);
             try writer.print(" · {s} out", .{out_str});
             try writeFgSgr(writer, use_color, tokens.fg_muted, false);
@@ -1240,9 +1276,9 @@ pub fn formatExitSummary(writer: *std.Io.Writer, summary: *const ExitSummary) !v
         try writeGradientLogoRow(writer, ZBIT_LOGO[4], use_color, tokens);
         if (summary.modified_files_count > 0) {
             try writer.writeAll("   ");
-            try writeExitLabel(writer, use_color, tokens, "Files");
+            try writeExitLabel(writer, use_color, tokens, if (summary.focus_layout and summary.language == .zh) "文件" else "Files");
             try writeFgSgr(writer, use_color, tokens.fg_primary, false);
-            try writer.print("{d} modified (", .{summary.modified_files_count});
+            if (summary.focus_layout and summary.language == .zh) try writer.print("已修改 {d} 个文件 (", .{summary.modified_files_count}) else try writer.print("{d} modified (", .{summary.modified_files_count});
             try writeFgSgr(writer, use_color, tokens.ok, false);
             try writer.print("+{d}", .{summary.modified_added});
             try writeResetSgr(writer, use_color);
@@ -1270,7 +1306,7 @@ pub fn formatExitSummary(writer: *std.Io.Writer, summary: *const ExitSummary) !v
         try writer.writeByte('\n');
 
         try writer.writeAll("  ");
-        try writeExitLabel(writer, use_color, tokens, "Session");
+        try writeExitLabel(writer, use_color, tokens, if (summary.focus_layout and summary.language == .zh) "会话" else "Session");
         if (sid_str.len > 0) {
             var s_trunc_buf: [132]u8 = undefined;
             const s_disp = truncateSliceToCols(sid_str, right_budget, &s_trunc_buf);
@@ -1279,13 +1315,13 @@ pub fn formatExitSummary(writer: *std.Io.Writer, summary: *const ExitSummary) !v
             try writeResetSgr(writer, use_color);
         } else {
             try writeFgSgr(writer, use_color, tokens.fg_muted, false);
-            try writer.writeAll("(ephemeral)");
+            try writer.writeAll(if (summary.focus_layout and summary.language == .zh) "（临时会话）" else "(ephemeral)");
             try writeResetSgr(writer, use_color);
         }
         try writer.writeByte('\n');
 
         try writer.writeAll("  ");
-        try writeExitLabel(writer, use_color, tokens, "Model");
+        try writeExitLabel(writer, use_color, tokens, if (summary.focus_layout and summary.language == .zh) "模型" else "Model");
         {
             var m_trunc_buf: [200]u8 = undefined;
             const m_disp = truncateSliceToCols(model_full, @max(@as(usize, 10), right_budget -| 16), &m_trunc_buf);
@@ -1296,10 +1332,10 @@ pub fn formatExitSummary(writer: *std.Io.Writer, summary: *const ExitSummary) !v
         try writer.writeByte('\n');
 
         try writer.writeAll("  ");
-        try writeExitLabel(writer, use_color, tokens, "Usage");
+        try writeExitLabel(writer, use_color, tokens, if (summary.focus_layout and summary.language == .zh) "用量" else "Usage");
         if (summary.total_prompt_tokens > 0 or summary.total_completion_tokens > 0) {
             try writeFgSgr(writer, use_color, tokens.fg_primary, false);
-            try writer.print("{s} in ({d}% cache) · {s} out · ctx {d}%", .{ in_str, summary.kv_hit_pct, out_str, summary.ctx_pct });
+            if (summary.focus_layout and summary.language == .zh) try writer.print("↓{s} 命中{s} ↑{s} 窗{d}%", .{ in_str, kv, out_str, summary.ctx_pct }) else try writer.print("{s} in ({s} cache) · {s} out · ctx {d}%", .{ in_str, kv, out_str, summary.ctx_pct });
             try writeResetSgr(writer, use_color);
         } else {
             try writeFgSgr(writer, use_color, tokens.fg_muted, false);
@@ -1310,9 +1346,9 @@ pub fn formatExitSummary(writer: *std.Io.Writer, summary: *const ExitSummary) !v
 
         if (summary.modified_files_count > 0) {
             try writer.writeAll("  ");
-            try writeExitLabel(writer, use_color, tokens, "Files");
+            try writeExitLabel(writer, use_color, tokens, if (summary.focus_layout and summary.language == .zh) "文件" else "Files");
             try writeFgSgr(writer, use_color, tokens.fg_primary, false);
-            try writer.print("{d} modified (", .{summary.modified_files_count});
+            if (summary.focus_layout and summary.language == .zh) try writer.print("已修改 {d} 个文件 (", .{summary.modified_files_count}) else try writer.print("{d} modified (", .{summary.modified_files_count});
             try writeFgSgr(writer, use_color, tokens.ok, false);
             try writer.print("+{d}", .{summary.modified_added});
             try writeResetSgr(writer, use_color);
@@ -1329,13 +1365,13 @@ pub fn formatExitSummary(writer: *std.Io.Writer, summary: *const ExitSummary) !v
     if (summary.session_saved and sid_str.len > 0) {
         try writer.writeAll("\n  ");
         try writeFgSgr(writer, use_color, tokens.fg_muted, false);
-        try writer.writeAll("Resume: ");
+        try writer.writeAll(if (summary.focus_layout and summary.language == .zh) "恢复会话  " else "Resume: ");
         try writeFgSgr(writer, use_color, tokens.accent, true);
         try writer.print("zbit --resume {s}", .{sid_str});
         try writeResetSgr(writer, use_color);
         if (summary.cols >= 68) {
             try writeFgSgr(writer, use_color, tokens.fg_muted, false);
-            try writer.writeAll("  (or zbit -c for latest)");
+            try writer.writeAll(if (summary.focus_layout and summary.language == .zh) "  （最近会话用 zbit -c）" else "  (or zbit -c for latest)");
             try writeResetSgr(writer, use_color);
         }
         try writer.writeByte('\n');

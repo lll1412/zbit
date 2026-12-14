@@ -18,7 +18,7 @@ pub fn initConnPool(l0: std.mem.Allocator, io: std.Io) !ConnPoolAlias {
 pub const SendPart = union(enum) {
     raw_json: []const u8, // immutable_shared（L1 预序列化 JSON 片段）
     escaped_text: []const u8,
-    attachment_blob: u64, // 宿主签发 AttachmentId（禁止直接传路径）
+    attachment_blob: struct { id: u64, mime: []const u8, bytes: []const u8 }, // borrowed_in_cb: verified private blob, never a path
 };
 
 pub const FinishReason = enum {
@@ -41,6 +41,9 @@ pub const Usage = struct {
     completion_tokens: u64 = 0,
     total_tokens: u64 = 0,
     cached_tokens: u64 = 0,
+    cache_reported: bool = false,
+    prompt_estimated: bool = false,
+    completion_estimated: bool = false,
     cache_n: u64 = 0,
     reasoning_tokens: ?u64 = null,
 };
@@ -58,6 +61,7 @@ pub const TurnStats = struct {
     first_text_ms: u64 = 0,
     retry_count: u8 = 0,
     tok_per_sec: f64 = 0,
+    rate_estimated: bool = false,
 };
 
 pub const Delta = union(enum) {
@@ -356,8 +360,12 @@ pub fn streamChat(
         else
             stats.elapsed_ms;
         if (stats.tok_per_sec <= 0 and stats.usage.completion_tokens > 0) {
+            // A buffered response can arrive in a single clock tick. A rate
+            // computed from the 1 ms floor would claim spurious decode speeds.
+            stats.rate_estimated = stats.decode_ms <= 1;
+            const measured_ms = if (stats.rate_estimated) stats.elapsed_ms else stats.decode_ms;
             stats.tok_per_sec = (@as(f64, @floatFromInt(stats.usage.completion_tokens)) * 1000.0) /
-                @as(f64, @floatFromInt(stats.decode_ms));
+                @as(f64, @floatFromInt(measured_ms));
         }
 
         if (stats.finish == .length or stats.finish == .content_filter) {
@@ -491,6 +499,9 @@ pub fn fetchModelsWithOptions(
 
         if (response.head.status == .unauthorized or response.head.status == .forbidden) {
             return error.Unauthorized;
+        }
+        if (response.head.status == .not_found or response.head.status == .method_not_allowed) {
+            return error.ModelListUnsupported;
         }
         if (response.head.status != .ok) {
             return error.HttpUnexpectedStatus;
@@ -926,7 +937,7 @@ fn assembleRequestJson(arena: std.mem.Allocator, req: RequestParts) ![]u8 {
     for (req.parts, 0..) |part, i| {
         switch (part) {
             .raw_json => |raw| {
-                if (i > 0 and raw.len > 0 and raw[0] != ',') try w.writer.writeByte(',');
+                if (i > 0 and req.parts[i - 1] != .attachment_blob and raw.len > 0 and raw[0] != ',') try w.writer.writeByte(',');
                 try w.writer.writeAll(raw);
             },
             .escaped_text => |txt| {
@@ -935,9 +946,19 @@ fn assembleRequestJson(arena: std.mem.Allocator, req: RequestParts) ![]u8 {
                 try std.json.Stringify.encodeJsonString(txt, .{}, &w.writer);
                 try w.writer.writeByte('}');
             },
-            .attachment_blob => |id| {
-                if (i > 0) try w.writer.writeByte(',');
-                try w.writer.print("{{\"role\":\"user\",\"content\":\"[attachment:{d}]\"}}", .{id});
+            .attachment_blob => |image| {
+                try w.writer.writeAll(",{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:");
+                try w.writer.writeAll(image.mime);
+                try w.writer.writeAll(";base64,");
+                // Complete triples between chunks. Only the final chunk may have padding.
+                var buf: [8192]u8 = undefined;
+                var remaining = image.bytes;
+                while (remaining.len > 0) {
+                    const n = @min(remaining.len, buf.len / 4 * 3);
+                    try w.writer.writeAll(std.base64.standard.Encoder.encode(&buf, remaining[0..n]));
+                    remaining = remaining[n..];
+                }
+                try w.writer.writeAll("\"}}");
             },
         }
     }
@@ -986,15 +1007,18 @@ fn processSseJson(
                 stats.usage.total_tokens = @intCast(@max(0, v.integer));
             };
             if (uo.get("cached_tokens")) |v| if (v == .integer) {
+                if (v.integer >= 0) stats.usage.cache_reported = true;
                 stats.usage.cached_tokens = @intCast(@max(0, v.integer));
             };
             if (stats.usage.cached_tokens == 0) {
                 if (uo.get("prompt_cache_hit_tokens")) |v| if (v == .integer) {
+                    if (v.integer >= 0) stats.usage.cache_reported = true;
                     stats.usage.cached_tokens = @intCast(@max(0, v.integer));
                 };
             }
             if (uo.get("prompt_tokens_details")) |pd| if (pd == .object) {
                 if (pd.object.get("cached_tokens")) |cv| if (cv == .integer) {
+                    if (cv.integer >= 0) stats.usage.cache_reported = true;
                     stats.usage.cached_tokens = @intCast(@max(0, cv.integer));
                 };
             };
@@ -1013,6 +1037,7 @@ fn processSseJson(
     }
     if (root.get("timings")) |tv| if (tv == .object) {
         if (tv.object.get("cache_n")) |cn| if (cn == .integer) {
+            if (cn.integer >= 0) stats.usage.cache_reported = true;
             stats.usage.cache_n = @intCast(@max(0, cn.integer));
         };
         if (stats.usage.prompt_tokens == 0) {

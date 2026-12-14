@@ -112,6 +112,7 @@ const TuiStreamingMetrics = struct {
 
 const BenchReport = struct {
     tui_only: bool = false,
+    tui_layout: tui_mod.TuiBenchLayout = .legacy,
 
     // 1. 1MB (~256K tokens) SegmentStore append + fillIovecs (pure CPU, 0 fsync)
     seg_logical_bytes: usize = 0,
@@ -185,12 +186,16 @@ pub fn main(init: std.process.Init) !void {
 
     var json_mode = false;
     var tui_only = false;
+    var tui_layout: tui_mod.TuiBenchLayout = .legacy;
     for (args[1..]) |a| {
         if (std.mem.eql(u8, a, "--json")) json_mode = true;
         if (std.mem.eql(u8, a, "--tui-only")) tui_only = true;
+        if (std.mem.eql(u8, a, "--tui-focus")) tui_layout = .focus;
+        if (std.mem.eql(u8, a, "--tui-settings")) tui_layout = .settings;
     }
 
-    var report: BenchReport = .{ .tui_only = tui_only };
+    if (tui_layout != .legacy) tui_only = true;
+    var report: BenchReport = .{ .tui_only = tui_only, .tui_layout = tui_layout };
     if (!tui_only) {
         try benchSegmentStore1MB(io, gpa, &report);
         try benchSseScannerZeroAlloc(io, gpa, &report);
@@ -1007,10 +1012,13 @@ fn benchRpcFraming(io: std.Io, gpa: std.mem.Allocator, report: *BenchReport) !vo
 }
 
 fn benchTuiRenderFrames(io: std.Io, gpa: std.mem.Allocator, report: *BenchReport) !void {
-    report.tui_100_auto = try tui_mod.benchmarkRenderFrames(io, gpa, 100, .auto, 25);
-    report.tui_100_off = try tui_mod.benchmarkRenderFrames(io, gpa, 100, .off, 25);
-    report.tui_1000_auto = try tui_mod.benchmarkRenderFrames(io, gpa, 1000, .auto, 15);
-    report.tui_1000_off = try tui_mod.benchmarkRenderFrames(io, gpa, 1000, .off, 15);
+    const mode = report.tui_layout;
+    const short: usize = if (mode == .legacy) 25 else 151;
+    const long: usize = if (mode == .legacy) 15 else 151;
+    report.tui_100_auto = try tui_mod.benchmarkRenderScenario(io, gpa, 100, .auto, short, mode);
+    report.tui_100_off = try tui_mod.benchmarkRenderScenario(io, gpa, 100, .off, short, mode);
+    report.tui_1000_auto = try tui_mod.benchmarkRenderScenario(io, gpa, 1000, .auto, long, mode);
+    report.tui_1000_off = try tui_mod.benchmarkRenderScenario(io, gpa, 1000, .off, long, mode);
 }
 
 fn benchTuiStreamingDeltas(io: std.Io, gpa: std.mem.Allocator, report: *BenchReport) !void {
@@ -1234,7 +1242,8 @@ fn printHumanReport(w: *std.Io.Writer, r: *const BenchReport) !void {
         r.tui_1000_auto,
         r.tui_1000_off,
     };
-    try w.writeAll("\n[6] TUI 80x24 Vaxis renderFrame (dual-arena cache + per-frame wall/cpu)\n");
+    const grid = if (r.tui_layout == .legacy) "80x24" else "120x32";
+    try w.print("\n[6] TUI {s} {s} Vaxis renderFrame (dual-arena cache + per-frame wall/cpu)\n", .{ grid, @tagName(r.tui_layout) });
     for (tui_cases) |tc| {
         try w.print(
             "    turns={d:<4} fold={s:<4} n={d:<2} vrows={d:<5} allocs={d:<5} frame_B={d:<7} cache_B={d:<8} cold_us={d:<7.1} hot_p50_us={d:.2} p95={d:.2} p99={d:.2} hits={d} misses={d} | cpu_us={d:.2}\n",
@@ -1525,6 +1534,7 @@ fn printJsonReport(w: *std.Io.Writer, r: *const BenchReport) !void {
         r.tui_1000_auto,
         r.tui_1000_off,
     };
+    if (r.tui_layout != .legacy) try w.print("\"tui_layout\":\"{s}\",", .{@tagName(r.tui_layout)});
     try w.writeAll("\"tui_render\":[");
     for (tui_cases, 0..) |tc, i| {
         if (i > 0) try w.writeByte(',');
