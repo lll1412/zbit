@@ -33,6 +33,7 @@ pub const RpcErrorCode = struct {
     pub const wal_corrupt: i32 = -32009;
     pub const stale_branch_gen: i32 = -32010;
     pub const session_busy: i32 = -32011;
+    pub const operation_expired: i32 = -32012;
 };
 
 pub const ClientRole = enum {
@@ -125,13 +126,25 @@ pub const SubscriptionHub = struct {
     branch_generation: u32 = 0,
     default_queue_cap: usize = 64,
     next_sub_id: u64 = 1,
-    history: std.ArrayList(HubEvent) = .empty,
+    history: std.Deque(HubEvent) = .empty,
+    history_bytes: usize = 0,
+    discarded_through: u64 = 0,
+    session_epoch: u64 = 0,
+    first_event_seq: u64 = 0,
+    op_order: std.Deque([]const u8) = .empty,
+    op_bytes: usize = 0,
+    retired_ops: std.AutoHashMapUnmanaged(u64, void) = .empty,
+
     subscribers: std.ArrayList(SubscriberSlot) = .empty,
     pending_approvals: std.ArrayList(OwnedApproval) = .empty,
     resolved_approvals: std.AutoHashMapUnmanaged(u64, ResolvedApproval) = .empty,
     client_op_cache: std.StringHashMapUnmanaged([]u8) = .empty,
     session_state: std.StringHashMapUnmanaged(StateEntry) = .empty,
     question_answers: std.StringHashMapUnmanaged([]u8) = .empty,
+
+    const retention_count = 4096;
+    const retention_bytes = 8 * 1024 * 1024;
+    const max_operation_ids = 65_536;
 
     pub fn init(l0: std.mem.Allocator, io: std.Io, default_queue_cap: usize) SubscriptionHub {
         return .{
@@ -142,7 +155,9 @@ pub const SubscriptionHub = struct {
     }
 
     pub fn deinit(self: *SubscriptionHub) void {
-        for (self.history.items) |ev| self.l0.free(ev.payload_json);
+        while (self.history.popFront()) |ev| self.l0.free(ev.payload_json);
+        self.retired_ops.deinit(self.l0);
+        self.op_order.deinit(self.l0);
         self.history.deinit(self.l0);
 
         for (self.subscribers.items) |*sub| {
@@ -177,6 +192,31 @@ pub const SubscriptionHub = struct {
         self.question_answers.deinit(self.l0);
     }
 
+    // Only after the session switch commits. Keep subscription IDs monotonic
+    // and reject late messages from the previous event queue.
+    fn resetSession(self: *SubscriptionHub, generation: u32, first_seq: u64) void {
+        var old = SubscriptionHub.init(self.l0, self.io, self.default_queue_cap);
+        defer old.deinit();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        inline for (.{ "history", "subscribers", "pending_approvals", "resolved_approvals", "client_op_cache", "session_state", "question_answers", "op_order", "retired_ops" }) |field| {
+            std.mem.swap(@TypeOf(@field(self, field)), &@field(self, field), &@field(old, field));
+        }
+        self.session_epoch += 1;
+        self.first_event_seq = first_seq;
+        self.core_seq = 0;
+        self.discarded_through = 0;
+        self.op_bytes = 0;
+        self.history_bytes = 0;
+        self.branch_generation = generation;
+    }
+
+    fn currentEpoch(self: *SubscriptionHub) u64 {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.session_epoch;
+    }
+
     /// 原子追加新事件并扇出到所有在线订阅者；慢订阅者队满直接标为 lagged，绝不阻塞核心。
     /// copied_by_callee: payload_json 会被内部复制并脱敏。
     pub fn publishEvent(self: *SubscriptionHub, seq_opt: u64, branch_generation: u32, payload_json: []const u8) !u64 {
@@ -191,6 +231,7 @@ pub const SubscriptionHub = struct {
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
 
+        if (from_seq < self.discarded_through) return error.SnapshotRequired;
         const h = self.core_seq;
         const sub_id = self.next_sub_id;
         self.next_sub_id += 1;
@@ -240,6 +281,7 @@ pub const SubscriptionHub = struct {
         defer self.mutex.unlock(self.io);
 
         const sub = self.findSubLocked(sub_id) orelse return error.UnknownSubscriber;
+        if (sub.cursor < self.discarded_through) return error.SnapshotRequired;
         if (sub.state == .lagged) {
             for (sub.live_queue.items) |ev| self.l0.free(ev.payload_json);
             sub.live_queue.clearRetainingCapacity();
@@ -253,7 +295,8 @@ pub const SubscriptionHub = struct {
             page.deinit(out_alloc);
         }
 
-        for (self.history.items) |ev| {
+        var iter = self.history.iterator();
+        while (iter.next()) |ev| {
             if (ev.seq <= sub.cursor) continue;
             if (page.items.len >= cap) break;
             try page.append(out_alloc, .{
@@ -442,26 +485,76 @@ pub const SubscriptionHub = struct {
         };
     }
 
+    // Serialize logical approval and the actor's decision. Reserve the receipt
+    // first so an allocation failure cannot leave a half-applied decision.
+    fn respondToSession(self: *SubscriptionHub, session: *agent.Session, id: u64, status: ApprovalStatus, note: []const u8) !ApprovalResolveResult {
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.resolved_approvals.get(id)) |prev| {
+            return .{ .status = prev.status, .resolved_seq = prev.seq, .already_resolved = true };
+        }
+        try self.resolved_approvals.ensureUnusedCapacity(self.l0, 1);
+        const decision: agent.ApprovalDecision = switch (status) {
+            .approved_once => .approved_once,
+            .approved_session => .approved_session,
+            else => .denied,
+        };
+        const seq = try session.resolveApprovalEvent(id, decision, note) orelse return error.UnknownApproval;
+        for (self.pending_approvals.items, 0..) |pa, idx| {
+            if (pa.approval_id != id) continue;
+            const removed = self.pending_approvals.orderedRemove(idx);
+            self.l0.free(removed.tool_name);
+            break;
+        }
+        self.resolved_approvals.putAssumeCapacity(id, .{ .status = status, .seq = seq });
+        return .{ .status = status, .resolved_seq = seq, .already_resolved = false };
+    }
+
     /// 幂等查询：命中 client_op_id 返回 owned_transfer 的历史响应 JSON。
     pub fn lookupClientOp(self: *SubscriptionHub, out_alloc: std.mem.Allocator, client_op_id: []const u8) !?[]u8 {
         if (client_op_id.len == 0) return null;
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
-        const existing = self.client_op_cache.get(client_op_id) orelse return null;
+        const existing = self.client_op_cache.get(client_op_id) orelse {
+            if (self.retired_ops.contains(std.hash.Wyhash.hash(0, client_op_id))) return error.OperationExpired;
+            if (self.retired_ops.count() + self.op_order.len >= max_operation_ids) return error.OperationLimit;
+            return null;
+        };
         return try out_alloc.dupe(u8, existing);
     }
 
     /// 记录 client_op_id 对应响应（copied_by_callee）。
     pub fn recordClientOp(self: *SubscriptionHub, client_op_id: []const u8, response_json: []const u8) !void {
+        return self.recordClientOpForEpoch(client_op_id, response_json, null);
+    }
+
+    fn recordClientOpForEpoch(self: *SubscriptionHub, client_op_id: []const u8, response_json: []const u8, epoch: ?u64) !void {
         if (client_op_id.len == 0) return;
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
+        if (epoch != null and epoch.? != self.session_epoch) return;
         if (self.client_op_cache.contains(client_op_id)) return;
+        if (self.retired_ops.count() + self.op_order.len >= max_operation_ids) return error.OperationLimit;
+
+        // Keep a small fingerprint for expired replies. Fail closed on a late
+        // retry (or hash collision) instead of issuing a second tool invocation.
+        try self.retired_ops.ensureUnusedCapacity(self.l0, @intCast(self.op_order.len + 1));
+        try self.op_order.ensureUnusedCapacity(self.l0, 1);
+        try self.client_op_cache.ensureUnusedCapacity(self.l0, 1);
         const k = try self.l0.dupe(u8, client_op_id);
         errdefer self.l0.free(k);
         const v = try self.l0.dupe(u8, response_json);
-        errdefer self.l0.free(v);
-        try self.client_op_cache.put(self.l0, k, v);
+        self.client_op_cache.putAssumeCapacity(k, v);
+        self.op_order.pushBackAssumeCapacity(k);
+        self.op_bytes += k.len + v.len;
+        while (self.op_order.len > retention_count or self.op_bytes > retention_bytes) {
+            const id = self.op_order.popFront().?;
+            const removed = self.client_op_cache.fetchRemove(id).?;
+            self.op_bytes -= id.len + removed.value.len;
+            self.retired_ops.putAssumeCapacity(std.hash.Wyhash.hash(0, id), {});
+            self.l0.free(removed.key);
+            self.l0.free(removed.value);
+        }
     }
 
     /// 宿主注入命名空间的 session/state_set，带 RBAC 与 branch_generation 代围栏（V3-Model 4）。
@@ -537,19 +630,25 @@ pub const SubscriptionHub = struct {
 
     fn publishEventLocked(self: *SubscriptionHub, seq_opt: u64, branch_generation: u32, payload_json: []const u8) !u64 {
         const seq = if (seq_opt != 0 and seq_opt > self.core_seq) seq_opt else self.core_seq + 1;
-        self.core_seq = seq;
-        if (branch_generation > self.branch_generation) {
-            self.branch_generation = branch_generation;
-        }
-
+        if (seq_opt != 0 and seq_opt < self.first_event_seq) return self.core_seq;
+        try self.history.ensureUnusedCapacity(self.l0, 1);
         const redacted = try redactSecretsForWire(self.l0, payload_json);
-        errdefer self.l0.free(redacted);
-
-        try self.history.append(self.l0, .{
+        self.core_seq = seq;
+        self.branch_generation = @max(self.branch_generation, branch_generation);
+        self.history.pushBackAssumeCapacity(.{
             .seq = seq,
             .branch_generation = branch_generation,
             .payload_json = redacted,
         });
+        self.history_bytes += redacted.len;
+        defer {
+            while (self.history.len > retention_count or self.history_bytes > retention_bytes) {
+                const stale = self.history.popFront().?;
+                self.discarded_through = stale.seq;
+                self.history_bytes -= stale.payload_json.len;
+                self.l0.free(stale.payload_json);
+            }
+        }
 
         for (self.subscribers.items) |*sub| {
             if (sub.state == .online) {
@@ -600,7 +699,12 @@ pub const RpcDispatcher = struct {
 
         const client_op_id = getStringParam(params_obj, "client_op_id") orelse "";
         if (client_op_id.len > 0) {
-            if (try self.hub.lookupClientOp(l0, client_op_id)) |cached| {
+            const prior = self.hub.lookupClientOp(l0, client_op_id) catch |err| switch (err) {
+                error.OperationExpired => return rpcErr(l0, id, RpcErrorCode.operation_expired, "operation already processed, response expired"),
+                error.OperationLimit => return rpcErr(l0, id, RpcErrorCode.operation_expired, "session operation limit reached, start a new session"),
+                else => return err,
+            };
+            if (prior) |cached| {
                 defer l0.free(cached);
                 return rpcOk(l0, id, cached);
             }
@@ -1099,7 +1203,10 @@ fn dispatchInitialize(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult 
 
 fn dispatchSessionSubscribe(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
     const from_seq = getU64Param(ctx.params, "from_seq") orelse 0;
-    var handle = try self.hub.subscribe(ctx.l0, from_seq, self.role);
+    var handle = self.hub.subscribe(ctx.l0, from_seq, self.role) catch |err| switch (err) {
+        error.SnapshotRequired => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.stale_branch_gen, "event cursor expired, refresh snapshot and resubscribe"),
+        else => return err,
+    };
     defer handle.deinit(ctx.l0);
 
     var w: std.Io.Writer.Allocating = .init(ctx.l0);
@@ -1126,8 +1233,10 @@ fn dispatchSessionCatchUp(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchRes
         return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "missing sub_id");
     };
     const limit: usize = @intCast(getU64Param(ctx.params, "limit") orelse 32);
-    var page = self.hub.pollCatchUpPage(sub_id, limit, ctx.l0) catch {
-        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "unknown subscriber");
+    var page = self.hub.pollCatchUpPage(sub_id, limit, ctx.l0) catch |err| switch (err) {
+        error.SnapshotRequired => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.stale_branch_gen, "event cursor expired, refresh snapshot and resubscribe"),
+        error.UnknownSubscriber => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "unknown subscriber"),
+        else => return err,
     };
     defer page.deinit(ctx.l0);
 
@@ -1162,6 +1271,7 @@ fn dispatchSessionNew(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult 
         error.SessionBusy => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_busy, "session is busy with an active turn"),
         else => return err,
     };
+    self.hub.resetSession(self.session.getBranchGeneration(), self.session.nextEventSeq());
     const res = try ctx.l0.print("{{\"session_ready\":true,\"branch_generation\":{d}}}", .{self.session.getBranchGeneration()});
     defer ctx.l0.free(res);
     return rpcOk(ctx.l0, ctx.id, res);
@@ -1429,6 +1539,7 @@ fn dispatchSessionResume(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResu
         error.SessionLocked => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.policy_denied, "session is locked by another process"),
         else => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, @errorName(err)),
     };
+    self.hub.resetSession(self.session.getBranchGeneration(), self.session.nextEventSeq());
     defer ctx.l0.free(res);
     return rpcOk(ctx.l0, ctx.id, res);
 }
@@ -1489,18 +1600,11 @@ fn dispatchApprovalRespond(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchRe
     else
         .denied;
 
-    const resolved = self.hub.respondApproval(self.role, approval_id, decision) catch |err| switch (err) {
-        error.Forbidden => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.policy_denied, "approval forbidden"),
-        else => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "invalid approval decision"),
+    const resolved = self.hub.respondToSession(self.session, approval_id, decision, note) catch |err| switch (err) {
+        error.UnknownApproval => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "approval is not pending"),
+        else => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.internal_error, @errorName(err)),
     };
-    const ag_dec: agent.ApprovalDecision = switch (decision) {
-        .approved_once => .approved_once,
-        .approved_session => .approved_session,
-        else => .denied,
-    };
-    const session_resolved = self.session.resolveApproval(approval_id, ag_dec, note) catch |err| {
-        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.internal_error, @errorName(err));
-    };
+    const session_resolved = !resolved.already_resolved;
     const res = try ctx.l0.print(
         "{{\"approval_id\":{d},\"status\":\"{s}\",\"already_resolved\":{},\"resolved_seq\":{d},\"session_resolved\":{}}}",
         .{ approval_id, @tagName(resolved.status), resolved.already_resolved, resolved.resolved_seq, session_resolved },
@@ -2171,6 +2275,7 @@ const AsyncModelsRefreshCtx = struct {
     ttl_ms: u64,
     force: bool,
     client_op_id: []u8,
+    session_epoch: u64,
 };
 
 fn asyncModelsRefreshWorker(ctx: AsyncModelsRefreshCtx) void {
@@ -2205,7 +2310,7 @@ fn asyncModelsRefreshWorker(ctx: AsyncModelsRefreshCtx) void {
     defer ctx.l0.free(res_json);
 
     if (ctx.client_op_id.len > 0) {
-        ctx.hub.recordClientOp(ctx.client_op_id, res_json) catch {};
+        ctx.hub.recordClientOpForEpoch(ctx.client_op_id, res_json, ctx.session_epoch) catch {};
     }
     const ok_frame = formatRpcResult(ctx.l0, ctx.id, res_json) catch return;
     defer ctx.l0.free(ok_frame);
@@ -2237,7 +2342,7 @@ fn trySpawnAsyncModelsRefresh(
     const params_obj: ?std.json.ObjectMap = if (obj.get("params")) |pv| if (pv == .object) pv.object else null else null;
     const client_op_raw = getStringParam(params_obj, "client_op_id") orelse "";
     if (client_op_raw.len > 0) {
-        if (try hub.lookupClientOp(l0, client_op_raw)) |cached| {
+        if (hub.lookupClientOp(l0, client_op_raw) catch return false) |cached| {
             l0.free(cached);
             return false;
         }
@@ -2265,6 +2370,7 @@ fn trySpawnAsyncModelsRefresh(
         .ttl_ms = ttl_ms,
         .force = force,
         .client_op_id = op_dup,
+        .session_epoch = hub.currentEpoch(),
     }});
     return true;
 }
@@ -2709,6 +2815,8 @@ test "RBAC enforcement, client_op_id idempotency dedup, state fence, and handler
     var hub = SubscriptionHub.init(gpa, io, 16);
     defer hub.deinit();
     _ = try hub.registerApproval(99, 0, "write", @splat(0));
+
+    session.pending_approval_id = 99;
 
     // 1. Observer rejected on all mutating methods with -32003
     var obs = RpcDispatcher{ .session = session, .hub = &hub, .role = .observer };
@@ -4406,4 +4514,156 @@ test "mcp/status, mcp/list, ext/list, and ext/reload expose MCP state and emit <
     try std.testing.expect(std.mem.indexOf(u8, rel_out.response_json, "srv2") != null);
     try std.testing.expect(std.mem.indexOf(u8, rel_out.response_json, "srv1") != null);
     try std.testing.expect(try session.verifyL0PrefixLock());
+}
+
+test "Session integrity: a second approval decision cannot overwrite the first in a pending session" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try agent.ExtManager.load(gpa, io, ".", .{});
+    defer ext.deinit();
+    var reg = try agent.Registry.init(gpa, false);
+    defer reg.deinit();
+    const session = try agent.Session.create(&allocs, io, .{}, &ext, &reg);
+    defer session.deinit();
+    var hub = SubscriptionHub.init(gpa, io, 16);
+    defer hub.deinit();
+    _ = try hub.registerApproval(99, 0, "write", @splat(0));
+    session.pending_approval_id = 99;
+    var admin = RpcDispatcher{ .session = session, .hub = &hub, .role = .admin };
+    const first = try admin.dispatchLine(gpa,
+        \\{"jsonrpc":"2.0","id":1,"method":"approval/respond","params":{"client_op_id":"decision-a","approval_id":99,"decision":"deny"}}
+    );
+    defer gpa.free(first.response_json);
+    try std.testing.expect(session.pending_approval_decision == .denied);
+    const second = try admin.dispatchLine(gpa,
+        \\{"jsonrpc":"2.0","id":2,"method":"approval/respond","params":{"client_op_id":"decision-b","approval_id":99,"decision":"allow_once"}}
+    );
+    defer gpa.free(second.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, second.response_json, "\"already_resolved\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, second.response_json, "\"status\":\"denied\"") != null);
+    try std.testing.expectEqual(agent.ApprovalDecision.denied, session.pending_approval_decision.?);
+    try std.testing.expectEqual(@as(usize, 1), session.events.items.len);
+}
+
+test "Session integrity: session switch cannot carry accepted input to another session" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const allocs = mem_mod.Allocators.init(gpa);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(dir);
+    const path = try std.fs.path.join(gpa, &.{ dir, "old.wal" });
+    defer gpa.free(path);
+    var ext = try agent.ExtManager.load(gpa, io, ".", .{});
+    defer ext.deinit();
+    var reg = try agent.Registry.init(gpa, false);
+    defer reg.deinit();
+    const session = try agent.Session.create(&allocs, io, .{ .endpoint_url = "http://127.0.0.1:1/v1", .sessions_dir = dir, .wal_path = path }, &ext, &reg);
+    defer session.deinit();
+    var hub = SubscriptionHub.init(gpa, io, 16);
+    defer hub.deinit();
+    var admin = RpcDispatcher{ .session = session, .hub = &hub, .role = .admin };
+    const first = try admin.dispatchLine(gpa,
+        \\{"jsonrpc":"2.0","id":1,"method":"turn/send","params":{"prompt":"belongs to old session","client_op_id":"old-send"}}
+    );
+    defer gpa.free(first.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, first.response_json, "\"accepted\":true") != null);
+    // The runner has not dequeued the accepted command yet.
+    const second = try admin.dispatchLine(gpa,
+        \\{"jsonrpc":"2.0","id":2,"method":"session/new","params":{}}
+    );
+    defer gpa.free(second.response_json);
+    try std.testing.expectEqual(@as(usize, 1), session.commands.items.len);
+    try std.testing.expectEqualStrings(path, session.active_wal_path);
+    try std.testing.expect(std.mem.indexOf(u8, second.response_json, "\"error\"") != null);
+}
+
+test "Session integrity: failed approval allocation leaves the request pending for retry" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var allocs = mem_mod.Allocators.init(gpa);
+    var ext = try agent.ExtManager.load(gpa, io, ".", .{});
+    defer ext.deinit();
+    var reg = try agent.Registry.init(gpa, false);
+    defer reg.deinit();
+    const session = try agent.Session.create(&allocs, io, .{}, &ext, &reg);
+    defer session.deinit();
+    var hub = SubscriptionHub.init(gpa, io, 16);
+    defer hub.deinit();
+    _ = try hub.registerApproval(7, 0, "write", @splat(0));
+    session.pending_approval_id = 7;
+    var admin = RpcDispatcher{ .session = session, .hub = &hub, .role = .admin };
+    const request =
+        \\{"jsonrpc":"2.0","id":1,"method":"approval/respond","params":{"approval_id":7,"decision":"deny","note":"reason"}}
+    ;
+    {
+        var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+        allocs.l0 = failing.allocator();
+        defer allocs.l0 = gpa;
+        const failed = try admin.dispatchLine(gpa, request);
+        defer gpa.free(failed.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, failed.response_json, "OutOfMemory") != null);
+    }
+    try std.testing.expect(session.pending_approval_decision == null);
+    try std.testing.expectEqual(@as(usize, 1), hub.pending_approvals.items.len);
+    try std.testing.expectEqual(@as(usize, 0), session.events.items.len);
+    const retry = try admin.dispatchLine(gpa, request);
+    defer gpa.free(retry.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, retry.response_json, "\"already_resolved\":false") != null);
+    try std.testing.expectEqualStrings("reason", session.pending_approval_note);
+    try std.testing.expect(!try session.resolveApproval(7, .approved_once, ""));
+    try std.testing.expectEqual(agent.ApprovalDecision.denied, session.pending_approval_decision.?);
+}
+
+test "Session integrity: replay has a bounded window and reports stale cursors" {
+    const gpa = std.testing.allocator;
+    var hub = SubscriptionHub.init(gpa, std.testing.io, 4);
+    defer hub.deinit();
+    var slow = try hub.subscribe(gpa, 0, .observer);
+    defer slow.deinit(gpa);
+    for (0..5000) |_| _ = try hub.publishEvent(0, 0, "{\"type\":\"text_delta\"}");
+    try std.testing.expect(hub.history.len <= 4096);
+    try std.testing.expectError(error.SnapshotRequired, hub.pollCatchUpPage(slow.sub_id, 2, gpa));
+    try std.testing.expectError(error.SnapshotRequired, hub.subscribe(gpa, 0, .observer));
+    var recent = try hub.subscribe(gpa, 4998, .observer);
+    defer recent.deinit(gpa);
+    var page = try hub.pollCatchUpPage(recent.sub_id, 4, gpa);
+    defer page.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 2), page.events.len);
+    try std.testing.expectEqual(@as(u64, 4999), page.events[0].seq);
+    try std.testing.expectEqual(@as(u64, 5000), page.events[1].seq);
+    try std.testing.expect(!page.has_more);
+}
+
+test "Session integrity: repeated state writes cannot grow operation response storage indefinitely" {
+    const gpa = std.testing.allocator;
+    var hub = SubscriptionHub.init(gpa, std.testing.io, 16);
+    defer hub.deinit();
+    for (0..5000) |i| {
+        var buf: [32]u8 = undefined;
+        try hub.recordClientOp(try std.fmt.bufPrint(&buf, "test-{d}", .{i}), "{\"ok\":true}");
+    }
+    try std.testing.expect(hub.client_op_cache.count() <= 4096);
+    const latest = (try hub.lookupClientOp(gpa, "test-4999")).?;
+    defer gpa.free(latest);
+    try std.testing.expectEqualStrings("{\"ok\":true}", latest);
+}
+
+test "Session integrity: expired request IDs cannot silently repeat a side effect" {
+    const gpa = std.testing.allocator;
+    var hub = SubscriptionHub.init(gpa, std.testing.io, 8);
+    defer hub.deinit();
+    try hub.recordClientOp("first", "{\"accepted\":true}");
+    for (0..4096) |i| {
+        var buf: [32]u8 = undefined;
+        try hub.recordClientOp(try std.fmt.bufPrint(&buf, "new-{d}", .{i}), "{}");
+    }
+    const result = hub.lookupClientOp(gpa, "first") catch |err| {
+        try std.testing.expectEqual(error.OperationExpired, err);
+        return;
+    };
+    if (result) |cached| gpa.free(cached);
+    return error.MissingExpiry;
 }
