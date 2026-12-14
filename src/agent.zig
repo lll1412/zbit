@@ -4988,12 +4988,12 @@ fn activeInferenceGate(self: *Session) ?*llm.InferenceGate {
 
 fn resolveSessionPath(cwd: []const u8, alloc: std.mem.Allocator, raw_path: []const u8) ![]u8 {
     if (std.fs.path.isAbsolute(raw_path)) {
-        return std.fs.path.resolveAlloc(alloc, &.{raw_path});
+        return alloc.dupe(u8, raw_path);
     }
     if (cwd.len > 0 and !std.mem.eql(u8, cwd, ".")) {
-        return std.fs.path.resolveAlloc(alloc, &.{ cwd, raw_path });
+        return std.fs.path.join(alloc, &.{ cwd, raw_path });
     }
-    return std.fs.path.resolveAlloc(alloc, &.{raw_path});
+    return alloc.dupe(u8, raw_path);
 }
 
 fn createInternal(

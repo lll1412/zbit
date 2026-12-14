@@ -1524,14 +1524,14 @@ fn workspaceRootForCallAlloc(self: *Scheduler, call: ToolCall) !?[]u8 {
 
 fn resolveToolPathAlloc(alloc: std.mem.Allocator, ws_root: ?[]const u8, raw_path: []const u8) ![]u8 {
     if (std.fs.path.isAbsolute(raw_path)) {
-        return std.fs.path.resolveAlloc(alloc, &.{raw_path});
+        return alloc.dupe(u8, raw_path);
     }
     if (ws_root) |ws| {
         if (ws.len > 0 and !std.mem.eql(u8, ws, ".")) {
-            return std.fs.path.resolveAlloc(alloc, &.{ ws, raw_path });
+            return std.fs.path.join(alloc, &.{ ws, raw_path });
         }
     }
-    return std.fs.path.resolveAlloc(alloc, &.{raw_path});
+    return alloc.dupe(u8, raw_path);
 }
 
 fn executeCallSafe(self: *Scheduler, slot: ToolSlot, call: ToolCall) ToolResult {
@@ -5384,6 +5384,25 @@ test "Independent workspace cwd resolves relative paths for read, write, edit, f
     defer gpa.free(disk_b);
     try std.testing.expectEqualStrings("BETA_TWO\n", disk_b);
     try std.testing.expectError(error.FileNotFound, tmp_b.dir.access(io, "created_rel.txt", .{}));
+
+    // Symlink semantics: `link/../target_file.txt` must traverse `link -> tmp_a/sub` then `..` to `tmp_a/target_file.txt`.
+    try tmp_a.dir.createDirPath(io, "sub");
+    try tmp_a.dir.writeFile(io, .{ .sub_path = "target_file.txt", .data = "FROM_TARGET\n" });
+    try tmp_b.dir.writeFile(io, .{ .sub_path = "target_file.txt", .data = "FROM_WS_B\n" });
+    const sub_a = try std.fs.path.join(gpa, &.{ abs_a, "sub" });
+    defer gpa.free(sub_a);
+    try tmp_b.dir.symLink(io, sub_a, "link", .{});
+    {
+        var sched_link = Scheduler.init(l2, io, &jobs_b, &reg, null, null);
+        try sched_link.submitAtSlot(.{ .step_idx = 0, .tool_index = 0 }, .{
+            .call_id = "rl",
+            .name = "read",
+            .args_json = "{\"path\":\"link/../target_file.txt\"}",
+        });
+        const rl = try sched_link.joinAll();
+        try std.testing.expect(!rl[0].is_error);
+        try std.testing.expectEqualStrings("FROM_TARGET\n", rl[0].content);
+    }
 }
 
 test "CancelScope idle cancel does not cancel future unissued epochs" {
