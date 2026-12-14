@@ -2655,7 +2655,7 @@ test "UX metrics: layout scan over 11 scenes x 6 sizes x 2 languages" {
     // Ratchet: lower a budget whenever a defect class is fixed; never raise one.
     const budget = std.EnumArray(UxIssue, u32).init(.{
         .wide_glyph_at_edge = 0,
-        .hint_without_verb = 7,
+        .hint_without_verb = 0,
         .label_cut_by_column = 14,
         .approval_target_hidden = 12,
     });

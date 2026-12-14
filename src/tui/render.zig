@@ -2903,7 +2903,40 @@ fn selectorPointerStyle(tokens: ThemeTokens, row: vaxis.Style, bg: vaxis.Color, 
     return .{ .fg = if (selected) tokens.accent else tokens.fg_muted, .bg = bg, .bold = selected };
 }
 
-fn focusHints(state: *const TuiAppState) [3][]const u8 {
+/// Footer hint tiers, richest first. The footer picks the first tier that fits, so every tier
+/// of a popup keeps at least `Esc <verb>`; bare key names are never shown.
+fn focusHints(state: *const TuiAppState) [4][]const u8 {
+    const lang = state.language();
+    if (!state.isModalOpen() and !(state.queue.focused and state.queue.items.items.len > 0) and
+        state.popup_rect.active and !isSlashArgPopupOpen(state))
+    {
+        const slash = isSlashPopupOpen(state);
+        const total = if (slash) state.slash_popup_vp.total_items else state.at_popup_vp.total_items;
+        const esc = lang.text("Esc Close ", "Esc 关闭 ");
+        if (total == 0) return .{ esc, "", "", "" };
+        if (slash) return if (total == 1) .{
+            lang.text("Tab Complete  Enter Open  Esc Close ", "Tab 补全  Enter 打开  Esc 关闭 "),
+            lang.text("Enter Open  Esc Close ", "Enter 打开  Esc 关闭 "),
+            esc,
+            "",
+        } else .{
+            lang.text("↑↓ Select  Tab Complete  Enter Open  Esc Close ", "↑↓ 选择  Tab 补全  Enter 打开  Esc 关闭 "),
+            lang.text("↑↓ Select  Enter Open  Esc Close ", "↑↓ 选择  Enter 打开  Esc 关闭 "),
+            lang.text("Enter Open  Esc Close ", "Enter 打开  Esc 关闭 "),
+            esc,
+        };
+        return .{
+            lang.text("↑↓ Select  Tab Complete  Enter Insert  Esc Close ", "↑↓ 选择  Tab 补全  Enter 插入  Esc 关闭 "),
+            lang.text("↑↓ Select  Enter Insert  Esc Close ", "↑↓ 选择  Enter 插入  Esc 关闭 "),
+            lang.text("Enter Insert  Esc Close ", "Enter 插入  Esc 关闭 "),
+            esc,
+        };
+    }
+    const h = focusHints3(state);
+    return .{ h[0], h[1], h[2], "" };
+}
+
+fn focusHints3(state: *const TuiAppState) [3][]const u8 {
     if (state.isModalOpen()) return .{ "", "", "" };
     if (state.queue.focused and state.queue.items.items.len > 0) {
         if (state.editing_queue) return .{ state.language().text("Enter Save   Esc Cancel ", "Enter 保存   Esc 取消 "), state.language().text("Enter Save ", "Enter 保存 "), "Esc " };
@@ -2924,13 +2957,8 @@ fn focusHints(state: *const TuiAppState) [3][]const u8 {
                 return .{ state.language().text("↑↓ Preview   Enter Apply   Esc Cancel ", "↑↓ 预览   Enter 应用   Esc 取消 "), state.language().text("Enter Apply   Esc Cancel ", "Enter 应用   Esc 取消 "), state.language().text("Enter Apply ", "Enter 应用 ") };
             return .{ state.language().text("↑↓ Select   Enter Choose   Esc Close ", "↑↓ 选择   Enter 确认   Esc 关闭 "), state.language().text("Enter Choose ", "Enter 确认 "), state.language().text("Esc Close ", "Esc 关闭 ") };
         }
-        if (isSlashPopupOpen(state)) {
-            if (state.slash_popup_vp.total_items == 0) return .{ state.language().text("Esc Close ", "Esc 关闭 "), "Esc ", "Esc " };
-            if (state.slash_popup_vp.total_items == 1) return .{ state.language().text("Tab Complete  Enter Open  Esc Close ", "Tab 补全  Enter 打开  Esc 关闭 "), "Tab  Enter  Esc ", "Enter  Esc " };
-            return .{ state.language().text("↑↓ Select  Tab Complete  Enter Open  Esc Close ", "↑↓ 选择  Tab 补全  Enter 打开  Esc 关闭 "), state.language().text("↑↓  Tab  Enter  Esc ", "↑↓  Tab  Enter  Esc "), "Enter  Esc " };
-        }
-        if (state.at_popup_vp.total_items == 0) return .{ state.language().text("Esc Close ", "Esc 关闭 "), "Esc ", "Esc " };
-        return .{ state.language().text("↑↓ Select  Tab Complete  Enter Insert  Esc Close ", "↑↓ 选择  Tab 补全  Enter 插入  Esc 关闭 "), "Tab  Enter  Esc ", "Enter  Esc " };
+        // Slash and `@` popups use the 4-tier table in `focusHints`.
+        return .{ "", "", "" };
     }
     if (state.focus_key != null) return .{
         state.language().text("Alt+↑↓ Move   Enter Toggle   Esc Back ", "Alt+↑↓ 移动   Enter 切换   Esc 返回 "),
