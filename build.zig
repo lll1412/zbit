@@ -81,7 +81,12 @@ pub fn build(b: *std.Build) void {
     b.step("bench", "Run zbit microbenchmarks").dependOn(&run_bench.step);
 
     const run_bench_suite = b.addSystemCommand(&.{ "python3", "bench/run_benchmarks.py" });
-    run_bench_suite.step.dependOn(b.getInstallStep());
+    run_bench_suite.addArg("--zbit");
+    run_bench_suite.addArtifactArg2(exe, .{});
+    run_bench_suite.addArg("--bench");
+    run_bench_suite.addArtifactArg2(bench_exe, .{});
+    run_bench_suite.addArgs(&.{ "--build-mode", @tagName(optimize) });
+    run_bench_suite.addPassthruArgs();
     b.step("bench-suite", "Run full 4-layer objective benchmark suite and update report").dependOn(&run_bench_suite.step);
 
     // 4. Unit tests across all 10 src/*.zig modules + check-arch gate
@@ -189,8 +194,19 @@ pub fn build(b: *std.Build) void {
     run_sandbox.step.dependOn(b.getInstallStep());
     b.step("test-sandbox", "Run real OS sandbox security & enforcement E2E suite").dependOn(&run_sandbox.step);
 
+    // Exercise the built CLI over stdio with isolated configuration and loopback SSE.
+    const run_quality = b.addSystemCommand(&.{ "python3", "-B", "test/quality_e2e.py" });
+    run_quality.addArtifactArg2(exe, .{});
+    b.step("test-quality", "Check CLI, RPC and session recovery across processes").dependOn(&run_quality.step);
+
+    // Opt in to longer runs, e.g. zig build test-soak -- --sessions 100 --turns 20
+    const run_soak = b.addSystemCommand(&.{ "python3", "-B", "test/soak.py" });
+    run_soak.addArtifactArg2(exe, .{});
+    run_soak.addPassthruArgs();
+    b.step("test-soak", "Measure repeated mock turns and session switches").dependOn(&run_soak.step);
+
     // 9. Unified verification entry point
-    const test_all = b.step("test-all", "Run check-arch, unit, E2E, DST, golden, sandbox, and PTY suites");
+    const test_all = b.step("test-all", "Run check-arch, unit, E2E, DST, golden, sandbox, PTY, and quality suites");
     test_all.dependOn(&run_check_arch.step);
     test_all.dependOn(test_step);
     test_all.dependOn(&run_e2e.step);
@@ -198,4 +214,5 @@ pub fn build(b: *std.Build) void {
     test_all.dependOn(&run_golden.step);
     test_all.dependOn(&run_sandbox.step);
     test_all.dependOn(&run_pty.step);
+    test_all.dependOn(&run_quality.step);
 }

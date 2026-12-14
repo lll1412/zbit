@@ -49,6 +49,12 @@ ZBIT_BIN = ROOT_DIR / "zig-out" / "bin" / "zbit"
 BURST_REPLY = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 
 
+def focus_reply_chunks(number: int) -> list[str]:
+    return ["1. Outer\n   - inner\n2. Finish\n\n", "| Route | Status | Info |\n|---|---:|:---:|\n",
+            "| alpha | 201 | A\\|B |\n| 中文 | 42 | OK |\n\n",
+            "![Chart](assets/chart.png)\n", f"END_{number}\n"]
+
+
 class MockOpenAIState:
     def __init__(self) -> None:
         self.lock = threading.Lock()
@@ -146,9 +152,7 @@ def make_handler(mock_state: MockOpenAIState):
                     choice = {"index": 0, "delta": {"content": BURST_REPLY}, "finish_reason": "stop"}
                     self.wfile.write(("data: " + json.dumps({"choices": [choice]}) + "\n\ndata: [DONE]\n\n").encode())
                     return
-                for content in ["1. Outer\n   - inner\n2. Finish\n\n", "| Route | Status | Info |\n|---|---:|:---:|\n",
-                                "| alpha | 201 | A\\|B |\n| 中文 | 42 | OK |\n\n",
-                                "![Chart](assets/chart.png)\n", f"END_{number}\n"]:
+                for content in focus_reply_chunks(number):
                     choice = {"index": 0, "delta": {"content": content},
                               "finish_reason": "stop" if content.startswith("END_") else None}
                     self.wfile.write(("data: " + json.dumps({"choices": [choice]}) + "\n\n").encode())
