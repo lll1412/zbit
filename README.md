@@ -51,6 +51,20 @@ zbit rpc                       # Stdio JSON-RPC 2.0 host
 
 Providers are stored in `~/.config/zbit/config.json` (`"provider"`, `"providers"`) with per-provider secrets isolated in `0600` `~/.config/zbit/credentials.json` (`"providers"`). For private repositories, `zbit update` automatically reads `GITHUB_TOKEN`, `GH_TOKEN`, or `gh auth token`.
 
+### Session recovery
+
+Use an ID from `zbit session list` with `zbit --resume <ID>` or `zbit session resume <ID> -p "continue here"`. The subcommand also accepts a WAL path. Use `session inspect <PATH> --json` for a read-only check. Recovery only repairs a torn final record after a verified prefix. It rejects a nonempty file without a complete valid record. Child logs cannot be resumed as root sessions, even if moved.
+
+Use `zbit run --no-save` for a fresh disposable turn. Using `--no-save` interactively or with `--resume` or `--continue` is rejected before inference. The CLI rejects `--fork` until independent session copies are supported. In the TUI, `/fork` and `/rewind` open the same rewind workflow.
+
+### RPC session boundaries
+
+Wait for `done` before switching. Finish or stop active background jobs and delegated work, including work in child sessions. Successful `session/new` and `session/resume` invalidate previous subscriptions and clear transient state, completed jobs and retry receipts. Refresh the transcript and subscribe again. A failed switch keeps the active session.
+
+Each session keeps all live jobs and the 64 most recently completed jobs. A job counts as complete after the process exits and both output streams drain. Expired job IDs are no longer available to `job` or `jobs/list`. Job IDs continue increasing across session switches.
+
+Event replay and retry responses each retain at most 4,096 entries or 8 MiB of payload. For an expired event cursor (`-32010`), call `initialize`, refresh `session/messages` and resubscribe from `snapshot_at_seq`. Use unique `client_op_id` values. An expired response or an exhausted 65,536-ID session budget returns `-32012`. Check the result before sending another request. The limits apply to transient RPC data. The conversation remains in its WAL.
+
 ## Architecture (`src/`)
 
 1. `mem.zig` — Pure RAM L0–L4 allocators, heap-pinned arenas, 1MB `SegmentStore`, `RingBuffer`, `BoundedOutput`, `CountingAllocator`
@@ -150,7 +164,7 @@ The settings menu groups model, reasoning and providers together. Theme, timelin
 
 Theme is the only palette setting in Appearance and motion. System follows the terminal's background (OSC 11). Without a reply it inherits the terminal foreground and background. All other themes use their own colors. Existing `tui.color_scheme` entries are ignored and can be removed. Set `tui.shimmer` to `false` to disable animated highlights and spinner motion. Set `tui.smooth_timeline` to `false` to show incoming text immediately. Both default to `true`. These options only affect display. Configure fonts, zoom and rendering in your terminal emulator.
 
-The bottom line keeps the current decode rate, context use and cache hit rate in fixed columns. Open settings without shifting the conversation. Click the bottom metrics or press Ctrl+P then 2 to inspect previous turns. A tilde marks estimates. A dash means the value is unavailable. The decode rate aggregates model calls within the turn, excluding tool and approval waits. Context reflects the most recent prompt, while cache hit rate is weighted by reported prompt tokens. Older sessions may lack per-turn timing. The action icon identifies each task. The adjacent spinner stops during approval and questions. Turn off animated highlights under Ctrl+P then a, or set NO_COLOR for a static display.
+The bottom line keeps the current decode rate, context use and cache hit rate in fixed columns. Open settings without shifting the conversation. Click the bottom metrics or run `/context` for a labeled breakdown. A tilde marks estimates. A dash means the value is unavailable. The decode rate aggregates model calls within the turn, excluding tool and approval waits. Context reflects the most recent prompt, while cache hit rate is weighted by reported prompt tokens. Older sessions may lack per-turn timing. The action icon identifies each task. The adjacent spinner stops during approval and questions. Turn off animated highlights under Ctrl+P then a, or set NO_COLOR for a static display.
 
 File restoration only covers existing files with recorded pre-edit snapshots. The preview shows a sample changed line and prioritizes conflicting files. Restoring checks the edit chain, snapshot integrity and the current file digest. Each replacement is atomic. A late failure can leave a multi-file restore partially applied.
 
@@ -170,16 +184,19 @@ Config: `zbit config set tui.theme system|dark|light|tokyonight|catppuccin|gruvb
 
 ### Trusted MCP Client (`mcp.enabled`)
 
-- Disabled by default (`zbit config set mcp.enabled true` or toggle `mcp enabled` in `Ctrl+P -> Config`).
+- Disabled by default (`zbit config set mcp.enabled true` or toggle **MCP client** in Ctrl+P).
 - Reads **only** the absolute user-level registry (`~/.config/zbit/mcp.json`, required file mode without `0o022` group/other write bits); project `.mcp.json` / `.zbit/mcp.json` and raw inline `env` secrets are rejected fail-closed (use `env_refs`).
 - Exposes frozen L0 meta-tools `mcp_search` (local `0600` 9-tuple disk cache; `refresh=true` to re-discover) and `mcp_call` (checks `schema_hash` pre-spawn, ignores external `readOnlyHint` for authorization, writes WAL `outcome_unknown` on ambiguous crashes, reaps `-pgid` descendants). Run `/mcp` or `/reload` inside TUI.
 
 ## Documentation, Tests & Benchmarks
 
+- [Capability inventory](docs/CAPABILITIES.md) — available features, partial implementations and roadmap
+- [Acceptance matrix](test/ACCEPTANCE.md) — covered flows, gaps and multi-agent scenarios
+- [Performance and soak tests](bench/README.md) — isolated mock runs, comparison and limits
 - [docs/DESIGN.md](docs/DESIGN.md) — Authoritative architecture spec, memory/WAL/KV contracts, ADRs, and Stage 2 roadmap
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Branching model, Conventional Commits, SemVer policy, local git hooks, and GitHub Actions CI/CD ([ci.yml](.github/workflows/ci.yml), [release.yml](.github/workflows/release.yml))
 - [test/](test/) — Cross-module DST (`dst_suite.zig`), Golden Traces (`golden_suite.zig`), tracer (`e2e_tracer.zig`), and real PTY E2E (`tui_pty_e2e.py`)
-- [bench/](bench/) — Microbenchmarks and comparison reports ([BASELINE_REPORT.md](bench/BASELINE_REPORT.md), [FX_COMPARISON.md](bench/FX_COMPARISON.md))
+- [bench/](bench/) — Historical reports ([BASELINE_REPORT.md](bench/BASELINE_REPORT.md), [FX_COMPARISON.md](bench/FX_COMPARISON.md))
 
 ## Build & Verify
 
@@ -187,6 +204,7 @@ Config: `zbit config set tui.theme system|dark|light|tokyonight|catppuccin|gruvb
 zig build check-arch
 zig build test -Doptimize=Debug
 zig build test-e2e -Doptimize=Debug
+zig build test-quality -Doptimize=Debug
 zig build test-all -Doptimize=Debug
 zig build -Doptimize=ReleaseFast
 ```

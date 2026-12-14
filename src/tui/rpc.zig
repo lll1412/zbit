@@ -36,6 +36,7 @@ pub const resume_sessions_page_limit: usize = 25;
 pub const transcript_older_page_turns: usize = 30;
 
 pub const StartupOptions = struct {
+    no_color: bool = false,
     initial_language: ?theme.Language = null,
     initial_theme: ?[]const u8 = null, // immutable_shared enum tag
     needs_provider: bool = false,
