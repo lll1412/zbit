@@ -1,0 +1,27 @@
+#!/bin/sh
+# Use the project build or its adjacent release binary without editing kitty.conf.
+set -eu
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+bin="$here/zbit"
+if [ ! -x "$bin" ]; then bin="$here/../zig-out/bin/zbit"; fi
+if [ "${1:-}" = "--demo" ] && [ -x "$here/zbit-demo" ]; then
+    shift
+    bin="$here/zbit-demo"
+fi
+if [ ! -x "$bin" ]; then
+    echo "Build zbit first with zig build -Doptimize=ReleaseFast." >&2
+    exit 1
+fi
+if [ "$(uname -s)" = Linux ] && [ -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
+    echo "No display. Select OpenMono in your local terminal and run zbit there or over SSH." >&2
+    exit 1
+fi
+if ! command -v kitty >/dev/null 2>&1; then
+    echo "This launcher requires Kitty. You can also select OpenMono in your own terminal and run zbit directly." >&2
+    exit 1
+fi
+if command -v fc-match >/dev/null 2>&1 && [ "$(fc-match -f '%{family[0]}' OpenMono)" != OpenMono ]; then
+    echo "OpenMono was not found. Install the OpenMono font family on this desktop first." >&2
+    exit 1
+fi
+exec kitty --config "$here/kitty-openmono.conf" "$bin" "$@"

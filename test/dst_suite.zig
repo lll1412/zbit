@@ -521,7 +521,7 @@ test "V3-Model 5: Project config cannot hijack endpoint or escalate permission_m
     try std.testing.expectError(error.PolicyLocked, cfg.setKey("llm.endpoint", "http://evil.example/v1", .project));
     try std.testing.expectError(error.PolicyLocked, cfg.setKey("sandbox", "full", .project));
     try std.testing.expectError(error.PolicyLocked, cfg.setKey("permission_mode", "auto", .project));
-    try std.testing.expectEqualStrings("http://127.0.0.1:8083/v1", cfg.effectiveEndpoint());
+    try std.testing.expectEqualStrings("", cfg.effectiveEndpoint());
     try std.testing.expectEqual(ext_mod.SandboxMode.workspace_write, cfg.sandbox);
     try std.testing.expectEqual(ext_mod.PermissionMode.ask, cfg.permission_mode);
     try std.testing.expect(cfg.rejections.items.len >= 3);

@@ -233,6 +233,9 @@ pub const RestoreBranchResult = struct {
 };
 
 pub const RefreshModelsOptions = struct {
+    // borrowed_in_cb. Only used by selectVerifiedModel, never by background discovery.
+    selection: ?struct { id: []const u8, effort: ?ext_mod.EffortLevel, persist: bool } = null,
+    persist_first_model: bool = false,
     timeout_ms: u32 = 5_000,
     ttl_ms: u64 = 0,
     force: bool = false,
@@ -490,6 +493,30 @@ const UnknownCallMeta = struct {
 };
 
 pub const Session = struct {
+    // Discovery for the connection dialog is isolated from the live provider.
+    // Only retain the catalog until selection. Never cache trial credentials.
+    const ProviderProbe = struct {
+        binding: [32]u8,
+        models: []llm.DiscoveredModel,
+
+        // Bind the catalog to the provider, endpoint and exact credential used by the test.
+        fn fingerprint(pid: []const u8, url: []const u8, secret: []const u8, reuse: bool) [32]u8 {
+            var h = std.crypto.hash.sha2.Sha256.init(.{});
+            h.update(pid);
+            h.update("\x00");
+            h.update(url);
+            h.update(if (reuse) "\x00" else "\x01");
+            h.update(secret);
+            return h.finalResult();
+        }
+
+        fn deinit(self: ProviderProbe, alloc: std.mem.Allocator) void {
+            llm.freeDiscoveredModels(alloc, self.models);
+        }
+    };
+
+    provider_probe: ?ProviderProbe = null,
+    probe_id: u64 = 0,
     allocs: *const mem_mod.Allocators,
     io: std.Io,
     cfg: Config,
@@ -553,6 +580,9 @@ pub const Session = struct {
     active_effort: ext_mod.EffortLevel = .xhigh,
     active_max_output_tokens: u32 = ext_mod.default_max_output_tokens,
     active_supports_vision: bool = true,
+    // Clipboard handles live for this client session. Never accept a user-supplied blob ID.
+    clipboard: [64]struct { name: [30]u8, image: ImageRef } = undefined,
+    clipboard_count: usize = 0,
     active_supports_reasoning: bool = true,
 
     mutex: std.Io.Mutex = .init,
@@ -574,6 +604,7 @@ pub const Session = struct {
     pending_question_id: []u8 = &.{},
     pending_question_answer: ?[]u8 = null,
     cmd_cond: std.Io.Condition = .init,
+    event_cond: std.Io.Condition = .init,
     commands: std.ArrayList(OwnedCommand) = .empty,
     follow_up_queue: std.ArrayList(OwnedFollowUp) = .empty,
     steer_queue: std.ArrayList(OwnedSteer) = .empty,
@@ -598,6 +629,7 @@ pub const Session = struct {
 
     pub fn deinit(self: *Session) void {
         const l0 = self.allocs.l0;
+        if (self.provider_probe) |p| p.deinit(l0);
         const should_rm_empty = self.auto_remove_empty_wal and self.history.items.len == 0 and self.next_turn_id == 1 and self.active_wal_path.len > 0;
         for (self.commands.items) |cmd| freeOwnedCommand(l0, cmd);
         self.commands.deinit(l0);
@@ -719,14 +751,38 @@ pub const Session = struct {
         return sess;
     }
 
+    /// Image bytes and MIME are borrowed_in_cb. Only immutable blobs may be replayed.
     pub fn importAttachment(self: *Session, bytes: []const u8, mime: []const u8) !AttachmentId {
-        if (self.blobs.root_dir.len == 0) return error.BlobStoreDisabled;
-        return self.blobs.writeAtomic(self.io, bytes, mime);
+        return (try saveImage(self, bytes, mime)).id;
+    }
+
+    /// owned_transfer: private clipboard handle, valid across draft edits and retries.
+    pub fn importClipboard(self: *Session, alloc: std.mem.Allocator, bytes: []const u8) ![]u8 {
+        const image = try saveImage(self, bytes, "image/png");
+        var nonce: [10]u8 = undefined;
+        self.io.random(&nonce);
+        const name = try alloc.print("paste-{s}.png", .{std.fmt.bytesToHex(nonce, .lower)});
+        self.config_mutex.lockUncancelable(self.io);
+        defer self.config_mutex.unlock(self.io);
+        self.clipboard[self.clipboard_count % self.clipboard.len] = .{ .name = name[0..30].*, .image = image };
+        self.clipboard_count += 1;
+        return name;
+    }
+
+    /// owned_transfer. Never follow a path outside the workspace or fetch a URL.
+    pub fn previewImage(self: *Session, alloc: std.mem.Allocator, path: []const u8) ![]u8 {
+        return loadImage(self, alloc, path);
     }
 
     /// 返回 immutable_shared 冻结系统提示词（用于 --dump-system-prompt 或测试审计）。
     pub fn dumpSystemPrompt(self: *const Session) []const u8 {
         return self.l0_system_prompt;
+    }
+
+    pub fn hasProviderEndpoint(self: *Session) bool {
+        self.config_mutex.lockUncancelable(self.io);
+        defer self.config_mutex.unlock(self.io);
+        return self.cfg.endpoint_url.len != 0;
     }
 
     /// 返回当前是否有 turn 正在执行（无锁原子读取，用于 RPC 忙检测避免阻塞读线程）。
@@ -868,27 +924,9 @@ pub const Session = struct {
         if (!self.state_op_mutex.tryLock()) return error.SessionBusy;
         defer self.state_op_mutex.unlock(self.io);
 
-        var target_msg_count: usize = self.history.items.len;
-        var target_snap_idx: usize = self.jobs.edit_snapshots.items.len;
-        var matched_checkpoint = false;
-
-        for (self.turn_checkpoints.items) |cp| {
-            if (cp.turn_idx == turn_idx) {
-                target_msg_count = cp.msg_count;
-                target_snap_idx = cp.edit_snapshot_idx;
-                matched_checkpoint = true;
-                break;
-            } else if (cp.turn_idx < turn_idx) {
-                target_msg_count = cp.msg_count;
-                target_snap_idx = cp.edit_snapshot_idx;
-                matched_checkpoint = true;
-            }
-        }
-        if (!matched_checkpoint and turn_idx == 0) {
-            target_msg_count = 0;
-            target_snap_idx = 0;
-        }
-
+        const target = self.rewindTarget(turn_idx);
+        const target_msg_count = target.messages;
+        const target_snap_idx = target.snapshots;
         const cut_idx = @min(target_msg_count, self.history.items.len);
         for (self.history.items[cut_idx..]) |entry| {
             if (entry.kind != .system_note) return true;
@@ -952,83 +990,150 @@ pub const Session = struct {
 
     /// 不可变分支分叉：递增 branch_generation、按需从 BlobStore 还原 EditSnapshotRef 文件快照并向 L1 尾部追加 `<branch_fork>`。
     pub fn rewindToTurnWithFiles(self: *Session, turn_idx: u32, restore_files: bool) !RewindResult {
+        return self.rewindScoped(turn_idx, restore_files, false);
+    }
+
+    fn rewindTarget(self: *Session, turn_idx: u32) struct { messages: usize, snapshots: usize } {
+        var msgs = self.history.items.len;
+        var snaps = self.jobs.edit_snapshots.items.len;
+        if (turn_idx == 0) {
+            msgs = 0;
+            snaps = 0;
+        }
+        for (self.turn_checkpoints.items) |cp| {
+            if (cp.turn_idx > turn_idx) break;
+            msgs = cp.msg_count;
+            snaps = cp.edit_snapshot_idx;
+            if (cp.turn_idx == turn_idx) break;
+        }
+        return .{ .messages = msgs, .snapshots = @min(snaps, self.jobs.edit_snapshots.items.len) };
+    }
+
+    const RestoreFile = struct {
+        first: tools.EditSnapshotRef,
+        latest: [32]u8,
+        conflict: bool = false,
+    };
+
+    // Borrow paths from edit_snapshots under state_op_mutex. Only the earliest pre-image
+    // of each path will be written. An intervening manual edit breaks the chain.
+    fn planRestore(self: *Session, alloc: std.mem.Allocator, start: usize) ![]RestoreFile {
+        var files: std.ArrayList(RestoreFile) = .empty;
+        errdefer files.deinit(alloc);
+        var keys = std.heap.ArenaAllocator.init(alloc);
+        defer keys.deinit();
+        var indices: std.StringHashMapUnmanaged(usize) = .empty;
+        defer indices.deinit(alloc);
+        for (self.jobs.edit_snapshots.items[start..]) |snap| {
+            // Resolve the directory against the same cwd as readRestoreFile.
+            // Keep the final component intact so a symlink cannot stand in for a file.
+            var buf: [std.fs.max_path_bytes]u8 = undefined;
+            const parent = std.fs.path.dirname(snap.path) orelse ".";
+            const n = std.Io.Dir.cwd().realPathFile(self.io, parent, &buf) catch 0;
+            const key = if (n == 0) snap.path else try std.fs.path.join(keys.allocator(), &.{ buf[0..n], std.fs.path.basename(snap.path) });
+            const entry = try indices.getOrPut(alloc, key);
+            if (!entry.found_existing) {
+                entry.value_ptr.* = files.items.len;
+                try files.append(alloc, .{ .first = snap, .latest = snap.written_sha256 });
+            } else {
+                const file = &files.items[entry.value_ptr.*];
+                if (snap.prev_sha256 == null or !std.mem.eql(u8, &file.latest, &snap.prev_sha256.?)) file.conflict = true;
+                file.latest = snap.written_sha256;
+            }
+        }
+        for (files.items) |*file| {
+            const current = readRestoreFile(self.io, alloc, file.first.path) catch {
+                file.conflict = true;
+                continue;
+            };
+            defer alloc.free(current);
+            if (!matchesDigest(current, file.latest)) file.conflict = true;
+        }
+        return files.toOwnedSlice(alloc);
+    }
+
+    fn originalBytes(self: *Session, alloc: std.mem.Allocator, snap: tools.EditSnapshotRef) ![]u8 {
+        const bytes = try self.blobs.readImmutable(self.io, alloc, snap.prev_blob_id orelse return error.BlobDigestMismatch);
+        errdefer alloc.free(bytes);
+        if (!matchesDigest(bytes, snap.prev_sha256 orelse return error.BlobDigestMismatch)) return error.BlobDigestMismatch;
+        return bytes;
+    }
+
+    /// Owned by the caller (owned_transfer). Read-only, bounded first changed line for the dock.
+    pub fn previewRestoreJson(self: *Session, alloc: std.mem.Allocator, turn_idx: u32) ![]u8 {
+        if (!self.state_op_mutex.tryLock()) return error.SessionBusy;
+        defer self.state_op_mutex.unlock(self.io);
+        const files = try self.planRestore(alloc, self.rewindTarget(turn_idx).snapshots);
+        defer alloc.free(files);
+        if (files.len == 0) return error.NoFileSnapshots;
+        var selected = files[0];
+        for (files) |file| if (file.conflict) {
+            selected = file;
+            break;
+        };
+        const original = try self.originalBytes(alloc, selected.first);
+        defer alloc.free(original);
+        const current = readRestoreFile(self.io, alloc, selected.first.path) catch null;
+        defer if (current) |bytes| alloc.free(bytes);
+        const disk = current orelse "";
+        var src = std.mem.splitScalar(u8, disk, '\n');
+        var dst = std.mem.splitScalar(u8, original, '\n');
+        var line: usize = 1;
+        while (true) : (line += 1) {
+            const a = src.next();
+            const b = dst.next();
+            if (a != null and b != null and std.mem.eql(u8, a.?, b.?)) continue;
+            var w: std.Io.Writer.Allocating = .init(alloc);
+            errdefer w.deinit();
+            try w.writer.print("{{\"preview_turn\":{d},\"file_count\":{d},\"conflict\":{},\"line\":{d},\"path\":", .{
+                turn_idx, files.len, selected.conflict or !matchesDigest(disk, selected.latest), line,
+            });
+            try writePreviewString(&w.writer, selected.first.path);
+            try w.writer.writeAll(",\"before\":");
+            try writePreviewString(&w.writer, if (current == null) "(missing or unreadable)" else a orelse "");
+            try w.writer.writeAll(",\"after\":");
+            try writePreviewString(&w.writer, b orelse "");
+            try w.writer.writeByte('}');
+            return w.toOwnedSlice();
+        }
+    }
+
+    pub fn rewindScoped(self: *Session, turn_idx: u32, restore_files: bool, files_only: bool) !RewindResult {
         if (!self.state_op_mutex.tryLock()) return error.SessionBusy;
         defer self.state_op_mutex.unlock(self.io);
         const l0 = self.allocs.l0;
-
-        var target_msg_count: usize = self.history.items.len;
-        var target_snap_idx: usize = self.jobs.edit_snapshots.items.len;
-        var matched_checkpoint = false;
-
-        for (self.turn_checkpoints.items) |cp| {
-            if (cp.turn_idx == turn_idx) {
-                target_msg_count = cp.msg_count;
-                target_snap_idx = cp.edit_snapshot_idx;
-                matched_checkpoint = true;
-                break;
-            } else if (cp.turn_idx < turn_idx) {
-                target_msg_count = cp.msg_count;
-                target_snap_idx = cp.edit_snapshot_idx;
-                matched_checkpoint = true;
-            }
-        }
-        if (!matched_checkpoint and turn_idx == 0) {
-            target_msg_count = 0;
-            target_snap_idx = 0;
-        }
-
+        const target = self.rewindTarget(turn_idx);
+        const target_msg_count = target.messages;
+        const target_snap_idx = target.snapshots;
         var restored_count: usize = 0;
         if (restore_files and target_snap_idx < self.jobs.edit_snapshots.items.len) {
-            // Preflight: verify every snapshot blob exists and matches prev_sha256 before
-            // modifying any workspace file or mutating session state.
-            {
-                var vi: usize = self.jobs.edit_snapshots.items.len;
-                while (vi > target_snap_idx) {
-                    vi -= 1;
-                    const snap = self.jobs.edit_snapshots.items[vi];
-                    if (snap.prev_blob_id) |bid| {
-                        const orig_bytes = try self.blobs.readImmutable(self.io, l0, bid);
-                        defer l0.free(orig_bytes);
-                        if (snap.prev_sha256) |expected_sha| {
-                            var actual_sha: [32]u8 = undefined;
-                            std.crypto.hash.sha2.Sha256.hash(orig_bytes, &actual_sha, .{});
-                            if (!std.mem.eql(u8, &actual_sha, &expected_sha)) {
-                                return error.BlobDigestMismatch;
-                            }
-                        }
-                    }
-                }
+            const files = try self.planRestore(l0, target_snap_idx);
+            defer l0.free(files);
+            for (files) |file| if (file.conflict) return error.ExternalEdit;
+            // Preserve the all-blob integrity gate even for intermediate snapshots.
+            for (self.jobs.edit_snapshots.items[target_snap_idx..]) |snap| {
+                l0.free(try self.originalBytes(l0, snap));
             }
-
-            var i: usize = self.jobs.edit_snapshots.items.len;
-            while (i > target_snap_idx) {
-                i -= 1;
-                const snap = self.jobs.edit_snapshots.items[i];
-                if (snap.prev_blob_id) |bid| {
-                    const orig_bytes = try self.blobs.readImmutable(self.io, l0, bid);
-                    defer l0.free(orig_bytes);
-
-                    var sha: [32]u8 = undefined;
-                    std.crypto.hash.sha2.Sha256.hash(orig_bytes, &sha, .{});
-                    if (snap.prev_sha256) |expected_sha| {
-                        if (!std.mem.eql(u8, &sha, &expected_sha)) {
-                            return error.BlobDigestMismatch;
-                        }
-                    }
-
-                    try writeFileAtomicSync(self.io, snap.path, orig_bytes);
-                    try self.jobs.recordFileState(snap.path, .{
-                        .mtime_ns = std.Io.Timestamp.now(self.io, .real).nanoseconds,
-                        .size = orig_bytes.len,
-                        .sha256 = sha,
-                    });
-                    restored_count += 1;
-                }
+            for (files) |file| {
+                const orig_bytes = try self.originalBytes(l0, file.first);
+                defer l0.free(orig_bytes);
+                try writeFileAtomicSync(self.io, l0, file.first.path, orig_bytes, file.latest);
+                try self.jobs.recordFileState(file.first.path, .{
+                    .mtime_ns = std.Io.Timestamp.now(self.io, .real).nanoseconds,
+                    .size = orig_bytes.len,
+                    .sha256 = file.first.prev_sha256.?,
+                });
+                restored_count += 1;
             }
             while (self.jobs.edit_snapshots.items.len > target_snap_idx) {
                 const popped = self.jobs.edit_snapshots.pop().?;
-                self.jobs.l0.free(popped.path);
+                l0.free(popped.path);
             }
+        }
+        if (files_only) {
+            if (restored_count == 0) return error.NoFileSnapshots;
+            for (self.turn_checkpoints.items) |*cp| cp.edit_snapshot_idx = @min(cp.edit_snapshot_idx, target_snap_idx);
+            return .{ .from_turn = turn_idx, .new_branch_generation = self.branch_generation, .files_restored = true, .restored_file_count = restored_count };
         }
 
         var captured_prompt: []const u8 = "";
@@ -1668,6 +1773,8 @@ pub const Session = struct {
         try w.writer.writeAll(",\"base_url\":");
         try std.json.Stringify.encodeJsonString(self.cfg.endpoint_url, .{}, &w.writer);
         const has_key = self.cfg.api_key.len > 0;
+        const from_env = if (self.ext.config.provenance.get("llm.api_key")) |prov| prov.source == .env else false;
+        try w.writer.print(",\"key_from_env\":{}", .{from_env});
         const masked: []const u8 = if (has_key) ext_mod.redacted_marker else "";
         try w.writer.print(",\"has_api_key\":{},\"api_key_masked\":", .{has_key});
         try std.json.Stringify.encodeJsonString(masked, .{}, &w.writer);
@@ -1703,12 +1810,97 @@ pub const Session = struct {
         return w.toOwnedSlice();
     }
 
-    /// 新增或更新指定 Provider（默认作用于当前活动 Provider），并可选持久化至全局配置。
-    pub fn upsertProvider(self: *Session, provider_id_opt: ?[]const u8, base_url: []const u8, api_key: ?[]const u8, persist: bool) !void {
+    fn providerSecretLocked(self: *Session, pid: []const u8, url: []const u8, key: ?[]const u8) ![]const u8 {
+        if (!ext_mod.ConfigStore.isValidProviderId(pid)) return error.InvalidConfigValue;
+        if (key) |secret| return secret;
+        const p = self.ext.config.getProvider(pid) orelse return error.ProviderNotFound;
+        const active = std.mem.eql(u8, pid, self.ext.config.active_provider);
+        const endpoint = if (active) self.cfg.endpoint_url else p.base_url;
+        if (!std.mem.eql(u8, url, endpoint) and endpoint.len != 0) return error.InvalidConfigValue;
+        return if (active) self.cfg.api_key else p.api_key;
+    }
+
+    /// id/url/key borrowed_in_cb. Reuse only the matching provider's credential.
+    /// The returned JSON is owned_transfer and contains no credentials.
+    pub fn probeProviderJson(self: *Session, alloc: std.mem.Allocator, id: ?[]const u8, url: []const u8, key: ?[]const u8) ![]u8 {
+        const l0 = self.allocs.l0;
+        if (key) |k| {
+            if (std.mem.eql(u8, k, "none") or std.mem.eql(u8, k, ext_mod.redacted_marker) or std.mem.indexOfAny(u8, k, "\r\n") != null) return error.InvalidConfigValue;
+        }
+        var binding: [32]u8 = undefined;
+        const secret = blk: {
+            self.config_mutex.lockUncancelable(self.io);
+            defer self.config_mutex.unlock(self.io);
+            const pid = id orelse self.ext.config.active_provider;
+            const value = try self.providerSecretLocked(pid, url, key);
+            binding = ProviderProbe.fingerprint(pid, url, value, key == null);
+            break :blk try l0.dupe(u8, value);
+        };
+        defer {
+            @memset(secret, 0);
+            l0.free(secret);
+        }
+        const models = llm.fetchModelsWithOptions(self.io, &self.pool_real, l0, url, secret, .{}) catch |err| switch (err) {
+            error.ModelListUnsupported => try l0.alloc(llm.DiscoveredModel, 0),
+            else => return err,
+        };
+        errdefer llm.freeDiscoveredModels(l0, models);
+        const ids = try alloc.alloc([]const u8, models.len);
+        defer alloc.free(ids);
+        for (models, ids) |m, *out| out.* = m.id;
+        self.config_mutex.lockUncancelable(self.io);
+        defer self.config_mutex.unlock(self.io);
+        self.probe_id +%= 1;
+        const json = try std.json.Stringify.valueAlloc(alloc, .{ .probe_id = self.probe_id, .models = ids }, .{});
+        if (self.provider_probe) |old| old.deinit(l0);
+        self.provider_probe = .{ .binding = binding, .models = models };
+        return json;
+    }
+
+    /// url/key/model borrowed_in_cb. The session copies the confirmed values.
+    pub fn connectProvider(self: *Session, probe_id: u64, id: ?[]const u8, url: []const u8, key: ?[]const u8, model: []const u8) !usize {
         const l0 = self.allocs.l0;
         self.config_mutex.lockUncancelable(self.io);
         defer self.config_mutex.unlock(self.io);
+        const probe = self.provider_probe orelse return error.ExpiredProbe;
+        const target = id orelse self.ext.config.active_provider;
+        const binding = ProviderProbe.fingerprint(target, url, try self.providerSecretLocked(target, url, key), key == null);
+        if (self.probe_id != probe_id or !std.mem.eql(u8, &probe.binding, &binding)) return error.ExpiredProbe;
+        if (std.mem.trim(u8, model, " \t\r\n").len == 0) return error.InvalidConfigValue;
+        if (probe.models.len > 0) {
+            for (probe.models) |m| {
+                if (std.mem.eql(u8, m.id, model)) break;
+            } else return error.ModelNotFound;
+        }
+        const update_key = if (key) |k| (if (k.len == 0) "none" else k) else null;
+        try self.upsertProviderLocked(id, url, update_key, false);
+        const pid = id orelse self.ext.config.active_provider;
+        try self.ext.config.setManualModel(pid, if (probe.models.len == 0) model else "");
+        self.ext.config.clearDiscoveredModelsForProvider(pid);
+        for (probe.models) |m| {
+            try self.ext.config.upsertDiscoveredModelForProvider(pid, m.id, m.context_window, m.max_output_tokens, m.supports_vision, m.supports_reasoning);
+        }
+        // The first named provider can replace the builtin active slot on upsert.
+        if (std.mem.eql(u8, pid, self.ext.config.active_provider)) {
+            try self.selectModelForProviderLocked(pid, model, null, true);
+        } else {
+            try self.ext.config.saveGlobalConfig(self.io);
+        }
+        const count = probe.models.len;
+        probe.deinit(l0);
+        self.provider_probe = null;
+        return count;
+    }
 
+    /// 新增或更新指定 Provider（默认作用于当前活动 Provider），并可选持久化至全局配置。
+    pub fn upsertProvider(self: *Session, provider_id_opt: ?[]const u8, base_url: []const u8, api_key: ?[]const u8, persist: bool) !void {
+        self.config_mutex.lockUncancelable(self.io);
+        defer self.config_mutex.unlock(self.io);
+        return self.upsertProviderLocked(provider_id_opt, base_url, api_key, persist);
+    }
+
+    fn upsertProviderLocked(self: *Session, provider_id_opt: ?[]const u8, base_url: []const u8, api_key: ?[]const u8, persist: bool) !void {
+        const l0 = self.allocs.l0;
         const raw_id = if (provider_id_opt) |pid| std.mem.trim(u8, pid, " \t\r\n") else self.ext.config.active_provider;
         const target_id = if (raw_id.len > 0) raw_id else self.ext.config.active_provider;
         const trimmed_url = std.mem.trim(u8, base_url, " \t\r\n");
@@ -1725,7 +1917,21 @@ pub const Session = struct {
         const id_copy = try l0.dupe(u8, target_id);
         defer l0.free(id_copy);
 
-        try self.ext.config.upsertProvider(id_copy, trimmed_url, norm_key, null, .cli);
+        // The initial key can borrow ConfigStore.api_key. An upsert replaces that
+        // allocation even if the user leaves the key field blank. Hold a session
+        // copy without writing an environment-only key into credentials.json.
+        if (norm_key == null and self.owned_api_key == null and self.cfg.api_key.len > 0 and
+            std.mem.eql(u8, id_copy, self.ext.config.active_provider))
+        {
+            const copy = try l0.dupe(u8, self.cfg.api_key);
+            self.owned_api_key = copy;
+            self.cfg.api_key = copy;
+        }
+        const retain_env = norm_key == null and std.mem.eql(u8, id_copy, self.ext.config.active_provider) and
+            if (self.ext.config.provenance.get("llm.api_key")) |pr| pr.source == .env else false;
+        // An environment override must not move an underlying stored key to a new URL.
+        const stored_key = if (retain_env and !std.mem.eql(u8, trimmed_url, self.cfg.endpoint_url)) "" else norm_key;
+        try self.ext.config.upsertProvider(id_copy, trimmed_url, stored_key, null, .cli);
         invalidateModelRefreshCacheLocked(self, id_copy);
         if (std.mem.eql(u8, id_copy, self.ext.config.active_provider)) {
             try self.ext.config.setKey("provider.base_url", trimmed_url, .cli);
@@ -1740,6 +1946,9 @@ pub const Session = struct {
                 if (self.owned_api_key) |old| l0.free(old);
                 self.owned_api_key = key_dup;
                 self.cfg.api_key = key_dup;
+            } else if (self.owned_api_key) |retained| {
+                try self.ext.config.setKey("provider.api_key", retained, .cli);
+                if (retain_env) self.ext.config.provenance.getPtr("llm.api_key").?.source = .env;
             }
         }
 
@@ -1781,6 +1990,36 @@ pub const Session = struct {
         if (persist) {
             try self.ext.config.saveGlobalConfig(self.io);
         }
+    }
+
+    /// id/name borrowed_in_cb. Management never chooses a different active provider.
+    pub fn manageProvider(self: *Session, id: []const u8, enabled: ?bool, name: ?[]const u8, remove: bool) !void {
+        self.config_mutex.lockUncancelable(self.io);
+        defer self.config_mutex.unlock(self.io);
+        const cfg = &self.ext.config;
+        if ((remove or enabled == false) and std.mem.eql(u8, id, cfg.active_provider)) return error.ProviderInUse;
+        if (remove) {
+            // Serialize a view first. A read-only config must leave the live provider intact.
+            var view = cfg.*;
+            view.providers = try cfg.providers.clone(cfg.l0);
+            defer view.providers.deinit(cfg.l0);
+            if (!view.providers.remove(id)) return error.ProviderNotFound;
+            view.saveGlobalConfig(self.io) catch |err| {
+                cfg.saveSelection(self.io) catch {};
+                return err;
+            };
+            try cfg.removeProvider(id);
+        } else {
+            const old = cfg.getProvider(id) orelse return error.ProviderNotFound;
+            const old_name = try self.allocs.l0.dupe(u8, old.display_name);
+            defer self.allocs.l0.free(old_name);
+            try cfg.setProviderOptions(id, enabled, name);
+            cfg.saveSelection(self.io) catch |err| {
+                try cfg.setProviderOptions(id, old.enabled, old_name);
+                return err;
+            };
+        }
+        invalidateModelRefreshCacheLocked(self, id);
     }
 
     /// 移除指定 Provider，并同步回退后的活动 Provider 与配置。
@@ -1850,6 +2089,7 @@ pub const Session = struct {
                 out.deinit(l0);
             }
             for (raw_ids) |rid| {
+                if (!self.ext.config.getProvider(rid).?.enabled) continue;
                 try out.append(l0, try l0.dupe(u8, rid));
             }
             break :blk try out.toOwnedSlice(l0);
@@ -1892,6 +2132,19 @@ pub const Session = struct {
         return .{ .discovered_count = total, .from_cache = all_from_cache };
     }
 
+    /// provider/model borrowed_in_cb. Only update a pair after verifying its own endpoint.
+    pub fn selectVerifiedModel(self: *Session, provider: ?[]const u8, model: []const u8, effort: ?ext_mod.EffortLevel, persist: bool) !void {
+        const l0 = self.allocs.l0;
+        const pid = if (provider) |id| try l0.dupe(u8, id) else try self.getActiveProviderAlloc(l0);
+        defer l0.free(pid);
+        self.refresh_mutex.lockUncancelable(self.io);
+        defer self.refresh_mutex.unlock(self.io);
+        _ = try self.refreshSingleProviderModelsWithOptions(pid, .{
+            .force = true,
+            .selection = .{ .id = model, .effort = effort, .persist = persist },
+        });
+    }
+
     fn refreshSingleProviderModelsWithOptions(self: *Session, pid: []const u8, opts: RefreshModelsOptions) !RefreshModelsResult {
         const l0 = self.allocs.l0;
         const now_ms: i64 = @intCast(@divTrunc(std.Io.Timestamp.now(self.io, .awake).nanoseconds, std.time.ns_per_ms));
@@ -1900,7 +2153,10 @@ pub const Session = struct {
         var eff_key: []u8 = &.{};
         defer {
             if (eff_url.len > 0) l0.free(eff_url);
-            if (eff_key.len > 0) l0.free(eff_key);
+            if (eff_key.len > 0) {
+                @memset(eff_key, 0);
+                l0.free(eff_key);
+            }
         }
 
         {
@@ -1908,6 +2164,7 @@ pub const Session = struct {
             defer self.config_mutex.unlock(self.io);
 
             const p = self.ext.config.getProvider(pid) orelse return error.ProviderNotFound;
+            if (!p.enabled) return error.ProviderDisabled;
             if (!opts.force and opts.ttl_ms > 0) {
                 if (self.last_models_refresh_ms.get(pid)) |last_ms| {
                     if (now_ms >= last_ms and @as(u64, @intCast(now_ms - last_ms)) < opts.ttl_ms) {
@@ -1927,25 +2184,37 @@ pub const Session = struct {
 
             const is_active = std.mem.eql(u8, pid, self.ext.config.active_provider);
             const url_src = if (is_active) self.cfg.endpoint_url else p.base_url;
+            if (url_src.len == 0) return error.ProviderNotConfigured;
             const key_src = if (is_active) self.cfg.api_key else p.api_key;
             eff_url = try l0.dupe(u8, url_src);
             eff_key = if (key_src.len > 0) try l0.dupe(u8, key_src) else &.{};
         }
 
-        const models = try llm.fetchModelsWithOptions(self.io, &self.pool_real, l0, eff_url, eff_key, .{
+        const models = llm.fetchModelsWithOptions(self.io, &self.pool_real, l0, eff_url, eff_key, .{
             .timeout_ms = opts.timeout_ms,
             .max_attempts = 1,
             .cancel_flag = opts.cancel_flag,
-        });
+        }) catch |err| switch (err) {
+            error.ModelListUnsupported => if (opts.selection != null) try l0.alloc(llm.DiscoveredModel, 0) else return err,
+            else => return err,
+        };
         defer llm.freeDiscoveredModels(l0, models);
 
         {
             self.config_mutex.lockUncancelable(self.io);
             defer self.config_mutex.unlock(self.io);
 
-            if (self.ext.config.getProvider(pid) == null) return error.ProviderNotFound;
+            const p = self.ext.config.getProvider(pid) orelse return error.ProviderNotFound;
             const is_active = std.mem.eql(u8, pid, self.ext.config.active_provider);
+            if (!p.enabled or !std.mem.eql(u8, eff_url, if (is_active) self.cfg.endpoint_url else p.base_url) or
+                !std.mem.eql(u8, eff_key, if (is_active) self.cfg.api_key else p.api_key)) return error.ExpiredProbe;
 
+            if (opts.selection) |selection| {
+                const requested = if (self.ext.config.getModelProfileForProvider(pid, selection.id)) |profile| profile.api_model_id else selection.id;
+                for (models) |m| {
+                    if (std.mem.eql(u8, m.id, requested)) break;
+                } else if (models.len != 0 or p.manual_model.len == 0 or !std.mem.eql(u8, p.manual_model, selection.id)) return error.ModelNotFound;
+            }
             self.ext.config.clearDiscoveredModelsForProvider(pid);
             var current_in_discovered = false;
             for (models) |m| {
@@ -1960,11 +2229,26 @@ pub const Session = struct {
                 );
             }
 
-            if (is_active) {
+            if (opts.selection) |selection| {
+                // Restore the previous pair if writing the selected model fails.
+                const old_provider = try l0.dupe(u8, self.ext.config.active_provider);
+                defer l0.free(old_provider);
+                const old_model = try l0.dupe(u8, self.ext.config.model);
+                defer l0.free(old_model);
+                const old_effort = self.active_effort;
+                const old_caps = .{ self.cfg.context_window, self.active_max_output_tokens, self.active_supports_vision, self.active_supports_reasoning };
+                try self.selectModelForProviderLocked(pid, selection.id, selection.effort, false);
+                if (selection.persist) self.ext.config.saveSelection(self.io) catch |err| {
+                    try self.selectModelForProviderLocked(old_provider, old_model, old_effort, false);
+                    self.cfg.context_window, self.active_max_output_tokens, self.active_supports_vision, self.active_supports_reasoning = old_caps;
+                    return err;
+                };
+                return .{ .discovered_count = models.len, .from_cache = false };
+            } else if (is_active) {
                 if (current_in_discovered) {
                     self.syncCapabilitiesFromProfile(true);
-                } else if (models.len > 0 and !self.hasCliModelOverride()) {
-                    try self.selectModelForProviderLocked(pid, models[0].id, null, false);
+                } else if (models.len > 0 and (if (self.ext.config.provenance.get("model")) |pr| pr.source == .builtin else true)) {
+                    try self.selectModelForProviderLocked(pid, models[0].id, null, opts.persist_first_model);
                 } else {
                     self.syncCapabilitiesFromProfile(true);
                 }
@@ -2006,8 +2290,16 @@ pub const Session = struct {
         var it = self.ext.config.models.iterator();
         while (it.next()) |e| {
             const p = e.value_ptr.*;
+            const provider = self.ext.config.getProvider(p.provider_id) orelse continue;
+            if (!provider.enabled) continue;
+            if (provider.manual_model.len != 0 and !p.discovered) continue;
             if (prov_has_discovered.contains(p.provider_id) and !p.discovered) continue;
             try list.append(alloc, p);
+        }
+        var providers = self.ext.config.providers.valueIterator();
+        while (providers.next()) |p| {
+            if (!p.enabled or p.manual_model.len == 0 or prov_has_discovered.contains(p.id)) continue;
+            try list.append(alloc, .{ .alias = p.manual_model, .api_model_id = p.manual_model, .provider_id = p.id, .source = .global });
         }
         std.mem.sort(ext_mod.ModelProfile, list.items, self.ext.config.active_provider, compareModelProfileWithActive);
 
@@ -2030,6 +2322,8 @@ pub const Session = struct {
             try std.json.Stringify.encodeJsonString(m.provider_id, .{}, &w.writer);
             try w.writer.writeAll(",\"qualified_id\":");
             try std.json.Stringify.encodeJsonString(qual, .{}, &w.writer);
+            if (!m.discovered and self.ext.config.getProvider(m.provider_id).?.manual_model.len != 0)
+                try w.writer.writeAll(",\"manual\":true");
             try w.writer.print(
                 ",\"context_window\":{d},\"max_output_tokens\":{d},\"supports_vision\":{},\"supports_reasoning\":{},\"default_effort\":\"{s}\",\"discovered\":{}}}",
                 .{
@@ -2079,7 +2373,7 @@ pub const Session = struct {
         const resolved_pair = self.ext.config.resolveProviderModel(trimmed);
         const eff_prov = if (target_prov_raw.len > 0) target_prov_raw else resolved_pair.provider;
         const eff_model = if (target_prov_raw.len > 0) blk: {
-            if (resolved_pair.provider_explicit and std.mem.eql(u8, resolved_pair.provider, target_prov_raw)) {
+            if (resolved_pair.provider_explicit and std.mem.eql(u8, resolved_pair.provider, target_prov_raw) and self.ext.config.getModelProfileForProvider(target_prov_raw, trimmed) == null) {
                 break :blk resolved_pair.model;
             }
             break :blk trimmed;
@@ -2099,8 +2393,12 @@ pub const Session = struct {
         const cfg_key_name: []const u8 = if (resolved_prof) |p| p.alias else model_in_owned;
 
         const model_dup = try l0.dupe(u8, resolved_id);
-        errdefer l0.free(model_dup);
-        try self.ext.config.setKey("model", cfg_key_name, .cli);
+        {
+            errdefer l0.free(model_dup);
+            const pair = try l0.print("{s}/{s}", .{ prov_owned, cfg_key_name });
+            defer l0.free(pair);
+            try self.ext.config.setKey("model", pair, .cli);
+        }
         if (self.owned_model) |old| l0.free(old);
         self.owned_model = model_dup;
         self.cfg.model = model_dup;
@@ -2198,13 +2496,6 @@ pub const Session = struct {
         if (persist) {
             try self.ext.config.saveGlobalConfig(self.io);
         }
-    }
-
-    fn hasCliModelOverride(self: *const Session) bool {
-        if (self.ext.config.provenance.get("model")) |prov| {
-            return prov.source == .cli;
-        }
-        return false;
     }
 
     fn lookupModelProfile(self: *const Session, id_or_alias: []const u8) ?ext_mod.ModelProfile {
@@ -2370,8 +2661,12 @@ pub const Session = struct {
         const root = if (self.ext.cwd.len > 0) self.ext.cwd else ".";
         const trimmed_q = std.mem.trim(u8, query, " \t\r\n");
 
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        var filter = ReferenceFilter.init(self, arena.allocator());
         const DirEntry = struct {
             rel: []u8,
+            rules: ?*const ReferenceFilter.Rules = null,
             depth: usize,
         };
         var dir_stack: std.ArrayList(DirEntry) = .empty;
@@ -2401,38 +2696,37 @@ pub const Session = struct {
                 try std.fs.path.join(alloc, &.{ root, cur.rel });
             defer alloc.free(full_dir);
 
-            var dir = std.Io.Dir.cwd().openDir(self.io, full_dir, .{ .iterate = true }) catch continue;
+            var dir = std.Io.Dir.cwd().openDir(self.io, full_dir, .{ .iterate = true, .follow_symlinks = false }) catch continue;
             defer dir.close(self.io);
+            const rules = try filter.extend(cur.rules, dir, cur.rel.len);
 
             var it = dir.iterate();
             while (try it.next(self.io)) |entry| {
                 if (entry.name.len == 0 or std.mem.eql(u8, entry.name, ".") or std.mem.eql(u8, entry.name, "..")) continue;
-                if (isExcludedWorkspaceDir(entry.name) and entry.kind == .directory) continue;
+                if (entry.kind != .file and entry.kind != .directory) continue;
 
                 const rel_child = if (cur.rel.len == 0)
                     try alloc.dupe(u8, entry.name)
                 else
                     try alloc.print("{s}/{s}", .{ cur.rel, entry.name });
 
+                if (filter.excluded(rules, rel_child, entry.kind == .directory)) {
+                    alloc.free(rel_child);
+                    continue;
+                }
                 if (entry.kind == .directory) {
-                    if (cur.depth + 1 <= workspace_scan_max_depth and !isExcludedWorkspaceDir(entry.name)) {
-                        try dir_stack.append(alloc, .{ .rel = rel_child, .depth = cur.depth + 1 });
+                    if (cur.depth + 1 <= workspace_scan_max_depth) {
+                        try dir_stack.append(alloc, .{ .rel = rel_child, .depth = cur.depth + 1, .rules = rules });
                     } else {
                         alloc.free(rel_child);
                     }
                     continue;
                 }
 
-                if (entry.kind == .file or entry.kind == .sym_link) {
-                    if (trimmed_q.len == 0 or containsAsciiIgnoreCase(rel_child, trimmed_q)) {
-                        try files.append(alloc, rel_child);
-                        if (files.items.len >= workspace_scan_max_collected) break;
-                    } else {
-                        alloc.free(rel_child);
-                    }
-                } else {
-                    alloc.free(rel_child);
-                }
+                if (trimmed_q.len == 0 or containsAsciiIgnoreCase(rel_child, trimmed_q)) {
+                    try files.append(alloc, rel_child);
+                    if (files.items.len >= workspace_scan_max_collected) break;
+                } else alloc.free(rel_child);
             }
         }
 
@@ -2527,6 +2821,27 @@ pub const Session = struct {
         defer self.mutex.unlock(self.io);
         if (self.events.items.len == 0) return null;
         return self.events.orderedRemove(0);
+    }
+
+    /// stop is borrowed_in_cb. Drains already queued events before returning null.
+    /// The returned Event is owned_transfer and must be released with freeEvent.
+    pub fn waitEvent(self: *Session, stop: *const std.atomic.Value(bool)) std.Io.Cancelable!?Event {
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+        while (self.events.items.len == 0) {
+            if (stop.load(.acquire)) return null;
+            try self.event_cond.wait(self.io, &self.mutex);
+        }
+        return self.events.orderedRemove(0);
+    }
+
+    /// stop is borrowed_in_cb. Hold the queue lock across shutdown notification
+    /// so a consumer cannot miss it between checking the predicate and waiting.
+    pub fn stopEventPump(self: *Session, stop: *std.atomic.Value(bool)) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        stop.store(true, .release);
+        self.event_cond.broadcast(self.io);
     }
 
     pub fn freeEvent(self: *const Session, ev: Event) void {
@@ -3188,6 +3503,7 @@ fn stageWalHydrationFromRecords(
                     .role = role_d,
                     .content = content_d,
                     .est_tokens = estimateTokens(prompt),
+                    .images = try ImageSet.fromWal(obj.get("images")),
                 });
             },
             .step_assistant => {
@@ -3855,7 +4171,46 @@ const HistoryEntryKind = enum {
     system_note,
 };
 
+const ImageRef = mem_mod.SegmentStore.Attachment;
+const ImageSet = struct {
+    items: [4]ImageRef = undefined,
+    count: usize = 0,
+    const max_bytes = 4 * 1024 * 1024;
+    const max_total = 8 * 1024 * 1024;
+    fn checkSpace(self: *const ImageSet, size: usize) !void {
+        var total = size;
+        for (self.items[0..self.count]) |prev| total += prev.size;
+        if (size > max_bytes or total > max_total) return error.ImageTooLarge;
+        if (self.count == self.items.len) return error.TooManyImages;
+    }
+
+    fn append(self: *ImageSet, image: ImageRef) !void {
+        try self.checkSpace(image.size);
+        self.items[self.count] = image;
+        self.count += 1;
+    }
+
+    fn fromWal(value: ?std.json.Value) !ImageSet {
+        var images: ImageSet = .{};
+        const list = value orelse return images;
+        if (list != .array) return error.InvalidImageRecord;
+        for (list.array.items) |item| {
+            if (item != .object) return error.InvalidImageRecord;
+            const id = item.object.get("id") orelse return error.InvalidImageRecord;
+            const len = item.object.get("size") orelse return error.InvalidImageRecord;
+            const hex = item.object.get("sha256") orelse return error.InvalidImageRecord;
+            if (id != .integer or id.integer < 0 or len != .integer or len.integer <= 0 or len.integer > max_bytes or
+                hex != .string or hex.string.len != 64) return error.InvalidImageRecord;
+            var hash: [32]u8 = undefined;
+            _ = try std.fmt.hexToBytes(&hash, hex.string);
+            try images.append(.{ .id = @intCast(id.integer), .size = @intCast(len.integer), .sha256 = hash });
+        }
+        return images;
+    }
+};
+
 const HistoryEntry = struct {
+    images: ImageSet = .{},
     turn_id: u64,
     step_idx: u32,
     kind: HistoryEntryKind,
@@ -3915,6 +4270,7 @@ fn cloneHistoryEntry(l0: std.mem.Allocator, src: HistoryEntry) !HistoryEntry {
     const tc_json = if (src.tool_calls_json.len > 0) try l0.dupe(u8, src.tool_calls_json) else @as([]u8, &.{});
     errdefer if (tc_json.len > 0) l0.free(tc_json);
     return .{
+        .images = src.images,
         .turn_id = src.turn_id,
         .step_idx = src.step_idx,
         .kind = src.kind,
@@ -4326,9 +4682,11 @@ fn emitEvent(self: *Session, payload: EventPayload) !void {
             .branch_generation = bg,
             .payload = copied,
         });
+        self.event_cond.signal(self.io);
         break :blk s;
     };
-    traceEmitEvent(self, seq, copied);
+    // The consumer may already have freed the queued copy after the unlock.
+    traceEmitEvent(self, seq, payload);
 }
 
 fn traceEmitSessionWal(self: *Session) void {
@@ -5458,13 +5816,21 @@ fn clampUtf8Bytes(s: []const u8, max_bytes: usize) []const u8 {
     return s[0..i];
 }
 
-fn makeTurnAcceptedPayload(self: *const Session, alloc: std.mem.Allocator, prompt: []const u8) ![]u8 {
+fn makeTurnAcceptedPayload(self: *const Session, alloc: std.mem.Allocator, prompt: []const u8, images: *const ImageSet) ![]u8 {
     var w: std.Io.Writer.Allocating = .init(alloc);
     errdefer w.deinit();
     try w.writer.writeAll("{\"prompt\":");
     try std.json.Stringify.encodeJsonString(clampUtf8Bytes(prompt, 8192), .{}, &w.writer);
     try w.writer.writeAll(",\"model\":");
     try std.json.Stringify.encodeJsonString(self.ext.config.model, .{}, &w.writer);
+    if (images.count > 0) {
+        try w.writer.writeAll(",\"images\":[");
+        for (images.items[0..images.count], 0..) |image, i| {
+            if (i != 0) try w.writer.writeByte(',');
+            try w.writer.print("{{\"id\":{d},\"size\":{d},\"sha256\":\"{s}\"}}", .{ image.id, image.size, std.fmt.bytesToHex(image.sha256, .lower) });
+        }
+        try w.writer.writeByte(']');
+    }
     try w.writer.writeByte('}');
     return w.toOwnedSlice();
 }
@@ -5562,6 +5928,161 @@ fn drainPendingSteersIntoL1(self: *Session) !usize {
     return drained.items.len;
 }
 
+// Match a single component without recursion. A star never crosses a slash.
+fn matchRefComponent(pattern: []const u8, name: []const u8) bool {
+    var p: usize = 0;
+    var i: usize = 0;
+    var star: ?usize = null;
+    var retry: usize = 0;
+    while (i < name.len) {
+        if (p < pattern.len) {
+            var end = p + 1;
+            const matched = switch (pattern[p]) {
+                '*' => {
+                    star = end;
+                    retry = i;
+                    p = end;
+                    continue;
+                },
+                '?' => true,
+                '\\' => blk: {
+                    if (end >= pattern.len) break :blk false;
+                    end += 1;
+                    break :blk pattern[p + 1] == name[i];
+                },
+                '[' => blk: {
+                    const stop = std.mem.indexOfScalarPos(u8, pattern, end, ']') orelse break :blk name[i] == '[';
+                    const neg = end < stop and (pattern[end] == '!' or pattern[end] == '^');
+                    if (neg) end += 1;
+                    var hit = false;
+                    while (end < stop) : (end += 1) {
+                        if (end + 2 < stop and pattern[end + 1] == '-') {
+                            hit = hit or (name[i] >= pattern[end] and name[i] <= pattern[end + 2]);
+                            end += 2;
+                        } else hit = hit or name[i] == pattern[end];
+                    }
+                    end = stop + 1;
+                    break :blk hit != neg;
+                },
+                else => pattern[p] == name[i],
+            };
+            if (matched) {
+                i += 1;
+                p = end;
+                continue;
+            }
+        }
+        p = star orelse return false;
+        retry += 1;
+        i = retry;
+    }
+    return std.mem.trimStart(u8, pattern[p..], "*").len == 0;
+}
+
+fn matchRefPattern(raw: []const u8, path: []const u8, directory: bool) bool {
+    if (!directory and std.mem.endsWith(u8, raw, "/")) return false;
+    const pattern = std.mem.trimEnd(u8, raw, "/");
+    if (std.mem.indexOfScalar(u8, pattern, '/') == null) return matchRefComponent(pattern, std.fs.path.basename(path));
+    var pat = std.mem.trimStart(u8, pattern, "/");
+    var rest = path;
+    var globstar: ?[]const u8 = null;
+    var retry = rest;
+    while (rest.len != 0) {
+        const n = std.mem.indexOfScalar(u8, rest, '/') orelse rest.len;
+        const m = std.mem.indexOfScalar(u8, pat, '/') orelse pat.len;
+        if (std.mem.eql(u8, pat[0..m], "**")) {
+            if (m == pat.len) return true;
+            pat = pat[m + 1 ..];
+            globstar = pat;
+            retry = rest;
+            continue;
+        }
+        if (matchRefComponent(pat[0..m], rest[0..n])) {
+            if (m == pat.len and n == rest.len) return true;
+            if (m < pat.len and n < rest.len) {
+                rest = rest[n + 1 ..];
+                pat = pat[m + 1 ..];
+                continue;
+            }
+        }
+        pat = globstar orelse return false;
+        const skip = std.mem.indexOfScalar(u8, retry, '/') orelse return false;
+        retry = retry[skip + 1 ..];
+        rest = retry;
+    }
+    return false;
+}
+
+// An immutable rule chain is shared by siblings for one enumeration. Rebuild
+// it on open, including image preview, so a stale completion cannot attach a
+// file that became ignored. Do not follow symlinks or invoke a shell.
+const ReferenceFilter = struct {
+    io: std.Io,
+    arena: std.mem.Allocator,
+    configured: []const []const u8,
+    remaining: usize = 8 * 1024 * 1024,
+
+    const Rules = struct {
+        parent: ?*const Rules,
+        base: usize,
+        lines: []const u8,
+    };
+
+    fn init(session: *Session, arena: std.mem.Allocator) ReferenceFilter {
+        return .{ .io = session.io, .arena = arena, .configured = session.ext.config.reference_excludes.items };
+    }
+
+    fn extend(self: *ReferenceFilter, parent: ?*const Rules, dir: std.Io.Dir, base: usize) !?*const Rules {
+        var rules = parent;
+        for ([_][]const u8{ ".git/info/exclude", ".gitignore", ".ignore", ".rgignore", ".zbitignore" }) |name| {
+            const git = std.mem.eql(u8, name, ".git/info/exclude");
+            if (git and base != 0) continue;
+            if (git) {
+                const git_meta = dir.statFile(self.io, ".git", .{ .follow_symlinks = false }) catch continue;
+                if (git_meta.kind != .directory) continue;
+                const info = dir.statFile(self.io, ".git/info", .{ .follow_symlinks = false }) catch continue;
+                if (info.kind != .directory) continue;
+            }
+            const meta = dir.statFile(self.io, name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+                error.FileNotFound => continue,
+                else => return error.ReferenceExcluded,
+            };
+            if (meta.kind != .file) continue;
+            const file = try dir.openFile(self.io, name, .{ .follow_symlinks = false, .allow_directory = false });
+            defer file.close(self.io);
+            const stat = try file.stat(self.io);
+            if (stat.kind != .file or stat.size == 0) continue;
+            if (stat.size > self.remaining) return error.ReferenceExcluded;
+            const buf = try self.arena.alloc(u8, @intCast(stat.size));
+            self.remaining -= buf.len;
+            if (try file.readPositionalAll(self.io, buf, 0) != buf.len) return error.ReferenceExcluded;
+            const node = try self.arena.create(Rules);
+            node.* = .{ .parent = rules, .base = if (base == 0) 0 else base + 1, .lines = buf };
+            rules = node;
+        }
+        return rules;
+    }
+
+    fn excluded(self: *const ReferenceFilter, rules: ?*const Rules, path: []const u8, directory: bool) bool {
+        const leaf = std.fs.path.basename(path);
+        if (isExcludedWorkspaceDir(leaf) or std.mem.eql(u8, leaf, ".gitignore") or std.mem.eql(u8, leaf, ".ignore") or
+            std.mem.eql(u8, leaf, ".rgignore") or std.mem.eql(u8, leaf, ".zbitignore")) return true;
+        for (self.configured) |pat| if (matchRefPattern(pat, path, directory)) return true;
+        var cursor = rules;
+        while (cursor) |r| : (cursor = r.parent) {
+            var lines = std.mem.splitBackwardsScalar(u8, r.lines, '\n');
+            while (lines.next()) |line| {
+                var pat = std.mem.trimEnd(u8, line, "\r");
+                while (pat.len > 0 and pat[pat.len - 1] == ' ' and !std.mem.endsWith(u8, pat, "\\ ")) pat = pat[0 .. pat.len - 1];
+                if (pat.len == 0 or pat[0] == '#') continue;
+                const negated = pat[0] == '!';
+                if (matchRefPattern(pat[@intFromBool(negated)..], path[r.base..], directory)) return !negated;
+            }
+        }
+        return false;
+    }
+};
+
 fn isExcludedWorkspaceDir(name: []const u8) bool {
     const excluded = [_][]const u8{
         ".git",
@@ -5600,24 +6121,47 @@ fn isSafeWorkspaceRelPath(rel: []const u8) bool {
     return true;
 }
 
+// Resolve one component at a time. A final O_NOFOLLOW alone would still
+// allow a symlink in an intermediate directory to escape the workspace.
+fn openWorkspaceRef(session: *Session, root: []const u8, rel: []const u8) !std.Io.File {
+    const io = session.io;
+    if (!isSafeWorkspaceRelPath(rel) or std.mem.indexOfScalar(u8, rel, 0) != null) return error.InvalidReference;
+    var arena = std.heap.ArenaAllocator.init(session.allocs.l0);
+    defer arena.deinit();
+    var filter = ReferenceFilter.init(session, arena.allocator());
+    var rules: ?*const ReferenceFilter.Rules = null;
+    var dir = try std.Io.Dir.cwd().openDir(io, root, .{});
+    defer dir.close(io);
+    var path: std.ArrayList(u8) = .empty;
+    var it = std.mem.tokenizeScalar(u8, rel, '/');
+    var leaf = it.next() orelse return error.InvalidReference;
+    while (true) {
+        const next = it.next();
+        if (!std.mem.eql(u8, leaf, ".")) {
+            rules = try filter.extend(rules, dir, path.items.len);
+            if (path.items.len > 0) try path.append(filter.arena, '/');
+            try path.appendSlice(filter.arena, leaf);
+            if (filter.excluded(rules, path.items, next != null)) return error.ReferenceExcluded;
+            if (next == null) break;
+            const child = try dir.openDir(io, leaf, .{ .follow_symlinks = false });
+            dir.close(io);
+            dir = child;
+        }
+        leaf = next orelse return error.InvalidReference;
+    }
+    if ((try dir.statFile(io, leaf, .{ .follow_symlinks = false })).kind != .file) return error.InvalidReference;
+    return dir.openFile(io, leaf, .{ .follow_symlinks = false, .allow_directory = false });
+}
+
 fn readWorkspaceTextFileForAtRef(
-    io: std.Io,
+    session: *Session,
     alloc: std.mem.Allocator,
     root: []const u8,
     rel: []const u8,
     max_bytes: usize,
 ) !?struct { data: []u8, truncated: bool } {
-    if (!isSafeWorkspaceRelPath(rel)) return null;
-    const clean_rel = if (std.mem.startsWith(u8, rel, "./")) rel[2..] else rel;
-    if (clean_rel.len == 0) return null;
-
-    const full_path = if (root.len == 0 or std.mem.eql(u8, root, "."))
-        try alloc.dupe(u8, clean_rel)
-    else
-        try std.fs.path.join(alloc, &.{ root, clean_rel });
-    defer alloc.free(full_path);
-
-    const file = std.Io.Dir.cwd().openFile(io, full_path, .{}) catch return null;
+    const io = session.io;
+    const file = openWorkspaceRef(session, root, rel) catch |err| return if (err == error.ReferenceExcluded) err else null;
     defer file.close(io);
 
     var rbuf: [4096]u8 = undefined;
@@ -5629,7 +6173,7 @@ fn readWorkspaceTextFileForAtRef(
     var has_nul = false;
     while (true) {
         var tmp: [4096]u8 = undefined;
-        const n = r.interface.readSliceShort(&tmp) catch break;
+        const n = r.interface.readSliceShort(&tmp) catch return error.InvalidReference;
         if (n == 0) break;
         const slice = tmp[0..n];
         if (std.mem.indexOfScalar(u8, slice, 0) != null) {
@@ -5650,6 +6194,14 @@ fn readWorkspaceTextFileForAtRef(
         return null;
     }
 
+    if (truncated) {
+        var cut: usize = 0;
+        while (cut < 3 and out.written().len != 0 and !std.unicode.utf8ValidateSlice(out.written())) : (cut += 1) out.writer.end -= 1;
+    }
+    if (!std.unicode.utf8ValidateSlice(out.written())) {
+        out.deinit();
+        return null;
+    }
     const owned = try out.toOwnedSlice();
     return .{ .data = owned, .truncated = truncated };
 }
@@ -5674,80 +6226,205 @@ fn isAtRefDelimiterBefore(prompt: []const u8, idx: usize) bool {
         prev == '"' or prev == '\'' or prev == ',' or prev == ':';
 }
 
-/// 扫描用户 prompt 中的 `@<skill|file>` 引用并按需追加至 L1 尾部（严禁改写 L0）。
-fn expandAtReferences(self: *Session, prompt: []const u8) !void {
-    const l0 = self.allocs.l0;
-    const root = if (self.ext.cwd.len > 0) self.ext.cwd else ".";
+fn mimeForName(name: []const u8) ?[]const u8 {
+    const ext = std.fs.path.extension(name);
+    if (std.ascii.eqlIgnoreCase(ext, ".png")) return "image/png";
+    if (std.ascii.eqlIgnoreCase(ext, ".jpg") or std.ascii.eqlIgnoreCase(ext, ".jpeg")) return "image/jpeg";
+    if (std.ascii.eqlIgnoreCase(ext, ".gif")) return "image/gif";
+    if (std.ascii.eqlIgnoreCase(ext, ".webp")) return "image/webp";
+    return null;
+}
 
-    var seen: [Session.at_ref_max_expansions][]const u8 = undefined;
-    var seen_count: usize = 0;
+fn validDimensions(w: u32, h: u32) bool {
+    return w > 0 and h > 0 and @as(u64, w) * h <= 40_000_000;
+}
 
-    var i: usize = 0;
-    while (i < prompt.len and seen_count < Session.at_ref_max_expansions) : (i += 1) {
-        if (prompt[i] != '@' or !isAtRefDelimiterBefore(prompt, i)) continue;
-        const start = i + 1;
-        var end = start;
-        while (end < prompt.len and !std.ascii.isWhitespace(prompt[end])) : (end += 1) {}
-        i = end;
-
-        var token = std.mem.trimEnd(u8, prompt[start..end], ",;)]}\"'!?");
-        if (token.len == 0) continue;
-
-        // Avoid duplicating identical @refs in the same prompt
-        var dup = false;
-        for (seen[0..seen_count]) |prev_tok| {
-            if (std.mem.eql(u8, prev_tok, token)) {
-                dup = true;
-                break;
-            }
-        }
-        if (dup) continue;
-
-        // Try exact token first, then strip a single trailing sentence period if needed
-        var candidate_buf: [2][]const u8 = .{ token, "" };
-        var candidate_n: usize = 1;
-        if (token.len > 1 and token[token.len - 1] == '.') {
-            candidate_buf[1] = token[0 .. token.len - 1];
-            candidate_n = 2;
-        }
-
-        for (candidate_buf[0..candidate_n]) |cand| {
-            if (cand.len == 0) continue;
-            if (self.ext.findSkill(cand)) |_| {
-                const tag = self.ext.formatSkillTag(self.io, l0, cand) catch null;
-                if (tag) |skill_note| {
-                    defer l0.free(skill_note);
-                    try self.appendL1TailNote(skill_note);
-                    try self.recordActiveSkill(cand);
-                    seen[seen_count] = token;
-                    seen_count += 1;
-                    break;
-                }
-            }
-
-            if (try readWorkspaceTextFileForAtRef(self.io, l0, root, cand, Session.at_ref_max_file_bytes)) |loaded| {
-                defer l0.free(loaded.data);
-                const clean_rel = if (std.mem.startsWith(u8, cand, "./")) cand[2..] else cand;
-                var w: std.Io.Writer.Allocating = .init(l0);
-                defer w.deinit();
-                try w.writer.writeAll("<file path=\"");
-                try writeXmlAttrEscapedLocal(&w.writer, clean_rel);
-                if (loaded.truncated) {
-                    try w.writer.writeAll("\" truncated=\"true");
-                }
-                try w.writer.writeAll("\">\n");
-                try w.writer.writeAll(loaded.data);
-                if (loaded.data.len == 0 or loaded.data[loaded.data.len - 1] != '\n') {
-                    try w.writer.writeByte('\n');
-                }
-                try w.writer.writeAll("</file>");
-                try self.appendL1TailNote(w.written());
-                seen[seen_count] = token;
-                seen_count += 1;
-                break;
-            }
+// Header and container validation, not a full pixel decoder. In particular a
+// signature alone must never turn unrelated binary content into an upload.
+fn imageMime(bytes: []const u8) ![]const u8 {
+    if (bytes.len > ImageSet.max_bytes) return error.ImageTooLarge;
+    if (bytes.len < 24) return error.InvalidImage;
+    if (std.mem.startsWith(u8, bytes, "\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")) {
+        const width = std.mem.readInt(u32, bytes[16..20], .big);
+        const height = std.mem.readInt(u32, bytes[20..24], .big);
+        if (!validDimensions(width, height)) return error.InvalidImage;
+        var pos: usize = 8;
+        var data = false;
+        while (pos + 12 <= bytes.len) {
+            const n = std.mem.readInt(u32, bytes[pos..][0..4], .big);
+            if (n > bytes.len - pos - 12) return error.InvalidImage;
+            const chunk = bytes[pos + 4 ..][0..4];
+            const end = pos + 8 + n;
+            if (std.hash.Crc32.hash(bytes[pos + 4 .. end]) != std.mem.readInt(u32, bytes[end..][0..4], .big)) return error.InvalidImage;
+            if (std.mem.eql(u8, chunk, "IDAT") and n > 0) data = true;
+            pos = end + 4;
+            if (std.mem.eql(u8, chunk, "IEND") and data and n == 0 and pos == bytes.len) return "image/png";
         }
     }
+    if (std.mem.startsWith(u8, bytes, "\xff\xd8\xff") and std.mem.endsWith(u8, bytes, "\xff\xd9")) {
+        var pos: usize = 2;
+        var frame = false;
+        while (pos + 4 < bytes.len and bytes[pos] == 0xff) {
+            const marker = bytes[pos + 1];
+            if (marker == 0xff) {
+                pos += 1;
+                continue;
+            }
+            const len = std.mem.readInt(u16, bytes[pos + 2 ..][0..2], .big);
+            if (len < 2 or len > bytes.len - pos - 2) return error.InvalidImage;
+            if (marker >= 0xc0 and marker <= 0xc3 and len >= 8) {
+                frame = validDimensions(std.mem.readInt(u16, bytes[pos + 5 ..][0..2], .big), std.mem.readInt(u16, bytes[pos + 7 ..][0..2], .big));
+            }
+            if (marker == 0xda and frame and pos + 4 + len < bytes.len) return "image/jpeg";
+            pos += 2 + @as(usize, len);
+        }
+    }
+    if ((std.mem.startsWith(u8, bytes, "GIF89a") or std.mem.startsWith(u8, bytes, "GIF87a")) and
+        validDimensions(std.mem.readInt(u16, bytes[6..8], .little), std.mem.readInt(u16, bytes[8..10], .little)) and
+        bytes[bytes.len - 1] == 0x3b and std.mem.indexOfScalar(u8, bytes[13..], 0x2c) != null) return "image/gif";
+    if (std.mem.startsWith(u8, bytes, "RIFF") and std.mem.eql(u8, bytes[8..15], "WEBPVP8") and
+        std.mem.readInt(u32, bytes[4..8], .little) == bytes.len - 8 and bytes.len >= 30 and
+        std.mem.readInt(u32, bytes[16..20], .little) <= bytes.len - 20)
+    {
+        const ok = switch (bytes[15]) {
+            ' ' => std.mem.eql(u8, bytes[23..26], "\x9d\x01\x2a") and validDimensions(std.mem.readInt(u16, bytes[26..28], .little) & 0x3fff, std.mem.readInt(u16, bytes[28..30], .little) & 0x3fff),
+            'L' => blk: {
+                const size = std.mem.readInt(u32, bytes[21..25], .little);
+                break :blk bytes[20] == 0x2f and validDimensions((size & 0x3fff) + 1, ((size >> 14) & 0x3fff) + 1);
+            },
+            'X' => bytes.len > 38 and validDimensions(@as(u32, std.mem.readInt(u24, bytes[24..27], .little)) + 1, @as(u32, std.mem.readInt(u24, bytes[27..30], .little)) + 1),
+            else => false,
+        };
+        if (ok) return "image/webp";
+    }
+    return error.InvalidImage;
+}
+
+fn saveImage(self: *Session, data: []const u8, expected: []const u8) !ImageRef {
+    if (!std.mem.eql(u8, try imageMime(data), expected)) return error.InvalidImage;
+    return persistImage(self, data, expected);
+}
+
+fn persistImage(self: *Session, data: []const u8, mime: []const u8) !ImageRef {
+    if (self.blobs.root_dir.len == 0) return error.BlobStoreDisabled;
+    const saved = try self.blobs.writeAtomicWithSha256(self.io, data, mime);
+    return .{ .id = saved.id, .sha256 = saved.sha256, .size = data.len };
+}
+
+fn readVerifiedImage(self: *Session, alloc: std.mem.Allocator, ref: ImageRef) ![]u8 {
+    const bytes = self.blobs.readImmutable(self.io, alloc, ref.id) catch return error.ImageUnavailable;
+    errdefer alloc.free(bytes);
+    var sha: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &sha, .{});
+    if (bytes.len != ref.size or !std.mem.eql(u8, &sha, &ref.sha256)) return error.ImageUnavailable;
+    return bytes;
+}
+
+fn clipboardRef(self: *Session, path: []const u8) !?ImageRef {
+    if (path.len != 30 or !std.mem.startsWith(u8, path, "paste-") or !std.mem.endsWith(u8, path, ".png")) return null;
+    for (path[6..26]) |c| if (!std.ascii.isHex(c)) return null;
+    self.config_mutex.lockUncancelable(self.io);
+    defer self.config_mutex.unlock(self.io);
+    for (self.clipboard[0..@min(self.clipboard_count, self.clipboard.len)]) |*entry| {
+        if (std.mem.eql(u8, &entry.name, path)) return entry.image;
+    }
+    return error.ImageUnavailable;
+}
+
+fn loadImage(self: *Session, alloc: std.mem.Allocator, path: []const u8) ![]u8 {
+    const expected = mimeForName(path) orelse return error.InvalidImage;
+    if (try clipboardRef(self, path)) |ref| return readVerifiedImage(self, alloc, ref);
+    const root = if (self.ext.cwd.len > 0) self.ext.cwd else ".";
+    const file = openWorkspaceRef(self, root, path) catch |err| return if (err == error.ReferenceExcluded) err else error.ImageUnavailable;
+    defer file.close(self.io);
+    const size = (try file.stat(self.io)).size;
+    if (size > ImageSet.max_bytes) return error.ImageTooLarge;
+    const bytes = try alloc.alloc(u8, @intCast(size));
+    errdefer alloc.free(bytes);
+    if (try file.readPositionalAll(self.io, bytes, 0) != size or !std.mem.eql(u8, try imageMime(bytes), expected)) return error.InvalidImage;
+    return bytes;
+}
+
+const References = struct {
+    const Note = struct { name: []const u8, body: ?[]const u8 = null, skill: bool = false };
+    notes: std.ArrayList(Note) = .empty,
+    images: ImageSet = .{},
+
+    fn apply(refs: *const References, self: *Session) !void {
+        for (refs.notes.items) |note| {
+            if (note.body) |body| try self.appendL1TailNote(body);
+            if (note.skill) try self.recordActiveSkill(note.name);
+        }
+    }
+};
+
+fn prepareReferences(self: *Session, arena: std.mem.Allocator, prompt: []const u8) !References {
+    const root = if (self.ext.cwd.len > 0) self.ext.cwd else ".";
+    var refs: References = .{};
+    var i: usize = 0;
+    scan: while (i < prompt.len) : (i += 1) {
+        if (prompt[i] != '@' or !isAtRefDelimiterBefore(prompt, i)) continue;
+        const start = i + 1;
+        i = start;
+        const quoted = start < prompt.len and prompt[start] == '"';
+        const token = if (quoted) blk: {
+            i += 1;
+            while (i < prompt.len and prompt[i] != '"') : (i += 1) {
+                if (prompt[i] == '\\' and i + 1 < prompt.len) i += 1;
+            }
+            if (i >= prompt.len) return error.InvalidReference;
+            break :blk std.json.parseFromSliceLeaky([]const u8, arena, prompt[start .. i + 1], .{}) catch return error.InvalidReference;
+        } else blk: {
+            while (i < prompt.len and !std.ascii.isWhitespace(prompt[i])) : (i += 1) {}
+            break :blk std.mem.trimEnd(u8, prompt[start..i], ",;)]}\"'!?");
+        };
+        if (token.len == 0) continue;
+        for (refs.notes.items) |note| if (std.mem.eql(u8, token, note.name)) continue :scan;
+        if (refs.notes.items.len >= Session.at_ref_max_expansions) return error.TooManyReferences;
+        var cand = token;
+        while (true) {
+            if (self.ext.findSkill(cand)) |_| {
+                if (self.ext.formatSkillTag(self.io, arena, cand) catch null) |body| {
+                    try refs.notes.append(arena, .{ .name = cand, .body = body, .skill = true });
+                    continue :scan;
+                }
+            }
+            if (mimeForName(cand)) |mime| {
+                self.config_mutex.lockUncancelable(self.io);
+                const supported = self.active_supports_vision;
+                self.config_mutex.unlock(self.io);
+                if (!supported) return error.ImageModelUnsupported;
+                const image = try clipboardRef(self, cand) orelse blk: {
+                    const bytes = try loadImage(self, self.allocs.l0, cand);
+                    defer self.allocs.l0.free(bytes);
+                    try refs.images.checkSpace(bytes.len);
+                    break :blk try persistImage(self, bytes, mime);
+                };
+                try refs.images.append(image);
+                try refs.notes.append(arena, .{ .name = token });
+                continue :scan;
+            }
+            if (try readWorkspaceTextFileForAtRef(self, arena, root, cand, Session.at_ref_max_file_bytes)) |loaded| {
+                const clean_rel = if (std.mem.startsWith(u8, cand, "./")) cand[2..] else cand;
+                var w: std.Io.Writer.Allocating = .init(arena);
+                try w.writer.writeAll("<file path=\"");
+                try writeXmlAttrEscapedLocal(&w.writer, clean_rel);
+                if (loaded.truncated) try w.writer.writeAll("\" truncated=\"true");
+                try w.writer.writeAll("\">\n");
+                try w.writer.writeAll(loaded.data);
+                if (loaded.data.len == 0 or loaded.data[loaded.data.len - 1] != '\n') try w.writer.writeByte('\n');
+                try w.writer.writeAll("</file>");
+                try refs.notes.append(arena, .{ .name = token, .body = w.written() });
+                continue :scan;
+            }
+            if (quoted or cand.len < 2 or cand[cand.len - 1] != '.') break;
+            if (cand.len != token.len) break;
+            cand = cand[0 .. cand.len - 1];
+        }
+        // Bare mentions remain text. Never silently substitute a shorter quoted path.
+        if (quoted or (isSafeWorkspaceRelPath(cand) and std.fs.path.extension(cand).len > 1)) return error.InvalidReference;
+    }
+    return refs;
 }
 
 const StepToolDigest = struct {
@@ -5928,8 +6605,24 @@ fn runModelStep(
     try hdr_w.writer.writeAll("},");
 
     var send_parts: std.ArrayList(llm.SendPart) = .empty;
+    var offset: usize = 0;
+    var pending = self.segments.insertions.items;
+    var total: usize = 0;
     for (self.segments.segs.items) |seg| {
-        try send_parts.append(l2, .{ .raw_json = seg.buf[0..seg.len] });
+        var start: usize = 0;
+        while (pending.len > 0 and pending[0].offset < offset + seg.len) : (pending = pending[1..]) {
+            const image = pending[0].attachment;
+            if (!cfg_snap.active_supports_vision) return error.ImageModelUnsupported;
+            total += image.size;
+            if (total > 24 * 1024 * 1024) return error.ImageHistoryTooLarge;
+            const end = pending[0].offset - offset;
+            if (end != start) try send_parts.append(l2, .{ .raw_json = seg.buf[start..end] });
+            start = end;
+            const bytes = try readVerifiedImage(self, l2, image);
+            try send_parts.append(l2, .{ .attachment_blob = .{ .id = image.id, .mime = try imageMime(bytes), .bytes = bytes } });
+        }
+        try send_parts.append(l2, .{ .raw_json = seg.buf[start..seg.len] });
+        offset += seg.len;
     }
     const tail_json = try buildChatTailJsonFromSnap(l2, cfg_snap);
     var http_err_detail: []u8 = &.{};
@@ -5975,11 +6668,13 @@ fn runModelStep(
     var out_stats = stats;
     if (out_stats.usage.prompt_tokens == 0) {
         out_stats.usage.prompt_tokens = self.estimateTotalTokens();
+        out_stats.usage.prompt_estimated = true;
     }
     if (out_stats.usage.completion_tokens == 0) {
         const total_out_bytes = step_ctx.text.items.len + step_ctx.reasoning_bytes;
         if (total_out_bytes > 0) {
             out_stats.usage.completion_tokens = (total_out_bytes + (bytes_per_token - 1)) / bytes_per_token;
+            out_stats.usage.completion_estimated = true;
         }
     }
     if (out_stats.tok_per_sec <= 0 and out_stats.usage.completion_tokens > 0) {
@@ -5992,8 +6687,9 @@ fn runModelStep(
         self.history_mutex.lockUncancelable(self.io);
         defer self.history_mutex.unlock(self.io);
         if (out_stats.usage.prompt_tokens > 0) self.last_prompt_tokens = out_stats.usage.prompt_tokens;
-        if (out_stats.usage.cached_tokens > 0) self.last_cached_tokens = out_stats.usage.cached_tokens;
-        if (out_stats.usage.cache_n > 0) self.last_cache_n = out_stats.usage.cache_n;
+        // A miss must not reuse the hit count from a previous request.
+        self.last_cached_tokens = out_stats.usage.cached_tokens;
+        self.last_cache_n = out_stats.usage.cache_n;
     }
     self.session_total_tokens += out_stats.usage.prompt_tokens + out_stats.usage.completion_tokens;
     traceEmitLlmRequest(self, l2, turn_id, step_idx, attempt_id, cfg_snap, out_stats, true, "");
@@ -6548,7 +7244,10 @@ fn executeTurn(self: *Session, prompt: []const u8, emitted_done: *bool) !void {
         });
     }
 
-    const turn_wal_payload = try makeTurnAcceptedPayload(self, l0, prompt);
+    var ref_arena = std.heap.ArenaAllocator.init(l0);
+    defer ref_arena.deinit();
+    const refs = try prepareReferences(self, ref_arena.allocator(), prompt);
+    const turn_wal_payload = try makeTurnAcceptedPayload(self, l0, prompt, &refs.images);
     defer l0.free(turn_wal_payload);
     appendWalWithPayload(self, .turn_accepted, turn_id, 0, 0, "", turn_wal_payload) catch |err| {
         emitted_done.* = true;
@@ -6573,11 +7272,13 @@ fn executeTurn(self: *Session, prompt: []const u8, emitted_done: *bool) !void {
             .role = role_d,
             .content = content_d,
             .est_tokens = estimateTokens(prompt),
+            .images = refs.images,
         });
         owned_in_history = true;
         try appendSerializedHistoryEntry(&self.segments, l0, &self.history.items[self.history.items.len - 1]);
     }
-    try expandAtReferences(self, prompt);
+    try refs.apply(self);
+    _ = ref_arena.reset(.free_all);
 
     const init_cfg = blk: {
         self.config_mutex.lockUncancelable(self.io);
@@ -6690,7 +7391,9 @@ fn writeProvidersArrayJson(cfg: *const ext_mod.ConfigStore, alloc: std.mem.Alloc
         try std.json.Stringify.encodeJsonString(p.id, .{}, writer);
         try writer.writeAll(",\"base_url\":");
         try std.json.Stringify.encodeJsonString(p.base_url, .{}, writer);
-        try writer.writeAll(",\"auth\":");
+        try writer.writeAll(",\"display_name\":");
+        try std.json.Stringify.encodeJsonString(p.display_name, .{}, writer);
+        try writer.print(",\"enabled\":{},\"auth\":", .{p.enabled});
         try std.json.Stringify.encodeJsonString(p.auth, .{}, writer);
         try writer.print(",\"has_api_key\":{},\"is_active\":{}}}", .{ p.api_key.len > 0, is_act });
     }
@@ -6942,6 +7645,19 @@ fn appendSerializedHistoryEntry(segments: *mem_mod.SegmentStore, l0: std.mem.All
         try w.writer.writeAll("{\"role\":");
         try std.json.Stringify.encodeJsonString(entry.role, .{}, &w.writer);
         try w.writer.writeAll(",\"content\":");
+        if (entry.images.count != 0) {
+            try w.writer.writeAll("[{\"type\":\"text\",\"text\":");
+            try std.json.Stringify.encodeJsonString(entry.content, .{}, &w.writer);
+            try w.writer.writeByte('}');
+            const offset = segments.total_bytes + w.written().len;
+            try w.writer.writeAll("]}");
+            try segments.insertions.ensureUnusedCapacity(l0, entry.images.count);
+            _ = try segments.append(l0, w.written());
+            for (entry.images.items[0..entry.images.count]) |image| {
+                segments.insertions.appendAssumeCapacity(.{ .offset = offset, .attachment = image });
+            }
+            return;
+        }
         try std.json.Stringify.encodeJsonString(entry.content, .{}, &w.writer);
         try w.writer.writeByte('}');
     }
@@ -7482,24 +8198,42 @@ fn readFileChunkedChecked(
     };
 }
 
-fn writeFileAtomicSync(io: std.Io, path: []const u8, data: []const u8) !void {
+fn matchesDigest(bytes: []const u8, expected: [32]u8) bool {
+    var actual: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &actual, .{});
+    return std.mem.eql(u8, &actual, &expected);
+}
+
+fn writePreviewString(w: *std.Io.Writer, text: []const u8) !void {
+    const clipped = clampUtf8Bytes(text, 300);
+    try std.json.Stringify.encodeJsonString(if (std.unicode.utf8ValidateSlice(clipped)) clipped else "(binary)", .{}, w);
+}
+
+fn readRestoreFile(io: std.Io, alloc: std.mem.Allocator, path: []const u8) ![]u8 {
+    const cwd = std.Io.Dir.cwd();
+    const st = try cwd.statFile(io, path, .{ .follow_symlinks = false });
+    if (st.kind != .file) return error.ExternalEdit;
+    return cwd.readFileAlloc(io, path, alloc, .limited(8 * 1024 * 1024));
+}
+
+fn writeFileAtomicSync(io: std.Io, alloc: std.mem.Allocator, path: []const u8, data: []const u8, expected: [32]u8) !void {
     const cwd = std.Io.Dir.cwd();
     const parent_sub = std.fs.path.dirname(path) orelse ".";
-    if (!std.mem.eql(u8, parent_sub, ".")) {
-        try cwd.createDirPath(io, parent_sub);
-    }
     var dir = try cwd.openDir(io, parent_sub, .{ .iterate = true });
     defer dir.close(io);
 
     const base = std.fs.path.basename(path);
     var atomic = try dir.createFileAtomic(io, base, .{
-        .make_path = true,
+        .make_path = false,
         .replace = true,
     });
     defer atomic.deinit(io);
 
     try atomic.file.writeStreamingAll(io, data);
     try atomic.file.sync(io);
+    const current = readRestoreFile(io, alloc, path) catch return error.ExternalEdit;
+    defer alloc.free(current);
+    if (!matchesDigest(current, expected)) return error.ExternalEdit;
     try atomic.replace(io);
     const os_tag = @import("builtin").os.tag;
     if (os_tag == .linux or os_tag.isDarwin()) {
@@ -8954,6 +9688,37 @@ test "rewindToTurnWithFiles restores EditSnapshotRef file snapshot and appends <
     defer gpa.free(after_edit);
     try std.testing.expectEqualStrings("mutated line\n", after_edit);
 
+    // Preview is advisory. A changed or deleted target at execution must not be overwritten.
+    const before = try sess.previewRestoreJson(gpa, 0);
+    defer gpa.free(before);
+    try std.testing.expect(std.mem.indexOf(u8, before, "\"conflict\":false") != null);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = demo_path, .data = "external edit\n" });
+    const conflict = try sess.previewRestoreJson(gpa, 0);
+    defer gpa.free(conflict);
+    try std.testing.expect(std.mem.indexOf(u8, conflict, "\"conflict\":true") != null);
+    try std.testing.expectError(error.ExternalEdit, sess.rewindToTurnWithFiles(0, true));
+    try std.testing.expectEqual(@as(u32, 0), sess.branch_generation);
+    const unchanged = try std.Io.Dir.cwd().readFileAlloc(io, demo_path, gpa, .limited(4096));
+    defer gpa.free(unchanged);
+    try std.testing.expectEqualStrings("external edit\n", unchanged);
+    try std.Io.Dir.cwd().deleteFile(io, demo_path);
+    try std.testing.expectError(error.ExternalEdit, sess.rewindToTurnWithFiles(0, true));
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = demo_path, .data = after_edit });
+    // Consecutive edits under different spellings still form a single digest chain.
+    const dotted = try l2.print("./{s}", .{demo_path});
+    const absolute = try std.Io.Dir.cwd().realPathFileAlloc(io, demo_path, l2);
+    for ([_][]const u8{ dotted, absolute }, [_][]const u8{ "mutated", "again" }, [_][]const u8{ "again", "final" }, 0..) |path, old, new, i| {
+        const read = try std.json.Stringify.valueAlloc(l2, .{ .path = path }, .{});
+        const edit = try std.json.Stringify.valueAlloc(l2, .{ .path = path, .old_text = old, .new_text = new }, .{});
+        try sched.submitAtSlot(.{ .step_idx = @intCast(2 + i * 2), .tool_index = 0 }, .{ .call_id = "read-alias", .name = "read", .args_json = read });
+        _ = try sched.joinAll();
+        try sched.submitAtSlot(.{ .step_idx = @intCast(3 + i * 2), .tool_index = 0 }, .{ .call_id = "edit-alias", .name = "edit", .args_json = edit });
+        _ = try sched.joinAll();
+    }
+    try std.testing.expectEqual(@as(usize, 3), sess.jobs.edit_snapshots.items.len);
+    const combined = try sess.previewRestoreJson(gpa, 0);
+    defer gpa.free(combined);
+    try std.testing.expect(std.mem.indexOf(u8, combined, "\"file_count\":1,\"conflict\":false") != null);
     // Fork back to turn 0 with restore_files=true
     const rw = try sess.rewindToTurnWithFiles(0, true);
     try std.testing.expectEqual(@as(u32, 1), rw.new_branch_generation);
@@ -8964,6 +9729,16 @@ test "rewindToTurnWithFiles restores EditSnapshotRef file snapshot and appends <
     const after_rewind = try std.Io.Dir.cwd().readFileAlloc(io, demo_path, gpa, .limited(4096));
     defer gpa.free(after_rewind);
     try std.testing.expectEqualStrings("original line\n", after_rewind);
+
+    // Files-only restore must not change active messages or the branch generation.
+    const n = sess.history.items.len;
+    try sched.submitAtSlot(.{ .step_idx = 6, .tool_index = 0 }, .{ .call_id = "c4", .name = "edit", .args_json = edit_args });
+    _ = try sched.joinAll();
+    const files = try sess.rewindScoped(0, true, true);
+    try std.testing.expectEqual(@as(usize, 1), files.restored_file_count);
+    try std.testing.expectEqual(n, sess.history.items.len);
+    try std.testing.expectEqual(rw.new_branch_generation, files.new_branch_generation);
+    try std.testing.expectError(error.NoFileSnapshots, sess.rewindScoped(0, true, true));
 
     // <branch_fork> appended to L1 tail
     const last_entry = sess.history.items[sess.history.items.len - 1];
@@ -9545,6 +10320,49 @@ test "provider discovery, model switching, max_tokens clamp, and reasoning gatin
     try std.testing.expect(std.mem.indexOf(u8, body2, "chat_template_kwargs") == null);
 }
 
+test "reference exclusions respect directories, globstars, negation and config on listing and open" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(root);
+    for ([_][]const u8{ ".git/info", "src/sub", "blocked", ".zbit", "target" }) |dir| try tmp.dir.createDirPath(io, dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = ".git/info/exclude", .data = "local.txt\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".gitignore", .data = "# comment\n/only.md\n*.log\n!keep.log\nblocked/\nsrc/**/raw[0-9].?sv\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/.gitignore", .data = "!read.log\n/sub/temp.txt\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".zbitignore", .data = "private*.png\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".zbit/config.json", .data = "{\"files\":{\"exclude\":[\"**/secret*.md\"]}}" });
+    const excluded = [_][]const u8{ "only.md", "src/sub/temp.txt", "src/sub/raw7.csv", "src/raw1.tsv", "src/debug.log", "local.txt", "blocked/keep.log", "private.png", "src/secret file.md", "target/data.txt" };
+    const visible = [_][]const u8{ "src/only.md", "keep.log", "src/read.log", "src/sub/rawx.csv" };
+    for (excluded ++ visible) |path| try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "fixture" });
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, root, .{});
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+    const sess = try Session.create(&allocs, io, .{ .model = "mock-model" }, &ext, &reg);
+    defer sess.deinit();
+    const listing = try sess.listWorkspaceFilesJson(gpa, "", 64);
+    defer gpa.free(listing);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    for (excluded ++ [_][]const u8{ ".gitignore", "src/.gitignore", ".zbit/config.json", "./src//./secret file.md" }) |path| {
+        const quoted = try arena.allocator().print("\x22{s}\x22", .{path});
+        try std.testing.expect(std.mem.indexOf(u8, listing, quoted) == null);
+        try std.testing.expectError(error.ReferenceExcluded, openWorkspaceRef(sess, root, path));
+    }
+    for (visible) |path| {
+        try std.testing.expect(std.mem.indexOf(u8, listing, path) != null);
+        const file = try openWorkspaceRef(sess, root, path);
+        file.close(io);
+    }
+    // A stale suggestion cannot bypass a newly added exclusion.
+    try tmp.dir.writeFile(io, .{ .sub_path = ".gitignore", .data = "keep.log\n" });
+    try std.testing.expectError(error.ReferenceExcluded, prepareReferences(sess, arena.allocator(), "@keep.log"));
+    try std.testing.expectError(error.ReferenceExcluded, loadImage(sess, arena.allocator(), "private.png"));
+}
+
 test "listWorkspaceFilesJson and expandAtReferences inject skills and workspace files without mutating L0" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -9594,7 +10412,10 @@ test "listWorkspaceFilesJson and expandAtReferences inject skills and workspace 
     try std.testing.expect(std.mem.indexOf(u8, filtered_json, "README.md") == null);
 
     // 2. expandAtReferences expands @zig-style skill + @README.md, skips @../secret and email a@b.com
-    try expandAtReferences(sess, "check @README.md and use @zig-style, skip a@b.com and @../etc/passwd");
+    var ref_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ref_arena.deinit();
+    const refs = try prepareReferences(sess, ref_arena.allocator(), "check @README.md and use @zig-style, skip a@b.com and @../etc/passwd");
+    try refs.apply(sess);
 
     try std.testing.expectEqual(l0_sha_before, sess.l0_prefix_sha256);
     try std.testing.expectEqual(@as(usize, 2), sess.history.items.len);
@@ -13037,4 +13858,41 @@ test "PR #26/#27 review fixes: extra_write_roots approval visibility, MCP deny p
     const v_unavail_strict = classifyToolPermission(sess, gpa, "bash", "{\"command\":\"touch x\",\"extra_write_roots\":[\"/tmp/out\"]}");
     try std.testing.expectEqual(PermissionOutcome.escalate, v_unavail_strict.outcome);
     try std.testing.expect(std.mem.indexOf(u8, v_unavail_strict.reason, "SANDBOX_UNAVAILABLE") != null);
+}
+
+test "session events: wait preserves FIFO, drains on stop and exits an empty queue" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, ".", .{});
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+    const sess = try Session.create(&allocs, io, .{}, &ext, &reg);
+    defer sess.deinit();
+    var stop: std.atomic.Value(bool) = .init(false);
+    try emitEvent(sess, .{ .text_delta = "one" });
+    try emitEvent(sess, .{ .text_delta = "two" });
+    sess.stopEventPump(&stop);
+    for ([_][]const u8{ "one", "two" }) |expected| {
+        const ev = (try sess.waitEvent(&stop)).?;
+        defer sess.freeEvent(ev);
+        try std.testing.expectEqualStrings(expected, ev.payload.text_delta);
+    }
+    try std.testing.expect((try sess.waitEvent(&stop)) == null);
+}
+
+test "image validation rejects malformed records, truncated containers and quota overflow" {
+    const alloc = std.testing.allocator;
+    var images: ImageSet = .{};
+    const ref: ImageRef = .{ .id = 9, .sha256 = @splat(1), .size = ImageSet.max_bytes };
+    try images.append(ref);
+    try images.append(ref);
+    try std.testing.expectError(error.ImageTooLarge, images.append(ref));
+    try std.testing.expectEqual(@as(usize, 2), images.count);
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, "[{\"id\":1,\"size\":-1}]", .{});
+    defer parsed.deinit();
+    try std.testing.expectError(error.InvalidImageRecord, ImageSet.fromWal(parsed.value));
+    try std.testing.expectError(error.InvalidImage, imageMime("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"));
+    try std.testing.expectError(error.InvalidImage, imageMime("\xff\xd8\xffThis is not a JPEG picture\xff\xda\xff\xd9"));
 }

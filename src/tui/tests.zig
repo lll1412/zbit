@@ -184,7 +184,6 @@ const sendApprovalResolveRpc = rpc.sendApprovalResolveRpc;
 const sendQuestionRespondRpc = rpc.sendQuestionRespondRpc;
 const sendJobsListRpc = rpc.sendJobsListRpc;
 const sendJobsKillRpc = rpc.sendJobsKillRpc;
-const sendProviderSetRpc = rpc.sendProviderSetRpc;
 const stepConfigField = rpc.stepConfigField;
 const applyProviderPayload = rpc.applyProviderPayload;
 const applyConfigPayload = rpc.applyConfigPayload;
@@ -547,8 +546,9 @@ test "slash command popup filtering, Tab completion, Enter execution, and Ctrl+P
 
     var matches: [BUILTIN_SLASH_COMMANDS.len]SlashCommandSpec = undefined;
     const n = filterSlashCommands(state.composer.items, &matches);
-    try std.testing.expectEqual(@as(usize, 5), n); // config, compact, context, reconcile, copy
-    try std.testing.expectEqual(SlashCommandId.config, matches[0].id);
+    const expected = [_]SlashCommandId{ .compact, .config, .context, .copy, .reconcile };
+    try std.testing.expectEqual(expected.len, n);
+    for (expected, matches[0..n]) |id, spec| try std.testing.expectEqual(id, spec.id);
 
     // Prepare dummy Vaxis & Client (not used by Ctrl+P or /config panel opening)
     var env_map: std.process.Environ.Map = .init(gpa);
@@ -560,7 +560,8 @@ test "slash command popup filtering, Tab completion, Enter execution, and Ctrl+P
 
     var client = serve.Client.connectFd(gpa, io, -1);
 
-    // Tab autocompletes `/config `
+    // Select the second result and complete it even before the first render.
+    try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = vaxis.Key.down });
     try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = vaxis.Key.tab });
     try std.testing.expectEqualStrings("/config ", state.composer.items);
 
@@ -634,15 +635,20 @@ test "TUI provider/models RPC hydration, model cycling, effort clamping, and /mo
     try std.testing.expect(!state.active_supports_vision);
     try std.testing.expectEqualStrings("high", state.activeEffortStr());
 
-    // Inline edit provider.base_url -> Enter, append URL, Enter saves
+    // Editing an address does not alter the live provider before testing and selection.
     state.panel.config_vp.selected = ConfigFieldId.provider_base_url.idx();
+    const original = try gpa.dupe(u8, state.activeBaseUrl());
+    defer gpa.free(original);
     try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = vaxis.Key.enter });
-    try std.testing.expect(state.inline_edit_active);
-    state.inline_edit_buf.clearRetainingCapacity();
-    try state.inline_edit_buf.appendSlice(gpa, "http://127.0.0.1:9000/v1");
+    try std.testing.expect(state.provider_setup == .address);
+    state.connection.address.clearRetainingCapacity();
+    try state.connection.address.appendSlice(gpa, "http://127.0.0.1:9000/v1");
     try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = vaxis.Key.enter });
-    try std.testing.expect(!state.inline_edit_active);
-    try std.testing.expectEqualStrings("http://127.0.0.1:9000/v1", state.activeBaseUrl());
+    try std.testing.expect(state.provider_setup == .key);
+    try std.testing.expectEqualStrings(original, state.activeBaseUrl());
+    try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = vaxis.Key.escape });
+    try handleKeyPress(gpa, &vx, &null_w, &client, &state, .{ .codepoint = vaxis.Key.escape });
+    try std.testing.expect(state.provider_setup == .configured);
 
     // /model refresh & /model gpt-4o-mini slash commands
     state.panel.open = false;
@@ -1557,7 +1563,7 @@ test "mouse click-to-fold toggles local activity and turn folding symmetrically 
         .mods = .{},
         .type = .motion,
     });
-    try std.testing.expect(!h.state.hover_pointer);
+    try std.testing.expect(h.vx.screen.mouse_shape == .default);
     try handleMouseEvent(gpa, &h.vx, &h.state, .{
         .col = 4,
         .row = @intCast(grp_row),
@@ -1565,7 +1571,7 @@ test "mouse click-to-fold toggles local activity and turn folding symmetrically 
         .mods = .{},
         .type = .motion,
     });
-    try std.testing.expect(h.state.hover_pointer);
+    try std.testing.expect(h.vx.screen.mouse_shape == .pointer);
 
     try handleMouseEvent(gpa, &h.vx, &h.state, .{
         .col = 4,
@@ -1574,7 +1580,7 @@ test "mouse click-to-fold toggles local activity and turn folding symmetrically 
         .mods = .{},
         .type = .motion,
     });
-    try std.testing.expect(!h.state.hover_pointer);
+    try std.testing.expect(h.vx.screen.mouse_shape == .default);
 
     // 1b. Single left click (.press + .release) expands group revealing child Thinking & read headers
     try handleMouseEvent(gpa, &h.vx, &h.state, .{
@@ -2116,13 +2122,13 @@ test "StreamPacer smooth UTF-8 CJK draining and immediate flush" {
     // Step drain preserves valid UTF-8 codepoint boundaries and drains thinking before assistant text
     var steps: usize = 0;
     while (pacer.think_head < pacer.think_buf.items.len and steps < 20) : (steps += 1) {
-        try std.testing.expect(try pacer.stepDrain(gpa, &md));
+        try std.testing.expect(try pacer.stepDrain(gpa, &md, false));
     }
     try std.testing.expectEqual(@as(usize, 0), pacer.think_buf.items.len);
     try std.testing.expect(md.thinking_segments.items.len == 1);
 
     // Next step begins assistant prose without splitting multi-byte UTF-8 sequences
-    try std.testing.expect(try pacer.stepDrain(gpa, &md));
+    try std.testing.expect(try pacer.stepDrain(gpa, &md, false));
     try pacer.flushAll(gpa, &md);
     try std.testing.expect(!pacer.hasPending());
     try md.flushPending(gpa);
@@ -3633,17 +3639,17 @@ test "/ and @ popups render bg_card + border_focus frame, colored category pills
     try h.state.composer.appendSlice(gpa, "/co");
     h.state.cursor = h.state.composer.items.len;
     try h.render();
-    const cfg_row = (try findRowContaining(gpa, &h.vx.screen, "[cmd]")).?;
-    const cmd_pill = (try findCellAtText(gpa, &h.vx.screen, cfg_row, "[cmd]")).?;
+    const first_row = (try findRowContaining(gpa, &h.vx.screen, "[cmd]")).?;
+    const cmd_pill = (try findCellAtText(gpa, &h.vx.screen, first_row, "[cmd]")).?;
     try std.testing.expectEqual(tokens.fg_secondary, cmd_pill.style.fg);
     try std.testing.expectEqual(tokens.selection_bg, cmd_pill.style.bg);
-    const match_c = (try findCellAtText(gpa, &h.vx.screen, cfg_row, "config")).?;
+    const match_c = (try findCellAtText(gpa, &h.vx.screen, first_row, "compact")).?;
     try std.testing.expectEqual(tokens.accent, match_c.style.fg);
     try std.testing.expect(match_c.style.bold);
-    const hdr_cell = h.vx.screen.readCell(0, cfg_row - 1).?;
+    const hdr_cell = h.vx.screen.readCell(0, first_row - 1).?;
     try std.testing.expectEqual(tokens.bg_card, hdr_cell.style.bg);
     try std.testing.expectEqualStrings("╭", hdr_cell.char.grapheme);
-    const hdr_txt = try extractRowText(gpa, &h.vx.screen, cfg_row - 1);
+    const hdr_txt = try extractRowText(gpa, &h.vx.screen, first_row - 1);
     defer gpa.free(hdr_txt);
     try std.testing.expect(std.mem.indexOf(u8, hdr_txt, "Commands") != null);
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "╰")) != null);
@@ -3876,8 +3882,7 @@ test "renderComposerCard: active border, running pulsing rail & hints, inline pi
     try std.testing.expectEqual(tokens.bg_canvas, bot_rule_cell.style.bg);
     try std.testing.expectEqualStrings("─", bot_rule_cell.char.grapheme);
 
-    // Inline styling on row 21: col_base = Layout.composer_prompt_cols (" > ") = 3
-    const text_x0: u16 = @as(u16, @intCast(Layout.composer_prompt_cols));
+    const text_x0 = Layout.composerPromptCols(h.state.focus_layout);
     const slash_cell = h.vx.screen.readCell(text_x0, 21).?;
     try std.testing.expectEqualStrings("/", slash_cell.char.grapheme);
     try std.testing.expectEqual(tokens.accent, slash_cell.style.fg);
@@ -4745,21 +4750,21 @@ test "perf: no-op mouse motion skips immediate_render_needed while hover transit
 
     const thought_row = (try findRowContaining(gpa, &h.vx.screen, "◇ Thought")).?;
 
-    // Clear flag and emit off-target motion while hover_pointer is already false -> no redraw
+    // Clear flag and emit off-target motion while the pointer is already normal -> no redraw
     h.state.immediate_render_needed = false;
-    try handleMouseEvent(gpa, &h.vx, &h.state, .{ .col = 0, .row = 25, .button = .none, .mods = .{}, .type = .motion });
-    try std.testing.expect(!h.state.hover_pointer);
+    try handleMouseEvent(gpa, &h.vx, &h.state, .{ .col = 0, .row = 24, .button = .none, .mods = .{}, .type = .motion });
+    try std.testing.expect(h.vx.screen.mouse_shape == .default);
     try std.testing.expect(!h.state.immediate_render_needed);
 
-    // Motion onto foldable thinking header transitions hover_pointer -> triggers redraw
+    // Motion onto foldable thinking header changes the pointer -> triggers redraw
     try handleMouseEvent(gpa, &h.vx, &h.state, .{ .col = 4, .row = @intCast(thought_row), .button = .none, .mods = .{}, .type = .motion });
-    try std.testing.expect(h.state.hover_pointer);
+    try std.testing.expect(h.vx.screen.mouse_shape == .pointer);
     try std.testing.expect(h.state.immediate_render_needed);
 
     // Steady-state motion on the same hover state -> no redundant redraw
     h.state.immediate_render_needed = false;
     try handleMouseEvent(gpa, &h.vx, &h.state, .{ .col = 5, .row = @intCast(thought_row), .button = .none, .mods = .{}, .type = .motion });
-    try std.testing.expect(h.state.hover_pointer);
+    try std.testing.expect(h.vx.screen.mouse_shape == .pointer);
     try std.testing.expect(!h.state.immediate_render_needed);
 }
 
@@ -5127,6 +5132,67 @@ test "P1-03: expanded live thinking + changed_files renders footer after live ta
     const footer_txt = try extractRowText(gpa, &h.vx.screen, footer_r);
     defer gpa.free(footer_txt);
     try std.testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, footer_txt, "src/failed.zig"));
+}
+
+test "paced text stays on the same row across stats, done and the last commit" {
+    const gpa = std.testing.allocator;
+    var h = try TestRenderHarness.init(gpa, std.testing.io, 100, 28);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    h.state.stream_pacing_enabled = true;
+    h.state.is_running = true;
+    try h.state.md.appendUserMessage(gpa, "stream");
+    try handleRpcEvent(gpa, &h.state, &h.client, "{\"method\":\"event\",\"params\":{\"type\":\"text_delta\",\"text\":\"甲\"}}");
+    try std.testing.expect(try h.state.pacer.stepDrain(gpa, &h.state.md, false));
+    try h.render();
+    const row = (try findRowContaining(gpa, &h.vx.screen, "甲")).?;
+    try handleRpcEvent(gpa, &h.state, &h.client, "{\"method\":\"event\",\"params\":{\"type\":\"text_delta\",\"text\":\"乙丙丁戊\"}}");
+    try handleRpcEvent(gpa, &h.state, &h.client, "{\"method\":\"event\",\"params\":{\"type\":\"turn_stats\",\"completion_tokens\":5}}");
+    try handleRpcEvent(gpa, &h.state, &h.client, "{\"method\":\"event\",\"params\":{\"type\":\"done\",\"ok\":true}}");
+    try std.testing.expect(!h.state.is_running);
+    try std.testing.expectEqual(@as(u64, 5), h.state.session_total_completion_tokens);
+    try std.testing.expectEqualStrings("甲", h.state.md.line_buf.items);
+    try std.testing.expect(try h.state.pacer.stepDrain(gpa, &h.state.md, false));
+    try std.testing.expectEqualStrings("甲乙丙", h.state.md.line_buf.items);
+    try h.render();
+    try std.testing.expectEqual(row, (try findRowContaining(gpa, &h.vx.screen, "甲乙丙")).?);
+    try std.testing.expect(try h.state.pacer.stepDrain(gpa, &h.state.md, false));
+    try std.testing.expect(!h.state.pacer.hasPending());
+    try std.testing.expectEqual(h.state.md.lines.items.len, h.state.md.attempt_line_mark);
+    try h.render();
+    try std.testing.expectEqual(row, (try findRowContaining(gpa, &h.vx.screen, "甲乙丙丁戊")).?);
+}
+
+test "live Markdown previews avoid dangling syntax and transient waiting rows" {
+    const gpa = std.testing.allocator;
+    var h = try TestRenderHarness.init(gpa, std.testing.io, 100, 28);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    h.state.is_running = true;
+    try h.state.md.appendUserMessage(gpa, "render");
+    const samples = [_]struct { []const u8, []const u8, []const u8 }{
+        .{ "##", "render", "##" },
+        .{ " Result\n**渐进", "渐进", "**" },
+        .{ "显示**\n", "渐进显示", "等待响应 ·" },
+        .{ "`inline", "inline", "`" },
+        .{ "` [docs](https://exa", "docs (https://exa", "[docs]" },
+        .{ "mple.org)\n```zig", "╭─ zig", "```" },
+        .{ "\nconst x = 42;\n```", "╰─", "```" },
+        .{ "\n| Name | Value |\n|---", "─┼─", "─┼────────" },
+        .{ "|---:|\n| A | 1", "A          │          1", "| A" },
+        .{ " |\n| LongKey | 2050 |\n", "Name       │ Value", "等待响应 ·" },
+    };
+    for (samples) |sample| {
+        try h.state.md.feedText(gpa, sample[0]);
+        try h.render();
+        try std.testing.expect(try findRowContaining(gpa, &h.vx.screen, sample[1]) != null);
+        if (try findRowContaining(gpa, &h.vx.screen, sample[2])) |row| {
+            const actual = try extractRowText(gpa, &h.vx.screen, row);
+            defer gpa.free(actual);
+            std.debug.print("unexpected '{s}' after '{s}' on row {d}: {s}\n", .{ sample[2], sample[0], row, actual });
+            return error.TestUnexpectedResult;
+        }
+    }
 }
 
 test "P1-04: reasoning_delta -> turn_stats -> done preserves final line & segment; tool_start -> failed done clears active_tool_count" {
@@ -5917,7 +5983,16 @@ test "PR4: deferred startup workspace/files, lazy @ catalog state machine, paste
         h.client = serve.Client.connectFd(gpa, io, fds[1]);
         defer h.client.deinit();
 
-        try rpc.sendStartupRpcs(gpa, &h.client, &h.state, .{});
+        try rpc.sendStartupRpcs(gpa, &h.client, &h.state, .{ .initial_theme = "dark" });
+        try std.testing.expectEqual(ThemeMode.dark, h.state.theme_mode);
+        // A delayed config/get must not replace a preview entered on the first frame.
+        h.state.previewThemeOption(2);
+        const saved = try std.json.parseFromSlice(std.json.Value, gpa, "{\"tui_theme\":\"dark\"}", .{});
+        defer saved.deinit();
+        applyConfigPayload(&h.state, saved.value.object);
+        try std.testing.expectEqual(ThemeMode.light, h.state.theme_mode);
+        h.state.revertThemePreview();
+        try std.testing.expectEqual(ThemeMode.dark, h.state.theme_mode);
         try std.testing.expectEqual(state_mod.WorkspaceFilesState.unloaded, h.state.workspace_files_state);
         try std.testing.expect(h.state.req_workspace_files == null);
         try std.testing.expect(h.state.req_sessions_list != null);
@@ -6214,7 +6289,7 @@ test "PR5: welcome limited session/list, /resume pagination+dedup+query, indepen
 
         // Record fold override on Turn #5 and a preference & queued item before loading older page
         const t5_fk = makeFoldKey(1, 5);
-        try h.state.fold_overrides.put(gpa, t5_fk, false);
+        try h.state.fold_overrides.put(gpa, t5_fk, .{ .base = false });
         h.state.timeline_prefs.changed_files = false;
         try h.state.queue.enqueueWithEpoch(gpa, "queued follow-up", .follow_up, h.state.session_epoch);
 
@@ -6248,7 +6323,7 @@ test "PR5: welcome limited session/list, /resume pagination+dedup+query, indepen
         // Authoritative turn IDs are now [1, 2, 5, 6]; composer history, fold overrides, prefs, queue all preserved!
         try std.testing.expectEqualSlices(u64, &.{ 1, 2, 5, 6 }, h.state.md.turn_ids.items);
         try std.testing.expectEqual(@as(usize, 4), h.state.historyLen());
-        try std.testing.expectEqual(false, h.state.fold_overrides.get(t5_fk).?);
+        try std.testing.expectEqual(false, h.state.fold_overrides.get(t5_fk).?.base.?);
         try std.testing.expect(!h.state.timeline_prefs.changed_files);
         try std.testing.expectEqual(@as(usize, 1), h.state.queue.items.items.len);
         try std.testing.expect(!h.state.transcript_has_more_before);
@@ -6365,4 +6440,20 @@ test "/mcp slash command, mcp/status response rendering, and Ctrl+P safety toggl
     try handleRpcEvent(gpa, &state, &client, "{\"jsonrpc\":\"2.0\",\"id\":73,\"error\":{\"code\":-32603,\"message\":\"mcp err\"}}");
     try std.testing.expect(state.req_mcp_status == null);
     try std.testing.expectEqualStrings("mcp err", state.notice());
+}
+
+test "bracketed paste preserves LF, CRLF and CR without duplicating newlines" {
+    const alloc = std.testing.allocator;
+    var state = TuiAppState.init(false);
+    defer state.deinit(alloc);
+    for ("a\nb\r\nc\rd") |b| {
+        const key: vaxis.Key = switch (b) {
+            '\r' => .{ .codepoint = vaxis.Key.enter },
+            '\n' => .{ .codepoint = 'j', .mods = .{ .ctrl = true } },
+            else => .{ .codepoint = b },
+        };
+        try state_mod.accumulatePasteKey(alloc, &state, key);
+    }
+    try state_mod.insertPastedText(alloc, &state, state.paste_buf.items);
+    try std.testing.expectEqualStrings("a\nb\nc\nd", state.composer.items);
 }

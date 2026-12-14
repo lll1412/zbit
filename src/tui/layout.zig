@@ -47,12 +47,13 @@ pub const prose_max_cols: usize = 110;
 
 /// Starting column inside a code card row where code tokens begin (`" " + gutter + " │ "`).
 pub fn codeStartCol(gutter_w: u8) u16 {
-    return @as(u16, @max(@as(u8, 2), gutter_w)) + 4;
+    return if (gutter_w == 0) 2 else @as(u16, gutter_w) + 4;
 }
 
 /// Shared single source of truth for code-content column budget between layout and render.
 pub fn codeContentWidth(card_w: u16, gutter_w: u8) usize {
-    return @max(@as(usize, 8), @as(usize, card_w) -| @as(usize, codeStartCol(gutter_w)));
+    // Leave a blank cell and a fixed closing rule even when a line fills the card.
+    return @max(@as(usize, 1), @as(usize, card_w) -| codeStartCol(gutter_w) -| 2);
 }
 
 pub fn makeFoldKey(kind_tag: u8, id: usize) u64 {
@@ -93,8 +94,8 @@ fn thinkingFoldKeys(
 }
 
 fn getFoldOverrideWithFallback(state: *const TuiAppState, primary: u64, fallback: ?u64) ?bool {
-    if (state.fold_overrides.get(primary)) |v| return v;
-    if (fallback) |fb| return state.fold_overrides.get(fb);
+    if (state.foldOverride(primary)) |v| return v;
+    if (fallback) |fb| return state.foldOverride(fb);
     return null;
 }
 
@@ -511,10 +512,16 @@ pub fn formatAlignedTableVisuals(
     lines: []const RenderedLine,
     max_width: usize,
 ) ![]const FormattedTableRow {
-    return formatAlignedTableVisualsCached(null, fa, io_opt, workspace_abs, lines, max_width, null);
+    return formatAlignedTableVisualsCached(null, fa, io_opt, workspace_abs, lines, max_width, null, .{});
 }
 
-pub fn formatAlignedTableVisualsCached(
+const TableOptions = struct {
+    workbench: bool = false,
+    capture: ?*state_mod.TableGeometry = null,
+    preview: ?state_mod.TableGeometry = null,
+};
+
+fn formatAlignedTableVisualsCached(
     l0_opt: ?std.mem.Allocator,
     fa: std.mem.Allocator,
     io_opt: ?std.Io,
@@ -522,9 +529,12 @@ pub fn formatAlignedTableVisualsCached(
     lines: []const RenderedLine,
     max_width: usize,
     path_cache_opt: ?*PathExistsCache,
+    opts: TableOptions,
 ) ![]const FormattedTableRow {
     var col_widths: std.ArrayList(usize) = .empty;
-    var num_cols: usize = 0;
+    const seed = opts.preview orelse state_mod.TableGeometry{};
+    try col_widths.appendSlice(fa, seed.widths);
+    var num_cols: usize = seed.widths.len;
 
     const ParsedRow = struct {
         is_sep: bool,
@@ -532,10 +542,12 @@ pub fn formatAlignedTableVisualsCached(
         raw_text: []const u8 = "",
     };
     var parsed_rows = try fa.alloc(ParsedRow, lines.len);
+    var alignment = seed.alignment;
 
     // 1. Parse inline Markdown inside every cell and measure rendered column widths (unlimited columns)
     for (lines, 0..) |ln, r_idx| {
         if (isMarkdownTableSeparator(ln.text)) {
+            if (alignment.len == 0) alignment = try splitTableCells(fa, try fa.dupe(u8, ln.text));
             parsed_rows[r_idx] = .{ .is_sep = true, .raw_text = ln.text };
             continue;
         }
@@ -543,7 +555,8 @@ pub fn formatAlignedTableVisualsCached(
         const raw_cells = try splitTableCells(fa, owned_row);
         const row_cells = try fa.alloc([]const InlineSpan, raw_cells.len);
         for (raw_cells, 0..) |cell, ci| {
-            const spans = try enrichSpansWithAutoLinksCached(l0_opt, fa, io_opt, workspace_abs, try parseInlineMarkdown(fa, cell), path_cache_opt);
+            const inline_spans = if (opts.preview != null) try md_mod.previewInlineMarkdown(fa, cell) else try parseInlineMarkdown(fa, cell);
+            const spans = try enrichSpansWithAutoLinksCached(l0_opt, fa, io_opt, workspace_abs, inline_spans, path_cache_opt);
             row_cells[ci] = spans;
             const cw = @max(@as(usize, 1), spansDisplayWidth(spans));
             while (col_widths.items.len <= ci) {
@@ -567,6 +580,8 @@ pub fn formatAlignedTableVisualsCached(
     const sep_overhead = (num_cols - 1) * 3;
     const min_horiz_w = num_cols * 2 + sep_overhead;
     if (num_cols > 1 and min_horiz_w > max_width) {
+        if (opts.capture) |geometry| geometry.stacked = true;
+        if (opts.preview != null) return &.{};
         var hdr_cells: ?[]const []const InlineSpan = null;
         var data_rows: std.ArrayList(ParsedRow) = .empty;
         for (parsed_rows) |pr| {
@@ -632,8 +647,19 @@ pub fn formatAlignedTableVisualsCached(
 
     // Clamp column widths to fit max_width (3 cols per " │ ")
     const avail_cell_total = if (max_width > sep_overhead) max_width - sep_overhead else num_cols * 2;
+    // Reserve a modest column width so common values arriving after a short
+    // header do not push the entire table sideways. Never steal space from
+    // existing content when the table is already width-constrained.
     var sum_w: usize = 0;
-    for (0..num_cols) |ci| sum_w += col_widths.items[ci];
+    for (col_widths.items) |width| sum_w += width;
+    if (opts.workbench and sum_w < avail_cell_total) {
+        const floor = @min(10, avail_cell_total / num_cols);
+        for (col_widths.items) |*width| {
+            const extra = @min(floor -| width.*, avail_cell_total - sum_w);
+            width.* += extra;
+            sum_w += extra;
+        }
+    }
     while (sum_w > avail_cell_total) {
         var max_i: usize = 0;
         for (1..num_cols) |ci| {
@@ -645,13 +671,20 @@ pub fn formatAlignedTableVisualsCached(
     }
 
     var out: std.ArrayList(FormattedTableRow) = .empty;
-    var header_seen = false;
+    if (opts.capture) |geometry| {
+        geometry.widths = col_widths.items;
+        geometry.alignment = alignment;
+    }
+    var header_seen = seed.widths.len > 0;
     for (parsed_rows) |pr| {
         if (pr.is_sep) {
             var w: std.Io.Writer.Allocating = .init(fa);
-            for (0..num_cols) |ci| {
-                if (ci > 0) try w.writer.writeAll("─┼─");
+            // Reveal the rule as each separator cell arrives. Drawing the
+            // entire rule on the first dash leaves a long, motionless pause.
+            const visible = if (opts.preview != null) @min(num_cols, std.mem.count(u8, pr.raw_text, "|")) else num_cols;
+            for (0..visible) |ci| {
                 for (0..col_widths.items[ci]) |_| try w.writer.writeAll("─");
+                if (ci + 1 < num_cols) try w.writer.writeAll("─┼─");
             }
             try out.append(fa, .{ .is_sep = true, .is_header = false, .text = try w.toOwnedSlice() });
             continue;
@@ -664,17 +697,39 @@ pub fn formatAlignedTableVisualsCached(
             if (ci > 0) try row_spans.append(fa, .{ .kind = .plain, .text = " │ " });
             const target_w = col_widths.items[ci];
             const cell_sp: []const InlineSpan = if (ci < pr.cell_spans.len) pr.cell_spans[ci] else &.{};
+            // Alignment arrives one row after the header. Keep workbench
+            // labels anchored and apply the requested alignment to values.
+            const spec = if (!(opts.workbench and is_hdr) and ci < alignment.len) alignment[ci] else "";
+            const pad = target_w -| spansDisplayWidth(cell_sp);
+            const leading = if (!std.mem.endsWith(u8, spec, ":")) 0 else if (std.mem.startsWith(u8, spec, ":")) pad / 2 else pad;
+            try appendTablePadding(fa, &row_spans, leading);
             const used = try appendTruncatedTableCellSpans(fa, &row_spans, cell_sp, target_w);
-            var rem = target_w -| used;
-            while (rem > 0) {
-                const chunk = @min(rem, TABLE_PAD_SPACES.len);
-                try row_spans.append(fa, .{ .kind = .plain, .text = TABLE_PAD_SPACES[0..chunk] });
-                rem -= chunk;
-            }
+            try appendTablePadding(fa, &row_spans, target_w -| (leading + used));
         }
         try out.append(fa, .{ .is_sep = false, .is_header = is_hdr, .spans = try row_spans.toOwnedSlice(fa) });
     }
     return try out.toOwnedSlice(fa);
+}
+
+fn appendTablePadding(fa: std.mem.Allocator, spans: *std.ArrayList(InlineSpan), width: usize) !void {
+    var rem = width;
+    while (rem > 0) {
+        const chunk = @min(rem, TABLE_PAD_SPACES.len);
+        try spans.append(fa, .{ .kind = .plain, .text = TABLE_PAD_SPACES[0..chunk] });
+        rem -= chunk;
+    }
+}
+
+// Shared by streaming and committed rows. Wrapped lines align to the first
+// glyph of the body. Cap deep nesting to leave room for prose on narrow screens.
+fn listMarker(fa: std.mem.Allocator, raw: []const u8, bullet: bool, width: usize) !struct { marker: []const u8, body: []const u8 } {
+    const parts = splitListMarker(raw, bullet);
+    var indent: usize = 0;
+    for (raw) |c| {
+        if (c == ' ') indent += 1 else if (c == '\t') indent += 4 else break;
+    }
+    indent = @min(indent, width / 3, TABLE_PAD_SPACES.len);
+    return .{ .marker = if (indent == 0) parts.marker else try fa.print("{s}{s}", .{ TABLE_PAD_SPACES[0..indent], parts.marker }), .body = parts.body };
 }
 
 pub fn isMarkdownTableSeparator(line: []const u8) bool {
@@ -776,6 +831,7 @@ fn appendDisplayRows(
     child_level: u8,
     in_group: bool,
     tool_fk: u64,
+    covered_path: []const u8, // borrowed_in_cb, already shown in a successful tool header
 ) !bool {
     const outer: state_mod.FoldRail = if (in_group) .middle else .none;
     if (try diff_mod.parseText(ca, json)) |d| {
@@ -785,7 +841,7 @@ fn appendDisplayRows(
         lay.* = try diff_mod.layoutRows(ca, dp, .{
             .split = false,
             .max_rows = tool_diff_cap_rows,
-            .include_file_header = true,
+            .include_file_header = covered_path.len == 0 or !std.mem.eql(u8, covered_path, d.path),
             .show_toggle_hint = false,
         });
         if (lay.rows.len == 0) return false;
@@ -873,7 +929,7 @@ fn emitThinkingItem(
         if (tail_pending_seg != null) state.md.line_buf.items else "",
     );
     const hdr_budget = if (in_group) @max(@as(usize, 8), body_text_w -| 4) else body_text_w;
-    const raw_hdr = try formatThinkingHeaderBounded(ca, t_stats, folded_think, tail_pending_seg != null and li == run_end, live_thought, hdr_budget);
+    const raw_hdr = try formatThinkingHeaderBounded(state.language(), ca, t_stats, folded_think, tail_pending_seg != null and li == run_end, live_thought, hdr_budget, state.focus_layout);
     const hdr = try truncateUtf8ToWidth(ca, raw_hdr, hdr_budget);
     if (t_stats.any_think_active) has_active_shimmer.* = true;
     const hdr_idx = visual_rows.items.len;
@@ -982,9 +1038,11 @@ fn emitToolItem(
     const tool_fk = makeFoldKey(4, sid);
     const default_expanded = state.effectiveDefaultExpanded(setting.details);
     const default_tool_folded = !default_expanded;
-    const tool_folded = state.fold_overrides.get(tool_fk) orelse default_tool_folded;
+    const tool_folded = state.foldOverride(tool_fk) orelse default_tool_folded;
     const expand_outputs = !tool_folded;
     const hdr_text = try formatToolRowText(ca, ln);
+    const target = if (state.focus_layout and st_lvl != 2 and std.mem.eql(u8, ln.text, "todo") and
+        std.mem.startsWith(u8, ln.tool_target, "{")) "" else ln.tool_target;
     const child_level: u8 = if (ln.cancelled) 3 else st_lvl;
     const hdr_idx = visual_rows.items.len;
     try visual_rows.append(ca, .{
@@ -999,7 +1057,7 @@ fn emitToolItem(
         .text = hdr_text,
         .tool_meta = .{
             .tool_name = try ca.dupe(u8, ln.text),
-            .target = if (ln.tool_target.len > 0) try ca.dupe(u8, ln.tool_target) else "",
+            .target = if (target.len > 0) try ca.dupe(u8, target) else "",
             .diff_added = ln.diff_added,
             .diff_removed = ln.diff_removed,
             .exit_code = ln.exit_code,
@@ -1012,11 +1070,13 @@ fn emitToolItem(
 
     var shown_display = false;
     if (expand_outputs and ln.display_json.len > 0) {
-        shown_display = try appendDisplayRows(ca, visual_rows, ln.display_json, turn_num, child_level, in_group, tool_fk);
+        const covered_path = if (state.focus_layout and child_level == 1 and ln.diff_added != null and ln.diff_removed != null and
+            theme.utf8DisplayWidth(hdr_text) + 16 <= card_w) target else "";
+        shown_display = try appendDisplayRows(ca, visual_rows, ln.display_json, turn_num, child_level, in_group, tool_fk, covered_path);
     }
     if (expand_outputs and out_count > 0 and !shown_display) {
         const all_fk = makeFoldKey(5, sid);
-        const show_all = (state.fold_overrides.get(all_fk) == false);
+        const show_all = (state.foldOverride(all_fk) == false);
         const total_out: usize = @max(@as(usize, ln.output_total), out_count);
         const cap: usize = if (show_all) out_count else @min(out_count, Layout.tool_output_cap_lines);
         const from_tail = isShellToolName(ln.text);
@@ -1034,7 +1094,7 @@ fn emitToolItem(
                 .fold_rail = .middle,
                 .in_group = in_group,
                 .outer_rail = outer,
-                .text = try ca.print("… {d} more {s} above{s}", .{ hidden, if (hidden == 1) "line" else "lines", if (out_count > cap) " · Enter: show all" else "" }),
+                .text = if (state.language() == .zh) try ca.print("… 上方还有 {d} 行{s}", .{ hidden, if (out_count > cap) " · Enter 展开全部" else "" }) else try ca.print("… {d} more {s} above{s}", .{ hidden, if (hidden == 1) "line" else "lines", if (out_count > cap) " · Enter: show all" else "" }),
                 .source_id = tool_fk,
                 .source_offset = out_row_idx,
             });
@@ -1069,7 +1129,7 @@ fn emitToolItem(
                 .fold_rail = .middle,
                 .in_group = in_group,
                 .outer_rail = outer,
-                .text = try ca.print("… {d} more {s}{s}", .{ hidden, if (hidden == 1) "line" else "lines", if (out_count > cap) " · Enter: show all" else "" }),
+                .text = if (state.language() == .zh) try ca.print("… 还有 {d} 行{s}", .{ hidden, if (out_count > cap) " · Enter 展开全部" else "" }) else try ca.print("… {d} more {s}{s}", .{ hidden, if (hidden == 1) "line" else "lines", if (out_count > cap) " · Enter: show all" else "" }),
                 .source_id = tool_fk,
                 .source_offset = out_row_idx,
             });
@@ -1114,6 +1174,8 @@ fn emitToolItem(
 
 fn appendTurnChangedFilesRow(
     ca: std.mem.Allocator,
+    lang: theme.Language,
+    workbench: bool,
     turn_lines: []const RenderedLine,
     turn_num: usize,
     visual_rows: *std.ArrayList(VisualRow),
@@ -1122,12 +1184,14 @@ fn appendTurnChangedFilesRow(
     var seen_map: std.StringHashMapUnmanaged(void) = .empty;
     var add_sum: u32 = 0;
     var rem_sum: u32 = 0;
+    var has_review_diff = false;
     for (turn_lines) |ln| {
         if (ln.kind == .tool_ok and toolCategory(ln.text) == .edit and ln.tool_target.len > 0) {
             const gop = try seen_map.getOrPut(ca, ln.tool_target);
             if (!gop.found_existing) {
                 try paths.append(ca, ln.tool_target);
             }
+            has_review_diff = has_review_diff or ln.hasReviewDiff();
             add_sum += ln.diff_added orelse 0;
             rem_sum += ln.diff_removed orelse 0;
         }
@@ -1136,20 +1200,27 @@ fn appendTurnChangedFilesRow(
 
     var w: std.Io.Writer.Allocating = .init(ca);
     errdefer w.deinit();
-    try w.writer.print("{d} {s} changed · ", .{ paths.items.len, if (paths.items.len == 1) "file" else "files" });
+    if (workbench and (visual_rows.items.len == 0 or visual_rows.items[visual_rows.items.len - 1].vkind != .blank)) {
+        try visual_rows.append(ca, .{ .vkind = .blank, .turn_num = turn_num });
+    }
+    if (!workbench or paths.items.len != 1) {
+        if (lang == .zh) try w.writer.print("已修改 {d} 个文件 · ", .{paths.items.len}) else try w.writer.print("{d} {s} changed · ", .{ paths.items.len, if (paths.items.len == 1) "file" else "files" });
+    }
     const shown_n = @min(paths.items.len, 3);
     for (paths.items[0..shown_n], 0..) |p, idx| {
         if (idx > 0) try w.writer.writeAll(", ");
         try w.writer.writeAll(p);
     }
     if (paths.items.len > 3) {
-        try w.writer.print(" +{d} more", .{paths.items.len - 3});
+        if (lang == .zh) try w.writer.print(" 等另 {d} 个", .{paths.items.len - 3}) else try w.writer.print(" +{d} more", .{paths.items.len - 3});
     }
-    if (add_sum > 0 or rem_sum > 0) {
+    if (!workbench and (add_sum > 0 or rem_sum > 0)) {
         try w.writer.print(" (+{d} −{d})", .{ add_sum, rem_sum });
     }
     try visual_rows.append(ca, .{
         .vkind = .turn_files,
+        .has_review_diff = has_review_diff,
+        .tool_meta = if (workbench and (add_sum != 0 or rem_sum != 0)) .{ .diff_added = add_sum, .diff_removed = rem_sum } else null,
         .turn_num = turn_num,
         .text = try w.toOwnedSlice(),
         .source_id = makeFoldKey(7, turn_num),
@@ -1234,6 +1305,7 @@ fn appendTurnRows(
     last_turn_folded: *bool,
     emit_changed_files: bool,
 ) !void {
+    if (state.focus_layout and t.turn_num > 1) try visual_rows.append(ca, .{ .vkind = .blank, .turn_num = t.turn_num });
     const shown_turn: u64 = if (t.turn_id > 0) t.turn_id else @as(u64, @intCast(t.turn_num));
     const turn_fk = makeFoldKey(1, @as(usize, @intCast(shown_turn)));
     const default_turn_folded: bool = if (t.turn_num == 0) false else switch (state.effectiveTurnFold()) {
@@ -1241,7 +1313,7 @@ fn appendTurnRows(
         .auto => t.turn_num + Layout.auto_fold_keep_recent_turns <= total_turns,
         .all => t.turn_num < total_turns,
     };
-    const is_folded: bool = if (t.turn_num == 0) false else (state.fold_overrides.get(turn_fk) orelse default_turn_folded);
+    const is_folded: bool = if (t.turn_num == 0) false else (state.foldOverride(turn_fk) orelse default_turn_folded);
     if (t.turn_num == total_turns and t.turn_num > 0) last_turn_folded.* = is_folded;
     const snip_owned = if (t.prompt_snippet.len > 0) try ca.dupe(u8, t.prompt_snippet) else "";
     turn_meta_slot.* = .{
@@ -1263,12 +1335,21 @@ fn appendTurnRows(
                 else => reply_lines += 1,
             }
         }
-        const max_snip_cols: usize = @max(@as(usize, 10), body_text_w -| 36);
-        const short_p = try truncateUtf8ToWidth(ca, if (snip_owned.len > 0) snip_owned else "(prompt)", max_snip_cols);
-        const summary = if (tool_count > 0)
-            try ca.print("▸ Turn {d}: {s} ({d} lines · {d} tools · Ctrl+T)", .{ shown_turn, short_p, reply_lines, tool_count })
-        else
-            try ca.print("▸ Turn {d}: {s} ({d} lines · Ctrl+T)", .{ shown_turn, short_p, reply_lines });
+        const prompt = if (snip_owned.len > 0) snip_owned else state.language().text("(prompt)", "（提问）");
+        const summary = if (state.focus_layout) blk: {
+            const lang = state.language();
+            const tools = if (tool_count > 0) try ca.print(" · {d} {s}", .{ tool_count, lang.text("tools", "次工具调用") }) else "";
+            const detail = try ca.print(" · {d} {s}{s} · Ctrl+T", .{ reply_lines, lang.text("lines", "行"), tools });
+            const suffix = if (card_w >= utf8DisplayWidth(detail) + 18) detail else if (card_w >= 26) " · Ctrl+T" else "";
+            const short = try truncateUtf8ToWidth(ca, prompt, card_w -| 4 -| utf8DisplayWidth(suffix));
+            break :blk try ca.print("▸ {s}{s}", .{ short, suffix });
+        } else blk: {
+            const short = try truncateUtf8ToWidth(ca, prompt, @max(@as(usize, 10), body_text_w -| 36));
+            break :blk if (tool_count > 0)
+                try ca.print("▸ Turn {d}: {s} ({d} lines · {d} tools · Ctrl+T)", .{ shown_turn, short, reply_lines, tool_count })
+            else
+                try ca.print("▸ Turn {d}: {s} ({d} lines · Ctrl+T)", .{ shown_turn, short, reply_lines });
+        };
         try visual_rows.append(ca, .{
             .vkind = .folded_turn,
             .turn_num = t.turn_num,
@@ -1284,7 +1365,7 @@ fn appendTurnRows(
 
     var li: usize = t.start_li;
     var active_code_line_no: u32 = 0;
-    var active_code_gutter_w: u8 = 2;
+    var active_code_gutter_w: u8 = if (state.codeLineNumbers()) 2 else 0;
     while (li < t.end_li) {
         const ln = &lines_slice[li];
 
@@ -1416,8 +1497,8 @@ fn appendTurnRows(
                         if (tln.duration_ms) |d| total_dur_ms += d;
                         appendUniqueCat(&cats, &cat_n, activityDisplayCategoryName(tln));
                         const sid = lineStableId(tln, cur_i);
-                        if (state.fold_overrides.get(makeFoldKey(4, sid)) == false or
-                            state.fold_overrides.get(makeFoldKey(5, sid)) == false)
+                        if (state.foldOverride(makeFoldKey(4, sid)) == false or
+                            state.foldOverride(makeFoldKey(5, sid)) == false)
                         {
                             any_child_user_expanded = true;
                         }
@@ -1457,8 +1538,13 @@ fn appendTurnRows(
             }
             const group_fk = makeFoldKey(2, lineStableId(&lines_slice[li], li));
             const default_group_folded = if (any_child_user_expanded) false else !state.effectiveDefaultExpanded(.collapsed);
-            const group_folded = state.fold_overrides.get(group_fk) orelse default_group_folded;
+            const group_folded = state.foldOverride(group_fk) orelse default_group_folded;
             const raw_grp_hdr: []const u8 = if (any_tool_running) blk: {
+                if (state.focus_layout) {
+                    const action = md_mod.toolAction(state.language(), running_tool_name);
+                    const target = if (std.mem.eql(u8, running_tool_name, "todo")) "" else running_tool_target;
+                    break :blk try state.language().print(ca, "◐ {s} {s} · {d} steps  {s}", "◐ {s} {s} · {d} 步  {s}", .{ action.icon, action.label, grouped_count, target });
+                }
                 if (running_tool_target.len > 0) {
                     break :blk try ca.print("◐ {s} {s} · {d} steps", .{ running_tool_name, running_tool_target, grouped_count });
                 } else {
@@ -1466,20 +1552,27 @@ fn appendTurnRows(
                 }
             } else if (any_think_active) blk: {
                 var dbuf: [32]u8 = undefined;
+                if (state.focus_layout) break :blk try state.language().print(ca, "◐ ◇ Thinking · {s} · {d} steps", "◐ ◇ 思考中 · {s} · {d} 步", .{ theme.formatDurationCompact(&dbuf, total_dur_ms), grouped_count });
                 break :blk try ca.print("◐ Thinking · {s} · {d} steps", .{ theme.formatDurationCompact(&dbuf, total_dur_ms), grouped_count });
             } else blk: {
                 var gw: std.Io.Writer.Allocating = .init(ca);
-                try gw.writer.print("{s} Used {d} ", .{ if (group_folded) "▸" else "▾", grouped_count });
-                for (cats[0..cat_n], 0..) |cn, ci| {
-                    if (ci > 0) try gw.writer.writeAll(", ");
-                    try gw.writer.writeAll(cn);
+                const marker = if (group_folded) "▸" else "▾";
+                if (state.focus_layout) {
+                    const label = if (err_count == 0) state.language().text("✓ Completed", "✓ 已完成") else state.language().text("✕ Total", "✕ 共");
+                    try gw.writer.print("{s} {s} {d} {s}", .{ marker, label, grouped_count, state.language().text("steps", "步") });
+                } else {
+                    try gw.writer.print("{s} Used {d} ", .{ marker, grouped_count });
+                    for (cats[0..cat_n], 0..) |cn, ci| {
+                        if (ci > 0) try gw.writer.writeAll(", ");
+                        try gw.writer.writeAll(cn);
+                    }
                 }
-                if (total_dur_ms > 0) {
+                if (total_dur_ms > 0 and (!state.focus_layout or total_dur_ms >= 100)) {
                     var dbuf: [32]u8 = undefined;
                     try gw.writer.print(" · {s}", .{theme.formatDurationCompact(&dbuf, total_dur_ms)});
                 }
                 if (err_count > 0) {
-                    try gw.writer.print(" · {d} failed", .{err_count});
+                    if (state.language() == .zh) try gw.writer.print(" · {d} 步失败", .{err_count}) else try gw.writer.print(" · {d} failed", .{err_count});
                 }
                 break :blk try gw.toOwnedSlice();
             };
@@ -1566,7 +1659,11 @@ fn appendTurnRows(
             var run_end = li + 1;
             while (run_end < t.end_li and lines_slice[run_end].kind == .table_row) : (run_end += 1) {}
             const tbl_sid = lineStableId(&lines_slice[li], li);
-            const tbl_rows = try formatAlignedTableVisualsCached(l0, ca, state.io_opt, ws_abs, lines_slice[li..run_end], body_text_w, &state.path_exists_cache);
+            const live = run_end == lines_slice.len and t.turn_num == total_turns;
+            const tbl_rows = try formatAlignedTableVisualsCached(l0, ca, state.io_opt, ws_abs, lines_slice[li..run_end], body_text_w, &state.path_exists_cache, .{
+                .workbench = state.focus_layout,
+                .capture = if (live) &state.row_cache.tail_table else null,
+            });
             var tbl_w: u16 = 0;
             for (tbl_rows) |tr| {
                 const rw = if (tr.is_sep) utf8DisplayWidth(tr.text) else spansDisplayWidth(tr.spans);
@@ -1590,6 +1687,7 @@ fn appendTurnRows(
                     .source_offset = tri,
                 });
             }
+            if (live) state.row_cache.tail_table.next_level = if (data_row_idx % 2 == 0) 1 else 2;
             li = run_end;
             continue;
         }
@@ -1606,7 +1704,7 @@ fn appendTurnRows(
                     const raw_msg = try ca.dupe(u8, if (uln.text.len >= 2) uln.text[2..] else uln.text);
                     const full_ulinks = try detectLinksInTextCached(l0, ca, state.io_opt, ws_abs, raw_msg, &state.path_exists_cache);
                     const u_w: usize = @max(@as(usize, 6), @as(usize, card_w) -| 4);
-                    const badge_reserve: usize = if (t.turn_num > 0 and u_li == t.start_li and card_w >= 32) 12 else 0;
+                    const badge_reserve: usize = if (!state.focus_layout and t.turn_num > 0 and u_li == t.start_li and card_w >= 32) 12 else 0;
                     const first_w: usize = @max(@as(usize, 6), u_w -| badge_reserve);
                     var wrapped_list: std.ArrayList([]const u8) = .empty;
                     if (badge_reserve > 0 and utf8DisplayWidth(raw_msg) > first_w) {
@@ -1641,7 +1739,7 @@ fn appendTurnRows(
 
                 if (state.timeline_prefs.fold_long_messages and u_rows.items.len > Layout.user_msg_fold_lines) {
                     const msg_fk = makeFoldKey(6, lineStableId(&lines_slice[li], li));
-                    const msg_folded = state.fold_overrides.get(msg_fk) orelse true;
+                    const msg_folded = state.foldOverride(msg_fk) orelse true;
                     const shown_cnt = if (msg_folded) Layout.user_msg_fold_lines else u_rows.items.len;
                     for (u_rows.items[0..shown_cnt]) |ur| try visual_rows.append(ca, ur);
                     const extra = u_rows.items.len - Layout.user_msg_fold_lines;
@@ -1692,11 +1790,8 @@ fn appendTurnRows(
                 while (scan_i < t.end_li and lines_slice[scan_i].kind == .code_line) : (scan_i += 1) {
                     line_cnt += 1;
                 }
-                if (t.turn_num == total_turns and scan_i == lines_slice.len and state.md.in_code_fence and state.md.line_buf.items.len > 0) {
-                    line_cnt += 1;
-                }
                 active_code_line_no = 0;
-                active_code_gutter_w = codeGutterWidth(line_cnt);
+                active_code_gutter_w = if (state.codeLineNumbers()) codeGutterWidth(line_cnt) else 0;
                 try visual_rows.append(ca, .{
                     .vkind = .code_open,
                     .turn_num = t.turn_num,
@@ -1720,7 +1815,7 @@ fn appendTurnRows(
             .code_line => {
                 active_code_line_no += 1;
                 const line_no: u32 = if (ln.code_line_no > 0) @intCast(@min(ln.code_line_no, @as(usize, std.math.maxInt(u32)))) else active_code_line_no;
-                const gw = @max(@as(u8, 2), active_code_gutter_w);
+                const gw = active_code_gutter_w;
                 const code_w = codeContentWidth(card_w, gw);
                 const c_owned = try ca.dupe(u8, ln.text);
                 var ctoks: [Layout.max_code_tokens_per_line]CodeToken = undefined;
@@ -1778,7 +1873,7 @@ fn appendTurnRows(
             },
             .bullet_list, .ordered_list => {
                 const list_owned = try ca.dupe(u8, ln.text);
-                const split_res = splitListMarker(list_owned, ln.kind == .bullet_list);
+                const split_res = try listMarker(ca, list_owned, ln.kind == .bullet_list, prose_w);
                 const marker_cols = utf8DisplayWidth(split_res.marker);
                 const item_w: usize = @max(@as(usize, 8), prose_w -| marker_cols);
                 const cont_spaces = try ca.alloc(u8, marker_cols);
@@ -1799,6 +1894,19 @@ fn appendTurnRows(
             },
             .paragraph => {
                 if (ln.text.len == 0) {
+                    // Keep the prompt and its first activity together. A heading
+                    // already separates the following paragraph from the log.
+                    const prev = if (visual_rows.items.len > 0) visual_rows.items[visual_rows.items.len - 1].vkind else null;
+                    // Reserve the same prompt gap for the pending first line
+                    // and its committed form. Compact activity groups keep theirs.
+                    const after_prompt = li == t.user_end_li and (if (li + 1 == t.end_li) has_pending_thinking else switch (lines_slice[li + 1].kind) {
+                        .thinking, .tool_running, .tool_ok, .tool_err => true,
+                        else => false,
+                    });
+                    if (state.focus_layout and (after_prompt or prev == .heading or prev == .blank)) {
+                        li += 1;
+                        continue;
+                    }
                     try visual_rows.append(ca, .{ .vkind = .blank, .turn_num = t.turn_num, .source_id = lineStableId(ln, li), .source_offset = 0 });
                 } else {
                     const p_owned = try ca.dupe(u8, ln.text);
@@ -1816,7 +1924,7 @@ fn appendTurnRows(
     }
 
     if (emit_changed_files and state.timeline_prefs.changed_files and t.turn_num > 0 and t.end_li > t.user_end_li) {
-        try appendTurnChangedFilesRow(ca, lines_slice[t.user_end_li..t.end_li], t.turn_num, visual_rows);
+        try appendTurnChangedFilesRow(ca, state.language(), state.focus_layout, lines_slice[t.user_end_li..t.end_li], t.turn_num, visual_rows);
     }
 }
 
@@ -1896,7 +2004,7 @@ pub fn rebuildVisualRowCache(
 
     const now_ms = state.md.currentMs();
     const ws_abs = state.workspaceAbs();
-    const prose_w = @min(body_text_w, prose_max_cols);
+    const prose_w = @min(if (state.focus_layout) @max(1, body_text_w -| 1) else body_text_w, prose_max_cols);
     const lines_slice = state.md.lines.items;
     const segs = state.md.thinking_segments.items;
     const turn_starts = state.md.turn_starts.items;
@@ -2054,6 +2162,7 @@ pub fn rebuildVisualRowCache(
     const turn_meta_cur: []TurnVisualMeta = if (num_slices > 0) try ca.alloc(TurnVisualMeta, 1) else &.{};
     if (turn_meta_cur.len > 0) turn_meta_cur[0] = .{};
 
+    state.row_cache.tail_table = .{};
     var consumed_pending_thinking = false;
     const has_pending_thinking = state.md.in_thinking and (state.md.line_buf.items.len > 0 or state.md.active_thinking_seg != null);
     var last_turn_folded = false;
@@ -2097,7 +2206,7 @@ pub fn rebuildVisualRowCache(
             const folded_think = getFoldOverrideWithFallback(state, pend_think_fk, fks.seg_fallback) orelse
                 !state.effectiveDefaultExpanded(state.timeline_prefs.detail.thinking.details);
             const live_thought = std.mem.trim(u8, raw_p, " \t\r\n");
-            const raw_hdr = try formatThinkingHeaderBounded(ca, p_stats, folded_think, true, live_thought, body_text_w);
+            const raw_hdr = try formatThinkingHeaderBounded(state.language(), ca, p_stats, folded_think, true, live_thought, body_text_w, state.focus_layout);
             const hdr = try truncateUtf8ToWidth(ca, raw_hdr, body_text_w);
             try visual_rows.append(ca, .{
                 .vkind = .thinking_header,
@@ -2129,7 +2238,7 @@ pub fn rebuildVisualRowCache(
 
         // Current turn changed-files footer stays AFTER live tail_rows (P1-03)
         if (!last_turn_folded and state.timeline_prefs.changed_files and last_t.turn_num > 0 and last_t.end_li > last_t.user_end_li) {
-            try appendTurnChangedFilesRow(ca, lines_slice[last_t.user_end_li..last_t.end_li], last_t.turn_num, &footer_list);
+            try appendTurnChangedFilesRow(ca, state.language(), state.focus_layout, lines_slice[last_t.user_end_li..last_t.end_li], last_t.turn_num, &footer_list);
         }
     }
 
@@ -2287,7 +2396,14 @@ pub fn rebuildTailRows(
     }
 
     if (state.md.line_buf.items.len == 0 or state.row_cache.last_turn_folded) {
-        if (state.is_running and state.md.lines.items.len > 0 and state.md.line_buf.items.len == 0 and pend_kind != .thinking and !state.row_cache.last_turn_folded and !state.row_cache.has_active_shimmer) {
+        // A newline in an active answer is not a new wait for the model.
+        const lines = state.md.lines.items;
+        const awaiting_response = lines.len > 0 and switch (lines[lines.len - 1].kind) {
+            .paragraph => lines.len >= 2 and lines[lines.len - 2].kind == .user_message and lines[lines.len - 1].text.len == 0,
+            .tool_ok, .tool_err, .tool_output, .thinking, .user_message => true,
+            else => false,
+        };
+        if (state.is_running and awaiting_response and pend_kind != .thinking and !state.row_cache.last_turn_folded and !state.row_cache.has_active_shimmer) {
             const now_ms = state.md.currentMs();
             const elapsed_ms: u64 = if (state.turn_start_ms > 0 and now_ms >= state.turn_start_ms)
                 @intCast(now_ms - state.turn_start_ms)
@@ -2310,7 +2426,7 @@ pub fn rebuildTailRows(
             const ta = state.row_cache.tail_arena.?.allocator();
             var dur_buf: [32]u8 = undefined;
             const dur_str = theme.formatDurationCompact(&dur_buf, elapsed_ms);
-            const raw_work = try ta.print("◐ Working · {s}", .{dur_str});
+            const raw_work = if (state.focus_layout) try state.language().print(ta, "◐ ◷ Waiting · {s}", "◐ ◷ 等待响应 · {s}", .{dur_str}) else try ta.print("◐ Working · {s}", .{dur_str});
             const work_txt = try truncateUtf8ToWidth(ta, raw_work, body_text_w);
             var tail_list: std.ArrayList(VisualRow) = .empty;
             try tail_list.append(ta, .{
@@ -2350,12 +2466,49 @@ pub fn rebuildTailRows(
     const total_turns = state.row_cache.total_turns;
     var tail_list: std.ArrayList(VisualRow) = .empty;
     const bounded_buf = boundUtf8PrefixBytes(state.md.line_buf.items, max_tail_preview_bytes);
-    const prose_w = @min(body_text_w, prose_max_cols);
+    const prose_w = @min(if (state.focus_layout) @max(1, body_text_w -| 1) else body_text_w, prose_max_cols);
 
-    switch (pend_kind) {
+    const trimmed = std.mem.trimStart(u8, bounded_buf, " \t");
+    const fence = std.mem.startsWith(u8, trimmed, "```");
+    const possible_fence = trimmed.len > 0 and std.mem.startsWith(u8, "``", trimmed);
+    const possible_marker = !state.md.in_code_fence and trimmed.len > 0 and
+        (std.mem.startsWith(u8, "####", trimmed) or std.mem.startsWith(u8, "--", trimmed) or std.mem.eql(u8, trimmed, "+"));
+    if (possible_marker or possible_fence) {
+        // Do not flash raw block markers before the next character disambiguates them.
+    } else if (fence) {
+        if (state.md.in_code_fence) {
+            try tail_list.append(ta, .{ .vkind = .code_close, .turn_num = total_turns });
+        } else {
+            const lang = std.mem.trim(u8, trimmed[3..], " \t\r");
+            try tail_list.append(ta, .{ .vkind = .code_open, .turn_num = total_turns, .text = try ta.dupe(u8, lang) });
+        }
+    } else if (!state.md.in_code_fence and trimmed.len > 0 and trimmed[0] == '|') {
+        // Reuse the committed geometry. Only parse the unfinished row on each
+        // frame, without turning a raw pipe-delimited paragraph into a table.
+        const geometry = state.row_cache.tail_table;
+        const content = std.mem.trim(u8, trimmed, " \t|:");
+        if (!geometry.stacked and content.len > 0) {
+            const line = RenderedLine{ .kind = .table_row, .text = try ta.dupe(u8, trimmed) };
+            const rows = try formatAlignedTableVisualsCached(null, ta, null, "", &.{line}, body_text_w, null, .{
+                .workbench = state.focus_layout,
+                .preview = geometry,
+            });
+            for (rows) |tr| {
+                const width = if (tr.is_sep) utf8DisplayWidth(tr.text) else spansDisplayWidth(tr.spans);
+                try tail_list.append(ta, .{
+                    .vkind = if (tr.is_sep) .table_sep else .table_cells,
+                    .turn_num = total_turns,
+                    .level = if (tr.is_sep) 0 else geometry.next_level,
+                    .table_w = @intCast(@min(width, card_w)),
+                    .text = tr.text,
+                    .spans = tr.spans,
+                });
+            }
+        }
+    } else switch (pend_kind) {
         .code_line => {
             const cur_no: u32 = @intCast(@min(state.md.pendingCodeLineNo(), @as(usize, std.math.maxInt(u32))));
-            const gw = codeGutterWidth(cur_no);
+            const gw = if (state.codeLineNumbers()) codeGutterWidth(cur_no) else 0;
             const code_w = codeContentWidth(card_w, gw);
             const src_c = if (!state.timeline_prefs.wrap_code)
                 try ta.dupe(u8, md_mod.boundDisplayWidthPrefix(bounded_buf, code_w + 4).slice)
@@ -2378,12 +2531,12 @@ pub fn rebuildTailRows(
         .hr => try tail_list.append(ta, .{ .vkind = .hr, .turn_num = total_turns }),
         .bullet_list, .ordered_list => {
             const raw_p = try ta.dupe(u8, bounded_buf);
-            const split_res = splitListMarker(raw_p, pend_kind == .bullet_list);
+            const split_res = try listMarker(ta, raw_p, pend_kind == .bullet_list, prose_w);
             const marker_cols = utf8DisplayWidth(split_res.marker);
             const item_w: usize = @max(@as(usize, 8), prose_w -| marker_cols);
             const cont_spaces = try ta.alloc(u8, marker_cols);
             @memset(cont_spaces, ' ');
-            const spans = try enrichSpansWithAutoLinks(ta, null, "", try parseInlineMarkdown(ta, split_res.body));
+            const spans = try enrichSpansWithAutoLinks(ta, null, "", try md_mod.previewInlineMarkdown(ta, split_res.body));
             const wrows = try wrapSpansWithUrlBudget(ta, spans, item_w);
             for (wrows, 0..) |srow, ci| {
                 try tail_list.append(ta, .{
@@ -2412,7 +2565,7 @@ pub fn rebuildTailRows(
                 else => prose_w,
             };
             // Skip per-character workspace stat/access checks while typing intra-line; workspace links activate at '\n' commit
-            const spans = try enrichSpansWithAutoLinks(ta, null, "", try parseInlineMarkdown(ta, ptext));
+            const spans = try enrichSpansWithAutoLinks(ta, null, "", try md_mod.previewInlineMarkdown(ta, ptext));
             const wrows = try wrapSpansWithUrlBudget(ta, spans, wrap_w);
             for (wrows, 0..) |srow, ci| {
                 switch (pend_kind) {
@@ -2671,11 +2824,6 @@ pub fn focusToggle(l0: std.mem.Allocator, state: *TuiAppState) !bool {
 /// Ctrl+O: 3-state global fold toggle (inherit -> expanded -> collapsed -> inherit), preserving manual overrides.
 pub fn toggleLatestActivity(l0: std.mem.Allocator, state: *TuiAppState) !bool {
     _ = l0;
-    const next_fold: state_mod.GlobalDetailFold = switch (state.global_detail_fold) {
-        .inherit => .expanded,
-        .expanded => .collapsed,
-        .collapsed => .inherit,
-    };
-    state.setGlobalDetailFold(next_fold);
+    state.cycleDetailFold();
     return true;
 }

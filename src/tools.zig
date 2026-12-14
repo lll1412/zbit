@@ -26,6 +26,7 @@ pub const EditSnapshotRef = struct {
     path: []const u8,
     prev_blob_id: ?u64 = null,
     prev_sha256: ?[32]u8 = null,
+    written_sha256: [32]u8,
 };
 
 pub const PermLevel = enum {
@@ -1363,6 +1364,29 @@ fn executeRead(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
     return makeOk(self.l2, slot, call, try out.toOwnedSlice());
 }
 
+// Reserve bookkeeping before replacing the file, publish the snapshot only after success.
+fn replaceTracked(self: *Scheduler, path: []const u8, before: ?[]const u8, after: []const u8) !?u64 {
+    if (self.jobs.blobs) |bs| {
+        if (before) |bytes| {
+            const blob = try bs.writeAtomicWithSha256(self.io, bytes, "text/plain");
+            const alloc = self.jobs.l0;
+            const owned_path = try alloc.dupe(u8, path);
+            errdefer alloc.free(owned_path);
+            try self.jobs.edit_snapshots.ensureUnusedCapacity(alloc, 1);
+            const written = try writeFileAtomicTracked(self, path, after);
+            self.jobs.edit_snapshots.appendAssumeCapacity(.{
+                .path = owned_path,
+                .prev_blob_id = blob.id,
+                .prev_sha256 = blob.sha256,
+                .written_sha256 = written.sha256,
+            });
+            return blob.id;
+        }
+    }
+    _ = try writeFileAtomicTracked(self, path, after);
+    return null;
+}
+
 fn executeEdit(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
     var parsed = switch (parseArgsObj(self.l2, slot, call)) {
         .ok => |p| p,
@@ -1400,18 +1424,7 @@ fn executeEdit(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
         .multiple => return makeError(self.l2, slot, call, "[EDIT_ERROR path=\"{s}\"] old_text matched multiple locations; provide more context.", .{path}),
     };
 
-    var snap_id: ?u64 = null;
-    if (self.jobs.blobs) |bs| {
-        const res = try bs.writeAtomicWithSha256(self.io, cur.data, "text/plain");
-        snap_id = res.id;
-        try self.jobs.edit_snapshots.append(self.jobs.l0, .{
-            .path = try self.jobs.l0.dupe(u8, path),
-            .prev_blob_id = res.id,
-            .prev_sha256 = res.sha256,
-        });
-    }
-
-    _ = try writeFileAtomicTracked(self, path, new_bytes);
+    const snap_id = try replaceTracked(self, path, cur.data, new_bytes);
 
     var res = if (snap_id) |bid|
         try makeOk(self.l2, slot, call, try self.l2.print("edited {s} ({d} bytes; blob_snapshot=blob_{d}.dat)", .{ path, new_bytes.len, bid }))
@@ -1471,17 +1484,12 @@ fn executeWrite(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
             return makeError(self.l2, slot, call, "[STALE_FILE path=\"{s}\"] File changed on disk since last read. Call read(\"{s}\") first.", .{ path, path });
         }
         prev_content = cur.data;
-        if (self.jobs.blobs) |bs| {
-            const res = try bs.writeAtomicWithSha256(self.io, cur.data, "text/plain");
-            try self.jobs.edit_snapshots.append(self.jobs.l0, .{
-                .path = try self.jobs.l0.dupe(u8, path),
-                .prev_blob_id = res.id,
-                .prev_sha256 = res.sha256,
-            });
-        }
-    } else |_| {}
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    }
 
-    _ = try writeFileAtomicTracked(self, path, content);
+    _ = try replaceTracked(self, path, prev_content, content);
     var res = try makeOk(self.l2, slot, call, try self.l2.print("wrote {s} ({d} bytes)", .{ path, content.len }));
     res.display_json = (buildDiffDisplayJson(self.l2, path, prev_content, content) catch null) orelse "";
     return res;

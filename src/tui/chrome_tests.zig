@@ -10,6 +10,8 @@ const input = @import("input.zig");
 const chrome = @import("chrome.zig");
 const render = @import("render.zig");
 const sidebar = @import("sidebar.zig");
+const settings_fields = @FieldType(TuiAppState, "panel").settings_fields;
+const ConfigFieldId = @TypeOf(settings_fields[0]);
 
 const TuiAppState = state_mod.TuiAppState;
 
@@ -117,6 +119,7 @@ test "system theme: canvas is terminal default and every foreground clears 4.5:1
         };
         for (fgs) |c| {
             try std.testing.expect(theme.contrastRatio(c.rgb, bg) >= theme.min_contrast);
+            try std.testing.expect(theme.contrastRatio(c.rgb, t.selection_bg.rgb) >= theme.min_contrast);
             switch (t.bg_surface) {
                 .rgb => |surf| try std.testing.expect(theme.contrastRatio(c.rgb, surf) >= theme.min_contrast),
                 else => {},
@@ -557,5 +560,1881 @@ test "formatExitSummary renders 5-line ZBIT logo, transparent SGR, summary files
         defer w.deinit();
         try chrome.formatExitSummary(&w.writer, &s);
         try std.testing.expectEqual(@as(usize, 0), w.written().len);
+    }
+}
+
+test "focus layout: exit usage fits alongside the logo at 80 columns" {
+    const summary: chrome.ExitSummary = .{
+        .focus_layout = true,
+        .no_color = true,
+        .cols = 80,
+        .turns = 2,
+        .total_prompt_tokens = 6400,
+        .total_completion_tokens = 320,
+        .kv_hit_pct = 80,
+    };
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try chrome.formatExitSummary(&out.writer, &summary);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "↓6.4k ↑320 命中80% 窗0%") != null);
+    var lines = std.mem.splitScalar(u8, out.written(), '\n');
+    while (lines.next()) |line| try std.testing.expect(theme.utf8DisplayWidth(line) <= 80);
+}
+
+test "focus layout: active selector takes precedence over send, keeps saved theme and errors" {
+    for ([_]bool{ false, true }) |monochrome| {
+        var h = try Harness.init(std.testing.allocator, std.testing.io, 80, 24);
+        defer h.deinit();
+        h.state.no_color = monochrome;
+        if (monochrome) h.state.theme_mode = .no_color;
+        h.state.focus_layout = true;
+        h.state.chrome.sidebar_hidden = true;
+        try h.state.composer.appendSlice(h.alloc, "/theme ");
+        h.state.cursor = h.state.composer.items.len;
+        h.state.setFeedback(.transient, "timeline: everything");
+        try h.render();
+        try std.testing.expect(try h.screenHas("Enter 应用"));
+        try std.testing.expect(try h.screenHas("当前"));
+        try std.testing.expect(!try h.screenHas("timeline: everything"));
+        try std.testing.expect(!try h.screenHas("Enter 发送"));
+        h.state.setNotice("config save failed");
+        try h.render();
+        try std.testing.expect(try h.screenHas("配置保存失败"));
+    }
+}
+
+test "home shows the effort value alone and the footer meter keeps its column" {
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa, std.testing.io, 120, 32);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    h.state.active_supports_reasoning = true;
+    h.state.setActiveModelBuf("sample");
+    h.state.setEffortIdxByStr("high");
+    for ([_]usize{ 0, 1 }) |idx| {
+        h.state.panel.fieldPtr(.language).selected_opt = idx;
+        state_mod.syncLocalStateFromPanelField(&h.state, .language);
+        try h.render();
+        try std.testing.expect(!try h.screenHas("Reasoning"));
+        try std.testing.expect(!try h.screenHas("思考"));
+        try std.testing.expect(try h.screenHas(if (idx == 0) "sample · 高" else "sample · High"));
+    }
+    try h.state.md.appendUserMessage(gpa, "test");
+    var anchor: ?ScreenPoint = null;
+    for ([_]u32{ 20, 50, 75, 95 }, [_][]const u8{ "◔", "◑", "◕", "●" }) |pct, icon| {
+        const m = h.state.md.currentMetrics().?;
+        m.prompt = pct;
+        m.window = 100;
+        try h.render();
+        const point = try locate(&h, icon);
+        if (anchor) |a| try std.testing.expectEqual(a, point);
+        anchor = point;
+    }
+}
+
+test "workbench keeps model, effort, rules and meters anchored during feedback" {
+    const gpa = std.testing.allocator;
+    for ([_]u16{ 36, 42, 52, 80, 89, 90, 100, 120 }) |cols| {
+        for ([_]usize{ 0, 1 }) |language| {
+            var h = try Harness.init(gpa, std.testing.io, cols, 24);
+            defer h.deinit();
+            h.state.focus_layout = true;
+            h.state.chrome.sidebar_hidden = true;
+            h.state.panel.fieldPtr(.language).selected_opt = language;
+            state_mod.syncLocalStateFromPanelField(&h.state, .language);
+            h.state.active_supports_reasoning = true;
+            h.state.setActiveModelBuf("test-model");
+            h.state.setEffortIdxByStr("high");
+            const group = h.state.language().text("Ask  · test-model · High", "询问 · test-model · 高");
+            try h.render();
+            try std.testing.expect(try h.screenHas(group));
+            const home = h.state.composer_rect;
+            try std.testing.expectEqualStrings("❯", h.vx.screen.readCell(home.x0, home.y0).?.char.grapheme);
+            try std.testing.expectEqual(home.x0 + 2, h.vx.screen.cursor.col);
+            for ([_]u16{ home.y0 - 1, home.y1 }) |y| {
+                for (home.x0..home.x1) |x| try std.testing.expectEqualStrings("─", h.vx.screen.readCell(@intCast(x), y).?.char.grapheme);
+            }
+            try h.state.md.appendUserMessage(gpa, "question");
+            try h.render();
+            try std.testing.expect(try h.screenHas(group));
+            try std.testing.expect(!try h.screenHas("Ctrl+O"));
+            try std.testing.expect(!try h.screenHas("Ctrl+P"));
+            const editor = h.state.composer_rect;
+            const model = try locate(&h, "test-model");
+            const rate = try locate(&h, "»");
+            try std.testing.expectEqual(@as(u16, 23), rate.row);
+            try std.testing.expectEqual(@as(u16, if (cols < 90) 22 else 23), model.row);
+            for ([_][]const u8{ "draft", "/", "@", "" }, 0..) |text, step| {
+                h.state.clearComposerDraft(gpa);
+                try state_mod.insertSanitizedText(gpa, &h.state, text);
+                h.state.panel.fieldPtr(.permission_mode).selected_opt = step % 3;
+                h.state.setEffortIdxByStr(if (step % 2 == 0) "off" else "xhigh");
+                h.state.ctrl_c_armed = step == 3;
+                try h.render();
+                try std.testing.expectEqual(model, try locate(&h, "test-model"));
+                try std.testing.expectEqual(rate, try locate(&h, "»"));
+                try std.testing.expectEqual(editor, h.state.composer_rect);
+            }
+            try std.testing.expect(try h.screenHas(h.state.language().text("Ctrl+C again to quit", "再按 Ctrl+C 退出")));
+            h.state.ctrl_c_armed = false;
+            h.state.setActiveModelBuf("model-长名称-experimental-large-context-very-long-35B");
+            try h.render();
+            const head = try locate(&h, "model-");
+            const tail = try locate(&h, h.state.language().text("35B · Max", "35B · 极高"));
+            try std.testing.expectEqual(head.row, tail.row);
+            h.state.setNotice("config save failed");
+            try h.render();
+            try std.testing.expectEqual(head, try locate(&h, "model-"));
+            try std.testing.expectEqual(tail, try locate(&h, "35B ·"));
+            try std.testing.expectEqual(rate, try locate(&h, "»"));
+        }
+    }
+}
+
+test "home centers the actual composer and restores it across commands, settings and resize" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, std.testing.io, 120, 32);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    h.state.chrome.sidebar_hidden = true;
+    h.state.panel.fixed_height = theme.Layout.focus_panel_height;
+    h.state.setActiveModelBuf("test-model");
+    h.state.setWorkspaceAbs("/home/work/a-very-long-workspace-name/完整的中文目录/worktree/zbit");
+    for ([_][2]u16{ .{ 80, 24 }, .{ 120, 32 }, .{ 152, 36 } }) |size| {
+        try h.vx.resize(alloc, &h.out.writer, .{ .rows = size[1], .cols = size[0], .x_pixel = 0, .y_pixel = 0 });
+        try h.render();
+        const x = (size[0] - 76) / 2;
+        const y = size[1] / 2 + 1;
+        try std.testing.expectEqual(ScreenPoint{ .col = x + 2, .row = y }, try locate(&h, "问点什么"));
+        try std.testing.expectEqual(y, h.vx.screen.cursor.row);
+        try std.testing.expectEqual(x + 2, h.vx.screen.cursor.col);
+        try std.testing.expectEqual(y + 2, (try locate(&h, "test-model")).row);
+        const path = try locate(&h, "worktree/zbit");
+        try std.testing.expectEqual(y + 4, path.row);
+        try std.testing.expect(!try h.screenHas("tok/s"));
+        const editor = h.state.composer_rect;
+        const cmd = try locate(&h, "/ 命令");
+        try clickAt(&h, cmd.col, cmd.row);
+        try h.render();
+        try std.testing.expect(h.state.popup_rect.active);
+        try std.testing.expectEqual(editor, h.state.composer_rect);
+        try std.testing.expectEqual(y, h.vx.screen.cursor.row);
+        try std.testing.expectEqual(x + 3, h.vx.screen.cursor.col);
+        try std.testing.expectEqual(path, try locate(&h, "worktree/zbit"));
+        try press(&h, .{ .codepoint = vaxis.Key.escape });
+        for ([_][]const u8{ "/theme ", "/缓存", "@missing", "中文 @文件" }) |query| {
+            h.state.clearComposerDraft(alloc);
+            try state_mod.insertSanitizedText(alloc, &h.state, query);
+            try h.render();
+            try std.testing.expectEqual(editor, h.state.composer_rect);
+            try std.testing.expectEqual(y, h.vx.screen.cursor.row);
+            try std.testing.expectEqual(x, h.state.popup_rect.x0);
+            try std.testing.expectEqual(x + 76, h.state.popup_rect.x1);
+            try std.testing.expectEqual(y - 1, h.state.popup_rect.y1);
+            try std.testing.expectEqual(path, try locate(&h, "worktree/zbit"));
+            try std.testing.expectEqual(y + 2, (try locate(&h, "test-model")).row);
+        }
+        h.state.clearComposerDraft(alloc);
+        try state_mod.insertSanitizedText(alloc, &h.state, "中文abc");
+        try press(&h, .{ .codepoint = vaxis.Key.enter, .mods = .{ .shift = true } });
+        try state_mod.insertSanitizedText(alloc, &h.state, "next");
+        try h.render();
+        try std.testing.expectEqual(ScreenPoint{ .col = x + 2, .row = y }, try locate(&h, "中文abc"));
+        try std.testing.expectEqual(path.col, (try locate(&h, "worktree/zbit")).col);
+        try std.testing.expectEqualStrings("·", h.vx.screen.readCell(x, y + 1).?.char.grapheme);
+        try std.testing.expectEqual(ScreenPoint{ .col = x + 2, .row = y + 1 }, try locate(&h, "next"));
+        try clickAt(&h, x + 6, y);
+        try std.testing.expectEqual("中文".len, h.state.cursor);
+        const settings = try locate(&h, "Ctrl+P");
+        try clickAt(&h, settings.col, settings.row);
+        try h.render();
+        try std.testing.expect(h.state.panel.open and !h.state.composer_rect.active);
+        try press(&h, .{ .codepoint = vaxis.Key.escape });
+        try h.render();
+        try std.testing.expectEqual(x + 6, h.vx.screen.cursor.col);
+        try std.testing.expectEqualStrings("中文abc\nnext", h.state.composer.items);
+        h.state.clearComposerDraft(alloc);
+    }
+    for ([_][2]u16{ .{ 20, 10 }, .{ 36, 12 }, .{ 51, 17 } }) |size| {
+        try h.vx.resize(alloc, &h.out.writer, .{ .rows = size[1], .cols = size[0], .x_pixel = 0, .y_pixel = 0 });
+        try h.render();
+        try std.testing.expect(try h.screenHas("Ctrl+P"));
+        try std.testing.expect(h.state.composer_rect.active);
+    }
+    try h.state.md.appendUserMessage(alloc, "first prompt");
+    try h.render();
+    try std.testing.expectEqual(0, h.state.composer_rect.x0);
+    try std.testing.expectEqual(h.vx.screen.width, h.state.composer_rect.x1);
+}
+
+test "home reads a branch from a worktree and omits detached HEAD" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.createDirPath(io, "meta");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".git", .data = "gitdir: meta\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "meta/HEAD", .data = "ref: refs/heads/feat/ui\n" });
+    var h = try Harness.init(std.testing.allocator, io, 120, 32);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    h.state.chrome.sidebar_hidden = true;
+    h.state.setWorkspaceAbs("/workspace/relay");
+    h.state.loadWorkspaceBranch(io, tmp.dir);
+    try h.render();
+    try std.testing.expect(try h.screenHas("/workspace/relay:feat/ui"));
+    try tmp.dir.writeFile(io, .{ .sub_path = "meta/HEAD", .data = "123abc\n" });
+    h.state.loadWorkspaceBranch(io, tmp.dir);
+    try h.render();
+    try std.testing.expect(!try h.screenHas(":feat/ui"));
+}
+
+test "focus layout: keep permissions, allow sidebar, preserve exit notice" {
+    for ([_]u16{ 36, 80, 120, 152 }) |cols| {
+        var h = try Harness.init(std.testing.allocator, std.testing.io, cols, 24);
+        defer h.deinit();
+        h.state.focus_layout = true;
+        h.state.chrome.sidebar_hidden = true;
+        try h.render();
+        try std.testing.expect(try h.screenHas("询问 ·"));
+        try std.testing.expect(!try h.screenHas("当前会话"));
+        h.state.chrome.sidebar_hidden = false;
+        h.state.setNotice("Press Ctrl+C again to quit");
+        try h.render();
+        try std.testing.expectEqual(cols >= 120, try h.screenHas("当前会话"));
+        try std.testing.expect(try h.screenHas("再按 Ctrl+C 退出"));
+    }
+}
+
+test "focus layout: timeline files remain independent" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(root);
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    try env.put("ZBIT_CONFIG_DIR", root);
+    var normal = TuiAppState.init(false);
+    defer normal.deinit(gpa);
+    normal.io_opt = std.testing.io;
+    normal.initPersistentPrefs(gpa, std.testing.io, &env);
+    normal.timeline_prefs.detail = theme.TimelineDetail.fromPreset(.everything);
+    normal.timeline_prefs.width = .wide;
+    normal.timeline_prefs_dirty = true;
+    try std.testing.expect(normal.flushTimelinePrefsToDisk(gpa));
+    var focus = TuiAppState.init(false);
+    defer focus.deinit(gpa);
+    focus.io_opt = std.testing.io;
+    focus.focus_layout = true;
+    focus.initPersistentPrefs(gpa, std.testing.io, &env);
+    try std.testing.expectEqual(theme.TimelinePreset.compact, focus.timeline_prefs.detail.matchedPreset().?);
+    try std.testing.expectEqual(theme.TimelineWidth.comfortable, focus.timeline_prefs.width);
+    focus.timeline_prefs_dirty = true;
+    try std.testing.expect(focus.flushTimelinePrefsToDisk(gpa));
+    var reload = TuiAppState.init(false);
+    defer reload.deinit(gpa);
+    reload.initPersistentPrefs(gpa, std.testing.io, &env);
+    try std.testing.expectEqual(theme.TimelinePreset.everything, reload.timeline_prefs.detail.matchedPreset().?);
+    try std.testing.expectEqual(theme.TimelineWidth.wide, reload.timeline_prefs.width);
+}
+
+fn press(h: *Harness, key: vaxis.Key) !void {
+    try input.handleKeyPress(h.alloc, &h.vx, &h.out.writer, &h.client, &h.state, key);
+}
+
+test "focus timeline: undo preset and width changes, preserve temporary fold, save and retry" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(root);
+    const good = try std.fs.path.join(gpa, &.{ root, "focus.json" });
+    defer gpa.free(good);
+    var h = try Harness.init(gpa, std.testing.io, 100, 32);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    h.state.io_opt = std.testing.io;
+    h.state.timeline_prefs = TuiAppState.focus_defaults;
+    h.state.setGlobalDetailFold(.expanded);
+    h.state.setTimelinePrefsPath(good);
+    h.state.panel.openTab(.timeline);
+    try press(&h, .{ .codepoint = vaxis.Key.right });
+    try std.testing.expectEqual(theme.TimelinePreset.detailed, h.state.timeline_prefs.detail.matchedPreset().?);
+    try std.testing.expectEqual(state_mod.GlobalDetailFold.inherit, h.state.global_detail_fold);
+    try press(&h, .{ .codepoint = vaxis.Key.down });
+    try press(&h, .{ .codepoint = vaxis.Key.down });
+    try press(&h, .{ .codepoint = vaxis.Key.enter });
+    try std.testing.expectEqual(theme.TimelineWidth.wide, h.state.timeline_prefs.width);
+    try h.render();
+    try std.testing.expect(try h.screenHas("u 撤销"));
+    try std.testing.expect(try h.screenHas("未保存"));
+    try press(&h, .{ .codepoint = 'u' });
+    try std.testing.expectEqualDeep(TuiAppState.focus_defaults, h.state.timeline_prefs);
+    try std.testing.expectEqual(state_mod.GlobalDetailFold.expanded, h.state.global_detail_fold);
+    try std.testing.expect(!h.state.timeline_prefs_dirty);
+    try press(&h, .{ .codepoint = vaxis.Key.enter });
+    try press(&h, .{ .codepoint = vaxis.Key.escape });
+    try std.testing.expectEqualStrings("Saved", h.state.timelineSource());
+    h.state.panel.openTab(.timeline);
+    try press(&h, .{ .codepoint = 'r' });
+    try std.testing.expectEqualDeep(TuiAppState.focus_defaults, h.state.timeline_prefs);
+    try press(&h, .{ .codepoint = 'u' });
+    try std.testing.expectEqual(theme.TimelineWidth.wide, h.state.timeline_prefs.width);
+    try press(&h, .{ .codepoint = vaxis.Key.escape });
+
+    // A directory in place of the file makes the atomic replace fail.
+    h.state.setTimelinePrefsPath(root);
+    try h.state.composer.appendSlice(gpa, "/timeline quiet");
+    h.state.cursor = h.state.composer.items.len;
+    try press(&h, .{ .codepoint = vaxis.Key.enter });
+    try std.testing.expectEqualStrings("failed to save timeline prefs", h.state.notice());
+    try std.testing.expectEqualStrings("Save failed", h.state.timelineSource());
+    try std.testing.expect(h.state.timeline_prefs_dirty);
+    try std.testing.expectEqual(theme.TimelinePreset.quiet, h.state.timeline_prefs.detail.matchedPreset().?);
+    h.state.setFeedback(.routine, "ready");
+    try h.render();
+    try std.testing.expect(try h.screenHas("时间线设置未保存"));
+    h.state.setTimelinePrefsPath(good);
+    h.state.panel.openTab(.timeline);
+    try press(&h, .{ .codepoint = vaxis.Key.escape });
+    try std.testing.expectEqualStrings("Saved", h.state.timelineSource());
+    try std.testing.expect(!h.state.timeline_prefs_dirty);
+}
+
+test "focus queue: show actual selected item, never label a removal as edit" {
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa, std.testing.io, 80, 24);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    h.state.is_running = true;
+    h.state.chrome.sidebar_hidden = true;
+    try press(&h, .{ .codepoint = 'b', .mods = .{ .ctrl = true } });
+    try std.testing.expect(h.state.chrome.sidebar_hidden);
+    try std.testing.expect(std.mem.startsWith(u8, h.state.notice(), "Sidebar needs"));
+    try h.state.queue.enqueue(gpa, "first", .follow_up);
+    try h.state.queue.enqueue(gpa, "second\nnext line", .follow_up);
+    try press(&h, .{ .codepoint = 'q', .mods = .{ .ctrl = true } });
+    h.state.queue.viewport.selected = 1;
+    try h.render();
+    try std.testing.expect(try h.screenHas("队列 · "));
+    try std.testing.expect(try h.screenHas("2/2"));
+    try std.testing.expect(try h.screenHas("second…"));
+    try std.testing.expect(try h.screenHas("Enter 编辑"));
+    try press(&h, .{ .codepoint = vaxis.Key.tab });
+    try press(&h, .{ .codepoint = vaxis.Key.tab });
+    try h.render();
+    try std.testing.expect(try h.screenHas("Enter 移除"));
+    try std.testing.expect(!try h.screenHas("Enter 编辑"));
+    try press(&h, .{ .codepoint = vaxis.Key.enter });
+    try std.testing.expectEqual(@as(usize, 1), h.state.queue.items.items.len);
+    try std.testing.expectEqualStrings("first", h.state.queue.items.items[0].text);
+}
+
+test "focus inspection: return to live only if previously following" {
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa, std.testing.io, 100, 26);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    try h.state.md.appendUserMessage(gpa, "检查进度");
+    try h.state.md.appendToolStartWithTarget(gpa, "c1", "read", "notes.txt");
+    try h.state.md.appendToolEndWithTarget(gpa, "c1", "read", "notes.txt", false, "hello");
+    try h.state.md.feedText(gpa, "Done.\n");
+    try h.render();
+    for ([_]bool{ true, false }) |follow| {
+        h.state.auto_scroll = follow;
+        try press(&h, .{ .codepoint = vaxis.Key.up, .mods = .{ .alt = true } });
+        try std.testing.expect(h.state.focus_key != null);
+        try h.render();
+        try std.testing.expect(try h.screenHas("Enter 切换"));
+        try press(&h, .{ .codepoint = vaxis.Key.escape });
+        try std.testing.expectEqual(follow, h.state.auto_scroll);
+        try std.testing.expect(h.state.focus_key == null);
+    }
+}
+
+test "focus Ctrl+O: show all after manual collapse and return to hand-picked groups" {
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa, std.testing.io, 110, 32);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    try h.state.md.appendUserMessage(gpa, "Review");
+    try h.state.md.appendToolStartWithTarget(gpa, "c1", "read", "notes.txt");
+    try h.state.md.appendToolEndWithTarget(gpa, "c1", "read", "notes.txt", false, "checked contents");
+    try h.state.md.appendToolStartWithTarget(gpa, "c2", "read", "plan.txt");
+    try h.state.md.appendToolEndWithTarget(gpa, "c2", "read", "plan.txt", false, "plan details");
+    try h.state.md.feedText(gpa, "Done.\n");
+    try h.render();
+    const cycle: vaxis.Key = .{ .codepoint = 'o', .mods = .{ .ctrl = true } };
+    try press(&h, .{ .codepoint = vaxis.Key.up, .mods = .{ .alt = true } });
+    const group = h.state.focus_key.?;
+    try press(&h, .{ .codepoint = vaxis.Key.enter });
+    try h.render();
+    try press(&h, .{ .codepoint = ' ' });
+    try press(&h, .{ .codepoint = vaxis.Key.escape });
+    try h.render();
+    try std.testing.expectEqual(true, h.state.foldOverride(group).?);
+    try press(&h, cycle);
+    try h.render();
+    try std.testing.expect(try h.screenHas("checked contents"));
+    try h.state.toggleFoldOverride(gpa, group, false);
+    try std.testing.expectEqual(true, h.state.foldOverride(group).?);
+    try press(&h, cycle);
+    try std.testing.expect(h.state.foldOverride(group) == null);
+    try press(&h, cycle);
+    try std.testing.expectEqual(true, h.state.foldOverride(group).?);
+    try h.state.toggleFoldOverride(gpa, group, true);
+    try press(&h, cycle);
+    try press(&h, cycle);
+    try h.render();
+    try std.testing.expect(!try h.screenHas("notes.txt"));
+    try press(&h, cycle);
+    try h.render();
+    try std.testing.expect(try h.screenHas("notes.txt"));
+    try std.testing.expect(!try h.screenHas("checked contents"));
+}
+
+test "focus layout: composer and completions span the terminal, settings stay centered even with a sidebar" {
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa, std.testing.io, 152, 36);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    h.state.theme_mode = .dark;
+    try h.state.md.appendUserMessage(gpa, "first turn");
+    try h.state.at_candidates.append(gpa, .{
+        .kind = .file,
+        .name = try gpa.dupe(u8, "notes.txt"),
+        .description = try gpa.dupe(u8, ""),
+    });
+    for ([_]bool{ true, false }) |hidden| {
+        h.state.chrome.sidebar_hidden = hidden;
+        const dock_w = h.vx.screen.width;
+        for ([_]theme.TimelineWidth{ .focused, .comfortable, .wide }) |width| {
+            h.state.timeline_prefs.width = width;
+            for ([_][]const u8{ "/", "/theme ", "@notes" }) |draft| {
+                h.state.composer.clearRetainingCapacity();
+                try h.state.composer.appendSlice(gpa, draft);
+                h.state.cursor = draft.len;
+                try h.render();
+                const cursor = h.vx.screen.cursor;
+                try std.testing.expect(h.state.composer_rect.active);
+                try std.testing.expect(!try h.screenHas("输入命令、用途或快捷键"));
+                try std.testing.expectEqualStrings("❯", h.vx.screen.readCell(0, cursor.row).?.char.grapheme);
+                try std.testing.expectEqualStrings(" ", h.vx.screen.readCell(1, cursor.row).?.char.grapheme);
+                try std.testing.expectEqual(2 + draft.len, cursor.col);
+                for ([_]u16{ 0, dock_w - 1 }) |x| {
+                    try std.testing.expectEqual(h.state.tokens().bg_canvas, h.vx.screen.readCell(x, cursor.row).?.style.bg);
+                }
+                try std.testing.expect(h.state.popup_rect.active);
+                try std.testing.expectEqual(0, h.state.popup_rect.x0);
+                try std.testing.expectEqual(dock_w, h.state.popup_rect.x1);
+                const t = h.state.tokens();
+                try std.testing.expectEqual(t.bg_overlay, h.vx.screen.readCell(0, h.state.popup_rect.y0).?.style.bg);
+                try std.testing.expectEqual(t.bg_canvas, h.vx.screen.readCell(0, 0).?.style.bg);
+            }
+            h.state.panel.openTab(.config);
+            try h.render();
+            try std.testing.expect(h.state.modal_rect.active);
+            try std.testing.expectEqual((dock_w - theme.Layout.settings_width) / 2, h.state.modal_rect.x0);
+            try std.testing.expectEqual(dock_w - h.state.modal_rect.x0, h.state.modal_rect.x1);
+            try std.testing.expectEqual((h.vx.screen.height - theme.Layout.settings_height) / 2, h.state.modal_rect.y0);
+            h.state.panel.open = false;
+        }
+    }
+}
+
+const ScreenPoint = struct { row: u16, col: u16 };
+
+// Locate on the cell grid so a change in UTF-8 byte count can't mask a shift.
+fn locate(h: *Harness, text: []const u8) !ScreenPoint {
+    const screen = &h.vx.screen;
+    var row: u16 = 0;
+    while (row < screen.height) : (row += 1) {
+        var start: u16 = 0;
+        while (start < screen.width) : (start += 1) {
+            var col = start;
+            var rest = text;
+            while (col < screen.width) {
+                const cell = screen.readCell(col, row) orelse break;
+                const glyph = cell.char.grapheme;
+                if (glyph.len == 0 or !std.mem.startsWith(u8, rest, glyph)) break;
+                rest = rest[glyph.len..];
+                if (rest.len == 0) return .{ .row = row, .col = start };
+                col += @max(@as(u16, 1), cell.char.width);
+            }
+        }
+    }
+    std.debug.print("Text not found in terminal: {s}\n", .{text});
+    return error.MissingLabel;
+}
+
+test "focus panels: config changes, viewport and all five timeline stops stay anchored" {
+    for ([_]u16{ 80, 120, 152 }) |width| {
+        var h = try Harness.init(std.testing.allocator, std.testing.io, width, 32);
+        defer h.deinit();
+        h.state.focus_layout = true;
+        h.state.chrome.sidebar_hidden = true;
+        h.state.panel.openTab(.config);
+        h.state.panel.selectConfig(.shimmer);
+        try h.render();
+        const source = try locate(&h, "开启");
+        const setting = try locate(&h, "动态高亮");
+        const footer = try locate(&h, "Esc 关闭");
+        h.state.panel.fieldPtr(.shimmer).selected_opt = 1;
+        h.state.panel.setStatusSlot("Ok");
+        try h.render();
+        try std.testing.expectEqual(source.col, (try locate(&h, "关闭")).col);
+        try std.testing.expectEqual(setting, try locate(&h, "动态高亮"));
+        try std.testing.expectEqual(footer, try locate(&h, "Esc 关闭"));
+        try std.testing.expectEqual(setting.row, (try locate(&h, "关闭")).row);
+        h.state.panel.selectConfig(.notify);
+        try h.render();
+        const mouse = try locate(&h, "鼠标操作");
+        try press(&h, .{ .codepoint = vaxis.Key.up });
+        try h.render();
+        try std.testing.expectEqual(mouse, try locate(&h, "鼠标操作"));
+        h.state.panel.openTab(.timeline);
+        try h.render();
+        const labels = [_][]const u8{ "仅消息", "简洁", "精简", "详细", "全部" };
+        var stops: [5]ScreenPoint = undefined;
+        for (labels, 0..) |p, i| stops[i] = try locate(&h, p);
+        for (0..5) |_| {
+            try press(&h, .{ .codepoint = vaxis.Key.enter });
+            try h.render();
+            for (labels, 0..) |p, i| try std.testing.expectEqual(stops[i], try locate(&h, p));
+            try std.testing.expectEqual(footer, try locate(&h, "Esc 关闭"));
+        }
+    }
+}
+
+test "focus live rows: queue mode, spinner, job duration and telemetry cannot move adjacent fields" {
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa, std.testing.io, 120, 32);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    h.state.chrome.sidebar_hidden = true;
+    h.state.setActiveModelBuf("test-model");
+    try h.state.md.appendUserMessage(gpa, "first turn");
+    try h.render();
+    const badge = try locate(&h, "询问 ·");
+    const model = try locate(&h, "test-model");
+    h.state.is_running = true;
+    h.state.setEffortIdxByStr("off");
+    try h.state.queue.enqueue(gpa, "后续任务", .follow_up);
+    try press(&h, .{ .codepoint = 'q', .mods = .{ .ctrl = true } });
+    try h.render();
+    const msg = try locate(&h, "后续任务");
+    const enter = try locate(&h, "Enter ");
+    for (0..3) |_| {
+        try press(&h, .{ .codepoint = vaxis.Key.tab });
+        try h.render();
+        try std.testing.expectEqual(msg, try locate(&h, "后续任务"));
+        try std.testing.expectEqual(enter, try locate(&h, "Enter "));
+        try std.testing.expectEqual(badge, try locate(&h, "询问 ·"));
+        try std.testing.expectEqual(model, try locate(&h, "test-model"));
+    }
+    h.state.queue.focused = false;
+    h.state.panel.openTab(.jobs);
+    try h.state.jobs.append(gpa, .{ .id = 99, .pgid = 999, .running = true, .exit_code = 0, .elapsed_ms = 9900, .label = try gpa.dupe(u8, "job"), .command = try gpa.dupe(u8, "example-task") });
+    try h.render();
+    const cmd = try locate(&h, "example-task");
+    try std.testing.expectEqual(cmd.col, (try locate(&h, "命令")).col);
+    h.state.jobs.items[0].elapsed_ms = 60000;
+    h.state.jobs.items[0].pgid = 12345678;
+    h.state.jobs.items[0].running = false;
+    h.state.jobs.items[0].exit_code = 127;
+    try h.render();
+    try std.testing.expectEqual(cmd, try locate(&h, "example-task"));
+    h.state.panel.openTab(.context);
+    try h.render();
+    const speed = try locate(&h, "tok/s");
+    const effort = try locate(&h, "思考强度 ");
+    h.state.completion_tokens = 10123;
+    h.state.tok_per_sec = 250;
+    h.state.setActiveModelBuf("很长的测试模型名-abcdefghijklmnopqrstuvwxyz");
+    try h.render();
+    try std.testing.expectEqual(speed, try locate(&h, "tok/s"));
+    try std.testing.expectEqual(effort, try locate(&h, "思考强度 "));
+}
+
+// Filtering may reveal more of the transcript, never move the editor or the bottom edge.
+fn expectCompletionAnchor(h: *Harness, original: anytype) !void {
+    const rect = h.state.popup_rect;
+    try std.testing.expect(rect.active and rect.y0 >= original.y0);
+    try std.testing.expectEqual(original.x0, rect.x0);
+    try std.testing.expectEqual(original.x1, rect.x1);
+    try std.testing.expectEqual(original.y1, rect.y1);
+    try std.testing.expectEqual(@max(1, h.state.completion_visible_rows) + 2, rect.y1 - rect.y0);
+}
+
+test "command search keeps anchors, completes by mouse and returns from settings" {
+    for ([_]u16{ 36, 80, 120, 152 }) |cols| {
+        var h = try Harness.init(std.testing.allocator, std.testing.io, cols, 24);
+        defer h.deinit();
+        h.state.focus_layout = true;
+        h.state.chrome.sidebar_hidden = true;
+        h.state.panel.fixed_height = theme.Layout.focus_panel_height;
+        try state_mod.insertSanitizedText(h.alloc, &h.state, "/");
+        try h.render();
+        const rect = h.state.popup_rect;
+        try std.testing.expect(rect.active and h.state.composer_rect.active);
+        const config = try locate(&h, "/config");
+        try clickAt(&h, config.col, config.row);
+        try std.testing.expectEqualStrings("/config", h.state.composer.items);
+        try h.render();
+        try expectCompletionAnchor(&h, rect);
+        try press(&h, .{ .codepoint = vaxis.Key.enter });
+        try std.testing.expect(h.state.panel.open and h.state.panel.tab == .config);
+        try press(&h, .{ .codepoint = vaxis.Key.escape });
+        try std.testing.expectEqualStrings("/config", h.state.composer.items);
+        try state_mod.insertSanitizedText(h.alloc, &h.state, "无结果");
+        try h.render();
+        try expectCompletionAnchor(&h, rect);
+        try std.testing.expect(try h.screenHas("没有匹配项"));
+        const point = try locate(&h, "无结果");
+        try clickAt(&h, point.col + 2, point.row);
+        try std.testing.expectEqual("/config无".len, h.state.cursor);
+        try press(&h, .{ .codepoint = vaxis.Key.home });
+        try press(&h, .{ .codepoint = vaxis.Key.left });
+        try std.testing.expectEqual(0, h.state.cursor);
+        try press(&h, .{ .codepoint = vaxis.Key.down });
+        try press(&h, .{ .codepoint = vaxis.Key.enter });
+        try std.testing.expect(!h.state.panel.open);
+        try press(&h, .{ .codepoint = vaxis.Key.escape });
+        try std.testing.expectEqual(0, h.state.composer.items.len);
+    }
+}
+
+test "slash and reference completion share a dock, selection and the original editor" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, std.testing.io, 80, 24);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    try state_mod.insertSanitizedText(alloc, &h.state, "/");
+    try h.render();
+    const menu = h.state.popup_rect;
+    const editor = h.state.composer_rect;
+    try press(&h, .{ .codepoint = vaxis.Key.escape });
+    try state_mod.insertSanitizedText(alloc, &h.state, "看看 @");
+    try h.render();
+    try expectCompletionAnchor(&h, menu);
+    try std.testing.expectEqual(editor, h.state.composer_rect);
+    try std.testing.expect(try h.screenHas("没有匹配项"));
+    h.state.workspace_files_state = .loading;
+    try h.render();
+    try std.testing.expect(try h.screenHas("正在读取文件"));
+    try expectCompletionAnchor(&h, menu);
+    h.state.workspace_files_state = .failed;
+    try h.render();
+    try std.testing.expect(try h.screenHas("无法读取文件"));
+    h.state.workspace_files_state = .loaded;
+    for ([_][]const u8{ "README.md", "src/retry.zig" }) |name| {
+        try h.state.at_candidates.append(alloc, .{
+            .kind = .file,
+            .name = try alloc.dupe(u8, name),
+            .description = try alloc.dupe(u8, ""),
+        });
+    }
+    try h.render();
+    try expectCompletionAnchor(&h, menu);
+    const file = try locate(&h, "@src/retry.zig");
+    try clickAt(&h, file.col, file.row);
+    try std.testing.expectEqualStrings("看看 @src/retry.zig ", h.state.composer.items);
+    try std.testing.expectEqual(1, h.state.accepted_at_spans.items.len);
+    try state_mod.insertSanitizedText(alloc, &h.state, "@missing");
+    try h.render();
+    try expectCompletionAnchor(&h, menu);
+    try std.testing.expect(try h.screenHas("没有匹配项"));
+    try press(&h, .{ .codepoint = vaxis.Key.enter });
+    try press(&h, .{ .codepoint = vaxis.Key.escape });
+    try std.testing.expectEqualStrings("看看 @src/retry.zig @missing", h.state.composer.items);
+}
+
+test "settings arrows cycle all simple values in place, including permissions and extensions" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const requests = try tmp.dir.createFile(std.testing.io, "settings.ndjson", .{});
+    defer requests.close(std.testing.io);
+    var h = try Harness.init(std.testing.allocator, std.testing.io, 80, 24);
+    defer h.deinit();
+    h.client = serve.Client.connectFd(h.alloc, std.testing.io, requests.handle);
+    const path = try std.fs.path.join(h.alloc, &.{ ".zig-cache", "tmp", &tmp.sub_path, "timeline.json" });
+    defer h.alloc.free(path);
+    h.state.io_opt = std.testing.io;
+    h.state.setTimelinePrefsPath(path);
+    h.state.timeline_prefs = TuiAppState.focus_defaults;
+    h.state.focus_layout = true;
+    h.state.provider_setup = .configured;
+    h.state.active_supports_reasoning = true;
+    const p = &h.state.panel;
+    try press(&h, .{ .codepoint = 'p', .mods = .{ .ctrl = true } });
+    const saved = p.config_fields;
+    for (settings_fields) |id| {
+        p.selectConfig(id);
+        const quick = switch (id) {
+            .provider, .model => false,
+            else => true,
+        };
+        try std.testing.expectEqual(quick, h.state.canStepSetting(id));
+        const prev = p.field(id).selected_opt;
+        const preset = h.state.timeline_prefs.detail.matchedPreset();
+        for ([_]u21{ vaxis.Key.left, vaxis.Key.right }, 0..) |key, i| {
+            try press(&h, .{ .codepoint = key });
+            try std.testing.expect(p.config_vp.selected == id.idx());
+            try std.testing.expect(h.state.cfg_picker == null and !h.state.editingProviderSetup());
+            if (quick and i == 0) {
+                if (id == .view)
+                    try std.testing.expect(preset != h.state.timeline_prefs.detail.matchedPreset())
+                else
+                    try std.testing.expect(prev != p.field(id).selected_opt);
+            } else {
+                try std.testing.expectEqualDeep(saved, p.config_fields);
+                try std.testing.expectEqual(preset, h.state.timeline_prefs.detail.matchedPreset());
+            }
+        }
+    }
+    for ([_]ConfigFieldId{ .permission_mode, .sandbox_enforcement, .mcp_enabled }) |id| {
+        p.selectConfig(id);
+        p.fieldPtr(id).locked = true;
+        try std.testing.expect(!h.state.canStepSetting(id));
+        try press(&h, .{ .codepoint = vaxis.Key.right });
+        try std.testing.expectEqual(saved[id.idx()].selected_opt, p.field(id).selected_opt);
+        p.fieldPtr(id).locked = false;
+    }
+    p.selectConfig(.view);
+    h.state.timeline_prefs.detail = theme.TimelineDetail.fromPreset(.text_only);
+    try press(&h, .{ .codepoint = vaxis.Key.left });
+    try std.testing.expectEqual(theme.TimelinePreset.everything, h.state.timeline_prefs.detail.matchedPreset().?);
+    try press(&h, .{ .codepoint = vaxis.Key.right });
+    try std.testing.expectEqual(theme.TimelinePreset.text_only, h.state.timeline_prefs.detail.matchedPreset().?);
+    h.state.timeline_prefs.detail.shell.placement = .separate;
+    const custom = h.state.timeline_prefs;
+    try std.testing.expect(!h.state.canStepSetting(.view));
+    try press(&h, .{ .codepoint = vaxis.Key.right });
+    try std.testing.expectEqualDeep(custom, h.state.timeline_prefs);
+
+    p.selectConfig(.effort);
+    h.state.active_supports_reasoning = false;
+    try press(&h, .{ .codepoint = vaxis.Key.right });
+    try std.testing.expectEqualDeep(saved, p.config_fields);
+    h.state.active_supports_reasoning = true;
+    h.state.provider_setup = .deferred;
+    try press(&h, .{ .codepoint = vaxis.Key.left });
+    try std.testing.expectEqualDeep(saved, p.config_fields);
+    h.state.provider_setup = .configured;
+    p.selectConfig(.language);
+    p.fieldPtr(.language).locked = true;
+    try press(&h, .{ .codepoint = vaxis.Key.right });
+    p.fieldPtr(.language).locked = false;
+    try std.testing.expectEqualDeep(saved, p.config_fields);
+
+    p.selectConfig(.code_line_numbers);
+    try press(&h, .{ .codepoint = vaxis.Key.enter });
+    const idx = h.state.cfg_picker.?.vp.selected;
+    try press(&h, .{ .codepoint = vaxis.Key.right });
+    try std.testing.expectEqual(idx, h.state.cfg_picker.?.vp.selected);
+    try press(&h, .{ .codepoint = vaxis.Key.down });
+    try std.testing.expect(idx != h.state.cfg_picker.?.vp.selected);
+    try std.testing.expectEqualDeep(saved, p.config_fields);
+    try press(&h, .{ .codepoint = vaxis.Key.escape });
+    try std.testing.expectEqualDeep(saved, p.config_fields);
+    try std.testing.expect(p.config_vp.selected == ConfigFieldId.code_line_numbers.idx());
+}
+
+test "slash results keep one ASCII order across locales, actions, custom commands and search" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, std.testing.io, 120, 32);
+    defer h.deinit();
+    const payload = try std.json.parseFromSlice(std.json.Value, alloc,
+        \\{"commands":[{"name":"z-last"},{"name":"abc-theme"},{"name":"Zed"},{"name":"abc_2"},{"name":"abc-1"}]}
+    , .{});
+    defer payload.deinit();
+    try rpc.applyExtListPayload(alloc, &h.state, payload.value.object);
+    try h.state.md.appendUserMessage(alloc, "first");
+    try h.state.stash.text.appendSlice(alloc, "draft");
+    for ([_]bool{ false, true }) |focus| {
+        h.state.focus_layout = focus;
+        for (0..2) |language| {
+            h.state.panel.fieldPtr(.language).selected_opt = language;
+            try state_mod.insertSanitizedText(alloc, &h.state, "/");
+            const menu = state_mod.CommandMenu.collect(&h.state);
+            const first = [_][]const u8{ "Zed", "abc-1", "abc-theme", "abc_2", "compact", "config", "context", "copy" };
+            for (first, 0..) |name, i| try std.testing.expectEqualStrings(name, menu.items[i].name);
+            try std.testing.expectEqualStrings("z-last", menu.items[menu.len - 1].name);
+            var stash = false;
+            for (menu.items[1..menu.len], 1..) |item, i| {
+                try std.testing.expect(std.mem.order(u8, menu.items[i - 1].name, item.name) == .lt);
+                if (item.action == .stash) stash = true;
+            }
+            try std.testing.expectEqual(focus, stash);
+            try state_mod.insertSanitizedText(alloc, &h.state, "theme");
+            try h.render();
+            const filtered = state_mod.CommandMenu.collect(&h.state);
+            try std.testing.expectEqualStrings("abc-theme", filtered.items[0].name);
+            try std.testing.expectEqualStrings("theme", filtered.items[h.state.slash_popup_vp.selected].name);
+            try press(&h, .{ .codepoint = vaxis.Key.up });
+            try h.render();
+            try press(&h, .{ .codepoint = vaxis.Key.tab });
+            try std.testing.expectEqualStrings("/abc-theme ", h.state.composer.items);
+            h.state.clearComposerDraft(alloc);
+        }
+    }
+}
+
+test "command search matches shortcuts and bilingual intent and cancels direct previews" {
+    var h = try Harness.init(std.testing.allocator, std.testing.io, 120, 32);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    h.state.panel.fixed_height = theme.Layout.focus_panel_height;
+    for ([_][]const u8{ "/缓存", "/cache", "/context", "/ctrl+p", "/the" }) |query| {
+        try state_mod.insertSanitizedText(h.alloc, &h.state, query);
+        try std.testing.expect(state_mod.isSlashPopupOpen(&h.state));
+        const menu = state_mod.CommandMenu.collect(&h.state);
+        try std.testing.expect(menu.len > 0);
+        menu.syncViewport(&h.state, 9);
+        try std.testing.expectEqualStrings(if (std.mem.eql(u8, query, "/ctrl+p")) "config" else if (std.mem.eql(u8, query, "/the")) "theme" else "context", menu.items[h.state.slash_popup_vp.selected].name);
+        h.state.clearComposerDraft(h.alloc);
+    }
+    h.state.panel.fieldPtr(.theme).selected_opt = 1;
+    state_mod.syncLocalStateFromPanelField(&h.state, .theme);
+    for ([_][]const u8{ "/theme", "/timeline" }, 0..) |query, i| {
+        const before = h.state.timeline_prefs;
+        try state_mod.insertSanitizedText(h.alloc, &h.state, query);
+        try press(&h, .{ .codepoint = vaxis.Key.enter });
+        try h.render();
+        if (i == 0) {
+            try std.testing.expect(try h.screenHas("深色") and try h.screenHas("当前"));
+            try std.testing.expect(!try h.screenHas("dark"));
+        } else try std.testing.expect(h.state.panel.timeline_nested);
+        try press(&h, .{ .codepoint = vaxis.Key.down });
+        try press(&h, .{ .codepoint = vaxis.Key.escape });
+        try std.testing.expect(!h.state.panel.open and std.meta.eql(before, h.state.timeline_prefs));
+        try std.testing.expectEqualStrings("dark", h.state.panel.field(.theme).value());
+        try std.testing.expectEqualStrings(query, h.state.composer.items);
+        try press(&h, .{ .codepoint = vaxis.Key.escape });
+    }
+}
+
+test "focus popup: filtering keeps the menu and its preview anchored" {
+    var h = try Harness.init(std.testing.allocator, std.testing.io, 120, 32);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    h.state.chrome.sidebar_hidden = true;
+    for ([_][]const u8{ "/", "/theme " }) |prefix| {
+        h.state.composer.clearRetainingCapacity();
+        try h.state.composer.appendSlice(h.alloc, prefix);
+        h.state.cursor = prefix.len;
+        try h.render();
+        const menu = h.state.popup_rect;
+        try std.testing.expect(menu.active);
+        try h.state.composer.appendSlice(h.alloc, if (prefix.len == 1) "theme" else "dar");
+        h.state.cursor = h.state.composer.items.len;
+        try h.render();
+        if (prefix.len == 1) try expectCompletionAnchor(&h, menu) else try std.testing.expectEqual(menu, h.state.popup_rect);
+    }
+}
+
+test "focus config: narrow editing keeps the caret visible, secrets masked and toggles readable" {
+    for ([_]u16{ 36, 80, 152 }) |cols| {
+        const gpa = std.testing.allocator;
+        var h = try Harness.init(gpa, std.testing.io, cols, 26);
+        defer h.deinit();
+        h.state.focus_layout = true;
+        h.state.chrome.sidebar_hidden = true;
+        h.state.panel.openTab(.config);
+        h.state.panel.selectConfig(.provider_base_url);
+        for (0..25) |_| try h.state.connection.address.appendSlice(gpa, "路径/abc");
+        h.state.connectionStep(.address);
+        try h.render();
+        try std.testing.expect(try h.screenHas("abc"));
+        try std.testing.expect(h.vx.screen.cursor_vis);
+        try std.testing.expectEqual(.beam_blink, h.vx.screen.cursor_shape);
+        try std.testing.expectEqualStrings("c", h.vx.screen.readCell(h.vx.screen.cursor.col - 1, h.vx.screen.cursor.row).?.char.grapheme);
+        h.state.panel.selectConfig(.provider_api_key);
+        std.mem.swap(std.ArrayList(u8), &h.state.connection.address, &h.state.connection.key);
+        h.state.connectionStep(.key);
+        try h.render();
+        try std.testing.expect(try h.screenHas("***"));
+        try std.testing.expect(h.vx.screen.cursor_vis);
+        try std.testing.expect(!try h.screenHas("abc"));
+        h.state.connection.deinit(gpa);
+        h.state.connectionStep(.configured);
+        h.state.panel.openTab(.timeline);
+        try h.render();
+        const value = try locate(&h, "适中");
+        try std.testing.expectEqualStrings("关", h.vx.screen.readCell(value.col, value.row + 1).?.char.grapheme);
+    }
+}
+
+test "focus turn footer: live first delta clock, per-call rates, cache coverage and history" {
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa, std.testing.io, 120, 32);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    h.state.chrome.sidebar_hidden = true;
+    try h.state.md.appendUserMessage(gpa, "First question");
+    h.state.beginMetrics();
+    h.state.turn_start_ms = 100;
+    h.state.md.clock_override_ms = 5000;
+    state_mod.updateLiveStreamTps(&h.state, 60);
+    try std.testing.expectEqual(0, h.state.tok_per_sec);
+    h.state.md.clock_override_ms = 5100;
+    state_mod.updateLiveStreamTps(&h.state, 40);
+    try h.render();
+    try std.testing.expect(try h.screenHas("~100 tok/s"));
+    const speed = try locate(&h, "tok/s");
+    try event(&h,
+        \\{"jsonrpc":"2.0","method":"event","params":{"type":"turn_stats","prompt_tokens":100,"cached_tokens":50,"completion_tokens":100,"tok_per_sec":100}}
+    );
+    try h.render();
+    try std.testing.expectEqual(speed, try locate(&h, "tok/s"));
+    try std.testing.expect(try h.screenHas("↺ 50%"));
+    h.state.md.clock_override_ms = 80000;
+    state_mod.updateLiveStreamTps(&h.state, 10);
+    h.state.md.clock_override_ms = 80100;
+    state_mod.updateLiveStreamTps(&h.state, 80);
+    try h.render();
+    try std.testing.expect(try h.screenHas("~200 tok/s"));
+    try event(&h,
+        \\{"jsonrpc":"2.0","method":"event","params":{"type":"turn_stats","prompt_tokens":300,"cached_tokens":250,"completion_tokens":300,"tok_per_sec":300}}
+    );
+    try h.render();
+    try std.testing.expect(try h.screenHas("200 tok/s"));
+    try std.testing.expect(!try h.screenHas("~200 tok/s"));
+    try std.testing.expect(try h.screenHas("↺ 75%"));
+    try std.testing.expectEqual(400, h.state.md.currentMetrics().?.output);
+    try h.state.md.appendUserMessage(gpa, "Second question");
+    h.state.beginMetrics();
+    try event(&h,
+        \\{"jsonrpc":"2.0","method":"event","params":{"type":"turn_stats","prompt_tokens":480,"cached_tokens":0,"cache_reported":false,"completion_tokens":100,"completion_estimated":true,"tok_per_sec":160}}
+    );
+    try h.render();
+    try std.testing.expect(try h.screenHas("↺ —"));
+    try std.testing.expect(try h.screenHas("~160 tok/s"));
+    try std.testing.expect(!try h.screenHas("200 tok/s"));
+    try std.testing.expectEqual(400, h.state.session_cache_inputs);
+    try std.testing.expect(h.state.metricsAt(@intCast(speed.row), @intCast(speed.col)));
+    try mouseAt(&h, speed.col, speed.row, .motion);
+    try std.testing.expectEqual(.pointer, h.vx.screen.mouse_shape);
+    try h.render();
+    try std.testing.expectEqual(.pointer, h.vx.screen.mouse_shape);
+    h.state.panel.openTab(.context);
+    try press(&h, .{ .codepoint = vaxis.Key.left });
+    try h.render();
+    try std.testing.expect(try h.screenHas("第 1 / 2 轮"));
+    try std.testing.expect(try h.screenHas("200 tok/s"));
+    try std.testing.expect(try h.screenHas("输出 400"));
+    try std.testing.expectEqual(speed.row, (try locate(&h, "~160 tok/s")).row);
+    try press(&h, .{ .codepoint = vaxis.Key.escape });
+    try event(&h,
+        \\{"jsonrpc":"2.0","method":"event","params":{"type":"turn_stats","prompt_tokens":500,"cached_tokens":0,"completion_tokens":1,"tok_per_sec":22}}
+    );
+    try h.render();
+    try std.testing.expect(try h.screenHas("↺ 0%"));
+    try std.testing.expectEqual(900, h.state.session_cache_inputs);
+    h.state.md.reset(gpa);
+    try std.testing.expect(h.state.md.currentMetrics() == null);
+}
+
+test "focus settings: timeline belongs to Config, read-only pages scroll, empty jobs have no stop action" {
+    var h = try Harness.init(std.testing.allocator, std.testing.io, 80, 24);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    h.state.panel.openTab(.config);
+    try h.render();
+    try std.testing.expect(!try h.screenHas("6 timeline"));
+    try press(&h, .{ .codepoint = 't' });
+    try h.render();
+    try std.testing.expect(try h.screenHas("设置 / 时间线"));
+    try press(&h, .{ .codepoint = vaxis.Key.escape });
+    try std.testing.expect(h.state.panel.tab == .config);
+    try press(&h, .{ .codepoint = vaxis.Key.enter });
+    try std.testing.expect(h.state.panel.tab == .timeline);
+    try press(&h, .{ .codepoint = vaxis.Key.down });
+    try std.testing.expect(h.state.timeline_before_edit != null);
+    try press(&h, .{ .codepoint = '5' });
+    try std.testing.expect(h.state.panel.tab == .timeline);
+    try press(&h, .{ .codepoint = vaxis.Key.escape });
+    h.state.panel.openTab(.help);
+    try std.testing.expect(h.state.timeline_before_edit == null);
+    try std.testing.expect(h.state.panel.tab == .help);
+    try h.render();
+    try press(&h, .{ .codepoint = vaxis.Key.down });
+    try h.render();
+    try std.testing.expectEqual(1, h.state.panel.readonly_vp.scroll_offset);
+    try press(&h, .{ .codepoint = vaxis.Key.tab });
+    try std.testing.expect(h.state.panel.tab == .help);
+    h.state.panel.openTab(.jobs);
+    try h.render();
+    try std.testing.expect(try h.screenHas("暂无后台任务"));
+    try std.testing.expect(!try h.screenHas("x 停止"));
+    try std.testing.expect(!try h.screenHas("PGID"));
+}
+
+test "focus themes: code preview stays on the right in both pickers" {
+    for ([_]u16{ 80, 120, 152 }) |cols| {
+        var h = try Harness.init(std.testing.allocator, std.testing.io, cols, 24);
+        defer h.deinit();
+        h.state.focus_layout = true;
+        h.state.chrome.sidebar_hidden = true;
+        try h.state.composer.appendSlice(h.alloc, "/theme ");
+        h.state.cursor = h.state.composer.items.len;
+        try h.render();
+        const code = try locate(&h, "fn retry");
+        try std.testing.expect(code.col > (try locate(&h, "Nord")).col);
+        try std.testing.expect(code.row < (try locate(&h, "Nord")).row);
+        try std.testing.expect(try h.screenHas("+ const delay_ms"));
+        try press(&h, .{ .codepoint = vaxis.Key.down });
+        try h.render();
+        try std.testing.expectEqual(code, try locate(&h, "fn retry"));
+        try press(&h, .{ .codepoint = vaxis.Key.escape });
+        h.state.clearComposerDraft(h.alloc);
+        h.state.panel.openTab(.config);
+        h.state.panel.selectConfig(.theme);
+        try press(&h, .{ .codepoint = vaxis.Key.enter });
+        try h.render();
+        const modal_code = try locate(&h, "fn retry");
+        try std.testing.expect(modal_code.col > (try locate(&h, "Nord")).col);
+        try std.testing.expect(modal_code.row < (try locate(&h, "Nord")).row);
+        try std.testing.expect(try h.screenHas("- const delay_ms"));
+    }
+}
+
+test "workbench: queue edit preserves draft, save, cancel and undo removal" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, std.testing.io, 120, 32);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    h.state.is_running = true;
+    try h.state.composer.appendSlice(alloc, "draft");
+    h.state.cursor = 2;
+    try h.state.queue.enqueue(alloc, "first", .follow_up);
+    try h.state.queue.enqueue(alloc, "second", .follow_up);
+    try press(&h, .{ .codepoint = 'q', .mods = .{ .ctrl = true } });
+    try press(&h, .{ .codepoint = vaxis.Key.enter });
+    try press(&h, .{ .codepoint = 'x' });
+    try press(&h, .{ .codepoint = vaxis.Key.escape });
+    try std.testing.expectEqualStrings("first", h.state.queue.items.items[0].text);
+    try press(&h, .{ .codepoint = vaxis.Key.enter });
+    try press(&h, .{ .codepoint = '!' });
+    try event(&h, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"done\",\"ok\":true}}");
+    try std.testing.expect(h.state.queue_waiting and h.state.editing_queue);
+    try std.testing.expectEqual(@as(usize, 2), h.state.queue.items.items.len);
+    try press(&h, .{ .codepoint = vaxis.Key.enter });
+    try std.testing.expectEqualStrings("draft", h.state.composer.items);
+    try std.testing.expectEqual(@as(usize, 2), h.state.cursor);
+    try std.testing.expectEqualStrings("first!", h.state.queue.items.items[0].text);
+    try press(&h, .{ .codepoint = vaxis.Key.delete });
+    try std.testing.expectEqual(@as(usize, 2), h.state.queue.items.items.len);
+    try press(&h, .{ .codepoint = vaxis.Key.enter });
+    try std.testing.expectEqualStrings("second", h.state.queue.items.items[0].text);
+    try press(&h, .{ .codepoint = 'z', .mods = .{ .ctrl = true } });
+    try std.testing.expectEqualStrings("first!", h.state.queue.items.items[0].text);
+}
+
+test "workbench: two drafts keep cursor and paste references, command search retains its query" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, std.testing.io, 120, 32);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    try h.state.composer.appendSlice(alloc, "first");
+    try h.state.pastes.append(alloc, try alloc.dupe(u8, "long block"));
+    h.state.cursor = 3;
+    const swap: vaxis.Key = .{ .codepoint = 's', .mods = .{ .ctrl = true } };
+    try press(&h, swap);
+    try std.testing.expectEqual(@as(usize, 0), h.state.pastes.items.len);
+    try h.state.composer.appendSlice(alloc, "second");
+    try press(&h, swap);
+    try std.testing.expectEqualStrings("first", h.state.composer.items);
+    try std.testing.expectEqualStrings("second", h.state.stash.text.items);
+    try std.testing.expectEqualStrings("long block", h.state.pastes.items[0]);
+    try std.testing.expectEqual(@as(usize, 3), h.state.cursor);
+    h.state.clearComposerDraft(alloc);
+    try h.state.composer.appendSlice(alloc, "/缓存");
+    h.state.cursor = h.state.composer.items.len;
+    try press(&h, .{ .codepoint = vaxis.Key.enter });
+    try std.testing.expect(h.state.panel.open and h.state.panel.tab == .context);
+    try press(&h, .{ .codepoint = vaxis.Key.escape });
+    try std.testing.expectEqualStrings("/缓存", h.state.composer.items);
+}
+
+test "workbench: scope and confirm remain anchored and conflict prevents file writes" {
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa, std.testing.io, 80, 24);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    h.state.rewind_panel_open = true;
+    h.state.rewind_step = .pick_mode;
+    try h.state.rewind_turns.append(gpa, .{ .prompt = try gpa.dupe(u8, ""), .edited_files_after = 1 });
+    h.state.restore_preview = .{ .conflict = true, .ready = true, .count = 1 };
+    try h.render();
+    const title = try locate(&h, "回退");
+    try press(&h, .{ .codepoint = vaxis.Key.down });
+    try press(&h, .{ .codepoint = vaxis.Key.enter });
+    try h.render();
+    try std.testing.expect(!h.state.rewind_confirm and h.state.req_session_rewind == null);
+    try std.testing.expect(try h.screenHas("有冲突"));
+    try std.testing.expectEqual(title, try locate(&h, "回退"));
+    h.state.restore_preview.conflict = false;
+    try press(&h, .{ .codepoint = vaxis.Key.enter });
+    try std.testing.expect(h.state.rewind_confirm);
+    try h.render();
+    try std.testing.expectEqual(title, try locate(&h, "确认回退"));
+    try press(&h, .{ .codepoint = vaxis.Key.escape });
+    try std.testing.expect(!h.state.rewind_confirm and h.state.rewind_step == .pick_mode);
+}
+
+test "appearance: theme alone determines the canvas, swatches and native cursor" {
+    var h = try Harness.init(std.testing.allocator, std.testing.io, 80, 24);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    h.state.panel.fixed_height = theme.Layout.focus_panel_height;
+    h.state.panel.openTab(.config);
+    try press(&h, .{ .codepoint = 'a' });
+    try h.render();
+    const anchor = try locate(&h, "平滑输出");
+    try std.testing.expect(!try h.screenHas("明暗模式"));
+    try std.testing.expectEqual(vaxis.Color.default, h.state.tokens().bg_canvas);
+    h.state.chrome.system_bg = .{ 255, 255, 255 };
+    h.state.chrome.system_light = true;
+    h.state.refreshSystemTokensCache();
+    try std.testing.expect(h.state.usesTerminalBackground());
+    try std.testing.expectEqual(theme.ThemeMode.system, h.state.tokens().mode);
+    for ([_]theme.ThemeMode{ .dark, .light, .tokyonight, .catppuccin, .gruvbox, .nord }) |mode| {
+        h.state.theme_mode = mode;
+        const t = h.state.tokens();
+        try std.testing.expect(!h.state.usesTerminalBackground());
+        try std.testing.expectEqualDeep(theme.themeTokens(mode).forWorkbench(), t);
+        try std.testing.expectEqualDeep(t, h.state.tokensFor(mode));
+        h.out.clearRetainingCapacity();
+        try h.render();
+        try std.testing.expectEqual(anchor, try locate(&h, "平滑输出"));
+        try std.testing.expectEqualDeep(t.fg_primary.rgb, h.state.applied_cursor_color.?);
+        for ([_]vaxis.Color{ t.bg_canvas, t.bg_input, t.selection_bg }) |bg| {
+            for ([_]vaxis.Color{ t.fg_primary, t.fg_secondary, t.accent, t.ok, t.warn, t.err }) |fg| {
+                try std.testing.expect(theme.contrastRatio(fg.rgb, bg.rgb) >= theme.min_contrast);
+            }
+        }
+        try std.testing.expectEqual(1, std.mem.count(u8, h.out.written(), "\x1b]12;rgb:"));
+        try h.render();
+        try std.testing.expectEqual(1, std.mem.count(u8, h.out.written(), "\x1b]12;rgb:"));
+    }
+    h.state.theme_mode = .system;
+    try h.render();
+    try std.testing.expect(h.state.applied_cursor_color == null);
+    try std.testing.expectEqual(1, std.mem.count(u8, h.out.written(), "\x1b]112\x1b\\"));
+    h.state.no_color = true;
+    h.state.theme_mode = .nord;
+    h.out.clearRetainingCapacity();
+    try h.render();
+    try std.testing.expectEqual(theme.ThemeMode.no_color, h.state.tokens().mode);
+    try std.testing.expect(std.mem.indexOf(u8, h.out.written(), "\x1b]12;") == null);
+}
+
+test "settings is one flat list, skips headings, and restores the selected field after Esc" {
+    var h = try Harness.init(std.testing.allocator, std.testing.io, 80, 24);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    const p = &h.state.panel;
+    try press(&h, .{ .codepoint = 'p', .mods = .{ .ctrl = true } });
+    try h.render();
+    try std.testing.expectEqual(ConfigFieldId.count - 2, settings_fields.len);
+    const bounds = h.state.modal_rect;
+    for (settings_fields, 0..) |id, idx| {
+        try std.testing.expectEqual(id.idx(), p.config_vp.selected);
+        try std.testing.expectEqual(idx, p.settingsIndex());
+        try h.render();
+        try std.testing.expectEqual(bounds, h.state.modal_rect);
+        try std.testing.expect(std.mem.indexOfScalar(?ConfigFieldId, &h.state.setting_rows, id) != null);
+        try press(&h, .{ .codepoint = vaxis.Key.down });
+    }
+    try h.render();
+    try std.testing.expect(try h.screenHas("模型与上下文"));
+    try std.testing.expect(try h.screenHas("上下文压缩"));
+    try std.testing.expect(try h.screenHas("外观与动效"));
+    try std.testing.expect(try h.screenHas("模型服务"));
+    try std.testing.expect(!try h.screenHas("1 config"));
+    const fields = p.config_fields;
+    for (0..2) |_| try press(&h, .{ .codepoint = vaxis.Key.down });
+    try press(&h, .{ .codepoint = vaxis.Key.enter });
+    try std.testing.expect(h.state.cfg_picker.?.field == .provider);
+    try press(&h, .{ .codepoint = vaxis.Key.escape });
+    try std.testing.expectEqual(2, p.settingsIndex());
+    try press(&h, .{ .codepoint = 'a' });
+    try std.testing.expectEqual(ConfigFieldId.theme.idx(), p.config_vp.selected);
+    try press(&h, .{ .codepoint = vaxis.Key.enter });
+    try std.testing.expect(h.state.cfg_picker.?.field == .theme);
+    try press(&h, .{ .codepoint = vaxis.Key.escape });
+    try std.testing.expectEqual(ConfigFieldId.theme.idx(), p.config_vp.selected);
+    try std.testing.expect(std.meta.eql(fields, p.config_fields));
+    try press(&h, .{ .codepoint = 't' });
+    const before = h.state.timeline_prefs;
+    try press(&h, .{ .codepoint = vaxis.Key.right });
+    try std.testing.expectEqualDeep(before, h.state.timeline_prefs);
+    try press(&h, .{ .codepoint = vaxis.Key.down });
+    try press(&h, .{ .codepoint = 'p', .mods = .{ .ctrl = true } });
+    try std.testing.expect(!p.open and std.meta.eql(before, h.state.timeline_prefs));
+}
+
+test "settings: wheel previews themes without wrapping or committing, resize and cancel restore the selected field" {
+    var h = try Harness.init(std.testing.allocator, std.testing.io, 120, 32);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    h.state.panel.fixed_height = theme.Layout.focus_panel_height;
+    const panel = &h.state.panel;
+    panel.openTab(.config);
+    panel.selectConfig(.theme);
+    panel.fieldPtr(.theme).selected_opt = 1;
+    state_mod.syncLocalStateFromPanelField(&h.state, .theme);
+    const original = h.state.theme_mode;
+    try press(&h, .{ .codepoint = vaxis.Key.enter });
+    try h.render();
+    h.state.immediate_render_needed = false;
+    const wheel: vaxis.Mouse = .{ .col = 5, .row = 23, .button = .wheel_down, .mods = .{}, .type = .press };
+    try input.handleMouseEvent(h.alloc, &h.vx, &h.state, wheel);
+    try std.testing.expect(h.state.immediate_render_needed);
+    try std.testing.expectEqual(2, h.state.cfg_picker.?.vp.selected);
+    try std.testing.expectEqual(2, panel.field(.theme).selected_opt);
+    for ([_][2]u16{ .{ 36, 12 }, .{ 80, 24 }, .{ 152, 36 }, .{ 120, 32 } }) |size| {
+        try h.vx.resize(h.alloc, &h.out.writer, .{ .rows = size[1], .cols = size[0], .x_pixel = 0, .y_pixel = 0 });
+        try h.render();
+        try std.testing.expectEqual(2, h.state.cfg_picker.?.vp.selected);
+    }
+    for (0..10) |_| try input.handleMouseEvent(h.alloc, &h.vx, &h.state, wheel);
+    try std.testing.expectEqual(panel.field(.theme).options.len - 1, h.state.cfg_picker.?.vp.selected);
+    var back = wheel;
+    back.button = .wheel_up;
+    try input.handleMouseEvent(h.alloc, &h.vx, &h.state, back);
+    try std.testing.expectEqual(panel.field(.theme).options.len - 2, h.state.cfg_picker.?.vp.selected);
+    try press(&h, .{ .codepoint = vaxis.Key.escape });
+    try std.testing.expect(h.state.cfg_picker == null and h.state.req_config_set == null);
+    try std.testing.expectEqual(original, h.state.theme_mode);
+    try std.testing.expectEqual(1, panel.field(.theme).selected_opt);
+    try std.testing.expectEqual(ConfigFieldId.theme.idx(), panel.config_vp.selected);
+}
+
+test "settings: delayed saves retain the current action, even after changing pages" {
+    var h = try Harness.init(std.testing.allocator, std.testing.io, 120, 32);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    const panel = &h.state.panel;
+    panel.openTab(.config);
+    panel.selectConfig(.smooth_timeline);
+    const i = panel.config_vp.selected;
+    h.state.pending_config_txs[i] = .{ .req_id = 501, .prev_opt = 0, .new_opt = 1 };
+    try event(&h, "{\"jsonrpc\":\"2.0\",\"id\":501,\"result\":{}}");
+    try h.render();
+    try std.testing.expect(try h.screenHas("已保存"));
+    try std.testing.expect(try h.screenHas("平滑显示流式回复") or try h.screenHas("增量到达即显示"));
+    h.state.pending_config_txs[i] = .{ .req_id = 502, .prev_opt = 1, .new_opt = 0 };
+    panel.selectConfig(.theme);
+    try event(&h, "{\"jsonrpc\":\"2.0\",\"id\":502,\"result\":{}}");
+    try h.render();
+    try std.testing.expect(!try h.screenHas("已保存"));
+    try std.testing.expect(try h.screenHas("Enter 预览"));
+}
+
+test "workbench: a dock never paints over the last metrics row, even after a tiny resize" {
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa, std.testing.io, 120, 32);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    h.state.chrome.sidebar_hidden = true;
+    h.state.panel.fixed_height = theme.Layout.focus_panel_height;
+    for (0..15) |turn| {
+        try h.state.md.appendUserMessage(gpa, "question");
+        try h.state.md.feedText(gpa, "reply\n");
+        h.state.md.currentMetrics().?.record(1280, 131072, false, 1024, 320, false, if (turn == 14) 222 else 137);
+    }
+    try h.state.md.flushPending(gpa);
+    h.state.panel.openTab(.config);
+    for ([_][2]u16{ .{ 120, 32 }, .{ 16, 4 }, .{ 80, 24 }, .{ 152, 36 } }) |size| {
+        try h.vx.resize(gpa, &h.out.writer, .{ .rows = size[1], .cols = size[0], .x_pixel = 0, .y_pixel = 0 });
+        for ([_]theme.ThemeMode{ .dark, .light, .nord }) |mode| {
+            h.state.theme_mode = mode;
+            try h.render();
+            if (size[0] < theme.Layout.min_width) {
+                try std.testing.expect(try h.screenHas("请放大至 20x6"));
+                try std.testing.expectEqual(0, h.state.visible_hit_rows);
+                continue;
+            }
+            try std.testing.expect(try h.screenHas("模型服务"));
+            const pos = try locate(&h, "222 tok/s");
+            try std.testing.expectEqual(size[1] - 1, pos.row);
+        }
+    }
+}
+
+test "workbench keeps the transcript anchored while opening settings and shows real sidebar items" {
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa, std.testing.io, 120, 32);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    h.state.chrome.sidebar_hidden = true;
+    try h.state.md.appendUserMessage(gpa, "first-message");
+    try h.state.md.feedText(gpa, "first-answer\n");
+    try h.render();
+    const pos = try locate(&h, "first-message");
+    const foot = try locate(&h, "↺");
+    try press(&h, .{ .codepoint = 'p', .mods = .{ .ctrl = true } });
+    try h.render();
+    try std.testing.expectEqual(pos, try locate(&h, "first-message"));
+    try std.testing.expectEqual(foot, try locate(&h, "↺"));
+    try press(&h, .{ .codepoint = vaxis.Key.escape });
+    try press(&h, .{ .codepoint = 'b', .mods = .{ .ctrl = true } });
+    try h.render();
+    try std.testing.expect(try h.screenHas("当前会话"));
+    try std.testing.expect(!try h.screenHas("文件改动"));
+    try h.state.chrome.recordModifiedFile(gpa, "src/real.zig", 15, 3);
+    try h.state.chrome.setTodo(gpa, &.{ "read", "test" }, &.{ .done, .in_progress });
+    try h.render();
+    try std.testing.expect(try h.screenHas("src/real.zig"));
+    try std.testing.expect(try h.screenHas("+15 −3"));
+    try std.testing.expect(try h.screenHas("› test"));
+    try std.testing.expectEqual(foot, try locate(&h, "↺"));
+}
+
+test "workbench uses a stable action icon, moving mark and reduced motion fallback" {
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa, std.testing.io, 120, 32);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    h.state.chrome.sidebar_hidden = true;
+    h.state.shimmer_enabled = true;
+    h.state.is_running = true;
+    try h.state.md.appendUserMessage(gpa, "read a file");
+    try h.state.md.appendToolStartWithTarget(gpa, "r", "read", "src/file.zig");
+    h.state.shimmer_phase = 0;
+    try h.render();
+    const start = try locate(&h, "⠋ ▤ 读取文件");
+    h.state.shimmer_phase += 1;
+    try h.render();
+    try std.testing.expectEqual(start, try locate(&h, "⠙ ▤ 读取文件"));
+    h.state.shimmer_enabled = false;
+    try h.render();
+    try std.testing.expectEqual(start, try locate(&h, "● ▤ 读取文件"));
+    try h.state.md.appendToolEndWithTarget(gpa, "r", "read", "src/file.zig", false, "done");
+    h.state.is_running = false;
+    try h.render();
+    try std.testing.expect(!try h.screenHas("● ▤ 读取文件"));
+}
+
+test "workbench only animates pending actions until their response or error" {
+    var h = try Harness.init(std.testing.allocator, std.testing.io, 120, 32);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    h.state.req_ext_reload = 42;
+    try h.render();
+    try std.testing.expect(try h.screenHas("↻ 刷新扩展"));
+    try event(&h,
+        \\{"jsonrpc":"2.0","id":42,"error":{"code":-32000,"message":"reload failed"}}
+    );
+    try std.testing.expect(h.state.currentAction() == null);
+    try h.render();
+    try std.testing.expect(!try h.screenHas("↻ 刷新扩展"));
+    h.state.req_ext_reload = 43;
+    try event(&h,
+        \\{"jsonrpc":"2.0","id":43,"result":{"changed":true}}
+    );
+    try h.render();
+    try std.testing.expect(try h.screenHas("扩展已刷新"));
+    try std.testing.expect(h.state.currentAction() == null);
+}
+
+test "workbench language redraws cached turns and keeps original messages and usage" {
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa, std.testing.io, 120, 32);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    h.state.chrome.sidebar_hidden = true;
+    for (0..2) |_| {
+        try h.state.md.appendUserMessage(gpa, "用户 input");
+        try h.state.md.appendToolStartWithTarget(gpa, "c1", "read", "a.zig");
+        try h.state.md.appendToolEndWithTarget(gpa, "c1", "read", "a.zig", false, "ok");
+        try h.state.md.feedText(gpa, "原文 answer\n");
+        h.state.md.currentMetrics().?.record(1280, 131072, false, 1024, 320, false, 222);
+    }
+    try h.state.md.flushPending(gpa);
+    try h.render();
+    const position = try locate(&h, "222 tok/s");
+    for ([_]usize{ 1, 0, 1 }) |opt| {
+        h.state.panel.fieldPtr(.language).selected_opt = opt;
+        state_mod.syncLocalStateFromPanelField(&h.state, .language);
+        try h.render();
+        try std.testing.expect(try h.screenHas("用户 input"));
+        try std.testing.expect(try h.screenHas("原文 answer"));
+        try std.testing.expectEqual(position, try locate(&h, "222 tok/s"));
+        try std.testing.expect(!try h.screenHas("Turn #1"));
+        try std.testing.expect(!try h.screenHas("第 1 轮"));
+        for ([_][]const u8{ "»", "◔", "↺" }) |icon| try std.testing.expectEqual(position.row, (try locate(&h, icon)).row);
+        try std.testing.expectEqual(opt == 1, try h.screenHas("▤ Read"));
+        try std.testing.expectEqual(opt == 0, try h.screenHas("▤ 读取文件"));
+    }
+}
+
+test "workbench modals separate the panel from the canvas without relying on terminal dim" {
+    const gpa = std.testing.allocator;
+    for ([_]theme.ThemeMode{ .dark, .light, .tokyonight, .nord, .catppuccin, .gruvbox }) |mode| {
+        var h = try Harness.init(gpa, std.testing.io, 120, 32);
+        defer h.deinit();
+        h.state.focus_layout = true;
+        h.state.chrome.sidebar_hidden = true;
+        h.state.theme_mode = mode;
+        const t = h.state.tokens();
+        try h.state.md.appendUserMessage(gpa, "first-prompt");
+        try h.state.md.feedText(gpa, "## Heading\n\nParagraph\n\n```zig\nconst n = 3;\n```\n");
+        try h.state.md.flushPending(gpa);
+        try h.render();
+
+        try std.testing.expectEqual((try locate(&h, "Heading")).row + 1, (try locate(&h, "Paragraph")).row);
+        try std.testing.expect(try h.screenHas("╭─ zig"));
+        for ([_][]const u8{ "Heading", "Paragraph", "const n", "»" }) |text| {
+            const pos = try locate(&h, text);
+            try std.testing.expectEqual(t.bg_canvas, h.vx.screen.readCell(pos.col, pos.row).?.style.bg);
+        }
+        const prompt = try locate(&h, "first-prompt");
+        const input_row = (try locate(&h, "❯")).row;
+        try std.testing.expectEqual(t.bg_canvas, h.vx.screen.readCell(119, input_row).?.style.bg);
+        try std.testing.expect(!vaxis.Color.eql(t.bg_canvas, t.bg_input));
+        for ([_]u16{ prompt.col, prompt.col + 20 }) |x| {
+            try std.testing.expectEqual(t.bg_input, h.vx.screen.readCell(x, prompt.row).?.style.bg);
+        }
+        try press(&h, .{ .codepoint = 'p', .mods = .{ .ctrl = true } });
+        try h.render();
+        try std.testing.expectEqual(prompt, try locate(&h, "first-prompt"));
+        const muted = h.vx.screen.readCell(prompt.col, prompt.row).?.style;
+        try std.testing.expect(!muted.dim and !muted.bold and !muted.fg.eql(t.fg_primary));
+        try std.testing.expectEqual(t.bg_backdrop, muted.bg);
+        try std.testing.expectEqual(t.bg_backdrop, h.vx.screen.readCell(0, input_row).?.style.bg);
+        try std.testing.expect(!t.bg_backdrop.eql(t.bg_overlay));
+        try std.testing.expect(!t.bg_overlay.eql(t.bg_canvas));
+        const chosen = try locate(&h, "▸ 模型");
+        try std.testing.expectEqual(t.selection_bg, h.vx.screen.readCell(55, chosen.row).?.style.bg);
+        try std.testing.expectEqual(t.bg_overlay, h.vx.screen.readCell(55, chosen.row + 1).?.style.bg);
+        const rect = h.state.modal_rect;
+        for ([_]u16{ rect.x0, rect.x1 - 1 }) |x| {
+            for ([_]u16{ rect.y0, chosen.row, rect.y1 - 1 }) |row| {
+                const pad = h.vx.screen.readCell(x, row).?;
+                try std.testing.expectEqualStrings(" ", pad.char.grapheme);
+                try std.testing.expectEqual(t.bg_overlay, pad.style.bg);
+            }
+        }
+        for ([_]u16{ rect.y0 - 1, rect.y1 }) |row| {
+            for (rect.x0..rect.x1) |x| {
+                const gap = h.vx.screen.readCell(@intCast(x), row).?;
+                try std.testing.expectEqualStrings(" ", gap.char.grapheme);
+                try std.testing.expectEqual(t.bg_backdrop, gap.style.bg);
+            }
+        }
+        try std.testing.expectEqual(input_row, (try locate(&h, "❯")).row);
+        try press(&h, .{ .codepoint = vaxis.Key.escape });
+        try h.render();
+        try std.testing.expectEqual(t.bg_input, h.vx.screen.readCell(prompt.col, prompt.row).?.style.bg);
+        try std.testing.expectEqual(t.bg_canvas, h.vx.screen.readCell(0, input_row).?.style.bg);
+    }
+}
+
+test "system modal adapts to the detected background and keeps a border without colors" {
+    var h = try Harness.init(std.testing.allocator, std.testing.io, 86, 30);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    h.state.theme_mode = .system;
+    h.state.panel.openTab(.config);
+    for ([_]?[3]u8{ null, .{ 255, 255, 255 }, .{ 0, 0, 0 }, .{ 115, 115, 115 } }) |rgb| {
+        h.state.chrome.system_bg = rgb;
+        h.state.chrome.system_light = if (rgb) |c| theme.isLightBackground(c) else false;
+        try h.render();
+        const rect = h.state.modal_rect;
+        const corner = h.vx.screen.readCell(rect.x0, rect.y0).?;
+        const bg = h.vx.screen.readCell(0, 0).?.style.bg;
+        if (rgb != null) {
+            try std.testing.expectEqualStrings(" ", corner.char.grapheme);
+            try std.testing.expect(bg == .rgb and corner.style.bg == .rgb and !bg.eql(corner.style.bg));
+            try std.testing.expectEqual(h.state.systemPalette().bg_card, corner.style.bg);
+        } else {
+            try std.testing.expectEqualStrings("╭", corner.char.grapheme);
+            try std.testing.expect(bg == .default and corner.style.bg == .default);
+        }
+    }
+    h.state.no_color = true;
+    try h.render();
+    const rect = h.state.modal_rect;
+    try std.testing.expectEqualStrings("╭", h.vx.screen.readCell(rect.x0, rect.y0).?.char.grapheme);
+    try std.testing.expectEqualStrings("╯", h.vx.screen.readCell(rect.x1 - 1, rect.y1 - 1).?.char.grapheme);
+}
+
+test "approval and question overlays keep the draft and timeline in place" {
+    const gpa = std.testing.allocator;
+    for ([_][]const u8{
+        \\{"jsonrpc":"2.0","method":"event","params":{"type":"approval_required","approval_id":1,"tool_name":"bash","args_summary":"ls"}}
+        ,
+        \\{"jsonrpc":"2.0","method":"event","params":{"type":"question_required","question_id":"q1","question":"Which?","options":["first","second"]}}
+        ,
+    }, 0..) |request, i| {
+        var h = try Harness.init(gpa, std.testing.io, 120, 36);
+        defer h.deinit();
+        h.state.focus_layout = true;
+        h.state.theme_mode = .light;
+        try h.state.md.appendUserMessage(gpa, "hello");
+        try state_mod.insertSanitizedText(gpa, &h.state, "first\nsecond");
+        try h.render();
+        const rows = h.state.last_body_rows;
+        const draft = try locate(&h, "second");
+        try event(&h, request);
+        try h.render();
+        const rect = h.state.modal_rect;
+        try std.testing.expect(rect.active and !h.state.composer_rect.active);
+        try std.testing.expectEqual(rows, h.state.last_body_rows);
+        try std.testing.expectEqualStrings("s", h.vx.screen.readCell(draft.col, draft.row).?.char.grapheme);
+        try std.testing.expectEqual(@as(u16, 120), rect.x0 + rect.x1);
+        try std.testing.expectEqual((36 - (rect.y1 - rect.y0)) / 2, rect.y0);
+        try std.testing.expectEqual(h.state.tokens().bg_overlay, h.vx.screen.readCell(rect.x0, rect.y0).?.style.bg);
+        try std.testing.expectEqual(i == 0, h.state.presented_approval_id != null);
+    }
+}
+
+test "workbench uses one moving marker for the active thought" {
+    const gpa = std.testing.allocator;
+    var h = try Harness.init(gpa, std.testing.io, 120, 32);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    h.state.chrome.sidebar_hidden = false;
+    h.state.is_running = true;
+    try h.state.md.appendUserMessage(gpa, "Question");
+    try h.state.md.feedThinking(gpa, "Inspecting the current state");
+    for ([_]u32{ 0, 1 }) |phase| {
+        h.state.shimmer_phase = phase;
+        try h.render();
+        const a = try locate(&h, "思考中");
+        try std.testing.expect(a.row < 28);
+        var marks: u16 = 0;
+        for (h.vx.screen.buf) |cell| {
+            if (std.mem.eql(u8, cell.char.grapheme, if (phase == 0) "⠋" else "⠙")) marks += 1;
+        }
+        try std.testing.expectEqual(1, marks);
+    }
+}
+
+test "workbench code frame and sidebar keep fixed edges with wide text and no gutter" {
+    const gpa = std.testing.allocator;
+    for ([_]u16{ 36, 80, 120, 121, 152 }) |cols| {
+        var h = try Harness.init(gpa, std.testing.io, cols, 32);
+        defer h.deinit();
+        h.state.focus_layout = true;
+        h.state.chrome.sidebar_hidden = false;
+        try h.state.md.appendUserMessage(gpa, "检查宽度");
+        try h.state.md.feedText(gpa, "\x60\x60\x60zig\nconst n = 3;\n// 重试间隔间隔间隔间隔间隔间隔间隔间隔间隔间隔间隔间隔间隔间隔间隔间隔间隔间隔间隔间隔间隔间隔间隔间隔间隔间隔间隔间隔间隔间隔END\n\n\x60\x60\x60\n");
+        try h.state.md.flushPending(gpa);
+        try h.render();
+        const start = try locate(&h, "╭─ zig");
+        const end = try locate(&h, "╮");
+        const first = try locate(&h, "const n");
+        for ([_]usize{ 0, 1, 0 }) |opt| {
+            h.state.panel.fieldPtr(.code_line_numbers).selected_opt = opt;
+            state_mod.syncLocalStateFromPanelField(&h.state, .code_line_numbers);
+            try h.render();
+            try std.testing.expectEqual(start, try locate(&h, "╭─ zig"));
+            try std.testing.expectEqual(end, try locate(&h, "╮"));
+            try std.testing.expectEqual(first.col - 4 * opt, (try locate(&h, "const n")).col);
+            try std.testing.expectEqual(opt == 0, try h.screenHas("1 │ const n"));
+            try std.testing.expect(try h.screenHas("END"));
+            const bottom = try locate(&h, "╯");
+            try std.testing.expectEqual(end.col, bottom.col);
+            try std.testing.expectEqual(start.col, (try locate(&h, "╰─")).col);
+            var y = start.row + 1;
+            while (y < bottom.row) : (y += 1) {
+                for ([_]u16{ start.col, end.col }) |x| try std.testing.expectEqualStrings("│", h.vx.screen.readCell(x, y).?.char.grapheme);
+            }
+            const side = sidebar.sidebarWidth(cols, 32, &h.state);
+            if (side > 0) {
+                for (0..27) |sy| try std.testing.expectEqualStrings("│", h.vx.screen.readCell(cols - side, @intCast(sy)).?.char.grapheme);
+            }
+            const editor = h.state.composer_rect;
+            for ([_]u16{ editor.y0 - 1, editor.y1 }) |cy| {
+                for (0..cols) |cx| try std.testing.expectEqualStrings("─", h.vx.screen.readCell(@intCast(cx), cy).?.char.grapheme);
+            }
+        }
+    }
+}
+
+fn mouseAt(h: *Harness, x: u16, y: u16, kind: vaxis.Mouse.Type) !void {
+    try input.handleMouseEvent(std.testing.allocator, &h.vx, &h.state, .{
+        .col = @intCast(x),
+        .row = @intCast(y),
+        .mods = .{},
+        .button = if (kind == .motion) .none else .left,
+        .type = kind,
+    });
+}
+
+fn clickAt(h: *Harness, x: u16, y: u16) !void {
+    try mouseAt(h, x, y, .press);
+    try mouseAt(h, x, y, .release);
+}
+
+test "composer pointer and clicks respect grapheme cells, clipped rows, drags and modal focus" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, std.testing.io, 80, 24);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    const prefix = "hidden\n中e\u{301}x\n\nthird\nfourth\n";
+    try h.state.composer.appendSlice(alloc, prefix);
+    try h.state.composer.appendNTimes(alloc, 'x', 120);
+    h.state.cursor = h.state.composer.items.len;
+    try h.render();
+    const rect = h.state.composer_rect;
+    const x = rect.x0 + theme.Layout.composerPromptCols(h.state.focus_layout);
+    const y = rect.y0;
+    try mouseAt(&h, @intCast(x), y, .motion);
+    try h.render();
+    try std.testing.expectEqual(.text, h.vx.screen.mouse_shape);
+    try std.testing.expectEqual(.beam_blink, h.vx.screen.cursor_shape);
+    const scrolled = h.state.composer_lines[4].start;
+    try std.testing.expect(scrolled > prefix.len);
+    try clickAt(&h, @intCast(x + 3), y + 4);
+    try std.testing.expectEqual(scrolled + 3, h.state.cursor);
+    try h.render();
+    try std.testing.expectEqual(scrolled, h.state.composer_lines[4].start);
+    try std.testing.expectEqual(x + 3, h.vx.screen.cursor.col);
+    try clickAt(&h, @intCast(x + 1), y);
+    try std.testing.expectEqual("hidden\n中".len, h.state.cursor);
+    try h.render();
+    try std.testing.expectEqual(y, h.vx.screen.cursor.row);
+    try clickAt(&h, @intCast(x + 3), y);
+    try std.testing.expectEqual("hidden\n中e\u{301}".len, h.state.cursor);
+    try clickAt(&h, @intCast(x + 5), y + 1);
+    const empty = "hidden\n中e\u{301}x\n".len;
+    try std.testing.expectEqual(empty, h.state.cursor);
+    try mouseAt(&h, 6, y, .press);
+    try mouseAt(&h, 7, y, .motion);
+    try mouseAt(&h, 6, y, .release);
+    try std.testing.expectEqual(empty, h.state.cursor);
+    h.state.panel.openTab(.config);
+    try clickAt(&h, 8, y);
+    try std.testing.expectEqual(empty, h.state.cursor);
+    try h.render();
+    try std.testing.expectEqual(.pointer, h.vx.screen.mouse_shape);
+    try mouseAt(&h, 0, y, .motion);
+    try std.testing.expectEqual(.default, h.vx.screen.mouse_shape);
+    try std.testing.expect(!h.vx.screen.cursor_vis);
+}
+
+test "composer command shortcut opens exactly once and respects mouse mode" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, std.testing.io, 120, 32);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    try h.state.md.appendUserMessage(alloc, "first turn");
+    try h.state.md.feedText(alloc, "answer\n");
+    try h.render();
+    const rect = h.state.commands_rect;
+    try std.testing.expect(rect.active);
+    try mouseAt(&h, rect.x0, rect.y0, .motion);
+    try h.render();
+    try std.testing.expectEqual(.pointer, h.vx.screen.mouse_shape);
+    h.state.mouse_enabled = false;
+    try clickAt(&h, rect.x0, rect.y0);
+    try std.testing.expectEqual(0, h.state.composer.items.len);
+    h.state.mouse_enabled = true;
+    try clickAt(&h, rect.x0, rect.y0);
+    try h.render();
+    try std.testing.expect(state_mod.isSlashPopupOpen(&h.state));
+    try std.testing.expectEqualStrings("/", h.state.composer.items);
+    // The original input remains editable while candidates are shown above it.
+    const target = state_mod.mouseTarget(&h.state, @intCast(rect.y0), @intCast(rect.x0));
+    try std.testing.expect(target == .composer);
+    try std.testing.expectEqual(.text, h.vx.screen.mouse_shape);
+    try mouseAt(&h, rect.x0, rect.y0 + 1, .motion);
+    try std.testing.expectEqual(.default, h.vx.screen.mouse_shape);
+}
+
+test "header actions and command completion follow the visible controls in both languages" {
+    for (0..2) |language| {
+        const alloc = std.testing.allocator;
+        var h = try Harness.init(alloc, std.testing.io, 120, 32);
+        defer h.deinit();
+        h.state.focus_layout = true;
+        h.state.panel.fieldPtr(.language).selected_opt = language;
+        h.state.chrome.sidebar_hidden = true;
+        try h.state.md.appendUserMessage(alloc, "first");
+        try h.state.md.feedText(alloc, "reply\n");
+        try h.render();
+        for ([_]bool{ false, true }) |hidden| {
+            const side = try locate(&h, "Ctrl+B");
+            try clickAt(&h, side.col, side.row);
+            try h.render();
+            try std.testing.expectEqual(hidden, h.state.chrome.sidebar_hidden);
+        }
+        try std.testing.expect(!try h.screenHas("Ctrl+P"));
+        const settings = h.state.settings_rect;
+        try std.testing.expect(settings.active and settings.y0 == h.vx.screen.height - 1);
+        try clickAt(&h, settings.x0, settings.y0);
+        try std.testing.expect(h.state.panel.open and h.state.panel.tab == .config);
+        try press(&h, .{ .codepoint = vaxis.Key.escape });
+        try state_mod.insertSanitizedText(alloc, &h.state, "/the");
+        try h.render();
+        const row = try locate(&h, "/theme");
+        try mouseAt(&h, row.col, row.row, .motion);
+        try std.testing.expectEqual(.pointer, h.vx.screen.mouse_shape);
+        try clickAt(&h, row.col, row.row);
+        try std.testing.expectEqualStrings("/theme", h.state.composer.items);
+        try std.testing.expect(!h.state.panel.open);
+    }
+}
+
+test "settings click targets follow their visible rows, preview does not commit or cover the code" {
+    for ([_]u16{ 80, 120, 152 }) |cols| {
+        var h = try Harness.init(std.testing.allocator, std.testing.io, cols, 24);
+        defer h.deinit();
+        h.state.focus_layout = true;
+        h.state.panel.fixed_height = theme.Layout.focus_panel_height;
+        h.state.panel.openTab(.config);
+        try h.render();
+        const original = h.state.modal_rect;
+        try std.testing.expect(!try h.screenHas("3 任务"));
+        try std.testing.expectEqual((cols - @min(cols - 4, theme.Layout.settings_width)) / 2, original.x0);
+        try std.testing.expectEqual(4, original.y0);
+        for ([_][]const u8{ "模型服务", "上下文压缩", "动态高亮", "平滑输出" }) |label| {
+            const pos = try locate(&h, label);
+            try mouseAt(&h, pos.col, pos.row, .motion);
+            try std.testing.expectEqual(.pointer, h.vx.screen.mouse_shape);
+            try clickAt(&h, pos.col, pos.row);
+            try h.render();
+            if (std.mem.eql(u8, label, "模型服务")) {
+                try std.testing.expect(h.state.cfg_picker.?.field == .provider);
+                try std.testing.expect(try h.screenHas("添加服务商"));
+            } else try std.testing.expect(h.state.cfg_picker != null);
+            try std.testing.expectEqual(original, h.state.modal_rect);
+            try press(&h, .{ .codepoint = vaxis.Key.escape });
+            try h.render();
+            try std.testing.expectEqual(original, h.state.modal_rect);
+        }
+        const colors = try locate(&h, "主题");
+        const before = h.state.panel.field(.theme).selected_opt;
+        try clickAt(&h, colors.col, colors.row);
+        try h.render();
+        try std.testing.expect(h.state.cfg_picker != null);
+        const nord = try locate(&h, "Nord");
+        try clickAt(&h, nord.col, nord.row);
+        try h.render();
+        const selected = h.state.cfg_picker.?.vp.selected;
+        try std.testing.expectEqualStrings("nord", h.state.panel.field(.theme).options[selected]);
+        const code = try locate(&h, "fn retry");
+        try clickAt(&h, code.col, code.row);
+        try std.testing.expectEqual(selected, h.state.cfg_picker.?.vp.selected);
+        try press(&h, .{ .codepoint = vaxis.Key.escape });
+        try h.render();
+        try std.testing.expectEqual(before, h.state.panel.field(.theme).selected_opt);
+        try std.testing.expectEqual(original, h.state.modal_rect);
+        const header = try locate(&h, "外观与动效");
+        try clickAt(&h, header.col, header.row);
+        try std.testing.expect(h.state.cfg_picker == null);
+        const timeline = try locate(&h, "时间线");
+        const initial = h.state.timeline_prefs;
+        try clickAt(&h, timeline.col, timeline.row);
+        try h.render();
+        try std.testing.expect(h.state.panel.timeline_nested);
+        try std.testing.expect(try h.screenHas("修复测试"));
+        const rect = h.state.picker_rect;
+        try clickAt(&h, rect.x0 + 4, rect.y1 - 1);
+        try h.render();
+        try std.testing.expect(try h.screenHas("zig build test"));
+        try std.testing.expect(try h.screenHas("+ expect(n == 3)"));
+        try clickAt(&h, rect.x0 + 4, rect.y0);
+        try h.render();
+        try std.testing.expect(!try h.screenHas("zig build test"));
+        try std.testing.expect(try h.screenHas("测试已全部通过"));
+        try press(&h, .{ .codepoint = vaxis.Key.escape });
+        try std.testing.expectEqualDeep(initial, h.state.timeline_prefs);
+        try std.testing.expect(!h.state.panel_tabs[0].active);
+    }
+}
+
+test "mouse keeps accepted references and paste tokens atomic" {
+    var h = try Harness.init(std.testing.allocator, std.testing.io, 80, 24);
+    defer h.deinit();
+    h.state.focus_layout = true;
+    const draft = "@README.md [paste #1 +12 lines] tail";
+    try h.state.composer.appendSlice(h.alloc, draft);
+    try h.state.accepted_at_spans.append(h.alloc, .{ .start = 0, .end = 10 });
+    h.state.cursor = draft.len;
+    try h.render();
+    const token = try locate(&h, "[paste");
+    try clickAt(&h, token.col + 3, token.row);
+    try std.testing.expectEqual(11, h.state.cursor);
+    try clickAt(&h, token.col + 15, token.row);
+    try std.testing.expectEqual(31, h.state.cursor);
+    try clickAt(&h, token.col - 4, token.row);
+    try std.testing.expectEqual(10, h.state.cursor);
+    try std.testing.expectEqualStrings(draft, h.state.composer.items);
+}
+
+test "file summary advertises only available diffs and click schedules a frame without another key" {
+    for ([_]bool{ false, true }) |available| {
+        const alloc = std.testing.allocator;
+        var h = try Harness.init(alloc, std.testing.io, 120, 32);
+        defer h.deinit();
+        h.state.focus_layout = true;
+        h.state.timeline_prefs.changed_files = true;
+        h.state.chrome.sidebar_hidden = true;
+        try h.state.md.appendUserMessage(alloc, "fix");
+        try h.state.md.appendToolEndInfo(alloc, "edit-1", "edit", "src/main.zig", false, "updated", .{
+            .diff_added = 1,
+            .diff_removed = 1,
+            .display_json = if (available) "{\"type\":\"diff\"}" else "",
+        });
+        try h.state.md.feedText(alloc, "done\n");
+        try h.render();
+        const row = try locate(&h, "✎ src/main.zig");
+        try std.testing.expectEqual(available, try h.screenHas("Ctrl+D"));
+        try mouseAt(&h, row.col + 3, row.row, .motion);
+        try h.render();
+        try std.testing.expectEqual(available, h.vx.screen.mouse_shape == .pointer);
+        h.state.immediate_render_needed = false;
+        try clickAt(&h, row.col + 3, row.row);
+        try std.testing.expectEqual(available, h.state.review_line != null);
+        try std.testing.expectEqual(available, h.state.immediate_render_needed);
+    }
+}
+
+test "settings overlay retains the same coordinates across a first draft, subpages and conversation" {
+    const gpa = std.testing.allocator;
+    for ([_][2]u16{ .{ 36, 12 }, .{ 58, 18 }, .{ 80, 24 }, .{ 120, 32 }, .{ 152, 40 } }) |size| {
+        var h = try Harness.init(gpa, std.testing.io, size[0], size[1]);
+        defer h.deinit();
+        h.state.focus_layout = true;
+        h.state.chrome.sidebar_hidden = true;
+        try state_mod.insertSanitizedText(gpa, &h.state, "abc测试");
+        h.state.cursor = 2;
+        try h.render();
+        const caret = h.vx.screen.cursor;
+        const toggle = vaxis.Key{ .codepoint = 'p', .mods = .{ .ctrl = true } };
+        try press(&h, toggle);
+        try h.render();
+        const original = h.state.modal_rect;
+        try std.testing.expect(original.active);
+        try std.testing.expectEqual(size[0], original.x0 + original.x1);
+        try std.testing.expectEqual(size[1], original.y0 + original.y1);
+        for ([_]u21{ 'a', vaxis.Key.enter, vaxis.Key.down, vaxis.Key.escape, 't', vaxis.Key.escape }) |key| {
+            try press(&h, .{ .codepoint = key });
+            try h.render();
+            try std.testing.expectEqual(original, h.state.modal_rect);
+        }
+        try press(&h, toggle);
+        try h.render();
+        try std.testing.expectEqual(caret, h.vx.screen.cursor);
+        try std.testing.expectEqualStrings("abc测试", h.state.composer.items);
+        for (0..24) |_| try h.state.md.appendUserMessage(gpa, "long thread");
+        try h.render();
+        const scroll = h.state.timeline_vp.scroll_offset;
+        const body = h.state.last_body_rows;
+        try press(&h, toggle);
+        try h.render();
+        try std.testing.expectEqual(original, h.state.modal_rect);
+        try std.testing.expectEqual(scroll, h.state.timeline_vp.scroll_offset);
+        try std.testing.expectEqual(body, h.state.last_body_rows);
+        try press(&h, .{ .codepoint = vaxis.Key.escape });
+        try h.render();
+        try std.testing.expectEqual(scroll, h.state.timeline_vp.scroll_offset);
+        try std.testing.expectEqual(@as(usize, 2), h.state.cursor);
     }
 }

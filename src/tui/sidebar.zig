@@ -15,14 +15,14 @@ const utf8DisplayWidth = theme.utf8DisplayWidth;
 const truncateUtf8ToWidth = theme.truncateUtf8ToWidth;
 const formatCompactTokens = theme.formatCompactTokens;
 
-pub const min_screen_width: u16 = 120;
+pub const min_screen_width: u16 = theme.Layout.sidebar_min_cols;
 pub const wide_threshold_width: u16 = 150;
 pub const narrow_sidebar_width: u16 = 30;
 pub const wide_sidebar_width: u16 = 34;
 
 /// Returns the sidebar width in columns (0 when hidden or below 120 cols; 30 for 120..149; 34 for >= 150).
 pub fn sidebarWidth(screen_w: u16, screen_h: u16, state: *const TuiAppState) u16 {
-    if (screen_w < min_screen_width or screen_h < 10 or state.chrome.sidebar_hidden) return 0;
+    if (screen_w < min_screen_width or screen_h < theme.Layout.sidebar_min_rows or state.chrome.sidebar_hidden) return 0;
     return if (screen_w >= wide_threshold_width) wide_sidebar_width else narrow_sidebar_width;
 }
 
@@ -121,27 +121,47 @@ pub fn renderSessionHeader(
     fa: std.mem.Allocator,
     hdr_win: vaxis.Window,
     tokens: ThemeTokens,
-    state: *const TuiAppState,
+    state: *TuiAppState,
     is_wide: bool,
+    notice: []const u8,
 ) !void {
     if (hdr_win.height == 0 or hdr_win.width < 8) return;
     hdr_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.barStyle() });
 
     const w: usize = hdr_win.width;
     const show_sidebar_hint = is_wide and state.chrome.sidebar_hidden;
-    const right_key: []const u8 = if (show_sidebar_hint) "[Ctrl+B]" else "";
-    const right_lbl: []const u8 = if (show_sidebar_hint)
-        " sidebar"
-    else if (state.row_cache.total_turns > 0)
-        try fa.print("Turn #{d}", .{if (state.row_cache.last_turn_id > 0) state.row_cache.last_turn_id else state.row_cache.total_turns})
-    else
-        "";
+    const feedback = try truncateUtf8ToWidth(fa, notice, w -| 10);
+    const overlay = (state.isModalOpen() and !state.settingsOverlay()) or (state.focus_layout and state_mod.isSlashPopupOpen(state));
+    var right_key: []const u8 = "";
+    var right_lbl: []const u8 = "";
+    var sidebar_action = false;
+    if (feedback.len > 0) {
+        right_lbl = feedback;
+    } else if (state.focus_layout) {
+        if (!overlay) {
+            if (state.editing_queue) {
+                right_lbl = state.language().text("Editing queue", "编辑待发消息");
+            } else if (state.queue.focused) {
+                right_key = "Ctrl+Q";
+                right_lbl = state.language().text(" Back", " 返回");
+            } else if (show_sidebar_hint) {
+                right_key = "Ctrl+B";
+                right_lbl = state.language().text(" Sidebar", " 侧栏");
+                sidebar_action = true;
+            }
+        }
+    } else if (show_sidebar_hint) {
+        right_key = "[Ctrl+B]";
+        right_lbl = " sidebar";
+    } else if (state.row_cache.total_turns > 0) {
+        right_lbl = try fa.print("Turn #{d}", .{if (state.row_cache.last_turn_id > 0) state.row_cache.last_turn_id else state.row_cache.total_turns});
+    }
 
     const right_w: usize = utf8DisplayWidth(right_key) + utf8DisplayWidth(right_lbl);
-    const show_right = right_w > 0 and w >= right_w + 18;
+    const show_right = feedback.len > 0 or (right_w > 0 and w >= right_w + 18);
     const right_reserve: usize = if (show_right) right_w + 2 else 1;
 
-    const diamond_fg = if (state.is_running and state.shimmer_enabled and tokens.mode != .no_color)
+    const diamond_fg = if (state.focus_layout) tokens.fg_secondary else if (state.is_running and state.shimmer_enabled and tokens.mode != .no_color)
         theme.breatheColor(tokens.fg_secondary, tokens.accent, state.shimmer_phase, 12)
     else
         tokens.accent;
@@ -162,22 +182,25 @@ pub fn renderSessionHeader(
     const ws = state.workspaceName();
     if (col + 4 < left_limit and ws.len > 0) {
         _ = hdr_win.printSegment(.{
-            .text = "  ",
+            .text = if (state.focus_layout) " / " else "  ",
             .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_surface },
         }, .{ .row_offset = 0, .col_offset = col });
-        col +|= 2;
+        col +|= if (state.focus_layout) @as(u16, 3) else 2;
         const max_ws: usize = @min(left_limit - col, 32);
         const ws_shown = try truncateUtf8ToWidth(fa, ws, max_ws);
         _ = hdr_win.printSegment(.{
             .text = ws_shown,
-            .style = .{ .fg = tokens.fg_primary, .bg = tokens.bg_surface },
+            .style = .{ .fg = if (state.focus_layout) tokens.fg_secondary else tokens.fg_primary, .bg = tokens.bg_surface },
         }, .{ .row_offset = 0, .col_offset = col });
     }
 
     if (show_right) {
         var rcol: u16 = @intCast(w -| (right_w + 1));
+        if (sidebar_action) {
+            state.sidebar_rect = .{ .active = true, .x0 = rcol, .x1 = hdr_win.width - 1, .y0 = 0, .y1 = 1 };
+        }
         if (right_key.len > 0) {
-            const kst: vaxis.Style = if (tokens.mode == .no_color)
+            const kst: vaxis.Style = if (state.focus_layout) .{ .fg = tokens.fg_secondary, .bg = tokens.bg_canvas } else if (tokens.mode == .no_color)
                 .{ .bold = true }
             else
                 .{ .fg = tokens.fg_primary, .bg = tokens.bg_card_header, .bold = true };
@@ -185,7 +208,7 @@ pub fn renderSessionHeader(
             rcol +|= @intCast(utf8DisplayWidth(right_key));
         }
         if (right_lbl.len > 0) {
-            const lst: vaxis.Style = if (show_sidebar_hint)
+            const lst: vaxis.Style = if (feedback.len > 0) .{ .fg = tokens.accent, .bg = tokens.bg_canvas, .bold = true } else if (show_sidebar_hint or state.focus_layout)
                 .{ .fg = tokens.fg_muted, .bg = tokens.bg_surface }
             else
                 .{ .fg = tokens.accent, .bg = tokens.bg_surface, .bold = true };
@@ -196,11 +219,110 @@ pub fn renderSessionHeader(
 
 /// Renders the wide-screen collapsible right sidebar into `side_win` (already sliced to 30 or 34 cols).
 /// `side_win` is borrowed for the frame; all temporary slices live in `fa`.
+const SideRows = struct {
+    fa: std.mem.Allocator,
+    win: vaxis.Window,
+    t: ThemeTokens,
+    y: u16 = 0,
+
+    fn line(self: *SideRows, name: []const u8, value: []const u8, fg: vaxis.Color, heading: bool) !void {
+        if (self.y >= self.win.height) return;
+        const width = self.win.width - 3;
+        const right = try truncateUtf8ToWidth(self.fa, std.mem.sliceTo(value, '\n'), width -| 7);
+        const left = try truncateUtf8ToWidth(self.fa, std.mem.sliceTo(name, '\n'), width -| (if (right.len == 0) @as(usize, 0) else utf8DisplayWidth(right) + 1));
+        _ = self.win.printSegment(.{ .text = left, .style = .{ .fg = fg, .bold = heading, .bg = self.t.bg_surface } }, .{ .row_offset = self.y, .col_offset = 2, .wrap = .none });
+        drawRightAligned(self.win, self.y, 2, width, right, .{ .fg = self.t.fg_secondary, .bg = self.t.bg_surface });
+        self.y += 1;
+    }
+
+    fn section(self: *SideRows, name: []const u8, value: []const u8) !void {
+        if (self.y > 0) self.y += 1;
+        if (self.y + 1 >= self.win.height) {
+            self.y = self.win.height;
+            return;
+        }
+        try self.line(name, value, self.t.fg_primary, true);
+        if (self.win.height >= 28 and self.y + 2 < self.win.height) self.y += 1;
+    }
+};
+
+fn renderWorkbenchSidebar(fa: std.mem.Allocator, win: vaxis.Window, t: ThemeTokens, state: *TuiAppState) !void {
+    var rows = SideRows{ .fa = fa, .win = win, .t = t };
+    const hide = state.language().text("Ctrl+B hide", "Ctrl+B 收起");
+    try rows.section(state.language().text("Session", "当前会话"), hide);
+    const end: u16 = @intCast(win.x_off + win.width - 1);
+    state.sidebar_rect = .{ .active = true, .x0 = end - win.gwidth(hide), .x1 = end, .y0 = 0, .y1 = 1 };
+    try rows.line(try tailTruncate(fa, state.workspaceAbs(), win.width - 3), "", t.fg_primary, false);
+    try rows.line(state.activeModel(), try state.language().print(fa, "{d} turns", "{d} 轮", .{state.md.turn_starts.items.len}), t.fg_secondary, false);
+
+    const todos = state.chrome.todos.items;
+    if (todos.len > 0) {
+        try rows.section(state.language().text("Plan", "计划"), try fa.print("{d}/{d}", .{ state.chrome.todoDone(), todos.len }));
+        const start = for (todos, 0..) |todo, i| {
+            if (todo.status == .in_progress) break i -| 1;
+        } else @min(state.chrome.todoDone() -| 1, todos.len -| 4);
+        for (todos[start..@min(todos.len, start + 4)]) |todo| {
+            const mark: []const u8 = switch (todo.status) {
+                .done => "✓",
+                .in_progress => "›",
+                .pending => "○",
+            };
+            try rows.line(try fa.print("{s} {s}", .{ mark, std.mem.sliceTo(todo.text, '\n') }), "", switch (todo.status) {
+                .done => t.fg_muted,
+                .in_progress => t.accent,
+                .pending => t.fg_primary,
+            }, false);
+        }
+    }
+    const queue = state.queue.items.items;
+    if (queue.len > 0) {
+        try rows.section(try state.language().print(fa, "Queue · {d}", "待发消息 · {d}", .{queue.len}), "Ctrl+Q");
+        for (queue[0..@min(queue.len, 2)]) |item| try rows.line(item.text, "", t.fg_primary, false);
+    }
+    const files = state.chrome.modified_files.items;
+    if (files.len > 0) {
+        try rows.section(try state.language().print(fa, "Changes · {d}", "文件改动 · {d}", .{files.len}), "Ctrl+D");
+        for (0..@min(5, files.len)) |i| {
+            const file = files[files.len - 1 - i];
+            const changes = try fa.print("+{d} −{d}", .{ file.added, file.removed });
+            try rows.line(try tailTruncate(fa, file.path, win.width -| (4 + utf8DisplayWidth(changes))), changes, t.link, true);
+        }
+    }
+    var shown: usize = 0;
+    for (state.jobs.items) |job| {
+        if (!job.running) continue;
+        if (shown == 0) try rows.section(state.language().text("Jobs", "后台任务"), "/jobs");
+        try rows.line(if (job.label.len > 0) job.label else job.command, state.language().text("Running", "运行中"), t.fg_primary, false);
+        shown += 1;
+        if (shown == 2) break;
+    }
+    if (rows.y >= win.height) return;
+    if (state.md.turn_metrics.items.len > 0) {
+        const m = state.md.turn_metrics.items[state.md.turn_metrics.items.len - 1];
+        if (m.first_delta_ms != null or m.tool_ms != null or m.output > 0) {
+            try rows.section(state.language().text("This turn", "本轮用量"), "/context");
+            if (m.first_delta_ms) |ms| try rows.line(state.language().text("First delta", "首个增量"), try fa.print("{d} ms", .{ms}), t.fg_primary, false);
+            if (m.tool_ms) |ms| try rows.line(state.language().text("Tool time", "工具累计"), try fa.print("{d} ms", .{ms}), t.fg_primary, false);
+            if (m.output > 0) try rows.line(state.language().text("Output", "输出"), try fa.print("{d} tokens", .{m.output}), t.fg_primary, false);
+        }
+    }
+    if (state.session_total_prompt_tokens > 0 or state.session_total_completion_tokens > 0) {
+        try rows.section(state.language().text("Session usage", "累计用量"), "tokens");
+        try rows.line(state.language().text("Input", "输入"), try fa.print("{d}", .{state.session_total_prompt_tokens}), t.fg_primary, false);
+        try rows.line(state.language().text("Output", "输出"), try fa.print("{d}", .{state.session_total_completion_tokens}), t.fg_primary, false);
+    } else {
+        try rows.section(state.language().text("Model setup", "模型配置"), "Ctrl+P");
+        if (state.activeProvider().len > 0) try rows.line(state.language().text("Provider", "服务"), state.activeProvider(), t.fg_primary, false);
+        if (state.active_context_window > 0) try rows.line(state.language().text("Window", "窗口"), try fa.print("{d} tokens", .{state.active_context_window}), t.fg_primary, false);
+        if (state.active_max_output_tokens > 0) try rows.line(state.language().text("Output limit", "输出上限"), try fa.print("{d} tokens", .{state.active_max_output_tokens}), t.fg_primary, false);
+    }
+}
+
 pub fn renderSidebar(
     fa: std.mem.Allocator,
     side_win: vaxis.Window,
     tokens: ThemeTokens,
-    state: *const TuiAppState,
+    state: *TuiAppState,
 ) !void {
     if (side_win.width < 16 or side_win.height < 6) return;
     side_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.barStyle() });
@@ -219,6 +341,7 @@ pub fn renderSidebar(
     const x0: u16 = 2;
     const inner_w: u16 = side_win.width -| 3;
     if (inner_w < 10) return;
+    if (state.focus_layout) return renderWorkbenchSidebar(fa, side_win, tokens, state);
 
     // Footer shortcuts pinned at the bottom of the sidebar (clean spacing, zero decorative divider)
     const has_footer_space = side_win.height >= 8;
@@ -274,7 +397,7 @@ pub fn renderSidebar(
         }, .{ .row_offset = row, .col_offset = x0 });
         row += 1;
     }
-    if (row < content_limit and (state.providers.items.len > 1 or !std.mem.eql(u8, state.activeProvider(), "default"))) {
+    if (row < content_limit and (state.focus_layout or state.providers.items.len > 1 or !std.mem.eql(u8, state.activeProvider(), "default"))) {
         const prov_s = try truncateUtf8ToWidth(fa, state.activeProvider(), inner_w);
         _ = side_win.printSegment(.{
             .text = prov_s,
@@ -319,11 +442,11 @@ pub fn renderSidebar(
 
     if (row + 1 < content_limit) {
         const tps_lbl = if (state.tok_per_sec > 0)
-            try fa.print("{d} tok/s", .{state.tok_per_sec})
+            try fa.print("{s}{d} tok/s", .{ if (state.speed_estimated) "~" else "", state.tok_per_sec })
         else
             "— tok/s";
         _ = side_win.printSegment(.{
-            .text = "KV Cache",
+            .text = if (state.focus_layout) "Call decode" else "KV Cache",
             .style = .{ .fg = tokens.fg_secondary, .bg = tokens.bg_surface },
         }, .{ .row_offset = row, .col_offset = x0 });
         drawRightAligned(side_win, row, x0, inner_w, tps_lbl, .{ .fg = tokens.fg_secondary, .bg = tokens.bg_surface });
@@ -335,8 +458,10 @@ pub fn renderSidebar(
         else
             null;
         const kv_glint_fg = theme.mixRgbColor(tokens.accent, tokens.fg_primary, 2, 5);
-        drawGraphicalBar(side_win, row, x0, bar_cols, eff_kv_pct, tokens.accent, tokens.border, tokens.bg_surface, kv_glint_fg, bar_glint);
-        const kv_lbl = try fa.print("{d}%", .{eff_kv_pct});
+        if (state.focus_layout) {
+            _ = side_win.printSegment(.{ .text = "Cache hit", .style = .{ .fg = tokens.fg_secondary, .bg = tokens.bg_surface } }, .{ .row_offset = row, .col_offset = x0 });
+        } else drawGraphicalBar(side_win, row, x0, bar_cols, eff_kv_pct, tokens.accent, tokens.border, tokens.bg_surface, kv_glint_fg, bar_glint);
+        const kv_lbl = if (state.focus_layout and !state.cache_reported and state.cached_tokens == 0) "—" else try fa.print("{d}%", .{eff_kv_pct});
         drawRightAligned(side_win, row, x0, inner_w, kv_lbl, .{ .fg = tokens.fg_secondary, .bg = tokens.bg_surface, .bold = true });
         row += 1;
     }

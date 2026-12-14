@@ -55,21 +55,21 @@ pub const SlashCommandSpec = struct {
 
 pub const BUILTIN_SLASH_COMMANDS = [_]SlashCommandSpec{
     // 模型与运行态 (6)
-    .{ .id = .provider, .name = "provider", .args_hint = "[id]", .domain = .model_runtime, .summary = "Switch active LLM provider" },
+    .{ .id = .provider, .name = "provider", .args_hint = "[id]", .domain = .model_runtime, .summary = "Manage model providers" },
     .{ .id = .model, .name = "model", .args_hint = "<[provider/]model>", .domain = .model_runtime, .summary = "Switch active model profile" },
     .{ .id = .thinking, .name = "thinking", .alias = "effort", .args_hint = "<off|low|medium|high|xhigh>", .domain = .model_runtime, .summary = "Set reasoning effort level" },
     .{ .id = .permissions, .name = "permissions", .args_hint = "<ask|auto|full-access>", .domain = .model_runtime, .summary = "Switch permission mode (ask/auto/full-access)" },
-    .{ .id = .config, .name = "config", .alias = "settings", .args_hint = "[set|explain]", .domain = .model_runtime, .summary = "Open 6-tab config & policy panel" },
+    .{ .id = .config, .name = "config", .alias = "settings", .args_hint = "[set|explain]", .domain = .model_runtime, .summary = "Open settings · Ctrl+P" },
     .{ .id = .theme, .name = "theme", .args_hint = "[system|dark|light|tokyonight|catppuccin|gruvbox|nord]", .domain = .model_runtime, .summary = "Switch TUI theme (system follows the terminal)" },
     .{ .id = .timeline, .name = "timeline", .args_hint = "[text-only|quiet|compact|detailed|everything]", .domain = .model_runtime, .summary = "Configure timeline detail, grouping & layout" },
     // 会话生命周期 (4)
     .{ .id = .new, .name = "new", .alias = "clear", .domain = .session_lifecycle, .summary = "Start a fresh session" },
     .{ .id = .resume_cmd, .name = "resume", .args_hint = "[title]", .domain = .session_lifecycle, .summary = "Resume an existing WAL session" },
-    .{ .id = .fork, .name = "fork", .alias = "rewind", .args_hint = "[turn] [--files]", .domain = .session_lifecycle, .summary = "Fork/rewind branch_generation" },
+    .{ .id = .fork, .name = "fork", .alias = "rewind", .args_hint = "[turn] [--files]", .domain = .session_lifecycle, .summary = "Rewind conversation or files" },
     .{ .id = .compact, .name = "compact", .args_hint = "[focus]", .domain = .session_lifecycle, .summary = "Run 9-section iterative compaction" },
     // 检查与状态 (4)
-    .{ .id = .context, .name = "context", .domain = .inspect_security, .summary = "Inspect 256K window, cache% & L0-L4" },
-    .{ .id = .jobs, .name = "jobs", .domain = .inspect_security, .summary = "Inspect/kill -pgid background jobs" },
+    .{ .id = .context, .name = "context", .domain = .inspect_security, .summary = "Inspect usage and speed" },
+    .{ .id = .jobs, .name = "jobs", .domain = .inspect_security, .summary = "Manage background jobs" },
     .{ .id = .status, .name = "status", .domain = .inspect_security, .summary = "Open read-only status panel" },
     .{ .id = .mcp, .name = "mcp", .domain = .ext_utility, .summary = "Show trusted MCP servers and cached tool counts" },
     .{ .id = .reconcile, .name = "reconcile", .args_hint = "[call_id] [note]", .domain = .inspect_security, .summary = "Reconcile unresolved WAL tool call(s)" },
@@ -79,6 +79,12 @@ pub const BUILTIN_SLASH_COMMANDS = [_]SlashCommandSpec{
     .{ .id = .help, .name = "help", .alias = "hotkeys", .domain = .ext_utility, .summary = "Show shortcuts & Tier 1 CLI overview" },
     .{ .id = .quit, .name = "quit", .alias = "exit", .domain = .ext_utility, .summary = "Cleanly exit and restore TTY" },
 };
+
+comptime {
+    for (BUILTIN_SLASH_COMMANDS, 0..) |spec, i| {
+        if (@backingInt(spec.id) != i) @compileError("slash command table must follow SlashCommandId order");
+    }
+}
 
 pub const ParsedSlashCommand = struct {
     spec: SlashCommandSpec,
@@ -130,14 +136,120 @@ pub fn unknownSlashCommandName(input: []const u8) ?[]const u8 {
     return name;
 }
 
+/// Returns immutable_shared display text for both the settings list and slash arguments.
+pub fn optionLabel(lang: theme.Language, id: ConfigFieldId, raw: []const u8) []const u8 {
+    if (id == .compaction_enabled) return if (std.mem.eql(u8, raw, "true")) lang.text("Automatic", "自动") else lang.text("Manual", "手动");
+    if (id == .theme) {
+        if (ThemeMode.fromStr(raw)) |mode| return mode.label(lang);
+    }
+    const names = .{
+        .{ "true", "On", "开启" },
+        .{ "false", "Off", "关闭" },
+        .{ "low", "Low", "低" },
+        .{ "medium", "Med", "中" },
+        .{ "high", "High", "高" },
+        .{ "xhigh", "Max", "极高" },
+        .{ "theme", "Theme", "主题原色" },
+        .{ "system", "System", "跟随系统" },
+        .{ "dark", "Dark", "深色" },
+        .{ "light", "Light", "浅色" },
+        .{ "ask", "Ask", "每次询问" },
+        .{ "auto", "Auto", "自动" },
+        .{ "full-access", "Full access", "完全访问" },
+        .{ "strict", "Strict", "严格" },
+        .{ "steer", "Steer", "立即插话" },
+        .{ "follow_up", "Queue", "排队发送" },
+        .{ "off", "Off", "关闭" },
+        .{ "bell", "Bell", "响铃" },
+        .{ "osc9", "System notification", "系统通知" },
+    };
+    inline for (names) |pair| if (std.mem.eql(u8, raw, pair[0])) return lang.text(pair[1], pair[2]);
+    return raw;
+}
+
+pub fn commandLabel(spec: SlashCommandSpec) []const u8 {
+    return switch (spec.id) {
+        .provider => "管理模型服务商",
+        .model => "切换当前模型",
+        .thinking => "设置思考强度",
+        .permissions => "设置操作权限",
+        .mcp => "查看已信任的 MCP 服务和工具数量",
+        .config => "打开配置",
+        .context => "查看速度、缓存和上下文",
+        .theme => "预览终端主题",
+        .timeline => "设置时间线详细度",
+        .jobs => "查看后台任务",
+        .status => "查看会话状态",
+        .help => "查看可用命令与按键",
+        .new => "新建会话",
+        .resume_cmd => "恢复历史会话",
+        .fork => "回退对话或文件",
+        .compact => "压缩上下文",
+        .copy => "复制最近的回复",
+        .reload => "刷新技能与 MCP 扩展",
+        .reconcile => "核对未确认的工具调用",
+        .quit => "退出终端",
+    };
+}
+
+pub fn commandDescription(lang: theme.Language, spec: SlashCommandSpec) []const u8 {
+    if (lang == .zh) return commandLabel(spec);
+    return switch (spec.id) {
+        .config => "Open settings",
+        .context => "Inspect speed, cache and context",
+        .theme => "Preview terminal theme",
+        .timeline => "Choose timeline detail",
+        .jobs => "Manage background jobs",
+        .status => "Inspect session",
+        .help => "Show commands and shortcuts",
+        .model => "Switch model",
+        .provider => "Manage providers",
+        .thinking => "Set reasoning effort",
+        .permissions => "Set permissions",
+        .resume_cmd => "Resume a session",
+        .copy => "Copy the latest reply",
+        .compact => "Compact context",
+        .reload => "Reload skills and MCP extensions",
+        .reconcile => "Review unresolved tool calls",
+        else => spec.summary,
+    };
+}
+
+pub fn commandShortcut(id: SlashCommandId) []const u8 {
+    return switch (id) {
+        .config => "Ctrl+P",
+        .context => "",
+        .timeline => "Ctrl+P t",
+        .jobs => "",
+        .status => "",
+        .help => "",
+        .thinking => "Alt+E",
+        .permissions => "Shift+Tab",
+        .fork => "/fork",
+        else => "",
+    };
+}
+
 pub fn filterSlashCommands(prefix_query: []const u8, out: []SlashCommandSpec) usize {
     const q = std.mem.trimStart(u8, prefix_query, "/");
+    // Keep the dispatch table indexed by ID. Even a short result buffer gets the first names.
+    const by_name = comptime blk: {
+        @setEvalBranchQuota(10000);
+        var commands = BUILTIN_SLASH_COMMANDS;
+        std.sort.insertion(SlashCommandSpec, &commands, {}, struct {
+            fn before(_: void, a: SlashCommandSpec, b: SlashCommandSpec) bool {
+                return std.mem.order(u8, a.name, b.name) == .lt;
+            }
+        }.before);
+        break :blk commands;
+    };
     var n: usize = 0;
-    for (BUILTIN_SLASH_COMMANDS) |spec| {
+    for (by_name) |spec| {
         if (n >= out.len) break;
         if (q.len == 0 or
-            std.mem.indexOf(u8, spec.name, q) != null or
-            (spec.alias != null and std.mem.indexOf(u8, spec.alias.?, q) != null))
+            std.ascii.findIgnoreCase(spec.name, q) != null or
+            std.ascii.findIgnoreCase(commandLabel(spec), q) != null or
+            (spec.alias != null and std.ascii.findIgnoreCase(spec.alias.?, q) != null))
         {
             out[n] = spec;
             n += 1;
@@ -163,8 +275,7 @@ pub fn findAtomicAtTokenSpan(text: []const u8, cursor: usize, dir: DeleteDir) ?T
     while (i < text.len) {
         const at_boundary = (i == 0) or isWhitespace(text[i - 1]);
         if (at_boundary and text[i] == '@') {
-            var end = i + 1;
-            while (end < text.len and !isWhitespace(text[end])) : (end += 1) {}
+            const end = referenceEnd(text, i);
             // 仅把长度 >= 2 的完整 `@<name>` 视为原子令牌（裸 `@` 保持逐字编辑）
             if (end > i + 1) {
                 const end_with_space = if (end < text.len and text[end] == ' ') end + 1 else end;
@@ -378,7 +489,7 @@ pub fn findActiveAtQuery(text: []const u8, cursor: usize) ?ActiveAtQuery {
                 text[at_idx - 1] == '[' or
                 text[at_idx - 1] == '"' or
                 text[at_idx - 1] == '\'';
-            if (!at_boundary) return null;
+            if (!at_boundary or (at_idx + 1 < pos and text[at_idx + 1] == '"')) return null;
             return .{
                 .token_start = at_idx,
                 .query = text[at_idx + 1 .. pos],
@@ -448,6 +559,70 @@ pub fn filterAtCandidates(candidates: []const AtCandidate, query: []const u8, ou
     return count;
 }
 
+// Whitespace and sentence punctuation must round-trip even when a draft is
+// queued, recalled or edited outside the TUI. Keep simple references compact.
+pub fn formatReference(alloc: std.mem.Allocator, name: []const u8) ![]u8 {
+    if (std.mem.indexOfAny(u8, name, " \t\r\n\"\\") == null and
+        std.mem.trimEnd(u8, name, ".,;)]}'!?").len == name.len)
+        return alloc.print("@{s} ", .{name});
+    return alloc.print("@{f} ", .{std.json.fmt(name, .{})});
+}
+
+pub fn imageExtension(path: []const u8) bool {
+    const ext = std.fs.path.extension(path);
+    for ([_][]const u8{ ".png", ".jpg", ".jpeg", ".gif", ".webp" }) |suffix| {
+        if (std.ascii.eqlIgnoreCase(ext, suffix)) return true;
+    }
+    return false;
+}
+
+/// Borrowed token (still JSON-quoted if necessary). Prefer the image at
+/// the cursor, otherwise the last one. Do not treat email addresses as refs.
+pub fn draftImage(text: []const u8, cursor: usize) ?[]const u8 {
+    var last: ?[]const u8 = null;
+    var i: usize = 0;
+    while (i < text.len) : (i += 1) {
+        if (text[i] != '@' or (i != 0 and std.mem.indexOfScalar(u8, " \t\r\n([{\"',:", text[i - 1]) == null)) continue;
+        const end = referenceEnd(text, i);
+        const token = std.mem.trimEnd(u8, text[i + 1 .. end], ",;)]}'!?.");
+        if (imageExtension(std.mem.trim(u8, token, "\""))) {
+            if (cursor >= i and cursor <= end + 1) return token;
+            last = token;
+        }
+        i = end - 1;
+    }
+    return last;
+}
+
+// Restore only unambiguous references. A freehand @query must remain editable.
+pub fn restoreImageSpans(alloc: std.mem.Allocator, text: []const u8, spans: *std.ArrayList(TokenSpan)) !void {
+    spans.clearRetainingCapacity();
+    var i: usize = 0;
+    while (i < text.len) : (i += 1) {
+        if (text[i] != '@' or (i > 0 and !isWhitespace(text[i - 1]))) continue;
+        const end = referenceEnd(text, i);
+        const name = text[i + 1 .. end];
+        if ((name.len > 1 and name[0] == '"' and name[name.len - 1] == '"') or imageExtension(name)) {
+            try spans.append(alloc, .{ .start = i, .end = if (end < text.len and text[end] == ' ') end + 1 else end });
+        }
+        i = end - 1;
+    }
+}
+
+pub fn referenceEnd(text: []const u8, at: usize) usize {
+    var end = at + 1;
+    if (end < text.len and text[end] == '"') {
+        end += 1;
+        while (end < text.len) : (end += 1) {
+            if (text[end] == '"') return end + 1;
+            if (text[end] == '\\' and end + 1 < text.len) end += 1;
+        }
+    } else {
+        while (end < text.len and !isWhitespace(text[end])) : (end += 1) {}
+    }
+    return end;
+}
+
 pub fn applyAtCandidate(
     alloc: std.mem.Allocator,
     buf: *std.ArrayList(u8),
@@ -456,7 +631,7 @@ pub fn applyAtCandidate(
     name: []const u8,
 ) !void {
     const cur = @min(cursor.*, buf.items.len);
-    const rep = try alloc.print("@{s} ", .{name});
+    const rep = try formatReference(alloc, name);
     defer alloc.free(rep);
     try buf.replaceRange(alloc, query.token_start, cur - query.token_start, rep);
     cursor.* = query.token_start + rep.len;
@@ -472,7 +647,7 @@ pub fn applyAtCandidateTracked(
     name: []const u8,
 ) !TokenSpan {
     const cur = @min(cursor.*, buf.items.len);
-    const rep = try alloc.print("@{s} ", .{name});
+    const rep = try formatReference(alloc, name);
     defer alloc.free(rep);
     try accepted_spans.ensureUnusedCapacity(alloc, 1);
     const old_len = cur - query.token_start;
@@ -693,6 +868,7 @@ pub const ConfigGroup = enum {
     provider,
     model,
     appearance,
+    interaction,
     safety,
 
     pub fn label(self: ConfigGroup) []const u8 {
@@ -700,28 +876,34 @@ pub const ConfigGroup = enum {
             .provider => "Provider",
             .model => "Model",
             .appearance => "Appearance",
+            .interaction => "Interaction",
             .safety => "Safety",
         };
     }
 };
 
 pub const ConfigFieldId = enum(usize) {
-    provider = 0,
-    provider_base_url = 1,
-    provider_api_key = 2,
-    model = 3,
-    effort = 4,
-    compaction_enabled = 5,
-    theme = 6,
-    view = 7,
-    shimmer = 8,
-    mouse = 9,
-    running_queue_mode = 10,
-    notify = 11,
-    exit_summary = 12,
-    permission_mode = 13,
-    sandbox_enforcement = 14,
-    mcp_enabled = 15,
+    provider,
+    provider_base_url,
+    provider_api_key,
+    model,
+    effort,
+    compaction_enabled,
+    theme,
+    view,
+    shimmer,
+    smooth_timeline,
+    mouse,
+    running_queue_mode,
+    notify,
+    exit_summary,
+    permission_mode,
+    language,
+    code_line_numbers,
+    cursor_shape,
+    cursor_blink,
+    sandbox_enforcement,
+    mcp_enabled,
 
     pub const count = @typeInfo(ConfigFieldId).@"enum".field_names.len;
 
@@ -738,7 +920,8 @@ pub const ConfigFieldId = enum(usize) {
         return switch (self) {
             .provider, .provider_base_url, .provider_api_key => .provider,
             .model, .effort, .compaction_enabled => .model,
-            .theme, .view, .shimmer, .mouse, .running_queue_mode, .notify, .exit_summary => .appearance,
+            .theme, .view, .shimmer, .smooth_timeline, .code_line_numbers, .cursor_shape, .cursor_blink, .language => .appearance,
+            .mouse, .running_queue_mode, .notify, .exit_summary => .interaction,
             .permission_mode, .sandbox_enforcement, .mcp_enabled => .safety,
         };
     }
@@ -754,6 +937,11 @@ pub const ConfigFieldId = enum(usize) {
             .theme => "theme",
             .view => "view",
             .shimmer => "shimmer",
+            .language => "language",
+            .code_line_numbers => "code line numbers",
+            .cursor_shape => "cursor shape",
+            .cursor_blink => "blink cursor",
+            .smooth_timeline => "smooth timeline",
             .mouse => "mouse",
             .running_queue_mode => "queue mode",
             .notify => "notify",
@@ -779,7 +967,27 @@ pub const ConfigField = struct {
     }
 };
 
+pub fn settingsHeading(id: ConfigFieldId, lang: theme.Language) ?[]const u8 {
+    return switch (id) {
+        .model => lang.text("Models and context", "模型与上下文"),
+        .theme => lang.text("Appearance and motion", "外观与动效"),
+        .running_queue_mode => lang.text("Input and notifications", "交互与通知"),
+        .permission_mode => lang.text("Permissions and extensions", "权限与扩展"),
+        else => null,
+    };
+}
+
 pub const DataPanelState = struct {
+    // One navigation order for keys, scrolling and mouse hit testing. Headings
+    // have no RPC field and never take focus. Connections have a dedicated form.
+    pub const settings_fields = [_]ConfigFieldId{
+        .model,              .effort,              .provider,     .compaction_enabled,
+        .theme,              .view,                .shimmer,      .smooth_timeline,
+        .code_line_numbers,  .cursor_shape,        .cursor_blink, .language,
+        .running_queue_mode, .mouse,               .notify,       .exit_summary,
+        .permission_mode,    .sandbox_enforcement, .mcp_enabled,
+    };
+
     pub const tab_count = @typeInfo(DataPanelTab).@"enum".field_names.len;
     pub const panel_fixed_height: u16 = Layout.panel_height;
     pub const panel_chrome_rows: u16 = 6;
@@ -790,8 +998,12 @@ pub const DataPanelState = struct {
     config_vp: ListViewport = .{ .total_items = ConfigFieldId.count },
     jobs_vp: ListViewport = .{},
     readonly_vp: ListViewport = .{},
+    rendered_body_rows: ?usize = null,
     timeline_vp: ListViewport = .{ .total_items = 7 },
     timeline_advanced_open: bool = false,
+    timeline_nested: bool = false,
+    config_top: usize = 0,
+    timeline_top: usize = 0,
     status_slot_buf: [128]u8 = @splat(0),
     status_slot_len: usize = 0,
     config_fields: [ConfigFieldId.count]ConfigField = defaultConfigFields(),
@@ -800,6 +1012,25 @@ pub const DataPanelState = struct {
         var s = DataPanelState{};
         s.setStatusSlot("↑/↓ sel · ←/→ chg · Enter edit · r refresh");
         return s;
+    }
+
+    pub fn selectConfig(self: *DataPanelState, id: ConfigFieldId) void {
+        self.config_vp.selected = id.idx();
+        self.config_top = 0;
+        self.setStatusSlot("");
+    }
+
+    pub fn settingsIndex(self: *const DataPanelState) usize {
+        for (settings_fields, 0..) |id, i| if (self.config_vp.selected == id.idx()) return i;
+        return 0;
+    }
+
+    pub fn moveSetting(self: *DataPanelState, up: bool, wrap: bool) void {
+        const fields = settings_fields;
+        const i = self.settingsIndex();
+        const next = if (up) (if (wrap and i == 0) fields.len - 1 else i -| 1) else if (wrap) (i + 1) % fields.len else @min(i + 1, fields.len - 1);
+        self.config_vp.selected = fields[next].idx();
+        self.setStatusSlot("");
     }
 
     pub fn fieldPtr(self: *DataPanelState, id: ConfigFieldId) *ConfigField {
@@ -813,6 +1044,7 @@ pub const DataPanelState = struct {
     pub fn openTab(self: *DataPanelState, tab: DataPanelTab) void {
         self.open = true;
         self.tab = tab;
+        self.timeline_nested = false;
         self.readonly_vp.scroll_offset = 0;
         self.setStatusSlot(switch (tab) {
             .config => "↑/↓ sel · ←/→ chg · Enter edit · r refresh",
@@ -837,10 +1069,15 @@ pub const DataPanelState = struct {
     }
 
     pub fn bodyRows(self: *const DataPanelState) usize {
+        if (self.rendered_body_rows) |rows| return rows;
         return if (self.fixed_height > panel_chrome_rows) self.fixed_height - panel_chrome_rows else 1;
     }
 
     pub fn editSelectedConfig(self: *DataPanelState, delta: i8) ConfigEditOutcome {
+        return self.updateSelectedConfig(delta, null);
+    }
+
+    pub fn updateSelectedConfig(self: *DataPanelState, delta: i8, choice: ?usize) ConfigEditOutcome {
         self.config_vp.total_items = self.config_fields.len;
         self.config_vp.ensureVisible(self.bodyRows());
         const selected_field = &self.config_fields[self.config_vp.selected];
@@ -849,7 +1086,10 @@ pub const DataPanelState = struct {
             return .policy_locked;
         }
         const n = selected_field.options.len;
-        if (delta > 0) {
+        if (choice) |idx| {
+            std.debug.assert(idx < n);
+            selected_field.selected_opt = idx;
+        } else if (delta > 0) {
             selected_field.selected_opt = (selected_field.selected_opt + 1) % n;
         } else if (delta < 0) {
             selected_field.selected_opt = (selected_field.selected_opt + n - 1) % n;
@@ -907,11 +1147,16 @@ pub fn defaultConfigFields() [ConfigFieldId.count]ConfigField {
         .{ .key = "tui.theme", .locked = false, .source = "default", .options = &.{ "system", "dark", "light", "tokyonight", "catppuccin", "gruvbox", "nord" }, .selected_opt = 0 },
         .{ .key = "tui.view", .locked = false, .source = "default", .options = enumOptionNames(ViewMode), .selected_opt = 0 },
         .{ .key = "tui.shimmer", .locked = false, .source = "default", .options = &.{ "true", "false" }, .selected_opt = 0 },
+        .{ .key = "tui.smooth_timeline", .locked = false, .source = "default", .options = &.{ "true", "false" }, .selected_opt = 0 },
         .{ .key = "tui.mouse", .locked = false, .source = "default", .options = &.{ "true", "false" }, .selected_opt = 0 },
         .{ .key = "input.running_queue_mode", .locked = false, .source = "default", .options = &.{ "follow_up", "steer" }, .selected_opt = 0 },
         .{ .key = "tui.notify", .locked = false, .source = "default", .options = &.{ "auto", "osc9", "bell", "off" }, .selected_opt = 0 },
         .{ .key = "tui.exit_summary", .locked = false, .source = "default", .options = &.{ "true", "false" }, .selected_opt = 0 },
         .{ .key = "permission_mode", .locked = false, .source = "default", .options = &.{ "ask", "auto", "full-access" }, .selected_opt = 0 },
+        .{ .key = "tui.language", .locked = false, .source = "default", .options = &.{ "zh", "en" }, .selected_opt = 0 },
+        .{ .key = "tui.code_line_numbers", .locked = false, .source = "default", .options = &.{ "true", "false" }, .selected_opt = 0 },
+        .{ .key = "tui.cursor_shape", .locked = false, .source = "default", .options = &.{ "beam", "block", "underline" }, .selected_opt = 0 },
+        .{ .key = "tui.cursor_blink", .locked = false, .source = "default", .options = &.{ "true", "false" }, .selected_opt = 0 },
         .{ .key = "sandbox.enforcement", .locked = false, .source = "default", .options = &.{ "auto", "strict", "off" }, .selected_opt = 0 },
         .{ .key = "mcp.enabled", .locked = false, .source = "default", .options = &.{ "false", "true" }, .selected_opt = 0 },
     };
@@ -1176,12 +1421,19 @@ pub fn formatPasteMarker(buf: []u8, id: usize, text: []const u8) []const u8 {
         std.fmt.bufPrint(buf, "[paste #{d} {d} chars]", .{ id, text.len })) catch buf[0..0];
 }
 
+pub fn formatPasteMarkerZh(buf: []u8, id: usize, text: []const u8) []const u8 {
+    const lines = pasteLineCount(text);
+    return (if (lines > 1) std.fmt.bufPrint(buf, "[粘贴 #{d} +{d} 行]", .{ id, lines }) else std.fmt.bufPrint(buf, "[粘贴 #{d} {d} 字节]", .{ id, text.len })) catch buf[0..0];
+}
+
 pub const PasteSpan = struct { start: usize, end: usize, id: usize };
 
 /// 解析 text[i..] 开头的标记（语法检查，不校验 id 是否登记）。
 pub fn parsePasteMarkerAt(text: []const u8, i: usize) ?PasteSpan {
-    const prefix = "[paste #";
-    if (i + prefix.len >= text.len or !std.mem.startsWith(u8, text[i..], prefix)) return null;
+    if (i >= text.len) return null;
+    const zh = std.mem.startsWith(u8, text[i..], "[粘贴 #");
+    const prefix = if (zh) "[粘贴 #" else "[paste #";
+    if (!zh and !std.mem.startsWith(u8, text[i..], prefix)) return null;
     var p = i + prefix.len;
     const id_start = p;
     while (p < text.len and text[p] >= '0' and text[p] <= '9') : (p += 1) {}
@@ -1193,7 +1445,7 @@ pub fn parsePasteMarkerAt(text: []const u8, i: usize) ?PasteSpan {
     while (p < text.len and text[p] >= '0' and text[p] <= '9') : (p += 1) {}
     if (p == n_start or p - n_start > 9) return null;
     const tail = text[p..];
-    const suffix: []const u8 = if (std.mem.startsWith(u8, tail, " lines]")) " lines]" else if (std.mem.startsWith(u8, tail, " chars]")) " chars]" else return null;
+    const suffix: []const u8 = if (zh) (if (std.mem.startsWith(u8, tail, " 行]")) " 行]" else if (std.mem.startsWith(u8, tail, " 字节]")) " 字节]" else return null) else if (std.mem.startsWith(u8, tail, " lines]")) " lines]" else if (std.mem.startsWith(u8, tail, " chars]")) " chars]" else return null;
     return .{ .start = i, .end = p + suffix.len, .id = id };
 }
 
@@ -1232,7 +1484,7 @@ pub fn expandPasteMarkers(alloc: std.mem.Allocator, text: []const u8, pastes: []
             if (parsePasteMarkerAt(text, i)) |sp| {
                 if (sp.id >= 1 and sp.id <= pastes.len) {
                     var lbl: [48]u8 = undefined;
-                    const want = formatPasteMarker(&lbl, sp.id, pastes[sp.id - 1]);
+                    const want = if (std.mem.startsWith(u8, text[sp.start..], "[粘贴 #")) formatPasteMarkerZh(&lbl, sp.id, pastes[sp.id - 1]) else formatPasteMarker(&lbl, sp.id, pastes[sp.id - 1]);
                     if (std.mem.eql(u8, want, text[sp.start..sp.end])) {
                         try out.appendSlice(alloc, pastes[sp.id - 1]);
                         i = sp.end;
@@ -1498,4 +1750,38 @@ test "RunningQueue enforces focus invariant and isolates session epochs" {
     q.clearOtherEpochs(a, 2);
     try std.testing.expectEqual(@as(usize, 0), q.items.items.len);
     try std.testing.expect(!q.focused);
+}
+
+test "Chinese paste markers are atomic and require the exact registered content length" {
+    const alloc = std.testing.allocator;
+    const sample = "a\nb\nc";
+    var buf: [48]u8 = undefined;
+    const marker = formatPasteMarkerZh(&buf, 1, sample);
+    try std.testing.expectEqualStrings("[粘贴 #1 +3 行]", marker);
+    try std.testing.expectEqual(marker.len, pasteMarkerJump(marker, 0, false).?);
+    try std.testing.expectEqual(0, pasteMarkerJump(marker, marker.len, true).?);
+    const valid = try expandPasteMarkers(alloc, marker, &.{sample});
+    defer alloc.free(valid);
+    try std.testing.expectEqualStrings(sample, valid);
+    const invalid = try expandPasteMarkers(alloc, marker, &.{"other"});
+    defer alloc.free(invalid);
+    try std.testing.expectEqualStrings(marker, invalid);
+}
+
+test "quoted references survive draft round trips and remove as one token" {
+    const alloc = std.testing.allocator;
+    const path = "assets/表格 \"v2\".PNG";
+    const text = try formatReference(alloc, path);
+    defer alloc.free(text);
+    const token = draftImage(text, text.len).?;
+    const parsed = try std.json.parseFromSlice([]const u8, alloc, token, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings(path, parsed.value);
+    try std.testing.expectEqual(text.len - 1, referenceEnd(text, 0));
+    var spans: std.ArrayList(TokenSpan) = .empty;
+    defer spans.deinit(alloc);
+    try restoreImageSpans(alloc, text, &spans);
+    try std.testing.expectEqual(text.len, findAcceptedAtTokenSpan(text, spans.items, text.len, .backspace).?.end);
+    try std.testing.expect(draftImage("dev@site.png", 0) == null);
+    try std.testing.expectEqualStrings("one.png", draftImage("@one.png @two.png", 4).?);
 }

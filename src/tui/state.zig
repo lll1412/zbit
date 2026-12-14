@@ -87,12 +87,14 @@ pub const LinkHit = struct {
 pub const VisibleRowHit = struct {
     fold_key: ?u64 = null,
     fold_is_folded: bool = false,
+    review_turn: ?usize = null,
     link_count: u8 = 0,
     links: [4]LinkHit = @splat(.{}),
 
     pub fn clear(self: *VisibleRowHit) void {
         self.fold_key = null;
         self.fold_is_folded = false;
+        self.review_turn = null;
         self.link_count = 0;
     }
 
@@ -255,8 +257,9 @@ pub const VisualRow = struct {
     spans: []const InlineSpan = &.{},
     code_tokens: []const CodeToken = &.{},
     links: []const DetectedLink = &.{},
-    /// `.tool_header` only: structured metadata for semantic icons, colored pills, and right-aligned duration.
+    /// Structured tool header data or the aggregate +/- counts of a changed-files row.
     tool_meta: ?ToolRowMeta = null,
+    has_review_diff: bool = false,
     /// `.code_open`: total source lines in block; `.code_line`: 1-based line number (0 = wrapped continuation).
     code_line_no: u32 = 0,
     /// `.code_open`/`.code_line`: digit width of the line-number gutter.
@@ -343,6 +346,13 @@ pub const ModelProviderSnapshot = struct {
     valid: bool = false,
 };
 
+// Ctrl+O temporarily replaces the activity view. Keep the user's original
+// per-item choices intact, including across a cancelled view preview.
+const FoldOverride = struct {
+    base: ?bool = null,
+    temporary: ?bool = null,
+};
+
 pub const ViewPreviewSnapshot = struct {
     selected_opt: usize,
     view_mode: ViewMode,
@@ -350,7 +360,7 @@ pub const ViewPreviewSnapshot = struct {
     details_expanded: bool,
     turn_fold_override: ?TurnFoldMode,
     timeline_detail: theme.TimelineDetail,
-    fold_overrides: std.AutoHashMapUnmanaged(u64, bool) = .empty,
+    fold_overrides: std.AutoHashMapUnmanaged(u64, FoldOverride) = .empty,
 
     pub fn deinit(self: *ViewPreviewSnapshot, alloc: std.mem.Allocator) void {
         self.fold_overrides.deinit(alloc);
@@ -446,7 +456,16 @@ pub const ActiveThinkingLiveMeta = struct {
     tail_open: bool = false,
 };
 
+// Borrowed from the current turn's arena, never the short-lived tail arena.
+pub const TableGeometry = struct {
+    widths: []const usize = &.{},
+    alignment: []const []const u8 = &.{},
+    stacked: bool = false,
+    next_level: u8 = 0,
+};
+
 pub const VisualRowCache = struct {
+    tail_table: TableGeometry = .{},
     arena: ?std.heap.ArenaAllocator = null,
     key: VisualRowCacheKey = .{},
     rows: []const VisualRow = &.{},
@@ -660,8 +679,33 @@ pub const PathExistsCache = struct {
     }
 };
 
+/// Only continuous work is paced. Require a run of expensive frames before
+/// backing off, and a longer run of cheap ones before returning to 60 Hz.
+pub const FramePacing = struct {
+    slow: bool = false,
+    streak: u8 = 0,
+
+    pub fn interval(self: FramePacing) i96 {
+        return if (self.slow) Layout.frame_interval_ns * 2 else Layout.frame_interval_ns;
+    }
+
+    pub fn observe(self: *FramePacing, paint_ns: i96) void {
+        const change = if (self.slow) paint_ns < 9 * std.time.ns_per_ms else paint_ns > 13 * std.time.ns_per_ms;
+        self.streak = if (change) self.streak + 1 else 0;
+        if (self.streak >= @as(u8, if (self.slow) 6 else 3)) {
+            self.slow = !self.slow;
+            self.streak = 0;
+        }
+    }
+};
+
 pub const StreamPacer = struct {
     pub const compact_threshold: usize = 4096;
+    smooth: bool = true,
+    // Keep a stable stride through a burst. A partial final line is committed
+    // only after its last visible slice, even when stats and done arrive together.
+    stride: usize = 0,
+    finish: enum { none, boundary, completed } = .none,
 
     text_buf: std.ArrayList(u8) = .empty,
     text_head: usize = 0,
@@ -674,6 +718,8 @@ pub const StreamPacer = struct {
     }
 
     pub fn clearRetainingCapacity(self: *StreamPacer) void {
+        self.stride = 0;
+        self.finish = .none;
         self.text_buf.clearRetainingCapacity();
         self.text_head = 0;
         self.think_buf.clearRetainingCapacity();
@@ -710,63 +756,88 @@ pub const StreamPacer = struct {
         try self.text_buf.appendSlice(alloc, chunk);
     }
 
-    pub fn nextUtf8Slice(buf: []const u8, head: *usize) []const u8 {
-        if (head.* >= buf.len) return "";
-        const rem = buf.len - head.*;
-        const target = @min(rem, @max(@as(usize, 4), (rem + 2) / 3));
-        var end = head.* + target;
-        while (end < buf.len and (buf[end] & 0xC0) == 0x80) : (end += 1) {}
-        const slice = buf[head.*..end];
-        head.* = end;
-        return slice;
+    // At 60 Hz reveal two graphemes per frame for short deltas and spread a
+    // burst over at most twelve frames. Keep the same time budget at 30 Hz.
+    fn sliceLen(self: *StreamPacer, remaining: []const u8, slow: bool) usize {
+        self.stride = @max(self.stride, (remaining.len + 11) / 12);
+        const scale: usize = if (slow) 2 else 1;
+        const target = self.stride * scale;
+        if (target >= remaining.len) return remaining.len;
+        var iter = vaxis.unicode.graphemeIterator(remaining);
+        var count: usize = 0;
+        while (iter.next()) |g| {
+            count += 1;
+            const end = g.start + g.len;
+            if (count >= 2 * scale and end >= target) return end;
+        }
+        return remaining.len;
     }
 
-    pub fn stepDrain(self: *StreamPacer, alloc: std.mem.Allocator, md: *MarkdownStreamState) !bool {
+    pub fn stepDrain(self: *StreamPacer, alloc: std.mem.Allocator, md: *MarkdownStreamState, slow: bool) !bool {
+        if (!self.hasPending()) return false;
+        if (!self.smooth) {
+            try self.flushAll(alloc, md);
+            return true;
+        }
+        const thinking = self.think_head < self.think_buf.items.len;
+        const buf = if (thinking) &self.think_buf else &self.text_buf;
+        const head = if (thinking) &self.think_head else &self.text_head;
+        const remaining = buf.items[head.*..];
+        const slice = remaining[0..self.sliceLen(remaining, slow)];
+        if (thinking) try md.feedThinking(alloc, slice) else try md.feedText(alloc, slice);
+        head.* += slice.len;
+        compactIfNeeded(buf, head);
+        if (buf.items.len == 0) self.stride = 0;
+        if (!self.hasPending()) try self.commitFinish(alloc, md);
+        return true;
+    }
+
+    fn commitFinish(self: *StreamPacer, alloc: std.mem.Allocator, md: *MarkdownStreamState) !void {
+        switch (self.finish) {
+            .none => return,
+            .boundary => try md.flushPending(alloc),
+            .completed => try md.finalizeIncompleteTurn(alloc, .completed),
+        }
+        md.markAttemptBoundary();
+        self.finish = .none;
+    }
+
+    pub fn flushThinking(self: *StreamPacer, alloc: std.mem.Allocator, md: *MarkdownStreamState) !void {
         if (self.think_head < self.think_buf.items.len) {
-            const s = nextUtf8Slice(self.think_buf.items, &self.think_head);
-            var wrote = false;
-            if (s.len > 0) {
-                try md.feedThinking(alloc, s);
-                wrote = true;
-            }
-            compactIfNeeded(&self.think_buf, &self.think_head);
-            return wrote;
+            try md.feedThinking(alloc, self.think_buf.items[self.think_head..]);
+            self.think_buf.clearRetainingCapacity();
+            self.think_head = 0;
+            self.stride = 0;
         }
-        if (self.text_head < self.text_buf.items.len) {
-            const s = nextUtf8Slice(self.text_buf.items, &self.text_head);
-            var wrote = false;
-            if (s.len > 0) {
-                try md.feedText(alloc, s);
-                wrote = true;
-            }
-            compactIfNeeded(&self.text_buf, &self.text_head);
-            return wrote;
-        }
-        return false;
     }
 
     pub fn flushAll(self: *StreamPacer, alloc: std.mem.Allocator, md: *MarkdownStreamState) !void {
-        if (self.think_head < self.think_buf.items.len) {
-            try md.feedThinking(alloc, self.think_buf.items[self.think_head..]);
-        }
-        self.think_buf.clearRetainingCapacity();
-        self.think_head = 0;
+        try self.flushThinking(alloc, md);
         if (self.text_head < self.text_buf.items.len) {
             try md.feedText(alloc, self.text_buf.items[self.text_head..]);
         }
         self.text_buf.clearRetainingCapacity();
         self.text_head = 0;
+        self.stride = 0;
+        try self.commitFinish(alloc, md);
     }
 };
 
 pub const ProviderInfo = struct {
+    enabled: bool = true,
+    display_name: []const u8 = "",
+
     id: []u8,
     base_url: []u8,
     has_api_key: bool,
     is_active: bool,
+    pub fn label(self: ProviderInfo) []const u8 {
+        return if (self.display_name.len != 0) self.display_name else self.id;
+    }
 };
 
 pub const DiscoveredModelInfo = struct {
+    manual: bool = false,
     id: []u8,
     provider_id: []u8,
     context_window: u32,
@@ -945,9 +1016,171 @@ pub const PendingQuestion = struct {
     }
 };
 
+const ModelPicker = struct {
+    const Keys = std.ArrayList([]const u8);
+    const Choice = struct {
+        index: usize,
+        rank: usize,
+        fn before(_: void, a: Choice, b: Choice) bool {
+            return if (a.rank == b.rank) a.index < b.index else a.rank < b.rank;
+        }
+    };
+    choices: std.ArrayList(Choice) = .empty,
+    favorites: Keys = .empty,
+    recent: Keys = .empty,
+    filter: ?usize = null,
+
+    fn deinit(self: *ModelPicker, alloc: std.mem.Allocator) void {
+        for ([_]*Keys{ &self.favorites, &self.recent }) |keys| {
+            for (keys.items) |id| alloc.free(id);
+            keys.deinit(alloc);
+        }
+        self.choices.deinit(alloc);
+    }
+
+    fn find(keys: Keys, provider: []const u8, model: []const u8) ?usize {
+        for (keys.items, 0..) |key, i| {
+            if (key.len == provider.len + 1 + model.len and key[provider.len] == '/' and
+                std.mem.startsWith(u8, key, provider) and std.mem.endsWith(u8, key, model)) return i;
+        }
+        return null;
+    }
+    pub fn rank(self: *const ModelPicker, m: DiscoveredModelInfo) usize {
+        if (find(self.favorites, m.provider_id, m.id) != null) return 0;
+        if (find(self.recent, m.provider_id, m.id)) |idx| return 1 + idx;
+        return 10;
+    }
+
+    fn load(self: *ModelPicker, alloc: std.mem.Allocator, io: std.Io, dir: []const u8) void {
+        const path = std.fs.path.join(alloc, &.{ dir, "model-picker.json" }) catch return;
+        defer alloc.free(path);
+        const data = std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(64 * 1024)) catch return;
+        defer alloc.free(data);
+        const parsed = std.json.parseFromSlice(struct { favorites: []const []const u8, recent: []const []const u8 }, alloc, data, .{ .ignore_unknown_fields = true }) catch return;
+        defer parsed.deinit();
+        inline for (.{ "favorites", "recent" }, .{ 32, 8 }) |field, limit| {
+            const keys = &@field(self, field);
+            for (@field(parsed.value, field)) |key| {
+                if (keys.items.len >= limit) break;
+                keys.ensureUnusedCapacity(alloc, 1) catch return;
+                keys.appendAssumeCapacity(alloc.dupe(u8, key) catch return);
+            }
+        }
+    }
+
+    fn save(self: *const ModelPicker, alloc: std.mem.Allocator, io: std.Io, parent: []const u8) !void {
+        const data = try std.json.Stringify.valueAlloc(alloc, .{ .favorites = self.favorites.items, .recent = self.recent.items }, .{});
+        defer alloc.free(data);
+        try std.Io.Dir.cwd().createDirPath(io, parent);
+        var dir = try std.Io.Dir.cwd().openDir(io, parent, .{ .iterate = true });
+        defer dir.close(io);
+        var file = try dir.createFileAtomic(io, "model-picker.json", .{ .make_path = true, .replace = true });
+        defer file.deinit(io);
+        try file.file.writeStreamingAll(io, data);
+        try file.replace(io);
+    }
+};
+
+const ProviderStep = enum { name, rename, configured, deferred, choice, address, key, checking, failed, models, manual, saving };
+
+const ConnectionForm = struct {
+    target: std.ArrayList(u8) = .empty,
+    adding: bool = false,
+
+    from_settings: bool = false,
+    editing: bool = false,
+    preset: usize = 0,
+    address: std.ArrayList(u8) = .empty,
+    key: std.ArrayList(u8) = .empty,
+    query: std.ArrayList(u8) = .empty,
+    cursor: usize = 0,
+    problem: enum { none, name, duplicate, url, key, auth, offline, response, save, model } = .none,
+    probe_id: u64 = 0,
+    models: std.ArrayList([]u8) = .empty,
+    selected: usize = 0,
+    top: usize = 0,
+
+    pub const urls = [_][]const u8{ "", "https://api.deepseek.com/v1", "https://api.openai.com/v1" };
+    pub const names = [_][]const u8{ "OpenAI-compatible", "DeepSeek", "OpenAI" };
+
+    pub fn clearModels(self: *ConnectionForm, alloc: std.mem.Allocator) void {
+        for (self.models.items) |id| alloc.free(id);
+        self.models.clearRetainingCapacity();
+        self.query.clearRetainingCapacity();
+        self.selected = 0;
+        self.top = 0;
+    }
+
+    pub fn deinit(self: *ConnectionForm, alloc: std.mem.Allocator) void {
+        self.clearModels(alloc);
+        self.models.deinit(alloc);
+        self.query.deinit(alloc);
+        self.address.deinit(alloc);
+        self.target.deinit(alloc);
+        @memset(self.key.items, 0);
+        self.key.deinit(alloc);
+        self.* = .{};
+    }
+
+    pub fn url(self: *const ConnectionForm) []const u8 {
+        return if (self.preset == 0) std.mem.trim(u8, self.address.items, " \t\r\n") else urls[self.preset];
+    }
+
+    pub fn clearKey(self: *ConnectionForm) void {
+        @memset(self.key.items, 0);
+        self.key.clearRetainingCapacity();
+    }
+
+    pub fn secret(self: *const ConnectionForm) []const u8 {
+        return std.mem.trim(u8, self.key.items, " \t\r\n");
+    }
+
+    pub fn matches(self: *const ConnectionForm, id: []const u8) bool {
+        return std.ascii.findIgnoreCase(id, self.query.items) != null;
+    }
+
+    pub fn count(self: *const ConnectionForm) usize {
+        var n: usize = 0;
+        for (self.models.items) |id| {
+            if (self.matches(id)) n += 1;
+        }
+        return n;
+    }
+
+    pub fn selectedId(self: *const ConnectionForm) ?[]const u8 {
+        var n: usize = 0;
+        for (self.models.items) |id| {
+            if (!self.matches(id)) continue;
+            if (n == self.selected) return id;
+            n += 1;
+        }
+        return null;
+    }
+};
+
 pub const TuiAppState = struct {
+    focus_layout: bool = false,
+    metric_index: ?usize = null,
+    stash: Draft = .{},
+    review_line: ?usize = null,
+    review_offset: usize = 0,
+    retry_prompt: ?[]u8 = null,
+    queue_draft: Draft = .{},
+    editing_queue: bool = false,
+    queue_action: comp.QueueItemMode = .follow_up,
+    queue_waiting: bool = false,
+    removed_queue: ?comp.QueueItem = null,
+    removed_index: usize = 0,
+    command_origin: Draft = .{},
+    command_viewport: ListViewport = .{},
+    direct_command_picker: bool = false,
+
     no_color: bool,
     theme_mode: ThemeMode,
+    // OSC 12 belongs to the terminal, independently of the cell under the caret.
+    original_cursor_color: ?[3]u8 = null,
+    applied_cursor_color: ?[3]u8 = null,
+    system_cursor_needs_contrast: bool = false,
     panel: DataPanelState,
     queue: RunningQueue = .{},
     /// Notifications, focus, system-theme probe, todo progress, version (see chrome_data.zig).
@@ -972,6 +1205,18 @@ pub const TuiAppState = struct {
     pending_question: ?PendingQuestion = null,
     rewind_panel_open: bool = false,
     rewind_step: RewindStep = .pick_turn,
+    rewind_scope: u2 = 0,
+    rewind_confirm: bool = false,
+    req_restore_preview: ?u64 = null,
+    restore_preview: struct {
+        conflict: bool = true,
+        ready: bool = false,
+        count: usize = 0,
+        line: usize = 0,
+        path: [301]u8 = @splat(0),
+        before: [301]u8 = @splat(0),
+        after: [301]u8 = @splat(0),
+    } = .{},
     rewind_turns: std.ArrayList(RewindTurnInfo) = .empty,
     rewind_vp: ListViewport = .{},
     rewind_restore_files: bool = false,
@@ -994,27 +1239,34 @@ pub const TuiAppState = struct {
     details_expanded: bool = false,
     global_detail_fold: GlobalDetailFold = .inherit,
     turn_fold_override: ?TurnFoldMode = null,
-    fold_overrides: std.AutoHashMapUnmanaged(u64, bool) = .empty,
+    fold_overrides: std.AutoHashMapUnmanaged(u64, FoldOverride) = .empty,
     fold_override_gen: u64 = 0,
     /// Block-focus mode (Alt+Up/Down): fold key of the focused transcript block, or null.
     focus_key: ?u64 = null,
+    follow_before_inspect: bool = false,
     shimmer_enabled: bool = true,
     shimmer_phase: u32 = 0,
     branch_generation: u32 = 0,
     ctx_pct: u32 = 0,
     kv_pct: u32 = 0,
     tok_per_sec: u32 = 0,
+    decode_start_ms: ?i64 = null,
+    speed_estimated: bool = false,
+    prompt_estimated: bool = false,
+    cache_reported: bool = false,
     prompt_tokens: u64 = 0,
     cached_tokens: u64 = 0,
     completion_tokens: u64 = 0,
     session_start_ms: i64 = 0,
     session_total_prompt_tokens: u64 = 0,
     session_total_cached_tokens: u64 = 0,
+    session_cache_inputs: u64 = 0,
     session_total_completion_tokens: u64 = 0,
     exit_summary_enabled: bool = true,
     shimmer_active: std.atomic.Value(bool) = .init(false),
     ticker_active: std.atomic.Value(bool) = .init(false),
-    ticker_fast: std.atomic.Value(bool) = .init(false),
+    frame_pacing: FramePacing = .{},
+    frame_deadline_ns: std.atomic.Value(i64) = .init(0),
     tick_pending: std.atomic.Value(bool) = .init(false),
     ticker_wake: std.Io.Event = .unset,
     shimmer_tick_div: u8 = 0,
@@ -1022,6 +1274,7 @@ pub const TuiAppState = struct {
     last_elapsed_tick_ms: i64 = 0,
     stream_pacing_enabled: bool = false,
     paced_dirty: bool = false,
+    pending_resize: ?vaxis.Winsize = null,
     immediate_render_needed: bool = true,
     pacer: StreamPacer = .{},
     row_cache: VisualRowCache = .{},
@@ -1034,13 +1287,30 @@ pub const TuiAppState = struct {
     visible_body_x1: u16 = 0,
     modal_rect: ScreenRect = .{},
     popup_rect: ScreenRect = .{},
+    // Populated only for the controls actually drawn in the current panel.
+    panel_tabs: [5]ScreenRect = @splat(.{}),
+    setting_rows: [Layout.settings_height]?ConfigFieldId = @splat(null),
+    picker_rect: ScreenRect = .{},
     queue_rect: ScreenRect = .{},
+    metrics_rect: ScreenRect = .{},
+    composer_rect: ScreenRect = .{},
+    commands_rect: ScreenRect = .{},
+    settings_rect: ScreenRect = .{},
+    sidebar_rect: ScreenRect = .{},
+    completion_visible_rows: usize = 0,
+    completion_first_row: u16 = 0,
+    completion_end_col: ?u16 = null,
+    composer_view_top: usize = 0,
+    composer_view_left: usize = 0,
+    composer_view_line: usize = 0,
+    // Byte offsets only. The draft may reallocate between frames.
+    composer_lines: [Layout.composer_max_rows]struct { start: usize, end: usize } = @splat(.{ .start = 0, .end = 0 }),
+    composer_rows: u16 = 3,
     last_mouse_col: ?i16 = null,
     last_mouse_row: ?i16 = null,
     mouse_press_col: ?i16 = null,
     mouse_press_row: ?i16 = null,
     mouse_drag_moved: bool = false,
-    hover_pointer: bool = false,
     last_opened_uri_buf: [256]u8 = @splat(0),
     last_opened_uri_len: usize = 0,
     suppress_system_open_for_test: bool = false,
@@ -1062,6 +1332,12 @@ pub const TuiAppState = struct {
     submit_mode_override: ?comp.QueueItemMode = null,
     /// A8: model/provider/theme 选择器（Ctrl+P 配置页内）。
     cfg_picker: ?comp.ConfigPicker = null,
+    model_picker: ModelPicker = .{},
+    provider_detail: ?usize = null,
+    confirm_remove: bool = false,
+    req_provider_manage: ?u64 = null,
+    switching_model: bool = false,
+    service_notice: []const u8 = "",
     /// Original option indices saved while browsing live previews in pickers or slash-arg popups.
     theme_preview_orig_opt: ?usize = null,
     effort_preview_orig_opt: ?usize = null,
@@ -1074,6 +1350,7 @@ pub const TuiAppState = struct {
     view_preview_snapshot: ?ViewPreviewSnapshot = null,
     notice_buf: [96]u8 = @splat(0),
     notice_len: usize = 0,
+    notice_kind: NoticeKind = .message,
     /// Monotonic ms when the current notice was set (0 = unknown → treated as fresh).
     notice_set_ms: i64 = 0,
     esc_count: u8 = 0,
@@ -1088,6 +1365,8 @@ pub const TuiAppState = struct {
     workspace_name_len: usize = 0,
     workspace_abs_buf: [std.fs.max_path_bytes]u8 = @splat(0),
     workspace_abs_len: usize = 0,
+    workspace_branch_buf: [256]u8 = undefined,
+    workspace_branch_len: usize = 0,
 
     // Live provider & model discovery state (updated via RPC)
     providers: std.ArrayList(ProviderInfo) = .empty,
@@ -1133,7 +1412,7 @@ pub const TuiAppState = struct {
     committed_model_snap: ModelProviderSnapshot = .{},
     pending_model_req_id: ?u64 = null,
     pending_provider_req_id: ?u64 = null,
-    pending_config_txs: [comp.ConfigFieldId.count]?PendingConfigTx = @splat(null),
+    pending_config_txs: [ConfigFieldId.count]?PendingConfigTx = @splat(null),
     workspace_files_state: WorkspaceFilesState = .unloaded,
     workspace_files_capped: bool = false,
     last_file_query_buf: [128]u8 = @splat(0),
@@ -1154,15 +1433,22 @@ pub const TuiAppState = struct {
     caps_buf: [96]u8 = @splat(0),
     caps_len: usize = 0,
 
-    // Inline editor inside Config panel (for provider.base_url / provider.api_key)
-    inline_edit_active: bool = false,
-    inline_edit_field: ?ConfigFieldId = null,
-    inline_edit_buf: std.ArrayList(u8) = .empty,
+    provider_setup: ProviderStep = .configured,
+    connection: ConnectionForm = .{},
+    key_from_env: bool = false,
+    req_provider_probe: ?u64 = null,
 
     // OpenCode-style Timeline preferences + disk persistence (`timeline.json`)
     timeline_prefs: theme.TimelinePrefs = .{},
     timeline_prefs_gen: u64 = 0,
     timeline_prefs_dirty: bool = false,
+    timeline_saved: ?theme.TimelinePrefs = null,
+    timeline_save_failed: bool = false,
+    timeline_before_edit: ?struct {
+        prefs: theme.TimelinePrefs,
+        fold: GlobalDetailFold,
+        dirty: bool,
+    } = null,
     initial_config_hydrated: bool = false,
     timeline_prefs_path_buf: [std.fs.max_path_bytes]u8 = @splat(0),
     timeline_prefs_path_len: usize = 0,
@@ -1186,6 +1472,13 @@ pub const TuiAppState = struct {
     req_ext_reload: ?u64 = null,
     req_mcp_status: ?u64 = null,
     req_workspace_files: ?u64 = null,
+    req_attachment: ?u64 = null,
+    attachment_preview: bool = false,
+    attachment_epoch: u64 = 0,
+    preview: ?ImagePreview = null,
+    native_graphics: bool = false,
+    pending_png: ?[]u8 = null,
+    native_image: ?vaxis.Image = null,
     req_approval_resolve: ?u64 = null,
     req_question_respond: ?u64 = null,
     req_jobs_list: ?u64 = null,
@@ -1201,6 +1494,38 @@ pub const TuiAppState = struct {
     req_outcome_reconcile: ?u64 = null,
     req_turn_send: ?u64 = null,
     req_turn_inject: ?u64 = null,
+
+    // Paste markers and accepted references belong to the text, not to the editor.
+    pub const Draft = struct {
+        text: std.ArrayList(u8) = .empty,
+        cursor: usize = 0,
+        pastes: std.ArrayList([]u8) = .empty,
+        spans: std.ArrayList(comp.TokenSpan) = .empty,
+
+        pub fn deinit(self: *Draft, alloc: std.mem.Allocator) void {
+            self.text.deinit(alloc);
+            for (self.pastes.items) |p| alloc.free(p);
+            self.pastes.deinit(alloc);
+            self.spans.deinit(alloc);
+            self.* = .{};
+        }
+
+        pub fn exchange(self: *Draft, app: *TuiAppState) void {
+            std.mem.swap(std.ArrayList(u8), &self.text, &app.composer);
+            std.mem.swap(usize, &self.cursor, &app.cursor);
+            std.mem.swap(std.ArrayList([]u8), &self.pastes, &app.pastes);
+            std.mem.swap(std.ArrayList(comp.TokenSpan), &self.spans, &app.accepted_at_spans);
+            app.history_idx = null;
+            app.history_draft.clearRetainingCapacity();
+            app.unknown_slash_confirm_hash = 0;
+            app.slash_popup_vp = .{};
+            app.slash_arg_vp = .{};
+            app.at_popup_vp = .{};
+            app.slash_popup_dismissed = false;
+            app.slash_arg_dismissed = false;
+            app.at_popup_dismissed = false;
+        }
+    };
 
     pub fn init(no_color: bool) TuiAppState {
         const panel = DataPanelState.init();
@@ -1221,6 +1546,7 @@ pub const TuiAppState = struct {
     }
 
     pub fn deinit(self: *TuiAppState, alloc: std.mem.Allocator) void {
+        if (self.pending_png) |png| alloc.free(png);
         _ = self.flushTimelinePrefsToDisk(alloc);
         if (self.view_preview_snapshot) |*snap| {
             snap.deinit(alloc);
@@ -1274,13 +1600,14 @@ pub const TuiAppState = struct {
         for (self.history.items) |h| alloc.free(h);
         self.history.deinit(alloc);
         self.history_draft.deinit(alloc);
-        if (self.inline_edit_buf.items.len > 0) @memset(self.inline_edit_buf.items, 0);
-        self.inline_edit_buf.deinit(alloc);
+        self.connection.deinit(alloc);
+        self.model_picker.deinit(alloc);
         self.queue.deinit(alloc);
         self.pacer.deinit(alloc);
         self.row_cache.deinit();
         self.path_exists_cache.deinit(alloc);
         self.md.deinit(alloc);
+        self.clearDraftMemory(alloc);
         self.composer.deinit(alloc);
     }
 
@@ -1412,15 +1739,104 @@ pub const TuiAppState = struct {
         self.preserve_scroll_anchor_once = false;
     }
 
+    pub fn metricsAt(self: *const TuiAppState, row: i16, col: i16) bool {
+        return row >= 0 and col >= 0 and !self.isModalOpen() and !self.popup_rect.active and !self.queue.focused and
+            self.metrics_rect.contains(@intCast(col), @intCast(row));
+    }
+
+    pub fn composerCursorShape(self: *const TuiAppState) vaxis.Cell.CursorShape {
+        const blink = self.panel.config_fields[ConfigFieldId.cursor_blink.idx()].selected_opt == 0;
+        return switch (self.panel.config_fields[ConfigFieldId.cursor_shape.idx()].selected_opt) {
+            1 => if (blink) .block_blink else .block,
+            2 => if (blink) .underline_blink else .underline,
+            else => if (blink) .beam_blink else .beam,
+        };
+    }
+
+    pub fn codeLineNumbers(self: *const TuiAppState) bool {
+        return self.panel.config_fields[ConfigFieldId.code_line_numbers.idx()].selected_opt == 0;
+    }
+
+    pub inline fn language(self: *const TuiAppState) theme.Language {
+        if (!self.focus_layout) return .en;
+        return if (self.panel.config_fields[ConfigFieldId.language.idx()].selected_opt == 1) .en else .zh;
+    }
+
+    pub fn motion(self: *const TuiAppState) bool {
+        return self.shimmer_enabled and !self.no_color and self.pending_approval == null and self.pending_question == null;
+    }
+
+    pub fn activityMark(self: *const TuiAppState) []const u8 {
+        if (self.pending_approval != null or self.pending_question != null) return "◇";
+        return if (self.motion()) md_mod.brailleSpinner(self.shimmer_phase) else "●";
+    }
+
+    // Background telemetry polls stay silent. Only explicit user operations
+    // get a progress indicator, and only while their request is outstanding.
+    pub fn pendingAction(self: *const TuiAppState) ?md_mod.Action {
+        if (!self.focus_layout or self.is_running) return null;
+        if (self.req_session_compact != null) return .{ .icon = "⇥", .label = self.language().text("Compacting", "压缩上下文") };
+        if (self.req_session_rewind != null) return .{ .icon = "↺", .label = self.language().text("Rewinding", "回退会话") };
+        if (self.req_session_resume != null) return .{ .icon = "↩", .label = self.language().text("Resuming", "恢复会话") };
+        if (self.req_session_new != null) return .{ .icon = "+", .label = self.language().text("New session", "新建会话") };
+        if (self.req_models_refresh != null) return .{ .icon = "↻", .label = self.language().text("Refreshing", "刷新模型") };
+        if (self.req_model_select != null) return .{ .icon = "⇄", .label = self.language().text("Model", "切换模型") };
+        if (self.req_provider_select != null) return .{ .icon = "⇄", .label = self.language().text("Provider", "切换服务商") };
+        if (self.req_mcp_status != null) return .{ .icon = "↻", .label = self.language().text("Reading MCP status", "读取 MCP 状态") };
+        if (self.req_ext_reload != null) return .{ .icon = "↻", .label = self.language().text("Reloading", "刷新扩展") };
+        if (self.req_outcome_reconcile != null) return .{ .icon = "↻", .label = self.language().text("Checking", "核对工具结果") };
+        return null;
+    }
+
+    pub fn currentAction(self: *const TuiAppState) ?md_mod.Action {
+        if (self.pending_approval != null) return .{ .icon = "!", .label = self.language().text("Approval", "等待授权") };
+        if (self.pending_question != null) return .{ .icon = "?", .label = self.language().text("Question", "等待回答") };
+        const active = self.md.active_tools.items;
+        if (active.len > 0) {
+            const i = active[active.len - 1].line_idx;
+            if (i < self.md.lines.items.len) return md_mod.toolAction(self.language(), self.md.lines.items[i].text);
+        }
+        if (self.md.active_thinking_seg != null) return md_mod.thinking(self.language());
+        if (!self.is_running) return self.pendingAction();
+        if (self.decode_start_ms != null) return .{ .icon = "≡", .label = self.language().text("Replying", "生成回复") };
+        return .{ .icon = "◷", .label = self.language().text("Waiting", "等待响应") };
+    }
+
+    pub fn settingsOverlay(self: *const TuiAppState) bool {
+        return self.focus_layout and self.panel.open and self.pending_question == null and self.pending_approval == null and
+            self.review_line == null and !self.rewind_panel_open and
+            (!self.editingProviderSetup() or self.connection.editing or self.connection.from_settings);
+    }
+
     pub fn isModalOpen(self: *const TuiAppState) bool {
-        return self.pending_question != null or
+        return self.preview != null or self.review_line != null or self.pending_question != null or
             self.pending_approval != null or
             self.panel.open or
             self.rewind_panel_open;
     }
 
+    pub fn clearRetry(self: *TuiAppState, alloc: std.mem.Allocator) void {
+        if (self.retry_prompt) |text| alloc.free(text);
+        self.retry_prompt = null;
+    }
+
+    pub fn clearDraftMemory(self: *TuiAppState, alloc: std.mem.Allocator) void {
+        self.clearRetry(alloc);
+        self.review_line = null;
+        self.stash.deinit(alloc);
+        self.command_origin.deinit(alloc);
+        self.queue_draft.deinit(alloc);
+        if (self.removed_queue) |removed| alloc.free(removed.text);
+        self.removed_queue = null;
+        self.editing_queue = false;
+        self.queue_action = .follow_up;
+        self.queue_waiting = false;
+    }
+
     pub fn clearComposerDraft(self: *TuiAppState, alloc: std.mem.Allocator) void {
         self.composer.clearRetainingCapacity();
+        self.composer_view_top = 0;
+        self.composer_view_left = 0;
         self.clearPastes(alloc);
         self.accepted_at_spans.clearRetainingCapacity();
         self.cursor = 0;
@@ -1428,8 +1844,7 @@ pub const TuiAppState = struct {
         self.history_draft.clearRetainingCapacity();
         self.unknown_slash_confirm_hash = 0;
         self.slash_popup_dismissed = false;
-        self.slash_popup_vp.selected = 0;
-        self.slash_popup_vp.scroll_offset = 0;
+        self.slash_popup_vp = .{};
         self.slash_arg_dismissed = false;
         self.slash_arg_vp.selected = 0;
         self.slash_arg_vp.scroll_offset = 0;
@@ -1601,6 +2016,38 @@ pub const TuiAppState = struct {
         self.workspace_abs_len = n;
     }
 
+    /// Read the checked-out branch once on entry. The view never runs Git or
+    /// reads files while typing. A detached HEAD or absent repository is fine.
+    pub fn loadWorkspaceBranch(self: *TuiAppState, io: std.Io, dir: std.Io.Dir) void {
+        self.workspace_branch_len = 0;
+        const marker = dir.statFile(io, ".git", .{ .follow_symlinks = false }) catch return;
+        var buf: [std.fs.max_path_bytes + 16]u8 = undefined;
+        const gitdir = switch (marker.kind) {
+            .directory => ".git",
+            .file => blk: {
+                const pointer = dir.readFile(io, ".git", &buf) catch return;
+                const prefix = "gitdir: ";
+                if (pointer.len == buf.len or !std.mem.startsWith(u8, pointer, prefix)) return;
+                const path = std.mem.trimEnd(u8, pointer[prefix.len..], "\r\n");
+                if (path.len == 0 or std.mem.findAny(u8, path, "\x00\r\n") != null) return;
+                break :blk path;
+            },
+            else => return,
+        };
+        const meta = dir.openDir(io, gitdir, .{}) catch return;
+        defer meta.close(io);
+        const head = meta.statFile(io, "HEAD", .{ .follow_symlinks = false }) catch return;
+        if (head.kind != .file) return;
+        const data = meta.readFile(io, "HEAD", &buf) catch return;
+        const prefix = "ref: refs/heads/";
+        if (!std.mem.startsWith(u8, data, prefix)) return;
+        const name = std.mem.trimEnd(u8, data[prefix.len..], "\r\n");
+        if (name.len > self.workspace_branch_buf.len or !std.unicode.utf8ValidateSlice(name)) return;
+        for (name) |ch| if (ch < 0x20 or ch == 0x7f) return;
+        @memcpy(self.workspace_branch_buf[0..name.len], name);
+        self.workspace_branch_len = name.len;
+    }
+
     pub fn workspaceAbs(self: *const TuiAppState) []const u8 {
         return self.workspace_abs_buf[0..self.workspace_abs_len];
     }
@@ -1661,8 +2108,38 @@ pub const TuiAppState = struct {
         if (changed) self.fold_override_gen +%= 1;
     }
 
+    fn usesTemporaryFold(self: *const TuiAppState, key: u64) bool {
+        // Activity group, thought, tool and its output. Turns and long messages
+        // have their own folding rules and are independent of Ctrl+O.
+        const tag = key >> 48;
+        return self.focus_layout and self.global_detail_fold != .inherit and tag >= 2 and tag <= 5;
+    }
+
+    pub fn foldOverride(self: *const TuiAppState, key: u64) ?bool {
+        const item = self.fold_overrides.get(key) orelse return null;
+        return if (self.usesTemporaryFold(key)) item.temporary else item.base;
+    }
+
+    pub fn cycleDetailFold(self: *TuiAppState) void {
+        if (self.focus_layout and self.global_detail_fold != .inherit) {
+            var it = self.fold_overrides.valueIterator();
+            while (it.next()) |item| item.temporary = null;
+        }
+        self.setGlobalDetailFold(switch (self.global_detail_fold) {
+            .inherit => .expanded,
+            .expanded => .collapsed,
+            .collapsed => .inherit,
+        });
+    }
+
     pub fn toggleFoldOverride(self: *TuiAppState, alloc: std.mem.Allocator, key: u64, current_folded: bool) !void {
-        try self.fold_overrides.put(alloc, key, !current_folded);
+        const entry = try self.fold_overrides.getOrPut(alloc, key);
+        if (!entry.found_existing) entry.value_ptr.* = .{};
+        if (self.usesTemporaryFold(key)) {
+            entry.value_ptr.temporary = !current_folded;
+        } else {
+            entry.value_ptr.base = !current_folded;
+        }
         self.fold_override_gen +%= 1;
     }
 
@@ -1730,21 +2207,36 @@ pub const TuiAppState = struct {
     }
 
     pub fn initPersistentPrefs(self: *TuiAppState, l0: std.mem.Allocator, io: std.Io, env_map: *std.process.Environ.Map) void {
+        // Keep profiles independent so switching layouts cannot overwrite existing preferences.
+        const filename = if (self.focus_layout) "timeline-focus.json" else "timeline.json";
+        if (self.focus_layout) self.timeline_prefs = focus_defaults;
         var tl_buf: [std.fs.max_path_bytes]u8 = undefined;
         const tl_p: []const u8 = if (env_map.get("ZBIT_CONFIG_DIR")) |dir| blk: {
             if (dir.len == 0) break :blk "";
             const trimmed = std.mem.trimEnd(u8, dir, "/");
             const base = if (trimmed.len > 0) trimmed else "/";
-            break :blk std.fmt.bufPrint(&tl_buf, "{s}/timeline.json", .{base}) catch "";
+            break :blk std.fmt.bufPrint(&tl_buf, "{s}/{s}", .{ base, filename }) catch "";
         } else if (env_map.get("HOME")) |home| blk: {
             if (home.len == 0) break :blk "";
             const trimmed = std.mem.trimEnd(u8, home, "/");
             const base = if (trimmed.len > 0) trimmed else "";
-            break :blk std.fmt.bufPrint(&tl_buf, "{s}/.config/zbit/timeline.json", .{base}) catch "";
+            break :blk std.fmt.bufPrint(&tl_buf, "{s}/.config/zbit/{s}", .{ base, filename }) catch "";
         } else "";
         if (tl_p.len == 0) return;
         self.setTimelinePrefsPath(tl_p);
+        if (std.fs.path.dirname(tl_p)) |dir| self.model_picker.load(l0, io, dir);
         self.loadTimelinePrefsFromDisk(l0, io);
+    }
+
+    pub const focus_defaults: theme.TimelinePrefs = .{ .fold_long_messages = true, .changed_files = true };
+
+    pub fn timelineSource(self: *const TuiAppState) []const u8 {
+        if (self.timeline_save_failed) return "Save failed";
+        if (self.timeline_prefs_dirty) return "Unsaved";
+        if (self.timeline_saved) |saved| {
+            if (std.meta.eql(saved, self.timeline_prefs)) return "Saved";
+        }
+        return "Base view";
     }
 
     pub fn bumpTimelinePrefs(self: *TuiAppState) void {
@@ -1815,6 +2307,7 @@ pub const TuiAppState = struct {
         if (root.get("scroll_on_submit")) |v| if (v == .bool) {
             self.timeline_prefs.scroll_on_submit = v.bool;
         };
+        self.timeline_saved = self.timeline_prefs;
         self.bumpTimelinePrefs();
     }
 
@@ -1860,10 +2353,14 @@ pub const TuiAppState = struct {
         if (!self.timeline_prefs_dirty) return true;
         const io = self.io_opt orelse return false;
         self.saveTimelinePrefsToDisk(alloc, io) catch {
+            self.timeline_save_failed = true;
             self.setNotice("failed to save timeline prefs");
             return false;
         };
         self.timeline_prefs_dirty = false;
+        self.timeline_saved = self.timeline_prefs;
+        if (self.timeline_save_failed) self.clearNoticeIf("failed to save timeline prefs");
+        self.timeline_save_failed = false;
         return true;
     }
 
@@ -1921,10 +2418,105 @@ pub const TuiAppState = struct {
         self.history_idx = null;
     }
 
+    pub fn rememberModel(self: *TuiAppState, alloc: std.mem.Allocator, provider: []const u8, model: []const u8, favorite: bool) !void {
+        const keys = if (favorite) &self.model_picker.favorites else &self.model_picker.recent;
+        const index = ModelPicker.find(keys.*, provider, model);
+        if (favorite and index != null) {
+            alloc.free(keys.orderedRemove(index.?));
+        } else {
+            if (favorite and keys.items.len >= 32) {
+                self.service_notice = self.language().text("Favorites full (32)", "收藏已满（32）");
+                return;
+            }
+            if (index == 0) return;
+            try keys.ensureUnusedCapacity(alloc, 1);
+            const key = if (index) |idx| keys.orderedRemove(idx) else try alloc.print("{s}/{s}", .{ provider, model });
+            keys.insertAssumeCapacity(0, key);
+            if (!favorite and keys.items.len > 8) alloc.free(keys.pop().?);
+        }
+        const io = self.io_opt orelse return;
+        const dir = std.fs.path.dirname(self.timelinePrefsPath()) orelse return;
+        self.model_picker.save(alloc, io, dir) catch self.setNotice(self.language().text("Could not save model preferences", "模型偏好保存失败"));
+    }
+
+    pub fn settingLocked(self: *const TuiAppState, id: ConfigFieldId) bool {
+        return (id != .view and self.panel.field(id).locked) or (id == .effort and !self.active_supports_reasoning);
+    }
+
+    // Follow discovery order, independent of recent-model sorting in the picker.
+    pub fn adjacentModel(self: *const TuiAppState, backward: bool) ?usize {
+        const models = self.models.items;
+        const n = models.len;
+        if (n == 0 or self.provider_setup != .configured) return null;
+        const current = @min(self.selected_model_idx, n - 1);
+        const m = models[current];
+        const found = std.mem.eql(u8, m.id, self.activeModel()) and (m.provider_id.len == 0 or std.mem.eql(u8, m.provider_id, self.activeProvider()));
+        for (0..n) |step| {
+            const offset = step + 1;
+            const idx = if (!found) (if (backward) n - offset else step) else if (backward) (current + n - offset) % n else (current + offset) % n;
+            const other = models[idx];
+            if (std.mem.eql(u8, other.id, self.activeModel()) and (other.provider_id.len == 0 or std.mem.eql(u8, other.provider_id, self.activeProvider()))) continue;
+            for (self.providers.items) |p| {
+                if (!p.enabled and std.mem.eql(u8, p.id, other.provider_id)) break;
+            } else return idx;
+        }
+        return null;
+    }
+
+    pub fn canStepSetting(self: *const TuiAppState, id: ConfigFieldId) bool {
+        if (!self.focus_layout or self.settingLocked(id)) return false;
+        return switch (id) {
+            .provider, .provider_base_url, .provider_api_key => false,
+            .model => self.adjacentModel(false) != null,
+            .view => self.timeline_prefs.detail.matchedPreset() != null,
+            .effort => self.provider_setup == .configured and self.panel.field(id).options.len > 1,
+            else => self.panel.field(id).options.len > 1,
+        };
+    }
+
+    pub fn modelSearchOpen(self: *const TuiAppState) bool {
+        return self.focus_layout and self.cfg_picker != null and self.cfg_picker.?.field == .model;
+    }
+
+    pub fn rebuildModelChoices(self: *TuiAppState, alloc: std.mem.Allocator, keep: ?usize) void {
+        if (!self.modelSearchOpen()) return;
+        const picker = &self.model_picker;
+        const vp = &self.cfg_picker.?.vp;
+        vp.* = .{};
+        picker.choices.clearRetainingCapacity();
+        picker.choices.ensureTotalCapacity(alloc, self.models.items.len) catch return;
+        if (picker.filter != null and picker.filter.? >= self.providers.items.len) picker.filter = null;
+        const query = std.mem.trim(u8, self.connection.query.items, " \t");
+        for (self.models.items, 0..) |m, i| {
+            if (picker.filter) |f| if (!std.mem.eql(u8, self.providers.items[f].id, m.provider_id)) continue;
+            var match = true;
+            var parts = std.mem.tokenizeAny(u8, query, " /");
+            while (parts.next()) |word| {
+                if (std.ascii.findIgnoreCase(m.id, word) != null or std.ascii.findIgnoreCase(m.provider_id, word) != null) continue;
+                for (self.providers.items) |p| {
+                    if (std.mem.eql(u8, p.id, m.provider_id) and std.ascii.findIgnoreCase(p.display_name, word) != null) break;
+                } else {
+                    match = false;
+                    break;
+                }
+            }
+            if (match) picker.choices.appendAssumeCapacity(.{ .index = i, .rank = picker.rank(m) });
+        }
+        std.mem.sortUnstable(ModelPicker.Choice, picker.choices.items, {}, ModelPicker.Choice.before);
+        vp.total_items = picker.choices.items.len;
+        if (keep) |idx| for (picker.choices.items, 0..) |item, i| {
+            if (item.index == idx) {
+                vp.selected = i;
+                break;
+            }
+        };
+    }
+
     pub fn clearProviders(self: *TuiAppState, alloc: std.mem.Allocator) void {
         for (self.providers.items) |p| {
             alloc.free(p.id);
             alloc.free(p.base_url);
+            alloc.free(p.display_name);
         }
         self.providers.clearRetainingCapacity();
     }
@@ -1964,8 +2556,65 @@ pub const TuiAppState = struct {
         self.active_model_len = len;
     }
 
+    pub fn beginMetrics(self: *TuiAppState) void {
+        self.decode_start_ms = null;
+        self.stream_bytes = 0;
+        self.speed_estimated = false;
+        self.tok_per_sec = 0;
+        self.completion_tokens = 0;
+        if (self.md.currentMetrics()) |m| {
+            m.tracked = true;
+            m.started_ms = self.md.currentMs();
+        }
+    }
+
     pub fn activeModel(self: *const TuiAppState) []const u8 {
         return if (self.active_model_len > 0) self.active_model_buf[0..self.active_model_len] else self.panel.currentModel();
+    }
+
+    pub fn editingProviderSetup(self: *const TuiAppState) bool {
+        return self.provider_setup != .configured and self.provider_setup != .deferred;
+    }
+
+    pub fn connectionInput(self: *TuiAppState) ?*std.ArrayList(u8) {
+        return switch (self.provider_setup) {
+            .name => &self.connection.target,
+            .rename => &self.connection.query,
+            .address => &self.connection.address,
+            .key => &self.connection.key,
+            .manual, .models => &self.connection.query,
+            else => null,
+        };
+    }
+
+    pub fn reuseKey(self: *const TuiAppState) bool {
+        const form = &self.connection;
+        if (form.secret().len > 0 or form.adding) return false;
+        if (form.target.items.len > 0 and !std.mem.eql(u8, form.target.items, self.activeProvider())) {
+            for (self.providers.items) |p| {
+                if (std.mem.eql(u8, p.id, form.target.items)) return p.has_api_key and std.mem.eql(u8, p.base_url, form.url());
+            }
+            return false;
+        }
+        return self.has_api_key and ((self.key_from_env and self.activeBaseUrl().len == 0) or std.mem.eql(u8, self.activeBaseUrl(), form.url()));
+    }
+
+    pub fn connectionStep(self: *TuiAppState, step: ProviderStep) void {
+        self.provider_setup = step;
+        self.connection.problem = .none;
+        self.connection.cursor = if (self.connectionInput()) |buf| buf.items.len else 0;
+    }
+
+    // Keep the composer and its cursor intact while the user connects a provider.
+    pub fn requireProvider(self: *TuiAppState) bool {
+        if (self.provider_setup == .configured) return false;
+        if (self.provider_setup == .deferred) {
+            self.revertSlashArgPreviews();
+            self.panel.openTab(.config);
+            self.cfg_picker = null;
+            self.connectionStep(.choice);
+        }
+        return true;
     }
 
     pub fn setBaseUrlBuf(self: *TuiAppState, url: []const u8) void {
@@ -2013,32 +2662,17 @@ pub const TuiAppState = struct {
     pub fn syncSelectionToActiveModel(self: *TuiAppState) void {
         const cur = self.activeModel();
         const cur_prov = self.activeProvider();
-        var fallback_idx: ?usize = null;
         for (self.models.items, 0..) |m, idx| {
-            if (std.mem.eql(u8, m.id, cur)) {
-                if (m.provider_id.len == 0 or std.mem.eql(u8, m.provider_id, cur_prov)) {
-                    self.selected_model_idx = idx;
-                    self.active_context_window = m.context_window;
-                    self.active_max_output_tokens = m.max_output_tokens;
-                    self.active_supports_vision = m.supports_vision;
-                    self.active_supports_reasoning = m.supports_reasoning;
-                    if (!m.supports_reasoning) self.setEffortIdxByStr("off");
-                    self.refreshCapsSummary();
-                    return;
-                }
-                if (fallback_idx == null) fallback_idx = idx;
+            if (std.mem.eql(u8, m.id, cur) and (m.provider_id.len == 0 or std.mem.eql(u8, m.provider_id, cur_prov))) {
+                self.selected_model_idx = idx;
+                self.active_context_window = m.context_window;
+                self.active_max_output_tokens = m.max_output_tokens;
+                self.active_supports_vision = m.supports_vision;
+                self.active_supports_reasoning = m.supports_reasoning;
+                if (!m.supports_reasoning) self.setEffortIdxByStr("off");
+                self.refreshCapsSummary();
+                return;
             }
-        }
-        if (fallback_idx) |idx| {
-            const m = self.models.items[idx];
-            self.selected_model_idx = idx;
-            self.active_context_window = m.context_window;
-            self.active_max_output_tokens = m.max_output_tokens;
-            self.active_supports_vision = m.supports_vision;
-            self.active_supports_reasoning = m.supports_reasoning;
-            if (!m.supports_reasoning) self.setEffortIdxByStr("off");
-            self.refreshCapsSummary();
-            return;
         }
         self.selected_model_idx = 0;
         self.refreshCapsSummary();
@@ -2061,10 +2695,25 @@ pub const TuiAppState = struct {
         return theme.systemTokens(self.chrome.system_light, self.chrome.system_bg);
     }
 
-    /// Active palette: `system` is resolved from the OSC 11 probe, other modes are static.
+    pub fn usesTerminalBackground(self: *const TuiAppState) bool {
+        return !self.no_color and self.theme_mode == .system;
+    }
+
     pub fn tokens(self: *const TuiAppState) theme.ThemeTokens {
-        if (self.theme_mode == .system) return self.systemPalette();
-        return theme.themeTokens(self.theme_mode);
+        return self.tokensFor(self.theme_mode);
+    }
+
+    /// Swatches, live previews and the final screen share one resolved palette.
+    pub fn tokensFor(self: *const TuiAppState, mode: ThemeMode) theme.ThemeTokens {
+        if (self.no_color or mode == .no_color) return theme.themeTokens(.no_color);
+        // Until OSC 11 answers, inherit both terminal colors. Guessing dark
+        // here would paint a dark frame over a light terminal at startup.
+        if (mode == .system) {
+            if (self.chrome.system_bg == null) return theme.themeTokens(.no_color);
+            const palette = self.systemPalette();
+            return if (self.focus_layout) palette.forWorkbench() else palette;
+        }
+        return if (self.focus_layout) theme.namedWorkbenchTokens(mode) else theme.themeTokens(mode);
     }
 
     /// Begins or updates a live theme preview in `Ctrl+P` without persisting to config.
@@ -2222,7 +2871,79 @@ pub const TuiAppState = struct {
         self.revertViewPreview(alloc);
     }
 
+    pub const NoticeKind = enum { message, routine, transient, preview };
+
+    /// copied_by_callee. Untagged events include errors and confirmation prompts.
+    pub fn insertImage(self: *TuiAppState, alloc: std.mem.Allocator, path: []const u8) !void {
+        if (self.cursor > 0 and !std.ascii.isWhitespace(self.composer.items[self.cursor - 1]))
+            try insertSanitizedText(alloc, self, " ");
+        _ = try comp.applyAtCandidateTracked(alloc, &self.composer, &self.cursor, &self.accepted_at_spans, .{ .token_start = self.cursor, .query = "" }, path);
+        self.imageHint();
+    }
+
+    pub const ImagePreview = struct {
+        pub const width = 64;
+        pub const height = 36;
+        pixels: [height][width][3]u8,
+        size: usize,
+    };
+    /// Explicit preview only. Decode the first frame using an optional local
+    /// decoder. The anonymous fd avoids temporary files and external URLs.
+    pub fn decodePreview(state: *TuiAppState, l0: std.mem.Allocator, io: std.Io, encoded: []const u8) !TuiAppState.ImagePreview {
+        const decoder = std.base64.standard.Decoder;
+        const len = try decoder.calcSizeForSlice(encoded);
+        if (len < 24 or len > 4 * 1024 * 1024) return error.InvalidImage;
+        const bytes = try l0.alloc(u8, len);
+        errdefer l0.free(bytes);
+        try decoder.decode(bytes, encoded);
+        if (state.native_graphics and !state.no_color and std.mem.startsWith(u8, bytes, "\x89PNG\r\n\x1a\n")) {
+            state.pending_png = bytes;
+            return .{ .size = len, .pixels = undefined };
+        }
+        if (comptime builtin.os.tag != .linux) return error.PreviewUnavailable;
+        const format: []const u8 = switch (bytes[0]) {
+            0x89 => "png_pipe",
+            0xff => "jpeg_pipe",
+            'G' => "gif",
+            'R' => "webp_pipe",
+            else => return error.InvalidImage,
+        };
+        const file: std.Io.File = .{ .handle = try std.posix.memfd_create("zbit-preview", std.posix.MFD.CLOEXEC), .flags = .{ .nonblocking = false } };
+        defer file.close(io);
+        try file.writeStreamingAll(io, bytes);
+        const name = try l0.print("/proc/{d}/fd/{d}", .{ std.os.linux.getpid(), file.handle });
+        defer l0.free(name);
+        var preview: TuiAppState.ImagePreview = .{ .size = len, .pixels = undefined };
+        const pixels = std.mem.asBytes(&preview.pixels);
+        const result = try std.process.run(l0, io, .{
+            .argv = &.{ "ffmpeg", "-nostdin", "-v", "error", "-threads", "1", "-max_pixels", "40000000", "-protocol_whitelist", "file", "-f", format, "-i", name, "-frames:v", "1", "-vf", "scale=64:36:force_original_aspect_ratio=decrease,pad=64:36:(ow-iw)/2:(oh-ih)/2", "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1" },
+            .timeout = .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(1800) } },
+            .stdout_limit = .limited(pixels.len + 1),
+            .stderr_limit = .limited(4096),
+        });
+        defer l0.free(result.stdout);
+        defer l0.free(result.stderr);
+        if (result.stdout.len != pixels.len) return error.InvalidImage;
+        @memcpy(pixels, result.stdout);
+        l0.free(bytes);
+        return preview;
+    }
+
+    pub fn imageHint(self: *TuiAppState) void {
+        self.setFeedback(.transient, self.imageHintText());
+    }
+
+    pub fn imageHintText(self: *const TuiAppState) []const u8 {
+        return self.language().text("Image · Alt+I preview · Backspace remove", "图片 · Alt+I 预览 · 退格移除");
+    }
+
     pub fn setNotice(self: *TuiAppState, msg: []const u8) void {
+        self.setFeedback(.message, msg);
+    }
+
+    /// copied_by_callee. Keep feedback priority independent of the translated display text.
+    pub fn setFeedback(self: *TuiAppState, kind: NoticeKind, msg: []const u8) void {
+        self.notice_kind = kind;
         const len = @min(msg.len, self.notice_buf.len);
         @memcpy(self.notice_buf[0..len], msg[0..len]);
         self.notice_len = len;
@@ -2301,6 +3022,12 @@ pub fn syncLocalStateFromPanelField(state: *TuiAppState, fid: ConfigFieldId) voi
                 syncViewSubModes(state, vm);
             }
         },
+        .language, .code_line_numbers => {
+            // Remeasure cached headers, code wrapping and the live tail without losing the draft.
+            state.row_cache.invalidate();
+            state.needs_full_refresh = true;
+        },
+        .smooth_timeline => state.pacer.smooth = std.mem.eql(u8, state.panel.field(.smooth_timeline).value(), "true"),
         .shimmer => {
             const sv = state.panel.field(.shimmer).value();
             state.shimmer_enabled = !(std.mem.eql(u8, sv, "false") or std.mem.eql(u8, sv, "off"));
@@ -2331,37 +3058,137 @@ pub fn parseCanonicalPermStr(raw: []const u8) ?[]const u8 {
     return null;
 }
 
+/// A borrowed_in_cb snapshot. Drawing, mouse completion and keyboard activation
+/// must use the same filtered order, including installed workspace commands.
+pub const CommandMenu = struct {
+    pub const Action = union(enum) { builtin: SlashCommandId, custom: usize, diff, queue, stash };
+    pub const Item = struct {
+        action: Action,
+        name: []const u8,
+        label: []const u8,
+        shortcut: []const u8 = "",
+    };
+    items: [BUILTIN_SLASH_COMMANDS.len + 32 + 3]Item = undefined,
+    len: usize = 0,
+
+    fn rank(item: Item, q: []const u8) u8 {
+        if (std.mem.eql(u8, item.name, q)) return 0;
+        if (std.ascii.eqlIgnoreCase(item.name, q)) return 1;
+        if (item.action == .builtin) {
+            const spec = BUILTIN_SLASH_COMMANDS[@backingInt(item.action.builtin)];
+            if (std.ascii.eqlIgnoreCase(spec.name, q) or std.ascii.eqlIgnoreCase(spec.alias orelse "", q)) return 1;
+        }
+        if (std.ascii.eqlIgnoreCase(item.shortcut, q)) return 2;
+        if (item.name.len >= q.len and std.ascii.eqlIgnoreCase(item.name[0..q.len], q)) return 3;
+        return 4;
+    }
+
+    /// Search relevance sets initial focus only. Keep manual selection and scroll on redraw.
+    pub fn syncViewport(self: *const CommandMenu, state: *TuiAppState, rows: usize) void {
+        const vp = &state.slash_popup_vp;
+        if (vp.total_items == 0 and self.len > 0) {
+            const q = std.mem.trimStart(u8, state.composer.items, "/");
+            vp.selected = 0;
+            if (q.len > 0) {
+                var best: u8 = 4;
+                for (self.items[0..self.len], 0..) |item, i| {
+                    const score = rank(item, q);
+                    if (score < best) {
+                        best = score;
+                        vp.selected = i;
+                        if (best == 0) break;
+                    }
+                }
+            }
+        }
+        vp.total_items = self.len;
+        vp.ensureVisible(rows);
+    }
+
+    fn add(self: *CommandMenu, item: Item, q: []const u8, extra: []const u8) void {
+        if (q.len > 0 and !containsAsciiIgnoreCase(item.name, q) and !containsAsciiIgnoreCase(item.label, q) and
+            !containsAsciiIgnoreCase(item.shortcut, q) and !containsAsciiIgnoreCase(extra, q))
+        {
+            if (item.action != .builtin) return;
+            const spec = BUILTIN_SLASH_COMMANDS[@backingInt(item.action.builtin)];
+            if (!containsAsciiIgnoreCase(spec.alias orelse "", q)) return;
+        }
+        // Compare displayed names byte for byte. Keep native actions first on a tie.
+        var pos = self.len;
+        while (pos > 0 and std.mem.order(u8, item.name, self.items[pos - 1].name) == .lt) : (pos -= 1)
+            self.items[pos] = self.items[pos - 1];
+        self.items[pos] = item;
+        self.len += 1;
+    }
+
+    pub fn collect(state: *const TuiAppState) CommandMenu {
+        const lang = state.language();
+        const q = std.mem.trimStart(u8, state.composer.items, "/");
+        var menu = CommandMenu{};
+        if (state.focus_layout) {
+            if (state.chrome.modified_files.items.len > 0)
+                menu.add(.{ .action = .diff, .name = "diff", .label = lang.text("Review file changes", "审阅文件变更"), .shortcut = "Ctrl+D" }, q, "差异");
+            if (state.queue.items.items.len > 0)
+                menu.add(.{ .action = .queue, .name = "queue", .label = lang.text("Edit or remove queued messages", "编辑或移除排队消息"), .shortcut = "Ctrl+Q" }, q, "");
+            if (state.stash.text.items.len > 0)
+                menu.add(.{ .action = .stash, .name = "stash", .label = lang.text("Restore draft", "取回草稿"), .shortcut = "Ctrl+S" }, q, "");
+            const has_turns = state.md.turn_starts.items.len > 0;
+            const other_lang: theme.Language = if (lang == .zh) .en else .zh;
+            for (BUILTIN_SLASH_COMMANDS) |spec| {
+                if (q.len == 0) switch (spec.id) {
+                    .fork => if (state.is_running or !has_turns) continue,
+                    .reconcile => if (state.unknown_calls.items.len == 0) continue,
+                    .copy, .compact => if (!has_turns) continue,
+                    else => {},
+                };
+                menu.add(.{
+                    .action = .{ .builtin = spec.id },
+                    .name = if (spec.id == .fork) "rewind" else spec.name,
+                    .label = comp.commandDescription(lang, spec),
+                    .shortcut = comp.commandShortcut(spec.id),
+                }, q, comp.commandDescription(other_lang, spec));
+            }
+        } else {
+            var matches: [BUILTIN_SLASH_COMMANDS.len]SlashCommandSpec = undefined;
+            const n = filterSlashCommands(state.composer.items, &matches);
+            for (matches[0..n]) |spec| menu.add(.{ .action = .{ .builtin = spec.id }, .name = spec.name, .label = spec.summary }, "", "");
+        }
+        const limit = menu.len + 32;
+        for (state.custom_commands.items, 0..) |cc, index| {
+            if (menu.len == limit) break;
+            if (!state.focus_layout and q.len > 0 and std.mem.indexOf(u8, cc.name, q) == null) continue;
+            menu.add(.{ .action = .{ .custom = index }, .name = cc.name, .label = if (cc.description.len > 0) cc.description else lang.text("Custom command", "自定义命令") }, q, "");
+        }
+        return menu;
+    }
+};
+
 pub fn isSlashPopupOpen(state: *const TuiAppState) bool {
-    if (state.panel.open or state.pending_approval != null or state.pending_question != null or state.rewind_panel_open or state.queue.focused or state.slash_popup_dismissed) return false;
+    if (state.isModalOpen() or state.queue.focused or state.slash_popup_dismissed) return false;
     if (state.composer.items.len == 0 or state.composer.items[0] != '/') return false;
-    return std.mem.indexOfScalar(u8, state.composer.items, ' ') == null;
+    const text = state.composer.items;
+    if (state.focus_layout and (std.mem.indexOfScalar(u8, text[1..], '/') != null or std.mem.indexOfScalar(u8, text, '\n') != null)) return false;
+    if (std.mem.indexOfScalar(u8, text, ' ')) |space| {
+        if (!state.focus_layout or comp.resolveSlashCommand(text) != null or state.findCustomCommand(text[1..space]) != null) return false;
+        return CommandMenu.collect(state).len > 0;
+    }
+    return true;
 }
 
 pub fn isSlashArgPopupOpen(state: *const TuiAppState) bool {
-    if (state.panel.open or state.pending_approval != null or state.pending_question != null or state.rewind_panel_open or state.queue.focused or state.slash_arg_dismissed) return false;
+    if (state.isModalOpen() or state.queue.focused or state.slash_arg_dismissed) return false;
     return findActiveSlashArgContext(state.composer.items) != null;
 }
 
 pub fn isAtPopupOpen(state: *const TuiAppState) bool {
-    if (state.panel.open or state.pending_approval != null or state.pending_question != null or state.rewind_panel_open or state.queue.focused or state.at_popup_dismissed) return false;
+    if (state.isModalOpen() or state.queue.focused or state.at_popup_dismissed) return false;
     if (isSlashPopupOpen(state)) return false;
     const q = findActiveAtQuery(state.composer.items, state.cursor) orelse return false;
+    // Keep the workbench dock in place during asynchronous file discovery.
+    if (state.focus_layout) return !isSlashArgPopupOpen(state);
     if (state.at_candidates.items.len == 0) return false;
     var tmp: [1]usize = undefined;
     return filterAtCandidates(state.at_candidates.items, q.query, &tmp) > 0;
-}
-
-pub fn filterCustomCommandIndices(cmds: []const CustomCommandItem, prefix_query: []const u8, out: []usize) usize {
-    const q = std.mem.trimStart(u8, prefix_query, "/");
-    var n: usize = 0;
-    for (cmds, 0..) |c, idx| {
-        if (n >= out.len) break;
-        if (q.len == 0 or std.mem.indexOf(u8, c.name, q) != null) {
-            out[n] = idx;
-            n += 1;
-        }
-    }
-    return n;
 }
 
 fn containsAsciiIgnoreCase(haystack: []const u8, needle: []const u8) bool {
@@ -2438,7 +3265,7 @@ pub fn collectSlashArgOptions(
                     try out.append(alloc, .{
                         .value = opt,
                         .label = opt,
-                        .detail = "profile",
+                        .detail = state.language().text("profile", "模型配置"),
                         .is_active = std.mem.eql(u8, opt, state.activeModel()),
                     });
                 }
@@ -2446,8 +3273,8 @@ pub fn collectSlashArgOptions(
             if (ctx.query.len == 0 or std.mem.indexOf(u8, "refresh", ctx.query) != null) {
                 try out.append(alloc, .{
                     .value = "refresh",
-                    .label = "refresh",
-                    .detail = "Reload models from provider /v1/models",
+                    .label = state.language().text("refresh", "刷新模型列表"),
+                    .detail = state.language().text("Reload models from provider /v1/models", "从模型服务重新获取模型列表"),
                     .is_active = false,
                 });
             }
@@ -2461,17 +3288,18 @@ pub fn collectSlashArgOptions(
             else
                 state.activeEffortStr();
             const levels = [_]struct { name: []const u8, desc: []const u8 }{
-                .{ .name = "off", .desc = "Disable extended reasoning" },
-                .{ .name = "low", .desc = "Fast lightweight reasoning" },
-                .{ .name = "medium", .desc = "Balanced reasoning budget" },
-                .{ .name = "high", .desc = "Deep step-by-step reasoning" },
-                .{ .name = "xhigh", .desc = "Maximum reasoning budget" },
+                .{ .name = "off", .desc = state.language().text("Disable extended reasoning", "关闭扩展思考") },
+                .{ .name = "low", .desc = state.language().text("Fast lightweight reasoning", "快速响应") },
+                .{ .name = "medium", .desc = state.language().text("Balanced reasoning budget", "平衡思考深度与速度") },
+                .{ .name = "high", .desc = state.language().text("Deep step-by-step reasoning", "深入思考") },
+                .{ .name = "xhigh", .desc = state.language().text("Maximum reasoning budget", "使用最大思考预算") },
             };
             for (levels) |lv| {
-                if (ctx.query.len > 0 and std.mem.indexOf(u8, lv.name, ctx.query) == null) continue;
+                const label = if (state.focus_layout) comp.optionLabel(state.language(), .effort, lv.name) else lv.name;
+                if (!containsAsciiIgnoreCase(lv.name, ctx.query) and !containsAsciiIgnoreCase(label, ctx.query)) continue;
                 try out.append(alloc, .{
                     .value = lv.name,
-                    .label = lv.name,
+                    .label = label,
                     .detail = lv.desc,
                     .is_active = std.mem.eql(u8, lv.name, cur),
                 });
@@ -2484,15 +3312,16 @@ pub fn collectSlashArgOptions(
             else
                 state.panel.currentPerm();
             const perms = [_]struct { name: []const u8, desc: []const u8 }{
-                .{ .name = "ask", .desc = "Read-only allowed; writes/bash require approval" },
-                .{ .name = "auto", .desc = "Workspace writes/bash allowed; outside prompts" },
-                .{ .name = "full-access", .desc = "Allow all except deny rules & hooks" },
+                .{ .name = "ask", .desc = state.language().text("Read-only allowed; writes/bash require approval", "读取无需确认，写入和执行命令需确认") },
+                .{ .name = "auto", .desc = state.language().text("Workspace writes/bash allowed; outside prompts", "允许工作区内写入和执行，越界需确认") },
+                .{ .name = "full-access", .desc = state.language().text("Allow all except deny rules & hooks", "允许所有未被规则或钩子拦截的操作") },
             };
             for (perms) |pm| {
-                if (ctx.query.len > 0 and std.mem.indexOf(u8, pm.name, ctx.query) == null) continue;
+                const label = if (state.focus_layout) comp.optionLabel(state.language(), .permission_mode, pm.name) else pm.name;
+                if (!containsAsciiIgnoreCase(pm.name, ctx.query) and !containsAsciiIgnoreCase(label, ctx.query)) continue;
                 try out.append(alloc, .{
                     .value = pm.name,
-                    .label = pm.name,
+                    .label = label,
                     .detail = pm.desc,
                     .is_active = std.mem.eql(u8, pm.name, cur),
                 });
@@ -2505,19 +3334,20 @@ pub fn collectSlashArgOptions(
             else
                 @tagName(state.panel.currentTheme());
             const themes = [_]struct { name: []const u8, desc: []const u8 }{
-                .{ .name = "system", .desc = "Follow terminal background via OSC 11 (default)" },
-                .{ .name = "dark", .desc = "Warm Obsidian (#141312) · terracotta & slate" },
-                .{ .name = "light", .desc = "Alabaster Ink (#F5F2EB) · warm paper & cobalt" },
-                .{ .name = "tokyonight", .desc = "Tokyo Night Storm (#1A1B26) indigo & cyan" },
-                .{ .name = "catppuccin", .desc = "Catppuccin Mocha (#1E1E2E) mauve & sky" },
-                .{ .name = "gruvbox", .desc = "Gruvbox Dark (#1D2021) warm retro contrast" },
-                .{ .name = "nord", .desc = "Nord Polar Night (#2E3440) frost & aurora" },
+                .{ .name = "system", .desc = state.language().text("Follow terminal background via OSC 11 (default)", "跟随终端背景") },
+                .{ .name = "dark", .desc = state.language().text("Warm Obsidian (#141312) · terracotta & slate", "暖黑与陶橙") },
+                .{ .name = "light", .desc = state.language().text("Alabaster Ink (#F5F2EB) · warm paper & cobalt", "暖白与钴蓝") },
+                .{ .name = "tokyonight", .desc = state.language().text("Tokyo Night Storm (#1A1B26) indigo & cyan", "靛蓝与青色") },
+                .{ .name = "catppuccin", .desc = state.language().text("Catppuccin Mocha (#1E1E2E) mauve & sky", "淡紫与天蓝") },
+                .{ .name = "gruvbox", .desc = state.language().text("Gruvbox Dark (#1D2021) warm retro contrast", "复古暖色") },
+                .{ .name = "nord", .desc = state.language().text("Nord Polar Night (#2E3440) frost & aurora", "极夜与冰蓝") },
             };
             for (themes) |th| {
-                if (ctx.query.len > 0 and std.mem.indexOf(u8, th.name, ctx.query) == null) continue;
+                const label = if (state.focus_layout) comp.optionLabel(state.language(), .theme, th.name) else th.name;
+                if (!containsAsciiIgnoreCase(th.name, ctx.query) and !containsAsciiIgnoreCase(label, ctx.query)) continue;
                 try out.append(alloc, .{
                     .value = th.name,
-                    .label = th.name,
+                    .label = label,
                     .detail = th.desc,
                     .is_active = std.mem.eql(u8, th.name, cur),
                 });
@@ -2557,24 +3387,37 @@ pub fn flushStreamPacer(l0: std.mem.Allocator, state: *TuiAppState) !void {
     if (!state.pacer.hasPending()) return;
     try state.pacer.flushAll(l0, &state.md);
     state.paced_dirty = false;
-    state.ticker_active.store(state.shimmer_active.load(.acquire), .release);
 }
 
 pub fn updateLiveStreamTps(state: *TuiAppState, delta_len: usize) void {
-    const io = state.io_opt orelse return;
-    const now = nowTuiMs(io);
-    if (state.turn_start_ms == 0) state.turn_start_ms = now;
-    state.stream_bytes += delta_len;
-    const dt = now - state.turn_start_ms;
-    if (dt >= Telemetry.live_tps_min_ms) {
-        const est_tok = @max(@as(u64, 1), (state.stream_bytes + (Telemetry.bytes_per_token - 1)) / Telemetry.bytes_per_token);
-        state.tok_per_sec = @intCast((est_tok * 1000) / @as(u64, @intCast(dt)));
-    }
+    const now = state.md.clock_override_ms orelse nowTuiMs(state.io_opt orelse return);
+    // A fresh clock for each model call excludes prompt processing, approval
+    // waits and tools. The first chunk predates the measurement interval.
+    const start = state.decode_start_ms orelse {
+        state.decode_start_ms = now;
+        if (state.md.currentMetrics()) |m| {
+            if (m.first_delta_ms == null and m.started_ms != null and now >= m.started_ms.?)
+                m.first_delta_ms = @intCast(now - m.started_ms.?);
+        }
+        state.stream_bytes = 0;
+        return;
+    };
+    state.stream_bytes +|= delta_len;
+    const dt = now - start;
+    if (dt < Telemetry.live_tps_min_ms) return;
+    const est_tok = @max(@as(u64, 1), (state.stream_bytes + (Telemetry.bytes_per_token - 1)) / Telemetry.bytes_per_token);
+    state.tok_per_sec = @intCast(@min(std.math.maxInt(u32), (est_tok * 1000) / @as(u64, @intCast(dt))));
+    state.speed_estimated = true;
+    if (state.md.currentMetrics()) |m| m.live_rate = state.tok_per_sec;
 }
 
 /// A5: 括号粘贴期间把按键还原为文本累积到 paste_buf（Enter→换行，Tab→制表，其余控制键忽略）。
 pub fn accumulatePasteKey(l0: std.mem.Allocator, state: *TuiAppState, key: vaxis.Key) !void {
-    if (key.codepoint == vaxis.Key.enter or key.codepoint == '\r' or key.codepoint == '\n') {
+    // vaxis maps CR to Enter and LF to Ctrl+J. Keep them distinct until
+    // paste_end so even a CRLF split across reads becomes just one newline.
+    if (key.codepoint == vaxis.Key.enter or key.codepoint == '\r') {
+        try state.paste_buf.append(l0, '\r');
+    } else if (key.codepoint == '\n' or (key.codepoint == 'j' and key.mods.ctrl)) {
         try state.paste_buf.append(l0, '\n');
     } else if (key.codepoint == vaxis.Key.tab) {
         try state.paste_buf.append(l0, '\t');
@@ -2591,7 +3434,7 @@ pub fn accumulatePasteKey(l0: std.mem.Allocator, state: *TuiAppState, key: vaxis
 /// 面板/弹窗打开时退回旧的单行清洗路径。raw_txt 为 borrowed_in_cb。
 pub fn insertPastedText(l0: std.mem.Allocator, state: *TuiAppState, raw_txt: []const u8) !void {
     if (state.pending_question != null or state.pending_approval != null or state.panel.open or
-        state.queue.focused or state.rewind_panel_open)
+        (state.queue.focused and !state.editing_queue) or state.rewind_panel_open)
     {
         return insertSanitizedText(l0, state, raw_txt);
     }
@@ -2605,7 +3448,7 @@ pub fn insertPastedText(l0: std.mem.Allocator, state: *TuiAppState, raw_txt: []c
         try state.pastes.append(l0, owned);
         errdefer _ = state.pastes.pop();
         var mb: [48]u8 = undefined;
-        const marker = comp.formatPasteMarker(&mb, state.pastes.items.len, norm);
+        const marker = if (state.language() == .zh) comp.formatPasteMarkerZh(&mb, state.pastes.items.len, norm) else comp.formatPasteMarker(&mb, state.pastes.items.len, norm);
         try state.composer.insertSlice(l0, state.cursor, marker);
         comp.adjustAcceptedAtSpans(&state.accepted_at_spans, state.cursor, 0, marker.len);
         state.cursor += marker.len;
@@ -2616,8 +3459,7 @@ pub fn insertPastedText(l0: std.mem.Allocator, state: *TuiAppState, raw_txt: []c
     }
     state.history_idx = null;
     state.slash_popup_dismissed = false;
-    state.slash_popup_vp.selected = 0;
-    state.slash_popup_vp.scroll_offset = 0;
+    state.slash_popup_vp = .{};
     state.slash_arg_dismissed = false;
     state.slash_arg_vp.selected = 0;
     state.slash_arg_vp.scroll_offset = 0;
@@ -2649,14 +3491,21 @@ pub fn insertSanitizedText(l0: std.mem.Allocator, state: *TuiAppState, raw_txt: 
         }
         return;
     }
-    if (state.panel.open and state.panel.tab == .config and state.inline_edit_active) {
+    if (state.editingProviderSetup() or state.modelSearchOpen()) {
+        const buf = if (state.modelSearchOpen()) &state.connection.query else state.connectionInput() orelse return;
+        const form = &state.connection;
+        if (state.provider_setup == .address) form.clearKey();
         for (raw_txt) |b| {
             if (b < 0x20 or b == 0x7F) continue;
-            try state.inline_edit_buf.append(l0, b);
+            try buf.insert(l0, form.cursor, b);
+            form.cursor += 1;
         }
+        form.problem = .none;
+        form.selected = 0;
+        if (state.modelSearchOpen()) state.rebuildModelChoices(l0, null);
         return;
     }
-    if (state.panel.open or state.queue.focused or state.rewind_panel_open) return;
+    if (state.panel.open or state.review_line != null or (state.queue.focused and !state.editing_queue) or state.rewind_panel_open) return;
 
     var clean_buf: std.ArrayList(u8) = .empty;
     defer clean_buf.deinit(l0);
@@ -2676,8 +3525,7 @@ pub fn insertSanitizedText(l0: std.mem.Allocator, state: *TuiAppState, raw_txt: 
     state.cursor += clean_buf.items.len;
     state.history_idx = null;
     state.slash_popup_dismissed = false;
-    state.slash_popup_vp.selected = 0;
-    state.slash_popup_vp.scroll_offset = 0;
+    state.slash_popup_vp = .{};
     state.slash_arg_dismissed = false;
     state.slash_arg_vp.selected = 0;
     state.slash_arg_vp.scroll_offset = 0;
@@ -2859,17 +3707,73 @@ pub fn hitForMousePos(state: *const TuiAppState, row_in: i16, col_in: i16) ?*con
     return &state.visible_hits[rel];
 }
 
-pub fn recomputeHoverAtLastMousePos(vx: *vaxis.Vaxis, state: *TuiAppState) void {
-    const r = state.last_mouse_row orelse return;
-    const c = state.last_mouse_col orelse return;
-    const hover = if (hitForMousePos(state, r, c)) |hit|
-        (hit.linkHitAt(@intCast(c)) != null or hit.fold_key != null)
-    else
-        false;
-    if (hover != state.hover_pointer) {
-        state.hover_pointer = hover;
-        vx.setMouseShape(if (hover) .pointer else .default);
+pub const MouseTarget = union(enum) {
+    none,
+    composer,
+    commands,
+    complete: usize,
+    panel_tab: comp.DataPanelTab,
+    setting: ConfigFieldId,
+    picker: usize,
+    settings,
+    sidebar,
+    metrics,
+    transcript: *const VisibleRowHit,
+};
+
+pub fn mouseTarget(state: *const TuiAppState, row: i16, col: i16) MouseTarget {
+    if (!state.mouse_enabled or row < 0 or col < 0) return .none;
+    const x: u16 = @intCast(col);
+    const y: u16 = @intCast(row);
+    if (state.isModalOpen()) {
+        if (!state.panel.open or !state.focus_layout or state.editingProviderSetup() or
+            state.pending_question != null or state.pending_approval != null or state.review_line != null or
+            state.rewind_panel_open or !state.modal_rect.contains(x, y)) return .none;
+        if (state.panel.timeline_nested and state.picker_rect.contains(x, y))
+            return .{ .picker = state.panel.timeline_top + (y - state.picker_rect.y0) };
+        if (state.cfg_picker) |pk| {
+            if (state.picker_rect.contains(x, y)) return .{ .picker = pk.vp.scroll_offset + (y - state.picker_rect.y0) };
+            return .none;
+        }
+        for (state.panel_tabs, 0..) |rect, i| {
+            if (rect.contains(x, y)) return .{ .panel_tab = @fromBackingInt(@intCast(i)) };
+        }
+        const offset = y - state.modal_rect.y0;
+        if (state.panel.tab == .config and offset < state.setting_rows.len and x > state.modal_rect.x0 and x + 1 < state.modal_rect.x1) {
+            if (state.setting_rows[offset]) |id| return .{ .setting = id };
+        }
+        return .none;
     }
+    if (state.popup_rect.contains(x, y)) {
+        const popup = state.popup_rect;
+        if (y >= state.completion_first_row and x > popup.x0 and x + 1 < (state.completion_end_col orelse popup.x1) and y - state.completion_first_row < state.completion_visible_rows) {
+            const offset = if (isSlashPopupOpen(state)) state.slash_popup_vp.scroll_offset else if (isAtPopupOpen(state)) state.at_popup_vp.scroll_offset else if (isSlashArgPopupOpen(state)) state.slash_arg_vp.scroll_offset else return .none;
+            return .{ .complete = offset + (y - state.completion_first_row) };
+        }
+        return .none;
+    }
+    if (!state.queue.focused and !state.editing_queue) {
+        if (state.settings_rect.contains(x, y)) return .settings;
+        if (state.sidebar_rect.contains(x, y)) return .sidebar;
+    }
+    if (!state.queue.focused and state.composer.items.len == 0 and state.commands_rect.contains(x, y)) return .commands;
+    if (!state.queue.focused and state.composer_rect.contains(x, y)) {
+        return .composer;
+    }
+    if (state.metricsAt(row, col)) return .metrics;
+    const hit = hitForMousePos(state, row, col) orelse return .none;
+    if (hit.linkHitAt(x) != null or hit.fold_key != null or hit.review_turn != null) return .{ .transcript = hit };
+    return .none;
+}
+
+pub fn recomputeHoverAtLastMousePos(vx: *vaxis.Vaxis, state: *const TuiAppState) void {
+    const row = state.last_mouse_row orelse return;
+    const col = state.last_mouse_col orelse return;
+    vx.setMouseShape(switch (mouseTarget(state, row, col)) {
+        .none => .default,
+        .composer => .text,
+        .commands, .complete, .panel_tab, .setting, .picker, .settings, .sidebar, .metrics, .transcript => .pointer,
+    });
 }
 
 test "Wave 2a state: O(1) history ring wraps above max and StreamPacer compacts head" {
@@ -2897,13 +3801,13 @@ test "Wave 2a state: O(1) history ring wraps above max and StreamPacer compacts 
     defer gpa.free(big_chunk);
     @memset(big_chunk, 'x');
     try state.pacer.enqueueText(gpa, big_chunk);
-    // Step 1 (~1/3) stays at head=compact_threshold; Step 2 passes 50% and triggers mid-stream compaction (head -> 0).
-    try std.testing.expect(try state.pacer.stepDrain(gpa, &md));
+    // A paced burst advances by a fixed stride, compacting halfway through.
+    for (0..5) |_| try std.testing.expect(try state.pacer.stepDrain(gpa, &md, false));
     try std.testing.expect(state.pacer.text_head >= StreamPacer.compact_threshold);
-    try std.testing.expect(try state.pacer.stepDrain(gpa, &md));
+    try std.testing.expect(try state.pacer.stepDrain(gpa, &md, false));
     try std.testing.expectEqual(@as(usize, 0), state.pacer.text_head);
     try std.testing.expect(state.pacer.text_buf.items.len < big_chunk.len);
-    while (try state.pacer.stepDrain(gpa, &md)) {}
+    while (try state.pacer.stepDrain(gpa, &md, false)) {}
     try std.testing.expectEqual(@as(usize, 0), state.pacer.text_head);
 }
 
@@ -3023,4 +3927,59 @@ test "Wave 2a state: flushTimelinePrefsToDisk dirty on error, PendingQuestion >3
     try std.testing.expect(hitForMousePos(&state, 5, 1) == null);
     try std.testing.expect(hitForMousePos(&state, 5, 15) == null);
     try std.testing.expect(hitForMousePos(&state, 5, 5) != null);
+}
+
+test "frame pacing backs off only under sustained load and recovers without oscillation" {
+    var pacing = FramePacing{};
+    const ms = std.time.ns_per_ms;
+    for (0..2) |_| pacing.observe(19 * ms);
+    pacing.observe(11 * ms);
+    try std.testing.expectEqual(Layout.frame_interval_ns, pacing.interval());
+    for (0..3) |_| pacing.observe(15 * ms);
+    try std.testing.expectEqual(Layout.frame_interval_ns * 2, pacing.interval());
+    for (0..5) |_| pacing.observe(4 * ms);
+    try std.testing.expect(pacing.slow);
+    pacing.observe(4 * ms);
+    try std.testing.expect(!pacing.slow);
+}
+
+test "a burst drains at a steady rate in grapheme clusters with bounded catch-up time" {
+    const alloc = std.testing.allocator;
+    var pacer = StreamPacer{};
+    defer pacer.deinit(alloc);
+    var md = MarkdownStreamState.init();
+    defer md.deinit(alloc);
+    const graphemes = "a\u{301}👩‍💻";
+    try pacer.enqueueText(alloc, graphemes ++ "尾声");
+    try std.testing.expect(try pacer.stepDrain(alloc, &md, false));
+    try std.testing.expectEqualStrings(graphemes, md.line_buf.items);
+    try pacer.flushAll(alloc, &md);
+    try std.testing.expectEqualStrings(graphemes ++ "尾声", md.line_buf.items);
+    const burst: [960]u8 = @splat('a');
+    for ([_]bool{ false, true }) |slow| {
+        try md.flushPending(alloc);
+        try pacer.enqueueText(alloc, &burst);
+        var frames: usize = 0;
+        while (try pacer.stepDrain(alloc, &md, slow)) {
+            frames += 1;
+            try std.testing.expectEqual(frames * @as(usize, if (slow) 160 else 80), md.line_buf.items.len);
+        }
+        try std.testing.expectEqual(@as(usize, if (slow) 6 else 12), frames);
+        try std.testing.expectEqualStrings(&burst, md.line_buf.items);
+    }
+}
+
+test "appearance: disabling pacing drains buffered UTF-8 without dropping a chunk" {
+    const alloc = std.testing.allocator;
+    var state = TuiAppState.init(false);
+    defer state.deinit(alloc);
+    const text = "中文 token 你好，世界";
+    try state.pacer.enqueueText(alloc, text);
+    try std.testing.expect(try state.pacer.stepDrain(alloc, &state.md, false));
+    try std.testing.expect(state.pacer.hasPending());
+    state.panel.fieldPtr(.smooth_timeline).selected_opt = 1;
+    syncLocalStateFromPanelField(&state, .smooth_timeline);
+    try std.testing.expect(try state.pacer.stepDrain(alloc, &state.md, false));
+    try std.testing.expect(!state.pacer.hasPending());
+    try std.testing.expectEqualStrings(text, state.md.line_buf.items);
 }
