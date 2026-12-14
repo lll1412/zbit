@@ -27,7 +27,7 @@ ZBIT_UX_SNAPSHOT_DIR=$PWD/docs/ux/after zig build test -Doptimize=Debug --summar
 | M1 | WCAG contrast of 14 text tokens on canvas / input / selection / overlay surfaces, 6 named themes + `system` on 5 terminal backgrounds (616 pairs) | `UX metrics: contrast ...` | ratchet on pairs below 4.5:1 -> goal 0 |
 | M2 | Layout scan: 11 scenes (welcome, chat with CJK + emoji + table + code, `/` popup, `@` popup, settings, usage, status, help, timeline, approval, question) x 6 sizes (40..160 cols) x 2 languages | `UX metrics: layout scan ...` | ratchet per defect class (below) |
 | M3 | Streaming stability: composer/status row jumps, scrollback drift, whole-screen repaints, rows changed per frame while 80 chunks stream (CJK, wrapping, newlines) | `UX metrics: composer and status rows never move ...` | must stay 0 / 0 |
-| M4 | Key-presses for key tasks (section 5) | `UX metrics: key presses ...` | ratchet per task |
+| M4 | Key-presses for key tasks (section 5) | `UX metrics: key presses for key tasks` | executed through `input.handleKeyPress`; end state asserted; ratchet per task |
 
 M2 defect classes: `wide_glyph_at_edge` (double-width glyph clipped at the last column), `hint_without_verb`
 (popup/panel footer shows `Tab  Enter  Esc` without verbs), `label_cut_by_column` (label cut by `…` although a value
@@ -44,6 +44,20 @@ column sits right next to it), `approval_target_hidden` (the tail of the command
 | M2 `approval_target_hidden` | **12** (every size, both languages) |
 | M3 chrome jumps / scrollback drift | 0 / 0 at 40x24, 80x24, 120x40 (already good, now guarded) |
 
+### After the fixes
+
+| Metric | Before | After |
+| --- | --- | --- |
+| M1 pairs below 4.5:1 (of 616) | 49 (min 2.74) | **0** |
+| M2 `hint_without_verb` | 7 | **0** |
+| M2 `label_cut_by_column` | 14 | **0** |
+| M2 `approval_target_hidden` | 12 | **0** (tail required from 60 cols) |
+| M2 `wide_glyph_at_edge` | 0 | 0 |
+| M3 chrome jumps / scrollback drift | 0 / 0 | 0 / 0 |
+| Speed readout from a < 0.25 s sample | `~10000 tok/s` | `—` |
+
+Screens: `docs/ux/before/*.txt` vs `docs/ux/after/*.txt` (17 of 66 differ: slash, settings/usage, approval).
+
 ## 3. Findings, prioritized
 
 P1 = loses information or breaks a decision; P2 = degrades legibility/learnability; P3 = polish.
@@ -55,9 +69,9 @@ P1 = loses information or breaks a decision; P2 = degrades legibility/learnabili
 | U3 | P1 | **Selected rows and the search field fail contrast.** `fg_muted`, `fg_subtle_text`, `link`, `accent_alt` and code colours on `selection_bg` / `bg_input` fall to 2.74-4.4:1 in light/tokyonight/catppuccin/gruvbox/nord. | M1 | ux | done |
 | U4 | P2 | **Label column is a fixed 15 cols even when there is room.** `Reasoning toke…`, `Current settin…` at 80, 120 and 160 cols; `Compress conte…` at 40. | M2 | ux | done |
 | U5 | P2 | **Speed shown from near-zero samples.** After a tool-only turn the bar reads `~10000 tok/s` (reported by e2e). The number is meaningless below ~0.3 s of decode. | `docs/ux/before/*` and tmux capture | ux | done |
-| U6 | P2 | **Markdown paragraph hard-breaks a URL that would fit on the next line** (`URL: h` / `ttps://raw...`) while the user-message block moves it whole. | `docs/ux/before/chat.80x24.txt` | perf (`layout.zig`/`markdown.zig`) | reported |
-| U7 | P2 | Fold footer `… 182 more lines · Enter: show all` is cut to `Enter: sh` at 40 cols without an ellipsis. | tmux capture 40x24 | ux | todo |
-| U8 | P3 | Approval panel replaces the composer's top rule, question panel keeps it. | `approval.80x24.txt` vs `question.80x24.txt` | ux | todo |
+| U6 | P2 | **Markdown paragraph hard-breaks a URL that would fit on the next line** (`URL: h` / `ttps://raw...`) while the user-message block moves it whole. | `docs/ux/before/chat.80x24.txt` | perf (`layout.zig`/`markdown.zig`) | reported on the board |
+| U7 | P2 | Fold footer `… 182 more lines · Enter: show all` is cut to `Enter: sh` at 40 cols without an ellipsis. | tmux capture 40x24 | perf (`layout.zig` builds the row text) | reported, not fixed here |
+| U8 | P3 | Approval panel replaces the composer's top rule, question panel keeps it. | `approval.80x24.txt` vs `question.80x24.txt` | ux | wontfix: the modal's dimmed row sits there; shrinking the card would cost a target row |
 | U9 | P3 | Telemetry glyphs `» ◔ ↺` have no label at 40-80 cols (`tok/s` is the only word). Discoverability only; the Usage tab explains them. | `home`/`chat` snapshots | ux | wontfix |
 
 Checked and fine (no action): wide/emoji glyph clipping (M2 = 0), composer/status stability while streaming (M3 = 0),
@@ -78,11 +92,22 @@ Each row links a finding to its commit and the metric movement. Filled in as com
 
 ## 5. Key-press counts
 
-Filled in once `docs/tui_fsm.json` (fsm worker) is available; until then the table counts the shortest documented
-path from the code in `input.zig`.
+Measured by `UX metrics: key presses for key tasks`, which sends the keys through the real input handler at 100x30 and
+asserts the end state. Shortest path found by hand and checked against the command popup's filtering; the fsm worker's
+transition model (`src/tui/fsm.zig` on `feat/tui-fsm`) has no `docs/tui_fsm.json` yet, so these are not cross-checked
+against its BFS.
 
 | Task | Keys | Count |
 | --- | --- | --- |
+| Open settings | `Ctrl+P` | 1 |
+| Expand/collapse all tool and thinking details | `Ctrl+O` | 1 |
+| Open help | `/` `h` `Enter` | 3 |
+| Open status | `/` `s` `t` `Enter` | 4 |
+| Open usage & speed | `/` `c` `o` `n` `t` `Enter` (`/con` matches settings first) | 6 |
+| Close settings | `Ctrl+P` `Esc` | 2 |
+
+Observation, not changed: in the workbench `Ctrl+P` then `1`-`5` no longer switches tabs (only `6` -> timeline); the
+Usage page therefore costs six keys. `docs/DESIGN.md` §3.12 still describes the `1`-`5` tab keys.
 
 ## 6. Limits and hand-offs
 

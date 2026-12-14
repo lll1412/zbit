@@ -1,0 +1,24 @@
+ ◈ zbit / workspace
+
+  ┃  你好，请总结 README 👨‍👩‍👧‍👦 and
+  ┃  https://example.com/a/very/long/path/that/never/breaks/anywhere.html
+
+     ▌ 概览 Overview
+     zbit 是一个 高性能 的 coding agent，支持 flock 与 emoji 🚀🔥 混排；URL: h
+     ttps://raw.githubusercontent.com/lll1412/zbit/main/install.sh
+╭─ Commands ───────────────────────────────────────────────────────────── 1/19 ╮
+│ /compact            Compact context                                          │
+│ /config             Open settings                                     Ctrl+P │
+│ /context            Inspect speed, cache and context                         │
+│ /copy               Copy the latest reply                                    │
+│ /help               Show commands and shortcuts                              │
+│ /jobs               Manage background jobs                                   │
+│ /mcp                Show trusted MCP servers and cached tool co…             │
+│ /model              Switch model                                             │
+│ /new                Start a fresh session                                    │
+╰──────────────────────────────────────────────────────────────────────────────╯
+────────────────────────────────────────────────────────────────────────────────
+❯ /
+────────────────────────────────────────────────────────────────────────────────
+ Ask  · qwen-35b · Max
+ ↑↓ Select  Enter Open  Esc Close             »      — tok/s   ○ —       ↺ —

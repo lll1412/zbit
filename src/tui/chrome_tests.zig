@@ -2878,3 +2878,74 @@ test "speed readout ignores samples shorter than a quarter second" {
         try std.testing.expect(!(try h.screenHas("10000")));
     }
 }
+
+// ════════════════ UX metric: key presses for key tasks ════════════════
+
+const UxKey = struct { cp: u21, mods: vaxis.Key.Modifiers = .{} };
+
+fn uxText(comptime text: []const u8) [text.len]UxKey {
+    var out: [text.len]UxKey = undefined;
+    for (text, 0..) |c, i| out[i] = .{ .cp = c };
+    return out;
+}
+
+const UxTask = struct {
+    name: []const u8,
+    /// Shortest known path from the idle home screen of a session that has a transcript.
+    keys: []const UxKey,
+    /// Ratchet: lower when a faster path ships; never raise.
+    budget: usize,
+    done: *const fn (*Harness) bool,
+};
+
+const PanelTab = @FieldType(@FieldType(TuiAppState, "panel"), "tab");
+
+fn uxTabIs(comptime tab: PanelTab) *const fn (*Harness) bool {
+    return struct {
+        fn f(h: *Harness) bool {
+            return h.state.panel.open and h.state.panel.tab == tab;
+        }
+    }.f;
+}
+
+fn uxSettled(h: *Harness) bool {
+    return h.state.auto_scroll;
+}
+
+fn uxDetailsToggled(h: *Harness) bool {
+    return h.state.details_expanded;
+}
+
+fn uxPanelClosed(h: *Harness) bool {
+    return !h.state.panel.open and !h.state.popup_rect.active;
+}
+
+const ux_tasks = [_]UxTask{
+    .{ .name = "open settings", .keys = &.{.{ .cp = 'p', .mods = .{ .ctrl = true } }}, .budget = 1, .done = uxTabIs(.config) },
+    .{ .name = "open help via /help", .keys = &(uxText("/h") ++ [_]UxKey{.{ .cp = vaxis.Key.enter }}), .budget = 3, .done = uxTabIs(.help) },
+    .{ .name = "open usage via /context", .keys = &(uxText("/cont") ++ [_]UxKey{.{ .cp = vaxis.Key.enter }}), .budget = 6, .done = uxTabIs(.context) },
+    .{ .name = "open status via /status", .keys = &(uxText("/st") ++ [_]UxKey{.{ .cp = vaxis.Key.enter }}), .budget = 4, .done = uxTabIs(.status) },
+    .{ .name = "expand all tool/thinking details", .keys = &.{.{ .cp = 'o', .mods = .{ .ctrl = true } }}, .budget = 1, .done = uxDetailsToggled },
+    .{ .name = "close the settings panel", .keys = &.{ .{ .cp = 'p', .mods = .{ .ctrl = true } }, .{ .cp = vaxis.Key.escape } }, .budget = 2, .done = uxPanelClosed },
+};
+
+test "UX metrics: key presses for key tasks" {
+    const gpa = std.testing.allocator;
+    var total: usize = 0;
+    for (ux_tasks) |task| {
+        var h = try Harness.init(gpa, std.testing.io, 100, 30);
+        defer h.deinit();
+        uxSetLang(&h, true);
+        try uxSetup(&h, .chat);
+        try h.render();
+        for (task.keys) |k| {
+            try press(&h, .{ .codepoint = k.cp, .mods = k.mods });
+            try h.render();
+        }
+        std.debug.print("UX-KEYS {s}: {d} keys (budget {d}) done={}\n", .{ task.name, task.keys.len, task.budget, task.done(&h) });
+        try std.testing.expect(task.done(&h));
+        try std.testing.expect(task.keys.len <= task.budget);
+        total += task.keys.len;
+    }
+    std.debug.print("UX-KEYS total={d} over {d} tasks\n", .{ total, ux_tasks.len });
+}
