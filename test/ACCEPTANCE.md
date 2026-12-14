@@ -57,6 +57,7 @@ python3 -B test/soak.py zig-out/bin/zbit --sessions 20 --turns 10
 | 回退与恢复分支 | 注入实际写入调用失败、日志不可写或分配失败，核对代际、消息、提示词所有权。关闭并重新加载日志后可重试 | [agent](../src/agent.zig) 的 `rewind transaction` 和 `restoreBranchToSeq` |
 | 子会话归属 | 移出子目录的日志也不能按根会话修复。子进程和孙任务未结束时拒绝切换，切换后丢弃旧回执 | session_cli `child_wal`、agent `PR2 pre-loop` 和 `PR2 terminal loop` |
 | 入队、完成与切换 | 已接收的命令不会跨会话。终态事件在命令释放状态锁后才可见 | serve 的 `Session integrity`、agent 的 `session dispatch` |
+| 单会话任务上限 | 保留全部活动任务和最近完成的 64 条。过期 ID 无法命中，持有旧输出的读取者可完成操作，切换会话不复用 ID | [session_rpc](session_rpc.py) 的 `single_session`、[tools](../src/tools.zig) 的 `completed job history` |
 | 任务、扩展状态与重试 | 切换后无旧回答、旧订阅或任务残留，失败切换保留状态。终态耗时固定 | [session_rpc](session_rpc.py)、tools |
 | 流式历史与去重 | 回放按序并有上限。过期游标要求同步，已过期操作不会静默重做 | serve 的 `Session integrity`，Linux CI 另跑 [soak](soak.py) |
 

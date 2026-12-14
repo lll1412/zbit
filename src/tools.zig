@@ -451,6 +451,8 @@ pub fn subagentToolDefsForTier(tier: SubagentToolTier) []const ExternalToolDef {
 }
 
 pub const ManagedJob = struct {
+    /// Borrowed until all drain/reap tasks return. The manager joins them before teardown.
+    manager: *JobManager,
     id_num: u64,
     label: []u8,
     command: []u8,
@@ -482,12 +484,13 @@ pub const ManagedJob = struct {
 
     // Called under mutex by the reaper and both drainers. A surviving pipe writer
     // still belongs to this session even after the shell itself has exited.
-    fn notifyProgressLocked(self: *ManagedJob) void {
-        if (self.isCompleteUnlocked()) {
-            self.finished_ms = nowMonotonicMs(self.io);
-            self.running.store(false, .release);
-        }
+    fn notifyProgressAndUnlock(self: *ManagedJob) void {
+        const finished = self.isCompleteUnlocked();
+        if (finished) self.finished_ms = nowMonotonicMs(self.io);
         self.state_cond.broadcast(self.io);
+        self.mutex.unlock(self.io);
+        // Readers lock the manager before a job. Never take those locks in reverse.
+        if (finished) self.manager.finishJob(self);
     }
 
     // The manager keeps a reference through join. A caller leaving the manager
@@ -507,9 +510,14 @@ pub const ManagedJob = struct {
 };
 
 pub const JobManager = struct {
+    const completed_limit = 64;
+
     l0: std.mem.Allocator,
     io: std.Io,
     jobs: std.ArrayList(*ManagedJob) = .empty,
+    // Non-owning FIFO in completion order. The jobs list retains its display order.
+    completed: [completed_limit]?*ManagedJob = @splat(null),
+    completed_next: usize = 0,
     next_job_id: u64 = 1,
     guard_mode: GuardMode = .observe,
     default_idle_timeout_ms: u64 = 30_000,
@@ -598,6 +606,35 @@ pub const JobManager = struct {
         self.blobs = blobs;
     }
 
+    // Completion and publication can race for a short-lived command. Whichever
+    // runs second records the job exactly once under state_mutex.
+    fn finishJob(self: *JobManager, job: *ManagedJob) void {
+        self.state_mutex.lockUncancelable(self.io);
+        job.running.store(false, .release);
+        const expired = if (std.mem.indexOfScalar(*ManagedJob, self.jobs.items, job) != null)
+            self.rememberFinishedLocked(job)
+        else
+            null;
+        self.state_mutex.unlock(self.io);
+        self.releaseExpired(expired);
+    }
+
+    fn rememberFinishedLocked(self: *JobManager, job: *ManagedJob) ?*ManagedJob {
+        const expired = self.completed[self.completed_next];
+        self.completed[self.completed_next] = job;
+        self.completed_next = (self.completed_next + 1) % completed_limit;
+        const oldest = expired orelse return null;
+        const index = std.mem.indexOfScalar(*ManagedJob, self.jobs.items, oldest).?;
+        return self.jobs.orderedRemove(index);
+    }
+
+    fn releaseExpired(self: *JobManager, expired: ?*ManagedJob) void {
+        // Only join older jobs, outside both locks. Waiters retain their own references.
+        const job = expired orelse return;
+        joinJobOnce(self.io, job);
+        job.release();
+    }
+
     pub fn clearSessionTracking(self: *JobManager) void {
         self.resetTracking(false);
     }
@@ -611,6 +648,8 @@ pub const JobManager = struct {
         // Keep next_job_id monotonic so a stale kill request cannot hit a new job.
         var detached = self.jobs;
         self.jobs = .empty;
+        self.completed = @splat(null);
+        self.completed_next = 0;
 
         var fs_it = self.file_states.iterator();
         while (fs_it.next()) |e| self.l0.free(e.key_ptr.*);
@@ -2349,8 +2388,7 @@ fn drainPipeTask(job: *ManagedJob, file_opt: ?std.Io.File, is_stderr: bool) void
         } else {
             job.stdout_done = true;
         }
-        job.notifyProgressLocked();
-        job.mutex.unlock(job.io);
+        job.notifyProgressAndUnlock();
     }
     const file = file_opt orelse return;
     var buf: [4096]u8 = undefined;
@@ -2373,8 +2411,7 @@ fn reapChildTask(job: *ManagedJob) void {
         else => job.term_signal = true,
     };
     job.reaped = true;
-    job.notifyProgressLocked();
-    job.mutex.unlock(job.io);
+    job.notifyProgressAndUnlock();
 }
 
 fn sampleProcCpuTicks(io: std.Io, pid: std.posix.pid_t) ?u64 {
@@ -2559,6 +2596,7 @@ fn executeBash(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
     owned_child.stderr = null;
 
     job.* = .{
+        .manager = self.jobs,
         .id_num = jnum,
         .label = label,
         .command = cmd_copy,
@@ -2596,14 +2634,16 @@ fn executeBash(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
     try job.drain_group.concurrent(self.io, reapChildTask, .{job});
     reap_started = true;
 
-    {
+    const expired = blk: {
         self.jobs.state_mutex.lockUncancelable(self.io);
         defer self.jobs.state_mutex.unlock(self.io);
         try self.jobs.jobs.ensureUnusedCapacity(self.jobs.l0, 1);
         self.jobs.jobs.appendAssumeCapacity(job.retain());
         job_owned_by_list = true;
-    }
+        break :blk if (job.running.load(.acquire)) null else self.jobs.rememberFinishedLocked(job);
+    };
     defer job.release();
+    self.jobs.releaseExpired(expired);
     bindSlotJob(self, slot, job);
 
     // If cancellation arrived during spawn/setup, immediately cascade-kill -pgid before waiting.

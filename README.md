@@ -61,6 +61,8 @@ Use `zbit run --no-save` for a fresh disposable turn. Using `--no-save` interact
 
 Wait for `done` before switching. Finish or stop active background jobs and delegated work, including work in child sessions. Successful `session/new` and `session/resume` invalidate previous subscriptions and clear transient state, completed jobs and retry receipts. Refresh the transcript and subscribe again. A failed switch keeps the active session.
 
+Each session keeps all live jobs and the 64 most recently completed jobs. A job counts as complete after the process exits and both output streams drain. Expired job IDs are no longer available to `job` or `jobs/list`. Job IDs continue increasing across session switches.
+
 Event replay and retry responses each retain at most 4,096 entries or 8 MiB of payload. For an expired event cursor (`-32010`), call `initialize`, refresh `session/messages` and resubscribe from `snapshot_at_seq`. Use unique `client_op_id` values. An expired response or an exhausted 65,536-ID session budget returns `-32012`. Check the result before sending another request. The limits apply to transient RPC data. The conversation remains in its WAL.
 
 ## Architecture (`src/`)
