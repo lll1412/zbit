@@ -1471,8 +1471,10 @@ pub const Session = struct {
             compact_prompt_est;
         const actual_completion = if (stats.usage.completion_tokens > 0)
             stats.usage.completion_tokens
+        else if (collector.cur_output_bytes > 0)
+            @max(@as(u64, 1), @as(u64, (collector.cur_output_bytes + 3) / 4))
         else
-            @as(u64, estimateTokens(collector.text.items));
+            0;
         settleSharedBudget(
             self,
             &budget_res_opt,
@@ -7398,7 +7400,7 @@ fn runModelStep(
         out_stats.usage.prompt_estimated = true;
     }
     if (out_stats.usage.completion_tokens == 0) {
-        const total_out_bytes = step_ctx.text.items.len + step_ctx.reasoning_bytes;
+        const total_out_bytes = @max(step_ctx.text.items.len + step_ctx.reasoning_bytes, step_ctx.cur_output_bytes);
         if (total_out_bytes > 0) {
             out_stats.usage.completion_tokens = (total_out_bytes + (bytes_per_token - 1)) / bytes_per_token;
             out_stats.usage.completion_estimated = true;
@@ -9199,9 +9201,11 @@ const StepCollector = struct {
                 }
             },
             .attempt_discarded => |ad| {
-                self.discarded_attempts += 1;
-                self.discarded_output_bytes += self.cur_output_bytes;
-                self.cur_output_bytes = 0;
+                if (ad.reason != .truncated_length) {
+                    self.discarded_attempts += 1;
+                    self.discarded_output_bytes += self.cur_output_bytes;
+                    self.cur_output_bytes = 0;
+                }
                 self.text.clearRetainingCapacity();
                 for (self.calls.items) |*tc| tc.args.deinit(self.l2);
                 self.calls.clearRetainingCapacity();
@@ -9245,10 +9249,12 @@ const CompactCollector = struct {
             .tool_args => |ta| {
                 self.cur_output_bytes += ta.chunk.len;
             },
-            .attempt_discarded => {
-                self.discarded_attempts += 1;
-                self.discarded_output_bytes += self.cur_output_bytes;
-                self.cur_output_bytes = 0;
+            .attempt_discarded => |ad| {
+                if (ad.reason != .truncated_length) {
+                    self.discarded_attempts += 1;
+                    self.discarded_output_bytes += self.cur_output_bytes;
+                    self.cur_output_bytes = 0;
+                }
                 self.text.clearRetainingCapacity();
                 self.tool_call_count = 0;
             },
@@ -16293,4 +16299,73 @@ test "PR1 BudgetLedger rejects unaffordable estimates and settles discarded retr
 
     // Must exceed final attempt's 100 + 5 = 105 because discarded attempt is also accounted for!
     try std.testing.expect(mgr.shared.budget.spent_tokens > 105);
+
+    // 3. Final response with finish_reason="length" emits .attempt_discarded(.truncated_length)
+    // and must settle exact 100 + 5 = 105 tokens ONCE (never double-counted).
+    {
+        const TruncLengthServer = struct {
+            io: std.Io,
+            gpa: std.mem.Allocator,
+            server: std.Io.net.Server,
+
+            fn serveTask(s: *@This()) void {
+                s.serve() catch {};
+            }
+
+            fn serve(s: *@This()) !void {
+                const stream = try s.server.accept(s.io);
+                defer stream.close(s.io);
+                var rbuf: [4096]u8 = undefined;
+                var r = stream.reader(s.io, &rbuf);
+                var wbuf: [4096]u8 = undefined;
+                var w = stream.writer(s.io, &wbuf);
+                var clen: usize = 0;
+                while (try r.interface.takeDelimiter('\n')) |raw| {
+                    const line = std.mem.trimEnd(u8, raw, "\r");
+                    if (line.len == 0) break;
+                    if (std.ascii.startsWithIgnoreCase(line, "Content-Length:")) {
+                        clen = std.fmt.parseInt(usize, std.mem.trim(u8, line["Content-Length:".len..], " \t"), 10) catch 0;
+                    }
+                }
+                if (clen > 0) {
+                    const body = try s.gpa.alloc(u8, clen);
+                    defer s.gpa.free(body);
+                    _ = try r.interface.readSliceAll(body);
+                }
+                const sse =
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"cut_off\"}}]}\n\n" ++
+                    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":5}}\n\n" ++
+                    "data: [DONE]\n\n";
+                try w.interface.print(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                    .{ sse.len, sse },
+                );
+                try w.interface.flush();
+            }
+        };
+
+        const addr_t = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        var srv_t = try addr_t.listen(io, .{ .reuse_address = true });
+        defer srv_t.deinit(io);
+        const ep_t = try gpa.print("http://127.0.0.1:{d}/v1", .{srv_t.socket.address.getPort()});
+        defer gpa.free(ep_t);
+
+        var mock_t: TruncLengthServer = .{ .io = io, .gpa = gpa, .server = srv_t };
+        var srv_grp_t: std.Io.Group = .init;
+        try srv_grp_t.concurrent(io, TruncLengthServer.serveTask, .{&mock_t});
+
+        const mgr_t = try SessionManager.create(&allocs, io, .{ .budget_limit_tokens = 100_000 });
+        defer mgr_t.deinit();
+        const entry_t = try mgr_t.createRootSession("trunc_budget", .{
+            .cwd = tmp_abs,
+            .endpoint_url = ep_t,
+            .model = "mock-model",
+        }, &ext, &reg);
+        try entry_t.session.pushCommand(.{ .send_turn = .{ .client_op_id = "op_tr", .prompt = "trunc" } });
+        try entry_t.session.pushCommand(.close);
+        try entry_t.session.run();
+        try srv_grp_t.await(io);
+
+        try std.testing.expectEqual(@as(u64, 105), mgr_t.shared.budget.spent_tokens);
+    }
 }
