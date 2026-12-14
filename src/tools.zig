@@ -759,6 +759,122 @@ pub fn spawnSandboxedShell(
     return spawnSandboxedShellImpl(io, alloc, policy, command, cwd_path, env_map, opts);
 }
 
+pub const BashSandboxRequest = struct {
+    /// owned_transfer command string (empty slice if omitted or empty).
+    command: []const u8 = "",
+    has_command: bool = false,
+    sandbox_unrestricted: bool = false,
+    /// owned_transfer validated absolute extra write roots (`&.{}` if omitted or invalid).
+    extra_write_roots: []const []const u8 = &.{},
+    invalid_extra_roots: bool = false,
+};
+
+pub const BashSandboxPrefixStyle = enum {
+    preview_multiline,
+    summary_inline,
+};
+
+/// Parses `bash` tool JSON arguments for command and sandbox escalation fields (`sandbox_unrestricted`, `extra_write_roots`).
+/// `args_json` is `borrowed_in_cb`. Returned `BashSandboxRequest` owns `command` and `extra_write_roots`
+/// (`owned_transfer`); caller MUST release them via `freeBashSandboxRequest`.
+pub fn parseBashSandboxRequest(alloc: std.mem.Allocator, args_json: []const u8) !BashSandboxRequest {
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, args_json, .{ .ignore_unknown_fields = true }) catch return .{};
+    defer parsed.deinit();
+    if (parsed.value != .object) return .{};
+    const obj = parsed.value.object;
+
+    var out: BashSandboxRequest = .{};
+    errdefer freeBashSandboxRequest(alloc, out);
+
+    if (obj.get("command")) |cv| {
+        if (cv == .string) {
+            out.command = try alloc.dupe(u8, cv.string);
+            out.has_command = true;
+        }
+    }
+    if (obj.get("sandbox_unrestricted")) |uv| {
+        if (uv == .bool) out.sandbox_unrestricted = uv.bool;
+    }
+    if (obj.get("extra_write_roots")) |rv| {
+        if (rv != .array or rv.array.items.len > sandbox_max_extra_roots) {
+            out.invalid_extra_roots = true;
+            return out;
+        }
+        var roots: std.ArrayList([]const u8) = .empty;
+        errdefer {
+            for (roots.items) |r| alloc.free(r);
+            roots.deinit(alloc);
+        }
+        for (rv.array.items) |item| {
+            if (item != .string or !isValidSandboxPath(item.string)) {
+                out.invalid_extra_roots = true;
+                for (roots.items) |r| alloc.free(r);
+                roots.deinit(alloc);
+                return out;
+            }
+            try roots.append(alloc, try alloc.dupe(u8, item.string));
+        }
+        out.extra_write_roots = try roots.toOwnedSlice(alloc);
+    }
+    return out;
+}
+
+/// Releases slices owned by `req` (`owned_transfer` from `parseBashSandboxRequest`).
+pub fn freeBashSandboxRequest(alloc: std.mem.Allocator, req: BashSandboxRequest) void {
+    if (req.command.len > 0) alloc.free(req.command);
+    for (req.extra_write_roots) |r| alloc.free(r);
+    if (req.extra_write_roots.len > 0) alloc.free(req.extra_write_roots);
+}
+
+fn writeJoinedRoots(writer: *std.Io.Writer, roots: []const []const u8) !void {
+    for (roots, 0..) |root, idx| {
+        if (idx > 0) try writer.writeAll(", ");
+        try writer.writeAll(root);
+    }
+}
+
+/// Writes the sandbox escalation prefix (if any) for `req` into `writer`.
+/// `writer` and `req` slices are `borrowed_in_cb`.
+pub fn formatBashSandboxPrefix(
+    writer: *std.Io.Writer,
+    req: BashSandboxRequest,
+    style: BashSandboxPrefixStyle,
+) !void {
+    if (req.sandbox_unrestricted) {
+        try writer.writeAll(switch (style) {
+            .preview_multiline => "[sandbox_unrestricted: true]\n",
+            .summary_inline => "[sandbox_unrestricted] ",
+        });
+        return;
+    }
+    if (req.extra_write_roots.len > 0) {
+        try writer.writeAll("[extra_write_roots: ");
+        try writeJoinedRoots(writer, req.extra_write_roots);
+        try writer.writeAll(switch (style) {
+            .preview_multiline => "]\n",
+            .summary_inline => "] ",
+        });
+        return;
+    }
+    if (req.invalid_extra_roots) {
+        try writer.writeAll(switch (style) {
+            .preview_multiline => "[extra_write_roots: <invalid>]\n",
+            .summary_inline => "[extra_write_roots: <invalid>] ",
+        });
+    }
+}
+
+/// Formats a human-readable escalation reason listing requested `extra_write_roots`.
+/// `roots` is `borrowed_in_cb`; returned slice is `owned_transfer` (caller frees with `alloc`).
+pub fn formatExtraWriteRootsReason(alloc: std.mem.Allocator, roots: []const []const u8) ![]u8 {
+    var w: std.Io.Writer.Allocating = .init(alloc);
+    errdefer w.deinit();
+    try w.writer.writeAll("bash requested extra_write_roots: [");
+    try writeJoinedRoots(&w.writer, roots);
+    try w.writer.writeByte(']');
+    return w.toOwnedSlice();
+}
+
 /// Early entry point for `zbit --internal-sandbox` (Linux Landlock launcher).
 /// On success replaces the current process image via `execve` and never returns;
 /// on failure reports diagnostics over `--err-fd` (if supplied) or stderr and returns exit code 125.
@@ -960,36 +1076,15 @@ pub fn buildApprovalPreviewJson(io: std.Io, alloc: std.mem.Allocator, tool_name:
 
 /// `alloc` is a scratch arena (L2/L3 style); nothing is freed individually.
 fn buildApprovalPreviewScratch(io: std.Io, alloc: std.mem.Allocator, tool_name: []const u8, args_json: []const u8) !?[]u8 {
-    const parsed = std.json.parseFromSlice(std.json.Value, alloc, args_json, .{}) catch return null;
-    defer parsed.deinit();
-    if (parsed.value != .object) return null;
-    const obj = parsed.value.object;
-
     if (std.mem.eql(u8, tool_name, "bash")) {
-        const cmd = getOptStr(obj, "command") orelse return null;
-        const unrestricted = getOptBool(obj, "sandbox_unrestricted") orelse false;
-        const roots_arr: ?[]const std.json.Value = if (obj.get("extra_write_roots")) |rv|
-            (if (rv == .array and rv.array.items.len > 0) rv.array.items else null)
-        else
-            null;
+        const req = try parseBashSandboxRequest(alloc, args_json);
+        defer freeBashSandboxRequest(alloc, req);
+        if (!req.has_command) return null;
 
         var full_w: std.Io.Writer.Allocating = .init(alloc);
-        errdefer full_w.deinit();
-        if (unrestricted) {
-            try full_w.writer.writeAll("[sandbox_unrestricted: true]\n");
-        } else if (roots_arr) |items| {
-            try full_w.writer.writeAll("[extra_write_roots: ");
-            for (items, 0..) |it, idx| {
-                if (idx > 0) try full_w.writer.writeAll(", ");
-                if (it == .string) {
-                    try full_w.writer.writeAll(it.string);
-                } else {
-                    try full_w.writer.writeAll("<invalid>");
-                }
-            }
-            try full_w.writer.writeAll("]\n");
-        }
-        try full_w.writer.writeAll(cmd);
+        defer full_w.deinit();
+        try formatBashSandboxPrefix(&full_w.writer, req, .preview_multiline);
+        try full_w.writer.writeAll(req.command);
         const display_cmd = full_w.written();
 
         // Same 400-line cap as diffs.
@@ -1010,16 +1105,12 @@ fn buildApprovalPreviewScratch(io: std.Io, alloc: std.mem.Allocator, tool_name: 
         errdefer w.deinit();
         try w.writer.writeAll("{\"kind\":\"command\",\"text\":");
         try std.json.Stringify.encodeJsonString(display_cmd[0..end], .{}, &w.writer);
-        if (unrestricted) try w.writer.writeAll(",\"sandbox_unrestricted\":true");
-        if (roots_arr) |items| {
+        if (req.sandbox_unrestricted) try w.writer.writeAll(",\"sandbox_unrestricted\":true");
+        if (req.extra_write_roots.len > 0) {
             try w.writer.writeAll(",\"extra_write_roots\":[");
-            for (items, 0..) |it, idx| {
+            for (req.extra_write_roots, 0..) |root, idx| {
                 if (idx > 0) try w.writer.writeByte(',');
-                if (it == .string) {
-                    try std.json.Stringify.encodeJsonString(it.string, .{}, &w.writer);
-                } else {
-                    try w.writer.writeAll("null");
-                }
+                try std.json.Stringify.encodeJsonString(root, .{}, &w.writer);
             }
             try w.writer.writeByte(']');
         }
@@ -1027,6 +1118,11 @@ fn buildApprovalPreviewScratch(io: std.Io, alloc: std.mem.Allocator, tool_name: 
         try w.writer.writeByte('}');
         return try w.toOwnedSlice();
     }
+
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, args_json, .{}) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const obj = parsed.value.object;
 
     const is_edit = std.mem.eql(u8, tool_name, "edit");
     const is_write = std.mem.eql(u8, tool_name, "write");
@@ -1668,7 +1764,9 @@ fn executeGrep(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
     return makeOk(self.l2, slot, call, try out.toOwnedSlice());
 }
 
-fn detectUnsafeBashPattern(cmd: []const u8) ?[]const u8 {
+/// Hang and self-termination guard for shell commands (e.g. `pgrep -f`, unbounded `tail -f`,
+/// `while true; ... sleep`). This is purely an availability/liveness guard, NOT a security sandbox.
+fn detectHangingCommandPattern(cmd: []const u8) ?[]const u8 {
     if (std.mem.indexOf(u8, cmd, "pgrep -f") != null or std.mem.indexOf(u8, cmd, "pkill -f") != null) {
         return "Self-matching `pgrep -f` / `pkill -f` can hang or match parent shell; use `job` or exact pid.";
     }
@@ -1800,7 +1898,7 @@ fn executeBash(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
     const idle_ms: u64 = if (getOptInt(obj, "idle_timeout_ms")) |v| @intCast(@max(50, v)) else self.jobs.default_idle_timeout_ms;
 
     var guard_note: []const u8 = "";
-    if (detectUnsafeBashPattern(command)) |warn| {
+    if (detectHangingCommandPattern(command)) |warn| {
         self.jobs.guard_warnings += 1;
         if (self.jobs.guard_mode == .enforce) {
             return makeError(self.l2, slot, call, "[TOOL_DENIED code=COMMAND_GUARD source=tools] {s}", .{warn});
@@ -2068,18 +2166,7 @@ fn waitForJobOrTimeout(
         return r;
     }
     if (code != 0) {
-        const hint: []const u8 = if (sandbox_restricted) |sb_scope| blk: {
-            if (std.mem.indexOf(u8, text, "Permission denied") != null or
-                std.mem.indexOf(u8, text, "Operation not permitted") != null or
-                std.mem.indexOf(u8, text, "Read-only file system") != null)
-            {
-                break :blk try self.l2.print(
-                    "\n[sandbox_hint] Blocked by OS sandbox (scope={s}). If writing outside the workspace is intended, retry with extra_write_roots or sandbox_unrestricted to request one-shot approval.",
-                    .{@tagName(sb_scope)},
-                );
-            }
-            break :blk "";
-        } else "";
+        const hint = try formatSandboxDenialHint(self.l2, sandbox_restricted, text);
         return .{
             .slot = slot,
             .call_id = try self.l2.dupe(u8, call.call_id),
@@ -2675,7 +2762,62 @@ test "approval preview is computed in memory without writing; bash shows full co
     try std.testing.expect((try buildApprovalPreviewJson(io, gpa, "edit", "not json")) == null);
 }
 
+test "parseBashSandboxRequest and shared prefix/reason/hint formatters" {
+    const gpa = std.testing.allocator;
+
+    const req = try parseBashSandboxRequest(gpa, "{\"command\":\"rm -f x\",\"sandbox_unrestricted\":false,\"extra_write_roots\":[\"/tmp/a\",\"/var/tmp/b\"]}");
+    defer freeBashSandboxRequest(gpa, req);
+    try std.testing.expect(req.has_command);
+    try std.testing.expectEqualStrings("rm -f x", req.command);
+    try std.testing.expect(!req.sandbox_unrestricted);
+    try std.testing.expect(!req.invalid_extra_roots);
+    try std.testing.expectEqual(@as(usize, 2), req.extra_write_roots.len);
+
+    var w_prev: std.Io.Writer.Allocating = .init(gpa);
+    defer w_prev.deinit();
+    try formatBashSandboxPrefix(&w_prev.writer, req, .preview_multiline);
+    try std.testing.expectEqualStrings("[extra_write_roots: /tmp/a, /var/tmp/b]\n", w_prev.written());
+
+    var w_sum: std.Io.Writer.Allocating = .init(gpa);
+    defer w_sum.deinit();
+    try formatBashSandboxPrefix(&w_sum.writer, req, .summary_inline);
+    try std.testing.expectEqualStrings("[extra_write_roots: /tmp/a, /var/tmp/b] ", w_sum.written());
+
+    const reason = try formatExtraWriteRootsReason(gpa, req.extra_write_roots);
+    defer gpa.free(reason);
+    try std.testing.expectEqualStrings("bash requested extra_write_roots: [/tmp/a, /var/tmp/b]", reason);
+
+    const bad_req = try parseBashSandboxRequest(gpa, "{\"command\":\"echo x\",\"extra_write_roots\":[\"/ok\",\"relative/bad\"]}");
+    defer freeBashSandboxRequest(gpa, bad_req);
+    try std.testing.expect(bad_req.has_command);
+    try std.testing.expect(bad_req.invalid_extra_roots);
+    try std.testing.expectEqual(@as(usize, 0), bad_req.extra_write_roots.len);
+
+    const hint = try formatSandboxDenialHint(gpa, .workspace_write, "sh: /tmp/x: Permission denied");
+    defer gpa.free(hint);
+    try std.testing.expect(std.mem.indexOf(u8, hint, "[sandbox_hint] Blocked by OS sandbox (scope=workspace_write)") != null);
+    try std.testing.expectEqualStrings("", try formatSandboxDenialHint(gpa, null, "Permission denied"));
+}
+
 // ── Cross-Platform OS Sandbox Engine Implementation (§ 2 private) ──
+
+fn formatSandboxDenialHint(
+    alloc: std.mem.Allocator,
+    sandbox_restricted: ?SandboxScope,
+    output_text: []const u8,
+) ![]const u8 {
+    const sb_scope = sandbox_restricted orelse return "";
+    if (std.mem.indexOf(u8, output_text, "Permission denied") != null or
+        std.mem.indexOf(u8, output_text, "Operation not permitted") != null or
+        std.mem.indexOf(u8, output_text, "Read-only file system") != null)
+    {
+        return try alloc.print(
+            "\n[sandbox_hint] Blocked by OS sandbox (scope={s}). If writing outside the workspace is intended, retry with extra_write_roots or sandbox_unrestricted to request one-shot approval.",
+            .{@tagName(sb_scope)},
+        );
+    }
+    return "";
+}
 
 const sandbox_max_path_bytes: usize = 4096;
 const sandbox_max_extra_roots: usize = 128;

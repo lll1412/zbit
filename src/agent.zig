@@ -5160,64 +5160,6 @@ fn ensureSessionSandboxDirs(self: *Session) ?tools.SandboxDirs {
     return self.jobs.ensureSandboxDirs(base_parent, label) catch null;
 }
 
-const ParsedBashRequest = struct {
-    command: []const u8 = "",
-    sandbox_unrestricted: bool = false,
-    extra_write_roots: []const []const u8 = &.{},
-    invalid_extra_roots: bool = false,
-};
-
-fn isValidExtraWriteRoot(p: []const u8) bool {
-    if (p.len == 0 or p.len > 4096 or p[0] != '/') return false;
-    for (p) |c| {
-        if (c == 0 or c == '\r' or c == '\n') return false;
-    }
-    return true;
-}
-
-fn parseBashSandboxRequest(alloc: std.mem.Allocator, args_json: []const u8) !ParsedBashRequest {
-    const parsed = std.json.parseFromSlice(std.json.Value, alloc, args_json, .{ .ignore_unknown_fields = true }) catch return .{};
-    defer parsed.deinit();
-    if (parsed.value != .object) return .{};
-    const obj = parsed.value.object;
-
-    var out: ParsedBashRequest = .{};
-    if (obj.get("command")) |cv| {
-        if (cv == .string) out.command = try alloc.dupe(u8, cv.string);
-    }
-    if (obj.get("sandbox_unrestricted")) |uv| {
-        if (uv == .bool) out.sandbox_unrestricted = uv.bool;
-    }
-    if (obj.get("extra_write_roots")) |rv| {
-        if (rv != .array) {
-            out.invalid_extra_roots = true;
-            return out;
-        }
-        var roots: std.ArrayList([]const u8) = .empty;
-        errdefer {
-            for (roots.items) |r| alloc.free(r);
-            roots.deinit(alloc);
-        }
-        for (rv.array.items) |item| {
-            if (item != .string or !isValidExtraWriteRoot(item.string)) {
-                out.invalid_extra_roots = true;
-                for (roots.items) |r| alloc.free(r);
-                roots.deinit(alloc);
-                return out;
-            }
-            try roots.append(alloc, try alloc.dupe(u8, item.string));
-        }
-        out.extra_write_roots = try roots.toOwnedSlice(alloc);
-    }
-    return out;
-}
-
-fn freeParsedBashRequest(alloc: std.mem.Allocator, req: ParsedBashRequest) void {
-    if (req.command.len > 0) alloc.free(req.command);
-    for (req.extra_write_roots) |r| alloc.free(r);
-    if (req.extra_write_roots.len > 0) alloc.free(req.extra_write_roots);
-}
-
 const BashDecision = struct {
     outcome: PermissionOutcome,
     reason: []const u8 = "",
@@ -5234,18 +5176,6 @@ const BashPlan = union(enum) {
     decision: BashDecision,
 };
 
-fn formatExtraWriteRootsReason(alloc: std.mem.Allocator, roots: []const []const u8) ![]u8 {
-    var w: std.Io.Writer.Allocating = .init(alloc);
-    errdefer w.deinit();
-    try w.writer.writeAll("bash requested extra_write_roots: [");
-    for (roots, 0..) |root, idx| {
-        if (idx > 0) try w.writer.writeAll(", ");
-        try w.writer.writeAll(root);
-    }
-    try w.writer.writeByte(']');
-    return w.toOwnedSlice();
-}
-
 fn planBashExecution(
     self: *Session,
     alloc: std.mem.Allocator,
@@ -5253,20 +5183,21 @@ fn planBashExecution(
     hook_ask_reason: ?[]const u8,
 ) !BashPlan {
     const snap = getSafetyPolicySnapshot(self);
-    const req = try parseBashSandboxRequest(alloc, args_json);
-    errdefer freeParsedBashRequest(alloc, req);
+    const req = try tools.parseBashSandboxRequest(alloc, args_json);
+    errdefer tools.freeBashSandboxRequest(alloc, req);
 
     if (req.invalid_extra_roots) {
-        freeParsedBashRequest(alloc, req);
+        tools.freeBashSandboxRequest(alloc, req);
         return .{ .reject = "[SANDBOX_ERROR code=INVALID_POLICY] extra_write_roots must be an array of valid absolute paths." };
     }
 
-    const base_scope: tools.SandboxScope = if (snap.sandbox == .read_only)
-        .read_only
-    else if (snap.perm == .full_access or snap.sandbox == .full)
-        .unrestricted
-    else
-        .workspace_write;
+    // Orthogonal policy model (docs/SANDBOX_MCP_DESIGN.md § 3.5):
+    // `base_scope` is governed strictly by `snap.sandbox`; `permission_mode` only controls prompt behavior.
+    const base_scope: tools.SandboxScope = switch (snap.sandbox) {
+        .read_only => .read_only,
+        .full => .unrestricted,
+        .workspace_write => .workspace_write,
+    };
 
     const eff_enforcement = toToolsEnforcement(snap.enforcement);
     var target_scope = base_scope;
@@ -5288,7 +5219,7 @@ fn planBashExecution(
         const cap = probeEffectiveSandboxCapability(self);
         if (!cap.available) {
             if (eff_enforcement == .strict) {
-                freeParsedBashRequest(alloc, req);
+                tools.freeBashSandboxRequest(alloc, req);
                 return .{ .reject = "[SANDBOX_UNAVAILABLE enforcement=strict] OS sandbox unavailable; refusing unsandboxed execution." };
             }
             needs_escalation = true;
@@ -5298,7 +5229,7 @@ fn planBashExecution(
     }
 
     if (needs_escalation and !fallback_unsandboxed and req.extra_write_roots.len > 0 and esc_reason.len == 0) {
-        esc_reason = try formatExtraWriteRootsReason(alloc, req.extra_write_roots);
+        esc_reason = try tools.formatExtraWriteRootsReason(alloc, req.extra_write_roots);
         esc_reason_owned = true;
     }
 
@@ -5495,31 +5426,18 @@ fn extractToolArgsSummary(alloc: std.mem.Allocator, tool_name: []const u8, args_
         }
     }
     if (std.mem.eql(u8, tool_name, "bash")) {
-        const req = try parseBashSandboxRequest(alloc, args_json);
-        defer freeParsedBashRequest(alloc, req);
-        if (req.sandbox_unrestricted or req.extra_write_roots.len > 0) {
-            var w: std.Io.Writer.Allocating = .init(alloc);
-            defer w.deinit();
-            if (req.sandbox_unrestricted) {
-                try w.writer.writeAll("[sandbox_unrestricted] ");
-            } else {
-                try w.writer.writeAll("[extra_write_roots: ");
-                for (req.extra_write_roots, 0..) |root, idx| {
-                    if (idx > 0) try w.writer.writeAll(", ");
-                    try w.writer.writeAll(root);
-                }
-                try w.writer.writeAll("] ");
-            }
-            const trimmed_cmd = std.mem.trim(u8, req.command, " \t\r\n");
-            try w.writer.writeAll(trimmed_cmd);
-            const raw = w.written();
-            const cap: usize = @min(raw.len, 220);
-            return alloc.dupe(u8, raw[0..cap]);
-        }
+        const req = try tools.parseBashSandboxRequest(alloc, args_json);
+        defer tools.freeBashSandboxRequest(alloc, req);
+        var w: std.Io.Writer.Allocating = .init(alloc);
+        defer w.deinit();
+        try tools.formatBashSandboxPrefix(&w.writer, req, .summary_inline);
+        const cmd_src = if (req.has_command) req.command else args_json;
+        try w.writer.writeAll(std.mem.trim(u8, cmd_src, " \t\r\n"));
+        const raw = w.written();
+        const cap: usize = @min(raw.len, 220);
+        return alloc.dupe(u8, raw[0..cap]);
     }
-    const raw_opt: ?[]const u8 = if (std.mem.eql(u8, tool_name, "bash"))
-        extractJsonStrField(alloc, args_json, "command")
-    else if (std.mem.eql(u8, tool_name, "edit") or std.mem.eql(u8, tool_name, "write"))
+    const raw_opt: ?[]const u8 = if (std.mem.eql(u8, tool_name, "edit") or std.mem.eql(u8, tool_name, "write"))
         extractJsonStrField(alloc, args_json, "path")
     else
         null;
@@ -5530,12 +5448,14 @@ fn extractToolArgsSummary(alloc: std.mem.Allocator, tool_name: []const u8, args_
     return alloc.dupe(u8, src[0..cap]);
 }
 
+/// Classifies non-`bash` tool permissions; `bash` always uses `planBashExecution`.
 fn classifyToolPermission(
     self: *Session,
     alloc: std.mem.Allocator,
     tool_name: []const u8,
     args_json: []const u8,
 ) PermissionVerdict {
+    std.debug.assert(!std.mem.eql(u8, tool_name, "bash"));
     const perm = getPermissionMode(self);
 
     // 1. Always allow read-only tools across ask / auto / full-access
@@ -5564,7 +5484,7 @@ fn classifyToolPermission(
         return .{ .outcome = .escalate, .reason = "MCP external tool call requires approval" };
     }
 
-    // 3. Evaluate scope / escalation for edit, write, bash, job(kill), external tools
+    // 3. Evaluate scope / escalation for edit, write, job(kill), external tools
     if (std.mem.eql(u8, tool_name, "edit") or std.mem.eql(u8, tool_name, "write")) {
         const p = extractJsonStrField(alloc, args_json, "path");
         defer if (p) |pv| alloc.free(pv);
@@ -5576,25 +5496,6 @@ fn classifyToolPermission(
             .{ .outcome = .allow }
         else
             .{ .outcome = .approve, .reason = "modify workspace file" };
-    }
-
-    if (std.mem.eql(u8, tool_name, "bash")) {
-        const plan = planBashExecution(self, alloc, args_json, null) catch return .{ .outcome = .escalate, .reason = "failed to evaluate bash sandbox policy" };
-        switch (plan) {
-            .reject => |reason| return .{ .outcome = .escalate, .reason = reason },
-            .decision => |dec| {
-                defer {
-                    if (dec.command.len > 0) alloc.free(dec.command);
-                    for (dec.extra_write_roots) |r| alloc.free(r);
-                    if (dec.extra_write_roots.len > 0) alloc.free(dec.extra_write_roots);
-                }
-                const static_reason: []const u8 = if (dec.reason_owned) blk: {
-                    alloc.free(dec.reason);
-                    break :blk "bash requested extra write roots outside workspace";
-                } else dec.reason;
-                return .{ .outcome = dec.outcome, .reason = static_reason };
-            },
-        }
     }
 
     if (std.mem.eql(u8, tool_name, "job")) {
@@ -8347,6 +8248,18 @@ const CompactCollector = struct {
 
 // ════════════════ § 3 单元测试 ════════════════
 
+fn freeTestBashPlan(alloc: std.mem.Allocator, plan: BashPlan) void {
+    switch (plan) {
+        .decision => |d| {
+            if (d.reason_owned and d.reason.len > 0) alloc.free(d.reason);
+            if (d.command.len > 0) alloc.free(d.command);
+            for (d.extra_write_roots) |r| alloc.free(r);
+            if (d.extra_write_roots.len > 0) alloc.free(d.extra_write_roots);
+        },
+        .reject => {},
+    }
+}
+
 const TestMockServer = struct {
     io: std.Io,
     gpa: std.mem.Allocator,
@@ -10454,27 +10367,72 @@ test "3-tier permission_mode (ask, auto, full-access) classifies workspace scope
     try std.testing.expectEqual(PermissionOutcome.allow, classifyToolPermission(sess, gpa, "read", "{\"path\":\"src/main.zig\"}").outcome);
     try std.testing.expectEqual(PermissionOutcome.allow, classifyToolPermission(sess, gpa, "ask_user_question", "{\"question\":\"ok?\"}").outcome);
     try std.testing.expectEqual(PermissionOutcome.approve, classifyToolPermission(sess, gpa, "write", "{\"path\":\"foo.txt\"}").outcome);
-    try std.testing.expectEqual(PermissionOutcome.approve, classifyToolPermission(sess, gpa, "bash", "{\"command\":\"echo hi\"}").outcome);
+    {
+        const p = try planBashExecution(sess, gpa, "{\"command\":\"echo hi\"}", null);
+        defer freeTestBashPlan(gpa, p);
+        try std.testing.expectEqual(PermissionOutcome.approve, p.decision.outcome);
+    }
     try std.testing.expectEqual(PermissionOutcome.escalate, classifyToolPermission(sess, gpa, "write", "{\"path\":\"/etc/passwd\"}").outcome);
-    try std.testing.expectEqual(PermissionOutcome.escalate, classifyToolPermission(sess, gpa, "bash", "{\"command\":\"echo hi\",\"sandbox_unrestricted\":true}").outcome);
-    try std.testing.expectEqual(PermissionOutcome.escalate, classifyToolPermission(sess, gpa, "bash", "{\"command\":\"echo hi\",\"extra_write_roots\":[\"/tmp\"]}").outcome);
+    {
+        const p = try planBashExecution(sess, gpa, "{\"command\":\"echo hi\",\"sandbox_unrestricted\":true}", null);
+        defer freeTestBashPlan(gpa, p);
+        try std.testing.expectEqual(PermissionOutcome.escalate, p.decision.outcome);
+    }
+    {
+        const p = try planBashExecution(sess, gpa, "{\"command\":\"echo hi\",\"extra_write_roots\":[\"/tmp\"]}", null);
+        defer freeTestBashPlan(gpa, p);
+        try std.testing.expectEqual(PermissionOutcome.escalate, p.decision.outcome);
+    }
 
     // 2. auto mode: in-workspace write & sandboxed bash allowed (ZERO shell string heuristics!),
     // outside filesystem write & explicit bash sandbox escalation escalate, read-only still allowed
     try ext.config.setKey("permission_mode", "auto", .global);
     try std.testing.expectEqual(PermissionOutcome.allow, classifyToolPermission(sess, gpa, "read", "{\"path\":\"/etc/hosts\"}").outcome);
     try std.testing.expectEqual(PermissionOutcome.allow, classifyToolPermission(sess, gpa, "write", "{\"path\":\"sub/a.txt\"}").outcome);
-    try std.testing.expectEqual(PermissionOutcome.allow, classifyToolPermission(sess, gpa, "bash", "{\"command\":\"echo ok\"}").outcome);
-    try std.testing.expectEqual(PermissionOutcome.allow, classifyToolPermission(sess, gpa, "bash", "{\"command\":\"cat /etc/passwd\"}").outcome);
-    try std.testing.expectEqual(PermissionOutcome.allow, classifyToolPermission(sess, gpa, "bash", "{\"command\":\"echo x >/tmp/a\"}").outcome);
+    for ([_][]const u8{
+        "{\"command\":\"echo ok\"}",
+        "{\"command\":\"cat /etc/passwd\"}",
+        "{\"command\":\"echo x >/tmp/a\"}",
+    }) |args| {
+        const p = try planBashExecution(sess, gpa, args, null);
+        defer freeTestBashPlan(gpa, p);
+        try std.testing.expectEqual(PermissionOutcome.allow, p.decision.outcome);
+    }
     try std.testing.expectEqual(PermissionOutcome.escalate, classifyToolPermission(sess, gpa, "write", "{\"path\":\"../escape.txt\"}").outcome);
-    try std.testing.expectEqual(PermissionOutcome.escalate, classifyToolPermission(sess, gpa, "bash", "{\"command\":\"echo x\",\"sandbox_unrestricted\":true}").outcome);
-    try std.testing.expectEqual(PermissionOutcome.escalate, classifyToolPermission(sess, gpa, "bash", "{\"command\":\"echo x\",\"extra_write_roots\":[\"/tmp/out\"]}").outcome);
+    {
+        const p = try planBashExecution(sess, gpa, "{\"command\":\"echo x\",\"sandbox_unrestricted\":true}", null);
+        defer freeTestBashPlan(gpa, p);
+        try std.testing.expectEqual(PermissionOutcome.escalate, p.decision.outcome);
+    }
+    {
+        const p = try planBashExecution(sess, gpa, "{\"command\":\"echo x\",\"extra_write_roots\":[\"/tmp/out\"]}", null);
+        defer freeTestBashPlan(gpa, p);
+        try std.testing.expectEqual(PermissionOutcome.escalate, p.decision.outcome);
+    }
 
-    // 3. full-access mode: all non-denied operations allowed (still subject to global deny rules)
+    // 3. full-access mode: orthogonal to sandbox!
+    // Normal bash runs .allow inside workspace_write sandbox; explicit sandbox escalation still escalates unless sandbox=full.
     try ext.config.setKey("permission_mode", "full-access", .global);
     try std.testing.expectEqual(PermissionOutcome.allow, classifyToolPermission(sess, gpa, "write", "{\"path\":\"/tmp/out.txt\"}").outcome);
-    try std.testing.expectEqual(PermissionOutcome.allow, classifyToolPermission(sess, gpa, "bash", "{\"command\":\"echo ok\",\"sandbox_unrestricted\":true}").outcome);
+    {
+        const p = try planBashExecution(sess, gpa, "{\"command\":\"echo ok\"}", null);
+        defer freeTestBashPlan(gpa, p);
+        try std.testing.expectEqual(PermissionOutcome.allow, p.decision.outcome);
+        try std.testing.expectEqual(tools.SandboxScope.workspace_write, p.decision.target_scope);
+    }
+    {
+        const p = try planBashExecution(sess, gpa, "{\"command\":\"echo ok\",\"sandbox_unrestricted\":true}", null);
+        defer freeTestBashPlan(gpa, p);
+        try std.testing.expectEqual(PermissionOutcome.escalate, p.decision.outcome);
+        try std.testing.expectEqual(tools.SandboxScope.unrestricted, p.decision.target_scope);
+    }
+    try ext.config.setKey("sandbox", "full", .global);
+    {
+        const p = try planBashExecution(sess, gpa, "{\"command\":\"echo ok\",\"sandbox_unrestricted\":true}", null);
+        defer freeTestBashPlan(gpa, p);
+        try std.testing.expectEqual(PermissionOutcome.allow, p.decision.outcome);
+        try std.testing.expectEqual(tools.SandboxScope.unrestricted, p.decision.target_scope);
+    }
 }
 
 test "Session hydrateHistoryFromWal, switchToWal, startNewSessionWal, and exportTranscriptJson" {
@@ -10572,18 +10530,12 @@ test "permission_mode x sandbox.enforcement matrix, fail-closed SandboxUnavailab
 
     for ([_]ext_mod.SandboxEnforcement{ .auto, .strict, .off }) |enf| {
         try ext.config.setKey("sandbox.enforcement", @tagName(enf), .global);
+        try ext.config.setKey("sandbox", "workspace_write", .global);
 
         try ext.config.setKey("permission_mode", "ask", .global);
         {
             const p = try planBashExecution(sess, gpa, "{\"command\":\"echo hi\"}", null);
-            defer switch (p) {
-                .decision => |d| {
-                    if (d.command.len > 0) gpa.free(d.command);
-                    for (d.extra_write_roots) |r| gpa.free(r);
-                    if (d.extra_write_roots.len > 0) gpa.free(d.extra_write_roots);
-                },
-                .reject => {},
-            };
+            defer freeTestBashPlan(gpa, p);
             try std.testing.expect(p == .decision);
             try std.testing.expectEqual(PermissionOutcome.approve, p.decision.outcome);
             try std.testing.expectEqual(tools.SandboxScope.workspace_write, p.decision.target_scope);
@@ -10593,31 +10545,43 @@ test "permission_mode x sandbox.enforcement matrix, fail-closed SandboxUnavailab
         try ext.config.setKey("permission_mode", "auto", .global);
         {
             const p = try planBashExecution(sess, gpa, "{\"command\":\"echo hi > /tmp/escape\"}", null);
-            defer switch (p) {
-                .decision => |d| {
-                    if (d.command.len > 0) gpa.free(d.command);
-                    for (d.extra_write_roots) |r| gpa.free(r);
-                    if (d.extra_write_roots.len > 0) gpa.free(d.extra_write_roots);
-                },
-                .reject => {},
-            };
+            defer freeTestBashPlan(gpa, p);
             try std.testing.expect(p == .decision);
             try std.testing.expectEqual(PermissionOutcome.allow, p.decision.outcome);
             try std.testing.expectEqual(tools.SandboxScope.workspace_write, p.decision.target_scope);
             try std.testing.expectEqual(toToolsEnforcement(enf), p.decision.target_enforcement);
         }
 
+        // full_access + workspace_write runs .allow inside workspace_write sandbox;
+        // explicit sandbox_unrestricted / extra_write_roots still escalate; sandbox=.full runs .unrestricted.
         try ext.config.setKey("permission_mode", "full-access", .global);
         {
             const p = try planBashExecution(sess, gpa, "{\"command\":\"echo hi\"}", null);
-            defer switch (p) {
-                .decision => |d| {
-                    if (d.command.len > 0) gpa.free(d.command);
-                    for (d.extra_write_roots) |r| gpa.free(r);
-                    if (d.extra_write_roots.len > 0) gpa.free(d.extra_write_roots);
-                },
-                .reject => {},
-            };
+            defer freeTestBashPlan(gpa, p);
+            try std.testing.expect(p == .decision);
+            try std.testing.expectEqual(PermissionOutcome.allow, p.decision.outcome);
+            try std.testing.expectEqual(tools.SandboxScope.workspace_write, p.decision.target_scope);
+            try std.testing.expectEqual(toToolsEnforcement(enf), p.decision.target_enforcement);
+        }
+        {
+            const p = try planBashExecution(sess, gpa, "{\"command\":\"echo hi\",\"sandbox_unrestricted\":true}", null);
+            defer freeTestBashPlan(gpa, p);
+            try std.testing.expect(p == .decision);
+            try std.testing.expectEqual(PermissionOutcome.escalate, p.decision.outcome);
+            try std.testing.expectEqual(tools.SandboxScope.unrestricted, p.decision.target_scope);
+        }
+        {
+            const p = try planBashExecution(sess, gpa, "{\"command\":\"echo hi\",\"extra_write_roots\":[\"/tmp/out\"]}", null);
+            defer freeTestBashPlan(gpa, p);
+            try std.testing.expect(p == .decision);
+            try std.testing.expectEqual(PermissionOutcome.escalate, p.decision.outcome);
+            try std.testing.expectEqual(tools.SandboxScope.workspace_write, p.decision.target_scope);
+        }
+
+        try ext.config.setKey("sandbox", "full", .global);
+        {
+            const p = try planBashExecution(sess, gpa, "{\"command\":\"echo hi\"}", null);
+            defer freeTestBashPlan(gpa, p);
             try std.testing.expect(p == .decision);
             try std.testing.expectEqual(PermissionOutcome.allow, p.decision.outcome);
             try std.testing.expectEqual(tools.SandboxScope.unrestricted, p.decision.target_scope);
@@ -10625,10 +10589,11 @@ test "permission_mode x sandbox.enforcement matrix, fail-closed SandboxUnavailab
     }
 
     // 2. Matrix with sandbox UNAVAILABLE: strict hard-rejects, auto escalates (NEVER silent allow), off allows/asks
+    try ext.config.setKey("sandbox", "workspace_write", .global);
     sess.jobs.sandbox_spawn_opts.capability_override = unavail_cap;
 
     try ext.config.setKey("sandbox.enforcement", "strict", .global);
-    for ([_][]const u8{ "ask", "auto" }) |pm| {
+    for ([_][]const u8{ "ask", "auto", "full-access" }) |pm| {
         try ext.config.setKey("permission_mode", pm, .global);
         const p = try planBashExecution(sess, gpa, "{\"command\":\"echo hi\"}", null);
         try std.testing.expect(p == .reject);
@@ -10636,17 +10601,10 @@ test "permission_mode x sandbox.enforcement matrix, fail-closed SandboxUnavailab
     }
 
     try ext.config.setKey("sandbox.enforcement", "auto", .global);
-    for ([_][]const u8{ "ask", "auto" }) |pm| {
+    for ([_][]const u8{ "ask", "auto", "full-access" }) |pm| {
         try ext.config.setKey("permission_mode", pm, .global);
         const p = try planBashExecution(sess, gpa, "{\"command\":\"echo hi\"}", null);
-        defer switch (p) {
-            .decision => |d| {
-                if (d.command.len > 0) gpa.free(d.command);
-                for (d.extra_write_roots) |r| gpa.free(r);
-                if (d.extra_write_roots.len > 0) gpa.free(d.extra_write_roots);
-            },
-            .reject => {},
-        };
+        defer freeTestBashPlan(gpa, p);
         try std.testing.expect(p == .decision);
         try std.testing.expectEqual(PermissionOutcome.escalate, p.decision.outcome);
         try std.testing.expect(p.decision.fallback_unsandboxed_on_approve);
@@ -12721,7 +12679,7 @@ test "global deny overrides full_access, rule hook ask gates auto, and SandboxUn
     try host_env.put("OPENAI_API_KEY", "sk-full-access-scrub-999");
 
     const allocs = mem_mod.Allocators.init(gpa);
-    var ext = try ext_mod.ExtManager.load(gpa, io, ws_abs, .{ .permission_mode = .full_access, .sandbox_enforcement = .auto });
+    var ext = try ext_mod.ExtManager.load(gpa, io, ws_abs, .{ .permission_mode = .full_access, .sandbox = .workspace_write, .sandbox_enforcement = .auto });
     defer ext.deinit();
     var reg = try tools.Registry.init(gpa, false);
     defer reg.deinit();
@@ -12738,7 +12696,38 @@ test "global deny overrides full_access, rule hook ask gates auto, and SandboxUn
     defer arena.deinit();
     const l2 = arena.allocator();
 
-    // 1. full_access runs unrestricted (can write outside) while STILL scrubbing sensitive env vars
+    // 1a. full_access + workspace_write runs without prompt inside OS sandbox and blocks outside writes
+    {
+        const ws_f = try l2.print("{s}/ws_ok.txt", .{ws_abs});
+        const aj_in = try std.json.Stringify.valueAlloc(l2, .{
+            .command = try l2.print("printf 'WS|%s' \"$OPENAI_API_KEY\" > '{s}'", .{ws_f}),
+        }, .{});
+        var buf_in: std.ArrayList(u8) = .empty;
+        try buf_in.appendSlice(l2, aj_in);
+        var calls_in = [_]CollectedCall{.{ .index = 0, .id = "c_full_ws", .name = "bash", .args = buf_in }};
+        var done_in = false;
+        const out_in = try executeToolBatch(sess, l2, 1, 0, 1, "{}", &calls_in, &done_in);
+        try std.testing.expect(!out_in.step_outcomes[0].is_error);
+        const ws_bytes = try tmp.dir.readFileAlloc(io, "ws/ws_ok.txt", gpa, .limited(64));
+        defer gpa.free(ws_bytes);
+        try std.testing.expectEqualStrings("WS|", ws_bytes);
+
+        const blocked_f = try l2.print("{s}/blocked_ws.txt", .{outside_abs});
+        const aj_out = try std.json.Stringify.valueAlloc(l2, .{
+            .command = try l2.print("printf 'NOPE' > '{s}'", .{blocked_f}),
+        }, .{});
+        var buf_out: std.ArrayList(u8) = .empty;
+        try buf_out.appendSlice(l2, aj_out);
+        var calls_out = [_]CollectedCall{.{ .index = 0, .id = "c_full_blocked", .name = "bash", .args = buf_out }};
+        var done_out = false;
+        const out_blocked = try executeToolBatch(sess, l2, 2, 0, 1, "{}", &calls_out, &done_out);
+        try std.testing.expect(out_blocked.step_outcomes[0].is_error);
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, blocked_f, .{}));
+    }
+
+    // 1b. full_access + sandbox=.full runs unrestricted (can write outside) while STILL scrubbing sensitive env vars
+    try ext.config.setKey("sandbox", "full", .cli);
+    try std.testing.expectEqual(ext_mod.SandboxMode.full, ext.config.sandbox);
     {
         const out_f = try l2.print("{s}/full_ok.txt", .{outside_abs});
         const aj = try std.json.Stringify.valueAlloc(l2, .{
@@ -12748,14 +12737,14 @@ test "global deny overrides full_access, rule hook ask gates auto, and SandboxUn
         try buf.appendSlice(l2, aj);
         var calls = [_]CollectedCall{.{ .index = 0, .id = "c_full", .name = "bash", .args = buf }};
         var done = false;
-        const out = try executeToolBatch(sess, l2, 1, 0, 1, "{}", &calls, &done);
+        const out = try executeToolBatch(sess, l2, 3, 0, 1, "{}", &calls, &done);
         try std.testing.expect(!out.step_outcomes[0].is_error);
         const bytes = try tmp.dir.readFileAlloc(io, "outside/full_ok.txt", gpa, .limited(64));
         defer gpa.free(bytes);
         try std.testing.expectEqualStrings("FULL|", bytes);
     }
 
-    // 2. Global deny rule MUST override full_access
+    // 2. Global deny rule MUST override full_access (even with sandbox=.full)
     try ext.config.setKey("deny", "bash", .global);
     {
         const denied_f = try l2.print("{s}/denied_full.txt", .{outside_abs});
@@ -12766,7 +12755,7 @@ test "global deny overrides full_access, rule hook ask gates auto, and SandboxUn
         try buf.appendSlice(l2, aj);
         var calls = [_]CollectedCall{.{ .index = 0, .id = "c_deny", .name = "bash", .args = buf }};
         var done = false;
-        const out = try executeToolBatch(sess, l2, 2, 0, 1, "{}", &calls, &done);
+        const out = try executeToolBatch(sess, l2, 4, 0, 1, "{}", &calls, &done);
         try std.testing.expect(out.step_outcomes[0].is_error);
         try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, denied_f, .{}));
     }
@@ -13850,14 +13839,21 @@ test "PR #26/#27 review fixes: extra_write_roots approval visibility, MCP deny p
         .reason = "simulated missing sandbox",
     };
     try ext.config.setKey("sandbox.enforcement", "auto", .global);
-    const v_unavail_auto = classifyToolPermission(sess, gpa, "bash", "{\"command\":\"touch x\",\"extra_write_roots\":[\"/tmp/out\"]}");
-    try std.testing.expectEqual(PermissionOutcome.escalate, v_unavail_auto.outcome);
-    try std.testing.expect(std.mem.indexOf(u8, v_unavail_auto.reason, "OS sandbox unavailable") != null);
+    {
+        const p_unavail_auto = try planBashExecution(sess, gpa, "{\"command\":\"touch x\",\"extra_write_roots\":[\"/tmp/out\"]}", null);
+        defer freeTestBashPlan(gpa, p_unavail_auto);
+        try std.testing.expect(p_unavail_auto == .decision);
+        try std.testing.expectEqual(PermissionOutcome.escalate, p_unavail_auto.decision.outcome);
+        try std.testing.expect(std.mem.indexOf(u8, p_unavail_auto.decision.reason, "OS sandbox unavailable") != null);
+    }
 
     try ext.config.setKey("sandbox.enforcement", "strict", .global);
-    const v_unavail_strict = classifyToolPermission(sess, gpa, "bash", "{\"command\":\"touch x\",\"extra_write_roots\":[\"/tmp/out\"]}");
-    try std.testing.expectEqual(PermissionOutcome.escalate, v_unavail_strict.outcome);
-    try std.testing.expect(std.mem.indexOf(u8, v_unavail_strict.reason, "SANDBOX_UNAVAILABLE") != null);
+    {
+        const p_unavail_strict = try planBashExecution(sess, gpa, "{\"command\":\"touch x\",\"extra_write_roots\":[\"/tmp/out\"]}", null);
+        defer freeTestBashPlan(gpa, p_unavail_strict);
+        try std.testing.expect(p_unavail_strict == .reject);
+        try std.testing.expect(std.mem.indexOf(u8, p_unavail_strict.reject, "SANDBOX_UNAVAILABLE") != null);
+    }
 }
 
 test "session events: wait preserves FIFO, drains on stop and exits an empty queue" {
