@@ -4923,8 +4923,6 @@ fn planBashExecution(
         esc_reason = "bash requested unrestricted execution outside OS sandbox (sandbox_unrestricted=true)";
     } else if (req.extra_write_roots.len > 0 and target_scope != .unrestricted) {
         needs_escalation = true;
-        esc_reason = try formatExtraWriteRootsReason(alloc, req.extra_write_roots);
-        esc_reason_owned = true;
     }
 
     // Kernel-enforced OS sandbox availability check (fail-closed in strict & auto; never silent fallback).
@@ -4939,6 +4937,11 @@ fn planBashExecution(
             fallback_unsandboxed = true;
             esc_reason = "OS sandbox unavailable; approve unsandboxed one-shot fallback";
         }
+    }
+
+    if (needs_escalation and !fallback_unsandboxed and req.extra_write_roots.len > 0 and esc_reason.len == 0) {
+        esc_reason = try formatExtraWriteRootsReason(alloc, req.extra_write_roots);
+        esc_reason_owned = true;
     }
 
     const verdict: PermissionVerdict = if (needs_escalation)
@@ -13018,4 +13021,20 @@ test "PR #26/#27 review fixes: extra_write_roots approval visibility, MCP deny p
     const busy_snap = try sess.formatMcpStatusJson(gpa);
     defer gpa.free(busy_snap);
     try std.testing.expect(std.mem.indexOf(u8, busy_snap, "\"busy\":true") != null);
+
+    // extra_write_roots when SandboxUnavailable in both strict and auto must never leak or invalid-free
+    sess.jobs.sandbox_spawn_opts.capability_override = .{
+        .backend = .none,
+        .available = false,
+        .reason = "simulated missing sandbox",
+    };
+    try ext.config.setKey("sandbox.enforcement", "auto", .global);
+    const v_unavail_auto = classifyToolPermission(sess, gpa, "bash", "{\"command\":\"touch x\",\"extra_write_roots\":[\"/tmp/out\"]}");
+    try std.testing.expectEqual(PermissionOutcome.escalate, v_unavail_auto.outcome);
+    try std.testing.expect(std.mem.indexOf(u8, v_unavail_auto.reason, "OS sandbox unavailable") != null);
+
+    try ext.config.setKey("sandbox.enforcement", "strict", .global);
+    const v_unavail_strict = classifyToolPermission(sess, gpa, "bash", "{\"command\":\"touch x\",\"extra_write_roots\":[\"/tmp/out\"]}");
+    try std.testing.expectEqual(PermissionOutcome.escalate, v_unavail_strict.outcome);
+    try std.testing.expect(std.mem.indexOf(u8, v_unavail_strict.reason, "SANDBOX_UNAVAILABLE") != null);
 }
