@@ -500,6 +500,8 @@ pub const Session = struct {
     mcp: ?*ext_mod.McpManager = null,
     mcp_load_error: []u8 = &.{},
     mcp_mutex: std.Io.Mutex = .init,
+    mcp_status_mutex: std.Io.Mutex = .init,
+    mcp_status_snapshot_json: []u8 = &.{},
     mcp_search_ext_id: ?u32 = null,
     mcp_call_ext_id: ?u32 = null,
     blobs: store.BlobStore,
@@ -660,6 +662,10 @@ pub const Session = struct {
         if (self.mcp_load_error.len > 0) {
             l0.free(self.mcp_load_error);
             self.mcp_load_error = &.{};
+        }
+        if (self.mcp_status_snapshot_json.len > 0) {
+            l0.free(self.mcp_status_snapshot_json);
+            self.mcp_status_snapshot_json = &.{};
         }
         self.jobs.deinit();
         deinitPoolRuntime(&self.pool_real);
@@ -3429,6 +3435,7 @@ fn resetPerSessionRuntimeState(self: *Session) void {
     self.session_allowed_tools.clearRetainingCapacity();
     self.mcp_mutex.lockUncancelable(self.io);
     if (self.mcp) |m| m.onSessionReset();
+    updateMcpStatusSnapshotLocked(self, getMcpEnabled(self));
     self.mcp_mutex.unlock(self.io);
     self.jobs.clearSessionTracking();
 }
@@ -4061,6 +4068,7 @@ fn createInternal(
     if (ext.config.mcp_enabled) {
         s.mcp_mutex.lockUncancelable(io);
         loadSessionMcpLocked(s);
+        updateMcpStatusSnapshotLocked(s, true);
         s.mcp_mutex.unlock(io);
     }
     traceEmitSessionWal(s);
@@ -4855,6 +4863,7 @@ fn freeParsedBashRequest(alloc: std.mem.Allocator, req: ParsedBashRequest) void 
 const BashDecision = struct {
     outcome: PermissionOutcome,
     reason: []const u8 = "",
+    reason_owned: bool = false,
     command: []const u8 = "",
     target_scope: tools.SandboxScope,
     target_enforcement: tools.SandboxEnforcement,
@@ -4866,6 +4875,18 @@ const BashPlan = union(enum) {
     reject: []const u8,
     decision: BashDecision,
 };
+
+fn formatExtraWriteRootsReason(alloc: std.mem.Allocator, roots: []const []const u8) ![]u8 {
+    var w: std.Io.Writer.Allocating = .init(alloc);
+    errdefer w.deinit();
+    try w.writer.writeAll("bash requested extra_write_roots: [");
+    for (roots, 0..) |root, idx| {
+        if (idx > 0) try w.writer.writeAll(", ");
+        try w.writer.writeAll(root);
+    }
+    try w.writer.writeByte(']');
+    return w.toOwnedSlice();
+}
 
 fn planBashExecution(
     self: *Session,
@@ -4893,15 +4914,17 @@ fn planBashExecution(
     var target_scope = base_scope;
     var needs_escalation = false;
     var esc_reason: []const u8 = "";
+    var esc_reason_owned = false;
     var fallback_unsandboxed = false;
 
     if (req.sandbox_unrestricted and target_scope != .unrestricted) {
         target_scope = .unrestricted;
         needs_escalation = true;
-        esc_reason = "bash requested unrestricted execution outside OS sandbox";
+        esc_reason = "bash requested unrestricted execution outside OS sandbox (sandbox_unrestricted=true)";
     } else if (req.extra_write_roots.len > 0 and target_scope != .unrestricted) {
         needs_escalation = true;
-        esc_reason = "bash requested extra write roots outside workspace";
+        esc_reason = try formatExtraWriteRootsReason(alloc, req.extra_write_roots);
+        esc_reason_owned = true;
     }
 
     // Kernel-enforced OS sandbox availability check (fail-closed in strict & auto; never silent fallback).
@@ -4930,6 +4953,7 @@ fn planBashExecution(
     return .{ .decision = .{
         .outcome = verdict.outcome,
         .reason = verdict.reason,
+        .reason_owned = esc_reason_owned and verdict.outcome == .escalate,
         .command = req.command,
         .target_scope = target_scope,
         .target_enforcement = eff_enforcement,
@@ -5109,6 +5133,29 @@ fn extractToolArgsSummary(alloc: std.mem.Allocator, tool_name: []const u8, args_
             return alloc.dupe(u8, redacted[0..cap]);
         }
     }
+    if (std.mem.eql(u8, tool_name, "bash")) {
+        const req = try parseBashSandboxRequest(alloc, args_json);
+        defer freeParsedBashRequest(alloc, req);
+        if (req.sandbox_unrestricted or req.extra_write_roots.len > 0) {
+            var w: std.Io.Writer.Allocating = .init(alloc);
+            defer w.deinit();
+            if (req.sandbox_unrestricted) {
+                try w.writer.writeAll("[sandbox_unrestricted] ");
+            } else {
+                try w.writer.writeAll("[extra_write_roots: ");
+                for (req.extra_write_roots, 0..) |root, idx| {
+                    if (idx > 0) try w.writer.writeAll(", ");
+                    try w.writer.writeAll(root);
+                }
+                try w.writer.writeAll("] ");
+            }
+            const trimmed_cmd = std.mem.trim(u8, req.command, " \t\r\n");
+            try w.writer.writeAll(trimmed_cmd);
+            const raw = w.written();
+            const cap: usize = @min(raw.len, 220);
+            return alloc.dupe(u8, raw[0..cap]);
+        }
+    }
     const raw_opt: ?[]const u8 = if (std.mem.eql(u8, tool_name, "bash"))
         extractJsonStrField(alloc, args_json, "command")
     else if (std.mem.eql(u8, tool_name, "edit") or std.mem.eql(u8, tool_name, "write"))
@@ -5180,7 +5227,11 @@ fn classifyToolPermission(
                     for (dec.extra_write_roots) |r| alloc.free(r);
                     if (dec.extra_write_roots.len > 0) alloc.free(dec.extra_write_roots);
                 }
-                return .{ .outcome = dec.outcome, .reason = dec.reason };
+                const static_reason: []const u8 = if (dec.reason_owned) blk: {
+                    alloc.free(dec.reason);
+                    break :blk "bash requested extra write roots outside workspace";
+                } else dec.reason;
+                return .{ .outcome = dec.outcome, .reason = static_reason };
             },
         }
     }
@@ -7852,6 +7903,7 @@ fn reloadSessionMcpDelta(self: *Session, alloc: std.mem.Allocator) ![]u8 {
             }
         }
     }
+    updateMcpStatusSnapshotLocked(self, enabled);
 
     var added: std.ArrayList([]const u8) = .empty;
     defer added.deinit(alloc);
@@ -7911,11 +7963,7 @@ fn reloadSessionMcpDelta(self: *Session, alloc: std.mem.Allocator) ![]u8 {
     return w.toOwnedSlice();
 }
 
-fn formatSessionMcpStatusJson(self: *Session, alloc: std.mem.Allocator) ![]u8 {
-    const enabled = getMcpEnabled(self);
-    self.mcp_mutex.lockUncancelable(self.io);
-    defer self.mcp_mutex.unlock(self.io);
-
+fn formatSessionMcpStatusJsonLocked(self: *Session, alloc: std.mem.Allocator, enabled: bool) ![]u8 {
     if (enabled and self.mcp == null and self.mcp_load_error.len == 0) {
         loadSessionMcpLocked(self);
     }
@@ -7951,6 +7999,52 @@ fn formatSessionMcpStatusJson(self: *Session, alloc: std.mem.Allocator) ![]u8 {
     }
     try w.writer.writeAll("]}");
     return w.toOwnedSlice();
+}
+
+/// Caller must hold `self.mcp_mutex`. Lock order: `mcp_mutex` -> `mcp_status_mutex`.
+fn updateMcpStatusSnapshotLocked(self: *Session, enabled: bool) void {
+    const l0 = self.allocs.l0;
+    const fresh = formatSessionMcpStatusJsonLocked(self, l0, enabled) catch return;
+    self.mcp_status_mutex.lockUncancelable(self.io);
+    const old = self.mcp_status_snapshot_json;
+    self.mcp_status_snapshot_json = fresh;
+    self.mcp_status_mutex.unlock(self.io);
+    if (old.len > 0) l0.free(old);
+}
+
+fn formatSessionMcpStatusJson(self: *Session, alloc: std.mem.Allocator) ![]u8 {
+    const enabled = getMcpEnabled(self);
+    if (self.mcp_mutex.tryLock()) {
+        defer self.mcp_mutex.unlock(self.io);
+        const fresh = try formatSessionMcpStatusJsonLocked(self, alloc, enabled);
+        const cache_copy = alloc.dupe(u8, fresh) catch null;
+        if (cache_copy) |_| {
+            const l0_copy = self.allocs.l0.dupe(u8, fresh) catch null;
+            if (l0_copy) |lc| {
+                self.mcp_status_mutex.lockUncancelable(self.io);
+                const old = self.mcp_status_snapshot_json;
+                self.mcp_status_snapshot_json = lc;
+                self.mcp_status_mutex.unlock(self.io);
+                if (old.len > 0) self.allocs.l0.free(old);
+            }
+            alloc.free(cache_copy.?);
+        }
+        return fresh;
+    }
+
+    // Never stall RPC reader while an MCP call/refresh holds `mcp_mutex`.
+    self.mcp_status_mutex.lockUncancelable(self.io);
+    const snap_copy: []u8 = if (self.mcp_status_snapshot_json.len > 0)
+        alloc.dupe(u8, self.mcp_status_snapshot_json) catch &.{}
+    else
+        &.{};
+    self.mcp_status_mutex.unlock(self.io);
+    defer if (snap_copy.len > 0) alloc.free(snap_copy);
+
+    if (snap_copy.len >= 2 and snap_copy[snap_copy.len - 1] == '}') {
+        return alloc.print("{s},\"busy\":true}}", .{snap_copy[0 .. snap_copy.len - 1]});
+    }
+    return alloc.print("{{\"enabled\":{},\"loaded\":{},\"busy\":true,\"load_error\":\"\",\"live_servers\":0,\"total_spawns\":0,\"servers\":[]}}", .{ enabled, enabled });
 }
 
 const ParsedMcpCallArgs = struct {
@@ -8038,6 +8132,10 @@ fn evalMcpTargetRuleHooks(self: *const Session, alloc: std.mem.Allocator, args_j
     };
     defer for (targets) |t| alloc.free(t);
 
+    var best_ask: ?[]const u8 = null;
+    var best_modify: ?[]const u8 = null;
+    var best_inject: ?[]const u8 = null;
+
     for (targets) |target| {
         const dec = self.ext.evalRuleHook(.pre_tool, .{
             .tool_name = target,
@@ -8045,12 +8143,21 @@ fn evalMcpTargetRuleHooks(self: *const Session, alloc: std.mem.Allocator, args_j
         });
         switch (dec) {
             .deny => |reason| return .{ .deny = reason },
-            .ask => |reason| return .{ .ask = reason },
-            .modify => |new_args| return .{ .modify = new_args },
-            .inject_context => |note| return .{ .inject_context = note },
+            .ask => |reason| {
+                if (best_ask == null) best_ask = reason;
+            },
+            .modify => |new_args| {
+                if (best_modify == null) best_modify = new_args;
+            },
+            .inject_context => |note| {
+                if (best_inject == null) best_inject = note;
+            },
             .allow => {},
         }
     }
+    if (best_ask) |reason| return .{ .ask = reason };
+    if (best_modify) |new_args| return .{ .modify = new_args };
+    if (best_inject) |note| return .{ .inject_context = note };
     return .allow;
 }
 
@@ -8173,7 +8280,10 @@ fn executeMcpSearchTool(
     const do_refresh: bool = if (obj.get("refresh")) |rv| (if (rv == .bool) rv.bool else false) else false;
 
     self.mcp_mutex.lockUncancelable(self.io);
-    defer self.mcp_mutex.unlock(self.io);
+    defer {
+        updateMcpStatusSnapshotLocked(self, getMcpEnabled(self));
+        self.mcp_mutex.unlock(self.io);
+    }
 
     ensureSessionMcpLoadedLocked(self);
     const mgr = self.mcp orelse {
@@ -8277,7 +8387,10 @@ fn executeMcpCallTool(
     defer parsed.deinit(l2);
 
     self.mcp_mutex.lockUncancelable(self.io);
-    defer self.mcp_mutex.unlock(self.io);
+    defer {
+        updateMcpStatusSnapshotLocked(self, getMcpEnabled(self));
+        self.mcp_mutex.unlock(self.io);
+    }
 
     const mgr = self.mcp orelse {
         out.append("[MCP_UNAVAILABLE] Trusted MCP registry unavailable.");
@@ -12824,4 +12937,85 @@ test "MCP runtime E2E: /reload emits <mcp_delta> in L1 without mutating frozen L
     try std.testing.expect(try sess.verifyL0PrefixLock());
     try std.testing.expectEqualSlices(u8, &sha_before, &sess.l0_prefix_sha256);
     try std.testing.expectEqualStrings(tools_json_before, sess.l0_tools_json);
+}
+
+test "PR #26/#27 review fixes: extra_write_roots approval visibility, MCP deny precedence, and non-blocking mcp/status" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "ws");
+    const ws_rel = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "ws" });
+    defer gpa.free(ws_rel);
+    const ws_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, ws_rel, gpa);
+    defer gpa.free(ws_abs);
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, ws_abs, .{ .permission_mode = .auto });
+    defer ext.deinit();
+    try ext.config.setKey("mcp.enabled", "true", .global);
+
+    // Server-level ask + inject_context must NEVER mask a tool-level deny on the same call!
+    try ext.addRuleHook(.{
+        .id = "srv_inject",
+        .point = .pre_tool,
+        .tool_pattern = "mcp:prod",
+        .action = .inject_context,
+        .value = "note",
+        .source = .global,
+    });
+    try ext.addRuleHook(.{
+        .id = "srv_ask",
+        .point = .pre_tool,
+        .tool_pattern = "mcp:prod",
+        .action = .ask,
+        .value = "confirm prod",
+        .source = .global,
+    });
+    try ext.config.setKey("deny", "mcp:prod:delete", .global);
+
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+    const sess = try Session.create(&allocs, io, .{ .endpoint_url = "http://127.0.0.1:9/v1", .model = "mock-model" }, &ext, &reg);
+    defer sess.deinit();
+
+    const mcp_del_args = "{\"server\":\"prod\",\"tool\":\"delete\",\"schema_hash\":\"00\",\"arguments\":{}}";
+    switch (try evalMcpTargetRuleHooks(sess, gpa, mcp_del_args)) {
+        .deny => {},
+        else => return error.TestUnexpectedResult,
+    }
+    const mcp_read_args = "{\"server\":\"prod\",\"tool\":\"get\",\"schema_hash\":\"00\",\"arguments\":{}}";
+    switch (try evalMcpTargetRuleHooks(sess, gpa, mcp_read_args)) {
+        .ask => |msg| try std.testing.expectEqualStrings("confirm prod", msg),
+        else => return error.TestUnexpectedResult,
+    }
+
+    // extra_write_roots must surface exact paths in both reason and args_summary
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const l2 = arena.allocator();
+    const p_root = try planBashExecution(sess, l2, "{\"command\":\"rm x\",\"extra_write_roots\":[\"/\"]}", null);
+    const p_tmp = try planBashExecution(sess, l2, "{\"command\":\"rm x\",\"extra_write_roots\":[\"/tmp/out\"]}", null);
+    try std.testing.expect(std.mem.indexOf(u8, p_root.decision.reason, "[/]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, p_tmp.decision.reason, "[/tmp/out]") != null);
+    try std.testing.expect(!std.mem.eql(u8, p_root.decision.reason, p_tmp.decision.reason));
+
+    const sum_root = try extractToolArgsSummary(gpa, "bash", "{\"command\":\"rm x\",\"extra_write_roots\":[\"/\"]}");
+    defer gpa.free(sum_root);
+    const sum_tmp = try extractToolArgsSummary(gpa, "bash", "{\"command\":\"rm x\",\"extra_write_roots\":[\"/tmp/out\"]}");
+    defer gpa.free(sum_tmp);
+    try std.testing.expect(std.mem.indexOf(u8, sum_root, "[extra_write_roots: /]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sum_tmp, "[extra_write_roots: /tmp/out]") != null);
+
+    // Non-blocking formatSessionMcpStatusJson returns cached/busy immediately while mcp_mutex is held!
+    const snap0 = try sess.formatMcpStatusJson(gpa);
+    defer gpa.free(snap0);
+    try std.testing.expect(std.mem.indexOf(u8, snap0, "\"busy\":true") == null);
+
+    sess.mcp_mutex.lockUncancelable(io);
+    defer sess.mcp_mutex.unlock(io);
+    const busy_snap = try sess.formatMcpStatusJson(gpa);
+    defer gpa.free(busy_snap);
+    try std.testing.expect(std.mem.indexOf(u8, busy_snap, "\"busy\":true") != null);
 }
