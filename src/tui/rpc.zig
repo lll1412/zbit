@@ -2094,6 +2094,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                     } else if (state.req_session_new != null and resp_id == state.req_session_new.?) {
                         state.req_session_new = null;
                         state.switching_session = false;
+                        state.session_start_ms = if (state.io_opt) |io| nowTuiMs(io) else 0;
                         if (robj.get("branch_generation")) |bg| if (bg == .integer and bg.integer >= 0) {
                             state.branch_generation = @intCast(bg.integer);
                         };
@@ -2760,4 +2761,36 @@ test "Wave 2a rpc: P1-01 tool_end path_gen, P1-12 has_more+reissue, P1-14 full m
     try handleRpcEvent(gpa, &state, &client, "{\"jsonrpc\":\"2.0\",\"id\":41,\"result\":{\"ok\":false,\"session_resolved\":false}}");
     try std.testing.expect(state.pending_approval != null);
     try std.testing.expectEqual(state_mod.ModalSubmitState.failed, state.pending_approval.?.submit_state);
+}
+
+test "new session resets elapsed time only on a matching successful reply" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const dev_null = try std.Io.Dir.openFileAbsolute(io, "/dev/null", .{ .mode = .write_only });
+    defer dev_null.close(io);
+    var client = serve.Client.connectFd(gpa, io, dev_null.handle);
+    var state = TuiAppState.init(false);
+    defer state.deinit(gpa);
+    state.io_opt = io;
+    state.session_start_ms = 1;
+    state.req_session_new = 81;
+    state.switching_session = true;
+
+    try handleRpcEvent(gpa, &state, &client, "{\"jsonrpc\":\"2.0\",\"id\":80,\"result\":{}}");
+    try std.testing.expect(state.session_start_ms == 1);
+    try std.testing.expect(state.req_session_new == 81);
+
+    try handleRpcEvent(gpa, &state, &client, "{\"jsonrpc\":\"2.0\",\"id\":81,\"error\":{\"code\":-32011,\"message\":\"busy\"}}");
+    try std.testing.expect(state.session_start_ms == 1);
+    try std.testing.expect(state.req_session_new == null);
+
+    state.req_session_new = 82;
+    state.switching_session = true;
+    const before = nowTuiMs(io);
+    try handleRpcEvent(gpa, &state, &client, "{\"jsonrpc\":\"2.0\",\"id\":82,\"result\":{\"branch_generation\":1}}");
+    const after = nowTuiMs(io);
+    try std.testing.expect(state.session_start_ms >= before);
+    try std.testing.expect(state.session_start_ms <= after);
+    try std.testing.expect(state.req_session_new == null);
+    try std.testing.expect(!state.switching_session);
 }
