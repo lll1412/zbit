@@ -29,7 +29,6 @@ import pty
 import re
 import select
 import shutil
-import socket
 import socketserver
 import struct
 import subprocess
@@ -79,6 +78,10 @@ def make_handler(mock_state: MockOpenAIState):
             self.wfile.write(body)
 
         def do_GET(self) -> None:
+            if self.path == "/offline/models":
+                # Accept the request but close without sending an HTTP response.
+                self.close_connection = True
+                return
             if self.path == "/focus/models":
                 return self._send_json(200, {"data": [
                     {"id": "fixture-vision", "supports_vision": True},
@@ -706,17 +709,16 @@ def check_connection_dialog(ws: Path, env: dict[str, str], port: int, mock: Mock
         p.write(b"/provider\r")
         see("Esc Skip")
         untouched()
-        # A socket bound without listen reliably refuses connections on loopback.
-        with socket.socket() as blocked:
-            blocked.bind(("127.0.0.1", 0))
-            offline = f"http://127.0.0.1:{blocked.getsockname()[1]}/v1"
-            p.write(b"\r" + offline.encode() + b"\rtest-offline\r")
-            see("Cannot connect")
-            assert offline in p.screen.full_text()
-            untouched()
-            p.write(b"\t\x15")
-            see("Enter Next")
-            assert "********" not in p.screen.full_text()
+        # A bound, non-listening socket may silently drop connections on macOS.
+        # Have the local fixture close the connection before the response instead.
+        offline = root + b"offline"
+        p.write(b"\r" + offline + b"\rtest-offline\r")
+        see("Cannot connect")
+        assert offline.decode() in p.screen.full_text()
+        untouched()
+        p.write(b"\t\x15")
+        see("Enter Next")
+        assert "********" not in p.screen.full_text()
         # Insert the missing letter with the caret, then exercise 401 and retry.
         p.write(root + b"lockd\x1b[De\rwrong-key\r")
         see("Access denied")

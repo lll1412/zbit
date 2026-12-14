@@ -1857,7 +1857,6 @@ pub const Session = struct {
         const probe = self.provider_probe orelse return error.ExpiredProbe;
         const target = id orelse self.ext.config.active_provider;
         const binding = ProviderProbe.fingerprint(target, url, try self.providerSecretLocked(target, url, key), key == null);
-        const activating = std.mem.eql(u8, target, self.ext.config.active_provider);
         if (self.probe_id != probe_id or !std.mem.eql(u8, &probe.binding, &binding)) return error.ExpiredProbe;
         if (std.mem.trim(u8, model, " \t\r\n").len == 0) return error.InvalidConfigValue;
         if (probe.models.len > 0) {
@@ -1873,7 +1872,8 @@ pub const Session = struct {
         for (probe.models) |m| {
             try self.ext.config.upsertDiscoveredModelForProvider(pid, m.id, m.context_window, m.max_output_tokens, m.supports_vision, m.supports_reasoning);
         }
-        if (activating) {
+        // The first named provider can replace the builtin active slot on upsert.
+        if (std.mem.eql(u8, pid, self.ext.config.active_provider)) {
             try self.selectModelForProviderLocked(pid, model, null, true);
         } else {
             try self.ext.config.saveGlobalConfig(self.io);

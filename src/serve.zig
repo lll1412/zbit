@@ -2954,6 +2954,53 @@ const RpcProviderMock = struct {
     }
 };
 
+test "RPC first named provider activates the probed model immediately and after reload" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const ws = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(ws);
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try agent.ExtManager.load(gpa, io, ws, .{ .global_dir = ws });
+    defer ext.deinit();
+    var reg = try agent.Registry.init(gpa, false);
+    defer reg.deinit();
+    const session = try agent.Session.create(&allocs, io, .{}, &ext, &reg);
+    defer session.deinit();
+    var hub = SubscriptionHub.init(gpa, io, 16);
+    defer hub.deinit();
+    var admin: RpcDispatcher = .{ .session = session, .hub = &hub, .role = .admin };
+
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var server = try addr.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    var mock = RpcProviderMock{ .io = io, .server = server, .count = 1, .payload =
+        \\{"data":[{"id":"first"},{"id":"confirmed"}]}
+    };
+    var group: std.Io.Group = .init;
+    defer group.cancel(io);
+    try group.concurrent(io, RpcProviderMock.serveTask, .{&mock});
+    const url = try gpa.print("http://127.0.0.1:{d}/v1", .{server.socket.address.getPort()});
+    defer gpa.free(url);
+    const probe = try std.json.Stringify.valueAlloc(gpa, .{ .jsonrpc = "2.0", .id = 1, .method = "provider/probe", .params = .{ .id = "custom", .base_url = url } }, .{});
+    defer gpa.free(probe);
+    const receipt = try admin.dispatchLine(gpa, probe);
+    defer gpa.free(receipt.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, receipt.response_json, "\"probe_id\":1") != null);
+    const connect = try std.json.Stringify.valueAlloc(gpa, .{ .jsonrpc = "2.0", .id = 2, .method = "provider/set", .params = .{ .id = "custom", .base_url = url, .probe_id = 1, .model = "confirmed" } }, .{});
+    defer gpa.free(connect);
+    const result = try admin.dispatchLine(gpa, connect);
+    defer gpa.free(result.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, result.response_json, "\"ok\":true") != null);
+    try std.testing.expectEqualStrings("custom", ext.config.active_provider);
+    try std.testing.expectEqualStrings("confirmed", session.cfg.model);
+    var saved = try agent.ExtManager.load(gpa, io, ws, .{ .global_dir = ws });
+    defer saved.deinit();
+    try std.testing.expectEqualStrings("custom", saved.config.active_provider);
+    try std.testing.expectEqualStrings("confirmed", saved.config.model);
+}
+
 test "RPC provider/get, provider/set, models/refresh, models/list, model/select and observer RBAC" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
