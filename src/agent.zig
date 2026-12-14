@@ -3830,7 +3830,7 @@ pub const SessionManager = struct {
         defer self.mutex.unlock(self.io);
         for (self.entries.items) |entry| {
             if (std.mem.eql(u8, entry.session_id, session_id)) {
-                if (entry.lifecycle == .closed) return null;
+                if (entry.lifecycle == .closed or entry.runner_exited) return null;
                 entry.leases += 1;
                 return entry;
             }
@@ -4931,9 +4931,7 @@ fn sessionEntryRunner(mgr: *SessionManager, entry: *SessionEntry) void {
     entry.session.run() catch {};
     mgr.mutex.lockUncancelable(mgr.io);
     entry.runner_exited = true;
-    if (entry.lifecycle != .closed) {
-        entry.lifecycle = .idle;
-    }
+    entry.lifecycle = .closed;
     mgr.cond.broadcast(mgr.io);
     mgr.mutex.unlock(mgr.io);
 }
@@ -15807,6 +15805,9 @@ test "PR1 SessionManager, SharedResources, FrozenPrefixCache, BudgetLedger and I
     try tmp.dir.writeFile(io, .{ .sub_path = "release_gate.flag", .data = "go\n" });
     try grp.await(io);
     mgr.runner_group.await(io) catch {};
+    try std.testing.expect(e1.runner_exited);
+    try std.testing.expectEqual(SessionLifecycle.closed, e1.lifecycle);
+    try std.testing.expect(mgr.acquireLease("root") == null);
     try std.testing.expect(mgr.shared.budget.remaining(io) < 100_000);
 }
 
