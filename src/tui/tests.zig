@@ -14,6 +14,7 @@ const layout = @import("layout.zig");
 const render = @import("render.zig");
 comptime {
     _ = @import("diff.zig");
+    _ = @import("fsm.zig");
 }
 
 fn createTestSocketPair() ![2]std.posix.fd_t {
