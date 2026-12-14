@@ -17,22 +17,31 @@ REPO="$(gh repo view --json nameWithOwner --jq .nameWithOwner)"
 OWNER="${REPO%%/*}"
 NAME="${REPO#*/}"
 
-PR_JSON="$(gh pr view "$PR_NUM" --json number,title,state,headRefOid,url)"
-CHECKS_JSON="$(gh pr checks "$PR_NUM" --json name,bucket,state,link)"
-ISSUE_COMMENTS_JSON="$(gh api --paginate --slurp "repos/$REPO/issues/$PR_NUM/comments?per_page=100")"
-REVIEW_COMMENTS_JSON="$(gh api --paginate --slurp "repos/$REPO/pulls/$PR_NUM/comments?per_page=100")"
-REVIEWS_JSON="$(gh api --paginate --slurp "repos/$REPO/pulls/$PR_NUM/reviews?per_page=100")"
-THREADS_JSON="$(gh api graphql --paginate --slurp \
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+gh pr view "$PR_NUM" --json number,title,state,headRefOid,url > "$TMP_DIR/pr.json"
+gh pr checks "$PR_NUM" --json name,bucket,state,link > "$TMP_DIR/checks.json"
+gh api --paginate --slurp "repos/$REPO/issues/$PR_NUM/comments?per_page=100" > "$TMP_DIR/issue_comments.json"
+gh api --paginate --slurp "repos/$REPO/pulls/$PR_NUM/comments?per_page=100" > "$TMP_DIR/review_comments.json"
+gh api --paginate --slurp "repos/$REPO/pulls/$PR_NUM/reviews?per_page=100" > "$TMP_DIR/reviews.json"
+gh api graphql --paginate --slurp \
     -F owner="$OWNER" \
     -F name="$NAME" \
     -F pr="$PR_NUM" \
-    -f query='query($owner:String!,$name:String!,$pr:Int!,$endCursor:String){repository(owner:$owner,name:$name){pullRequest(number:$pr){reviewThreads(first:100,after:$endCursor){nodes{isResolved isOutdated path line comments(first:10){nodes{author{login} body}}} pageInfo{hasNextPage endCursor}}}}}' \
-)"
+    -f query='query($owner:String!,$name:String!,$pr:Int!,$endCursor:String){repository(owner:$owner,name:$name){pullRequest(number:$pr){reviewThreads(first:100,after:$endCursor){nodes{isResolved isOutdated path line comments(first:100){nodes{databaseId author{login} body}}} pageInfo{hasNextPage endCursor}}}}}' \
+    > "$TMP_DIR/threads.json"
 
-python3 - "$ALLOW_NO_CODEX" "$PR_JSON" "$CHECKS_JSON" "$ISSUE_COMMENTS_JSON" "$REVIEW_COMMENTS_JSON" "$REVIEWS_JSON" "$THREADS_JSON" <<'PY'
+python3 - "$ALLOW_NO_CODEX" "$TMP_DIR" <<'PY'
 import json
+import os
 import re
 import sys
+
+
+def load_json(tmp_dir, name):
+    with open(os.path.join(tmp_dir, name), "r", encoding="utf-8") as f:
+        return json.load(f)
 
 
 def flatten_pages(raw_pages):
@@ -58,12 +67,14 @@ def is_codex_bot(actor):
 
 
 allow_no_codex = sys.argv[1] == "1"
-pr = json.loads(sys.argv[2])
-checks = json.loads(sys.argv[3])
-issue_comments = flatten_pages(json.loads(sys.argv[4]))
-review_comments = flatten_pages(json.loads(sys.argv[5]))
-reviews = flatten_pages(json.loads(sys.argv[6]))
-thread_pages = flatten_pages(json.loads(sys.argv[7]))
+tmp_dir = sys.argv[2]
+
+pr = load_json(tmp_dir, "pr.json")
+checks = load_json(tmp_dir, "checks.json")
+issue_comments = flatten_pages(load_json(tmp_dir, "issue_comments.json"))
+review_comments = flatten_pages(load_json(tmp_dir, "review_comments.json"))
+reviews = flatten_pages(load_json(tmp_dir, "reviews.json"))
+thread_pages = flatten_pages(load_json(tmp_dir, "threads.json"))
 
 head_sha = pr["headRefOid"]
 print(f"PR #{pr['number']}: {pr['title']} ({pr['state']} @ {head_sha[:7]})")
@@ -91,7 +102,7 @@ for cm in issue_comments:
     if m:
         codex_state = json.loads(m.group(1))
 
-# Aggregate every GraphQL review-thread page
+# Aggregate every GraphQL review-thread page and map resolved comment IDs
 threads = []
 for page in thread_pages:
     nodes = (
@@ -103,9 +114,18 @@ for page in thread_pages:
     )
     threads.extend(nodes)
 
-unresolved_threads = [t for t in threads if not t.get("isResolved")]
-for t in unresolved_threads:
+resolved_comment_ids = set()
+unresolved_threads = []
+for t in threads:
     nodes = (t.get("comments") or {}).get("nodes") or []
+    if t.get("isResolved"):
+        for c in nodes:
+            if c.get("databaseId") is not None:
+                resolved_comment_ids.add(c.get("databaseId"))
+    else:
+        unresolved_threads.append((t, nodes))
+
+for t, nodes in unresolved_threads:
     first = nodes[0] if nodes else {}
     author = (first.get("author") or {}).get("login", "reviewer")
     snippet = " ".join((first.get("body") or "").splitlines())[:160]
@@ -115,6 +135,7 @@ codex_inline_comments = [
     c for c in review_comments
     if is_codex_bot(c.get("user"))
     and c.get("commit_id") == head_sha
+    and c.get("id") not in resolved_comment_ids
 ]
 for c in codex_inline_comments:
     line = c.get("line") or c.get("original_line")
