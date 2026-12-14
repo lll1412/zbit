@@ -161,6 +161,19 @@ fn paintFocusedRow(body: vaxis.Window, row: u16, card_x: u16, card_w: u16, token
     }
 }
 
+/// A decode speed needs at least a quarter second of streaming behind it; a ten-token
+/// tool-call reply that took a millisecond would read "~10000 tok/s". `tokens / speed` is the
+/// sample length in seconds, so `tokens * 4 < speed` means it was shorter than 0.25 s.
+fn rateSampleTooShort(tokens: u64, speed: u32) bool {
+    return speed > 0 and tokens > 0 and tokens *| 4 < speed;
+}
+
+fn turnRate(m: md_mod.TurnMetrics) u32 {
+    const speed = m.rate();
+    if (m.live_rate == 0 and rateSampleTooShort(m.timed_tokens, speed)) return 0;
+    return speed;
+}
+
 fn rateLabel(fa: std.mem.Allocator, speed: u32, estimated: bool) ![]const u8 {
     if (speed == 0) return "--";
     return fa.print("{s}{d}", .{ if (estimated) "~" else "", speed });
@@ -3197,7 +3210,7 @@ fn renderWorkbenchBar(fa: std.mem.Allocator, win: vaxis.Window, bar: vaxis.Windo
     }
 
     const m = state.md.currentMetrics();
-    const speed = if (m) |turn| turn.rate() else 0;
+    const speed = if (m) |turn| turnRate(turn.*) else 0;
     const rate = if (speed == 0) "—" else try rateLabel(fa, speed, m.?.live_rate != 0 or m.?.rate_estimated);
     const used = if (m != null and m.?.prompt > 0) m.?.prompt else state.prompt_tokens;
     const capacity = if (m != null and m.?.window > 0) m.?.window else state.active_context_window;
@@ -5394,7 +5407,8 @@ fn renderFocusContext(fa: std.mem.Allocator, win: vaxis.Window, state: *TuiAppSt
     const prompt = state.prompt_tokens;
     const capacity = if (ct.loaded and ct.context_window > 0) ct.context_window else state.active_context_window;
     const cache_known = prompt > 0 and (state.cache_reported or state.cached_tokens > 0);
-    const rate = try rateLabel(fa, state.tok_per_sec, state.speed_estimated);
+    const last_rate: u32 = if (rateSampleTooShort(state.completion_tokens, state.tok_per_sec)) 0 else state.tok_per_sec;
+    const rate = try rateLabel(fa, last_rate, state.speed_estimated);
     const active = state.decode_start_ms != null and state.is_running;
     const metrics = state.md.turn_metrics.items;
     const last = metrics.len -| 1;
@@ -5402,7 +5416,7 @@ fn renderFocusContext(fa: std.mem.Allocator, win: vaxis.Window, state: *TuiAppSt
     const turn = if (metrics.len > 0) metrics[index] else md_mod.TurnMetrics{};
     const latest = index == last;
     const title = if (metrics.len > 0) try state.language().print(fa, "Turn {d} / {d}", "第 {d} / {d} 轮", .{ index + 1, metrics.len }) else state.language().text("No turns yet", "暂无回合记录");
-    const turn_rate = try rateLabel(fa, turn.rate(), turn.live_rate > 0 or turn.rate_estimated);
+    const turn_rate = try rateLabel(fa, turnRate(turn), turn.live_rate > 0 or turn.rate_estimated);
     const fmt_prompt = if (prompt > 0) try fa.print("{s}{d} / {d} tokens", .{ if (state.prompt_estimated) "~" else "", prompt, capacity }) else state.language().text("No prompt usage yet", "暂无请求用量");
     const stats = [_]struct { name: []const u8, value: []const u8 = "" }{
         .{ .name = title },

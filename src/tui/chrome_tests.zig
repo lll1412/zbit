@@ -2858,3 +2858,23 @@ test "approval target wraps within the rows the terminal leaves and marks a cut 
         _ = try locate(&h, "Message zbit");
     }
 }
+
+test "speed readout ignores samples shorter than a quarter second" {
+    const gpa = std.testing.allocator;
+    for ([_]u16{ 80, 120 }) |width| {
+        var h = try Harness.init(gpa, std.testing.io, width, 24);
+        defer h.deinit();
+        uxSetLang(&h, true);
+        try uxSetup(&h, .chat);
+        // 10 tokens at "10000 tok/s" = 1 ms of decoding: not a speed worth printing.
+        const turn = h.state.md.currentMetrics().?;
+        turn.record(100, 262144, false, null, 10, false, 10000);
+        try h.render();
+        try std.testing.expect(!(try h.screenHas("10000")));
+        // 600 more tokens at 50 tok/s = 12 s; the turn averages 610 / 12.001 = 51 tok/s.
+        turn.record(100, 262144, false, null, 600, false, 50);
+        try h.render();
+        try std.testing.expect(try h.screenHas("51"));
+        try std.testing.expect(!(try h.screenHas("10000")));
+    }
+}

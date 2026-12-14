@@ -54,7 +54,7 @@ P1 = loses information or breaks a decision; P2 = degrades legibility/learnabili
 | U2 | P1 | **Footer hints lose their verbs.** In stacked footers (< 90 cols) the fixed 34/28-col telemetry block wins over the hint, so `/` shows `↑↓  Tab  Enter  Esc` (80 cols) or nothing (40 cols). The user can no longer tell what the keys do. | `docs/ux/before/slash.80x24.txt`, `slash.40x24.txt`, M2 | ux | done |
 | U3 | P1 | **Selected rows and the search field fail contrast.** `fg_muted`, `fg_subtle_text`, `link`, `accent_alt` and code colours on `selection_bg` / `bg_input` fall to 2.74-4.4:1 in light/tokyonight/catppuccin/gruvbox/nord. | M1 | ux | done |
 | U4 | P2 | **Label column is a fixed 15 cols even when there is room.** `Reasoning toke…`, `Current settin…` at 80, 120 and 160 cols; `Compress conte…` at 40. | M2 | ux | done |
-| U5 | P2 | **Speed shown from near-zero samples.** After a tool-only turn the bar reads `~10000 tok/s` (reported by e2e). The number is meaningless below ~0.3 s of decode. | `docs/ux/before/*` and tmux capture | ux | todo |
+| U5 | P2 | **Speed shown from near-zero samples.** After a tool-only turn the bar reads `~10000 tok/s` (reported by e2e). The number is meaningless below ~0.3 s of decode. | `docs/ux/before/*` and tmux capture | ux | done |
 | U6 | P2 | **Markdown paragraph hard-breaks a URL that would fit on the next line** (`URL: h` / `ttps://raw...`) while the user-message block moves it whole. | `docs/ux/before/chat.80x24.txt` | perf (`layout.zig`/`markdown.zig`) | reported |
 | U7 | P2 | Fold footer `… 182 more lines · Enter: show all` is cut to `Enter: sh` at 40 cols without an ellipsis. | tmux capture 40x24 | ux | todo |
 | U8 | P3 | Approval panel replaces the composer's top rule, question panel keeps it. | `approval.80x24.txt` vs `question.80x24.txt` | ux | todo |
@@ -74,6 +74,7 @@ Each row links a finding to its commit and the metric movement. Filled in as com
 | `fix(tui): keep Esc and its verb in every popup footer tier` | U2 | M2 `hint_without_verb`: 7 -> 0. 80 cols: `↑↓  Tab  Enter  Esc` -> `↑↓ Select  Enter Open  Esc Close`; 40 cols: nothing -> `Esc Close` |
 | `fix(tui): size label columns to their content` | U4 | M2 `label_cut_by_column`: 14 -> 0. Usage panel: value column starts at `longest label + 5` (capped at 60% of the panel); settings: cap raised from 50% to 60% so `Code line numbers` fits at 40 cols |
 | `fix(tui): wrap the approval target instead of cutting its tail` | U1 | M2 `approval_target_hidden`: 12 -> 0 (tail required visible from 60 cols). 80x24: `Target: rm -rf ./build && zig build test --summary all -Doptimize=Relea…` -> two rows ending `-Doptimize=ReleaseSafe 中文参数`. Rows: up to 4, fewer when a 24-line terminal must keep the composer visible (centered modal dims one row below itself) |
+| `fix(tui): hide decode speed measured over less than 0.25 s` | U5 | status bar and usage page: `~10000 tok/s` after a 10-token tool-call reply -> `—`. Test `speed readout ignores samples shorter than a quarter second` fails without the fix |
 
 ## 5. Key-press counts
 
