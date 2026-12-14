@@ -3524,7 +3524,9 @@ pub const Session = struct {
                 return;
             }
 
-            // 调度顺序：非 close 控制/主命令优先 -> 空闲态 steer -> FIFO follow_up -> close
+            // 调度顺序：非 close 控制/主命令优先 -> 正常空闲态 steer -> FIFO follow_up -> close
+            // For child sessions, queued initial/follow_up envelopes always launch BEFORE
+            // any pre-start steer so step-0 drains pre-start steers into the objective turn.
             if (self.commands.items.len > 0 and self.commands.items[0] != .close) {
                 const cmd = self.commands.orderedRemove(0);
                 self.mutex.unlock(self.io);
@@ -3533,7 +3535,7 @@ pub const Session = struct {
                 continue;
             }
 
-            if (self.steer_queue.items.len > 0) {
+            if (!(self.lineage != null and self.follow_up_queue.items.len > 0) and self.steer_queue.items.len > 0) {
                 const st = self.steer_queue.orderedRemove(0);
                 const steer_seq = self.next_steer_seq;
                 self.next_steer_seq += 1;
@@ -4116,6 +4118,7 @@ pub const FrozenPrefixCache = struct {
 pub const BudgetLedger = struct {
     pub const Reservation = struct {
         amount: u64,
+        epoch: u64 = 0,
         settled: bool = false,
     };
 
@@ -4123,9 +4126,18 @@ pub const BudgetLedger = struct {
     hard_limit_tokens: u64 = 0,
     reserved_tokens: u64 = 0,
     spent_tokens: u64 = 0,
+    epoch: u64 = 0,
 
     pub fn init(hard_limit_tokens: u64) BudgetLedger {
         return .{ .hard_limit_tokens = hard_limit_tokens };
+    }
+
+    pub fn renewEpoch(self: *BudgetLedger, io: std.Io) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.epoch +|= 1;
+        self.reserved_tokens = 0;
+        self.spent_tokens = 0;
     }
 
     pub fn remaining(self: *BudgetLedger, io: std.Io) u64 {
@@ -4140,14 +4152,14 @@ pub const BudgetLedger = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         if (self.hard_limit_tokens == 0) {
-            return .{ .amount = 0 };
+            return .{ .amount = 0, .epoch = self.epoch };
         }
         const committed = self.spent_tokens +| self.reserved_tokens;
         const avail = self.hard_limit_tokens -| committed;
         const req = @max(@as(u64, 1), est_tokens);
         if (avail < req) return null;
         self.reserved_tokens += req;
-        return .{ .amount = req };
+        return .{ .amount = req, .epoch = self.epoch };
     }
 
     /// Settles `res` (`borrowed_in_cb`, mutated in place) with `actual_tokens` consumed.
@@ -4156,6 +4168,7 @@ pub const BudgetLedger = struct {
         res.settled = true;
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
+        if (res.epoch != self.epoch) return;
         self.reserved_tokens -|= res.amount;
         self.spent_tokens +|= actual_tokens;
     }
@@ -4925,6 +4938,10 @@ fn resetDelegationStateForRootSwitch(self: *Session) void {
         for (self.subagent_events.items) |*sev| sev.deinit(l0);
         self.subagent_events.clearRetainingCapacity();
         self.mutex.unlock(self.io);
+    }
+
+    if (self.owned_manager) |om| {
+        om.shared.budget.renewEpoch(self.io);
     }
 
     if (mgr) |m| {
@@ -6078,6 +6095,21 @@ fn finalizeChildPreLoopFailure(self: *Session, turn_id: u64, err_name: []const u
         self.mailbox_mutex.lockUncancelable(self.io);
         self.turn_active_for_steer = false;
         self.mailbox_mutex.unlock(self.io);
+    }
+    {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        var idx: usize = 0;
+        while (idx < self.steer_queue.items.len) {
+            if (self.steer_queue.items[idx].is_envelope) {
+                const st = self.steer_queue.orderedRemove(idx);
+                l0.free(st.client_op_id);
+                l0.free(st.text);
+                if (st.sender_id.len > 0) l0.free(st.sender_id);
+            } else {
+                idx += 1;
+            }
+        }
     }
 
     if (self.last_turn_unclosed) {
@@ -9529,8 +9561,9 @@ fn executeTurnLoop(
             return;
         }
 
-        // 下个 step 开始前注入运行中到达的 steer（不篡改飞行中请求前缀）
-        if (step_idx > 0) {
+        // For child sessions, also drain pre-start steers at step 0 into the objective turn;
+        // for root sessions, preserve next-step (`step_idx > 0`) steer injection semantics.
+        if (step_idx > 0 or self.lineage != null) {
             _ = try drainPendingSteersIntoL1(self, turn_id, step_idx);
         }
 
@@ -20602,14 +20635,131 @@ test "PR2 pre-loop child failure delivers completion and startNewSessionWal rese
     // Exhausted max_total_spawns=1 now blocks second spawn on the same root session
     try std.testing.expectError(error.SubagentQuotaExceeded, parent.resolveSubagentConfig(gpa, .{ .objective = "second" }));
 
-    // 2. Starting a new root session resets delegation quotas & child table cleanly
+    // 2. startNewSessionWal renews owned_manager BudgetLedger epoch, resets quotas, and clears old children
+    parent.owned_manager.?.shared.budget.hard_limit_tokens = 100;
+    parent.owned_manager.?.shared.budget.spent_tokens = 100;
+    try std.testing.expectEqual(@as(u64, 0), parent.owned_manager.?.shared.budget.remaining(io));
+
     try parent.startNewSessionWal();
-    var c2_cfg = try parent.resolveSubagentConfig(gpa, .{
-        .objective = "new root session child",
+    try std.testing.expectEqual(@as(u64, 100), parent.owned_manager.?.shared.budget.remaining(io));
+    const kids_after_reset = try parent.listChildrenAlloc(gpa);
+    defer Session.freeChildSummaries(gpa, kids_after_reset);
+    try std.testing.expectEqual(@as(usize, 0), kids_after_reset.len);
+
+    var post_reset_cfg = try parent.resolveSubagentConfig(gpa, .{
+        .objective = "after root reset",
         .role = "explore",
     });
-    defer c2_cfg.deinit(gpa);
-    const kids = try parent.listChildrenAlloc(gpa);
-    defer Session.freeChildSummaries(gpa, kids);
-    try std.testing.expectEqual(@as(usize, 0), kids.len);
+    defer post_reset_cfg.deinit(gpa);
+
+    // 3. Pre-start steer sitting in child queues alongside queued objective drains into that objective turn (no orphan turn)
+    const PrestartServer = struct {
+        io: std.Io,
+        gpa: std.mem.Allocator,
+        server: std.Io.net.Server,
+        http_calls: usize = 0,
+        saw_both_in_single_turn: bool = false,
+        fn serveTask(self: *@This()) void {
+            const stream = self.server.accept(self.io) catch return;
+            defer stream.close(self.io);
+            var rbuf: [16 * 1024]u8 = undefined;
+            var r = stream.reader(self.io, &rbuf);
+            var wbuf: [4096]u8 = undefined;
+            var w = stream.writer(self.io, &wbuf);
+            var clen: usize = 0;
+            while (r.interface.takeDelimiter('\n') catch null) |raw| {
+                const line = std.mem.trimEnd(u8, raw, "\r");
+                if (line.len == 0) break;
+                if (std.ascii.startsWithIgnoreCase(line, "Content-Length:")) {
+                    clen = std.fmt.parseInt(usize, std.mem.trim(u8, line["Content-Length:".len..], " \t"), 10) catch 0;
+                }
+            }
+            const body = self.gpa.alloc(u8, clen) catch return;
+            defer self.gpa.free(body);
+            if (clen > 0) _ = r.interface.readSliceAll(body) catch {};
+            self.http_calls += 1;
+            if (std.mem.indexOf(u8, body, "second objective") != null and
+                std.mem.indexOf(u8, body, "prestart hint") != null)
+            {
+                self.saw_both_in_single_turn = true;
+            }
+            const sse =
+                "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n" ++
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n" ++
+                "data: [DONE]\n\n";
+            w.interface.print(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                .{ sse.len, sse },
+            ) catch {};
+            w.interface.flush() catch {};
+        }
+    };
+
+    const addr_b = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var srv_b = try addr_b.listen(io, .{ .reuse_address = true });
+    defer srv_b.deinit(io);
+    const ep_b = try gpa.print("http://127.0.0.1:{d}/v1", .{srv_b.socket.address.getPort()});
+    defer gpa.free(ep_b);
+    var mock_b: PrestartServer = .{ .io = io, .gpa = gpa, .server = srv_b };
+    var grp_b: std.Io.Group = .init;
+    try grp_b.concurrent(io, PrestartServer.serveTask, .{&mock_b});
+    errdefer grp_b.cancel(io);
+
+    const c_reg = try buildChildRegistry(gpa, post_reset_cfg.effective_tools);
+    defer {
+        c_reg.deinit();
+        gpa.destroy(c_reg);
+    }
+    const prestart_child = try Session.create(&allocs, io, .{
+        .cwd = ws_abs,
+        .endpoint_url = ep_b,
+        .model = "mock-model",
+        .lineage = post_reset_cfg.lineage,
+    }, &ext, c_reg);
+    defer prestart_child.deinit();
+
+    // Queue follow_up objective + pre-start steer BEFORE Session.run starts
+    {
+        try prestart_child.mutex.lock(io);
+        defer prestart_child.mutex.unlock(io);
+        try prestart_child.follow_up_queue.append(gpa, .{
+            .client_op_id = try gpa.dupe(u8, "fu_pre_1"),
+            .text = try gpa.dupe(u8, "second objective"),
+            .is_envelope = true,
+            .input_mode = .follow_up,
+        });
+        try prestart_child.steer_queue.append(gpa, .{
+            .client_op_id = try gpa.dupe(u8, "st_pre_1"),
+            .text = try gpa.dupe(u8, "prestart hint"),
+            .is_envelope = true,
+        });
+    }
+
+    var child_run_grp: std.Io.Group = .init;
+    try child_run_grp.concurrent(io, struct {
+        fn runTask(s: *Session) void {
+            s.run() catch {};
+        }
+    }.runTask, .{prestart_child});
+    errdefer child_run_grp.cancel(io);
+
+    // Wait for exactly 1 `.done` event, then close child runner
+    while (true) {
+        if (prestart_child.pollEvent()) |ev| {
+            const is_done = (ev.payload == .done);
+            const ok = if (is_done) ev.payload.done.ok else false;
+            prestart_child.freeEvent(ev);
+            if (is_done) {
+                try std.testing.expect(ok);
+                break;
+            }
+        } else {
+            try io.sleep(.fromMilliseconds(5), .awake);
+        }
+    }
+    try prestart_child.pushCommand(.close);
+    try child_run_grp.await(io);
+    try grp_b.await(io);
+    try std.testing.expectEqual(@as(usize, 1), mock_b.http_calls);
+    try std.testing.expect(mock_b.saw_both_in_single_turn);
 }
