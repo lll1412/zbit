@@ -4589,7 +4589,7 @@ fn parseAgentDefContent(
         const next_pos = if (nl_opt) |nl| nl + 1 else after_open.len;
 
         const trimmed = std.mem.trim(u8, line, " \t");
-        if (std.mem.eql(u8, trimmed, "---")) {
+        if (std.mem.eql(u8, std.mem.trimEnd(u8, line, " \t"), "---")) {
             body = std.mem.trim(u8, after_open[next_pos..], "\r\n");
             found_close = true;
             break;
@@ -10147,7 +10147,7 @@ test "AgentDef discovers user and project agents/*.md, parses frontmatter format
         .sub_path = "proj/.agents/agents/reviewer.md",
         .data = "---\nname: reviewer\ndescription: Lower-precedence .agents reviewer\ntools: read\n---\nLower prompt.\n",
     });
-    // <cwd>/.zbit/agents: wins over .agents/agents and global/agents, with literal block-scalar description
+    // <cwd>/.zbit/agents: wins over .agents/agents and global/agents, with literal block-scalar description (including indented ---)
     try tmp.dir.writeFile(io, .{
         .sub_path = "proj/.zbit/agents/reviewer.md",
         .data =
@@ -10155,6 +10155,7 @@ test "AgentDef discovers user and project agents/*.md, parses frontmatter format
         \\name: reviewer
         \\description: |-
         \\  Narrowed project reviewer
+        \\  ---
         \\  Checks diffs strictly.
         \\tools: read, grep
         \\disallowed_tools: [write, bash]
@@ -10217,7 +10218,7 @@ test "AgentDef discovers user and project agents/*.md, parses frontmatter format
     const reviewer = ext.findAgentDef("reviewer").?;
     try std.testing.expectEqual(ConfigSource.project, reviewer.source);
     try std.testing.expect(std.mem.indexOf(u8, reviewer.source_path, ".zbit/agents/reviewer.md") != null);
-    try std.testing.expectEqualStrings("Narrowed project reviewer\nChecks diffs strictly.", reviewer.description);
+    try std.testing.expectEqualStrings("Narrowed project reviewer\n---\nChecks diffs strictly.", reviewer.description);
     try std.testing.expectEqual(@as(usize, 2), reviewer.tools.len);
     try std.testing.expectEqualStrings("read", reviewer.tools[0]);
     try std.testing.expectEqualStrings("grep", reviewer.tools[1]);
