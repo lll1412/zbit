@@ -1422,7 +1422,8 @@ pub const Session = struct {
         const attempt_id = self.next_attempt_id;
         self.next_attempt_id += 1;
 
-        const est_compact_tokens: u64 = @as(u64, estimateTokens(sys_prompt)) + @as(u64, estimateTokens(user_payload)) + 1024;
+        const compact_prompt_est: u64 = @as(u64, estimateTokens(sys_prompt)) + @as(u64, estimateTokens(user_payload));
+        const est_compact_tokens: u64 = compact_prompt_est + 1024;
         var budget_res_opt = try tryReserveSharedBudget(self, est_compact_tokens);
         defer releaseSharedBudgetUnused(self, &budget_res_opt);
 
@@ -1452,10 +1453,14 @@ pub const Session = struct {
             CompactCollector.onDelta,
             &collector,
         ) catch |err| {
-            if (collector.total_observed_output_bytes > 0) {
-                const est_p: u64 = @as(u64, estimateTokens(sys_prompt)) + @as(u64, estimateTokens(user_payload));
-                const est_o: u64 = @max(@as(u64, 1), @as(u64, (collector.total_observed_output_bytes + 3) / 4));
-                settleSharedBudget(self, &budget_res_opt, est_p + est_o);
+            if (collector.discarded_attempts > 0 or collector.cur_output_bytes > 0) {
+                const cur_in: u64 = if (collector.cur_output_bytes > 0) compact_prompt_est else 0;
+                const cur_out: u64 = if (collector.cur_output_bytes > 0) @max(@as(u64, 1), @as(u64, (collector.cur_output_bytes + 3) / 4)) else 0;
+                settleSharedBudget(
+                    self,
+                    &budget_res_opt,
+                    computeConsumedBudgetTokens(compact_prompt_est, collector.discarded_attempts, collector.discarded_output_bytes, cur_in, cur_out),
+                );
             }
             return err;
         };
@@ -1463,12 +1468,16 @@ pub const Session = struct {
         const actual_prompt = if (stats.usage.prompt_tokens > 0)
             stats.usage.prompt_tokens
         else
-            @as(u64, estimateTokens(sys_prompt)) + @as(u64, estimateTokens(user_payload));
+            compact_prompt_est;
         const actual_completion = if (stats.usage.completion_tokens > 0)
             stats.usage.completion_tokens
         else
             @as(u64, estimateTokens(collector.text.items));
-        settleSharedBudget(self, &budget_res_opt, actual_prompt + actual_completion);
+        settleSharedBudget(
+            self,
+            &budget_res_opt,
+            computeConsumedBudgetTokens(actual_prompt, collector.discarded_attempts, collector.discarded_output_bytes, actual_prompt, actual_completion),
+        );
 
         _ = l0;
         return self.applyCompactionResponse(collector.text.items, stats.finish, collector.tool_call_count, plan.mode);
@@ -3623,11 +3632,11 @@ pub const BudgetLedger = struct {
             return .{ .amount = 0 };
         }
         const committed = self.spent_tokens +| self.reserved_tokens;
-        if (committed >= self.hard_limit_tokens) return null;
-        const avail = self.hard_limit_tokens - committed;
-        const res_amt = @min(avail, @max(@as(u64, 1), est_tokens));
-        self.reserved_tokens += res_amt;
-        return .{ .amount = res_amt };
+        const avail = self.hard_limit_tokens -| committed;
+        const req = @max(@as(u64, 1), est_tokens);
+        if (avail < req) return null;
+        self.reserved_tokens += req;
+        return .{ .amount = req };
     }
 
     /// Settles `res` (`borrowed_in_cb`, mutated in place) with `actual_tokens` consumed.
@@ -7258,6 +7267,18 @@ fn settleSharedBudget(self: *Session, res_opt: *?BudgetLedger.Reservation, actua
     }
 }
 
+fn computeConsumedBudgetTokens(
+    prompt_tokens_per_attempt: u64,
+    discarded_attempts: u64,
+    discarded_output_bytes: usize,
+    cur_prompt_tokens: u64,
+    cur_completion_tokens: u64,
+) u64 {
+    const disc_in = discarded_attempts *| prompt_tokens_per_attempt;
+    const disc_out: u64 = if (discarded_output_bytes > 0) @max(@as(u64, 1), @as(u64, (discarded_output_bytes + 3) / 4)) else 0;
+    return disc_in +| disc_out +| cur_prompt_tokens +| cur_completion_tokens;
+}
+
 fn runModelStep(
     self: *Session,
     l2: std.mem.Allocator,
@@ -7338,10 +7359,15 @@ fn runModelStep(
         StepCollector.onDelta,
         step_ctx,
     ) catch |err| {
-        if (step_ctx.total_observed_output_bytes > 0) {
+        if (step_ctx.discarded_attempts > 0 or step_ctx.cur_output_bytes > 0) {
             const est_p: u64 = @as(u64, self.estimateTotalTokens());
-            const est_o: u64 = @max(@as(u64, 1), @as(u64, (step_ctx.total_observed_output_bytes + 3) / 4));
-            settleSharedBudget(self, &budget_res_opt, est_p + est_o);
+            const cur_in: u64 = if (step_ctx.cur_output_bytes > 0) est_p else 0;
+            const cur_out: u64 = if (step_ctx.cur_output_bytes > 0) @max(@as(u64, 1), @as(u64, (step_ctx.cur_output_bytes + 3) / 4)) else 0;
+            settleSharedBudget(
+                self,
+                &budget_res_opt,
+                computeConsumedBudgetTokens(est_p, step_ctx.discarded_attempts, step_ctx.discarded_output_bytes, cur_in, cur_out),
+            );
         }
         if (err == error.Interrupted) {
             traceEmitLlmRequest(self, l2, turn_id, step_idx, attempt_id, cfg_snap, null, false, "interrupted");
@@ -7384,7 +7410,17 @@ fn runModelStep(
             @as(f64, @floatFromInt(ms));
     }
 
-    settleSharedBudget(self, &budget_res_opt, out_stats.usage.prompt_tokens + out_stats.usage.completion_tokens);
+    settleSharedBudget(
+        self,
+        &budget_res_opt,
+        computeConsumedBudgetTokens(
+            out_stats.usage.prompt_tokens,
+            step_ctx.discarded_attempts,
+            step_ctx.discarded_output_bytes,
+            out_stats.usage.prompt_tokens,
+            out_stats.usage.completion_tokens,
+        ),
+    );
 
     {
         self.history_mutex.lockUncancelable(self.io);
@@ -9123,7 +9159,9 @@ const StepCollector = struct {
     l2: std.mem.Allocator,
     text: std.ArrayList(u8) = .empty,
     reasoning_bytes: usize = 0,
-    total_observed_output_bytes: usize = 0,
+    cur_output_bytes: usize = 0,
+    discarded_attempts: u64 = 0,
+    discarded_output_bytes: usize = 0,
     calls: std.ArrayList(CollectedCall) = .empty,
 
     fn init(session: *Session, l2: std.mem.Allocator) StepCollector {
@@ -9134,17 +9172,17 @@ const StepCollector = struct {
         const self: *StepCollector = @ptrCast(@alignCast(ctx));
         switch (delta) {
             .text => |t| {
-                self.total_observed_output_bytes += t.len;
+                self.cur_output_bytes += t.len;
                 try self.text.appendSlice(self.l2, t);
                 try emitEvent(self.session, .{ .text_delta = t });
             },
             .reasoning => |r| {
-                self.total_observed_output_bytes += r.len;
+                self.cur_output_bytes += r.len;
                 self.reasoning_bytes += r.len;
                 try emitEvent(self.session, .{ .reasoning_delta = r });
             },
             .tool_begin => |tb| {
-                self.total_observed_output_bytes += tb.id.len + tb.name.len;
+                self.cur_output_bytes += tb.id.len + tb.name.len;
                 try self.calls.append(self.l2, .{
                     .index = tb.index,
                     .id = try self.l2.dupe(u8, tb.id),
@@ -9152,7 +9190,7 @@ const StepCollector = struct {
                 });
             },
             .tool_args => |ta| {
-                self.total_observed_output_bytes += ta.chunk.len;
+                self.cur_output_bytes += ta.chunk.len;
                 for (self.calls.items) |*tc| {
                     if (tc.index == ta.index) {
                         try tc.args.appendSlice(self.l2, ta.chunk);
@@ -9161,6 +9199,9 @@ const StepCollector = struct {
                 }
             },
             .attempt_discarded => |ad| {
+                self.discarded_attempts += 1;
+                self.discarded_output_bytes += self.cur_output_bytes;
+                self.cur_output_bytes = 0;
                 self.text.clearRetainingCapacity();
                 for (self.calls.items) |*tc| tc.args.deinit(self.l2);
                 self.calls.clearRetainingCapacity();
@@ -9179,7 +9220,9 @@ const CompactCollector = struct {
     l2: std.mem.Allocator,
     text: std.ArrayList(u8) = .empty,
     tool_call_count: usize = 0,
-    total_observed_output_bytes: usize = 0,
+    cur_output_bytes: usize = 0,
+    discarded_attempts: u64 = 0,
+    discarded_output_bytes: usize = 0,
 
     fn init(l2: std.mem.Allocator) CompactCollector {
         return .{ .l2 = l2 };
@@ -9189,18 +9232,25 @@ const CompactCollector = struct {
         const self: *CompactCollector = @ptrCast(@alignCast(ctx));
         switch (delta) {
             .text => |t| {
-                self.total_observed_output_bytes += t.len;
+                self.cur_output_bytes += t.len;
                 try self.text.appendSlice(self.l2, t);
             },
             .reasoning => |r| {
-                self.total_observed_output_bytes += r.len;
+                self.cur_output_bytes += r.len;
             },
             .tool_begin => |tb| {
-                self.total_observed_output_bytes += tb.id.len + tb.name.len;
+                self.cur_output_bytes += tb.id.len + tb.name.len;
                 self.tool_call_count += 1;
             },
             .tool_args => |ta| {
-                self.total_observed_output_bytes += ta.chunk.len;
+                self.cur_output_bytes += ta.chunk.len;
+            },
+            .attempt_discarded => {
+                self.discarded_attempts += 1;
+                self.discarded_output_bytes += self.cur_output_bytes;
+                self.cur_output_bytes = 0;
+                self.text.clearRetainingCapacity();
+                self.tool_call_count = 0;
             },
             else => {},
         }
@@ -16136,4 +16186,111 @@ test "PR1 shared blob compaction replay and partial-stream interrupt budget sett
 
     try std.testing.expect(mgr.shared.budget.remaining(io) < before_rem);
     try std.testing.expect(mgr.shared.budget.spent_tokens > 0);
+}
+
+test "PR1 BudgetLedger rejects unaffordable estimates and settles discarded retries on success" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. Partial-remaining budget must reject reservations exceeding available tokens.
+    var ledger = BudgetLedger.init(100);
+    var r1 = ledger.tryReserve(io, 95).?;
+    ledger.settle(io, &r1, 95);
+    try std.testing.expectEqual(@as(u64, 5), ledger.remaining(io));
+    try std.testing.expect(ledger.tryReserve(io, 20) == null);
+    var r2 = ledger.tryReserve(io, 5).?;
+    ledger.settle(io, &r2, 5);
+    try std.testing.expectEqual(@as(u64, 0), ledger.remaining(io));
+
+    // 2. Successful retry after a partial truncated attempt settles discarded + final usage.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_rel = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(tmp_rel);
+    const tmp_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, tmp_rel, gpa);
+    defer gpa.free(tmp_abs);
+
+    const RetrySettleServer = struct {
+        io: std.Io,
+        gpa: std.mem.Allocator,
+        server: std.Io.net.Server,
+
+        fn serveTask(s: *@This()) void {
+            s.serve() catch {};
+        }
+
+        fn serve(s: *@This()) !void {
+            var idx: usize = 0;
+            while (idx < 2) : (idx += 1) {
+                const stream = try s.server.accept(s.io);
+                defer stream.close(s.io);
+                var rbuf: [4096]u8 = undefined;
+                var r = stream.reader(s.io, &rbuf);
+                var wbuf: [4096]u8 = undefined;
+                var w = stream.writer(s.io, &wbuf);
+                var clen: usize = 0;
+                while (try r.interface.takeDelimiter('\n')) |raw| {
+                    const line = std.mem.trimEnd(u8, raw, "\r");
+                    if (line.len == 0) break;
+                    if (std.ascii.startsWithIgnoreCase(line, "Content-Length:")) {
+                        clen = std.fmt.parseInt(usize, std.mem.trim(u8, line["Content-Length:".len..], " \t"), 10) catch 0;
+                    }
+                }
+                if (clen > 0) {
+                    const body = try s.gpa.alloc(u8, clen);
+                    defer s.gpa.free(body);
+                    _ = try r.interface.readSliceAll(body);
+                }
+                if (idx == 0) {
+                    // Truncated stream without [DONE] or finish_reason -> discarded & retried
+                    const partial = "data: {\"choices\":[{\"delta\":{\"content\":\"discarded_partial_stream\"}}]}\n\n";
+                    try w.interface.print(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                        .{ partial.len, partial },
+                    );
+                } else {
+                    const ok_sse =
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n" ++
+                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":5}}\n\n" ++
+                        "data: [DONE]\n\n";
+                    try w.interface.print(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                        .{ ok_sse.len, ok_sse },
+                    );
+                }
+                try w.interface.flush();
+            }
+        }
+    };
+
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var srv = try addr.listen(io, .{ .reuse_address = true });
+    defer srv.deinit(io);
+    const ep = try gpa.print("http://127.0.0.1:{d}/v1", .{srv.socket.address.getPort()});
+    defer gpa.free(ep);
+
+    var mock: RetrySettleServer = .{ .io = io, .gpa = gpa, .server = srv };
+    var srv_grp: std.Io.Group = .init;
+    try srv_grp.concurrent(io, RetrySettleServer.serveTask, .{&mock});
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    const mgr = try SessionManager.create(&allocs, io, .{ .budget_limit_tokens = 100_000 });
+    defer mgr.deinit();
+    var ext = try ext_mod.ExtManager.load(gpa, io, tmp_abs, .{});
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const entry = try mgr.createRootSession("retry_budget", .{
+        .cwd = tmp_abs,
+        .endpoint_url = ep,
+        .model = "mock-model",
+    }, &ext, &reg);
+    try entry.session.pushCommand(.{ .send_turn = .{ .client_op_id = "op_rt", .prompt = "retry" } });
+    try entry.session.pushCommand(.close);
+    try entry.session.run();
+    try srv_grp.await(io);
+
+    // Must exceed final attempt's 100 + 5 = 105 because discarded attempt is also accounted for!
+    try std.testing.expect(mgr.shared.budget.spent_tokens > 105);
 }
