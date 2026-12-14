@@ -20651,7 +20651,36 @@ test "PR2 pre-loop child failure delivers completion and startNewSessionWal rese
     parent.owned_manager.?.shared.budget.spent_tokens = 100;
     try std.testing.expectEqual(@as(u64, 0), parent.owned_manager.?.shared.budget.remaining(io));
 
+    const old_child = parent.owned_manager.?.acquireLease(c1.child_session_id).?;
+    defer parent.owned_manager.?.releaseLease(old_child);
+
+    // The child has delivered its final report, but a background process can outlive it.
+    {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const jobs = &old_child.session.jobs;
+        var sched = tools.Scheduler.init(arena.allocator(), io, jobs, &reg, null, null);
+        try sched.submitAtSlot(.{ .step_idx = 1, .tool_index = 0 }, .{
+            .call_id = "child_bg",
+            .name = "bash",
+            .args_json = "{\"command\":\"sleep 5\",\"background\":true}",
+        });
+        const result = try sched.joinAll();
+        defer jobs.killActiveJobs();
+        try std.testing.expect(!result[0].is_error);
+        try std.testing.expectEqual(@as(usize, 1), jobs.activeCount());
+        try std.testing.expectError(error.SessionBusy, parent.startNewSessionWal());
+    }
+    var retries: usize = 0;
+    while (old_child.session.jobs.activeCount() != 0 and retries < 200) : (retries += 1) {
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
     try parent.startNewSessionWal();
+    // A completion that arrived after the parent switched roots belongs to the old tree.
+    deliverChildCompletionToParent(old_child.session, 42, .failed, "late", &.{}, "{}");
+    try std.testing.expectEqual(@as(usize, 0), parent.seen_completion_keys.count());
+    try std.testing.expectEqual(@as(usize, 0), parent.pending_completions.items.len);
+    try std.testing.expect(parent.pollSubagentEvent() == null);
     try std.testing.expectEqual(@as(u64, 100), parent.owned_manager.?.shared.budget.remaining(io));
     const kids_after_reset = try parent.listChildrenAlloc(gpa);
     defer Session.freeChildSummaries(gpa, kids_after_reset);
@@ -20942,6 +20971,8 @@ test "PR2 terminal loop exit discards pending child steers and root interrupt ca
     while (nwait < 200 and !mock2.accepted.load(.acquire)) : (nwait += 1) {
         try io.sleep(.fromMilliseconds(5), .awake);
     }
+    try std.testing.expect(mock2.accepted.load(.acquire));
+    try std.testing.expectError(error.SessionBusy, root2.session.startNewSessionWal());
     try root2.session.pushCommand(.interrupt);
 
     // Grandchild MUST receive the cascaded interrupt through completed intermediate child!

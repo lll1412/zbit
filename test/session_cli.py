@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 import unittest
+import zlib
 from unittest.mock import patch
 
 import quality_e2e as q
@@ -58,6 +59,37 @@ class SessionCli(unittest.TestCase):
         (self.workspace / "empty.wal").touch()
         audit = json.loads(self.cli("session", "inspect", "empty.wal", "--json"))
         self.assertEqual(audit["health"], "healthy")
+
+    def test_rpc_invalid_import_preserves_bytes_and_creates_no_lock(self):
+        target = self.workspace / "incomplete.wal"
+        partial = b'deadbeef|{"seq":1'
+        target.write_bytes(partial)
+        with q.Rpc(binary, self.workspace, self.env) as rpc:
+            rpc.call("initialize")
+            rpc.call("session/resume", path=str(target), expected_error=-32602)
+            self.assertEqual(target.read_bytes(), partial)
+            self.assertFalse(Path(f"{target}.lock").exists())
+            self.assertFalse(self.mock.focus_requests)
+
+    def test_child_wal_rejection_preserves_torn_tail_and_lock_state(self):
+        record = b'{"schema_ver":2,"seq":1,"kind":"session_meta","payload":{"is_child":true}}'
+        original = f"{zlib.crc32(record):08x}|".encode() + record + b'\npartial'
+        for name, locked in (("subagents/child.wal", False), ("moved.wal", False), ("existing.wal", True)):
+            with self.subTest(name=name):
+                target = self.workspace / name
+                target.parent.mkdir(exist_ok=True)
+                target.write_bytes(original)
+                lock = Path(f"{target}.lock")
+                if locked:
+                    lock.touch()
+                with q.Rpc(binary, self.workspace, self.env) as rpc:
+                    rpc.call("initialize")
+                    rpc.call("session/resume", path=str(target), expected_error=-32602)
+                self.assertEqual((target.read_bytes(), lock.exists()), (original, locked))
+                result = self.process("session", "resume", target)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual((target.read_bytes(), lock.exists()), (original, locked))
+                self.assertFalse(self.mock.focus_requests)
 
     def test_missing_session_creates_neither_log_nor_lock(self):
         result = self.process("session", "resume", "missing-id")
