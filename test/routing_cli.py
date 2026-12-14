@@ -100,6 +100,18 @@ class Routing(unittest.TestCase):
         self.cli("run", "--no-save", "again")
         self.assertEqual(self.mock.pair_requests, [("two", row["id"], True), ("one", "shared", True)])
 
+    def test_explicit_provider_preserves_other_prefix(self):
+        self.providers()
+        for mode in ("override", "persist"):
+            with self.subTest(mode=mode):
+                self.mock.pair_requests.clear()
+                if mode == "persist":
+                    self.cli("model", "use", "--provider", "two", "one/nested")
+                    self.cli("run", "--no-save", "hello")
+                else:
+                    self.cli("run", "--provider", "two", "--model", "one/nested", "--no-save", "hello")
+                self.assertEqual(self.mock.pair_requests, [("two", "one/nested", True)])
+
     def color_count(self, *args):
         self.env.update(TERM="xterm-256color", COLORTERM="truecolor", LC_ALL="en_US.UTF-8")
         self.cli("config", "set", "model", "fixture-text")

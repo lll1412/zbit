@@ -21010,3 +21010,53 @@ test "rewind transaction: failed WAL append preserves branch, prompt and history
     try std.testing.expectEqualStrings("keep this turn", session.history.items[0].content);
     try std.testing.expectEqual(@as(usize, 0), session.last_rewound_prompt.len);
 }
+
+test "rewind transaction: writer failure survives a fresh session reload" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const allocs = mem_mod.Allocators.init(gpa);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(dir);
+    const path = try std.fs.path.join(gpa, &.{ dir, "reload.wal" });
+    defer gpa.free(path);
+    var ext = try ExtManager.load(gpa, io, dir, .{ .global_dir = dir });
+    defer ext.deinit();
+    {
+        var writer = try store.WalWriter.open(io, path);
+        defer writer.deinit(io);
+        _ = try writer.appendBatchFsync(io, gpa, &.{
+            .{ .seq = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"keep\"}" },
+            .{ .seq = 0, .kind = .step_assistant, .turn_id = 1, .payload_json = "{\"content\":\"answer\"}" },
+        });
+    }
+    {
+        var reg = try Registry.init(gpa, false);
+        defer reg.deinit();
+        const session = try Session.resumeFromLog(&allocs, io, path, &ext, &reg);
+        defer session.deinit();
+        const end = session.wal.?.offset;
+        // Fault the positional write itself, after staging and before fsync.
+        var vtable = io.vtable.*;
+        vtable.fileWritePositional = std.Io.failingFileWritePositional;
+        session.io.vtable = &vtable;
+        defer session.io = io;
+        try std.testing.expectError(error.BrokenPipe, session.rewindToTurn(0));
+        try std.testing.expect(session.wal.?.poisoned);
+        try std.testing.expectEqual(end, session.wal.?.offset);
+        try std.testing.expectEqual(@as(u32, 0), session.getBranchGeneration());
+        try std.testing.expectEqualStrings("keep", session.history.items[0].content);
+        try std.testing.expectEqualStrings("", session.last_rewound_prompt);
+    }
+    var reg = try Registry.init(gpa, false);
+    defer reg.deinit();
+    const reopened = try Session.resumeFromLog(&allocs, io, path, &ext, &reg);
+    defer reopened.deinit();
+    try std.testing.expectEqual(@as(u32, 0), reopened.getBranchGeneration());
+    try std.testing.expectEqual(@as(usize, 2), reopened.history.items.len);
+    try std.testing.expectEqualStrings("keep", reopened.history.items[0].content);
+    try std.testing.expectEqualStrings("answer", reopened.history.items[1].content);
+    try reopened.rewindToTurn(0);
+    try std.testing.expectEqual(@as(u32, 1), reopened.getBranchGeneration());
+}
