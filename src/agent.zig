@@ -131,6 +131,28 @@ pub const ExecutionGrant = struct {
     }
 };
 
+pub const TurnEndStatus = enum {
+    completed,
+    interrupted,
+    failed,
+};
+
+/// Lineage metadata attached to child sessions (`null` for root sessions).
+/// Input string slices are `copied_by_callee` on `Session.create`; stored slices are `immutable_shared` until `Session.deinit`.
+pub const SessionLineage = struct {
+    /// copied_by_callee on `Session.create`; immutable_shared until `Session.deinit`.
+    session_id: []const u8,
+    /// copied_by_callee on `Session.create`; immutable_shared until `Session.deinit`.
+    parent_session_id: []const u8,
+    /// copied_by_callee on `Session.create`; immutable_shared until `Session.deinit`.
+    root_session_id: []const u8,
+    depth: u16 = 1,
+    /// copied_by_callee on `Session.create`; immutable_shared until `Session.deinit`.
+    role: []const u8 = "",
+    parent_turn_id: u64 = 0,
+    parent_branch_generation: u32 = 0,
+};
+
 pub const Config = struct {
     endpoint_url: []const u8 = ext_mod.default_endpoint_url,
     api_key: []const u8 = "",
@@ -139,6 +161,11 @@ pub const Config = struct {
     sessions_dir: []const u8 = "",
     auto_remove_empty_wal: bool = false,
     blob_dir: []const u8 = "",
+    /// copied_by_callee: optional explicit session workspace root resolved into `Session.session_cwd`.
+    cwd: ?[]const u8 = null,
+    lineage: ?SessionLineage = null,
+    /// borrowed_in_cb: optional process-wide shared resources owned by `SessionManager`.
+    shared_resources: ?*SharedResources = null,
     max_steps_per_turn: u32 = 200,
     max_budget_tokens: u64 = 0,
     max_tokens_output: u32 = 4096,
@@ -522,6 +549,11 @@ pub const Session = struct {
     cfg: Config,
     ext: *ext_mod.ExtManager,
     reg: *tools.Registry,
+    lineage: ?SessionLineage = null,
+    session_cwd: []u8 = &.{},
+    /// borrowed_in_cb: optional shared resources owned by `SessionManager`.
+    shared: ?*SharedResources = null,
+    owns_pool: bool = true,
     pool_real: llm.ConnPoolAlias = undefined,
     jobs: tools.JobManager,
     mcp: ?*ext_mod.McpManager = null,
@@ -556,6 +588,10 @@ pub const Session = struct {
     next_steer_seq: u64 = 1,
     closed: bool = false,
     interrupted: std.atomic.Value(bool) = .init(false),
+    cancel_scope: tools.CancelScope = .init(),
+    net_cancel: llm.CancelSignal = .{},
+    last_turn_end_status: ?TurnEndStatus = null,
+    last_turn_unclosed: bool = false,
 
     last_prompt_tokens: u64 = 0,
     last_cached_tokens: u64 = 0,
@@ -700,7 +736,10 @@ pub const Session = struct {
             self.mcp_status_snapshot_json = &.{};
         }
         self.jobs.deinit();
-        deinitPoolRuntime(&self.pool_real);
+        self.net_cancel.deinit(self.io);
+        if (self.owns_pool) deinitPoolRuntime(&self.pool_real);
+        if (self.session_cwd.len > 0) l0.free(self.session_cwd);
+        if (self.lineage) |lin| freeSessionLineage(l0, lin);
         self.allocs.destroyPinnedArena(self.turn_arena);
         l0.free(self.l0_system_prompt);
         l0.destroy(self);
@@ -777,6 +816,27 @@ pub const Session = struct {
     /// 返回 immutable_shared 冻结系统提示词（用于 --dump-system-prompt 或测试审计）。
     pub fn dumpSystemPrompt(self: *const Session) []const u8 {
         return self.l0_system_prompt;
+    }
+
+    /// Returns the workspace root bound to this `Session` (`immutable_shared` until `deinit`).
+    pub fn effectiveCwd(self: *const Session) []const u8 {
+        if (self.session_cwd.len > 0) return self.session_cwd;
+        return self.ext.cwd;
+    }
+
+    fn toolBaseCwd(self: *const Session) []const u8 {
+        if (self.session_cwd.len > 0) return self.session_cwd;
+        return ".";
+    }
+
+    /// Returns the most recent persisted `turn_end` status (`completed`/`interrupted`/`failed`), or null if none/unclosed.
+    pub fn lastTurnEndStatus(self: *const Session) ?TurnEndStatus {
+        return self.last_turn_end_status;
+    }
+
+    /// True if WAL replay or live execution saw `turn_accepted` without a closing `turn_end` (crash indicator).
+    pub fn hasUnclosedTurn(self: *const Session) bool {
+        return self.last_turn_unclosed;
     }
 
     pub fn hasProviderEndpoint(self: *Session) bool {
@@ -1028,9 +1088,10 @@ pub const Session = struct {
             // Resolve the directory against the same cwd as readRestoreFile.
             // Keep the final component intact so a symlink cannot stand in for a file.
             var buf: [std.fs.max_path_bytes]u8 = undefined;
-            const parent = std.fs.path.dirname(snap.path) orelse ".";
+            const resolved_snap = try resolveSessionPath(self.toolBaseCwd(), keys.allocator(), snap.path);
+            const parent = std.fs.path.dirname(resolved_snap) orelse ".";
             const n = std.Io.Dir.cwd().realPathFile(self.io, parent, &buf) catch 0;
-            const key = if (n == 0) snap.path else try std.fs.path.join(keys.allocator(), &.{ buf[0..n], std.fs.path.basename(snap.path) });
+            const key = if (n == 0) resolved_snap else try std.fs.path.join(keys.allocator(), &.{ buf[0..n], std.fs.path.basename(resolved_snap) });
             const entry = try indices.getOrPut(alloc, key);
             if (!entry.found_existing) {
                 entry.value_ptr.* = files.items.len;
@@ -1042,7 +1103,7 @@ pub const Session = struct {
             }
         }
         for (files.items) |*file| {
-            const current = readRestoreFile(self.io, alloc, file.first.path) catch {
+            const current = readRestoreFile(self.io, alloc, self.toolBaseCwd(), file.first.path) catch {
                 file.conflict = true;
                 continue;
             };
@@ -1053,7 +1114,7 @@ pub const Session = struct {
     }
 
     fn originalBytes(self: *Session, alloc: std.mem.Allocator, snap: tools.EditSnapshotRef) ![]u8 {
-        const bytes = try self.blobs.readImmutable(self.io, alloc, snap.prev_blob_id orelse return error.BlobDigestMismatch);
+        const bytes = try activeBlobs(self).readImmutable(self.io, alloc, snap.prev_blob_id orelse return error.BlobDigestMismatch);
         errdefer alloc.free(bytes);
         if (!matchesDigest(bytes, snap.prev_sha256 orelse return error.BlobDigestMismatch)) return error.BlobDigestMismatch;
         return bytes;
@@ -1073,7 +1134,7 @@ pub const Session = struct {
         };
         const original = try self.originalBytes(alloc, selected.first);
         defer alloc.free(original);
-        const current = readRestoreFile(self.io, alloc, selected.first.path) catch null;
+        const current = readRestoreFile(self.io, alloc, self.toolBaseCwd(), selected.first.path) catch null;
         defer if (current) |bytes| alloc.free(bytes);
         const disk = current orelse "";
         var src = std.mem.splitScalar(u8, disk, '\n');
@@ -1117,8 +1178,10 @@ pub const Session = struct {
             for (files) |file| {
                 const orig_bytes = try self.originalBytes(l0, file.first);
                 defer l0.free(orig_bytes);
-                try writeFileAtomicSync(self.io, l0, file.first.path, orig_bytes, file.latest);
-                try self.jobs.recordFileState(file.first.path, .{
+                try writeFileAtomicSync(self.io, l0, self.toolBaseCwd(), file.first.path, orig_bytes, file.latest);
+                const snap_key = try resolveSessionPath(self.toolBaseCwd(), l0, file.first.path);
+                defer l0.free(snap_key);
+                try self.jobs.recordFileState(snap_key, .{
                     .mtime_ns = std.Io.Timestamp.now(self.io, .real).nanoseconds,
                     .size = orig_bytes.len,
                     .sha256 = file.first.prev_sha256.?,
@@ -1234,13 +1297,14 @@ pub const Session = struct {
         var saved_bytes: usize = 0;
 
         for (self.history.items[0..protect_start]) |*entry| {
-            if (self.blobs.root_dir.len == 0) continue;
+            const active_blobs = activeBlobs(self);
+            if (active_blobs.root_dir.len == 0) continue;
             if (entry.kind != .tool_result or entry.pruned) continue;
             if (entry.content.len <= 256) continue;
 
             const orig_len = entry.content.len;
             const blob_id: u64 = if (entry.blob_id) |bid| bid else blk: {
-                const res = try self.blobs.writeAtomicWithSha256(self.io, entry.content, "text/plain");
+                const res = try active_blobs.writeAtomicWithSha256(self.io, entry.content, "text/plain");
                 entry.blob_id = res.id;
                 break :blk res.id;
             };
@@ -1346,7 +1410,7 @@ pub const Session = struct {
 
         const stats = try llm.streamChat(
             self.io,
-            &self.pool_real,
+            activePool(self),
             l2,
             &self.frame_buf,
             .{
@@ -1356,6 +1420,9 @@ pub const Session = struct {
                 .parts = &.{},
                 .tools_json = "[]",
                 .tail_json = tail_json,
+                .opts = .{
+                    .inference_gate = activeInferenceGate(self),
+                },
             },
             attempt_id,
             CompactCollector.onDelta,
@@ -1458,8 +1525,9 @@ pub const Session = struct {
 
         // 5. 严格持久化序：blob -> replace -> dir -> compaction_checkpoint WAL
         var blob_id_opt: ?u64 = null;
-        if (self.blobs.root_dir.len > 0) {
-            const bres = try self.blobs.writeAtomicWithSha256(self.io, handoff_content, "text/plain");
+        const active_blobs = activeBlobs(self);
+        if (active_blobs.root_dir.len > 0) {
+            const bres = try active_blobs.writeAtomicWithSha256(self.io, handoff_content, "text/plain");
             blob_id_opt = bres.id;
         }
         const wal_payload = try l0.print(
@@ -1840,7 +1908,7 @@ pub const Session = struct {
             @memset(secret, 0);
             l0.free(secret);
         }
-        const models = llm.fetchModelsWithOptions(self.io, &self.pool_real, l0, url, secret, .{}) catch |err| switch (err) {
+        const models = llm.fetchModelsWithOptions(self.io, activePool(self), l0, url, secret, .{}) catch |err| switch (err) {
             error.ModelListUnsupported => try l0.alloc(llm.DiscoveredModel, 0),
             else => return err,
         };
@@ -2190,7 +2258,7 @@ pub const Session = struct {
             eff_key = if (key_src.len > 0) try l0.dupe(u8, key_src) else &.{};
         }
 
-        const models = llm.fetchModelsWithOptions(self.io, &self.pool_real, l0, eff_url, eff_key, .{
+        const models = llm.fetchModelsWithOptions(self.io, activePool(self), l0, eff_url, eff_key, .{
             .timeout_ms = opts.timeout_ms,
             .max_attempts = 1,
             .cancel_flag = opts.cancel_flag,
@@ -2658,7 +2726,8 @@ pub const Session = struct {
     /// 列举工作区相对文件路径（自动跳过 .git/.zig-cache/zig-out/node_modules/.zbit 等目录），返回 JSON `{"files":[...]}`。
     pub fn listWorkspaceFilesJson(self: *Session, alloc: std.mem.Allocator, query: []const u8, limit_raw: usize) ![]u8 {
         const effective_limit: usize = if (limit_raw == 0) workspace_scan_default_limit else @min(limit_raw, workspace_scan_max_limit);
-        const root = if (self.ext.cwd.len > 0) self.ext.cwd else ".";
+        const eff_cwd = self.effectiveCwd();
+        const root = if (eff_cwd.len > 0) eff_cwd else ".";
         const trimmed_q = std.mem.trim(u8, query, " \t\r\n");
 
         var arena = std.heap.ArenaAllocator.init(alloc);
@@ -2766,6 +2835,7 @@ pub const Session = struct {
                 errdefer l0.free(op_copy);
                 const txt_copy = try l0.dupe(u8, ij.text);
                 errdefer l0.free(txt_copy);
+                const ep = self.cancel_scope.issueEpoch(self.io);
 
                 try self.mutex.lock(self.io);
                 defer self.mutex.unlock(self.io);
@@ -2773,10 +2843,12 @@ pub const Session = struct {
                     .follow_up => try self.follow_up_queue.append(l0, .{
                         .client_op_id = op_copy,
                         .text = txt_copy,
+                        .enqueue_epoch = ep,
                     }),
                     .steer => try self.steer_queue.append(l0, .{
                         .client_op_id = op_copy,
                         .text = txt_copy,
+                        .enqueue_epoch = ep,
                     }),
                 }
                 self.cmd_cond.signal(self.io);
@@ -2786,13 +2858,20 @@ pub const Session = struct {
         }
 
         const owned: OwnedCommand = switch (cmd) {
-            .send_turn => |st| .{ .send_turn = .{
-                .client_op_id = try l0.dupe(u8, st.client_op_id),
-                .prompt = try l0.dupe(u8, st.prompt),
-            } },
+            .send_turn => |st| blk: {
+                const op_copy = try l0.dupe(u8, st.client_op_id);
+                errdefer l0.free(op_copy);
+                const pr_copy = try l0.dupe(u8, st.prompt);
+                const ep = self.cancel_scope.issueEpoch(self.io);
+                break :blk .{ .send_turn = .{
+                    .client_op_id = op_copy,
+                    .prompt = pr_copy,
+                    .enqueue_epoch = ep,
+                } };
+            },
             .inject => unreachable,
             .interrupt => blk: {
-                self.interrupted.store(true, .release);
+                self.cancel_scope.cancel(self.io);
                 self.cancelPendingInteractions();
                 break :blk .interrupt;
             },
@@ -2803,7 +2882,7 @@ pub const Session = struct {
                 .note = try l0.dupe(u8, ru.note),
             } },
             .close => blk: {
-                self.interrupted.store(true, .release);
+                self.cancel_scope.cancelActiveOnly(self.io);
                 self.cancelPendingInteractions();
                 break :blk .close;
             },
@@ -2922,7 +3001,7 @@ pub const Session = struct {
                 }
                 if (l0.print("<user_steer seq=\"{d}\">{s}</user_steer>", .{ steer_seq, st.text })) |wrapped| {
                     defer l0.free(wrapped);
-                    executeTurnSafe(self, wrapped);
+                    executeTurnSafe(self, wrapped, st.enqueue_epoch);
                 } else |err| {
                     emitEvent(self, .{ .done = .{ .turn_id = self.next_turn_id -| 1, .ok = false, .err_msg = @errorName(err) } }) catch {};
                 }
@@ -2936,7 +3015,7 @@ pub const Session = struct {
                     l0.free(fu.client_op_id);
                     l0.free(fu.text);
                 }
-                executeTurnSafe(self, fu.text);
+                executeTurnSafe(self, fu.text, fu.enqueue_epoch);
                 continue;
             }
 
@@ -3381,6 +3460,430 @@ pub const Session = struct {
     }
 };
 
+/// 按内容 SHA-256 共享的冻结 L0 前缀缓存（`immutable_shared` 直至 `FrozenPrefixCache.deinit`）。
+pub const FrozenPrefixCache = struct {
+    const Entry = struct {
+        sha256: [32]u8,
+        system_prompt: []u8,
+        tools_json: []u8,
+        breakdown: L0PrefixBreakdown,
+        hits: u64 = 0,
+    };
+
+    pub const View = struct {
+        /// immutable_shared until `FrozenPrefixCache.deinit`.
+        system_prompt: []const u8,
+        /// immutable_shared until `FrozenPrefixCache.deinit`.
+        tools_json: []const u8,
+        breakdown: L0PrefixBreakdown,
+        cache_hit: bool,
+    };
+
+    l0: std.mem.Allocator,
+    mutex: std.Io.Mutex = .init,
+    entries: std.ArrayList(Entry) = .empty,
+
+    pub fn init(l0: std.mem.Allocator) FrozenPrefixCache {
+        return .{ .l0 = l0 };
+    }
+
+    pub fn deinit(self: *FrozenPrefixCache, io: std.Io) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        for (self.entries.items) |e| {
+            self.l0.free(e.system_prompt);
+            self.l0.free(e.tools_json);
+        }
+        self.entries.deinit(self.l0);
+    }
+
+    /// `system_prompt` and `tools_json` are `copied_by_callee` on cache miss.
+    pub fn getOrPut(
+        self: *FrozenPrefixCache,
+        io: std.Io,
+        system_prompt: []const u8,
+        tools_json: []const u8,
+        breakdown: L0PrefixBreakdown,
+    ) !View {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        for (self.entries.items) |*e| {
+            if (std.mem.eql(u8, &e.sha256, &breakdown.sha256)) {
+                e.hits += 1;
+                return .{
+                    .system_prompt = e.system_prompt,
+                    .tools_json = e.tools_json,
+                    .breakdown = e.breakdown,
+                    .cache_hit = true,
+                };
+            }
+        }
+        const sp_dup = try self.l0.dupe(u8, system_prompt);
+        errdefer self.l0.free(sp_dup);
+        const tj_dup = try self.l0.dupe(u8, tools_json);
+        errdefer self.l0.free(tj_dup);
+        try self.entries.append(self.l0, .{
+            .sha256 = breakdown.sha256,
+            .system_prompt = sp_dup,
+            .tools_json = tj_dup,
+            .breakdown = breakdown,
+        });
+        return .{
+            .system_prompt = sp_dup,
+            .tools_json = tj_dup,
+            .breakdown = breakdown,
+            .cache_hit = false,
+        };
+    }
+
+    pub fn entryCount(self: *FrozenPrefixCache, io: std.Io) usize {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return self.entries.items.len;
+    }
+
+    pub fn totalHits(self: *FrozenPrefixCache, io: std.Io) u64 {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        var sum: u64 = 0;
+        for (self.entries.items) |e| sum += e.hits;
+        return sum;
+    }
+};
+
+/// 树级硬 Token 预算账本：请求前预留估算用量，响应后按实际结算多退少补。
+pub const BudgetLedger = struct {
+    pub const Reservation = struct {
+        amount: u64,
+        settled: bool = false,
+    };
+
+    mutex: std.Io.Mutex = .init,
+    hard_limit_tokens: u64 = 0,
+    reserved_tokens: u64 = 0,
+    spent_tokens: u64 = 0,
+
+    pub fn init(hard_limit_tokens: u64) BudgetLedger {
+        return .{ .hard_limit_tokens = hard_limit_tokens };
+    }
+
+    pub fn remaining(self: *BudgetLedger, io: std.Io) u64 {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.hard_limit_tokens == 0) return std.math.maxInt(u64);
+        const committed = self.spent_tokens +| self.reserved_tokens;
+        return self.hard_limit_tokens -| committed;
+    }
+
+    pub fn tryReserve(self: *BudgetLedger, io: std.Io, est_tokens: u64) ?Reservation {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.hard_limit_tokens == 0) {
+            return .{ .amount = 0 };
+        }
+        const committed = self.spent_tokens +| self.reserved_tokens;
+        if (committed >= self.hard_limit_tokens) return null;
+        const avail = self.hard_limit_tokens - committed;
+        const res_amt = @min(avail, @max(@as(u64, 1), est_tokens));
+        self.reserved_tokens += res_amt;
+        return .{ .amount = res_amt };
+    }
+
+    /// Settles `res` (`borrowed_in_cb`, mutated in place) with `actual_tokens` consumed.
+    pub fn settle(self: *BudgetLedger, io: std.Io, res: *Reservation, actual_tokens: u64) void {
+        if (res.settled) return;
+        res.settled = true;
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.reserved_tokens -|= res.amount;
+        self.spent_tokens +|= actual_tokens;
+    }
+
+    /// Releases unused reservation `res` (`borrowed_in_cb`, mutated in place).
+    pub fn releaseUnused(self: *BudgetLedger, io: std.Io, res: *Reservation) void {
+        self.settle(io, res, 0);
+    }
+};
+
+pub const SharedResourcesOptions = struct {
+    blob_dir: []const u8 = "",
+    /// borrowed_in_cb: optional pre-existing BlobStore to alias instead of creating a new one.
+    external_blobs: ?*store.BlobStore = null,
+    max_concurrent_inference: u32 = 8,
+    budget_limit_tokens: u64 = 0,
+    net_caps: llm.NetCapsAlias = .{},
+};
+
+/// 进程级共享资源（工作区唯一 BlobStore、共享 ConnPool、FIFO InferenceGate、L0 缓存与树级预算账本）。
+pub const SharedResources = struct {
+    l0: std.mem.Allocator,
+    io: std.Io,
+    owned_blob_dir: []u8 = &.{},
+    owned_blobs: store.BlobStore,
+    /// borrowed_in_cb: optional external BlobStore pointer; when null, `blobs()` returns `&self.owned_blobs`.
+    external_blobs: ?*store.BlobStore = null,
+    pool: llm.ConnPoolAlias,
+    inference: llm.InferenceGate,
+    prefixes: FrozenPrefixCache,
+    budget: BudgetLedger,
+
+    pub fn init(l0: std.mem.Allocator, io: std.Io, opts: SharedResourcesOptions) !SharedResources {
+        const bdir_dup: []u8 = if (opts.blob_dir.len > 0) try l0.dupe(u8, opts.blob_dir) else &.{};
+        errdefer if (bdir_dup.len > 0) l0.free(bdir_dup);
+        var pool = try llm.initConnPoolWithCaps(l0, io, opts.net_caps);
+        errdefer pool.deinit();
+        return .{
+            .l0 = l0,
+            .io = io,
+            .owned_blob_dir = bdir_dup,
+            .owned_blobs = store.BlobStore.init(bdir_dup),
+            .external_blobs = opts.external_blobs,
+            .pool = pool,
+            .inference = llm.InferenceGate.init(opts.max_concurrent_inference),
+            .prefixes = FrozenPrefixCache.init(l0),
+            .budget = BudgetLedger.init(opts.budget_limit_tokens),
+        };
+    }
+
+    pub fn deinit(self: *SharedResources) void {
+        self.prefixes.deinit(self.io);
+        self.pool.deinit();
+        if (self.owned_blob_dir.len > 0) {
+            self.l0.free(self.owned_blob_dir);
+            self.owned_blob_dir = &.{};
+        }
+    }
+
+    /// Returns the workspace `BlobStore` (`immutable_shared` pointer valid until `SharedResources.deinit`).
+    pub fn blobs(self: *SharedResources) *store.BlobStore {
+        return self.external_blobs orelse &self.owned_blobs;
+    }
+};
+
+pub const SessionLifecycle = enum {
+    created,
+    running,
+    idle,
+    cancelling,
+    closed,
+};
+
+pub const SessionEntry = struct {
+    session_id: []u8,
+    /// owned_transfer managed by `SessionManager`.
+    session: *Session,
+    lifecycle: SessionLifecycle = .created,
+    leases: u32 = 0,
+    runner_started: bool = false,
+    runner_exited: bool = false,
+};
+
+/// 轻量会话树管理器：统一托管 `SharedResources` 与所有 `SessionEntry` 的固定地址生命周期及租约计数。
+pub const SessionManager = struct {
+    allocs: *const mem_mod.Allocators,
+    io: std.Io,
+    shared: SharedResources,
+    mutex: std.Io.Mutex = .init,
+    cond: std.Io.Condition = .init,
+    entries: std.ArrayList(*SessionEntry) = .empty,
+    runner_group: std.Io.Group = .init,
+    closing: bool = false,
+
+    /// Allocates and initializes a `SessionManager` (`owned_transfer`, freed by `deinit()`).
+    /// `allocs` is `immutable_shared` for the lifetime of the returned manager; `opts` slices are `copied_by_callee`.
+    pub fn create(
+        allocs: *const mem_mod.Allocators,
+        io: std.Io,
+        opts: SharedResourcesOptions,
+    ) !*SessionManager {
+        const l0 = allocs.l0;
+        const mgr = try l0.create(SessionManager);
+        errdefer l0.destroy(mgr);
+        var shared = try SharedResources.init(l0, io, opts);
+        errdefer shared.deinit();
+        mgr.* = .{
+            .allocs = allocs,
+            .io = io,
+            .shared = shared,
+        };
+        return mgr;
+    }
+
+    pub fn deinit(self: *SessionManager) void {
+        const l0 = self.allocs.l0;
+        self.shutdown();
+        self.runner_group.await(self.io) catch {};
+
+        self.mutex.lockUncancelable(self.io);
+        while (self.hasActiveLeasesLocked()) {
+            self.cond.wait(self.io, &self.mutex) catch break;
+        }
+        const items = self.entries.items;
+        self.mutex.unlock(self.io);
+
+        for (items) |entry| {
+            entry.session.deinit();
+            l0.free(entry.session_id);
+            l0.destroy(entry);
+        }
+        self.entries.deinit(l0);
+        self.shared.deinit();
+        l0.destroy(self);
+    }
+
+    /// Creates and registers a root `Session` (`session.lineage == null`) wired to `self.shared`.
+    /// `session_id` and `cfg` slices are `copied_by_callee`; `ext` and `reg` are `immutable_shared` outliving `SessionManager`.
+    /// Returned `*SessionEntry` is `immutable_shared` until `SessionManager.deinit`.
+    pub fn createRootSession(
+        self: *SessionManager,
+        session_id: []const u8,
+        cfg: Config,
+        ext: *ext_mod.ExtManager,
+        reg: *tools.Registry,
+    ) !*SessionEntry {
+        var eff_cfg = cfg;
+        eff_cfg.lineage = null;
+        eff_cfg.shared_resources = &self.shared;
+        const sess = try Session.create(self.allocs, self.io, eff_cfg, ext, reg);
+        errdefer sess.deinit();
+        return self.registerSession(session_id, sess);
+    }
+
+    /// Registers an existing `*Session` (`sess` is `owned_transfer` into `SessionManager`; `session_id` is `copied_by_callee`).
+    /// Returned `*SessionEntry` is `immutable_shared` until `SessionManager.deinit`.
+    pub fn registerSession(self: *SessionManager, session_id: []const u8, sess: *Session) !*SessionEntry {
+        const l0 = self.allocs.l0;
+        const id_dup = try l0.dupe(u8, session_id);
+        errdefer l0.free(id_dup);
+        const entry = try l0.create(SessionEntry);
+        errdefer l0.destroy(entry);
+        entry.* = .{
+            .session_id = id_dup,
+            .session = sess,
+        };
+
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.closing) return error.SessionManagerClosed;
+        try self.entries.append(l0, entry);
+        return entry;
+    }
+
+    pub fn startEntryRunner(self: *SessionManager, entry: *SessionEntry) !void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.closing) return error.SessionManagerClosed;
+        if (entry.runner_started) return;
+        entry.runner_started = true;
+        entry.lifecycle = .running;
+        try self.runner_group.concurrent(self.io, sessionEntryRunner, .{ self, entry });
+    }
+
+    /// Acquires a lease on `session_id` (`borrowed_in_cb`) preventing teardown until `releaseLease` is called.
+    /// Returned `*SessionEntry` is `immutable_shared` until `releaseLease` / `SessionManager.deinit`.
+    pub fn acquireLease(self: *SessionManager, session_id: []const u8) ?*SessionEntry {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        for (self.entries.items) |entry| {
+            if (std.mem.eql(u8, entry.session_id, session_id)) {
+                if (entry.lifecycle == .closed) return null;
+                entry.leases += 1;
+                return entry;
+            }
+        }
+        return null;
+    }
+
+    pub fn releaseLease(self: *SessionManager, entry: *SessionEntry) void {
+        self.mutex.lockUncancelable(self.io);
+        if (entry.leases > 0) entry.leases -= 1;
+        self.cond.broadcast(self.io);
+        self.mutex.unlock(self.io);
+    }
+
+    /// Returns the root `SessionEntry` (`immutable_shared` until `SessionManager.deinit`), or null if absent.
+    pub fn getRootEntry(self: *SessionManager) ?*SessionEntry {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        for (self.entries.items) |entry| {
+            if (entry.session.lineage == null) return entry;
+        }
+        return null;
+    }
+
+    pub fn entryCount(self: *SessionManager) usize {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.entries.items.len;
+    }
+
+    /// Requests cancellation for `session_id` (`borrowed_in_cb`); returns true if found.
+    pub fn cancelSession(self: *SessionManager, session_id: []const u8) bool {
+        var target: ?*Session = null;
+        self.mutex.lockUncancelable(self.io);
+        for (self.entries.items) |entry| {
+            if (std.mem.eql(u8, entry.session_id, session_id)) {
+                if (entry.lifecycle != .closed) entry.lifecycle = .cancelling;
+                target = entry.session;
+                break;
+            }
+        }
+        self.mutex.unlock(self.io);
+        if (target) |sess| {
+            sess.pushCommand(.interrupt) catch {
+                sess.cancel_scope.cancel(self.io);
+                sess.cancelPendingInteractions();
+            };
+            return true;
+        }
+        return false;
+    }
+
+    pub fn cancelAll(self: *SessionManager) void {
+        const l0 = self.allocs.l0;
+        var targets: std.ArrayList(*Session) = .empty;
+        defer targets.deinit(l0);
+        self.mutex.lockUncancelable(self.io);
+        for (self.entries.items) |entry| {
+            if (entry.lifecycle != .closed) entry.lifecycle = .cancelling;
+            targets.append(l0, entry.session) catch {};
+        }
+        self.mutex.unlock(self.io);
+        for (targets.items) |sess| {
+            sess.pushCommand(.interrupt) catch {
+                sess.cancel_scope.cancel(self.io);
+                sess.cancelPendingInteractions();
+            };
+        }
+    }
+
+    pub fn shutdown(self: *SessionManager) void {
+        const l0 = self.allocs.l0;
+        var targets: std.ArrayList(*Session) = .empty;
+        defer targets.deinit(l0);
+        self.mutex.lockUncancelable(self.io);
+        self.closing = true;
+        for (self.entries.items) |entry| {
+            if (entry.lifecycle != .closed) entry.lifecycle = .cancelling;
+            targets.append(l0, entry.session) catch {};
+        }
+        self.mutex.unlock(self.io);
+        for (targets.items) |sess| {
+            sess.pushCommand(.close) catch {
+                sess.cancel_scope.cancel(self.io);
+                sess.cancelPendingInteractions();
+            };
+        }
+    }
+
+    fn hasActiveLeasesLocked(self: *const SessionManager) bool {
+        for (self.entries.items) |entry| {
+            if (entry.leases > 0) return true;
+        }
+        return false;
+    }
+};
+
 // ════════════════ § 2 内部调度、L0/L1/WAL/压缩实现与全面测试 ════════════════
 
 const AcquiredNewWal = struct {
@@ -3435,6 +3938,8 @@ const StagedWalHydration = struct {
     next_turn_id: u64 = 1,
     branch_generation: u32 = 0,
     compaction_count: u32 = 0,
+    last_turn_end_status: ?TurnEndStatus = null,
+    last_turn_unclosed: bool = false,
 
     fn deinit(self: *StagedWalHydration, l0: std.mem.Allocator) void {
         for (self.history.items) |*e| freeHistoryEntry(l0, e);
@@ -3448,6 +3953,19 @@ const StagedWalHydration = struct {
         self.* = .{};
     }
 };
+
+fn parseTurnEndStatusFromPayload(l0: std.mem.Allocator, payload_json: []const u8) TurnEndStatus {
+    // Backward-compatible v1 WAL records wrote "{}" without an explicit status field -> .completed.
+    if (payload_json.len <= 2) return .completed;
+    const parsed = std.json.parseFromSlice(std.json.Value, l0, payload_json, .{ .ignore_unknown_fields = true }) catch return .completed;
+    defer parsed.deinit();
+    if (parsed.value != .object) return .completed;
+    const sv = parsed.value.object.get("status") orelse return .completed;
+    if (sv != .string) return .completed;
+    if (std.mem.eql(u8, sv.string, "interrupted")) return .interrupted;
+    if (std.mem.eql(u8, sv.string, "failed")) return .failed;
+    return .completed;
+}
 
 fn stageWalHydrationFromRecords(
     self: *Session,
@@ -3478,8 +3996,10 @@ fn stageWalHydrationFromRecords(
         break :blk self.cfg.keep_recent_tokens;
     };
 
+    var last_acc_ridx: ?usize = null;
     for (active_idxs) |ridx| {
         const rec = recs[ridx];
+        if (rec.kind == .turn_accepted) last_acc_ridx = ridx;
         if (rec.payload_json.len <= 2) continue;
 
         const parsed = std.json.parseFromSlice(std.json.Value, l0, rec.payload_json, .{ .ignore_unknown_fields = true }) catch continue;
@@ -3605,6 +4125,20 @@ fn stageWalHydrationFromRecords(
         }
     }
 
+    if (last_acc_ridx) |acc_idx| {
+        const acc_rec = recs[acc_idx];
+        staged.last_turn_unclosed = true;
+        staged.last_turn_end_status = null;
+        for (recs[acc_idx + 1 ..]) |cand| {
+            if (cand.kind == .turn_accepted or cand.kind == .branch_fork or cand.kind == .branch_restore) break;
+            if (cand.kind == .turn_end and cand.turn_id == acc_rec.turn_id and cand.branch_generation == acc_rec.branch_generation) {
+                staged.last_turn_end_status = parseTurnEndStatusFromPayload(l0, cand.payload_json);
+                staged.last_turn_unclosed = false;
+                break;
+            }
+        }
+    }
+
     if (try buildRepairedHistoryList(l0, staged.history.items)) |repaired| {
         for (staged.history.items) |*e| freeHistoryEntry(l0, e);
         staged.history.deinit(l0);
@@ -3708,6 +4242,8 @@ fn commitStagedWalHydration(
     }
 
     self.next_turn_id = staged.next_turn_id;
+    self.last_turn_end_status = staged.last_turn_end_status;
+    self.last_turn_unclosed = staged.last_turn_unclosed;
     if (replace_unknown_and_compaction) {
         for (self.unknown_meta.items) |m| l0.free(m.call_id);
         self.unknown_meta.deinit(l0);
@@ -3736,6 +4272,8 @@ fn resetPerSessionRuntimeState(self: *Session) void {
     }
     for (self.unknown_meta.items) |m| l0.free(m.call_id);
     self.unknown_meta.clearRetainingCapacity();
+    self.last_turn_end_status = null;
+    self.last_turn_unclosed = false;
     for (self.active_skills.items) |sk| l0.free(sk);
     self.active_skills.clearRetainingCapacity();
     if (self.last_compaction_summary.len > 0) {
@@ -4146,7 +4684,7 @@ fn deinitPoolRuntime(p: *llm.ConnPoolAlias) void {
 }
 
 const OwnedCommand = union(enum) {
-    send_turn: struct { client_op_id: []u8, prompt: []u8 },
+    send_turn: struct { client_op_id: []u8, prompt: []u8, enqueue_epoch: u64 = 0 },
     interrupt,
     rewind: struct { turn_idx: u32, restore_files: bool },
     compact: struct { focus: []u8 },
@@ -4157,11 +4695,13 @@ const OwnedCommand = union(enum) {
 const OwnedFollowUp = struct {
     client_op_id: []u8,
     text: []u8,
+    enqueue_epoch: u64 = 0,
 };
 
 const OwnedSteer = struct {
     client_op_id: []u8,
     text: []u8,
+    enqueue_epoch: u64 = 0,
 };
 
 const HistoryEntryKind = enum {
@@ -4342,6 +4882,77 @@ fn registerFrozenMcpMetaTools(reg: *tools.Registry) !struct { search_id: ?u32, c
     return .{ .search_id = search_id, .call_id = call_id };
 }
 
+fn sessionEntryRunner(mgr: *SessionManager, entry: *SessionEntry) void {
+    entry.session.run() catch {};
+    mgr.mutex.lockUncancelable(mgr.io);
+    entry.runner_exited = true;
+    if (entry.lifecycle != .closed) {
+        entry.lifecycle = .idle;
+    }
+    mgr.cond.broadcast(mgr.io);
+    mgr.mutex.unlock(mgr.io);
+}
+
+fn cloneSessionLineage(l0: std.mem.Allocator, lin: SessionLineage) !SessionLineage {
+    const sid = try l0.dupe(u8, lin.session_id);
+    errdefer l0.free(sid);
+    const pid = try l0.dupe(u8, lin.parent_session_id);
+    errdefer l0.free(pid);
+    const rid = try l0.dupe(u8, lin.root_session_id);
+    errdefer l0.free(rid);
+    const role = if (lin.role.len > 0) try l0.dupe(u8, lin.role) else @as([]const u8, "");
+    return .{
+        .session_id = sid,
+        .parent_session_id = pid,
+        .root_session_id = rid,
+        .depth = lin.depth,
+        .role = role,
+        .parent_turn_id = lin.parent_turn_id,
+        .parent_branch_generation = lin.parent_branch_generation,
+    };
+}
+
+fn freeSessionLineage(l0: std.mem.Allocator, lin: SessionLineage) void {
+    if (lin.session_id.len > 0) l0.free(lin.session_id);
+    if (lin.parent_session_id.len > 0) l0.free(lin.parent_session_id);
+    if (lin.root_session_id.len > 0) l0.free(lin.root_session_id);
+    if (lin.role.len > 0) l0.free(lin.role);
+}
+
+fn sessionCancelWakeCb(ctx: *anyopaque, epoch: u64) void {
+    const self: *Session = @ptrCast(@alignCast(ctx));
+    self.net_cancel.triggerEpoch(self.io, epoch);
+    self.jobs.wakeWaiters();
+    if (self.shared) |sr| {
+        sr.inference.wakeWaiters(self.io);
+    }
+}
+
+fn activePool(self: *Session) *llm.ConnPoolAlias {
+    if (self.shared) |sr| return &sr.pool;
+    return &self.pool_real;
+}
+
+fn activeBlobs(self: *Session) *store.BlobStore {
+    if (self.shared) |sr| return sr.blobs();
+    return &self.blobs;
+}
+
+fn activeInferenceGate(self: *Session) ?*llm.InferenceGate {
+    if (self.shared) |sr| return &sr.inference;
+    return null;
+}
+
+fn resolveSessionPath(cwd: []const u8, alloc: std.mem.Allocator, raw_path: []const u8) ![]u8 {
+    if (std.fs.path.isAbsolute(raw_path)) {
+        return std.fs.path.resolveAlloc(alloc, &.{raw_path});
+    }
+    if (cwd.len > 0 and !std.mem.eql(u8, cwd, ".")) {
+        return std.fs.path.resolveAlloc(alloc, &.{ cwd, raw_path });
+    }
+    return std.fs.path.resolveAlloc(alloc, &.{raw_path});
+}
+
 fn createInternal(
     allocs: *const mem_mod.Allocators,
     io: std.Io,
@@ -4360,6 +4971,10 @@ fn createInternal(
     const built = try buildFrozenSystemPrompt(l0, io, cfg, ext, reg, tools_json);
     errdefer l0.free(built.prompt);
 
+    if (cfg.shared_resources) |sr| {
+        _ = try sr.prefixes.getOrPut(io, built.prompt, tools_json, built.breakdown);
+    }
+
     const turn_arena = try allocs.createPinnedArena();
     errdefer allocs.destroyPinnedArena(turn_arena);
 
@@ -4376,14 +4991,38 @@ fn createInternal(
     const owned_blob_dir: []u8 = if (cfg.blob_dir.len > 0) try l0.dupe(u8, cfg.blob_dir) else &.{};
     errdefer if (owned_blob_dir.len > 0) l0.free(owned_blob_dir);
 
+    const resolved_cwd: []u8 = if (cfg.cwd) |c|
+        if (c.len > 0) try resolveWorkspaceRootAbs(io, l0, c) else &.{}
+    else
+        &.{};
+    errdefer if (resolved_cwd.len > 0) l0.free(resolved_cwd);
+
+    const cloned_lineage: ?SessionLineage = if (cfg.lineage) |lin| try cloneSessionLineage(l0, lin) else null;
+    errdefer if (cloned_lineage) |lin| freeSessionLineage(l0, lin);
+
+    var net_cancel = try llm.CancelSignal.init(io);
+    errdefer net_cancel.deinit(io);
+
+    const owns_pool = (cfg.shared_resources == null);
+    const local_pool: llm.ConnPoolAlias = if (owns_pool) try initPoolRuntime(l0, io) else undefined;
+    errdefer if (owns_pool) {
+        var tmp_pool = local_pool;
+        deinitPoolRuntime(&tmp_pool);
+    };
+
     s.* = .{
         .allocs = allocs,
         .io = io,
         .cfg = cfg,
         .ext = ext,
         .reg = reg,
-        .pool_real = try initPoolRuntime(l0, io),
+        .lineage = cloned_lineage,
+        .session_cwd = resolved_cwd,
+        .shared = cfg.shared_resources,
+        .owns_pool = owns_pool,
+        .pool_real = local_pool,
         .jobs = tools.JobManager.init(l0, io),
+        .net_cancel = net_cancel,
         .mcp_search_ext_id = mcp_ids.search_id,
         .mcp_call_ext_id = mcp_ids.call_id,
         .blobs = store.BlobStore.init(owned_blob_dir),
@@ -4401,10 +5040,16 @@ fn createInternal(
         .l0_prefix_sha256 = built.breakdown.sha256,
         .l0_breakdown = built.breakdown,
     };
-    if (owned_blob_dir.len > 0) {
-        s.jobs.attachBlobStore(&s.blobs);
+    errdefer {
+        s.jobs.deinit();
+    }
+    if (s.session_cwd.len > 0) try s.jobs.setWorkspaceRoot(s.session_cwd);
+    if (activeBlobs(s).root_dir.len > 0) {
+        s.jobs.attachBlobStore(activeBlobs(s));
     }
     s.jobs.host_env = cfg.host_env;
+    s.cancel_scope.attachCompatFlag(io, &s.interrupted);
+    s.cancel_scope.attachWakeHook(io, sessionCancelWakeCb, s);
     if (s.cfg.reasoning_effort) |re_str| {
         if (std.mem.eql(u8, re_str, "off")) {
             s.active_effort = .off;
@@ -4559,7 +5204,8 @@ fn buildFrozenSystemPrompt(
 
     var env_bytes: usize = 0;
     {
-        const norm_cwd = try normalizeCwd(l0, ext.cwd);
+        const raw_env_cwd = if (cfg.cwd) |c| if (c.len > 0) c else ext.cwd else ext.cwd;
+        const norm_cwd = try normalizeCwd(l0, raw_env_cwd);
         defer l0.free(norm_cwd);
         const before = w.written().len;
         try w.writer.print(
@@ -4608,7 +5254,7 @@ fn buildFrozenSystemPrompt(
 
 fn dispatchOwnedCommand(self: *Session, cmd: OwnedCommand) !void {
     switch (cmd) {
-        .send_turn => |st| executeTurnSafe(self, st.prompt),
+        .send_turn => |st| executeTurnSafe(self, st.prompt, st.enqueue_epoch),
         .rewind => |rw| _ = try self.rewindToTurnWithFiles(rw.turn_idx, rw.restore_files),
         .compact => |cp| _ = self.compactSession(cp.focus) catch {},
         .reconcile_unknown => |ru| _ = try self.reconcileUnknownCall(ru.call_id, ru.note),
@@ -4616,9 +5262,9 @@ fn dispatchOwnedCommand(self: *Session, cmd: OwnedCommand) !void {
     }
 }
 
-fn executeTurnSafe(self: *Session, prompt: []const u8) void {
+fn executeTurnSafe(self: *Session, prompt: []const u8, cmd_epoch: u64) void {
     var emitted_done = false;
-    executeTurn(self, prompt, &emitted_done) catch |err| {
+    executeTurn(self, prompt, cmd_epoch, &emitted_done) catch |err| {
         if (!emitted_done) {
             const tid = self.next_turn_id -| 1;
             emitEvent(self, .{ .done = .{ .turn_id = tid, .ok = false, .err_msg = @errorName(err) } }) catch {};
@@ -5488,7 +6134,7 @@ fn classifyToolPermission(
     if (std.mem.eql(u8, tool_name, "edit") or std.mem.eql(u8, tool_name, "write")) {
         const p = extractJsonStrField(alloc, args_json, "path");
         defer if (p) |pv| alloc.free(pv);
-        const inside = if (p) |pv| isPathInsideWorkspace(self.io, alloc, self.ext.cwd, pv) else true;
+        const inside = if (p) |pv| isPathInsideWorkspace(self.io, alloc, self.effectiveCwd(), pv) else true;
         if (!inside) {
             return .{ .outcome = .escalate, .reason = "file modification outside workspace" };
         }
@@ -5549,7 +6195,7 @@ fn awaitInteractiveApproval(
     self.interact_mutex.unlock(self.io);
 
     // In-memory preview (diff / full command); never writes the file. Failures just omit the preview.
-    const preview_json: []const u8 = (tools.buildApprovalPreviewJson(self.io, l2, tool_name, args_json) catch null) orelse "";
+    const preview_json: []const u8 = (tools.buildApprovalPreviewJsonWithCwd(self.io, l2, self.toolBaseCwd(), tool_name, args_json) catch null) orelse "";
     try emitEvent(self, .{ .approval_required = .{
         .approval_id = aid,
         .tool_name = tool_name,
@@ -6207,13 +6853,14 @@ fn saveImage(self: *Session, data: []const u8, expected: []const u8) !ImageRef {
 }
 
 fn persistImage(self: *Session, data: []const u8, mime: []const u8) !ImageRef {
-    if (self.blobs.root_dir.len == 0) return error.BlobStoreDisabled;
-    const saved = try self.blobs.writeAtomicWithSha256(self.io, data, mime);
+    const active_blobs = activeBlobs(self);
+    if (active_blobs.root_dir.len == 0) return error.BlobStoreDisabled;
+    const saved = try active_blobs.writeAtomicWithSha256(self.io, data, mime);
     return .{ .id = saved.id, .sha256 = saved.sha256, .size = data.len };
 }
 
 fn readVerifiedImage(self: *Session, alloc: std.mem.Allocator, ref: ImageRef) ![]u8 {
-    const bytes = self.blobs.readImmutable(self.io, alloc, ref.id) catch return error.ImageUnavailable;
+    const bytes = activeBlobs(self).readImmutable(self.io, alloc, ref.id) catch return error.ImageUnavailable;
     errdefer alloc.free(bytes);
     var sha: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(bytes, &sha, .{});
@@ -6235,7 +6882,8 @@ fn clipboardRef(self: *Session, path: []const u8) !?ImageRef {
 fn loadImage(self: *Session, alloc: std.mem.Allocator, path: []const u8) ![]u8 {
     const expected = mimeForName(path) orelse return error.InvalidImage;
     if (try clipboardRef(self, path)) |ref| return readVerifiedImage(self, alloc, ref);
-    const root = if (self.ext.cwd.len > 0) self.ext.cwd else ".";
+    const eff_cwd = self.effectiveCwd();
+    const root = if (eff_cwd.len > 0) eff_cwd else ".";
     const file = openWorkspaceRef(self, root, path) catch |err| return if (err == error.ReferenceExcluded) err else error.ImageUnavailable;
     defer file.close(self.io);
     const size = (try file.stat(self.io)).size;
@@ -6260,7 +6908,8 @@ const References = struct {
 };
 
 fn prepareReferences(self: *Session, arena: std.mem.Allocator, prompt: []const u8) !References {
-    const root = if (self.ext.cwd.len > 0) self.ext.cwd else ".";
+    const eff_cwd = self.effectiveCwd();
+    const root = if (eff_cwd.len > 0) eff_cwd else ".";
     var refs: References = .{};
     var i: usize = 0;
     scan: while (i < prompt.len) : (i += 1) {
@@ -6485,16 +7134,96 @@ const ModelStepResult = struct {
     step_asst_payload: []const u8,
 };
 
+const TurnExit = struct {
+    status: TurnEndStatus,
+    step_idx: u32 = 0,
+    attempt_id: u64 = 0,
+    err_msg: []const u8 = "",
+};
+
+const ModelStepOutcome = union(enum) {
+    ok: ModelStepResult,
+    stopped: TurnExit,
+};
+
+fn makeTurnEndPayload(alloc: std.mem.Allocator, status: TurnEndStatus, reason: []const u8) ![]u8 {
+    var w: std.Io.Writer.Allocating = .init(alloc);
+    errdefer w.deinit();
+    try w.writer.print("{{\"status\":\"{s}\"", .{@tagName(status)});
+    if (reason.len > 0 and status != .completed) {
+        try w.writer.writeAll(",\"reason\":");
+        try std.json.Stringify.encodeJsonString(clampUtf8Bytes(reason, 512), .{}, &w.writer);
+    }
+    try w.writer.writeByte('}');
+    return w.toOwnedSlice();
+}
+
+fn persistTurnEnd(
+    self: *Session,
+    alloc: std.mem.Allocator,
+    turn_id: u64,
+    step_idx: u32,
+    attempt_id: u64,
+    status: TurnEndStatus,
+    reason: []const u8,
+) !void {
+    const payload = try makeTurnEndPayload(alloc, status, reason);
+    defer alloc.free(payload);
+    try appendWalBatch(self, &.{
+        makeWalRecord(self, .turn_end, turn_id, step_idx, attempt_id, "", payload),
+    });
+    self.last_turn_end_status = status;
+    self.last_turn_unclosed = false;
+}
+
+fn finalizeTurnExit(
+    self: *Session,
+    alloc: std.mem.Allocator,
+    turn_id: u64,
+    exit: TurnExit,
+    emitted_done: *bool,
+) !void {
+    persistTurnEnd(self, alloc, turn_id, exit.step_idx, exit.attempt_id, exit.status, exit.err_msg) catch |err| {
+        if (err == error.WalPoisoned) {
+            emitted_done.* = true;
+            try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = false, .err_msg = @errorName(err) } });
+            return err;
+        }
+    };
+    if (!emitted_done.*) {
+        emitted_done.* = true;
+        try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = false, .err_msg = exit.err_msg } });
+    }
+}
+
 fn runModelStep(
     self: *Session,
     l2: std.mem.Allocator,
     turn_id: u64,
     step_idx: u32,
+    cancel_token: tools.CancelToken,
     step_ctx: *StepCollector,
-    emitted_done: *bool,
-) !?ModelStepResult {
+) !ModelStepOutcome {
     const attempt_id = self.next_attempt_id;
     self.next_attempt_id += 1;
+
+    var budget_res_opt: ?BudgetLedger.Reservation = null;
+    if (self.shared) |sr| {
+        if (sr.budget.hard_limit_tokens > 0) {
+            const est = @as(u64, self.estimateTotalTokens()) + 1024;
+            budget_res_opt = sr.budget.tryReserve(self.io, est) orelse {
+                return .{ .stopped = .{
+                    .status = .failed,
+                    .step_idx = step_idx,
+                    .attempt_id = attempt_id,
+                    .err_msg = "budget_tokens_exceeded",
+                } };
+            };
+        }
+    }
+    defer if (budget_res_opt) |*br| {
+        if (self.shared) |sr| sr.budget.releaseUnused(self.io, br);
+    };
 
     const cfg_snap = try snapshotRuntimeConfig(self, l2);
 
@@ -6530,7 +7259,7 @@ fn runModelStep(
 
     const stats = llm.streamChat(
         self.io,
-        &self.pool_real,
+        activePool(self),
         l2,
         &self.frame_buf,
         .{
@@ -6542,6 +7271,12 @@ fn runModelStep(
             .tail_json = tail_json,
             .opts = .{
                 .cancel_flag = &self.interrupted,
+                .cancel_watch = .{
+                    .signal = &self.net_cancel,
+                    .epoch = cancel_token.epoch,
+                    .cancel_flag = &self.interrupted,
+                },
+                .inference_gate = activeInferenceGate(self),
                 .err_detail = &http_err_detail,
             },
         },
@@ -6551,18 +7286,24 @@ fn runModelStep(
     ) catch |err| {
         if (err == error.Interrupted) {
             traceEmitLlmRequest(self, l2, turn_id, step_idx, attempt_id, cfg_snap, null, false, "interrupted");
-            emitted_done.* = true;
-            try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = false, .err_msg = "interrupted" } });
-            return null;
+            return .{ .stopped = .{
+                .status = .interrupted,
+                .step_idx = step_idx,
+                .attempt_id = attempt_id,
+                .err_msg = "interrupted",
+            } };
         }
         if (err == error.ContextOverflow) {
             try emitEvent(self, .{ .context_overflow = .{ .context_tokens = self.estimateTotalTokens() } });
         }
-        emitted_done.* = true;
         const err_text = if (http_err_detail.len > 0) http_err_detail else @errorName(err);
         traceEmitLlmRequest(self, l2, turn_id, step_idx, attempt_id, cfg_snap, null, false, err_text);
-        try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = false, .err_msg = err_text } });
-        return null;
+        return .{ .stopped = .{
+            .status = .failed,
+            .step_idx = step_idx,
+            .attempt_id = attempt_id,
+            .err_msg = err_text,
+        } };
     };
 
     const bytes_per_token: usize = 4;
@@ -6584,6 +7325,12 @@ fn runModelStep(
             @as(f64, @floatFromInt(ms));
     }
 
+    if (budget_res_opt) |*br| {
+        if (self.shared) |sr| {
+            sr.budget.settle(self.io, br, out_stats.usage.prompt_tokens + out_stats.usage.completion_tokens);
+        }
+    }
+
     {
         self.history_mutex.lockUncancelable(self.io);
         defer self.history_mutex.unlock(self.io);
@@ -6597,9 +7344,12 @@ fn runModelStep(
     try emitEvent(self, .{ .turn_stats = out_stats });
 
     if (stats.finish == .length) {
-        emitted_done.* = true;
-        try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = false, .err_msg = "finish_reason=length truncated" } });
-        return null;
+        return .{ .stopped = .{
+            .status = .failed,
+            .step_idx = step_idx,
+            .attempt_id = stats.attempt_id,
+            .err_msg = "finish_reason=length truncated",
+        } };
     }
 
     const l0 = self.allocs.l0;
@@ -6628,10 +7378,10 @@ fn runModelStep(
         owned_in_history = true;
         try appendSerializedHistoryEntry(&self.segments, l0, &self.history.items[self.history.items.len - 1]);
     }
-    return .{
+    return .{ .ok = .{
         .eff_attempt = stats.attempt_id,
         .step_asst_payload = asst_payload,
-    };
+    } };
 }
 
 fn recordToolRejection(
@@ -6676,8 +7426,23 @@ fn executeToolBatch(
     calls: []const CollectedCall,
     emitted_done: *bool,
 ) !ToolBatchOutcome {
+    return executeToolBatchWithCancel(self, l2, turn_id, step_idx, eff_attempt, step_asst_payload, calls, null, emitted_done);
+}
+
+fn executeToolBatchWithCancel(
+    self: *Session,
+    l2: std.mem.Allocator,
+    turn_id: u64,
+    step_idx: u32,
+    eff_attempt: u64,
+    step_asst_payload: []const u8,
+    calls: []const CollectedCall,
+    cancel_token: ?tools.CancelToken,
+    emitted_done: *bool,
+) !ToolBatchOutcome {
     var ext_dispatch_ctx: ExternalDispatchCtx = .{ .session = self, .l2 = l2 };
     var sched = tools.Scheduler.init(l2, self.io, &self.jobs, self.reg, dispatchExternalToolCb, &ext_dispatch_ctx);
+    if (cancel_token) |tok| sched.attachCancelToken(tok);
     var step_had_malformed = false;
     var valid_non_error_count: usize = 0;
 
@@ -6696,10 +7461,23 @@ fn executeToolBatch(
     var pre_committed: std.ArrayList(DeferredToolWal) = .empty;
     var step_outcomes: std.ArrayList(StepToolDigest) = .empty;
     var has_side_effect = false;
+    const eff_cwd = self.effectiveCwd();
 
     for (calls) |tc| {
-        var target_summary = try extractToolDisplayTarget(self.io, l2, self.ext.cwd, tc.name, tc.args.items);
+        var target_summary = try extractToolDisplayTarget(self.io, l2, eff_cwd, tc.name, tc.args.items);
         try emitEvent(self, .{ .tool_start = .{ .call_id = tc.id, .name = tc.name, .args_summary = target_summary } });
+
+        if ((cancel_token != null and cancel_token.?.isCancelled()) or self.interrupted.load(.acquire)) {
+            try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, tc.args.items, "[TOOL_CANCELLED] Cancelled by interrupt.", &step_outcomes, &pre_committed);
+            continue;
+        }
+
+        // 0. Runtime frozen-Registry membership check BEFORE any validation/approval/dispatch.
+        if (self.reg.isAllowedAtRuntime(tc.name) == null) {
+            const denied = try l2.print("[TOOL_DENIED] Unknown or disabled tool '{s}'.", .{tc.name});
+            try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, tc.args.items, denied, &step_outcomes, &pre_committed);
+            continue;
+        }
 
         // 1. 畸形 tool_call JSON 自愈回灌（不中止整轮、不派发副作用）
         if (try validateToolCallArgsJson(l2, tc.name, tc.args.items)) |malformed_msg| {
@@ -6727,7 +7505,7 @@ fn executeToolBatch(
                     continue;
                 }
                 effective_args = new_args;
-                target_summary = try extractToolDisplayTarget(self.io, l2, self.ext.cwd, tc.name, effective_args);
+                target_summary = try extractToolDisplayTarget(self.io, l2, eff_cwd, tc.name, effective_args);
             },
             .inject_context => |ctx_note| {
                 try self.appendL1TailNote(ctx_note);
@@ -6765,7 +7543,7 @@ fn executeToolBatch(
                         else => {},
                     }
                     effective_args = new_args;
-                    target_summary = try extractToolDisplayTarget(self.io, l2, self.ext.cwd, tc.name, effective_args);
+                    target_summary = try extractToolDisplayTarget(self.io, l2, eff_cwd, tc.name, effective_args);
                 },
                 .inject_context => |ctx_note| {
                     try self.appendL1TailNote(ctx_note);
@@ -6904,7 +7682,7 @@ fn executeToolBatch(
             if (ap.bash_grant) |grant| {
                 std.debug.assert(grant.matches(ap.call_id, ap.bash_command));
                 const ws_root = ws_abs_cache orelse blk: {
-                    const resolved = try resolveWorkspaceRootAbs(self.io, l2, self.ext.cwd);
+                    const resolved = try resolveWorkspaceRootAbs(self.io, l2, eff_cwd);
                     ws_abs_cache = resolved;
                     break :blk resolved;
                 };
@@ -6927,6 +7705,7 @@ fn executeToolBatch(
                     .call_id = ap.call_id,
                     .name = ap.name,
                     .args_json = ap.args_json,
+                    .cwd = if (self.session_cwd.len > 0) self.session_cwd else null,
                     .sandbox_policy = sb_policy,
                 },
             );
@@ -7033,16 +7812,17 @@ fn executeToolBatch(
     };
 }
 
-const GuardrailAction = enum { continue_turn, break_max_steps, aborted };
+const GuardrailAction = union(enum) {
+    continue_turn,
+    break_max_steps,
+    aborted: []const u8,
+};
 
 fn resolveGuardrailGate(
     self: *Session,
     l2: std.mem.Allocator,
-    turn_id: u64,
     gate_name: []const u8,
     reason: []const u8,
-    abort_err_msg: ?[]const u8,
-    emitted_done: *bool,
 ) !bool {
     if (isInteractiveMode(self)) {
         const wait_res = try awaitInteractiveApproval(self, l2, gate_name, "{}", true, reason);
@@ -7052,35 +7832,23 @@ fn resolveGuardrailGate(
             return true;
         }
     }
-    if (abort_err_msg) |msg| {
-        emitted_done.* = true;
-        try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = false, .err_msg = msg } });
-    }
     return false;
 }
 
 fn evaluateStepGuardrails(
     self: *Session,
     l2: std.mem.Allocator,
-    turn_id: u64,
     step_idx: u32,
     batch: ToolBatchOutcome,
     consecutive_malformed: *u32,
     loop_guard: *LoopGuard,
     effective_budget_tokens: *u64,
     effective_max_steps: *u32,
-    emitted_done: *bool,
 ) !GuardrailAction {
     if (batch.step_had_malformed and batch.valid_non_error_count == 0) {
         consecutive_malformed.* += 1;
         if (consecutive_malformed.* >= max_malformed_retries) {
-            emitted_done.* = true;
-            try emitEvent(self, .{ .done = .{
-                .turn_id = turn_id,
-                .ok = false,
-                .err_msg = "malformed_tool_call_limit_exceeded",
-            } });
-            return .aborted;
+            return .{ .aborted = "malformed_tool_call_limit_exceeded" };
         }
     } else {
         consecutive_malformed.* = 0;
@@ -7099,8 +7867,8 @@ fn evaluateStepGuardrails(
         },
         .gate_repeat, .gate_cycle, .gate_error_streak => {
             const reason = guardrailReasonText(obs);
-            if (!try resolveGuardrailGate(self, l2, turn_id, "doom_loop", reason, "doom_loop_detected: identical tool calls and outputs repeated", emitted_done)) {
-                return .aborted;
+            if (!try resolveGuardrailGate(self, l2, "doom_loop", reason)) {
+                return .{ .aborted = "doom_loop_detected: identical tool calls and outputs repeated" };
             }
             loop_guard.resetCounters();
         },
@@ -7108,15 +7876,15 @@ fn evaluateStepGuardrails(
 
     // Token 预算治理（--max-budget-tokens）：交互态弹确认卡续期，无头态硬熔断
     if (effective_budget_tokens.* > 0 and self.session_total_tokens >= effective_budget_tokens.*) {
-        if (!try resolveGuardrailGate(self, l2, turn_id, "budget_limit", "token budget reached; allow (+50% budget) or deny to stop", "budget_tokens_exceeded", emitted_done)) {
-            return .aborted;
+        if (!try resolveGuardrailGate(self, l2, "budget_limit", "token budget reached; allow (+50% budget) or deny to stop")) {
+            return .{ .aborted = "budget_tokens_exceeded" };
         }
         effective_budget_tokens.* += @max(@as(u64, 50_000), getMaxBudgetTokens(self) / 2);
     }
 
     // 交互式步数 checkpoint：触达上限前询问继续 (+50 步) / steer 纠偏 / 停止，不粗暴丢弃进行中的上下文
     if (step_idx + 1 >= effective_max_steps.* and isInteractiveMode(self)) {
-        if (!try resolveGuardrailGate(self, l2, turn_id, "step_checkpoint", "reached step checkpoint; allow (+50 steps) or deny to stop", null, emitted_done)) {
+        if (!try resolveGuardrailGate(self, l2, "step_checkpoint", "reached step checkpoint; allow (+50 steps) or deny to stop")) {
             return .break_max_steps;
         }
         effective_max_steps.* += 50;
@@ -7125,7 +7893,7 @@ fn evaluateStepGuardrails(
     return .continue_turn;
 }
 
-fn executeTurn(self: *Session, prompt: []const u8, emitted_done: *bool) !void {
+fn executeTurn(self: *Session, prompt: []const u8, cmd_epoch: u64, emitted_done: *bool) !void {
     try self.state_op_mutex.lock(self.io);
     defer self.state_op_mutex.unlock(self.io);
     self.turn_active.store(true, .release);
@@ -7134,7 +7902,10 @@ fn executeTurn(self: *Session, prompt: []const u8, emitted_done: *bool) !void {
     const l0 = self.allocs.l0;
     const turn_id = self.next_turn_id;
     self.next_turn_id += 1;
-    self.interrupted.store(false, .release);
+
+    const cancel_token = self.cancel_scope.beginEpoch(self.io, cmd_epoch);
+    defer self.cancel_scope.clearActiveEpoch(self.io, cancel_token.epoch);
+    self.net_cancel.prepareEpoch(self.io, cancel_token.epoch);
 
     // 记录本轮起始检查点（用于 /fork 精准回退到本轮前状态）
     if (turn_id == 1 and self.turn_checkpoints.items.len == 0) {
@@ -7155,6 +7926,8 @@ fn executeTurn(self: *Session, prompt: []const u8, emitted_done: *bool) !void {
         try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = false, .err_msg = @errorName(err) } });
         return err;
     };
+    self.last_turn_end_status = null;
+    self.last_turn_unclosed = true;
 
     // 将用户消息写入 history 与 L1 SegmentStore
     {
@@ -7190,16 +7963,55 @@ fn executeTurn(self: *Session, prompt: []const u8, emitted_done: *bool) !void {
         };
     };
 
+    var last_step_idx: u32 = 0;
+    var wal_poisoned = false;
+    executeTurnLoop(
+        self,
+        l0,
+        turn_id,
+        cancel_token,
+        init_cfg.max_steps_per_turn,
+        init_cfg.max_budget_tokens,
+        &last_step_idx,
+        &wal_poisoned,
+        emitted_done,
+    ) catch |err| {
+        if (!wal_poisoned and err != error.WalPoisoned) {
+            const st: TurnEndStatus = if (err == error.Interrupted or cancel_token.isCancelled() or self.interrupted.load(.acquire))
+                .interrupted
+            else
+                .failed;
+            persistTurnEnd(self, l0, turn_id, last_step_idx, 0, st, @errorName(err)) catch {};
+        }
+        return err;
+    };
+}
+
+fn executeTurnLoop(
+    self: *Session,
+    l0: std.mem.Allocator,
+    turn_id: u64,
+    cancel_token: tools.CancelToken,
+    init_max_steps: u32,
+    init_budget_tokens: u64,
+    last_step_idx: *u32,
+    wal_poisoned: *bool,
+    emitted_done: *bool,
+) !void {
     var consecutive_malformed: u32 = 0;
     var loop_guard: LoopGuard = .{};
-    var effective_max_steps: u32 = init_cfg.max_steps_per_turn;
-    var effective_budget_tokens: u64 = init_cfg.max_budget_tokens;
+    var effective_max_steps: u32 = init_max_steps;
+    var effective_budget_tokens: u64 = init_budget_tokens;
 
     var step_idx: u32 = 0;
     while (step_idx < effective_max_steps) : (step_idx += 1) {
-        if (self.interrupted.load(.acquire)) {
-            emitted_done.* = true;
-            try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = false, .err_msg = "interrupted" } });
+        last_step_idx.* = step_idx;
+        if (cancel_token.isCancelled() or self.interrupted.load(.acquire)) {
+            try finalizeTurnExit(self, l0, turn_id, .{
+                .status = .interrupted,
+                .step_idx = step_idx,
+                .err_msg = "interrupted",
+            }, emitted_done);
             return;
         }
 
@@ -7228,17 +8040,30 @@ fn executeTurn(self: *Session, prompt: []const u8, emitted_done: *bool) !void {
         defer _ = self.turn_arena.reset(.{ .retain_with_limit = 4 * 1024 * 1024 });
 
         var step_ctx = StepCollector.init(self, l2);
-        const step_res = (try runModelStep(self, l2, turn_id, step_idx, &step_ctx, emitted_done)) orelse return;
+        const step_res = switch (try runModelStep(self, l2, turn_id, step_idx, cancel_token, &step_ctx)) {
+            .ok => |ok| ok,
+            .stopped => |exit| {
+                finalizeTurnExit(self, l2, turn_id, exit, emitted_done) catch |err| {
+                    if (err == error.WalPoisoned) wal_poisoned.* = true;
+                    return err;
+                };
+                return;
+            },
+        };
 
         if (step_ctx.calls.items.len == 0) {
+            const completed_payload = try makeTurnEndPayload(l2, .completed, "");
             appendWalBatch(self, &.{
                 makeWalRecord(self, .step_assistant, turn_id, step_idx, step_res.eff_attempt, "", step_res.step_asst_payload),
-                makeWalRecord(self, .turn_end, turn_id, step_idx, step_res.eff_attempt, "", "{}"),
+                makeWalRecord(self, .turn_end, turn_id, step_idx, step_res.eff_attempt, "", completed_payload),
             }) catch |err| {
+                if (err == error.WalPoisoned) wal_poisoned.* = true;
                 emitted_done.* = true;
                 try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = false, .err_msg = @errorName(err) } });
                 return err;
             };
+            self.last_turn_end_status = .completed;
+            self.last_turn_unclosed = false;
             try self.turn_checkpoints.append(l0, .{
                 .turn_idx = @intCast(turn_id),
                 .msg_count = self.history.items.len,
@@ -7249,7 +8074,7 @@ fn executeTurn(self: *Session, prompt: []const u8, emitted_done: *bool) !void {
             return;
         }
 
-        const batch = try executeToolBatch(
+        const batch = executeToolBatchWithCancel(
             self,
             l2,
             turn_id,
@@ -7257,28 +8082,58 @@ fn executeTurn(self: *Session, prompt: []const u8, emitted_done: *bool) !void {
             step_res.eff_attempt,
             step_res.step_asst_payload,
             step_ctx.calls.items,
+            cancel_token,
             emitted_done,
-        );
+        ) catch |err| {
+            if (err == error.WalPoisoned) wal_poisoned.* = true;
+            return err;
+        };
+
+        if (cancel_token.isCancelled() or self.interrupted.load(.acquire)) {
+            try finalizeTurnExit(self, l2, turn_id, .{
+                .status = .interrupted,
+                .step_idx = step_idx,
+                .attempt_id = step_res.eff_attempt,
+                .err_msg = "interrupted",
+            }, emitted_done);
+            return;
+        }
+
         switch (try evaluateStepGuardrails(
             self,
             l2,
-            turn_id,
             step_idx,
             batch,
             &consecutive_malformed,
             &loop_guard,
             &effective_budget_tokens,
             &effective_max_steps,
-            emitted_done,
         )) {
             .continue_turn => {},
             .break_max_steps => break,
-            .aborted => return,
+            .aborted => |reason| {
+                finalizeTurnExit(self, l2, turn_id, .{
+                    .status = .failed,
+                    .step_idx = step_idx,
+                    .attempt_id = step_res.eff_attempt,
+                    .err_msg = reason,
+                }, emitted_done) catch |err| {
+                    if (err == error.WalPoisoned) wal_poisoned.* = true;
+                    return err;
+                };
+                return;
+            },
         }
     }
 
-    emitted_done.* = true;
-    try emitEvent(self, .{ .done = .{ .turn_id = turn_id, .ok = false, .err_msg = "max_steps_exceeded" } });
+    finalizeTurnExit(self, l0, turn_id, .{
+        .status = .failed,
+        .step_idx = last_step_idx.*,
+        .err_msg = "max_steps_exceeded",
+    }, emitted_done) catch |err| {
+        if (err == error.WalPoisoned) wal_poisoned.* = true;
+        return err;
+    };
 }
 
 fn writeProvidersArrayJson(cfg: *const ext_mod.ConfigStore, alloc: std.mem.Allocator, writer: *std.Io.Writer) !void {
@@ -8110,20 +8965,24 @@ fn writePreviewString(w: *std.Io.Writer, text: []const u8) !void {
     try std.json.Stringify.encodeJsonString(if (std.unicode.utf8ValidateSlice(clipped)) clipped else "(binary)", .{}, w);
 }
 
-fn readRestoreFile(io: std.Io, alloc: std.mem.Allocator, path: []const u8) ![]u8 {
+fn readRestoreFile(io: std.Io, alloc: std.mem.Allocator, cwd_path: []const u8, path: []const u8) ![]u8 {
+    const resolved = try resolveSessionPath(cwd_path, alloc, path);
+    defer alloc.free(resolved);
     const cwd = std.Io.Dir.cwd();
-    const st = try cwd.statFile(io, path, .{ .follow_symlinks = false });
+    const st = try cwd.statFile(io, resolved, .{ .follow_symlinks = false });
     if (st.kind != .file) return error.ExternalEdit;
-    return cwd.readFileAlloc(io, path, alloc, .limited(8 * 1024 * 1024));
+    return cwd.readFileAlloc(io, resolved, alloc, .limited(8 * 1024 * 1024));
 }
 
-fn writeFileAtomicSync(io: std.Io, alloc: std.mem.Allocator, path: []const u8, data: []const u8, expected: [32]u8) !void {
+fn writeFileAtomicSync(io: std.Io, alloc: std.mem.Allocator, cwd_path: []const u8, path: []const u8, data: []const u8, expected: [32]u8) !void {
+    const resolved = try resolveSessionPath(cwd_path, alloc, path);
+    defer alloc.free(resolved);
     const cwd = std.Io.Dir.cwd();
-    const parent_sub = std.fs.path.dirname(path) orelse ".";
+    const parent_sub = std.fs.path.dirname(resolved) orelse ".";
     var dir = try cwd.openDir(io, parent_sub, .{ .iterate = true });
     defer dir.close(io);
 
-    const base = std.fs.path.basename(path);
+    const base = std.fs.path.basename(resolved);
     var atomic = try dir.createFileAtomic(io, base, .{
         .make_path = false,
         .replace = true,
@@ -8132,7 +8991,7 @@ fn writeFileAtomicSync(io: std.Io, alloc: std.mem.Allocator, path: []const u8, d
 
     try atomic.file.writeStreamingAll(io, data);
     try atomic.file.sync(io);
-    const current = readRestoreFile(io, alloc, path) catch return error.ExternalEdit;
+    const current = readRestoreFile(io, alloc, cwd_path, resolved) catch return error.ExternalEdit;
     defer alloc.free(current);
     if (!matchesDigest(current, expected)) return error.ExternalEdit;
     try atomic.replace(io);
@@ -13891,4 +14750,972 @@ test "image validation rejects malformed records, truncated containers and quota
     try std.testing.expectError(error.InvalidImageRecord, ImageSet.fromWal(parsed.value));
     try std.testing.expectError(error.InvalidImage, imageMime("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"));
     try std.testing.expectError(error.InvalidImage, imageMime("\xff\xd8\xffThis is not a JPEG picture\xff\xda\xff\xd9"));
+}
+
+test "PR1 CancelScope turn-start race and stalled SSE interruption persist turn_end(interrupted)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_rel = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(tmp_rel);
+    const tmp_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, tmp_rel, gpa);
+    defer gpa.free(tmp_abs);
+
+    // 1. Pre-start interrupt race: enqueue send_turn then interrupt BEFORE run() begins;
+    // executeTurn must NOT clear the pending interrupt epoch and must persist turn_end(interrupted).
+    {
+        const wal_path = try std.fs.path.join(gpa, &.{ tmp_abs, "race.wal" });
+        defer gpa.free(wal_path);
+        const allocs = mem_mod.Allocators.init(gpa);
+        var ext = try ext_mod.ExtManager.load(gpa, io, tmp_abs, .{});
+        defer ext.deinit();
+        var reg = try tools.Registry.init(gpa, false);
+        defer reg.deinit();
+
+        {
+            const sess = try Session.create(&allocs, io, .{
+                .wal_path = wal_path,
+                .cwd = tmp_abs,
+                .endpoint_url = "http://127.0.0.1:9/v1",
+                .model = "mock-model",
+            }, &ext, &reg);
+            defer sess.deinit();
+
+            try sess.pushCommand(.{ .send_turn = .{ .client_op_id = "op_race", .prompt = "hello" } });
+            try sess.pushCommand(.interrupt);
+            try sess.pushCommand(.close);
+            try sess.run();
+
+            try std.testing.expectEqual(@as(?TurnEndStatus, .interrupted), sess.lastTurnEndStatus());
+            try std.testing.expect(!sess.hasUnclosedTurn());
+
+            var saw_interrupted_done = false;
+            while (sess.pollEvent()) |ev| {
+                defer sess.freeEvent(ev);
+                if (ev.payload == .done and !ev.payload.done.ok and std.mem.eql(u8, ev.payload.done.err_msg, "interrupted")) {
+                    saw_interrupted_done = true;
+                }
+            }
+            try std.testing.expect(saw_interrupted_done);
+        }
+
+        // Verify WAL durability & replay after writer session releases flock
+        const wal_replay = try std.fs.path.join(gpa, &.{ tmp_abs, "race_replay.wal" });
+        defer gpa.free(wal_replay);
+        const sess2 = try Session.create(&allocs, io, .{ .wal_path = wal_replay, .cwd = tmp_abs }, &ext, &reg);
+        defer sess2.deinit();
+        try sess2.switchToWal(wal_path);
+        try std.testing.expectEqual(@as(?TurnEndStatus, .interrupted), sess2.lastTurnEndStatus());
+        try std.testing.expect(!sess2.hasUnclosedTurn());
+    }
+
+    // 2. Mid-stream stalled SSE cancellation wakes net.CancelSignal and writes turn_end(interrupted).
+    {
+        const StalledServer = struct {
+            io: std.Io,
+            gpa: std.mem.Allocator,
+            server: std.Io.net.Server,
+
+            fn serveTask(s: *@This()) void {
+                s.serve() catch {};
+            }
+
+            fn serve(s: *@This()) !void {
+                const stream = try s.server.accept(s.io);
+                defer stream.close(s.io);
+
+                var rbuf: [4096]u8 = undefined;
+                var r = stream.reader(s.io, &rbuf);
+                var wbuf: [4096]u8 = undefined;
+                var w = stream.writer(s.io, &wbuf);
+
+                var clen: usize = 0;
+                while (try r.interface.takeDelimiter('\n')) |raw| {
+                    const line = std.mem.trimEnd(u8, raw, "\r");
+                    if (line.len == 0) break;
+                    if (std.ascii.startsWithIgnoreCase(line, "Content-Length:")) {
+                        clen = std.fmt.parseInt(usize, std.mem.trim(u8, line["Content-Length:".len..], " \t"), 10) catch 0;
+                    }
+                }
+                if (clen > 0) {
+                    const body = try s.gpa.alloc(u8, clen);
+                    defer s.gpa.free(body);
+                    _ = try r.interface.readSliceAll(body);
+                }
+
+                const head =
+                    "HTTP/1.1 200 OK\r\n" ++
+                    "Content-Type: text/event-stream\r\n" ++
+                    "Transfer-Encoding: chunked\r\n" ++
+                    "Connection: close\r\n\r\n";
+                const chunk = "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n";
+                try w.interface.writeAll(head);
+                try w.interface.print("{x}\r\n{s}\r\n", .{ chunk.len, chunk });
+                try w.interface.flush();
+
+                // Hold connection open until CancelSignal shuts down/closes socket
+                var drain: [16]u8 = undefined;
+                _ = r.interface.readSliceShort(&drain) catch {};
+            }
+        };
+
+        const listen_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        var server = try listen_addr.listen(io, .{ .reuse_address = true });
+        defer server.deinit(io);
+        const endpoint = try gpa.print("http://127.0.0.1:{d}/v1", .{server.socket.address.getPort()});
+        defer gpa.free(endpoint);
+
+        var mock: StalledServer = .{ .io = io, .gpa = gpa, .server = server };
+        var srv_group: std.Io.Group = .init;
+        try srv_group.concurrent(io, StalledServer.serveTask, .{&mock});
+
+        const wal_path = try std.fs.path.join(gpa, &.{ tmp_abs, "stalled.wal" });
+        defer gpa.free(wal_path);
+        const allocs = mem_mod.Allocators.init(gpa);
+        var ext = try ext_mod.ExtManager.load(gpa, io, tmp_abs, .{});
+        defer ext.deinit();
+        var reg = try tools.Registry.init(gpa, false);
+        defer reg.deinit();
+
+        const sess = try Session.create(&allocs, io, .{
+            .wal_path = wal_path,
+            .cwd = tmp_abs,
+            .endpoint_url = endpoint,
+            .model = "mock-model",
+        }, &ext, &reg);
+        defer sess.deinit();
+
+        try sess.pushCommand(.{ .send_turn = .{ .client_op_id = "op_stall", .prompt = "stream" } });
+        var run_group: std.Io.Group = .init;
+        try run_group.concurrent(io, struct {
+            fn go(s: *Session) void {
+                s.run() catch {};
+            }
+        }.go, .{sess});
+
+        var stop_pump: std.atomic.Value(bool) = .init(false);
+        var saw_partial = false;
+        while (try sess.waitEvent(&stop_pump)) |ev| {
+            defer sess.freeEvent(ev);
+            if (ev.payload == .text_delta and std.mem.eql(u8, ev.payload.text_delta, "partial")) {
+                saw_partial = true;
+                try sess.pushCommand(.interrupt);
+                try sess.pushCommand(.close);
+                break;
+            }
+            if (ev.payload == .done) break;
+        }
+        try run_group.await(io);
+        try srv_group.await(io);
+
+        try std.testing.expect(saw_partial);
+        try std.testing.expectEqual(@as(?TurnEndStatus, .interrupted), sess.lastTurnEndStatus());
+        try std.testing.expect(!sess.hasUnclosedTurn());
+    }
+}
+
+test "PR1 durable turn_end persists failed/budget status and stays v1 replay compatible" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_rel = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(tmp_rel);
+    const tmp_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, tmp_rel, gpa);
+    defer gpa.free(tmp_abs);
+
+    // 1. HTTP 400 non-retryable failure -> turn_end(status="failed")
+    {
+        const ErrServer = struct {
+            io: std.Io,
+            gpa: std.mem.Allocator,
+            server: std.Io.net.Server,
+
+            fn serveTask(s: *@This()) void {
+                s.serve() catch {};
+            }
+
+            fn serve(s: *@This()) !void {
+                const stream = try s.server.accept(s.io);
+                defer stream.close(s.io);
+                var rbuf: [4096]u8 = undefined;
+                var r = stream.reader(s.io, &rbuf);
+                var wbuf: [4096]u8 = undefined;
+                var w = stream.writer(s.io, &wbuf);
+                var clen: usize = 0;
+                while (try r.interface.takeDelimiter('\n')) |raw| {
+                    const line = std.mem.trimEnd(u8, raw, "\r");
+                    if (line.len == 0) break;
+                    if (std.ascii.startsWithIgnoreCase(line, "Content-Length:")) {
+                        clen = std.fmt.parseInt(usize, std.mem.trim(u8, line["Content-Length:".len..], " \t"), 10) catch 0;
+                    }
+                }
+                if (clen > 0) {
+                    const body = try s.gpa.alloc(u8, clen);
+                    defer s.gpa.free(body);
+                    _ = try r.interface.readSliceAll(body);
+                }
+                const err_body = "{\"error\":{\"message\":\"bad request\"}}";
+                try w.interface.print(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                    .{ err_body.len, err_body },
+                );
+                try w.interface.flush();
+            }
+        };
+
+        const listen_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        var server = try listen_addr.listen(io, .{ .reuse_address = true });
+        defer server.deinit(io);
+        const endpoint = try gpa.print("http://127.0.0.1:{d}/v1", .{server.socket.address.getPort()});
+        defer gpa.free(endpoint);
+
+        var mock: ErrServer = .{ .io = io, .gpa = gpa, .server = server };
+        var group: std.Io.Group = .init;
+        try group.concurrent(io, ErrServer.serveTask, .{&mock});
+
+        const wal_path = try std.fs.path.join(gpa, &.{ tmp_abs, "http_fail.wal" });
+        defer gpa.free(wal_path);
+        const allocs = mem_mod.Allocators.init(gpa);
+        var ext = try ext_mod.ExtManager.load(gpa, io, tmp_abs, .{});
+        defer ext.deinit();
+        var reg = try tools.Registry.init(gpa, false);
+        defer reg.deinit();
+
+        {
+            const sess = try Session.create(&allocs, io, .{
+                .wal_path = wal_path,
+                .cwd = tmp_abs,
+                .endpoint_url = endpoint,
+                .model = "mock-model",
+            }, &ext, &reg);
+            defer sess.deinit();
+
+            try sess.pushCommand(.{ .send_turn = .{ .client_op_id = "op_400", .prompt = "hi" } });
+            try sess.pushCommand(.close);
+            try sess.run();
+            try group.await(io);
+
+            try std.testing.expectEqual(@as(?TurnEndStatus, .failed), sess.lastTurnEndStatus());
+            try std.testing.expect(!sess.hasUnclosedTurn());
+        }
+
+        const wal_replay = try std.fs.path.join(gpa, &.{ tmp_abs, "http_fail_r.wal" });
+        defer gpa.free(wal_replay);
+        const sess2 = try Session.create(&allocs, io, .{ .wal_path = wal_replay, .cwd = tmp_abs }, &ext, &reg);
+        defer sess2.deinit();
+        try sess2.switchToWal(wal_path);
+        try std.testing.expectEqual(@as(?TurnEndStatus, .failed), sess2.lastTurnEndStatus());
+        try std.testing.expect(!sess2.hasUnclosedTurn());
+    }
+
+    // 2. Budget exhaustion via SharedResources.budget -> turn_end(status="failed")
+    {
+        const wal_path = try std.fs.path.join(gpa, &.{ tmp_abs, "budget_fail.wal" });
+        defer gpa.free(wal_path);
+        const allocs = mem_mod.Allocators.init(gpa);
+        var ext = try ext_mod.ExtManager.load(gpa, io, tmp_abs, .{});
+        defer ext.deinit();
+        var reg = try tools.Registry.init(gpa, false);
+        defer reg.deinit();
+
+        const mgr = try SessionManager.create(&allocs, io, .{ .budget_limit_tokens = 10 });
+        defer mgr.deinit();
+        // Exhaust the 10-token ledger budget before the turn executes.
+        var r = mgr.shared.budget.tryReserve(io, 10).?;
+        mgr.shared.budget.settle(io, &r, 10);
+
+        const entry = try mgr.createRootSession("root_budget", .{
+            .wal_path = wal_path,
+            .cwd = tmp_abs,
+            .endpoint_url = "http://127.0.0.1:9/v1",
+            .model = "mock-model",
+        }, &ext, &reg);
+        try entry.session.pushCommand(.{ .send_turn = .{ .client_op_id = "op_bud", .prompt = "hi" } });
+        try entry.session.pushCommand(.close);
+        try entry.session.run();
+
+        try std.testing.expectEqual(@as(?TurnEndStatus, .failed), entry.session.lastTurnEndStatus());
+        try std.testing.expect(!entry.session.hasUnclosedTurn());
+    }
+
+    // 3. v1 WAL `{}` turn_end replay -> .completed; unclosed turn_accepted -> hasUnclosedTurn() == true
+    {
+        const v1_wal = try std.fs.path.join(gpa, &.{ tmp_abs, "v1_compat.wal" });
+        defer gpa.free(v1_wal);
+        {
+            var w = try store.WalWriter.open(io, v1_wal);
+            defer w.deinit(io);
+            _ = try w.appendBatchFsync(io, gpa, &.{
+                .{ .seq = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"v1\"}" },
+                .{ .seq = 0, .kind = .turn_end, .turn_id = 1, .step_idx = 0, .payload_json = "{}" },
+            });
+        }
+        const crash_wal = try std.fs.path.join(gpa, &.{ tmp_abs, "unclosed.wal" });
+        defer gpa.free(crash_wal);
+        {
+            var w = try store.WalWriter.open(io, crash_wal);
+            defer w.deinit(io);
+            _ = try w.appendBatchFsync(io, gpa, &.{
+                .{ .seq = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"crashed\"}" },
+            });
+        }
+
+        const scratch_wal = try std.fs.path.join(gpa, &.{ tmp_abs, "scratch_v1.wal" });
+        defer gpa.free(scratch_wal);
+        const allocs = mem_mod.Allocators.init(gpa);
+        var ext = try ext_mod.ExtManager.load(gpa, io, tmp_abs, .{});
+        defer ext.deinit();
+        var reg = try tools.Registry.init(gpa, false);
+        defer reg.deinit();
+        const sess = try Session.create(&allocs, io, .{ .wal_path = scratch_wal, .cwd = tmp_abs }, &ext, &reg);
+        defer sess.deinit();
+
+        try sess.switchToWal(v1_wal);
+        try std.testing.expectEqual(@as(?TurnEndStatus, .completed), sess.lastTurnEndStatus());
+        try std.testing.expect(!sess.hasUnclosedTurn());
+
+        try sess.switchToWal(crash_wal);
+        try std.testing.expect(sess.lastTurnEndStatus() == null);
+        try std.testing.expect(sess.hasUnclosedTurn());
+    }
+}
+
+test "PR1 runtime frozen Registry denies unlisted tools and ask_user_question without approval prompt" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_rel = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(tmp_rel);
+    const tmp_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, tmp_rel, gpa);
+    defer gpa.free(tmp_abs);
+
+    const DisallowedToolServer = struct {
+        io: std.Io,
+        gpa: std.mem.Allocator,
+        server: std.Io.net.Server,
+
+        fn serveTask(s: *@This()) void {
+            s.serve() catch {};
+        }
+
+        fn serve(s: *@This()) !void {
+            var req_idx: usize = 0;
+            while (req_idx < 2) : (req_idx += 1) {
+                const stream = try s.server.accept(s.io);
+                defer stream.close(s.io);
+                var rbuf: [4096]u8 = undefined;
+                var r = stream.reader(s.io, &rbuf);
+                var wbuf: [4096]u8 = undefined;
+                var w = stream.writer(s.io, &wbuf);
+                var clen: usize = 0;
+                while (try r.interface.takeDelimiter('\n')) |raw| {
+                    const line = std.mem.trimEnd(u8, raw, "\r");
+                    if (line.len == 0) break;
+                    if (std.ascii.startsWithIgnoreCase(line, "Content-Length:")) {
+                        clen = std.fmt.parseInt(usize, std.mem.trim(u8, line["Content-Length:".len..], " \t"), 10) catch 0;
+                    }
+                }
+                if (clen > 0) {
+                    const body = try s.gpa.alloc(u8, clen);
+                    defer s.gpa.free(body);
+                    _ = try r.interface.readSliceAll(body);
+                }
+                const sse = if (req_idx == 0)
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[" ++
+                        "{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"blocked.txt\\\",\\\"content\\\":\\\"x\\\"}\"}}," ++
+                        "{\"index\":1,\"id\":\"c2\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"touch bash_blocked.txt\\\"}\"}}," ++
+                        "{\"index\":2,\"id\":\"c3\",\"function\":{\"name\":\"ask_user_question\",\"arguments\":\"{\\\"question\\\":\\\"ok?\\\"}\"}" ++
+                        "}]}}]}\n\n" ++
+                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
+                        "data: [DONE]\n\n"
+                else
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\n" ++
+                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n" ++
+                        "data: [DONE]\n\n";
+                try w.interface.print(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                    .{ sse.len, sse },
+                );
+                try w.interface.flush();
+            }
+        }
+    };
+
+    const listen_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var server = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const endpoint = try gpa.print("http://127.0.0.1:{d}/v1", .{server.socket.address.getPort()});
+    defer gpa.free(endpoint);
+
+    var mock: DisallowedToolServer = .{ .io = io, .gpa = gpa, .server = server };
+    var group: std.Io.Group = .init;
+    try group.concurrent(io, DisallowedToolServer.serveTask, .{&mock});
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, tmp_abs, .{ .permission_mode = .full_access });
+    defer ext.deinit();
+    var reg = try tools.Registry.initFiltered(gpa, &.{"read"});
+    defer reg.deinit();
+
+    const sess = try Session.create(&allocs, io, .{
+        .cwd = tmp_abs,
+        .endpoint_url = endpoint,
+        .model = "mock-model",
+        .interactive_mode = true,
+    }, &ext, &reg);
+    defer sess.deinit();
+
+    try sess.pushCommand(.{ .send_turn = .{ .client_op_id = "op_filt", .prompt = "try blocked" } });
+    try sess.pushCommand(.close);
+    try sess.run();
+    try group.await(io);
+
+    var denied_count: usize = 0;
+    var saw_prompt = false;
+    var saw_done_ok = false;
+    while (sess.pollEvent()) |ev| {
+        defer sess.freeEvent(ev);
+        switch (ev.payload) {
+            .approval_required, .question_required => saw_prompt = true,
+            .tool_end => |te| {
+                if (te.is_error and std.mem.indexOf(u8, te.content, "TOOL_DENIED") != null) denied_count += 1;
+            },
+            .done => |d| if (d.ok) {
+                saw_done_ok = true;
+            },
+            else => {},
+        }
+    }
+    try std.testing.expect(!saw_prompt);
+    try std.testing.expectEqual(@as(usize, 3), denied_count);
+    try std.testing.expect(saw_done_ok);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "blocked.txt", .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "bash_blocked.txt", .{}));
+}
+
+test "PR1 independent Session cwd isolates read/write/edit/find/grep/bash" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "ws_a");
+    try tmp.dir.createDirPath(io, "ws_b");
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws_a/shared.txt", .data = "alpha TARGET\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws_b/shared.txt", .data = "beta TARGET\n" });
+
+    const tmp_rel = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(tmp_rel);
+    const tmp_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, tmp_rel, gpa);
+    defer gpa.free(tmp_abs);
+    const ws_a = try std.fs.path.join(gpa, &.{ tmp_abs, "ws_a" });
+    defer gpa.free(ws_a);
+    const ws_b = try std.fs.path.join(gpa, &.{ tmp_abs, "ws_b" });
+    defer gpa.free(ws_b);
+
+    const CwdMockServer = struct {
+        io: std.Io,
+        gpa: std.mem.Allocator,
+        server: std.Io.net.Server,
+        old_val: []const u8,
+        new_val: []const u8,
+
+        fn serveTask(s: *@This()) void {
+            s.serve() catch {};
+        }
+
+        fn serve(s: *@This()) !void {
+            var req_idx: usize = 0;
+            while (req_idx < 3) : (req_idx += 1) {
+                const stream = try s.server.accept(s.io);
+                defer stream.close(s.io);
+                var rbuf: [8192]u8 = undefined;
+                var r = stream.reader(s.io, &rbuf);
+                var wbuf: [4096]u8 = undefined;
+                var w = stream.writer(s.io, &wbuf);
+                var clen: usize = 0;
+                while (try r.interface.takeDelimiter('\n')) |raw| {
+                    const line = std.mem.trimEnd(u8, raw, "\r");
+                    if (line.len == 0) break;
+                    if (std.ascii.startsWithIgnoreCase(line, "Content-Length:")) {
+                        clen = std.fmt.parseInt(usize, std.mem.trim(u8, line["Content-Length:".len..], " \t"), 10) catch 0;
+                    }
+                }
+                if (clen > 0) {
+                    const body = try s.gpa.alloc(u8, clen);
+                    defer s.gpa.free(body);
+                    _ = try r.interface.readSliceAll(body);
+                }
+
+                const sse = switch (req_idx) {
+                    0 => try s.gpa.dupe(
+                        u8,
+                        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[" ++
+                            "{\"index\":0,\"id\":\"r1\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"shared.txt\\\"}\"}}," ++
+                            "{\"index\":1,\"id\":\"w1\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"created.txt\\\",\\\"content\\\":\\\"ok\\\"}\"}}," ++
+                            "{\"index\":2,\"id\":\"f1\",\"function\":{\"name\":\"find\",\"arguments\":\"{\\\"pattern\\\":\\\"*.txt\\\"}\"}}," ++
+                            "{\"index\":3,\"id\":\"g1\",\"function\":{\"name\":\"grep\",\"arguments\":\"{\\\"pattern\\\":\\\"TARGET\\\"}\"}" ++
+                            "}]}}]}\n\n" ++
+                            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
+                            "data: [DONE]\n\n",
+                    ),
+                    1 => try s.gpa.print(
+                        "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[" ++
+                            "{{\"index\":0,\"id\":\"e1\",\"function\":{{\"name\":\"edit\",\"arguments\":\"{{\\\"path\\\":\\\"shared.txt\\\",\\\"old_text\\\":\\\"{s}\\\",\\\"new_text\\\":\\\"{s}\\\"}}\"}}}}," ++
+                            "{{\"index\":1,\"id\":\"b1\",\"function\":{{\"name\":\"bash\",\"arguments\":\"{{\\\"command\\\":\\\"pwd > where.txt && cat shared.txt > seen.txt\\\"}}\"}}}}" ++
+                            "]}}}}]}}\n\n" ++
+                            "data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}]}}\n\n" ++
+                            "data: [DONE]\n\n",
+                        .{ s.old_val, s.new_val },
+                    ),
+                    else => try s.gpa.dupe(
+                        u8,
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\n" ++
+                            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n" ++
+                            "data: [DONE]\n\n",
+                    ),
+                };
+                defer s.gpa.free(sse);
+
+                try w.interface.print(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                    .{ sse.len, sse },
+                );
+                try w.interface.flush();
+            }
+        }
+    };
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    const mgr = try SessionManager.create(&allocs, io, .{});
+    defer mgr.deinit();
+
+    var ext_a = try ext_mod.ExtManager.load(gpa, io, ws_a, .{ .permission_mode = .full_access });
+    defer ext_a.deinit();
+    var ext_b = try ext_mod.ExtManager.load(gpa, io, ws_b, .{ .permission_mode = .full_access });
+    defer ext_b.deinit();
+    var reg_a = try tools.Registry.init(gpa, false);
+    defer reg_a.deinit();
+    var reg_b = try tools.Registry.init(gpa, false);
+    defer reg_b.deinit();
+
+    const addr_a = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var srv_a = try addr_a.listen(io, .{ .reuse_address = true });
+    defer srv_a.deinit(io);
+    const ep_a = try gpa.print("http://127.0.0.1:{d}/v1", .{srv_a.socket.address.getPort()});
+    defer gpa.free(ep_a);
+
+    const addr_b = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var srv_b = try addr_b.listen(io, .{ .reuse_address = true });
+    defer srv_b.deinit(io);
+    const ep_b = try gpa.print("http://127.0.0.1:{d}/v1", .{srv_b.socket.address.getPort()});
+    defer gpa.free(ep_b);
+
+    var mock_a: CwdMockServer = .{ .io = io, .gpa = gpa, .server = srv_a, .old_val = "alpha", .new_val = "ALPHA_EDITED" };
+    var mock_b: CwdMockServer = .{ .io = io, .gpa = gpa, .server = srv_b, .old_val = "beta", .new_val = "BETA_EDITED" };
+    var grp: std.Io.Group = .init;
+    try grp.concurrent(io, CwdMockServer.serveTask, .{&mock_a});
+    try grp.concurrent(io, CwdMockServer.serveTask, .{&mock_b});
+
+    const entry_a = try mgr.createRootSession("sess_a", .{ .cwd = ws_a, .endpoint_url = ep_a, .model = "m" }, &ext_a, &reg_a);
+    const sess_b = try Session.create(&allocs, io, .{ .cwd = ws_b, .endpoint_url = ep_b, .model = "m", .shared_resources = &mgr.shared }, &ext_b, &reg_b);
+    const entry_b = try mgr.registerSession("sess_b", sess_b);
+
+    try entry_a.session.pushCommand(.{ .send_turn = .{ .client_op_id = "op_a", .prompt = "run a" } });
+    try entry_a.session.pushCommand(.close);
+    try entry_b.session.pushCommand(.{ .send_turn = .{ .client_op_id = "op_b", .prompt = "run b" } });
+    try entry_b.session.pushCommand(.close);
+
+    try mgr.startEntryRunner(entry_a);
+    try mgr.startEntryRunner(entry_b);
+    try grp.await(io);
+    mgr.runner_group.await(io) catch {};
+
+    while (entry_a.session.pollEvent()) |ev| {
+        defer entry_a.session.freeEvent(ev);
+        if (ev.payload == .tool_end) {
+            try std.testing.expect(!ev.payload.tool_end.is_error);
+        }
+    }
+    while (entry_b.session.pollEvent()) |ev| {
+        defer entry_b.session.freeEvent(ev);
+        if (ev.payload == .tool_end) {
+            try std.testing.expect(!ev.payload.tool_end.is_error);
+        }
+    }
+
+    const where_a = try tmp.dir.readFileAlloc(io, "ws_a/where.txt", gpa, .limited(4096));
+    defer gpa.free(where_a);
+    const where_b = try tmp.dir.readFileAlloc(io, "ws_b/where.txt", gpa, .limited(4096));
+    defer gpa.free(where_b);
+    try std.testing.expectEqualStrings(ws_a, std.mem.trimEnd(u8, where_a, "\r\n"));
+    try std.testing.expectEqualStrings(ws_b, std.mem.trimEnd(u8, where_b, "\r\n"));
+
+    const seen_a = try tmp.dir.readFileAlloc(io, "ws_a/seen.txt", gpa, .limited(4096));
+    defer gpa.free(seen_a);
+    const seen_b = try tmp.dir.readFileAlloc(io, "ws_b/seen.txt", gpa, .limited(4096));
+    defer gpa.free(seen_b);
+    try std.testing.expectEqualStrings("ALPHA_EDITED TARGET\n", seen_a);
+    try std.testing.expectEqualStrings("BETA_EDITED TARGET\n", seen_b);
+
+    // Process cwd must remain untouched (no created.txt in process cwd)
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, "created.txt", .{}));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, "where.txt", .{}));
+}
+
+test "PR1 SessionManager, SharedResources, FrozenPrefixCache, BudgetLedger and InferenceGate release before tools" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_rel = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(tmp_rel);
+    const tmp_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, tmp_rel, gpa);
+    defer gpa.free(tmp_abs);
+    const blob_dir = try std.fs.path.join(gpa, &.{ tmp_abs, "blobs" });
+    defer gpa.free(blob_dir);
+    const gate_flag = try std.fs.path.join(gpa, &.{ tmp_abs, "release_gate.flag" });
+    defer gpa.free(gate_flag);
+    const bash_started = try std.fs.path.join(gpa, &.{ tmp_abs, "bash_started.flag" });
+    defer gpa.free(bash_started);
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    const mgr = try SessionManager.create(&allocs, io, .{
+        .blob_dir = blob_dir,
+        .max_concurrent_inference = 1,
+        .budget_limit_tokens = 100_000,
+    });
+    defer mgr.deinit();
+
+    var ext1 = try ext_mod.ExtManager.load(gpa, io, tmp_abs, .{ .permission_mode = .full_access });
+    defer ext1.deinit();
+    var ext2 = try ext_mod.ExtManager.load(gpa, io, tmp_abs, .{ .permission_mode = .full_access });
+    defer ext2.deinit();
+    var reg1 = try tools.Registry.init(gpa, false);
+    defer reg1.deinit();
+    var reg2 = try tools.Registry.init(gpa, false);
+    defer reg2.deinit();
+
+    const ToolReleaseServer = struct {
+        io: std.Io,
+        gpa: std.mem.Allocator,
+        server: std.Io.net.Server,
+        bash_started_path: []const u8,
+        gate_flag_path: []const u8,
+
+        fn serveTask(s: *@This()) void {
+            s.serve() catch {};
+        }
+
+        fn serve(s: *@This()) !void {
+            var req_idx: usize = 0;
+            while (req_idx < 2) : (req_idx += 1) {
+                const stream = try s.server.accept(s.io);
+                defer stream.close(s.io);
+                var rbuf: [4096]u8 = undefined;
+                var r = stream.reader(s.io, &rbuf);
+                var wbuf: [4096]u8 = undefined;
+                var w = stream.writer(s.io, &wbuf);
+                var clen: usize = 0;
+                while (try r.interface.takeDelimiter('\n')) |raw| {
+                    const line = std.mem.trimEnd(u8, raw, "\r");
+                    if (line.len == 0) break;
+                    if (std.ascii.startsWithIgnoreCase(line, "Content-Length:")) {
+                        clen = std.fmt.parseInt(usize, std.mem.trim(u8, line["Content-Length:".len..], " \t"), 10) catch 0;
+                    }
+                }
+                if (clen > 0) {
+                    const body = try s.gpa.alloc(u8, clen);
+                    defer s.gpa.free(body);
+                    _ = try r.interface.readSliceAll(body);
+                }
+                const sse = if (req_idx == 0)
+                    try s.gpa.print(
+                        "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"b1\",\"function\":{{\"name\":\"bash\",\"arguments\":\"{{\\\"command\\\":\\\"touch {s} && while [ ! -f {s} ]; do sleep 0.01; done\\\"}}\"}}}}]}}}}]}}\n\n" ++
+                            "data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}]}}\n\n" ++
+                            "data: [DONE]\n\n",
+                        .{ s.bash_started_path, s.gate_flag_path },
+                    )
+                else
+                    try s.gpa.dupe(
+                        u8,
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\n" ++
+                            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n" ++
+                            "data: [DONE]\n\n",
+                    );
+                defer s.gpa.free(sse);
+                try w.interface.print(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                    .{ sse.len, sse },
+                );
+                try w.interface.flush();
+            }
+        }
+    };
+
+    const SimpleOkServer = struct {
+        io: std.Io,
+        gpa: std.mem.Allocator,
+        server: std.Io.net.Server,
+
+        fn serveTask(s: *@This()) void {
+            s.serve() catch {};
+        }
+
+        fn serve(s: *@This()) !void {
+            const stream = try s.server.accept(s.io);
+            defer stream.close(s.io);
+            var rbuf: [4096]u8 = undefined;
+            var r = stream.reader(s.io, &rbuf);
+            var wbuf: [4096]u8 = undefined;
+            var w = stream.writer(s.io, &wbuf);
+            var clen: usize = 0;
+            while (try r.interface.takeDelimiter('\n')) |raw| {
+                const line = std.mem.trimEnd(u8, raw, "\r");
+                if (line.len == 0) break;
+                if (std.ascii.startsWithIgnoreCase(line, "Content-Length:")) {
+                    clen = std.fmt.parseInt(usize, std.mem.trim(u8, line["Content-Length:".len..], " \t"), 10) catch 0;
+                }
+            }
+            if (clen > 0) {
+                const body = try s.gpa.alloc(u8, clen);
+                defer s.gpa.free(body);
+                _ = try r.interface.readSliceAll(body);
+            }
+            const sse =
+                "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n" ++
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n" ++
+                "data: [DONE]\n\n";
+            try w.interface.print(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                .{ sse.len, sse },
+            );
+            try w.interface.flush();
+        }
+    };
+
+    const addr1 = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var srv1 = try addr1.listen(io, .{ .reuse_address = true });
+    defer srv1.deinit(io);
+    const ep1 = try gpa.print("http://127.0.0.1:{d}/v1", .{srv1.socket.address.getPort()});
+    defer gpa.free(ep1);
+
+    const addr2 = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var srv2 = try addr2.listen(io, .{ .reuse_address = true });
+    defer srv2.deinit(io);
+    const ep2 = try gpa.print("http://127.0.0.1:{d}/v1", .{srv2.socket.address.getPort()});
+    defer gpa.free(ep2);
+
+    var mock1: ToolReleaseServer = .{ .io = io, .gpa = gpa, .server = srv1, .bash_started_path = bash_started, .gate_flag_path = gate_flag };
+    var mock2: SimpleOkServer = .{ .io = io, .gpa = gpa, .server = srv2 };
+    var grp: std.Io.Group = .init;
+    try grp.concurrent(io, ToolReleaseServer.serveTask, .{&mock1});
+    try grp.concurrent(io, SimpleOkServer.serveTask, .{&mock2});
+
+    const e1 = try mgr.createRootSession("root", .{ .cwd = tmp_abs, .endpoint_url = ep1, .model = "m" }, &ext1, &reg1);
+    const s2 = try Session.create(&allocs, io, .{
+        .cwd = tmp_abs,
+        .endpoint_url = ep2,
+        .model = "m",
+        .shared_resources = &mgr.shared,
+        .lineage = .{ .session_id = "child_1", .parent_session_id = "root", .root_session_id = "root", .role = "explore" },
+    }, &ext2, &reg2);
+    const e2 = try mgr.registerSession("child_1", s2);
+
+    // Root lineage == null, shared resources & FrozenPrefixCache hits
+    try std.testing.expect(e1.session.lineage == null);
+    try std.testing.expect(e2.session.lineage != null);
+    try std.testing.expectEqual(@as(?*SessionEntry, e1), mgr.getRootEntry());
+    try std.testing.expectEqual(@as(usize, 2), mgr.entryCount());
+    try std.testing.expectEqual(mgr.shared.blobs(), e1.session.jobs.blobs.?);
+    try std.testing.expectEqual(mgr.shared.blobs(), e2.session.jobs.blobs.?);
+    try std.testing.expectEqual(@as(usize, 1), mgr.shared.prefixes.entryCount(io));
+    try std.testing.expect(mgr.shared.prefixes.totalHits(io) >= 1);
+
+    // Lease acquire / release
+    const leased = mgr.acquireLease("root").?;
+    try std.testing.expectEqual(e1, leased);
+    mgr.releaseLease(leased);
+
+    // Start Session 1 (enters bash wait inside tool execution with InferenceGate cap=1)
+    try e1.session.pushCommand(.{ .send_turn = .{ .client_op_id = "op_1", .prompt = "tool" } });
+    try e1.session.pushCommand(.close);
+    try mgr.startEntryRunner(e1);
+
+    // Wait until Session 1's bash tool has actually started executing
+    var wait_n: usize = 0;
+    while (wait_n < 400) : (wait_n += 1) {
+        if (std.Io.Dir.cwd().access(io, bash_started, .{})) |_| break else |_| {}
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try std.Io.Dir.cwd().access(io, bash_started, .{});
+
+    // While Session 1 is STILL blocked inside bash tool, Session 2 must acquire InferenceGate(1) & finish!
+    try e2.session.pushCommand(.{ .send_turn = .{ .client_op_id = "op_2", .prompt = "fast" } });
+    try e2.session.pushCommand(.close);
+    try mgr.startEntryRunner(e2);
+
+    var stop_pump: std.atomic.Value(bool) = .init(false);
+    var s2_done_ok = false;
+    while (try e2.session.waitEvent(&stop_pump)) |ev| {
+        defer e2.session.freeEvent(ev);
+        if (ev.payload == .done) {
+            s2_done_ok = ev.payload.done.ok;
+            break;
+        }
+    }
+    try std.testing.expect(s2_done_ok);
+
+    // Now unblock Session 1's bash tool and await clean completion
+    try tmp.dir.writeFile(io, .{ .sub_path = "release_gate.flag", .data = "go\n" });
+    try grp.await(io);
+    mgr.runner_group.await(io) catch {};
+    try std.testing.expect(mgr.shared.budget.remaining(io) < 100_000);
+}
+
+test "PR1 mid-batch interrupt cancels remaining tool calls without emitting further prompts or dispatching" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_rel = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(tmp_rel);
+    const tmp_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, tmp_rel, gpa);
+    defer gpa.free(tmp_abs);
+
+    const MultiCallServer = struct {
+        io: std.Io,
+        gpa: std.mem.Allocator,
+        server: std.Io.net.Server,
+
+        fn serveTask(s: *@This()) void {
+            s.serve() catch {};
+        }
+
+        fn serve(s: *@This()) !void {
+            const stream = try s.server.accept(s.io);
+            defer stream.close(s.io);
+            var rbuf: [4096]u8 = undefined;
+            var r = stream.reader(s.io, &rbuf);
+            var wbuf: [4096]u8 = undefined;
+            var w = stream.writer(s.io, &wbuf);
+            var clen: usize = 0;
+            while (try r.interface.takeDelimiter('\n')) |raw| {
+                const line = std.mem.trimEnd(u8, raw, "\r");
+                if (line.len == 0) break;
+                if (std.ascii.startsWithIgnoreCase(line, "Content-Length:")) {
+                    clen = std.fmt.parseInt(usize, std.mem.trim(u8, line["Content-Length:".len..], " \t"), 10) catch 0;
+                }
+            }
+            if (clen > 0) {
+                const body = try s.gpa.alloc(u8, clen);
+                defer s.gpa.free(body);
+                _ = try r.interface.readSliceAll(body);
+            }
+            const sse =
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[" ++
+                "{\"index\":0,\"id\":\"c_first\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"echo one\\\"}\"}}," ++
+                "{\"index\":1,\"id\":\"c_second\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"should_not_run.txt\\\",\\\"content\\\":\\\"nope\\\"}\"}}" ++
+                "]}}]}\n\n" ++
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
+                "data: [DONE]\n\n";
+            try w.interface.print(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                .{ sse.len, sse },
+            );
+            try w.interface.flush();
+        }
+    };
+
+    const listen_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var server = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const endpoint = try gpa.print("http://127.0.0.1:{d}/v1", .{server.socket.address.getPort()});
+    defer gpa.free(endpoint);
+
+    var mock: MultiCallServer = .{ .io = io, .gpa = gpa, .server = server };
+    var srv_group: std.Io.Group = .init;
+    try srv_group.concurrent(io, MultiCallServer.serveTask, .{&mock});
+
+    const wal_path = try std.fs.path.join(gpa, &.{ tmp_abs, "mid_batch.wal" });
+    defer gpa.free(wal_path);
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, tmp_abs, .{ .permission_mode = .ask });
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    {
+        const sess = try Session.create(&allocs, io, .{
+            .wal_path = wal_path,
+            .cwd = tmp_abs,
+            .endpoint_url = endpoint,
+            .model = "mock-model",
+            .interactive_mode = true,
+        }, &ext, &reg);
+        defer sess.deinit();
+
+        try sess.pushCommand(.{ .send_turn = .{ .client_op_id = "op_mb", .prompt = "two calls" } });
+        var run_group: std.Io.Group = .init;
+        try run_group.concurrent(io, struct {
+            fn go(s: *Session) void {
+                s.run() catch {};
+            }
+        }.go, .{sess});
+
+        var stop_pump: std.atomic.Value(bool) = .init(false);
+        var approvals: usize = 0;
+        var second_cancelled = false;
+        var tool_ends: usize = 0;
+        var saw_interrupted_done = false;
+        while (try sess.waitEvent(&stop_pump)) |ev| {
+            defer sess.freeEvent(ev);
+            switch (ev.payload) {
+                .approval_required => {
+                    approvals += 1;
+                    try sess.pushCommand(.interrupt);
+                    try sess.pushCommand(.close);
+                },
+                .tool_end => |te| {
+                    tool_ends += 1;
+                    if (std.mem.eql(u8, te.call_id, "c_second") and te.is_error and std.mem.indexOf(u8, te.content, "TOOL_CANCELLED") != null) {
+                        second_cancelled = true;
+                    }
+                },
+                .done => |d| {
+                    if (!d.ok and std.mem.eql(u8, d.err_msg, "interrupted")) saw_interrupted_done = true;
+                    break;
+                },
+                else => {},
+            }
+        }
+        try run_group.await(io);
+        try srv_group.await(io);
+
+        try std.testing.expectEqual(@as(usize, 1), approvals);
+        try std.testing.expectEqual(@as(usize, 2), tool_ends);
+        try std.testing.expect(second_cancelled);
+        try std.testing.expect(saw_interrupted_done);
+        try std.testing.expectEqual(@as(?TurnEndStatus, .interrupted), sess.lastTurnEndStatus());
+        try std.testing.expect(!sess.hasUnclosedTurn());
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "should_not_run.txt", .{}));
+    }
+
+    // Verify 1:1 WAL balance (step_assistant + 2 tool_committed + turn_end)
+    const reader = store.WalReader.init(wal_path);
+    var replay = try reader.replayVerified(io, gpa, .{});
+    defer replay.deinit(gpa);
+    var committed_cnt: usize = 0;
+    for (replay.records) |r| {
+        if (r.kind == .tool_committed) committed_cnt += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), committed_cnt);
 }
