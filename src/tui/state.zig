@@ -212,7 +212,7 @@ pub const ContextTelemetry = struct {
 pub const RewindStep = enum {
     pick_turn,
     pick_mode,
-    confirm_clear_all,
+    confirm_chat,
 };
 
 /// Structured tool header metadata (slices arena-owned, immutable_shared once built).
@@ -313,6 +313,16 @@ pub const ScreenRect = struct {
     pub fn contains(self: ScreenRect, col: u16, row: u16) bool {
         return self.active and col >= self.x0 and col < self.x1 and row >= self.y0 and row < self.y1;
     }
+};
+
+// Mouse controls are recorded while rendering, in terminal cells. They expire
+// on the next frame and dispatch through the same modal handlers as the keys.
+pub const PanelHit = struct {
+    rect: ScreenRect = .{},
+    key: u21,
+    index: ?usize = null,
+    kind: enum { timeline, picker, connection, rewind, question, approval, review, reconcile },
+    request: ?u64 = null,
 };
 
 pub const ModalSubmitState = enum(u8) {
@@ -1207,6 +1217,7 @@ pub const TuiAppState = struct {
     rewind_step: RewindStep = .pick_turn,
     rewind_scope: u2 = 0,
     rewind_confirm: bool = false,
+    rewind_request: ?struct { turn: u32, files: bool } = null,
     req_restore_preview: ?u64 = null,
     restore_preview: struct {
         conflict: bool = true,
@@ -1291,6 +1302,10 @@ pub const TuiAppState = struct {
     panel_tabs: [5]ScreenRect = @splat(.{}),
     setting_rows: [Layout.settings_height]?ConfigFieldId = @splat(null),
     picker_rect: ScreenRect = .{},
+    reference_rect: ScreenRect = .{},
+    panel_hits: [96]PanelHit = undefined,
+    hit_count: usize = 0,
+
     queue_rect: ScreenRect = .{},
     metrics_rect: ScreenRect = .{},
     composer_rect: ScreenRect = .{},
@@ -1396,6 +1411,13 @@ pub const TuiAppState = struct {
     transcript_messages_req_gen: u32 = 0,
     preserve_scroll_anchor_once: bool = false,
     unknown_calls: std.ArrayList([]u8) = .empty,
+    // Invalidated with the backing list, even when a refresh preserves its length.
+    reconcile_review: ?struct {
+        index: usize,
+        confirming: bool = false,
+        presented: bool = false,
+        note: []const u8 = "",
+    } = null,
     custom_commands: std.ArrayList(CustomCommandItem) = .empty,
     loaded_rules: std.ArrayList(RuleHookSummary) = .empty,
     ctx_telemetry: ContextTelemetry = .{},
@@ -1517,7 +1539,7 @@ pub const TuiAppState = struct {
             std.mem.swap(std.ArrayList(comp.TokenSpan), &self.spans, &app.accepted_at_spans);
             app.history_idx = null;
             app.history_draft.clearRetainingCapacity();
-            app.unknown_slash_confirm_hash = 0;
+            app.cancelSlashConfirmation();
             app.slash_popup_vp = .{};
             app.slash_arg_vp = .{};
             app.at_popup_vp = .{};
@@ -1633,7 +1655,22 @@ pub const TuiAppState = struct {
         self.rewind_turns.clearRetainingCapacity();
     }
 
+    pub fn bindHit(self: *TuiAppState, win: vaxis.Window, y: usize, x0: usize, x1: usize, hit: PanelHit) void {
+        if (!self.focus_layout or self.hit_count >= self.panel_hits.len or y >= win.height or x0 >= @min(win.width, x1) or win.x_off < 0 or win.y_off < 0) return;
+        const x: u16 = @intCast(win.x_off);
+        const row: u16 = @intCast(@as(usize, @intCast(win.y_off)) + y);
+        self.panel_hits[self.hit_count] = hit;
+        self.panel_hits[self.hit_count].rect = .{ .active = true, .x0 = x + @as(u16, @intCast(x0)), .x1 = x + @as(u16, @intCast(@min(x1, win.width))), .y0 = row, .y1 = row + 1 };
+        self.hit_count += 1;
+    }
+
+    pub fn cancelReconcile(self: *TuiAppState, alloc: std.mem.Allocator) void {
+        if (self.reconcile_review) |review| alloc.free(review.note);
+        self.reconcile_review = null;
+    }
+
     pub fn clearUnknownCalls(self: *TuiAppState, alloc: std.mem.Allocator) void {
+        self.cancelReconcile(alloc);
         for (self.unknown_calls.items) |cid| alloc.free(cid);
         self.unknown_calls.clearRetainingCapacity();
     }
@@ -1842,7 +1879,7 @@ pub const TuiAppState = struct {
         self.cursor = 0;
         self.history_idx = null;
         self.history_draft.clearRetainingCapacity();
-        self.unknown_slash_confirm_hash = 0;
+        self.cancelSlashConfirmation();
         self.slash_popup_dismissed = false;
         self.slash_popup_vp = .{};
         self.slash_arg_dismissed = false;
@@ -2943,11 +2980,22 @@ pub const TuiAppState = struct {
 
     /// copied_by_callee. Keep feedback priority independent of the translated display text.
     pub fn setFeedback(self: *TuiAppState, kind: NoticeKind, msg: []const u8) void {
+        // Replacing the send-as-text prompt also disarms its second Enter.
+        self.unknown_slash_confirm_hash = 0;
         self.notice_kind = kind;
         const len = @min(msg.len, self.notice_buf.len);
         @memcpy(self.notice_buf[0..len], msg[0..len]);
         self.notice_len = len;
         self.notice_set_ms = if (self.io_opt) |io| nowTuiMs(io) else 0;
+    }
+
+    pub fn confirmSlashAsText(self: *TuiAppState, hash: u64, prompt: []const u8) void {
+        self.setNotice(prompt);
+        self.unknown_slash_confirm_hash = hash;
+    }
+
+    pub fn cancelSlashConfirmation(self: *TuiAppState) void {
+        if (self.unknown_slash_confirm_hash != 0) self.setNotice("");
     }
 
     /// Clears the notice only if it still shows `msg` (e.g. a stale "press again" prompt).
@@ -3058,17 +3106,66 @@ pub fn parseCanonicalPermStr(raw: []const u8) ?[]const u8 {
     return null;
 }
 
+/// Supplemental entries are only shown during search. Their shortcut, labels
+/// and key dispatch are also used by help and the input handler.
+pub const Discovery = struct {
+    name: []const u8,
+    en: []const u8,
+    zh: []const u8,
+    shortcut: []const u8,
+    key: vaxis.Key,
+    aliases: []const u8 = "",
+
+    pub fn label(self: Discovery, lang: theme.Language) []const u8 {
+        return if (lang == .zh) self.zh else self.en;
+    }
+};
+
+pub const discoverable = [_]Discovery{
+    .{ .name = "files", .en = "Reference a file or skill", .zh = "引用文件或技能", .shortcut = "@", .key = .{ .codepoint = '@' }, .aliases = "图片 image attach" },
+    .{ .name = "paste-image", .en = "Attach clipboard PNG", .zh = "添加剪贴板 PNG 图片", .shortcut = "Ctrl+V", .key = .{ .codepoint = 'v', .mods = .{ .ctrl = true } } },
+    .{ .name = "preview-image", .en = "Preview a local image", .zh = "预览本地图片", .shortcut = "Alt+I", .key = .{ .codepoint = 'i', .mods = .{ .alt = true } } },
+    .{ .name = "editor", .en = "Edit draft in external editor", .zh = "用外部编辑器修改草稿", .shortcut = "Ctrl+G", .key = .{ .codepoint = 'g', .mods = .{ .ctrl = true } } },
+    .{ .name = "sidebar", .en = "Toggle sidebar (120+ columns)", .zh = "切换侧栏（至少 120 列）", .shortcut = "Ctrl+B", .key = .{ .codepoint = 'b', .mods = .{ .ctrl = true } }, .aliases = "侧边栏" },
+    .{ .name = "turn-fold", .en = "Cycle turn folding", .zh = "切换轮次折叠", .shortcut = "Ctrl+T", .key = .{ .codepoint = 't', .mods = .{ .ctrl = true } } },
+    .{ .name = "details", .en = "Expand, collapse or restore steps", .zh = "展开、收起或还原操作步骤", .shortcut = "Ctrl+O", .key = .{ .codepoint = 'o', .mods = .{ .ctrl = true } } },
+    .{ .name = "retry", .en = "Recall a failed request", .zh = "取回失败请求并编辑", .shortcut = "Ctrl+R", .key = .{ .codepoint = 'r', .mods = .{ .ctrl = true } } },
+    .{ .name = "undo-queue", .en = "Undo queue removal", .zh = "撤销移除待发消息", .shortcut = "Ctrl+Z", .key = .{ .codepoint = 'z', .mods = .{ .ctrl = true } } },
+    .{ .name = "redraw", .en = "Redraw the screen", .zh = "重绘屏幕", .shortcut = "Ctrl+L", .key = .{ .codepoint = 'l', .mods = .{ .ctrl = true } } },
+    .{ .name = "inspect", .en = "Focus a tool or thinking block", .zh = "选择工具或思考区块", .shortcut = "Alt+↑", .key = .{ .codepoint = vaxis.Key.up, .mods = .{ .alt = true } } },
+};
+
+pub const TimelineOption = struct {
+    name: []const u8,
+    en: []const u8,
+    zh: []const u8,
+    aliases: []const u8 = "",
+
+    pub fn label(self: TimelineOption, lang: theme.Language) []const u8 {
+        return if (lang == .zh) self.zh else self.en;
+    }
+};
+
+pub const timeline_options = [_]TimelineOption{
+    .{ .name = "tool-display", .en = "Tool grouping and folding", .zh = "工具与思考的显示、分组、折叠", .aliases = "高级设置 advanced" },
+    .{ .name = "width", .en = "Timeline width", .zh = "时间线宽度", .aliases = "全宽 宽屏 紧凑 适中 wide full width Ctrl+P 6" },
+    .{ .name = "long-messages", .en = "Fold long messages (>12 lines)", .zh = "折叠超过 12 行的消息", .aliases = "长消息" },
+    .{ .name = "changed-files", .en = "Changed files per turn", .zh = "每轮文件改动" },
+    .{ .name = "wrap-code", .en = "Code block word wrap", .zh = "代码自动换行" },
+    .{ .name = "auto-scroll", .en = "Scroll to bottom on submit", .zh = "发送后滚到底部", .aliases = "自动滚动" },
+};
+
 /// A borrowed_in_cb snapshot. Drawing, mouse completion and keyboard activation
 /// must use the same filtered order, including installed workspace commands.
 pub const CommandMenu = struct {
-    pub const Action = union(enum) { builtin: SlashCommandId, custom: usize, diff, queue, stash };
+    pub const Action = union(enum) { builtin: SlashCommandId, custom: usize, setting: ConfigFieldId, timeline_option: usize, shortcut: usize, diff, queue, stash };
     pub const Item = struct {
         action: Action,
         name: []const u8,
         label: []const u8,
         shortcut: []const u8 = "",
     };
-    items: [BUILTIN_SLASH_COMMANDS.len + 32 + 3]Item = undefined,
+    items: [BUILTIN_SLASH_COMMANDS.len + 32 + 3 + comp.ConfigFieldId.count + discoverable.len + timeline_options.len]Item = undefined,
     len: usize = 0,
 
     fn rank(item: Item, q: []const u8) u8 {
@@ -3079,6 +3176,11 @@ pub const CommandMenu = struct {
             if (std.ascii.eqlIgnoreCase(spec.name, q) or std.ascii.eqlIgnoreCase(spec.alias orelse "", q)) return 1;
         }
         if (std.ascii.eqlIgnoreCase(item.shortcut, q)) return 2;
+        if (item.action == .shortcut) {
+            const entry = discoverable[item.action.shortcut];
+            if (entry.key.codepoint == '@' and std.mem.eql(u8, q, "文件")) return 2;
+            if (entry.key.codepoint == 'v' and (std.mem.eql(u8, q, "图片") or std.ascii.eqlIgnoreCase(q, "image"))) return 2;
+        }
         if (item.name.len >= q.len and std.ascii.eqlIgnoreCase(item.name[0..q.len], q)) return 3;
         return 4;
     }
@@ -3126,14 +3228,33 @@ pub const CommandMenu = struct {
         const q = std.mem.trimStart(u8, state.composer.items, "/");
         var menu = CommandMenu{};
         if (state.focus_layout) {
-            if (state.chrome.modified_files.items.len > 0)
+            if (q.len > 0 or state.chrome.modified_files.items.len > 0)
                 menu.add(.{ .action = .diff, .name = "diff", .label = lang.text("Review file changes", "审阅文件变更"), .shortcut = "Ctrl+D" }, q, "差异");
-            if (state.queue.items.items.len > 0)
+            if (q.len > 0 or state.queue.items.items.len > 0)
                 menu.add(.{ .action = .queue, .name = "queue", .label = lang.text("Edit or remove queued messages", "编辑或移除排队消息"), .shortcut = "Ctrl+Q" }, q, "");
-            if (state.stash.text.items.len > 0)
-                menu.add(.{ .action = .stash, .name = "stash", .label = lang.text("Restore draft", "取回草稿"), .shortcut = "Ctrl+S" }, q, "");
+            if (q.len > 0 or state.stash.text.items.len > 0)
+                menu.add(.{ .action = .stash, .name = "stash", .label = lang.text("Stash or restore draft", "暂存或取回草稿"), .shortcut = "Ctrl+S" }, q, "");
             const has_turns = state.md.turn_starts.items.len > 0;
             const other_lang: theme.Language = if (lang == .zh) .en else .zh;
+            if (q.len != 0) {
+                for (discoverable, 0..) |entry, index| {
+                    if (state.findCustomCommand(entry.name) != null) continue;
+                    menu.add(.{ .action = .{ .shortcut = index }, .name = entry.name, .label = entry.label(lang), .shortcut = entry.shortcut }, if (containsAsciiIgnoreCase(entry.aliases, q)) "" else q, entry.label(other_lang));
+                }
+                for (timeline_options, 0..) |opt, i| {
+                    if (state.findCustomCommand(opt.name) != null) continue;
+                    menu.add(.{ .action = .{ .timeline_option = i }, .name = opt.name, .label = opt.label(lang), .shortcut = lang.text("Timeline", "时间线") }, if (containsAsciiIgnoreCase(opt.aliases, q)) "" else q, opt.label(other_lang));
+                }
+                for (comp.DataPanelState.settings_fields) |id| {
+                    switch (id) {
+                        .model, .provider, .theme, .effort, .permission_mode, .view => continue,
+                        else => {},
+                    }
+                    const name = @tagName(id);
+                    if (state.findCustomCommand(name) != null) continue;
+                    menu.add(.{ .action = .{ .setting = id }, .name = name, .label = comp.settingLabel(lang, id), .shortcut = lang.text("Settings", "设置") }, if (containsAsciiIgnoreCase(state.panel.field(id).key, q)) "" else q, comp.settingLabel(other_lang, id));
+                }
+            }
             for (BUILTIN_SLASH_COMMANDS) |spec| {
                 if (q.len == 0) switch (spec.id) {
                     .fork => if (state.is_running or !has_turns) continue,
@@ -3146,7 +3267,16 @@ pub const CommandMenu = struct {
                     .name = if (spec.id == .fork) "rewind" else spec.name,
                     .label = comp.commandDescription(lang, spec),
                     .shortcut = comp.commandShortcut(spec.id),
-                }, q, comp.commandDescription(other_lang, spec));
+                }, if (q.len > 0 and containsAsciiIgnoreCase(switch (spec.id) {
+                    .help => "快捷键 帮助 shortcuts keybindings Ctrl+P 5 Ctrl+U Ctrl+K Ctrl+W Alt+Enter Shift+Enter Ctrl+C",
+                    .provider => "服务地址 密钥 base_url api_key providers",
+                    .permissions => "操作审批 approvals",
+                    .config => "配置来源 修改配置 explain config set",
+                    .context => "Ctrl+P 2",
+                    .jobs => "Ctrl+P 3",
+                    .status => "Ctrl+P 4",
+                    else => "",
+                }, q)) "" else q, comp.commandDescription(other_lang, spec));
             }
         } else {
             var matches: [BUILTIN_SLASH_COMMANDS.len]SlashCommandSpec = undefined;
@@ -3170,14 +3300,15 @@ pub fn isSlashPopupOpen(state: *const TuiAppState) bool {
     if (state.focus_layout and (std.mem.indexOfScalar(u8, text[1..], '/') != null or std.mem.indexOfScalar(u8, text, '\n') != null)) return false;
     if (std.mem.indexOfScalar(u8, text, ' ')) |space| {
         if (!state.focus_layout or comp.resolveSlashCommand(text) != null or state.findCustomCommand(text[1..space]) != null) return false;
-        return CommandMenu.collect(state).len > 0;
+        // Keep failed shortcut searches local even when they contain spaces.
     }
     return true;
 }
 
 pub fn isSlashArgPopupOpen(state: *const TuiAppState) bool {
     if (state.isModalOpen() or state.queue.focused or state.slash_arg_dismissed) return false;
-    return findActiveSlashArgContext(state.composer.items) != null;
+    const ctx = findActiveSlashArgContext(state.composer.items) orelse return false;
+    return !(state.focus_layout and ctx.cmd_id == .thinking and state.settingLocked(.effort));
 }
 
 pub fn isAtPopupOpen(state: *const TuiAppState) bool {
@@ -3457,6 +3588,7 @@ pub fn insertPastedText(l0: std.mem.Allocator, state: *TuiAppState, raw_txt: []c
         comp.adjustAcceptedAtSpans(&state.accepted_at_spans, state.cursor, 0, norm.len);
         state.cursor += norm.len;
     }
+    state.cancelSlashConfirmation();
     state.history_idx = null;
     state.slash_popup_dismissed = false;
     state.slash_popup_vp = .{};
@@ -3523,6 +3655,7 @@ pub fn insertSanitizedText(l0: std.mem.Allocator, state: *TuiAppState, raw_txt: 
     try state.composer.insertSlice(l0, state.cursor, clean_buf.items);
     comp.adjustAcceptedAtSpans(&state.accepted_at_spans, state.cursor, 0, clean_buf.items.len);
     state.cursor += clean_buf.items.len;
+    state.cancelSlashConfirmation();
     state.history_idx = null;
     state.slash_popup_dismissed = false;
     state.slash_popup_vp = .{};
@@ -3711,6 +3844,8 @@ pub const MouseTarget = union(enum) {
     none,
     composer,
     commands,
+    reference,
+    control: PanelHit,
     complete: usize,
     panel_tab: comp.DataPanelTab,
     setting: ConfigFieldId,
@@ -3726,11 +3861,10 @@ pub fn mouseTarget(state: *const TuiAppState, row: i16, col: i16) MouseTarget {
     const x: u16 = @intCast(col);
     const y: u16 = @intCast(row);
     if (state.isModalOpen()) {
-        if (!state.panel.open or !state.focus_layout or state.editingProviderSetup() or
+        for (state.panel_hits[0..state.hit_count]) |hit| if (hit.rect.contains(x, y)) return .{ .control = hit };
+        if (!state.panel.open or !state.focus_layout or state.reconcile_review != null or state.editingProviderSetup() or
             state.pending_question != null or state.pending_approval != null or state.review_line != null or
             state.rewind_panel_open or !state.modal_rect.contains(x, y)) return .none;
-        if (state.panel.timeline_nested and state.picker_rect.contains(x, y))
-            return .{ .picker = state.panel.timeline_top + (y - state.picker_rect.y0) };
         if (state.cfg_picker) |pk| {
             if (state.picker_rect.contains(x, y)) return .{ .picker = pk.vp.scroll_offset + (y - state.picker_rect.y0) };
             return .none;
@@ -3756,6 +3890,7 @@ pub fn mouseTarget(state: *const TuiAppState, row: i16, col: i16) MouseTarget {
         if (state.settings_rect.contains(x, y)) return .settings;
         if (state.sidebar_rect.contains(x, y)) return .sidebar;
     }
+    if (!state.queue.focused and state.composer.items.len == 0 and state.reference_rect.contains(x, y)) return .reference;
     if (!state.queue.focused and state.composer.items.len == 0 and state.commands_rect.contains(x, y)) return .commands;
     if (!state.queue.focused and state.composer_rect.contains(x, y)) {
         return .composer;
@@ -3772,7 +3907,7 @@ pub fn recomputeHoverAtLastMousePos(vx: *vaxis.Vaxis, state: *const TuiAppState)
     vx.setMouseShape(switch (mouseTarget(state, row, col)) {
         .none => .default,
         .composer => .text,
-        .commands, .complete, .panel_tab, .setting, .picker, .settings, .sidebar, .metrics, .transcript => .pointer,
+        .reference, .control, .commands, .complete, .panel_tab, .setting, .picker, .settings, .sidebar, .metrics, .transcript => .pointer,
     });
 }
 
