@@ -19,14 +19,14 @@ NAME="${REPO#*/}"
 
 PR_JSON="$(gh pr view "$PR_NUM" --json number,title,state,headRefOid,url)"
 CHECKS_JSON="$(gh pr checks "$PR_NUM" --json name,bucket,state,link)"
-ISSUE_COMMENTS_JSON="$(gh api "repos/$REPO/issues/$PR_NUM/comments?per_page=100")"
-REVIEW_COMMENTS_JSON="$(gh api "repos/$REPO/pulls/$PR_NUM/comments?per_page=100")"
-REVIEWS_JSON="$(gh api "repos/$REPO/pulls/$PR_NUM/reviews?per_page=100")"
-THREADS_JSON="$(gh api graphql \
+ISSUE_COMMENTS_JSON="$(gh api --paginate --slurp "repos/$REPO/issues/$PR_NUM/comments?per_page=100")"
+REVIEW_COMMENTS_JSON="$(gh api --paginate --slurp "repos/$REPO/pulls/$PR_NUM/comments?per_page=100")"
+REVIEWS_JSON="$(gh api --paginate --slurp "repos/$REPO/pulls/$PR_NUM/reviews?per_page=100")"
+THREADS_JSON="$(gh api graphql --paginate --slurp \
     -F owner="$OWNER" \
     -F name="$NAME" \
     -F pr="$PR_NUM" \
-    -f query='query($owner:String!,$name:String!,$pr:Int!){repository(owner:$owner,name:$name){pullRequest(number:$pr){reviewThreads(first:100){nodes{isResolved isOutdated path line comments(first:10){nodes{author{login} body}}}}}}}' \
+    -f query='query($owner:String!,$name:String!,$pr:Int!,$endCursor:String){repository(owner:$owner,name:$name){pullRequest(number:$pr){reviewThreads(first:100,after:$endCursor){nodes{isResolved isOutdated path line comments(first:10){nodes{author{login} body}}} pageInfo{hasNextPage endCursor}}}}}' \
 )"
 
 python3 - "$ALLOW_NO_CODEX" "$PR_JSON" "$CHECKS_JSON" "$ISSUE_COMMENTS_JSON" "$REVIEW_COMMENTS_JSON" "$REVIEWS_JSON" "$THREADS_JSON" <<'PY'
@@ -34,13 +34,36 @@ import json
 import re
 import sys
 
+
+def flatten_pages(raw_pages):
+    out = []
+    for entry in raw_pages:
+        if isinstance(entry, list):
+            out.extend(entry)
+        elif isinstance(entry, dict):
+            out.append(entry)
+    return out
+
+
+def is_codex_bot(actor):
+    if not isinstance(actor, dict):
+        return False
+    login = actor.get("login")
+    if login not in ("chatgpt-codex-connector", "chatgpt-codex-connector[bot]"):
+        return False
+    actor_type = actor.get("type")
+    if actor_type is not None and actor_type != "Bot":
+        return False
+    return True
+
+
 allow_no_codex = sys.argv[1] == "1"
 pr = json.loads(sys.argv[2])
 checks = json.loads(sys.argv[3])
-issue_comments = json.loads(sys.argv[4])
-review_comments = json.loads(sys.argv[5])
-reviews = json.loads(sys.argv[6])
-threads_resp = json.loads(sys.argv[7])
+issue_comments = flatten_pages(json.loads(sys.argv[4]))
+review_comments = flatten_pages(json.loads(sys.argv[5]))
+reviews = flatten_pages(json.loads(sys.argv[6]))
+thread_pages = flatten_pages(json.loads(sys.argv[7]))
 
 head_sha = pr["headRefOid"]
 print(f"PR #{pr['number']}: {pr['title']} ({pr['state']} @ {head_sha[:7]})")
@@ -58,27 +81,28 @@ else:
     for c in bad_checks:
         errors.append(f"CI check not passing: {c.get('name')} (bucket={c.get('bucket')}, state={c.get('state')})")
 
-def is_codex_bot(login):
-    return (login or "").startswith("chatgpt-codex-connector")
-
-# Inspect Codex summary state comment
+# Inspect exact Codex bot summary state comment
 codex_state = None
 for cm in issue_comments:
-    login = (cm.get("author") or {}).get("login") or (cm.get("user") or {}).get("login")
-    if not is_codex_bot(login):
+    actor = cm.get("author") or cm.get("user")
+    if not is_codex_bot(actor):
         continue
     m = re.search(r"codex-review-state:v1\s+(\{.*?\})\s*-->", cm.get("body", ""))
     if m:
         codex_state = json.loads(m.group(1))
 
-# Also inspect inline review threads (GraphQL)
-threads = (
-    threads_resp.get("data", {})
-    .get("repository", {})
-    .get("pullRequest", {})
-    .get("reviewThreads", {})
-    .get("nodes", [])
-)
+# Aggregate every GraphQL review-thread page
+threads = []
+for page in thread_pages:
+    nodes = (
+        page.get("data", {})
+        .get("repository", {})
+        .get("pullRequest", {})
+        .get("reviewThreads", {})
+        .get("nodes", [])
+    )
+    threads.extend(nodes)
+
 unresolved_threads = [t for t in threads if not t.get("isResolved")]
 for t in unresolved_threads:
     nodes = (t.get("comments") or {}).get("nodes") or []
@@ -89,7 +113,7 @@ for t in unresolved_threads:
 
 codex_inline_comments = [
     c for c in review_comments
-    if is_codex_bot((c.get("user") or {}).get("login"))
+    if is_codex_bot(c.get("user"))
     and c.get("commit_id") == head_sha
 ]
 for c in codex_inline_comments:
@@ -112,9 +136,8 @@ if codex_state is not None:
     if unresolved:
         errors.append("Codex reports has_unresolved_findings=true on PR")
 else:
-    # Check if Codex left a thumbs-up reaction / clean review receipt on HEAD commit
     clean_receipt = any(
-        is_codex_bot((r.get("user") or {}).get("login"))
+        is_codex_bot(r.get("user"))
         and r.get("commit_id") == head_sha
         for r in reviews
     ) and not codex_inline_comments
