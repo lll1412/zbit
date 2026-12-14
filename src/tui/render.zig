@@ -5193,7 +5193,8 @@ fn renderCtrlPConfigTab(
         const src_tag: []const u8 = if (fid == .effort and !state.active_supports_reasoning) "model-locked" else if (f.locked) "locked" else f.source;
         const lbl = if (state.focus_layout) settingLabel(state.language(), fid) else fid.displayLabel();
         const show_src = pw >= 52;
-        const value_x: usize = @min(@as(usize, 21), pw / 2);
+        // Labels get up to 21 columns (17 glyphs + pointer) even on a 40-col terminal.
+        const value_x: usize = @min(@as(usize, 21), pw * 3 / 5);
         const row_bg = if (is_sel) tokens.selection_bg else tokens.bg_card;
         const row_st: vaxis.Style = if (is_sel)
             (if (tokens.mode == .no_color) .{ .reverse = true, .bold = true } else .{ .fg = tokens.fg_primary, .bg = row_bg, .bold = true })
@@ -5377,7 +5378,12 @@ fn renderFocusContext(fa: std.mem.Allocator, win: vaxis.Window, state: *TuiAppSt
     const vp = &state.panel.readonly_vp;
     vp.total_items = if (ct.loaded) stats.len else 12;
     vp.scrollBy(0, rows);
-    const value_x = @min(@as(usize, 19), pw / 2);
+    // Size the label column to the longest label so none is cut while its value column has room.
+    var label_w: usize = 0;
+    for (stats) |entry| {
+        if (entry.value.len > 0) label_w = @max(label_w, utf8DisplayWidth(entry.name));
+    }
+    const value_x = @min(@max(@as(usize, 19), label_w + 5), pw * 3 / 5);
     for (stats[vp.scroll_offset..@min(vp.total_items, vp.scroll_offset + rows)], 0..) |entry, i| {
         const y: u16 = top + @as(u16, @intCast(i));
         if (entry.value.len == 0) {

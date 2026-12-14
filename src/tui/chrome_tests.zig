@@ -2656,7 +2656,7 @@ test "UX metrics: layout scan over 11 scenes x 6 sizes x 2 languages" {
     const budget = std.EnumArray(UxIssue, u32).init(.{
         .wide_glyph_at_edge = 0,
         .hint_without_verb = 0,
-        .label_cut_by_column = 14,
+        .label_cut_by_column = 0,
         .approval_target_hidden = 12,
     });
     var over = false;
