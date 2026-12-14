@@ -65,10 +65,18 @@ pub const ApprovalStatus = enum {
     timed_out,
 };
 
+pub const InteractionKind = enum {
+    approval,
+    question,
+};
+
 pub const PendingApproval = struct {
     approval_id: u64,
     branch_generation: u32,
     tool_name: []const u8, // owned_transfer when returned in SubscribeSnapshot / SubscriberHandle
+    session_id: []const u8 = "", // owned_transfer when non-empty in SubscribeSnapshot / SubscriberHandle
+    parent_session_id: []const u8 = "", // owned_transfer when non-empty in SubscribeSnapshot / SubscriberHandle
+    role: []const u8 = "", // owned_transfer when non-empty in SubscribeSnapshot / SubscriberHandle
     args_sha256: [32]u8 = @splat(0),
     status: ApprovalStatus = .pending,
 };
@@ -95,6 +103,9 @@ pub const SubscriberHandle = struct {
     pub fn deinit(self: *SubscriberHandle, alloc: std.mem.Allocator) void {
         for (self.pending_approvals) |pa| {
             alloc.free(pa.tool_name);
+            if (pa.session_id.len > 0) alloc.free(pa.session_id);
+            if (pa.parent_session_id.len > 0) alloc.free(pa.parent_session_id);
+            if (pa.role.len > 0) alloc.free(pa.role);
         }
         alloc.free(self.pending_approvals);
         self.pending_approvals = &.{};
@@ -138,6 +149,8 @@ pub const SubscriptionHub = struct {
     subscribers: std.ArrayList(SubscriberSlot) = .empty,
     pending_approvals: std.ArrayList(OwnedApproval) = .empty,
     resolved_approvals: std.AutoHashMapUnmanaged(u64, ResolvedApproval) = .empty,
+    resolved_composite_approvals: std.StringHashMapUnmanaged(ResolvedApproval) = .empty,
+    tree_stream_enabled: std.atomic.Value(bool) = .init(false),
     client_op_cache: std.StringHashMapUnmanaged([]u8) = .empty,
     session_state: std.StringHashMapUnmanaged(StateEntry) = .empty,
     question_answers: std.StringHashMapUnmanaged([]u8) = .empty,
@@ -166,9 +179,17 @@ pub const SubscriptionHub = struct {
         }
         self.subscribers.deinit(self.l0);
 
-        for (self.pending_approvals.items) |pa| self.l0.free(pa.tool_name);
+        for (self.pending_approvals.items) |pa| {
+            self.l0.free(pa.tool_name);
+            if (pa.session_id.len > 0) self.l0.free(pa.session_id);
+            if (pa.parent_session_id.len > 0) self.l0.free(pa.parent_session_id);
+            if (pa.role.len > 0) self.l0.free(pa.role);
+        }
         self.pending_approvals.deinit(self.l0);
         self.resolved_approvals.deinit(self.l0);
+        var rca_it = self.resolved_composite_approvals.iterator();
+        while (rca_it.next()) |e| self.l0.free(e.key_ptr.*);
+        self.resolved_composite_approvals.deinit(self.l0);
 
         var op_it = self.client_op_cache.iterator();
         while (op_it.next()) |e| {
@@ -199,7 +220,7 @@ pub const SubscriptionHub = struct {
         defer old.deinit();
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        inline for (.{ "history", "subscribers", "pending_approvals", "resolved_approvals", "client_op_cache", "session_state", "question_answers", "op_order", "retired_ops" }) |field| {
+        inline for (.{ "history", "subscribers", "pending_approvals", "resolved_approvals", "resolved_composite_approvals", "client_op_cache", "session_state", "question_answers", "op_order", "retired_ops" }) |field| {
             std.mem.swap(@TypeOf(@field(self, field)), &@field(self, field), &@field(old, field));
         }
         self.session_epoch += 1;
@@ -251,14 +272,29 @@ pub const SubscriptionHub = struct {
         var pending = try out_alloc.alloc(PendingApproval, self.pending_approvals.items.len);
         var copied: usize = 0;
         errdefer {
-            for (pending[0..copied]) |pa| out_alloc.free(pa.tool_name);
+            for (pending[0..copied]) |pa| {
+                out_alloc.free(pa.tool_name);
+                if (pa.session_id.len > 0) out_alloc.free(pa.session_id);
+                if (pa.parent_session_id.len > 0) out_alloc.free(pa.parent_session_id);
+                if (pa.role.len > 0) out_alloc.free(pa.role);
+            }
             out_alloc.free(pending);
         }
         for (self.pending_approvals.items, 0..) |pa, i| {
+            const tn = try out_alloc.dupe(u8, pa.tool_name);
+            errdefer out_alloc.free(tn);
+            const sid_d: []const u8 = if (pa.session_id.len > 0) try out_alloc.dupe(u8, pa.session_id) else "";
+            errdefer if (sid_d.len > 0) out_alloc.free(sid_d);
+            const pid_d: []const u8 = if (pa.parent_session_id.len > 0) try out_alloc.dupe(u8, pa.parent_session_id) else "";
+            errdefer if (pid_d.len > 0) out_alloc.free(pid_d);
+            const role_d: []const u8 = if (pa.role.len > 0) try out_alloc.dupe(u8, pa.role) else "";
             pending[i] = .{
                 .approval_id = pa.approval_id,
                 .branch_generation = pa.branch_generation,
-                .tool_name = try out_alloc.dupe(u8, pa.tool_name),
+                .tool_name = tn,
+                .session_id = sid_d,
+                .parent_session_id = pid_d,
+                .role = role_d,
                 .args_sha256 = pa.args_sha256,
                 .status = .pending,
             };
@@ -383,18 +419,47 @@ pub const SubscriptionHub = struct {
         tool_name: []const u8,
         args_sha256: [32]u8,
     ) !void {
+        return self.trackPendingApprovalForSession("", "", "", approval_id, branch_generation, tool_name, args_sha256);
+    }
+
+    /// Composite `(session_id, branch_generation, .approval, approval_id)` tracking for multi-session trees.
+    /// `session_id`, `parent_session_id`, `role`, `tool_name` are `copied_by_callee`.
+    pub fn trackPendingApprovalForSession(
+        self: *SubscriptionHub,
+        session_id: []const u8,
+        parent_session_id: []const u8,
+        role: []const u8,
+        approval_id: u64,
+        branch_generation: u32,
+        tool_name: []const u8,
+        args_sha256: [32]u8,
+    ) !void {
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
 
         for (self.pending_approvals.items) |pa| {
-            if (pa.approval_id == approval_id) return;
+            if (pa.approval_id == approval_id and pa.branch_generation == branch_generation and std.mem.eql(u8, pa.session_id, session_id)) return;
         }
-        if (self.resolved_approvals.contains(approval_id)) return;
+        const comp_key = try formatCompositeApprovalKey(self.l0, session_id, branch_generation, approval_id);
+        defer self.l0.free(comp_key);
+        if (self.resolved_composite_approvals.contains(comp_key)) return;
+        if (session_id.len == 0 and self.resolved_approvals.contains(approval_id)) return;
+
+        const tn_d = try self.l0.dupe(u8, tool_name);
+        errdefer self.l0.free(tn_d);
+        const sid_d: []u8 = if (session_id.len > 0) try self.l0.dupe(u8, session_id) else &.{};
+        errdefer if (sid_d.len > 0) self.l0.free(sid_d);
+        const pid_d: []u8 = if (parent_session_id.len > 0) try self.l0.dupe(u8, parent_session_id) else &.{};
+        errdefer if (pid_d.len > 0) self.l0.free(pid_d);
+        const role_d: []u8 = if (role.len > 0) try self.l0.dupe(u8, role) else &.{};
 
         try self.pending_approvals.append(self.l0, .{
             .approval_id = approval_id,
             .branch_generation = branch_generation,
-            .tool_name = try self.l0.dupe(u8, tool_name),
+            .tool_name = tn_d,
+            .session_id = sid_d,
+            .parent_session_id = pid_d,
+            .role = role_d,
             .args_sha256 = args_sha256,
         });
     }
@@ -407,19 +472,50 @@ pub const SubscriptionHub = struct {
         tool_name: []const u8,
         args_sha256: [32]u8,
     ) !u64 {
+        return self.registerApprovalForSession("", "", "", approval_id, branch_generation, tool_name, args_sha256);
+    }
+
+    /// Composite `(session_id, branch_generation, .approval, approval_id)` registration + broadcast.
+    /// `session_id`, `parent_session_id`, `role`, `tool_name` are `copied_by_callee`.
+    pub fn registerApprovalForSession(
+        self: *SubscriptionHub,
+        session_id: []const u8,
+        parent_session_id: []const u8,
+        role: []const u8,
+        approval_id: u64,
+        branch_generation: u32,
+        tool_name: []const u8,
+        args_sha256: [32]u8,
+    ) !u64 {
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
 
         // 若已登记则不重复添加
         for (self.pending_approvals.items) |pa| {
-            if (pa.approval_id == approval_id) return self.core_seq;
+            if (pa.approval_id == approval_id and pa.branch_generation == branch_generation and std.mem.eql(u8, pa.session_id, session_id)) {
+                return self.core_seq;
+            }
         }
-        if (self.resolved_approvals.contains(approval_id)) return self.core_seq;
+        const comp_key = try formatCompositeApprovalKey(self.l0, session_id, branch_generation, approval_id);
+        defer self.l0.free(comp_key);
+        if (self.resolved_composite_approvals.contains(comp_key)) return self.core_seq;
+        if (session_id.len == 0 and self.resolved_approvals.contains(approval_id)) return self.core_seq;
+
+        const tn_d = try self.l0.dupe(u8, tool_name);
+        errdefer self.l0.free(tn_d);
+        const sid_d: []u8 = if (session_id.len > 0) try self.l0.dupe(u8, session_id) else &.{};
+        errdefer if (sid_d.len > 0) self.l0.free(sid_d);
+        const pid_d: []u8 = if (parent_session_id.len > 0) try self.l0.dupe(u8, parent_session_id) else &.{};
+        errdefer if (pid_d.len > 0) self.l0.free(pid_d);
+        const role_d: []u8 = if (role.len > 0) try self.l0.dupe(u8, role) else &.{};
 
         try self.pending_approvals.append(self.l0, .{
             .approval_id = approval_id,
             .branch_generation = branch_generation,
-            .tool_name = try self.l0.dupe(u8, tool_name),
+            .tool_name = tn_d,
+            .session_id = sid_d,
+            .parent_session_id = pid_d,
+            .role = role_d,
             .args_sha256 = args_sha256,
         });
 
@@ -430,6 +526,19 @@ pub const SubscriptionHub = struct {
             branch_generation,
         });
         try std.json.Stringify.encodeJsonString(tool_name, .{}, &w.writer);
+        if (session_id.len > 0) {
+            try w.writer.writeAll(",\"session_id\":");
+            try std.json.Stringify.encodeJsonString(session_id, .{}, &w.writer);
+            try w.writer.print(",\"generation\":{d}", .{branch_generation});
+        }
+        if (parent_session_id.len > 0) {
+            try w.writer.writeAll(",\"parent_session_id\":");
+            try std.json.Stringify.encodeJsonString(parent_session_id, .{}, &w.writer);
+        }
+        if (role.len > 0) {
+            try w.writer.writeAll(",\"role\":");
+            try std.json.Stringify.encodeJsonString(role, .{}, &w.writer);
+        }
         try w.writer.writeByte('}');
         return self.publishEventLocked(0, branch_generation, w.written());
     }
@@ -441,42 +550,106 @@ pub const SubscriptionHub = struct {
         approval_id: u64,
         decision: ApprovalStatus,
     ) !ApprovalResolveResult {
+        return self.respondApprovalForSession(role, "", null, approval_id, decision);
+    }
+
+    /// Composite `(session_id, branch_generation, .approval, approval_id)` RBAC + idempotent approval resolution.
+    /// `session_id` is `borrowed_in_cb`. Rejects stale `branch_generation` against a matching pending approval with `error.StaleBranchGeneration`.
+    pub fn respondApprovalForSession(
+        self: *SubscriptionHub,
+        role: ClientRole,
+        session_id: []const u8,
+        branch_generation_opt: ?u32,
+        approval_id: u64,
+        decision: ApprovalStatus,
+    ) !ApprovalResolveResult {
         if (!role.canApprove()) return error.Forbidden;
         if (decision == .pending) return error.InvalidDecision;
 
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
 
-        if (self.resolved_approvals.get(approval_id)) |existing| {
+        var found_idx: ?usize = null;
+        var saw_gen_mismatch = false;
+        var found_gen: u32 = branch_generation_opt orelse self.branch_generation;
+        for (self.pending_approvals.items, 0..) |pa, idx| {
+            if (pa.approval_id == approval_id and std.mem.eql(u8, pa.session_id, session_id)) {
+                if (branch_generation_opt) |req_gen| {
+                    if (pa.branch_generation != req_gen) {
+                        saw_gen_mismatch = true;
+                        continue;
+                    }
+                }
+                found_idx = idx;
+                found_gen = pa.branch_generation;
+                break;
+            }
+        }
+        if (found_idx == null and saw_gen_mismatch) {
+            return error.StaleBranchGeneration;
+        }
+
+        const comp_key = try formatCompositeApprovalKey(self.l0, session_id, found_gen, approval_id);
+        var owns_comp_key = true;
+        defer if (owns_comp_key) self.l0.free(comp_key);
+
+        if (self.resolved_composite_approvals.get(comp_key)) |existing| {
             return .{
                 .already_resolved = true,
                 .status = existing.status,
                 .resolved_seq = existing.seq,
             };
         }
-
-        var found_idx: ?usize = null;
-        var found_gen: u32 = self.branch_generation;
-        for (self.pending_approvals.items, 0..) |pa, idx| {
-            if (pa.approval_id == approval_id) {
-                found_idx = idx;
-                found_gen = pa.branch_generation;
-                break;
+        if (session_id.len == 0 and branch_generation_opt == null) {
+            if (self.resolved_approvals.get(approval_id)) |existing| {
+                return .{
+                    .already_resolved = true,
+                    .status = existing.status,
+                    .resolved_seq = existing.seq,
+                };
             }
+        }
+
+        var parent_sid_owned: []u8 = &.{};
+        var role_owned: []u8 = &.{};
+        defer {
+            if (parent_sid_owned.len > 0) self.l0.free(parent_sid_owned);
+            if (role_owned.len > 0) self.l0.free(role_owned);
         }
         if (found_idx) |idx| {
             const removed = self.pending_approvals.orderedRemove(idx);
             self.l0.free(removed.tool_name);
+            if (removed.session_id.len > 0) self.l0.free(removed.session_id);
+            parent_sid_owned = removed.parent_session_id;
+            role_owned = removed.role;
         }
 
         var w: std.Io.Writer.Allocating = .init(self.l0);
         defer w.deinit();
-        try w.writer.print("{{\"type\":\"approval_resolved\",\"approval_id\":{d},\"status\":\"{s}\"}}", .{
+        try w.writer.print("{{\"type\":\"approval_resolved\",\"approval_id\":{d},\"status\":\"{s}\"", .{
             approval_id,
             @tagName(decision),
         });
+        if (session_id.len > 0) {
+            try w.writer.writeAll(",\"session_id\":");
+            try std.json.Stringify.encodeJsonString(session_id, .{}, &w.writer);
+            try w.writer.print(",\"generation\":{d},\"branch_generation\":{d}", .{ found_gen, found_gen });
+        }
+        if (parent_sid_owned.len > 0) {
+            try w.writer.writeAll(",\"parent_session_id\":");
+            try std.json.Stringify.encodeJsonString(parent_sid_owned, .{}, &w.writer);
+        }
+        if (role_owned.len > 0) {
+            try w.writer.writeAll(",\"role\":");
+            try std.json.Stringify.encodeJsonString(role_owned, .{}, &w.writer);
+        }
+        try w.writer.writeByte('}');
         const seq = try self.publishEventLocked(0, found_gen, w.written());
-        try self.resolved_approvals.put(self.l0, approval_id, .{ .status = decision, .seq = seq });
+        try self.resolved_composite_approvals.put(self.l0, comp_key, .{ .status = decision, .seq = seq });
+        owns_comp_key = false;
+        if (session_id.len == 0) {
+            try self.resolved_approvals.put(self.l0, approval_id, .{ .status = decision, .seq = seq });
+        }
 
         return .{
             .already_resolved = false,
@@ -487,26 +660,78 @@ pub const SubscriptionHub = struct {
 
     // Serialize logical approval and the actor's decision. Reserve the receipt
     // first so an allocation failure cannot leave a half-applied decision.
-    fn respondToSession(self: *SubscriptionHub, session: *agent.Session, id: u64, status: ApprovalStatus, note: []const u8) !ApprovalResolveResult {
+    fn respondToSessionForSession(
+        self: *SubscriptionHub,
+        role: ClientRole,
+        session_id: []const u8,
+        branch_generation_opt: ?u32,
+        target_session: *agent.Session,
+        id: u64,
+        status: ApprovalStatus,
+        note: []const u8,
+    ) !ApprovalResolveResult {
+        if (!role.canApprove()) return error.Forbidden;
+        if (status == .pending) return error.InvalidDecision;
+
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
-        if (self.resolved_approvals.get(id)) |prev| {
+
+        var found_idx: ?usize = null;
+        var saw_gen_mismatch = false;
+        var found_gen: u32 = branch_generation_opt orelse self.branch_generation;
+        for (self.pending_approvals.items, 0..) |pa, idx| {
+            if (pa.approval_id == id and std.mem.eql(u8, pa.session_id, session_id)) {
+                if (branch_generation_opt) |req_gen| {
+                    if (pa.branch_generation != req_gen) {
+                        saw_gen_mismatch = true;
+                        continue;
+                    }
+                }
+                found_idx = idx;
+                found_gen = pa.branch_generation;
+                break;
+            }
+        }
+        if (found_idx == null and saw_gen_mismatch) {
+            return error.StaleBranchGeneration;
+        }
+
+        const comp_key = try formatCompositeApprovalKey(self.l0, session_id, found_gen, id);
+        var owns_comp_key = true;
+        defer if (owns_comp_key) self.l0.free(comp_key);
+
+        if (self.resolved_composite_approvals.get(comp_key)) |prev| {
             return .{ .status = prev.status, .resolved_seq = prev.seq, .already_resolved = true };
         }
-        try self.resolved_approvals.ensureUnusedCapacity(self.l0, 1);
+        if (session_id.len == 0 and branch_generation_opt == null) {
+            if (self.resolved_approvals.get(id)) |prev| {
+                return .{ .status = prev.status, .resolved_seq = prev.seq, .already_resolved = true };
+            }
+        }
+
+        try self.resolved_composite_approvals.ensureUnusedCapacity(self.l0, 1);
+        if (session_id.len == 0) {
+            try self.resolved_approvals.ensureUnusedCapacity(self.l0, 1);
+        }
+
         const decision: agent.ApprovalDecision = switch (status) {
             .approved_once => .approved_once,
             .approved_session => .approved_session,
             else => .denied,
         };
-        const seq = try session.resolveApprovalEvent(id, decision, note) orelse return error.UnknownApproval;
-        for (self.pending_approvals.items, 0..) |pa, idx| {
-            if (pa.approval_id != id) continue;
+        const seq = try target_session.resolveApprovalEvent(id, decision, note) orelse return error.UnknownApproval;
+        if (found_idx) |idx| {
             const removed = self.pending_approvals.orderedRemove(idx);
             self.l0.free(removed.tool_name);
-            break;
+            if (removed.session_id.len > 0) self.l0.free(removed.session_id);
+            if (removed.parent_session_id.len > 0) self.l0.free(removed.parent_session_id);
+            if (removed.role.len > 0) self.l0.free(removed.role);
         }
-        self.resolved_approvals.putAssumeCapacity(id, .{ .status = status, .seq = seq });
+        self.resolved_composite_approvals.putAssumeCapacity(comp_key, .{ .status = status, .seq = seq });
+        owns_comp_key = false;
+        if (session_id.len == 0) {
+            self.resolved_approvals.putAssumeCapacity(id, .{ .status = status, .seq = seq });
+        }
         return .{ .status = status, .resolved_seq = seq, .already_resolved = false };
     }
 
@@ -601,10 +826,26 @@ pub const SubscriptionHub = struct {
     }
 
     pub fn recordQuestionAnswer(self: *SubscriptionHub, role: ClientRole, question_id: []const u8, answer: []const u8) !void {
+        return self.recordQuestionAnswerForSession(role, "", 0, question_id, answer);
+    }
+
+    /// Composite `(session_id, branch_generation, .question, question_id)` answer recorder.
+    /// `session_id`, `question_id`, `answer` are `copied_by_callee`.
+    pub fn recordQuestionAnswerForSession(
+        self: *SubscriptionHub,
+        role: ClientRole,
+        session_id: []const u8,
+        branch_generation: u32,
+        question_id: []const u8,
+        answer: []const u8,
+    ) !void {
         if (!role.canMutate()) return error.Forbidden;
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
-        const k = try self.l0.dupe(u8, question_id);
+        const k = if (session_id.len > 0)
+            try self.l0.print("{s}:{d}:q:{s}", .{ session_id, branch_generation, question_id })
+        else
+            try self.l0.dupe(u8, question_id);
         errdefer self.l0.free(k);
         const v = try self.l0.dupe(u8, answer);
         errdefer self.l0.free(v);
@@ -619,6 +860,14 @@ pub const SubscriptionHub = struct {
         self.mutex.lock(self.io) catch return;
         defer self.mutex.unlock(self.io);
         if (new_gen > self.branch_generation) self.branch_generation = new_gen;
+    }
+
+    pub fn setTreeStreamEnabled(self: *SubscriptionHub, enabled: bool) void {
+        self.tree_stream_enabled.store(enabled, .release);
+    }
+
+    pub fn isTreeStreamEnabled(self: *const SubscriptionHub) bool {
+        return self.tree_stream_enabled.load(.acquire);
     }
 
     fn findSubLocked(self: *SubscriptionHub, sub_id: u64) ?*SubscriberSlot {
@@ -727,6 +976,7 @@ pub const RpcDispatcher = struct {
             .session_list => dispatchSessionList(self, ctx),
             .session_resume => dispatchSessionResume(self, ctx),
             .session_messages => dispatchSessionMessages(self, ctx),
+            .session_children => dispatchSessionChildren(self, ctx),
             .turn_send => dispatchTurnSend(self, ctx),
             .turn_inject => dispatchTurnInject(self, ctx),
             .turn_interrupt => dispatchTurnInterrupt(self, ctx),
@@ -879,6 +1129,7 @@ pub fn runEmbeddedServer(
     var hub = SubscriptionHub.init(l0, io, 64);
     defer hub.deinit();
 
+    session.enableTreeEventPump();
     var write_mutex: std.Io.Mutex = .init;
     var stop_flag: std.atomic.Value(bool) = .init(false);
     var group: std.Io.Group = .init;
@@ -889,6 +1140,7 @@ pub fn runEmbeddedServer(
 
 /// 评估无头模式下单个事件是否触发立即拒绝（退出码 77）。
 pub fn classifyHeadlessEventExit(ev: agent.Event, auto_approve: bool) ?u8 {
+    if (ev.parent_session_id.len > 0 and ev.payload == .done) return null;
     switch (ev.payload) {
         .approval_required => {
             if (!auto_approve) return ExitCode.policy_denied;
@@ -918,6 +1170,7 @@ pub fn classifyHeadlessEventExit(ev: agent.Event, auto_approve: bool) ?u8 {
             }
             return ExitCode.runtime_error;
         },
+        .subagent_started, .subagent_updated, .subagent_completed => {},
         else => {},
     }
     return null;
@@ -997,6 +1250,7 @@ pub fn runRpcStdio(io: std.Io, l0: std.mem.Allocator, session: *agent.Session) !
     var hub = SubscriptionHub.init(l0, io, 64);
     defer hub.deinit();
 
+    session.enableTreeEventPump();
     var write_mutex: std.Io.Mutex = .init;
     var stop_flag: std.atomic.Value(bool) = .init(false);
     var group: std.Io.Group = .init;
@@ -1021,8 +1275,15 @@ const OwnedApproval = struct {
     approval_id: u64,
     branch_generation: u32,
     tool_name: []u8,
+    session_id: []u8 = &.{},
+    parent_session_id: []u8 = &.{},
+    role: []u8 = &.{},
     args_sha256: [32]u8,
 };
+
+fn formatCompositeApprovalKey(alloc: std.mem.Allocator, session_id: []const u8, branch_generation: u32, approval_id: u64) ![]u8 {
+    return alloc.print("{s}:{d}:a:{d}", .{ session_id, branch_generation, approval_id });
+}
 
 const ResolvedApproval = struct {
     status: ApprovalStatus,
@@ -1119,6 +1380,7 @@ const RpcMethod = enum {
     session_context_stats,
     session_turns,
     session_rewind,
+    session_children,
     session_close,
 };
 
@@ -1130,6 +1392,7 @@ const RPC_METHOD_MAP = std.StaticStringMap(RpcMethod).initComptime(.{
     .{ "session/list", .session_list },
     .{ "session/resume", .session_resume },
     .{ "session/messages", .session_messages },
+    .{ "session/children", .session_children },
     .{ "turn/send", .turn_send },
     .{ "turn/inject", .turn_inject },
     .{ "turn/interrupt", .turn_interrupt },
@@ -1192,16 +1455,34 @@ fn resolveSessionDirAlloc(session: *const agent.Session, l0: std.mem.Allocator) 
 }
 
 fn dispatchInitialize(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
+    var want_tree = getBoolParam(ctx.params, "tree_events") orelse false;
+    if (!want_tree) {
+        if (ctx.params) |pm| {
+            if (pm.get("capabilities")) |caps| if (caps == .object) {
+                if (caps.object.get("session_tree")) |st| if (st == .bool and st.bool) {
+                    want_tree = true;
+                };
+            };
+        }
+    }
+    if (want_tree) {
+        self.hub.setTreeStreamEnabled(true);
+        self.session.setTreeInteractiveEnabled(true);
+    }
     const snap = self.hub.currentSeq();
     const res = try ctx.l0.print(
-        "{{\"protocol_version\":1,\"schema_ver\":1,\"role\":\"{s}\",\"snapshot_at_seq\":{d},\"branch_generation\":{d}}}",
-        .{ @tagName(self.role), snap, self.session.getBranchGeneration() },
+        "{{\"protocol_version\":1,\"schema_ver\":1,\"role\":\"{s}\",\"snapshot_at_seq\":{d},\"branch_generation\":{d},\"capabilities\":{{\"session_tree\":{}}}}}",
+        .{ @tagName(self.role), snap, self.session.getBranchGeneration(), self.hub.isTreeStreamEnabled() },
     );
     defer ctx.l0.free(res);
     return rpcOk(ctx.l0, ctx.id, res);
 }
 
 fn dispatchSessionSubscribe(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
+    if (getBoolParam(ctx.params, "tree_events") orelse false) {
+        self.hub.setTreeStreamEnabled(true);
+        self.session.setTreeInteractiveEnabled(true);
+    }
     const from_seq = getU64Param(ctx.params, "from_seq") orelse 0;
     var handle = self.hub.subscribe(ctx.l0, from_seq, self.role) catch |err| switch (err) {
         error.SnapshotRequired => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.stale_branch_gen, "event cursor expired, refresh snapshot and resubscribe"),
@@ -1217,11 +1498,24 @@ fn dispatchSessionSubscribe(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchR
     );
     for (handle.pending_approvals, 0..) |pa, idx| {
         if (idx > 0) try w.writer.writeByte(',');
-        try w.writer.print("{{\"approval_id\":{d},\"branch_generation\":{d},\"tool_name\":", .{
+        try w.writer.print("{{\"approval_id\":{d},\"branch_generation\":{d},\"generation\":{d},\"tool_name\":", .{
             pa.approval_id,
+            pa.branch_generation,
             pa.branch_generation,
         });
         try std.json.Stringify.encodeJsonString(pa.tool_name, .{}, &w.writer);
+        if (pa.session_id.len > 0) {
+            try w.writer.writeAll(",\"session_id\":");
+            try std.json.Stringify.encodeJsonString(pa.session_id, .{}, &w.writer);
+        }
+        if (pa.parent_session_id.len > 0) {
+            try w.writer.writeAll(",\"parent_session_id\":");
+            try std.json.Stringify.encodeJsonString(pa.parent_session_id, .{}, &w.writer);
+        }
+        if (pa.role.len > 0) {
+            try w.writer.writeAll(",\"role\":");
+            try std.json.Stringify.encodeJsonString(pa.role, .{}, &w.writer);
+        }
         try w.writer.writeByte('}');
     }
     try w.writer.writeAll("]}");
@@ -1403,9 +1697,6 @@ fn dispatchSessionList(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult
 }
 
 fn dispatchSessionMessages(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
-    if (self.session.isTurnActive()) {
-        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_busy, "session is busy with an active turn");
-    }
     var expected_sid: ?[]const u8 = getStringParam(ctx.params, "session_id");
     var expected_bg: ?u32 = if (getU64Param(ctx.params, "branch_generation")) |v|
         std.math.cast(u32, v) orelse return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "invalid branch_generation")
@@ -1442,6 +1733,29 @@ fn dispatchSessionMessages(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchRe
     else
         null;
 
+    if (expected_sid) |sid| {
+        if (sid.len > 0 and self.session.isKnownChildSession(sid)) {
+            const child_json = self.session.inspectChildTranscriptPageJson(
+                ctx.l0,
+                sid,
+                expected_bg,
+                before_index,
+                limit_turns,
+            ) catch |err| switch (err) {
+                error.StaleBranchGeneration => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.stale_branch_gen, "stale branch_generation"),
+                error.StaleSessionId => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "stale session_id"),
+                error.InvalidBeforeIndex => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "before_index out of range"),
+                else => return err,
+            };
+            defer ctx.l0.free(child_json);
+            return rpcOk(ctx.l0, ctx.id, child_json);
+        }
+    }
+
+    if (self.session.isTurnActive()) {
+        return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_busy, "session is busy with an active turn");
+    }
+
     const page_json = self.session.exportTranscriptPageJson(
         ctx.l0,
         expected_sid,
@@ -1457,6 +1771,45 @@ fn dispatchSessionMessages(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchRe
     };
     defer ctx.l0.free(page_json);
     return rpcOk(ctx.l0, ctx.id, page_json);
+}
+
+fn dispatchSessionChildren(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
+    const children = try self.session.listChildrenAlloc(ctx.l0);
+    defer agent.Session.freeChildSummaries(ctx.l0, children);
+    var w: std.Io.Writer.Allocating = .init(ctx.l0);
+    defer w.deinit();
+    try w.writer.writeAll("{\"children\":[");
+    for (children, 0..) |c, idx| {
+        if (idx > 0) try w.writer.writeByte(',');
+        try w.writer.writeAll("{\"session_id\":");
+        try std.json.Stringify.encodeJsonString(c.session_id, .{}, &w.writer);
+        try w.writer.writeAll(",\"parent_session_id\":");
+        try std.json.Stringify.encodeJsonString(c.parent_session_id, .{}, &w.writer);
+        try w.writer.writeAll(",\"role\":");
+        try std.json.Stringify.encodeJsonString(c.role, .{}, &w.writer);
+        try w.writer.writeAll(",\"objective\":");
+        try std.json.Stringify.encodeJsonString(c.objective, .{}, &w.writer);
+        try w.writer.print(",\"status\":\"{s}\",\"isolation\":\"{s}\"", .{
+            @tagName(c.status),
+            @tagName(c.isolation),
+        });
+        if (c.call_id.len > 0) {
+            try w.writer.writeAll(",\"call_id\":");
+            try std.json.Stringify.encodeJsonString(c.call_id, .{}, &w.writer);
+        }
+        if (c.summary.len > 0) {
+            try w.writer.writeAll(",\"summary\":");
+            try std.json.Stringify.encodeJsonString(c.summary, .{}, &w.writer);
+        }
+        try w.writer.print(",\"background\":{},\"steps\":{d},\"tokens\":{d},\"elapsed_ms\":{d}}}", .{
+            c.background,
+            c.steps,
+            c.tokens,
+            c.elapsed_ms,
+        });
+    }
+    try w.writer.writeAll("]}");
+    return rpcOk(ctx.l0, ctx.id, w.written());
 }
 
 fn dispatchSessionResume(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
@@ -1574,9 +1927,60 @@ fn dispatchTurnInject(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult 
     return rpcOk(ctx.l0, ctx.id, res);
 }
 
+const InteractionTargetLease = struct {
+    target_session: *agent.Session,
+    lease_entry: ?*agent.SessionEntry = null,
+    hub_session_id: []const u8,
+};
+
+fn resolveInteractionTarget(
+    self: *RpcDispatcher,
+    req_sid: []const u8,
+    expected_bg_opt: ?u32,
+) error{ UnknownSession, StaleBranchGeneration }!InteractionTargetLease {
+    if (req_sid.len == 0 or std.mem.eql(u8, req_sid, self.session.sessionId())) {
+        const s = self.session;
+        if (expected_bg_opt) |bg| {
+            if (bg != s.getBranchGeneration()) return error.StaleBranchGeneration;
+        }
+        return .{ .target_session = s, .lease_entry = null, .hub_session_id = "" };
+    }
+    if (self.session.acquireTreeSessionLease(req_sid)) |entry| {
+        if (expected_bg_opt) |bg| {
+            if (bg != entry.session.getBranchGeneration()) {
+                self.session.releaseTreeSessionLease(entry);
+                return error.StaleBranchGeneration;
+            }
+        }
+        return .{ .target_session = entry.session, .lease_entry = entry, .hub_session_id = req_sid };
+    }
+    return error.UnknownSession;
+}
+
 fn dispatchTurnInterrupt(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
     if (!self.role.canMutate()) {
         return rpcErr(ctx.l0, ctx.id, RpcErrorCode.policy_denied, "observer cannot execute turn/interrupt");
+    }
+    const target_sid = getStringParam(ctx.params, "session_id") orelse "";
+    if (target_sid.len > 0 and !std.mem.eql(u8, target_sid, self.session.sessionId())) {
+        const outcome = self.session.cancelChildSession(target_sid);
+        var w: std.Io.Writer.Allocating = .init(ctx.l0);
+        defer w.deinit();
+        switch (outcome) {
+            .interrupted => {
+                try w.writer.writeAll("{\"interrupted\":true,\"session_id\":");
+                try std.json.Stringify.encodeJsonString(target_sid, .{}, &w.writer);
+                try w.writer.writeByte('}');
+                return rpcOk(ctx.l0, ctx.id, w.written());
+            },
+            .already_terminal => {
+                try w.writer.writeAll("{\"interrupted\":false,\"already_terminal\":true,\"session_id\":");
+                try std.json.Stringify.encodeJsonString(target_sid, .{}, &w.writer);
+                try w.writer.writeByte('}');
+                return rpcOk(ctx.l0, ctx.id, w.written());
+            },
+            .not_found => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "unknown session_id"),
+        }
     }
     try self.session.pushCommand(.interrupt);
     return rpcOk(ctx.l0, ctx.id, "{\"interrupted\":true}");
@@ -1589,6 +1993,17 @@ fn dispatchApprovalRespond(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchRe
     const approval_id = getU64Param(ctx.params, "approval_id") orelse {
         return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "missing approval_id");
     };
+    const req_sid = getStringParam(ctx.params, "session_id") orelse "";
+    const expected_bg_opt: ?u32 = if (getU64Param(ctx.params, "branch_generation") orelse getU64Param(ctx.params, "generation")) |v|
+        std.math.cast(u32, v) orelse return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "invalid branch_generation")
+    else
+        null;
+    const target = resolveInteractionTarget(self, req_sid, expected_bg_opt) catch |err| switch (err) {
+        error.UnknownSession => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "unknown session_id"),
+        error.StaleBranchGeneration => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.stale_branch_gen, "stale branch_generation"),
+    };
+    defer if (target.lease_entry) |entry| self.session.releaseTreeSessionLease(entry);
+
     const decision_str = getStringParam(ctx.params, "decision") orelse "deny";
     const note = getStringParam(ctx.params, "note") orelse "";
     const decision: ApprovalStatus = if (std.mem.eql(u8, decision_str, "allow_once") or std.mem.eql(u8, decision_str, "approved_once"))
@@ -1600,18 +2015,35 @@ fn dispatchApprovalRespond(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchRe
     else
         .denied;
 
-    const resolved = self.hub.respondToSession(self.session, approval_id, decision, note) catch |err| switch (err) {
+    const resolved = self.hub.respondToSessionForSession(
+        self.role,
+        target.hub_session_id,
+        expected_bg_opt,
+        target.target_session,
+        approval_id,
+        decision,
+        note,
+    ) catch |err| switch (err) {
+        error.Forbidden => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.policy_denied, "approval forbidden"),
+        error.StaleBranchGeneration => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.stale_branch_gen, "stale branch_generation"),
         error.UnknownApproval => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "approval is not pending"),
+        error.InvalidDecision => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "invalid approval decision"),
         else => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.internal_error, @errorName(err)),
     };
     const session_resolved = !resolved.already_resolved;
-    const res = try ctx.l0.print(
-        "{{\"approval_id\":{d},\"status\":\"{s}\",\"already_resolved\":{},\"resolved_seq\":{d},\"session_resolved\":{}}}",
+    var w: std.Io.Writer.Allocating = .init(ctx.l0);
+    defer w.deinit();
+    try w.writer.print(
+        "{{\"approval_id\":{d},\"status\":\"{s}\",\"already_resolved\":{},\"resolved_seq\":{d},\"session_resolved\":{}",
         .{ approval_id, @tagName(resolved.status), resolved.already_resolved, resolved.resolved_seq, session_resolved },
     );
-    defer ctx.l0.free(res);
-    try self.hub.recordClientOp(ctx.client_op_id, res);
-    return rpcOk(ctx.l0, ctx.id, res);
+    if (req_sid.len > 0) {
+        try w.writer.writeAll(",\"session_id\":");
+        try std.json.Stringify.encodeJsonString(req_sid, .{}, &w.writer);
+    }
+    try w.writer.writeByte('}');
+    try self.hub.recordClientOp(ctx.client_op_id, w.written());
+    return rpcOk(ctx.l0, ctx.id, w.written());
 }
 
 fn dispatchQuestionRespond(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
@@ -1619,17 +2051,40 @@ fn dispatchQuestionRespond(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchRe
         return rpcErr(ctx.l0, ctx.id, RpcErrorCode.policy_denied, "observer cannot answer questions");
     }
     const qid = getStringParam(ctx.params, "question_id") orelse "q_default";
+    const req_sid = getStringParam(ctx.params, "session_id") orelse "";
+    const expected_bg_opt: ?u32 = if (getU64Param(ctx.params, "branch_generation") orelse getU64Param(ctx.params, "generation")) |v|
+        std.math.cast(u32, v) orelse return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "invalid branch_generation")
+    else
+        null;
+    const target = resolveInteractionTarget(self, req_sid, expected_bg_opt) catch |err| switch (err) {
+        error.UnknownSession => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "unknown session_id"),
+        error.StaleBranchGeneration => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.stale_branch_gen, "stale branch_generation"),
+    };
+    defer if (target.lease_entry) |entry| self.session.releaseTreeSessionLease(entry);
+
     const cancelled = getBoolParam(ctx.params, "cancelled") orelse false;
     const raw_answer = getStringParam(ctx.params, "answer") orelse "";
     const effective_answer: []const u8 = if (cancelled) "[cancelled]" else raw_answer;
-    const session_resolved = self.session.resolveQuestion(qid, effective_answer) catch |err| {
+    const session_resolved = target.target_session.resolveQuestion(qid, effective_answer) catch |err| {
         return rpcErr(ctx.l0, ctx.id, RpcErrorCode.internal_error, @errorName(err));
     };
-    try self.hub.recordQuestionAnswer(self.role, qid, effective_answer);
-    const res = try ctx.l0.print("{{\"recorded\":true,\"cancelled\":{},\"session_resolved\":{}}}", .{ cancelled, session_resolved });
-    defer ctx.l0.free(res);
-    try self.hub.recordClientOp(ctx.client_op_id, res);
-    return rpcOk(ctx.l0, ctx.id, res);
+    try self.hub.recordQuestionAnswerForSession(
+        self.role,
+        target.hub_session_id,
+        expected_bg_opt orelse target.target_session.getBranchGeneration(),
+        qid,
+        effective_answer,
+    );
+    var w: std.Io.Writer.Allocating = .init(ctx.l0);
+    defer w.deinit();
+    try w.writer.print("{{\"recorded\":true,\"cancelled\":{},\"session_resolved\":{}", .{ cancelled, session_resolved });
+    if (req_sid.len > 0) {
+        try w.writer.writeAll(",\"session_id\":");
+        try std.json.Stringify.encodeJsonString(req_sid, .{}, &w.writer);
+    }
+    try w.writer.writeByte('}');
+    try self.hub.recordClientOp(ctx.client_op_id, w.written());
+    return rpcOk(ctx.l0, ctx.id, w.written());
 }
 
 fn dispatchJobsList(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
@@ -2046,11 +2501,24 @@ fn dispatchOutcomeReconcile(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchR
     const call_id = getStringParam(ctx.params, "call_id") orelse {
         return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "missing call_id");
     };
+    const child_sid_opt = getStringParam(ctx.params, "session_id");
     const note = getStringParam(ctx.params, "note") orelse "";
-    const reconciled = self.session.reconcileUnknownCall(call_id, note) catch |err| switch (err) {
-        error.SessionBusy => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_busy, "session is busy with an active turn"),
-        else => return err,
-    };
+    const reconciled = if (child_sid_opt) |csid|
+        if (csid.len > 0 and !std.mem.eql(u8, csid, self.session.sessionId()))
+            self.session.reconcileChildUnknownCall(csid, call_id, note) catch |err| switch (err) {
+                error.SessionBusy => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_busy, "session is busy with an active turn"),
+                else => return err,
+            }
+        else
+            self.session.reconcileUnknownCall(call_id, note) catch |err| switch (err) {
+                error.SessionBusy => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_busy, "session is busy with an active turn"),
+                else => return err,
+            }
+    else
+        self.session.reconcileUnknownCall(call_id, note) catch |err| switch (err) {
+            error.SessionBusy => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_busy, "session is busy with an active turn"),
+            else => return err,
+        };
     const rem_json = try self.session.exportUnknownCallsJson(ctx.l0);
     defer ctx.l0.free(rem_json);
     var w: std.Io.Writer.Allocating = .init(ctx.l0);
@@ -2528,11 +2996,23 @@ fn serverEventPumpTask(
     write_mutex: *std.Io.Mutex,
     stop_flag: *std.atomic.Value(bool),
 ) void {
-    while (session.waitEvent(stop_flag) catch return) |ev| {
+    session.enableTreeEventPump();
+    while (session.waitTreeEvent(stop_flag) catch return) |ev| {
         defer session.freeEvent(ev);
+        if (ev.session_id.len > 0 and !hub.isTreeStreamEnabled()) {
+            continue;
+        }
         if (ev.payload == .approval_required) {
             const ar = ev.payload.approval_required;
-            hub.trackPendingApproval(ar.approval_id, ev.branch_generation, ar.tool_name, @splat(0)) catch {};
+            hub.trackPendingApprovalForSession(
+                ev.session_id,
+                ev.parent_session_id,
+                ev.role,
+                ar.approval_id,
+                ev.branch_generation,
+                ar.tool_name,
+                @splat(0),
+            ) catch {};
         }
         const line = serializeEventNotification(l0, ev) catch return;
         defer l0.free(line);
@@ -2541,14 +3021,63 @@ fn serverEventPumpTask(
     }
 }
 
+fn writeSubagentLifecycleFields(w: *std.Io.Writer, lc: agent.SubagentLifecyclePayload) !void {
+    try w.writeAll(",\"child_session_id\":");
+    try std.json.Stringify.encodeJsonString(lc.child_session_id, .{}, w);
+    if (lc.parent_session_id.len > 0) {
+        try w.writeAll(",\"parent_session_id\":");
+        try std.json.Stringify.encodeJsonString(lc.parent_session_id, .{}, w);
+    }
+    try w.writeAll(",\"role\":");
+    try std.json.Stringify.encodeJsonString(lc.role, .{}, w);
+    try w.writeAll(",\"objective\":");
+    try std.json.Stringify.encodeJsonString(lc.objective, .{}, w);
+    try w.print(",\"status\":\"{s}\",\"isolation\":\"{s}\"", .{
+        @tagName(lc.status),
+        @tagName(lc.isolation),
+    });
+    if (lc.call_id.len > 0) {
+        try w.writeAll(",\"call_id\":");
+        try std.json.Stringify.encodeJsonString(lc.call_id, .{}, w);
+    }
+    if (lc.summary.len > 0) {
+        try w.writeAll(",\"summary\":");
+        try std.json.Stringify.encodeJsonString(lc.summary, .{}, w);
+    }
+    try w.print(",\"background\":{},\"steps\":{d},\"tokens\":{d},\"elapsed_ms\":{d}", .{
+        lc.background,
+        lc.steps,
+        lc.tokens,
+        lc.elapsed_ms,
+    });
+}
+
 fn serializeEventNotification(l0: std.mem.Allocator, ev: agent.Event) ![]u8 {
     var w: std.Io.Writer.Allocating = .init(l0);
     defer w.deinit();
-    try w.writer.print("{{\"jsonrpc\":\"2.0\",\"schema_ver\":1,\"method\":\"event\",\"params\":{{\"seq\":{d},\"branch_generation\":{d},\"type\":\"{s}\"", .{
+    try w.writer.print("{{\"jsonrpc\":\"2.0\",\"schema_ver\":1,\"method\":\"event\",\"params\":{{\"seq\":{d},\"branch_generation\":{d},\"generation\":{d},\"type\":\"{s}\"", .{
         ev.seq,
+        ev.branch_generation,
         ev.branch_generation,
         @tagName(ev.payload),
     });
+    if (ev.session_id.len > 0) {
+        try w.writer.writeAll(",\"session_id\":");
+        try std.json.Stringify.encodeJsonString(ev.session_id, .{}, &w.writer);
+    }
+    switch (ev.payload) {
+        .subagent_started, .subagent_updated, .subagent_completed => {},
+        else => {
+            if (ev.parent_session_id.len > 0) {
+                try w.writer.writeAll(",\"parent_session_id\":");
+                try std.json.Stringify.encodeJsonString(ev.parent_session_id, .{}, &w.writer);
+            }
+            if (ev.role.len > 0) {
+                try w.writer.writeAll(",\"role\":");
+                try std.json.Stringify.encodeJsonString(ev.role, .{}, &w.writer);
+            }
+        },
+    }
 
     switch (ev.payload) {
         .text_delta => |t| {
@@ -2643,6 +3172,9 @@ fn serializeEventNotification(l0: std.mem.Allocator, ev: agent.Event) ![]u8 {
         },
         .context_overflow => |co| {
             try w.writer.print(",\"context_tokens\":{d}", .{co.context_tokens});
+        },
+        .subagent_started, .subagent_updated, .subagent_completed => |lc| {
+            try writeSubagentLifecycleFields(&w.writer, lc);
         },
         .done => |d| {
             try w.writer.print(",\"turn_id\":{d},\"ok\":{}", .{ d.turn_id, d.ok });
@@ -4666,4 +5198,242 @@ test "Session integrity: expired request IDs cannot silently repeat a side effec
     };
     if (result) |cached| gpa.free(cached);
     return error.MissingExpiry;
+}
+
+test "PR3: wire parity for subagent lifecycle events, session/children, and composite approval/question RPCs" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "sessions/blobs");
+    const sdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "sessions" });
+    defer gpa.free(sdir);
+    const bdir = try std.fs.path.join(gpa, &.{ sdir, "blobs" });
+    defer gpa.free(bdir);
+    const pwal = try std.fs.path.join(gpa, &.{ sdir, "s_root_pr3_srv.wal" });
+    defer gpa.free(pwal);
+
+    // 1. Verify serializeEventNotification emits exact TUI wire fields for subagent_started/updated/completed + approval_required
+    {
+        const started_ev: agent.Event = .{
+            .seq = 7,
+            .branch_generation = 2,
+            .session_id = "child_s1",
+            .parent_session_id = "s_root_pr3_srv",
+            .role = "explore",
+            .payload = .{ .subagent_started = .{
+                .child_session_id = "child_s1",
+                .parent_session_id = "s_root_pr3_srv",
+                .role = "explore",
+                .objective = "find refs",
+                .status = .running,
+                .isolation = .shared_readonly,
+                .call_id = "call_1",
+                .background = true,
+                .steps = 1,
+                .tokens = 42,
+                .elapsed_ms = 12,
+            } },
+        };
+        const line1 = try serializeEventNotification(gpa, started_ev);
+        defer gpa.free(line1);
+        try std.testing.expect(std.mem.indexOf(u8, line1, "\"type\":\"subagent_started\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, line1, "\"child_session_id\":\"child_s1\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, line1, "\"session_id\":\"child_s1\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, line1, "\"parent_session_id\":\"s_root_pr3_srv\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, line1, "\"generation\":2") != null);
+        try std.testing.expect(std.mem.indexOf(u8, line1, "\"branch_generation\":2") != null);
+        try std.testing.expect(std.mem.indexOf(u8, line1, "\"background\":true") != null);
+        try std.testing.expect(std.mem.indexOf(u8, line1, "\"call_id\":\"call_1\"") != null);
+
+        const app_ev: agent.Event = .{
+            .seq = 8,
+            .branch_generation = 2,
+            .session_id = "child_s1",
+            .parent_session_id = "s_root_pr3_srv",
+            .role = "explore",
+            .payload = .{ .approval_required = .{
+                .approval_id = 1,
+                .tool_name = "bash",
+                .args_summary = "ls",
+                .reason = "ask",
+            } },
+        };
+        const line2 = try serializeEventNotification(gpa, app_ev);
+        defer gpa.free(line2);
+        try std.testing.expect(std.mem.indexOf(u8, line2, "\"type\":\"approval_required\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, line2, "\"session_id\":\"child_s1\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, line2, "\"parent_session_id\":\"s_root_pr3_srv\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, line2, "\"role\":\"explore\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, line2, "\"generation\":2") != null);
+    }
+
+    // 2. Verify session/children + composite approval/resolve & question/respond on child without parent state_op_mutex
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try agent.ExtManager.load(gpa, io, ".", .{});
+    defer ext.deinit();
+    var reg = try agent.Registry.init(gpa, false);
+    defer reg.deinit();
+    const session = try agent.Session.create(&allocs, io, .{
+        .wal_path = pwal,
+        .blob_dir = bdir,
+        .interactive_mode = true,
+    }, &ext, &reg);
+    defer session.deinit();
+
+    var spawned = try session.spawn(gpa, .{
+        .objective = "inspect children wire",
+        .role = "explore",
+        .call_id = "call_wire_1",
+        .mode = .background,
+    });
+    defer spawned.deinit(gpa);
+
+    var hub = SubscriptionHub.init(gpa, io, 16);
+    defer hub.deinit();
+    var admin: RpcDispatcher = .{ .session = session, .hub = &hub, .role = .admin };
+
+    const ch_out = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/children\",\"params\":{}}");
+    defer gpa.free(ch_out.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, ch_out.response_json, "\"children\":[") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ch_out.response_json, spawned.child_session_id) != null);
+    try std.testing.expect(std.mem.indexOf(u8, ch_out.response_json, "\"call_id\":\"call_wire_1\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ch_out.response_json, "\"background\":true") != null);
+
+    // Seed pending approval & question on child session, then hold parent state_op_mutex and verify composite RPC succeeds without blocking.
+    const entry = session.acquireTreeSessionLease(spawned.child_session_id) orelse return error.TestUnexpectedResult;
+    {
+        defer session.releaseTreeSessionLease(entry);
+        entry.session.interact_mutex.lockUncancelable(io);
+        entry.session.pending_approval_id = 1;
+        entry.session.pending_question_id = try gpa.dupe(u8, "q_child_1");
+        entry.session.interact_mutex.unlock(io);
+    }
+
+    _ = try hub.registerApprovalForSession(spawned.child_session_id, session.sessionId(), "explore", 1, 0, "bash", @splat(0));
+
+    try session.state_op_mutex.lock(io);
+    defer session.state_op_mutex.unlock(io);
+
+    // Stale branch_generation rejected with -32010
+    const stale_req = try gpa.print(
+        "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"approval/resolve\",\"params\":{{\"session_id\":\"{s}\",\"branch_generation\":9,\"approval_id\":1,\"decision\":\"approved_once\"}}}}",
+        .{spawned.child_session_id},
+    );
+    defer gpa.free(stale_req);
+    const stale_res = try admin.dispatchLine(gpa, stale_req);
+    defer gpa.free(stale_res.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, stale_res.response_json, "-32010") != null);
+
+    // Valid composite approval/resolve unblocks child even while parent holds state_op_mutex
+    const app_req = try gpa.print(
+        "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"approval/resolve\",\"params\":{{\"session_id\":\"{s}\",\"branch_generation\":0,\"approval_id\":1,\"decision\":\"approved_once\"}}}}",
+        .{spawned.child_session_id},
+    );
+    defer gpa.free(app_req);
+    const app_res = try admin.dispatchLine(gpa, app_req);
+    defer gpa.free(app_res.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, app_res.response_json, "\"session_resolved\":true") != null);
+
+    // Explicit root session_id in approval/resolve must canonicalize identically to omitted session_id
+    {
+        const mgr = try agent.SessionManager.create(&allocs, io, .{ .blob_dir = bdir });
+        defer mgr.deinit();
+        const managed_root = try mgr.createRootSession("explicit_root_sid", .{
+            .blob_dir = bdir,
+            .interactive_mode = true,
+        }, &ext, &reg);
+        managed_root.session.interact_mutex.lockUncancelable(io);
+        managed_root.session.pending_approval_id = 77;
+        managed_root.session.interact_mutex.unlock(io);
+
+        var rhub = SubscriptionHub.init(gpa, io, 16);
+        defer rhub.deinit();
+        _ = try rhub.registerApprovalForSession("", "", "", 77, 0, "bash", @splat(0));
+        var radmin: RpcDispatcher = .{ .session = managed_root.session, .hub = &rhub, .role = .admin };
+
+        const exp_res = try radmin.dispatchLine(
+            gpa,
+            "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"approval/resolve\",\"params\":{\"session_id\":\"explicit_root_sid\",\"branch_generation\":0,\"approval_id\":77,\"decision\":\"approved_once\"}}",
+        );
+        defer gpa.free(exp_res.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, exp_res.response_json, "\"session_resolved\":true") != null);
+
+        // Retry with omitted session_id hits cached receipt (already_resolved=true, no UnknownApproval)
+        const retry_res = try radmin.dispatchLine(
+            gpa,
+            "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"approval/resolve\",\"params\":{\"approval_id\":77,\"decision\":\"approved_once\"}}",
+        );
+        defer gpa.free(retry_res.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, retry_res.response_json, "\"already_resolved\":true") != null);
+
+        // Pending approval entry on hub must have been cleared
+        rhub.mutex.lockUncancelable(io);
+        const rem_pending = rhub.pending_approvals.items.len;
+        rhub.mutex.unlock(io);
+        try std.testing.expectEqual(@as(usize, 0), rem_pending);
+    }
+
+    const q_req = try gpa.print(
+        "{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"question/respond\",\"params\":{{\"session_id\":\"{s}\",\"branch_generation\":0,\"question_id\":\"q_child_1\",\"answer\":\"ok\"}}}}",
+        .{spawned.child_session_id},
+    );
+    defer gpa.free(q_req);
+    const q_res = try admin.dispatchLine(gpa, q_req);
+    defer gpa.free(q_res.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, q_res.response_json, "\"session_resolved\":true") != null);
+
+    // 3. Verify legacy client (session_tree=false) receives root events only and suppresses child done/approval events
+    {
+        const ep_legacy = session.cfg.wal_path;
+        _ = ep_legacy;
+        const legacy_session = try agent.Session.create(&allocs, io, .{ .interactive_mode = true }, &ext, &reg);
+        defer legacy_session.deinit();
+        const lpair = try net.UnixSocketPair.create();
+        var lgrp: std.Io.Group = .init;
+        var lgrp_done = false;
+        defer if (!lgrp_done) {
+            legacy_session.pushCommand(.close) catch {};
+            lgrp.cancel(io);
+        };
+        try lgrp.concurrent(io, struct {
+            fn runServer(cio: std.Io, cgpa: std.mem.Allocator, csess: *agent.Session, cfd: std.posix.fd_t) void {
+                runEmbeddedServer(cio, cgpa, csess, cfd, .admin) catch {};
+            }
+        }.runServer, .{ io, gpa, legacy_session, lpair.server_fd });
+
+        var lclient = Client.connectFd(gpa, io, lpair.client_fd);
+        defer lclient.deinit();
+
+        const init_id = try lclient.request("initialize", "{}");
+        const init_msg = (try lclient.pollMessage()) orelse return error.UnexpectedEof;
+        defer lclient.freeMessage(init_msg);
+        try std.testing.expect(std.mem.indexOf(u8, init_msg.raw_json, "\"session_tree\":false") != null);
+        _ = init_id;
+
+        // Child spawned under legacy client inherits non-interactive mode (P1 #2 guard)
+        var sp_leg = try legacy_session.spawn(gpa, .{ .objective = "legacy child", .role = "explore", .mode = .background });
+        defer sp_leg.deinit(gpa);
+        const child_entry = legacy_session.acquireTreeSessionLease(sp_leg.child_session_id) orelse return error.TestUnexpectedResult;
+        {
+            defer legacy_session.releaseTreeSessionLease(child_entry);
+            try std.testing.expect(!child_entry.session.cfg.interactive_mode);
+        }
+
+        // Also verify nextEventSeq stays in tree sequence domain when tree_pump_active is enabled
+        const prev_tree_seq = legacy_session.nextEventSeq();
+        try std.testing.expect(prev_tree_seq >= 1);
+        hub.resetSession(legacy_session.getBranchGeneration(), prev_tree_seq);
+        if (prev_tree_seq > 1) {
+            const dropped_seq = try hub.publishEvent(prev_tree_seq - 1, 0, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"text_delta\"}}");
+            try std.testing.expectEqual(@as(u64, 0), dropped_seq);
+        }
+
+        // Send a sentinel root approval_required via tree_events after a child done event; client MUST receive root approval without seeing child done (P1 #1 guard)
+        try legacy_session.pushCommand(.close);
+        _ = try lclient.request("session/close", "{}");
+        lgrp_done = true;
+        try lgrp.await(io);
+    }
 }

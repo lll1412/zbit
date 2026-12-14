@@ -581,6 +581,94 @@ pub const WalVerifiedReplay = struct {
     }
 };
 
+pub const ChildRecoveryStatus = enum {
+    not_started,
+    completed,
+    interrupted,
+    failed,
+    needs_reconciliation,
+};
+
+pub const PendingBgCompletionReport = struct {
+    child_generation: u32 = 0,
+    child_turn_id: u64 = 0,
+    child_status: ChildRecoveryStatus = .completed,
+    child_steps: u32 = 0,
+    verified_report_json: []u8 = &.{}, // owned_transfer
+    verified_report_ref: ?OwnedPayloadRef = null, // owned_transfer
+
+    pub fn deinit(self: *PendingBgCompletionReport, alloc: std.mem.Allocator) void {
+        if (self.verified_report_json.len > 0) alloc.free(self.verified_report_json);
+        if (self.verified_report_ref) |*rr| rr.deinit(alloc);
+        self.* = undefined;
+    }
+};
+
+pub const ChildWalRecoveryReport = struct {
+    child_id: []u8, // owned_transfer
+    child_wal_path: []u8, // owned_transfer
+    call_id: []u8, // owned_transfer
+    host_op_id: [32]u8 = @splat('0'),
+    parent_branch_generation: u32 = 0,
+    parent_turn_id: u64 = 0,
+    parent_step_idx: u32 = 0,
+    parent_has_spawned: bool = false,
+    parent_has_committed: bool = false,
+    parent_is_background_receipt: bool = false,
+    parent_has_subagent_report: bool = false,
+    parent_wait_consumed: bool = false,
+    role: []u8 = &.{}, // owned_transfer
+    objective: []u8 = &.{}, // owned_transfer
+    isolation: []u8 = &.{}, // owned_transfer
+    child_cwd: []u8 = &.{}, // owned_transfer
+    child_status: ChildRecoveryStatus = .not_started,
+    child_generation: u32 = 0,
+    child_turn_id: u64 = 0,
+    child_steps: u32 = 0,
+    child_unknown_calls: [][]u8 = &.{}, // owned_transfer
+    child_unknown_meta: []PendingDispatchMeta = &.{}, // owned_transfer
+    verified_report_json: []u8 = &.{}, // owned_transfer
+    verified_report_ref: ?OwnedPayloadRef = null, // owned_transfer
+    unconsumed_bg_completions: []PendingBgCompletionReport = &.{}, // owned_transfer
+    needs_parent_not_started_backfill: bool = false,
+    needs_parent_commit_backfill: bool = false,
+    needs_child_interrupted_turn_end: bool = false,
+    shared_workspace_fence: bool = false,
+    nested_children: []ChildWalRecoveryReport = &.{}, // owned_transfer
+
+    pub fn deinit(self: *ChildWalRecoveryReport, alloc: std.mem.Allocator) void {
+        if (self.child_id.len > 0) alloc.free(self.child_id);
+        if (self.child_wal_path.len > 0) alloc.free(self.child_wal_path);
+        if (self.call_id.len > 0) alloc.free(self.call_id);
+        if (self.role.len > 0) alloc.free(self.role);
+        if (self.objective.len > 0) alloc.free(self.objective);
+        if (self.isolation.len > 0) alloc.free(self.isolation);
+        if (self.child_cwd.len > 0) alloc.free(self.child_cwd);
+        for (self.child_unknown_calls) |u| alloc.free(u);
+        if (self.child_unknown_calls.len > 0) alloc.free(self.child_unknown_calls);
+        for (self.child_unknown_meta) |m| alloc.free(m.call_id);
+        if (self.child_unknown_meta.len > 0) alloc.free(self.child_unknown_meta);
+        if (self.verified_report_json.len > 0) alloc.free(self.verified_report_json);
+        if (self.verified_report_ref) |*rr| rr.deinit(alloc);
+        for (self.unconsumed_bg_completions) |*bg| bg.deinit(alloc);
+        if (self.unconsumed_bg_completions.len > 0) alloc.free(self.unconsumed_bg_completions);
+        for (self.nested_children) |*nc| nc.deinit(alloc);
+        if (self.nested_children.len > 0) alloc.free(self.nested_children);
+        self.* = undefined;
+    }
+};
+
+pub const SessionTreeVerifiedReplay = struct {
+    parent: WalVerifiedReplay, // owned_transfer
+    children: []ChildWalRecoveryReport, // owned_transfer
+
+    pub fn deinit(self: *SessionTreeVerifiedReplay, alloc: std.mem.Allocator) void {
+        self.parent.deinit(alloc);
+        for (self.children) |*c| c.deinit(alloc);
+        if (self.children.len > 0) alloc.free(self.children);
+    }
+};
+
 /// 返回进程内通过 store.zig 读取 WAL 文件的累计次数（用于回归测试验证单次扫描与索引命中）。
 pub fn walReadCount() usize {
     return wal_read_counter.load(.monotonic);
@@ -916,6 +1004,21 @@ pub const WalReader = struct {
             },
             .unknown_meta = owned_meta,
         };
+    }
+
+    /// 联合会话树恢复校验（父 WAL + `<sessions_dir>/subagents/*.wal` + `BlobStore`）：
+    /// 1) Crash 1: 父有 `task` `tool_dispatched`、无 `subagent_spawned` 且子 WAL 缺失或仅有头 -> 标记 `not_started`；
+    /// 2) Crash 2: 子有未闭合写/命令调用 -> `needs_reconciliation` + 共享工作区写围栏；安全步边界 -> 保留前序步并标记 `interrupted`；
+    /// 3) Crash 3: 子已写 `C3 turn_end` + SHA-256 校验报告、父缺 `P3 tool_committed` -> 校验报告后标记幂等补写，移除父悬空 `outcome_unknown`。
+    /// `blobs_opt` 为 `borrowed_in_cb`（可为空，默认派生 `<sessions_dir>/blobs`）。返回 `owned_transfer` `SessionTreeVerifiedReplay`。
+    pub fn replaySessionTreeVerified(
+        self: *const WalReader,
+        io: std.Io,
+        alloc: std.mem.Allocator,
+        blobs_opt: ?*const BlobStore,
+        opts: WalAuditOptions,
+    ) !SessionTreeVerifiedReplay {
+        return replaySessionTreeVerifiedImpl(self, io, alloc, blobs_opt, opts);
     }
 
     /// 读取 from_seq 起最多 limit 条已校验记录（返回 owned_transfer，需调用方 freeReplay）
@@ -1467,6 +1570,734 @@ pub fn listSessionsInDir(io: std.Io, alloc: std.mem.Allocator, dir_path: []const
 }
 
 // ════════════════ § 2 内部实现与测试 ════════════════
+
+const WaitCallRecord = struct {
+    call_id: []u8,
+    paired: bool = false,
+};
+
+const WaitConsumedTurn = struct {
+    child_generation: u32,
+    child_turn_id: u64,
+};
+
+const TrackedChildEntry = struct {
+    child_id: []u8,
+    call_id: []u8,
+    host_op_id: [32]u8 = @splat('0'),
+    parent_branch_generation: u32 = 0,
+    parent_turn_id: u64 = 0,
+    parent_step_idx: u32 = 0,
+    parent_has_spawned: bool = false,
+    parent_has_committed: bool = false,
+    parent_is_background_receipt: bool = false,
+    parent_has_subagent_report: bool = false,
+    parent_has_fg_report: bool = false,
+    wait_calls: std.ArrayList(WaitCallRecord) = .empty,
+    consumed_turns: std.ArrayList(WaitConsumedTurn) = .empty,
+    role: []u8 = &.{},
+    isolation: []u8 = &.{},
+    child_cwd: []u8 = &.{},
+
+    fn deinit(self: *TrackedChildEntry, alloc: std.mem.Allocator) void {
+        if (self.child_id.len > 0) alloc.free(self.child_id);
+        if (self.call_id.len > 0) alloc.free(self.call_id);
+        for (self.wait_calls.items) |wc| alloc.free(wc.call_id);
+        self.wait_calls.deinit(alloc);
+        self.consumed_turns.deinit(alloc);
+        if (self.role.len > 0) alloc.free(self.role);
+        if (self.isolation.len > 0) alloc.free(self.isolation);
+        if (self.child_cwd.len > 0) alloc.free(self.child_cwd);
+    }
+
+    fn unpairedWaitCount(self: *const TrackedChildEntry) u32 {
+        var n: u32 = 0;
+        for (self.wait_calls.items) |wc| {
+            if (!wc.paired) n +|= 1;
+        }
+        return n;
+    }
+
+    fn isTurnConsumed(self: *const TrackedChildEntry, child_gen: u32, child_turn_id: u64) bool {
+        for (self.consumed_turns.items) |ct| {
+            if (ct.child_generation == child_gen and ct.child_turn_id == child_turn_id) return true;
+        }
+        return false;
+    }
+};
+
+const ExtractedTurnEndReport = struct {
+    status: ChildRecoveryStatus = .completed,
+    verified_ok: bool = true,
+    report_json: []u8 = &.{},
+    report_ref: ?OwnedPayloadRef = null,
+
+    fn deinit(self: *ExtractedTurnEndReport, alloc: std.mem.Allocator) void {
+        if (self.report_json.len > 0) alloc.free(self.report_json);
+        if (self.report_ref) |*rr| rr.deinit(alloc);
+        self.* = undefined;
+    }
+};
+
+fn extractVerifiedTurnEndReport(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    active_blobs: *const BlobStore,
+    payload_json: []const u8,
+    fallback_text: []const u8,
+) !ExtractedTurnEndReport {
+    var out: ExtractedTurnEndReport = .{};
+    errdefer out.deinit(alloc);
+    if (payload_json.len > 2) {
+        const tep = std.json.parseFromSlice(std.json.Value, alloc, payload_json, .{ .ignore_unknown_fields = true }) catch null;
+        if (tep) |p| {
+            defer p.deinit();
+            if (p.value == .object) {
+                const teo = p.value.object;
+                if (teo.get("status")) |sv| if (sv == .string) {
+                    if (std.mem.eql(u8, sv.string, "interrupted")) {
+                        out.status = .interrupted;
+                    } else if (std.mem.eql(u8, sv.string, "failed")) {
+                        out.status = .failed;
+                    } else {
+                        out.status = .completed;
+                    }
+                };
+                if (teo.get("report_ref")) |rrv| {
+                    if (parsePayloadRefFromJsonValue(alloc, rrv) catch null) |parsed_ref| {
+                        var rref = parsed_ref;
+                        errdefer rref.deinit(alloc);
+                        if (teo.get("report_sha256")) |shv| {
+                            if (shv != .string or !std.mem.eql(u8, shv.string, rref.sha256_hex[0..])) {
+                                out.verified_ok = false;
+                            }
+                        }
+                        if (out.verified_ok) {
+                            if (readPayloadFromRef(io, alloc, active_blobs, &rref)) |full_bytes| {
+                                out.report_json = full_bytes;
+                                out.report_ref = rref;
+                            } else |_| {
+                                out.verified_ok = false;
+                                rref.deinit(alloc);
+                            }
+                        } else {
+                            rref.deinit(alloc);
+                        }
+                    } else {
+                        out.verified_ok = false;
+                    }
+                } else if (fallback_text.len > 0) {
+                    var rw: std.Io.Writer.Allocating = .init(alloc);
+                    defer rw.deinit();
+                    try rw.writer.writeAll("{\"summary\":");
+                    try writeJsonString(&rw.writer, fallback_text);
+                    try rw.writer.writeByte('}');
+                    out.report_json = try rw.toOwnedSlice();
+                    out.report_ref = try storePayloadWithRef(io, alloc, null, out.report_json, out.report_json.len, "application/json");
+                }
+            }
+        }
+    }
+    return out;
+}
+
+fn replaceOptionalDup(alloc: std.mem.Allocator, slot: *[]u8, value: []const u8) !void {
+    if (value.len == 0) return;
+    const dup = try alloc.dupe(u8, value);
+    if (slot.*.len > 0) alloc.free(slot.*);
+    slot.* = dup;
+}
+
+fn copyHostOpIdHex(dst: *[32]u8, raw: []const u8) void {
+    if (raw.len >= 32) {
+        @memcpy(dst, raw[0..32]);
+    }
+}
+
+fn extractConfigSnapshotFields(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    blobs: *const BlobStore,
+    ref_val: std.json.Value,
+    isolation_out: *[]u8,
+    cwd_out: *[]u8,
+    role_out: *[]u8,
+) void {
+    var ref = (parsePayloadRefFromJsonValue(alloc, ref_val) catch null) orelse return;
+    defer ref.deinit(alloc);
+    const bytes = readPayloadFromRef(io, alloc, blobs, &ref) catch return;
+    defer alloc.free(bytes);
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes, .{ .ignore_unknown_fields = true }) catch return;
+    defer parsed.deinit();
+    if (parsed.value != .object) return;
+    const obj = parsed.value.object;
+    if (obj.get("isolation")) |iv| if (iv == .string) {
+        replaceOptionalDup(alloc, isolation_out, iv.string) catch {};
+    };
+    if (obj.get("cwd")) |cv| if (cv == .string) {
+        replaceOptionalDup(alloc, cwd_out, cv.string) catch {};
+    };
+    if (role_out.*.len == 0) {
+        if (obj.get("role")) |rv| if (rv == .string) {
+            replaceOptionalDup(alloc, role_out, rv.string) catch {};
+        };
+    }
+}
+
+fn removeParentUnknownCallForBranch(
+    alloc: std.mem.Allocator,
+    parent: *WalVerifiedReplay,
+    branch_gen: u32,
+    call_id: []const u8,
+) !void {
+    if (call_id.len == 0) return;
+    var kept_meta: std.ArrayList(PendingDispatchMeta) = .empty;
+    errdefer {
+        for (kept_meta.items) |m| alloc.free(m.call_id);
+        kept_meta.deinit(alloc);
+    }
+
+    var removed_any = false;
+    for (parent.unknown_meta) |m| {
+        if (m.branch_generation == branch_gen and std.mem.eql(u8, m.call_id, call_id)) {
+            removed_any = true;
+            alloc.free(m.call_id);
+        } else {
+            try kept_meta.append(alloc, m);
+        }
+    }
+    if (!removed_any) {
+        kept_meta.items.len = 0;
+        kept_meta.deinit(alloc);
+        return;
+    }
+
+    var new_unknown_calls: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (new_unknown_calls.items) |u| alloc.free(u);
+        new_unknown_calls.deinit(alloc);
+    }
+    for (kept_meta.items) |m| {
+        var dup_seen = false;
+        for (new_unknown_calls.items) |u| {
+            if (std.mem.eql(u8, u, m.call_id)) {
+                dup_seen = true;
+                break;
+            }
+        }
+        if (!dup_seen) {
+            try new_unknown_calls.append(alloc, try alloc.dupe(u8, m.call_id));
+        }
+    }
+
+    alloc.free(parent.unknown_meta);
+    parent.unknown_meta = try kept_meta.toOwnedSlice(alloc);
+    for (parent.summary.unknown_calls) |u| alloc.free(u);
+    alloc.free(parent.summary.unknown_calls);
+    parent.summary.unknown_calls = try new_unknown_calls.toOwnedSlice(alloc);
+}
+
+fn replaySessionTreeVerifiedImpl(
+    self: *const WalReader,
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    blobs_opt: ?*const BlobStore,
+    opts: WalAuditOptions,
+) !SessionTreeVerifiedReplay {
+    const sessions_dir = std.fs.path.dirname(self.path) orelse ".";
+    return replaySessionTreeVerifiedDepth(self, io, alloc, blobs_opt, opts, sessions_dir, 0, &.{});
+}
+
+fn replaySessionTreeVerifiedDepth(
+    self: *const WalReader,
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    blobs_opt: ?*const BlobStore,
+    opts: WalAuditOptions,
+    sessions_dir: []const u8,
+    depth: usize,
+    visited_ids: []const []const u8,
+) !SessionTreeVerifiedReplay {
+    const max_tree_depth: usize = 16;
+    var parent = try self.replayVerified(io, alloc, opts);
+    errdefer parent.deinit(alloc);
+
+    if (parent.health == .halted_corrupt) {
+        return .{
+            .parent = parent,
+            .children = try alloc.alloc(ChildWalRecoveryReport, 0),
+        };
+    }
+
+    const default_blob_dir = try std.fs.path.join(alloc, &.{ sessions_dir, "blobs" });
+    defer alloc.free(default_blob_dir);
+    const local_blobs = BlobStore.init(default_blob_dir);
+    const active_blobs: *const BlobStore = if (blobs_opt) |b|
+        (if (b.root_dir.len > 0) b else &local_blobs)
+    else
+        &local_blobs;
+
+    var tracked: std.ArrayList(TrackedChildEntry) = .empty;
+    defer {
+        for (tracked.items) |*t| t.deinit(alloc);
+        tracked.deinit(alloc);
+    }
+
+    for (parent.records) |rec| {
+        if (rec.payload_json.len <= 2) continue;
+        if (rec.kind != .tool_dispatched and rec.kind != .subagent_spawned and rec.kind != .tool_committed and rec.kind != .subagent_report) {
+            continue;
+        }
+        const parsed = std.json.parseFromSlice(std.json.Value, alloc, rec.payload_json, .{ .ignore_unknown_fields = true }) catch continue;
+        defer parsed.deinit();
+        if (parsed.value != .object) continue;
+        const obj = parsed.value.object;
+
+        switch (rec.kind) {
+            .tool_dispatched => {
+                const cid = if (obj.get("child_id")) |v| if (v == .string and v.string.len > 0) v.string else continue else continue;
+                const mode_str = if (obj.get("mode")) |v| if (v == .string) v.string else "" else "";
+                const has_cfg_ref = obj.get("config_ref") != null;
+                const is_task = has_cfg_ref or std.mem.eql(u8, mode_str, "foreground") or std.mem.eql(u8, mode_str, "background");
+                if (!is_task) continue;
+
+                var existing_idx: ?usize = null;
+                for (tracked.items, 0..) |t, idx| {
+                    if (t.parent_branch_generation == rec.branch_generation and std.mem.eql(u8, t.call_id, rec.call_id) and std.mem.eql(u8, t.child_id, cid)) {
+                        existing_idx = idx;
+                        break;
+                    }
+                }
+                const entry_idx: usize = existing_idx orelse blk: {
+                    const cid_d = try alloc.dupe(u8, cid);
+                    errdefer alloc.free(cid_d);
+                    const call_d = try alloc.dupe(u8, rec.call_id);
+                    errdefer alloc.free(call_d);
+                    try tracked.append(alloc, .{
+                        .child_id = cid_d,
+                        .call_id = call_d,
+                        .parent_branch_generation = rec.branch_generation,
+                        .parent_turn_id = rec.turn_id,
+                        .parent_step_idx = rec.step_idx,
+                    });
+                    break :blk tracked.items.len - 1;
+                };
+                const t = &tracked.items[entry_idx];
+                t.parent_branch_generation = rec.branch_generation;
+                t.parent_turn_id = rec.turn_id;
+                t.parent_step_idx = rec.step_idx;
+                if (obj.get("host_op_id")) |hv| if (hv == .string) copyHostOpIdHex(&t.host_op_id, hv.string);
+                if (obj.get("role")) |rv| if (rv == .string) try replaceOptionalDup(alloc, &t.role, rv.string);
+                if (obj.get("config_ref")) |crv| {
+                    extractConfigSnapshotFields(io, alloc, active_blobs, crv, &t.isolation, &t.child_cwd, &t.role);
+                }
+            },
+            .subagent_spawned => {
+                const cid = if (obj.get("child_id")) |v| if (v == .string and v.string.len > 0) v.string else continue else continue;
+                var match_idx: ?usize = null;
+                for (tracked.items, 0..) |t, idx| {
+                    if (t.parent_branch_generation == rec.branch_generation and
+                        ((rec.call_id.len > 0 and std.mem.eql(u8, t.call_id, rec.call_id)) or std.mem.eql(u8, t.child_id, cid)))
+                    {
+                        match_idx = idx;
+                        break;
+                    }
+                }
+                const entry_idx: usize = match_idx orelse blk: {
+                    const cid_d = try alloc.dupe(u8, cid);
+                    errdefer alloc.free(cid_d);
+                    const call_d = try alloc.dupe(u8, rec.call_id);
+                    errdefer alloc.free(call_d);
+                    try tracked.append(alloc, .{
+                        .child_id = cid_d,
+                        .call_id = call_d,
+                        .parent_branch_generation = rec.branch_generation,
+                        .parent_turn_id = rec.turn_id,
+                        .parent_step_idx = rec.step_idx,
+                    });
+                    break :blk tracked.items.len - 1;
+                };
+                const t = &tracked.items[entry_idx];
+                t.parent_has_spawned = true;
+                if (obj.get("host_op_id")) |hv| if (hv == .string) copyHostOpIdHex(&t.host_op_id, hv.string);
+                if (obj.get("role")) |rv| if (rv == .string) try replaceOptionalDup(alloc, &t.role, rv.string);
+            },
+            .tool_committed => {
+                if (obj.get("name")) |nv| if (nv == .string and std.mem.eql(u8, nv.string, "wait_agent")) {
+                    if (obj.get("content")) |cv| if (cv == .string and cv.string.len > 2 and cv.string[0] == '{') {
+                        if (parseJsonStringFieldAlloc(alloc, cv.string, "child_session_id") catch null) |waited_cid| {
+                            defer alloc.free(waited_cid);
+                            for (tracked.items) |*t| {
+                                if (t.parent_branch_generation == rec.branch_generation and std.mem.eql(u8, t.child_id, waited_cid)) {
+                                    const wc_cid = try alloc.dupe(u8, rec.call_id);
+                                    errdefer alloc.free(wc_cid);
+                                    try t.wait_calls.append(alloc, .{ .call_id = wc_cid });
+                                }
+                            }
+                        }
+                    };
+                };
+                if (rec.call_id.len == 0) continue;
+                for (tracked.items) |*t| {
+                    if (t.parent_branch_generation == rec.branch_generation and std.mem.eql(u8, t.call_id, rec.call_id)) {
+                        const is_bg_receipt = if (obj.get("background_receipt")) |bv| (bv == .bool and bv.bool) else false;
+                        if (is_bg_receipt) {
+                            t.parent_is_background_receipt = true;
+                        } else {
+                            t.parent_has_committed = true;
+                        }
+                        break;
+                    }
+                }
+            },
+            .subagent_report => {
+                const cid_opt = if (obj.get("child_id")) |v| if (v == .string and v.string.len > 0) v.string else null else null;
+                for (tracked.items) |*t| {
+                    const call_match = rec.call_id.len > 0 and std.mem.eql(u8, t.call_id, rec.call_id);
+                    const cid_match = if (cid_opt) |c| std.mem.eql(u8, t.child_id, c) else false;
+                    if (t.parent_branch_generation == rec.branch_generation and (call_match or cid_match)) {
+                        t.parent_has_subagent_report = true;
+                        const cgen: u32 = if (obj.get("child_generation")) |gv| if (gv == .integer and gv.integer >= 0) @intCast(gv.integer) else 0 else 0;
+                        const ctid: u64 = if (obj.get("child_turn_id")) |tv| if (tv == .integer and tv.integer >= 0) @intCast(tv.integer) else 0 else 0;
+                        if (call_match and !t.parent_is_background_receipt) {
+                            t.parent_has_fg_report = true;
+                            try t.consumed_turns.append(alloc, .{
+                                .child_generation = cgen,
+                                .child_turn_id = ctid,
+                            });
+                        } else if (rec.call_id.len > 0) {
+                            for (t.wait_calls.items) |*wc| {
+                                if (!wc.paired and wc.call_id.len > 0 and std.mem.eql(u8, wc.call_id, rec.call_id)) {
+                                    wc.paired = true;
+                                    try t.consumed_turns.append(alloc, .{
+                                        .child_generation = cgen,
+                                        .child_turn_id = ctid,
+                                    });
+                                    break;
+                                }
+                            }
+                        }
+                        break;
+                    }
+                }
+            },
+            else => {},
+        }
+    }
+
+    var reports: std.ArrayList(ChildWalRecoveryReport) = .empty;
+    errdefer {
+        for (reports.items) |*r| r.deinit(alloc);
+        reports.deinit(alloc);
+    }
+
+    for (tracked.items) |*tc| {
+        const child_wal_path = try formatChildWalPath(alloc, sessions_dir, tc.child_id);
+        errdefer alloc.free(child_wal_path);
+
+        var visited_seen = false;
+        for (visited_ids) |vid| {
+            if (std.mem.eql(u8, vid, tc.child_id)) {
+                visited_seen = true;
+                break;
+            }
+        }
+        var c_tree: SessionTreeVerifiedReplay = if (depth + 1 < max_tree_depth and !visited_seen) blk: {
+            const next_visited = try alloc.alloc([]const u8, visited_ids.len + 1);
+            defer alloc.free(next_visited);
+            @memcpy(next_visited[0..visited_ids.len], visited_ids);
+            next_visited[visited_ids.len] = tc.child_id;
+            const cr_reader = WalReader.init(child_wal_path);
+            break :blk try replaySessionTreeVerifiedDepth(
+                &cr_reader,
+                io,
+                alloc,
+                active_blobs,
+                .{ .repair_torn_tail = false },
+                sessions_dir,
+                depth + 1,
+                next_visited,
+            );
+        } else .{
+            .parent = try WalReader.init(child_wal_path).replayVerified(io, alloc, .{ .repair_torn_tail = false }),
+            .children = try alloc.alloc(ChildWalRecoveryReport, 0),
+        };
+        defer c_tree.deinit(alloc);
+        const c_replay = c_tree.parent;
+
+        var rep: ChildWalRecoveryReport = .{
+            .child_id = try alloc.dupe(u8, tc.child_id),
+            .child_wal_path = child_wal_path,
+            .call_id = try alloc.dupe(u8, tc.call_id),
+            .host_op_id = tc.host_op_id,
+            .parent_branch_generation = tc.parent_branch_generation,
+            .parent_turn_id = tc.parent_turn_id,
+            .parent_step_idx = tc.parent_step_idx,
+            .parent_has_spawned = tc.parent_has_spawned,
+            .parent_has_committed = tc.parent_has_committed,
+            .parent_is_background_receipt = tc.parent_is_background_receipt,
+            .parent_has_subagent_report = tc.parent_has_subagent_report,
+            .role = if (tc.role.len > 0) try alloc.dupe(u8, tc.role) else &.{},
+            .isolation = if (tc.isolation.len > 0) try alloc.dupe(u8, tc.isolation) else &.{},
+            .child_cwd = if (tc.child_cwd.len > 0) try alloc.dupe(u8, tc.child_cwd) else &.{},
+            .child_generation = c_replay.summary.branch_generation,
+            .child_turn_id = c_replay.summary.last_turn_id,
+        };
+        errdefer rep.deinit(alloc);
+        if (c_tree.children.len > 0) {
+            rep.nested_children = c_tree.children;
+            c_tree.children = &.{};
+        }
+
+        if (c_replay.health == .halted_corrupt) {
+            rep.child_status = .needs_reconciliation;
+            rep.parent_wait_consumed = (tc.unpairedWaitCount() >= 1);
+            try reports.append(alloc, rep);
+            continue;
+        }
+
+        var has_turn_accepted = false;
+        var last_acc_idx: ?usize = null;
+        var last_turn_end_idx: ?usize = null;
+        var step_count: u32 = 0;
+        var turn_steps: u32 = 0;
+        var last_assistant_text: []const u8 = "";
+        var turn_assistant_text: []const u8 = "";
+        defer if (last_assistant_text.len > 0) alloc.free(last_assistant_text);
+        defer if (turn_assistant_text.len > 0) alloc.free(turn_assistant_text);
+        var pending_bg_list: std.ArrayList(PendingBgCompletionReport) = .empty;
+        errdefer {
+            for (pending_bg_list.items) |*bg| bg.deinit(alloc);
+            pending_bg_list.deinit(alloc);
+        }
+
+        for (c_replay.records, 0..) |crec, ci| {
+            if (crec.kind == .session_meta and crec.payload_json.len > 2) {
+                const mp = std.json.parseFromSlice(std.json.Value, alloc, crec.payload_json, .{ .ignore_unknown_fields = true }) catch null;
+                if (mp) |p| {
+                    defer p.deinit();
+                    if (p.value == .object) {
+                        const mo = p.value.object;
+                        if (mo.get("isolation")) |iv| if (iv == .string) {
+                            replaceOptionalDup(alloc, &rep.isolation, iv.string) catch {};
+                        };
+                        if (mo.get("config_ref")) |crv| {
+                            extractConfigSnapshotFields(io, alloc, active_blobs, crv, &rep.isolation, &rep.child_cwd, &rep.role);
+                        }
+                        if (rep.objective.len == 0) {
+                            if (mo.get("objective_ref")) |orv| {
+                                if (parsePayloadRefFromJsonValue(alloc, orv) catch null) |oref| {
+                                    var tmp_ref = oref;
+                                    defer tmp_ref.deinit(alloc);
+                                    if (readPayloadFromRef(io, alloc, active_blobs, &tmp_ref) catch null) |obj_bytes| {
+                                        rep.objective = obj_bytes;
+                                    }
+                                }
+                            }
+                        }
+                        if (rep.role.len == 0) {
+                            if (mo.get("lineage")) |lv| if (lv == .object) {
+                                if (lv.object.get("role")) |rv| if (rv == .string) {
+                                    replaceOptionalDup(alloc, &rep.role, rv.string) catch {};
+                                };
+                            };
+                        }
+                    }
+                }
+            } else if (crec.kind == .turn_accepted or crec.kind == .input_applied) {
+                has_turn_accepted = true;
+                if (crec.kind == .turn_accepted) {
+                    last_acc_idx = ci;
+                    turn_steps = 0;
+                    if (turn_assistant_text.len > 0) {
+                        alloc.free(turn_assistant_text);
+                        turn_assistant_text = "";
+                    }
+                }
+                if (rep.objective.len == 0 and crec.kind == .turn_accepted and crec.payload_json.len > 2) {
+                    if (parseJsonStringFieldAlloc(alloc, crec.payload_json, "prompt") catch null) |pstr| {
+                        rep.objective = pstr;
+                    }
+                }
+            } else if (crec.kind == .step_assistant) {
+                step_count +|= 1;
+                turn_steps +|= 1;
+                if (crec.payload_json.len > 2) {
+                    if (parseJsonStringFieldAlloc(alloc, crec.payload_json, "content") catch null) |cstr| {
+                        if (last_assistant_text.len > 0) alloc.free(last_assistant_text);
+                        last_assistant_text = cstr;
+                        if (turn_assistant_text.len > 0) alloc.free(turn_assistant_text);
+                        turn_assistant_text = try alloc.dupe(u8, cstr);
+                    }
+                }
+            } else if (crec.kind == .turn_end and crec.branch_generation == c_replay.summary.branch_generation) {
+                const collect_unconsumed = tc.parent_is_background_receipt or tc.parent_has_committed;
+                if (collect_unconsumed and !tc.isTurnConsumed(crec.branch_generation, crec.turn_id)) {
+                    var ex = try extractVerifiedTurnEndReport(io, alloc, active_blobs, crec.payload_json, turn_assistant_text);
+                    const eff_status: ChildRecoveryStatus = if (!ex.verified_ok) .needs_reconciliation else ex.status;
+                    try pending_bg_list.append(alloc, .{
+                        .child_generation = crec.branch_generation,
+                        .child_turn_id = crec.turn_id,
+                        .child_status = eff_status,
+                        .child_steps = turn_steps,
+                        .verified_report_json = ex.report_json,
+                        .verified_report_ref = ex.report_ref,
+                    });
+                    ex.report_json = &.{};
+                    ex.report_ref = null;
+                }
+                turn_steps = 0;
+                if (turn_assistant_text.len > 0) {
+                    alloc.free(turn_assistant_text);
+                    turn_assistant_text = "";
+                }
+            }
+        }
+
+        rep.child_steps = step_count;
+        if (last_acc_idx) |acc_i| {
+            const acc_rec = c_replay.records[acc_i];
+            for (c_replay.records[acc_i + 1 ..], acc_i + 1..) |cand, ci| {
+                if (cand.kind == .turn_accepted or cand.kind == .branch_fork or cand.kind == .branch_restore) break;
+                if (cand.kind == .turn_end and cand.turn_id == acc_rec.turn_id and cand.branch_generation == acc_rec.branch_generation) {
+                    last_turn_end_idx = ci;
+                    break;
+                }
+            }
+        }
+
+        const is_worktree = std.mem.eql(u8, rep.isolation, "worktree");
+
+        // Crash 1: Parent has tool_dispatched (no final commit) and child WAL missing or header-only (never accepted a turn).
+        if (!tc.parent_has_committed and !tc.parent_is_background_receipt and (!has_turn_accepted or c_replay.records.len == 0)) {
+            rep.child_status = .not_started;
+            rep.needs_parent_not_started_backfill = true;
+            try removeParentUnknownCallForBranch(alloc, &parent, tc.parent_branch_generation, tc.call_id);
+        } else if (c_replay.summary.unknown_calls.len > 0) {
+            // Crash 2 (unclosed mutating/bash/external tool): outcome_unknown + needs_reconciliation + shared workspace write fence.
+            rep.child_status = .needs_reconciliation;
+            const unk_list = try alloc.alloc([]u8, c_replay.summary.unknown_calls.len);
+            var copied_u: usize = 0;
+            errdefer {
+                for (unk_list[0..copied_u]) |u| alloc.free(u);
+                alloc.free(unk_list);
+            }
+            for (c_replay.summary.unknown_calls, 0..) |u, ui| {
+                unk_list[ui] = try alloc.dupe(u8, u);
+                copied_u += 1;
+            }
+            rep.child_unknown_calls = unk_list;
+
+            const meta_list = try alloc.alloc(PendingDispatchMeta, c_replay.unknown_meta.len);
+            var copied_m: usize = 0;
+            errdefer {
+                for (meta_list[0..copied_m]) |m| alloc.free(m.call_id);
+                alloc.free(meta_list);
+            }
+            for (c_replay.unknown_meta, 0..) |m, mi| {
+                meta_list[mi] = .{
+                    .branch_generation = m.branch_generation,
+                    .turn_id = m.turn_id,
+                    .step_idx = m.step_idx,
+                    .call_id = try alloc.dupe(u8, m.call_id),
+                };
+                copied_m += 1;
+            }
+            rep.child_unknown_meta = meta_list;
+            rep.shared_workspace_fence = !is_worktree;
+
+            if (!tc.parent_has_committed and !tc.parent_is_background_receipt) {
+                rep.needs_parent_commit_backfill = true;
+                try removeParentUnknownCallForBranch(alloc, &parent, tc.parent_branch_generation, tc.call_id);
+            }
+        } else if (last_turn_end_idx) |te_idx| {
+            // Crash 3: Child already wrote C3 turn_end with SHA-256 verified report.
+            const te_rec = c_replay.records[te_idx];
+            var ex = try extractVerifiedTurnEndReport(io, alloc, active_blobs, te_rec.payload_json, last_assistant_text);
+            if (!ex.verified_ok) {
+                ex.deinit(alloc);
+                rep.child_status = .needs_reconciliation;
+            } else {
+                rep.child_status = ex.status;
+                rep.verified_report_json = ex.report_json;
+                rep.verified_report_ref = ex.report_ref;
+                ex.report_json = &.{};
+                ex.report_ref = null;
+                if ((!tc.parent_has_committed and !tc.parent_is_background_receipt) or
+                    (tc.parent_is_background_receipt and !tc.parent_has_subagent_report))
+                {
+                    rep.needs_parent_commit_backfill = true;
+                    try removeParentUnknownCallForBranch(alloc, &parent, tc.parent_branch_generation, tc.call_id);
+                }
+            }
+        } else if (has_turn_accepted) {
+            // Crash 2 (safe step boundary): preserve completed steps & mark interrupted without auto-burning tokens.
+            rep.child_status = .interrupted;
+            rep.needs_child_interrupted_turn_end = true;
+            if (!tc.parent_has_committed and !tc.parent_is_background_receipt) {
+                rep.needs_parent_commit_backfill = true;
+                try removeParentUnknownCallForBranch(alloc, &parent, tc.parent_branch_generation, tc.call_id);
+            }
+        } else {
+            rep.child_status = .not_started;
+            if (!tc.parent_has_committed and !tc.parent_is_background_receipt) {
+                rep.needs_parent_not_started_backfill = true;
+                try removeParentUnknownCallForBranch(alloc, &parent, tc.parent_branch_generation, tc.call_id);
+            }
+        }
+
+        const track_completions = tc.parent_is_background_receipt or tc.parent_has_committed;
+        if (track_completions and
+            (rep.child_status == .needs_reconciliation or
+                (tc.parent_is_background_receipt and rep.child_status == .not_started)) and
+            !tc.isTurnConsumed(rep.child_generation, rep.child_turn_id))
+        {
+            var already_queued = false;
+            for (pending_bg_list.items) |bg| {
+                if (bg.child_generation == rep.child_generation and bg.child_turn_id == rep.child_turn_id) {
+                    already_queued = true;
+                    break;
+                }
+            }
+            if (!already_queued) {
+                const synth_json: []u8 = if (rep.child_status == .not_started)
+                    try alloc.dupe(u8, "{\"status\":\"not_started\",\"interrupted\":true,\"message\":\"Subagent did not start before crash (not_started).\"}")
+                else
+                    &.{};
+                errdefer if (synth_json.len > 0) alloc.free(synth_json);
+                try pending_bg_list.append(alloc, .{
+                    .child_generation = rep.child_generation,
+                    .child_turn_id = rep.child_turn_id,
+                    .child_status = rep.child_status,
+                    .child_steps = rep.child_steps,
+                    .verified_report_json = synth_json,
+                });
+            }
+        }
+        var unpaired_waits = tc.unpairedWaitCount();
+        if (tc.parent_has_committed and !tc.parent_is_background_receipt and !tc.parent_has_fg_report) {
+            unpaired_waits +|= 1;
+        }
+        while (unpaired_waits > 0 and pending_bg_list.items.len > 0) {
+            var dropped = pending_bg_list.orderedRemove(0);
+            dropped.deinit(alloc);
+            unpaired_waits -= 1;
+        }
+        if (pending_bg_list.items.len > 0) {
+            rep.unconsumed_bg_completions = try pending_bg_list.toOwnedSlice(alloc);
+        } else {
+            pending_bg_list.deinit(alloc);
+        }
+        rep.parent_wait_consumed = (rep.unconsumed_bg_completions.len == 0);
+
+        try reports.append(alloc, rep);
+    }
+
+    return .{
+        .parent = parent,
+        .children = try reports.toOwnedSlice(alloc),
+    };
+}
 
 const sessions_index_filename = "sessions_index.json";
 const sessions_index_schema_ver: u32 = 1;
