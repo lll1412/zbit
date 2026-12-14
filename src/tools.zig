@@ -3060,6 +3060,57 @@ test "find, grep, and todo tools work in-process skipping ignored dirs" {
     try std.testing.expectEqualStrings("[in_progress] step A", todo_sum);
 }
 
+test "completed job history limits only finished jobs and preserves readers across eviction" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var reg = try Registry.init(gpa, false);
+    defer reg.deinit();
+    var jobs = JobManager.init(gpa, io);
+    defer jobs.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const run = struct {
+        fn call(l2: std.mem.Allocator, manager: *JobManager, registry: *Registry, name: []const u8, args: []const u8) !ToolResult {
+            var scheduler = Scheduler.init(l2, manager.io, manager, registry, null, null);
+            try scheduler.submitAtSlot(.{ .step_idx = 0, .tool_index = 0 }, .{
+                .call_id = "retention",
+                .name = name,
+                .args_json = args,
+            });
+            return (try scheduler.joinAll())[0];
+        }
+    }.call;
+    const l2 = arena.allocator();
+    const bg = try run(l2, &jobs, &reg, "bash", "{\"command\":\"sleep 60\",\"background\":true}");
+    try std.testing.expect(!bg.is_error);
+    const cmd = "{\"command\":\"printf retained\"}";
+    try std.testing.expect(!(try run(l2, &jobs, &reg, "bash", cmd)).is_error);
+    const held = blk: {
+        jobs.state_mutex.lockUncancelable(io);
+        defer jobs.state_mutex.unlock(io);
+        break :blk retainJobByLabelLocked(&jobs, "job_2").?;
+    };
+    defer held.release();
+    for (0..64) |_| {
+        try std.testing.expect(!(try run(l2, &jobs, &reg, "bash", cmd)).is_error);
+    }
+    try std.testing.expectEqual(@as(usize, 1), jobs.activeCount());
+    try std.testing.expectEqual(@as(usize, 65), jobs.jobs.items.len);
+    try std.testing.expectEqualStrings("retained", held.output.headSlice());
+    const expired = try run(l2, &jobs, &reg, "job", "{\"action\":\"tail\",\"job_id\":\"job_2\"}");
+    try std.testing.expect(expired.is_error and std.mem.indexOf(u8, expired.content, "JOB_NOT_FOUND") != null);
+
+    // The first job finishes last and must survive the next eviction.
+    const stop = try run(l2, &jobs, &reg, "job", "{\"action\":\"kill\",\"job_id\":\"job_1\"}");
+    try std.testing.expect(!stop.is_error);
+    try std.testing.expectEqual(@as(usize, 0), jobs.activeCount());
+    try std.testing.expectEqual(@as(usize, 64), jobs.jobs.items.len);
+    try std.testing.expectEqual(@as(u64, 1), jobs.jobs.items[0].id_num);
+    try std.testing.expectEqual(@as(u64, 4), jobs.jobs.items[1].id_num);
+    const recent = try run(l2, &jobs, &reg, "job", "{\"action\":\"tail\",\"job_id\":\"job_66\"}");
+    try std.testing.expectEqualStrings("retained", recent.content);
+}
+
 test "bash and job handle command guard, idle_timeout hang diagnosis, and -pgid kill" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;

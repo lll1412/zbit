@@ -62,6 +62,21 @@ class SessionBoundaries(unittest.TestCase):
         r.call("session/resume", session_id="unknown", expected_error=-32602)
         self.assertEqual(r.call("session/state_get", key="active")["value"], "yes")
 
+    def test_single_session_limits_finished_jobs_and_never_reuses_ids(self):
+        self.env.update(ZBIT_ENDPOINT=self.env["ZBIT_ENDPOINT"].replace("/focus", "/v1"),
+                        ZBIT_PERMISSION_MODE="auto")
+        r = self.connect()
+        for i in range(66):
+            r.turn("run local printf", f"printf-{i}")
+        jobs = r.call("jobs/list")["jobs"]
+        self.assertEqual([job["id"] for job in jobs], list(range(3, 67)))
+        self.assertTrue(all(not job["running"] and job["exit_code"] == 0 for job in jobs))
+        self.assertFalse(r.call("jobs/kill", job_id=1)["killed"])
+        r.call("session/new")
+        r.turn("run local printf", "fresh")
+        job, = r.call("jobs/list")["jobs"]
+        self.assertEqual(job["id"], 67)
+
     def test_finished_job_has_fixed_duration_and_stays_in_its_session(self):
         self.env.update(ZBIT_ENDPOINT=self.env["ZBIT_ENDPOINT"].replace("/focus", "/v1"),
                         ZBIT_PERMISSION_MODE="auto")
