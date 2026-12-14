@@ -31,6 +31,10 @@ pub const WalRecordKind = enum(u8) {
     branch_fork = 9,
     branch_restore = 10,
     outcome_unknown = 11,
+    session_meta = 12,
+    input_applied = 13,
+    subagent_spawned = 14,
+    subagent_report = 15,
 };
 
 pub const WalRecord = struct {
@@ -209,7 +213,7 @@ pub const BlobStore = struct {
         return res.id;
     }
 
-    /// 返回 owned_transfer 切片，由调用方用 alloc 释放。
+    /// Returns owned_transfer slice (`[]u8` owned by `alloc`, freed via `alloc.free`).
     pub fn readImmutable(self: *const BlobStore, io: std.Io, alloc: std.mem.Allocator, blob_id: u64) ![]u8 {
         var dir = try std.Io.Dir.cwd().openDir(io, self.root_dir, .{});
         defer dir.close(io);
@@ -219,6 +223,222 @@ pub const BlobStore = struct {
         return dir.readFileAlloc(io, name, alloc, .limited(64 * 1024 * 1024));
     }
 };
+
+pub const default_inline_payload_cap: usize = 4096;
+
+/// Inline-or-BlobStore payload reference with SHA-256 integrity digest.
+/// `inline_text` is owned by the caller's allocator and freed via `deinit`.
+pub const OwnedPayloadRef = struct {
+    inline_text: []u8 = &.{},
+    blob_id: ?u64 = null,
+    sha256: [32]u8 = @splat(0),
+    sha256_hex: [64]u8 = @splat('0'),
+    total_bytes: usize = 0,
+    truncated_inline: bool = false,
+
+    pub fn deinit(self: *OwnedPayloadRef, alloc: std.mem.Allocator) void {
+        if (self.inline_text.len > 0) {
+            alloc.free(self.inline_text);
+            self.inline_text = &.{};
+        }
+    }
+
+    pub fn clone(self: *const OwnedPayloadRef, alloc: std.mem.Allocator) !OwnedPayloadRef {
+        const inline_dup: []u8 = if (self.inline_text.len > 0) try alloc.dupe(u8, self.inline_text) else &.{};
+        return .{
+            .inline_text = inline_dup,
+            .blob_id = self.blob_id,
+            .sha256 = self.sha256,
+            .sha256_hex = self.sha256_hex,
+            .total_bytes = self.total_bytes,
+            .truncated_inline = self.truncated_inline,
+        };
+    }
+};
+
+fn clampUtf8Prefix(s: []const u8, max_bytes: usize) []const u8 {
+    if (s.len <= max_bytes) return s;
+    var i: usize = 0;
+    while (i < s.len) {
+        const sl = std.unicode.utf8ByteSequenceLength(s[i]) catch 1;
+        if (i + sl > max_bytes) break;
+        i += sl;
+    }
+    return s[0..i];
+}
+
+/// Stores `data` (`borrowed_in_cb`) inline when `<= inline_cap` or atomically into `blobs` (`borrowed_in_cb`) when larger.
+/// Returns `owned_transfer` `OwnedPayloadRef` (freed via `deinit(alloc)`).
+pub fn storePayloadWithRef(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    blobs: ?*BlobStore,
+    data: []const u8,
+    inline_cap: usize,
+    mime: []const u8,
+) !OwnedPayloadRef {
+    var sha: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(data, &sha, .{});
+    const sha_hex = std.fmt.bytesToHex(sha, .lower);
+
+    if (data.len <= inline_cap) {
+        const dup = if (data.len > 0) try alloc.dupe(u8, data) else @as([]u8, &.{});
+        return .{
+            .inline_text = dup,
+            .blob_id = null,
+            .sha256 = sha,
+            .sha256_hex = sha_hex,
+            .total_bytes = data.len,
+            .truncated_inline = false,
+        };
+    }
+
+    var blob_id: ?u64 = null;
+    if (blobs) |bs| {
+        if (bs.root_dir.len > 0) {
+            const wres = try bs.writeAtomicWithSha256(io, data, mime);
+            blob_id = wres.id;
+        }
+    }
+    const preview_slice = clampUtf8Prefix(data, inline_cap);
+    const dup = if (preview_slice.len > 0) try alloc.dupe(u8, preview_slice) else @as([]u8, &.{});
+    return .{
+        .inline_text = dup,
+        .blob_id = blob_id,
+        .sha256 = sha,
+        .sha256_hex = sha_hex,
+        .total_bytes = data.len,
+        .truncated_inline = preview_slice.len < data.len,
+    };
+}
+
+/// Resolves and SHA-256-verifies full payload bytes (`owned_transfer`) from `ref` (`borrowed_in_cb`) and optional `blobs`.
+pub fn readPayloadFromRef(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    blobs: ?*const BlobStore,
+    ref: *const OwnedPayloadRef,
+) ![]u8 {
+    if (ref.blob_id) |bid| {
+        if (blobs) |bs| {
+            if (bs.root_dir.len > 0) {
+                const bytes = try bs.readImmutable(io, alloc, bid);
+                errdefer alloc.free(bytes);
+                var actual: [32]u8 = undefined;
+                std.crypto.hash.sha2.Sha256.hash(bytes, &actual, .{});
+                if (!std.mem.eql(u8, &actual, &ref.sha256)) {
+                    return error.BlobDigestMismatch;
+                }
+                return bytes;
+            }
+        }
+        return error.BlobStoreUnavailable;
+    }
+    if (!ref.truncated_inline) {
+        var actual: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(ref.inline_text, &actual, .{});
+        if (!std.mem.eql(u8, &actual, &ref.sha256)) {
+            return error.BlobDigestMismatch;
+        }
+    }
+    return alloc.dupe(u8, ref.inline_text);
+}
+
+pub fn writePayloadRefJson(w: *std.Io.Writer, ref: *const OwnedPayloadRef) !void {
+    try w.print("{{\"sha256\":\"{s}\",\"total_bytes\":{d},\"truncated\":{},\"blob_id\":", .{
+        ref.sha256_hex[0..],
+        ref.total_bytes,
+        ref.truncated_inline,
+    });
+    if (ref.blob_id) |bid| {
+        try w.print("{d}", .{bid});
+    } else {
+        try w.writeAll("null");
+    }
+    try w.writeAll(",\"inline\":");
+    try writeJsonString(w, ref.inline_text);
+    try w.writeByte('}');
+}
+
+pub fn parsePayloadRefFromJsonValue(alloc: std.mem.Allocator, val: std.json.Value) !?OwnedPayloadRef {
+    if (val != .object) return null;
+    const obj = val.object;
+    const sha_str = if (obj.get("sha256")) |sv| switch (sv) {
+        .string => |s| s,
+        else => return null,
+    } else return null;
+    if (sha_str.len != 64) return null;
+    var sha: [32]u8 = undefined;
+    _ = std.fmt.hexToBytes(&sha, sha_str) catch return null;
+    var sha_hex: [64]u8 = undefined;
+    @memcpy(&sha_hex, sha_str[0..64]);
+
+    const total_bytes_u64 = if (obj.get("total_bytes")) |tv| parseJsonU64Value(tv) orelse 0 else 0;
+    const truncated = if (obj.get("truncated")) |trv| switch (trv) {
+        .bool => |b| b,
+        else => false,
+    } else false;
+    const blob_id: ?u64 = if (obj.get("blob_id")) |bv| switch (bv) {
+        .null => null,
+        else => parseJsonU64Value(bv),
+    } else null;
+    const inline_slice = if (obj.get("inline")) |iv| switch (iv) {
+        .string => |s| s,
+        else => "",
+    } else "";
+    const inline_owned: []u8 = if (inline_slice.len > 0) try alloc.dupe(u8, inline_slice) else &.{};
+    return .{
+        .inline_text = inline_owned,
+        .blob_id = blob_id,
+        .sha256 = sha,
+        .sha256_hex = sha_hex,
+        .total_bytes = @intCast(total_bytes_u64),
+        .truncated_inline = truncated,
+    };
+}
+
+/// Formats an isolated child WAL path (`<sessions_dir>/subagents/<child_id>.wal`).
+/// Returns `owned_transfer` slice freed by caller on `alloc`.
+pub fn formatChildWalPath(alloc: std.mem.Allocator, sessions_dir: []const u8, child_id: []const u8) ![]u8 {
+    return alloc.print("{s}/subagents/{s}.wal", .{
+        std.mem.trimEnd(u8, sessions_dir, "/"),
+        child_id,
+    });
+}
+
+/// Returns true if `wal_path` (`borrowed_in_cb`) resides inside a `subagents/` directory.
+pub fn isSubagentWalPath(wal_path: []const u8) bool {
+    const parent = std.fs.path.dirname(wal_path) orelse return false;
+    const trimmed = std.mem.trimEnd(u8, parent, "/\\");
+    return std.mem.eql(u8, std.fs.path.basename(trimmed), "subagents");
+}
+
+/// Inspects a `.session_meta` JSON payload (`borrowed_in_cb`) to determine whether the WAL belongs to a child session.
+pub fn parseSessionMetaIsChild(payload_json: []const u8) bool {
+    if (payload_json.len <= 2) return false;
+    var fba_buf: [16 * 1024]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&fba_buf);
+    const parsed = std.json.parseFromSlice(std.json.Value, fba.allocator(), payload_json, .{ .ignore_unknown_fields = true }) catch {
+        return std.mem.indexOf(u8, payload_json, "\"is_child\":true") != null;
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) return false;
+    const obj = parsed.value.object;
+    if (obj.get("is_child")) |ic| {
+        if (ic == .bool and ic.bool) return true;
+    }
+    if (obj.get("lineage")) |lin| {
+        if (lin == .object) {
+            if (lin.object.get("parent_session_id")) |pid| {
+                if (pid == .string and pid.string.len > 0) return true;
+            }
+        }
+    }
+    if (obj.get("parent_session_id")) |pid| {
+        if (pid == .string and pid.string.len > 0) return true;
+    }
+    return false;
+}
 
 pub const WalWriter = struct {
     file: std.Io.File,
@@ -1089,6 +1309,9 @@ pub fn listSessionsInDir(io: std.Io, alloc: std.mem.Allocator, dir_path: []const
     var index_dirty = loaded_idx.invalid_file;
 
     const base_dir = std.mem.trimEnd(u8, dir_path, "/");
+    if (std.mem.eql(u8, std.fs.path.basename(base_dir), "subagents")) {
+        return try list.toOwnedSlice(alloc);
+    }
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
         if (!std.mem.endsWith(u8, entry.name, ".wal")) continue;
@@ -1508,15 +1731,22 @@ fn parseWalBytesForSessionIndex(
     defer alloc.free(active_idxs);
 
     var ever_accepted_turn = false;
+    var is_child_session = false;
     var fallback_title: ?[]u8 = null;
     defer if (fallback_title) |ft| alloc.free(ft);
     for (recs.items) |rec| {
+        if (rec.kind == .session_meta and parseSessionMetaIsChild(rec.payload_json)) {
+            is_child_session = true;
+        }
         if (rec.kind == .turn_accepted) {
             ever_accepted_turn = true;
             if (fallback_title == null) {
                 fallback_title = try parseJsonStringFieldAlloc(alloc, rec.payload_json, "prompt");
             }
         }
+    }
+    if (is_child_session) {
+        ever_accepted_turn = false;
     }
 
     var active_turns: usize = 0;
@@ -2553,4 +2783,123 @@ test "WalRecordKind.outcome_unknown preserves unknown fence across replay until 
     var rep2 = try WalReader.init(wal_path).replayVerified(io, gpa, .{ .repair_torn_tail = false });
     defer rep2.deinit(gpa);
     try std.testing.expectEqual(@as(usize, 0), rep2.summary.unknown_calls.len);
+}
+
+test "v2 WAL record kinds preserve v1 compatibility, PayloadRef SHA-256, and subagents/ isolation" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const sdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "sessions" });
+    defer gpa.free(sdir);
+    const bdir = try std.fs.path.join(gpa, &.{ sdir, "blobs" });
+    defer gpa.free(bdir);
+    try std.Io.Dir.cwd().createDirPath(io, sdir);
+
+    // 1. v1 WAL compatibility alongside v2 records
+    const root_wal = try std.fs.path.join(gpa, &.{ sdir, "s_100_1_aaaa1111_1.wal" });
+    defer gpa.free(root_wal);
+    {
+        var w = try WalWriter.openExclusive(io, root_wal);
+        defer w.deinit(io);
+        // Simulate v1 record (schema_ver=1, no branch_generation/call_id required) + v2 records
+        _ = try w.appendBatchFsync(io, gpa, &.{
+            .{ .schema_ver = 1, .seq = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"v1 root prompt\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .subagent_spawned, .turn_id = 1, .step_idx = 0, .call_id = "c1", .payload_json = "{\"host_op_id\":\"0123456789abcdef0123456789abcdef\",\"child_id\":\"child_a\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .subagent_report, .turn_id = 1, .step_idx = 0, .call_id = "c1", .payload_json = "{\"child_id\":\"child_a\",\"status\":\"completed\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_end, .turn_id = 1, .step_idx = 0, .payload_json = "{\"status\":\"completed\",\"report_sha256\":\"abcd\"}" },
+        });
+    }
+
+    // 2. Child WAL under <sessions_dir>/subagents/<child_id>.wal with session_meta
+    const child_wal = try formatChildWalPath(gpa, sdir, "child_a");
+    defer gpa.free(child_wal);
+    try std.testing.expect(isSubagentWalPath(child_wal));
+    try std.testing.expect(!isSubagentWalPath(root_wal));
+    {
+        var cw = try WalWriter.openExclusive(io, child_wal);
+        defer cw.deinit(io);
+        _ = try cw.appendBatchFsync(io, gpa, &.{
+            .{ .schema_ver = 2, .seq = 0, .kind = .session_meta, .turn_id = 0, .payload_json = "{\"is_child\":true,\"lineage\":{\"session_id\":\"child_a\",\"parent_session_id\":\"root\"}}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .input_applied, .turn_id = 1, .payload_json = "{\"message_id\":\"m1\",\"mode\":\"initial\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"child objective\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_end, .turn_id = 1, .payload_json = "{\"status\":\"completed\"}" },
+        });
+    }
+
+    // 3. Even a misplaced child WAL directly inside sessions/ is excluded by session_meta check
+    const misplaced_child = try std.fs.path.join(gpa, &.{ sdir, "s_101_1_bbbb2222_2.wal" });
+    defer gpa.free(misplaced_child);
+    {
+        var mw = try WalWriter.openExclusive(io, misplaced_child);
+        defer mw.deinit(io);
+        _ = try mw.appendBatchFsync(io, gpa, &.{
+            .{ .schema_ver = 2, .seq = 0, .kind = .session_meta, .turn_id = 0, .payload_json = "{\"is_child\":true}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"should never list\"}" },
+        });
+    }
+
+    var rep = try WalReader.init(root_wal).replayVerified(io, gpa, .{ .repair_torn_tail = false });
+    defer rep.deinit(gpa);
+    try std.testing.expectEqual(WalHealth.healthy, rep.health);
+    try std.testing.expectEqual(@as(usize, 4), rep.records.len);
+    try std.testing.expectEqual(@as(u16, 1), rep.records[0].schema_ver);
+    try std.testing.expectEqual(@as(u16, 2), rep.records[1].schema_ver);
+    try std.testing.expectEqual(WalRecordKind.subagent_spawned, rep.records[1].kind);
+    try std.testing.expectEqual(WalRecordKind.subagent_report, rep.records[2].kind);
+
+    var crep = try WalReader.init(child_wal).replayVerified(io, gpa, .{ .repair_torn_tail = false });
+    defer crep.deinit(gpa);
+    try std.testing.expectEqual(WalHealth.healthy, crep.health);
+    try std.testing.expectEqual(WalRecordKind.session_meta, crep.records[0].kind);
+    try std.testing.expectEqual(WalRecordKind.input_applied, crep.records[1].kind);
+    try std.testing.expect(parseSessionMetaIsChild(crep.records[0].payload_json));
+
+    // listSessionsInDir must ONLY return root_wal (never subagents/ and never misplaced child WAL)
+    const listed = try listSessionsInDir(io, gpa, sdir);
+    defer freeSessionSummaries(gpa, listed);
+    try std.testing.expectEqual(@as(usize, 1), listed.len);
+    try std.testing.expectEqualStrings("s_100_1_aaaa1111_1", listed[0].id);
+
+    const sub_dir = try std.fs.path.join(gpa, &.{ sdir, "subagents" });
+    defer gpa.free(sub_dir);
+    const listed_sub = try listSessionsInDir(io, gpa, sub_dir);
+    defer freeSessionSummaries(gpa, listed_sub);
+    try std.testing.expectEqual(@as(usize, 0), listed_sub.len);
+
+    // 4. PayloadRef inline-vs-BlobStore + SHA-256 verification
+    var bs = BlobStore.init(bdir);
+    var small_ref = try storePayloadWithRef(io, gpa, &bs, "hello small", 4096, "text/plain");
+    defer small_ref.deinit(gpa);
+    try std.testing.expect(small_ref.blob_id == null);
+    try std.testing.expect(!small_ref.truncated_inline);
+    const small_read = try readPayloadFromRef(io, gpa, &bs, &small_ref);
+    defer gpa.free(small_read);
+    try std.testing.expectEqualStrings("hello small", small_read);
+
+    const big_data = try gpa.alloc(u8, 6000);
+    defer gpa.free(big_data);
+    @memset(big_data, 'Z');
+    var big_ref = try storePayloadWithRef(io, gpa, &bs, big_data, 4096, "application/json");
+    defer big_ref.deinit(gpa);
+    try std.testing.expect(big_ref.blob_id != null);
+    try std.testing.expect(big_ref.truncated_inline);
+    try std.testing.expectEqual(@as(usize, 4096), big_ref.inline_text.len);
+
+    // Roundtrip JSON serialization + BlobStore read + SHA-256 verification
+    var ref_w: std.Io.Writer.Allocating = .init(gpa);
+    defer ref_w.deinit();
+    try writePayloadRefJson(&ref_w.writer, &big_ref);
+    const parsed_json = try std.json.parseFromSlice(std.json.Value, gpa, ref_w.written(), .{});
+    defer parsed_json.deinit();
+    var parsed_ref = (try parsePayloadRefFromJsonValue(gpa, parsed_json.value)).?;
+    defer parsed_ref.deinit(gpa);
+    const big_read = try readPayloadFromRef(io, gpa, &bs, &parsed_ref);
+    defer gpa.free(big_read);
+    try std.testing.expectEqualStrings(big_data, big_read);
+
+    // Digest tampering must fail with BlobDigestMismatch
+    parsed_ref.sha256[0] ^= 0xff;
+    try std.testing.expectError(error.BlobDigestMismatch, readPayloadFromRef(io, gpa, &bs, &parsed_ref));
 }
