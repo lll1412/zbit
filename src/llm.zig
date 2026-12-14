@@ -257,6 +257,10 @@ pub const StreamOptions = struct {
     inference_gate: ?*InferenceGate = null,
     /// Optional per-attempt wall-clock timeout override in ms (0 uses `pool.caps.attempt_timeout_ms`).
     attempt_timeout_ms: u32 = 0,
+    /// borrowed_in_cb: optional pre-attempt admission hook invoked before each HTTP attempt (attempt_idx 0..N).
+    before_attempt: ?*const fn (ctx: *anyopaque, attempt_idx: usize) anyerror!void = null,
+    /// borrowed_in_cb: context pointer passed to `before_attempt`.
+    before_attempt_ctx: ?*anyopaque = null,
     err_detail: ?*[]u8 = null,
 };
 
@@ -309,6 +313,10 @@ pub fn streamChat(
 
     while (attempt_idx < max_attempts) : (attempt_idx += 1) {
         if (watch.isCancelled()) return error.Interrupted;
+        if (req_parts.opts.before_attempt) |ba| {
+            const ba_ctx = req_parts.opts.before_attempt_ctx orelse ctx;
+            try ba(ba_ctx, attempt_idx);
+        }
         const cur_attempt_id = attempt_id + attempt_idx;
         const outcome = try runSingleStreamAttempt(
             io,
@@ -426,13 +434,35 @@ fn runSingleStreamAttempt(
         if (watch.signal) |sig| sig.detachSocket(io, sock_fd);
     };
 
-    request.sendBodyComplete(payload) catch |err| {
-        if (watch.isCancelled()) return error.Interrupted;
-        if (isRetryableTransportError(err) and attempt_idx + 1 < max_attempts) {
+    const send_wait_ms = remainingAttemptTimeoutMs(pool.caps.first_byte_timeout_ms, attempt_cap_ms, attempt_start_ms, io) orelse {
+        if (attempt_idx + 1 < max_attempts) {
             return .{ .retry = .{ .delay_ms = computeRetryDelayMs(req_parts.opts.retry, attempt_idx, null) } };
         }
-        return err;
+        return error.ConnectionTimedOut;
     };
+    {
+        var send_guard: net.SocketDeadlineGuard = .{
+            .io = io,
+            .sock_fd = sock_fd,
+            .timeout_ms = send_wait_ms,
+            .watch = watch,
+        };
+        send_guard.begin();
+        defer send_guard.end();
+        request.sendBodyComplete(payload) catch |err| {
+            if (watch.isCancelled()) return error.Interrupted;
+            if (send_guard.didTimeOut()) {
+                if (attempt_idx + 1 < max_attempts) {
+                    return .{ .retry = .{ .delay_ms = computeRetryDelayMs(req_parts.opts.retry, attempt_idx, null) } };
+                }
+                return error.ConnectionTimedOut;
+            }
+            if (isRetryableTransportError(err) and attempt_idx + 1 < max_attempts) {
+                return .{ .retry = .{ .delay_ms = computeRetryDelayMs(req_parts.opts.retry, attempt_idx, null) } };
+            }
+            return err;
+        };
+    }
 
     if (sock_fd >= 0) {
         const wait_ms = remainingAttemptTimeoutMs(pool.caps.first_byte_timeout_ms, attempt_cap_ms, attempt_start_ms, io) orelse {
@@ -802,13 +832,33 @@ pub fn fetchModelsWithOptions(
 
         const sock_fd: std.posix.fd_t = if (request.connection) |conn| conn.stream_reader.stream.socket.handle else -1;
 
-        request.sendBodiless() catch |err| {
-            if (isRetryableTransportError(err) and attempt_idx + 1 < max_attempts) {
-                try sleepCancelable(io, computeRetryDelayMs(.{}, attempt_idx, null), opts.cancel_flag);
-                continue;
-            }
-            return err;
-        };
+        const send_rem_ms = remainingFetchTimeoutMs(io, start_ms, eff_timeout_ms, eff_timeout_ms) orelse
+            return error.ConnectionTimedOut;
+        {
+            var send_guard: net.SocketDeadlineGuard = .{
+                .io = io,
+                .sock_fd = sock_fd,
+                .timeout_ms = send_rem_ms,
+                .watch = .{ .cancel_flag = opts.cancel_flag },
+            };
+            send_guard.begin();
+            defer send_guard.end();
+            request.sendBodiless() catch |err| {
+                if (isCancelRequested(opts.cancel_flag)) return error.Interrupted;
+                if (send_guard.didTimeOut()) {
+                    if (attempt_idx + 1 < max_attempts and remainingFetchTimeoutMs(io, start_ms, eff_timeout_ms, eff_timeout_ms) != null) {
+                        try sleepCancelable(io, computeRetryDelayMs(.{}, attempt_idx, null), opts.cancel_flag);
+                        continue;
+                    }
+                    return error.ConnectionTimedOut;
+                }
+                if (isRetryableTransportError(err) and attempt_idx + 1 < max_attempts) {
+                    try sleepCancelable(io, computeRetryDelayMs(.{}, attempt_idx, null), opts.cancel_flag);
+                    continue;
+                }
+                return err;
+            };
+        }
 
         const head_rem_ms = remainingFetchTimeoutMs(io, start_ms, eff_timeout_ms, pool.caps.first_byte_timeout_ms) orelse
             return error.ConnectionTimedOut;
@@ -2448,4 +2498,80 @@ test "streamChat and fetchModelsWithOptions bound partial-header stalls and rele
 
     mock.stop.store(true, .release);
     try grp.await(io);
+}
+
+test "streamChat bounds blocking request body uploads with attempt_timeout_ms" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const StallReadServer = struct {
+        io: std.Io,
+        server: std.Io.net.Server,
+        stop: std.atomic.Value(bool) = .init(false),
+
+        fn run(s: *@This()) void {
+            const stream = s.server.accept(s.io) catch return;
+            defer stream.close(s.io);
+            // Accept connection and intentionally do NOT drain socket so a large request upload stalls
+            var n: usize = 0;
+            while (!s.stop.load(.acquire) and n < 500) : (n += 1) {
+                s.io.sleep(.fromMilliseconds(10), .awake) catch {};
+            }
+        }
+    };
+
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var srv = try addr.listen(io, .{ .reuse_address = true });
+    defer srv.deinit(io);
+    const endpoint = try gpa.print("http://127.0.0.1:{d}/v1", .{srv.socket.address.getPort()});
+    defer gpa.free(endpoint);
+
+    var mock: StallReadServer = .{ .io = io, .server = srv };
+    var grp: std.Io.Group = .init;
+    try grp.concurrent(io, StallReadServer.run, .{&mock});
+
+    var pool = try initConnPoolWithCaps(gpa, io, .{ .first_byte_timeout_ms = 5_000, .read_idle_timeout_ms = 5_000 });
+    defer pool.deinit();
+    var gate = InferenceGate.init(1);
+    var arena_inst: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_inst.deinit();
+    var frame_buf: [16 * 1024]u8 = undefined;
+
+    // 8 MiB payload exceeds kernel loopback send buffer so sendBodyComplete blocks unless guarded
+    const big_prompt = try gpa.alloc(u8, 8 * 1024 * 1024);
+    defer gpa.free(big_prompt);
+    @memset(big_prompt, 'a');
+
+    const NoopCb = struct {
+        fn onDelta(_: *anyopaque, _: Delta) !void {}
+    };
+    var dummy: u8 = 0;
+    const t0 = nowMs(io);
+    const res = streamChat(
+        io,
+        &pool,
+        arena_inst.allocator(),
+        &frame_buf,
+        .{
+            .endpoint_url = endpoint,
+            .header_json = "{\"model\":\"m\",\"messages\":[",
+            .parts = &.{.{ .escaped_text = big_prompt }},
+            .tail_json = ",\"stream\":true}",
+            .opts = .{
+                .inference_gate = &gate,
+                .attempt_timeout_ms = 80,
+                .retry = .{ .max_retries = 0 },
+            },
+        },
+        1,
+        NoopCb.onDelta,
+        &dummy,
+    );
+    const elapsed = nowMs(io) - t0;
+    mock.stop.store(true, .release);
+    try grp.await(io);
+
+    try std.testing.expectError(error.ConnectionTimedOut, res);
+    try std.testing.expect(elapsed < 2_000);
+    try std.testing.expectEqual(@as(u32, 0), gate.activeCount(io));
 }
