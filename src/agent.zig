@@ -1426,7 +1426,7 @@ pub const Session = struct {
         var budget_res_opt = try tryReserveSharedBudget(self, est_compact_tokens);
         defer releaseSharedBudgetUnused(self, &budget_res_opt);
 
-        const stats = try llm.streamChat(
+        const stats = llm.streamChat(
             self.io,
             activePool(self),
             l2,
@@ -1451,7 +1451,14 @@ pub const Session = struct {
             attempt_id,
             CompactCollector.onDelta,
             &collector,
-        );
+        ) catch |err| {
+            if (collector.total_observed_output_bytes > 0) {
+                const est_p: u64 = @as(u64, estimateTokens(sys_prompt)) + @as(u64, estimateTokens(user_payload));
+                const est_o: u64 = @max(@as(u64, 1), @as(u64, (collector.total_observed_output_bytes + 3) / 4));
+                settleSharedBudget(self, &budget_res_opt, est_p + est_o);
+            }
+            return err;
+        };
 
         const actual_prompt = if (stats.usage.prompt_tokens > 0)
             stats.usage.prompt_tokens
@@ -4120,8 +4127,9 @@ fn stageWalHydrationFromRecords(
                 const kept_tok: u32 = @intCast(@min(kept_tok_raw, std.math.maxInt(u32)));
                 staged.compaction_count = @max(staged.compaction_count, @as(u32, @intCast(@min(cseq, std.math.maxInt(u32)))));
 
-                if (blob_id > 0 and self.blobs.root_dir.len > 0) {
-                    if (self.blobs.readImmutable(self.io, l0, blob_id) catch null) |handoff| {
+                const blobs = activeBlobs(self);
+                if (blob_id > 0 and blobs.root_dir.len > 0) {
+                    if (blobs.readImmutable(self.io, l0, blob_id) catch null) |handoff| {
                         var new_history: std.ArrayList(HistoryEntry) = .empty;
                         var owns_handoff = true;
                         errdefer {
@@ -7330,6 +7338,11 @@ fn runModelStep(
         StepCollector.onDelta,
         step_ctx,
     ) catch |err| {
+        if (step_ctx.total_observed_output_bytes > 0) {
+            const est_p: u64 = @as(u64, self.estimateTotalTokens());
+            const est_o: u64 = @max(@as(u64, 1), @as(u64, (step_ctx.total_observed_output_bytes + 3) / 4));
+            settleSharedBudget(self, &budget_res_opt, est_p + est_o);
+        }
         if (err == error.Interrupted) {
             traceEmitLlmRequest(self, l2, turn_id, step_idx, attempt_id, cfg_snap, null, false, "interrupted");
             return .{ .stopped = .{
@@ -9110,6 +9123,7 @@ const StepCollector = struct {
     l2: std.mem.Allocator,
     text: std.ArrayList(u8) = .empty,
     reasoning_bytes: usize = 0,
+    total_observed_output_bytes: usize = 0,
     calls: std.ArrayList(CollectedCall) = .empty,
 
     fn init(session: *Session, l2: std.mem.Allocator) StepCollector {
@@ -9120,14 +9134,17 @@ const StepCollector = struct {
         const self: *StepCollector = @ptrCast(@alignCast(ctx));
         switch (delta) {
             .text => |t| {
+                self.total_observed_output_bytes += t.len;
                 try self.text.appendSlice(self.l2, t);
                 try emitEvent(self.session, .{ .text_delta = t });
             },
             .reasoning => |r| {
+                self.total_observed_output_bytes += r.len;
                 self.reasoning_bytes += r.len;
                 try emitEvent(self.session, .{ .reasoning_delta = r });
             },
             .tool_begin => |tb| {
+                self.total_observed_output_bytes += tb.id.len + tb.name.len;
                 try self.calls.append(self.l2, .{
                     .index = tb.index,
                     .id = try self.l2.dupe(u8, tb.id),
@@ -9135,6 +9152,7 @@ const StepCollector = struct {
                 });
             },
             .tool_args => |ta| {
+                self.total_observed_output_bytes += ta.chunk.len;
                 for (self.calls.items) |*tc| {
                     if (tc.index == ta.index) {
                         try tc.args.appendSlice(self.l2, ta.chunk);
@@ -9161,6 +9179,7 @@ const CompactCollector = struct {
     l2: std.mem.Allocator,
     text: std.ArrayList(u8) = .empty,
     tool_call_count: usize = 0,
+    total_observed_output_bytes: usize = 0,
 
     fn init(l2: std.mem.Allocator) CompactCollector {
         return .{ .l2 = l2 };
@@ -9169,8 +9188,20 @@ const CompactCollector = struct {
     fn onDelta(ctx: *anyopaque, delta: llm.Delta) !void {
         const self: *CompactCollector = @ptrCast(@alignCast(ctx));
         switch (delta) {
-            .text => |t| try self.text.appendSlice(self.l2, t),
-            .tool_begin => self.tool_call_count += 1,
+            .text => |t| {
+                self.total_observed_output_bytes += t.len;
+                try self.text.appendSlice(self.l2, t);
+            },
+            .reasoning => |r| {
+                self.total_observed_output_bytes += r.len;
+            },
+            .tool_begin => |tb| {
+                self.total_observed_output_bytes += tb.id.len + tb.name.len;
+                self.tool_call_count += 1;
+            },
+            .tool_args => |ta| {
+                self.total_observed_output_bytes += ta.chunk.len;
+            },
             else => {},
         }
     }
@@ -15949,4 +15980,160 @@ test "PR1 compactSessionLocked passes CancelWatch into saturated InferenceGate" 
     }, &ext, &reg);
     try entry_b.session.appendUserMessage("old user message");
     try std.testing.expectError(error.BudgetTokensExceeded, entry_b.session.compactSession("focus"));
+}
+
+test "PR1 shared blob compaction replay and partial-stream interrupt budget settlement" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_rel = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(tmp_rel);
+    const tmp_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, tmp_rel, gpa);
+    defer gpa.free(tmp_abs);
+
+    const shared_blobs_dir = try std.fs.path.join(gpa, &.{ tmp_abs, "shared_blobs" });
+    defer gpa.free(shared_blobs_dir);
+    const wal_path = try std.fs.path.join(gpa, &.{ tmp_abs, "shared_compact.wal" });
+    defer gpa.free(wal_path);
+    const replay_wal = try std.fs.path.join(gpa, &.{ tmp_abs, "replay_scratch.wal" });
+    defer gpa.free(replay_wal);
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    const mgr = try SessionManager.create(&allocs, io, .{
+        .blob_dir = shared_blobs_dir,
+        .budget_limit_tokens = 100_000,
+    });
+    defer mgr.deinit();
+
+    var ext = try ext_mod.ExtManager.load(gpa, io, tmp_abs, .{});
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    // 1. Write compaction_checkpoint into SharedResources.blobs() (Session cfg.blob_dir is empty)
+    // and verify replay via switchToWal hydrates the compaction summary from activeBlobs(self).
+    {
+        const s1 = try Session.create(&allocs, io, .{
+            .wal_path = wal_path,
+            .cwd = tmp_abs,
+            .shared_resources = &mgr.shared,
+        }, &ext, &reg);
+        defer s1.deinit();
+        try s1.appendUserMessage("earlier topic to compact");
+        try s1.appendUserMessage("latest topic to keep");
+
+        const raw_summary =
+            "<analysis>checked</analysis>\n" ++
+            "<summary>\n" ++
+            "## 1. Primary Request and Intent: test shared blob\n" ++
+            "## 2. Key Technical Concepts: BlobStore\n" ++
+            "## 3. Files and Code Sections: src/agent.zig\n" ++
+            "## 4. Errors and Fixes: none\n" ++
+            "## 5. Problem Solving: verified\n" ++
+            "## 6. All User Messages: earlier topic\n" ++
+            "## 7. Pending Tasks: none\n" ++
+            "## 8. Current Work: replay\n" ++
+            "## 9. Optional Next Step: finish\n" ++
+            "</summary>";
+        const cres = try s1.applyCompactionResponse(raw_summary, .stop, 0, .initial);
+        try std.testing.expect(cres.applied);
+        try std.testing.expect(cres.blob_id != null);
+    }
+
+    {
+        const entry_r = try mgr.createRootSession("compact_replay", .{
+            .wal_path = replay_wal,
+            .cwd = tmp_abs,
+        }, &ext, &reg);
+        try entry_r.session.switchToWal(wal_path);
+        try std.testing.expectEqual(@as(u32, 1), entry_r.session.compaction_count);
+        var saw_handoff = false;
+        for (entry_r.session.history.items) |h| {
+            if (std.mem.indexOf(u8, h.content, "test shared blob") != null) saw_handoff = true;
+        }
+        try std.testing.expect(saw_handoff);
+    }
+
+    // 2. Partial-stream interruption must settle consumed tokens instead of refunding 100%.
+    const PartialStreamServer = struct {
+        io: std.Io,
+        gpa: std.mem.Allocator,
+        server: std.Io.net.Server,
+
+        fn serveTask(s: *@This()) void {
+            s.serve() catch {};
+        }
+
+        fn serve(s: *@This()) !void {
+            const stream = try s.server.accept(s.io);
+            defer stream.close(s.io);
+            var rbuf: [4096]u8 = undefined;
+            var r = stream.reader(s.io, &rbuf);
+            var wbuf: [4096]u8 = undefined;
+            var w = stream.writer(s.io, &wbuf);
+            var clen: usize = 0;
+            while (try r.interface.takeDelimiter('\n')) |raw| {
+                const line = std.mem.trimEnd(u8, raw, "\r");
+                if (line.len == 0) break;
+                if (std.ascii.startsWithIgnoreCase(line, "Content-Length:")) {
+                    clen = std.fmt.parseInt(usize, std.mem.trim(u8, line["Content-Length:".len..], " \t"), 10) catch 0;
+                }
+            }
+            if (clen > 0) {
+                const body = try s.gpa.alloc(u8, clen);
+                defer s.gpa.free(body);
+                _ = try r.interface.readSliceAll(body);
+            }
+            const head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            const chunk = "data: {\"choices\":[{\"delta\":{\"content\":\"paid_tokens_here\"}}]}\n\n";
+            try w.interface.writeAll(head);
+            try w.interface.print("{x}\r\n{s}\r\n", .{ chunk.len, chunk });
+            try w.interface.flush();
+            var drain: [16]u8 = undefined;
+            _ = r.interface.readSliceShort(&drain) catch {};
+        }
+    };
+
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var srv = try addr.listen(io, .{ .reuse_address = true });
+    defer srv.deinit(io);
+    const ep = try gpa.print("http://127.0.0.1:{d}/v1", .{srv.socket.address.getPort()});
+    defer gpa.free(ep);
+
+    var mock: PartialStreamServer = .{ .io = io, .gpa = gpa, .server = srv };
+    var srv_grp: std.Io.Group = .init;
+    try srv_grp.concurrent(io, PartialStreamServer.serveTask, .{&mock});
+
+    const before_rem = mgr.shared.budget.remaining(io);
+    const entry_p = try mgr.createRootSession("partial_budget", .{
+        .cwd = tmp_abs,
+        .endpoint_url = ep,
+        .model = "mock-model",
+    }, &ext, &reg);
+    try entry_p.session.pushCommand(.{ .send_turn = .{ .client_op_id = "op_ps", .prompt = "stream" } });
+
+    var run_grp: std.Io.Group = .init;
+    try run_grp.concurrent(io, struct {
+        fn go(s: *Session) void {
+            s.run() catch {};
+        }
+    }.go, .{entry_p.session});
+
+    var stop_pump: std.atomic.Value(bool) = .init(false);
+    while (try entry_p.session.waitEvent(&stop_pump)) |ev| {
+        defer entry_p.session.freeEvent(ev);
+        if (ev.payload == .text_delta) {
+            try entry_p.session.pushCommand(.interrupt);
+            try entry_p.session.pushCommand(.close);
+            break;
+        }
+        if (ev.payload == .done) break;
+    }
+    try run_grp.await(io);
+    try srv_grp.await(io);
+
+    try std.testing.expect(mgr.shared.budget.remaining(io) < before_rem);
+    try std.testing.expect(mgr.shared.budget.spent_tokens > 0);
 }
