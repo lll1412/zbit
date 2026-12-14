@@ -6,11 +6,11 @@
 - **部分实现**表示已有可用子集或底层组件，单独列出尚缺的用户流程。
 - **规划**表示已有设计，当前没有完整入口。开发分支、协议预留和历史压测结果均不充当交付证据。
 
-## 使用限制
+## 会话与配置边界
 
-- 恢复前核对路径。当前 `session resume` 把参数当文件路径，传入普通文本可能触发误截断。按 ID 恢复应使用 `--resume <ID>`。只有新建的无头 `run --no-save` 在这里声明不落盘，续聊和交互终端不作此保证。
-- CLI 发现模型时可能查询已停用的提供商。模型原始 ID 以提供商 ID 和斜线开头时，CLI 可能重复剥去前缀。建议通过 TUI 选择并核实目标模型。
-- 同一 RPC 进程切换会话时，新会话的消息列表为空，但从头订阅时仍可回放上个会话的事件。客户端操作 ID、扩展状态与任务也可能跨会话保留。不同会话需要隔离时使用独立进程。
+- `session resume` 支持列表中的 ID 和已有日志路径。`session inspect` 只读。非空文件必须有完整有效记录，才能修复末尾残缺的记录。新建无头会话支持 `run --no-save`，交互和续聊时会拒绝该选项。
+- 自动发现跳过停用的提供商。`model list` 和 `model refresh` 显式指定停用项也会拒绝。`provider test` 保留主动探测入口。指定 `--provider` 时，只去掉一次与该服务匹配的前缀，其余斜杠和前缀保留。
+- 等待 `done` 且当前会话及其子会话的后台任务全部结束后再切换。切换成功会清除临时状态、已完成任务、订阅和重试结果。客户端应重新同步历史并建立新订阅。回放和去重限制见 [RPC 说明](../README.md#rpc-session-boundaries)。
 
 ## 已实现
 
@@ -33,7 +33,7 @@
 | 持久化与恢复 | `session list/inspect/resume`、`--continue`、`--resume`。WAL 独占锁、损坏检测、Blob 与分页历史。结果未知的工具调用需对账。 | [存储](../src/store.zig) 的 `FlockGuard`、`sessions_index.json`，[会话](../src/agent.zig) 的 `Durable outcome_unknown`，[状态机测试](../test/dst_suite.zig) 的 `DST-1` 至 `DST-3` |
 | 回退 | TUI `/fork` 与 `/rewind` 共用 `session/rewind`。可预览范围、回退对话或恢复有快照的文件。无法撤销一般外部命令的副作用。 | [RPC](../src/serve.zig) 的 `RPC session/turns`，[会话](../src/agent.zig) 的 `rewindToTurnWithFiles`，[面板](../src/tui/chrome_tests.zig) 的 `workbench: scope` |
 | 上下文管理 | 观测裁剪、自动或手动 `/compact`、压缩后重注、循环检测和预算控制。 | [会话](../src/agent.zig) 的 `Stage A`、`Stage B`、`LoopGuard`，[压缩回放](../test/golden_suite.zig) 的 `Compaction Probe Eval` 和负控 |
-| 文件与任务 | 完整档提供 `read`、`write`、`edit`、`find`、`grep`、`todo`、`ask_user_question`、`bash`、`job`。最小档只注册最后两项。 | [工具](../src/tools.zig) 的 `Registry.init`、`STALE_FILE`、`CancelScope epoch`，[会话](../src/agent.zig) 的 `headless interactive_mode` |
+| 文件与任务 | 完整档提供 `read`、`write`、`edit`、`find`、`grep`、`todo`、`ask_user_question`、`bash`、`job`。普通根会话默认另有 `task`、`send_input`、`wait_agent`，最小档只注册 `bash` 和 `job`。 | [工具](../src/tools.zig) 的 `Registry.init`、`STALE_FILE`、`CancelScope epoch`，[会话](../src/agent.zig) 的 `headless interactive_mode` |
 | 审批与隔离 | 分开设置 `permission_mode` 和 `sandbox.enforcement`。受限命令支持 Linux Landlock、macOS Seatbelt。可用性依赖宿主环境。 | [策略](../src/agent.zig) 的 `permission_mode x sandbox.enforcement`，[宿主测试](../test/sandbox_e2e.py) |
 | 工作区上下文 | 加载 `AGENTS.md`、只读 `MEMORY.md` 索引、按需技能、自定义命令和规则钩子。 | [扩展](../src/ext.zig) 的 `loadProjectContext`、`loadMemoryIndex`、`SKILL.md scanner` 和 `Commands loader` |
 | MCP 本地客户端 | 默认关闭。启用后读取用户级受信任注册表，支持 `2025-11-25` stdio 的工具发现、清单缓存、调用、状态与刷新。 | [注册表与协议](../src/ext.zig) 的 `McpProtocolAdapter`，[运行时](../src/agent.zig) 的 `MCP runtime E2E`，[测试服务](../test/mcp_fake_server.py) |
@@ -51,9 +51,9 @@
 
 | 方向 | 主线边界 | 补齐条件 |
 |---|---|---|
-| 子代理 · 部分实现 | [角色定义](../src/ext.zig) 支持 `agents/*.md` 和内置只读 `explore`。[会话](../src/agent.zig) 有 `SessionManager`、共享资源、独立工作目录、预算与中断机制，[推理](../src/llm.zig) 有 FIFO `InferenceGate`。可查 `AgentDef` 和 `PR1` 测试。 | 工具委派、日志恢复、RPC 和 TUI 需在同一可执行文件联调。 |
+| 子代理 · 部分实现 | [角色定义](../src/ext.zig) 支持 `agents/*.md` 和内置只读 `explore`。[会话](../src/agent.zig) 支持前后台委派、追加入队、等待回执、独立日志、共享预算和级联中断。可查 `PR2` 测试。 | 跨会话 RPC、崩溃后的会话树恢复和 TUI 仍需联调。 |
 | MCP 与扩展 · 部分实现 | `2026-07-28` 适配器只预留接口。规则钩子与自定义斜杠命令可用。 | 分别验收新版协议、sampling、Apps、`command` 与 `mcp` 钩子、插件包管理。详见 [MCP 设计](SANDBOX_MCP_DESIGN.md)。 |
-| 独立会话分叉 · 规划 | 现有回退改变当前会话的分支代际。CLI 的 `--fork` 未提供可依赖的独立副本语义。 | 验证新旧会话独立写入、锁与恢复后再开放 `session fork`。 |
+| 独立会话分叉 · 规划 | 现有回退改变当前会话的分支代际。CLI 拒绝 `--fork`，避免误写原日志。 | 验证新旧会话独立写入、锁与恢复后再开放 `session fork`。 |
 | 常驻服务与多端 · 规划 | 已有本地 RPC、角色检查和历史追赶。 | 还需常驻宿主、`session attach`、多客户端重连、远程鉴权与 ACP。见 [协议设计](DESIGN.md) §3.8。 |
 | 其他规划 | 当前无独立 `session export`、`/rename`、`/export` 或 `/trust` 入口。工具变更可查看差异。 | 独立 `/diff`、持久 shell、行首 `!cmd` 与 inline 终端模式仍属设计范围。 |
 

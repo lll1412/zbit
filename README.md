@@ -53,7 +53,15 @@ Providers are stored in `~/.config/zbit/config.json` (`"provider"`, `"providers"
 
 ### Session recovery
 
-Use `zbit --resume <ID>` with an ID from `zbit session list`. For the `zbit session resume` subcommand, supply an existing ZBIT WAL path only. Never pass an unrelated file to recovery. The current reader can truncate an incomplete last record. `--fork` and `--no-save` do not protect the original log when resuming. Use `zbit run --no-save` for a fresh disposable turn.
+Use an ID from `zbit session list` with `zbit --resume <ID>` or `zbit session resume <ID> -p "continue here"`. The subcommand also accepts a WAL path. Use `session inspect <PATH> --json` for a read-only check. Recovery only repairs a torn final record after a verified prefix. It rejects a nonempty file without a complete valid record. Child logs cannot be resumed as root sessions, even if moved.
+
+Use `zbit run --no-save` for a fresh disposable turn. Using `--no-save` interactively or with `--resume` or `--continue` is rejected before inference. The CLI rejects `--fork` until independent session copies are supported. In the TUI, `/fork` and `/rewind` open the same rewind workflow.
+
+### RPC session boundaries
+
+Wait for `done` before switching. Finish or stop active background jobs and delegated work, including work in child sessions. Successful `session/new` and `session/resume` invalidate previous subscriptions and clear transient state, completed jobs and retry receipts. Refresh the transcript and subscribe again. A failed switch keeps the active session.
+
+Event replay and retry responses each retain at most 4,096 entries or 8 MiB of payload. For an expired event cursor (`-32010`), call `initialize`, refresh `session/messages` and resubscribe from `snapshot_at_seq`. Use unique `client_op_id` values. An expired response or an exhausted 65,536-ID session budget returns `-32012`. Check the result before sending another request. The limits apply to transient RPC data. The conversation remains in its WAL.
 
 ## Architecture (`src/`)
 

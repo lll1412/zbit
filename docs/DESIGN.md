@@ -695,6 +695,14 @@ flowchart LR
 
 **原子快照切点与持续 `catching_up`（V3-Model 3）**：每个会话事件带单调递增 `seq`。重连时 `session/subscribe {from_seq}` 在同一个会话状态锁内原子取得 **`{ snapshot_at_seq: H, current_state, pending_approvals }`** 并登记从 `H+1` 起的新事件订阅。客户端先校验游标并用 `H` 快照同步待决审批；若 `from_seq < H`，进入 **`catching_up` 分页追赶态**（受队列上限 `Q` 约束），**必须连续分页追平到当前最新 `seq` 才允许切回 `online`**，绝不会滞留在 `seq < core_seq` 却被标为 `online` 从而永久漏掉尾事件。
 
+#### 当前本地 RPC 的会话边界
+
+- `session/new` 与 `session/resume` 仅在无排队命令、无执行中命令、无活跃后台任务时切换。成功后废弃旧订阅、临时状态、操作回执及已结束任务。任务和订阅编号不复用。收到 `done` 时，对应命令已释放轮次状态锁。
+- `SubscriptionHub` 的事件回放与操作结果各有 4,096 项和 8 MiB 两个上限。任一上限触发时按插入顺序回收。旧游标无法补齐时返回 `-32010`。客户端重新调用 `initialize`、读取会话历史，并以 `snapshot_at_seq` 重新订阅。
+- 操作结果回收后保留 ID 摘要，命中时拒绝重复执行。每个会话最多记录 65,536 个操作 ID。过期重试和用尽额度后的新 ID 返回 `-32012`。此时先核实执行结果，切勿换 ID 盲目重发。该机制只针对当前会话在进程内保留的操作。
+- 审批决定与它的事件序号一起记录。重复响应复用第一次决定，备注或事件分配失败时保持待决。普通回退和分支恢复先准备历史与段存储，再追加日志，最后提交内存状态。文件恢复仍按单个文件保证原子替换。
+- 长驻 RPC 和交互终端在默认分配器为 `smp_allocator` 时采用 `SafeAllocator`，使跨线程传递的消息按内存桶回收。单次无头命令保持进程默认分配器。
+
 #### 多前端场景的性能约束
 
 1. **前端慢不能拖慢 Agent**：每个订阅者有独立发送队列，队满不阻塞核心，标记为 `lagged` 后由客户端按 `catching_up` 追平。
@@ -792,7 +800,7 @@ flowchart LR
 | `1` | 通用运行时/上游 HTTP 异常 | 检查 `stderr` 错误细节并按需重试 |
 | `2` | CLI 参数语法或配置校验失败 | 修正命令行标志或配置文件 |
 | `70` | WAL 中段 CRC 损坏停机（`-32009`） | 人工从前序健康点执行 `/rewind` 分叉恢复 |
-| `75` | 会话被同机另一进程 `flock` 锁定（`-32008`） | 等待持锁会话退出，或另启新会话。`--fork` 不提供独立会话副本。 |
+| `75` | 会话被同机另一进程 `flock` 锁定（`-32008`） | 等待持锁会话退出，或另启新会话。CLI 会拒绝尚未实现的 `--fork` 选项。 |
 | `77` | 策略或非交互审批拒绝（`-32003`） | 传入 `--permission-mode auto|full-access` 或 `--dangerously-bypass-approvals` |
 | `78` | 存在 `outcome_unknown` 待人工对账（`-32005`） | 核对外部状态后调用 `outcome/reconcile` |
 | `79` | 触发 `--max-turns` 或 `--max-budget-tokens` 预算上限 | 按需调高配额或续跑 |
@@ -1116,7 +1124,7 @@ sequenceDiagram
 | 维度 | 已有入口与组件 | 待接入或扩展 |
 |---|---|---|
 | **CLI 与入口** | Tier 0：`zbit [PROMPT]`（同进程 `UnixSocketPair` TUI）、`zbit run [PROMPT\|-]` / `-p --json --no-save`；Tier 1：`zbit provider [list\|add\|set\|remove\|default\|test]`、`zbit model [list\|use\|refresh]`、`zbit session [list\|inspect\|resume]`、`zbit config [show\|get\|set\|unset\|list\|explain\|path]`、`zbit ext [list\|inspect\|reload]`、`zbit rpc`、`zbit doctor`、`zbit version` (`-v`)、`zbit update [TAG]` (`-u`)、正交标志与退出码表 | `zbit session fork\|attach\|export`、`zbit config profile`、`zbit auth token`、`zbit ext plugin`、`zbit daemon serve\|acp`、`zbit completion`、`--allowed-tools`、`--profile` |
-| **工具** | 完整档提供 `read`、`write`、`edit`、`grep`、`find`、`bash`、`job`、`todo`、`ask_user_question`。会话冻结前登记 `mcp_search`、`mcp_call`，实际使用需启用 MCP。`--tools minimal` 仅保留 `bash` 和 `job`。 | 子代理 `task`、`send_input`、`wait_agent` |
+| **工具** | 完整档提供 `read`、`write`、`edit`、`grep`、`find`、`bash`、`job`、`todo`、`ask_user_question`。会话冻结前登记 `mcp_search`、`mcp_call`，实际使用需启用 MCP。普通根会话默认注册 `task`、`send_input`、`wait_agent`。`--tools minimal` 仅保留 `bash` 和 `job`。 | 跨会话工具审批与崩溃恢复联调 |
 | **RPC 与事件** | 本地会话、消息分页、上下文、回退、对账、审批、提问、后台任务、提供商、MCP 状态及附件。完整方法与事件以 [`RPC_METHOD_MAP`](../src/serve.zig) 和 [`EventPayload`](../src/agent.zig) 为准。 | 子会话路由与恢复、`session/fork`、MCP Apps、多客户端远程鉴权与重连 |
 | **扩展与上下文** | 两级配置与字段锁、`AGENTS.md`、只读 `MEMORY.md` 索引、技能、命令、规则钩子、`agents/*.md` 角色定义、观测裁剪、`/compact` 与文件快照 | `command` 和 `mcp` 钩子、插件包、外部文件恢复钩子 |
 
@@ -1140,7 +1148,7 @@ sequenceDiagram
 ### 阶段 2 分项交付
 
 1. **命令隔离和 MCP 已有可用子集**。Linux Landlock、macOS Seatbelt 和本地 MCP 客户端已接入。协议升级、sampling、Apps、插件包与新钩子类型仍属扩展目标，见 [沙箱与 MCP 设计](SANDBOX_MCP_DESIGN.md)。
-2. **子代理已具备前置组件**。角色发现、会话所有权、工作目录、预算与中断机制已实现。后续依次核对委派工具与日志、跨会话交互与崩溃恢复、TUI 联合验收。详见 [子代理设计](SUBAGENT_DESIGN.md) §6–7。
+2. **子代理运行时已接通**。已有角色发现、前后台委派、追加入队、回执、独立日志、预算与级联中断。下一步验证跨会话交互、崩溃恢复和 TUI。详见 [子代理设计](SUBAGENT_DESIGN.md) §6–7。
 3. **多端与其他规划**。常驻 `daemon serve`、`session attach`、远程 TLS 与多令牌鉴权、ACP、持久 shell、外部文件恢复钩子、可编辑 transcript、inline 终端模式及投机分发实验仍属规划。思考层级切换、时间线预览和交互式回退已在 TUI 提供。
 
 ---
@@ -1326,7 +1334,7 @@ cd /home/l/AI/apps/zbit
 |---|---|---|
 | **架构门禁与阶段 1 全集** | ✅ **已交付并验证（v0.4.0）** | `zig build check-arch`（24 模块）、`zig build test-all`（含单元、DST、Golden、E2E、PTY）、`v0.4.0` 存储并发修复/单次重放/`sessions_index.json`/分页加载及 `ZBIT_TRACE_FILE` 已合入 `main`；基准对比见 [bench/BASELINE_REPORT.md](../bench/BASELINE_REPORT.md)、[bench/FX_COMPARISON.md](../bench/FX_COMPARISON.md) |
 | **阶段 2 命令隔离与 MCP** | 已交付基础能力 | 受限命令隔离、可信 MCP 注册表、本地发现与调用。协议范围与后续目标见第五节。 |
-| **阶段 2 子代理** | 部分实现 | 角色与会话基础已落地。运行时委派、会话树恢复和界面需联合验收。 |
+| **阶段 2 子代理** | 部分实现 | 已支持运行时委派与子会话日志。会话树恢复和界面需联合验收。 |
 | **阶段 2 多端与扩展** | 规划 | 常驻宿主、远程接入、ACP、插件及独立会话分叉。 |
 | **技术债 TD-1：`tui.zig` 体量膨胀** | 已拆分 | [TUI 门面](../src/tui.zig) 与 14 个内部模块的边界由 [架构门禁](../check_arch.zig) 检查。 |
 | **技术债 TD-2：请求体零拷贝直写** | 📝 **已登记（按 §8 缓解策略延期）** | `src/llm.zig:assembleRequestJson` 目前在 L2 turn arena 组装完整 JSON body（每轮 `retain_with_limit` 回收），尚未实现由 `SegmentStore` 切片直接 `writev`/`iovec` 分段写出到 HTTP socket；实测阶段框架 CPU 开销已满足目标，列为后续极端大上下文优化项 |
