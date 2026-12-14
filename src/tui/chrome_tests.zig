@@ -2701,3 +2701,41 @@ test "explicit rewind parameters require a matching target and confirmation" {
         h.state.rewind_panel_open = false;
     }
 }
+
+test "Agents sidebar tree renders in both workbench and classic modes when wide" {
+    const gpa = std.testing.allocator;
+    for ([_]bool{ false, true }) |focus_mode| {
+        var h = try Harness.init(gpa, std.testing.io, 128, 34);
+        defer h.deinit();
+        h.state.focus_layout = focus_mode;
+        h.state.chrome.sidebar_hidden = false;
+        h.state.setRootSessionId("root-main");
+        try h.state.md.appendUserMessage(gpa, "Spawn tree check");
+        try h.state.upsertSubagent(gpa, .{
+            .session_id = "sub-1",
+            .parent_session_id = "root-main",
+            .role = "coder",
+            .objective = "Implement sidebar",
+            .status = .running,
+            .steps = 3,
+        });
+        try h.state.upsertSubagent(gpa, .{
+            .session_id = "sub-2",
+            .parent_session_id = "root-main",
+            .role = "verifier",
+            .objective = "Run checks",
+            .status = .completed,
+            .steps = 2,
+        });
+        try h.render();
+        if (focus_mode) {
+            _ = try locate(&h, h.state.language().text("Agents", "子代理"));
+        } else {
+            _ = try locate(&h, "AGENTS");
+        }
+        _ = try locate(&h, "root");
+        _ = try locate(&h, "coder");
+        _ = try locate(&h, "verifier");
+        _ = try locate(&h, "3s");
+    }
+}

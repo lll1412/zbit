@@ -275,6 +275,16 @@ pub fn handleMouseEventWithClient(
         },
         .wheel_up => {
             if (state.pending_question != null or state.pending_approval != null) return;
+            if (state.agents_modal_open) {
+                const prev_sel = state.agents_vp.selected;
+                const prev_off = state.agents_vp.scroll_offset;
+                state.agents_vp.total_items = 1 + state.subagents.items.len;
+                state.agents_vp.moveUp(Layout.slash_popup_max_rows);
+                if (state.agents_vp.selected != prev_sel or state.agents_vp.scroll_offset != prev_off) {
+                    state.immediate_render_needed = true;
+                }
+                return;
+            }
             if (state.rewind_panel_open) {
                 if (state.rewind_step == .pick_turn) {
                     const prev_sel = state.rewind_vp.selected;
@@ -312,6 +322,20 @@ pub fn handleMouseEventWithClient(
                 }
                 return;
             }
+            if (state.child_view.active) {
+                if (state.child_view.timeline_vp.total_items > state.last_body_rows) {
+                    const prev_auto = state.child_view.auto_scroll;
+                    const prev_off = state.child_view.timeline_vp.scroll_offset;
+                    state.child_view.timeline_vp.scrollBy(-Layout.mouse_scroll_step, state.last_body_rows);
+                    if (state.child_view.timeline_vp.scroll_offset + state.last_body_rows < state.child_view.timeline_vp.total_items) {
+                        state.child_view.auto_scroll = false;
+                    }
+                    if (state.child_view.auto_scroll != prev_auto or state.child_view.timeline_vp.scroll_offset != prev_off) {
+                        state.immediate_render_needed = true;
+                    }
+                }
+                return;
+            }
             if (state.timeline_vp.total_items > state.last_body_rows) {
                 const prev_auto = state.auto_scroll;
                 const prev_off = state.timeline_vp.scroll_offset;
@@ -328,6 +352,16 @@ pub fn handleMouseEventWithClient(
         },
         .wheel_down => {
             if (state.pending_question != null or state.pending_approval != null) return;
+            if (state.agents_modal_open) {
+                const prev_sel = state.agents_vp.selected;
+                const prev_off = state.agents_vp.scroll_offset;
+                state.agents_vp.total_items = 1 + state.subagents.items.len;
+                state.agents_vp.moveDown(Layout.slash_popup_max_rows);
+                if (state.agents_vp.selected != prev_sel or state.agents_vp.scroll_offset != prev_off) {
+                    state.immediate_render_needed = true;
+                }
+                return;
+            }
             if (state.rewind_panel_open) {
                 if (state.rewind_step == .pick_turn) {
                     const prev_sel = state.rewind_vp.selected;
@@ -362,6 +396,21 @@ pub fn handleMouseEventWithClient(
                     const prev = state.panel.readonly_vp;
                     state.panel.readonly_vp.scrollBy(Layout.mouse_scroll_step, state.panel.bodyRows());
                     if (!std.meta.eql(prev, state.panel.readonly_vp)) state.immediate_render_needed = true;
+                }
+                return;
+            }
+            if (state.child_view.active) {
+                const prev_auto = state.child_view.auto_scroll;
+                const prev_off = state.child_view.timeline_vp.scroll_offset;
+                state.child_view.timeline_vp.scrollBy(Layout.mouse_scroll_step, state.last_body_rows);
+                if (state.child_view.timeline_vp.total_items <= state.last_body_rows or
+                    state.child_view.timeline_vp.scroll_offset + state.last_body_rows >= state.child_view.timeline_vp.total_items)
+                {
+                    state.child_view.auto_scroll = true;
+                    state.child_view.scroll_anchor = null;
+                }
+                if (state.child_view.auto_scroll != prev_auto or state.child_view.timeline_vp.scroll_offset != prev_off) {
+                    state.immediate_render_needed = true;
                 }
                 return;
             }
@@ -914,7 +963,8 @@ fn handleKeyPressInner(
         }
         if (ap.submit_state == .failed) ap.submit_state = .pending;
 
-        const is_presented = (state.presented_approval_id != null and state.presented_approval_id.? == ap.approval_id);
+        const is_presented = (state.presented_approval_id != null and state.presented_approval_id.? == ap.approval_id and
+            (state.presented_approval_seq == null or state.presented_approval_seq.? == ap.instance_seq));
         if (!is_presented) {
             if (!key.mods.ctrl and !key.mods.alt) {
                 if (key.matches('n', .{}) or key.matches(vaxis.Key.escape, .{})) {
@@ -1022,7 +1072,56 @@ fn handleKeyPressInner(
         return;
     }
 
-    // Priority modal capture 3: bottom-docked Rewind panel
+    // Priority modal capture 3: bottom-docked /agents session tree modal
+    if (state.agents_modal_open) {
+        if (key.matches(vaxis.Key.escape, .{}) or (key.matches('q', .{}) and !key.mods.ctrl and !key.mods.alt)) {
+            state.agents_modal_open = false;
+            return;
+        }
+        state.agents_vp.total_items = 1 + state.subagents.items.len;
+        if (key.matches(vaxis.Key.up, .{}) or (key.matches('k', .{}) and !key.mods.ctrl and !key.mods.alt)) {
+            state.agents_vp.moveUpWrap(Layout.slash_popup_max_rows);
+            return;
+        }
+        if (key.matches(vaxis.Key.down, .{}) or (key.matches('j', .{}) and !key.mods.ctrl and !key.mods.alt)) {
+            state.agents_vp.moveDownWrap(Layout.slash_popup_max_rows);
+            return;
+        }
+        if (key.matches('r', .{}) and !key.mods.ctrl and !key.mods.alt) {
+            rpc.sendSessionChildrenRpc(client, state);
+            state.setNotice("refreshing agents...");
+            return;
+        }
+        if ((key.matches('x', .{}) or key.matches('c', .{})) and !key.mods.ctrl and !key.mods.alt) {
+            if (state.agents_vp.selected > 0 and state.agents_vp.selected <= state.subagents.items.len) {
+                const sub = state.subagents.items[state.agents_vp.selected - 1];
+                if (sub.status.isActive()) {
+                    try rpc.sendTurnInterruptRpc(l0, client, state, sub.session_id);
+                    state.setNotice("interrupting child agent...");
+                } else {
+                    state.setNotice("selected agent is not active");
+                }
+            }
+            return;
+        }
+        if (key.matches(vaxis.Key.enter, .{})) {
+            if (state.agents_vp.selected == 0) {
+                state.exitChildView(l0);
+                state.agents_modal_open = false;
+                state.setNotice("returned to root session");
+            } else if (state.agents_vp.selected <= state.subagents.items.len) {
+                const sub = state.subagents.items[state.agents_vp.selected - 1];
+                state.enterChildView(l0, sub);
+                try rpc.sendChildMessagesRpc(l0, client, state, sub.session_id);
+                state.agents_modal_open = false;
+                state.setNotice("inspecting child session (read-only)");
+            }
+            return;
+        }
+        return;
+    }
+
+    // Priority modal capture 4: bottom-docked Rewind panel
     if (state.rewind_panel_open) {
         if (state.rewind_step == .pick_turn) {
             if (key.matches(vaxis.Key.escape, .{}) or (key.matches('q', .{}) and !key.mods.ctrl and !key.mods.alt)) {
@@ -1773,6 +1872,90 @@ fn handleKeyPressInner(
             if (mcount > 0) try completeReference(l0, state, state.at_popup_vp.selected);
             return;
         }
+    }
+
+    // Priority 5.5: Read-only child session transcript inspection (ahead of root queue shortcuts)
+    if (state.child_view.active) {
+        if (key.matches(vaxis.Key.escape, .{}) or (key.matches('q', .{}) and !key.mods.ctrl and !key.mods.alt)) {
+            state.exitChildView(l0);
+            state.setNotice("returned to root session");
+            return;
+        }
+        if (key.matches('r', .{}) and !key.mods.ctrl and !key.mods.alt) {
+            try rpc.sendChildMessagesRpc(l0, client, state, state.child_view.sessionId());
+            state.setNotice("refreshing child transcript...");
+            return;
+        }
+        if (key.matches('a', .{}) and !key.mods.ctrl and !key.mods.alt) {
+            openAgentsModal(client, state);
+            return;
+        }
+        if (((key.matches('x', .{}) or key.matches('c', .{})) and !key.mods.ctrl and !key.mods.alt) or
+            key.matches('x', .{ .ctrl = true }))
+        {
+            const sid = state.child_view.sessionId();
+            const active = if (state.findSubagent(sid)) |s| s.status.isActive() else state.child_view.status.isActive();
+            if (active) {
+                try rpc.sendTurnInterruptRpc(l0, client, state, sid);
+                state.setNotice("interrupting child agent...");
+            } else {
+                state.setNotice("child agent is not active");
+            }
+            return;
+        }
+        const page = @max(@as(usize, 1), state.last_body_rows);
+        if (key.matches(vaxis.Key.up, .{}) or (key.matches('k', .{}) and !key.mods.ctrl and !key.mods.alt)) {
+            state.child_view.timeline_vp.scrollBy(-1, page);
+            if (state.child_view.timeline_vp.scroll_offset + page < state.child_view.timeline_vp.total_items) {
+                state.child_view.auto_scroll = false;
+            }
+            state.immediate_render_needed = true;
+            return;
+        }
+        if (key.matches(vaxis.Key.down, .{}) or (key.matches('j', .{}) and !key.mods.ctrl and !key.mods.alt)) {
+            state.child_view.timeline_vp.scrollBy(1, page);
+            if (state.child_view.timeline_vp.total_items <= page or
+                state.child_view.timeline_vp.scroll_offset + page >= state.child_view.timeline_vp.total_items)
+            {
+                state.child_view.auto_scroll = true;
+                state.child_view.scroll_anchor = null;
+            }
+            state.immediate_render_needed = true;
+            return;
+        }
+        if (key.matches(vaxis.Key.page_up, .{})) {
+            state.child_view.timeline_vp.scrollBy(-@as(isize, @intCast(page)), page);
+            if (state.child_view.timeline_vp.scroll_offset + page < state.child_view.timeline_vp.total_items) {
+                state.child_view.auto_scroll = false;
+            }
+            state.immediate_render_needed = true;
+            return;
+        }
+        if (key.matches(vaxis.Key.page_down, .{})) {
+            state.child_view.timeline_vp.scrollBy(@as(isize, @intCast(page)), page);
+            if (state.child_view.timeline_vp.total_items <= page or
+                state.child_view.timeline_vp.scroll_offset + page >= state.child_view.timeline_vp.total_items)
+            {
+                state.child_view.auto_scroll = true;
+                state.child_view.scroll_anchor = null;
+            }
+            state.immediate_render_needed = true;
+            return;
+        }
+        if (key.matches(vaxis.Key.home, .{})) {
+            state.child_view.timeline_vp.scroll_offset = 0;
+            state.child_view.auto_scroll = (state.child_view.timeline_vp.total_items <= page);
+            state.immediate_render_needed = true;
+            return;
+        }
+        if (key.matches(vaxis.Key.end, .{})) {
+            state.child_view.timeline_vp.scroll_offset = state.child_view.timeline_vp.total_items -| page;
+            state.child_view.auto_scroll = true;
+            state.child_view.scroll_anchor = null;
+            state.immediate_render_needed = true;
+            return;
+        }
+        return;
     }
 
     // Priority 6: Running queue focus (Ctrl+Q or Up on empty composer)
@@ -3435,6 +3618,7 @@ pub fn executeSlashCommand(
             state.req_mcp_status = client.request("mcp/status", "{}") catch null;
             state.setNotice("loading mcp status");
         },
+        .agents => openAgentsModal(client, state),
         .reload => {
             state.invalidatePathCache();
             state.req_ext_reload = client.request("ext/reload", "{}") catch null;
@@ -3443,6 +3627,28 @@ pub fn executeSlashCommand(
             state.setNotice("reloading extensions");
         },
     }
+}
+
+pub fn openAgentsModal(client: *serve.Client, state: *TuiAppState) void {
+    state.panel.open = false;
+    state.rewind_panel_open = false;
+    state.queue.focused = false;
+    state.agents_modal_open = true;
+    var sel: usize = if (state.subagents.items.len > 0 and !state.child_view.active) 1 else 0;
+    if (state.child_view.active) {
+        for (state.subagents.items, 0..) |sub, i| {
+            if (std.mem.eql(u8, sub.session_id, state.child_view.sessionId())) {
+                sel = i + 1;
+                break;
+            }
+        }
+    }
+    state.agents_vp = .{
+        .total_items = 1 + state.subagents.items.len,
+        .selected = sel,
+    };
+    rpc.sendSessionChildrenRpc(client, state);
+    state.immediate_render_needed = true;
 }
 
 const ParsedRewindArgs = struct {

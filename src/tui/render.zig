@@ -485,6 +485,125 @@ fn toolCategoryIconColor(tool_name: []const u8, level: u8, tokens: ThemeTokens) 
     return tokens.ok;
 }
 
+fn renderTimelineSubagentCard(
+    fa: std.mem.Allocator,
+    body: vaxis.Window,
+    tokens: ThemeTokens,
+    state: *const TuiAppState,
+    vr: VisualRow,
+    row: u16,
+    card_x: u16,
+    card_w: u16,
+) !void {
+    const meta = vr.subagent_meta orelse state_mod.SubagentRowMeta{};
+    const is_running = meta.status.isActive();
+    const is_err = (meta.status == .failed);
+    const is_warn = (meta.status == .interrupted or meta.status == .needs_reconciliation);
+    const card_bg = if (tokens.mode == .no_color)
+        tokens.bg_surface
+    else if (is_err and tokens.bg_err_soft != .default)
+        tokens.bg_err_soft
+    else if (tokens.bg_card != .default)
+        tokens.bg_card
+    else
+        tokens.bg_surface;
+    const pill_bg = if (tokens.mode != .no_color and tokens.bg_card_header != .default) tokens.bg_card_header else card_bg;
+    const state_fg = switch (meta.status) {
+        .spawned, .running, .waiting => tokens.accent,
+        .completed => tokens.ok,
+        .failed => tokens.err,
+        .interrupted, .needs_reconciliation => tokens.warn,
+    };
+
+    const row_win = body.child(.{ .x_off = @intCast(card_x), .y_off = @intCast(row), .width = card_w, .height = 1 });
+    row_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = .{ .fg = tokens.fg_primary, .bg = card_bg } });
+
+    var col: u16 = 0;
+    if (state.focus_layout) {
+        col = 3;
+    } else if (card_w >= 2) {
+        const rail_fg: vaxis.Color = if (is_err) tokens.err else if (is_warn) tokens.warn else tokens.border_focus;
+        const top_rail: []const u8 = if (vr.fold_rail == .top) "╭ " else "  ";
+        _ = row_win.printSegment(.{ .text = top_rail, .style = .{ .fg = rail_fg, .bg = card_bg } }, .{ .col_offset = col });
+        col = 2;
+    }
+
+    const fold_txt: []const u8 = if (vr.fold_key != null)
+        (if (vr.fold_is_folded) "▸ " else "▾ ")
+    else
+        "  ";
+    _ = row_win.printSegment(.{ .text = fold_txt, .style = .{ .fg = state_fg, .bg = card_bg, .bold = true } }, .{ .col_offset = col });
+    col +|= row_win.gwidth(fold_txt);
+
+    const status_glyph: []const u8 = if (is_running)
+        (if (state.focus_layout) state.activityMark() else md_mod.brailleSpinner(state.shimmer_phase))
+    else
+        meta.status.glyph();
+    _ = row_win.printSegment(.{ .text = status_glyph, .style = .{ .fg = state_fg, .bg = card_bg, .bold = true } }, .{ .col_offset = col });
+    col +|= row_win.gwidth(status_glyph);
+    _ = row_win.printSegment(.{ .text = " ◈ ", .style = .{ .fg = tokens.accent_alt, .bg = card_bg, .bold = true } }, .{ .col_offset = col });
+    col +|= 3;
+
+    var right_txt: []const u8 = "";
+    var right_w: u16 = 0;
+    if (meta.elapsed_ms > 0 or meta.steps > 0) {
+        var dbuf: [32]u8 = undefined;
+        if (meta.elapsed_ms > 0 and meta.steps > 0) {
+            right_txt = try fa.print(" {d}s·{s} ", .{ meta.steps, formatDurationCompact(&dbuf, meta.elapsed_ms) });
+        } else if (meta.steps > 0) {
+            right_txt = try fa.print(" {d} steps ", .{meta.steps});
+        } else {
+            right_txt = try fa.print(" {s} ", .{formatDurationCompact(&dbuf, meta.elapsed_ms)});
+        }
+        right_w = row_win.gwidth(right_txt);
+    }
+
+    const role_raw = if (meta.role.len > 0) meta.role else "subagent";
+    const role_pill = try fa.print(" {s} ", .{role_raw});
+    const status_lbl = meta.status.shortLabel();
+    const status_pill = try fa.print(" {s} ", .{status_lbl});
+    const role_w = row_win.gwidth(role_pill);
+    const status_w = row_win.gwidth(status_pill);
+    const right_end: u16 = card_w -| right_w;
+
+    if (col + role_w <= right_end) {
+        _ = row_win.printSegment(.{ .text = role_pill, .style = .{ .fg = tokens.accent, .bg = pill_bg, .bold = true } }, .{ .col_offset = col });
+        col +|= role_w;
+    }
+
+    const body_text = if (!is_running and meta.summary.len > 0)
+        meta.summary
+    else if (meta.objective.len > 0)
+        meta.objective
+    else
+        meta.session_id;
+    const status_reserve: u16 = status_w + 2;
+    if (body_text.len > 0 and col + 2 < right_end -| status_reserve) {
+        _ = row_win.printSegment(.{ .text = " ", .style = .{ .fg = tokens.fg_secondary, .bg = card_bg } }, .{ .col_offset = col });
+        col +|= 1;
+        const budget: usize = (right_end -| status_reserve) -| col;
+        if (budget > 0) {
+            const shown = try truncateUtf8ToWidth(fa, body_text, budget);
+            const txt_st: vaxis.Style = .{ .fg = tokens.fg_primary, .bg = card_bg, .bold = is_running };
+            if (is_running) {
+                renderShimmerText(row_win, shown, txt_st, tokens, state.motion(), state.shimmer_phase, 0, col);
+            } else {
+                _ = row_win.printSegment(.{ .text = shown, .style = txt_st }, .{ .col_offset = col });
+            }
+            col +|= row_win.gwidth(shown);
+        }
+    }
+
+    if (col + 1 + status_w <= right_end) {
+        col +|= 1;
+        _ = row_win.printSegment(.{ .text = status_pill, .style = .{ .fg = state_fg, .bg = pill_bg, .bold = true } }, .{ .col_offset = col });
+    }
+
+    if (right_w > 0 and card_w > right_w + 2) {
+        _ = row_win.printSegment(.{ .text = right_txt, .style = .{ .fg = tokens.fg_muted, .bg = card_bg } }, .{ .col_offset = card_w -| right_w });
+    }
+}
+
 fn renderTimelineToolCard(
     fa: std.mem.Allocator,
     body: vaxis.Window,
@@ -917,6 +1036,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
     }
     win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.primaryStyle() });
     state.presented_approval_id = null;
+    state.presented_approval_seq = null;
     state.modal_rect = .{};
     state.panel_tabs = @splat(.{});
     state.hit_count = 0;
@@ -956,7 +1076,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
     const sidebar_w: u16 = sidebar.sidebarWidth(win.width, win.height, state);
     const main_w: u16 = win.width - sidebar_w;
     const sidebar_visible: bool = (sidebar_w > 0);
-    const top_hdr_rows: u16 = if (!chrome.welcomeVisible(state) and win.height >= 8) 1 else 0;
+    const top_hdr_rows: u16 = if ((state.child_view.active or !chrome.welcomeVisible(state)) and win.height >= 8) 1 else 0;
 
     // The transcript shares space with the sidebar. The workbench dock spans both.
     const base_margin_x: u16 = if (main_w > Layout.min_margin_width) Layout.composer_margin_x else 0;
@@ -974,17 +1094,17 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
     const prompt = state.pending_approval != null or state.pending_question != null;
     const docked_panel = state.panel.open and !floating and !prompt;
     const has_bottom_panel: bool = (state.review_line != null or docked_panel or
-        (prompt and (!state.focus_layout or win.height < 12)) or state.rewind_panel_open) and
+        (prompt and (!state.focus_layout or win.height < 12)) or state.rewind_panel_open or state.agents_modal_open) and
         win.height >= Layout.panel_min_screen_height;
     const list_open = !has_bottom_panel and state.focus_layout and state.queue.focused and
         state.queue.items.items.len > 0 and !state.editing_queue and win.height >= 16;
-    const show_composer: bool = !has_bottom_panel and !list_open;
+    const show_composer: bool = !has_bottom_panel and !list_open and !state.child_view.active;
 
     // A completion belongs to the editor. Only a modal or a real turn
     // should leave the centered first draft.
     const home_width = @min(main_w -| 4, Layout.timeline_width_focused);
     const setup_home = state.focus_layout and !floating and state.editingProviderSetup() and chrome.welcomeVisible(state) and win.height >= 16;
-    const home = state.focus_layout and chrome.welcomeVisible(state) and show_composer and
+    const home = !state.child_view.active and state.focus_layout and chrome.welcomeVisible(state) and show_composer and
         (!state.isModalOpen() or floating or state.preview != null) and !state.queue.focused and !state.editing_queue and !chrome.hasPill(state) and
         win.height >= 10;
     if (home) {
@@ -1030,6 +1150,29 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
         dynamic_chrome_rows = top_hdr_rows + composer_chrome_from_bottom;
     } else {
         win.hideCursor();
+        if (state.child_view.active and !has_bottom_panel and win.height >= Layout.bottom_bar_rows + 3) {
+            const ro_y: i17 = @intCast(win.height - composer_chrome_from_bottom - 1);
+            const ro_win = win.child(.{ .x_off = @intCast(comp_x), .y_off = ro_y, .width = comp_w, .height = 1 });
+            ro_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.barStyle() });
+            const cv_role = if (state.child_view.role().len > 0) state.child_view.role() else "subagent";
+            const cv_active = if (state.findSubagent(state.child_view.sessionId())) |s| s.status.isActive() else state.child_view.status.isActive();
+            const ro_msg = if (cv_active)
+                (if (state.language() == .zh)
+                    try fa.print(" 👁 只读子会话 · {s} ({s}) · ↑↓ 滚动 · x 中断子代理 · r 刷新 · Esc 返回主会话", .{ cv_role, state.child_view.sessionId() })
+                else
+                    try fa.print(" 👁 READ-ONLY · {s} ({s}) · ↑↓ Scroll · x Cancel child · r Refresh · Esc Return to root", .{ cv_role, state.child_view.sessionId() }))
+            else
+                (if (state.language() == .zh)
+                    try fa.print(" 👁 只读子会话 · {s} ({s}) · ↑↓ 滚动 · r 刷新 · Esc 返回主会话", .{ cv_role, state.child_view.sessionId() })
+                else
+                    try fa.print(" 👁 READ-ONLY · {s} ({s}) · ↑↓ Scroll · r Refresh · Esc Return to root", .{ cv_role, state.child_view.sessionId() }));
+            _ = ro_win.printSegment(.{
+                .text = try truncateUtf8ToWidth(fa, ro_msg, comp_w),
+                .style = .{ .fg = tokens.accent, .bg = tokens.bg_surface, .bold = true },
+            }, .{});
+            composer_chrome_from_bottom += 1;
+            dynamic_chrome_rows = top_hdr_rows + composer_chrome_from_bottom;
+        }
     }
 
     // Check optional compact strip above composer (pill row when sidebar is hidden, or focused queue strip)
@@ -1132,7 +1275,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
     // Settings float above the transcript. Keep the same scroll anchor as the
     // composer, including a multi-line draft, throughout the panel stack.
     if (show_composer and !list_open) state.composer_rows = composer_chrome_from_bottom -| Layout.bottom_bar_rows + strip_rows;
-    const dock_rows: u16 = if (!state.focus_layout) 0 else if (docked_panel) state.composer_rows else if (state.rewind_panel_open or state.review_line != null) Layout.focus_panel_height else 0;
+    const dock_rows: u16 = if (!state.focus_layout) 0 else if (docked_panel) state.composer_rows else if (state.rewind_panel_open or state.agents_modal_open or state.review_line != null) Layout.focus_panel_height else 0;
     const body_h = win.height -| (dynamic_chrome_rows + strip_rows + top_gap) -| dock_rows;
     state.visible_hit_top_y += top_gap;
     if (body_h > 0 and !fullscreen_approval_open) {
@@ -1143,26 +1286,39 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
         const card_w: u16 = tl_w;
         const body_text_w: usize = @max(@as(usize, 8), @as(usize, card_w) -| 2);
 
-        if (state.preserve_scroll_anchor_once) {
+        const is_root_tl = !state.child_view.active;
+        const tl_md: *md_mod.MarkdownStreamState = if (is_root_tl) &state.md else &state.child_view.md;
+        const tl_cache: *state_mod.VisualRowCache = if (is_root_tl) &state.row_cache else &state.child_view.row_cache;
+        const tl_vp: *ListViewport = if (is_root_tl) &state.timeline_vp else &state.child_view.timeline_vp;
+        const tl_auto: *bool = if (is_root_tl) &state.auto_scroll else &state.child_view.auto_scroll;
+        const tl_anchor: *?state_mod.ScrollAnchor = if (is_root_tl) &state.scroll_anchor else &state.child_view.scroll_anchor;
+
+        if (is_root_tl and state.preserve_scroll_anchor_once) {
             state.preserve_scroll_anchor_once = false;
-        } else if (state.auto_scroll) {
-            state.scroll_anchor = null;
-        } else if (state.row_cache.last_total_rows > 0 and
-            (state.scroll_anchor == null or state.timeline_vp.scroll_offset != state.row_cache.last_scroll_offset))
+        } else if (tl_auto.*) {
+            tl_anchor.* = null;
+        } else if (tl_cache.last_total_rows > 0 and
+            (tl_anchor.* == null or tl_vp.scroll_offset != tl_cache.last_scroll_offset))
         {
-            layout.captureScrollAnchor(state);
+            layout.captureScrollAnchorFor(tl_cache, tl_vp, tl_anchor);
         }
 
-        const prev_misses = state.row_cache.misses;
-        const prev_tail_gen = state.row_cache.tail_generation;
-        const prev_tail_tenth = state.row_cache.tail_working_tenth;
-        const prev_tail_valid = state.row_cache.tail_valid;
-        const prev_tail_bw = state.row_cache.tail_body_w;
-        const prev_tail_cw = state.row_cache.tail_card_w;
+        const prev_misses = tl_cache.misses;
+        const prev_tail_gen = tl_cache.tail_generation;
+        const prev_tail_tenth = tl_cache.tail_working_tenth;
+        const prev_tail_valid = tl_cache.tail_valid;
+        const prev_tail_bw = tl_cache.tail_body_w;
+        const prev_tail_cw = tl_cache.tail_card_w;
 
-        const has_pending_thinking = state.md.in_thinking and (state.md.line_buf.items.len > 0 or state.md.active_thinking_seg != null);
+        const has_pending_thinking = tl_md.in_thinking and (tl_md.line_buf.items.len > 0 or tl_md.active_thinking_seg != null);
+        const child_is_running = if (is_root_tl)
+            state.is_running
+        else if (state.findSubagent(state.child_view.sessionId())) |sub|
+            sub.status.isActive()
+        else
+            state.child_view.status.isActive();
         const cache_key: VisualRowCacheKey = .{
-            .committed_generation = state.md.committed_generation,
+            .committed_generation = tl_md.committed_generation,
             .card_w = card_w,
             .body_text_w = body_text_w,
             .view_mode = state.view_mode,
@@ -1172,20 +1328,36 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
             .fold_override_gen = state.fold_override_gen,
             .timeline_prefs_gen = state.timeline_prefs_gen,
             .path_generation = state.path_generation,
+            .subagents_gen = if (is_root_tl) state.subagents_gen else 0,
             .has_pending_thinking = has_pending_thinking,
-            .is_running = state.is_running,
+            .is_running = child_is_running,
             .valid = true,
         };
-        if (state.row_cache.key.matches(cache_key)) {
-            state.row_cache.hits += 1;
+        if (tl_cache.key.matches(cache_key)) {
+            tl_cache.hits += 1;
         } else {
-            try rebuildVisualRowCache(l0, state, cache_key, body_text_w, card_w);
+            try layout.rebuildVisualRowCacheFor(l0, state, tl_md, tl_cache, is_root_tl, cache_key, body_text_w, card_w);
         }
-        try rebuildTailRows(l0, state, body_text_w, card_w);
+        try layout.rebuildTailRowsFor(l0, state, tl_md, tl_cache, child_is_running, body_text_w, card_w);
 
-        const total = layout.cacheTotalRows(&state.row_cache);
-        state.timeline_vp.total_items = total;
-        if (total == 0 and chrome.welcomeVisible(state)) {
+        const total = layout.cacheTotalRows(tl_cache);
+        tl_vp.total_items = total;
+        if (!is_root_tl and total == 0) {
+            const empty_msg = if (state.child_view.errMsg().len > 0)
+                try fa.print(" {s}", .{state.child_view.errMsg()})
+            else if (state.child_view.loading)
+                (state.language().text(" Loading child session transcript…", " 正在加载子代理对话记录…"))
+            else
+                (state.language().text(" (no messages in child session)", " （子代理会话暂无消息）"));
+            const msg_st: vaxis.Style = if (state.child_view.errMsg().len > 0)
+                .{ .fg = tokens.err, .bg = tokens.bg_canvas }
+            else
+                .{ .fg = tokens.fg_muted, .bg = tokens.bg_canvas, .italic = true };
+            _ = body.printSegment(.{
+                .text = try truncateUtf8ToWidth(fa, empty_msg, card_w),
+                .style = msg_st,
+            }, .{ .row_offset = 0, .col_offset = card_x });
+        } else if (is_root_tl and total == 0 and chrome.welcomeVisible(state)) {
             if (!state.focus_layout) {
                 try chrome.renderWelcome(fa, body, tokens, state, card_x, card_w, sidebar_visible);
             } else if (setup_home) {
@@ -1195,53 +1367,53 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
             }
         }
 
-        const cache_rebuilt = state.row_cache.misses != prev_misses;
-        const tail_rebuilt = (state.row_cache.tail_generation != prev_tail_gen) or
-            (state.row_cache.tail_working_tenth != prev_tail_tenth) or
-            (state.row_cache.tail_valid != prev_tail_valid) or
-            (state.row_cache.tail_body_w != prev_tail_bw) or
-            (state.row_cache.tail_card_w != prev_tail_cw);
-        if (!state.auto_scroll and (cache_rebuilt or tail_rebuilt)) {
-            if (state.scroll_anchor) |anch| layout.restoreScrollAnchor(state, anch, body_h);
+        const cache_rebuilt = tl_cache.misses != prev_misses;
+        const tail_rebuilt = (tl_cache.tail_generation != prev_tail_gen) or
+            (tl_cache.tail_working_tenth != prev_tail_tenth) or
+            (tl_cache.tail_valid != prev_tail_valid) or
+            (tl_cache.tail_body_w != prev_tail_bw) or
+            (tl_cache.tail_card_w != prev_tail_cw);
+        if (!tl_auto.* and (cache_rebuilt or tail_rebuilt)) {
+            if (tl_anchor.*) |anch| layout.restoreScrollAnchorFor(tl_cache, tl_vp, anch, body_h);
         }
 
-        const probe_off: usize = if (state.auto_scroll)
+        const probe_off: usize = if (tl_auto.*)
             total -| body_h
         else if (total > body_h)
-            @min(state.timeline_vp.scroll_offset, total - body_h)
+            @min(tl_vp.scroll_offset, total - body_h)
         else
             0;
 
         var sticky_turn: usize = 0;
         if (body_h >= 2 and total > body_h and probe_off > 0 and probe_off < total) {
-            const top_vr = layout.cacheVisualRowAt(&state.row_cache, probe_off);
+            const top_vr = layout.cacheVisualRowAt(tl_cache, probe_off);
             if (top_vr.turn_num > 0) {
-                const tm = layout.turnMetaAt(&state.row_cache, top_vr.turn_num);
+                const tm = layout.turnMetaAt(tl_cache, top_vr.turn_num);
                 if (tm.has_rows and tm.first_row < probe_off) {
                     sticky_turn = top_vr.turn_num;
                 }
             }
         }
 
-        const show_older_banner = (sticky_turn == 0 and body_h >= 2 and total > 0 and state.transcript_has_more_before and probe_off == 0);
+        const show_older_banner = is_root_tl and (sticky_turn == 0 and body_h >= 2 and total > 0 and state.transcript_has_more_before and probe_off == 0);
         const top_banner_rows: u16 = if (sticky_turn > 0 or show_older_banner) 1 else 0;
         const vis_body_h: u16 = body_h - top_banner_rows;
         state.last_body_rows = vis_body_h;
-        if (!state.auto_scroll and state.row_cache.last_vis_body_h != 0 and state.row_cache.last_vis_body_h != vis_body_h) {
-            if (state.scroll_anchor) |anch| layout.restoreScrollAnchor(state, anch, vis_body_h);
+        if (!tl_auto.* and tl_cache.last_vis_body_h != 0 and tl_cache.last_vis_body_h != vis_body_h) {
+            if (tl_anchor.*) |anch| layout.restoreScrollAnchorFor(tl_cache, tl_vp, anch, vis_body_h);
         }
-        const scroll_off: usize = if (state.auto_scroll)
+        const scroll_off: usize = if (tl_auto.*)
             total -| vis_body_h
         else if (total > vis_body_h)
-            @min(state.timeline_vp.scroll_offset, total - vis_body_h)
+            @min(tl_vp.scroll_offset, total - vis_body_h)
         else
             0;
-        state.timeline_vp.scroll_offset = scroll_off;
-        state.row_cache.last_scroll_offset = scroll_off;
-        state.row_cache.last_vis_body_h = vis_body_h;
-        state.row_cache.last_total_rows = total;
-        if (!state.auto_scroll and state.scroll_anchor == null and total > 0) {
-            layout.captureScrollAnchor(state);
+        tl_vp.scroll_offset = scroll_off;
+        tl_cache.last_scroll_offset = scroll_off;
+        tl_cache.last_vis_body_h = vis_body_h;
+        tl_cache.last_total_rows = total;
+        if (!tl_auto.* and tl_anchor.* == null and total > 0) {
+            layout.captureScrollAnchorFor(tl_cache, tl_vp, tl_anchor);
         }
 
         var row: u16 = 0;
@@ -1260,7 +1432,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
             }, .{ .col_offset = 0 });
             row = 1;
         } else if (sticky_turn > 0) {
-            const hdr_meta = layout.turnMetaAt(&state.row_cache, sticky_turn);
+            const hdr_meta = layout.turnMetaAt(tl_cache, sticky_turn);
             const row_win = body.child(.{ .x_off = @intCast(card_x), .y_off = 0, .width = card_w, .height = 1 });
             const sent = sentMessageStyle(tokens, state.focus_layout);
             row_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = sent });
@@ -1293,9 +1465,9 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
             row += 1;
             idx += 1;
         }) {
-            var vr = layout.cacheVisualRowAt(&state.row_cache, idx);
+            var vr = layout.cacheVisualRowAt(tl_cache, idx);
             if (idx + 1 < total) {
-                const next_vr = layout.cacheVisualRowAt(&state.row_cache, idx + 1);
+                const next_vr = layout.cacheVisualRowAt(tl_cache, idx + 1);
                 if (vr.vkind == .thinking_header and vr.fold_rail == .none and next_vr.vkind == .thinking_line) {
                     vr.fold_rail = .top;
                 } else if (vr.vkind == .thinking_line and vr.fold_rail == .bottom and next_vr.vkind == .thinking_line) {
@@ -1363,6 +1535,32 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
                     }
                 },
                 .tool_header => try renderTimelineToolCard(fa, body, tokens, state, vr, row, card_x, card_w),
+                .subagent_card => try renderTimelineSubagentCard(fa, body, tokens, state, vr, row, card_x, card_w),
+                .subagent_detail => {
+                    const row_win = body.child(.{ .x_off = @intCast(card_x), .y_off = @intCast(row), .width = card_w, .height = 1 });
+                    const row_bg = if (tokens.mode != .no_color and tokens.bg_surface != .default) tokens.bg_surface else tokens.bg_canvas;
+                    const rail_fg: vaxis.Color = if (vr.level == 2) tokens.err else if (vr.level == 3) tokens.warn else tokens.border_focus;
+                    row_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = .{ .fg = tokens.fg_muted, .bg = row_bg } });
+                    const rail_glyph: []const u8 = if (vr.fold_rail == .bottom) "╰" else "│";
+                    if (!state.focus_layout and card_w > 2) {
+                        _ = row_win.printSegment(.{
+                            .text = rail_glyph,
+                            .style = .{ .fg = rail_fg, .bg = row_bg },
+                        }, .{ .col_offset = 0 });
+                    }
+                    if (card_w > 4) {
+                        const det_st: vaxis.Style = if (vr.level == 2)
+                            .{ .fg = tokens.err, .bg = row_bg }
+                        else if (vr.level == 3)
+                            .{ .fg = tokens.warn, .bg = row_bg }
+                        else
+                            .{ .fg = tokens.fg_secondary, .bg = row_bg };
+                        _ = row_win.printSegment(.{
+                            .text = clipSliceToCols(row_win, vr.text, card_w -| 4),
+                            .style = det_st,
+                        }, .{ .row_offset = 0, .col_offset = 4, .wrap = .none });
+                    }
+                },
                 .tool_output => {
                     const row_win = body.child(.{ .x_off = @intCast(card_x), .y_off = @intCast(row), .width = card_w, .height = 1 });
                     const row_bg = if (tokens.mode != .no_color and tokens.bg_surface != .default) tokens.bg_surface else tokens.bg_canvas;
@@ -1551,7 +1749,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
 
     try renderEditorPopup(fa, win, tokens, state, top_hdr_rows, win.height -| popup_anchor_from_bottom, comp_x, comp_w);
     if (!state.focus_layout and !state.panel.open and state.pending_approval == null and state.pending_question == null and
-        !state.rewind_panel_open and !state.queue.focused and !state.at_popup_dismissed and
+        !state.rewind_panel_open and !state.agents_modal_open and !state.queue.focused and !state.at_popup_dismissed and
         !isSlashPopupOpen(state) and state.at_candidates.items.len > 0 and
         win.height >= Layout.slash_popup_min_screen_height)
     {
@@ -1725,6 +1923,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
     // A prompt must not resize the transcript or lose space to a multiline draft.
     const prompt_bottom = if (state.focus_layout) Layout.bottom_bar_rows + comp_bot_gap else composer_chrome_from_bottom;
     var rendered_approval_id: ?u64 = null;
+    var rendered_approval_seq: ?u64 = null;
     if (win.height >= Layout.panel_min_screen_height) {
         if (state.pending_question != null) {
             try renderQuestionPanel(state, fa, win, tokens.forOverlay(), comp_x, comp_w, top_hdr_rows, prompt_bottom);
@@ -1736,6 +1935,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
             try renderApprovalPanel(state, fa, win, if (is_full) tokens else tokens.forOverlay(), comp_x, comp_w, top_hdr_rows, prompt_bottom);
             if (comp_w >= 20 and avail_h >= 7 and (!is_full or full_h >= 6)) {
                 rendered_approval_id = ap.approval_id;
+                rendered_approval_seq = ap.instance_seq;
                 if (is_full) {
                     state.modal_rect = .{ .x0 = 0, .y0 = top_hdr_rows, .x1 = win.width, .y1 = win.height -| 1, .active = true };
                 } else if (!state.focus_layout) {
@@ -1744,6 +1944,9 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
             }
         } else if (state.rewind_panel_open) {
             try renderRewindPanel(fa, win, tokens, state, comp_x, comp_w, top_hdr_rows, composer_chrome_from_bottom);
+            state.modal_rect = .{ .x0 = comp_x, .y0 = top_hdr_rows, .x1 = comp_x +| comp_w, .y1 = win.height -| composer_chrome_from_bottom, .active = true };
+        } else if (state.agents_modal_open) {
+            try renderAgentsModal(fa, win, tokens, state, comp_x, comp_w, top_hdr_rows, composer_chrome_from_bottom);
             state.modal_rect = .{ .x0 = comp_x, .y0 = top_hdr_rows, .x1 = comp_x +| comp_w, .y1 = win.height -| composer_chrome_from_bottom, .active = true };
         } else if (state.review_line) |idx| {
             if (idx >= state.md.lines.items.len) {
@@ -1774,6 +1977,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
     }
     try renderImagePreview(fa, win, state, tokens);
     state.presented_approval_id = rendered_approval_id;
+    state.presented_approval_seq = rendered_approval_seq;
 
     state_mod.recomputeHoverAtLastMousePos(vx, state);
     try vx.render(tty_w);
@@ -2774,7 +2978,7 @@ fn renderComposerCard(
     }
 
     // Let the terminal draw the caret and handle blink timing.
-    if (!state.queue.focused and state.pending_approval == null and state.pending_question == null and !state.rewind_panel_open) {
+    if (!state.queue.focused and state.pending_approval == null and state.pending_question == null and !state.rewind_panel_open and !state.agents_modal_open) {
         comp_win.showCursor(cursor_vis_col, inner_top + cursor_vis_row);
         comp_win.setCursorShape(state.composerCursorShape());
     } else {
@@ -3609,10 +3813,11 @@ pub fn renderApprovalPanel(
         return renderApprovalFullscreen(lang == .zh, fa, win, tokens, ap, pv_state, preview.?, margin_x, comp_w, top_hdr_rows);
     }
     const act_count: usize = if (ap.is_escalation) 3 else 4;
+    const has_source: usize = @intFromBool(ap.has_session_id or ap.role().len > 0);
     const has_args: usize = @intFromBool(ap.argsSummary().len > 0);
     const has_reason: usize = @intFromBool(ap.reasonSlice().len > 0);
     const has_deny_note: usize = @intFromBool(ap.deny_note_active or (focus and avail_h >= 18));
-    const base_h: usize = 8 + has_args + has_reason + act_count + has_deny_note;
+    const base_h: usize = 8 + has_source + has_args + has_reason + act_count + has_deny_note;
     // Inline preview: header + body rows that still fit above the actions (at most 16 rows incl. header).
     var block: ?ApprovalPreviewBlock = null;
     if (preview) |pvw| {
@@ -3657,10 +3862,22 @@ pub fn renderApprovalPanel(
         (lang.text(" ? Approval Required", " ? 等待授权"));
     const hdr_win = mwin.child(.{ .x_off = 0, .y_off = 0, .width = mwin.width, .height = 1 });
     hdr_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = .{ .fg = border_fg, .bg = hdr_bg } });
+    const q_total = 1 + state.interaction_queue.items.len;
+    const q_badge: []const u8 = if (q_total > 1)
+        (if (lang == .zh) try fa.print(" 队列 1/{d}", .{q_total}) else try fa.print(" [1/{d} queued]", .{q_total}))
+    else
+        "";
+    const q_badge_w = hdr_win.gwidth(q_badge);
     _ = hdr_win.printSegment(.{
-        .text = try truncateUtf8ToWidth(fa, title, inner_w),
+        .text = try truncateUtf8ToWidth(fa, title, inner_w -| (q_badge_w + 1)),
         .style = .{ .fg = border_fg, .bg = hdr_bg, .bold = true },
     }, .{ .row_offset = 0 });
+    if (q_badge.len > 0 and hdr_win.width > q_badge_w + 2) {
+        _ = hdr_win.printSegment(.{
+            .text = q_badge,
+            .style = .{ .fg = tokens.accent, .bg = hdr_bg, .bold = true },
+        }, .{ .row_offset = 0, .col_offset = hdr_win.width -| q_badge_w });
+    }
 
     if (!tokens.workbench and mwin.height >= 4) {
         try renderHairlineDivider(fa, mwin, 1, tokens.border, tokens.bg_card);
@@ -3668,6 +3885,19 @@ pub fn renderApprovalPanel(
     }
 
     var cur_row: u16 = 2;
+    if (has_source == 1 and cur_row < body_limit) {
+        const lbl_st: vaxis.Style = if (tokens.mode == .no_color) tokens.cardStyle() else .{ .fg = tokens.fg_muted, .bg = tokens.bg_card };
+        const src_st: vaxis.Style = if (tokens.mode == .no_color) tokens.cardStyle() else .{ .fg = tokens.accent_alt, .bg = tokens.bg_card, .bold = true };
+        var col: u16 = 0;
+        printSegAdv(mwin, (lang.text("  Agent:  ", "  代理    ")), lbl_st, cur_row, &col, @intCast(inner_w));
+        const role_str = if (ap.role().len > 0) ap.role() else "subagent";
+        const src_txt = if (ap.has_session_id)
+            try fa.print("[{s}] {s}", .{ role_str, ap.sessionId() })
+        else
+            try fa.print("[{s}]", .{role_str});
+        printSegAdv(mwin, try truncateUtf8ToWidth(fa, src_txt, inner_w -| col), src_st, cur_row, &col, @intCast(inner_w));
+        cur_row += 1;
+    }
     if (cur_row < body_limit) {
         const lbl_st: vaxis.Style = if (tokens.mode == .no_color) tokens.cardStyle() else .{ .fg = tokens.fg_muted, .bg = tokens.bg_card };
         const val_st: vaxis.Style = if (tokens.mode == .no_color) tokens.cardStyle() else .{ .fg = tokens.fg_primary, .bg = tokens.bg_card, .bold = true };
@@ -4106,8 +4336,9 @@ pub fn renderQuestionPanel(
         return;
     }
     const inner_w: usize = @max(@as(usize, 12), @as(usize, comp_w) -| 4);
+    const has_source: usize = @intFromBool(pq.has_session_id or pq.role().len > 0);
     const q_lines = try wrapTextToWidth(fa, pq.questionText(), inner_w);
-    const desired_h: usize = 2 + 2 + q_lines.len + 1 + pq.options.items.len + 1 + 2;
+    const desired_h: usize = 2 + 2 + has_source + q_lines.len + 1 + pq.options.items.len + 1 + 2;
     const ph: u16 = @intCast(@min(desired_h, avail_h));
     const py: i17 = @intCast(win.height - composer_chrome_from_bottom - ph);
     const hdr_bg = if (tokens.mode == .no_color) tokens.bg_card else tokens.bg_card_header;
@@ -4128,6 +4359,19 @@ pub fn renderQuestionPanel(
     }
 
     var cur_row: u16 = 2;
+    if (has_source == 1 and cur_row < body_limit) {
+        const lbl_st: vaxis.Style = if (tokens.mode == .no_color) tokens.cardStyle() else .{ .fg = tokens.fg_muted, .bg = tokens.bg_card };
+        const src_st: vaxis.Style = if (tokens.mode == .no_color) tokens.cardStyle() else .{ .fg = tokens.accent_alt, .bg = tokens.bg_card, .bold = true };
+        var col: u16 = 0;
+        printSegAdv(mwin, if (zh) "  代理    " else "  Agent:  ", lbl_st, cur_row, &col, @intCast(row_w));
+        const role_str = if (pq.role().len > 0) pq.role() else "subagent";
+        const src_txt = if (pq.has_session_id)
+            try fa.print("[{s}] {s}", .{ role_str, pq.sessionId() })
+        else
+            try fa.print("[{s}]", .{role_str});
+        printSegAdv(mwin, try truncateUtf8ToWidth(fa, src_txt, row_w -| col), src_st, cur_row, &col, @intCast(row_w));
+        cur_row += 1;
+    }
     const total_opts = pq.options.items.len;
     // Reserve rows for >= 1 option (when options exist) + Other row so question text cannot starve options/Other
     const min_opt_rows: usize = (if (total_opts > 0) @as(usize, 1) else 0) + 1;
@@ -4158,6 +4402,12 @@ pub fn renderQuestionPanel(
 
     const hdr_win = mwin.child(.{ .x_off = 0, .y_off = 0, .width = mwin.width, .height = 1 });
     hdr_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = .{ .fg = tokens.fg_primary, .bg = hdr_bg } });
+    const q_total = 1 + state.interaction_queue.items.len;
+    const q_badge: []const u8 = if (q_total > 1)
+        (if (zh) try fa.print(" 队列 1/{d}", .{q_total}) else try fa.print(" [1/{d} queued]", .{q_total}))
+    else
+        "";
+    const q_badge_w = hdr_win.gwidth(q_badge);
     const q_hdr_txt = if (total_opts > opt_vis_rows and opt_vis_rows > 0)
         try fa.print("{s}  [{d}-{d}/{d}]", .{
             if (pq.multi_select) (if (zh) " ? 等待回答（多选）" else " ? Question (multi-select)") else (if (zh) " ? 等待回答" else " ? Question"),
@@ -4170,9 +4420,15 @@ pub fn renderQuestionPanel(
     else
         (if (zh) " ? 等待回答" else " ? Question");
     _ = hdr_win.printSegment(.{
-        .text = try truncateUtf8ToWidth(fa, q_hdr_txt, row_w),
+        .text = try truncateUtf8ToWidth(fa, q_hdr_txt, row_w -| (q_badge_w + 1)),
         .style = .{ .fg = tokens.fg_primary, .bg = hdr_bg, .bold = true },
     }, .{ .row_offset = 0 });
+    if (q_badge.len > 0 and hdr_win.width > q_badge_w + 2) {
+        _ = hdr_win.printSegment(.{
+            .text = q_badge,
+            .style = .{ .fg = tokens.accent, .bg = hdr_bg, .bold = true },
+        }, .{ .row_offset = 0, .col_offset = hdr_win.width -| q_badge_w });
+    }
 
     var drawn_opts: usize = 0;
     while (drawn_opts < opt_vis_rows and pq.vp.scroll_offset + drawn_opts < total_opts and cur_row < body_limit) : (drawn_opts += 1) {
@@ -4537,6 +4793,136 @@ pub fn renderRewindPanel(
         foot_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = .{ .fg = tokens.fg_muted, .bg = hdr_bg } });
         const hint_shown = try truncateUtf8ToWidth(fa, hint, @max(@as(usize, 4), inner_w -| 2));
         bindFooter(state, foot_win, 0, 1, hint_shown, .{ .kind = .rewind, .key = 0, .request = @backingInt(state.rewind_step) });
+        renderKeycapHintLine(foot_win, 0, 1, @intCast(inner_w -| 1), hint_shown, tokens, hdr_bg);
+    }
+}
+
+pub fn renderAgentsModal(
+    fa: std.mem.Allocator,
+    win: vaxis.Window,
+    tokens: ThemeTokens,
+    state: *TuiAppState,
+    margin_x: u16,
+    comp_w: u16,
+    top_hdr_rows: u16,
+    composer_chrome_from_bottom: u16,
+) !void {
+    const avail_h: u16 = win.height -| (top_hdr_rows + composer_chrome_from_bottom);
+    if (comp_w < 20 or avail_h < 6) return;
+
+    const total_items: usize = 1 + state.subagents.items.len;
+    state.agents_vp.total_items = total_items;
+    if (state.agents_vp.selected >= total_items) state.agents_vp.selected = total_items - 1;
+
+    const max_vis: usize = @min(Layout.slash_popup_max_rows, @as(usize, avail_h -| 6));
+    const desired_vis: usize = @max(@as(usize, 1), @min(total_items, max_vis));
+    const desired_h: usize = if (state.focus_layout) Layout.focus_panel_height else Layout.panel_border_rows + 4 + desired_vis;
+    const ph: u16 = @intCast(@min(desired_h, avail_h));
+    const py: i17 = @intCast(win.height - composer_chrome_from_bottom - ph);
+    const hdr_bg = if (tokens.mode == .no_color) tokens.bg_card else tokens.bg_card_header;
+    const mwin = panelWindow(win, tokens, .{
+        .x_off = @intCast(margin_x),
+        .y_off = py,
+        .width = comp_w,
+        .height = ph,
+        .border = .{ .where = .all, .style = .{ .fg = tokens.border_focus, .bg = tokens.bg_card }, .glyphs = .single_rounded },
+    });
+    mwin.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.cardStyle() });
+    const inner_w: usize = @max(@as(usize, 12), @as(usize, mwin.width));
+    const body_top: u16 = if (mwin.height >= 4) 2 else 1;
+    const body_limit: u16 = mwin.height -| 2;
+    const vis_rows: usize = @max(@as(usize, 1), @min(total_items, @as(usize, body_limit -| body_top)));
+    state.agents_vp.ensureVisible(vis_rows);
+
+    const hdr_win = mwin.child(.{ .x_off = 0, .y_off = 0, .width = mwin.width, .height = 1 });
+    hdr_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = .{ .fg = tokens.border_focus, .bg = hdr_bg } });
+    const title = state.language().text(" ◈ Agents · Session Tree", " ◈ 代理会话树");
+    _ = hdr_win.printSegment(.{
+        .text = try truncateUtf8ToWidth(fa, title, inner_w),
+        .style = .{ .fg = tokens.fg_primary, .bg = hdr_bg, .bold = true },
+    }, .{ .row_offset = 0 });
+    try renderPopupCounterBadge(fa, win, margin_x, comp_w, py, state.agents_vp.selected, total_items, tokens);
+
+    if (!tokens.workbench and mwin.height >= 4) {
+        try renderHairlineDivider(fa, mwin, 1, tokens.border, tokens.bg_card);
+        try renderHairlineDivider(fa, mwin, @intCast(mwin.height - 2), tokens.border, tokens.bg_card);
+    }
+
+    var r: usize = 0;
+    while (r < vis_rows and state.agents_vp.scroll_offset + r < total_items) : (r += 1) {
+        const draw_y: u16 = body_top + @as(u16, @intCast(r));
+        if (draw_y >= body_limit) break;
+        const idx = state.agents_vp.scroll_offset + r;
+        const is_sel = (idx == state.agents_vp.selected);
+        const row_bg = if (is_sel) tokens.selection_bg else tokens.bg_card;
+        const row_st: vaxis.Style = if (is_sel)
+            (if (tokens.mode == .no_color) .{ .reverse = true, .bold = true } else .{ .fg = tokens.fg_primary, .bg = row_bg, .bold = true })
+        else
+            tokens.cardStyle();
+        const rwin = mwin.child(.{ .x_off = 0, .y_off = @intCast(draw_y), .width = mwin.width, .height = 1 });
+        rwin.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = row_st });
+
+        const marker = if (is_sel) "▸" else " ";
+        if (idx == 0) {
+            const root_tag = if (!state.child_view.active)
+                state.language().text("active", "当前")
+            else
+                state.language().text("return", "返回");
+            const root_line = if (state.root_session_id_len > 0)
+                try fa.print(" {s} ◆ root ({s})  [{s}]", .{ marker, state.rootSessionId(), root_tag })
+            else
+                try fa.print(" {s} ◆ root  [{s}]", .{ marker, root_tag });
+            _ = rwin.printSegment(.{
+                .text = try truncateUtf8ToWidth(fa, root_line, inner_w),
+                .style = if (is_sel) row_st else .{ .fg = tokens.accent, .bg = row_bg, .bold = !state.child_view.active },
+            }, .{ .col_offset = 0 });
+        } else {
+            const sub_idx = idx - 1;
+            const sub = state.subagents.items[sub_idx];
+            const branch = if (sub_idx + 1 == state.subagents.items.len) "└─" else "├─";
+            const g: []const u8 = if (sub.status.isActive())
+                (if (state.focus_layout) state.activityMark() else md_mod.brailleSpinner(state.shimmer_phase))
+            else
+                sub.status.glyph();
+            const role_s = if (sub.role.len > 0) sub.role else "subagent";
+            const viewing = state.child_view.active and std.mem.eql(u8, state.child_view.sessionId(), sub.session_id);
+            const badge = if (viewing) state.language().text("viewing", "查看中") else sub.status.shortLabel();
+            const badge_w = utf8DisplayWidth(badge);
+            const reserve_r = badge_w + 2;
+            const desc = if (sub.objective.len > 0) sub.objective else if (sub.summary.len > 0) sub.summary else sub.session_id;
+            const left_raw = if (sub.steps > 0)
+                try fa.print(" {s} {s} {s} [{s}] {s} · {d}s · {s}", .{ marker, branch, g, role_s, sub.session_id, sub.steps, desc })
+            else
+                try fa.print(" {s} {s} {s} [{s}] {s} · {s}", .{ marker, branch, g, role_s, sub.session_id, desc });
+            const left_budget = if (inner_w > reserve_r + 2) inner_w - (reserve_r + 2) else @max(@as(usize, 4), inner_w / 2);
+            _ = rwin.printSegment(.{
+                .text = try truncateUtf8ToWidth(fa, left_raw, left_budget),
+                .style = row_st,
+            }, .{ .col_offset = 0 });
+            if (inner_w > reserve_r + 1) {
+                const bcol: u16 = @intCast(inner_w - reserve_r);
+                const bfg: vaxis.Color = switch (sub.status) {
+                    .spawned, .running, .waiting => tokens.accent,
+                    .completed => tokens.ok,
+                    .failed => tokens.err,
+                    .interrupted, .needs_reconciliation => tokens.warn,
+                };
+                _ = rwin.printSegment(.{
+                    .text = badge,
+                    .style = if (tokens.mode == .no_color) row_st else .{ .fg = bfg, .bg = row_bg, .bold = true },
+                }, .{ .col_offset = bcol });
+            }
+        }
+    }
+
+    if (mwin.height >= 4) {
+        const hint = state.language().text(
+            "↑/↓ select · Enter inspect (read-only) · x cancel · r refresh · Esc close",
+            "↑/↓ 选择 · Enter 只读查看 · x 中断 · r 刷新 · Esc 关闭",
+        );
+        const foot_win = mwin.child(.{ .x_off = 0, .y_off = @intCast(mwin.height - 1), .width = mwin.width, .height = 1 });
+        foot_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = .{ .fg = tokens.fg_muted, .bg = hdr_bg } });
+        const hint_shown = try truncateUtf8ToWidth(fa, hint, @max(@as(usize, 4), inner_w -| 2));
         renderKeycapHintLine(foot_win, 0, 1, @intCast(inner_w -| 1), hint_shown, tokens, hdr_bg);
     }
 }

@@ -229,6 +229,8 @@ pub const SubagentConfig = struct {
     lineage: SessionLineage,
     cwd: []u8,
     worktree_id: []u8,
+    worktree_repo_root: []u8 = &.{},
+    auto_created_worktree: bool = false,
     isolation: ext_mod.AgentIsolation,
     effective_permission_mode: ext_mod.PermissionMode,
     effective_sandbox_mode: ext_mod.SandboxMode,
@@ -250,6 +252,7 @@ pub const SubagentConfig = struct {
         if (self.lineage.role.len > 0) alloc.free(self.lineage.role);
         if (self.cwd.len > 0) alloc.free(self.cwd);
         if (self.worktree_id.len > 0) alloc.free(self.worktree_id);
+        if (self.worktree_repo_root.len > 0) alloc.free(self.worktree_repo_root);
         for (self.effective_tools) |t| alloc.free(t);
         alloc.free(self.effective_tools);
         if (self.model.len > 0) alloc.free(self.model);
@@ -962,6 +965,8 @@ pub const Session = struct {
     owned_model: ?[]u8 = null,
     owned_reasoning_effort: ?[]u8 = null,
     owned_shell: ?[]u8 = null,
+    owned_worktree_repo_root: []u8 = &.{},
+    auto_created_worktree: bool = false,
     active_effort: ext_mod.EffortLevel = .xhigh,
     active_max_output_tokens: u32 = ext_mod.default_max_output_tokens,
     active_supports_vision: bool = true,
@@ -1069,7 +1074,12 @@ pub const Session = struct {
         self.tree_events.deinit(l0);
         for (self.subagent_events.items) |*sev| sev.deinit(l0);
         self.subagent_events.deinit(l0);
-        for (self.children.items) |*cr| cr.deinit(l0);
+        for (self.children.items) |*cr| {
+            if (cr.auto_created_worktree and cr.worktree_path.len > 0 and cr.worktree_repo_root.len > 0) {
+                _ = cleanupWorktreeIsolation(self.io, l0, self.cfg.host_env, cr.worktree_repo_root, cr.worktree_path, false);
+            }
+            cr.deinit(l0);
+        }
         self.children.deinit(l0);
         for (self.child_workspace_unknown_calls.items) |*wu| wu.deinit(l0);
         self.child_workspace_unknown_calls.deinit(l0);
@@ -1111,6 +1121,7 @@ pub const Session = struct {
         if (self.owned_model) |md| l0.free(md);
         if (self.owned_reasoning_effort) |re| l0.free(re);
         if (self.owned_shell) |sh| l0.free(sh);
+        if (self.owned_worktree_repo_root.len > 0) l0.free(self.owned_worktree_repo_root);
 
         var mr_it = self.last_models_refresh_ms.iterator();
         while (mr_it.next()) |e| l0.free(e.key_ptr.*);
@@ -3406,17 +3417,51 @@ pub const Session = struct {
         return "root";
     }
 
+    /// Provisioned Git worktree for `isolation == .worktree` subagents (`owned_transfer`, freed via `deinit(alloc)`).
+    pub const WorktreeAllocation = struct {
+        worktree_id: []u8,
+        worktree_path: []u8,
+        repo_root: []u8,
+
+        pub fn deinit(self: *WorktreeAllocation, alloc: std.mem.Allocator) void {
+            if (self.worktree_id.len > 0) alloc.free(self.worktree_id);
+            if (self.worktree_path.len > 0) alloc.free(self.worktree_path);
+            if (self.repo_root.len > 0) alloc.free(self.repo_root);
+        }
+    };
+
     /// Resolves host-enforced `SubagentConfig` (`owned_transfer`, freed via `deinit(alloc)`) from `opts` (`borrowed_in_cb`).
     pub fn resolveSubagentConfig(self: *Session, alloc: std.mem.Allocator, opts: SessionSpawnOpts) !SubagentConfig {
         return resolveSubagentConfigImpl(self, alloc, opts, null);
     }
 
     /// Spawns a durable child `Session` executing C1 (`session_meta`) + C2 (`initial` `InputEnvelope` + runner start).
+    /// Automatically provisions a detached Git worktree when role requires `isolation == .worktree` and `opts.isolated_cwd == null`.
     /// Returns `owned_transfer` `SpawnedChild` (freed via `deinit(alloc)`). `opts` is `borrowed_in_cb`.
     pub fn spawn(self: *Session, alloc: std.mem.Allocator, opts: SessionSpawnOpts) !SpawnedChild {
-        var sub_cfg = try self.resolveSubagentConfig(alloc, opts);
+        var wt_opt = try prepareWorktreeForSpawnOpts(self, alloc, opts);
+        defer if (wt_opt) |*wt| wt.deinit(alloc);
+        var wt_transferred = false;
+        errdefer if (!wt_transferred) {
+            if (wt_opt) |wt| _ = cleanupWorktreeIsolation(self.io, alloc, self.cfg.host_env, wt.repo_root, wt.worktree_path, true);
+        };
+
+        var eff_opts = opts;
+        if (wt_opt) |wt| {
+            eff_opts.isolated_cwd = wt.worktree_path;
+            eff_opts.worktree_id = wt.worktree_id;
+        }
+        var sub_cfg = try self.resolveSubagentConfig(alloc, eff_opts);
         defer sub_cfg.deinit(alloc);
-        return spawnChildFromConfig(self, alloc, &sub_cfg, opts.objective, opts.call_id, opts.mode);
+        if (wt_opt) |wt| {
+            sub_cfg.worktree_repo_root = try alloc.dupe(u8, wt.repo_root);
+            sub_cfg.auto_created_worktree = true;
+            wt_transferred = true;
+        }
+        errdefer if (sub_cfg.auto_created_worktree) {
+            _ = cleanupWorktreeIsolation(self.io, alloc, self.cfg.host_env, sub_cfg.worktree_repo_root, sub_cfg.cwd, true);
+        };
+        return spawnChildFromConfig(self, alloc, &sub_cfg, eff_opts.objective, eff_opts.call_id, eff_opts.mode);
     }
 
     /// Delivers `env` (`borrowed_in_cb`) to target child mailbox with `message_id` dedup and explicit `too_late` for post-turn `steer`.
@@ -4525,6 +4570,7 @@ pub const SessionEntry = struct {
     leases: u32 = 0,
     runner_started: bool = false,
     runner_exited: bool = false,
+    cleanup_worktree_on_exit: bool = false,
 };
 
 /// 轻量会话树管理器：统一托管 `SharedResources` 与所有 `SessionEntry` 的固定地址生命周期及租约计数。
@@ -4729,11 +4775,35 @@ pub const SessionManager = struct {
         }
     }
 
-    fn hasActiveLeasesLocked(self: *const SessionManager) bool {
+    pub fn hasActiveLeasesLocked(self: *const SessionManager) bool {
         for (self.entries.items) |entry| {
             if (entry.leases > 0) return true;
         }
         return false;
+    }
+
+    pub const CloseWorktreeOutcome = enum {
+        not_found,
+        pending_runner_exit,
+        already_stopped_claimed,
+        already_claimed,
+    };
+
+    pub fn requestCloseAndClaimWorktreeCleanup(self: *SessionManager, session_id: []const u8) CloseWorktreeOutcome {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        for (self.entries.items) |entry| {
+            if (std.mem.eql(u8, entry.session_id, session_id)) {
+                if (!entry.runner_exited and entry.lifecycle != .closed) {
+                    entry.cleanup_worktree_on_exit = true;
+                    return .pending_runner_exit;
+                }
+                if (entry.cleanup_worktree_on_exit) return .already_claimed;
+                entry.cleanup_worktree_on_exit = true;
+                return .already_stopped_claimed;
+            }
+        }
+        return .not_found;
     }
 };
 
@@ -5178,10 +5248,19 @@ fn commitStagedWalHydration(
 fn resetDelegationStateForRootSwitch(self: *Session) void {
     const l0 = self.allocs.l0;
     const mgr = self.manager orelse self.owned_manager;
-    var old_ids: std.ArrayList([]u8) = .empty;
+    const OldChildCleanup = struct {
+        id: []u8,
+        wt_path: []u8 = &.{},
+        wt_repo_root: []u8 = &.{},
+    };
+    var old_children: std.ArrayList(OldChildCleanup) = .empty;
     defer {
-        for (old_ids.items) |id| l0.free(id);
-        old_ids.deinit(l0);
+        for (old_children.items) |oc| {
+            l0.free(oc.id);
+            if (oc.wt_path.len > 0) l0.free(oc.wt_path);
+            if (oc.wt_repo_root.len > 0) l0.free(oc.wt_repo_root);
+        }
+        old_children.deinit(l0);
     }
 
     {
@@ -5189,10 +5268,22 @@ fn resetDelegationStateForRootSwitch(self: *Session) void {
         defer self.mailbox_mutex.unlock(self.io);
 
         for (self.children.items) |*cr| {
-            const dup = l0.dupe(u8, cr.child_session_id) catch null;
-            if (dup) |d| {
-                old_ids.append(l0, d) catch l0.free(d);
-            }
+            if (l0.dupe(u8, cr.child_session_id)) |id_d| {
+                var entry: OldChildCleanup = .{ .id = id_d };
+                if (cr.auto_created_worktree and cr.worktree_path.len > 0 and cr.worktree_repo_root.len > 0) {
+                    if (l0.dupe(u8, cr.worktree_path)) |wp| {
+                        if (l0.dupe(u8, cr.worktree_repo_root)) |wr| {
+                            entry.wt_path = wp;
+                            entry.wt_repo_root = wr;
+                        } else |_| l0.free(wp);
+                    } else |_| {}
+                }
+                old_children.append(l0, entry) catch {
+                    l0.free(entry.id);
+                    if (entry.wt_path.len > 0) l0.free(entry.wt_path);
+                    if (entry.wt_repo_root.len > 0) l0.free(entry.wt_repo_root);
+                };
+            } else |_| {}
             cr.deinit(l0);
         }
         self.children.clearRetainingCapacity();
@@ -5224,13 +5315,24 @@ fn resetDelegationStateForRootSwitch(self: *Session) void {
     }
 
     if (mgr) |m| {
-        for (old_ids.items) |cid| {
-            if (m.acquireLease(cid)) |entry| {
+        for (old_children.items) |oc| {
+            const wt_outcome = m.requestCloseAndClaimWorktreeCleanup(oc.id);
+            if (m.acquireLease(oc.id)) |entry| {
                 defer m.releaseLease(entry);
                 entry.session.pushCommand(.close) catch {
                     entry.session.cancel_scope.cancel(self.io);
                     entry.session.cancelPendingInteractions();
                 };
+            } else if ((wt_outcome == .already_stopped_claimed or wt_outcome == .not_found) and
+                oc.wt_path.len > 0 and oc.wt_repo_root.len > 0)
+            {
+                _ = cleanupWorktreeIsolation(self.io, l0, self.cfg.host_env, oc.wt_repo_root, oc.wt_path, false);
+            }
+        }
+    } else {
+        for (old_children.items) |oc| {
+            if (oc.wt_path.len > 0 and oc.wt_repo_root.len > 0) {
+                _ = cleanupWorktreeIsolation(self.io, l0, self.cfg.host_env, oc.wt_repo_root, oc.wt_path, false);
             }
         }
     }
@@ -5717,6 +5819,9 @@ const ChildRecord = struct {
     host_op_id: [32]u8,
     wal_path: []u8 = &.{},
     isolation: ext_mod.AgentIsolation = .shared_readonly,
+    worktree_path: []u8 = &.{},
+    worktree_repo_root: []u8 = &.{},
+    auto_created_worktree: bool = false,
     background: bool = false,
     parent_branch_generation: u32 = 0,
     status: SubagentStatus = .running,
@@ -5736,6 +5841,8 @@ const ChildRecord = struct {
         if (self.objective.len > 0) l0.free(self.objective);
         if (self.call_id.len > 0) l0.free(self.call_id);
         if (self.wal_path.len > 0) l0.free(self.wal_path);
+        if (self.worktree_path.len > 0) l0.free(self.worktree_path);
+        if (self.worktree_repo_root.len > 0) l0.free(self.worktree_repo_root);
         if (self.summary.len > 0) l0.free(self.summary);
     }
 };
@@ -5944,8 +6051,22 @@ fn sessionEntryRunner(mgr: *SessionManager, entry: *SessionEntry) void {
     mgr.mutex.lockUncancelable(mgr.io);
     entry.runner_exited = true;
     entry.lifecycle = .closed;
+    const do_wt_cleanup = entry.cleanup_worktree_on_exit and
+        entry.session.auto_created_worktree and
+        entry.session.owned_worktree_repo_root.len > 0 and
+        entry.session.session_cwd.len > 0;
     mgr.cond.broadcast(mgr.io);
     mgr.mutex.unlock(mgr.io);
+    if (do_wt_cleanup) {
+        _ = cleanupWorktreeIsolation(
+            entry.session.io,
+            entry.session.allocs.l0,
+            entry.session.cfg.host_env,
+            entry.session.owned_worktree_repo_root,
+            entry.session.session_cwd,
+            false,
+        );
+    }
 }
 
 fn cloneSessionLineage(l0: std.mem.Allocator, lin: SessionLineage) !SessionLineage {
@@ -9045,7 +9166,12 @@ fn executeToolBatchWithCancel(
     var approved: std.ArrayList(ApprovedCall) = .empty;
     var pending_spawns: std.ArrayList(PendingSpawn) = .empty;
     defer {
-        for (pending_spawns.items) |*ps| ps.sub_cfg.deinit(self.allocs.l0);
+        for (pending_spawns.items) |*ps| {
+            if (!ps.launched and ps.sub_cfg.auto_created_worktree) {
+                _ = cleanupWorktreeIsolation(self.io, self.allocs.l0, self.cfg.host_env, ps.sub_cfg.worktree_repo_root, ps.sub_cfg.cwd, true);
+            }
+            ps.sub_cfg.deinit(self.allocs.l0);
+        }
         pending_spawns.deinit(self.allocs.l0);
     }
     var pending_sends: std.ArrayList(PendingSendInput) = .empty;
@@ -9234,7 +9360,29 @@ fn executeToolBatchWithCancel(
                 continue;
             };
             parsed_opts.call_id = tc.id;
+            var wt_opt = prepareWorktreeForSpawnOpts(self, self.allocs.l0, parsed_opts) catch |err| {
+                const msg = try l2.print("[SUBAGENT_ERROR] Failed to prepare worktree isolation: {s}", .{@errorName(err)});
+                try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, effective_args, msg, &step_outcomes, &pre_committed);
+                continue;
+            };
+            defer if (wt_opt) |*wt| wt.deinit(self.allocs.l0);
+            var wt_transferred = false;
+            errdefer if (!wt_transferred) {
+                if (wt_opt) |wt| {
+                    _ = cleanupWorktreeIsolation(self.io, self.allocs.l0, self.cfg.host_env, wt.repo_root, wt.worktree_path, true);
+                }
+            };
+            if (wt_opt) |wt| {
+                parsed_opts.isolated_cwd = wt.worktree_path;
+                parsed_opts.worktree_id = wt.worktree_id;
+            }
             var sub_cfg = resolveSubagentConfigImpl(self, self.allocs.l0, parsed_opts, batch_new_spawns) catch |err| {
+                if (!wt_transferred) {
+                    if (wt_opt) |wt| {
+                        _ = cleanupWorktreeIsolation(self.io, self.allocs.l0, self.cfg.host_env, wt.repo_root, wt.worktree_path, true);
+                        wt_transferred = true;
+                    }
+                }
                 const msg = switch (err) {
                     error.MaxDepthExceeded => "[TOOL_DENIED code=MAX_DEPTH_EXCEEDED] Subagent nesting depth limit reached.",
                     error.SubagentQuotaExceeded => "[TOOL_DENIED code=SUBAGENT_QUOTA_EXCEEDED] Active or total subagent spawn limit reached.",
@@ -9245,7 +9393,17 @@ fn executeToolBatchWithCancel(
                 try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, effective_args, msg, &step_outcomes, &pre_committed);
                 continue;
             };
-            errdefer sub_cfg.deinit(self.allocs.l0);
+            errdefer {
+                if (sub_cfg.auto_created_worktree) {
+                    _ = cleanupWorktreeIsolation(self.io, self.allocs.l0, self.cfg.host_env, sub_cfg.worktree_repo_root, sub_cfg.cwd, true);
+                }
+                sub_cfg.deinit(self.allocs.l0);
+            }
+            if (wt_opt) |wt| {
+                sub_cfg.worktree_repo_root = try self.allocs.l0.dupe(u8, wt.repo_root);
+                sub_cfg.auto_created_worktree = true;
+                wt_transferred = true;
+            }
             has_side_effect = true;
             batch_new_spawns += 1;
             try pending_spawns.append(self.allocs.l0, .{
@@ -11791,6 +11949,10 @@ fn spawnChildWithOptionalP2(
     child.cfg.lineage = child.lineage;
     child.parent_session = self;
     child.subagent_meta_sha256 = meta_sha;
+    if (sub_cfg.auto_created_worktree and sub_cfg.worktree_repo_root.len > 0) {
+        child.owned_worktree_repo_root = try l0.dupe(u8, sub_cfg.worktree_repo_root);
+        child.auto_created_worktree = true;
+    }
 
     const entry = try mgr.registerSession(sub_cfg.child_session_id, child);
 
@@ -11817,6 +11979,10 @@ fn spawnChildWithOptionalP2(
         errdefer if (call_d.len > 0) l0.free(call_d);
         const wp_d: []u8 = if (child_wal_path.len > 0) try l0.dupe(u8, child_wal_path) else &.{};
         errdefer if (wp_d.len > 0) l0.free(wp_d);
+        const wt_path_d: []u8 = if (sub_cfg.auto_created_worktree and sub_cfg.cwd.len > 0) try l0.dupe(u8, sub_cfg.cwd) else &.{};
+        errdefer if (wt_path_d.len > 0) l0.free(wt_path_d);
+        const wt_root_d: []u8 = if (sub_cfg.auto_created_worktree and sub_cfg.worktree_repo_root.len > 0) try l0.dupe(u8, sub_cfg.worktree_repo_root) else &.{};
+        errdefer if (wt_root_d.len > 0) l0.free(wt_root_d);
 
         self.mailbox_mutex.lockUncancelable(self.io);
         defer self.mailbox_mutex.unlock(self.io);
@@ -11829,6 +11995,9 @@ fn spawnChildWithOptionalP2(
             .host_op_id = sub_cfg.host_op_id,
             .wal_path = wp_d,
             .isolation = sub_cfg.isolation,
+            .worktree_path = wt_path_d,
+            .worktree_repo_root = wt_root_d,
+            .auto_created_worktree = sub_cfg.auto_created_worktree,
             .background = (mode == .background),
             .parent_branch_generation = sub_cfg.lineage.parent_branch_generation,
             .status = .running,
@@ -12165,24 +12334,49 @@ fn waitForChildCompletion(
 }
 
 fn closeChildImpl(self: *Session, child_id: []const u8) bool {
+    const l0 = self.allocs.l0;
     const mgr = self.manager orelse self.owned_manager orelse return false;
     var found = false;
+    var wt_path_dup: []u8 = &.{};
+    var wt_root_dup: []u8 = &.{};
+    defer {
+        if (wt_path_dup.len > 0) l0.free(wt_path_dup);
+        if (wt_root_dup.len > 0) l0.free(wt_root_dup);
+    }
     self.mailbox_mutex.lockUncancelable(self.io);
     for (self.children.items) |cr| {
         if (std.mem.eql(u8, cr.child_session_id, child_id)) {
             found = true;
+            if (cr.auto_created_worktree and cr.worktree_path.len > 0 and cr.worktree_repo_root.len > 0) {
+                wt_path_dup = l0.dupe(u8, cr.worktree_path) catch &.{};
+                wt_root_dup = l0.dupe(u8, cr.worktree_repo_root) catch &.{};
+            }
             break;
         }
     }
     self.mailbox_mutex.unlock(self.io);
     if (!found) return false;
 
-    const entry = mgr.acquireLease(child_id) orelse return true;
-    defer mgr.releaseLease(entry);
-    entry.session.pushCommand(.close) catch {
-        entry.session.cancel_scope.cancel(self.io);
-        entry.session.cancelPendingInteractions();
-    };
+    const wt_outcome = mgr.requestCloseAndClaimWorktreeCleanup(child_id);
+    if (mgr.acquireLease(child_id)) |entry| {
+        defer mgr.releaseLease(entry);
+        entry.session.pushCommand(.close) catch {
+            entry.session.cancel_scope.cancel(self.io);
+            entry.session.cancelPendingInteractions();
+        };
+    }
+    if ((wt_outcome == .already_stopped_claimed or wt_outcome == .not_found) and wt_path_dup.len > 0 and wt_root_dup.len > 0) {
+        if (cleanupWorktreeIsolation(self.io, l0, self.cfg.host_env, wt_root_dup, wt_path_dup, false)) {
+            self.mailbox_mutex.lockUncancelable(self.io);
+            defer self.mailbox_mutex.unlock(self.io);
+            for (self.children.items) |*cr| {
+                if (std.mem.eql(u8, cr.child_session_id, child_id)) {
+                    cr.auto_created_worktree = false;
+                    break;
+                }
+            }
+        }
+    }
     return true;
 }
 
@@ -12463,6 +12657,7 @@ fn deliverChildCompletionToParent(
         .failed => .failed,
     };
     const sum_slice = clampUtf8Bytes(if (report_ref.inline_text.len > 0) report_ref.inline_text else err_msg, 512);
+    var agg_status: SubagentStatus = sub_status;
 
     defer {
         if (role_copy.len > 0) pl0.free(role_copy);
@@ -12496,6 +12691,7 @@ fn deliverChildCompletionToParent(
             cr.status = sub_status;
             cr.finished_ms = std.Io.Timestamp.now(parent.io, .awake).toMilliseconds();
         }
+        agg_status = cr.status;
         cr.steps +|= steps;
         cr.tokens +|= tokens;
         if (cr.summary.len > 0) pl0.free(cr.summary);
@@ -12530,7 +12726,7 @@ fn deliverChildCompletionToParent(
         .parent_session_id = lin.parent_session_id,
         .role = role_copy,
         .objective = obj_copy,
-        .status = sub_status,
+        .status = agg_status,
         .isolation = child_iso,
         .summary = sum_slice,
         .elapsed_ms = elapsed_ms,
@@ -12540,6 +12736,175 @@ fn deliverChildCompletionToParent(
         .background = is_bg,
         .branch_generation = parent_bg,
     }) catch {};
+}
+
+fn runGitWorktreeCmd(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    env_map: ?*const std.process.Environ.Map,
+    cwd_path: []const u8,
+    argv: []const []const u8,
+) !struct { ok: bool, stdout: []u8 } {
+    const res = try std.process.run(alloc, io, .{
+        .argv = argv,
+        .cwd = .{ .path = cwd_path },
+        .environ_map = env_map,
+        .stdout_limit = .limited(64 * 1024),
+        .stderr_limit = .limited(16 * 1024),
+    });
+    defer alloc.free(res.stderr);
+    const ok = switch (res.term) {
+        .exited => |code| code == 0,
+        else => false,
+    };
+    return .{ .ok = ok, .stdout = res.stdout };
+}
+
+fn prepareWorktreeForSpawnOpts(
+    self: *Session,
+    alloc: std.mem.Allocator,
+    opts: SessionSpawnOpts,
+) !?Session.WorktreeAllocation {
+    if (opts.isolated_cwd) |ic| {
+        if (ic.len > 0) return null;
+    }
+    const role_name: []const u8 = if (opts.role) |r| (if (r.len > 0) r else "explore") else "explore";
+    const role_def = self.ext.findAgentDef(role_name) orelse return null;
+    if (role_def.isolation != .worktree) return null;
+    return prepareWorktreeIsolation(
+        self.io,
+        alloc,
+        self.cfg.host_env,
+        self.effectiveCwd(),
+        resolveParentSessionsDir(self),
+        role_def.name,
+    );
+}
+
+/// Provisions a detached Git worktree outside the parent working tree when `parent_cwd` is a Git repo with a valid `HEAD`.
+/// Returns `null` if `parent_cwd` is not a Git repository or lacks a `HEAD` commit.
+/// All input slices are `borrowed_in_cb`; returned `WorktreeAllocation` is `owned_transfer` (freed via `deinit(alloc)`).
+fn prepareWorktreeIsolation(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    env_map: ?*const std.process.Environ.Map,
+    parent_cwd: []const u8,
+    sessions_dir_opt: ?[]const u8,
+    role_hint: []const u8,
+) !?Session.WorktreeAllocation {
+    const top_res = runGitWorktreeCmd(io, alloc, env_map, parent_cwd, &.{ "git", "rev-parse", "--show-toplevel" }) catch return null;
+    defer alloc.free(top_res.stdout);
+    if (!top_res.ok) return null;
+    const raw_root = std.mem.trim(u8, top_res.stdout, " \t\r\n");
+    if (raw_root.len == 0) return null;
+    const repo_root = try alloc.dupe(u8, raw_root);
+    errdefer alloc.free(repo_root);
+
+    const head_res = runGitWorktreeCmd(io, alloc, env_map, repo_root, &.{ "git", "rev-parse", "--verify", "HEAD" }) catch return null;
+    defer alloc.free(head_res.stdout);
+    if (!head_res.ok) return null;
+
+    var rand_bytes: [4]u8 = undefined;
+    io.random(&rand_bytes);
+    const rand_val = std.mem.readInt(u32, &rand_bytes, .big);
+
+    var safe_role: [24]u8 = undefined;
+    var sr_len: usize = 0;
+    for (role_hint) |c| {
+        if (sr_len >= safe_role.len) break;
+        if (std.ascii.isAlphanumeric(c) or c == '_' or c == '-') {
+            safe_role[sr_len] = c;
+            sr_len += 1;
+        }
+    }
+    const role_slug = if (sr_len > 0) safe_role[0..sr_len] else "agent";
+    const wt_id = try alloc.print("wt-{s}-{x:0>8}", .{ role_slug, rand_val });
+    errdefer alloc.free(wt_id);
+
+    const wt_parent = if (sessions_dir_opt) |sdir| blk: {
+        if (sdir.len > 0) break :blk try alloc.print("{s}/worktrees", .{std.mem.trimEnd(u8, sdir, "/\\")});
+        const repo_parent = std.fs.path.dirname(repo_root) orelse ".";
+        break :blk try alloc.print("{s}/.zbit-worktrees", .{repo_parent});
+    } else blk: {
+        const repo_parent = std.fs.path.dirname(repo_root) orelse ".";
+        break :blk try alloc.print("{s}/.zbit-worktrees", .{repo_parent});
+    };
+    defer alloc.free(wt_parent);
+
+    try std.Io.Dir.cwd().createDirPath(io, wt_parent);
+    const wt_path = try alloc.print("{s}/{s}", .{ wt_parent, wt_id });
+    errdefer alloc.free(wt_path);
+
+    const add_res = try runGitWorktreeCmd(io, alloc, env_map, repo_root, &.{ "git", "worktree", "add", "--detach", wt_path, "HEAD" });
+    defer alloc.free(add_res.stdout);
+    if (!add_res.ok) return error.WorktreePrepareFailed;
+
+    const abs_wt = if (std.Io.Dir.cwd().realPathFileAlloc(io, wt_path, alloc)) |real_z| blk: {
+        defer alloc.free(real_z);
+        break :blk try alloc.dupe(u8, real_z);
+    } else |_| try alloc.dupe(u8, wt_path);
+    alloc.free(wt_path);
+
+    return .{
+        .worktree_id = wt_id,
+        .worktree_path = abs_wt,
+        .repo_root = repo_root,
+    };
+}
+
+/// Fail-safe cleanup for an isolated Git worktree.
+/// When `force == false`, verifies (1) `git status --porcelain` is clean, (2) detached `HEAD` has no unintegrated child commits
+/// (`git merge-base --is-ancestor <wt_head> HEAD`), and (3) `git worktree remove` itself succeeds (never deleting locked/dirty dirs).
+/// All slices are `borrowed_in_cb`.
+fn cleanupWorktreeIsolation(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    env_map: ?*const std.process.Environ.Map,
+    repo_root: []const u8,
+    worktree_path: []const u8,
+    force: bool,
+) bool {
+    if (repo_root.len == 0 or worktree_path.len == 0) return false;
+    std.Io.Dir.cwd().access(io, worktree_path, .{}) catch return true;
+    if (!force) {
+        const st_res = runGitWorktreeCmd(io, alloc, env_map, worktree_path, &.{ "git", "status", "--porcelain" }) catch return false;
+        defer alloc.free(st_res.stdout);
+        if (!st_res.ok) return false;
+        if (std.mem.trim(u8, st_res.stdout, " \t\r\n").len > 0) {
+            return false;
+        }
+
+        const wt_head_res = runGitWorktreeCmd(io, alloc, env_map, worktree_path, &.{ "git", "rev-parse", "--verify", "HEAD" }) catch return false;
+        defer alloc.free(wt_head_res.stdout);
+        if (!wt_head_res.ok) return false;
+        const wt_head = std.mem.trim(u8, wt_head_res.stdout, " \t\r\n");
+        if (wt_head.len == 0) return false;
+
+        const anc_res = runGitWorktreeCmd(io, alloc, env_map, repo_root, &.{ "git", "merge-base", "--is-ancestor", wt_head, "HEAD" }) catch return false;
+        defer alloc.free(anc_res.stdout);
+        if (!anc_res.ok) return false;
+    }
+    const rm_res = if (force)
+        runGitWorktreeCmd(io, alloc, env_map, repo_root, &.{ "git", "worktree", "remove", "--force", worktree_path }) catch null
+    else
+        runGitWorktreeCmd(io, alloc, env_map, repo_root, &.{ "git", "worktree", "remove", worktree_path }) catch null;
+    const rm_ok = if (rm_res) |rr| blk: {
+        alloc.free(rr.stdout);
+        break :blk rr.ok;
+    } else false;
+
+    if (!force and !rm_ok) {
+        return false;
+    }
+    if (runGitWorktreeCmd(io, alloc, env_map, repo_root, &.{ "git", "worktree", "prune" }) catch null) |pr| {
+        alloc.free(pr.stdout);
+    }
+    if (force) {
+        if (std.Io.Dir.cwd().access(io, worktree_path, .{})) |_| {
+            std.Io.Dir.cwd().deleteTree(io, worktree_path) catch {};
+        } else |_| {}
+    }
+    return rm_ok or force;
 }
 
 fn appendPendingCompletion(
@@ -22683,4 +23048,312 @@ test "rewind transaction: writer failure survives a fresh session reload" {
     try std.testing.expectEqualStrings("answer", reopened.history.items[1].content);
     try reopened.rewindToTurn(0);
     try std.testing.expectEqual(@as(u32, 1), reopened.getBranchGeneration());
+}
+
+test "PR4: Git worktree isolation prepare/cleanup hooks, dirty preservation, and Session.spawn auto-worktree" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const allocs = mem_mod.Allocators.init(gpa);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base_abs = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(base_abs);
+
+    // Non-git directory (outside the repo tree) returns null cleanly (fail-safe)
+    var ng_rand: [4]u8 = undefined;
+    io.random(&ng_rand);
+    const nongit_abs = try gpa.print("/tmp/zbit-nongit-{x:0>8}", .{std.mem.readInt(u32, &ng_rand, .big)});
+    defer gpa.free(nongit_abs);
+    try std.Io.Dir.cwd().createDirPath(io, nongit_abs);
+    defer std.Io.Dir.cwd().deleteTree(io, nongit_abs) catch {};
+    try std.testing.expect((try prepareWorktreeIsolation(io, gpa, null, nongit_abs, null, "explore")) == null);
+
+    // Initialize real temporary Git repo with an initial commit
+    try tmp.dir.createDirPath(io, "repo/sessions");
+    try tmp.dir.createDirPath(io, "repo/agents");
+    const repo_abs = try std.fs.path.join(gpa, &.{ base_abs, "repo" });
+    defer gpa.free(repo_abs);
+    const sessions_abs = try std.fs.path.join(gpa, &.{ repo_abs, "sessions" });
+    defer gpa.free(sessions_abs);
+
+    const init_r = try runGitWorktreeCmd(io, gpa, null, repo_abs, &.{ "git", "init" });
+    defer gpa.free(init_r.stdout);
+    try std.testing.expect(init_r.ok);
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/hello.txt", .data = "v1\n" });
+    const add_r = try runGitWorktreeCmd(io, gpa, null, repo_abs, &.{ "git", "add", "hello.txt" });
+    defer gpa.free(add_r.stdout);
+    try std.testing.expect(add_r.ok);
+    const ci_r = try runGitWorktreeCmd(io, gpa, null, repo_abs, &.{ "git", "-c", "user.name=t", "-c", "user.email=t@e", "commit", "-m", "init" });
+    defer gpa.free(ci_r.stdout);
+    try std.testing.expect(ci_r.ok);
+
+    // 1. Direct prepareWorktreeIsolation creates detached worktree under sessions/worktrees + keeps parent clean
+    var wt = (try prepareWorktreeIsolation(io, gpa, null, repo_abs, sessions_abs, "coder")).?;
+    defer wt.deinit(gpa);
+    try std.testing.expect(std.mem.indexOf(u8, wt.worktree_path, "worktrees") != null);
+    try std.testing.expect(!std.mem.eql(u8, repo_abs, wt.worktree_path));
+
+    // Dirty file inside isolated worktree -> non-forced cleanup REFUSES removal (preserves edits!)
+    const dirty_p = try std.fs.path.join(gpa, &.{ wt.worktree_path, "dirty.txt" });
+    defer gpa.free(dirty_p);
+    {
+        var f = try std.Io.Dir.createFileAbsolute(io, dirty_p, .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io, "keep me\n");
+    }
+    try std.testing.expect(!cleanupWorktreeIsolation(io, gpa, null, wt.repo_root, wt.worktree_path, false));
+    try std.Io.Dir.cwd().access(io, dirty_p, .{});
+
+    // Detached child commit (clean working tree, unintegrated HEAD) -> non-forced cleanup REFUSES removal!
+    const wt_add_r = try runGitWorktreeCmd(io, gpa, null, wt.worktree_path, &.{ "git", "add", "dirty.txt" });
+    defer gpa.free(wt_add_r.stdout);
+    try std.testing.expect(wt_add_r.ok);
+    const wt_ci_r = try runGitWorktreeCmd(io, gpa, null, wt.worktree_path, &.{ "git", "-c", "user.name=c", "-c", "user.email=c@e", "commit", "-m", "child commit" });
+    defer gpa.free(wt_ci_r.stdout);
+    try std.testing.expect(wt_ci_r.ok);
+    try std.testing.expect(!cleanupWorktreeIsolation(io, gpa, null, wt.repo_root, wt.worktree_path, false));
+    try std.Io.Dir.cwd().access(io, wt.worktree_path, .{});
+
+    // Clean worktree with locked metadata -> non-forced cleanup respects Git failure & retains directory!
+    var wt_locked = (try prepareWorktreeIsolation(io, gpa, null, repo_abs, sessions_abs, "locked")).?;
+    defer wt_locked.deinit(gpa);
+    const lock_r = try runGitWorktreeCmd(io, gpa, null, wt_locked.repo_root, &.{ "git", "worktree", "lock", wt_locked.worktree_path });
+    defer gpa.free(lock_r.stdout);
+    try std.testing.expect(lock_r.ok);
+    try std.testing.expect(!cleanupWorktreeIsolation(io, gpa, null, wt_locked.repo_root, wt_locked.worktree_path, false));
+    try std.Io.Dir.cwd().access(io, wt_locked.worktree_path, .{});
+    const unlock_r = try runGitWorktreeCmd(io, gpa, null, wt_locked.repo_root, &.{ "git", "worktree", "unlock", wt_locked.worktree_path });
+    defer gpa.free(unlock_r.stdout);
+    try std.testing.expect(cleanupWorktreeIsolation(io, gpa, null, wt_locked.repo_root, wt_locked.worktree_path, false));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, wt_locked.worktree_path, .{}));
+
+    // Forced cleanup removes unintegrated detached worktree cleanly
+    try std.testing.expect(cleanupWorktreeIsolation(io, gpa, null, wt.repo_root, wt.worktree_path, true));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, wt.worktree_path, .{}));
+
+    // 2. Session.spawn with `isolation: worktree` agent definition auto-provisions distinct worktree cwd & cleans clean worktree on deinit
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/agents/wt_coder.md",
+        .data = "---\nname: wt_coder\ntools: read, write\nisolation: worktree\n---\nWrite code safely.\n",
+    });
+    var ext = try ExtManager.load(gpa, io, repo_abs, .{ .global_dir = repo_abs });
+    defer ext.deinit();
+    var reg = try Registry.init(gpa, false);
+    defer reg.deinit();
+    const wal_p = try std.fs.path.join(gpa, &.{ sessions_abs, "root.wal" });
+    defer gpa.free(wal_p);
+
+    var child_wt_path: []u8 = &.{};
+    defer if (child_wt_path.len > 0) gpa.free(child_wt_path);
+    {
+        const parent = try Session.create(&allocs, io, .{
+            .wal_path = wal_p,
+            .sessions_dir = sessions_abs,
+            .cwd = repo_abs,
+            .max_child_depth = 1,
+        }, &ext, &reg);
+        defer parent.deinit();
+
+        var spawned = try parent.spawn(gpa, .{
+            .role = "wt_coder",
+            .objective = "test isolated spawn",
+            .mode = .background,
+        });
+        defer spawned.deinit(gpa);
+
+        {
+            parent.mailbox_mutex.lockUncancelable(io);
+            defer parent.mailbox_mutex.unlock(io);
+            try std.testing.expectEqual(@as(usize, 1), parent.children.items.len);
+            const cr = parent.children.items[0];
+            try std.testing.expectEqual(ext_mod.AgentIsolation.worktree, cr.isolation);
+            try std.testing.expect(cr.auto_created_worktree);
+            try std.testing.expect(cr.worktree_path.len > 0);
+            try std.testing.expect(!std.mem.eql(u8, repo_abs, cr.worktree_path));
+            child_wt_path = try gpa.dupe(u8, cr.worktree_path);
+        }
+        try std.Io.Dir.cwd().access(io, child_wt_path, .{});
+        _ = parent.closeChild(spawned.child_session_id);
+    }
+    // Unmodified auto-provisioned worktree is cleaned up on Session.deinit
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, child_wt_path, .{}));
+
+    // 3. closeChild while child has queued turn & !isTurnActive() does NOT delete worktree prematurely before runner stops
+    var deferred_wt_path: []u8 = &.{};
+    defer if (deferred_wt_path.len > 0) gpa.free(deferred_wt_path);
+    {
+        const wal_p2 = try std.fs.path.join(gpa, &.{ sessions_abs, "root2.wal" });
+        defer gpa.free(wal_p2);
+        const parent2 = try Session.create(&allocs, io, .{
+            .wal_path = wal_p2,
+            .sessions_dir = sessions_abs,
+            .cwd = repo_abs,
+            .max_child_depth = 1,
+        }, &ext, &reg);
+        defer parent2.deinit();
+
+        const p2_mgr = try ensureChildManager(parent2);
+        var child_wt2 = (try prepareWorktreeIsolation(io, gpa, null, repo_abs, sessions_abs, "wt_coder")).?;
+        defer child_wt2.deinit(gpa);
+        deferred_wt_path = try gpa.dupe(u8, child_wt2.worktree_path);
+
+        const c_wal = try std.fs.path.join(gpa, &.{ sessions_abs, "child_queued.wal" });
+        defer gpa.free(c_wal);
+        const child_reg2 = try gpa.create(Registry);
+        child_reg2.* = try Registry.init(gpa, false);
+        const child2 = try Session.create(&allocs, io, .{
+            .wal_path = c_wal,
+            .cwd = child_wt2.worktree_path,
+            .shared_resources = &p2_mgr.shared,
+            .lineage = .{
+                .session_id = "sub-queued-1",
+                .parent_session_id = parent2.root_session_id_owned,
+                .root_session_id = parent2.root_session_id_owned,
+                .depth = 1,
+                .role = "wt_coder",
+            },
+        }, &ext, child_reg2);
+        child2.owned_reg = child_reg2;
+        child2.parent_session = parent2;
+        child2.owned_worktree_repo_root = try gpa.dupe(u8, child_wt2.repo_root);
+        child2.auto_created_worktree = true;
+        const entry2 = try p2_mgr.registerSession("sub-queued-1", child2);
+
+        parent2.mailbox_mutex.lockUncancelable(io);
+        try parent2.children.append(gpa, .{
+            .child_session_id = try gpa.dupe(u8, "sub-queued-1"),
+            .parent_session_id = try gpa.dupe(u8, parent2.root_session_id_owned),
+            .role = try gpa.dupe(u8, "wt_coder"),
+            .objective = try gpa.dupe(u8, "queued work"),
+            .host_op_id = generateHostOpIdHex(io),
+            .isolation = .worktree,
+            .worktree_path = try gpa.dupe(u8, child_wt2.worktree_path),
+            .worktree_repo_root = try gpa.dupe(u8, child_wt2.repo_root),
+            .auto_created_worktree = true,
+            .session = child2,
+        });
+        parent2.mailbox_mutex.unlock(io);
+
+        // Queue a follow-up turn BEFORE runner starts; child2.isTurnActive() is false, yet worktree must NOT be deleted on closeChild!
+        try child2.pushCommand(.{ .inject = .{
+            .client_op_id = "op-q1",
+            .text = "queued turn before close",
+            .mode = .follow_up,
+        } });
+        try std.testing.expect(!child2.isTurnActive());
+        try std.testing.expect(parent2.closeChild("sub-queued-1"));
+        try std.testing.expect(entry2.cleanup_worktree_on_exit);
+        // 4. deliverChildCompletionToParent emits aggregate status (.running) when completed_turns < dispatched_turns
+        {
+            parent2.mailbox_mutex.lockUncancelable(io);
+            parent2.children.items[0].dispatched_turns = 2;
+            parent2.children.items[0].completed_turns = 0;
+            parent2.mailbox_mutex.unlock(io);
+        }
+        const empty_ref: store.OwnedPayloadRef = .{
+            .inline_text = &.{},
+            .blob_id = null,
+            .sha256_hex = @splat('0'),
+            .total_bytes = 0,
+        };
+        deliverChildCompletionToParent(child2, 10, .completed, "", &empty_ref, "{\"summary\":\"turn 1\"}");
+        deliverChildCompletionToParent(child2, 11, .completed, "", &empty_ref, "{\"summary\":\"turn 2\"}");
+        var saw_running_comp = false;
+        var saw_final_comp = false;
+        {
+            parent2.mutex.lockUncancelable(io);
+            defer parent2.mutex.unlock(io);
+            for (parent2.subagent_events.items) |sev| {
+                if (sev.kind == .subagent_completed) {
+                    if (sev.status == .running) saw_running_comp = true;
+                    if (sev.status == .completed) saw_final_comp = true;
+                }
+            }
+        }
+        try std.testing.expect(saw_running_comp);
+        try std.testing.expect(saw_final_comp);
+        try std.Io.Dir.cwd().access(io, deferred_wt_path, .{});
+        try p2_mgr.startEntryRunner(entry2);
+    }
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, deferred_wt_path, .{}));
+
+    // 5. resetDelegationStateForRootSwitch pairs each worktree with its own child_session_id (stopped shared child + active worktree child)
+    var sw_wt_path: []u8 = &.{};
+    defer if (sw_wt_path.len > 0) gpa.free(sw_wt_path);
+    {
+        const wal_p3 = try std.fs.path.join(gpa, &.{ sessions_abs, "root3.wal" });
+        defer gpa.free(wal_p3);
+        const parent3 = try Session.create(&allocs, io, .{
+            .wal_path = wal_p3,
+            .sessions_dir = sessions_abs,
+            .cwd = repo_abs,
+            .max_child_depth = 1,
+        }, &ext, &reg);
+        defer parent3.deinit();
+
+        const p3_mgr = try ensureChildManager(parent3);
+        var sw_wt = (try prepareWorktreeIsolation(io, gpa, null, repo_abs, sessions_abs, "wt_coder")).?;
+        defer sw_wt.deinit(gpa);
+        sw_wt_path = try gpa.dupe(u8, sw_wt.worktree_path);
+
+        // Index 0: stopped shared child (no worktree, id not registered / stopped)
+        // Index 1: active worktree child (runner still active)
+        const c_wal3 = try std.fs.path.join(gpa, &.{ sessions_abs, "child_sw.wal" });
+        defer gpa.free(c_wal3);
+        const child_reg3 = try gpa.create(Registry);
+        child_reg3.* = try Registry.init(gpa, false);
+        const child3 = try Session.create(&allocs, io, .{
+            .wal_path = c_wal3,
+            .cwd = sw_wt.worktree_path,
+            .shared_resources = &p3_mgr.shared,
+            .lineage = .{
+                .session_id = "sub-sw-wt",
+                .parent_session_id = parent3.root_session_id_owned,
+                .root_session_id = parent3.root_session_id_owned,
+                .depth = 1,
+                .role = "wt_coder",
+            },
+        }, &ext, child_reg3);
+        child3.owned_reg = child_reg3;
+        child3.parent_session = parent3;
+        child3.owned_worktree_repo_root = try gpa.dupe(u8, sw_wt.repo_root);
+        child3.auto_created_worktree = true;
+        const entry3 = try p3_mgr.registerSession("sub-sw-wt", child3);
+
+        parent3.mailbox_mutex.lockUncancelable(io);
+        try parent3.children.append(gpa, .{
+            .child_session_id = try gpa.dupe(u8, "sub-sw-shared-stopped"),
+            .parent_session_id = try gpa.dupe(u8, parent3.root_session_id_owned),
+            .role = try gpa.dupe(u8, "explore"),
+            .objective = try gpa.dupe(u8, "shared"),
+            .host_op_id = generateHostOpIdHex(io),
+            .isolation = .shared_readonly,
+            .session = null,
+        });
+        try parent3.children.append(gpa, .{
+            .child_session_id = try gpa.dupe(u8, "sub-sw-wt"),
+            .parent_session_id = try gpa.dupe(u8, parent3.root_session_id_owned),
+            .role = try gpa.dupe(u8, "wt_coder"),
+            .objective = try gpa.dupe(u8, "isolated"),
+            .host_op_id = generateHostOpIdHex(io),
+            .isolation = .worktree,
+            .worktree_path = try gpa.dupe(u8, sw_wt.worktree_path),
+            .worktree_repo_root = try gpa.dupe(u8, sw_wt.repo_root),
+            .auto_created_worktree = true,
+            .session = child3,
+        });
+        parent3.mailbox_mutex.unlock(io);
+
+        try child3.pushCommand(.{ .inject = .{
+            .client_op_id = "op-sw-1",
+            .text = "keep wt until close",
+            .mode = .follow_up,
+        } });
+        resetDelegationStateForRootSwitch(parent3);
+        // Active worktree at index 1 MUST NOT be deleted when index 0 stopped shared child is processed!
+        try std.Io.Dir.cwd().access(io, sw_wt_path, .{});
+        try p3_mgr.startEntryRunner(entry3);
+    }
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, sw_wt_path, .{}));
 }
