@@ -4399,6 +4399,35 @@ fn stripYamlInlineComment(raw: []const u8) []const u8 {
     return trimmed;
 }
 
+const YamlBlockStyle = enum { literal, folded };
+
+fn isYamlBlockScalarHeader(val: []const u8) ?YamlBlockStyle {
+    if (val.len == 0) return null;
+    const style: YamlBlockStyle = switch (val[0]) {
+        '|' => .literal,
+        '>' => .folded,
+        else => return null,
+    };
+    var seen_chomp = false;
+    var seen_indent = false;
+    for (val[1..]) |ch| {
+        if ((ch == '-' or ch == '+') and !seen_chomp) {
+            seen_chomp = true;
+        } else if (ch >= '1' and ch <= '9' and !seen_indent) {
+            seen_indent = true;
+        } else {
+            return null;
+        }
+    }
+    return style;
+}
+
+fn countLeadingIndent(line: []const u8) usize {
+    var i: usize = 0;
+    while (i < line.len and (line[i] == ' ' or line[i] == '\t')) : (i += 1) {}
+    return i;
+}
+
 fn unquoteYamlScalar(raw: []const u8) []const u8 {
     const t = std.mem.trim(u8, raw, " \t");
     if (t.len >= 2 and ((t[0] == '"' and t[t.len - 1] == '"') or (t[0] == '\'' and t[t.len - 1] == '\''))) {
@@ -4541,8 +4570,13 @@ fn parseAgentDefContent(
         for (disallowed_list.items) |t| l0.free(t);
         disallowed_list.deinit(l0);
     }
+    var desc_buf: std.ArrayList(u8) = .empty;
+    defer desc_buf.deinit(l0);
+    var desc_block_active = false;
+    var desc_block_indent: ?usize = null;
+    var desc_pending_blanks: usize = 0;
 
-    const ListTarget = enum { none, tools, disallowed_tools, ignored_block };
+    const ListTarget = enum { none, tools, disallowed_tools, ignored_block, desc_literal, desc_folded };
     var active_list: ListTarget = .none;
     var pos: usize = 0;
     var found_close = false;
@@ -4560,6 +4594,44 @@ fn parseAgentDefContent(
             found_close = true;
             break;
         }
+
+        if (active_list == .desc_literal or active_list == .desc_folded) {
+            if (trimmed.len == 0) {
+                if (desc_buf.items.len > 0) desc_pending_blanks += 1;
+                pos = next_pos;
+                continue;
+            }
+            const indent = countLeadingIndent(line);
+            if (indent > 0) {
+                const base_indent = desc_block_indent orelse blk: {
+                    desc_block_indent = indent;
+                    break :blk indent;
+                };
+                const slice_start = @min(base_indent, indent);
+                const content = std.mem.trimEnd(u8, line[slice_start..], " \t");
+                if (desc_buf.items.len > 0) {
+                    if (active_list == .desc_literal) {
+                        var b: usize = 0;
+                        while (b <= desc_pending_blanks) : (b += 1) {
+                            try desc_buf.append(l0, '\n');
+                        }
+                    } else if (desc_pending_blanks > 0) {
+                        var b: usize = 0;
+                        while (b < desc_pending_blanks) : (b += 1) {
+                            try desc_buf.append(l0, '\n');
+                        }
+                    } else {
+                        try desc_buf.append(l0, ' ');
+                    }
+                }
+                desc_pending_blanks = 0;
+                try desc_buf.appendSlice(l0, content);
+                pos = next_pos;
+                continue;
+            }
+            active_list = .none;
+        }
+
         if (trimmed.len == 0 or trimmed[0] == '#') {
             pos = next_pos;
             continue;
@@ -4587,7 +4659,7 @@ fn parseAgentDefContent(
                     }
                 },
                 .ignored_block => {},
-                .none => {
+                .none, .desc_literal, .desc_folded => {
                     try appendAgentWarning(l0, warnings, agent_file, source, "unexpected YAML list item without preceding list key");
                     return null;
                 },
@@ -4614,7 +4686,7 @@ fn parseAgentDefContent(
                 const msg = std.fmt.bufPrint(&msg_buf, "ignored untrusted key '{s}' in project agent definition", .{key}) catch "ignored untrusted key in project agent definition";
                 try appendAgentWarning(l0, warnings, agent_file, source, msg);
             }
-            if (val_raw.len == 0) active_list = .ignored_block;
+            if (val_raw.len == 0 or isYamlBlockScalarHeader(val_raw) != null) active_list = .ignored_block;
             pos = next_pos;
             continue;
         }
@@ -4627,7 +4699,17 @@ fn parseAgentDefContent(
             }
             fm_name = v;
         } else if (std.mem.eql(u8, key, "description")) {
-            fm_description = unquoteYamlScalar(val_raw);
+            if (isYamlBlockScalarHeader(val_raw)) |style| {
+                desc_buf.clearRetainingCapacity();
+                desc_block_active = true;
+                desc_block_indent = null;
+                desc_pending_blanks = 0;
+                fm_description = null;
+                active_list = if (style == .literal) .desc_literal else .desc_folded;
+            } else {
+                desc_block_active = false;
+                fm_description = unquoteYamlScalar(val_raw);
+            }
         } else if (std.mem.eql(u8, key, "tools")) {
             if (val_raw.len == 0) {
                 active_list = .tools;
@@ -4704,7 +4786,7 @@ fn parseAgentDefContent(
                     return null;
                 };
             }
-        } else if (val_raw.len == 0) {
+        } else if (val_raw.len == 0 or isYamlBlockScalarHeader(val_raw) != null) {
             active_list = .ignored_block;
         }
 
@@ -4721,7 +4803,8 @@ fn parseAgentDefContent(
         try appendAgentWarning(l0, warnings, agent_file, source, "invalid agent name (must match [a-z0-9_-])");
         return null;
     }
-    const eff_desc = if (fm_description) |d| (if (d.len > 0) d else firstSummaryLine(body)) else firstSummaryLine(body);
+    const eff_fm_desc: ?[]const u8 = if (desc_block_active) desc_buf.items else fm_description;
+    const eff_desc = if (eff_fm_desc) |d| (if (d.len > 0) d else firstSummaryLine(body)) else firstSummaryLine(body);
 
     const owned_name = try l0.dupe(u8, eff_name);
     errdefer l0.free(owned_name);
@@ -10055,22 +10138,24 @@ test "AgentDef discovers user and project agents/*.md, parses frontmatter format
         \\Global reviewer prompt.
         ,
     });
-    // <cwd>/.agents/agents: project agent + duplicate that loses to .zbit/agents
+    // <cwd>/.agents/agents: project agent with folded block-scalar description + duplicate losing to .zbit/agents
     try tmp.dir.writeFile(io, .{
         .sub_path = "proj/.agents/agents/planner.md",
-        .data = "\xef\xbb\xbf---\r\nname: planner\r\ntools: read, grep\r\neffort: none\r\npermission_mode: full-access\r\n---\r\nPlan tasks carefully.\r\n",
+        .data = "\xef\xbb\xbf---\r\nname: planner\r\ndescription: >\r\n  Plan multi-step tasks\r\n  with minimal risk.\r\n\r\n  Respect invariants.\r\ntools: read, grep\r\neffort: none\r\npermission_mode: full-access\r\n---\r\nPlan tasks carefully.\r\n",
     });
     try tmp.dir.writeFile(io, .{
         .sub_path = "proj/.agents/agents/reviewer.md",
         .data = "---\nname: reviewer\ndescription: Lower-precedence .agents reviewer\ntools: read\n---\nLower prompt.\n",
     });
-    // <cwd>/.zbit/agents: wins over .agents/agents and global/agents, narrowing tools & customizing prompt
+    // <cwd>/.zbit/agents: wins over .agents/agents and global/agents, with literal block-scalar description
     try tmp.dir.writeFile(io, .{
         .sub_path = "proj/.zbit/agents/reviewer.md",
         .data =
         \\---
         \\name: reviewer
-        \\description: Narrowed project reviewer
+        \\description: |-
+        \\  Narrowed project reviewer
+        \\  Checks diffs strictly.
         \\tools: read, grep
         \\disallowed_tools: [write, bash]
         \\---
@@ -10124,7 +10209,7 @@ test "AgentDef discovers user and project agents/*.md, parses frontmatter format
 
     const planner = ext.findAgentDef("planner").?;
     try std.testing.expectEqual(ConfigSource.project, planner.source);
-    try std.testing.expectEqualStrings("Plan tasks carefully.", planner.description);
+    try std.testing.expectEqualStrings("Plan multi-step tasks with minimal risk.\nRespect invariants.", planner.description);
     try std.testing.expectEqualStrings("off", planner.effort.?);
     try std.testing.expectEqual(@as(?PermissionMode, .full_access), planner.permission_mode);
 
@@ -10132,7 +10217,7 @@ test "AgentDef discovers user and project agents/*.md, parses frontmatter format
     const reviewer = ext.findAgentDef("reviewer").?;
     try std.testing.expectEqual(ConfigSource.project, reviewer.source);
     try std.testing.expect(std.mem.indexOf(u8, reviewer.source_path, ".zbit/agents/reviewer.md") != null);
-    try std.testing.expectEqualStrings("Narrowed project reviewer", reviewer.description);
+    try std.testing.expectEqualStrings("Narrowed project reviewer\nChecks diffs strictly.", reviewer.description);
     try std.testing.expectEqual(@as(usize, 2), reviewer.tools.len);
     try std.testing.expectEqualStrings("read", reviewer.tools[0]);
     try std.testing.expectEqualStrings("grep", reviewer.tools[1]);
@@ -10308,6 +10393,7 @@ test "AgentDef project trust lock strips untrusted keys and records project prov
 
     const tester = ext.findAgentDef("tester").?;
     try std.testing.expectEqual(ConfigSource.project, tester.source);
+    try std.testing.expectEqualStrings("Run tests.", tester.description);
     try std.testing.expectEqual(AgentIsolation.worktree, tester.isolation);
     try std.testing.expectEqual(@as(?*const AgentDef, null), ext.findAgentDef("broken"));
     try std.testing.expectEqual(@as(usize, 1), ext.agentWarnings().len);
