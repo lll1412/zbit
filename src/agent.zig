@@ -950,6 +950,9 @@ pub const Session = struct {
     interact_mutex: std.Io.Mutex = .init,
     interact_cond: std.Io.Condition = .init,
     turn_active: std.atomic.Value(bool) = .init(false),
+    // Guard the interval between removing work from a queue and acquiring state_op_mutex.
+    dispatching_command: bool = false,
+    pending_done_seq: ?u64 = null,
     last_models_refresh_ms: std.StringHashMapUnmanaged(i64) = .empty,
     next_approval_id: u64 = 1,
     next_question_id: u64 = 1,
@@ -1134,14 +1137,9 @@ pub const Session = struct {
         errdefer if (flock) |*fg| fg.release();
 
         const reader = store.WalReader.init(log_path);
-        var replay = try reader.replayVerified(io, l0, .{ .repair_torn_tail = true });
+        var replay = try reader.replayVerified(io, l0, .{ .repair_torn_tail = true, .root_session_only = true });
         defer replay.deinit(l0);
         if (replay.health == .halted_corrupt) return error.WalCorrupt;
-        for (replay.records) |rec| {
-            if (rec.kind == .session_meta and store.parseSessionMetaIsChild(rec.payload_json)) {
-                return error.ChildSessionCannotResumeAsRoot;
-            }
-        }
 
         const derived_blob_dir: []u8 = if (std.fs.path.dirname(log_path)) |dir|
             try std.fs.path.join(l0, &.{ dir, "blobs" })
@@ -1432,24 +1430,33 @@ pub const Session = struct {
             if (recs[ridx].turn_id > restored_last_turn_id) restored_last_turn_id = recs[ridx].turn_id;
         }
 
-        {
-            self.history_mutex.lockUncancelable(self.io);
-            self.branch_generation += 1;
-            self.history_mutex.unlock(self.io);
-        }
+        // Hydrate the proposed branch before writing it. After append, commit cannot fail.
+        const writer = if (self.wal) |*w| w else return error.InvalidBranchTarget;
+        const generation = self.branch_generation + 1;
         const wal_payload = try l0.print("{{\"target_seq\":{d}}}", .{target_seq});
         defer l0.free(wal_payload);
-        try appendWalWithPayload(self, .branch_restore, restored_last_turn_id, 0, 0, "", wal_payload);
-
-        const last_seq = try self.hydrateHistoryFromWal(self.active_wal_path);
-        if (self.wal) |*w| w.next_seq = last_seq + 1;
-
+        const proposed = try l0.alloc(store.WalRecord, recs.len + 1);
+        defer l0.free(proposed);
+        @memcpy(proposed[0..recs.len], recs);
+        proposed[recs.len] = .{
+            .seq = writer.next_seq,
+            .branch_generation = generation,
+            .kind = .branch_restore,
+            .turn_id = restored_last_turn_id,
+            .payload_json = wal_payload,
+        };
+        var staged = try stageWalHydrationFromRecords(self, proposed, null);
+        defer staged.deinit(l0);
         const restore_tag = try l0.print(
             "<branch_restore target_seq=\"{d}\" new_gen=\"{d}\">Session branch restored to WAL seq {d} (generation {d}). Continue from this restored context.</branch_restore>",
-            .{ target_seq, self.branch_generation, target_seq, self.branch_generation },
+            .{ target_seq, generation, target_seq, generation },
         );
         defer l0.free(restore_tag);
-        try self.appendL1TailNote(restore_tag);
+        try staged.history.ensureUnusedCapacity(l0, 1);
+        const note = try prepareTailNote(l0, &staged.segments, staged.next_turn_id, restore_tag);
+        staged.history.appendAssumeCapacity(note);
+        _ = try writer.appendFsync(self.io, l0, proposed[recs.len]);
+        commitStagedWalHydration(self, &staged, false);
 
         var active_turn_count: usize = 0;
         for (self.history.items) |e| {
@@ -1573,6 +1580,13 @@ pub const Session = struct {
         }
     }
 
+    fn discardSnapshotsAfter(self: *Session, target_snap_idx: usize) void {
+        while (self.jobs.edit_snapshots.items.len > target_snap_idx) {
+            const popped = self.jobs.edit_snapshots.pop().?;
+            self.allocs.l0.free(popped.path);
+        }
+    }
+
     pub fn rewindScoped(self: *Session, turn_idx: u32, restore_files: bool, files_only: bool) !RewindResult {
         if (!self.state_op_mutex.tryLock()) return error.SessionBusy;
         defer self.state_op_mutex.unlock(self.io);
@@ -1580,6 +1594,9 @@ pub const Session = struct {
         const target = self.rewindTarget(turn_idx);
         const target_msg_count = target.messages;
         const target_snap_idx = target.snapshots;
+        if (!files_only) {
+            if (self.wal) |w| if (w.poisoned) return error.WalPoisoned;
+        }
         var restored_count: usize = 0;
         if (restore_files and target_snap_idx < self.jobs.edit_snapshots.items.len) {
             const files = try self.planRestore(l0, target_snap_idx);
@@ -1602,13 +1619,10 @@ pub const Session = struct {
                 });
                 restored_count += 1;
             }
-            while (self.jobs.edit_snapshots.items.len > target_snap_idx) {
-                const popped = self.jobs.edit_snapshots.pop().?;
-                l0.free(popped.path);
-            }
         }
         if (files_only) {
             if (restored_count == 0) return error.NoFileSnapshots;
+            self.discardSnapshotsAfter(target_snap_idx);
             for (self.turn_checkpoints.items) |*cp| cp.edit_snapshot_idx = @min(cp.edit_snapshot_idx, target_snap_idx);
             return .{ .from_turn = turn_idx, .new_branch_generation = self.branch_generation, .files_restored = true, .restored_file_count = restored_count };
         }
@@ -1624,50 +1638,62 @@ pub const Session = struct {
         const next_rewound_prompt: []u8 = if (captured_prompt.len > 0) try l0.dupe(u8, captured_prompt) else &.{};
         errdefer if (next_rewound_prompt.len > 0) l0.free(next_rewound_prompt);
 
-        {
-            self.history_mutex.lockUncancelable(self.io);
-            defer self.history_mutex.unlock(self.io);
-            if (target_msg_count < self.history.items.len) {
-                while (self.history.items.len > target_msg_count) {
-                    var popped = self.history.pop().?;
-                    freeHistoryEntry(l0, &popped);
-                }
-                try rebuildSegmentsFromHistory(self);
-            }
-            self.branch_generation += 1;
-        }
-
-        if (self.last_rewound_prompt.len > 0) l0.free(self.last_rewound_prompt);
-        self.last_rewound_prompt = next_rewound_prompt;
-
-        var keep_cp: usize = 0;
-        while (keep_cp < self.turn_checkpoints.items.len) {
-            if (self.turn_checkpoints.items[keep_cp].turn_idx <= turn_idx) {
-                keep_cp += 1;
-            } else {
-                _ = self.turn_checkpoints.orderedRemove(keep_cp);
-            }
-        }
-
+        // Stage every allocation before the durable branch boundary. Until then the
+        // live history, checkpoint list and pending prompt retain their original owners.
+        const generation = self.branch_generation + 1;
         const files_restored_flag = restore_files and restored_count > 0;
-
-        if (self.ext.hookMask().contains(.rewind)) {
-            _ = self.ext.evalRuleHook(.rewind, .{});
-        }
-
         const fork_tag = try l0.print(
             "<branch_fork from_turn=\"{d}\" new_gen=\"{d}\" files_restored=\"{}\">Session forked at turn {d}. All edits or claims made after turn {d} in the abandoned branch were discarded; check file state before assuming anything.</branch_fork>",
-            .{ turn_idx, self.branch_generation, files_restored_flag, turn_idx, turn_idx },
+            .{ turn_idx, generation, files_restored_flag, turn_idx, turn_idx },
         );
         defer l0.free(fork_tag);
-        try self.appendL1TailNote(fork_tag);
-
         const wal_payload = try l0.print(
             "{{\"from_turn\":{d},\"files_restored\":{},\"restored_count\":{d}}}",
             .{ turn_idx, files_restored_flag, restored_count },
         );
         defer l0.free(wal_payload);
-        try appendWalWithPayload(self, .branch_fork, turn_idx, 0, 0, "", wal_payload);
+        var segments = try buildSegmentsFromHistory(l0, self.history.items[0..cut_idx]);
+        errdefer segments.deinit(l0);
+        var note = try prepareTailNote(l0, &segments, self.next_turn_id, fork_tag);
+        errdefer freeHistoryEntry(l0, &note);
+        {
+            self.history_mutex.lockUncancelable(self.io);
+            defer self.history_mutex.unlock(self.io);
+            try self.history.ensureTotalCapacity(l0, cut_idx + 1);
+        }
+        if (self.wal) |*w| {
+            _ = try w.appendFsync(self.io, l0, .{
+                .seq = 0,
+                .branch_generation = generation,
+                .kind = .branch_fork,
+                .turn_id = turn_idx,
+                .payload_json = wal_payload,
+            });
+        }
+
+        {
+            self.history_mutex.lockUncancelable(self.io);
+            defer self.history_mutex.unlock(self.io);
+            while (self.history.items.len > cut_idx) {
+                var popped = self.history.pop().?;
+                freeHistoryEntry(l0, &popped);
+            }
+            self.history.appendAssumeCapacity(note);
+            self.segments.deinit(l0);
+            self.segments = segments;
+            self.branch_generation = generation;
+            if (self.last_rewound_prompt.len > 0) l0.free(self.last_rewound_prompt);
+            self.last_rewound_prompt = next_rewound_prompt;
+            var keep_cp: usize = 0;
+            for (self.turn_checkpoints.items) |cp| {
+                if (cp.turn_idx > turn_idx) continue;
+                self.turn_checkpoints.items[keep_cp] = cp;
+                keep_cp += 1;
+            }
+            self.turn_checkpoints.shrinkRetainingCapacity(keep_cp);
+        }
+        if (restore_files) self.discardSnapshotsAfter(target_snap_idx);
+        if (self.ext.hookMask().contains(.rewind)) _ = self.ext.evalRuleHook(.rewind, .{});
 
         return .{
             .from_turn = turn_idx,
@@ -2118,11 +2144,15 @@ pub const Session = struct {
         // <pending_jobs>
         try w.writer.writeAll("  <pending_jobs>");
         var active_jobs: usize = 0;
-        for (self.jobs.jobs.items) |job| {
-            if (!job.running.load(.acquire)) continue;
-            if (active_jobs > 0) try w.writer.writeAll("; ");
-            try w.writer.print("job_{d} (pgid=-{d}, running, \"{s}\")", .{ job.id_num, job.pgid, job.command });
-            active_jobs += 1;
+        {
+            self.jobs.state_mutex.lockUncancelable(self.io);
+            defer self.jobs.state_mutex.unlock(self.io);
+            for (self.jobs.jobs.items) |job| {
+                if (!job.running.load(.acquire)) continue;
+                if (active_jobs > 0) try w.writer.writeAll("; ");
+                try w.writer.print("job_{d} (pgid=-{d}, running, \"{s}\")", .{ job.id_num, job.pgid, job.command });
+                active_jobs += 1;
+            }
         }
         if (active_jobs == 0) try w.writer.writeAll("none");
         try w.writer.writeAll("</pending_jobs>\n");
@@ -3437,11 +3467,15 @@ pub const Session = struct {
         self.cmd_cond.signal(self.io);
     }
 
+    fn hasDeliverableEventLocked(self: *Session) bool {
+        return self.events.items.len != 0 and self.pending_done_seq != self.events.items[0].seq;
+    }
+
     /// 返回 owned Event（调用方处理完后须调用 freeEvent）。
     pub fn pollEvent(self: *Session) ?Event {
         self.mutex.lock(self.io) catch return null;
         defer self.mutex.unlock(self.io);
-        if (self.events.items.len == 0) return null;
+        if (!self.hasDeliverableEventLocked()) return null;
         return self.events.orderedRemove(0);
     }
 
@@ -3450,7 +3484,7 @@ pub const Session = struct {
     pub fn waitEvent(self: *Session, stop: *const std.atomic.Value(bool)) std.Io.Cancelable!?Event {
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
-        while (self.events.items.len == 0) {
+        while (!self.hasDeliverableEventLocked()) {
             if (stop.load(.acquire)) return null;
             try self.event_cond.wait(self.io, &self.mutex);
         }
@@ -3529,6 +3563,8 @@ pub const Session = struct {
             // any pre-start steer so step-0 drains pre-start steers into the objective turn.
             if (self.commands.items.len > 0 and self.commands.items[0] != .close) {
                 const cmd = self.commands.orderedRemove(0);
+                self.dispatching_command = true;
+                defer self.finishDispatch();
                 self.mutex.unlock(self.io);
                 defer freeOwnedCommand(l0, cmd);
                 dispatchOwnedCommand(self, cmd) catch {};
@@ -3537,6 +3573,8 @@ pub const Session = struct {
 
             if (!(self.lineage != null and self.follow_up_queue.items.len > 0) and self.steer_queue.items.len > 0) {
                 const st = self.steer_queue.orderedRemove(0);
+                self.dispatching_command = true;
+                defer self.finishDispatch();
                 const steer_seq = self.next_steer_seq;
                 self.next_steer_seq += 1;
                 self.mutex.unlock(self.io);
@@ -3561,6 +3599,8 @@ pub const Session = struct {
 
             if (self.follow_up_queue.items.len > 0) {
                 const fu = self.follow_up_queue.orderedRemove(0);
+                self.dispatching_command = true;
+                defer self.finishDispatch();
                 self.mutex.unlock(self.io);
                 defer {
                     l0.free(fu.client_op_id);
@@ -3619,28 +3659,25 @@ pub const Session = struct {
         decision: ApprovalDecision,
         note: []const u8,
     ) !bool {
+        return (try self.resolveApprovalEvent(approval_id, decision, note)) != null;
+    }
+
+    /// copied_by_callee: note belongs to the winning decision only. The RPC hub
+    /// records this same event sequence instead of synthesizing another decision.
+    pub fn resolveApprovalEvent(self: *Session, approval_id: u64, decision: ApprovalDecision, note: []const u8) !?u64 {
+        self.interact_mutex.lockUncancelable(self.io);
+        defer self.interact_mutex.unlock(self.io);
+        if (self.pending_approval_id != approval_id or self.pending_approval_decision != null) return null;
+
         const l0 = self.allocs.l0;
-        var resolved = false;
-        {
-            self.interact_mutex.lockUncancelable(self.io);
-            defer self.interact_mutex.unlock(self.io);
-            if (self.pending_approval_id != null and self.pending_approval_id.? == approval_id) {
-                self.pending_approval_decision = decision;
-                if (self.pending_approval_note.len > 0) {
-                    l0.free(self.pending_approval_note);
-                    self.pending_approval_note = &.{};
-                }
-                if (note.len > 0) {
-                    self.pending_approval_note = try l0.dupe(u8, note);
-                }
-                self.interact_cond.broadcast(self.io);
-                resolved = true;
-            }
-        }
-        if (resolved) {
-            emitEvent(self, .{ .approval_resolved = .{ .approval_id = approval_id, .decision = decision } }) catch {};
-        }
-        return resolved;
+        const owned = try l0.dupe(u8, note);
+        errdefer l0.free(owned);
+        const seq = try enqueueEvent(self, .{ .approval_resolved = .{ .approval_id = approval_id, .decision = decision } });
+        if (self.pending_approval_note.len > 0) l0.free(self.pending_approval_note);
+        self.pending_approval_note = owned;
+        self.pending_approval_decision = decision;
+        self.interact_cond.broadcast(self.io);
+        return seq;
     }
 
     pub fn resolveQuestion(
@@ -3671,15 +3708,57 @@ pub const Session = struct {
         return last_seq;
     }
 
+    fn finishDispatch(self: *Session) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.dispatching_command = false;
+        if (self.pending_done_seq != null) {
+            self.pending_done_seq = null;
+            self.event_cond.broadcast(self.io);
+        }
+    }
+
+    // Called under state_op_mutex. No accepted work may move to another WAL.
+    fn requireIdleForSwitch(self: *Session) !void {
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            if (self.dispatching_command or self.commands.items.len != 0 or
+                self.steer_queue.items.len != 0 or self.follow_up_queue.items.len != 0) return error.SessionBusy;
+        }
+        if (self.hasActiveTreeWork()) return error.SessionBusy;
+    }
+
+    // A completed child may still own live jobs or grandchildren. Child records
+    // borrow manager-owned sessions until teardown. Lock only from parent to child.
+    fn hasActiveTreeWork(self: *Session) bool {
+        if (self.jobs.activeCount() != 0) return true;
+        self.mailbox_mutex.lockUncancelable(self.io);
+        defer self.mailbox_mutex.unlock(self.io);
+        for (self.children.items) |cr| {
+            if (cr.status == .running or cr.status == .waiting or
+                cr.completed_turns < cr.dispatched_turns or cr.session.hasActiveTreeWork()) return true;
+        }
+        return false;
+    }
+
+    pub fn nextEventSeq(self: *Session) u64 {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.next_seq;
+    }
+
     pub fn switchToWal(self: *Session, target_wal_path: []const u8) !void {
         if (!self.state_op_mutex.tryLock()) return error.SessionBusy;
         defer self.state_op_mutex.unlock(self.io);
+        try self.requireIdleForSwitch();
         return self.switchToWalLocked(target_wal_path);
     }
 
     pub fn switchToWalAndExportTranscriptJson(self: *Session, target_wal_path: []const u8, alloc: std.mem.Allocator) ![]u8 {
         if (!self.state_op_mutex.tryLock()) return error.SessionBusy;
         defer self.state_op_mutex.unlock(self.io);
+        try self.requireIdleForSwitch();
         try self.switchToWalLocked(target_wal_path);
         return self.exportTranscriptJsonLocked(alloc);
     }
@@ -3689,7 +3768,7 @@ pub const Session = struct {
 
         if (self.active_wal_path.len > 0 and std.mem.eql(u8, self.active_wal_path, target_wal_path)) {
             const reader = store.WalReader.init(self.active_wal_path);
-            var replay = try reader.replayVerified(self.io, l0, .{ .repair_torn_tail = true });
+            var replay = try reader.replayVerified(self.io, l0, .{ .repair_torn_tail = true, .root_session_only = true });
             defer replay.deinit(l0);
             if (replay.health == .halted_corrupt) return error.WalCorrupt;
 
@@ -3708,23 +3787,20 @@ pub const Session = struct {
         }
 
         if (store.isSubagentWalPath(target_wal_path)) return error.ChildSessionCannotResumeAsRoot;
-        try std.Io.Dir.cwd().access(self.io, target_wal_path, .{});
+        const st = try std.Io.Dir.cwd().statFile(self.io, target_wal_path, .{ .follow_symlinks = false });
+        if (st.kind != .file or st.size == 0) return error.WalCorrupt;
 
         const new_lock = try l0.print("{s}.lock", .{target_wal_path});
         defer l0.free(new_lock);
+        const reader = store.WalReader.init(target_wal_path);
+        if (!try reader.canLockForResume(self.io, l0, new_lock)) return error.WalCorrupt;
         var new_flock: ?store.FlockGuard = try store.FlockGuard.acquire(self.io, new_lock);
         errdefer if (new_flock) |*fg| fg.release();
 
         // 在持有目标独占锁之后、打开 WalWriter 之前单遍读取并修复尾部半行，避免在半行后追加导致永久损坏。
-        const reader = store.WalReader.init(target_wal_path);
-        var replay = try reader.replayVerified(self.io, l0, .{ .repair_torn_tail = true });
+        var replay = try reader.replayVerified(self.io, l0, .{ .repair_torn_tail = true, .root_session_only = true });
         defer replay.deinit(l0);
         if (replay.health == .halted_corrupt) return error.WalCorrupt;
-        for (replay.records) |rec| {
-            if (rec.kind == .session_meta and store.parseSessionMetaIsChild(rec.payload_json)) {
-                return error.ChildSessionCannotResumeAsRoot;
-            }
-        }
 
         var new_wal: ?store.WalWriter = try store.WalWriter.open(self.io, target_wal_path);
         errdefer if (new_wal) |*w| w.deinit(self.io);
@@ -3769,6 +3845,7 @@ pub const Session = struct {
         const l0 = self.allocs.l0;
         if (!self.state_op_mutex.tryLock()) return error.SessionBusy;
         defer self.state_op_mutex.unlock(self.io);
+        try self.requireIdleForSwitch();
 
         var acquired: ?AcquiredNewWal = null;
         errdefer if (acquired) |*a| {
@@ -6129,6 +6206,10 @@ fn finalizeChildPreLoopFailure(self: *Session, turn_id: u64, err_name: []const u
 }
 
 fn emitEvent(self: *Session, payload: EventPayload) !void {
+    _ = try enqueueEvent(self, payload);
+}
+
+fn enqueueEvent(self: *Session, payload: EventPayload) !u64 {
     const l0 = self.allocs.l0;
     const copied: EventPayload = switch (payload) {
         .text_delta => |s| .{ .text_delta = try l0.dupe(u8, s) },
@@ -6178,17 +6259,21 @@ fn emitEvent(self: *Session, payload: EventPayload) !void {
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
         const s = self.next_seq;
-        self.next_seq += 1;
         try self.events.append(l0, .{
             .seq = s,
             .branch_generation = bg,
             .payload = copied,
         });
+        self.next_seq += 1;
+        // Consumers may immediately read history or start a session on receipt
+        // of done. Keep only this completion queued until state_op_mutex is free.
+        if (payload == .done and self.dispatching_command) self.pending_done_seq = s;
         self.event_cond.signal(self.io);
         break :blk s;
     };
     // The consumer may already have freed the queued copy after the unlock.
     traceEmitEvent(self, seq, payload);
+    return seq;
 }
 
 fn traceEmitSessionWal(self: *Session) void {
@@ -10061,6 +10146,24 @@ fn appendSerializedHistoryEntry(segments: *mem_mod.SegmentStore, l0: std.mem.All
     _ = try segments.append(l0, w.written());
 }
 
+// Takes borrowed text and prepares an owned entry against a private segment store.
+fn prepareTailNote(l0: std.mem.Allocator, segments: *mem_mod.SegmentStore, turn_id: u64, text: []const u8) !HistoryEntry {
+    const role = try l0.dupe(u8, "user");
+    errdefer l0.free(role);
+    const content = try l0.dupe(u8, text);
+    errdefer l0.free(content);
+    const note: HistoryEntry = .{
+        .turn_id = turn_id,
+        .step_idx = 0,
+        .kind = .system_note,
+        .role = role,
+        .content = content,
+        .est_tokens = estimateTokens(text),
+    };
+    try appendSerializedHistoryEntry(segments, l0, &note);
+    return note;
+}
+
 fn buildSegmentsFromHistory(l0: std.mem.Allocator, history: []const HistoryEntry) !mem_mod.SegmentStore {
     var fresh = mem_mod.SegmentStore.init();
     errdefer fresh.deinit(l0);
@@ -11905,13 +12008,6 @@ fn deliverChildCompletionToParent(
     const steps = child.last_turn_steps;
     const tokens = child.last_turn_tokens;
 
-    var host_op: [32]u8 = @splat('0');
-    var role_copy: []u8 = &.{};
-    var obj_copy: []u8 = &.{};
-    var call_id_copy: []u8 = &.{};
-    var is_bg = false;
-    var parent_bg: u32 = lin.parent_branch_generation;
-
     const sub_status: SubagentStatus = switch (status) {
         .completed => .completed,
         .interrupted => .interrupted,
@@ -11919,84 +12015,59 @@ fn deliverChildCompletionToParent(
     };
     const sum_slice = clampUtf8Bytes(if (report_ref.inline_text.len > 0) report_ref.inline_text else err_msg, 512);
 
-    {
-        parent.mailbox_mutex.lockUncancelable(parent.io);
-        defer parent.mailbox_mutex.unlock(parent.io);
+    // Publish the report and its notification in the same mailbox transaction.
+    // A root reset must either discard both or precede this membership check.
+    parent.mailbox_mutex.lockUncancelable(parent.io);
+    defer parent.mailbox_mutex.unlock(parent.io);
+    const cr = for (parent.children.items) |*record| {
+        if (record.session == child) break record;
+    } else return;
+    if (parent.seen_completion_keys.contains(dedup_key)) return;
+    parent.seen_completion_keys.put(pl0, dedup_key, {}) catch return;
+    owns_dedup_key = false;
 
-        if (parent.seen_completion_keys.contains(dedup_key)) {
-            return;
-        }
-        parent.seen_completion_keys.put(pl0, dedup_key, {}) catch return;
-        owns_dedup_key = false;
-
-        var found_cr = false;
-        for (parent.children.items) |*cr| {
-            if (std.mem.eql(u8, cr.child_session_id, lin.session_id)) {
-                found_cr = true;
-                host_op = cr.host_op_id;
-                is_bg = cr.background;
-                parent_bg = cr.parent_branch_generation;
-                cr.completed_turns += 1;
-                if (cr.completed_turns < cr.dispatched_turns) {
-                    cr.status = .running;
-                } else {
-                    cr.status = sub_status;
-                    cr.finished_ms = std.Io.Timestamp.now(parent.io, .awake).toMilliseconds();
-                }
-                cr.steps +|= steps;
-                cr.tokens +|= tokens;
-                if (cr.summary.len > 0) pl0.free(cr.summary);
-                cr.summary = pl0.dupe(u8, sum_slice) catch &.{};
-                role_copy = pl0.dupe(u8, cr.role) catch &.{};
-                obj_copy = pl0.dupe(u8, cr.objective) catch &.{};
-                call_id_copy = if (cr.call_id.len > 0) pl0.dupe(u8, cr.call_id) catch &.{} else &.{};
-                break;
-            }
-        }
-        if (!found_cr) {
-            return;
-        }
-
-        const cur_parent_gen = parent.getBranchGeneration();
-        if (parent_bg == cur_parent_gen) {
-            appendPendingCompletion(pl0, &parent.pending_completions, .{
-                .child_session_id = lin.session_id,
-                .child_generation = child_gen,
-                .child_turn_id = turn_id,
-                .parent_branch_generation = parent_bg,
-                .host_op_id = host_op,
-                .role = lin.role,
-                .status = status,
-                .err_msg = err_msg,
-                .report_json = report_inline_json,
-                .report_ref = report_ref,
-                .steps = steps,
-                .tokens = tokens,
-                .elapsed_ms = elapsed_ms,
-            }) catch {};
-        }
-        parent.mailbox_cond.broadcast(parent.io);
+    cr.completed_turns += 1;
+    if (cr.completed_turns < cr.dispatched_turns) {
+        cr.status = .running;
+    } else {
+        cr.status = sub_status;
+        cr.finished_ms = std.Io.Timestamp.now(parent.io, .awake).toMilliseconds();
     }
-
-    defer {
-        if (role_copy.len > 0) pl0.free(role_copy);
-        if (obj_copy.len > 0) pl0.free(obj_copy);
-        if (call_id_copy.len > 0) pl0.free(call_id_copy);
-    }
+    cr.steps +|= steps;
+    cr.tokens +|= tokens;
+    if (cr.summary.len > 0) pl0.free(cr.summary);
+    cr.summary = pl0.dupe(u8, sum_slice) catch &.{};
+    defer parent.mailbox_cond.broadcast(parent.io);
+    if (cr.parent_branch_generation != parent.getBranchGeneration()) return;
+    appendPendingCompletion(pl0, &parent.pending_completions, .{
+        .child_session_id = lin.session_id,
+        .child_generation = child_gen,
+        .child_turn_id = turn_id,
+        .parent_branch_generation = cr.parent_branch_generation,
+        .host_op_id = cr.host_op_id,
+        .role = lin.role,
+        .status = status,
+        .err_msg = err_msg,
+        .report_json = report_inline_json,
+        .report_ref = report_ref,
+        .steps = steps,
+        .tokens = tokens,
+        .elapsed_ms = elapsed_ms,
+    }) catch {};
 
     emitSubagentEvent(parent, .{
         .kind = .subagent_completed,
         .child_session_id = lin.session_id,
         .parent_session_id = lin.parent_session_id,
-        .role = if (role_copy.len > 0) role_copy else lin.role,
-        .objective = obj_copy,
+        .role = cr.role,
+        .objective = cr.objective,
         .status = sub_status,
         .summary = sum_slice,
         .elapsed_ms = elapsed_ms,
         .steps = steps,
         .tokens = tokens,
-        .call_id = call_id_copy,
-        .background = is_bg,
+        .call_id = cr.call_id,
+        .background = cr.background,
     }) catch {};
 }
 
@@ -15754,6 +15825,13 @@ test "restoreBranchToSeq restores abandoned WAL turns, hides <branch_restore> ta
     try std.testing.expect(std.mem.indexOf(u8, turns_before, "\"restore_seq\":4") != null);
     try std.testing.expect(std.mem.indexOf(u8, turns_before, "\"turn_count\":2") != null);
     try std.testing.expect(std.mem.indexOf(u8, turns_before, "\"prompt\":\"turn two\"") != null);
+
+    // Failed restore must leave the active branch intact so it can be retried.
+    sess.wal.?.poisoned = true;
+    try std.testing.expectError(error.WalPoisoned, sess.restoreBranchToSeq(4));
+    try std.testing.expectEqual(@as(u32, 1), sess.getBranchGeneration());
+    try std.testing.expectEqual(@as(usize, 0), sess.history.items.len);
+    sess.wal.?.poisoned = false;
 
     // Restore branch back to seq 4
     const res = try sess.restoreBranchToSeq(4);
@@ -21009,6 +21087,65 @@ test "rewind transaction: failed WAL append preserves branch, prompt and history
     try std.testing.expectEqual(@as(usize, 1), session.history.items.len);
     try std.testing.expectEqualStrings("keep this turn", session.history.items[0].content);
     try std.testing.expectEqual(@as(usize, 0), session.last_rewound_prompt.len);
+}
+
+test "session dispatch: done becomes observable only after releasing turn state" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ExtManager.load(gpa, io, ".", .{});
+    defer ext.deinit();
+    var reg = try Registry.init(gpa, false);
+    defer reg.deinit();
+    const session = try Session.create(&allocs, io, .{}, &ext, &reg);
+    defer session.deinit();
+    session.dispatching_command = true;
+    try emitEvent(session, .{ .text_delta = "ready" });
+    try emitEvent(session, .{ .done = .{ .turn_id = 1, .ok = true } });
+    const delta = session.pollEvent().?;
+    defer session.freeEvent(delta);
+    try std.testing.expectEqualStrings("ready", delta.payload.text_delta);
+    try std.testing.expect(session.pollEvent() == null);
+    session.finishDispatch();
+    const completion = session.pollEvent().?;
+    defer session.freeEvent(completion);
+    try std.testing.expect(completion.payload.done.ok);
+}
+
+test "rewind transaction: allocation failures never publish a partial fork" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ExtManager.load(gpa, io, ".", .{});
+    defer ext.deinit();
+    var reg = try Registry.init(gpa, false);
+    defer reg.deinit();
+    const session = try Session.create(&allocs, io, .{}, &ext, &reg);
+    defer session.deinit();
+    try session.appendUserMessage("original");
+    const original_bytes = session.segments.total_bytes;
+
+    for (0..64) |index| {
+        var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = index });
+        allocs.l0 = failing.allocator();
+        defer allocs.l0 = gpa;
+        session.rewindToTurn(0) catch |err| {
+            // std.Io.Writer maps a failed allocation to WriteFailed.
+            try std.testing.expect(failing.has_induced_failure);
+            try std.testing.expect(err == error.OutOfMemory or err == error.WriteFailed);
+            try std.testing.expectEqual(@as(u32, 0), session.getBranchGeneration());
+            try std.testing.expectEqual(original_bytes, session.segments.total_bytes);
+            try std.testing.expectEqual(@as(usize, 1), session.history.items.len);
+            try std.testing.expectEqualStrings("original", session.history.items[0].content);
+            try std.testing.expectEqualStrings("", session.last_rewound_prompt);
+            continue;
+        };
+        try std.testing.expect(index > 0);
+        try std.testing.expectEqual(@as(u32, 1), session.getBranchGeneration());
+        try std.testing.expectEqualStrings("original", session.last_rewound_prompt);
+        return;
+    }
+    return error.NoSuccessfulRewind;
 }
 
 test "rewind transaction: writer failure survives a fresh session reload" {

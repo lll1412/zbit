@@ -875,6 +875,24 @@ pub const ConfigStore = struct {
         };
     }
 
+    /// provider and spec are copied_by_callee. Only strip a matching provider prefix once.
+    pub fn setModel(self: *ConfigStore, provider: ?[]const u8, spec: []const u8, source: ConfigSource) !void {
+        if (self.provenance.get("model")) |prov| {
+            if (@backingInt(source) < @backingInt(prov.source)) return;
+        }
+        const resolved = self.resolveProviderModel(spec);
+        const target = if (provider) |id| std.mem.trim(u8, id, " \t\r\n") else resolved.provider;
+        const qualified = source != .project and resolved.provider_explicit and std.mem.eql(u8, target, resolved.provider);
+        const model_id = if (qualified) resolved.model else spec;
+        if (provider != null or (qualified and !std.mem.eql(u8, target, self.active_provider))) {
+            try self.selectProvider(target, source);
+        }
+        const dup = try self.l0.dupe(u8, model_id);
+        if (self.model.len > 0) self.l0.free(self.model);
+        self.model = dup;
+        try setProvenance(self, "model", source, false);
+    }
+
     /// Apply a single key/value at a given ConfigSource layer enforcing V3-Model 5 always-locked project protections.
     pub fn setKey(self: *ConfigStore, raw_key: []const u8, value: []const u8, source: ConfigSource) !void {
         const key = canonicalConfigKey(raw_key);
@@ -898,6 +916,8 @@ pub const ConfigStore = struct {
             }
         }
 
+        if (std.mem.eql(u8, key, "model")) return self.setModel(null, value, source);
+
         // Enforce layer precedence (lower precedence never overwrites higher precedence)
         if (self.provenance.get(key)) |prov| {
             if (@backingInt(source) < @backingInt(prov.source)) {
@@ -907,17 +927,6 @@ pub const ConfigStore = struct {
 
         if (std.mem.eql(u8, key, "provider")) {
             try self.selectProvider(value, source);
-            return;
-        } else if (std.mem.eql(u8, key, "model")) {
-            const resolved = self.resolveProviderModel(value);
-            if (resolved.provider_explicit and source != .project and !std.mem.eql(u8, resolved.provider, self.active_provider)) {
-                try self.selectProvider(resolved.provider, source);
-            }
-            const model_str = if (resolved.provider_explicit and source != .project) resolved.model else value;
-            const dup = try self.l0.dupe(u8, model_str);
-            if (self.model.len > 0) self.l0.free(self.model);
-            self.model = dup;
-            try setProvenance(self, key, source, false);
             return;
         } else if (std.mem.eql(u8, key, "llm.endpoint")) {
             const dup = try self.l0.dupe(u8, value);
@@ -2043,20 +2052,12 @@ pub const ExtManager = struct {
         }
 
         // Layer 1 -> CLI overrides (highest priority)
-        if (cli_cfg.provider) |prov| {
+        if (cli_cfg.model) |m| {
+            try cfg.setModel(cli_cfg.provider, m, .cli);
+        } else if (cli_cfg.provider) |prov| {
             try cfg.selectProvider(prov, .cli);
-        } else if (cli_cfg.model) |m| {
-            const resolved = cfg.resolveProviderModel(m);
-            if (resolved.provider_explicit and !std.mem.eql(u8, resolved.provider, cfg.active_provider)) {
-                try cfg.selectProvider(resolved.provider, .cli);
-            }
         }
         if (cli_cfg.endpoint_override) |ep| try cfg.setKey("llm.endpoint", ep, .cli);
-        if (cli_cfg.model) |m| {
-            const resolved = cfg.resolveProviderModel(m);
-            const m_name = if (resolved.provider_explicit) resolved.model else m;
-            try cfg.setKey("model", m_name, .cli);
-        }
         if (cli_cfg.effort) |ef| try cfg.setKey("effort", @tagName(ef), .cli);
         if (cli_cfg.permission_mode) |pm| try cfg.setKey("permission_mode", @tagName(pm), .cli);
         if (cli_cfg.sandbox) |sb| try cfg.setKey("sandbox", @tagName(sb), .cli);

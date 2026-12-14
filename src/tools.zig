@@ -462,6 +462,7 @@ pub const ManagedJob = struct {
     mutex: std.Io.Mutex = .init,
     state_cond: std.Io.Condition = .init,
     join_mutex: std.Io.Mutex = .init,
+    refs: std.atomic.Value(usize) = .init(1),
     running: std.atomic.Value(bool) = .init(true),
     reaped: bool = false,
     stdout_done: bool = false,
@@ -471,11 +472,37 @@ pub const ManagedJob = struct {
     term_signal: bool = false,
     last_activity_ms: std.atomic.Value(i64),
     start_ms: i64,
+    finished_ms: ?i64 = null,
     drain_group: std.Io.Group = .init,
     awaited: bool = false,
 
     pub fn isCompleteUnlocked(self: *const ManagedJob) bool {
         return self.reaped and self.stdout_done and self.stderr_done;
+    }
+
+    // Called under mutex by the reaper and both drainers. A surviving pipe writer
+    // still belongs to this session even after the shell itself has exited.
+    fn notifyProgressLocked(self: *ManagedJob) void {
+        if (self.isCompleteUnlocked()) {
+            self.finished_ms = nowMonotonicMs(self.io);
+            self.running.store(false, .release);
+        }
+        self.state_cond.broadcast(self.io);
+    }
+
+    // The manager keeps a reference through join. A caller leaving the manager
+    // or scheduler lock with a job pointer must take its own reference first.
+    fn retain(self: *ManagedJob) *ManagedJob {
+        _ = self.refs.fetchAdd(1, .monotonic);
+        return self;
+    }
+
+    fn release(self: *ManagedJob) void {
+        if (self.refs.fetchSub(1, .acq_rel) != 1) return;
+        std.debug.assert(self.awaited);
+        self.l0.free(self.label);
+        self.l0.free(self.command);
+        self.l0.destroy(self);
     }
 };
 
@@ -540,11 +567,13 @@ pub const JobManager = struct {
         self.state_mutex.lockUncancelable(self.io);
         for (self.jobs.items) |job| {
             if (job.running.load(.acquire)) {
-                targets.append(self.l0, job) catch {};
+                targets.append(self.l0, job) catch continue;
+                _ = job.retain();
             }
         }
         self.state_mutex.unlock(self.io);
         for (targets.items) |job| {
+            defer job.release();
             killJobGroupOnce(self.io, job);
             job.mutex.lockUncancelable(self.io);
             job.state_cond.broadcast(self.io);
@@ -570,8 +599,18 @@ pub const JobManager = struct {
     }
 
     pub fn clearSessionTracking(self: *JobManager) void {
+        self.resetTracking(false);
+    }
+
+    fn resetTracking(self: *JobManager, shutting_down: bool) void {
         self.state_mutex.lockUncancelable(self.io);
-        defer self.state_mutex.unlock(self.io);
+        if (!shutting_down and self.activeCountLocked() != 0) {
+            self.state_mutex.unlock(self.io);
+            return;
+        }
+        // Keep next_job_id monotonic so a stale kill request cannot hit a new job.
+        var detached = self.jobs;
+        self.jobs = .empty;
 
         var fs_it = self.file_states.iterator();
         while (fs_it.next()) |e| self.l0.free(e.key_ptr.*);
@@ -585,19 +624,18 @@ pub const JobManager = struct {
             self.l0.free(t.title);
         }
         self.todos.clearRetainingCapacity();
+        self.state_mutex.unlock(self.io);
+
+        defer detached.deinit(self.l0);
+        for (detached.items) |job| {
+            if (shutting_down) killJobGroupOnce(self.io, job);
+            joinJobOnce(self.io, job);
+            job.release();
+        }
     }
 
     pub fn deinit(self: *JobManager) void {
-        for (self.jobs.items) |job| {
-            killJobGroupOnce(self.io, job);
-            joinJobOnce(self.io, job);
-            self.l0.free(job.label);
-            self.l0.free(job.command);
-            self.l0.destroy(job);
-        }
-        self.jobs.deinit(self.l0);
-
-        self.clearSessionTracking();
+        self.resetTracking(true);
         self.file_states.deinit(self.l0);
         self.edit_snapshots.deinit(self.l0);
         self.todos.deinit(self.l0);
@@ -614,7 +652,13 @@ pub const JobManager = struct {
         }
     }
 
-    pub fn activeCount(self: *const JobManager) usize {
+    pub fn activeCount(self: *JobManager) usize {
+        self.state_mutex.lockUncancelable(self.io);
+        defer self.state_mutex.unlock(self.io);
+        return self.activeCountLocked();
+    }
+
+    fn activeCountLocked(self: *const JobManager) usize {
         var c: usize = 0;
         for (self.jobs.items) |j| if (j.running.load(.acquire)) {
             c += 1;
@@ -666,7 +710,7 @@ pub const JobManager = struct {
             const running = job.running.load(.acquire);
             const pgid = job.pgid;
             const exit_code: i32 = if (job.exit_code) |ec| @intCast(ec) else -1;
-            const elapsed_ms: u64 = @intCast(@max(@as(i64, 0), now_ms - job.start_ms));
+            const elapsed_ms: u64 = @intCast(@max(@as(i64, 0), (job.finished_ms orelse now_ms) - job.start_ms));
             job.mutex.unlock(self.io);
 
             try w.writer.print("{{\"id\":{d},\"pgid\":{d},\"running\":{},\"exit_code\":{d},\"elapsed_ms\":{d},\"label\":", .{
@@ -690,12 +734,13 @@ pub const JobManager = struct {
         var target: ?*ManagedJob = null;
         for (self.jobs.items) |job| {
             if (job.id_num == job_id) {
-                target = job;
+                target = job.retain();
                 break;
             }
         }
         self.state_mutex.unlock(self.io);
         if (target) |job| {
+            defer job.release();
             killJobGroupOnce(self.io, job);
             return true;
         }
@@ -819,13 +864,14 @@ pub const Scheduler = struct {
                 entry.slot.tool_index == slot.tool_index)
             {
                 entry.cancelled.store(true, .release);
-                target_job = entry.job;
+                if (entry.job) |job| target_job = job.retain();
                 break;
             }
         }
         self.slot_mutex.unlock(self.io);
 
         if (target_job) |job| {
+            defer job.release();
             killJobGroupOnce(self.io, job);
             job.mutex.lockUncancelable(self.io);
             job.state_cond.broadcast(self.io);
@@ -1535,6 +1581,7 @@ fn registerActiveSlot(self: *Scheduler, entry: *ActiveSlot) void {
 }
 
 fn unregisterActiveSlot(self: *Scheduler, entry: *ActiveSlot) void {
+    defer if (entry.job) |job| job.release();
     self.slot_mutex.lockUncancelable(self.io);
     defer self.slot_mutex.unlock(self.io);
     for (self.active_slots.items, 0..) |it, idx| {
@@ -1553,7 +1600,8 @@ fn bindSlotJob(self: *Scheduler, slot: ToolSlot, job: *ManagedJob) void {
             entry.slot.choice_idx == slot.choice_idx and
             entry.slot.tool_index == slot.tool_index)
         {
-            entry.job = job;
+            if (entry.job != null) continue;
+            entry.job = job.retain();
             break;
         }
     }
@@ -2301,7 +2349,7 @@ fn drainPipeTask(job: *ManagedJob, file_opt: ?std.Io.File, is_stderr: bool) void
         } else {
             job.stdout_done = true;
         }
-        job.state_cond.broadcast(job.io);
+        job.notifyProgressLocked();
         job.mutex.unlock(job.io);
     }
     const file = file_opt orelse return;
@@ -2325,8 +2373,7 @@ fn reapChildTask(job: *ManagedJob) void {
         else => job.term_signal = true,
     };
     job.reaped = true;
-    job.running.store(false, .release);
-    job.state_cond.broadcast(job.io);
+    job.notifyProgressLocked();
     job.mutex.unlock(job.io);
 }
 
@@ -2553,9 +2600,10 @@ fn executeBash(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
         self.jobs.state_mutex.lockUncancelable(self.io);
         defer self.jobs.state_mutex.unlock(self.io);
         try self.jobs.jobs.ensureUnusedCapacity(self.jobs.l0, 1);
-        self.jobs.jobs.appendAssumeCapacity(job);
+        self.jobs.jobs.appendAssumeCapacity(job.retain());
         job_owned_by_list = true;
     }
+    defer job.release();
     bindSlotJob(self, slot, job);
 
     // If cancellation arrived during spawn/setup, immediately cascade-kill -pgid before waiting.
@@ -2723,9 +2771,9 @@ fn waitForJobOrTimeout(
     return r;
 }
 
-fn findJobByLabelLocked(jobs: *JobManager, label: []const u8) ?*ManagedJob {
+fn retainJobByLabelLocked(jobs: *JobManager, label: []const u8) ?*ManagedJob {
     for (jobs.jobs.items) |j| {
-        if (std.mem.eql(u8, j.label, label)) return j;
+        if (std.mem.eql(u8, j.label, label)) return j.retain();
     }
     return null;
 }
@@ -2758,9 +2806,10 @@ fn executeJob(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
     const job = blk: {
         self.jobs.state_mutex.lockUncancelable(self.io);
         defer self.jobs.state_mutex.unlock(self.io);
-        break :blk findJobByLabelLocked(self.jobs, jid);
+        break :blk retainJobByLabelLocked(self.jobs, jid);
     } orelse
         return makeError(self.l2, slot, call, "[JOB_NOT_FOUND job_id=\"{s}\"] Unknown job.", .{jid});
+    defer job.release();
 
     if (std.mem.eql(u8, action, "kill")) {
         killJobGroupOnce(self.io, job);
@@ -3050,6 +3099,8 @@ test "bash and job handle command guard, idle_timeout hang diagnosis, and -pgid 
         try std.testing.expect(!r[0].is_error);
         try std.testing.expect(std.mem.indexOf(u8, r[0].content, "[SUSPECTED_HANG") != null);
         try std.testing.expectEqual(@as(usize, 1), jobs.activeCount());
+        jobs.clearSessionTracking();
+        try std.testing.expectEqual(@as(usize, 1), jobs.activeCount());
     }
     {
         var sched = Scheduler.init(l2, io, &jobs, &reg, null, null);
@@ -3061,6 +3112,9 @@ test "bash and job handle command guard, idle_timeout hang diagnosis, and -pgid 
         const r = try sched.joinAll();
         try std.testing.expect(!r[0].is_error);
         try std.testing.expectEqual(@as(usize, 0), jobs.activeCount());
+        jobs.clearSessionTracking();
+        try std.testing.expectEqual(@as(usize, 0), jobs.jobs.items.len);
+        try std.testing.expect(!jobs.killJobById(1));
     }
 
     // 3. Fast bash completion preserves both stdout & stderr tail without 20ms sleep stalls
@@ -3076,6 +3130,7 @@ test "bash and job handle command guard, idle_timeout hang diagnosis, and -pgid 
         try std.testing.expect(std.mem.indexOf(u8, r[0].content, "OUT_HEAD") != null);
         try std.testing.expect(std.mem.indexOf(u8, r[0].content, "OUT_TAIL_MARKER") != null);
         try std.testing.expect(std.mem.indexOf(u8, r[0].content, "ERR_TAIL_MARKER") != null);
+        try std.testing.expectEqual(@as(u64, 2), jobs.jobs.items[0].id_num);
     }
 
     // 4. Hard timeout kills process group cleanly even if active/nested sleep runs

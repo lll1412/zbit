@@ -17,6 +17,10 @@ pub const WalHealth = enum {
 
 pub const WalAuditOptions = struct {
     repair_torn_tail: bool = false,
+    /// An explicit inspection must distinguish a missing WAL from a new, empty WAL.
+    require_existing: bool = false,
+    /// Reject child metadata before any root-session repair, even after a file was moved.
+    root_session_only: bool = false,
 };
 
 pub const WalRecordKind = enum(u8) {
@@ -589,14 +593,29 @@ pub const WalReader = struct {
         return .{ .path = path };
     }
 
+    /// lock_path is borrowed_in_cb. Validate imports before creating a sidecar.
+    /// Existing sessions retain a lock file and only need the replay under flock.
+    /// This read-only check never authorizes repairs or replaces locked verification.
+    pub fn canLockForResume(self: *const WalReader, io: std.Io, gpa: std.mem.Allocator, lock_path: []const u8) !bool {
+        if (isSubagentWalPath(self.path)) return error.ChildSessionCannotResumeAsRoot;
+        const lock = std.Io.Dir.cwd().statFile(io, lock_path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => {
+                const health = try self.auditHealthWithOptions(io, gpa, .{ .require_existing = true, .root_session_only = true });
+                return health != .halted_corrupt;
+            },
+            else => return err,
+        };
+        return lock.kind == .file;
+    }
+
     /// 锁定恢复路径校验：仅当调用方已持有对应 `<wal>.lock` 独占 FlockGuard 时可调用。
-    /// 若最后一行不完整或缺换行，则原地截断并 fsync 返回 `.recovered_torn_tail`；中段损坏或 seq 非严格递增返回 `.halted_corrupt`。
+    /// 仅在已校验记录后存在残缺尾行时，原地截断并 fsync。首行不完整或中段损坏时停止恢复。
     pub fn auditHealth(self: *const WalReader, io: std.Io, gpa: std.mem.Allocator) !WalHealth {
         return self.auditHealthWithOptions(io, gpa, .{ .repair_torn_tail = true });
     }
 
     /// 只读健康校验（绝不打开写入句柄、绝不截断或修改文件）：适用于 `session inspect`、`doctor` 等无锁读路径。
-    /// 尾部半行返回 `.torn_tail`；中段损坏或 seq 非严格递增返回 `.halted_corrupt`。
+    /// 已校验记录之后的半行返回 `.torn_tail`；无有效首行、中段损坏或 seq 非严格递增返回 `.halted_corrupt`。
     pub fn auditHealthReadOnly(self: *const WalReader, io: std.Io, gpa: std.mem.Allocator) !WalHealth {
         return self.auditHealthWithOptions(io, gpa, .{ .repair_torn_tail = false });
     }
@@ -609,7 +628,10 @@ pub const WalReader = struct {
         opts: WalAuditOptions,
     ) !WalHealth {
         const bytes = readWalFileAlloc(io, gpa, self.path) catch |err| switch (err) {
-            error.FileNotFound => return .healthy,
+            error.FileNotFound => {
+                if (opts.require_existing) return error.FileNotFound;
+                return .healthy;
+            },
             else => return err,
         };
         defer gpa.free(bytes);
@@ -637,6 +659,8 @@ pub const WalReader = struct {
                 gpa.free(parsed.call_id);
                 gpa.free(parsed.payload_json);
             }
+            if (opts.root_session_only and parsed.kind == .session_meta and parseSessionMetaIsChild(parsed.payload_json))
+                return error.ChildSessionCannotResumeAsRoot;
             if (parsed.seq <= prev_seq) return .halted_corrupt;
             prev_seq = parsed.seq;
             last_valid_end = nl + 1;
@@ -644,6 +668,8 @@ pub const WalReader = struct {
         }
 
         if (saw_torn_tail) {
+            // Without a verified record, arbitrary text is indistinguishable from a torn first write.
+            if (last_valid_end == 0) return .halted_corrupt;
             if (!opts.repair_torn_tail) return .torn_tail;
             var file = try std.Io.Dir.cwd().openFile(io, self.path, .{ .mode = .read_write });
             defer file.close(io);
@@ -664,7 +690,10 @@ pub const WalReader = struct {
         opts: WalAuditOptions,
     ) !WalVerifiedReplay {
         const bytes = readWalFileAlloc(io, alloc, self.path) catch |err| switch (err) {
-            error.FileNotFound => return emptyVerifiedReplay(.healthy),
+            error.FileNotFound => {
+                if (opts.repair_torn_tail or opts.require_existing) return error.FileNotFound;
+                return emptyVerifiedReplay(.healthy);
+            },
             else => return err,
         };
         defer alloc.free(bytes);
@@ -744,6 +773,8 @@ pub const WalReader = struct {
                 return err;
             };
 
+            if (opts.root_session_only and rec.kind == .session_meta and parseSessionMetaIsChild(rec.payload_json))
+                return error.ChildSessionCannotResumeAsRoot;
             prev_seq = rec.seq;
             if (rec.branch_generation > branch_gen) branch_gen = rec.branch_generation;
             if (rec.turn_id > last_turn_id) last_turn_id = rec.turn_id;
@@ -806,6 +837,8 @@ pub const WalReader = struct {
 
         var health: WalHealth = .healthy;
         if (saw_torn_tail) {
+            // Never truncate a file with no verified WAL prefix.
+            if (last_valid_end == 0) return emptyVerifiedReplay(.halted_corrupt);
             if (opts.repair_torn_tail) {
                 var file = try std.Io.Dir.cwd().openFile(io, self.path, .{ .mode = .read_write });
                 defer file.close(io);
@@ -2431,6 +2464,33 @@ test "computeWorkspaceSessionsDir and listSessionsInDir skip empty WALs and sort
     const post_branches = try collectRestorableBranches(gpa, post_recs);
     defer freeRestorableBranches(gpa, post_branches);
     try std.testing.expectEqual(@as(usize, 0), post_branches.len);
+}
+
+test "WAL repair requires an existing file with a verified record before truncation" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const path = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "unrelated.wal" });
+    defer gpa.free(path);
+    const reader = WalReader.init(path);
+    try std.testing.expectError(error.FileNotFound, reader.replayVerified(io, gpa, .{ .repair_torn_tail = true }));
+    try std.testing.expectError(error.FileNotFound, reader.replayVerified(io, gpa, .{ .require_existing = true }));
+    try std.testing.expectError(error.FileNotFound, reader.auditHealthWithOptions(io, gpa, .{ .require_existing = true }));
+    try std.testing.expectEqual(WalHealth.healthy, try reader.auditHealthReadOnly(io, gpa));
+
+    for ([_][]const u8{ "plain text without a newline", "deadbeef|{\"seq\":", "bad crc\npartial" }) |text| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "unrelated.wal", .data = text });
+        try std.testing.expectEqual(WalHealth.halted_corrupt, try reader.auditHealthReadOnly(io, gpa));
+        try std.testing.expectEqual(WalHealth.halted_corrupt, try reader.auditHealth(io, gpa));
+        var replay = try reader.replayVerified(io, gpa, .{ .repair_torn_tail = true });
+        defer replay.deinit(gpa);
+        try std.testing.expectEqual(WalHealth.halted_corrupt, replay.health);
+        const after = try tmp.dir.readFileAlloc(io, "unrelated.wal", gpa, .limited(128));
+        defer gpa.free(after);
+        try std.testing.expectEqualStrings(text, after);
+    }
 }
 
 test "auditHealthReadOnly does not mutate torn WAL and enforces strictly increasing seq" {
