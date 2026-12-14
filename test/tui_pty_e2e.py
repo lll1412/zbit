@@ -66,6 +66,8 @@ class MockOpenAIState:
         self.pair_requests = []
         self.first_request_text: list[str] = []
         self.reqs: list[list[tuple[str, str]]] = []
+        self.subagent_release_bg = threading.Event()
+        self.subagent_cancel_hold = threading.Event()
 
 
 def make_handler(mock_state: MockOpenAIState):
@@ -92,6 +94,10 @@ def make_handler(mock_state: MockOpenAIState):
                 return self._send_json(200, {"data": [
                     {"id": "fixture-vision", "supports_vision": True},
                     {"id": "fixture-text", "supports_vision": False},
+                ]})
+            if self.path == "/subagent/models":
+                return self._send_json(200, {"data": [
+                    {"id": "mock-subagent", "object": "model", "context_window": 131072, "max_output_tokens": 16384, "supports_reasoning": True},
                 ]})
             if self.path in ("/one/models", "/two/models"):
                 service = self.path.split("/")[1]
@@ -157,6 +163,95 @@ def make_handler(mock_state: MockOpenAIState):
                               "finish_reason": "stop" if content.startswith("END_") else None}
                     self.wfile.write(("data: " + json.dumps({"choices": [choice]}) + "\n\n").encode())
                 self.wfile.write(b"data: [DONE]\n\n")
+                return
+            if self.path == "/subagent/chat/completions":
+                msgs = req.get("messages", [])
+                tool_names = [t.get("function", {}).get("name") for t in req.get("tools", []) if isinstance(t, dict)]
+                is_child = "task" not in tool_names
+                last_role = msgs[-1].get("role") if msgs else ""
+                last_user = ""
+                for m in reversed(msgs):
+                    if m.get("role") == "user":
+                        c = m.get("content", "")
+                        last_user = c if isinstance(c, str) else ""
+                        break
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "close")
+                self.end_headers()
+
+                def emit_sub(obj: dict) -> None:
+                    self.wfile.write(f"data: {json.dumps(obj)}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+
+                def send_stop(txt: str) -> None:
+                    emit_sub({"id": "sub", "choices": [{"index": 0, "delta": {"content": txt}, "finish_reason": "stop"}]})
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+
+                def send_tools(calls: list[tuple[str, str, dict]]) -> None:
+                    tc_list = [
+                        {"index": idx, "id": cid, "type": "function", "function": {"name": fn, "arguments": json.dumps(args)}}
+                        for idx, (cid, fn, args) in enumerate(calls)
+                    ]
+                    emit_sub({"id": "sub", "choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": tc_list}, "finish_reason": "tool_calls"}]})
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+
+                try:
+                    if is_child:
+                        if "PTY_BG_INSPECT" in last_user:
+                            if last_role == "tool":
+                                send_stop("CHILD_REPORT_OK")
+                            else:
+                                mock_state.subagent_release_bg.wait(timeout=10.0)
+                                send_tools([("call_bg_read", "read", {"path": "hello.txt"})])
+                        elif "PTY_WT_SINGLE" in last_user:
+                            if last_role == "tool":
+                                send_stop("WT_SINGLE_COMPLETE")
+                            else:
+                                send_tools([("call_wt_bash", "bash", {"command": "printf 'wt_only' > wt_marker.txt && echo WT_CMD_DONE"})])
+                        elif "PTY_DUAL_ONE" in last_user or "PTY_DUAL_TWO" in last_user:
+                            if last_role == "tool":
+                                send_stop("DUAL_CHILD_DONE")
+                            else:
+                                cid = "call_dual_1" if "PTY_DUAL_ONE" in last_user else "call_dual_2"
+                                send_tools([(cid, "bash", {"command": "echo DUAL_OK"})])
+                        elif "PTY_SLOW_CANCEL" in last_user:
+                            emit_sub({"id": "sub", "choices": [{"index": 0, "delta": {"content": "SLOW_CHILD_STARTED\n"}}]})
+                            mock_state.subagent_cancel_hold.wait(timeout=10.0)
+                            send_stop("SLOW_CHILD_UNREACHED")
+                        else:
+                            send_stop("CHILD_FALLBACK_OK")
+                    else:
+                        if "spawn bg explore" in last_user:
+                            if last_role == "tool":
+                                send_stop("BG_SPAWNED_OK")
+                            else:
+                                send_tools([("call_bg_1", "task", {"role": "explore", "objective": "PTY_BG_INSPECT", "background": True})])
+                        elif "spawn single wt_pty" in last_user:
+                            if last_role == "tool":
+                                send_stop("ROOT_WT_SINGLE_DONE")
+                            else:
+                                send_tools([("call_fg_wt", "task", {"role": "wt_pty", "objective": "PTY_WT_SINGLE", "background": False})])
+                        elif "spawn dual concurrent" in last_user:
+                            if last_role == "tool":
+                                send_stop("ROOT_DUAL_DONE")
+                            else:
+                                send_tools([
+                                    ("call_dual_t1", "task", {"role": "wt_pty", "objective": "PTY_DUAL_ONE", "background": False}),
+                                    ("call_dual_t2", "task", {"role": "wt_pty", "objective": "PTY_DUAL_TWO", "background": False}),
+                                ])
+                        elif "spawn slow cancel" in last_user:
+                            if last_role == "tool":
+                                send_stop("BG_SLOW_SPAWNED")
+                            else:
+                                send_tools([("call_slow_1", "task", {"role": "explore", "objective": "PTY_SLOW_CANCEL", "background": True})])
+                        else:
+                            send_stop("ROOT_ECHO_OK")
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
                 return
             if self.path in ("/one/chat/completions", "/two/chat/completions"):
                 service = self.path.split("/")[1]
@@ -1932,12 +2027,182 @@ def main() -> int:
             raise
 
         check_focus_content(tmp_root, env, port, mock_state)
+        check_subagent_e2e(tmp_root, env, port, mock_state)
         print("tui_pty_e2e.py OK: all PTY, SGR, Markdown, folding, sticky-header, and leak checks passed")
         return 0
     finally:
         server.shutdown()
         server.server_close()
         shutil.rmtree(tmp_root, ignore_errors=True)
+
+
+def check_subagent_e2e(tmp_root: Path, base_env: dict[str, str], port: int, mock_state: MockOpenAIState) -> None:
+    """10 end-to-end PTY checks for Wave 4 subagent tree, cards, /agents switcher, FIFO queue & worktree isolation."""
+    sub_root = tmp_root / "subagent_pty"
+    sub_home = sub_root / "home"
+    sub_cfg = sub_root / "cfg"
+    sub_ws = sub_root / "repo"
+    sub_ws.mkdir(parents=True, exist_ok=True)
+    sub_home.mkdir(parents=True, exist_ok=True)
+    (sub_cfg / "agents").mkdir(parents=True, exist_ok=True)
+
+    subprocess.run(["git", "init"], cwd=sub_ws, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    (sub_ws / "hello.txt").write_text("root_v1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "hello.txt"], cwd=sub_ws, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@e", "commit", "-m", "init"],
+        cwd=sub_ws,
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    (sub_cfg / "agents" / "wt_pty.md").write_text(
+        "---\nname: wt_pty\ntools: read, bash\nisolation: worktree\npermission_mode: ask\n---\nIsolated worker.\n",
+        encoding="utf-8",
+    )
+
+    s_env = dict(base_env)
+    s_env["HOME"] = str(sub_home)
+    s_env["ZBIT_CONFIG_DIR"] = str(sub_cfg)
+    s_env["LC_ALL"] = "C.UTF-8"
+    s_env["ZBIT_FOCUS"] = "0"
+    s_env.pop("OPENAI_API_KEY", None)
+    for var in ("DISPLAY", "WAYLAND_DISPLAY"):
+        s_env.pop(var, None)
+
+    run_cli(["config", "set", "provider.base_url", f"http://127.0.0.1:{port}/subagent"], sub_ws, s_env)
+    run_cli(["config", "set", "provider.api_key", "demo-subagent-key"], sub_ws, s_env)
+    run_cli(["config", "set", "model", "mock-subagent"], sub_ws, s_env)
+    run_cli(["config", "set", "tui.theme", "dark"], sub_ws, s_env)
+    run_cli(["config", "set", "tui.language", "en"], sub_ws, s_env)
+
+    sess_a = PtySession(sub_ws, s_env, cols=128, rows=32, extra_args=["--permission-mode", "ask"])
+    try:
+        sess_a.wait_for(lambda s: "Message zbit" in s.full_text() or " > " in s.full_text(), timeout=8.0, desc="subagent PTY A boot")
+
+        # 1 & 2: Background explore spawn -> AGENTS sidebar tree + collapsible subagent card live
+        mock_state.subagent_release_bg.clear()
+        sess_a.write(b"spawn bg explore\r")
+        sess_a.wait_for(
+            lambda s: "AGENTS" in s.full_text() and "root" in s.full_text() and "explore" in s.full_text() and "PTY_BG_INSPECT" in s.full_text(),
+            timeout=8.0,
+            desc="1-2: AGENTS sidebar tree + live subagent card render",
+        )
+        # Release background child -> 3: completion summary updates card cleanly without leaking child tool call into root
+        mock_state.subagent_release_bg.set()
+        sess_a.wait_for(
+            lambda s: "CHILD_REPORT_OK" in s.full_text() and "BG_SPAWNED_OK" in s.full_text(),
+            timeout=8.0,
+            desc="3: subagent completion summary renders cleanly without leaking child tool into root",
+        )
+        assert "hello.txt" not in sess_a.screen.full_text(), f"Child tool target leaked to root:\n{sess_a.screen.full_text()}"
+
+        # Toggle fold via mouse click on the subagent card row to expand detail row ("session sub_"), then collapse
+        card_row = next(
+            r for r in range(sess_a.screen.rows)
+            if "CHILD_REPORT_OK" in sess_a.screen.row_text(r)
+        )
+        sess_a.write(f"\x1b[<0;5;{card_row + 1}M\x1b[<0;5;{card_row + 1}m".encode("ascii"))
+        sess_a.wait_for(lambda s: "session sub_" in s.full_text(), timeout=5.0, desc="2b: click expands subagent card detail row")
+        sess_a.write(f"\x1b[<0;5;{card_row + 1}M\x1b[<0;5;{card_row + 1}m".encode("ascii"))
+        sess_a.wait_for(lambda s: "session sub_" not in s.full_text(), timeout=5.0, desc="2c: second click collapses subagent card detail row")
+
+        # 4: /agents picker opens real session/children modal
+        sess_a.write(b"/agents\r")
+        sess_a.wait_for(
+            lambda s: "Agents" in s.full_text() and "root" in s.full_text() and "explore" in s.full_text() and "sub_" in s.full_text(),
+            timeout=5.0,
+            desc="4: /agents picker modal lists root + child",
+        )
+
+        # 5: Enter inspects child transcript read-only via session/messages(session_id)
+        sess_a.write(b"\r")
+        sess_a.wait_for(
+            lambda s: "READ-ONLY" in s.full_text() and "CHILD_REPORT_OK" in s.full_text() and "hello.txt" in s.full_text() and "BG_SPAWNED_OK" not in s.full_text(),
+            timeout=8.0,
+            desc="5: read-only child transcript hydrated and isolated from root",
+        )
+
+        # 6: Esc returns cleanly to root view without mutating root state
+        sess_a.write(b"\x1b")
+        sess_a.wait_for(
+            lambda s: "READ-ONLY" not in s.full_text() and "BG_SPAWNED_OK" in s.full_text() and "hello.txt" not in s.full_text(),
+            timeout=5.0,
+            desc="6: Esc returns cleanly to root transcript",
+        )
+
+        # 7 & 10a: Single foreground worktree subagent runs bash in ask mode -> composite approval modal -> isolated dirty file
+        sess_a.write(b"spawn single wt_pty\r")
+        sess_a.wait_for(
+            lambda s: "Approval Required" in s.full_text() and "[wt_pty] sub_" in s.full_text(),
+            timeout=8.0,
+            desc="7: child bash approval displays source Agent: [wt_pty] sub_...",
+        )
+        sess_a.write(b"y")
+        sess_a.wait_for(lambda s: "ROOT_WT_SINGLE_DONE" in s.full_text(), timeout=10.0, desc="7b: single worktree child completes after y")
+        assert not (sub_ws / "wt_marker.txt").exists(), "Worktree write leaked into parent repository cwd!"
+        parent_st = subprocess.check_output(["git", "status", "--porcelain"], cwd=sub_ws, text=True).strip()
+        assert parent_st == "", f"Expected clean parent repo status, got: {parent_st!r}"
+
+        # 8: Dual concurrent foreground subagents raise concurrent bash approvals -> FIFO queue [1/2 queued] without overwrite
+        sess_a.write(b"spawn dual concurrent\r")
+        sess_a.wait_for(
+            lambda s: "Approval Required" in s.full_text() and "[1/2 queued]" in s.full_text() and "[wt_pty] sub_" in s.full_text(),
+            timeout=10.0,
+            desc="8: concurrent subagent approvals queued FIFO ([1/2 queued])",
+        )
+        sess_a.write(b"y")
+        sess_a.wait_for(
+            lambda s: "Approval Required" in s.full_text() and "[1/2 queued]" not in s.full_text() and "[wt_pty] sub_" in s.full_text(),
+            timeout=8.0,
+            desc="8b: second queued approval promoted cleanly",
+        )
+        sess_a.write(b"y")
+        sess_a.wait_for(lambda s: "ROOT_DUAL_DONE" in s.full_text(), timeout=10.0, desc="8c: both concurrent subagents finish cleanly")
+
+        sess_a.close_and_assert_clean()
+    finally:
+        if sess_a.proc.poll() is None:
+            sess_a.proc.kill()
+            sess_a.proc.wait(timeout=5)
+        mock_state.subagent_release_bg.set()
+
+    # Check clean worktrees were auto-removed while dirty single worktree was preserved
+    wt_entries = subprocess.check_output(["git", "worktree", "list", "--porcelain"], cwd=sub_ws, text=True)
+    wt_paths = [line[len("worktree "):] for line in wt_entries.splitlines() if line.startswith("worktree ")]
+    assert len(wt_paths) == 2, f"Expected parent + 1 preserved dirty worktree (clean dual worktrees removed), got: {wt_paths}"
+
+    # 9 & 10b: Targeted cancel via /agents 'x' on slow child + clean double-Ctrl+C exit (0 leaks)
+    mock_state.subagent_cancel_hold.clear()
+    sess_b = PtySession(sub_ws, s_env, cols=128, rows=32, extra_args=["--permission-mode", "ask"])
+    try:
+        sess_b.wait_for(lambda s: "Message zbit" in s.full_text() or " > " in s.full_text(), timeout=8.0, desc="subagent PTY B boot")
+        sess_b.write(b"spawn slow cancel\r")
+        sess_b.wait_for(
+            lambda s: "BG_SLOW_SPAWNED" in s.full_text() and "PTY_SLOW_CANCEL" in s.full_text(),
+            timeout=8.0,
+            desc="9a: slow child spawned in background",
+        )
+        sess_b.write(b"/agents\r")
+        sess_b.wait_for(
+            lambda s: "Agents" in s.full_text() and "PTY_SLOW_CANCEL" in s.full_text(),
+            timeout=5.0,
+            desc="9b: /agents opens with active slow child selected",
+        )
+        sess_b.write(b"x")
+        sess_b.wait_for(
+            lambda s: "interrupted" in s.full_text() or "interrupting child" in s.full_text(),
+            timeout=8.0,
+            desc="9c: targeted 'x' cancels slow child via turn/interrupt(session_id)",
+        )
+        sess_b.write(b"\x1b")
+        sess_b.wait_for(lambda s: "Agents" not in s.full_text(), timeout=5.0, desc="9d: Esc closes /agents cleanly")
+        sess_b.close_and_assert_clean()
+    finally:
+        mock_state.subagent_cancel_hold.set()
+        if sess_b.proc.poll() is None:
+            sess_b.proc.kill()
+            sess_b.proc.wait(timeout=5)
 
 
 if __name__ == "__main__":

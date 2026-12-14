@@ -181,8 +181,8 @@ pub fn sendStartupRpcs(
     state: *TuiAppState,
     opts: StartupOptions,
 ) !void {
-    _ = try client.request("initialize", "{}");
-    _ = try client.request("session/subscribe", "{\"from_seq\":0}");
+    _ = try client.request("initialize", "{\"capabilities\":{\"session_tree\":true}}");
+    state.req_session_subscribe = client.request("session/subscribe", "{\"from_seq\":0,\"tree_events\":true}") catch null;
     state.req_config_get = client.request("config/get", "{}") catch null;
     state.req_provider_get = client.request("provider/get", "{}") catch null;
     state.req_models_list = client.request("models/list", "{}") catch null;
@@ -493,6 +493,26 @@ pub fn sendModelSelectRpc(
     }
 }
 
+fn jsonStr(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
+    const v = obj.get(key) orelse return null;
+    return if (v == .string and v.string.len > 0) v.string else null;
+}
+
+fn jsonU64(obj: std.json.ObjectMap, key: []const u8) ?u64 {
+    const v = obj.get(key) orelse return null;
+    return if (v == .integer and v.integer >= 0) @intCast(v.integer) else null;
+}
+
+fn jsonU32(obj: std.json.ObjectMap, key: []const u8) ?u32 {
+    const v = obj.get(key) orelse return null;
+    return if (v == .integer and v.integer >= 0) std.math.cast(u32, v.integer) else null;
+}
+
+fn jsonBool(obj: std.json.ObjectMap, key: []const u8) ?bool {
+    const v = obj.get(key) orelse return null;
+    return if (v == .bool) v.bool else null;
+}
+
 pub fn sendApprovalResolveRpc(
     l0: std.mem.Allocator,
     client: *serve.Client,
@@ -509,6 +529,17 @@ pub fn sendApprovalResolveRpc(
         if (nt.len > 0) {
             try w.writer.writeAll(",\"note\":");
             try std.json.Stringify.encodeJsonString(nt, .{}, &w.writer);
+        }
+    }
+    if (state.pending_approval) |*ap| {
+        if (ap.approval_id == approval_id) {
+            if (ap.has_session_id and ap.sessionId().len > 0) {
+                try w.writer.writeAll(",\"session_id\":");
+                try std.json.Stringify.encodeJsonString(ap.sessionId(), .{}, &w.writer);
+            }
+            if (ap.has_branch_generation or ap.has_session_id) {
+                try w.writer.print(",\"branch_generation\":{d}", .{ap.branch_generation});
+            }
         }
     }
     try w.writer.writeByte('}');
@@ -539,7 +570,19 @@ pub fn sendQuestionRespondRpc(
     try std.json.Stringify.encodeJsonString(question_id, .{}, &w.writer);
     try w.writer.writeAll(",\"answer\":");
     try std.json.Stringify.encodeJsonString(answer, .{}, &w.writer);
-    try w.writer.print(",\"cancelled\":{}}}", .{cancelled});
+    try w.writer.print(",\"cancelled\":{}", .{cancelled});
+    if (state.pending_question) |*pq| {
+        if (std.mem.eql(u8, pq.questionId(), question_id)) {
+            if (pq.has_session_id and pq.sessionId().len > 0) {
+                try w.writer.writeAll(",\"session_id\":");
+                try std.json.Stringify.encodeJsonString(pq.sessionId(), .{}, &w.writer);
+            }
+            if (pq.has_branch_generation or pq.has_session_id) {
+                try w.writer.print(",\"branch_generation\":{d}", .{pq.branch_generation});
+            }
+        }
+    }
+    try w.writer.writeByte('}');
     const rid_opt = client.request("question/respond", w.written()) catch null;
     state.req_question_respond = rid_opt;
     if (state.pending_question) |*pq| {
@@ -551,6 +594,57 @@ pub fn sendQuestionRespondRpc(
             state.setNotice("question send failed (retry / Ctrl+C interrupt)");
         }
     }
+}
+
+pub fn sendSessionChildrenRpc(client: *serve.Client, state: *TuiAppState) void {
+    state.req_session_children = client.request("session/children", "{}") catch null;
+}
+
+/// `child_session_id` is borrowed_in_cb to serialize the request.
+pub fn sendChildMessagesRpc(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState, child_session_id: []const u8) !void {
+    if (child_session_id.len == 0) return;
+    var w: std.Io.Writer.Allocating = .init(l0);
+    defer w.deinit();
+    try w.writer.writeAll("{\"session_id\":");
+    try std.json.Stringify.encodeJsonString(child_session_id, .{}, &w.writer);
+    try w.writer.writeByte('}');
+    state.child_view.loading = true;
+    state.child_view.setErrMsg("");
+    state.child_view.req_id = client.request("session/messages", w.written()) catch null;
+    if (state.child_view.req_id == null) {
+        state.child_view.loading = false;
+        state.child_view.setErrMsg("failed to request child transcript");
+    }
+}
+
+fn requestChildMessagesReconcile(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState, child_session_id: []const u8) void {
+    if (child_session_id.len == 0) return;
+    var w: std.Io.Writer.Allocating = .init(l0);
+    defer w.deinit();
+    w.writer.writeAll("{\"session_id\":") catch return;
+    std.json.Stringify.encodeJsonString(child_session_id, .{}, &w.writer) catch return;
+    w.writer.writeByte('}') catch return;
+    const rid = client.request("session/messages", w.written()) catch null;
+    if (rid != null) {
+        state.child_view.req_id = rid;
+        state.child_view.loading = true;
+    }
+}
+
+/// `session_id_opt` is borrowed_in_cb to serialize the optional target ID.
+pub fn sendTurnInterruptRpc(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState, session_id_opt: ?[]const u8) !void {
+    if (session_id_opt) |sid| {
+        if (sid.len > 0) {
+            var w: std.Io.Writer.Allocating = .init(l0);
+            defer w.deinit();
+            try w.writer.writeAll("{\"session_id\":");
+            try std.json.Stringify.encodeJsonString(sid, .{}, &w.writer);
+            try w.writer.writeByte('}');
+            state.req_child_interrupt = client.request("turn/interrupt", w.written()) catch null;
+            return;
+        }
+    }
+    _ = client.request("turn/interrupt", "{}") catch {};
 }
 
 pub fn sendJobsListRpc(client: *serve.Client, state: *TuiAppState) void {
@@ -1462,13 +1556,11 @@ pub fn hydrateTranscriptMessages(l0: std.mem.Allocator, state: *TuiAppState, obj
     state.setGlobalDetailFold(.inherit);
     state.clearFoldOverrides();
     state.focus_key = null;
-    state.pending_approval = null;
-    state.presented_approval_id = null;
-    state.approval_preview.clear();
-    if (state.pending_question) |*pq| {
-        pq.deinit(l0);
-        state.pending_question = null;
-    }
+    state.clearAllInteractions(l0);
+    state.clearSubagents(l0);
+    state.exitChildView(l0);
+    state.agents_modal_open = false;
+    state.setRootSessionId("");
     state.prompt_tokens = 0;
     state.cached_tokens = 0;
     state.completion_tokens = 0;
@@ -1483,6 +1575,9 @@ pub fn hydrateTranscriptMessages(l0: std.mem.Allocator, state: *TuiAppState, obj
     state.cache_reported = false;
     state.prompt_estimated = false;
 
+    if (jsonStr(obj, "session_id")) |sid| {
+        state.setRootSessionId(sid);
+    }
     if (obj.get("branch_generation")) |bg| if (bg == .integer and bg.integer >= 0) {
         state.branch_generation = @intCast(bg.integer);
     };
@@ -1515,6 +1610,116 @@ pub fn hydrateTranscriptMessages(l0: std.mem.Allocator, state: *TuiAppState, obj
     state.row_cache.resetForNewSession();
 }
 
+fn extractReadableSummary(l0: std.mem.Allocator, raw: []const u8) ![]u8 {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len > 0 and trimmed[0] == '{') {
+        if (std.json.parseFromSlice(std.json.Value, l0, trimmed, .{ .ignore_unknown_fields = true })) |parsed| {
+            defer parsed.deinit();
+            if (parsed.value == .object) {
+                if (jsonStr(parsed.value.object, "summary")) |inner| {
+                    if (inner.len > 0) return theme.sanitizeTerminalText(l0, inner);
+                }
+            }
+        } else |_| {}
+    }
+    return theme.sanitizeTerminalText(l0, raw);
+}
+
+fn markChildStreamActive(state: *TuiAppState, sid: []const u8) void {
+    if (state.findSubagentMut(sid)) |sub| {
+        if (!sub.status.isActive()) {
+            sub.status = .running;
+            state.subagents_gen +%= 1;
+            state.row_cache.invalidate();
+        }
+    }
+    if (state.child_view.active and std.mem.eql(u8, state.child_view.sessionId(), sid)) {
+        if (!state.child_view.status.isActive()) {
+            state.child_view.status = .running;
+        }
+    }
+}
+
+/// `obj` is borrowed_in_cb; strings inserted into `state.subagents` are copied via `copied_by_callee` with `l0`.
+pub fn applySessionChildrenPayload(l0: std.mem.Allocator, state: *TuiAppState, obj: std.json.ObjectMap) !void {
+    const arr_v = obj.get("children") orelse return;
+    if (arr_v != .array) return;
+    for (arr_v.array.items) |item| {
+        if (item != .object) continue;
+        const co = item.object;
+        const sid = jsonStr(co, "session_id") orelse jsonStr(co, "child_session_id") orelse continue;
+        const clean_role = if (jsonStr(co, "role")) |r| try theme.sanitizeTerminalText(l0, r) else null;
+        defer if (clean_role) |cr| l0.free(cr);
+        const clean_obj = if (jsonStr(co, "objective")) |o| try theme.sanitizeTerminalText(l0, o) else null;
+        defer if (clean_obj) |co_s| l0.free(co_s);
+        const clean_sum = if (jsonStr(co, "summary")) |s| try extractReadableSummary(l0, s) else null;
+        defer if (clean_sum) |cs| l0.free(cs);
+        const status_opt: ?state_mod.SubagentStatus = if (jsonStr(co, "status")) |st|
+            chrome_data.SubagentStatus.fromStr(st)
+        else
+            null;
+        try state.upsertSubagent(l0, .{
+            .session_id = sid,
+            .parent_session_id = jsonStr(co, "parent_session_id"),
+            .role = clean_role,
+            .objective = clean_obj,
+            .isolation = jsonStr(co, "isolation"),
+            .call_id = jsonStr(co, "call_id"),
+            .summary = clean_sum,
+            .status = status_opt,
+            .background = jsonBool(co, "background"),
+            .steps = jsonU32(co, "steps"),
+            .tokens = jsonU64(co, "tokens"),
+            .elapsed_ms = jsonU64(co, "elapsed_ms"),
+        });
+        if (status_opt) |st| {
+            if (!st.isActive()) {
+                if (state.findSubagentMut(sid)) |sub| sub.queued_followup_pending = false;
+            }
+        }
+    }
+    state.agents_vp.total_items = state.subagents.items.len + 1;
+}
+
+/// `obj` is borrowed_in_cb; hydrated message content is `copied_by_callee` into `state.child_view.md` using `l0`.
+pub fn applyChildMessagesPayload(l0: std.mem.Allocator, state: *TuiAppState, client: *serve.Client, obj: std.json.ObjectMap) anyerror!void {
+    if (!state.child_view.active) return;
+    if (jsonStr(obj, "session_id")) |sid| {
+        if (!std.mem.eql(u8, sid, state.child_view.sessionId())) return;
+    }
+    var replay = state.child_view.pending_stream_events;
+    state.child_view.pending_stream_events = .empty;
+    defer {
+        for (replay.items) |ev| l0.free(ev);
+        replay.deinit(l0);
+    }
+
+    state.child_view.loading = false;
+    state.child_view.setErrMsg("");
+    state.child_view.md.reset(l0);
+    state.child_view.md.io_opt = state.io_opt;
+    if (obj.get("messages")) |mv| if (mv == .array) {
+        try feedTranscriptMessagesIntoMarkdown(l0, &state.child_view.md, null, mv.array.items);
+    };
+    state.child_view.refresh_on_completion = state.child_view.status.isActive();
+    const needs_post_load_reconcile = state.child_view.saw_completion_while_loading;
+    state.child_view.saw_completion_while_loading = false;
+    if (replay.items.len > 0) {
+        state.child_view.replaying_pending = true;
+        defer state.child_view.replaying_pending = false;
+        for (replay.items) |ev_raw| {
+            handleRpcEvent(l0, state, client, ev_raw) catch {};
+        }
+    }
+    if (needs_post_load_reconcile and state.child_view.req_id == null) {
+        state.child_view.refresh_on_completion = false;
+        requestChildMessagesReconcile(l0, client, state, state.child_view.sessionId());
+    }
+    state.child_view.auto_scroll = true;
+    state.child_view.scroll_anchor = null;
+    state.child_view.row_cache.resetForNewSession();
+}
+
 /// Applies an older-page `session/messages` response cleanly without resetting composer history,
 /// fold overrides, timeline preferences, or running queue. Keeps `tui/rpc.zig` decoupled from `tui/layout.zig`.
 pub fn applySessionMessagesPayload(l0: std.mem.Allocator, state: *TuiAppState, obj: std.json.ObjectMap) !void {
@@ -1522,6 +1727,9 @@ pub fn applySessionMessagesPayload(l0: std.mem.Allocator, state: *TuiAppState, o
         state.transcript_messages_req_gen != state.branch_generation)
     {
         return;
+    }
+    if (jsonStr(obj, "session_id")) |sid| {
+        state.setRootSessionId(sid);
     }
     if (obj.get("branch_generation")) |bg| if (bg == .integer and bg.integer >= 0) {
         if (@as(u32, @intCast(bg.integer)) != state.branch_generation) return;
@@ -1558,6 +1766,13 @@ pub fn hydrateUnknownCallsFromArray(l0: std.mem.Allocator, state: *TuiAppState, 
 }
 
 pub fn applySessionResumePayload(l0: std.mem.Allocator, state: *TuiAppState, client: *serve.Client, obj: std.json.ObjectMap) !void {
+    state.clearAllInteractions(l0);
+    state.clearSubagents(l0);
+    state.exitChildView(l0);
+    state.agents_modal_open = false;
+    if (jsonStr(obj, "session_id")) |sid| {
+        state.setRootSessionId(sid);
+    }
     try hydrateTranscriptMessages(l0, state, obj);
     try hydrateUnknownCallsFromArray(l0, state, obj, "unknown_calls");
     state.clearRewindTurns(l0);
@@ -1872,6 +2087,17 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                     } else if (state.req_sessions_list != null and resp_id == state.req_sessions_list.?) {
                         state.req_sessions_list = null;
                         state.sessions_req_append = false;
+                    } else if (state.child_view.req_id != null and resp_id == state.child_view.req_id.?) {
+                        state.child_view.req_id = null;
+                        state.child_view.loading = false;
+                        state.child_view.setErrMsg(msg);
+                    } else if (state.req_session_subscribe != null and resp_id == state.req_session_subscribe.?) {
+                        state.req_session_subscribe = null;
+                    } else if (state.req_session_children != null and resp_id == state.req_session_children.?) {
+                        state.req_session_children = null;
+                    } else if (state.req_child_interrupt != null and resp_id == state.req_child_interrupt.?) {
+                        state.req_child_interrupt = null;
+                        state.setNotice(msg);
                     } else if (state.req_session_messages != null and resp_id == state.req_session_messages.?) {
                         state.req_session_messages = null;
                         if (is_busy) {
@@ -2114,9 +2340,16 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                     } else if (state.req_session_new != null and resp_id == state.req_session_new.?) {
                         state.req_session_new = null;
                         state.switching_session = false;
+                        if (jsonStr(robj, "session_id")) |sid| {
+                            state.setRootSessionId(sid);
+                        }
                         if (robj.get("branch_generation")) |bg| if (bg == .integer and bg.integer >= 0) {
                             state.branch_generation = @intCast(bg.integer);
                         };
+                        state.clearAllInteractions(l0);
+                        state.clearSubagents(l0);
+                        state.exitChildView(l0);
+                        state.agents_modal_open = false;
                         state.resetTranscriptPagination();
                         if (needsSessionsListRefresh(state)) {
                             sendWelcomeSessionsListRpc(client, state);
@@ -2243,7 +2476,9 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         } else {
                             state.pending_approval = null;
                             state.presented_approval_id = null;
+                            state.presented_approval_seq = null;
                             state.approval_preview.clear();
+                            state.promoteNextInteraction(l0);
                             if (already_res) {
                                 state.setNotice("approval already resolved");
                             } else {
@@ -2273,6 +2508,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                                 pq.deinit(l0);
                                 state.pending_question = null;
                             }
+                            state.promoteNextInteraction(l0);
                             state.setNotice(if (was_cancelled) "question cancelled" else "answer sent");
                         }
                     } else if (state.req_jobs_list != null and resp_id == state.req_jobs_list.?) {
@@ -2295,6 +2531,35 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                             }
                         }
                         is_bg_metadata = !state.panel.open and !state_mod.isSlashArgPopupOpen(state);
+                    } else if (state.child_view.req_id != null and resp_id == state.child_view.req_id.?) {
+                        state.child_view.req_id = null;
+                        try applyChildMessagesPayload(l0, state, client, robj);
+                    } else if (state.req_session_subscribe != null and resp_id == state.req_session_subscribe.?) {
+                        state.req_session_subscribe = null;
+                        if (robj.get("pending_approvals")) |pav| if (pav == .array) {
+                            for (pav.array.items) |item| {
+                                if (item != .object) continue;
+                                const po = item.object;
+                                const aid: u64 = jsonU64(po, "approval_id") orelse continue;
+                                const tname = jsonStr(po, "tool_name") orelse "tool";
+                                var ap = PendingApproval.init(aid, tname, "", false, "");
+                                ap.setAttribution(
+                                    jsonStr(po, "session_id"),
+                                    jsonStr(po, "parent_session_id"),
+                                    jsonStr(po, "role"),
+                                    jsonU32(po, "generation") orelse jsonU32(po, "branch_generation"),
+                                );
+                                try state.enqueueApproval(l0, ap, null);
+                            }
+                        };
+                        is_bg_metadata = (state.pending_approval == null);
+                    } else if (state.req_session_children != null and resp_id == state.req_session_children.?) {
+                        state.req_session_children = null;
+                        try applySessionChildrenPayload(l0, state, robj);
+                        is_bg_metadata = !state.agents_modal_open;
+                    } else if (state.req_child_interrupt != null and resp_id == state.req_child_interrupt.?) {
+                        state.req_child_interrupt = null;
+                        state.setNotice("child interrupt requested");
                     } else if (state.req_session_messages != null and resp_id == state.req_session_messages.?) {
                         state.req_session_messages = null;
                         try applySessionMessagesPayload(l0, state, robj);
@@ -2331,55 +2596,196 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
             if (params != .object) return;
             const p = params.object;
             const ev_type = if (p.get("type")) |tv| if (tv == .string) tv.string else "" else "";
+            const ev_sid = jsonStr(p, "session_id");
+            const ev_parent_sid = jsonStr(p, "parent_session_id");
+            const ev_role = jsonStr(p, "role");
+            const ev_gen = jsonU32(p, "generation") orelse jsonU32(p, "branch_generation");
+            const is_child_ev = (ev_parent_sid != null) or (if (ev_sid) |s| state.isChildSessionId(s) else false);
 
-            if (p.get("branch_generation")) |bg| if (bg == .integer and bg.integer >= 0) {
-                state.branch_generation = @intCast(bg.integer);
-            };
-
-            if (std.mem.eql(u8, ev_type, "text_delta")) {
-                if (p.get("text")) |tv| if (tv == .string and tv.string.len > 0) {
-                    if (state.stream_pacing_enabled) {
-                        if (state.pacer.finish != .none) try flushStreamPacer(l0, state);
-                        try state.pacer.enqueueText(l0, tv.string);
-                    } else {
-                        try state.md.feedText(l0, tv.string);
-                        state.immediate_render_needed = true;
+            if (is_child_ev and state.child_view.active and !state.child_view.replaying_pending) {
+                if (ev_sid) |sid| {
+                    if (std.mem.eql(u8, state.child_view.sessionId(), sid)) {
+                        const is_stream_ev = std.mem.eql(u8, ev_type, "text_delta") or
+                            std.mem.eql(u8, ev_type, "reasoning_delta") or
+                            std.mem.eql(u8, ev_type, "tool_start") or
+                            std.mem.eql(u8, ev_type, "tool_end") or
+                            std.mem.eql(u8, ev_type, "attempt_discarded") or
+                            std.mem.eql(u8, ev_type, "turn_stats");
+                        if (is_stream_ev) {
+                            if (state.child_view.loading) {
+                                try state.child_view.recordPendingStreamEvent(l0, raw_json);
+                            }
+                            if (state.child_view.status.isActive()) {
+                                state.child_view.refresh_on_completion = true;
+                            }
+                        }
                     }
-                    updateLiveStreamTps(state, tv.string.len);
+                }
+            }
+
+            if (!is_child_ev) {
+                if (jsonU32(p, "branch_generation")) |bg| {
+                    state.branch_generation = bg;
+                }
+            }
+
+            if (std.mem.eql(u8, ev_type, "subagent_started") or
+                std.mem.eql(u8, ev_type, "subagent_updated") or
+                std.mem.eql(u8, ev_type, "subagent_completed"))
+            {
+                const child_sid = jsonStr(p, "child_session_id") orelse ev_sid orelse "";
+                if (child_sid.len > 0) {
+                    const clean_role = if (ev_role) |r| try theme.sanitizeTerminalText(l0, r) else null;
+                    defer if (clean_role) |cr| l0.free(cr);
+                    const clean_obj = if (jsonStr(p, "objective")) |o| try theme.sanitizeTerminalText(l0, o) else null;
+                    defer if (clean_obj) |co_s| l0.free(co_s);
+                    const clean_sum = if (jsonStr(p, "summary")) |s| try extractReadableSummary(l0, s) else null;
+                    defer if (clean_sum) |cs| l0.free(cs);
+                    const default_st: state_mod.SubagentStatus = if (std.mem.eql(u8, ev_type, "subagent_completed"))
+                        .completed
+                    else
+                        .running;
+                    const st_val: state_mod.SubagentStatus = if (jsonStr(p, "status")) |st|
+                        chrome_data.SubagentStatus.fromStr(st)
+                    else
+                        default_st;
+                    try state.upsertSubagent(l0, .{
+                        .session_id = child_sid,
+                        .parent_session_id = ev_parent_sid,
+                        .role = clean_role,
+                        .objective = clean_obj,
+                        .isolation = jsonStr(p, "isolation"),
+                        .call_id = jsonStr(p, "call_id"),
+                        .summary = clean_sum,
+                        .status = st_val,
+                        .background = jsonBool(p, "background"),
+                        .steps = jsonU32(p, "steps"),
+                        .tokens = jsonU64(p, "tokens"),
+                        .elapsed_ms = jsonU64(p, "elapsed_ms"),
+                    });
+                    if (std.mem.eql(u8, ev_type, "subagent_completed")) {
+                        if (st_val == .needs_reconciliation) {
+                            state.setNotice("subagent needs reconciliation");
+                        } else if (st_val == .failed) {
+                            state.setNotice("subagent failed");
+                        }
+                        if (state.findSubagentMut(child_sid)) |sub| {
+                            sub.queued_followup_pending = st_val.isActive();
+                        }
+                        if (st_val.isActive() and !state.child_view.replaying_pending and state.req_session_children == null) {
+                            sendSessionChildrenRpc(client, state);
+                        }
+                        if (!st_val.isActive() and
+                            state.child_view.active and
+                            std.mem.eql(u8, state.child_view.sessionId(), child_sid) and
+                            state.child_view.refresh_on_completion)
+                        {
+                            if (state.child_view.loading) {
+                                state.child_view.saw_completion_while_loading = true;
+                            } else {
+                                state.child_view.refresh_on_completion = false;
+                                requestChildMessagesReconcile(l0, client, state, child_sid);
+                            }
+                        }
+                    } else if (!st_val.isActive()) {
+                        if (state.findSubagentMut(child_sid)) |sub| {
+                            sub.queued_followup_pending = false;
+                        }
+                    }
+                    state.immediate_render_needed = true;
+                }
+            } else if (std.mem.eql(u8, ev_type, "text_delta")) {
+                if (p.get("text")) |tv| if (tv == .string and tv.string.len > 0) {
+                    if (is_child_ev) {
+                        if (ev_sid) |sid| {
+                            if (!state.child_view.replaying_pending) markChildStreamActive(state, sid);
+                            if (state.child_view.active and std.mem.eql(u8, state.child_view.sessionId(), sid)) {
+                                try state.child_view.md.feedText(l0, tv.string);
+                                state.immediate_render_needed = true;
+                            }
+                        }
+                    } else {
+                        if (state.stream_pacing_enabled) {
+                            if (state.pacer.finish != .none) try flushStreamPacer(l0, state);
+                            try state.pacer.enqueueText(l0, tv.string);
+                        } else {
+                            try state.md.feedText(l0, tv.string);
+                            state.immediate_render_needed = true;
+                        }
+                        updateLiveStreamTps(state, tv.string.len);
+                    }
                 };
             } else if (std.mem.eql(u8, ev_type, "reasoning_delta")) {
                 if (p.get("reasoning")) |rv| if (rv == .string and rv.string.len > 0) {
-                    if (state.stream_pacing_enabled) {
-                        if (state.pacer.text_head < state.pacer.text_buf.items.len) {
-                            try flushStreamPacer(l0, state);
+                    if (is_child_ev) {
+                        if (ev_sid) |sid| {
+                            if (!state.child_view.replaying_pending) markChildStreamActive(state, sid);
+                            if (state.child_view.active and std.mem.eql(u8, state.child_view.sessionId(), sid)) {
+                                try state.child_view.md.feedThinking(l0, rv.string);
+                                state.immediate_render_needed = true;
+                            }
                         }
-                        try state.pacer.enqueueThinking(l0, rv.string);
                     } else {
-                        try state.md.feedThinking(l0, rv.string);
-                        state.immediate_render_needed = true;
+                        if (state.stream_pacing_enabled) {
+                            if (state.pacer.text_head < state.pacer.text_buf.items.len) {
+                                try flushStreamPacer(l0, state);
+                            }
+                            try state.pacer.enqueueThinking(l0, rv.string);
+                        } else {
+                            try state.md.feedThinking(l0, rv.string);
+                            state.immediate_render_needed = true;
+                        }
+                        updateLiveStreamTps(state, rv.string.len);
                     }
-                    updateLiveStreamTps(state, rv.string.len);
                 };
             } else if (std.mem.eql(u8, ev_type, "tool_start")) {
-                try flushStreamPacer(l0, state);
-                state.immediate_render_needed = true;
                 const name = if (p.get("name")) |nv| if (nv == .string) nv.string else "tool" else "tool";
                 const call_id = if (p.get("call_id")) |cv| if (cv == .string) cv.string else "" else "";
                 const args_sum = if (p.get("args_summary")) |sv| if (sv == .string) sv.string else "" else "";
-                try state.md.appendToolStartWithTarget(l0, call_id, name, args_sum);
+                if (is_child_ev) {
+                    if (ev_sid) |sid| {
+                        if (state.findSubagentMut(sid)) |sub| {
+                            sub.steps +|= 1;
+                            if (!sub.status.isActive()) sub.status = .running;
+                            state.subagents_gen +%= 1;
+                            state.row_cache.invalidate();
+                        } else {
+                            try state.upsertSubagent(l0, .{
+                                .session_id = sid,
+                                .parent_session_id = ev_parent_sid,
+                                .role = ev_role,
+                                .status = .running,
+                                .steps = 1,
+                            });
+                        }
+                        if (!state.child_view.replaying_pending) markChildStreamActive(state, sid);
+                        if (state.child_view.active and std.mem.eql(u8, state.child_view.sessionId(), sid)) {
+                            try state.child_view.md.appendToolStartWithTarget(l0, call_id, name, args_sum);
+                        }
+                        state.immediate_render_needed = true;
+                    }
+                } else {
+                    try flushStreamPacer(l0, state);
+                    state.immediate_render_needed = true;
+                    try state.md.appendToolStartWithTarget(l0, call_id, name, args_sum);
+                }
             } else if (std.mem.eql(u8, ev_type, "approval_required")) {
                 try flushStreamPacer(l0, state);
                 state.immediate_render_needed = true;
                 state.break_event_batch = true;
-                state.presented_approval_id = null;
                 const aid: u64 = if (p.get("approval_id")) |av| if (av == .integer and av.integer >= 0) @intCast(av.integer) else 0 else 0;
                 const tname = if (p.get("tool_name")) |nv| if (nv == .string) nv.string else "tool" else "tool";
                 const args_sum = if (p.get("args_summary")) |sv| if (sv == .string) sv.string else "" else "";
                 const is_esc = if (p.get("is_escalation")) |ev| if (ev == .bool) ev.bool else false else false;
                 const reason = if (p.get("reason")) |rv| if (rv == .string) rv.string else "" else "";
-                state.pending_approval = PendingApproval.init(aid, tname, args_sum, is_esc, reason);
+                var ap = PendingApproval.init(aid, tname, args_sum, is_esc, reason);
+                const resolved_role: ?[]const u8 = ev_role orelse if (ev_sid) |sid| blk: {
+                    if (state.findSubagent(sid)) |sub| break :blk sub.role;
+                    break :blk null;
+                } else null;
+                ap.setAttribution(ev_sid, ev_parent_sid, resolved_role, ev_gen);
+                try state.enqueueApproval(l0, ap, p.get("preview"));
                 state.chrome.requestNotify(.approval);
-                state.approval_preview.set(l0, aid, p.get("preview"));
                 state.setFeedback(if (is_esc) .message else .routine, if (is_esc) "escalation required" else "approval required");
             } else if (std.mem.eql(u8, ev_type, "question_required")) {
                 try flushStreamPacer(l0, state);
@@ -2387,12 +2793,12 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                 const qid = if (p.get("question_id")) |qv| if (qv == .string) qv.string else "q1" else "q1";
                 const qtext = if (p.get("question")) |qv| if (qv == .string) qv.string else "Please choose:" else "Please choose:";
                 const multi = if (p.get("multi_select")) |mv2| if (mv2 == .bool) mv2.bool else false else false;
-                if (state.pending_question) |*old_pq| {
-                    old_pq.deinit(l0);
-                    state.pending_question = null;
-                }
-                state.chrome.requestNotify(.question);
                 var pq: PendingQuestion = .{ .multi_select = multi };
+                const resolved_role: ?[]const u8 = ev_role orelse if (ev_sid) |sid| blk: {
+                    if (state.findSubagent(sid)) |sub| break :blk sub.role;
+                    break :blk null;
+                } else null;
+                pq.setAttribution(ev_sid, ev_parent_sid, resolved_role, ev_gen);
                 const qid_n = @min(qid.len, pq.question_id_buf.len);
                 @memcpy(pq.question_id_buf[0..qid_n], qid[0..qid_n]);
                 pq.question_id_len = qid_n;
@@ -2417,65 +2823,117 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                     }
                 };
                 pq.vp.total_items = pq.options.items.len + 1;
-                state.pending_question = pq;
+                try state.enqueueQuestion(l0, pq);
+                state.chrome.requestNotify(.question);
                 state.setFeedback(.routine, "question required");
             } else if (std.mem.eql(u8, ev_type, "attempt_discarded")) {
-                state.pacer.clearRetainingCapacity();
-                state.pruneDiscardedFoldOverrides();
-                state.md.discardCurrentAttempt(l0);
-                state.decode_start_ms = null;
-                state.stream_bytes = 0;
-                state.speed_estimated = false;
-                state.tok_per_sec = 0;
-                if (state.md.currentMetrics()) |m| m.live_rate = 0;
-                state.immediate_render_needed = true;
-                const reason = if (p.get("reason")) |rv| if (rv == .string) rv.string else "retryable_http" else "retryable_http";
-                state.setNotice(if (std.mem.eql(u8, reason, "truncated_length")) "output truncated" else "retrying request...");
+                if (is_child_ev) {
+                    if (ev_sid) |sid| {
+                        if (state.child_view.active and std.mem.eql(u8, state.child_view.sessionId(), sid)) {
+                            state.child_view.md.discardCurrentAttempt(l0);
+                            state.immediate_render_needed = true;
+                        }
+                    }
+                } else {
+                    state.pacer.clearRetainingCapacity();
+                    state.pruneDiscardedFoldOverrides();
+                    state.md.discardCurrentAttempt(l0);
+                    state.decode_start_ms = null;
+                    state.stream_bytes = 0;
+                    state.speed_estimated = false;
+                    state.tok_per_sec = 0;
+                    if (state.md.currentMetrics()) |m| m.live_rate = 0;
+                    state.immediate_render_needed = true;
+                    const reason = if (p.get("reason")) |rv| if (rv == .string) rv.string else "retryable_http" else "retryable_http";
+                    state.setNotice(if (std.mem.eql(u8, reason, "truncated_length")) "output truncated" else "retrying request...");
+                }
             } else if (std.mem.eql(u8, ev_type, "tool_end")) {
-                try flushStreamPacer(l0, state);
-                state.immediate_render_needed = true;
                 const name = if (p.get("name")) |nv| if (nv == .string) nv.string else "tool" else "tool";
                 const call_id = if (p.get("call_id")) |cv| if (cv == .string) cv.string else "" else "";
                 const args_sum = if (p.get("args_summary")) |sv| if (sv == .string) sv.string else "" else "";
                 const is_err = if (p.get("is_error")) |ev| if (ev == .bool) ev.bool else false else false;
                 const content = if (p.get("content")) |cv| if (cv == .string) cv.string else "" else "";
                 var end_info = parseToolEndInfo(p);
-                if (state.md.currentMetrics()) |m| if (end_info.duration_ms) |duration| {
-                    m.tool_ms = (m.tool_ms orelse 0) +| duration;
-                };
                 const display_json: ?[]u8 = if (p.get("display")) |dv| (if (dv == .object) std.json.Stringify.valueAlloc(l0, dv, .{}) catch null else null) else null;
                 defer if (display_json) |dj| l0.free(dj);
                 if (display_json) |dj| end_info.display_json = dj;
-                if (md_mod.isShellToolName(name) or
-                    (!is_err and (std.mem.eql(u8, name, "edit") or
-                        std.mem.eql(u8, name, "write") or
-                        std.mem.eql(u8, name, "patch") or
-                        std.mem.eql(u8, name, "replace"))))
-                {
-                    state.invalidatePathCache();
-                }
-                if (!is_err) {
-                    if (p.get("display")) |dv| if (dv == .object) {
-                        if (dv.object.get("kind")) |kv| if (kv == .string and std.mem.eql(u8, kv.string, "diff")) {
-                            const path_raw: []const u8 = if (dv.object.get("path")) |pv|
-                                (if (pv == .string and pv.string.len > 0) pv.string else args_sum)
-                            else
-                                args_sum;
-                            if (path_raw.len > 0) {
-                                const clean_path = try theme.sanitizeTerminalText(l0, path_raw);
-                                defer l0.free(clean_path);
-                                try state.chrome.recordModifiedFile(
-                                    l0,
-                                    clean_path,
-                                    end_info.diff_added orelse 0,
-                                    end_info.diff_removed orelse 0,
-                                );
-                            }
-                        };
+                if (is_child_ev) {
+                    if (ev_sid) |sid| {
+                        if (!state.child_view.replaying_pending) markChildStreamActive(state, sid);
+                        if (state.child_view.active and std.mem.eql(u8, state.child_view.sessionId(), sid)) {
+                            try state.child_view.md.appendToolEndInfo(l0, call_id, name, args_sum, is_err, content, end_info);
+                        }
+                        state.immediate_render_needed = true;
+                    }
+                } else {
+                    try flushStreamPacer(l0, state);
+                    state.immediate_render_needed = true;
+                    if (state.md.currentMetrics()) |m| if (end_info.duration_ms) |duration| {
+                        m.tool_ms = (m.tool_ms orelse 0) +| duration;
                     };
+                    if (md_mod.isShellToolName(name) or
+                        (!is_err and (std.mem.eql(u8, name, "edit") or
+                            std.mem.eql(u8, name, "write") or
+                            std.mem.eql(u8, name, "patch") or
+                            std.mem.eql(u8, name, "replace"))))
+                    {
+                        state.invalidatePathCache();
+                    }
+                    if (!is_err) {
+                        if (p.get("display")) |dv| if (dv == .object) {
+                            if (dv.object.get("kind")) |kv| if (kv == .string and std.mem.eql(u8, kv.string, "diff")) {
+                                const path_raw: []const u8 = if (dv.object.get("path")) |pv|
+                                    (if (pv == .string and pv.string.len > 0) pv.string else args_sum)
+                                else
+                                    args_sum;
+                                if (path_raw.len > 0) {
+                                    const clean_path = try theme.sanitizeTerminalText(l0, path_raw);
+                                    defer l0.free(clean_path);
+                                    try state.chrome.recordModifiedFile(
+                                        l0,
+                                        clean_path,
+                                        end_info.diff_added orelse 0,
+                                        end_info.diff_removed orelse 0,
+                                    );
+                                }
+                            };
+                        };
+                    }
+                    try state.md.appendToolEndInfo(l0, call_id, name, args_sum, is_err, content, end_info);
                 }
-                try state.md.appendToolEndInfo(l0, call_id, name, args_sum, is_err, content, end_info);
             } else if (std.mem.eql(u8, ev_type, "turn_stats")) {
+                const prompt_tok: u64 = if (p.get("prompt_tokens")) |v| if (v == .integer and v.integer >= 0) @intCast(v.integer) else 0 else 0;
+                const cached_tok: u64 = if (p.get("cached_tokens")) |v| if (v == .integer and v.integer >= 0) @intCast(v.integer) else 0 else 0;
+                const cache_n: u64 = if (p.get("cache_n")) |v| if (v == .integer and v.integer >= 0) @intCast(v.integer) else 0 else 0;
+                const comp_tok: u64 = if (p.get("completion_tokens")) |v| if (v == .integer and v.integer >= 0) @intCast(v.integer) else 0 else 0;
+                const elapsed_ms: u64 = if (p.get("elapsed_ms")) |v| if (v == .integer and v.integer > 0) @intCast(v.integer) else 0 else 0;
+                const tps: u64 = if (p.get("tok_per_sec")) |v| if (v == .integer and v.integer >= 0) @intCast(v.integer) else 0 else 0;
+
+                if (is_child_ev) {
+                    if (ev_sid) |sid| {
+                        if (state.findSubagentMut(sid)) |sub| {
+                            if (prompt_tok + comp_tok > 0) {
+                                sub.tokens = @max(sub.tokens, prompt_tok + comp_tok);
+                            }
+                            if (elapsed_ms > 0) {
+                                sub.elapsed_ms = @max(sub.elapsed_ms, elapsed_ms);
+                            }
+                            state.subagents_gen +%= 1;
+                            state.row_cache.invalidate();
+                        }
+                        if (state.child_view.active and std.mem.eql(u8, state.child_view.sessionId(), sid)) {
+                            if (state.child_view.md.in_thinking) try state.child_view.md.flushPending(l0);
+                            try state.child_view.md.flushPending(l0);
+                            state.child_view.md.markAttemptBoundary();
+                            if (p.get("reasoning_tokens")) |rv| if (rv == .integer and rv.integer >= 0) {
+                                state.child_view.md.attachTurnReasoningTokens(@intCast(rv.integer));
+                            };
+                        }
+                        state.immediate_render_needed = true;
+                    }
+                    return;
+                }
+
                 // Record actual usage now without dumping the final text burst.
                 // Thinking must already exist when attaching its token count.
                 try state.pacer.flushThinking(l0, &state.md);
@@ -2492,12 +2950,6 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                     state.md.attachTurnReasoningTokens(@intCast(rv.integer));
                     if (state.md.currentMetrics()) |m| m.reasoning = (m.reasoning orelse 0) +| @as(u64, @intCast(rv.integer));
                 };
-                const prompt_tok: u64 = if (p.get("prompt_tokens")) |v| if (v == .integer and v.integer >= 0) @intCast(v.integer) else 0 else 0;
-                const cached_tok: u64 = if (p.get("cached_tokens")) |v| if (v == .integer and v.integer >= 0) @intCast(v.integer) else 0 else 0;
-                const cache_n: u64 = if (p.get("cache_n")) |v| if (v == .integer and v.integer >= 0) @intCast(v.integer) else 0 else 0;
-                const comp_tok: u64 = if (p.get("completion_tokens")) |v| if (v == .integer and v.integer >= 0) @intCast(v.integer) else 0 else 0;
-                const elapsed_ms: u64 = if (p.get("elapsed_ms")) |v| if (v == .integer and v.integer > 0) @intCast(v.integer) else 0 else 0;
-                const tps: u64 = if (p.get("tok_per_sec")) |v| if (v == .integer and v.integer >= 0) @intCast(v.integer) else 0 else 0;
 
                 const eff_cached = @min(prompt_tok, @max(cached_tok, cache_n));
                 state.cache_reported = if (p.get("cache_reported")) |v| v == .bool and v.bool else p.get("cached_tokens") != null or p.get("cache_n") != null;
@@ -2529,49 +2981,98 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                     m.rate_estimated = m.rate_estimated or state.speed_estimated;
                 }
             } else if (std.mem.eql(u8, ev_type, "todo_updated")) {
-                try applyTodoUpdated(l0, state, p);
-                state.immediate_render_needed = true;
+                if (!is_child_ev) {
+                    try applyTodoUpdated(l0, state, p);
+                    state.immediate_render_needed = true;
+                }
             } else if (std.mem.eql(u8, ev_type, "approval_resolved")) {
                 const aid: u64 = if (p.get("approval_id")) |av| if (av == .integer and av.integer >= 0) @intCast(av.integer) else 0 else 0;
-                if (state.pending_approval) |ap| {
-                    if (aid == 0 or ap.approval_id == aid) {
-                        state.pending_approval = null;
-                        state.presented_approval_id = null;
-                        state.req_approval_resolve = null;
-                        state.approval_preview.clear();
-                        state.setNotice("approval resolved");
-                        state.immediate_render_needed = true;
-                    }
+                if (state.resolveMatchingApproval(l0, ev_sid, ev_gen, aid)) {
+                    state.setNotice("approval resolved");
+                    state.immediate_render_needed = true;
                 }
             } else if (std.mem.eql(u8, ev_type, "cache_regression")) {
-                try flushStreamPacer(l0, state);
-                state.ctx_telemetry.cache_regressions += 1;
-                try state.md.feedText(l0, "\n[warning] L0 KV prefix cache regression detected\n");
-                try state.md.flushPending(l0);
-                state.setNotice("L0 cache regression");
-                state.immediate_render_needed = true;
+                if (!is_child_ev) {
+                    try flushStreamPacer(l0, state);
+                    state.ctx_telemetry.cache_regressions += 1;
+                    try state.md.feedText(l0, "\n[warning] L0 KV prefix cache regression detected\n");
+                    try state.md.flushPending(l0);
+                    state.setNotice("L0 cache regression");
+                    state.immediate_render_needed = true;
+                }
             } else if (std.mem.eql(u8, ev_type, "context_overflow")) {
-                try flushStreamPacer(l0, state);
-                const ctok: u64 = if (p.get("context_tokens")) |cv| if (cv == .integer and cv.integer >= 0) @intCast(cv.integer) else 0 else 0;
-                const warn_line = try l0.print("\n[warning] context window limit reached ({d} tok); run /compact\n", .{ctok});
-                defer l0.free(warn_line);
-                try state.md.feedText(l0, warn_line);
-                try state.md.flushPending(l0);
-                state.setNotice("context overflow");
-                state.immediate_render_needed = true;
+                if (!is_child_ev) {
+                    try flushStreamPacer(l0, state);
+                    const ctok: u64 = if (p.get("context_tokens")) |cv| if (cv == .integer and cv.integer >= 0) @intCast(cv.integer) else 0 else 0;
+                    const warn_line = try l0.print("\n[warning] context window limit reached ({d} tok); run /compact\n", .{ctok});
+                    defer l0.free(warn_line);
+                    try state.md.feedText(l0, warn_line);
+                    try state.md.flushPending(l0);
+                    state.setNotice("context overflow");
+                    state.immediate_render_needed = true;
+                }
             } else if (std.mem.eql(u8, ev_type, "done")) {
-                if (p.get("turn_id")) |tv| if (tv == .integer and tv.integer > 0) {
-                    state.md.setLastTurnId(@intCast(tv.integer));
-                };
                 const ok = if (p.get("ok")) |ov| if (ov == .bool) ov.bool else true else true;
                 const err_msg = if (p.get("err_msg")) |ev| if (ev == .string) ev.string else "" else "";
-                const epoch_matches = (state.active_turn_epoch == null or state.active_turn_epoch.? == state.session_epoch);
                 const outcome: md_mod.TurnOutcome = if (ok)
                     .completed
                 else if (state.turn_interrupt_requested or std.mem.indexOf(u8, err_msg, "interrupt") != null)
                     .interrupted
                 else
                     .failed;
+
+                if (is_child_ev) {
+                    if (ev_sid) |sid| {
+                        const child_st: state_mod.SubagentStatus = if (ok)
+                            .completed
+                        else if (std.mem.indexOf(u8, err_msg, "interrupt") != null)
+                            .interrupted
+                        else
+                            .failed;
+                        var keep_running = false;
+                        if (state.findSubagentMut(sid)) |sub| {
+                            if (sub.queued_followup_pending) {
+                                sub.queued_followup_pending = false;
+                                sub.status = .running;
+                                keep_running = true;
+                            } else if (sub.status.isActive()) {
+                                sub.status = child_st;
+                            }
+                            if (!keep_running and !ok and err_msg.len > 0 and sub.summary.len == 0) {
+                                if (l0.dupe(u8, err_msg)) |dup| {
+                                    l0.free(sub.summary);
+                                    sub.summary = dup;
+                                } else |_| {}
+                            }
+                            state.subagents_gen +%= 1;
+                            state.row_cache.invalidate();
+                        }
+                        if (state.child_view.active and std.mem.eql(u8, state.child_view.sessionId(), sid)) {
+                            state.child_view.status = if (keep_running) .running else child_st;
+                            try state.child_view.md.finalizeIncompleteTurn(l0, outcome);
+                            state.child_view.md.markAttemptBoundary();
+                            if (!state.child_view.replaying_pending and state.child_view.refresh_on_completion) {
+                                if (state.child_view.loading) {
+                                    state.child_view.saw_completion_while_loading = true;
+                                } else {
+                                    state.child_view.refresh_on_completion = false;
+                                    requestChildMessagesReconcile(l0, client, state, sid);
+                                }
+                            }
+                        }
+                        if (!keep_running) state.clearSessionInteractions(l0, sid);
+                        if (!state.child_view.replaying_pending and state.req_session_children == null) {
+                            sendSessionChildrenRpc(client, state);
+                        }
+                        state.immediate_render_needed = true;
+                    }
+                    return;
+                }
+
+                if (p.get("turn_id")) |tv| if (tv == .integer and tv.integer > 0) {
+                    state.md.setLastTurnId(@intCast(tv.integer));
+                };
+                const epoch_matches = (state.active_turn_epoch == null or state.active_turn_epoch.? == state.session_epoch);
 
                 if (ok and state.pacer.smooth and state.pacer.hasPending() and state.md.active_tool_count == 0) {
                     state.pacer.finish = .completed;
@@ -2587,15 +3088,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                 state.active_turn_epoch = null;
                 state.shimmer_active.store(false, .release);
                 state.ticker_active.store(false, .release);
-                state.pending_approval = null;
-                state.presented_approval_id = null;
-                state.req_approval_resolve = null;
-                state.approval_preview.clear();
-                if (state.pending_question) |*pq| {
-                    pq.deinit(l0);
-                    state.pending_question = null;
-                }
-                state.req_question_respond = null;
+                state.clearSessionInteractions(l0, if (state.root_session_id_len > 0) state.rootSessionId() else null);
                 state.chrome.requestNotify(if (ok) .turn_done else .turn_error);
                 if (!ok) {
                     state.queue_auto_paused = true;
