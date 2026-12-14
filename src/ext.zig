@@ -4364,6 +4364,41 @@ fn appendAgentWarning(
     });
 }
 
+fn stripYamlInlineComment(raw: []const u8) []const u8 {
+    const trimmed = std.mem.trim(u8, raw, " \t");
+    var quote: enum { none, single, double } = .none;
+    var i: usize = 0;
+    while (i < trimmed.len) : (i += 1) {
+        const ch = trimmed[i];
+        switch (quote) {
+            .double => {
+                if (ch == '\\' and i + 1 < trimmed.len) {
+                    i += 1;
+                } else if (ch == '"') {
+                    quote = .none;
+                }
+            },
+            .single => {
+                if (ch == '\'' and i + 1 < trimmed.len and trimmed[i + 1] == '\'') {
+                    i += 1;
+                } else if (ch == '\'') {
+                    quote = .none;
+                }
+            },
+            .none => {
+                if (ch == '"') {
+                    quote = .double;
+                } else if (ch == '\'') {
+                    quote = .single;
+                } else if (ch == '#' and (i == 0 or trimmed[i - 1] == ' ' or trimmed[i - 1] == '\t')) {
+                    return std.mem.trimEnd(u8, trimmed[0..i], " \t");
+                }
+            },
+        }
+    }
+    return trimmed;
+}
+
 fn unquoteYamlScalar(raw: []const u8) []const u8 {
     const t = std.mem.trim(u8, raw, " \t");
     if (t.len >= 2 and ((t[0] == '"' and t[t.len - 1] == '"') or (t[0] == '\'' and t[t.len - 1] == '\''))) {
@@ -4538,14 +4573,14 @@ fn parseAgentDefContent(
         if (std.mem.startsWith(u8, trimmed, "- ") or std.mem.eql(u8, trimmed, "-")) {
             switch (active_list) {
                 .tools => {
-                    const item = std.mem.trim(u8, trimmed[1..], " \t");
+                    const item = stripYamlInlineComment(trimmed[1..]);
                     if (!try appendUniqueToolName(l0, &tools_list, item)) {
                         try appendAgentWarning(l0, warnings, agent_file, source, "invalid tool entry in 'tools' list");
                         return null;
                     }
                 },
                 .disallowed_tools => {
-                    const item = std.mem.trim(u8, trimmed[1..], " \t");
+                    const item = stripYamlInlineComment(trimmed[1..]);
                     if (!try appendUniqueToolName(l0, &disallowed_list, item)) {
                         try appendAgentWarning(l0, warnings, agent_file, source, "invalid tool entry in 'disallowed_tools' list");
                         return null;
@@ -4571,7 +4606,7 @@ fn parseAgentDefContent(
             try appendAgentWarning(l0, warnings, agent_file, source, "empty frontmatter key");
             return null;
         }
-        const val_raw = std.mem.trim(u8, line[colon + 1 ..], " \t");
+        const val_raw = stripYamlInlineComment(line[colon + 1 ..]);
 
         if (isUntrustedAgentKey(key)) {
             if (source == .project) {
@@ -9967,16 +10002,16 @@ test "AgentDef discovers user and project agents/*.md, parses frontmatter format
     try tmp.dir.createDirPath(io, "proj/.zbit/agents");
     try tmp.dir.createDirPath(io, "proj/.agents/agents");
 
-    // ~/.agents/agents: home-only agent + overridden agent
+    // ~/.agents/agents: home-only agent + overridden agent (with inline YAML comments & quoted '#')
     try tmp.dir.writeFile(io, .{
         .sub_path = "home/.agents/agents/home-helper.md",
         .data =
         \\---
-        \\description: Home helper
-        \\tools: [read, find]
-        \\model: qwen-flash
+        \\description: "Home #1 helper" # trailing comment
+        \\tools: [read, find] # read-only
+        \\model: qwen-flash # fast alias
         \\effort: low
-        \\max_steps: 12
+        \\max_steps: 12 # limit exploration
         \\max_budget_tokens: 16000
         \\permission_mode: ask
         \\isolation: shared_readonly
@@ -9990,13 +10025,13 @@ test "AgentDef discovers user and project agents/*.md, parses frontmatter format
         .data =
         \\---
         \\name: coder
-        \\description: Isolated code editor
-        \\tools:
-        \\  - read
+        \\description: 'Isolated #1 code editor' # quoted hash preserved
+        \\tools: # multi-line tools
+        \\  - read # reader
         \\  - edit
         \\  - write
         \\disallowed_tools:
-        \\  - bash
+        \\  - bash # disallowed shell
         \\model: qwen-35b
         \\effort: high
         \\max_steps: 40
@@ -10066,6 +10101,7 @@ test "AgentDef discovers user and project agents/*.md, parses frontmatter format
     const coder = ext.findAgentDef("coder").?;
     try std.testing.expectEqual(ConfigSource.global, coder.source);
     try std.testing.expect(!coder.builtin);
+    try std.testing.expectEqualStrings("Isolated #1 code editor", coder.description);
     try std.testing.expectEqual(AgentIsolation.worktree, coder.isolation);
     try std.testing.expectEqual(@as(?PermissionMode, .auto), coder.permission_mode);
     try std.testing.expectEqual(@as(?u32, 40), coder.max_steps);
@@ -10079,6 +10115,9 @@ test "AgentDef discovers user and project agents/*.md, parses frontmatter format
 
     const home_helper = ext.findAgentDef("home-helper").?;
     try std.testing.expectEqual(ConfigSource.global, home_helper.source);
+    try std.testing.expectEqualStrings("Home #1 helper", home_helper.description);
+    try std.testing.expectEqualStrings("qwen-flash", home_helper.model.?);
+    try std.testing.expectEqual(@as(?u32, 12), home_helper.max_steps);
     try std.testing.expectEqual(@as(usize, 2), home_helper.tools.len);
     try std.testing.expectEqualStrings("read", home_helper.tools[0]);
     try std.testing.expectEqualStrings("find", home_helper.tools[1]);
