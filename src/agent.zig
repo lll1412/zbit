@@ -932,6 +932,8 @@ pub const Session = struct {
     owned_endpoint: ?[]u8 = null,
     owned_api_key: ?[]u8 = null,
     owned_model: ?[]u8 = null,
+    owned_reasoning_effort: ?[]u8 = null,
+    owned_shell: ?[]u8 = null,
     active_effort: ext_mod.EffortLevel = .xhigh,
     active_max_output_tokens: u32 = ext_mod.default_max_output_tokens,
     active_supports_vision: bool = true,
@@ -1064,6 +1066,8 @@ pub const Session = struct {
         if (self.owned_endpoint) |ep| l0.free(ep);
         if (self.owned_api_key) |ak| l0.free(ak);
         if (self.owned_model) |md| l0.free(md);
+        if (self.owned_reasoning_effort) |re| l0.free(re);
+        if (self.owned_shell) |sh| l0.free(sh);
 
         var mr_it = self.last_models_refresh_ms.iterator();
         while (mr_it.next()) |e| l0.free(e.key_ptr.*);
@@ -2942,6 +2946,10 @@ pub const Session = struct {
         }
 
         self.cfg.reasoning_effort = null;
+        if (self.owned_reasoning_effort) |old| {
+            l0.free(old);
+            self.owned_reasoning_effort = null;
+        }
         try self.ext.config.setKey("effort", @tagName(self.active_effort), .cli);
         if (persist) {
             try self.ext.config.saveGlobalConfig(self.io);
@@ -2990,6 +2998,10 @@ pub const Session = struct {
             self.syncCapabilitiesFromProfile(true);
         } else if (std.mem.eql(u8, key, "effort")) {
             self.cfg.reasoning_effort = null;
+            if (self.owned_reasoning_effort) |old| {
+                l0.free(old);
+                self.owned_reasoning_effort = null;
+            }
             self.active_effort = if (!self.active_supports_reasoning) .off else self.ext.config.effort;
         } else if (std.mem.eql(u8, key, "llm.endpoint") or std.mem.eql(u8, key, "provider.base_url")) {
             try self.ext.config.upsertProvider(self.ext.config.active_provider, self.ext.config.endpoint, null, null, .cli);
@@ -10855,12 +10867,19 @@ fn resolveSubagentConfigImpl(
         role_def.max_budget_tokens orelse default_tok,
     );
 
-    const model_src = opts.model orelse role_def.model orelse self.cfg.model;
-    const model_dup = try alloc.dupe(u8, model_src);
+    const cfg_snap = blk: {
+        self.config_mutex.lockUncancelable(self.io);
+        defer self.config_mutex.unlock(self.io);
+        const m_dup = try alloc.dupe(u8, opts.model orelse role_def.model orelse self.cfg.model);
+        errdefer alloc.free(m_dup);
+        const e_src = opts.effort orelse role_def.effort orelse self.cfg.reasoning_effort;
+        const e_dup: ?[]u8 = if (e_src) |es| try alloc.dupe(u8, es) else null;
+        break :blk .{ .model = m_dup, .effort = e_dup };
+    };
+    const model_dup = cfg_snap.model;
     errdefer alloc.free(model_dup);
 
-    const effort_src = opts.effort orelse role_def.effort orelse self.cfg.reasoning_effort;
-    const effort_dup: ?[]u8 = if (effort_src) |es| try alloc.dupe(u8, es) else null;
+    const effort_dup = cfg_snap.effort;
     errdefer if (effort_dup) |ef| alloc.free(ef);
 
     const rsp_dup = if (role_def.system_prompt.len > 0) try alloc.dupe(u8, role_def.system_prompt) else @as([]u8, &.{});
@@ -11082,9 +11101,16 @@ fn spawnChildWithOptionalP2(
     const parent_cfg_snap = blk: {
         self.config_mutex.lockUncancelable(self.io);
         defer self.config_mutex.unlock(self.io);
+        const ep_dup: ?[]u8 = if (self.cfg.endpoint_url.len > 0) try l0.dupe(u8, self.cfg.endpoint_url) else null;
+        errdefer if (ep_dup) |e| l0.free(e);
+        const key_dup: ?[]u8 = if (self.cfg.api_key.len > 0) try l0.dupe(u8, self.cfg.api_key) else null;
+        errdefer if (key_dup) |k| l0.free(k);
+        const sh_dup: ?[]u8 = if (self.cfg.shell.len > 0) try l0.dupe(u8, self.cfg.shell) else null;
+        errdefer if (sh_dup) |s| l0.free(s);
         break :blk .{
-            .endpoint_url = self.cfg.endpoint_url,
-            .api_key = self.cfg.api_key,
+            .endpoint_url = ep_dup,
+            .api_key = key_dup,
+            .shell = sh_dup,
             .context_window = self.cfg.context_window,
             .reserve_tokens = self.cfg.reserve_tokens,
             .keep_recent_tokens = self.cfg.keep_recent_tokens,
@@ -11092,15 +11118,33 @@ fn spawnChildWithOptionalP2(
             .compaction_enabled = self.cfg.compaction_enabled,
             .enable_thinking = self.cfg.enable_thinking,
             .preserve_thinking = self.cfg.preserve_thinking,
-            .shell = self.cfg.shell,
             .host_env = self.cfg.host_env,
         };
     };
+    var owns_parent_snap_strings = true;
+    errdefer if (owns_parent_snap_strings) {
+        if (parent_cfg_snap.endpoint_url) |e| l0.free(e);
+        if (parent_cfg_snap.api_key) |k| l0.free(k);
+        if (parent_cfg_snap.shell) |s| l0.free(s);
+    };
+
+    const child_model_dup = try l0.dupe(u8, sub_cfg.model);
+    var owns_child_model = true;
+    errdefer if (owns_child_model) l0.free(child_model_dup);
+
+    const child_effort_dup: ?[]u8 = if (sub_cfg.effort) |ef|
+        if (ef.len > 0) try l0.dupe(u8, ef) else null
+    else
+        null;
+    var owns_child_effort = true;
+    errdefer if (owns_child_effort) {
+        if (child_effort_dup) |ef| l0.free(ef);
+    };
 
     const child_cfg: Config = .{
-        .endpoint_url = parent_cfg_snap.endpoint_url,
-        .api_key = parent_cfg_snap.api_key,
-        .model = sub_cfg.model,
+        .endpoint_url = parent_cfg_snap.endpoint_url orelse "",
+        .api_key = parent_cfg_snap.api_key orelse "",
+        .model = child_model_dup,
         .wal_path = child_wal_path,
         .sessions_dir = "",
         .blob_dir = activeBlobs(self).root_dir,
@@ -11115,10 +11159,10 @@ fn spawnChildWithOptionalP2(
         .keep_recent_tokens = parent_cfg_snap.keep_recent_tokens,
         .compaction_enabled = parent_cfg_snap.compaction_enabled,
         .interactive_mode = false,
-        .reasoning_effort = sub_cfg.effort,
+        .reasoning_effort = child_effort_dup,
         .enable_thinking = parent_cfg_snap.enable_thinking,
         .preserve_thinking = parent_cfg_snap.preserve_thinking,
-        .shell = parent_cfg_snap.shell,
+        .shell = parent_cfg_snap.shell orelse "bash",
         .host_env = parent_cfg_snap.host_env,
         .subagent_tool_tier = if (sub_cfg.lineage.depth >= @min(self.cfg.max_child_depth, hard_cap_child_depth)) .none else .full,
         .max_child_depth = self.cfg.max_child_depth,
@@ -11132,6 +11176,18 @@ fn spawnChildWithOptionalP2(
     child_wal = null;
     child.owned_reg = child_reg;
     owns_child_reg = false;
+    child.owned_endpoint = parent_cfg_snap.endpoint_url;
+    child.owned_api_key = parent_cfg_snap.api_key;
+    child.owned_shell = parent_cfg_snap.shell;
+    owns_parent_snap_strings = false;
+    child.owned_model = child_model_dup;
+    owns_child_model = false;
+    child.owned_reasoning_effort = child_effort_dup;
+    owns_child_effort = false;
+    child.cfg.wal_path = child.active_wal_path;
+    child.cfg.blob_dir = child.blob_dir_owned;
+    child.cfg.cwd = if (child.session_cwd.len > 0) child.session_cwd else null;
+    child.cfg.lineage = child.lineage;
     child.parent_session = self;
     child.subagent_meta_sha256 = meta_sha;
 
@@ -11255,6 +11311,10 @@ fn sendInputImpl(self: *Session, alloc: std.mem.Allocator, env: InputEnvelope) !
         };
     }
 
+    // Issue cancel epoch BEFORE acquiring `child.mailbox_mutex` to preserve lock order
+    // (`CancelScope.mutex` -> `sessionCancelWakeCb` -> `mailbox_mutex`) and prevent deadlock.
+    const ep = child.cancel_scope.issueEpoch(child.io);
+
     {
         child.mailbox_mutex.lockUncancelable(child.io);
         defer child.mailbox_mutex.unlock(child.io);
@@ -11301,7 +11361,6 @@ fn sendInputImpl(self: *Session, alloc: std.mem.Allocator, env: InputEnvelope) !
             child.turn_active_for_steer = true;
         }
 
-        const ep = child.cancel_scope.issueEpoch(child.io);
         child.mutex.lockUncancelable(child.io);
         defer child.mutex.unlock(child.io);
 
