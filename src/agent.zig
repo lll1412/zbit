@@ -1422,6 +1422,10 @@ pub const Session = struct {
         const attempt_id = self.next_attempt_id;
         self.next_attempt_id += 1;
 
+        const est_compact_tokens: u64 = @as(u64, estimateTokens(sys_prompt)) + @as(u64, estimateTokens(user_payload)) + 1024;
+        var budget_res_opt = try tryReserveSharedBudget(self, est_compact_tokens);
+        defer releaseSharedBudgetUnused(self, &budget_res_opt);
+
         const stats = try llm.streamChat(
             self.io,
             activePool(self),
@@ -1448,6 +1452,16 @@ pub const Session = struct {
             CompactCollector.onDelta,
             &collector,
         );
+
+        const actual_prompt = if (stats.usage.prompt_tokens > 0)
+            stats.usage.prompt_tokens
+        else
+            @as(u64, estimateTokens(sys_prompt)) + @as(u64, estimateTokens(user_payload));
+        const actual_completion = if (stats.usage.completion_tokens > 0)
+            stats.usage.completion_tokens
+        else
+            @as(u64, estimateTokens(collector.text.items));
+        settleSharedBudget(self, &budget_res_opt, actual_prompt + actual_completion);
 
         _ = l0;
         return self.applyCompactionResponse(collector.text.items, stats.finish, collector.tool_call_count, plan.mode);
@@ -7216,6 +7230,26 @@ fn finalizeTurnExit(
     }
 }
 
+fn tryReserveSharedBudget(self: *Session, est_tokens: u64) error{BudgetTokensExceeded}!?BudgetLedger.Reservation {
+    const sr = self.shared orelse return null;
+    if (sr.budget.hard_limit_tokens == 0) return null;
+    return sr.budget.tryReserve(self.io, est_tokens) orelse error.BudgetTokensExceeded;
+}
+
+fn releaseSharedBudgetUnused(self: *Session, res_opt: *?BudgetLedger.Reservation) void {
+    const sr = self.shared orelse return;
+    if (res_opt.*) |*br| {
+        sr.budget.releaseUnused(self.io, br);
+    }
+}
+
+fn settleSharedBudget(self: *Session, res_opt: *?BudgetLedger.Reservation, actual_tokens: u64) void {
+    const sr = self.shared orelse return;
+    if (res_opt.*) |*br| {
+        sr.budget.settle(self.io, br, actual_tokens);
+    }
+}
+
 fn runModelStep(
     self: *Session,
     l2: std.mem.Allocator,
@@ -7227,23 +7261,15 @@ fn runModelStep(
     const attempt_id = self.next_attempt_id;
     self.next_attempt_id += 1;
 
-    var budget_res_opt: ?BudgetLedger.Reservation = null;
-    if (self.shared) |sr| {
-        if (sr.budget.hard_limit_tokens > 0) {
-            const est = @as(u64, self.estimateTotalTokens()) + 1024;
-            budget_res_opt = sr.budget.tryReserve(self.io, est) orelse {
-                return .{ .stopped = .{
-                    .status = .failed,
-                    .step_idx = step_idx,
-                    .attempt_id = attempt_id,
-                    .err_msg = "budget_tokens_exceeded",
-                } };
-            };
-        }
-    }
-    defer if (budget_res_opt) |*br| {
-        if (self.shared) |sr| sr.budget.releaseUnused(self.io, br);
+    var budget_res_opt = tryReserveSharedBudget(self, @as(u64, self.estimateTotalTokens()) + 1024) catch {
+        return .{ .stopped = .{
+            .status = .failed,
+            .step_idx = step_idx,
+            .attempt_id = attempt_id,
+            .err_msg = "budget_tokens_exceeded",
+        } };
     };
+    defer releaseSharedBudgetUnused(self, &budget_res_opt);
 
     const cfg_snap = try snapshotRuntimeConfig(self, l2);
 
@@ -7345,11 +7371,7 @@ fn runModelStep(
             @as(f64, @floatFromInt(ms));
     }
 
-    if (budget_res_opt) |*br| {
-        if (self.shared) |sr| {
-            sr.budget.settle(self.io, br, out_stats.usage.prompt_tokens + out_stats.usage.completion_tokens);
-        }
-    }
+    settleSharedBudget(self, &budget_res_opt, out_stats.usage.prompt_tokens + out_stats.usage.completion_tokens);
 
     {
         self.history_mutex.lockUncancelable(self.io);
@@ -8050,6 +8072,20 @@ fn executeTurnLoop(
             const prune_res = try self.pruneObservationsIfNeeded();
             if (prune_res.triggered and prune_res.needs_stage_b) {
                 _ = self.compactSessionLocked("", cancel_token.epoch) catch |err| {
+                    if (err == error.BudgetTokensExceeded) {
+                        const l2_err = self.turn_arena.allocator();
+                        defer _ = self.turn_arena.reset(.{ .retain_with_limit = 4 * 1024 * 1024 });
+                        finalizeTurnExit(self, l2_err, turn_id, .{
+                            .status = .failed,
+                            .step_idx = step_idx,
+                            .attempt_id = 0,
+                            .err_msg = "budget_tokens_exceeded",
+                        }, emitted_done) catch |fe| {
+                            if (fe == error.WalPoisoned) wal_poisoned.* = true;
+                            return fe;
+                        };
+                        return;
+                    }
                     if (err == error.Interrupted or cancel_token.isCancelled() or self.interrupted.load(.acquire)) {
                         const l2_err = self.turn_arena.allocator();
                         defer _ = self.turn_arena.reset(.{ .retain_with_limit = 4 * 1024 * 1024 });
@@ -15900,4 +15936,17 @@ test "PR1 compactSessionLocked passes CancelWatch into saturated InferenceGate" 
 
     try std.testing.expectError(error.Interrupted, res);
     try std.testing.expect(elapsed < 1_000);
+
+    // Exhausted shared budget must reject compaction before making an HTTP request.
+    const mgr_b = try SessionManager.create(&allocs, io, .{ .budget_limit_tokens = 10 });
+    defer mgr_b.deinit();
+    var r_b = mgr_b.shared.budget.tryReserve(io, 10).?;
+    mgr_b.shared.budget.settle(io, &r_b, 10);
+    const entry_b = try mgr_b.createRootSession("compact_budget", .{
+        .cwd = tmp_abs,
+        .endpoint_url = "http://127.0.0.1:9/v1",
+        .model = "mock-model",
+    }, &ext, &reg);
+    try entry_b.session.appendUserMessage("old user message");
+    try std.testing.expectError(error.BudgetTokensExceeded, entry_b.session.compactSession("focus"));
 }
