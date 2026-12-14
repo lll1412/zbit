@@ -1964,6 +1964,7 @@ pub const AgentWarning = struct {
 };
 
 /// Strict agent role identifier validation (`[a-z0-9_-]`, 1..64 bytes).
+/// `name` is `borrowed_in_cb` (read only during validation, never retained).
 pub fn isValidAgentName(name: []const u8) bool {
     if (name.len == 0 or name.len > 64) return false;
     for (name) |ch| {
@@ -2309,12 +2310,14 @@ pub const ExtManager = struct {
         return out;
     }
 
-    /// Returns all loaded subagent role definitions sorted by name (`immutable_shared` until `reload()` or `deinit()`).
+    /// Returns all loaded subagent role definitions sorted by name.
+    /// `self` is `borrowed_in_cb`; returned slice is `immutable_shared` until `reload()` or `deinit()`.
     pub fn agentDefs(self: *const ExtManager) []const AgentDef {
         return self.agent_defs.items;
     }
 
-    /// Finds a subagent role definition by exact name (`immutable_shared` until `reload()` or `deinit()`).
+    /// Finds a subagent role definition by exact name.
+    /// `self` and `name` are `borrowed_in_cb`; returned pointer is `immutable_shared` until `reload()` or `deinit()`.
     pub fn findAgentDef(self: *const ExtManager, name: []const u8) ?*const AgentDef {
         for (self.agent_defs.items) |*a| {
             if (std.mem.eql(u8, a.name, name)) return a;
@@ -2322,12 +2325,13 @@ pub const ExtManager = struct {
         return null;
     }
 
-    /// Returns non-fatal structured warnings recorded during `agents/*.md` discovery (`immutable_shared` until `reload()` or `deinit()`).
+    /// Returns non-fatal structured warnings recorded during `agents/*.md` discovery.
+    /// `self` is `borrowed_in_cb`; returned slice is `immutable_shared` until `reload()` or `deinit()`.
     pub fn agentWarnings(self: *const ExtManager) []const AgentWarning {
         return self.agent_warnings.items;
     }
 
-    /// Reloads skills, commands, and `agents/*.md` role definitions cleanly with zero leaks.
+    /// Reloads skills, commands, and `agents/*.md` role definitions cleanly with zero leaks (`self` is `borrowed_in_cb`).
     pub fn reload(self: *ExtManager, io: std.Io) !void {
         var fresh_skills: std.ArrayList(SkillEntry) = .empty;
         errdefer freeSkillList(self.l0, &fresh_skills);
