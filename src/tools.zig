@@ -387,7 +387,68 @@ pub const Registry = struct {
         if (self.findIndex(name)) |idx| return self.defs.items[idx].effect;
         return .{};
     }
+
+    /// Registers frozen L0 subagent meta-tools for `tier` (`none` / `compact_task_only` / `full`)
+    /// before `freeze()`. No-op if already frozen or already present.
+    pub fn addSubagentTools(self: *Registry, tier: SubagentToolTier) !void {
+        if (self.frozen) return error.Frozen;
+        for (subagentToolDefsForTier(tier)) |def| {
+            if (!self.contains(def.name)) {
+                _ = try self.addExternal(def);
+            }
+        }
+    }
 };
+
+pub const SubagentToolTier = enum {
+    none,
+    compact_task_only,
+    full,
+};
+
+pub const TASK_COMPACT_TOOL_DEF: ExternalToolDef = .{
+    .name = "task",
+    .description = "Delegate a focused sub-task to a specialized subagent and wait for its result.",
+    .parameters_json = "{\"type\":\"object\",\"properties\":{\"objective\":{\"type\":\"string\",\"description\":\"Clear task objective for the subagent\"},\"role\":{\"type\":\"string\",\"description\":\"Subagent role (default: explore)\"}},\"required\":[\"objective\"]}",
+    .effect = .{ .exclusive = true, .required_perm = .safe_read },
+};
+
+pub const TASK_FULL_TOOL_DEF: ExternalToolDef = .{
+    .name = "task",
+    .description = "Delegate a sub-task to a specialized subagent (foreground wait by default, or background=true).",
+    .parameters_json = "{\"type\":\"object\",\"properties\":{\"objective\":{\"type\":\"string\",\"description\":\"Clear task objective for the subagent\"},\"role\":{\"type\":\"string\",\"description\":\"Subagent role (default: explore)\"},\"background\":{\"type\":\"boolean\",\"description\":\"Run in background and return child id immediately\"}},\"required\":[\"objective\"]}",
+    .effect = .{ .exclusive = true, .required_perm = .safe_read },
+};
+
+pub const SEND_INPUT_TOOL_DEF: ExternalToolDef = .{
+    .name = "send_input",
+    .description = "Send steer (mid-turn) or follow_up (next turn) input to a spawned subagent by id.",
+    .parameters_json = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"description\":\"Child session id\"},\"text\":{\"type\":\"string\",\"description\":\"Instruction text\"},\"mode\":{\"type\":\"string\",\"enum\":[\"steer\",\"follow_up\"],\"description\":\"Delivery mode (steer or follow_up)\"}},\"required\":[\"id\",\"text\"]}",
+    .effect = .{ .exclusive = true, .required_perm = .safe_read },
+};
+
+pub const WAIT_AGENT_TOOL_DEF: ExternalToolDef = .{
+    .name = "wait_agent",
+    .description = "Block without polling until any specified background subagent finishes and returns its report.",
+    .parameters_json = "{\"type\":\"object\",\"properties\":{\"ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Child session ids to wait on\"}},\"required\":[\"ids\"]}",
+    .effect = .{ .exclusive = false, .required_perm = .safe_read },
+};
+
+/// Returns true if `name` (`borrowed_in_cb`) is a delegation meta-tool (`task`, `send_input`, `wait_agent`).
+pub fn isSubagentMetaToolName(name: []const u8) bool {
+    return std.mem.eql(u8, name, "task") or
+        std.mem.eql(u8, name, "send_input") or
+        std.mem.eql(u8, name, "wait_agent");
+}
+
+/// Returns the static `immutable_shared` slice of frozen tool definitions for `tier`.
+pub fn subagentToolDefsForTier(tier: SubagentToolTier) []const ExternalToolDef {
+    return switch (tier) {
+        .none => &.{},
+        .compact_task_only => &.{TASK_COMPACT_TOOL_DEF},
+        .full => &.{ TASK_FULL_TOOL_DEF, SEND_INPUT_TOOL_DEF, WAIT_AGENT_TOOL_DEF },
+    };
+}
 
 pub const ManagedJob = struct {
     id_num: u64,
@@ -5418,4 +5479,34 @@ test "CancelScope idle cancel does not cancel future unissued epochs" {
     try std.testing.expect(!tok1.isCancelled());
     try std.testing.expect(!compat.load(.acquire));
     scope.clearActiveEpoch(io, ep1);
+}
+
+test "Registry.addSubagentTools supports tiered L0 frozen exposure without reverse imports" {
+    const gpa = std.testing.allocator;
+
+    // 1. compact_task_only registers only `task` (no send_input / wait_agent)
+    var reg_compact = try Registry.init(gpa, false);
+    defer reg_compact.deinit();
+    try reg_compact.addSubagentTools(.compact_task_only);
+    const json_compact = try reg_compact.freeze();
+    try std.testing.expect(reg_compact.contains("task"));
+    try std.testing.expect(!reg_compact.contains("send_input"));
+    try std.testing.expect(!reg_compact.contains("wait_agent"));
+    try std.testing.expect(std.mem.indexOf(u8, json_compact, "\"name\":\"task\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json_compact, "Run in background and return child id immediately") == null);
+    try std.testing.expectError(error.Frozen, reg_compact.addSubagentTools(.full));
+
+    // 2. full registers task + send_input + wait_agent, frozen deterministically
+    var reg_full = try Registry.init(gpa, false);
+    defer reg_full.deinit();
+    try reg_full.addSubagentTools(.full);
+    const json_full = try reg_full.freeze();
+    try std.testing.expect(reg_full.contains("task"));
+    try std.testing.expect(reg_full.contains("send_input"));
+    try std.testing.expect(reg_full.contains("wait_agent"));
+    try std.testing.expect(std.mem.indexOf(u8, json_full, "Run in background and return child id immediately") != null);
+    try std.testing.expect(isSubagentMetaToolName("task"));
+    try std.testing.expect(isSubagentMetaToolName("send_input"));
+    try std.testing.expect(isSubagentMetaToolName("wait_agent"));
+    try std.testing.expect(!isSubagentMetaToolName("read"));
 }
