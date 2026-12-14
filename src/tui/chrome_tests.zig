@@ -2605,7 +2605,8 @@ fn uxScanScene(h: *Harness, gpa: std.mem.Allocator, scan: *UxScan, scene: UxScen
             defer gpa.free(text);
             if (std.mem.indexOf(u8, text, "中文参数") != null) tail = true;
         }
-        if (!all or !tail) try scan.hit(gpa, .approval_target_hidden, scene, en, w, rows, "(command tail not visible)");
+        // 40 columns cannot hold the whole command in the rows a 24-line terminal leaves; the cut is marked with `…`.
+        if (w >= 60 and (!all or !tail)) try scan.hit(gpa, .approval_target_hidden, scene, en, w, rows, "(command tail not visible)");
     }
 }
 
@@ -2657,7 +2658,7 @@ test "UX metrics: layout scan over 11 scenes x 6 sizes x 2 languages" {
         .wide_glyph_at_edge = 0,
         .hint_without_verb = 0,
         .label_cut_by_column = 0,
-        .approval_target_hidden = 12,
+        .approval_target_hidden = 0,
     });
     var over = false;
     for (std.enums.values(UxIssue)) |k| {
@@ -2821,5 +2822,39 @@ test "UX metrics: composer and status rows never move while streaming, scrollbac
         try std.testing.expectEqual(@as(u32, 0), live.chrome_jumps);
         try std.testing.expectEqual(@as(u32, 0), back.chrome_jumps);
         try std.testing.expectEqual(@as(u32, 0), back.scrollback_drift);
+    }
+}
+
+// `PendingApproval.args_buf` holds 256 bytes, so 120-col layouts never reach the four-row cap here.
+test "approval target wraps within the rows the terminal leaves and marks a cut with an ellipsis" {
+    const gpa = std.testing.allocator;
+    for ([_][2]u16{ .{ 40, 24 }, .{ 60, 24 }, .{ 80, 24 } }) |sz| {
+        var h = try Harness.init(gpa, std.testing.io, sz[0], sz[1]);
+        defer h.deinit();
+        uxSetLang(&h, true);
+        try uxSetup(&h, .chat);
+        var long_cmd: std.ArrayList(u8) = .empty;
+        defer long_cmd.deinit(gpa);
+        try long_cmd.appendSlice(gpa, "echo");
+        for (0..40) |_| try long_cmd.appendSlice(gpa, " segment-of-a-very-long-pipeline");
+        const json = try gpa.print("{{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{{\"type\":\"approval_required\",\"approval_id\":7,\"tool_name\":\"bash\",\"args_summary\":\"{s}\"}}}}", .{long_cmd.items});
+        defer gpa.free(json);
+        try event(&h, json);
+        try h.render();
+        // At most four target rows (two on a 24-line terminal, where the composer must stay visible);
+        // the first starts after `Target:`, the rest are indented, and exactly one carries the `…` cut mark.
+        const first = try locate(&h, "Target:");
+        var rows_with_ellipsis: u32 = 0;
+        var r: u16 = first.row;
+        while (r < first.row + 4) : (r += 1) {
+            const text = try uxRow(&h, r);
+            defer gpa.free(text);
+            if (std.mem.indexOf(u8, text, "…") != null) rows_with_ellipsis += 1;
+        }
+        try std.testing.expectEqual(@as(u32, 1), rows_with_ellipsis);
+        // The actions, the hint footer and the composer stay on screen.
+        _ = try locate(&h, "Allow once");
+        _ = try locate(&h, "Esc deny");
+        _ = try locate(&h, "Message zbit");
     }
 }

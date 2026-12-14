@@ -3502,6 +3502,37 @@ fn renderStatusBar(
     }
 }
 
+const approval_target_indent: u16 = 10;
+const approval_target_max_rows: usize = 4;
+
+/// Wraps the approval target (command or path) to `width` columns, keeping at most
+/// `max_rows` rows. A cut is always marked with `…` on the last row.
+/// Lines are borrowed from `text` or allocated in the frame arena `fa`.
+fn approvalTargetLines(fa: std.mem.Allocator, text: []const u8, width: usize, max_rows: usize) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    var more = false;
+    var it = std.mem.splitScalar(u8, text, '\n');
+    outer: while (it.next()) |seg| {
+        const part = std.mem.trim(u8, seg, "\r");
+        if (part.len == 0) continue;
+        for (try wrapTextToWidth(fa, part, @max(width, 1))) |line| {
+            if (out.items.len == max_rows) {
+                more = true;
+                break :outer;
+            }
+            try out.append(fa, line);
+        }
+    }
+    if (more) {
+        const last = out.items[out.items.len - 1];
+        out.items[out.items.len - 1] = if (utf8DisplayWidth(last) >= width)
+            try truncateUtf8ToWidth(fa, last, width -| 1)
+        else
+            try fa.print("{s}…", .{last});
+    }
+    return out.toOwnedSlice(fa);
+}
+
 /// state is borrowed_in_cb and owns the pending request and preview.
 pub fn renderApprovalPanel(
     state: *TuiAppState,
@@ -3532,10 +3563,20 @@ pub fn renderApprovalPanel(
         return renderApprovalFullscreen(lang == .zh, fa, win, tokens, ap, pv_state, preview.?, margin_x, comp_w, top_hdr_rows);
     }
     const act_count: usize = if (ap.is_escalation) 3 else 4;
-    const has_args: usize = @intFromBool(ap.argsSummary().len > 0);
+    // The command or path being authorised must stay readable: wrap it over up to
+    // `approval_target_max_rows` rows instead of cutting its tail off with `…`.
     const has_reason: usize = @intFromBool(ap.reasonSlice().len > 0);
     const has_deny_note: usize = @intFromBool(ap.deny_note_active or (focus and avail_h >= 18));
-    const base_h: usize = 8 + has_args + has_reason + act_count + has_deny_note;
+    const base_wo_args: usize = 8 + has_reason + act_count + has_deny_note;
+    // A centered modal also dims one row below itself, which must stay above the prompt row.
+    // `composer_chrome_from_bottom` counts the footer rows; the prompt and the composer's bottom
+    // rule add two more, so height <= win.height - 2 * (footer + 2) - 1. Docked panels use `avail_h`.
+    const room_h: usize = if (focus) @as(usize, win.height) -| (2 * (@as(usize, composer_chrome_from_bottom) + 2)) -| 1 else avail_h;
+    const target_cap: usize = std.math.clamp(room_h -| base_wo_args, 1, approval_target_max_rows);
+    const target_w: usize = @as(usize, comp_w) -| approval_target_indent -| 2;
+    const target_lines = try approvalTargetLines(fa, ap.argsSummary(), target_w, target_cap);
+    const has_args: usize = target_lines.len;
+    const base_h: usize = base_wo_args + has_args;
     // Inline preview: header + body rows that still fit above the actions (at most 16 rows incl. header).
     var block: ?ApprovalPreviewBlock = null;
     if (preview) |pvw| {
@@ -3603,8 +3644,14 @@ pub fn renderApprovalPanel(
         const lbl_st: vaxis.Style = if (tokens.mode == .no_color) tokens.cardStyle() else .{ .fg = tokens.fg_muted, .bg = tokens.bg_card };
         var col: u16 = 0;
         printSegAdv(mwin, (lang.text("  Target: ", "  目标    ")), lbl_st, cur_row, &col, @intCast(inner_w));
-        printSegAdv(mwin, try truncateUtf8ToWidth(fa, ap.argsSummary(), inner_w -| col), tokens.cardStyle(), cur_row, &col, @intCast(inner_w));
-        cur_row += 1;
+        // Re-wrap at the real window width; the sizing above used the card width minus borders.
+        const lines = try approvalTargetLines(fa, ap.argsSummary(), inner_w -| col, has_args);
+        for (lines, 0..) |line, li| {
+            if (cur_row >= body_limit) break;
+            if (li > 0) col = approval_target_indent;
+            printSegAdv(mwin, line, tokens.cardStyle(), cur_row, &col, @intCast(inner_w));
+            cur_row += 1;
+        }
     }
     if (ap.reasonSlice().len > 0 and cur_row < body_limit) {
         const lbl_st: vaxis.Style = if (tokens.mode == .no_color) tokens.cardStyle() else .{ .fg = tokens.fg_muted, .bg = tokens.bg_card };

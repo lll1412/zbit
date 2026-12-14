@@ -50,7 +50,7 @@ P1 = loses information or breaks a decision; P2 = degrades legibility/learnabili
 
 | # | Pri | Finding | Evidence | Owner | Status |
 | --- | --- | --- | --- | --- | --- |
-| U1 | P1 | **Approval hides the command being approved.** `Target:` is one line cut with `…`, so `rm -rf ./build && zig build test ... -Doptimize=Relea…` is authorised without seeing its tail. | `docs/ux/before/approval.*.txt`, M2 | ux | todo |
+| U1 | P1 | **Approval hides the command being approved.** `Target:` is one line cut with `…`, so `rm -rf ./build && zig build test ... -Doptimize=Relea…` is authorised without seeing its tail. | `docs/ux/before/approval.*.txt`, M2 | ux | done (see limits below) |
 | U2 | P1 | **Footer hints lose their verbs.** In stacked footers (< 90 cols) the fixed 34/28-col telemetry block wins over the hint, so `/` shows `↑↓  Tab  Enter  Esc` (80 cols) or nothing (40 cols). The user can no longer tell what the keys do. | `docs/ux/before/slash.80x24.txt`, `slash.40x24.txt`, M2 | ux | done |
 | U3 | P1 | **Selected rows and the search field fail contrast.** `fg_muted`, `fg_subtle_text`, `link`, `accent_alt` and code colours on `selection_bg` / `bg_input` fall to 2.74-4.4:1 in light/tokyonight/catppuccin/gruvbox/nord. | M1 | ux | done |
 | U4 | P2 | **Label column is a fixed 15 cols even when there is room.** `Reasoning toke…`, `Current settin…` at 80, 120 and 160 cols; `Compress conte…` at 40. | M2 | ux | done |
@@ -73,6 +73,7 @@ Each row links a finding to its commit and the metric movement. Filled in as com
 | `fix(tui): clamp every workbench text colour against selection and input surfaces` | U3 | M1 below 4.5:1: 49 -> 0 (min ratio 2.74 -> >= 4.5) |
 | `fix(tui): keep Esc and its verb in every popup footer tier` | U2 | M2 `hint_without_verb`: 7 -> 0. 80 cols: `↑↓  Tab  Enter  Esc` -> `↑↓ Select  Enter Open  Esc Close`; 40 cols: nothing -> `Esc Close` |
 | `fix(tui): size label columns to their content` | U4 | M2 `label_cut_by_column`: 14 -> 0. Usage panel: value column starts at `longest label + 5` (capped at 60% of the panel); settings: cap raised from 50% to 60% so `Code line numbers` fits at 40 cols |
+| `fix(tui): wrap the approval target instead of cutting its tail` | U1 | M2 `approval_target_hidden`: 12 -> 0 (tail required visible from 60 cols). 80x24: `Target: rm -rf ./build && zig build test --summary all -Doptimize=Relea…` -> two rows ending `-Doptimize=ReleaseSafe 中文参数`. Rows: up to 4, fewer when a 24-line terminal must keep the composer visible (centered modal dims one row below itself) |
 
 ## 5. Key-press counts
 
@@ -81,3 +82,13 @@ path from the code in `input.zig`.
 
 | Task | Keys | Count |
 | --- | --- | --- |
+
+## 6. Limits and hand-offs
+
+- **Approval target length (U1).** `PendingApproval.args_buf` in `state.zig` holds 256 bytes and silently drops the rest
+  (possibly mid UTF-8 sequence, with no `…`). A command longer than that is still approved without its tail. Reported to
+  the owner of `state.zig`; the renderer already shows every byte it is given and marks its own cuts.
+- **Approval on 24-line terminals (U1).** The centered modal dims one row under itself, so it may be at most
+  `rows - 2*(footer+2) - 1` tall; the reserved deny-note row is kept. That leaves two target rows at 24 lines and four
+  from about 28 lines. A cut is always marked with `…`.
+- **Markdown URL wrap (U6)** belongs to `layout.zig`/`markdown.zig` (perf worker).
