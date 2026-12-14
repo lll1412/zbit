@@ -850,6 +850,7 @@ pub fn applyJobsListPayload(l0: std.mem.Allocator, state: *TuiAppState, obj: std
 
 pub fn handleMcpStatusResponse(l0: std.mem.Allocator, state: *TuiAppState, robj: std.json.ObjectMap) !void {
     const enabled = if (robj.get("enabled")) |v| if (v == .bool) v.bool else false else false;
+    const busy = if (robj.get("busy")) |v| if (v == .bool) v.bool else false else false;
     const load_error = if (robj.get("load_error")) |v| if (v == .string) v.string else "" else "";
     const live_servers: u64 = if (robj.get("live_servers")) |v| if (v == .integer and v.integer >= 0) @intCast(v.integer) else 0 else 0;
 
@@ -884,7 +885,12 @@ pub fn handleMcpStatusResponse(l0: std.mem.Allocator, state: *TuiAppState, robj:
         }
     }
 
-    try w.writer.print("\n[mcp] enabled ({d} server(s), {d} live, {d} cached tool(s))\n", .{ srv_count, live_servers, total_tools });
+    try w.writer.print("\n[mcp] enabled{s} ({d} server(s), {d} live, {d} cached tool(s))\n", .{
+        if (busy) " [busy]" else "",
+        srv_count,
+        live_servers,
+        total_tools,
+    });
     if (servers_opt) |items| {
         for (items) |it| {
             if (it != .object) continue;
@@ -906,7 +912,7 @@ pub fn handleMcpStatusResponse(l0: std.mem.Allocator, state: *TuiAppState, robj:
     }
     try state.md.feedText(l0, w.written());
     try state.md.flushPending(l0);
-    state.setNotice("mcp status loaded");
+    state.setNotice(if (busy) "mcp status cached (call in flight)" else "mcp status loaded");
 }
 
 pub fn applyExtListPayload(l0: std.mem.Allocator, state: *TuiAppState, obj: std.json.ObjectMap) !void {

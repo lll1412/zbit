@@ -214,6 +214,8 @@ pub const Registry = struct {
         return null;
     }
 
+    /// Looks up a registered tool definition by exact `name` (`borrowed` for the call).
+    /// Returns a shallow copy whose internal string slices remain `immutable_shared` until `Registry.deinit()`.
     pub fn findDef(self: *const Registry, name: []const u8) ?ExternalToolDef {
         if (self.findIndex(name)) |idx| return self.defs.items[idx];
         return null;
@@ -279,6 +281,7 @@ pub const JobManager = struct {
         return .{ .l0 = l0, .io = io };
     }
 
+    /// Sets the workspace root bound to this `JobManager`. `path` is `copied_by_callee` into `self.l0`.
     pub fn setWorkspaceRoot(self: *JobManager, path: []const u8) !void {
         self.state_mutex.lockUncancelable(self.io);
         defer self.state_mutex.unlock(self.io);
@@ -288,7 +291,8 @@ pub const JobManager = struct {
     }
 
     /// Lazily prepares private `0700` sandbox tmp/cache directories owned by this `JobManager`.
-    /// Returned slices are `immutable_shared` until `JobManager.deinit()`.
+    /// `base_parent` and `label` are `borrowed` for the call (`copied_by_callee` when creating owned paths);
+    /// returned `SandboxDirs` slices are `immutable_shared` until `JobManager.deinit()`.
     pub fn ensureSandboxDirs(self: *JobManager, base_parent: []const u8, label: []const u8) !SandboxDirs {
         self.state_mutex.lockUncancelable(self.io);
         defer self.state_mutex.unlock(self.io);
@@ -962,14 +966,39 @@ fn buildApprovalPreviewScratch(io: std.Io, alloc: std.mem.Allocator, tool_name: 
 
     if (std.mem.eql(u8, tool_name, "bash")) {
         const cmd = getOptStr(obj, "command") orelse return null;
+        const unrestricted = getOptBool(obj, "sandbox_unrestricted") orelse false;
+        const roots_arr: ?[]const std.json.Value = if (obj.get("extra_write_roots")) |rv|
+            (if (rv == .array and rv.array.items.len > 0) rv.array.items else null)
+        else
+            null;
+
+        var full_w: std.Io.Writer.Allocating = .init(alloc);
+        errdefer full_w.deinit();
+        if (unrestricted) {
+            try full_w.writer.writeAll("[sandbox_unrestricted: true]\n");
+        } else if (roots_arr) |items| {
+            try full_w.writer.writeAll("[extra_write_roots: ");
+            for (items, 0..) |it, idx| {
+                if (idx > 0) try full_w.writer.writeAll(", ");
+                if (it == .string) {
+                    try full_w.writer.writeAll(it.string);
+                } else {
+                    try full_w.writer.writeAll("<invalid>");
+                }
+            }
+            try full_w.writer.writeAll("]\n");
+        }
+        try full_w.writer.writeAll(cmd);
+        const display_cmd = full_w.written();
+
         // Same 400-line cap as diffs.
-        var end: usize = cmd.len;
+        var end: usize = display_cmd.len;
         var lines: usize = 0;
         var truncated = false;
-        for (cmd, 0..) |ch, i| {
+        for (display_cmd, 0..) |ch, i| {
             if (ch == '\n') {
                 lines += 1;
-                if (lines >= diff_max_lines and i + 1 < cmd.len) {
+                if (lines >= diff_max_lines and i + 1 < display_cmd.len) {
                     end = i;
                     truncated = true;
                     break;
@@ -979,7 +1008,20 @@ fn buildApprovalPreviewScratch(io: std.Io, alloc: std.mem.Allocator, tool_name: 
         var w: std.Io.Writer.Allocating = .init(alloc);
         errdefer w.deinit();
         try w.writer.writeAll("{\"kind\":\"command\",\"text\":");
-        try std.json.Stringify.encodeJsonString(cmd[0..end], .{}, &w.writer);
+        try std.json.Stringify.encodeJsonString(display_cmd[0..end], .{}, &w.writer);
+        if (unrestricted) try w.writer.writeAll(",\"sandbox_unrestricted\":true");
+        if (roots_arr) |items| {
+            try w.writer.writeAll(",\"extra_write_roots\":[");
+            for (items, 0..) |it, idx| {
+                if (idx > 0) try w.writer.writeByte(',');
+                if (it == .string) {
+                    try std.json.Stringify.encodeJsonString(it.string, .{}, &w.writer);
+                } else {
+                    try w.writer.writeAll("null");
+                }
+            }
+            try w.writer.writeByte(']');
+        }
         if (truncated) try w.writer.writeAll(",\"truncated\":true");
         try w.writer.writeByte('}');
         return try w.toOwnedSlice();
@@ -2591,6 +2633,14 @@ test "approval preview is computed in memory without writing; bash shows full co
     const cj = (try buildApprovalPreviewJson(io, gpa, "bash", "{\"command\":\"rm -rf build && make \\\"all\\\"\\necho done\"}")).?;
     defer gpa.free(cj);
     try std.testing.expectEqualStrings("{\"kind\":\"command\",\"text\":\"rm -rf build && make \\\"all\\\"\\necho done\"}", cj);
+
+    const ej_root = (try buildApprovalPreviewJson(io, gpa, "bash", "{\"command\":\"touch x\",\"extra_write_roots\":[\"/\"]}")).?;
+    defer gpa.free(ej_root);
+    const ej_tmp = (try buildApprovalPreviewJson(io, gpa, "bash", "{\"command\":\"touch x\",\"extra_write_roots\":[\"/tmp/out\"]}")).?;
+    defer gpa.free(ej_tmp);
+    try std.testing.expect(!std.mem.eql(u8, ej_root, ej_tmp));
+    try std.testing.expect(std.mem.indexOf(u8, ej_root, "[extra_write_roots: /]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ej_tmp, "[extra_write_roots: /tmp/out]") != null);
 
     // Existing file at/over the read cap: no preview (never a diff against a truncated copy or as "new file").
     const huge = try gpa.alloc(u8, 4 * 1024 * 1024);

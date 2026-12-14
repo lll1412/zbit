@@ -101,8 +101,23 @@ zig fmt --check src/ build.zig check_arch.zig
 zig build check-arch
 zig build test-all -Doptimize=Debug
 ./scripts/check-version.sh
-sh -n install.sh scripts/check-version.sh scripts/install-hooks.sh
+sh -n install.sh scripts/*.sh
 ```
+
+### 合并前强制审阅门禁（Pre-Merge Review Gate）
+
+禁止在未检查 GitHub Review / Inline 评论前直接执行 `gh pr merge`。合并任何 PR 到 `main` 前，**必须**执行：
+
+```bash
+sh scripts/check-pr-ready.sh <PR_NUMBER>
+```
+
+该脚本自动校验三件事，任意一项未过即退出非零并阻断合并：
+1. PR 所有 GitHub Actions CI 检查（Linux / macOS / 交叉编译 / Lint）均为 `pass`；
+2. `chatgpt-codex-connector` 已针对**当前最新 `HEAD` commit** 完成审阅，且无未解决 Finding；
+3. PR 内所有 Review Thread 均已解决（0 unresolved threads）。
+
+合并后还须核对 `main` 分支最新 `push` CI 流水线（`gh run list --branch main --limit 3`）全部变绿。
 
 ---
 

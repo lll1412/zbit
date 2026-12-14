@@ -113,8 +113,13 @@ pub fn build(b: *std.Build) void {
         });
         const unit_tests = b.addTest(.{ .root_module = mod });
         const run_unit_tests = b.addRunArtifact(unit_tests);
-        if (std.mem.eql(u8, src_file, "src/tools.zig") or std.mem.eql(u8, src_file, "src/agent.zig")) {
-            // Real Linux Landlock sandbox tests invoke zig-out/bin/zbit --internal-sandbox
+        if (std.mem.eql(u8, src_file, "src/tools.zig") or
+            std.mem.eql(u8, src_file, "src/agent.zig") or
+            std.mem.eql(u8, src_file, "src/serve.zig") or
+            std.mem.eql(u8, src_file, "src/tui.zig") or
+            std.mem.eql(u8, src_file, "src/main.zig"))
+        {
+            // Real Linux Landlock sandbox tests (direct or transitive via agent) invoke zig-out/bin/zbit --internal-sandbox
             run_unit_tests.step.dependOn(b.getInstallStep());
         }
         test_step.dependOn(&run_unit_tests.step);
@@ -155,6 +160,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     const run_dst = b.addRunArtifact(dst_tests);
+    run_dst.step.dependOn(b.getInstallStep());
     b.step("test-dst", "Run cross-module DST suite (V3-Model 1-5)").dependOn(&run_dst.step);
 
     // 7. Versioned Basalt SSE/WAL Golden + Compaction Probe suite
@@ -170,6 +176,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     const run_golden = b.addRunArtifact(golden_tests);
+    run_golden.step.dependOn(b.getInstallStep());
     b.step("test-golden", "Run golden SSE/WAL and compaction probe suite").dependOn(&run_golden.step);
 
     // 8. Real 80x24 PTY + Mock OpenAI SSE E2E suite

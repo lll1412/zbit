@@ -1112,16 +1112,6 @@ pub const ConfigStore = struct {
                     try writeScalarJsonValue(self, spec, &sec_w.writer);
                 }
             }
-            if (comptime std.mem.eql(u8, sec, "sandbox")) {
-                if (existing_root) |er| {
-                    if (er.get("sandbox")) |sv| if (sv == .string) {
-                        if (!first) try sec_w.writer.writeByte(',');
-                        first = false;
-                        try sec_w.writer.writeAll("\"mode\":");
-                        try std.json.Stringify.encodeJsonString(sv.string, .{}, &sec_w.writer);
-                    };
-                }
-            }
             if (existing_root) |er| {
                 if (er.get(sec)) |sv| if (sv == .object) {
                     var sit = sv.object.iterator();
@@ -8972,4 +8962,41 @@ test "saveGlobalConfig persists deny list and sandbox mode + enforcement round-t
     try std.testing.expectEqual(@as(usize, 1), ext2.config.global_deny_tools.items.len);
     try std.testing.expectEqualStrings("bash", ext2.config.global_deny_tools.items[0]);
     try std.testing.expect(ext2.evalRuleHook(.pre_tool, .{ .tool_name = "bash", .args_json = "{}" }) == .deny);
+}
+
+test "saveGlobalConfig migrates legacy scalar sandbox without emitting duplicate mode key" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const gdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "cfg_legacy_sb" });
+    defer gpa.free(gdir);
+    try std.Io.Dir.cwd().createDirPath(io, gdir);
+
+    const cfg_path = try std.fs.path.join(gpa, &.{ gdir, "config.json" });
+    defer gpa.free(cfg_path);
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = cfg_path,
+        .data = "{\"sandbox\":\"workspace_write\",\"permission_mode\":\"auto\"}",
+    });
+
+    var ext1 = try ExtManager.load(gpa, io, ".", .{ .global_dir = gdir });
+    defer ext1.deinit();
+    try std.testing.expectEqual(SandboxMode.workspace_write, ext1.config.sandbox);
+    try ext1.config.saveGlobalConfig(io);
+
+    const raw1 = try std.Io.Dir.cwd().readFileAlloc(io, cfg_path, gpa, .limited(64 * 1024));
+    defer gpa.free(raw1);
+    const first_mode = std.mem.indexOf(u8, raw1, "\"mode\":").?;
+    try std.testing.expectEqual(@as(?usize, null), std.mem.indexOfPos(u8, raw1, first_mode + 1, "\"mode\":"));
+
+    // Updating sandbox via setKey + saveGlobalConfig replaces mode cleanly and preserves permission_mode
+    try ext1.config.setKey("sandbox", "read_only", .global);
+    try ext1.config.saveGlobalConfig(io);
+
+    var ext2 = try ExtManager.load(gpa, io, ".", .{ .global_dir = gdir });
+    defer ext2.deinit();
+    try std.testing.expectEqual(SandboxMode.read_only, ext2.config.sandbox);
+    try std.testing.expectEqual(PermissionMode.auto, ext2.config.permission_mode);
 }
