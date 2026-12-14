@@ -1,7 +1,7 @@
 # zbit：Zig 高性能 Coding Agent 架构设计与实施规格
 
 > [!NOTE]
-> **文档性质**：本文件为 `zbit`（`/home/l/AI/apps/zbit/`）的仓库内权威架构与实施规格（以 v12 定稿基线为主体，并在「十、v12 之后的已确认架构演进（ADR）与当前实现状态」记录经用户确认的演进决策、阶段 1 交付状态与阶段 2 待办）。日常构建约束与机械门禁见 [AGENTS.md](../AGENTS.md)。
+> 本文记录 v12 架构基线、目标协议和后续 ADR。查当前主线入口、能力边界和测试依据请先看 [功能清单](CAPABILITIES.md)，查构建约束见 [AGENTS.md](../AGENTS.md)。设计中的阶段 2 目标按模块逐步交付，接口示意不代表已开放。
 
 ## 目标
 
@@ -27,10 +27,10 @@
 | `ai` 命令 | 暂不接入 |
 | 配置与会话 | 全部放在 `~/.config/zbit/`；分全局级和项目级（`<repo>/.zbit/`），高危配置项（`provider`/`providers`/`llm.*`/`permission_mode`/`sandbox`/`deny`/`wal.fsync_mode`）在 `.zbit/config.json` 中永久锁死，见 §3.7 |
 | Skill | 采用开放的 `SKILL.md` 格式，默认把 `~/.agents/skills` 和项目里的 `.agents/skills` 加入搜索路径 |
-| 扩展形态 | **插件包**打包多种能力；MCP（支持 `2026-07-28` 与 `2025-11-25` 版本适配）只是包里的一种组件，见 §3.6 |
+| 扩展形态 | 已支持技能、命令、规则钩子和 MCP `2025-11-25` 本地客户端。插件打包和 `2026-07-28` 协议适配属于后续设计，见 §3.6 |
 | 入口 | **所有入口 100% 统一走 `serve.zig`**：TUI（内置默认用 Linux `AF_UNIX` `socketpair`）、无头 CLI、未来的 WebUI/GUI/编辑器全部作为 `serve` 客户端接入，见 §3.8 |
 | 权限与安全边界 | 阶段 1 取消独立目录信任门禁与 `zbit trust` CLI，统一由 `permission_mode`（`ask`/`auto`/`full-access`）+ `.zbit/config.json` 永久锁定高危字段与全局 `deny` 控制；无头模式默认只读、需写工具且未授权时返回退出码 `77` |
-| MCP sampling / Apps | 按主流做法：sampling 默认关闭，可按服务器开启，每次调用都需审批；Apps 的 UI 资源由核心透传，TUI 只显示占位，WebUI/GUI 以后可以渲染 |
+| MCP sampling / Apps | 规划能力。sampling 的目标策略为默认关闭、按服务器启用、逐次审批。Apps 的 UI 资源透传仍待实现。 |
 | ACP 适配 | 阶段 2 增加 `zbit daemon acp`，把 ACP 方法映射到自有 JSON-RPC 协议 |
 | WebUI 远程访问 | 阶段 2 支持局域网/远程访问：推荐走本机 TLS 反代，直连非回环地址**强制要求 TLS 证书**（取消不安全明文开关）+ 可撤销令牌 + `allowed_origins` 白名单，见 §3.8 |
 | 实施交接 | 10 个文件的 `§ 1 公共 API` 合同与单向依赖由 `check_arch.zig` 机械强制，并经形式化模型检验 `V3-Model 1–5` 证明 |
@@ -48,22 +48,22 @@
 
 ## 一、源码组织：大文件、清晰边界
 
-总共 10 个源文件。每个文件就是一个职责边界，依赖严格单向，不允许循环。文件内部用固定的分区标题来组织，Agent 只读一个文件就能理解一个完整的子系统。
+`src/` 有 10 个顶层模块，另有 14 个模块封装在 `tui.zig` 之后。依赖严格单向，模块内使用固定的分区标题。注册表见 [check_arch.zig](../check_arch.zig)。
 
 结构说明：
-- **内存态与持久态彻底分离**：`mem.zig` 只负责纯 RAM 五级内存池（`L0–L4`、`SegmentStore`、`RingBuffer`、`BoundedOutput`、`CountingAllocator`），**严禁包含任何磁盘/WAL/`flock` I/O**；持久化账本独立抽为 `store.zig`（L1，专管 `WalWriter`/`WalReader`、`BlobStore`、`FlockGuard`、不可变分支头与 `blob→replace→dir→wal fsync` 原子持久化序）；
+- **内存态与持久态分离**。`mem.zig` 提供 L0–L4 分配、`SegmentStore`、`RingBuffer`、`BoundedOutput` 和 `CountingAllocator`。WAL、Blob、持久化顺序及进程锁归 `store.zig` 管理。`mem.zig` 另有显式启用的 `ZBIT_TRACE_FILE` 诊断输出，不参与会话恢复。
 - **`ext.zig` 内部两段严格解耦**：`§ 2` 全局横切安全与策略基线（高危项目字段永久锁死与全局 `deny` 优先裁决，在模型推理与工具执行前统一门控）与 `§ 3–5` 扩展运行时（`Hooks`、`SKILL.md`、`commands/`）；
-- HTTP、SSE 分帧、Socket 超时与 WebSocket/UDS 传输集中在 `net.zig`；
+- `net.zig` 封装 HTTP、SSE 分帧、Socket 超时与 `UnixSocketPair`。远程 WebSocket 和常驻 UDS 监听属于后续设计。
 - 原计划拆出的 `search.zig` 合并在 `tools.zig`（作为内部独立分区 `§ 7 搜索与遍历引擎`），因为没有任何其他模块调用搜索功能，合在一起更符合大文件原则；
-- `ext.zig` 作为扩展宿主；`serve.zig` 作为唯一的前端协议与服务端网关（JSON-RPC 2.0 编解码、同进程 `socketpair`/stdio/UDS/WebSocket、客户端连接器与多前端订阅扇出）。`tui.zig` **不直接依赖 `agent.zig`**，统一通过 `serve.Client` 接入，为后续 WebUI/GUI 打好同一套基础。
+- `ext.zig` 作为扩展宿主。`serve.zig` 负责 JSON-RPC 编解码、同进程 socketpair 和 stdio。`tui.zig` 通过 `serve.Client` 接入，不直接依赖 `agent.zig`。
 
 ```mermaid
 flowchart TD
     main["main.zig<br/>入口 / 抢 flock 锁 / 模式分发"] --> tui["tui.zig<br/>libvaxis 客户端"]
-    main --> serve["serve.zig<br/>JSON-RPC 服务端与客户端 / socketpair / stdio / UDS / WS"]
+    main --> serve["serve.zig<br/>JSON-RPC 服务端与客户端 / socketpair / stdio"]
     main --> store["store.zig<br/>WAL / Blob / CRC32 / flock 持久化账本"]
     tui --> serve
-    serve --> agent["agent.zig<br/>核心状态机 / 子代理调度 / 队列 / 上下文 / 分叉控制"]
+    serve --> agent["agent.zig<br/>核心状态机 / 会话管理 / 队列 / 上下文 / 分叉控制"]
     serve --> store
     serve --> net
     serve --> mem
@@ -85,14 +85,14 @@ flowchart TD
 |---|---|---|
 | `mem.zig` | 纯 RAM 分层分配器（L0–L4）、只追加段存储、`BoundedOutput` 内存缓冲、固定环形缓冲、计数分配器（供测试用） | 磁盘持久化、`fsync`、`flock`、任何业务语义 |
 | `store.zig` | `FlockGuard` 跨进程独占写锁、`WalWriter`/`WalReader`（规范 IR + CRC32 + Group-Commit + `torn_tail`/`mid_corrupt` 判定）、`BlobStore`、工作区会话索引、不可变分支头与 `blob→replace→dir→wal fsync` 原子落盘 | 内存分配策略、Agent 调度状态机、网络协议 |
-| `net.zig` | 封装 `std.http.Client`/TLS/分块流、`SO_RCVTIMEO` 超时、HTTP 解帧、SSE 状态机（LF/CRLF/CR、多行 `data:`）、Linux `AF_UNIX` `socketpair`、stdio JSON 管道帧 | 任何业务/协议语义 |
+| `net.zig` | 封装 `std.http.Client`/TLS/分块流、`SO_RCVTIMEO` 超时、HTTP 解帧、SSE 状态机（LF/CRLF/CR、多行 `data:`）、`AF_UNIX` `socketpair` | 任何业务/协议语义 |
 | `llm.zig` | 3 层解耦（HTTP 请求体/SSE 解帧/Chat chunk 汇总）、`SendPart` 组装与附件流式编码、Basalt/OpenAI 字段适配、动态 `/v1/models` 查询、断流退避重试、usage/缓存统计 | 消息历史、工具执行、扩展 |
-| `ext.zig` | `§ 2` 全局信任基线裁判与高危锁死（横切推理与工具）；`§ 3–5` 两级配置合并与溯源、`SKILL.md` / `agents` / `commands`、同步 `modify` 与异步通知钩子、`ExternalHandle`、MCP 多版本适配器（`2026-07-28` & `2025-11-25`） | 工具执行调度、上下文、渲染 |
+| `ext.zig` | 全局策略与字段锁、配置合并与来源追踪、技能、角色、命令、规则钩子和本地 MCP 客户端 | 工具执行调度、上下文、渲染 |
 | `tools.zig` | 工具表/schema、权限与效果模型、调度器、防二进制/SIGBUS 的分块 `read`、带 `file_read_state` 防脏写与快照的 `edit`/`write`、`find`/`grep`（`rg` 基线 + SIMD 字面量快路径）、`bash`+`job`、`todo`、`JobManager`（`pgid=0` + `/proc` CPU 采样）、保护钩子 | 上下文、HTTP、WAL 底层格式 |
 | `agent.zig` | 非阻塞单写入者 Session Actor（`Io.Group.concurrent` + 可唤醒命令/完成队列）、`Turn/Step/Attempt` 编排与重试、`LoopGuard` 与 Guardrail 续跑卡、`outcome_unknown` 阻塞控制、不可变分支 `rewind`、两阶段 Pruning/Compaction、`/context` 统计（物理持久化委托给 `store.zig`） | 渲染、协议细节、磁盘 `fsync` 细节 |
-| `tui.zig` | `libvaxis` 渲染、ANSI/CSI/OSC 净化过滤、增量流式 Markdown（行内样式与表格）+ `VisualRowCache` + `StreamPacer`、对称折叠聚合头、统一贴底交互面板、OSC 8 链接打开 | Agent 逻辑、连接管理、JSON-RPC 底层传输 |
-| `serve.zig` | JSON-RPC 2.0 编解码（16 MiB 动态读缓冲）、`UnixSocketPair`/stdio/UDS/WebSocket、原子 `snapshot_at_seq=H` 与 `catching_up` 扇出、RBAC 权限与 `client_op_id` 幂等、TLS 与令牌认证 | Agent 业务逻辑、渲染 |
-| `main.zig` | `std.process.Init` 入口、先握手/信任确认后冻结配置、CLI 分层命令分发、抢占 `store.FlockGuard` 并装配运行时 | 其他所有事情 |
+| `tui.zig` | `libvaxis` 渲染、ANSI/CSI/OSC 净化过滤、增量流式 Markdown（行内样式与表格）+ `VisualRowCache` + `StreamPacer`、对称折叠聚合头、居中模态面板和输入补全、OSC 8 链接打开 | Agent 逻辑、连接管理、JSON-RPC 底层传输 |
+| `serve.zig` | JSON-RPC 编解码、`UnixSocketPair`、stdio、订阅快照与追赶、角色校验和 `client_op_id` 幂等 | Agent 业务逻辑、渲染 |
+| `main.zig` | `std.process.Init` 入口、CLI 分层命令分发、配置加载与策略校验、抢占 `store.FlockGuard` 并装配运行时 | 其他所有事情 |
 
 每个文件内部采用统一的分区格式：
 
@@ -418,6 +418,8 @@ pub const SegmentStore = struct {
 
 ### 3.6 扩展体系：边界、机制与性能
 
+> 下文包含插件和 MCP 的目标方案。主线已接入本地客户端和规则钩子。协议版本与工具调用的当前边界见 [功能清单](CAPABILITIES.md) 和 [MCP 专项设计](SANDBOX_MCP_DESIGN.md)。
+
 #### 判定原则
 
 一项能力满足下面任一条件，就**必须内置**：
@@ -647,6 +649,8 @@ flowchart LR
 
 ### 3.8 多入口架构：核心与前端分离
 
+> 主线提供同进程 TUI、无头运行和 stdio RPC。下文中的常驻监听、多客户端挂载、远程传输和 ACP 均为目标架构。
+
 主流产品的做法：Codex 有 app-server，用 JSON-RPC 承载有状态的线程；OpenCode 的 TUI 是自己 server 的一个客户端；Zed 推动的 ACP（Agent Client Protocol）在 stdio 上跑 JSON-RPC 2.0，让编辑器可以接入任意 Agent。zbit 采用同样的分层。
 
 #### 原则
@@ -654,7 +658,7 @@ flowchart LR
 1. **单写入者非阻塞 Actor 核心**：`Session` 仅由唯一状态写入者协程驱动（通过 `std.Io.Group.concurrent` 并发接收可唤醒命令队列与工具/I/O 完成事件）。`streamChat()`、外部 hook 与审批等待期间**绝不持会话锁阻塞**，`approval/respond`、`question/respond` 与 `turn/interrupt` 随时可唤醒并打断当前等待。
 2. **所有入口 100% 统一走 `serve`**：JSON-RPC 2.0 是唯一的交互边界：
    - 默认 `zbit` 使用 `UnixSocketPair`（Linux `AF_UNIX`, `SOCK.STREAM | SOCK.CLOEXEC`），单进程退出即清理，无端口/文件残留；
-   - `zbit attach` / 后台服务切换为 UDS 或 WebSocket，业务代码一字不改；子进程默认不继承 RPC 的 stdin/stdout（仅显式允许的管道除外）。
+   - 规划的 `zbit session attach` 与后台服务使用 UDS 或 WebSocket，业务代码一字不改；子进程默认不继承 RPC 的 stdin/stdout（仅显式允许的管道除外）。
 3. **审批事件广播 + RBAC 鉴权 + 幂等**：不向多个连接发会冲突的 JSON-RPC 请求，而是统一广播 `approval_required` / `question_required` 通知（绑定 `branch`、`step`、`tool`、`args_sha256`、`deadline` 与持久化 ID）；仅具备 `approver` / `admin` 角色的客户端可发送幂等 `approval/respond`（`observer` 只读观察者无审批权）。解决、超时或撤销原子生效一次并广播 `approval_resolved`。`plugin_id` 等扩展状态命名空间由宿主注入，不信任客户端自报。
 4. **前端写请求幂等与终端净化**：`turn/send`、`turn/inject`、`session/state_set`、`session/fork` 等写请求携带 `client_op_id` 处理“服务端已接受但响应丢失”；TUI 渲染工具输出与模型文本时必须过滤非安全 ANSI/CSI/OSC 控制序列；WebUI 为 `ui://` 定义隔离 origin 与最小宿主接口。
 
@@ -686,8 +690,8 @@ flowchart LR
 
 | 方向 | 方法 / 通知 |
 |---|---|
-| 前端 → 核心（请求） | `initialize`、`session/new\|list\|resume\|catch_up\|compact\|rewind\|close`、`turn/send`（`client_op_id`, `[]ContentPart`）、`turn/inject`（`client_op_id`, `steer`/`follow_up` FIFO）、`turn/interrupt`、`approval/respond`（兼容 `approval/resolve`，幂等 `approval_id`）、`question/respond`、`session/state_get\|set`、`config/get\|set\|explain`、`provider/get\|list\|probe\|set\|upsert\|select\|remove`、`models/list\|refresh`、`model/select`、`jobs/list\|kill`、`ext/list\|reload`、`workspace/files`、`outcome/reconcile`、`session/subscribe`（`from_seq`）；阶段 2 增加 `session/fork` |
-| 核心 → 前端（通知） | `event`：统一事件流（`seq`、`attempt_id`），含 text/reasoning 增量、`attempt_discarded`、tool 开始/`tool_progress`/结束、`approval_required`/`approval_resolved`、`question_required`/`question_resolved`、`turn_stats`、`cache_regression`、`context_overflow`、subagent/ext 状态、`ui_resource`、`done` |
+| 前端 → 核心（请求） | `initialize`、`session/new\|list\|resume\|messages\|turns\|catch_up\|compact\|context_stats\|rewind\|close`、`turn/send`（`client_op_id`, `[]ContentPart`）、`turn/inject`（`client_op_id`, `steer`/`follow_up` FIFO）、`turn/interrupt`、`approval/respond`（兼容 `approval/resolve`，幂等 `approval_id`）、`question/respond`、`session/state_get\|state_set`、`config/get\|set\|explain`、`provider/get\|list\|probe\|set\|upsert\|select\|remove`、`models/list\|refresh`、`model/select`、`jobs/list\|kill`、`ext/list\|reload`、`mcp/status\|list`、`workspace/files`、`attachment/import\|preview`、`outcome/reconcile`、`session/subscribe`（`from_seq`）；阶段 2 增加 `session/fork` |
+| 核心 → 前端（通知） | `event` 包含 `seq`、`branch_generation` 和事件数据。已实现 `text_delta`、`reasoning_delta`、`attempt_discarded`、`tool_start`、`tool_end`、`todo_updated`、`approval_required`、`approval_resolved`、`question_required`、`turn_stats`、`cache_regression`、`context_overflow`、`done`。子代理事件与 `ui_resource` 仍属规划。 |
 
 **原子快照切点与持续 `catching_up`（V3-Model 3）**：每个会话事件带单调递增 `seq`。重连时 `session/subscribe {from_seq}` 在同一个会话状态锁内原子取得 **`{ snapshot_at_seq: H, current_state, pending_approvals }`** 并登记从 `H+1` 起的新事件订阅。客户端先校验游标并用 `H` 快照同步待决审批；若 `from_seq < H`，进入 **`catching_up` 分页追赶态**（受队列上限 `Q` 约束），**必须连续分页追平到当前最新 `seq` 才允许切回 `online`**，绝不会滞留在 `seq < core_seq` 却被标为 `online` 从而永久漏掉尾事件。
 
@@ -742,7 +746,7 @@ flowchart LR
 | **Worktree 并发隔离** | `Session` 与子代理支持传入独立的 `cwd`；提供 `pre_subagent` / `post_subagent` 钩子点 | 具体的 `git worktree add/remove`、`jj` 或 `overlayfs` 隔离与自动合并策略（阶段 2 插件） |
 | **跨会话 Auto Memory** | 薄只读索引槽 `L0-B.7 <memory_index>`（`MEMORY.md`，硬上限 `150 行 / 16 KB`，会话首轮冻结保 KV）+ `session_start` / `turn_end` / `pre_compact` / `session_end` 钩子 + 上下文文件追加接口 | 离线提炼沉淀、主题分类、多仓库向量/图谱重检索与 `/memory` 管理（分别由 Hook/Skill 与外置 MCP 实现，检索结果一律写入 L1 尾部，严禁回写或膨胀 L0） |
 | **LSP（符号跳转/诊断）** | 无内置代码（只复用通用 `Backend.external`） | 通过 `ext.zig` 接入标准 LSP-to-MCP 桥（如 `zls`、`pyright`） |
-| **后台会话与接管** | 多会话并发底座 + Durable WAL + `serve.zig` 的 `from_seq` 断线重连（天然支持切后台与 `zbit attach`） | 自动 commit / 推 PR 等特定工作流（纯 Skill / Hook） |
+| **后台会话与接管** | 多会话并发底座 + Durable WAL + `serve.zig` 的 `from_seq` 断线重连（为切后台与 `zbit session attach` 提供基础） | 自动 commit / 推 PR 等特定工作流（纯 Skill / Hook） |
 | **运行时控制** | `/context`（L1 字节与 `cached_tokens` 只有内核知道）；配置字段 `reasoning_effort`（透传给请求体） | 无 |
 
 ---
@@ -755,8 +759,8 @@ flowchart LR
 
 | 层级 | 命令语法 | 对应模块 | 阶段 | 职责边界 |
 |---|---|---|---|---|
-| **Tier 0**<br>*(默认执行动词)* | `zbit [PROMPT]` | `main`→`tui`+`serve` | 阶段 1 | 启动同进程 `UnixSocketPair` 交互式 TUI；传 `PROMPT` 直接开跑；`-c/--continue` 续跑最近会话，`--resume <ID>` 恢复指定分支，`--fork` 递增 `branch_generation` |
-| **Tier 0**<br>*(无头执行动词)* | `zbit run [PROMPT \| -]`<br>*(快捷简写：`zbit -p "..."`)* | `main`→`serve` | 阶段 1 | **无头自动化唯一入口**：原生支持 `stdin` 管道、CI 防失控护栏、与 `--resume <ID>` 组合续跑，以及 `--json` JSONL 事件流 |
+| **Tier 0**<br>*(默认执行动词)* | `zbit [PROMPT]` | `main`→`tui`+`serve` | 阶段 1 | 同进程 `UnixSocketPair` TUI。首次未配置端点时引导连接，保留 `PROMPT` 草稿。`-c/--continue` 续跑最近会话，`--resume <ID>` 恢复指定会话。 |
+| **Tier 0**<br>*(无头执行动词)* | `zbit run [PROMPT \| -]`<br>*(快捷简写：`zbit -p "..."`)* | `main`→`serve` | 阶段 1 | **无头运行入口**：原生支持 `stdin` 管道、CI 防失控护栏、与 `--resume <ID>` 组合续跑，以及 `--json` JSONL 事件流 |
 | **Tier 1 资源域 1**<br>*(持久化状态)* | `zbit session [list\|inspect\|resume]` | `store.zig` | 阶段 1/2 | 会话与分支全生命周期管理。阶段 1：`list`（默认）/`inspect`/`resume`（WAL 与 Blob 统一由 `ZBIT_CONFIG_DIR/sessions/<hash>/` 自动派生）；阶段 2：`fork\|attach\|export` |
 | **Tier 1 资源域 2**<br>*(多提供商管理)* | `zbit provider [list\|add\|set\|remove\|default\|test]` | `ext.zig`+`llm.zig` | 阶段 1 | 多 OpenAI 兼容提供商管理；`config.json` 保存 `provider` + `providers` 映射，`credentials.json` (`0600`) 按提供商隔离存储 `api_key` |
 | **Tier 1 资源域 3**<br>*(绑定模型目录)* | `zbit model [list\|use\|refresh]` | `ext.zig`+`llm.zig` | 阶段 1 | 提供商绑定的模型管理；`use <[provider/]model>` 原子切换活动提供商与模型，仅当首段 `/` 前缀命中已注册提供商 ID 时拆分（保留模型名中的 `/` 如 `openai/gpt-6.2-astra`） |
@@ -773,9 +777,9 @@ flowchart LR
 |---|---|---|
 | **模型与推理轴** | `--provider <ID>` / `-m, --model <[provider/]model>` / `--effort <off\|low\|medium\|high\|xhigh>`<br>`--base-url, --endpoint <URL>` / `--api-key <KEY>` | 覆盖目标提供商、模型、Endpoint/凭据与推理深度，不改变权限或沙箱边界 |
 | **审批策略轴** | `--permission-mode <ask\|auto\|full-access>`<br>`--dangerously-bypass-approvals` | 仅控制权限审批档位（见 §10.1；全局 `deny` 永远生效，与物理隔离解耦） |
-| **OS 隔离沙箱轴** | `--sandbox <read-only\|workspace-write\|full>` | 阶段 2 OS 沙箱预留轴（阶段 1 路径/写锁/工具裁剪；阶段 2 接 Landlock/seccomp/bwrap） |
+| **OS 隔离沙箱轴** | `--sandbox <read-only\|workspace-write\|full>`<br>`--sandbox-enforcement <auto\|strict\|off>` | 受限命令通过 Linux Landlock 或 macOS Seatbelt 隔离。可用性检查见 `zbit doctor --json`。 |
 | **预算与工具裁剪轴** | `--max-turns <N>` / `--max-budget-tokens <N>`<br>`--tools <full\|minimal>`（阶段 2 增加 `--allowed-tools <list>`） | 无头 CI 防失控硬上限（默认 200 步检查点）与工具表面静态裁剪 |
-| **全局通用标志** | `-C, --cwd, --cd <PATH>` / `-c, --continue` / `--fork` / `--resume <ID>`<br>`--no-save` / `--json` / `--no-color` / `-v, --version` / `-u, --update` / `-h, --help` | 全命令通用（WAL/Blob 统一由 `ZBIT_CONFIG_DIR/sessions/<hash>/` 自动派生，无 `--wal`/`--blobs` 离散标志） |
+| **常用标志** | `-C, --cwd, --cd <PATH>` / `-c, --continue` / `--resume <ID>`<br>`--no-save` / `--json` / `-v, --version` / `-u, --update` / `-h, --help` | 适用范围见各命令的帮助。WAL 和 Blob 由 `ZBIT_CONFIG_DIR/sessions/<hash>/` 派生。 |
 
 #### 3. 管道纯洁性与标准化退出码
 
@@ -788,7 +792,7 @@ flowchart LR
 | `1` | 通用运行时/上游 HTTP 异常 | 检查 `stderr` 错误细节并按需重试 |
 | `2` | CLI 参数语法或配置校验失败 | 修正命令行标志或配置文件 |
 | `70` | WAL 中段 CRC 损坏停机（`-32009`） | 人工从前序健康点执行 `/rewind` 分叉恢复 |
-| `75` | 会话被同机另一进程 `flock` 锁定（`-32008`） | 退出避免双开写坏日志，或使用 `--fork` |
+| `75` | 会话被同机另一进程 `flock` 锁定（`-32008`） | 等待持锁会话退出，或另启新会话。`--fork` 不提供独立会话副本。 |
 | `77` | 策略或非交互审批拒绝（`-32003`） | 传入 `--permission-mode auto|full-access` 或 `--dangerously-bypass-approvals` |
 | `78` | 存在 `outcome_unknown` 待人工对账（`-32005`） | 核对外部状态后调用 `outcome/reconcile` |
 | `79` | 触发 `--max-turns` 或 `--max-budget-tokens` 预算上限 | 按需调高配额或续跑 |
@@ -798,7 +802,7 @@ flowchart LR
 
 ### 3.12 TUI 交互设计（`libvaxis`）：信息骨架、键位、斜杠命令与现代终端协议
 
-TUI 是 `serve.zig` 的等价客户端之一，采用**全宽单主时间线 + 贴底交互弹窗/面板**布局，把 80–120 列的横向空间最大程度留给流式代码与 diff 阅读，不做拥挤的多栏常驻仪表盘。（注：v12 初版中的顶栏与 `Ctrl+O` 已按后续真实使用打磨移除，详见 §10.6。）
+TUI 通过 `serve.zig` 与会话交互。工作台将设置、审批等需要独立焦点的操作放在居中面板内。`/` 和 `@` 补全沿用原输入框，不移动对话或改变输入焦点。
 
 #### 1. 屏幕空间骨架（当前已演进的简洁布局，80/120 列自适应）
 
@@ -810,35 +814,33 @@ TUI 是 `serve.zig` 的等价客户端之一，采用**全宽单主时间线 + �
 │                                                         [↓ 回到最新 (3 条)]  │ ← 上翻锁视口
 ├──────────────────────────────────────────────────────────────────────────────┤ ← 上下细线分割的无背景输入框
 │ ▸ 队列 · 1  (↑ 管理)                                                         │
-│ > Message zbit…  / cmd · @ ref · Ctrl+P panel                                │ ← 默认闪烁竖线，/ · @ 弹窗贴底紧挨输入框
+│ > Message zbit…                                                              │ ← 默认闪烁竖线，/ · @ 弹窗贴底紧挨输入框
 ├──────────────────────────────────────────────────────────────────────────────┤
-│ qwen-35b · xhigh · ask                 ctx 42.8k/256k (17%) · KV 96% · 491 t/s │ ← 底栏遥测与单行状态槽
+│ ask · qwen-35b · high                            » 491 tok/s  ◔ 17%  ↺ 96%   │ ← 窄屏时模型与指标分行
 └──────────────────────────────────────────────────────────────────────────────┘
 ```
 
 #### 2. 关键交互卡片与输入体验
 
-1. **启动目录信任握手框**：当目录未信任时率先拦截，清晰列出待加载的仓库 MCP/Hooks 与锁定基线；**默认光标停在「拒绝 / 保持只读安全模式」**，防止盲敲回车放行未知仓库。
-2. **统一贴底面板（`Ctrl+P` / 审批与提权卡 / `ask_user_question` 选单卡 / Guardrail 续跑卡）**：所有弹窗均采用**与 `Ctrl+P` 一致的贴底面板**直接覆盖底部输入框（居中/全宽稳定渲染、底栏操作提示与输入框 placeholder 对齐），彻底避免悬浮卡片与焦点的割裂感。
-3. **崩溃/损坏恢复横幅**：遇到 `outcome_unknown`（`-32005`）或 `mid_corrupt`（`-32009`）时直接提供对账与 `/rewind` 分叉引导，无需记忆底层 RPC 方法。
-4. **命令数据专显面板（Command Data Panel · 自动焦点捕获 & 固定高度零抖动）**：执行只读/检查型命令（`/config`、`/context`、`/jobs`、`/status`、`/help`，或按 `Ctrl+P`）时，结果**不污染主对话时间线**且**自动将键盘焦点切入面板**：
-   - 面板主体严格锁定固定高度，底栏快捷提示列位置 across 5 Tabs 稳定对齐，不随切换跳动；
-   - 默认工作台用 `1–5` 切换设置、用量、任务、状态和帮助，`6` 打开时间线高级选项。在设置列表内，`Tab` 和 `Shift+Tab` 移到下一项和上一项。
-   - 在 `/config` 中用 `↑↓` 或 `j/k` 选择，`Enter` 打开子页、选项或文本编辑器。选项列表保留“当前”标记，选好后再按 `Enter` 应用，`Esc` 取消并回到原行。主题和时间线预设支持上下预览。锁定字段保持只读。
-   - `←→` 只用于移动光标、浏览不同回合或文件变更，以及平移宽预览。设置、预览选项和回退范围均使用纵向选择。
+1. **首次启动**。未配置端点时引导用户添加提供商、测试连接并选择模型。项目配置受 §3.7 的字段锁约束。
+2. **模态操作**。`Ctrl+P` 在首页和会话中打开同一设置面板。审批、提问和图片预览也使用居中面板。主题决定前景、面板和遮罩颜色。无色模式下使用边框。关闭后恢复草稿和视口。
+3. **会话恢复**。未确认的工具结果通过 `/reconcile` 对账。`/fork` 或 `/rewind` 打开回退选择，文件恢复先检查冲突。
+4. **设置与检查**。`/config`、`/context`、`/jobs`、`/status`、`/help` 使用独立视图，检查结果不写入对话。
+   - 设置按模型与上下文、外观与动效、输入与通知、权限与扩展分区。`↑↓`、`Tab` 和 `Shift+Tab` 在可选项间移动。
+   - 有左右箭头的字段可用 `←→` 直接切换并保存。`Enter` 打开详细选择或编辑。主题和时间线支持预览，`Enter` 确认，`Esc` 取消并返回原行。
    - **`/jobs` 页**：`↑↓`/`jk` 选作业，`x` 强杀 `-pgid`，`r` 刷新；
    - **只读检查页（`/context`、`/status`、`/help`）**：格式化组件展示（非杂乱纯文本），仅当行数超出面板固定高度时允许 `↑↓`/`jk`/`PgUp`/`PgDn` 平滑滚屏。
    - **单条临时操作提示（Anti-Spam）**：所有模式切换（权限/思考/主题）、复制回执、`Ctrl+C` 清空、队列消费均只刷新单条临时状态槽，绝不向主对话时间线刷屏。
 **新会话首页**
 
-- 默认工作台在空会话中显示居中的五行渐变 `ZBIT` 原字标和输入区。宽度最多 76 列，两侧至少各留 2 列。终端高度不足 10 行时沿用紧凑输入区。输入框使用主题的输入底色和左侧强调线。权限、模型和可用的思考强度与输入内容分行显示。
-- 工作区路径保留末端，启动时读取当前工作区的 Git 分支。非仓库或分离 HEAD 时只显示路径。当前帧的命令和设置快捷键可点击。命令和配置面板保持全宽。首页和对话共用输入文本、滚动位置、光标设置与鼠标定位。
+- 默认工作台在空会话中显示居中的五行渐变 `ZBIT` 原字标和输入区。宽度最多 76 列，两侧至少各留 2 列。终端高度不足 10 行时沿用紧凑输入区。输入框沿用主题背景，以水平线分隔。权限、模型和可用的思考强度与输入内容分行显示。
+- 工作区路径保留末端，启动时读取当前工作区的 Git 分支。非仓库或分离 HEAD 时只显示路径。当前帧的命令和设置快捷键可点击。首页和对话共用输入文本、滚动位置、光标设置与鼠标定位。
 - 发送首条消息后切换为全宽底部输入框，显示本轮指标。新会话首页不展示空指标。
 
 **命令搜索与显示名称**
 
 - 默认工作台在原输入框内键入 `/` 搜索命令，键入 `@` 引用文件或技能。两者共用原输入框正上方的候选列表，底边和输入位置固定，按匹配数显示 1 到 9 行。正在加载、无匹配或读取失败时显示一行说明。首条消息发送前保持居中，进入会话后使用全宽输入框。内置命令、当前会话可用的操作和自定义命令按显示的命令名统一升序排列，区分大小写，采用 ASCII 顺序。按名称、用途或快捷键筛选时保持顺序，默认选中最匹配的命令。
-- ↑↓ 或滚轮选择，单击和 Tab 补全。Enter 打开命令或插入引用。Esc 关闭引用列表时保留草稿。Esc 取消主题或时间线预览，回到原查询。通过 Ctrl+P 进入预览时，取消返回设置。宽屏下可点击标题行的设置、用量、任务、状态和帮助，按 1 到 5 也能切换。单击设置行打开选项，单击选项只选中或预览，Enter 应用。Ctrl+P 后按 6 进入时间线高级选项。
+- ↑↓ 或滚轮选择，单击和 Tab 补全。Enter 打开命令或插入引用。Esc 关闭引用列表时保留草稿。Esc 取消主题或时间线预览，回到原查询。通过 Ctrl+P 进入预览时，取消返回设置。单击设置行打开选项，单击选项只选中或预览，Enter 应用。Ctrl+P 后按 6 进入时间线高级选项。
 - 主题、思考强度和操作权限在工作台中共用本地化名称。中英文切换只改变界面文案，配置值和 `/theme dark` 等命令参数保持兼容。手动输入 `/theme ` 可以继续使用参数补全。
 
 **输入定位和鼠标反馈**
@@ -857,40 +859,39 @@ TUI 是 `serve.zig` 的等价客户端之一，采用**全宽单主时间线 + �
 | 快捷键 | 行为说明 |
 |---|---|
 | `Esc` | 运行中：安全中止当前生成 / 槽位并回收 `-pgid`；弹窗中：取消关闭 |
-| `Esc` `Esc` | 编辑框为空时：一键触发最近会话节点 `/fork`（`session/rewind(turn_idx=0, restore_files=false)`）；非空时清空草稿 |
+| `Esc` `Esc` | 空闲输入框有草稿时清空草稿，无草稿时打开回退面板。 |
 | `Shift + Tab` / `Alt + E` | 循环切换权限模式（`ask`→`auto`→`full-access`）/ 思考层级（`off`..`xhigh`） |
-| `Ctrl + P` | 打开/关闭 5 Tab 专显设置与状态面板（`Config` / `Context` / `Jobs` / `Status` / `Help`） |
+| `Ctrl + P` | 打开或关闭分区设置列表。`a` 定位主题，`t` 预览时间线。 |
 | `↑` / `Ctrl + Q` | 焦点移入待发送队列（`Tab` 切 `↳ follow_up` / `⚡ steer` / `✕ cancel`，`Enter` 拉回主输入框编辑或确认移除） |
 | `Ctrl + A` / `Ctrl + E` / `Ctrl + U` / `Ctrl + K` / `Ctrl + W` | 输入框 Readline 编辑：行首 / 行尾 / 删到行首 / 删到行尾 / 删前词 |
 | `Ctrl + C` | **优先清输入**：输入框非空时直接清空输入；空输入运行中发 `turn/interrupt`；空输入空闲 2s 内连按 2 次退出并恢复 TTY |
 | `Enter` / `Tab` | 空闲时：`Enter` 发送；运行中入队，后端接收前可在队列条随时修改或切换 |
 | `Shift + Enter` / `Alt+Enter` / `Ctrl+J` | 换行 |
-| `Ctrl + T`（及鼠标点击折叠头） | 折叠/展开相邻思考块与工具聚合块 |
+| `Ctrl + T` / `Ctrl + O` | 前者切换轮次折叠模式，后者展开、收起或还原预设。点击折叠头切换单个块。 |
+| `Ctrl + B` / `Ctrl + G` | 切换宽屏侧边栏 / 使用外部编辑器编辑草稿。 |
 | `Ctrl + Y` | 通过 OSC 52 将最新回答或当前选中代码块一键写入系统剪贴板 |
 | `Ctrl + L` | 强制清屏重绘（不丢失当前对话历史） |
 
-> 注：阶段 2 计划快捷键与交互组件包括 `Ctrl+B`（转后台）、`Ctrl+R`（历史模糊搜索）、`Ctrl+G`（外部 `$EDITOR`）、行首 `!cmd`、内置 `/diff` 查看器以及交互式多轮 `/rewind` 选单。
-
-- **当前已实现 16 个斜杠命令（`/` 模糊补全 + 空格触发参数选择器，支持 `idx/total` 指示）**：
-  - **模型与运行态（5）**：`/model`（空格直接弹模型列表）、`/thinking`（兼容 `/effort`）、`/permissions`、`/config`（兼容 `/settings`）、`/theme`。
-  - **会话生命周期（4）**：`/new`（兼容 `/clear`）、`/resume`（弹窗列表左侧显示标题、最右侧显示本地时区更新时间 `YYYY-MM-DD HH:MM`，不显示冗长 ID）、`/fork`（兼容 `/rewind`，当前直接执行 `session/rewind(turn_idx=0, restore_files=false)`）、`/compact [focus]`。
-  - **检查与状态（3）**：`/context`、`/jobs`、`/status`。
-  - **扩展与实用（4）**：`/reload`（触发 `ext/reload` + `ext/list`，增量追加 `<skills_delta>` 至 L1 尾部并刷新 `@` 补全）、`/copy`、`/help`（兼容 `/hotkeys`）、`/quit`（兼容 `/exit`）。
+- **内置命令**。名称和别名以 [`BUILTIN_SLASH_COMMANDS`](../src/tui/composer.zig) 为准。
+  - **模型与运行态**。`/provider`、`/model`、`/thinking`（别名 `/effort`）、`/permissions`、`/config`（`/settings`）、`/theme`、`/timeline`。
+  - **会话**。`/new`（`/clear`）、`/resume`、`/fork`（`/rewind`）、`/compact [focus]`。无参数 `/fork` 打开选择面板，使用 `session/rewind` 回退当前会话。
+  - **检查与状态**。`/context`、`/jobs`、`/status`、`/reconcile`。
+  - **扩展与实用**。`/mcp`、`/reload`、`/copy`、`/help`（`/hotkeys`）、`/quit`（`/exit`）。
   - **阶段 2 延后命令**：`/diff`、`/rename`、`/export`、`/trust`（TUI 交互卡）移至阶段 2，不保留空壳入口。
   - **技能与文件引用**：统一由 **`@`** 触发无前缀技能（`@<name>`）与工作区文件（`@<path>`），支持单键整块原子删除。
 
 #### 4. `libvaxis` 现代终端协议基线与安全护栏
 
 1. **运行时能力探测（无 `terminfo` 依赖）**：启动后执行 `vx.queryTerminal(tty.writer(), .fromSeconds(1))` 探测 **Synchronized Output (`DEC 2026`)**、**Kitty Keyboard**、**Bracketed Paste (`DEC 2004`)** 与 **OSC 52** 支持情况。
-2. **零撕裂渲染与平滑流式节拍**：流式输出通过 `StreamPacer` + `DEC 2026` 原子刷新与 `VisualRowCache` 增量尾行缓存保持丝滑帧率；用户向上翻页查看历史时自动锁视口，且顶部固定提示当前所查看轮次的用户输入上下文。
+2. **流式渲染与节拍**：流式输出通过 `StreamPacer` + `DEC 2026` 原子刷新与 `VisualRowCache` 增量尾行缓存保持丝滑帧率；用户向上翻页查看历史时自动锁视口，且顶部固定提示当前所查看轮次的用户输入上下文。
 3. **剪贴板与多路复用器兼容**：使用 `vx.setClipboard` 发送 OSC 52 支持跨 SSH 复制；对不转发 Kitty 扩展键的终端提供 `Alt+Enter`/`Ctrl+J`/`Esc` 退化键位。
 4. **屏幕模式与鼠标交互**：阶段 1 默认使用全屏 `alt`（`DEC 1049`，`inline` 模式归阶段 2）；`tui.mouse` **默认 `true`** 并与配置/RPC 实时联动（支持滚轮滚动、鼠标点击折叠头、`Cmd/Ctrl + 点击` 默认应用打开 URL/路径；需要终端原生左键拖选时可通过 `tui.mouse = false` 或 `Shift+拖选`）。
-5. **终端防破坏与退出恢复**：所有入屏文本强制经 `sanitizeTerminalText` 剥离危险 CSI/OSC 控制符；`defer vx.deinit` + `tty.deinit` + `SIGINT/SIGTERM/panic` 钩子确保退出 100% 恢复终端状态；支持标准极简黑白 `dark` / `light` 双主题与 `NO_COLOR`。
+5. **终端文本与退出恢复**。显示前过滤控制序列，退出时清理终端状态。通过 [PTY 回归](../test/tui_pty_e2e.py) 验证常规退出和光标恢复。
 6. **列表视口跟随光标（`ListViewport.ensureVisible`）**：按实际渲染单元格行数（计入 CJK 折行）夹紧视口并渲染滚动指示。
 
 #### 5. TUI 设计系统与渲染细节
 
-- **标准黑白双主题 + 代码/特殊区着色**：主背景与文字回归纯净高对比黑白体系（`dark` / `light`），避免在不同终端下因背景色泄漏花哨偏色；代码块、行内代码、diff 增删、折叠状态和错误告警使用语义着色；**所有表面容器捕获内层 SGR 重置并补回外层底色与前景色**，`NO_COLOR=1` 下严格 0 颜色 SGR 码。
+- **配色**。`system` 跟随终端，另有 `dark`、`light`、`tokyonight`、`catppuccin`、`gruvbox`、`nord`。代码、差异、状态和错误使用主题语义色。`NO_COLOR` 控制无色模式。
 - **CJK 宽度与流式完整内联/表格 Markdown**：所有中文/Unicode 截断经 `uucode` 字形簇 + EastAsianWidth 计算；支持代码块语言高亮、嵌套行内格式（如斜体中嵌套行内代码 ``*这是 `test`*``）与 Markdown 表格内部行内元素正确渲染，结合 `VisualRowCache` 实现长对话高速重绘。
 
 ---
@@ -1110,14 +1111,16 @@ sequenceDiagram
 
 ## 五、实施阶段
 
-### 阶段 1 精确支持矩阵（已实现范围）
+### 主线支持矩阵
 
-| 维度 | 阶段 1 真实可运行交付（端到端验收） | 仅合同/骨架（阶段 2 实现与联调） |
+| 维度 | 已有入口与组件 | 待接入或扩展 |
 |---|---|---|
 | **CLI 与入口** | Tier 0：`zbit [PROMPT]`（同进程 `UnixSocketPair` TUI）、`zbit run [PROMPT\|-]` / `-p --json --no-save`；Tier 1：`zbit provider [list\|add\|set\|remove\|default\|test]`、`zbit model [list\|use\|refresh]`、`zbit session [list\|inspect\|resume]`、`zbit config [show\|get\|set\|unset\|list\|explain\|path]`、`zbit ext [list\|inspect\|reload]`、`zbit rpc`、`zbit doctor`、`zbit version` (`-v`)、`zbit update [TAG]` (`-u`)、正交标志与退出码表 | `zbit session fork\|attach\|export`、`zbit config profile`、`zbit auth token`、`zbit ext plugin`、`zbit daemon serve\|acp`、`zbit completion`、`--allowed-tools`、`--profile` |
-| **内置工具** | 完整档：`read`、`write`、`edit`、`grep`、`find`、`bash`、`job`、`todo`、`ask_user_question`；`--tools minimal` 档：`bash` + `job`（`skill` 改由 `@` 与 `read` 承担） | `task`（子代理工具）、`mcp_search`、`mcp_call` |
-| **RPC 与事件** | `initialize`、`session/new\|list\|resume\|catch_up\|compact\|rewind\|close`、`turn/send`、`turn/inject`、`turn/interrupt`、`approval/respond`、`question/respond`、`session/state_get\|set`、`config/get\|set\|explain`、`provider/get\|list\|probe\|set\|upsert\|select\|remove`、`models/list\|refresh`、`model/select`、`jobs/list\|kill`、`ext/list\|reload`、`workspace/files`、`outcome/reconcile`、`session/subscribe`；事件：`text_delta`、`reasoning_delta`、`attempt_discarded`、`tool_start\|progress\|end`、`approval_required\|resolved`、`question_required\|resolved`、`turn_stats`、`cache_regression`、`context_overflow`、`done` | `session/fork`、`ui_resource`（MCP Apps）、多客户端 RBAC 令牌鉴权与 `catching_up` 远程重连扇出 |
-| **扩展与上下文** | 两级配置合并与项目高危锁、`AGENTS.md`、薄只读 `MEMORY.md` 索引槽（`L0-B.7`）、`SKILL.md` 按需加载（`@` / `/reload` `<skills_delta>`）、`rule` 类钩子、防脏写 `file_read_state`、轻量 `edit`/`write` 快照与两阶段 Pruning→三模板 9 段 `/compact [focus]` + 压后重注 | `command`/`mcp` 钩子、MCP 客户端、插件包、`rewindToTurn` 跨钩子扩展恢复 |
+| **工具** | 完整档提供 `read`、`write`、`edit`、`grep`、`find`、`bash`、`job`、`todo`、`ask_user_question`。会话冻结前登记 `mcp_search`、`mcp_call`，实际使用需启用 MCP。`--tools minimal` 仅保留 `bash` 和 `job`。 | 子代理 `task`、`send_input`、`wait_agent` |
+| **RPC 与事件** | 本地会话、消息分页、上下文、回退、对账、审批、提问、后台任务、提供商、MCP 状态及附件。完整方法与事件以 [`RPC_METHOD_MAP`](../src/serve.zig) 和 [`EventPayload`](../src/agent.zig) 为准。 | 子会话路由与恢复、`session/fork`、MCP Apps、多客户端远程鉴权与重连 |
+| **扩展与上下文** | 两级配置与字段锁、`AGENTS.md`、只读 `MEMORY.md` 索引、技能、命令、规则钩子、`agents/*.md` 角色定义、观测裁剪、`/compact` 与文件快照 | `command` 和 `mcp` 钩子、插件包、外部文件恢复钩子 |
+
+详见 [主线功能与回归依据](CAPABILITIES.md)。
 
 ### 阶段 1 实施路线图（已完成）
 
@@ -1134,9 +1137,11 @@ sequenceDiagram
 | 8 | `serve.zig`（JSON-RPC 服务端/客户端、16 MiB 行缓冲、无头 JSONL、`zbit rpc`、`UnixSocketPair`）+ `main.zig` + `tui.zig`（`libvaxis` 全流程交互） |
 | 9 | [bench/mock.zig](../bench/mock.zig)、全量 DST（[test/dst_suite.zig](../test/dst_suite.zig)）、Golden Traces（[test/golden_suite.zig](../test/golden_suite.zig)）、PTY 真实终端测试（[test/tui_pty_e2e.py](../test/tui_pty_e2e.py)）、微基准与 `fx` 对比（[bench/FX_COMPARISON.md](../bench/FX_COMPARISON.md)） |
 
-### 阶段 2（待另行审批启动）
+### 阶段 2 分项交付
 
-流式边 decode 边投机提前分发实现（阶段 2 消融实验对照）、不可变分支外部 VCS/hook 文件恢复扩展、`reasoning_effort` 动态切换、Landlock/seccomp/bwrap 沙箱、`task` 子代理运行时（含独立 `cwd` 与 `pre/post_subagent` 钩子）与 `agents/*.md`、全局并发信号量（Basalt 8 路）、MCP 多版本客户端（`2026-07-28` & `2025-11-25`、`ExternalHandle` 暂停/恢复、工具清单缓存、`direct`/`indirect` 暴露、sampling 与 `ui://` 事件透传）、插件包（`zbit-plugin.json`、`zbit ext plugin enable/disable`）、`command` 与 `mcp` 两类钩子、持久 shell、可编辑 transcript 策略、`zbit daemon serve`（UDS + WebSocket 远程强制 TLS 与多令牌 RBAC + `catching_up` 扇出）、`zbit session attach`、`zbit daemon acp`、TUI 扩展能力（`inline` 屏幕模式、内置 `/diff`、`/rename`、`/export`、`/trust`、交互式 `/fork` 选单、`Ctrl+B/R/G`、`!cmd`）。
+1. **命令隔离和 MCP 已有可用子集**。Linux Landlock、macOS Seatbelt 和本地 MCP 客户端已接入。协议升级、sampling、Apps、插件包与新钩子类型仍属扩展目标，见 [沙箱与 MCP 设计](SANDBOX_MCP_DESIGN.md)。
+2. **子代理已具备前置组件**。角色发现、会话所有权、工作目录、预算与中断机制已实现。后续依次核对委派工具与日志、跨会话交互与崩溃恢复、TUI 联合验收。详见 [子代理设计](SUBAGENT_DESIGN.md) §6–7。
+3. **多端与其他规划**。常驻 `daemon serve`、`session attach`、远程 TLS 与多令牌鉴权、ACP、持久 shell、外部文件恢复钩子、可编辑 transcript、inline 终端模式及投机分发实验仍属规划。思考层级切换、时间线预览和交互式回退已在 TUI 提供。
 
 ---
 
@@ -1144,35 +1149,43 @@ sequenceDiagram
 
 ```
 apps/zbit/
-├── build.zig            # 目标: check-arch, run, mock, bench, bench-suite, test, test-e2e, test-dst, test-golden, test-pty, test-all；默认 Debug（发布传 -Doptimize=ReleaseFast）
+├── build.zig            # 目标: check-arch, run, mock, bench, bench-suite, test, test-e2e, test-dst, test-golden, test-pty, test-sandbox, test-all；默认 Debug（发布传 -Doptimize=ReleaseFast）
 ├── build.zig.zon        # 固定 Zig 0.17.1、libvaxis v0.6.0 与 uucode hash
-├── check_arch.zig       # AST 级机械架构门禁：std.zig.Ast @import 单向图、pub 边界、禁用 API 与 src/ 递归覆盖（19 模块）
+├── check_arch.zig       # AST 级机械架构门禁：std.zig.Ast @import 单向图、pub 边界、禁用 API 与 src/ 递归覆盖（24 模块）
 ├── AGENTS.md            # 本地工程约束、禁忌清单与门禁命令
 ├── README.md            # 项目概览与构建命令
 ├── docs/
-│   └── DESIGN.md        # 本文档：权威架构设计、契约与演进 ADR
+│   ├── DESIGN.md        # 架构基线、目标协议与演进 ADR
+│   ├── CAPABILITIES.md  # 主线入口、边界和回归依据
+│   ├── SANDBOX_MCP_DESIGN.md
+│   └── SUBAGENT_DESIGN.md
 ├── src/
 │   ├── mem.zig          # L0–L4 纯 RAM 分配器与 1MB SegmentStore
 │   ├── store.zig        # FlockGuard、BlobStore、CRC32 WAL、Group-Commit、会话列表
 │   ├── net.zig          # HTTP Client 封装、Socket 超时、UnixSocketPair、SseScanner
 │   ├── llm.zig          # OpenAI Chat Completions 客户端、动态模型列表、退避重试
 │   ├── tools.zig        # Registry、JobManager (pgid=0)、Scheduler、9 内置工具与搜索引擎
-│   ├── ext.zig          # 信任门控、两级白名单配置合并、PermissionMode、Skills/Rules
-│   ├── agent.zig        # 单写入者 Session Actor、WAL 状态机、Compaction、LoopGuard
+│   ├── ext.zig          # 配置与字段锁、Skills/Rules、角色定义、MCP 客户端
+│   ├── agent.zig        # 会话生命周期、单写入者 Actor、WAL 状态机、压缩与工具分发
 │   ├── serve.zig        # JSON-RPC 2.0 服务端/客户端（socketpair / stdio / headless）
 │   ├── tui.zig          # libvaxis 客户端统一门面（§ 1 公共重导出 + 主事件循环）
 │   ├── tui/             # TUI 无环子模块（禁止被外部直接 @import）
 │   │   ├── theme.zig / markdown.zig / composer.zig / state.zig
+│   │   ├── chrome_data.zig / chrome.zig / chrome_tests.zig / sidebar.zig / diff.zig
 │   │   ├── rpc.zig / layout.zig / input.zig / render.zig / tests.zig
 │   └── main.zig         # CLI 入口、正交命令树分发与握手顺序编排
 ├── test/
+│   ├── ACCEPTANCE.md    # 跨模块验收矩阵
 │   ├── dst_suite.zig    # 跨模块确定性仿真测试
 │   ├── golden_suite.zig # 版本化 Golden Traces 与负控金丝雀回归
 │   ├── e2e_tracer.zig   # Tracer Bullet 端到端闭环验证
 │   ├── tui_pty_e2e.py   # 真实 PTY 终端布局/交互/重绘回归
+│   ├── sandbox_e2e.py   # 操作系统沙箱验收
+│   ├── mcp_fake_server.py
 │   ├── fixtures/ext/    # 示例 skills/agents/commands/hooks.json
 │   └── golden/          # 固化 Basalt 抓包与边界样本
 └── bench/
+    ├── README.md        # 性能基线和长期稳定性测量
     ├── mock.zig         # 本地模拟 OpenAI SSE 服务器
     ├── bench.zig        # 分口径微基准（CPU、墙时、fsync、RSS、Arena 高水位）
     ├── run_benchmarks.py / compare_fx.py
@@ -1207,6 +1220,7 @@ cd /home/l/AI/apps/zbit
 /home/l/.local/bin/zig build test-golden -Doptimize=Debug # Golden Traces 与负控金丝雀
 /home/l/.local/bin/zig build test-e2e -Doptimize=Debug    # 端到端 mock 服务器闭环
 /home/l/.local/bin/zig build test-pty                     # 真实 PTY TUI 回归
+/home/l/.local/bin/zig build test-sandbox                 # 当前宿主平台的沙箱回归
 /home/l/.local/bin/zig build test-all -Doptimize=Debug    # 上述全部测试组合
 /home/l/.local/bin/zig build -Doptimize=ReleaseFast       # 生产构建
 ```
@@ -1216,13 +1230,13 @@ cd /home/l/AI/apps/zbit
 - **Compaction Probe Eval（`test/golden/compaction_probes/`）**：离线回放长轨迹并执行连续压缩，量化验证长会话记忆保真度：① 初始全局红线召回；② 中途用户改口/推翻方案遵从；③ 精确文件路径/符号/报错码无失真保留；④ `Dead Ends` 不再复犯；⑤ `Next Steps` 严格锚定最新用户原话。
 - **负控金丝雀测试**：故意注入已知违例场景（如 SSE 热循环故意分配 1 字节、未信任项目试图覆盖 `endpoint`、双进程并发 `--resume` 争抢分支、压缩返回 `finish_reason == "length"` 必须回滚、`<analysis>` 草稿必须被剥离），验证门禁与测试必定报错。
 
-**第一批优先实现的 4 条跨模块 DST 轨迹**：
+**已纳入 [DST](../test/dst_suite.zig) 的 4 条跨模块轨迹**：
 1. 两个 `--resume` 进程竞争恢复同一会话分支（验证 `flock` 互斥与 `outcome_unknown` 阻塞）；
 2. 派发屏障 `fsync(tool_dispatched)` 成功后，分别在物理启动前和启动后立刻崩溃；
 3. 后序只读调用 `slot 1` 先闭合、随后流被 `length` 截断且旧 worker 迟到完成；
 4. 客户端落后超过队列容量 `Q`、审批在快照与追赶交界期间解决、此后核心停止产生新事件（验证 `catching_up` 追平并拿到完整终态）。
 
-微基准目标与**可复现测量口径**（实测见 [bench/BASELINE_REPORT.md](../bench/BASELINE_REPORT.md) 与 [bench/FX_COMPARISON.md](../bench/FX_COMPARISON.md)）：
+下表是性能目标。测量方法见 [基准说明](../bench/README.md)。[历史基线](../bench/BASELINE_REPORT.md) 和 [fx 对比](../bench/FX_COMPARISON.md) 只代表对应样本。
 - 明确标注上下文口径（256K tokens、固定消息数、纯文本与附件分布、文件系统类型）、是否包含 `fsync`、样本分位数（p50/p95/p99）；
 - **分别报告** CPU 时间、框架墙时、持久化 `fsync` 等待、RSS 峰值、逻辑有效字节与 Arena `retain_with_limit` 保留容量。
 
@@ -1270,7 +1284,7 @@ cd /home/l/AI/apps/zbit
 ## 十、v12 之后的已确认架构演进（ADR）与当前实现状态
 
 > [!IMPORTANT]
-> 本节记录阶段 1 真实实施与用户多轮打磨中拍板确认的架构变更。**未改变任何一条核心不变量**（10 文件单向 DAG、L0–L4 内存模型、Durable WAL + `flock`、L0 前缀锁、`tui -> serve -> agent` 协议隔离），同时以下演进为当前代码仓库的现行规范。
+> ADR 按演进顺序保留当时的决定，包括后来被替换的界面和实现。现行架构约束见 [AGENTS.md](../AGENTS.md)，主线交付边界见 [功能清单](CAPABILITIES.md)。核心保持单向依赖、L0–L4 内存分层、WAL 与 `flock`、L0 前缀锁及 `tui → serve → agent` 协议隔离。
 
 ### 10.1 ADR-1：权限模型收敛为单一 `PermissionMode` 三档（`src/ext.zig`）
 - **变更**：放弃早期多轴/四态组合（`accept_edits` / `plan` 等），按主流 Agent 实践收敛为单一 `permission_mode`（`PermissionMode = enum { ask, auto, full_access }`）：
@@ -1299,11 +1313,11 @@ cd /home/l/AI/apps/zbit
   2. 引入纯函数多信号 `LoopGuard`（检测：**忽略噪声输出的相同参数重复调用** [提示 3 / 拦截 5]、**2 步与 3 步交替死循环周期**、**连续全错步数** [提示 4 / 拦截 6]），有效产出时清零计数。
   3. 交互模式下触发 `doom_loop`、`budget_limit` 或 `step_checkpoint` 不直接硬报错终止，而是通过统一审批卡机制弹出 **Guardrail 续跑卡**，允许用户选择继续、注入 `<user_steer>` 纠偏或安全中止；无头模式仍严格遵守退出码 `79`。
 
-### 10.6 ADR-6：TUI 极简化骨架、统一贴底面板与提前落地的阶段 2 体验（`src/tui.zig`）
+### 10.6 ADR-6：TUI 早期骨架与交互卡片（历史布局）
 - **骨架收紧**：移除顶栏状态条（释放首行空间）、移除输入框背景改为上下细分割线、去掉多余说明噪声、使用可配置的输入光标。`/model` / `/thinking` / `/permissions` / `/resume` 空格直接触发选项列表，支持首尾循环与右上角 `idx/total` 计数；`/resume` 隐藏内部 UUID，左侧展示标题、最右侧以本地时区展示更新时间。
 - **提前落地的阶段 2 能力**：
   - **完整交互式 `ask_user_question` 工具与选单面板**（支持单选、多选与 `Other` 自由输入）；
-  - **统一贴底弹窗设计**：审批/提权卡、Guardrail 卡、`ask_user_question` 卡全部采用与 `Ctrl+P` 相同的贴底面板（直接覆盖输入框、固定稳定页脚）；
+  - **面板位置演进**。早期面板贴底覆盖输入框。当前工作台将模态操作居中，补全列表靠近输入框，详见 §3.12。
   - **流式 Markdown 引擎与视觉优化**：支持嵌套行内语法与表格内联解析、60fps `StreamPacer` 平滑吐字节拍、`VisualRowCache` 增量尾行缓存、相邻思考/工具块对称折叠聚合头（`bash (cmd)` / `read (relpath)`、`Ctrl+T` 与鼠标点击切换）、滚动视口顶部固定锚定当前轮用户输入，以及 OSC 8 / 鼠标修饰点击默认应用打开路径与链接。
 
 ### 10.7 当前交付状态与已登记技术债
@@ -1311,8 +1325,10 @@ cd /home/l/AI/apps/zbit
 | 模块 / 领域 | 当前状态 | 说明与引用 |
 |---|---|---|
 | **架构门禁与阶段 1 全集** | ✅ **已交付并验证（v0.4.0）** | `zig build check-arch`（24 模块）、`zig build test-all`（含单元、DST、Golden、E2E、PTY）、`v0.4.0` 存储并发修复/单次重放/`sessions_index.json`/分页加载及 `ZBIT_TRACE_FILE` 已合入 `main`；基准对比见 [bench/BASELINE_REPORT.md](../bench/BASELINE_REPORT.md)、[bench/FX_COMPARISON.md](../bench/FX_COMPARISON.md) |
-| **阶段 2 扩展与远程能力** | 📝 **子代理 / OS 沙箱 / MCP 设计定稿，待实施** | `task` 子代理（ADR-11 ~ ADR-20，见 [docs/SUBAGENT_DESIGN.md](SUBAGENT_DESIGN.md)）与跨平台 OS 沙箱 / MCP 客户端 Phase 2A（ADR-21 ~ ADR-30，见 [docs/SANDBOX_MCP_DESIGN.md](SANDBOX_MCP_DESIGN.md)）均已完成架构定稿；实施与 `daemon serve` 强制 TLS-WS + 多令牌 RBAC、`daemon acp`、`session fork/attach/export`、插件包、流式投机提前分发消融实验待启动 |
-| **技术债 TD-1：`tui.zig` 体量膨胀** | ✅ **已解决（Wave 3，`22747da`）** | [tui.zig](../src/tui.zig) 已瘦身为 `473` 行单一对外门面，内部拆分为 `src/tui/*.zig` 9 个无环子模块（`theme`/`markdown`/`composer`/`state`/`rpc`/`layout`/`input`/`render`/`tests`），并由 AST 级 `check_arch.zig` 机械强制门面边界 |
+| **阶段 2 命令隔离与 MCP** | 已交付基础能力 | 受限命令隔离、可信 MCP 注册表、本地发现与调用。协议范围与后续目标见第五节。 |
+| **阶段 2 子代理** | 部分实现 | 角色与会话基础已落地。运行时委派、会话树恢复和界面需联合验收。 |
+| **阶段 2 多端与扩展** | 规划 | 常驻宿主、远程接入、ACP、插件及独立会话分叉。 |
+| **技术债 TD-1：`tui.zig` 体量膨胀** | 已拆分 | [TUI 门面](../src/tui.zig) 与 14 个内部模块的边界由 [架构门禁](../check_arch.zig) 检查。 |
 | **技术债 TD-2：请求体零拷贝直写** | 📝 **已登记（按 §8 缓解策略延期）** | `src/llm.zig:assembleRequestJson` 目前在 L2 turn arena 组装完整 JSON body（每轮 `retain_with_limit` 回收），尚未实现由 `SegmentStore` 切片直接 `writev`/`iovec` 分段写出到 HTTP socket；实测阶段框架 CPU 开销已满足目标，列为后续极端大上下文优化项 |
 
 ### 10.8 ADR-7：统一存储派生、清理空壳命令与鼠标配置联动（`src/main.zig` + `src/agent.zig` + `src/serve.zig` + `src/tui.zig`）
@@ -1322,7 +1338,7 @@ cd /home/l/AI/apps/zbit
   - 交互式 TUI、持久化无头 `run`、`rpc` 与 `resumeFromLog` 均统一从 `{ZBIT_CONFIG_DIR}/sessions/<workspace_hash>/` 派生 `wal_path` 与 `blobs/`（`execDoctor` 保持只读，直接检查该目录下最新会话 WAL）。
 - **清理空壳斜杠命令并接通 `/reload`**：
   - 在 `agent.zig` 增加 `Session.reloadSkills`（调用 `ext.reloadSkillsDelta` 并向 L1 尾部追加 `<skills_delta>`），并在 `serve.zig` 新增 `"ext/reload"` RPC 端点，使 TUI `/reload` 真实端到端刷新技能索引与 `@` 补全列表。
-  - 从 `BUILTIN_SLASH_COMMANDS` 下架尚未实现的 4 个占位命令（`/diff`、`/rename`、`/export`、`/trust`），保留 16 个真实可用的斜杠命令，拒绝空壳菜单。
+  - 从 `BUILTIN_SLASH_COMMANDS` 下架尚未实现的 4 个占位命令（`/diff`、`/rename`、`/export`、`/trust`），可用命令随功能演进，当前列表见 §3.12。
 - **`tui.mouse` 默认 `true` 并端到端联动**：`ext.ConfigStore.tui_mouse` 默认改为 `true`（与日常滚轮/点击折叠/链接交互一致），`tui.zig` 在启动及事件循环根据 `config/get` 下发的 `tui_mouse` 动态调用 `vx.setMouseMode`，确保用户显式配置 `tui.mouse = false` 时可恢复原生终端拖选。
 
 ### 10.9 ADR-8：四波重构、零兼容硬清理、TUI 拆分与 AST 架构门禁（Waves 0–4）
