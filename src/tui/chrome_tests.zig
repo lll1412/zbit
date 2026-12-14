@@ -2720,8 +2720,8 @@ test "UX metrics: contrast of workbench text tokens on canvas, input, selection 
         const label = try std.fmt.bufPrint(&nm, "system#{x:0>2}{x:0>2}{x:0>2}", .{ bg[0], bg[1], bg[2] });
         try contrastOf(gpa, &rep, label, t, bg);
     }
-    // Ratchet: lower the budget as pairs are fixed; never raise it.
-    const budget_below_aa: u32 = 49;
+    // Budget reached 0: every shipped text colour clears 4.5:1 on every surface it can land on.
+    const budget_below_aa: u32 = 0;
     if (rep.below_aa > 0) std.debug.print("\nUX-CONTRAST pairs={d} below_4.5={d} min={d:.2}\n{s}", .{ rep.pairs, rep.below_aa, rep.min_ratio, rep.detail.items });
     try std.testing.expect(rep.below_aa <= budget_below_aa);
 }

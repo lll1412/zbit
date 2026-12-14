@@ -427,7 +427,7 @@ pub const ThemeTokens = struct {
         // palette hue, adjusting only colors that are hard to read there.
         if (t.bg_canvas == .rgb) {
             const surfaces = [_][3]u8{ t.bg_canvas.rgb, t.bg_input.rgb, t.selection_bg.rgb, t.bg_overlay.rgb };
-            inline for (.{ "fg_secondary", "accent", "ok", "warn", "err" }) |key| {
+            inline for (.{ "fg_secondary", "fg_muted", "fg_subtle_text", "accent", "accent_alt", "link", "ok", "warn", "err", "code_keyword", "code_string", "code_number", "code_comment" }) |key| {
                 @field(t, key) = clampColor(@field(t, key), &surfaces);
             }
             t.border_focus = t.accent;
@@ -554,7 +554,7 @@ pub fn breatheColor(a: vaxis.Color, b: vaxis.Color, phase: u32, period: u32) vax
 /// Named palettes are fixed. Do the contrast calculations once at compile
 /// time, never in the render loop or while drawing each picker swatch.
 pub fn namedWorkbenchTokens(mode: ThemeMode) ThemeTokens {
-    @setEvalBranchQuota(250_000);
+    @setEvalBranchQuota(2_000_000);
     return switch (mode) {
         .system => unreachable,
         inline else => |m| comptime themeTokens(m).forWorkbench(),

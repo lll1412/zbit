@@ -52,7 +52,7 @@ P1 = loses information or breaks a decision; P2 = degrades legibility/learnabili
 | --- | --- | --- | --- | --- | --- |
 | U1 | P1 | **Approval hides the command being approved.** `Target:` is one line cut with `…`, so `rm -rf ./build && zig build test ... -Doptimize=Relea…` is authorised without seeing its tail. | `docs/ux/before/approval.*.txt`, M2 | ux | todo |
 | U2 | P1 | **Footer hints lose their verbs.** In stacked footers (< 90 cols) the fixed 34/28-col telemetry block wins over the hint, so `/` shows `↑↓  Tab  Enter  Esc` (80 cols) or nothing (40 cols). The user can no longer tell what the keys do. | `docs/ux/before/slash.80x24.txt`, `slash.40x24.txt`, M2 | ux | todo |
-| U3 | P1 | **Selected rows and the search field fail contrast.** `fg_muted`, `fg_subtle_text`, `link`, `accent_alt` and code colours on `selection_bg` / `bg_input` fall to 2.74-4.4:1 in light/tokyonight/catppuccin/gruvbox/nord. | M1 | ux | todo |
+| U3 | P1 | **Selected rows and the search field fail contrast.** `fg_muted`, `fg_subtle_text`, `link`, `accent_alt` and code colours on `selection_bg` / `bg_input` fall to 2.74-4.4:1 in light/tokyonight/catppuccin/gruvbox/nord. | M1 | ux | done |
 | U4 | P2 | **Label column is a fixed 15 cols even when there is room.** `Reasoning toke…`, `Current settin…` at 80, 120 and 160 cols; `Compress conte…` at 40. | M2 | ux | todo |
 | U5 | P2 | **Speed shown from near-zero samples.** After a tool-only turn the bar reads `~10000 tok/s` (reported by e2e). The number is meaningless below ~0.3 s of decode. | `docs/ux/before/*` and tmux capture | ux | todo |
 | U6 | P2 | **Markdown paragraph hard-breaks a URL that would fit on the next line** (`URL: h` / `ttps://raw...`) while the user-message block moves it whole. | `docs/ux/before/chat.80x24.txt` | perf (`layout.zig`/`markdown.zig`) | reported |
@@ -70,6 +70,7 @@ Each row links a finding to its commit and the metric movement. Filled in as com
 
 | Commit | Finding | Before -> after |
 | --- | --- | --- |
+| `fix(tui): clamp all workbench text colours on selection and input surfaces` | U3 | M1 below 4.5:1: 49 -> 0 (min ratio 2.74 -> >= 4.5) |
 
 ## 5. Key-press counts
 
