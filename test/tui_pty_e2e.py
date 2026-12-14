@@ -1709,7 +1709,8 @@ def main() -> int:
             pty_theme_prev.screen.raw_bytes.clear()
             pty_theme_prev.write(b"/theme ")
             pty_theme_prev.wait_for(
-                lambda s: "Themes" in s.full_text() and "const theme" in s.full_text(),
+                lambda s: "Themes" in s.full_text() and "const theme" in s.full_text()
+                and "▸* ■■■ dark" in s.full_text(),
                 timeout=5.0,
                 desc="/theme popup with code preview",
             )

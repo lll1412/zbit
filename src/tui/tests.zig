@@ -5983,7 +5983,16 @@ test "PR4: deferred startup workspace/files, lazy @ catalog state machine, paste
         h.client = serve.Client.connectFd(gpa, io, fds[1]);
         defer h.client.deinit();
 
-        try rpc.sendStartupRpcs(gpa, &h.client, &h.state, .{});
+        try rpc.sendStartupRpcs(gpa, &h.client, &h.state, .{ .initial_theme = "dark" });
+        try std.testing.expectEqual(ThemeMode.dark, h.state.theme_mode);
+        // A delayed config/get must not replace a preview entered on the first frame.
+        h.state.previewThemeOption(2);
+        const saved = try std.json.parseFromSlice(std.json.Value, gpa, "{\"tui_theme\":\"dark\"}", .{});
+        defer saved.deinit();
+        applyConfigPayload(&h.state, saved.value.object);
+        try std.testing.expectEqual(ThemeMode.light, h.state.theme_mode);
+        h.state.revertThemePreview();
+        try std.testing.expectEqual(ThemeMode.dark, h.state.theme_mode);
         try std.testing.expectEqual(state_mod.WorkspaceFilesState.unloaded, h.state.workspace_files_state);
         try std.testing.expect(h.state.req_workspace_files == null);
         try std.testing.expect(h.state.req_sessions_list != null);

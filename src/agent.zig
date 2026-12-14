@@ -1020,10 +1020,18 @@ pub const Session = struct {
     fn planRestore(self: *Session, alloc: std.mem.Allocator, start: usize) ![]RestoreFile {
         var files: std.ArrayList(RestoreFile) = .empty;
         errdefer files.deinit(alloc);
+        var keys = std.heap.ArenaAllocator.init(alloc);
+        defer keys.deinit();
         var indices: std.StringHashMapUnmanaged(usize) = .empty;
         defer indices.deinit(alloc);
         for (self.jobs.edit_snapshots.items[start..]) |snap| {
-            const entry = try indices.getOrPut(alloc, snap.path);
+            // Resolve the directory against the same cwd as readRestoreFile.
+            // Keep the final component intact so a symlink cannot stand in for a file.
+            var buf: [std.fs.max_path_bytes]u8 = undefined;
+            const parent = std.fs.path.dirname(snap.path) orelse ".";
+            const n = std.Io.Dir.cwd().realPathFile(self.io, parent, &buf) catch 0;
+            const key = if (n == 0) snap.path else try std.fs.path.join(keys.allocator(), &.{ buf[0..n], std.fs.path.basename(snap.path) });
+            const entry = try indices.getOrPut(alloc, key);
             if (!entry.found_existing) {
                 entry.value_ptr.* = files.items.len;
                 try files.append(alloc, .{ .first = snap, .latest = snap.written_sha256 });
@@ -9696,11 +9704,21 @@ test "rewindToTurnWithFiles restores EditSnapshotRef file snapshot and appends <
     try std.Io.Dir.cwd().deleteFile(io, demo_path);
     try std.testing.expectError(error.ExternalEdit, sess.rewindToTurnWithFiles(0, true));
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = demo_path, .data = after_edit });
-    // Consecutive edits restore one path once and never expose intermediate content.
-    const second = try std.json.Stringify.valueAlloc(l2, .{ .path = demo_path, .old_text = "mutated", .new_text = "again" }, .{});
-    try sched.submitAtSlot(.{ .step_idx = 2, .tool_index = 0 }, .{ .call_id = "c3", .name = "edit", .args_json = second });
-    _ = try sched.joinAll();
-    try std.testing.expectEqual(@as(usize, 2), sess.jobs.edit_snapshots.items.len);
+    // Consecutive edits under different spellings still form a single digest chain.
+    const dotted = try l2.print("./{s}", .{demo_path});
+    const absolute = try std.Io.Dir.cwd().realPathFileAlloc(io, demo_path, l2);
+    for ([_][]const u8{ dotted, absolute }, [_][]const u8{ "mutated", "again" }, [_][]const u8{ "again", "final" }, 0..) |path, old, new, i| {
+        const read = try std.json.Stringify.valueAlloc(l2, .{ .path = path }, .{});
+        const edit = try std.json.Stringify.valueAlloc(l2, .{ .path = path, .old_text = old, .new_text = new }, .{});
+        try sched.submitAtSlot(.{ .step_idx = @intCast(2 + i * 2), .tool_index = 0 }, .{ .call_id = "read-alias", .name = "read", .args_json = read });
+        _ = try sched.joinAll();
+        try sched.submitAtSlot(.{ .step_idx = @intCast(3 + i * 2), .tool_index = 0 }, .{ .call_id = "edit-alias", .name = "edit", .args_json = edit });
+        _ = try sched.joinAll();
+    }
+    try std.testing.expectEqual(@as(usize, 3), sess.jobs.edit_snapshots.items.len);
+    const combined = try sess.previewRestoreJson(gpa, 0);
+    defer gpa.free(combined);
+    try std.testing.expect(std.mem.indexOf(u8, combined, "\"file_count\":1,\"conflict\":false") != null);
     // Fork back to turn 0 with restore_files=true
     const rw = try sess.rewindToTurnWithFiles(0, true);
     try std.testing.expectEqual(@as(u32, 1), rw.new_branch_generation);
@@ -9714,7 +9732,7 @@ test "rewindToTurnWithFiles restores EditSnapshotRef file snapshot and appends <
 
     // Files-only restore must not change active messages or the branch generation.
     const n = sess.history.items.len;
-    try sched.submitAtSlot(.{ .step_idx = 3, .tool_index = 0 }, .{ .call_id = "c4", .name = "edit", .args_json = edit_args });
+    try sched.submitAtSlot(.{ .step_idx = 6, .tool_index = 0 }, .{ .call_id = "c4", .name = "edit", .args_json = edit_args });
     _ = try sched.joinAll();
     const files = try sess.rewindScoped(0, true, true);
     try std.testing.expectEqual(@as(usize, 1), files.restored_file_count);

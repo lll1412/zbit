@@ -2474,6 +2474,7 @@ fn execInteractiveTui(
     const initial: ?[]const u8 = if (opts.prompt.len > 0) opts.prompt else null;
     var exit_summary = try tui_mod.runWithOptions(gpa, io, env_map, &client, .{
         .initial_prompt = initial,
+        .initial_theme = @tagName(ext.config.tui_theme),
         .initial_language = switch (ext.config.tui_language) {
             .zh => .zh,
             .en => .en,

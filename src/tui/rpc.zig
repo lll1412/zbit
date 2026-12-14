@@ -37,6 +37,7 @@ pub const transcript_older_page_turns: usize = 30;
 
 pub const StartupOptions = struct {
     initial_language: ?theme.Language = null,
+    initial_theme: ?[]const u8 = null, // immutable_shared enum tag
     needs_provider: bool = false,
     initial_prompt: ?[]const u8 = null,
     initial_resume_target: ?[]const u8 = null,
@@ -186,6 +187,12 @@ pub fn sendStartupRpcs(
     state.req_models_list = client.request("models/list", "{}") catch null;
     state.req_ext_list = client.request("ext/list", "{}") catch null;
 
+    // The first frame and any immediate /theme navigation must already agree
+    // with the saved theme, even if config/get is still in flight.
+    if (opts.initial_theme) |name| {
+        setFieldOptionByStr(state.panel.fieldPtr(.theme), name);
+        syncLocalStateFromPanelField(state, .theme);
+    }
     if (opts.initial_language) |lang| {
         setFieldOptionByStr(state.panel.fieldPtr(.language), @tagName(lang));
     }
@@ -863,7 +870,7 @@ pub fn applyConfigPayload(state: *TuiAppState, obj: std.json.ObjectMap) void {
         setFieldOptionByStr(state.panel.fieldPtr(.language), v.string);
         if (previous != state.language()) syncLocalStateFromPanelField(state, .language);
     };
-    if (obj.get("tui_theme")) |v| if (v == .string) {
+    if (obj.get("tui_theme")) |v| if (v == .string and state.theme_preview_orig_opt == null) {
         setFieldOptionByStr(state.panel.fieldPtr(.theme), v.string);
         syncLocalStateFromPanelField(state, .theme);
     };
