@@ -519,7 +519,37 @@ class PtySession:
         self.screen = VirtualScreen(cols=cols, rows=rows)
 
     def write(self, data: bytes) -> None:
-        os.write(self.master, data)
+        """Write all of `data`, tolerating partial writes on the non-blocking master.
+
+        While the kernel input queue is full the child's output is drained, so a child that is
+        blocked on writing its own output cannot deadlock against us.
+        """
+        view = memoryview(data)
+        while view:
+            try:
+                n = os.write(self.master, view)
+                view = view[n:]
+            except BlockingIOError:
+                r, w, _ = select.select([self.master], [self.master], [], 0.05)
+                if r:
+                    self._pump()
+            except OSError as exc:
+                if exc.errno == errno.EIO:
+                    return
+                raise
+
+    def _pump(self) -> None:
+        try:
+            chunk = os.read(self.master, 65536)
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EIO):
+                return
+            raise
+        if chunk:
+            self.screen.feed(chunk, self._reply)
+
+    def _reply(self, data: bytes) -> None:
+        self.write(data)
 
     def drain(self, duration: float = 0.05) -> None:
         deadline = time.monotonic() + duration
@@ -556,13 +586,41 @@ class PtySession:
                 )
         raise AssertionError(f"Timed out after {timeout}s waiting for {desc}.\nScreen:\n{self.screen.full_text()}")
 
-    def close_and_assert_clean(self) -> None:
-        # First Ctrl+C sets quit notice; wait then send second Ctrl+C
-        self.write(b"\x03")
+    def __enter__(self) -> "PtySession":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        """Clean double-Ctrl+C exit on success; on failure kill the child and keep the original error."""
+        if exc_type is not None:
+            self.kill()
+            return False
+        self.close_and_assert_clean()
+        return False
+
+    def kill(self) -> None:
+        if self.proc.poll() is None:
+            self.proc.kill()
+            self.proc.wait()
         try:
-            self.wait_for(lambda s: "again to quit" in s.full_text() or "再按 Ctrl+C 退出" in s.full_text(), timeout=3.0, desc="double Ctrl+C notice")
-        except AssertionError:
+            os.close(self.master)
+        except OSError:
             pass
+
+    def close_and_assert_clean(self) -> None:
+        # Ctrl+C is "clear draft -> interrupt -> twice to quit": repeat until the quit notice
+        # shows, then send the confirming Ctrl+C.
+        def notice(s) -> bool:
+            t = s.full_text()
+            return "again to quit" in t or "再按 Ctrl+C 退出" in t
+
+        for attempt in range(4):
+            self.write(b"\x03")
+            try:
+                self.wait_for(notice, timeout=3.0 if attempt == 0 else 0.8, desc="double Ctrl+C notice")
+                break
+            except AssertionError:
+                if self.proc.poll() is not None:
+                    break
         self.write(b"\x03")
         # Keep draining PTY master while waiting for exit: on macOS, TCSAFLUSH in
         # PosixTty.deinit() blocks until pending slave output is read by the master.
@@ -764,12 +822,14 @@ class Harness:
 
 
 def resize(p: PtySession, cols: int, rows: int) -> None:
-    """Resize the PTY (SIGWINCH is delivered by the kernel) and the screen emulator."""
+    """Resize the PTY (the kernel raises SIGWINCH when the size really changes) and the emulator.
+
+    A no-op when the size is unchanged: no SIGWINCH is delivered then, so the app does not repaint
+    and a fresh emulator grid would stay blank.
+    """
+    if (p.screen.cols, p.screen.rows) == (cols, rows):
+        return
     history = p.screen.raw_bytes
     p.screen = VirtualScreen(cols, rows)
     p.screen.raw_bytes = history
     fcntl.ioctl(p.master, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, cols * 8, rows * 20))
-    try:
-        os.killpg(os.getpgid(p.proc.pid), 28)  # SIGWINCH, in case the tty driver did not
-    except OSError:
-        pass

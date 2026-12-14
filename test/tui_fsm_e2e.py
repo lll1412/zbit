@@ -1,0 +1,441 @@
+#!/usr/bin/env python3
+"""
+zbit TUI scenario + FSM-coverage E2E suite (real PTY, mock OpenAI SSE).
+
+Part A (`scenarios`): behaviour scenarios that do not depend on the FSM model, each executed at
+80x24, 120x40 and 40x20: streaming, cancel (Esc / Ctrl+C / hang), queueing while running,
+resize storms, bracketed paste, upstream disconnect / HTTP error, tool approval, overlays.
+
+Part B (`fsm`, see `tui_fsm_cover.py`): transition-coverage tests generated from docs/tui_fsm.json.
+
+Usage:
+    tui_fsm_e2e.py [--only SUBSTR] [--sizes 80x24,120x40,40x20] [--report out.json] [--no-fsm]
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+import time
+import traceback
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from tui_e2e_lib import Harness, PtySession, ScenarioMock, ZBIT_BIN, resize  # noqa: E402
+
+SIZES = [(80, 24), (120, 40), (40, 20)]
+
+ESC = b"\x1b"
+CTRL_C = b"\x03"
+UP = b"\x1b[A"
+DOWN = b"\x1b[B"
+PASTE_ON = b"\x1b[200~"
+PASTE_OFF = b"\x1b[201~"
+
+
+# ───────────────────────────── helpers ─────────────────────────────
+
+
+def txt(p: PtySession) -> str:
+    return p.screen.full_text()
+
+
+def see(p: PtySession, text: str, timeout: float = 8.0) -> None:
+    p.wait_for(lambda s: text in s.full_text(), timeout=timeout, desc=repr(text))
+
+
+def not_see(p: PtySession, text: str, timeout: float = 8.0) -> None:
+    p.wait_for(lambda s: text not in s.full_text(), timeout=timeout, desc=f"absence of {text!r}")
+
+
+def wait_idle(p: PtySession, timeout: float = 15.0) -> None:
+    """Nothing is streaming: no "Replying"/"Esc Stop" indicator and the composer is on screen."""
+    p.wait_for(lambda s: "Esc Stop" not in s.full_text() and "Replying" not in s.full_text()
+               and "mock-qwen4" in s.full_text(), timeout=timeout, desc="idle composer")
+    p.drain(0.1)
+
+
+def wait_ready(p: PtySession) -> None:
+    p.wait_for(lambda s: "mock-qwen4" in s.full_text(), timeout=10.0, desc="startup frame")
+    p.drain(0.15)
+
+
+def wait_until(cond, timeout: float = 8.0, desc: str = "condition") -> None:
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if cond():
+            return
+        time.sleep(0.03)
+    raise AssertionError(f"Timed out waiting for {desc}")
+
+
+def assert_alive(p: PtySession) -> None:
+    assert p.proc.poll() is None, f"zbit exited unexpectedly rc={p.proc.returncode}\n{txt(p)}"
+
+
+def assert_sane_frame(p: PtySession, cols: int, rows: int) -> None:
+    """Structural sanity: composer + status visible in the lower half and no stray glyph soup."""
+    t = txt(p)
+    assert "\ufffd" not in t, f"replacement char on screen:\n{t}"
+    lower = "\n".join(p.screen.row_text(r) for r in range(rows // 2, rows))
+    assert lower.strip(), f"empty lower half at {cols}x{rows}:\n{t}"
+
+
+def send(p: PtySession, text: str) -> None:
+    p.write(text.encode() + b"\r")
+
+
+# ───────────────────────────── scenarios ─────────────────────────────
+
+
+def sc_startup_idle(h: Harness, mock: ScenarioMock, cols: int, rows: int) -> None:
+    with h.session(cols, rows) as p:
+        wait_ready(p)
+        assert_sane_frame(p, cols, rows)
+        assert "Ask anything" in txt(p) or "Message zbit" in txt(p) or "Ask" in txt(p)
+        assert mock.chat_requests == []
+
+
+def sc_send_reply(h: Harness, mock: ScenarioMock, cols: int, rows: int) -> None:
+    with h.session(cols, rows) as p:
+        wait_ready(p)
+        send(p, "hello")
+        see(p, "REPLY[hello]" if cols >= 40 else "REPLY")
+        wait_idle(p)
+        assert mock.chat_requests == ["hello"]
+        send(p, "again")
+        see(p, "REPLY[again]")
+        wait_idle(p)
+        assert mock.chat_requests == ["hello", "again"]
+
+
+def sc_cancel_esc(h: Harness, mock: ScenarioMock, cols: int, rows: int) -> None:
+    with h.session(cols, rows) as p:
+        wait_ready(p)
+        send(p, "slow one")
+        see(p, "tok002")
+        wait_until(lambda: mock.active_streams == 1, desc="server stream open")
+        p.write(ESC)
+        see(p, "interrupted")
+        wait_until(lambda: mock.disconnects >= 1 and mock.active_streams == 0, desc="upstream closed after Esc")
+        wait_idle(p)
+        assert_alive(p)
+        # Composer is usable again.
+        send(p, "after cancel")
+        see(p, "REPLY[after cancel]")
+
+
+def sc_cancel_ctrl_c(h: Harness, mock: ScenarioMock, cols: int, rows: int) -> None:
+    with h.session(cols, rows) as p:
+        wait_ready(p)
+        send(p, "slow two")
+        see(p, "tok002")
+        p.write(CTRL_C)
+        see(p, "interrupted")
+        wait_until(lambda: mock.disconnects >= 1, desc="upstream closed after Ctrl+C")
+        p.drain(0.3)
+        assert_alive(p)  # a single Ctrl+C while running must interrupt, not quit
+        wait_idle(p)
+
+
+def sc_cancel_hang(h: Harness, mock: ScenarioMock, cols: int, rows: int) -> None:
+    with h.session(cols, rows) as p:
+        wait_ready(p)
+        send(p, "hang forever")
+        wait_until(lambda: mock.active_streams == 1, desc="hanging stream open")
+        p.drain(0.4)
+        assert "Esc Stop" in txt(p) or "Esc" in txt(p), txt(p)
+        p.write(ESC)
+        see(p, "interrupted")
+        wait_until(lambda: mock.active_streams == 0, timeout=6.0, desc="hanging stream released")
+        assert_alive(p)
+
+
+def sc_queue_while_running(h: Harness, mock: ScenarioMock, cols: int, rows: int) -> None:
+    with h.session(cols, rows) as p:
+        wait_ready(p)
+        send(p, "slow queue")
+        see(p, "tok001")
+        send(p, "queued msg")
+        see(p, "1 queued")
+        assert mock.chat_requests == ["slow queue"], "queued input must not be sent while a turn is running"
+        p.write(ESC)  # interrupt: queue is returned to the composer
+        see(p, "queued msg")
+        see(p, "interrupted")
+        wait_idle(p)
+        assert mock.chat_requests == ["slow queue"]
+
+
+def sc_resize_storm_idle(h: Harness, mock: ScenarioMock, cols: int, rows: int) -> None:
+    with h.session(cols, rows) as p:
+        wait_ready(p)
+        p.write(b"draft text")
+        see(p, "draft text")
+        for w, hh in [(40, 12), (152, 40), (63, 20), (80, 24), (30, 10), (120, 40)]:
+            resize(p, w, hh)
+            p.drain(0.12)
+            assert_alive(p)
+        resize(p, cols, rows)
+        see(p, "draft text")
+        assert_sane_frame(p, cols, rows)
+        p.write(b"\x01\x0b")
+        p.drain(0.1)
+
+
+def sc_resize_during_stream(h: Harness, mock: ScenarioMock, cols: int, rows: int) -> None:
+    with h.session(cols, rows) as p:
+        wait_ready(p)
+        send(p, "slow resize")
+        see(p, "tok002")
+        for w, hh in [(40, 12), (120, 40), (50, 16), (cols, rows)]:
+            resize(p, w, hh)
+            p.drain(0.25)
+            assert_alive(p)
+        # stream still progressing after the resize storm
+        p.wait_for(lambda s: "tok015" in s.full_text() or re.search(r"tok0[2-9]\d", s.full_text()) is not None,
+                   timeout=10.0, desc="stream continues after resize")
+        p.write(ESC)
+        see(p, "interrupted")
+
+
+def sc_paste_multiline(h: Harness, mock: ScenarioMock, cols: int, rows: int) -> None:
+    with h.session(cols, rows) as p:
+        wait_ready(p)
+        p.write(PASTE_ON + b"line one\nline two\nline three" + PASTE_OFF)
+        p.wait_for(lambda s: "line one" in s.full_text() or "pasted" in s.full_text().lower()
+                   or "line" in s.full_text(), desc="pasted text in composer")
+        p.drain(0.2)
+        assert mock.chat_requests == [], "bracketed paste must not submit"
+        p.write(b"\r")
+        wait_until(lambda: len(mock.chat_requests) == 1, desc="paste submitted")
+        assert mock.chat_requests[0] == "line one\nline two\nline three", repr(mock.chat_requests[0])
+        wait_idle(p)
+
+
+def sc_paste_large(h: Harness, mock: ScenarioMock, cols: int, rows: int) -> None:
+    payload = "\n".join(f"row-{i:04d}-" + "x" * 40 for i in range(300))
+    with h.session(cols, rows) as p:
+        wait_ready(p)
+        p.write(PASTE_ON + payload.encode() + PASTE_OFF)
+        p.drain(0.6)
+        assert_alive(p)
+        assert mock.chat_requests == []
+        p.write(b"\r")
+        wait_until(lambda: len(mock.chat_requests) == 1, timeout=10.0, desc="large paste submitted")
+        assert mock.chat_requests[0] == payload, "large paste must reach the model byte-exact"
+        wait_idle(p)
+
+
+def sc_paste_while_running(h: Harness, mock: ScenarioMock, cols: int, rows: int) -> None:
+    with h.session(cols, rows) as p:
+        wait_ready(p)
+        send(p, "slow paste")
+        see(p, "tok001")
+        p.write(PASTE_ON + b"pasted-during-run" + PASTE_OFF)
+        see(p, "pasted-during-run")
+        p.write(ESC)
+        see(p, "interrupted")
+        assert_alive(p)
+
+
+def sc_upstream_drop(h: Harness, mock: ScenarioMock, cols: int, rows: int) -> None:
+    with h.session(cols, rows) as p:
+        wait_ready(p)
+        send(p, "drop connection")
+        see(p, "partial", timeout=10.0)
+        see(p, "[error]", timeout=30.0)  # retries exhausted, turn failed
+        wait_idle(p, timeout=20.0)
+        assert_alive(p)
+        send(p, "recover")
+        see(p, "REPLY[recover]", timeout=15.0)
+
+
+def sc_http_error(h: Harness, mock: ScenarioMock, cols: int, rows: int) -> None:
+    with h.session(cols, rows) as p:
+        wait_ready(p)
+        send(p, "http500 please")
+        see(p, "[error]", timeout=30.0)
+        see(p, "boom")
+        wait_idle(p, timeout=30.0)
+        assert_alive(p)
+        send(p, "fine now")
+        see(p, "REPLY[fine now]", timeout=15.0)
+
+
+def sc_tool_approve(h: Harness, mock: ScenarioMock, cols: int, rows: int) -> None:
+    with h.session(cols, rows) as p:
+        wait_ready(p)
+        send(p, "use tool now")
+        see(p, "Approval Required")
+        see(p, "Allow once")
+        p.write(b"y")
+        see(p, "TOOL_DONE")
+        wait_idle(p)
+        assert mock.chat_requests == ["use tool now", "use tool now"]
+
+
+def sc_tool_deny(h: Harness, mock: ScenarioMock, cols: int, rows: int) -> None:
+    with h.session(cols, rows) as p:
+        wait_ready(p)
+        send(p, "use tool please")
+        see(p, "Approval Required")
+        p.write(ESC)  # Esc denies
+        not_see(p, "Approval Required")
+        wait_idle(p, timeout=20.0)
+        assert_alive(p)
+
+
+def sc_overlays(h: Harness, mock: ScenarioMock, cols: int, rows: int) -> None:
+    with h.session(cols, rows) as p:
+        wait_ready(p)
+        p.write(b"/")
+        see(p, "/config")
+        p.write(ESC)
+        not_see(p, "/config")
+        p.write(b"/help\r")
+        see(p, "Shortcuts")
+        p.write(ESC)
+        not_see(p, "Shortcuts")
+        p.write(b"\x10")  # Ctrl+P
+        p.wait_for(lambda s: "Settings" in s.full_text() or "Appearance" in s.full_text()
+                   or "detail" in s.full_text().lower(), desc="Ctrl+P panel")
+        p.write(ESC)
+        p.drain(0.3)
+        assert_alive(p)
+        wait_ready(p)
+
+
+def sc_scroll_big(h: Harness, mock: ScenarioMock, cols: int, rows: int) -> None:
+    with h.session(cols, rows) as p:
+        wait_ready(p)
+        send(p, "big output")
+        see(p, "BIG_END")
+        wait_idle(p)
+        p.write(b"\x1b[5~")  # PgUp
+        p.wait_for(lambda s: "BIG_END" not in s.full_text() or "scrolled" in s.full_text().lower(),
+                   desc="PgUp scrolls the transcript")
+        p.write(b"\x1b[6~" * 40)
+        see(p, "BIG_END")
+        p.write(b"\x1b[<64;5;5M" * 5)  # wheel up
+        p.drain(0.3)
+        assert_alive(p)
+
+
+def sc_thinking(h: Harness, mock: ScenarioMock, cols: int, rows: int) -> None:
+    with h.session(cols, rows) as p:
+        wait_ready(p)
+        send(p, "think about it")
+        see(p, "THOUGHT_DONE")
+        wait_idle(p)
+
+
+def sc_double_ctrl_c_exit(h: Harness, mock: ScenarioMock, cols: int, rows: int) -> None:
+    with h.session(cols, rows) as p:
+        wait_ready(p)
+
+
+def sc_unicode_input(h: Harness, mock: ScenarioMock, cols: int, rows: int) -> None:
+    with h.session(cols, rows) as p:
+        wait_ready(p)
+        p.write("中文🙂é".encode())
+        see(p, "中文")
+        p.write(b"\r")
+        wait_until(lambda: mock.chat_requests == ["中文🙂é"], desc="unicode prompt delivered intact")
+        wait_idle(p)
+
+
+SCENARIOS = [
+    sc_startup_idle, sc_send_reply, sc_cancel_esc, sc_cancel_ctrl_c, sc_cancel_hang,
+    sc_queue_while_running, sc_resize_storm_idle, sc_resize_during_stream,
+    sc_paste_multiline, sc_paste_large, sc_paste_while_running, sc_upstream_drop, sc_http_error,
+    sc_tool_approve, sc_tool_deny, sc_overlays, sc_scroll_big, sc_thinking,
+    sc_double_ctrl_c_exit, sc_unicode_input,
+]
+
+
+# ───────────────────────────── runner ─────────────────────────────
+
+
+def run_case(fn, cols: int, rows: int) -> dict:
+    mock = ScenarioMock()
+    mock.start()
+    h = Harness(mock)
+    t0 = time.monotonic()
+    res = {"name": fn.__name__, "size": f"{cols}x{rows}", "ok": True, "error": ""}
+    try:
+        fn(h, mock, cols, rows)
+    except BaseException as exc:  # noqa: BLE001 - report every failure, keep going
+        res["ok"] = False
+        res["error"] = "".join(traceback.format_exception_only(type(exc), exc))[:2600]
+    finally:
+        mock.stop()
+        h.cleanup()
+    res["secs"] = round(time.monotonic() - t0, 2)
+    return res
+
+
+def run_named(case: tuple[str, int, int]) -> dict:
+    name, cols, rows = case
+    return run_case(next(f for f in SCENARIOS if f.__name__ == name), cols, rows)
+
+
+def parse_sizes(spec: str) -> list[tuple[int, int]]:
+    return [tuple(int(x) for x in s.split("x")) for s in spec.split(",")]  # type: ignore[misc]
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--only", default="")
+    ap.add_argument("--sizes", default="")
+    ap.add_argument("--report", default="")
+    ap.add_argument("-j", "--jobs", type=int, default=4, help="parallel scenario processes")
+    ap.add_argument("--no-fsm", action="store_true")
+    ap.add_argument("--fsm", default="")
+    args = ap.parse_args()
+    assert ZBIT_BIN.exists(), f"Missing binary {ZBIT_BIN}; run zig build first"
+    sizes = parse_sizes(args.sizes) if args.sizes else SIZES
+
+    t_all = time.monotonic()
+    results: list[dict] = []
+    cases = [(fn.__name__, c, r) for fn in SCENARIOS if not args.only or args.only in fn.__name__
+             for c, r in sizes]
+
+    def show(r: dict) -> None:
+        print(f"{'PASS' if r['ok'] else 'FAIL'} {r['name']:28s} {r['size']:>7s} {r['secs']:6.2f}s"
+              + ("" if r["ok"] else "\n    " + r["error"].replace("\n", "\n    ")), flush=True)
+
+    if args.jobs > 1:
+        from concurrent.futures import ProcessPoolExecutor
+
+        with ProcessPoolExecutor(max_workers=args.jobs) as pool:
+            for r in pool.map(run_named, cases):
+                results.append(r)
+                show(r)
+    else:
+        for case in cases:
+            r = run_named(case)
+            results.append(r)
+            show(r)
+
+    fsm_report = None
+    if not args.no_fsm:
+        import tui_fsm_cover  # noqa: E402
+
+        fsm_report = tui_fsm_cover.run(args.fsm or None, sizes, args.only, results)
+
+    failed = [r for r in results if not r["ok"]]
+    total = time.monotonic() - t_all
+    summary = {"cases": len(results), "failed": len(failed), "wall_secs": round(total, 1), "fsm": fsm_report}
+    print(f"\nscenarios: {len(results) - len(failed)}/{len(results)} passed in {total:.1f}s")
+    if args.report:
+        Path(args.report).write_text(json.dumps({"summary": summary, "results": results}, indent=2))
+    if failed:
+        return 1
+    print("tui_fsm_e2e.py OK")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
