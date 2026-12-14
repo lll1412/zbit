@@ -1,0 +1,80 @@
+# TUI UX Audit
+
+Scope: visual and interaction quality of the workbench TUI (`src/tui/render.zig`, `chrome.zig`, `sidebar.zig`,
+`theme.zig`, `composer.zig`). Branch `feat/tui-ux`. Method, metrics and the prioritized defect list live here;
+each fix is one commit that lowers a ratchet budget in `src/tui/chrome_tests.zig`.
+
+## 1. Method
+
+| Source | What it gave us |
+| --- | --- |
+| Real binary in a PTY (tmux, truecolor, `zbit-mock` SSE) at 80x24, 120x40, 40x24 | look and feel of home, chat, tool fold, `/` and `@` popups, `Ctrl+P` tabs, errors |
+| In-process render harness (`chrome_tests.zig` `Harness`, vaxis virtual screen) | deterministic scenes x sizes x languages, no timing noise |
+| Contrast matrix over theme tokens | WCAG 2.x ratios of every shipped fg/bg pair |
+
+Snapshots of every scanned English screen are written as text when `ZBIT_UX_SNAPSHOT_DIR=/abs/dir` is set:
+
+```bash
+ZBIT_UX_SNAPSHOT_DIR=$PWD/docs/ux/after zig build test -Doptimize=Debug --summary none
+```
+
+`docs/ux/before/` holds the baseline (11 scenes x 6 sizes), `docs/ux/after/` the result after the fixes.
+
+## 2. Metrics (all computed in code, all asserted by `zig build test`)
+
+| ID | Metric | Where | Rule |
+| --- | --- | --- | --- |
+| M1 | WCAG contrast of 14 text tokens on canvas / input / selection / overlay surfaces, 6 named themes + `system` on 5 terminal backgrounds (616 pairs) | `UX metrics: contrast ...` | ratchet on pairs below 4.5:1 -> goal 0 |
+| M2 | Layout scan: 11 scenes (welcome, chat with CJK + emoji + table + code, `/` popup, `@` popup, settings, usage, status, help, timeline, approval, question) x 6 sizes (40..160 cols) x 2 languages | `UX metrics: layout scan ...` | ratchet per defect class (below) |
+| M3 | Streaming stability: composer/status row jumps, scrollback drift, whole-screen repaints, rows changed per frame while 80 chunks stream (CJK, wrapping, newlines) | `UX metrics: composer and status rows never move ...` | must stay 0 / 0 |
+| M4 | Key-presses for key tasks (section 5) | `UX metrics: key presses ...` | ratchet per task |
+
+M2 defect classes: `wide_glyph_at_edge` (double-width glyph clipped at the last column), `hint_without_verb`
+(popup/panel footer shows `Tab  Enter  Esc` without verbs), `label_cut_by_column` (label cut by `…` although a value
+column sits right next to it), `approval_target_hidden` (the tail of the command being authorised is not visible).
+
+### Baseline (before any fix)
+
+| Metric | Value |
+| --- | --- |
+| M1 pairs below 4.5:1 | **49 of 616**, minimum **2.74:1** (nord `accent_alt` on `selection_bg`) |
+| M2 `wide_glyph_at_edge` | 0 |
+| M2 `hint_without_verb` | **7** (slash popup, en 40/60/80/100, zh 40/60/100) |
+| M2 `label_cut_by_column` | **14** (usage `Reasoning tokens`, `Current settings` at every width >= 40; settings `Compress context`, `Code line numbers` at 40) |
+| M2 `approval_target_hidden` | **12** (every size, both languages) |
+| M3 chrome jumps / scrollback drift | 0 / 0 at 40x24, 80x24, 120x40 (already good, now guarded) |
+
+## 3. Findings, prioritized
+
+P1 = loses information or breaks a decision; P2 = degrades legibility/learnability; P3 = polish.
+
+| # | Pri | Finding | Evidence | Owner | Status |
+| --- | --- | --- | --- | --- | --- |
+| U1 | P1 | **Approval hides the command being approved.** `Target:` is one line cut with `…`, so `rm -rf ./build && zig build test ... -Doptimize=Relea…` is authorised without seeing its tail. | `docs/ux/before/approval.*.txt`, M2 | ux | todo |
+| U2 | P1 | **Footer hints lose their verbs.** In stacked footers (< 90 cols) the fixed 34/28-col telemetry block wins over the hint, so `/` shows `↑↓  Tab  Enter  Esc` (80 cols) or nothing (40 cols). The user can no longer tell what the keys do. | `docs/ux/before/slash.80x24.txt`, `slash.40x24.txt`, M2 | ux | todo |
+| U3 | P1 | **Selected rows and the search field fail contrast.** `fg_muted`, `fg_subtle_text`, `link`, `accent_alt` and code colours on `selection_bg` / `bg_input` fall to 2.74-4.4:1 in light/tokyonight/catppuccin/gruvbox/nord. | M1 | ux | todo |
+| U4 | P2 | **Label column is a fixed 15 cols even when there is room.** `Reasoning toke…`, `Current settin…` at 80, 120 and 160 cols; `Compress conte…` at 40. | M2 | ux | todo |
+| U5 | P2 | **Speed shown from near-zero samples.** After a tool-only turn the bar reads `~10000 tok/s` (reported by e2e). The number is meaningless below ~0.3 s of decode. | `docs/ux/before/*` and tmux capture | ux | todo |
+| U6 | P2 | **Markdown paragraph hard-breaks a URL that would fit on the next line** (`URL: h` / `ttps://raw...`) while the user-message block moves it whole. | `docs/ux/before/chat.80x24.txt` | perf (`layout.zig`/`markdown.zig`) | reported |
+| U7 | P2 | Fold footer `… 182 more lines · Enter: show all` is cut to `Enter: sh` at 40 cols without an ellipsis. | tmux capture 40x24 | ux | todo |
+| U8 | P3 | Approval panel replaces the composer's top rule, question panel keeps it. | `approval.80x24.txt` vs `question.80x24.txt` | ux | todo |
+| U9 | P3 | Telemetry glyphs `» ◔ ↺` have no label at 40-80 cols (`tok/s` is the only word). Discoverability only; the Usage tab explains them. | `home`/`chat` snapshots | ux | wontfix |
+
+Checked and fine (no action): wide/emoji glyph clipping (M2 = 0), composer/status stability while streaming (M3 = 0),
+scrollback does not drift under streaming, 40-col fallbacks for welcome, popups and panels keep their frames,
+system theme passes 4.5:1 on dark, light, warm and mid-gray terminals.
+
+## 4. Fix log
+
+Each row links a finding to its commit and the metric movement. Filled in as commits land.
+
+| Commit | Finding | Before -> after |
+| --- | --- | --- |
+
+## 5. Key-press counts
+
+Filled in once `docs/tui_fsm.json` (fsm worker) is available; until then the table counts the shortest documented
+path from the code in `input.zig`.
+
+| Task | Keys | Count |
+| --- | --- | --- |

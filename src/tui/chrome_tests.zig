@@ -2438,3 +2438,388 @@ test "settings overlay retains the same coordinates across a first draft, subpag
         try std.testing.expectEqual(@as(usize, 2), h.state.cursor);
     }
 }
+
+// ════════════════ UX audit scenes (metrics harness) ════════════════
+
+const UxScene = enum { welcome, chat, slash, at_ref, settings, usage, status, help, timeline, approval, question };
+
+fn uxType(h: *Harness, text: []const u8) !void {
+    var it = (try std.unicode.Utf8View.init(text)).iterator();
+    while (it.nextCodepoint()) |cp| try press(h, .{ .codepoint = cp });
+}
+
+fn uxEvent(h: *Harness, comptime body: []const u8) !void {
+    try event(h, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":" ++ body ++ "}");
+}
+
+fn uxSetup(h: *Harness, scene: UxScene) !void {
+    h.state.focus_layout = true;
+    h.state.chrome.sidebar_hidden = true;
+    h.state.timeline_prefs = TuiAppState.focus_defaults;
+    if (scene == .welcome) return;
+    try h.state.md.appendUserMessage(h.alloc, "你好，请总结 README 👨‍👩‍👧‍👦 and https://example.com/a/very/long/path/that/never/breaks/anywhere.html");
+    try h.state.md.feedText(h.alloc, "# 概览 Overview\n\nzbit 是一个 **高性能** 的 coding agent，支持 `flock` 与 emoji 🚀🔥 混排；URL: https://raw.githubusercontent.com/lll1412/zbit/main/install.sh\n\n| 名称 | Name | 说明 |\n| --- | --- | --- |\n| 内存 | memory | 五层 5-tier |\n\n```zig\nconst x = @as(u32, 0xDEADBEEF); // 这是一个很长很长很长很长很长很长很长很长很长的注释\n```\n");
+    switch (scene) {
+        .welcome, .chat => {},
+        .slash => try uxType(h, "/"),
+        .at_ref => try uxType(h, "@"),
+        .settings => h.state.panel.openTab(.config),
+        .usage => h.state.panel.openTab(.context),
+        .status => h.state.panel.openTab(.status),
+        .help => h.state.panel.openTab(.help),
+        .timeline => h.state.panel.openTab(.timeline),
+        .approval => try uxEvent(h, "{\"type\":\"approval_required\",\"approval_id\":1,\"tool_name\":\"bash\",\"args_summary\":\"rm -rf ./build && zig build test --summary all -Doptimize=ReleaseSafe 中文参数\"}"),
+        .question => try uxEvent(h, "{\"type\":\"question_required\",\"question_id\":\"q1\",\"question\":\"Which database should we use for the 会话存储?\",\"options\":[\"SQLite (single file)\",\"PostgreSQL (需要服务)\",\"Flat files\"]}"),
+    }
+}
+
+/// One display row as text (wide glyph continuation cells skipped).
+fn uxRow(h: *Harness, r: u16) ![]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(h.alloc);
+    var col: u16 = 0;
+    while (col < h.vx.screen.width) {
+        const cell = h.vx.screen.readCell(col, r) orelse {
+            col += 1;
+            continue;
+        };
+        try buf.appendSlice(h.alloc, if (cell.char.grapheme.len > 0) cell.char.grapheme else " ");
+        col += @max(@as(u16, 1), cell.char.width);
+    }
+    return buf.toOwnedSlice(h.alloc);
+}
+
+fn uxSetLang(h: *Harness, en: bool) void {
+    h.state.panel.config_fields[ConfigFieldId.language.idx()].selected_opt = if (en) 1 else 0;
+}
+
+/// Kinds of layout defects the scanner counts. Each has a ratchet budget in the tests below.
+const UxIssue = enum {
+    /// A double-width glyph starts in the last terminal column and would be clipped.
+    wide_glyph_at_edge,
+    /// Popup, panel or modal footers that show bare key names without their verbs (e.g. `Tab  Enter  Esc`).
+    hint_without_verb,
+    /// A label column was cut with `…` although the row still holds a value column to its right.
+    label_cut_by_column,
+    /// An approval prompt hides the tail of the command or path being authorised.
+    approval_target_hidden,
+};
+
+const UxScan = struct {
+    counts: [std.enums.values(UxIssue).len]u32 = @splat(0),
+    detail: std.ArrayList(u8) = .empty,
+
+    fn deinit(self: *UxScan, gpa: std.mem.Allocator) void {
+        self.detail.deinit(gpa);
+    }
+
+    fn hit(self: *UxScan, gpa: std.mem.Allocator, issue: UxIssue, scene: UxScene, en: bool, w: u16, h_rows: u16, row: []const u8) !void {
+        self.counts[@backingInt(issue)] += 1;
+        try self.detail.print(gpa, "  [{s}] {s} {s} {d}x{d}: {s}\n", .{ @tagName(issue), @tagName(scene), if (en) "en" else "zh", w, h_rows, std.mem.trim(u8, row, " ") });
+    }
+
+    fn total(self: *const UxScan) u32 {
+        var n: u32 = 0;
+        for (self.counts) |c| n += c;
+        return n;
+    }
+};
+
+fn uxContains(row: []const u8, needles: []const []const u8) bool {
+    for (needles) |n| if (std.mem.indexOf(u8, row, n) != null) return true;
+    return false;
+}
+
+/// A hint pair such as `Esc Close` / `Esc 关闭`: the key followed by a verb.
+fn uxHasEscVerb(row: []const u8) bool {
+    var from: usize = 0;
+    while (std.mem.indexOfPos(u8, row, from, "Esc")) |at| : (from = at + 3) {
+        var rest = row[at + 3 ..];
+        if (rest.len < 2 or rest[0] != ' ') continue;
+        rest = std.mem.trimStart(u8, rest, " ");
+        if (rest.len == 0) continue;
+        const c = rest[0];
+        if (c >= 0xE3 or std.ascii.isAlphabetic(c)) return true; // ASCII verb or CJK verb; not `»`
+    }
+    return false;
+}
+
+fn uxScanScene(h: *Harness, gpa: std.mem.Allocator, scan: *UxScan, scene: UxScene, en: bool) !void {
+    const w = h.vx.screen.width;
+    const rows = h.vx.screen.height;
+    var r: u16 = 0;
+    while (r < rows) : (r += 1) {
+        // 1. wide glyphs at the right edge
+        if (h.vx.screen.readCell(w - 1, r)) |cell| {
+            if (cell.char.width >= 2) {
+                const text = try uxRow(h, r);
+                defer gpa.free(text);
+                try scan.hit(gpa, .wide_glyph_at_edge, scene, en, w, rows, text);
+            }
+        }
+    }
+    // 2. keys without verbs in the footer of popups and panels
+    const needs_hint = switch (scene) {
+        .slash, .at_ref, .settings, .usage, .status, .help, .timeline => true,
+        else => false,
+    };
+    if (needs_hint) {
+        var found = false;
+        var last: ?[]u8 = null;
+        defer if (last) |l| gpa.free(l);
+        r = 0;
+        while (r < rows) : (r += 1) {
+            const text = try uxRow(h, r);
+            if (uxHasEscVerb(text)) found = true;
+            if (last) |l| gpa.free(l);
+            last = text;
+        }
+        if (!found) try scan.hit(gpa, .hint_without_verb, scene, en, w, rows, "(no `Esc <verb>` pair on screen)");
+    }
+    // 3. cut label with a live neighbour column
+    if (scene == .settings or scene == .usage or scene == .status) {
+        r = 0;
+        while (r < rows) : (r += 1) {
+            const text = try uxRow(h, r);
+            defer gpa.free(text);
+            if (std.mem.indexOf(u8, text, "…")) |at| {
+                const after = std.mem.trimStart(u8, text[at + "…".len ..], " ");
+                const gap = text.len - at - "…".len - after.len;
+                if (after.len > 0 and gap <= 4 and !std.mem.startsWith(u8, after, "│")) try scan.hit(gpa, .label_cut_by_column, scene, en, w, rows, text);
+            }
+        }
+    }
+    // 4. approval target must be fully visible somewhere on the screen
+    if (scene == .approval) {
+        var all = false;
+        r = 0;
+        while (r < rows) : (r += 1) {
+            const text = try uxRow(h, r);
+            defer gpa.free(text);
+            if (std.mem.indexOf(u8, text, "ReleaseSafe") != null) all = true;
+        }
+        var tail = false;
+        r = 0;
+        while (r < rows) : (r += 1) {
+            const text = try uxRow(h, r);
+            defer gpa.free(text);
+            if (std.mem.indexOf(u8, text, "中文参数") != null) tail = true;
+        }
+        if (!all or !tail) try scan.hit(gpa, .approval_target_hidden, scene, en, w, rows, "(command tail not visible)");
+    }
+}
+
+/// Set `ZBIT_UX_SNAPSHOT_DIR=/abs/dir` to write every scanned English screen as plain text.
+fn uxSnapshot(h: *Harness, gpa: std.mem.Allocator, scene: []const u8) !void {
+    const dir = std.testing.environ.getPosix("ZBIT_UX_SNAPSHOT_DIR") orelse return;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    var r: u16 = 0;
+    while (r < h.vx.screen.height) : (r += 1) {
+        const row = try uxRow(h, r);
+        defer gpa.free(row);
+        try out.appendSlice(gpa, std.mem.trimEnd(u8, row, " "));
+        try out.append(gpa, '\n');
+    }
+    const cwd = std.Io.Dir.cwd();
+    try cwd.createDirPath(std.testing.io, dir);
+    const name = try gpa.print("{s}/{s}.{d}x{d}.txt", .{ dir, scene, h.vx.screen.width, h.vx.screen.height });
+    defer gpa.free(name);
+    try cwd.writeFile(std.testing.io, .{ .sub_path = name, .data = out.items });
+}
+
+const ux_scenes = [_]UxScene{ .welcome, .chat, .slash, .at_ref, .settings, .usage, .status, .help, .timeline, .approval, .question };
+const ux_sizes = [_][2]u16{ .{ 40, 24 }, .{ 60, 24 }, .{ 80, 24 }, .{ 100, 30 }, .{ 120, 40 }, .{ 160, 50 } };
+
+fn uxRunScan(gpa: std.mem.Allocator, scan: *UxScan) !void {
+    for (ux_scenes) |scene| {
+        for ([_]bool{ true, false }) |en| {
+            for (ux_sizes) |sz| {
+                var h = try Harness.init(gpa, std.testing.io, sz[0], sz[1]);
+                defer h.deinit();
+                uxSetLang(&h, en);
+                try uxSetup(&h, scene);
+                try h.render();
+                try uxScanScene(&h, gpa, scan, scene, en);
+                if (en) try uxSnapshot(&h, gpa, @tagName(scene));
+            }
+        }
+    }
+}
+
+test "UX metrics: layout scan over 11 scenes x 6 sizes x 2 languages" {
+    const gpa = std.testing.allocator;
+    var scan: UxScan = .{};
+    defer scan.deinit(gpa);
+    try uxRunScan(gpa, &scan);
+    // Ratchet: lower a budget whenever a defect class is fixed; never raise one.
+    const budget = std.EnumArray(UxIssue, u32).init(.{
+        .wide_glyph_at_edge = 0,
+        .hint_without_verb = 7,
+        .label_cut_by_column = 14,
+        .approval_target_hidden = 12,
+    });
+    var over = false;
+    for (std.enums.values(UxIssue)) |k| {
+        if (scan.counts[@backingInt(k)] > budget.get(k)) over = true;
+    }
+    if (over or scan.total() > 0) std.debug.print("\nUX-SCAN total={d} (budget {d})\n{s}", .{ scan.total(), budget.get(.wide_glyph_at_edge) + budget.get(.hint_without_verb) + budget.get(.label_cut_by_column) + budget.get(.approval_target_hidden), scan.detail.items });
+    for (std.enums.values(UxIssue)) |k| try std.testing.expect(scan.counts[@backingInt(k)] <= budget.get(k));
+}
+
+// ════════════════ UX metric: WCAG contrast over every shipped fg/bg pair ════════════════
+
+const ContrastReport = struct {
+    pairs: u32 = 0,
+    below_aa: u32 = 0,
+    min_ratio: f64 = 21.0,
+    detail: std.ArrayList(u8) = .empty,
+};
+
+/// Checks all text tokens against every surface a workbench screen can paint them on.
+/// `canvas` is the real terminal background when the theme leaves the canvas to the terminal.
+fn contrastOf(gpa: std.mem.Allocator, rep: *ContrastReport, name: []const u8, t: theme.ThemeTokens, canvas: [3]u8) !void {
+    const fgs = .{ "fg_primary", "fg_secondary", "fg_muted", "fg_subtle_text", "accent", "accent_alt", "link", "ok", "warn", "err", "code_keyword", "code_string", "code_number", "code_comment" };
+    const bgs = .{ "bg_canvas", "bg_input", "selection_bg", "bg_overlay" };
+    inline for (fgs) |fgn| {
+        inline for (bgs) |bgn| {
+            const fg = @field(t, fgn);
+            var bg_rgb: ?[3]u8 = null;
+            switch (@field(t, bgn)) {
+                .rgb => |v| bg_rgb = v,
+                .default => if (std.mem.eql(u8, bgn, "bg_canvas") or std.mem.eql(u8, bgn, "bg_overlay")) {
+                    bg_rgb = canvas;
+                },
+                else => {},
+            }
+            if (fg == .rgb and bg_rgb != null) {
+                const ratio = theme.contrastRatio(fg.rgb, bg_rgb.?);
+                rep.pairs += 1;
+                rep.min_ratio = @min(rep.min_ratio, ratio);
+                if (ratio < theme.min_contrast) {
+                    rep.below_aa += 1;
+                    try rep.detail.print(gpa, "  {s}: {s} on {s} = {d:.2}\n", .{ name, fgn, bgn, ratio });
+                }
+            }
+        }
+    }
+}
+
+test "UX metrics: contrast of workbench text tokens on canvas, input, selection and overlay surfaces" {
+    const gpa = std.testing.allocator;
+    var rep: ContrastReport = .{};
+    defer rep.detail.deinit(gpa);
+    for ([_]theme.ThemeMode{ .dark, .light, .tokyonight, .catppuccin, .gruvbox, .nord }) |m| {
+        const t = theme.namedWorkbenchTokens(m);
+        try contrastOf(gpa, &rep, @tagName(m), t, t.bg_canvas.rgb);
+    }
+    // `system` follows the terminal: check typical dark, light, warm and mid-gray terminals.
+    for ([_][3]u8{ .{ 0, 0, 0 }, .{ 0x1E, 0x1E, 0x2E }, .{ 255, 255, 255 }, .{ 0xFA, 0xF7, 0xF2 }, .{ 0x70, 0x70, 0x70 } }) |bg| {
+        const t = theme.systemTokens(theme.isLightBackground(bg), bg).forWorkbench();
+        var nm: [16]u8 = undefined;
+        const label = try std.fmt.bufPrint(&nm, "system#{x:0>2}{x:0>2}{x:0>2}", .{ bg[0], bg[1], bg[2] });
+        try contrastOf(gpa, &rep, label, t, bg);
+    }
+    // Ratchet: lower the budget as pairs are fixed; never raise it.
+    const budget_below_aa: u32 = 49;
+    if (rep.below_aa > 0) std.debug.print("\nUX-CONTRAST pairs={d} below_4.5={d} min={d:.2}\n{s}", .{ rep.pairs, rep.below_aa, rep.min_ratio, rep.detail.items });
+    try std.testing.expect(rep.below_aa <= budget_below_aa);
+}
+
+// ════════════════ UX metric: visual stability while streaming ════════════════
+
+const StreamStability = struct {
+    frames: u32 = 0,
+    /// Frames where the composer prompt or the status row moved relative to the previous frame.
+    chrome_jumps: u32 = 0,
+    /// Frames where an anchor line the user scrolled back to changed its screen row.
+    scrollback_drift: u32 = 0,
+    /// Frames in which at least 90% of all screen rows changed text (whole-screen repaint).
+    full_repaints: u32 = 0,
+    max_rows_changed: u16 = 0,
+    rows_changed_total: u64 = 0,
+};
+
+fn uxRowIndex(h: *Harness, needle: []const u8) !?u16 {
+    var r: u16 = h.vx.screen.height;
+    while (r > 0) {
+        r -= 1;
+        const text = try uxRow(h, r);
+        defer h.alloc.free(text);
+        if (std.mem.indexOf(u8, text, needle) != null) return r;
+    }
+    return null;
+}
+
+fn uxStream(gpa: std.mem.Allocator, w: u16, rows: u16, scrolled_back: bool) !StreamStability {
+    var h = try Harness.init(gpa, std.testing.io, w, rows);
+    defer h.deinit();
+    uxSetLang(&h, true);
+    h.state.focus_layout = true;
+    h.state.chrome.sidebar_hidden = true;
+    h.state.timeline_prefs = TuiAppState.focus_defaults;
+    try h.state.md.appendUserMessage(gpa, "ANCHOR-LINE stream stability probe");
+    var seed: std.ArrayList(u8) = .empty;
+    defer seed.deinit(gpa);
+    for (0..rows * 2) |i| try seed.print(gpa, "history line {d} 历史记录 with a few words to wrap around the window edge\n", .{i});
+    try h.state.md.feedText(gpa, seed.items);
+    h.state.is_running = true;
+    try h.render();
+    if (scrolled_back) {
+        for (0..3) |_| try press(&h, .{ .codepoint = vaxis.Key.page_up });
+        try h.render();
+    }
+    const prev_rows = try gpa.alloc([]u8, rows);
+    defer {
+        for (prev_rows) |r| gpa.free(r);
+        gpa.free(prev_rows);
+    }
+    for (prev_rows, 0..) |*slot, i| slot.* = try uxRow(&h, @intCast(i));
+    var m: StreamStability = .{};
+    var prev_prompt = try uxRowIndex(&h, "❯");
+    var prev_status = try uxRowIndex(&h, "tok/s");
+    var prev_anchor = try uxRowIndex(&h, "history line");
+    for (0..80) |i| {
+        var chunk: [96]u8 = undefined;
+        const piece = try std.fmt.bufPrint(&chunk, "streamed token {d} 流式输出 words words{s}", .{ i, if (i % 5 == 4) "\n" else " " });
+        try h.state.md.feedText(gpa, piece);
+        try h.render();
+        m.frames += 1;
+        var changed: u16 = 0;
+        for (prev_rows, 0..) |*slot, ri| {
+            const now = try uxRow(&h, @intCast(ri));
+            if (!std.mem.eql(u8, now, slot.*)) changed += 1;
+            gpa.free(slot.*);
+            slot.* = now;
+        }
+        m.rows_changed_total += changed;
+        m.max_rows_changed = @max(m.max_rows_changed, changed);
+        if (@as(u32, changed) * 10 >= @as(u32, rows) * 9) m.full_repaints += 1;
+        const prompt = try uxRowIndex(&h, "❯");
+        const status = try uxRowIndex(&h, "tok/s");
+        if (prompt != prev_prompt or status != prev_status) m.chrome_jumps += 1;
+        prev_prompt = prompt;
+        prev_status = status;
+        if (scrolled_back) {
+            const anchor = try uxRowIndex(&h, "history line");
+            if (anchor != prev_anchor) m.scrollback_drift += 1;
+            prev_anchor = anchor;
+        }
+    }
+    return m;
+}
+
+test "UX metrics: composer and status rows never move while streaming, scrollback does not drift" {
+    const gpa = std.testing.allocator;
+    for ([_][2]u16{ .{ 40, 24 }, .{ 80, 24 }, .{ 120, 40 } }) |sz| {
+        const live = try uxStream(gpa, sz[0], sz[1], false);
+        const back = try uxStream(gpa, sz[0], sz[1], true);
+        std.debug.print("\nUX-STREAM {d}x{d} live: frames={d} chrome_jumps={d} full_repaints={d} rows_changed/frame={d:.1} max={d} | scrolled-back: drift={d} chrome_jumps={d} rows_changed/frame={d:.1}\n", .{
+            sz[0],                                                                                   sz[1],                 live.frames,           live.chrome_jumps, live.full_repaints,
+            @as(f64, @floatFromInt(live.rows_changed_total)) / @as(f64, @floatFromInt(live.frames)), live.max_rows_changed, back.scrollback_drift, back.chrome_jumps, @as(f64, @floatFromInt(back.rows_changed_total)) / @as(f64, @floatFromInt(back.frames)),
+        });
+        try std.testing.expectEqual(@as(u32, 0), live.chrome_jumps);
+        try std.testing.expectEqual(@as(u32, 0), back.chrome_jumps);
+        try std.testing.expectEqual(@as(u32, 0), back.scrollback_drift);
+    }
+}
