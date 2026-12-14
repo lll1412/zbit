@@ -9201,9 +9201,11 @@ const StepCollector = struct {
                 }
             },
             .attempt_discarded => |ad| {
-                if (ad.reason != .truncated_length) {
+                if (ad.reason != .truncated_length and self.cur_output_bytes > 0) {
                     self.discarded_attempts += 1;
                     self.discarded_output_bytes += self.cur_output_bytes;
+                    self.cur_output_bytes = 0;
+                } else if (ad.reason != .truncated_length) {
                     self.cur_output_bytes = 0;
                 }
                 self.text.clearRetainingCapacity();
@@ -9250,9 +9252,11 @@ const CompactCollector = struct {
                 self.cur_output_bytes += ta.chunk.len;
             },
             .attempt_discarded => |ad| {
-                if (ad.reason != .truncated_length) {
+                if (ad.reason != .truncated_length and self.cur_output_bytes > 0) {
                     self.discarded_attempts += 1;
                     self.discarded_output_bytes += self.cur_output_bytes;
+                    self.cur_output_bytes = 0;
+                } else if (ad.reason != .truncated_length) {
                     self.cur_output_bytes = 0;
                 }
                 self.text.clearRetainingCapacity();
@@ -16367,5 +16371,22 @@ test "PR1 BudgetLedger rejects unaffordable estimates and settles discarded retr
         try srv_grp_t.await(io);
 
         try std.testing.expectEqual(@as(u64, 105), mgr_t.shared.budget.spent_tokens);
+    }
+
+    // 4. Connection-refused retries (no inference reached) must charge 0 tokens.
+    {
+        const mgr_c = try SessionManager.create(&allocs, io, .{ .budget_limit_tokens = 100_000 });
+        defer mgr_c.deinit();
+        const entry_c = try mgr_c.createRootSession("conn_refused_budget", .{
+            .cwd = tmp_abs,
+            .endpoint_url = "http://127.0.0.1:9/v1",
+            .model = "mock-model",
+        }, &ext, &reg);
+        try entry_c.session.pushCommand(.{ .send_turn = .{ .client_op_id = "op_cr", .prompt = "unreachable" } });
+        try entry_c.session.pushCommand(.close);
+        try entry_c.session.run();
+
+        try std.testing.expectEqual(@as(u64, 0), mgr_c.shared.budget.spent_tokens);
+        try std.testing.expectEqual(@as(u64, 100_000), mgr_c.shared.budget.remaining(io));
     }
 }
