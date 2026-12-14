@@ -1368,13 +1368,27 @@ pub const Session = struct {
     pub fn compactSession(self: *Session, focus: []const u8) !CompactionResult {
         if (!self.state_op_mutex.tryLock()) return error.SessionBusy;
         defer self.state_op_mutex.unlock(self.io);
-        return self.compactSessionLocked(focus);
+        return self.compactSessionLocked(focus, null);
     }
 
-    fn compactSessionLocked(self: *Session, focus: []const u8) !CompactionResult {
+    fn compactSessionLocked(self: *Session, focus: []const u8, cancel_epoch_opt: ?u64) !CompactionResult {
         const l0 = self.allocs.l0;
         const l2 = self.turn_arena.allocator();
         defer _ = self.turn_arena.reset(.{ .retain_with_limit = 4 * 1024 * 1024 });
+
+        const owns_epoch = (cancel_epoch_opt == null);
+        const eff_epoch: u64 = if (cancel_epoch_opt) |ep|
+            ep
+        else blk: {
+            const tok = self.cancel_scope.beginEpoch(self.io, 0);
+            self.net_cancel.prepareEpoch(self.io, tok.epoch);
+            break :blk tok.epoch;
+        };
+        defer if (owns_epoch) self.cancel_scope.clearActiveEpoch(self.io, eff_epoch);
+
+        if (self.cancel_scope.isCancelledFor(eff_epoch) or self.interrupted.load(.acquire)) {
+            return error.Interrupted;
+        }
 
         if (self.ext.hookMask().contains(.pre_compact)) {
             switch (self.ext.evalRuleHook(.pre_compact, .{})) {
@@ -1421,6 +1435,12 @@ pub const Session = struct {
                 .tools_json = "[]",
                 .tail_json = tail_json,
                 .opts = .{
+                    .cancel_flag = &self.interrupted,
+                    .cancel_watch = .{
+                        .signal = &self.net_cancel,
+                        .epoch = eff_epoch,
+                        .cancel_flag = &self.interrupted,
+                    },
                     .inference_gate = activeInferenceGate(self),
                 },
             },
@@ -8029,7 +8049,22 @@ fn executeTurnLoop(
         if (compaction_enabled and self.history.items.len > 0) {
             const prune_res = try self.pruneObservationsIfNeeded();
             if (prune_res.triggered and prune_res.needs_stage_b) {
-                _ = self.compactSessionLocked("") catch {};
+                _ = self.compactSessionLocked("", cancel_token.epoch) catch |err| {
+                    if (err == error.Interrupted or cancel_token.isCancelled() or self.interrupted.load(.acquire)) {
+                        const l2_err = self.turn_arena.allocator();
+                        defer _ = self.turn_arena.reset(.{ .retain_with_limit = 4 * 1024 * 1024 });
+                        finalizeTurnExit(self, l2_err, turn_id, .{
+                            .status = .interrupted,
+                            .step_idx = step_idx,
+                            .attempt_id = 0,
+                            .err_msg = "interrupted",
+                        }, emitted_done) catch |fe| {
+                            if (fe == error.WalPoisoned) wal_poisoned.* = true;
+                            return fe;
+                        };
+                        return;
+                    }
+                };
             }
         }
 
@@ -15813,4 +15848,56 @@ test "PR1 idle interrupt before any turn does not cancel subsequent send_turn" {
     }
     try std.testing.expect(saw_done_ok);
     try std.testing.expectEqual(@as(?TurnEndStatus, .completed), sess.lastTurnEndStatus());
+}
+
+test "PR1 compactSessionLocked passes CancelWatch into saturated InferenceGate" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_rel = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(tmp_rel);
+    const tmp_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, tmp_rel, gpa);
+    defer gpa.free(tmp_abs);
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    const mgr = try SessionManager.create(&allocs, io, .{ .max_concurrent_inference = 1 });
+    defer mgr.deinit();
+
+    var ext = try ext_mod.ExtManager.load(gpa, io, tmp_abs, .{});
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const entry = try mgr.createRootSession("compact_cancel", .{
+        .cwd = tmp_abs,
+        .endpoint_url = "http://127.0.0.1:9/v1",
+        .model = "mock-model",
+    }, &ext, &reg);
+    try entry.session.appendUserMessage("old user message");
+    try entry.session.appendUserMessage("recent user message");
+
+    // Saturate the global InferenceGate with an active permit
+    var held = try mgr.shared.inference.acquire(io, .{});
+    defer held.release();
+
+    const Canceller = struct {
+        io: std.Io,
+        sess: *Session,
+        fn run(s: @This()) void {
+            s.io.sleep(.fromMilliseconds(20), .awake) catch {};
+            s.sess.cancel_scope.cancel(s.io);
+        }
+    };
+    var grp: std.Io.Group = .init;
+    try grp.concurrent(io, Canceller.run, .{Canceller{ .io = io, .sess = entry.session }});
+
+    const t0 = std.Io.Timestamp.now(io, .awake).toMilliseconds();
+    const res = entry.session.compactSession("focus");
+    const elapsed = std.Io.Timestamp.now(io, .awake).toMilliseconds() - t0;
+    try grp.await(io);
+
+    try std.testing.expectError(error.Interrupted, res);
+    try std.testing.expect(elapsed < 1_000);
 }
