@@ -2441,7 +2441,7 @@ test "settings overlay retains the same coordinates across a first draft, subpag
 
 // ════════════════ UX audit scenes (metrics harness) ════════════════
 
-const UxScene = enum { welcome, chat, slash, at_ref, settings, usage, status, help, timeline, approval, question };
+const UxScene = enum { welcome, chat, slash, at_ref, settings, usage, status, help, timeline, approval, question, failed };
 
 fn uxType(h: *Harness, text: []const u8) !void {
     var it = (try std.unicode.Utf8View.init(text)).iterator();
@@ -2469,6 +2469,7 @@ fn uxSetup(h: *Harness, scene: UxScene) !void {
         .help => h.state.panel.openTab(.help),
         .timeline => h.state.panel.openTab(.timeline),
         .approval => try uxEvent(h, "{\"type\":\"approval_required\",\"approval_id\":1,\"tool_name\":\"bash\",\"args_summary\":\"rm -rf ./build && zig build test --summary all -Doptimize=ReleaseSafe 中文参数\"}"),
+        .failed => try uxEvent(h, "{\"type\":\"done\",\"ok\":false,\"err_msg\":\"ConnectionRefused\"}"),
         .question => try uxEvent(h, "{\"type\":\"question_required\",\"question_id\":\"q1\",\"question\":\"Which database should we use for the 会话存储?\",\"options\":[\"SQLite (single file)\",\"PostgreSQL (需要服务)\",\"Flat files\"]}"),
     }
 }
@@ -2503,6 +2504,8 @@ const UxIssue = enum {
     label_cut_by_column,
     /// An approval prompt hides the tail of the command or path being authorised.
     approval_target_hidden,
+    /// A failed turn shows the raw Zig error name (`ConnectionRefused`) outside the `[error]` transcript row.
+    raw_error_name,
 };
 
 const UxScan = struct {
@@ -2589,6 +2592,16 @@ fn uxScanScene(h: *Harness, gpa: std.mem.Allocator, scan: *UxScan, scene: UxScen
             }
         }
     }
+    // 3b. a failed turn must explain itself in words
+    if (scene == .failed) {
+        r = 0;
+        while (r < rows) : (r += 1) {
+            const text = try uxRow(h, r);
+            defer gpa.free(text);
+            const in_transcript = uxContains(text, &.{ "[error]", "[错误]" });
+            if (!in_transcript and std.mem.indexOf(u8, text, "ConnectionRefused") != null) try scan.hit(gpa, .raw_error_name, scene, en, w, rows, text);
+        }
+    }
     // 4. approval target must be fully visible somewhere on the screen
     if (scene == .approval) {
         var all = false;
@@ -2629,7 +2642,7 @@ fn uxSnapshot(h: *Harness, gpa: std.mem.Allocator, scene: []const u8) !void {
     try cwd.writeFile(std.testing.io, .{ .sub_path = name, .data = out.items });
 }
 
-const ux_scenes = [_]UxScene{ .welcome, .chat, .slash, .at_ref, .settings, .usage, .status, .help, .timeline, .approval, .question };
+const ux_scenes = [_]UxScene{ .welcome, .chat, .slash, .at_ref, .settings, .usage, .status, .help, .timeline, .approval, .question, .failed };
 const ux_sizes = [_][2]u16{ .{ 40, 24 }, .{ 60, 24 }, .{ 80, 24 }, .{ 100, 30 }, .{ 120, 40 }, .{ 160, 50 } };
 
 fn uxRunScan(gpa: std.mem.Allocator, scan: *UxScan) !void {
@@ -2659,12 +2672,13 @@ test "UX metrics: layout scan over 11 scenes x 6 sizes x 2 languages" {
         .hint_without_verb = 0,
         .label_cut_by_column = 0,
         .approval_target_hidden = 0,
+        .raw_error_name = 0,
     });
     var over = false;
     for (std.enums.values(UxIssue)) |k| {
         if (scan.counts[@backingInt(k)] > budget.get(k)) over = true;
     }
-    if (over or scan.total() > 0) std.debug.print("\nUX-SCAN total={d} (budget {d})\n{s}", .{ scan.total(), budget.get(.wide_glyph_at_edge) + budget.get(.hint_without_verb) + budget.get(.label_cut_by_column) + budget.get(.approval_target_hidden), scan.detail.items });
+    if (over or scan.total() > 0) std.debug.print("\nUX-SCAN total={d} (budget {d})\n{s}", .{ scan.total(), budget.get(.wide_glyph_at_edge) + budget.get(.hint_without_verb) + budget.get(.label_cut_by_column) + budget.get(.approval_target_hidden) + budget.get(.raw_error_name), scan.detail.items });
     for (std.enums.values(UxIssue)) |k| try std.testing.expect(scan.counts[@backingInt(k)] <= budget.get(k));
 }
 
@@ -2948,4 +2962,24 @@ test "UX metrics: key presses for key tasks" {
         total += task.keys.len;
     }
     std.debug.print("UX-KEYS total={d} over {d} tasks\n", .{ total, ux_tasks.len });
+}
+
+test "friendly errors: every mapped name has a short status text and a sentence, in both languages" {
+    const names = [_][]const u8{
+        "ConnectionRefused", "UnknownHostName",    "ConnectionTimedOut", "ConnectionResetByPeer", "BrokenPipe",
+        "EndOfStream",       "HttpBodyReadFailed", "Unauthorized",       "HttpRateLimited",       "HttpServerError",
+        "InvalidSseJson",    "SseFrameTooLarge",
+    };
+    for ([_]theme.Language{ .en, .zh }) |lang| {
+        for (names) |name| {
+            const f = theme.friendlyError(lang, name) orelse return error.UnmappedError;
+            try std.testing.expect(f.short.len > 0 and theme.utf8DisplayWidth(f.short) <= 30);
+            try std.testing.expect(f.long.len > 0);
+            // Neither text may be the raw identifier.
+            try std.testing.expect(std.mem.indexOf(u8, f.short, name) == null and std.mem.indexOf(u8, f.long, name) == null);
+        }
+        const status = theme.friendlyError(lang, "HttpUnexpectedStatus (422): invalid model parameters").?;
+        try std.testing.expectEqual(@as(usize, 0), status.long.len);
+        try std.testing.expect(theme.friendlyError(lang, "context overflow") == null);
+    }
 }

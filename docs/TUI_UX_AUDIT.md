@@ -53,6 +53,7 @@ column sits right next to it), `approval_target_hidden` (the tail of the command
 | M2 `label_cut_by_column` | 14 | **0** |
 | M2 `approval_target_hidden` | 12 | **0** (tail required from 60 cols) |
 | M2 `wide_glyph_at_edge` | 0 | 0 |
+| M2 `raw_error_name` (scene `failed`, status slot) | 12 (every size x language shows `ConnectionRefused` outside the transcript row) | 0 |
 | M3 chrome jumps / scrollback drift | 0 / 0 | 0 / 0 |
 | Speed readout from a < 0.25 s sample | `~10000 tok/s` | `—` |
 
@@ -72,6 +73,7 @@ P1 = loses information or breaks a decision; P2 = degrades legibility/learnabili
 | U6 | P2 | **Markdown paragraph hard-breaks a URL that would fit on the next line** (`URL: h` / `ttps://raw...`) while the user-message block moves it whole. | `docs/ux/before/chat.80x24.txt` | perf (`layout.zig`/`markdown.zig`) | reported on the board |
 | U7 | P2 | Fold footer `… 182 more lines · Enter: show all` is cut to `Enter: sh` at 40 cols without an ellipsis. | tmux capture 40x24 | perf (`layout.zig` builds the row text) | reported, not fixed here |
 | U8 | P3 | Approval panel replaces the composer's top rule, question panel keeps it. | `approval.80x24.txt` vs `question.80x24.txt` | ux | wontfix: the modal's dimmed row sits there; shrinking the card would cost a target row |
+| U10 | P1 | **Failed turns speak Zig.** The status slot and the transcript show `ConnectionRefused`, `HttpBodyReadFailed`, ... (`@errorName`) with no cause or next step. | `docs/ux/before` (tmux capture), M2 `raw_error_name` | ux (status slot), fsm (`rpc.zig` transcript line) | status slot done; transcript line handed off |
 | U9 | P3 | Telemetry glyphs `» ◔ ↺` have no label at 40-80 cols (`tok/s` is the only word). Discoverability only; the Usage tab explains them. | `home`/`chat` snapshots | ux | wontfix |
 
 Checked and fine (no action): wide/emoji glyph clipping (M2 = 0), composer/status stability while streaming (M3 = 0),
@@ -89,6 +91,7 @@ Each row links a finding to its commit and the metric movement. Filled in as com
 | `fix(tui): size label columns to their content` | U4 | M2 `label_cut_by_column`: 14 -> 0. Usage panel: value column starts at `longest label + 5` (capped at 60% of the panel); settings: cap raised from 50% to 60% so `Code line numbers` fits at 40 cols |
 | `fix(tui): wrap the approval target instead of cutting its tail` | U1 | M2 `approval_target_hidden`: 12 -> 0 (tail required visible from 60 cols). 80x24: `Target: rm -rf ./build && zig build test --summary all -Doptimize=Relea…` -> two rows ending `-Doptimize=ReleaseSafe 中文参数`. Rows: up to 4, fewer when a 24-line terminal must keep the composer visible (centered modal dims one row below itself) |
 | `fix(tui): hide decode speed measured over less than 0.25 s` | U5 | status bar and usage page: `~10000 tok/s` after a 10-token tool-call reply -> `—`. Test `speed readout ignores samples shorter than a quarter second` fails without the fix |
+| `feat(tui): explain failed turns in words` | U10 | M2 `raw_error_name` 12 -> 0 (new scene `failed`); `theme.friendlyError` maps 12 transport/protocol error names to a <= 30-col status text and one sentence in en/zh. Status slot: `ConnectionRefused` -> `Can't reach the server` |
 
 ## 5. Key-press counts
 

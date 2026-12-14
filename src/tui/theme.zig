@@ -1355,6 +1355,85 @@ pub fn codepointDisplayWidth(cp: u21) usize {
     return 1;
 }
 
+/// A transport or protocol failure in words a user can act on.
+/// `short` fits a status slot (<= 30 columns); `long` is one sentence for the transcript and is
+/// empty when the raw text already carries the detail worth keeping. Both are immutable_shared.
+pub const FriendlyError = struct { short: []const u8, long: []const u8 };
+
+/// Maps the error name a failed turn reports (`@errorName`, or `HttpUnexpectedStatus (422): ...`)
+/// to a friendly message, or null when the text is already human-readable.
+pub fn friendlyError(lang: Language, raw: []const u8) ?FriendlyError {
+    const Entry = struct {
+        names: []const []const u8,
+        short_en: []const u8,
+        short_zh: []const u8,
+        long_en: []const u8,
+        long_zh: []const u8,
+    };
+    const table = [_]Entry{
+        .{
+            .names = &.{ "ConnectionRefused", "UnknownHostName", "NameServerFailure", "TemporaryNameServerFailure", "NetworkUnreachable", "HostUnreachable" },
+            .short_en = "Can't reach the server",
+            .short_zh = "无法连接服务",
+            .long_en = "Cannot reach the model server. Check that it is running and the base URL in /provider.",
+            .long_zh = "无法连接模型服务，请确认服务已启动，并在 /provider 检查服务地址。",
+        },
+        .{
+            .names = &.{"ConnectionTimedOut"},
+            .short_en = "Server timed out",
+            .short_zh = "服务响应超时",
+            .long_en = "The model server did not answer in time. Press Ctrl+R to retry.",
+            .long_zh = "模型服务响应超时，按 Ctrl+R 重试。",
+        },
+        .{
+            .names = &.{ "ConnectionResetByPeer", "BrokenPipe", "EndOfStream", "UnexpectedEndOfStream", "HttpConnectionClosing", "HttpBodyReadFailed", "ReadFailed" },
+            .short_en = "Connection dropped",
+            .short_zh = "连接中断",
+            .long_en = "The connection dropped before the reply finished. Press Ctrl+R to retry.",
+            .long_zh = "回复尚未结束连接就中断了，按 Ctrl+R 重试。",
+        },
+        .{
+            .names = &.{"Unauthorized"},
+            .short_en = "API key rejected",
+            .short_zh = "密钥被拒绝",
+            .long_en = "The server rejected the API key. Update it in /provider.",
+            .long_zh = "服务拒绝了 API 密钥，请在 /provider 更新。",
+        },
+        .{
+            .names = &.{"HttpRateLimited"},
+            .short_en = "Rate limited",
+            .short_zh = "请求被限流",
+            .long_en = "The server is rate limiting requests. Wait a moment, then press Ctrl+R.",
+            .long_zh = "服务正在限流，稍候按 Ctrl+R 重试。",
+        },
+        .{
+            .names = &.{"HttpServerError"},
+            .short_en = "Server error",
+            .short_zh = "服务端错误",
+            .long_en = "The model server reported an internal error. Press Ctrl+R to retry.",
+            .long_zh = "模型服务内部出错，按 Ctrl+R 重试。",
+        },
+        .{
+            .names = &.{ "InvalidSseJson", "SseFrameTooLarge" },
+            .short_en = "Unreadable reply",
+            .short_zh = "回复无法解析",
+            .long_en = "The server sent a reply zbit cannot read. Try another model or provider.",
+            .long_zh = "服务返回了无法解析的内容，请换一个模型或服务商。",
+        },
+    };
+    for (table) |e| {
+        for (e.names) |n| {
+            if (std.mem.eql(u8, raw, n)) return .{
+                .short = if (lang == .en) e.short_en else e.short_zh,
+                .long = if (lang == .en) e.long_en else e.long_zh,
+            };
+        }
+    }
+    // `HttpUnexpectedStatus (422): detail` keeps its detail in the transcript.
+    if (std.mem.startsWith(u8, raw, "HttpUnexpectedStatus")) return .{ .short = lang.text("Request rejected", "请求被拒绝"), .long = "" };
+    return null;
+}
+
 pub fn utf8DisplayWidth(s: []const u8) usize {
     var cols: usize = 0;
     var i: usize = 0;

@@ -3144,6 +3144,9 @@ fn focusNotice(fa: std.mem.Allocator, state: *const TuiAppState) ![]const u8 {
             if (std.mem.startsWith(u8, raw, prefix)) return fa.print("{s} · {s}", .{ settingLabel(state.language(), id), settingValue(state, id, raw[prefix.len..]) });
         }
     }
+    if (state.notice_kind == .message) {
+        if (theme.friendlyError(state.language(), state.notice())) |f| return f.short;
+    }
     const msg = if (state.language() == .zh) localizedNotice(state.notice()) else state.notice();
     if (state.notice_kind == .message and msg.len > 0) return msg;
     if (state.timeline_save_failed) return state.language().text("Timeline not saved", "时间线设置未保存");
