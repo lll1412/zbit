@@ -1287,9 +1287,9 @@ pub const ConfigStore = struct {
         }
 
         // 3. Managed sections (`tui`, `input`, `compaction`, `sandbox`, `mcp`), preserving unknown keys inside each section without snapshotting untouched defaults
-        var emitted_sandbox_section = false;
-        var emitted_mcp_section = false;
-        inline for ([_][]const u8{ "tui", "input", "compaction", "sandbox", "mcp" }) |sec| {
+        const MANAGED_SECTIONS = [_][]const u8{ "tui", "input", "compaction", "sandbox", "mcp" };
+        var emitted_sections: [MANAGED_SECTIONS.len]bool = @splat(false);
+        inline for (MANAGED_SECTIONS, 0..) |sec, sec_idx| {
             var sec_w: std.Io.Writer.Allocating = .init(self.l0);
             defer sec_w.deinit();
             var first = true;
@@ -1324,8 +1324,7 @@ pub const ConfigStore = struct {
                 };
             }
             if (sec_w.written().len > 0) {
-                if (comptime std.mem.eql(u8, sec, "sandbox")) emitted_sandbox_section = true;
-                if (comptime std.mem.eql(u8, sec, "mcp")) emitted_mcp_section = true;
+                emitted_sections[sec_idx] = true;
                 try w.writer.print(",\"{s}\":{{{s}}}", .{ sec, sec_w.written() });
             }
         }
@@ -1350,23 +1349,36 @@ pub const ConfigStore = struct {
                 if (std.mem.eql(u8, k, "provider") or
                     std.mem.eql(u8, k, "providers") or
                     std.mem.eql(u8, k, "model") or
-                    std.mem.eql(u8, k, "tui") or
-                    std.mem.eql(u8, k, "input") or
-                    std.mem.eql(u8, k, "compaction") or
-                    (emitted_sandbox_section and (std.mem.eql(u8, k, "sandbox") or std.mem.eql(u8, k, "sandbox.enforcement"))) or
-                    (emitted_mcp_section and (std.mem.eql(u8, k, "mcp") or std.mem.eql(u8, k, "mcp.enabled"))) or
                     (emitted_deny and std.mem.eql(u8, k, "deny")))
                 {
                     continue;
                 }
-                if (std.mem.eql(u8, k, "tui.language")) continue;
-                var is_top_scalar = false;
-                inline for (SCALAR_CONFIG_SPECS) |spec| {
-                    if (spec.save_in_global_json and spec.json_section == null and std.mem.eql(u8, spec.json_leaf, k)) {
-                        is_top_scalar = true;
+                var skip_managed = false;
+                inline for (MANAGED_SECTIONS, 0..) |sec, sec_idx| {
+                    const always_drop = comptime (std.mem.eql(u8, sec, "tui") or std.mem.eql(u8, sec, "input") or std.mem.eql(u8, sec, "compaction"));
+                    if ((always_drop or emitted_sections[sec_idx]) and std.mem.eql(u8, k, sec)) {
+                        skip_managed = true;
                     }
                 }
-                if (is_top_scalar) continue;
+                if (!skip_managed) {
+                    inline for (SCALAR_CONFIG_SPECS) |spec| {
+                        if (spec.save_in_global_json) {
+                            if (spec.json_section == null) {
+                                if (std.mem.eql(u8, spec.json_leaf, k)) skip_managed = true;
+                            } else {
+                                inline for (MANAGED_SECTIONS, 0..) |sec, sec_idx| {
+                                    if (comptime std.mem.eql(u8, spec.json_section.?, sec)) {
+                                        const always_drop_dotted = comptime std.mem.eql(u8, spec.key, "tui.language");
+                                        if ((always_drop_dotted or emitted_sections[sec_idx]) and std.mem.eql(u8, spec.key, k)) {
+                                            skip_managed = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if (skip_managed) continue;
                 try w.writer.writeByte(',');
                 try std.json.Stringify.encodeJsonString(k, .{}, &w.writer);
                 try w.writer.writeByte(':');
