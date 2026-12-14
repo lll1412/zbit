@@ -1539,7 +1539,7 @@ pub const TuiAppState = struct {
             std.mem.swap(std.ArrayList(comp.TokenSpan), &self.spans, &app.accepted_at_spans);
             app.history_idx = null;
             app.history_draft.clearRetainingCapacity();
-            app.unknown_slash_confirm_hash = 0;
+            app.cancelSlashConfirmation();
             app.slash_popup_vp = .{};
             app.slash_arg_vp = .{};
             app.at_popup_vp = .{};
@@ -1879,7 +1879,7 @@ pub const TuiAppState = struct {
         self.cursor = 0;
         self.history_idx = null;
         self.history_draft.clearRetainingCapacity();
-        self.unknown_slash_confirm_hash = 0;
+        self.cancelSlashConfirmation();
         self.slash_popup_dismissed = false;
         self.slash_popup_vp = .{};
         self.slash_arg_dismissed = false;
@@ -2980,11 +2980,22 @@ pub const TuiAppState = struct {
 
     /// copied_by_callee. Keep feedback priority independent of the translated display text.
     pub fn setFeedback(self: *TuiAppState, kind: NoticeKind, msg: []const u8) void {
+        // Replacing the send-as-text prompt also disarms its second Enter.
+        self.unknown_slash_confirm_hash = 0;
         self.notice_kind = kind;
         const len = @min(msg.len, self.notice_buf.len);
         @memcpy(self.notice_buf[0..len], msg[0..len]);
         self.notice_len = len;
         self.notice_set_ms = if (self.io_opt) |io| nowTuiMs(io) else 0;
+    }
+
+    pub fn confirmSlashAsText(self: *TuiAppState, hash: u64, prompt: []const u8) void {
+        self.setNotice(prompt);
+        self.unknown_slash_confirm_hash = hash;
+    }
+
+    pub fn cancelSlashConfirmation(self: *TuiAppState) void {
+        if (self.unknown_slash_confirm_hash != 0) self.setNotice("");
     }
 
     /// Clears the notice only if it still shows `msg` (e.g. a stale "press again" prompt).
@@ -3577,6 +3588,7 @@ pub fn insertPastedText(l0: std.mem.Allocator, state: *TuiAppState, raw_txt: []c
         comp.adjustAcceptedAtSpans(&state.accepted_at_spans, state.cursor, 0, norm.len);
         state.cursor += norm.len;
     }
+    state.cancelSlashConfirmation();
     state.history_idx = null;
     state.slash_popup_dismissed = false;
     state.slash_popup_vp = .{};
@@ -3643,6 +3655,7 @@ pub fn insertSanitizedText(l0: std.mem.Allocator, state: *TuiAppState, raw_txt: 
     try state.composer.insertSlice(l0, state.cursor, clean_buf.items);
     comp.adjustAcceptedAtSpans(&state.accepted_at_spans, state.cursor, 0, clean_buf.items.len);
     state.cursor += clean_buf.items.len;
+    state.cancelSlashConfirmation();
     state.history_idx = null;
     state.slash_popup_dismissed = false;
     state.slash_popup_vp = .{};

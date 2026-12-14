@@ -1011,6 +1011,7 @@ def check_focus_content(root: Path, env: dict[str, str], port: int, mock: MockOp
         snapshot("local-command-guard")
         session.write(esc)
         wait("问点什么")
+        assert "作为文本发送" not in session.screen.full_text()
         assert len(mock.focus_requests) == requests_before
         session.write(b"/timeline \r")
         wait("时间线宽度")

@@ -2502,7 +2502,19 @@ test "search intent never sends on first Enter, exact command closes cleanly and
         try std.testing.expectEqualStrings(q, h.state.composer.items);
         try std.testing.expect(h.state.req_turn_send == null and h.state.queue.items.items.len == 0);
         try press(&h, .{ .codepoint = vaxis.Key.escape });
+        try std.testing.expectEqualStrings("", h.state.notice());
+        try std.testing.expectEqual(0, h.state.composer.items.len);
     }
+    try state_mod.insertSanitizedText(h.alloc, &h.state, "/Ctrl+P 9");
+    try press(&h, .{ .codepoint = vaxis.Key.enter });
+    try state_mod.insertSanitizedText(h.alloc, &h.state, "x");
+    try std.testing.expectEqualStrings("", h.state.notice());
+    try std.testing.expectEqual(0, h.state.unknown_slash_confirm_hash);
+    try press(&h, .{ .codepoint = vaxis.Key.enter });
+    h.state.setNotice("a newer notification");
+    try press(&h, .{ .codepoint = vaxis.Key.enter });
+    try std.testing.expect(h.state.unknown_slash_confirm_hash != 0 and h.state.req_turn_send == null);
+    try press(&h, .{ .codepoint = vaxis.Key.escape });
     try state_mod.insertSanitizedText(h.alloc, &h.state, "/help");
     try press(&h, .{ .codepoint = vaxis.Key.enter });
     try h.render();

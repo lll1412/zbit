@@ -676,7 +676,7 @@ pub fn handleKeyPress(
 ) !void {
     state.hit_count = 0;
     const cancelling_text_send = state.unknown_slash_confirm_hash != 0 and key.matches(vaxis.Key.escape, .{});
-    if (!key.matches(vaxis.Key.enter, .{})) state.unknown_slash_confirm_hash = 0;
+    if (!key.matches(vaxis.Key.enter, .{})) state.cancelSlashConfirmation();
     if (state.preview != null) {
         if (key.matches(vaxis.Key.escape, .{}) or key.matches('i', .{ .alt = true }) or key.matches('q', .{})) state.preview = null;
         return;
@@ -2150,16 +2150,15 @@ fn handleComposerKey(l0: std.mem.Allocator, vx: *vaxis.Vaxis, tty_w: *std.Io.Wri
             // Typo guard: never silently send `/typo` to the model. Second Enter on the same text sends it.
             const h = std.hash.Wyhash.hash(0x2f, text);
             if (state.unknown_slash_confirm_hash != h) {
-                state.unknown_slash_confirm_hash = h;
                 var nb: [96]u8 = undefined;
                 const msg = if (state.language() == .zh)
                     "未知命令 · 再按 Enter 作为文本发送"
                 else if (bad_name.len > 20) "unknown command · Enter again to send as text" else std.fmt.bufPrint(&nb, "unknown command /{s} · Enter again to send as text", .{bad_name}) catch "unknown command · Enter again to send as text";
-                state.setNotice(msg);
+                state.confirmSlashAsText(h, msg);
                 state.slash_popup_dismissed = true;
                 return;
             }
-            state.unknown_slash_confirm_hash = 0;
+            state.cancelSlashConfirmation();
             if (!try submitOrQueuePrompt(l0, client, state, text)) return;
         } else {
             if (!try submitOrQueuePrompt(l0, client, state, text)) return;
