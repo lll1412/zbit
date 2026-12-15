@@ -6544,7 +6544,10 @@ fn createInternalWithPreopenedWal(
         break :blk cfg.subagent_tool_tier;
     };
     const sub_ids = try registerFrozenSubagentMetaTools(reg, eff_sub_tier);
-    const tools_json = try reg.freeze();
+    const tools_json = reg.freeze() catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+        else => |e| return e,
+    };
     const role_prompt_copy: ?[]u8 = if (cfg.role_system_prompt) |rsp|
         if (rsp.len > 0) try l0.dupe(u8, rsp) else null
     else
@@ -6557,7 +6560,10 @@ fn createInternalWithPreopenedWal(
     var eff_cfg_for_prompt = cfg;
     eff_cfg_for_prompt.role_system_prompt = role_prompt_copy;
     eff_cfg_for_prompt.cwd = resolved_cwd;
-    const built = try buildFrozenSystemPrompt(l0, io, eff_cfg_for_prompt, ext, reg, tools_json);
+    const built = buildFrozenSystemPrompt(l0, io, eff_cfg_for_prompt, ext, reg, tools_json) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+        else => |e| return e,
+    };
     errdefer l0.free(built.prompt);
 
     if (cfg.shared_resources) |sr| {
@@ -7464,7 +7470,10 @@ fn makeWalRecord(
 
 fn appendWalBatch(self: *Session, records: []const store.WalRecord) !void {
     if (self.wal) |*w| {
-        _ = try w.appendBatchFsync(self.io, self.allocs.l0, records);
+        _ = w.appendBatchFsync(self.io, self.allocs.l0, records) catch |err| switch (err) {
+            error.WriteFailed => return error.OutOfMemory,
+            else => |e| return e,
+        };
     }
 }
 
@@ -12201,7 +12210,8 @@ fn resolveSubagentConfigImpl(
         if (role_def.tools.len > 0 and !containsSliceStr(role_def.tools, tname)) continue;
         if (opts.requested_tools.len > 0 and !containsSliceStr(opts.requested_tools, tname)) continue;
         if (containsSliceStr(role_def.disallowed_tools, tname)) continue;
-        try eff_tools_list.append(alloc, try alloc.dupe(u8, tname));
+        try eff_tools_list.ensureUnusedCapacity(alloc, 1);
+        eff_tools_list.appendAssumeCapacity(try alloc.dupe(u8, tname));
     }
     std.mem.sort([]u8, eff_tools_list.items, {}, struct {
         fn lt(_: void, a: []u8, b: []u8) bool {
@@ -12280,32 +12290,69 @@ fn resolveSubagentConfigImpl(
     };
 
     // Canonical config snapshot (NEVER includes api_key!)
+    const SnapshotWriter = struct {
+        fn write(
+            w: *std.Io.Writer,
+            cid: []const u8,
+            pid: []const u8,
+            rid: []const u8,
+            depth: u16,
+            role: []const u8,
+            cwd: []const u8,
+            wt_id: []const u8,
+            iso: ext_mod.AgentIsolation,
+            perm: ext_mod.PermissionMode,
+            sb: ext_mod.SandboxMode,
+            eff_t: []const []u8,
+            steps: u32,
+            budget: u64,
+            model: []const u8,
+        ) std.Io.Writer.Error!void {
+            try w.writeAll("{\"child_session_id\":");
+            try std.json.Stringify.encodeJsonString(cid, .{}, w);
+            try w.writeAll(",\"parent_session_id\":");
+            try std.json.Stringify.encodeJsonString(pid, .{}, w);
+            try w.writeAll(",\"root_session_id\":");
+            try std.json.Stringify.encodeJsonString(rid, .{}, w);
+            try w.print(",\"depth\":{d},\"role\":", .{depth});
+            try std.json.Stringify.encodeJsonString(role, .{}, w);
+            try w.writeAll(",\"cwd\":");
+            try std.json.Stringify.encodeJsonString(cwd, .{}, w);
+            try w.writeAll(",\"worktree_id\":");
+            try std.json.Stringify.encodeJsonString(wt_id, .{}, w);
+            try w.print(",\"isolation\":\"{s}\",\"effective_permission_mode\":\"{s}\",\"effective_sandbox_mode\":\"{s}\",\"tools\":[", .{
+                @tagName(iso),
+                @tagName(perm),
+                @tagName(sb),
+            });
+            for (eff_t, 0..) |t, ti| {
+                if (ti > 0) try w.writeByte(',');
+                try std.json.Stringify.encodeJsonString(t, .{}, w);
+            }
+            try w.print("],\"max_steps\":{d},\"max_budget_tokens\":{d},\"model\":", .{ steps, budget });
+            try std.json.Stringify.encodeJsonString(model, .{}, w);
+            try w.writeByte('}');
+        }
+    };
     var snap_w: std.Io.Writer.Allocating = .init(alloc);
     errdefer snap_w.deinit();
-    try snap_w.writer.writeAll("{\"child_session_id\":");
-    try std.json.Stringify.encodeJsonString(child_id, .{}, &snap_w.writer);
-    try snap_w.writer.writeAll(",\"parent_session_id\":");
-    try std.json.Stringify.encodeJsonString(parent_id_dup, .{}, &snap_w.writer);
-    try snap_w.writer.writeAll(",\"root_session_id\":");
-    try std.json.Stringify.encodeJsonString(root_id_dup, .{}, &snap_w.writer);
-    try snap_w.writer.print(",\"depth\":{d},\"role\":", .{next_depth});
-    try std.json.Stringify.encodeJsonString(role_dup, .{}, &snap_w.writer);
-    try snap_w.writer.writeAll(",\"cwd\":");
-    try std.json.Stringify.encodeJsonString(cwd_dup, .{}, &snap_w.writer);
-    try snap_w.writer.writeAll(",\"worktree_id\":");
-    try std.json.Stringify.encodeJsonString(wt_dup, .{}, &snap_w.writer);
-    try snap_w.writer.print(",\"isolation\":\"{s}\",\"effective_permission_mode\":\"{s}\",\"effective_sandbox_mode\":\"{s}\",\"tools\":[", .{
-        @tagName(eff_isolation),
-        @tagName(eff_perm),
-        @tagName(eff_sb),
-    });
-    for (eff_tools, 0..) |t, ti| {
-        if (ti > 0) try snap_w.writer.writeByte(',');
-        try std.json.Stringify.encodeJsonString(t, .{}, &snap_w.writer);
-    }
-    try snap_w.writer.print("],\"max_steps\":{d},\"max_budget_tokens\":{d},\"model\":", .{ eff_steps, eff_budget });
-    try std.json.Stringify.encodeJsonString(model_dup, .{}, &snap_w.writer);
-    try snap_w.writer.writeByte('}');
+    SnapshotWriter.write(
+        &snap_w.writer,
+        child_id,
+        parent_id_dup,
+        root_id_dup,
+        next_depth,
+        role_dup,
+        cwd_dup,
+        wt_dup,
+        eff_isolation,
+        eff_perm,
+        eff_sb,
+        eff_tools,
+        eff_steps,
+        eff_budget,
+        model_dup,
+    ) catch return error.OutOfMemory;
     const snap_json = try snap_w.toOwnedSlice();
     errdefer alloc.free(snap_json);
 
@@ -12372,28 +12419,33 @@ fn buildChildRegistry(l0: std.mem.Allocator, effective_tools: []const []u8) !*to
 }
 
 fn makeChildSessionMetaPayload(alloc: std.mem.Allocator, sub_cfg: *const SubagentConfig) ![]u8 {
+    const MetaWriter = struct {
+        fn write(w: *std.Io.Writer, cfg: *const SubagentConfig) std.Io.Writer.Error!void {
+            const policy_hex = std.fmt.bytesToHex(cfg.policy_sha256, .lower);
+            try w.print("{{\"is_child\":true,\"host_op_id\":\"{s}\",\"policy_sha256\":\"{s}\",\"lineage\":{{\"session_id\":", .{
+                cfg.host_op_id[0..],
+                policy_hex[0..],
+            });
+            try std.json.Stringify.encodeJsonString(cfg.lineage.session_id, .{}, w);
+            try w.writeAll(",\"parent_session_id\":");
+            try std.json.Stringify.encodeJsonString(cfg.lineage.parent_session_id, .{}, w);
+            try w.writeAll(",\"root_session_id\":");
+            try std.json.Stringify.encodeJsonString(cfg.lineage.root_session_id, .{}, w);
+            try w.print(",\"depth\":{d},\"role\":", .{cfg.lineage.depth});
+            try std.json.Stringify.encodeJsonString(cfg.lineage.role, .{}, w);
+            try w.print(",\"parent_turn_id\":{d},\"parent_branch_generation\":{d}}},\"config_ref\":", .{
+                cfg.lineage.parent_turn_id,
+                cfg.lineage.parent_branch_generation,
+            });
+            try store.writePayloadRefJson(w, &cfg.config_ref);
+            try w.writeAll(",\"objective_ref\":");
+            try store.writePayloadRefJson(w, &cfg.objective_ref);
+            try w.writeByte('}');
+        }
+    };
     var w: std.Io.Writer.Allocating = .init(alloc);
     errdefer w.deinit();
-    const policy_hex = std.fmt.bytesToHex(sub_cfg.policy_sha256, .lower);
-    try w.writer.print("{{\"is_child\":true,\"host_op_id\":\"{s}\",\"policy_sha256\":\"{s}\",\"lineage\":{{\"session_id\":", .{
-        sub_cfg.host_op_id[0..],
-        policy_hex[0..],
-    });
-    try std.json.Stringify.encodeJsonString(sub_cfg.lineage.session_id, .{}, &w.writer);
-    try w.writer.writeAll(",\"parent_session_id\":");
-    try std.json.Stringify.encodeJsonString(sub_cfg.lineage.parent_session_id, .{}, &w.writer);
-    try w.writer.writeAll(",\"root_session_id\":");
-    try std.json.Stringify.encodeJsonString(sub_cfg.lineage.root_session_id, .{}, &w.writer);
-    try w.writer.print(",\"depth\":{d},\"role\":", .{sub_cfg.lineage.depth});
-    try std.json.Stringify.encodeJsonString(sub_cfg.lineage.role, .{}, &w.writer);
-    try w.writer.print(",\"parent_turn_id\":{d},\"parent_branch_generation\":{d}}},\"config_ref\":", .{
-        sub_cfg.lineage.parent_turn_id,
-        sub_cfg.lineage.parent_branch_generation,
-    });
-    try store.writePayloadRefJson(&w.writer, &sub_cfg.config_ref);
-    try w.writer.writeAll(",\"objective_ref\":");
-    try store.writePayloadRefJson(&w.writer, &sub_cfg.objective_ref);
-    try w.writer.writeByte('}');
+    MetaWriter.write(&w.writer, sub_cfg) catch return error.OutOfMemory;
     return w.toOwnedSlice();
 }
 
@@ -12478,7 +12530,7 @@ fn spawnChildWithOptionalP2(
         defer l0.free(lock_path);
         child_flock = try store.FlockGuard.acquire(self.io, lock_path);
         child_wal = try store.WalWriter.openExclusive(self.io, child_wal_path);
-        _ = try child_wal.?.appendBatchFsync(self.io, l0, &.{.{
+        _ = child_wal.?.appendBatchFsync(self.io, l0, &.{.{
             .schema_ver = 2,
             .seq = 1,
             .branch_generation = 0,
@@ -12488,7 +12540,10 @@ fn spawnChildWithOptionalP2(
             .attempt_id = 0,
             .call_id = "",
             .payload_json = meta_payload,
-        }});
+        }}) catch |err| switch (err) {
+            error.WriteFailed => return error.OutOfMemory,
+            else => |e| return e,
+        };
     }
 
     const child_reg = try buildChildRegistry(l0, sub_cfg.effective_tools);
@@ -12728,35 +12783,51 @@ fn spawnChildWithOptionalP2(
     };
 }
 
+/// Allocates a `SendInputResult` (`owned_transfer`); `child_session_id`, `message_id`, and `detail` are `copied_by_callee`.
+fn buildSendInputResult(
+    alloc: std.mem.Allocator,
+    status: SendInputStatus,
+    child_session_id: []const u8,
+    message_id: []const u8,
+    detail: []const u8,
+) !SendInputResult {
+    const cid = try alloc.dupe(u8, child_session_id);
+    errdefer alloc.free(cid);
+    const mid = try alloc.dupe(u8, message_id);
+    errdefer alloc.free(mid);
+    const det = try alloc.dupe(u8, detail);
+    return .{
+        .status = status,
+        .child_session_id = cid,
+        .message_id = mid,
+        .detail = det,
+    };
+}
+
 fn sendInputImpl(self: *Session, alloc: std.mem.Allocator, env: InputEnvelope) !SendInputResult {
     const l0 = self.allocs.l0;
     const mgr = self.manager orelse self.owned_manager orelse {
-        return .{
-            .status = .not_found,
-            .child_session_id = try alloc.dupe(u8, env.target_session_id),
-            .message_id = try alloc.dupe(u8, env.message_id),
-            .detail = try alloc.dupe(u8, "No subagent manager active"),
-        };
+        return buildSendInputResult(alloc, .not_found, env.target_session_id, env.message_id, "No subagent manager active");
     };
 
     const entry = mgr.acquireLease(env.target_session_id) orelse {
-        return .{
-            .status = .not_found,
-            .child_session_id = try alloc.dupe(u8, env.target_session_id),
-            .message_id = try alloc.dupe(u8, env.message_id),
-            .detail = try alloc.dupe(u8, "Target child session not found or exited"),
-        };
+        return buildSendInputResult(alloc, .not_found, env.target_session_id, env.message_id, "Target child session not found or exited");
     };
     defer mgr.releaseLease(entry);
 
     const child = entry.session;
     const child_gen = child.getBranchGeneration();
     if (env.generation != child_gen) {
+        const cid = try alloc.dupe(u8, env.target_session_id);
+        errdefer alloc.free(cid);
+        const mid = try alloc.dupe(u8, env.message_id);
+        errdefer alloc.free(mid);
+        const det = try alloc.print("generation mismatch: expected {d}, got {d}", .{ child_gen, env.generation });
         return .{
             .status = .wrong_generation,
-            .child_session_id = try alloc.dupe(u8, env.target_session_id),
-            .message_id = try alloc.dupe(u8, env.message_id),
-            .detail = try alloc.print("generation mismatch: expected {d}, got {d}", .{ child_gen, env.generation }),
+            .child_session_id = cid,
+            .message_id = mid,
+            .detail = det,
         };
     }
 
@@ -13481,7 +13552,10 @@ fn prepareWorktreeIsolation(
     sessions_dir_opt: ?[]const u8,
     role_hint: []const u8,
 ) !?Session.WorktreeAllocation {
-    const top_res = runGitWorktreeCmd(io, alloc, env_map, parent_cwd, &.{ "git", "rev-parse", "--show-toplevel" }) catch return null;
+    const top_res = runGitWorktreeCmd(io, alloc, env_map, parent_cwd, &.{ "git", "rev-parse", "--show-toplevel" }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
     defer alloc.free(top_res.stdout);
     if (!top_res.ok) return null;
     const raw_root = std.mem.trim(u8, top_res.stdout, " \t\r\n");
@@ -13489,9 +13563,18 @@ fn prepareWorktreeIsolation(
     const repo_root = try alloc.dupe(u8, raw_root);
     errdefer alloc.free(repo_root);
 
-    const head_res = runGitWorktreeCmd(io, alloc, env_map, repo_root, &.{ "git", "rev-parse", "--verify", "HEAD" }) catch return null;
+    const head_res = runGitWorktreeCmd(io, alloc, env_map, repo_root, &.{ "git", "rev-parse", "--verify", "HEAD" }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            alloc.free(repo_root);
+            return null;
+        },
+    };
     defer alloc.free(head_res.stdout);
-    if (!head_res.ok) return null;
+    if (!head_res.ok) {
+        alloc.free(repo_root);
+        return null;
+    }
 
     var rand_bytes: [4]u8 = undefined;
     io.random(&rand_bytes);
@@ -13524,6 +13607,11 @@ fn prepareWorktreeIsolation(
     const wt_path = try alloc.print("{s}/{s}", .{ wt_parent, wt_id });
     errdefer alloc.free(wt_path);
 
+    var wt_created = true;
+    errdefer if (wt_created) {
+        _ = cleanupWorktreeIsolation(io, alloc, env_map, repo_root, wt_path, true);
+    };
+
     const add_res = try runGitWorktreeCmd(io, alloc, env_map, repo_root, &.{ "git", "worktree", "add", "--detach", wt_path, "HEAD" });
     defer alloc.free(add_res.stdout);
     if (!add_res.ok) return error.WorktreePrepareFailed;
@@ -13531,7 +13619,11 @@ fn prepareWorktreeIsolation(
     const abs_wt = if (std.Io.Dir.cwd().realPathFileAlloc(io, wt_path, alloc)) |real_z| blk: {
         defer alloc.free(real_z);
         break :blk try alloc.dupe(u8, real_z);
-    } else |_| try alloc.dupe(u8, wt_path);
+    } else |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => try alloc.dupe(u8, wt_path),
+    };
+    wt_created = false;
     alloc.free(wt_path);
 
     return .{
@@ -13891,20 +13983,32 @@ fn makeSubagentSpawnedPayload(
     mode: SpawnMode,
     role: []const u8,
 ) ![]u8 {
-    const meta_hex = std.fmt.bytesToHex(child_meta_sha256, .lower);
+    const SpawnedWriter = struct {
+        fn write(
+            w: *std.Io.Writer,
+            op_id: [32]u8,
+            cid: []const u8,
+            meta_sha: [32]u8,
+            m: SpawnMode,
+            r: []const u8,
+        ) std.Io.Writer.Error!void {
+            const meta_hex = std.fmt.bytesToHex(meta_sha, .lower);
+            try w.print("{{\"host_op_id\":\"{s}\",\"child_id\":", .{op_id[0..]});
+            try std.json.Stringify.encodeJsonString(cid, .{}, w);
+            try w.print(",\"child_meta_sha256\":\"{s}\",\"mode\":\"{s}\",\"role\":", .{
+                meta_hex[0..],
+                @tagName(m),
+            });
+            try std.json.Stringify.encodeJsonString(r, .{}, w);
+            if (m == .background) {
+                try w.writeAll(",\"background_receipt\":true");
+            }
+            try w.writeByte('}');
+        }
+    };
     var w: std.Io.Writer.Allocating = .init(alloc);
     errdefer w.deinit();
-    try w.writer.print("{{\"host_op_id\":\"{s}\",\"child_id\":", .{host_op_id[0..]});
-    try std.json.Stringify.encodeJsonString(child_id, .{}, &w.writer);
-    try w.writer.print(",\"child_meta_sha256\":\"{s}\",\"mode\":\"{s}\",\"role\":", .{
-        meta_hex[0..],
-        @tagName(mode),
-    });
-    try std.json.Stringify.encodeJsonString(role, .{}, &w.writer);
-    if (mode == .background) {
-        try w.writer.writeAll(",\"background_receipt\":true");
-    }
-    try w.writer.writeByte('}');
+    SpawnedWriter.write(&w.writer, host_op_id, child_id, child_meta_sha256, mode, role) catch return error.OutOfMemory;
     return w.toOwnedSlice();
 }
 
@@ -26013,4 +26117,325 @@ test "D-7b: accepted-but-unstarted queued child turn cancels cleanly and does no
     try std.testing.expectEqual(TurnEndStatus.completed, comp2.status);
     try std.testing.expectEqual(@as(usize, 1), mock.http_calls.load(.acquire));
     try srv_grp.await(io);
+}
+
+test "exhaustive 0..N FailingAllocator: Session.spawn(.worktree), prepareWorktreeIsolation, and Session.sendInput never leak or return WriteFailed" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const base_rel = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(base_rel);
+    const base_dir = try std.Io.Dir.cwd().realPathFileAlloc(io, base_rel, gpa);
+    defer gpa.free(base_dir);
+    const repo_dir = try std.fs.path.join(gpa, &.{ base_dir, "repo" });
+    defer gpa.free(repo_dir);
+    try std.Io.Dir.cwd().createDirPath(io, repo_dir);
+    const repo_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, repo_dir, gpa);
+    defer gpa.free(repo_abs);
+
+    const init_r = try runGitWorktreeCmd(io, gpa, null, repo_abs, &.{ "git", "init" });
+    defer gpa.free(init_r.stdout);
+    try std.testing.expect(init_r.ok);
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/hello.txt", .data = "v1\n" });
+    const add_r = try runGitWorktreeCmd(io, gpa, null, repo_abs, &.{ "git", "add", "hello.txt" });
+    defer gpa.free(add_r.stdout);
+    try std.testing.expect(add_r.ok);
+    const ci_r = try runGitWorktreeCmd(io, gpa, null, repo_abs, &.{ "git", "-c", "user.name=t", "-c", "user.email=t@e", "commit", "-m", "init" });
+    defer gpa.free(ci_r.stdout);
+    try std.testing.expect(ci_r.ok);
+
+    try tmp.dir.createDirPath(io, "repo/agents");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/agents/wt_coder.md",
+        .data = "---\nname: wt_coder\ntools: read, write\nisolation: worktree\n---\nWrite code safely.\n",
+    });
+
+    // 1. Direct prepareWorktreeIsolation across 0..wt_allocs single-shot FailingAllocator
+    const wt_sdir = try std.fs.path.join(gpa, &.{ repo_abs, "wt_direct_sessions" });
+    defer gpa.free(wt_sdir);
+    var fa_wt_base = std.testing.FailingAllocator.init(gpa, .{});
+    var wt_base = (try prepareWorktreeIsolation(io, fa_wt_base.allocator(), null, repo_abs, wt_sdir, "wt_coder")).?;
+    const wt_allocs = fa_wt_base.alloc_index;
+    _ = cleanupWorktreeIsolation(io, gpa, null, wt_base.repo_root, wt_base.worktree_path, true);
+    wt_base.deinit(gpa);
+
+    var wt_saw_oom = false;
+    for (0..wt_allocs) |idx| {
+        var fa_wt = std.testing.FailingAllocator.init(gpa, .{ .fail_index = idx });
+        if (prepareWorktreeIsolation(io, fa_wt.allocator(), null, repo_abs, wt_sdir, "wt_coder")) |wt_opt| {
+            if (wt_opt) |wt| {
+                var owned_wt = wt;
+                _ = cleanupWorktreeIsolation(io, gpa, null, owned_wt.repo_root, owned_wt.worktree_path, true);
+                owned_wt.deinit(fa_wt.allocator());
+            }
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            wt_saw_oom = true;
+        }
+    }
+    try std.testing.expect(wt_saw_oom);
+    const wt_parent_dir = try std.fs.path.join(gpa, &.{ wt_sdir, "worktrees" });
+    defer gpa.free(wt_parent_dir);
+    if (std.Io.Dir.cwd().openDir(io, wt_parent_dir, .{ .iterate = true })) |d| {
+        var dir = d;
+        defer dir.close(io);
+        var it = dir.iterate();
+        try std.testing.expect((try it.next(io)) == null);
+    } else |_| {}
+
+    // 2. Session.spawn with `.worktree` across 0..spawn_allocs using MainThreadFailingAlloc
+    const MainThreadFailingAlloc = struct {
+        backing: std.mem.Allocator,
+        main_tid: std.Thread.Id,
+        alloc_index: std.atomic.Value(usize) = .init(0),
+        fail_index: usize = std.math.maxInt(usize),
+
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{
+                .ptr = self,
+                .vtable = &.{
+                    .alloc = allocFn,
+                    .resize = resizeFn,
+                    .remap = remapFn,
+                    .free = freeFn,
+                },
+            };
+        }
+
+        fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (std.Thread.getCurrentId() == self.main_tid) {
+                const idx = self.alloc_index.fetchAdd(1, .acq_rel);
+                if (idx >= self.fail_index) return null;
+            }
+            return self.backing.rawAlloc(len, alignment, ret_addr);
+        }
+
+        fn resizeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.backing.rawResize(memory, alignment, new_len, ret_addr);
+        }
+
+        fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (std.Thread.getCurrentId() == self.main_tid) {
+                const idx = self.alloc_index.fetchAdd(1, .acq_rel);
+                if (idx >= self.fail_index) return null;
+            }
+            return self.backing.rawRemap(memory, alignment, new_len, ret_addr);
+        }
+
+        fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.backing.rawFree(memory, alignment, ret_addr);
+        }
+    };
+
+    var ext = try ExtManager.load(gpa, io, repo_abs, .{ .global_dir = repo_abs });
+    defer ext.deinit();
+    var reg = try Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const main_tid = std.Thread.getCurrentId();
+    const runSpawnPass = struct {
+        fn exec(
+            base_gpa: std.mem.Allocator,
+            test_io: std.Io,
+            s_base: []const u8,
+            r_abs: []const u8,
+            ext_m: *ExtManager,
+            tool_reg: *Registry,
+            tid: std.Thread.Id,
+            pass_id: usize,
+            fail_idx_opt: ?usize,
+        ) !usize {
+            var fa: MainThreadFailingAlloc = .{
+                .backing = base_gpa,
+                .main_tid = tid,
+                .fail_index = fail_idx_opt orelse std.math.maxInt(usize),
+            };
+            const a = fa.allocator();
+            var allocs = mem_mod.Allocators.init(base_gpa);
+
+            const pass_dir = try base_gpa.print("{s}/sp_{d}", .{ s_base, pass_id });
+            defer base_gpa.free(pass_dir);
+            try std.Io.Dir.cwd().createDirPath(test_io, pass_dir);
+            const wal_p = try std.fs.path.join(base_gpa, &.{ pass_dir, "root.wal" });
+            defer base_gpa.free(wal_p);
+
+            const root = try Session.create(&allocs, test_io, .{
+                .wal_path = wal_p,
+                .sessions_dir = pass_dir,
+                .cwd = r_abs,
+                .endpoint_url = "http://127.0.0.1:1/v1",
+                .max_child_depth = 2,
+            }, ext_m, tool_reg);
+            defer {
+                allocs.l0 = base_gpa;
+                root.deinit();
+            }
+
+            allocs.l0 = a;
+            var spawned = root.spawn(a, .{
+                .role = "wt_coder",
+                .objective = "oom spawn worktree",
+                .mode = .background,
+            }) catch |err| {
+                fa.fail_index = std.math.maxInt(usize);
+                allocs.l0 = base_gpa;
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                if (root.manager) |mgr| {
+                    mgr.mutex.lockUncancelable(test_io);
+                    const elen = mgr.entries.items.len;
+                    mgr.mutex.unlock(test_io);
+                    try std.testing.expectEqual(@as(usize, 0), elen);
+                }
+                root.mailbox_mutex.lockUncancelable(test_io);
+                const clen = root.children.items.len;
+                const tot = root.total_spawns;
+                root.mailbox_mutex.unlock(test_io);
+                try std.testing.expectEqual(@as(usize, 0), clen);
+                try std.testing.expectEqual(@as(usize, 0), tot);
+
+                const p_wt = try std.fs.path.join(base_gpa, &.{ pass_dir, "worktrees" });
+                defer base_gpa.free(p_wt);
+                if (std.Io.Dir.cwd().openDir(test_io, p_wt, .{ .iterate = true })) |d| {
+                    var dir = d;
+                    defer dir.close(test_io);
+                    var it = dir.iterate();
+                    try std.testing.expect((try it.next(test_io)) == null);
+                } else |_| {}
+                return err;
+            };
+            fa.fail_index = std.math.maxInt(usize);
+            allocs.l0 = base_gpa;
+            const total_allocs = fa.alloc_index.load(.acquire);
+            defer spawned.deinit(a);
+            _ = root.closeChild(spawned.child_session_id);
+            const wait_ids = [_][]const u8{spawned.child_session_id};
+            if (try root.waitAny(base_gpa, &wait_ids, null)) |*c| {
+                var cm = c.*;
+                cm.deinit(base_gpa);
+            }
+            return total_allocs;
+        }
+    }.exec;
+
+    const spawn_allocs = try runSpawnPass(gpa, io, base_dir, repo_abs, &ext, &reg, main_tid, 0, null);
+    var spawn_saw_oom = false;
+    for (0..spawn_allocs) |fi| {
+        if (runSpawnPass(gpa, io, base_dir, repo_abs, &ext, &reg, main_tid, fi + 1, fi)) |_| {} else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            spawn_saw_oom = true;
+        }
+    }
+    try std.testing.expect(spawn_saw_oom);
+
+    // 3. Session.sendInput across all early-return & accepted paths with FailingAllocator
+    const send_dir = try std.fs.path.join(gpa, &.{ base_dir, "send_oom" });
+    defer gpa.free(send_dir);
+    try std.Io.Dir.cwd().createDirPath(io, send_dir);
+    var allocs_s = mem_mod.Allocators.init(gpa);
+    const parent_s = try Session.create(&allocs_s, io, .{ .cwd = send_dir, .max_child_depth = 1 }, &ext, &reg);
+    defer parent_s.deinit();
+
+    // 3a. No manager active (.not_found early return)
+    {
+        var fa_nm_base = std.testing.FailingAllocator.init(gpa, .{});
+        var sr0 = try parent_s.sendInput(fa_nm_base.allocator(), .{
+            .message_id = "m_nm",
+            .sender_session_id = parent_s.sessionId(),
+            .target_session_id = "missing",
+            .generation = 0,
+            .mode = .follow_up,
+            .text = "hi",
+        });
+        sr0.deinit(fa_nm_base.allocator());
+        for (0..fa_nm_base.alloc_index) |k| {
+            var fa_k = std.testing.FailingAllocator.init(gpa, .{ .fail_index = k });
+            if (parent_s.sendInput(fa_k.allocator(), .{
+                .message_id = "m_nm",
+                .sender_session_id = parent_s.sessionId(),
+                .target_session_id = "missing",
+                .generation = 0,
+                .mode = .follow_up,
+                .text = "hi",
+            })) |*sr| {
+                var m = sr.*;
+                m.deinit(fa_k.allocator());
+            } else |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+            }
+        }
+    }
+
+    // 3b. With manager & idle child: missing child, wrong_generation, and accepted follow_up
+    const mgr_s = try ensureChildManager(parent_s);
+    const child_s = try Session.create(&allocs_s, io, .{
+        .cwd = send_dir,
+        .shared_resources = &mgr_s.shared,
+        .lineage = .{
+            .session_id = "sub_oom_si",
+            .parent_session_id = parent_s.sessionId(),
+            .root_session_id = parent_s.sessionId(),
+            .depth = 1,
+            .role = "explore",
+        },
+    }, &ext, &reg);
+    _ = try mgr_s.registerSession("sub_oom_si", child_s);
+
+    const cases = [_]struct {
+        target: []const u8,
+        gen: u32,
+        prefix: []const u8,
+    }{
+        .{ .target = "no_such_child", .gen = 0, .prefix = "miss" },
+        .{ .target = "sub_oom_si", .gen = 99, .prefix = "wgen" },
+        .{ .target = "sub_oom_si", .gen = 0, .prefix = "acc" },
+    };
+    for (cases) |tc| {
+        var fa_base = std.testing.FailingAllocator.init(gpa, .{});
+        const fa_base_allocs = mem_mod.Allocators.init(fa_base.allocator());
+        child_s.allocs = &fa_base_allocs;
+        const base_mid = try gpa.print("{s}_base", .{tc.prefix});
+        defer gpa.free(base_mid);
+        var sr_ok = try parent_s.sendInput(fa_base.allocator(), .{
+            .message_id = base_mid,
+            .sender_session_id = parent_s.sessionId(),
+            .target_session_id = tc.target,
+            .generation = tc.gen,
+            .mode = .follow_up,
+            .text = "payload",
+        });
+        sr_ok.deinit(fa_base.allocator());
+        const n_allocs = fa_base.alloc_index;
+        child_s.allocs = &allocs_s;
+
+        for (0..n_allocs) |k| {
+            var fa_k = std.testing.FailingAllocator.init(gpa, .{ .fail_index = k });
+            const fa_k_allocs = mem_mod.Allocators.init(fa_k.allocator());
+            child_s.allocs = &fa_k_allocs;
+            const mid = try gpa.print("{s}_{d}", .{ tc.prefix, k });
+            defer gpa.free(mid);
+            if (parent_s.sendInput(fa_k.allocator(), .{
+                .message_id = mid,
+                .sender_session_id = parent_s.sessionId(),
+                .target_session_id = tc.target,
+                .generation = tc.gen,
+                .mode = .follow_up,
+                .text = "payload",
+            })) |*sr| {
+                var m = sr.*;
+                m.deinit(fa_k.allocator());
+            } else |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                child_s.mailbox_mutex.lockUncancelable(io);
+                try std.testing.expect(!child_s.mailbox_seen_input_ids.contains(mid));
+                child_s.mailbox_mutex.unlock(io);
+            }
+            child_s.allocs = &allocs_s;
+        }
+    }
 }
