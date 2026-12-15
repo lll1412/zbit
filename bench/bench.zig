@@ -1624,12 +1624,32 @@ const ToolBenchMetrics = struct {
 };
 
 fn runToolsBench(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !void {
-    var rnd_bytes: [6]u8 = undefined;
-    io.random(&rnd_bytes);
-    const rnd_hex = std.fmt.bytesToHex(rnd_bytes, .lower);
-    const tmp_root = try gpa.print(".zig-cache/bench-tools-{s}", .{&rnd_hex});
+    std.Io.Dir.cwd().createDir(io, ".zig-cache", .default_dir) catch |err| switch (err) {
+        error.PathAlreadyExists => {},
+        else => return err,
+    };
+    var tmp_root_buf: ?[]u8 = null;
+    var root_attempt: usize = 0;
+    while (root_attempt < 8) : (root_attempt += 1) {
+        var rnd_bytes: [6]u8 = undefined;
+        io.random(&rnd_bytes);
+        const rnd_hex = std.fmt.bytesToHex(rnd_bytes, .lower);
+        const cand = try gpa.print(".zig-cache/bench-tools-{s}", .{&rnd_hex});
+        std.Io.Dir.cwd().createDir(io, cand, .default_dir) catch |err| switch (err) {
+            error.PathAlreadyExists => {
+                gpa.free(cand);
+                continue;
+            },
+            else => {
+                gpa.free(cand);
+                return err;
+            },
+        };
+        tmp_root_buf = cand;
+        break;
+    }
+    const tmp_root = tmp_root_buf orelse return error.BenchTempDirCreateFailed;
     defer gpa.free(tmp_root);
-    std.Io.Dir.cwd().deleteTree(io, tmp_root) catch {};
     defer std.Io.Dir.cwd().deleteTree(io, tmp_root) catch {};
     const ws_sub = try gpa.print("{s}/ws", .{tmp_root});
     defer gpa.free(ws_sub);
@@ -1639,7 +1659,6 @@ fn runToolsBench(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !void 
     defer gpa.free(ignored_sub);
     const blobs_sub = try gpa.print("{s}/blobs", .{tmp_root});
     defer gpa.free(blobs_sub);
-    try std.Io.Dir.cwd().createDirPath(io, tmp_root);
     try std.Io.Dir.cwd().createDirPath(io, dir500_sub);
     try std.Io.Dir.cwd().createDirPath(io, ignored_sub);
     try std.Io.Dir.cwd().createDirPath(io, blobs_sub);
@@ -1754,6 +1773,15 @@ fn runToolsBench(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !void 
         l0_count: *mem_mod.CountingAllocator,
         ws_abs: []const u8,
 
+        fn getProcessAndChildrenCpuNs() u64 {
+            if (@import("builtin").os.tag == .windows) return 0;
+            const ru_self = std.posix.getrusage(0);
+            const ru_child = std.posix.getrusage(-1);
+            const sec_sum: u64 = @intCast(@max(@as(i64, 0), @as(i64, ru_self.utime.sec) + @as(i64, ru_self.stime.sec) + @as(i64, ru_child.utime.sec) + @as(i64, ru_child.stime.sec)));
+            const usec_sum: u64 = @intCast(@max(@as(i64, 0), @as(i64, ru_self.utime.usec) + @as(i64, ru_self.stime.usec) + @as(i64, ru_child.utime.usec) + @as(i64, ru_child.stime.usec)));
+            return sec_sum * 1_000_000_000 + usec_sum * 1_000;
+        }
+
         fn runCase(
             self: *@This(),
             name: []const u8,
@@ -1793,7 +1821,7 @@ fn runToolsBench(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !void 
                 self.l0_count.resetPeak();
                 const l0_before = self.l0_count.live_bytes;
                 const w0 = std.Io.Clock.awake.now(self.io);
-                const c0 = std.Io.Clock.cpu_thread.now(self.io);
+                const c0 = getProcessAndChildrenCpuNs();
 
                 var sched = tools.Scheduler.init(case_l2_arena.allocator(), self.io, self.jobs, self.reg, null, null);
                 try sched.submitAtSlot(.{ .step_idx = @intCast(iter), .tool_index = 0 }, .{
@@ -1804,15 +1832,26 @@ fn runToolsBench(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !void 
                 });
                 const res = try sched.joinAll();
 
-                const c1 = std.Io.Clock.cpu_thread.now(self.io);
+                const c1 = getProcessAndChildrenCpuNs();
                 const w1 = std.Io.Clock.awake.now(self.io);
                 const l0_after = self.l0_count.live_bytes;
                 if (res.len != 1 or res[0].is_error) return error.ToolsBenchCallFailed;
-                if (std.mem.eql(u8, name, "find_5k_zig") and std.mem.indexOf(u8, res[0].content, ".zig") == null) {
-                    return error.ToolsBenchVerificationFailed;
-                }
-                if (std.mem.eql(u8, name, "bash_echo_ok") and std.mem.indexOf(u8, res[0].content, "ok") == null) {
-                    return error.ToolsBenchVerificationFailed;
+                if (std.mem.eql(u8, name, "find_5k_zig")) {
+                    if (std.mem.count(u8, res[0].content, ".zig\n") != 500 or std.mem.indexOf(u8, res[0].content, "skip.zig") != null) {
+                        return error.ToolsBenchVerificationFailed;
+                    }
+                } else if (std.mem.eql(u8, name, "read_dir_500")) {
+                    if (std.mem.count(u8, res[0].content, ".txt\n") != 500) {
+                        return error.ToolsBenchVerificationFailed;
+                    }
+                } else if (std.mem.eql(u8, name, "grep_5k_ctx3_nomatch")) {
+                    if (std.mem.indexOf(u8, res[0].content, "(no matches)") == null) {
+                        return error.ToolsBenchVerificationFailed;
+                    }
+                } else if (std.mem.eql(u8, name, "bash_echo_ok")) {
+                    if (!std.mem.eql(u8, std.mem.trim(u8, res[0].content, " \t\r\n"), "ok")) {
+                        return error.ToolsBenchVerificationFailed;
+                    }
                 }
 
                 const call_peak = case_l2_count.peak_live_bytes;
@@ -1823,11 +1862,11 @@ fn runToolsBench(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !void 
                 if (iter >= warmup) {
                     const idx = iter - warmup;
                     wall_s[idx] = nsDelta(w0, w1);
-                    cpu_s[idx] = nsDelta(c0, c1);
+                    cpu_s[idx] = c1 -| c0;
                     if (call_peak > l2_peak) l2_peak = call_peak;
                     if (call_ret > l2_ret) l2_ret = call_ret;
                     if (call_l0_peak > l0_peak) l0_peak = call_l0_peak;
-                    l0_delta = @as(isize, @intCast(l0_after)) - @as(isize, @intCast(l0_before));
+                    l0_delta += @as(isize, @intCast(l0_after)) - @as(isize, @intCast(l0_before));
                 }
             }
             const wall_p = computePercentiles(wall_s);
@@ -1989,7 +2028,10 @@ fn runToolsBench(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !void 
     metrics[13] = try r.runCase("bash_spill_15k", "bash", 1, 8, 88894, 0, sb_policy, StaticArgs{ .args = "{\"command\":\"seq 1 15000\"}" }, StaticArgs.get, null);
     metrics[14] = try r.runCase("todo_20_items", "todo", 3, 30, todo_args.len, 0, null, StaticArgs{ .args = todo_args }, StaticArgs.get, null);
 
-    try out.writeAll("{\"schema_ver\":1,\"mode\":\"tools_bench\",\"cases\":[");
+    try out.print(
+        "{{\"schema_ver\":1,\"mode\":\"tools_bench\",\"sandbox_available\":{},\"sandbox_backend\":\"{s}\",\"sandbox_abi\":{d},\"sandbox_enforcement\":\"{s}\",\"cases\":[",
+        .{ sb_cap.available, @tagName(sb_cap.backend), sb_cap.linux_landlock_abi, @tagName(sb_policy.enforcement) },
+    );
     for (metrics, 0..) |m, idx| {
         if (idx > 0) try out.writeByte(',');
         try out.print(

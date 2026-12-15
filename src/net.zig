@@ -398,13 +398,14 @@ pub const SseScanner = struct {
     max_frame_bytes: usize = 2 * 1024 * 1024,
 
     /// 零分配 SSE 帧切分：支持 LF/CRLF/CR 空行边界与多行 data: 字段，就地提取原始 data 块。
-    /// 若出现多行 `data:`，调用方通过 SseScanner.extractDataInto 拼装到固定 L4/L2 缓冲，保持本扫描零分配。
+    /// 返回的 `.frame.data` 为 `borrowed_in_cb`（指向输入 `buf` 切片）；若出现多行 `data:`，调用方通过 `extractDataInto` 拼装到固定缓冲。
     pub fn nextFrame(self: *const SseScanner, buf: []const u8) SseFrameResult {
         var cursor: SseScanCursor = .{};
         return self.nextFrameIncremental(buf, &cursor, false);
     }
 
     /// 增量 SSE 帧切分：复用 `cursor` 避免半帧重复从头扫描，并在 `at_eof=true` 时提交末尾独立 `\r` 分隔符。
+    /// `buf` 为 `borrowed_in_cb`；返回的 `.frame.data` 借用 `buf` 内存，有效至下次修改或消费 `buf` 为止。
     pub fn nextFrameIncremental(
         self: *const SseScanner,
         buf: []const u8,
@@ -455,11 +456,12 @@ pub const SseScanner = struct {
     }
 
     pub const SseFrameMeta = struct {
-        data: []const u8,
+        data: []const u8, // borrowed_in_cb（指向调用方传入的 caller_buf）
         is_error_event: bool = false,
     };
 
     /// 解析一帧原始 SSE 事件里的 `event:` 元信息与拼接后的 `data:` 行（零堆分配）。
+    /// `frame_raw` 为 `borrowed_in_cb`；输出字节复制到 `caller_buf` 并返回 `borrowed_in_cb` 视图 `data`。
     pub fn extractFrameInto(frame_raw: []const u8, caller_buf: []u8) !SseFrameMeta {
         var out_len: usize = 0;
         var data_lines: usize = 0;
@@ -497,7 +499,8 @@ pub const SseScanner = struct {
         };
     }
 
-    /// 把一帧原始事件行里的一个或多个 `data:` 行拼接进固定 caller_buf（以 \n 分隔），零堆分配。
+    /// 把一帧原始事件行里的一个或多个 `data:` 行拼接进固定 `caller_buf`（以 `\n` 分隔），零堆分配。
+    /// `frame_raw` 为 `borrowed_in_cb`；返回的切片指向 `caller_buf`（`borrowed_in_cb`）。
     pub fn extractDataInto(frame_raw: []const u8, caller_buf: []u8) ![]const u8 {
         return (try extractFrameInto(frame_raw, caller_buf)).data;
     }
@@ -771,19 +774,25 @@ test "qa SseScanner incremental >32 KiB frame advances scan_pos monotonically wi
     var cursor: SseScanCursor = .{};
     var pos: usize = 1024;
     var prev_scan_pos: usize = 0;
+    var scan_work_bytes: usize = 0;
     while (pos < total_len - 1) : (pos += 1024) {
         switch (scanner.nextFrameIncremental(frame_buf[0..pos], &cursor, false)) {
             .need_more => {
                 try std.testing.expect(cursor.scan_pos >= prev_scan_pos);
+                scan_work_bytes += (pos - prev_scan_pos);
                 prev_scan_pos = cursor.scan_pos;
             },
             else => return error.TestUnexpectedResult,
         }
     }
     switch (scanner.nextFrameIncremental(frame_buf[0..total_len], &cursor, true)) {
-        .frame => |f| try std.testing.expectEqual(total_len, f.consumed),
+        .frame => |f| {
+            scan_work_bytes += (total_len - prev_scan_pos);
+            try std.testing.expectEqual(total_len, f.consumed);
+        },
         else => return error.TestUnexpectedResult,
     }
+    try std.testing.expect(scan_work_bytes <= total_len + 1024);
     try std.testing.expectEqual(@as(usize, 0), counting.alloc_calls);
 }
 

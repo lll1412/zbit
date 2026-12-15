@@ -2237,6 +2237,11 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         {
                             state.panel.setStatusSlot("Config saved");
                         }
+                        if (robj.get("warning")) |wv| {
+                            if (wv == .string and std.mem.eql(u8, wv.string, "restart_required_for_mcp_tools")) {
+                                state.setNotice("MCP enabled — restart session to activate MCP tools");
+                            }
+                        }
                     } else if (state.req_config_get != null and resp_id == state.req_config_get.?) {
                         state.req_config_get = null;
                         applyConfigPayload(state, robj);

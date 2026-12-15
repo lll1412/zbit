@@ -83,6 +83,7 @@ const DeltaCollector = struct {
             .reasoning => |r| {
                 if (self.keep_reasoning) try self.reasoning.appendSlice(self.gpa, r);
             },
+            .tool_arg_bytes => {},
             .tool_begin => |tb| {
                 self.tool_begin_count += 1;
                 if (self.tool_begin_count == 1) {

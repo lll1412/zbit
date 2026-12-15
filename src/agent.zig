@@ -151,8 +151,9 @@ pub const ExecutionGrant = struct {
     enforcement: tools.SandboxEnforcement,
     /// borrowed_in_cb additional absolute writable roots for this single invocation.
     extra_write_roots: []const []const u8 = &.{},
-    /// borrowed_in_cb canonical effective cwd & dir inode bound at approval time (M14).
+    /// borrowed_in_cb canonical effective cwd & dir identity bound at approval time (M14).
     cwd_canon: []const u8 = "",
+    cwd_dev: ?u64 = null,
     cwd_inode: ?u64 = null,
 
     pub fn matches(self: ExecutionGrant, call_id: []const u8, command: []const u8) bool {
@@ -1788,6 +1789,10 @@ pub const Session = struct {
     const RestoreFile = struct {
         first: tools.EditSnapshotRef,
         latest: [32]u8,
+        latest_dev: ?u64 = null,
+        latest_inode: ?u64 = null,
+        latest_parent_dev: ?u64 = null,
+        latest_parent_inode: ?u64 = null,
         conflict: bool = false,
     };
 
@@ -1811,15 +1816,35 @@ pub const Session = struct {
             const entry = try indices.getOrPut(alloc, key);
             if (!entry.found_existing) {
                 entry.value_ptr.* = files.items.len;
-                try files.append(alloc, .{ .first = snap, .latest = snap.written_sha256 });
+                try files.append(alloc, .{
+                    .first = snap,
+                    .latest = snap.written_sha256,
+                    .latest_dev = snap.written_dev,
+                    .latest_inode = snap.written_inode,
+                    .latest_parent_dev = snap.parent_dev,
+                    .latest_parent_inode = snap.parent_inode,
+                });
             } else {
                 const file = &files.items[entry.value_ptr.*];
                 if (snap.prev_sha256 == null or !std.mem.eql(u8, &file.latest, &snap.prev_sha256.?)) file.conflict = true;
                 file.latest = snap.written_sha256;
+                file.latest_dev = snap.written_dev;
+                file.latest_inode = snap.written_inode;
+                file.latest_parent_dev = snap.parent_dev;
+                file.latest_parent_inode = snap.parent_inode;
             }
         }
         for (files.items) |*file| {
-            const current = readRestoreDirTarget(self.io, alloc, self.toolBaseCwd(), file.first.path, file.first.parent_inode) catch |err| switch (err) {
+            const current = readRestoreDirTargetChecked(
+                self.io,
+                alloc,
+                self.toolBaseCwd(),
+                file.first.path,
+                file.latest_parent_dev,
+                file.latest_parent_inode,
+                file.latest_dev,
+                file.latest_inode,
+            ) catch |err| switch (err) {
                 error.SnapshotFileTooLarge, error.OutOfMemory => return err,
                 else => {
                     file.conflict = true;
@@ -1854,7 +1879,16 @@ pub const Session = struct {
         };
         const original = try self.originalBytes(alloc, selected.first);
         defer alloc.free(original);
-        const current = readRestoreDirTarget(self.io, alloc, self.toolBaseCwd(), selected.first.path, selected.first.parent_inode) catch |err| switch (err) {
+        const current = readRestoreDirTargetChecked(
+            self.io,
+            alloc,
+            self.toolBaseCwd(),
+            selected.first.path,
+            selected.latest_parent_dev,
+            selected.latest_parent_inode,
+            selected.latest_dev,
+            selected.latest_inode,
+        ) catch |err| switch (err) {
             error.SnapshotFileTooLarge, error.OutOfMemory => return err,
             else => null,
         };
@@ -1913,13 +1947,36 @@ pub const Session = struct {
                 const snap_key = try tools.canonicalizeNonSymlinkTargetAlloc(self.io, l0, self.toolBaseCwd(), file.first.path);
                 defer l0.free(snap_key);
                 if (file.first.created_new) {
-                    try deleteCreatedFileSync(self.io, l0, self.toolBaseCwd(), file.first.path, file.latest, file.first.parent_inode);
+                    try deleteCreatedFileCheckedSync(
+                        self.io,
+                        l0,
+                        self.toolBaseCwd(),
+                        file.first.path,
+                        file.latest,
+                        file.latest_parent_dev,
+                        file.latest_parent_inode,
+                        file.latest_dev,
+                        file.latest_inode,
+                    );
                     self.jobs.removeFileState(snap_key);
                 } else {
                     const orig_bytes = try self.originalBytes(l0, file.first);
                     defer l0.free(orig_bytes);
-                    try writeFileAtomicSync(self.io, l0, self.toolBaseCwd(), file.first.path, orig_bytes, file.latest, file.first.parent_inode);
+                    const restored_id = try writeFileAtomicCheckedSync(
+                        self.io,
+                        l0,
+                        self.toolBaseCwd(),
+                        file.first.path,
+                        orig_bytes,
+                        file.latest,
+                        file.latest_parent_dev,
+                        file.latest_parent_inode,
+                        file.latest_dev,
+                        file.latest_inode,
+                    );
                     try self.jobs.recordFileState(snap_key, .{
+                        .dev = if (restored_id) |rid| rid.dev else 0,
+                        .inode = if (restored_id) |rid| rid.ino else 0,
                         .mtime_ns = std.Io.Timestamp.now(self.io, .real).nanoseconds,
                         .size = orig_bytes.len,
                         .sha256 = file.first.prev_sha256.?,
@@ -7731,6 +7788,7 @@ const BashDecision = struct {
     command: []const u8 = "",
     cwd: []const u8 = "",
     cwd_canon: []const u8 = "",
+    cwd_dev: ?u64 = null,
     cwd_inode: ?u64 = null,
     target_scope: tools.SandboxScope,
     target_enforcement: tools.SandboxEnforcement,
@@ -7748,7 +7806,7 @@ fn resolveEffectiveBashCwdMeta(
     alloc: std.mem.Allocator,
     ws_raw: []const u8,
     req_cwd_opt: ?[]const u8,
-) !struct { canon: []u8, inode: u64 } {
+) !struct { canon: []u8, dev: ?u64, inode: u64 } {
     const ws_canon = try resolveWorkspaceRootAbs(io, alloc, ws_raw);
     defer alloc.free(ws_canon);
     const joined = if (req_cwd_opt) |rc| blk: {
@@ -7756,13 +7814,23 @@ fn resolveEffectiveBashCwdMeta(
         break :blk if (std.fs.path.isAbsolute(rc)) try alloc.dupe(u8, rc) else try std.fs.path.join(alloc, &.{ ws_canon, rc });
     } else try alloc.dupe(u8, ws_canon);
     defer alloc.free(joined);
-    var dir = try std.Io.Dir.openDirAbsolute(io, joined, .{});
+    var dir = try std.Io.Dir.openDirAbsolute(io, joined, .{ .follow_symlinks = false });
     defer dir.close(io);
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const n = try dir.realPath(io, &buf);
+    if (comptime builtin.os.tag != .windows) {
+        const id = try tools.statFdIdentity(dir.handle);
+        if (!id.isDir()) return error.NotDir;
+        return .{
+            .canon = try alloc.dupe(u8, buf[0..n]),
+            .dev = id.dev,
+            .inode = id.ino,
+        };
+    }
     const st = try dir.stat(io);
     return .{
         .canon = try alloc.dupe(u8, buf[0..n]),
+        .dev = null,
         .inode = st.inode,
     };
 }
@@ -7861,6 +7929,7 @@ fn planBashExecution(
         .command = req.command,
         .cwd = req.cwd,
         .cwd_canon = cwd_meta.canon,
+        .cwd_dev = cwd_meta.dev,
         .cwd_inode = cwd_meta.inode,
         .target_scope = target_scope,
         .target_enforcement = eff_enforcement,
@@ -7892,6 +7961,10 @@ fn buildExecutionGrant(
     ph.update(&.{0});
     ph.update(dec.cwd_canon);
     ph.update(&.{0});
+    if (dec.cwd_dev) |dev| {
+        ph.update(std.mem.asBytes(&dev));
+    }
+    ph.update(&.{0});
     if (dec.cwd_inode) |ino| {
         ph.update(std.mem.asBytes(&ino));
     }
@@ -7915,6 +7988,7 @@ fn buildExecutionGrant(
         .enforcement = eff_enf,
         .extra_write_roots = dec.extra_write_roots,
         .cwd_canon = dec.cwd_canon,
+        .cwd_dev = dec.cwd_dev,
         .cwd_inode = dec.cwd_inode,
     };
 }
@@ -7944,7 +8018,10 @@ fn formatWorkspaceRelativePath(io: std.Io, alloc: std.mem.Allocator, cwd_raw: []
     const norm_target = normalizePathLexical(alloc, trimmed) catch return alloc.dupe(u8, trimmed);
     defer alloc.free(norm_target);
     if (std.mem.eql(u8, norm_target, ws_norm)) return alloc.dupe(u8, ".");
-    if (!std.mem.eql(u8, ws_norm, "/") and norm_target.len > ws_norm.len and
+    if (std.mem.eql(u8, ws_norm, "/")) {
+        return alloc.dupe(u8, std.mem.trimStart(u8, norm_target, "/"));
+    }
+    if (norm_target.len > ws_norm.len and
         std.mem.startsWith(u8, norm_target, ws_norm) and norm_target[ws_norm.len] == '/')
     {
         return alloc.dupe(u8, norm_target[ws_norm.len + 1 ..]);
@@ -9800,6 +9877,7 @@ fn executeToolBatchWithCancel(
         bash_grant: ?ExecutionGrant = null,
         bash_command: []const u8 = "",
         require_inside_workspace: bool = false,
+        approved_target: ?tools.ApprovedTargetBinding = null,
     };
     const PendingSpawn = struct {
         tool_index: u32,
@@ -9993,6 +10071,7 @@ fn executeToolBatchWithCancel(
         var bash_grant: ?ExecutionGrant = null;
         var bash_command: []const u8 = "";
         var require_inside_workspace = false;
+        var approved_target: ?tools.ApprovedTargetBinding = null;
         if (std.mem.eql(u8, tc.name, "bash")) {
             const plan = try planBashExecution(self, l2, effective_args, hook_ask_reason);
             switch (plan) {
@@ -10026,8 +10105,15 @@ fn executeToolBatchWithCancel(
         } else {
             const base_verdict = classifyToolPermission(self, l2, tc.name, effective_args);
             const is_edit_or_write = std.mem.eql(u8, tc.name, "edit") or std.mem.eql(u8, tc.name, "write");
-            if (is_edit_or_write and getPermissionMode(self) != .full_access and base_verdict.outcome != .escalate) {
-                require_inside_workspace = true;
+            if (is_edit_or_write) {
+                if (getPermissionMode(self) != .full_access and base_verdict.outcome != .escalate) {
+                    require_inside_workspace = true;
+                }
+                if (extractJsonStrField(l2, effective_args, "path")) |raw_p| {
+                    if (resolveWorkspaceRootAbs(self.io, l2, eff_cwd)) |ws_abs| {
+                        approved_target = tools.captureApprovedTargetBinding(self.io, l2, ws_abs, raw_p);
+                    } else |_| {}
+                }
             }
             const verdict: PermissionVerdict = if (hook_ask_reason) |hr|
                 .{ .outcome = .escalate, .reason = hr }
@@ -10166,6 +10252,7 @@ fn executeToolBatchWithCancel(
             .bash_grant = bash_grant,
             .bash_command = bash_command,
             .require_inside_workspace = require_inside_workspace,
+            .approved_target = approved_target,
         });
     }
 
@@ -10280,7 +10367,9 @@ fn executeToolBatchWithCancel(
                     .effect_override = ap.effect,
                     .require_inside_workspace = ap.require_inside_workspace,
                     .approved_cwd_canon = if (ap.bash_grant) |g| if (g.cwd_canon.len > 0) g.cwd_canon else null else null,
+                    .approved_cwd_dev = if (ap.bash_grant) |g| g.cwd_dev else null,
                     .approved_cwd_inode = if (ap.bash_grant) |g| g.cwd_inode else null,
+                    .approved_target = ap.approved_target,
                 },
             );
         }
@@ -12081,18 +12170,58 @@ fn readRestoreFileFromDir(io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir,
     return out.toOwnedSlice();
 }
 
-fn readRestoreDirTarget(io: std.Io, alloc: std.mem.Allocator, cwd_path: []const u8, path: []const u8, expected_parent_inode: ?u64) ![]u8 {
+fn verifyRestoreParentIdentity(io: std.Io, dir: std.Io.Dir, expected_dev: ?u64, expected_inode: ?u64) !void {
+    if (comptime builtin.os.tag != .windows) {
+        const id = tools.statFdIdentity(dir.handle) catch return error.ExternalEdit;
+        if (!id.isDir()) return error.ExternalEdit;
+        if (expected_dev) |ed| if (id.dev != ed) return error.ExternalEdit;
+        if (expected_inode) |ei| if (id.ino != ei) return error.ExternalEdit;
+    } else {
+        const dst = try dir.stat(io);
+        if (expected_inode) |ei| if (dst.inode != ei) return error.ExternalEdit;
+    }
+}
+
+fn verifyRestoreLeafIdentity(
+    alloc: std.mem.Allocator,
+    dir: std.Io.Dir,
+    base: []const u8,
+    expected_dev: ?u64,
+    expected_inode: ?u64,
+) !void {
+    if (comptime builtin.os.tag == .windows) return;
+    const base_z = try alloc.dupeSentinel(u8, base, 0);
+    defer alloc.free(base_z);
+    const lst = tools.statAtIdentity(dir.handle, base_z.ptr) catch return error.ExternalEdit;
+    if (!lst.isRegular()) return error.ExternalEdit;
+    if (expected_dev) |ed| if (lst.dev != ed) return error.ExternalEdit;
+    if (expected_inode) |ei| if (lst.ino != ei) return error.ExternalEdit;
+}
+
+fn readRestoreDirTargetChecked(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    cwd_path: []const u8,
+    path: []const u8,
+    expected_parent_dev: ?u64,
+    expected_parent_inode: ?u64,
+    expected_leaf_dev: ?u64,
+    expected_leaf_inode: ?u64,
+) ![]u8 {
     const resolved = try resolveSessionPath(cwd_path, alloc, path);
     defer alloc.free(resolved);
     const cwd = std.Io.Dir.cwd();
     const parent_sub = std.fs.path.dirname(resolved) orelse ".";
     var dir = cwd.openDir(io, parent_sub, .{ .follow_symlinks = false }) catch return error.ExternalEdit;
     defer dir.close(io);
-    const dst = try dir.stat(io);
-    if (expected_parent_inode) |ei| {
-        if (dst.inode != ei) return error.ExternalEdit;
-    }
-    return readRestoreFileFromDir(io, alloc, dir, std.fs.path.basename(resolved));
+    try verifyRestoreParentIdentity(io, dir, expected_parent_dev, expected_parent_inode);
+    const base = std.fs.path.basename(resolved);
+    try verifyRestoreLeafIdentity(alloc, dir, base, expected_leaf_dev, expected_leaf_inode);
+    return readRestoreFileFromDir(io, alloc, dir, base);
+}
+
+fn readRestoreDirTarget(io: std.Io, alloc: std.mem.Allocator, cwd_path: []const u8, path: []const u8, expected_parent_inode: ?u64) ![]u8 {
+    return readRestoreDirTargetChecked(io, alloc, cwd_path, path, null, expected_parent_inode, null, null);
 }
 
 fn fsyncParentDir(dir: std.Io.Dir) !void {
@@ -12110,41 +12239,63 @@ fn fsyncParentDir(dir: std.Io.Dir) !void {
     }
 }
 
-fn deleteCreatedFileSync(io: std.Io, alloc: std.mem.Allocator, cwd_path: []const u8, path: []const u8, expected: [32]u8, expected_parent_inode: ?u64) !void {
+fn deleteCreatedFileCheckedSync(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    cwd_path: []const u8,
+    path: []const u8,
+    expected: [32]u8,
+    expected_parent_dev: ?u64,
+    expected_parent_inode: ?u64,
+    expected_leaf_dev: ?u64,
+    expected_leaf_inode: ?u64,
+) !void {
     const resolved = try resolveSessionPath(cwd_path, alloc, path);
     defer alloc.free(resolved);
     const cwd = std.Io.Dir.cwd();
     const parent_sub = std.fs.path.dirname(resolved) orelse ".";
     var dir = cwd.openDir(io, parent_sub, .{ .iterate = true, .follow_symlinks = false }) catch return error.ExternalEdit;
     defer dir.close(io);
-    const dst = try dir.stat(io);
-    if (expected_parent_inode) |ei| {
-        if (dst.inode != ei) return error.ExternalEdit;
-    }
+    try verifyRestoreParentIdentity(io, dir, expected_parent_dev, expected_parent_inode);
     const base = std.fs.path.basename(resolved);
+    try verifyRestoreLeafIdentity(alloc, dir, base, expected_leaf_dev, expected_leaf_inode);
     const current = readRestoreFileFromDir(io, alloc, dir, base) catch |err| switch (err) {
         error.SnapshotFileTooLarge, error.OutOfMemory => return err,
         else => return error.ExternalEdit,
     };
     defer alloc.free(current);
     if (!matchesDigest(current, expected)) return error.ExternalEdit;
+    try verifyRestoreLeafIdentity(alloc, dir, base, expected_leaf_dev, expected_leaf_inode);
     dir.deleteFile(io, base) catch return error.ExternalEdit;
     try fsyncParentDir(dir);
 }
 
-fn writeFileAtomicSync(io: std.Io, alloc: std.mem.Allocator, cwd_path: []const u8, path: []const u8, data: []const u8, expected: [32]u8, expected_parent_inode: ?u64) !void {
+fn deleteCreatedFileSync(io: std.Io, alloc: std.mem.Allocator, cwd_path: []const u8, path: []const u8, expected: [32]u8, expected_parent_inode: ?u64) !void {
+    return deleteCreatedFileCheckedSync(io, alloc, cwd_path, path, expected, null, expected_parent_inode, null, null);
+}
+
+fn writeFileAtomicCheckedSync(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    cwd_path: []const u8,
+    path: []const u8,
+    data: []const u8,
+    expected: [32]u8,
+    expected_parent_dev: ?u64,
+    expected_parent_inode: ?u64,
+    expected_leaf_dev: ?u64,
+    expected_leaf_inode: ?u64,
+) !?tools.PosixFileIdentity {
     const resolved = try resolveSessionPath(cwd_path, alloc, path);
     defer alloc.free(resolved);
     const cwd = std.Io.Dir.cwd();
     const parent_sub = std.fs.path.dirname(resolved) orelse ".";
     var dir = cwd.openDir(io, parent_sub, .{ .iterate = true, .follow_symlinks = false }) catch return error.ExternalEdit;
     defer dir.close(io);
-    const dst = try dir.stat(io);
-    if (expected_parent_inode) |ei| {
-        if (dst.inode != ei) return error.ExternalEdit;
-    }
+    try verifyRestoreParentIdentity(io, dir, expected_parent_dev, expected_parent_inode);
 
     const base = std.fs.path.basename(resolved);
+    try verifyRestoreLeafIdentity(alloc, dir, base, expected_leaf_dev, expected_leaf_inode);
     var atomic = try dir.createFileAtomic(io, base, .{
         .make_path = false,
         .replace = true,
@@ -12153,14 +12304,23 @@ fn writeFileAtomicSync(io: std.Io, alloc: std.mem.Allocator, cwd_path: []const u
 
     try atomic.file.writeStreamingAll(io, data);
     try atomic.file.sync(io);
+    const written_id: ?tools.PosixFileIdentity = if (comptime builtin.os.tag != .windows) tools.statFdIdentity(atomic.file.handle) catch null else null;
+
+    try verifyRestoreLeafIdentity(alloc, dir, base, expected_leaf_dev, expected_leaf_inode);
     const current = readRestoreFileFromDir(io, alloc, dir, base) catch |err| switch (err) {
         error.SnapshotFileTooLarge, error.OutOfMemory => return err,
         else => return error.ExternalEdit,
     };
     defer alloc.free(current);
     if (!matchesDigest(current, expected)) return error.ExternalEdit;
+    try verifyRestoreLeafIdentity(alloc, dir, base, expected_leaf_dev, expected_leaf_inode);
     try atomic.replace(io);
     try fsyncParentDir(dir);
+    return written_id;
+}
+
+fn writeFileAtomicSync(io: std.Io, alloc: std.mem.Allocator, cwd_path: []const u8, path: []const u8, data: []const u8, expected: [32]u8, expected_parent_inode: ?u64) !void {
+    _ = try writeFileAtomicCheckedSync(io, alloc, cwd_path, path, data, expected, null, expected_parent_inode, null, null);
 }
 
 fn strLessThan(_: void, a: []const u8, b: []const u8) bool {
@@ -12213,6 +12373,9 @@ const StepCollector = struct {
                 self.reasoning_bytes += r.len;
                 try emitEvent(self.session, .{ .reasoning_delta = r });
             },
+            .tool_arg_bytes => |n| {
+                if (self.budget_tracker) |bt| bt.noteDeltaBytes(n);
+            },
             .tool_begin => |tb| {
                 if (self.budget_tracker) |bt| bt.noteDeltaBytes(tb.id.len + tb.name.len);
                 try self.calls.append(self.l2, .{
@@ -12222,7 +12385,6 @@ const StepCollector = struct {
                 });
             },
             .tool_args => |ta| {
-                if (self.budget_tracker) |bt| bt.noteDeltaBytes(ta.chunk.len);
                 for (self.calls.items) |*tc| {
                     if (tc.index == ta.index) {
                         try tc.args.appendSlice(self.l2, ta.chunk);
@@ -12266,13 +12428,14 @@ const CompactCollector = struct {
             .reasoning => |r| {
                 if (self.budget_tracker) |bt| bt.noteDeltaBytes(r.len);
             },
+            .tool_arg_bytes => |n| {
+                if (self.budget_tracker) |bt| bt.noteDeltaBytes(n);
+            },
             .tool_begin => |tb| {
                 if (self.budget_tracker) |bt| bt.noteDeltaBytes(tb.id.len + tb.name.len);
                 self.tool_call_count += 1;
             },
-            .tool_args => |ta| {
-                if (self.budget_tracker) |bt| bt.noteDeltaBytes(ta.chunk.len);
-            },
+            .tool_args => {},
             .attempt_discarded => |ad| {
                 if (self.budget_tracker) |bt| bt.noteAttemptDiscarded(ad.reason);
                 self.text.clearRetainingCapacity();
