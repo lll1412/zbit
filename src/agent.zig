@@ -8060,7 +8060,8 @@ fn awaitInteractiveApproval(
         reason;
     const bounded_reason = clampUtf8Bytes(redacted_reason, 512);
     const reason_l0: []u8 = if (bounded_reason.len > 0) try l0.dupe(u8, bounded_reason) else &.{};
-    errdefer if (reason_l0.len > 0) l0.free(reason_l0);
+    var owns_reason_l0 = true;
+    errdefer if (owns_reason_l0 and reason_l0.len > 0) l0.free(reason_l0);
 
     self.interact_mutex.lockUncancelable(self.io);
     const aid = self.next_approval_id;
@@ -8070,6 +8071,7 @@ fn awaitInteractiveApproval(
     self.pending_approval_args_sha256 = args_sha256;
     if (self.pending_approval_reason.len > 0) l0.free(self.pending_approval_reason);
     self.pending_approval_reason = reason_l0;
+    owns_reason_l0 = false;
     self.pending_approval_decision = null;
     if (self.pending_approval_note.len > 0) {
         l0.free(self.pending_approval_note);
@@ -12743,7 +12745,8 @@ fn sendInputImpl(self: *Session, alloc: std.mem.Allocator, env: InputEnvelope) !
     const out_mid = try alloc.dupe(u8, env.message_id);
     errdefer alloc.free(out_mid);
     const out_detail = try alloc.print("accepted ({s})", .{@tagName(env.mode)});
-    errdefer alloc.free(out_detail);
+    var owns_out_detail = true;
+    errdefer if (owns_out_detail) alloc.free(out_detail);
 
     // Issue cancel epoch BEFORE acquiring `child.mailbox_mutex` to preserve lock order
     // (`CancelScope.mutex` -> `sessionCancelWakeCb` -> `mailbox_mutex`) and prevent deadlock.
@@ -12754,32 +12757,38 @@ fn sendInputImpl(self: *Session, alloc: std.mem.Allocator, env: InputEnvelope) !
         defer child.mailbox_mutex.unlock(child.io);
 
         if (child.mailbox_seen_input_ids.contains(env.message_id)) {
+            const dup_detail = try alloc.dupe(u8, "Duplicate message_id ignored");
+            owns_out_detail = false;
             alloc.free(out_detail);
             return .{
                 .status = .duplicate_ignored,
                 .child_session_id = out_cid,
                 .message_id = out_mid,
-                .detail = try alloc.dupe(u8, "Duplicate message_id ignored"),
+                .detail = dup_detail,
             };
         }
 
         if (env.mode == .steer and !child.turn_active_for_steer) {
+            const late_detail = try alloc.dupe(u8, "too_late: steer arrived after child turn ended; use mode=follow_up");
+            owns_out_detail = false;
             alloc.free(out_detail);
             return .{
                 .status = .too_late,
                 .child_session_id = out_cid,
                 .message_id = out_mid,
-                .detail = try alloc.dupe(u8, "too_late: steer arrived after child turn ended; use mode=follow_up"),
+                .detail = late_detail,
             };
         }
 
         if (child.closed) {
+            const closed_detail = try alloc.dupe(u8, "Child session is closed");
+            owns_out_detail = false;
             alloc.free(out_detail);
             return .{
                 .status = .closed,
                 .child_session_id = out_cid,
                 .message_id = out_mid,
-                .detail = try alloc.dupe(u8, "Child session is closed"),
+                .detail = closed_detail,
             };
         }
 
@@ -15581,20 +15590,21 @@ fn buildStagedTreeChildren(
         else
             "";
 
+        var owns_child_strings = true;
         const cid_d = try l0.dupe(u8, cr.child_id);
-        errdefer l0.free(cid_d);
+        errdefer if (owns_child_strings) l0.free(cid_d);
         const pid_d = try l0.dupe(u8, parent_sid);
-        errdefer l0.free(pid_d);
+        errdefer if (owns_child_strings) l0.free(pid_d);
         const role_d = try l0.dupe(u8, if (cr.role.len > 0) cr.role else "explore");
-        errdefer l0.free(role_d);
+        errdefer if (owns_child_strings) l0.free(role_d);
         const obj_d = try l0.dupe(u8, cr.objective);
-        errdefer l0.free(obj_d);
+        errdefer if (owns_child_strings) l0.free(obj_d);
         const call_d: []u8 = if (cr.call_id.len > 0) try l0.dupe(u8, cr.call_id) else &.{};
-        errdefer if (call_d.len > 0) l0.free(call_d);
+        errdefer if (owns_child_strings and call_d.len > 0) l0.free(call_d);
         const wp_d: []u8 = if (cr.child_wal_path.len > 0) try l0.dupe(u8, cr.child_wal_path) else &.{};
-        errdefer if (wp_d.len > 0) l0.free(wp_d);
+        errdefer if (owns_child_strings and wp_d.len > 0) l0.free(wp_d);
         const sum_d: []u8 = if (sum_src.len > 0) try l0.dupe(u8, sum_src) else &.{};
-        errdefer if (sum_d.len > 0) l0.free(sum_d);
+        errdefer if (owns_child_strings and sum_d.len > 0) l0.free(sum_d);
 
         try out.children.append(l0, .{
             .child_session_id = cid_d,
@@ -15613,14 +15623,19 @@ fn buildStagedTreeChildren(
             .summary = sum_d,
             .session = null,
         });
+        owns_child_strings = false;
 
         if ((cr.parent_is_background_receipt or cr.parent_has_committed) and cr.parent_branch_generation == active_parent_gen) {
             for (cr.unconsumed_bg_completions) |bg| {
                 const dedup_key = try l0.print("{s}:{d}:{d}", .{ cr.child_id, bg.child_generation, bg.child_turn_id });
+                var owns_dedup_key = true;
+                errdefer if (owns_dedup_key) l0.free(dedup_key);
                 if (out.seen_completion_keys.contains(dedup_key)) {
+                    owns_dedup_key = false;
                     l0.free(dedup_key);
                 } else {
                     try out.seen_completion_keys.put(l0, dedup_key, {});
+                    owns_dedup_key = false;
                     const rec_err: []const u8 = if (bg.child_status == .needs_reconciliation)
                         "needs_reconciliation"
                     else if (bg.child_status == .not_started)
