@@ -3034,6 +3034,10 @@ fn restoreQueuedFollowUps(l0: std.mem.Allocator, state: *TuiAppState) !void {
     try comp.appendDraftBlock(&state.composer, l0, joined);
     state.cursor = state.composer.items.len;
     state.history_idx = null;
+    state.unknown_slash_confirm_hash = 0;
+    state.slash_popup_dismissed = false;
+    state.slash_arg_dismissed = false;
+    state.at_popup_dismissed = false;
     state.setNotice("interrupted · queued follow-ups returned to composer");
 }
 

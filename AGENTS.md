@@ -32,11 +32,12 @@ Encapsulated `src/tui/*.zig` submodules (behind the `src/tui.zig` facade; extern
 - `tui/input.zig` -> `vaxis`, `../serve.zig`, `theme.zig`, `markdown.zig`, `composer.zig`, `state.zig`, `rpc.zig`, `layout.zig`
 - `tui/render.zig` -> `vaxis`, `theme.zig`, `markdown.zig`, `composer.zig`, `state.zig`, `layout.zig`, `diff.zig`, `chrome.zig`, `sidebar.zig`
 - `tui/chrome_tests.zig` -> `vaxis`, `../serve.zig`, `theme.zig`, `state.zig`, `rpc.zig`, `input.zig`, `render.zig`, `chrome_data.zig`, `chrome.zig`, `sidebar.zig`
-- `tui/tests.zig` -> `vaxis`, `../mem.zig`, `../serve.zig`, and `tui/*` implementation submodules (no dependency on `../tui.zig`)
+- `tui/fsm.zig` -> `(std only)` (abstract TUI state machine + exhaustive model checker; spec in `docs/TUI_FSM.md`, export `docs/tui_fsm.json`)
+- `tui/tests.zig` -> `vaxis`, `../mem.zig`, `../serve.zig`, `fsm.zig`, and `tui/*` implementation submodules (no dependency on `../tui.zig`)
 
 ## 2. File Layout, AST Arch Gate & `pub` Boundary
 
-- `check_arch.zig` parses all `.zig` files recursively under `src/` with `std.zig.Ast` (`24` registered modules: 10 top-level + 14 `tui/*.zig`), failing on any unregistered `.zig` file, forbidden `@import`, top-level `pub` after `§ 2`, or banned API token sequences.
+- `check_arch.zig` parses all `.zig` files recursively under `src/` with `std.zig.Ast` (`25` registered modules: 10 top-level + 15 `tui/*.zig`), failing on any unregistered `.zig` file, forbidden `@import`, top-level `pub` after `§ 2`, or banned API token sequences.
 - Every top-level file in `src/` starts with a module boundary header and organizes sections with:
   `// ════════════════ § 1 公共 API ════════════════`
   `// ════════════════ § 2 ... ════════════════`
