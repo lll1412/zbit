@@ -304,7 +304,10 @@ pub const TracePriority = enum {
 };
 
 pub const TracePopped = struct {
+    /// `borrowed_in_cb`: aliases caller's `inline_out` when `overflow_owned == null`,
+    /// or `overflow_owned` until `deinit()` is called.
     slice: []const u8,
+    /// `owned_transfer`: non-null only for oversized (> 4096B) lines; caller must call `deinit()`.
     overflow_owned: ?[]u8 = null,
 
     pub fn deinit(self: *TracePopped) void {
@@ -348,6 +351,7 @@ fn recordTraceDrop(priority: TracePriority) void {
 }
 
 /// 打开指定路径追踪文件并启用非阻塞 RAM 队列（幂等：已打开时返回 `false`）。
+/// `raw_path` 为 `borrowed_in_cb`（仅在调用期间使用）。
 pub fn initTraceFile(io: std.Io, raw_path: []const u8, permissions: std.Io.File.Permissions) bool {
     if (raw_path.len == 0) return false;
     g_trace_file_mutex.lockUncancelable(io);
@@ -370,6 +374,7 @@ pub fn initTraceFile(io: std.Io, raw_path: []const u8, permissions: std.Io.File.
 }
 
 /// 启用可选 L1 体验追踪（仅当环境变量 `ZBIT_TRACE_FILE` 存在且非空时生效，默认 0 开销）。
+/// `env_map` 为 `borrowed_in_cb`（仅在调用期间读取）。
 pub fn initTraceFromEnv(io: std.Io, env_map: *const std.process.Environ.Map) void {
     const raw_path = env_map.get("ZBIT_TRACE_FILE") orelse return;
     _ = initTraceFile(io, raw_path, .default_file);
@@ -450,6 +455,7 @@ pub fn traceNowMs(io: std.Io) i64 {
 }
 
 /// 非阻塞写入有界 RAM 队列（互斥锁内绝不执行任何磁盘系统调用）。
+/// `json_line` 为 `copied_by_callee`：内容会被复制到固定槽位或内部溢出缓冲，调用方返回后可立即复用或释放。
 /// 队列满时立即丢弃并递增对应优先级原子计数。
 pub fn tryEmitTraceJsonLine(io: std.Io, priority: TracePriority, json_line: []const u8) void {
     if (!isTraceEnabled()) return;
@@ -494,12 +500,15 @@ pub fn tryEmitTraceJsonLine(io: std.Io, priority: TracePriority, json_line: []co
     if (enqueued) g_trace_wake.set(io);
 }
 
-/// 兼容入口：以 `.critical` 优先级非阻塞入队一行完整 JSON（末尾无需换行）。
+/// 兼容入口：以 `.critical` 优先级非阻塞入队一行完整 JSON（末尾无需换行；`json_line` 为 `copied_by_callee`）。
 pub fn writeTraceJsonLine(io: std.Io, json_line: []const u8) void {
     tryEmitTraceJsonLine(io, .critical, json_line);
 }
 
-/// 从 RAM 队列弹出一条待写记录（零磁盘 I/O；若使用 overflow，调用方须调用 `deinit()` 释放）。
+/// 从 RAM 队列弹出一条待写记录（零磁盘 I/O）。
+/// `inline_out` 为 `borrowed_in_cb`（当行长 <= 4096 字节时写入调用方缓冲）；
+/// 返回 `TracePopped` 中 `slice` 为 `borrowed_in_cb`（指向 `inline_out` 或 `overflow_owned`），
+/// `overflow_owned` 为 `owned_transfer`（非空时调用方须调用 `deinit()` 释放）。
 pub fn popTraceLine(io: std.Io, inline_out: *[TRACE_SLOT_BYTES]u8) ?TracePopped {
     g_trace_queue_mutex.lockUncancelable(io);
     defer g_trace_queue_mutex.unlock(io);
@@ -523,6 +532,7 @@ pub fn popTraceLine(io: std.Io, inline_out: *[TRACE_SLOT_BYTES]u8) ?TracePopped 
 }
 
 /// 将一批 JSON 行写入追踪文件（由后台写盘协程或 `flushTrace` 调用，绝不在入队热路径执行）。
+/// `lines` 及其元素均为 `borrowed_in_cb`（仅在写盘期间只读借用）。
 pub fn writeTraceBatchToFile(io: std.Io, lines: []const []const u8) void {
     if (lines.len == 0) return;
     g_trace_file_mutex.lockUncancelable(io);

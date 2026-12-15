@@ -221,7 +221,6 @@ pub fn runWithOptions(
     while (!state.should_quit) {
         var ev: AppEvent = if (deferred_mouse) |mouse| .{ .mouse = mouse } else loop.nextEvent() catch break;
         const batch_start_ns = std.Io.Timestamp.now(io, .awake).nanoseconds;
-        ui_trace.beginBatch(&state, batch_start_ns);
         deferred_mouse = null;
         state.immediate_render_needed = false;
         state.break_event_batch = false;
@@ -234,12 +233,13 @@ pub fn runWithOptions(
                 state.immediate_render_needed = true;
                 break;
             }
+            ui_trace.snapshotStep(&state, batch_start_ns);
             try dispatchAppEvent(l0, &vx, tty.writer(), client, &state, ev);
+            ui_trace.observeStep(&state);
             if (state.should_quit or state.break_event_batch or drained >= Layout.batch_drain_max_events) break;
             ev = (loop.tryEvent() catch null) orelse break;
         }
         state.break_event_batch = false;
-        ui_trace.endBatch(&state);
         if (state.editor_requested) {
             state.editor_requested = false;
             runExternalEditor(l0, io, env_map, &vx, &tty, &loop, &state);
@@ -1089,7 +1089,7 @@ const UiTelemetryTracker = struct {
     last_slow_emit_ns: i96 = 0,
     slow_coalesced: u32 = 0,
 
-    fn beginBatch(self: *UiTelemetryTracker, state: *const TuiAppState, start_ns: i96) void {
+    fn snapshotStep(self: *UiTelemetryTracker, state: *const TuiAppState, start_ns: i96) void {
         self.prev_panel_open = state.panel.open;
         self.prev_panel_tab = state.panel.tab;
         self.prev_rewind_open = state.rewind_panel_open;
@@ -1108,7 +1108,7 @@ const UiTelemetryTracker = struct {
         }
     }
 
-    fn endBatch(self: *UiTelemetryTracker, state: *const TuiAppState) void {
+    fn observeStep(self: *UiTelemetryTracker, state: *const TuiAppState) void {
         if (!self.prev_panel_open and state.panel.open) {
             self.notePendingStart();
             self.pending_panel_open = @tagName(state.panel.tab);
@@ -1823,28 +1823,32 @@ test "UiTelemetryTracker emits sanitized semantic ui_action events and coalesces
 
     var tracker: UiTelemetryTracker = .{};
 
-    // 1. panel_open + view_switch + prompt_submit + interrupt
-    tracker.beginBatch(&state, 1_000_000);
+    // 1. panel_open + view_switch + prompt_submit + interrupt (even when fast RPC clears req_turn_send in same batch)
+    tracker.snapshotStep(&state, 1_000_000);
     state.panel.openTab(.context);
     state.view_mode = .verbose;
     state.req_turn_send = 42;
     state.turn_interrupt_requested = true;
-    tracker.endBatch(&state);
+    tracker.observeStep(&state);
+
+    tracker.snapshotStep(&state, 1_000_000);
+    state.req_turn_send = null;
+    tracker.observeStep(&state);
     tracker.flushAfterRender(io, 1_200_000, 1_500_000);
 
     // 2. panel_close + slow_frame coalescing
-    tracker.beginBatch(&state, 2_000_000);
+    tracker.snapshotStep(&state, 2_000_000);
     state.panel.open = false;
-    tracker.endBatch(&state);
+    tracker.observeStep(&state);
     // First slow frame (20ms) emits immediately
     tracker.flushAfterRender(io, 10_000_000, 30_000_000);
     // Second slow frame 100ms later is coalesced
-    tracker.beginBatch(&state, 130_000_000);
-    tracker.endBatch(&state);
+    tracker.snapshotStep(&state, 130_000_000);
+    tracker.observeStep(&state);
     tracker.flushAfterRender(io, 130_000_000, 150_000_000);
     // Third slow frame >1000ms later emits with coalesced=1
-    tracker.beginBatch(&state, 1_130_000_000);
-    tracker.endBatch(&state);
+    tracker.snapshotStep(&state, 1_130_000_000);
+    tracker.observeStep(&state);
     tracker.flushAfterRender(io, 1_130_000_000, 1_150_000_000);
 
     mem_mod.deinitTrace(io);
