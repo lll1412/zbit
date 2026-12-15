@@ -18,9 +18,12 @@ python3 bench/tui_metrics_report.py summarize --label X --inproc run1.json ... -
 python3 bench/tui_pty_metrics.py --json pty.json
 python3 bench/tui_metrics_report.py tables out.json
 python3 bench/tui_metrics_report.py compare bench/tui_metrics_baseline.json out.json
+# 3. real PTY against the live local LLM gateway (strictly serial -j 1, default http://127.0.0.1:9527/v1 qwen4-35b-a3b)
+python3 bench/tui_pty_metrics.py --live --json bench/tui_metrics_live.json
+python3 bench/tui_metrics_report.py tables bench/tui_metrics_live.json
 ```
 
-Committed artifacts (ReleaseFast): baseline [`tui_metrics_baseline.json`](tui_metrics_baseline.json) (`main@c75ff38`) and post-merge final [`tui_metrics_after.json`](tui_metrics_after.json) (`perf/tui-metrics` merged with `main@aa01287`).
+Committed artifacts (ReleaseFast): baseline [`tui_metrics_baseline.json`](tui_metrics_baseline.json) (`main@c75ff38`), post-merge final [`tui_metrics_after.json`](tui_metrics_after.json) (`perf/tui-metrics` merged with `main@aa01287`, including `live_pty`), and standalone live LLM capture [`tui_metrics_live.json`](tui_metrics_live.json).
 
 ### What is measured
 
@@ -33,7 +36,8 @@ Committed artifacts (ReleaseFast): baseline [`tui_metrics_baseline.json`](tui_me
 | layout of huge markdown / diff | same | 256 KiB and 1 MiB markdown at 80 / 200 cols (ingest, cold frame = full layout, hot frame); 26k-line diff, unified + split |
 | keypress-to-screen latency | `tui_pty_metrics.py` | write one byte to the PTY master, time until the synchronized frame that contains it ends |
 | frame rate / dropped frames under SSE streaming | `tui_pty_metrics.py` | mock server streams 1000 / 4000 / 8000 chars/s; dropped = missed 60 fps slots; late = gap > 25 ms |
-| cold start to first frame, CPU, peak RSS | `tui_pty_metrics.py` | spawn -> first painted frame with content; rusage of the exited child |
+| cold start to first frame, CPU, peak RSS | `tui_pty_metrics.py` | spawn -> first painted frame with content; `/proc/<pid>/status` `VmHWM` |
+| live local LLM streaming (`qwen4-35b-a3b`) | `tui_pty_metrics.py --live` | serial `-j 1` real PTY against `http://127.0.0.1:9527/v1`: TTFT->screen, SSE->screen, FPS / dropped frames, terminal bytes/token, CPU% & `VmHWM` |
 
 ## Cumulative Summary (`Baseline → Opt 1 → Opt 2 → Opt 3 → Post-merge`)
 
@@ -542,3 +546,46 @@ Laying out a 26,000-line unified/split diff (`1,000` hunks × 10 removed + 10 ad
 | stream_fast_100turns | | | 5614 | 60.8 | 16.72 / 16.82 / 16.89 | 0 | 0 | 2.7 | 21.3 |
 | stream_long_answer | | | 5662 | 60.4 | 16.72 / 16.77 / 17.14 | 0 | 0 | 3.8 | 37.8 |
 | resize_100turns | resize→frame p50 0.93 (max 1.16) | | 8707 | | | | | | 15.5 |
+
+## Live Local LLM PTY Streaming (`qwen4-35b-a3b` @ `127.0.0.1:9527/v1`)
+
+Measured strictly serially (`-j 1`) against the unified local Basalt gateway (`ZBIT_LIVE_URL=http://127.0.0.1:9527/v1`,
+auto-discovered model `qwen4-35b-a3b`, 262,144-token context on RTX 5090). This check is gated behind `--live` and
+never runs during offline `zig build test-all`.
+
+### Methodology
+- `bench/tui_pty_metrics.py --live` configures an isolated `zbit` session (`tui.view=verbose`, `effort=low`,
+  `max_tokens=900`) so **every** streamed token — both `reasoning_content` thinking tokens and mixed Chinese (`中文`) /
+  English Markdown prose, `**bold**` / `` `inline code` ``, a 22-line ```` ```zig ```` code block, a 4-row Markdown
+  table, and a bulleted list — visibly mutates and scrolls the terminal grid on screen.
+- A single-threaded `TCP_NODELAY` loopback SSE observer forwards `zbit`'s unmodified agent prompt + tool schema (`2,280`
+  prompt tokens) to `127.0.0.1:9527/v1/chat/completions` line-by-line with immediate flush, recording exact upstream
+  first-token arrival (`upstream_ttft_ms`), exact `usage.completion_tokens` / `reasoning_tokens`, and the exact
+  synchronized `CSI ?2026h ... CSI ?2026l` frame timestamps on the PTY master.
+- **Cold-prefill vs warm-KV TTFT**: Run 1 of `80x24` prefills `zbit`'s 2,280-token agent system prompt + tool
+  definitions (`144.6–150.6 ms` end-to-end TTFT-to-screen); subsequent runs hit Basalt's prefix KV cache (`18.0–23.4 ms`
+  end-to-end TTFT-to-screen). Pure TUI latency from first SSE token arrival to the first flushed screen frame
+  (`TUI SSE→screen`) is **`0.20–0.23 ms` p50 (`200–230 µs`)**.
+
+### Live Baseline (`main@c75ff38`, ReleaseFast, `n=5` serial runs/size)
+
+| size | TTFT→screen p50 ms [min–max] | upstream TTFT p50 ms | TUI SSE→screen p50 ms | tok/s p50 | tokens p50 (think / ans) | fps p50 | gap p50 / p95 / max ms | late >25 ms | dropped | term B/tok p50 | term B/frame p50 | TUI CPU % core | CPU µs/tok | peak RSS (VmHWM) MiB |
+| :-- | :-- | --: | --: | --: | --: | --: | --: | --: | --: | --: | --: | --: | --: | --: |
+| 80x24 | 19.3 [17.7–144.6] | 18.0 | 0.23 | 476 | 900 (452 / 448) | 61.0 | 16.74 / 16.80 / 16.88 | 0 | 0 | 76.9 | 175 | 1.98% | 44.4 | 10.0 |
+| 120x40 | 20.0 [18.4–20.4] | 18.3 | 0.23 | 450 | 900 (450 / 450) | 61.0 | 16.73 / 16.83 / 16.93 | 0 | 0 | 102.8 | 157 | 1.88% | 44.4 | 10.7 |
+
+### Live Post-merge Results (`perf/tui-metrics` on `main@aa01287`, ReleaseFast, `n=5` serial runs/size, [`tui_metrics_live.json`](tui_metrics_live.json))
+
+| size | TTFT→screen p50 ms [min–max] | upstream TTFT p50 ms | TUI SSE→screen p50 ms | tok/s p50 | tokens p50 (think / ans) | fps p50 | gap p50 / p95 / max ms | late >25 ms | dropped | term B/tok p50 | term B/frame p50 | TUI CPU % core | CPU µs/tok | peak RSS (VmHWM) MiB |
+| :-- | :-- | --: | --: | --: | --: | --: | --: | --: | --: | --: | --: | --: | --: | --: |
+| 80x24 | 20.5 [19.2–150.6] | 18.9 | 0.23 | 445 | 900 (451 / 449) | 60.6 | 16.73 / 16.77 / 16.88 | 0 | 0 | 78.5 | 166 | 2.33% | 55.6 | 11.0 |
+| 120x40 | 19.0 [18.0–19.6] | 17.0 | 0.20 | 437 | 900 (450 / 450) | 60.4 | 16.73 / 16.82 / 16.98 | 0 | 0 | 96.3 | 158 | 2.75% | 66.7 | 11.7 |
+
+- **Zero dropped or late frames** across all `10` live `qwen4-35b-a3b` runs (`~1,000` frames at `437–445 tok/s`): max
+  inter-frame gap was **`16.88 ms`** (`80x24`) and **`16.98 ms`** (`120x40`), well under the `25.0 ms` late threshold.
+- **Sub-millisecond TUI first-token paint**: `zbit` turns the first arriving SSE token into a flushed synchronized
+  terminal frame in **`0.23 ms` (`80x24`) / `0.20 ms` (`120x40`)** (`prompt_ack_ms` on pressing `Enter` is `0.14–0.16 ms`).
+- **Diff-output & resource efficiency**: `vaxis` cell diffing + 60 Hz stream coalescing (~7.4 tokens coalesced per frame
+  at ~445 tok/s) writes only **`78.5 B/tok`** (`166 B/frame` p50 at `80x24`) and **`96.3 B/tok`** (`158 B/frame` p50 at
+  `120x40`, down from `102.8 B/tok` on baseline), using **`2.33%–2.75%`** of a single CPU core and **`11.0–11.7 MiB`**
+  peak RSS (`VmHWM`).

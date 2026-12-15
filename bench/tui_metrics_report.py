@@ -63,6 +63,8 @@ def summarize(a) -> dict:
                 for tgt, src in zip(merged["runs"], d["runs"]):
                     tgt.update({k: v for k, v in src.items() if k not in ("cols", "rows")})
         out["pty"] = merged
+    if a.live_pty:
+        out["live_pty"] = json.loads(Path(a.live_pty).read_text())
     Path(a.json_out).write_text(json.dumps(out, indent=1))
     return out
 
@@ -140,13 +142,45 @@ def table_pty(d: dict) -> list[str]:
     return L
 
 
+def table_live_pty(d: dict) -> list[str]:
+    lp = d if d.get("schema") == "zbit-tui-pty-live-metrics/1" else d.get("live_pty")
+    if not lp:
+        return []
+    L = [
+        f"Live model: `{lp['model']}` @ `{lp['live_url']}` (`-j {lp.get('jobs', 1)}`, `max_tokens={lp['max_tokens']}`, `n={lp['repeats']}` serial runs/size)",
+        "",
+        "| size | TTFT→screen p50 ms [min–max] | upstream TTFT p50 ms | TUI SSE→screen p50 ms | tok/s p50 | tokens p50 (think / ans) | fps p50 | gap p50 / p95 / max ms | late >25 ms | dropped | term B/tok p50 | term B/frame p50 | TUI CPU % core | CPU µs/tok | peak RSS (VmHWM) MiB |",
+        "| :-- | :-- | --: | --: | --: | :-- | --: | :-- | --: | --: | --: | --: | --: | --: | --: |",
+    ]
+    for r in lp["runs"]:
+        s = r["summary"]
+        tt = s["ttft_to_screen_ms"]
+        ans_med = statistics.median([float(x["answer_tokens"]) for x in r["samples"]])
+        L.append(
+            f"| {r['cols']}x{r['rows']} | {tt['p50']:.1f} [{tt['min']:.1f}–{tt['max']:.1f}] | "
+            f"{s['upstream_ttft_ms']['p50']:.1f} | {s['tui_token_to_screen_ms']['p50']:.2f} | "
+            f"{s['llm_tokens_per_s']['p50']:.0f} | {s['completion_tokens']['p50']:.0f} ({s['reasoning_tokens']['p50']:.0f} / {ans_med:.0f}) | "
+            f"{s['fps']['p50']:.1f} | {s['frame_gap_p50_ms']['p50']:.2f} / {s['frame_gap_p95_ms']['p50']:.2f} / {s['frame_gap_max_ms']:.2f} | "
+            f"{s['late_frames_gt_25ms_total']} | {s['dropped_frames_total']} | "
+            f"{s['term_bytes_per_token']['p50']:.1f} | {s['bytes_per_frame_p50']['p50']:.0f} | "
+            f"{s['cpu_pct_of_core']['p50']:.2f}% | {s['cpu_us_per_token']['p50']:.1f} | "
+            f"{s['peak_rss_kib']['max'] / 1024.0:.1f} |"
+        )
+    return L
+
+
 def tables(a) -> None:
     d = json.loads(Path(a.file).read_text())
+    if d.get("schema") == "zbit-tui-pty-live-metrics/1":
+        print("\n".join(table_live_pty(d)))
+        return
     print("\n".join(table_frames(d)))
     print()
     print("\n".join(table_huge(d)))
     print()
     print("\n".join(table_pty(d)))
+    if d.get("live_pty"):
+        print("\n".join(table_live_pty(d)))
 
 
 def compare(a) -> None:
@@ -182,6 +216,7 @@ def main() -> int:
     s.add_argument("--label", required=True)
     s.add_argument("--inproc", nargs="+", required=True)
     s.add_argument("--pty", nargs="*")
+    s.add_argument("--live-pty", default="")
     s.add_argument("--json-out", required=True)
     t = sub.add_parser("tables")
     t.add_argument("file")
