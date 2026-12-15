@@ -844,6 +844,15 @@ class ScenarioMock:
             self.server.server_close()
 
 
+def _tiny_png(w: int = 4, h: int = 4) -> bytes:
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    raw = b"".join(b"\x00" + bytes([200, 60, 60]) * w for _ in range(h))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+
+
 class Harness:
     """Temp HOME / config / workspace with a configured provider pointing at `ScenarioMock`."""
 
@@ -863,6 +872,16 @@ class Harness:
         self.env = env
         if layout == "classic":
             env["ZBIT_FOCUS"] = "0"
+        # Fake clipboard reader so Ctrl+V yields a PNG (the TUI shells out to wl-paste / xclip).
+        bindir = self.root / "bin"
+        bindir.mkdir()
+        png = bindir / "clip.png"
+        png.write_bytes(_tiny_png())
+        for tool in ("wl-paste", "xclip"):
+            exe = bindir / tool
+            exe.write_text(f"#!/bin/sh\ncat '{png}'\n")
+            exe.chmod(0o755)
+        env["PATH"] = f"{bindir}:{env.get('PATH', '')}"
         if configured:
             run_cli(["config", "set", "provider.base_url", f"http://127.0.0.1:{mock.port}/v1"], self.ws, env)
             run_cli(["config", "set", "provider.api_key", "test-key"], self.ws, env)

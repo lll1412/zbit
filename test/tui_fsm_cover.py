@@ -60,6 +60,8 @@ class Driver:
         self.mock.start()
         first_run = root == "first_run"
         self.h = Harness(self.mock, layout=layout, permission="auto", configured=not first_run)
+        if first_run:
+            self.mock.models_delay = 1.2  # keep the provider probe in flight so `setup_checking` is observable
         args = None
         self.p = self.h.session(cols, rows, args)
         self.skip_reason = ""
@@ -77,8 +79,23 @@ class Driver:
     def text(self) -> str:
         return self.p.screen.full_text()
 
-    def settle(self, secs: float = 0.2) -> None:
-        self.p.drain(secs)
+    def settle(self, secs: float = 0.2, quiet: float = 0.09) -> None:
+        """Drain until the terminal output has been quiet for `quiet` s (at most `secs` + quiet)."""
+        end = time.monotonic() + secs
+        last = len(self.p.screen.raw_bytes)
+        quiet_since = time.monotonic()
+        while True:
+            self.p.drain(0.02)
+            now = time.monotonic()
+            n = len(self.p.screen.raw_bytes)
+            if n != last:
+                last, quiet_since = n, now
+            elif now - quiet_since >= quiet:
+                return
+            if now >= end and n == last:
+                return
+            if now > end + 1.0:
+                return  # busy animation (spinner): give up waiting for silence
 
     def wait_start(self) -> None:
         self.p.wait_for(lambda s: "mock-qwen4" in s.full_text() or "Set up a provider" in s.full_text()
@@ -124,12 +141,18 @@ class Driver:
             self.server_event(event_id)
         else:
             raise Skip(f"unknown event kind {kind}")
-        self.settle(0.25)
+        self.settle(0.15)
 
     def server_event(self, event_id: str) -> None:
         m = self.mock
-        if event_id in ("frame", "rsp_turns"):
-            return  # produced by the TUI itself; the settle() after apply() lets it happen
+        if event_id in ("frame", "rsp_turns", "rsp_preview"):
+            return  # produced by the TUI itself (render / its own request); settle() lets it happen
+        if event_id == "rsp_probe_ok":
+            m.models_status = 200
+            return self.settle(1.6)
+        if event_id == "rsp_probe_fail":
+            m.models_status = 500
+            return self.settle(1.6)
         if event_id in ("sse_text", "sse_diff", "sse_approval", "sse_question", "sse_done_ok", "sse_done_err"):
             if m.ctl_open == 0:
                 raise Skip("needs a running controllable turn")
