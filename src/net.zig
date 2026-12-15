@@ -382,38 +382,76 @@ pub const SseFrameResult = union(enum) {
     protocol_err,
 };
 
+pub const SseScanCursor = struct {
+    line_start: usize = 0,
+    scan_pos: usize = 0,
+    event_start: ?usize = null,
+
+    pub fn reset(self: *SseScanCursor) void {
+        self.line_start = 0;
+        self.scan_pos = 0;
+        self.event_start = null;
+    }
+};
+
 pub const SseScanner = struct {
     max_frame_bytes: usize = 2 * 1024 * 1024,
 
     /// 零分配 SSE 帧切分：支持 LF/CRLF/CR 空行边界与多行 data: 字段，就地提取原始 data 块。
     /// 若出现多行 `data:`，调用方通过 SseScanner.extractDataInto 拼装到固定 L4/L2 缓冲，保持本扫描零分配。
     pub fn nextFrame(self: *const SseScanner, buf: []const u8) SseFrameResult {
-        if (buf.len == 0) return .{ .need_more = 0 };
-        var pos: usize = 0;
-        var event_start: ?usize = null;
+        var cursor: SseScanCursor = .{};
+        return self.nextFrameIncremental(buf, &cursor, false);
+    }
 
-        while (pos < buf.len) {
-            if (pos > self.max_frame_bytes) return .too_large;
-            const line_end = findLineEnd(buf, pos) orelse {
-                if (buf.len > self.max_frame_bytes) return .too_large;
-                return .{ .need_more = pos };
+    /// 增量 SSE 帧切分：复用 `cursor` 避免半帧重复从头扫描，并在 `at_eof=true` 时提交末尾独立 `\r` 分隔符。
+    pub fn nextFrameIncremental(
+        self: *const SseScanner,
+        buf: []const u8,
+        cursor: *SseScanCursor,
+        at_eof: bool,
+    ) SseFrameResult {
+        if (buf.len == 0) {
+            cursor.reset();
+            return if (at_eof) .eof else .{ .need_more = 0 };
+        }
+        if (cursor.line_start > buf.len or cursor.scan_pos < cursor.line_start or cursor.scan_pos > buf.len) {
+            cursor.reset();
+        }
+
+        while (cursor.line_start < buf.len) {
+            const frame_origin = cursor.event_start orelse cursor.line_start;
+            if (cursor.line_start - frame_origin > self.max_frame_bytes) return .too_large;
+
+            const line_end = findLineEndEof(buf, cursor.scan_pos, at_eof) orelse {
+                if (buf.len - frame_origin > self.max_frame_bytes) return .too_large;
+                if (!at_eof and buf.len > cursor.line_start and buf[buf.len - 1] == '\r') {
+                    cursor.scan_pos = buf.len - 1;
+                } else {
+                    cursor.scan_pos = buf.len;
+                }
+                return .{ .need_more = cursor.line_start };
             };
-            const line = buf[pos..line_end.content_end];
+            const line = buf[cursor.line_start..line_end.content_end];
             if (line.len == 0) {
-                if (event_start) |start| {
-                    return .{ .frame = .{
-                        .data = buf[start..pos],
+                if (cursor.event_start) |start| {
+                    const res: SseFrameResult = .{ .frame = .{
+                        .data = buf[start..cursor.line_start],
                         .consumed = line_end.next_pos,
                     } };
+                    cursor.reset();
+                    return res;
                 }
                 // 前导空行跳过
-                pos = line_end.next_pos;
+                cursor.line_start = line_end.next_pos;
+                cursor.scan_pos = line_end.next_pos;
                 continue;
             }
-            if (event_start == null) event_start = pos;
-            pos = line_end.next_pos;
+            if (cursor.event_start == null) cursor.event_start = cursor.line_start;
+            cursor.line_start = line_end.next_pos;
+            cursor.scan_pos = line_end.next_pos;
         }
-        return .{ .need_more = 0 };
+        return if (at_eof) .eof else .{ .need_more = cursor.line_start };
     }
 
     /// 把一帧原始事件行里的一个或多个 `data:` 行拼接进固定 caller_buf（以 \n 分隔），零堆分配。
@@ -422,7 +460,7 @@ pub const SseScanner = struct {
         var data_lines: usize = 0;
         var pos: usize = 0;
         while (pos < frame_raw.len) {
-            const le = findLineEnd(frame_raw, pos) orelse LineEnd{
+            const le = findLineEndEof(frame_raw, pos, true) orelse LineEnd{
                 .content_end = frame_raw.len,
                 .next_pos = frame_raw.len,
             };
@@ -494,13 +532,17 @@ const LineEnd = struct {
 };
 
 fn findLineEnd(buf: []const u8, start: usize) ?LineEnd {
+    return findLineEndEof(buf, start, false);
+}
+
+fn findLineEndEof(buf: []const u8, start: usize, at_eof: bool) ?LineEnd {
     var i = start;
     while (i < buf.len) : (i += 1) {
         if (buf[i] == '\r') {
             if (i + 1 < buf.len and buf[i + 1] == '\n') {
                 return .{ .content_end = i, .next_pos = i + 2 };
             }
-            if (i + 1 == buf.len) return null; //Wait for possible trailing \n
+            if (i + 1 == buf.len and !at_eof) return null; //Wait for possible trailing \n
             return .{ .content_end = i, .next_pos = i + 1 };
         }
         if (buf[i] == '\n') {
@@ -588,6 +630,41 @@ test "SseScanner handles split CRLF boundary and too_large with zero allocations
     try std.testing.expectEqual(@as(usize, 0), counting.alloc_calls);
 }
 
+test "SseScanner incremental cursor avoids rescanning and flushes trailing CR at EOF" {
+    var counting = mem_mod.CountingAllocator.init(std.testing.allocator);
+    _ = counting.allocator();
+    const scanner: SseScanner = .{ .max_frame_bytes = 256 };
+
+    const stream = "data: {\"a\":1}\r\rdata: [DONE]\r\r";
+    var cursor: SseScanCursor = .{};
+
+    // Feed up to the first frame + partial second frame ending in first \r
+    const split1 = "data: {\"a\":1}\r\rdata: [DONE]\r".len;
+    switch (scanner.nextFrameIncremental(stream[0..split1], &cursor, false)) {
+        .frame => |f| {
+            var out: [64]u8 = undefined;
+            const d = try SseScanner.extractDataInto(f.data, &out);
+            try std.testing.expectEqualStrings("{\"a\":1}", d);
+            // Remaining starts at `data: [DONE]\r` without final `\r`
+            const rem = stream[f.consumed..split1];
+            switch (scanner.nextFrameIncremental(rem, &cursor, false)) {
+                .need_more => {},
+                else => return error.TestUnexpectedResult,
+            }
+            // Now deliver final `\r` at EOF
+            switch (scanner.nextFrameIncremental(stream[f.consumed..], &cursor, true)) {
+                .frame => |f2| {
+                    const d2 = try SseScanner.extractDataInto(f2.data, &out);
+                    try std.testing.expectEqualStrings("[DONE]", d2);
+                },
+                else => return error.TestUnexpectedResult,
+            }
+        },
+        else => return error.TestUnexpectedResult,
+    }
+    try std.testing.expectEqual(@as(usize, 0), counting.alloc_calls);
+}
+
 test "CancelSignal wakes waitReadableOrCancel immediately on stalled socket and honors timeout" {
     const io = std.testing.io;
     const pair = try UnixSocketPair.create();
@@ -655,4 +732,38 @@ test "SocketDeadlineGuard shuts down stalled blocking read after timeout" {
     const n = r.interface.readSliceShort(&dst) catch 0;
     try std.testing.expectEqual(@as(usize, 0), n);
     try std.testing.expect(guard.didTimeOut());
+}
+
+test "qa SseScanner incremental >32 KiB frame advances scan_pos monotonically with 0 allocations" {
+    const gpa = std.testing.allocator;
+    var counting = mem_mod.CountingAllocator.init(gpa);
+    _ = counting.allocator();
+    const scanner: SseScanner = .{ .max_frame_bytes = 256 * 1024 };
+
+    const body_len: usize = 40 * 1024;
+    var frame_buf = try gpa.alloc(u8, body_len + 32);
+    defer gpa.free(frame_buf);
+    @memcpy(frame_buf[0..6], "data: ");
+    @memset(frame_buf[6 .. 6 + body_len], 'a');
+    frame_buf[6 + body_len] = '\r';
+    frame_buf[6 + body_len + 1] = '\r';
+    const total_len = 6 + body_len + 2;
+
+    var cursor: SseScanCursor = .{};
+    var pos: usize = 1024;
+    var prev_scan_pos: usize = 0;
+    while (pos < total_len - 1) : (pos += 1024) {
+        switch (scanner.nextFrameIncremental(frame_buf[0..pos], &cursor, false)) {
+            .need_more => {
+                try std.testing.expect(cursor.scan_pos >= prev_scan_pos);
+                prev_scan_pos = cursor.scan_pos;
+            },
+            else => return error.TestUnexpectedResult,
+        }
+    }
+    switch (scanner.nextFrameIncremental(frame_buf[0..total_len], &cursor, true)) {
+        .frame => |f| try std.testing.expectEqual(total_len, f.consumed),
+        else => return error.TestUnexpectedResult,
+    }
+    try std.testing.expectEqual(@as(usize, 0), counting.alloc_calls);
 }

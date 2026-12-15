@@ -1362,7 +1362,7 @@ fn execSessionResume(
     const allocs = mem_mod.Allocators.init(gpa);
     var ext = try loadRuntimeExt(gpa, io, env_map, canon_cwd, .{});
     defer ext.deinit();
-    var reg = try tools_mod.Registry.init(gpa, false);
+    var reg = try tools_mod.Registry.initProfile(gpa, .core, false);
     defer reg.deinit();
 
     if (prompt.len > 0 and ext.config.effectiveEndpoint().len == 0) {
@@ -1376,7 +1376,7 @@ fn execSessionResume(
     const target_dir = std.fs.path.dirname(target) orelse ".";
     const blob_dir = try std.fs.path.join(gpa, &.{ target_dir, "blobs" });
     defer gpa.free(blob_dir);
-    const session = try agent_mod.Session.create(&allocs, io, buildSessionConfig(
+    var sess_cfg = buildSessionConfig(
         &ext,
         env_map,
         canon_cwd,
@@ -1387,7 +1387,9 @@ fn execSessionResume(
         false,
         200,
         0,
-    ), &ext, &reg);
+    );
+    sess_cfg.subagent_tool_tier = .compact_task_only;
+    const session = try agent_mod.Session.create(&allocs, io, sess_cfg, &ext, &reg);
     defer session.deinit();
     session.switchToWal(target) catch |err| switch (err) {
         error.SessionLocked => {

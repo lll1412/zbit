@@ -624,66 +624,6 @@ pub const Command = union(enum) {
     close,
 };
 
-fn isNonEmptyTrimmedString(v: std.json.Value) bool {
-    return v == .string and std.mem.trim(u8, v.string, " \t\r\n").len > 0;
-}
-
-fn isValidCoercedInt(v: std.json.Value) bool {
-    return switch (v) {
-        .integer, .null => true,
-        .float => |f| std.math.isFinite(f) and @floor(f) == f,
-        .string => |s| blk: {
-            const t = std.mem.trim(u8, s, " \t\r\n");
-            if (t.len == 0) break :blk false;
-            _ = std.fmt.parseInt(i64, t, 10) catch break :blk false;
-            break :blk true;
-        },
-        else => false,
-    };
-}
-
-fn isValidCoercedNumber(v: std.json.Value) bool {
-    return switch (v) {
-        .integer, .null => true,
-        .float => |f| std.math.isFinite(f),
-        .string => |s| blk: {
-            const t = std.mem.trim(u8, s, " \t\r\n");
-            if (t.len == 0) break :blk false;
-            const parsed = std.fmt.parseFloat(f64, t) catch break :blk false;
-            break :blk std.math.isFinite(parsed);
-        },
-        else => false,
-    };
-}
-
-fn isValidCoercedBool(v: std.json.Value) bool {
-    return switch (v) {
-        .bool, .null => true,
-        .string => |s| blk: {
-            const t = std.mem.trim(u8, s, " \t\r\n");
-            break :blk std.ascii.eqlIgnoreCase(t, "true") or std.ascii.eqlIgnoreCase(t, "false");
-        },
-        else => false,
-    };
-}
-
-fn isStringArray(v: std.json.Value) bool {
-    if (v != .array) return false;
-    for (v.array.items) |it| {
-        if (it != .string) return false;
-    }
-    return true;
-}
-
-fn isValidEditItem(v: std.json.Value) bool {
-    if (v != .object) return false;
-    const eo = v.object;
-    const old_v = eo.get("old_text") orelse eo.get("oldText") orelse return false;
-    if (old_v != .string or old_v.string.len == 0) return false;
-    const new_v = eo.get("new_text") orelse eo.get("newText") orelse return false;
-    return new_v == .string;
-}
-
 /// 校验 tool_call 参数是否为合法 JSON 对象；合法返回 null，畸形返回 owned_transfer 自愈错误模板。
 pub fn validateToolCallArgsJson(alloc: std.mem.Allocator, tool_name: []const u8, args_json: []const u8) !?[]u8 {
     const trimmed = std.mem.trim(u8, args_json, " \t\r\n");
@@ -870,401 +810,17 @@ pub fn validateToolCallArgsJson(alloc: std.mem.Allocator, tool_name: []const u8,
                 );
             }
         }
-    } else if (std.mem.eql(u8, tool_name, "read")) {
-        const pv = obj.get("path") orelse {
-            return try alloc.print(
-                "[MALFORMED_TOOL_CALL tool=\"{s}\"] Missing required string field 'path'. Re-emit valid arguments matching the schema.",
-                .{tool_name},
-            );
-        };
-        if (!isNonEmptyTrimmedString(pv)) {
-            return try alloc.print(
-                "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field 'path' must be a non-empty string.",
-                .{tool_name},
-            );
-        }
-        if (obj.get("offset")) |ov| {
-            if (!isValidCoercedInt(ov)) {
-                return try alloc.print(
-                    "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field 'offset' must be an integer.",
-                    .{tool_name},
-                );
-            }
-        }
-        if (obj.get("limit")) |lv| {
-            if (!isValidCoercedInt(lv)) {
-                return try alloc.print(
-                    "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field 'limit' must be an integer.",
-                    .{tool_name},
-                );
-            }
-        }
-    } else if (std.mem.eql(u8, tool_name, "write")) {
-        const pv = obj.get("path") orelse {
-            return try alloc.print(
-                "[MALFORMED_TOOL_CALL tool=\"{s}\"] Missing required string field 'path'. Re-emit valid arguments matching the schema.",
-                .{tool_name},
-            );
-        };
-        if (!isNonEmptyTrimmedString(pv)) {
-            return try alloc.print(
-                "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field 'path' must be a non-empty string.",
-                .{tool_name},
-            );
-        }
-        const cv = obj.get("content") orelse {
-            return try alloc.print(
-                "[MALFORMED_TOOL_CALL tool=\"{s}\"] Missing required string field 'content'. Re-emit valid arguments matching the schema.",
-                .{tool_name},
-            );
-        };
-        if (cv != .string) {
-            return try alloc.print(
-                "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field 'content' must be a string.",
-                .{tool_name},
-            );
-        }
-    } else if (std.mem.eql(u8, tool_name, "edit")) {
-        const pv = obj.get("path") orelse {
-            return try alloc.print(
-                "[MALFORMED_TOOL_CALL tool=\"{s}\"] Missing required string field 'path'. Re-emit valid arguments matching the schema.",
-                .{tool_name},
-            );
-        };
-        if (!isNonEmptyTrimmedString(pv)) {
-            return try alloc.print(
-                "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field 'path' must be a non-empty string.",
-                .{tool_name},
-            );
-        }
-        if (obj.get("edits")) |ev| {
-            if (ev == .null) {
-                // Fall through to single-edit old_text/new_text check below.
-            } else if (ev == .array) {
-                if (ev.array.items.len == 0) {
-                    return try alloc.print(
-                        "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field 'edits' must be a non-empty array of {{old_text, new_text}} edits.",
-                        .{tool_name},
-                    );
-                }
-                for (ev.array.items) |item| {
-                    if (!isValidEditItem(item)) {
-                        return try alloc.print(
-                            "[MALFORMED_TOOL_CALL tool=\"{s}\"] Each entry in 'edits' must be an object with non-empty string 'old_text' and string 'new_text'.",
-                            .{tool_name},
-                        );
-                    }
-                }
-                return null;
-            } else if (ev == .object) {
-                if (!isValidEditItem(ev)) {
-                    return try alloc.print(
-                        "[MALFORMED_TOOL_CALL tool=\"{s}\"] Object 'edits' must have non-empty string 'old_text' and string 'new_text'.",
-                        .{tool_name},
-                    );
-                }
-                return null;
-            } else if (ev == .string) {
-                const te = std.mem.trim(u8, ev.string, " \t\r\n");
-                if (te.len == 0) {
-                    return try alloc.print(
-                        "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field 'edits' JSON string must not be empty.",
-                        .{tool_name},
-                    );
-                }
-                const pe = std.json.parseFromSlice(std.json.Value, alloc, te, .{ .ignore_unknown_fields = true }) catch {
-                    return try alloc.print(
-                        "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field 'edits' must be a non-empty array or valid JSON string of edits.",
-                        .{tool_name},
-                    );
-                };
-                defer pe.deinit();
-                if (pe.value == .array) {
-                    if (pe.value.array.items.len == 0) {
-                        return try alloc.print(
-                            "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field 'edits' must be a non-empty array of {{old_text, new_text}} edits.",
-                            .{tool_name},
-                        );
-                    }
-                    for (pe.value.array.items) |item| {
-                        if (!isValidEditItem(item)) {
-                            return try alloc.print(
-                                "[MALFORMED_TOOL_CALL tool=\"{s}\"] Each entry in 'edits' must have non-empty string 'old_text' and string 'new_text'.",
-                                .{tool_name},
-                            );
-                        }
-                    }
-                    return null;
-                } else if (pe.value == .object) {
-                    if (!isValidEditItem(pe.value)) {
-                        return try alloc.print(
-                            "[MALFORMED_TOOL_CALL tool=\"{s}\"] Object 'edits' must have non-empty string 'old_text' and string 'new_text'.",
-                            .{tool_name},
-                        );
-                    }
-                    return null;
-                }
-                return try alloc.print(
-                    "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field 'edits' must decode to an array or object of edits.",
-                    .{tool_name},
-                );
-            } else {
-                return try alloc.print(
-                    "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field 'edits' must be an array, object, or JSON string.",
-                    .{tool_name},
-                );
-            }
-        }
-        const old_v = obj.get("old_text") orelse obj.get("oldText") orelse {
-            return try alloc.print(
-                "[MALFORMED_TOOL_CALL tool=\"{s}\"] Missing 'edits' or required string field 'old_text'.",
-                .{tool_name},
-            );
-        };
-        if (old_v != .string or old_v.string.len == 0) {
-            return try alloc.print(
-                "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field 'old_text' must be a non-empty string.",
-                .{tool_name},
-            );
-        }
-        const new_v = obj.get("new_text") orelse obj.get("newText") orelse {
-            return try alloc.print(
-                "[MALFORMED_TOOL_CALL tool=\"{s}\"] Missing required string field 'new_text'.",
-                .{tool_name},
-            );
-        };
-        if (new_v != .string) {
-            return try alloc.print(
-                "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field 'new_text' must be a string.",
-                .{tool_name},
-            );
-        }
-    } else if (std.mem.eql(u8, tool_name, "find")) {
-        const pv = obj.get("pattern") orelse {
-            return try alloc.print(
-                "[MALFORMED_TOOL_CALL tool=\"{s}\"] Missing required string field 'pattern'.",
-                .{tool_name},
-            );
-        };
-        if (pv != .string) {
-            return try alloc.print(
-                "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field 'pattern' must be a string.",
-                .{tool_name},
-            );
-        }
-        if (obj.get("path")) |path_v| {
-            if (path_v != .null and path_v != .string) {
-                return try alloc.print(
-                    "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field 'path' must be a string.",
-                    .{tool_name},
-                );
-            }
-        }
-        if (obj.get("max_results")) |mv| {
-            if (!isValidCoercedInt(mv)) {
-                return try alloc.print(
-                    "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field 'max_results' must be an integer.",
-                    .{tool_name},
-                );
-            }
-        }
-        if (obj.get("limit")) |lv| {
-            if (!isValidCoercedInt(lv)) {
-                return try alloc.print(
-                    "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field 'limit' must be an integer.",
-                    .{tool_name},
-                );
-            }
-        }
-    } else if (std.mem.eql(u8, tool_name, "grep")) {
-        const pv = obj.get("pattern") orelse {
-            return try alloc.print(
-                "[MALFORMED_TOOL_CALL tool=\"{s}\"] Missing required string field 'pattern'.",
-                .{tool_name},
-            );
-        };
-        if (pv != .string or pv.string.len == 0) {
-            return try alloc.print(
-                "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field 'pattern' must be a non-empty string.",
-                .{tool_name},
-            );
-        }
-        for ([_][]const u8{ "path", "glob", "output_mode" }) |skey| {
-            if (obj.get(skey)) |sv| {
-                if (sv != .null and sv != .string) {
-                    return try alloc.print(
-                        "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field '{s}' must be a string.",
-                        .{ tool_name, skey },
-                    );
-                }
-            }
-        }
-        for ([_][]const u8{ "max_results", "limit", "context" }) |ikey| {
-            if (obj.get(ikey)) |iv| {
-                if (!isValidCoercedInt(iv)) {
-                    return try alloc.print(
-                        "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field '{s}' must be an integer.",
-                        .{ tool_name, ikey },
-                    );
-                }
-            }
-        }
-        for ([_][]const u8{ "ignore_case", "case_insensitive", "literal" }) |bkey| {
-            if (obj.get(bkey)) |bv| {
-                if (!isValidCoercedBool(bv)) {
-                    return try alloc.print(
-                        "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field '{s}' must be a boolean.",
-                        .{ tool_name, bkey },
-                    );
-                }
-            }
-        }
-    } else if (std.mem.eql(u8, tool_name, "bash")) {
-        const cv = obj.get("command") orelse {
-            return try alloc.print(
-                "[MALFORMED_TOOL_CALL tool=\"{s}\"] Missing required string field 'command'.",
-                .{tool_name},
-            );
-        };
-        if (!isNonEmptyTrimmedString(cv)) {
-            return try alloc.print(
-                "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field 'command' must be a non-empty string.",
-                .{tool_name},
-            );
-        }
-        if (obj.get("timeout")) |tv| {
-            if (!isValidCoercedNumber(tv)) {
-                return try alloc.print(
-                    "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field 'timeout' must be a number.",
-                    .{tool_name},
-                );
-            }
-        }
-        for ([_][]const u8{ "timeout_ms", "idle_timeout_ms" }) |ikey| {
-            if (obj.get(ikey)) |iv| {
-                if (!isValidCoercedInt(iv)) {
-                    return try alloc.print(
-                        "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field '{s}' must be an integer.",
-                        .{ tool_name, ikey },
-                    );
-                }
-            }
-        }
-        for ([_][]const u8{ "background", "sandbox_unrestricted" }) |bkey| {
-            if (obj.get(bkey)) |bv| {
-                if (!isValidCoercedBool(bv)) {
-                    return try alloc.print(
-                        "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field '{s}' must be a boolean.",
-                        .{ tool_name, bkey },
-                    );
-                }
-            }
-        }
-        if (obj.get("cwd")) |cwd_v| {
-            if (cwd_v != .null and cwd_v != .string) {
-                return try alloc.print(
-                    "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field 'cwd' must be a string.",
-                    .{tool_name},
-                );
-            }
-        }
-        if (obj.get("extra_write_roots")) |ev| {
-            if (ev != .null and !isStringArray(ev)) {
-                return try alloc.print(
-                    "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field 'extra_write_roots' must be an array of strings.",
-                    .{tool_name},
-                );
-            }
-        }
-    } else if (std.mem.eql(u8, tool_name, "job")) {
-        const av = obj.get("action") orelse {
-            return try alloc.print(
-                "[MALFORMED_TOOL_CALL tool=\"{s}\"] Missing required string field 'action' (list|wait|tail|kill).",
-                .{tool_name},
-            );
-        };
-        if (av != .string or (!std.mem.eql(u8, av.string, "list") and
-            !std.mem.eql(u8, av.string, "wait") and
-            !std.mem.eql(u8, av.string, "tail") and
-            !std.mem.eql(u8, av.string, "kill")))
-        {
-            return try alloc.print(
-                "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field 'action' must be one of: list, wait, tail, kill.",
-                .{tool_name},
-            );
-        }
-        if (!std.mem.eql(u8, av.string, "list")) {
-            const jv = obj.get("job_id") orelse {
-                return try alloc.print(
-                    "[MALFORMED_TOOL_CALL tool=\"{s}\"] Missing required string field 'job_id' for action '{s}'.",
-                    .{ tool_name, av.string },
-                );
-            };
-            if (!isNonEmptyTrimmedString(jv)) {
-                return try alloc.print(
-                    "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field 'job_id' must be a non-empty string.",
-                    .{tool_name},
-                );
-            }
-        }
-        if (obj.get("timeout_ms")) |tv| {
-            if (!isValidCoercedInt(tv)) {
-                return try alloc.print(
-                    "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field 'timeout_ms' must be an integer.",
-                    .{tool_name},
-                );
-            }
-        }
-    } else if (std.mem.eql(u8, tool_name, "todo")) {
-        const iv = obj.get("items") orelse {
-            return try alloc.print(
-                "[MALFORMED_TOOL_CALL tool=\"{s}\"] Missing required array field 'items'.",
-                .{tool_name},
-            );
-        };
-        if (iv != .array) {
-            return try alloc.print(
-                "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field 'items' must be an array.",
-                .{tool_name},
-            );
-        }
-        for (iv.array.items) |item| {
-            if (item != .object and item != .string) {
-                return try alloc.print(
-                    "[MALFORMED_TOOL_CALL tool=\"{s}\"] Each item in 'items' must be an object or string.",
-                    .{tool_name},
-                );
-            }
-        }
-    } else if (std.mem.eql(u8, tool_name, "ask_user_question")) {
-        const qv = obj.get("question") orelse {
-            return try alloc.print(
-                "[MALFORMED_TOOL_CALL tool=\"{s}\"] Missing required string field 'question'.",
-                .{tool_name},
-            );
-        };
-        if (!isNonEmptyTrimmedString(qv)) {
-            return try alloc.print(
-                "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field 'question' must be a non-empty string.",
-                .{tool_name},
-            );
-        }
-        if (obj.get("options")) |ov| {
-            if (ov != .null and !isStringArray(ov)) {
-                return try alloc.print(
-                    "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field 'options' must be an array of strings.",
-                    .{tool_name},
-                );
-            }
-        }
-        if (obj.get("multi_select")) |mv| {
-            if (!isValidCoercedBool(mv)) {
-                return try alloc.print(
-                    "[MALFORMED_TOOL_CALL tool=\"{s}\"] Field 'multi_select' must be a boolean.",
-                    .{tool_name},
-                );
-            }
-        }
+    } else if (std.mem.eql(u8, tool_name, "read") or
+        std.mem.eql(u8, tool_name, "write") or
+        std.mem.eql(u8, tool_name, "edit") or
+        std.mem.eql(u8, tool_name, "find") or
+        std.mem.eql(u8, tool_name, "grep") or
+        std.mem.eql(u8, tool_name, "bash") or
+        std.mem.eql(u8, tool_name, "job") or
+        std.mem.eql(u8, tool_name, "todo") or
+        std.mem.eql(u8, tool_name, "ask_user_question"))
+    {
+        return tools.validateBuiltinToolArgsJson(alloc, tool_name, obj);
     }
     return null;
 }
@@ -2352,7 +1908,7 @@ pub const Session = struct {
                 const orig_bytes = try self.originalBytes(l0, file.first);
                 defer l0.free(orig_bytes);
                 try writeFileAtomicSync(self.io, l0, self.toolBaseCwd(), file.first.path, orig_bytes, file.latest);
-                const snap_key = try resolveSessionPath(self.toolBaseCwd(), l0, file.first.path);
+                const snap_key = try tools.canonicalizeNonSymlinkTargetAlloc(self.io, l0, self.toolBaseCwd(), file.first.path);
                 defer l0.free(snap_key);
                 try self.jobs.recordFileState(snap_key, .{
                     .mtime_ns = std.Io.Timestamp.now(self.io, .real).nanoseconds,
@@ -2671,7 +2227,7 @@ pub const Session = struct {
         const l0 = self.allocs.l0;
 
         // 1. 严格拦截截断、错误终态或越权 tool_call：原子回滚，不写 WAL、不动旧 SegmentStore
-        if (finish == .length or finish == .content_filter or finish == .err) {
+        if (finish == .length or finish == .content_filter or finish == .err or finish == .unknown) {
             return error.CompactionTruncated;
         }
         if (emitted_tool_calls > 0) {
@@ -8098,42 +7654,8 @@ fn resolveInitialSessionWorkspace(
     return resolveWorkspaceRootAbs(io, alloc, ".");
 }
 
-fn pathHasWorkspacePrefix(norm_target: []const u8, ws_norm: []const u8) bool {
-    if (std.mem.eql(u8, ws_norm, "/")) return true;
-    if (std.mem.eql(u8, norm_target, ws_norm)) return true;
-    if (norm_target.len > ws_norm.len and std.mem.startsWith(u8, norm_target, ws_norm)) {
-        return norm_target[ws_norm.len] == '/';
-    }
-    return false;
-}
-
 fn isPathInsideWorkspace(io: std.Io, alloc: std.mem.Allocator, cwd_raw: []const u8, target_raw: []const u8) bool {
-    const trimmed = std.mem.trim(u8, target_raw, " \t\r\n");
-    if (trimmed.len == 0) return true;
-    const ws_norm = resolveWorkspaceRootAbs(io, alloc, cwd_raw) catch return false;
-    defer alloc.free(ws_norm);
-
-    const combined = if (std.fs.path.isAbsolute(trimmed))
-        alloc.dupe(u8, trimmed) catch return false
-    else
-        std.fs.path.join(alloc, &.{ ws_norm, trimmed }) catch return false;
-    defer alloc.free(combined);
-
-    const norm = normalizePathLexical(alloc, combined) catch return false;
-    defer alloc.free(norm);
-    if (!pathHasWorkspacePrefix(norm, ws_norm)) return false;
-
-    // Follow realpath of existing target or nearest existing parent to block symlink escapes.
-    // Fail closed if no ancestor can be resolved.
-    var probe: []const u8 = norm;
-    while (probe.len > 0) {
-        if (std.Io.Dir.cwd().realPathFileAlloc(io, probe, alloc)) |rp| {
-            defer alloc.free(rp);
-            return pathHasWorkspacePrefix(rp, ws_norm);
-        } else |_| {}
-        probe = std.fs.path.dirname(probe) orelse break;
-    }
-    return false;
+    return tools.isPathInsideWorkspace(io, alloc, cwd_raw, target_raw);
 }
 
 const SafetyPolicySnapshot = struct {
@@ -8190,6 +7712,7 @@ const BashDecision = struct {
     reason: []const u8 = "",
     reason_owned: bool = false,
     command: []const u8 = "",
+    cwd: []const u8 = "",
     target_scope: tools.SandboxScope,
     target_enforcement: tools.SandboxEnforcement,
     extra_write_roots: []const []const u8 = &.{},
@@ -8215,6 +7738,10 @@ fn planBashExecution(
         tools.freeBashSandboxRequest(alloc, req);
         return .{ .reject = "[SANDBOX_ERROR code=INVALID_POLICY] extra_write_roots must be an array of valid absolute paths." };
     }
+    if (req.invalid_cwd) {
+        tools.freeBashSandboxRequest(alloc, req);
+        return .{ .reject = "[SANDBOX_ERROR code=INVALID_POLICY] Invalid 'cwd'; refusing execution." };
+    }
 
     // Orthogonal policy model (docs/SANDBOX_MCP_DESIGN.md § 3.5):
     // `base_scope` is governed strictly by `snap.sandbox`; `permission_mode` only controls prompt behavior.
@@ -8237,6 +7764,11 @@ fn planBashExecution(
         esc_reason = "bash requested unrestricted execution outside OS sandbox (sandbox_unrestricted=true)";
     } else if (req.extra_write_roots.len > 0 and target_scope != .unrestricted) {
         needs_escalation = true;
+    } else if (req.has_cwd and target_scope != .unrestricted) {
+        if (!isPathInsideWorkspace(self.io, alloc, self.effectiveCwd(), req.cwd)) {
+            needs_escalation = true;
+            esc_reason = "bash requested cwd outside workspace";
+        }
     }
 
     // Kernel-enforced OS sandbox availability check (fail-closed in strict & auto; never silent fallback).
@@ -8272,6 +7804,7 @@ fn planBashExecution(
         .reason = verdict.reason,
         .reason_owned = esc_reason_owned and verdict.outcome == .escalate,
         .command = req.command,
+        .cwd = req.cwd,
         .target_scope = target_scope,
         .target_enforcement = eff_enforcement,
         .extra_write_roots = req.extra_write_roots,
@@ -8297,6 +7830,8 @@ fn buildExecutionGrant(
     ph.update(@tagName(dec.target_scope));
     ph.update(&.{0});
     ph.update(@tagName(eff_enf));
+    ph.update(&.{0});
+    ph.update(dec.cwd);
     ph.update(&.{0});
     for (dec.extra_write_roots) |wr| {
         ph.update(wr);
@@ -10044,6 +9579,8 @@ fn runModelStep(
     }
 
     const l0 = self.allocs.l0;
+    // Sort collected tool calls deterministically by model tool index before history, WAL, approval, and execution (H9).
+    sortCollectedCallsByIndex(step_ctx.calls.items);
     // 序列化助手消息并写入 history + L1 SegmentStore（原子移交所有权，防止后续 WAL 失败触发双重释放）
     var owned_in_history = false;
     const extra_sec_buf = [_][]const u8{self.cfg.api_key};
@@ -10101,6 +9638,15 @@ fn recordToolRejection(
     } });
     try appendToolHistoryAndSegmentWithSummary(self, turn_id, step_idx, call_id, name, args_summary, true, err_msg);
     try step_outcomes.append(l2, .{ .name = name, .args_json = effective_args, .is_error = true });
+}
+
+fn sortCollectedCallsByIndex(calls: []CollectedCall) void {
+    if (calls.len <= 1) return;
+    std.mem.sort(CollectedCall, calls, {}, struct {
+        fn lt(_: void, a: CollectedCall, b: CollectedCall) bool {
+            return a.index < b.index;
+        }
+    }.lt);
 }
 
 const ToolBatchOutcome = struct {
@@ -12371,7 +11917,7 @@ fn readRestoreFileResolved(io: std.Io, alloc: std.mem.Allocator, resolved: []con
     const cwd = std.Io.Dir.cwd();
     const st = try cwd.statFile(io, resolved, .{ .follow_symlinks = false });
     if (st.kind != .file) return error.ExternalEdit;
-    const max_restore_bytes: usize = 8 * 1024 * 1024;
+    const max_restore_bytes: usize = tools.EditMaxBytes;
     if (st.size > max_restore_bytes) return error.SnapshotFileTooLarge;
     const bytes = cwd.readFileAlloc(io, resolved, alloc, .limited(max_restore_bytes +| 1)) catch |err| switch (err) {
         error.StreamTooLong => return error.SnapshotFileTooLarge,
@@ -14666,6 +14212,7 @@ fn freeTestBashPlan(alloc: std.mem.Allocator, plan: BashPlan) void {
         .decision => |d| {
             if (d.reason_owned and d.reason.len > 0) alloc.free(d.reason);
             if (d.command.len > 0) alloc.free(d.command);
+            if (d.cwd.len > 0) alloc.free(d.cwd);
             for (d.extra_write_roots) |r| alloc.free(r);
             if (d.extra_write_roots.len > 0) alloc.free(d.extra_write_roots);
         },
@@ -25451,7 +24998,7 @@ test "BUG-03: pre-publication tree repair failure preserves prior session and op
     try std.testing.expectEqualStrings("old_session", sess.history.items[0].content);
 }
 
-test "BUG-04: restore read enforces inclusive 8 MiB boundary and distinguishes SnapshotFileTooLarge from ExternalEdit" {
+test "BUG-04: restore read enforces inclusive 32 MiB boundary and distinguishes SnapshotFileTooLarge from ExternalEdit" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -25459,25 +25006,25 @@ test "BUG-04: restore read enforces inclusive 8 MiB boundary and distinguishes S
 
     const ws = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
     defer gpa.free(ws);
-    const max_bytes: usize = 8 * 1024 * 1024;
+    const max_bytes: usize = tools.EditMaxBytes;
     const exact_buf = try gpa.alloc(u8, max_bytes);
     defer gpa.free(exact_buf);
     @memset(exact_buf, 'a');
-    try tmp.dir.writeFile(io, .{ .sub_path = "exact_8m.txt", .data = exact_buf });
+    try tmp.dir.writeFile(io, .{ .sub_path = "exact_32m.txt", .data = exact_buf });
 
-    const exact_read = try readRestoreFile(io, gpa, ws, "exact_8m.txt");
+    const exact_read = try readRestoreFile(io, gpa, ws, "exact_32m.txt");
     defer gpa.free(exact_read);
     try std.testing.expectEqual(max_bytes, exact_read.len);
 
     const over_buf = try gpa.alloc(u8, max_bytes + 1);
     defer gpa.free(over_buf);
     @memset(over_buf, 'b');
-    try tmp.dir.writeFile(io, .{ .sub_path = "over_8m.txt", .data = over_buf });
-    try std.testing.expectError(error.SnapshotFileTooLarge, readRestoreFile(io, gpa, ws, "over_8m.txt"));
+    try tmp.dir.writeFile(io, .{ .sub_path = "over_32m.txt", .data = over_buf });
+    try std.testing.expectError(error.SnapshotFileTooLarge, readRestoreFile(io, gpa, ws, "over_32m.txt"));
 
     var expected_sha: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(over_buf, &expected_sha, .{});
-    try std.testing.expectError(error.SnapshotFileTooLarge, writeFileAtomicSync(io, gpa, ws, "over_8m.txt", "new", expected_sha));
+    try std.testing.expectError(error.SnapshotFileTooLarge, writeFileAtomicSync(io, gpa, ws, "over_32m.txt", "new", expected_sha));
 }
 
 test "D-1: pending approval snapshot tracks real args_sha256, redacts secrets in reason, and blocks escalated allow_session" {
@@ -26767,5 +26314,212 @@ test "validateToolCallArgsJson pre-validates builtin tool schemas with coerced t
     defer store.WalReader.freeReplay(gpa, recs);
     for (recs) |r| {
         try std.testing.expect(r.kind != .tool_dispatched);
+    }
+}
+
+test "hardening: H9 tool index sorting, C2 workspace containment, M13 parity & M14 cwd summary/grant" {
+    if (comptime builtin.os.tag == .windows) return;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "ws/sub");
+    try tmp.dir.createDirPath(io, "outside");
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/a.txt", .data = "ok\n" });
+    const ws_abs = try tmp.dir.realPathFileAlloc(io, "ws", gpa);
+    defer gpa.free(ws_abs);
+    const out_abs = try tmp.dir.realPathFileAlloc(io, "outside", gpa);
+    defer gpa.free(out_abs);
+    const link_out = try std.fs.path.join(gpa, &.{ ws_abs, "link_out" });
+    defer gpa.free(link_out);
+    try std.Io.Dir.cwd().symLink(io, out_abs, link_out, .{ .is_directory = true });
+
+    // C2 via agent helper
+    try std.testing.expect(!isPathInsideWorkspace(io, gpa, ws_abs, "link_out/../a.txt"));
+    try std.testing.expect(!isPathInsideWorkspace(io, gpa, ws_abs, "missing/../a.txt"));
+    try std.testing.expect(isPathInsideWorkspace(io, gpa, ws_abs, "sub/new/file.txt"));
+
+    // M13 via agent validator: edits:null & mixed edits+old_text rejected
+    {
+        const m1 = (try validateToolCallArgsJson(gpa, "edit", "{\"path\":\"a.txt\",\"edits\":null}")).?;
+        gpa.free(m1);
+        const m2 = (try validateToolCallArgsJson(gpa, "edit", "{\"path\":\"a.txt\",\"old_text\":\"x\",\"new_text\":\"y\",\"edits\":[{\"old_text\":\"a\",\"new_text\":\"b\"}]}")).?;
+        gpa.free(m2);
+        try std.testing.expect((try validateToolCallArgsJson(gpa, "bash", "{\"command\":\"pwd\",\"cwd\":null,\"timeout_ms\":null}")) == null);
+    }
+
+    // M14 cwd summary + policy_sha256 binding
+    const sum = try extractToolArgsSummary(gpa, "bash", "{\"command\":\"pwd\",\"cwd\":\"sub\"}");
+    defer gpa.free(sum);
+    try std.testing.expect(std.mem.indexOf(u8, sum, "[cwd: sub]") != null);
+
+    // H9 out-of-order CollectedCall index sort before serialization
+    {
+        var b0: std.ArrayList(u8) = .empty;
+        defer b0.deinit(gpa);
+        try b0.appendSlice(gpa, "{\"path\":\"b.txt\"}");
+        var b1: std.ArrayList(u8) = .empty;
+        defer b1.deinit(gpa);
+        try b1.appendSlice(gpa, "{\"path\":\"a.txt\"}");
+        var calls = [_]CollectedCall{
+            .{ .index = 2, .id = "call_2", .name = "read", .args = b0 },
+            .{ .index = 0, .id = "call_0", .name = "read", .args = b1 },
+        };
+        sortCollectedCallsByIndex(&calls);
+        try std.testing.expectEqual(@as(u32, 0), calls[0].index);
+        try std.testing.expectEqualStrings("call_0", calls[0].id);
+        try std.testing.expectEqual(@as(u32, 2), calls[1].index);
+    }
+
+    // M14 grant binding differs across distinct cwd values
+    const sdir = try std.fs.path.join(gpa, &.{ ws_abs, ".state" });
+    defer gpa.free(sdir);
+    try std.Io.Dir.cwd().createDirPath(io, sdir);
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, sdir, .{ .permission_mode = .ask });
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+    const sess = try Session.create(&allocs, io, .{ .cwd = ws_abs }, &ext, &reg);
+    defer sess.deinit();
+
+    const p1 = try planBashExecution(sess, gpa, "{\"command\":\"pwd\",\"cwd\":\"sub\"}", null);
+    defer freeTestBashPlan(gpa, p1);
+    const p2 = try planBashExecution(sess, gpa, "{\"command\":\"pwd\",\"cwd\":\".\"}", null);
+    defer freeTestBashPlan(gpa, p2);
+    const g1 = buildExecutionGrant(sess, @splat(1), "c1", "{\"command\":\"pwd\",\"cwd\":\"sub\"}", p1.decision);
+    const g2 = buildExecutionGrant(sess, @splat(1), "c1", "{\"command\":\"pwd\",\"cwd\":\".\"}", p2.decision);
+    try std.testing.expect(!std.mem.eql(u8, &g1.policy_sha256, &g2.policy_sha256));
+}
+
+test "qa rewind & validation parity: 8.5+ MiB read->edit->rewind, relative-path rewind, unread write rewind, H9 out-of-order StepCollector, and runtime/validator parity" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "ws/sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/sub/rel.txt", .data = "rel_orig\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/unread_over.txt", .data = "before_overwrite\n" });
+
+    // 8.6 MiB file for H2 regression (8-32 MiB rewind parity)
+    var big_orig = try gpa.alloc(u8, 8 * 1024 * 1024 + 600 * 1024);
+    defer gpa.free(big_orig);
+    @memset(big_orig, 'A');
+    const marker = "UNIQUE_8_6MB_TAIL\n";
+    @memcpy(big_orig[big_orig.len - marker.len ..], marker);
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/big_8_6mb.txt", .data = big_orig });
+
+    const ws_abs = try tmp.dir.realPathFileAlloc(io, "ws", gpa);
+    defer gpa.free(ws_abs);
+    const wal_path = try std.fs.path.join(gpa, &.{ ws_abs, ".state", "qa.wal" });
+    defer gpa.free(wal_path);
+    const blob_dir = try std.fs.path.join(gpa, &.{ ws_abs, ".state", "blobs" });
+    defer gpa.free(blob_dir);
+    try std.Io.Dir.cwd().createDirPath(io, blob_dir);
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, ws_abs, .{ .permission_mode = .full_access });
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const sess = try Session.create(&allocs, io, .{
+        .cwd = ws_abs,
+        .wal_path = wal_path,
+        .blob_dir = blob_dir,
+    }, &ext, &reg);
+    defer sess.deinit();
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const l2 = arena.allocator();
+
+    // 1. 8.6 MiB read -> edit -> rewindToTurnWithFiles(0, true)
+    //    AND relative-path read ("./sub/rel.txt") + edit -> rewind
+    //    AND unread write overwrite -> rewind
+    {
+        var sched = tools.Scheduler.init(l2, io, &sess.jobs, &reg, null, null);
+        try sched.submitAtSlot(.{ .step_idx = 0, .tool_index = 0 }, .{ .call_id = "r_big", .name = "read", .args_json = "{\"path\":\"big_8_6mb.txt\"}" });
+        try sched.submitAtSlot(.{ .step_idx = 0, .tool_index = 1 }, .{ .call_id = "r_rel", .name = "read", .args_json = "{\"path\":\"./sub/rel.txt\"}" });
+        const rr = try sched.joinAll();
+        try std.testing.expect(!rr[0].is_error);
+        try std.testing.expect(!rr[1].is_error);
+
+        var sched2 = tools.Scheduler.init(l2, io, &sess.jobs, &reg, null, null);
+        try sched2.submitAtSlot(.{ .step_idx = 1, .tool_index = 0 }, .{ .call_id = "e_big", .name = "edit", .args_json = "{\"path\":\"big_8_6mb.txt\",\"old_text\":\"UNIQUE_8_6MB_TAIL\",\"new_text\":\"PATCHED_8_6MB_TAIL\"}" });
+        try sched2.submitAtSlot(.{ .step_idx = 1, .tool_index = 1 }, .{ .call_id = "e_rel", .name = "edit", .args_json = "{\"path\":\"./sub/rel.txt\",\"old_text\":\"rel_orig\",\"new_text\":\"rel_new\"}" });
+        try sched2.submitAtSlot(.{ .step_idx = 1, .tool_index = 2 }, .{ .call_id = "w_unr", .name = "write", .args_json = "{\"path\":\"unread_over.txt\",\"content\":\"after_overwrite\\n\"}" });
+        const er = try sched2.joinAll();
+        try std.testing.expect(!er[0].is_error);
+        try std.testing.expect(!er[1].is_error);
+        try std.testing.expect(!er[2].is_error);
+
+        const rw = try sess.rewindToTurnWithFiles(0, true);
+        try std.testing.expect(rw.files_restored);
+        try std.testing.expectEqual(@as(usize, 3), rw.restored_file_count);
+
+        const big_after = try tmp.dir.readFileAlloc(io, "ws/big_8_6mb.txt", gpa, .limited(10 * 1024 * 1024));
+        defer gpa.free(big_after);
+        try std.testing.expectEqualSlices(u8, big_orig, big_after);
+
+        const rel_after = try tmp.dir.readFileAlloc(io, "ws/sub/rel.txt", gpa, .limited(256));
+        defer gpa.free(rel_after);
+        try std.testing.expectEqualStrings("rel_orig\n", rel_after);
+
+        const unr_after = try tmp.dir.readFileAlloc(io, "ws/unread_over.txt", gpa, .limited(256));
+        defer gpa.free(unr_after);
+        try std.testing.expectEqualStrings("before_overwrite\n", unr_after);
+    }
+
+    // 2. Validation parity: line_numbers/replace_all bad types, >i64 float, background:"false" runtime parity
+    {
+        for ([_][]const u8{
+            "{\"path\":\"a.txt\",\"line_numbers\":\"maybe\"}",
+        }) |bad_read| {
+            const msg = (try validateToolCallArgsJson(gpa, "read", bad_read)) orelse return error.TestUnexpectedResult;
+            gpa.free(msg);
+        }
+        for ([_][]const u8{
+            "{\"path\":\"a.txt\",\"old_text\":\"a\",\"new_text\":\"b\",\"replace_all\":123}",
+            "{\"path\":\"a.txt\",\"edits\":null}",
+        }) |bad_edit| {
+            const msg = (try validateToolCallArgsJson(gpa, "edit", bad_edit)) orelse return error.TestUnexpectedResult;
+            gpa.free(msg);
+        }
+        const big_float_msg = (try validateToolCallArgsJson(gpa, "read", "{\"path\":\"a.txt\",\"offset\":1e20}")) orelse return error.TestUnexpectedResult;
+        gpa.free(big_float_msg);
+
+        // background:"false" accepted by BOTH validateToolCallArgsJson and executeBash runtime!
+        try std.testing.expect((try validateToolCallArgsJson(gpa, "bash", "{\"command\":\"echo parity\",\"background\":\"false\"}")) == null);
+        var sched = tools.Scheduler.init(l2, io, &sess.jobs, &reg, null, null);
+        try sched.submitAtSlot(.{ .step_idx = 2, .tool_index = 0 }, .{
+            .call_id = "b_bg_str",
+            .name = "bash",
+            .args_json = "{\"command\":\"echo parity\",\"background\":\"false\"}",
+            .sandbox_policy = .{ .scope = .unrestricted, .enforcement = .off, .workspace_root = ws_abs },
+        });
+        const br = try sched.joinAll();
+        try std.testing.expect(!br[0].is_error);
+        try std.testing.expect(std.mem.indexOf(u8, br[0].content, "parity") != null);
+    }
+
+    // 3. H9: StepCollector receives index=2 before index=0; sortCollectedCallsByIndex orders execution 0 -> 2
+    {
+        var sc = StepCollector.init(sess, l2);
+        try StepCollector.onDelta(&sc, .{ .tool_begin = .{ .index = 2, .id = "call_2", .name = "write" } });
+        try StepCollector.onDelta(&sc, .{ .tool_args = .{ .index = 2, .chunk = "{\"path\":\"seq.txt\",\"content\":\"second\\n\"}" } });
+        try StepCollector.onDelta(&sc, .{ .tool_begin = .{ .index = 0, .id = "call_0", .name = "write" } });
+        try StepCollector.onDelta(&sc, .{ .tool_args = .{ .index = 0, .chunk = "{\"path\":\"seq.txt\",\"content\":\"first\\n\"}" } });
+        sortCollectedCallsByIndex(sc.calls.items);
+        try std.testing.expectEqual(@as(u32, 0), sc.calls.items[0].index);
+        try std.testing.expectEqual(@as(u32, 2), sc.calls.items[1].index);
+        var emitted_done = false;
+        _ = try executeToolBatch(sess, l2, 1, 0, 1, "{}", sc.calls.items, &emitted_done);
+        const seq_disk = try tmp.dir.readFileAlloc(io, "ws/seq.txt", gpa, .limited(256));
+        defer gpa.free(seq_disk);
+        // call_0 executed first ("first"), call_2 executed second ("second")
+        try std.testing.expectEqualStrings("second\n", seq_disk);
     }
 }
