@@ -3505,6 +3505,7 @@ test "In-process Tracer Bullet: UnixSocketPair -> serve -> agent -> llm -> mock 
         .endpoint_url = endpoint,
         .wal_path = wal_path,
         .blob_dir = blob_dir,
+        .cwd = ".",
     }, &ext, &reg);
     defer session.deinit();
 
