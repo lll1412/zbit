@@ -547,6 +547,8 @@ fn stepAsync(s: State, e: Event) Out {
                     n.composer = .text;
                     n.dismissed = false;
                     n.unk = false;
+                    n.origin = false;
+                    n.orig_s1 = false;
                 }
                 return one(n, .none);
             }
@@ -862,6 +864,8 @@ fn ctrlC(s0: State) Out {
             s.composer = .text;
             s.dismissed = false;
             s.browsing = false;
+            s.origin = false;
+            s.orig_s1 = false;
         }
         return one(s, .interrupt);
     }

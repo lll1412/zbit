@@ -3381,6 +3381,7 @@ fn returnQueuedFollowUps(l0: std.mem.Allocator, state: *TuiAppState) !void {
     state.queue.viewport.ensureVisible(4);
     if (state.queue.items.items.len == 0) state.queue.focused = false;
     if (taken == 0) return;
+    state.command_origin.deinit(l0);
     try comp.appendDraftBlock(&state.composer, l0, out.items);
     state.cursor = state.composer.items.len;
     state.history_idx = null;

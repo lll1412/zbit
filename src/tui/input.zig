@@ -698,8 +698,10 @@ fn closeDataPanel(l0: std.mem.Allocator, state: *TuiAppState) void {
     state.panel.open = false;
     state.metric_index = null;
     if (state.command_origin.text.items.len > 0) {
-        state.command_origin.exchange(state);
-        state.slash_popup_vp = state.command_viewport;
+        if (state.composer.items.len == 0) {
+            state.command_origin.exchange(state);
+            state.slash_popup_vp = state.command_viewport;
+        }
         state.command_origin.deinit(l0);
     }
     finishTimelineEdit(l0, state);
@@ -3048,6 +3050,7 @@ fn syncSlashArgLivePreview(l0: std.mem.Allocator, state: *TuiAppState) void {
 fn restoreQueuedFollowUps(l0: std.mem.Allocator, state: *TuiAppState) !void {
     const joined = (try comp.drainFollowUps(&state.queue, l0)) orelse return;
     defer l0.free(joined);
+    state.command_origin.deinit(l0);
     try comp.appendDraftBlock(&state.composer, l0, joined);
     state.cursor = state.composer.items.len;
     state.history_idx = null;

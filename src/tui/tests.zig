@@ -7450,6 +7450,39 @@ test "a failed turn returns queued follow-ups to the composer instead of strandi
     try std.testing.expectEqual(h.state.composer.items.len, h.state.cursor);
 }
 
+test "returned follow-ups survive closing a focus settings panel opened from a partial palette query" {
+    const gpa = std.testing.allocator;
+    var c = try Conf.init(gpa, std.testing.io);
+    defer c.deinit();
+    var rep: ConfReport = .{ .gpa = gpa };
+    defer rep.deinit();
+
+    // 1. Failed turn (`sse_done_err`) while settings panel opened from `/` (`command_origin` parked) is active.
+    var root = fsm.initial(.focus);
+    root.phase = .running;
+    root.hist = true;
+    try c.reset(root);
+    var cur = root;
+    // Queue a follow-up ("9"), then type "/" -> Enter on welcome/0-turn or "/conf" -> Enter? Use `/s` -> Enter (partial query parks command_origin!).
+    const seq_fail = [_]fsm.Event{ .ch_x, .enter, .ch_slash, .ch_s, .enter, .sse_done_err, .esc };
+    for (seq_fail, 0..) |e, i| {
+        try std.testing.expectEqual(StepOutcome.ok, try confStep(&c, &rep, "origin-fail", &cur, e, seq_fail[0 .. i + 1]));
+    }
+    try std.testing.expectEqual(fsm.Base.main, c.project().base);
+    try std.testing.expectEqualStrings("9", c.st().composer.items);
+
+    // 2. Ctrl+C interrupt (`restoreQueuedFollowUps`) while settings panel opened from `/s` is active.
+    try c.reset(root);
+    cur = root;
+    const seq_int = [_]fsm.Event{ .ch_x, .enter, .ch_slash, .ch_s, .enter, .ctrl_c, .esc };
+    for (seq_int, 0..) |e, i| {
+        try std.testing.expectEqual(StepOutcome.ok, try confStep(&c, &rep, "origin-ctrlc", &cur, e, seq_int[0 .. i + 1]));
+    }
+    try std.testing.expectEqual(fsm.Base.main, c.project().base);
+    try std.testing.expectEqualStrings("9", c.st().composer.items);
+    try rep.finish("origin-preserve");
+}
+
 test "conformance: slash menu - every highlighted item on Enter" {
     const gpa = std.testing.allocator;
     var c = try Conf.init(gpa, std.testing.io);
