@@ -31,7 +31,7 @@ python3 -B test/soak.py zig-out/bin/zbit --sessions 20 --turns 10
 | 窗口、主题、设置 | 进程 · PTY 主流程 | 缩放后输入仍对齐，主题预览取消后恢复光标，确认可跨进程保存 | 实际字体和高频缩放的视觉体验 |
 | 流式输出与时间线 | 进程 · PTY 主流程，样例 · [Golden](golden_suite.zig) | Markdown、工具折叠和审批可操作，SSE 分片无丢字，截断工具调用不执行 | 不同模型的真实分片节奏 |
 | 工具执行与落盘 | 进程 · [Tracer](e2e_tracer.zig) | CLI 读取指定文件，模型收到工具结果，WAL 含已提交调用 | 多工具并发的进程级故障注入 |
-| 取消和任务回收 | 集成 · [tools](../src/tools.zig) `CancelScope`、[agent](../src/agent.zig) `PR1` | 中断唤醒等待，后续轮次可运行，终态可重放 | [嵌套命令取消](https://github.com/lll1412/zbit/issues/30) 的延迟、状态和资源回收 |
+| 取消和任务回收 | 集成 · [tools](../src/tools.zig) `CancelScope`、`job cancellation`、[agent](../src/agent.zig) `PR1` | 中断唤醒等待，嵌套命令及时取消，退出竞态、输出和句柄回收可验证 | 跟踪已脱离或无法识别的子进程持有输出管道时的行为 |
 | 配置权限与沙箱 | 集成 · [V3-Model 5](dst_suite.zig)，进程 · [sandbox](sandbox_e2e.py) | 项目配置受限，授权写入与未授权写入结果可区分 | 不支持的平台及未执行的条件用例 |
 | MCP 清单、审批、断连 | 集成 · [ext](../src/ext.zig)、agent、[模拟服务](mcp_fake_server.py) | 清单更新可见，失联后的未知结果可对账，子进程回收 | 在 CI 负载下重复取消，跟踪偶发失败 |
 | 进程重启和单写锁 | 进程 · quality `check_session` | CLI 创建的会话可按 ID 在 RPC 恢复，第二写入者退出 75，恢复后可续聊 | 长时间并发切换 |
