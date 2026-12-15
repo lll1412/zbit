@@ -2742,7 +2742,7 @@ test "Agents sidebar tree renders in both workbench and classic modes when wide"
 
 // ════════════════ UX audit scenes (metrics harness) ════════════════
 
-const UxScene = enum { welcome, chat, slash, at_ref, settings, usage, status, help, timeline, approval, subagent_approval, question, failed, picker, sidebar, todos, agents, child_view, setup_choice, setup_address, setup_failed };
+const UxScene = enum { welcome, chat, slash, at_ref, settings, usage, status, help, timeline, timeline_edit, approval, subagent_approval, question, failed, picker, sidebar, todos, subagents, agents, child_view, reconcile, setup_choice, setup_address, setup_failed };
 
 fn uxType(h: *Harness, text: []const u8) !void {
     var it = (try std.unicode.Utf8View.init(text)).iterator();
@@ -2789,6 +2789,20 @@ fn uxSetup(h: *Harness, scene: UxScene) !void {
         .status => h.state.panel.openTab(.status),
         .help => h.state.panel.openTab(.help),
         .timeline => h.state.panel.openTab(.timeline),
+        .timeline_edit => {
+            try state_mod.insertSanitizedText(h.alloc, &h.state, "/timeline");
+            try press(h, .{ .codepoint = vaxis.Key.enter });
+        },
+        .subagents => {
+            try uxEvent(h, "{\"type\":\"subagent_started\",\"child_session_id\":\"sub-run-1\",\"parent_session_id\":\"root-0\",\"role\":\"coder\",\"objective\":\"排查内存分配与 CJK 对齐 🚀\",\"status\":\"running\"}");
+            try uxEvent(h, "{\"type\":\"subagent_updated\",\"child_session_id\":\"sub-run-1\",\"status\":\"running\",\"steps\":3,\"elapsed_ms\":2400}");
+            try uxEvent(h, "{\"type\":\"subagent_completed\",\"child_session_id\":\"sub-fail-2\",\"parent_session_id\":\"root-0\",\"role\":\"verifier\",\"objective\":\"Run full check\",\"status\":\"failed\",\"steps\":2,\"elapsed_ms\":900,\"summary\":\"check failed on edge case\"}");
+        },
+        .reconcile => {
+            for ([_][]const u8{ "call-write-manifest-01", "call-bash-migrate-02" }) |cid| try h.state.unknown_calls.append(h.alloc, try h.alloc.dupe(u8, cid));
+            h.state.reconcile_review = .{ .index = 0, .note = try h.alloc.dupe(u8, "") };
+            h.state.panel.openTab(.status);
+        },
         .subagent_approval => {
             try uxEvent(h, "{\"type\":\"approval_required\",\"approval_id\":11,\"session_id\":\"sub-run-1\",\"role\":\"coder\",\"tool_name\":\"bash\",\"args_summary\":\"rm -rf ./build && zig build test --summary all -Doptimize=ReleaseSafe 中文参数\"}");
             try uxEvent(h, "{\"type\":\"approval_required\",\"approval_id\":12,\"session_id\":\"sub-fail-2\",\"role\":\"verifier\",\"tool_name\":\"bash\",\"args_summary\":\"git status\"}");
@@ -2871,6 +2885,10 @@ const UxIssue = enum {
     table_misaligned,
     /// The read-only child transcript banner lost its `Esc` return hint to truncation.
     child_banner_cut,
+    /// A subagent timeline card dropped its status badge (`failed`/`running`) to secondary telemetry.
+    subagent_status_hidden,
+    /// The `/reconcile` review panel cut off its safety explanation while spare rows remained.
+    reconcile_warning_cut,
     /// A boxed card (`╭…╮`) has a row whose right border is not in the corner's column.
     box_edge_misaligned,
 };
@@ -2932,7 +2950,7 @@ fn uxScanScene(h: *Harness, gpa: std.mem.Allocator, scan: *UxScan, scene: UxScen
     }
     // 2. keys without verbs in the footer of popups and panels
     const needs_hint = switch (scene) {
-        .slash, .at_ref, .settings, .usage, .status, .help, .timeline, .agents, .child_view => true,
+        .slash, .at_ref, .settings, .usage, .status, .help, .timeline, .timeline_edit, .agents, .child_view, .reconcile => true,
         else => false,
     };
     if (needs_hint) {
@@ -3019,6 +3037,40 @@ fn uxScanScene(h: *Harness, gpa: std.mem.Allocator, scan: *UxScan, scene: UxScen
             }
         }
         if (!banner_ok) try scan.hit(gpa, .child_banner_cut, scene, en, w, rows, "(child read-only banner cut its Esc return hint)");
+    }
+    // 3b4. every subagent card row keeps its status badge (`running`, `failed`, ...) visible even at 40 cols
+    if (scene == .subagents) {
+        r = 0;
+        while (r < rows) : (r += 1) {
+            const text = try uxRow(h, r);
+            defer gpa.free(text);
+            const trimmed = std.mem.trimStart(u8, text, " ");
+            if (std.mem.indexOf(u8, text, " ◈ ") != null and !std.mem.startsWith(u8, trimmed, "◈ zbit")) {
+                if (!uxContains(text, &.{ "running", "failed", "completed", "waiting", "spawned", "interrupted", "needs_reconcile" })) {
+                    try scan.hit(gpa, .subagent_status_hidden, scene, en, w, rows, text);
+                }
+            }
+        }
+    }
+    // 3b5. `/reconcile` wraps its safety explanation so the tail of "without rerunning the tool." stays visible
+    if (scene == .reconcile and w >= 40) {
+        var saw_safety = false;
+        r = 0;
+        while (r < rows) : (r += 1) {
+            const text = try uxRow(h, r);
+            defer gpa.free(text);
+            if (uxContains(text, &.{ "the tool.", "不会重试工具。" })) saw_safety = true;
+        }
+        if (!saw_safety) try scan.hit(gpa, .reconcile_warning_cut, scene, en, w, rows, "(reconcile safety warning truncated)");
+    }
+    // 3b6. `/timeline` nested footer never leaves a bare `↑↓` without a verb
+    if (scene == .timeline_edit) {
+        r = 0;
+        while (r < rows) : (r += 1) {
+            const text = try uxRow(h, r);
+            defer gpa.free(text);
+            if (std.mem.indexOf(u8, text, "↑↓      ") != null) try scan.hit(gpa, .hint_without_verb, scene, en, w, rows, text);
+        }
     }
     // 3c0. table column dividers line up with the separator's crossings, wide glyphs included
     if (scene == .chat) {
@@ -3122,7 +3174,7 @@ fn uxSnapshot(h: *Harness, gpa: std.mem.Allocator, scene: []const u8) !void {
     try cwd.writeFile(std.testing.io, .{ .sub_path = name, .data = out.items });
 }
 
-const ux_scenes = [_]UxScene{ .welcome, .chat, .slash, .at_ref, .settings, .usage, .status, .help, .timeline, .approval, .subagent_approval, .question, .failed, .picker, .sidebar, .todos, .agents, .child_view, .setup_choice, .setup_address, .setup_failed };
+const ux_scenes = [_]UxScene{ .welcome, .chat, .slash, .at_ref, .settings, .usage, .status, .help, .timeline, .timeline_edit, .approval, .subagent_approval, .question, .failed, .picker, .sidebar, .todos, .subagents, .agents, .child_view, .reconcile, .setup_choice, .setup_address, .setup_failed };
 const ux_sizes = [_][2]u16{ .{ 40, 24 }, .{ 60, 24 }, .{ 80, 24 }, .{ 100, 30 }, .{ 120, 40 }, .{ 160, 50 } };
 
 fn uxRunScan(gpa: std.mem.Allocator, scan: *UxScan) !void {
@@ -3159,12 +3211,14 @@ test "UX metrics: layout scan over 11 scenes x 6 sizes x 2 languages" {
         .setup_message_cut = 0,
         .table_misaligned = 0,
         .child_banner_cut = 0,
+        .subagent_status_hidden = 0,
+        .reconcile_warning_cut = 0,
     });
     var over = false;
     for (std.enums.values(UxIssue)) |k| {
         if (scan.counts[@backingInt(k)] > budget.get(k)) over = true;
     }
-    if (over or scan.total() > 0) std.debug.print("\nUX-SCAN total={d} (budget {d})\n{s}", .{ scan.total(), budget.get(.wide_glyph_at_edge) + budget.get(.hint_without_verb) + budget.get(.label_cut_by_column) + budget.get(.approval_target_hidden) + budget.get(.raw_error_name) + budget.get(.box_edge_misaligned) + budget.get(.primary_action_hidden) + budget.get(.home_keys_unlabeled) + budget.get(.setup_message_cut) + budget.get(.table_misaligned) + budget.get(.child_banner_cut), scan.detail.items });
+    if (over or scan.total() > 0) std.debug.print("\nUX-SCAN total={d} (budget {d})\n{s}", .{ scan.total(), budget.get(.wide_glyph_at_edge) + budget.get(.hint_without_verb) + budget.get(.label_cut_by_column) + budget.get(.approval_target_hidden) + budget.get(.raw_error_name) + budget.get(.box_edge_misaligned) + budget.get(.primary_action_hidden) + budget.get(.home_keys_unlabeled) + budget.get(.setup_message_cut) + budget.get(.table_misaligned) + budget.get(.child_banner_cut) + budget.get(.subagent_status_hidden) + budget.get(.reconcile_warning_cut), scan.detail.items });
     for (std.enums.values(UxIssue)) |k| try std.testing.expect(scan.counts[@backingInt(k)] <= budget.get(k));
 }
 

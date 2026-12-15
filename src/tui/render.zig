@@ -557,26 +557,39 @@ fn renderTimelineSubagentCard(
     _ = row_win.printSegment(.{ .text = " ◈ ", .style = .{ .fg = tokens.accent_alt, .bg = card_bg, .bold = true } }, .{ .col_offset = col });
     col +|= 3;
 
-    var right_txt: []const u8 = "";
-    var right_w: u16 = 0;
-    if (meta.elapsed_ms > 0 or meta.steps > 0) {
-        var dbuf: [32]u8 = undefined;
-        if (meta.elapsed_ms > 0 and meta.steps > 0) {
-            right_txt = try fa.print(" {d}s·{s} ", .{ meta.steps, formatDurationCompact(&dbuf, meta.elapsed_ms) });
-        } else if (meta.steps > 0) {
-            right_txt = try fa.print(" {d} steps ", .{meta.steps});
-        } else {
-            right_txt = try fa.print(" {s} ", .{formatDurationCompact(&dbuf, meta.elapsed_ms)});
-        }
-        right_w = row_win.gwidth(right_txt);
-    }
-
     const role_raw = if (meta.role.len > 0) meta.role else "subagent";
     const role_pill = try fa.print(" {s} ", .{role_raw});
     const status_lbl = meta.status.shortLabel();
     const status_pill = try fa.print(" {s} ", .{status_lbl});
     const role_w = row_win.gwidth(role_pill);
     const status_w = row_win.gwidth(status_pill);
+
+    // Role and status take priority over step/duration telemetry on narrow terminals.
+    var right_txt: []const u8 = "";
+    var right_w: u16 = 0;
+    if (meta.elapsed_ms > 0 or meta.steps > 0) {
+        var dbuf: [32]u8 = undefined;
+        const dur = if (meta.elapsed_ms > 0) formatDurationCompact(&dbuf, meta.elapsed_ms) else "";
+        const full_r = if (meta.elapsed_ms > 0 and meta.steps > 0)
+            try fa.print(" {d}s·{s} ", .{ meta.steps, dur })
+        else if (meta.steps > 0)
+            try fa.print(" {d} steps ", .{meta.steps})
+        else
+            try fa.print(" {s} ", .{dur});
+        const compact_r = if (meta.elapsed_ms > 0)
+            try fa.print(" {s} ", .{dur})
+        else
+            try fa.print(" {d}s ", .{meta.steps});
+        const min_main: u16 = col +| role_w +| 1 +| status_w;
+        for ([_][]const u8{ full_r, compact_r }) |cand| {
+            const cw = row_win.gwidth(cand);
+            if (min_main +| cw <= card_w) {
+                right_txt = cand;
+                right_w = cw;
+                break;
+            }
+        }
+    }
     const right_end: u16 = card_w -| right_w;
 
     if (col + role_w <= right_end) {
@@ -607,8 +620,8 @@ fn renderTimelineSubagentCard(
         }
     }
 
-    if (col + 1 + status_w <= right_end) {
-        col +|= 1;
+    if (col + status_w <= right_end) {
+        if (col + 1 + status_w <= right_end) col +|= 1;
         _ = row_win.printSegment(.{ .text = status_pill, .style = .{ .fg = state_fg, .bg = pill_bg, .bold = true } }, .{ .col_offset = col });
     }
 
@@ -2145,16 +2158,35 @@ fn renderReconcile(fa: std.mem.Allocator, win: vaxis.Window, state: *TuiAppState
             break;
         }
     }
-    try drawField(fa, win, 2, 1, win.width, action, normal);
-    try drawField(fa, win, 3, 1, win.width, if (r.confirming) lang.text("Verified the outcome? y to record", "已核实结果？按 y 记录") else lang.text("Check the result before confirming", "请先检查文件或外部系统的实际状态"), warning);
-    try drawField(fa, win, 4, 1, win.width, lang.text("Records the result without rerunning the tool.", "确认会移除此待核对项，不会重试工具。"), normal);
-    try drawField(fa, win, 5, 1, win.width, lang.text("Writes resume once all calls are verified.", "全部核对后将解除写入限制。"), normal);
-    if (r.note.len != 0) try drawField(fa, win, 6, 1, win.width, r.note, normal);
-    if (!r.confirming and calls.len > 1 and win.height > 8) {
-        const count = @min(calls.len, win.height - 8);
+    const body_end: usize = win.height -| 1;
+    const list_reserve: usize = if (!r.confirming and calls.len > 1 and body_end > 8) @min(calls.len, 2) + 1 else 0;
+    const copy_limit: usize = body_end -| list_reserve;
+    const wrap_w: usize = @max(@as(usize, 1), win.width -| 2);
+    const entries = [_]struct { text: []const u8, style: vaxis.Style }{
+        .{ .text = action, .style = normal },
+        .{ .text = if (r.confirming) lang.text("Verified the outcome? y to record", "已核实结果？按 y 记录") else lang.text("Check the result before confirming", "请先检查文件或外部系统的实际状态"), .style = warning },
+        .{ .text = lang.text("Records the result without rerunning the tool.", "确认会移除此待核对项，不会重试工具。"), .style = normal },
+        .{ .text = lang.text("Writes resume once all calls are verified.", "全部核对后将解除写入限制。"), .style = normal },
+    };
+    var cur_y: usize = 2;
+    for (entries) |e| {
+        const lines = try keepClosingPunctuationOffLineStart(fa, try wrapTextToWidth(fa, e.text, wrap_w));
+        for (lines) |ln| {
+            if (cur_y >= copy_limit) break;
+            try drawField(fa, win, @intCast(cur_y), 1, win.width, ln, e.style);
+            cur_y += 1;
+        }
+    }
+    if (r.note.len != 0 and cur_y < copy_limit) {
+        try drawField(fa, win, @intCast(cur_y), 1, win.width, r.note, normal);
+        cur_y += 1;
+    }
+    const list_top: usize = @max(cur_y + 1, 7);
+    if (!r.confirming and calls.len > 1 and body_end > list_top) {
+        const count = @min(calls.len, body_end - list_top);
         const start = @min(r.index -| count / 2, calls.len - count);
         for (calls[start..][0..count], 0..) |call, i| {
-            const y: u16 = @intCast(7 + i);
+            const y: u16 = @intCast(list_top + i);
             const caption = try theme.sanitizeTerminalText(fa, call);
             try drawField(fa, win, y, 1, win.width, try fa.print("{s} {s}", .{ if (start + i == r.index) "▸" else " ", caption }), if (start + i == r.index) warning else normal);
             state.bindHit(win, y, 1, win.width, .{ .kind = .reconcile, .key = 0, .index = start + i });
@@ -2283,7 +2315,7 @@ fn renderDataPanel(fa: std.mem.Allocator, panel_win: vaxis.Window, tokens: Theme
     else if (state.cfg_picker != null)
         [_][]const u8{ state.language().text("Enter Choose   Esc Cancel", "Enter 确认   Esc 取消"), state.language().text("Esc Cancel", "Esc 取消"), "Esc", "" }
     else if (state.panel.timeline_nested)
-        [_][]const u8{ state.language().text("Enter Apply   Esc Cancel", "Enter 应用   Esc 取消"), "Enter  Esc", "Esc", "" }
+        [_][]const u8{ state.language().text("Enter Apply   Esc Cancel", "Enter 应用   Esc 取消"), state.language().text("Esc Cancel", "Esc 取消"), "Esc", "" }
     else if (state.command_origin.text.items.len > 0)
         [_][]const u8{ state.language().text("Esc Back", "Esc 返回"), state.language().text("Esc Back", "Esc 返回"), "Esc", "" }
     else
@@ -6392,6 +6424,7 @@ fn timelineHints(state: *const TuiAppState, width: usize) []const u8 {
             if (sel == 5) return lang.text("v Show  g Group", "v 显示  g 分组");
             return lang.text("v Show  g Group  f Fold", "v 显示  g 分组  f 折叠");
         }
+        if (width < 42) return if (undo) lang.text("u Undo", "u 撤销") else lang.text("←→ Set", "←→ 切换");
         if (width < 48) return if (undo) lang.text("←→  u Undo", "←→  u 撤销") else lang.text("↑↓  ←→ Change", "↑↓  ←→ 切换");
         return if (undo) lang.text("←→ Change  u Undo  r Reset", "←→ 切换  u 撤销  r 重置") else lang.text("↑↓ Select  ←→ Change  r Reset", "↑↓ 选择  ←→ 切换  r 重置");
     }
