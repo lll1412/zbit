@@ -2441,7 +2441,7 @@ test "settings overlay retains the same coordinates across a first draft, subpag
 
 // ════════════════ UX audit scenes (metrics harness) ════════════════
 
-const UxScene = enum { welcome, chat, slash, at_ref, settings, usage, status, help, timeline, approval, question, failed };
+const UxScene = enum { welcome, chat, slash, at_ref, settings, usage, status, help, timeline, approval, question, failed, picker, sidebar, todos };
 
 fn uxType(h: *Harness, text: []const u8) !void {
     var it = (try std.unicode.Utf8View.init(text)).iterator();
@@ -2469,6 +2469,12 @@ fn uxSetup(h: *Harness, scene: UxScene) !void {
         .help => h.state.panel.openTab(.help),
         .timeline => h.state.panel.openTab(.timeline),
         .approval => try uxEvent(h, "{\"type\":\"approval_required\",\"approval_id\":1,\"tool_name\":\"bash\",\"args_summary\":\"rm -rf ./build && zig build test --summary all -Doptimize=ReleaseSafe 中文参数\"}"),
+        .picker => {
+            try press(h, .{ .codepoint = 'p', .mods = .{ .ctrl = true } });
+            try press(h, .{ .codepoint = vaxis.Key.enter });
+        },
+        .sidebar => h.state.chrome.sidebar_hidden = false,
+        .todos => try uxEvent(h, "{\"type\":\"todo_updated\",\"items\":[{\"text\":\"write the parser 解析器\",\"status\":\"done\"},{\"text\":\"wire the build\",\"status\":\"in_progress\"},{\"text\":\"ship it\",\"status\":\"pending\"}]}"),
         .failed => try uxEvent(h, "{\"type\":\"done\",\"ok\":false,\"err_msg\":\"ConnectionRefused\"}"),
         .question => try uxEvent(h, "{\"type\":\"question_required\",\"question_id\":\"q1\",\"question\":\"Which database should we use for the 会话存储?\",\"options\":[\"SQLite (single file)\",\"PostgreSQL (需要服务)\",\"Flat files\"]}"),
     }
@@ -2506,6 +2512,10 @@ const UxIssue = enum {
     approval_target_hidden,
     /// A failed turn shows the raw Zig error name (`ConnectionRefused`) outside the `[error]` transcript row.
     raw_error_name,
+    /// The model picker lost its primary action (`Enter Apply`) to secondary help.
+    primary_action_hidden,
+    /// A boxed card (`╭…╮`) has a row whose right border is not in the corner's column.
+    box_edge_misaligned,
 };
 
 const UxScan = struct {
@@ -2602,6 +2612,45 @@ fn uxScanScene(h: *Harness, gpa: std.mem.Allocator, scan: *UxScan, scene: UxScen
             if (!in_transcript and std.mem.indexOf(u8, text, "ConnectionRefused") != null) try scan.hit(gpa, .raw_error_name, scene, en, w, rows, text);
         }
     }
+    // 3b2. the picker's footer keeps `Enter Apply`
+    if (scene == .picker) {
+        var found = false;
+        r = 0;
+        while (r < rows) : (r += 1) {
+            const text = try uxRow(h, r);
+            defer gpa.free(text);
+            if (uxContains(text, &.{ "Enter Apply", "Enter 应用" })) found = true;
+        }
+        if (!found) try scan.hit(gpa, .primary_action_hidden, scene, en, w, rows, "(no `Enter Apply` in the picker footer)");
+    }
+    // 3c. box edges: every row between `╭…╮` and `╰` keeps its right border in the corner's column
+    {
+        r = 0;
+        while (r < rows) : (r += 1) {
+            var c: u16 = 0;
+            while (c < w) : (c += 1) {
+                const left = h.vx.screen.readCell(c, r) orelse continue;
+                if (!std.mem.eql(u8, left.char.grapheme, "╭")) continue;
+                var c2 = c + 1;
+                while (c2 < w) : (c2 += 1) {
+                    const g = (h.vx.screen.readCell(c2, r) orelse continue).char.grapheme;
+                    if (std.mem.eql(u8, g, "╮")) break;
+                } else continue;
+                var rr = r + 1;
+                while (rr < rows) : (rr += 1) {
+                    const l = (h.vx.screen.readCell(c, rr) orelse break).char.grapheme;
+                    if (std.mem.eql(u8, l, "╰")) break;
+                    if (!(std.mem.eql(u8, l, "│") or std.mem.eql(u8, l, "├"))) break;
+                    const rg = (h.vx.screen.readCell(c2, rr) orelse break).char.grapheme;
+                    if (!(std.mem.eql(u8, rg, "│") or std.mem.eql(u8, rg, "┤"))) {
+                        const text = try uxRow(h, rr);
+                        defer gpa.free(text);
+                        try scan.hit(gpa, .box_edge_misaligned, scene, en, w, rows, text);
+                    }
+                }
+            }
+        }
+    }
     // 4. approval target must be fully visible somewhere on the screen
     if (scene == .approval) {
         var all = false;
@@ -2642,7 +2691,7 @@ fn uxSnapshot(h: *Harness, gpa: std.mem.Allocator, scene: []const u8) !void {
     try cwd.writeFile(std.testing.io, .{ .sub_path = name, .data = out.items });
 }
 
-const ux_scenes = [_]UxScene{ .welcome, .chat, .slash, .at_ref, .settings, .usage, .status, .help, .timeline, .approval, .question, .failed };
+const ux_scenes = [_]UxScene{ .welcome, .chat, .slash, .at_ref, .settings, .usage, .status, .help, .timeline, .approval, .question, .failed, .picker, .sidebar, .todos };
 const ux_sizes = [_][2]u16{ .{ 40, 24 }, .{ 60, 24 }, .{ 80, 24 }, .{ 100, 30 }, .{ 120, 40 }, .{ 160, 50 } };
 
 fn uxRunScan(gpa: std.mem.Allocator, scan: *UxScan) !void {
@@ -2673,12 +2722,14 @@ test "UX metrics: layout scan over 11 scenes x 6 sizes x 2 languages" {
         .label_cut_by_column = 0,
         .approval_target_hidden = 0,
         .raw_error_name = 0,
+        .box_edge_misaligned = 0,
+        .primary_action_hidden = 0,
     });
     var over = false;
     for (std.enums.values(UxIssue)) |k| {
         if (scan.counts[@backingInt(k)] > budget.get(k)) over = true;
     }
-    if (over or scan.total() > 0) std.debug.print("\nUX-SCAN total={d} (budget {d})\n{s}", .{ scan.total(), budget.get(.wide_glyph_at_edge) + budget.get(.hint_without_verb) + budget.get(.label_cut_by_column) + budget.get(.approval_target_hidden) + budget.get(.raw_error_name), scan.detail.items });
+    if (over or scan.total() > 0) std.debug.print("\nUX-SCAN total={d} (budget {d})\n{s}", .{ scan.total(), budget.get(.wide_glyph_at_edge) + budget.get(.hint_without_verb) + budget.get(.label_cut_by_column) + budget.get(.approval_target_hidden) + budget.get(.raw_error_name) + budget.get(.box_edge_misaligned) + budget.get(.primary_action_hidden), scan.detail.items });
     for (std.enums.values(UxIssue)) |k| try std.testing.expect(scan.counts[@backingInt(k)] <= budget.get(k));
 }
 
@@ -2926,6 +2977,10 @@ fn uxSettled(h: *Harness) bool {
     return h.state.auto_scroll;
 }
 
+fn uxModelPickerOpen(h: *Harness) bool {
+    return h.state.cfg_picker != null;
+}
+
 fn uxDetailsToggled(h: *Harness) bool {
     return h.state.details_expanded;
 }
@@ -2940,6 +2995,7 @@ const ux_tasks = [_]UxTask{
     .{ .name = "open usage via /context", .keys = &(uxText("/cont") ++ [_]UxKey{.{ .cp = vaxis.Key.enter }}), .budget = 6, .done = uxTabIs(.context) },
     .{ .name = "open status via /status", .keys = &(uxText("/st") ++ [_]UxKey{.{ .cp = vaxis.Key.enter }}), .budget = 4, .done = uxTabIs(.status) },
     .{ .name = "expand all tool/thinking details", .keys = &.{.{ .cp = 'o', .mods = .{ .ctrl = true } }}, .budget = 1, .done = uxDetailsToggled },
+    .{ .name = "open the model picker", .keys = &.{ .{ .cp = 'p', .mods = .{ .ctrl = true } }, .{ .cp = vaxis.Key.enter } }, .budget = 2, .done = uxModelPickerOpen },
     .{ .name = "close the settings panel", .keys = &.{ .{ .cp = 'p', .mods = .{ .ctrl = true } }, .{ .cp = vaxis.Key.escape } }, .budget = 2, .done = uxPanelClosed },
 };
 

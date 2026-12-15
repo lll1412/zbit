@@ -1984,8 +1984,11 @@ fn renderDataPanel(fa: std.mem.Allocator, panel_win: vaxis.Window, tokens: Theme
     else
         [_][]const u8{ state.language().text("Esc Close", "Esc 关闭"), state.language().text("Esc Close", "Esc 关闭"), "Esc", "" };
     var fixed_nav_hint: []const u8 = nav_variants[nav_variants.len - 1];
+    // The left slot holds secondary help or status; the primary action (`Enter Apply`) must not be
+    // dropped to make room for it, so below 62 columns it only reserves a token amount.
+    const slot_reserve: usize = if (state.focus_layout and pw < 62) @min(slot_msg_w, 6) else slot_msg_w;
     for (nav_variants) |nv| {
-        if (pw >= utf8DisplayWidth(nv) + slot_msg_w + 4) {
+        if (pw >= utf8DisplayWidth(nv) + slot_reserve + 4) {
             fixed_nav_hint = nv;
             break;
         }
@@ -1994,7 +1997,7 @@ fn renderDataPanel(fa: std.mem.Allocator, panel_win: vaxis.Window, tokens: Theme
     const nav_col: u16 = if (pw > nav_w + 2) @intCast(pw -| 1 -| nav_w) else 1;
     if (nav_col > 3) {
         const left_budget: usize = nav_col - 3 -| @as(usize, if (show_saved) 9 else 0);
-        const slot_txt = try truncateUtf8ToWidth(fa, hint, left_budget);
+        const slot_txt = if (state.focus_layout) try fitHintSegments(fa, hint, left_budget) else try truncateUtf8ToWidth(fa, hint, left_budget);
         _ = slot_win.printSegment(.{
             .text = slot_txt,
             .style = .{ .fg = tokens.fg_secondary, .bg = slot_bg },
@@ -5716,6 +5719,20 @@ fn settingsSaved(state: *const TuiAppState) bool {
     if (!state.focus_layout or state.panel.tab != .config or state.cfg_picker != null) return false;
     const msg = state.panel.statusSlot();
     return std.mem.eql(u8, msg, "Config saved") or std.mem.eql(u8, msg, "Model updated");
+}
+
+/// Fits a hint made of segments separated by two or more spaces into `max` columns by dropping
+/// whole trailing segments (`* Star  ^F Filter` -> `* Star`) instead of cutting one mid-word.
+/// Falls back to an ellipsis cut when even the first segment is too wide.
+/// Returns a subslice of `text` or a frame-arena string.
+fn fitHintSegments(fa: std.mem.Allocator, text: []const u8, max: usize) ![]const u8 {
+    var end = text.len;
+    while (utf8DisplayWidth(text[0..end]) > max) {
+        const cut = std.mem.lastIndexOf(u8, text[0..end], "  ") orelse return truncateUtf8ToWidth(fa, text, max);
+        end = std.mem.trimEnd(u8, text[0..cut], " ").len;
+        if (end == 0) return truncateUtf8ToWidth(fa, text, max);
+    }
+    return text[0..end];
 }
 
 fn panelHint(state: *const TuiAppState, width: usize) []const u8 {
