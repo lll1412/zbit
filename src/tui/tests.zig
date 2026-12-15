@@ -447,9 +447,9 @@ test "ThemeTokens Warm Obsidian & Alabaster Ink 7 themes, semantic tokens, gradi
     try std.testing.expect(vaxis.Color.eql(theme.gradientRgb(nc.accent, nc.accent_alt, 1, 3), .default));
 }
 
-test "20 built-in slash commands, /compact [focus], RunningQueue 3-state, and Command Data Panel" {
+test "21 built-in slash commands, /compact [focus], RunningQueue 3-state, and Command Data Panel" {
     const gpa = std.testing.allocator;
-    try std.testing.expectEqual(@as(usize, 20), BUILTIN_SLASH_COMMANDS.len);
+    try std.testing.expectEqual(@as(usize, 21), BUILTIN_SLASH_COMMANDS.len);
 
     const compact = resolveSlashCommand("/compact preserve exact file paths").?;
     try std.testing.expectEqual(SlashCommandId.compact, compact.spec.id);
@@ -1991,8 +1991,7 @@ test "ListViewport, flush popup positioning, 1/N counter, and slash popup wrap-a
     h.state.cursor = h.state.composer.items.len;
     try h.render();
 
-    var matches: [BUILTIN_SLASH_COMMANDS.len]SlashCommandSpec = undefined;
-    const mcount = filterSlashCommands(h.state.composer.items, &matches);
+    const mcount = state_mod.CommandMenu.collect(&h.state).len;
     try std.testing.expect(mcount > 1);
     try std.testing.expectEqual(@as(usize, 0), h.state.slash_popup_vp.selected);
 
@@ -2483,10 +2482,10 @@ test "Rewind panel UI renders counter badge, file indicator, pick_mode choice, a
     try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.down });
     try std.testing.expectEqual(@as(usize, 0), h.state.rewind_vp.selected);
 
-    // Enter on Turn 0 with 1 active turn enters confirm_clear_all step; Esc returns, Enter confirms and dispatches session/rewind
+    // Enter on Turn 0 with 1 active turn enters confirm_chat step; Esc returns, Enter confirms and dispatches session/rewind
     try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.enter });
     try std.testing.expect(h.state.rewind_panel_open);
-    try std.testing.expectEqual(state_mod.RewindStep.confirm_clear_all, h.state.rewind_step);
+    try std.testing.expectEqual(state_mod.RewindStep.confirm_chat, h.state.rewind_step);
     try h.render();
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Discard all 1 active turn")) != null);
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Enter/y confirm clear · Esc/n back")) != null);
@@ -2673,6 +2672,18 @@ test "P0 running steer injection (turn/inject), unknown_calls warning, and /reco
 
     _ = readTestNonBlock(fds[0], &rbuf); // drain session/list sent by applySessionResumePayload
     try executeSlashCommand(gpa, &h.vx, &h.out.writer, &h.client, &h.state, resolveSlashCommand("/reconcile").?);
+    try std.testing.expect(h.state.req_outcome_reconcile == null);
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "call_u1")) != null);
+    for ([_]u21{ vaxis.Key.enter, vaxis.Key.escape }) |cp| try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = cp });
+    try std.testing.expect(h.state.req_outcome_reconcile == null and h.state.reconcile_review == null);
+    try executeSlashCommand(gpa, &h.vx, &h.out.writer, &h.client, &h.state, resolveSlashCommand("/reconcile call_u1 checked").?);
+    for ([_]u21{ 'y', vaxis.Key.enter, vaxis.Key.enter }) |cp| try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = cp });
+    try std.testing.expect(h.state.req_outcome_reconcile == null);
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 'y' });
+    try std.testing.expect(h.state.req_outcome_reconcile == null);
+    try h.render();
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 'y' });
     const rec_id = h.state.req_outcome_reconcile.?;
     const rec_req = readTestNonBlock(fds[0], &rbuf);
     try std.testing.expect(std.mem.indexOf(u8, rec_req, "\"method\":\"outcome/reconcile\"") != null);
@@ -3183,6 +3194,7 @@ test "approval panel: command preview shows full command; no preview keeps old p
     const ev2 = try approvalEvent(gpa, 4, "bash", null);
     defer gpa.free(ev2);
     try handleRpcEvent(gpa, &h.state, &h.client, ev2);
+    try handleRpcEvent(gpa, &h.state, &h.client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"approval_resolved\",\"approval_id\":3}}");
     try std.testing.expect(h.state.approval_preview.forApproval(4) == null);
     try h.render();
     try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "make all")) == null);
@@ -6000,7 +6012,9 @@ test "PR4: deferred startup workspace/files, lazy @ catalog state machine, paste
         var rbuf: [8192]u8 = undefined;
         const sent = readTestNonBlock(fds[0], &rbuf);
         try std.testing.expect(std.mem.indexOf(u8, sent, "\"method\":\"initialize\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, sent, "\"session_tree\":true") != null);
         try std.testing.expect(std.mem.indexOf(u8, sent, "\"method\":\"session/subscribe\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, sent, "\"tree_events\":true") != null);
         try std.testing.expect(std.mem.indexOf(u8, sent, "\"method\":\"session/list\"") != null);
         try std.testing.expect(std.mem.indexOf(u8, sent, "\"method\":\"workspace/files\"") == null);
 
@@ -6456,4 +6470,422 @@ test "bracketed paste preserves LF, CRLF and CR without duplicating newlines" {
     }
     try state_mod.insertPastedText(alloc, &state, state.paste_buf.items);
     try std.testing.expectEqualStrings("a\nb\nc\nd", state.composer.items);
+}
+
+test "subagent FIFO multi-session approval & question queue ordering, badges, attribution RPC, and approval_resolved" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var h = try TestRenderHarness.init(gpa, io, 100, 30);
+    defer h.deinit();
+
+    const fds = try createTestSocketPair();
+    const server_file: std.Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = true } };
+    defer server_file.close(io);
+    h.client = serve.Client.connectFd(gpa, io, fds[1]);
+    defer h.client.deinit();
+
+    // Concurrent: child-a approval (id=1, gen=2), root approval (id=1, gen=1), child-b question (id=q1, gen=4), child-c approval (id=9, gen=5)
+    try handleRpcEvent(gpa, &h.state, &h.client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"approval_required\",\"approval_id\":1,\"tool_name\":\"bash\",\"args_summary\":\"rm -rf tmp\",\"session_id\":\"child-a\",\"parent_session_id\":\"root-1\",\"role\":\"researcher\",\"generation\":2}}");
+    try handleRpcEvent(gpa, &h.state, &h.client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"approval_required\",\"approval_id\":1,\"tool_name\":\"edit\",\"args_summary\":\"src/main.zig\",\"session_id\":\"root-1\",\"role\":\"root\",\"branch_generation\":1}}");
+    try handleRpcEvent(gpa, &h.state, &h.client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"question_required\",\"question_id\":\"q1\",\"question\":\"Deploy canary?\",\"options\":[\"yes\",\"no\"],\"session_id\":\"child-b\",\"role\":\"reviewer\",\"branch_generation\":4}}");
+    try handleRpcEvent(gpa, &h.state, &h.client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"approval_required\",\"approval_id\":9,\"tool_name\":\"write\",\"args_summary\":\"out.txt\",\"session_id\":\"child-c\",\"role\":\"tester\",\"branch_generation\":5}}");
+
+    // Front is child-a; 3 more sit in interaction_queue (none overwrote child-a despite colliding approval_id=1)
+    try std.testing.expect(h.state.pending_approval != null);
+    try std.testing.expectEqual(@as(usize, 3), h.state.interaction_queue.items.len);
+    try std.testing.expectEqualStrings("child-a", h.state.pending_approval.?.sessionId());
+
+    // External approval_resolved targeting child-c removes ONLY child-c from queue, leaving child-a & root intact
+    try handleRpcEvent(gpa, &h.state, &h.client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"approval_resolved\",\"approval_id\":9,\"session_id\":\"child-c\",\"branch_generation\":5}}");
+    try std.testing.expectEqual(@as(usize, 2), h.state.interaction_queue.items.len);
+    try std.testing.expectEqualStrings("child-a", h.state.pending_approval.?.sessionId());
+
+    // Render child-a approval -> shows Agent: [researcher] child-a and [1/3 queued]
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "[researcher] child-a")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "1/3")) != null);
+
+    // Resolve child-a with 'y' -> verify outbound JSON includes session_id + branch_generation
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 'y', .text = "y" });
+    var rbuf: [4096]u8 = undefined;
+    const sent1 = drainTestSocket(fds[0], &rbuf);
+    try std.testing.expect(std.mem.indexOf(u8, sent1, "\"approval/resolve\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sent1, "\"session_id\":\"child-a\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sent1, "\"branch_generation\":2") != null);
+    const ack1 = try gpa.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"session_resolved\":true}}}}", .{h.state.req_approval_resolve.?});
+    defer gpa.free(ack1);
+    try handleRpcEvent(gpa, &h.state, &h.client, ack1);
+
+    // Promoted next is root-1 (colliding approval_id=1) with seq barrier reset cleanly
+    try std.testing.expect(h.state.pending_approval != null);
+    try std.testing.expectEqualStrings("root-1", h.state.pending_approval.?.sessionId());
+    try std.testing.expectEqual(@as(?u64, null), h.state.presented_approval_id);
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "[root] root-1")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "1/2")) != null);
+
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 'n', .text = "n" });
+    const sent2 = drainTestSocket(fds[0], &rbuf);
+    try std.testing.expect(std.mem.indexOf(u8, sent2, "\"session_id\":\"root-1\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sent2, "\"branch_generation\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sent2, "\"deny\"") != null);
+    const ack2 = try gpa.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"session_resolved\":true}}}}", .{h.state.req_approval_resolve.?});
+    defer gpa.free(ack2);
+    try handleRpcEvent(gpa, &h.state, &h.client, ack2);
+
+    // Promoted next is child-b question_required
+    try std.testing.expect(h.state.pending_approval == null);
+    try std.testing.expect(h.state.pending_question != null);
+    try std.testing.expectEqualStrings("child-b", h.state.pending_question.?.sessionId());
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "[reviewer] child-b")) != null);
+
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.enter });
+    const sent3 = drainTestSocket(fds[0], &rbuf);
+    try std.testing.expect(std.mem.indexOf(u8, sent3, "\"question/respond\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sent3, "\"session_id\":\"child-b\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sent3, "\"branch_generation\":4") != null);
+    const ack3 = try gpa.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"session_resolved\":true}}}}", .{h.state.req_question_respond.?});
+    defer gpa.free(ack3);
+    try handleRpcEvent(gpa, &h.state, &h.client, ack3);
+    try std.testing.expect(h.state.pending_question == null);
+    try std.testing.expectEqual(@as(usize, 0), h.state.interaction_queue.items.len);
+}
+
+test "subagent lifecycle cards in main timeline render role, steps, status, summary and collapse/expand cleanly" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var h = try TestRenderHarness.init(gpa, io, 100, 28);
+    defer h.deinit();
+
+    try h.state.md.appendUserMessage(gpa, "Run research subagent");
+    try handleRpcEvent(gpa, &h.state, &h.client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"subagent_started\",\"child_session_id\":\"sub-res-1\",\"parent_session_id\":\"root-0\",\"role\":\"researcher\",\"objective\":\"Inspect allocator invariants\",\"status\":\"spawned\"}}");
+    // Child events do NOT pollute root running flag or root transcript
+    try std.testing.expect(!h.state.is_running);
+    try std.testing.expectEqual(@as(usize, 1), h.state.subagents.items.len);
+
+    try handleRpcEvent(gpa, &h.state, &h.client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"subagent_updated\",\"child_session_id\":\"sub-res-1\",\"status\":\"running\",\"steps\":4,\"elapsed_ms\":1800}}");
+    try handleRpcEvent(gpa, &h.state, &h.client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"text_delta\",\"session_id\":\"sub-res-1\",\"text\":\"child-only secret line\"}}");
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "researcher")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Inspect allocator invariants")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "child-only secret line")) == null);
+
+    try handleRpcEvent(gpa, &h.state, &h.client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"subagent_completed\",\"child_session_id\":\"sub-res-1\",\"status\":\"completed\",\"steps\":6,\"elapsed_ms\":4200,\"summary\":\"Found 2 zero-copy paths\"}}");
+    try handleRpcEvent(gpa, &h.state, &h.client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"subagent_completed\",\"child_session_id\":\"sub-rec-2\",\"role\":\"migrator\",\"objective\":\"Reconcile lockfile\",\"status\":\"needs_reconciliation\",\"summary\":\"Manual check needed\"}}");
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Found 2 zero-copy paths")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "needs_reconciliation")) == null); // shortLabel is "reconcile"
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "reconcile")) != null);
+
+    // Expand sub-res-1 card via fold override -> reveals detail rows (session id, steps, objective, summary)
+    const fk = layout.subagentFoldKey("sub-res-1");
+    try h.state.toggleFoldOverride(gpa, fk, true);
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "session sub-res-1")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Found 2 zero-copy paths")) != null);
+
+    // Re-collapse -> hides detail rows while keeping header card summary
+    try h.state.toggleFoldOverride(gpa, fk, false);
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "session sub-res-1")) == null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Found 2 zero-copy paths")) != null);
+}
+
+test "/agents slash command, read-only child transcript view, targeted cancel, and Esc return without session/resume" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var h = try TestRenderHarness.init(gpa, io, 100, 28);
+    defer h.deinit();
+
+    const fds = try createTestSocketPair();
+    const server_file: std.Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = true } };
+    defer server_file.close(io);
+    h.client = serve.Client.connectFd(gpa, io, fds[1]);
+    defer h.client.deinit();
+
+    try h.state.md.appendUserMessage(gpa, "root prompt stays intact");
+    h.state.setRootSessionId("root-sess");
+
+    // /agents command resolves and opens Agents modal + triggers session/children
+    const parsed_agents = resolveSlashCommand("/agents").?;
+    try std.testing.expectEqual(SlashCommandId.agents, parsed_agents.spec.id);
+    try executeSlashCommand(gpa, &h.vx, &h.out.writer, &h.client, &h.state, parsed_agents);
+    try std.testing.expect(h.state.agents_modal_open);
+    const children_req_id = h.state.req_session_children.?;
+
+    var rbuf: [4096]u8 = undefined;
+    const req_children_json = drainTestSocket(fds[0], &rbuf);
+    try std.testing.expect(std.mem.indexOf(u8, req_children_json, "\"session/children\"") != null);
+
+    // Hydrate session/children response
+    const children_resp = try gpa.print(
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"children\":[{{\"session_id\":\"child-9\",\"parent_session_id\":\"root-sess\",\"role\":\"planner\",\"objective\":\"Draft rollout\",\"status\":\"running\",\"steps\":2}}]}}}}",
+        .{children_req_id},
+    );
+    defer gpa.free(children_resp);
+    try handleRpcEvent(gpa, &h.state, &h.client, children_resp);
+    try std.testing.expect(h.state.req_session_children == null);
+    try std.testing.expectEqual(@as(usize, 1), h.state.subagents.items.len);
+
+    // Render modal -> shows root and child-9; press Down -> Enter inspects child-9 read-only
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Agents")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "child-9")) != null);
+
+    h.state.agents_vp.selected = 1;
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.enter });
+    try std.testing.expect(!h.state.agents_modal_open);
+    try std.testing.expect(h.state.child_view.active);
+    const msg_req_id = h.state.child_view.req_id.?;
+
+    // Verify session/messages sent WITH child session_id, and NEVER session/resume!
+    const sent_inspect = drainTestSocket(fds[0], &rbuf);
+    try std.testing.expect(std.mem.indexOf(u8, sent_inspect, "\"session/messages\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sent_inspect, "\"session_id\":\"child-9\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sent_inspect, "session/resume") == null);
+
+    // Hydrate child transcript via session/messages response
+    const msgs_resp = try gpa.print(
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"messages\":[{{\"role\":\"user\",\"content\":\"Analyze child-9 target\"}},{{\"role\":\"assistant\",\"content\":\"Child rollout plan ready\"}}]}}}}",
+        .{msg_req_id},
+    );
+    defer gpa.free(msgs_resp);
+    try handleRpcEvent(gpa, &h.state, &h.client, msgs_resp);
+    try std.testing.expect(!h.state.child_view.loading);
+    try handleRpcEvent(gpa, &h.state, &h.client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"text_delta\",\"session_id\":\"child-9\",\"text\":\"\\nlive child stream\"}}");
+    try h.render();
+
+    // Screen displays read-only banner + header + child transcript + live child text_delta (and NOT root prompt)
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "READ-ONLY")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Child rollout plan ready")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "live child stream")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "root prompt stays intact")) == null);
+
+    // Pressing 'x' inside read-only view interrupts the targeted child via turn/interrupt + session_id
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 'x', .text = "x" });
+    const sent_cancel = drainTestSocket(fds[0], &rbuf);
+    try std.testing.expect(std.mem.indexOf(u8, sent_cancel, "\"turn/interrupt\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sent_cancel, "\"session_id\":\"child-9\"") != null);
+
+    // Pressing Esc returns cleanly to root view without sending session/resume or mutating root md
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.escape });
+    try std.testing.expect(!h.state.child_view.active);
+    const sent_after_esc = drainTestSocket(fds[0], &rbuf);
+    try std.testing.expect(std.mem.indexOf(u8, sent_after_esc, "session/resume") == null);
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "root prompt stays intact")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "Child rollout plan ready")) == null);
+}
+
+test "subagent backward compatibility with missing, null, and unknown JSON fields" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const dev_null = try std.Io.Dir.openFileAbsolute(io, "/dev/null", .{ .mode = .write_only });
+    defer dev_null.close(io);
+    var client = serve.Client.connectFd(gpa, io, dev_null.handle);
+    var state = TuiAppState.init(false);
+    defer state.deinit(gpa);
+
+    // Legacy root approval without session_id / generation / role + extra unknown keys
+    try handleRpcEvent(gpa, &state, &client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"approval_required\",\"approval_id\":55,\"tool_name\":\"bash\",\"args_summary\":\"echo ok\",\"future_field\":123}}");
+    try std.testing.expect(state.pending_approval != null);
+    try std.testing.expect(!state.pending_approval.?.has_session_id);
+    try std.testing.expect(!state.pending_approval.?.has_branch_generation);
+
+    // Null optional fields on subagent event and done event
+    try handleRpcEvent(gpa, &state, &client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"subagent_started\",\"child_session_id\":\"sub-legacy\",\"summary\":null,\"elapsed_ms\":null,\"steps\":null,\"unknown_nested\":{\"a\":1}}}");
+    try std.testing.expectEqual(@as(usize, 1), state.subagents.items.len);
+    try handleRpcEvent(gpa, &state, &client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"done\",\"session_id\":null,\"ok\":true}}");
+    try std.testing.expect(!state.is_running);
+}
+
+test "subagent fixes: child turn_stats isolation, child_view Up navigation over root queue, and short-terminal /agents viewport scrolling" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. Child turn_stats does NOT overwrite root telemetry or flush root state.md
+    {
+        var h = try TestRenderHarness.init(gpa, io, 100, 28);
+        defer h.deinit();
+        h.state.prompt_tokens = 500;
+        h.state.session_total_prompt_tokens = 500;
+        try h.state.upsertSubagent(gpa, .{
+            .session_id = "sub-stat-1",
+            .role = "coder",
+            .objective = "Edit module",
+            .status = .running,
+        });
+        try handleRpcEvent(gpa, &h.state, &h.client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"turn_stats\",\"session_id\":\"sub-stat-1\",\"prompt_tokens\":9000,\"completion_tokens\":300,\"elapsed_ms\":1200}}");
+        try std.testing.expectEqual(@as(u64, 500), h.state.prompt_tokens);
+        try std.testing.expectEqual(@as(u64, 500), h.state.session_total_prompt_tokens);
+        try std.testing.expectEqual(@as(u64, 9300), h.state.findSubagent("sub-stat-1").?.tokens);
+
+        // Child todo_updated must NOT overwrite root chrome.todos
+        try handleRpcEvent(gpa, &h.state, &h.client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"todo_updated\",\"items\":[{\"text\":\"Root plan step\",\"status\":\"in_progress\"}]}}");
+        try std.testing.expectEqual(@as(usize, 1), h.state.chrome.todos.items.len);
+        try handleRpcEvent(gpa, &h.state, &h.client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"todo_updated\",\"session_id\":\"sub-stat-1\",\"items\":[{\"text\":\"Child overwrite\",\"status\":\"done\"}]}}");
+        try std.testing.expectEqual(@as(usize, 1), h.state.chrome.todos.items.len);
+        try std.testing.expectEqualStrings("Root plan step", h.state.chrome.todos.items[0].text);
+    }
+
+    // 2. Child-view Up with empty composer and non-empty root queue scrolls child without focusing root queue or sending turn/inject
+    {
+        var h = try TestRenderHarness.init(gpa, io, 100, 24);
+        defer h.deinit();
+        const fds = try createTestSocketPair();
+        const server_file: std.Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = true } };
+        defer server_file.close(io);
+        h.client = serve.Client.connectFd(gpa, io, fds[1]);
+        defer h.client.deinit();
+
+        h.state.is_running = true;
+        try h.state.queue.enqueue(gpa, "queued root msg", null);
+        try h.state.upsertSubagent(gpa, .{ .session_id = "child-q", .role = "researcher", .status = .running });
+        h.state.enterChildView(gpa, h.state.subagents.items[0]);
+        for (0..25) |_| {
+            try h.state.child_view.md.feedText(gpa, "child line\n");
+        }
+        try h.state.child_view.md.flushPending(gpa);
+        try h.render();
+
+        try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.up });
+        try std.testing.expect(!h.state.queue.focused);
+        try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 's', .text = "s" });
+        var rbuf: [1024]u8 = undefined;
+        try std.testing.expectEqualStrings("", drainTestSocket(fds[0], &rbuf));
+    }
+
+    // 3. Short terminal (avail_h == 8) sizes /agents viewport to actual panel body (2 visible rows) so item index 3 scrolls into view
+    {
+        var h = try TestRenderHarness.init(gpa, io, 80, 9);
+        defer h.deinit();
+        for ([_][]const u8{ "sub-v1", "sub-v2", "sub-v3" }) |sid| {
+            try h.state.upsertSubagent(gpa, .{ .session_id = sid, .role = "worker", .status = .running });
+        }
+        h.state.agents_modal_open = true;
+        h.state.agents_vp = .{ .total_items = 4, .selected = 3 };
+        try h.render();
+        try std.testing.expect(h.state.agents_vp.scroll_offset >= 2);
+        try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "sub-v3")) != null);
+    }
+
+    // 4. Child attempt_discarded rolls back inspected child_view.md cleanly without mutating root md or unrelated children
+    {
+        var h = try TestRenderHarness.init(gpa, io, 100, 24);
+        defer h.deinit();
+        try h.state.md.appendUserMessage(gpa, "root kept");
+        try h.state.md.feedText(gpa, "root draft\n");
+        try h.state.upsertSubagent(gpa, .{ .session_id = "sub-retry-1", .role = "coder", .status = .running });
+        try h.state.upsertSubagent(gpa, .{ .session_id = "sub-retry-2", .role = "tester", .status = .running });
+        h.state.enterChildView(gpa, h.state.subagents.items[0]);
+
+        try handleRpcEvent(gpa, &h.state, &h.client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"reasoning_delta\",\"session_id\":\"sub-retry-1\",\"reasoning\":\"child stale thought\\n\"}}");
+        try handleRpcEvent(gpa, &h.state, &h.client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"text_delta\",\"session_id\":\"sub-retry-1\",\"text\":\"child stale partial\\n\"}}");
+        try handleRpcEvent(gpa, &h.state, &h.client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"attempt_discarded\",\"session_id\":\"sub-retry-1\",\"attempt_id\":1,\"reason\":\"retryable_http\"}}");
+        try handleRpcEvent(gpa, &h.state, &h.client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"text_delta\",\"session_id\":\"sub-retry-1\",\"text\":\"child clean retry\\n\"}}");
+        // Unrelated sibling attempt_discarded must not clear active inspected child output
+        try handleRpcEvent(gpa, &h.state, &h.client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"attempt_discarded\",\"session_id\":\"sub-retry-2\",\"attempt_id\":1,\"reason\":\"retryable_http\"}}");
+        try h.render();
+
+        try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "child stale partial"));
+        try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "child stale thought"));
+        try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "child clean retry")) != null);
+
+        // Exiting child view shows root transcript intact
+        h.state.exitChildView(gpa);
+        try h.render();
+        try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "root draft")) != null);
+    }
+
+    // 5. Child snapshot preserves mid-load deltas and reconciles full committed transcript on completion
+    {
+        var h = try TestRenderHarness.init(gpa, io, 100, 24);
+        defer h.deinit();
+        const fds = try createTestSocketPair();
+        const server_file: std.Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = true } };
+        defer server_file.close(io);
+        h.client = serve.Client.connectFd(gpa, io, fds[1]);
+        defer h.client.deinit();
+
+        try h.state.upsertSubagent(gpa, .{ .session_id = "sub-live-1", .role = "coder", .status = .running });
+        h.state.enterChildView(gpa, h.state.subagents.items[0]);
+        try rpc.sendChildMessagesRpc(gpa, &h.client, &h.state, "sub-live-1");
+        const init_req_id = h.state.child_view.req_id.?;
+        var rbuf: [2048]u8 = undefined;
+        _ = drainTestSocket(fds[0], &rbuf);
+
+        // Delta arrives while initial session/messages RPC is still in flight
+        try handleRpcEvent(gpa, &h.state, &h.client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"text_delta\",\"session_id\":\"sub-live-1\",\"text\":\"middle-chunk \"}}");
+
+        // Snapshot arrives containing only prior committed user prompt
+        const init_resp = try gpa.print(
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"session_id\":\"sub-live-1\",\"messages\":[{{\"role\":\"user\",\"content\":\"child prompt\"}}]}}}}",
+            .{init_req_id},
+        );
+        defer gpa.free(init_resp);
+        try handleRpcEvent(gpa, &h.state, &h.client, init_resp);
+        try handleRpcEvent(gpa, &h.state, &h.client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"text_delta\",\"session_id\":\"sub-live-1\",\"text\":\"suffix-chunk\\n\"}}");
+        try h.render();
+        try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "child prompt")) != null);
+        try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "middle-chunk suffix-chunk")) != null);
+        try std.testing.expect(h.state.child_view.refresh_on_completion);
+
+        // Child done triggers automatic committed-history reconciliation request
+        try handleRpcEvent(gpa, &h.state, &h.client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"done\",\"session_id\":\"sub-live-1\",\"ok\":true}}");
+        const rec_req_id = h.state.child_view.req_id.?;
+        const rec_sent = drainTestSocket(fds[0], &rbuf);
+        try std.testing.expect(std.mem.indexOf(u8, rec_sent, "\"method\":\"session/messages\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, rec_sent, "\"sub-live-1\"") != null);
+
+        // Reconciled response restores prefix streamed before child_view opened without duplicating anything
+        const rec_resp = try gpa.print(
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"session_id\":\"sub-live-1\",\"messages\":[{{\"role\":\"user\",\"content\":\"child prompt\"}},{{\"role\":\"assistant\",\"content\":\"prefix-before-open middle-chunk suffix-chunk\"}}]}}}}",
+            .{rec_req_id},
+        );
+        defer gpa.free(rec_resp);
+        try handleRpcEvent(gpa, &h.state, &h.client, rec_resp);
+        try h.render();
+        try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "prefix-before-open middle-chunk suffix-chunk")) != null);
+        try std.testing.expect(!h.state.child_view.refresh_on_completion);
+    }
+
+    // 6. Queued follow-up preserves active status across turn-1 subagent_completed/done so targeted x cancel works
+    {
+        var h = try TestRenderHarness.init(gpa, io, 100, 24);
+        defer h.deinit();
+        const fds = try createTestSocketPair();
+        const server_file: std.Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = true } };
+        defer server_file.close(io);
+        h.client = serve.Client.connectFd(gpa, io, fds[1]);
+        defer h.client.deinit();
+
+        try handleRpcEvent(gpa, &h.state, &h.client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"subagent_started\",\"child_session_id\":\"sub-fu-1\",\"role\":\"coder\",\"status\":\"running\"}}");
+        try handleRpcEvent(gpa, &h.state, &h.client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"subagent_updated\",\"child_session_id\":\"sub-fu-1\",\"status\":\"running\"}}");
+        h.state.enterChildView(gpa, h.state.subagents.items[0]);
+
+        // Turn 1 ends while follow-up turn 2 is queued -> aggregate status stays .running even across child done!
+        try handleRpcEvent(gpa, &h.state, &h.client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"subagent_completed\",\"child_session_id\":\"sub-fu-1\",\"status\":\"running\",\"summary\":\"turn 1 done\"}}");
+        try handleRpcEvent(gpa, &h.state, &h.client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"done\",\"session_id\":\"sub-fu-1\",\"ok\":true}}");
+        try std.testing.expectEqual(state_mod.SubagentStatus.running, h.state.findSubagent("sub-fu-1").?.status);
+        try std.testing.expectEqual(state_mod.SubagentStatus.running, h.state.child_view.status);
+
+        // Drain session/children RPC, then verify pressing 'x' still dispatches turn/interrupt for sub-fu-1
+        var rbuf: [2048]u8 = undefined;
+        _ = drainTestSocket(fds[0], &rbuf);
+        try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 'x', .text = "x" });
+        const int_sent = drainTestSocket(fds[0], &rbuf);
+        try std.testing.expect(std.mem.indexOf(u8, int_sent, "\"method\":\"turn/interrupt\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, int_sent, "\"sub-fu-1\"") != null);
+
+        // Reactivation on live delta + final completion
+        try handleRpcEvent(gpa, &h.state, &h.client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"subagent_completed\",\"child_session_id\":\"sub-fu-1\",\"status\":\"completed\"}}");
+        try std.testing.expectEqual(state_mod.SubagentStatus.completed, h.state.child_view.status);
+        try handleRpcEvent(gpa, &h.state, &h.client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"text_delta\",\"session_id\":\"sub-fu-1\",\"text\":\"follow-up live\\n\"}}");
+        try std.testing.expectEqual(state_mod.SubagentStatus.running, h.state.findSubagent("sub-fu-1").?.status);
+        try std.testing.expectEqual(state_mod.SubagentStatus.running, h.state.child_view.status);
+        try handleRpcEvent(gpa, &h.state, &h.client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"done\",\"session_id\":\"sub-fu-1\",\"ok\":true}}");
+        try std.testing.expectEqual(state_mod.SubagentStatus.completed, h.state.findSubagent("sub-fu-1").?.status);
+        try std.testing.expectEqual(state_mod.SubagentStatus.completed, h.state.child_view.status);
+    }
 }

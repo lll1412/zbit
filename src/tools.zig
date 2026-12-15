@@ -86,10 +86,140 @@ pub const ToolSlot = struct {
     tool_index: u16,
 };
 
+pub const CancelToken = struct {
+    /// borrowed_in_cb: valid for the lifetime of the owning `CancelScope` / `Session`.
+    scope: *CancelScope,
+    epoch: u64,
+
+    pub fn isCancelled(self: CancelToken) bool {
+        return self.scope.isCancelledFor(self.epoch);
+    }
+};
+
+/// 代际取消作用域：用单调 `epoch` 隔离跨轮次信号，保证刚启动一轮时不会误清刚到达的取消。
+pub const CancelScope = struct {
+    mutex: std.Io.Mutex = .init,
+    cond: std.Io.Condition = .init,
+    next_epoch: u64 = 0,
+    active_epoch: u64 = 0,
+    cancelled_through: std.atomic.Value(u64) = .init(0),
+    /// borrowed_in_cb: optional legacy atomic cancel flag kept synchronized under `mutex`.
+    compat_flag: ?*std.atomic.Value(bool) = null,
+    /// borrowed_in_cb: optional wakeup callback invoked under `mutex` on cancel.
+    wake_cb: ?*const fn (ctx: *anyopaque, epoch: u64) void = null,
+    wake_ctx: ?*anyopaque = null,
+
+    pub fn init() CancelScope {
+        return .{};
+    }
+
+    /// Registers an optional legacy atomic cancel flag (`borrowed_in_cb`, kept synchronized under `mutex`).
+    pub fn attachCompatFlag(self: *CancelScope, io: std.Io, flag: *std.atomic.Value(bool)) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.compat_flag = flag;
+    }
+
+    /// Registers a wakeup callback (`ctx` is `borrowed_in_cb` until cleared or `CancelScope` stops being signalled).
+    pub fn attachWakeHook(self: *CancelScope, io: std.Io, cb: *const fn (ctx: *anyopaque, epoch: u64) void, ctx: *anyopaque) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.wake_cb = cb;
+        self.wake_ctx = ctx;
+    }
+
+    pub fn issueEpoch(self: *CancelScope, io: std.Io) u64 {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.next_epoch += 1;
+        return self.next_epoch;
+    }
+
+    pub fn beginEpoch(self: *CancelScope, io: std.Io, epoch: u64) CancelToken {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const eff_epoch = if (epoch > 0) epoch else blk: {
+            self.next_epoch += 1;
+            break :blk self.next_epoch;
+        };
+        if (eff_epoch > self.next_epoch) self.next_epoch = eff_epoch;
+        self.active_epoch = eff_epoch;
+        const already_cancelled = self.cancelled_through.load(.acquire) >= eff_epoch;
+        if (self.compat_flag) |cf| cf.store(already_cancelled, .release);
+        return .{ .scope = self, .epoch = eff_epoch };
+    }
+
+    pub fn clearActiveEpoch(self: *CancelScope, io: std.Io, epoch: u64) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.active_epoch == epoch) {
+            self.active_epoch = 0;
+        }
+    }
+
+    pub fn cancel(self: *CancelScope, io: std.Io) void {
+        self.mutex.lockUncancelable(io);
+        const target = @max(self.next_epoch, self.active_epoch);
+        if (target > 0) {
+            self.cancelLocked(io, target);
+        } else {
+            if (self.wake_cb) |cb| {
+                if (self.wake_ctx) |ctx| cb(ctx, 0);
+            }
+            self.cond.broadcast(io);
+        }
+        self.mutex.unlock(io);
+    }
+
+    pub fn cancelThrough(self: *CancelScope, io: std.Io, epoch: u64) void {
+        self.mutex.lockUncancelable(io);
+        const target = @max(epoch, self.active_epoch);
+        self.cancelLocked(io, target);
+        self.mutex.unlock(io);
+    }
+
+    /// Cancels only the currently active turn (`active_epoch > 0`) without cancelling
+    /// queued turns that have not yet started (used by orderly `.close` shutdown).
+    pub fn cancelActiveOnly(self: *CancelScope, io: std.Io) void {
+        self.mutex.lockUncancelable(io);
+        if (self.active_epoch > 0) {
+            self.cancelLocked(io, self.active_epoch);
+        }
+        self.mutex.unlock(io);
+    }
+
+    fn cancelLocked(self: *CancelScope, io: std.Io, target: u64) void {
+        if (target > self.cancelled_through.load(.acquire)) {
+            self.cancelled_through.store(target, .release);
+        }
+        if (self.compat_flag) |cf| {
+            if (self.active_epoch == 0 or self.cancelled_through.load(.acquire) >= self.active_epoch) {
+                cf.store(true, .release);
+            }
+        }
+        if (self.wake_cb) |cb| {
+            if (self.wake_ctx) |ctx| cb(ctx, target);
+        }
+        self.cond.broadcast(io);
+    }
+
+    pub fn isCancelledFor(self: *const CancelScope, epoch: u64) bool {
+        return self.cancelled_through.load(.acquire) >= epoch;
+    }
+
+    pub fn wakeWaiters(self: *CancelScope, io: std.Io) void {
+        self.mutex.lockUncancelable(io);
+        self.cond.broadcast(io);
+        self.mutex.unlock(io);
+    }
+};
+
 pub const ToolCall = struct {
     call_id: []const u8,
     name: []const u8,
     args_json: []const u8,
+    /// Optional per-call workspace root (`borrowed_in_cb`, defaults to `JobManager.workspace_root`).
+    cwd: ?[]const u8 = null,
     /// Optional per-call OS sandbox policy (`borrowed_in_cb`, valid for duration of `Scheduler.joinAll`).
     /// Used by `bash` to enforce immutable per-call write boundaries without mutating shared config.
     sandbox_policy: ?SandboxPolicy = null,
@@ -128,6 +258,7 @@ pub const TodoItem = struct {
 pub const Registry = struct {
     l0: std.mem.Allocator,
     minimal: bool,
+    filtered: bool = false,
     frozen: bool = false,
     next_external_id: u32 = 1,
     defs: std.ArrayList(ExternalToolDef) = .empty,
@@ -139,20 +270,38 @@ pub const Registry = struct {
             try r.addBuiltin("bash", "Run shell command in OS-sandboxed pgid=0 process group", "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"},\"background\":{\"type\":\"boolean\"},\"sandbox_unrestricted\":{\"type\":\"boolean\"},\"extra_write_roots\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"command\"]}", .{ .exclusive = true, .required_perm = .danger });
             try r.addBuiltin("job", "Manage pgid=0 background jobs (list, wait, tail, kill)", "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\"},\"job_id\":{\"type\":\"string\"}},\"required\":[\"action\"]}", .{ .exclusive = false, .required_perm = .safe_read });
         } else {
-            const builtins = [_]ExternalToolDef{
-                .{ .name = "ask_user_question", .description = "Ask the user a structured question with choices", .parameters_json = "{\"type\":\"object\",\"properties\":{\"question\":{\"type\":\"string\"},\"options\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"multi_select\":{\"type\":\"boolean\"}},\"required\":[\"question\"]}", .effect = .{ .exclusive = false, .required_perm = .safe_read } },
-                .{ .name = "bash", .description = "Run shell command in OS-sandboxed pgid=0 process group", .parameters_json = "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"},\"background\":{\"type\":\"boolean\"},\"sandbox_unrestricted\":{\"type\":\"boolean\"},\"extra_write_roots\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"command\"]}", .effect = .{ .exclusive = true, .required_perm = .danger } },
-                .{ .name = "edit", .description = "Apply exact targeted replacements (requires prior read)", .parameters_json = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"old_text\":{\"type\":\"string\"},\"new_text\":{\"type\":\"string\"}},\"required\":[\"path\",\"old_text\",\"new_text\"]}", .effect = .{ .writes = .all, .exclusive = true, .required_perm = .workspace_write } },
-                .{ .name = "find", .description = "Find files by glob pattern respecting ignore rules", .parameters_json = "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"max_results\":{\"type\":\"integer\"}},\"required\":[\"pattern\"]}", .effect = .{ .reads = .all, .exclusive = false, .speculative_ok = true, .required_perm = .safe_read } },
-                .{ .name = "grep", .description = "Search file contents (ripgrep / SIMD literal fast path)", .parameters_json = "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"glob\":{\"type\":\"string\"},\"max_results\":{\"type\":\"integer\"}},\"required\":[\"pattern\"]}", .effect = .{ .reads = .all, .exclusive = false, .speculative_ok = true, .required_perm = .safe_read } },
-                .{ .name = "job", .description = "Manage pgid=0 background jobs (list, wait, tail, kill)", .parameters_json = "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\"},\"job_id\":{\"type\":\"string\"}},\"required\":[\"action\"]}", .effect = .{ .exclusive = false, .required_perm = .safe_read } },
-                .{ .name = "read", .description = "Read text lines (offset, limit) or inspect attached images", .parameters_json = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"path\"]}", .effect = .{ .reads = .all, .exclusive = false, .speculative_ok = true, .retryable = true, .required_perm = .safe_read } },
-                .{ .name = "todo", .description = "Track structured multi-step task progress", .parameters_json = "{\"type\":\"object\",\"properties\":{\"items\":{\"type\":\"array\"}},\"required\":[\"items\"]}", .effect = .{ .exclusive = false, .required_perm = .safe_read } },
-                .{ .name = "write", .description = "Create a new file or overwrite an entire file (tracked)", .parameters_json = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}", .effect = .{ .writes = .all, .exclusive = true, .required_perm = .workspace_write } },
-            };
-            for (builtins) |b| try r.defs.append(l0, b);
+            for (allBuiltinDefs()) |b| try r.defs.append(l0, b);
         }
         return r;
+    }
+
+    /// 构造仅包含白名单内置工具的子集 Registry（`allowed_builtins` 为 `borrowed_in_cb`）。
+    pub fn initFiltered(l0: std.mem.Allocator, allowed_builtins: []const []const u8) !Registry {
+        var r: Registry = .{ .l0 = l0, .minimal = false, .filtered = true };
+        errdefer r.deinit();
+        for (allBuiltinDefs()) |b| {
+            for (allowed_builtins) |name| {
+                if (std.mem.eql(u8, b.name, name)) {
+                    try r.defs.append(l0, b);
+                    break;
+                }
+            }
+        }
+        return r;
+    }
+
+    fn allBuiltinDefs() []const ExternalToolDef {
+        return &.{
+            .{ .name = "ask_user_question", .description = "Ask the user a structured question with choices", .parameters_json = "{\"type\":\"object\",\"properties\":{\"question\":{\"type\":\"string\"},\"options\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"multi_select\":{\"type\":\"boolean\"}},\"required\":[\"question\"]}", .effect = .{ .exclusive = false, .required_perm = .safe_read } },
+            .{ .name = "bash", .description = "Run shell command in OS-sandboxed pgid=0 process group", .parameters_json = "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"},\"background\":{\"type\":\"boolean\"},\"sandbox_unrestricted\":{\"type\":\"boolean\"},\"extra_write_roots\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"command\"]}", .effect = .{ .exclusive = true, .required_perm = .danger } },
+            .{ .name = "edit", .description = "Apply exact targeted replacements (requires prior read)", .parameters_json = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"old_text\":{\"type\":\"string\"},\"new_text\":{\"type\":\"string\"}},\"required\":[\"path\",\"old_text\",\"new_text\"]}", .effect = .{ .writes = .all, .exclusive = true, .required_perm = .workspace_write } },
+            .{ .name = "find", .description = "Find files by glob pattern respecting ignore rules", .parameters_json = "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"max_results\":{\"type\":\"integer\"}},\"required\":[\"pattern\"]}", .effect = .{ .reads = .all, .exclusive = false, .speculative_ok = true, .required_perm = .safe_read } },
+            .{ .name = "grep", .description = "Search file contents (ripgrep / SIMD literal fast path)", .parameters_json = "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"glob\":{\"type\":\"string\"},\"max_results\":{\"type\":\"integer\"}},\"required\":[\"pattern\"]}", .effect = .{ .reads = .all, .exclusive = false, .speculative_ok = true, .required_perm = .safe_read } },
+            .{ .name = "job", .description = "Manage pgid=0 background jobs (list, wait, tail, kill)", .parameters_json = "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\"},\"job_id\":{\"type\":\"string\"}},\"required\":[\"action\"]}", .effect = .{ .exclusive = false, .required_perm = .safe_read } },
+            .{ .name = "read", .description = "Read text lines (offset, limit) or inspect attached images", .parameters_json = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"path\"]}", .effect = .{ .reads = .all, .exclusive = false, .speculative_ok = true, .retryable = true, .required_perm = .safe_read } },
+            .{ .name = "todo", .description = "Track structured multi-step task progress", .parameters_json = "{\"type\":\"object\",\"properties\":{\"items\":{\"type\":\"array\"}},\"required\":[\"items\"]}", .effect = .{ .exclusive = false, .required_perm = .safe_read } },
+            .{ .name = "write", .description = "Create a new file or overwrite an entire file (tracked)", .parameters_json = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}", .effect = .{ .writes = .all, .exclusive = true, .required_perm = .workspace_write } },
+        };
     }
 
     pub fn deinit(self: *Registry) void {
@@ -215,6 +364,11 @@ pub const Registry = struct {
         return null;
     }
 
+    /// Returns true if `name` (`borrowed_in_cb`) is registered in this `Registry`.
+    pub fn contains(self: *const Registry, name: []const u8) bool {
+        return self.findIndex(name) != null;
+    }
+
     /// Looks up a registered tool definition by exact `name` (`borrowed` for the call).
     /// Returns a shallow copy whose internal string slices remain `immutable_shared` until `Registry.deinit()`.
     pub fn findDef(self: *const Registry, name: []const u8) ?ExternalToolDef {
@@ -222,13 +376,83 @@ pub const Registry = struct {
         return null;
     }
 
+    /// Runtime membership check before execution: verifies `name` (`borrowed_in_cb`) belongs to the active
+    /// (and if frozen, frozen) Registry; returned definition slices are `immutable_shared` until `Registry.deinit()`.
+    pub fn isAllowedAtRuntime(self: *const Registry, name: []const u8) ?ExternalToolDef {
+        if (self.frozen and self.tools_json_buf.len == 0) return null;
+        return self.findDef(name);
+    }
+
     pub fn effectOf(self: *const Registry, name: []const u8) Effect {
         if (self.findIndex(name)) |idx| return self.defs.items[idx].effect;
         return .{};
     }
+
+    /// Registers frozen L0 subagent meta-tools for `tier` (`none` / `compact_task_only` / `full`)
+    /// before `freeze()`. No-op if already frozen or already present.
+    pub fn addSubagentTools(self: *Registry, tier: SubagentToolTier) !void {
+        if (self.frozen) return error.Frozen;
+        for (subagentToolDefsForTier(tier)) |def| {
+            if (!self.contains(def.name)) {
+                _ = try self.addExternal(def);
+            }
+        }
+    }
 };
 
+pub const SubagentToolTier = enum {
+    none,
+    compact_task_only,
+    full,
+};
+
+pub const TASK_COMPACT_TOOL_DEF: ExternalToolDef = .{
+    .name = "task",
+    .description = "Delegate a focused sub-task to a specialized subagent and wait for its result.",
+    .parameters_json = "{\"type\":\"object\",\"properties\":{\"objective\":{\"type\":\"string\",\"description\":\"Clear task objective for the subagent\"},\"role\":{\"type\":\"string\",\"description\":\"Subagent role (default: explore)\"}},\"required\":[\"objective\"]}",
+    .effect = .{ .exclusive = true, .required_perm = .safe_read },
+};
+
+pub const TASK_FULL_TOOL_DEF: ExternalToolDef = .{
+    .name = "task",
+    .description = "Delegate a sub-task to a specialized subagent (foreground wait by default, or background=true).",
+    .parameters_json = "{\"type\":\"object\",\"properties\":{\"objective\":{\"type\":\"string\",\"description\":\"Clear task objective for the subagent\"},\"role\":{\"type\":\"string\",\"description\":\"Subagent role (default: explore)\"},\"background\":{\"type\":\"boolean\",\"description\":\"Run in background and return child id immediately\"}},\"required\":[\"objective\"]}",
+    .effect = .{ .exclusive = true, .required_perm = .safe_read },
+};
+
+pub const SEND_INPUT_TOOL_DEF: ExternalToolDef = .{
+    .name = "send_input",
+    .description = "Send steer (mid-turn) or follow_up (next turn) input to a spawned subagent by id.",
+    .parameters_json = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"description\":\"Child session id\"},\"text\":{\"type\":\"string\",\"description\":\"Instruction text\"},\"mode\":{\"type\":\"string\",\"enum\":[\"steer\",\"follow_up\"],\"description\":\"Delivery mode (steer or follow_up)\"}},\"required\":[\"id\",\"text\"]}",
+    .effect = .{ .exclusive = true, .required_perm = .safe_read },
+};
+
+pub const WAIT_AGENT_TOOL_DEF: ExternalToolDef = .{
+    .name = "wait_agent",
+    .description = "Block without polling until any specified background subagent finishes and returns its report.",
+    .parameters_json = "{\"type\":\"object\",\"properties\":{\"ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Child session ids to wait on\"}},\"required\":[\"ids\"]}",
+    .effect = .{ .exclusive = false, .required_perm = .safe_read },
+};
+
+/// Returns true if `name` (`borrowed_in_cb`) is a delegation meta-tool (`task`, `send_input`, `wait_agent`).
+pub fn isSubagentMetaToolName(name: []const u8) bool {
+    return std.mem.eql(u8, name, "task") or
+        std.mem.eql(u8, name, "send_input") or
+        std.mem.eql(u8, name, "wait_agent");
+}
+
+/// Returns the static `immutable_shared` slice of frozen tool definitions for `tier`.
+pub fn subagentToolDefsForTier(tier: SubagentToolTier) []const ExternalToolDef {
+    return switch (tier) {
+        .none => &.{},
+        .compact_task_only => &.{TASK_COMPACT_TOOL_DEF},
+        .full => &.{ TASK_FULL_TOOL_DEF, SEND_INPUT_TOOL_DEF, WAIT_AGENT_TOOL_DEF },
+    };
+}
+
 pub const ManagedJob = struct {
+    /// Borrowed until all drain/reap tasks return. The manager joins them before teardown.
+    manager: *JobManager,
     id_num: u64,
     label: []u8,
     command: []u8,
@@ -240,6 +464,7 @@ pub const ManagedJob = struct {
     mutex: std.Io.Mutex = .init,
     state_cond: std.Io.Condition = .init,
     join_mutex: std.Io.Mutex = .init,
+    refs: std.atomic.Value(usize) = .init(1),
     running: std.atomic.Value(bool) = .init(true),
     reaped: bool = false,
     stdout_done: bool = false,
@@ -249,18 +474,50 @@ pub const ManagedJob = struct {
     term_signal: bool = false,
     last_activity_ms: std.atomic.Value(i64),
     start_ms: i64,
+    finished_ms: ?i64 = null,
     drain_group: std.Io.Group = .init,
     awaited: bool = false,
 
     pub fn isCompleteUnlocked(self: *const ManagedJob) bool {
         return self.reaped and self.stdout_done and self.stderr_done;
     }
+
+    // Called under mutex by the reaper and both drainers. A surviving pipe writer
+    // still belongs to this session even after the shell itself has exited.
+    fn notifyProgressAndUnlock(self: *ManagedJob) void {
+        const finished = self.isCompleteUnlocked();
+        if (finished) self.finished_ms = nowMonotonicMs(self.io);
+        self.state_cond.broadcast(self.io);
+        self.mutex.unlock(self.io);
+        // Readers lock the manager before a job. Never take those locks in reverse.
+        if (finished) self.manager.finishJob(self);
+    }
+
+    // The manager keeps a reference through join. A caller leaving the manager
+    // or scheduler lock with a job pointer must take its own reference first.
+    fn retain(self: *ManagedJob) *ManagedJob {
+        _ = self.refs.fetchAdd(1, .monotonic);
+        return self;
+    }
+
+    fn release(self: *ManagedJob) void {
+        if (self.refs.fetchSub(1, .acq_rel) != 1) return;
+        std.debug.assert(self.awaited);
+        self.l0.free(self.label);
+        self.l0.free(self.command);
+        self.l0.destroy(self);
+    }
 };
 
 pub const JobManager = struct {
+    const completed_limit = 64;
+
     l0: std.mem.Allocator,
     io: std.Io,
     jobs: std.ArrayList(*ManagedJob) = .empty,
+    // Non-owning FIFO in completion order. The jobs list retains its display order.
+    completed: [completed_limit]?*ManagedJob = @splat(null),
+    completed_next: usize = 0,
     next_job_id: u64 = 1,
     guard_mode: GuardMode = .observe,
     default_idle_timeout_ms: u64 = 30_000,
@@ -291,6 +548,47 @@ pub const JobManager = struct {
         self.workspace_root = dup;
     }
 
+    /// Copies the bound workspace root (if set) into `alloc` (`owned_transfer`).
+    pub fn getWorkspaceRootAlloc(self: *JobManager, alloc: std.mem.Allocator) !?[]u8 {
+        self.state_mutex.lockUncancelable(self.io);
+        defer self.state_mutex.unlock(self.io);
+        const ws = self.workspace_root orelse return null;
+        if (ws.len == 0) return null;
+        return try alloc.dupe(u8, ws);
+    }
+
+    /// Wakes all threads currently waiting in `waitForJobOrTimeout` / `job(action="wait")` (non-blocking).
+    pub fn wakeWaiters(self: *JobManager) void {
+        self.state_mutex.lockUncancelable(self.io);
+        defer self.state_mutex.unlock(self.io);
+        for (self.jobs.items) |job| {
+            job.mutex.lockUncancelable(self.io);
+            job.state_cond.broadcast(self.io);
+            job.mutex.unlock(self.io);
+        }
+    }
+
+    /// Cascade-kills (`-pgid`) all still-running jobs tracked by this `JobManager`.
+    pub fn killActiveJobs(self: *JobManager) void {
+        var targets: std.ArrayList(*ManagedJob) = .empty;
+        defer targets.deinit(self.l0);
+        self.state_mutex.lockUncancelable(self.io);
+        for (self.jobs.items) |job| {
+            if (job.running.load(.acquire)) {
+                targets.append(self.l0, job) catch continue;
+                _ = job.retain();
+            }
+        }
+        self.state_mutex.unlock(self.io);
+        for (targets.items) |job| {
+            defer job.release();
+            killJobGroupOnce(self.io, job);
+            job.mutex.lockUncancelable(self.io);
+            job.state_cond.broadcast(self.io);
+            job.mutex.unlock(self.io);
+        }
+    }
+
     /// Lazily prepares private `0700` sandbox tmp/cache directories owned by this `JobManager`.
     /// `base_parent` and `label` are `borrowed` for the call (`copied_by_callee` when creating owned paths);
     /// returned `SandboxDirs` slices are `immutable_shared` until `JobManager.deinit()`.
@@ -308,9 +606,50 @@ pub const JobManager = struct {
         self.blobs = blobs;
     }
 
-    pub fn clearSessionTracking(self: *JobManager) void {
+    // Completion and publication can race for a short-lived command. Whichever
+    // runs second records the job exactly once under state_mutex.
+    fn finishJob(self: *JobManager, job: *ManagedJob) void {
         self.state_mutex.lockUncancelable(self.io);
-        defer self.state_mutex.unlock(self.io);
+        job.running.store(false, .release);
+        const expired = if (std.mem.indexOfScalar(*ManagedJob, self.jobs.items, job) != null)
+            self.rememberFinishedLocked(job)
+        else
+            null;
+        self.state_mutex.unlock(self.io);
+        self.releaseExpired(expired);
+    }
+
+    fn rememberFinishedLocked(self: *JobManager, job: *ManagedJob) ?*ManagedJob {
+        const expired = self.completed[self.completed_next];
+        self.completed[self.completed_next] = job;
+        self.completed_next = (self.completed_next + 1) % completed_limit;
+        const oldest = expired orelse return null;
+        const index = std.mem.indexOfScalar(*ManagedJob, self.jobs.items, oldest).?;
+        return self.jobs.orderedRemove(index);
+    }
+
+    fn releaseExpired(self: *JobManager, expired: ?*ManagedJob) void {
+        // Only join older jobs, outside both locks. Waiters retain their own references.
+        const job = expired orelse return;
+        joinJobOnce(self.io, job);
+        job.release();
+    }
+
+    pub fn clearSessionTracking(self: *JobManager) void {
+        self.resetTracking(false);
+    }
+
+    fn resetTracking(self: *JobManager, shutting_down: bool) void {
+        self.state_mutex.lockUncancelable(self.io);
+        if (!shutting_down and self.activeCountLocked() != 0) {
+            self.state_mutex.unlock(self.io);
+            return;
+        }
+        // Keep next_job_id monotonic so a stale kill request cannot hit a new job.
+        var detached = self.jobs;
+        self.jobs = .empty;
+        self.completed = @splat(null);
+        self.completed_next = 0;
 
         var fs_it = self.file_states.iterator();
         while (fs_it.next()) |e| self.l0.free(e.key_ptr.*);
@@ -324,19 +663,18 @@ pub const JobManager = struct {
             self.l0.free(t.title);
         }
         self.todos.clearRetainingCapacity();
+        self.state_mutex.unlock(self.io);
+
+        defer detached.deinit(self.l0);
+        for (detached.items) |job| {
+            if (shutting_down) killJobGroupOnce(self.io, job);
+            joinJobOnce(self.io, job);
+            job.release();
+        }
     }
 
     pub fn deinit(self: *JobManager) void {
-        for (self.jobs.items) |job| {
-            killJobGroupOnce(self.io, job);
-            joinJobOnce(self.io, job);
-            self.l0.free(job.label);
-            self.l0.free(job.command);
-            self.l0.destroy(job);
-        }
-        self.jobs.deinit(self.l0);
-
-        self.clearSessionTracking();
+        self.resetTracking(true);
         self.file_states.deinit(self.l0);
         self.edit_snapshots.deinit(self.l0);
         self.todos.deinit(self.l0);
@@ -353,7 +691,13 @@ pub const JobManager = struct {
         }
     }
 
-    pub fn activeCount(self: *const JobManager) usize {
+    pub fn activeCount(self: *JobManager) usize {
+        self.state_mutex.lockUncancelable(self.io);
+        defer self.state_mutex.unlock(self.io);
+        return self.activeCountLocked();
+    }
+
+    fn activeCountLocked(self: *const JobManager) usize {
         var c: usize = 0;
         for (self.jobs.items) |j| if (j.running.load(.acquire)) {
             c += 1;
@@ -405,7 +749,7 @@ pub const JobManager = struct {
             const running = job.running.load(.acquire);
             const pgid = job.pgid;
             const exit_code: i32 = if (job.exit_code) |ec| @intCast(ec) else -1;
-            const elapsed_ms: u64 = @intCast(@max(@as(i64, 0), now_ms - job.start_ms));
+            const elapsed_ms: u64 = @intCast(@max(@as(i64, 0), (job.finished_ms orelse now_ms) - job.start_ms));
             job.mutex.unlock(self.io);
 
             try w.writer.print("{{\"id\":{d},\"pgid\":{d},\"running\":{},\"exit_code\":{d},\"elapsed_ms\":{d},\"label\":", .{
@@ -429,12 +773,13 @@ pub const JobManager = struct {
         var target: ?*ManagedJob = null;
         for (self.jobs.items) |job| {
             if (job.id_num == job_id) {
-                target = job;
+                target = job.retain();
                 break;
             }
         }
         self.state_mutex.unlock(self.io);
         if (target) |job| {
+            defer job.release();
             killJobGroupOnce(self.io, job);
             return true;
         }
@@ -447,6 +792,12 @@ const PendingCall = struct {
     call: ToolCall,
 };
 
+const ActiveSlot = struct {
+    slot: ToolSlot,
+    cancelled: std.atomic.Value(bool) = .init(false),
+    job: ?*ManagedJob = null,
+};
+
 pub const Scheduler = struct {
     l2: std.mem.Allocator,
     io: std.Io,
@@ -456,6 +807,9 @@ pub const Scheduler = struct {
     ext_ctx: ?*anyopaque,
     pending: std.ArrayList(PendingCall) = .empty,
     results: std.ArrayList(ToolResult) = .empty,
+    cancel_token: ?CancelToken = null,
+    slot_mutex: std.Io.Mutex = .init,
+    active_slots: std.ArrayList(*ActiveSlot) = .empty,
 
     pub fn init(
         l2: std.mem.Allocator,
@@ -475,6 +829,11 @@ pub const Scheduler = struct {
         };
     }
 
+    /// Attaches a generation-scoped cancel token (`token.scope` is `borrowed_in_cb` for the scheduler lifetime).
+    pub fn attachCancelToken(self: *Scheduler, token: CancelToken) void {
+        self.cancel_token = token;
+    }
+
     pub fn submitAtSlot(self: *Scheduler, slot: ToolSlot, call: ToolCall) !void {
         try self.pending.append(self.l2, .{ .slot = slot, .call = call });
     }
@@ -491,14 +850,21 @@ pub const Scheduler = struct {
             }
         }
 
+        try self.active_slots.ensureTotalCapacity(self.l2, self.active_slots.items.len + items.len);
+
         if (all_parallel_safe) {
             const out_slots = try self.l2.alloc(ToolResult, items.len);
+            var safe_l2: MutexAllocator = .{ .io = self.io, .child = self.l2 };
+            const saved_l2 = self.l2;
+            self.l2 = safe_l2.allocator();
+            defer self.l2 = saved_l2;
             var group: std.Io.Group = .init;
+            errdefer group.await(self.io) catch {};
             for (items, 0..) |p, idx| {
                 try group.concurrent(self.io, runSlotTask, .{ self, p, &out_slots[idx] });
             }
             try group.await(self.io);
-            for (out_slots) |r| try self.results.append(self.l2, r);
+            for (out_slots) |r| try self.results.append(saved_l2, r);
         } else {
             var saw_outcome_unknown = false;
             for (items) |p| {
@@ -528,7 +894,29 @@ pub const Scheduler = struct {
         return self.results.items;
     }
 
-    pub fn interruptSlot(_: *Scheduler, _: ToolSlot) void {}
+    pub fn interruptSlot(self: *Scheduler, slot: ToolSlot) void {
+        var target_job: ?*ManagedJob = null;
+        self.slot_mutex.lockUncancelable(self.io);
+        for (self.active_slots.items) |entry| {
+            if (entry.slot.step_idx == slot.step_idx and
+                entry.slot.choice_idx == slot.choice_idx and
+                entry.slot.tool_index == slot.tool_index)
+            {
+                entry.cancelled.store(true, .release);
+                if (entry.job) |job| target_job = job.retain();
+                break;
+            }
+        }
+        self.slot_mutex.unlock(self.io);
+
+        if (target_job) |job| {
+            defer job.release();
+            killJobGroupOnce(self.io, job);
+            job.mutex.lockUncancelable(self.io);
+            job.state_cond.broadcast(self.io);
+            job.mutex.unlock(self.io);
+        }
+    }
 };
 
 /// Number of display lines in `text` (a trailing newline does not add an empty line).
@@ -759,6 +1147,122 @@ pub fn spawnSandboxedShell(
     return spawnSandboxedShellImpl(io, alloc, policy, command, cwd_path, env_map, opts);
 }
 
+pub const BashSandboxRequest = struct {
+    /// owned_transfer command string (empty slice if omitted or empty).
+    command: []const u8 = "",
+    has_command: bool = false,
+    sandbox_unrestricted: bool = false,
+    /// owned_transfer validated absolute extra write roots (`&.{}` if omitted or invalid).
+    extra_write_roots: []const []const u8 = &.{},
+    invalid_extra_roots: bool = false,
+};
+
+pub const BashSandboxPrefixStyle = enum {
+    preview_multiline,
+    summary_inline,
+};
+
+/// Parses `bash` tool JSON arguments for command and sandbox escalation fields (`sandbox_unrestricted`, `extra_write_roots`).
+/// `args_json` is `borrowed_in_cb`. Returned `BashSandboxRequest` owns `command` and `extra_write_roots`
+/// (`owned_transfer`); caller MUST release them via `freeBashSandboxRequest`.
+pub fn parseBashSandboxRequest(alloc: std.mem.Allocator, args_json: []const u8) !BashSandboxRequest {
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, args_json, .{ .ignore_unknown_fields = true }) catch return .{};
+    defer parsed.deinit();
+    if (parsed.value != .object) return .{};
+    const obj = parsed.value.object;
+
+    var out: BashSandboxRequest = .{};
+    errdefer freeBashSandboxRequest(alloc, out);
+
+    if (obj.get("command")) |cv| {
+        if (cv == .string) {
+            out.command = try alloc.dupe(u8, cv.string);
+            out.has_command = true;
+        }
+    }
+    if (obj.get("sandbox_unrestricted")) |uv| {
+        if (uv == .bool) out.sandbox_unrestricted = uv.bool;
+    }
+    if (obj.get("extra_write_roots")) |rv| {
+        if (rv != .array or rv.array.items.len > sandbox_max_extra_roots) {
+            out.invalid_extra_roots = true;
+            return out;
+        }
+        var roots: std.ArrayList([]const u8) = .empty;
+        errdefer {
+            for (roots.items) |r| alloc.free(r);
+            roots.deinit(alloc);
+        }
+        for (rv.array.items) |item| {
+            if (item != .string or !isValidSandboxPath(item.string)) {
+                out.invalid_extra_roots = true;
+                for (roots.items) |r| alloc.free(r);
+                roots.deinit(alloc);
+                return out;
+            }
+            try roots.append(alloc, try alloc.dupe(u8, item.string));
+        }
+        out.extra_write_roots = try roots.toOwnedSlice(alloc);
+    }
+    return out;
+}
+
+/// Releases slices owned by `req` (`owned_transfer` from `parseBashSandboxRequest`).
+pub fn freeBashSandboxRequest(alloc: std.mem.Allocator, req: BashSandboxRequest) void {
+    if (req.command.len > 0) alloc.free(req.command);
+    for (req.extra_write_roots) |r| alloc.free(r);
+    if (req.extra_write_roots.len > 0) alloc.free(req.extra_write_roots);
+}
+
+fn writeJoinedRoots(writer: *std.Io.Writer, roots: []const []const u8) !void {
+    for (roots, 0..) |root, idx| {
+        if (idx > 0) try writer.writeAll(", ");
+        try writer.writeAll(root);
+    }
+}
+
+/// Writes the sandbox escalation prefix (if any) for `req` into `writer`.
+/// `writer` and `req` slices are `borrowed_in_cb`.
+pub fn formatBashSandboxPrefix(
+    writer: *std.Io.Writer,
+    req: BashSandboxRequest,
+    style: BashSandboxPrefixStyle,
+) !void {
+    if (req.sandbox_unrestricted) {
+        try writer.writeAll(switch (style) {
+            .preview_multiline => "[sandbox_unrestricted: true]\n",
+            .summary_inline => "[sandbox_unrestricted] ",
+        });
+        return;
+    }
+    if (req.extra_write_roots.len > 0) {
+        try writer.writeAll("[extra_write_roots: ");
+        try writeJoinedRoots(writer, req.extra_write_roots);
+        try writer.writeAll(switch (style) {
+            .preview_multiline => "]\n",
+            .summary_inline => "] ",
+        });
+        return;
+    }
+    if (req.invalid_extra_roots) {
+        try writer.writeAll(switch (style) {
+            .preview_multiline => "[extra_write_roots: <invalid>]\n",
+            .summary_inline => "[extra_write_roots: <invalid>] ",
+        });
+    }
+}
+
+/// Formats a human-readable escalation reason listing requested `extra_write_roots`.
+/// `roots` is `borrowed_in_cb`; returned slice is `owned_transfer` (caller frees with `alloc`).
+pub fn formatExtraWriteRootsReason(alloc: std.mem.Allocator, roots: []const []const u8) ![]u8 {
+    var w: std.Io.Writer.Allocating = .init(alloc);
+    errdefer w.deinit();
+    try w.writer.writeAll("bash requested extra_write_roots: [");
+    try writeJoinedRoots(&w.writer, roots);
+    try w.writer.writeByte(']');
+    return w.toOwnedSlice();
+}
+
 /// Early entry point for `zbit --internal-sandbox` (Linux Landlock launcher).
 /// On success replaces the current process image via `execve` and never returns;
 /// on failure reports diagnostics over `--err-fd` (if supplied) or stderr and returns exit code 125.
@@ -952,44 +1456,35 @@ pub fn buildDiffDisplayJson(alloc: std.mem.Allocator, path: []const u8, old: ?[]
 /// edit/write → diff object against the current file; bash → `{"kind":"command","text":...}`.
 /// Returns null when no preview applies. Result owned by `alloc`.
 pub fn buildApprovalPreviewJson(io: std.Io, alloc: std.mem.Allocator, tool_name: []const u8, args_json: []const u8) !?[]u8 {
+    return buildApprovalPreviewJsonWithCwd(io, alloc, null, tool_name, args_json);
+}
+
+/// Workspace-scoped approval preview (`cwd`, `tool_name`, `args_json` are `borrowed_in_cb`; relative paths resolve against `cwd`).
+/// Result owned by `alloc` (`owned_transfer`).
+pub fn buildApprovalPreviewJsonWithCwd(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    cwd: ?[]const u8,
+    tool_name: []const u8,
+    args_json: []const u8,
+) !?[]u8 {
     var arena: std.heap.ArenaAllocator = .init(alloc);
     defer arena.deinit();
-    const out = (try buildApprovalPreviewScratch(io, arena.allocator(), tool_name, args_json)) orelse return null;
+    const out = (try buildApprovalPreviewScratch(io, arena.allocator(), cwd, tool_name, args_json)) orelse return null;
     return try alloc.dupe(u8, out);
 }
 
 /// `alloc` is a scratch arena (L2/L3 style); nothing is freed individually.
-fn buildApprovalPreviewScratch(io: std.Io, alloc: std.mem.Allocator, tool_name: []const u8, args_json: []const u8) !?[]u8 {
-    const parsed = std.json.parseFromSlice(std.json.Value, alloc, args_json, .{}) catch return null;
-    defer parsed.deinit();
-    if (parsed.value != .object) return null;
-    const obj = parsed.value.object;
-
+fn buildApprovalPreviewScratch(io: std.Io, alloc: std.mem.Allocator, cwd: ?[]const u8, tool_name: []const u8, args_json: []const u8) !?[]u8 {
     if (std.mem.eql(u8, tool_name, "bash")) {
-        const cmd = getOptStr(obj, "command") orelse return null;
-        const unrestricted = getOptBool(obj, "sandbox_unrestricted") orelse false;
-        const roots_arr: ?[]const std.json.Value = if (obj.get("extra_write_roots")) |rv|
-            (if (rv == .array and rv.array.items.len > 0) rv.array.items else null)
-        else
-            null;
+        const req = try parseBashSandboxRequest(alloc, args_json);
+        defer freeBashSandboxRequest(alloc, req);
+        if (!req.has_command) return null;
 
         var full_w: std.Io.Writer.Allocating = .init(alloc);
-        errdefer full_w.deinit();
-        if (unrestricted) {
-            try full_w.writer.writeAll("[sandbox_unrestricted: true]\n");
-        } else if (roots_arr) |items| {
-            try full_w.writer.writeAll("[extra_write_roots: ");
-            for (items, 0..) |it, idx| {
-                if (idx > 0) try full_w.writer.writeAll(", ");
-                if (it == .string) {
-                    try full_w.writer.writeAll(it.string);
-                } else {
-                    try full_w.writer.writeAll("<invalid>");
-                }
-            }
-            try full_w.writer.writeAll("]\n");
-        }
-        try full_w.writer.writeAll(cmd);
+        defer full_w.deinit();
+        try formatBashSandboxPrefix(&full_w.writer, req, .preview_multiline);
+        try full_w.writer.writeAll(req.command);
         const display_cmd = full_w.written();
 
         // Same 400-line cap as diffs.
@@ -1010,16 +1505,12 @@ fn buildApprovalPreviewScratch(io: std.Io, alloc: std.mem.Allocator, tool_name: 
         errdefer w.deinit();
         try w.writer.writeAll("{\"kind\":\"command\",\"text\":");
         try std.json.Stringify.encodeJsonString(display_cmd[0..end], .{}, &w.writer);
-        if (unrestricted) try w.writer.writeAll(",\"sandbox_unrestricted\":true");
-        if (roots_arr) |items| {
+        if (req.sandbox_unrestricted) try w.writer.writeAll(",\"sandbox_unrestricted\":true");
+        if (req.extra_write_roots.len > 0) {
             try w.writer.writeAll(",\"extra_write_roots\":[");
-            for (items, 0..) |it, idx| {
+            for (req.extra_write_roots, 0..) |root, idx| {
                 if (idx > 0) try w.writer.writeByte(',');
-                if (it == .string) {
-                    try std.json.Stringify.encodeJsonString(it.string, .{}, &w.writer);
-                } else {
-                    try w.writer.writeAll("null");
-                }
+                try std.json.Stringify.encodeJsonString(root, .{}, &w.writer);
             }
             try w.writer.writeByte(']');
         }
@@ -1027,6 +1518,11 @@ fn buildApprovalPreviewScratch(io: std.Io, alloc: std.mem.Allocator, tool_name: 
         try w.writer.writeByte('}');
         return try w.toOwnedSlice();
     }
+
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, args_json, .{}) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const obj = parsed.value.object;
 
     const is_edit = std.mem.eql(u8, tool_name, "edit");
     const is_write = std.mem.eql(u8, tool_name, "write");
@@ -1036,14 +1532,15 @@ fn buildApprovalPreviewScratch(io: std.Io, alloc: std.mem.Allocator, tool_name: 
 
     // Absent file => new file. Anything else we cannot read faithfully (non-regular, unreadable, >= cap) => no preview,
     // so the panel never shows a bogus diff against a truncated/missing copy.
+    const resolved_path = try resolveToolPathAlloc(alloc, cwd, path);
     const preview_read_cap: usize = 4 * 1024 * 1024;
     const cur: ?[]const u8 = blk: {
-        const st = std.Io.Dir.cwd().statFile(io, path, .{}) catch |err| switch (err) {
+        const st = std.Io.Dir.cwd().statFile(io, resolved_path, .{}) catch |err| switch (err) {
             error.FileNotFound => break :blk null,
             else => return null,
         };
         if (st.kind != .file or st.size >= preview_read_cap) return null;
-        const loaded = readWholeChunked(io, alloc, path, preview_read_cap) catch return null;
+        const loaded = readWholeChunked(io, alloc, resolved_path, preview_read_cap) catch return null;
         break :blk loaded.data;
     };
 
@@ -1063,12 +1560,133 @@ fn buildApprovalPreviewScratch(io: std.Io, alloc: std.mem.Allocator, tool_name: 
 
 // ════════════════ § 2 内部执行、8 工具实现、JobManager 与全面测试 ════════════════
 
+const MutexAllocator = struct {
+    io: std.Io,
+    child: std.mem.Allocator,
+    mutex: std.Io.Mutex = .init,
+
+    fn allocator(self: *MutexAllocator) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+
+    const vtable: std.mem.Allocator.VTable = .{
+        .alloc = allocFn,
+        .resize = resizeFn,
+        .remap = remapFn,
+        .free = freeFn,
+    };
+
+    fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *MutexAllocator = @ptrCast(@alignCast(ctx));
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.child.rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn resizeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *MutexAllocator = @ptrCast(@alignCast(ctx));
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.child.rawResize(memory, alignment, new_len, ret_addr);
+    }
+
+    fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *MutexAllocator = @ptrCast(@alignCast(ctx));
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.child.rawRemap(memory, alignment, new_len, ret_addr);
+    }
+
+    fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *MutexAllocator = @ptrCast(@alignCast(ctx));
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.child.rawFree(memory, alignment, ret_addr);
+    }
+};
+
 fn runSlotTask(sched: *Scheduler, p: PendingCall, out: *ToolResult) void {
     out.* = executeCallSafe(sched, p.slot, p.call);
 }
 
+fn registerActiveSlot(self: *Scheduler, entry: *ActiveSlot) void {
+    self.slot_mutex.lockUncancelable(self.io);
+    defer self.slot_mutex.unlock(self.io);
+    if (self.active_slots.items.len < self.active_slots.capacity) {
+        self.active_slots.appendAssumeCapacity(entry);
+    } else {
+        self.active_slots.append(self.l2, entry) catch {};
+    }
+}
+
+fn unregisterActiveSlot(self: *Scheduler, entry: *ActiveSlot) void {
+    defer if (entry.job) |job| job.release();
+    self.slot_mutex.lockUncancelable(self.io);
+    defer self.slot_mutex.unlock(self.io);
+    for (self.active_slots.items, 0..) |it, idx| {
+        if (it == entry) {
+            _ = self.active_slots.orderedRemove(idx);
+            break;
+        }
+    }
+}
+
+fn bindSlotJob(self: *Scheduler, slot: ToolSlot, job: *ManagedJob) void {
+    self.slot_mutex.lockUncancelable(self.io);
+    defer self.slot_mutex.unlock(self.io);
+    for (self.active_slots.items) |entry| {
+        if (entry.slot.step_idx == slot.step_idx and
+            entry.slot.choice_idx == slot.choice_idx and
+            entry.slot.tool_index == slot.tool_index)
+        {
+            if (entry.job != null) continue;
+            entry.job = job.retain();
+            break;
+        }
+    }
+}
+
+fn isSlotCancelled(self: *Scheduler, slot: ToolSlot) bool {
+    if (self.cancel_token) |tok| {
+        if (tok.isCancelled()) return true;
+    }
+    self.slot_mutex.lockUncancelable(self.io);
+    defer self.slot_mutex.unlock(self.io);
+    for (self.active_slots.items) |entry| {
+        if (entry.slot.step_idx == slot.step_idx and
+            entry.slot.choice_idx == slot.choice_idx and
+            entry.slot.tool_index == slot.tool_index)
+        {
+            return entry.cancelled.load(.acquire);
+        }
+    }
+    return false;
+}
+
+fn workspaceRootForCallAlloc(self: *Scheduler, call: ToolCall) !?[]u8 {
+    if (call.cwd) |c| {
+        if (c.len > 0) return try self.l2.dupe(u8, c);
+    }
+    return self.jobs.getWorkspaceRootAlloc(self.l2);
+}
+
+fn resolveToolPathAlloc(alloc: std.mem.Allocator, ws_root: ?[]const u8, raw_path: []const u8) ![]u8 {
+    if (std.fs.path.isAbsolute(raw_path)) {
+        return alloc.dupe(u8, raw_path);
+    }
+    if (ws_root) |ws| {
+        if (ws.len > 0 and !std.mem.eql(u8, ws, ".")) {
+            return std.fs.path.join(alloc, &.{ ws, raw_path });
+        }
+    }
+    return alloc.dupe(u8, raw_path);
+}
+
 fn executeCallSafe(self: *Scheduler, slot: ToolSlot, call: ToolCall) ToolResult {
     const t0 = nowMonotonicMs(self.io);
+    var slot_entry: ActiveSlot = .{ .slot = slot };
+    registerActiveSlot(self, &slot_entry);
+    defer unregisterActiveSlot(self, &slot_entry);
     var res = executeCallInner(self, slot, call);
     res.duration_ms = @intCast(@max(0, nowMonotonicMs(self.io) - t0));
     res.output_total_lines = countLines(res.content);
@@ -1086,8 +1704,11 @@ fn executeCallInner(self: *Scheduler, slot: ToolSlot, call: ToolCall) ToolResult
 }
 
 fn executeCall(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
-    const def = self.reg.findDef(call.name) orelse
+    const def = self.reg.isAllowedAtRuntime(call.name) orelse
         return makeError(self.l2, slot, call, "[TOOL_DENIED] Unknown or disabled tool '{s}'.", .{call.name});
+    if (isSlotCancelled(self, slot)) {
+        return makeError(self.l2, slot, call, "[TOOL_CANCELLED] Cancelled before execution.", .{});
+    }
 
     switch (def.backend) {
         .external => |ext_id| {
@@ -1311,14 +1932,17 @@ fn executeRead(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
     const offset_1based: usize = if (getOptInt(obj, "offset")) |v| @intCast(@max(1, v)) else 1;
     const limit: usize = if (getOptInt(obj, "limit")) |v| @intCast(@max(1, @min(2000, v))) else 200;
 
-    const loaded = readWholeChunked(self.io, self.l2, path, 2 * 1024 * 1024) catch |err| {
+    const ws_root = try workspaceRootForCallAlloc(self, call);
+    const resolved_path = try resolveToolPathAlloc(self.l2, ws_root, path);
+
+    const loaded = readWholeChunked(self.io, self.l2, resolved_path, 2 * 1024 * 1024) catch |err| {
         return makeError(self.l2, slot, call, "[READ_ERROR path=\"{s}\"] {s}", .{ path, @errorName(err) });
     };
     if (loaded.has_nul) {
         return makeError(self.l2, slot, call, "[BINARY_FILE path=\"{s}\"] Non-text binary content detected (NUL byte in first 8KB). Do not read as text; use metadata/size tools instead.", .{path});
     }
 
-    try self.jobs.recordFileState(path, .{
+    try self.jobs.recordFileState(resolved_path, .{
         .mtime_ns = loaded.mtime_ns,
         .size = loaded.data.len,
         .sha256 = loaded.sha256,
@@ -1402,10 +2026,13 @@ fn executeEdit(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
     const new_text = getOptStr(obj, "new_text") orelse
         return makeError(self.l2, slot, call, "[MALFORMED_TOOL_CALL tool=\"edit\"] Missing 'new_text'.", .{});
 
-    const expected = self.jobs.getFileState(path) orelse
+    const ws_root = try workspaceRootForCallAlloc(self, call);
+    const resolved_path = try resolveToolPathAlloc(self.l2, ws_root, path);
+
+    const expected = self.jobs.getFileState(resolved_path) orelse
         return makeError(self.l2, slot, call, "[TOOL_DENIED code=UNREAD_FILE] You MUST call read(\"{s}\") before editing.", .{path});
 
-    const cur = readWholeChunked(self.io, self.l2, path, 4 * 1024 * 1024) catch |err| {
+    const cur = readWholeChunked(self.io, self.l2, resolved_path, 4 * 1024 * 1024) catch |err| {
         return makeError(self.l2, slot, call, "[EDIT_ERROR path=\"{s}\"] {s}", .{ path, @errorName(err) });
     };
     if (!std.mem.eql(u8, &expected.sha256, &cur.sha256)) {
@@ -1424,7 +2051,7 @@ fn executeEdit(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
         .multiple => return makeError(self.l2, slot, call, "[EDIT_ERROR path=\"{s}\"] old_text matched multiple locations; provide more context.", .{path}),
     };
 
-    const snap_id = try replaceTracked(self, path, cur.data, new_bytes);
+    const snap_id = try replaceTracked(self, resolved_path, cur.data, new_bytes);
 
     var res = if (snap_id) |bid|
         try makeOk(self.l2, slot, call, try self.l2.print("edited {s} ({d} bytes; blob_snapshot=blob_{d}.dat)", .{ path, new_bytes.len, bid }))
@@ -1473,13 +2100,16 @@ fn executeWrite(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
     const content = getOptStr(obj, "content") orelse
         return makeError(self.l2, slot, call, "[MALFORMED_TOOL_CALL tool=\"write\"] Missing 'content'.", .{});
 
+    const ws_root = try workspaceRootForCallAlloc(self, call);
+    const resolved_path = try resolveToolPathAlloc(self.l2, ws_root, path);
+
     var prev_content: ?[]const u8 = null;
     // If file already exists, require prior read + stale check + snapshot
-    if (std.Io.Dir.cwd().openFile(self.io, path, .{})) |existing| {
+    if (std.Io.Dir.cwd().openFile(self.io, resolved_path, .{})) |existing| {
         existing.close(self.io);
-        const expected = self.jobs.getFileState(path) orelse
+        const expected = self.jobs.getFileState(resolved_path) orelse
             return makeError(self.l2, slot, call, "[TOOL_DENIED code=UNREAD_FILE] Existing file '{s}' must be read before overwriting.", .{path});
-        const cur = try readWholeChunked(self.io, self.l2, path, 4 * 1024 * 1024);
+        const cur = try readWholeChunked(self.io, self.l2, resolved_path, 4 * 1024 * 1024);
         if (!std.mem.eql(u8, &expected.sha256, &cur.sha256)) {
             return makeError(self.l2, slot, call, "[STALE_FILE path=\"{s}\"] File changed on disk since last read. Call read(\"{s}\") first.", .{ path, path });
         }
@@ -1489,7 +2119,7 @@ fn executeWrite(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
         else => return err,
     }
 
-    _ = try replaceTracked(self, path, prev_content, content);
+    _ = try replaceTracked(self, resolved_path, prev_content, content);
     var res = try makeOk(self.l2, slot, call, try self.l2.print("wrote {s} ({d} bytes)", .{ path, content.len }));
     res.display_json = (buildDiffDisplayJson(self.l2, path, prev_content, content) catch null) orelse "";
     return res;
@@ -1545,14 +2175,31 @@ fn matchPathOrBasename(pattern: []const u8, rel_path: []const u8) bool {
     return matchGlob(pattern, base) or matchGlob(pattern, rel_path);
 }
 
-fn collectFiles(io: std.Io, alloc: std.mem.Allocator, root: []const u8, max_files: usize) ![][]const u8 {
+const WorkspaceBaseDir = struct {
+    dir: std.Io.Dir,
+    close_needed: bool,
+};
+
+fn openWorkspaceBaseDir(io: std.Io, ws_root: ?[]const u8) !WorkspaceBaseDir {
+    if (ws_root) |ws| {
+        if (ws.len > 0 and !std.mem.eql(u8, ws, ".")) {
+            return .{
+                .dir = try std.Io.Dir.cwd().openDir(io, ws, .{ .iterate = true }),
+                .close_needed = true,
+            };
+        }
+    }
+    return .{ .dir = std.Io.Dir.cwd(), .close_needed = false };
+}
+
+fn collectFilesInDir(io: std.Io, alloc: std.mem.Allocator, base_dir: std.Io.Dir, root: []const u8, max_files: usize) ![][]const u8 {
     var files: std.ArrayList([]const u8) = .empty;
     var dirs: std.ArrayList([]const u8) = .empty;
     try dirs.append(alloc, try alloc.dupe(u8, root));
 
     while (dirs.items.len > 0 and files.items.len < max_files) {
         const cur_dir = dirs.pop().?;
-        var d = std.Io.Dir.cwd().openDir(io, cur_dir, .{ .iterate = true }) catch continue;
+        var d = base_dir.openDir(io, cur_dir, .{ .iterate = true }) catch continue;
         defer d.close(io);
 
         var it = d.iterate();
@@ -1590,7 +2237,16 @@ fn executeFind(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
     const root = getOptStr(obj, "path") orelse ".";
     const max_res: usize = if (getOptInt(obj, "max_results")) |v| @intCast(@max(1, @min(1000, v))) else 200;
 
-    const candidates = try collectFiles(self.io, self.l2, root, 4096);
+    const ws_root = try workspaceRootForCallAlloc(self, call);
+    const base: WorkspaceBaseDir = if (std.fs.path.isAbsolute(root))
+        .{ .dir = std.Io.Dir.cwd(), .close_needed = false }
+    else
+        openWorkspaceBaseDir(self.io, ws_root) catch |err| {
+            return makeError(self.l2, slot, call, "[FIND_ERROR path=\"{s}\"] {s}", .{ root, @errorName(err) });
+        };
+    defer if (base.close_needed) base.dir.close(self.io);
+
+    const candidates = try collectFilesInDir(self.io, self.l2, base.dir, root, 4096);
     var out: std.Io.Writer.Allocating = .init(self.l2);
     var count: usize = 0;
     var truncated = false;
@@ -1627,7 +2283,16 @@ fn executeGrep(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
     const glob_pat = getOptStr(obj, "glob");
     const max_res: usize = if (getOptInt(obj, "max_results")) |v| @intCast(@max(1, @min(1000, v))) else 200;
 
-    const candidates = try collectFiles(self.io, self.l2, root, 4096);
+    const ws_root = try workspaceRootForCallAlloc(self, call);
+    const base: WorkspaceBaseDir = if (std.fs.path.isAbsolute(root))
+        .{ .dir = std.Io.Dir.cwd(), .close_needed = false }
+    else
+        openWorkspaceBaseDir(self.io, ws_root) catch |err| {
+            return makeError(self.l2, slot, call, "[GREP_ERROR path=\"{s}\"] {s}", .{ root, @errorName(err) });
+        };
+    defer if (base.close_needed) base.dir.close(self.io);
+
+    const candidates = try collectFilesInDir(self.io, self.l2, base.dir, root, 4096);
     var out: std.Io.Writer.Allocating = .init(self.l2);
     var matches: usize = 0;
     var truncated = false;
@@ -1636,7 +2301,7 @@ fn executeGrep(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
         if (glob_pat) |gp| {
             if (!matchPathOrBasename(gp, path)) continue;
         }
-        const file = std.Io.Dir.cwd().openFile(self.io, path, .{}) catch continue;
+        const file = base.dir.openFile(self.io, path, .{}) catch continue;
         defer file.close(self.io);
 
         var rbuf: [8192]u8 = undefined;
@@ -1668,7 +2333,9 @@ fn executeGrep(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
     return makeOk(self.l2, slot, call, try out.toOwnedSlice());
 }
 
-fn detectUnsafeBashPattern(cmd: []const u8) ?[]const u8 {
+/// Hang and self-termination guard for shell commands (e.g. `pgrep -f`, unbounded `tail -f`,
+/// `while true; ... sleep`). This is purely an availability/liveness guard, NOT a security sandbox.
+fn detectHangingCommandPattern(cmd: []const u8) ?[]const u8 {
     if (std.mem.indexOf(u8, cmd, "pgrep -f") != null or std.mem.indexOf(u8, cmd, "pkill -f") != null) {
         return "Self-matching `pgrep -f` / `pkill -f` can hang or match parent shell; use `job` or exact pid.";
     }
@@ -1721,8 +2388,7 @@ fn drainPipeTask(job: *ManagedJob, file_opt: ?std.Io.File, is_stderr: bool) void
         } else {
             job.stdout_done = true;
         }
-        job.state_cond.broadcast(job.io);
-        job.mutex.unlock(job.io);
+        job.notifyProgressAndUnlock();
     }
     const file = file_opt orelse return;
     var buf: [4096]u8 = undefined;
@@ -1745,9 +2411,7 @@ fn reapChildTask(job: *ManagedJob) void {
         else => job.term_signal = true,
     };
     job.reaped = true;
-    job.running.store(false, .release);
-    job.state_cond.broadcast(job.io);
-    job.mutex.unlock(job.io);
+    job.notifyProgressAndUnlock();
 }
 
 fn sampleProcCpuTicks(io: std.Io, pid: std.posix.pid_t) ?u64 {
@@ -1800,7 +2464,7 @@ fn executeBash(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
     const idle_ms: u64 = if (getOptInt(obj, "idle_timeout_ms")) |v| @intCast(@max(50, v)) else self.jobs.default_idle_timeout_ms;
 
     var guard_note: []const u8 = "";
-    if (detectUnsafeBashPattern(command)) |warn| {
+    if (detectHangingCommandPattern(command)) |warn| {
         self.jobs.guard_warnings += 1;
         if (self.jobs.guard_mode == .enforce) {
             return makeError(self.l2, slot, call, "[TOOL_DENIED code=COMMAND_GUARD source=tools] {s}", .{warn});
@@ -1810,9 +2474,15 @@ fn executeBash(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
 
     // Resolve effective per-call sandbox policy (fail-closed by default: workspace_write + auto).
     var fallback_ws_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const default_ws: []const u8 = if (self.jobs.workspace_root) |ws|
-        ws
-    else if (std.Io.Dir.cwd().realPath(self.io, &fallback_ws_buf)) |n|
+    const raw_ws_opt = try workspaceRootForCallAlloc(self, call);
+    const default_ws: []const u8 = if (raw_ws_opt) |ws| blk: {
+        if (std.fs.path.isAbsolute(ws)) break :blk ws;
+        if (std.Io.Dir.cwd().realPathFileAlloc(self.io, ws, self.l2)) |abs_ws| {
+            break :blk abs_ws;
+        } else |_| {
+            return makeError(self.l2, slot, call, "[SANDBOX_ERROR code=INVALID_POLICY] Unable to resolve workspace root '{s}'.", .{ws});
+        }
+    } else if (std.Io.Dir.cwd().realPath(self.io, &fallback_ws_buf)) |n|
         fallback_ws_buf[0..n]
     else |_|
         return makeError(self.l2, slot, call, "[SANDBOX_ERROR code=INVALID_POLICY] Unable to resolve workspace root.", .{});
@@ -1847,6 +2517,18 @@ fn executeBash(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
     spawn_opts.stdin = .ignore;
     spawn_opts.stdout = .pipe;
     spawn_opts.stderr = .pipe;
+
+    // Check cancellation right before spawning child process.
+    if (isSlotCancelled(self, slot)) {
+        return makeError(self.l2, slot, call, "[TOOL_CANCELLED] Cancelled before bash spawn.", .{});
+    }
+
+    // Reserve list capacity under mutex before spawning so post-spawn publish is infallible.
+    {
+        self.jobs.state_mutex.lockUncancelable(self.io);
+        defer self.jobs.state_mutex.unlock(self.io);
+        try self.jobs.jobs.ensureUnusedCapacity(self.jobs.l0, 1);
+    }
 
     // Pre-allocate job ledger BEFORE spawning so post-spawn OOM cannot leak child processes or pipes.
     self.jobs.state_mutex.lockUncancelable(self.io);
@@ -1914,6 +2596,7 @@ fn executeBash(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
     owned_child.stderr = null;
 
     job.* = .{
+        .manager = self.jobs,
         .id_num = jnum,
         .label = label,
         .command = cmd_copy,
@@ -1951,11 +2634,23 @@ fn executeBash(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
     try job.drain_group.concurrent(self.io, reapChildTask, .{job});
     reap_started = true;
 
-    {
+    const expired = blk: {
         self.jobs.state_mutex.lockUncancelable(self.io);
         defer self.jobs.state_mutex.unlock(self.io);
-        try self.jobs.jobs.append(self.jobs.l0, job);
+        try self.jobs.jobs.ensureUnusedCapacity(self.jobs.l0, 1);
+        self.jobs.jobs.appendAssumeCapacity(job.retain());
         job_owned_by_list = true;
+        break :blk if (job.running.load(.acquire)) null else self.jobs.rememberFinishedLocked(job);
+    };
+    defer job.release();
+    self.jobs.releaseExpired(expired);
+    bindSlotJob(self, slot, job);
+
+    // If cancellation arrived during spawn/setup, immediately cascade-kill -pgid before waiting.
+    if (isSlotCancelled(self, slot)) {
+        killJobGroupOnce(self.io, job);
+        joinJobOnce(self.io, job);
+        return makeError(self.l2, slot, call, "[TOOL_CANCELLED job_id=\"{s}\" pgid={d}] Cancelled by interrupt.", .{ job.label, job.pgid });
     }
 
     const sandbox_restricted: ?SandboxScope = if (effective_policy.enforcement != .off and effective_policy.scope != .unrestricted)
@@ -1970,24 +2665,29 @@ fn executeBash(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
     return waitForJobOrTimeout(self, slot, call, job, idle_ms, hard_ms, guard_note, sandbox_restricted);
 }
 
-fn waitForJobOrTimeout(
+const JobWaitOutcome = enum { completed, hard_timeout, idle_timeout, cancelled };
+
+fn awaitJobWithCancelAndTimeouts(
     self: *Scheduler,
     slot: ToolSlot,
-    call: ToolCall,
     job: *ManagedJob,
-    idle_ms: u64,
-    hard_ms: u64,
-    guard_note: []const u8,
-    sandbox_restricted: ?SandboxScope,
-) !ToolResult {
+    idle_ms: ?u64,
+    hard_ms: ?u64,
+) !JobWaitOutcome {
     var last_cpu = sampleProcCpuTicks(self.io, job.pgid) orelse 0;
     const poll_tick_ms: u64 = 20;
 
     while (true) {
+        if (isSlotCancelled(self, slot)) {
+            killJobGroupOnce(self.io, job);
+            joinJobOnce(self.io, job);
+            return .cancelled;
+        }
+
         try job.mutex.lock(self.io);
         if (job.isCompleteUnlocked()) {
             job.mutex.unlock(self.io);
-            break;
+            return .completed;
         }
         const still_alive = !job.reaped;
         job.mutex.unlock(self.io);
@@ -2002,29 +2702,29 @@ fn waitForJobOrTimeout(
             }
         }
 
-        const elapsed_ms: u64 = @intCast(@max(0, cur_ms - job.start_ms));
-        const idle_elapsed_ms: u64 = @intCast(@max(0, cur_ms - job.last_activity_ms.load(.acquire)));
-
-        if (elapsed_ms >= hard_ms) {
-            killJobGroupOnce(self.io, job);
-            joinJobOnce(self.io, job);
-            return makeError(self.l2, slot, call, "[HARD_TIMEOUT job_id=\"{s}\" pgid={d}] Killed process group after {d}ms.", .{ job.label, job.pgid, hard_ms });
+        var wait_ms: u64 = poll_tick_ms;
+        if (hard_ms) |hms| {
+            const elapsed_ms: u64 = @intCast(@max(0, cur_ms - job.start_ms));
+            if (elapsed_ms >= hms) {
+                killJobGroupOnce(self.io, job);
+                joinJobOnce(self.io, job);
+                return .hard_timeout;
+            }
+            wait_ms = @min(wait_ms, hms - elapsed_ms);
         }
-        if (idle_elapsed_ms >= idle_ms) {
-            return makeOk(self.l2, slot, call, try self.l2.print(
-                "[SUSPECTED_HANG job_id=\"{s}\" pgid={d}] No output or CPU progress for {d}ms. Process remains tracked; call job(action=\"wait\"|\"tail\"|\"kill\", job_id=\"{s}\").",
-                .{ job.label, job.pgid, idle_ms, job.label },
-            ));
+        if (idle_ms) |ims| {
+            const idle_elapsed_ms: u64 = @intCast(@max(0, cur_ms - job.last_activity_ms.load(.acquire)));
+            if (idle_elapsed_ms >= ims) {
+                return .idle_timeout;
+            }
+            wait_ms = @min(wait_ms, ims - idle_elapsed_ms);
         }
-
-        const rem_hard = hard_ms - elapsed_ms;
-        const rem_idle = idle_ms - idle_elapsed_ms;
-        const wait_ms = @max(@as(u64, 1), @min(poll_tick_ms, @min(rem_hard, rem_idle)));
+        wait_ms = @max(@as(u64, 1), wait_ms);
 
         try job.mutex.lock(self.io);
         if (job.isCompleteUnlocked()) {
             job.mutex.unlock(self.io);
-            break;
+            return .completed;
         }
         const wait_res = job.state_cond.waitTimeout(self.io, &job.mutex, .{
             .duration = .{
@@ -2043,7 +2743,33 @@ fn waitForJobOrTimeout(
                 return error.Canceled;
             },
         };
-        if (completed_now) break;
+        if (isSlotCancelled(self, slot)) {
+            killJobGroupOnce(self.io, job);
+            joinJobOnce(self.io, job);
+            return .cancelled;
+        }
+        if (completed_now) return .completed;
+    }
+}
+
+fn waitForJobOrTimeout(
+    self: *Scheduler,
+    slot: ToolSlot,
+    call: ToolCall,
+    job: *ManagedJob,
+    idle_ms: u64,
+    hard_ms: u64,
+    guard_note: []const u8,
+    sandbox_restricted: ?SandboxScope,
+) !ToolResult {
+    switch (try awaitJobWithCancelAndTimeouts(self, slot, job, idle_ms, hard_ms)) {
+        .completed => {},
+        .hard_timeout => return makeError(self.l2, slot, call, "[HARD_TIMEOUT job_id=\"{s}\" pgid={d}] Killed process group after {d}ms.", .{ job.label, job.pgid, hard_ms }),
+        .idle_timeout => return makeOk(self.l2, slot, call, try self.l2.print(
+            "[SUSPECTED_HANG job_id=\"{s}\" pgid={d}] No output or CPU progress for {d}ms. Process remains tracked; call job(action=\"wait\"|\"tail\"|\"kill\", job_id=\"{s}\").",
+            .{ job.label, job.pgid, idle_ms, job.label },
+        )),
+        .cancelled => return makeError(self.l2, slot, call, "[TOOL_CANCELLED job_id=\"{s}\" pgid={d}] Cancelled by interrupt.", .{ job.label, job.pgid }),
     }
 
     joinJobOnce(self.io, job);
@@ -2068,18 +2794,7 @@ fn waitForJobOrTimeout(
         return r;
     }
     if (code != 0) {
-        const hint: []const u8 = if (sandbox_restricted) |sb_scope| blk: {
-            if (std.mem.indexOf(u8, text, "Permission denied") != null or
-                std.mem.indexOf(u8, text, "Operation not permitted") != null or
-                std.mem.indexOf(u8, text, "Read-only file system") != null)
-            {
-                break :blk try self.l2.print(
-                    "\n[sandbox_hint] Blocked by OS sandbox (scope={s}). If writing outside the workspace is intended, retry with extra_write_roots or sandbox_unrestricted to request one-shot approval.",
-                    .{@tagName(sb_scope)},
-                );
-            }
-            break :blk "";
-        } else "";
+        const hint = try formatSandboxDenialHint(self.l2, sandbox_restricted, text);
         return .{
             .slot = slot,
             .call_id = try self.l2.dupe(u8, call.call_id),
@@ -2096,9 +2811,9 @@ fn waitForJobOrTimeout(
     return r;
 }
 
-fn findJobByLabel(jobs: *JobManager, label: []const u8) ?*ManagedJob {
+fn retainJobByLabelLocked(jobs: *JobManager, label: []const u8) ?*ManagedJob {
     for (jobs.jobs.items) |j| {
-        if (std.mem.eql(u8, j.label, label)) return j;
+        if (std.mem.eql(u8, j.label, label)) return j.retain();
     }
     return null;
 }
@@ -2116,6 +2831,8 @@ fn executeJob(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
 
     if (std.mem.eql(u8, action, "list")) {
         var w: std.Io.Writer.Allocating = .init(self.l2);
+        self.jobs.state_mutex.lockUncancelable(self.io);
+        defer self.jobs.state_mutex.unlock(self.io);
         for (self.jobs.jobs.items) |j| {
             const st = if (j.running.load(.acquire)) "running" else "exited";
             try w.writer.print("{s} pgid={d} state={s} cmd=\"{s}\"\n", .{ j.label, j.pgid, st, j.command });
@@ -2126,8 +2843,13 @@ fn executeJob(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
 
     const jid = getOptStr(obj, "job_id") orelse
         return makeError(self.l2, slot, call, "[MALFORMED_TOOL_CALL tool=\"job\"] Missing 'job_id' for action '{s}'.", .{action});
-    const job = findJobByLabel(self.jobs, jid) orelse
+    const job = blk: {
+        self.jobs.state_mutex.lockUncancelable(self.io);
+        defer self.jobs.state_mutex.unlock(self.io);
+        break :blk retainJobByLabelLocked(self.jobs, jid);
+    } orelse
         return makeError(self.l2, slot, call, "[JOB_NOT_FOUND job_id=\"{s}\"] Unknown job.", .{jid});
+    defer job.release();
 
     if (std.mem.eql(u8, action, "kill")) {
         killJobGroupOnce(self.io, job);
@@ -2136,6 +2858,14 @@ fn executeJob(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
     }
 
     if (std.mem.eql(u8, action, "wait")) {
+        bindSlotJob(self, slot, job);
+        const opt_timeout: ?u64 = if (getOptInt(obj, "timeout_ms")) |v| @intCast(@max(50, v)) else null;
+        switch (try awaitJobWithCancelAndTimeouts(self, slot, job, null, opt_timeout)) {
+            .completed => {},
+            .hard_timeout => return makeError(self.l2, slot, call, "[HARD_TIMEOUT job_id=\"{s}\" pgid={d}] Killed process group after timeout.", .{ job.label, job.pgid }),
+            .cancelled => return makeError(self.l2, slot, call, "[TOOL_CANCELLED job_id=\"{s}\" pgid={d}] Cancelled while waiting for job.", .{ job.label, job.pgid }),
+            .idle_timeout => unreachable,
+        }
         joinJobOnce(self.io, job);
         try job.mutex.lock(self.io);
         defer job.mutex.unlock(self.io);
@@ -2370,6 +3100,57 @@ test "find, grep, and todo tools work in-process skipping ignored dirs" {
     try std.testing.expectEqualStrings("[in_progress] step A", todo_sum);
 }
 
+test "completed job history limits only finished jobs and preserves readers across eviction" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var reg = try Registry.init(gpa, false);
+    defer reg.deinit();
+    var jobs = JobManager.init(gpa, io);
+    defer jobs.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const run = struct {
+        fn call(l2: std.mem.Allocator, manager: *JobManager, registry: *Registry, name: []const u8, args: []const u8) !ToolResult {
+            var scheduler = Scheduler.init(l2, manager.io, manager, registry, null, null);
+            try scheduler.submitAtSlot(.{ .step_idx = 0, .tool_index = 0 }, .{
+                .call_id = "retention",
+                .name = name,
+                .args_json = args,
+            });
+            return (try scheduler.joinAll())[0];
+        }
+    }.call;
+    const l2 = arena.allocator();
+    const bg = try run(l2, &jobs, &reg, "bash", "{\"command\":\"sleep 60\",\"background\":true}");
+    try std.testing.expect(!bg.is_error);
+    const cmd = "{\"command\":\"printf retained\"}";
+    try std.testing.expect(!(try run(l2, &jobs, &reg, "bash", cmd)).is_error);
+    const held = blk: {
+        jobs.state_mutex.lockUncancelable(io);
+        defer jobs.state_mutex.unlock(io);
+        break :blk retainJobByLabelLocked(&jobs, "job_2").?;
+    };
+    defer held.release();
+    for (0..64) |_| {
+        try std.testing.expect(!(try run(l2, &jobs, &reg, "bash", cmd)).is_error);
+    }
+    try std.testing.expectEqual(@as(usize, 1), jobs.activeCount());
+    try std.testing.expectEqual(@as(usize, 65), jobs.jobs.items.len);
+    try std.testing.expectEqualStrings("retained", held.output.headSlice());
+    const expired = try run(l2, &jobs, &reg, "job", "{\"action\":\"tail\",\"job_id\":\"job_2\"}");
+    try std.testing.expect(expired.is_error and std.mem.indexOf(u8, expired.content, "JOB_NOT_FOUND") != null);
+
+    // The first job finishes last and must survive the next eviction.
+    const stop = try run(l2, &jobs, &reg, "job", "{\"action\":\"kill\",\"job_id\":\"job_1\"}");
+    try std.testing.expect(!stop.is_error);
+    try std.testing.expectEqual(@as(usize, 0), jobs.activeCount());
+    try std.testing.expectEqual(@as(usize, 64), jobs.jobs.items.len);
+    try std.testing.expectEqual(@as(u64, 1), jobs.jobs.items[0].id_num);
+    try std.testing.expectEqual(@as(u64, 4), jobs.jobs.items[1].id_num);
+    const recent = try run(l2, &jobs, &reg, "job", "{\"action\":\"tail\",\"job_id\":\"job_66\"}");
+    try std.testing.expectEqualStrings("retained", recent.content);
+}
+
 test "bash and job handle command guard, idle_timeout hang diagnosis, and -pgid kill" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
@@ -2409,6 +3190,8 @@ test "bash and job handle command guard, idle_timeout hang diagnosis, and -pgid 
         try std.testing.expect(!r[0].is_error);
         try std.testing.expect(std.mem.indexOf(u8, r[0].content, "[SUSPECTED_HANG") != null);
         try std.testing.expectEqual(@as(usize, 1), jobs.activeCount());
+        jobs.clearSessionTracking();
+        try std.testing.expectEqual(@as(usize, 1), jobs.activeCount());
     }
     {
         var sched = Scheduler.init(l2, io, &jobs, &reg, null, null);
@@ -2420,6 +3203,9 @@ test "bash and job handle command guard, idle_timeout hang diagnosis, and -pgid 
         const r = try sched.joinAll();
         try std.testing.expect(!r[0].is_error);
         try std.testing.expectEqual(@as(usize, 0), jobs.activeCount());
+        jobs.clearSessionTracking();
+        try std.testing.expectEqual(@as(usize, 0), jobs.jobs.items.len);
+        try std.testing.expect(!jobs.killJobById(1));
     }
 
     // 3. Fast bash completion preserves both stdout & stderr tail without 20ms sleep stalls
@@ -2435,6 +3221,7 @@ test "bash and job handle command guard, idle_timeout hang diagnosis, and -pgid 
         try std.testing.expect(std.mem.indexOf(u8, r[0].content, "OUT_HEAD") != null);
         try std.testing.expect(std.mem.indexOf(u8, r[0].content, "OUT_TAIL_MARKER") != null);
         try std.testing.expect(std.mem.indexOf(u8, r[0].content, "ERR_TAIL_MARKER") != null);
+        try std.testing.expectEqual(@as(u64, 2), jobs.jobs.items[0].id_num);
     }
 
     // 4. Hard timeout kills process group cleanly even if active/nested sleep runs
@@ -2675,7 +3462,62 @@ test "approval preview is computed in memory without writing; bash shows full co
     try std.testing.expect((try buildApprovalPreviewJson(io, gpa, "edit", "not json")) == null);
 }
 
+test "parseBashSandboxRequest and shared prefix/reason/hint formatters" {
+    const gpa = std.testing.allocator;
+
+    const req = try parseBashSandboxRequest(gpa, "{\"command\":\"rm -f x\",\"sandbox_unrestricted\":false,\"extra_write_roots\":[\"/tmp/a\",\"/var/tmp/b\"]}");
+    defer freeBashSandboxRequest(gpa, req);
+    try std.testing.expect(req.has_command);
+    try std.testing.expectEqualStrings("rm -f x", req.command);
+    try std.testing.expect(!req.sandbox_unrestricted);
+    try std.testing.expect(!req.invalid_extra_roots);
+    try std.testing.expectEqual(@as(usize, 2), req.extra_write_roots.len);
+
+    var w_prev: std.Io.Writer.Allocating = .init(gpa);
+    defer w_prev.deinit();
+    try formatBashSandboxPrefix(&w_prev.writer, req, .preview_multiline);
+    try std.testing.expectEqualStrings("[extra_write_roots: /tmp/a, /var/tmp/b]\n", w_prev.written());
+
+    var w_sum: std.Io.Writer.Allocating = .init(gpa);
+    defer w_sum.deinit();
+    try formatBashSandboxPrefix(&w_sum.writer, req, .summary_inline);
+    try std.testing.expectEqualStrings("[extra_write_roots: /tmp/a, /var/tmp/b] ", w_sum.written());
+
+    const reason = try formatExtraWriteRootsReason(gpa, req.extra_write_roots);
+    defer gpa.free(reason);
+    try std.testing.expectEqualStrings("bash requested extra_write_roots: [/tmp/a, /var/tmp/b]", reason);
+
+    const bad_req = try parseBashSandboxRequest(gpa, "{\"command\":\"echo x\",\"extra_write_roots\":[\"/ok\",\"relative/bad\"]}");
+    defer freeBashSandboxRequest(gpa, bad_req);
+    try std.testing.expect(bad_req.has_command);
+    try std.testing.expect(bad_req.invalid_extra_roots);
+    try std.testing.expectEqual(@as(usize, 0), bad_req.extra_write_roots.len);
+
+    const hint = try formatSandboxDenialHint(gpa, .workspace_write, "sh: /tmp/x: Permission denied");
+    defer gpa.free(hint);
+    try std.testing.expect(std.mem.indexOf(u8, hint, "[sandbox_hint] Blocked by OS sandbox (scope=workspace_write)") != null);
+    try std.testing.expectEqualStrings("", try formatSandboxDenialHint(gpa, null, "Permission denied"));
+}
+
 // ── Cross-Platform OS Sandbox Engine Implementation (§ 2 private) ──
+
+fn formatSandboxDenialHint(
+    alloc: std.mem.Allocator,
+    sandbox_restricted: ?SandboxScope,
+    output_text: []const u8,
+) ![]const u8 {
+    const sb_scope = sandbox_restricted orelse return "";
+    if (std.mem.indexOf(u8, output_text, "Permission denied") != null or
+        std.mem.indexOf(u8, output_text, "Operation not permitted") != null or
+        std.mem.indexOf(u8, output_text, "Read-only file system") != null)
+    {
+        return try alloc.print(
+            "\n[sandbox_hint] Blocked by OS sandbox (scope={s}). If writing outside the workspace is intended, retry with extra_write_roots or sandbox_unrestricted to request one-shot approval.",
+            .{@tagName(sb_scope)},
+        );
+    }
+    return "";
+}
 
 const sandbox_max_path_bytes: usize = 4096;
 const sandbox_max_extra_roots: usize = 128;
@@ -4482,4 +5324,335 @@ test "ADR-27: external tools preserve Backend.external identity across alphabeti
     const min_res = try sched_min.joinAll();
     try std.testing.expect(min_res[0].is_error);
     try std.testing.expect(std.mem.indexOf(u8, min_res[0].content, "Unknown or disabled tool") != null);
+}
+
+test "CancelScope epoch isolation, Scheduler.interruptSlot, and job wait -pgid cascade cleanup" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    // 1. CancelScope epoch semantics: cancel issued for epoch 1 does not clear epoch 1, and does not affect epoch 2.
+    var scope = CancelScope.init();
+    var compat_flag: std.atomic.Value(bool) = .init(false);
+    scope.attachCompatFlag(io, &compat_flag);
+
+    const ep1 = scope.issueEpoch(io);
+    // Cancel arrives right before beginEpoch(ep1) starts (turn-start race window):
+    scope.cancelThrough(io, ep1);
+    const tok1 = scope.beginEpoch(io, ep1);
+    try std.testing.expect(tok1.isCancelled());
+    try std.testing.expect(compat_flag.load(.acquire));
+
+    const ep2 = scope.issueEpoch(io);
+    const tok2 = scope.beginEpoch(io, ep2);
+    try std.testing.expect(!tok2.isCancelled());
+    try std.testing.expect(!compat_flag.load(.acquire));
+
+    // 2. Scheduler.interruptSlot cancels foreground waitForJobOrTimeout and kills -pgid
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const ws_rel = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(ws_rel);
+    const ws_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, ws_rel, gpa);
+    defer gpa.free(ws_abs);
+
+    var reg = try Registry.init(gpa, false);
+    defer reg.deinit();
+    _ = try reg.freeze();
+
+    var jobs = JobManager.init(gpa, io);
+    defer jobs.deinit();
+    try jobs.setWorkspaceRoot(ws_abs);
+    jobs.sandbox_spawn_opts = .{
+        .capability_override = .{ .backend = .none, .linux_landlock_abi = 0, .available = false, .reason = "unit test" },
+    };
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const l2 = arena.allocator();
+
+    {
+        var sched = Scheduler.init(l2, io, &jobs, &reg, null, null);
+        sched.attachCancelToken(tok2);
+        const slot: ToolSlot = .{ .step_idx = 0, .tool_index = 0 };
+        const args = try l2.print("{{\"command\":\"sleep 30\",\"timeout_ms\":30000,\"sandbox_unrestricted\":true}}", .{});
+        try sched.submitAtSlot(slot, .{
+            .call_id = "bash_slot_int",
+            .name = "bash",
+            .args_json = args,
+            .sandbox_policy = .{ .scope = .unrestricted, .enforcement = .off, .workspace_root = ws_abs },
+        });
+
+        const Interrupter = struct {
+            io: std.Io,
+            sched: *Scheduler,
+            slot: ToolSlot,
+            fn run(self: @This()) void {
+                self.io.sleep(.fromMilliseconds(40), .awake) catch {};
+                self.sched.interruptSlot(self.slot);
+            }
+        };
+        var g: std.Io.Group = .init;
+        try g.concurrent(io, Interrupter.run, .{Interrupter{ .io = io, .sched = &sched, .slot = slot }});
+        const t0 = nowMonotonicMs(io);
+        const res = try sched.joinAll();
+        const elapsed = nowMonotonicMs(io) - t0;
+        try g.await(io);
+
+        try std.testing.expectEqual(@as(usize, 1), res.len);
+        try std.testing.expect(res[0].is_error);
+        try std.testing.expect(std.mem.indexOf(u8, res[0].content, "TOOL_CANCELLED") != null);
+        try std.testing.expect(elapsed < 3_000);
+        try std.testing.expectEqual(@as(usize, 0), jobs.activeCount());
+    }
+
+    // 3. CancelToken cancels job(action="wait") and kills -pgid
+    {
+        var sched_bg = Scheduler.init(l2, io, &jobs, &reg, null, null);
+        const bg_args = "{\"command\":\"sleep 30\",\"background\":true,\"sandbox_unrestricted\":true}";
+        try sched_bg.submitAtSlot(.{ .step_idx = 1, .tool_index = 0 }, .{
+            .call_id = "bash_bg",
+            .name = "bash",
+            .args_json = bg_args,
+            .sandbox_policy = .{ .scope = .unrestricted, .enforcement = .off, .workspace_root = ws_abs },
+        });
+        const bg_res = try sched_bg.joinAll();
+        try std.testing.expect(!bg_res[0].is_error);
+        try std.testing.expectEqual(@as(usize, 1), jobs.activeCount());
+
+        var scope_wait = CancelScope.init();
+        const ep_wait = scope_wait.issueEpoch(io);
+        const tok_wait = scope_wait.beginEpoch(io, ep_wait);
+
+        var sched_wait = Scheduler.init(l2, io, &jobs, &reg, null, null);
+        sched_wait.attachCancelToken(tok_wait);
+        try sched_wait.submitAtSlot(.{ .step_idx = 2, .tool_index = 0 }, .{
+            .call_id = "job_wait_1",
+            .name = "job",
+            .args_json = "{\"action\":\"wait\",\"job_id\":\"job_2\"}",
+        });
+
+        const WaitCanceller = struct {
+            io: std.Io,
+            scope: *CancelScope,
+            jobs: *JobManager,
+            fn run(self: @This()) void {
+                self.io.sleep(.fromMilliseconds(40), .awake) catch {};
+                self.scope.cancel(self.io);
+                self.jobs.wakeWaiters();
+            }
+        };
+        var g: std.Io.Group = .init;
+        try g.concurrent(io, WaitCanceller.run, .{WaitCanceller{ .io = io, .scope = &scope_wait, .jobs = &jobs }});
+        const t0 = nowMonotonicMs(io);
+        const wres = try sched_wait.joinAll();
+        const elapsed = nowMonotonicMs(io) - t0;
+        try g.await(io);
+
+        try std.testing.expectEqual(@as(usize, 1), wres.len);
+        try std.testing.expect(wres[0].is_error);
+        try std.testing.expect(std.mem.indexOf(u8, wres[0].content, "TOOL_CANCELLED") != null);
+        try std.testing.expect(elapsed < 3_000);
+        try std.testing.expectEqual(@as(usize, 0), jobs.activeCount());
+    }
+}
+
+test "Registry.initFiltered blocks unlisted built-ins in both frozen schema and runtime executeCall" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "note.txt", .data = "hello\n" });
+    const ws_rel = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(ws_rel);
+
+    var reg = try Registry.initFiltered(gpa, &.{ "read", "find", "grep" });
+    defer reg.deinit();
+    const schema = try reg.freeze();
+    try std.testing.expect(std.mem.indexOf(u8, schema, "\"name\":\"read\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, schema, "\"name\":\"write\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, schema, "\"name\":\"bash\"") == null);
+
+    var jobs = JobManager.init(gpa, io);
+    defer jobs.deinit();
+    try jobs.setWorkspaceRoot(ws_rel);
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const l2 = arena.allocator();
+
+    var sched = Scheduler.init(l2, io, &jobs, &reg, null, null);
+    try sched.submitAtSlot(.{ .step_idx = 0, .tool_index = 0 }, .{ .call_id = "c_read", .name = "read", .args_json = "{\"path\":\"note.txt\"}" });
+    try sched.submitAtSlot(.{ .step_idx = 0, .tool_index = 1 }, .{ .call_id = "c_write", .name = "write", .args_json = "{\"path\":\"pwn.txt\",\"content\":\"x\"}" });
+    try sched.submitAtSlot(.{ .step_idx = 0, .tool_index = 2 }, .{ .call_id = "c_edit", .name = "edit", .args_json = "{\"path\":\"note.txt\",\"old_text\":\"hello\",\"new_text\":\"bye\"}" });
+    try sched.submitAtSlot(.{ .step_idx = 0, .tool_index = 3 }, .{ .call_id = "c_bash", .name = "bash", .args_json = "{\"command\":\"echo hi\"}" });
+    try sched.submitAtSlot(.{ .step_idx = 0, .tool_index = 4 }, .{ .call_id = "c_ask", .name = "ask_user_question", .args_json = "{\"question\":\"hi?\"}" });
+    const res = try sched.joinAll();
+
+    try std.testing.expectEqual(@as(usize, 5), res.len);
+    try std.testing.expect(!res[0].is_error);
+    try std.testing.expectEqualStrings("hello\n", res[0].content);
+    for (res[1..]) |r| {
+        try std.testing.expect(r.is_error);
+        try std.testing.expect(std.mem.indexOf(u8, r.content, "TOOL_DENIED") != null);
+    }
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "pwn.txt", .{}));
+}
+
+test "Independent workspace cwd resolves relative paths for read, write, edit, find, grep, bash, and approval preview" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    var tmp_a = std.testing.tmpDir(.{});
+    defer tmp_a.cleanup();
+    var tmp_b = std.testing.tmpDir(.{});
+    defer tmp_b.cleanup();
+
+    try tmp_a.dir.writeFile(io, .{ .sub_path = "shared_name.txt", .data = "ALPHA_ONE\n" });
+    try tmp_b.dir.writeFile(io, .{ .sub_path = "shared_name.txt", .data = "BETA_TWO\n" });
+
+    const rel_a = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp_a.sub_path });
+    defer gpa.free(rel_a);
+    const abs_a = try std.Io.Dir.cwd().realPathFileAlloc(io, rel_a, gpa);
+    defer gpa.free(abs_a);
+
+    const rel_b = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp_b.sub_path });
+    defer gpa.free(rel_b);
+    const abs_b = try std.Io.Dir.cwd().realPathFileAlloc(io, rel_b, gpa);
+    defer gpa.free(abs_b);
+
+    var reg = try Registry.init(gpa, false);
+    defer reg.deinit();
+    _ = try reg.freeze();
+
+    var jobs_a = JobManager.init(gpa, io);
+    defer jobs_a.deinit();
+    try jobs_a.setWorkspaceRoot(abs_a);
+    jobs_a.sandbox_spawn_opts = .{
+        .capability_override = .{ .backend = .none, .linux_landlock_abi = 0, .available = false, .reason = "unit test" },
+    };
+
+    var jobs_b = JobManager.init(gpa, io);
+    defer jobs_b.deinit();
+    try jobs_b.setWorkspaceRoot(abs_b);
+    jobs_b.sandbox_spawn_opts = .{
+        .capability_override = .{ .backend = .none, .linux_landlock_abi = 0, .available = false, .reason = "unit test" },
+    };
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const l2 = arena.allocator();
+
+    // read + edit + write + find + grep + bash on relative paths in workspace A vs workspace B
+    {
+        var sched_a = Scheduler.init(l2, io, &jobs_a, &reg, null, null);
+        try sched_a.submitAtSlot(.{ .step_idx = 0, .tool_index = 0 }, .{ .call_id = "ra", .name = "read", .args_json = "{\"path\":\"shared_name.txt\"}" });
+        try sched_a.submitAtSlot(.{ .step_idx = 0, .tool_index = 1 }, .{ .call_id = "fa", .name = "find", .args_json = "{\"pattern\":\"*.txt\"}" });
+        try sched_a.submitAtSlot(.{ .step_idx = 0, .tool_index = 2 }, .{ .call_id = "ga", .name = "grep", .args_json = "{\"pattern\":\"ALPHA_ONE\"}" });
+        const ra = try sched_a.joinAll();
+        try std.testing.expectEqualStrings("ALPHA_ONE\n", ra[0].content);
+        try std.testing.expect(std.mem.indexOf(u8, ra[1].content, "shared_name.txt") != null);
+        try std.testing.expect(std.mem.indexOf(u8, ra[2].content, "shared_name.txt:1:ALPHA_ONE") != null);
+
+        var sched_a2 = Scheduler.init(l2, io, &jobs_a, &reg, null, null);
+        try sched_a2.submitAtSlot(.{ .step_idx = 1, .tool_index = 0 }, .{ .call_id = "ea", .name = "edit", .args_json = "{\"path\":\"shared_name.txt\",\"old_text\":\"ALPHA_ONE\",\"new_text\":\"ALPHA_EDITED\"}" });
+        try sched_a2.submitAtSlot(.{ .step_idx = 1, .tool_index = 1 }, .{ .call_id = "wa", .name = "write", .args_json = "{\"path\":\"created_rel.txt\",\"content\":\"ws_a_new\"}" });
+        try sched_a2.submitAtSlot(.{ .step_idx = 1, .tool_index = 2 }, .{
+            .call_id = "ba",
+            .name = "bash",
+            .args_json = "{\"command\":\"pwd\"}",
+            .sandbox_policy = .{ .scope = .unrestricted, .enforcement = .off, .workspace_root = abs_a },
+        });
+        const ra2 = try sched_a2.joinAll();
+        try std.testing.expect(!ra2[0].is_error);
+        try std.testing.expect(!ra2[1].is_error);
+        try std.testing.expect(!ra2[2].is_error);
+        try std.testing.expect(std.mem.indexOf(u8, ra2[2].content, abs_a) != null);
+    }
+
+    // Preview in workspace B sees BETA_TWO, not ALPHA_EDITED, and B's read/grep stay isolated from A
+    const prev_b = (try buildApprovalPreviewJsonWithCwd(io, gpa, abs_b, "edit", "{\"path\":\"shared_name.txt\",\"old_text\":\"BETA_TWO\",\"new_text\":\"BETA_NEXT\"}")).?;
+    defer gpa.free(prev_b);
+    try std.testing.expect(std.mem.indexOf(u8, prev_b, "BETA_TWO") != null);
+
+    {
+        var sched_b = Scheduler.init(l2, io, &jobs_b, &reg, null, null);
+        try sched_b.submitAtSlot(.{ .step_idx = 0, .tool_index = 0 }, .{ .call_id = "rb", .name = "read", .args_json = "{\"path\":\"shared_name.txt\"}" });
+        try sched_b.submitAtSlot(.{ .step_idx = 0, .tool_index = 1 }, .{ .call_id = "gb", .name = "grep", .args_json = "{\"pattern\":\"BETA_TWO\"}" });
+        const rb = try sched_b.joinAll();
+        try std.testing.expectEqualStrings("BETA_TWO\n", rb[0].content);
+        try std.testing.expect(std.mem.indexOf(u8, rb[1].content, "shared_name.txt:1:BETA_TWO") != null);
+    }
+
+    const disk_a = try tmp_a.dir.readFileAlloc(io, "shared_name.txt", gpa, .limited(256));
+    defer gpa.free(disk_a);
+    try std.testing.expectEqualStrings("ALPHA_EDITED\n", disk_a);
+    const disk_b = try tmp_b.dir.readFileAlloc(io, "shared_name.txt", gpa, .limited(256));
+    defer gpa.free(disk_b);
+    try std.testing.expectEqualStrings("BETA_TWO\n", disk_b);
+    try std.testing.expectError(error.FileNotFound, tmp_b.dir.access(io, "created_rel.txt", .{}));
+
+    // Symlink semantics: `link/../target_file.txt` must traverse `link -> tmp_a/sub` then `..` to `tmp_a/target_file.txt`.
+    try tmp_a.dir.createDirPath(io, "sub");
+    try tmp_a.dir.writeFile(io, .{ .sub_path = "target_file.txt", .data = "FROM_TARGET\n" });
+    try tmp_b.dir.writeFile(io, .{ .sub_path = "target_file.txt", .data = "FROM_WS_B\n" });
+    const sub_a = try std.fs.path.join(gpa, &.{ abs_a, "sub" });
+    defer gpa.free(sub_a);
+    try tmp_b.dir.symLink(io, sub_a, "link", .{});
+    {
+        var sched_link = Scheduler.init(l2, io, &jobs_b, &reg, null, null);
+        try sched_link.submitAtSlot(.{ .step_idx = 0, .tool_index = 0 }, .{
+            .call_id = "rl",
+            .name = "read",
+            .args_json = "{\"path\":\"link/../target_file.txt\"}",
+        });
+        const rl = try sched_link.joinAll();
+        try std.testing.expect(!rl[0].is_error);
+        try std.testing.expectEqualStrings("FROM_TARGET\n", rl[0].content);
+    }
+}
+
+test "CancelScope idle cancel does not cancel future unissued epochs" {
+    const io = std.testing.io;
+    var compat: std.atomic.Value(bool) = .init(false);
+    var scope = CancelScope.init();
+    scope.attachCompatFlag(io, &compat);
+
+    // Idle cancel before any turn epoch is issued must not pre-cancel epoch 1
+    scope.cancel(io);
+    const ep1 = scope.issueEpoch(io);
+    const tok1 = scope.beginEpoch(io, ep1);
+    try std.testing.expect(!tok1.isCancelled());
+    try std.testing.expect(!compat.load(.acquire));
+    scope.clearActiveEpoch(io, ep1);
+}
+
+test "Registry.addSubagentTools supports tiered L0 frozen exposure without reverse imports" {
+    const gpa = std.testing.allocator;
+
+    // 1. compact_task_only registers only `task` (no send_input / wait_agent)
+    var reg_compact = try Registry.init(gpa, false);
+    defer reg_compact.deinit();
+    try reg_compact.addSubagentTools(.compact_task_only);
+    const json_compact = try reg_compact.freeze();
+    try std.testing.expect(reg_compact.contains("task"));
+    try std.testing.expect(!reg_compact.contains("send_input"));
+    try std.testing.expect(!reg_compact.contains("wait_agent"));
+    try std.testing.expect(std.mem.indexOf(u8, json_compact, "\"name\":\"task\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json_compact, "Run in background and return child id immediately") == null);
+    try std.testing.expectError(error.Frozen, reg_compact.addSubagentTools(.full));
+
+    // 2. full registers task + send_input + wait_agent, frozen deterministically
+    var reg_full = try Registry.init(gpa, false);
+    defer reg_full.deinit();
+    try reg_full.addSubagentTools(.full);
+    const json_full = try reg_full.freeze();
+    try std.testing.expect(reg_full.contains("task"));
+    try std.testing.expect(reg_full.contains("send_input"));
+    try std.testing.expect(reg_full.contains("wait_agent"));
+    try std.testing.expect(std.mem.indexOf(u8, json_full, "Run in background and return child id immediately") != null);
+    try std.testing.expect(isSubagentMetaToolName("task"));
+    try std.testing.expect(isSubagentMetaToolName("send_input"));
+    try std.testing.expect(isSubagentMetaToolName("wait_agent"));
+    try std.testing.expect(!isSubagentMetaToolName("read"));
 }
