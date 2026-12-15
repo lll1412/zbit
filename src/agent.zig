@@ -984,6 +984,10 @@ pub const Session = struct {
     l0_breakdown: L0PrefixBreakdown = .{},
     trace_l0_mutex: std.Io.Mutex = .init,
     trace_l0_emitted_pairs: std.ArrayList(TraceL0Pair) = .empty,
+    trace_l0_tools_cached: bool = false,
+    trace_l0_tools_sha: [32]u8 = @splat(0),
+    trace_l0_tools_summary_json: []u8 = &.{},
+    trace_l0_tools_count: usize = 0,
 
     branch_generation: u32 = 0,
     next_seq: u64 = 1,
@@ -1225,6 +1229,10 @@ pub const Session = struct {
             if (pair.sid.len > 0) l0.free(pair.sid);
         }
         self.trace_l0_emitted_pairs.deinit(l0);
+        if (self.trace_l0_tools_summary_json.len > 0) {
+            l0.free(self.trace_l0_tools_summary_json);
+            self.trace_l0_tools_summary_json = &.{};
+        }
         self.allocs.destroyPinnedArena(self.turn_arena);
         l0.free(self.l0_system_prompt);
         if (self.owned_reg) |r| {
@@ -7335,6 +7343,56 @@ fn traceEmitEvent(self: *Session, seq: u64, payload: EventPayload) void {
     mem_mod.writeTraceJsonLine(self.io, aw.written());
 }
 
+fn ensureTraceL0ToolsSummaryLocked(self: *Session) []const u8 {
+    if (self.trace_l0_tools_cached and std.mem.eql(u8, &self.trace_l0_tools_sha, &self.l0_prefix_sha256)) {
+        return self.trace_l0_tools_summary_json;
+    }
+    const l0 = self.allocs.l0;
+    var aw: std.Io.Writer.Allocating = .init(l0);
+    defer aw.deinit();
+    var count: usize = 0;
+
+    aw.writer.writeByte('[') catch return "[]";
+    if (std.json.parseFromSlice(std.json.Value, l0, self.l0_tools_json, .{})) |parsed| {
+        defer parsed.deinit();
+        if (parsed.value == .array) {
+            var first_tool = true;
+            for (parsed.value.array.items) |item| {
+                if (item != .object) continue;
+                var tool_name: []const u8 = "";
+                if (item.object.get("function")) |fn_val| {
+                    if (fn_val == .object) {
+                        if (fn_val.object.get("name")) |n_val| {
+                            if (n_val == .string) tool_name = n_val.string;
+                        }
+                    }
+                } else if (item.object.get("name")) |n_val| {
+                    if (n_val == .string) tool_name = n_val.string;
+                }
+                if (tool_name.len == 0) continue;
+                var item_w: std.Io.Writer.Allocating = .init(l0);
+                defer item_w.deinit();
+                std.json.Stringify.value(item, .{}, &item_w.writer) catch continue;
+                if (!first_tool) aw.writer.writeByte(',') catch return "[]";
+                first_tool = false;
+                aw.writer.writeAll("{\"name\":") catch return "[]";
+                std.json.Stringify.encodeJsonString(tool_name, .{}, &aw.writer) catch return "[]";
+                aw.writer.print(",\"bytes\":{d}}}", .{item_w.written().len}) catch return "[]";
+                count += 1;
+            }
+        }
+    } else |_| {}
+    aw.writer.writeByte(']') catch return "[]";
+
+    const owned = aw.toOwnedSlice() catch return "[]";
+    if (self.trace_l0_tools_summary_json.len > 0) l0.free(self.trace_l0_tools_summary_json);
+    self.trace_l0_tools_summary_json = owned;
+    self.trace_l0_tools_count = count;
+    self.trace_l0_tools_sha = self.l0_prefix_sha256;
+    self.trace_l0_tools_cached = true;
+    return self.trace_l0_tools_summary_json;
+}
+
 fn sanitizeTraceUrl(url: []const u8) []const u8 {
     // Strip query string and fragment if present; never expose credentials.
     const q = std.mem.indexOfAny(u8, url, "?#") orelse url.len;
@@ -7374,7 +7432,7 @@ fn traceEmitLlmRequest(
     w.writeAll(",\"reasoning_effort\":") catch return;
     std.json.Stringify.encodeJsonString(effort_str, .{}, w) catch return;
     w.print(
-        ",\"context_window\":{d},\"elapsed_ms\":{d},\"headers_ms\":{d},\"ttft_ms\":{d},\"first_text_ms\":{d},\"decode_ms\":{d},\"retry_count\":{d},\"tok_per_sec\":{d:.2},\"finish\":\"{s}\",\"prompt_tokens\":{d},\"completion_tokens\":{d},\"cached_tokens\":{d},\"cache_n\":{d}",
+        ",\"context_window\":{d},\"elapsed_ms\":{d},\"headers_ms\":{d},\"ttft_ms\":{d},\"first_text_ms\":{d},\"decode_ms\":{d},\"retry_count\":{d},\"tok_per_sec\":{d:.2},\"finish\":\"{s}\",\"prompt_tokens\":{d},\"completion_tokens\":{d},\"cached_tokens\":{d},\"cache_n\":{d},\"cache_reported\":{s}",
         .{
             cfg_snap.context_window,
             st.elapsed_ms,
@@ -7389,6 +7447,7 @@ fn traceEmitLlmRequest(
             st.usage.completion_tokens,
             st.usage.cached_tokens,
             st.usage.cache_n,
+            if (st.usage.cache_reported) "true" else "false",
         },
     ) catch return;
 
@@ -7406,35 +7465,14 @@ fn traceEmitLlmRequest(
         },
     ) catch return;
 
-    // Emit per-tool schema sizes from l0_tools_json
-    w.writeAll(",\"tools\":[") catch return;
-    if (std.json.parseFromSlice(std.json.Value, l2, self.l0_tools_json, .{})) |parsed| {
-        if (parsed.value == .array) {
-            var first_tool = true;
-            for (parsed.value.array.items) |item| {
-                if (item != .object) continue;
-                var tool_name: []const u8 = "";
-                if (item.object.get("function")) |fn_val| {
-                    if (fn_val == .object) {
-                        if (fn_val.object.get("name")) |n_val| {
-                            if (n_val == .string) tool_name = n_val.string;
-                        }
-                    }
-                } else if (item.object.get("name")) |n_val| {
-                    if (n_val == .string) tool_name = n_val.string;
-                }
-                if (tool_name.len == 0) continue;
-                var item_w: std.Io.Writer.Allocating = .init(l2);
-                std.json.Stringify.value(item, .{}, &item_w.writer) catch continue;
-                if (!first_tool) w.writeByte(',') catch return;
-                first_tool = false;
-                w.writeAll("{\"name\":") catch return;
-                std.json.Stringify.encodeJsonString(tool_name, .{}, w) catch return;
-                w.print(",\"bytes\":{d}}}", .{item_w.written().len}) catch return;
-            }
-        }
-    } else |_| {}
-    w.writeByte(']') catch return;
+    // Emit cached per-tool schema sizes from l0_tools_json (parsed once per Session/prefix)
+    w.writeAll(",\"tools\":") catch return;
+    {
+        self.trace_l0_mutex.lockUncancelable(self.io);
+        defer self.trace_l0_mutex.unlock(self.io);
+        const summary_json = ensureTraceL0ToolsSummaryLocked(self);
+        w.writeAll(summary_json) catch return;
+    }
 
     w.writeAll(",\"active_skills\":[") catch return;
     for (self.active_skills.items, 0..) |sk, idx| {
@@ -26677,7 +26715,13 @@ test "trace emits lineage fields, deduplicated session_l0, and AggItem max_singl
     const child_snap = try snapshotRuntimeConfig(child_sess, l2);
 
     traceEmitLlmRequest(root_sess, l2, 1, 0, 1, root_snap, null, true, "");
-    traceEmitLlmRequest(root_sess, l2, 1, 1, 2, root_snap, null, true, "");
+    traceEmitLlmRequest(root_sess, l2, 1, 1, 2, root_snap, .{
+        .usage = .{
+            .prompt_tokens = 120,
+            .cached_tokens = 64,
+            .cache_reported = true,
+        },
+    }, true, "");
     traceEmitLlmRequest(child_sess, l2, 1, 0, 1, child_snap, null, true, "");
 
     // Switching WAL changes session_id -> session_l0 should emit once for new session_id
@@ -26759,6 +26803,8 @@ test "trace emits lineage fields, deduplicated session_l0, and AggItem max_singl
             const attempt_id = obj.get("attempt_id").?.integer;
             if (attempt_id <= 2) {
                 saw_root_llm = true;
+                try std.testing.expectEqual(attempt_id == 2, obj.get("cache_reported").?.bool);
+                try std.testing.expect(obj.get("tools").?.array.items.len > 0);
                 try std.testing.expectEqual(@as(usize, 1), items.len);
                 const item = items[0].object;
                 try std.testing.expectEqualStrings("bash", item.get("name").?.string);
@@ -26775,6 +26821,8 @@ test "trace emits lineage fields, deduplicated session_l0, and AggItem max_singl
     try std.testing.expectEqual(@as(usize, 1), l0_child_count);
     try std.testing.expect(saw_child_done);
     try std.testing.expect(saw_root_llm);
+    try std.testing.expect(root_sess.trace_l0_tools_cached);
+    try std.testing.expect(root_sess.trace_l0_tools_count > 0);
 }
 
 test "trace emits managed root registered session_id on createRootSession and late registerSession" {

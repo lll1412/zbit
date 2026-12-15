@@ -920,6 +920,7 @@ pub const ConfigFieldId = enum(usize) {
     cursor_blink,
     sandbox_enforcement,
     mcp_enabled,
+    trace_auto_enabled,
 
     pub const count = @typeInfo(ConfigFieldId).@"enum".field_names.len;
 
@@ -938,7 +939,7 @@ pub const ConfigFieldId = enum(usize) {
             .model, .effort, .compaction_enabled => .model,
             .theme, .view, .shimmer, .smooth_timeline, .code_line_numbers, .cursor_shape, .cursor_blink, .language => .appearance,
             .mouse, .running_queue_mode, .notify, .exit_summary => .interaction,
-            .permission_mode, .sandbox_enforcement, .mcp_enabled => .safety,
+            .permission_mode, .sandbox_enforcement, .mcp_enabled, .trace_auto_enabled => .safety,
         };
     }
 
@@ -965,6 +966,7 @@ pub const ConfigFieldId = enum(usize) {
             .permission_mode => "permissions",
             .sandbox_enforcement => "sandbox enforcement",
             .mcp_enabled => "mcp enabled",
+            .trace_auto_enabled => "auto trace",
         };
     }
 };
@@ -1003,6 +1005,7 @@ pub fn settingLabel(lang: theme.Language, id: ConfigFieldId) []const u8 {
         .permission_mode => lang.text("Approvals", "操作审批"),
         .sandbox_enforcement => lang.text("Command sandbox", "命令沙箱"),
         .mcp_enabled => lang.text("MCP client", "MCP 客户端"),
+        .trace_auto_enabled => lang.text("Auto trace", "自动追踪"),
         .compaction_enabled => lang.text("Compress context", "上下文压缩"),
         .provider => lang.text("Providers", "模型服务"),
         .provider_base_url => lang.text("Base URL", "服务地址"),
@@ -1028,7 +1031,7 @@ pub const DataPanelState = struct {
         .theme,              .view,                .shimmer,      .smooth_timeline,
         .code_line_numbers,  .cursor_shape,        .cursor_blink, .language,
         .running_queue_mode, .mouse,               .notify,       .exit_summary,
-        .permission_mode,    .sandbox_enforcement, .mcp_enabled,
+        .permission_mode,    .sandbox_enforcement, .mcp_enabled,  .trace_auto_enabled,
     };
 
     pub const tab_count = @typeInfo(DataPanelTab).@"enum".field_names.len;
@@ -1202,6 +1205,7 @@ pub fn defaultConfigFields() [ConfigFieldId.count]ConfigField {
         .{ .key = "tui.cursor_blink", .locked = false, .source = "default", .options = &.{ "true", "false" }, .selected_opt = 0 },
         .{ .key = "sandbox.enforcement", .locked = false, .source = "default", .options = &.{ "auto", "strict", "off" }, .selected_opt = 0 },
         .{ .key = "mcp.enabled", .locked = false, .source = "default", .options = &.{ "false", "true" }, .selected_opt = 0 },
+        .{ .key = "trace.auto_enabled", .locked = false, .source = "default", .options = &.{ "false", "true" }, .selected_opt = 0 },
     };
 }
 
