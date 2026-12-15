@@ -1,0 +1,30 @@
+ ◈ zbit / workspace
+
+  ┃  你好，请总结 README 👨‍👩‍👧‍👦 and
+  ┃  https://example.com/a/very/long/path/that/never/breaks/anywhere.html
+
+     ▌ 概览 Overview
+     zb                                                                                      ubuse
+     rc  ╭────────────────────────────────────────────────────────────────────────────────╮
+         │   Settings / Timeline                                                          │
+   名称  │  ▎ Detail  ·  Base view                                                        │
+   ────  │ ▸ Preset    Text   Quiet  [Compact]  Detailed   All                            │
+   内存  │     Group and fold steps                                                       │
+         │   Advanced  +                                                                  │
+  ╭─ zi  │  ▎ Layout & Behavior                                                           │  ne ─╮
+  │ 1 │  │   Timeline width                 Comfort                                       │      │
+  ╰────  │   Fold long messages (>12 lines) On                                            │  ────╯
+         │   Changed files per turn         On                                            │
+         │   Code block word wrap           On                                            │
+         │   Scroll to bottom on submit     On                                            │
+         │                                                                                │
+         │                                                                                │
+         │ ←→ Change · r Reset                                                  Esc Close │
+         ╰────────────────────────────────────────────────────────────────────────────────╯
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ Message zbit…                                                                @ Files  / Commands
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ Ask  · qwen-35b · Max                                     »      — tok/s   ○ —              ↺ —

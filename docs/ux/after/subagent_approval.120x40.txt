@@ -1,0 +1,40 @@
+ ◈ zbit / workspace
+
+        ┃  你好，请总结 README 👨‍👩‍👧‍👦 and
+        ┃  https://example.com/a/very/long/path/that/never/breaks/anywhere.html
+
+           ▌ 概览 Overview
+           zbit 是一个 高性能 的 coding agent，支持 flock 与 emoji 🚀🔥 混排；URL: https://raw.githubusercontent
+           .com/lll1412/zbit/main/install.sh
+
+         名称       │ Name       │ 说明
+         ───────────┼────────────┼────────────
+         内存
+                   ╭────────────────────────────────────────────────────────────────────────────────╮
+        ╭─ zig ──  │ ? Approval Required                                                [1/2 queued]│  1 line ─╮
+        │ 1 │ con  │────────────────────────────────────────────────────────────────────────────────│          │
+        ╰────────  │  Agent:  [coder] sub-run-1                                                     │  ────────╯
+                   │  Tool:   bash                                                                  │
+                   │  Target: rm -rf ./build && zig build test --summary all -Doptimize=ReleaseSafe │
+                   │          中文参数                                                              │
+                   │                                                                                │
+                   │ ▸ [y] Allow once                                                               │
+                   │   [a] Allow for session                                                        │
+                   │   [n] Deny                                                                     │
+                   │   [d] Deny with note...                                                        │
+                   │                                                                                │
+                   │────────────────────────────────────────────────────────────────────────────────│
+                   │ ↑↓ select · Enter confirm · Esc deny                                           │
+                   ╰────────────────────────────────────────────────────────────────────────────────╯
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ Message zbit…                                                                                    @ Files  / Commands
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Ask  · qwen-35b · Max                                                         »      — tok/s   ○ —              ↺ —
