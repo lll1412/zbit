@@ -5220,16 +5220,34 @@ fn execPluginCmd(
                         printPluginErr(err_out, false, msg);
                         return serve_mod.ExitCode.runtime_error;
                     }
-                    if (!std.fs.path.isAbsolute(pl.entrypoint)) {
-                        const msg = try gpa.print("plugin '{s}' has invalid non-absolute entrypoint '{s}'.", .{ pl.name, pl.entrypoint });
-                        defer gpa.free(msg);
-                        printPluginErr(err_out, false, msg);
-                        return serve_mod.ExitCode.runtime_error;
-                    }
+                    const ep_abs = if (std.fs.path.isAbsolute(pl.entrypoint))
+                        try gpa.dupe(u8, pl.entrypoint)
+                    else blk: {
+                        var has_dotdot = false;
+                        var it = std.mem.splitScalar(u8, pl.entrypoint, '/');
+                        while (it.next()) |seg| {
+                            if (std.mem.eql(u8, seg, "..")) {
+                                has_dotdot = true;
+                                break;
+                            }
+                        }
+                        if (has_dotdot) {
+                            const msg = try gpa.print("plugin '{s}' has unsafe relative entrypoint '{s}'.", .{ pl.name, pl.entrypoint });
+                            defer gpa.free(msg);
+                            printPluginErr(err_out, false, msg);
+                            return serve_mod.ExitCode.runtime_error;
+                        }
+                        const rel = if (std.mem.startsWith(u8, pl.entrypoint, "./"))
+                            pl.entrypoint[2..]
+                        else
+                            pl.entrypoint;
+                        break :blk try std.fs.path.join(gpa, &.{ pl.dir_path, rel });
+                    };
+                    defer gpa.free(ep_abs);
 
                     var argv: std.ArrayList([]const u8) = .empty;
                     defer argv.deinit(gpa);
-                    try argv.append(gpa, pl.entrypoint);
+                    try argv.append(gpa, ep_abs);
                     try argv.appendSlice(gpa, run_args);
 
                     var child = std.process.spawn(io, .{
@@ -5239,7 +5257,7 @@ fn execPluginCmd(
                         .stdout = .inherit,
                         .stderr = .inherit,
                     }) catch |err| {
-                        const msg = try gpa.print("failed to launch '{s}' ({s}).", .{ pl.entrypoint, @errorName(err) });
+                        const msg = try gpa.print("failed to launch '{s}' ({s}).", .{ ep_abs, @errorName(err) });
                         defer gpa.free(msg);
                         printPluginErr(err_out, false, msg);
                         return serve_mod.ExitCode.runtime_error;

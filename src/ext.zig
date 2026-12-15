@@ -3428,8 +3428,10 @@ fn loadPluginDisabledSet(
                 if (item != .string or !isValidPluginName(item.string)) continue;
                 if (set.contains(item.string)) continue;
                 const k = try alloc.dupe(u8, item.string);
-                errdefer alloc.free(k);
-                try set.put(alloc, k, {});
+                set.put(alloc, k, {}) catch |err| {
+                    alloc.free(k);
+                    return err;
+                };
             }
         }
     }
@@ -3592,8 +3594,10 @@ fn collectSortedPluginDirNames(
         if (std.mem.startsWith(u8, entry.name, ".")) continue;
         if (!isValidPluginName(entry.name)) continue;
         const owned = try alloc.dupe(u8, entry.name);
-        errdefer alloc.free(owned);
-        try names.append(alloc, owned);
+        names.append(alloc, owned) catch |err| {
+            alloc.free(owned);
+            return err;
+        };
     }
 
     std.mem.sort([]u8, names.items, {}, struct {
@@ -4243,8 +4247,10 @@ fn setPluginEnabledImpl(
     } else {
         if (!disabled_set.contains(eff_name)) {
             const k = try alloc.dupe(u8, eff_name);
-            errdefer alloc.free(k);
-            try disabled_set.put(alloc, k, {});
+            disabled_set.put(alloc, k, {}) catch |err| {
+                alloc.free(k);
+                return err;
+            };
             try writePluginDisabledSet(alloc, io, canonical_plugins, &disabled_set);
         }
     }
@@ -6699,8 +6705,10 @@ fn parseTrustedMcpJsonObject(
             for (av.array.items) |item| {
                 if (item != .string) return error.InvalidConfigJson;
                 const expanded = try expandPluginDirAlloc(reg.l0, item.string, plugin_dir_opt);
-                errdefer reg.l0.free(expanded);
-                try args_owned.append(reg.l0, expanded);
+                args_owned.append(reg.l0, expanded) catch |err| {
+                    reg.l0.free(expanded);
+                    return err;
+                };
                 try args_buf.append(reg.l0, expanded);
             }
         }
