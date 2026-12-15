@@ -8029,6 +8029,122 @@ fn isMultipleOfExactInteger(val: std.json.Value, div_i: i128) bool {
     };
 }
 
+const DecimalVal = struct {
+    coeff: u128,
+    exp10: i32,
+};
+
+fn normalizeDecimalVal(coeff_in: u128, exp10_in: i32) ?DecimalVal {
+    if (coeff_in == 0) return .{ .coeff = 0, .exp10 = 0 };
+    var coeff = coeff_in;
+    var exp10 = exp10_in;
+    while (coeff % 10 == 0) {
+        coeff /= 10;
+        exp10 = std.math.add(i32, exp10, 1) catch return null;
+    }
+    if (coeff > std.math.maxInt(i128)) return null;
+    return .{ .coeff = coeff, .exp10 = exp10 };
+}
+
+fn parseDecimalString(s: []const u8) ?DecimalVal {
+    var body = s;
+    if (body.len > 0 and (body[0] == '+' or body[0] == '-')) body = body[1..];
+    if (body.len == 0) return null;
+
+    var mantissa_str = body;
+    var explicit_exp: i32 = 0;
+    if (std.mem.indexOfAny(u8, body, "eE")) |e_idx| {
+        mantissa_str = body[0..e_idx];
+        const exp_str = body[e_idx + 1 ..];
+        if (mantissa_str.len == 0 or exp_str.len == 0) return null;
+        explicit_exp = std.fmt.parseInt(i32, exp_str, 10) catch return null;
+    }
+
+    var coeff: u128 = 0;
+    var frac_digits: i32 = 0;
+    var pending_zeros: i32 = 0;
+    var seen_dot = false;
+    var seen_digit = false;
+
+    for (mantissa_str) |ch| {
+        if (ch == '.') {
+            if (seen_dot) return null;
+            seen_dot = true;
+            continue;
+        }
+        if (ch < '0' or ch > '9') return null;
+        seen_digit = true;
+        if (seen_dot) {
+            frac_digits = std.math.add(i32, frac_digits, 1) catch return null;
+        }
+        const d: u128 = ch - '0';
+        if (d == 0) {
+            if (coeff != 0) {
+                pending_zeros = std.math.add(i32, pending_zeros, 1) catch return null;
+            }
+        } else {
+            while (pending_zeros > 0) : (pending_zeros -= 1) {
+                coeff = std.math.mul(u128, coeff, 10) catch return null;
+            }
+            coeff = std.math.mul(u128, coeff, 10) catch return null;
+            coeff = std.math.add(u128, coeff, d) catch return null;
+        }
+    }
+    if (!seen_digit) return null;
+    if (coeff == 0) return .{ .coeff = 0, .exp10 = 0 };
+
+    const adj_exp = std.math.sub(i32, explicit_exp, frac_digits) catch return null;
+    const final_exp = std.math.add(i32, adj_exp, pending_zeros) catch return null;
+    return normalizeDecimalVal(coeff, final_exp);
+}
+
+fn parseJsonNumberDecimal(val: std.json.Value) ?DecimalVal {
+    return switch (val) {
+        .integer => |i| normalizeDecimalVal(@abs(i), 0),
+        .float => |f| blk: {
+            if (!std.math.isFinite(f)) break :blk null;
+            var buf: [64]u8 = undefined;
+            const s = std.fmt.bufPrint(&buf, "{e}", .{f}) catch break :blk null;
+            break :blk parseDecimalString(s);
+        },
+        .number_string => |ns| parseDecimalString(ns),
+        else => null,
+    };
+}
+
+fn mulModU128(a: u128, b: u128, m: u128) u128 {
+    if (m <= 1) return 0;
+    var x = a % m;
+    var y = b % m;
+    var res: u128 = 0;
+    while (y > 0) : (y >>= 1) {
+        if ((y & 1) == 1) res = addModU128(res, x, m);
+        x = addModU128(x, x, m);
+    }
+    return res;
+}
+
+fn pow10ModU128(exp: u64, m: u128) u128 {
+    if (m <= 1) return 0;
+    var res: u128 = 1;
+    var base: u128 = 10 % m;
+    var e = exp;
+    while (e > 0) : (e >>= 1) {
+        if ((e & 1) == 1) res = mulModU128(res, base, m);
+        base = mulModU128(base, base, m);
+    }
+    return res;
+}
+
+fn isDecimalMultipleOf(da: DecimalVal, db: DecimalVal) bool {
+    if (db.coeff == 0) return false;
+    if (da.coeff == 0) return true;
+    if (da.exp10 < db.exp10) return false;
+    const diff: u64 = @intCast(@as(i64, da.exp10) - @as(i64, db.exp10));
+    const p = pow10ModU128(diff, db.coeff);
+    return mulModU128(da.coeff % db.coeff, p, db.coeff) == 0;
+}
+
 fn jsonValuesEqualBounded(
     alloc: std.mem.Allocator,
     a: std.json.Value,
@@ -8585,6 +8701,11 @@ fn validateValueAgainstSchemaImpl(
                             }
                             const num_f = parseJsonNumberAsF64(val) orelse break :blk false;
                             break :blk @trunc(num_f) == num_f and @rem(num_f, div_f) == 0.0;
+                        }
+                        if (parseJsonNumberDecimal(val)) |da| {
+                            if (parseJsonNumberDecimal(mult_v)) |db| {
+                                break :blk isDecimalMultipleOf(da, db);
+                            }
                         }
                         const num_f = parseJsonNumberAsF64(val) orelse break :blk false;
                         const q = num_f / div_f;
@@ -12467,5 +12588,35 @@ test "BUG-05: MCP JSON Schema scalar/array/object/literal constraints and real s
         var r_e40_15 = try validateMcpToolArguments(gpa, s_mult_1e40, "{\"x\":1.5e40}", .{});
         defer r_e40_15.deinit(gpa);
         try std.testing.expect(!r_e40_15.valid);
+    }
+
+    // 10. Exact normalized decimal multipleOf for large/tiny fractional multiples
+    {
+        const s_mult01 = "{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\",\"multipleOf\":0.1}}}";
+        var r_big_ok = try validateMcpToolArguments(gpa, s_mult01, "{\"x\":1000000000000.2}", .{});
+        defer r_big_ok.deinit(gpa);
+        try std.testing.expect(r_big_ok.valid);
+
+        var r_big_bad = try validateMcpToolArguments(gpa, s_mult01, "{\"x\":1000000000000.25}", .{});
+        defer r_big_bad.deinit(gpa);
+        try std.testing.expect(!r_big_bad.valid);
+
+        const s_mult_tiny = "{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\",\"multipleOf\":0.00005}}}";
+        var r_tiny_ok = try validateMcpToolArguments(gpa, s_mult_tiny, "{\"x\":0.0001}", .{});
+        defer r_tiny_ok.deinit(gpa);
+        try std.testing.expect(r_tiny_ok.valid);
+
+        var r_tiny_bad = try validateMcpToolArguments(gpa, s_mult_tiny, "{\"x\":0.00012}", .{});
+        defer r_tiny_bad.deinit(gpa);
+        try std.testing.expect(!r_tiny_bad.valid);
+
+        const s_mult_sub = "{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\",\"multipleOf\":1e-300}}}";
+        var r_sub_ok = try validateMcpToolArguments(gpa, s_mult_sub, "{\"x\":2e-300}", .{});
+        defer r_sub_ok.deinit(gpa);
+        try std.testing.expect(r_sub_ok.valid);
+
+        var r_sub_bad = try validateMcpToolArguments(gpa, s_mult_sub, "{\"x\":1.5e-300}", .{});
+        defer r_sub_bad.deinit(gpa);
+        try std.testing.expect(!r_sub_bad.valid);
     }
 }
