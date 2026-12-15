@@ -8364,3 +8364,224 @@ test "W7 D-2: unknown_ops hydrates host_op_id and /reconcile sends host_op_id" {
     try std.testing.expect(std.mem.indexOf(u8, leg_req, "\"call_id\":\"call_legacy\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, leg_req, "\"host_op_id\"") == null);
 }
+
+fn issue60CustomDiffPreviewJson(
+    alloc: std.mem.Allocator,
+    truncated: bool,
+    hunk_counts: []const usize,
+) ![]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(alloc);
+    var total: usize = 0;
+    for (hunk_counts) |c| total += c;
+
+    const header = try alloc.print(
+        "{{\"kind\":\"diff\",\"path\":\"src/focus_issue60.zig\",\"new_file\":false,\"added\":{d},\"removed\":0,\"truncated\":{s},\"hunks\":[",
+        .{ total, if (truncated) "true" else "false" },
+    );
+    defer alloc.free(header);
+    try buf.appendSlice(alloc, header);
+
+    var line_no: usize = 1;
+    for (hunk_counts, 0..) |count, hi| {
+        if (hi > 0) try buf.append(alloc, ',');
+        const start: usize = hi * 20 + 1;
+        const hunk_hdr = try alloc.print(
+            "{{\"old_start\":{d},\"old_lines\":0,\"new_start\":{d},\"new_lines\":{d},\"lines\":[",
+            .{ start, start, count },
+        );
+        defer alloc.free(hunk_hdr);
+        try buf.appendSlice(alloc, hunk_hdr);
+        for (0..count) |li| {
+            if (li > 0) try buf.append(alloc, ',');
+            const item = try alloc.print(
+                "{{\"op\":\"+\",\"text\":\"const row_{d} = {d};\"}}",
+                .{ line_no, line_no },
+            );
+            defer alloc.free(item);
+            try buf.appendSlice(alloc, item);
+            line_no += 1;
+        }
+        try buf.appendSlice(alloc, "]}");
+    }
+    try buf.appendSlice(alloc, "]}");
+    return buf.toOwnedSlice(alloc);
+}
+
+fn issue60DiffPreviewJson(alloc: std.mem.Allocator, line_count: usize) ![]u8 {
+    return issue60CustomDiffPreviewJson(alloc, false, &.{line_count});
+}
+
+fn expectIssue60ApprovalRendered(
+    gpa: std.mem.Allocator,
+    h: *TestRenderHarness,
+    approval_id: u64,
+    line_count: usize,
+    expect_more: bool,
+) !void {
+    const ap = h.state.pending_approval orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(approval_id, ap.approval_id);
+    try std.testing.expectEqual(@as(?u64, approval_id), h.state.presented_approval_id);
+    try std.testing.expectEqual(state_mod.ModalSubmitState.pending, ap.submit_state);
+
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "[y] 仅允许一次")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "[a] 本次会话允许")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "[n] 拒绝")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "src/focus_issue60.zig")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "const row_1 = 1;")) != null);
+
+    if (expect_more) {
+        try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "more lines")) != null);
+        const omitted_line = try gpa.print("const row_{d} = {d};", .{ line_count, line_count });
+        defer gpa.free(omitted_line);
+        try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, omitted_line));
+    }
+}
+
+test "issue #60: focus_layout 87x31 single-hunk diff approval at 13, 14, 15, and 22 lines (home)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    for ([_]usize{ 13, 14, 15, 22 }) |line_count| {
+        var h = try TestRenderHarness.init(gpa, io, 87, 31);
+        defer h.deinit();
+        h.state.focus_layout = true;
+
+        const preview_json = try issue60DiffPreviewJson(gpa, line_count);
+        defer gpa.free(preview_json);
+        const approval_id: u64 = 600 + line_count;
+        const ev = try approvalEvent(gpa, approval_id, "edit", preview_json);
+        defer gpa.free(ev);
+        try handleRpcEvent(gpa, &h.state, &h.client, ev);
+
+        try h.render();
+        try expectIssue60ApprovalRendered(gpa, &h, approval_id, line_count, line_count >= 14);
+    }
+}
+
+test "issue #60: focus_layout 87x31 active session approval diff at 13, 14, 15, and 22 lines" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. Active session timeline (top_hdr_rows = 1) via approval_required event
+    for ([_]usize{ 13, 14, 15, 22 }) |line_count| {
+        var h = try TestRenderHarness.init(gpa, io, 87, 31);
+        defer h.deinit();
+        h.state.focus_layout = true;
+        try h.state.md.appendUserMessage(gpa, "Update src/focus_issue60.zig");
+        try h.state.md.feedText(gpa, "Applying the requested change now.");
+        try h.state.md.flushPending(gpa);
+
+        const preview_json = try issue60DiffPreviewJson(gpa, line_count);
+        defer gpa.free(preview_json);
+        const approval_id: u64 = 700 + line_count;
+        const ev = try approvalEvent(gpa, approval_id, "edit", preview_json);
+        defer gpa.free(ev);
+        try handleRpcEvent(gpa, &h.state, &h.client, ev);
+
+        try h.render();
+        try expectIssue60ApprovalRendered(gpa, &h, approval_id, line_count, true);
+    }
+
+    // 2. Active session timeline + reason + multi-line args_summary via session/subscribe
+    const sha_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    for ([_]usize{ 13, 14, 15, 22 }) |line_count| {
+        var h = try TestRenderHarness.init(gpa, io, 87, 31);
+        defer h.deinit();
+        h.state.focus_layout = true;
+        try h.state.md.appendUserMessage(gpa, "Update src/focus_issue60.zig");
+        try h.state.md.feedText(gpa, "Applying the requested change now.");
+        try h.state.md.flushPending(gpa);
+
+        const fds = try createTestSocketPair();
+        const server_file: std.Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = true } };
+        defer server_file.close(io);
+        h.client = serve.Client.connectFd(gpa, io, fds[1]);
+        defer h.client.deinit();
+
+        h.state.req_session_subscribe = try h.client.request("session/subscribe", "{\"from_seq\":0}");
+        const sub_id = h.state.req_session_subscribe.?;
+        var rbuf: [4096]u8 = undefined;
+        _ = drainTestSocket(fds[0], &rbuf);
+
+        const preview_json = try issue60DiffPreviewJson(gpa, line_count);
+        defer gpa.free(preview_json);
+        const approval_id: u64 = 800 + line_count;
+        const sub_resp = try gpa.print(
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"sub_id\":1,\"snapshot_at_seq\":5,\"core_seq\":5,\"state\":\"live\",\"pending_approvals\":[{{\"branch_generation\":3,\"generation\":3,\"approval_id\":{d},\"is_escalation\":false,\"args_sha256\":\"{s}\",\"tool_name\":\"edit\",\"args_summary\":\"src/focus_issue60.zig\\napply patch\",\"reason\":\"outside workspace\",\"preview\":{s}}}]}}}}",
+            .{ sub_id, approval_id, sha_hex, preview_json },
+        );
+        defer gpa.free(sub_resp);
+        try handleRpcEvent(gpa, &h.state, &h.client, sub_resp);
+
+        try h.render();
+        try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "outside workspace")) != null);
+        try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "apply patch")) != null);
+        try expectIssue60ApprovalRendered(gpa, &h, approval_id, line_count, true);
+    }
+}
+
+test "issue #60: focus_layout 87x31 13 diff lines with truncated=true or 2 hunks (unified_rows == 14)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. Home (top_hdr_rows = 0): 13 lines + truncated=true => unified_rows == 14
+    {
+        var h = try TestRenderHarness.init(gpa, io, 87, 31);
+        defer h.deinit();
+        h.state.focus_layout = true;
+
+        const preview_json = try issue60CustomDiffPreviewJson(gpa, true, &.{13});
+        defer gpa.free(preview_json);
+        const ev = try approvalEvent(gpa, 901, "edit", preview_json);
+        defer gpa.free(ev);
+        try handleRpcEvent(gpa, &h.state, &h.client, ev);
+
+        try h.render();
+        try expectIssue60ApprovalRendered(gpa, &h, 901, 13, false);
+        try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "const row_13 = 13;")) != null);
+        try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "… diff truncated")) != null);
+    }
+
+    // 2. Home (top_hdr_rows = 0): 2 hunks totaling 13 lines (6 + 7) => unified_rows == 14
+    {
+        var h = try TestRenderHarness.init(gpa, io, 87, 31);
+        defer h.deinit();
+        h.state.focus_layout = true;
+
+        const preview_json = try issue60CustomDiffPreviewJson(gpa, false, &.{ 6, 7 });
+        defer gpa.free(preview_json);
+        const ev = try approvalEvent(gpa, 902, "edit", preview_json);
+        defer gpa.free(ev);
+        try handleRpcEvent(gpa, &h.state, &h.client, ev);
+
+        try h.render();
+        try expectIssue60ApprovalRendered(gpa, &h, 902, 13, true);
+        try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "@@ -21")) != null);
+    }
+
+    // 3. Active session (top_hdr_rows = 1): truncated=true and 2-hunk 13-line diffs => unified_rows == 14
+    for ([_]struct { id: u64, truncated: bool, hunks: []const usize }{
+        .{ .id = 903, .truncated = true, .hunks = &.{13} },
+        .{ .id = 904, .truncated = false, .hunks = &.{ 6, 7 } },
+    }) |case| {
+        var h = try TestRenderHarness.init(gpa, io, 87, 31);
+        defer h.deinit();
+        h.state.focus_layout = true;
+        try h.state.md.appendUserMessage(gpa, "Update src/focus_issue60.zig");
+        try h.state.md.feedText(gpa, "Applying the requested change now.");
+        try h.state.md.flushPending(gpa);
+
+        const preview_json = try issue60CustomDiffPreviewJson(gpa, case.truncated, case.hunks);
+        defer gpa.free(preview_json);
+        const ev = try approvalEvent(gpa, case.id, "edit", preview_json);
+        defer gpa.free(ev);
+        try handleRpcEvent(gpa, &h.state, &h.client, ev);
+
+        try h.render();
+        try expectIssue60ApprovalRendered(gpa, &h, case.id, 13, true);
+        if (case.hunks.len > 1) {
+            try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "@@ -21")) != null);
+        }
+    }
+}

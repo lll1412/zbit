@@ -4010,8 +4010,8 @@ pub fn renderApprovalPanel(
         if (!focus or !b.is_diff) break :size b.rows + 2;
         const d = preview.?.diff;
         var unified_rows = (d.hunks.len -| 1) + @as(usize, @intFromBool(d.truncated));
-        for (d.hunks) |hunk| unified_rows += hunk.lines.len;
-        break :size 2 + @min(unified_rows, 15);
+        for (d.hunks) |hunk| unified_rows +|= hunk.lines.len;
+        break :size 2 + @as(usize, @min(unified_rows, 15));
     } else 0;
     const desired_h: usize = base_h + preview_h;
     const ph: u16 = @intCast(@min(desired_h, avail_h));
@@ -4112,7 +4112,7 @@ pub fn renderApprovalPanel(
         const pvw_hdr = pw.child(.{ .x_off = 0, .y_off = 0, .width = pw.width, .height = 1 });
         pvw_hdr.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = .{ .fg = tokens.fg_primary, .bg = hdr_bg } });
         try renderApprovalPreviewHeader(lang == .zh, fa, pvw_hdr, tokens, b, hdr_bg);
-        drawApprovalPreviewBody(pw.child(.{ .y_off = 1 }), tokens, b, 0, 0);
+        if (b.rows > 0) drawApprovalPreviewBody(pw.child(.{ .y_off = 1 }), tokens, b, 0, 0);
         cur_row += @intCast(1 + b.rows);
     }
 
