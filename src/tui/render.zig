@@ -2148,7 +2148,6 @@ fn renderReconcile(fa: std.mem.Allocator, win: vaxis.Window, state: *TuiAppState
     const warning: vaxis.Style = .{ .fg = tokens.warn, .bg = tokens.bg_card, .bold = true };
     const normal = tokens.cardStyle();
     const clean_id = try theme.sanitizeTerminalText(fa, id);
-    state.reconcile_review.?.presented = r.confirming and win.height >= 6 and win.width >= 20;
 
     try drawField(fa, win, 1, 1, win.width, try fa.print("{d}/{d}  {s}", .{ r.index + 1, calls.len, clean_id }), normal);
     var action = lang.text("No action details. Check external state first.", "无操作详情，请先核实实际执行结果");
@@ -2162,18 +2161,45 @@ fn renderReconcile(fa: std.mem.Allocator, win: vaxis.Window, state: *TuiAppState
     const list_reserve: usize = if (!r.confirming and calls.len > 1 and body_end > 8) @min(calls.len, 2) + 1 else 0;
     const copy_limit: usize = body_end -| list_reserve;
     const wrap_w: usize = @max(@as(usize, 1), win.width -| 2);
-    const entries = [_]struct { text: []const u8, style: vaxis.Style }{
-        .{ .text = action, .style = normal },
-        .{ .text = if (r.confirming) lang.text("Verified the outcome? y to record", "已核实结果？按 y 记录") else lang.text("Check the result before confirming", "请先检查文件或外部系统的实际状态"), .style = warning },
-        .{ .text = lang.text("Records the result without rerunning the tool.", "确认会移除此待核对项，不会重试工具。"), .style = normal },
-        .{ .text = lang.text("Writes resume once all calls are verified.", "全部核对后将解除写入限制。"), .style = normal },
-    };
+    const action_lines = try keepClosingPunctuationOffLineStart(fa, try wrapTextToWidth(fa, action, wrap_w));
+    const warn_text = if (r.confirming)
+        lang.text("Verified the outcome? y to record", "已核实结果？按 y 记录")
+    else
+        lang.text("Check the result before confirming", "请先检查文件或外部系统的实际状态");
+    const warn_lines = try keepClosingPunctuationOffLineStart(fa, try wrapTextToWidth(fa, warn_text, wrap_w));
+    const exp1_lines = try keepClosingPunctuationOffLineStart(fa, try wrapTextToWidth(fa, lang.text("Records the result without rerunning the tool.", "确认会移除此待核对项，不会重试工具。"), wrap_w));
+    const exp2_lines = try keepClosingPunctuationOffLineStart(fa, try wrapTextToWidth(fa, lang.text("Writes resume once all calls are verified.", "全部核对后将解除写入限制。"), wrap_w));
+
+    const avail_rows: usize = copy_limit -| 2;
+    const note_rows: usize = if (r.note.len != 0 and avail_rows > warn_lines.len + 1) 1 else 0;
+    const text_limit: usize = copy_limit -| note_rows;
+    const trailing_rows: usize = warn_lines.len + exp1_lines.len + exp2_lines.len + note_rows;
+    const action_budget: usize = if (avail_rows == 0) 0 else @min(@as(usize, 4), @max(@as(usize, 1), avail_rows -| trailing_rows));
+    const action_count: usize = @min(action_lines.len, action_budget);
+
     var cur_y: usize = 2;
-    for (entries) |e| {
-        const lines = try keepClosingPunctuationOffLineStart(fa, try wrapTextToWidth(fa, e.text, wrap_w));
-        for (lines) |ln| {
-            if (cur_y >= copy_limit) break;
-            try drawField(fa, win, @intCast(cur_y), 1, win.width, ln, e.style);
+    for (action_lines[0..action_count], 0..) |ln, i| {
+        const row_text = if (i + 1 == action_count and action_lines.len > action_count)
+            try truncateUtf8ToWidth(fa, try fa.print("{s}…", .{ln}), wrap_w)
+        else
+            ln;
+        try drawField(fa, win, @intCast(cur_y), 1, win.width, row_text, normal);
+        cur_y += 1;
+    }
+    var warn_drawn = warn_lines.len > 0;
+    for (warn_lines) |ln| {
+        if (cur_y >= text_limit) {
+            warn_drawn = false;
+            break;
+        }
+        try drawField(fa, win, @intCast(cur_y), 1, win.width, ln, warning);
+        cur_y += 1;
+    }
+    state.reconcile_review.?.presented = r.confirming and win.height >= 6 and win.width >= 20 and warn_drawn;
+    for ([_][]const []const u8{ exp1_lines, exp2_lines }) |group| {
+        for (group) |ln| {
+            if (cur_y >= text_limit) break;
+            try drawField(fa, win, @intCast(cur_y), 1, win.width, ln, normal);
             cur_y += 1;
         }
     }

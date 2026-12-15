@@ -3413,10 +3413,12 @@ test "UX metrics: composer and status rows never move while streaming, scrollbac
     for ([_][2]u16{ .{ 40, 24 }, .{ 80, 24 }, .{ 120, 40 } }) |sz| {
         const live = try uxStream(gpa, sz[0], sz[1], false);
         const back = try uxStream(gpa, sz[0], sz[1], true);
-        std.debug.print("\nUX-STREAM {d}x{d} live: frames={d} chrome_jumps={d} full_repaints={d} rows_changed/frame={d:.1} max={d} | scrolled-back: drift={d} chrome_jumps={d} rows_changed/frame={d:.1}\n", .{
-            sz[0],                                                                                   sz[1],                 live.frames,           live.chrome_jumps, live.full_repaints,
-            @as(f64, @floatFromInt(live.rows_changed_total)) / @as(f64, @floatFromInt(live.frames)), live.max_rows_changed, back.scrollback_drift, back.chrome_jumps, @as(f64, @floatFromInt(back.rows_changed_total)) / @as(f64, @floatFromInt(back.frames)),
-        });
+        if (live.chrome_jumps != 0 or back.chrome_jumps != 0 or back.scrollback_drift != 0) {
+            std.debug.print("\nUX-STREAM {d}x{d} live: frames={d} chrome_jumps={d} full_repaints={d} rows_changed/frame={d:.1} max={d} | scrolled-back: drift={d} chrome_jumps={d} rows_changed/frame={d:.1}\n", .{
+                sz[0],                                                                                   sz[1],                 live.frames,           live.chrome_jumps, live.full_repaints,
+                @as(f64, @floatFromInt(live.rows_changed_total)) / @as(f64, @floatFromInt(live.frames)), live.max_rows_changed, back.scrollback_drift, back.chrome_jumps, @as(f64, @floatFromInt(back.rows_changed_total)) / @as(f64, @floatFromInt(back.frames)),
+            });
+        }
         try std.testing.expectEqual(@as(u32, 0), live.chrome_jumps);
         try std.testing.expectEqual(@as(u32, 0), back.chrome_jumps);
         try std.testing.expectEqual(@as(u32, 0), back.scrollback_drift);
@@ -3553,12 +3555,66 @@ test "UX metrics: key presses for key tasks" {
             try press(&h, .{ .codepoint = k.cp, .mods = k.mods });
             try h.render();
         }
-        std.debug.print("UX-KEYS {s}: {d} keys (budget {d}) done={}\n", .{ task.name, task.keys.len, task.budget, task.done(&h) });
-        try std.testing.expect(task.done(&h));
+        const ok = task.done(&h);
+        if (!ok or task.keys.len > task.budget) {
+            std.debug.print("UX-KEYS {s}: {d} keys (budget {d}) done={}\n", .{ task.name, task.keys.len, task.budget, ok });
+        }
+        try std.testing.expect(ok);
         try std.testing.expect(task.keys.len <= task.budget);
         total += task.keys.len;
     }
-    std.debug.print("UX-KEYS total={d} over {d} tasks\n", .{ total, ux_tasks.len });
+    try std.testing.expectEqual(@as(usize, 31), total);
+}
+
+test "reconcile review caps wrapped long actions and reserves rows for confirmation warnings" {
+    const gpa = std.testing.allocator;
+    var long_cmd: std.ArrayList(u8) = .empty;
+    defer long_cmd.deinit(gpa);
+    try long_cmd.appendSlice(gpa, "zig build test-all");
+    for (0..30) |_| try long_cmd.appendSlice(gpa, " --extra-long-reconcile-flag=segment-value");
+
+    for ([_]bool{ true, false }) |en| {
+        for ([_][2]u16{ .{ 40, 24 }, .{ 80, 24 }, .{ 120, 40 } }) |sz| {
+            var h = try Harness.init(gpa, std.testing.io, sz[0], sz[1]);
+            defer h.deinit();
+            uxSetLang(&h, en);
+            h.state.focus_layout = true;
+            try h.state.md.appendToolStartWithTarget(gpa, "call-long-1", "bash", long_cmd.items);
+            for ([_][]const u8{ "call-long-1", "call-next-2" }) |cid| {
+                try h.state.unknown_calls.append(gpa, try gpa.dupe(u8, cid));
+            }
+            h.state.reconcile_review = .{ .index = 0, .note = try gpa.dupe(u8, "manual-audit-note") };
+            h.state.panel.openTab(.status);
+            try h.render();
+
+            try std.testing.expect(try h.screenHas("…"));
+            try std.testing.expect(try h.screenHas(if (en) "confirming" else "实际状态"));
+            try std.testing.expect(try h.screenHas(if (en) "rerunning" else "不会重试工具"));
+            try std.testing.expect(try h.screenHas("manual-audit-note"));
+            try std.testing.expect(try h.screenHas("call-next-2"));
+            try std.testing.expect(!h.state.reconcile_review.?.presented);
+
+            try press(&h, .{ .codepoint = vaxis.Key.enter });
+            try h.render();
+            try std.testing.expect(h.state.reconcile_review.?.confirming);
+            try std.testing.expect(h.state.reconcile_review.?.presented);
+            try std.testing.expect(try h.screenHas(if (en) "y to record" else "按 y 记录"));
+            try std.testing.expect(try h.screenHas("manual-audit-note"));
+        }
+    }
+
+    // When a cramped viewport clips the multi-row confirmation prompt, `presented` stays false so `y` cannot fire blindly.
+    var cramped = try Harness.init(gpa, std.testing.io, 22, 8);
+    defer cramped.deinit();
+    uxSetLang(&cramped, true);
+    cramped.state.focus_layout = true;
+    try cramped.state.md.appendToolStartWithTarget(gpa, "call-cramped", "bash", long_cmd.items);
+    try cramped.state.unknown_calls.append(gpa, try gpa.dupe(u8, "call-cramped"));
+    cramped.state.reconcile_review = .{ .index = 0, .confirming = true, .note = try gpa.dupe(u8, "") };
+    cramped.state.panel.openTab(.status);
+    try cramped.render();
+    try std.testing.expect(!(try cramped.screenHas("record")));
+    try std.testing.expect(!cramped.state.reconcile_review.?.presented);
 }
 
 test "friendly errors: every mapped name has a short status text and a sentence, in both languages" {
