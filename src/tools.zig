@@ -9536,8 +9536,8 @@ fn reapChildTask(job: *ManagedJob) void {
     };
     job.root_exited = true;
     job.reaped = true;
-    const check_survivors = !job.pgid_killed and (comptime builtin.os.tag != .windows);
     const allow_bg = job.allow_background_descendants;
+    const check_survivors = !job.pgid_killed and !allow_bg and (comptime builtin.os.tag != .windows);
     const pgid = job.pgid;
     const start_ticks = job.start_ticks;
     const surv_check = if (check_survivors) checkSurvivingDescendants(job.io, pgid, start_ticks) else DescendantCheck.none;
@@ -14978,6 +14978,26 @@ test "hardening: H5/H6/L3/M13/M14 quiet pipe, background hard timeout, core reje
         try sched3.submitAtSlot(.{ .step_idx = 3, .tool_index = 0 }, .{ .call_id = "j_wait", .name = "job", .args_json = w_args });
         const wr = try sched3.joinAll();
         try std.testing.expect(wr[0].is_error);
+
+        // Codex PR #58 P1: background shell with detached /dev/null child completes immediately without spinning JobManager.deinit()
+        var sched4 = Scheduler.init(l2, io, &jobs, &reg, null, null);
+        const dt0 = nowMonotonicMs(io);
+        try sched4.submitAtSlot(.{ .step_idx = 4, .tool_index = 0 }, .{
+            .call_id = "b_bg_detached",
+            .name = "bash",
+            .args_json = "{\"command\":\"sleep 3 >/dev/null 2>&1 & echo BG_DETACHED\",\"background\":true,\"timeout\":0.4}",
+            .sandbox_policy = .{ .scope = .unrestricted, .enforcement = .off, .workspace_root = ws_abs },
+        });
+        const dt_r = try sched4.joinAll();
+        try std.testing.expect(!dt_r[0].is_error);
+        const dt_jid = try l2.print("job_{d}", .{jobs.next_job_id - 1});
+        var sched5 = Scheduler.init(l2, io, &jobs, &reg, null, null);
+        const dt_wargs = try std.json.Stringify.valueAlloc(l2, .{ .action = "wait", .job_id = dt_jid, .timeout_ms = 2000 }, .{});
+        try sched5.submitAtSlot(.{ .step_idx = 5, .tool_index = 0 }, .{ .call_id = "j_wait_dt", .name = "job", .args_json = dt_wargs });
+        const dt_wr = try sched5.joinAll();
+        try std.testing.expect(!dt_wr[0].is_error);
+        try std.testing.expect(std.mem.indexOf(u8, dt_wr[0].content, "BG_DETACHED") != null);
+        try std.testing.expect(nowMonotonicMs(io) - dt0 < 1_500);
     }
 }
 
