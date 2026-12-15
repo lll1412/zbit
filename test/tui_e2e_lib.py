@@ -673,13 +673,29 @@ class PtySession:
             self.screen.feed(chunk, self.write)
 
     def wait_for(self, predicate, timeout: float = 10.0, desc: str = "condition") -> None:
+        if predicate(self.screen):
+            return
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            self.drain(0.05)
-            if predicate(self.screen):
-                return
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                break
+            rlist, _, _ = select.select([self.master], [], [], min(rem, 0.02))
+            if rlist:
+                while True:
+                    try:
+                        chunk = os.read(self.master, 65536)
+                    except OSError as exc:
+                        if exc.errno in (errno.EAGAIN, errno.EIO):
+                            break
+                        raise
+                    if not chunk:
+                        break
+                    self.screen.feed(chunk, self._reply)
+                if predicate(self.screen):
+                    return
             if self.proc.poll() is not None:
-                self.drain(0.05)
+                self.drain(0.03)
                 if predicate(self.screen):
                     return
                 raise AssertionError(
@@ -787,6 +803,31 @@ class ScenarioMock:
         self.fail_status = 0  # when non-zero every chat request is answered with this HTTP status
         self.models_status = 200  # status of GET /models (provider probes)
         self.models_delay = 0.0
+        self.models_count = 3
+        self.models_gate = threading.Event()
+        self.models_gate.set()
+        self.hold_chat = False  # when True, every chat request enters _ctl_stream
+
+    def reset(self) -> None:
+        deadline = time.monotonic() + 0.3
+        while time.monotonic() < deadline and (self.active_streams > 0 or self.ctl_open > 0):
+            time.sleep(0.005)
+        while True:
+            try:
+                self.ctl.get_nowait()
+            except queue.Empty:
+                break
+        with self.lock:
+            self.chat_requests.clear()
+            self.disconnects = 0
+            self.completed = 0
+            self.ctl_requests = 0
+            self.fail_status = 0
+            self.models_status = 200
+            self.models_delay = 0.0
+            self.models_count = 3
+            self.hold_chat = False
+        self.models_gate.set()
 
     def push(self, *action) -> None:
         """Queue an action for the held-open ctl stream: ("text", s) | ("tool", name, args) | ("done",) | ("drop",)."""
@@ -811,11 +852,17 @@ class ScenarioMock:
 
             def do_GET(self) -> None:
                 if "models" in self.path:
+                    mock.models_gate.wait(timeout=3.0)
                     if mock.models_delay:
                         time.sleep(mock.models_delay)
                     if mock.models_status != 200:
                         return self._json(mock.models_status, {"error": "probe failed"})
-                    return self._json(200, {"object": "list", "data": [{"id": "mock-qwen4", "object": "model", "context_window": 131072, "max_output_tokens": 16384}]})
+                    all_models = [
+                        {"id": "mock-qwen4", "object": "model", "context_window": 131072, "max_output_tokens": 16384, "supports_vision": True},
+                        {"id": "mock-coder", "object": "model", "context_window": 131072, "max_output_tokens": 16384, "supports_vision": False},
+                        {"id": "mock-vision", "object": "model", "context_window": 131072, "max_output_tokens": 16384, "supports_vision": True},
+                    ]
+                    return self._json(200, {"object": "list", "data": all_models[: mock.models_count]})
                 self._json(404, {"error": "nf"})
 
             def do_POST(self) -> None:
@@ -846,7 +893,7 @@ class ScenarioMock:
                 with mock.lock:
                     mock.active_streams += 1
                 try:
-                    self._stream(user, last.get("role") == "tool")
+                    self._stream(user, last.get("role") == "tool", msgs)
                     with mock.lock:
                         mock.completed += 1
                 except (BrokenPipeError, ConnectionResetError, OSError):
@@ -898,9 +945,9 @@ class ScenarioMock:
                     with mock.lock:
                         mock.ctl_open -= 1
 
-            def _stream(self, user: str, after_tool: bool) -> None:
+            def _stream(self, user: str, after_tool: bool, msgs: list[dict] | None = None) -> None:
                 usage = {"prompt_tokens": 100, "completion_tokens": 10, "total_tokens": 110}
-                if "ctl" in user:
+                if mock.hold_chat or "ctl" in user:
                     return self._ctl_stream(usage)
                 if "hang" in user:
                     # Hold the connection open until the client goes away.
@@ -921,6 +968,12 @@ class ScenarioMock:
                     self._emit({"content": "reply "})
                     self.wfile.flush()
                     return  # connection closes without [DONE]
+                if "question" in user and not after_tool:
+                    self._emit({"tool_calls": [{"index": 0, "id": "call_q1", "type": "function", "function": {"name": "ask_user_question", "arguments": json.dumps({"question": "Which target?", "options": ["Alpha", "Beta"]})}}]}, "tool_calls", usage)
+                    return self._done()
+                if "diffwrite" in user and not after_tool:
+                    self._emit({"tool_calls": [{"index": 0, "id": "call_dw1", "type": "function", "function": {"name": "write", "arguments": json.dumps({"path": "fresh_diff.txt", "content": "alpha\nbeta\n"})}}]}, "tool_calls", usage)
+                    return self._done()
                 if "tool" in user and not after_tool:
                     self._emit({"tool_calls": [{"index": 0, "id": "call_1", "type": "function", "function": {"name": "bash", "arguments": json.dumps({"command": "echo TOOLRAN"})}}]}, "tool_calls", usage)
                     return self._done()
@@ -931,13 +984,27 @@ class ScenarioMock:
                 if "big" in user:
                     self._emit({"content": "\n".join(f"bigline {i:03d}" for i in range(200)) + "\nBIG_END\n"}, "stop", usage)
                     return self._done()
+                if "editprep" in user:
+                    if not after_tool:
+                        self._emit({"tool_calls": [{"index": 0, "id": "call_r", "type": "function", "function": {"name": "read", "arguments": json.dumps({"path": "a.txt"})}}]}, "tool_calls", usage)
+                        return self._done()
+                    trailing_tools = 0
+                    for m in reversed(msgs or []):
+                        if m.get("role") == "tool":
+                            trailing_tools += 1
+                        elif m.get("role") == "user":
+                            break
+                    if trailing_tools < 2:
+                        self._emit({"tool_calls": [{"index": 0, "id": "call_w", "type": "function", "function": {"name": "write", "arguments": json.dumps({"path": "a.txt", "content": "edited line 1\nedited line 2\n"})}}]}, "tool_calls", usage)
+                        return self._done()
                 tag = "TOOL_DONE" if after_tool else f"REPLY[{user.strip()[:30]}]"
-                self._emit({"content": tag + "\n"}, "stop", usage)
+                extra = "\n![Chart](chart.png)\n" if "withimg" in user else "\n"
+                self._emit({"content": tag + extra}, "stop", usage)
                 self._done()
 
         self.server = ThreadingServer(("127.0.0.1", 0), H)
         self.port = self.server.server_address[1]
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
 
     def stop(self) -> None:
         if self.server:
@@ -945,7 +1012,7 @@ class ScenarioMock:
             self.server.server_close()
 
 
-def _tiny_png(w: int = 4, h: int = 4) -> bytes:
+def _tiny_png(w: int = 16, h: int = 16) -> bytes:
     def chunk(kind: bytes, data: bytes) -> bytes:
         return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
 
@@ -954,11 +1021,39 @@ def _tiny_png(w: int = 4, h: int = 4) -> bytes:
             + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
 
 
+_TINY_PNG = _tiny_png()
+
+
+def init_clip_dir(bindir: Path) -> None:
+    bindir.mkdir(parents=True, exist_ok=True)
+    png = bindir / "clip.png"
+    png.write_bytes(_TINY_PNG)
+    wait_hold = (
+        'if [ -n "$ZBIT_HOLD_ATTACHMENT" ]; then\n'
+        '  i=0\n'
+        '  while [ -e "$ZBIT_HOLD_ATTACHMENT" ] && [ "$i" -lt 150 ]; do\n'
+        '    sleep 0.01\n'
+        '    i=$((i+1))\n'
+        '  done\n'
+        'fi\n'
+    )
+    for tool in ("wl-paste", "xclip"):
+        exe = bindir / tool
+        exe.write_text(f"#!/bin/sh\n{wait_hold}cat '{png}'\n")
+        exe.chmod(0o755)
+    real_ffmpeg = shutil.which("ffmpeg")
+    if real_ffmpeg:
+        ff = bindir / "ffmpeg"
+        ff.write_text(f"#!/bin/sh\n{wait_hold}exec '{real_ffmpeg}' \"$@\"\n")
+        ff.chmod(0o755)
+
+
 class Harness:
     """Temp HOME / config / workspace with a configured provider pointing at `ScenarioMock`."""
 
     def __init__(self, mock: ScenarioMock, theme: str = "dark", lang: str = "en_US.UTF-8",
-                 layout: str = "focus", permission: str = "", configured: bool = True) -> None:
+                 layout: str = "focus", permission: str = "", configured: bool = True,
+                 fast: bool = False, clip_dir: Path | None = None) -> None:
         self.mock = mock
         self.root = Path(tempfile.mkdtemp(prefix="zbit_e2e_"))
         self.home = self.root / "home"
@@ -967,6 +1062,8 @@ class Harness:
         for d in (self.home, self.cfg, self.ws):
             d.mkdir()
         (self.ws / "sample_notes.txt").write_text("hello notes\n", encoding="utf-8")
+        (self.ws / "a.txt").write_text("initial line\n", encoding="utf-8")
+        (self.ws / "chart.png").write_bytes(_TINY_PNG)
         env = {k: v for k, v in os.environ.items() if not k.startswith(("ZBIT_", "OPENAI_"))}
         env.update(LC_ALL=lang, HOME=str(self.home), ZBIT_CONFIG_DIR=str(self.cfg), TERM="xterm-256color", COLORTERM="truecolor")
         env.pop("NO_COLOR", None)
@@ -974,22 +1071,36 @@ class Harness:
         if layout == "classic":
             env["ZBIT_FOCUS"] = "0"
         # Fake clipboard reader so Ctrl+V yields a PNG (the TUI shells out to wl-paste / xclip).
-        bindir = self.root / "bin"
-        bindir.mkdir()
-        png = bindir / "clip.png"
-        png.write_bytes(_tiny_png())
-        for tool in ("wl-paste", "xclip"):
-            exe = bindir / tool
-            exe.write_text(f"#!/bin/sh\ncat '{png}'\n")
-            exe.chmod(0o755)
+        if clip_dir is not None:
+            bindir = clip_dir
+        else:
+            bindir = self.root / "bin"
+            init_clip_dir(bindir)
         env["PATH"] = f"{bindir}:{env.get('PATH', '')}"
-        if configured:
-            run_cli(["config", "set", "provider.base_url", f"http://127.0.0.1:{mock.port}/v1"], self.ws, env)
-            run_cli(["config", "set", "provider.api_key", "test-key"], self.ws, env)
-            run_cli(["config", "set", "model", "mock-qwen4"], self.ws, env)
-        run_cli(["config", "set", "tui.theme", theme], self.ws, env)
-        if permission:
-            run_cli(["config", "set", "permission_mode", permission], self.ws, env)
+        if fast:
+            url = f"http://127.0.0.1:{mock.port}/v1"
+            cfg_obj: dict = {"tui": {"theme": theme}}
+            if permission:
+                cfg_obj["permission_mode"] = permission
+            if configured:
+                cfg_obj["provider"] = "default"
+                cfg_obj["model"] = "mock-qwen4"
+                cfg_obj["providers"] = {
+                    "default": {"auth": "api_key", "base_url": url},
+                    "secondary": {"auth": "api_key", "base_url": url},
+                }
+                cred = self.cfg / "credentials.json"
+                cred.write_text(json.dumps({"providers": {"default": {"api_key": "test-key"}, "secondary": {"api_key": "test-key"}}}))
+                cred.chmod(0o600)
+            (self.cfg / "config.json").write_text(json.dumps(cfg_obj))
+        else:
+            if configured:
+                run_cli(["config", "set", "provider.base_url", f"http://127.0.0.1:{mock.port}/v1"], self.ws, env)
+                run_cli(["config", "set", "provider.api_key", "test-key"], self.ws, env)
+                run_cli(["config", "set", "model", "mock-qwen4"], self.ws, env)
+            run_cli(["config", "set", "tui.theme", theme], self.ws, env)
+            if permission:
+                run_cli(["config", "set", "permission_mode", permission], self.ws, env)
 
     def session(self, cols: int = 80, rows: int = 24, args: list[str] | None = None) -> PtySession:
         return PtySession(self.ws, self.env, cols=cols, rows=rows, extra_args=args)

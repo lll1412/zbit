@@ -112,6 +112,11 @@ def _title(label: str) -> Callable[[str], bool]:
 # `Diff · a.txt` bottom dock with `←→ Change` footer (focus layout).
 REVIEW = _full_rec(_all(_has(r"Diff · \S"), _has(r"←→ Change")))
 
+# `aa01287` subagent session tree switcher (`/agents`) & read-only child transcript (`child_view`) & `/reconcile`.
+AGENTS_MODAL = _full_rec(_has(r"◈ Agents(?: ·|\s)"))
+CHILD_VIEW = _full_rec(_has(r"👁 READ-ONLY"))
+RECONCILE = _full_rec(_has(r"Review unresolved calls"))
+
 # Pick-a-turn step: header `↺ Rewind` (not `· Clear all turns` / `· Turn N`), plus turn rows or loading/choose hint.
 _REWIND_TURNS_BODY = _all(
     _has(r"^\s*↺ Rewind\s*$"),
@@ -135,7 +140,7 @@ REWIND_MODE = _classic_box_rec(
 
 # focus scope step (`Rewind · Before turn N`) and its confirmation (`Confirm rewind · Before turn N`).
 REWIND_SCOPE = _full_rec(_all(_has(r"^\s*Rewind · Before turn \d+"), _not(_has(r"Confirm rewind"))))
-REWIND_CONFIRM = _full_rec(_has(r"^\s*Confirm rewind · Before turn \d+"))
+REWIND_CONFIRM = _full_rec(_has(r"^\s*(?:↺ )?Confirm rewind(?:\s| · Before turn \d+)"))
 
 # ───────────────────────────── focus: settings card ─────────────────────────────
 
@@ -145,8 +150,8 @@ F_STATUS = _focus_card_rec(
     _all(_title(r"Status"), _any(_has(r"Current session"), _has(r"Workspace"), _has(r"Esc (?:Back|Close)")))
 )
 F_TIMELINE_TITLE = _title(r"Settings / Timeline")
-F_TIMELINE = _focus_card_rec(_all(F_TIMELINE_TITLE, _not(_has(r"│ Preview"))))
-F_TIMELINE_EDIT = _focus_card_rec(_all(F_TIMELINE_TITLE, _has(r"│ Preview")))
+F_TIMELINE_EDIT = _focus_card_rec(_all(F_TIMELINE_TITLE, _has(r"Enter(?: Apply|  Esc)")))
+F_TIMELINE = _focus_card_rec(_all(F_TIMELINE_TITLE, _not(_has(r"Enter(?: Apply|  Esc)"))))
 F_PICK_MODELS = _focus_card_rec(_title(r"Settings / Model"))
 F_PROVIDERS_TITLE = _title(r"Settings / Providers")
 F_PICK_PREVIEW = _focus_card_rec(
@@ -215,6 +220,11 @@ _SETUP_CARDS: dict[str, Callable[[str], bool]] = {
 
 RECOGNIZERS: dict = {
     "review": REVIEW,
+    "agents": AGENTS_MODAL,
+    "agents_modal": AGENTS_MODAL,
+    "child_view": CHILD_VIEW,
+    "reconcile": RECONCILE,
+    "reconcile_review": RECONCILE,
     "rewind_clear": REWIND_CLEAR,
     "rewind_mode": REWIND_MODE,
     "rewind_scope": REWIND_SCOPE,

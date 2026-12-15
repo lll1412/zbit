@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 import time
@@ -23,9 +24,55 @@ import traceback
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from tui_e2e_lib import Harness, PtySession, ScenarioMock, ZBIT_BIN, resize  # noqa: E402
+from tui_e2e_lib import Harness, PtySession, ScenarioMock, ZBIT_BIN, resize, run_cli  # noqa: E402
 
 SIZES = [(80, 24), (120, 40), (40, 20)]
+
+# Task 1 baseline inventory of pre-existing `test/tui_pty_e2e.py` against the TUI FSM state graph.
+BASELINE_PTY_INVENTORY = {
+    "focus": {
+        "covered_states": [
+            "agents_modal", "at_popup", "child_view", "idle", "idle_typing", "panel_config",
+            "panel_status", "pick_models", "pick_preview", "pick_providers", "preview",
+            "prov_detail", "quit", "setup_address", "setup_checking", "setup_choice",
+            "setup_failed", "setup_key", "setup_manual", "setup_models", "setup_saving",
+            "slash_arg_popup", "slash_popup", "streaming", "welcome", "welcome_typing",
+        ],
+        "uncovered_states": [
+            "ap_list", "ap_note", "ap_submit", "ap_unseen", "block_focus", "interrupting",
+            "panel_timeline", "panel_timeline_edit", "prov_confirm", "q_list", "q_other",
+            "q_submit", "queue_edit", "queue_list", "review", "rewind_clear",
+            "rewind_confirm", "rewind_scope", "rewind_turns", "setup_name", "setup_rename",
+            "streaming_typing",
+        ],
+        "approx_transitions_exercised": 84,
+    },
+    "classic": {
+        "covered_states": [
+            "ap_list", "ap_unseen", "idle", "idle_typing", "panel_config", "quit",
+            "rewind_mode", "rewind_turns", "slash_arg_popup", "slash_popup", "streaming",
+            "welcome", "welcome_typing",
+        ],
+        "uncovered_states": [
+            "ap_note", "ap_submit", "block_focus", "interrupting", "panel_context",
+            "panel_help", "panel_jobs", "panel_status", "panel_timeline", "pick_plain",
+            "pick_preview", "preview", "q_list", "q_other", "q_submit", "queue_list",
+            "review", "rewind_clear", "setup_address", "setup_checking", "setup_choice",
+            "setup_failed", "setup_key", "setup_manual", "setup_models", "streaming_typing",
+        ],
+        "approx_transitions_exercised": 34,
+    },
+    "uncovered_behaviours_added_in_scenarios": [
+        "Esc and single-Ctrl+C streaming cancellation + hanging stream abort",
+        "Running follow-up queue + queue return on interrupt/failure",
+        "Resize storms during live SSE streaming and across 40-col narrow PTY",
+        "Large (300-line) and in-flight bracketed paste without premature submit",
+        "Mid-stream upstream TCP drop and HTTP 500 error recovery",
+        "Approval deny (Esc) and deny-with-note (d + free-text note)",
+        "ask_user_question modal + custom 'Other...' free-text answer",
+        "Ctrl+D live diff review dock across 80x24 / 120x40 / 40x20",
+    ],
+}
 
 ESC = b"\x1b"
 CTRL_C = b"\x03"
@@ -287,6 +334,47 @@ def sc_tool_deny(h: Harness, mock: ScenarioMock, cols: int, rows: int) -> None:
         assert_alive(p)
 
 
+def sc_tool_deny_note(h: Harness, mock: ScenarioMock, cols: int, rows: int) -> None:
+    with h.session(cols, rows) as p:
+        wait_ready(p)
+        send(p, "use tool note")
+        see(p, "Approval Required")
+        p.write(b"d")
+        see(p, "Note:")
+        p.write(b"use safe path instead\r")
+        not_see(p, "Approval Required")
+        wait_idle(p, timeout=20.0)
+        assert_alive(p)
+
+
+def sc_question_other(h: Harness, mock: ScenarioMock, cols: int, rows: int) -> None:
+    with h.session(cols, rows) as p:
+        wait_ready(p)
+        send(p, "ask question please")
+        see(p, "Question")
+        see(p, "Alpha")
+        p.write(UP + b"\r")  # wrap to `Other...` and open custom text input
+        see(p, "Other:")
+        p.write(b"custom choice\r")
+        see(p, "TOOL_DONE")
+        wait_idle(p)
+        assert_alive(p)
+
+
+def sc_diff_review(h: Harness, mock: ScenarioMock, cols: int, rows: int) -> None:
+    run_cli(["config", "set", "permission_mode", "auto"], h.ws, h.env)
+    with h.session(cols, rows) as p:
+        wait_ready(p)
+        send(p, "run diffwrite")
+        see(p, "TOOL_DONE")
+        wait_idle(p)
+        p.write(b"\x04")  # Ctrl+D opens diff review dock
+        see(p, "Diff ·")
+        p.write(ESC)
+        not_see(p, "Diff ·")
+        assert_alive(p)
+
+
 def sc_overlays(h: Harness, mock: ScenarioMock, cols: int, rows: int) -> None:
     with h.session(cols, rows) as p:
         wait_ready(p)
@@ -350,8 +438,8 @@ SCENARIOS = [
     sc_startup_idle, sc_send_reply, sc_cancel_esc, sc_cancel_ctrl_c, sc_cancel_hang,
     sc_queue_while_running, sc_resize_storm_idle, sc_resize_during_stream,
     sc_paste_multiline, sc_paste_large, sc_paste_while_running, sc_upstream_drop, sc_http_error,
-    sc_tool_approve, sc_tool_deny, sc_overlays, sc_scroll_big, sc_thinking,
-    sc_double_ctrl_c_exit, sc_unicode_input,
+    sc_tool_approve, sc_tool_deny, sc_tool_deny_note, sc_question_other, sc_diff_review,
+    sc_overlays, sc_scroll_big, sc_thinking, sc_double_ctrl_c_exit, sc_unicode_input,
 ]
 
 
@@ -361,7 +449,7 @@ SCENARIOS = [
 def run_case(fn, cols: int, rows: int) -> dict:
     mock = ScenarioMock()
     mock.start()
-    h = Harness(mock)
+    h = Harness(mock, fast=True)
     t0 = time.monotonic()
     res = {"name": fn.__name__, "size": f"{cols}x{rows}", "ok": True, "error": ""}
     try:
@@ -386,49 +474,91 @@ def parse_sizes(spec: str) -> list[tuple[int, int]]:
 
 
 def main() -> int:
+    def_jobs = min(16, max(4, (os.cpu_count() or 4) // 2))
     ap = argparse.ArgumentParser()
     ap.add_argument("--only", default="")
     ap.add_argument("--sizes", default="")
     ap.add_argument("--report", default="")
-    ap.add_argument("-j", "--jobs", type=int, default=4, help="parallel scenario processes")
+    ap.add_argument("-j", "--jobs", type=int, default=def_jobs, help="parallel worker processes")
     ap.add_argument("--no-fsm", action="store_true")
+    ap.add_argument("--no-scenarios", action="store_true")
+    ap.add_argument("--verbose-fsm", action="store_true")
+    ap.add_argument("--inventory", action="store_true", help="print Task 1 baseline PTY coverage inventory and exit")
     ap.add_argument("--fsm", default="")
     args = ap.parse_args()
+    if args.inventory:
+        print(json.dumps(BASELINE_PTY_INVENTORY, indent=2))
+        return 0
     assert ZBIT_BIN.exists(), f"Missing binary {ZBIT_BIN}; run zig build first"
     sizes = parse_sizes(args.sizes) if args.sizes else SIZES
 
     t_all = time.monotonic()
     results: list[dict] = []
-    cases = [(fn.__name__, c, r) for fn in SCENARIOS if not args.only or args.only in fn.__name__
-             for c, r in sizes]
+    cases = (
+        []
+        if args.no_scenarios
+        else [(fn.__name__, c, r) for fn in SCENARIOS if not args.only or args.only in fn.__name__ for c, r in sizes]
+    )
 
     def show(r: dict) -> None:
-        print(f"{'PASS' if r['ok'] else 'FAIL'} {r['name']:28s} {r['size']:>7s} {r['secs']:6.2f}s"
-              + ("" if r["ok"] else "\n    " + r["error"].replace("\n", "\n    ")), flush=True)
+        print(
+            f"{'PASS' if r['ok'] else 'FAIL'} {r['name']:28s} {r['size']:>7s} {r['secs']:6.2f}s"
+            + ("" if r["ok"] else "\n    " + r["error"].replace("\n", "\n    ")),
+            flush=True,
+        )
 
-    if args.jobs > 1:
-        from concurrent.futures import ProcessPoolExecutor
+    if cases:
+        if args.jobs > 1:
+            from concurrent.futures import ProcessPoolExecutor
 
-        with ProcessPoolExecutor(max_workers=args.jobs) as pool:
-            for r in pool.map(run_named, cases):
+            with ProcessPoolExecutor(max_workers=args.jobs) as pool:
+                for r in pool.map(run_named, cases):
+                    results.append(r)
+                    show(r)
+        else:
+            for case in cases:
+                r = run_named(case)
                 results.append(r)
                 show(r)
-    else:
-        for case in cases:
-            r = run_named(case)
-            results.append(r)
-            show(r)
+
+    sc_total = len(results)
+    sc_failed = sum(not r["ok"] for r in results)
 
     fsm_report = None
     if not args.no_fsm:
         import tui_fsm_cover  # noqa: E402
 
-        fsm_report = tui_fsm_cover.run(args.fsm or None, sizes, args.only, results)
+        fsm_report = tui_fsm_cover.run(
+            args.fsm or None,
+            sizes,
+            args.only,
+            results,
+            jobs=max(args.jobs, tui_fsm_cover.default_jobs()),
+            quiet_pass=not args.verbose_fsm,
+        )
+        if fsm_report:
+            for lay in ("focus", "classic"):
+                if lay not in fsm_report:
+                    continue
+                d = fsm_report[lay]
+                print(
+                    f"fsm[{lay:7s}]: states {d['states_covered']}/{d['states_total']} ({d['state_coverage_pct']}%) | "
+                    f"transitions {d['pass']}/{d['transitions_testable']} testable ({d['transition_coverage_of_testable_pct']}%, "
+                    f"skip={d['skip']}, fail={d['fail']})",
+                    flush=True,
+                )
 
     failed = [r for r in results if not r["ok"]]
     total = time.monotonic() - t_all
-    summary = {"cases": len(results), "failed": len(failed), "wall_secs": round(total, 1), "fsm": fsm_report}
-    print(f"\nscenarios: {len(results) - len(failed)}/{len(results)} passed in {total:.1f}s")
+    summary = {
+        "baseline_inventory": BASELINE_PTY_INVENTORY,
+        "scenarios": {"cases": sc_total, "failed": sc_failed},
+        "cases": len(results),
+        "failed": len(failed),
+        "wall_secs": round(total, 1),
+        "fsm": fsm_report,
+    }
+    print(f"\nsuite: scenarios {sc_total - sc_failed}/{sc_total} passed; total failed={len(failed)} in {total:.1f}s")
     if args.report:
         Path(args.report).write_text(json.dumps({"summary": summary, "results": results}, indent=2))
     if failed:
