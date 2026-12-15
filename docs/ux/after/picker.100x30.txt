@@ -1,0 +1,30 @@
+ ◈ zbit / workspace
+
+  ┃  你好，请总结 README 👨‍👩‍👧‍👦 and
+  ┃  https://example.com/a/very/long/path/that/never/breaks/anywhere.html
+
+     ▌ 概览 Overview
+     zb                                                                                      ubuse
+     rc  ╭────────────────────────────────────────────────────────────────────────────────╮
+         │   Settings / Model                                                             │
+   名称  │     All                Find a model or provider                                │
+   ────  │   No models · Ctrl+R Refresh                                                   │
+   内存  │                                                                                │
+         │                                                                                │
+  ╭─ zi  │                                                                                │  ne ─╮
+  │ 1 │  │                                                                                │      │
+  ╰────  │                                                                                │  ────╯
+         │                                                                                │
+         │                                                                                │
+         │                                                                                │
+         │                                                                                │
+         │                                                                                │
+         │ * Star  Ctrl+F Filter  Ctrl+R Sync                    Enter Apply   Esc Cancel │
+         ╰────────────────────────────────────────────────────────────────────────────────╯
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ Message zbit…                                                                         / Commands
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ Ask  · qwen-35b · Max                                     »      — tok/s   ○ —              ↺ —
