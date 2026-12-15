@@ -6040,14 +6040,48 @@ test "W6 D-3 & BUG-02: ext/reload returns -32011 during pending approval and ses
     const io = std.testing.io;
     const gpa = std.testing.allocator;
 
-    // 1. ext/reload during pending approval maps SessionBusy to -32011
+    // 1. ext/reload during pending approval and session/compact during active child work map SessionBusy to -32011
     {
+        const hold_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        var hold_srv = try hold_addr.listen(io, .{ .reuse_address = true });
+        defer hold_srv.deinit(io);
+        const hold_url = try gpa.print("http://127.0.0.1:{d}/v1", .{hold_srv.socket.address.getPort()});
+        defer gpa.free(hold_url);
+
+        const GatedBusyMock = struct {
+            io: std.Io,
+            server: std.Io.net.Server,
+            accepted: std.atomic.Value(bool) = .init(false),
+            stop: std.atomic.Value(bool) = .init(false),
+
+            fn serveTask(self: *@This()) void {
+                self.serve() catch {};
+            }
+
+            fn serve(self: *@This()) !void {
+                const stream = try self.server.accept(self.io);
+                defer stream.close(self.io);
+                self.accepted.store(true, .release);
+                var waited: u32 = 0;
+                while (!self.stop.load(.acquire) and waited < 2000) : (waited += 5) {
+                    try self.io.sleep(.fromMilliseconds(5), .awake);
+                }
+            }
+        };
+        var busy_mock: GatedBusyMock = .{ .io = io, .server = hold_srv };
+        var busy_grp: std.Io.Group = .init;
+        try busy_grp.concurrent(io, GatedBusyMock.serveTask, .{&busy_mock});
+        defer {
+            busy_mock.stop.store(true, .release);
+            busy_grp.cancel(io);
+        }
+
         const allocs = mem_mod.Allocators.init(gpa);
         var ext = try agent.ExtManager.load(gpa, io, ".zig-cache", .{});
         defer ext.deinit();
         var reg = try agent.Registry.init(gpa, false);
         defer reg.deinit();
-        const sess = try agent.Session.create(&allocs, io, .{}, &ext, &reg);
+        const sess = try agent.Session.create(&allocs, io, .{ .endpoint_url = hold_url }, &ext, &reg);
         defer sess.deinit();
 
         sess.interact_mutex.lockUncancelable(io);
@@ -6069,10 +6103,17 @@ test "W6 D-3 & BUG-02: ext/reload returns -32011 during pending approval and ses
 
         var sp = try sess.spawn(gpa, .{ .objective = "busy child", .role = "explore", .mode = .background });
         defer sp.deinit(gpa);
+        var acc_ms: u32 = 0;
+        while (!busy_mock.accepted.load(.acquire) and acc_ms < 1000) : (acc_ms += 2) {
+            try io.sleep(.fromMilliseconds(2), .awake);
+        }
+        try std.testing.expect(busy_mock.accepted.load(.acquire));
+
         const cmp_busy = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/compact\",\"params\":{}}");
         defer gpa.free(cmp_busy.response_json);
         try std.testing.expect(std.mem.indexOf(u8, cmp_busy.response_json, "-32011") != null);
         _ = sess.cancelChildSession(sp.child_session_id);
+        busy_mock.stop.store(true, .release);
         const wait_ids = [_][]const u8{sp.child_session_id};
         if (try sess.waitAny(gpa, &wait_ids, null)) |*c| {
             var cm = c.*;
