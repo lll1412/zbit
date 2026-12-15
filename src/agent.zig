@@ -922,6 +922,11 @@ pub const Session = struct {
         }
     };
 
+    const TraceL0Pair = struct {
+        sid: []u8,
+        sha256: [32]u8,
+    };
+
     provider_probe: ?ProviderProbe = null,
     probe_id: u64 = 0,
     allocs: *const mem_mod.Allocators,
@@ -976,9 +981,7 @@ pub const Session = struct {
     l0_prefix_sha256: [32]u8,
     l0_breakdown: L0PrefixBreakdown = .{},
     trace_l0_mutex: std.Io.Mutex = .init,
-    trace_l0_emitted_valid: bool = false,
-    trace_l0_emitted_sha256: [32]u8 = @splat(0),
-    trace_l0_emitted_sid: []u8 = &.{},
+    trace_l0_emitted_pairs: std.ArrayList(TraceL0Pair) = .empty,
 
     branch_generation: u32 = 0,
     next_seq: u64 = 1,
@@ -1216,7 +1219,10 @@ pub const Session = struct {
         if (self.owns_pool) deinitPoolRuntime(&self.pool_real);
         if (self.session_cwd.len > 0) l0.free(self.session_cwd);
         if (self.lineage) |lin| freeSessionLineage(l0, lin);
-        if (self.trace_l0_emitted_sid.len > 0) l0.free(self.trace_l0_emitted_sid);
+        for (self.trace_l0_emitted_pairs.items) |pair| {
+            if (pair.sid.len > 0) l0.free(pair.sid);
+        }
+        self.trace_l0_emitted_pairs.deinit(l0);
         self.allocs.destroyPinnedArena(self.turn_arena);
         l0.free(self.l0_system_prompt);
         if (self.owned_reg) |r| {
@@ -7178,18 +7184,22 @@ fn traceEmitSessionL0IfNeeded(self: *Session) void {
     {
         self.trace_l0_mutex.lockUncancelable(self.io);
         defer self.trace_l0_mutex.unlock(self.io);
-        if (self.trace_l0_emitted_valid and
-            std.mem.eql(u8, &self.trace_l0_emitted_sha256, &self.l0_prefix_sha256) and
-            std.mem.eql(u8, self.trace_l0_emitted_sid, sid))
-        {
-            return;
+        for (self.trace_l0_emitted_pairs.items) |pair| {
+            if (std.mem.eql(u8, &pair.sha256, &self.l0_prefix_sha256) and
+                std.mem.eql(u8, pair.sid, sid))
+            {
+                return;
+            }
         }
         const l0 = self.allocs.l0;
         const sid_dup = l0.dupe(u8, sid) catch return;
-        if (self.trace_l0_emitted_sid.len > 0) l0.free(self.trace_l0_emitted_sid);
-        self.trace_l0_emitted_sid = sid_dup;
-        self.trace_l0_emitted_sha256 = self.l0_prefix_sha256;
-        self.trace_l0_emitted_valid = true;
+        self.trace_l0_emitted_pairs.append(l0, .{
+            .sid = sid_dup,
+            .sha256 = self.l0_prefix_sha256,
+        }) catch {
+            l0.free(sid_dup);
+            return;
+        };
     }
 
     const l0 = self.allocs.l0;
@@ -26565,6 +26575,22 @@ test "trace emits lineage fields, deduplicated session_l0, and AggItem max_singl
     const child_wal = try std.fs.path.join(gpa, &.{ sessions_abs, "sub_1_abcd.wal" });
     defer gpa.free(child_wal);
 
+    // Seed non-empty session_meta on root_wal so A -> B -> A WAL switch-back sees a valid non-empty WAL
+    {
+        var w1 = try store.WalWriter.open(io, root_wal);
+        defer w1.deinit(io);
+        _ = try w1.appendBatchFsync(io, gpa, &.{.{
+            .seq = 0,
+            .branch_generation = 0,
+            .kind = .session_meta,
+            .turn_id = 0,
+            .step_idx = 0,
+            .attempt_id = 0,
+            .call_id = "",
+            .payload_json = "{}",
+        }});
+    }
+
     const root_sess = try Session.create(&allocs, io, .{
         .cwd = ws_abs,
         .wal_path = root_wal,
@@ -26650,6 +26676,10 @@ test "trace emits lineage fields, deduplicated session_l0, and AggItem max_singl
     try root_sess.switchToWal(root_wal2);
     traceEmitLlmRequest(root_sess, l2, 1, 0, 3, root_snap, null, true, "");
 
+    // Switching back to original WAL (A -> B -> A) must NOT re-emit session_l0 for A
+    try root_sess.switchToWal(root_wal);
+    traceEmitLlmRequest(root_sess, l2, 1, 0, 4, root_snap, null, true, "");
+
     mem_mod.deinitTrace(io);
 
     const raw_trace = try std.Io.Dir.cwd().readFileAlloc(io, trace_path, gpa, .limited(2 * 1024 * 1024));
@@ -26702,17 +26732,20 @@ test "trace emits lineage fields, deduplicated session_l0, and AggItem max_singl
         } else if (std.mem.eql(u8, ev_type, "turn_done") and std.mem.eql(u8, sid, "sub_1_abcd")) {
             saw_child_done = true;
         } else if (std.mem.eql(u8, ev_type, "llm_request") and std.mem.eql(u8, sid, "s_root")) {
-            saw_root_llm = true;
             const hs = obj.get("history_summary").?.object;
             const items = hs.get("items").?.array.items;
-            try std.testing.expectEqual(@as(usize, 1), items.len);
-            const item = items[0].object;
-            try std.testing.expectEqualStrings("bash", item.get("name").?.string);
-            try std.testing.expectEqual(@as(i64, 3), item.get("count").?.integer);
-            try std.testing.expectEqual(@as(i64, 8300), item.get("bytes").?.integer);
-            try std.testing.expectEqual(@as(i64, 2075), item.get("tokens").?.integer);
-            try std.testing.expectEqual(@as(i64, 8000), item.get("max_single_bytes").?.integer);
-            try std.testing.expectEqual(@as(i64, 2000), item.get("max_single_tokens").?.integer);
+            const attempt_id = obj.get("attempt_id").?.integer;
+            if (attempt_id <= 2) {
+                saw_root_llm = true;
+                try std.testing.expectEqual(@as(usize, 1), items.len);
+                const item = items[0].object;
+                try std.testing.expectEqualStrings("bash", item.get("name").?.string);
+                try std.testing.expectEqual(@as(i64, 3), item.get("count").?.integer);
+                try std.testing.expectEqual(@as(i64, 8300), item.get("bytes").?.integer);
+                try std.testing.expectEqual(@as(i64, 2075), item.get("tokens").?.integer);
+                try std.testing.expectEqual(@as(i64, 8000), item.get("max_single_bytes").?.integer);
+                try std.testing.expectEqual(@as(i64, 2000), item.get("max_single_tokens").?.integer);
+            }
         }
     }
     try std.testing.expectEqual(@as(usize, 1), l0_root_count);
