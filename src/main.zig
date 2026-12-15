@@ -119,7 +119,6 @@ pub const RunOptions = struct {
     cwd: []const u8 = ".",
     resume_id: []const u8 = "",
     continue_latest: bool = false,
-    fork: bool = false,
     no_color: bool = false,
     dump_system_prompt: bool = false,
 };
@@ -186,6 +185,8 @@ pub const ParsedCommand = union(enum) {
 
 pub const CliParseError = error{
     InvalidFlag,
+    UnsupportedFork,
+    InvalidNoSave,
     MissingValue,
     UnknownSubcommand,
     InvalidEnumValue,
@@ -269,15 +270,36 @@ pub fn main(init: std.process.Init) !void {
     const cmd = parseCliArgs(args) catch |err| {
         var ebuf: [512]u8 = undefined;
         var stderr = std.Io.File.stderr().writer(io, &ebuf);
-        try stderr.interface.print("zbit: invalid CLI arguments ({s}). Run `zbit --help` for usage.\n", .{@errorName(err)});
+        switch (err) {
+            error.UnsupportedFork => try stderr.interface.writeAll("zbit: --fork is unsupported. No session was copied or changed.\n"),
+            error.InvalidNoSave => try stderr.interface.writeAll("zbit: --no-save requires a fresh headless turn. Use zbit run --no-save without --resume or --continue.\n"),
+            else => try stderr.interface.print("zbit: invalid CLI arguments ({s}). Run `zbit --help` for usage.\n", .{@errorName(err)}),
+        }
         try stderr.interface.flush();
         std.process.exit(serve_mod.ExitCode.cli_error);
     };
 
+    // Zig's logger caches its own stderr mode on first use, independently of the TUI.
+    switch (cmd) {
+        .interactive, .run => |opts| if (opts.no_color) {
+            _ = try std.Options.debug_io.lockStderr(&.{}, .no_color);
+            std.Options.debug_io.unlockStderr();
+        },
+        else => {},
+    }
     mem_mod.initTraceFromEnv(io, init.environ_map);
     defer mem_mod.deinitTrace(io);
 
-    const code = try dispatchCommand(gpa, io, init.environ_map, cmd);
+    // Long-lived hosts pass events and histories across threads. On targets
+    // where the process allocator keeps per-thread free lists, reclaim these
+    // allocations by bucket even when the consumer releases the producer's data.
+    const session_heap = (cmd == .rpc or cmd == .interactive) and gpa.vtable == std.heap.smp_allocator.vtable;
+    var heap: std.heap.SafeAllocator = undefined;
+    if (session_heap) heap = .init(std.heap.page_allocator, .{});
+    defer if (session_heap) {
+        _ = heap.deinit();
+    };
+    const code = try dispatchCommand(if (session_heap) heap.allocator() else gpa, io, init.environ_map, cmd);
     if (code != serve_mod.ExitCode.ok) {
         std.process.exit(code);
     }
@@ -333,7 +355,7 @@ fn parseRunOptions(sub_args: []const []const u8, is_run: bool) CliParseError!Run
         } else if (std.mem.eql(u8, a, "--no-color")) {
             opts.no_color = true;
         } else if (std.mem.eql(u8, a, "--fork")) {
-            opts.fork = true;
+            return error.UnsupportedFork;
         } else if (std.mem.eql(u8, a, "-c") or std.mem.eql(u8, a, "--continue")) {
             opts.continue_latest = true;
         } else if (std.mem.eql(u8, a, "--dump-system-prompt")) {
@@ -398,7 +420,7 @@ fn parseRunOptions(sub_args: []const []const u8, is_run: bool) CliParseError!Run
         } else if (std.mem.eql(u8, a, "--no-save")) {
             opts.no_save = true;
         } else if (std.mem.eql(u8, a, "--resume")) {
-            if (i + 1 >= sub_args.len) return error.MissingValue;
+            if (i + 1 >= sub_args.len or sub_args[i + 1].len == 0) return error.MissingValue;
             i += 1;
             opts.resume_id = sub_args[i];
         } else if (std.mem.eql(u8, a, "-C") or std.mem.eql(u8, a, "--cwd") or std.mem.eql(u8, a, "--cd")) {
@@ -413,6 +435,7 @@ fn parseRunOptions(sub_args: []const []const u8, is_run: bool) CliParseError!Run
             opts.prompt = a;
         }
     }
+    if (opts.no_save and (!is_run or opts.resume_id.len > 0 or opts.continue_latest)) return error.InvalidNoSave;
     return opts;
 }
 
@@ -899,6 +922,29 @@ const ResumeResolution = union(enum) {
     }
 };
 
+fn isResumeFile(io: std.Io, path: []const u8) bool {
+    const st = std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch return false;
+    return st.kind == .file and st.size > 0;
+}
+
+fn canLockResumeWal(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !bool {
+    const lock_path = try gpa.print("{s}.lock", .{path});
+    defer gpa.free(lock_path);
+    return store_mod.WalReader.init(path).canLockForResume(io, gpa, lock_path) catch |err| switch (err) {
+        error.ChildSessionCannotResumeAsRoot => false,
+        else => return err,
+    };
+}
+
+fn reportCorruptWal(io: std.Io, writer: ?*std.Io.Writer, target: []const u8) u8 {
+    var buf: [256]u8 = undefined;
+    var stderr = std.Io.File.stderr().writer(io, &buf);
+    const out = writer orelse &stderr.interface;
+    out.print("zbit: invalid or corrupt root session WAL '{s}'\n", .{target}) catch {};
+    out.flush() catch {};
+    return serve_mod.ExitCode.wal_corrupt;
+}
+
 fn resolveWorkspaceResumeTarget(
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -908,8 +954,7 @@ fn resolveWorkspaceResumeTarget(
 ) !ResumeResolution {
     if (resume_id.len > 0) {
         if (std.mem.indexOfScalar(u8, resume_id, '/') != null or std.mem.endsWith(u8, resume_id, ".wal")) {
-            const exists = if (std.Io.Dir.cwd().access(io, resume_id, .{})) |_| true else |_| false;
-            if (!exists) return .not_found;
+            if (!isResumeFile(io, resume_id)) return .not_found;
             const base = std.fs.path.basename(resume_id);
             const id_slice = if (std.mem.endsWith(u8, base, ".wal")) base[0 .. base.len - ".wal".len] else base;
             const id_dup = try gpa.dupe(u8, id_slice);
@@ -921,11 +966,7 @@ fn resolveWorkspaceResumeTarget(
         // Exact-ID direct-path fast path (matches serve.zig:1221-1226), skipping full dir scan/index read.
         if (std.mem.indexOf(u8, resume_id, "..") == null) {
             const direct_p = try gpa.print("{s}/{s}.wal", .{ std.mem.trimEnd(u8, sessions_dir, "/"), resume_id });
-            const direct_ok = if (std.Io.Dir.cwd().statFile(io, direct_p, .{ .follow_symlinks = false })) |st|
-                st.kind == .file and st.size > 0
-            else |_|
-                false;
-            if (direct_ok) {
+            if (isResumeFile(io, direct_p)) {
                 errdefer gpa.free(direct_p);
                 const id_dup = try gpa.dupe(u8, resume_id);
                 return .{ .matched = .{ .id = id_dup, .path = direct_p } };
@@ -988,12 +1029,16 @@ fn resolveWorkspaceResumeTarget(
 fn printResumeError(io: std.Io, resume_id: []const u8, ambiguous: bool) void {
     var ebuf: [512]u8 = undefined;
     var stderr = std.Io.File.stderr().writer(io, &ebuf);
+    writeResumeError(&stderr.interface, resume_id, ambiguous);
+}
+
+fn writeResumeError(out: *std.Io.Writer, resume_id: []const u8, ambiguous: bool) void {
     if (ambiguous) {
-        stderr.interface.print("zbit: session '{s}' matches multiple sessions (run `zbit session list` to pick an exact ID)\n", .{resume_id}) catch {};
+        out.print("zbit: session '{s}' matches multiple sessions (run `zbit session list` to pick an exact ID)\n", .{resume_id}) catch {};
     } else {
-        stderr.interface.print("zbit: session '{s}' not found in workspace (run `zbit session list`)\n", .{resume_id}) catch {};
+        out.print("zbit: session '{s}' not found in workspace (run `zbit session list`)\n", .{resume_id}) catch {};
     }
-    stderr.interface.flush() catch {};
+    out.flush() catch {};
 }
 
 const provider_setup_hint = "No provider configured. Open zbit to set up a provider, or run `zbit provider add NAME --base-url URL --default`.\n";
@@ -1086,6 +1131,9 @@ fn execHeadlessRun(
         .matched => |m| m.path,
         else => null,
     };
+    if (resume_path_opt) |path| {
+        if (!try canLockResumeWal(gpa, io, path)) return reportCorruptWal(io, null, path);
+    }
 
     const max_out: u32 = if (ext.config.activeModelProfile()) |p| p.max_output_tokens else ext_mod.default_max_output_tokens;
     const session = try agent_mod.Session.create(&allocs, io, .{
@@ -1116,7 +1164,7 @@ fn execHeadlessRun(
                 stderr.interface.flush() catch {};
                 return serve_mod.ExitCode.session_locked;
             },
-            error.WalCorrupt => return serve_mod.ExitCode.wal_corrupt,
+            error.WalCorrupt, error.ChildSessionCannotResumeAsRoot => return reportCorruptWal(io, null, rpath),
             else => return err,
         };
     }
@@ -1136,6 +1184,22 @@ fn execHeadlessRun(
     });
 }
 
+fn sessionDirAlloc(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    env_map: *std.process.Environ.Map,
+    dir_path: []const u8,
+) ![]u8 {
+    if (std.mem.eql(u8, dir_path, ".zbit/sessions")) {
+        std.Io.Dir.cwd().access(io, dir_path, .{}) catch {
+            const gdir = try resolveConfigDir(gpa, env_map);
+            defer gpa.free(gdir);
+            return store_mod.computeWorkspaceSessionsDir(io, gpa, gdir, ".");
+        };
+    }
+    return gpa.dupe(u8, dir_path);
+}
+
 fn execSessionList(
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -1144,18 +1208,8 @@ fn execSessionList(
     json_mode: bool,
     out: *std.Io.Writer,
 ) !u8 {
-    var resolved_dir_owned: ?[]u8 = null;
-    defer if (resolved_dir_owned) |d| gpa.free(d);
-    const eff_dir: []const u8 = if (std.mem.eql(u8, dir_path, ".zbit/sessions")) blk: {
-        const has_local = if (std.Io.Dir.cwd().access(io, dir_path, .{})) true else |_| false;
-        if (has_local) break :blk dir_path;
-        const gdir = try resolveConfigDir(gpa, env_map);
-        defer gpa.free(gdir);
-        const ws_dir = try store_mod.computeWorkspaceSessionsDir(io, gpa, gdir, ".");
-        resolved_dir_owned = ws_dir;
-        break :blk ws_dir;
-    } else dir_path;
-
+    const eff_dir = try sessionDirAlloc(gpa, io, env_map, dir_path);
+    defer gpa.free(eff_dir);
     const summaries = try store_mod.listSessionsInDir(io, gpa, eff_dir);
     defer store_mod.freeSessionSummaries(gpa, summaries);
 
@@ -1191,7 +1245,7 @@ fn execSessionInspect(
     out: *std.Io.Writer,
 ) !u8 {
     const reader = store_mod.WalReader.init(target);
-    var replay = reader.replayVerified(io, gpa, .{ .repair_torn_tail = false }) catch {
+    var replay = reader.replayVerified(io, gpa, .{ .require_existing = true }) catch {
         var ebuf: [256]u8 = undefined;
         var stderr = std.Io.File.stderr().writer(io, &ebuf);
         try stderr.interface.print("session inspect failed: cannot read {s}\n", .{target});
@@ -1228,36 +1282,80 @@ fn execSessionResume(
     gpa: std.mem.Allocator,
     io: std.Io,
     env_map: *std.process.Environ.Map,
-    target: []const u8,
+    dir_path: []const u8,
+    target_id: []const u8,
     json_mode: bool,
     prompt: []const u8,
     out: *std.Io.Writer,
     err_out: *std.Io.Writer,
 ) !u8 {
+    const dir = try sessionDirAlloc(gpa, io, env_map, dir_path);
+    defer gpa.free(dir);
+    var resolved = try resolveWorkspaceResumeTarget(gpa, io, dir, target_id, false);
+    defer resolved.deinit(gpa);
+    // Prefer listed IDs. A legacy WAL may also be a bare filename with no .wal suffix.
+    const target = if (resolved == .matched)
+        resolved.matched.path
+    else if (resolved == .not_found and isResumeFile(io, target_id))
+        target_id
+    else {
+        writeResumeError(err_out, target_id, resolved == .ambiguous);
+        return serve_mod.ExitCode.runtime_error;
+    };
+
     const allocs = mem_mod.Allocators.init(gpa);
     var ext = try loadRuntimeExt(gpa, io, env_map, ".", .{});
     defer ext.deinit();
     var reg = try tools_mod.Registry.init(gpa, false);
     defer reg.deinit();
 
-    const session = agent_mod.Session.resumeFromLog(&allocs, io, target, &ext, &reg) catch |err| switch (err) {
+    if (prompt.len > 0 and ext.config.effectiveEndpoint().len == 0) {
+        try err_out.writeAll(provider_setup_hint);
+        try err_out.flush();
+        return serve_mod.ExitCode.cli_error;
+    }
+
+    // As in run --resume, load the runtime configuration before switching to the locked WAL.
+    // Start without a writer so an invalid target cannot create an extra session.
+    const target_dir = std.fs.path.dirname(target) orelse ".";
+    const blob_dir = try std.fs.path.join(gpa, &.{ target_dir, "blobs" });
+    defer gpa.free(blob_dir);
+    const session = try agent_mod.Session.create(&allocs, io, .{
+        .endpoint_url = ext.config.effectiveEndpoint(),
+        .api_key = ext.config.api_key,
+        .model = ext.config.model,
+        .sessions_dir = target_dir,
+        .blob_dir = blob_dir,
+        .max_tokens_output = if (ext.config.activeModelProfile()) |p| p.max_output_tokens else ext_mod.default_max_output_tokens,
+        .compaction_enabled = ext.config.compaction_enabled,
+        .reserve_tokens = ext.config.compaction_reserve_tokens,
+        .keep_recent_tokens = ext.config.compaction_keep_recent_tokens,
+        .host_env = env_map,
+    }, &ext, &reg);
+    defer session.deinit();
+    session.switchToWal(target) catch |err| switch (err) {
         error.SessionLocked => {
             err_out.print("zbit: session '{s}' is locked by another process\n", .{target}) catch {};
             err_out.flush() catch {};
             return serve_mod.ExitCode.session_locked;
         },
-        error.WalCorrupt => return serve_mod.ExitCode.wal_corrupt,
+        error.WalCorrupt, error.ChildSessionCannotResumeAsRoot => return reportCorruptWal(io, err_out, target),
         else => return err,
     };
-    defer session.deinit();
 
     if (prompt.len > 0) {
         return serve_mod.runHeadless(io, gpa, session, prompt, .{ .json_mode = json_mode });
     }
-    try out.print("Resumed session {s} (branch_gen={d})\n", .{
-        target,
-        session.branch_generation,
-    });
+    if (json_mode) {
+        try std.json.Stringify.value(.{
+            .id = if (resolved == .matched) resolved.matched.id else std.fs.path.basename(target),
+            .path = target,
+            .branch_generation = session.branch_generation,
+        }, .{}, out);
+        try out.writeByte('\n');
+    } else {
+        try out.print("Resumed session {s} (branch_gen={d})\n", .{ target, session.branch_generation });
+    }
     try out.flush();
     return serve_mod.ExitCode.ok;
 }
@@ -1279,7 +1377,7 @@ fn execSessionCmd(
     return switch (action) {
         .list => execSessionList(gpa, io, env_map, dir_path, json_mode, &stdout.interface),
         .inspect => execSessionInspect(gpa, io, target, json_mode, &stdout.interface),
-        .resume_cmd => execSessionResume(gpa, io, env_map, target, json_mode, prompt, &stdout.interface, &stderr.interface),
+        .resume_cmd => execSessionResume(gpa, io, env_map, dir_path, target, json_mode, prompt, &stdout.interface, &stderr.interface),
     };
 }
 
@@ -1327,6 +1425,7 @@ fn printHelpTopic(topic: HelpTopic, out: *std.Io.Writer) !void {
             \\  --provider <ID>  -m, --model <[provider/]model>  --effort <off|low|medium|high|xhigh>
             \\  --base-url <URL>  --api-key <KEY>  --permission-mode <ask|auto|full-access>
             \\  -c, --continue  --resume <ID>  -C, --cwd <DIR>  --json  --no-color
+            \\  --no-save is only available for fresh headless turns. --fork is unsupported.
             \\
         , .{ZBIT_VERSION}),
         .run => try out.writeAll(
@@ -1346,7 +1445,12 @@ fn printHelpTopic(topic: HelpTopic, out: *std.Io.Writer) !void {
             \\  --sandbox-enforcement <auto|strict|off>
             \\  --tools <full|minimal>                 Tool profile
             \\  --max-turns <N>  --max-budget-tokens <N>
-            \\  --no-save  --json  -p, --print  -C, --cwd <DIR>
+            \\  -c, --continue                         Continue the most recent saved session
+            \\  --resume <ID|PATH>                     Continue a saved session in place
+            \\  --no-save                              Fresh headless turns only
+            \\  --json  -p, --print  -C, --cwd <DIR>
+            \\
+            \\Only use --no-save without --resume or --continue. --fork is unsupported.
             \\
         ),
         .provider => try out.writeAll(
@@ -1393,7 +1497,9 @@ fn printHelpTopic(topic: HelpTopic, out: *std.Io.Writer) !void {
             \\  inspect <PATH>                         Audit WAL health & replay summary
             \\
             \\Flags:
-            \\  --dir <DIR>  -p, --prompt <TEXT>  --json
+            \\  --dir <DIR>                            Session directory for list and resume by ID
+            \\  -p, --prompt <TEXT>                    Append a turn to the resumed session
+            \\  --json                                 JSON result or event stream with a prompt
             \\
         ),
         .config => try out.writeAll(
@@ -1743,27 +1849,18 @@ fn execModelCmd(
         var ext = try loadRuntimeExt(gpa, io, env_map, canon_cwd, .{});
         defer ext.deinit();
 
-        const resolved = ext.config.resolveProviderModel(target);
-        const eff_prov = if (provider_arg.len > 0) provider_arg else resolved.provider;
-        const eff_model = if (provider_arg.len > 0) blk: {
-            if (resolved.provider_explicit and std.mem.eql(u8, resolved.provider, provider_arg)) {
-                break :blk resolved.model;
-            }
-            break :blk target;
-        } else resolved.model;
-
-        if (eff_model.len == 0) {
+        const spec = std.mem.trim(u8, target, " \t\r\n");
+        if (spec.len == 0) {
             try err_out.print("invalid model '{s}'\n", .{target});
             return serve_mod.ExitCode.cli_error;
         }
-        if (!std.mem.eql(u8, eff_prov, ext.config.active_provider)) {
-            ext.config.selectProvider(eff_prov, .global) catch {
-                try err_out.print("provider '{s}' not found\n", .{eff_prov});
-                return serve_mod.ExitCode.cli_error;
-            };
-        }
-        ext.config.setKey("model", eff_model, .global) catch {
-            try err_out.print("invalid model '{s}'\n", .{eff_model});
+        const provider = if (provider_arg.len > 0) provider_arg else null;
+        ext.config.setModel(provider, spec, .global) catch |err| {
+            switch (err) {
+                error.ProviderNotFound => try err_out.print("provider '{s}' not found\n", .{provider_arg}),
+                error.ProviderDisabled => try err_out.print("provider '{s}' is disabled\n", .{provider orelse ext.config.resolveProviderModel(spec).provider}),
+                else => return err,
+            }
             return serve_mod.ExitCode.cli_error;
         };
         if (effort) |eff| {
@@ -1791,7 +1888,7 @@ fn execModelCmd(
         return serve_mod.ExitCode.ok;
     }
 
-    // `.list` or `.refresh`: probe requested provider (or all configured providers)
+    // `.list` and `.refresh` discover models only for enabled providers.
     var ext = try loadRuntimeExt(gpa, io, env_map, canon_cwd, .{});
     defer ext.deinit();
 
@@ -1803,11 +1900,17 @@ fn execModelCmd(
             try err_out.print("provider '{s}' not found\n", .{explicit_prov});
             return serve_mod.ExitCode.cli_error;
         };
+        if (!p.enabled) {
+            try err_out.print("provider '{s}' is disabled\n", .{explicit_prov});
+            return serve_mod.ExitCode.cli_error;
+        }
         try target_ids.append(gpa, p.id);
     } else {
         const all_ids = try ext.config.listProviderIdsAlloc(gpa);
         defer gpa.free(all_ids);
-        try target_ids.appendSlice(gpa, all_ids);
+        for (all_ids) |id| {
+            if (ext.config.getProvider(id).?.enabled) try target_ids.append(gpa, id);
+        }
     }
 
     var pool = try net_mod.ConnPool.init(gpa, io, .{});
@@ -2413,6 +2516,7 @@ fn execInteractiveTui(
             startup_notice_opt = "no previous session; started new";
         },
         .matched => |m| {
+            if (!try canLockResumeWal(gpa, io, m.path)) return reportCorruptWal(io, null, m.path);
             resume_target_opt = m.path;
         },
         .not_found => {
@@ -2473,6 +2577,7 @@ fn execInteractiveTui(
 
     const initial: ?[]const u8 = if (opts.prompt.len > 0) opts.prompt else null;
     var exit_summary = try tui_mod.runWithOptions(gpa, io, env_map, &client, .{
+        .no_color = opts.no_color,
         .initial_prompt = initial,
         .initial_theme = @tagName(ext.config.tui_theme),
         .initial_language = switch (ext.config.tui_language) {
@@ -4272,6 +4377,31 @@ test "execSessionInspect and execDoctor are read-only on torn-tail WAL" {
     try std.testing.expectEqualSlices(u8, before_bytes, after_doctor);
 }
 
+test "execSessionResume does not create a missing target or leave locks on invalid imports" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const missing = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "missing.wal" });
+    defer gpa.free(missing);
+    var env_map: std.process.Environ.Map = .init(gpa);
+    defer env_map.deinit();
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var err: std.Io.Writer.Allocating = .init(gpa);
+    defer err.deinit();
+
+    const rc = try execSessionResume(gpa, io, &env_map, ".", missing, false, "", &out.writer, &err.writer);
+    try std.testing.expectEqual(serve_mod.ExitCode.runtime_error, rc);
+    try std.testing.expect(std.mem.indexOf(u8, err.written(), "not found") != null);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "missing.wal", .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "missing.wal.lock", .{}));
+    try tmp.dir.writeFile(io, .{ .sub_path = "missing.wal", .data = "not a WAL" });
+    const bad_rc = try execSessionResume(gpa, io, &env_map, ".", missing, false, "", &out.writer, &err.writer);
+    try std.testing.expectEqual(serve_mod.ExitCode.wal_corrupt, bad_rc);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "missing.wal.lock", .{}));
+}
+
 test "execSessionResume acquires single lock without self-deadlock and maps contention to session_locked" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
@@ -4306,16 +4436,28 @@ test "execSessionResume acquires single lock without self-deadlock and maps cont
     defer env_map.deinit();
     try env_map.put("ZBIT_CONFIG_DIR", cfg_dir);
 
-    // 1. Unlocked WAL -> execSessionResume succeeds (no double-lock self-conflict) and repairs torn tail
+    // 1. Resolve a listed ID under --dir and repair its torn tail without double-locking.
     var out_w: std.Io.Writer.Allocating = .init(gpa);
     defer out_w.deinit();
     var err_w: std.Io.Writer.Allocating = .init(gpa);
     defer err_w.deinit();
-    const rc = try execSessionResume(gpa, io, &env_map, wal_path, false, "", &out_w.writer, &err_w.writer);
+    const rc = try execSessionResume(gpa, io, &env_map, std.fs.path.dirname(wal_path).?, "s_resume", false, "", &out_w.writer, &err_w.writer);
     try std.testing.expectEqual(serve_mod.ExitCode.ok, rc);
-    try std.testing.expect(std.mem.indexOf(u8, out_w.written(), "Resumed session") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out_w.written(), wal_path) != null);
     try std.testing.expectEqual(@as(usize, 0), err_w.written().len);
     try std.testing.expectEqual(store_mod.WalHealth.healthy, try store_mod.WalReader.init(wal_path).auditHealthReadOnly(io, gpa));
+
+    var json_out: std.Io.Writer.Allocating = .init(gpa);
+    defer json_out.deinit();
+    const reads = store_mod.walReadCount();
+    const json_rc = try execSessionResume(gpa, io, &env_map, ".", wal_path, true, "", &json_out.writer, &err_w.writer);
+    try std.testing.expectEqual(serve_mod.ExitCode.ok, json_rc);
+    try std.testing.expectEqual(@as(usize, 1), store_mod.walReadCount() - reads);
+    const result = try std.json.parseFromSlice(std.json.Value, gpa, json_out.written(), .{});
+    defer result.deinit();
+    try std.testing.expectEqualStrings("s_resume", result.value.object.get("id").?.string);
+    try std.testing.expectEqualStrings(wal_path, result.value.object.get("path").?.string);
+    try std.testing.expectEqual(0, result.value.object.get("branch_generation").?.integer);
 
     // 2. Externally locked WAL -> execSessionResume returns ExitCode.session_locked with lock message
     const lock_path = try gpa.print("{s}.lock", .{wal_path});
@@ -4327,7 +4469,7 @@ test "execSessionResume acquires single lock without self-deadlock and maps cont
     defer out_locked.deinit();
     var err_locked: std.Io.Writer.Allocating = .init(gpa);
     defer err_locked.deinit();
-    const locked_rc = try execSessionResume(gpa, io, &env_map, wal_path, false, "", &out_locked.writer, &err_locked.writer);
+    const locked_rc = try execSessionResume(gpa, io, &env_map, ".", wal_path, false, "", &out_locked.writer, &err_locked.writer);
     try std.testing.expectEqual(serve_mod.ExitCode.session_locked, locked_rc);
     try std.testing.expect(std.mem.indexOf(u8, err_locked.written(), "is locked by another process") != null);
 }
