@@ -1,0 +1,30 @@
+ ◈ zbit / workspace
+
+  ┃  你好，请总结 README 👨‍👩‍👧‍👦 and
+  ┃  https://example.com/a/very/long/path/that/never/breaks/anywhere.html
+
+     ▌ 概览 Overview
+     zb                                                                                      ubuse
+     rc  ╭────────────────────────────────────────────────────────────────────────────────╮
+         │   Shortcuts & commands                                                         │
+   名称  │  ▎ Compose                                                                     │
+   ────  │   /             Search actions, settings and shortcuts                         │
+   内存  │   @             Reference a file or skill                                      │
+         │   Enter         Send (queued while running)                                    │
+  ╭─ zi  │   Shift+Enter   New line (Ctrl+J; Alt+Enter idle)                              │  ne ─╮
+  │ 1 │  │   Alt+Enter     Steer / follow-up while running                                │      │
+  ╰────  │   ↑/↓           Prompt history (first/last line)                               │  ────╯
+         │   Esc           Interrupt running turn (returns queue)                         │
+         │   Esc Esc       Clear draft, or open Rewind panel                              │
+         │   Ctrl+U/K/W    Delete left / right / word                                     │
+         │   Ctrl+C        Clear → interrupt → twice to quit                              │
+         │   PgUp/PgDn     Scroll transcript (also mouse wheel)                           │
+         │ ↑↓ scroll                                                            Esc Close │
+         ╰────────────────────────────────────────────────────────────────────────────────╯
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ Message zbit…                                                                @ Files  / Commands
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ Ask  · qwen-35b · Max                                     »      — tok/s   ○ —              ↺ —

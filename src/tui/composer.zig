@@ -248,16 +248,27 @@ pub fn filterSlashCommands(prefix_query: []const u8, out: []SlashCommandSpec) us
         }.before);
         break :blk commands;
     };
+    // Rank name/alias prefixes ahead of interior substrings so `/m` offers `/mcp` and `/model`
+    // before `/compact`, `/p` offers `/permissions` and `/provider` before `/compact`, and `/t`
+    // offers `/theme`, `/thinking`, `/timeline` before `/agents`. Order within each tier stays A-Z.
     var n: usize = 0;
-    for (by_name) |spec| {
-        if (n >= out.len) break;
-        if (q.len == 0 or
-            std.ascii.findIgnoreCase(spec.name, q) != null or
-            std.ascii.findIgnoreCase(commandLabel(spec), q) != null or
-            (spec.alias != null and std.ascii.findIgnoreCase(spec.alias.?, q) != null))
-        {
-            out[n] = spec;
-            n += 1;
+    for (0..3) |rank| {
+        for (by_name) |spec| {
+            if (n >= out.len) return n;
+            const name_prefix = std.ascii.startsWithIgnoreCase(spec.name, q);
+            const alias_prefix = spec.alias != null and std.ascii.startsWithIgnoreCase(spec.alias.?, q);
+            const name_has = std.ascii.findIgnoreCase(spec.name, q) != null;
+            const other_has = std.ascii.findIgnoreCase(commandLabel(spec), q) != null or
+                (spec.alias != null and std.ascii.findIgnoreCase(spec.alias.?, q) != null);
+            const hit = if (q.len == 0) rank == 0 else switch (rank) {
+                0 => name_prefix or alias_prefix,
+                1 => !(name_prefix or alias_prefix) and name_has,
+                else => !(name_prefix or alias_prefix) and !name_has and other_has,
+            };
+            if (hit) {
+                out[n] = spec;
+                n += 1;
+            }
         }
     }
     return n;
@@ -1816,4 +1827,32 @@ test "quoted references survive draft round trips and remove as one token" {
     try std.testing.expectEqual(text.len, findAcceptedAtTokenSpan(text, spans.items, text.len, .backspace).?.end);
     try std.testing.expect(draftImage("dev@site.png", 0) == null);
     try std.testing.expectEqualStrings("one.png", draftImage("@one.png @two.png", 4).?);
+}
+
+test "filterSlashCommands ranks name and alias prefixes ahead of substring matches" {
+    var out: [32]SlashCommandSpec = undefined;
+    // `/m` must offer `/mcp` and `/model` ahead of `/compact` (which only contains 'm').
+    var n = filterSlashCommands("m", &out);
+    try std.testing.expect(n >= 3);
+    try std.testing.expectEqualStrings("mcp", out[0].name);
+    try std.testing.expectEqualStrings("model", out[1].name);
+    // `/p` must offer `/permissions` and `/provider` ahead of `/compact` and `/copy`.
+    n = filterSlashCommands("p", &out);
+    try std.testing.expect(n >= 3);
+    try std.testing.expectEqualStrings("permissions", out[0].name);
+    try std.testing.expectEqualStrings("provider", out[1].name);
+    // `/t` must offer `/theme`, `/thinking`, `/timeline` ahead of `/agents`.
+    n = filterSlashCommands("t", &out);
+    try std.testing.expect(n >= 4);
+    try std.testing.expectEqualStrings("theme", out[0].name);
+    try std.testing.expectEqualStrings("thinking", out[1].name);
+    try std.testing.expectEqualStrings("timeline", out[2].name);
+    // Alias prefix (`settings` -> `/config`) still ranks in tier 0.
+    n = filterSlashCommands("set", &out);
+    try std.testing.expect(n >= 1);
+    try std.testing.expectEqual(SlashCommandId.config, out[0].id);
+    // Empty query lists every command alphabetically once.
+    n = filterSlashCommands("/", &out);
+    try std.testing.expectEqual(BUILTIN_SLASH_COMMANDS.len, n);
+    for (1..n) |i| try std.testing.expect(std.mem.order(u8, out[i - 1].name, out[i].name) == .lt);
 }
