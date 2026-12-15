@@ -6,7 +6,7 @@ const theme = @import("theme.zig");
 const md_mod = @import("markdown.zig");
 const comp = @import("composer.zig");
 const state_mod = @import("state.zig");
-const diff_mod = @import("diff.zig");
+pub const diff_mod = @import("diff.zig");
 
 const Layout = theme.Layout;
 const nowTuiMs = theme.nowTuiMs;
