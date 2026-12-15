@@ -10,6 +10,7 @@ Used by `tui_pty_e2e.py` and `tui_fsm_e2e.py`.
 
 from __future__ import annotations
 
+import atexit
 import codecs
 import errno
 import base64
@@ -22,6 +23,7 @@ import pty
 import re
 import select
 import shutil
+import signal
 import socketserver
 import struct
 import subprocess
@@ -433,6 +435,7 @@ def make_handler(mock_state: MockOpenAIState):
 
 class ThreadingServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
+    block_on_close = False
 
 
 class VirtualScreen:
@@ -595,25 +598,101 @@ class VirtualScreen:
         return "\n".join(self.row_text(r) for r in range(self.rows))
 
 
+_CTTY_LOCK = threading.Lock()
+_CTTY_BIN: str | None = None
+_CTTY_TRIED = False
+
+
+def _get_ctty_helper() -> str | None:
+    """Compile a tiny C `setsid`+`TIOCSCTTY`+`execv` shim so `Popen` uses `posix_spawn` (avoids multi-threaded `fork` deadlocks on macOS)."""
+    global _CTTY_BIN, _CTTY_TRIED
+    if _CTTY_TRIED:
+        return _CTTY_BIN
+    with _CTTY_LOCK:
+        if _CTTY_TRIED:
+            return _CTTY_BIN
+        _CTTY_TRIED = True
+        cc = shutil.which("cc") or shutil.which("clang") or shutil.which("gcc")
+        if not cc:
+            return None
+        d = tempfile.mkdtemp(prefix="zbit_ctty_")
+        atexit.register(shutil.rmtree, d, True)
+        src = os.path.join(d, "ctty_exec.c")
+        out = os.path.join(d, "ctty_exec")
+        with open(src, "w", encoding="utf-8") as f:
+            f.write(
+                "#include <dirent.h>\n"
+                "#include <stdlib.h>\n"
+                "#include <sys/ioctl.h>\n"
+                "#include <termios.h>\n"
+                "#include <unistd.h>\n"
+                "int main(int argc, char **argv) {\n"
+                "    if (argc < 3) return 127;\n"
+                "    if (chdir(argv[1]) != 0) return 126;\n"
+                "    setsid();\n"
+                "    ioctl(0, TIOCSCTTY, 0);\n"
+                "    DIR *d = opendir(\"/dev/fd\");\n"
+                "    if (d) {\n"
+                "        int dfd = dirfd(d);\n"
+                "        int fds[256];\n"
+                "        int n = 0;\n"
+                "        struct dirent *e;\n"
+                "        while ((e = readdir(d)) != NULL) {\n"
+                "            int fd = atoi(e->d_name);\n"
+                "            if (fd >= 3 && fd != dfd) {\n"
+                "                if (n < 256) fds[n++] = fd;\n"
+                "                else close(fd);\n"
+                "            }\n"
+                "        }\n"
+                "        closedir(d);\n"
+                "        for (int i = 0; i < n; ++i) close(fds[i]);\n"
+                "    } else {\n"
+                "        for (int fd = 3; fd < 1024; ++fd) close(fd);\n"
+                "    }\n"
+                "    execv(argv[2], &argv[2]);\n"
+                "    return 127;\n"
+                "}\n"
+            )
+        try:
+            subprocess.run([cc, "-O2", "-o", out, src], check=True, capture_output=True, timeout=15.0)
+            _CTTY_BIN = out
+        except Exception:  # noqa: BLE001
+            shutil.rmtree(d, ignore_errors=True)
+            _CTTY_BIN = None
+        return _CTTY_BIN
+
+
 class PtySession:
     def __init__(self, cwd: Path, env: dict[str, str], cols: int = 80, rows: int = 24, extra_args: list[str] | None = None) -> None:
         master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
 
-        def preexec() -> None:
-            os.setsid()
-            fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+        helper = _get_ctty_helper()
+        if helper:
+            # Pass cwd=None, preexec_fn=None, close_fds=False so Python Popen uses os.posix_spawn
+            # on both macOS and Linux instead of forking a multi-threaded Python process.
+            cmd = [helper, str(cwd), str(ZBIT_BIN)] + (extra_args or [])
+            popen_cwd = None
+            preexec = None
+            close_fds = False
+        else:
+            cmd = [str(ZBIT_BIN)] + (extra_args or [])
+            popen_cwd = str(cwd)
+            close_fds = True
 
-        cmd = [str(ZBIT_BIN)] + (extra_args or [])
+            def preexec() -> None:
+                os.setsid()
+                fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
         self.proc = subprocess.Popen(
             cmd,
-            cwd=str(cwd),
+            cwd=popen_cwd,
             env=env,
             stdin=slave,
             stdout=slave,
             stderr=slave,
             preexec_fn=preexec,
-            close_fds=True,
+            close_fds=close_fds,
         )
         os.close(slave)
         self.master = master
@@ -626,25 +705,31 @@ class PtySession:
         While the kernel input queue is full the child's output is drained, so a child that is
         blocked on writing its own output cannot deadlock against us.
         """
+        if self.master < 0:
+            return
         view = memoryview(data)
-        while view:
+        while view and self.master >= 0:
             try:
                 n = os.write(self.master, view)
                 view = view[n:]
             except BlockingIOError:
+                if self.master < 0:
+                    return
                 r, w, _ = select.select([self.master], [self.master], [], 0.05)
                 if r:
                     self._pump()
             except OSError as exc:
-                if exc.errno == errno.EIO:
+                if exc.errno in (errno.EIO, errno.EBADF):
                     return
                 raise
 
     def _pump(self) -> None:
+        if self.master < 0:
+            return
         try:
             chunk = os.read(self.master, 65536)
         except OSError as exc:
-            if exc.errno in (errno.EAGAIN, errno.EIO):
+            if exc.errno in (errno.EAGAIN, errno.EIO, errno.EBADF):
                 return
             raise
         if chunk:
@@ -654,8 +739,10 @@ class PtySession:
         self.write(data)
 
     def drain(self, duration: float = 0.05) -> None:
+        if self.master < 0:
+            return
         deadline = time.monotonic() + duration
-        while True:
+        while self.master >= 0:
             rem = deadline - time.monotonic()
             if rem <= 0:
                 break
@@ -665,7 +752,7 @@ class PtySession:
             try:
                 chunk = os.read(self.master, 65536)
             except OSError as exc:
-                if exc.errno in (errno.EAGAIN, errno.EIO):
+                if exc.errno in (errno.EAGAIN, errno.EIO, errno.EBADF):
                     break
                 raise
             if not chunk:
@@ -680,13 +767,17 @@ class PtySession:
             rem = deadline - time.monotonic()
             if rem <= 0:
                 break
-            rlist, _, _ = select.select([self.master], [], [], min(rem, 0.02))
+            rlist = []
+            if self.master >= 0:
+                rlist, _, _ = select.select([self.master], [], [], min(rem, 0.02))
+            else:
+                time.sleep(min(rem, 0.02))
             if rlist:
-                while True:
+                while self.master >= 0:
                     try:
                         chunk = os.read(self.master, 65536)
                     except OSError as exc:
-                        if exc.errno in (errno.EAGAIN, errno.EIO):
+                        if exc.errno in (errno.EAGAIN, errno.EIO, errno.EBADF):
                             break
                         raise
                     if not chunk:
@@ -716,13 +807,24 @@ class PtySession:
         return False
 
     def kill(self) -> None:
+        # Close master PTY fd BEFORE waiting on child: on macOS XNU (`ttyclose -> ttywait`),
+        # an exiting child with unread slave output blocks in the kernel until master closes.
+        if self.master >= 0:
+            try:
+                os.close(self.master)
+            except OSError:
+                pass
+            self.master = -1
         if self.proc.poll() is None:
-            self.proc.kill()
-            self.proc.wait()
-        try:
-            os.close(self.master)
-        except OSError:
-            pass
+            try:
+                os.killpg(self.proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            try:
+                self.proc.kill()
+            except OSError:
+                pass
+            self.proc.wait(timeout=5.0)
 
     def close_and_assert_clean(self) -> None:
         # Ctrl+C is "clear draft -> interrupt -> twice to quit": repeat until the quit notice
@@ -751,7 +853,9 @@ class PtySession:
             if rc is None and (time.monotonic() - t0) < 0.01:
                 time.sleep(0.01)
         self.drain(0.1)
-        os.close(self.master)
+        if self.master >= 0:
+            os.close(self.master)
+            self.master = -1
         raw_str = self.screen.raw_bytes.decode("utf-8", errors="replace")
         if rc is None:
             raise AssertionError(
@@ -807,6 +911,7 @@ class ScenarioMock:
         self.models_gate = threading.Event()
         self.models_gate.set()
         self.hold_chat = False  # when True, every chat request enters _ctl_stream
+        self.stopped = False
 
     def reset(self) -> None:
         deadline = time.monotonic() + 0.3
@@ -901,6 +1006,8 @@ class ScenarioMock:
                     if is_child and "bg_child" in user:
                         self._emit({"role": "assistant", "content": "child inspecting...\n"})
                         for _ in range(300):
+                            if mock.stopped:
+                                break
                             time.sleep(0.05)
                             self.wfile.write(b": keepalive\n\n")
                             self.wfile.flush()
@@ -932,10 +1039,12 @@ class ScenarioMock:
                     mock.ctl_requests += 1
                 try:
                     self._emit({"role": "assistant", "content": ""})
-                    while True:
+                    while not mock.stopped:
                         try:
                             act = mock.ctl.get(timeout=0.1)
                         except queue.Empty:
+                            if mock.stopped:
+                                return
                             self.wfile.write(b": keepalive\n\n")  # raises once the client is gone
                             self.wfile.flush()
                             continue
@@ -971,6 +1080,8 @@ class ScenarioMock:
                 if "hang" in user:
                     # Hold the connection open until the client goes away.
                     for _ in range(600):
+                        if mock.stopped:
+                            return
                         time.sleep(0.05)
                         self.wfile.write(b": keepalive\n\n")
                         self.wfile.flush()
@@ -1026,6 +1137,8 @@ class ScenarioMock:
         threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
 
     def stop(self) -> None:
+        self.stopped = True
+        self.models_gate.set()
         if self.server:
             self.server.shutdown()
             self.server.server_close()
@@ -1129,7 +1242,7 @@ def resize(p: PtySession, cols: int, rows: int) -> None:
     A no-op when the size is unchanged: no SIGWINCH is delivered then, so the app does not repaint
     and a fresh emulator grid would stay blank.
     """
-    if (p.screen.cols, p.screen.rows) == (cols, rows):
+    if p.master < 0 or (p.screen.cols, p.screen.rows) == (cols, rows):
         return
     history = p.screen.raw_bytes
     p.screen = VirtualScreen(cols, rows)

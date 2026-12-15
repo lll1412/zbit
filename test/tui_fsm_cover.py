@@ -219,8 +219,8 @@ class WorkerEnv:
             self.mock.hold_chat = True
             p.write(b"ctl crash\r")
             self._wait_ctl_req(p, 1)
-            self.mock.push("tool", "bash", {"command": "sleep 10"})
-            p.wait_for(lambda s: "sleep 10" in s.full_text(), timeout=5.0, desc="bash running before crash")
+            self.mock.push("tool", "bash", {"command": "sleep 3"})
+            p.wait_for(lambda s: "sleep 3" in s.full_text(), timeout=5.0, desc="bash running before crash")
             p.drain(0.04)
         finally:
             p.kill()
@@ -357,8 +357,7 @@ class Driver:
         try:
             self.hold_file.unlink(missing_ok=True)
             self.mock.models_gate.set()
-            if self.p.proc.poll() is None:
-                self.p.kill()
+            self.p.kill()
         finally:
             if self.temp_h is not None:
                 self.temp_h.cleanup()
@@ -1253,6 +1252,8 @@ def run(
                         + (f"  [{r['detail']}]" if r["detail"] else ""),
                         flush=True,
                     )
+                elif (idx_r + 1) % 250 == 0:
+                    print(f"  [fsm] {idx_r + 1}/{len(combined_work)} transitions checked...", flush=True)
     rep = summarize(fsm, outs, layouts, extra_state_outs=state_outs, state_sizes=all_state_sizes if not only else None)
     rep["wall_secs"] = round(time.monotonic() - t0, 2)
     for r in outs + state_outs:
