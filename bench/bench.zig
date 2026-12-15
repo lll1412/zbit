@@ -187,13 +187,22 @@ pub fn main(init: std.process.Init) !void {
     var json_mode = false;
     var tui_only = false;
     var tui_layout: tui_mod.TuiBenchLayout = .legacy;
+    var tui_metrics = false;
     for (args[1..]) |a| {
+        if (std.mem.eql(u8, a, "--tui-metrics")) tui_metrics = true;
         if (std.mem.eql(u8, a, "--json")) json_mode = true;
         if (std.mem.eql(u8, a, "--tui-only")) tui_only = true;
         if (std.mem.eql(u8, a, "--tui-focus")) tui_layout = .focus;
         if (std.mem.eql(u8, a, "--tui-settings")) tui_layout = .settings;
     }
 
+    if (tui_metrics) {
+        var mbuf: [8192]u8 = undefined;
+        var mout = std.Io.File.stdout().writer(io, &mbuf);
+        try runTuiMetrics(io, gpa, &mout.interface, json_mode);
+        try mout.interface.flush();
+        return;
+    }
     if (tui_layout != .legacy) tui_only = true;
     var report: BenchReport = .{ .tui_only = tui_only, .tui_layout = tui_layout };
     if (!tui_only) {
@@ -1590,4 +1599,81 @@ fn printJsonReport(w: *std.Io.Writer, r: *const BenchReport) !void {
         },
     );
     try w.writeByte('\n');
+}
+
+// ── --tui-metrics: per-frame cost of the event→paint pipeline, huge layout, bytes to terminal ──
+
+fn writePctlJson(w: *std.Io.Writer, name: []const u8, p: tui_mod.Pctl) !void {
+    try w.print("\"{s}\":{{\"p50\":{d},\"p95\":{d},\"p99\":{d},\"max\":{d}}},", .{ name, p.p50, p.p95, p.p99, p.max });
+}
+
+fn writeFrameJson(w: *std.Io.Writer, m: tui_mod.FrameBenchMetrics) !void {
+    try w.print("{{\"scenario\":\"{s}\",\"turns\":{d},\"cols\":{d},\"rows\":{d},\"frames\":{d},\"visual_rows\":{d},", .{ @tagName(m.scenario), m.turns, m.cols, m.rows, m.frames, m.visual_rows });
+    try w.print("\"cold_wall_ns\":{d},\"cold_cpu_ns\":{d},\"cold_term_bytes\":{d},\"cold_arena_allocs\":{d},\"cold_l0_allocs\":{d},\"cold_l0_bytes\":{d},", .{ m.cold_wall_ns, m.cold_cpu_ns, m.cold_term_bytes, m.cold_arena_allocs, m.cold_l0_allocs, m.cold_l0_bytes });
+    try writePctlJson(w, "wall_ns", m.wall);
+    try writePctlJson(w, "cpu_ns", m.cpu);
+    try writePctlJson(w, "event_cpu_ns", m.event_cpu);
+    try writePctlJson(w, "arena_allocs", m.arena_allocs);
+    try writePctlJson(w, "arena_bytes", m.arena_bytes);
+    try writePctlJson(w, "l0_allocs", m.l0_allocs);
+    try writePctlJson(w, "l0_bytes", m.l0_bytes);
+    try writePctlJson(w, "event_l0_allocs", m.event_l0_allocs);
+    try writePctlJson(w, "event_l0_bytes", m.event_l0_bytes);
+    try writePctlJson(w, "term_bytes", m.term_bytes);
+    try w.print("\"term_bytes_mean\":{d},\"cache_hits\":{d},\"cache_misses\":{d}}}", .{ m.term_bytes_mean, m.cache_hits, m.cache_misses });
+}
+
+fn writeHugeJson(w: *std.Io.Writer, m: tui_mod.HugeBenchMetrics) !void {
+    try w.print(
+        "{{\"kind\":\"{s}\",\"input_bytes\":{d},\"input_lines\":{d},\"cols\":{d},\"build_wall_ns\":{d},\"build_cpu_ns\":{d},\"build_allocs\":{d},\"build_bytes\":{d},\"cold_frame_wall_ns\":{d},\"cold_frame_cpu_ns\":{d},\"cold_frame_l0_allocs\":{d},\"hot_frame_wall_ns\":{d},\"rows\":{d}}}",
+        .{ @tagName(m.kind), m.input_bytes, m.input_lines, m.cols, m.build_wall_ns, m.build_cpu_ns, m.build_allocs, m.build_bytes, m.cold_frame_wall_ns, m.cold_frame_cpu_ns, m.cold_frame_l0_allocs, m.hot_frame_wall_ns, m.rows },
+    );
+}
+
+fn runTuiMetrics(io: std.Io, gpa: std.mem.Allocator, w: *std.Io.Writer, json: bool) !void {
+    const turn_set = [_]usize{ 10, 100, 1000 };
+    const sizes = [_][2]u16{ .{ 80, 24 }, .{ 120, 40 } };
+    const scenarios = [_]tui_mod.FrameScenario{ .idle, .typing, .scroll, .stream, .resize, .stream_big_turn };
+    if (json) try w.writeAll("{\"schema\":\"zbit-tui-metrics/1\",\"frames\":[") else try w.writeAll("=== zbit TUI per-frame metrics (focus layout, ReleaseFast expected) ===\n" ++
+        "scenario turns  size    rows  | cold_ms cpu_ms  | wall_us p50  p95  p99 | cpu_us p50 | evt_cpu_us p50 | arena allocs/B | l0 allocs/B | term_B p50 p95 max\n");
+    var first = true;
+    for (turn_set) |turns| for (sizes) |sz| for (scenarios) |sc| {
+        const frames: usize = if (sc == .resize) 100 else 300;
+        const m = try tui_mod.benchmarkFrameScenario(io, gpa, turns, sz[0], sz[1], sc, frames);
+        if (json) {
+            if (!first) try w.writeAll(",");
+            first = false;
+            try writeFrameJson(w, m);
+        } else {
+            try w.print("{s:<8} {d:>5} {d:>3}x{d:<3} {d:>6} | {d:>7.3} {d:>6.3} | {d:>9.1} {d:>5.1} {d:>5.1} | {d:>8.1} | {d:>10.1} | {d:>5}/{d:<7} | {d:>4}/{d:<6} | {d} {d} {d}\n", .{
+                @tagName(sc),           m.turns,                 m.cols,             m.rows,             m.visual_rows,
+                nsToMs(m.cold_wall_ns), nsToMs(m.cold_cpu_ns),   nsToUs(m.wall.p50), nsToUs(m.wall.p95), nsToUs(m.wall.p99),
+                nsToUs(m.cpu.p50),      nsToUs(m.event_cpu.p50), m.arena_allocs.p50, m.arena_bytes.p50,  m.l0_allocs.p50,
+                m.l0_bytes.p50,         m.term_bytes.p50,        m.term_bytes.p95,   m.term_bytes.max,
+            });
+        }
+        try w.flush();
+    };
+    if (json) try w.writeAll("],\"huge\":[");
+    first = true;
+    const huge_md_cols = [_]u16{ 80, 200 };
+    const huge_md_bytes = [_]usize{ 256 * 1024, 1024 * 1024 };
+    for (huge_md_bytes) |b| for (huge_md_cols) |c| {
+        const m = try tui_mod.benchmarkHugeMarkdown(io, gpa, b, c, 40);
+        if (json) {
+            if (!first) try w.writeAll(",");
+            first = false;
+            try writeHugeJson(w, m);
+        } else try w.print("[huge md  ] bytes={d} lines={d} cols={d} rows={d} ingest_ms={d:.2} (cpu {d:.2}, allocs {d}) cold_frame_ms={d:.2} hot_frame_us={d:.1}\n", .{ m.input_bytes, m.input_lines, m.cols, m.rows, nsToMs(m.build_wall_ns), nsToMs(m.build_cpu_ns), m.build_allocs, nsToMs(m.cold_frame_wall_ns), nsToUs(m.hot_frame_wall_ns) });
+        try w.flush();
+    };
+    for ([_]bool{ false, true }) |split| {
+        const m = try tui_mod.benchmarkHugeDiff(io, gpa, 20000, split);
+        if (json) {
+            if (!first) try w.writeAll(",");
+            first = false;
+            try writeHugeJson(w, m);
+        } else try w.print("[huge diff] {s} lines={d} rows={d} layout_ms={d:.2} (cpu {d:.2}, allocs {d}, bytes {d})\n", .{ @tagName(m.kind), m.input_lines, m.rows, nsToMs(m.build_wall_ns), nsToMs(m.build_cpu_ns), m.build_allocs, m.build_bytes });
+    }
+    if (json) try w.writeAll("]}\n");
 }

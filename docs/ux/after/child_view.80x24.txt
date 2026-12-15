@@ -1,0 +1,24 @@
+ ◈ zbit [READ-ONLY]  coder (sub-run-1)                                 Esc root
+
+  ┃  Inspect allocator invariants
+
+     Checking L1 SegmentStore 边界与对齐…
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 👁 READ-ONLY · coder · ↑↓ Scroll · x Cancel · r Refresh · Esc Return
+ Ask  · qwen-35b · Max
+ inspecting child session (read-only)         »      — tok/s   ○ —       ↺ —

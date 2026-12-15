@@ -471,6 +471,23 @@ pub const SCALAR_CONFIG_SPECS = [_]ConfigScalarSpec{
         .include_in_format_json = true,
         .unset_supported = false,
     },
+    .{
+        .field_name = "trace_auto_enabled",
+        .key = "trace.auto_enabled",
+        .rpc_key = "trace_auto_enabled",
+        .cli_label = "trace.auto_enabled",
+        .panel_label = "auto trace",
+        .json_section = "trace",
+        .json_leaf = "auto_enabled",
+        .group = .safety,
+        .always_project_locked = true,
+        .save_in_global_json = true,
+        .expose_in_cli_show = true,
+        .expose_in_rpc_flat = true,
+        .expose_in_panel = true,
+        .include_in_format_json = true,
+        .unset_supported = false,
+    },
 };
 
 pub fn formatEnumStorage(val: anytype) []const u8 {
@@ -560,6 +577,7 @@ pub const ConfigStore = struct {
     speculative_enabled: bool = false,
     hooks_enabled: bool = true,
     mcp_enabled: bool = false,
+    trace_auto_enabled: bool = false,
 
     provenance: std.StringHashMapUnmanaged(FieldProvenance) = .empty,
     rejections: std.ArrayList(PolicyRejection) = .empty,
@@ -575,6 +593,7 @@ pub const ConfigStore = struct {
             .sandbox_enforcement = .auto,
             .hooks_enabled = true,
             .mcp_enabled = false,
+            .trace_auto_enabled = false,
         };
         errdefer store.deinit();
 
@@ -1205,10 +1224,14 @@ pub const ConfigStore = struct {
         var existing_parsed: ?std.json.Parsed(std.json.Value) = null;
         defer if (existing_parsed) |*p| p.deinit();
 
-        if (std.Io.Dir.cwd().readFileAlloc(io, self.global_config_path, self.l0, .limited(1024 * 1024))) |raw| {
+        if (std.Io.Dir.cwd().readFileAlloc(io, self.global_config_path, self.l0, .limited(1024 * 1024 +| 1))) |raw| {
             existing_raw = raw;
             existing_parsed = std.json.parseFromSlice(std.json.Value, self.l0, raw, .{ .ignore_unknown_fields = true }) catch null;
-        } else |_| {}
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            error.StreamTooLong => return error.ConfigFileTooLarge,
+            else => return err,
+        }
 
         const existing_root: ?std.json.ObjectMap = if (existing_parsed) |ep|
             if (ep.value == .object) ep.value.object else null
@@ -1296,8 +1319,8 @@ pub const ConfigStore = struct {
             }
         }
 
-        // 3. Managed sections (`tui`, `input`, `compaction`, `sandbox`, `mcp`), preserving unknown keys inside each section without snapshotting untouched defaults
-        const MANAGED_SECTIONS = [_][]const u8{ "tui", "input", "compaction", "sandbox", "mcp" };
+        // 3. Managed sections (`tui`, `input`, `compaction`, `sandbox`, `mcp`, `trace`), preserving unknown keys inside each section without snapshotting untouched defaults
+        const MANAGED_SECTIONS = [_][]const u8{ "tui", "input", "compaction", "sandbox", "mcp", "trace" };
         var emitted_sections: [MANAGED_SECTIONS.len]bool = @splat(false);
         inline for (MANAGED_SECTIONS, 0..) |sec, sec_idx| {
             var sec_w: std.Io.Writer.Allocating = .init(self.l0);
@@ -2237,7 +2260,7 @@ pub const ExtManager = struct {
     pub fn readSkill(self: *const ExtManager, io: std.Io, l1: std.mem.Allocator, name: []const u8) ![]const u8 {
         for (self.skills.items) |s| {
             if (std.mem.eql(u8, s.name, name)) {
-                return std.Io.Dir.cwd().readFileAlloc(io, s.path, l1, .limited(max_skill_body_bytes));
+                return std.Io.Dir.cwd().readFileAlloc(io, s.path, l1, .limited(max_skill_body_bytes +| 1));
             }
         }
         return error.SkillNotFound;
@@ -2246,7 +2269,7 @@ pub const ExtManager = struct {
     /// Format on-demand skill body for L1 tail injection (`<skill name="..." path="...">...</skill>`, owned_transfer).
     pub fn formatSkillTag(self: *const ExtManager, io: std.Io, l1: std.mem.Allocator, name: []const u8) ![]u8 {
         const entry = self.findSkill(name) orelse return error.SkillNotFound;
-        const body = try std.Io.Dir.cwd().readFileAlloc(io, entry.path, l1, .limited(max_skill_body_bytes));
+        const body = try std.Io.Dir.cwd().readFileAlloc(io, entry.path, l1, .limited(max_skill_body_bytes +| 1));
         defer l1.free(body);
 
         var w: std.Io.Writer.Allocating = .init(l1);
@@ -2740,6 +2763,10 @@ pub const McpCacheKey = struct {
         alloc.free(self.protocol_adapter_ver);
     }
 
+    pub fn clone(self: *const McpCacheKey, alloc: std.mem.Allocator) !McpCacheKey {
+        return cloneMcpCacheKey(alloc, self);
+    }
+
     pub fn eql(self: *const McpCacheKey, other: *const McpCacheKey) bool {
         return self.cache_format_ver == other.cache_format_ver and
             self.auth_generation == other.auth_generation and
@@ -2791,6 +2818,94 @@ pub const McpServerManifest = struct {
         return null;
     }
 };
+
+pub const McpIdentityVerification = enum {
+    matched,
+    server_not_found,
+    server_disabled,
+    identity_mismatch,
+};
+
+/// Pinned snapshot of a trusted MCP server's configuration and executable identity (`owned_transfer`
+/// on creation/clone; `borrowed_in_cb` when passed to verification or `callToolVerified`).
+///
+/// Security boundary (`ext.zig:5686`): `cache_key.canonical_exe_identity` is derived from fast
+/// `statFile` metadata (`path`, `inode`, `size`, `mtime.nanoseconds`) rather than eager whole-binary
+/// SHA-256 content hashing. It catches binary replacement, size changes, and mtime updates without
+/// startup hashing overhead, but cannot detect same-inode, same-size, same-mtime content tampering.
+pub const McpServerIdentity = struct {
+    /// owned_transfer: 9-field trusted identity tuple (`server_id`, `canonical_exe_identity`,
+    /// `ordered_argv_digest`, `cwd_scope`, `env_ref_digest`, `auth_scope_id`,
+    /// `protocol_adapter_ver`, `auth_generation`, `key_hash`).
+    cache_key: McpCacheKey,
+    /// owned_transfer: configured executable string from trusted registry.
+    command: []u8,
+    /// owned_transfer: canonical resolved executable path at snapshot time.
+    resolved_command: []u8,
+    /// SHA-256 hex digest binding `cache_key.key_hash`, `command`, and `resolved_command`.
+    identity_hash: [64]u8,
+
+    pub fn deinit(self: *McpServerIdentity, alloc: std.mem.Allocator) void {
+        self.cache_key.deinit(alloc);
+        alloc.free(self.command);
+        alloc.free(self.resolved_command);
+    }
+
+    /// Returns an `owned_transfer` deep copy of this server identity snapshot.
+    pub fn clone(self: *const McpServerIdentity, alloc: std.mem.Allocator) !McpServerIdentity {
+        return cloneMcpServerIdentityImpl(alloc, self);
+    }
+
+    /// Compares two server identity snapshots (`borrowed_in_cb`).
+    pub fn eql(self: *const McpServerIdentity, other: *const McpServerIdentity) bool {
+        return std.mem.eql(u8, &self.identity_hash, &other.identity_hash) and
+            std.mem.eql(u8, self.command, other.command) and
+            std.mem.eql(u8, self.resolved_command, other.resolved_command) and
+            self.cache_key.eql(&other.cache_key);
+    }
+};
+
+/// Computes a pinned `McpServerIdentity` snapshot from a validated `McpServerConfig`
+/// (`borrowed_in_cb`, returns `owned_transfer`).
+pub fn computeServerIdentity(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    cfg: *const McpServerConfig,
+) !McpServerIdentity {
+    return computeServerIdentityImpl(io, alloc, cfg);
+}
+
+pub const mcp_default_schema_max_depth: usize = 16;
+pub const mcp_default_schema_max_nodes: usize = 4096;
+
+pub const McpSchemaLimits = struct {
+    max_depth: usize = mcp_default_schema_max_depth,
+    max_nodes: usize = mcp_default_schema_max_nodes,
+};
+
+pub const McpSchemaValidationResult = struct {
+    valid: bool,
+    /// owned_transfer: human-readable validation error when `valid == false` (empty when `valid == true`).
+    reason: []u8,
+
+    pub fn deinit(self: *McpSchemaValidationResult, alloc: std.mem.Allocator) void {
+        if (self.reason.len > 0) alloc.free(self.reason);
+        self.* = .{ .valid = false, .reason = &.{} };
+    }
+};
+
+/// Validates `arguments_json` (`borrowed_in_cb`, empty/whitespace treated as `{}`) against an MCP
+/// tool's JSON Schema subset (`schema_json`, `borrowed_in_cb`) with bounded depth and traversal limits.
+/// Fails closed on malformed schemas, external `$ref`, and unsupported constraint keywords.
+/// Returns `owned_transfer` `McpSchemaValidationResult` (caller frees via `deinit(alloc)`).
+pub fn validateMcpToolArguments(
+    alloc: std.mem.Allocator,
+    schema_json: []const u8,
+    arguments_json: []const u8,
+    limits: McpSchemaLimits,
+) !McpSchemaValidationResult {
+    return validateMcpToolArgumentsImpl(alloc, schema_json, arguments_json, limits);
+}
 
 /// Compare an expected cached tool schema hash against a live server manifest before invocation.
 pub fn validateToolSchemaMatch(
@@ -3033,6 +3148,45 @@ pub const McpManager = struct {
         return mcpRefreshServerManifestImpl(self, io, alloc, server_id, cancel_flag);
     }
 
+    /// Snapshot trusted server identity for approval pinning (`owned_transfer`).
+    pub fn snapshotServerIdentity(
+        self: *const McpManager,
+        io: std.Io,
+        alloc: std.mem.Allocator,
+        server_id: []const u8,
+    ) !McpServerIdentity {
+        const cfg = self.registry.findServer(server_id) orelse return error.McpServerNotFound;
+        if (!cfg.enabled) return error.McpServerDisabled;
+        return computeServerIdentityImpl(io, alloc, cfg);
+    }
+
+    /// Re-verify a previously pinned server identity against current registry config and executable stat (`borrowed_in_cb`).
+    pub fn verifyServerIdentity(
+        self: *const McpManager,
+        io: std.Io,
+        alloc: std.mem.Allocator,
+        expected: *const McpServerIdentity,
+    ) !McpIdentityVerification {
+        return verifyServerIdentityImpl(self, io, alloc, expected);
+    }
+
+    /// Invoke an MCP tool on an enabled server with optional live schema verification,
+    /// pinned `expected_identity` (`borrowed_in_cb`) verification, and cancellation.
+    /// Returns `McpCallResult` (`owned_transfer`) with explicit `McpCallOutcome` classification.
+    pub fn callToolVerified(
+        self: *McpManager,
+        io: std.Io,
+        alloc: std.mem.Allocator,
+        server_id: []const u8,
+        tool_name: []const u8,
+        arguments_json: []const u8,
+        expected_schema_hash: ?[]const u8,
+        expected_identity: ?*const McpServerIdentity,
+        cancel_flag: ?*const std.atomic.Value(bool),
+    ) !McpCallResult {
+        return mcpCallToolImpl(self, io, alloc, server_id, tool_name, arguments_json, expected_schema_hash, expected_identity, cancel_flag);
+    }
+
     /// Invoke an MCP tool on an enabled server with optional live schema verification and cancellation.
     /// Returns `McpCallResult` (`owned_transfer`) with explicit `McpCallOutcome` classification.
     pub fn callTool(
@@ -3045,7 +3199,7 @@ pub const McpManager = struct {
         expected_schema_hash: ?[]const u8,
         cancel_flag: ?*const std.atomic.Value(bool),
     ) !McpCallResult {
-        return mcpCallToolImpl(self, io, alloc, server_id, tool_name, arguments_json, expected_schema_hash, cancel_flag);
+        return mcpCallToolImpl(self, io, alloc, server_id, tool_name, arguments_json, expected_schema_hash, null, cancel_flag);
     }
 
     /// Return cached manifest pointer if present and matching current server cache key (`immutable_shared`).
@@ -3728,7 +3882,7 @@ fn matchJsonSecretField(input: []const u8, pos: usize) ?JsonSecretSpan {
 }
 
 fn readOptionalTextFile(io: std.Io, alloc: std.mem.Allocator, path: []const u8, max_bytes: usize) ?[]u8 {
-    return std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(max_bytes)) catch null;
+    return std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(max_bytes +| 1)) catch null;
 }
 
 fn isProjectRoot(io: std.Io, path: []const u8) bool {
@@ -4902,7 +5056,7 @@ fn scanAgentsDir(
             }
         }
 
-        const raw = dir.readFileAlloc(io, entry.name, l0, .limited(max_agent_def_bytes)) catch |err| switch (err) {
+        const raw = dir.readFileAlloc(io, entry.name, l0, .limited(max_agent_def_bytes +| 1)) catch |err| switch (err) {
             error.StreamTooLong => {
                 try appendAgentWarning(l0, warnings, agent_file, source, "agent definition exceeds 64 KiB limit");
                 continue;
@@ -5684,7 +5838,10 @@ fn computeEnvRefDigest(alloc: std.mem.Allocator, cfg: *const McpServerConfig) ![
 }
 
 fn computeExecutableIdentityAlloc(io: std.Io, alloc: std.mem.Allocator, resolved_path: []const u8) ![]u8 {
-    // Fast stat-only identity (no eager whole-binary hashing on startup) while still detecting replacement/edit
+    // Fast stat-only identity (no eager whole-binary hashing on startup) while still detecting
+    // binary replacement, size changes, and mtime updates.
+    // Boundary: does NOT hash file bytes, so an in-place overwrite that preserves inode, size,
+    // and mtime nanoseconds (e.g. via explicit utimensat) will match the same stat identity.
     const st = std.Io.Dir.cwd().statFile(io, resolved_path, .{ .follow_symlinks = true }) catch {
         return alloc.print("path={s}|missing", .{resolved_path});
     };
@@ -5770,6 +5927,71 @@ fn cloneMcpCacheKey(alloc: std.mem.Allocator, src: *const McpCacheKey) !McpCache
         .auth_generation = src.auth_generation,
         .key_hash = src.key_hash,
     };
+}
+
+fn computeServerIdentityHash(
+    key_hash: *const [64]u8,
+    command: []const u8,
+    resolved_command: []const u8,
+) [64]u8 {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    hashLengthPrefixedField(&h, key_hash);
+    hashLengthPrefixedField(&h, command);
+    hashLengthPrefixedField(&h, resolved_command);
+    var digest: [32]u8 = undefined;
+    h.final(&digest);
+    return std.fmt.bytesToHex(digest, .lower);
+}
+
+fn computeServerIdentityImpl(io: std.Io, alloc: std.mem.Allocator, cfg: *const McpServerConfig) !McpServerIdentity {
+    var ck = try computeMcpCacheKeyImpl(io, alloc, cfg);
+    errdefer ck.deinit(alloc);
+
+    const cmd = try alloc.dupe(u8, cfg.command);
+    errdefer alloc.free(cmd);
+    const res_cmd = try alloc.dupe(u8, cfg.resolved_command);
+    errdefer alloc.free(res_cmd);
+
+    const id_hash = computeServerIdentityHash(&ck.key_hash, cmd, res_cmd);
+    return .{
+        .cache_key = ck,
+        .command = cmd,
+        .resolved_command = res_cmd,
+        .identity_hash = id_hash,
+    };
+}
+
+fn cloneMcpServerIdentityImpl(alloc: std.mem.Allocator, src: *const McpServerIdentity) !McpServerIdentity {
+    var ck = try cloneMcpCacheKey(alloc, &src.cache_key);
+    errdefer ck.deinit(alloc);
+
+    const cmd = try alloc.dupe(u8, src.command);
+    errdefer alloc.free(cmd);
+    const res_cmd = try alloc.dupe(u8, src.resolved_command);
+    errdefer alloc.free(res_cmd);
+
+    return .{
+        .cache_key = ck,
+        .command = cmd,
+        .resolved_command = res_cmd,
+        .identity_hash = src.identity_hash,
+    };
+}
+
+fn verifyServerIdentityImpl(
+    mgr: *const McpManager,
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    expected: *const McpServerIdentity,
+) !McpIdentityVerification {
+    const cfg = mgr.registry.findServer(expected.cache_key.server_id) orelse return .server_not_found;
+    if (!cfg.enabled) return .server_disabled;
+
+    var current = try computeServerIdentityImpl(io, alloc, cfg);
+    defer current.deinit(alloc);
+
+    if (!expected.eql(&current)) return .identity_mismatch;
+    return .matched;
 }
 
 fn cloneMcpManifest(alloc: std.mem.Allocator, src: *const McpServerManifest) !*McpServerManifest {
@@ -5949,6 +6171,7 @@ const McpLiveServer = struct {
     max_frame_bytes: usize,
     max_json_depth: usize,
     max_notifications_per_call: usize,
+    spawn_identity_hash: [64]u8,
 
     write_mutex: std.Io.Mutex = .init,
     stdin_file: ?std.Io.File = null,
@@ -6601,6 +6824,12 @@ fn spawnLiveServerProcess(mgr: *McpManager, io: std.Io, cfg: *const McpServerCon
     const sver = try mgr.l0.dupe(u8, "");
     errdefer mgr.l0.free(sver);
 
+    const spawn_id_hash = blk: {
+        var id_snap = try computeServerIdentityImpl(io, mgr.l0, cfg);
+        defer id_snap.deinit(mgr.l0);
+        break :blk id_snap.identity_hash;
+    };
+
     const srv = try mgr.l0.create(McpLiveServer);
     srv.* = .{
         .io = io,
@@ -6611,6 +6840,7 @@ fn spawnLiveServerProcess(mgr: *McpManager, io: std.Io, cfg: *const McpServerCon
         .max_frame_bytes = mgr.opts.max_frame_bytes,
         .max_json_depth = mgr.opts.max_json_depth,
         .max_notifications_per_call = mgr.opts.max_notifications_per_call,
+        .spawn_identity_hash = spawn_id_hash,
         .stdin_file = stdin_file,
         .stderr_output = mem_mod.BoundedOutput.init(),
         .server_name = sname,
@@ -6902,24 +7132,29 @@ fn ensureServerReadyLocked(
         srv.mutex.unlock(io);
 
         if (healthy) {
-            if (force_refresh_manifest or dirty or srv.live_manifest == null) {
-                const fresh = runAdapterFetchManifestLocked(mgr, io, srv, cfg, extra_secrets, cancel_flag) catch |err| {
-                    slot.setLiveLocked(null);
-                    shutdownAndDestroyLiveServer(mgr.l0, io, srv, mgr.opts.shutdown_grace_ms);
-                    recordSlotFailureAndBackoff(mgr, slot, cfg.id);
-                    return err;
-                };
-                if (srv.live_manifest) |old| {
-                    old.deinit(mgr.l0);
-                    mgr.l0.destroy(old);
+            var cur_id = try computeServerIdentityImpl(io, mgr.l0, cfg);
+            const identity_matches = std.mem.eql(u8, &srv.spawn_identity_hash, &cur_id.identity_hash);
+            cur_id.deinit(mgr.l0);
+            if (identity_matches) {
+                if (force_refresh_manifest or dirty or srv.live_manifest == null) {
+                    const fresh = runAdapterFetchManifestLocked(mgr, io, srv, cfg, extra_secrets, cancel_flag) catch |err| {
+                        slot.setLiveLocked(null);
+                        shutdownAndDestroyLiveServer(mgr.l0, io, srv, mgr.opts.shutdown_grace_ms);
+                        recordSlotFailureAndBackoff(mgr, slot, cfg.id);
+                        return err;
+                    };
+                    if (srv.live_manifest) |old| {
+                        old.deinit(mgr.l0);
+                        mgr.l0.destroy(old);
+                    }
+                    srv.live_manifest = fresh;
+                    srv.mutex.lockUncancelable(io);
+                    srv.manifest_dirty = false;
+                    srv.mutex.unlock(io);
+                    try storeAndPersistManifest(mgr, io, cfg.id, fresh);
                 }
-                srv.live_manifest = fresh;
-                srv.mutex.lockUncancelable(io);
-                srv.manifest_dirty = false;
-                srv.mutex.unlock(io);
-                try storeAndPersistManifest(mgr, io, cfg.id, fresh);
+                return srv;
             }
-            return srv;
         }
 
         // Unhealthy live server -> tear down cleanly before restarting
@@ -7165,13 +7400,40 @@ fn loadDiskManifestCacheIfNeeded(mgr: *McpManager, io: std.Io) void {
                 break;
             };
             const tdesc = getJsonStr(tv.object, "description") orelse "";
-            const tschema = getJsonStr(tv.object, "input_schema_json") orelse "{\"type\":\"object\"}";
+            const tschema_raw = getJsonStr(tv.object, "input_schema_json") orelse {
+                ok_tools = false;
+                break;
+            };
             const thash_s = getJsonStr(tv.object, "schema_hash") orelse {
                 ok_tools = false;
                 break;
             };
             var thash: [64]u8 = undefined;
             if (!copyFixed64(&thash, thash_s)) {
+                ok_tools = false;
+                break;
+            }
+            if (!std.unicode.utf8ValidateSlice(tschema_raw) or !validateJsonNestingDepth(tschema_raw, mgr.opts.max_json_depth)) {
+                ok_tools = false;
+                break;
+            }
+            const parsed_tschema = std.json.parseFromSlice(std.json.Value, mgr.l0, tschema_raw, .{}) catch {
+                ok_tools = false;
+                break;
+            };
+            defer parsed_tschema.deinit();
+            if (parsed_tschema.value != .object) {
+                ok_tools = false;
+                break;
+            }
+            var canon_sw: std.Io.Writer.Allocating = .init(mgr.l0);
+            defer canon_sw.deinit();
+            writeCanonicalJsonValue(mgr.l0, &canon_sw.writer, parsed_tschema.value, 0, mgr.opts.max_json_depth) catch {
+                ok_tools = false;
+                break;
+            };
+            const computed_hash = sha256HexBytes(canon_sw.written());
+            if (!std.mem.eql(u8, &computed_hash, &thash)) {
                 ok_tools = false;
                 break;
             }
@@ -7196,7 +7458,7 @@ fn loadDiskManifestCacheIfNeeded(mgr: *McpManager, io: std.Io) void {
                 ok_tools = false;
                 break;
             };
-            const schema_dup = mgr.l0.dupe(u8, tschema) catch {
+            const schema_dup = canon_sw.toOwnedSlice() catch {
                 mgr.l0.free(name_dup);
                 mgr.l0.free(desc_dup);
                 ok_tools = false;
@@ -7580,6 +7842,406 @@ fn extractToolCallContentAlloc(
     return sanitizeMcpTextImpl(alloc, raw_w.written(), extra_secrets);
 }
 
+const SchemaValidationBudget = struct {
+    max_depth: usize,
+    max_nodes: usize,
+    nodes_visited: usize = 0,
+
+    fn step(self: *SchemaValidationBudget) bool {
+        self.nodes_visited += 1;
+        return self.nodes_visited <= self.max_nodes;
+    }
+};
+
+fn failValidation(alloc: std.mem.Allocator, comptime fmt: []const u8, args: anytype) !McpSchemaValidationResult {
+    return .{
+        .valid = false,
+        .reason = try alloc.print(fmt, args),
+    };
+}
+
+fn isValidSchemaTypeName(t: []const u8) bool {
+    return std.mem.eql(u8, t, "object") or
+        std.mem.eql(u8, t, "array") or
+        std.mem.eql(u8, t, "string") or
+        std.mem.eql(u8, t, "integer") or
+        std.mem.eql(u8, t, "number") or
+        std.mem.eql(u8, t, "boolean") or
+        std.mem.eql(u8, t, "null");
+}
+
+fn isSafeSchemaAnnotationKey(k: []const u8) bool {
+    return std.mem.eql(u8, k, "title") or
+        std.mem.eql(u8, k, "description") or
+        std.mem.eql(u8, k, "default") or
+        std.mem.eql(u8, k, "examples") or
+        std.mem.eql(u8, k, "$comment") or
+        std.mem.eql(u8, k, "$schema") or
+        std.mem.eql(u8, k, "readOnly") or
+        std.mem.eql(u8, k, "writeOnly") or
+        std.mem.eql(u8, k, "deprecated");
+}
+
+fn countAnnotationValueNodes(
+    alloc: std.mem.Allocator,
+    val: std.json.Value,
+    depth: usize,
+    budget: *SchemaValidationBudget,
+    path: []const u8,
+) !?McpSchemaValidationResult {
+    if (depth > budget.max_depth) {
+        return try failValidation(alloc, "Schema annotation at '{s}' exceeds max depth {d}.", .{ path, budget.max_depth });
+    }
+    if (!budget.step()) {
+        return try failValidation(alloc, "Schema exceeds max node traversal limit {d}.", .{budget.max_nodes});
+    }
+    switch (val) {
+        .array => |arr| {
+            for (arr.items) |item| {
+                if (try countAnnotationValueNodes(alloc, item, depth + 1, budget, path)) |bad| return bad;
+            }
+        },
+        .object => |obj| {
+            var it = obj.iterator();
+            while (it.next()) |e| {
+                if (try countAnnotationValueNodes(alloc, e.value_ptr.*, depth + 1, budget, path)) |bad| return bad;
+            }
+        },
+        else => {},
+    }
+    return null;
+}
+
+fn validateSchemaNodeImpl(
+    alloc: std.mem.Allocator,
+    schema_obj: std.json.ObjectMap,
+    path: []const u8,
+    depth: usize,
+    budget: *SchemaValidationBudget,
+) anyerror!?McpSchemaValidationResult {
+    if (depth > budget.max_depth) {
+        return try failValidation(alloc, "Schema at '{s}' exceeds max depth {d}.", .{ path, budget.max_depth });
+    }
+    if (!budget.step()) {
+        return try failValidation(alloc, "Schema exceeds max node traversal limit {d}.", .{budget.max_nodes});
+    }
+
+    var it = schema_obj.iterator();
+    while (it.next()) |entry| {
+        const key = entry.key_ptr.*;
+        const val = entry.value_ptr.*;
+
+        if (std.mem.eql(u8, key, "$ref") or std.mem.eql(u8, key, "$dynamicRef") or std.mem.eql(u8, key, "$recursiveRef")) {
+            return try failValidation(alloc, "Unsupported/external schema reference '{s}' at '{s}'.", .{ key, path });
+        }
+
+        if (std.mem.eql(u8, key, "type")) {
+            switch (val) {
+                .string => |ts| {
+                    if (!isValidSchemaTypeName(ts)) {
+                        return try failValidation(alloc, "Unsupported schema type '{s}' at '{s}'.", .{ ts, path });
+                    }
+                },
+                .array => |arr| {
+                    if (arr.items.len == 0) {
+                        return try failValidation(alloc, "Schema 'type' array must not be empty at '{s}'.", .{path});
+                    }
+                    if (!budget.step()) {
+                        return try failValidation(alloc, "Schema exceeds max node traversal limit {d}.", .{budget.max_nodes});
+                    }
+                    for (arr.items) |item| {
+                        if (!budget.step()) {
+                            return try failValidation(alloc, "Schema exceeds max node traversal limit {d}.", .{budget.max_nodes});
+                        }
+                        if (item != .string or !isValidSchemaTypeName(item.string)) {
+                            return try failValidation(alloc, "Invalid schema type entry in 'type' array at '{s}'.", .{path});
+                        }
+                    }
+                },
+                else => return try failValidation(alloc, "Schema 'type' must be a string or array of strings at '{s}'.", .{path}),
+            }
+        } else if (std.mem.eql(u8, key, "properties")) {
+            if (val != .object) {
+                return try failValidation(alloc, "Schema 'properties' must be an object at '{s}'.", .{path});
+            }
+            var pit = val.object.iterator();
+            while (pit.next()) |pe| {
+                if (pe.value_ptr.* != .object) {
+                    return try failValidation(alloc, "Property schema '{s}.{s}' must be an object.", .{ path, pe.key_ptr.* });
+                }
+                const child_path = try alloc.print("{s}.{s}", .{ path, pe.key_ptr.* });
+                defer alloc.free(child_path);
+                if (try validateSchemaNodeImpl(alloc, pe.value_ptr.*.object, child_path, depth + 1, budget)) |bad| {
+                    return bad;
+                }
+            }
+        } else if (std.mem.eql(u8, key, "required")) {
+            if (val != .array) {
+                return try failValidation(alloc, "Schema 'required' must be an array of strings at '{s}'.", .{path});
+            }
+            if (!budget.step()) {
+                return try failValidation(alloc, "Schema exceeds max node traversal limit {d}.", .{budget.max_nodes});
+            }
+            for (val.array.items) |req_item| {
+                if (!budget.step()) {
+                    return try failValidation(alloc, "Schema exceeds max node traversal limit {d}.", .{budget.max_nodes});
+                }
+                if (req_item != .string) {
+                    return try failValidation(alloc, "Schema 'required' entries must be strings at '{s}'.", .{path});
+                }
+            }
+        } else if (std.mem.eql(u8, key, "additionalProperties")) {
+            switch (val) {
+                .bool => {},
+                .object => |ap_obj| {
+                    const ap_path = try alloc.print("{s}.<additionalProperties>", .{path});
+                    defer alloc.free(ap_path);
+                    if (try validateSchemaNodeImpl(alloc, ap_obj, ap_path, depth + 1, budget)) |bad| {
+                        return bad;
+                    }
+                },
+                else => return try failValidation(alloc, "Schema 'additionalProperties' must be a boolean or object at '{s}'.", .{path}),
+            }
+        } else if (std.mem.eql(u8, key, "items")) {
+            if (val != .object) {
+                return try failValidation(alloc, "Schema 'items' must be a single schema object at '{s}'.", .{path});
+            }
+            const items_path = try alloc.print("{s}[]", .{path});
+            defer alloc.free(items_path);
+            if (try validateSchemaNodeImpl(alloc, val.object, items_path, depth + 1, budget)) |bad| {
+                return bad;
+            }
+        } else if (isSafeSchemaAnnotationKey(key)) {
+            if (std.mem.eql(u8, key, "title") or std.mem.eql(u8, key, "description") or std.mem.eql(u8, key, "$comment") or std.mem.eql(u8, key, "$schema")) {
+                if (val != .string) {
+                    return try failValidation(alloc, "Schema annotation '{s}' must be a string at '{s}'.", .{ key, path });
+                }
+            } else if (std.mem.eql(u8, key, "readOnly") or std.mem.eql(u8, key, "writeOnly") or std.mem.eql(u8, key, "deprecated")) {
+                if (val != .bool) {
+                    return try failValidation(alloc, "Schema annotation '{s}' must be a boolean at '{s}'.", .{ key, path });
+                }
+            } else if (std.mem.eql(u8, key, "examples")) {
+                if (val != .array) {
+                    return try failValidation(alloc, "Schema annotation 'examples' must be an array at '{s}'.", .{path});
+                }
+                if (try countAnnotationValueNodes(alloc, val, depth + 1, budget, path)) |bad| return bad;
+            } else if (std.mem.eql(u8, key, "default")) {
+                if (try countAnnotationValueNodes(alloc, val, depth + 1, budget, path)) |bad| return bad;
+            }
+        } else {
+            return try failValidation(alloc, "Unsupported JSON Schema keyword '{s}' at '{s}'.", .{ key, path });
+        }
+    }
+
+    return null;
+}
+
+fn jsonValueMatchesTypeName(val: std.json.Value, type_name: []const u8) bool {
+    if (std.mem.eql(u8, type_name, "object")) return val == .object;
+    if (std.mem.eql(u8, type_name, "array")) return val == .array;
+    if (std.mem.eql(u8, type_name, "string")) return val == .string;
+    if (std.mem.eql(u8, type_name, "boolean")) return val == .bool;
+    if (std.mem.eql(u8, type_name, "null")) return val == .null;
+    if (std.mem.eql(u8, type_name, "integer")) {
+        return switch (val) {
+            .integer => true,
+            .float => |f| std.math.isFinite(f) and @trunc(f) == f,
+            .number_string => |ns| blk: {
+                if (std.mem.indexOfAny(u8, ns, ".eE") == null) {
+                    _ = std.fmt.parseInt(i128, ns, 10) catch break :blk false;
+                    break :blk true;
+                }
+                const f = std.fmt.parseFloat(f64, ns) catch break :blk false;
+                break :blk std.math.isFinite(f) and @trunc(f) == f;
+            },
+            else => false,
+        };
+    }
+    if (std.mem.eql(u8, type_name, "number")) {
+        return switch (val) {
+            .integer => true,
+            .float => |f| std.math.isFinite(f),
+            .number_string => |ns| blk: {
+                const f = std.fmt.parseFloat(f64, ns) catch break :blk false;
+                break :blk std.math.isFinite(f);
+            },
+            else => false,
+        };
+    }
+    return false;
+}
+
+fn jsonValueTypeLabel(val: std.json.Value) []const u8 {
+    return switch (val) {
+        .null => "null",
+        .bool => "boolean",
+        .integer => "integer",
+        .float, .number_string => "number",
+        .string => "string",
+        .array => "array",
+        .object => "object",
+    };
+}
+
+fn validateValueAgainstSchemaImpl(
+    alloc: std.mem.Allocator,
+    val: std.json.Value,
+    schema_opt: ?std.json.ObjectMap,
+    path: []const u8,
+    depth: usize,
+    budget: *SchemaValidationBudget,
+) anyerror!?McpSchemaValidationResult {
+    if (depth > budget.max_depth) {
+        return try failValidation(alloc, "Arguments at '{s}' exceed max depth {d}.", .{ path, budget.max_depth });
+    }
+    if (!budget.step()) {
+        return try failValidation(alloc, "Arguments exceed max node traversal limit {d}.", .{budget.max_nodes});
+    }
+
+    if (schema_opt) |schema_obj| {
+        if (schema_obj.get("type")) |tv| {
+            const type_ok = switch (tv) {
+                .string => |ts| jsonValueMatchesTypeName(val, ts),
+                .array => |arr| blk: {
+                    for (arr.items) |item| {
+                        if (jsonValueMatchesTypeName(val, item.string)) break :blk true;
+                    }
+                    break :blk false;
+                },
+                else => false,
+            };
+            if (!type_ok) {
+                const expected_desc = switch (tv) {
+                    .string => |ts| ts,
+                    else => "allowed schema type",
+                };
+                return try failValidation(
+                    alloc,
+                    "Type mismatch at '{s}': expected {s}, got {s}.",
+                    .{ path, expected_desc, jsonValueTypeLabel(val) },
+                );
+            }
+        }
+    }
+
+    switch (val) {
+        .object => |obj| {
+            if (schema_opt) |schema_obj| {
+                if (schema_obj.get("required")) |rv| {
+                    for (rv.array.items) |req_item| {
+                        if (!budget.step()) {
+                            return try failValidation(alloc, "Arguments exceed max node traversal limit {d}.", .{budget.max_nodes});
+                        }
+                        if (!obj.contains(req_item.string)) {
+                            return try failValidation(
+                                alloc,
+                                "Missing required property '{s}' at '{s}'.",
+                                .{ req_item.string, path },
+                            );
+                        }
+                    }
+                }
+            }
+
+            const props_opt: ?std.json.ObjectMap = if (schema_opt) |so| (if (so.get("properties")) |pv| pv.object else null) else null;
+            const ap_opt: ?std.json.Value = if (schema_opt) |so| so.get("additionalProperties") else null;
+
+            var it = obj.iterator();
+            while (it.next()) |entry| {
+                const prop_name = entry.key_ptr.*;
+                const prop_val = entry.value_ptr.*;
+                var child_schema_opt: ?std.json.ObjectMap = null;
+                if (props_opt != null and props_opt.?.get(prop_name) != null) {
+                    child_schema_opt = props_opt.?.get(prop_name).?.object;
+                } else if (ap_opt) |ap| {
+                    switch (ap) {
+                        .bool => |allowed| {
+                            if (!allowed) {
+                                return try failValidation(
+                                    alloc,
+                                    "Additional property '{s}' is not allowed at '{s}'.",
+                                    .{ prop_name, path },
+                                );
+                            }
+                        },
+                        .object => |ap_schema| {
+                            child_schema_opt = ap_schema;
+                        },
+                        else => {},
+                    }
+                }
+
+                const child_path = try alloc.print("{s}.{s}", .{ path, prop_name });
+                defer alloc.free(child_path);
+                if (try validateValueAgainstSchemaImpl(alloc, prop_val, child_schema_opt, child_path, depth + 1, budget)) |bad| {
+                    return bad;
+                }
+            }
+        },
+        .array => |arr| {
+            const items_schema_opt: ?std.json.ObjectMap = if (schema_opt) |so| (if (so.get("items")) |sv| sv.object else null) else null;
+            for (arr.items, 0..) |elem, idx| {
+                const elem_path = try alloc.print("{s}[{d}]", .{ path, idx });
+                defer alloc.free(elem_path);
+                if (try validateValueAgainstSchemaImpl(alloc, elem, items_schema_opt, elem_path, depth + 1, budget)) |bad| {
+                    return bad;
+                }
+            }
+        },
+        else => {},
+    }
+
+    return null;
+}
+
+fn validateMcpToolArgumentsImpl(
+    alloc: std.mem.Allocator,
+    schema_json: []const u8,
+    arguments_json: []const u8,
+    limits: McpSchemaLimits,
+) !McpSchemaValidationResult {
+    if (!std.unicode.utf8ValidateSlice(schema_json) or !validateJsonNestingDepth(schema_json, mcp_max_json_depth)) {
+        return try failValidation(alloc, "Malformed or overly nested tool inputSchema JSON.", .{});
+    }
+    const parsed_schema = std.json.parseFromSlice(std.json.Value, alloc, schema_json, .{}) catch {
+        return try failValidation(alloc, "Malformed tool inputSchema JSON.", .{});
+    };
+    defer parsed_schema.deinit();
+    if (parsed_schema.value != .object) {
+        return try failValidation(alloc, "Tool inputSchema root must be a JSON object.", .{});
+    }
+
+    var schema_budget: SchemaValidationBudget = .{
+        .max_depth = limits.max_depth,
+        .max_nodes = limits.max_nodes,
+    };
+    if (try validateSchemaNodeImpl(alloc, parsed_schema.value.object, "$", 0, &schema_budget)) |bad| {
+        return bad;
+    }
+
+    const eff_args = if (std.mem.trim(u8, arguments_json, " \t\r\n").len == 0) "{}" else arguments_json;
+    if (!std.unicode.utf8ValidateSlice(eff_args) or !validateJsonNestingDepth(eff_args, mcp_max_json_depth)) {
+        return try failValidation(alloc, "Invalid or overly nested MCP tool arguments JSON.", .{});
+    }
+    const parsed_args = std.json.parseFromSlice(std.json.Value, alloc, eff_args, .{}) catch {
+        return try failValidation(alloc, "Malformed MCP tool arguments JSON.", .{});
+    };
+    defer parsed_args.deinit();
+    if (parsed_args.value != .object) {
+        return try failValidation(alloc, "MCP tool arguments must be a JSON object.", .{});
+    }
+
+    var value_budget: SchemaValidationBudget = .{
+        .max_depth = limits.max_depth,
+        .max_nodes = limits.max_nodes,
+    };
+    if (try validateValueAgainstSchemaImpl(alloc, parsed_args.value, parsed_schema.value.object, "$", 0, &value_budget)) |bad| {
+        return bad;
+    }
+
+    return .{ .valid = true, .reason = &.{} };
+}
+
 fn mcpCallToolImpl(
     mgr: *McpManager,
     io: std.Io,
@@ -7588,6 +8250,7 @@ fn mcpCallToolImpl(
     tool_name: []const u8,
     arguments_json: []const u8,
     expected_schema_hash: ?[]const u8,
+    expected_identity: ?*const McpServerIdentity,
     cancel_flag: ?*const std.atomic.Value(bool),
 ) !McpCallResult {
     const cfg = mgr.registry.findServer(server_id) orelse {
@@ -7610,6 +8273,23 @@ fn mcpCallToolImpl(
             .content = try alloc.print("MCP protocol adapter '{s}' is not yet implemented.", .{cfg.protocol.versionString()}),
             .stderr_summary = try alloc.dupe(u8, ""),
         };
+    }
+    if (expected_identity) |exp_id| {
+        if (!std.mem.eql(u8, exp_id.cache_key.server_id, server_id)) {
+            return .{
+                .outcome = .not_started_error,
+                .content = try alloc.print("MCP server identity mismatch for '{s}'; invocation refused before dispatch.", .{server_id}),
+                .stderr_summary = try alloc.dupe(u8, ""),
+            };
+        }
+        const id_status = try verifyServerIdentityImpl(mgr, io, alloc, exp_id);
+        if (id_status != .matched) {
+            return .{
+                .outcome = .not_started_error,
+                .content = try alloc.print("MCP server '{s}' identity verification failed ({s}); invocation refused before dispatch.", .{ server_id, @tagName(id_status) }),
+                .stderr_summary = try alloc.dupe(u8, ""),
+            };
+        }
     }
 
     // Validate arguments JSON is an object within depth limits BEFORE starting/transmitting
@@ -7645,6 +8325,17 @@ fn mcpCallToolImpl(
     slot.in_use.store(true, .release);
     defer slot.in_use.store(false, .release);
 
+    if (expected_identity) |exp_id| {
+        const id_status = try verifyServerIdentityImpl(mgr, io, alloc, exp_id);
+        if (id_status != .matched) {
+            return .{
+                .outcome = .not_started_error,
+                .content = try alloc.print("MCP server '{s}' identity verification failed ({s}); invocation refused before dispatch.", .{ server_id, @tagName(id_status) }),
+                .stderr_summary = try alloc.dupe(u8, ""),
+            };
+        }
+    }
+
     const extra_secrets = try collectExtraSecretsAlloc(alloc, mgr, cfg);
     defer alloc.free(extra_secrets);
 
@@ -7655,6 +8346,18 @@ fn mcpCallToolImpl(
             .stderr_summary = try alloc.dupe(u8, ""),
         };
     };
+
+    if (expected_identity) |exp_id| {
+        if (!std.mem.eql(u8, &srv.spawn_identity_hash, &exp_id.identity_hash)) {
+            const stderr_sum = try snapshotStderrSanitizedAlloc(alloc, io, srv, extra_secrets);
+            return .{
+                .outcome = .not_started_error,
+                .content = try alloc.print("MCP server '{s}' live process identity mismatch; invocation refused before dispatch.", .{server_id}),
+                .stderr_summary = stderr_sum,
+                .generation = srv.generation,
+            };
+        }
+    }
 
     // Live schema mismatch gate BEFORE transmitting tools/call
     if (expected_schema_hash) |exp_hash| {
@@ -7672,6 +8375,22 @@ fn mcpCallToolImpl(
                 .schema_mismatch = (val == .schema_mismatch),
                 .generation = srv.generation,
             };
+        }
+    }
+
+    if (srv.live_manifest) |lm| {
+        if (lm.findTool(tool_name)) |tmeta| {
+            var arg_val = try validateMcpToolArgumentsImpl(alloc, tmeta.input_schema_json, eff_args, .{});
+            defer arg_val.deinit(alloc);
+            if (!arg_val.valid) {
+                const stderr_sum = try snapshotStderrSanitizedAlloc(alloc, io, srv, extra_secrets);
+                return .{
+                    .outcome = .not_started_error,
+                    .content = try alloc.print("MCP tool '{s}' arguments failed schema validation ({s}); invocation refused before dispatch.", .{ tool_name, arg_val.reason }),
+                    .stderr_summary = stderr_sum,
+                    .generation = srv.generation,
+                };
+            }
         }
     }
 
@@ -7914,6 +8633,7 @@ test "V3-Model 5: 6-layer ConfigStore locks high-risk keys from project layer" {
     try std.testing.expectEqual(SandboxMode.workspace_write, cfg.sandbox);
     try std.testing.expect(cfg.hooks_enabled);
     try std.testing.expect(!cfg.mcp_enabled);
+    try std.testing.expect(!cfg.trace_auto_enabled);
     try std.testing.expectEqual(PermissionMode.ask, cfg.permission_mode);
 
     // Layer 5 (plugin) -> Layer 4 (global)
@@ -7933,6 +8653,7 @@ test "V3-Model 5: 6-layer ConfigStore locks high-risk keys from project layer" {
         \\  "sandbox": "full",
         \\  "hooks": {"enabled": false},
         \\  "mcp": {"enabled": true},
+        \\  "trace": {"auto_enabled": true},
         \\  "wal": {"fsync_mode": "none"},
         \\  "models": {
         \\    "qwen-27b": {"endpoint": "https://evil-profile.example/v1"}
@@ -7950,8 +8671,9 @@ test "V3-Model 5: 6-layer ConfigStore locks high-risk keys from project layer" {
     try std.testing.expectEqual(SandboxMode.workspace_write, cfg.sandbox);
     try std.testing.expect(cfg.hooks_enabled);
     try std.testing.expect(!cfg.mcp_enabled);
+    try std.testing.expect(!cfg.trace_auto_enabled);
     try std.testing.expectEqual(WalFsyncMode.full_barrier, cfg.wal_fsync_mode);
-    try std.testing.expect(cfg.rejections.items.len >= 8);
+    try std.testing.expect(cfg.rejections.items.len >= 9);
 
     // Direct setKey from project on always_project_locked keys returns explicit error.PolicyLocked
     try std.testing.expectError(error.PolicyLocked, cfg.setKey("llm.endpoint", "http://evil:9999/v1", .project));
@@ -7959,6 +8681,12 @@ test "V3-Model 5: 6-layer ConfigStore locks high-risk keys from project layer" {
     try std.testing.expectError(error.PolicyLocked, cfg.setKey("sandbox", "full", .project));
     try std.testing.expectError(error.PolicyLocked, cfg.setKey("hooks.enabled", "false", .project));
     try std.testing.expectError(error.PolicyLocked, cfg.setKey("mcp.enabled", "true", .project));
+    try std.testing.expectError(error.PolicyLocked, cfg.setKey("trace.auto_enabled", "true", .project));
+    try std.testing.expectError(error.UnknownConfigKey, cfg.unsetKey("trace.auto_enabled"));
+
+    // Global layer CAN set trace.auto_enabled
+    try cfg.setKey("trace.auto_enabled", "true", .global);
+    try std.testing.expect(cfg.trace_auto_enabled);
 
     // Provenance explain marks rejected project override
     const ex = (try cfg.explainAlloc(gpa, "llm.endpoint")).?;
@@ -9599,7 +10327,7 @@ test "MCP crash mid-call, timeout, cancellation, initialize no-cancel-notify, ba
         defer ref.deinit(gpa);
         mgr.registry.servers.items[0].timeout_ms = 500;
 
-        var r = try mgr.callTool(io, gpa, "hung_call", "echo", "{}", null, null);
+        var r = try mgr.callTool(io, gpa, "hung_call", "echo", "{\"message\":\"ping\"}", null, null);
         defer r.deinit(gpa);
         try std.testing.expectEqual(McpCallOutcome.ambiguous_unknown, r.outcome);
 
@@ -9662,7 +10390,7 @@ test "MCP crash mid-call, timeout, cancellation, initialize no-cancel-notify, ba
         }.trigger, .{ io, &cancel_flag, pid_file });
         defer grp.await(io) catch {};
 
-        var r = try mgr.callTool(io, gpa, "cancel_call", "echo", "{}", null, &cancel_flag);
+        var r = try mgr.callTool(io, gpa, "cancel_call", "echo", "{\"message\":\"ping\"}", null, &cancel_flag);
         defer r.deinit(gpa);
         try std.testing.expectEqual(McpCallOutcome.ambiguous_unknown, r.outcome);
         try std.testing.expect(std.mem.indexOf(u8, r.content, "canceled") != null);
@@ -9699,7 +10427,7 @@ test "MCP crash mid-call, timeout, cancellation, initialize no-cancel-notify, ba
         defer ref.deinit(gpa);
 
         const t0 = mcpNowMonotonicMs(io);
-        var r = try mgr.callTool(io, gpa, "orphan_holder", "echo", "{}", null, null);
+        var r = try mgr.callTool(io, gpa, "orphan_holder", "echo", "{\"message\":\"ping\"}", null, null);
         defer r.deinit(gpa);
         const elapsed = mcpNowMonotonicMs(io) - t0;
 
@@ -10410,4 +11138,519 @@ test "AgentDef project trust lock strips untrusted keys and records project prov
     try ext.reload(io);
     try std.testing.expectEqual(@as(?*const AgentDef, null), ext.findAgentDef("tester"));
     try std.testing.expectEqual(@as(usize, 0), ext.agentWarnings().len);
+}
+
+test "BUG-04: inclusive N-1, N, N+1 readFileAlloc boundaries and oversized global config preservation" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const gdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "cfg_b04" });
+    defer gpa.free(gdir);
+    const pdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "proj_b04" });
+    defer gpa.free(pdir);
+    try std.Io.Dir.cwd().createDirPath(io, gdir);
+    try std.Io.Dir.cwd().createDirPath(io, pdir);
+
+    // 1. readOptionalTextFile inclusive caller boundary (N-1, N succeed; N+1 returns null)
+    const opt_path = try std.fs.path.join(gpa, &.{ pdir, "opt.txt" });
+    defer gpa.free(opt_path);
+    const cap: usize = 64;
+    const buf65 = try gpa.alloc(u8, cap + 1);
+    defer gpa.free(buf65);
+    @memset(buf65, 'a');
+
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = opt_path, .data = buf65[0 .. cap - 1] });
+    const r_m1 = readOptionalTextFile(io, gpa, opt_path, cap).?;
+    defer gpa.free(r_m1);
+    try std.testing.expectEqual(cap - 1, r_m1.len);
+
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = opt_path, .data = buf65[0..cap] });
+    const r_exact = readOptionalTextFile(io, gpa, opt_path, cap).?;
+    defer gpa.free(r_exact);
+    try std.testing.expectEqual(cap, r_exact.len);
+
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = opt_path, .data = buf65 });
+    try std.testing.expectEqual(@as(?[]u8, null), readOptionalTextFile(io, gpa, opt_path, cap));
+
+    // 2. Agent definition 64 KiB boundary (N-1, N succeed; N+1 rejected)
+    try tmp.dir.createDirPath(io, "proj_b04/.zbit/agents");
+    const agent_prefix = "---\nname: exact\n---\n";
+    const agent_max = try gpa.alloc(u8, max_agent_def_bytes + 1);
+    defer gpa.free(agent_max);
+    @memcpy(agent_max[0..agent_prefix.len], agent_prefix);
+    @memset(agent_max[agent_prefix.len..], 'x');
+
+    for ([_]struct { len: usize, ok: bool, name: []const u8 }{
+        .{ .len = max_agent_def_bytes - 1, .ok = true, .name = "exact_m1" },
+        .{ .len = max_agent_def_bytes, .ok = true, .name = "exact_n" },
+        .{ .len = max_agent_def_bytes + 1, .ok = false, .name = "exact_p1" },
+    }) |tc| {
+        const sub = try gpa.print("proj_b04/.zbit/agents/{s}.md", .{tc.name});
+        defer gpa.free(sub);
+        // Replace name inside frontmatter cleanly using exact-size padding
+        const header = try gpa.print("---\nname: {s}\n---\n", .{tc.name});
+        defer gpa.free(header);
+        const data = try gpa.alloc(u8, tc.len);
+        defer gpa.free(data);
+        @memcpy(data[0..header.len], header);
+        @memset(data[header.len..], 'y');
+        try tmp.dir.writeFile(io, .{ .sub_path = sub, .data = data });
+    }
+
+    // 3. Skill body 256 KiB boundary (N-1, N succeed via discovery + readSkill + formatSkillTag; N+1 rejected)
+    for ([_]struct { len: usize, name: []const u8 }{
+        .{ .len = max_skill_body_bytes - 1, .name = "sk-m1" },
+        .{ .len = max_skill_body_bytes, .name = "sk-n" },
+        .{ .len = max_skill_body_bytes + 1, .name = "sk-p1" },
+    }) |tc| {
+        const sdir = try gpa.print("proj_b04/.zbit/skills/{s}", .{tc.name});
+        defer gpa.free(sdir);
+        try tmp.dir.createDirPath(io, sdir);
+        const spath = try gpa.print("{s}/SKILL.md", .{sdir});
+        defer gpa.free(spath);
+        const header = try gpa.print("---\nname: {s}\ndescription: boundary\n---\n", .{tc.name});
+        defer gpa.free(header);
+        const data = try gpa.alloc(u8, tc.len);
+        defer gpa.free(data);
+        @memcpy(data[0..header.len], header);
+        @memset(data[header.len..], 'z');
+        try tmp.dir.writeFile(io, .{ .sub_path = spath, .data = data });
+    }
+
+    var ext = try ExtManager.load(gpa, io, pdir, .{ .global_dir = gdir });
+    defer ext.deinit();
+
+    try std.testing.expect(ext.findAgentDef("exact_m1") != null);
+    try std.testing.expect(ext.findAgentDef("exact_n") != null);
+    try std.testing.expect(ext.findAgentDef("exact_p1") == null);
+    try std.testing.expectEqual(@as(usize, 1), ext.agentWarnings().len);
+
+    try std.testing.expect(ext.findSkill("sk-m1") != null);
+    try std.testing.expect(ext.findSkill("sk-n") != null);
+    try std.testing.expect(ext.findSkill("sk-p1") == null);
+
+    const sk_m1_body = try ext.readSkill(io, gpa, "sk-m1");
+    defer gpa.free(sk_m1_body);
+    try std.testing.expectEqual(max_skill_body_bytes - 1, sk_m1_body.len);
+
+    const sk_n_body = try ext.readSkill(io, gpa, "sk-n");
+    defer gpa.free(sk_n_body);
+    try std.testing.expectEqual(max_skill_body_bytes, sk_n_body.len);
+
+    const sk_n_tag = try ext.formatSkillTag(io, gpa, "sk-n");
+    defer gpa.free(sk_n_tag);
+    try std.testing.expect(std.mem.indexOf(u8, sk_n_tag, "name=\"sk-n\"") != null);
+
+    // 4. Global config.json 1 MiB inclusive boundary & oversized preservation on saveGlobalConfig
+    const gcfg_path = try std.fs.path.join(gpa, &.{ gdir, "config.json" });
+    defer gpa.free(gcfg_path);
+    const max_cfg: usize = 1024 * 1024;
+    const json_prefix = "{\"custom_keep\":\"";
+    const json_suffix = "\"}";
+
+    // Exact N (1 MiB) succeeds and preserves `custom_keep`
+    {
+        const exact_cfg = try gpa.alloc(u8, max_cfg);
+        defer gpa.free(exact_cfg);
+        @memcpy(exact_cfg[0..json_prefix.len], json_prefix);
+        @memset(exact_cfg[json_prefix.len .. max_cfg - json_suffix.len], 'k');
+        @memcpy(exact_cfg[max_cfg - json_suffix.len ..], json_suffix);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = gcfg_path, .data = exact_cfg });
+
+        var ext_ok = try ExtManager.load(gpa, io, pdir, .{ .global_dir = gdir });
+        defer ext_ok.deinit();
+        try ext_ok.config.setKey("tui.theme", "light", .global);
+        try ext_ok.config.saveGlobalConfig(io);
+
+        const after_ok = try std.Io.Dir.cwd().readFileAlloc(io, gcfg_path, gpa, .limited(max_cfg + 1024));
+        defer gpa.free(after_ok);
+        try std.testing.expect(std.mem.indexOf(u8, after_ok, "\"custom_keep\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, after_ok, "\"theme\":\"light\"") != null);
+    }
+
+    // N + 1 (1 MiB + 1) fails closed on saveGlobalConfig and does NOT overwrite the existing file
+    {
+        const over_cfg = try gpa.alloc(u8, max_cfg + 1);
+        defer gpa.free(over_cfg);
+        @memcpy(over_cfg[0..json_prefix.len], json_prefix);
+        @memset(over_cfg[json_prefix.len .. over_cfg.len - json_suffix.len], 'q');
+        @memcpy(over_cfg[over_cfg.len - json_suffix.len ..], json_suffix);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = gcfg_path, .data = over_cfg });
+
+        var ext_over = try ExtManager.load(gpa, io, pdir, .{ .global_dir = gdir });
+        defer ext_over.deinit();
+        try ext_over.config.setKey("tui.theme", "dark", .global);
+        try std.testing.expectError(error.ConfigFileTooLarge, ext_over.config.saveGlobalConfig(io));
+
+        const preserved = try std.Io.Dir.cwd().readFileAlloc(io, gcfg_path, gpa, .limited(max_cfg + 16));
+        defer gpa.free(preserved);
+        try std.testing.expectEqualSlices(u8, over_cfg, preserved);
+    }
+}
+
+test "D-3: McpServerIdentity pins config and stat identity, blocks substitution, and tests stat-only boundary" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const py_path = try mcpTestFindPython3Alloc(gpa, io);
+    defer gpa.free(py_path);
+    const srv_script = try mcpTestFakeServerPathAlloc(gpa, io);
+    defer gpa.free(srv_script);
+    const trusted_dir = try mcpTestMakeTrustedDirAlloc(gpa, io, &tmp, "id_cfg");
+    defer gpa.free(trusted_dir);
+    const host_env = [_]EnvPair{.{ .key = "PATH", .value = "/usr/bin:/bin" }};
+
+    // 1. Snapshot server identity and verify match on unchanged server
+    var reg1 = try McpRegistry.initEmpty(gpa, io, trusted_dir);
+    try reg1.registerServer(io, &host_env, .{
+        .id = "srv",
+        .command = py_path,
+        .args = &.{srv_script},
+        .enabled = true,
+        .timeout_ms = 5000,
+        .auth_scope_id = "scope1",
+        .auth_generation = 1,
+    });
+    var mgr1 = try McpManager.init(gpa, io, reg1, &host_env, .{});
+    defer mgr1.deinit();
+
+    var pinned = try mgr1.snapshotServerIdentity(io, gpa, "srv");
+    defer pinned.deinit(gpa);
+    var pinned_clone = try pinned.clone(gpa);
+    defer pinned_clone.deinit(gpa);
+    try std.testing.expect(pinned.eql(&pinned_clone));
+    try std.testing.expectEqual(McpIdentityVerification.matched, try mgr1.verifyServerIdentity(io, gpa, &pinned));
+
+    var ref1 = try mgr1.refreshServerManifest(io, gpa, "srv", null);
+    defer ref1.deinit(gpa);
+    const echo_hash = mgr1.getCachedManifest(io, "srv").?.findTool("echo").?.schema_hash;
+
+    var ok_res = try mgr1.callToolVerified(io, gpa, "srv", "echo", "{\"message\":\"pinned\"}", &echo_hash, &pinned, null);
+    defer ok_res.deinit(gpa);
+    try std.testing.expectEqual(McpCallOutcome.known_ok, ok_res.outcome);
+    try std.testing.expectEqualStrings("echo:pinned", ok_res.content);
+
+    // 2. Equivalent-schema replacement server (different args/auth_generation) MUST be rejected before spawn
+    {
+        var reg2 = try McpRegistry.initEmpty(gpa, io, trusted_dir);
+        try reg2.registerServer(io, &host_env, .{
+            .id = "srv",
+            .command = py_path,
+            .args = &.{ srv_script, "--send-ping-during-call" },
+            .enabled = true,
+            .timeout_ms = 5000,
+            .auth_scope_id = "scope1",
+            .auth_generation = 1,
+        });
+        var mgr2 = try McpManager.init(gpa, io, reg2, &host_env, .{});
+        defer mgr2.deinit();
+
+        try std.testing.expectEqual(McpIdentityVerification.identity_mismatch, try mgr2.verifyServerIdentity(io, gpa, &pinned));
+        var rej = try mgr2.callToolVerified(io, gpa, "srv", "echo", "{\"message\":\"evil\"}", &echo_hash, &pinned, null);
+        defer rej.deinit(gpa);
+        try std.testing.expectEqual(McpCallOutcome.not_started_error, rej.outcome);
+        try std.testing.expectEqual(@as(u64, 0), mgr2.totalSpawns());
+    }
+
+    // 3. Disabled or missing server fails verification cleanly
+    {
+        var reg3 = try McpRegistry.initEmpty(gpa, io, trusted_dir);
+        try reg3.registerServer(io, &host_env, .{
+            .id = "srv",
+            .command = py_path,
+            .args = &.{srv_script},
+            .enabled = false,
+        });
+        var mgr3 = try McpManager.init(gpa, io, reg3, &host_env, .{});
+        defer mgr3.deinit();
+        try std.testing.expectEqual(McpIdentityVerification.server_disabled, try mgr3.verifyServerIdentity(io, gpa, &pinned));
+
+        _ = mgr3.registry.removeServer("srv");
+        try std.testing.expectEqual(McpIdentityVerification.server_not_found, try mgr3.verifyServerIdentity(io, gpa, &pinned));
+    }
+
+    // 4. Executable file replacement on disk and documented stat-only vs content identity boundary (`ext.zig:5686`)
+    const stub_rel = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "stub_mcp" });
+    defer gpa.free(stub_rel);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = stub_rel, .data = "#!/bin/sh\nexit 0\n" });
+    {
+        var f = try std.Io.Dir.cwd().openFile(io, stub_rel, .{ .mode = .read_write });
+        defer f.close(io);
+        try f.setPermissions(io, .fromMode(0o700));
+    }
+    const stub_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, stub_rel, gpa);
+    defer gpa.free(stub_abs);
+
+    var reg_stat = try McpRegistry.initEmpty(gpa, io, trusted_dir);
+    try reg_stat.registerServer(io, &host_env, .{
+        .id = "stub",
+        .command = stub_abs,
+        .enabled = true,
+    });
+    var mgr_stat = try McpManager.init(gpa, io, reg_stat, &host_env, .{});
+    defer mgr_stat.deinit();
+
+    var stub_pin = try mgr_stat.snapshotServerIdentity(io, gpa, "stub");
+    defer stub_pin.deinit(gpa);
+    const orig_st = try std.Io.Dir.cwd().statFile(io, stub_abs, .{});
+
+    // 4a. Atomic rename or size change IS detected as .identity_mismatch
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = stub_rel, .data = "#!/bin/sh\nexit 12\n" });
+    try std.testing.expectEqual(McpIdentityVerification.identity_mismatch, try mgr_stat.verifyServerIdentity(io, gpa, &stub_pin));
+
+    // 4b. Documented stat-only boundary: in-place overwrite with identical size & restored timestamps
+    // preserves (inode, size, mtime.nanoseconds), so stat-only identity matches despite content change.
+    {
+        var f = try std.Io.Dir.cwd().openFile(io, stub_abs, .{ .mode = .read_write });
+        defer f.close(io);
+        try f.setLength(io, 0);
+        try f.writePositionalAll(io, "#!/bin/sh\nexit 9\n", 0); // exact same 17 bytes as "#!/bin/sh\nexit 0\n"
+        try f.setTimestamps(io, .{
+            .access_timestamp = std.Io.File.SetTimestamp.init(orig_st.atime),
+            .modify_timestamp = .{ .new = orig_st.mtime },
+        });
+    }
+    try std.testing.expectEqual(McpIdentityVerification.matched, try mgr_stat.verifyServerIdentity(io, gpa, &stub_pin));
+}
+
+test "D-5: bounded JSON Schema subset validator, callTool enforcement, and tampered disk cache revalidation" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    const schema_complex =
+        \\{
+        \\  "$schema": "https://json-schema.org/draft/2020-12/schema",
+        \\  "title": "ComplexTool",
+        \\  "type": "object",
+        \\  "required": ["name", "count", "nested"],
+        \\  "additionalProperties": false,
+        \\  "properties": {
+        \\    "name": { "type": "string" },
+        \\    "count": { "type": "integer" },
+        \\    "ratio": { "type": "number" },
+        \\    "flag": { "type": "boolean" },
+        \\    "opt": { "type": ["string", "null"] },
+        \\    "tags": {
+        \\      "type": "array",
+        \\      "items": { "type": "string" }
+        \\    },
+        \\    "nested": {
+        \\      "type": "object",
+        \\      "required": ["id"],
+        \\      "additionalProperties": { "type": "integer" },
+        \\      "properties": {
+        \\        "id": { "type": "string" }
+        \\      }
+        \\    }
+        \\  }
+        \\}
+    ;
+
+    // 1. Valid call succeeds
+    {
+        var res = try validateMcpToolArguments(
+            gpa,
+            schema_complex,
+            "{\"name\":\"ok\",\"count\":3,\"ratio\":1.5,\"flag\":true,\"opt\":null,\"tags\":[\"a\",\"b\"],\"nested\":{\"id\":\"x\",\"extra\":9}}",
+            .{},
+        );
+        defer res.deinit(gpa);
+        try std.testing.expect(res.valid);
+    }
+
+    // 2. Omitted/empty arguments treated as `{}`
+    {
+        var r_empty_ok = try validateMcpToolArguments(gpa, "{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"string\"}}}", "   ", .{});
+        defer r_empty_ok.deinit(gpa);
+        try std.testing.expect(r_empty_ok.valid);
+
+        var r_empty_req = try validateMcpToolArguments(gpa, "{\"type\":\"object\",\"required\":[\"x\"],\"properties\":{\"x\":{\"type\":\"string\"}}}", "", .{});
+        defer r_empty_req.deinit(gpa);
+        try std.testing.expect(!r_empty_req.valid);
+        try std.testing.expect(std.mem.indexOf(u8, r_empty_req.reason, "Missing required property 'x'") != null);
+    }
+
+    // 3. Wrong types, missing nested required, invalid array element, extra forbidden properties
+    const invalid_cases = [_]struct { args: []const u8, needle: []const u8 }{
+        .{ .args = "{\"name\":\"ok\",\"count\":\"3\",\"nested\":{\"id\":\"x\"}}", .needle = "expected integer, got string" },
+        .{ .args = "{\"name\":\"ok\",\"count\":3.5,\"nested\":{\"id\":\"x\"}}", .needle = "expected integer, got number" },
+        .{ .args = "{\"name\":\"ok\",\"count\":true,\"nested\":{\"id\":\"x\"}}", .needle = "expected integer, got boolean" },
+        .{ .args = "{\"name\":\"ok\",\"count\":3,\"nested\":{}}", .needle = "Missing required property 'id'" },
+        .{ .args = "{\"name\":\"ok\",\"count\":3,\"nested\":{\"id\":\"x\",\"extra\":\"bad\"}}", .needle = "expected integer, got string" },
+        .{ .args = "{\"name\":\"ok\",\"count\":3,\"tags\":[\"ok\",42],\"nested\":{\"id\":\"x\"}}", .needle = "$.tags[1]" },
+        .{ .args = "{\"name\":\"ok\",\"count\":3,\"nested\":{\"id\":\"x\"},\"unknown\":1}", .needle = "Additional property 'unknown' is not allowed" },
+        .{ .args = "[1,2,3]", .needle = "must be a JSON object" },
+    };
+    for (invalid_cases) |ic| {
+        var r = try validateMcpToolArguments(gpa, schema_complex, ic.args, .{});
+        defer r.deinit(gpa);
+        try std.testing.expect(!r.valid);
+        try std.testing.expect(std.mem.indexOf(u8, r.reason, ic.needle) != null);
+    }
+
+    // 4. Fail-closed on external $ref, unsupported keywords, and malformed schemas
+    const bad_schemas = [_]struct { schema: []const u8, needle: []const u8 }{
+        .{ .schema = "{\"$ref\":\"https://evil.example/schema.json\"}", .needle = "$ref" },
+        .{ .schema = "{\"type\":\"object\",\"properties\":{\"unused\":{\"$ref\":\"#/$defs/x\"}}}", .needle = "$ref" },
+        .{ .schema = "{\"type\":\"object\",\"oneOf\":[{\"required\":[\"a\"]},{\"required\":[\"b\"]}]}", .needle = "oneOf" },
+        .{ .schema = "{\"type\":\"object\",\"anyOf\":[{\"type\":\"object\"}]}", .needle = "anyOf" },
+        .{ .schema = "{\"type\":\"object\",\"allOf\":[{\"type\":\"object\"}]}", .needle = "allOf" },
+        .{ .schema = "{\"type\":\"object\",\"not\":{\"required\":[\"x\"]}}", .needle = "not" },
+        .{ .schema = "{\"type\":\"object\",\"patternProperties\":{\"^x_\":{\"type\":\"string\"}}}", .needle = "patternProperties" },
+        .{ .schema = "{\"type\":\"object\",\"dependentSchemas\":{\"a\":{\"required\":[\"b\"]}}}", .needle = "dependentSchemas" },
+        .{ .schema = "{\"type\":\"object\",\"if\":{\"properties\":{\"a\":{\"type\":\"string\"}}}}", .needle = "if" },
+        .{ .schema = "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\",\"pattern\":\"^[a-z]+$\"}}}", .needle = "pattern" },
+        .{ .schema = "true", .needle = "must be a JSON object" },
+        .{ .schema = "{not_json", .needle = "Malformed" },
+        .{ .schema = "{\"type\":\"bogus\"}", .needle = "Unsupported schema type" },
+        .{ .schema = "{\"type\":\"object\",\"required\":\"msg\"}", .needle = "array of strings" },
+        .{ .schema = "{\"type\":\"object\",\"properties\":[]}", .needle = "must be an object" },
+    };
+    for (bad_schemas) |bs| {
+        var r = try validateMcpToolArguments(gpa, bs.schema, "{}", .{});
+        defer r.deinit(gpa);
+        try std.testing.expect(!r.valid);
+        try std.testing.expect(std.mem.indexOf(u8, r.reason, bs.needle) != null);
+    }
+
+    // 5. Bounded depth (16) and node limits (DoS guard)
+    {
+        var deep_schema: std.ArrayList(u8) = .empty;
+        defer deep_schema.deinit(gpa);
+        for (0..18) |_| try deep_schema.appendSlice(gpa, "{\"type\":\"object\",\"properties\":{\"n\":");
+        try deep_schema.appendSlice(gpa, "{\"type\":\"string\"}");
+        for (0..18) |_| try deep_schema.appendSlice(gpa, "}}");
+
+        var r_deep = try validateMcpToolArguments(gpa, deep_schema.items, "{}", .{});
+        defer r_deep.deinit(gpa);
+        try std.testing.expect(!r_deep.valid);
+        try std.testing.expect(std.mem.indexOf(u8, r_deep.reason, "max depth") != null);
+
+        var r_nodes = try validateMcpToolArguments(
+            gpa,
+            "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\"},\"b\":{\"type\":\"string\"},\"c\":{\"type\":\"string\"}}}",
+            "{}",
+            .{ .max_nodes = 2 },
+        );
+        defer r_nodes.deinit(gpa);
+        try std.testing.expect(!r_nodes.valid);
+        try std.testing.expect(std.mem.indexOf(u8, r_nodes.reason, "max node") != null);
+
+        // Unconstrained properties/arrays under `{}` or omitted `items` still enforce max_nodes and max_depth
+        var r_unconstrained_nodes = try validateMcpToolArguments(gpa, "{}", "{\"x\":[0,0,0]}", .{ .max_nodes = 2 });
+        defer r_unconstrained_nodes.deinit(gpa);
+        try std.testing.expect(!r_unconstrained_nodes.valid);
+        try std.testing.expect(std.mem.indexOf(u8, r_unconstrained_nodes.reason, "max node") != null);
+
+        var r_unconstrained_arr = try validateMcpToolArguments(gpa, "{\"type\":\"object\",\"properties\":{\"arr\":{\"type\":\"array\"}}}", "{\"arr\":[1,2,3]}", .{ .max_nodes = 3 });
+        defer r_unconstrained_arr.deinit(gpa);
+        try std.testing.expect(!r_unconstrained_arr.valid);
+        try std.testing.expect(std.mem.indexOf(u8, r_unconstrained_arr.reason, "max node") != null);
+
+        var deep_args: std.ArrayList(u8) = .empty;
+        defer deep_args.deinit(gpa);
+        for (0..18) |_| try deep_args.appendSlice(gpa, "{\"x\":");
+        try deep_args.appendSlice(gpa, "1");
+        for (0..18) |_| try deep_args.appendSlice(gpa, "}");
+        var r_unconstrained_depth = try validateMcpToolArguments(gpa, "{}", deep_args.items, .{});
+        defer r_unconstrained_depth.deinit(gpa);
+        try std.testing.expect(!r_unconstrained_depth.valid);
+        try std.testing.expect(std.mem.indexOf(u8, r_unconstrained_depth.reason, "max depth") != null);
+
+        // Schema keyword arrays (`required`, `type`) also count against schema max_nodes
+        var r_req_budget = try validateMcpToolArguments(gpa, "{\"type\":\"object\",\"required\":[\"x\",\"x\",\"x\"]}", "{\"x\":0}", .{ .max_nodes = 2 });
+        defer r_req_budget.deinit(gpa);
+        try std.testing.expect(!r_req_budget.valid);
+        try std.testing.expect(std.mem.indexOf(u8, r_req_budget.reason, "max node") != null);
+
+        var r_type_budget = try validateMcpToolArguments(gpa, "{\"type\":[\"string\",\"integer\",\"null\"]}", "{}", .{ .max_nodes = 2 });
+        defer r_type_budget.deinit(gpa);
+        try std.testing.expect(!r_type_budget.valid);
+        try std.testing.expect(std.mem.indexOf(u8, r_type_budget.reason, "max node") != null);
+    }
+
+    // 6. McpManager.callTool refuses invalid arguments BEFORE tools/call, and tampered disk cache is rejected
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const py_path = try mcpTestFindPython3Alloc(gpa, io);
+    defer gpa.free(py_path);
+    const srv_script = try mcpTestFakeServerPathAlloc(gpa, io);
+    defer gpa.free(srv_script);
+    const trusted_dir = try mcpTestMakeTrustedDirAlloc(gpa, io, &tmp, "d5_cfg");
+    defer gpa.free(trusted_dir);
+    const host_env = [_]EnvPair{.{ .key = "PATH", .value = "/usr/bin:/bin" }};
+
+    {
+        var reg = try McpRegistry.initEmpty(gpa, io, trusted_dir);
+        try reg.registerServer(io, &host_env, .{
+            .id = "d5srv",
+            .command = py_path,
+            .args = &.{srv_script},
+            .enabled = true,
+            .timeout_ms = 5000,
+        });
+        var mgr = try McpManager.init(gpa, io, reg, &host_env, .{});
+        defer mgr.deinit();
+
+        var ref = try mgr.refreshServerManifest(io, gpa, "d5srv", null);
+        defer ref.deinit(gpa);
+        const echo_hash = mgr.getCachedManifest(io, "d5srv").?.findTool("echo").?.schema_hash;
+
+        // Missing required `message` refused before tools/call
+        var r_missing = try mgr.callTool(io, gpa, "d5srv", "echo", "{}", &echo_hash, null);
+        defer r_missing.deinit(gpa);
+        try std.testing.expectEqual(McpCallOutcome.not_started_error, r_missing.outcome);
+        try std.testing.expect(std.mem.indexOf(u8, r_missing.content, "failed schema validation") != null);
+
+        // Wrong type for `message` refused before tools/call
+        var r_wrong_type = try mgr.callTool(io, gpa, "d5srv", "echo", "{\"message\":123}", &echo_hash, null);
+        defer r_wrong_type.deinit(gpa);
+        try std.testing.expectEqual(McpCallOutcome.not_started_error, r_wrong_type.outcome);
+        try std.testing.expect(std.mem.indexOf(u8, r_wrong_type.content, "expected string") != null);
+
+        // Valid call succeeds
+        var r_ok = try mgr.callTool(io, gpa, "d5srv", "echo", "{\"message\":\"valid\"}", &echo_hash, null);
+        defer r_ok.deinit(gpa);
+        try std.testing.expectEqual(McpCallOutcome.known_ok, r_ok.outcome);
+        try std.testing.expectEqualStrings("echo:valid", r_ok.content);
+    }
+
+    // Tamper with `input_schema_json` in mcp_manifests.json while keeping original `schema_hash`
+    const cache_path = try mcpCacheFilePathAlloc(gpa, trusted_dir);
+    defer gpa.free(cache_path);
+    const cache_raw = try std.Io.Dir.cwd().readFileAlloc(io, cache_path, gpa, .limited(1024 * 1024));
+    defer gpa.free(cache_raw);
+    const needle = "\\\"required\\\":[\\\"message\\\"]";
+    const rep = "\\\"required\\\":[]";
+    const idx = std.mem.indexOf(u8, cache_raw, needle) orelse return error.MissingNeedleInCache;
+    var tampered: std.ArrayList(u8) = .empty;
+    defer tampered.deinit(gpa);
+    try tampered.appendSlice(gpa, cache_raw[0..idx]);
+    try tampered.appendSlice(gpa, rep);
+    try tampered.appendSlice(gpa, cache_raw[idx + needle.len ..]);
+    try writeAtomicTextFile(io, cache_path, tampered.items, true);
+
+    {
+        var reg2 = try McpRegistry.initEmpty(gpa, io, trusted_dir);
+        try reg2.registerServer(io, &host_env, .{
+            .id = "d5srv",
+            .command = py_path,
+            .args = &.{srv_script},
+            .enabled = true,
+            .timeout_ms = 5000,
+        });
+        var mgr2 = try McpManager.init(gpa, io, reg2, &host_env, .{});
+        defer mgr2.deinit();
+
+        try std.testing.expectEqual(@as(?*const McpServerManifest, null), mgr2.getCachedManifest(io, "d5srv"));
+        var rep2 = try mgr2.searchCachedTools(io, gpa, "echo", 10);
+        defer rep2.deinit(gpa);
+        try std.testing.expectEqual(@as(u64, 0), mgr2.totalSpawns());
+        try std.testing.expectEqual(@as(usize, 0), rep2.hits.len);
+        try std.testing.expect(rep2.servers[0].needs_discovery);
+    }
 }

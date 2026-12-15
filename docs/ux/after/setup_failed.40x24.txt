@@ -1,0 +1,24 @@
+
+
+
+
+
+      ███████  ██████▄  ██  ██████
+         ▄██▀  ██   ██  ██    ██
+        ▄██▀   ██████   ██    ██
+       ▄██▀    ██   ██  ██    ██
+      ███████  ██████▀  ██    ██
+
+  ╭──────────────────────────────────╮
+  │   OpenAI-compatible              │
+  │                                  │
+  │   Base URL https://…/v1          │
+  │   API key  Optional              │
+  │   Cannot connect. Check the URL  │
+  │   and network.                   │
+  │                                  │
+  │           Enter Retry   Esc Back │
+  ╰──────────────────────────────────╯
+
+
+

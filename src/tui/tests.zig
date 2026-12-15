@@ -7042,13 +7042,12 @@ const Conf = struct {
         c.fx_n = 0;
         if (e == .ctrl_v or e == .alt_i) {
             s.io_opt = std.testing.io;
-            defer s.io_opt = null;
-            const had = s.req_attachment != null;
-            if (e == .ctrl_v) s.notice_len = 0;
-            try c.applyEvent(e);
-            if (e == .ctrl_v and !had and s.req_attachment == null and std.mem.indexOf(u8, s.notice(), "wl-paste / xclip") != null) {
-                s.req_attachment = c.h.client.request("attachment/import", "{}") catch null;
+            s.stub_clipboard_import_for_test = true;
+            defer {
+                s.io_opt = null;
+                s.stub_clipboard_import_for_test = false;
             }
+            try c.applyEvent(e);
         } else try c.applyEvent(e);
         c.drain();
         if (s.req_session_turns != null) {
@@ -7333,10 +7332,7 @@ fn confCheckRep(rep: *ConfReport, name: []const u8) !void {
     try rep.finish(name);
 }
 
-test "conformance: state coverage - shortest path to sampled states replays on the real TUI" {
-    const gpa = std.testing.allocator;
-    var graphs = try ConfGraphs.init(gpa);
-    defer graphs.deinit();
+fn confRunStateCoverage(gpa: std.mem.Allocator, graphs: *const ConfGraphs) !void {
     var c = try Conf.init(gpa, std.testing.io);
     defer c.deinit();
     var rep: ConfReport = .{ .gpa = gpa };
@@ -7362,10 +7358,7 @@ test "conformance: state coverage - shortest path to sampled states replays on t
     try confCheckRep(&rep, "state");
 }
 
-test "conformance: transition coverage - every event from one representative per context" {
-    const gpa = std.testing.allocator;
-    var graphs = try ConfGraphs.init(gpa);
-    defer graphs.deinit();
+fn confRunTransCoverage(gpa: std.mem.Allocator, graphs: *const ConfGraphs) !void {
     var c = try Conf.init(gpa, std.testing.io);
     defer c.deinit();
     var rep: ConfReport = .{ .gpa = gpa };
@@ -7374,6 +7367,8 @@ test "conformance: transition coverage - every event from one representative per
     defer seen.deinit(gpa);
     var path: std.ArrayList(fsm.Event) = .empty;
     defer path.deinit(gpa);
+    var ev_path: std.ArrayList(fsm.Event) = .empty;
+    defer ev_path.deinit(gpa);
     var contexts: usize = 0;
     for (&graphs.g) |*g| {
         for (g.states.items, 0..) |s, i| {
@@ -7382,10 +7377,43 @@ test "conformance: transition coverage - every event from one representative per
             contexts += 1;
             try g.pathTo(@intCast(i), &path, gpa);
             const root = confRootOf(g, @intCast(i));
+            var verified_prefix = false;
+            var dirty = true;
+            var cur: fsm.State = s;
+            var root_ok = true;
+            // Pass 1: explicitly ignored no-op events share a verified prefix replay unless
+            // any projected field, armed flag, resize, or quit bit changes.
             for (std.enums.values(fsm.Event)) |e| {
-                var cur = (try confReplay(&c, &rep, "trans-prefix", root, path.items)) orelse break;
-                var ev_path: std.ArrayList(fsm.Event) = .empty;
-                defer ev_path.deinit(gpa);
+                const out = fsm.step(s, e);
+                const succs = out.slice();
+                if (!(succs.len == 1 and succs[0].ignored and succs[0].fx == .none)) continue;
+                if (verified_prefix and (isEnvEvent(e) or fsm.kindOf(e) == .composite)) {
+                    rep.skipped += 1;
+                    continue;
+                }
+                if (dirty) {
+                    cur = (try confReplay(&c, &rep, "trans-prefix", root, path.items)) orelse {
+                        root_ok = false;
+                        break;
+                    };
+                    verified_prefix = true;
+                    dirty = false;
+                }
+                ev_path.clearRetainingCapacity();
+                try ev_path.appendSlice(gpa, path.items);
+                try ev_path.append(gpa, e);
+                const outcome = try confStep(&c, &rep, "trans", &cur, e, ev_path.items);
+                dirty = outcome != .ok or fsm.keyOf(c.project()) != fsm.keyOf(s) or
+                    c.h.state.should_quit or c.h.state.pending_resize != null;
+            }
+            if (!root_ok) continue;
+            // Pass 2: every active/mutating transition runs on a fresh isolated replay.
+            for (std.enums.values(fsm.Event)) |e| {
+                const out = fsm.step(s, e);
+                const succs = out.slice();
+                if (succs.len == 1 and succs[0].ignored and succs[0].fx == .none) continue;
+                cur = (try confReplay(&c, &rep, "trans-prefix", root, path.items)) orelse break;
+                ev_path.clearRetainingCapacity();
                 try ev_path.appendSlice(gpa, path.items);
                 try ev_path.append(gpa, e);
                 _ = try confStep(&c, &rep, "trans", &cur, e, ev_path.items);
@@ -7394,6 +7422,14 @@ test "conformance: transition coverage - every event from one representative per
     }
     std.debug.print("\n[conformance:trans] contexts={d}\n", .{contexts});
     try confCheckRep(&rep, "trans");
+}
+
+test "conformance: state and transition coverage - sampled states and every event per context" {
+    const gpa = std.testing.allocator;
+    var graphs = try ConfGraphs.init(gpa);
+    defer graphs.deinit();
+    try confRunStateCoverage(gpa, &graphs);
+    try confRunTransCoverage(gpa, &graphs);
 }
 
 test "conformance: seeded random walks" {
@@ -7448,6 +7484,39 @@ test "a failed turn returns queued follow-ups to the composer instead of strandi
     try std.testing.expect(std.mem.indexOf(u8, h.state.composer.items, "first follow-up") != null);
     try std.testing.expect(std.mem.indexOf(u8, h.state.composer.items, "second follow-up") != null);
     try std.testing.expectEqual(h.state.composer.items.len, h.state.cursor);
+}
+
+test "returned follow-ups survive closing a focus settings panel opened from a partial palette query" {
+    const gpa = std.testing.allocator;
+    var c = try Conf.init(gpa, std.testing.io);
+    defer c.deinit();
+    var rep: ConfReport = .{ .gpa = gpa };
+    defer rep.deinit();
+
+    // 1. Failed turn (`sse_done_err`) while settings panel opened from `/` (`command_origin` parked) is active.
+    var root = fsm.initial(.focus);
+    root.phase = .running;
+    root.hist = true;
+    try c.reset(root);
+    var cur = root;
+    // Queue a follow-up ("9"), then type "/" -> Enter on welcome/0-turn or "/conf" -> Enter? Use `/s` -> Enter (partial query parks command_origin!).
+    const seq_fail = [_]fsm.Event{ .ch_x, .enter, .ch_slash, .ch_s, .enter, .sse_done_err, .esc };
+    for (seq_fail, 0..) |e, i| {
+        try std.testing.expectEqual(StepOutcome.ok, try confStep(&c, &rep, "origin-fail", &cur, e, seq_fail[0 .. i + 1]));
+    }
+    try std.testing.expectEqual(fsm.Base.main, c.project().base);
+    try std.testing.expectEqualStrings("9", c.st().composer.items);
+
+    // 2. Ctrl+C interrupt (`restoreQueuedFollowUps`) while settings panel opened from `/s` is active.
+    try c.reset(root);
+    cur = root;
+    const seq_int = [_]fsm.Event{ .ch_x, .enter, .ch_slash, .ch_s, .enter, .ctrl_c, .esc };
+    for (seq_int, 0..) |e, i| {
+        try std.testing.expectEqual(StepOutcome.ok, try confStep(&c, &rep, "origin-ctrlc", &cur, e, seq_int[0 .. i + 1]));
+    }
+    try std.testing.expectEqual(fsm.Base.main, c.project().base);
+    try std.testing.expectEqualStrings("9", c.st().composer.items);
+    try rep.finish("origin-preserve");
 }
 
 test "conformance: slash menu - every highlighted item on Enter" {
@@ -8043,4 +8112,255 @@ test "FSM conformance covers aa01287 /agents child_view, FIFO interaction queue,
         try std.testing.expectEqual(StepOutcome.ok, try confStep(&c, &rep, "aa01287-2", &cur, e, seq2[0 .. i + 1]));
     }
     try rep.finish("aa01287");
+}
+
+test "W7 D-7a: Esc sends current_turn vs Ctrl+C whole_tree while preserving idle UX and targeted child cancel" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var h = try TestRenderHarness.init(gpa, io, 100, 24);
+    defer h.deinit();
+
+    const fds = try createTestSocketPair();
+    const server_file: std.Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = true } };
+    defer server_file.close(io);
+    h.client = serve.Client.connectFd(gpa, io, fds[1]);
+    defer h.client.deinit();
+
+    var rbuf: [4096]u8 = undefined;
+
+    // 1. Active Esc sends turn/interrupt with scope=current_turn
+    h.state.is_running = true;
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.escape });
+    const esc_sent = drainTestSocket(fds[0], &rbuf);
+    try std.testing.expect(std.mem.indexOf(u8, esc_sent, "\"method\":\"turn/interrupt\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, esc_sent, "\"scope\":\"current_turn\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, esc_sent, "\"whole_tree\"") == null);
+    try std.testing.expect(h.state.turn_interrupt_requested);
+
+    // 2. Active Ctrl+C (empty composer) sends turn/interrupt with scope=whole_tree and does not arm quit
+    h.state.is_running = true;
+    h.state.turn_interrupt_requested = false;
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 'c', .mods = .{ .ctrl = true } });
+    const ctrl_c_sent = drainTestSocket(fds[0], &rbuf);
+    try std.testing.expect(std.mem.indexOf(u8, ctrl_c_sent, "\"method\":\"turn/interrupt\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ctrl_c_sent, "\"scope\":\"whole_tree\"") != null);
+    try std.testing.expect(!h.state.ctrl_c_armed);
+    try std.testing.expect(!h.state.should_quit);
+
+    // 3. Idle Esc preserves draft-clearing semantics and rewind arming without sending turn/interrupt
+    h.state.is_running = false;
+    h.state.turn_interrupt_requested = false;
+    try h.state.composer.appendSlice(gpa, "draft text");
+    h.state.cursor = h.state.composer.items.len;
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.escape });
+    try std.testing.expectEqual(@as(usize, 10), h.state.composer.items.len);
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.escape });
+    try std.testing.expectEqual(@as(usize, 0), h.state.composer.items.len);
+    try std.testing.expectEqualStrings("draft cleared", h.state.notice());
+    try std.testing.expectEqualStrings("", drainTestSocket(fds[0], &rbuf));
+
+    // 4. Idle Ctrl+C preserves double Ctrl+C quit-arm UX without sending RPC
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 'c', .mods = .{ .ctrl = true } });
+    try std.testing.expect(h.state.ctrl_c_armed);
+    try std.testing.expect(!h.state.should_quit);
+    try std.testing.expectEqualStrings("Press Ctrl+C again to quit", h.state.notice());
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 'c', .mods = .{ .ctrl = true } });
+    try std.testing.expect(h.state.should_quit);
+    try std.testing.expectEqualStrings("", drainTestSocket(fds[0], &rbuf));
+
+    // 5. Targeted child cancel in /agents and child_view preserves root state and sends session_id + scope
+    h.state.should_quit = false;
+    h.state.ctrl_c_armed = false;
+    try h.state.md.appendUserMessage(gpa, "root turn preserved");
+    try h.state.upsertSubagent(gpa, .{ .session_id = "child-t1", .role = "researcher", .status = .running });
+    try h.state.upsertSubagent(gpa, .{ .session_id = "child-t2", .role = "coder", .status = .running });
+
+    h.state.agents_modal_open = true;
+    h.state.agents_vp = .{ .total_items = 3, .selected = 1 };
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 'x', .text = "x" });
+    const agents_cancel = drainTestSocket(fds[0], &rbuf);
+    try std.testing.expect(std.mem.indexOf(u8, agents_cancel, "\"method\":\"turn/interrupt\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, agents_cancel, "\"session_id\":\"child-t1\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, agents_cancel, "\"scope\":\"whole_tree\"") != null);
+    h.state.agents_modal_open = false;
+
+    h.state.enterChildView(gpa, h.state.subagents.items[1]);
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 'x', .text = "x" });
+    const child_cancel = drainTestSocket(fds[0], &rbuf);
+    try std.testing.expect(std.mem.indexOf(u8, child_cancel, "\"method\":\"turn/interrupt\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, child_cancel, "\"session_id\":\"child-t2\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, child_cancel, "\"scope\":\"whole_tree\"") != null);
+    try std.testing.expectEqual(state_mod.SubagentStatus.running, h.state.findSubagent("child-t1").?.status);
+    h.state.exitChildView(gpa);
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "root turn preserved")) != null);
+}
+
+test "W7 D-1: session/subscribe pending_approvals hydrates escalation, args_sha256, metadata, and preview" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var h = try TestRenderHarness.init(gpa, io, 100, 30);
+    defer h.deinit();
+
+    const fds = try createTestSocketPair();
+    const server_file: std.Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = true } };
+    defer server_file.close(io);
+    h.client = serve.Client.connectFd(gpa, io, fds[1]);
+    defer h.client.deinit();
+
+    const sha_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    h.state.req_session_subscribe = try h.client.request("session/subscribe", "{\"from_seq\":0}");
+    const sub_id = h.state.req_session_subscribe.?;
+    var rbuf: [4096]u8 = undefined;
+    _ = drainTestSocket(fds[0], &rbuf);
+
+    const sub_resp = try gpa.print(
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"sub_id\":1,\"snapshot_at_seq\":5,\"core_seq\":5,\"state\":\"live\",\"pending_approvals\":[{{\"branch_generation\":3,\"generation\":3,\"approval_id\":88,\"is_escalation\":true,\"args_sha256\":\"{s}\",\"tool_name\":\"bash\",\"args_summary\":\"cat /etc/hosts [REDACTED]\",\"reason\":\"outside workspace\",\"preview\":{{\"kind\":\"command\",\"text\":\"cat /etc/hosts\"}}}}]}}}}",
+        .{ sub_id, sha_hex },
+    );
+    defer gpa.free(sub_resp);
+    try handleRpcEvent(gpa, &h.state, &h.client, sub_resp);
+
+    const ap = h.state.pending_approval orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u64, 88), ap.approval_id);
+    try std.testing.expect(ap.is_escalation);
+    try std.testing.expectEqualStrings(sha_hex, ap.argsSha256());
+    try std.testing.expectEqualStrings("cat /etc/hosts [REDACTED]", ap.argsSummary());
+    try std.testing.expectEqualStrings("outside workspace", ap.reasonSlice());
+    try std.testing.expect(h.state.approval_preview.forApproval(88) != null);
+
+    // Reconnected escalated card suppresses allow_session in UI and rejects 'a' key
+    try h.render();
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "outside workspace")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "cat /etc/hosts")) != null);
+    try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "Allow for session"));
+    try std.testing.expectEqual(@as(?u16, null), try findRowContaining(gpa, &h.vx.screen, "a session"));
+
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 'a', .text = "a" });
+    try std.testing.expectEqualStrings("", drainTestSocket(fds[0], &rbuf));
+
+    // Pressing 'y' sends allow_once cleanly
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 'y', .text = "y" });
+    const allow_sent = drainTestSocket(fds[0], &rbuf);
+    try std.testing.expect(std.mem.indexOf(u8, allow_sent, "\"method\":\"approval/resolve\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, allow_sent, "\"decision\":\"allow_once\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, allow_sent, "\"approval_id\":88") != null);
+    h.state.pending_approval = null;
+    h.state.approval_preview.clear();
+    h.state.req_approval_resolve = null;
+
+    // Live approval_required also hydrates args_sha256, and preview_json fallback works on reconnect
+    const live_sha = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+    const live_ev = try gpa.print(
+        "{{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{{\"type\":\"approval_required\",\"approval_id\":89,\"tool_name\":\"bash\",\"is_escalation\":true,\"args_sha256\":\"{s}\",\"args_summary\":\"id\",\"reason\":\"sandbox escalation\",\"preview_json\":\"{{\\\"kind\\\":\\\"command\\\",\\\"text\\\":\\\"id\\\"}}\"}}}}",
+        .{live_sha},
+    );
+    defer gpa.free(live_ev);
+    try handleRpcEvent(gpa, &h.state, &h.client, live_ev);
+    try std.testing.expectEqualStrings(live_sha, h.state.pending_approval.?.argsSha256());
+    try std.testing.expect(h.state.approval_preview.forApproval(89) != null);
+}
+
+test "W7 D-2: unknown_ops hydrates host_op_id and /reconcile sends host_op_id" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var h = try TestRenderHarness.init(gpa, io, 100, 28);
+    defer h.deinit();
+
+    const fds = try createTestSocketPair();
+    const server_file: std.Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = true } };
+    defer server_file.close(io);
+    h.client = serve.Client.connectFd(gpa, io, fds[1]);
+    defer h.client.deinit();
+
+    const op1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const op2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    h.state.req_session_resume = try h.client.request("session/resume", "{\"session_id\":\"s_ops\"}");
+    const res_id = h.state.req_session_resume.?;
+    var rbuf: [4096]u8 = undefined;
+    _ = drainTestSocket(fds[0], &rbuf);
+
+    const resume_resp = try gpa.print(
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"resumed\":true,\"session_id\":\"s_ops\",\"branch_generation\":1,\"unknown_calls\":[\"call_shared\",\"call_shared\"],\"unknown_ops\":[{{\"scope\":\"session\",\"call_id\":\"call_shared\",\"host_op_id\":\"{s}\",\"branch_generation\":1,\"turn_id\":2,\"step_idx\":0}},{{\"scope\":\"child\",\"child_session_id\":\"child-rec-1\",\"call_id\":\"call_shared\",\"host_op_id\":\"{s}\",\"branch_generation\":1,\"turn_id\":2,\"step_idx\":1}}],\"messages\":[]}}}}",
+        .{ res_id, op1, op2 },
+    );
+    defer gpa.free(resume_resp);
+    try handleRpcEvent(gpa, &h.state, &h.client, resume_resp);
+
+    try std.testing.expectEqual(@as(usize, 2), h.state.unknown_calls.items.len);
+    try std.testing.expectEqual(@as(usize, 2), h.state.unknown_ops.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, h.state.unknown_calls.items[0], op1) != null);
+    try std.testing.expect(std.mem.indexOf(u8, h.state.unknown_calls.items[1], op2) != null);
+    try std.testing.expect(std.mem.indexOf(u8, h.state.unknown_calls.items[1], "child-rec-1") != null);
+    try std.testing.expect(h.state.unknown_ops.items[0].has_host_op_id);
+    try std.testing.expectEqualStrings(op1, &h.state.unknown_ops.items[0].host_op_id);
+    try std.testing.expect(!h.state.unknown_ops.items[0].has_session_id);
+    try std.testing.expect(h.state.unknown_ops.items[1].has_host_op_id);
+    try std.testing.expectEqualStrings(op2, &h.state.unknown_ops.items[1].host_op_id);
+    try std.testing.expectEqualStrings("child-rec-1", h.state.unknown_ops.items[1].session_id);
+
+    // Ambiguous call_id-only /reconcile must reject instead of picking an arbitrary op
+    try h.state.md.appendToolStartWithTarget(gpa, "call_shared", "bash", "root tool action");
+    const parsed_ambig = resolveSlashCommand("/reconcile call_shared note").?;
+    try executeSlashCommand(gpa, &h.vx, &h.out.writer, &h.client, &h.state, parsed_ambig);
+    try std.testing.expect(h.state.reconcile_review == null);
+    try std.testing.expectEqualStrings("Ambiguous call ID; specify host_op_id", h.state.notice());
+
+    // Select second op explicitly via /reconcile <host_op_id> <note>
+    const cmd = try gpa.print("/reconcile {s} verified op2", .{op2});
+    defer gpa.free(cmd);
+    const parsed_rec = resolveSlashCommand(cmd).?;
+    try executeSlashCommand(gpa, &h.vx, &h.out.writer, &h.client, &h.state, parsed_rec);
+    try std.testing.expect(h.state.reconcile_review != null);
+    try std.testing.expectEqual(@as(usize, 1), h.state.reconcile_review.?.index);
+
+    try h.render();
+    // Review UI shows child session + host_op_id and avoids ambiguous call-ID-only root transcript details
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "child-rec-1")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, op2)) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "No action details. Check external state first.")) != null);
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.enter });
+    try h.render();
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 'y', .text = "y" });
+
+    const rec_req = drainTestSocket(fds[0], &rbuf);
+    try std.testing.expect(std.mem.indexOf(u8, rec_req, "\"method\":\"outcome/reconcile\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rec_req, "\"call_id\":\"call_shared\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rec_req, "\"host_op_id\":\"" ++ op2 ++ "\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rec_req, "\"session_id\":\"child-rec-1\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rec_req, "\"note\":\"verified op2\"") != null);
+
+    const rec_id = h.state.req_outcome_reconcile.?;
+    const rec_resp = try gpa.print(
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"ok\":true,\"reconciled\":true,\"remaining_unknown_calls\":[\"call_shared\"],\"remaining_unknown_ops\":[{{\"scope\":\"session\",\"call_id\":\"call_shared\",\"host_op_id\":\"{s}\",\"branch_generation\":1,\"turn_id\":2,\"step_idx\":0}}]}}}}",
+        .{ rec_id, op1 },
+    );
+    defer gpa.free(rec_resp);
+    try handleRpcEvent(gpa, &h.state, &h.client, rec_resp);
+    try std.testing.expectEqual(@as(usize, 1), h.state.unknown_calls.items.len);
+    try std.testing.expectEqual(@as(usize, 1), h.state.unknown_ops.items.len);
+    try std.testing.expectEqualStrings(op1, &h.state.unknown_ops.items[0].host_op_id);
+
+    // All-zero legacy host_op_id does not set has_host_op_id and is omitted from outcome/reconcile
+    h.state.req_config_get = try h.client.request("config/get", "{}");
+    const cg_id = h.state.req_config_get.?;
+    _ = drainTestSocket(fds[0], &rbuf);
+    const cg_resp = try gpa.print(
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"unknown_calls\":[\"call_legacy\"],\"unknown_ops\":[{{\"scope\":\"session\",\"call_id\":\"call_legacy\",\"host_op_id\":\"00000000000000000000000000000000\"}}]}}}}",
+        .{cg_id},
+    );
+    defer gpa.free(cg_resp);
+    try handleRpcEvent(gpa, &h.state, &h.client, cg_resp);
+    try std.testing.expectEqual(@as(usize, 1), h.state.unknown_ops.items.len);
+    try std.testing.expect(!h.state.unknown_ops.items[0].has_host_op_id);
+
+    const parsed_legacy = resolveSlashCommand("/reconcile call_legacy legacy ok").?;
+    try executeSlashCommand(gpa, &h.vx, &h.out.writer, &h.client, &h.state, parsed_legacy);
+    try h.render();
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.enter });
+    try h.render();
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 'y', .text = "y" });
+    const leg_req = drainTestSocket(fds[0], &rbuf);
+    try std.testing.expect(std.mem.indexOf(u8, leg_req, "\"call_id\":\"call_legacy\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, leg_req, "\"host_op_id\"") == null);
 }

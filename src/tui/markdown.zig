@@ -400,6 +400,20 @@ fn parseInlineRecursive(
 
         const seq_len = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
         i = @min(text.len, i + seq_len);
+        if (i < text.len) {
+            const next = std.mem.indexOfAnyPos(u8, text, i, "\\`[*_~") orelse text.len;
+            if (next > i) {
+                const guard = @max(i, next -| 3);
+                var clean_tail = true;
+                for (text[guard..next]) |tb| {
+                    if (tb >= 0x80) {
+                        clean_tail = false;
+                        break;
+                    }
+                }
+                i = if (clean_tail) next else guard;
+            }
+        }
     }
 
     if (plain_start < text.len) {
@@ -416,6 +430,12 @@ pub fn previewInlineMarkdown(alloc: std.mem.Allocator, text: []const u8) ![]Inli
 }
 
 pub fn parseInlineMarkdown(alloc: std.mem.Allocator, text: []const u8) ![]InlineSpan {
+    if (text.len == 0) return &.{};
+    if (std.mem.indexOfAny(u8, text, "\\`[*_~") == null) {
+        const single = try alloc.alloc(InlineSpan, 1);
+        single[0] = .{ .kind = .plain, .text = text };
+        return single;
+    }
     var spans: std.ArrayList(InlineSpan) = .empty;
     errdefer spans.deinit(alloc);
     try parseInlineRecursive(false, alloc, text, .{}, 0, &spans);
@@ -444,6 +464,24 @@ pub fn wrapSpansToWidth(alloc: std.mem.Allocator, spans: []const InlineSpan, max
         return rows.toOwnedSlice(alloc);
     }
 
+    // Fast path: non-empty printable-ASCII spans that fit on a single row need no UTF-8 decode or ArrayList slack.
+    blk_fit: {
+        var total_ascii: usize = 0;
+        for (spans) |sp| {
+            if (sp.text.len == 0) break :blk_fit;
+            total_ascii += sp.text.len;
+            if (total_ascii > max_cols) break :blk_fit;
+            for (sp.text) |b| {
+                if (b < 0x20 or b >= 0x7F) break :blk_fit;
+            }
+        }
+        const dup = try alloc.dupe(InlineSpan, spans);
+        errdefer alloc.free(dup);
+        const one = try alloc.alloc([]InlineSpan, 1);
+        one[0] = dup;
+        return one;
+    }
+
     var cur_cols: usize = 0;
     for (spans) |sp| {
         if (sp.text.len == 0) continue;
@@ -453,13 +491,30 @@ pub fn wrapSpansToWidth(alloc: std.mem.Allocator, spans: []const InlineSpan, max
         var last_sp_end: ?usize = null;
 
         while (pos < sp.text.len) {
-            const seq_len = std.unicode.utf8ByteSequenceLength(sp.text[pos]) catch 1;
-            const next_pos = @min(sp.text.len, pos + seq_len);
-            const cp: u21 = if (next_pos - pos == seq_len)
-                (std.unicode.utf8Decode(sp.text[pos..next_pos]) catch sp.text[pos])
-            else
-                sp.text[pos];
-            const w = codepointDisplayWidth(cp);
+            while (pos < sp.text.len and cur_cols < max_cols) {
+                const ab = sp.text[pos];
+                if (ab < 0x20 or ab >= 0x7F) break;
+                if (ab == ' ') {
+                    last_sp_start = pos;
+                    last_sp_end = pos + 1;
+                }
+                cur_cols += 1;
+                pos += 1;
+            }
+            if (pos >= sp.text.len) break;
+
+            const b0 = sp.text[pos];
+            var next_pos: usize = pos + 1;
+            var w: usize = 1;
+            if (b0 < 0x20 or b0 >= 0x7F) {
+                const seq_len = std.unicode.utf8ByteSequenceLength(b0) catch 1;
+                next_pos = @min(sp.text.len, pos + seq_len);
+                const cp: u21 = if (next_pos - pos == seq_len)
+                    (std.unicode.utf8Decode(sp.text[pos..next_pos]) catch b0)
+                else
+                    b0;
+                w = codepointDisplayWidth(cp);
+            }
 
             if (cur_cols + w > max_cols and (cur_cols > 0 or pos > seg_start)) {
                 if (last_sp_start) |sp_st| {
@@ -471,6 +526,23 @@ pub fn wrapSpansToWidth(alloc: std.mem.Allocator, spans: []const InlineSpan, max
                         cur_cols = 0;
                         last_sp_start = null;
                         last_sp_end = null;
+                        continue;
+                    }
+                }
+                if (seg_start == 0 and last_sp_start == null and cur_row.items.len > 0) {
+                    const last_idx = cur_row.items.len - 1;
+                    const prev_txt = cur_row.items[last_idx].text;
+                    if (prev_txt.len > 0 and prev_txt[prev_txt.len - 1] == ' ' and
+                        (cur_row.items.len > 1 or prev_txt.len > 1))
+                    {
+                        if (prev_txt.len == 1) {
+                            _ = cur_row.pop();
+                        } else {
+                            cur_row.items[last_idx].text = prev_txt[0 .. prev_txt.len - 1];
+                        }
+                        try rows.append(alloc, try cur_row.toOwnedSlice(alloc));
+                        pos = 0;
+                        cur_cols = 0;
                         continue;
                     }
                 }
@@ -650,6 +722,9 @@ pub const MarkdownStreamState = struct {
     content_generation: u64 = 0,
     committed_generation: u64 = 0,
     prefix_generation: u64 = 0,
+    /// Bumped by every in-place edit of already committed lines or thinking segments (tool end, freeze, rewind,
+    /// prepend, ...). Plain appends leave it alone, which lets the layout keep rows of the closed prefix of the active turn.
+    edit_generation: u64 = 0,
     last_turn_start_li: usize = 0,
     active_tool_count: usize = 0,
     next_line_id: u64 = 1,
@@ -762,6 +837,7 @@ pub const MarkdownStreamState = struct {
         self.active_tool_count = 0;
         self.content_generation +%= 1;
         self.committed_generation +%= 1;
+        self.edit_generation +%= 1;
         self.prefix_generation +%= 1;
     }
 
@@ -813,6 +889,7 @@ pub const MarkdownStreamState = struct {
         self.last_turn_start_li = if (self.turn_starts.items.len > 0) self.turn_starts.items[self.turn_starts.items.len - 1] else 0;
         self.content_generation +%= 1;
         self.committed_generation +%= 1;
+        self.edit_generation +%= 1;
         self.prefix_generation +%= 1;
     }
 
@@ -852,6 +929,7 @@ pub const MarkdownStreamState = struct {
             self.active_thinking_seg = null;
             self.content_generation +%= 1;
             self.committed_generation +%= 1;
+            self.edit_generation +%= 1;
             if (seg_turn < self.turn_count) self.prefix_generation +%= 1;
         }
     }
@@ -866,6 +944,7 @@ pub const MarkdownStreamState = struct {
                 seg.tokens_attached = true;
                 self.content_generation +%= 1;
                 self.committed_generation +%= 1;
+                self.edit_generation +%= 1;
                 return;
             }
         }
@@ -965,6 +1044,7 @@ pub const MarkdownStreamState = struct {
         if (changed) {
             self.content_generation +%= 1;
             self.committed_generation +%= 1;
+            self.edit_generation +%= 1;
             if (prefix_changed) self.prefix_generation +%= 1;
         }
     }
@@ -1228,6 +1308,7 @@ pub const MarkdownStreamState = struct {
         }
         self.content_generation +%= 1;
         self.committed_generation +%= 1;
+        self.edit_generation +%= 1;
         if (hdr_idx < self.last_turn_start_li) self.prefix_generation +%= 1;
         self.markAttemptBoundary();
     }
@@ -1245,6 +1326,7 @@ pub const MarkdownStreamState = struct {
             self.turn_ids.items[self.turn_ids.items.len - 1] = turn_id;
             self.content_generation +%= 1;
             self.committed_generation +%= 1;
+            self.edit_generation +%= 1;
         }
     }
 
@@ -1350,6 +1432,7 @@ pub const MarkdownStreamState = struct {
         for (older.turn_ids.items) |tid| self.noteSeenTurnId(tid);
         self.content_generation +%= 1;
         self.committed_generation +%= 1;
+        self.edit_generation +%= 1;
         self.prefix_generation +%= 1;
     }
 
@@ -1404,23 +1487,49 @@ pub const MarkdownStreamState = struct {
         _ = try self.appendLineWithId(alloc, .{ .kind = .paragraph, .text = try alloc.dupe(u8, "") });
         self.content_generation +%= 1;
         self.committed_generation +%= 1;
+        self.edit_generation +%= 1;
         self.markAttemptBoundary();
     }
 
+    fn isCleanTerminalChunk(s: []const u8) bool {
+        for (s) |b| {
+            if ((b < 0x20 and b != '\n' and b != '\t') or b == 0x7f) return false;
+        }
+        return true;
+    }
+
     pub fn feedRaw(self: *MarkdownStreamState, alloc: std.mem.Allocator, chunk: []const u8) !void {
-        const clean = try sanitizeTerminalText(alloc, chunk);
-        defer alloc.free(clean);
-        for (clean) |b| {
-            if (b == '\n') {
+        if (chunk.len == 0) return;
+        const san_owned: ?[]u8 = if (isCleanTerminalChunk(chunk)) null else try sanitizeTerminalText(alloc, chunk);
+        defer if (san_owned) |buf| alloc.free(buf);
+        const clean: []const u8 = san_owned orelse chunk;
+
+        var pos: usize = 0;
+        if (self.line_buf.items.len > 0) {
+            if (std.mem.indexOfScalar(u8, clean, '\n')) |nl| {
+                try self.line_buf.appendSlice(alloc, clean[0..nl]);
                 try self.commitLine(alloc);
+                pos = nl + 1;
             } else {
-                try self.line_buf.append(alloc, b);
+                try self.line_buf.appendSlice(alloc, clean);
+                return;
             }
+        }
+        while (std.mem.indexOfScalarPos(u8, clean, pos, '\n')) |nl| {
+            try self.commitLineSlice(alloc, clean[pos..nl]);
+            pos = nl + 1;
+        }
+        if (pos < clean.len) {
+            try self.line_buf.appendSlice(alloc, clean[pos..]);
         }
     }
 
     pub fn commitLine(self: *MarkdownStreamState, alloc: std.mem.Allocator) !void {
-        const raw = self.line_buf.items;
+        try self.commitLineSlice(alloc, self.line_buf.items);
+        self.line_buf.clearRetainingCapacity();
+    }
+
+    fn commitLineSlice(self: *MarkdownStreamState, alloc: std.mem.Allocator, raw: []const u8) !void {
         const trimmed = std.mem.trimStart(u8, raw, " \t");
         const indent: u8 = @intCast(@min(@as(usize, 255), raw.len - trimmed.len));
 
@@ -1429,7 +1538,6 @@ pub const MarkdownStreamState = struct {
             errdefer alloc.free(copy);
             const seg_idx: ?u32 = if (self.active_thinking_seg) |si| @intCast(si) else null;
             _ = try self.appendLineWithId(alloc, .{ .kind = .thinking, .text = copy, .indent = indent, .thinking_seg_idx = seg_idx });
-            self.line_buf.clearRetainingCapacity();
             self.content_generation +%= 1;
             self.committed_generation +%= 1;
             return;
@@ -1469,7 +1577,6 @@ pub const MarkdownStreamState = struct {
                 self.fence_lang_len = 0;
                 self.current_code_line_no = 0;
             }
-            self.line_buf.clearRetainingCapacity();
             self.content_generation +%= 1;
             self.committed_generation +%= 1;
             return;
@@ -1488,7 +1595,6 @@ pub const MarkdownStreamState = struct {
             };
             @memcpy(item.fence_lang[0..self.fence_lang_len], self.fence_lang[0..self.fence_lang_len]);
             _ = try self.appendLineWithId(alloc, item);
-            self.line_buf.clearRetainingCapacity();
             self.content_generation +%= 1;
             self.committed_generation +%= 1;
             return;
@@ -1510,7 +1616,6 @@ pub const MarkdownStreamState = struct {
             .text = txt_copy,
             .indent = indent,
         });
-        self.line_buf.clearRetainingCapacity();
         self.content_generation +%= 1;
         self.committed_generation +%= 1;
     }
@@ -1590,15 +1695,22 @@ pub fn tokenizeCodeLine(line: []const u8, out: []CodeToken) usize {
 }
 
 pub fn isCodeKeyword(word: []const u8) bool {
-    const kws = [_][]const u8{
-        "const", "var",  "pub",   "fn",       "return", "if",    "else",   "while",
-        "for",   "try",  "defer", "errdefer", "switch", "break", "struct", "enum",
-        "union", "true", "false", "null",     "import", "def",   "class",  "let",
+    return switch (word.len) {
+        2 => std.mem.eql(u8, word, "fn") or std.mem.eql(u8, word, "if"),
+        3 => std.mem.eql(u8, word, "var") or std.mem.eql(u8, word, "pub") or
+            std.mem.eql(u8, word, "for") or std.mem.eql(u8, word, "try") or
+            std.mem.eql(u8, word, "def") or std.mem.eql(u8, word, "let"),
+        4 => std.mem.eql(u8, word, "else") or std.mem.eql(u8, word, "enum") or
+            std.mem.eql(u8, word, "true") or std.mem.eql(u8, word, "null"),
+        5 => std.mem.eql(u8, word, "const") or std.mem.eql(u8, word, "while") or
+            std.mem.eql(u8, word, "defer") or std.mem.eql(u8, word, "break") or
+            std.mem.eql(u8, word, "union") or std.mem.eql(u8, word, "false") or
+            std.mem.eql(u8, word, "class"),
+        6 => std.mem.eql(u8, word, "return") or std.mem.eql(u8, word, "switch") or
+            std.mem.eql(u8, word, "struct") or std.mem.eql(u8, word, "import"),
+        8 => std.mem.eql(u8, word, "errdefer"),
+        else => false,
     };
-    for (kws) |kw| {
-        if (std.mem.eql(u8, word, kw)) return true;
-    }
-    return false;
 }
 
 pub fn classifyMarkdownLine(raw: []const u8) LineKind {

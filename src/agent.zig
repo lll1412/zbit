@@ -119,12 +119,32 @@ pub const CompactMode = enum { initial, update, turn_prefix };
 
 pub const ApprovalDecision = enum { approved_once, approved_session, denied };
 
+/// Snapshot of the currently pending interactive approval request (`owned_transfer`, freed via `deinit(alloc)`).
+pub const PendingApprovalSnapshot = struct {
+    approval_id: u64,
+    is_escalation: bool = false,
+    args_sha256: [32]u8 = @splat(0),
+    /// owned_transfer: redacted/bounded reason string.
+    reason: []u8 = &.{},
+
+    pub fn deinit(self: *PendingApprovalSnapshot, alloc: std.mem.Allocator) void {
+        if (self.reason.len > 0) alloc.free(self.reason);
+        self.* = undefined;
+    }
+};
+
 /// Immutable one-shot execution grant bound to a single tool invocation.
-/// Approving an escalated or unsandboxed bash call binds `(op_id, call_id, cmd_sha256, scope,
+/// Approving an escalated or unsandboxed bash call binds `(op_id, host_op_id, call_id,
+/// args_sha256, cmd_sha256, policy_sha256, session_id, branch_generation, scope,
 /// enforcement, extra_write_roots)` strictly to that call so it NEVER widens session config
 /// or leaks to concurrent/subsequent calls.
 pub const ExecutionGrant = struct {
     op_id: u64,
+    host_op_id: [32]u8 = @splat('0'),
+    args_sha256: [32]u8 = @splat(0),
+    policy_sha256: [32]u8 = @splat(0),
+    session_id: []const u8 = "",
+    branch_generation: u32 = 0,
     call_id: []const u8,
     cmd_sha256: [32]u8,
     scope: tools.SandboxScope,
@@ -137,6 +157,22 @@ pub const ExecutionGrant = struct {
         var digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(command, &digest, .{});
         return std.mem.eql(u8, &self.cmd_sha256, &digest);
+    }
+
+    pub fn matchesStrict(
+        self: ExecutionGrant,
+        host_op_id: [32]u8,
+        call_id: []const u8,
+        args_sha256: [32]u8,
+        command: []const u8,
+        session_id: []const u8,
+        branch_generation: u32,
+    ) bool {
+        if (!self.matches(call_id, command)) return false;
+        if (!std.mem.eql(u8, &self.host_op_id, &host_op_id)) return false;
+        if (!std.mem.eql(u8, &self.args_sha256, &args_sha256)) return false;
+        if (self.session_id.len > 0 and !std.mem.eql(u8, self.session_id, session_id)) return false;
+        return self.branch_generation == branch_generation;
     }
 };
 
@@ -173,6 +209,8 @@ pub const Config = struct {
     /// copied_by_callee: optional explicit session workspace root resolved into `Session.session_cwd`.
     cwd: ?[]const u8 = null,
     lineage: ?SessionLineage = null,
+    /// copied_by_callee: optional explicit root session ID assigned before initial trace emission when `lineage == null`.
+    root_session_id: []const u8 = "",
     /// borrowed_in_cb: optional process-wide shared resources owned by `SessionManager`.
     shared_resources: ?*SharedResources = null,
     max_steps_per_turn: u32 = 200,
@@ -540,6 +578,7 @@ pub const EventPayload = union(enum) {
         args_summary: []const u8 = "",
         is_escalation: bool = false,
         reason: []const u8 = "",
+        args_sha256: [32]u8 = @splat(0),
         /// Pre-serialized preview object (diff or command); empty when absent.
         preview_json: []const u8 = "",
     },
@@ -571,10 +610,16 @@ pub const Event = struct {
     payload: EventPayload,
 };
 
+pub const InterruptScope = enum {
+    whole_tree,
+    current_turn,
+};
+
 pub const Command = union(enum) {
     send_turn: struct { client_op_id: []const u8, prompt: []const u8 },
     inject: struct { client_op_id: []const u8, mode: InjectMode, text: []const u8 },
     interrupt,
+    interrupt_current_turn,
     rewind: struct { turn_idx: u32, restore_files: bool },
     compact: struct { focus: []const u8 = "" },
     reconcile_unknown: struct { call_id: []const u8, note: []const u8 = "" },
@@ -853,6 +898,7 @@ const UnknownCallMeta = struct {
     turn_id: u64,
     step_idx: u32,
     call_id: []u8,
+    host_op_id: [32]u8 = @splat('0'),
 };
 
 pub const Session = struct {
@@ -876,6 +922,11 @@ pub const Session = struct {
         fn deinit(self: ProviderProbe, alloc: std.mem.Allocator) void {
             llm.freeDiscoveredModels(alloc, self.models);
         }
+    };
+
+    const TraceL0Pair = struct {
+        sid: []u8,
+        sha256: [32]u8,
     };
 
     provider_probe: ?ProviderProbe = null,
@@ -907,6 +958,7 @@ pub const Session = struct {
     mcp_mutex: std.Io.Mutex = .init,
     mcp_status_mutex: std.Io.Mutex = .init,
     mcp_status_snapshot_json: []u8 = &.{},
+    mcp_config_epoch: std.atomic.Value(u64) = .init(0),
     mcp_search_ext_id: ?u32 = null,
     mcp_call_ext_id: ?u32 = null,
     subagent_task_ext_id: ?u32 = null,
@@ -930,6 +982,12 @@ pub const Session = struct {
     l0_tools_json: []const u8,
     l0_prefix_sha256: [32]u8,
     l0_breakdown: L0PrefixBreakdown = .{},
+    trace_l0_mutex: std.Io.Mutex = .init,
+    trace_l0_emitted_pairs: std.ArrayList(TraceL0Pair) = .empty,
+    trace_l0_tools_cached: bool = false,
+    trace_l0_tools_sha: [32]u8 = @splat(0),
+    trace_l0_tools_summary_json: []u8 = &.{},
+    trace_l0_tools_count: usize = 0,
 
     branch_generation: u32 = 0,
     next_seq: u64 = 1,
@@ -994,6 +1052,9 @@ pub const Session = struct {
     next_question_id: u64 = 1,
     next_op_id: u64 = 1,
     pending_approval_id: ?u64 = null,
+    pending_approval_escalation: bool = false,
+    pending_approval_args_sha256: [32]u8 = @splat(0),
+    pending_approval_reason: []u8 = &.{},
     pending_approval_decision: ?ApprovalDecision = null,
     pending_approval_note: []u8 = &.{},
     session_allowed_tools: std.StringHashMapUnmanaged(void) = .empty,
@@ -1020,6 +1081,8 @@ pub const Session = struct {
     seen_completion_keys: std.StringHashMapUnmanaged(void) = .empty,
     subagent_events: std.ArrayList(SubagentEvent) = .empty,
     turn_active_for_steer: bool = false,
+    active_turn_id: u64 = 0,
+    active_turn_branch_gen: u32 = 0,
     mailbox_seen_input_ids: std.StringHashMapUnmanaged(void) = .empty,
     applied_wal_input_ids: std.StringHashMapUnmanaged(void) = .empty,
     last_turn_err_msg: []u8 = &.{},
@@ -1127,6 +1190,7 @@ pub const Session = struct {
         while (mr_it.next()) |e| l0.free(e.key_ptr.*);
         self.last_models_refresh_ms.deinit(l0);
 
+        if (self.pending_approval_reason.len > 0) l0.free(self.pending_approval_reason);
         if (self.pending_approval_note.len > 0) l0.free(self.pending_approval_note);
         var sat_it = self.session_allowed_tools.iterator();
         while (sat_it.next()) |e| l0.free(e.key_ptr.*);
@@ -1161,6 +1225,14 @@ pub const Session = struct {
         if (self.owns_pool) deinitPoolRuntime(&self.pool_real);
         if (self.session_cwd.len > 0) l0.free(self.session_cwd);
         if (self.lineage) |lin| freeSessionLineage(l0, lin);
+        for (self.trace_l0_emitted_pairs.items) |pair| {
+            if (pair.sid.len > 0) l0.free(pair.sid);
+        }
+        self.trace_l0_emitted_pairs.deinit(l0);
+        if (self.trace_l0_tools_summary_json.len > 0) {
+            l0.free(self.trace_l0_tools_summary_json);
+            self.trace_l0_tools_summary_json = &.{};
+        }
         self.allocs.destroyPinnedArena(self.turn_arena);
         l0.free(self.l0_system_prompt);
         if (self.owned_reg) |r| {
@@ -1295,6 +1367,7 @@ pub const Session = struct {
 
     fn toolBaseCwd(self: *const Session) []const u8 {
         if (self.session_cwd.len > 0) return self.session_cwd;
+        if (self.ext.cwd.len > 0) return self.ext.cwd;
         return ".";
     }
 
@@ -1354,6 +1427,60 @@ pub const Session = struct {
         return w.toOwnedSlice();
     }
 
+    /// Exports unresolved operations with explicit 128-bit `host_op_id` metadata (`owned_transfer`).
+    pub fn exportUnknownOpsJson(self: *Session, alloc: std.mem.Allocator) ![]u8 {
+        var w: std.Io.Writer.Allocating = .init(alloc);
+        errdefer w.deinit();
+        try w.writer.writeByte('[');
+        var count: usize = 0;
+        {
+            self.history_mutex.lockUncancelable(self.io);
+            defer self.history_mutex.unlock(self.io);
+            if (self.unknown_meta.items.len > 0) {
+                for (self.unknown_meta.items) |meta| {
+                    if (count > 0) try w.writer.writeByte(',');
+                    try w.writer.print("{{\"scope\":\"session\",\"call_id\":", .{});
+                    try std.json.Stringify.encodeJsonString(meta.call_id, .{}, &w.writer);
+                    try w.writer.print(",\"host_op_id\":\"{s}\",\"branch_generation\":{d},\"turn_id\":{d},\"step_idx\":{d}}}", .{
+                        &meta.host_op_id,
+                        meta.branch_generation,
+                        meta.turn_id,
+                        meta.step_idx,
+                    });
+                    count += 1;
+                }
+            } else {
+                for (self.unknown_calls.items) |cid| {
+                    if (count > 0) try w.writer.writeByte(',');
+                    try w.writer.writeAll("{\"scope\":\"session\",\"call_id\":");
+                    try std.json.Stringify.encodeJsonString(cid, .{}, &w.writer);
+                    try w.writer.writeAll(",\"host_op_id\":\"00000000000000000000000000000000\"}");
+                    count += 1;
+                }
+            }
+        }
+        {
+            self.mailbox_mutex.lockUncancelable(self.io);
+            defer self.mailbox_mutex.unlock(self.io);
+            for (self.child_workspace_unknown_calls.items) |wu| {
+                if (count > 0) try w.writer.writeByte(',');
+                try w.writer.writeAll("{\"scope\":\"child\",\"child_session_id\":");
+                try std.json.Stringify.encodeJsonString(wu.child_session_id, .{}, &w.writer);
+                try w.writer.writeAll(",\"call_id\":");
+                try std.json.Stringify.encodeJsonString(wu.call_id, .{}, &w.writer);
+                try w.writer.print(",\"host_op_id\":\"{s}\",\"branch_generation\":{d},\"turn_id\":{d},\"step_idx\":{d}}}", .{
+                    &wu.host_op_id,
+                    wu.branch_generation,
+                    wu.turn_id,
+                    wu.step_idx,
+                });
+                count += 1;
+            }
+        }
+        try w.writer.writeByte(']');
+        return w.toOwnedSlice();
+    }
+
     /// 请求前校验 L0 冻结前缀 SHA256；若发生漂移立即发布 `cache_regression` 并返回 false。
     pub fn verifyL0PrefixLock(self: *Session) !bool {
         const cur_sha = computeL0PrefixSha256(self.l0_system_prompt, self.l0_tools_json);
@@ -1401,74 +1528,160 @@ pub const Session = struct {
         call_id: []const u8,
         resolution_note: []const u8,
     ) !bool {
-        return reconcileChildUnknownCallImpl(self, child_session_id_opt, call_id, resolution_note);
+        return reconcileChildUnknownCallWithOpIdImpl(self, child_session_id_opt, null, call_id, resolution_note);
+    }
+
+    /// Reconciles a child `outcome_unknown` by explicit 128-bit `host_op_id` (`null` falls back to call_id,
+    /// rejecting ambiguous call-only matches across multiple operations).
+    pub fn reconcileChildUnknownCallWithOpId(
+        self: *Session,
+        child_session_id_opt: ?[]const u8,
+        host_op_id_opt: ?[32]u8,
+        call_id: []const u8,
+        resolution_note: []const u8,
+    ) !bool {
+        return reconcileChildUnknownCallWithOpIdImpl(self, child_session_id_opt, host_op_id_opt, call_id, resolution_note);
     }
 
     /// 对账单个 outcome_unknown 调用：保留原分支/turn/step 元数据持久化 tool_committed WAL 并解除其阻塞；找到返回 true。
     pub fn reconcileUnknownCall(self: *Session, call_id: []const u8, resolution_note: []const u8) !bool {
+        return self.reconcileUnknownCallWithOpId(null, call_id, resolution_note);
+    }
+
+    /// Reconciles a single `outcome_unknown` by 128-bit `host_op_id` when supplied (or unambiguous `call_id`).
+    pub fn reconcileUnknownCallWithOpId(
+        self: *Session,
+        host_op_id_opt: ?[32]u8,
+        call_id: []const u8,
+        resolution_note: []const u8,
+    ) !bool {
         if (!self.state_op_mutex.tryLock()) return error.SessionBusy;
-        defer self.state_op_mutex.unlock(self.io);
+        var state_locked = true;
+        defer if (state_locked) self.state_op_mutex.unlock(self.io);
 
         const l0 = self.allocs.l0;
-        var found_idx: ?usize = null;
-        for (self.unknown_calls.items, 0..) |cid, idx| {
-            if (std.mem.eql(u8, cid, call_id)) {
-                found_idx = idx;
-                break;
-            }
-        }
-        const idx = found_idx orelse {
-            return reconcileChildUnknownCallImpl(self, null, call_id, resolution_note);
-        };
+        const explicit_op: ?[32]u8 = if (host_op_id_opt) |hop|
+            (if (!store.isZeroHostOpId(hop)) hop else null)
+        else
+            null;
 
+        var matched_meta_idx: ?usize = null;
+        var matched_call_idx: ?usize = null;
+        var eff_call_id_dup: []u8 = &.{};
+        defer if (eff_call_id_dup.len > 0) l0.free(eff_call_id_dup);
+        var eff_hop: [32]u8 = @splat('0');
         var rec_branch: u32 = self.branch_generation;
         var rec_turn: u64 = self.next_turn_id;
         var rec_step: u32 = 0;
-        var meta_idx: ?usize = null;
-        for (self.unknown_meta.items, 0..) |meta, mi| {
-            if (std.mem.eql(u8, meta.call_id, call_id)) {
-                rec_branch = meta.branch_generation;
-                rec_turn = meta.turn_id;
-                rec_step = meta.step_idx;
-                meta_idx = mi;
-                break;
+
+        {
+            self.history_mutex.lockUncancelable(self.io);
+            defer self.history_mutex.unlock(self.io);
+
+            if (explicit_op) |hop| {
+                for (self.unknown_meta.items, 0..) |meta, mi| {
+                    if (std.mem.eql(u8, &meta.host_op_id, &hop) and
+                        (call_id.len == 0 or std.mem.eql(u8, meta.call_id, call_id)))
+                    {
+                        matched_meta_idx = mi;
+                        eff_hop = meta.host_op_id;
+                        rec_branch = meta.branch_generation;
+                        rec_turn = meta.turn_id;
+                        rec_step = meta.step_idx;
+                        eff_call_id_dup = try l0.dupe(u8, meta.call_id);
+                        break;
+                    }
+                }
+            } else {
+                var meta_matches: usize = 0;
+                for (self.unknown_meta.items, 0..) |meta, mi| {
+                    if (std.mem.eql(u8, meta.call_id, call_id)) {
+                        meta_matches += 1;
+                        if (meta_matches > 1) return error.AmbiguousReconciliation;
+                        matched_meta_idx = mi;
+                        eff_hop = meta.host_op_id;
+                        rec_branch = meta.branch_generation;
+                        rec_turn = meta.turn_id;
+                        rec_step = meta.step_idx;
+                    }
+                }
+                for (self.unknown_calls.items, 0..) |cid, idx| {
+                    if (std.mem.eql(u8, cid, call_id)) {
+                        matched_call_idx = idx;
+                        break;
+                    }
+                }
+                if (matched_meta_idx != null or matched_call_idx != null) {
+                    eff_call_id_dup = try l0.dupe(u8, call_id);
+                }
             }
         }
 
+        if (matched_meta_idx == null and matched_call_idx == null) {
+            // Release parent state_op_mutex before acquiring child lease/state_op_mutex (ADR-15 lock order).
+            state_locked = false;
+            self.state_op_mutex.unlock(self.io);
+            return reconcileChildUnknownCallWithOpIdImpl(self, null, host_op_id_opt, call_id, resolution_note);
+        }
+
+        const eff_call_id: []const u8 = if (eff_call_id_dup.len > 0) eff_call_id_dup else call_id;
+
         var payload_w: std.Io.Writer.Allocating = .init(l0);
         defer payload_w.deinit();
-        try payload_w.writer.writeAll("{\"reconciled\":true,\"note\":");
+        try payload_w.writer.writeAll("{\"reconciled\":true");
+        if (!store.isZeroHostOpId(eff_hop)) {
+            try payload_w.writer.print(",\"host_op_id\":\"{s}\"", .{&eff_hop});
+        }
+        try payload_w.writer.writeAll(",\"note\":");
         try std.json.Stringify.encodeJsonString(resolution_note, .{}, &payload_w.writer);
         try payload_w.writer.writeByte('}');
 
         if (self.wal) |*w| {
             _ = try w.appendBatchFsync(self.io, l0, &.{.{
+                .schema_ver = 2,
                 .seq = 0,
                 .branch_generation = rec_branch,
                 .kind = .tool_committed,
                 .turn_id = rec_turn,
                 .step_idx = rec_step,
                 .attempt_id = 0,
-                .call_id = call_id,
+                .call_id = eff_call_id,
+                .host_op_id = eff_hop,
                 .payload_json = payload_w.written(),
             }});
         }
 
         // 仅在 WAL 持久化成功后才移除 unknown_meta 与 unknown_calls
-        if (meta_idx) |mi| {
-            const removed_m = self.unknown_meta.orderedRemove(mi);
-            l0.free(removed_m.call_id);
-        }
         {
             self.history_mutex.lockUncancelable(self.io);
             defer self.history_mutex.unlock(self.io);
-            const removed = self.unknown_calls.orderedRemove(idx);
-            l0.free(removed);
+            if (matched_meta_idx) |mi| {
+                const removed_m = self.unknown_meta.orderedRemove(mi);
+                l0.free(removed_m.call_id);
+            }
+            var another_shares_call = false;
+            for (self.unknown_meta.items) |meta| {
+                if (std.mem.eql(u8, meta.call_id, eff_call_id)) {
+                    another_shares_call = true;
+                    break;
+                }
+            }
+            if (!another_shares_call) {
+                var uci: usize = 0;
+                while (uci < self.unknown_calls.items.len) {
+                    if (std.mem.eql(u8, self.unknown_calls.items[uci], eff_call_id)) {
+                        const removed = self.unknown_calls.orderedRemove(uci);
+                        l0.free(removed);
+                    } else {
+                        uci += 1;
+                    }
+                }
+            }
         }
 
         const note_tag = try l0.print(
             "<outcome_reconciled call_id=\"{s}\">{s}</outcome_reconciled>",
-            .{ call_id, if (resolution_note.len > 0) resolution_note else "verified" },
+            .{ eff_call_id, if (resolution_note.len > 0) resolution_note else "verified" },
         );
         defer l0.free(note_tag);
         try self.appendL1TailNote(note_tag);
@@ -1612,9 +1825,12 @@ pub const Session = struct {
             }
         }
         for (files.items) |*file| {
-            const current = readRestoreFile(self.io, alloc, self.toolBaseCwd(), file.first.path) catch {
-                file.conflict = true;
-                continue;
+            const current = readRestoreFile(self.io, alloc, self.toolBaseCwd(), file.first.path) catch |err| switch (err) {
+                error.SnapshotFileTooLarge, error.OutOfMemory => return err,
+                else => {
+                    file.conflict = true;
+                    continue;
+                },
             };
             defer alloc.free(current);
             if (!matchesDigest(current, file.latest)) file.conflict = true;
@@ -1643,7 +1859,10 @@ pub const Session = struct {
         };
         const original = try self.originalBytes(alloc, selected.first);
         defer alloc.free(original);
-        const current = readRestoreFile(self.io, alloc, self.toolBaseCwd(), selected.first.path) catch null;
+        const current = readRestoreFile(self.io, alloc, self.toolBaseCwd(), selected.first.path) catch |err| switch (err) {
+            error.SnapshotFileTooLarge, error.OutOfMemory => return err,
+            else => null,
+        };
         defer if (current) |bytes| alloc.free(bytes);
         const disk = current orelse "";
         var src = std.mem.splitScalar(u8, disk, '\n');
@@ -1678,6 +1897,7 @@ pub const Session = struct {
     pub fn rewindScoped(self: *Session, turn_idx: u32, restore_files: bool, files_only: bool) !RewindResult {
         if (!self.state_op_mutex.tryLock()) return error.SessionBusy;
         defer self.state_op_mutex.unlock(self.io);
+        if ((restore_files or files_only) and self.hasActiveTreeWork()) return error.SessionBusy;
         const l0 = self.allocs.l0;
         const target = self.rewindTarget(turn_idx);
         const target_msg_count = target.messages;
@@ -1896,6 +2116,7 @@ pub const Session = struct {
     pub fn compactSession(self: *Session, focus: []const u8) !CompactionResult {
         if (!self.state_op_mutex.tryLock()) return error.SessionBusy;
         defer self.state_op_mutex.unlock(self.io);
+        if (self.hasActiveTreeWork()) return error.SessionBusy;
         return self.compactSessionLocked(focus, null);
     }
 
@@ -3082,7 +3303,12 @@ pub const Session = struct {
     /// 运行时更新全局配置项并可选持久化（受 V3-Model 5 与策略锁约束），同步更新会话运行态配置。
     pub fn setConfigKey(self: *Session, key: []const u8, value: []const u8, persist: bool) !void {
         const l0 = self.allocs.l0;
-        self.config_mutex.lockUncancelable(self.io);
+        if (std.mem.startsWith(u8, key, "mcp.")) {
+            if (self.parent_session != null or self.isTurnActive() or self.hasActiveTreeWork() or self.hasPendingInteraction()) {
+                return error.SessionBusy;
+            }
+        }
+        if (!self.config_mutex.tryLock()) return error.SessionBusy;
         defer self.config_mutex.unlock(self.io);
 
         if (std.mem.eql(u8, key, "provider")) {
@@ -3090,6 +3316,9 @@ pub const Session = struct {
             return;
         }
         try self.ext.config.setKey(key, value, .cli);
+        if (std.mem.startsWith(u8, key, "mcp.")) {
+            _ = self.mcp_config_epoch.fetchAdd(1, .acq_rel);
+        }
 
         if (std.mem.eql(u8, key, "model")) {
             if (self.ext.config.getProvider(self.ext.config.active_provider)) |p| {
@@ -3248,8 +3477,40 @@ pub const Session = struct {
         try self.active_skills.append(self.allocs.l0, try self.allocs.l0.dupe(u8, name));
     }
 
+    pub fn hasPendingInteraction(self: *Session) bool {
+        self.interact_mutex.lockUncancelable(self.io);
+        defer self.interact_mutex.unlock(self.io);
+        return self.pending_approval_id != null or self.pending_question_id.len > 0;
+    }
+
+    /// Returns a snapshot of the active pending approval request (`owned_transfer`, freed via `deinit(alloc)`).
+    pub fn getPendingApprovalSnapshot(self: *Session, alloc: std.mem.Allocator) !?PendingApprovalSnapshot {
+        self.interact_mutex.lockUncancelable(self.io);
+        defer self.interact_mutex.unlock(self.io);
+        const aid = self.pending_approval_id orelse return null;
+        if (self.pending_approval_decision != null) return null;
+        const reason_dup: []u8 = if (self.pending_approval_reason.len > 0)
+            try alloc.dupe(u8, self.pending_approval_reason)
+        else
+            &.{};
+        return .{
+            .approval_id = aid,
+            .is_escalation = self.pending_approval_escalation,
+            .args_sha256 = self.pending_approval_args_sha256,
+            .reason = reason_dup,
+        };
+    }
+
     /// 重扫技能目录与受信任 `mcp.json`；若有增删或变更则向 L1 尾部追加 `<skills_delta>` / `<mcp_delta>`（严禁修改 L0 前缀），返回 owned_transfer 切片。
     pub fn reloadSkills(self: *Session, alloc: std.mem.Allocator) ![]u8 {
+        if (!self.state_op_mutex.tryLock()) return error.SessionBusy;
+        defer self.state_op_mutex.unlock(self.io);
+        if (self.parent_session != null or self.hasActiveTreeWork() or self.hasPendingInteraction()) {
+            return error.SessionBusy;
+        }
+        if (!self.mcp_mutex.tryLock()) return error.SessionBusy;
+        self.mcp_mutex.unlock(self.io);
+
         const skills_delta = try self.ext.reloadSkillsDelta(self.io, alloc);
         defer alloc.free(skills_delta);
         if (skills_delta.len > 0) {
@@ -3554,6 +3815,39 @@ pub const Session = struct {
         return inspectChildTranscriptPageImpl(self, alloc, child_session_id, expected_branch_gen, before_index_opt, limit_turns_opt);
     }
 
+    /// Scoped interrupt helper (`whole_tree` matches `.interrupt`; `current_turn` cancels only the active
+    /// turn on this session plus first-hop children from that turn/branch and their descendants).
+    pub fn interruptScoped(self: *Session, scope: InterruptScope) !void {
+        return self.pushCommand(switch (scope) {
+            .whole_tree => .interrupt,
+            .current_turn => .interrupt_current_turn,
+        });
+    }
+
+    /// True if this session has an active turn or accepted-but-unstarted queued turns/steers/commands.
+    pub fn hasCancellableWork(self: *Session) bool {
+        if (self.isTurnActive()) return true;
+        if (self.cancel_scope.activeEpoch(self.io) > 0) return true;
+        const ct = self.cancel_scope.cancelledThrough();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.dispatching_command) return true;
+        for (self.follow_up_queue.items) |fu| {
+            if (fu.enqueue_epoch == 0 or fu.enqueue_epoch > ct) return true;
+        }
+        for (self.steer_queue.items) |st| {
+            if (st.enqueue_epoch == 0 or st.enqueue_epoch > ct) return true;
+        }
+        for (self.commands.items) |cmd| {
+            switch (cmd) {
+                .interrupt, .interrupt_current_turn, .close => {},
+                .send_turn => |st| if (st.enqueue_epoch == 0 or st.enqueue_epoch > ct) return true,
+                else => return true,
+            }
+        }
+        return false;
+    }
+
     /// copied_by_callee: 接收端深拷贝命令并唤醒 Session Actor。
     pub fn pushCommand(self: *Session, cmd: Command) !void {
         const l0 = self.allocs.l0;
@@ -3600,11 +3894,22 @@ pub const Session = struct {
             },
             .inject => unreachable,
             .interrupt => blk: {
+                var targets = snapshotChildCancelTargets(self, .whole_tree);
+                defer freeChildCancelTargets(l0, &targets);
                 self.cancel_scope.cancel(self.io);
                 self.cancelPendingInteractions();
                 wakeMailboxWaiters(self);
-                cancelActiveChildren(self);
+                cancelSnapshottedChildTargets(self, targets.items);
                 break :blk .interrupt;
+            },
+            .interrupt_current_turn => blk: {
+                var targets = snapshotChildCancelTargets(self, .current_turn);
+                defer freeChildCancelTargets(l0, &targets);
+                self.cancel_scope.cancelActiveOnly(self.io);
+                self.cancelPendingInteractions();
+                wakeMailboxWaiters(self);
+                cancelSnapshottedChildTargets(self, targets.items);
+                break :blk .interrupt_current_turn;
             },
             .rewind => |rw| .{ .rewind = .{ .turn_idx = rw.turn_idx, .restore_files = rw.restore_files } },
             .compact => |cp| .{ .compact = .{ .focus = try l0.dupe(u8, cp.focus) } },
@@ -3613,10 +3918,12 @@ pub const Session = struct {
                 .note = try l0.dupe(u8, ru.note),
             } },
             .close => blk: {
+                var targets = snapshotChildCancelTargets(self, .whole_tree);
+                defer freeChildCancelTargets(l0, &targets);
                 self.cancel_scope.cancelActiveOnly(self.io);
                 self.cancelPendingInteractions();
                 wakeMailboxWaiters(self);
-                cancelActiveChildren(self);
+                cancelSnapshottedChildTargets(self, targets.items);
                 break :blk .close;
             },
         };
@@ -3888,6 +4195,7 @@ pub const Session = struct {
         self.interact_mutex.lockUncancelable(self.io);
         defer self.interact_mutex.unlock(self.io);
         if (self.pending_approval_id != approval_id or self.pending_approval_decision != null) return null;
+        if (self.pending_approval_escalation and decision == .approved_session) return error.InvalidDecision;
 
         const l0 = self.allocs.l0;
         const owned = try l0.dupe(u8, note);
@@ -3955,7 +4263,7 @@ pub const Session = struct {
 
     // A completed child may still own live jobs or grandchildren. Child records
     // borrow manager-owned sessions until teardown. Lock only from parent to child.
-    fn hasActiveTreeWork(self: *Session) bool {
+    pub fn hasActiveTreeWork(self: *Session) bool {
         if (self.jobs.activeCount() != 0) return true;
         self.mailbox_mutex.lockUncancelable(self.io);
         defer self.mailbox_mutex.unlock(self.io);
@@ -4050,15 +4358,21 @@ pub const Session = struct {
         var next_path_dup: ?[]u8 = try l0.dupe(u8, target_wal_path);
         errdefer if (next_path_dup) |p| l0.free(p);
 
-        // 先在局部暂存区完成全部可失败水合，再无错发布到 self；任意失败均保持旧会话完好。
-        var staged = try stageWalHydrationFromRecords(self, tree.parent.records, tree.parent.unknown_meta);
-        errdefer staged.deinit(l0);
+        const target_blobs_ptr = if (target_blob_dir.len > 0) &target_blobs else activeBlobs(self);
+        var pre_pub = try preparePrePublicationTreeRecovery(
+            self,
+            target_blobs_ptr,
+            target_wal_path,
+            &new_wal.?,
+            &tree,
+        );
+        defer pre_pub.deinit(l0);
 
         const old_empty = (self.auto_remove_empty_wal and self.history.items.len == 0 and self.next_turn_id == 1 and self.active_wal_path.len > 0);
         const old_path = self.active_wal_path;
 
         var committed_wal = new_wal.?;
-        committed_wal.next_seq = staged.last_seq + 1;
+        committed_wal.next_seq = @max(pre_pub.staged.last_seq + 1, committed_wal.next_seq);
         new_wal = null;
         const committed_flock = new_flock.?;
         new_flock = null;
@@ -4075,12 +4389,12 @@ pub const Session = struct {
         self.wal = committed_wal;
         self.flock = committed_flock;
         self.active_wal_path = committed_path;
-        self.wal_health = tree.parent.health;
+        self.wal_health = pre_pub.wal_health;
         self.auto_remove_empty_wal = false;
 
         resetPerSessionRuntimeState(self);
-        commitStagedWalHydration(self, &staged, true);
-        applySessionTreeJointRecoveryFromTree(self, self.active_wal_path, &tree, true) catch {};
+        commitStagedWalHydration(self, &pre_pub.staged, true);
+        commitStagedTreeChildren(self, &pre_pub.tree_children);
         traceEmitSessionWal(self);
     }
 
@@ -4638,6 +4952,7 @@ pub const SessionManager = struct {
     ) !*SessionEntry {
         var eff_cfg = cfg;
         eff_cfg.lineage = null;
+        eff_cfg.root_session_id = session_id;
         eff_cfg.shared_resources = &self.shared;
         const sess = try Session.create(self.allocs, self.io, eff_cfg, ext, reg);
         errdefer sess.deinit();
@@ -4656,16 +4971,57 @@ pub const SessionManager = struct {
             .session_id = id_dup,
             .session = sess,
         };
+        const prev_sid = sess.sessionId();
+        const root_id_dup: ?[]u8 = if (sess.lineage == null and !std.mem.eql(u8, sess.root_session_id_owned, session_id))
+            try l0.dupe(u8, session_id)
+        else
+            null;
+        errdefer if (root_id_dup) |rd| l0.free(rd);
 
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        if (self.closing) return error.SessionManagerClosed;
-        sess.manager = self;
-        if (sess.lineage == null and sess.root_session_id_owned.len == 0) {
-            sess.root_session_id_owned = try l0.dupe(u8, session_id);
+        var old_root_id: []u8 = &.{};
+        var sid_changed = false;
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            if (self.closing) return error.SessionManagerClosed;
+            try self.entries.ensureUnusedCapacity(l0, 1);
+            sess.manager = self;
+            if (root_id_dup) |rd| {
+                old_root_id = sess.root_session_id_owned;
+                sess.root_session_id_owned = rd;
+                sess.cfg.root_session_id = rd;
+                sid_changed = !std.mem.eql(u8, prev_sid, rd);
+            }
+            self.entries.appendAssumeCapacity(entry);
         }
-        try self.entries.append(l0, entry);
+        if (old_root_id.len > 0) l0.free(old_root_id);
+        if (sid_changed) {
+            traceEmitSessionWal(sess);
+        }
         return entry;
+    }
+
+    /// Unregisters and frees an unstarted `entry` (`owned_transfer` when true: removes from `entries`, detaches `entry.session.manager`).
+    pub fn unregisterUnstartedEntry(self: *SessionManager, entry: *SessionEntry) bool {
+        const l0 = self.allocs.l0;
+        var removed = false;
+        self.mutex.lockUncancelable(self.io);
+        if (!entry.runner_started) {
+            for (self.entries.items, 0..) |cur, idx| {
+                if (cur == entry) {
+                    _ = self.entries.orderedRemove(idx);
+                    if (entry.session.manager == self) entry.session.manager = null;
+                    removed = true;
+                    break;
+                }
+            }
+        }
+        self.mutex.unlock(self.io);
+        if (removed) {
+            l0.free(entry.session_id);
+            l0.destroy(entry);
+        }
+        return removed;
     }
 
     pub fn startEntryRunner(self: *SessionManager, entry: *SessionEntry) !void {
@@ -4675,6 +5031,10 @@ pub const SessionManager = struct {
         if (entry.runner_started) return;
         entry.runner_started = true;
         entry.lifecycle = .running;
+        errdefer {
+            entry.runner_started = false;
+            entry.lifecycle = .created;
+        }
         try self.runner_group.concurrent(self.io, sessionEntryRunner, .{ self, entry });
     }
 
@@ -4729,6 +5089,10 @@ pub const SessionManager = struct {
         }
         self.mutex.unlock(self.io);
         if (target) |sess| {
+            const snap_ep = @max(sess.cancel_scope.currentEpoch(self.io), sess.cancel_scope.activeEpoch(self.io));
+            sess.cancel_scope.cancelExactThrough(self.io, snap_ep);
+            sess.cancelPendingInteractions();
+            wakeMailboxWaiters(sess);
             sess.pushCommand(.interrupt) catch {
                 sess.cancel_scope.cancel(self.io);
                 sess.cancelPendingInteractions();
@@ -4928,6 +5292,23 @@ fn stageWalHydrationFromRecords(
     recs: []const store.WalRecord,
     unknown_meta_opt: ?[]const store.PendingDispatchMeta,
 ) !StagedWalHydration {
+    return stageWalHydrationFromRecordsWithBlobs(self, recs, unknown_meta_opt, activeBlobs(self));
+}
+
+fn validateToolCallsJsonArray(alloc: std.mem.Allocator, raw: []const u8) !void {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return;
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, trimmed, .{}) catch return error.InvalidToolCallsJson;
+    defer parsed.deinit();
+    if (parsed.value != .array) return error.InvalidToolCallsJson;
+}
+
+fn stageWalHydrationFromRecordsWithBlobs(
+    self: *Session,
+    recs: []const store.WalRecord,
+    unknown_meta_opt: ?[]const store.PendingDispatchMeta,
+    blobs_opt: ?*const store.BlobStore,
+) !StagedWalHydration {
     const l0 = self.allocs.l0;
 
     var staged: StagedWalHydration = .{};
@@ -4997,23 +5378,38 @@ fn stageWalHydrationFromRecords(
             },
             .step_assistant => {
                 const content = if (obj.get("content")) |cv| if (cv == .string) cv.string else "" else "";
-                const tc_json = if (obj.get("tool_calls_json")) |tv| if (tv == .string) tv.string else "" else "";
-                if (content.len == 0 and tc_json.len == 0) continue;
+                var tc_owned: []u8 = &.{};
+                errdefer if (tc_owned.len > 0) l0.free(tc_owned);
+                if (obj.get("tool_calls_ref")) |ref_val| {
+                    var ref = (store.parsePayloadRefFromJsonValue(l0, ref_val) catch return error.WalCorrupt) orelse return error.WalCorrupt;
+                    defer ref.deinit(l0);
+                    tc_owned = store.readJsonPayloadFromRef(self.io, l0, blobs_opt, &ref) catch return error.WalCorrupt;
+                    validateToolCallsJsonArray(l0, tc_owned) catch return error.WalCorrupt;
+                } else {
+                    const tc_json = if (obj.get("tool_calls_json")) |tv| if (tv == .string) tv.string else "" else "";
+                    if (tc_json.len > 0) {
+                        validateToolCallsJsonArray(l0, tc_json) catch return error.WalCorrupt;
+                        tc_owned = try l0.dupe(u8, tc_json);
+                    }
+                }
+                if (content.len == 0 and tc_owned.len == 0) {
+                    if (tc_owned.len > 0) l0.free(tc_owned);
+                    continue;
+                }
                 const role_d = try l0.dupe(u8, "assistant");
                 errdefer l0.free(role_d);
                 const content_d = try l0.dupe(u8, content);
                 errdefer l0.free(content_d);
-                const tc_d: []u8 = if (tc_json.len > 0) try l0.dupe(u8, tc_json) else &.{};
-                errdefer if (tc_d.len > 0) l0.free(tc_d);
 
+                const tc_tokens = estimateTokens(tc_owned);
                 try staged.history.append(l0, .{
                     .turn_id = rec.turn_id,
                     .step_idx = rec.step_idx,
                     .kind = .assistant,
                     .role = role_d,
                     .content = content_d,
-                    .tool_calls_json = tc_d,
-                    .est_tokens = estimateTokens(content) + estimateTokens(tc_json),
+                    .tool_calls_json = tc_owned,
+                    .est_tokens = estimateTokens(content) + tc_tokens,
                 });
             },
             .tool_committed => {
@@ -5144,17 +5540,27 @@ fn stageWalHydrationFromRecords(
 
     if (unknown_meta_opt) |unknown_meta| {
         for (unknown_meta) |meta| {
-            const cid_dup = try l0.dupe(u8, meta.call_id);
-            staged.unknown_calls.append(l0, cid_dup) catch |err| {
-                l0.free(cid_dup);
-                return err;
-            };
+            var cid_seen = false;
+            for (staged.unknown_calls.items) |existing| {
+                if (std.mem.eql(u8, existing, meta.call_id)) {
+                    cid_seen = true;
+                    break;
+                }
+            }
+            if (!cid_seen) {
+                const cid_dup = try l0.dupe(u8, meta.call_id);
+                staged.unknown_calls.append(l0, cid_dup) catch |err| {
+                    l0.free(cid_dup);
+                    return err;
+                };
+            }
             const meta_cid_dup = try l0.dupe(u8, meta.call_id);
             staged.unknown_meta.append(l0, .{
                 .branch_generation = meta.branch_generation,
                 .turn_id = meta.turn_id,
                 .step_idx = meta.step_idx,
                 .call_id = meta_cid_dup,
+                .host_op_id = meta.host_op_id,
             }) catch |err| {
                 l0.free(meta_cid_dup);
                 return err;
@@ -5765,6 +6171,7 @@ fn deinitPoolRuntime(p: *llm.ConnPoolAlias) void {
 const OwnedCommand = union(enum) {
     send_turn: struct { client_op_id: []u8, prompt: []u8, enqueue_epoch: u64 = 0 },
     interrupt,
+    interrupt_current_turn,
     rewind: struct { turn_idx: u32, restore_files: bool },
     compact: struct { focus: []u8 },
     reconcile_unknown: struct { call_id: []u8, note: []u8 },
@@ -5799,6 +6206,7 @@ const ChildWorkspaceUnknown = struct {
     child_session_id: []u8,
     call_id: []u8,
     wal_path: []u8,
+    host_op_id: [32]u8 = @splat('0'),
     branch_generation: u32 = 0,
     turn_id: u64 = 0,
     step_idx: u32 = 0,
@@ -5823,6 +6231,7 @@ const ChildRecord = struct {
     worktree_repo_root: []u8 = &.{},
     auto_created_worktree: bool = false,
     background: bool = false,
+    parent_turn_id: u64 = 0,
     parent_branch_generation: u32 = 0,
     status: SubagentStatus = .running,
     dispatched_turns: u64 = 0,
@@ -6169,16 +6578,32 @@ fn createInternalWithPreopenedWal(
         break :blk cfg.subagent_tool_tier;
     };
     const sub_ids = try registerFrozenSubagentMetaTools(reg, eff_sub_tier);
-    const tools_json = try reg.freeze();
+    const tools_json = reg.freeze() catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+        else => |e| return e,
+    };
     const role_prompt_copy: ?[]u8 = if (cfg.role_system_prompt) |rsp|
         if (rsp.len > 0) try l0.dupe(u8, rsp) else null
     else
         null;
     errdefer if (role_prompt_copy) |rpc| l0.free(rpc);
 
+    const resolved_cwd = try resolveInitialSessionWorkspace(io, l0, cfg.cwd, ext.cwd);
+    errdefer l0.free(resolved_cwd);
+
     var eff_cfg_for_prompt = cfg;
     eff_cfg_for_prompt.role_system_prompt = role_prompt_copy;
-    const built = try buildFrozenSystemPrompt(l0, io, eff_cfg_for_prompt, ext, reg, tools_json);
+    eff_cfg_for_prompt.cwd = resolved_cwd;
+    const owned_root_sid: []u8 = if (cfg.lineage == null and cfg.root_session_id.len > 0)
+        try l0.dupe(u8, cfg.root_session_id)
+    else
+        &.{};
+    errdefer if (owned_root_sid.len > 0) l0.free(owned_root_sid);
+    eff_cfg_for_prompt.root_session_id = owned_root_sid;
+    const built = buildFrozenSystemPrompt(l0, io, eff_cfg_for_prompt, ext, reg, tools_json) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+        else => |e| return e,
+    };
     errdefer l0.free(built.prompt);
 
     if (cfg.shared_resources) |sr| {
@@ -6194,7 +6619,9 @@ fn createInternalWithPreopenedWal(
         try store.WalWriter.open(io, cfg.wal_path)
     else
         null;
-    errdefer if (wal) |*w| @constCast(w).deinit(io);
+    errdefer if (preopened_wal == null) {
+        if (wal) |*w| @constCast(w).deinit(io);
+    };
 
     const owned_wal_path: []u8 = if (cfg.wal_path.len > 0) try l0.dupe(u8, cfg.wal_path) else &.{};
     errdefer if (owned_wal_path.len > 0) l0.free(owned_wal_path);
@@ -6202,12 +6629,6 @@ fn createInternalWithPreopenedWal(
     errdefer if (owned_sessions_dir.len > 0) l0.free(owned_sessions_dir);
     const owned_blob_dir: []u8 = if (cfg.blob_dir.len > 0) try l0.dupe(u8, cfg.blob_dir) else &.{};
     errdefer if (owned_blob_dir.len > 0) l0.free(owned_blob_dir);
-
-    const resolved_cwd: []u8 = if (cfg.cwd) |c|
-        if (c.len > 0) try resolveWorkspaceRootAbs(io, l0, c) else &.{}
-    else
-        &.{};
-    errdefer if (resolved_cwd.len > 0) l0.free(resolved_cwd);
 
     const cloned_lineage: ?SessionLineage = if (cfg.lineage) |lin| try cloneSessionLineage(l0, lin) else null;
     errdefer if (cloned_lineage) |lin| freeSessionLineage(l0, lin);
@@ -6229,6 +6650,7 @@ fn createInternalWithPreopenedWal(
         .ext = ext,
         .reg = reg,
         .lineage = cloned_lineage,
+        .root_session_id_owned = owned_root_sid,
         .session_cwd = resolved_cwd,
         .shared = cfg.shared_resources,
         .child_budget = BudgetLedger.init(if (cfg.lineage != null) cfg.max_budget_tokens else 0),
@@ -6259,7 +6681,7 @@ fn createInternalWithPreopenedWal(
     errdefer {
         s.jobs.deinit();
     }
-    if (s.session_cwd.len > 0) try s.jobs.setWorkspaceRoot(s.session_cwd);
+    try s.jobs.setWorkspaceRoot(s.session_cwd);
     if (activeBlobs(s).root_dir.len > 0) {
         s.jobs.attachBlobStore(activeBlobs(s));
     }
@@ -6335,12 +6757,22 @@ fn capMemoryIndex(alloc: std.mem.Allocator, raw: []const u8) ![]u8 {
 }
 
 fn loadProjectContextFallback(io: std.Io, alloc: std.mem.Allocator, ext: *const ext_mod.ExtManager) ![]u8 {
-    return ext.loadProjectContextAlloc(io, alloc) catch alloc.dupe(u8, "");
+    var scratch: std.heap.ArenaAllocator = .init(alloc);
+    defer scratch.deinit();
+    const res = ext.loadProjectContextAlloc(io, scratch.allocator()) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return alloc.dupe(u8, "");
+    };
+    return alloc.dupe(u8, res);
 }
 
 fn loadMemoryIndexFallback(io: std.Io, alloc: std.mem.Allocator, ext: *const ext_mod.ExtManager) ![]u8 {
-    const raw = ext.loadMemoryIndexAlloc(io, alloc) catch return alloc.dupe(u8, "");
-    defer alloc.free(raw);
+    var scratch: std.heap.ArenaAllocator = .init(alloc);
+    defer scratch.deinit();
+    const raw = ext.loadMemoryIndexAlloc(io, scratch.allocator()) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return alloc.dupe(u8, "");
+    };
     return capMemoryIndex(alloc, raw);
 }
 
@@ -6483,7 +6915,7 @@ fn dispatchOwnedCommand(self: *Session, cmd: OwnedCommand) !void {
         .rewind => |rw| _ = try self.rewindToTurnWithFiles(rw.turn_idx, rw.restore_files),
         .compact => |cp| _ = self.compactSession(cp.focus) catch {},
         .reconcile_unknown => |ru| _ = try self.reconcileUnknownCall(ru.call_id, ru.note),
-        .interrupt, .close => {},
+        .interrupt, .interrupt_current_turn, .close => {},
     }
 }
 
@@ -6496,7 +6928,8 @@ fn executeTurnSafeWithInput(self: *Session, prompt: []const u8, cmd_epoch: u64, 
     var attempted_turn_id: u64 = self.next_turn_id;
     executeTurnWithInput(self, prompt, cmd_epoch, input_meta, &emitted_done, &attempted_turn_id) catch |err| {
         if (self.lineage != null) {
-            finalizeChildPreLoopFailure(self, attempted_turn_id, @errorName(err));
+            const st: TurnEndStatus = if (err == error.Interrupted) .interrupted else .failed;
+            finalizeChildPreLoopStatus(self, attempted_turn_id, st, @errorName(err));
         }
         if (!emitted_done) {
             emitEvent(self, .{ .done = .{ .turn_id = attempted_turn_id, .ok = false, .err_msg = @errorName(err) } }) catch {};
@@ -6522,6 +6955,10 @@ fn discardEnvelopeSteersOnTerminalChildExit(self: *Session) void {
 }
 
 fn finalizeChildPreLoopFailure(self: *Session, turn_id: u64, err_name: []const u8) void {
+    finalizeChildPreLoopStatus(self, turn_id, .failed, err_name);
+}
+
+fn finalizeChildPreLoopStatus(self: *Session, turn_id: u64, status: TurnEndStatus, err_name: []const u8) void {
     const l0 = self.allocs.l0;
     {
         self.mailbox_mutex.lockUncancelable(self.io);
@@ -6531,16 +6968,16 @@ fn finalizeChildPreLoopFailure(self: *Session, turn_id: u64, err_name: []const u
     discardEnvelopeSteersOnTerminalChildExit(self);
 
     if (self.last_turn_unclosed) {
-        persistTurnEnd(self, l0, turn_id, 0, 0, .failed, err_name) catch {};
+        persistTurnEnd(self, l0, turn_id, 0, 0, status, err_name) catch {};
     }
 
-    var prepared = prepareChildReportAndRef(self, l0, .failed, err_name) catch {
+    var prepared = prepareChildReportAndRef(self, l0, status, err_name) catch {
         const empty_ref: store.OwnedPayloadRef = .{};
-        deliverChildCompletionToParent(self, turn_id, .failed, err_name, &empty_ref, "{}");
+        deliverChildCompletionToParent(self, turn_id, status, err_name, &empty_ref, "{}");
         return;
     };
     defer prepared.deinit(l0);
-    deliverChildCompletionToParent(self, turn_id, .failed, err_name, &prepared.report_ref, prepared.inline_json);
+    deliverChildCompletionToParent(self, turn_id, status, err_name, &prepared.report_ref, prepared.inline_json);
 }
 
 fn cloneEventPayload(l0: std.mem.Allocator, payload: EventPayload) !EventPayload {
@@ -6748,17 +7185,85 @@ fn enqueueEvent(self: *Session, payload: EventPayload) !u64 {
     return seq;
 }
 
+fn traceWriteLineageFields(self: *const Session, w: *std.Io.Writer) !void {
+    const sid = self.sessionId();
+    const parent_sid: []const u8 = if (self.lineage) |lin| lin.parent_session_id else "";
+    const root_sid: []const u8 = if (self.lineage) |lin| lin.root_session_id else sid;
+    const role: []const u8 = if (self.lineage) |lin| lin.role else "root";
+    const depth: u16 = if (self.lineage) |lin| lin.depth else 0;
+    const is_child: bool = self.lineage != null;
+
+    try w.writeAll(",\"session_id\":");
+    try std.json.Stringify.encodeJsonString(sid, .{}, w);
+    try w.writeAll(",\"parent_session_id\":");
+    try std.json.Stringify.encodeJsonString(parent_sid, .{}, w);
+    try w.writeAll(",\"root_session_id\":");
+    try std.json.Stringify.encodeJsonString(root_sid, .{}, w);
+    try w.writeAll(",\"role\":");
+    try std.json.Stringify.encodeJsonString(role, .{}, w);
+    try w.print(",\"depth\":{d},\"is_child\":{s},\"wal_path\":", .{
+        depth,
+        if (is_child) "true" else "false",
+    });
+    try std.json.Stringify.encodeJsonString(self.active_wal_path, .{}, w);
+}
+
+fn traceEmitSessionL0IfNeeded(self: *Session) void {
+    if (!mem_mod.isTraceEnabled()) return;
+    const sid = self.sessionId();
+    {
+        self.trace_l0_mutex.lockUncancelable(self.io);
+        defer self.trace_l0_mutex.unlock(self.io);
+        for (self.trace_l0_emitted_pairs.items) |pair| {
+            if (std.mem.eql(u8, &pair.sha256, &self.l0_prefix_sha256) and
+                std.mem.eql(u8, pair.sid, sid))
+            {
+                return;
+            }
+        }
+        const l0 = self.allocs.l0;
+        const sid_dup = l0.dupe(u8, sid) catch return;
+        self.trace_l0_emitted_pairs.append(l0, .{
+            .sid = sid_dup,
+            .sha256 = self.l0_prefix_sha256,
+        }) catch {
+            l0.free(sid_dup);
+            return;
+        };
+    }
+
+    const l0 = self.allocs.l0;
+    var aw: std.Io.Writer.Allocating = .init(l0);
+    defer aw.deinit();
+    const w = &aw.writer;
+    const sha_hex = std.fmt.bytesToHex(self.l0_prefix_sha256, .lower);
+    w.print("{{\"type\":\"session_l0\",\"ts_ms\":{d}", .{mem_mod.traceNowMs(self.io)}) catch return;
+    traceWriteLineageFields(self, w) catch return;
+    w.print(",\"l0_sha256\":\"{s}\",\"system_prompt\":", .{sha_hex[0..]}) catch return;
+    std.json.Stringify.encodeJsonString(self.l0_system_prompt, .{}, w) catch return;
+    w.writeAll(",\"tools\":") catch return;
+    if (std.json.parseFromSlice(std.json.Value, l0, self.l0_tools_json, .{})) |parsed| {
+        defer parsed.deinit();
+        std.json.Stringify.value(parsed.value, .{}, w) catch return;
+    } else |_| {
+        w.writeAll("[]") catch return;
+    }
+    w.writeByte('}') catch return;
+    mem_mod.writeTraceJsonLine(self.io, aw.written());
+}
+
 fn traceEmitSessionWal(self: *Session) void {
     if (!mem_mod.isTraceEnabled()) return;
     var aw: std.Io.Writer.Allocating = .init(self.allocs.l0);
     defer aw.deinit();
     const w = &aw.writer;
-    w.print("{{\"type\":\"session_wal\",\"ts_ms\":{d},\"wal_path\":", .{mem_mod.traceNowMs(self.io)}) catch return;
-    std.json.Stringify.encodeJsonString(self.active_wal_path, .{}, w) catch return;
+    w.print("{{\"type\":\"session_wal\",\"ts_ms\":{d}", .{mem_mod.traceNowMs(self.io)}) catch return;
+    traceWriteLineageFields(self, w) catch return;
     w.writeAll(",\"model\":") catch return;
     std.json.Stringify.encodeJsonString(self.cfg.model, .{}, w) catch return;
     w.print(",\"context_window\":{d}}}", .{self.cfg.context_window}) catch return;
     mem_mod.writeTraceJsonLine(self.io, aw.written());
+    traceEmitSessionL0IfNeeded(self);
 }
 
 fn traceEmitEvent(self: *Session, seq: u64, payload: EventPayload) void {
@@ -6767,6 +7272,7 @@ fn traceEmitEvent(self: *Session, seq: u64, payload: EventPayload) void {
         .tool_start, .tool_end, .approval_required, .approval_resolved, .attempt_discarded, .cache_regression, .done => {},
         else => return,
     }
+    traceEmitSessionL0IfNeeded(self);
     var aw: std.Io.Writer.Allocating = .init(self.allocs.l0);
     defer aw.deinit();
     const w = &aw.writer;
@@ -6779,7 +7285,6 @@ fn traceEmitEvent(self: *Session, seq: u64, payload: EventPayload) void {
             std.json.Stringify.encodeJsonString(ts_ev.name, .{}, w) catch return;
             w.writeAll(",\"args_summary\":") catch return;
             std.json.Stringify.encodeJsonString(ts_ev.args_summary, .{}, w) catch return;
-            w.writeByte('}') catch return;
         },
         .tool_end => |te| {
             w.print("{{\"type\":\"tool_end\",\"ts_ms\":{d},\"seq\":{d},\"call_id\":", .{ ts, seq }) catch return;
@@ -6791,7 +7296,7 @@ fn traceEmitEvent(self: *Session, seq: u64, payload: EventPayload) void {
             w.print(",\"is_error\":{s}", .{if (te.is_error) "true" else "false"}) catch return;
             if (te.duration_ms) |dm| w.print(",\"duration_ms\":{d}", .{dm}) catch return;
             if (te.exit_code) |ec| w.print(",\"exit_code\":{d}", .{ec}) catch return;
-            w.print(",\"output_bytes\":{d},\"output_truncated\":{s}}}", .{
+            w.print(",\"output_bytes\":{d},\"output_truncated\":{s}", .{
                 te.content.len,
                 if (te.output_truncated) "true" else "false",
             }) catch return;
@@ -6801,10 +7306,10 @@ fn traceEmitEvent(self: *Session, seq: u64, payload: EventPayload) void {
             std.json.Stringify.encodeJsonString(ar.tool_name, .{}, w) catch return;
             w.writeAll(",\"args_summary\":") catch return;
             std.json.Stringify.encodeJsonString(ar.args_summary, .{}, w) catch return;
-            w.print(",\"is_escalation\":{s}}}", .{if (ar.is_escalation) "true" else "false"}) catch return;
+            w.print(",\"is_escalation\":{s}", .{if (ar.is_escalation) "true" else "false"}) catch return;
         },
         .approval_resolved => |ar| {
-            w.print("{{\"type\":\"approval_resolved\",\"ts_ms\":{d},\"seq\":{d},\"approval_id\":{d},\"decision\":\"{s}\"}}", .{
+            w.print("{{\"type\":\"approval_resolved\",\"ts_ms\":{d},\"seq\":{d},\"approval_id\":{d},\"decision\":\"{s}\"", .{
                 ts,
                 seq,
                 ar.approval_id,
@@ -6812,7 +7317,7 @@ fn traceEmitEvent(self: *Session, seq: u64, payload: EventPayload) void {
             }) catch return;
         },
         .attempt_discarded => |ad| {
-            w.print("{{\"type\":\"attempt_discarded\",\"ts_ms\":{d},\"seq\":{d},\"attempt_id\":{d},\"reason\":\"{s}\"}}", .{
+            w.print("{{\"type\":\"attempt_discarded\",\"ts_ms\":{d},\"seq\":{d},\"attempt_id\":{d},\"reason\":\"{s}\"", .{
                 ts,
                 seq,
                 ad.attempt_id,
@@ -6820,7 +7325,7 @@ fn traceEmitEvent(self: *Session, seq: u64, payload: EventPayload) void {
             }) catch return;
         },
         .cache_regression => {
-            w.print("{{\"type\":\"cache_regression\",\"ts_ms\":{d},\"seq\":{d}}}", .{ ts, seq }) catch return;
+            w.print("{{\"type\":\"cache_regression\",\"ts_ms\":{d},\"seq\":{d}", .{ ts, seq }) catch return;
         },
         .done => |d| {
             w.print("{{\"type\":\"turn_done\",\"ts_ms\":{d},\"seq\":{d},\"turn_id\":{d},\"ok\":{s},\"err_msg\":", .{
@@ -6830,11 +7335,62 @@ fn traceEmitEvent(self: *Session, seq: u64, payload: EventPayload) void {
                 if (d.ok) "true" else "false",
             }) catch return;
             std.json.Stringify.encodeJsonString(d.err_msg, .{}, w) catch return;
-            w.writeByte('}') catch return;
         },
         else => return,
     }
+    traceWriteLineageFields(self, w) catch return;
+    w.writeByte('}') catch return;
     mem_mod.writeTraceJsonLine(self.io, aw.written());
+}
+
+fn ensureTraceL0ToolsSummaryLocked(self: *Session) []const u8 {
+    if (self.trace_l0_tools_cached and std.mem.eql(u8, &self.trace_l0_tools_sha, &self.l0_prefix_sha256)) {
+        return self.trace_l0_tools_summary_json;
+    }
+    const l0 = self.allocs.l0;
+    var aw: std.Io.Writer.Allocating = .init(l0);
+    defer aw.deinit();
+    var count: usize = 0;
+
+    aw.writer.writeByte('[') catch return "[]";
+    if (std.json.parseFromSlice(std.json.Value, l0, self.l0_tools_json, .{})) |parsed| {
+        defer parsed.deinit();
+        if (parsed.value == .array) {
+            var first_tool = true;
+            for (parsed.value.array.items) |item| {
+                if (item != .object) continue;
+                var tool_name: []const u8 = "";
+                if (item.object.get("function")) |fn_val| {
+                    if (fn_val == .object) {
+                        if (fn_val.object.get("name")) |n_val| {
+                            if (n_val == .string) tool_name = n_val.string;
+                        }
+                    }
+                } else if (item.object.get("name")) |n_val| {
+                    if (n_val == .string) tool_name = n_val.string;
+                }
+                if (tool_name.len == 0) continue;
+                var item_w: std.Io.Writer.Allocating = .init(l0);
+                defer item_w.deinit();
+                std.json.Stringify.value(item, .{}, &item_w.writer) catch continue;
+                if (!first_tool) aw.writer.writeByte(',') catch return "[]";
+                first_tool = false;
+                aw.writer.writeAll("{\"name\":") catch return "[]";
+                std.json.Stringify.encodeJsonString(tool_name, .{}, &aw.writer) catch return "[]";
+                aw.writer.print(",\"bytes\":{d}}}", .{item_w.written().len}) catch return "[]";
+                count += 1;
+            }
+        }
+    } else |_| {}
+    aw.writer.writeByte(']') catch return "[]";
+
+    const owned = aw.toOwnedSlice() catch return "[]";
+    if (self.trace_l0_tools_summary_json.len > 0) l0.free(self.trace_l0_tools_summary_json);
+    self.trace_l0_tools_summary_json = owned;
+    self.trace_l0_tools_count = count;
+    self.trace_l0_tools_sha = self.l0_prefix_sha256;
+    self.trace_l0_tools_cached = true;
+    return self.trace_l0_tools_summary_json;
 }
 
 fn sanitizeTraceUrl(url: []const u8) []const u8 {
@@ -6855,6 +7411,7 @@ fn traceEmitLlmRequest(
     err_msg: []const u8,
 ) void {
     if (!mem_mod.isTraceEnabled()) return;
+    traceEmitSessionL0IfNeeded(self);
     var aw: std.Io.Writer.Allocating = .init(l2);
     const w = &aw.writer;
     const ts = mem_mod.traceNowMs(self.io);
@@ -6862,9 +7419,11 @@ fn traceEmitLlmRequest(
     const effort_str = cfg_snap.reasoning_effort orelse @tagName(cfg_snap.active_effort);
 
     w.print(
-        "{{\"type\":\"llm_request\",\"ts_ms\":{d},\"turn_id\":{d},\"step_idx\":{d},\"attempt_id\":{d},\"ok\":{s},\"err\":",
-        .{ ts, turn_id, step_idx, attempt_id, if (ok) "true" else "false" },
+        "{{\"type\":\"llm_request\",\"ts_ms\":{d},\"turn_id\":{d},\"step_idx\":{d},\"attempt_id\":{d}",
+        .{ ts, turn_id, step_idx, attempt_id },
     ) catch return;
+    traceWriteLineageFields(self, w) catch return;
+    w.print(",\"ok\":{s},\"err\":", .{if (ok) "true" else "false"}) catch return;
     std.json.Stringify.encodeJsonString(err_msg, .{}, w) catch return;
     w.writeAll(",\"model\":") catch return;
     std.json.Stringify.encodeJsonString(cfg_snap.model, .{}, w) catch return;
@@ -6873,7 +7432,7 @@ fn traceEmitLlmRequest(
     w.writeAll(",\"reasoning_effort\":") catch return;
     std.json.Stringify.encodeJsonString(effort_str, .{}, w) catch return;
     w.print(
-        ",\"context_window\":{d},\"elapsed_ms\":{d},\"headers_ms\":{d},\"ttft_ms\":{d},\"first_text_ms\":{d},\"decode_ms\":{d},\"retry_count\":{d},\"tok_per_sec\":{d:.2},\"finish\":\"{s}\",\"prompt_tokens\":{d},\"completion_tokens\":{d},\"cached_tokens\":{d},\"cache_n\":{d}",
+        ",\"context_window\":{d},\"elapsed_ms\":{d},\"headers_ms\":{d},\"ttft_ms\":{d},\"first_text_ms\":{d},\"decode_ms\":{d},\"retry_count\":{d},\"tok_per_sec\":{d:.2},\"finish\":\"{s}\",\"prompt_tokens\":{d},\"completion_tokens\":{d},\"cached_tokens\":{d},\"cache_n\":{d},\"cache_reported\":{s}",
         .{
             cfg_snap.context_window,
             st.elapsed_ms,
@@ -6888,6 +7447,7 @@ fn traceEmitLlmRequest(
             st.usage.completion_tokens,
             st.usage.cached_tokens,
             st.usage.cache_n,
+            if (st.usage.cache_reported) "true" else "false",
         },
     ) catch return;
 
@@ -6905,35 +7465,14 @@ fn traceEmitLlmRequest(
         },
     ) catch return;
 
-    // Emit per-tool schema sizes from l0_tools_json
-    w.writeAll(",\"tools\":[") catch return;
-    if (std.json.parseFromSlice(std.json.Value, l2, self.l0_tools_json, .{})) |parsed| {
-        if (parsed.value == .array) {
-            var first_tool = true;
-            for (parsed.value.array.items) |item| {
-                if (item != .object) continue;
-                var tool_name: []const u8 = "";
-                if (item.object.get("function")) |fn_val| {
-                    if (fn_val == .object) {
-                        if (fn_val.object.get("name")) |n_val| {
-                            if (n_val == .string) tool_name = n_val.string;
-                        }
-                    }
-                } else if (item.object.get("name")) |n_val| {
-                    if (n_val == .string) tool_name = n_val.string;
-                }
-                if (tool_name.len == 0) continue;
-                var item_w: std.Io.Writer.Allocating = .init(l2);
-                std.json.Stringify.value(item, .{}, &item_w.writer) catch continue;
-                if (!first_tool) w.writeByte(',') catch return;
-                first_tool = false;
-                w.writeAll("{\"name\":") catch return;
-                std.json.Stringify.encodeJsonString(tool_name, .{}, w) catch return;
-                w.print(",\"bytes\":{d}}}", .{item_w.written().len}) catch return;
-            }
-        }
-    } else |_| {}
-    w.writeByte(']') catch return;
+    // Emit cached per-tool schema sizes from l0_tools_json (parsed once per Session/prefix)
+    w.writeAll(",\"tools\":") catch return;
+    {
+        self.trace_l0_mutex.lockUncancelable(self.io);
+        defer self.trace_l0_mutex.unlock(self.io);
+        const summary_json = ensureTraceL0ToolsSummaryLocked(self);
+        w.writeAll(summary_json) catch return;
+    }
 
     w.writeAll(",\"active_skills\":[") catch return;
     for (self.active_skills.items, 0..) |sk, idx| {
@@ -6954,6 +7493,45 @@ fn traceEmitLlmRequest(
         count: u32,
         bytes: usize,
         tokens: usize,
+        max_single_bytes: usize,
+        max_single_tokens: usize,
+    };
+    const AggHelper = struct {
+        fn add(
+            list: *std.ArrayList(AggItem),
+            alloc: std.mem.Allocator,
+            category: []const u8,
+            name: []const u8,
+            detail: []const u8,
+            b: usize,
+            tok: usize,
+        ) void {
+            for (list.items) |*it| {
+                if (std.mem.eql(u8, it.category, category) and
+                    std.mem.eql(u8, it.name, name) and
+                    std.mem.eql(u8, it.detail, detail))
+                {
+                    it.bytes += b;
+                    it.tokens += tok;
+                    it.count += 1;
+                    it.max_single_bytes = @max(it.max_single_bytes, b);
+                    it.max_single_tokens = @max(it.max_single_tokens, tok);
+                    return;
+                }
+            }
+            if (list.items.len < 64) {
+                list.append(alloc, .{
+                    .category = category,
+                    .name = name,
+                    .detail = detail,
+                    .count = 1,
+                    .bytes = b,
+                    .tokens = tok,
+                    .max_single_bytes = b,
+                    .max_single_tokens = tok,
+                }) catch {};
+            }
+        }
     };
     var agg: std.ArrayList(AggItem) = .empty;
     {
@@ -6967,36 +7545,12 @@ fn traceEmitLlmRequest(
                 .user => {
                     user_bytes += b;
                     const label = l2.print("第 {d} 轮", .{entry.turn_id}) catch "对话";
-                    var found = false;
-                    for (agg.items) |*it| {
-                        if (std.mem.eql(u8, it.category, "conversation") and std.mem.eql(u8, it.name, label)) {
-                            it.bytes += b;
-                            it.tokens += tok;
-                            it.count += 1;
-                            found = true;
-                            break;
-                        }
-                    }
-                    if (!found and agg.items.len < 64) {
-                        agg.append(l2, .{ .category = "conversation", .name = label, .detail = "用户/助手对话", .count = 1, .bytes = b, .tokens = tok }) catch {};
-                    }
+                    AggHelper.add(&agg, l2, "conversation", label, "用户/助手对话", b, tok);
                 },
                 .assistant => {
                     asst_bytes += b;
                     const label = l2.print("第 {d} 轮", .{entry.turn_id}) catch "对话";
-                    var found = false;
-                    for (agg.items) |*it| {
-                        if (std.mem.eql(u8, it.category, "conversation") and std.mem.eql(u8, it.name, label)) {
-                            it.bytes += b;
-                            it.tokens += tok;
-                            it.count += 1;
-                            found = true;
-                            break;
-                        }
-                    }
-                    if (!found and agg.items.len < 64) {
-                        agg.append(l2, .{ .category = "conversation", .name = label, .detail = "用户/助手对话", .count = 1, .bytes = b, .tokens = tok }) catch {};
-                    }
+                    AggHelper.add(&agg, l2, "conversation", label, "用户/助手对话", b, tok);
                 },
                 .tool_result => {
                     tool_res_bytes += b;
@@ -7009,19 +7563,7 @@ fn traceEmitLlmRequest(
                     else
                         "tool";
                     const detail = if (is_file) entry.tool_args_summary else "result";
-                    var found = false;
-                    for (agg.items) |*it| {
-                        if (std.mem.eql(u8, it.category, cat) and std.mem.eql(u8, it.name, name) and std.mem.eql(u8, it.detail, detail)) {
-                            it.bytes += b;
-                            it.tokens += tok;
-                            it.count += 1;
-                            found = true;
-                            break;
-                        }
-                    }
-                    if (!found and agg.items.len < 64) {
-                        agg.append(l2, .{ .category = cat, .name = name, .detail = detail, .count = 1, .bytes = b, .tokens = tok }) catch {};
-                    }
+                    AggHelper.add(&agg, l2, cat, name, detail, b, tok);
                 },
                 .system_note => {
                     sys_note_bytes += b;
@@ -7042,7 +7584,13 @@ fn traceEmitLlmRequest(
         std.json.Stringify.encodeJsonString(it.name, .{}, w) catch return;
         w.writeAll(",\"detail\":") catch return;
         std.json.Stringify.encodeJsonString(it.detail, .{}, w) catch return;
-        w.print(",\"count\":{d},\"bytes\":{d},\"tokens\":{d}}}", .{ it.count, it.bytes, it.tokens }) catch return;
+        w.print(",\"count\":{d},\"bytes\":{d},\"tokens\":{d},\"max_single_bytes\":{d},\"max_single_tokens\":{d}}}", .{
+            it.count,
+            it.bytes,
+            it.tokens,
+            it.max_single_bytes,
+            it.max_single_tokens,
+        }) catch return;
     }
     w.writeAll("]}}\n") catch return;
     const written = aw.written();
@@ -7074,7 +7622,10 @@ fn makeWalRecord(
 
 fn appendWalBatch(self: *Session, records: []const store.WalRecord) !void {
     if (self.wal) |*w| {
-        _ = try w.appendBatchFsync(self.io, self.allocs.l0, records);
+        _ = w.appendBatchFsync(self.io, self.allocs.l0, records) catch |err| switch (err) {
+            error.WriteFailed => return error.OutOfMemory,
+            else => |e| return e,
+        };
     }
 }
 
@@ -7143,23 +7694,30 @@ fn normalizePathLexical(alloc: std.mem.Allocator, abs_path: []const u8) ![]u8 {
 }
 
 fn resolveWorkspaceRootAbs(io: std.Io, alloc: std.mem.Allocator, cwd_raw: []const u8) ![]u8 {
-    if (std.Io.Dir.cwd().realPathFileAlloc(io, if (cwd_raw.len > 0) cwd_raw else ".", alloc)) |rp| {
-        defer alloc.free(rp);
-        return alloc.dupe(u8, rp);
-    } else |_| {}
-    if (cwd_raw.len > 0 and std.fs.path.isAbsolute(cwd_raw)) {
-        return normalizePathLexical(alloc, cwd_raw);
-    }
+    const target = if (cwd_raw.len > 0) cwd_raw else ".";
+    var dir = std.Io.Dir.cwd().openDir(io, target, .{}) catch return error.InvalidWorkspaceRoot;
+    defer dir.close(io);
     var buf: [std.fs.max_path_bytes]u8 = undefined;
-    if (std.Io.Dir.cwd().realPath(io, &buf)) |n| {
-        if (cwd_raw.len == 0 or std.mem.eql(u8, cwd_raw, ".")) {
-            return alloc.dupe(u8, buf[0..n]);
-        }
-        const joined = try std.fs.path.join(alloc, &.{ buf[0..n], cwd_raw });
-        defer alloc.free(joined);
-        return normalizePathLexical(alloc, joined);
-    } else |_| {}
-    return alloc.dupe(u8, if (cwd_raw.len > 0) cwd_raw else "/");
+    const n = dir.realPath(io, &buf) catch return error.InvalidWorkspaceRoot;
+    return alloc.dupe(u8, buf[0..n]);
+}
+
+fn resolveInitialSessionWorkspace(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    cfg_cwd: ?[]const u8,
+    ext_cwd: []const u8,
+) ![]u8 {
+    if (cfg_cwd) |c| {
+        if (c.len > 0) return resolveWorkspaceRootAbs(io, alloc, c);
+    }
+    if (ext_cwd.len > 0) {
+        return resolveWorkspaceRootAbs(io, alloc, ext_cwd) catch |err| switch (err) {
+            error.InvalidWorkspaceRoot => resolveWorkspaceRootAbs(io, alloc, "."),
+            else => err,
+        };
+    }
+    return resolveWorkspaceRootAbs(io, alloc, ".");
 }
 
 fn pathHasWorkspacePrefix(norm_target: []const u8, ws_norm: []const u8) bool {
@@ -7345,19 +7903,40 @@ fn planBashExecution(
 
 fn buildExecutionGrant(
     self: *Session,
+    host_op_id: [32]u8,
     call_id: []const u8,
+    args_json: []const u8,
     dec: BashDecision,
 ) ExecutionGrant {
     const op_id = self.next_op_id;
     self.next_op_id += 1;
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(dec.command, &digest, .{});
+    var args_sha: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(args_json, &args_sha, .{});
+    const eff_enf: tools.SandboxEnforcement = if (dec.fallback_unsandboxed_on_approve) .off else dec.target_enforcement;
+    var ph = std.crypto.hash.sha2.Sha256.init(.{});
+    ph.update(@tagName(dec.target_scope));
+    ph.update(&.{0});
+    ph.update(@tagName(eff_enf));
+    ph.update(&.{0});
+    for (dec.extra_write_roots) |wr| {
+        ph.update(wr);
+        ph.update(&.{0});
+    }
+    var policy_sha: [32]u8 = undefined;
+    ph.final(&policy_sha);
     return .{
         .op_id = op_id,
+        .host_op_id = host_op_id,
+        .args_sha256 = args_sha,
+        .policy_sha256 = policy_sha,
+        .session_id = self.sessionId(),
+        .branch_generation = self.getBranchGeneration(),
         .call_id = call_id,
         .cmd_sha256 = digest,
         .scope = dec.target_scope,
-        .enforcement = if (dec.fallback_unsandboxed_on_approve) .off else dec.target_enforcement,
+        .enforcement = eff_enf,
         .extra_write_roots = dec.extra_write_roots,
     };
 }
@@ -7550,10 +8129,18 @@ fn classifyToolPermission(
     // 1. Always allow read-only tools and subagent delegation meta-tools (children enforce their own clamped ceiling)
     if (isPureReadOnlyBuiltin(tool_name) or
         std.mem.eql(u8, tool_name, "todo") or
-        std.mem.eql(u8, tool_name, "mcp_search") or
         tools.isSubagentMetaToolName(tool_name))
     {
         return .{ .outcome = .allow };
+    }
+    if (std.mem.eql(u8, tool_name, "mcp_search")) {
+        if (!mcpSearchWantsRefresh(alloc, args_json)) {
+            return .{ .outcome = .allow };
+        }
+        if (perm == .full_access or perm == .auto) {
+            return .{ .outcome = .allow };
+        }
+        return .{ .outcome = .approve, .reason = "discover and refresh MCP server tools" };
     }
     if (std.mem.eql(u8, tool_name, "job")) {
         const act = extractJsonStrField(alloc, args_json, "action");
@@ -7629,11 +8216,29 @@ fn awaitInteractiveApproval(
     }
 
     const args_summary = try extractToolArgsSummary(l2, tool_name, args_json);
+    var args_sha256: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(args_json, &args_sha256, .{});
+
+    const extra_sec_buf = [_][]const u8{self.cfg.api_key};
+    const extra_secrets: []const []const u8 = if (self.cfg.api_key.len >= 6) &extra_sec_buf else &.{};
+    const redacted_reason: []const u8 = if (reason.len > 0 and ext_mod.containsPotentialSecret(reason, extra_secrets))
+        try ext_mod.redactSecrets(l2, reason, extra_secrets)
+    else
+        reason;
+    const bounded_reason = clampUtf8Bytes(redacted_reason, 512);
+    const reason_l0: []u8 = if (bounded_reason.len > 0) try l0.dupe(u8, bounded_reason) else &.{};
+    var owns_reason_l0 = true;
+    errdefer if (owns_reason_l0 and reason_l0.len > 0) l0.free(reason_l0);
 
     self.interact_mutex.lockUncancelable(self.io);
     const aid = self.next_approval_id;
     self.next_approval_id += 1;
     self.pending_approval_id = aid;
+    self.pending_approval_escalation = is_escalation;
+    self.pending_approval_args_sha256 = args_sha256;
+    if (self.pending_approval_reason.len > 0) l0.free(self.pending_approval_reason);
+    self.pending_approval_reason = reason_l0;
+    owns_reason_l0 = false;
     self.pending_approval_decision = null;
     if (self.pending_approval_note.len > 0) {
         l0.free(self.pending_approval_note);
@@ -7648,7 +8253,8 @@ fn awaitInteractiveApproval(
         .tool_name = tool_name,
         .args_summary = args_summary,
         .is_escalation = is_escalation,
-        .reason = reason,
+        .reason = bounded_reason,
+        .args_sha256 = args_sha256,
         .preview_json = preview_json,
     } });
 
@@ -7656,6 +8262,12 @@ fn awaitInteractiveApproval(
         self.interact_mutex.lockUncancelable(self.io);
         if (self.pending_approval_id == aid) {
             self.pending_approval_id = null;
+            self.pending_approval_escalation = false;
+            self.pending_approval_args_sha256 = @splat(0);
+            if (self.pending_approval_reason.len > 0) {
+                l0.free(self.pending_approval_reason);
+                self.pending_approval_reason = &.{};
+            }
             self.pending_approval_decision = null;
         }
         self.interact_mutex.unlock(self.io);
@@ -7675,6 +8287,12 @@ fn awaitInteractiveApproval(
 
         const dec = self.pending_approval_decision orelse .denied;
         self.pending_approval_id = null;
+        self.pending_approval_escalation = false;
+        self.pending_approval_args_sha256 = @splat(0);
+        if (self.pending_approval_reason.len > 0) {
+            l0.free(self.pending_approval_reason);
+            self.pending_approval_reason = &.{};
+        }
         self.pending_approval_decision = null;
         const note_copy: []const u8 = if (self.pending_approval_note.len > 0) nblk: {
             const s = try l2.dupe(u8, self.pending_approval_note);
@@ -7847,8 +8465,35 @@ fn makeStepAssistantPayload(alloc: std.mem.Allocator, content: []const u8, tc_js
     try w.writer.writeAll("{\"content\":");
     try std.json.Stringify.encodeJsonString(clampUtf8Bytes(content, 16384), .{}, &w.writer);
     if (tc_json.len > 0) {
+        try validateToolCallsJsonArray(alloc, tc_json);
         try w.writer.writeAll(",\"tool_calls_json\":");
-        try std.json.Stringify.encodeJsonString(clampUtf8Bytes(tc_json, 8192), .{}, &w.writer);
+        try std.json.Stringify.encodeJsonString(tc_json, .{}, &w.writer);
+    }
+    try w.writer.writeByte('}');
+    return w.toOwnedSlice();
+}
+
+fn makeStepAssistantPayloadForSession(self: *Session, alloc: std.mem.Allocator, content: []const u8, tc_json: []const u8) ![]u8 {
+    var w: std.Io.Writer.Allocating = .init(alloc);
+    errdefer w.deinit();
+    try w.writer.writeAll("{\"content\":");
+    try std.json.Stringify.encodeJsonString(clampUtf8Bytes(content, 16384), .{}, &w.writer);
+    if (tc_json.len > 0) {
+        try validateToolCallsJsonArray(alloc, tc_json);
+        if (self.wal != null) {
+            var ref = try store.storeJsonPayloadWithRef(self.io, alloc, activeBlobs(self), tc_json, 8192);
+            defer ref.deinit(alloc);
+            if (ref.blob_id != null) {
+                try w.writer.writeAll(",\"tool_calls_ref\":");
+                try store.writePayloadRefJson(&w.writer, &ref);
+            } else {
+                try w.writer.writeAll(",\"tool_calls_json\":");
+                try std.json.Stringify.encodeJsonString(ref.inline_text, .{}, &w.writer);
+            }
+        } else {
+            try w.writer.writeAll(",\"tool_calls_json\":");
+            try std.json.Stringify.encodeJsonString(tc_json, .{}, &w.writer);
+        }
     }
     try w.writer.writeByte('}');
     return w.toOwnedSlice();
@@ -9018,14 +9663,16 @@ fn runModelStep(
     const l0 = self.allocs.l0;
     // 序列化助手消息并写入 history + L1 SegmentStore（原子移交所有权，防止后续 WAL 失败触发双重释放）
     var owned_in_history = false;
-    const tc_json = try serializeToolCallsArray(l0, step_ctx.calls.items);
+    const extra_sec_buf = [_][]const u8{self.cfg.api_key};
+    const extra_secrets: []const []const u8 = if (self.cfg.api_key.len >= 6) &extra_sec_buf else &.{};
+    const tc_json = try serializeToolCallsArrayRedacted(l0, step_ctx.calls.items, extra_secrets);
     errdefer if (!owned_in_history and tc_json.len > 0) l0.free(tc_json);
     const assistant_text = try l0.dupe(u8, step_ctx.text.items);
     errdefer if (!owned_in_history) l0.free(assistant_text);
     const asst_role = try l0.dupe(u8, "assistant");
     errdefer if (!owned_in_history) l0.free(asst_role);
 
-    const asst_payload = try makeStepAssistantPayload(l2, assistant_text, tc_json);
+    const asst_payload = try makeStepAssistantPayloadForSession(self, l2, assistant_text, tc_json);
     {
         self.history_mutex.lockUncancelable(self.io);
         defer self.history_mutex.unlock(self.io);
@@ -9117,6 +9764,8 @@ fn executeToolBatchWithCancel(
         args_json: []const u8,
         args_summary: []const u8,
         is_read_only: bool,
+        effect: tools.Effect,
+        host_op_id: [32]u8 = @splat('0'),
         bash_grant: ?ExecutionGrant = null,
         bash_command: []const u8 = "",
     };
@@ -9152,6 +9801,7 @@ fn executeToolBatchWithCancel(
     const DelegationResult = struct {
         tool_index: u32,
         call_id: []const u8,
+        host_op_id: [32]u8 = @splat('0'),
         name: []const u8,
         args_json: []const u8,
         args_summary: []const u8,
@@ -9164,6 +9814,7 @@ fn executeToolBatchWithCancel(
     };
 
     var approved: std.ArrayList(ApprovedCall) = .empty;
+    var pinned_mcp_calls: std.ArrayList(PinnedMcpCall) = .empty;
     var pending_spawns: std.ArrayList(PendingSpawn) = .empty;
     defer {
         for (pending_spawns.items) |*ps| {
@@ -9285,13 +9936,25 @@ fn executeToolBatchWithCancel(
             continue;
         }
 
-        // 3b-mcp. Pre-spawn cached schema_hash, Trust Gate, and WAL requirement verification for mcp_call
+        // 3b-mcp. Pre-spawn cached schema_hash, schema validation, Trust Gate, and WAL requirement verification
+        var pinned_mcp_opt: ?PinnedMcpCall = null;
         if (std.mem.eql(u8, tc.name, "mcp_call")) {
             if (try validateMcpCallPreDispatch(self, l2, effective_args)) |pre_err| {
                 try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, effective_args, pre_err, &step_outcomes, &pre_committed);
                 continue;
             }
+            pinned_mcp_opt = try snapshotMcpCallIdentity(self, l2, effective_args);
+        } else if (std.mem.eql(u8, tc.name, "mcp_search")) {
+            if (try validateMcpSearchPreDispatch(self, l2, effective_args)) |pre_err| {
+                try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, effective_args, pre_err, &step_outcomes, &pre_committed);
+                continue;
+            }
         }
+
+        // Resolve per-call effect from FINAL pre_tool-rewritten arguments BEFORE approval/grant/dispatch
+        const call_effect = resolveCallEffect(self, l2, tc.name, effective_args);
+        const ro = (!call_effect.exclusive and call_effect.required_perm == .safe_read);
+        const slot_host_op_id: [32]u8 = if (!ro) generateHostOpIdHex(self.io) else @splat('0');
 
         // 3c. 单一 permission_mode (ask / auto / full-access) 与 OS 沙箱单次授权 Grant 门控
         var bash_grant: ?ExecutionGrant = null;
@@ -9322,7 +9985,7 @@ fn executeToolBatchWithCancel(
                             continue;
                         }
                     }
-                    bash_grant = buildExecutionGrant(self, tc.id, dec);
+                    bash_grant = buildExecutionGrant(self, slot_host_op_id, tc.id, effective_args, dec);
                     bash_command = dec.command;
                 },
             }
@@ -9351,8 +10014,6 @@ fn executeToolBatchWithCancel(
                 }
             }
         }
-
-        const ro = isPureReadOnlyCall(l2, tc.name, effective_args);
         if (std.mem.eql(u8, tc.name, "task")) {
             var parsed_opts = parseTaskToolOpts(self, l2, effective_args) catch |err| {
                 const msg = try l2.print("[SUBAGENT_ERROR] Invalid task arguments: {s}", .{@errorName(err)});
@@ -9451,6 +10112,9 @@ fn executeToolBatchWithCancel(
         }
 
         if (!ro) has_side_effect = true;
+        if (pinned_mcp_opt) |pmc| {
+            try pinned_mcp_calls.append(l2, pmc);
+        }
         try approved.append(l2, .{
             .step_idx = step_idx,
             .tool_index = tc.index,
@@ -9459,10 +10123,14 @@ fn executeToolBatchWithCancel(
             .args_json = effective_args,
             .args_summary = target_summary,
             .is_read_only = ro,
+            .effect = call_effect,
+            .host_op_id = slot_host_op_id,
             .bash_grant = bash_grant,
             .bash_command = bash_command,
         });
     }
+
+    ext_dispatch_ctx.pinned_calls = pinned_mcp_calls.items;
 
     if (approved.items.len == 0 and pending_spawns.items.len == 0 and pending_sends.items.len == 0 and pending_waits.items.len == 0) {
         var zero_batch: std.ArrayList(store.WalRecord) = .empty;
@@ -9482,19 +10150,25 @@ fn executeToolBatchWithCancel(
             try pre_batch.append(l2, makeWalRecord(self, .step_assistant, turn_id, step_idx, eff_attempt, "", step_asst_payload));
             for (approved.items) |ap| {
                 if (!ap.is_read_only) {
-                    try pre_batch.append(l2, makeWalRecord(self, .tool_dispatched, turn_id, step_idx, eff_attempt, ap.call_id, "{}"));
+                    const disp_payload = try makeToolDispatchedMetaPayload(l2, ap.name, ap.host_op_id, ap.args_json);
+                    var rec = makeWalRecord(self, .tool_dispatched, turn_id, step_idx, eff_attempt, ap.call_id, disp_payload);
+                    rec.schema_ver = 2;
+                    rec.host_op_id = ap.host_op_id;
+                    try pre_batch.append(l2, rec);
                 }
             }
             for (pending_spawns.items) |ps| {
                 const disp_payload = try makeTaskDispatchedPayload(l2, ps.sub_cfg.host_op_id, ps.sub_cfg.child_session_id, &ps.sub_cfg.config_ref, ps.mode, ps.sub_cfg.lineage.role);
                 var rec = makeWalRecord(self, .tool_dispatched, turn_id, step_idx, eff_attempt, ps.call_id, disp_payload);
                 rec.schema_ver = 2;
+                rec.host_op_id = ps.sub_cfg.host_op_id;
                 try pre_batch.append(l2, rec);
             }
             for (pending_sends.items) |si| {
                 const send_disp_payload = try makeSendInputDispatchedPayload(l2, si.host_op_id, si.target_id, si.mode);
                 var rec = makeWalRecord(self, .tool_dispatched, turn_id, step_idx, eff_attempt, si.call_id, send_disp_payload);
                 rec.schema_ver = 2;
+                rec.host_op_id = si.host_op_id;
                 try pre_batch.append(l2, rec);
             }
             appendWalBatch(self, pre_batch.items) catch |err| {
@@ -9528,7 +10202,16 @@ fn executeToolBatchWithCancel(
         for (approved.items) |ap| {
             var sb_policy: ?tools.SandboxPolicy = null;
             if (ap.bash_grant) |grant| {
-                std.debug.assert(grant.matches(ap.call_id, ap.bash_command));
+                var ap_args_sha: [32]u8 = undefined;
+                std.crypto.hash.sha2.Sha256.hash(ap.args_json, &ap_args_sha, .{});
+                std.debug.assert(grant.matchesStrict(
+                    ap.host_op_id,
+                    ap.call_id,
+                    ap_args_sha,
+                    ap.bash_command,
+                    self.sessionId(),
+                    self.getBranchGeneration(),
+                ));
                 const ws_root = ws_abs_cache orelse blk: {
                     const resolved = try resolveWorkspaceRootAbs(self.io, l2, eff_cwd);
                     ws_abs_cache = resolved;
@@ -9555,6 +10238,7 @@ fn executeToolBatchWithCancel(
                     .args_json = ap.args_json,
                     .cwd = if (self.session_cwd.len > 0) self.session_cwd else null,
                     .sandbox_policy = sb_policy,
+                    .effect_override = ap.effect,
                 },
             );
         }
@@ -9564,7 +10248,9 @@ fn executeToolBatchWithCancel(
         // Redact any secrets from tool outputs before WAL commit, events, and L1 history.
         const extra_sec_buf = [_][]const u8{self.cfg.api_key};
         const extra_secrets: []const []const u8 = if (self.cfg.api_key.len >= 6) &extra_sec_buf else &.{};
+        var batch_saw_unknown = false;
         for (results) |*res| {
+            if (res.outcome_unknown) batch_saw_unknown = true;
             if (ext_mod.containsPotentialSecret(res.content, extra_secrets)) {
                 res.content = try ext_mod.redactSecrets(l2, res.content, extra_secrets);
             }
@@ -9574,6 +10260,24 @@ fn executeToolBatchWithCancel(
         var del_results: std.ArrayList(DelegationResult) = .empty;
 
         for (pending_sends.items) |si| {
+            if (batch_saw_unknown) {
+                const fenced_msg = "[TOOL_DENIED code=OUTCOME_UNKNOWN source=durable_recovery] Aborted deferred send_input in mixed batch after prior outcome_unknown (not_started).";
+                const comm_payload = try makeSendInputNotStartedPayload(l2, si.host_op_id, si.target_id, fenced_msg);
+                try del_results.append(l2, .{
+                    .tool_index = si.tool_index,
+                    .call_id = si.call_id,
+                    .host_op_id = si.host_op_id,
+                    .name = "send_input",
+                    .args_json = si.args_json,
+                    .args_summary = si.args_summary,
+                    .content = fenced_msg,
+                    .is_error = true,
+                    .duration_ms = 0,
+                    .read_only = false,
+                    .wal_committed_payload = comm_payload,
+                });
+                continue;
+            }
             const t0 = std.Io.Timestamp.now(self.io, .awake).toMilliseconds();
             var send_res = try sendInputImpl(self, l2, .{
                 .message_id = &si.host_op_id,
@@ -9591,6 +10295,7 @@ fn executeToolBatchWithCancel(
             try del_results.append(l2, .{
                 .tool_index = si.tool_index,
                 .call_id = si.call_id,
+                .host_op_id = si.host_op_id,
                 .name = "send_input",
                 .args_json = si.args_json,
                 .args_summary = si.args_summary,
@@ -9657,6 +10362,7 @@ fn executeToolBatchWithCancel(
                 try del_results.append(l2, .{
                     .tool_index = ps.tool_index,
                     .call_id = ps.call_id,
+                    .host_op_id = ps.sub_cfg.host_op_id,
                     .name = "task",
                     .args_json = ps.args_json,
                     .args_summary = ps.args_summary,
@@ -9673,6 +10379,7 @@ fn executeToolBatchWithCancel(
                 try del_results.append(l2, .{
                     .tool_index = ps.tool_index,
                     .call_id = ps.call_id,
+                    .host_op_id = ps.sub_cfg.host_op_id,
                     .name = "task",
                     .args_json = ps.args_json,
                     .args_summary = ps.args_summary,
@@ -9702,6 +10409,7 @@ fn executeToolBatchWithCancel(
                     try del_results.append(l2, .{
                         .tool_index = ps.tool_index,
                         .call_id = ps.call_id,
+                        .host_op_id = ps.sub_cfg.host_op_id,
                         .name = "task",
                         .args_json = ps.args_json,
                         .args_summary = ps.args_summary,
@@ -9718,6 +10426,7 @@ fn executeToolBatchWithCancel(
                     try del_results.append(l2, .{
                         .tool_index = ps.tool_index,
                         .call_id = ps.call_id,
+                        .host_op_id = ps.sub_cfg.host_op_id,
                         .name = "task",
                         .args_json = ps.args_json,
                         .args_summary = ps.args_summary,
@@ -9734,6 +10443,7 @@ fn executeToolBatchWithCancel(
                 try del_results.append(l2, .{
                     .tool_index = ps.tool_index,
                     .call_id = ps.call_id,
+                    .host_op_id = ps.sub_cfg.host_op_id,
                     .name = "task",
                     .args_json = ps.args_json,
                     .args_summary = ps.args_summary,
@@ -9761,33 +10471,46 @@ fn executeToolBatchWithCancel(
         for (pre_committed.items) |pc| {
             try post_batch.append(l2, makeWalRecord(self, .tool_committed, turn_id, step_idx, eff_attempt, pc.call_id, pc.payload));
         }
-        const matched = try l2.alloc(struct { sum: []const u8, args: []const u8 }, results.len);
+        const matched = try l2.alloc(struct { sum: []const u8, args: []const u8, host_op_id: [32]u8, is_read_only: bool }, results.len);
         for (results, 0..) |res, ri| {
             var args_sum: []const u8 = "";
             var eff_args: []const u8 = "{}";
+            var op_id_hex: [32]u8 = @splat('0');
+            var slot_ro = isPureReadOnlyCall(l2, res.name, eff_args);
             for (approved.items) |ap| {
-                if (std.mem.eql(u8, ap.call_id, res.call_id)) {
+                if (ap.step_idx == res.slot.step_idx and ap.tool_index == res.slot.tool_index and std.mem.eql(u8, ap.call_id, res.call_id)) {
                     args_sum = ap.args_summary;
                     eff_args = ap.args_json;
+                    op_id_hex = ap.host_op_id;
+                    slot_ro = ap.is_read_only;
                     break;
                 }
             }
-            matched[ri] = .{ .sum = args_sum, .args = eff_args };
+            matched[ri] = .{ .sum = args_sum, .args = eff_args, .host_op_id = op_id_hex, .is_read_only = slot_ro };
             if (res.outcome_unknown) {
-                const payload = try makeOutcomeUnknownPayload(l2, res.name, args_sum, res.content);
-                try post_batch.append(l2, makeWalRecord(self, .outcome_unknown, turn_id, step_idx, eff_attempt, res.call_id, payload));
+                const payload = try makeOutcomeUnknownPayload(l2, res.name, args_sum, op_id_hex, res.content);
+                var rec = makeWalRecord(self, .outcome_unknown, turn_id, step_idx, eff_attempt, res.call_id, payload);
+                rec.schema_ver = 2;
+                rec.host_op_id = op_id_hex;
+                try post_batch.append(l2, rec);
             } else {
-                const payload = try makeToolCommittedPayload(l2, isPureReadOnlyCall(l2, res.name, eff_args), res.name, args_sum, res.is_error, res.content);
-                try post_batch.append(l2, makeWalRecord(self, .tool_committed, turn_id, step_idx, eff_attempt, res.call_id, payload));
+                const not_started_fenced = (!slot_ro and res.is_error and std.mem.startsWith(u8, res.content, "[TOOL_DENIED code=OUTCOME_UNKNOWN"));
+                const payload = try makeToolCommittedWithOpPayload(l2, slot_ro, res.name, args_sum, op_id_hex, not_started_fenced, res.is_error, res.content);
+                var rec = makeWalRecord(self, .tool_committed, turn_id, step_idx, eff_attempt, res.call_id, payload);
+                rec.schema_ver = 2;
+                rec.host_op_id = op_id_hex;
+                try post_batch.append(l2, rec);
             }
         }
         for (del_results.items) |dr| {
             var tc_rec = makeWalRecord(self, .tool_committed, turn_id, step_idx, eff_attempt, dr.call_id, dr.wal_committed_payload);
             tc_rec.schema_ver = 2;
+            tc_rec.host_op_id = dr.host_op_id;
             try post_batch.append(l2, tc_rec);
             if (dr.report_record_payload) |rrp| {
                 var rep_rec = makeWalRecord(self, .subagent_report, turn_id, step_idx, eff_attempt, dr.call_id, rrp);
                 rep_rec.schema_ver = 2;
+                rep_rec.host_op_id = dr.host_op_id;
                 try post_batch.append(l2, rep_rec);
             }
         }
@@ -9797,9 +10520,9 @@ fn executeToolBatchWithCancel(
             return err;
         };
 
-        for (results) |res| {
+        for (results, 0..) |res, ri| {
             if (res.outcome_unknown) {
-                try recordLiveUnknownCall(self, turn_id, step_idx, res.call_id);
+                try recordLiveUnknownCall(self, turn_id, step_idx, res.call_id, matched[ri].host_op_id);
             }
         }
 
@@ -10027,12 +10750,28 @@ fn executeTurnWithInput(
         self.last_turn_tokens = self.session_total_tokens -| tokens_before_turn;
     }
 
+    const cancel_token = self.cancel_scope.beginEpoch(self.io, cmd_epoch);
+    defer {
+        self.cancel_scope.clearActiveEpoch(self.io, cancel_token.epoch);
+        self.cancel_scope.finishQueuedEpoch(self.io, cancel_token.epoch);
+    }
+
     const turn_id = self.next_turn_id;
     self.next_turn_id += 1;
     if (attempted_turn_id_out) |p_tid| p_tid.* = turn_id;
 
-    const cancel_token = self.cancel_scope.beginEpoch(self.io, cmd_epoch);
-    defer self.cancel_scope.clearActiveEpoch(self.io, cancel_token.epoch);
+    {
+        self.mailbox_mutex.lockUncancelable(self.io);
+        self.active_turn_id = turn_id;
+        self.active_turn_branch_gen = self.branch_generation;
+        self.mailbox_mutex.unlock(self.io);
+    }
+    defer {
+        self.mailbox_mutex.lockUncancelable(self.io);
+        if (self.active_turn_id == turn_id) self.active_turn_id = 0;
+        self.mailbox_mutex.unlock(self.io);
+    }
+
     self.net_cancel.prepareEpoch(self.io, cancel_token.epoch);
 
     // 记录本轮起始检查点（用于 /fork 精准回退到本轮前状态）
@@ -10603,6 +11342,10 @@ fn appendToolHistoryAndSegment(
 }
 
 fn serializeToolCallsArray(l0: std.mem.Allocator, calls: []const CollectedCall) ![]u8 {
+    return serializeToolCallsArrayRedacted(l0, calls, &.{});
+}
+
+fn serializeToolCallsArrayRedacted(l0: std.mem.Allocator, calls: []const CollectedCall, extra_secrets: []const []const u8) ![]u8 {
     if (calls.len == 0) return &.{};
     var w: std.Io.Writer.Allocating = .init(l0);
     errdefer w.deinit();
@@ -10614,7 +11357,17 @@ fn serializeToolCallsArray(l0: std.mem.Allocator, calls: []const CollectedCall) 
         try w.writer.writeAll(",\"type\":\"function\",\"function\":{\"name\":");
         try std.json.Stringify.encodeJsonString(tc.name, .{}, &w.writer);
         try w.writer.writeAll(",\"arguments\":");
-        try std.json.Stringify.encodeJsonString(tc.args.items, .{}, &w.writer);
+        if (extra_secrets.len > 0 or ext_mod.containsPotentialSecret(tc.args.items, extra_secrets)) {
+            if (ext_mod.containsPotentialSecret(tc.args.items, extra_secrets)) {
+                const red = try ext_mod.redactSecrets(l0, tc.args.items, extra_secrets);
+                defer l0.free(red);
+                try std.json.Stringify.encodeJsonString(red, .{}, &w.writer);
+            } else {
+                try std.json.Stringify.encodeJsonString(tc.args.items, .{}, &w.writer);
+            }
+        } else {
+            try std.json.Stringify.encodeJsonString(tc.args.items, .{}, &w.writer);
+        }
         try w.writer.writeAll("}}");
     }
     try w.writer.writeByte(']');
@@ -10640,6 +11393,7 @@ fn appendSerializedHistoryEntry(segments: *mem_mod.SegmentStore, l0: std.mem.All
             try w.writer.writeAll("null");
         }
         if (entry.tool_calls_json.len > 0) {
+            try validateToolCallsJsonArray(l0, entry.tool_calls_json);
             try w.writer.writeAll(",\"tool_calls\":");
             try w.writer.writeAll(entry.tool_calls_json);
         }
@@ -11230,13 +11984,27 @@ fn writePreviewString(w: *std.Io.Writer, text: []const u8) !void {
     try std.json.Stringify.encodeJsonString(if (std.unicode.utf8ValidateSlice(clipped)) clipped else "(binary)", .{}, w);
 }
 
-fn readRestoreFile(io: std.Io, alloc: std.mem.Allocator, cwd_path: []const u8, path: []const u8) ![]u8 {
-    const resolved = try resolveSessionPath(cwd_path, alloc, path);
-    defer alloc.free(resolved);
+fn readRestoreFileResolved(io: std.Io, alloc: std.mem.Allocator, resolved: []const u8) ![]u8 {
     const cwd = std.Io.Dir.cwd();
     const st = try cwd.statFile(io, resolved, .{ .follow_symlinks = false });
     if (st.kind != .file) return error.ExternalEdit;
-    return cwd.readFileAlloc(io, resolved, alloc, .limited(8 * 1024 * 1024));
+    const max_restore_bytes: usize = 8 * 1024 * 1024;
+    if (st.size > max_restore_bytes) return error.SnapshotFileTooLarge;
+    const bytes = cwd.readFileAlloc(io, resolved, alloc, .limited(max_restore_bytes +| 1)) catch |err| switch (err) {
+        error.StreamTooLong => return error.SnapshotFileTooLarge,
+        else => return err,
+    };
+    if (bytes.len > max_restore_bytes) {
+        alloc.free(bytes);
+        return error.SnapshotFileTooLarge;
+    }
+    return bytes;
+}
+
+fn readRestoreFile(io: std.Io, alloc: std.mem.Allocator, cwd_path: []const u8, path: []const u8) ![]u8 {
+    const resolved = try resolveSessionPath(cwd_path, alloc, path);
+    defer alloc.free(resolved);
+    return readRestoreFileResolved(io, alloc, resolved);
 }
 
 fn writeFileAtomicSync(io: std.Io, alloc: std.mem.Allocator, cwd_path: []const u8, path: []const u8, data: []const u8, expected: [32]u8) !void {
@@ -11256,7 +12024,10 @@ fn writeFileAtomicSync(io: std.Io, alloc: std.mem.Allocator, cwd_path: []const u
 
     try atomic.file.writeStreamingAll(io, data);
     try atomic.file.sync(io);
-    const current = readRestoreFile(io, alloc, cwd_path, resolved) catch return error.ExternalEdit;
+    const current = readRestoreFileResolved(io, alloc, resolved) catch |err| switch (err) {
+        error.SnapshotFileTooLarge, error.OutOfMemory => return err,
+        else => return error.ExternalEdit,
+    };
     defer alloc.free(current);
     if (!matchesDigest(current, expected)) return error.ExternalEdit;
     try atomic.replace(io);
@@ -11409,32 +12180,60 @@ fn wakeMailboxWaiters(self: *Session) void {
 }
 
 fn cancelActiveChildren(self: *Session) void {
+    cancelActiveChildrenScoped(self, .whole_tree);
+}
+
+const ChildCancelTarget = struct {
+    id: []u8,
+    active: bool,
+};
+
+fn freeChildCancelTargets(l0: std.mem.Allocator, targets: *std.ArrayList(ChildCancelTarget)) void {
+    for (targets.items) |t| l0.free(t.id);
+    targets.deinit(l0);
+}
+
+fn snapshotChildCancelTargets(self: *Session, scope: InterruptScope) std.ArrayList(ChildCancelTarget) {
     const l0 = self.allocs.l0;
-    const mgr = self.manager orelse self.owned_manager orelse return;
-    const ChildCancelTarget = struct { id: []u8, active: bool };
     var targets: std.ArrayList(ChildCancelTarget) = .empty;
-    defer {
-        for (targets.items) |t| l0.free(t.id);
-        targets.deinit(l0);
-    }
+    if (self.manager == null and self.owned_manager == null) return targets;
     self.mailbox_mutex.lockUncancelable(self.io);
+    defer self.mailbox_mutex.unlock(self.io);
+    const cur_turn = self.active_turn_id;
+    const cur_bgen = self.active_turn_branch_gen;
     for (self.children.items) |cr| {
+        if (scope == .current_turn) {
+            if (cur_turn == 0 or cr.parent_turn_id != cur_turn or cr.parent_branch_generation != cur_bgen) continue;
+        }
         const dup = l0.dupe(u8, cr.child_session_id) catch continue;
         targets.append(l0, .{
             .id = dup,
-            .active = (cr.status == .running or cr.status == .waiting),
+            .active = (cr.status == .running or cr.status == .waiting or cr.completed_turns < cr.dispatched_turns),
         }) catch l0.free(dup);
     }
-    self.mailbox_mutex.unlock(self.io);
+    return targets;
+}
 
-    for (targets.items) |t| {
-        if (t.active) {
-            _ = mgr.cancelSession(t.id);
-        } else if (mgr.acquireLease(t.id)) |entry| {
+fn cancelSnapshottedChildTargets(self: *Session, targets: []const ChildCancelTarget) void {
+    const mgr = self.manager orelse self.owned_manager orelse return;
+    for (targets) |t| {
+        if (mgr.acquireLease(t.id)) |entry| {
             defer mgr.releaseLease(entry);
-            cancelActiveChildren(entry.session);
+            // Descendants of any matching first-hop child share that subtree cancellation.
+            cancelActiveChildrenScoped(entry.session, .whole_tree);
+            if (t.active or entry.session.hasCancellableWork()) {
+                _ = mgr.cancelSession(t.id);
+            }
+        } else if (t.active) {
+            _ = mgr.cancelSession(t.id);
         }
     }
+}
+
+fn cancelActiveChildrenScoped(self: *Session, scope: InterruptScope) void {
+    var targets = snapshotChildCancelTargets(self, scope);
+    defer freeChildCancelTargets(self.allocs.l0, &targets);
+    cancelSnapshottedChildTargets(self, targets.items);
 }
 
 fn ensureChildManager(self: *Session) !*SessionManager {
@@ -11563,7 +12362,8 @@ fn resolveSubagentConfigImpl(
         if (role_def.tools.len > 0 and !containsSliceStr(role_def.tools, tname)) continue;
         if (opts.requested_tools.len > 0 and !containsSliceStr(opts.requested_tools, tname)) continue;
         if (containsSliceStr(role_def.disallowed_tools, tname)) continue;
-        try eff_tools_list.append(alloc, try alloc.dupe(u8, tname));
+        try eff_tools_list.ensureUnusedCapacity(alloc, 1);
+        eff_tools_list.appendAssumeCapacity(try alloc.dupe(u8, tname));
     }
     std.mem.sort([]u8, eff_tools_list.items, {}, struct {
         fn lt(_: void, a: []u8, b: []u8) bool {
@@ -11635,35 +12435,76 @@ fn resolveSubagentConfigImpl(
 
     const host_op_id = generateHostOpIdHex(self.io);
     const parent_gen = self.getBranchGeneration();
-    const parent_tid = self.next_turn_id -| 1;
+    const parent_tid: u64 = blk: {
+        self.mailbox_mutex.lockUncancelable(self.io);
+        defer self.mailbox_mutex.unlock(self.io);
+        break :blk if (self.active_turn_id > 0) self.active_turn_id else (self.next_turn_id -| 1);
+    };
 
     // Canonical config snapshot (NEVER includes api_key!)
+    const SnapshotWriter = struct {
+        fn write(
+            w: *std.Io.Writer,
+            cid: []const u8,
+            pid: []const u8,
+            rid: []const u8,
+            depth: u16,
+            role: []const u8,
+            cwd: []const u8,
+            wt_id: []const u8,
+            iso: ext_mod.AgentIsolation,
+            perm: ext_mod.PermissionMode,
+            sb: ext_mod.SandboxMode,
+            eff_t: []const []u8,
+            steps: u32,
+            budget: u64,
+            model: []const u8,
+        ) std.Io.Writer.Error!void {
+            try w.writeAll("{\"child_session_id\":");
+            try std.json.Stringify.encodeJsonString(cid, .{}, w);
+            try w.writeAll(",\"parent_session_id\":");
+            try std.json.Stringify.encodeJsonString(pid, .{}, w);
+            try w.writeAll(",\"root_session_id\":");
+            try std.json.Stringify.encodeJsonString(rid, .{}, w);
+            try w.print(",\"depth\":{d},\"role\":", .{depth});
+            try std.json.Stringify.encodeJsonString(role, .{}, w);
+            try w.writeAll(",\"cwd\":");
+            try std.json.Stringify.encodeJsonString(cwd, .{}, w);
+            try w.writeAll(",\"worktree_id\":");
+            try std.json.Stringify.encodeJsonString(wt_id, .{}, w);
+            try w.print(",\"isolation\":\"{s}\",\"effective_permission_mode\":\"{s}\",\"effective_sandbox_mode\":\"{s}\",\"tools\":[", .{
+                @tagName(iso),
+                @tagName(perm),
+                @tagName(sb),
+            });
+            for (eff_t, 0..) |t, ti| {
+                if (ti > 0) try w.writeByte(',');
+                try std.json.Stringify.encodeJsonString(t, .{}, w);
+            }
+            try w.print("],\"max_steps\":{d},\"max_budget_tokens\":{d},\"model\":", .{ steps, budget });
+            try std.json.Stringify.encodeJsonString(model, .{}, w);
+            try w.writeByte('}');
+        }
+    };
     var snap_w: std.Io.Writer.Allocating = .init(alloc);
     errdefer snap_w.deinit();
-    try snap_w.writer.writeAll("{\"child_session_id\":");
-    try std.json.Stringify.encodeJsonString(child_id, .{}, &snap_w.writer);
-    try snap_w.writer.writeAll(",\"parent_session_id\":");
-    try std.json.Stringify.encodeJsonString(parent_id_dup, .{}, &snap_w.writer);
-    try snap_w.writer.writeAll(",\"root_session_id\":");
-    try std.json.Stringify.encodeJsonString(root_id_dup, .{}, &snap_w.writer);
-    try snap_w.writer.print(",\"depth\":{d},\"role\":", .{next_depth});
-    try std.json.Stringify.encodeJsonString(role_dup, .{}, &snap_w.writer);
-    try snap_w.writer.writeAll(",\"cwd\":");
-    try std.json.Stringify.encodeJsonString(cwd_dup, .{}, &snap_w.writer);
-    try snap_w.writer.writeAll(",\"worktree_id\":");
-    try std.json.Stringify.encodeJsonString(wt_dup, .{}, &snap_w.writer);
-    try snap_w.writer.print(",\"isolation\":\"{s}\",\"effective_permission_mode\":\"{s}\",\"effective_sandbox_mode\":\"{s}\",\"tools\":[", .{
-        @tagName(eff_isolation),
-        @tagName(eff_perm),
-        @tagName(eff_sb),
-    });
-    for (eff_tools, 0..) |t, ti| {
-        if (ti > 0) try snap_w.writer.writeByte(',');
-        try std.json.Stringify.encodeJsonString(t, .{}, &snap_w.writer);
-    }
-    try snap_w.writer.print("],\"max_steps\":{d},\"max_budget_tokens\":{d},\"model\":", .{ eff_steps, eff_budget });
-    try std.json.Stringify.encodeJsonString(model_dup, .{}, &snap_w.writer);
-    try snap_w.writer.writeByte('}');
+    SnapshotWriter.write(
+        &snap_w.writer,
+        child_id,
+        parent_id_dup,
+        root_id_dup,
+        next_depth,
+        role_dup,
+        cwd_dup,
+        wt_dup,
+        eff_isolation,
+        eff_perm,
+        eff_sb,
+        eff_tools,
+        eff_steps,
+        eff_budget,
+        model_dup,
+    ) catch return error.OutOfMemory;
     const snap_json = try snap_w.toOwnedSlice();
     errdefer alloc.free(snap_json);
 
@@ -11730,28 +12571,33 @@ fn buildChildRegistry(l0: std.mem.Allocator, effective_tools: []const []u8) !*to
 }
 
 fn makeChildSessionMetaPayload(alloc: std.mem.Allocator, sub_cfg: *const SubagentConfig) ![]u8 {
+    const MetaWriter = struct {
+        fn write(w: *std.Io.Writer, cfg: *const SubagentConfig) std.Io.Writer.Error!void {
+            const policy_hex = std.fmt.bytesToHex(cfg.policy_sha256, .lower);
+            try w.print("{{\"is_child\":true,\"host_op_id\":\"{s}\",\"policy_sha256\":\"{s}\",\"lineage\":{{\"session_id\":", .{
+                cfg.host_op_id[0..],
+                policy_hex[0..],
+            });
+            try std.json.Stringify.encodeJsonString(cfg.lineage.session_id, .{}, w);
+            try w.writeAll(",\"parent_session_id\":");
+            try std.json.Stringify.encodeJsonString(cfg.lineage.parent_session_id, .{}, w);
+            try w.writeAll(",\"root_session_id\":");
+            try std.json.Stringify.encodeJsonString(cfg.lineage.root_session_id, .{}, w);
+            try w.print(",\"depth\":{d},\"role\":", .{cfg.lineage.depth});
+            try std.json.Stringify.encodeJsonString(cfg.lineage.role, .{}, w);
+            try w.print(",\"parent_turn_id\":{d},\"parent_branch_generation\":{d}}},\"config_ref\":", .{
+                cfg.lineage.parent_turn_id,
+                cfg.lineage.parent_branch_generation,
+            });
+            try store.writePayloadRefJson(w, &cfg.config_ref);
+            try w.writeAll(",\"objective_ref\":");
+            try store.writePayloadRefJson(w, &cfg.objective_ref);
+            try w.writeByte('}');
+        }
+    };
     var w: std.Io.Writer.Allocating = .init(alloc);
     errdefer w.deinit();
-    const policy_hex = std.fmt.bytesToHex(sub_cfg.policy_sha256, .lower);
-    try w.writer.print("{{\"is_child\":true,\"host_op_id\":\"{s}\",\"policy_sha256\":\"{s}\",\"lineage\":{{\"session_id\":", .{
-        sub_cfg.host_op_id[0..],
-        policy_hex[0..],
-    });
-    try std.json.Stringify.encodeJsonString(sub_cfg.lineage.session_id, .{}, &w.writer);
-    try w.writer.writeAll(",\"parent_session_id\":");
-    try std.json.Stringify.encodeJsonString(sub_cfg.lineage.parent_session_id, .{}, &w.writer);
-    try w.writer.writeAll(",\"root_session_id\":");
-    try std.json.Stringify.encodeJsonString(sub_cfg.lineage.root_session_id, .{}, &w.writer);
-    try w.writer.print(",\"depth\":{d},\"role\":", .{sub_cfg.lineage.depth});
-    try std.json.Stringify.encodeJsonString(sub_cfg.lineage.role, .{}, &w.writer);
-    try w.writer.print(",\"parent_turn_id\":{d},\"parent_branch_generation\":{d}}},\"config_ref\":", .{
-        sub_cfg.lineage.parent_turn_id,
-        sub_cfg.lineage.parent_branch_generation,
-    });
-    try store.writePayloadRefJson(&w.writer, &sub_cfg.config_ref);
-    try w.writer.writeAll(",\"objective_ref\":");
-    try store.writePayloadRefJson(&w.writer, &sub_cfg.objective_ref);
-    try w.writer.writeByte('}');
+    MetaWriter.write(&w.writer, sub_cfg) catch return error.OutOfMemory;
     return w.toOwnedSlice();
 }
 
@@ -11836,7 +12682,7 @@ fn spawnChildWithOptionalP2(
         defer l0.free(lock_path);
         child_flock = try store.FlockGuard.acquire(self.io, lock_path);
         child_wal = try store.WalWriter.openExclusive(self.io, child_wal_path);
-        _ = try child_wal.?.appendBatchFsync(self.io, l0, &.{.{
+        _ = child_wal.?.appendBatchFsync(self.io, l0, &.{.{
             .schema_ver = 2,
             .seq = 1,
             .branch_generation = 0,
@@ -11846,7 +12692,10 @@ fn spawnChildWithOptionalP2(
             .attempt_id = 0,
             .call_id = "",
             .payload_json = meta_payload,
-        }});
+        }}) catch |err| switch (err) {
+            error.WriteFailed => return error.OutOfMemory,
+            else => |e| return e,
+        };
     }
 
     const child_reg = try buildChildRegistry(l0, sub_cfg.effective_tools);
@@ -11933,6 +12782,8 @@ fn spawnChildWithOptionalP2(
     const child = try createInternalWithPreopenedWal(self.allocs, self.io, child_cfg, self.ext, child_reg, child_flock, .healthy, child_wal);
     child_flock = null;
     child_wal = null;
+    var child_registered = false;
+    errdefer if (!child_registered) child.deinit();
     child.owned_reg = child_reg;
     owns_child_reg = false;
     child.owned_endpoint = parent_cfg_snap.endpoint_url;
@@ -11954,7 +12805,58 @@ fn spawnChildWithOptionalP2(
         child.auto_created_worktree = true;
     }
 
+    const out_cid = try alloc.dupe(u8, sub_cfg.child_session_id);
+    errdefer alloc.free(out_cid);
+    const out_wp: []u8 = if (child_wal_path.len > 0) try alloc.dupe(u8, child_wal_path) else &.{};
+    errdefer if (out_wp.len > 0) alloc.free(out_wp);
+    const out_role = try alloc.dupe(u8, sub_cfg.lineage.role);
+    errdefer alloc.free(out_role);
+
+    var owns_cr_strings = true;
+    const cid_d = try l0.dupe(u8, sub_cfg.child_session_id);
+    errdefer if (owns_cr_strings) l0.free(cid_d);
+    const pid_d = try l0.dupe(u8, sub_cfg.lineage.parent_session_id);
+    errdefer if (owns_cr_strings) l0.free(pid_d);
+    const role_d = try l0.dupe(u8, sub_cfg.lineage.role);
+    errdefer if (owns_cr_strings) l0.free(role_d);
+    const obj_d = try l0.dupe(u8, objective);
+    errdefer if (owns_cr_strings) l0.free(obj_d);
+    const call_d: []u8 = if (call_id.len > 0) try l0.dupe(u8, call_id) else &.{};
+    errdefer if (owns_cr_strings and call_d.len > 0) l0.free(call_d);
+    const wp_d: []u8 = if (child_wal_path.len > 0) try l0.dupe(u8, child_wal_path) else &.{};
+    errdefer if (owns_cr_strings and wp_d.len > 0) l0.free(wp_d);
+    const wt_path_d: []u8 = if (sub_cfg.auto_created_worktree and sub_cfg.cwd.len > 0) try l0.dupe(u8, sub_cfg.cwd) else &.{};
+    errdefer if (owns_cr_strings and wt_path_d.len > 0) l0.free(wt_path_d);
+    const wt_root_d: []u8 = if (sub_cfg.auto_created_worktree and sub_cfg.worktree_repo_root.len > 0) try l0.dupe(u8, sub_cfg.worktree_repo_root) else &.{};
+    errdefer if (owns_cr_strings and wt_root_d.len > 0) l0.free(wt_root_d);
+
     const entry = try mgr.registerSession(sub_cfg.child_session_id, child);
+    child_registered = true;
+    var entry_started = false;
+    errdefer if (!entry_started) {
+        if (mgr.unregisterUnstartedEntry(entry)) {
+            child.deinit();
+        }
+    };
+
+    // Reserve child record capacity BEFORE P2 / runner start so recording cannot OOM after launch.
+    var inserted_child_rec = false;
+    {
+        self.mailbox_mutex.lockUncancelable(self.io);
+        defer self.mailbox_mutex.unlock(self.io);
+        try self.children.ensureUnusedCapacity(l0, 1);
+    }
+    errdefer if (inserted_child_rec) {
+        self.mailbox_mutex.lockUncancelable(self.io);
+        defer self.mailbox_mutex.unlock(self.io);
+        if (self.children.items.len > 0 and
+            std.mem.eql(u8, self.children.items[self.children.items.len - 1].child_session_id, sub_cfg.child_session_id))
+        {
+            var popped = self.children.pop().?;
+            popped.deinit(l0);
+            if (self.total_spawns > 0) self.total_spawns -= 1;
+        }
+    };
 
     // Step P2: Parent WAL subagent_spawned -> fdatasync (BEFORE starting child execution C2!)
     if (p2_hook) |p2| {
@@ -11965,28 +12867,12 @@ fn spawnChildWithOptionalP2(
         try appendWalBatch(self, &.{p2_rec});
     }
 
-    // Record child in parent table under mailbox_mutex
+    // Record child in parent table under mailbox_mutex (infallible after ensureUnusedCapacity)
     {
-        const cid_d = try l0.dupe(u8, sub_cfg.child_session_id);
-        errdefer l0.free(cid_d);
-        const pid_d = try l0.dupe(u8, sub_cfg.lineage.parent_session_id);
-        errdefer l0.free(pid_d);
-        const role_d = try l0.dupe(u8, sub_cfg.lineage.role);
-        errdefer l0.free(role_d);
-        const obj_d = try l0.dupe(u8, objective);
-        errdefer l0.free(obj_d);
-        const call_d: []u8 = if (call_id.len > 0) try l0.dupe(u8, call_id) else &.{};
-        errdefer if (call_d.len > 0) l0.free(call_d);
-        const wp_d: []u8 = if (child_wal_path.len > 0) try l0.dupe(u8, child_wal_path) else &.{};
-        errdefer if (wp_d.len > 0) l0.free(wp_d);
-        const wt_path_d: []u8 = if (sub_cfg.auto_created_worktree and sub_cfg.cwd.len > 0) try l0.dupe(u8, sub_cfg.cwd) else &.{};
-        errdefer if (wt_path_d.len > 0) l0.free(wt_path_d);
-        const wt_root_d: []u8 = if (sub_cfg.auto_created_worktree and sub_cfg.worktree_repo_root.len > 0) try l0.dupe(u8, sub_cfg.worktree_repo_root) else &.{};
-        errdefer if (wt_root_d.len > 0) l0.free(wt_root_d);
-
         self.mailbox_mutex.lockUncancelable(self.io);
         defer self.mailbox_mutex.unlock(self.io);
-        try self.children.append(l0, .{
+        owns_cr_strings = false;
+        self.children.appendAssumeCapacity(.{
             .child_session_id = cid_d,
             .parent_session_id = pid_d,
             .role = role_d,
@@ -11999,13 +12885,29 @@ fn spawnChildWithOptionalP2(
             .worktree_repo_root = wt_root_d,
             .auto_created_worktree = sub_cfg.auto_created_worktree,
             .background = (mode == .background),
+            .parent_turn_id = sub_cfg.lineage.parent_turn_id,
             .parent_branch_generation = sub_cfg.lineage.parent_branch_generation,
             .status = .running,
             .created_ms = std.Io.Timestamp.now(self.io, .awake).toMilliseconds(),
             .session = child,
         });
         self.total_spawns += 1;
+        inserted_child_rec = true;
     }
+
+    // Step C2: Enqueue initial InputEnvelope & launch child runner (final fallible transition!)
+    var init_sr = try sendInputImpl(self, alloc, .{
+        .message_id = &sub_cfg.host_op_id,
+        .sender_session_id = sub_cfg.lineage.parent_session_id,
+        .target_session_id = sub_cfg.child_session_id,
+        .generation = 0,
+        .mode = .initial,
+        .text = objective,
+    });
+    init_sr.deinit(alloc);
+
+    try mgr.startEntryRunner(entry);
+    entry_started = true;
 
     emitSubagentEvent(self, .{
         .kind = .subagent_started,
@@ -12020,24 +12922,6 @@ fn spawnChildWithOptionalP2(
         .branch_generation = sub_cfg.lineage.parent_branch_generation,
     }) catch {};
 
-    // Step C2: Enqueue initial InputEnvelope & launch child runner
-    var init_sr = try sendInputImpl(self, alloc, .{
-        .message_id = &sub_cfg.host_op_id,
-        .sender_session_id = sub_cfg.lineage.parent_session_id,
-        .target_session_id = sub_cfg.child_session_id,
-        .generation = 0,
-        .mode = .initial,
-        .text = objective,
-    });
-    init_sr.deinit(alloc);
-
-    try mgr.startEntryRunner(entry);
-
-    const out_cid = try alloc.dupe(u8, sub_cfg.child_session_id);
-    errdefer alloc.free(out_cid);
-    const out_wp: []u8 = if (child_wal_path.len > 0) try alloc.dupe(u8, child_wal_path) else &.{};
-    errdefer if (out_wp.len > 0) alloc.free(out_wp);
-    const out_role = try alloc.dupe(u8, sub_cfg.lineage.role);
     if (child_wal_path.len > 0) l0.free(child_wal_path);
 
     return .{
@@ -12051,37 +12935,62 @@ fn spawnChildWithOptionalP2(
     };
 }
 
+/// Allocates a `SendInputResult` (`owned_transfer`); `child_session_id`, `message_id`, and `detail` are `copied_by_callee`.
+fn buildSendInputResult(
+    alloc: std.mem.Allocator,
+    status: SendInputStatus,
+    child_session_id: []const u8,
+    message_id: []const u8,
+    detail: []const u8,
+) !SendInputResult {
+    const cid = try alloc.dupe(u8, child_session_id);
+    errdefer alloc.free(cid);
+    const mid = try alloc.dupe(u8, message_id);
+    errdefer alloc.free(mid);
+    const det = try alloc.dupe(u8, detail);
+    return .{
+        .status = status,
+        .child_session_id = cid,
+        .message_id = mid,
+        .detail = det,
+    };
+}
+
 fn sendInputImpl(self: *Session, alloc: std.mem.Allocator, env: InputEnvelope) !SendInputResult {
     const l0 = self.allocs.l0;
     const mgr = self.manager orelse self.owned_manager orelse {
-        return .{
-            .status = .not_found,
-            .child_session_id = try alloc.dupe(u8, env.target_session_id),
-            .message_id = try alloc.dupe(u8, env.message_id),
-            .detail = try alloc.dupe(u8, "No subagent manager active"),
-        };
+        return buildSendInputResult(alloc, .not_found, env.target_session_id, env.message_id, "No subagent manager active");
     };
 
     const entry = mgr.acquireLease(env.target_session_id) orelse {
-        return .{
-            .status = .not_found,
-            .child_session_id = try alloc.dupe(u8, env.target_session_id),
-            .message_id = try alloc.dupe(u8, env.message_id),
-            .detail = try alloc.dupe(u8, "Target child session not found or exited"),
-        };
+        return buildSendInputResult(alloc, .not_found, env.target_session_id, env.message_id, "Target child session not found or exited");
     };
     defer mgr.releaseLease(entry);
 
     const child = entry.session;
     const child_gen = child.getBranchGeneration();
     if (env.generation != child_gen) {
+        const cid = try alloc.dupe(u8, env.target_session_id);
+        errdefer alloc.free(cid);
+        const mid = try alloc.dupe(u8, env.message_id);
+        errdefer alloc.free(mid);
+        const det = try alloc.print("generation mismatch: expected {d}, got {d}", .{ child_gen, env.generation });
         return .{
             .status = .wrong_generation,
-            .child_session_id = try alloc.dupe(u8, env.target_session_id),
-            .message_id = try alloc.dupe(u8, env.message_id),
-            .detail = try alloc.print("generation mismatch: expected {d}, got {d}", .{ child_gen, env.generation }),
+            .child_session_id = cid,
+            .message_id = mid,
+            .detail = det,
         };
     }
+
+    // Preallocate receipt strings BEFORE mutating mailbox/queue state so OOM cannot leave a silent enqueue.
+    const out_cid = try alloc.dupe(u8, env.target_session_id);
+    errdefer alloc.free(out_cid);
+    const out_mid = try alloc.dupe(u8, env.message_id);
+    errdefer alloc.free(out_mid);
+    const out_detail = try alloc.print("accepted ({s})", .{@tagName(env.mode)});
+    var owns_out_detail = true;
+    errdefer if (owns_out_detail) alloc.free(out_detail);
 
     // Issue cancel epoch BEFORE acquiring `child.mailbox_mutex` to preserve lock order
     // (`CancelScope.mutex` -> `sessionCancelWakeCb` -> `mailbox_mutex`) and prevent deadlock.
@@ -12092,29 +13001,38 @@ fn sendInputImpl(self: *Session, alloc: std.mem.Allocator, env: InputEnvelope) !
         defer child.mailbox_mutex.unlock(child.io);
 
         if (child.mailbox_seen_input_ids.contains(env.message_id)) {
+            const dup_detail = try alloc.dupe(u8, "Duplicate message_id ignored");
+            owns_out_detail = false;
+            alloc.free(out_detail);
             return .{
                 .status = .duplicate_ignored,
-                .child_session_id = try alloc.dupe(u8, env.target_session_id),
-                .message_id = try alloc.dupe(u8, env.message_id),
-                .detail = try alloc.dupe(u8, "Duplicate message_id ignored"),
+                .child_session_id = out_cid,
+                .message_id = out_mid,
+                .detail = dup_detail,
             };
         }
 
         if (env.mode == .steer and !child.turn_active_for_steer) {
+            const late_detail = try alloc.dupe(u8, "too_late: steer arrived after child turn ended; use mode=follow_up");
+            owns_out_detail = false;
+            alloc.free(out_detail);
             return .{
                 .status = .too_late,
-                .child_session_id = try alloc.dupe(u8, env.target_session_id),
-                .message_id = try alloc.dupe(u8, env.message_id),
-                .detail = try alloc.dupe(u8, "too_late: steer arrived after child turn ended; use mode=follow_up"),
+                .child_session_id = out_cid,
+                .message_id = out_mid,
+                .detail = late_detail,
             };
         }
 
         if (child.closed) {
+            const closed_detail = try alloc.dupe(u8, "Child session is closed");
+            owns_out_detail = false;
+            alloc.free(out_detail);
             return .{
                 .status = .closed,
-                .child_session_id = try alloc.dupe(u8, env.target_session_id),
-                .message_id = try alloc.dupe(u8, env.message_id),
-                .detail = try alloc.dupe(u8, "Child session is closed"),
+                .child_session_id = out_cid,
+                .message_id = out_mid,
+                .detail = closed_detail,
             };
         }
 
@@ -12127,41 +13045,35 @@ fn sendInputImpl(self: *Session, alloc: std.mem.Allocator, env: InputEnvelope) !
         const seen_key = try l0.dupe(u8, env.message_id);
         errdefer l0.free(seen_key);
 
-        const prev_turn_active = child.turn_active_for_steer;
-        try child.mailbox_seen_input_ids.put(l0, seen_key, {});
-        if (env.mode == .initial or env.mode == .follow_up) {
-            child.turn_active_for_steer = true;
-        }
+        try child.mailbox_seen_input_ids.ensureUnusedCapacity(l0, 1);
 
         child.mutex.lockUncancelable(child.io);
         defer child.mutex.unlock(child.io);
 
         switch (env.mode) {
             .steer => {
-                child.steer_queue.append(l0, .{
+                try child.steer_queue.ensureUnusedCapacity(l0, 1);
+                child.mailbox_seen_input_ids.putAssumeCapacity(seen_key, {});
+                child.steer_queue.appendAssumeCapacity(.{
                     .client_op_id = op_copy,
                     .text = txt_copy,
                     .enqueue_epoch = ep,
                     .is_envelope = true,
                     .sender_id = sender_copy,
-                }) catch |err| {
-                    _ = child.mailbox_seen_input_ids.remove(env.message_id);
-                    return err;
-                };
+                });
             },
             .initial, .follow_up => {
-                child.follow_up_queue.append(l0, .{
+                try child.follow_up_queue.ensureUnusedCapacity(l0, 1);
+                child.mailbox_seen_input_ids.putAssumeCapacity(seen_key, {});
+                child.turn_active_for_steer = true;
+                child.follow_up_queue.appendAssumeCapacity(.{
                     .client_op_id = op_copy,
                     .text = txt_copy,
                     .enqueue_epoch = ep,
                     .is_envelope = true,
                     .sender_id = sender_copy,
                     .input_mode = env.mode,
-                }) catch |err| {
-                    child.turn_active_for_steer = prev_turn_active;
-                    _ = child.mailbox_seen_input_ids.remove(env.message_id);
-                    return err;
-                };
+                });
             },
         }
         child.cmd_cond.signal(child.io);
@@ -12238,9 +13150,9 @@ fn sendInputImpl(self: *Session, alloc: std.mem.Allocator, env: InputEnvelope) !
 
     return .{
         .status = .accepted,
-        .child_session_id = try alloc.dupe(u8, env.target_session_id),
-        .message_id = try alloc.dupe(u8, env.message_id),
-        .detail = try alloc.print("accepted ({s})", .{@tagName(env.mode)}),
+        .child_session_id = out_cid,
+        .message_id = out_mid,
+        .detail = out_detail,
     };
 }
 
@@ -12792,7 +13704,10 @@ fn prepareWorktreeIsolation(
     sessions_dir_opt: ?[]const u8,
     role_hint: []const u8,
 ) !?Session.WorktreeAllocation {
-    const top_res = runGitWorktreeCmd(io, alloc, env_map, parent_cwd, &.{ "git", "rev-parse", "--show-toplevel" }) catch return null;
+    const top_res = runGitWorktreeCmd(io, alloc, env_map, parent_cwd, &.{ "git", "rev-parse", "--show-toplevel" }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
     defer alloc.free(top_res.stdout);
     if (!top_res.ok) return null;
     const raw_root = std.mem.trim(u8, top_res.stdout, " \t\r\n");
@@ -12800,9 +13715,18 @@ fn prepareWorktreeIsolation(
     const repo_root = try alloc.dupe(u8, raw_root);
     errdefer alloc.free(repo_root);
 
-    const head_res = runGitWorktreeCmd(io, alloc, env_map, repo_root, &.{ "git", "rev-parse", "--verify", "HEAD" }) catch return null;
+    const head_res = runGitWorktreeCmd(io, alloc, env_map, repo_root, &.{ "git", "rev-parse", "--verify", "HEAD" }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            alloc.free(repo_root);
+            return null;
+        },
+    };
     defer alloc.free(head_res.stdout);
-    if (!head_res.ok) return null;
+    if (!head_res.ok) {
+        alloc.free(repo_root);
+        return null;
+    }
 
     var rand_bytes: [4]u8 = undefined;
     io.random(&rand_bytes);
@@ -12835,6 +13759,20 @@ fn prepareWorktreeIsolation(
     const wt_path = try alloc.print("{s}/{s}", .{ wt_parent, wt_id });
     errdefer alloc.free(wt_path);
 
+    // Verify `wt_path` does not already exist before arming forced cleanup so a
+    // suffix collision can never delete a pre-existing worktree.
+    if (std.Io.Dir.cwd().access(io, wt_path, .{})) |_| {
+        return error.WorktreePrepareFailed;
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return error.WorktreePrepareFailed,
+    }
+
+    var wt_created = true;
+    errdefer if (wt_created) {
+        _ = cleanupWorktreeIsolation(io, alloc, env_map, repo_root, wt_path, true);
+    };
+
     const add_res = try runGitWorktreeCmd(io, alloc, env_map, repo_root, &.{ "git", "worktree", "add", "--detach", wt_path, "HEAD" });
     defer alloc.free(add_res.stdout);
     if (!add_res.ok) return error.WorktreePrepareFailed;
@@ -12842,7 +13780,11 @@ fn prepareWorktreeIsolation(
     const abs_wt = if (std.Io.Dir.cwd().realPathFileAlloc(io, wt_path, alloc)) |real_z| blk: {
         defer alloc.free(real_z);
         break :blk try alloc.dupe(u8, real_z);
-    } else |_| try alloc.dupe(u8, wt_path);
+    } else |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => try alloc.dupe(u8, wt_path),
+    };
+    wt_created = false;
     alloc.free(wt_path);
 
     return .{
@@ -12976,24 +13918,33 @@ fn emitSubagentEvent(self: *Session, args: EmitSubagentEventArgs) !void {
     const l0 = self.allocs.l0;
     var ev: SubagentEvent = .{
         .kind = args.kind,
-        .child_session_id = try l0.dupe(u8, args.child_session_id),
-        .parent_session_id = try l0.dupe(u8, args.parent_session_id),
-        .role = try l0.dupe(u8, args.role),
-        .objective = try l0.dupe(u8, args.objective),
+        .child_session_id = &.{},
+        .parent_session_id = &.{},
+        .role = &.{},
+        .objective = &.{},
         .status = args.status,
-        .summary = if (args.summary.len > 0) try l0.dupe(u8, args.summary) else &.{},
+        .summary = &.{},
         .elapsed_ms = args.elapsed_ms,
         .steps = args.steps,
         .tokens = args.tokens,
-        .call_id = if (args.call_id.len > 0) try l0.dupe(u8, args.call_id) else &.{},
+        .call_id = &.{},
         .background = args.background,
     };
-    errdefer ev.deinit(l0);
+    var owns_ev = true;
+    errdefer if (owns_ev) ev.deinit(l0);
+
+    if (args.child_session_id.len > 0) ev.child_session_id = try l0.dupe(u8, args.child_session_id);
+    if (args.parent_session_id.len > 0) ev.parent_session_id = try l0.dupe(u8, args.parent_session_id);
+    if (args.role.len > 0) ev.role = try l0.dupe(u8, args.role);
+    if (args.objective.len > 0) ev.objective = try l0.dupe(u8, args.objective);
+    if (args.summary.len > 0) ev.summary = try l0.dupe(u8, args.summary);
+    if (args.call_id.len > 0) ev.call_id = try l0.dupe(u8, args.call_id);
 
     {
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
         try self.subagent_events.append(l0, ev);
+        owns_ev = false;
     }
 
     var root = self;
@@ -13193,20 +14144,32 @@ fn makeSubagentSpawnedPayload(
     mode: SpawnMode,
     role: []const u8,
 ) ![]u8 {
-    const meta_hex = std.fmt.bytesToHex(child_meta_sha256, .lower);
+    const SpawnedWriter = struct {
+        fn write(
+            w: *std.Io.Writer,
+            op_id: [32]u8,
+            cid: []const u8,
+            meta_sha: [32]u8,
+            m: SpawnMode,
+            r: []const u8,
+        ) std.Io.Writer.Error!void {
+            const meta_hex = std.fmt.bytesToHex(meta_sha, .lower);
+            try w.print("{{\"host_op_id\":\"{s}\",\"child_id\":", .{op_id[0..]});
+            try std.json.Stringify.encodeJsonString(cid, .{}, w);
+            try w.print(",\"child_meta_sha256\":\"{s}\",\"mode\":\"{s}\",\"role\":", .{
+                meta_hex[0..],
+                @tagName(m),
+            });
+            try std.json.Stringify.encodeJsonString(r, .{}, w);
+            if (m == .background) {
+                try w.writeAll(",\"background_receipt\":true");
+            }
+            try w.writeByte('}');
+        }
+    };
     var w: std.Io.Writer.Allocating = .init(alloc);
     errdefer w.deinit();
-    try w.writer.print("{{\"host_op_id\":\"{s}\",\"child_id\":", .{host_op_id[0..]});
-    try std.json.Stringify.encodeJsonString(child_id, .{}, &w.writer);
-    try w.writer.print(",\"child_meta_sha256\":\"{s}\",\"mode\":\"{s}\",\"role\":", .{
-        meta_hex[0..],
-        @tagName(mode),
-    });
-    try std.json.Stringify.encodeJsonString(role, .{}, &w.writer);
-    if (mode == .background) {
-        try w.writer.writeAll(",\"background_receipt\":true");
-    }
-    try w.writer.writeByte('}');
+    SpawnedWriter.write(&w.writer, host_op_id, child_id, child_meta_sha256, mode, role) catch return error.OutOfMemory;
     return w.toOwnedSlice();
 }
 
@@ -13263,6 +14226,69 @@ fn makeSendInputCommittedPayload(
     try w.writer.print("{{\"read_only\":false,\"name\":\"send_input\",\"host_op_id\":\"{s}\",\"child_id\":", .{host_op_id[0..]});
     try std.json.Stringify.encodeJsonString(target_id, .{}, &w.writer);
     try w.writer.print(",\"status\":\"{s}\",\"is_error\":{},\"content\":", .{ @tagName(status), is_error });
+    try std.json.Stringify.encodeJsonString(clampUtf8Bytes(content, 8192), .{}, &w.writer);
+    try w.writer.writeByte('}');
+    return w.toOwnedSlice();
+}
+
+fn makeSendInputNotStartedPayload(
+    alloc: std.mem.Allocator,
+    host_op_id: [32]u8,
+    target_id: []const u8,
+    content: []const u8,
+) ![]u8 {
+    var w: std.Io.Writer.Allocating = .init(alloc);
+    errdefer w.deinit();
+    try w.writer.print("{{\"read_only\":false,\"name\":\"send_input\",\"host_op_id\":\"{s}\",\"outcome\":\"not_started\",\"child_id\":", .{host_op_id[0..]});
+    try std.json.Stringify.encodeJsonString(target_id, .{}, &w.writer);
+    try w.writer.writeAll(",\"status\":\"not_started\",\"is_error\":true,\"content\":");
+    try std.json.Stringify.encodeJsonString(clampUtf8Bytes(content, 8192), .{}, &w.writer);
+    try w.writer.writeByte('}');
+    return w.toOwnedSlice();
+}
+
+fn makeToolDispatchedMetaPayload(
+    alloc: std.mem.Allocator,
+    name: []const u8,
+    host_op_id: [32]u8,
+    args_json: []const u8,
+) ![]u8 {
+    var args_sha: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(args_json, &args_sha, .{});
+    const sha_hex = std.fmt.bytesToHex(args_sha, .lower);
+    var w: std.Io.Writer.Allocating = .init(alloc);
+    errdefer w.deinit();
+    try w.writer.writeAll("{\"name\":");
+    try std.json.Stringify.encodeJsonString(name, .{}, &w.writer);
+    try w.writer.print(",\"host_op_id\":\"{s}\",\"args_sha256\":\"{s}\"}}", .{ host_op_id[0..], sha_hex[0..] });
+    return w.toOwnedSlice();
+}
+
+fn makeToolCommittedWithOpPayload(
+    alloc: std.mem.Allocator,
+    read_only: bool,
+    name: []const u8,
+    args_summary: []const u8,
+    host_op_id: [32]u8,
+    not_started: bool,
+    is_error: bool,
+    content: []const u8,
+) ![]u8 {
+    var w: std.Io.Writer.Allocating = .init(alloc);
+    errdefer w.deinit();
+    try w.writer.print("{{\"read_only\":{},\"name\":", .{read_only});
+    try std.json.Stringify.encodeJsonString(name, .{}, &w.writer);
+    if (!store.isZeroHostOpId(host_op_id)) {
+        try w.writer.print(",\"host_op_id\":\"{s}\"", .{host_op_id[0..]});
+    }
+    if (not_started) {
+        try w.writer.writeAll(",\"outcome\":\"not_started\"");
+    }
+    if (args_summary.len > 0) {
+        try w.writer.writeAll(",\"args_summary\":");
+        try std.json.Stringify.encodeJsonString(args_summary, .{}, &w.writer);
+    }
+    try w.writer.print(",\"is_error\":{},\"content\":", .{is_error});
     try std.json.Stringify.encodeJsonString(clampUtf8Bytes(content, 8192), .{}, &w.writer);
     try w.writer.writeByte('}');
     return w.toOwnedSlice();
@@ -13492,16 +14518,54 @@ const SAMPLE_UPDATED_9_SECTION_RAW: []const u8 =
 
 // ──────────────── MCP Runtime Lifecycle, Gating, Dispatch & WAL Helpers ────────────────
 
+fn mcpSearchWantsRefresh(alloc: std.mem.Allocator, args_json: []const u8) bool {
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, args_json, .{ .ignore_unknown_fields = true }) catch return false;
+    defer parsed.deinit();
+    if (parsed.value != .object) return false;
+    if (parsed.value.object.get("refresh")) |rv| {
+        if (rv == .bool and rv.bool) return true;
+    }
+    return false;
+}
+
+fn resolveCallEffect(self: *const Session, alloc: std.mem.Allocator, tool_name: []const u8, effective_args: []const u8) tools.Effect {
+    if (std.mem.eql(u8, tool_name, "mcp_search")) {
+        return if (mcpSearchWantsRefresh(alloc, effective_args))
+            .{ .exclusive = false, .required_perm = .workspace_write }
+        else
+            .{ .exclusive = false, .required_perm = .safe_read };
+    }
+    if (std.mem.eql(u8, tool_name, "mcp_call")) {
+        return .{ .exclusive = true, .required_perm = .danger };
+    }
+    if (std.mem.eql(u8, tool_name, "wait_agent")) {
+        return .{ .exclusive = false, .required_perm = .safe_read };
+    }
+    return self.reg.effectOfCall(.{
+        .call_id = "",
+        .name = tool_name,
+        .args_json = effective_args,
+    });
+}
+
+fn isSharedReadOnlyChild(self: *const Session) bool {
+    return self.lineage != null and self.cfg.effective_sandbox_mode == .read_only;
+}
+
 fn isPureReadOnlyCall(alloc: std.mem.Allocator, tool_name: []const u8, args_json: []const u8) bool {
     if (isPureReadOnlyBuiltin(tool_name)) return true;
-    if (std.mem.eql(u8, tool_name, "mcp_search")) {
+    if (std.mem.eql(u8, tool_name, "job")) {
         const parsed = std.json.parseFromSlice(std.json.Value, alloc, args_json, .{ .ignore_unknown_fields = true }) catch return false;
         defer parsed.deinit();
         if (parsed.value != .object) return false;
-        if (parsed.value.object.get("refresh")) |rv| {
-            if (rv == .bool and rv.bool) return false;
-        }
-        return true;
+        const av = parsed.value.object.get("action") orelse return false;
+        if (av != .string) return false;
+        return std.mem.eql(u8, av.string, "list") or
+            std.mem.eql(u8, av.string, "wait") or
+            std.mem.eql(u8, av.string, "tail");
+    }
+    if (std.mem.eql(u8, tool_name, "mcp_search")) {
+        return !mcpSearchWantsRefresh(alloc, args_json);
     }
     return false;
 }
@@ -13624,6 +14688,9 @@ fn findFingerprintById(list: []const McpServerFingerprint, id: []const u8) ?McpS
 }
 
 fn reloadSessionMcpDelta(self: *Session, alloc: std.mem.Allocator) ![]u8 {
+    if (self.parent_session != null or self.hasActiveTreeWork() or self.hasPendingInteraction()) {
+        return error.SessionBusy;
+    }
     const enabled = getMcpEnabled(self);
 
     var old_fps: std.ArrayList(McpServerFingerprint) = .empty;
@@ -13637,8 +14704,12 @@ fn reloadSessionMcpDelta(self: *Session, alloc: std.mem.Allocator) ![]u8 {
         new_fps.deinit(alloc);
     }
 
-    self.mcp_mutex.lockUncancelable(self.io);
+    if (!self.mcp_mutex.tryLock()) return error.SessionBusy;
     defer self.mcp_mutex.unlock(self.io);
+    if (self.parent_session != null or self.hasActiveTreeWork() or self.hasPendingInteraction()) {
+        return error.SessionBusy;
+    }
+    _ = self.mcp_config_epoch.fetchAdd(1, .acq_rel);
 
     if (self.mcp) |old_mgr| {
         for (old_mgr.registry.servers.items) |*s| {
@@ -13972,6 +15043,18 @@ fn validateMcpCallPreDispatch(self: *Session, alloc: std.mem.Allocator, args_jso
                 );
             },
         }
+        if (cached) |cm| {
+            if (cm.findTool(parsed.tool)) |tmeta| {
+                var arg_val = try ext_mod.validateMcpToolArguments(alloc, tmeta.input_schema_json, parsed.arguments_json, .{});
+                defer arg_val.deinit(alloc);
+                if (!arg_val.valid) {
+                    return try alloc.print(
+                        "[MALFORMED_TOOL_CALL tool=\"mcp_call\"] Invalid arguments for '{s}.{s}': {s}",
+                        .{ parsed.server, parsed.tool, arg_val.reason },
+                    );
+                }
+            }
+        }
     }
 
     if (self.wal == null or self.wal_health == .halted_corrupt) {
@@ -13984,9 +15067,61 @@ fn validateMcpCallPreDispatch(self: *Session, alloc: std.mem.Allocator, args_jso
     return null;
 }
 
+const PinnedMcpCall = struct {
+    args_json: []const u8,
+    server_id: []const u8,
+    tool_name: []const u8,
+    schema_hash: []const u8,
+    config_epoch: u64,
+    identity: ext_mod.McpServerIdentity,
+    consumed: bool = false,
+};
+
+fn validateMcpSearchPreDispatch(self: *Session, alloc: std.mem.Allocator, args_json: []const u8) !?[]u8 {
+    if (!mcpSearchWantsRefresh(alloc, args_json)) return null;
+    if (isSharedReadOnlyChild(self)) {
+        return try alloc.dupe(
+            u8,
+            "[POLICY_DENIED code=SHARED_READONLY] mcp_search(refresh=true) cold MCP discovery is disabled in shared_readonly child sessions; use cache-only mcp_search.",
+        );
+    }
+    if (self.wal == null or self.wal_health == .halted_corrupt) {
+        return try alloc.dupe(
+            u8,
+            "[POLICY_DENIED code=WAL_REQUIRED] mcp_search(refresh=true) requires an active healthy WAL (disabled under --no-save).",
+        );
+    }
+    return null;
+}
+
+fn snapshotMcpCallIdentity(self: *Session, l2: std.mem.Allocator, args_json: []const u8) !?PinnedMcpCall {
+    var parsed = (try parseMcpCallArgsAlloc(l2, args_json)) orelse return null;
+    defer parsed.deinit(l2);
+
+    const cfg_epoch = self.mcp_config_epoch.load(.acquire);
+    self.mcp_mutex.lockUncancelable(self.io);
+    defer self.mcp_mutex.unlock(self.io);
+
+    const mgr = self.mcp orelse return null;
+    const srv_id = try l2.dupe(u8, parsed.server);
+    const tool_n = try l2.dupe(u8, parsed.tool);
+    const sh = try l2.dupe(u8, parsed.schema_hash);
+    const id_snap = try mgr.snapshotServerIdentity(self.io, l2, parsed.server);
+    return .{
+        .args_json = args_json,
+        .server_id = srv_id,
+        .tool_name = tool_n,
+        .schema_hash = sh,
+        .config_epoch = cfg_epoch,
+        .identity = id_snap,
+    };
+}
+
 const ExternalDispatchCtx = struct {
     session: *Session,
     l2: std.mem.Allocator,
+    pinned_mutex: std.Io.Mutex = .init,
+    pinned_calls: []PinnedMcpCall = &.{},
     saw_schema_drift: bool = false,
     drift_server_id: []const u8 = "",
     saw_list_changed: bool = false,
@@ -14061,6 +15196,14 @@ fn executeMcpSearchTool(
 
     var refresh_errors: std.ArrayList([]const u8) = .empty;
     if (do_refresh) {
+        if (isSharedReadOnlyChild(self)) {
+            out.append("[POLICY_DENIED code=SHARED_READONLY] mcp_search(refresh=true) cold MCP discovery is disabled in shared_readonly child sessions; use cache-only mcp_search.");
+            return .{ .status = .completed, .is_error = true };
+        }
+        if (self.wal == null or self.wal_health == .halted_corrupt) {
+            out.append("[POLICY_DENIED code=WAL_REQUIRED] mcp_search(refresh=true) requires an active healthy WAL (disabled under --no-save).");
+            return .{ .status = .completed, .is_error = true };
+        }
         if (server_filter) |sid| {
             var rres = mgr.refreshServerManifest(self.io, l2, sid, &self.interrupted) catch |err| {
                 const msg = try l2.print("[MCP_REFRESH_FAILED] Failed to refresh MCP server '{s}': {s}", .{ sid, @errorName(err) });
@@ -14144,6 +15287,39 @@ fn executeMcpCallTool(
     };
     defer parsed.deinit(l2);
 
+    var pinned_opt: ?PinnedMcpCall = null;
+    {
+        ctx.pinned_mutex.lockUncancelable(self.io);
+        defer ctx.pinned_mutex.unlock(self.io);
+        for (ctx.pinned_calls) |*pc| {
+            if (!pc.consumed and pc.args_json.ptr == args_json.ptr and pc.args_json.len == args_json.len) {
+                pc.consumed = true;
+                pinned_opt = pc.*;
+                break;
+            }
+        }
+        if (pinned_opt == null) {
+            for (ctx.pinned_calls) |*pc| {
+                if (!pc.consumed and std.mem.eql(u8, pc.args_json, args_json)) {
+                    pc.consumed = true;
+                    pinned_opt = pc.*;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (!getMcpEnabled(self)) {
+        out.append("[MCP_DISABLED] MCP is disabled (set mcp.enabled=true in trusted global config).");
+        return .{ .status = .completed, .is_error = true };
+    }
+    if (pinned_opt) |pinned| {
+        if (pinned.config_epoch != self.mcp_config_epoch.load(.acquire)) {
+            out.append("[MCP_CONFIG_CHANGED] MCP configuration changed since approval; invocation refused before dispatch.");
+            return .{ .status = .completed, .is_error = true };
+        }
+    }
+
     self.mcp_mutex.lockUncancelable(self.io);
     defer {
         updateMcpStatusSnapshotLocked(self, getMcpEnabled(self));
@@ -14154,16 +15330,38 @@ fn executeMcpCallTool(
         out.append("[MCP_UNAVAILABLE] Trusted MCP registry unavailable.");
         return .{ .status = .completed, .is_error = true };
     };
+    const srv_cfg = mgr.registry.findServer(parsed.server) orelse {
+        const msg = try l2.print("[MCP_SERVER_NOT_FOUND] MCP server '{s}' is not registered in trusted mcp.json.", .{parsed.server});
+        out.append(msg);
+        return .{ .status = .completed, .is_error = true };
+    };
+    if (!srv_cfg.enabled) {
+        const msg = try l2.print("[MCP_SERVER_DISABLED] MCP server '{s}' is disabled in trusted mcp.json.", .{parsed.server});
+        out.append(msg);
+        return .{ .status = .completed, .is_error = true };
+    }
 
-    var call_res = try mgr.callTool(
-        self.io,
-        l2,
-        parsed.server,
-        parsed.tool,
-        parsed.arguments_json,
-        parsed.schema_hash,
-        &self.interrupted,
-    );
+    var call_res = if (pinned_opt) |*pinned|
+        try mgr.callToolVerified(
+            self.io,
+            l2,
+            parsed.server,
+            parsed.tool,
+            parsed.arguments_json,
+            parsed.schema_hash,
+            &pinned.identity,
+            &self.interrupted,
+        )
+    else
+        try mgr.callTool(
+            self.io,
+            l2,
+            parsed.server,
+            parsed.tool,
+            parsed.arguments_json,
+            parsed.schema_hash,
+            &self.interrupted,
+        );
     defer call_res.deinit(l2);
 
     if (call_res.schema_mismatch) {
@@ -14235,12 +15433,16 @@ fn makeOutcomeUnknownPayload(
     alloc: std.mem.Allocator,
     name: []const u8,
     args_summary: []const u8,
+    host_op_id: [32]u8,
     content: []const u8,
 ) ![]u8 {
     var w: std.Io.Writer.Allocating = .init(alloc);
     errdefer w.deinit();
     try w.writer.writeAll("{\"outcome\":\"unknown\",\"read_only\":false,\"name\":");
     try std.json.Stringify.encodeJsonString(name, .{}, &w.writer);
+    if (!store.isZeroHostOpId(host_op_id)) {
+        try w.writer.print(",\"host_op_id\":\"{s}\"", .{host_op_id[0..]});
+    }
     if (args_summary.len > 0) {
         try w.writer.writeAll(",\"args_summary\":");
         try std.json.Stringify.encodeJsonString(args_summary, .{}, &w.writer);
@@ -14251,8 +15453,15 @@ fn makeOutcomeUnknownPayload(
     return w.toOwnedSlice();
 }
 
-fn recordLiveUnknownCall(self: *Session, turn_id: u64, step_idx: u32, call_id: []const u8) !void {
+fn recordLiveUnknownCall(
+    self: *Session,
+    turn_id: u64,
+    step_idx: u32,
+    call_id: []const u8,
+    host_op_id: [32]u8,
+) !void {
     const l0 = self.allocs.l0;
+    const has_explicit_op = !store.isZeroHostOpId(host_op_id);
     {
         self.history_mutex.lockUncancelable(self.io);
         defer self.history_mutex.unlock(self.io);
@@ -14266,21 +15475,27 @@ fn recordLiveUnknownCall(self: *Session, turn_id: u64, step_idx: u32, call_id: [
         if (!exists) {
             try self.unknown_calls.append(l0, try l0.dupe(u8, call_id));
         }
-    }
-    var meta_exists = false;
-    for (self.unknown_meta.items) |m| {
-        if (m.branch_generation == self.branch_generation and std.mem.eql(u8, m.call_id, call_id)) {
-            meta_exists = true;
-            break;
+        var meta_exists = false;
+        for (self.unknown_meta.items) |m| {
+            if (has_explicit_op) {
+                if (std.mem.eql(u8, &m.host_op_id, &host_op_id)) {
+                    meta_exists = true;
+                    break;
+                }
+            } else if (m.branch_generation == self.branch_generation and std.mem.eql(u8, m.call_id, call_id)) {
+                meta_exists = true;
+                break;
+            }
         }
-    }
-    if (!meta_exists) {
-        try self.unknown_meta.append(l0, .{
-            .branch_generation = self.branch_generation,
-            .turn_id = turn_id,
-            .step_idx = step_idx,
-            .call_id = try l0.dupe(u8, call_id),
-        });
+        if (!meta_exists) {
+            try self.unknown_meta.append(l0, .{
+                .branch_generation = self.branch_generation,
+                .turn_id = turn_id,
+                .step_idx = step_idx,
+                .call_id = try l0.dupe(u8, call_id),
+                .host_op_id = host_op_id,
+            });
+        }
     }
     if (self.lineage) |lin| {
         if (self.parent_session) |parent| {
@@ -14298,7 +15513,9 @@ fn recordLiveUnknownCall(self: *Session, turn_id: u64, step_idx: u32, call_id: [
             if (shared_ws) {
                 var already = false;
                 for (parent.child_workspace_unknown_calls.items) |wu| {
-                    if (std.mem.eql(u8, wu.child_session_id, lin.session_id) and std.mem.eql(u8, wu.call_id, call_id)) {
+                    if (std.mem.eql(u8, wu.child_session_id, lin.session_id) and
+                        (if (has_explicit_op) std.mem.eql(u8, &wu.host_op_id, &host_op_id) else std.mem.eql(u8, wu.call_id, call_id)))
+                    {
                         already = true;
                         break;
                     }
@@ -14314,6 +15531,7 @@ fn recordLiveUnknownCall(self: *Session, turn_id: u64, step_idx: u32, call_id: [
                         .child_session_id = cid_d,
                         .call_id = call_d,
                         .wal_path = wp_d,
+                        .host_op_id = host_op_id,
                         .branch_generation = self.branch_generation,
                         .turn_id = turn_id,
                         .step_idx = step_idx,
@@ -14533,7 +15751,7 @@ fn repairDescendantTreeBackfills(
             try repairDescendantTreeBackfills(io, l0, nc.child_wal_path, nc.nested_children);
         }
         if (nc.needs_child_interrupted_turn_end) {
-            appendInterruptedTurnEndToChildWal(io, l0, nc.child_wal_path, nc.child_turn_id, nc.child_steps) catch {};
+            try appendInterruptedTurnEndToChildWal(io, l0, nc.child_wal_path, nc.child_turn_id, nc.child_steps);
         }
         if (nc.needs_parent_not_started_backfill or nc.needs_parent_commit_backfill) {
             needs_parent_write = true;
@@ -14559,17 +15777,20 @@ fn repairDescendantTreeBackfills(
     }
 }
 
-fn appendWorkspaceUnknownCallsRecursive(
-    self: *Session,
+fn appendWorkspaceUnknownCallsToListRecursive(
+    l0: std.mem.Allocator,
+    list: *std.ArrayList(ChildWorkspaceUnknown),
+    count_atomic_opt: ?*std.atomic.Value(usize),
     children: []const store.ChildWalRecoveryReport,
 ) !void {
-    const l0 = self.allocs.l0;
     for (children) |cr| {
         if (cr.shared_workspace_fence) {
             for (cr.child_unknown_meta) |um| {
                 var dup = false;
-                for (self.child_workspace_unknown_calls.items) |wu| {
-                    if (std.mem.eql(u8, wu.child_session_id, cr.child_id) and std.mem.eql(u8, wu.call_id, um.call_id)) {
+                for (list.items) |wu| {
+                    if (std.mem.eql(u8, wu.child_session_id, cr.child_id) and
+                        (if (!store.isZeroHostOpId(um.host_op_id)) std.mem.eql(u8, &wu.host_op_id, &um.host_op_id) else std.mem.eql(u8, wu.call_id, um.call_id)))
+                    {
                         dup = true;
                         break;
                     }
@@ -14581,22 +15802,259 @@ fn appendWorkspaceUnknownCallsRecursive(
                     errdefer l0.free(w_call);
                     const w_path = try l0.dupe(u8, cr.child_wal_path);
                     errdefer l0.free(w_path);
-                    try self.child_workspace_unknown_calls.append(l0, .{
+                    try list.append(l0, .{
                         .child_session_id = w_cid,
                         .call_id = w_call,
                         .wal_path = w_path,
+                        .host_op_id = um.host_op_id,
                         .branch_generation = um.branch_generation,
                         .turn_id = um.turn_id,
                         .step_idx = um.step_idx,
                     });
-                    self.child_workspace_unknown_count.store(self.child_workspace_unknown_calls.items.len, .release);
+                    if (count_atomic_opt) |ca| ca.store(list.items.len, .release);
                 }
             }
         }
         if (cr.nested_children.len > 0) {
-            try appendWorkspaceUnknownCallsRecursive(self, cr.nested_children);
+            try appendWorkspaceUnknownCallsToListRecursive(l0, list, count_atomic_opt, cr.nested_children);
         }
     }
+}
+
+const StagedTreeChildren = struct {
+    children: std.ArrayList(ChildRecord) = .empty,
+    pending_completions: std.ArrayList(ChildCompletion) = .empty,
+    seen_completion_keys: std.StringHashMapUnmanaged(void) = .empty,
+    ws_unknowns: std.ArrayList(ChildWorkspaceUnknown) = .empty,
+
+    fn deinit(self: *StagedTreeChildren, l0: std.mem.Allocator) void {
+        for (self.children.items) |*cr| cr.deinit(l0);
+        self.children.deinit(l0);
+        for (self.pending_completions.items) |*pc| pc.deinit(l0);
+        self.pending_completions.deinit(l0);
+        var it = self.seen_completion_keys.iterator();
+        while (it.next()) |e| l0.free(e.key_ptr.*);
+        self.seen_completion_keys.deinit(l0);
+        for (self.ws_unknowns.items) |*wu| wu.deinit(l0);
+        self.ws_unknowns.deinit(l0);
+        self.* = .{};
+    }
+};
+
+const PrePublicationTreeRecovery = struct {
+    wal_health: store.WalHealth,
+    staged: StagedWalHydration = .{},
+    tree_children: StagedTreeChildren = .{},
+
+    fn deinit(self: *PrePublicationTreeRecovery, l0: std.mem.Allocator) void {
+        self.staged.deinit(l0);
+        self.tree_children.deinit(l0);
+    }
+};
+
+fn buildStagedTreeChildren(
+    l0: std.mem.Allocator,
+    parent_sid: []const u8,
+    active_tree: *const store.SessionTreeVerifiedReplay,
+) !StagedTreeChildren {
+    var out: StagedTreeChildren = .{};
+    errdefer out.deinit(l0);
+
+    const active_parent_gen = active_tree.parent.summary.branch_generation;
+    const empty_ref: store.OwnedPayloadRef = .{};
+    for (active_tree.children) |cr| {
+        const sub_st = recoveryStatusToSubagentStatus(cr.child_status);
+        const iso: ext_mod.AgentIsolation = if (std.mem.eql(u8, cr.isolation, "worktree")) .worktree else .shared_readonly;
+        const sum_src: []const u8 = if (cr.verified_report_json.len > 0)
+            clampUtf8Bytes(cr.verified_report_json, 512)
+        else if (cr.child_status == .not_started)
+            "not_started"
+        else if (cr.child_status == .needs_reconciliation)
+            "needs_reconciliation"
+        else if (cr.child_status == .interrupted)
+            "interrupted"
+        else
+            "";
+
+        var owns_child_strings = true;
+        const cid_d = try l0.dupe(u8, cr.child_id);
+        errdefer if (owns_child_strings) l0.free(cid_d);
+        const pid_d = try l0.dupe(u8, parent_sid);
+        errdefer if (owns_child_strings) l0.free(pid_d);
+        const role_d = try l0.dupe(u8, if (cr.role.len > 0) cr.role else "explore");
+        errdefer if (owns_child_strings) l0.free(role_d);
+        const obj_d = try l0.dupe(u8, cr.objective);
+        errdefer if (owns_child_strings) l0.free(obj_d);
+        const call_d: []u8 = if (cr.call_id.len > 0) try l0.dupe(u8, cr.call_id) else &.{};
+        errdefer if (owns_child_strings and call_d.len > 0) l0.free(call_d);
+        const wp_d: []u8 = if (cr.child_wal_path.len > 0) try l0.dupe(u8, cr.child_wal_path) else &.{};
+        errdefer if (owns_child_strings and wp_d.len > 0) l0.free(wp_d);
+        const sum_d: []u8 = if (sum_src.len > 0) try l0.dupe(u8, sum_src) else &.{};
+        errdefer if (owns_child_strings and sum_d.len > 0) l0.free(sum_d);
+
+        try out.children.append(l0, .{
+            .child_session_id = cid_d,
+            .parent_session_id = pid_d,
+            .role = role_d,
+            .objective = obj_d,
+            .call_id = call_d,
+            .host_op_id = cr.host_op_id,
+            .wal_path = wp_d,
+            .isolation = iso,
+            .background = cr.parent_is_background_receipt,
+            .parent_turn_id = cr.parent_turn_id,
+            .parent_branch_generation = cr.parent_branch_generation,
+            .status = sub_st,
+            .steps = cr.child_steps,
+            .summary = sum_d,
+            .session = null,
+        });
+        owns_child_strings = false;
+
+        if ((cr.parent_is_background_receipt or cr.parent_has_committed) and cr.parent_branch_generation == active_parent_gen) {
+            for (cr.unconsumed_bg_completions) |bg| {
+                const dedup_key = try l0.print("{s}:{d}:{d}", .{ cr.child_id, bg.child_generation, bg.child_turn_id });
+                var owns_dedup_key = true;
+                errdefer if (owns_dedup_key) l0.free(dedup_key);
+                if (out.seen_completion_keys.contains(dedup_key)) {
+                    owns_dedup_key = false;
+                    l0.free(dedup_key);
+                } else {
+                    try out.seen_completion_keys.put(l0, dedup_key, {});
+                    owns_dedup_key = false;
+                    const rec_err: []const u8 = if (bg.child_status == .needs_reconciliation)
+                        "needs_reconciliation"
+                    else if (bg.child_status == .not_started)
+                        "not_started"
+                    else if (bg.child_status == .interrupted)
+                        "crash_recovery_safe_boundary"
+                    else
+                        "";
+                    try appendPendingCompletion(l0, &out.pending_completions, .{
+                        .child_session_id = cr.child_id,
+                        .child_generation = bg.child_generation,
+                        .child_turn_id = bg.child_turn_id,
+                        .parent_branch_generation = cr.parent_branch_generation,
+                        .host_op_id = cr.host_op_id,
+                        .role = if (cr.role.len > 0) cr.role else "explore",
+                        .status = recoveryStatusToTurnEndStatus(bg.child_status),
+                        .err_msg = rec_err,
+                        .report_json = if (bg.verified_report_json.len > 0) bg.verified_report_json else "{}",
+                        .report_ref = if (bg.verified_report_ref) |*rr| rr else &empty_ref,
+                        .steps = bg.child_steps,
+                        .tokens = 0,
+                        .elapsed_ms = 0,
+                    });
+                }
+            }
+        }
+    }
+    try appendWorkspaceUnknownCallsToListRecursive(l0, &out.ws_unknowns, null, active_tree.children);
+    return out;
+}
+
+fn commitStagedTreeChildren(self: *Session, staged_tc: *StagedTreeChildren) void {
+    self.mailbox_mutex.lockUncancelable(self.io);
+    defer self.mailbox_mutex.unlock(self.io);
+    std.mem.swap(std.ArrayList(ChildRecord), &self.children, &staged_tc.children);
+    std.mem.swap(std.ArrayList(ChildCompletion), &self.pending_completions, &staged_tc.pending_completions);
+    std.mem.swap(std.StringHashMapUnmanaged(void), &self.seen_completion_keys, &staged_tc.seen_completion_keys);
+    std.mem.swap(std.ArrayList(ChildWorkspaceUnknown), &self.child_workspace_unknown_calls, &staged_tc.ws_unknowns);
+    self.child_workspace_unknown_count.store(self.child_workspace_unknown_calls.items.len, .release);
+    if (self.pending_completions.items.len > 0) {
+        self.mailbox_cond.broadcast(self.io);
+    }
+}
+
+fn preparePrePublicationTreeRecovery(
+    self: *Session,
+    blobs: *const store.BlobStore,
+    wal_path: []const u8,
+    dest_wal: *store.WalWriter,
+    tree: *const store.SessionTreeVerifiedReplay,
+) !PrePublicationTreeRecovery {
+    const l0 = self.allocs.l0;
+    if (tree.parent.health == .halted_corrupt) return error.WalCorrupt;
+
+    var staged = try stageWalHydrationFromRecordsWithBlobs(self, tree.parent.records, tree.parent.unknown_meta, blobs);
+    errdefer staged.deinit(l0);
+
+    if (tree.parent.summary.last_seq + 1 > dest_wal.next_seq) {
+        dest_wal.next_seq = tree.parent.summary.last_seq + 1;
+    }
+
+    var any_child_repair = false;
+    for (tree.children) |*cr| {
+        if (cr.nested_children.len > 0) {
+            try repairDescendantTreeBackfills(self.io, l0, cr.child_wal_path, cr.nested_children);
+            any_child_repair = true;
+        }
+        if (cr.needs_child_interrupted_turn_end) {
+            try appendInterruptedTurnEndToChildWal(self.io, l0, cr.child_wal_path, cr.child_turn_id, cr.child_steps);
+            any_child_repair = true;
+        }
+    }
+
+    var after_child_tree_opt: ?store.SessionTreeVerifiedReplay = if (any_child_repair)
+        try store.WalReader.init(wal_path).replaySessionTreeVerified(self.io, l0, blobs, .{ .repair_torn_tail = false })
+    else
+        null;
+    defer if (after_child_tree_opt) |*ct| ct.deinit(l0);
+    const pre_parent_tree: *const store.SessionTreeVerifiedReplay = if (after_child_tree_opt) |*ct| ct else tree;
+
+    var any_parent_backfill = false;
+    for (pre_parent_tree.children) |*cr| {
+        if (try appendParentBackfillRecordsToWal(self.io, l0, dest_wal, cr)) {
+            any_parent_backfill = true;
+        }
+    }
+
+    var reloaded_tree_opt: ?store.SessionTreeVerifiedReplay = if (any_parent_backfill)
+        try store.WalReader.init(wal_path).replaySessionTreeVerified(self.io, l0, blobs, .{ .repair_torn_tail = false })
+    else
+        null;
+    defer if (reloaded_tree_opt) |*rt| rt.deinit(l0);
+
+    const active_tree: *const store.SessionTreeVerifiedReplay = if (reloaded_tree_opt) |*rt| rt else pre_parent_tree;
+    if (active_tree.parent.health == .halted_corrupt) return error.WalCorrupt;
+
+    if (any_parent_backfill) {
+        const next_staged = try stageWalHydrationFromRecordsWithBlobs(self, active_tree.parent.records, active_tree.parent.unknown_meta, blobs);
+        staged.deinit(l0);
+        staged = next_staged;
+        if (staged.last_seq + 1 > dest_wal.next_seq) {
+            dest_wal.next_seq = staged.last_seq + 1;
+        }
+    }
+
+    const parent_sid: []const u8 = if (self.lineage) |lin|
+        lin.session_id
+    else if (self.root_session_id_owned.len > 0)
+        self.root_session_id_owned
+    else if (wal_path.len > 0) blk: {
+        const base = std.fs.path.basename(wal_path);
+        break :blk if (std.mem.endsWith(u8, base, ".wal")) base[0 .. base.len - ".wal".len] else base;
+    } else self.sessionId();
+    var tree_children = try buildStagedTreeChildren(l0, parent_sid, active_tree);
+    errdefer tree_children.deinit(l0);
+
+    return .{
+        .wal_health = active_tree.parent.health,
+        .staged = staged,
+        .tree_children = tree_children,
+    };
+}
+
+fn appendWorkspaceUnknownCallsRecursive(
+    self: *Session,
+    children: []const store.ChildWalRecoveryReport,
+) !void {
+    try appendWorkspaceUnknownCallsToListRecursive(
+        self.allocs.l0,
+        &self.child_workspace_unknown_calls,
+        &self.child_workspace_unknown_count,
+        children,
+    );
 }
 
 fn applySessionTreeJointRecoveryFromTree(
@@ -14617,13 +16075,12 @@ fn applySessionTreeJointRecoveryFromTree(
     var any_child_repair = false;
     for (tree.children) |*cr| {
         if (cr.nested_children.len > 0) {
-            repairDescendantTreeBackfills(self.io, l0, cr.child_wal_path, cr.nested_children) catch {};
+            try repairDescendantTreeBackfills(self.io, l0, cr.child_wal_path, cr.nested_children);
             any_child_repair = true;
         }
         if (cr.needs_child_interrupted_turn_end) {
-            if (appendInterruptedTurnEndToChildWal(self.io, l0, cr.child_wal_path, cr.child_turn_id, cr.child_steps)) |_| {
-                any_child_repair = true;
-            } else |_| {}
+            try appendInterruptedTurnEndToChildWal(self.io, l0, cr.child_wal_path, cr.child_turn_id, cr.child_steps);
+            any_child_repair = true;
         }
     }
 
@@ -14724,6 +16181,7 @@ fn applySessionTreeJointRecoveryFromTree(
                 .wal_path = wp_d,
                 .isolation = iso,
                 .background = cr.parent_is_background_receipt,
+                .parent_turn_id = cr.parent_turn_id,
                 .parent_branch_generation = cr.parent_branch_generation,
                 .status = sub_st,
                 .steps = cr.child_steps,
@@ -14786,17 +16244,24 @@ fn findChildWalPathInTree(children: []const store.ChildWalRecoveryReport, csid: 
     return null;
 }
 
-fn reconcileChildUnknownCallImpl(
+fn reconcileChildUnknownCallWithOpIdImpl(
     self: *Session,
     child_session_id_opt: ?[]const u8,
+    host_op_id_opt: ?[32]u8,
     call_id: []const u8,
     resolution_note: []const u8,
 ) anyerror!bool {
     const l0 = self.allocs.l0;
+    const explicit_op: ?[32]u8 = if (host_op_id_opt) |hop|
+        (if (!store.isZeroHostOpId(hop)) hop else null)
+    else
+        null;
 
-    var match_idx: ?usize = null;
+    var found_match = false;
     var match_cid: []u8 = &.{};
     var match_wal: []u8 = &.{};
+    var match_call_id: []u8 = &.{};
+    var match_hop: [32]u8 = explicit_op orelse @splat('0');
     var match_bg: u32 = 0;
     var match_turn: u64 = 1;
     var match_step: u32 = 0;
@@ -14804,28 +16269,44 @@ fn reconcileChildUnknownCallImpl(
     {
         self.mailbox_mutex.lockUncancelable(self.io);
         defer self.mailbox_mutex.unlock(self.io);
-        for (self.child_workspace_unknown_calls.items, 0..) |wu, idx| {
+        var match_count: usize = 0;
+        var picked: ?ChildWorkspaceUnknown = null;
+        for (self.child_workspace_unknown_calls.items) |wu| {
             if (child_session_id_opt) |csid| {
                 if (csid.len > 0 and !std.mem.eql(u8, wu.child_session_id, csid)) continue;
             }
-            if (std.mem.eql(u8, wu.call_id, call_id)) {
-                match_idx = idx;
-                match_cid = try l0.dupe(u8, wu.child_session_id);
-                errdefer l0.free(match_cid);
-                match_wal = try l0.dupe(u8, wu.wal_path);
-                match_bg = wu.branch_generation;
-                match_turn = wu.turn_id;
-                match_step = wu.step_idx;
-                break;
+            const is_match = if (explicit_op) |hop|
+                (std.mem.eql(u8, &wu.host_op_id, &hop) and (call_id.len == 0 or std.mem.eql(u8, wu.call_id, call_id)))
+            else
+                std.mem.eql(u8, wu.call_id, call_id);
+            if (is_match) {
+                match_count += 1;
+                if (explicit_op == null and match_count > 1) return error.AmbiguousReconciliation;
+                if (picked == null) picked = wu;
             }
+        }
+        if (picked) |wu| {
+            found_match = true;
+            match_cid = try l0.dupe(u8, wu.child_session_id);
+            errdefer l0.free(match_cid);
+            match_wal = try l0.dupe(u8, wu.wal_path);
+            errdefer l0.free(match_wal);
+            match_call_id = try l0.dupe(u8, wu.call_id);
+            match_hop = wu.host_op_id;
+            match_bg = wu.branch_generation;
+            match_turn = wu.turn_id;
+            match_step = wu.step_idx;
         }
     }
     defer {
         if (match_cid.len > 0) l0.free(match_cid);
         if (match_wal.len > 0) l0.free(match_wal);
+        if (match_call_id.len > 0) l0.free(match_call_id);
     }
 
-    if (match_idx == null) {
+    const eff_call_id: []const u8 = if (match_call_id.len > 0) match_call_id else call_id;
+
+    if (!found_match) {
         if (child_session_id_opt) |csid| {
             if (csid.len > 0) {
                 if (!isSafeSessionIdBasename(csid)) return false;
@@ -14834,7 +16315,7 @@ fn reconcileChildUnknownCallImpl(
                     var child_still_has = true;
                     {
                         defer self.releaseTreeSessionLease(entry);
-                        live_ok = try entry.session.reconcileUnknownCall(call_id, resolution_note);
+                        live_ok = try entry.session.reconcileUnknownCallWithOpId(host_op_id_opt, call_id, resolution_note);
                         child_still_has = entry.session.hasUnknownCalls();
                     }
                     if (!live_ok) return false;
@@ -14936,12 +16417,15 @@ fn reconcileChildUnknownCallImpl(
     var live_reconciled = false;
     var offline_reconciled = false;
     var offline_remaining_unknowns: usize = 0;
-    if (match_idx != null) {
+    if (found_match) {
         if (self.acquireTreeSessionLease(match_cid)) |entry| {
             defer self.releaseTreeSessionLease(entry);
-            live_reconciled = try entry.session.reconcileUnknownCall(call_id, resolution_note);
+            live_reconciled = try entry.session.reconcileUnknownCallWithOpId(host_op_id_opt, eff_call_id, resolution_note);
         }
     }
+    var resolved_call_id_dup: []u8 = &.{};
+    defer if (resolved_call_id_dup.len > 0) l0.free(resolved_call_id_dup);
+    var resolved_hop: [32]u8 = match_hop;
     if (!live_reconciled and match_wal.len > 0) {
         const lock_path = try l0.print("{s}.lock", .{match_wal});
         defer l0.free(lock_path);
@@ -14953,31 +16437,49 @@ fn reconcileChildUnknownCallImpl(
         defer c_replay.deinit(l0);
         if (c_replay.health == .halted_corrupt) return error.WalCorrupt;
 
-        var found_in_wal = (match_idx != null);
         var eff_bg = match_bg;
         var eff_turn = match_turn;
         var eff_step = match_step;
-        for (c_replay.summary.unknown_calls) |uc| {
-            if (std.mem.eql(u8, uc, call_id)) {
-                found_in_wal = true;
-                break;
-            }
-        }
-        if (!found_in_wal) return false;
+        var eff_call_wal: []const u8 = eff_call_id;
 
-        for (c_replay.unknown_meta) |um| {
-            if (std.mem.eql(u8, um.call_id, call_id)) {
+        switch (store.matchPendingDispatch(c_replay.unknown_meta, explicit_op, eff_call_id)) {
+            .ambiguous => return error.AmbiguousReconciliation,
+            .matched => |midx| {
+                const um = c_replay.unknown_meta[midx];
                 eff_bg = um.branch_generation;
                 eff_turn = um.turn_id;
                 eff_step = um.step_idx;
-                break;
-            }
+                resolved_hop = um.host_op_id;
+                resolved_call_id_dup = try l0.dupe(u8, um.call_id);
+                eff_call_wal = resolved_call_id_dup;
+            },
+            .not_found => {
+                var found_legacy = false;
+                if (explicit_op == null) {
+                    for (c_replay.summary.unknown_calls) |uc| {
+                        if (std.mem.eql(u8, uc, eff_call_id)) {
+                            found_legacy = true;
+                            break;
+                        }
+                    }
+                }
+                if (!found_legacy and !found_match) return false;
+            },
         }
-        offline_remaining_unknowns = if (c_replay.summary.unknown_calls.len > 0) c_replay.summary.unknown_calls.len - 1 else 0;
+        offline_remaining_unknowns = if (c_replay.unknown_meta.len > 0)
+            c_replay.unknown_meta.len - 1
+        else if (c_replay.summary.unknown_calls.len > 0)
+            c_replay.summary.unknown_calls.len - 1
+        else
+            0;
 
         var payload_w: std.Io.Writer.Allocating = .init(l0);
         defer payload_w.deinit();
-        try payload_w.writer.writeAll("{\"reconciled\":true,\"note\":");
+        try payload_w.writer.writeAll("{\"reconciled\":true");
+        if (!store.isZeroHostOpId(resolved_hop)) {
+            try payload_w.writer.print(",\"host_op_id\":\"{s}\"", .{&resolved_hop});
+        }
+        try payload_w.writer.writeAll(",\"note\":");
         try std.json.Stringify.encodeJsonString(resolution_note, .{}, &payload_w.writer);
         try payload_w.writer.writeByte('}');
 
@@ -14985,13 +16487,15 @@ fn reconcileChildUnknownCallImpl(
         defer cw.deinit(self.io);
         cw.next_seq = c_replay.summary.last_seq + 1;
         _ = try cw.appendBatchFsync(self.io, l0, &.{.{
+            .schema_ver = 2,
             .seq = 0,
             .branch_generation = eff_bg,
             .kind = .tool_committed,
             .turn_id = eff_turn,
             .step_idx = eff_step,
             .attempt_id = 0,
-            .call_id = call_id,
+            .call_id = eff_call_wal,
+            .host_op_id = resolved_hop,
             .payload_json = payload_w.written(),
         }});
         offline_reconciled = true;
@@ -15023,7 +16527,13 @@ fn reconcileChildUnknownCallImpl(
         var wi: usize = 0;
         while (wi < self.child_workspace_unknown_calls.items.len) {
             const wu = self.child_workspace_unknown_calls.items[wi];
-            if (std.mem.eql(u8, wu.child_session_id, match_cid) and std.mem.eql(u8, wu.call_id, call_id)) {
+            const id_matches = if (explicit_op) |hop|
+                std.mem.eql(u8, &wu.host_op_id, &hop)
+            else if (!store.isZeroHostOpId(resolved_hop))
+                std.mem.eql(u8, &wu.host_op_id, &resolved_hop)
+            else
+                std.mem.eql(u8, wu.call_id, if (resolved_call_id_dup.len > 0) resolved_call_id_dup else eff_call_id);
+            if (std.mem.eql(u8, wu.child_session_id, match_cid) and id_matches) {
                 var removed = self.child_workspace_unknown_calls.orderedRemove(wi);
                 removed.deinit(l0);
             } else {
@@ -15115,9 +16625,9 @@ fn cancelChildSessionImpl(self: *Session, session_id: []const u8) Session.ChildC
     if (mgr) |m| {
         if (m.acquireLease(session_id)) |entry| {
             defer m.releaseLease(entry);
-            const active = entry.session.isTurnActive();
-            cancelActiveChildren(entry.session);
-            if (active) {
+            const has_work = entry.session.hasCancellableWork();
+            cancelActiveChildrenScoped(entry.session, .whole_tree);
+            if (has_work) {
                 _ = m.cancelSession(session_id);
                 return .interrupted;
             }
@@ -15219,9 +16729,14 @@ test "Session create computes deterministic dual-layer L0 prefix, SHA256 lock de
 
     const wal_path = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "agent.wal" });
     defer gpa.free(wal_path);
+    try tmp.dir.createDir(io, "proj", .default_dir);
+    const proj_rel = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "proj/" });
+    defer gpa.free(proj_rel);
+    const proj_real = try std.Io.Dir.cwd().realPathFileAlloc(io, proj_rel, gpa);
+    defer gpa.free(proj_real);
 
     const allocs = mem_mod.Allocators.init(gpa);
-    var ext = try ext_mod.ExtManager.load(gpa, io, "/tmp/proj/", .{});
+    var ext = try ext_mod.ExtManager.load(gpa, io, proj_rel, .{});
     defer ext.deinit();
     try ext.skills.append(gpa, .{
         .name = try gpa.dupe(u8, "z-skill"),
@@ -15250,7 +16765,9 @@ test "Session create computes deterministic dual-layer L0 prefix, SHA256 lock de
     try std.testing.expect(std.mem.indexOf(u8, prompt, "<project_context>") != null);
     try std.testing.expect(std.mem.indexOf(u8, prompt, "<skills>") != null);
     try std.testing.expect(std.mem.indexOf(u8, prompt, "<environment>") != null);
-    try std.testing.expect(std.mem.indexOf(u8, prompt, "cwd=/tmp/proj\n") != null);
+    const expected_cwd_line = try gpa.print("cwd={s}\n", .{proj_real});
+    defer gpa.free(expected_cwd_line);
+    try std.testing.expect(std.mem.indexOf(u8, prompt, expected_cwd_line) != null);
     try std.testing.expect(std.mem.indexOf(u8, prompt, "<memory_index>") != null);
 
     // Skills must be sorted alphabetically (a-skill before z-skill)
@@ -16643,7 +18160,7 @@ test "permission_mode x sandbox.enforcement matrix, fail-closed SandboxUnavailab
         try std.testing.expect(p == .decision);
         try std.testing.expectEqual(PermissionOutcome.escalate, p.decision.outcome);
         try std.testing.expect(p.decision.fallback_unsandboxed_on_approve);
-        const grant = buildExecutionGrant(sess, "call_fallback", p.decision);
+        const grant = buildExecutionGrant(sess, generateHostOpIdHex(io), "call_fallback", "{\"command\":\"echo hi\"}", p.decision);
         try std.testing.expectEqual(tools.SandboxEnforcement.off, grant.enforcement);
         try std.testing.expect(grant.matches("call_fallback", "echo hi"));
         try std.testing.expect(!grant.matches("call_other", "echo hi"));
@@ -16779,7 +18296,6 @@ const MockLoopServer = struct {
     io: std.Io,
     gpa: std.mem.Allocator,
     server: std.Io.net.Server,
-    base_dir: []const u8,
     mode: enum { identical_loop, progressing_20_steps },
     seen_warning: bool = false,
 
@@ -16818,17 +18334,17 @@ const MockLoopServer = struct {
 
             const sse = switch (self.mode) {
                 .identical_loop => try self.gpa.print(
-                    "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"call_{d}\",\"function\":{{\"name\":\"read\",\"arguments\":\"{{\\\"path\\\":\\\"{s}/same.txt\\\"}}\"}}}}]}}}}]}}\n\n" ++
+                    "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"call_{d}\",\"function\":{{\"name\":\"read\",\"arguments\":\"{{\\\"path\\\":\\\"same.txt\\\"}}\"}}}}]}}}}]}}\n\n" ++
                         "data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}]}}\n\n" ++
                         "data: [DONE]\n\n",
-                    .{ req_idx, self.base_dir },
+                    .{req_idx},
                 ),
                 .progressing_20_steps => if (req_idx < 20)
                     try self.gpa.print(
-                        "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"call_{d}\",\"function\":{{\"name\":\"read\",\"arguments\":\"{{\\\"path\\\":\\\"{s}/f_{d}.txt\\\"}}\"}}}}]}}}}]}}\n\n" ++
+                        "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"call_{d}\",\"function\":{{\"name\":\"read\",\"arguments\":\"{{\\\"path\\\":\\\"f_{d}.txt\\\"}}\"}}}}]}}}}]}}\n\n" ++
                             "data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}]}}\n\n" ++
                             "data: [DONE]\n\n",
-                        .{ req_idx, self.base_dir, req_idx },
+                        .{ req_idx, req_idx },
                     )
                 else
                     try self.gpa.dupe(
@@ -16873,7 +18389,7 @@ test "doom-loop detection warns on 3x repeat and aborts on 5x, while >16 progres
         const endpoint = try gpa.print("http://127.0.0.1:{d}/v1", .{server.socket.address.getPort()});
         defer gpa.free(endpoint);
 
-        var mock: MockLoopServer = .{ .io = io, .gpa = gpa, .server = server, .base_dir = tmp_path, .mode = .identical_loop };
+        var mock: MockLoopServer = .{ .io = io, .gpa = gpa, .server = server, .mode = .identical_loop };
         var group: std.Io.Group = .init;
         try group.concurrent(io, MockLoopServer.serveTask, .{&mock});
 
@@ -16911,7 +18427,7 @@ test "doom-loop detection warns on 3x repeat and aborts on 5x, while >16 progres
         const endpoint = try gpa.print("http://127.0.0.1:{d}/v1", .{server.socket.address.getPort()});
         defer gpa.free(endpoint);
 
-        var mock: MockLoopServer = .{ .io = io, .gpa = gpa, .server = server, .base_dir = tmp_path, .mode = .progressing_20_steps };
+        var mock: MockLoopServer = .{ .io = io, .gpa = gpa, .server = server, .mode = .progressing_20_steps };
         var group: std.Io.Group = .init;
         try group.concurrent(io, MockLoopServer.serveTask, .{&mock});
 
@@ -18606,11 +20122,37 @@ test "one-shot ExecutionGrant isolation: escalated bash never widens session or 
         .{ .index = 1, .id = "call_locked", .name = "bash", .args = buf1 },
     };
 
+    const EscalationResponder = struct {
+        fn run(s: *Session, alloc: std.mem.Allocator, out_ok: *bool) void {
+            var aid1: u64 = 0;
+            var tries: usize = 0;
+            while (tries < 500) : (tries += 1) {
+                if (s.getPendingApprovalSnapshot(alloc) catch null) |snap_val| {
+                    var snap = snap_val;
+                    defer snap.deinit(alloc);
+                    if (!snap.is_escalation) return;
+                    aid1 = snap.approval_id;
+                    break;
+                }
+                s.io.sleep(.fromMilliseconds(2), .awake) catch return;
+            }
+            if (aid1 == 0) return;
+            // D-1: escalated allow_session MUST be rejected server-side while keeping pending intact!
+            const sess_res = s.resolveApproval(aid1, .approved_session, "");
+            if (sess_res != error.InvalidDecision) return;
+            // Pending approval still intact -> allow_once succeeds!
+            const once_res = s.resolveApproval(aid1, .approved_once, "") catch return;
+            out_ok.* = once_res;
+        }
+    };
+
+    var esc_ok = false;
     var group: std.Io.Group = .init;
-    try group.concurrent(io, testApproveNextPending, .{ sess, .approved_session });
+    try group.concurrent(io, EscalationResponder.run, .{ sess, gpa, &esc_ok });
     var emitted_done = false;
     const outcome = try executeToolBatch(sess, l2, 1, 0, 1, "{}", &calls, &emitted_done);
     try group.await(io);
+    try std.testing.expect(esc_ok);
 
     try std.testing.expect(!outcome.step_outcomes[0].is_error);
     try std.testing.expect(outcome.step_outcomes[1].is_error);
@@ -18618,6 +20160,18 @@ test "one-shot ExecutionGrant isolation: escalated bash never widens session or 
     defer gpa.free(ok_data);
     try std.testing.expectEqualStrings("ONE_SHOT", ok_data);
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, a_leak, .{}));
+
+    // Second identical escalated call MUST re-prompt (proving allow_session neither executed nor cached)
+    try tmp.dir.deleteFile(io, "outside_a/ok.txt");
+    var re_calls = [_]CollectedCall{
+        .{ .index = 0, .id = "call_grant_2", .name = "bash", .args = buf0 },
+    };
+    var g2: std.Io.Group = .init;
+    try g2.concurrent(io, testApproveNextPending, .{ sess, .approved_once });
+    var emitted_done2 = false;
+    const outcome2 = try executeToolBatch(sess, l2, 2, 0, 1, "{}", &re_calls, &emitted_done2);
+    try g2.await(io);
+    try std.testing.expect(!outcome2.step_outcomes[0].is_error);
 
     // Session config & session_allowed_tools MUST remain completely untouched!
     try std.testing.expectEqual(ext_mod.SandboxMode.workspace_write, ext.config.sandbox);
@@ -23356,4 +24910,2005 @@ test "PR4: Git worktree isolation prepare/cleanup hooks, dirty preservation, and
         try p3_mgr.startEntryRunner(entry3);
     }
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, sw_wt_path, .{}));
+}
+
+test "BUG-01: canonical single workspace identity fails closed on invalid cfg.cwd and binds prompt, jobs, and restore paths" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "real_ws/sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "real_ws/note.txt", .data = "ws-ok" });
+    const ws_rel = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "real_ws", "sub", ".." });
+    defer gpa.free(ws_rel);
+    const ws_real = try std.Io.Dir.cwd().realPathFileAlloc(io, ws_rel, gpa);
+    defer gpa.free(ws_real);
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, ".", .{});
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    // 1. Explicit nonexistent cfg.cwd fails closed with InvalidWorkspaceRoot
+    try std.testing.expectError(error.InvalidWorkspaceRoot, Session.create(&allocs, io, .{
+        .cwd = "/nonexistent/zbit_invalid_ws_root_bug01",
+    }, &ext, &reg));
+
+    // 2. Relative/unnormalized cfg.cwd canonicalizes before L0 prompt and binds jobs & restore paths
+    const sess = try Session.create(&allocs, io, .{
+        .cwd = ws_rel,
+        .project_context = "ws rule",
+        .memory_index = "ws mem",
+    }, &ext, &reg);
+    defer sess.deinit();
+
+    try std.testing.expectEqualStrings(ws_real, sess.effectiveCwd());
+    try std.testing.expectEqualStrings(ws_real, sess.toolBaseCwd());
+    try std.testing.expectEqualStrings(ws_real, sess.cfg.cwd.?);
+    try std.testing.expectEqualStrings(ws_real, sess.jobs.workspace_root.?);
+    const expected_env_cwd = try gpa.print("cwd={s}\n", .{ws_real});
+    defer gpa.free(expected_env_cwd);
+    try std.testing.expect(std.mem.indexOf(u8, sess.dumpSystemPrompt(), expected_env_cwd) != null);
+
+    // readRestoreFile resolves relative paths against canonical session_cwd
+    const read_back = try readRestoreFile(io, gpa, sess.toolBaseCwd(), "note.txt");
+    defer gpa.free(read_back);
+    try std.testing.expectEqualStrings("ws-ok", read_back);
+}
+
+test "BUG-02: physical restore and compactSession guard active tree work while logical rewind preserves ADR-18, plus ADR-15 reconcile lock order" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const sdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "bug02" });
+    defer gpa.free(sdir);
+    try std.Io.Dir.cwd().createDirPath(io, sdir);
+
+    const wal_path = try std.fs.path.join(gpa, &.{ sdir, "parent.wal" });
+    defer gpa.free(wal_path);
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, sdir, .{});
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const sess = try Session.create(&allocs, io, .{
+        .wal_path = wal_path,
+        .sessions_dir = sdir,
+    }, &ext, &reg);
+    defer sess.deinit();
+
+    // Seed turn 1 history + checkpoint so rewind has a target
+    {
+        sess.history_mutex.lockUncancelable(io);
+        defer sess.history_mutex.unlock(io);
+        try sess.turn_checkpoints.append(gpa, .{ .turn_idx = 0, .msg_count = 0, .edit_snapshot_idx = 0 });
+        try sess.history.append(gpa, .{
+            .turn_id = 1,
+            .step_idx = 0,
+            .kind = .user,
+            .role = try gpa.dupe(u8, "user"),
+            .content = try gpa.dupe(u8, "hi"),
+            .est_tokens = 1,
+        });
+        try sess.turn_checkpoints.append(gpa, .{ .turn_idx = 1, .msg_count = 1, .edit_snapshot_idx = 0 });
+        sess.next_turn_id = 2;
+    }
+
+    // Attach an active background child record -> hasActiveTreeWork() == true
+    sess.mailbox_mutex.lockUncancelable(io);
+    try sess.children.append(gpa, .{
+        .child_session_id = try gpa.dupe(u8, "sub_active_1"),
+        .parent_session_id = try gpa.dupe(u8, sess.sessionId()),
+        .role = try gpa.dupe(u8, "explore"),
+        .objective = try gpa.dupe(u8, "scan"),
+        .host_op_id = generateHostOpIdHex(io),
+        .isolation = .shared_readonly,
+        .status = .running,
+    });
+    sess.mailbox_mutex.unlock(io);
+    try std.testing.expect(sess.hasActiveTreeWork());
+
+    // Physical restore (`restore_files=true` or `files_only=true`) and `compactSession` must reject with SessionBusy
+    try std.testing.expectError(error.SessionBusy, sess.rewindScoped(0, true, false));
+    try std.testing.expectError(error.SessionBusy, sess.rewindScoped(0, false, true));
+    try std.testing.expectError(error.SessionBusy, sess.compactSession("focus"));
+
+    // Logical rewind (`restore_files=false, files_only=false`) remains allowed per ADR-18
+    const rw = try sess.rewindScoped(0, false, false);
+    try std.testing.expect(!rw.files_restored);
+
+    // Clear active child status & verify ADR-15 reconcileUnknownCall delegation releases parent state_op_mutex before child reconcile
+    const child_wal = try store.formatChildWalPath(gpa, sdir, "sub_active_1");
+    defer gpa.free(child_wal);
+    const sub_dir2 = try std.fs.path.join(gpa, &.{ sdir, "subagents" });
+    defer gpa.free(sub_dir2);
+    try std.Io.Dir.cwd().createDirPath(io, sub_dir2);
+    const mgr = try SessionManager.create(&allocs, io, .{});
+    defer mgr.deinit();
+    const child_reg = try gpa.create(tools.Registry);
+    child_reg.* = try tools.Registry.init(gpa, false);
+    const child_sess = try Session.create(&allocs, io, .{
+        .wal_path = child_wal,
+        .lineage = .{
+            .session_id = "sub_active_1",
+            .parent_session_id = sess.sessionId(),
+            .root_session_id = sess.sessionId(),
+            .depth = 1,
+            .role = "explore",
+        },
+    }, &ext, child_reg);
+    child_sess.owned_reg = child_reg;
+    child_sess.parent_session = sess;
+    if (child_sess.wal) |*cw| {
+        _ = try cw.appendBatchFsync(io, gpa, &.{
+            .{ .schema_ver = 2, .seq = 0, .branch_generation = 0, .kind = .tool_dispatched, .turn_id = 1, .step_idx = 0, .call_id = "call_child_unk", .payload_json = "{}" },
+        });
+    }
+    try child_sess.unknown_calls.append(gpa, try gpa.dupe(u8, "call_child_unk"));
+    try child_sess.unknown_meta.append(gpa, .{
+        .branch_generation = 0,
+        .turn_id = 1,
+        .step_idx = 0,
+        .call_id = try gpa.dupe(u8, "call_child_unk"),
+    });
+    const child_entry = try mgr.registerSession("sub_active_1", child_sess);
+    try mgr.startEntryRunner(child_entry);
+
+    sess.mailbox_mutex.lockUncancelable(io);
+    sess.children.items[0].status = .needs_reconciliation;
+    sess.children.items[0].session = child_sess;
+    sess.children.items[0].wal_path = try gpa.dupe(u8, child_wal);
+    try sess.child_workspace_unknown_calls.append(gpa, .{
+        .child_session_id = try gpa.dupe(u8, "sub_active_1"),
+        .call_id = try gpa.dupe(u8, "call_child_unk"),
+        .wal_path = try gpa.dupe(u8, child_wal),
+        .branch_generation = 0,
+        .turn_id = 1,
+        .step_idx = 0,
+    });
+    sess.child_workspace_unknown_count.store(1, .release);
+    sess.mailbox_mutex.unlock(io);
+    sess.manager = mgr;
+    defer {
+        sess.mailbox_mutex.lockUncancelable(io);
+        if (sess.children.items.len > 0) sess.children.items[0].session = null;
+        sess.mailbox_mutex.unlock(io);
+        sess.manager = null;
+    }
+
+    // Parent reconcileUnknownCall unlocks parent state_op_mutex before entering child reconcile (ADR-15)
+    try std.testing.expect(try sess.reconcileUnknownCall("call_child_unk", "verified"));
+    try std.testing.expect(!child_sess.hasUnknownCalls());
+}
+
+test "BUG-03: pre-publication tree repair failure preserves prior session and openChildSessionReadOnly never repairs torn tail" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const sdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "bug03" });
+    defer gpa.free(sdir);
+    const sub_dir3 = try std.fs.path.join(gpa, &.{ sdir, "subagents" });
+    defer gpa.free(sub_dir3);
+    try std.Io.Dir.cwd().createDirPath(io, sub_dir3);
+
+    const old_wal = try std.fs.path.join(gpa, &.{ sdir, "old.wal" });
+    defer gpa.free(old_wal);
+    {
+        var ow = try store.WalWriter.openExclusive(io, old_wal);
+        defer ow.deinit(io);
+        const p = try makeTurnEndPayload(gpa, .completed, "");
+        defer gpa.free(p);
+        _ = try ow.appendBatchFsync(io, gpa, &.{
+            .{ .seq = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"old_session\"}" },
+            .{ .seq = 0, .kind = .turn_end, .turn_id = 1, .payload_json = p },
+        });
+    }
+
+    const child_id = "sub_bug03_ro";
+    const child_wal = try store.formatChildWalPath(gpa, sdir, child_id);
+    defer gpa.free(child_wal);
+    var valid_prefix_len: usize = 0;
+    {
+        var cw = try store.WalWriter.openExclusive(io, child_wal);
+        _ = try cw.appendBatchFsync(io, gpa, &.{
+            .{ .schema_ver = 2, .seq = 0, .branch_generation = 0, .kind = .session_meta, .turn_id = 0, .payload_json = "{\"is_child\":true,\"lineage\":{\"session_id\":\"sub_bug03_ro\",\"parent_session_id\":\"target\",\"root_session_id\":\"target\",\"depth\":1,\"role\":\"explore\"}}" },
+            .{ .schema_ver = 2, .seq = 0, .branch_generation = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"crash\"}" },
+        });
+        valid_prefix_len = @intCast(try cw.file.length(io));
+        cw.deinit(io);
+        // Append torn tail to child WAL
+        var cf = try std.Io.Dir.cwd().openFile(io, child_wal, .{ .mode = .read_write });
+        defer cf.close(io);
+        try cf.writePositionalAll(io, "{\"seq\":999,\"bad_crc\":1", valid_prefix_len);
+    }
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, sdir, .{});
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    // openChildSessionReadOnly must NOT truncate the torn tail
+    const blob_dir = try std.fs.path.join(gpa, &.{ sdir, "blobs" });
+    defer gpa.free(blob_dir);
+    {
+        const ro_child = try Session.openChildSessionReadOnly(&allocs, io, child_wal, blob_dir, &ext, &reg);
+        defer ro_child.deinit();
+        const st = try std.Io.Dir.cwd().statFile(io, child_wal, .{ .follow_symlinks = false });
+        try std.testing.expect(st.size > valid_prefix_len);
+    }
+
+    // Target WAL referencing child that has unclosed turn -> needs child appendInterruptedTurnEndToChildWal
+    const target_wal = try std.fs.path.join(gpa, &.{ sdir, "target.wal" });
+    defer gpa.free(target_wal);
+    {
+        var tw = try store.WalWriter.openExclusive(io, target_wal);
+        defer tw.deinit(io);
+        const hop = generateHostOpIdHex(io);
+        _ = try tw.appendBatchFsync(io, gpa, &.{
+            .{ .schema_ver = 2, .seq = 0, .branch_generation = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"parent\"}" },
+            .{ .schema_ver = 2, .seq = 0, .branch_generation = 0, .kind = .tool_dispatched, .turn_id = 1, .step_idx = 0, .call_id = "call_sub_ro", .host_op_id = hop, .payload_json = "{\"name\":\"task\",\"child_id\":\"sub_bug03_ro\",\"mode\":\"foreground\"}" },
+        });
+    }
+
+    // Hold child .wal.lock so child backfill fails with SessionLocked; old session MUST stay intact!
+    const child_lock = try gpa.print("{s}.lock", .{child_wal});
+    defer gpa.free(child_lock);
+    var held = try store.FlockGuard.acquire(io, child_lock);
+    defer held.release();
+
+    const sess = try Session.resumeFromLog(&allocs, io, old_wal, &ext, &reg);
+    defer sess.deinit();
+    try std.testing.expectError(error.SessionLocked, sess.switchToWal(target_wal));
+    try std.testing.expectEqualStrings(old_wal, sess.active_wal_path);
+    try std.testing.expectEqual(@as(usize, 1), sess.history.items.len);
+    try std.testing.expectEqualStrings("old_session", sess.history.items[0].content);
+}
+
+test "BUG-04: restore read enforces inclusive 8 MiB boundary and distinguishes SnapshotFileTooLarge from ExternalEdit" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const ws = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(ws);
+    const max_bytes: usize = 8 * 1024 * 1024;
+    const exact_buf = try gpa.alloc(u8, max_bytes);
+    defer gpa.free(exact_buf);
+    @memset(exact_buf, 'a');
+    try tmp.dir.writeFile(io, .{ .sub_path = "exact_8m.txt", .data = exact_buf });
+
+    const exact_read = try readRestoreFile(io, gpa, ws, "exact_8m.txt");
+    defer gpa.free(exact_read);
+    try std.testing.expectEqual(max_bytes, exact_read.len);
+
+    const over_buf = try gpa.alloc(u8, max_bytes + 1);
+    defer gpa.free(over_buf);
+    @memset(over_buf, 'b');
+    try tmp.dir.writeFile(io, .{ .sub_path = "over_8m.txt", .data = over_buf });
+    try std.testing.expectError(error.SnapshotFileTooLarge, readRestoreFile(io, gpa, ws, "over_8m.txt"));
+
+    var expected_sha: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(over_buf, &expected_sha, .{});
+    try std.testing.expectError(error.SnapshotFileTooLarge, writeFileAtomicSync(io, gpa, ws, "over_8m.txt", "new", expected_sha));
+}
+
+test "D-1: pending approval snapshot tracks real args_sha256, redacts secrets in reason, and blocks escalated allow_session" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const ws = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(ws);
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, ws, .{ .permission_mode = .ask });
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const sess = try Session.create(&allocs, io, .{
+        .api_key = "sk-test-secret-987654321",
+        .interactive_mode = true,
+    }, &ext, &reg);
+    defer sess.deinit();
+
+    const args = "{\"path\":\"/tmp/outside_d1\"}";
+    var expected_sha: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(args, &expected_sha, .{});
+
+    const Responder = struct {
+        fn run(s: *Session, alloc: std.mem.Allocator, exp_sha: [32]u8, out_ok: *bool) void {
+            var tries: usize = 0;
+            while (tries < 500) : (tries += 1) {
+                if (s.getPendingApprovalSnapshot(alloc) catch null) |snap_v| {
+                    var snap = snap_v;
+                    defer snap.deinit(alloc);
+                    if (!snap.is_escalation) return;
+                    if (!std.mem.eql(u8, &snap.args_sha256, &exp_sha)) return;
+                    if (std.mem.indexOf(u8, snap.reason, "sk-test-secret") != null) return;
+                    if (std.mem.indexOf(u8, snap.reason, ext_mod.redacted_marker) == null) return;
+                    if (s.resolveApproval(snap.approval_id, .approved_session, "") != error.InvalidDecision) return;
+                    out_ok.* = s.resolveApproval(snap.approval_id, .approved_once, "") catch return;
+                    return;
+                }
+                s.io.sleep(.fromMilliseconds(2), .awake) catch return;
+            }
+        }
+    };
+
+    var ok = false;
+    var g: std.Io.Group = .init;
+    try g.concurrent(io, Responder.run, .{ sess, gpa, expected_sha, &ok });
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const res = try awaitInteractiveApproval(sess, arena.allocator(), "write", args, true, "secret sk-test-secret-987654321");
+    try g.await(io);
+    try std.testing.expect(ok);
+    try std.testing.expect(res.allowed);
+}
+
+test "D-2: >8KB tool_calls_json uses BlobStore PayloadRef losslessly with secret redaction, rejects truncated WAL JSON, and disambiguates duplicate call_ids by host_op_id" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const sdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "d2" });
+    defer gpa.free(sdir);
+    const bdir = try std.fs.path.join(gpa, &.{ sdir, "blobs" });
+    defer gpa.free(bdir);
+    try std.Io.Dir.cwd().createDirPath(io, bdir);
+    const wal_path = try std.fs.path.join(gpa, &.{ sdir, "d2.wal" });
+    defer gpa.free(wal_path);
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, sdir, .{});
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const pad = try gpa.alloc(u8, 9000);
+    defer gpa.free(pad);
+    @memset(pad, 'x');
+    const tc_big = try gpa.print(
+        "[{{\"id\":\"call_big\",\"type\":\"function\",\"function\":{{\"name\":\"read\",\"arguments\":\"{{\\\"path\\\":\\\"{s}\\\",\\\"tok\\\":\\\"sk-d2-secret-123456\\\"}}\"}}}}]",
+        .{pad},
+    );
+    defer gpa.free(tc_big);
+
+    const op1 = generateHostOpIdHex(io);
+    const op2 = generateHostOpIdHex(io);
+
+    {
+        const sess = try Session.create(&allocs, io, .{
+            .wal_path = wal_path,
+            .blob_dir = bdir,
+            .api_key = "sk-d2-secret-123456",
+        }, &ext, &reg);
+        defer sess.deinit();
+
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const l2 = arena.allocator();
+
+        var arg_buf: std.ArrayList(u8) = .empty;
+        try arg_buf.appendSlice(l2, try l2.print("{{\"path\":\"{s}\",\"tok\":\"sk-d2-secret-123456\"}}", .{pad}));
+        const cc = [_]CollectedCall{.{ .index = 0, .id = "call_big", .name = "read", .args = arg_buf }};
+        const sec = [_][]const u8{"sk-d2-secret-123456"};
+        const redacted_tc = try serializeToolCallsArrayRedacted(gpa, &cc, &sec);
+        defer gpa.free(redacted_tc);
+        try std.testing.expect(std.mem.indexOf(u8, redacted_tc, "sk-d2-secret") == null);
+
+        const asst_payload = try makeStepAssistantPayloadForSession(sess, l2, "", redacted_tc);
+        try std.testing.expect(std.mem.indexOf(u8, asst_payload, "\"tool_calls_ref\":") != null);
+        try std.testing.expect(std.mem.indexOf(u8, asst_payload, "\"tool_calls_json\":") == null);
+
+        _ = try sess.wal.?.appendBatchFsync(io, gpa, &.{
+            .{ .schema_ver = 2, .seq = 0, .branch_generation = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"big\"}" },
+            .{ .schema_ver = 2, .seq = 0, .branch_generation = 0, .kind = .step_assistant, .turn_id = 1, .step_idx = 0, .payload_json = asst_payload },
+            .{ .schema_ver = 2, .seq = 0, .branch_generation = 0, .kind = .tool_committed, .turn_id = 1, .step_idx = 0, .call_id = "call_big", .payload_json = "{\"read_only\":true,\"name\":\"read\",\"is_error\":false,\"content\":\"ok\"}" },
+            .{ .schema_ver = 2, .seq = 0, .branch_generation = 0, .kind = .tool_dispatched, .turn_id = 1, .step_idx = 1, .call_id = "call_dup_op", .host_op_id = op1, .payload_json = "{}" },
+            .{ .schema_ver = 2, .seq = 0, .branch_generation = 0, .kind = .tool_dispatched, .turn_id = 1, .step_idx = 2, .call_id = "call_dup_op", .host_op_id = op2, .payload_json = "{}" },
+        });
+    }
+
+    // Resume hydrates full >8KB tool_calls from BlobStore, rejects ambiguous call-only reconcile, and reconciles op1 cleanly
+    {
+        const sess2 = try Session.resumeFromLog(&allocs, io, wal_path, &ext, &reg);
+        defer sess2.deinit();
+
+        try std.testing.expect(sess2.history.items.len >= 2);
+        try std.testing.expect(sess2.history.items[1].tool_calls_json.len > 9000);
+        try std.testing.expect(std.mem.indexOf(u8, sess2.history.items[1].tool_calls_json, "sk-d2-secret") == null);
+        try std.testing.expectError(error.AmbiguousReconciliation, sess2.reconcileUnknownCall("call_dup_op", "ambig"));
+
+        try std.testing.expect(try sess2.reconcileUnknownCallWithOpId(op1, "call_dup_op", "op1 verified"));
+        try std.testing.expect(sess2.hasUnknownCalls());
+        try std.testing.expect(try sess2.reconcileUnknownCallWithOpId(op2, "call_dup_op", "op2 verified"));
+        try std.testing.expect(!sess2.hasUnknownCalls());
+    }
+
+    // Truncated invalid tool_calls_json in WAL must fail closed with WalCorrupt
+    const bad_wal = try std.fs.path.join(gpa, &.{ sdir, "bad_tc.wal" });
+    defer gpa.free(bad_wal);
+    {
+        var bw = try store.WalWriter.openExclusive(io, bad_wal);
+        defer bw.deinit(io);
+        _ = try bw.appendBatchFsync(io, gpa, &.{
+            .{ .seq = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"bad\"}" },
+            .{ .seq = 0, .kind = .step_assistant, .turn_id = 1, .step_idx = 0, .payload_json = "{\"content\":\"\",\"tool_calls_json\":\"[{\\\"id\\\":\\\"trunc\"}" },
+        });
+    }
+    try std.testing.expectError(error.WalCorrupt, Session.resumeFromLog(&allocs, io, bad_wal, &ext, &reg));
+
+    // ExecutionGrant.matchesStrict rejects host_op_id, args_sha256, command, session_id, or branch_generation drift
+    const grant_sess = try Session.create(&allocs, io, .{}, &ext, &reg);
+    defer grant_sess.deinit();
+    const g_op = generateHostOpIdHex(io);
+    const g_args = "{\"command\":\"echo ok\"}";
+    var g_args_sha: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(g_args, &g_args_sha, .{});
+    const strict_grant = buildExecutionGrant(grant_sess, g_op, "call_strict", g_args, .{
+        .outcome = .allow,
+        .reason = "ok",
+        .command = "echo ok",
+        .target_scope = .workspace_write,
+        .target_enforcement = .off,
+    });
+    try std.testing.expect(strict_grant.matchesStrict(g_op, "call_strict", g_args_sha, "echo ok", grant_sess.sessionId(), grant_sess.getBranchGeneration()));
+    var bad_op = g_op;
+    bad_op[0] ^= 0x01;
+    try std.testing.expect(!strict_grant.matchesStrict(bad_op, "call_strict", g_args_sha, "echo ok", grant_sess.sessionId(), grant_sess.getBranchGeneration()));
+    var bad_sha = g_args_sha;
+    bad_sha[0] ^= 0xff;
+    try std.testing.expect(!strict_grant.matchesStrict(g_op, "call_strict", bad_sha, "echo ok", grant_sess.sessionId(), grant_sess.getBranchGeneration()));
+    try std.testing.expect(!strict_grant.matchesStrict(g_op, "call_strict", g_args_sha, "echo tampered", grant_sess.sessionId(), grant_sess.getBranchGeneration()));
+    try std.testing.expect(!strict_grant.matchesStrict(g_op, "call_strict", g_args_sha, "echo ok", "other-session", grant_sess.getBranchGeneration()));
+    try std.testing.expect(!strict_grant.matchesStrict(g_op, "call_strict", g_args_sha, "echo ok", grant_sess.sessionId(), grant_sess.getBranchGeneration() + 1));
+}
+
+test "D-3: ext/reload and mcp.* config mutations reject active tree work or pending approval, and config epoch drift aborts pre-dispatch" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const ws = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(ws);
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, ws, .{});
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const sess = try Session.create(&allocs, io, .{}, &ext, &reg);
+    defer sess.deinit();
+
+    // Pending approval blocks reloadSkills and mcp.enabled mutation
+    sess.interact_mutex.lockUncancelable(io);
+    sess.pending_approval_id = 77;
+    sess.interact_mutex.unlock(io);
+    try std.testing.expectError(error.SessionBusy, sess.reloadSkills(gpa));
+    try std.testing.expectError(error.SessionBusy, sess.setConfigKey("mcp.enabled", "true", false));
+    sess.interact_mutex.lockUncancelable(io);
+    sess.pending_approval_id = null;
+    sess.interact_mutex.unlock(io);
+
+    // Active child work blocks reloadSkills and mcp.enabled mutation
+    sess.mailbox_mutex.lockUncancelable(io);
+    try sess.children.append(gpa, .{
+        .child_session_id = try gpa.dupe(u8, "sub_d3"),
+        .parent_session_id = try gpa.dupe(u8, sess.sessionId()),
+        .role = try gpa.dupe(u8, "explore"),
+        .objective = try gpa.dupe(u8, "x"),
+        .host_op_id = generateHostOpIdHex(io),
+        .isolation = .shared_readonly,
+        .status = .running,
+    });
+    sess.mailbox_mutex.unlock(io);
+    try std.testing.expectError(error.SessionBusy, sess.reloadSkills(gpa));
+    try std.testing.expectError(error.SessionBusy, sess.setConfigKey("mcp.enabled", "true", false));
+    sess.mailbox_mutex.lockUncancelable(io);
+    sess.children.items[0].status = .completed;
+    sess.mailbox_mutex.unlock(io);
+
+    // Pinned MCP call identity rejects config epoch drift before dispatch
+    var cfg_pinned = [_]PinnedMcpCall{.{
+        .args_json = "{\"server\":\"s\",\"tool\":\"t\",\"schema_hash\":\"00\"}",
+        .server_id = "s",
+        .tool_name = "t",
+        .schema_hash = "00",
+        .config_epoch = 0,
+        .identity = .{
+            .cache_key = undefined,
+            .command = &.{},
+            .resolved_command = &.{},
+            .identity_hash = @splat(0),
+        },
+    }};
+    try sess.setConfigKey("mcp.enabled", "true", false);
+    var dctx: ExternalDispatchCtx = .{
+        .session = sess,
+        .l2 = gpa,
+        .pinned_calls = &cfg_pinned,
+    };
+    var b_out = mem_mod.BoundedOutput.init();
+    const res = try executeMcpCallTool(&dctx, cfg_pinned[0].args_json, &b_out);
+    try std.testing.expect(res.is_error);
+    try std.testing.expect(!res.outcome_unknown);
+    try std.testing.expect(std.mem.indexOf(u8, b_out.head_buf[0..b_out.head_len], "MCP_CONFIG_CHANGED") != null);
+}
+
+test "D-4: mcp_search(refresh=true) gates --no-save and shared_readonly children while preserving cache search, and fences deferred send_input after outcome_unknown" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const sdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "d4" });
+    defer gpa.free(sdir);
+    try std.Io.Dir.cwd().createDirPath(io, sdir);
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, sdir, .{ .permission_mode = .full_access });
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    // 1. --no-save session rejects mcp_search(refresh=true) before dispatch while allowing cache-only mcp_search
+    const no_save = try Session.create(&allocs, io, .{ .wal_path = "" }, &ext, &reg);
+    defer no_save.deinit();
+    const rej_nosave = (try validateMcpSearchPreDispatch(no_save, gpa, "{\"query\":\"x\",\"refresh\":true}")).?;
+    defer gpa.free(rej_nosave);
+    try std.testing.expect(std.mem.indexOf(u8, rej_nosave, "WAL_REQUIRED") != null);
+    try std.testing.expect((try validateMcpSearchPreDispatch(no_save, gpa, "{\"query\":\"x\"}")) == null);
+
+    // 2. shared_readonly child rejects mcp_search(refresh=true) even when WAL is present
+    const child_wal = try std.fs.path.join(gpa, &.{ sdir, "child_d4.wal" });
+    defer gpa.free(child_wal);
+    const ro_child = try Session.create(&allocs, io, .{
+        .wal_path = child_wal,
+        .effective_sandbox_mode = .read_only,
+        .lineage = .{
+            .session_id = "sub_d4_ro",
+            .parent_session_id = "root",
+            .root_session_id = "root",
+            .depth = 1,
+            .role = "explore",
+        },
+    }, &ext, &reg);
+    defer ro_child.deinit();
+    const rej_ro = (try validateMcpSearchPreDispatch(ro_child, gpa, "{\"query\":\"x\",\"refresh\":true}")).?;
+    defer gpa.free(rej_ro);
+    try std.testing.expect(std.mem.indexOf(u8, rej_ro, "SHARED_READONLY") != null);
+    try std.testing.expect((try validateMcpSearchPreDispatch(ro_child, gpa, "{\"query\":\"x\",\"refresh\":false}")) == null);
+    try std.testing.expectEqual(tools.Effect{ .exclusive = false, .required_perm = .workspace_write }, resolveCallEffect(ro_child, gpa, "mcp_search", "{\"refresh\":true}"));
+    try std.testing.expectEqual(tools.Effect{ .exclusive = false, .required_perm = .safe_read }, resolveCallEffect(ro_child, gpa, "mcp_search", "{\"refresh\":false}"));
+
+    // 3. Mixed batch [mcp_call(crasher -> outcome_unknown), write, send_input]:
+    //    both downstream write AND deferred send_input must be fenced (not_started in WAL, never executed!)
+    const py = try agentTestFindPython3Alloc(gpa, io);
+    defer gpa.free(py);
+    const fake_script = try agentTestFakeMcpServerPathAlloc(gpa, io);
+    defer gpa.free(fake_script);
+    const gdir = try agentTestMakeTrustedGlobalDirAlloc(gpa, io, &tmp, "g_d4_mixed");
+    defer gpa.free(gdir);
+    const cfg_p = try std.fs.path.join(gpa, &.{ gdir, "config.json" });
+    defer gpa.free(cfg_p);
+    try agentTestWrite0600File(io, cfg_p, "{\"mcp\":{\"enabled\":true}}");
+    const mcp_p = try std.fs.path.join(gpa, &.{ gdir, "mcp.json" });
+    defer gpa.free(mcp_p);
+    {
+        var mw: std.Io.Writer.Allocating = .init(gpa);
+        defer mw.deinit();
+        try mw.writer.writeAll("{\"mcpServers\":{\"crasher\":{\"command\":");
+        try std.json.Stringify.encodeJsonString(py, .{}, &mw.writer);
+        try mw.writer.writeAll(",\"args\":[");
+        try std.json.Stringify.encodeJsonString(fake_script, .{}, &mw.writer);
+        try mw.writer.writeAll(",\"--mode\",\"crash_mid_call\"],\"enabled\":true,\"timeout_ms\":10000}}}");
+        try agentTestWrite0600File(io, mcp_p, mw.written());
+    }
+
+    const mix_wal = try std.fs.path.join(gpa, &.{ sdir, "d4_mix.wal" });
+    defer gpa.free(mix_wal);
+    var ext_m = try ext_mod.ExtManager.load(gpa, io, sdir, .{ .global_dir = gdir, .permission_mode = .full_access });
+    defer ext_m.deinit();
+    var reg_m = try tools.Registry.init(gpa, false);
+    defer reg_m.deinit();
+    const sess_m = try Session.create(&allocs, io, .{ .wal_path = mix_wal }, &ext_m, &reg_m);
+    defer sess_m.deinit();
+
+    // Refresh manifest to get schema_hash for crasher.echo
+    var schema_hash_buf: [64]u8 = undefined;
+    {
+        sess_m.mcp_mutex.lockUncancelable(io);
+        defer sess_m.mcp_mutex.unlock(io);
+        ensureSessionMcpLoadedLocked(sess_m);
+        var rr = try sess_m.mcp.?.refreshServerManifest(io, gpa, "crasher", null);
+        rr.deinit(gpa);
+        schema_hash_buf = sess_m.mcp.?.getCachedManifest(io, "crasher").?.findTool("echo").?.schema_hash;
+    }
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const l2 = arena.allocator();
+    const mcp_args = try l2.print(
+        "{{\"server\":\"crasher\",\"tool\":\"echo\",\"arguments\":{{\"message\":\"boom\"}},\"schema_hash\":\"{s}\"}}",
+        .{schema_hash_buf[0..]},
+    );
+    var b0: std.ArrayList(u8) = .empty;
+    try b0.appendSlice(l2, mcp_args);
+    var b1: std.ArrayList(u8) = .empty;
+    try b1.appendSlice(l2, "{\"path\":\"fenced_write.txt\",\"content\":\"NOPE\"}");
+    var b2: std.ArrayList(u8) = .empty;
+    try b2.appendSlice(l2, "{\"id\":\"sub_missing_fenced\",\"text\":\"late steer\"}");
+    var calls = [_]CollectedCall{
+        .{ .index = 0, .id = "call_unk_0", .name = "mcp_call", .args = b0 },
+        .{ .index = 1, .id = "call_wr_1", .name = "write", .args = b1 },
+        .{ .index = 2, .id = "call_si_2", .name = "send_input", .args = b2 },
+    };
+    var done = false;
+    const out = try executeToolBatch(sess_m, l2, 1, 0, 1, "{}", &calls, &done);
+    try std.testing.expect(out.step_outcomes[0].is_error);
+    try std.testing.expect(out.step_outcomes[1].is_error);
+    try std.testing.expect(out.step_outcomes[2].is_error);
+    try std.testing.expect(sess_m.hasUnknownCalls());
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, try std.fs.path.join(l2, &.{ sdir, "fenced_write.txt" }), .{}));
+
+    const recs = try store.WalReader.init(mix_wal).replayRange(io, gpa, 1, 64);
+    defer store.WalReader.freeReplay(gpa, recs);
+    var saw_wr_ns = false;
+    var saw_si_ns = false;
+    for (recs) |r| {
+        if (r.kind == .tool_committed and std.mem.eql(u8, r.call_id, "call_wr_1") and std.mem.indexOf(u8, r.payload_json, "\"outcome\":\"not_started\"") != null) {
+            saw_wr_ns = true;
+        }
+        if (r.kind == .tool_committed and std.mem.eql(u8, r.call_id, "call_si_2") and std.mem.indexOf(u8, r.payload_json, "\"outcome\":\"not_started\"") != null) {
+            saw_si_ns = true;
+        }
+    }
+    try std.testing.expect(saw_wr_ns);
+    try std.testing.expect(saw_si_ns);
+}
+
+test "D-5: MCP argument schema subset validation rejects omitted/wrong-type args pre-approval and pre-dispatch" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const sdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "ws_d5" });
+    defer gpa.free(sdir);
+    try std.Io.Dir.cwd().createDirPath(io, sdir);
+
+    const py = try agentTestFindPython3Alloc(gpa, io);
+    defer gpa.free(py);
+    const fake_script = try agentTestFakeMcpServerPathAlloc(gpa, io);
+    defer gpa.free(fake_script);
+    const gdir = try agentTestMakeTrustedGlobalDirAlloc(gpa, io, &tmp, "g_d5");
+    defer gpa.free(gdir);
+    const cfg_p = try std.fs.path.join(gpa, &.{ gdir, "config.json" });
+    defer gpa.free(cfg_p);
+    try agentTestWrite0600File(io, cfg_p, "{\"mcp\":{\"enabled\":true}}");
+    const mcp_p = try std.fs.path.join(gpa, &.{ gdir, "mcp.json" });
+    defer gpa.free(mcp_p);
+    {
+        var mw: std.Io.Writer.Allocating = .init(gpa);
+        defer mw.deinit();
+        try mw.writer.writeAll("{\"mcpServers\":{\"crasher\":{\"command\":");
+        try std.json.Stringify.encodeJsonString(py, .{}, &mw.writer);
+        try mw.writer.writeAll(",\"args\":[");
+        try std.json.Stringify.encodeJsonString(fake_script, .{}, &mw.writer);
+        try mw.writer.writeAll(",\"--mode\",\"crash_mid_call\"],\"enabled\":true,\"timeout_ms\":10000}}}");
+        try agentTestWrite0600File(io, mcp_p, mw.written());
+    }
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    const wal_p = try std.fs.path.join(gpa, &.{ sdir, "d5.wal" });
+    defer gpa.free(wal_p);
+    var ext_m = try ext_mod.ExtManager.load(gpa, io, sdir, .{ .global_dir = gdir, .permission_mode = .full_access });
+    defer ext_m.deinit();
+    var reg_m = try tools.Registry.init(gpa, false);
+    defer reg_m.deinit();
+    const sess = try Session.create(&allocs, io, .{ .wal_path = wal_p, .cwd = sdir }, &ext_m, &reg_m);
+    defer sess.deinit();
+
+    // Populate cached manifest for `crasher` (has tool `echo` requiring string `message`)
+    var schema_hash_buf: [64]u8 = undefined;
+    {
+        sess.mcp_mutex.lockUncancelable(io);
+        defer sess.mcp_mutex.unlock(io);
+        ensureSessionMcpLoadedLocked(sess);
+        var rr = try sess.mcp.?.refreshServerManifest(io, gpa, "crasher", null);
+        rr.deinit(gpa);
+        schema_hash_buf = sess.mcp.?.getCachedManifest(io, "crasher").?.findTool("echo").?.schema_hash;
+    }
+
+    // 1. Pre-approval cached validation rejects omitted arguments (`{}`) and wrong field type (`123`)
+    const omitted_args = try gpa.print(
+        "{{\"server\":\"crasher\",\"tool\":\"echo\",\"schema_hash\":\"{s}\"}}",
+        .{schema_hash_buf[0..]},
+    );
+    defer gpa.free(omitted_args);
+    const rej_omitted = (try validateMcpCallPreDispatch(sess, gpa, omitted_args)).?;
+    defer gpa.free(rej_omitted);
+    try std.testing.expect(std.mem.indexOf(u8, rej_omitted, "message") != null);
+
+    const wrong_type_args = try gpa.print(
+        "{{\"server\":\"crasher\",\"tool\":\"echo\",\"arguments\":{{\"message\":123}},\"schema_hash\":\"{s}\"}}",
+        .{schema_hash_buf[0..]},
+    );
+    defer gpa.free(wrong_type_args);
+    const rej_type = (try validateMcpCallPreDispatch(sess, gpa, wrong_type_args)).?;
+    defer gpa.free(rej_type);
+    try std.testing.expect(std.mem.indexOf(u8, rej_type, "message") != null);
+
+    const valid_args = try gpa.print(
+        "{{\"server\":\"crasher\",\"tool\":\"echo\",\"arguments\":{{\"message\":\"ok\"}},\"schema_hash\":\"{s}\"}}",
+        .{schema_hash_buf[0..]},
+    );
+    defer gpa.free(valid_args);
+    try std.testing.expect((try validateMcpCallPreDispatch(sess, gpa, valid_args)) == null);
+
+    // 2. Batch dispatch rejects invalid args cleanly without spawning `crasher` or creating unknown op
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const l2 = arena.allocator();
+    var b0: std.ArrayList(u8) = .empty;
+    try b0.appendSlice(l2, omitted_args);
+    var calls = [_]CollectedCall{
+        .{ .index = 0, .id = "call_d5_0", .name = "mcp_call", .args = b0 },
+    };
+    var done = false;
+    const out = try executeToolBatch(sess, l2, 1, 0, 1, "{}", &calls, &done);
+    try std.testing.expect(out.step_outcomes[0].is_error);
+    try std.testing.expect(!sess.hasUnknownCalls());
+}
+
+test "D-6: pre-runner OOM fault injection leaves zero phantom entries, children, or seen inputs" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const sdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "ws_d6" });
+    defer gpa.free(sdir);
+    try std.Io.Dir.cwd().createDirPath(io, sdir);
+
+    // Injects OOM strictly on the spawning thread so launched child runner threads never race
+    // FailingAllocator or abort inside async completion delivery.
+    const MainThreadFailingAlloc = struct {
+        backing: std.mem.Allocator,
+        main_tid: std.Thread.Id,
+        alloc_index: std.atomic.Value(usize) = .init(0),
+        fail_index: usize = std.math.maxInt(usize),
+
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{
+                .ptr = self,
+                .vtable = &.{
+                    .alloc = alloc,
+                    .resize = resize,
+                    .remap = remap,
+                    .free = free,
+                },
+            };
+        }
+
+        fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (std.Thread.getCurrentId() == self.main_tid) {
+                const idx = self.alloc_index.fetchAdd(1, .acq_rel);
+                if (idx >= self.fail_index) return null;
+            }
+            return self.backing.rawAlloc(len, alignment, ret_addr);
+        }
+
+        fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.backing.rawResize(memory, alignment, new_len, ret_addr);
+        }
+
+        fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (std.Thread.getCurrentId() == self.main_tid) {
+                const idx = self.alloc_index.fetchAdd(1, .acq_rel);
+                if (idx >= self.fail_index) return null;
+            }
+            return self.backing.rawRemap(memory, alignment, new_len, ret_addr);
+        }
+
+        fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.backing.rawFree(memory, alignment, ret_addr);
+        }
+    };
+
+    // Measure exact allocation count of spawnChildFromConfig
+    var ext_d6 = try ext_mod.ExtManager.load(gpa, io, sdir, .{ .global_dir = sdir });
+    defer ext_d6.deinit();
+
+    const main_tid = std.Thread.getCurrentId();
+    const runPass = struct {
+        fn exec(
+            base_gpa: std.mem.Allocator,
+            test_io: std.Io,
+            root_sdir: []const u8,
+            ext: *ext_mod.ExtManager,
+            tid: std.Thread.Id,
+            pass_id: usize,
+            fail_idx_opt: ?usize,
+        ) !struct { start_idx: usize, end_idx: usize } {
+            var fa: MainThreadFailingAlloc = .{
+                .backing = base_gpa,
+                .main_tid = tid,
+                .fail_index = fail_idx_opt orelse std.math.maxInt(usize),
+            };
+            const a = fa.allocator();
+            const allocs = mem_mod.Allocators.init(a);
+
+            const pass_dir = try base_gpa.print("{s}/p_{d}", .{ root_sdir, pass_id });
+            defer base_gpa.free(pass_dir);
+            try std.Io.Dir.cwd().createDirPath(test_io, pass_dir);
+            const wal_p = try std.fs.path.join(base_gpa, &.{ pass_dir, "root.wal" });
+            defer base_gpa.free(wal_p);
+
+            var reg = try tools.Registry.init(base_gpa, false);
+            defer reg.deinit();
+
+            const root = try Session.create(&allocs, test_io, .{
+                .wal_path = wal_p,
+                .sessions_dir = pass_dir,
+                .cwd = pass_dir,
+                .endpoint_url = "http://127.0.0.1:1/v1",
+                .max_child_depth = 2,
+            }, ext, &reg);
+            defer root.deinit();
+
+            const mgr = try ensureChildManager(root);
+            var sub_cfg = try root.resolveSubagentConfig(base_gpa, .{
+                .objective = "oom child",
+                .role = "explore",
+                .mode = .background,
+            });
+            defer sub_cfg.deinit(base_gpa);
+
+            const start_idx = fa.alloc_index.load(.acquire);
+            var spawned = spawnChildFromConfig(root, a, &sub_cfg, "oom child", "c_d6", .background) catch |err| {
+                // Verify zero phantom SessionManager entries and zero phantom parent ChildRecords on OOM!
+                mgr.mutex.lockUncancelable(test_io);
+                const entries_len = mgr.entries.items.len;
+                mgr.mutex.unlock(test_io);
+                try std.testing.expectEqual(@as(usize, 0), entries_len);
+                root.mailbox_mutex.lockUncancelable(test_io);
+                const child_len = root.children.items.len;
+                const spawns_tot = root.total_spawns;
+                root.mailbox_mutex.unlock(test_io);
+                try std.testing.expectEqual(@as(usize, 0), child_len);
+                try std.testing.expectEqual(@as(usize, 0), spawns_tot);
+                return err;
+            };
+            fa.fail_index = std.math.maxInt(usize);
+            defer spawned.deinit(a);
+            const end_idx = fa.alloc_index.load(.acquire);
+            _ = root.cancelChildSession(spawned.child_session_id);
+            const wait_ids = [_][]const u8{spawned.child_session_id};
+            if (try root.waitAny(base_gpa, &wait_ids, null)) |*c| {
+                var cm = c.*;
+                cm.deinit(base_gpa);
+            }
+            return .{ .start_idx = start_idx, .end_idx = end_idx };
+        }
+    }.exec;
+
+    const bounds = try runPass(gpa, io, sdir, &ext_d6, main_tid, 0, null);
+    var fi = bounds.start_idx;
+    var saw_oom = false;
+    while (fi < bounds.end_idx) : (fi += 1) {
+        if (runPass(gpa, io, sdir, &ext_d6, main_tid, fi + 1, fi)) |_| {} else |err| {
+            try std.testing.expect(err == error.OutOfMemory or err == error.WriteFailed);
+            saw_oom = true;
+        }
+    }
+    try std.testing.expect(saw_oom);
+
+    // Also fault-inject sendInputImpl pre-runner/mailbox allocations against an idle running child
+    const send_dir = try std.fs.path.join(gpa, &.{ sdir, "send_oom" });
+    defer gpa.free(send_dir);
+    try std.Io.Dir.cwd().createDirPath(io, send_dir);
+    var ext_s = try ext_mod.ExtManager.load(gpa, io, send_dir, .{ .global_dir = send_dir });
+    defer ext_s.deinit();
+    var reg_s = try tools.Registry.init(gpa, false);
+    defer reg_s.deinit();
+    const allocs_s = mem_mod.Allocators.init(gpa);
+    const parent_s = try Session.create(&allocs_s, io, .{ .cwd = send_dir, .max_child_depth = 1 }, &ext_s, &reg_s);
+    defer parent_s.deinit();
+    const mgr_s = try ensureChildManager(parent_s);
+    const child_s = try Session.create(&allocs_s, io, .{
+        .cwd = send_dir,
+        .shared_resources = &mgr_s.shared,
+        .lineage = .{
+            .session_id = "sub_d6_si",
+            .parent_session_id = parent_s.sessionId(),
+            .root_session_id = parent_s.sessionId(),
+            .depth = 1,
+            .role = "explore",
+        },
+    }, &ext_s, &reg_s);
+    const e_s = try mgr_s.registerSession("sub_d6_si", child_s);
+    _ = e_s;
+
+    var fa_base = std.testing.FailingAllocator.init(gpa, .{});
+    const prev_allocs = child_s.allocs;
+    const fa_base_allocs = mem_mod.Allocators.init(fa_base.allocator());
+    child_s.allocs = &fa_base_allocs;
+    var sr_ok = try sendInputImpl(parent_s, fa_base.allocator(), .{
+        .message_id = "msg_ok_0",
+        .sender_session_id = parent_s.sessionId(),
+        .target_session_id = "sub_d6_si",
+        .generation = 0,
+        .mode = .follow_up,
+        .text = "hello",
+    });
+    sr_ok.deinit(fa_base.allocator());
+    const si_count = fa_base.alloc_index;
+    child_s.allocs = prev_allocs;
+
+    var k: usize = 0;
+    var si_oom = false;
+    while (k < si_count) : (k += 1) {
+        var fa_k = std.testing.FailingAllocator.init(gpa, .{ .fail_index = k });
+        const fa_k_allocs = mem_mod.Allocators.init(fa_k.allocator());
+        child_s.allocs = &fa_k_allocs;
+        const mid = try gpa.print("msg_oom_{d}", .{k});
+        defer gpa.free(mid);
+        if (sendInputImpl(parent_s, fa_k.allocator(), .{
+            .message_id = mid,
+            .sender_session_id = parent_s.sessionId(),
+            .target_session_id = "sub_d6_si",
+            .generation = 0,
+            .mode = .follow_up,
+            .text = "should fail cleanly",
+        })) |*sr| {
+            var m = sr.*;
+            m.deinit(fa_k.allocator());
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            si_oom = true;
+            child_s.mailbox_mutex.lockUncancelable(io);
+            try std.testing.expect(!child_s.mailbox_seen_input_ids.contains(mid));
+            child_s.mailbox_mutex.unlock(io);
+        }
+        child_s.allocs = prev_allocs;
+    }
+    try std.testing.expect(si_oom);
+}
+
+test "D-7a: interruptScoped(.current_turn) leaves prior-turn child running while cancelling active turn tree" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const sdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "ws_d7a" });
+    defer gpa.free(sdir);
+    try std.Io.Dir.cwd().createDirPath(io, sdir);
+    const agents_d = try std.fs.path.join(gpa, &.{ sdir, ".zbit", "agents" });
+    defer gpa.free(agents_d);
+    try std.Io.Dir.cwd().createDirPath(io, agents_d);
+    const role_p = try std.fs.path.join(gpa, &.{ agents_d, "explore.md" });
+    defer gpa.free(role_p);
+    try agentTestWrite0600File(io, role_p,
+        \\---
+        \\name: explore
+        \\description: Explorer agent
+        \\tools: [read]
+        \\max_steps: 4
+        \\---
+        \\Explore.
+    );
+
+    const ScopedServer = struct {
+        io: std.Io,
+        gpa: std.mem.Allocator,
+        server: std.Io.net.Server,
+        t1_child_started: std.atomic.Value(bool) = .init(false),
+        t1_child_interrupted: std.atomic.Value(bool) = .init(false),
+        t2_child_started: std.atomic.Value(bool) = .init(false),
+        t2_root_blocked: std.atomic.Value(bool) = .init(false),
+        release_t2: std.atomic.Value(bool) = .init(false),
+        release_t1_child: std.atomic.Value(bool) = .init(false),
+        t1_step: std.atomic.Value(usize) = .init(0),
+        t2_step: std.atomic.Value(usize) = .init(0),
+
+        fn serveLoop(self: *@This()) void {
+            var grp: std.Io.Group = .init;
+            var accepted: usize = 0;
+            while (accepted < 6) : (accepted += 1) {
+                const stream = self.server.accept(self.io) catch break;
+                grp.concurrent(self.io, handleConn, .{ self, stream }) catch {
+                    stream.close(self.io);
+                    break;
+                };
+            }
+            grp.await(self.io) catch {};
+        }
+
+        fn handleConn(self: *@This(), stream: std.Io.net.Stream) void {
+            defer stream.close(self.io);
+            var rbuf: [16 * 1024]u8 = undefined;
+            var r = stream.reader(self.io, &rbuf);
+            var wbuf: [4096]u8 = undefined;
+            var w = stream.writer(self.io, &wbuf);
+            var clen: usize = 0;
+            while (r.interface.takeDelimiter('\n') catch null) |raw| {
+                const line = std.mem.trimEnd(u8, raw, "\r");
+                if (line.len == 0) break;
+                if (std.ascii.startsWithIgnoreCase(line, "Content-Length:")) {
+                    clen = std.fmt.parseInt(usize, std.mem.trim(u8, line["Content-Length:".len..], " \t"), 10) catch 0;
+                }
+            }
+            const body = self.gpa.alloc(u8, clen) catch return;
+            defer self.gpa.free(body);
+            if (clen > 0) _ = r.interface.readSliceAll(body) catch {};
+
+            if (std.mem.indexOf(u8, body, "root_turn_2") != null) {
+                const s = self.t2_step.fetchAdd(1, .acq_rel);
+                if (s == 0) {
+                    const sse =
+                        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"t2_sp\",\"function\":{\"name\":\"task\",\"arguments\":\"{\\\"role\\\":\\\"explore\\\",\\\"objective\\\":\\\"bg_from_t2\\\",\\\"background\\\":true}\"}}]}}]}\n\n" ++
+                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
+                        "data: [DONE]\n\n";
+                    w.interface.print("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ sse.len, sse }) catch {};
+                    w.interface.flush() catch {};
+                    return;
+                }
+                self.t2_root_blocked.store(true, .release);
+                var n: usize = 0;
+                while (n < 600 and !self.release_t2.load(.acquire)) : (n += 1) {
+                    self.io.sleep(.fromMilliseconds(5), .awake) catch break;
+                }
+                return;
+            }
+            if (std.mem.indexOf(u8, body, "root_turn_1") != null) {
+                const s = self.t1_step.fetchAdd(1, .acq_rel);
+                const sse = if (s == 0)
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"t1_sp\",\"function\":{\"name\":\"task\",\"arguments\":\"{\\\"role\\\":\\\"explore\\\",\\\"objective\\\":\\\"bg_from_t1\\\",\\\"background\\\":true}\"}}]}}]}\n\n" ++
+                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
+                        "data: [DONE]\n\n"
+                else
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"turn1_done\"}}]}\n\n" ++
+                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n" ++
+                        "data: [DONE]\n\n";
+                w.interface.print("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ sse.len, sse }) catch {};
+                w.interface.flush() catch {};
+                return;
+            }
+            if (std.mem.indexOf(u8, body, "bg_from_t2") != null) {
+                self.t2_child_started.store(true, .release);
+                var n: usize = 0;
+                while (n < 600 and !self.release_t2.load(.acquire)) : (n += 1) {
+                    self.io.sleep(.fromMilliseconds(5), .awake) catch break;
+                }
+                return;
+            }
+            if (std.mem.indexOf(u8, body, "bg_from_t1") != null) {
+                self.t1_child_started.store(true, .release);
+                var n: usize = 0;
+                while (n < 600 and !self.release_t1_child.load(.acquire)) : (n += 1) {
+                    self.io.sleep(.fromMilliseconds(5), .awake) catch break;
+                }
+                if (!self.release_t1_child.load(.acquire)) self.t1_child_interrupted.store(true, .release);
+                return;
+            }
+        }
+    };
+
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var srv = try addr.listen(io, .{ .reuse_address = true });
+    defer srv.deinit(io);
+    const ep = try gpa.print("http://127.0.0.1:{d}/v1", .{srv.socket.address.getPort()});
+    defer gpa.free(ep);
+
+    var mock: ScopedServer = .{ .io = io, .gpa = gpa, .server = srv };
+    var srv_grp: std.Io.Group = .init;
+    try srv_grp.concurrent(io, ScopedServer.serveLoop, .{&mock});
+    errdefer srv_grp.cancel(io);
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, sdir, .{ .global_dir = sdir, .permission_mode = .full_access });
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const waitDone = struct {
+        fn run(sess: *Session, test_io: std.Io, target_turn_id: u64) ![]u8 {
+            var iter: usize = 0;
+            while (iter < 400) : (iter += 1) {
+                while (sess.pollEvent()) |ev| {
+                    defer sess.freeEvent(ev);
+                    if (ev.payload == .done and ev.payload.done.turn_id == target_turn_id) {
+                        return try sess.allocs.l0.dupe(u8, ev.payload.done.err_msg);
+                    }
+                }
+                try test_io.sleep(.fromMilliseconds(5), .awake);
+            }
+            return error.TimedOut;
+        }
+    }.run;
+
+    const mgr = try SessionManager.create(&allocs, io, .{});
+    defer mgr.deinit();
+    const root_entry = try mgr.createRootSession("root_d7a", .{
+        .cwd = sdir,
+        .endpoint_url = ep,
+        .model = "mock-model",
+        .max_child_depth = 2,
+    }, &ext, &reg);
+    try mgr.startEntryRunner(root_entry);
+
+    // Turn 1 spawns background child_t1 and completes normally
+    try root_entry.session.pushCommand(.{ .send_turn = .{ .client_op_id = "op_t1", .prompt = "root_turn_1" } });
+    const d1_msg = try waitDone(root_entry.session, io, 1);
+    gpa.free(d1_msg);
+    var n: usize = 0;
+    while (n < 400 and !mock.t1_child_started.load(.acquire)) : (n += 1) {
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+    try std.testing.expect(mock.t1_child_started.load(.acquire));
+
+    // Turn 2 spawns background child_t2 and blocks on its 2nd LLM step
+    try root_entry.session.pushCommand(.{ .send_turn = .{ .client_op_id = "op_t2", .prompt = "root_turn_2" } });
+    n = 0;
+    while (n < 400 and (!mock.t2_child_started.load(.acquire) or !mock.t2_root_blocked.load(.acquire))) : (n += 1) {
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+    try std.testing.expect(mock.t2_child_started.load(.acquire));
+    try std.testing.expect(mock.t2_root_blocked.load(.acquire));
+
+    // Scoped current_turn interrupt cancels Turn 2 + child_t2 ONLY; child_t1 stays running!
+    try root_entry.session.interruptScoped(.current_turn);
+    mock.release_t2.store(true, .release);
+    const d2_msg = try waitDone(root_entry.session, io, 2);
+    defer gpa.free(d2_msg);
+    try std.testing.expectEqualStrings("interrupted", d2_msg);
+    var t1_cid_owned: []u8 = &.{};
+    defer if (t1_cid_owned.len > 0) gpa.free(t1_cid_owned);
+    var t2_cid_owned: []u8 = &.{};
+    defer if (t2_cid_owned.len > 0) gpa.free(t2_cid_owned);
+    {
+        root_entry.session.mailbox_mutex.lockUncancelable(io);
+        defer root_entry.session.mailbox_mutex.unlock(io);
+        for (root_entry.session.children.items) |cr| {
+            if (cr.parent_turn_id == 1) {
+                t1_cid_owned = try gpa.dupe(u8, cr.child_session_id);
+            } else if (cr.parent_turn_id == 2) {
+                t2_cid_owned = try gpa.dupe(u8, cr.child_session_id);
+            }
+        }
+    }
+    try std.testing.expect(t1_cid_owned.len > 0);
+    try std.testing.expect(t2_cid_owned.len > 0);
+
+    // child_t2 (Turn 2) MUST terminate as .interrupted; child_t1 (Turn 1) MUST remain running!
+    const ids_t2 = [_][]const u8{t2_cid_owned};
+    var comp_t2 = (try root_entry.session.waitAny(gpa, &ids_t2, null)).?;
+    defer comp_t2.deinit(gpa);
+    try std.testing.expectEqual(TurnEndStatus.interrupted, comp_t2.status);
+    try std.testing.expect(!mock.t1_child_interrupted.load(.acquire));
+    {
+        root_entry.session.mailbox_mutex.lockUncancelable(io);
+        defer root_entry.session.mailbox_mutex.unlock(io);
+        for (root_entry.session.children.items) |cr| {
+            if (cr.parent_turn_id == 1) {
+                try std.testing.expect(cr.status == .running);
+            }
+        }
+    }
+
+    // Now whole_tree interrupt cancels child_t1 too!
+    try root_entry.session.interruptScoped(.whole_tree);
+    mock.release_t1_child.store(true, .release);
+    var t1_status: SubagentStatus = .running;
+    n = 0;
+    while (n < 400) : (n += 1) {
+        {
+            root_entry.session.mailbox_mutex.lockUncancelable(io);
+            for (root_entry.session.children.items) |cr| {
+                if (std.mem.eql(u8, cr.child_session_id, t1_cid_owned)) {
+                    t1_status = cr.status;
+                    break;
+                }
+            }
+            root_entry.session.mailbox_mutex.unlock(io);
+        }
+        if (t1_status != .running) break;
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+    try std.testing.expectEqual(SubagentStatus.interrupted, t1_status);
+    try srv_grp.await(io);
+}
+
+test "D-7b: accepted-but-unstarted queued child turn cancels cleanly and does not poison subsequent turn" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const sdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "ws_d7b" });
+    defer gpa.free(sdir);
+    try std.Io.Dir.cwd().createDirPath(io, sdir);
+
+    const SimpleMock = struct {
+        io: std.Io,
+        gpa: std.mem.Allocator,
+        server: std.Io.net.Server,
+        http_calls: std.atomic.Value(usize) = .init(0),
+        fn serveOnce(self: *@This()) void {
+            const stream = self.server.accept(self.io) catch return;
+            defer stream.close(self.io);
+            var rbuf: [8192]u8 = undefined;
+            var r = stream.reader(self.io, &rbuf);
+            var wbuf: [4096]u8 = undefined;
+            var w = stream.writer(self.io, &wbuf);
+            var clen: usize = 0;
+            while (r.interface.takeDelimiter('\n') catch null) |raw| {
+                const line = std.mem.trimEnd(u8, raw, "\r");
+                if (line.len == 0) break;
+                if (std.ascii.startsWithIgnoreCase(line, "Content-Length:")) {
+                    clen = std.fmt.parseInt(usize, std.mem.trim(u8, line["Content-Length:".len..], " \t"), 10) catch 0;
+                }
+            }
+            const body = self.gpa.alloc(u8, clen) catch return;
+            defer self.gpa.free(body);
+            if (clen > 0) _ = r.interface.readSliceAll(body) catch {};
+            _ = self.http_calls.fetchAdd(1, .acq_rel);
+            const sse =
+                "data: {\"choices\":[{\"delta\":{\"content\":\"second_turn_ok\"}}]}\n\n" ++
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n" ++
+                "data: [DONE]\n\n";
+            w.interface.print("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ sse.len, sse }) catch {};
+            w.interface.flush() catch {};
+        }
+    };
+
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var srv = try addr.listen(io, .{ .reuse_address = true });
+    defer srv.deinit(io);
+    const ep = try gpa.print("http://127.0.0.1:{d}/v1", .{srv.socket.address.getPort()});
+    defer gpa.free(ep);
+
+    var mock: SimpleMock = .{ .io = io, .gpa = gpa, .server = srv };
+    var srv_grp: std.Io.Group = .init;
+    try srv_grp.concurrent(io, SimpleMock.serveOnce, .{&mock});
+    errdefer srv_grp.cancel(io);
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, sdir, .{ .global_dir = sdir });
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const parent = try Session.create(&allocs, io, .{ .cwd = sdir, .max_child_depth = 1 }, &ext, &reg);
+    defer parent.deinit();
+    const mgr = try ensureChildManager(parent);
+
+    const child = try Session.create(&allocs, io, .{
+        .cwd = sdir,
+        .endpoint_url = ep,
+        .model = "mock-model",
+        .shared_resources = &mgr.shared,
+        .lineage = .{
+            .session_id = "sub_d7b",
+            .parent_session_id = parent.sessionId(),
+            .root_session_id = parent.sessionId(),
+            .depth = 1,
+            .role = "explore",
+        },
+    }, &ext, &reg);
+    child.parent_session = parent;
+
+    const entry = try mgr.registerSession("sub_d7b", child);
+    parent.mailbox_mutex.lockUncancelable(io);
+    try parent.children.append(gpa, .{
+        .child_session_id = try gpa.dupe(u8, "sub_d7b"),
+        .parent_session_id = try gpa.dupe(u8, parent.sessionId()),
+        .role = try gpa.dupe(u8, "explore"),
+        .objective = try gpa.dupe(u8, "queued op"),
+        .host_op_id = generateHostOpIdHex(io),
+        .isolation = .shared_readonly,
+        .parent_turn_id = 1,
+        .parent_branch_generation = 0,
+        .status = .running,
+        .session = child,
+    });
+    parent.mailbox_mutex.unlock(io);
+
+    // Enqueue initial turn while runner has NOT started yet (accepted-but-unstarted queued turn)
+    var sr1 = try sendInputImpl(parent, gpa, .{
+        .message_id = "msg_d7b_1",
+        .sender_session_id = parent.sessionId(),
+        .target_session_id = "sub_d7b",
+        .generation = 0,
+        .mode = .initial,
+        .text = "cancelled_before_start",
+    });
+    sr1.deinit(gpa);
+    try std.testing.expect(child.hasCancellableWork());
+    try std.testing.expect(!child.isTurnActive());
+
+    // Cancel via parent BEFORE runner executes Turn 1; then start runner -> ZERO HTTP calls, status == .interrupted
+    try std.testing.expectEqual(Session.ChildCancelOutcome.interrupted, parent.cancelChildSession("sub_d7b"));
+    try std.testing.expect(!child.hasCancellableWork());
+    try mgr.startEntryRunner(entry);
+
+    const ids = [_][]const u8{"sub_d7b"};
+    var comp1 = (try parent.waitAny(gpa, &ids, null)).?;
+    defer comp1.deinit(gpa);
+    try std.testing.expectEqual(TurnEndStatus.interrupted, comp1.status);
+    try std.testing.expectEqual(@as(usize, 0), mock.http_calls.load(.acquire));
+
+    // Subsequent follow_up turn (`epoch > cancelled_through`) MUST NOT be poisoned by earlier queued cancel!
+    // Reset parent child status to running to track the follow-up turn completion cleanly.
+    {
+        parent.mailbox_mutex.lockUncancelable(io);
+        defer parent.mailbox_mutex.unlock(io);
+        parent.children.items[0].status = .running;
+    }
+    var sr2 = try sendInputImpl(parent, gpa, .{
+        .message_id = "msg_d7b_2",
+        .sender_session_id = parent.sessionId(),
+        .target_session_id = "sub_d7b",
+        .generation = 0,
+        .mode = .follow_up,
+        .text = "second_turn_after_cancel",
+    });
+    sr2.deinit(gpa);
+    var comp2 = (try parent.waitAny(gpa, &ids, null)).?;
+    defer comp2.deinit(gpa);
+    try std.testing.expectEqual(TurnEndStatus.completed, comp2.status);
+    try std.testing.expectEqual(@as(usize, 1), mock.http_calls.load(.acquire));
+    try srv_grp.await(io);
+}
+
+test "exhaustive 0..N FailingAllocator: Session.spawn(.worktree), prepareWorktreeIsolation, and Session.sendInput never leak or return WriteFailed" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const base_rel = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(base_rel);
+    const base_dir = try std.Io.Dir.cwd().realPathFileAlloc(io, base_rel, gpa);
+    defer gpa.free(base_dir);
+    const repo_dir = try std.fs.path.join(gpa, &.{ base_dir, "repo" });
+    defer gpa.free(repo_dir);
+    try std.Io.Dir.cwd().createDirPath(io, repo_dir);
+    const repo_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, repo_dir, gpa);
+    defer gpa.free(repo_abs);
+
+    const init_r = try runGitWorktreeCmd(io, gpa, null, repo_abs, &.{ "git", "init" });
+    defer gpa.free(init_r.stdout);
+    try std.testing.expect(init_r.ok);
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/hello.txt", .data = "v1\n" });
+    const add_r = try runGitWorktreeCmd(io, gpa, null, repo_abs, &.{ "git", "add", "hello.txt" });
+    defer gpa.free(add_r.stdout);
+    try std.testing.expect(add_r.ok);
+    const ci_r = try runGitWorktreeCmd(io, gpa, null, repo_abs, &.{ "git", "-c", "user.name=t", "-c", "user.email=t@e", "commit", "-m", "init" });
+    defer gpa.free(ci_r.stdout);
+    try std.testing.expect(ci_r.ok);
+
+    try tmp.dir.createDirPath(io, "repo/agents");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/agents/wt_coder.md",
+        .data = "---\nname: wt_coder\ntools: read, write\nisolation: worktree\n---\nWrite code safely.\n",
+    });
+
+    // 1. Direct prepareWorktreeIsolation across 0..wt_allocs single-shot FailingAllocator
+    const wt_sdir = try std.fs.path.join(gpa, &.{ repo_abs, "wt_direct_sessions" });
+    defer gpa.free(wt_sdir);
+    var fa_wt_base = std.testing.FailingAllocator.init(gpa, .{});
+    var wt_base = (try prepareWorktreeIsolation(io, fa_wt_base.allocator(), null, repo_abs, wt_sdir, "wt_coder")).?;
+    const wt_allocs = fa_wt_base.alloc_index;
+    _ = cleanupWorktreeIsolation(io, gpa, null, wt_base.repo_root, wt_base.worktree_path, true);
+    wt_base.deinit(gpa);
+
+    var wt_saw_oom = false;
+    for (0..wt_allocs) |idx| {
+        var fa_wt = std.testing.FailingAllocator.init(gpa, .{ .fail_index = idx });
+        if (prepareWorktreeIsolation(io, fa_wt.allocator(), null, repo_abs, wt_sdir, "wt_coder")) |wt_opt| {
+            if (wt_opt) |wt| {
+                var owned_wt = wt;
+                _ = cleanupWorktreeIsolation(io, gpa, null, owned_wt.repo_root, owned_wt.worktree_path, true);
+                owned_wt.deinit(fa_wt.allocator());
+            }
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            wt_saw_oom = true;
+        }
+    }
+    try std.testing.expect(wt_saw_oom);
+    const wt_parent_dir = try std.fs.path.join(gpa, &.{ wt_sdir, "worktrees" });
+    defer gpa.free(wt_parent_dir);
+    if (std.Io.Dir.cwd().openDir(io, wt_parent_dir, .{ .iterate = true })) |d| {
+        var dir = d;
+        defer dir.close(io);
+        var it = dir.iterate();
+        try std.testing.expect((try it.next(io)) == null);
+    } else |_| {}
+
+    // 2. Session.spawn with `.worktree` across 0..spawn_allocs using MainThreadFailingAlloc
+    const MainThreadFailingAlloc = struct {
+        backing: std.mem.Allocator,
+        main_tid: std.Thread.Id,
+        alloc_index: std.atomic.Value(usize) = .init(0),
+        fail_index: usize = std.math.maxInt(usize),
+
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{
+                .ptr = self,
+                .vtable = &.{
+                    .alloc = allocFn,
+                    .resize = resizeFn,
+                    .remap = remapFn,
+                    .free = freeFn,
+                },
+            };
+        }
+
+        fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (std.Thread.getCurrentId() == self.main_tid) {
+                const idx = self.alloc_index.fetchAdd(1, .acq_rel);
+                if (idx >= self.fail_index) return null;
+            }
+            return self.backing.rawAlloc(len, alignment, ret_addr);
+        }
+
+        fn resizeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.backing.rawResize(memory, alignment, new_len, ret_addr);
+        }
+
+        fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (std.Thread.getCurrentId() == self.main_tid) {
+                const idx = self.alloc_index.fetchAdd(1, .acq_rel);
+                if (idx >= self.fail_index) return null;
+            }
+            return self.backing.rawRemap(memory, alignment, new_len, ret_addr);
+        }
+
+        fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.backing.rawFree(memory, alignment, ret_addr);
+        }
+    };
+
+    var ext = try ExtManager.load(gpa, io, repo_abs, .{ .global_dir = repo_abs });
+    defer ext.deinit();
+    var reg = try Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const main_tid = std.Thread.getCurrentId();
+    const runSpawnPass = struct {
+        fn exec(
+            base_gpa: std.mem.Allocator,
+            test_io: std.Io,
+            s_base: []const u8,
+            r_abs: []const u8,
+            ext_m: *ExtManager,
+            tool_reg: *Registry,
+            tid: std.Thread.Id,
+            pass_id: usize,
+            fail_idx_opt: ?usize,
+        ) !usize {
+            var fa: MainThreadFailingAlloc = .{
+                .backing = base_gpa,
+                .main_tid = tid,
+                .fail_index = fail_idx_opt orelse std.math.maxInt(usize),
+            };
+            const a = fa.allocator();
+            var allocs = mem_mod.Allocators.init(base_gpa);
+
+            const pass_dir = try base_gpa.print("{s}/sp_{d}", .{ s_base, pass_id });
+            defer base_gpa.free(pass_dir);
+            try std.Io.Dir.cwd().createDirPath(test_io, pass_dir);
+            const wal_p = try std.fs.path.join(base_gpa, &.{ pass_dir, "root.wal" });
+            defer base_gpa.free(wal_p);
+
+            const root = try Session.create(&allocs, test_io, .{
+                .wal_path = wal_p,
+                .sessions_dir = pass_dir,
+                .cwd = r_abs,
+                .endpoint_url = "http://127.0.0.1:1/v1",
+                .max_child_depth = 2,
+            }, ext_m, tool_reg);
+            defer {
+                allocs.l0 = base_gpa;
+                root.deinit();
+            }
+
+            allocs.l0 = a;
+            var spawned = root.spawn(a, .{
+                .role = "wt_coder",
+                .objective = "oom spawn worktree",
+                .mode = .background,
+            }) catch |err| {
+                fa.fail_index = std.math.maxInt(usize);
+                allocs.l0 = base_gpa;
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                if (root.manager) |mgr| {
+                    mgr.mutex.lockUncancelable(test_io);
+                    const elen = mgr.entries.items.len;
+                    mgr.mutex.unlock(test_io);
+                    try std.testing.expectEqual(@as(usize, 0), elen);
+                }
+                root.mailbox_mutex.lockUncancelable(test_io);
+                const clen = root.children.items.len;
+                const tot = root.total_spawns;
+                root.mailbox_mutex.unlock(test_io);
+                try std.testing.expectEqual(@as(usize, 0), clen);
+                try std.testing.expectEqual(@as(usize, 0), tot);
+
+                const p_wt = try std.fs.path.join(base_gpa, &.{ pass_dir, "worktrees" });
+                defer base_gpa.free(p_wt);
+                if (std.Io.Dir.cwd().openDir(test_io, p_wt, .{ .iterate = true })) |d| {
+                    var dir = d;
+                    defer dir.close(test_io);
+                    var it = dir.iterate();
+                    try std.testing.expect((try it.next(test_io)) == null);
+                } else |_| {}
+                return err;
+            };
+            fa.fail_index = std.math.maxInt(usize);
+            allocs.l0 = base_gpa;
+            const total_allocs = fa.alloc_index.load(.acquire);
+            defer spawned.deinit(a);
+            _ = root.closeChild(spawned.child_session_id);
+            const wait_ids = [_][]const u8{spawned.child_session_id};
+            if (try root.waitAny(base_gpa, &wait_ids, null)) |*c| {
+                var cm = c.*;
+                cm.deinit(base_gpa);
+            }
+            return total_allocs;
+        }
+    }.exec;
+
+    const spawn_allocs = try runSpawnPass(gpa, io, base_dir, repo_abs, &ext, &reg, main_tid, 0, null);
+    var spawn_saw_oom = false;
+    for (0..spawn_allocs) |fi| {
+        if (runSpawnPass(gpa, io, base_dir, repo_abs, &ext, &reg, main_tid, fi + 1, fi)) |_| {} else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            spawn_saw_oom = true;
+        }
+    }
+    try std.testing.expect(spawn_saw_oom);
+
+    // 3. Session.sendInput across all early-return & accepted paths with FailingAllocator
+    const send_dir = try std.fs.path.join(gpa, &.{ base_dir, "send_oom" });
+    defer gpa.free(send_dir);
+    try std.Io.Dir.cwd().createDirPath(io, send_dir);
+    var allocs_s = mem_mod.Allocators.init(gpa);
+    const parent_s = try Session.create(&allocs_s, io, .{ .cwd = send_dir, .max_child_depth = 1 }, &ext, &reg);
+    defer parent_s.deinit();
+
+    // 3a. No manager active (.not_found early return)
+    {
+        var fa_nm_base = std.testing.FailingAllocator.init(gpa, .{});
+        var sr0 = try parent_s.sendInput(fa_nm_base.allocator(), .{
+            .message_id = "m_nm",
+            .sender_session_id = parent_s.sessionId(),
+            .target_session_id = "missing",
+            .generation = 0,
+            .mode = .follow_up,
+            .text = "hi",
+        });
+        sr0.deinit(fa_nm_base.allocator());
+        for (0..fa_nm_base.alloc_index) |k| {
+            var fa_k = std.testing.FailingAllocator.init(gpa, .{ .fail_index = k });
+            if (parent_s.sendInput(fa_k.allocator(), .{
+                .message_id = "m_nm",
+                .sender_session_id = parent_s.sessionId(),
+                .target_session_id = "missing",
+                .generation = 0,
+                .mode = .follow_up,
+                .text = "hi",
+            })) |*sr| {
+                var m = sr.*;
+                m.deinit(fa_k.allocator());
+            } else |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+            }
+        }
+    }
+
+    // 3b. With manager & idle child: missing child, wrong_generation, and accepted follow_up
+    const mgr_s = try ensureChildManager(parent_s);
+    const child_s = try Session.create(&allocs_s, io, .{
+        .cwd = send_dir,
+        .shared_resources = &mgr_s.shared,
+        .lineage = .{
+            .session_id = "sub_oom_si",
+            .parent_session_id = parent_s.sessionId(),
+            .root_session_id = parent_s.sessionId(),
+            .depth = 1,
+            .role = "explore",
+        },
+    }, &ext, &reg);
+    _ = try mgr_s.registerSession("sub_oom_si", child_s);
+
+    const cases = [_]struct {
+        target: []const u8,
+        gen: u32,
+        prefix: []const u8,
+    }{
+        .{ .target = "no_such_child", .gen = 0, .prefix = "miss" },
+        .{ .target = "sub_oom_si", .gen = 99, .prefix = "wgen" },
+        .{ .target = "sub_oom_si", .gen = 0, .prefix = "acc" },
+    };
+    for (cases) |tc| {
+        var fa_base = std.testing.FailingAllocator.init(gpa, .{});
+        const fa_base_allocs = mem_mod.Allocators.init(fa_base.allocator());
+        child_s.allocs = &fa_base_allocs;
+        const base_mid = try gpa.print("{s}_base", .{tc.prefix});
+        defer gpa.free(base_mid);
+        var sr_ok = try parent_s.sendInput(fa_base.allocator(), .{
+            .message_id = base_mid,
+            .sender_session_id = parent_s.sessionId(),
+            .target_session_id = tc.target,
+            .generation = tc.gen,
+            .mode = .follow_up,
+            .text = "payload",
+        });
+        sr_ok.deinit(fa_base.allocator());
+        const n_allocs = fa_base.alloc_index;
+        child_s.allocs = &allocs_s;
+
+        for (0..n_allocs) |k| {
+            var fa_k = std.testing.FailingAllocator.init(gpa, .{ .fail_index = k });
+            const fa_k_allocs = mem_mod.Allocators.init(fa_k.allocator());
+            child_s.allocs = &fa_k_allocs;
+            const mid = try gpa.print("{s}_{d}", .{ tc.prefix, k });
+            defer gpa.free(mid);
+            if (parent_s.sendInput(fa_k.allocator(), .{
+                .message_id = mid,
+                .sender_session_id = parent_s.sessionId(),
+                .target_session_id = tc.target,
+                .generation = tc.gen,
+                .mode = .follow_up,
+                .text = "payload",
+            })) |*sr| {
+                var m = sr.*;
+                m.deinit(fa_k.allocator());
+            } else |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                child_s.mailbox_mutex.lockUncancelable(io);
+                try std.testing.expect(!child_s.mailbox_seen_input_ids.contains(mid));
+                child_s.mailbox_mutex.unlock(io);
+            }
+            child_s.allocs = &allocs_s;
+        }
+    }
+}
+
+test "trace emits lineage fields, deduplicated session_l0, and AggItem max_single metrics" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const allocs = mem_mod.Allocators.init(gpa);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "ws");
+    try tmp.dir.createDirPath(io, "sessions");
+    const ws_abs = try tmp.dir.realPathFileAlloc(io, "ws", gpa);
+    defer gpa.free(ws_abs);
+    const sessions_abs = try tmp.dir.realPathFileAlloc(io, "sessions", gpa);
+    defer gpa.free(sessions_abs);
+    const trace_path = try std.fs.path.join(gpa, &.{ sessions_abs, "trace.jsonl" });
+    defer gpa.free(trace_path);
+
+    var env_map: std.process.Environ.Map = .init(gpa);
+    defer env_map.deinit();
+    try env_map.put("ZBIT_TRACE_FILE", trace_path);
+    mem_mod.initTraceFromEnv(io, &env_map);
+    defer mem_mod.deinitTrace(io);
+
+    var ext = try ext_mod.ExtManager.load(gpa, io, ws_abs, .{});
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const root_wal = try std.fs.path.join(gpa, &.{ sessions_abs, "s_root.wal" });
+    defer gpa.free(root_wal);
+    const root_wal2 = try std.fs.path.join(gpa, &.{ sessions_abs, "s_root_2.wal" });
+    defer gpa.free(root_wal2);
+    const child_wal = try std.fs.path.join(gpa, &.{ sessions_abs, "sub_1_abcd.wal" });
+    defer gpa.free(child_wal);
+
+    // Seed non-empty session_meta on root_wal so A -> B -> A WAL switch-back sees a valid non-empty WAL
+    {
+        var w1 = try store.WalWriter.open(io, root_wal);
+        defer w1.deinit(io);
+        _ = try w1.appendBatchFsync(io, gpa, &.{.{
+            .seq = 0,
+            .branch_generation = 0,
+            .kind = .session_meta,
+            .turn_id = 0,
+            .step_idx = 0,
+            .attempt_id = 0,
+            .call_id = "",
+            .payload_json = "{}",
+        }});
+    }
+
+    const root_sess = try Session.create(&allocs, io, .{
+        .cwd = ws_abs,
+        .wal_path = root_wal,
+        .sessions_dir = sessions_abs,
+        .model = "mock-root-model",
+    }, &ext, &reg);
+    defer root_sess.deinit();
+
+    var child_reg = try tools.Registry.init(gpa, true);
+    defer child_reg.deinit();
+    const child_sess = try Session.create(&allocs, io, .{
+        .cwd = ws_abs,
+        .wal_path = child_wal,
+        .model = "mock-child-model",
+        .lineage = .{
+            .session_id = "sub_1_abcd",
+            .parent_session_id = "s_root",
+            .root_session_id = "s_root",
+            .depth = 1,
+            .role = "explore",
+        },
+    }, &ext, &child_reg);
+    defer child_sess.deinit();
+
+    // Emit multiple trace events and LLM requests on root & child
+    traceEmitEvent(root_sess, 1, .{ .tool_start = .{
+        .call_id = "call_1",
+        .name = "bash",
+        .args_summary = "echo hi",
+    } });
+    traceEmitEvent(child_sess, 2, .{ .done = .{
+        .turn_id = 1,
+        .ok = true,
+        .err_msg = "",
+    } });
+
+    // Append 3 tool_result history entries for bash (100B, 8000B, 200B) to verify max_single_*
+    {
+        root_sess.history_mutex.lockUncancelable(io);
+        defer root_sess.history_mutex.unlock(io);
+        const sizes = [_]usize{ 100, 8000, 200 };
+        for (sizes, 0..) |sz, idx| {
+            const body = try gpa.alloc(u8, sz);
+            @memset(body, 'a');
+            try root_sess.history.append(gpa, .{
+                .turn_id = 1,
+                .step_idx = @intCast(idx),
+                .kind = .tool_result,
+                .role = try gpa.dupe(u8, "tool"),
+                .content = body,
+                .tool_name = try gpa.dupe(u8, "bash"),
+                .tool_args_summary = try gpa.dupe(u8, "echo"),
+                .est_tokens = sz / 4,
+            });
+        }
+    }
+
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const l2 = arena.allocator();
+    const root_snap = try snapshotRuntimeConfig(root_sess, l2);
+    const child_snap = try snapshotRuntimeConfig(child_sess, l2);
+
+    traceEmitLlmRequest(root_sess, l2, 1, 0, 1, root_snap, null, true, "");
+    traceEmitLlmRequest(root_sess, l2, 1, 1, 2, root_snap, .{
+        .usage = .{
+            .prompt_tokens = 120,
+            .cached_tokens = 64,
+            .cache_reported = true,
+        },
+    }, true, "");
+    traceEmitLlmRequest(child_sess, l2, 1, 0, 1, child_snap, null, true, "");
+
+    // Switching WAL changes session_id -> session_l0 should emit once for new session_id
+    {
+        var w2 = try store.WalWriter.open(io, root_wal2);
+        defer w2.deinit(io);
+        _ = try w2.appendBatchFsync(io, gpa, &.{.{
+            .seq = 0,
+            .branch_generation = 0,
+            .kind = .session_meta,
+            .turn_id = 0,
+            .step_idx = 0,
+            .attempt_id = 0,
+            .call_id = "",
+            .payload_json = "{}",
+        }});
+    }
+    try root_sess.switchToWal(root_wal2);
+    traceEmitLlmRequest(root_sess, l2, 1, 0, 3, root_snap, null, true, "");
+
+    // Switching back to original WAL (A -> B -> A) must NOT re-emit session_l0 for A
+    try root_sess.switchToWal(root_wal);
+    traceEmitLlmRequest(root_sess, l2, 1, 0, 4, root_snap, null, true, "");
+
+    mem_mod.deinitTrace(io);
+
+    const raw_trace = try std.Io.Dir.cwd().readFileAlloc(io, trace_path, gpa, .limited(2 * 1024 * 1024));
+    defer gpa.free(raw_trace);
+
+    var l0_root_count: usize = 0;
+    var l0_root2_count: usize = 0;
+    var l0_child_count: usize = 0;
+    var saw_child_done = false;
+    var saw_root_llm = false;
+    var lines = std.mem.splitScalar(u8, raw_trace, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        var parsed = try std.json.parseFromSlice(std.json.Value, gpa, line, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+
+        // Every trace event must include all lineage fields + wal_path
+        const sid = obj.get("session_id").?.string;
+        const psid = obj.get("parent_session_id").?.string;
+        const rsid = obj.get("root_session_id").?.string;
+        const role = obj.get("role").?.string;
+        const depth = obj.get("depth").?.integer;
+        const is_child = obj.get("is_child").?.bool;
+        _ = obj.get("wal_path").?.string;
+
+        if (std.mem.eql(u8, sid, "sub_1_abcd")) {
+            try std.testing.expectEqualStrings("s_root", psid);
+            try std.testing.expectEqualStrings("s_root", rsid);
+            try std.testing.expectEqualStrings("explore", role);
+            try std.testing.expectEqual(@as(i64, 1), depth);
+            try std.testing.expect(is_child);
+        } else {
+            try std.testing.expectEqualStrings("", psid);
+            try std.testing.expectEqualStrings(sid, rsid);
+            try std.testing.expectEqualStrings("root", role);
+            try std.testing.expectEqual(@as(i64, 0), depth);
+            try std.testing.expect(!is_child);
+        }
+
+        const ev_type = obj.get("type").?.string;
+        if (std.mem.eql(u8, ev_type, "session_l0")) {
+            const sha = obj.get("l0_sha256").?.string;
+            try std.testing.expectEqual(@as(usize, 64), sha.len);
+            try std.testing.expect(obj.get("system_prompt").?.string.len > 0);
+            try std.testing.expect(obj.get("tools").?.array.items.len > 0);
+            if (std.mem.eql(u8, sid, "s_root")) l0_root_count += 1;
+            if (std.mem.eql(u8, sid, "s_root_2")) l0_root2_count += 1;
+            if (std.mem.eql(u8, sid, "sub_1_abcd")) l0_child_count += 1;
+        } else if (std.mem.eql(u8, ev_type, "turn_done") and std.mem.eql(u8, sid, "sub_1_abcd")) {
+            saw_child_done = true;
+        } else if (std.mem.eql(u8, ev_type, "llm_request") and std.mem.eql(u8, sid, "s_root")) {
+            const hs = obj.get("history_summary").?.object;
+            const items = hs.get("items").?.array.items;
+            const attempt_id = obj.get("attempt_id").?.integer;
+            if (attempt_id <= 2) {
+                saw_root_llm = true;
+                try std.testing.expectEqual(attempt_id == 2, obj.get("cache_reported").?.bool);
+                try std.testing.expect(obj.get("tools").?.array.items.len > 0);
+                try std.testing.expectEqual(@as(usize, 1), items.len);
+                const item = items[0].object;
+                try std.testing.expectEqualStrings("bash", item.get("name").?.string);
+                try std.testing.expectEqual(@as(i64, 3), item.get("count").?.integer);
+                try std.testing.expectEqual(@as(i64, 8300), item.get("bytes").?.integer);
+                try std.testing.expectEqual(@as(i64, 2075), item.get("tokens").?.integer);
+                try std.testing.expectEqual(@as(i64, 8000), item.get("max_single_bytes").?.integer);
+                try std.testing.expectEqual(@as(i64, 2000), item.get("max_single_tokens").?.integer);
+            }
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), l0_root_count);
+    try std.testing.expectEqual(@as(usize, 1), l0_root2_count);
+    try std.testing.expectEqual(@as(usize, 1), l0_child_count);
+    try std.testing.expect(saw_child_done);
+    try std.testing.expect(saw_root_llm);
+    try std.testing.expect(root_sess.trace_l0_tools_cached);
+    try std.testing.expect(root_sess.trace_l0_tools_count > 0);
+}
+
+test "trace emits managed root registered session_id on createRootSession and late registerSession" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var allocs = mem_mod.Allocators.init(gpa);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "ws");
+    try tmp.dir.createDirPath(io, "sessions");
+    const ws_abs = try tmp.dir.realPathFileAlloc(io, "ws", gpa);
+    defer gpa.free(ws_abs);
+    const sessions_abs = try tmp.dir.realPathFileAlloc(io, "sessions", gpa);
+    defer gpa.free(sessions_abs);
+    const trace_path = try std.fs.path.join(gpa, &.{ sessions_abs, "trace.jsonl" });
+    defer gpa.free(trace_path);
+
+    var env_map: std.process.Environ.Map = .init(gpa);
+    defer env_map.deinit();
+    try env_map.put("ZBIT_TRACE_FILE", trace_path);
+    mem_mod.initTraceFromEnv(io, &env_map);
+    defer mem_mod.deinitTrace(io);
+
+    var ext = try ext_mod.ExtManager.load(gpa, io, ws_abs, .{});
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const mgr = try SessionManager.create(&allocs, io, .{});
+    defer mgr.deinit();
+
+    const managed_wal = try std.fs.path.join(gpa, &.{ sessions_abs, "wrong_stem.wal" });
+    defer gpa.free(managed_wal);
+    _ = try mgr.createRootSession("explicit_root_sid", .{
+        .cwd = ws_abs,
+        .wal_path = managed_wal,
+        .model = "mock-managed",
+    }, &ext, &reg);
+
+    var reg2 = try tools.Registry.init(gpa, false);
+    defer reg2.deinit();
+    const late_sess = try Session.create(&allocs, io, .{
+        .cwd = ws_abs,
+        .shared_resources = &mgr.shared,
+        .model = "mock-late",
+    }, &ext, &reg2);
+    _ = try mgr.registerSession("late_registered_sid", late_sess);
+
+    mem_mod.deinitTrace(io);
+
+    const raw_trace = try std.Io.Dir.cwd().readFileAlloc(io, trace_path, gpa, .limited(2 * 1024 * 1024));
+    defer gpa.free(raw_trace);
+
+    var explicit_wal_count: usize = 0;
+    var explicit_l0_count: usize = 0;
+    var wrong_stem_count: usize = 0;
+    var late_wal_count: usize = 0;
+    var late_l0_count: usize = 0;
+
+    var lines = std.mem.splitScalar(u8, raw_trace, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        var parsed = try std.json.parseFromSlice(std.json.Value, gpa, line, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        const sid = obj.get("session_id").?.string;
+        const rsid = obj.get("root_session_id").?.string;
+        const ev_type = obj.get("type").?.string;
+
+        if (std.mem.eql(u8, sid, "wrong_stem")) wrong_stem_count += 1;
+        if (std.mem.eql(u8, sid, "explicit_root_sid")) {
+            try std.testing.expectEqualStrings("explicit_root_sid", rsid);
+            if (std.mem.eql(u8, ev_type, "session_wal")) explicit_wal_count += 1;
+            if (std.mem.eql(u8, ev_type, "session_l0")) explicit_l0_count += 1;
+        }
+        if (std.mem.eql(u8, sid, "late_registered_sid")) {
+            try std.testing.expectEqualStrings("late_registered_sid", rsid);
+            if (std.mem.eql(u8, ev_type, "session_wal")) late_wal_count += 1;
+            if (std.mem.eql(u8, ev_type, "session_l0")) late_l0_count += 1;
+        }
+    }
+
+    try std.testing.expectEqual(@as(usize, 0), wrong_stem_count);
+    try std.testing.expectEqual(@as(usize, 1), explicit_wal_count);
+    try std.testing.expectEqual(@as(usize, 1), explicit_l0_count);
+    try std.testing.expectEqual(@as(usize, 1), late_wal_count);
+    try std.testing.expectEqual(@as(usize, 1), late_l0_count);
 }

@@ -248,16 +248,27 @@ pub fn filterSlashCommands(prefix_query: []const u8, out: []SlashCommandSpec) us
         }.before);
         break :blk commands;
     };
+    // Rank name/alias prefixes ahead of interior substrings so `/m` offers `/mcp` and `/model`
+    // before `/compact`, `/p` offers `/permissions` and `/provider` before `/compact`, and `/t`
+    // offers `/theme`, `/thinking`, `/timeline` before `/agents`. Order within each tier stays A-Z.
     var n: usize = 0;
-    for (by_name) |spec| {
-        if (n >= out.len) break;
-        if (q.len == 0 or
-            std.ascii.findIgnoreCase(spec.name, q) != null or
-            std.ascii.findIgnoreCase(commandLabel(spec), q) != null or
-            (spec.alias != null and std.ascii.findIgnoreCase(spec.alias.?, q) != null))
-        {
-            out[n] = spec;
-            n += 1;
+    for (0..3) |rank| {
+        for (by_name) |spec| {
+            if (n >= out.len) return n;
+            const name_prefix = std.ascii.startsWithIgnoreCase(spec.name, q);
+            const alias_prefix = spec.alias != null and std.ascii.startsWithIgnoreCase(spec.alias.?, q);
+            const name_has = std.ascii.findIgnoreCase(spec.name, q) != null;
+            const other_has = std.ascii.findIgnoreCase(commandLabel(spec), q) != null or
+                (spec.alias != null and std.ascii.findIgnoreCase(spec.alias.?, q) != null);
+            const hit = if (q.len == 0) rank == 0 else switch (rank) {
+                0 => name_prefix or alias_prefix,
+                1 => !(name_prefix or alias_prefix) and name_has,
+                else => !(name_prefix or alias_prefix) and !name_has and other_has,
+            };
+            if (hit) {
+                out[n] = spec;
+                n += 1;
+            }
         }
     }
     return n;
@@ -909,6 +920,7 @@ pub const ConfigFieldId = enum(usize) {
     cursor_blink,
     sandbox_enforcement,
     mcp_enabled,
+    trace_auto_enabled,
 
     pub const count = @typeInfo(ConfigFieldId).@"enum".field_names.len;
 
@@ -927,7 +939,7 @@ pub const ConfigFieldId = enum(usize) {
             .model, .effort, .compaction_enabled => .model,
             .theme, .view, .shimmer, .smooth_timeline, .code_line_numbers, .cursor_shape, .cursor_blink, .language => .appearance,
             .mouse, .running_queue_mode, .notify, .exit_summary => .interaction,
-            .permission_mode, .sandbox_enforcement, .mcp_enabled => .safety,
+            .permission_mode, .sandbox_enforcement, .mcp_enabled, .trace_auto_enabled => .safety,
         };
     }
 
@@ -954,6 +966,7 @@ pub const ConfigFieldId = enum(usize) {
             .permission_mode => "permissions",
             .sandbox_enforcement => "sandbox enforcement",
             .mcp_enabled => "mcp enabled",
+            .trace_auto_enabled => "auto trace",
         };
     }
 };
@@ -992,6 +1005,7 @@ pub fn settingLabel(lang: theme.Language, id: ConfigFieldId) []const u8 {
         .permission_mode => lang.text("Approvals", "操作审批"),
         .sandbox_enforcement => lang.text("Command sandbox", "命令沙箱"),
         .mcp_enabled => lang.text("MCP client", "MCP 客户端"),
+        .trace_auto_enabled => lang.text("Auto trace", "自动追踪"),
         .compaction_enabled => lang.text("Compress context", "上下文压缩"),
         .provider => lang.text("Providers", "模型服务"),
         .provider_base_url => lang.text("Base URL", "服务地址"),
@@ -1017,7 +1031,7 @@ pub const DataPanelState = struct {
         .theme,              .view,                .shimmer,      .smooth_timeline,
         .code_line_numbers,  .cursor_shape,        .cursor_blink, .language,
         .running_queue_mode, .mouse,               .notify,       .exit_summary,
-        .permission_mode,    .sandbox_enforcement, .mcp_enabled,
+        .permission_mode,    .sandbox_enforcement, .mcp_enabled,  .trace_auto_enabled,
     };
 
     pub const tab_count = @typeInfo(DataPanelTab).@"enum".field_names.len;
@@ -1191,6 +1205,7 @@ pub fn defaultConfigFields() [ConfigFieldId.count]ConfigField {
         .{ .key = "tui.cursor_blink", .locked = false, .source = "default", .options = &.{ "true", "false" }, .selected_opt = 0 },
         .{ .key = "sandbox.enforcement", .locked = false, .source = "default", .options = &.{ "auto", "strict", "off" }, .selected_opt = 0 },
         .{ .key = "mcp.enabled", .locked = false, .source = "default", .options = &.{ "false", "true" }, .selected_opt = 0 },
+        .{ .key = "trace.auto_enabled", .locked = false, .source = "default", .options = &.{ "false", "true" }, .selected_opt = 0 },
     };
 }
 
@@ -1816,4 +1831,32 @@ test "quoted references survive draft round trips and remove as one token" {
     try std.testing.expectEqual(text.len, findAcceptedAtTokenSpan(text, spans.items, text.len, .backspace).?.end);
     try std.testing.expect(draftImage("dev@site.png", 0) == null);
     try std.testing.expectEqualStrings("one.png", draftImage("@one.png @two.png", 4).?);
+}
+
+test "filterSlashCommands ranks name and alias prefixes ahead of substring matches" {
+    var out: [32]SlashCommandSpec = undefined;
+    // `/m` must offer `/mcp` and `/model` ahead of `/compact` (which only contains 'm').
+    var n = filterSlashCommands("m", &out);
+    try std.testing.expect(n >= 3);
+    try std.testing.expectEqualStrings("mcp", out[0].name);
+    try std.testing.expectEqualStrings("model", out[1].name);
+    // `/p` must offer `/permissions` and `/provider` ahead of `/compact` and `/copy`.
+    n = filterSlashCommands("p", &out);
+    try std.testing.expect(n >= 3);
+    try std.testing.expectEqualStrings("permissions", out[0].name);
+    try std.testing.expectEqualStrings("provider", out[1].name);
+    // `/t` must offer `/theme`, `/thinking`, `/timeline` ahead of `/agents`.
+    n = filterSlashCommands("t", &out);
+    try std.testing.expect(n >= 4);
+    try std.testing.expectEqualStrings("theme", out[0].name);
+    try std.testing.expectEqualStrings("thinking", out[1].name);
+    try std.testing.expectEqualStrings("timeline", out[2].name);
+    // Alias prefix (`settings` -> `/config`) still ranks in tier 0.
+    n = filterSlashCommands("set", &out);
+    try std.testing.expect(n >= 1);
+    try std.testing.expectEqual(SlashCommandId.config, out[0].id);
+    // Empty query lists every command alphabetically once.
+    n = filterSlashCommands("/", &out);
+    try std.testing.expectEqual(BUILTIN_SLASH_COMMANDS.len, n);
+    for (1..n) |i| try std.testing.expect(std.mem.order(u8, out[i - 1].name, out[i].name) == .lt);
 }

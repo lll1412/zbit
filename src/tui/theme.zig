@@ -427,7 +427,7 @@ pub const ThemeTokens = struct {
         // palette hue, adjusting only colors that are hard to read there.
         if (t.bg_canvas == .rgb) {
             const surfaces = [_][3]u8{ t.bg_canvas.rgb, t.bg_input.rgb, t.selection_bg.rgb, t.bg_overlay.rgb };
-            inline for (.{ "fg_secondary", "accent", "ok", "warn", "err" }) |key| {
+            inline for (.{ "fg_secondary", "fg_muted", "fg_subtle_text", "accent", "accent_alt", "link", "ok", "warn", "err", "code_keyword", "code_string", "code_number", "code_comment" }) |key| {
                 @field(t, key) = clampColor(@field(t, key), &surfaces);
             }
             t.border_focus = t.accent;
@@ -554,7 +554,7 @@ pub fn breatheColor(a: vaxis.Color, b: vaxis.Color, phase: u32, period: u32) vax
 /// Named palettes are fixed. Do the contrast calculations once at compile
 /// time, never in the render loop or while drawing each picker swatch.
 pub fn namedWorkbenchTokens(mode: ThemeMode) ThemeTokens {
-    @setEvalBranchQuota(250_000);
+    @setEvalBranchQuota(2_000_000);
     return switch (mode) {
         .system => unreachable,
         inline else => |m| comptime themeTokens(m).forWorkbench(),
@@ -965,10 +965,15 @@ pub fn systemTokens(light: bool, bg_rgb: ?[3]u8) ThemeTokens {
         t.bg_card_header = .{ .rgb = card_header };
         t.selection_bg = .{ .rgb = mixRgb(b, tint_target, 3, 20) };
         t.border = .{ .rgb = mixRgb(b, fgp, 3, 20) };
-        t.bg_ok_soft = .{ .rgb = mixRgb(b, colorRgb(t.ok), 1, 8) };
-        t.bg_warn_soft = .{ .rgb = mixRgb(b, colorRgb(t.warn), 1, 8) };
-        t.bg_err_soft = .{ .rgb = mixRgb(b, colorRgb(t.err), 1, 8) };
-        t.bg_accent_soft = .{ .rgb = mixRgb(b, colorRgb(t.accent), 1, 8) };
+        // Near the 0.179 dark/light boundary, tinting towards a bright semantic hue crosses into
+        // mid-gray where no foreground clears 4.5:1; anchor soft fills on `card` with a lighter touch.
+        const mid_lum = (!isLightBackground(b) and lum >= 0.10) or (isLightBackground(b) and lum <= 0.28);
+        const soft_base = if (mid_lum) card else b;
+        const soft_den: u32 = if (mid_lum) 20 else 8;
+        t.bg_ok_soft = .{ .rgb = mixRgb(soft_base, colorRgb(t.ok), 1, soft_den) };
+        t.bg_warn_soft = .{ .rgb = mixRgb(soft_base, colorRgb(t.warn), 1, soft_den) };
+        t.bg_err_soft = .{ .rgb = mixRgb(soft_base, colorRgb(t.err), 1, soft_den) };
+        t.bg_accent_soft = .{ .rgb = mixRgb(soft_base, colorRgb(t.accent), 1, soft_den) };
         t.bg_diff_add = .{ .rgb = mixRgb(b, colorRgb(t.ok), 1, 8) };
         t.bg_diff_del = .{ .rgb = mixRgb(b, colorRgb(t.err), 1, 8) };
         t.bg_diff_add_word = .{ .rgb = mixRgb(b, colorRgb(t.ok), 1, 4) };
@@ -990,21 +995,31 @@ pub fn systemTokens(light: bool, bg_rgb: ?[3]u8) ThemeTokens {
         t.bg_diff_add_word = .default;
         t.bg_diff_del_word = .default;
     }
-    const bgs = [_][3]u8{ bg, surface, card, card_header, if (t.selection_bg == .rgb) t.selection_bg.rgb else bg };
-    t.fg_primary = clampColor(t.fg_primary, &bgs);
-    t.fg_secondary = clampColor(t.fg_secondary, &bgs);
-    t.fg_muted = clampColor(t.fg_muted, &bgs);
+    const ok_s = if (t.bg_ok_soft == .rgb) t.bg_ok_soft.rgb else bg;
+    const warn_s = if (t.bg_warn_soft == .rgb) t.bg_warn_soft.rgb else bg;
+    const err_s = if (t.bg_err_soft == .rgb) t.bg_err_soft.rgb else bg;
+    const acc_s = if (t.bg_accent_soft == .rgb) t.bg_accent_soft.rgb else bg;
+    const sel_s = if (t.selection_bg == .rgb) t.selection_bg.rgb else bg;
+    const bgs = [_][3]u8{ bg, surface, card, card_header, sel_s };
+    const bgs_all_soft = [_][3]u8{ bg, surface, card, card_header, sel_s, ok_s, warn_s, err_s, acc_s };
+    const bgs_err_soft = [_][3]u8{ bg, surface, card, card_header, sel_s, err_s };
+    const bgs_acc_soft = [_][3]u8{ bg, surface, card, card_header, sel_s, err_s, acc_s };
+    const bgs_ok_soft = [_][3]u8{ bg, surface, card, card_header, sel_s, ok_s };
+    const bgs_warn_soft = [_][3]u8{ bg, surface, card, card_header, sel_s, warn_s };
+    t.fg_primary = clampColor(t.fg_primary, &bgs_all_soft);
+    t.fg_secondary = clampColor(t.fg_secondary, &bgs_err_soft);
+    t.fg_muted = clampColor(t.fg_muted, &bgs_err_soft);
     t.fg_subtle_text = clampColor(t.fg_subtle_text, &bgs);
-    t.accent = clampColor(t.accent, &bgs);
-    t.accent_alt = clampColor(t.accent_alt, &bgs);
+    t.accent = clampColor(t.accent, &bgs_acc_soft);
+    t.accent_alt = clampColor(t.accent_alt, &bgs_err_soft);
     t.code_keyword = clampColor(t.code_keyword, &bgs);
     t.code_string = clampColor(t.code_string, &bgs);
     t.code_number = clampColor(t.code_number, &bgs);
     t.code_comment = clampColor(t.code_comment, &bgs);
     t.link = clampColor(t.link, &bgs);
-    t.ok = clampColor(t.ok, &bgs);
-    t.warn = clampColor(t.warn, &bgs);
-    t.err = clampColor(t.err, &bgs);
+    t.ok = clampColor(t.ok, &bgs_ok_soft);
+    t.warn = clampColor(t.warn, &bgs_warn_soft);
+    t.err = clampColor(t.err, &bgs_err_soft);
     t.effort_off = clampColor(t.effort_off, &bgs);
     t.effort_low = clampColor(t.effort_low, &bgs);
     t.effort_med = clampColor(t.effort_med, &bgs);
@@ -1353,6 +1368,85 @@ pub fn codepointDisplayWidth(cp: u21) usize {
         return 2;
     }
     return 1;
+}
+
+/// A transport or protocol failure in words a user can act on.
+/// `short` fits a status slot (<= 30 columns); `long` is one sentence for the transcript and is
+/// empty when the raw text already carries the detail worth keeping. Both are immutable_shared.
+pub const FriendlyError = struct { short: []const u8, long: []const u8 };
+
+/// Maps the error name a failed turn reports (`@errorName`, or `HttpUnexpectedStatus (422): ...`)
+/// to a friendly message, or null when the text is already human-readable.
+pub fn friendlyError(lang: Language, raw: []const u8) ?FriendlyError {
+    const Entry = struct {
+        names: []const []const u8,
+        short_en: []const u8,
+        short_zh: []const u8,
+        long_en: []const u8,
+        long_zh: []const u8,
+    };
+    const table = [_]Entry{
+        .{
+            .names = &.{ "ConnectionRefused", "UnknownHostName", "NameServerFailure", "TemporaryNameServerFailure", "NetworkUnreachable", "HostUnreachable" },
+            .short_en = "Can't reach the server",
+            .short_zh = "无法连接服务",
+            .long_en = "Cannot reach the model server. Check that it is running and the base URL in /provider.",
+            .long_zh = "无法连接模型服务，请确认服务已启动，并在 /provider 检查服务地址。",
+        },
+        .{
+            .names = &.{"ConnectionTimedOut"},
+            .short_en = "Server timed out",
+            .short_zh = "服务响应超时",
+            .long_en = "The model server did not answer in time. Press Ctrl+R to retry.",
+            .long_zh = "模型服务响应超时，按 Ctrl+R 重试。",
+        },
+        .{
+            .names = &.{ "ConnectionResetByPeer", "BrokenPipe", "EndOfStream", "UnexpectedEndOfStream", "HttpConnectionClosing", "HttpBodyReadFailed", "ReadFailed" },
+            .short_en = "Connection dropped",
+            .short_zh = "连接中断",
+            .long_en = "The connection dropped before the reply finished. Press Ctrl+R to retry.",
+            .long_zh = "回复尚未结束连接就中断了，按 Ctrl+R 重试。",
+        },
+        .{
+            .names = &.{"Unauthorized"},
+            .short_en = "API key rejected",
+            .short_zh = "密钥被拒绝",
+            .long_en = "The server rejected the API key. Update it in /provider.",
+            .long_zh = "服务拒绝了 API 密钥，请在 /provider 更新。",
+        },
+        .{
+            .names = &.{"HttpRateLimited"},
+            .short_en = "Rate limited",
+            .short_zh = "请求被限流",
+            .long_en = "The server is rate limiting requests. Wait a moment, then press Ctrl+R.",
+            .long_zh = "服务正在限流，稍候按 Ctrl+R 重试。",
+        },
+        .{
+            .names = &.{"HttpServerError"},
+            .short_en = "Server error",
+            .short_zh = "服务端错误",
+            .long_en = "The model server reported an internal error. Press Ctrl+R to retry.",
+            .long_zh = "模型服务内部出错，按 Ctrl+R 重试。",
+        },
+        .{
+            .names = &.{ "InvalidSseJson", "SseFrameTooLarge" },
+            .short_en = "Unreadable reply",
+            .short_zh = "回复无法解析",
+            .long_en = "The server sent a reply zbit cannot read. Try another model or provider.",
+            .long_zh = "服务返回了无法解析的内容，请换一个模型或服务商。",
+        },
+    };
+    for (table) |e| {
+        for (e.names) |n| {
+            if (std.mem.eql(u8, raw, n)) return .{
+                .short = if (lang == .en) e.short_en else e.short_zh,
+                .long = if (lang == .en) e.long_en else e.long_zh,
+            };
+        }
+    }
+    // `HttpUnexpectedStatus (422): detail` keeps its detail in the transcript.
+    if (std.mem.startsWith(u8, raw, "HttpUnexpectedStatus")) return .{ .short = lang.text("Request rejected", "请求被拒绝"), .long = "" };
+    return null;
 }
 
 pub fn utf8DisplayWidth(s: []const u8) usize {

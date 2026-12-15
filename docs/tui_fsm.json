@@ -144,7 +144,7 @@
         {"id": "setup_manual", "screen": {"all": ["/provider|Connect|Provider|连接|服务商"], "none": []}},
         {"id": "setup_saving", "screen": {"all": ["/provider|Connect|Provider|连接|服务商"], "none": []}}
       ],
-      "state_independent_self_loops": 2525325,
+      "state_independent_self_loops": 2530917,
       "transitions": [
         {"id": "focus.t0", "from": "welcome", "event": "esc", "to": "rewind_turns", "fx": "session_turns", "mode": "input", "nondeterministic": false, "guard": "phase=welcome composer=empty queue=0 qf=none esc_armed", "witness": {"root": "initial", "path": ["esc"]}},
         {"id": "focus.t1", "from": "welcome", "event": "alt_enter", "to": "welcome_typing", "fx": "none", "mode": "input", "nondeterministic": false, "guard": "phase=welcome composer=empty queue=0 qf=none", "witness": {"root": "initial", "path": []}},
@@ -2099,7 +2099,7 @@
         {"id": "setup_manual", "screen": {"all": ["/provider|Connect|Provider|连接|服务商"], "none": []}},
         {"id": "setup_saving", "screen": {"all": ["/provider|Connect|Provider|连接|服务商"], "none": []}}
       ],
-      "state_independent_self_loops": 1816599,
+      "state_independent_self_loops": 1881257,
       "transitions": [
         {"id": "classic.t0", "from": "welcome", "event": "esc", "to": "rewind_turns", "fx": "session_turns", "mode": "input", "nondeterministic": false, "guard": "phase=welcome composer=empty queue=0 qf=none esc_armed", "witness": {"root": "initial", "path": ["esc"]}},
         {"id": "classic.t1", "from": "welcome", "event": "alt_enter", "to": "welcome_typing", "fx": "none", "mode": "input", "nondeterministic": false, "guard": "phase=welcome composer=empty queue=0 qf=none", "witness": {"root": "initial", "path": []}},
