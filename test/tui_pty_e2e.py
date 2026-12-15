@@ -42,668 +42,11 @@ import zlib
 from pathlib import Path
 
 
-ROOT_DIR = Path(__file__).resolve().parent.parent
-ZBIT_BIN = ROOT_DIR / "zig-out" / "bin" / "zbit"
-
-
-BURST_REPLY = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
-
-
-def focus_reply_chunks(number: int) -> list[str]:
-    return ["1. Outer\n   - inner\n2. Finish\n\n", "| Route | Status | Info |\n|---|---:|:---:|\n",
-            "| alpha | 201 | A\\|B |\n| 中文 | 42 | OK |\n\n",
-            "![Chart](assets/chart.png)\n", f"END_{number}\n"]
-
-
-class MockOpenAIState:
-    def __init__(self) -> None:
-        self.lock = threading.Lock()
-        self.chat_requests = 0
-        self.model_requests = 0
-        self.used_env_key = False
-        self.reject_second = False
-        self.focus_requests: list[list[dict]] = []
-        self.pair_requests = []
-        self.first_request_text: list[str] = []
-        self.reqs: list[list[tuple[str, str]]] = []
-        self.subagent_release_bg = threading.Event()
-        self.subagent_cancel_hold = threading.Event()
-
-
-def make_handler(mock_state: MockOpenAIState):
-    class Handler(http.server.BaseHTTPRequestHandler):
-        protocol_version = "HTTP/1.1"
-
-        def log_message(self, format: str, *args) -> None:
-            return
-
-        def _send_json(self, code: int, payload: dict) -> None:
-            body = json.dumps(payload).encode("utf-8")
-            self.send_response(code)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        def do_GET(self) -> None:
-            if self.path == "/offline/models":
-                # Accept the request but close without sending an HTTP response.
-                self.close_connection = True
-                return
-            if self.path == "/focus/models":
-                return self._send_json(200, {"data": [
-                    {"id": "fixture-vision", "supports_vision": True},
-                    {"id": "fixture-text", "supports_vision": False},
-                ]})
-            if self.path == "/subagent/models":
-                return self._send_json(200, {"data": [
-                    {"id": "mock-subagent", "object": "model", "context_window": 131072, "max_output_tokens": 16384, "supports_reasoning": True},
-                ]})
-            if self.path in ("/one/models", "/two/models"):
-                service = self.path.split("/")[1]
-                if self.headers.get("Authorization") != f"Bearer demo-{service}":
-                    return self._send_json(401, {"error": "wrong credentials"})
-                if service == "two" and mock_state.reject_second:
-                    return self._send_json(503, {"error": "unavailable"})
-                return self._send_json(200, {"data": [{"id": "shared"}, {"id": f"{service}/nested"}]})
-            if self.path == "/locked/models":
-                if self.headers.get("Authorization") != "Bearer demo-valid":
-                    return self._send_json(401, {"error": "denied"})
-                return self._send_json(200, {"data": [{"id": "auto/first"}, {"id": "local/second"}]})
-            if self.path == "/empty/models":
-                return self._send_json(200, {"data": []})
-            if self.path == "/broken/models":
-                return self._send_json(502, {"error": "down"})
-            if self.path == "/noauth/models":
-                if self.headers.get("Authorization"):
-                    return self._send_json(401, {"error": "unexpected credentials"})
-                return self._send_json(200, {"data": [{"id": "no-key-model"}]})
-            if self.path.startswith("/v1/models") or self.path == "/models":
-                with mock_state.lock:
-                    mock_state.model_requests += 1
-                    mock_state.used_env_key = self.headers.get("Authorization") == "Bearer demo-env-key"
-                self._send_json(
-                    200,
-                    {
-                        "object": "list",
-                        "data": [
-                            {
-                                "id": "mock-qwen4",
-                                "object": "model",
-                                "owned_by": "mock",
-                                "context_window": 131072,
-                                "max_output_tokens": 16384,
-                                "supports_reasoning": True,
-                            }
-                        ],
-                    },
-                )
-                return
-            self._send_json(404, {"error": "not found"})
-
-        def do_POST(self) -> None:
-            length = int(self.headers.get("Content-Length", "0"))
-            raw = self.rfile.read(length) if length > 0 else b"{}"
-            req = json.loads(raw.decode("utf-8"))
-            if self.path == "/focus/chat/completions":
-                with mock_state.lock:
-                    mock_state.focus_requests.append(req["messages"])
-                    number = len(mock_state.focus_requests)
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream")
-                self.send_header("Connection", "close")
-                self.end_headers()
-                if "paced-burst" in str(req["messages"][-1]["content"]):
-                    # One packet and immediate completion, with no trailing newline.
-                    choice = {"index": 0, "delta": {"content": BURST_REPLY}, "finish_reason": "stop"}
-                    self.wfile.write(("data: " + json.dumps({"choices": [choice]}) + "\n\ndata: [DONE]\n\n").encode())
-                    return
-                for content in focus_reply_chunks(number):
-                    choice = {"index": 0, "delta": {"content": content},
-                              "finish_reason": "stop" if content.startswith("END_") else None}
-                    self.wfile.write(("data: " + json.dumps({"choices": [choice]}) + "\n\n").encode())
-                self.wfile.write(b"data: [DONE]\n\n")
-                return
-            if self.path == "/subagent/chat/completions":
-                msgs = req.get("messages", [])
-                tool_names = [t.get("function", {}).get("name") for t in req.get("tools", []) if isinstance(t, dict)]
-                is_child = "task" not in tool_names
-                last_role = msgs[-1].get("role") if msgs else ""
-                last_user = ""
-                for m in reversed(msgs):
-                    if m.get("role") == "user":
-                        c = m.get("content", "")
-                        last_user = c if isinstance(c, str) else ""
-                        break
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream")
-                self.send_header("Cache-Control", "no-cache")
-                self.send_header("Connection", "close")
-                self.end_headers()
-
-                def emit_sub(obj: dict) -> None:
-                    self.wfile.write(f"data: {json.dumps(obj)}\n\n".encode("utf-8"))
-                    self.wfile.flush()
-
-                def send_stop(txt: str) -> None:
-                    emit_sub({"id": "sub", "choices": [{"index": 0, "delta": {"content": txt}, "finish_reason": "stop"}]})
-                    self.wfile.write(b"data: [DONE]\n\n")
-                    self.wfile.flush()
-
-                def send_tools(calls: list[tuple[str, str, dict]]) -> None:
-                    tc_list = [
-                        {"index": idx, "id": cid, "type": "function", "function": {"name": fn, "arguments": json.dumps(args)}}
-                        for idx, (cid, fn, args) in enumerate(calls)
-                    ]
-                    emit_sub({"id": "sub", "choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": tc_list}, "finish_reason": "tool_calls"}]})
-                    self.wfile.write(b"data: [DONE]\n\n")
-                    self.wfile.flush()
-
-                try:
-                    if is_child:
-                        if "PTY_BG_INSPECT" in last_user:
-                            if last_role == "tool":
-                                send_stop("CHILD_REPORT_OK")
-                            else:
-                                mock_state.subagent_release_bg.wait(timeout=10.0)
-                                send_tools([("call_bg_read", "read", {"path": "hello.txt"})])
-                        elif "PTY_WT_SINGLE" in last_user:
-                            if last_role == "tool":
-                                send_stop("WT_SINGLE_COMPLETE")
-                            else:
-                                send_tools([("call_wt_bash", "bash", {"command": "printf 'wt_only' > wt_marker.txt && echo WT_CMD_DONE"})])
-                        elif "PTY_DUAL_ONE" in last_user or "PTY_DUAL_TWO" in last_user:
-                            if last_role == "tool":
-                                send_stop("DUAL_CHILD_DONE")
-                            else:
-                                cid = "call_dual_1" if "PTY_DUAL_ONE" in last_user else "call_dual_2"
-                                send_tools([(cid, "bash", {"command": "echo DUAL_OK"})])
-                        elif "PTY_SLOW_CANCEL" in last_user:
-                            emit_sub({"id": "sub", "choices": [{"index": 0, "delta": {"content": "SLOW_CHILD_STARTED\n"}}]})
-                            mock_state.subagent_cancel_hold.wait(timeout=10.0)
-                            send_stop("SLOW_CHILD_UNREACHED")
-                        else:
-                            send_stop("CHILD_FALLBACK_OK")
-                    else:
-                        if "spawn bg explore" in last_user:
-                            if last_role == "tool":
-                                send_stop("BG_SPAWNED_OK")
-                            else:
-                                send_tools([("call_bg_1", "task", {"role": "explore", "objective": "PTY_BG_INSPECT", "background": True})])
-                        elif "spawn single wt_pty" in last_user:
-                            if last_role == "tool":
-                                send_stop("ROOT_WT_SINGLE_DONE")
-                            else:
-                                send_tools([("call_fg_wt", "task", {"role": "wt_pty", "objective": "PTY_WT_SINGLE", "background": False})])
-                        elif "spawn dual concurrent" in last_user:
-                            if last_role == "tool":
-                                send_stop("ROOT_DUAL_DONE")
-                            else:
-                                send_tools([
-                                    ("call_dual_t1", "task", {"role": "wt_pty", "objective": "PTY_DUAL_ONE", "background": False}),
-                                    ("call_dual_t2", "task", {"role": "wt_pty", "objective": "PTY_DUAL_TWO", "background": False}),
-                                ])
-                        elif "spawn slow cancel" in last_user:
-                            if last_role == "tool":
-                                send_stop("BG_SLOW_SPAWNED")
-                            else:
-                                send_tools([("call_slow_1", "task", {"role": "explore", "objective": "PTY_SLOW_CANCEL", "background": True})])
-                        else:
-                            send_stop("ROOT_ECHO_OK")
-                except (BrokenPipeError, ConnectionResetError):
-                    pass
-                return
-            if self.path in ("/one/chat/completions", "/two/chat/completions"):
-                service = self.path.split("/")[1]
-                valid = self.headers.get("Authorization") == f"Bearer demo-{service}"
-                mock_state.pair_requests.append((service, req.get("model"), valid))
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream")
-                self.send_header("Connection", "close")
-                self.end_headers()
-                chunk = {"choices": [{"index": 0, "delta": {"content": "ROUTE_OK\n"}, "finish_reason": "stop"}]}
-                self.wfile.write(("data: " + json.dumps(chunk) + "\n\ndata: [DONE]\n\n").encode())
-                return
-            if not (self.path.startswith("/v1/chat/completions") or self.path == "/chat/completions"):
-                self._send_json(404, {"error": "not found"})
-                return
-
-            with mock_state.lock:
-                mock_state.chat_requests += 1
-
-            msgs = req.get("messages", [])
-            last_role = msgs[-1].get("role") if msgs else ""
-            has_recent_tool = False
-            last_user = ""
-            messages = []
-            for m in msgs:
-                r = str(m.get("role", ""))
-                c = m.get("content", "")
-                if isinstance(c, list):
-                    c_str = "\n".join(
-                        p.get("text", "") for p in c if isinstance(p, dict) and isinstance(p.get("text"), str)
-                    )
-                else:
-                    c_str = c if isinstance(c, str) else ""
-                messages.append((r, c_str))
-            turn_user_parts: list[str] = []
-            for m in reversed(msgs):
-                r = m.get("role")
-                if r == "tool":
-                    has_recent_tool = True
-                elif r == "assistant":
-                    if turn_user_parts:
-                        break
-                elif r == "user":
-                    c = m.get("content", "")
-                    if isinstance(c, str):
-                        turn_user_parts.append(c)
-                    elif isinstance(c, list):
-                        turn_user_parts.append(
-                            "\n".join(
-                                p.get("text", "") for p in c if isinstance(p, dict) and isinstance(p.get("text"), str)
-                            )
-                        )
-            last_user = "\n".join(reversed(turn_user_parts))
-
-            with mock_state.lock:
-                # Keep full paths for assertions, even under a long TMPDIR.
-                if not mock_state.reqs:
-                    mock_state.first_request_text = [text for _, text in messages]
-                mock_state.reqs.append([(role, text[:120]) for role, text in messages])
-
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Cache-Control", "no-cache")
-            self.send_header("Connection", "close")
-            self.end_headers()
-
-            def emit(obj: dict) -> None:
-                chunk = f"data: {json.dumps(obj)}\n\n".encode("utf-8")
-                self.wfile.write(chunk)
-                self.wfile.flush()
-
-            if "third prompt" in last_user:
-                emit(
-                    {
-                        "id": "chatcmpl-4",
-                        "object": "chat.completion.chunk",
-                        "choices": [
-                            {
-                                "index": 0,
-                                "delta": {"content": "Reply three body.\n"},
-                                "finish_reason": "stop",
-                            }
-                        ],
-                        "usage": {"prompt_tokens": 1300, "completion_tokens": 10, "total_tokens": 1310},
-                    }
-                )
-            elif "second prompt" in last_user:
-                emit(
-                    {
-                        "id": "chatcmpl-3",
-                        "object": "chat.completion.chunk",
-                        "choices": [
-                            {
-                                "index": 0,
-                                "delta": {"content": "Reply two body.\n"},
-                                "finish_reason": "stop",
-                            }
-                        ],
-                        "usage": {"prompt_tokens": 1200, "completion_tokens": 10, "total_tokens": 1210},
-                    }
-                )
-            elif last_role == "tool":
-                # Second hop of Turn 1: rich Markdown + long scrollable lines
-                extra_lines = "\n".join(f"Line {i:02d}" for i in range(1, 21))
-                md = (
-                    "# Mock Heading\n"
-                    "Paragraph with **bold** and `code` here.\n"
-                    "* 这是`test`*\n\n"
-                    "```zig\n"
-                    "const v = 42;\n"
-                    "```\n\n"
-                    "| ColA | ColB |\n"
-                    "| --- | --- |\n"
-                    "| 1 | 2 |\n"
-                    "| **k** | *这是`v`* |\n\n"
-                    f"{extra_lines}\n"
-                )
-                emit(
-                    {
-                        "id": "chatcmpl-2",
-                        "object": "chat.completion.chunk",
-                        "choices": [{"index": 0, "delta": {"content": md}, "finish_reason": "stop"}],
-                        "usage": {
-                            "prompt_tokens": 1024,
-                            "completion_tokens": 120,
-                            "total_tokens": 1144,
-                            "prompt_tokens_details": {"cached_tokens": 768},
-                        },
-                    }
-                )
-            else:
-                # First hop of Turn 1: thinking + bash tool call
-                emit(
-                    {
-                        "id": "chatcmpl-1",
-                        "object": "chat.completion.chunk",
-                        "choices": [
-                            {
-                                "index": 0,
-                                "delta": {
-                                    "role": "assistant",
-                                    "reasoning_content": "secret thought line 1\nsecret thought line 2\n",
-                                },
-                            }
-                        ],
-                    }
-                )
-                emit(
-                    {
-                        "id": "chatcmpl-1",
-                        "object": "chat.completion.chunk",
-                        "choices": [
-                            {
-                                "index": 0,
-                                "delta": {
-                                    "tool_calls": [
-                                        {
-                                            "index": 0,
-                                            "id": "call_bash_1",
-                                            "type": "function",
-                                            "function": {
-                                                "name": "bash",
-                                                "arguments": '{"command":"printf \'L1\\\\nL2\\\\nL3\\\\nL4\\\\nL5\\\\n\'"}',
-                                            },
-                                        }
-                                    ]
-                                },
-                                "finish_reason": "tool_calls",
-                            }
-                        ],
-                        "usage": {
-                            "prompt_tokens": 512,
-                            "completion_tokens": 24,
-                            "total_tokens": 536,
-                        },
-                    }
-                )
-
-            self.wfile.write(b"data: [DONE]\n\n")
-            self.wfile.flush()
-
-    return Handler
-
-
-class ThreadingServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
-    daemon_threads = True
-
-
-class VirtualScreen:
-    """Minimal 80x24 VT100/ANSI screen state tracker with query responses."""
-
-    def __init__(self, cols: int = 80, rows: int = 24) -> None:
-        self.cols = cols
-        self.rows = rows
-        self.grid: list[list[str]] = [[" " for _ in range(cols)] for _ in range(rows)]
-        self.r = 0
-        self.c = 0
-        self.last_ch = " "
-        self.state = "GROUND"
-        self.csi_buf = bytearray()
-        self.osc_esc = False
-        self.dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
-        self.raw_bytes = bytearray()
-
-    def _put_char(self, ch: str) -> None:
-        if ch == "\r":
-            self.c = 0
-            return
-        if ch == "\n":
-            self.r = min(self.rows - 1, self.r + 1)
-            return
-        if ch == "\b":
-            self.c = max(0, self.c - 1)
-            return
-        if ch == "\t":
-            self.c = min(self.cols - 1, (self.c + 8) & ~7)
-            return
-        if ord(ch) < 32 or ord(ch) == 127:
-            return
-        w = 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
-        if self.c >= self.cols:
-            return
-        self.grid[self.r][self.c] = ch
-        if w == 2 and self.c + 1 < self.cols:
-            self.grid[self.r][self.c + 1] = ""
-        self.c = min(self.cols, self.c + w)
-        self.last_ch = ch
-
-    def _handle_csi(self, params_raw: bytes, final: int, reply_fn) -> None:
-        final_ch = chr(final)
-        text = params_raw.decode("ascii", errors="ignore")
-        private = text.startswith("?") or text.startswith(">") or text.startswith("<")
-        nums_str = text[1:] if (text and text[0] in "?>=<") else text
-        parts = [int(p) if p.isdigit() else 0 for p in nums_str.split(";")] if nums_str else []
-
-        def p(idx: int, default: int = 1) -> int:
-            if idx < len(parts) and parts[idx] > 0:
-                return parts[idx]
-            return default
-
-        if private:
-            if text == "?1049" and final_ch == "h":
-                self.grid = [[" " for _ in range(self.cols)] for _ in range(self.rows)]
-                self.r = 0
-                self.c = 0
-            elif text.startswith(">") and final_ch == "q":
-                reply_fn(b"\x1bP>|zbit-pty-e2e(1.0)\x1b\\")
-            return
-
-        if final_ch in ("H", "f"):
-            self.r = max(0, min(self.rows - 1, p(0, 1) - 1))
-            self.c = max(0, min(self.cols - 1, p(1, 1) - 1))
-        elif final_ch == "A":
-            self.r = max(0, self.r - p(0, 1))
-        elif final_ch == "B":
-            self.r = min(self.rows - 1, self.r + p(0, 1))
-        elif final_ch == "C":
-            self.c = min(self.cols - 1, self.c + p(0, 1))
-        elif final_ch == "D":
-            self.c = max(0, self.c - p(0, 1))
-        elif final_ch == "G":
-            self.c = max(0, min(self.cols - 1, p(0, 1) - 1))
-        elif final_ch == "d":
-            self.r = max(0, min(self.rows - 1, p(0, 1) - 1))
-        elif final_ch == "J":
-            mode = parts[0] if parts else 0
-            if mode in (2, 3):
-                self.grid = [[" " for _ in range(self.cols)] for _ in range(self.rows)]
-            elif mode == 0:
-                for x in range(self.c, self.cols):
-                    self.grid[self.r][x] = " "
-                for yy in range(self.r + 1, self.rows):
-                    self.grid[yy] = [" " for _ in range(self.cols)]
-        elif final_ch == "K":
-            mode = parts[0] if parts else 0
-            if mode == 0:
-                for x in range(self.c, self.cols):
-                    self.grid[self.r][x] = " "
-            elif mode == 1:
-                for x in range(0, min(self.cols, self.c + 1)):
-                    self.grid[self.r][x] = " "
-            elif mode == 2:
-                self.grid[self.r] = [" " for _ in range(self.cols)]
-        elif final_ch == "X":
-            n = p(0, 1)
-            for x in range(self.c, min(self.cols, self.c + n)):
-                self.grid[self.r][x] = " "
-        elif final_ch == "b":
-            n = p(0, 1)
-            for _ in range(n):
-                self._put_char(self.last_ch)
-        elif final_ch == "c" and text in ("", "0"):
-            reply_fn(b"\x1b[?62;c")
-        elif final_ch == "n":
-            if parts == [6]:
-                reply_fn(f"\x1b[{self.r + 1};{self.c + 1}R".encode("ascii"))
-            elif parts == [5]:
-                reply_fn(b"\x1b[0n")
-
-    def feed(self, data: bytes, reply_fn) -> None:
-        self.raw_bytes.extend(data)
-        text = self.dec.decode(data, final=False)
-        for ch in text:
-            b = ord(ch)
-            if self.state == "GROUND":
-                if b == 0x1B:
-                    self.state = "ESC"
-                else:
-                    self._put_char(ch)
-            elif self.state == "ESC":
-                if ch == "[":
-                    self.state = "CSI"
-                    self.csi_buf.clear()
-                elif ch == "]":
-                    self.state = "OSC"
-                    self.osc_esc = False
-                elif ch == "P":
-                    self.state = "OSC"
-                    self.osc_esc = False
-                elif ch in ("7", "8", "c", ">", "="):
-                    self.state = "GROUND"
-                else:
-                    self.state = "GROUND"
-            elif self.state == "CSI":
-                if 0x40 <= b <= 0x7E:
-                    self._handle_csi(bytes(self.csi_buf), b, reply_fn)
-                    self.state = "GROUND"
-                elif 0x20 <= b <= 0x3F:
-                    self.csi_buf.append(b)
-                else:
-                    self.state = "GROUND"
-            elif self.state == "OSC":
-                if b == 0x07:
-                    self.state = "GROUND"
-                elif self.osc_esc and ch == "\\":
-                    self.state = "GROUND"
-                elif b == 0x1B:
-                    self.osc_esc = True
-                else:
-                    self.osc_esc = False
-
-    def row_text(self, r: int) -> str:
-        return "".join(self.grid[r])
-
-    def full_text(self) -> str:
-        return "\n".join(self.row_text(r) for r in range(self.rows))
-
-
-class PtySession:
-    def __init__(self, cwd: Path, env: dict[str, str], cols: int = 80, rows: int = 24, extra_args: list[str] | None = None) -> None:
-        master, slave = pty.openpty()
-        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
-
-        def preexec() -> None:
-            os.setsid()
-            fcntl.ioctl(0, termios.TIOCSCTTY, 0)
-
-        cmd = [str(ZBIT_BIN)] + (extra_args or [])
-        self.proc = subprocess.Popen(
-            cmd,
-            cwd=str(cwd),
-            env=env,
-            stdin=slave,
-            stdout=slave,
-            stderr=slave,
-            preexec_fn=preexec,
-            close_fds=True,
-        )
-        os.close(slave)
-        self.master = master
-        os.set_blocking(self.master, False)
-        self.screen = VirtualScreen(cols=cols, rows=rows)
-
-    def write(self, data: bytes) -> None:
-        os.write(self.master, data)
-
-    def drain(self, duration: float = 0.05) -> None:
-        deadline = time.monotonic() + duration
-        while True:
-            rem = deadline - time.monotonic()
-            if rem <= 0:
-                break
-            rlist, _, _ = select.select([self.master], [], [], min(rem, 0.05))
-            if not rlist:
-                continue
-            try:
-                chunk = os.read(self.master, 65536)
-            except OSError as exc:
-                if exc.errno in (errno.EAGAIN, errno.EIO):
-                    break
-                raise
-            if not chunk:
-                break
-            self.screen.feed(chunk, self.write)
-
-    def wait_for(self, predicate, timeout: float = 10.0, desc: str = "condition") -> None:
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            self.drain(0.05)
-            if predicate(self.screen):
-                return
-            if self.proc.poll() is not None:
-                self.drain(0.05)
-                if predicate(self.screen):
-                    return
-                raise AssertionError(
-                    f"Process exited early ({self.proc.returncode}) while waiting for {desc}.\n"
-                    f"Screen:\n{self.screen.full_text()}"
-                )
-        raise AssertionError(f"Timed out after {timeout}s waiting for {desc}.\nScreen:\n{self.screen.full_text()}")
-
-    def close_and_assert_clean(self) -> None:
-        # First Ctrl+C sets quit notice; wait then send second Ctrl+C
-        self.write(b"\x03")
-        try:
-            self.wait_for(lambda s: "again to quit" in s.full_text() or "再按 Ctrl+C 退出" in s.full_text(), timeout=3.0, desc="double Ctrl+C notice")
-        except AssertionError:
-            pass
-        self.write(b"\x03")
-        # Keep draining PTY master while waiting for exit: on macOS, TCSAFLUSH in
-        # PosixTty.deinit() blocks until pending slave output is read by the master.
-        deadline = time.monotonic() + 8.0
-        rc = self.proc.poll()
-        while rc is None and time.monotonic() < deadline:
-            t0 = time.monotonic()
-            self.drain(0.05)
-            rc = self.proc.poll()
-            if rc is None and (time.monotonic() - t0) < 0.01:
-                time.sleep(0.01)
-        self.drain(0.1)
-        os.close(self.master)
-        raw_str = self.screen.raw_bytes.decode("utf-8", errors="replace")
-        if rc is None:
-            raise AssertionError(
-                f"Timed out after 8.0s waiting for zbit exit after double Ctrl+C.\n"
-                f"Screen:\n{self.screen.full_text()}\nTail output: {raw_str[-600:]}"
-            )
-        assert rc == 0, f"Expected exit code 0, got {rc}. Tail output: {raw_str[-600:]}"
-        assert "SafeAllocator" not in raw_str and "leaked" not in raw_str, f"Allocator leak detected:\n{raw_str[-800:]}"
-
-
-def run_cli(args: list[str], cwd: Path, env: dict[str, str]) -> str:
-    res = subprocess.run(
-        [str(ZBIT_BIN)] + args,
-        cwd=str(cwd),
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=10.0,
-        check=True,
-    )
-    return res.stdout + res.stderr
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from tui_e2e_lib import (  # noqa: E402
+    BURST_REPLY, ROOT_DIR, ZBIT_BIN, MockOpenAIState, PtySession, ThreadingServer,
+    VirtualScreen, focus_reply_chunks, make_handler, run_cli,
+)
 
 
 def check_first_launch(ws: Path, env: dict[str, str], port: int, mock: MockOpenAIState) -> None:
@@ -802,7 +145,7 @@ def check_connection_dialog(ws: Path, env: dict[str, str], port: int, mock: Mock
         p.write(b"\r")
         see("Enter a valid API key")
         p.write(b"\x1b")
-        see("Esc Skip")
+        p.wait_for(lambda s: "Esc Skip" in s.full_text() and "Enter a valid API key" not in s.full_text(), timeout=5.0, desc="back to provider choice")
         p.write(b"\x1b")
         see("/provider to connect")
         p.write(b"/provider\r")
@@ -1395,7 +738,7 @@ def main() -> int:
                 dock.write(b"\r")
                 dock.wait_for(lambda s: "用量与速度" in s.full_text(), timeout=4, desc="open usage")
                 dock.write(b"\x1b")
-                dock.wait_for(lambda s: home_query(s, "/缓存"), timeout=4, desc="restore search")
+                dock.wait_for(lambda s: home_query(s, "/缓存") and "用量与速度" not in s.full_text(), timeout=4, desc="restore search")
                 dock.write(b"\x1b")
                 dock.wait_for(lambda s: "问点什么" in s.row_text(entry_row), timeout=4, desc="close search")
                 dock.write(b"@demo")
@@ -1409,7 +752,7 @@ def main() -> int:
                 dock.wait_for(lambda s: "设置 / 主题" in s.full_text(), timeout=4, desc="direct theme picker")
                 assert "深色" in dock.screen.full_text() and "dark" not in dock.screen.full_text()
                 dock.write(b"\x1b")
-                dock.wait_for(lambda s: "问点什么" in s.row_text(entry_row), timeout=4, desc="close theme search")
+                dock.wait_for(lambda s: "问点什么" in s.row_text(entry_row) and "设置 / 主题" not in s.full_text(), timeout=4, desc="close theme search")
                 dock.write(b"/theme ")
                 dock.wait_for(lambda s: home_query(s, "/theme ") and "fn retry" in s.full_text()
                               and "Enter 应用" in s.full_text(), timeout=4, desc="anchored theme preview")
@@ -1443,9 +786,12 @@ def main() -> int:
                 dock.wait_for(lambda s: "▸ 上下文压缩" in s.row_text(top+6) and "手动" in s.row_text(top+6)
                               and "已保存" in s.full_text(), desc="manual compaction")
                 dock.write(b"\r")
-                dock.wait_for(lambda s: "/compact" in s.full_text() and "手动" in s.full_text(),desc="manual hint")
+                dock.wait_for(
+                    lambda s: "▸ 手动" in s.full_text() and "/compact" in s.full_text() and "▸ 上下文压缩" not in s.full_text(),
+                    desc="manual hint",
+                )
                 dock.write(b"\x1b")
-                dock.wait_for(lambda s: "▸ 上下文压缩" in s.full_text(), desc="return to compaction")
+                dock.wait_for(lambda s: "▸ 上下文压缩" in s.full_text() and "▸ 手动" not in s.full_text(), desc="return to compaction")
                 dock.write(previous_option)
                 dock.wait_for(lambda s: "自动" in s.row_text(top+6) and "已保存" in s.full_text(), desc="automatic compaction")
                 page_x, page_y = left + 6, top + 6
@@ -1453,7 +799,7 @@ def main() -> int:
                 dock.wait_for(lambda s: anchored(s) and "+ 添加服务商" in s.full_text(),timeout=4,desc="click provider")
                 assert "test-key" not in dock.screen.full_text()
                 dock.write(b"\x1b")
-                dock.wait_for(lambda s: anchored(s) and "▸ 模型服务" in s.full_text(),timeout=4,desc="return to provider")
+                dock.wait_for(lambda s: anchored(s) and "▸ 模型服务" in s.full_text() and "+ 添加服务商" not in s.full_text(),timeout=4,desc="return to provider")
                 dock.write(b"\x1b[A" * 3)
                 dock.wait_for(lambda s: anchored(s) and "▸ 自动追踪" in s.full_text(), timeout=4, desc="wrap to permissions")
                 assert "命令沙箱" in dock.screen.full_text() and "操作审批" in dock.screen.full_text()
@@ -1478,9 +824,12 @@ def main() -> int:
                             saved = saved[part]
                         assert saved == persisted, (path, saved, persisted)
                 dock.write(b"\x1b[B\r")
-                dock.wait_for(lambda s: "无法隔离时拒绝执行" in s.full_text(), desc="sandbox explanations")
+                dock.wait_for(
+                    lambda s: "无法隔离时拒绝执行" in s.full_text() and "▸ 命令沙箱" not in s.full_text(),
+                    desc="sandbox explanations",
+                )
                 dock.write(b"\x1b")
-                dock.wait_for(lambda s: "▸ 命令沙箱" in s.full_text(),desc="cancel sandbox options")
+                dock.wait_for(lambda s: "▸ 命令沙箱" in s.full_text() and "无法隔离时拒绝执行" not in s.full_text(),desc="cancel sandbox options")
                 dock.write(b"\x1b[B")
                 dock.write(b"\x1b[A" * 6)
                 dock.wait_for(lambda s: anchored(s) and "▸ 生成时发送" in s.full_text(), timeout=4, desc="behavior on same page")
@@ -1560,9 +909,9 @@ def main() -> int:
                 dock.wait_for(lambda s: "zig build test" in s.full_text() and "+ expect(n == 3)" in s.full_text(),
                               timeout=4, desc="expanded timeline preview")
                 dock.write(b"\x1b")
-                dock.wait_for(lambda s: "▸ 时间线" in s.full_text(),timeout=4,desc="return to config")
+                dock.wait_for(lambda s: "▸ 时间线" in s.full_text() and "+ expect(n == 3)" not in s.full_text(),timeout=4,desc="return to config")
                 dock.write(b"\x1b")
-                dock.wait_for(lambda s: "问点什么" in s.row_text(entry_row),timeout=4,desc="return to input")
+                dock.wait_for(lambda s: "问点什么" in s.row_text(entry_row) and "▸ 时间线" not in s.full_text(),timeout=4,desc="return to input")
                 dock.close_and_assert_clean()
                 assert original_cursor in dock.screen.raw_bytes
                 assert b"\x1b]112" not in dock.screen.raw_bytes.split(original_cursor)[-1]
