@@ -1621,6 +1621,7 @@ const ToolBenchMetrics = struct {
     l2_retained_bytes: usize,
     l0_peak_bytes: usize,
     l0_delta_bytes: isize,
+    l0_max_retained_delta_bytes: isize,
 };
 
 fn runToolsBench(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !void {
@@ -1668,6 +1669,8 @@ fn runToolsBench(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !void 
     const blob_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, blobs_sub, gpa);
     defer gpa.free(blob_abs);
 
+    var tree5k_bytes: usize = 0;
+    var edit_4k_bytes: usize = 0;
     // Populate fixtures outside measured sections
     {
         var tmp_dir = try std.Io.Dir.cwd().openDir(io, tmp_root, .{});
@@ -1683,6 +1686,7 @@ fn runToolsBench(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !void 
             try e4k_w.writer.print("line_{d:0>3}_0123456789abcdef0123456789abcdef0123456789abcdef0123456\n", .{i});
         }
         try e4k_w.writer.writeAll("MARKER_VAL_A\n");
+        edit_4k_bytes = e4k_w.written().len;
         try tmp_dir.writeFile(io, .{ .sub_path = "ws/edit_4k.txt", .data = e4k_w.written() });
 
         // 8 MiB file
@@ -1710,11 +1714,13 @@ fn runToolsBench(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !void 
         }
 
         // 5,000-file workspace with .gitignore
-        try tmp_dir.writeFile(io, .{ .sub_path = "ws/tree_5k/.gitignore", .data = "ignored/\n*.tmp\n" });
-        try tmp_dir.writeFile(io, .{ .sub_path = "ws/tree_5k/ignored/skip.zig", .data = "pub const skip = 1;\n" });
+        const gi_data = "ignored/\n*.tmp\n";
+        const skip_data = "pub const skip = 1;\n";
+        try tmp_dir.writeFile(io, .{ .sub_path = "ws/tree_5k/.gitignore", .data = gi_data });
+        try tmp_dir.writeFile(io, .{ .sub_path = "ws/tree_5k/ignored/skip.zig", .data = skip_data });
+        tree5k_bytes += gi_data.len + skip_data.len;
     }
 
-    var tree5k_bytes: usize = 0;
     const file_payload_5k = "alpha\nbeta\ngamma\ndelta\nepsilon\n";
     {
         var tmp_dir = try std.Io.Dir.cwd().openDir(io, tmp_root, .{});
@@ -1809,6 +1815,7 @@ fn runToolsBench(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !void 
             var l2_ret: usize = 0;
             var l0_peak: usize = 0;
             var l0_delta: isize = 0;
+            var l0_max_ret_delta: isize = std.math.minInt(isize);
 
             for (0..warmup + samples) |iter| {
                 if (prepFn) |pf| try pf(ctx, iter);
@@ -1836,14 +1843,27 @@ fn runToolsBench(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !void 
                 const w1 = std.Io.Clock.awake.now(self.io);
                 const l0_after = self.l0_count.live_bytes;
                 if (res.len != 1 or res[0].is_error) return error.ToolsBenchCallFailed;
-                if (std.mem.eql(u8, name, "find_5k_zig")) {
+                if (std.mem.eql(u8, name, "read_4k")) {
+                    if (res[0].content.len != 4096) return error.ToolsBenchVerificationFailed;
+                } else if (std.mem.eql(u8, name, "read_8m")) {
+                    if (!res[0].output_truncated or std.mem.count(u8, res[0].content, "\n") < 100) return error.ToolsBenchVerificationFailed;
+                } else if (std.mem.eql(u8, name, "find_5k_zig")) {
                     if (std.mem.count(u8, res[0].content, ".zig\n") != 500 or std.mem.indexOf(u8, res[0].content, "skip.zig") != null) {
                         return error.ToolsBenchVerificationFailed;
                     }
+                    const p0 = std.mem.indexOf(u8, res[0].content, "d_00/f_000.zig") orelse return error.ToolsBenchVerificationFailed;
+                    const p1 = std.mem.indexOf(u8, res[0].content, "d_49/f_090.zig") orelse return error.ToolsBenchVerificationFailed;
+                    if (p0 >= p1) return error.ToolsBenchVerificationFailed;
                 } else if (std.mem.eql(u8, name, "read_dir_500")) {
                     if (std.mem.count(u8, res[0].content, ".txt\n") != 500) {
                         return error.ToolsBenchVerificationFailed;
                     }
+                } else if (std.mem.eql(u8, name, "edit_4k_single") or std.mem.eql(u8, name, "edit_4k_fuzzy") or std.mem.eql(u8, name, "edit_4m")) {
+                    if (!std.mem.startsWith(u8, res[0].content, "edited ")) return error.ToolsBenchVerificationFailed;
+                } else if (std.mem.eql(u8, name, "write_64k_new") or std.mem.eql(u8, name, "write_1m_overwrite")) {
+                    if (!std.mem.startsWith(u8, res[0].content, "wrote ")) return error.ToolsBenchVerificationFailed;
+                } else if (std.mem.eql(u8, name, "grep_src_literal") or std.mem.eql(u8, name, "grep_src_regex")) {
+                    if (res[0].content.len == 0 or std.mem.indexOf(u8, res[0].content, "(no matches)") != null) return error.ToolsBenchVerificationFailed;
                 } else if (std.mem.eql(u8, name, "grep_5k_ctx3_nomatch")) {
                     if (std.mem.indexOf(u8, res[0].content, "(no matches)") == null) {
                         return error.ToolsBenchVerificationFailed;
@@ -1852,6 +1872,12 @@ fn runToolsBench(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !void 
                     if (!std.mem.eql(u8, std.mem.trim(u8, res[0].content, " \t\r\n"), "ok")) {
                         return error.ToolsBenchVerificationFailed;
                     }
+                } else if (std.mem.eql(u8, name, "bash_spill_15k")) {
+                    if (!res[0].output_truncated or std.mem.indexOf(u8, res[0].content, "zbit-host-spill-") == null) {
+                        return error.ToolsBenchVerificationFailed;
+                    }
+                } else if (std.mem.eql(u8, name, "todo_20_items")) {
+                    if (std.mem.indexOf(u8, res[0].content, "20") == null) return error.ToolsBenchVerificationFailed;
                 }
 
                 const call_peak = case_l2_count.peak_live_bytes;
@@ -1866,7 +1892,9 @@ fn runToolsBench(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !void 
                     if (call_peak > l2_peak) l2_peak = call_peak;
                     if (call_ret > l2_ret) l2_ret = call_ret;
                     if (call_l0_peak > l0_peak) l0_peak = call_l0_peak;
-                    l0_delta += @as(isize, @intCast(l0_after)) - @as(isize, @intCast(l0_before));
+                    const iter_delta = @as(isize, @intCast(l0_after)) - @as(isize, @intCast(l0_before));
+                    l0_delta += iter_delta;
+                    if (iter_delta > l0_max_ret_delta) l0_max_ret_delta = iter_delta;
                 }
             }
             const wall_p = computePercentiles(wall_s);
@@ -1885,6 +1913,7 @@ fn runToolsBench(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !void 
                 .l2_retained_bytes = l2_ret,
                 .l0_peak_bytes = l0_peak,
                 .l0_delta_bytes = l0_delta,
+                .l0_max_retained_delta_bytes = if (l0_max_ret_delta == std.math.minInt(isize)) 0 else l0_max_ret_delta,
             };
         }
     };
@@ -1921,6 +1950,7 @@ fn runToolsBench(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !void 
             return std.json.Stringify.valueAlloc(alloc, .{ .path = c.path, .old_text = old_t, .new_text = new_t }, .{});
         }
     };
+    const fuzzy_bench_data = "header = \xE2\x80\x9Ckeep\xE2\x80\x9D;  \nval = \xE2\x80\x9Ctarget\xE2\x80\x9D;\n";
     const FuzzyCtx = struct {
         io: std.Io,
         ws_abs: []const u8,
@@ -1928,13 +1958,11 @@ fn runToolsBench(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !void 
         reg: *tools.Registry,
         l2_arena: *std.heap.ArenaAllocator,
         args: []const u8,
+        data: []const u8,
         fn prep(c: @This(), _: usize) !void {
             var ws_dir = try std.Io.Dir.openDirAbsolute(c.io, c.ws_abs, .{});
             defer ws_dir.close(c.io);
-            try ws_dir.writeFile(c.io, .{
-                .sub_path = "edit_fuzzy.txt",
-                .data = "header = \xE2\x80\x9Ckeep\xE2\x80\x9D;  \nval = \xE2\x80\x9Ctarget\xE2\x80\x9D;\n",
-            });
+            try ws_dir.writeFile(c.io, .{ .sub_path = "edit_fuzzy.txt", .data = c.data });
             _ = c.l2_arena.reset(.{ .retain_with_limit = 4 * 1024 * 1024 });
             var sched = tools.Scheduler.init(c.l2_arena.allocator(), c.io, c.jobs, c.reg, null, null);
             try sched.submitAtSlot(.{ .step_idx = 0, .tool_index = 0 }, .{ .call_id = "pf", .name = "read", .args_json = "{\"path\":\"edit_fuzzy.txt\"}" });
@@ -2004,18 +2032,37 @@ fn runToolsBench(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !void 
         .reg = &reg,
         .l2_arena = l2_arena,
         .args = "{\"path\":\"edit_fuzzy.txt\",\"old_text\":\"val = \\\"target\\\";\",\"new_text\":\"val = \\\"done\\\";\"}",
+        .data = fuzzy_bench_data,
     };
+
+    var seq_15k_bytes: usize = 0;
+    for (1..15001) |i| {
+        var b: [16]u8 = undefined;
+        seq_15k_bytes += (std.fmt.bufPrint(&b, "{d}\n", .{i}) catch unreachable).len;
+    }
+
+    if (sb_cap.available) {
+        var sb_sched = tools.Scheduler.init(l2_arena.allocator(), io, &jobs, &reg, null, null);
+        try sb_sched.submitAtSlot(.{ .step_idx = 999, .tool_index = 0 }, .{
+            .call_id = "sb_verify",
+            .name = "bash",
+            .args_json = "{\"command\":\"touch /tmp/zbit-bench-sb-should-deny 2>/dev/null\"}",
+            .sandbox_policy = .{ .scope = .workspace_write, .enforcement = .strict, .workspace_root = ws_abs },
+        });
+        const sbr = try sb_sched.joinAll();
+        if (sbr.len != 1 or !sbr[0].is_error) return error.ToolsBenchSandboxCheckFailed;
+    }
 
     var metrics: [15]ToolBenchMetrics = undefined;
     metrics[0] = try r.runCase("read_4k", "read", 3, 30, 4096, 1, null, StaticArgs{ .args = "{\"path\":\"read_4k.txt\"}" }, StaticArgs.get, null);
     metrics[1] = try r.runCase("read_8m", "read", 1, 8, 8 * 1024 * 1024, 1, null, StaticArgs{ .args = "{\"path\":\"read_8m.txt\",\"offset\":1,\"limit\":100}" }, StaticArgs.get, null);
     metrics[2] = try r.runCase("read_dir_500", "read", 2, 20, 0, 500, null, StaticArgs{ .args = "{\"path\":\"dir_500\"}" }, StaticArgs.get, null);
-    metrics[3] = try r.runCase("edit_4k_single", "edit", 2, 20, 4096, 1, null, AltEditArgs{ .path = "edit_4k.txt" }, AltEditArgs.get, null);
-    metrics[4] = try r.runCase("edit_4k_fuzzy", "edit", 2, 15, 48, 1, null, fctx, FuzzyCtx.get, FuzzyCtx.prep);
+    metrics[3] = try r.runCase("edit_4k_single", "edit", 2, 20, edit_4k_bytes, 1, null, AltEditArgs{ .path = "edit_4k.txt" }, AltEditArgs.get, null);
+    metrics[4] = try r.runCase("edit_4k_fuzzy", "edit", 2, 15, fuzzy_bench_data.len, 1, null, fctx, FuzzyCtx.get, FuzzyCtx.prep);
     metrics[5] = try r.runCase("edit_4m", "edit", 1, 6, 4 * 1024 * 1024, 1, null, AltEditArgs{ .path = "edit_4m.txt" }, AltEditArgs.get, null);
     metrics[6] = try r.runCase("write_64k_new", "write", 2, 20, 64 * 1024, 1, null, WriteNewArgs{ .payload = w64k }, WriteNewArgs.get, null);
     metrics[7] = try r.runCase("write_1m_overwrite", "write", 1, 10, 1024 * 1024, 1, null, Write1mArgs{ .payload = w1m }, Write1mArgs.get, null);
-    metrics[8] = try r.runCase("find_5k_zig", "find", 1, 10, 0, 5000, null, StaticArgs{ .args = "{\"pattern\":\"*.zig\",\"path\":\"tree_5k\"}" }, StaticArgs.get, null);
+    metrics[8] = try r.runCase("find_5k_zig", "find", 1, 10, 0, 5002, null, StaticArgs{ .args = "{\"pattern\":\"*.zig\",\"path\":\"tree_5k\"}" }, StaticArgs.get, null);
 
     // Run src/ greps against repo_abs
     try jobs.setWorkspaceRoot(repo_abs);
@@ -2023,9 +2070,9 @@ fn runToolsBench(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !void 
     metrics[10] = try r.runCase("grep_src_regex", "grep", 3, 20, src_bytes, src_files, null, StaticArgs{ .args = "{\"pattern\":\"struct {\",\"path\":\"src\",\"max_results\":1000}" }, StaticArgs.get, null);
 
     try jobs.setWorkspaceRoot(ws_abs);
-    metrics[11] = try r.runCase("grep_5k_ctx3_nomatch", "grep", 1, 6, tree5k_bytes, 5000, null, StaticArgs{ .args = "{\"pattern\":\"NEVER_MATCHES_BENCH_XYZ\",\"path\":\"tree_5k\",\"context\":3}" }, StaticArgs.get, null);
+    metrics[11] = try r.runCase("grep_5k_ctx3_nomatch", "grep", 1, 6, tree5k_bytes, 5002, null, StaticArgs{ .args = "{\"pattern\":\"NEVER_MATCHES_BENCH_XYZ\",\"path\":\"tree_5k\",\"context\":3}" }, StaticArgs.get, null);
     metrics[12] = try r.runCase("bash_echo_ok", "bash", 2, 15, 3, 0, sb_policy, StaticArgs{ .args = "{\"command\":\"echo ok\"}" }, StaticArgs.get, null);
-    metrics[13] = try r.runCase("bash_spill_15k", "bash", 1, 8, 88894, 0, sb_policy, StaticArgs{ .args = "{\"command\":\"seq 1 15000\"}" }, StaticArgs.get, null);
+    metrics[13] = try r.runCase("bash_spill_15k", "bash", 1, 8, seq_15k_bytes, 0, sb_policy, StaticArgs{ .args = "{\"command\":\"seq 1 15000\"}" }, StaticArgs.get, null);
     metrics[14] = try r.runCase("todo_20_items", "todo", 3, 30, todo_args.len, 0, null, StaticArgs{ .args = todo_args }, StaticArgs.get, null);
 
     try out.print(
@@ -2038,7 +2085,7 @@ fn runToolsBench(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !void 
             "{{\"name\":\"{s}\",\"tool\":\"{s}\",\"samples\":{d},\"bytes_processed\":{d},\"files_processed\":{d}," ++
                 "\"wall_p50_ns\":{d},\"wall_p95_ns\":{d},\"cpu_p50_ns\":{d},\"cpu_p95_ns\":{d}," ++
                 "\"mb_per_sec\":{d:.2},\"files_per_sec\":{d:.1}," ++
-                "\"l2_peak_bytes\":{d},\"l2_retained_bytes\":{d},\"l0_peak_bytes\":{d},\"l0_delta_bytes\":{d}}}",
+                "\"l2_peak_bytes\":{d},\"l2_retained_bytes\":{d},\"l0_peak_bytes\":{d},\"l0_delta_bytes\":{d},\"l0_max_retained_delta_bytes\":{d}}}",
             .{
                 m.name,
                 m.tool,
@@ -2055,6 +2102,7 @@ fn runToolsBench(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !void 
                 m.l2_retained_bytes,
                 m.l0_peak_bytes,
                 m.l0_delta_bytes,
+                m.l0_max_retained_delta_bytes,
             },
         );
     }

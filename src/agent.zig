@@ -630,6 +630,14 @@ pub const Command = union(enum) {
 
 /// 校验 tool_call 参数是否为合法 JSON 对象；合法返回 null，畸形返回 owned_transfer 自愈错误模板。
 pub fn validateToolCallArgsJson(alloc: std.mem.Allocator, tool_name: []const u8, args_json: []const u8) !?[]u8 {
+    return validateToolCallArgsJsonImpl(alloc, null, tool_name, args_json);
+}
+
+fn validateToolCallArgsJsonForRegistry(alloc: std.mem.Allocator, reg: *const tools.Registry, tool_name: []const u8, args_json: []const u8) !?[]u8 {
+    return validateToolCallArgsJsonImpl(alloc, reg, tool_name, args_json);
+}
+
+fn validateToolCallArgsJsonImpl(alloc: std.mem.Allocator, reg_opt: ?*const tools.Registry, tool_name: []const u8, args_json: []const u8) !?[]u8 {
     const trimmed = std.mem.trim(u8, args_json, " \t\r\n");
     if (trimmed.len == 0) {
         return try alloc.print(
@@ -824,6 +832,7 @@ pub fn validateToolCallArgsJson(alloc: std.mem.Allocator, tool_name: []const u8,
         std.mem.eql(u8, tool_name, "todo") or
         std.mem.eql(u8, tool_name, "ask_user_question"))
     {
+        if (reg_opt) |reg| return tools.validateBuiltinToolArgsForProfile(alloc, reg, tool_name, obj);
         return tools.validateBuiltinToolArgsJson(alloc, tool_name, obj);
     }
     return null;
@@ -1981,6 +1990,29 @@ pub const Session = struct {
                         .size = orig_bytes.len,
                         .sha256 = file.first.prev_sha256.?,
                     });
+                    // N4: atomic.replace creates a fresh inode; refresh the latest retained snapshot for this file so subsequent rewinds match.
+                    if (restored_id) |rid| {
+                        var j: usize = target_snap_idx;
+                        while (j > 0) {
+                            j -= 1;
+                            const ret_snap = &self.jobs.edit_snapshots.items[j];
+                            const resolved_ret = try resolveSessionPath(self.toolBaseCwd(), l0, ret_snap.path);
+                            defer l0.free(resolved_ret);
+                            var rbuf: [std.fs.max_path_bytes]u8 = undefined;
+                            const rparent = std.fs.path.dirname(resolved_ret) orelse ".";
+                            const rn = std.Io.Dir.cwd().realPathFile(self.io, rparent, &rbuf) catch 0;
+                            const ret_key = if (rn == 0)
+                                resolved_ret
+                            else
+                                try std.fs.path.join(l0, &.{ rbuf[0..rn], std.fs.path.basename(resolved_ret) });
+                            defer if (rn != 0) l0.free(ret_key);
+                            if (std.mem.eql(u8, ret_key, snap_key)) {
+                                ret_snap.written_dev = rid.dev;
+                                ret_snap.written_inode = rid.ino;
+                                break;
+                            }
+                        }
+                    }
                 }
                 restored_count += 1;
             }
@@ -9960,7 +9992,7 @@ fn executeToolBatchWithCancel(
         }
 
         // 1. 畸形 tool_call JSON 自愈回灌（不中止整轮、不派发副作用）
-        if (try validateToolCallArgsJson(l2, tc.name, tc.args.items)) |malformed_msg| {
+        if (try validateToolCallArgsJsonForRegistry(l2, self.reg, tc.name, tc.args.items)) |malformed_msg| {
             step_had_malformed = true;
             try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, tc.args.items, malformed_msg, &step_outcomes, &pre_committed);
             continue;
@@ -9979,7 +10011,7 @@ fn executeToolBatchWithCancel(
                 hook_ask_reason = reason;
             },
             .modify => |new_args| {
-                if (try validateToolCallArgsJson(l2, tc.name, new_args)) |mod_err| {
+                if (try validateToolCallArgsJsonForRegistry(l2, self.reg, tc.name, new_args)) |mod_err| {
                     step_had_malformed = true;
                     try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, new_args, mod_err, &step_outcomes, &pre_committed);
                     continue;
@@ -10005,7 +10037,7 @@ fn executeToolBatchWithCancel(
                     hook_ask_reason = reason;
                 },
                 .modify => |new_args| {
-                    if (try validateToolCallArgsJson(l2, tc.name, new_args)) |mod_err| {
+                    if (try validateToolCallArgsJsonForRegistry(l2, self.reg, tc.name, new_args)) |mod_err| {
                         step_had_malformed = true;
                         try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, new_args, mod_err, &step_outcomes, &pre_committed);
                         continue;
@@ -10109,11 +10141,24 @@ fn executeToolBatchWithCancel(
                 if (getPermissionMode(self) != .full_access and base_verdict.outcome != .escalate) {
                     require_inside_workspace = true;
                 }
-                if (extractJsonStrField(l2, effective_args, "path")) |raw_p| {
-                    if (resolveWorkspaceRootAbs(self.io, l2, eff_cwd)) |ws_abs| {
-                        approved_target = tools.captureApprovedTargetBinding(self.io, l2, ws_abs, raw_p);
-                    } else |_| {}
-                }
+                const raw_p = extractJsonStrField(l2, effective_args, "path") orelse {
+                    const bind_err = "[TOOL_DENIED code=TARGET_BIND_FAILED] Missing target path for approval binding.";
+                    try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, effective_args, bind_err, &step_outcomes, &pre_committed);
+                    continue;
+                };
+                const ws_abs = resolveWorkspaceRootAbs(self.io, l2, eff_cwd) catch |err| {
+                    const bind_err = try l2.print("[TOOL_DENIED code=TARGET_BIND_FAILED] Failed to resolve workspace for '{s}' ({s}).", .{ raw_p, @errorName(err) });
+                    try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, effective_args, bind_err, &step_outcomes, &pre_committed);
+                    continue;
+                };
+                approved_target = tools.captureApprovedTargetBinding(self.io, l2, ws_abs, raw_p) catch |err| blk: {
+                    if (comptime builtin.os.tag == .windows) {
+                        if (err == error.Unsupported) break :blk null;
+                    }
+                    const bind_err = try l2.print("[TOOL_DENIED code=TARGET_BIND_FAILED] Failed to bind target identity for '{s}' ({s}).", .{ raw_p, @errorName(err) });
+                    try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, effective_args, bind_err, &step_outcomes, &pre_committed);
+                    continue;
+                };
             }
             const verdict: PermissionVerdict = if (hook_ask_reason) |hr|
                 .{ .outcome = .escalate, .reason = hr }
@@ -12121,15 +12166,29 @@ fn readRestoreFileResolved(io: std.Io, alloc: std.mem.Allocator, resolved: []con
     if (st.kind != .file) return error.ExternalEdit;
     const max_restore_bytes: usize = tools.EditMaxBytes;
     if (st.size > max_restore_bytes) return error.SnapshotFileTooLarge;
-    const bytes = cwd.readFileAlloc(io, resolved, alloc, .limited(max_restore_bytes +| 1)) catch |err| switch (err) {
-        error.StreamTooLong => return error.SnapshotFileTooLarge,
+    const file = tools.openRegularFileNonBlocking(io, cwd, resolved, false) catch |err| switch (err) {
+        error.NotRegularFile, error.SymlinkNotAllowed => return error.ExternalEdit,
         else => return err,
     };
-    if (bytes.len > max_restore_bytes) {
-        alloc.free(bytes);
-        return error.SnapshotFileTooLarge;
+    defer file.close(io);
+    const fst = try file.stat(io);
+    if (fst.kind != .file) return error.ExternalEdit;
+
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    errdefer out.deinit();
+    var chunk: [16 * 1024]u8 = undefined;
+    while (out.written().len <= max_restore_bytes) {
+        const want = @min(chunk.len, (max_restore_bytes + 1) - out.written().len);
+        var iov = [_][]u8{chunk[0..want]};
+        const n = file.readStreaming(io, &iov) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => return err,
+        };
+        if (n == 0) break;
+        try out.writer.writeAll(chunk[0..n]);
     }
-    return bytes;
+    if (out.written().len > max_restore_bytes) return error.SnapshotFileTooLarge;
+    return out.toOwnedSlice();
 }
 
 fn readRestoreFile(io: std.Io, alloc: std.mem.Allocator, cwd_path: []const u8, path: []const u8) ![]u8 {
@@ -12143,8 +12202,8 @@ fn readRestoreFileFromDir(io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir,
     if (st.kind != .file) return error.ExternalEdit;
     const max_restore_bytes: usize = tools.EditMaxBytes;
     if (st.size > max_restore_bytes) return error.SnapshotFileTooLarge;
-    const file = dir.openFile(io, base, .{}) catch |err| switch (err) {
-        error.FileNotFound => return error.ExternalEdit,
+    const file = tools.openRegularFileNonBlocking(io, dir, base, false) catch |err| switch (err) {
+        error.FileNotFound, error.NotRegularFile, error.SymlinkNotAllowed => return error.ExternalEdit,
         else => return err,
     };
     defer file.close(io);
@@ -14982,8 +15041,9 @@ fn formatSessionMcpStatusJsonLocked(self: *Session, alloc: std.mem.Allocator, en
     const loaded = (self.mcp != null);
     const live_count: usize = if (self.mcp) |m| m.liveServerCount() else 0;
     const total_spawns: u64 = if (self.mcp) |m| m.totalSpawns() else 0;
+    const tools_available = self.reg.contains("mcp_search");
 
-    try w.writer.print("{{\"enabled\":{},\"loaded\":{},\"load_error\":", .{ enabled, loaded });
+    try w.writer.print("{{\"enabled\":{},\"loaded\":{},\"restart_required\":{},\"tools_available\":{},\"load_error\":", .{ enabled, loaded, self.mcp_restart_required, tools_available });
     try std.json.Stringify.encodeJsonString(self.mcp_load_error, .{}, &w.writer);
     try w.writer.print(",\"live_servers\":{d},\"total_spawns\":{d},\"servers\":[", .{ live_count, total_spawns });
 
@@ -27038,4 +27098,116 @@ test "qa Pass-2 agent integration: runModelStep sorts out-of-order calls and fai
         }
         try std.testing.expectEqual(@as(usize, 0), sess.history.items.len);
     }
+}
+
+test "qa Pass-4 audit: C2 approval binding & N4 sequential multi-rewind across atomic replaces" {
+    if (comptime builtin.os.tag == .windows) return;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "ws/.state/blobs");
+    const ws_abs = try tmp.dir.realPathFileAlloc(io, "ws", gpa);
+    defer gpa.free(ws_abs);
+    const wal_path = try std.fs.path.join(gpa, &.{ ws_abs, ".state", "n4.wal" });
+    defer gpa.free(wal_path);
+    const blob_dir = try std.fs.path.join(gpa, &.{ ws_abs, ".state", "blobs" });
+    defer gpa.free(blob_dir);
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, ws_abs, .{});
+    defer ext.deinit();
+    var reg = try tools.Registry.initProfile(gpa, .core, false);
+    defer reg.deinit();
+    const sess = try Session.create(&allocs, io, .{
+        .endpoint_url = "http://127.0.0.1:1/v1",
+        .model = "test-model",
+        .cwd = ws_abs,
+        .wal_path = wal_path,
+        .blob_dir = blob_dir,
+        .interactive_mode = false,
+    }, &ext, &reg);
+    defer sess.deinit();
+
+    var l2_arena = std.heap.ArenaAllocator.init(gpa);
+    defer l2_arena.deinit();
+    const l2 = l2_arena.allocator();
+
+    try sess.turn_checkpoints.append(gpa, .{ .turn_idx = 0, .msg_count = 0, .edit_snapshot_idx = 0 });
+    // Turn 1: create seq.txt
+    {
+        var sc = tools.Scheduler.init(l2, io, &sess.jobs, sess.reg, null, null);
+        try sc.submitAtSlot(.{ .step_idx = 0, .tool_index = 0 }, .{
+            .call_id = "n4_w1",
+            .name = "write",
+            .args_json = "{\"path\":\"seq.txt\",\"content\":\"v1\\n\"}",
+            .cwd = ws_abs,
+        });
+        const r = try sc.joinAll();
+        try std.testing.expect(!r[0].is_error);
+        try sess.turn_checkpoints.append(gpa, .{ .turn_idx = 1, .msg_count = 0, .edit_snapshot_idx = sess.jobs.edit_snapshots.items.len });
+    }
+    // Turn 2: edit seq.txt -> v2
+    {
+        var sc = tools.Scheduler.init(l2, io, &sess.jobs, sess.reg, null, null);
+        try sc.submitAtSlot(.{ .step_idx = 1, .tool_index = 0 }, .{
+            .call_id = "n4_e2",
+            .name = "edit",
+            .args_json = "{\"path\":\"seq.txt\",\"old_text\":\"v1\",\"new_text\":\"v2\"}",
+            .cwd = ws_abs,
+        });
+        const r = try sc.joinAll();
+        try std.testing.expect(!r[0].is_error);
+        try sess.turn_checkpoints.append(gpa, .{ .turn_idx = 2, .msg_count = 0, .edit_snapshot_idx = sess.jobs.edit_snapshots.items.len });
+    }
+    // Turn 3: edit seq.txt -> v3
+    {
+        var sc = tools.Scheduler.init(l2, io, &sess.jobs, sess.reg, null, null);
+        try sc.submitAtSlot(.{ .step_idx = 2, .tool_index = 0 }, .{
+            .call_id = "n4_e3",
+            .name = "edit",
+            .args_json = "{\"path\":\"seq.txt\",\"old_text\":\"v2\",\"new_text\":\"v3\"}",
+            .cwd = ws_abs,
+        });
+        const r = try sc.joinAll();
+        try std.testing.expect(!r[0].is_error);
+        try sess.turn_checkpoints.append(gpa, .{ .turn_idx = 3, .msg_count = 0, .edit_snapshot_idx = sess.jobs.edit_snapshots.items.len });
+    }
+
+    // Rewind 3 -> 2 -> 1 -> 0 sequentially without ExternalEdit inode mismatch
+    _ = try sess.rewindScoped(2, true, true);
+    const d2 = try tmp.dir.readFileAlloc(io, "ws/seq.txt", gpa, .limited(256));
+    defer gpa.free(d2);
+    try std.testing.expectEqualStrings("v2\n", d2);
+
+    _ = try sess.rewindScoped(1, true, true);
+    const d1 = try tmp.dir.readFileAlloc(io, "ws/seq.txt", gpa, .limited(256));
+    defer gpa.free(d1);
+    try std.testing.expectEqualStrings("v1\n", d1);
+
+    _ = try sess.rewindScoped(0, true, true);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "ws/seq.txt", .{}));
+
+    // C2: external target binding + normal Session.create workspace identity check when call.cwd != null
+    const outside_target = try std.fs.path.join(gpa, &.{ ws_abs, "..", "ext_bound.txt" });
+    defer gpa.free(outside_target);
+    const bt_ext = try tools.captureApprovedTargetBinding(io, l2, ws_abs, outside_target);
+    try std.testing.expect(!bt_ext.inside_workspace);
+    const r_ws_id = try std.json.Stringify.valueAlloc(l2, .{
+        .path = "bound_ok.txt",
+        .content = "ok",
+    }, .{});
+    const bt_ws = try tools.captureApprovedTargetBinding(io, l2, ws_abs, "bound_ok.txt");
+    var sc_ok = tools.Scheduler.init(l2, io, &sess.jobs, sess.reg, null, null);
+    try sc_ok.submitAtSlot(.{ .step_idx = 3, .tool_index = 0 }, .{
+        .call_id = "c2_ok",
+        .name = "write",
+        .args_json = r_ws_id,
+        .cwd = ws_abs,
+        .require_inside_workspace = true,
+        .approved_target = bt_ws,
+    });
+    const r_ok = try sc_ok.joinAll();
+    try std.testing.expect(!r_ok[0].is_error);
 }

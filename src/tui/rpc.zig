@@ -2275,6 +2275,11 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         state.req_config_set = null;
                         state.committed_perm_opt = state.panel.field(.permission_mode).selected_opt;
                         state.panel.setStatusSlot("Config saved");
+                        if (robj.get("warning")) |wv| {
+                            if (wv == .string and std.mem.eql(u8, wv.string, "restart_required_for_mcp_tools")) {
+                                state.setNotice("MCP enabled — restart session to activate MCP tools");
+                            }
+                        }
                     } else if (state.req_provider_get != null and resp_id == state.req_provider_get.?) {
                         state.req_provider_get = null;
                         applyProviderPayload(l0, state, robj);

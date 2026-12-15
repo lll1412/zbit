@@ -386,6 +386,7 @@ pub const SseScanCursor = struct {
     line_start: usize = 0,
     scan_pos: usize = 0,
     event_start: ?usize = null,
+    examined_bytes: usize = 0,
 
     pub fn reset(self: *SseScanCursor) void {
         self.line_start = 0;
@@ -425,6 +426,7 @@ pub const SseScanner = struct {
             if (cursor.line_start - frame_origin > self.max_frame_bytes) return .too_large;
 
             const line_end = findLineEndEof(buf, cursor.scan_pos, at_eof) orelse {
+                cursor.examined_bytes += buf.len - cursor.scan_pos;
                 if (buf.len - frame_origin > self.max_frame_bytes) return .too_large;
                 if (!at_eof and buf.len > cursor.line_start and buf[buf.len - 1] == '\r') {
                     cursor.scan_pos = buf.len - 1;
@@ -433,6 +435,7 @@ pub const SseScanner = struct {
                 }
                 return .{ .need_more = cursor.line_start };
             };
+            cursor.examined_bytes += line_end.next_pos - cursor.scan_pos;
             const line = buf[cursor.line_start..line_end.content_end];
             if (line.len == 0) {
                 if (cursor.event_start) |start| {
@@ -793,6 +796,7 @@ test "qa SseScanner incremental >32 KiB frame advances scan_pos monotonically wi
         else => return error.TestUnexpectedResult,
     }
     try std.testing.expect(scan_work_bytes <= total_len + 1024);
+    try std.testing.expect(cursor.examined_bytes <= total_len + 1024);
     try std.testing.expectEqual(@as(usize, 0), counting.alloc_calls);
 }
 
