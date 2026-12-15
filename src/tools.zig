@@ -1669,7 +1669,15 @@ pub const JobManager = struct {
         try self.state_mutex.lock(self.io);
         defer self.state_mutex.unlock(self.io);
         if (self.file_states.getPtr(path)) |ptr| {
-            ptr.* = st;
+            var next_st = st;
+            if (!next_st.written_by_mutation and ptr.written_by_mutation and
+                next_st.inode != 0 and ptr.dev == next_st.dev and ptr.inode == next_st.inode and
+                std.mem.eql(u8, &ptr.sha256, &next_st.sha256))
+            {
+                next_st.written_by_mutation = true;
+                next_st.mutation_batch_id = ptr.mutation_batch_id;
+            }
+            ptr.* = next_st;
             return;
         }
         try self.file_states.ensureUnusedCapacity(self.l0, 1 + self.reserved_file_state_slots);
@@ -2443,6 +2451,14 @@ const diff_max_line_chars: usize = 4096;
 const diff_max_serialized_bytes: usize = 256 * 1024;
 
 const DiffOp = struct { op: u8, a: u32, b: u32 };
+const DiffLine = struct {
+    text: []const u8,
+    is_marker: bool = false,
+
+    fn eql(x: DiffLine, y: DiffLine) bool {
+        return x.is_marker == y.is_marker and std.mem.eql(u8, x.text, y.text);
+    }
+};
 
 fn splitDiffLines(alloc: std.mem.Allocator, data: []const u8) ![][]const u8 {
     var out: std.ArrayList([]const u8) = .empty;
@@ -2461,13 +2477,13 @@ fn splitDiffLines(alloc: std.mem.Allocator, data: []const u8) ![][]const u8 {
 }
 
 /// Line-level edit script (common prefix/suffix trim + LCS table on the middle). Oversized middles degrade to replace-all.
-fn diffOps(alloc: std.mem.Allocator, a: []const []const u8, b: []const []const u8) ![]DiffOp {
+fn diffOps(alloc: std.mem.Allocator, a: []const DiffLine, b: []const DiffLine) ![]DiffOp {
     var ops: std.ArrayList(DiffOp) = .empty;
     errdefer ops.deinit(alloc);
     var p: usize = 0;
-    while (p < a.len and p < b.len and std.mem.eql(u8, a[p], b[p])) p += 1;
+    while (p < a.len and p < b.len and a[p].eql(b[p])) p += 1;
     var sfx: usize = 0;
-    while (sfx < a.len - p and sfx < b.len - p and std.mem.eql(u8, a[a.len - 1 - sfx], b[b.len - 1 - sfx])) sfx += 1;
+    while (sfx < a.len - p and sfx < b.len - p and a[a.len - 1 - sfx].eql(b[b.len - 1 - sfx])) sfx += 1;
 
     const am = a[p .. a.len - sfx];
     const bm = b[p .. b.len - sfx];
@@ -2491,7 +2507,7 @@ fn diffOps(alloc: std.mem.Allocator, a: []const []const u8, b: []const []const u
             var jj: usize = m;
             while (jj > 0) {
                 jj -= 1;
-                t[ii * w + jj] = if (std.mem.eql(u8, am[ii], bm[jj]))
+                t[ii * w + jj] = if (am[ii].eql(bm[jj]))
                     t[(ii + 1) * w + jj + 1] + 1
                 else
                     @max(t[(ii + 1) * w + jj], t[ii * w + jj + 1]);
@@ -2500,7 +2516,7 @@ fn diffOps(alloc: std.mem.Allocator, a: []const []const u8, b: []const []const u
         var x: usize = 0;
         var y: usize = 0;
         while (x < n or y < m) {
-            if (x < n and y < m and std.mem.eql(u8, am[x], bm[y])) {
+            if (x < n and y < m and am[x].eql(bm[y])) {
                 try ops.append(alloc, .{ .op = ' ', .a = @intCast(p + x), .b = @intCast(p + y) });
                 x += 1;
                 y += 1;
@@ -2573,17 +2589,17 @@ fn buildDiffDisplayJsonImpl(alloc: std.mem.Allocator, path: []const u8, old: ?[]
     const new_has_nl = new.len > 0 and new[new.len - 1] == '\n';
     const show_nl_marker = (old != null and old_has_nl != new_has_nl);
 
-    var a_list: std.ArrayList([]const u8) = .empty;
+    var a_list: std.ArrayList(DiffLine) = .empty;
     defer a_list.deinit(alloc);
-    try a_list.appendSlice(alloc, a_base);
+    for (a_base) |line| try a_list.append(alloc, .{ .text = line });
     if (show_nl_marker and old_data.len > 0 and !old_has_nl) {
-        try a_list.append(alloc, "\\ No newline at end of file");
+        try a_list.append(alloc, .{ .text = "\\ No newline at end of file", .is_marker = true });
     }
-    var b_list: std.ArrayList([]const u8) = .empty;
+    var b_list: std.ArrayList(DiffLine) = .empty;
     defer b_list.deinit(alloc);
-    try b_list.appendSlice(alloc, b_base);
+    for (b_base) |line| try b_list.append(alloc, .{ .text = line });
     if (show_nl_marker and new.len > 0 and !new_has_nl) {
-        try b_list.append(alloc, "\\ No newline at end of file");
+        try b_list.append(alloc, .{ .text = "\\ No newline at end of file", .is_marker = true });
     }
 
     const a = a_list.items;
@@ -2640,8 +2656,8 @@ fn buildDiffDisplayJsonImpl(alloc: std.mem.Allocator, path: []const u8, old: ?[]
                 break;
             }
             const text = switch (o.op) {
-                '+' => b[o.b],
-                else => a[o.a],
+                '+' => b[o.b].text,
+                else => a[o.a].text,
             };
             line_buf.clearRetainingCapacity();
             if (!first_line) try line_buf.writer.writeByte(',');
@@ -5244,6 +5260,7 @@ const fuzzy_checkpoint_stride: usize = 64;
 const FuzzyCheckpoint = struct {
     out_pos: u32,
     orig_pos: u32,
+    line_has_non_ws: bool = false,
 };
 
 const FuzzyNormResult = struct {
@@ -5280,7 +5297,7 @@ fn fuzzyNormalizeImpl(alloc: std.mem.Allocator, lf_text: []const u8, record_ckpt
         if (!first_line) {
             const nl_pos = pos - 1;
             if (record_ckpts and (ckpts.items.len == 0 or out.items.len - ckpts.items[ckpts.items.len - 1].out_pos >= fuzzy_checkpoint_stride)) {
-                try ckpts.append(alloc, .{ .out_pos = @intCast(out.items.len), .orig_pos = @intCast(nl_pos) });
+                try ckpts.append(alloc, .{ .out_pos = @intCast(out.items.len), .orig_pos = @intCast(nl_pos), .line_has_non_ws = false });
             }
             try out.append(alloc, '\n');
         }
@@ -5289,38 +5306,45 @@ fn fuzzyNormalizeImpl(alloc: std.mem.Allocator, lf_text: []const u8, record_ckpt
         pos += raw_line.len + 1;
 
         const base_out_len = out.items.len;
+        var line_has_non_ws = false;
         var i: usize = 0;
         while (i < raw_line.len) {
             const cur_lf = line_base + i;
             if (record_ckpts and (ckpts.items.len == 0 or out.items.len - ckpts.items[ckpts.items.len - 1].out_pos >= fuzzy_checkpoint_stride)) {
-                try ckpts.append(alloc, .{ .out_pos = @intCast(out.items.len), .orig_pos = @intCast(cur_lf) });
+                try ckpts.append(alloc, .{ .out_pos = @intCast(out.items.len), .orig_pos = @intCast(cur_lf), .line_has_non_ws = line_has_non_ws });
             }
             const b = raw_line[i];
             if (b < 0x80) {
                 try out.append(alloc, b);
+                if (b != ' ' and b != '\t' and b != '\r') line_has_non_ws = true;
                 i += 1;
                 continue;
             }
             const seq_len = std.unicode.utf8ByteSequenceLength(b) catch 1;
             if (i + seq_len > raw_line.len) {
                 try out.append(alloc, b);
+                line_has_non_ws = true;
                 i += 1;
                 continue;
             }
             const cp = std.unicode.utf8Decode(raw_line[i .. i + seq_len]) catch {
                 try out.append(alloc, b);
+                line_has_non_ws = true;
                 i += 1;
                 continue;
             };
             if (mapFuzzyCodepoint(cp)) |ch| {
                 try out.append(alloc, ch);
+                if (ch != ' ') line_has_non_ws = true;
             } else {
                 try out.appendSlice(alloc, raw_line[i .. i + seq_len]);
+                line_has_non_ws = true;
             }
             i += seq_len;
         }
-        // Only trim trailing horizontal whitespace before an actual '\n' line break so non-'\n'-terminated search fragments preserve boundary whitespace.
-        if (line_it.index != null) {
+        // Only trim trailing horizontal whitespace before an actual '\n' on lines that contain non-whitespace content
+        // so whitespace-only fragments (e.g. " \n") never collapse into "\n".
+        if (line_it.index != null and line_has_non_ws) {
             while (out.items.len > base_out_len) {
                 const last = out.items[out.items.len - 1];
                 if (last == ' ' or last == '\t' or last == '\r') {
@@ -5385,6 +5409,7 @@ fn lookupFuzzyOrigSpan(
     const fuzzy_end = fuzzy_start + fuzzy_len;
     var out_pos: usize = 0;
     var orig_pos: usize = 0;
+    var line_has_non_ws = false;
     if (ckpts.len > 0 and fuzzy_start >= ckpts[0].out_pos) {
         var lo: usize = 0;
         var hi: usize = ckpts.len;
@@ -5398,6 +5423,7 @@ fn lookupFuzzyOrigSpan(
         }
         out_pos = ckpts[lo].out_pos;
         orig_pos = ckpts[lo].orig_pos;
+        line_has_non_ws = ckpts[lo].line_has_non_ws;
     }
 
     var orig_start: ?usize = null;
@@ -5414,6 +5440,7 @@ fn lookupFuzzyOrigSpan(
             out_pos += 1;
             orig_pos += 1;
             kept_ws_until = 0;
+            line_has_non_ws = false;
             continue;
         }
         const u = decodeFuzzyUnit(lf_text, orig_pos);
@@ -5424,16 +5451,18 @@ fn lookupFuzzyOrigSpan(
                 const pu = decodeFuzzyUnit(lf_text, peek);
                 if (!pu.is_trim_ws) {
                     hits_line_end = false;
-                    kept_ws_until = peek;
                     break;
                 }
                 peek = pu.end;
             }
-            if (hits_line_end and peek < lf_text.len and lf_text[peek] == '\n') {
+            if (line_has_non_ws and hits_line_end and peek < lf_text.len and lf_text[peek] == '\n') {
                 orig_pos = peek;
                 continue;
             }
+            // Also cache through EOF (`peek == lf_text.len`) or blank lines so long trailing whitespace runs stay O(N).
+            kept_ws_until = peek;
         }
+        if (!u.is_trim_ws) line_has_non_ws = true;
         if (orig_start == null and out_pos + u.out_len > fuzzy_start) orig_start = orig_pos;
         if (out_pos + u.out_len >= fuzzy_end) {
             orig_end = u.end;
@@ -8399,7 +8428,13 @@ fn executeGrep(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
         }
         const disp = std.fs.path.basename(root);
         const clean_disp = try sanitizeUtf8Alloc(scratch, if (disp.len > 0) disp else root);
-        _ = try state.scanFile(file, clean_disp);
+        const glob_rel: []const u8 = if (ws_root != null and pathHasWorkspacePrefix(root_real_z, boundary_root)) blk: {
+            const rel = std.mem.trimStart(u8, root_real_z[boundary_root.len..], "/");
+            break :blk if (rel.len > 0) rel else clean_disp;
+        } else clean_disp;
+        if (compiled_glob == null or compiled_glob.?.matches(scratch, glob_rel)) {
+            _ = try state.scanFile(file, clean_disp);
+        }
     } else if (root_st.kind == .directory) {
         const pinned_ws_id = if (ws_root) |wr| self.jobs.getWorkspaceIdentityFor(wr) else null;
         walkStreamingFiles(self.io, scratch, self.jobs.l0, ws_root, pinned_ws_id, root_open, &ignore_truncated, self, slot, &state, GrepState.onWalkFile) catch |err| switch (err) {
@@ -8429,7 +8464,7 @@ fn executeGrep(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
         return makeOk(self.l2, slot, call, "(no matches)\n");
     }
 
-    if (state.limit_reached or state.bytes_truncated or state.lines_truncated or state.partial_long_lines > 0 or ignore_truncated) {
+    if (state.limit_reached or state.bytes_truncated or state.lines_truncated or state.partial_long_lines > 0 or ignore_truncated or glob_exhausted) {
         var fbuf: [512]u8 = undefined;
         while (true) {
             var fw = std.Io.Writer.fixed(&fbuf);
@@ -8446,6 +8481,9 @@ fn executeGrep(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
             }
             if (ignore_truncated) {
                 try fw.writeAll("[Warning: one or more .gitignore/.ignore files exceeded 512 KiB and were partially applied]\n");
+            }
+            if (glob_exhausted) {
+                try fw.writeAll("[Warning: glob brace expansion exceeded limit and was partially applied]\n");
             }
             const footer = fw.buffered();
             if (state.out.written().len + footer.len <= ReadMaxBytes) {
@@ -16058,5 +16096,130 @@ test "qa Pass-5 hardening: P1 FD non-leak, spill lock safety, C2 read bypass, fu
         try scw.submitAtSlot(.{ .step_idx = 4, .tool_index = 0 }, .{ .call_id = "j_wait_race", .name = "job", .args_json = wargs });
         const wr = try scw.joinAll();
         try std.testing.expect(!wr[0].is_error);
+    }
+}
+
+test "qa Pass-6 hardening: whitespace-only fuzzy fragment, batch write-read-edit provenance, diff newline marker, single-file grep glob & brace footer" {
+    if (comptime builtin.os.tag == .windows) return;
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "ws");
+    const ws_abs = try tmp.dir.realPathFileAlloc(io, "ws", gpa);
+    defer gpa.free(ws_abs);
+
+    // 1. Whitespace-only fuzzy fragment (" \n") must not collapse to "\n" or report spurious .overlap
+    {
+        const out_ws = try computeEdits(gpa, "a \nb\n", &.{.{ .old_text = " \n", .new_text = "X\n" }}, true);
+        switch (out_ws) {
+            .ok => |buf| {
+                defer gpa.free(buf);
+                try std.testing.expectEqualStrings("aX\nb\n", buf);
+            },
+            else => return error.TestUnexpectedResult,
+        }
+        // Long trailing space run at EOF completes rapidly (O(N) kept_ws_until)
+        var long_eof: std.ArrayList(u8) = .empty;
+        defer long_eof.deinit(gpa);
+        try long_eof.appendSlice(gpa, "head ");
+        try long_eof.appendNTimes(gpa, ' ', 16384);
+        const out_eof = try computeEdits(gpa, long_eof.items, &.{.{ .old_text = "head\u{00A0}", .new_text = "TAIL " }}, true);
+        switch (out_eof) {
+            .ok => |buf| {
+                defer gpa.free(buf);
+                try std.testing.expect(std.mem.startsWith(u8, buf, "TAIL "));
+            },
+            else => return error.TestUnexpectedResult,
+        }
+    }
+
+    // 2. Diff no-newline marker does not collide with literal "\\ No newline at end of file" text
+    {
+        const dj = (try buildDiffDisplayJson(gpa, "nl.txt", "hello", "hello\n\\ No newline at end of file\n")).?;
+        defer gpa.free(dj);
+        try std.testing.expect(std.mem.indexOf(u8, dj, "\"added\":1") != null);
+    }
+
+    var reg = try Registry.initProfile(gpa, .core, false);
+    defer reg.deinit();
+    var jobs = JobManager.init(gpa, io);
+    defer jobs.deinit();
+    try jobs.setWorkspaceRoot(ws_abs);
+    var l2_arena = std.heap.ArenaAllocator.init(gpa);
+    defer l2_arena.deinit();
+    const l2 = l2_arena.allocator();
+
+    // 3. Same-batch [write(new), read, edit] preserves mutation provenance; external creation before read still fails
+    {
+        const bt_new = try captureApprovedTargetBinding(io, l2, ws_abs, "batch_wre.txt");
+        var sc = Scheduler.init(l2, io, &jobs, &reg, null, null);
+        try sc.submitAtSlot(.{ .step_idx = 10, .tool_index = 0 }, .{
+            .call_id = "w1",
+            .name = "write",
+            .args_json = "{\"path\":\"batch_wre.txt\",\"content\":\"one\\n\"}",
+            .cwd = ws_abs,
+            .batch_id = 42,
+            .require_inside_workspace = true,
+            .approved_target = bt_new,
+        });
+        try sc.submitAtSlot(.{ .step_idx = 10, .tool_index = 1 }, .{
+            .call_id = "r1",
+            .name = "read",
+            .args_json = "{\"path\":\"batch_wre.txt\"}",
+            .cwd = ws_abs,
+            .batch_id = 42,
+        });
+        try sc.submitAtSlot(.{ .step_idx = 10, .tool_index = 2 }, .{
+            .call_id = "e1",
+            .name = "edit",
+            .args_json = "{\"path\":\"batch_wre.txt\",\"old_text\":\"one\",\"new_text\":\"two\"}",
+            .cwd = ws_abs,
+            .batch_id = 42,
+            .require_inside_workspace = true,
+            .approved_target = bt_new,
+        });
+        const rr = try sc.joinAll();
+        try std.testing.expect(!rr[0].is_error and !rr[1].is_error and !rr[2].is_error);
+        const after_wre = try tmp.dir.readFileAlloc(io, "ws/batch_wre.txt", gpa, .limited(64));
+        defer gpa.free(after_wre);
+        try std.testing.expectEqualStrings("two\n", after_wre);
+    }
+
+    // 4. Single-file grep honors glob filter; exhausted brace expansion emits warning on positive match
+    {
+        try tmp.dir.writeFile(io, .{ .sub_path = "ws/one.txt", .data = "needle here\n" });
+        try tmp.dir.writeFile(io, .{ .sub_path = "ws/a.zig", .data = "needle here\n" });
+        var sc = Scheduler.init(l2, io, &jobs, &reg, null, null);
+        try sc.submitAtSlot(.{ .step_idx = 11, .tool_index = 0 }, .{
+            .call_id = "g_file_glob",
+            .name = "grep",
+            .args_json = "{\"pattern\":\"needle\",\"path\":\"one.txt\",\"glob\":\"*.zig\"}",
+            .cwd = ws_abs,
+        });
+        // 9 `{,x}` groups = 512 branches (> 256 limit) while depth=9 (< 64), matching `a.zig` first and triggering exhaustion footer
+        var sc2 = Scheduler.init(l2, io, &jobs, &reg, null, null);
+        var pbuf: [9 * 4 + 5]u8 = undefined;
+        @memcpy(pbuf[0..5], "a.zig");
+        var ppos: usize = 5;
+        for (0..9) |_| {
+            @memcpy(pbuf[ppos..][0..4], "{,x}");
+            ppos += 4;
+        }
+        const g64_match_args = try std.json.Stringify.valueAlloc(l2, .{ .pattern = "needle", .path = ".", .glob = pbuf[0..ppos] }, .{});
+        try sc2.submitAtSlot(.{ .step_idx = 12, .tool_index = 0 }, .{
+            .call_id = "g_glob_exh",
+            .name = "grep",
+            .args_json = g64_match_args,
+            .cwd = ws_abs,
+        });
+        const r1 = try sc.joinAll();
+        try std.testing.expect(!r1[0].is_error);
+        try std.testing.expectEqualStrings("(no matches)\n", r1[0].content);
+        const r2 = try sc2.joinAll();
+        try std.testing.expect(!r2[0].is_error);
+        try std.testing.expect(r2[0].output_truncated);
+        try std.testing.expect(std.mem.indexOf(u8, r2[0].content, "glob brace expansion exceeded limit") != null);
     }
 }

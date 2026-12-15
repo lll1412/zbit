@@ -1805,6 +1805,10 @@ pub const Session = struct {
         conflict: bool = false,
     };
 
+    fn optEqU64(a: ?u64, b: ?u64) bool {
+        return if (a) |av| b != null and av == b.? else b == null;
+    }
+
     // Borrow paths from edit_snapshots under state_op_mutex. Only the earliest pre-image
     // of each path will be written (or deleted when created_new). An intervening manual edit breaks the chain.
     fn planRestore(self: *Session, alloc: std.mem.Allocator, start: usize) ![]RestoreFile {
@@ -2031,13 +2035,19 @@ pub const Session = struct {
                                 try std.fs.path.join(l0, &.{ rbuf[0..rn], std.fs.path.basename(resolved_ret) });
                             defer if (rn != 0) l0.free(ret_key);
                             if (std.mem.eql(u8, ret_key, snap_key)) {
-                                if (file.first.prev_sha256) |psha| {
-                                    if (std.mem.eql(u8, &ret_snap.written_sha256, &psha)) {
-                                        ret_snap.written_dev = rid.dev;
-                                        ret_snap.written_inode = rid.ino;
-                                        ret_snap.parent_dev = file.first.parent_dev;
-                                        ret_snap.parent_inode = file.first.parent_inode;
-                                    }
+                                const chain_matches = if (file.first.prev_sha256) |psha|
+                                    std.mem.eql(u8, &ret_snap.written_sha256, &psha) and
+                                        optEqU64(ret_snap.written_dev, file.first.prev_dev) and
+                                        optEqU64(ret_snap.written_inode, file.first.prev_inode) and
+                                        optEqU64(ret_snap.parent_dev, file.first.parent_dev) and
+                                        optEqU64(ret_snap.parent_inode, file.first.parent_inode)
+                                else
+                                    false;
+                                if (chain_matches) {
+                                    ret_snap.written_dev = rid.dev;
+                                    ret_snap.written_inode = rid.ino;
+                                    ret_snap.parent_dev = file.first.parent_dev;
+                                    ret_snap.parent_inode = file.first.parent_inode;
                                 }
                                 break;
                             }
@@ -27302,7 +27312,7 @@ test "qa Pass-4 audit: C2 approval binding & N4 sequential multi-rewind across a
         try at.file.writeStreamingAll(io, "v2_bytes\n");
         try at.replace(io);
     }
-    // Agent re-reads & edits v2_bytes -> v3_bytes, then user rewinds back across both edits to turn 10
+    // Agent re-reads & edits v2_bytes -> v3_bytes, then user rewinds sequentially 11 -> 10: must STILL fail on 10!
     {
         var sc = tools.Scheduler.init(l2, io, &sess.jobs, sess.reg, null, null);
         try sc.submitAtSlot(.{ .step_idx = 11, .tool_index = 0 }, .{ .call_id = "cont_r2", .name = "read", .args_json = "{\"path\":\"cont.txt\"}", .cwd = ws_abs });
@@ -27312,6 +27322,9 @@ test "qa Pass-4 audit: C2 approval binding & N4 sequential multi-rewind across a
         const rr = try sc2.joinAll();
         try std.testing.expect(!rr[0].is_error);
     }
+    try std.testing.expectError(error.ExternalEdit, sess.rewindScoped(10, true, true));
+    // Stepping one turn at a time (11 then 10) must NOT erase turn 10's conflict!
+    _ = try sess.rewindScoped(11, true, true);
     try std.testing.expectError(error.ExternalEdit, sess.rewindScoped(10, true, true));
 
     // MCP tools_available reflects disabled state accurately

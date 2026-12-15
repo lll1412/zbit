@@ -318,9 +318,18 @@ pub fn setSocketRecvTimeout(fd: std.posix.fd_t, timeout_ms: u32) void {
     ) catch {};
 }
 
+pub const SseFrameScratch = struct {
+    /// borrowed_in_cb: valid until returned via `ConnPool.releaseSseScratch` or `ConnPool.deinit`.
+    raw: []u8,
+    /// borrowed_in_cb: valid until returned via `ConnPool.releaseSseScratch` or `ConnPool.deinit`.
+    data: []u8,
+};
+
 pub const ConnPool = struct {
     client: std.http.Client,
     caps: NetCaps,
+    scratch_mutex: std.Io.Mutex = .init,
+    free_scratches: std.ArrayList(SseFrameScratch) = .empty,
 
     pub fn init(l0: std.mem.Allocator, io: std.Io, caps: NetCaps) !ConnPool {
         return .{
@@ -329,7 +338,44 @@ pub const ConnPool = struct {
         };
     }
 
+    /// Acquires reusable SSE framing buffers of at least `cap_bytes` (`borrowed_in_cb` until `releaseSseScratch`).
+    pub fn acquireSseScratch(self: *ConnPool, io: std.Io, cap_bytes: usize) !SseFrameScratch {
+        const alloc = self.client.allocator;
+        self.scratch_mutex.lockUncancelable(io);
+        while (self.free_scratches.items.len > 0) {
+            const s = self.free_scratches.pop().?;
+            if (s.raw.len >= cap_bytes and s.data.len >= cap_bytes) {
+                self.scratch_mutex.unlock(io);
+                return s;
+            }
+            alloc.free(s.raw);
+            alloc.free(s.data);
+        }
+        self.scratch_mutex.unlock(io);
+        const raw = try alloc.alloc(u8, cap_bytes);
+        errdefer alloc.free(raw);
+        const data = try alloc.alloc(u8, cap_bytes);
+        return .{ .raw = raw, .data = data };
+    }
+
+    /// Returns leased SSE framing buffers (`borrowed_in_cb`) back to `ConnPool` for reuse.
+    pub fn releaseSseScratch(self: *ConnPool, io: std.Io, scratch: SseFrameScratch) void {
+        const alloc = self.client.allocator;
+        self.scratch_mutex.lockUncancelable(io);
+        defer self.scratch_mutex.unlock(io);
+        self.free_scratches.append(alloc, scratch) catch {
+            alloc.free(scratch.raw);
+            alloc.free(scratch.data);
+        };
+    }
+
     pub fn deinit(self: *ConnPool) void {
+        const alloc = self.client.allocator;
+        for (self.free_scratches.items) |s| {
+            alloc.free(s.raw);
+            alloc.free(s.data);
+        }
+        self.free_scratches.deinit(alloc);
         self.client.deinit();
     }
 };

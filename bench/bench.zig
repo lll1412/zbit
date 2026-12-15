@@ -2055,8 +2055,10 @@ fn runToolsBench(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !void 
             else => return error.ToolsBenchSandboxCheckFailed,
         }
 
+        const cmd_deny_str = try gpa.print("touch {s} 2>/dev/null", .{sb_probe_path});
+        defer gpa.free(cmd_deny_str);
         const cmd_deny = try std.json.Stringify.valueAlloc(gpa, .{
-            .command = try gpa.print("touch {s} 2>/dev/null", .{sb_probe_path}),
+            .command = cmd_deny_str,
         }, .{});
         defer gpa.free(cmd_deny);
         var sb_sched = tools.Scheduler.init(l2_arena.allocator(), io, &jobs, &reg, null, null);

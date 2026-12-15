@@ -313,6 +313,14 @@ pub fn streamChat(
 
     const max_attempts: usize = @as(usize, req_parts.opts.retry.max_retries) + 1;
     const watch = effectiveStreamWatch(req_parts.opts);
+    const max_sse_frame_bytes: usize = @max(@as(usize, 256), pool.caps.max_sse_frame_bytes);
+    const caller_half = frame_buf.len / 2;
+    var raw_buf: []u8 = frame_buf[0..caller_half];
+    var data_buf: []u8 = frame_buf[caller_half..];
+    var leased_scratch: ?net.SseFrameScratch = null;
+    defer if (leased_scratch) |ls| pool.releaseSseScratch(io, ls);
+    var dom_arena: std.heap.ArenaAllocator = .init(pool.client.allocator);
+    defer dom_arena.deinit();
     var attempt_idx: usize = 0;
 
     while (attempt_idx < max_attempts) : (attempt_idx += 1) {
@@ -326,7 +334,11 @@ pub fn streamChat(
             io,
             pool,
             turn_arena,
-            frame_buf,
+            &raw_buf,
+            &data_buf,
+            &leased_scratch,
+            &dom_arena,
+            max_sse_frame_bytes,
             req_parts,
             uri,
             auth_hdr,
@@ -383,7 +395,11 @@ fn runSingleStreamAttempt(
     io: std.Io,
     pool: *net.ConnPool,
     turn_arena: std.mem.Allocator,
-    frame_buf: []u8,
+    raw_buf_ptr: *[]u8,
+    data_buf_ptr: *[]u8,
+    leased_scratch_ptr: *?net.SseFrameScratch,
+    dom_arena: *std.heap.ArenaAllocator,
+    max_sse_frame_bytes: usize,
     req_parts: RequestParts,
     uri: std.Uri,
     auth_hdr: std.http.Client.Request.Headers.Value,
@@ -581,21 +597,7 @@ fn runSingleStreamAttempt(
     var transfer_buf: [16 * 1024]u8 = undefined;
     const body_reader = response.reader(&transfer_buf);
 
-    // 将 frame_buf 划分为前一半接收滑动窗口、后一半存多行 data: 拼接视图（0 堆分配），
-    // 单帧超过 32 KiB 时按需升维至 2 MiB 动态缓冲。
-    const max_sse_frame_bytes: usize = 2 * 1024 * 1024;
-    const half = frame_buf.len / 2;
-    const stack_raw_buf = frame_buf[0..half];
-    const stack_data_buf = frame_buf[half..];
-    const overflow_alloc = pool.client.allocator;
-    var overflow_raw: std.ArrayList(u8) = .empty;
-    defer overflow_raw.deinit(overflow_alloc);
-    var overflow_data: std.ArrayList(u8) = .empty;
-    defer overflow_data.deinit(overflow_alloc);
-    var dom_arena: std.heap.ArenaAllocator = .init(overflow_alloc);
-    defer dom_arena.deinit();
-    var active_raw: []u8 = stack_raw_buf;
-    var using_overflow_raw = false;
+    // Fixed L4 framing buffers pre-reserved outside the SSE receive loop (0 framing allocs in hot loop).
     var raw_start: usize = 0;
     var raw_end: usize = 0;
     var sse_cursor: net.SseScanCursor = .{};
@@ -612,33 +614,25 @@ fn runSingleStreamAttempt(
         if (watch.isCancelled()) return error.Interrupted;
         var eof = false;
 
-        if (raw_end == active_raw.len) {
+        if (raw_end == raw_buf_ptr.*.len) {
             if (raw_start > 0) {
                 const rem = raw_end - raw_start;
-                if (rem > 0) std.mem.copyForwards(u8, active_raw[0..rem], active_raw[raw_start..raw_end]);
+                if (rem > 0) std.mem.copyForwards(u8, raw_buf_ptr.*[0..rem], raw_buf_ptr.*[raw_start..raw_end]);
                 raw_start = 0;
                 raw_end = rem;
+            } else if (leased_scratch_ptr.* == null and max_sse_frame_bytes > raw_buf_ptr.*.len) {
+                const ls = try pool.acquireSseScratch(io, max_sse_frame_bytes);
+                @memcpy(ls.raw[0..raw_end], raw_buf_ptr.*[0..raw_end]);
+                leased_scratch_ptr.* = ls;
+                raw_buf_ptr.* = ls.raw;
+                data_buf_ptr.* = ls.data;
             } else {
-                if (active_raw.len >= max_sse_frame_bytes) {
-                    acc.discard();
-                    return error.SseFrameTooLarge;
-                }
-                const new_cap = @min(max_sse_frame_bytes, @max(active_raw.len * 2, 64 * 1024));
-                if (!using_overflow_raw) {
-                    try overflow_raw.ensureTotalCapacity(overflow_alloc, new_cap);
-                    overflow_raw.appendSliceAssumeCapacity(stack_raw_buf[0..raw_end]);
-                    overflow_raw.items.len = overflow_raw.capacity;
-                    active_raw = overflow_raw.items;
-                    using_overflow_raw = true;
-                } else {
-                    try overflow_raw.ensureTotalCapacity(overflow_alloc, new_cap);
-                    overflow_raw.items.len = overflow_raw.capacity;
-                    active_raw = overflow_raw.items;
-                }
+                acc.discard();
+                return error.SseFrameTooLarge;
             }
         }
 
-        const space = active_raw[raw_end..];
+        const space = raw_buf_ptr.*[raw_end..];
         if (space.len > 0) {
             const phase_cap = if (first_delta_ms == null) pool.caps.first_byte_timeout_ms else pool.caps.read_idle_timeout_ms;
             const wait_ms = remainingAttemptTimeoutMs(phase_cap, attempt_cap_ms, attempt_start_ms, io) orelse {
@@ -708,22 +702,25 @@ fn runSingleStreamAttempt(
         }
 
         while (raw_start < raw_end) {
-            switch (scanner.nextFrameIncremental(active_raw[raw_start..raw_end], &sse_cursor, eof)) {
+            switch (scanner.nextFrameIncremental(raw_buf_ptr.*[raw_start..raw_end], &sse_cursor, eof)) {
                 .frame => |f| {
-                    const frame_meta = net.SseScanner.extractFrameInto(f.data, stack_data_buf) catch |err| switch (err) {
+                    const frame_meta = net.SseScanner.extractFrameInto(f.data, data_buf_ptr.*) catch |err| switch (err) {
                         error.BufferTooSmall => blk: {
-                            if (f.data.len > max_sse_frame_bytes) {
-                                acc.discard();
-                                return error.SseFrameTooLarge;
+                            if (leased_scratch_ptr.* == null and max_sse_frame_bytes > data_buf_ptr.*.len and f.data.len <= max_sse_frame_bytes) {
+                                const f_off = @intFromPtr(f.data.ptr) - @intFromPtr(raw_buf_ptr.*.ptr);
+                                const ls = try pool.acquireSseScratch(io, max_sse_frame_bytes);
+                                @memcpy(ls.raw[raw_start..raw_end], raw_buf_ptr.*[raw_start..raw_end]);
+                                leased_scratch_ptr.* = ls;
+                                raw_buf_ptr.* = ls.raw;
+                                data_buf_ptr.* = ls.data;
+                                const f_copy = raw_buf_ptr.*[f_off .. f_off + f.data.len];
+                                break :blk net.SseScanner.extractFrameInto(f_copy, data_buf_ptr.*) catch {
+                                    acc.discard();
+                                    return error.SseFrameTooLarge;
+                                };
                             }
-                            const min_needed = @max(@as(usize, 64 * 1024), f.data.len);
-                            const pow2_cap = std.math.ceilPowerOfTwo(usize, min_needed) catch max_sse_frame_bytes;
-                            const target_cap = @min(max_sse_frame_bytes, pow2_cap);
-                            if (overflow_data.capacity < target_cap) {
-                                try overflow_data.ensureTotalCapacity(overflow_alloc, target_cap);
-                            }
-                            overflow_data.items.len = overflow_data.capacity;
-                            break :blk try net.SseScanner.extractFrameInto(f.data, overflow_data.items);
+                            acc.discard();
+                            return error.SseFrameTooLarge;
                         },
                     };
                     const data = frame_meta.data;
@@ -1577,7 +1574,7 @@ const StreamAcc = struct {
     fn unfinishedActiveSlotCount(self: *const StreamAcc) usize {
         var c: usize = 0;
         for (self.slots.items) |slot| {
-            if (slot.active and (!slot.begun or !slot.hasCompleteJsonObject())) c += 1;
+            if (slot.active and !slot.hasCompleteJsonObject()) c += 1;
         }
         return c;
     }
@@ -1600,7 +1597,22 @@ const StreamAcc = struct {
 
     const SlotRef = struct { idx: u16, slot: *ToolSlotAcc };
 
+    fn isSlotBoundToAnyWireIdx(self: *const StreamAcc, slot_idx: u16) bool {
+        for (self.index_remap) |mapped| {
+            if (mapped != null and mapped.? == slot_idx) return true;
+        }
+        return false;
+    }
+
     fn allocNextFreeSlot(self: *StreamAcc) !SlotRef {
+        for (self.slots.items, 0..) |*slot, i| {
+            const idx: u16 = @intCast(i);
+            if (!slot.active and !self.isSlotBoundToAnyWireIdx(idx)) {
+                slot.* = .{};
+                self.last_slot_idx = idx;
+                return .{ .idx = idx, .slot = slot };
+            }
+        }
         const next_i = self.slots.items.len;
         if (next_i >= max_tool_call_slots) return error.TooManyToolCalls;
         const idx: u16 = @intCast(next_i);
@@ -1681,9 +1693,9 @@ const StreamAcc = struct {
                 if (self.last_slot_idx) |last_idx| {
                     if (last_idx < self.slots.items.len) {
                         const prev = &self.slots.items[last_idx];
-                        if (prev.active and !prev.begun and
-                            (prev.id_buf.items.len == 0 or
-                                (!prev.id_complete and !prev.hasCompleteJsonObject() and (name_opt == null or prev.name_buf.items.len == 0))))
+                        if (prev.active and !prev.begun and !prev.hasCompleteJsonObject() and
+                            ((prev.id_buf.items.len == 0 and (name_opt == null or prev.name_buf.items.len == 0)) or
+                                (prev.id_buf.items.len > 0 and !prev.id_complete and (name_opt == null or prev.name_buf.items.len == 0))))
                         {
                             return .{ .idx = last_idx, .slot = prev };
                         }
@@ -1876,6 +1888,7 @@ fn applyFunctionDelta(
     on_delta: *const fn (ctx: *anyopaque, delta: Delta) anyerror!void,
     ctx: *anyopaque,
 ) !void {
+    _ = idx;
     if (name_opt) |name_str| {
         slot.active = true;
         if (slot.begun) {
@@ -1884,7 +1897,7 @@ fn applyFunctionDelta(
             }
         } else {
             const is_repeated_meta = std.mem.eql(u8, slot.name_buf.items, name_str) and
-                (id_repeated or slot.args.items.len > 0 or fn_obj.get("arguments") != null);
+                (id_repeated or fn_obj.get("arguments") != null);
             if (!is_repeated_meta) {
                 if (slot.name_buf.items.len + name_str.len > max_tool_meta_bytes) {
                     return error.ToolMetadataTooLarge;
@@ -1897,14 +1910,7 @@ fn applyFunctionDelta(
         slot.active = true;
         try on_delta(ctx, .{ .tool_arg_bytes = av.string.len });
         try acc.appendArgs(slot, av.string);
-        if (slot.begun) {
-            try on_delta(ctx, .{ .tool_args = .{
-                .index = idx,
-                .chunk = av.string,
-            } });
-        }
     };
-    try acc.maybeEmitBegin(idx, slot, false, on_delta, ctx);
 }
 
 fn processSseJson(
@@ -2101,9 +2107,17 @@ fn processSseJsonWithDomAlloc(
                 else
                     null;
 
+                const prev_last_slot = acc.last_slot_idx;
                 const resolved = try acc.resolveSlot(explicit_idx, id_opt, name_opt, arr_pos, arr_len);
                 const idx = resolved.idx;
                 const slot = resolved.slot;
+                // When streaming switches to a new tool slot, flush any previously completed slot so speculative
+                // tool consumers (e.g. DST-3) observe `.tool_begin`+`.tool_args` without prematurely freezing an active slot's name.
+                if (prev_last_slot) |prev_i| {
+                    if (prev_i != idx and prev_i < acc.slots.items.len) {
+                        try acc.maybeEmitBegin(prev_i, &acc.slots.items[prev_i], false, on_delta, ctx);
+                    }
+                }
                 frame_slots[frame_slot_count] = idx;
                 frame_slot_count += 1;
 
@@ -3939,7 +3953,7 @@ test "qa streamChat Pass-2 SSE integrity: error latch over stop, event:error, ID
         try std.testing.expectEqual(@as(usize, 0), tr.ready_count);
     }
 
-    // 3. Multiple >32 KiB SSE frames reuse single overflow buffer under CountingAllocator
+    // 3. Multiple >32 KiB SSE frames reuse fixed pre-reserved pool buffer with zero hot-loop allocations
     {
         const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
         var srv = try addr.listen(io, .{ .reuse_address = true });
@@ -3950,7 +3964,7 @@ test "qa streamChat Pass-2 SSE integrity: error latch over stop, event:error, ID
         var grp: std.Io.Group = .init;
         try grp.concurrent(io, AdvServer.run, .{&mock});
         var counting = mem_mod.CountingAllocator.init(gpa);
-        var pool = try initConnPool(counting.allocator(), io);
+        var pool = try initConnPoolWithCaps(counting.allocator(), io, .{ .max_sse_frame_bytes = 96 * 1024 });
         defer pool.deinit();
         var arena: std.heap.ArenaAllocator = .init(counting.allocator());
         defer arena.deinit();
@@ -3968,7 +3982,6 @@ test "qa streamChat Pass-2 SSE integrity: error latch over stop, event:error, ID
         // 30 frames each emit `"` + `\n` + (40 KiB - 4) 'z' = 30 * (40 KiB - 2) bytes after JSON unescaping.
         try std.testing.expectEqual(@as(usize, 30 * (40 * 1024 - 2)), tr.text_bytes);
         try std.testing.expect(counting.peak_live_bytes < 512 * 1024);
-        // Steady-state zero heap re-allocations across the 30 escaped 40 KiB frames: bounded constant alloc+resize calls.
         try std.testing.expect(counting.alloc_calls <= 24);
         try std.testing.expect(counting.resize_calls <= 8);
     }
@@ -4149,5 +4162,53 @@ test "qa Pass-4 SSE hardening: P1-4 empty name fail-closed, P1-5 index collision
         try std.testing.expectEqualStrings("write", rec.calls.items[1].name);
         try std.testing.expectEqualStrings("bash", rec.calls.items[2].name);
         try std.testing.expectEqualStrings("{\"command\":\"ls\"}", rec.calls.items[2].args.items);
+    }
+}
+
+test "qa Pass-6 SSE hardening: sparse index 127 reuse, separate ID-less vs ID call, and late name fragment after complete args" {
+    const gpa = std.testing.allocator;
+    var arena_inst: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_inst.deinit();
+    const arena = arena_inst.allocator();
+
+    // 1. Complete ID-less unindexed call followed by ID-bearing unindexed call stay distinct
+    {
+        var rec: ToolDeltaRecorder = .{ .alloc = arena };
+        var acc = StreamAcc.init(arena, 301);
+        var st: TurnStats = .{ .attempt_id = 301 };
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}}]}}]}", &acc, &st, ToolDeltaRecorder.cb, &rec);
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_2\",\"function\":{\"name\":\"grep\",\"arguments\":\"{\\\"pattern\\\":\\\"x\\\"}\"}}]}}]}", &acc, &st, ToolDeltaRecorder.cb, &rec);
+        try acc.flushReady(ToolDeltaRecorder.cb, &rec);
+        try std.testing.expectEqual(@as(usize, 2), rec.calls.items.len);
+        try std.testing.expectEqualStrings("read", rec.calls.items[0].name);
+        try std.testing.expectEqualStrings("grep", rec.calls.items[1].name);
+        try std.testing.expectEqualStrings("call_2", rec.calls.items[1].id);
+    }
+
+    // 2. Indexed call with name="re" + complete args "{}" followed by name="ad" merges cleanly into "read"
+    {
+        var rec: ToolDeltaRecorder = .{ .alloc = arena };
+        var acc = StreamAcc.init(arena, 302);
+        var st: TurnStats = .{ .attempt_id = 302 };
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_split_fn\",\"function\":{\"name\":\"re\",\"arguments\":\"{}\"}}]}}]}", &acc, &st, ToolDeltaRecorder.cb, &rec);
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"ad\"}}]}}]}", &acc, &st, ToolDeltaRecorder.cb, &rec);
+        try acc.flushReady(ToolDeltaRecorder.cb, &rec);
+        try std.testing.expectEqual(@as(usize, 1), rec.calls.items.len);
+        try std.testing.expectEqualStrings("read", rec.calls.items[0].name);
+    }
+
+    // 3. Sparse explicit index 127 leaves 0..126 reusable for unindexed calls
+    {
+        var rec: ToolDeltaRecorder = .{ .alloc = arena };
+        var acc = StreamAcc.init(arena, 303);
+        var st: TurnStats = .{ .attempt_id = 303 };
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":127,\"id\":\"c_hi\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]}}]}", &acc, &st, ToolDeltaRecorder.cb, &rec);
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"c_lo\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"true\\\"}\"}}]}}]}", &acc, &st, ToolDeltaRecorder.cb, &rec);
+        try acc.flushReady(ToolDeltaRecorder.cb, &rec);
+        try std.testing.expectEqual(@as(usize, 2), rec.calls.items.len);
+        try std.testing.expectEqualStrings("c_hi", rec.calls.items[0].id);
+        try std.testing.expectEqual(@as(u16, 127), rec.calls.items[0].index);
+        try std.testing.expectEqualStrings("c_lo", rec.calls.items[1].id);
+        try std.testing.expectEqual(@as(u16, 0), rec.calls.items[1].index);
     }
 }
