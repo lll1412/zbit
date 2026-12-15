@@ -15670,14 +15670,10 @@ fn buildStagedTreeChildren(
 fn commitStagedTreeChildren(self: *Session, staged_tc: *StagedTreeChildren) void {
     self.mailbox_mutex.lockUncancelable(self.io);
     defer self.mailbox_mutex.unlock(self.io);
-    self.children = staged_tc.children;
-    staged_tc.children = .empty;
-    self.pending_completions = staged_tc.pending_completions;
-    staged_tc.pending_completions = .empty;
-    self.seen_completion_keys = staged_tc.seen_completion_keys;
-    staged_tc.seen_completion_keys = .empty;
-    self.child_workspace_unknown_calls = staged_tc.ws_unknowns;
-    staged_tc.ws_unknowns = .empty;
+    std.mem.swap(std.ArrayList(ChildRecord), &self.children, &staged_tc.children);
+    std.mem.swap(std.ArrayList(ChildCompletion), &self.pending_completions, &staged_tc.pending_completions);
+    std.mem.swap(std.StringHashMapUnmanaged(void), &self.seen_completion_keys, &staged_tc.seen_completion_keys);
+    std.mem.swap(std.ArrayList(ChildWorkspaceUnknown), &self.child_workspace_unknown_calls, &staged_tc.ws_unknowns);
     self.child_workspace_unknown_count.store(self.child_workspace_unknown_calls.items.len, .release);
     if (self.pending_completions.items.len > 0) {
         self.mailbox_cond.broadcast(self.io);
