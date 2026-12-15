@@ -7963,6 +7963,72 @@ fn compareJsonNumbers(a: std.json.Value, b: std.json.Value) ?std.math.Order {
     return std.math.order(af, bf);
 }
 
+fn addModU128(a: u128, b: u128, m: u128) u128 {
+    // Caller guarantees a, b < m <= maxInt(i128) < 2^127, so a + b cannot overflow u128.
+    return (a + b) % m;
+}
+
+fn isFloatExactMultipleOfU128(f: f64, div_u: u128) bool {
+    if (!std.math.isFinite(f) or @trunc(f) != f) return false;
+    if (f == 0.0) return true;
+    const bits: u64 = @bitCast(@abs(f));
+    const raw_exp: u32 = @intCast((bits >> 52) & 0x7ff);
+    if (raw_exp < 1023) return false;
+    if (raw_exp < 1075) {
+        return (@as(u128, @intFromFloat(@abs(f))) % div_u) == 0;
+    }
+    const mantissa: u128 = (@as(u128, 1) << 52) | (bits & ((@as(u64, 1) << 52) - 1));
+    const shift: u32 = raw_exp - 1023 - 52;
+    var rem: u128 = mantissa % div_u;
+    var s: u32 = 0;
+    while (s < shift and rem != 0) : (s += 1) {
+        // div_u <= maxInt(i128) < 2^127, so rem < 2^127 and rem << 1 cannot overflow u128.
+        rem = (rem << 1) % div_u;
+    }
+    return rem == 0;
+}
+
+fn isNumberStringMultipleOfU128(ns: []const u8, div_u: u128) bool {
+    var body = ns;
+    if (body.len > 0 and (body[0] == '+' or body[0] == '-')) body = body[1..];
+    if (body.len == 0) return false;
+    if (std.mem.indexOfAny(u8, body, "eE") == null) {
+        var int_part = body;
+        if (std.mem.indexOfScalar(u8, body, '.')) |dot_idx| {
+            const frac = body[dot_idx + 1 ..];
+            if (dot_idx == 0 or frac.len == 0) return false;
+            for (frac) |ch| {
+                if (ch != '0') return false;
+            }
+            int_part = body[0..dot_idx];
+        }
+        var rem: u128 = 0;
+        for (int_part) |ch| {
+            if (ch < '0' or ch > '9') return false;
+            const d: u128 = ch - '0';
+            const r2 = (rem << 1) % div_u;
+            const r8 = (((r2 << 1) % div_u) << 1) % div_u;
+            rem = addModU128(addModU128(r8, r2, div_u), d % div_u, div_u);
+        }
+        return rem == 0;
+    }
+    const f = std.fmt.parseFloat(f64, ns) catch return false;
+    return isFloatExactMultipleOfU128(f, div_u);
+}
+
+fn isMultipleOfExactInteger(val: std.json.Value, div_i: i128) bool {
+    if (div_i <= 0) return false;
+    const div_u: u128 = @intCast(div_i);
+    if (extractExactI128ForCompare(val)) |num_i| {
+        return @rem(num_i, div_i) == 0;
+    }
+    return switch (val) {
+        .float => |f| isFloatExactMultipleOfU128(f, div_u),
+        .number_string => |ns| isNumberStringMultipleOfU128(ns, div_u),
+        else => false,
+    };
+}
+
 fn jsonValuesEqualBounded(
     alloc: std.mem.Allocator,
     a: std.json.Value,
@@ -8509,15 +8575,18 @@ fn validateValueAgainstSchemaImpl(
                 if (schema_obj.get("multipleOf")) |mult_v| {
                     const mult_ok = blk: {
                         if (extractExactI128ForCompare(mult_v)) |div_i| {
-                            if (div_i <= 0) break :blk false;
-                            if (extractExactI128ForCompare(val)) |num_i| {
-                                break :blk @rem(num_i, div_i) == 0;
-                            }
-                            break :blk false;
+                            break :blk isMultipleOfExactInteger(val, div_i);
                         }
-                        const num_f = parseJsonNumberAsF64(val) orelse break :blk false;
                         const div_f = parseJsonNumberAsF64(mult_v) orelse break :blk false;
                         if (div_f <= 0.0) break :blk false;
+                        if (@trunc(div_f) == div_f) {
+                            if (parseJsonStrictIntI128(val)) |ni| {
+                                break :blk ni == 0;
+                            }
+                            const num_f = parseJsonNumberAsF64(val) orelse break :blk false;
+                            break :blk @trunc(num_f) == num_f and @rem(num_f, div_f) == 0.0;
+                        }
+                        const num_f = parseJsonNumberAsF64(val) orelse break :blk false;
                         const q = num_f / div_f;
                         if (!std.math.isFinite(q)) break :blk false;
                         const tol = @min(1e-4, 64.0 * std.math.floatEps(f64) * @max(1.0, @abs(q)));
@@ -12353,5 +12422,50 @@ test "BUG-05: MCP JSON Schema scalar/array/object/literal constraints and real s
         var r_mult01_bad2 = try validateMcpToolArguments(gpa, s_mult01, "{\"x\":1000000000.55}", .{});
         defer r_mult01_bad2.deinit(gpa);
         try std.testing.expect(!r_mult01_bad2.valid);
+    }
+
+    // 9. Integral multipleOf outside i128 range
+    {
+        const s_mult1 = "{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\",\"multipleOf\":1}}}";
+        var r_1e40 = try validateMcpToolArguments(gpa, s_mult1, "{\"x\":1e40}", .{});
+        defer r_1e40.deinit(gpa);
+        try std.testing.expect(r_1e40.valid);
+
+        var r_neg_1e40 = try validateMcpToolArguments(gpa, s_mult1, "{\"x\":-1e40}", .{});
+        defer r_neg_1e40.deinit(gpa);
+        try std.testing.expect(r_neg_1e40.valid);
+
+        const s_mult2 = "{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\",\"multipleOf\":2}}}";
+        var r_2_1e40 = try validateMcpToolArguments(gpa, s_mult2, "{\"x\":1e40}", .{});
+        defer r_2_1e40.deinit(gpa);
+        try std.testing.expect(r_2_1e40.valid);
+
+        const s_mult3 = "{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\",\"multipleOf\":3}}}";
+        // 3 * 2^127 = 510423550381407695195061911147652317184.0
+        var r_3_ok = try validateMcpToolArguments(gpa, s_mult3, "{\"x\":510423550381407695195061911147652317184.0}", .{});
+        defer r_3_ok.deinit(gpa);
+        try std.testing.expect(r_3_ok.valid);
+
+        // 2^127 = 170141183460469231731687303715884105728.0
+        var r_3_bad = try validateMcpToolArguments(gpa, s_mult3, "{\"x\":170141183460469231731687303715884105728.0}", .{});
+        defer r_3_bad.deinit(gpa);
+        try std.testing.expect(!r_3_bad.valid);
+
+        const s_mult_1e40 = "{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\",\"multipleOf\":1e40}}}";
+        var r_e40_2 = try validateMcpToolArguments(gpa, s_mult_1e40, "{\"x\":2e40}", .{});
+        defer r_e40_2.deinit(gpa);
+        try std.testing.expect(r_e40_2.valid);
+
+        var r_e40_0 = try validateMcpToolArguments(gpa, s_mult_1e40, "{\"x\":0}", .{});
+        defer r_e40_0.deinit(gpa);
+        try std.testing.expect(r_e40_0.valid);
+
+        var r_e40_5 = try validateMcpToolArguments(gpa, s_mult_1e40, "{\"x\":5}", .{});
+        defer r_e40_5.deinit(gpa);
+        try std.testing.expect(!r_e40_5.valid);
+
+        var r_e40_15 = try validateMcpToolArguments(gpa, s_mult_1e40, "{\"x\":1.5e40}", .{});
+        defer r_e40_15.deinit(gpa);
+        try std.testing.expect(!r_e40_15.valid);
     }
 }
