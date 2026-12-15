@@ -3160,6 +3160,50 @@ fn contrastOf(gpa: std.mem.Allocator, rep: *ContrastReport, name: []const u8, t:
             }
         }
     }
+    // Semantic soft surfaces (`bg_err_soft`, `bg_warn_soft`, `bg_ok_soft`, `bg_accent_soft`) and
+    // overlay card headers (`bg_card_header`) used by subagent cards, read-only badges, pills and modals.
+    const SoftPair = struct { fg: []const u8, bg: []const u8 };
+    const soft_pairs = [_]SoftPair{
+        .{ .fg = "fg_primary", .bg = "bg_err_soft" },
+        .{ .fg = "fg_secondary", .bg = "bg_err_soft" },
+        .{ .fg = "fg_muted", .bg = "bg_err_soft" },
+        .{ .fg = "accent", .bg = "bg_err_soft" },
+        .{ .fg = "accent_alt", .bg = "bg_err_soft" },
+        .{ .fg = "err", .bg = "bg_err_soft" },
+        .{ .fg = "fg_primary", .bg = "bg_warn_soft" },
+        .{ .fg = "warn", .bg = "bg_warn_soft" },
+        .{ .fg = "fg_primary", .bg = "bg_ok_soft" },
+        .{ .fg = "ok", .bg = "bg_ok_soft" },
+        .{ .fg = "fg_primary", .bg = "bg_accent_soft" },
+        .{ .fg = "accent", .bg = "bg_accent_soft" },
+    };
+    const ov = t.forOverlay();
+    inline for (soft_pairs) |sp| {
+        const fg = @field(t, sp.fg);
+        const bg = @field(t, sp.bg);
+        if (fg == .rgb and bg == .rgb) {
+            const ratio = theme.contrastRatio(fg.rgb, bg.rgb);
+            rep.pairs += 1;
+            rep.min_ratio = @min(rep.min_ratio, ratio);
+            if (ratio < theme.min_contrast) {
+                rep.below_aa += 1;
+                try rep.detail.print(gpa, "  {s}: {s} on {s} = {d:.2}\n", .{ name, sp.fg, sp.bg, ratio });
+            }
+        }
+    }
+    inline for (.{ "fg_primary", "fg_secondary", "fg_muted", "accent", "accent_alt", "ok", "warn", "err" }) |fgn| {
+        const fg = @field(ov, fgn);
+        const bg = ov.bg_card_header;
+        if (fg == .rgb and bg == .rgb) {
+            const ratio = theme.contrastRatio(fg.rgb, bg.rgb);
+            rep.pairs += 1;
+            rep.min_ratio = @min(rep.min_ratio, ratio);
+            if (ratio < theme.min_contrast) {
+                rep.below_aa += 1;
+                try rep.detail.print(gpa, "  {s}(overlay): {s} on bg_card_header = {d:.2}\n", .{ name, fgn, ratio });
+            }
+        }
+    }
 }
 
 test "UX metrics: contrast of workbench text tokens on canvas, input, selection and overlay surfaces" {
@@ -3171,7 +3215,7 @@ test "UX metrics: contrast of workbench text tokens on canvas, input, selection 
         try contrastOf(gpa, &rep, @tagName(m), t, t.bg_canvas.rgb);
     }
     // `system` follows the terminal: check typical dark, light, warm and mid-gray terminals.
-    for ([_][3]u8{ .{ 0, 0, 0 }, .{ 0x1E, 0x1E, 0x2E }, .{ 255, 255, 255 }, .{ 0xFA, 0xF7, 0xF2 }, .{ 0x70, 0x70, 0x70 } }) |bg| {
+    for ([_][3]u8{ .{ 0, 0, 0 }, .{ 0x1E, 0x1E, 0x2E }, .{ 255, 255, 255 }, .{ 0xFA, 0xF7, 0xF2 }, .{ 0x70, 0x70, 0x70 }, .{ 0x75, 0x75, 0x75 }, .{ 0x7A, 0x7A, 0x7A }, .{ 0x80, 0x80, 0x80 } }) |bg| {
         const t = theme.systemTokens(theme.isLightBackground(bg), bg).forWorkbench();
         var nm: [16]u8 = undefined;
         const label = try std.fmt.bufPrint(&nm, "system#{x:0>2}{x:0>2}{x:0>2}", .{ bg[0], bg[1], bg[2] });
