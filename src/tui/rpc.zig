@@ -2466,6 +2466,11 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         {
                             state.panel.setStatusSlot("Config saved");
                         }
+                        if (robj.get("warning")) |wv| {
+                            if (wv == .string and std.mem.eql(u8, wv.string, "restart_required_for_mcp_tools")) {
+                                state.setNotice("MCP enabled — restart session to activate MCP tools");
+                            }
+                        }
                     } else if (state.req_config_get != null and resp_id == state.req_config_get.?) {
                         state.req_config_get = null;
                         applyConfigPayload(state, robj);
@@ -2499,6 +2504,11 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         state.req_config_set = null;
                         state.committed_perm_opt = state.panel.field(.permission_mode).selected_opt;
                         state.panel.setStatusSlot("Config saved");
+                        if (robj.get("warning")) |wv| {
+                            if (wv == .string and std.mem.eql(u8, wv.string, "restart_required_for_mcp_tools")) {
+                                state.setNotice("MCP enabled — restart session to activate MCP tools");
+                            }
+                        }
                     } else if (state.req_provider_get != null and resp_id == state.req_provider_get.?) {
                         state.req_provider_get = null;
                         applyProviderPayload(l0, state, robj);
@@ -2522,6 +2532,12 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         }
                         state.has_prev_model = false;
                         applyProviderPayload(l0, state, robj);
+                        for (state.models.items, 0..) |cand, mi| {
+                            if (std.mem.eql(u8, cand.id, state.activeModel()) and (cand.provider_id.len == 0 or std.mem.eql(u8, cand.provider_id, state.activeProvider()))) {
+                                state.selected_model_idx = mi;
+                                break;
+                            }
+                        }
                         if (state.switching_model) {
                             state.switching_model = false;
                             try state.rememberModel(l0, state.activeProvider(), state.activeModel(), false);
@@ -2661,10 +2677,12 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                     } else if (state.req_models_refresh != null and resp_id == state.req_models_refresh.?) {
                         state.req_models_refresh = null;
                         try applyModelsPayload(l0, state, robj);
-                        var msg_buf: [64]u8 = undefined;
-                        var mw: std.Io.Writer = .fixed(&msg_buf);
-                        mw.print("Discovered {d} model(s)", .{state.models.items.len}) catch {};
-                        state.panel.setStatusSlot(msg_buf[0..mw.end]);
+                        if (!state.focus_layout or state.panel.config_vp.selected == ConfigFieldId.model.idx()) {
+                            var msg_buf: [64]u8 = undefined;
+                            var mw: std.Io.Writer = .fixed(&msg_buf);
+                            mw.print("Discovered {d} model(s)", .{state.models.items.len}) catch {};
+                            state.panel.setStatusSlot(msg_buf[0..mw.end]);
+                        }
                         if (state.provider_detail != null or state.modelSearchOpen()) state.service_notice = state.language().text("Model list refreshed", "模型列表已刷新");
                         state.setFeedback(.routine, "models refreshed");
                         is_bg_metadata = !state.panel.open and !state_mod.isSlashArgPopupOpen(state);
