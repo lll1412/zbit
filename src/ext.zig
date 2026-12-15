@@ -8055,7 +8055,7 @@ fn jsonValueTypeLabel(val: std.json.Value) []const u8 {
 fn validateValueAgainstSchemaImpl(
     alloc: std.mem.Allocator,
     val: std.json.Value,
-    schema_obj: std.json.ObjectMap,
+    schema_opt: ?std.json.ObjectMap,
     path: []const u8,
     depth: usize,
     budget: *SchemaValidationBudget,
@@ -8067,63 +8067,59 @@ fn validateValueAgainstSchemaImpl(
         return try failValidation(alloc, "Arguments exceed max node traversal limit {d}.", .{budget.max_nodes});
     }
 
-    if (schema_obj.get("type")) |tv| {
-        const type_ok = switch (tv) {
-            .string => |ts| jsonValueMatchesTypeName(val, ts),
-            .array => |arr| blk: {
-                for (arr.items) |item| {
-                    if (jsonValueMatchesTypeName(val, item.string)) break :blk true;
-                }
-                break :blk false;
-            },
-            else => false,
-        };
-        if (!type_ok) {
-            const expected_desc = switch (tv) {
-                .string => |ts| ts,
-                else => "allowed schema type",
+    if (schema_opt) |schema_obj| {
+        if (schema_obj.get("type")) |tv| {
+            const type_ok = switch (tv) {
+                .string => |ts| jsonValueMatchesTypeName(val, ts),
+                .array => |arr| blk: {
+                    for (arr.items) |item| {
+                        if (jsonValueMatchesTypeName(val, item.string)) break :blk true;
+                    }
+                    break :blk false;
+                },
+                else => false,
             };
-            return try failValidation(
-                alloc,
-                "Type mismatch at '{s}': expected {s}, got {s}.",
-                .{ path, expected_desc, jsonValueTypeLabel(val) },
-            );
+            if (!type_ok) {
+                const expected_desc = switch (tv) {
+                    .string => |ts| ts,
+                    else => "allowed schema type",
+                };
+                return try failValidation(
+                    alloc,
+                    "Type mismatch at '{s}': expected {s}, got {s}.",
+                    .{ path, expected_desc, jsonValueTypeLabel(val) },
+                );
+            }
         }
     }
 
     switch (val) {
         .object => |obj| {
-            if (schema_obj.get("required")) |rv| {
-                for (rv.array.items) |req_item| {
-                    if (!obj.contains(req_item.string)) {
-                        return try failValidation(
-                            alloc,
-                            "Missing required property '{s}' at '{s}'.",
-                            .{ req_item.string, path },
-                        );
+            if (schema_opt) |schema_obj| {
+                if (schema_obj.get("required")) |rv| {
+                    for (rv.array.items) |req_item| {
+                        if (!obj.contains(req_item.string)) {
+                            return try failValidation(
+                                alloc,
+                                "Missing required property '{s}' at '{s}'.",
+                                .{ req_item.string, path },
+                            );
+                        }
                     }
                 }
             }
 
-            const props_opt: ?std.json.ObjectMap = if (schema_obj.get("properties")) |pv| pv.object else null;
-            const ap_opt = schema_obj.get("additionalProperties");
+            const props_opt: ?std.json.ObjectMap = if (schema_opt) |so| (if (so.get("properties")) |pv| pv.object else null) else null;
+            const ap_opt: ?std.json.Value = if (schema_opt) |so| so.get("additionalProperties") else null;
 
             var it = obj.iterator();
             while (it.next()) |entry| {
                 const prop_name = entry.key_ptr.*;
                 const prop_val = entry.value_ptr.*;
-                if (props_opt) |props| {
-                    if (props.get(prop_name)) |prop_schema| {
-                        const child_path = try alloc.print("{s}.{s}", .{ path, prop_name });
-                        defer alloc.free(child_path);
-                        if (try validateValueAgainstSchemaImpl(alloc, prop_val, prop_schema.object, child_path, depth + 1, budget)) |bad| {
-                            return bad;
-                        }
-                        continue;
-                    }
-                }
-
-                if (ap_opt) |ap| {
+                var child_schema_opt: ?std.json.ObjectMap = null;
+                if (props_opt != null and props_opt.?.get(prop_name) != null) {
+                    child_schema_opt = props_opt.?.get(prop_name).?.object;
+                } else if (ap_opt) |ap| {
                     switch (ap) {
                         .bool => |allowed| {
                             if (!allowed) {
@@ -8135,25 +8131,26 @@ fn validateValueAgainstSchemaImpl(
                             }
                         },
                         .object => |ap_schema| {
-                            const child_path = try alloc.print("{s}.{s}", .{ path, prop_name });
-                            defer alloc.free(child_path);
-                            if (try validateValueAgainstSchemaImpl(alloc, prop_val, ap_schema, child_path, depth + 1, budget)) |bad| {
-                                return bad;
-                            }
+                            child_schema_opt = ap_schema;
                         },
                         else => {},
                     }
                 }
+
+                const child_path = try alloc.print("{s}.{s}", .{ path, prop_name });
+                defer alloc.free(child_path);
+                if (try validateValueAgainstSchemaImpl(alloc, prop_val, child_schema_opt, child_path, depth + 1, budget)) |bad| {
+                    return bad;
+                }
             }
         },
         .array => |arr| {
-            if (schema_obj.get("items")) |items_sv| {
-                for (arr.items, 0..) |elem, idx| {
-                    const elem_path = try alloc.print("{s}[{d}]", .{ path, idx });
-                    defer alloc.free(elem_path);
-                    if (try validateValueAgainstSchemaImpl(alloc, elem, items_sv.object, elem_path, depth + 1, budget)) |bad| {
-                        return bad;
-                    }
+            const items_schema_opt: ?std.json.ObjectMap = if (schema_opt) |so| (if (so.get("items")) |sv| sv.object else null) else null;
+            for (arr.items, 0..) |elem, idx| {
+                const elem_path = try alloc.print("{s}[{d}]", .{ path, idx });
+                defer alloc.free(elem_path);
+                if (try validateValueAgainstSchemaImpl(alloc, elem, items_schema_opt, elem_path, depth + 1, budget)) |bad| {
+                    return bad;
                 }
             }
         },
@@ -11499,6 +11496,27 @@ test "D-5: bounded JSON Schema subset validator, callTool enforcement, and tampe
         defer r_nodes.deinit(gpa);
         try std.testing.expect(!r_nodes.valid);
         try std.testing.expect(std.mem.indexOf(u8, r_nodes.reason, "max node") != null);
+
+        // Unconstrained properties/arrays under `{}` or omitted `items` still enforce max_nodes and max_depth
+        var r_unconstrained_nodes = try validateMcpToolArguments(gpa, "{}", "{\"x\":[0,0,0]}", .{ .max_nodes = 2 });
+        defer r_unconstrained_nodes.deinit(gpa);
+        try std.testing.expect(!r_unconstrained_nodes.valid);
+        try std.testing.expect(std.mem.indexOf(u8, r_unconstrained_nodes.reason, "max node") != null);
+
+        var r_unconstrained_arr = try validateMcpToolArguments(gpa, "{\"type\":\"object\",\"properties\":{\"arr\":{\"type\":\"array\"}}}", "{\"arr\":[1,2,3]}", .{ .max_nodes = 3 });
+        defer r_unconstrained_arr.deinit(gpa);
+        try std.testing.expect(!r_unconstrained_arr.valid);
+        try std.testing.expect(std.mem.indexOf(u8, r_unconstrained_arr.reason, "max node") != null);
+
+        var deep_args: std.ArrayList(u8) = .empty;
+        defer deep_args.deinit(gpa);
+        for (0..18) |_| try deep_args.appendSlice(gpa, "{\"x\":");
+        try deep_args.appendSlice(gpa, "1");
+        for (0..18) |_| try deep_args.appendSlice(gpa, "}");
+        var r_unconstrained_depth = try validateMcpToolArguments(gpa, "{}", deep_args.items, .{});
+        defer r_unconstrained_depth.deinit(gpa);
+        try std.testing.expect(!r_unconstrained_depth.valid);
+        try std.testing.expect(std.mem.indexOf(u8, r_unconstrained_depth.reason, "max depth") != null);
     }
 
     // 6. McpManager.callTool refuses invalid arguments BEFORE tools/call, and tampered disk cache is rejected
