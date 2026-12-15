@@ -3350,6 +3350,30 @@ fn expandPluginDirAlloc(alloc: std.mem.Allocator, raw: []const u8, plugin_dir_op
     return buf.toOwnedSlice(alloc);
 }
 
+fn resolvePluginEntrypointAlloc(
+    alloc: std.mem.Allocator,
+    raw: []const u8,
+    plugin_dir: []const u8,
+) ![]u8 {
+    const trimmed = std.mem.trim(u8, raw, " \t");
+    if (trimmed.len == 0) return alloc.dupe(u8, "");
+
+    const expanded = try expandPluginDirAlloc(alloc, trimmed, plugin_dir);
+    errdefer alloc.free(expanded);
+
+    if (std.fs.path.isAbsolute(expanded)) return expanded;
+
+    var rel: []const u8 = expanded;
+    if (std.mem.startsWith(u8, rel, "./")) rel = rel[2..];
+    if (!validatePluginManifestRelPath(rel) or rel.len == 0) {
+        alloc.free(expanded);
+        return alloc.dupe(u8, "");
+    }
+    const joined = try std.fs.path.join(alloc, &.{ plugin_dir, rel });
+    alloc.free(expanded);
+    return joined;
+}
+
 fn freePluginEntry(l0: std.mem.Allocator, p: PluginEntry) void {
     l0.free(p.name);
     l0.free(p.version);
@@ -3702,7 +3726,7 @@ fn discoverAndApplyPluginSettings(
         const owned_desc = try l0.dupe(u8, getJsonStr(root, "description") orelse "");
         errdefer l0.free(owned_desc);
         const owned_ep = if (entrypoint_raw.len > 0)
-            try expandPluginDirAlloc(l0, entrypoint_raw, canonical_pdir)
+            try resolvePluginEntrypointAlloc(l0, entrypoint_raw, canonical_pdir)
         else
             try l0.dupe(u8, "");
         errdefer l0.free(owned_ep);
@@ -3937,11 +3961,13 @@ fn findPluginBundleRootAlloc(alloc: std.mem.Allocator, io: std.Io, extracted_dir
         alloc.free(rz);
         break :blk owned;
     };
-    errdefer alloc.free(abs_extracted);
+    var transferred_abs = false;
+    defer if (!transferred_abs) alloc.free(abs_extracted);
 
     const direct_manifest = try std.fs.path.join(alloc, &.{ abs_extracted, "zbit-plugin.json" });
     defer alloc.free(direct_manifest);
     if (std.Io.Dir.cwd().statFile(io, direct_manifest, .{ .follow_symlinks = false })) |_| {
+        transferred_abs = true;
         return abs_extracted;
     } else |_| {}
 
@@ -3961,14 +3987,9 @@ fn findPluginBundleRootAlloc(alloc: std.mem.Allocator, io: std.Io, extracted_dir
     }
 
     const sub = candidate orelse return error.PluginManifestNotFound;
-    alloc.free(abs_extracted);
-
     const sub_manifest = try std.fs.path.join(alloc, &.{ sub, "zbit-plugin.json" });
     defer alloc.free(sub_manifest);
-    std.Io.Dir.cwd().access(io, sub_manifest, .{}) catch {
-        alloc.free(sub);
-        return error.PluginManifestNotFound;
-    };
+    std.Io.Dir.cwd().access(io, sub_manifest, .{}) catch return error.PluginManifestNotFound;
     return sub;
 }
 
@@ -4178,7 +4199,7 @@ fn installPluginFromExtractedDirImpl(
     const out_version = try alloc.dupe(u8, version_str);
     errdefer alloc.free(out_version);
     const out_ep = if (ep_raw.len > 0)
-        try expandPluginDirAlloc(alloc, ep_raw, dest_dir)
+        try resolvePluginEntrypointAlloc(alloc, ep_raw, dest_dir)
     else
         try alloc.dupe(u8, "");
     errdefer alloc.free(out_ep);
@@ -14157,4 +14178,32 @@ test "native plugin rejects symlinks, inline env secrets, locked settings, and u
     }
     const host_env = [_]EnvPair{.{ .key = "PATH", .value = "/usr/bin:/bin" }};
     try std.testing.expectError(error.UnsafeConfigPermissions, McpRegistry.loadFromTrustedDir(gpa, io, gdir, &host_env));
+
+    // 5. Missing manifest inside single subdir returns error.PluginManifestNotFound without double-free
+    const no_manifest_root = try mcpTestMakeTrustedDirAlloc(gpa, io, &tmp, "no_manifest/inner_only");
+    defer gpa.free(no_manifest_root);
+    try std.testing.expectError(
+        error.PluginManifestNotFound,
+        installPluginFromExtractedDir(gpa, io, gdir, null, std.fs.path.dirname(no_manifest_root).?),
+    );
+
+    // 6. Relative entrypoint ("./bin/rel-cli") resolves to absolute path under installed plugin dir
+    const rel_bundle = try mcpTestMakeTrustedDirAlloc(gpa, io, &tmp, "rel_bundle");
+    defer gpa.free(rel_bundle);
+    try tmp.dir.createDirPath(io, "rel_bundle/bin");
+    try tmp.dir.writeFile(io, .{ .sub_path = "rel_bundle/bin/rel-cli", .data = "#!/bin/sh\nexit 0\n" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "rel_bundle/zbit-plugin.json",
+        .data = "{\"name\":\"reltest\",\"version\":\"0.1.0\",\"entrypoint\":\"./bin/rel-cli\"}\n",
+    });
+    var rel_res = try installPluginFromExtractedDir(gpa, io, gdir, "reltest", rel_bundle);
+    defer rel_res.deinit(gpa);
+    try std.testing.expect(std.fs.path.isAbsolute(rel_res.entrypoint));
+    try std.testing.expect(std.mem.endsWith(u8, rel_res.entrypoint, "/plugins/reltest/bin/rel-cli"));
+
+    var rel_mgr = try ExtManager.load(gpa, io, gdir, .{ .global_dir = gdir, .env_pairs = &host_env });
+    defer rel_mgr.deinit();
+    const rel_loaded = rel_mgr.findPlugin("reltest").?;
+    try std.testing.expect(std.fs.path.isAbsolute(rel_loaded.entrypoint));
+    try std.testing.expect(std.mem.endsWith(u8, rel_loaded.entrypoint, "/plugins/reltest/bin/rel-cli"));
 }

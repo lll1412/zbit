@@ -4810,7 +4810,6 @@ fn execPluginAdd(
     out: *std.Io.Writer,
     err_out: *std.Io.Writer,
 ) !u8 {
-    _ = force;
     if (std.mem.eql(u8, target, "zbit-insight")) {
         printPluginErr(err_out, json_mode, "unknown plugin 'zbit-insight'. Did you mean 'insights' (or 'zbit-insights')? Try: zbit plugin add insights");
         return serve_mod.ExitCode.cli_error;
@@ -4833,6 +4832,19 @@ fn execPluginAdd(
 
     const cfg_dir = try resolveConfigDir(gpa, env_map);
     defer gpa.free(cfg_dir);
+
+    if (!force) {
+        if (expected_name_opt) |ename| {
+            const existing_dir = try std.fs.path.join(gpa, &.{ cfg_dir, "plugins", ename });
+            defer gpa.free(existing_dir);
+            if (std.Io.Dir.cwd().statFile(io, existing_dir, .{ .follow_symlinks = false })) |_| {
+                const msg = try gpa.print("plugin '{s}' is already installed at '{s}'. Pass --force to replace it.", .{ ename, existing_dir });
+                defer gpa.free(msg);
+                printPluginErr(err_out, json_mode, msg);
+                return serve_mod.ExitCode.runtime_error;
+            } else |_| {}
+        }
+    }
 
     const tmp_dir = try createPluginTempDirAlloc(gpa, io, env_map);
     defer {
@@ -5204,6 +5216,12 @@ fn execPluginCmd(
                     }
                     if (pl.entrypoint.len == 0) {
                         const msg = try gpa.print("plugin '{s}' does not declare an 'entrypoint' in zbit-plugin.json.", .{pl.name});
+                        defer gpa.free(msg);
+                        printPluginErr(err_out, false, msg);
+                        return serve_mod.ExitCode.runtime_error;
+                    }
+                    if (!std.fs.path.isAbsolute(pl.entrypoint)) {
+                        const msg = try gpa.print("plugin '{s}' has invalid non-absolute entrypoint '{s}'.", .{ pl.name, pl.entrypoint });
                         defer gpa.free(msg);
                         printPluginErr(err_out, false, msg);
                         return serve_mod.ExitCode.runtime_error;
@@ -5863,4 +5881,42 @@ test "parseCliArgs plugin subcommands, ext plugin delegation, and release JSON m
     try std.testing.expectEqualStrings("v0.1.0", rinfo.tag_name);
     try std.testing.expectEqualStrings("zbit-plugin-insights-v0.1.0.tar.gz", rinfo.asset_name.?);
     try std.testing.expectEqualStrings("https://api.github.com/repos/lll1412/zbit-insights/releases/assets/2", rinfo.sha_api_url.?);
+
+    // Test execPluginAdd requires --force to replace existing installation
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(std.testing.io, "cfg");
+        const cfg_abs = try tmp.dir.realPathFileAlloc(std.testing.io, "cfg", gpa);
+        defer gpa.free(cfg_abs);
+        try tmp.dir.createDirPath(std.testing.io, "bundle/bin");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "bundle/bin/cli", .data = "#!/bin/sh\nexit 0\n" });
+        try tmp.dir.writeFile(std.testing.io, .{
+            .sub_path = "bundle/zbit-plugin.json",
+            .data = "{\"name\":\"myplug\",\"version\":\"1.0.0\",\"entrypoint\":\"bin/cli\"}\n",
+        });
+        const bundle_abs = try tmp.dir.realPathFileAlloc(std.testing.io, "bundle", gpa);
+        defer gpa.free(bundle_abs);
+
+        var env_map: std.process.Environ.Map = .init(gpa);
+        defer env_map.deinit();
+        try env_map.put("ZBIT_CONFIG_DIR", cfg_abs);
+        try env_map.put("TMPDIR", "/tmp");
+
+        var out_w: std.Io.Writer.Allocating = .init(gpa);
+        defer out_w.deinit();
+        var err_w: std.Io.Writer.Allocating = .init(gpa);
+        defer err_w.deinit();
+
+        const code1 = try execPluginAdd(gpa, std.testing.io, &env_map, "myplug", bundle_abs, "", "", false, true, &out_w.writer, &err_w.writer);
+        try std.testing.expectEqual(serve_mod.ExitCode.ok, code1);
+
+        // Without --force, replacing existing fails
+        const code_no_force = try execPluginAdd(gpa, std.testing.io, &env_map, "myplug", bundle_abs, "", "", false, true, &out_w.writer, &err_w.writer);
+        try std.testing.expectEqual(serve_mod.ExitCode.runtime_error, code_no_force);
+
+        // With --force, replacement succeeds
+        const code_force = try execPluginAdd(gpa, std.testing.io, &env_map, "myplug", bundle_abs, "", "", true, true, &out_w.writer, &err_w.writer);
+        try std.testing.expectEqual(serve_mod.ExitCode.ok, code_force);
+    }
 }
