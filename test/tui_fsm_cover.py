@@ -1231,29 +1231,38 @@ def run(
     if not work and not outs and not state_work:
         return summarize(fsm, [], layouts)
 
-    workers = jobs or default_jobs()
+    workers = max(1, jobs) if jobs is not None else default_jobs()
     state_outs: list[dict] = []
-    from concurrent.futures import ProcessPoolExecutor
+
+    def record_item(idx_r: int, r: dict, n_full: int, total_n: int) -> None:
+        if idx_r < n_full:
+            outs.append(r)
+        else:
+            state_outs.append(r)
+        if not quiet_pass or r["status"] == "fail":
+            print(
+                f"{r['status'].upper():4s} {r['layout']:7s} {r['size']:>7s} {r['id']:16s} "
+                f"{r['from']}--{r['event']}-->{r['to']}"
+                + (f"  [{r['detail']}]" if r["detail"] else ""),
+                flush=True,
+            )
+        elif (idx_r + 1) % 250 == 0:
+            print(f"  [fsm] {idx_r + 1}/{total_n} transitions checked...", flush=True)
 
     t0 = time.monotonic()
     combined_work = work + state_work
     if combined_work:
         n_full = len(work)
-        with ProcessPoolExecutor(max_workers=workers) as pool:
-            for idx_r, r in enumerate(pool.map(_run_job, combined_work, chunksize=max(1, len(combined_work) // (workers * 4)))):
-                if idx_r < n_full:
-                    outs.append(r)
-                else:
-                    state_outs.append(r)
-                if not quiet_pass or r["status"] == "fail":
-                    print(
-                        f"{r['status'].upper():4s} {r['layout']:7s} {r['size']:>7s} {r['id']:16s} "
-                        f"{r['from']}--{r['event']}-->{r['to']}"
-                        + (f"  [{r['detail']}]" if r["detail"] else ""),
-                        flush=True,
-                    )
-                elif (idx_r + 1) % 250 == 0:
-                    print(f"  [fsm] {idx_r + 1}/{len(combined_work)} transitions checked...", flush=True)
+        total_n = len(combined_work)
+        if workers > 1:
+            from concurrent.futures import ProcessPoolExecutor
+
+            with ProcessPoolExecutor(max_workers=workers) as pool:
+                for idx_r, r in enumerate(pool.map(_run_job, combined_work, chunksize=max(1, total_n // (workers * 4)))):
+                    record_item(idx_r, r, n_full, total_n)
+        else:
+            for idx_r, item in enumerate(combined_work):
+                record_item(idx_r, _run_job(item), n_full, total_n)
     rep = summarize(fsm, outs, layouts, extra_state_outs=state_outs, state_sizes=all_state_sizes if not only else None)
     rep["wall_secs"] = round(time.monotonic() - t0, 2)
     for r in outs + state_outs:

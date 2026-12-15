@@ -509,7 +509,7 @@ def main() -> int:
     ap.add_argument("--sizes", default="")
     ap.add_argument("--full-sizes", action="store_true", help="force full 3-size transition replay even when GITHUB_ACTIONS=true")
     ap.add_argument("--report", default="")
-    ap.add_argument("-j", "--jobs", type=int, default=def_jobs, help="parallel worker processes")
+    ap.add_argument("-j", "--jobs", type=int, default=None, help="parallel worker processes")
     ap.add_argument("--no-fsm", action="store_true")
     ap.add_argument("--no-scenarios", action="store_true")
     ap.add_argument("--verbose-fsm", action="store_true")
@@ -540,11 +540,12 @@ def main() -> int:
             flush=True,
         )
 
+    scen_jobs = max(1, args.jobs) if args.jobs is not None else def_jobs
     if cases:
-        if args.jobs > 1:
+        if scen_jobs > 1:
             from concurrent.futures import ProcessPoolExecutor
 
-            with ProcessPoolExecutor(max_workers=args.jobs) as pool:
+            with ProcessPoolExecutor(max_workers=scen_jobs) as pool:
                 for r in pool.map(run_named, cases):
                     results.append(r)
                     show(r)
@@ -561,12 +562,17 @@ def main() -> int:
     if not args.no_fsm:
         import tui_fsm_cover  # noqa: E402
 
+        fsm_jobs = (
+            max(1, args.jobs)
+            if args.jobs is not None
+            else (def_jobs if in_ci else max(def_jobs, tui_fsm_cover.default_jobs()))
+        )
         fsm_report = tui_fsm_cover.run(
             args.fsm or None,
             fsm_transition_sizes,
             args.only,
             results,
-            jobs=args.jobs if in_ci else max(args.jobs, tui_fsm_cover.default_jobs()),
+            jobs=fsm_jobs,
             quiet_pass=not args.verbose_fsm,
             state_witness_sizes=fsm_state_sizes,
         )
