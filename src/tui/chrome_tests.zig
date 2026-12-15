@@ -2742,7 +2742,7 @@ test "Agents sidebar tree renders in both workbench and classic modes when wide"
 
 // ════════════════ UX audit scenes (metrics harness) ════════════════
 
-const UxScene = enum { welcome, chat, slash, at_ref, settings, usage, status, help, timeline, approval, question, failed, picker, sidebar, todos, setup_choice, setup_address, setup_failed };
+const UxScene = enum { welcome, chat, slash, at_ref, settings, usage, status, help, timeline, approval, question, failed, picker, sidebar, todos, agents, child_view, setup_choice, setup_address, setup_failed };
 
 fn uxType(h: *Harness, text: []const u8) !void {
     var it = (try std.unicode.Utf8View.init(text)).iterator();
@@ -2794,7 +2794,31 @@ fn uxSetup(h: *Harness, scene: UxScene) !void {
             try press(h, .{ .codepoint = 'p', .mods = .{ .ctrl = true } });
             try press(h, .{ .codepoint = vaxis.Key.enter });
         },
-        .sidebar => h.state.chrome.sidebar_hidden = false,
+        .sidebar => {
+            h.state.chrome.sidebar_hidden = false;
+            try uxEvent(h, "{\"type\":\"subagent_started\",\"child_session_id\":\"sub-run-1\",\"parent_session_id\":\"root-0\",\"role\":\"coder\",\"objective\":\"排查内存分配与 CJK 对齐 🚀\",\"status\":\"running\"}");
+            try uxEvent(h, "{\"type\":\"subagent_updated\",\"child_session_id\":\"sub-run-1\",\"status\":\"running\",\"steps\":3,\"elapsed_ms\":2400}");
+            try uxEvent(h, "{\"type\":\"subagent_completed\",\"child_session_id\":\"sub-fail-2\",\"parent_session_id\":\"root-0\",\"role\":\"verifier\",\"objective\":\"Run full check\",\"status\":\"failed\",\"steps\":2,\"elapsed_ms\":900,\"summary\":\"check failed on edge case\"}");
+        },
+        .agents => {
+            h.state.setRootSessionId("root-0");
+            try uxEvent(h, "{\"type\":\"subagent_started\",\"child_session_id\":\"sub-run-1\",\"parent_session_id\":\"root-0\",\"role\":\"coder\",\"objective\":\"排查内存分配与 CJK 对齐 🚀\",\"status\":\"running\"}");
+            try uxEvent(h, "{\"type\":\"subagent_updated\",\"child_session_id\":\"sub-run-1\",\"status\":\"running\",\"steps\":3,\"elapsed_ms\":2400}");
+            try uxEvent(h, "{\"type\":\"subagent_completed\",\"child_session_id\":\"sub-fail-2\",\"parent_session_id\":\"root-0\",\"role\":\"verifier\",\"objective\":\"Run full check\",\"status\":\"failed\",\"steps\":2,\"elapsed_ms\":900,\"summary\":\"check failed on edge case\"}");
+            h.state.agents_modal_open = true;
+        },
+        .child_view => {
+            h.state.setRootSessionId("root-0");
+            try uxEvent(h, "{\"type\":\"subagent_started\",\"child_session_id\":\"sub-run-1\",\"parent_session_id\":\"root-0\",\"role\":\"coder\",\"objective\":\"排查内存分配与 CJK 对齐 🚀\",\"status\":\"running\"}");
+            try uxEvent(h, "{\"type\":\"subagent_updated\",\"child_session_id\":\"sub-run-1\",\"status\":\"running\",\"steps\":3,\"elapsed_ms\":2400}");
+            try uxEvent(h, "{\"type\":\"subagent_completed\",\"child_session_id\":\"sub-fail-2\",\"parent_session_id\":\"root-0\",\"role\":\"verifier\",\"objective\":\"Run full check\",\"status\":\"failed\",\"steps\":2,\"elapsed_ms\":900,\"summary\":\"check failed on edge case\"}");
+            h.state.agents_modal_open = true;
+            h.state.agents_vp.selected = 1;
+            try press(h, .{ .codepoint = vaxis.Key.enter });
+            try h.state.child_view.md.appendUserMessage(h.alloc, "Inspect allocator invariants");
+            try h.state.child_view.md.feedText(h.alloc, "Checking L1 SegmentStore 边界与对齐…\n");
+            h.state.child_view.loading = false;
+        },
         .todos => try uxEvent(h, "{\"type\":\"todo_updated\",\"items\":[{\"text\":\"write the parser 解析器\",\"status\":\"done\"},{\"text\":\"wire the build\",\"status\":\"in_progress\"},{\"text\":\"ship it\",\"status\":\"pending\"}]}"),
         .failed => try uxEvent(h, "{\"type\":\"done\",\"ok\":false,\"err_msg\":\"ConnectionRefused\"}"),
         .question => try uxEvent(h, "{\"type\":\"question_required\",\"question_id\":\"q1\",\"question\":\"Which database should we use for the 会话存储?\",\"options\":[\"SQLite (single file)\",\"PostgreSQL (需要服务)\",\"Flat files\"]}"),
@@ -2841,6 +2865,8 @@ const UxIssue = enum {
     primary_action_hidden,
     /// A markdown table whose `│` column dividers do not sit above/below the separator's `┼` (CJK, emoji).
     table_misaligned,
+    /// The read-only child transcript banner lost its `Esc` return hint to truncation.
+    child_banner_cut,
     /// A boxed card (`╭…╮`) has a row whose right border is not in the corner's column.
     box_edge_misaligned,
 };
@@ -2902,7 +2928,7 @@ fn uxScanScene(h: *Harness, gpa: std.mem.Allocator, scan: *UxScan, scene: UxScen
     }
     // 2. keys without verbs in the footer of popups and panels
     const needs_hint = switch (scene) {
-        .slash, .at_ref, .settings, .usage, .status, .help, .timeline => true,
+        .slash, .at_ref, .settings, .usage, .status, .help, .timeline, .agents, .child_view => true,
         else => false,
     };
     if (needs_hint) {
@@ -2976,6 +3002,19 @@ fn uxScanScene(h: *Harness, gpa: std.mem.Allocator, scan: *UxScan, scene: UxScen
             if (uxContains(text, &.{ "Enter Apply", "Enter 应用" })) found = true;
         }
         if (!found) try scan.hit(gpa, .primary_action_hidden, scene, en, w, rows, "(no `Enter Apply` in the picker footer)");
+    }
+    // 3b3. child-view read-only bottom banner keeps its `Esc` return hint without truncation
+    if (scene == .child_view) {
+        var banner_ok = false;
+        r = 0;
+        while (r < rows) : (r += 1) {
+            const text = try uxRow(h, r);
+            defer gpa.free(text);
+            if (std.mem.indexOf(u8, text, "👁") != null and uxHasEscVerb(text) and std.mem.indexOf(u8, text, "…") == null) {
+                banner_ok = true;
+            }
+        }
+        if (!banner_ok) try scan.hit(gpa, .child_banner_cut, scene, en, w, rows, "(child read-only banner cut its Esc return hint)");
     }
     // 3c0. table column dividers line up with the separator's crossings, wide glyphs included
     if (scene == .chat) {
@@ -3079,7 +3118,7 @@ fn uxSnapshot(h: *Harness, gpa: std.mem.Allocator, scene: []const u8) !void {
     try cwd.writeFile(std.testing.io, .{ .sub_path = name, .data = out.items });
 }
 
-const ux_scenes = [_]UxScene{ .welcome, .chat, .slash, .at_ref, .settings, .usage, .status, .help, .timeline, .approval, .question, .failed, .picker, .sidebar, .todos, .setup_choice, .setup_address, .setup_failed };
+const ux_scenes = [_]UxScene{ .welcome, .chat, .slash, .at_ref, .settings, .usage, .status, .help, .timeline, .approval, .question, .failed, .picker, .sidebar, .todos, .agents, .child_view, .setup_choice, .setup_address, .setup_failed };
 const ux_sizes = [_][2]u16{ .{ 40, 24 }, .{ 60, 24 }, .{ 80, 24 }, .{ 100, 30 }, .{ 120, 40 }, .{ 160, 50 } };
 
 fn uxRunScan(gpa: std.mem.Allocator, scan: *UxScan) !void {
@@ -3115,12 +3154,13 @@ test "UX metrics: layout scan over 11 scenes x 6 sizes x 2 languages" {
         .home_keys_unlabeled = 0,
         .setup_message_cut = 0,
         .table_misaligned = 0,
+        .child_banner_cut = 0,
     });
     var over = false;
     for (std.enums.values(UxIssue)) |k| {
         if (scan.counts[@backingInt(k)] > budget.get(k)) over = true;
     }
-    if (over or scan.total() > 0) std.debug.print("\nUX-SCAN total={d} (budget {d})\n{s}", .{ scan.total(), budget.get(.wide_glyph_at_edge) + budget.get(.hint_without_verb) + budget.get(.label_cut_by_column) + budget.get(.approval_target_hidden) + budget.get(.raw_error_name) + budget.get(.box_edge_misaligned) + budget.get(.primary_action_hidden) + budget.get(.home_keys_unlabeled) + budget.get(.setup_message_cut) + budget.get(.table_misaligned), scan.detail.items });
+    if (over or scan.total() > 0) std.debug.print("\nUX-SCAN total={d} (budget {d})\n{s}", .{ scan.total(), budget.get(.wide_glyph_at_edge) + budget.get(.hint_without_verb) + budget.get(.label_cut_by_column) + budget.get(.approval_target_hidden) + budget.get(.raw_error_name) + budget.get(.box_edge_misaligned) + budget.get(.primary_action_hidden) + budget.get(.home_keys_unlabeled) + budget.get(.setup_message_cut) + budget.get(.table_misaligned) + budget.get(.child_banner_cut), scan.detail.items });
     for (std.enums.values(UxIssue)) |k| try std.testing.expect(scan.counts[@backingInt(k)] <= budget.get(k));
 }
 

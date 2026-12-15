@@ -1169,16 +1169,44 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
             ro_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = tokens.barStyle() });
             const cv_role = if (state.child_view.role().len > 0) state.child_view.role() else "subagent";
             const cv_active = if (state.findSubagent(state.child_view.sessionId())) |s| s.status.isActive() else state.child_view.status.isActive();
-            const ro_msg = if (cv_active)
+            const cv_sid = state.child_view.sessionId();
+            const ro_tiers = if (cv_active)
                 (if (state.language() == .zh)
-                    try fa.print(" 👁 只读子会话 · {s} ({s}) · ↑↓ 滚动 · x 中断子代理 · r 刷新 · Esc 返回主会话", .{ cv_role, state.child_view.sessionId() })
+                    [4][]const u8{
+                        try fa.print(" 👁 只读子会话 · {s} ({s}) · ↑↓ 滚动 · x 中断子代理 · r 刷新 · Esc 返回主会话", .{ cv_role, cv_sid }),
+                        try fa.print(" 👁 只读子会话 · {s} · ↑↓ 滚动 · x 中断 · r 刷新 · Esc 返回", .{cv_role}),
+                        try fa.print(" 👁 只读 · {s} · x 中断 · Esc 返回", .{cv_role}),
+                        " 👁 只读 · Esc 返回",
+                    }
                 else
-                    try fa.print(" 👁 READ-ONLY · {s} ({s}) · ↑↓ Scroll · x Cancel child · r Refresh · Esc Return to root", .{ cv_role, state.child_view.sessionId() }))
+                    [4][]const u8{
+                        try fa.print(" 👁 READ-ONLY · {s} ({s}) · ↑↓ Scroll · x Cancel child · r Refresh · Esc Return to root", .{ cv_role, cv_sid }),
+                        try fa.print(" 👁 READ-ONLY · {s} · ↑↓ Scroll · x Cancel · r Refresh · Esc Return", .{cv_role}),
+                        try fa.print(" 👁 READ-ONLY · {s} · x Cancel · Esc Return", .{cv_role}),
+                        " 👁 READ-ONLY · Esc Return",
+                    })
             else
                 (if (state.language() == .zh)
-                    try fa.print(" 👁 只读子会话 · {s} ({s}) · ↑↓ 滚动 · r 刷新 · Esc 返回主会话", .{ cv_role, state.child_view.sessionId() })
+                    [4][]const u8{
+                        try fa.print(" 👁 只读子会话 · {s} ({s}) · ↑↓ 滚动 · r 刷新 · Esc 返回主会话", .{ cv_role, cv_sid }),
+                        try fa.print(" 👁 只读子会话 · {s} · ↑↓ 滚动 · r 刷新 · Esc 返回", .{cv_role}),
+                        try fa.print(" 👁 只读 · {s} · Esc 返回", .{cv_role}),
+                        " 👁 只读 · Esc 返回",
+                    }
                 else
-                    try fa.print(" 👁 READ-ONLY · {s} ({s}) · ↑↓ Scroll · r Refresh · Esc Return to root", .{ cv_role, state.child_view.sessionId() }));
+                    [4][]const u8{
+                        try fa.print(" 👁 READ-ONLY · {s} ({s}) · ↑↓ Scroll · r Refresh · Esc Return to root", .{ cv_role, cv_sid }),
+                        try fa.print(" 👁 READ-ONLY · {s} · ↑↓ Scroll · r Refresh · Esc Return", .{cv_role}),
+                        try fa.print(" 👁 READ-ONLY · {s} · Esc Return", .{cv_role}),
+                        " 👁 READ-ONLY · Esc Return",
+                    });
+            var ro_msg: []const u8 = ro_tiers[ro_tiers.len - 1];
+            for (ro_tiers) |tier| {
+                if (utf8DisplayWidth(tier) <= comp_w) {
+                    ro_msg = tier;
+                    break;
+                }
+            }
             _ = ro_win.printSegment(.{
                 .text = try truncateUtf8ToWidth(fa, ro_msg, comp_w),
                 .style = .{ .fg = tokens.accent, .bg = tokens.bg_surface, .bold = true },
@@ -1959,7 +1987,7 @@ pub fn renderFrameWithArena(l0: std.mem.Allocator, fa: std.mem.Allocator, vx: *v
             try renderRewindPanel(fa, win, tokens, state, comp_x, comp_w, top_hdr_rows, composer_chrome_from_bottom);
             state.modal_rect = .{ .x0 = comp_x, .y0 = top_hdr_rows, .x1 = comp_x +| comp_w, .y1 = win.height -| composer_chrome_from_bottom, .active = true };
         } else if (state.agents_modal_open) {
-            try renderAgentsModal(fa, win, tokens, state, comp_x, comp_w, top_hdr_rows, composer_chrome_from_bottom);
+            try renderAgentsModal(fa, win, tokens.forOverlay(), state, comp_x, comp_w, top_hdr_rows, composer_chrome_from_bottom);
             state.modal_rect = .{ .x0 = comp_x, .y0 = top_hdr_rows, .x1 = comp_x +| comp_w, .y1 = win.height -| composer_chrome_from_bottom, .active = true };
         } else if (state.review_line) |idx| {
             if (idx >= state.md.lines.items.len) {
@@ -5012,13 +5040,29 @@ pub fn renderAgentsModal(
     }
 
     if (mwin.height >= 4) {
-        const hint = state.language().text(
-            "↑/↓ select · Enter inspect (read-only) · x cancel · r refresh · Esc close",
-            "↑/↓ 选择 · Enter 只读查看 · x 中断 · r 刷新 · Esc 关闭",
-        );
+        const hint_tiers = [4][]const u8{
+            state.language().text(
+                "↑/↓ select · Enter inspect (read-only) · x cancel · r refresh · Esc close",
+                "↑/↓ 选择 · Enter 只读查看 · x 中断 · r 刷新 · Esc 关闭",
+            ),
+            state.language().text(
+                "↑/↓ select · Enter inspect · x cancel · Esc close",
+                "↑/↓ 选择 · Enter 查看 · x 中断 · Esc 关闭",
+            ),
+            state.language().text("Enter inspect · Esc close", "Enter 查看 · Esc 关闭"),
+            state.language().text("Esc close", "Esc 关闭"),
+        };
         const foot_win = mwin.child(.{ .x_off = 0, .y_off = @intCast(mwin.height - 1), .width = mwin.width, .height = 1 });
         foot_win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = .{ .fg = tokens.fg_muted, .bg = hdr_bg } });
-        const hint_shown = try truncateUtf8ToWidth(fa, hint, @max(@as(usize, 4), inner_w -| 2));
+        const hint_budget = @max(@as(usize, 4), inner_w -| 2);
+        var hint_pick: []const u8 = hint_tiers[hint_tiers.len - 1];
+        for (hint_tiers) |ht| {
+            if (utf8DisplayWidth(ht) <= hint_budget) {
+                hint_pick = ht;
+                break;
+            }
+        }
+        const hint_shown = try truncateUtf8ToWidth(fa, hint_pick, hint_budget);
         renderKeycapHintLine(foot_win, 0, 1, @intCast(inner_w -| 1), hint_shown, tokens, hdr_bg);
     }
 }
