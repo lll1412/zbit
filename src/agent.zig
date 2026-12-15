@@ -119,12 +119,32 @@ pub const CompactMode = enum { initial, update, turn_prefix };
 
 pub const ApprovalDecision = enum { approved_once, approved_session, denied };
 
+/// Snapshot of the currently pending interactive approval request (`owned_transfer`, freed via `deinit(alloc)`).
+pub const PendingApprovalSnapshot = struct {
+    approval_id: u64,
+    is_escalation: bool = false,
+    args_sha256: [32]u8 = @splat(0),
+    /// owned_transfer: redacted/bounded reason string.
+    reason: []u8 = &.{},
+
+    pub fn deinit(self: *PendingApprovalSnapshot, alloc: std.mem.Allocator) void {
+        if (self.reason.len > 0) alloc.free(self.reason);
+        self.* = undefined;
+    }
+};
+
 /// Immutable one-shot execution grant bound to a single tool invocation.
-/// Approving an escalated or unsandboxed bash call binds `(op_id, call_id, cmd_sha256, scope,
+/// Approving an escalated or unsandboxed bash call binds `(op_id, host_op_id, call_id,
+/// args_sha256, cmd_sha256, policy_sha256, session_id, branch_generation, scope,
 /// enforcement, extra_write_roots)` strictly to that call so it NEVER widens session config
 /// or leaks to concurrent/subsequent calls.
 pub const ExecutionGrant = struct {
     op_id: u64,
+    host_op_id: [32]u8 = @splat('0'),
+    args_sha256: [32]u8 = @splat(0),
+    policy_sha256: [32]u8 = @splat(0),
+    session_id: []const u8 = "",
+    branch_generation: u32 = 0,
     call_id: []const u8,
     cmd_sha256: [32]u8,
     scope: tools.SandboxScope,
@@ -137,6 +157,22 @@ pub const ExecutionGrant = struct {
         var digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(command, &digest, .{});
         return std.mem.eql(u8, &self.cmd_sha256, &digest);
+    }
+
+    pub fn matchesStrict(
+        self: ExecutionGrant,
+        host_op_id: [32]u8,
+        call_id: []const u8,
+        args_sha256: [32]u8,
+        command: []const u8,
+        session_id: []const u8,
+        branch_generation: u32,
+    ) bool {
+        if (!self.matches(call_id, command)) return false;
+        if (!std.mem.eql(u8, &self.host_op_id, &host_op_id)) return false;
+        if (!std.mem.eql(u8, &self.args_sha256, &args_sha256)) return false;
+        if (self.session_id.len > 0 and !std.mem.eql(u8, self.session_id, session_id)) return false;
+        return self.branch_generation == branch_generation;
     }
 };
 
@@ -540,6 +576,7 @@ pub const EventPayload = union(enum) {
         args_summary: []const u8 = "",
         is_escalation: bool = false,
         reason: []const u8 = "",
+        args_sha256: [32]u8 = @splat(0),
         /// Pre-serialized preview object (diff or command); empty when absent.
         preview_json: []const u8 = "",
     },
@@ -853,6 +890,7 @@ const UnknownCallMeta = struct {
     turn_id: u64,
     step_idx: u32,
     call_id: []u8,
+    host_op_id: [32]u8 = @splat('0'),
 };
 
 pub const Session = struct {
@@ -907,6 +945,7 @@ pub const Session = struct {
     mcp_mutex: std.Io.Mutex = .init,
     mcp_status_mutex: std.Io.Mutex = .init,
     mcp_status_snapshot_json: []u8 = &.{},
+    mcp_config_epoch: std.atomic.Value(u64) = .init(0),
     mcp_search_ext_id: ?u32 = null,
     mcp_call_ext_id: ?u32 = null,
     subagent_task_ext_id: ?u32 = null,
@@ -994,6 +1033,9 @@ pub const Session = struct {
     next_question_id: u64 = 1,
     next_op_id: u64 = 1,
     pending_approval_id: ?u64 = null,
+    pending_approval_escalation: bool = false,
+    pending_approval_args_sha256: [32]u8 = @splat(0),
+    pending_approval_reason: []u8 = &.{},
     pending_approval_decision: ?ApprovalDecision = null,
     pending_approval_note: []u8 = &.{},
     session_allowed_tools: std.StringHashMapUnmanaged(void) = .empty,
@@ -1127,6 +1169,7 @@ pub const Session = struct {
         while (mr_it.next()) |e| l0.free(e.key_ptr.*);
         self.last_models_refresh_ms.deinit(l0);
 
+        if (self.pending_approval_reason.len > 0) l0.free(self.pending_approval_reason);
         if (self.pending_approval_note.len > 0) l0.free(self.pending_approval_note);
         var sat_it = self.session_allowed_tools.iterator();
         while (sat_it.next()) |e| l0.free(e.key_ptr.*);
@@ -1355,6 +1398,60 @@ pub const Session = struct {
         return w.toOwnedSlice();
     }
 
+    /// Exports unresolved operations with explicit 128-bit `host_op_id` metadata (`owned_transfer`).
+    pub fn exportUnknownOpsJson(self: *Session, alloc: std.mem.Allocator) ![]u8 {
+        var w: std.Io.Writer.Allocating = .init(alloc);
+        errdefer w.deinit();
+        try w.writer.writeByte('[');
+        var count: usize = 0;
+        {
+            self.history_mutex.lockUncancelable(self.io);
+            defer self.history_mutex.unlock(self.io);
+            if (self.unknown_meta.items.len > 0) {
+                for (self.unknown_meta.items) |meta| {
+                    if (count > 0) try w.writer.writeByte(',');
+                    try w.writer.print("{{\"scope\":\"session\",\"call_id\":", .{});
+                    try std.json.Stringify.encodeJsonString(meta.call_id, .{}, &w.writer);
+                    try w.writer.print(",\"host_op_id\":\"{s}\",\"branch_generation\":{d},\"turn_id\":{d},\"step_idx\":{d}}}", .{
+                        &meta.host_op_id,
+                        meta.branch_generation,
+                        meta.turn_id,
+                        meta.step_idx,
+                    });
+                    count += 1;
+                }
+            } else {
+                for (self.unknown_calls.items) |cid| {
+                    if (count > 0) try w.writer.writeByte(',');
+                    try w.writer.writeAll("{\"scope\":\"session\",\"call_id\":");
+                    try std.json.Stringify.encodeJsonString(cid, .{}, &w.writer);
+                    try w.writer.writeAll(",\"host_op_id\":\"00000000000000000000000000000000\"}");
+                    count += 1;
+                }
+            }
+        }
+        {
+            self.mailbox_mutex.lockUncancelable(self.io);
+            defer self.mailbox_mutex.unlock(self.io);
+            for (self.child_workspace_unknown_calls.items) |wu| {
+                if (count > 0) try w.writer.writeByte(',');
+                try w.writer.writeAll("{\"scope\":\"child\",\"child_session_id\":");
+                try std.json.Stringify.encodeJsonString(wu.child_session_id, .{}, &w.writer);
+                try w.writer.writeAll(",\"call_id\":");
+                try std.json.Stringify.encodeJsonString(wu.call_id, .{}, &w.writer);
+                try w.writer.print(",\"host_op_id\":\"{s}\",\"branch_generation\":{d},\"turn_id\":{d},\"step_idx\":{d}}}", .{
+                    &wu.host_op_id,
+                    wu.branch_generation,
+                    wu.turn_id,
+                    wu.step_idx,
+                });
+                count += 1;
+            }
+        }
+        try w.writer.writeByte(']');
+        return w.toOwnedSlice();
+    }
+
     /// 请求前校验 L0 冻结前缀 SHA256；若发生漂移立即发布 `cache_regression` 并返回 false。
     pub fn verifyL0PrefixLock(self: *Session) !bool {
         const cur_sha = computeL0PrefixSha256(self.l0_system_prompt, self.l0_tools_json);
@@ -1402,82 +1499,160 @@ pub const Session = struct {
         call_id: []const u8,
         resolution_note: []const u8,
     ) !bool {
-        return reconcileChildUnknownCallImpl(self, child_session_id_opt, call_id, resolution_note);
+        return reconcileChildUnknownCallWithOpIdImpl(self, child_session_id_opt, null, call_id, resolution_note);
+    }
+
+    /// Reconciles a child `outcome_unknown` by explicit 128-bit `host_op_id` (`null` falls back to call_id,
+    /// rejecting ambiguous call-only matches across multiple operations).
+    pub fn reconcileChildUnknownCallWithOpId(
+        self: *Session,
+        child_session_id_opt: ?[]const u8,
+        host_op_id_opt: ?[32]u8,
+        call_id: []const u8,
+        resolution_note: []const u8,
+    ) !bool {
+        return reconcileChildUnknownCallWithOpIdImpl(self, child_session_id_opt, host_op_id_opt, call_id, resolution_note);
     }
 
     /// 对账单个 outcome_unknown 调用：保留原分支/turn/step 元数据持久化 tool_committed WAL 并解除其阻塞；找到返回 true。
     pub fn reconcileUnknownCall(self: *Session, call_id: []const u8, resolution_note: []const u8) !bool {
+        return self.reconcileUnknownCallWithOpId(null, call_id, resolution_note);
+    }
+
+    /// Reconciles a single `outcome_unknown` by 128-bit `host_op_id` when supplied (or unambiguous `call_id`).
+    pub fn reconcileUnknownCallWithOpId(
+        self: *Session,
+        host_op_id_opt: ?[32]u8,
+        call_id: []const u8,
+        resolution_note: []const u8,
+    ) !bool {
         if (!self.state_op_mutex.tryLock()) return error.SessionBusy;
         var state_locked = true;
         defer if (state_locked) self.state_op_mutex.unlock(self.io);
 
         const l0 = self.allocs.l0;
-        var found_idx: ?usize = null;
-        {
-            self.history_mutex.lockUncancelable(self.io);
-            defer self.history_mutex.unlock(self.io);
-            for (self.unknown_calls.items, 0..) |cid, idx| {
-                if (std.mem.eql(u8, cid, call_id)) {
-                    found_idx = idx;
-                    break;
-                }
-            }
-        }
-        const idx = found_idx orelse {
-            // Release parent state_op_mutex before acquiring child lease/state_op_mutex (ADR-15 lock order).
-            state_locked = false;
-            self.state_op_mutex.unlock(self.io);
-            return reconcileChildUnknownCallImpl(self, null, call_id, resolution_note);
-        };
+        const explicit_op: ?[32]u8 = if (host_op_id_opt) |hop|
+            (if (!store.isZeroHostOpId(hop)) hop else null)
+        else
+            null;
 
+        var matched_meta_idx: ?usize = null;
+        var matched_call_idx: ?usize = null;
+        var eff_call_id_dup: []u8 = &.{};
+        defer if (eff_call_id_dup.len > 0) l0.free(eff_call_id_dup);
+        var eff_hop: [32]u8 = @splat('0');
         var rec_branch: u32 = self.branch_generation;
         var rec_turn: u64 = self.next_turn_id;
         var rec_step: u32 = 0;
-        var meta_idx: ?usize = null;
-        for (self.unknown_meta.items, 0..) |meta, mi| {
-            if (std.mem.eql(u8, meta.call_id, call_id)) {
-                rec_branch = meta.branch_generation;
-                rec_turn = meta.turn_id;
-                rec_step = meta.step_idx;
-                meta_idx = mi;
-                break;
+
+        {
+            self.history_mutex.lockUncancelable(self.io);
+            defer self.history_mutex.unlock(self.io);
+
+            if (explicit_op) |hop| {
+                for (self.unknown_meta.items, 0..) |meta, mi| {
+                    if (std.mem.eql(u8, &meta.host_op_id, &hop) and
+                        (call_id.len == 0 or std.mem.eql(u8, meta.call_id, call_id)))
+                    {
+                        matched_meta_idx = mi;
+                        eff_hop = meta.host_op_id;
+                        rec_branch = meta.branch_generation;
+                        rec_turn = meta.turn_id;
+                        rec_step = meta.step_idx;
+                        eff_call_id_dup = try l0.dupe(u8, meta.call_id);
+                        break;
+                    }
+                }
+            } else {
+                var meta_matches: usize = 0;
+                for (self.unknown_meta.items, 0..) |meta, mi| {
+                    if (std.mem.eql(u8, meta.call_id, call_id)) {
+                        meta_matches += 1;
+                        if (meta_matches > 1) return error.AmbiguousReconciliation;
+                        matched_meta_idx = mi;
+                        eff_hop = meta.host_op_id;
+                        rec_branch = meta.branch_generation;
+                        rec_turn = meta.turn_id;
+                        rec_step = meta.step_idx;
+                    }
+                }
+                for (self.unknown_calls.items, 0..) |cid, idx| {
+                    if (std.mem.eql(u8, cid, call_id)) {
+                        matched_call_idx = idx;
+                        break;
+                    }
+                }
+                if (matched_meta_idx != null or matched_call_idx != null) {
+                    eff_call_id_dup = try l0.dupe(u8, call_id);
+                }
             }
         }
 
+        if (matched_meta_idx == null and matched_call_idx == null) {
+            // Release parent state_op_mutex before acquiring child lease/state_op_mutex (ADR-15 lock order).
+            state_locked = false;
+            self.state_op_mutex.unlock(self.io);
+            return reconcileChildUnknownCallWithOpIdImpl(self, null, host_op_id_opt, call_id, resolution_note);
+        }
+
+        const eff_call_id: []const u8 = if (eff_call_id_dup.len > 0) eff_call_id_dup else call_id;
+
         var payload_w: std.Io.Writer.Allocating = .init(l0);
         defer payload_w.deinit();
-        try payload_w.writer.writeAll("{\"reconciled\":true,\"note\":");
+        try payload_w.writer.writeAll("{\"reconciled\":true");
+        if (!store.isZeroHostOpId(eff_hop)) {
+            try payload_w.writer.print(",\"host_op_id\":\"{s}\"", .{&eff_hop});
+        }
+        try payload_w.writer.writeAll(",\"note\":");
         try std.json.Stringify.encodeJsonString(resolution_note, .{}, &payload_w.writer);
         try payload_w.writer.writeByte('}');
 
         if (self.wal) |*w| {
             _ = try w.appendBatchFsync(self.io, l0, &.{.{
+                .schema_ver = 2,
                 .seq = 0,
                 .branch_generation = rec_branch,
                 .kind = .tool_committed,
                 .turn_id = rec_turn,
                 .step_idx = rec_step,
                 .attempt_id = 0,
-                .call_id = call_id,
+                .call_id = eff_call_id,
+                .host_op_id = eff_hop,
                 .payload_json = payload_w.written(),
             }});
         }
 
         // 仅在 WAL 持久化成功后才移除 unknown_meta 与 unknown_calls
-        if (meta_idx) |mi| {
-            const removed_m = self.unknown_meta.orderedRemove(mi);
-            l0.free(removed_m.call_id);
-        }
         {
             self.history_mutex.lockUncancelable(self.io);
             defer self.history_mutex.unlock(self.io);
-            const removed = self.unknown_calls.orderedRemove(idx);
-            l0.free(removed);
+            if (matched_meta_idx) |mi| {
+                const removed_m = self.unknown_meta.orderedRemove(mi);
+                l0.free(removed_m.call_id);
+            }
+            var another_shares_call = false;
+            for (self.unknown_meta.items) |meta| {
+                if (std.mem.eql(u8, meta.call_id, eff_call_id)) {
+                    another_shares_call = true;
+                    break;
+                }
+            }
+            if (!another_shares_call) {
+                var uci: usize = 0;
+                while (uci < self.unknown_calls.items.len) {
+                    if (std.mem.eql(u8, self.unknown_calls.items[uci], eff_call_id)) {
+                        const removed = self.unknown_calls.orderedRemove(uci);
+                        l0.free(removed);
+                    } else {
+                        uci += 1;
+                    }
+                }
+            }
         }
 
         const note_tag = try l0.print(
             "<outcome_reconciled call_id=\"{s}\">{s}</outcome_reconciled>",
-            .{ call_id, if (resolution_note.len > 0) resolution_note else "verified" },
+            .{ eff_call_id, if (resolution_note.len > 0) resolution_note else "verified" },
         );
         defer l0.free(note_tag);
         try self.appendL1TailNote(note_tag);
@@ -3099,7 +3274,12 @@ pub const Session = struct {
     /// 运行时更新全局配置项并可选持久化（受 V3-Model 5 与策略锁约束），同步更新会话运行态配置。
     pub fn setConfigKey(self: *Session, key: []const u8, value: []const u8, persist: bool) !void {
         const l0 = self.allocs.l0;
-        self.config_mutex.lockUncancelable(self.io);
+        if (std.mem.startsWith(u8, key, "mcp.")) {
+            if (self.parent_session != null or self.isTurnActive() or self.hasActiveTreeWork() or self.hasPendingInteraction()) {
+                return error.SessionBusy;
+            }
+        }
+        if (!self.config_mutex.tryLock()) return error.SessionBusy;
         defer self.config_mutex.unlock(self.io);
 
         if (std.mem.eql(u8, key, "provider")) {
@@ -3107,6 +3287,9 @@ pub const Session = struct {
             return;
         }
         try self.ext.config.setKey(key, value, .cli);
+        if (std.mem.startsWith(u8, key, "mcp.")) {
+            _ = self.mcp_config_epoch.fetchAdd(1, .acq_rel);
+        }
 
         if (std.mem.eql(u8, key, "model")) {
             if (self.ext.config.getProvider(self.ext.config.active_provider)) |p| {
@@ -3265,8 +3448,40 @@ pub const Session = struct {
         try self.active_skills.append(self.allocs.l0, try self.allocs.l0.dupe(u8, name));
     }
 
+    pub fn hasPendingInteraction(self: *Session) bool {
+        self.interact_mutex.lockUncancelable(self.io);
+        defer self.interact_mutex.unlock(self.io);
+        return self.pending_approval_id != null or self.pending_question_id.len > 0;
+    }
+
+    /// Returns a snapshot of the active pending approval request (`owned_transfer`, freed via `deinit(alloc)`).
+    pub fn getPendingApprovalSnapshot(self: *Session, alloc: std.mem.Allocator) !?PendingApprovalSnapshot {
+        self.interact_mutex.lockUncancelable(self.io);
+        defer self.interact_mutex.unlock(self.io);
+        const aid = self.pending_approval_id orelse return null;
+        if (self.pending_approval_decision != null) return null;
+        const reason_dup: []u8 = if (self.pending_approval_reason.len > 0)
+            try alloc.dupe(u8, self.pending_approval_reason)
+        else
+            &.{};
+        return .{
+            .approval_id = aid,
+            .is_escalation = self.pending_approval_escalation,
+            .args_sha256 = self.pending_approval_args_sha256,
+            .reason = reason_dup,
+        };
+    }
+
     /// 重扫技能目录与受信任 `mcp.json`；若有增删或变更则向 L1 尾部追加 `<skills_delta>` / `<mcp_delta>`（严禁修改 L0 前缀），返回 owned_transfer 切片。
     pub fn reloadSkills(self: *Session, alloc: std.mem.Allocator) ![]u8 {
+        if (!self.state_op_mutex.tryLock()) return error.SessionBusy;
+        defer self.state_op_mutex.unlock(self.io);
+        if (self.parent_session != null or self.hasActiveTreeWork() or self.hasPendingInteraction()) {
+            return error.SessionBusy;
+        }
+        if (!self.mcp_mutex.tryLock()) return error.SessionBusy;
+        self.mcp_mutex.unlock(self.io);
+
         const skills_delta = try self.ext.reloadSkillsDelta(self.io, alloc);
         defer alloc.free(skills_delta);
         if (skills_delta.len > 0) {
@@ -3905,6 +4120,7 @@ pub const Session = struct {
         self.interact_mutex.lockUncancelable(self.io);
         defer self.interact_mutex.unlock(self.io);
         if (self.pending_approval_id != approval_id or self.pending_approval_decision != null) return null;
+        if (self.pending_approval_escalation and decision == .approved_session) return error.InvalidDecision;
 
         const l0 = self.allocs.l0;
         const owned = try l0.dupe(u8, note);
@@ -4951,6 +5167,23 @@ fn stageWalHydrationFromRecords(
     recs: []const store.WalRecord,
     unknown_meta_opt: ?[]const store.PendingDispatchMeta,
 ) !StagedWalHydration {
+    return stageWalHydrationFromRecordsWithBlobs(self, recs, unknown_meta_opt, activeBlobs(self));
+}
+
+fn validateToolCallsJsonArray(alloc: std.mem.Allocator, raw: []const u8) !void {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return;
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, trimmed, .{}) catch return error.InvalidToolCallsJson;
+    defer parsed.deinit();
+    if (parsed.value != .array) return error.InvalidToolCallsJson;
+}
+
+fn stageWalHydrationFromRecordsWithBlobs(
+    self: *Session,
+    recs: []const store.WalRecord,
+    unknown_meta_opt: ?[]const store.PendingDispatchMeta,
+    blobs_opt: ?*const store.BlobStore,
+) !StagedWalHydration {
     const l0 = self.allocs.l0;
 
     var staged: StagedWalHydration = .{};
@@ -5020,23 +5253,38 @@ fn stageWalHydrationFromRecords(
             },
             .step_assistant => {
                 const content = if (obj.get("content")) |cv| if (cv == .string) cv.string else "" else "";
-                const tc_json = if (obj.get("tool_calls_json")) |tv| if (tv == .string) tv.string else "" else "";
-                if (content.len == 0 and tc_json.len == 0) continue;
+                var tc_owned: []u8 = &.{};
+                errdefer if (tc_owned.len > 0) l0.free(tc_owned);
+                if (obj.get("tool_calls_ref")) |ref_val| {
+                    var ref = (store.parsePayloadRefFromJsonValue(l0, ref_val) catch return error.WalCorrupt) orelse return error.WalCorrupt;
+                    defer ref.deinit(l0);
+                    tc_owned = store.readJsonPayloadFromRef(self.io, l0, blobs_opt, &ref) catch return error.WalCorrupt;
+                    validateToolCallsJsonArray(l0, tc_owned) catch return error.WalCorrupt;
+                } else {
+                    const tc_json = if (obj.get("tool_calls_json")) |tv| if (tv == .string) tv.string else "" else "";
+                    if (tc_json.len > 0) {
+                        validateToolCallsJsonArray(l0, tc_json) catch return error.WalCorrupt;
+                        tc_owned = try l0.dupe(u8, tc_json);
+                    }
+                }
+                if (content.len == 0 and tc_owned.len == 0) {
+                    if (tc_owned.len > 0) l0.free(tc_owned);
+                    continue;
+                }
                 const role_d = try l0.dupe(u8, "assistant");
                 errdefer l0.free(role_d);
                 const content_d = try l0.dupe(u8, content);
                 errdefer l0.free(content_d);
-                const tc_d: []u8 = if (tc_json.len > 0) try l0.dupe(u8, tc_json) else &.{};
-                errdefer if (tc_d.len > 0) l0.free(tc_d);
 
+                const tc_tokens = estimateTokens(tc_owned);
                 try staged.history.append(l0, .{
                     .turn_id = rec.turn_id,
                     .step_idx = rec.step_idx,
                     .kind = .assistant,
                     .role = role_d,
                     .content = content_d,
-                    .tool_calls_json = tc_d,
-                    .est_tokens = estimateTokens(content) + estimateTokens(tc_json),
+                    .tool_calls_json = tc_owned,
+                    .est_tokens = estimateTokens(content) + tc_tokens,
                 });
             },
             .tool_committed => {
@@ -5167,17 +5415,27 @@ fn stageWalHydrationFromRecords(
 
     if (unknown_meta_opt) |unknown_meta| {
         for (unknown_meta) |meta| {
-            const cid_dup = try l0.dupe(u8, meta.call_id);
-            staged.unknown_calls.append(l0, cid_dup) catch |err| {
-                l0.free(cid_dup);
-                return err;
-            };
+            var cid_seen = false;
+            for (staged.unknown_calls.items) |existing| {
+                if (std.mem.eql(u8, existing, meta.call_id)) {
+                    cid_seen = true;
+                    break;
+                }
+            }
+            if (!cid_seen) {
+                const cid_dup = try l0.dupe(u8, meta.call_id);
+                staged.unknown_calls.append(l0, cid_dup) catch |err| {
+                    l0.free(cid_dup);
+                    return err;
+                };
+            }
             const meta_cid_dup = try l0.dupe(u8, meta.call_id);
             staged.unknown_meta.append(l0, .{
                 .branch_generation = meta.branch_generation,
                 .turn_id = meta.turn_id,
                 .step_idx = meta.step_idx,
                 .call_id = meta_cid_dup,
+                .host_op_id = meta.host_op_id,
             }) catch |err| {
                 l0.free(meta_cid_dup);
                 return err;
@@ -5822,6 +6080,7 @@ const ChildWorkspaceUnknown = struct {
     child_session_id: []u8,
     call_id: []u8,
     wal_path: []u8,
+    host_op_id: [32]u8 = @splat('0'),
     branch_generation: u32 = 0,
     turn_id: u64 = 0,
     step_idx: u32 = 0,
@@ -7373,19 +7632,40 @@ fn planBashExecution(
 
 fn buildExecutionGrant(
     self: *Session,
+    host_op_id: [32]u8,
     call_id: []const u8,
+    args_json: []const u8,
     dec: BashDecision,
 ) ExecutionGrant {
     const op_id = self.next_op_id;
     self.next_op_id += 1;
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(dec.command, &digest, .{});
+    var args_sha: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(args_json, &args_sha, .{});
+    const eff_enf: tools.SandboxEnforcement = if (dec.fallback_unsandboxed_on_approve) .off else dec.target_enforcement;
+    var ph = std.crypto.hash.sha2.Sha256.init(.{});
+    ph.update(@tagName(dec.target_scope));
+    ph.update(&.{0});
+    ph.update(@tagName(eff_enf));
+    ph.update(&.{0});
+    for (dec.extra_write_roots) |wr| {
+        ph.update(wr);
+        ph.update(&.{0});
+    }
+    var policy_sha: [32]u8 = undefined;
+    ph.final(&policy_sha);
     return .{
         .op_id = op_id,
+        .host_op_id = host_op_id,
+        .args_sha256 = args_sha,
+        .policy_sha256 = policy_sha,
+        .session_id = self.sessionId(),
+        .branch_generation = self.branch_generation,
         .call_id = call_id,
         .cmd_sha256 = digest,
         .scope = dec.target_scope,
-        .enforcement = if (dec.fallback_unsandboxed_on_approve) .off else dec.target_enforcement,
+        .enforcement = eff_enf,
         .extra_write_roots = dec.extra_write_roots,
     };
 }
@@ -7578,10 +7858,18 @@ fn classifyToolPermission(
     // 1. Always allow read-only tools and subagent delegation meta-tools (children enforce their own clamped ceiling)
     if (isPureReadOnlyBuiltin(tool_name) or
         std.mem.eql(u8, tool_name, "todo") or
-        std.mem.eql(u8, tool_name, "mcp_search") or
         tools.isSubagentMetaToolName(tool_name))
     {
         return .{ .outcome = .allow };
+    }
+    if (std.mem.eql(u8, tool_name, "mcp_search")) {
+        if (!mcpSearchWantsRefresh(alloc, args_json)) {
+            return .{ .outcome = .allow };
+        }
+        if (perm == .full_access or perm == .auto) {
+            return .{ .outcome = .allow };
+        }
+        return .{ .outcome = .approve, .reason = "discover and refresh MCP server tools" };
     }
     if (std.mem.eql(u8, tool_name, "job")) {
         const act = extractJsonStrField(alloc, args_json, "action");
@@ -7657,11 +7945,27 @@ fn awaitInteractiveApproval(
     }
 
     const args_summary = try extractToolArgsSummary(l2, tool_name, args_json);
+    var args_sha256: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(args_json, &args_sha256, .{});
+
+    const extra_sec_buf = [_][]const u8{self.cfg.api_key};
+    const extra_secrets: []const []const u8 = if (self.cfg.api_key.len >= 6) &extra_sec_buf else &.{};
+    const redacted_reason: []const u8 = if (reason.len > 0 and ext_mod.containsPotentialSecret(reason, extra_secrets))
+        try ext_mod.redactSecrets(l2, reason, extra_secrets)
+    else
+        reason;
+    const bounded_reason = clampUtf8Bytes(redacted_reason, 512);
+    const reason_l0: []u8 = if (bounded_reason.len > 0) try l0.dupe(u8, bounded_reason) else &.{};
+    errdefer if (reason_l0.len > 0) l0.free(reason_l0);
 
     self.interact_mutex.lockUncancelable(self.io);
     const aid = self.next_approval_id;
     self.next_approval_id += 1;
     self.pending_approval_id = aid;
+    self.pending_approval_escalation = is_escalation;
+    self.pending_approval_args_sha256 = args_sha256;
+    if (self.pending_approval_reason.len > 0) l0.free(self.pending_approval_reason);
+    self.pending_approval_reason = reason_l0;
     self.pending_approval_decision = null;
     if (self.pending_approval_note.len > 0) {
         l0.free(self.pending_approval_note);
@@ -7676,7 +7980,8 @@ fn awaitInteractiveApproval(
         .tool_name = tool_name,
         .args_summary = args_summary,
         .is_escalation = is_escalation,
-        .reason = reason,
+        .reason = bounded_reason,
+        .args_sha256 = args_sha256,
         .preview_json = preview_json,
     } });
 
@@ -7684,6 +7989,12 @@ fn awaitInteractiveApproval(
         self.interact_mutex.lockUncancelable(self.io);
         if (self.pending_approval_id == aid) {
             self.pending_approval_id = null;
+            self.pending_approval_escalation = false;
+            self.pending_approval_args_sha256 = @splat(0);
+            if (self.pending_approval_reason.len > 0) {
+                l0.free(self.pending_approval_reason);
+                self.pending_approval_reason = &.{};
+            }
             self.pending_approval_decision = null;
         }
         self.interact_mutex.unlock(self.io);
@@ -7703,6 +8014,12 @@ fn awaitInteractiveApproval(
 
         const dec = self.pending_approval_decision orelse .denied;
         self.pending_approval_id = null;
+        self.pending_approval_escalation = false;
+        self.pending_approval_args_sha256 = @splat(0);
+        if (self.pending_approval_reason.len > 0) {
+            l0.free(self.pending_approval_reason);
+            self.pending_approval_reason = &.{};
+        }
         self.pending_approval_decision = null;
         const note_copy: []const u8 = if (self.pending_approval_note.len > 0) nblk: {
             const s = try l2.dupe(u8, self.pending_approval_note);
@@ -7875,8 +8192,35 @@ fn makeStepAssistantPayload(alloc: std.mem.Allocator, content: []const u8, tc_js
     try w.writer.writeAll("{\"content\":");
     try std.json.Stringify.encodeJsonString(clampUtf8Bytes(content, 16384), .{}, &w.writer);
     if (tc_json.len > 0) {
+        try validateToolCallsJsonArray(alloc, tc_json);
         try w.writer.writeAll(",\"tool_calls_json\":");
-        try std.json.Stringify.encodeJsonString(clampUtf8Bytes(tc_json, 8192), .{}, &w.writer);
+        try std.json.Stringify.encodeJsonString(tc_json, .{}, &w.writer);
+    }
+    try w.writer.writeByte('}');
+    return w.toOwnedSlice();
+}
+
+fn makeStepAssistantPayloadForSession(self: *Session, alloc: std.mem.Allocator, content: []const u8, tc_json: []const u8) ![]u8 {
+    var w: std.Io.Writer.Allocating = .init(alloc);
+    errdefer w.deinit();
+    try w.writer.writeAll("{\"content\":");
+    try std.json.Stringify.encodeJsonString(clampUtf8Bytes(content, 16384), .{}, &w.writer);
+    if (tc_json.len > 0) {
+        try validateToolCallsJsonArray(alloc, tc_json);
+        if (self.wal != null) {
+            var ref = try store.storeJsonPayloadWithRef(self.io, alloc, activeBlobs(self), tc_json, 8192);
+            defer ref.deinit(alloc);
+            if (ref.blob_id != null) {
+                try w.writer.writeAll(",\"tool_calls_ref\":");
+                try store.writePayloadRefJson(&w.writer, &ref);
+            } else {
+                try w.writer.writeAll(",\"tool_calls_json\":");
+                try std.json.Stringify.encodeJsonString(ref.inline_text, .{}, &w.writer);
+            }
+        } else {
+            try w.writer.writeAll(",\"tool_calls_json\":");
+            try std.json.Stringify.encodeJsonString(tc_json, .{}, &w.writer);
+        }
     }
     try w.writer.writeByte('}');
     return w.toOwnedSlice();
@@ -9046,14 +9390,16 @@ fn runModelStep(
     const l0 = self.allocs.l0;
     // 序列化助手消息并写入 history + L1 SegmentStore（原子移交所有权，防止后续 WAL 失败触发双重释放）
     var owned_in_history = false;
-    const tc_json = try serializeToolCallsArray(l0, step_ctx.calls.items);
+    const extra_sec_buf = [_][]const u8{self.cfg.api_key};
+    const extra_secrets: []const []const u8 = if (self.cfg.api_key.len >= 6) &extra_sec_buf else &.{};
+    const tc_json = try serializeToolCallsArrayRedacted(l0, step_ctx.calls.items, extra_secrets);
     errdefer if (!owned_in_history and tc_json.len > 0) l0.free(tc_json);
     const assistant_text = try l0.dupe(u8, step_ctx.text.items);
     errdefer if (!owned_in_history) l0.free(assistant_text);
     const asst_role = try l0.dupe(u8, "assistant");
     errdefer if (!owned_in_history) l0.free(asst_role);
 
-    const asst_payload = try makeStepAssistantPayload(l2, assistant_text, tc_json);
+    const asst_payload = try makeStepAssistantPayloadForSession(self, l2, assistant_text, tc_json);
     {
         self.history_mutex.lockUncancelable(self.io);
         defer self.history_mutex.unlock(self.io);
@@ -9145,6 +9491,8 @@ fn executeToolBatchWithCancel(
         args_json: []const u8,
         args_summary: []const u8,
         is_read_only: bool,
+        effect: tools.Effect,
+        host_op_id: [32]u8 = @splat('0'),
         bash_grant: ?ExecutionGrant = null,
         bash_command: []const u8 = "",
     };
@@ -9180,6 +9528,7 @@ fn executeToolBatchWithCancel(
     const DelegationResult = struct {
         tool_index: u32,
         call_id: []const u8,
+        host_op_id: [32]u8 = @splat('0'),
         name: []const u8,
         args_json: []const u8,
         args_summary: []const u8,
@@ -9192,6 +9541,7 @@ fn executeToolBatchWithCancel(
     };
 
     var approved: std.ArrayList(ApprovedCall) = .empty;
+    var pinned_mcp_calls: std.ArrayList(PinnedMcpCall) = .empty;
     var pending_spawns: std.ArrayList(PendingSpawn) = .empty;
     defer {
         for (pending_spawns.items) |*ps| {
@@ -9313,13 +9663,25 @@ fn executeToolBatchWithCancel(
             continue;
         }
 
-        // 3b-mcp. Pre-spawn cached schema_hash, Trust Gate, and WAL requirement verification for mcp_call
+        // 3b-mcp. Pre-spawn cached schema_hash, schema validation, Trust Gate, and WAL requirement verification
+        var pinned_mcp_opt: ?PinnedMcpCall = null;
         if (std.mem.eql(u8, tc.name, "mcp_call")) {
             if (try validateMcpCallPreDispatch(self, l2, effective_args)) |pre_err| {
                 try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, effective_args, pre_err, &step_outcomes, &pre_committed);
                 continue;
             }
+            pinned_mcp_opt = try snapshotMcpCallIdentity(self, l2, effective_args);
+        } else if (std.mem.eql(u8, tc.name, "mcp_search")) {
+            if (try validateMcpSearchPreDispatch(self, l2, effective_args)) |pre_err| {
+                try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, effective_args, pre_err, &step_outcomes, &pre_committed);
+                continue;
+            }
         }
+
+        // Resolve per-call effect from FINAL pre_tool-rewritten arguments BEFORE approval/grant/dispatch
+        const call_effect = resolveCallEffect(self, l2, tc.name, effective_args);
+        const ro = (!call_effect.exclusive and call_effect.required_perm == .safe_read);
+        const slot_host_op_id: [32]u8 = if (!ro) generateHostOpIdHex(self.io) else @splat('0');
 
         // 3c. 单一 permission_mode (ask / auto / full-access) 与 OS 沙箱单次授权 Grant 门控
         var bash_grant: ?ExecutionGrant = null;
@@ -9350,7 +9712,7 @@ fn executeToolBatchWithCancel(
                             continue;
                         }
                     }
-                    bash_grant = buildExecutionGrant(self, tc.id, dec);
+                    bash_grant = buildExecutionGrant(self, slot_host_op_id, tc.id, effective_args, dec);
                     bash_command = dec.command;
                 },
             }
@@ -9379,8 +9741,6 @@ fn executeToolBatchWithCancel(
                 }
             }
         }
-
-        const ro = isPureReadOnlyCall(l2, tc.name, effective_args);
         if (std.mem.eql(u8, tc.name, "task")) {
             var parsed_opts = parseTaskToolOpts(self, l2, effective_args) catch |err| {
                 const msg = try l2.print("[SUBAGENT_ERROR] Invalid task arguments: {s}", .{@errorName(err)});
@@ -9479,6 +9839,9 @@ fn executeToolBatchWithCancel(
         }
 
         if (!ro) has_side_effect = true;
+        if (pinned_mcp_opt) |pmc| {
+            try pinned_mcp_calls.append(l2, pmc);
+        }
         try approved.append(l2, .{
             .step_idx = step_idx,
             .tool_index = tc.index,
@@ -9487,10 +9850,14 @@ fn executeToolBatchWithCancel(
             .args_json = effective_args,
             .args_summary = target_summary,
             .is_read_only = ro,
+            .effect = call_effect,
+            .host_op_id = slot_host_op_id,
             .bash_grant = bash_grant,
             .bash_command = bash_command,
         });
     }
+
+    ext_dispatch_ctx.pinned_calls = pinned_mcp_calls.items;
 
     if (approved.items.len == 0 and pending_spawns.items.len == 0 and pending_sends.items.len == 0 and pending_waits.items.len == 0) {
         var zero_batch: std.ArrayList(store.WalRecord) = .empty;
@@ -9510,19 +9877,25 @@ fn executeToolBatchWithCancel(
             try pre_batch.append(l2, makeWalRecord(self, .step_assistant, turn_id, step_idx, eff_attempt, "", step_asst_payload));
             for (approved.items) |ap| {
                 if (!ap.is_read_only) {
-                    try pre_batch.append(l2, makeWalRecord(self, .tool_dispatched, turn_id, step_idx, eff_attempt, ap.call_id, "{}"));
+                    const disp_payload = try makeToolDispatchedMetaPayload(l2, ap.name, ap.host_op_id, ap.args_json);
+                    var rec = makeWalRecord(self, .tool_dispatched, turn_id, step_idx, eff_attempt, ap.call_id, disp_payload);
+                    rec.schema_ver = 2;
+                    rec.host_op_id = ap.host_op_id;
+                    try pre_batch.append(l2, rec);
                 }
             }
             for (pending_spawns.items) |ps| {
                 const disp_payload = try makeTaskDispatchedPayload(l2, ps.sub_cfg.host_op_id, ps.sub_cfg.child_session_id, &ps.sub_cfg.config_ref, ps.mode, ps.sub_cfg.lineage.role);
                 var rec = makeWalRecord(self, .tool_dispatched, turn_id, step_idx, eff_attempt, ps.call_id, disp_payload);
                 rec.schema_ver = 2;
+                rec.host_op_id = ps.sub_cfg.host_op_id;
                 try pre_batch.append(l2, rec);
             }
             for (pending_sends.items) |si| {
                 const send_disp_payload = try makeSendInputDispatchedPayload(l2, si.host_op_id, si.target_id, si.mode);
                 var rec = makeWalRecord(self, .tool_dispatched, turn_id, step_idx, eff_attempt, si.call_id, send_disp_payload);
                 rec.schema_ver = 2;
+                rec.host_op_id = si.host_op_id;
                 try pre_batch.append(l2, rec);
             }
             appendWalBatch(self, pre_batch.items) catch |err| {
@@ -9583,6 +9956,7 @@ fn executeToolBatchWithCancel(
                     .args_json = ap.args_json,
                     .cwd = if (self.session_cwd.len > 0) self.session_cwd else null,
                     .sandbox_policy = sb_policy,
+                    .effect_override = ap.effect,
                 },
             );
         }
@@ -9592,7 +9966,9 @@ fn executeToolBatchWithCancel(
         // Redact any secrets from tool outputs before WAL commit, events, and L1 history.
         const extra_sec_buf = [_][]const u8{self.cfg.api_key};
         const extra_secrets: []const []const u8 = if (self.cfg.api_key.len >= 6) &extra_sec_buf else &.{};
+        var batch_saw_unknown = false;
         for (results) |*res| {
+            if (res.outcome_unknown) batch_saw_unknown = true;
             if (ext_mod.containsPotentialSecret(res.content, extra_secrets)) {
                 res.content = try ext_mod.redactSecrets(l2, res.content, extra_secrets);
             }
@@ -9602,6 +9978,24 @@ fn executeToolBatchWithCancel(
         var del_results: std.ArrayList(DelegationResult) = .empty;
 
         for (pending_sends.items) |si| {
+            if (batch_saw_unknown) {
+                const fenced_msg = "[TOOL_DENIED code=OUTCOME_UNKNOWN source=durable_recovery] Aborted deferred send_input in mixed batch after prior outcome_unknown (not_started).";
+                const comm_payload = try makeSendInputNotStartedPayload(l2, si.host_op_id, si.target_id, fenced_msg);
+                try del_results.append(l2, .{
+                    .tool_index = si.tool_index,
+                    .call_id = si.call_id,
+                    .host_op_id = si.host_op_id,
+                    .name = "send_input",
+                    .args_json = si.args_json,
+                    .args_summary = si.args_summary,
+                    .content = fenced_msg,
+                    .is_error = true,
+                    .duration_ms = 0,
+                    .read_only = false,
+                    .wal_committed_payload = comm_payload,
+                });
+                continue;
+            }
             const t0 = std.Io.Timestamp.now(self.io, .awake).toMilliseconds();
             var send_res = try sendInputImpl(self, l2, .{
                 .message_id = &si.host_op_id,
@@ -9619,6 +10013,7 @@ fn executeToolBatchWithCancel(
             try del_results.append(l2, .{
                 .tool_index = si.tool_index,
                 .call_id = si.call_id,
+                .host_op_id = si.host_op_id,
                 .name = "send_input",
                 .args_json = si.args_json,
                 .args_summary = si.args_summary,
@@ -9685,6 +10080,7 @@ fn executeToolBatchWithCancel(
                 try del_results.append(l2, .{
                     .tool_index = ps.tool_index,
                     .call_id = ps.call_id,
+                    .host_op_id = ps.sub_cfg.host_op_id,
                     .name = "task",
                     .args_json = ps.args_json,
                     .args_summary = ps.args_summary,
@@ -9701,6 +10097,7 @@ fn executeToolBatchWithCancel(
                 try del_results.append(l2, .{
                     .tool_index = ps.tool_index,
                     .call_id = ps.call_id,
+                    .host_op_id = ps.sub_cfg.host_op_id,
                     .name = "task",
                     .args_json = ps.args_json,
                     .args_summary = ps.args_summary,
@@ -9730,6 +10127,7 @@ fn executeToolBatchWithCancel(
                     try del_results.append(l2, .{
                         .tool_index = ps.tool_index,
                         .call_id = ps.call_id,
+                        .host_op_id = ps.sub_cfg.host_op_id,
                         .name = "task",
                         .args_json = ps.args_json,
                         .args_summary = ps.args_summary,
@@ -9746,6 +10144,7 @@ fn executeToolBatchWithCancel(
                     try del_results.append(l2, .{
                         .tool_index = ps.tool_index,
                         .call_id = ps.call_id,
+                        .host_op_id = ps.sub_cfg.host_op_id,
                         .name = "task",
                         .args_json = ps.args_json,
                         .args_summary = ps.args_summary,
@@ -9762,6 +10161,7 @@ fn executeToolBatchWithCancel(
                 try del_results.append(l2, .{
                     .tool_index = ps.tool_index,
                     .call_id = ps.call_id,
+                    .host_op_id = ps.sub_cfg.host_op_id,
                     .name = "task",
                     .args_json = ps.args_json,
                     .args_summary = ps.args_summary,
@@ -9789,33 +10189,46 @@ fn executeToolBatchWithCancel(
         for (pre_committed.items) |pc| {
             try post_batch.append(l2, makeWalRecord(self, .tool_committed, turn_id, step_idx, eff_attempt, pc.call_id, pc.payload));
         }
-        const matched = try l2.alloc(struct { sum: []const u8, args: []const u8 }, results.len);
+        const matched = try l2.alloc(struct { sum: []const u8, args: []const u8, host_op_id: [32]u8, is_read_only: bool }, results.len);
         for (results, 0..) |res, ri| {
             var args_sum: []const u8 = "";
             var eff_args: []const u8 = "{}";
+            var op_id_hex: [32]u8 = @splat('0');
+            var slot_ro = isPureReadOnlyCall(l2, res.name, eff_args);
             for (approved.items) |ap| {
-                if (std.mem.eql(u8, ap.call_id, res.call_id)) {
+                if (ap.step_idx == res.slot.step_idx and ap.tool_index == res.slot.tool_index and std.mem.eql(u8, ap.call_id, res.call_id)) {
                     args_sum = ap.args_summary;
                     eff_args = ap.args_json;
+                    op_id_hex = ap.host_op_id;
+                    slot_ro = ap.is_read_only;
                     break;
                 }
             }
-            matched[ri] = .{ .sum = args_sum, .args = eff_args };
+            matched[ri] = .{ .sum = args_sum, .args = eff_args, .host_op_id = op_id_hex, .is_read_only = slot_ro };
             if (res.outcome_unknown) {
-                const payload = try makeOutcomeUnknownPayload(l2, res.name, args_sum, res.content);
-                try post_batch.append(l2, makeWalRecord(self, .outcome_unknown, turn_id, step_idx, eff_attempt, res.call_id, payload));
+                const payload = try makeOutcomeUnknownPayload(l2, res.name, args_sum, op_id_hex, res.content);
+                var rec = makeWalRecord(self, .outcome_unknown, turn_id, step_idx, eff_attempt, res.call_id, payload);
+                rec.schema_ver = 2;
+                rec.host_op_id = op_id_hex;
+                try post_batch.append(l2, rec);
             } else {
-                const payload = try makeToolCommittedPayload(l2, isPureReadOnlyCall(l2, res.name, eff_args), res.name, args_sum, res.is_error, res.content);
-                try post_batch.append(l2, makeWalRecord(self, .tool_committed, turn_id, step_idx, eff_attempt, res.call_id, payload));
+                const not_started_fenced = (!slot_ro and res.is_error and std.mem.startsWith(u8, res.content, "[TOOL_DENIED code=OUTCOME_UNKNOWN"));
+                const payload = try makeToolCommittedWithOpPayload(l2, slot_ro, res.name, args_sum, op_id_hex, not_started_fenced, res.is_error, res.content);
+                var rec = makeWalRecord(self, .tool_committed, turn_id, step_idx, eff_attempt, res.call_id, payload);
+                rec.schema_ver = 2;
+                rec.host_op_id = op_id_hex;
+                try post_batch.append(l2, rec);
             }
         }
         for (del_results.items) |dr| {
             var tc_rec = makeWalRecord(self, .tool_committed, turn_id, step_idx, eff_attempt, dr.call_id, dr.wal_committed_payload);
             tc_rec.schema_ver = 2;
+            tc_rec.host_op_id = dr.host_op_id;
             try post_batch.append(l2, tc_rec);
             if (dr.report_record_payload) |rrp| {
                 var rep_rec = makeWalRecord(self, .subagent_report, turn_id, step_idx, eff_attempt, dr.call_id, rrp);
                 rep_rec.schema_ver = 2;
+                rep_rec.host_op_id = dr.host_op_id;
                 try post_batch.append(l2, rep_rec);
             }
         }
@@ -9825,9 +10238,9 @@ fn executeToolBatchWithCancel(
             return err;
         };
 
-        for (results) |res| {
+        for (results, 0..) |res, ri| {
             if (res.outcome_unknown) {
-                try recordLiveUnknownCall(self, turn_id, step_idx, res.call_id);
+                try recordLiveUnknownCall(self, turn_id, step_idx, res.call_id, matched[ri].host_op_id);
             }
         }
 
@@ -10631,6 +11044,10 @@ fn appendToolHistoryAndSegment(
 }
 
 fn serializeToolCallsArray(l0: std.mem.Allocator, calls: []const CollectedCall) ![]u8 {
+    return serializeToolCallsArrayRedacted(l0, calls, &.{});
+}
+
+fn serializeToolCallsArrayRedacted(l0: std.mem.Allocator, calls: []const CollectedCall, extra_secrets: []const []const u8) ![]u8 {
     if (calls.len == 0) return &.{};
     var w: std.Io.Writer.Allocating = .init(l0);
     errdefer w.deinit();
@@ -10642,7 +11059,17 @@ fn serializeToolCallsArray(l0: std.mem.Allocator, calls: []const CollectedCall) 
         try w.writer.writeAll(",\"type\":\"function\",\"function\":{\"name\":");
         try std.json.Stringify.encodeJsonString(tc.name, .{}, &w.writer);
         try w.writer.writeAll(",\"arguments\":");
-        try std.json.Stringify.encodeJsonString(tc.args.items, .{}, &w.writer);
+        if (extra_secrets.len > 0 or ext_mod.containsPotentialSecret(tc.args.items, extra_secrets)) {
+            if (ext_mod.containsPotentialSecret(tc.args.items, extra_secrets)) {
+                const red = try ext_mod.redactSecrets(l0, tc.args.items, extra_secrets);
+                defer l0.free(red);
+                try std.json.Stringify.encodeJsonString(red, .{}, &w.writer);
+            } else {
+                try std.json.Stringify.encodeJsonString(tc.args.items, .{}, &w.writer);
+            }
+        } else {
+            try std.json.Stringify.encodeJsonString(tc.args.items, .{}, &w.writer);
+        }
         try w.writer.writeAll("}}");
     }
     try w.writer.writeByte(']');
@@ -10668,6 +11095,7 @@ fn appendSerializedHistoryEntry(segments: *mem_mod.SegmentStore, l0: std.mem.All
             try w.writer.writeAll("null");
         }
         if (entry.tool_calls_json.len > 0) {
+            try validateToolCallsJsonArray(l0, entry.tool_calls_json);
             try w.writer.writeAll(",\"tool_calls\":");
             try w.writer.writeAll(entry.tool_calls_json);
         }
@@ -13313,6 +13741,69 @@ fn makeSendInputCommittedPayload(
     return w.toOwnedSlice();
 }
 
+fn makeSendInputNotStartedPayload(
+    alloc: std.mem.Allocator,
+    host_op_id: [32]u8,
+    target_id: []const u8,
+    content: []const u8,
+) ![]u8 {
+    var w: std.Io.Writer.Allocating = .init(alloc);
+    errdefer w.deinit();
+    try w.writer.print("{{\"read_only\":false,\"name\":\"send_input\",\"host_op_id\":\"{s}\",\"outcome\":\"not_started\",\"child_id\":", .{host_op_id[0..]});
+    try std.json.Stringify.encodeJsonString(target_id, .{}, &w.writer);
+    try w.writer.writeAll(",\"status\":\"not_started\",\"is_error\":true,\"content\":");
+    try std.json.Stringify.encodeJsonString(clampUtf8Bytes(content, 8192), .{}, &w.writer);
+    try w.writer.writeByte('}');
+    return w.toOwnedSlice();
+}
+
+fn makeToolDispatchedMetaPayload(
+    alloc: std.mem.Allocator,
+    name: []const u8,
+    host_op_id: [32]u8,
+    args_json: []const u8,
+) ![]u8 {
+    var args_sha: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(args_json, &args_sha, .{});
+    const sha_hex = std.fmt.bytesToHex(args_sha, .lower);
+    var w: std.Io.Writer.Allocating = .init(alloc);
+    errdefer w.deinit();
+    try w.writer.writeAll("{\"name\":");
+    try std.json.Stringify.encodeJsonString(name, .{}, &w.writer);
+    try w.writer.print(",\"host_op_id\":\"{s}\",\"args_sha256\":\"{s}\"}}", .{ host_op_id[0..], sha_hex[0..] });
+    return w.toOwnedSlice();
+}
+
+fn makeToolCommittedWithOpPayload(
+    alloc: std.mem.Allocator,
+    read_only: bool,
+    name: []const u8,
+    args_summary: []const u8,
+    host_op_id: [32]u8,
+    not_started: bool,
+    is_error: bool,
+    content: []const u8,
+) ![]u8 {
+    var w: std.Io.Writer.Allocating = .init(alloc);
+    errdefer w.deinit();
+    try w.writer.print("{{\"read_only\":{},\"name\":", .{read_only});
+    try std.json.Stringify.encodeJsonString(name, .{}, &w.writer);
+    if (!store.isZeroHostOpId(host_op_id)) {
+        try w.writer.print(",\"host_op_id\":\"{s}\"", .{host_op_id[0..]});
+    }
+    if (not_started) {
+        try w.writer.writeAll(",\"outcome\":\"not_started\"");
+    }
+    if (args_summary.len > 0) {
+        try w.writer.writeAll(",\"args_summary\":");
+        try std.json.Stringify.encodeJsonString(args_summary, .{}, &w.writer);
+    }
+    try w.writer.print(",\"is_error\":{},\"content\":", .{is_error});
+    try std.json.Stringify.encodeJsonString(clampUtf8Bytes(content, 8192), .{}, &w.writer);
+    try w.writer.writeByte('}');
+    return w.toOwnedSlice();
+}
+
 fn makeSubagentReportWalPayload(alloc: std.mem.Allocator, comp: *const ChildCompletion) ![]u8 {
     var w: std.Io.Writer.Allocating = .init(alloc);
     errdefer w.deinit();
@@ -13537,16 +14028,54 @@ const SAMPLE_UPDATED_9_SECTION_RAW: []const u8 =
 
 // ──────────────── MCP Runtime Lifecycle, Gating, Dispatch & WAL Helpers ────────────────
 
+fn mcpSearchWantsRefresh(alloc: std.mem.Allocator, args_json: []const u8) bool {
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, args_json, .{ .ignore_unknown_fields = true }) catch return false;
+    defer parsed.deinit();
+    if (parsed.value != .object) return false;
+    if (parsed.value.object.get("refresh")) |rv| {
+        if (rv == .bool and rv.bool) return true;
+    }
+    return false;
+}
+
+fn resolveCallEffect(self: *const Session, alloc: std.mem.Allocator, tool_name: []const u8, effective_args: []const u8) tools.Effect {
+    if (std.mem.eql(u8, tool_name, "mcp_search")) {
+        return if (mcpSearchWantsRefresh(alloc, effective_args))
+            .{ .exclusive = false, .required_perm = .workspace_write }
+        else
+            .{ .exclusive = false, .required_perm = .safe_read };
+    }
+    if (std.mem.eql(u8, tool_name, "mcp_call")) {
+        return .{ .exclusive = true, .required_perm = .danger };
+    }
+    if (std.mem.eql(u8, tool_name, "wait_agent")) {
+        return .{ .exclusive = false, .required_perm = .safe_read };
+    }
+    return self.reg.effectOfCall(.{
+        .call_id = "",
+        .name = tool_name,
+        .args_json = effective_args,
+    });
+}
+
+fn isSharedReadOnlyChild(self: *const Session) bool {
+    return self.lineage != null and self.cfg.effective_sandbox_mode == .read_only;
+}
+
 fn isPureReadOnlyCall(alloc: std.mem.Allocator, tool_name: []const u8, args_json: []const u8) bool {
     if (isPureReadOnlyBuiltin(tool_name)) return true;
-    if (std.mem.eql(u8, tool_name, "mcp_search")) {
+    if (std.mem.eql(u8, tool_name, "job")) {
         const parsed = std.json.parseFromSlice(std.json.Value, alloc, args_json, .{ .ignore_unknown_fields = true }) catch return false;
         defer parsed.deinit();
         if (parsed.value != .object) return false;
-        if (parsed.value.object.get("refresh")) |rv| {
-            if (rv == .bool and rv.bool) return false;
-        }
-        return true;
+        const av = parsed.value.object.get("action") orelse return false;
+        if (av != .string) return false;
+        return std.mem.eql(u8, av.string, "list") or
+            std.mem.eql(u8, av.string, "wait") or
+            std.mem.eql(u8, av.string, "tail");
+    }
+    if (std.mem.eql(u8, tool_name, "mcp_search")) {
+        return !mcpSearchWantsRefresh(alloc, args_json);
     }
     return false;
 }
@@ -13669,6 +14198,9 @@ fn findFingerprintById(list: []const McpServerFingerprint, id: []const u8) ?McpS
 }
 
 fn reloadSessionMcpDelta(self: *Session, alloc: std.mem.Allocator) ![]u8 {
+    if (self.parent_session != null or self.hasActiveTreeWork() or self.hasPendingInteraction()) {
+        return error.SessionBusy;
+    }
     const enabled = getMcpEnabled(self);
 
     var old_fps: std.ArrayList(McpServerFingerprint) = .empty;
@@ -13682,8 +14214,12 @@ fn reloadSessionMcpDelta(self: *Session, alloc: std.mem.Allocator) ![]u8 {
         new_fps.deinit(alloc);
     }
 
-    self.mcp_mutex.lockUncancelable(self.io);
+    if (!self.mcp_mutex.tryLock()) return error.SessionBusy;
     defer self.mcp_mutex.unlock(self.io);
+    if (self.parent_session != null or self.hasActiveTreeWork() or self.hasPendingInteraction()) {
+        return error.SessionBusy;
+    }
+    _ = self.mcp_config_epoch.fetchAdd(1, .acq_rel);
 
     if (self.mcp) |old_mgr| {
         for (old_mgr.registry.servers.items) |*s| {
@@ -14017,6 +14553,18 @@ fn validateMcpCallPreDispatch(self: *Session, alloc: std.mem.Allocator, args_jso
                 );
             },
         }
+        if (cached) |cm| {
+            if (cm.findTool(parsed.tool)) |tmeta| {
+                var arg_val = try ext_mod.validateMcpToolArguments(alloc, tmeta.input_schema_json, parsed.arguments_json, .{});
+                defer arg_val.deinit(alloc);
+                if (!arg_val.valid) {
+                    return try alloc.print(
+                        "[MALFORMED_TOOL_CALL tool=\"mcp_call\"] Invalid arguments for '{s}.{s}': {s}",
+                        .{ parsed.server, parsed.tool, arg_val.reason },
+                    );
+                }
+            }
+        }
     }
 
     if (self.wal == null or self.wal_health == .halted_corrupt) {
@@ -14029,9 +14577,61 @@ fn validateMcpCallPreDispatch(self: *Session, alloc: std.mem.Allocator, args_jso
     return null;
 }
 
+const PinnedMcpCall = struct {
+    args_json: []const u8,
+    server_id: []const u8,
+    tool_name: []const u8,
+    schema_hash: []const u8,
+    config_epoch: u64,
+    identity: ext_mod.McpServerIdentity,
+    consumed: bool = false,
+};
+
+fn validateMcpSearchPreDispatch(self: *Session, alloc: std.mem.Allocator, args_json: []const u8) !?[]u8 {
+    if (!mcpSearchWantsRefresh(alloc, args_json)) return null;
+    if (isSharedReadOnlyChild(self)) {
+        return try alloc.dupe(
+            u8,
+            "[POLICY_DENIED code=SHARED_READONLY] mcp_search(refresh=true) cold MCP discovery is disabled in shared_readonly child sessions; use cache-only mcp_search.",
+        );
+    }
+    if (self.wal == null or self.wal_health == .halted_corrupt) {
+        return try alloc.dupe(
+            u8,
+            "[POLICY_DENIED code=WAL_REQUIRED] mcp_search(refresh=true) requires an active healthy WAL (disabled under --no-save).",
+        );
+    }
+    return null;
+}
+
+fn snapshotMcpCallIdentity(self: *Session, l2: std.mem.Allocator, args_json: []const u8) !?PinnedMcpCall {
+    var parsed = (try parseMcpCallArgsAlloc(l2, args_json)) orelse return null;
+    defer parsed.deinit(l2);
+
+    const cfg_epoch = self.mcp_config_epoch.load(.acquire);
+    self.mcp_mutex.lockUncancelable(self.io);
+    defer self.mcp_mutex.unlock(self.io);
+
+    const mgr = self.mcp orelse return null;
+    const srv_id = try l2.dupe(u8, parsed.server);
+    const tool_n = try l2.dupe(u8, parsed.tool);
+    const sh = try l2.dupe(u8, parsed.schema_hash);
+    const id_snap = try mgr.snapshotServerIdentity(self.io, l2, parsed.server);
+    return .{
+        .args_json = args_json,
+        .server_id = srv_id,
+        .tool_name = tool_n,
+        .schema_hash = sh,
+        .config_epoch = cfg_epoch,
+        .identity = id_snap,
+    };
+}
+
 const ExternalDispatchCtx = struct {
     session: *Session,
     l2: std.mem.Allocator,
+    pinned_mutex: std.Io.Mutex = .init,
+    pinned_calls: []PinnedMcpCall = &.{},
     saw_schema_drift: bool = false,
     drift_server_id: []const u8 = "",
     saw_list_changed: bool = false,
@@ -14106,6 +14706,14 @@ fn executeMcpSearchTool(
 
     var refresh_errors: std.ArrayList([]const u8) = .empty;
     if (do_refresh) {
+        if (isSharedReadOnlyChild(self)) {
+            out.append("[POLICY_DENIED code=SHARED_READONLY] mcp_search(refresh=true) cold MCP discovery is disabled in shared_readonly child sessions; use cache-only mcp_search.");
+            return .{ .status = .completed, .is_error = true };
+        }
+        if (self.wal == null or self.wal_health == .halted_corrupt) {
+            out.append("[POLICY_DENIED code=WAL_REQUIRED] mcp_search(refresh=true) requires an active healthy WAL (disabled under --no-save).");
+            return .{ .status = .completed, .is_error = true };
+        }
         if (server_filter) |sid| {
             var rres = mgr.refreshServerManifest(self.io, l2, sid, &self.interrupted) catch |err| {
                 const msg = try l2.print("[MCP_REFRESH_FAILED] Failed to refresh MCP server '{s}': {s}", .{ sid, @errorName(err) });
@@ -14189,6 +14797,39 @@ fn executeMcpCallTool(
     };
     defer parsed.deinit(l2);
 
+    var pinned_opt: ?PinnedMcpCall = null;
+    {
+        ctx.pinned_mutex.lockUncancelable(self.io);
+        defer ctx.pinned_mutex.unlock(self.io);
+        for (ctx.pinned_calls) |*pc| {
+            if (!pc.consumed and pc.args_json.ptr == args_json.ptr and pc.args_json.len == args_json.len) {
+                pc.consumed = true;
+                pinned_opt = pc.*;
+                break;
+            }
+        }
+        if (pinned_opt == null) {
+            for (ctx.pinned_calls) |*pc| {
+                if (!pc.consumed and std.mem.eql(u8, pc.args_json, args_json)) {
+                    pc.consumed = true;
+                    pinned_opt = pc.*;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (!getMcpEnabled(self)) {
+        out.append("[MCP_DISABLED] MCP is disabled (set mcp.enabled=true in trusted global config).");
+        return .{ .status = .completed, .is_error = true };
+    }
+    if (pinned_opt) |pinned| {
+        if (pinned.config_epoch != self.mcp_config_epoch.load(.acquire)) {
+            out.append("[MCP_CONFIG_CHANGED] MCP configuration changed since approval; invocation refused before dispatch.");
+            return .{ .status = .completed, .is_error = true };
+        }
+    }
+
     self.mcp_mutex.lockUncancelable(self.io);
     defer {
         updateMcpStatusSnapshotLocked(self, getMcpEnabled(self));
@@ -14199,16 +14840,38 @@ fn executeMcpCallTool(
         out.append("[MCP_UNAVAILABLE] Trusted MCP registry unavailable.");
         return .{ .status = .completed, .is_error = true };
     };
+    const srv_cfg = mgr.registry.findServer(parsed.server) orelse {
+        const msg = try l2.print("[MCP_SERVER_NOT_FOUND] MCP server '{s}' is not registered in trusted mcp.json.", .{parsed.server});
+        out.append(msg);
+        return .{ .status = .completed, .is_error = true };
+    };
+    if (!srv_cfg.enabled) {
+        const msg = try l2.print("[MCP_SERVER_DISABLED] MCP server '{s}' is disabled in trusted mcp.json.", .{parsed.server});
+        out.append(msg);
+        return .{ .status = .completed, .is_error = true };
+    }
 
-    var call_res = try mgr.callTool(
-        self.io,
-        l2,
-        parsed.server,
-        parsed.tool,
-        parsed.arguments_json,
-        parsed.schema_hash,
-        &self.interrupted,
-    );
+    var call_res = if (pinned_opt) |*pinned|
+        try mgr.callToolVerified(
+            self.io,
+            l2,
+            parsed.server,
+            parsed.tool,
+            parsed.arguments_json,
+            parsed.schema_hash,
+            &pinned.identity,
+            &self.interrupted,
+        )
+    else
+        try mgr.callTool(
+            self.io,
+            l2,
+            parsed.server,
+            parsed.tool,
+            parsed.arguments_json,
+            parsed.schema_hash,
+            &self.interrupted,
+        );
     defer call_res.deinit(l2);
 
     if (call_res.schema_mismatch) {
@@ -14280,12 +14943,16 @@ fn makeOutcomeUnknownPayload(
     alloc: std.mem.Allocator,
     name: []const u8,
     args_summary: []const u8,
+    host_op_id: [32]u8,
     content: []const u8,
 ) ![]u8 {
     var w: std.Io.Writer.Allocating = .init(alloc);
     errdefer w.deinit();
     try w.writer.writeAll("{\"outcome\":\"unknown\",\"read_only\":false,\"name\":");
     try std.json.Stringify.encodeJsonString(name, .{}, &w.writer);
+    if (!store.isZeroHostOpId(host_op_id)) {
+        try w.writer.print(",\"host_op_id\":\"{s}\"", .{host_op_id[0..]});
+    }
     if (args_summary.len > 0) {
         try w.writer.writeAll(",\"args_summary\":");
         try std.json.Stringify.encodeJsonString(args_summary, .{}, &w.writer);
@@ -14296,8 +14963,15 @@ fn makeOutcomeUnknownPayload(
     return w.toOwnedSlice();
 }
 
-fn recordLiveUnknownCall(self: *Session, turn_id: u64, step_idx: u32, call_id: []const u8) !void {
+fn recordLiveUnknownCall(
+    self: *Session,
+    turn_id: u64,
+    step_idx: u32,
+    call_id: []const u8,
+    host_op_id: [32]u8,
+) !void {
     const l0 = self.allocs.l0;
+    const has_explicit_op = !store.isZeroHostOpId(host_op_id);
     {
         self.history_mutex.lockUncancelable(self.io);
         defer self.history_mutex.unlock(self.io);
@@ -14311,21 +14985,27 @@ fn recordLiveUnknownCall(self: *Session, turn_id: u64, step_idx: u32, call_id: [
         if (!exists) {
             try self.unknown_calls.append(l0, try l0.dupe(u8, call_id));
         }
-    }
-    var meta_exists = false;
-    for (self.unknown_meta.items) |m| {
-        if (m.branch_generation == self.branch_generation and std.mem.eql(u8, m.call_id, call_id)) {
-            meta_exists = true;
-            break;
+        var meta_exists = false;
+        for (self.unknown_meta.items) |m| {
+            if (has_explicit_op) {
+                if (std.mem.eql(u8, &m.host_op_id, &host_op_id)) {
+                    meta_exists = true;
+                    break;
+                }
+            } else if (m.branch_generation == self.branch_generation and std.mem.eql(u8, m.call_id, call_id)) {
+                meta_exists = true;
+                break;
+            }
         }
-    }
-    if (!meta_exists) {
-        try self.unknown_meta.append(l0, .{
-            .branch_generation = self.branch_generation,
-            .turn_id = turn_id,
-            .step_idx = step_idx,
-            .call_id = try l0.dupe(u8, call_id),
-        });
+        if (!meta_exists) {
+            try self.unknown_meta.append(l0, .{
+                .branch_generation = self.branch_generation,
+                .turn_id = turn_id,
+                .step_idx = step_idx,
+                .call_id = try l0.dupe(u8, call_id),
+                .host_op_id = host_op_id,
+            });
+        }
     }
     if (self.lineage) |lin| {
         if (self.parent_session) |parent| {
@@ -14343,7 +15023,9 @@ fn recordLiveUnknownCall(self: *Session, turn_id: u64, step_idx: u32, call_id: [
             if (shared_ws) {
                 var already = false;
                 for (parent.child_workspace_unknown_calls.items) |wu| {
-                    if (std.mem.eql(u8, wu.child_session_id, lin.session_id) and std.mem.eql(u8, wu.call_id, call_id)) {
+                    if (std.mem.eql(u8, wu.child_session_id, lin.session_id) and
+                        (if (has_explicit_op) std.mem.eql(u8, &wu.host_op_id, &host_op_id) else std.mem.eql(u8, wu.call_id, call_id)))
+                    {
                         already = true;
                         break;
                     }
@@ -14359,6 +15041,7 @@ fn recordLiveUnknownCall(self: *Session, turn_id: u64, step_idx: u32, call_id: [
                         .child_session_id = cid_d,
                         .call_id = call_d,
                         .wal_path = wp_d,
+                        .host_op_id = host_op_id,
                         .branch_generation = self.branch_generation,
                         .turn_id = turn_id,
                         .step_idx = step_idx,
@@ -14615,7 +15298,9 @@ fn appendWorkspaceUnknownCallsToListRecursive(
             for (cr.child_unknown_meta) |um| {
                 var dup = false;
                 for (list.items) |wu| {
-                    if (std.mem.eql(u8, wu.child_session_id, cr.child_id) and std.mem.eql(u8, wu.call_id, um.call_id)) {
+                    if (std.mem.eql(u8, wu.child_session_id, cr.child_id) and
+                        (if (!store.isZeroHostOpId(um.host_op_id)) std.mem.eql(u8, &wu.host_op_id, &um.host_op_id) else std.mem.eql(u8, wu.call_id, um.call_id)))
+                    {
                         dup = true;
                         break;
                     }
@@ -14631,6 +15316,7 @@ fn appendWorkspaceUnknownCallsToListRecursive(
                         .child_session_id = w_cid,
                         .call_id = w_call,
                         .wal_path = w_path,
+                        .host_op_id = um.host_op_id,
                         .branch_generation = um.branch_generation,
                         .turn_id = um.turn_id,
                         .step_idx = um.step_idx,
@@ -14797,7 +15483,7 @@ fn preparePrePublicationTreeRecovery(
     const l0 = self.allocs.l0;
     if (tree.parent.health == .halted_corrupt) return error.WalCorrupt;
 
-    var staged = try stageWalHydrationFromRecords(self, tree.parent.records, tree.parent.unknown_meta);
+    var staged = try stageWalHydrationFromRecordsWithBlobs(self, tree.parent.records, tree.parent.unknown_meta, blobs);
     errdefer staged.deinit(l0);
 
     if (tree.parent.summary.last_seq + 1 > dest_wal.next_seq) {
@@ -14840,7 +15526,7 @@ fn preparePrePublicationTreeRecovery(
     if (active_tree.parent.health == .halted_corrupt) return error.WalCorrupt;
 
     if (any_parent_backfill) {
-        const next_staged = try stageWalHydrationFromRecords(self, active_tree.parent.records, active_tree.parent.unknown_meta);
+        const next_staged = try stageWalHydrationFromRecordsWithBlobs(self, active_tree.parent.records, active_tree.parent.unknown_meta, blobs);
         staged.deinit(l0);
         staged = next_staged;
         if (staged.last_seq + 1 > dest_wal.next_seq) {
@@ -15064,17 +15750,24 @@ fn findChildWalPathInTree(children: []const store.ChildWalRecoveryReport, csid: 
     return null;
 }
 
-fn reconcileChildUnknownCallImpl(
+fn reconcileChildUnknownCallWithOpIdImpl(
     self: *Session,
     child_session_id_opt: ?[]const u8,
+    host_op_id_opt: ?[32]u8,
     call_id: []const u8,
     resolution_note: []const u8,
 ) anyerror!bool {
     const l0 = self.allocs.l0;
+    const explicit_op: ?[32]u8 = if (host_op_id_opt) |hop|
+        (if (!store.isZeroHostOpId(hop)) hop else null)
+    else
+        null;
 
     var found_match = false;
     var match_cid: []u8 = &.{};
     var match_wal: []u8 = &.{};
+    var match_call_id: []u8 = &.{};
+    var match_hop: [32]u8 = explicit_op orelse @splat('0');
     var match_bg: u32 = 0;
     var match_turn: u64 = 1;
     var match_step: u32 = 0;
@@ -15082,26 +15775,42 @@ fn reconcileChildUnknownCallImpl(
     {
         self.mailbox_mutex.lockUncancelable(self.io);
         defer self.mailbox_mutex.unlock(self.io);
+        var match_count: usize = 0;
+        var picked: ?ChildWorkspaceUnknown = null;
         for (self.child_workspace_unknown_calls.items) |wu| {
             if (child_session_id_opt) |csid| {
                 if (csid.len > 0 and !std.mem.eql(u8, wu.child_session_id, csid)) continue;
             }
-            if (std.mem.eql(u8, wu.call_id, call_id)) {
-                found_match = true;
-                match_cid = try l0.dupe(u8, wu.child_session_id);
-                errdefer l0.free(match_cid);
-                match_wal = try l0.dupe(u8, wu.wal_path);
-                match_bg = wu.branch_generation;
-                match_turn = wu.turn_id;
-                match_step = wu.step_idx;
-                break;
+            const is_match = if (explicit_op) |hop|
+                (std.mem.eql(u8, &wu.host_op_id, &hop) and (call_id.len == 0 or std.mem.eql(u8, wu.call_id, call_id)))
+            else
+                std.mem.eql(u8, wu.call_id, call_id);
+            if (is_match) {
+                match_count += 1;
+                if (explicit_op == null and match_count > 1) return error.AmbiguousReconciliation;
+                if (picked == null) picked = wu;
             }
+        }
+        if (picked) |wu| {
+            found_match = true;
+            match_cid = try l0.dupe(u8, wu.child_session_id);
+            errdefer l0.free(match_cid);
+            match_wal = try l0.dupe(u8, wu.wal_path);
+            errdefer l0.free(match_wal);
+            match_call_id = try l0.dupe(u8, wu.call_id);
+            match_hop = wu.host_op_id;
+            match_bg = wu.branch_generation;
+            match_turn = wu.turn_id;
+            match_step = wu.step_idx;
         }
     }
     defer {
         if (match_cid.len > 0) l0.free(match_cid);
         if (match_wal.len > 0) l0.free(match_wal);
+        if (match_call_id.len > 0) l0.free(match_call_id);
     }
+
+    const eff_call_id: []const u8 = if (match_call_id.len > 0) match_call_id else call_id;
 
     if (!found_match) {
         if (child_session_id_opt) |csid| {
@@ -15112,7 +15821,7 @@ fn reconcileChildUnknownCallImpl(
                     var child_still_has = true;
                     {
                         defer self.releaseTreeSessionLease(entry);
-                        live_ok = try entry.session.reconcileUnknownCall(call_id, resolution_note);
+                        live_ok = try entry.session.reconcileUnknownCallWithOpId(host_op_id_opt, call_id, resolution_note);
                         child_still_has = entry.session.hasUnknownCalls();
                     }
                     if (!live_ok) return false;
@@ -15217,9 +15926,12 @@ fn reconcileChildUnknownCallImpl(
     if (found_match) {
         if (self.acquireTreeSessionLease(match_cid)) |entry| {
             defer self.releaseTreeSessionLease(entry);
-            live_reconciled = try entry.session.reconcileUnknownCall(call_id, resolution_note);
+            live_reconciled = try entry.session.reconcileUnknownCallWithOpId(host_op_id_opt, eff_call_id, resolution_note);
         }
     }
+    var resolved_call_id_dup: []u8 = &.{};
+    defer if (resolved_call_id_dup.len > 0) l0.free(resolved_call_id_dup);
+    var resolved_hop: [32]u8 = match_hop;
     if (!live_reconciled and match_wal.len > 0) {
         const lock_path = try l0.print("{s}.lock", .{match_wal});
         defer l0.free(lock_path);
@@ -15231,31 +15943,49 @@ fn reconcileChildUnknownCallImpl(
         defer c_replay.deinit(l0);
         if (c_replay.health == .halted_corrupt) return error.WalCorrupt;
 
-        var found_in_wal = found_match;
         var eff_bg = match_bg;
         var eff_turn = match_turn;
         var eff_step = match_step;
-        for (c_replay.summary.unknown_calls) |uc| {
-            if (std.mem.eql(u8, uc, call_id)) {
-                found_in_wal = true;
-                break;
-            }
-        }
-        if (!found_in_wal) return false;
+        var eff_call_wal: []const u8 = eff_call_id;
 
-        for (c_replay.unknown_meta) |um| {
-            if (std.mem.eql(u8, um.call_id, call_id)) {
+        switch (store.matchPendingDispatch(c_replay.unknown_meta, explicit_op, eff_call_id)) {
+            .ambiguous => return error.AmbiguousReconciliation,
+            .matched => |midx| {
+                const um = c_replay.unknown_meta[midx];
                 eff_bg = um.branch_generation;
                 eff_turn = um.turn_id;
                 eff_step = um.step_idx;
-                break;
-            }
+                resolved_hop = um.host_op_id;
+                resolved_call_id_dup = try l0.dupe(u8, um.call_id);
+                eff_call_wal = resolved_call_id_dup;
+            },
+            .not_found => {
+                var found_legacy = false;
+                if (explicit_op == null) {
+                    for (c_replay.summary.unknown_calls) |uc| {
+                        if (std.mem.eql(u8, uc, eff_call_id)) {
+                            found_legacy = true;
+                            break;
+                        }
+                    }
+                }
+                if (!found_legacy and !found_match) return false;
+            },
         }
-        offline_remaining_unknowns = if (c_replay.summary.unknown_calls.len > 0) c_replay.summary.unknown_calls.len - 1 else 0;
+        offline_remaining_unknowns = if (c_replay.unknown_meta.len > 0)
+            c_replay.unknown_meta.len - 1
+        else if (c_replay.summary.unknown_calls.len > 0)
+            c_replay.summary.unknown_calls.len - 1
+        else
+            0;
 
         var payload_w: std.Io.Writer.Allocating = .init(l0);
         defer payload_w.deinit();
-        try payload_w.writer.writeAll("{\"reconciled\":true,\"note\":");
+        try payload_w.writer.writeAll("{\"reconciled\":true");
+        if (!store.isZeroHostOpId(resolved_hop)) {
+            try payload_w.writer.print(",\"host_op_id\":\"{s}\"", .{&resolved_hop});
+        }
+        try payload_w.writer.writeAll(",\"note\":");
         try std.json.Stringify.encodeJsonString(resolution_note, .{}, &payload_w.writer);
         try payload_w.writer.writeByte('}');
 
@@ -15263,13 +15993,15 @@ fn reconcileChildUnknownCallImpl(
         defer cw.deinit(self.io);
         cw.next_seq = c_replay.summary.last_seq + 1;
         _ = try cw.appendBatchFsync(self.io, l0, &.{.{
+            .schema_ver = 2,
             .seq = 0,
             .branch_generation = eff_bg,
             .kind = .tool_committed,
             .turn_id = eff_turn,
             .step_idx = eff_step,
             .attempt_id = 0,
-            .call_id = call_id,
+            .call_id = eff_call_wal,
+            .host_op_id = resolved_hop,
             .payload_json = payload_w.written(),
         }});
         offline_reconciled = true;
@@ -15301,7 +16033,13 @@ fn reconcileChildUnknownCallImpl(
         var wi: usize = 0;
         while (wi < self.child_workspace_unknown_calls.items.len) {
             const wu = self.child_workspace_unknown_calls.items[wi];
-            if (std.mem.eql(u8, wu.child_session_id, match_cid) and std.mem.eql(u8, wu.call_id, call_id)) {
+            const id_matches = if (explicit_op) |hop|
+                std.mem.eql(u8, &wu.host_op_id, &hop)
+            else if (!store.isZeroHostOpId(resolved_hop))
+                std.mem.eql(u8, &wu.host_op_id, &resolved_hop)
+            else
+                std.mem.eql(u8, wu.call_id, if (resolved_call_id_dup.len > 0) resolved_call_id_dup else eff_call_id);
+            if (std.mem.eql(u8, wu.child_session_id, match_cid) and id_matches) {
                 var removed = self.child_workspace_unknown_calls.orderedRemove(wi);
                 removed.deinit(l0);
             } else {
@@ -16928,7 +17666,7 @@ test "permission_mode x sandbox.enforcement matrix, fail-closed SandboxUnavailab
         try std.testing.expect(p == .decision);
         try std.testing.expectEqual(PermissionOutcome.escalate, p.decision.outcome);
         try std.testing.expect(p.decision.fallback_unsandboxed_on_approve);
-        const grant = buildExecutionGrant(sess, "call_fallback", p.decision);
+        const grant = buildExecutionGrant(sess, generateHostOpIdHex(io), "call_fallback", "{\"command\":\"echo hi\"}", p.decision);
         try std.testing.expectEqual(tools.SandboxEnforcement.off, grant.enforcement);
         try std.testing.expect(grant.matches("call_fallback", "echo hi"));
         try std.testing.expect(!grant.matches("call_other", "echo hi"));
@@ -18890,11 +19628,37 @@ test "one-shot ExecutionGrant isolation: escalated bash never widens session or 
         .{ .index = 1, .id = "call_locked", .name = "bash", .args = buf1 },
     };
 
+    const EscalationResponder = struct {
+        fn run(s: *Session, alloc: std.mem.Allocator, out_ok: *bool) void {
+            var aid1: u64 = 0;
+            var tries: usize = 0;
+            while (tries < 500) : (tries += 1) {
+                if (s.getPendingApprovalSnapshot(alloc) catch null) |snap_val| {
+                    var snap = snap_val;
+                    defer snap.deinit(alloc);
+                    if (!snap.is_escalation) return;
+                    aid1 = snap.approval_id;
+                    break;
+                }
+                s.io.sleep(.fromMilliseconds(2), .awake) catch return;
+            }
+            if (aid1 == 0) return;
+            // D-1: escalated allow_session MUST be rejected server-side while keeping pending intact!
+            const sess_res = s.resolveApproval(aid1, .approved_session, "");
+            if (sess_res != error.InvalidDecision) return;
+            // Pending approval still intact -> allow_once succeeds!
+            const once_res = s.resolveApproval(aid1, .approved_once, "") catch return;
+            out_ok.* = once_res;
+        }
+    };
+
+    var esc_ok = false;
     var group: std.Io.Group = .init;
-    try group.concurrent(io, testApproveNextPending, .{ sess, .approved_session });
+    try group.concurrent(io, EscalationResponder.run, .{ sess, gpa, &esc_ok });
     var emitted_done = false;
     const outcome = try executeToolBatch(sess, l2, 1, 0, 1, "{}", &calls, &emitted_done);
     try group.await(io);
+    try std.testing.expect(esc_ok);
 
     try std.testing.expect(!outcome.step_outcomes[0].is_error);
     try std.testing.expect(outcome.step_outcomes[1].is_error);
@@ -18902,6 +19666,18 @@ test "one-shot ExecutionGrant isolation: escalated bash never widens session or 
     defer gpa.free(ok_data);
     try std.testing.expectEqualStrings("ONE_SHOT", ok_data);
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, a_leak, .{}));
+
+    // Second identical escalated call MUST re-prompt (proving allow_session neither executed nor cached)
+    try tmp.dir.deleteFile(io, "outside_a/ok.txt");
+    var re_calls = [_]CollectedCall{
+        .{ .index = 0, .id = "call_grant_2", .name = "bash", .args = buf0 },
+    };
+    var g2: std.Io.Group = .init;
+    try g2.concurrent(io, testApproveNextPending, .{ sess, .approved_once });
+    var emitted_done2 = false;
+    const outcome2 = try executeToolBatch(sess, l2, 2, 0, 1, "{}", &re_calls, &emitted_done2);
+    try g2.await(io);
+    try std.testing.expect(!outcome2.step_outcomes[0].is_error);
 
     // Session config & session_allowed_tools MUST remain completely untouched!
     try std.testing.expectEqual(ext_mod.SandboxMode.workspace_write, ext.config.sandbox);
@@ -23929,4 +24705,358 @@ test "BUG-04: restore read enforces inclusive 8 MiB boundary and distinguishes S
     var expected_sha: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(over_buf, &expected_sha, .{});
     try std.testing.expectError(error.SnapshotFileTooLarge, writeFileAtomicSync(io, gpa, ws, "over_8m.txt", "new", expected_sha));
+}
+
+test "D-1: pending approval snapshot tracks real args_sha256, redacts secrets in reason, and blocks escalated allow_session" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const ws = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(ws);
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, ws, .{ .permission_mode = .ask });
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const sess = try Session.create(&allocs, io, .{
+        .api_key = "sk-test-secret-987654321",
+        .interactive_mode = true,
+    }, &ext, &reg);
+    defer sess.deinit();
+
+    const args = "{\"path\":\"/tmp/outside_d1\"}";
+    var expected_sha: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(args, &expected_sha, .{});
+
+    const Responder = struct {
+        fn run(s: *Session, alloc: std.mem.Allocator, exp_sha: [32]u8, out_ok: *bool) void {
+            var tries: usize = 0;
+            while (tries < 500) : (tries += 1) {
+                if (s.getPendingApprovalSnapshot(alloc) catch null) |snap_v| {
+                    var snap = snap_v;
+                    defer snap.deinit(alloc);
+                    if (!snap.is_escalation) return;
+                    if (!std.mem.eql(u8, &snap.args_sha256, &exp_sha)) return;
+                    if (std.mem.indexOf(u8, snap.reason, "sk-test-secret") != null) return;
+                    if (std.mem.indexOf(u8, snap.reason, ext_mod.redacted_marker) == null) return;
+                    if (s.resolveApproval(snap.approval_id, .approved_session, "") != error.InvalidDecision) return;
+                    out_ok.* = s.resolveApproval(snap.approval_id, .approved_once, "") catch return;
+                    return;
+                }
+                s.io.sleep(.fromMilliseconds(2), .awake) catch return;
+            }
+        }
+    };
+
+    var ok = false;
+    var g: std.Io.Group = .init;
+    try g.concurrent(io, Responder.run, .{ sess, gpa, expected_sha, &ok });
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const res = try awaitInteractiveApproval(sess, arena.allocator(), "write", args, true, "secret sk-test-secret-987654321");
+    try g.await(io);
+    try std.testing.expect(ok);
+    try std.testing.expect(res.allowed);
+}
+
+test "D-2: >8KB tool_calls_json uses BlobStore PayloadRef losslessly with secret redaction, rejects truncated WAL JSON, and disambiguates duplicate call_ids by host_op_id" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const sdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "d2" });
+    defer gpa.free(sdir);
+    const bdir = try std.fs.path.join(gpa, &.{ sdir, "blobs" });
+    defer gpa.free(bdir);
+    try std.Io.Dir.cwd().createDirPath(io, bdir);
+    const wal_path = try std.fs.path.join(gpa, &.{ sdir, "d2.wal" });
+    defer gpa.free(wal_path);
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, sdir, .{});
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const pad = try gpa.alloc(u8, 9000);
+    defer gpa.free(pad);
+    @memset(pad, 'x');
+    const tc_big = try gpa.print(
+        "[{{\"id\":\"call_big\",\"type\":\"function\",\"function\":{{\"name\":\"read\",\"arguments\":\"{{\\\"path\\\":\\\"{s}\\\",\\\"tok\\\":\\\"sk-d2-secret-123456\\\"}}\"}}}}]",
+        .{pad},
+    );
+    defer gpa.free(tc_big);
+
+    const op1 = generateHostOpIdHex(io);
+    const op2 = generateHostOpIdHex(io);
+
+    {
+        const sess = try Session.create(&allocs, io, .{
+            .wal_path = wal_path,
+            .blob_dir = bdir,
+            .api_key = "sk-d2-secret-123456",
+        }, &ext, &reg);
+        defer sess.deinit();
+
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const l2 = arena.allocator();
+
+        var arg_buf: std.ArrayList(u8) = .empty;
+        try arg_buf.appendSlice(l2, try l2.print("{{\"path\":\"{s}\",\"tok\":\"sk-d2-secret-123456\"}}", .{pad}));
+        const cc = [_]CollectedCall{.{ .index = 0, .id = "call_big", .name = "read", .args = arg_buf }};
+        const sec = [_][]const u8{"sk-d2-secret-123456"};
+        const redacted_tc = try serializeToolCallsArrayRedacted(gpa, &cc, &sec);
+        defer gpa.free(redacted_tc);
+        try std.testing.expect(std.mem.indexOf(u8, redacted_tc, "sk-d2-secret") == null);
+
+        const asst_payload = try makeStepAssistantPayloadForSession(sess, l2, "", redacted_tc);
+        try std.testing.expect(std.mem.indexOf(u8, asst_payload, "\"tool_calls_ref\":") != null);
+        try std.testing.expect(std.mem.indexOf(u8, asst_payload, "\"tool_calls_json\":") == null);
+
+        _ = try sess.wal.?.appendBatchFsync(io, gpa, &.{
+            .{ .schema_ver = 2, .seq = 0, .branch_generation = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"big\"}" },
+            .{ .schema_ver = 2, .seq = 0, .branch_generation = 0, .kind = .step_assistant, .turn_id = 1, .step_idx = 0, .payload_json = asst_payload },
+            .{ .schema_ver = 2, .seq = 0, .branch_generation = 0, .kind = .tool_committed, .turn_id = 1, .step_idx = 0, .call_id = "call_big", .payload_json = "{\"read_only\":true,\"name\":\"read\",\"is_error\":false,\"content\":\"ok\"}" },
+            .{ .schema_ver = 2, .seq = 0, .branch_generation = 0, .kind = .tool_dispatched, .turn_id = 1, .step_idx = 1, .call_id = "call_dup_op", .host_op_id = op1, .payload_json = "{}" },
+            .{ .schema_ver = 2, .seq = 0, .branch_generation = 0, .kind = .tool_dispatched, .turn_id = 1, .step_idx = 2, .call_id = "call_dup_op", .host_op_id = op2, .payload_json = "{}" },
+        });
+    }
+
+    // Resume hydrates full >8KB tool_calls from BlobStore, rejects ambiguous call-only reconcile, and reconciles op1 cleanly
+    {
+        const sess2 = try Session.resumeFromLog(&allocs, io, wal_path, &ext, &reg);
+        defer sess2.deinit();
+
+        try std.testing.expect(sess2.history.items.len >= 2);
+        try std.testing.expect(sess2.history.items[1].tool_calls_json.len > 9000);
+        try std.testing.expect(std.mem.indexOf(u8, sess2.history.items[1].tool_calls_json, "sk-d2-secret") == null);
+        try std.testing.expectError(error.AmbiguousReconciliation, sess2.reconcileUnknownCall("call_dup_op", "ambig"));
+
+        try std.testing.expect(try sess2.reconcileUnknownCallWithOpId(op1, "call_dup_op", "op1 verified"));
+        try std.testing.expect(sess2.hasUnknownCalls());
+        try std.testing.expect(try sess2.reconcileUnknownCallWithOpId(op2, "call_dup_op", "op2 verified"));
+        try std.testing.expect(!sess2.hasUnknownCalls());
+    }
+
+    // Truncated invalid tool_calls_json in WAL must fail closed with WalCorrupt
+    const bad_wal = try std.fs.path.join(gpa, &.{ sdir, "bad_tc.wal" });
+    defer gpa.free(bad_wal);
+    {
+        var bw = try store.WalWriter.openExclusive(io, bad_wal);
+        defer bw.deinit(io);
+        _ = try bw.appendBatchFsync(io, gpa, &.{
+            .{ .seq = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"bad\"}" },
+            .{ .seq = 0, .kind = .step_assistant, .turn_id = 1, .step_idx = 0, .payload_json = "{\"content\":\"\",\"tool_calls_json\":\"[{\\\"id\\\":\\\"trunc\"}" },
+        });
+    }
+    try std.testing.expectError(error.WalCorrupt, Session.resumeFromLog(&allocs, io, bad_wal, &ext, &reg));
+}
+
+test "D-3: ext/reload and mcp.* config mutations reject active tree work or pending approval, and config epoch drift aborts pre-dispatch" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const ws = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(ws);
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, ws, .{});
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const sess = try Session.create(&allocs, io, .{}, &ext, &reg);
+    defer sess.deinit();
+
+    // Pending approval blocks reloadSkills and mcp.enabled mutation
+    sess.interact_mutex.lockUncancelable(io);
+    sess.pending_approval_id = 77;
+    sess.interact_mutex.unlock(io);
+    try std.testing.expectError(error.SessionBusy, sess.reloadSkills(gpa));
+    try std.testing.expectError(error.SessionBusy, sess.setConfigKey("mcp.enabled", "true", false));
+    sess.interact_mutex.lockUncancelable(io);
+    sess.pending_approval_id = null;
+    sess.interact_mutex.unlock(io);
+
+    // Active child work blocks reloadSkills and mcp.enabled mutation
+    sess.mailbox_mutex.lockUncancelable(io);
+    try sess.children.append(gpa, .{
+        .child_session_id = try gpa.dupe(u8, "sub_d3"),
+        .parent_session_id = try gpa.dupe(u8, sess.sessionId()),
+        .role = try gpa.dupe(u8, "explore"),
+        .objective = try gpa.dupe(u8, "x"),
+        .host_op_id = generateHostOpIdHex(io),
+        .isolation = .shared_readonly,
+        .status = .running,
+    });
+    sess.mailbox_mutex.unlock(io);
+    try std.testing.expectError(error.SessionBusy, sess.reloadSkills(gpa));
+    try std.testing.expectError(error.SessionBusy, sess.setConfigKey("mcp.enabled", "true", false));
+    sess.mailbox_mutex.lockUncancelable(io);
+    sess.children.items[0].status = .completed;
+    sess.mailbox_mutex.unlock(io);
+
+    // Pinned MCP call identity rejects config epoch drift before dispatch
+    var cfg_pinned = [_]PinnedMcpCall{.{
+        .args_json = "{\"server\":\"s\",\"tool\":\"t\",\"schema_hash\":\"00\"}",
+        .server_id = "s",
+        .tool_name = "t",
+        .schema_hash = "00",
+        .config_epoch = 0,
+        .identity = .{
+            .cache_key = undefined,
+            .command = &.{},
+            .resolved_command = &.{},
+            .identity_hash = @splat(0),
+        },
+    }};
+    try sess.setConfigKey("mcp.enabled", "true", false);
+    var dctx: ExternalDispatchCtx = .{
+        .session = sess,
+        .l2 = gpa,
+        .pinned_calls = &cfg_pinned,
+    };
+    var b_out = mem_mod.BoundedOutput.init();
+    const res = try executeMcpCallTool(&dctx, cfg_pinned[0].args_json, &b_out);
+    try std.testing.expect(res.is_error);
+    try std.testing.expect(!res.outcome_unknown);
+    try std.testing.expect(std.mem.indexOf(u8, b_out.head_buf[0..b_out.head_len], "MCP_CONFIG_CHANGED") != null);
+}
+
+test "D-4: mcp_search(refresh=true) gates --no-save and shared_readonly children while preserving cache search, and fences deferred send_input after outcome_unknown" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const sdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "d4" });
+    defer gpa.free(sdir);
+    try std.Io.Dir.cwd().createDirPath(io, sdir);
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, sdir, .{ .permission_mode = .full_access });
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    // 1. --no-save session rejects mcp_search(refresh=true) before dispatch while allowing cache-only mcp_search
+    const no_save = try Session.create(&allocs, io, .{ .wal_path = "" }, &ext, &reg);
+    defer no_save.deinit();
+    const rej_nosave = (try validateMcpSearchPreDispatch(no_save, gpa, "{\"query\":\"x\",\"refresh\":true}")).?;
+    defer gpa.free(rej_nosave);
+    try std.testing.expect(std.mem.indexOf(u8, rej_nosave, "WAL_REQUIRED") != null);
+    try std.testing.expect((try validateMcpSearchPreDispatch(no_save, gpa, "{\"query\":\"x\"}")) == null);
+
+    // 2. shared_readonly child rejects mcp_search(refresh=true) even when WAL is present
+    const child_wal = try std.fs.path.join(gpa, &.{ sdir, "child_d4.wal" });
+    defer gpa.free(child_wal);
+    const ro_child = try Session.create(&allocs, io, .{
+        .wal_path = child_wal,
+        .effective_sandbox_mode = .read_only,
+        .lineage = .{
+            .session_id = "sub_d4_ro",
+            .parent_session_id = "root",
+            .root_session_id = "root",
+            .depth = 1,
+            .role = "explore",
+        },
+    }, &ext, &reg);
+    defer ro_child.deinit();
+    const rej_ro = (try validateMcpSearchPreDispatch(ro_child, gpa, "{\"query\":\"x\",\"refresh\":true}")).?;
+    defer gpa.free(rej_ro);
+    try std.testing.expect(std.mem.indexOf(u8, rej_ro, "SHARED_READONLY") != null);
+    try std.testing.expect((try validateMcpSearchPreDispatch(ro_child, gpa, "{\"query\":\"x\",\"refresh\":false}")) == null);
+    try std.testing.expectEqual(tools.Effect{ .exclusive = false, .required_perm = .workspace_write }, resolveCallEffect(ro_child, gpa, "mcp_search", "{\"refresh\":true}"));
+    try std.testing.expectEqual(tools.Effect{ .exclusive = false, .required_perm = .safe_read }, resolveCallEffect(ro_child, gpa, "mcp_search", "{\"refresh\":false}"));
+
+    // 3. Mixed batch [mcp_call(crasher -> outcome_unknown), write, send_input]:
+    //    both downstream write AND deferred send_input must be fenced (not_started in WAL, never executed!)
+    const py = try agentTestFindPython3Alloc(gpa, io);
+    defer gpa.free(py);
+    const fake_script = try agentTestFakeMcpServerPathAlloc(gpa, io);
+    defer gpa.free(fake_script);
+    const gdir = try agentTestMakeTrustedGlobalDirAlloc(gpa, io, &tmp, "g_d4_mixed");
+    defer gpa.free(gdir);
+    const cfg_p = try std.fs.path.join(gpa, &.{ gdir, "config.json" });
+    defer gpa.free(cfg_p);
+    try agentTestWrite0600File(io, cfg_p, "{\"mcp\":{\"enabled\":true}}");
+    const mcp_p = try std.fs.path.join(gpa, &.{ gdir, "mcp.json" });
+    defer gpa.free(mcp_p);
+    {
+        var mw: std.Io.Writer.Allocating = .init(gpa);
+        defer mw.deinit();
+        try mw.writer.writeAll("{\"mcpServers\":{\"crasher\":{\"command\":");
+        try std.json.Stringify.encodeJsonString(py, .{}, &mw.writer);
+        try mw.writer.writeAll(",\"args\":[");
+        try std.json.Stringify.encodeJsonString(fake_script, .{}, &mw.writer);
+        try mw.writer.writeAll(",\"--mode\",\"crash_mid_call\"],\"enabled\":true,\"timeout_ms\":10000}}}");
+        try agentTestWrite0600File(io, mcp_p, mw.written());
+    }
+
+    const mix_wal = try std.fs.path.join(gpa, &.{ sdir, "d4_mix.wal" });
+    defer gpa.free(mix_wal);
+    var ext_m = try ext_mod.ExtManager.load(gpa, io, sdir, .{ .global_dir = gdir, .permission_mode = .full_access });
+    defer ext_m.deinit();
+    var reg_m = try tools.Registry.init(gpa, false);
+    defer reg_m.deinit();
+    const sess_m = try Session.create(&allocs, io, .{ .wal_path = mix_wal }, &ext_m, &reg_m);
+    defer sess_m.deinit();
+
+    // Refresh manifest to get schema_hash for crasher.echo
+    var schema_hash_buf: [64]u8 = undefined;
+    {
+        sess_m.mcp_mutex.lockUncancelable(io);
+        defer sess_m.mcp_mutex.unlock(io);
+        ensureSessionMcpLoadedLocked(sess_m);
+        var rr = try sess_m.mcp.?.refreshServerManifest(io, gpa, "crasher", null);
+        rr.deinit(gpa);
+        schema_hash_buf = sess_m.mcp.?.getCachedManifest(io, "crasher").?.findTool("echo").?.schema_hash;
+    }
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const l2 = arena.allocator();
+    const mcp_args = try l2.print(
+        "{{\"server\":\"crasher\",\"tool\":\"echo\",\"arguments\":{{\"message\":\"boom\"}},\"schema_hash\":\"{s}\"}}",
+        .{schema_hash_buf[0..]},
+    );
+    var b0: std.ArrayList(u8) = .empty;
+    try b0.appendSlice(l2, mcp_args);
+    var b1: std.ArrayList(u8) = .empty;
+    try b1.appendSlice(l2, "{\"path\":\"fenced_write.txt\",\"content\":\"NOPE\"}");
+    var b2: std.ArrayList(u8) = .empty;
+    try b2.appendSlice(l2, "{\"id\":\"sub_missing_fenced\",\"text\":\"late steer\"}");
+    var calls = [_]CollectedCall{
+        .{ .index = 0, .id = "call_unk_0", .name = "mcp_call", .args = b0 },
+        .{ .index = 1, .id = "call_wr_1", .name = "write", .args = b1 },
+        .{ .index = 2, .id = "call_si_2", .name = "send_input", .args = b2 },
+    };
+    var done = false;
+    const out = try executeToolBatch(sess_m, l2, 1, 0, 1, "{}", &calls, &done);
+    try std.testing.expect(out.step_outcomes[0].is_error);
+    try std.testing.expect(out.step_outcomes[1].is_error);
+    try std.testing.expect(out.step_outcomes[2].is_error);
+    try std.testing.expect(sess_m.hasUnknownCalls());
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, try std.fs.path.join(l2, &.{ sdir, "fenced_write.txt" }), .{}));
+
+    const recs = try store.WalReader.init(mix_wal).replayRange(io, gpa, 1, 64);
+    defer store.WalReader.freeReplay(gpa, recs);
+    var saw_wr_ns = false;
+    var saw_si_ns = false;
+    for (recs) |r| {
+        if (r.kind == .tool_committed and std.mem.eql(u8, r.call_id, "call_wr_1") and std.mem.indexOf(u8, r.payload_json, "\"outcome\":\"not_started\"") != null) {
+            saw_wr_ns = true;
+        }
+        if (r.kind == .tool_committed and std.mem.eql(u8, r.call_id, "call_si_2") and std.mem.indexOf(u8, r.payload_json, "\"outcome\":\"not_started\"") != null) {
+            saw_si_ns = true;
+        }
+    }
+    try std.testing.expect(saw_wr_ns);
+    try std.testing.expect(saw_si_ns);
 }
