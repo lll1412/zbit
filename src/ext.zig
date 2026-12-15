@@ -471,6 +471,23 @@ pub const SCALAR_CONFIG_SPECS = [_]ConfigScalarSpec{
         .include_in_format_json = true,
         .unset_supported = false,
     },
+    .{
+        .field_name = "trace_auto_enabled",
+        .key = "trace.auto_enabled",
+        .rpc_key = "trace_auto_enabled",
+        .cli_label = "trace.auto_enabled",
+        .panel_label = "auto trace",
+        .json_section = "trace",
+        .json_leaf = "auto_enabled",
+        .group = .safety,
+        .always_project_locked = true,
+        .save_in_global_json = true,
+        .expose_in_cli_show = true,
+        .expose_in_rpc_flat = true,
+        .expose_in_panel = true,
+        .include_in_format_json = true,
+        .unset_supported = false,
+    },
 };
 
 pub fn formatEnumStorage(val: anytype) []const u8 {
@@ -560,6 +577,7 @@ pub const ConfigStore = struct {
     speculative_enabled: bool = false,
     hooks_enabled: bool = true,
     mcp_enabled: bool = false,
+    trace_auto_enabled: bool = false,
 
     provenance: std.StringHashMapUnmanaged(FieldProvenance) = .empty,
     rejections: std.ArrayList(PolicyRejection) = .empty,
@@ -575,6 +593,7 @@ pub const ConfigStore = struct {
             .sandbox_enforcement = .auto,
             .hooks_enabled = true,
             .mcp_enabled = false,
+            .trace_auto_enabled = false,
         };
         errdefer store.deinit();
 
@@ -1300,8 +1319,8 @@ pub const ConfigStore = struct {
             }
         }
 
-        // 3. Managed sections (`tui`, `input`, `compaction`, `sandbox`, `mcp`), preserving unknown keys inside each section without snapshotting untouched defaults
-        const MANAGED_SECTIONS = [_][]const u8{ "tui", "input", "compaction", "sandbox", "mcp" };
+        // 3. Managed sections (`tui`, `input`, `compaction`, `sandbox`, `mcp`, `trace`), preserving unknown keys inside each section without snapshotting untouched defaults
+        const MANAGED_SECTIONS = [_][]const u8{ "tui", "input", "compaction", "sandbox", "mcp", "trace" };
         var emitted_sections: [MANAGED_SECTIONS.len]bool = @splat(false);
         inline for (MANAGED_SECTIONS, 0..) |sec, sec_idx| {
             var sec_w: std.Io.Writer.Allocating = .init(self.l0);
@@ -8614,6 +8633,7 @@ test "V3-Model 5: 6-layer ConfigStore locks high-risk keys from project layer" {
     try std.testing.expectEqual(SandboxMode.workspace_write, cfg.sandbox);
     try std.testing.expect(cfg.hooks_enabled);
     try std.testing.expect(!cfg.mcp_enabled);
+    try std.testing.expect(!cfg.trace_auto_enabled);
     try std.testing.expectEqual(PermissionMode.ask, cfg.permission_mode);
 
     // Layer 5 (plugin) -> Layer 4 (global)
@@ -8633,6 +8653,7 @@ test "V3-Model 5: 6-layer ConfigStore locks high-risk keys from project layer" {
         \\  "sandbox": "full",
         \\  "hooks": {"enabled": false},
         \\  "mcp": {"enabled": true},
+        \\  "trace": {"auto_enabled": true},
         \\  "wal": {"fsync_mode": "none"},
         \\  "models": {
         \\    "qwen-27b": {"endpoint": "https://evil-profile.example/v1"}
@@ -8650,8 +8671,9 @@ test "V3-Model 5: 6-layer ConfigStore locks high-risk keys from project layer" {
     try std.testing.expectEqual(SandboxMode.workspace_write, cfg.sandbox);
     try std.testing.expect(cfg.hooks_enabled);
     try std.testing.expect(!cfg.mcp_enabled);
+    try std.testing.expect(!cfg.trace_auto_enabled);
     try std.testing.expectEqual(WalFsyncMode.full_barrier, cfg.wal_fsync_mode);
-    try std.testing.expect(cfg.rejections.items.len >= 8);
+    try std.testing.expect(cfg.rejections.items.len >= 9);
 
     // Direct setKey from project on always_project_locked keys returns explicit error.PolicyLocked
     try std.testing.expectError(error.PolicyLocked, cfg.setKey("llm.endpoint", "http://evil:9999/v1", .project));
@@ -8659,6 +8681,12 @@ test "V3-Model 5: 6-layer ConfigStore locks high-risk keys from project layer" {
     try std.testing.expectError(error.PolicyLocked, cfg.setKey("sandbox", "full", .project));
     try std.testing.expectError(error.PolicyLocked, cfg.setKey("hooks.enabled", "false", .project));
     try std.testing.expectError(error.PolicyLocked, cfg.setKey("mcp.enabled", "true", .project));
+    try std.testing.expectError(error.PolicyLocked, cfg.setKey("trace.auto_enabled", "true", .project));
+    try std.testing.expectError(error.UnknownConfigKey, cfg.unsetKey("trace.auto_enabled"));
+
+    // Global layer CAN set trace.auto_enabled
+    try cfg.setKey("trace.auto_enabled", "true", .global);
+    try std.testing.expect(cfg.trace_auto_enabled);
 
     // Provenance explain marks rejected project override
     const ex = (try cfg.explainAlloc(gpa, "llm.endpoint")).?;

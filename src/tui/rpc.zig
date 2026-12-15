@@ -900,7 +900,7 @@ fn updateConfigField(
                         state.setFeedback(if (state.panel.open) .routine else .message, comp.formatConfigNotice(&nb, "effort", state.activeEffortStr()));
                         try sendModelSelectRpc(l0, client, state, state.activeProvider(), state.activeModel(), state.activeEffortStr());
                     },
-                    .theme, .view, .shimmer, .language, .smooth_timeline, .code_line_numbers, .cursor_shape, .cursor_blink, .mouse, .notify, .exit_summary, .permission_mode, .running_queue_mode, .compaction_enabled, .sandbox_enforcement, .mcp_enabled => {
+                    .theme, .view, .shimmer, .language, .smooth_timeline, .code_line_numbers, .cursor_shape, .cursor_blink, .mouse, .notify, .exit_summary, .permission_mode, .running_queue_mode, .compaction_enabled, .sandbox_enforcement, .mcp_enabled, .trace_auto_enabled => {
                         const f = state.panel.field(fid);
                         var nb: [96]u8 = undefined;
                         state.setFeedback(if (state.panel.open) .routine else .message, comp.formatConfigNotice(&nb, f.key, f.value()));
@@ -1085,6 +1085,14 @@ pub fn applyConfigPayload(state: *TuiAppState, obj: std.json.ObjectMap) void {
         } else if (v == .string) {
             const norm = if (std.mem.eql(u8, v.string, "false") or std.mem.eql(u8, v.string, "off")) "false" else "true";
             setFieldOptionByStr(state.panel.fieldPtr(.compaction_enabled), norm);
+        }
+    }
+    if (obj.get("trace_auto_enabled")) |v| {
+        if (v == .bool) {
+            setFieldOptionByStr(state.panel.fieldPtr(.trace_auto_enabled), if (v.bool) "true" else "false");
+        } else if (v == .string) {
+            const norm = if (std.mem.eql(u8, v.string, "false") or std.mem.eql(u8, v.string, "off")) "false" else "true";
+            setFieldOptionByStr(state.panel.fieldPtr(.trace_auto_enabled), norm);
         }
     }
     if (obj.get("branch_generation")) |v| if (v == .integer and v.integer >= 0) {
