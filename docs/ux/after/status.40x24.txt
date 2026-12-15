@@ -11,7 +11,7 @@
 │   Model         qwen-35b             │
 │   Permissions   Ask    Shift+Tab to …│
 │   Extensions    0 skills   0 command…│
-│   Changes       0 files in this sess…│
+│   Recent files  0 changed (up to 16 …│
 │                                      │
 │                                      │
 │                                      │

@@ -5,15 +5,15 @@
 ╭──────────────────────────────────────╮
 │   Shortcuts & commands               │
 │  ▎ Compose                           │
+│   /             Search actions, sett…│
+│   @             Reference a file or …│
 │   Enter         Send (queued while r…│
 │   Shift+Enter   New line (Ctrl+J; Al…│
 │   Alt+Enter     Steer / follow-up wh…│
-│   Ctrl+V        Attach clipboard PNG │
-│   Alt+I         Preview draft or lat…│
-│   Ctrl+G        Edit draft in $VISUA…│
 │   ↑/↓           Prompt history (firs…│
 │   Esc           Interrupt running tu…│
 │   Esc Esc       Clear draft, or open…│
+│   Ctrl+U/K/W    Delete left / right …│
 │   Ctrl+C        Clear → interrupt → …│
 │   PgUp/PgDn     Scroll transcript (a…│
 │ ↑↓ scroll                  Esc Close │

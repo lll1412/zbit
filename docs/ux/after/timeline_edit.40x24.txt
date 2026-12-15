@@ -1,0 +1,24 @@
+ ◈ zbit / workspace
+
+    ▸ 你好，请总结 README 👨‍👩‍👧‍👦 …
+
+╭──────────────────────────────────────╮
+│   Settings / Timeline                │
+│  ▎ Detail  ·  Base view              │
+│ ▸ Preset              Compact   ‹  › │
+│     Group and fold steps             │
+│   Tools & thinking  +                │
+│  ▎ Layout & Behavior                 │
+│   Timeline width      Comfort   ‹  › │
+│   Fold long messages… On        ‹  › │
+│   Changed files per … On        ‹  › │
+│   Code block word wr… On        ‹  › │
+│   Scroll to bottom o… On        ‹  › │
+│                                      │
+│                                      │
+│ ←→ Set      Enter Apply   Esc Cancel │
+╰──────────────────────────────────────╯
+
+────────────────────────────────────────
+ Ask  · qwen-35b · Max
+            »      — t/s ○ —     ↺ —

@@ -15,7 +15,7 @@
   ────────────────────────────────────
     Ask  · qwen-35b · Max
 
-  workspace       / Cmds   Ctrl+P Menu
+  …rkspace    @   / Cmds   Ctrl+P Menu
 
 
 

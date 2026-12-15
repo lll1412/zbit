@@ -18,7 +18,7 @@
 
      [error] ConnectionRefused
 ────────────────────────────────────────────────────────────────────────────────
-❯ Message zbit…                                                     / Commands
+❯ Message zbit…                                            @ Files  / Commands
 ────────────────────────────────────────────────────────────────────────────────
  Ask  · qwen-35b · Max
  Can't reach the server                       »      — tok/s   ○ —       ↺ —

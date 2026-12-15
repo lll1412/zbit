@@ -7,18 +7,18 @@
 │──────────────────────────────────────│
 │  Tool:   bash                        │
 │  Target: rm -rf ./build && zig build │
-│          test --summary all…         │
+│          test --summary all          │
+│          -Doptimize=ReleaseSafe…     │
 │                                      │
 │ ▸ [y] Allow once                     │
 │   [a] Allow for session              │
 │   [n] Deny                           │
 │   [d] Deny with note...              │
-│                                      │
 │──────────────────────────────────────│
 │ ↑↓ select · Enter confirm · Esc deny │
 ╰──────────────────────────────────────╯
 
-❯ Message zbit…
+❯ Message zbit…    @ Files  / Commands
 ────────────────────────────────────────
  Ask  · qwen-35b · Max
             »      — t/s ○ —     ↺ —

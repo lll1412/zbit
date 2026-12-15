@@ -3,20 +3,20 @@
   ┃  你好，请总结 README 👨‍👩‍👧‍👦 and                                                     │
   ┃  https://example.com/a/very/long/path/that/never/breaks/anywhere.html                 │ qwen-35b            1 turns
                                                                                           │
-     ▌ 概览 Overview                                                                      │ Model setup          Ctrl+P
+     ▌ 概览 Overview                                                                      │ Agents                  1/2
      zbit 是一个 高性能 的 coding agent，支持 flock 与 emoji 🚀🔥 混排；URL: https://raw  │
-     .githubusercontent.com/lll1412/zbit/main/install.sh                                  │ Provider            default
-                                                                                          │ Window        262144 tokens
-   名称       │ Name       │ 说明                                                         │ Output limit   32768 tokens
+     .githubusercontent.com/lll1412/zbit/main/install.sh                                  │ ◆ root                 Idle
+                                                                                          │ ├─⠋ coder                3s
+   名称       │ Name       │ 说明                                                         │ └─✕ verifier             2s
    ───────────┼────────────┼────────────                                                  │
-   内存       │ memory     │ 五层 5-tier                                                  │
+   内存       │ memory     │ 五层 5-tier                                                  │ Model setup          Ctrl+P
                                                                                           │
-  ╭─ zig ───────────────────────────────────────────────────────────────────── 1 line ─╮  │
-  │ 1 │ const x = @as(u32, 0xDEADBEEF); // 这是一个很长很长很长很长很长很长很长很长很  │  │
-  │   │ 长的注释                                                                       │  │
+  ╭─ zig ───────────────────────────────────────────────────────────────────── 1 line ─╮  │ Provider            default
+  │ 1 │ const x = @as(u32, 0xDEADBEEF); // 这是一个很长很长很长很长很长很长很长很长很  │  │ Window        262144 tokens
+  │   │ 长的注释                                                                       │  │ Output limit   32768 tokens
   ╰────────────────────────────────────────────────────────────────────────────────────╯  │
-                                                                                          │
-                                                                                          │
+     ▸ ⠋ ◈  coder  排查内存分配与 CJK 对齐 🚀  running                          3s·2.4s   │
+     ▸ ✕ ◈  verifier  check failed on edge case  failed                         2s·0.9s   │
                                                                                           │
                                                                                           │
                                                                                           │
@@ -35,6 +35,6 @@
                                                                                           │
                                                                                           │
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-❯ Message zbit…                                                                                             / Commands
+❯ Message zbit…                                                                                    @ Files  / Commands
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
- Ask  · qwen-35b · Max                                                         »      — tok/s   ○ —              ↺ —
+ Ask  · qwen-35b · Max    subagent failed                                      »      — tok/s   ○ —              ↺ —

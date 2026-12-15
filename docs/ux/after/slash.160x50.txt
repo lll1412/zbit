@@ -37,7 +37,7 @@
 │ /compact            Compact context                                                                                                                          │
 │ /config             Open settings                                                                                                                     Ctrl+P │
 │ /context            Inspect speed, cache and context                                                                                                         │
-│ /copy               Copy the latest reply                                                                                                                    │
+│ /copy               Copy the latest reply                                                                                                             Ctrl+Y │
 │ /help               Show commands and shortcuts                                                                                                              │
 │ /jobs               Manage background jobs                                                                                                                   │
 │ /mcp                Show trusted MCP servers and cached tool counts                                                                                          │

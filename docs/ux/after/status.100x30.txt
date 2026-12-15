@@ -14,7 +14,7 @@
   ╭─ zi  │   Model         qwen-35b                                                       │  ne ─╮
   │ 1 │  │   Permissions   Ask    Shift+Tab to change                                     │      │
   ╰────  │   Extensions    0 skills   0 commands   0 rules                                │  ────╯
-         │   Changes       0 files in this session                                        │
+         │   Recent files  0 changed (up to 16 shown)                                     │
          │                                                                                │
          │                                                                                │
          │                                                                                │
@@ -25,6 +25,6 @@
 
 
 ────────────────────────────────────────────────────────────────────────────────────────────────────
-❯ Message zbit…                                                                         / Commands
+❯ Message zbit…                                                                @ Files  / Commands
 ────────────────────────────────────────────────────────────────────────────────────────────────────
  Ask  · qwen-35b · Max                                     »      — tok/s   ○ —              ↺ —

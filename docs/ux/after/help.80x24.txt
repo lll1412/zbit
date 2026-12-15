@@ -5,15 +5,15 @@
   ╭──────────────────────────────────────────────────────────────────────────╮
   │   Shortcuts & commands                                                   │
   │  ▎ Compose                                                               │
+  │   /             Search actions, settings and shortcuts                   │
+  │   @             Reference a file or skill                                │
   │   Enter         Send (queued while running)                              │
   │   Shift+Enter   New line (Ctrl+J; Alt+Enter idle)                        │
   │   Alt+Enter     Steer / follow-up while running                          │
-  │   Ctrl+V        Attach clipboard PNG                                     │
-  │   Alt+I         Preview draft or latest local image                      │
-  │   Ctrl+G        Edit draft in $VISUAL / $EDITOR                          │
   │   ↑/↓           Prompt history (first/last line)                         │
   │   Esc           Interrupt running turn (returns queue)                   │
   │   Esc Esc       Clear draft, or open Rewind panel                        │
+  │   Ctrl+U/K/W    Delete left / right / word                               │
   │   Ctrl+C        Clear → interrupt → twice to quit                        │
   │   PgUp/PgDn     Scroll transcript (also mouse wheel)                     │
   │ ↑↓ scroll                                                      Esc Close │
