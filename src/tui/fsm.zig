@@ -97,9 +97,13 @@ pub const State = packed struct {
     draft_saved: bool = false, // composer held text when queue editing began
     esc_armed: bool = false, // esc_count == 1
     cc_armed: bool = false, // ctrl_c_armed
-    link: bool = true, // backend connected
+    link: bool = true, // always true: a dead backend is not distinguished from a live one (see rpc_eof)
     prov: Provider = .configured,
-    typed: bool = false, // active modal text input is non-empty
+    typed: bool = false, // connection-wizard text input is non-empty
+    otyped: bool = false, // question 'Other' / approval deny-note input is non-empty
+    mode: u2 = 0, // connection form mode: 0 first-time, 1 adding, 2 editing from settings, 3 editing from the provider manager
+    origin: bool = false, // focus: panel was opened by a typed /command (composer text parked, restored as popup on close)
+    direct: bool = false, // focus: picker opened by a /command (Esc closes the whole panel)
     sel: u2 = 0, // rewind list selection (fixture of 4 turns)
     row: u5 = 0, // config panel selected field (ConfigFieldId index); rewind_scope: scope
     asel: u2 = 0, // approval modal selected option
@@ -109,7 +113,9 @@ pub const State = packed struct {
     rv_under: bool = false, // review_line stays set underneath a rewind opened from review
     diff: bool = false, // transcript has a reviewable diff
     retry: bool = false, // a failed turn left a retry prompt
-    attach: bool = false, // image request in flight
+    attach: bool = false, // image request in flight (ctrl_v import, or alt_i preview when `aprev`)
+    aprev: bool = false, // the in-flight request is a preview request
+    apseen: bool = false, // the pending approval has been presented (a frame was drawn)
     hist: bool = false, // prompt history is non-empty (Up recalls)
     browsing: bool = false, // composer shows a recalled history entry
     quit: bool = false,
@@ -251,7 +257,7 @@ pub const Succ = struct {
     pick: bool = false,
 };
 
-pub const max_succ = 8;
+pub const max_succ = 24;
 
 pub const Out = struct {
     items: [max_succ]Succ = undefined,
@@ -279,6 +285,7 @@ pub fn firstRun(layout: Layout) State {
     var s = initial(layout);
     s.base = .setup_choice;
     s.prov = .deferred;
+    s.pnl = true;
     return s;
 }
 
@@ -316,17 +323,21 @@ fn canon(in: State) State {
         s.qact = .follow;
         s.draft_saved = false;
     }
-    if (s.base != .rewind_turns and s.base != .pick_providers) s.sel = 0;
+    if (!isRewind(s.base) and s.base != .pick_providers) s.sel = 0;
     switch (s.base) {
         .main, .review, .rewind_turns, .rewind_mode, .rewind_clear, .rewind_confirm => s.row = 0,
         else => {},
     }
     if (s.composer == .empty) s.browsing = false;
-    switch (s.overlay) {
-        .q_other, .ap_note => {},
-        else => if (!isSetupInput(s.base)) {
-            s.typed = false;
-        },
+    if (s.overlay == .none) s.otyped = false;
+    if (s.overlay != .ap_list and s.overlay != .ap_note) s.asel = 0;
+    if (s.overlay != .ap_unseen and s.overlay != .ap_list and s.overlay != .ap_note and s.overlay != .ap_submit) s.apseen = false;
+    if (!s.attach) s.aprev = false;
+    if (!isSetupInput(s.base) and !isSetup(s.base)) s.typed = false;
+    if (!isSetup(s.base)) s.mode = 0;
+    if (s.base == .main) {
+        s.origin = false;
+        s.direct = false;
     }
     if (s.phase == .welcome and s.queue != 0) s.phase = .idle;
     return s;
@@ -383,22 +394,22 @@ fn stepAsync(s: State, e: Event) Out {
         .sse_approval => {
             if (!isRunning(s) or s.overlay != .none) return ignore(s);
             n.overlay = .ap_unseen;
-            n.typed = false;
+            n.apseen = false;
+            n.otyped = false;
             return one(n, .none);
         },
         .sse_question => {
             if (!isRunning(s) or s.overlay != .none) return ignore(s);
             n.overlay = .q_list;
-            n.typed = false;
+            n.otyped = false;
             return one(n, .none);
         },
         .sse_done_ok, .sse_done_err => {
             if (!isRunning(s)) return ignore(s);
             n.phase = .idle;
             n.overlay = .none;
-            n.typed = false;
             if (e == .sse_done_err) {
-                n.retry = true;
+                if (s.phase == .running and s.hist) n.retry = true;
                 // The paused queue is handed back to the composer (unless a queued item is being edited).
                 if (s.queue > 0 and s.qf != .edit) {
                     n.queue = 0;
@@ -423,7 +434,7 @@ fn stepAsync(s: State, e: Event) Out {
             // An error answering an in-flight request.
             switch (s.overlay) {
                 .q_submit => n.overlay = .q_list,
-                .ap_submit => n.overlay = .ap_list,
+                .ap_submit => n.overlay = if (s.apseen) .ap_list else .ap_unseen,
                 else => {
                     if (s.attach) {
                         n.attach = false;
@@ -443,11 +454,10 @@ fn stepAsync(s: State, e: Event) Out {
             return one(n, .none);
         },
         .rpc_eof => {
-            n.link = false;
-            n.phase = if (s.phase == .welcome) .welcome else .idle;
+            // The backend connection is gone: the turn ends, but the draft stays and the attachment
+            // request is never answered. (`[error] backend connection closed` ends the welcome screen.)
+            n.phase = .idle;
             n.overlay = .none;
-            n.typed = false;
-            n.attach = false;
             return one(n, .none);
         },
         .rsp_turns => {
@@ -458,6 +468,11 @@ fn stepAsync(s: State, e: Event) Out {
         .rsp_preview => {
             if (!s.attach) return ignore(s);
             n.attach = false;
+            if (!s.aprev) {
+                // import response: an image token lands in the composer
+                if (s.overlay == .none and s.base == .main and s.qf == .none) n.composer = if (s.composer == .empty or s.composer == .ws) .text else s.composer;
+                return one(n, .none);
+            }
             if (s.overlay != .none or s.base != .main or s.qf == .list) return one(n, .none);
             n.overlay = .preview;
             return one(n, .none);
@@ -466,6 +481,7 @@ fn stepAsync(s: State, e: Event) Out {
             if (s.prov == .deferred or isSetup(s.base)) return ignore(s);
             n.prov = .deferred;
             n.base = .setup_choice;
+            n.pnl = true;
             return one(n, .none);
         },
         .rsp_probe_ok, .rsp_probe_fail => {
@@ -485,6 +501,7 @@ fn stepAsync(s: State, e: Event) Out {
         .frame => {
             if (s.overlay != .ap_unseen) return ignore(s);
             n.overlay = .ap_list;
+            n.apseen = true;
             return one(n, .none);
         },
         else => unreachable,
@@ -504,6 +521,17 @@ fn closePanel(n: *State) void {
     n.base = .main;
     n.pnl = false;
     n.fromset = false;
+    n.direct = false;
+    if (n.origin) {
+        // the typed /command comes back as a popup word (command_origin restored)
+        n.composer = .s1o;
+        n.dismissed = false;
+        n.origin = false;
+    }
+}
+
+fn closePanelState(n: *State) void {
+    closePanel(n);
 }
 
 fn leaveRewind(n: *State) void {
@@ -538,13 +566,13 @@ fn ctrlC(s0: State) Out {
         return one(s, .none);
     }
     switch (s.overlay) {
-        .q_list, .q_other, .q_submit => if (s.overlay == .q_other and s.typed) {
-            s.typed = false;
+        .q_list, .q_other, .q_submit => if (s.overlay == .q_other and s.otyped) {
+            s.otyped = false;
             s.cc_armed = false;
             return one(s, .none);
         },
-        .ap_list, .ap_note, .ap_submit, .ap_unseen => if (s.overlay == .ap_note and s.typed) {
-            s.typed = false;
+        .ap_list, .ap_note, .ap_submit, .ap_unseen => if (s.overlay == .ap_note and s.otyped) {
+            s.otyped = false;
             s.cc_armed = false;
             return one(s, .none);
         },
@@ -611,7 +639,7 @@ fn overlayKey(s0: State, e: Event) Out {
                 return one(s, .none);
             },
             .enter => {
-                if (s.typed) {
+                if (s.otyped) {
                     s.overlay = .q_submit;
                     return one(s, .question_answer);
                 }
@@ -619,16 +647,16 @@ fn overlayKey(s0: State, e: Event) Out {
                 return one(s, .none);
             },
             .backspace => {
-                if (s.typed) {
+                if (s.otyped) {
                     o.add(.{ .s = canon(s) });
-                    s.typed = false;
+                    s.otyped = false;
                     o.add(.{ .s = canon(s) });
                     return o;
                 }
                 return one(s, .none);
             },
             else => if (isPrintable(e)) {
-                s.typed = true;
+                s.otyped = true;
                 return one(s, .none);
             } else return ignore(s0),
         },
@@ -650,16 +678,16 @@ fn overlayKey(s0: State, e: Event) Out {
                 return one(s, .approval_deny);
             },
             .backspace => {
-                if (s.typed) {
+                if (s.otyped) {
                     o.add(.{ .s = canon(s) });
-                    s.typed = false;
+                    s.otyped = false;
                     o.add(.{ .s = canon(s) });
                     return o;
                 }
                 return one(s, .none);
             },
             else => if (isPrintable(e)) {
-                s.typed = true;
+                s.otyped = true;
                 return one(s, .none);
             } else return ignore(s0),
         },
@@ -801,11 +829,10 @@ fn rewindKey(s0: State, e: Event) Out {
             else => return ignore(s0),
         },
         .rewind_confirm => switch (e) {
-            .esc => {
+            .esc, .ch_r => {
                 s.base = .rewind_scope;
                 return one(s, .none);
             },
-            .ch_r => return one(s, .none),
             .enter => {
                 leaveRewind(&s);
                 return one(s, .session_rewind);
@@ -846,12 +873,14 @@ fn requireProvider(n: *State, fromset: bool) bool {
     n.fromset = fromset;
     n.preset = 0;
     n.typed = false;
+    n.mode = 0;
     return true;
 }
 
-fn setupKey(s0: State, e: Event) Out {
+fn setupKey(s0: State, e0: Event) Out {
     var s = s0;
     var o: Out = .{};
+    const e: Event = if (e0 == .shift_tab) .tab else e0; // handleConnectionKey treats both as Tab
     if (s.base == .setup_saving) return ignore(s0);
     const input = isSetupInput(s.base);
     if (e == .esc) {
@@ -867,17 +896,27 @@ fn setupKey(s0: State, e: Event) Out {
                     s.prov = .deferred;
                 }
             },
-            .setup_name, .setup_rename => {
+            .setup_name => {
                 s.prov = .configured;
-                s.base = if (s.pnl) .pick_providers else .main;
+                s.base = .pick_providers;
+            },
+            .setup_rename => {
+                s.prov = .configured;
+                s.base = .prov_detail;
             },
             .setup_address, .setup_key => {
                 if (s.base == .setup_key and s.preset == 0) {
                     s.base = .setup_address;
-                } else if (s.base == .setup_key or s.base == .setup_address) {
-                    // adding / editing / first-time: back to the previous wizard step or out
-                    s.base = .setup_choice;
+                    s.typed = true; // the address text is kept
+                    return one(s, .none);
                 }
+                switch (s.mode) {
+                    0 => s.base = .setup_choice,
+                    1 => s.base = .setup_name,
+                    2 => s.base = .panel_config,
+                    3 => s.base = .prov_detail,
+                }
+                if (s.mode != 0) s.prov = .configured;
             },
             .setup_failed, .setup_checking, .setup_models, .setup_manual => s.base = .setup_key,
             else => {},
@@ -1010,11 +1049,17 @@ fn panelKey(s0: State, e: Event) Out {
         .pick_plain, .pick_preview => switch (e) {
             .esc, .ch_q => {
                 s.base = .panel_config;
+                if (s.direct) closePanelState(&s);
                 return one(s, .none);
             },
             .enter => {
-                s.base = .panel_config;
-                return one(s, .config_set);
+                // Enter applies the highlighted option; nothing is sent when it is the current one.
+                var t = s;
+                t.base = .panel_config;
+                if (t.direct) closePanelState(&t);
+                o.add(.{ .s = canon(t), .pick = true });
+                o.add(.{ .s = canon(t), .fx = .config_set, .pick = true });
+                return o;
             },
             .up, .down, .ch_j, .ch_k, .tab, .shift_tab, .left, .right => return one(s, .none),
             else => return ignore(s0),
@@ -1022,12 +1067,13 @@ fn panelKey(s0: State, e: Event) Out {
         .pick_models => switch (e) {
             .esc => {
                 s.base = .panel_config;
+                if (s.direct) closePanelState(&s);
                 return one(s, .none);
             },
             .enter => {
-                o.add(.{ .s = canon(s) });
-                s.base = .panel_config;
+                // Applying a model keeps the picker open until the backend answers.
                 o.add(.{ .s = canon(s), .fx = .config_set });
+                o.add(.{ .s = canon(s), .pick = true });
                 return o;
             },
             .backspace, .ctrl_s, .ctrl_r, .up, .down, .tab, .left, .right => return one(s, .none),
@@ -1036,6 +1082,7 @@ fn panelKey(s0: State, e: Event) Out {
         .pick_providers => switch (e) {
             .esc, .ch_q => {
                 s.base = .panel_config;
+                if (s.direct) closePanelState(&s);
                 return one(s, .none);
             },
             .up, .down, .ch_j, .ch_k, .tab, .shift_tab => {
@@ -1047,7 +1094,8 @@ fn panelKey(s0: State, e: Event) Out {
                     s.base = .setup_name;
                     s.pnl = true;
                     s.typed = false;
-                    s.prov = .configured;
+                    s.mode = 1;
+                    s.preset = 0;
                 } else {
                     s.base = .prov_detail;
                 }
@@ -1069,11 +1117,13 @@ fn panelKey(s0: State, e: Event) Out {
                 t.pnl = true;
                 t.typed = true;
                 t.preset = 0;
+                t.mode = 3;
                 o.add(.{ .s = canon(t) });
                 t = s;
                 t.base = .setup_rename;
                 t.pnl = true;
                 t.typed = true;
+                t.mode = 3;
                 o.add(.{ .s = canon(t) });
                 t = s;
                 t.base = .prov_confirm;
@@ -1155,6 +1205,7 @@ fn panelKey(s0: State, e: Event) Out {
             },
             .ch_t => if (focus) {
                 s.base = .panel_timeline_edit;
+                s.row = 7;
                 return one(s, .none);
             },
             .up, .ch_k => {
@@ -1165,7 +1216,7 @@ fn panelKey(s0: State, e: Event) Out {
                 s.row = nextRow(s.layout, s.row, false);
                 return one(s, .none);
             },
-            .left, .right => return one(s, if (rowAct(s.row) == .toggle and (focus or true)) .config_set else .none),
+            .left, .right => return one(s, if (rowAct(s.row) == .toggle or (focus and rowAct(s.row) == .model)) .config_set else .none),
             .enter => {
                 const act = rowAct(s.row);
                 if (focus) {
@@ -1177,11 +1228,15 @@ fn panelKey(s0: State, e: Event) Out {
                             s.base = .setup_address;
                             s.pnl = true;
                             s.typed = true;
+                            s.mode = 2;
+                            s.preset = 0;
                         },
                         .endpoint_key => {
                             s.base = .setup_key;
                             s.pnl = true;
                             s.typed = false;
+                            s.mode = 2;
+                            s.preset = 0;
                         },
                         .model => s.base = .pick_models,
                         .theme => s.base = .pick_preview,
@@ -1195,11 +1250,15 @@ fn panelKey(s0: State, e: Event) Out {
                         s.base = .setup_address;
                         s.pnl = true;
                         s.typed = true;
+                        s.mode = 2;
+                        s.preset = 0;
                     },
                     .endpoint_key => {
                         s.base = .setup_key;
                         s.pnl = true;
                         s.typed = false;
+                        s.mode = 2;
+                        s.preset = 0;
                     },
                     .theme, .view => s.base = .pick_preview,
                     .model, .provider => {
@@ -1351,11 +1410,18 @@ fn mainKey(s0: State, e: Event) Out {
         return r;
     }
     if (e == .ctrl_v or e == .alt_i) {
-        if (!s.attach) {
+        if (s.attach) return one(s, .none);
+        if (e == .alt_i) {
+            // Preview only exists when an image is under the cursor / in the transcript.
+            o.add(.{ .s = canon(s) });
             s.attach = true;
-            return one(s, .attachment);
+            s.aprev = true;
+            o.add(.{ .s = canon(s), .fx = .attachment, .pick = true });
+            return o;
         }
-        return one(s, .none);
+        s.attach = true;
+        s.aprev = false;
+        return one(s, .attachment);
     }
     if (e == .ctrl_g or e == .ctrl_y) return one(s, .none);
     if (e == .ctrl_t) {
@@ -1387,45 +1453,69 @@ fn mainKey(s0: State, e: Event) Out {
                     return one(s, .none);
                 },
                 .tab => {
+                    // Completes the highlighted command: "/name" (popup stays), "/name " (arguments) or text.
                     var t = s;
+                    t.composer = .s1o;
+                    o.add(.{ .s = canon(t), .pick = true });
                     t.composer = .text;
-                    o.add(.{ .s = canon(t) });
-                    if (s.composer == .s1o) {
-                        t.composer = .arg;
-                        t.dismissed = false;
-                        o.add(.{ .s = canon(t) });
-                    }
+                    o.add(.{ .s = canon(t), .pick = true });
+                    t.composer = .arg;
+                    t.dismissed = false;
+                    o.add(.{ .s = canon(t), .pick = true });
                     return o;
                 },
                 .enter => {
+                    // Runs the highlighted command. Which one depends on the highlight, so every outcome is `pick`.
                     var t = s;
                     t.composer = .empty;
-                    if (s.composer == .s1) {
-                        o.add(.{ .s = canon(t) }); // /compact
-                        return o;
+                    o.add(.{ .s = canon(t), .pick = true });
+                    inline for (.{ Base.panel_config, Base.panel_status, Base.panel_context, Base.panel_jobs, Base.panel_help, Base.panel_timeline }) |pb| {
+                        var u = t;
+                        u.base = pb;
+                        u.row = if (focus and pb == .panel_config) 3 else 0;
+                        u.origin = focus;
+                        o.add(.{ .s = canon(u), .pick = true });
                     }
-                    o.add(.{ .s = canon(t) });
-                    t.base = .panel_config;
-                    t.row = if (focus) 3 else 0;
-                    o.add(.{ .s = canon(t), .pick = true });
-                    t.base = .panel_status;
-                    t.row = 0;
-                    o.add(.{ .s = canon(t), .pick = true });
+                    if (focus) {
+                        inline for (.{ Base.pick_models, Base.pick_providers, Base.pick_preview, Base.panel_timeline_edit }) |pb| {
+                            var u = t;
+                            u.base = pb;
+                            u.row = switch (pb) {
+                                .pick_models => 3,
+                                .pick_preview => 6,
+                                .panel_timeline_edit => 7,
+                                else => 0,
+                            };
+                            u.origin = true;
+                            u.direct = true;
+                            o.add(.{ .s = canon(u), .pick = true });
+                        }
+                    }
+                    var u = s; // model / thinking / permissions / theme / resume: argument picker
+                    u.composer = .arg;
+                    u.dismissed = false;
+                    o.add(.{ .s = canon(u), .pick = true });
+                    u = t; // /new: a fresh welcome screen, interrupting a running turn
+                    u.phase = .welcome;
+                    u.queue = 0;
+                    u.diff = false;
+                    u.retry = false;
+                    o.add(.{ .s = canon(u), .fx = if (running) .interrupt else .none, .pick = true });
                     t.base = .rewind_turns;
                     if (!running) o.add(.{ .s = canon(t), .fx = .session_turns, .pick = true });
-                    if (s.diff) {
+                    if (s.diff and focus) {
                         t.base = .review;
                         o.add(.{ .s = canon(t), .pick = true });
                     }
-                    t = s;
-                    t.composer = .empty;
-                    t.quit = true;
-                    o.add(.{ .s = canon(t), .fx = .quit, .pick = true });
+                    var q = s;
+                    q.composer = .empty;
+                    q.quit = true;
+                    o.add(.{ .s = canon(q), .fx = .quit, .pick = true });
                     if (s.prov == .deferred) {
-                        t = s;
-                        t.composer = .empty;
-                        _ = requireProvider(&t, false);
-                        o.add(.{ .s = canon(t), .pick = true });
+                        q = s;
+                        q.composer = .empty;
+                        _ = requireProvider(&q, false);
+                        o.add(.{ .s = canon(q), .pick = true });
                     }
                     return o;
                 },
@@ -1564,11 +1654,10 @@ fn mainKey(s0: State, e: Event) Out {
 fn submit(s0: State) Out {
     var s = s0;
     if (requireProvider(&s, false)) return one(s, .none);
-    if (!s.link) return one(s, .none);
+    if (s.attach and !s.aprev) return one(s, .none); // "Importing image, try again shortly"
     if (isRunning(s)) {
         var o: Out = .{};
         s.composer = .empty;
-        s.hist = true;
         if (s.queue < 2) s.queue += 1;
         o.add(.{ .s = canon(s) });
         return o;
@@ -1592,10 +1681,10 @@ fn typed(s0: State, e: Event) Out {
         .text => if (e == .ch_at and s.layout == .focus) {
             s.composer = .at;
         },
-        .at => if (e == .space or e == .ch_slash) {
+        .at => if (e == .space) {
             s.composer = .text;
         },
-        .s1, .s1o => s.composer = if (e == .ch_slash and s.layout == .focus) .text else if (e == .space) .text else .sx,
+        .s1, .s1o => s.composer = if (e == .ch_slash) (if (s.layout == .focus) .text else .s1) else if (e == .space) .text else if (e == .ch_at) (if (s.layout == .focus) .at else .sx) else .sx,
         .sx => if (e == .space or (e == .ch_slash and s.layout == .focus)) {
             s.composer = .text;
         },
@@ -1617,8 +1706,13 @@ fn composerKey(s0: State, e: Event, in_edit: bool) Out {
                 .empty => {},
                 .text, .at, .ws => {
                     o.add(.{ .s = canon(s) });
-                    s.composer = .empty;
-                    o.add(.{ .s = canon(s) });
+                    var t = s;
+                    t.composer = .empty;
+                    o.add(.{ .s = canon(t) });
+                    if (s.composer != .ws) {
+                        t.composer = .ws;
+                        o.add(.{ .s = canon(t) });
+                    }
                     return o;
                 },
                 .s1, .s1o => s.composer = .empty,
@@ -1632,7 +1726,16 @@ fn composerKey(s0: State, e: Event, in_edit: bool) Out {
             }
             return one(s, .none);
         },
-        .left, .right, .page_up, .page_down => return one(s, .none),
+        .left, .right => {
+            if (s.composer == .at) {
+                o.add(.{ .s = canon(s) });
+                s.composer = .text;
+                o.add(.{ .s = canon(s) });
+                return o;
+            }
+            return one(s, .none);
+        },
+        .page_up, .page_down => return one(s, .none),
         .up => {
             if (s.hist and (s.composer == .empty or s.browsing)) {
                 s.composer = .text;
@@ -1674,38 +1777,55 @@ fn composerKey(s0: State, e: Event, in_edit: bool) Out {
             }
             if (s.composer == .empty or s.composer == .ws) {
                 s.composer = .ws;
+            } else if (s.composer == .s1 or s.composer == .s1o or s.composer == .sx) {
+                s.composer = .sx;
             } else s.composer = .text;
             return one(s, .none);
         },
-        .paste => {
-            s.composer = if (s.composer == .empty or s.composer == .at) .text else s.composer;
-            if (s.composer != .arg and s.composer != .text) s.composer = .text;
-            return one(s, .none);
-        },
+
         .cmd_config, .cmd_model, .cmd_provider, .cmd_rewind, .cmd_status, .cmd_diff, .cmd_quit => {
             if (s.composer != .empty or s.qf != .none or s.block) return ignore(s0);
+            const focus = s.layout == .focus;
             switch (e) {
                 .cmd_config => {
                     s.base = .panel_config;
-                    s.row = if (s.layout == .focus) 3 else 0;
+                    s.row = if (focus) 3 else 0;
+                    s.origin = focus;
                     return one(s, .none);
                 },
                 .cmd_status => {
                     s.base = .panel_status;
+                    s.origin = focus;
                     return one(s, .none);
                 },
                 .cmd_diff => {
+                    if (!focus) {
+                        // classic has no /diff: an unknown "/word" arms its confirmation
+                        s.composer = .sx;
+                        s.unk = true;
+                        s.dismissed = true;
+                        return one(s, .none);
+                    }
                     if (s.diff) s.base = .review;
                     return one(s, .none);
                 },
                 .cmd_model, .cmd_provider => {
                     if (requireProvider(&s, false)) return one(s, .none);
-                    if (s.layout == .focus) {
+                    if (focus) {
                         s.base = if (e == .cmd_model) .pick_models else .pick_providers;
                         s.row = if (e == .cmd_model) 3 else 0;
+                        s.origin = true;
+                        s.direct = true;
                         return one(s, .none);
                     }
-                    s.base = .pick_plain;
+                    if (e == .cmd_model) {
+                        // classic completes "/model " and shows the argument picker
+                        s.composer = .arg;
+                        s.dismissed = false;
+                        return one(s, .none);
+                    }
+                    s.base = .panel_config;
+                    s.row = 0;
                     return one(s, .none);
                 },
                 .cmd_rewind => {
@@ -1725,8 +1845,32 @@ fn composerKey(s0: State, e: Event, in_edit: bool) Out {
     return ignore(s0);
 }
 
+/// Bracketed paste does not travel the key path: it never disarms Esc / Ctrl+C, and it is inserted
+/// wherever text goes (connection-wizard inputs, or the composer even under a review / rewind layer).
+fn pasteStep(s0: State) Out {
+    var s = s0;
+    if (s.overlay != .none) return ignore(s0);
+    if (isSetup(s.base)) {
+        if (isSetupInput(s.base)) {
+            s.typed = true;
+            return one(s, .none);
+        }
+        return ignore(s0);
+    }
+    if (s.qf == .edit or s.qf == .none) {
+        switch (s.composer) {
+            .empty, .ws, .at, .text, .sx, .s1, .s1o => s.composer = .text,
+            .arg => {},
+        }
+        s.dismissed = false;
+        s.browsing = false;
+    } else return ignore(s0);
+    return one(s, .none);
+}
+
 fn stepInput(s0: State, e: Event) Out {
     var s = s0;
+    if (e == .paste) return pasteStep(s);
     // paste and composite commands only act in the composer
     if (s.overlay == .preview) {
         if (e == .esc or e == .alt_i or e == .ch_q) {
@@ -1742,12 +1886,8 @@ fn stepInput(s0: State, e: Event) Out {
     if (e == .ctrl_c) return ctrlC(s);
     s.cc_armed = false;
     if (s.overlay != .none) return overlayKey(s, e);
-    if (s.base == .main) {
-        if (e == .paste or kindOf(e) == .composite) {
-            if (kindOf(e) == .paste or true) return mainKey(s, e);
-        }
-        return mainKey(s, e);
-    }
+    if (kindOf(e) == .composite and (s.base != .main or s.composer != .empty or s.qf != .none or s.block)) return ignore(s0);
+    if (s.base == .main) return mainKey(s, e);
     if (isRewind(s.base)) return rewindKey(s, e);
     if (s.base == .review) return reviewKey(s, e);
     if (e == .ctrl_p) {
@@ -2022,7 +2162,7 @@ pub fn shortestPath(gpa: std.mem.Allocator, t: Task) !?PathResult {
 
 const test_slices = [_]Slice{
     .{ .kind = .main, .aux = Slice.Aux.all },
-    .{ .kind = .bases, .aux = Slice.Aux.diff | Slice.Aux.rv },
+    .{ .kind = .bases, .aux = Slice.Aux.diff | Slice.Aux.rv | Slice.Aux.hist },
     .{ .kind = .overlays, .aux = Slice.Aux.all },
 };
 
@@ -2171,11 +2311,12 @@ test "no deadlock and no trap: Esc / Ctrl+C / environment events always lead bac
                 for (std.enums.values(Event)) |e| {
                     if (!isExitEvent(e)) continue;
                     for (step(s, e).slice()) |succ| {
-                        if (g.index.get(keyOf(succ.s))) |j| {
-                            if (home[j]) {
-                                home[i] = true;
-                                changed = true;
-                            }
+                        // A successor outside this slice that is a plain main state is covered by the
+                        // `main` slice (where every state is proven to reach home).
+                        const ok = if (g.index.get(keyOf(succ.s))) |j| home[j] else succ.s.base == .main and succ.s.overlay == .none;
+                        if (ok) {
+                            home[i] = true;
+                            changed = true;
                         }
                     }
                     if (home[i]) break;
@@ -2262,12 +2403,13 @@ test "overlay and modal base freeze the main context" {
             const captured = s.overlay != .none or s.base != .main;
             if (!captured) continue;
             for (std.enums.values(Event)) |e| {
-                if (!isUserEvent(e) or e == .ctrl_c) continue;
+                if (!isUserEvent(e) or e == .ctrl_c or e == .paste) continue; // paste is inserted under any layer
                 for (step(s, e).slice()) |succ| {
                     const n = succ.s;
                     // Ctrl+P / Esc may close the layer; nothing may touch the composer or queue.
                     if (n.composer != s.composer or n.queue != s.queue or n.qf != s.qf or n.stash != s.stash or n.block != s.block) {
                         if (s.overlay == .none and s.base == .setup_choice) continue; // requireProvider keeps composer
+                        if (s.origin) continue; // closing a /command panel restores the parked command text
                         std.debug.print("LEAK {s} in {s}/{s}: composer {s}->{s}\n", .{ @tagName(e), @tagName(s.overlay), @tagName(s.base), @tagName(s.composer), @tagName(n.composer) });
                         return error.ContextLeak;
                     }
@@ -2338,6 +2480,7 @@ fn with(s: State, comptime f: anytype) State {
 fn idleSession(l: Layout) State {
     var s = initial(l);
     s.phase = .idle;
+    s.hist = true; // a prompt was sent before
     return s;
 }
 
@@ -2347,58 +2490,65 @@ fn runningSession(l: Layout) State {
     return s;
 }
 
+/// A session whose prompt history is empty, so `Up` cannot recall text: the start of "type a new message" tasks.
+fn fresh(s: State) State {
+    var t = s;
+    t.hist = false;
+    return t;
+}
+
 pub fn tasks(l: Layout) [17]Task {
     const m: Slice = .{ .kind = .any, .aux = Slice.Aux.all };
     const b = m;
     const o = m;
-    const typed_draft = with(idleSession(l), struct {
+    const typed_draft = with(fresh(idleSession(l)), struct {
         fn f(t: *State) void {
             t.composer = .text;
         }
     }.f);
-    const approval = with(runningSession(l), struct {
+    const approval = with(fresh(runningSession(l)), struct {
         fn f(t: *State) void {
             t.overlay = .ap_list;
         }
     }.f);
-    const question = with(runningSession(l), struct {
+    const question = with(fresh(runningSession(l)), struct {
         fn f(t: *State) void {
             t.overlay = .q_list;
         }
     }.f);
-    const preview = with(idleSession(l), struct {
+    const preview = with(fresh(idleSession(l)), struct {
         fn f(t: *State) void {
             t.overlay = .preview;
         }
     }.f);
-    const diff = with(idleSession(l), struct {
+    const diff = with(fresh(idleSession(l)), struct {
         fn f(t: *State) void {
             t.diff = true;
         }
     }.f);
-    const queued = with(runningSession(l), struct {
+    const queued = with(fresh(runningSession(l)), struct {
         fn f(t: *State) void {
             t.queue = 1;
         }
     }.f);
     return .{
         .{ .name = "send a message", .layout = l, .start = initial(l), .slice = m, .goal = goalRunning },
-        .{ .name = "interrupt a running turn", .layout = l, .start = runningSession(l), .slice = m, .goal = goalInterrupting },
-        .{ .name = "open settings", .layout = l, .start = idleSession(l), .slice = b, .goal = goalSettings },
-        .{ .name = "open the model picker", .layout = l, .start = idleSession(l), .slice = b, .goal = goalModelPicker },
-        .{ .name = "open the provider manager", .layout = l, .start = idleSession(l), .slice = b, .goal = goalProviderMgr },
-        .{ .name = "open the rewind panel", .layout = l, .start = idleSession(l), .slice = b, .goal = goalRewind },
-        .{ .name = "quit", .layout = l, .start = idleSession(l), .slice = m, .goal = goalQuit },
+        .{ .name = "interrupt a running turn", .layout = l, .start = fresh(runningSession(l)), .slice = m, .goal = goalInterrupting },
+        .{ .name = "open settings", .layout = l, .start = fresh(idleSession(l)), .slice = b, .goal = goalSettings },
+        .{ .name = "open the model picker", .layout = l, .start = fresh(idleSession(l)), .slice = b, .goal = goalModelPicker },
+        .{ .name = "open the provider manager", .layout = l, .start = fresh(idleSession(l)), .slice = b, .goal = goalProviderMgr },
+        .{ .name = "open the rewind panel", .layout = l, .start = fresh(idleSession(l)), .slice = b, .goal = goalRewind },
+        .{ .name = "quit", .layout = l, .start = fresh(idleSession(l)), .slice = m, .goal = goalQuit },
         .{ .name = "clear the draft", .layout = l, .start = typed_draft, .slice = m, .goal = goalClearDraft },
         .{ .name = "approve a tool call once", .layout = l, .start = approval, .slice = o, .goal = goalApprove },
         .{ .name = "answer a question", .layout = l, .start = question, .slice = o, .goal = goalAnswer },
-        .{ .name = "queue a follow-up while running", .layout = l, .start = runningSession(l), .slice = m, .goal = goalQueued },
+        .{ .name = "queue a follow-up while running", .layout = l, .start = fresh(runningSession(l)), .slice = m, .goal = goalQueued },
         .{ .name = "review the latest diff", .layout = l, .start = diff, .slice = b, .goal = goalReview },
         .{ .name = "close an image preview", .layout = l, .start = preview, .slice = o, .goal = goalClosePreview },
         .{ .name = "connect a provider (first run)", .layout = l, .start = firstRun(l), .slice = b, .goal = goalConnect },
-        .{ .name = "switch model", .layout = l, .start = idleSession(l), .slice = b, .goal = goalSwitchModel },
+        .{ .name = "switch model", .layout = l, .start = fresh(idleSession(l)), .slice = b, .goal = goalSwitchModel },
         .{ .name = "edit a queued message", .layout = l, .start = queued, .slice = m, .goal = goalEditQueue },
-        .{ .name = "open the status panel", .layout = l, .start = idleSession(l), .slice = b, .goal = goalStatus },
+        .{ .name = "open the status panel", .layout = l, .start = fresh(idleSession(l)), .slice = b, .goal = goalStatus },
     };
 }
 
