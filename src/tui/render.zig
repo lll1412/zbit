@@ -5175,7 +5175,39 @@ fn renderConnection(fa: std.mem.Allocator, win: vaxis.Window, state: *TuiAppStat
             else => "",
         },
     };
-    try drawField(fa, win, @intCast(@min(rows, first + 2 + @as(u16, @intFromBool(rows >= 5)))), 3, w, message, if (form.problem == .none) muted else .{ .fg = tokens.err, .bg = tokens.bg_card });
+    const msg_row: usize = @min(rows, first + 2 + @as(u16, @intFromBool(rows >= 5)));
+    const msg_style: vaxis.Style = if (form.problem == .none) muted else .{ .fg = tokens.err, .bg = tokens.bg_card };
+    // A sentence that does not fit continues on a second row instead of ending in `…`. With no row
+    // left below, it takes the spacer row above it.
+    const msg_lines = try keepClosingPunctuationOffLineStart(fa, try wrapTextToWidth(fa, message, w -| 4));
+    const shown_lines: usize = @min(msg_lines.len, 2);
+    const start_row: usize = if (shown_lines == 2 and msg_row + 1 >= rows and msg_row > first + 2) msg_row - 1 else msg_row;
+    const row_budget: usize = if (start_row + 2 <= rows or start_row < msg_row) 2 else 1;
+    for (msg_lines[0..@min(shown_lines, row_budget)], 0..) |line, li| {
+        const cut = li + 1 == row_budget and msg_lines.len > row_budget;
+        const shown = if (cut) try truncateUtf8ToWidth(fa, try fa.print("{s}…", .{line}), w -| 4) else line;
+        try drawField(fa, win, @intCast(start_row + li), 3, w, shown, msg_style);
+    }
+}
+
+/// CJK line-breaking rule: a line must not start with closing punctuation (`。`, `，`, `）`...).
+/// Moves the last glyph of the previous line down so the mark keeps its word company.
+/// Lines are borrowed from the input slices or allocated in the frame arena `fa`.
+fn keepClosingPunctuationOffLineStart(fa: std.mem.Allocator, lines: []const []const u8) ![]const []const u8 {
+    const closing = "。，、！？；：）】》”’…";
+    const out = try fa.dupe([]const u8, lines);
+    for (1..out.len) |i| {
+        const cur = out[i];
+        if (cur.len < 3 or out[i - 1].len < 3) continue;
+        const first = cur[0..(std.unicode.utf8ByteSequenceLength(cur[0]) catch 1)];
+        if (first.len < 3 or std.mem.indexOf(u8, closing, first) == null) continue;
+        const prev = out[i - 1];
+        var start = prev.len - 1;
+        while (start > 0 and prev[start] & 0xC0 == 0x80) start -= 1;
+        out[i] = try fa.print("{s}{s}", .{ prev[start..], cur });
+        out[i - 1] = prev[0..start];
+    }
+    return out;
 }
 
 fn renderCtrlPConfigTab(

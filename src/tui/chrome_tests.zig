@@ -2441,7 +2441,7 @@ test "settings overlay retains the same coordinates across a first draft, subpag
 
 // ════════════════ UX audit scenes (metrics harness) ════════════════
 
-const UxScene = enum { welcome, chat, slash, at_ref, settings, usage, status, help, timeline, approval, question, failed, picker, sidebar, todos };
+const UxScene = enum { welcome, chat, slash, at_ref, settings, usage, status, help, timeline, approval, question, failed, picker, sidebar, todos, setup_choice, setup_address, setup_failed };
 
 fn uxType(h: *Harness, text: []const u8) !void {
     var it = (try std.unicode.Utf8View.init(text)).iterator();
@@ -2456,11 +2456,31 @@ fn uxSetup(h: *Harness, scene: UxScene) !void {
     h.state.focus_layout = true;
     h.state.chrome.sidebar_hidden = true;
     h.state.timeline_prefs = TuiAppState.focus_defaults;
-    if (scene == .welcome) return;
+    switch (scene) {
+        .welcome => return,
+        // First-run provider setup replaces the welcome card; there is no transcript yet.
+        .setup_choice => {
+            h.state.connectionStep(.choice);
+            h.state.panel.openTab(.config);
+            return;
+        },
+        .setup_address => {
+            h.state.connectionStep(.address);
+            h.state.panel.openTab(.config);
+            return;
+        },
+        .setup_failed => {
+            h.state.connectionStep(.failed);
+            h.state.connection.problem = .offline;
+            h.state.panel.openTab(.config);
+            return;
+        },
+        else => {},
+    }
     try h.state.md.appendUserMessage(h.alloc, "你好，请总结 README 👨‍👩‍👧‍👦 and https://example.com/a/very/long/path/that/never/breaks/anywhere.html");
     try h.state.md.feedText(h.alloc, "# 概览 Overview\n\nzbit 是一个 **高性能** 的 coding agent，支持 `flock` 与 emoji 🚀🔥 混排；URL: https://raw.githubusercontent.com/lll1412/zbit/main/install.sh\n\n| 名称 | Name | 说明 |\n| --- | --- | --- |\n| 内存 | memory | 五层 5-tier |\n\n```zig\nconst x = @as(u32, 0xDEADBEEF); // 这是一个很长很长很长很长很长很长很长很长很长的注释\n```\n");
     switch (scene) {
-        .welcome, .chat => {},
+        .welcome, .chat, .setup_choice, .setup_address, .setup_failed => {},
         .slash => try uxType(h, "/"),
         .at_ref => try uxType(h, "@"),
         .settings => h.state.panel.openTab(.config),
@@ -2512,6 +2532,8 @@ const UxIssue = enum {
     approval_target_hidden,
     /// A failed turn shows the raw Zig error name (`ConnectionRefused`) outside the `[error]` transcript row.
     raw_error_name,
+    /// A provider-setup error sentence is cut with `…` although the panel has a spare row for it.
+    setup_message_cut,
     /// The home footer shows `/` and `Ctrl+P` without saying what they do.
     home_keys_unlabeled,
     /// The model picker lost its primary action (`Enter Apply`) to secondary help.
@@ -2625,6 +2647,20 @@ fn uxScanScene(h: *Harness, gpa: std.mem.Allocator, scan: *UxScan, scene: UxScen
         }
         if (!found) try scan.hit(gpa, .home_keys_unlabeled, scene, en, w, rows, "(`Ctrl+P` has no label)");
     }
+    // 3b1b. the setup failure sentence ends in `network.` / `网络。` on screen (it may wrap inside 网络)
+    if (scene == .setup_failed and w >= 40) {
+        var found = false;
+        r = 0;
+        while (r < rows) : (r += 1) {
+            const text = try uxRow(h, r);
+            defer gpa.free(text);
+            if (uxContains(text, &.{ "network.", "网络。", "络。" })) found = true;
+            // CJK rule: no line may start with closing punctuation.
+            const inner = std.mem.trimStart(u8, std.mem.trimStart(u8, text, " │"), " ");
+            if (std.mem.startsWith(u8, inner, "。")) try scan.hit(gpa, .setup_message_cut, scene, en, w, rows, text);
+        }
+        if (!found) try scan.hit(gpa, .setup_message_cut, scene, en, w, rows, "(setup failure sentence is cut)");
+    }
     // 3b2. the picker's footer keeps `Enter Apply`
     if (scene == .picker) {
         var found = false;
@@ -2704,7 +2740,7 @@ fn uxSnapshot(h: *Harness, gpa: std.mem.Allocator, scene: []const u8) !void {
     try cwd.writeFile(std.testing.io, .{ .sub_path = name, .data = out.items });
 }
 
-const ux_scenes = [_]UxScene{ .welcome, .chat, .slash, .at_ref, .settings, .usage, .status, .help, .timeline, .approval, .question, .failed, .picker, .sidebar, .todos };
+const ux_scenes = [_]UxScene{ .welcome, .chat, .slash, .at_ref, .settings, .usage, .status, .help, .timeline, .approval, .question, .failed, .picker, .sidebar, .todos, .setup_choice, .setup_address, .setup_failed };
 const ux_sizes = [_][2]u16{ .{ 40, 24 }, .{ 60, 24 }, .{ 80, 24 }, .{ 100, 30 }, .{ 120, 40 }, .{ 160, 50 } };
 
 fn uxRunScan(gpa: std.mem.Allocator, scan: *UxScan) !void {
@@ -2738,12 +2774,13 @@ test "UX metrics: layout scan over 11 scenes x 6 sizes x 2 languages" {
         .box_edge_misaligned = 0,
         .primary_action_hidden = 0,
         .home_keys_unlabeled = 0,
+        .setup_message_cut = 0,
     });
     var over = false;
     for (std.enums.values(UxIssue)) |k| {
         if (scan.counts[@backingInt(k)] > budget.get(k)) over = true;
     }
-    if (over or scan.total() > 0) std.debug.print("\nUX-SCAN total={d} (budget {d})\n{s}", .{ scan.total(), budget.get(.wide_glyph_at_edge) + budget.get(.hint_without_verb) + budget.get(.label_cut_by_column) + budget.get(.approval_target_hidden) + budget.get(.raw_error_name) + budget.get(.box_edge_misaligned) + budget.get(.primary_action_hidden) + budget.get(.home_keys_unlabeled), scan.detail.items });
+    if (over or scan.total() > 0) std.debug.print("\nUX-SCAN total={d} (budget {d})\n{s}", .{ scan.total(), budget.get(.wide_glyph_at_edge) + budget.get(.hint_without_verb) + budget.get(.label_cut_by_column) + budget.get(.approval_target_hidden) + budget.get(.raw_error_name) + budget.get(.box_edge_misaligned) + budget.get(.primary_action_hidden) + budget.get(.home_keys_unlabeled) + budget.get(.setup_message_cut), scan.detail.items });
     for (std.enums.values(UxIssue)) |k| try std.testing.expect(scan.counts[@backingInt(k)] <= budget.get(k));
 }
 
