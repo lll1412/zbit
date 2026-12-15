@@ -1295,6 +1295,7 @@ pub const Session = struct {
 
     fn toolBaseCwd(self: *const Session) []const u8 {
         if (self.session_cwd.len > 0) return self.session_cwd;
+        if (self.ext.cwd.len > 0) return self.ext.cwd;
         return ".";
     }
 
@@ -1407,17 +1408,25 @@ pub const Session = struct {
     /// 对账单个 outcome_unknown 调用：保留原分支/turn/step 元数据持久化 tool_committed WAL 并解除其阻塞；找到返回 true。
     pub fn reconcileUnknownCall(self: *Session, call_id: []const u8, resolution_note: []const u8) !bool {
         if (!self.state_op_mutex.tryLock()) return error.SessionBusy;
-        defer self.state_op_mutex.unlock(self.io);
+        var state_locked = true;
+        defer if (state_locked) self.state_op_mutex.unlock(self.io);
 
         const l0 = self.allocs.l0;
         var found_idx: ?usize = null;
-        for (self.unknown_calls.items, 0..) |cid, idx| {
-            if (std.mem.eql(u8, cid, call_id)) {
-                found_idx = idx;
-                break;
+        {
+            self.history_mutex.lockUncancelable(self.io);
+            defer self.history_mutex.unlock(self.io);
+            for (self.unknown_calls.items, 0..) |cid, idx| {
+                if (std.mem.eql(u8, cid, call_id)) {
+                    found_idx = idx;
+                    break;
+                }
             }
         }
         const idx = found_idx orelse {
+            // Release parent state_op_mutex before acquiring child lease/state_op_mutex (ADR-15 lock order).
+            state_locked = false;
+            self.state_op_mutex.unlock(self.io);
             return reconcileChildUnknownCallImpl(self, null, call_id, resolution_note);
         };
 
@@ -1612,9 +1621,12 @@ pub const Session = struct {
             }
         }
         for (files.items) |*file| {
-            const current = readRestoreFile(self.io, alloc, self.toolBaseCwd(), file.first.path) catch {
-                file.conflict = true;
-                continue;
+            const current = readRestoreFile(self.io, alloc, self.toolBaseCwd(), file.first.path) catch |err| switch (err) {
+                error.SnapshotFileTooLarge, error.OutOfMemory => return err,
+                else => {
+                    file.conflict = true;
+                    continue;
+                },
             };
             defer alloc.free(current);
             if (!matchesDigest(current, file.latest)) file.conflict = true;
@@ -1643,7 +1655,10 @@ pub const Session = struct {
         };
         const original = try self.originalBytes(alloc, selected.first);
         defer alloc.free(original);
-        const current = readRestoreFile(self.io, alloc, self.toolBaseCwd(), selected.first.path) catch null;
+        const current = readRestoreFile(self.io, alloc, self.toolBaseCwd(), selected.first.path) catch |err| switch (err) {
+            error.SnapshotFileTooLarge, error.OutOfMemory => return err,
+            else => null,
+        };
         defer if (current) |bytes| alloc.free(bytes);
         const disk = current orelse "";
         var src = std.mem.splitScalar(u8, disk, '\n');
@@ -1678,6 +1693,7 @@ pub const Session = struct {
     pub fn rewindScoped(self: *Session, turn_idx: u32, restore_files: bool, files_only: bool) !RewindResult {
         if (!self.state_op_mutex.tryLock()) return error.SessionBusy;
         defer self.state_op_mutex.unlock(self.io);
+        if ((restore_files or files_only) and self.hasActiveTreeWork()) return error.SessionBusy;
         const l0 = self.allocs.l0;
         const target = self.rewindTarget(turn_idx);
         const target_msg_count = target.messages;
@@ -1896,6 +1912,7 @@ pub const Session = struct {
     pub fn compactSession(self: *Session, focus: []const u8) !CompactionResult {
         if (!self.state_op_mutex.tryLock()) return error.SessionBusy;
         defer self.state_op_mutex.unlock(self.io);
+        if (self.hasActiveTreeWork()) return error.SessionBusy;
         return self.compactSessionLocked(focus, null);
     }
 
@@ -3955,7 +3972,7 @@ pub const Session = struct {
 
     // A completed child may still own live jobs or grandchildren. Child records
     // borrow manager-owned sessions until teardown. Lock only from parent to child.
-    fn hasActiveTreeWork(self: *Session) bool {
+    pub fn hasActiveTreeWork(self: *Session) bool {
         if (self.jobs.activeCount() != 0) return true;
         self.mailbox_mutex.lockUncancelable(self.io);
         defer self.mailbox_mutex.unlock(self.io);
@@ -4050,15 +4067,21 @@ pub const Session = struct {
         var next_path_dup: ?[]u8 = try l0.dupe(u8, target_wal_path);
         errdefer if (next_path_dup) |p| l0.free(p);
 
-        // 先在局部暂存区完成全部可失败水合，再无错发布到 self；任意失败均保持旧会话完好。
-        var staged = try stageWalHydrationFromRecords(self, tree.parent.records, tree.parent.unknown_meta);
-        errdefer staged.deinit(l0);
+        const target_blobs_ptr = if (target_blob_dir.len > 0) &target_blobs else activeBlobs(self);
+        var pre_pub = try preparePrePublicationTreeRecovery(
+            self,
+            target_blobs_ptr,
+            target_wal_path,
+            &new_wal.?,
+            &tree,
+        );
+        defer pre_pub.deinit(l0);
 
         const old_empty = (self.auto_remove_empty_wal and self.history.items.len == 0 and self.next_turn_id == 1 and self.active_wal_path.len > 0);
         const old_path = self.active_wal_path;
 
         var committed_wal = new_wal.?;
-        committed_wal.next_seq = staged.last_seq + 1;
+        committed_wal.next_seq = @max(pre_pub.staged.last_seq + 1, committed_wal.next_seq);
         new_wal = null;
         const committed_flock = new_flock.?;
         new_flock = null;
@@ -4075,12 +4098,12 @@ pub const Session = struct {
         self.wal = committed_wal;
         self.flock = committed_flock;
         self.active_wal_path = committed_path;
-        self.wal_health = tree.parent.health;
+        self.wal_health = pre_pub.wal_health;
         self.auto_remove_empty_wal = false;
 
         resetPerSessionRuntimeState(self);
-        commitStagedWalHydration(self, &staged, true);
-        applySessionTreeJointRecoveryFromTree(self, self.active_wal_path, &tree, true) catch {};
+        commitStagedWalHydration(self, &pre_pub.staged, true);
+        commitStagedTreeChildren(self, &pre_pub.tree_children);
         traceEmitSessionWal(self);
     }
 
@@ -6176,8 +6199,12 @@ fn createInternalWithPreopenedWal(
         null;
     errdefer if (role_prompt_copy) |rpc| l0.free(rpc);
 
+    const resolved_cwd = try resolveInitialSessionWorkspace(io, l0, cfg.cwd, ext.cwd);
+    errdefer l0.free(resolved_cwd);
+
     var eff_cfg_for_prompt = cfg;
     eff_cfg_for_prompt.role_system_prompt = role_prompt_copy;
+    eff_cfg_for_prompt.cwd = resolved_cwd;
     const built = try buildFrozenSystemPrompt(l0, io, eff_cfg_for_prompt, ext, reg, tools_json);
     errdefer l0.free(built.prompt);
 
@@ -6202,12 +6229,6 @@ fn createInternalWithPreopenedWal(
     errdefer if (owned_sessions_dir.len > 0) l0.free(owned_sessions_dir);
     const owned_blob_dir: []u8 = if (cfg.blob_dir.len > 0) try l0.dupe(u8, cfg.blob_dir) else &.{};
     errdefer if (owned_blob_dir.len > 0) l0.free(owned_blob_dir);
-
-    const resolved_cwd: []u8 = if (cfg.cwd) |c|
-        if (c.len > 0) try resolveWorkspaceRootAbs(io, l0, c) else &.{}
-    else
-        &.{};
-    errdefer if (resolved_cwd.len > 0) l0.free(resolved_cwd);
 
     const cloned_lineage: ?SessionLineage = if (cfg.lineage) |lin| try cloneSessionLineage(l0, lin) else null;
     errdefer if (cloned_lineage) |lin| freeSessionLineage(l0, lin);
@@ -6259,7 +6280,7 @@ fn createInternalWithPreopenedWal(
     errdefer {
         s.jobs.deinit();
     }
-    if (s.session_cwd.len > 0) try s.jobs.setWorkspaceRoot(s.session_cwd);
+    try s.jobs.setWorkspaceRoot(s.session_cwd);
     if (activeBlobs(s).root_dir.len > 0) {
         s.jobs.attachBlobStore(activeBlobs(s));
     }
@@ -7143,23 +7164,30 @@ fn normalizePathLexical(alloc: std.mem.Allocator, abs_path: []const u8) ![]u8 {
 }
 
 fn resolveWorkspaceRootAbs(io: std.Io, alloc: std.mem.Allocator, cwd_raw: []const u8) ![]u8 {
-    if (std.Io.Dir.cwd().realPathFileAlloc(io, if (cwd_raw.len > 0) cwd_raw else ".", alloc)) |rp| {
-        defer alloc.free(rp);
-        return alloc.dupe(u8, rp);
-    } else |_| {}
-    if (cwd_raw.len > 0 and std.fs.path.isAbsolute(cwd_raw)) {
-        return normalizePathLexical(alloc, cwd_raw);
-    }
+    const target = if (cwd_raw.len > 0) cwd_raw else ".";
+    var dir = std.Io.Dir.cwd().openDir(io, target, .{}) catch return error.InvalidWorkspaceRoot;
+    defer dir.close(io);
     var buf: [std.fs.max_path_bytes]u8 = undefined;
-    if (std.Io.Dir.cwd().realPath(io, &buf)) |n| {
-        if (cwd_raw.len == 0 or std.mem.eql(u8, cwd_raw, ".")) {
-            return alloc.dupe(u8, buf[0..n]);
-        }
-        const joined = try std.fs.path.join(alloc, &.{ buf[0..n], cwd_raw });
-        defer alloc.free(joined);
-        return normalizePathLexical(alloc, joined);
-    } else |_| {}
-    return alloc.dupe(u8, if (cwd_raw.len > 0) cwd_raw else "/");
+    const n = dir.realPath(io, &buf) catch return error.InvalidWorkspaceRoot;
+    return alloc.dupe(u8, buf[0..n]);
+}
+
+fn resolveInitialSessionWorkspace(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    cfg_cwd: ?[]const u8,
+    ext_cwd: []const u8,
+) ![]u8 {
+    if (cfg_cwd) |c| {
+        if (c.len > 0) return resolveWorkspaceRootAbs(io, alloc, c);
+    }
+    if (ext_cwd.len > 0) {
+        return resolveWorkspaceRootAbs(io, alloc, ext_cwd) catch |err| switch (err) {
+            error.InvalidWorkspaceRoot => resolveWorkspaceRootAbs(io, alloc, "."),
+            else => err,
+        };
+    }
+    return resolveWorkspaceRootAbs(io, alloc, ".");
 }
 
 fn pathHasWorkspacePrefix(norm_target: []const u8, ws_norm: []const u8) bool {
@@ -11230,13 +11258,27 @@ fn writePreviewString(w: *std.Io.Writer, text: []const u8) !void {
     try std.json.Stringify.encodeJsonString(if (std.unicode.utf8ValidateSlice(clipped)) clipped else "(binary)", .{}, w);
 }
 
-fn readRestoreFile(io: std.Io, alloc: std.mem.Allocator, cwd_path: []const u8, path: []const u8) ![]u8 {
-    const resolved = try resolveSessionPath(cwd_path, alloc, path);
-    defer alloc.free(resolved);
+fn readRestoreFileResolved(io: std.Io, alloc: std.mem.Allocator, resolved: []const u8) ![]u8 {
     const cwd = std.Io.Dir.cwd();
     const st = try cwd.statFile(io, resolved, .{ .follow_symlinks = false });
     if (st.kind != .file) return error.ExternalEdit;
-    return cwd.readFileAlloc(io, resolved, alloc, .limited(8 * 1024 * 1024));
+    const max_restore_bytes: usize = 8 * 1024 * 1024;
+    if (st.size > max_restore_bytes) return error.SnapshotFileTooLarge;
+    const bytes = cwd.readFileAlloc(io, resolved, alloc, .limited(max_restore_bytes +| 1)) catch |err| switch (err) {
+        error.StreamTooLong => return error.SnapshotFileTooLarge,
+        else => return err,
+    };
+    if (bytes.len > max_restore_bytes) {
+        alloc.free(bytes);
+        return error.SnapshotFileTooLarge;
+    }
+    return bytes;
+}
+
+fn readRestoreFile(io: std.Io, alloc: std.mem.Allocator, cwd_path: []const u8, path: []const u8) ![]u8 {
+    const resolved = try resolveSessionPath(cwd_path, alloc, path);
+    defer alloc.free(resolved);
+    return readRestoreFileResolved(io, alloc, resolved);
 }
 
 fn writeFileAtomicSync(io: std.Io, alloc: std.mem.Allocator, cwd_path: []const u8, path: []const u8, data: []const u8, expected: [32]u8) !void {
@@ -11256,7 +11298,10 @@ fn writeFileAtomicSync(io: std.Io, alloc: std.mem.Allocator, cwd_path: []const u
 
     try atomic.file.writeStreamingAll(io, data);
     try atomic.file.sync(io);
-    const current = readRestoreFile(io, alloc, cwd_path, resolved) catch return error.ExternalEdit;
+    const current = readRestoreFileResolved(io, alloc, resolved) catch |err| switch (err) {
+        error.SnapshotFileTooLarge, error.OutOfMemory => return err,
+        else => return error.ExternalEdit,
+    };
     defer alloc.free(current);
     if (!matchesDigest(current, expected)) return error.ExternalEdit;
     try atomic.replace(io);
@@ -14533,7 +14578,7 @@ fn repairDescendantTreeBackfills(
             try repairDescendantTreeBackfills(io, l0, nc.child_wal_path, nc.nested_children);
         }
         if (nc.needs_child_interrupted_turn_end) {
-            appendInterruptedTurnEndToChildWal(io, l0, nc.child_wal_path, nc.child_turn_id, nc.child_steps) catch {};
+            try appendInterruptedTurnEndToChildWal(io, l0, nc.child_wal_path, nc.child_turn_id, nc.child_steps);
         }
         if (nc.needs_parent_not_started_backfill or nc.needs_parent_commit_backfill) {
             needs_parent_write = true;
@@ -14559,16 +14604,17 @@ fn repairDescendantTreeBackfills(
     }
 }
 
-fn appendWorkspaceUnknownCallsRecursive(
-    self: *Session,
+fn appendWorkspaceUnknownCallsToListRecursive(
+    l0: std.mem.Allocator,
+    list: *std.ArrayList(ChildWorkspaceUnknown),
+    count_atomic_opt: ?*std.atomic.Value(usize),
     children: []const store.ChildWalRecoveryReport,
 ) !void {
-    const l0 = self.allocs.l0;
     for (children) |cr| {
         if (cr.shared_workspace_fence) {
             for (cr.child_unknown_meta) |um| {
                 var dup = false;
-                for (self.child_workspace_unknown_calls.items) |wu| {
+                for (list.items) |wu| {
                     if (std.mem.eql(u8, wu.child_session_id, cr.child_id) and std.mem.eql(u8, wu.call_id, um.call_id)) {
                         dup = true;
                         break;
@@ -14581,7 +14627,7 @@ fn appendWorkspaceUnknownCallsRecursive(
                     errdefer l0.free(w_call);
                     const w_path = try l0.dupe(u8, cr.child_wal_path);
                     errdefer l0.free(w_path);
-                    try self.child_workspace_unknown_calls.append(l0, .{
+                    try list.append(l0, .{
                         .child_session_id = w_cid,
                         .call_id = w_call,
                         .wal_path = w_path,
@@ -14589,14 +14635,247 @@ fn appendWorkspaceUnknownCallsRecursive(
                         .turn_id = um.turn_id,
                         .step_idx = um.step_idx,
                     });
-                    self.child_workspace_unknown_count.store(self.child_workspace_unknown_calls.items.len, .release);
+                    if (count_atomic_opt) |ca| ca.store(list.items.len, .release);
                 }
             }
         }
         if (cr.nested_children.len > 0) {
-            try appendWorkspaceUnknownCallsRecursive(self, cr.nested_children);
+            try appendWorkspaceUnknownCallsToListRecursive(l0, list, count_atomic_opt, cr.nested_children);
         }
     }
+}
+
+const StagedTreeChildren = struct {
+    children: std.ArrayList(ChildRecord) = .empty,
+    pending_completions: std.ArrayList(ChildCompletion) = .empty,
+    seen_completion_keys: std.StringHashMapUnmanaged(void) = .empty,
+    ws_unknowns: std.ArrayList(ChildWorkspaceUnknown) = .empty,
+
+    fn deinit(self: *StagedTreeChildren, l0: std.mem.Allocator) void {
+        for (self.children.items) |*cr| cr.deinit(l0);
+        self.children.deinit(l0);
+        for (self.pending_completions.items) |*pc| pc.deinit(l0);
+        self.pending_completions.deinit(l0);
+        var it = self.seen_completion_keys.iterator();
+        while (it.next()) |e| l0.free(e.key_ptr.*);
+        self.seen_completion_keys.deinit(l0);
+        for (self.ws_unknowns.items) |*wu| wu.deinit(l0);
+        self.ws_unknowns.deinit(l0);
+        self.* = .{};
+    }
+};
+
+const PrePublicationTreeRecovery = struct {
+    wal_health: store.WalHealth,
+    staged: StagedWalHydration = .{},
+    tree_children: StagedTreeChildren = .{},
+
+    fn deinit(self: *PrePublicationTreeRecovery, l0: std.mem.Allocator) void {
+        self.staged.deinit(l0);
+        self.tree_children.deinit(l0);
+    }
+};
+
+fn buildStagedTreeChildren(
+    l0: std.mem.Allocator,
+    parent_sid: []const u8,
+    active_tree: *const store.SessionTreeVerifiedReplay,
+) !StagedTreeChildren {
+    var out: StagedTreeChildren = .{};
+    errdefer out.deinit(l0);
+
+    const active_parent_gen = active_tree.parent.summary.branch_generation;
+    const empty_ref: store.OwnedPayloadRef = .{};
+    for (active_tree.children) |cr| {
+        const sub_st = recoveryStatusToSubagentStatus(cr.child_status);
+        const iso: ext_mod.AgentIsolation = if (std.mem.eql(u8, cr.isolation, "worktree")) .worktree else .shared_readonly;
+        const sum_src: []const u8 = if (cr.verified_report_json.len > 0)
+            clampUtf8Bytes(cr.verified_report_json, 512)
+        else if (cr.child_status == .not_started)
+            "not_started"
+        else if (cr.child_status == .needs_reconciliation)
+            "needs_reconciliation"
+        else if (cr.child_status == .interrupted)
+            "interrupted"
+        else
+            "";
+
+        const cid_d = try l0.dupe(u8, cr.child_id);
+        errdefer l0.free(cid_d);
+        const pid_d = try l0.dupe(u8, parent_sid);
+        errdefer l0.free(pid_d);
+        const role_d = try l0.dupe(u8, if (cr.role.len > 0) cr.role else "explore");
+        errdefer l0.free(role_d);
+        const obj_d = try l0.dupe(u8, cr.objective);
+        errdefer l0.free(obj_d);
+        const call_d: []u8 = if (cr.call_id.len > 0) try l0.dupe(u8, cr.call_id) else &.{};
+        errdefer if (call_d.len > 0) l0.free(call_d);
+        const wp_d: []u8 = if (cr.child_wal_path.len > 0) try l0.dupe(u8, cr.child_wal_path) else &.{};
+        errdefer if (wp_d.len > 0) l0.free(wp_d);
+        const sum_d: []u8 = if (sum_src.len > 0) try l0.dupe(u8, sum_src) else &.{};
+        errdefer if (sum_d.len > 0) l0.free(sum_d);
+
+        try out.children.append(l0, .{
+            .child_session_id = cid_d,
+            .parent_session_id = pid_d,
+            .role = role_d,
+            .objective = obj_d,
+            .call_id = call_d,
+            .host_op_id = cr.host_op_id,
+            .wal_path = wp_d,
+            .isolation = iso,
+            .background = cr.parent_is_background_receipt,
+            .parent_branch_generation = cr.parent_branch_generation,
+            .status = sub_st,
+            .steps = cr.child_steps,
+            .summary = sum_d,
+            .session = null,
+        });
+
+        if ((cr.parent_is_background_receipt or cr.parent_has_committed) and cr.parent_branch_generation == active_parent_gen) {
+            for (cr.unconsumed_bg_completions) |bg| {
+                const dedup_key = try l0.print("{s}:{d}:{d}", .{ cr.child_id, bg.child_generation, bg.child_turn_id });
+                if (out.seen_completion_keys.contains(dedup_key)) {
+                    l0.free(dedup_key);
+                } else {
+                    try out.seen_completion_keys.put(l0, dedup_key, {});
+                    const rec_err: []const u8 = if (bg.child_status == .needs_reconciliation)
+                        "needs_reconciliation"
+                    else if (bg.child_status == .not_started)
+                        "not_started"
+                    else if (bg.child_status == .interrupted)
+                        "crash_recovery_safe_boundary"
+                    else
+                        "";
+                    try appendPendingCompletion(l0, &out.pending_completions, .{
+                        .child_session_id = cr.child_id,
+                        .child_generation = bg.child_generation,
+                        .child_turn_id = bg.child_turn_id,
+                        .parent_branch_generation = cr.parent_branch_generation,
+                        .host_op_id = cr.host_op_id,
+                        .role = if (cr.role.len > 0) cr.role else "explore",
+                        .status = recoveryStatusToTurnEndStatus(bg.child_status),
+                        .err_msg = rec_err,
+                        .report_json = if (bg.verified_report_json.len > 0) bg.verified_report_json else "{}",
+                        .report_ref = if (bg.verified_report_ref) |*rr| rr else &empty_ref,
+                        .steps = bg.child_steps,
+                        .tokens = 0,
+                        .elapsed_ms = 0,
+                    });
+                }
+            }
+        }
+    }
+    try appendWorkspaceUnknownCallsToListRecursive(l0, &out.ws_unknowns, null, active_tree.children);
+    return out;
+}
+
+fn commitStagedTreeChildren(self: *Session, staged_tc: *StagedTreeChildren) void {
+    self.mailbox_mutex.lockUncancelable(self.io);
+    defer self.mailbox_mutex.unlock(self.io);
+    self.children = staged_tc.children;
+    staged_tc.children = .empty;
+    self.pending_completions = staged_tc.pending_completions;
+    staged_tc.pending_completions = .empty;
+    self.seen_completion_keys = staged_tc.seen_completion_keys;
+    staged_tc.seen_completion_keys = .empty;
+    self.child_workspace_unknown_calls = staged_tc.ws_unknowns;
+    staged_tc.ws_unknowns = .empty;
+    self.child_workspace_unknown_count.store(self.child_workspace_unknown_calls.items.len, .release);
+    if (self.pending_completions.items.len > 0) {
+        self.mailbox_cond.broadcast(self.io);
+    }
+}
+
+fn preparePrePublicationTreeRecovery(
+    self: *Session,
+    blobs: *const store.BlobStore,
+    wal_path: []const u8,
+    dest_wal: *store.WalWriter,
+    tree: *const store.SessionTreeVerifiedReplay,
+) !PrePublicationTreeRecovery {
+    const l0 = self.allocs.l0;
+    if (tree.parent.health == .halted_corrupt) return error.WalCorrupt;
+
+    var staged = try stageWalHydrationFromRecords(self, tree.parent.records, tree.parent.unknown_meta);
+    errdefer staged.deinit(l0);
+
+    if (tree.parent.summary.last_seq + 1 > dest_wal.next_seq) {
+        dest_wal.next_seq = tree.parent.summary.last_seq + 1;
+    }
+
+    var any_child_repair = false;
+    for (tree.children) |*cr| {
+        if (cr.nested_children.len > 0) {
+            try repairDescendantTreeBackfills(self.io, l0, cr.child_wal_path, cr.nested_children);
+            any_child_repair = true;
+        }
+        if (cr.needs_child_interrupted_turn_end) {
+            try appendInterruptedTurnEndToChildWal(self.io, l0, cr.child_wal_path, cr.child_turn_id, cr.child_steps);
+            any_child_repair = true;
+        }
+    }
+
+    var after_child_tree_opt: ?store.SessionTreeVerifiedReplay = if (any_child_repair)
+        try store.WalReader.init(wal_path).replaySessionTreeVerified(self.io, l0, blobs, .{ .repair_torn_tail = false })
+    else
+        null;
+    defer if (after_child_tree_opt) |*ct| ct.deinit(l0);
+    const pre_parent_tree: *const store.SessionTreeVerifiedReplay = if (after_child_tree_opt) |*ct| ct else tree;
+
+    var any_parent_backfill = false;
+    for (pre_parent_tree.children) |*cr| {
+        if (try appendParentBackfillRecordsToWal(self.io, l0, dest_wal, cr)) {
+            any_parent_backfill = true;
+        }
+    }
+
+    var reloaded_tree_opt: ?store.SessionTreeVerifiedReplay = if (any_parent_backfill)
+        try store.WalReader.init(wal_path).replaySessionTreeVerified(self.io, l0, blobs, .{ .repair_torn_tail = false })
+    else
+        null;
+    defer if (reloaded_tree_opt) |*rt| rt.deinit(l0);
+
+    const active_tree: *const store.SessionTreeVerifiedReplay = if (reloaded_tree_opt) |*rt| rt else pre_parent_tree;
+    if (active_tree.parent.health == .halted_corrupt) return error.WalCorrupt;
+
+    if (any_parent_backfill) {
+        const next_staged = try stageWalHydrationFromRecords(self, active_tree.parent.records, active_tree.parent.unknown_meta);
+        staged.deinit(l0);
+        staged = next_staged;
+        if (staged.last_seq + 1 > dest_wal.next_seq) {
+            dest_wal.next_seq = staged.last_seq + 1;
+        }
+    }
+
+    const parent_sid: []const u8 = if (self.lineage) |lin|
+        lin.session_id
+    else if (self.root_session_id_owned.len > 0)
+        self.root_session_id_owned
+    else if (wal_path.len > 0) blk: {
+        const base = std.fs.path.basename(wal_path);
+        break :blk if (std.mem.endsWith(u8, base, ".wal")) base[0 .. base.len - ".wal".len] else base;
+    } else self.sessionId();
+    var tree_children = try buildStagedTreeChildren(l0, parent_sid, active_tree);
+    errdefer tree_children.deinit(l0);
+
+    return .{
+        .wal_health = active_tree.parent.health,
+        .staged = staged,
+        .tree_children = tree_children,
+    };
+}
+
+fn appendWorkspaceUnknownCallsRecursive(
+    self: *Session,
+    children: []const store.ChildWalRecoveryReport,
+) !void {
+    try appendWorkspaceUnknownCallsToListRecursive(
+        self.allocs.l0,
+        &self.child_workspace_unknown_calls,
+        &self.child_workspace_unknown_count,
+        children,
+    );
 }
 
 fn applySessionTreeJointRecoveryFromTree(
@@ -14617,13 +14896,12 @@ fn applySessionTreeJointRecoveryFromTree(
     var any_child_repair = false;
     for (tree.children) |*cr| {
         if (cr.nested_children.len > 0) {
-            repairDescendantTreeBackfills(self.io, l0, cr.child_wal_path, cr.nested_children) catch {};
+            try repairDescendantTreeBackfills(self.io, l0, cr.child_wal_path, cr.nested_children);
             any_child_repair = true;
         }
         if (cr.needs_child_interrupted_turn_end) {
-            if (appendInterruptedTurnEndToChildWal(self.io, l0, cr.child_wal_path, cr.child_turn_id, cr.child_steps)) |_| {
-                any_child_repair = true;
-            } else |_| {}
+            try appendInterruptedTurnEndToChildWal(self.io, l0, cr.child_wal_path, cr.child_turn_id, cr.child_steps);
+            any_child_repair = true;
         }
     }
 
@@ -14794,7 +15072,7 @@ fn reconcileChildUnknownCallImpl(
 ) anyerror!bool {
     const l0 = self.allocs.l0;
 
-    var match_idx: ?usize = null;
+    var found_match = false;
     var match_cid: []u8 = &.{};
     var match_wal: []u8 = &.{};
     var match_bg: u32 = 0;
@@ -14804,12 +15082,12 @@ fn reconcileChildUnknownCallImpl(
     {
         self.mailbox_mutex.lockUncancelable(self.io);
         defer self.mailbox_mutex.unlock(self.io);
-        for (self.child_workspace_unknown_calls.items, 0..) |wu, idx| {
+        for (self.child_workspace_unknown_calls.items) |wu| {
             if (child_session_id_opt) |csid| {
                 if (csid.len > 0 and !std.mem.eql(u8, wu.child_session_id, csid)) continue;
             }
             if (std.mem.eql(u8, wu.call_id, call_id)) {
-                match_idx = idx;
+                found_match = true;
                 match_cid = try l0.dupe(u8, wu.child_session_id);
                 errdefer l0.free(match_cid);
                 match_wal = try l0.dupe(u8, wu.wal_path);
@@ -14825,7 +15103,7 @@ fn reconcileChildUnknownCallImpl(
         if (match_wal.len > 0) l0.free(match_wal);
     }
 
-    if (match_idx == null) {
+    if (!found_match) {
         if (child_session_id_opt) |csid| {
             if (csid.len > 0) {
                 if (!isSafeSessionIdBasename(csid)) return false;
@@ -14936,7 +15214,7 @@ fn reconcileChildUnknownCallImpl(
     var live_reconciled = false;
     var offline_reconciled = false;
     var offline_remaining_unknowns: usize = 0;
-    if (match_idx != null) {
+    if (found_match) {
         if (self.acquireTreeSessionLease(match_cid)) |entry| {
             defer self.releaseTreeSessionLease(entry);
             live_reconciled = try entry.session.reconcileUnknownCall(call_id, resolution_note);
@@ -14953,7 +15231,7 @@ fn reconcileChildUnknownCallImpl(
         defer c_replay.deinit(l0);
         if (c_replay.health == .halted_corrupt) return error.WalCorrupt;
 
-        var found_in_wal = (match_idx != null);
+        var found_in_wal = found_match;
         var eff_bg = match_bg;
         var eff_turn = match_turn;
         var eff_step = match_step;
@@ -15219,9 +15497,14 @@ test "Session create computes deterministic dual-layer L0 prefix, SHA256 lock de
 
     const wal_path = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "agent.wal" });
     defer gpa.free(wal_path);
+    try tmp.dir.createDir(io, "proj", .default_dir);
+    const proj_rel = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "proj/" });
+    defer gpa.free(proj_rel);
+    const proj_real = try std.Io.Dir.cwd().realPathFileAlloc(io, proj_rel, gpa);
+    defer gpa.free(proj_real);
 
     const allocs = mem_mod.Allocators.init(gpa);
-    var ext = try ext_mod.ExtManager.load(gpa, io, "/tmp/proj/", .{});
+    var ext = try ext_mod.ExtManager.load(gpa, io, proj_rel, .{});
     defer ext.deinit();
     try ext.skills.append(gpa, .{
         .name = try gpa.dupe(u8, "z-skill"),
@@ -15250,7 +15533,9 @@ test "Session create computes deterministic dual-layer L0 prefix, SHA256 lock de
     try std.testing.expect(std.mem.indexOf(u8, prompt, "<project_context>") != null);
     try std.testing.expect(std.mem.indexOf(u8, prompt, "<skills>") != null);
     try std.testing.expect(std.mem.indexOf(u8, prompt, "<environment>") != null);
-    try std.testing.expect(std.mem.indexOf(u8, prompt, "cwd=/tmp/proj\n") != null);
+    const expected_cwd_line = try gpa.print("cwd={s}\n", .{proj_real});
+    defer gpa.free(expected_cwd_line);
+    try std.testing.expect(std.mem.indexOf(u8, prompt, expected_cwd_line) != null);
     try std.testing.expect(std.mem.indexOf(u8, prompt, "<memory_index>") != null);
 
     // Skills must be sorted alphabetically (a-skill before z-skill)
@@ -16779,7 +17064,6 @@ const MockLoopServer = struct {
     io: std.Io,
     gpa: std.mem.Allocator,
     server: std.Io.net.Server,
-    base_dir: []const u8,
     mode: enum { identical_loop, progressing_20_steps },
     seen_warning: bool = false,
 
@@ -16818,17 +17102,17 @@ const MockLoopServer = struct {
 
             const sse = switch (self.mode) {
                 .identical_loop => try self.gpa.print(
-                    "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"call_{d}\",\"function\":{{\"name\":\"read\",\"arguments\":\"{{\\\"path\\\":\\\"{s}/same.txt\\\"}}\"}}}}]}}}}]}}\n\n" ++
+                    "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"call_{d}\",\"function\":{{\"name\":\"read\",\"arguments\":\"{{\\\"path\\\":\\\"same.txt\\\"}}\"}}}}]}}}}]}}\n\n" ++
                         "data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}]}}\n\n" ++
                         "data: [DONE]\n\n",
-                    .{ req_idx, self.base_dir },
+                    .{req_idx},
                 ),
                 .progressing_20_steps => if (req_idx < 20)
                     try self.gpa.print(
-                        "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"call_{d}\",\"function\":{{\"name\":\"read\",\"arguments\":\"{{\\\"path\\\":\\\"{s}/f_{d}.txt\\\"}}\"}}}}]}}}}]}}\n\n" ++
+                        "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"call_{d}\",\"function\":{{\"name\":\"read\",\"arguments\":\"{{\\\"path\\\":\\\"f_{d}.txt\\\"}}\"}}}}]}}}}]}}\n\n" ++
                             "data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}]}}\n\n" ++
                             "data: [DONE]\n\n",
-                        .{ req_idx, self.base_dir, req_idx },
+                        .{ req_idx, req_idx },
                     )
                 else
                     try self.gpa.dupe(
@@ -16873,7 +17157,7 @@ test "doom-loop detection warns on 3x repeat and aborts on 5x, while >16 progres
         const endpoint = try gpa.print("http://127.0.0.1:{d}/v1", .{server.socket.address.getPort()});
         defer gpa.free(endpoint);
 
-        var mock: MockLoopServer = .{ .io = io, .gpa = gpa, .server = server, .base_dir = tmp_path, .mode = .identical_loop };
+        var mock: MockLoopServer = .{ .io = io, .gpa = gpa, .server = server, .mode = .identical_loop };
         var group: std.Io.Group = .init;
         try group.concurrent(io, MockLoopServer.serveTask, .{&mock});
 
@@ -16911,7 +17195,7 @@ test "doom-loop detection warns on 3x repeat and aborts on 5x, while >16 progres
         const endpoint = try gpa.print("http://127.0.0.1:{d}/v1", .{server.socket.address.getPort()});
         defer gpa.free(endpoint);
 
-        var mock: MockLoopServer = .{ .io = io, .gpa = gpa, .server = server, .base_dir = tmp_path, .mode = .progressing_20_steps };
+        var mock: MockLoopServer = .{ .io = io, .gpa = gpa, .server = server, .mode = .progressing_20_steps };
         var group: std.Io.Group = .init;
         try group.concurrent(io, MockLoopServer.serveTask, .{&mock});
 
@@ -23356,4 +23640,293 @@ test "PR4: Git worktree isolation prepare/cleanup hooks, dirty preservation, and
         try p3_mgr.startEntryRunner(entry3);
     }
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, sw_wt_path, .{}));
+}
+
+test "BUG-01: canonical single workspace identity fails closed on invalid cfg.cwd and binds prompt, jobs, and restore paths" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "real_ws/sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "real_ws/note.txt", .data = "ws-ok" });
+    const ws_rel = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "real_ws", "sub", ".." });
+    defer gpa.free(ws_rel);
+    const ws_real = try std.Io.Dir.cwd().realPathFileAlloc(io, ws_rel, gpa);
+    defer gpa.free(ws_real);
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, ".", .{});
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    // 1. Explicit nonexistent cfg.cwd fails closed with InvalidWorkspaceRoot
+    try std.testing.expectError(error.InvalidWorkspaceRoot, Session.create(&allocs, io, .{
+        .cwd = "/nonexistent/zbit_invalid_ws_root_bug01",
+    }, &ext, &reg));
+
+    // 2. Relative/unnormalized cfg.cwd canonicalizes before L0 prompt and binds jobs & restore paths
+    const sess = try Session.create(&allocs, io, .{
+        .cwd = ws_rel,
+        .project_context = "ws rule",
+        .memory_index = "ws mem",
+    }, &ext, &reg);
+    defer sess.deinit();
+
+    try std.testing.expectEqualStrings(ws_real, sess.effectiveCwd());
+    try std.testing.expectEqualStrings(ws_real, sess.toolBaseCwd());
+    try std.testing.expectEqualStrings(ws_real, sess.cfg.cwd.?);
+    try std.testing.expectEqualStrings(ws_real, sess.jobs.workspace_root.?);
+    const expected_env_cwd = try gpa.print("cwd={s}\n", .{ws_real});
+    defer gpa.free(expected_env_cwd);
+    try std.testing.expect(std.mem.indexOf(u8, sess.dumpSystemPrompt(), expected_env_cwd) != null);
+
+    // readRestoreFile resolves relative paths against canonical session_cwd
+    const read_back = try readRestoreFile(io, gpa, sess.toolBaseCwd(), "note.txt");
+    defer gpa.free(read_back);
+    try std.testing.expectEqualStrings("ws-ok", read_back);
+}
+
+test "BUG-02: physical restore and compactSession guard active tree work while logical rewind preserves ADR-18, plus ADR-15 reconcile lock order" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const sdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "bug02" });
+    defer gpa.free(sdir);
+    try std.Io.Dir.cwd().createDirPath(io, sdir);
+
+    const wal_path = try std.fs.path.join(gpa, &.{ sdir, "parent.wal" });
+    defer gpa.free(wal_path);
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, sdir, .{});
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const sess = try Session.create(&allocs, io, .{
+        .wal_path = wal_path,
+        .sessions_dir = sdir,
+    }, &ext, &reg);
+    defer sess.deinit();
+
+    // Seed turn 1 history + checkpoint so rewind has a target
+    {
+        sess.history_mutex.lockUncancelable(io);
+        defer sess.history_mutex.unlock(io);
+        try sess.turn_checkpoints.append(gpa, .{ .turn_idx = 0, .msg_count = 0, .edit_snapshot_idx = 0 });
+        try sess.history.append(gpa, .{
+            .turn_id = 1,
+            .step_idx = 0,
+            .kind = .user,
+            .role = try gpa.dupe(u8, "user"),
+            .content = try gpa.dupe(u8, "hi"),
+            .est_tokens = 1,
+        });
+        try sess.turn_checkpoints.append(gpa, .{ .turn_idx = 1, .msg_count = 1, .edit_snapshot_idx = 0 });
+        sess.next_turn_id = 2;
+    }
+
+    // Attach an active background child record -> hasActiveTreeWork() == true
+    sess.mailbox_mutex.lockUncancelable(io);
+    try sess.children.append(gpa, .{
+        .child_session_id = try gpa.dupe(u8, "sub_active_1"),
+        .parent_session_id = try gpa.dupe(u8, sess.sessionId()),
+        .role = try gpa.dupe(u8, "explore"),
+        .objective = try gpa.dupe(u8, "scan"),
+        .host_op_id = generateHostOpIdHex(io),
+        .isolation = .shared_readonly,
+        .status = .running,
+    });
+    sess.mailbox_mutex.unlock(io);
+    try std.testing.expect(sess.hasActiveTreeWork());
+
+    // Physical restore (`restore_files=true` or `files_only=true`) and `compactSession` must reject with SessionBusy
+    try std.testing.expectError(error.SessionBusy, sess.rewindScoped(0, true, false));
+    try std.testing.expectError(error.SessionBusy, sess.rewindScoped(0, false, true));
+    try std.testing.expectError(error.SessionBusy, sess.compactSession("focus"));
+
+    // Logical rewind (`restore_files=false, files_only=false`) remains allowed per ADR-18
+    const rw = try sess.rewindScoped(0, false, false);
+    try std.testing.expect(!rw.files_restored);
+
+    // Clear active child status & verify ADR-15 reconcileUnknownCall delegation releases parent state_op_mutex before child reconcile
+    const child_wal = try store.formatChildWalPath(gpa, sdir, "sub_active_1");
+    defer gpa.free(child_wal);
+    const sub_dir2 = try std.fs.path.join(gpa, &.{ sdir, "subagents" });
+    defer gpa.free(sub_dir2);
+    try std.Io.Dir.cwd().createDirPath(io, sub_dir2);
+    const mgr = try SessionManager.create(&allocs, io, .{});
+    defer mgr.deinit();
+    const child_reg = try gpa.create(tools.Registry);
+    child_reg.* = try tools.Registry.init(gpa, false);
+    const child_sess = try Session.create(&allocs, io, .{
+        .wal_path = child_wal,
+        .lineage = .{
+            .session_id = "sub_active_1",
+            .parent_session_id = sess.sessionId(),
+            .root_session_id = sess.sessionId(),
+            .depth = 1,
+            .role = "explore",
+        },
+    }, &ext, child_reg);
+    child_sess.owned_reg = child_reg;
+    child_sess.parent_session = sess;
+    if (child_sess.wal) |*cw| {
+        _ = try cw.appendBatchFsync(io, gpa, &.{
+            .{ .schema_ver = 2, .seq = 0, .branch_generation = 0, .kind = .tool_dispatched, .turn_id = 1, .step_idx = 0, .call_id = "call_child_unk", .payload_json = "{}" },
+        });
+    }
+    try child_sess.unknown_calls.append(gpa, try gpa.dupe(u8, "call_child_unk"));
+    try child_sess.unknown_meta.append(gpa, .{
+        .branch_generation = 0,
+        .turn_id = 1,
+        .step_idx = 0,
+        .call_id = try gpa.dupe(u8, "call_child_unk"),
+    });
+    const child_entry = try mgr.registerSession("sub_active_1", child_sess);
+    try mgr.startEntryRunner(child_entry);
+
+    sess.mailbox_mutex.lockUncancelable(io);
+    sess.children.items[0].status = .needs_reconciliation;
+    sess.children.items[0].session = child_sess;
+    sess.children.items[0].wal_path = try gpa.dupe(u8, child_wal);
+    try sess.child_workspace_unknown_calls.append(gpa, .{
+        .child_session_id = try gpa.dupe(u8, "sub_active_1"),
+        .call_id = try gpa.dupe(u8, "call_child_unk"),
+        .wal_path = try gpa.dupe(u8, child_wal),
+        .branch_generation = 0,
+        .turn_id = 1,
+        .step_idx = 0,
+    });
+    sess.child_workspace_unknown_count.store(1, .release);
+    sess.mailbox_mutex.unlock(io);
+    sess.manager = mgr;
+    defer {
+        sess.mailbox_mutex.lockUncancelable(io);
+        if (sess.children.items.len > 0) sess.children.items[0].session = null;
+        sess.mailbox_mutex.unlock(io);
+        sess.manager = null;
+    }
+
+    // Parent reconcileUnknownCall unlocks parent state_op_mutex before entering child reconcile (ADR-15)
+    try std.testing.expect(try sess.reconcileUnknownCall("call_child_unk", "verified"));
+    try std.testing.expect(!child_sess.hasUnknownCalls());
+}
+
+test "BUG-03: pre-publication tree repair failure preserves prior session and openChildSessionReadOnly never repairs torn tail" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const sdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "bug03" });
+    defer gpa.free(sdir);
+    const sub_dir3 = try std.fs.path.join(gpa, &.{ sdir, "subagents" });
+    defer gpa.free(sub_dir3);
+    try std.Io.Dir.cwd().createDirPath(io, sub_dir3);
+
+    const old_wal = try std.fs.path.join(gpa, &.{ sdir, "old.wal" });
+    defer gpa.free(old_wal);
+    {
+        var ow = try store.WalWriter.openExclusive(io, old_wal);
+        defer ow.deinit(io);
+        const p = try makeTurnEndPayload(gpa, .completed, "");
+        defer gpa.free(p);
+        _ = try ow.appendBatchFsync(io, gpa, &.{
+            .{ .seq = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"old_session\"}" },
+            .{ .seq = 0, .kind = .turn_end, .turn_id = 1, .payload_json = p },
+        });
+    }
+
+    const child_id = "sub_bug03_ro";
+    const child_wal = try store.formatChildWalPath(gpa, sdir, child_id);
+    defer gpa.free(child_wal);
+    var valid_prefix_len: usize = 0;
+    {
+        var cw = try store.WalWriter.openExclusive(io, child_wal);
+        _ = try cw.appendBatchFsync(io, gpa, &.{
+            .{ .schema_ver = 2, .seq = 0, .branch_generation = 0, .kind = .session_meta, .turn_id = 0, .payload_json = "{\"is_child\":true,\"lineage\":{\"session_id\":\"sub_bug03_ro\",\"parent_session_id\":\"target\",\"root_session_id\":\"target\",\"depth\":1,\"role\":\"explore\"}}" },
+            .{ .schema_ver = 2, .seq = 0, .branch_generation = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"crash\"}" },
+        });
+        valid_prefix_len = @intCast(try cw.file.length(io));
+        cw.deinit(io);
+        // Append torn tail to child WAL
+        var cf = try std.Io.Dir.cwd().openFile(io, child_wal, .{ .mode = .read_write });
+        defer cf.close(io);
+        try cf.writePositionalAll(io, "{\"seq\":999,\"bad_crc\":1", valid_prefix_len);
+    }
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, sdir, .{});
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    // openChildSessionReadOnly must NOT truncate the torn tail
+    const blob_dir = try std.fs.path.join(gpa, &.{ sdir, "blobs" });
+    defer gpa.free(blob_dir);
+    {
+        const ro_child = try Session.openChildSessionReadOnly(&allocs, io, child_wal, blob_dir, &ext, &reg);
+        defer ro_child.deinit();
+        const st = try std.Io.Dir.cwd().statFile(io, child_wal, .{ .follow_symlinks = false });
+        try std.testing.expect(st.size > valid_prefix_len);
+    }
+
+    // Target WAL referencing child that has unclosed turn -> needs child appendInterruptedTurnEndToChildWal
+    const target_wal = try std.fs.path.join(gpa, &.{ sdir, "target.wal" });
+    defer gpa.free(target_wal);
+    {
+        var tw = try store.WalWriter.openExclusive(io, target_wal);
+        defer tw.deinit(io);
+        const hop = generateHostOpIdHex(io);
+        _ = try tw.appendBatchFsync(io, gpa, &.{
+            .{ .schema_ver = 2, .seq = 0, .branch_generation = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"parent\"}" },
+            .{ .schema_ver = 2, .seq = 0, .branch_generation = 0, .kind = .tool_dispatched, .turn_id = 1, .step_idx = 0, .call_id = "call_sub_ro", .host_op_id = hop, .payload_json = "{\"name\":\"task\",\"child_id\":\"sub_bug03_ro\",\"mode\":\"foreground\"}" },
+        });
+    }
+
+    // Hold child .wal.lock so child backfill fails with SessionLocked; old session MUST stay intact!
+    const child_lock = try gpa.print("{s}.lock", .{child_wal});
+    defer gpa.free(child_lock);
+    var held = try store.FlockGuard.acquire(io, child_lock);
+    defer held.release();
+
+    const sess = try Session.resumeFromLog(&allocs, io, old_wal, &ext, &reg);
+    defer sess.deinit();
+    try std.testing.expectError(error.SessionLocked, sess.switchToWal(target_wal));
+    try std.testing.expectEqualStrings(old_wal, sess.active_wal_path);
+    try std.testing.expectEqual(@as(usize, 1), sess.history.items.len);
+    try std.testing.expectEqualStrings("old_session", sess.history.items[0].content);
+}
+
+test "BUG-04: restore read enforces inclusive 8 MiB boundary and distinguishes SnapshotFileTooLarge from ExternalEdit" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const ws = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(ws);
+    const max_bytes: usize = 8 * 1024 * 1024;
+    const exact_buf = try gpa.alloc(u8, max_bytes);
+    defer gpa.free(exact_buf);
+    @memset(exact_buf, 'a');
+    try tmp.dir.writeFile(io, .{ .sub_path = "exact_8m.txt", .data = exact_buf });
+
+    const exact_read = try readRestoreFile(io, gpa, ws, "exact_8m.txt");
+    defer gpa.free(exact_read);
+    try std.testing.expectEqual(max_bytes, exact_read.len);
+
+    const over_buf = try gpa.alloc(u8, max_bytes + 1);
+    defer gpa.free(over_buf);
+    @memset(over_buf, 'b');
+    try tmp.dir.writeFile(io, .{ .sub_path = "over_8m.txt", .data = over_buf });
+    try std.testing.expectError(error.SnapshotFileTooLarge, readRestoreFile(io, gpa, ws, "over_8m.txt"));
+
+    var expected_sha: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(over_buf, &expected_sha, .{});
+    try std.testing.expectError(error.SnapshotFileTooLarge, writeFileAtomicSync(io, gpa, ws, "over_8m.txt", "new", expected_sha));
 }
