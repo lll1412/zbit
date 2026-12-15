@@ -1,0 +1,24 @@
+
+
+
+
+
+      ███████  ██████▄  ██  ██████
+         ▄██▀  ██   ██  ██    ██
+        ▄██▀   ██████   ██    ██
+       ▄██▀    ██   ██  ██    ██
+      ███████  ██████▀  ██    ██
+
+  ╭──────────────────────────────────╮
+  │   Set up a provider              │
+  │                                  │
+  │ ▸ Custom     OpenAI-compatible … │
+  │   DeepSeek   api.deepseek.com    │
+  │   OpenAI     api.openai.com      │
+  │                                  │
+  │   Connect later with /provider   │
+  │            Enter Next   Esc Skip │
+  ╰──────────────────────────────────╯
+
+
+
