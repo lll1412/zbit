@@ -5252,6 +5252,7 @@ fn execPluginCmd(
 
                     var child = std.process.spawn(io, .{
                         .argv = argv.items,
+                        .cwd = .{ .path = canon_cwd },
                         .environ_map = env_map,
                         .stdin = .inherit,
                         .stdout = .inherit,
@@ -5908,7 +5909,7 @@ test "parseCliArgs plugin subcommands, ext plugin delegation, and release JSON m
         const cfg_abs = try tmp.dir.realPathFileAlloc(std.testing.io, "cfg", gpa);
         defer gpa.free(cfg_abs);
         try tmp.dir.createDirPath(std.testing.io, "bundle/bin");
-        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "bundle/bin/cli", .data = "#!/bin/sh\nexit 0\n" });
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "bundle/bin/cli", .data = "#!/bin/sh\npwd > ran_cwd.txt\n" });
         try tmp.dir.writeFile(std.testing.io, .{
             .sub_path = "bundle/zbit-plugin.json",
             .data = "{\"name\":\"myplug\",\"version\":\"1.0.0\",\"entrypoint\":\"bin/cli\"}\n",
@@ -5919,6 +5920,7 @@ test "parseCliArgs plugin subcommands, ext plugin delegation, and release JSON m
         var env_map: std.process.Environ.Map = .init(gpa);
         defer env_map.deinit();
         try env_map.put("ZBIT_CONFIG_DIR", cfg_abs);
+        try env_map.put("HOME", cfg_abs);
         try env_map.put("TMPDIR", "/tmp");
 
         var out_w: std.Io.Writer.Allocating = .init(gpa);
@@ -5936,5 +5938,15 @@ test "parseCliArgs plugin subcommands, ext plugin delegation, and release JSON m
         // With --force, replacement succeeds
         const code_force = try execPluginAdd(gpa, std.testing.io, &env_map, "myplug", bundle_abs, "", "", true, true, &out_w.writer, &err_w.writer);
         try std.testing.expectEqual(serve_mod.ExitCode.ok, code_force);
+
+        // execPluginCmd .run honors requested workspace cwd
+        try tmp.dir.createDirPath(std.testing.io, "ws_run");
+        const ws_abs = try tmp.dir.realPathFileAlloc(std.testing.io, "ws_run", gpa);
+        defer gpa.free(ws_abs);
+        const code_run = try execPluginCmd(gpa, std.testing.io, &env_map, .run, "myplug", "", "", "", false, ws_abs, false, &.{}, &out_w.writer, &err_w.writer);
+        try std.testing.expectEqual(serve_mod.ExitCode.ok, code_run);
+        const ran_cwd_raw = try tmp.dir.readFileAlloc(std.testing.io, "ws_run/ran_cwd.txt", gpa, .limited(4096));
+        defer gpa.free(ran_cwd_raw);
+        try std.testing.expectEqualStrings(ws_abs, std.mem.trim(u8, ran_cwd_raw, " \t\r\n"));
     }
 }

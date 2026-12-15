@@ -3871,17 +3871,20 @@ fn loadPluginMcpServersInto(reg: *McpRegistry, io: std.Io, host_env: []const Env
 
         const parsed = std.json.parseFromSlice(std.json.Value, reg.l0, raw_manifest, .{
             .ignore_unknown_fields = true,
-        }) catch return error.InvalidConfigJson;
+        }) catch continue;
         defer parsed.deinit();
-        if (parsed.value != .object) return error.InvalidConfigJson;
+        if (parsed.value != .object) continue;
 
         const manifest_name = getJsonStr(parsed.value.object, "name") orelse continue;
         if (!std.mem.eql(u8, manifest_name, dir_name)) continue;
 
         const servers_val = parsed.value.object.get("mcpServers") orelse continue;
-        if (servers_val != .object) return error.InvalidConfigJson;
+        if (servers_val != .object) continue;
 
-        try parseTrustedMcpJsonObject(reg, io, host_env, servers_val.object, canonical_pdir, true);
+        parseTrustedMcpJsonObject(reg, io, host_env, servers_val.object, canonical_pdir, true) catch |err| switch (err) {
+            error.OutOfMemory, error.InlineEnvSecretsForbidden => return err,
+            else => continue,
+        };
     }
 }
 
@@ -6781,7 +6784,7 @@ fn parseTrustedMcpJsonObject(
             }
         }
 
-        try reg.registerServer(io, host_env, .{
+        const spec: McpServerSpec = .{
             .id = id,
             .command = command,
             .args = args_buf.items,
@@ -6793,7 +6796,15 @@ fn parseTrustedMcpJsonObject(
             .timeout_ms = timeout_ms,
             .auth_scope_id = auth_scope,
             .auth_generation = auth_gen,
-        });
+        };
+        if (plugin_dir_opt != null) {
+            reg.registerServer(io, host_env, spec) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => continue,
+            };
+        } else {
+            try reg.registerServer(io, host_env, spec);
+        }
     }
 }
 
@@ -14277,4 +14288,29 @@ test "native plugin rejects symlinks, inline env secrets, locked settings, and u
     defer gpa.free(installed_helper);
     const hst = try std.Io.Dir.cwd().statFile(io, installed_helper, .{});
     try std.testing.expectEqual(@as(std.posix.mode_t, 0o755), hst.permissions.toMode() & 0o777);
+
+    // 8. Unavailable bare plugin MCP command does not wipe valid user mcp.json registrations
+    const iso_gdir = try mcpTestMakeTrustedDirAlloc(gpa, io, &tmp, "iso_global");
+    defer gpa.free(iso_gdir);
+    const py_path = try mcpTestFindPython3Alloc(gpa, io);
+    defer gpa.free(py_path);
+    const iso_mcp_json = try gpa.print("{{\"mcpServers\":{{\"user_ok\":{{\"enabled\":true,\"command\":\"{s}\"}}}}}}\n", .{py_path});
+    defer gpa.free(iso_mcp_json);
+    const iso_mcp_path = try std.fs.path.join(gpa, &.{ iso_gdir, "mcp.json" });
+    defer gpa.free(iso_mcp_path);
+    try mcpTestWrite0600File(io, iso_mcp_path, iso_mcp_json);
+
+    const missing_cmd_bundle = try mcpTestMakeTrustedDirAlloc(gpa, io, &tmp, "missing_cmd_bundle");
+    defer gpa.free(missing_cmd_bundle);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "missing_cmd_bundle/zbit-plugin.json",
+        .data = "{\"name\":\"brokenmcp\",\"version\":\"0.1.0\",\"mcpServers\":{\"broken\":{\"enabled\":false,\"command\":\"nonexistent_plugin_cmd_xyz\"}}}\n",
+    });
+    var broken_res = try installPluginFromExtractedDir(gpa, io, iso_gdir, "brokenmcp", missing_cmd_bundle);
+    defer broken_res.deinit(gpa);
+
+    var iso_reg = try McpRegistry.loadFromTrustedDir(gpa, io, iso_gdir, &host_env);
+    defer iso_reg.deinit();
+    try std.testing.expect(iso_reg.findServer("user_ok") != null);
+    try std.testing.expect(iso_reg.findServer("broken") == null);
 }
