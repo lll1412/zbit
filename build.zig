@@ -194,7 +194,13 @@ pub fn build(b: *std.Build) void {
     run_fsm_e2e.step.dependOn(b.getInstallStep());
     b.step("test-fsm-e2e", "Run TUI scenario and FSM transition-coverage PTY suite").dependOn(&run_fsm_e2e.step);
 
-    // 8b. Real OS Sandbox E2E suite (Linux Landlock ABI >= 3 / macOS Seatbelt)
+    // 8b. Opt-in serial live local LLM PTY E2E suite (kept separate from offline test-all)
+    const run_live_e2e = b.addSystemCommand(&.{ "python3", "-B", "test/tui_live_e2e.py" });
+    run_live_e2e.addPassthruArgs();
+    run_live_e2e.step.dependOn(b.getInstallStep());
+    b.step("test-live", "Run serial live local LLM PTY E2E suite against ZBIT_LIVE_URL").dependOn(&run_live_e2e.step);
+
+    // 8c. Real OS Sandbox E2E suite (Linux Landlock ABI >= 3 / macOS Seatbelt)
     const run_sandbox = b.addSystemCommand(&.{ "python3", "test/sandbox_e2e.py" });
     run_sandbox.step.dependOn(b.getInstallStep());
     b.step("test-sandbox", "Run real OS sandbox security & enforcement E2E suite").dependOn(&run_sandbox.step);

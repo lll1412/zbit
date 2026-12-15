@@ -96,9 +96,9 @@ def _classic_box_rec(fn: Callable[[str], bool]) -> Rec:
 
 
 def _card_rec(fn: Callable[[str], bool]) -> dict[str, Rec]:
-    """Build `(focus, classic)` recognizers for a card rendered in both layouts (e.g. setup wizard steps)."""
+    """Build `(focus, classic)` recognizers for a card rendered centered on welcome or as an inline dock in session."""
     return {
-        "focus": _focus_card_rec(fn),
+        "focus": lambda t, c, r: not _HAS_OVERLAY(t) and bool(fn(_focus_card(t, c)) or fn(t)),
         "classic": _classic_box_rec(fn),
     }
 
@@ -136,17 +136,23 @@ _REWIND_TURNS_BODY = _all(
 REWIND_TURNS_FOCUS = _full_rec(_REWIND_TURNS_BODY)
 REWIND_TURNS_CLASSIC = _classic_box_rec(_REWIND_TURNS_BODY)
 
-# Clear-all confirmation: `↺ Rewind · Clear all turns` / `Discard all N active turn(s)`.
-REWIND_CLEAR = _full_rec(_any(_has(r"↺ Rewind · Clear all turns"), _has(r"Discard all \d+ active turn")))
+# Clear-all / chat-only confirmation (`RewindStep.confirm_chat`): `↺ Rewind · Clear all turns` or `↺ Confirm rewind`.
+REWIND_CLEAR = _full_rec(
+    _any(
+        _has(r"↺ Rewind · Clear all turns"),
+        _has(r"Discard all \d+ active turn"),
+        _all(_has(r"^\s*↺ Confirm rewind\s*$"), _not(_has(r"Before turn \d+"))),
+    )
+)
 
 # classic pick_mode: `↺ Rewind · Turn N` + `Target: Turn …` / `[1] Conversation only`.
 REWIND_MODE = _classic_box_rec(
     _all(_has(r"↺ Rewind · Turn \d+"), _any(_has(r"Target: Turn"), _has(r"\[1\] Conversation")))
 )
 
-# focus scope step (`Rewind · Before turn N`) and its confirmation (`Confirm rewind · Before turn N`).
+# focus scope step (`Rewind · Before turn N`) and its file-restore confirmation (`Confirm rewind · Before turn N`).
 REWIND_SCOPE = _full_rec(_all(_has(r"^\s*Rewind · Before turn \d+"), _not(_has(r"Confirm rewind"))))
-REWIND_CONFIRM = _full_rec(_has(r"^\s*(?:↺ )?Confirm rewind(?:\s| · Before turn \d+)"))
+REWIND_CONFIRM = _full_rec(_has(r"^\s*Confirm rewind · Before turn \d+"))
 
 # ───────────────────────────── focus: settings card ─────────────────────────────
 
@@ -270,6 +276,7 @@ RECOGNIZERS: dict = {
 }
 
 for _state, _pred in _SETUP_CARDS.items():
-    for _layout, _fn in _card_rec(_pred).items():
+    _pair = _card_rec(_pred)
+    for _layout, _fn in _pair.items():
         RECOGNIZERS[(_layout, _state)] = _fn
-    RECOGNIZERS[_state] = _focus_card_rec(_pred)
+    RECOGNIZERS[_state] = _pair["focus"]

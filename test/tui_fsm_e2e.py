@@ -32,7 +32,7 @@ SIZES = [(80, 24), (120, 40), (40, 20)]
 BASELINE_PTY_INVENTORY = {
     "focus": {
         "covered_states": [
-            "agents_modal", "at_popup", "child_view", "idle", "idle_typing", "panel_config",
+            "agents", "at_popup", "child_view", "idle", "idle_typing", "panel_config",
             "panel_status", "pick_models", "pick_preview", "pick_providers", "preview",
             "prov_detail", "quit", "setup_address", "setup_checking", "setup_choice",
             "setup_failed", "setup_key", "setup_manual", "setup_models", "setup_saving",
@@ -40,10 +40,10 @@ BASELINE_PTY_INVENTORY = {
         ],
         "uncovered_states": [
             "ap_list", "ap_note", "ap_submit", "ap_unseen", "block_focus", "interrupting",
-            "panel_timeline", "panel_timeline_edit", "prov_confirm", "q_list", "q_other",
-            "q_submit", "queue_edit", "queue_list", "review", "rewind_clear",
-            "rewind_confirm", "rewind_scope", "rewind_turns", "setup_name", "setup_rename",
-            "streaming_typing",
+            "panel_context", "panel_help", "panel_jobs", "panel_timeline_edit", "prov_confirm",
+            "q_list", "q_other", "q_submit", "queue_edit", "queue_list", "reconcile",
+            "reconcile_confirm", "review", "rewind_clear", "rewind_confirm", "rewind_scope",
+            "rewind_turns", "setup_name", "setup_rename", "streaming_typing",
         ],
         "approx_transitions_exercised": 84,
     },
@@ -54,11 +54,12 @@ BASELINE_PTY_INVENTORY = {
             "welcome", "welcome_typing",
         ],
         "uncovered_states": [
-            "ap_note", "ap_submit", "block_focus", "interrupting", "panel_context",
-            "panel_help", "panel_jobs", "panel_status", "panel_timeline", "pick_plain",
-            "pick_preview", "preview", "q_list", "q_other", "q_submit", "queue_list",
-            "review", "rewind_clear", "setup_address", "setup_checking", "setup_choice",
-            "setup_failed", "setup_key", "setup_manual", "setup_models", "streaming_typing",
+            "agents", "ap_note", "ap_submit", "block_focus", "child_view", "interrupting",
+            "panel_context", "panel_help", "panel_jobs", "panel_status", "panel_timeline",
+            "pick_plain", "pick_preview", "preview", "q_list", "q_other", "q_submit",
+            "queue_list", "reconcile", "reconcile_confirm", "review", "rewind_clear",
+            "setup_address", "setup_checking", "setup_choice", "setup_failed", "setup_key",
+            "setup_manual", "setup_models", "setup_saving", "streaming_typing",
         ],
         "approx_transitions_exercised": 34,
     },
@@ -213,6 +214,27 @@ def sc_queue_while_running(h: Harness, mock: ScenarioMock, cols: int, rows: int)
         see(p, "interrupted")
         wait_idle(p)
         assert mock.chat_requests == ["slow queue"]
+
+
+def sc_queue_returned_on_error(h: Harness, mock: ScenarioMock, cols: int, rows: int) -> None:
+    with h.session(cols, rows) as p:
+        wait_ready(p)
+        send(p, "ctl errqueue")
+        wait_until(lambda: mock.ctl_open == 1, desc="controllable stream open")
+        send(p, "queued_after_fail")
+        see(p, "1 queued")
+        mock.push("drop")  # fail the running turn fast without waiting on exponential backoff
+        see(p, "[error]", timeout=15.0)
+        wait_idle(p, timeout=15.0)
+        assert "queued_after_fail" in txt(p), f"queued follow-up not returned to composer:\n{txt(p)}"
+        assert "1 queued" not in txt(p), txt(p)
+        assert all(r == "ctl errqueue" for r in mock.chat_requests), (
+            f"queued follow-up must not auto-send on failed turn: {mock.chat_requests}"
+        )
+        mock.fail_status = 0
+        p.write(b"\r")  # returned draft in composer can be submitted directly
+        see(p, "REPLY[queued_after_fail]", timeout=10.0)
+        wait_idle(p)
 
 
 def sc_resize_storm_idle(h: Harness, mock: ScenarioMock, cols: int, rows: int) -> None:
@@ -436,7 +458,7 @@ def sc_unicode_input(h: Harness, mock: ScenarioMock, cols: int, rows: int) -> No
 
 SCENARIOS = [
     sc_startup_idle, sc_send_reply, sc_cancel_esc, sc_cancel_ctrl_c, sc_cancel_hang,
-    sc_queue_while_running, sc_resize_storm_idle, sc_resize_during_stream,
+    sc_queue_while_running, sc_queue_returned_on_error, sc_resize_storm_idle, sc_resize_during_stream,
     sc_paste_multiline, sc_paste_large, sc_paste_while_running, sc_upstream_drop, sc_http_error,
     sc_tool_approve, sc_tool_deny, sc_tool_deny_note, sc_question_other, sc_diff_review,
     sc_overlays, sc_scroll_big, sc_thinking, sc_double_ctrl_c_exit, sc_unicode_input,

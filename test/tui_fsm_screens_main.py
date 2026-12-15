@@ -33,10 +33,15 @@ _BRAILLE = "[\u2800-\u28ff]"
 _PLACEHOLDERS = ("Message", "Ask anything", "Steer th", "问点什么", "给 zbit", "补充要求")
 _SLASH_HDR = re.compile(r"^\s*(?:──|╭─|╭──) *Commands\b", re.M)
 _ARG_HDR = re.compile(
-    r"^\s*(?:──|╭─|╭──) *(?:Options\b|Sessions\b|(?:Themes|Thinking|Permissions) — live )",
+    r"^\s*(?:──|╭─|╭──) *(?:Models\b|Options\b|Sessions\b|(?:Themes|Thinking|Permissions) — live )",
     re.M,
 )
 _AT_HDR = re.compile(r"^\s*(?:──|╭─|╭──) *References\b", re.M)
+
+# Optional `(row, col)` hardware cursor, classic 0-match popup-dismissed bit, and live controllable-stream flag.
+CURRENT_CURSOR: tuple[int, int] | None = None
+CLASSIC_SX_DISMISSED: bool = False
+ACTIVE_RUNNING: bool = False
 
 
 def _panel_modal_open(layout: str, text: str, cols: int, rows: int) -> bool:
@@ -76,7 +81,14 @@ class Screen:
         self.layout = layout
         self.cols = cols
         self.rows = rows
-        self.lines = [ln.rstrip() for ln in text.split("\n")]
+        raw_lines = text.split("\n")
+        cur = CURRENT_CURSOR
+        self.lines = []
+        for idx, ln in enumerate(raw_lines):
+            s = ln.rstrip()
+            if cur is not None and idx == cur[0] and 0 < cur[1] <= len(ln) and cur[1] > len(s):
+                s = ln[: cur[1]]
+            self.lines.append(s)
         self.rules = [i for i, ln in enumerate(self.lines) if _RULE.match(ln)]
         self.comp_row, self.comp = self._composer()
 
@@ -97,18 +109,28 @@ class Screen:
                 parts.append(re.sub(r"^\s*· ?", "", ln))
                 if len(parts) > 8:
                     break
-            return row, "\n".join(parts).rstrip()
+            if len(parts) == 1:
+                return row, parts[0]
+            return row, "\n".join(p.rstrip() for p in parts)
         if len(self.rules) < 2:
             return None, None
         a, b = self.rules[-2], self.rules[-1]
         if b - a < 2 or b - a > 10 or b < len(self.lines) - 3:
             return None, None
         parts = []
-        for ln in self.lines[a + 1 : b]:
+        for idx_off, ln in enumerate(self.lines[a + 1 : b]):
             # Strip right-sidebar cells when classic wide (120 cols) renders a sidebar past main_w (~88 cols).
-            main_ln = ln[:88].rstrip() if self.cols >= 120 else ln
+            row_i = a + 1 + idx_off
+            if self.cols >= 120:
+                main_ln = ln[:88].rstrip()
+                if CURRENT_CURSOR is not None and CURRENT_CURSOR[0] == row_i and len(main_ln) < CURRENT_CURSOR[1] <= 88:
+                    main_ln = ln[: CURRENT_CURSOR[1]]
+            else:
+                main_ln = ln
             parts.append(re.sub(rf"^\s*(?:>|{_BRAILLE}|·)(?: |$)", "", main_ln))
-        return a + 1, "\n".join(parts).rstrip()
+        if len(parts) == 1:
+            return a + 1, parts[0]
+        return a + 1, "\n".join(p.rstrip() for p in parts)
 
     @property
     def has_composer(self) -> bool:
@@ -134,6 +156,8 @@ class Screen:
 
     @property
     def running(self) -> bool:
+        if ACTIVE_RUNNING:
+            return True
         if self.layout == "classic":
             if self.comp_row is not None and re.match(rf"^\s*{_BRAILLE}", self.lines[self.comp_row]):
                 return True
@@ -209,11 +233,25 @@ class Screen:
 
     @property
     def slash_popup(self) -> bool:
-        return bool(_SLASH_HDR.search(self.text))
+        if self.comp is None or not self.comp.startswith("/"):
+            return False
+        if " " in self.comp or "\n" in self.comp:
+            return False
+        if self.layout == "focus":
+            return "/" not in self.comp[1:] and bool(_SLASH_HDR.search(self.text))
+        if _SLASH_HDR.search(self.text):
+            return True
+        # In classic layout, 0-match `/unknown` (`composer == .sx`) suppresses the popup box unless dismissed.
+        return not CLASSIC_SX_DISMISSED and not bool(re.search(r"unknown command /", self.text))
 
     @property
     def slash_arg_popup(self) -> bool:
-        return bool(_ARG_HDR.search(self.text))
+        if _ARG_HDR.search(self.text):
+            return True
+        # In classic layout, 0-match `/model <filter>` (`composer == .arg`) suppresses the popup box unless dismissed.
+        if self.layout == "classic" and self.comp is not None and "\n" not in self.comp:
+            return not CLASSIC_SX_DISMISSED and bool(re.match(r"^/(?:model|theme|thinking|permissions|resume) \S", self.comp))
+        return False
 
     @property
     def at_popup(self) -> bool:
@@ -272,7 +310,7 @@ def _build(layout: str) -> dict[str, Callable[[str, int, int], bool]]:
         return not s.header and plain_main(s) and not s.running
 
     def session_like(s: Screen) -> bool:
-        return s.header and plain_main(s) and not s.interrupted
+        return s.header and plain_main(s) and (s.running or not s.interrupted)
 
     def quit_(s: Screen) -> bool:
         return (
@@ -318,6 +356,8 @@ def _build(layout: str) -> dict[str, Callable[[str, int, int], bool]]:
             and not submit_overlay(s)
             and not s.queue_panel
             and not s.queue_edit
+            and not popup(s)
+            and not s.child_view
             and s.block_focus
             and s.has_composer
         )
@@ -328,7 +368,6 @@ def _build(layout: str) -> dict[str, Callable[[str, int, int], bool]]:
             and not submit_overlay(s)
             and not s.queue_panel
             and not s.queue_edit
-            and not s.block_focus
             and s.has_composer
         )
 
@@ -363,7 +402,7 @@ def _build(layout: str) -> dict[str, Callable[[str, int, int], bool]]:
         return s.header and plain_main(s) and not s.running and s.interrupted
 
     def child_view(s: Screen) -> bool:
-        return s.base_main() and not submit_overlay(s) and not s.has_composer and s.child_view
+        return s.base_main() and not submit_overlay(s) and not popup(s) and not s.has_composer and s.child_view
 
     return {
         "welcome": mk(welcome),

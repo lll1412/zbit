@@ -844,11 +844,14 @@ class ScenarioMock:
 
             def _json(self, code: int, payload: dict) -> None:
                 body = json.dumps(payload).encode()
-                self.send_response(code)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                try:
+                    self.send_response(code)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
 
             def do_GET(self) -> None:
                 if "models" in self.path:
@@ -956,8 +959,15 @@ class ScenarioMock:
 
             def _stream(self, user: str, after_tool: bool, msgs: list[dict] | None = None) -> None:
                 usage = {"prompt_tokens": 100, "completion_tokens": 10, "total_tokens": 110}
-                if mock.hold_chat or "ctl" in user:
+                is_compact = any(
+                    "summarize" in str(m.get("content", "")).lower() or "compaction" in str(m.get("content", "")).lower()
+                    for m in msgs[:2]
+                )
+                if not is_compact and (mock.hold_chat or "ctl" in user):
                     return self._ctl_stream(usage)
+                if is_compact:
+                    self._emit({"content": "<summary>Compacted context summary.</summary>\n"}, "stop", usage)
+                    return self._done()
                 if "hang" in user:
                     # Hold the connection open until the client goes away.
                     for _ in range(600):
@@ -1050,11 +1060,6 @@ def init_clip_dir(bindir: Path) -> None:
         exe = bindir / tool
         exe.write_text(f"#!/bin/sh\n{wait_hold}cat '{png}'\n")
         exe.chmod(0o755)
-    real_ffmpeg = shutil.which("ffmpeg")
-    if real_ffmpeg:
-        ff = bindir / "ffmpeg"
-        ff.write_text(f"#!/bin/sh\n{wait_hold}exec '{real_ffmpeg}' \"$@\"\n")
-        ff.chmod(0o755)
 
 
 class Harness:

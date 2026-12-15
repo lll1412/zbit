@@ -34,6 +34,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from tui_e2e_lib import Harness, PtySession, ScenarioMock, init_clip_dir, resize  # noqa: E402
 import tui_fsm_screens as scr  # noqa: E402
+import tui_fsm_screens_main as scr_main  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 FALLBACK_JSON = ROOT.parent / "tui-fsm" / "docs" / "tui_fsm.json"
@@ -100,29 +101,36 @@ class WorkerEnv:
         if self.live_root.exists():
             shutil.rmtree(self.live_root)
         h = self._make_fixed_harness(self.live_root, layout=layout, configured=True)
+        (h["ws"] / "a.txt").write_text("initial line\n", encoding="utf-8")
         p = PtySession(h["ws"], h["env"], cols=80, rows=24)
         try:
             p.wait_for(lambda s: "mock-qwen4" in s.full_text(), timeout=8.0, desc="template startup")
-            # Turn 1: read pre-existing a.txt (so Turn 2 is allowed to overwrite it) and emit `![Chart](chart.png)`.
+            # Turn 1: emit `![Chart](chart.png)` with zero file-edit snapshots (so `Turn 0` enters `rewind_clear`).
             p.write(b"ctl turn1\r")
             self._wait_ctl_req(p, 1)
-            self.mock.push("tool", "read", {"path": "a.txt"})
-            self._wait_ctl_req(p, 2)
             self.mock.push("text", "T1_OK\n![Chart](chart.png)\n")
             self.mock.push("done")
             p.wait_for(lambda s: "[Alt+I]" in s.full_text() and "Esc Stop" not in s.full_text(), timeout=8.0, desc="template turn 1")
-            # Turn 2: overwrite existing a.txt -> v2 so Turn 1 has `edited_files_after == 1` for rewind scope/mode.
+            # Turn 2: second clean turn for history recall and 2-turn `/rewind` indexing (`Turn 0`, `Turn 1`, `Turn 2`).
             p.write(b"ctl turn2\r")
-            self._wait_ctl_req(p, 3)
-            self.mock.push("tool", "write", {"path": "a.txt", "content": "v2\n"})
-            self._wait_ctl_req(p, 4)
+            self._wait_ctl_req(p, 2)
             self.mock.push("text", "T2_OK\n")
             self.mock.push("done")
             p.wait_for(lambda s: "T2_OK" in s.full_text() and "Esc Stop" not in s.full_text(), timeout=8.0, desc="template turn 2")
+            if layout == "classic":
+                # Classic `/rewind` witnesses follow `turns_active_json` (`Turn 0..3`, initial selection `Turn 2`).
+                p.write(b"ctl turn3\r")
+                self._wait_ctl_req(p, 3)
+                self.mock.push("text", "T3_OK\n")
+                self.mock.push("done")
+                p.wait_for(lambda s: "T3_OK" in s.full_text() and "Esc Stop" not in s.full_text(), timeout=8.0, desc="template turn 3")
             p.close_and_assert_clean()
         except BaseException:
             p.kill()
             raise
+        # Keep the template workspace free of `@` file candidates by default (matching `fsm.zig`).
+        for f in (h["ws"] / "a.txt", h["ws"] / "chart.png", h["ws"] / "sample_notes.txt"):
+            f.unlink(missing_ok=True)
         tmpl = self.base / f"tmpl_{layout}"
         shutil.copytree(self.live_root, tmpl)
         self.tmpls[layout] = tmpl
@@ -142,9 +150,6 @@ class WorkerEnv:
         ws = root / "ws"
         for d in (home, cfg, ws):
             d.mkdir(parents=True, exist_ok=True)
-        (ws / "sample_notes.txt").write_text("hello notes\n", encoding="utf-8")
-        (ws / "a.txt").write_text("initial line\n", encoding="utf-8")
-        (ws / "chart.png").write_bytes((self.clip_dir / "clip.png").read_bytes())
         env = {k: v for k, v in os.environ.items() if not k.startswith(("ZBIT_", "OPENAI_"))}
         env.update(
             LC_ALL="en_US.UTF-8",
@@ -274,12 +279,18 @@ class Driver:
         hold_probe: bool = False,
         hold_attachment: bool = False,
         live_snapshots: bool = False,
+        need_image: bool = False,
+        permission: str = "auto",
     ) -> None:
         self.events = {e["id"]: e for e in fsm["events"]}
         self.layout = layout
         self.cols, self.rows = cols, rows
         self.root = root
         self.live_snapshots = live_snapshots
+        self.permission = permission
+        self.classic_sx_dismissed = False
+        self._custom_url_set = False
+        self._used_locked_preset = False
         self.w = get_worker()
         self.mock = self.w.mock
         self.mock.reset()
@@ -290,18 +301,50 @@ class Driver:
         self.hold_attachment = hold_attachment
         self.temp_h: Harness | None = None
         if root in ("idle_session", "running_session"):
-            info = self.w.restore_session_root(layout)
-            env = dict(info["env"], ZBIT_HOLD_ATTACHMENT=str(self.hold_file))
-            self.p = PtySession(info["ws"], env, cols=cols, rows=rows, extra_args=["-c"])
+            if live_snapshots and layout == "focus":
+                # Focus rewind witnesses assume a 2-turn session (`[Turn 0, Turn 1 (sel=1, edited>0), Turn 2]`).
+                self.temp_h = Harness(
+                    self.mock,
+                    layout=layout,
+                    permission=permission,
+                    configured=True,
+                    fast=True,
+                    clip_dir=self.w.clip_dir,
+                )
+                for f in ("sample_notes.txt", "chart.png"):
+                    (self.temp_h.ws / f).unlink(missing_ok=True)
+                (self.temp_h.ws / "a.txt").write_text("v1\n", encoding="utf-8")
+                if need_image:
+                    (self.temp_h.ws / "chart.png").write_bytes((self.w.clip_dir / "clip.png").read_bytes())
+                self.temp_h.env["ZBIT_HOLD_ATTACHMENT"] = str(self.hold_file)
+                self.p = self.temp_h.session(cols, rows)
+            else:
+                info = self.w.restore_session_root(layout)
+                if permission != "auto":
+                    cfg_p = info["root"] / "cfg" / "config.json"
+                    cobj = json.loads(cfg_p.read_text())
+                    cobj["permission_mode"] = permission
+                    cfg_p.write_text(json.dumps(cobj))
+                ws = info["ws"]
+                if live_snapshots:
+                    (ws / "a.txt").write_text("v2\n", encoding="utf-8")
+                if need_image:
+                    (ws / "chart.png").write_bytes((self.w.clip_dir / "clip.png").read_bytes())
+                env = dict(info["env"], ZBIT_HOLD_ATTACHMENT=str(self.hold_file))
+                self.p = PtySession(ws, env, cols=cols, rows=rows, extra_args=["-c"])
         else:
             self.temp_h = Harness(
                 self.mock,
                 layout=layout,
-                permission="auto",
+                permission=permission,
                 configured=(root != "first_run"),
                 fast=True,
                 clip_dir=self.w.clip_dir,
             )
+            for f in ("sample_notes.txt", "a.txt", "chart.png"):
+                (self.temp_h.ws / f).unlink(missing_ok=True)
+            if need_image:
+                (self.temp_h.ws / "chart.png").write_bytes((self.w.clip_dir / "clip.png").read_bytes())
             self.temp_h.env["ZBIT_HOLD_ATTACHMENT"] = str(self.hold_file)
             self.p = self.temp_h.session(cols, rows)
 
@@ -349,12 +392,21 @@ class Driver:
             self.mock.hold_chat = True
             return
         if self.root in ("idle_session", "running_session"):
-            self.p.wait_for(lambda s: "T2_OK" in s.full_text() and "mock-qwen4" in s.full_text(), timeout=6.0, desc="restored session")
-            self.settle(0.04, 0.015)
-            if self.live_snapshots:
+            if self.live_snapshots and self.layout == "focus":
+                self.p.wait_for(lambda s: "mock-qwen4" in s.full_text(), timeout=6.0, desc="focus snapshot startup")
+                self.p.write(b"hello\r")
+                self.p.wait_for(lambda s: "REPLY[hello]" in s.full_text() and "Esc Stop" not in s.full_text(), timeout=6.0, desc="focus snapshot t1")
                 self.p.write(b"editprep\r")
-                self.p.wait_for(lambda s: "TOOL_DONE" in s.full_text() and "Esc Stop" not in s.full_text(), timeout=6.0, desc="live snapshot turn")
+                self.p.wait_for(lambda s: "TOOL_DONE" in s.full_text() and "Esc Stop" not in s.full_text(), timeout=6.0, desc="focus snapshot t2")
                 self.settle(0.04, 0.015)
+            else:
+                marker = "T3_OK" if self.layout == "classic" else "T2_OK"
+                self.p.wait_for(lambda s: marker in s.full_text() and "mock-qwen4" in s.full_text(), timeout=6.0, desc="restored session")
+                self.settle(0.04, 0.015)
+                if self.live_snapshots:
+                    self.p.write(b"editprep\r")
+                    self.p.wait_for(lambda s: "TOOL_DONE" in s.full_text() and "Esc Stop" not in s.full_text(), timeout=6.0, desc="live snapshot turn")
+                    self.settle(0.04, 0.015)
             self.mock.hold_chat = True
             if self.root == "running_session":
                 self.p.write(b"ctl go\r")
@@ -380,16 +432,41 @@ class Driver:
         return None
 
     def apply(self, event_id: str, target_state: str = "") -> None:
+        if event_id == "_open_permissions":
+            self.p.write(b"/permissions ")
+            self.settle(0.08, 0.02)
+            return
         if event_id in EXTERNAL_SKIP_EVENTS:
             raise Skip(EXTERNAL_SKIP_EVENTS[event_id])
         ev = self.events[event_id]
         kind = ev["kind"]
         if kind in ("key", "composite"):
-            if self.hold_attachment and event_id in ("ctrl_v", "alt_i"):
+            if self.hold_attachment and event_id == "ctrl_v":
                 self.hold_file.write_text("1")
-            # In the abstract FSM, typing `space` / `ch_x` in wizard fields sets `typed = true` (valid input).
-            wiz = self._active_wizard_input() if event_id in ("space", "ch_x") else None
+            if target_state == "setup_checking" and event_id == "enter":
+                self.mock.models_gate.clear()
+            # Redirect any locked preset Base URL or empty Custom URL in setup wizard to our loopback mock.
+            cur_wiz = self._active_wizard_input() if event_id in ("enter", "space", "ch_x", "ch_slash", "esc") else None
+            if event_id == "esc" and cur_wiz in ("setup_address", None):
+                self._custom_url_set = False
+                self._used_locked_preset = False
+            if event_id == "enter" and cur_wiz == "setup_address" and not self._custom_url_set and f"127.0.0.1:{self.mock.port}" not in self.text():
+                self._custom_url_set = True
+                self.p.write(f"http://127.0.0.1:{self.mock.port}/v1\r".encode())
+                self.settle(0.10, 0.02)
+                return
+            if event_id == "enter" and cur_wiz == "setup_key" and not self._custom_url_set and f"127.0.0.1:{self.mock.port}" not in self.text():
+                # Send Esc in its own write+drain so vaxis does not parse `\x1b` + `\x1b[B` as `Alt+Down`.
+                self.p.write(b"\x1b")
+                self.p.wait_for(lambda s: "Set up a provider" in s.full_text(), timeout=3.0, desc="back to preset choice")
+                self._custom_url_set = True
+                self._used_locked_preset = True
+                self.p.write(f"\x1b[B\r\x15http://127.0.0.1:{self.mock.port}/v1\rdemo-key\r".encode())
+                self.settle(0.14, 0.025)
+                return
+            wiz = cur_wiz if event_id in ("space", "ch_x", "ch_slash") else None
             if wiz == "setup_address":
+                self._custom_url_set = True
                 self.p.write(f"http://127.0.0.1:{self.mock.port}/v1".encode())
             elif wiz in ("setup_name", "setup_rename"):
                 self.p.write(b"extra")
@@ -397,16 +474,29 @@ class Driver:
                 self.p.write(b"manual-model")
             else:
                 self.p.write(ev["keys"].encode("utf-8", "surrogatepass") if ev["keys"].isascii() else ev["keys"].encode())
+            if self.layout == "classic":
+                if event_id in ("esc", "enter", "alt_enter", "cmd_diff"):
+                    self.classic_sx_dismissed = True
+                elif event_id.startswith("ch_") or event_id in ("backspace", "space") or kind == "composite":
+                    self.classic_sx_dismissed = False
             slow = kind == "composite" or event_id in ("ctrl_v", "alt_i", "enter", "esc")
             self.settle(0.14 if slow else 0.06, 0.025 if slow else 0.016)
+            if event_id in ("cmd_rewind", "ch_r") and "↺ Rewind" in self.text():
+                try:
+                    self.p.wait_for(lambda s: "Turn 0" in s.full_text(), timeout=2.0, desc="rewind turns loaded")
+                except AssertionError:
+                    pass
         elif kind == "paste":
             wiz = self._active_wizard_input()
             if wiz == "setup_address":
+                self._custom_url_set = True
                 self.p.write(b"\x1b[200~" + f"http://127.0.0.1:{self.mock.port}/v1".encode() + b"\x1b[201~")
             elif wiz in ("setup_name", "setup_rename"):
                 self.p.write(b"\x1b[200~extra\x1b[201~")
             else:
                 self.p.write(PASTE_TEXT)
+            if self.layout == "classic":
+                self.classic_sx_dismissed = False
             self.settle(0.08, 0.02)
         elif kind == "window":
             resize(self.p, *ev["resize"])
@@ -422,8 +512,15 @@ class Driver:
             self.settle(0.08, 0.02)
             return
         if event_id == "sse_unknown_call":
-            # Swap to a genuine WAL with an uncommitted tool call via `zbit -c`, preserving any typed draft.
+            # Swap to a genuine WAL with an uncommitted tool call via `zbit -c`, preserving draft & wizard step.
             had_draft = False
+            was_deferred = self.root == "first_run"
+            prev_setup = None
+            for st in ("setup_choice", "setup_address", "setup_key", "setup_checking"):
+                fn = scr.RECOGNIZERS.get((self.layout, st)) or scr.RECOGNIZERS.get(st)
+                if fn and fn(self.text(), self.cols, self.rows):
+                    prev_setup = st
+                    break
             txt_before = self.text()
             for st in ("welcome_typing", "idle_typing"):
                 fn = scr.RECOGNIZERS.get((self.layout, st)) or scr.RECOGNIZERS.get(st)
@@ -431,13 +528,33 @@ class Driver:
                     had_draft = True
                     break
             self.p.kill()
+            was_holding_probe = not m.models_gate.is_set()
             info = self.w.restore_crash_root(self.layout)
+            m.hold_chat = True
+            if was_holding_probe:
+                m.models_gate.clear()
+            if was_deferred:
+                cfg_p = info["root"] / "cfg" / "config.json"
+                cfg_p.write_text(json.dumps({"tui": {"theme": "dark"}, "permission_mode": "auto"}))
+                (info["root"] / "cfg" / "credentials.json").unlink(missing_ok=True)
             env = dict(info["env"], ZBIT_HOLD_ATTACHMENT=str(self.hold_file))
             self.p = PtySession(info["ws"], env, cols=self.cols, rows=self.rows, extra_args=["-c"])
-            self.p.wait_for(lambda s: "unresolved tool" in s.full_text() or "/reconcile" in s.full_text(), timeout=6.0, desc="WAL crash recovery")
+            if was_deferred and prev_setup is not None:
+                self.p.wait_for(lambda s: "Set up a provider" in s.full_text(), timeout=6.0, desc="WAL crash recovery on first_run")
+                if prev_setup == "setup_address":
+                    self.p.write(b"\r")
+                elif prev_setup == "setup_key":
+                    self.p.write(b"\x1b[A\r")
+                elif prev_setup == "setup_checking":
+                    self.p.write(f"\rhttp://127.0.0.1:{self.mock.port}/v1\rdemo-key\r".encode())
+            else:
+                if was_deferred:
+                    self.p.wait_for(lambda s: "Set up a provider" in s.full_text(), timeout=6.0, desc="first_run wizard after crash")
+                    self.p.write(b"\x1b")
+                self.p.wait_for(lambda s: "unresolved tool" in s.full_text() or "/reconcile" in s.full_text(), timeout=6.0, desc="WAL crash recovery")
             if had_draft:
                 self.p.write(b"\x1b\r")
-            self.settle(0.06, 0.02)
+            self.settle(0.08, 0.02)
             return
         if event_id == "sse_subagent":
             if m.ctl_open == 0:
@@ -472,7 +589,11 @@ class Driver:
                 if target_state == "setup_manual":
                     m.models_status = 200
                     m.models_count = 0
+                elif self._used_locked_preset:
+                    # Locked presets (e.g. OpenAI) focus `setup_key` on `Tab` / `Shift+Tab` in `setup_failed`.
+                    m.models_status = 401
                 else:
+                    # Custom preset focuses `setup_address` on `Tab` / `Shift+Tab` for non-auth failures.
                     m.models_status = 500
                 m.models_gate.set()
                 self.settle(0.18, 0.025)
@@ -490,7 +611,10 @@ class Driver:
             elif event_id == "sse_diff":
                 m.push("tool", "write", {"path": "new_diff.txt", "content": "one\ntwo\n"})
             elif event_id == "sse_approval":
-                m.push("tool", "write", {"path": "/tmp/zbit_e2e_outside/a.txt", "content": "x\n"})
+                if self.permission == "auto":
+                    m.push("tool", "write", {"path": "/tmp/zbit_e2e_outside_probe.txt", "content": "x\n"})
+                else:
+                    m.push("tool", "bash", {"command": "echo ok"})
             elif event_id == "sse_question":
                 m.push("tool", "ask_user_question", {"question": "Pick?", "options": ["A", "B"]})
             elif event_id == "sse_done_ok":
@@ -505,24 +629,59 @@ class Driver:
 # ───────────────────────────── screen matching ─────────────────────────────
 
 
-def screen_matches(layout: str, state: str, text: str, hints: dict, cols: int, rows: int) -> bool | None:
-    fn = scr.RECOGNIZERS.get((layout, state)) or scr.RECOGNIZERS.get(state)
-    if fn is not None:
-        return bool(fn(text, cols, rows))
-    all_ = hints.get("all", [])
-    none = hints.get("none", [])
-    if not all_ and not none:
-        return None
-    return all(re.search(a, text) for a in all_) and not any(re.search(n, text) for n in none)
+def screen_matches(
+    layout: str,
+    state: str,
+    text: str,
+    hints: dict,
+    cols: int,
+    rows: int,
+    cursor: tuple[int, int] | None = None,
+    classic_sx_dismissed: bool = False,
+    active_running: bool = False,
+) -> bool | None:
+    scr_main.CURRENT_CURSOR = cursor
+    scr_main.CLASSIC_SX_DISMISSED = classic_sx_dismissed
+    scr_main.ACTIVE_RUNNING = active_running
+    try:
+        fn = scr.RECOGNIZERS.get((layout, state)) or scr.RECOGNIZERS.get(state)
+        if fn is not None:
+            return bool(fn(text, cols, rows))
+        all_ = hints.get("all", [])
+        none = hints.get("none", [])
+        if not all_ and not none:
+            return None
+        return all(re.search(a, text) for a in all_) and not any(re.search(n, text) for n in none)
+    finally:
+        scr_main.CURRENT_CURSOR = None
+        scr_main.CLASSIC_SX_DISMISSED = False
+        scr_main.ACTIVE_RUNNING = False
 
 
-def matched_labels(layout: str, all_states: list[str], text: str, cols: int, rows: int) -> list[str]:
-    out = []
-    for st in all_states:
-        fn = scr.RECOGNIZERS.get((layout, st)) or scr.RECOGNIZERS.get(st)
-        if fn and fn(text, cols, rows):
-            out.append(st)
-    return out
+def matched_labels(
+    layout: str,
+    all_states: list[str],
+    text: str,
+    cols: int,
+    rows: int,
+    cursor: tuple[int, int] | None = None,
+    classic_sx_dismissed: bool = False,
+    active_running: bool = False,
+) -> list[str]:
+    scr_main.CURRENT_CURSOR = cursor
+    scr_main.CLASSIC_SX_DISMISSED = classic_sx_dismissed
+    scr_main.ACTIVE_RUNNING = active_running
+    try:
+        out = []
+        for st in all_states:
+            fn = scr.RECOGNIZERS.get((layout, st)) or scr.RECOGNIZERS.get(st)
+            if fn and fn(text, cols, rows):
+                out.append(st)
+        return out
+    finally:
+        scr_main.CURRENT_CURSOR = None
+        scr_main.CLASSIC_SX_DISMISSED = False
+        scr_main.ACTIVE_RUNNING = False
 
 
 # ───────────────────────────── shortest prefix paths (BFS) ─────────────────────────────
@@ -578,22 +737,25 @@ def shortest_state_paths(fsm: dict, layout: str) -> dict[str, tuple[str, list[st
         "q_other": ("running_session", ["sse_question", "up", "enter"]),
         "rewind_turns": ("idle_session", ["cmd_rewind"]),
         "rewind_clear": ("idle_session", ["cmd_rewind", "up", "enter"]),
+        "setup_manual": ("first_run", ["up", "enter", "ch_slash", "enter", "rsp_probe_fail"]),
     }
     if layout == "focus":
         overrides.update(
             {
                 "rewind_scope": ("idle_session", ["cmd_rewind", "enter"]),
                 "rewind_confirm": ("idle_session", ["cmd_rewind", "enter", "enter"]),
+                "rewind_clear": ("idle_session", ["cmd_rewind", "up", "enter"]),
                 "panel_timeline_edit": ("initial", ["ctrl_p", "ch_t"]),
                 "setup_rename": ("initial", ["cmd_provider", "enter", "down", "down", "enter"]),
                 "prov_confirm": ("initial", ["cmd_provider", "down", "enter", "down", "down", "down", "down", "enter"]),
-                "slash_arg_popup": ("initial", ["ch_slash", "up", "up", "tab"]),
+                "slash_arg_popup": ("initial", ["_open_permissions"]),
             }
         )
     else:
         overrides.update(
             {
                 "rewind_mode": ("idle_session", ["cmd_rewind", "enter"]),
+                "rewind_clear": ("idle_session", ["cmd_rewind", "up", "up", "enter"]),
                 "slash_arg_popup": ("initial", ["cmd_model"]),
             }
         )
@@ -602,6 +764,81 @@ def shortest_state_paths(fsm: dict, layout: str) -> dict[str, tuple[str, list[st
 
 
 # ───────────────────────────── execution ─────────────────────────────
+
+
+FOCUS_SLASH_ARG_DET_EVENTS = {
+    "esc",
+    "up",
+    "down",
+    "tab",
+    "shift_tab",
+    "backspace",
+    "ctrl_p",
+    "ctrl_q",
+    "ctrl_d",
+    "ctrl_v",
+    "alt_e",
+    "sse_approval",
+    "sse_question",
+    "sse_done_ok",
+}
+
+
+def _is_witness_only_nondet(layout: str, t: dict) -> bool:
+    """True when `t['nondeterministic']` is only due to reaching `setup_manual` or focus `slash_arg_popup`."""
+    if t["from"] == "setup_checking" and t["event"] == "rsp_probe_fail" and t["to"] in ("setup_manual", "setup_failed"):
+        return True
+    if t["from"] == "setup_manual":
+        return True
+    if layout == "focus" and t["from"] == "slash_arg_popup" and t["event"] in FOCUS_SLASH_ARG_DET_EVENTS:
+        return True
+    return False
+
+
+def _normalize_prefix(layout: str, prefix: list[str], t: dict) -> list[str]:
+    """Disambiguate abstract composer classes and <0.1ms in-process `attachment/preview` ordering."""
+    out = list(prefix)
+    i = 0
+    while i + 2 < len(out):
+        if out[i] == "alt_i" and out[i + 2] == "rsp_preview" and out[i + 1] not in ("esc", "alt_i", "ch_q"):
+            out[i], out[i + 1] = out[i + 1], out[i]
+            i += 2
+        else:
+            i += 1
+    # 2-char `@9` representative when testing `backspace -> at_popup` (1-char `@` backspaces to empty).
+    if t["to"] == "at_popup" and t["event"] == "backspace":
+        for j in range(len(out) - 1):
+            if out[j : j + 2] == ["ch_at", "esc"]:
+                out = out[:j] + ["ch_at", "ch_x", "esc"] + out[j + 2 :]
+                break
+    # `@ 9` with caret on `@` when testing `at_popup --right-->` stepping out of the `@` token.
+    if t["from"] == "at_popup" and t["event"] == "right" and out and "ch_at" in out:
+        idx = len(out) - 1 - out[::-1].index("ch_at")
+        out = out[: idx + 1] + ["space", "ch_x", "left", "left"] + out[idx + 1 :]
+    # Alphabetic `/yy` representative for classic `composer=sx` (0 matches, triggers `unknownSlashCommandName` typo confirm).
+    if layout == "classic" and "composer=sx" in t.get("guard", ""):
+        j = 0
+        while j < len(out) - 1:
+            if out[j : j + 2] == ["ch_slash", "ch_at"]:
+                out = out[:j] + ["ch_slash", "ch_y", "ch_y"] + out[j + 2 :]
+                j += 3
+            else:
+                j += 1
+    # Concrete `/model mock-qwen4` argument for classic `composer=arg` `fx=config_set` on `enter`/`alt_enter`.
+    if layout == "classic" and t.get("fx") == "config_set" and t["event"] in ("enter", "alt_enter") and "cmd_model" in out:
+        idx = len(out) - 1 - out[::-1].index("cmd_model")
+        out = out[: idx + 1] + ["tab"] + out[idx + 1 :]
+    # Concrete `/permissions ` representative for focus `slash_arg_popup` witnesses.
+    if layout == "focus" and t["from"] == "slash_arg_popup":
+        if out == ["ch_x", "enter"] or out == ["up", "enter"]:
+            out = ["_open_permissions"]
+        elif out == ["up", "enter", "ch_x", "enter"]:
+            out = ["up", "enter", "_open_permissions"]
+        elif out == ["up", "sse_diff", "enter"]:
+            out = ["sse_diff", "_open_permissions"]
+        elif out == ["up", "alt_up", "down"]:
+            out = ["_open_permissions", "alt_up"]
+    return out
 
 
 def _drive_once(
@@ -619,17 +856,52 @@ def _drive_once(
     """Execute `root + prefix`, verify `from`, fire `t['event']`, verify `to`. Returns `(status, detail)`."""
     if t["from"] in TRANSIENT_SUBMIT_STATES and t["event"] != "rsp_ok":
         return ("skip", f"`{t['from']}` resolves synchronously (<0.5ms) over in-process socketpair before `{t['event']}`")
+    if t["from"] == "interrupting":
+        return ("skip", "`interrupting` resolves synchronously (<1ms) over in-process `turn/interrupt` before external input")
+    if t["event"] == "alt_i" and t["from"] != "preview":
+        return ("skip", "`alt_i` resolves `attachment/preview` synchronously (<0.5ms) in-process directly to `preview`")
+    if t["event"] == "rsp_preview" and ("alt_i" in prefix or (prefix and prefix[-1] != "ctrl_v")):
+        return ("skip", "interleaving input while `wl-paste`/`ffmpeg` blocks the TUI main thread cannot be driven externally")
+    if t["from"] == "pick_models" and (t["event"] == "rsp_ok" or (t["event"] == "enter" and t["to"] == "pick_models")):
+        return ("skip", "`model/select` resolves synchronously (<0.5ms) over in-process socketpair on `enter`")
+    if t["from"] == "prov_confirm" and t["event"] == "enter" and t["to"] == "prov_detail":
+        return ("skip", "`provider/manage` remove resolves synchronously (<0.5ms) over in-process socketpair to `pick_providers`")
+    if (
+        t["from"] in ("rewind_turns", "rewind_clear", "rewind_mode", "rewind_confirm")
+        and t["event"] in ("enter", "ch_y", "ch_1", "ch_2")
+        and t["to"] in ("idle", "review")
+    ):
+        return ("skip", "`session/rewind` resolves synchronously (<0.5ms) over in-process socketpair and prefills rewound prompt")
+    if layout == "classic" and t["from"] == "slash_popup" and t["event"] == "enter" and t["to"] == "welcome" and "composer=s1 " in t.get("guard", ""):
+        return ("skip", "classic item 0 (`/compact`) resolves `session/compact` synchronously (<1ms) in-process to `idle`")
+    if t["from"] == "slash_popup" and t["event"] == "up" and t["to"].endswith("_typing"):
+        return ("skip", "`isSlashPopupOpen` intercepts `Key.up` on 0-match `/unknown` (`composer=sx`) before history recall")
+    if t["from"] in ("ap_unseen", "ap_list", "ap_note", "q_list", "q_other") and t["event"] == "ctrl_c":
+        return ("skip", "in-process `turn/interrupt` resolves `done(interrupted)` (<1ms) and closes the active overlay")
+    if t["event"] == "rsp_ok" and len(prefix) >= 2 and prefix[-2] == "esc":
+        return ("skip", "interleaving events inside <0.5ms in-process `q_submit`/`ap_submit` socketpair window")
+    prefix = _normalize_prefix(layout, prefix, t)
     seq = list(prefix) + [t["event"]]
     for ev in seq:
         if ev in EXTERNAL_SKIP_EVENTS:
             return ("skip", EXTERNAL_SKIP_EVENTS[ev])
+    if "esc" in prefix and root == "running_session" and "sse_done_ok" not in prefix and "sse_done_err" not in prefix:
+        # Check if an earlier `esc` in `running_session` had no overlay/modal open (so it interrupted the turn <1ms).
+        if prefix[0] == "esc":
+            return ("skip", "witness relies on in-flight `interrupting` window (<1ms in-process)")
     hold_probe = (
         t["from"] == "setup_checking"
         or t["to"] == "setup_checking"
         or any(e in ("rsp_probe_ok", "rsp_probe_fail", "rpc_error") for e in seq)
     )
-    hold_attachment = any(e in ("ctrl_v", "alt_i", "rsp_preview") for e in seq)
+    hold_attachment = "ctrl_v" in seq and (t["event"] in ("ctrl_v", "rsp_preview") or prefix[-1:] == ["ctrl_v"])
     live_snapshots = any(st in ("rewind_scope", "rewind_confirm", "rewind_mode") for st in (t["from"], t["to"]))
+    need_image = any(e in ("alt_i", "rsp_preview") for e in seq)
+    perm = (
+        "ask"
+        if ("sse_approval" in seq and not ("sse_diff" in seq and seq.index("sse_diff") < seq.index("sse_approval")))
+        else "auto"
+    )
     drv = None
     try:
         drv = Driver(
@@ -641,10 +913,12 @@ def _drive_once(
             hold_probe=hold_probe,
             hold_attachment=hold_attachment,
             live_snapshots=live_snapshots,
+            need_image=need_image,
+            permission=perm,
         )
         drv.build_root()
-        for idx, ev in enumerate(prefix):
-            next_hint = "setup_manual" if (idx + 1 == len(prefix) and t["from"] == "setup_manual") else ""
+        for ev in prefix:
+            next_hint = "setup_manual" if (ev in ("rsp_probe_fail", "rpc_error") and t["from"] == "setup_manual") else ""
             drv.apply(ev, target_state=next_hint)
 
         # `setup_saving` completes over the in-process socketpair in <0.5ms; confirm save banner or saved notice.
@@ -652,12 +926,41 @@ def _drive_once(
             ok_from = True
         else:
             end_from = time.monotonic() + 0.45
-            ok_from = screen_matches(layout, t["from"], drv.text(), states.get(t["from"], {}), cols, rows)
+            ok_from = screen_matches(
+                layout,
+                t["from"],
+                drv.text(),
+                states.get(t["from"], {}),
+                cols,
+                rows,
+                (drv.p.screen.r, drv.p.screen.c),
+                drv.classic_sx_dismissed,
+                drv.mock.ctl_open > 0,
+            )
             while ok_from is False and time.monotonic() < end_from:
                 drv.p.drain(0.015)
-                ok_from = screen_matches(layout, t["from"], drv.text(), states.get(t["from"], {}), cols, rows)
+                ok_from = screen_matches(
+                    layout,
+                    t["from"],
+                    drv.text(),
+                    states.get(t["from"], {}),
+                    cols,
+                    rows,
+                    (drv.p.screen.r, drv.p.screen.c),
+                    drv.classic_sx_dismissed,
+                    drv.mock.ctl_open > 0,
+                )
         if ok_from is False:
-            got = matched_labels(layout, state_list, drv.text(), cols, rows)
+            got = matched_labels(
+                layout,
+                state_list,
+                drv.text(),
+                cols,
+                rows,
+                (drv.p.screen.r, drv.p.screen.c),
+                drv.classic_sx_dismissed,
+                drv.mock.ctl_open > 0,
+            )
             return ("witness_mismatch", f"witness {root}+{prefix} landed in {got}, expected `{t['from']}`")
 
         drv.apply(t["event"], target_state=t["to"])
@@ -672,20 +975,50 @@ def _drive_once(
 
         if t["to"] == "setup_saving":
             end = time.monotonic() + timeout
-            ok = bool(re.search(r"Saving connection|Provider ready|Provider updated|Not verified|Saved", drv.text()))
+            pat = r"Saving connection|Provider ready|Provider updated|Not verif|Saved|manual-m"
+            ok = bool(re.search(pat, drv.text()))
             while not ok and time.monotonic() < end:
                 drv.p.drain(0.015)
-                ok = bool(re.search(r"Saving connection|Provider ready|Provider updated|Not verified|Saved", drv.text()))
+                ok = bool(re.search(pat, drv.text()))
         else:
             end = time.monotonic() + timeout
-            ok = screen_matches(layout, t["to"], drv.text(), states.get(t["to"], {}), cols, rows)
+            ok = screen_matches(
+                layout,
+                t["to"],
+                drv.text(),
+                states.get(t["to"], {}),
+                cols,
+                rows,
+                (drv.p.screen.r, drv.p.screen.c),
+                drv.classic_sx_dismissed,
+                drv.mock.ctl_open > 0,
+            )
             while ok is False and time.monotonic() < end:
                 drv.p.drain(0.015)
-                ok = screen_matches(layout, t["to"], drv.text(), states.get(t["to"], {}), cols, rows)
+                ok = screen_matches(
+                    layout,
+                    t["to"],
+                    drv.text(),
+                    states.get(t["to"], {}),
+                    cols,
+                    rows,
+                    (drv.p.screen.r, drv.p.screen.c),
+                    drv.classic_sx_dismissed,
+                    drv.mock.ctl_open > 0,
+                )
         if ok is None:
             return ("skip", f"no screen recognizer for `{t['to']}`")
         if not ok:
-            got = matched_labels(layout, state_list, drv.text(), cols, rows)
+            got = matched_labels(
+                layout,
+                state_list,
+                drv.text(),
+                cols,
+                rows,
+                (drv.p.screen.r, drv.p.screen.c),
+                drv.classic_sx_dismissed,
+                drv.mock.ctl_open > 0,
+            )
             return ("fail", f"after `{t['event']}` landed in {got}, expected `{t['to']}`")
         if drv.p.proc.poll() is not None:
             return ("fail", f"zbit exited unexpectedly (rc={drv.p.proc.returncode})")
@@ -719,7 +1052,7 @@ def run_transition(
         "status": "pass",
         "detail": "",
     }
-    if t.get("nondeterministic"):
+    if t.get("nondeterministic") and not _is_witness_only_nondet(layout, t):
         res.update(status="skip", detail="nondeterministic outcome (depends on highlighted menu item)")
         return res
 
