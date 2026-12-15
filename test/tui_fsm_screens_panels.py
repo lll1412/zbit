@@ -174,7 +174,7 @@ F_PICK_PREVIEW = _focus_card_rec(
         _title(
             r"(?:Settings / Theme|Reasoning|Language|While running|Motion|Smooth output|Code line numbers|"
             r"Cursor shape|Blink cursor|Mouse|Notifications|Exit summary|Approvals|Command sandbox|"
-            r"MCP client|Compress context)"
+            r"MCP client|Auto trace|Compress context)"
         ),
         _has(r"Esc Cancel"),
     )

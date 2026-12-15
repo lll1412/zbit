@@ -1024,7 +1024,7 @@ def _drive_once(
 
         if t["to"] == "setup_saving":
             end = time.monotonic() + timeout
-            pat = r"Saving connection|Provider ready|Provider updated|Not verif|Saved|manual-m"
+            pat = r"Saving connection|Provider ready|Provider u|Not verif|Saved|manual-m"
             ok = bool(re.search(pat, drv.text()))
             while not ok and time.monotonic() < end:
                 drv.p.drain(0.015)

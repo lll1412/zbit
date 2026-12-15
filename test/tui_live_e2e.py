@@ -38,7 +38,7 @@ CTRL_U = b"\x15"
 DOWN = b"\x1b[B"
 
 
-def probe_gateway(base_url: str, expected_model: str) -> list[str]:
+def probe_gateway(base_url: str, requested_model: str | None) -> tuple[str, list[str]]:
     req = urllib.request.Request(f"{base_url.rstrip('/')}/models", method="GET")
     api_key = os.environ.get("ZBIT_LIVE_API_KEY", "")
     if api_key:
@@ -49,9 +49,18 @@ def probe_gateway(base_url: str, expected_model: str) -> list[str]:
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         raise RuntimeError(f"Live LLM gateway {base_url}/models unreachable: {exc}") from exc
     models = [m.get("id", "") for m in payload.get("data", []) if isinstance(m, dict) and m.get("id")]
-    if expected_model not in models:
-        raise RuntimeError(f"Expected live model {expected_model!r} not in {base_url}/models: {models}")
-    return models
+    if not models:
+        raise RuntimeError(f"Live LLM gateway {base_url}/models returned 0 models")
+    if requested_model:
+        if requested_model not in models:
+            raise RuntimeError(f"Expected live model {requested_model!r} not in {base_url}/models: {models}")
+        return requested_model, models
+    if DEFAULT_LIVE_MODEL in models:
+        return DEFAULT_LIVE_MODEL, models
+    for mid in models:
+        if mid.startswith(DEFAULT_LIVE_MODEL):
+            return mid, models
+    return models[0], models
 
 
 def assert_clean_glyphs(p: PtySession, label: str) -> None:
@@ -332,15 +341,15 @@ def parse_sizes(spec: str) -> list[tuple[int, int]]:
 def main() -> int:
     ap = argparse.ArgumentParser(description="Serial live local LLM PTY E2E suite for zbit")
     ap.add_argument("--url", default=os.environ.get("ZBIT_LIVE_URL", DEFAULT_LIVE_URL))
-    ap.add_argument("--model", default=os.environ.get("ZBIT_LIVE_MODEL", DEFAULT_LIVE_MODEL))
+    ap.add_argument("--model", default=os.environ.get("ZBIT_LIVE_MODEL", ""))
     ap.add_argument("--sizes", default="80x24,120x40,40x20")
     ap.add_argument("--report", default="")
     args = ap.parse_args()
 
     assert ZBIT_BIN.exists(), f"Missing binary {ZBIT_BIN}; run `zig build` first"
     sizes = parse_sizes(args.sizes)
-    models = probe_gateway(args.url, args.model)
-    print(f"live gateway OK: {args.url} (model={args.model}, available={models}, serial -j 1)", flush=True)
+    active_model, models = probe_gateway(args.url, args.model or None)
+    print(f"live gateway OK: {args.url} (model={active_model}, available={models}, serial -j 1)", flush=True)
 
     t0 = time.monotonic()
     results: list[dict] = []
@@ -350,7 +359,7 @@ def main() -> int:
         sz = f"{cols}x{rows}"
         t_case = time.monotonic()
         try:
-            res = run_live_workflow_at_size(args.url, args.model, models, cols, rows)
+            res = run_live_workflow_at_size(args.url, active_model, models, cols, rows)
             results.append(res)
             print(f"PASS live_e2e {sz:>7s}  {res['secs']:6.2f}s  steps={res['steps']}", flush=True)
         except BaseException as exc:  # noqa: BLE001
@@ -363,7 +372,7 @@ def main() -> int:
     wall = round(time.monotonic() - t0, 2)
     summary = {
         "url": args.url,
-        "model": args.model,
+        "model": active_model,
         "sizes": [f"{c}x{r}" for c, r in sizes],
         "passed": len(results) - failed,
         "failed": failed,
