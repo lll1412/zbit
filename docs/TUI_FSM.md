@@ -67,12 +67,12 @@ Enumerating the full product (> 10⁹ states) is infeasible, so each run fixes t
 | slice | states | what varies |
 | --- | ---: | --- |
 | `main` | 56,004 | base = main (+ `child_view`), full composer / queue / focus context, all auxiliary flags |
-| `bases` | 76,217 | every non-overlay base (`/agents`, `/rewind`, `/reconcile`, panels, pickers, wizard) entered from main |
+| `bases` | 79,025 | every non-overlay base (`/agents`, `/rewind`, `/reconcile`, panels, pickers, wizard) entered from main |
 | `overlays` | 17,724 | every overlay + FIFO `iqueue` (`approval` / `question` queueing & promotion) over a main base |
 
 Slices are justified by the *freeze lemma* test: while an overlay or modal base is active, no key event may touch
-composer, queue, focus or stash (it fails the build on any leak). 13.0 M transitions are evaluated per run
-(5.58 M handled, 7.46 M explicit ignores across 149,945 slice states).
+composer, queue, focus or stash (it fails the build on any leak). 13.3 M transitions are evaluated per run
+(5.70 M handled, 7.61 M explicit ignores across 152,753 slice states).
 
 1. **All states reachable**: every value of `Base` (33), `Overlay` (8), `IQueue` (3), `Phase` (4), `Composer` (8), `QFocus` (3), `QAct` (3) is reached and every event is handled (non-ignored) in at least one state.
 2. **Every event is explicitly handled in every state**: `step` is total, never empty, and an *ignore* leaves the state unchanged (apart from disarming the Ctrl+C / Esc prefixes). Counts are printed by the test.

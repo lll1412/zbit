@@ -804,8 +804,8 @@ fn addRestoredDraft(o: *Out, base: State, fx: Fx) void {
 }
 
 /// config field indices in the focus-layout settings order (DataPanelState.settings_fields).
-const focus_rows = [_]u5{ 3, 4, 0, 5, 6, 7, 8, 9, 16, 17, 18, 15, 11, 10, 12, 13, 14, 19, 20 };
-const field_count: u5 = 21;
+const focus_rows = [_]u5{ 3, 4, 0, 5, 6, 7, 8, 9, 16, 17, 18, 15, 11, 10, 12, 13, 14, 19, 20, 21 };
+const field_count: u5 = 22;
 
 fn nextRow(layout: Layout, row: u5, up: bool) u5 {
     if (layout == .classic) {
