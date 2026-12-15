@@ -692,6 +692,13 @@ def matched_labels(
 # ───────────────────────────── shortest prefix paths (BFS) ─────────────────────────────
 
 
+def preview_supported() -> bool:
+    """Half-block image preview (`state.zig:decodePreview`) requires Linux + `ffmpeg` without Kitty graphics."""
+    if os.environ.get("ZBIT_FORCE_NO_PREVIEW") == "1":
+        return False
+    return sys.platform.startswith("linux") and shutil.which("ffmpeg") is not None
+
+
 def shortest_state_paths(fsm: dict, layout: str) -> dict[str, tuple[str, list[str]]]:
     """Shortest deterministic prefix path `(root, [event, ...])` to each screen state label.
 
@@ -699,10 +706,13 @@ def shortest_state_paths(fsm: dict, layout: str) -> dict[str, tuple[str, list[st
     unique deterministic target `to` in the exported state graph, plus guard-disambiguated paths for
     multi-row menus whose row index is collapsed in the screen-level projection.
     """
+    has_preview = preview_supported()
     lobj = fsm["layouts"][layout]
     by_fe: dict[tuple[str, str], set[str]] = collections.defaultdict(set)
     for t in lobj["transitions"]:
         if t.get("nondeterministic") or t["event"] in EXTERNAL_SKIP_EVENTS:
+            continue
+        if not has_preview and (t["event"] == "alt_i" or t["from"] == "preview" or t["to"] == "preview"):
             continue
         by_fe[(t["from"], t["event"])].add(t["to"])
 
@@ -878,6 +888,10 @@ def _static_skip_reason(layout: str, t: dict, root: str, raw_prefix: list[str]) 
         return "interleaving events inside <0.5ms in-process `q_submit`/`ap_submit` socketpair window"
     norm_prefix = _normalize_prefix(layout, raw_prefix, t)
     seq = list(norm_prefix) + [t["event"]]
+    if not preview_supported() and (
+        t["from"] == "preview" or t["to"] == "preview" or "alt_i" in raw_prefix or "alt_i" in seq
+    ):
+        return "half-block image preview (`decodePreview`) requires Linux + `ffmpeg` when Kitty graphics are unavailable"
     for ev in seq:
         if ev in EXTERNAL_SKIP_EVENTS:
             return EXTERNAL_SKIP_EVENTS[ev]
@@ -888,9 +902,10 @@ def _static_skip_reason(layout: str, t: dict, root: str, raw_prefix: list[str]) 
 
 
 def select_state_witness_transitions(fsm: dict, layout: str) -> set[str]:
-    """Pick shortest guaranteed-testable transitions covering 100% of states in `layout`."""
+    """Pick shortest guaranteed-testable transitions covering 100% of host-supported states in `layout`."""
+    has_preview = preview_supported()
     lobj = fsm["layouts"][layout]
-    states = [s["id"] for s in lobj["states"]]
+    states = [s["id"] for s in lobj["states"] if has_preview or s["id"] != "preview"]
     live_sse = {"sse_text", "sse_diff", "sse_approval", "sse_question", "sse_done_ok", "sse_done_err", "sse_subagent"}
     testable: list[dict] = []
     for t in lobj["transitions"]:
@@ -1247,6 +1262,7 @@ def run(
 
 def summarize(fsm: dict, outs: list[dict], layouts, extra_state_outs: list[dict] | None = None, state_sizes=None) -> dict:
     rep: dict = {}
+    has_preview = preview_supported()
     all_state_rs = outs + (extra_state_outs or [])
     for layout in layouts:
         if layout not in fsm["layouts"]:
@@ -1258,7 +1274,8 @@ def summarize(fsm: dict, outs: list[dict], layouts, extra_state_outs: list[dict]
         skipped = sum(o["status"] == "skip" for o in rs)
         failed = sum(o["status"] == "fail" for o in rs)
         testable = total - skipped
-        states = {s["id"] for s in fsm["layouts"][layout]["states"]}
+        raw_states = {s["id"] for s in fsm["layouts"][layout]["states"]}
+        states = raw_states if has_preview else (raw_states - {"preview"})
         seen = {o["to"] for o in srs} | {o["from"] for o in srs}
         missing_states = sorted(states - seen)
         states_by_size: dict[str, int] = {}
