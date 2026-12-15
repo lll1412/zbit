@@ -24,6 +24,7 @@ pub const FileReadState = struct {
     sha256: [32]u8,
     written_by_mutation: bool = false,
     mutation_batch_id: u64 = 0,
+    metadata_only: bool = false,
 };
 
 pub const EditSnapshotRef = struct {
@@ -4304,6 +4305,7 @@ fn executeRead(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
             .mtime_ns = fstat.mtime.toNanoseconds(),
             .size = total_bytes,
             .sha256 = sha,
+            .metadata_only = true,
         });
         if (detectImageDimensions(header, mime)) |dims| {
             return makeOk(self.l2, slot, call, try self.l2.print(
@@ -5126,6 +5128,9 @@ fn executeEdit(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
 
     const expected = self.jobs.getFileState(target_path) orelse
         return makeError(self.l2, slot, call, "[TOOL_DENIED code=UNREAD_FILE] You MUST call read(\"{s}\") before editing.", .{path});
+    if (expected.metadata_only) {
+        return makeError(self.l2, slot, call, "[BINARY_FILE path=\"{s}\"] Image/binary metadata read cannot authorize text edit.", .{path});
+    }
     if (!file_found) {
         return makeError(self.l2, slot, call, "[EDIT_ERROR path=\"{s}\"] FileNotFound", .{path});
     }
@@ -5167,6 +5172,9 @@ fn executeEdit(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
         return makeError(self.l2, slot, call, "[EDIT_ERROR path=\"{s}\"] {s}", .{ path, @errorName(err) });
     };
     defer l0.free(cur.data);
+    if (cur.has_nul) {
+        return makeError(self.l2, slot, call, "[BINARY_FILE path=\"{s}\"] Binary content containing NUL byte cannot be text-edited.", .{path});
+    }
     if (cur.data.len > EditMaxBytes) {
         return makeError(self.l2, slot, call, "[EDIT_ERROR path=\"{s}\"] File size exceeds 32 MiB edit limit.", .{path});
     }
@@ -6974,13 +6982,11 @@ fn walkStreamingFiles(
             const sub_real = sub_real_buf[0..sub_real_len];
             if (!pathHasWorkspacePrefix(sub_real, boundary_root)) continue;
 
-            var staged_vkey: ?[]u8 = null;
-            errdefer if (staged_vkey) |vk| dir_backing.free(vk);
-            if (entry.is_symlink) {
-                if (visited_dirs.contains(sub_real)) continue;
-                try visited_dirs.ensureUnusedCapacity(dir_backing, 1);
-                staged_vkey = try dir_backing.dupe(u8, sub_real);
-            }
+            if (visited_dirs.contains(sub_real)) continue;
+            try visited_dirs.ensureUnusedCapacity(dir_backing, 1);
+            const staged_vkey: ?[]u8 = try dir_backing.dupe(u8, sub_real);
+            var staged_vkey_var = staged_vkey;
+            errdefer if (staged_vkey_var) |vk| dir_backing.free(vk);
 
             const child_prefix = try dir_backing.dupe(u8, rel_path);
             errdefer dir_backing.free(child_prefix);
@@ -6995,10 +7001,10 @@ fn walkStreamingFiles(
             errdefer child_children.deinit(dir_backing);
             try stack.ensureUnusedCapacity(dir_backing, 1);
             var active_canon: []const u8 = "";
-            if (staged_vkey) |vk| {
+            if (staged_vkey_var) |vk| {
                 visited_dirs.putAssumeCapacityNoClobber(vk, {});
                 active_canon = vk;
-                staged_vkey = null;
+                staged_vkey_var = null;
             }
             stack.appendAssumeCapacity(.{
                 .dir = sub_dir,
@@ -9352,20 +9358,29 @@ fn reapChildTask(job: *ManagedJob) void {
     var term: ?std.process.Child.Term = null;
     if (comptime builtin.os.tag == .linux) {
         var siginfo: std.os.linux.siginfo_t = std.mem.zeroes(std.os.linux.siginfo_t);
+        var waitid_confirmed = false;
         while (true) {
             const rc = std.os.linux.waitid(.PID, job.pgid, &siginfo, std.os.linux.W.EXITED | std.os.linux.W.NOWAIT, null);
             switch (std.os.linux.errno(rc)) {
-                .SUCCESS, .CHILD => break,
+                .SUCCESS, .CHILD => {
+                    waitid_confirmed = true;
+                    break;
+                },
                 .INTR => continue,
                 else => break,
             }
         }
-        job.mutex.lockUncancelable(job.io);
-        while (job.active_kill) {
-            job.state_cond.waitUncancelable(job.io, &job.mutex);
+        if (waitid_confirmed) {
+            job.mutex.lockUncancelable(job.io);
+            while (job.active_kill) {
+                job.state_cond.waitUncancelable(job.io, &job.mutex);
+            }
+            // Hold job.mutex across waitpid ONLY when waitid confirmed exit so cancellation never deadlocks on a blocked wait.
+            term = job.child.wait(job.io) catch null;
+        } else {
+            term = job.child.wait(job.io) catch null;
+            job.mutex.lockUncancelable(job.io);
         }
-        // Hold job.mutex across waitpid on the already-exited leader so killJobGroupOnce cannot race with reap.
-        term = job.child.wait(job.io) catch null;
     } else {
         term = job.child.wait(job.io) catch null;
         job.mutex.lockUncancelable(job.io);
@@ -16330,5 +16345,32 @@ test "qa Pass-6 hardening: whitespace-only fuzzy fragment, batch write-read-edit
         try std.testing.expect(!rcr[0].is_error);
         try std.testing.expect(std.mem.indexOf(u8, rcr[0].content, "exact16m.txt:1:") != null);
         try std.testing.expect(std.mem.indexOf(u8, rcr[0].content, "partially scanned") == null);
+
+        // Pass-8 P2: ordinary ancestor cycle (`a/b/up -> ..`) does not duplicate `a/f.zig`; PNG image read cannot authorize text edit
+        try tmp.dir.createDirPath(io, "ws/cyc/b");
+        try tmp.dir.writeFile(io, .{ .sub_path = "ws/cyc/f.zig", .data = "const cyc = 1;\n" });
+        try tmp.dir.symLink(io, "..", "ws/cyc/b/up", .{ .is_directory = true });
+        var sc_cyc = Scheduler.init(l2, io, &jobs, &reg, null, null);
+        try sc_cyc.submitAtSlot(.{ .step_idx = 15, .tool_index = 0 }, .{
+            .call_id = "f_cyc",
+            .name = "find",
+            .args_json = "{\"pattern\":\"*.zig\",\"path\":\"cyc\"}",
+            .cwd = ws_abs,
+        });
+        const rcyc = try sc_cyc.joinAll();
+        try std.testing.expect(!rcyc[0].is_error);
+        try std.testing.expect(std.mem.indexOf(u8, rcyc[0].content, "b/up/") == null);
+
+        var png_bytes: [32]u8 = @splat(0);
+        @memcpy(png_bytes[0..8], "\x89PNG\r\n\x1a\n");
+        @memcpy(png_bytes[12..16], "IHDR");
+        try tmp.dir.writeFile(io, .{ .sub_path = "ws/img.png", .data = &png_bytes });
+        var sc_img = Scheduler.init(l2, io, &jobs, &reg, null, null);
+        try sc_img.submitAtSlot(.{ .step_idx = 16, .tool_index = 0 }, .{ .call_id = "r_img", .name = "read", .args_json = "{\"path\":\"img.png\"}", .cwd = ws_abs });
+        _ = try sc_img.joinAll();
+        var sc_imge = Scheduler.init(l2, io, &jobs, &reg, null, null);
+        try sc_imge.submitAtSlot(.{ .step_idx = 16, .tool_index = 1 }, .{ .call_id = "e_img", .name = "edit", .args_json = "{\"path\":\"img.png\",\"old_text\":\"IHDR\",\"new_text\":\"XXXX\"}", .cwd = ws_abs });
+        const rimge = try sc_imge.joinAll();
+        try std.testing.expect(rimge[0].is_error);
     }
 }

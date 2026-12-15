@@ -841,11 +841,19 @@ fn runSingleStreamAttempt(
         }
         try on_delta(ctx, .{ .attempt_discarded = .{ .attempt_id = cur_attempt_id, .reason = .truncated_length } });
     } else if (stats.finish == .tool_calls) {
-        try acc.flushReady(on_delta, ctx);
+        acc.flushReady(on_delta, ctx) catch |err| {
+            acc.discard();
+            on_delta(ctx, .{ .attempt_discarded = .{ .attempt_id = cur_attempt_id, .reason = .malformed_stream } }) catch {};
+            return err;
+        };
     } else if (stats.finish == .stop) {
         if (stats.saw_terminal_finish and acc.hasActiveCalls()) {
             stats.finish = .tool_calls;
-            try acc.flushReady(on_delta, ctx);
+            acc.flushReady(on_delta, ctx) catch |err| {
+                acc.discard();
+                on_delta(ctx, .{ .attempt_discarded = .{ .attempt_id = cur_attempt_id, .reason = .malformed_stream } }) catch {};
+                return err;
+            };
         }
     }
     try on_delta(ctx, .{ .finish = stats.finish });
@@ -1802,9 +1810,9 @@ const StreamAcc = struct {
         ctx: *anyopaque,
     ) !void {
         for (self.slots.items) |slot| {
-            if (slot.active and slot.name_buf.items.len == 0) {
-                return error.ProtocolError;
-            }
+            if (!slot.active) continue;
+            if (slot.name_buf.items.len == 0) return error.ProtocolError;
+            if (slot.begun and !slot.hasCompleteJsonObject()) return error.ProtocolError;
         }
         for (self.slots.items, 0..) |*slot, idx| {
             if (!slot.active) continue;
@@ -1812,9 +1820,6 @@ const StreamAcc = struct {
             if (slot.id_buf.items.len == 0) {
                 const synth = try self.arena.print("call_{d}_{d}", .{ self.attempt_id, idx });
                 try slot.id_buf.appendSlice(self.arena, synth);
-            }
-            if (slot.begun and !slot.hasCompleteJsonObject()) {
-                return error.ProtocolError;
             }
             try self.maybeEmitBegin(slot_idx, slot, true, on_delta, ctx);
             var sha: [32]u8 = undefined;
@@ -4234,5 +4239,19 @@ test "qa Pass-6 SSE hardening: sparse index 127 reuse, separate ID-less vs ID ca
         var exp_sha: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash("{} ", &exp_sha, .{});
         try std.testing.expectEqualSlices(u8, &exp_sha, &rec.calls.items[0].sha);
+    }
+
+    // 5. Pass-8 P2: flushReady validates ALL active slots before publishing any .tool_ready
+    {
+        var rec: ToolDeltaRecorder = .{ .alloc = arena };
+        var acc = StreamAcc.init(arena, 305);
+        var st: TurnStats = .{ .attempt_id = 305 };
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c0\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]}}]}", &acc, &st, ToolDeltaRecorder.cb, &rec);
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"c1\",\"function\":{\"name\":\"write\",\"arguments\":\"{}\"}}]}}]}", &acc, &st, ToolDeltaRecorder.cb, &rec);
+        // Trigger speculative begin of c1 via another slot switch, then corrupt c1's trailing JSON
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":2,\"id\":\"c2\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"true\\\"}\"}}]}}]}", &acc, &st, ToolDeltaRecorder.cb, &rec);
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"function\":{\"arguments\":\"GARBAGE\"}}]}}]}", &acc, &st, ToolDeltaRecorder.cb, &rec);
+        try std.testing.expectError(error.ProtocolError, acc.flushReady(ToolDeltaRecorder.cb, &rec));
+        for (rec.calls.items) |c| try std.testing.expect(!c.ready);
     }
 }
