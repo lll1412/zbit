@@ -545,6 +545,10 @@ pub const ManagedJob = struct {
     reaped: bool = false,
     stdout_done: bool = false,
     stderr_done: bool = false,
+    // Only the reaper and the signal sender acquire this mutex. Never
+    // hold the manager or output locks while waiting for either one.
+    signal_mutex: std.Io.Mutex = .init,
+    reaping: bool = false,
     pgid_killed: bool = false,
     exit_code: ?u8 = null,
     term_signal: bool = false,
@@ -857,8 +861,7 @@ pub const JobManager = struct {
         self.state_mutex.unlock(self.io);
         if (target) |job| {
             defer job.release();
-            killJobGroupOnce(self.io, job);
-            return true;
+            return stopJob(self.io, job) == .killed;
         }
         return false;
     }
@@ -2456,15 +2459,136 @@ fn nowMonotonicMs(io: std.Io) i64 {
     return @intCast(@divTrunc(std.Io.Timestamp.now(io, .awake).nanoseconds, std.time.ns_per_ms));
 }
 
-fn killJobGroupOnce(io: std.Io, job: *ManagedJob) void {
-    job.mutex.lockUncancelable(io);
-    const should_kill = !job.isCompleteUnlocked() and !job.pgid_killed and job.pgid > 0;
-    if (should_kill) job.pgid_killed = true;
-    const pgid = job.pgid;
-    job.mutex.unlock(io);
-    if (should_kill) {
-        killProcessGroup(io, pgid);
+// Pin only descendants of this job, only for the duration of cancellation.
+// A nested timeout may have created its own process group. Never signal a
+// numeric PID/PGID read from procfs: the process could already have exited.
+const ChildHandles = struct {
+    const Entry = struct { pid: std.posix.pid_t, fd: std.posix.fd_t, separate: bool };
+    entries: [64]Entry = undefined,
+    len: usize = 0,
+
+    fn deinit(self: *ChildHandles) void {
+        for (self.entries[0..self.len]) |e| linuxCloseFd(e.fd);
     }
+
+    fn collect(self: *ChildHandles, io: std.Io, root: std.posix.pid_t) void {
+        if (comptime builtin.os.tag != .linux) return;
+        self.addChildren(io, root, null);
+        var i: usize = 0;
+        while (i < self.len and self.len < self.entries.len) : (i += 1) {
+            self.addChildren(io, root, self.entries[i]);
+        }
+    }
+
+    fn addChildren(self: *ChildHandles, io: std.Io, root: std.posix.pid_t, parent: ?Entry) void {
+        const linux = std.os.linux;
+        const ppid = if (parent) |p| p.pid else root;
+        var path: [96]u8 = undefined;
+        var buf: [1024]u8 = undefined;
+        const children = std.fmt.bufPrint(&path, "/proc/{d}/task/{d}/children", .{ ppid, ppid }) catch return;
+        const ids = std.Io.Dir.cwd().readFile(io, children, &buf) catch return;
+        var iter = std.mem.tokenizeAny(u8, ids, " \n");
+        while (iter.next()) |id| {
+            if (self.len == self.entries.len) return;
+            const pid = std.fmt.parseInt(std.posix.pid_t, id, 10) catch continue;
+            if (pid <= 0) continue;
+            const rc = linux.pidfd_open(pid, 0);
+            if (linux.errno(rc) != .SUCCESS) continue;
+            const fd: std.posix.fd_t = @intCast(rc);
+            var kept = false;
+            defer if (!kept) linuxCloseFd(fd);
+
+            // Verify the edge *after* opening the handle. The root cannot be
+            // reaped under signal_mutex. Other parents must still be live.
+            var stat_buf: [512]u8 = undefined;
+            const stat = std.fmt.bufPrint(&path, "/proc/{d}/stat", .{pid}) catch continue;
+            const raw = std.Io.Dir.cwd().readFile(io, stat, &stat_buf) catch continue;
+            const end = std.mem.lastIndexOfScalar(u8, raw, ')') orelse continue;
+            var fields = std.mem.tokenizeScalar(u8, raw[end + 1 ..], ' ');
+            _ = fields.next() orelse continue;
+            const actual = std.fmt.parseInt(std.posix.pid_t, fields.next() orelse continue, 10) catch continue;
+            if (actual != ppid) continue;
+            const pgid = std.fmt.parseInt(std.posix.pid_t, fields.next() orelse continue, 10) catch continue;
+            if (parent) |p| {
+                var pollfd = [_]linux.pollfd{.{ .fd = p.fd, .events = linux.POLL.IN, .revents = 0 }};
+                if (linux.poll(&pollfd, 1, 0) != 0) return;
+            }
+            self.entries[self.len] = .{ .pid = pid, .fd = fd, .separate = pgid != root };
+            self.len += 1;
+            kept = true;
+        }
+    }
+
+    fn signal(self: *const ChildHandles, sig: std.posix.SIG) void {
+        if (comptime builtin.os.tag != .linux) return;
+        for (self.entries[0..self.len]) |e| {
+            if (e.separate) _ = std.os.linux.pidfd_send_signal(e.fd, sig, null, 0);
+        }
+    }
+};
+
+// Wait for the root to exit without releasing its PID. An unprotected wait()
+// can recycle the group ID between TERM and KILL, even before reaped is set.
+fn observeRootExit(pid: std.posix.pid_t) void {
+    if (comptime builtin.os.tag == .linux) {
+        const linux = std.os.linux;
+        var info: linux.siginfo_t = undefined;
+        while (linux.errno(linux.waitid(.PID, pid, &info, linux.W.EXITED | linux.W.NOWAIT, null)) == .INTR) {}
+    } else if (comptime builtin.os.tag.isDarwin()) {
+        const Darwin = struct {
+            extern "c" fn waitid(kind: c_uint, id: c_uint, info: *std.posix.siginfo_t, options: c_int) c_int;
+        };
+        var info: std.posix.siginfo_t = undefined;
+        // Darwin sys/wait.h: P_PID, WEXITED | WNOWAIT.
+        while (std.posix.errno(Darwin.waitid(1, @intCast(pid), &info, 0x04 | 0x20)) == .INTR) {}
+    }
+}
+
+fn killJobGroupOnce(io: std.Io, job: *ManagedJob) void {
+    _ = requestJobStop(io, job);
+}
+
+fn requestJobStop(io: std.Io, job: *ManagedJob) bool {
+    job.signal_mutex.lockUncancelable(io);
+    defer job.signal_mutex.unlock(io);
+    if (job.reaping or job.pgid_killed or job.pgid <= 0) return false;
+
+    var children: ChildHandles = .{};
+    defer children.deinit();
+    children.collect(io, job.pgid);
+    if (std.posix.kill(-job.pgid, .TERM)) |_| {
+        job.pgid_killed = true;
+    } else |_| {}
+    children.signal(.TERM);
+    io.sleep(.fromMilliseconds(40), .awake) catch {};
+    if (std.posix.kill(-job.pgid, .KILL)) |_| {
+        job.pgid_killed = true;
+    } else |_| {}
+    children.signal(.KILL);
+    return job.pgid_killed;
+}
+
+const JobStop = enum { killed, exited, pending };
+
+fn stopJob(io: std.Io, job: *ManagedJob) JobStop {
+    const requested = requestJobStop(io, job);
+    // A detached writer or inaccessible descendant can keep a pipe open.
+    // Leave ownership with the manager and let the normal drainers finish.
+    const deadline = nowMonotonicMs(io) + 400;
+    job.mutex.lockUncancelable(io);
+    while (!job.isCompleteUnlocked()) {
+        const remaining = deadline - nowMonotonicMs(io);
+        if (remaining <= 0) break;
+        job.state_cond.waitTimeout(io, &job.mutex, .{
+            .duration = .{ .raw = .fromMilliseconds(remaining), .clock = .awake },
+        }) catch break;
+    }
+    const complete = job.isCompleteUnlocked();
+    const signalled = job.term_signal;
+    job.mutex.unlock(io);
+    if (!complete) return .pending;
+    joinJobOnce(io, job);
+    return if (requested and signalled) .killed else .exited;
 }
 
 fn joinJobOnce(io: std.Io, job: *ManagedJob) void {
@@ -2501,11 +2625,16 @@ fn drainPipeTask(job: *ManagedJob, file_opt: ?std.Io.File, is_stderr: bool) void
 }
 
 fn reapChildTask(job: *ManagedJob) void {
+    observeRootExit(job.pgid);
+    job.signal_mutex.lockUncancelable(job.io);
+    job.reaping = true;
+    job.signal_mutex.unlock(job.io);
     const term = job.child.wait(job.io) catch null;
     job.mutex.lockUncancelable(job.io);
     if (term) |t| switch (t) {
         .exited => |c| job.exit_code = @intCast(c),
-        else => job.term_signal = true,
+        .signal => |sig| job.term_signal = sig == .TERM or sig == .KILL,
+        else => {},
     };
     job.reaped = true;
     job.notifyProgressAndUnlock();
@@ -2716,7 +2845,7 @@ fn executeBash(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
     errdefer if (!job_owned_by_list) {
         if (!out_started) if (out_file) |f| f.close(self.io);
         if (!err_started) if (err_file) |f| f.close(self.io);
-        killProcessGroup(self.io, pgid);
+        killJobGroupOnce(self.io, job);
         if (!reap_started) _ = job.child.wait(self.io) catch {};
         if (out_started or err_started or reap_started) job.drain_group.await(self.io) catch {};
     };
@@ -2749,8 +2878,7 @@ fn executeBash(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
 
     // If cancellation arrived during spawn/setup, immediately cascade-kill -pgid before waiting.
     if (isSlotCancelled(self, slot)) {
-        killJobGroupOnce(self.io, job);
-        joinJobOnce(self.io, job);
+        _ = stopJob(self.io, job);
         return makeError(self.l2, slot, call, "[TOOL_CANCELLED job_id=\"{s}\" pgid={d}] Cancelled by interrupt.", .{ job.label, job.pgid });
     }
 
@@ -2766,7 +2894,7 @@ fn executeBash(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
     return waitForJobOrTimeout(self, slot, call, job, idle_ms, hard_ms, guard_note, sandbox_restricted);
 }
 
-const JobWaitOutcome = enum { completed, hard_timeout, idle_timeout, cancelled };
+const JobWaitOutcome = enum { completed, hard_timeout, hard_timeout_pending, idle_timeout, cancelled };
 
 fn awaitJobWithCancelAndTimeouts(
     self: *Scheduler,
@@ -2780,8 +2908,7 @@ fn awaitJobWithCancelAndTimeouts(
 
     while (true) {
         if (isSlotCancelled(self, slot)) {
-            killJobGroupOnce(self.io, job);
-            joinJobOnce(self.io, job);
+            _ = stopJob(self.io, job);
             return .cancelled;
         }
 
@@ -2807,9 +2934,7 @@ fn awaitJobWithCancelAndTimeouts(
         if (hard_ms) |hms| {
             const elapsed_ms: u64 = @intCast(@max(0, cur_ms - job.start_ms));
             if (elapsed_ms >= hms) {
-                killJobGroupOnce(self.io, job);
-                joinJobOnce(self.io, job);
-                return .hard_timeout;
+                return if (stopJob(self.io, job) == .pending) .hard_timeout_pending else .hard_timeout;
             }
             wait_ms = @min(wait_ms, hms - elapsed_ms);
         }
@@ -2839,14 +2964,12 @@ fn awaitJobWithCancelAndTimeouts(
         wait_res catch |err| switch (err) {
             error.Timeout => {},
             error.Canceled => {
-                killJobGroupOnce(self.io, job);
-                joinJobOnce(self.io, job);
+                _ = stopJob(self.io, job);
                 return error.Canceled;
             },
         };
         if (isSlotCancelled(self, slot)) {
-            killJobGroupOnce(self.io, job);
-            joinJobOnce(self.io, job);
+            _ = stopJob(self.io, job);
             return .cancelled;
         }
         if (completed_now) return .completed;
@@ -2865,7 +2988,8 @@ fn waitForJobOrTimeout(
 ) !ToolResult {
     switch (try awaitJobWithCancelAndTimeouts(self, slot, job, idle_ms, hard_ms)) {
         .completed => {},
-        .hard_timeout => return makeError(self.l2, slot, call, "[HARD_TIMEOUT job_id=\"{s}\" pgid={d}] Killed process group after {d}ms.", .{ job.label, job.pgid, hard_ms }),
+        .hard_timeout => return makeError(self.l2, slot, call, "[HARD_TIMEOUT job_id=\"{s}\" pgid={d}] Job exceeded the {d}ms deadline.", .{ job.label, job.pgid, hard_ms }),
+        .hard_timeout_pending => return makeError(self.l2, slot, call, "[HARD_TIMEOUT job_id=\"{s}\" pgid={d}] Cancellation unconfirmed. Job remains tracked.", .{ job.label, job.pgid }),
         .idle_timeout => return makeOk(self.l2, slot, call, try self.l2.print(
             "[SUSPECTED_HANG job_id=\"{s}\" pgid={d}] No output or CPU progress for {d}ms. Process remains tracked; call job(action=\"wait\"|\"tail\"|\"kill\", job_id=\"{s}\").",
             .{ job.label, job.pgid, idle_ms, job.label },
@@ -2953,9 +3077,11 @@ fn executeJob(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
     defer job.release();
 
     if (std.mem.eql(u8, action, "kill")) {
-        killJobGroupOnce(self.io, job);
-        joinJobOnce(self.io, job);
-        return makeOk(self.l2, slot, call, try self.l2.print("killed {s} (pgid=-{d})", .{ job.label, job.pgid }));
+        return switch (stopJob(self.io, job)) {
+            .killed => makeOk(self.l2, slot, call, try self.l2.print("killed {s} (pgid=-{d})", .{ job.label, job.pgid })),
+            .exited => makeError(self.l2, slot, call, "[JOB_ALREADY_EXITED job_id=\"{s}\"] Job has already exited.", .{job.label}),
+            .pending => makeError(self.l2, slot, call, "[JOB_CANCEL_PENDING job_id=\"{s}\"] Cancellation unconfirmed. Job remains tracked.", .{job.label}),
+        };
     }
 
     if (std.mem.eql(u8, action, "wait")) {
@@ -2963,7 +3089,8 @@ fn executeJob(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
         const opt_timeout: ?u64 = if (getOptInt(obj, "timeout_ms")) |v| @intCast(@max(50, v)) else null;
         switch (try awaitJobWithCancelAndTimeouts(self, slot, job, null, opt_timeout)) {
             .completed => {},
-            .hard_timeout => return makeError(self.l2, slot, call, "[HARD_TIMEOUT job_id=\"{s}\" pgid={d}] Killed process group after timeout.", .{ job.label, job.pgid }),
+            .hard_timeout => return makeError(self.l2, slot, call, "[HARD_TIMEOUT job_id=\"{s}\" pgid={d}] Job exceeded the wait deadline.", .{ job.label, job.pgid }),
+            .hard_timeout_pending => return makeError(self.l2, slot, call, "[HARD_TIMEOUT job_id=\"{s}\" pgid={d}] Cancellation unconfirmed. Job remains tracked.", .{ job.label, job.pgid }),
             .cancelled => return makeError(self.l2, slot, call, "[TOOL_CANCELLED job_id=\"{s}\" pgid={d}] Cancelled while waiting for job.", .{ job.label, job.pgid }),
             .idle_timeout => unreachable,
         }
