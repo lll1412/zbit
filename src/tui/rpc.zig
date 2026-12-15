@@ -1826,16 +1826,53 @@ fn parseNonZeroHostOpId(raw: []const u8) ?[32]u8 {
     return out;
 }
 
-fn appendUnknownOpItem(l0: std.mem.Allocator, state: *TuiAppState, o: std.json.ObjectMap) !void {
+fn countCallIdOccurrences(items: []const std.json.Value, target_cid: []const u8) usize {
+    if (target_cid.len == 0) return 0;
+    var count: usize = 0;
+    for (items) |item| {
+        if (item != .object) continue;
+        if (jsonStr(item.object, "call_id")) |cid| {
+            if (std.mem.eql(u8, cid, target_cid)) count += 1;
+        }
+    }
+    return count;
+}
+
+fn formatUnknownOpDisplayAlloc(
+    l0: std.mem.Allocator,
+    raw_cid: ?[]const u8,
+    hop_opt: ?[32]u8,
+    sid_opt: ?[]const u8,
+    ambiguous_cid: bool,
+) ![]u8 {
+    const cid = raw_cid orelse if (hop_opt) |hop| hop[0..] else "";
+    const has_sid = (sid_opt != null and sid_opt.?.len > 0);
+    if (!has_sid and !ambiguous_cid) {
+        return l0.dupe(u8, cid);
+    }
+    var w: std.Io.Writer.Allocating = .init(l0);
+    errdefer w.deinit();
+    try w.writer.writeAll(cid);
+    if (has_sid) {
+        try w.writer.print(" [{s}]", .{sid_opt.?});
+    }
+    if (hop_opt) |hop| {
+        if (raw_cid != null or has_sid) try w.writer.writeByte(' ');
+        try w.writer.writeAll(&hop);
+    }
+    return w.toOwnedSlice();
+}
+
+fn appendUnknownOpItem(l0: std.mem.Allocator, state: *TuiAppState, o: std.json.ObjectMap, ambiguous_cid: bool) !void {
     const hop_opt = if (jsonStr(o, "host_op_id")) |raw| parseNonZeroHostOpId(raw) else null;
     const raw_cid = jsonStr(o, "call_id");
-    const cid_display = raw_cid orelse if (hop_opt) |hop| hop[0..] else return;
+    if (raw_cid == null and hop_opt == null) return;
     const sid_opt = jsonStr(o, "child_session_id") orelse jsonStr(o, "session_id");
 
     try state.unknown_calls.ensureUnusedCapacity(l0, 1);
     try state.unknown_ops.ensureUnusedCapacity(l0, 1);
 
-    const cid_for_list = try l0.dupe(u8, cid_display);
+    const cid_for_list = try formatUnknownOpDisplayAlloc(l0, raw_cid, hop_opt, sid_opt, ambiguous_cid);
     errdefer l0.free(cid_for_list);
     const cid_for_op = try l0.dupe(u8, raw_cid orelse "");
     errdefer l0.free(cid_for_op);
@@ -1871,14 +1908,21 @@ pub fn hydrateUnknownOpsFromPayload(
     state.clearUnknownCalls(l0);
 
     if (has_ops_arr and ops_val.?.array.items.len > 0) {
-        for (ops_val.?.array.items) |item| {
-            if (item == .object) try appendUnknownOpItem(l0, state, item.object);
+        const items = ops_val.?.array.items;
+        for (items) |item| {
+            if (item != .object) continue;
+            const ambig = if (jsonStr(item.object, "call_id")) |cid|
+                countCallIdOccurrences(items, cid) > 1
+            else
+                false;
+            try appendUnknownOpItem(l0, state, item.object, ambig);
         }
         return;
     }
 
     if (has_calls_arr) {
-        for (calls_val.?.array.items) |item| {
+        const items = calls_val.?.array.items;
+        for (items) |item| {
             if (item == .string and item.string.len > 0) {
                 try state.unknown_calls.ensureUnusedCapacity(l0, 1);
                 try state.unknown_ops.ensureUnusedCapacity(l0, 1);
@@ -1889,7 +1933,11 @@ pub fn hydrateUnknownOpsFromPayload(
                 state.unknown_calls.appendAssumeCapacity(cid_for_list);
                 state.unknown_ops.appendAssumeCapacity(.{ .call_id = cid_for_op });
             } else if (item == .object) {
-                try appendUnknownOpItem(l0, state, item.object);
+                const ambig = if (jsonStr(item.object, "call_id")) |cid|
+                    countCallIdOccurrences(items, cid) > 1
+                else
+                    false;
+                try appendUnknownOpItem(l0, state, item.object, ambig);
             }
         }
     }

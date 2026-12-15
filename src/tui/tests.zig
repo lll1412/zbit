@@ -7065,12 +7065,22 @@ test "W7 D-2: unknown_ops hydrates host_op_id and /reconcile sends host_op_id" {
 
     try std.testing.expectEqual(@as(usize, 2), h.state.unknown_calls.items.len);
     try std.testing.expectEqual(@as(usize, 2), h.state.unknown_ops.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, h.state.unknown_calls.items[0], op1) != null);
+    try std.testing.expect(std.mem.indexOf(u8, h.state.unknown_calls.items[1], op2) != null);
+    try std.testing.expect(std.mem.indexOf(u8, h.state.unknown_calls.items[1], "child-rec-1") != null);
     try std.testing.expect(h.state.unknown_ops.items[0].has_host_op_id);
     try std.testing.expectEqualStrings(op1, &h.state.unknown_ops.items[0].host_op_id);
     try std.testing.expect(!h.state.unknown_ops.items[0].has_session_id);
     try std.testing.expect(h.state.unknown_ops.items[1].has_host_op_id);
     try std.testing.expectEqualStrings(op2, &h.state.unknown_ops.items[1].host_op_id);
     try std.testing.expectEqualStrings("child-rec-1", h.state.unknown_ops.items[1].session_id);
+
+    // Ambiguous call_id-only /reconcile must reject instead of picking an arbitrary op
+    try h.state.md.appendToolStartWithTarget(gpa, "call_shared", "bash", "root tool action");
+    const parsed_ambig = resolveSlashCommand("/reconcile call_shared note").?;
+    try executeSlashCommand(gpa, &h.vx, &h.out.writer, &h.client, &h.state, parsed_ambig);
+    try std.testing.expect(h.state.reconcile_review == null);
+    try std.testing.expectEqualStrings("Ambiguous call ID; specify host_op_id", h.state.notice());
 
     // Select second op explicitly via /reconcile <host_op_id> <note>
     const cmd = try gpa.print("/reconcile {s} verified op2", .{op2});
@@ -7081,6 +7091,10 @@ test "W7 D-2: unknown_ops hydrates host_op_id and /reconcile sends host_op_id" {
     try std.testing.expectEqual(@as(usize, 1), h.state.reconcile_review.?.index);
 
     try h.render();
+    // Review UI shows child session + host_op_id and avoids ambiguous call-ID-only root transcript details
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "child-rec-1")) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, op2)) != null);
+    try std.testing.expect((try findRowContaining(gpa, &h.vx.screen, "No action details. Check external state first.")) != null);
     try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.enter });
     try h.render();
     try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = 'y', .text = "y" });

@@ -3457,6 +3457,18 @@ pub fn executeSlashCommand(
                 for (state.unknown_ops.items, 0..) |op, i| {
                     if (op.has_host_op_id and std.ascii.eqlIgnoreCase(&op.host_op_id, target)) break :blk i;
                 }
+                if (state.unknown_ops.items.len > 0) {
+                    var cid_match: ?usize = null;
+                    for (state.unknown_ops.items, 0..) |op, i| {
+                        if (std.mem.eql(u8, op.call_id, target)) {
+                            if (cid_match != null) {
+                                return state.setNotice(lang.text("Ambiguous call ID; specify host_op_id", "调用 ID 不唯一，请指定 host_op_id"));
+                            }
+                            cid_match = i;
+                        }
+                    }
+                    if (cid_match) |idx| break :blk idx;
+                }
                 for (state.unknown_calls.items, 0..) |id, i| {
                     if (std.mem.eql(u8, id, target)) break :blk i;
                 }
