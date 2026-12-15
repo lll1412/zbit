@@ -15,6 +15,7 @@ import errno
 import base64
 import fcntl
 import http.server
+import queue
 import json
 import os
 import pty
@@ -678,6 +679,17 @@ class ScenarioMock:
         self.completed = 0
         self.server: ThreadingServer | None = None
         self.port = 0
+        # Controllable ("ctl") streams: the chat request is held open and the test pushes actions.
+        self.ctl: "queue.Queue[tuple]" = queue.Queue()
+        self.ctl_open = 0  # ctl streams currently held open
+        self.ctl_requests = 0  # ctl chat requests ever received
+        self.fail_status = 0  # when non-zero every chat request is answered with this HTTP status
+        self.models_status = 200  # status of GET /models (provider probes)
+        self.models_delay = 0.0
+
+    def push(self, *action) -> None:
+        """Queue an action for the held-open ctl stream: ("text", s) | ("tool", name, args) | ("done",) | ("drop",)."""
+        self.ctl.put(action)
 
     def start(self) -> None:
         mock = self
@@ -698,6 +710,10 @@ class ScenarioMock:
 
             def do_GET(self) -> None:
                 if "models" in self.path:
+                    if mock.models_delay:
+                        time.sleep(mock.models_delay)
+                    if mock.models_status != 200:
+                        return self._json(mock.models_status, {"error": "probe failed"})
                     return self._json(200, {"object": "list", "data": [{"id": "mock-qwen4", "object": "model", "context_window": 131072, "max_output_tokens": 16384}]})
                 self._json(404, {"error": "nf"})
 
@@ -716,6 +732,8 @@ class ScenarioMock:
                         break
                 with mock.lock:
                     mock.chat_requests.append(user)
+                if mock.fail_status:
+                    return self._json(mock.fail_status, {"error": {"message": "refused"}})
                 if "http500" in user:
                     return self._json(500, {"error": {"message": "boom"}})
                 self.send_response(200)
@@ -748,8 +766,41 @@ class ScenarioMock:
                 self.wfile.write(b"data: [DONE]\n\n")
                 self.wfile.flush()
 
+            def _ctl_stream(self, usage: dict) -> None:
+                with mock.lock:
+                    mock.ctl_open += 1
+                    mock.ctl_requests += 1
+                try:
+                    self._emit({"role": "assistant", "content": ""})
+                    while True:
+                        try:
+                            act = mock.ctl.get(timeout=0.1)
+                        except queue.Empty:
+                            self.wfile.write(b": keepalive\n\n")  # raises once the client is gone
+                            self.wfile.flush()
+                            continue
+                        kind = act[0]
+                        if kind == "text":
+                            self._emit({"content": act[1]})
+                        elif kind == "tool":
+                            self._emit({"tool_calls": [{"index": 0, "id": f"call_{mock.ctl_requests}", "type": "function",
+                                                        "function": {"name": act[1], "arguments": json.dumps(act[2])}}]},
+                                       "tool_calls", usage)
+                            return self._done()
+                        elif kind == "done":
+                            self._emit({}, "stop", usage)
+                            return self._done()
+                        elif kind == "drop":
+                            mock.fail_status = 400  # retries fail fast
+                            return
+                finally:
+                    with mock.lock:
+                        mock.ctl_open -= 1
+
             def _stream(self, user: str, after_tool: bool) -> None:
                 usage = {"prompt_tokens": 100, "completion_tokens": 10, "total_tokens": 110}
+                if "ctl" in user:
+                    return self._ctl_stream(usage)
                 if "hang" in user:
                     # Hold the connection open until the client goes away.
                     for _ in range(600):
@@ -796,7 +847,8 @@ class ScenarioMock:
 class Harness:
     """Temp HOME / config / workspace with a configured provider pointing at `ScenarioMock`."""
 
-    def __init__(self, mock: ScenarioMock, theme: str = "dark", lang: str = "en_US.UTF-8") -> None:
+    def __init__(self, mock: ScenarioMock, theme: str = "dark", lang: str = "en_US.UTF-8",
+                 layout: str = "focus", permission: str = "", configured: bool = True) -> None:
         self.mock = mock
         self.root = Path(tempfile.mkdtemp(prefix="zbit_e2e_"))
         self.home = self.root / "home"
@@ -809,10 +861,15 @@ class Harness:
         env.update(LC_ALL=lang, HOME=str(self.home), ZBIT_CONFIG_DIR=str(self.cfg), TERM="xterm-256color", COLORTERM="truecolor")
         env.pop("NO_COLOR", None)
         self.env = env
-        run_cli(["config", "set", "provider.base_url", f"http://127.0.0.1:{mock.port}/v1"], self.ws, env)
-        run_cli(["config", "set", "provider.api_key", "test-key"], self.ws, env)
-        run_cli(["config", "set", "model", "mock-qwen4"], self.ws, env)
+        if layout == "classic":
+            env["ZBIT_FOCUS"] = "0"
+        if configured:
+            run_cli(["config", "set", "provider.base_url", f"http://127.0.0.1:{mock.port}/v1"], self.ws, env)
+            run_cli(["config", "set", "provider.api_key", "test-key"], self.ws, env)
+            run_cli(["config", "set", "model", "mock-qwen4"], self.ws, env)
         run_cli(["config", "set", "tui.theme", theme], self.ws, env)
+        if permission:
+            run_cli(["config", "set", "permission_mode", permission], self.ws, env)
 
     def session(self, cols: int = 80, rows: int = 24, args: list[str] | None = None) -> PtySession:
         return PtySession(self.ws, self.env, cols=cols, rows=rows, extra_args=args)
