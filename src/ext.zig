@@ -7933,21 +7933,163 @@ fn compareExactI128VsF64(ai: i128, bf: f64) std.math.Order {
     return if (bf > @as(f64, @floatFromInt(ti))) .lt else .gt;
 }
 
+const DecimalSlice = struct {
+    neg: bool,
+    is_zero: bool,
+    msd_exp10: i128,
+    mantissa: []const u8,
+    first_nz: usize,
+    last_nz: usize,
+};
+
+fn parseDecimalSlice(s: []const u8) ?DecimalSlice {
+    var body = s;
+    var neg = false;
+    if (body.len > 0 and (body[0] == '+' or body[0] == '-')) {
+        neg = body[0] == '-';
+        body = body[1..];
+    }
+    if (body.len == 0) return null;
+
+    var mantissa = body;
+    var explicit_exp: i64 = 0;
+    if (std.mem.indexOfAny(u8, body, "eE")) |e_idx| {
+        mantissa = body[0..e_idx];
+        const exp_str = body[e_idx + 1 ..];
+        if (mantissa.len == 0 or exp_str.len == 0) return null;
+        explicit_exp = std.fmt.parseInt(i64, exp_str, 10) catch return null;
+    }
+
+    var int_digits: usize = 0;
+    var digit_ord: i128 = 0;
+    var first_nz: usize = 0;
+    var first_nz_ord: i128 = 0;
+    var last_nz: usize = 0;
+    var seen_dot = false;
+    var seen_digit = false;
+    var any_nonzero = false;
+
+    for (mantissa, 0..) |ch, idx| {
+        if (ch == '.') {
+            if (seen_dot) return null;
+            seen_dot = true;
+            continue;
+        }
+        if (ch < '0' or ch > '9') return null;
+        seen_digit = true;
+        if (!seen_dot) {
+            int_digits += 1;
+        }
+        if (ch != '0') {
+            if (!any_nonzero) {
+                any_nonzero = true;
+                first_nz = idx;
+                first_nz_ord = digit_ord;
+            }
+            last_nz = idx;
+        }
+        digit_ord += 1;
+    }
+
+    if (!seen_digit) return null;
+    if (!any_nonzero) {
+        return .{
+            .neg = false,
+            .is_zero = true,
+            .msd_exp10 = 0,
+            .mantissa = "",
+            .first_nz = 0,
+            .last_nz = 0,
+        };
+    }
+
+    return .{
+        .neg = neg,
+        .is_zero = false,
+        .msd_exp10 = @as(i128, explicit_exp) + @as(i128, int_digits) - 1 - first_nz_ord,
+        .mantissa = mantissa,
+        .first_nz = first_nz,
+        .last_nz = last_nz,
+    };
+}
+
+fn compareDecimalSlices(a: DecimalSlice, b: DecimalSlice) std.math.Order {
+    if (a.is_zero and b.is_zero) return .eq;
+    if (a.is_zero) return if (b.neg) .gt else .lt;
+    if (b.is_zero) return if (a.neg) .lt else .gt;
+    if (a.neg != b.neg) return if (a.neg) .lt else .gt;
+
+    const mag_ord: std.math.Order = if (a.msd_exp10 != b.msd_exp10)
+        std.math.order(a.msd_exp10, b.msd_exp10)
+    else blk: {
+        var ia = a.first_nz;
+        var ib = b.first_nz;
+        while (true) {
+            while (ia <= a.last_nz and a.mantissa[ia] == '.') ia += 1;
+            while (ib <= b.last_nz and b.mantissa[ib] == '.') ib += 1;
+            const a_done = ia > a.last_nz;
+            const b_done = ib > b.last_nz;
+            if (a_done and b_done) break :blk .eq;
+            if (a_done) break :blk .lt;
+            if (b_done) break :blk .gt;
+            if (a.mantissa[ia] != b.mantissa[ib]) {
+                break :blk std.math.order(a.mantissa[ia], b.mantissa[ib]);
+            }
+            ia += 1;
+            ib += 1;
+        }
+    };
+    return if (a.neg) mag_ord.invert() else mag_ord;
+}
+
+fn parseJsonIntOrStrDecimalSlice(val: std.json.Value, buf: *[32]u8) ?DecimalSlice {
+    return switch (val) {
+        .integer => |i| blk: {
+            const s = std.fmt.bufPrint(buf, "{d}", .{i}) catch break :blk null;
+            break :blk parseDecimalSlice(s);
+        },
+        .number_string => |ns| parseDecimalSlice(ns),
+        else => null,
+    };
+}
+
+fn compareFloatVsJsonIntOrStr(f: f64, other: std.json.Value) ?std.math.Order {
+    if (!std.math.isFinite(f)) return null;
+    var o_buf: [32]u8 = undefined;
+    if (@trunc(f) == f and f >= -170141183460469231731687303715884105728.0 and f < 170141183460469231731687303715884105728.0) {
+        var f_buf: [48]u8 = undefined;
+        const f_str = std.fmt.bufPrint(&f_buf, "{d}", .{@as(i128, @intFromFloat(f))}) catch return null;
+        const df = parseDecimalSlice(f_str) orelse return null;
+        const do = parseJsonIntOrStrDecimalSlice(other, &o_buf) orelse return null;
+        return compareDecimalSlices(df, do);
+    }
+    if (@trunc(f) != f) {
+        if (parseJsonStrictIntI128(other)) |oi| {
+            return compareExactI128VsF64(oi, f).invert();
+        }
+    }
+    var f_buf: [64]u8 = undefined;
+    const f_str = std.fmt.bufPrint(&f_buf, "{e}", .{f}) catch return null;
+    const df = parseDecimalSlice(f_str) orelse return null;
+    const do = parseJsonIntOrStrDecimalSlice(other, &o_buf) orelse return null;
+    return compareDecimalSlices(df, do);
+}
+
 fn compareJsonNumbers(a: std.json.Value, b: std.json.Value) ?std.math.Order {
-    const ai_opt = parseJsonStrictIntI128(a);
-    const bi_opt = parseJsonStrictIntI128(b);
-    if (ai_opt) |ai| {
-        if (bi_opt) |bi| return std.math.order(ai, bi);
-        const bf = parseJsonNumberAsF64(b) orelse return null;
-        return compareExactI128VsF64(ai, bf);
+    if (a == .float and b == .float) {
+        return if (std.math.isFinite(a.float) and std.math.isFinite(b.float))
+            std.math.order(a.float, b.float)
+        else
+            null;
     }
-    if (bi_opt) |bi| {
-        const af = parseJsonNumberAsF64(a) orelse return null;
-        return compareExactI128VsF64(bi, af).invert();
-    }
-    const af = parseJsonNumberAsF64(a) orelse return null;
-    const bf = parseJsonNumberAsF64(b) orelse return null;
-    return std.math.order(af, bf);
+    if (a == .float) return compareFloatVsJsonIntOrStr(a.float, b);
+    if (b == .float) return (compareFloatVsJsonIntOrStr(b.float, a) orelse return null).invert();
+
+    var a_buf: [32]u8 = undefined;
+    var b_buf: [32]u8 = undefined;
+    const da = parseJsonIntOrStrDecimalSlice(a, &a_buf) orelse return null;
+    const db = parseJsonIntOrStrDecimalSlice(b, &b_buf) orelse return null;
+    return compareDecimalSlices(da, db);
 }
 
 fn addModU128(a: u128, b: u128, m: u128) u128 {
@@ -12617,5 +12759,35 @@ test "BUG-05: MCP JSON Schema scalar/array/object/literal constraints and real s
         var r_exp_int = try validateMcpToolArguments(gpa, "{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\",\"multipleOf\":1}}}", "{\"x\":1200e-2}", .{});
         defer r_exp_int.deinit(gpa);
         try std.testing.expect(r_exp_int.valid);
+    }
+
+    // 11. Exact canonical decimal comparisons for oversized (>i128) integer literals
+    {
+        const s_max_big = "{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\",\"maximum\":1000000000000000000000000000000000000000}}}";
+        var r_max_big_ok = try validateMcpToolArguments(gpa, s_max_big, "{\"x\":1000000000000000000000000000000000000000}", .{});
+        defer r_max_big_ok.deinit(gpa);
+        try std.testing.expect(r_max_big_ok.valid);
+
+        var r_max_big_over = try validateMcpToolArguments(gpa, s_max_big, "{\"x\":1000000000000000000000000000000000000001}", .{});
+        defer r_max_big_over.deinit(gpa);
+        try std.testing.expect(!r_max_big_over.valid);
+
+        const s_const_big = "{\"type\":\"object\",\"properties\":{\"x\":{\"const\":1000000000000000000000000000000000000000}}}";
+        var r_const_big_e39 = try validateMcpToolArguments(gpa, s_const_big, "{\"x\":1e39}", .{});
+        defer r_const_big_e39.deinit(gpa);
+        try std.testing.expect(r_const_big_e39.valid);
+
+        var r_const_big_bad = try validateMcpToolArguments(gpa, s_const_big, "{\"x\":1000000000000000000000000000000000000001}", .{});
+        defer r_const_big_bad.deinit(gpa);
+        try std.testing.expect(!r_const_big_bad.valid);
+
+        const s_uniq_big = "{\"type\":\"object\",\"properties\":{\"u\":{\"type\":\"array\",\"uniqueItems\":true}}}";
+        var r_uniq_big_ok = try validateMcpToolArguments(gpa, s_uniq_big, "{\"u\":[1000000000000000000000000000000000000000,1000000000000000000000000000000000000001]}", .{});
+        defer r_uniq_big_ok.deinit(gpa);
+        try std.testing.expect(r_uniq_big_ok.valid);
+
+        var r_uniq_big_dup = try validateMcpToolArguments(gpa, s_uniq_big, "{\"u\":[1000000000000000000000000000000000000000,1e39]}", .{});
+        defer r_uniq_big_dup.deinit(gpa);
+        try std.testing.expect(!r_uniq_big_dup.valid);
     }
 }
