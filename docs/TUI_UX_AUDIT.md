@@ -53,13 +53,19 @@ column sits right next to it), `approval_target_hidden` (the tail of the command
 | M1 pairs below 4.5:1 (of 616) | 49 (min 2.74) | **0** |
 | M2 `hint_without_verb` | 7 | **0** |
 | M2 `label_cut_by_column` | 14 | **0** |
-| M2 `approval_target_hidden` | 12 | **0** (tail required from 60 cols) |
-| M2 `wide_glyph_at_edge` | 0 | 0 |
-| M2 `raw_error_name` (scene `failed`, status slot) | 12 (every size x language shows `ConnectionRefused` outside the transcript row) | 0 |
+| M2 `approval_target_hidden` | 12 | **0** (tail required visible from 60 cols) |
+| M2 `raw_error_name` (scene `failed`, status slot) | 12 | **0** |
+| M2 `primary_action_hidden` (model picker, 40 cols) | 2 | **0** |
+| M2 `home_keys_unlabeled` (welcome, 40 cols) | 2 | **0** |
+| M2 `setup_message_cut` (first-run setup, 40 cols) | 2 | **0** |
+| M2 `wide_glyph_at_edge`, `box_edge_misaligned`, `table_misaligned` | 0 | 0 (guarded) |
 | M3 chrome jumps / scrollback drift | 0 / 0 | 0 / 0 |
 | Speed readout from a < 0.25 s sample | `~10000 tok/s` | `—` |
 
-Screens: `docs/ux/before/*.txt` vs `docs/ux/after/*.txt` (17 of 66 differ: slash, settings/usage, approval).
+The four classes added in the second round (`raw_error_name` .. `setup_message_cut`) were measured against the
+pre-fix renderer by reverting the fix and re-running the scan, then ratcheted to 0 together with the fix.
+
+Screens: `docs/ux/before/*.txt` vs `docs/ux/after/*.txt` (regenerate with the command in section 1).
 
 ## 3. Findings, prioritized
 
@@ -104,21 +110,23 @@ Each row links a finding to its commit and the metric movement. Filled in as com
 ## 5. Key-press counts
 
 Measured by `UX metrics: key presses for key tasks`, which sends the keys through the real input handler at 100x30 and
-asserts the end state. Shortest path found by hand and checked against the command popup's filtering; the fsm worker's
-transition model (`src/tui/fsm.zig` on `feat/tui-fsm`) has no `docs/tui_fsm.json` yet, so these are not cross-checked
-against its BFS.
+asserts the end state. Cross-checked against the fsm worker's Dijkstra lower bounds (`docs/TUI_FSM.md`, "Interaction
+metrics", focus layout).
 
-| Task | Keys | Count |
-| --- | --- | --- |
-| Open settings | `Ctrl+P` | 1 |
-| Expand/collapse all tool and thinking details | `Ctrl+O` | 1 |
-| Open help | `/` `h` `Enter` | 3 |
-| Open status | `/` `s` `t` `Enter` | 4 |
-| Open usage & speed | `/` `c` `o` `n` `t` `Enter` (`/con` matches settings first) | 6 |
-| Close settings | `Ctrl+P` `Esc` | 2 |
+| Task | Keys | Measured | fsm lower bound (focus) |
+| --- | --- | ---: | ---: |
+| Open settings | `Ctrl+P` | 1 | 1 |
+| Open the model picker | `Ctrl+P` `Enter` | 2 | 2 |
+| Expand/collapse all details | `Ctrl+O` | 1 | - |
+| Open help | `/` `h` `Enter` | 3 | - |
+| Open status | `/` `s` `t` `Enter` | 4 | 8 (`/status` + Enter) |
+| Open usage & speed | `/` `c` `o` `n` `t` `Enter` (`/con` matches settings first) | 6 | - |
+| Close settings | `Ctrl+P` `Esc` | 2 | - |
 
-Observation, not changed: in the workbench `Ctrl+P` then `1`-`5` no longer switches tabs (only `6` -> timeline); the
-Usage page therefore costs six keys. `docs/DESIGN.md` §3.12 still describes the `1`-`5` tab keys.
+Where they differ the model is the conservative one: it prices a composite command at every character, while the
+slash popup narrows on a prefix, so `/st` + `Enter` (4) reaches the status page that the model counts as 8.
+The model also confirms what the audit observed: in the focus layout the status page is reachable only through the
+command line (digit tab keys are disabled except `6`), and `docs/DESIGN.md` §3.12 still describes `1`-`5`.
 
 ## 6. Limits and hand-offs
 

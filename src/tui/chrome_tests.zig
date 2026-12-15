@@ -2538,6 +2538,8 @@ const UxIssue = enum {
     home_keys_unlabeled,
     /// The model picker lost its primary action (`Enter Apply`) to secondary help.
     primary_action_hidden,
+    /// A markdown table whose `│` column dividers do not sit above/below the separator's `┼` (CJK, emoji).
+    table_misaligned,
     /// A boxed card (`╭…╮`) has a row whose right border is not in the corner's column.
     box_edge_misaligned,
 };
@@ -2545,6 +2547,8 @@ const UxIssue = enum {
 const UxScan = struct {
     counts: [std.enums.values(UxIssue).len]u32 = @splat(0),
     detail: std.ArrayList(u8) = .empty,
+    /// Table separators inspected; proves the alignment check really saw a table.
+    tables_seen: u32 = 0,
 
     fn deinit(self: *UxScan, gpa: std.mem.Allocator) void {
         self.detail.deinit(gpa);
@@ -2672,6 +2676,40 @@ fn uxScanScene(h: *Harness, gpa: std.mem.Allocator, scan: *UxScan, scene: UxScen
         }
         if (!found) try scan.hit(gpa, .primary_action_hidden, scene, en, w, rows, "(no `Enter Apply` in the picker footer)");
     }
+    // 3c0. table column dividers line up with the separator's crossings, wide glyphs included
+    if (scene == .chat) {
+        r = 1;
+        while (r + 1 < rows) : (r += 1) {
+            var cross: [8]u16 = undefined;
+            var n: usize = 0;
+            var c: u16 = 0;
+            while (c < w) : (c += 1) {
+                const g = (h.vx.screen.readCell(c, r) orelse continue).char.grapheme;
+                if (std.mem.eql(u8, g, "┼") and n < cross.len) {
+                    cross[n] = c;
+                    n += 1;
+                }
+            }
+            if (n == 0) continue;
+            scan.tables_seen += 1;
+            for ([_]u16{ r - 1, r + 1 }) |rr| {
+                var m: usize = 0;
+                var ok = true;
+                c = 0;
+                while (c < w) : (c += 1) {
+                    const g = (h.vx.screen.readCell(c, rr) orelse continue).char.grapheme;
+                    if (!std.mem.eql(u8, g, "│")) continue;
+                    if (m >= n or cross[m] != c) ok = false;
+                    m += 1;
+                }
+                if (!ok or m != n) {
+                    const text = try uxRow(h, rr);
+                    defer gpa.free(text);
+                    try scan.hit(gpa, .table_misaligned, scene, en, w, rows, text);
+                }
+            }
+        }
+    }
     // 3c. box edges: every row between `╭…╮` and `╰` keeps its right border in the corner's column
     {
         r = 0;
@@ -2775,12 +2813,13 @@ test "UX metrics: layout scan over 11 scenes x 6 sizes x 2 languages" {
         .primary_action_hidden = 0,
         .home_keys_unlabeled = 0,
         .setup_message_cut = 0,
+        .table_misaligned = 0,
     });
     var over = false;
     for (std.enums.values(UxIssue)) |k| {
         if (scan.counts[@backingInt(k)] > budget.get(k)) over = true;
     }
-    if (over or scan.total() > 0) std.debug.print("\nUX-SCAN total={d} (budget {d})\n{s}", .{ scan.total(), budget.get(.wide_glyph_at_edge) + budget.get(.hint_without_verb) + budget.get(.label_cut_by_column) + budget.get(.approval_target_hidden) + budget.get(.raw_error_name) + budget.get(.box_edge_misaligned) + budget.get(.primary_action_hidden) + budget.get(.home_keys_unlabeled) + budget.get(.setup_message_cut), scan.detail.items });
+    if (over or scan.total() > 0) std.debug.print("\nUX-SCAN total={d} (budget {d})\n{s}", .{ scan.total(), budget.get(.wide_glyph_at_edge) + budget.get(.hint_without_verb) + budget.get(.label_cut_by_column) + budget.get(.approval_target_hidden) + budget.get(.raw_error_name) + budget.get(.box_edge_misaligned) + budget.get(.primary_action_hidden) + budget.get(.home_keys_unlabeled) + budget.get(.setup_message_cut) + budget.get(.table_misaligned), scan.detail.items });
     for (std.enums.values(UxIssue)) |k| try std.testing.expect(scan.counts[@backingInt(k)] <= budget.get(k));
 }
 
