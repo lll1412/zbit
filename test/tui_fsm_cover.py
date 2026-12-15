@@ -1033,8 +1033,14 @@ def _drive_once(
             while time.monotonic() < end and drv.p.proc.poll() is None:
                 drv.p.drain(0.02)
             drv.p.drain(0.05)
-            if drv.p.proc.poll() is None:
+            rc = drv.p.proc.poll()
+            if rc is None:
                 return ("fail", f"expected process exit (`quit`) after `{t['event']}`")
+            raw_str = drv.p.screen.raw_bytes.decode("utf-8", errors="replace")
+            if rc != 0:
+                return ("fail", f"expected clean exit rc=0 on `quit` after `{t['event']}`, got rc={rc}: {raw_str[-200:]}")
+            if "SafeAllocator" in raw_str or "leaked" in raw_str:
+                return ("fail", f"allocator leak detected on `quit` after `{t['event']}`: {raw_str[-200:]}")
             return ("pass", "")
 
         if t["to"] == "setup_saving":
