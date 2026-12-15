@@ -3967,7 +3967,8 @@ fn copyPluginDirTreeStrict(
 
         var out_f = try dst_dir.createFile(io, entry.name, .{ .truncate = true });
         defer out_f.close(io);
-        const mode: std.posix.mode_t = if (isPluginExecutableRel(child_rel, entrypoint_rel)) 0o755 else 0o600;
+        const src_exec = (st.permissions.toMode() & 0o100) != 0;
+        const mode: std.posix.mode_t = if (src_exec or isPluginExecutableRel(child_rel, entrypoint_rel)) 0o755 else 0o600;
         try out_f.setPermissions(io, .fromMode(mode));
 
         var buf: [16384]u8 = undefined;
@@ -14255,4 +14256,25 @@ test "native plugin rejects symlinks, inline env secrets, locked settings, and u
     const rel_loaded = rel_mgr.findPlugin("reltest").?;
     try std.testing.expect(std.fs.path.isAbsolute(rel_loaded.entrypoint));
     try std.testing.expect(std.mem.endsWith(u8, rel_loaded.entrypoint, "/plugins/reltest/bin/rel-cli"));
+
+    // 7. Preserve source executable bit for helper programs outside bin/ (e.g. scripts/server.sh)
+    const helper_bundle = try mcpTestMakeTrustedDirAlloc(gpa, io, &tmp, "helper_bundle");
+    defer gpa.free(helper_bundle);
+    try tmp.dir.createDirPath(io, "helper_bundle/scripts");
+    try tmp.dir.writeFile(io, .{ .sub_path = "helper_bundle/scripts/server.sh", .data = "#!/bin/sh\nexit 0\n" });
+    {
+        const sf = try tmp.dir.openFile(io, "helper_bundle/scripts/server.sh", .{});
+        defer sf.close(io);
+        try sf.setPermissions(io, .fromMode(0o755));
+    }
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "helper_bundle/zbit-plugin.json",
+        .data = "{\"name\":\"helper\",\"version\":\"0.1.0\",\"mcpServers\":{\"helper\":{\"command\":\"${PLUGIN_DIR}/scripts/server.sh\"}}}\n",
+    });
+    var helper_res = try installPluginFromExtractedDir(gpa, io, gdir, "helper", helper_bundle);
+    defer helper_res.deinit(gpa);
+    const installed_helper = try std.fs.path.join(gpa, &.{ helper_res.install_dir, "scripts", "server.sh" });
+    defer gpa.free(installed_helper);
+    const hst = try std.Io.Dir.cwd().statFile(io, installed_helper, .{});
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o755), hst.permissions.toMode() & 0o777);
 }
