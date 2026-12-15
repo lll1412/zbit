@@ -151,6 +151,7 @@ pub const SubscriptionHub = struct {
     history_bytes: usize = 0,
     discarded_through: u64 = 0,
     session_epoch: u64 = 0,
+    active_async_compacts: usize = 0,
     first_event_seq: u64 = 0,
     op_order: std.Deque([]const u8) = .empty,
     op_bytes: usize = 0,
@@ -241,6 +242,26 @@ pub const SubscriptionHub = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         return self.session_epoch;
+    }
+
+    fn tryBeginAsyncCompact(self: *SubscriptionHub) ?u64 {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.active_async_compacts > 0) return null;
+        self.active_async_compacts += 1;
+        return self.session_epoch;
+    }
+
+    fn endAsyncCompact(self: *SubscriptionHub) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.active_async_compacts > 0) self.active_async_compacts -= 1;
+    }
+
+    fn hasActiveAsyncCompact(self: *SubscriptionHub) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.active_async_compacts > 0;
     }
 
     /// 原子追加新事件并扇出到所有在线订阅者；慢订阅者队满直接标为 lagged，绝不阻塞核心。
@@ -1716,7 +1737,7 @@ fn dispatchSessionNew(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult 
     if (!self.role.canMutate()) {
         return rpcErr(ctx.l0, ctx.id, RpcErrorCode.policy_denied, "observer cannot reset session");
     }
-    if (self.session.isTurnActive()) {
+    if (self.session.isTurnActive() or self.hub.hasActiveAsyncCompact()) {
         return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_busy, "session is busy with an active turn");
     }
     self.session.startNewSessionWal() catch |err| switch (err) {
@@ -1910,7 +1931,7 @@ fn dispatchSessionMessages(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchRe
         }
     }
 
-    if (self.session.isTurnActive()) {
+    if (self.session.isTurnActive() or self.hub.hasActiveAsyncCompact()) {
         return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_busy, "session is busy with an active turn");
     }
 
@@ -1974,7 +1995,7 @@ fn dispatchSessionResume(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResu
     if (!self.role.canMutate()) {
         return rpcErr(ctx.l0, ctx.id, RpcErrorCode.policy_denied, "observer cannot resume session");
     }
-    if (self.session.isTurnActive()) {
+    if (self.session.isTurnActive() or self.hub.hasActiveAsyncCompact()) {
         return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_busy, "session is busy with an active turn");
     }
     const explicit_path = getStringParam(ctx.params, "path") orelse "";
@@ -2134,20 +2155,33 @@ fn dispatchTurnInterrupt(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResu
     };
     const target_sid = getStringParam(ctx.params, "session_id") orelse "";
     if (target_sid.len > 0 and !std.mem.eql(u8, target_sid, self.session.sessionId())) {
-        const outcome = self.session.cancelChildSession(target_sid);
+        const outcome: agent.Session.ChildCancelOutcome = switch (scope) {
+            .whole_tree => self.session.cancelChildSession(target_sid),
+            .current_turn => blk: {
+                if (!self.session.isKnownChildSession(target_sid)) break :blk .not_found;
+                if (self.session.acquireTreeSessionLease(target_sid)) |entry| {
+                    defer self.session.releaseTreeSessionLease(entry);
+                    if (entry.session.isTurnActive()) {
+                        try entry.session.interruptScoped(.current_turn);
+                        break :blk .interrupted;
+                    }
+                }
+                break :blk .already_terminal;
+            },
+        };
         var w: std.Io.Writer.Allocating = .init(ctx.l0);
         defer w.deinit();
         switch (outcome) {
             .interrupted => {
                 try w.writer.writeAll("{\"interrupted\":true,\"session_id\":");
                 try std.json.Stringify.encodeJsonString(target_sid, .{}, &w.writer);
-                try w.writer.writeByte('}');
+                try w.writer.print(",\"scope\":\"{s}\"}}", .{@tagName(scope)});
                 return rpcOk(ctx.l0, ctx.id, w.written());
             },
             .already_terminal => {
                 try w.writer.writeAll("{\"interrupted\":false,\"already_terminal\":true,\"session_id\":");
                 try std.json.Stringify.encodeJsonString(target_sid, .{}, &w.writer);
-                try w.writer.writeByte('}');
+                try w.writer.print(",\"scope\":\"{s}\"}}", .{@tagName(scope)});
                 return rpcOk(ctx.l0, ctx.id, w.written());
             },
             .not_found => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "unknown session_id"),
@@ -2618,7 +2652,7 @@ fn dispatchExtReload(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
     if (!self.role.canMutate()) {
         return rpcErr(ctx.l0, ctx.id, RpcErrorCode.policy_denied, "observer cannot reload extensions");
     }
-    if (self.session.isTurnActive()) {
+    if (self.session.isTurnActive() or self.hub.hasActiveAsyncCompact()) {
         return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_busy, "session is busy with an active turn");
     }
     const delta = self.session.reloadSkills(ctx.l0) catch |err| switch (err) {
@@ -2808,7 +2842,7 @@ fn dispatchSessionContextStats(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispat
 }
 
 fn dispatchSessionTurns(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
-    if (self.session.isTurnActive()) {
+    if (self.session.isTurnActive() or self.hub.hasActiveAsyncCompact()) {
         return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_busy, "session is busy with an active turn");
     }
     if (getU64Param(ctx.params, "preview_turn")) |idx| {
@@ -2831,7 +2865,7 @@ fn dispatchSessionRewind(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResu
     if (!self.role.canMutate()) {
         return rpcErr(ctx.l0, ctx.id, RpcErrorCode.policy_denied, "observer cannot rewind session");
     }
-    if (self.session.isTurnActive()) {
+    if (self.session.isTurnActive() or self.hub.hasActiveAsyncCompact()) {
         return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_busy, "session is busy with an active turn");
     }
     if (getU64Param(ctx.params, "restore_seq")) |rseq| {
@@ -3022,11 +3056,16 @@ fn writeAsyncRpcError(
 
 fn asyncCompactWorker(ctx: AsyncCompactCtx) void {
     defer {
+        ctx.hub.endAsyncCompact();
         if (ctx.focus.len > 0) ctx.l0.free(ctx.focus);
         if (ctx.client_op_id.len > 0) ctx.l0.free(ctx.client_op_id);
     }
 
     if (ctx.stop_flag.load(.acquire)) return;
+    if (ctx.hub.currentEpoch() != ctx.session_epoch) {
+        writeAsyncRpcError(ctx.io, ctx.l0, ctx.out_file, ctx.write_mutex, ctx.stop_flag, ctx.id, RpcErrorCode.session_busy, "session switched before compaction started");
+        return;
+    }
     if (ctx.session.isTurnActive() or ctx.session.hasActiveTreeWork()) {
         writeAsyncRpcError(ctx.io, ctx.l0, ctx.out_file, ctx.write_mutex, ctx.stop_flag, ctx.id, RpcErrorCode.session_busy, "session is busy with an active turn");
         return;
@@ -3116,7 +3155,14 @@ fn trySpawnAsyncRpc(
         return true;
     }
 
-    if (session.isTurnActive()) return false;
+    if (session.isTurnActive() or session.hasActiveTreeWork()) return false;
+    const compact_epoch = hub.tryBeginAsyncCompact() orelse {
+        writeAsyncRpcError(io, l0, out_file, write_mutex, stop_flag, id, RpcErrorCode.session_busy, "session is busy with an active compaction");
+        return true;
+    };
+    var owns_compact_reservation = true;
+    errdefer if (owns_compact_reservation) hub.endAsyncCompact();
+
     const focus_raw = getStringParam(params_obj, "focus") orelse "";
     const focus_dup: []u8 = if (focus_raw.len > 0) try l0.dupe(u8, focus_raw) else &.{};
     errdefer if (focus_dup.len > 0) l0.free(focus_dup);
@@ -3134,8 +3180,9 @@ fn trySpawnAsyncRpc(
         .id = id,
         .focus = focus_dup,
         .client_op_id = op_dup,
-        .session_epoch = hub.currentEpoch(),
+        .session_epoch = compact_epoch,
     }});
+    owns_compact_reservation = false;
     return true;
 }
 
@@ -6210,4 +6257,129 @@ test "W6 D-7a: turn/interrupt routes scope=current_turn vs whole_tree and reject
     defer gpa.free(r_def.response_json);
     try std.testing.expect(std.mem.indexOf(u8, r_def.response_json, "\"scope\":\"whole_tree\"") != null);
     try std.testing.expect(!sess.hasCancellableWork());
+
+    // Child-session target honors scope=current_turn (preserves queued child follow-ups) vs whole_tree
+    const listen_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var srv = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer srv.deinit(io);
+    const child_ep = try gpa.print("http://127.0.0.1:{d}/v1", .{srv.socket.address.getPort()});
+    defer gpa.free(child_ep);
+
+    const GatedChildMock = struct {
+        io: std.Io,
+        server: std.Io.net.Server,
+        accepted: std.atomic.Value(bool) = .init(false),
+        hits: std.atomic.Value(u32) = .init(0),
+        stop: std.atomic.Value(bool) = .init(false),
+
+        fn serveTask(self: *@This()) void {
+            self.serve() catch {};
+        }
+
+        fn serve(self: *@This()) !void {
+            const stream = try self.server.accept(self.io);
+            defer stream.close(self.io);
+            _ = self.hits.fetchAdd(1, .acq_rel);
+            self.accepted.store(true, .release);
+            var waited: u32 = 0;
+            while (!self.stop.load(.acquire) and waited < 2000) : (waited += 5) {
+                try self.io.sleep(.fromMilliseconds(5), .awake);
+            }
+        }
+    };
+    var mock: GatedChildMock = .{ .io = io, .server = srv };
+    var mock_grp: std.Io.Group = .init;
+    try mock_grp.concurrent(io, GatedChildMock.serveTask, .{&mock});
+    defer {
+        mock.stop.store(true, .release);
+        mock_grp.cancel(io);
+    }
+
+    const sess2 = try agent.Session.create(&allocs, io, .{ .endpoint_url = child_ep }, &ext, &reg);
+    defer sess2.deinit();
+    var admin2: RpcDispatcher = .{ .session = sess2, .hub = &hub, .role = .admin };
+    var sp = try sess2.spawn(gpa, .{ .objective = "scoped child", .role = "explore", .mode = .background });
+    defer sp.deinit(gpa);
+
+    var acc_ms: u32 = 0;
+    while (!mock.accepted.load(.acquire) and acc_ms < 1000) : (acc_ms += 2) {
+        try io.sleep(.fromMilliseconds(2), .awake);
+    }
+    try std.testing.expect(mock.accepted.load(.acquire));
+
+    const child_entry = sess2.acquireTreeSessionLease(sp.child_session_id) orelse return error.TestUnexpectedResult;
+    {
+        defer sess2.releaseTreeSessionLease(child_entry);
+        try child_entry.session.pushCommand(.{ .inject = .{ .client_op_id = "child_fu_1", .mode = .follow_up, .text = "keep" } });
+        const fu_epoch = child_entry.session.cancel_scope.currentEpoch(io);
+
+        const req_child_cur = try gpa.print(
+            "{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"turn/interrupt\",\"params\":{{\"session_id\":\"{s}\",\"scope\":\"current_turn\"}}}}",
+            .{sp.child_session_id},
+        );
+        defer gpa.free(req_child_cur);
+        const r_child_cur = try admin2.dispatchLine(gpa, req_child_cur);
+        defer gpa.free(r_child_cur.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, r_child_cur.response_json, "\"interrupted\":true") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r_child_cur.response_json, "\"scope\":\"current_turn\"") != null);
+        try std.testing.expect(child_entry.session.cancel_scope.cancelledThrough() < fu_epoch);
+        try std.testing.expect(child_entry.session.hasCancellableWork());
+    }
+
+    const req_child_wt = try gpa.print(
+        "{{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"turn/interrupt\",\"params\":{{\"session_id\":\"{s}\",\"scope\":\"whole_tree\"}}}}",
+        .{sp.child_session_id},
+    );
+    defer gpa.free(req_child_wt);
+    const r_child_wt = try admin2.dispatchLine(gpa, req_child_wt);
+    defer gpa.free(r_child_wt.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, r_child_wt.response_json, "\"interrupted\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r_child_wt.response_json, "\"scope\":\"whole_tree\"") != null);
+
+    mock.stop.store(true, .release);
+    const wait_ids = [_][]const u8{sp.child_session_id};
+    if (try sess2.waitAny(gpa, &wait_ids, null)) |*c| {
+        var cm = c.*;
+        cm.deinit(gpa);
+    }
+    try std.testing.expectEqual(@as(u32, 1), mock.hits.load(.acquire));
+    if (sess2.acquireTreeSessionLease(sp.child_session_id)) |child_after| {
+        defer sess2.releaseTreeSessionLease(child_after);
+        var wt_ms: u32 = 0;
+        while (child_after.session.hasCancellableWork() and wt_ms < 500) : (wt_ms += 2) {
+            try io.sleep(.fromMilliseconds(2), .awake);
+        }
+        try std.testing.expect(!child_after.session.hasCancellableWork());
+    }
+}
+
+test "W6 BUG-02: session/new and session/resume reject with -32011 while async session/compact reservation is active" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try agent.ExtManager.load(gpa, io, ".zig-cache", .{});
+    defer ext.deinit();
+    var reg = try agent.Registry.init(gpa, false);
+    defer reg.deinit();
+    const sess = try agent.Session.create(&allocs, io, .{ .endpoint_url = "http://127.0.0.1:1/v1" }, &ext, &reg);
+    defer sess.deinit();
+
+    var hub = SubscriptionHub.init(gpa, io, 8);
+    defer hub.deinit();
+    var admin: RpcDispatcher = .{ .session = sess, .hub = &hub, .role = .admin };
+
+    const ep = hub.tryBeginAsyncCompact() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u64, 0), ep);
+    try std.testing.expect(hub.tryBeginAsyncCompact() == null);
+
+    const r_new = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{}}");
+    defer gpa.free(r_new.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, r_new.response_json, "-32011") != null);
+
+    const r_res = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/resume\",\"params\":{\"session_id\":\"missing\"}}");
+    defer gpa.free(r_res.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, r_res.response_json, "-32011") != null);
+
+    hub.endAsyncCompact();
+    try std.testing.expect(!hub.hasActiveAsyncCompact());
 }
