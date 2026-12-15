@@ -191,7 +191,7 @@ test "state.tokens follows OSC 11 report for system theme" {
     try std.testing.expect(theme.contrastRatio(t.fg_primary.rgb, .{ 250, 247, 242 }) >= 4.5);
 }
 
-test "notifications queue only while unfocused for approval, question, done and error" {
+test "notifications queue only while unfocused for approval, subagent_approval, question, done and error" {
     const gpa = std.testing.allocator;
     var h = try Harness.init(gpa, std.testing.io, 80, 24);
     defer h.deinit();
@@ -2742,7 +2742,7 @@ test "Agents sidebar tree renders in both workbench and classic modes when wide"
 
 // ════════════════ UX audit scenes (metrics harness) ════════════════
 
-const UxScene = enum { welcome, chat, slash, at_ref, settings, usage, status, help, timeline, approval, question, failed, picker, sidebar, todos, agents, child_view, setup_choice, setup_address, setup_failed };
+const UxScene = enum { welcome, chat, slash, at_ref, settings, usage, status, help, timeline, approval, subagent_approval, question, failed, picker, sidebar, todos, agents, child_view, setup_choice, setup_address, setup_failed };
 
 fn uxType(h: *Harness, text: []const u8) !void {
     var it = (try std.unicode.Utf8View.init(text)).iterator();
@@ -2789,6 +2789,10 @@ fn uxSetup(h: *Harness, scene: UxScene) !void {
         .status => h.state.panel.openTab(.status),
         .help => h.state.panel.openTab(.help),
         .timeline => h.state.panel.openTab(.timeline),
+        .subagent_approval => {
+            try uxEvent(h, "{\"type\":\"approval_required\",\"approval_id\":11,\"session_id\":\"sub-run-1\",\"role\":\"coder\",\"tool_name\":\"bash\",\"args_summary\":\"rm -rf ./build && zig build test --summary all -Doptimize=ReleaseSafe 中文参数\"}");
+            try uxEvent(h, "{\"type\":\"approval_required\",\"approval_id\":12,\"session_id\":\"sub-fail-2\",\"role\":\"verifier\",\"tool_name\":\"bash\",\"args_summary\":\"git status\"}");
+        },
         .approval => try uxEvent(h, "{\"type\":\"approval_required\",\"approval_id\":1,\"tool_name\":\"bash\",\"args_summary\":\"rm -rf ./build && zig build test --summary all -Doptimize=ReleaseSafe 中文参数\"}"),
         .picker => {
             try press(h, .{ .codepoint = 'p', .mods = .{ .ctrl = true } });
@@ -3079,7 +3083,7 @@ fn uxScanScene(h: *Harness, gpa: std.mem.Allocator, scan: *UxScan, scene: UxScen
         }
     }
     // 4. approval target must be fully visible somewhere on the screen
-    if (scene == .approval) {
+    if (scene == .approval or scene == .subagent_approval) {
         var all = false;
         r = 0;
         while (r < rows) : (r += 1) {
@@ -3118,7 +3122,7 @@ fn uxSnapshot(h: *Harness, gpa: std.mem.Allocator, scene: []const u8) !void {
     try cwd.writeFile(std.testing.io, .{ .sub_path = name, .data = out.items });
 }
 
-const ux_scenes = [_]UxScene{ .welcome, .chat, .slash, .at_ref, .settings, .usage, .status, .help, .timeline, .approval, .question, .failed, .picker, .sidebar, .todos, .agents, .child_view, .setup_choice, .setup_address, .setup_failed };
+const ux_scenes = [_]UxScene{ .welcome, .chat, .slash, .at_ref, .settings, .usage, .status, .help, .timeline, .approval, .subagent_approval, .question, .failed, .picker, .sidebar, .todos, .agents, .child_view, .setup_choice, .setup_address, .setup_failed };
 const ux_sizes = [_][2]u16{ .{ 40, 24 }, .{ 60, 24 }, .{ 80, 24 }, .{ 100, 30 }, .{ 120, 40 }, .{ 160, 50 } };
 
 fn uxRunScan(gpa: std.mem.Allocator, scan: *UxScan) !void {

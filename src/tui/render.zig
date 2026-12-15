@@ -3925,17 +3925,19 @@ pub fn renderApprovalPanel(
     // `approval_target_max_rows` rows instead of cutting its tail off with `…`.
     const has_source: usize = @intFromBool(ap.has_session_id or ap.role().len > 0);
     const has_reason: usize = @intFromBool(ap.reasonSlice().len > 0);
-    const has_deny_note: usize = @intFromBool(ap.deny_note_active or (focus and avail_h >= 18));
-    const base_wo_args: usize = 8 + has_source + has_reason + act_count + has_deny_note;
+    const active_note: usize = @intFromBool(ap.deny_note_active);
+    const base_core: usize = 8 + has_source + has_reason + act_count + active_note;
     // A centered modal also dims one row below itself, which must stay above the prompt row.
     // `composer_chrome_from_bottom` counts the footer rows; the prompt and the composer's bottom
     // rule add two more, so height <= win.height - 2 * (footer + 2) - 1. Docked panels use `avail_h`.
     const room_h: usize = if (focus) @as(usize, win.height) -| (2 * (@as(usize, composer_chrome_from_bottom) + 2)) -| 1 else avail_h;
-    const target_cap: usize = std.math.clamp(room_h -| base_wo_args, 1, approval_target_max_rows);
+    const target_cap: usize = std.math.clamp(room_h -| base_core, 1, approval_target_max_rows);
     const target_w: usize = @as(usize, comp_w) -| approval_target_indent -| 2;
     const target_lines = try approvalTargetLines(fa, ap.argsSummary(), target_w, target_cap);
     const has_args: usize = target_lines.len;
-    const base_h: usize = base_wo_args + has_args;
+    // Pre-reserve the idle deny-note row only when a spare row remains after wrapping `Target:`.
+    const has_deny_note: usize = if (ap.deny_note_active) 1 else @intFromBool(focus and avail_h >= 18 and base_core + has_args < room_h);
+    const base_h: usize = base_core + has_args + (has_deny_note - active_note);
     // Inline preview: header + body rows that still fit above the actions (at most 16 rows incl. header).
     var block: ?ApprovalPreviewBlock = null;
     if (preview) |pvw| {
