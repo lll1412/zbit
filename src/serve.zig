@@ -6341,39 +6341,31 @@ test "W6 D-7a: turn/interrupt routes scope=current_turn vs whole_tree and reject
     const GatedChildMock = struct {
         io: std.Io,
         server: *std.Io.net.Server,
-        accepted: std.atomic.Value(bool) = .init(false),
-        hits: std.atomic.Value(u32) = .init(0),
-        stop: std.atomic.Value(bool) = .init(false),
+        first_request: std.Io.Event = .unset,
+        follow_up: std.Io.Event = .unset,
 
         fn serveTask(self: *@This()) void {
             self.serve() catch {};
         }
 
         fn serve(self: *@This()) !void {
-            for (0..2) |_| {
-                if (self.stop.load(.acquire)) break;
+            for ([_]*std.Io.Event{ &self.first_request, &self.follow_up }) |started| {
                 const stream = try self.server.accept(self.io);
                 defer stream.close(self.io);
-                if (self.stop.load(.acquire)) break;
-                _ = self.hits.fetchAdd(1, .acq_rel);
-                self.accepted.store(true, .release);
-                var waited: u32 = 0;
-                while (!self.stop.load(.acquire) and waited < 2000) : (waited += 5) {
-                    try self.io.sleep(.fromMilliseconds(5), .awake);
-                }
+                var buf: [4096]u8 = undefined;
+                var reader = stream.reader(self.io, &buf);
+                // Only signal after the client has attached and written to this socket.
+                _ = try reader.interface.takeByte();
+                started.set(self.io);
+                // Do not reply. Interrupting the turn must close its connection.
+                _ = reader.interface.discardRemaining() catch {};
             }
         }
     };
     var mock: GatedChildMock = .{ .io = io, .server = &srv };
     var mock_grp: std.Io.Group = .init;
     try mock_grp.concurrent(io, GatedChildMock.serveTask, .{&mock});
-    defer {
-        mock.stop.store(true, .release);
-        if (srv.socket.address.connect(io, .{ .mode = .stream })) |s| {
-            s.close(io);
-        } else |_| {}
-        mock_grp.cancel(io);
-    }
+    defer mock_grp.cancel(io);
 
     const sess2 = try agent.Session.create(&allocs, io, .{ .endpoint_url = child_ep }, &ext, &reg);
     defer sess2.deinit();
@@ -6381,11 +6373,8 @@ test "W6 D-7a: turn/interrupt routes scope=current_turn vs whole_tree and reject
     var sp = try sess2.spawn(gpa, .{ .objective = "scoped child", .role = "explore", .mode = .background });
     defer sp.deinit(gpa);
 
-    var acc_ms: u32 = 0;
-    while (!mock.accepted.load(.acquire) and acc_ms < 1000) : (acc_ms += 2) {
-        try io.sleep(.fromMilliseconds(2), .awake);
-    }
-    try std.testing.expect(mock.accepted.load(.acquire));
+    const deadline: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(3), .clock = .awake } };
+    try mock.first_request.waitTimeout(io, deadline);
 
     const child_entry = sess2.acquireTreeSessionLease(sp.child_session_id) orelse return error.TestUnexpectedResult;
     {
@@ -6406,6 +6395,9 @@ test "W6 D-7a: turn/interrupt routes scope=current_turn vs whole_tree and reject
         try std.testing.expect(child_entry.session.hasCancellableWork());
     }
 
+    // Require a real second request. An early transport failure must not be
+    // mistaken for cancellation of the queued follow-up.
+    try mock.follow_up.waitTimeout(io, deadline);
     const req_child_wt = try gpa.print(
         "{{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"turn/interrupt\",\"params\":{{\"session_id\":\"{s}\",\"scope\":\"whole_tree\"}}}}",
         .{sp.child_session_id},
@@ -6416,13 +6408,11 @@ test "W6 D-7a: turn/interrupt routes scope=current_turn vs whole_tree and reject
     try std.testing.expect(std.mem.indexOf(u8, r_child_wt.response_json, "\"interrupted\":true") != null);
     try std.testing.expect(std.mem.indexOf(u8, r_child_wt.response_json, "\"scope\":\"whole_tree\"") != null);
 
-    mock.stop.store(true, .release);
     const wait_ids = [_][]const u8{sp.child_session_id};
     if (try sess2.waitAny(gpa, &wait_ids, null)) |*c| {
         var cm = c.*;
         cm.deinit(gpa);
     }
-    try std.testing.expect(mock.hits.load(.acquire) >= 1);
     if (sess2.acquireTreeSessionLease(sp.child_session_id)) |child_after| {
         defer sess2.releaseTreeSessionLease(child_after);
         var wt_ms: u32 = 0;
