@@ -152,6 +152,7 @@ pub const SubscriptionHub = struct {
     discarded_through: u64 = 0,
     session_epoch: u64 = 0,
     active_async_compacts: usize = 0,
+    async_compact_cancelled: bool = false,
     first_event_seq: u64 = 0,
     op_order: std.Deque([]const u8) = .empty,
     op_bytes: usize = 0,
@@ -249,13 +250,27 @@ pub const SubscriptionHub = struct {
         defer self.mutex.unlock(self.io);
         if (self.active_async_compacts > 0) return null;
         self.active_async_compacts += 1;
+        self.async_compact_cancelled = false;
         return self.session_epoch;
+    }
+
+    fn markAsyncCompactCancelled(self: *SubscriptionHub) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.active_async_compacts > 0) self.async_compact_cancelled = true;
+    }
+
+    fn isAsyncCompactCancelled(self: *SubscriptionHub) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.async_compact_cancelled;
     }
 
     fn endAsyncCompact(self: *SubscriptionHub) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         if (self.active_async_compacts > 0) self.active_async_compacts -= 1;
+        if (self.active_async_compacts == 0) self.async_compact_cancelled = false;
     }
 
     fn hasActiveAsyncCompact(self: *SubscriptionHub) bool {
@@ -2187,6 +2202,9 @@ fn dispatchTurnInterrupt(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResu
             .not_found => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, "unknown session_id"),
         }
     }
+    if (scope == .whole_tree) {
+        self.hub.markAsyncCompactCancelled();
+    }
     try self.session.interruptScoped(scope);
     const res = try ctx.l0.print("{{\"interrupted\":true,\"scope\":\"{s}\"}}", .{@tagName(scope)});
     defer ctx.l0.free(res);
@@ -3036,6 +3054,7 @@ const AsyncCompactCtx = struct {
     focus: []u8,
     client_op_id: []u8,
     session_epoch: u64,
+    cancel_epoch: u64,
 };
 
 fn writeAsyncRpcError(
@@ -3061,12 +3080,22 @@ fn asyncCompactWorker(ctx: AsyncCompactCtx) void {
         if (ctx.client_op_id.len > 0) ctx.l0.free(ctx.client_op_id);
     }
 
-    if (ctx.stop_flag.load(.acquire)) return;
+    if (ctx.stop_flag.load(.acquire)) {
+        ctx.session.cancel_scope.finishQueuedEpoch(ctx.io, ctx.cancel_epoch);
+        return;
+    }
+    if (ctx.session.cancel_scope.isCancelledFor(ctx.cancel_epoch) or ctx.hub.isAsyncCompactCancelled()) {
+        ctx.session.cancel_scope.finishQueuedEpoch(ctx.io, ctx.cancel_epoch);
+        writeAsyncRpcError(ctx.io, ctx.l0, ctx.out_file, ctx.write_mutex, ctx.stop_flag, ctx.id, RpcErrorCode.internal_error, "Interrupted");
+        return;
+    }
     if (ctx.hub.currentEpoch() != ctx.session_epoch) {
+        ctx.session.cancel_scope.finishQueuedEpoch(ctx.io, ctx.cancel_epoch);
         writeAsyncRpcError(ctx.io, ctx.l0, ctx.out_file, ctx.write_mutex, ctx.stop_flag, ctx.id, RpcErrorCode.session_busy, "session switched before compaction started");
         return;
     }
     if (ctx.session.isTurnActive() or ctx.session.hasActiveTreeWork()) {
+        ctx.session.cancel_scope.finishQueuedEpoch(ctx.io, ctx.cancel_epoch);
         writeAsyncRpcError(ctx.io, ctx.l0, ctx.out_file, ctx.write_mutex, ctx.stop_flag, ctx.id, RpcErrorCode.session_busy, "session is busy with an active turn");
         return;
     }
@@ -3162,6 +3191,8 @@ fn trySpawnAsyncRpc(
     };
     var owns_compact_reservation = true;
     errdefer if (owns_compact_reservation) hub.endAsyncCompact();
+    const cancel_epoch = session.cancel_scope.issueEpoch(io);
+    errdefer if (owns_compact_reservation) session.cancel_scope.finishQueuedEpoch(io, cancel_epoch);
 
     const focus_raw = getStringParam(params_obj, "focus") orelse "";
     const focus_dup: []u8 = if (focus_raw.len > 0) try l0.dupe(u8, focus_raw) else &.{};
@@ -3181,6 +3212,7 @@ fn trySpawnAsyncRpc(
         .focus = focus_dup,
         .client_op_id = op_dup,
         .session_epoch = compact_epoch,
+        .cancel_epoch = cancel_epoch,
     }});
     owns_compact_reservation = false;
     return true;
@@ -6423,4 +6455,42 @@ test "W6 BUG-02: session/new and session/resume reject with -32011 while async s
 
     hub.endAsyncCompact();
     try std.testing.expect(!hub.hasActiveAsyncCompact());
+
+    // Pre-cancelled async compact reservation (from pipelined turn/interrupt whole_tree) aborts before compactSession
+    const pipe = try net.UnixSocketPair.create();
+    const wr_file: std.Io.File = .{ .handle = pipe.server_fd, .flags = .{ .nonblocking = false } };
+    const rd_file: std.Io.File = .{ .handle = pipe.client_fd, .flags = .{ .nonblocking = false } };
+    defer wr_file.close(io);
+    defer rd_file.close(io);
+
+    const ep2 = hub.tryBeginAsyncCompact() orelse return error.TestUnexpectedResult;
+    const cancel_ep = sess.cancel_scope.issueEpoch(io);
+    const int_res = try admin.dispatchLine(gpa, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"turn/interrupt\",\"params\":{}}");
+    defer gpa.free(int_res.response_json);
+    try std.testing.expect(std.mem.indexOf(u8, int_res.response_json, "\"interrupted\":true") != null);
+
+    var write_mtx: std.Io.Mutex = .init;
+    var stop_flag: std.atomic.Value(bool) = .init(false);
+    const focus_buf = try gpa.dupe(u8, "pipelined");
+    asyncCompactWorker(.{
+        .io = io,
+        .l0 = gpa,
+        .session = sess,
+        .hub = &hub,
+        .out_file = wr_file,
+        .write_mutex = &write_mtx,
+        .stop_flag = &stop_flag,
+        .id = 4,
+        .focus = focus_buf,
+        .client_op_id = &.{},
+        .session_epoch = ep2,
+        .cancel_epoch = cancel_ep,
+    });
+    var rdr: NdjsonFrameReader = .{};
+    defer rdr.deinit(gpa);
+    const frame = (try rdr.nextLine(io, gpa, rd_file)) orelse return error.UnexpectedEof;
+    defer gpa.free(frame);
+    try std.testing.expect(std.mem.indexOf(u8, frame, "\"Interrupted\"") != null);
+    try std.testing.expect(!hub.hasActiveAsyncCompact());
+    try std.testing.expect(!sess.interrupted.load(.acquire));
 }
