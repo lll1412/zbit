@@ -375,6 +375,15 @@ fn remainingAttemptTimeoutMs(phase_cap_ms: u32, attempt_cap_ms: u32, attempt_sta
     return @min(phase_cap_ms, rem_attempt);
 }
 
+// Zig applies keep_alive when it receives response headers. Before then a
+// cancelled or timed-out socket can still look idle to Request.deinit().
+fn finishRequest(request: *std.http.Client.Request) void {
+    if (!request.keep_alive) {
+        if (request.connection) |conn| conn.closing = true;
+    }
+    request.deinit();
+}
+
 fn runSingleStreamAttempt(
     io: std.Io,
     pool: *net.ConnPool,
@@ -420,7 +429,7 @@ fn runSingleStreamAttempt(
         }
         return err;
     };
-    defer request.deinit();
+    defer finishRequest(&request);
 
     const sock_fd: std.posix.fd_t = if (request.connection) |conn| conn.stream_reader.stream.socket.handle else -1;
     var attached_sock = false;
@@ -828,7 +837,7 @@ pub fn fetchModelsWithOptions(
             }
             return err;
         };
-        defer request.deinit();
+        defer finishRequest(&request);
 
         const sock_fd: std.posix.fd_t = if (request.connection) |conn| conn.stream_reader.stream.socket.handle else -1;
 
