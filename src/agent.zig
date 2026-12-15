@@ -7765,7 +7765,7 @@ fn buildExecutionGrant(
         .args_sha256 = args_sha,
         .policy_sha256 = policy_sha,
         .session_id = self.sessionId(),
-        .branch_generation = self.branch_generation,
+        .branch_generation = self.getBranchGeneration(),
         .call_id = call_id,
         .cmd_sha256 = digest,
         .scope = dec.target_scope,
@@ -10033,7 +10033,16 @@ fn executeToolBatchWithCancel(
         for (approved.items) |ap| {
             var sb_policy: ?tools.SandboxPolicy = null;
             if (ap.bash_grant) |grant| {
-                std.debug.assert(grant.matches(ap.call_id, ap.bash_command));
+                var ap_args_sha: [32]u8 = undefined;
+                std.crypto.hash.sha2.Sha256.hash(ap.args_json, &ap_args_sha, .{});
+                std.debug.assert(grant.matchesStrict(
+                    ap.host_op_id,
+                    ap.call_id,
+                    ap_args_sha,
+                    ap.bash_command,
+                    self.sessionId(),
+                    self.getBranchGeneration(),
+                ));
                 const ws_root = ws_abs_cache orelse blk: {
                     const resolved = try resolveWorkspaceRootAbs(self.io, l2, eff_cwd);
                     ws_abs_cache = resolved;
@@ -25044,6 +25053,31 @@ test "D-2: >8KB tool_calls_json uses BlobStore PayloadRef losslessly with secret
         });
     }
     try std.testing.expectError(error.WalCorrupt, Session.resumeFromLog(&allocs, io, bad_wal, &ext, &reg));
+
+    // ExecutionGrant.matchesStrict rejects host_op_id, args_sha256, command, session_id, or branch_generation drift
+    const grant_sess = try Session.create(&allocs, io, .{}, &ext, &reg);
+    defer grant_sess.deinit();
+    const g_op = generateHostOpIdHex(io);
+    const g_args = "{\"command\":\"echo ok\"}";
+    var g_args_sha: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(g_args, &g_args_sha, .{});
+    const strict_grant = buildExecutionGrant(grant_sess, g_op, "call_strict", g_args, .{
+        .outcome = .allow,
+        .reason = "ok",
+        .command = "echo ok",
+        .target_scope = .workspace_write,
+        .target_enforcement = .off,
+    });
+    try std.testing.expect(strict_grant.matchesStrict(g_op, "call_strict", g_args_sha, "echo ok", grant_sess.sessionId(), grant_sess.getBranchGeneration()));
+    var bad_op = g_op;
+    bad_op[0] ^= 0x01;
+    try std.testing.expect(!strict_grant.matchesStrict(bad_op, "call_strict", g_args_sha, "echo ok", grant_sess.sessionId(), grant_sess.getBranchGeneration()));
+    var bad_sha = g_args_sha;
+    bad_sha[0] ^= 0xff;
+    try std.testing.expect(!strict_grant.matchesStrict(g_op, "call_strict", bad_sha, "echo ok", grant_sess.sessionId(), grant_sess.getBranchGeneration()));
+    try std.testing.expect(!strict_grant.matchesStrict(g_op, "call_strict", g_args_sha, "echo tampered", grant_sess.sessionId(), grant_sess.getBranchGeneration()));
+    try std.testing.expect(!strict_grant.matchesStrict(g_op, "call_strict", g_args_sha, "echo ok", "other-session", grant_sess.getBranchGeneration()));
+    try std.testing.expect(!strict_grant.matchesStrict(g_op, "call_strict", g_args_sha, "echo ok", grant_sess.sessionId(), grant_sess.getBranchGeneration() + 1));
 }
 
 test "D-3: ext/reload and mcp.* config mutations reject active tree work or pending approval, and config epoch drift aborts pre-dispatch" {
