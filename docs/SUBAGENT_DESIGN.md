@@ -100,7 +100,11 @@ effective_tools = parent_effective_tools ∩ role_allowlist ∩ requested_subset
 1. **会话串行状态锁不跨会话嵌套**：保留单 `Session` 整轮持有自己 `state_op_mutex` 的设计，定死铁律——**任何会话持有自身 `state_op_mutex` 时，严禁同步进入另一个会话的 `state_op_mutex`**；父等子只走带条件变量持久化谓词的 `mailbox_mutex`，审批/追问走独立的 `interact_mutex`。
 2. **全局 FIFO `InferenceGate` 许可只包裹「单次 HTTP 推理尝试」**：在进入工具、审批、`wait_agent` 或退避休眠前必须立即释放许可（若父持许可等子，并发容量为 1 时必死锁）。在 `net.zig` 补齐单次请求总超时与取消唤醒，确保单路流式阻塞不饿死排队队列。
 3. **复合交互路由（解决并发审批 ID 冲突）**：将审批/追问标识由单一自增数字升级为 `(session_id, branch_generation, kind, local_id)`；TUI 维护 FIFO 交互队列一次弹一张确认卡，审批响应由 RPC 读取线程直接 `resolveApproval()`，不经过父 `state_op_mutex`。
-4. **树级联取消**：`Esc` 取消当前主轮次及其派生的全部子代理；`Ctrl+C` 取消整棵活跃会话树（含后台遗留子代理）；支持单独取消某个选中子代理；取消信号同步唤醒排队/在途 HTTP 与 `JobManager` `-pgid` 进程组，遵循“首个终态生效”。
+4. **树级联取消与作用域边界**：
+   - **`Esc`（当前主轮次作用域）**：仅取消当前主轮次及其直接/间接派生的全部子代理（第一跳按发起该子代理的父 `turn_id` 与 `branch_generation` 过滤，再向选中子代理的所有后代级联，含穿透已结束但仍持有活跃后代的中间子代理）；更早主轮次派生的后台子代理保持运行不受影响。
+   - **`Ctrl+C`（整棵活跃树作用域）**：取消整棵活跃会话树（含更早轮次遗留的后台子代理；空闲无活跃轮次时保留既有的二次确认退出交互）。
+   - **定向子代理取消（`/agents` `x` / `turn/interrupt(session_id)`）**：仅取消所选子代理及其后代，且涵盖**已接受但尚未开始执行的排队 `follow_up` 轮次**（通过基于轮次/代际的 `CancelScope` 边界提前拦截，避免在轮次间隙误报 `already_terminal`，同时绝不毒化后续无关的新轮次）。
+   - 上述取消信号均同步唤醒排队/在途 HTTP 与 `JobManager` `-pgid` 进程组，遵循“首个终态生效”。
 
 ---
 
@@ -145,7 +149,9 @@ P3 父 WAL: 投递完成至父信箱 -> tool_committed(op_id, child_id, report_r
    - 停在安全步边界 → 保留已完成前序步并标记重启中断，允许用户/父会话显式按 ID 续跑（不在重启后静默自动烧 token）。
 3. **子已写完 `C3 turn_end`，父尚未写 `P3 tool_committed` 就崩溃**：重启 `replayVerified` 顺着 `child_id` 读出子 WAL 终态回执与 Digest 校验后的报告，自动幂等补写父 `tool_committed`——**零重复推理、零重复工具执行**。
 4. **多子代理并发时按 `Esc`/`Ctrl+C`**：级联置位取消、`JobManager` `-pgid` 清杀、各自持久化终态（若某子代理先一步完成落盘则按“首个终态生效”保留成果）。
-- **与 `/rewind` 协同**：父会话对话回退递增 `branch_generation` 后，历史子 WAL 原样保留供只读查看，来自废弃分支的迟到回报按代际直接拒收；物理副作用与 `outcome_unknown` 跨分支全局保留；worktree 隔离的子会话文件不随父直接回写，在独立集成步骤受父会话追踪。
+- **与 `/rewind` 协同（逻辑回退 vs 物理还原）**：
+  - **纯逻辑历史回退（`restore_files=false`）**：只要父会话当前无活跃主轮次即可执行（允许更早分支上的后台子代理仍在运行）；递增 `branch_generation`，历史子 WAL 原样保留供只读查看，来自废弃分支的迟到回报与旧代际交互请求（`-32010 stale_branch_gen`）按代际直接拒收，物理副作用与 `outcome_unknown` 跨分支全局保留。
+  - **物理文件快照还原（`restore_files=true` 或 `files_only=true`）**：严禁与活跃子代理或后台作业并发写盘竞争，只要会话树存在任何活跃工作（`hasActiveTreeWork()`：活跃作业、运行/等待中子代理、未完成派发轮次或活跃后代）即返回 `-32011`（`session_busy`）拒绝执行；worktree 隔离的子会话文件不随父回退直接回写，在独立集成步骤受父会话追踪。
 
 ---
 
@@ -171,6 +177,6 @@ P3 父 WAL: 投递完成至父信箱 -> tool_committed(op_id, child_id, report_r
 | **ADR-15** | 所有跨会话协调采用拷贝拥有的信箱消息与带持久化谓词的可取消条件等待，禁止嵌套持有他方 `state_op_mutex` |
 | **ADR-16** | 全局推理许可 `InferenceGate` 采用 FIFO 公平排队并严格限定包裹单次 HTTP 尝试（含 `net.zig` 取消唤醒） |
 | **ADR-17** | 子 WAL 存放在 `<workspace>/subagents/`，不污染普通 `/resume`、`zbit -c` 与 `session/list` |
-| **ADR-18** | 父 `/rewind` 保留历史子 WAL 并以 `branch_generation` 围栏拦截废弃分支迟到回报，保留未决物理效应证据 |
+| **ADR-18** | 父 `/rewind` 区分逻辑回退（允许旧后台子代理存活、保留历史子 WAL 并以 `branch_generation` 围栏拒收废弃分支迟到回报）与物理文件还原（存在活跃树工作时返回 `-32011` 禁止并发写盘），并跨分支全局保留未决物理效应证据 |
 | **ADR-19** | 共享工作区子代理默认只读；写入隔离优先使用受信任的独立 worktree 与显式变更追踪 |
 | **ADR-20** | 严守既有 10 文件无环核心与 `check_arch.zig` 24 模块门禁，`tools.zig` 与 `tui/*` 不反向依赖 `agent.zig` |
