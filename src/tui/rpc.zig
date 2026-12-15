@@ -2356,7 +2356,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         state.req_session_compact = null;
                         state.setNotice(if (is_busy) busy_notice else msg);
                         if (!is_busy) {
-                            const err_line = try l0.print("\n[error] compact failed: {s}\n", .{msg});
+                            const err_line = try formatTranscriptErrorAlloc(l0, state.language(), "compact", msg, friendlyErrorLong(state.language(), msg));
                             defer l0.free(err_line);
                             try state.md.feedText(l0, err_line);
                             try state.md.flushPending(l0);
@@ -2402,7 +2402,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         }
                         state.setNotice(if (is_busy) busy_notice else msg);
                         if (!is_busy) {
-                            const err_line = try l0.print("\n[error] resume failed: {s}\n", .{msg});
+                            const err_line = try formatTranscriptErrorAlloc(l0, state.language(), "resume", msg, friendlyErrorLong(state.language(), msg));
                             defer l0.free(err_line);
                             try state.md.feedText(l0, err_line);
                             try state.md.flushPending(l0);
@@ -2426,7 +2426,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         state.active_turn_epoch = null;
                         state.shimmer_active.store(false, .release);
                         state.setNotice(msg);
-                        const err_line = try l0.print("\n[error] send failed: {s}\n", .{msg});
+                        const err_line = try formatTranscriptErrorAlloc(l0, state.language(), "send", msg, friendlyErrorLong(state.language(), msg));
                         defer l0.free(err_line);
                         try state.md.feedText(l0, err_line);
                         try state.md.flushPending(l0);
@@ -3304,6 +3304,9 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                 state.chrome.requestNotify(if (ok) .turn_done else .turn_error);
                 if (!ok) {
                     state.queue_auto_paused = true;
+                    // Nothing resumes a paused queue, so hand current-epoch follow-ups back to the user (as Esc does)
+                    // instead of stranding them invisibly in an idle session.
+                    if (epoch_matches and !state.editing_queue) try returnQueuedFollowUps(l0, state);
                 }
                 if (outcome == .failed and epoch_matches and state.historyLen() > 0) {
                     state.clearRetry(l0);
@@ -3312,7 +3315,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                 if (!ok and err_msg.len > 0) {
                     const reason = attachmentMessage(state, err_msg);
                     state.setNotice(reason);
-                    const err_line = try state.language().print(l0, "\n[error] {s}\n", "\n[错误] {s}\n", .{reason});
+                    const err_line = try formatTranscriptErrorAlloc(l0, state.language(), null, reason, friendlyErrorLong(state.language(), err_msg));
                     defer l0.free(err_line);
                     try state.md.feedText(l0, err_line);
                     try state.md.flushPending(l0);
@@ -3332,6 +3335,70 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
             }
         }
     }
+}
+
+fn friendlyErrorLong(lang: theme.Language, raw: []const u8) ?[]const u8 {
+    if (@hasDecl(theme, "friendlyError")) {
+        if (theme.friendlyError(lang, raw)) |f| {
+            if (f.long.len > 0) return f.long;
+        }
+    }
+    return null;
+}
+
+/// Formats a transcript `[error]` / `[错误]` row (`owned_transfer` returned slice; string inputs are
+/// `borrowed_in_cb`). Keeps `raw` next to `[error]` so narrow 40-col wrapping never strands a bare
+/// Zig error identifier on a continuation row without `[error]`.
+pub fn formatTranscriptErrorAlloc(
+    l0: std.mem.Allocator,
+    lang: theme.Language,
+    action_opt: ?[]const u8,
+    raw: []const u8,
+    friendly_long_opt: ?[]const u8,
+) ![]u8 {
+    if (action_opt) |act| {
+        if (friendly_long_opt) |long| {
+            if (long.len > 0) return l0.print("\n[error] {s} failed ({s}): {s}\n", .{ act, raw, long });
+        }
+        return l0.print("\n[error] {s} failed: {s}\n", .{ act, raw });
+    }
+    if (friendly_long_opt) |long| {
+        if (long.len > 0) return lang.print(l0, "\n[error] {s} — {s}\n", "\n[错误] {s} — {s}\n", .{ raw, long });
+    }
+    return lang.print(l0, "\n[error] {s}\n", "\n[错误] {s}\n", .{raw});
+}
+
+/// Moves matching-epoch queued follow-ups into the composer draft. `owned_transfer`: drained texts are freed.
+fn returnQueuedFollowUps(l0: std.mem.Allocator, state: *TuiAppState) !void {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(l0);
+    var i: usize = 0;
+    var taken: usize = 0;
+    while (i < state.queue.items.items.len) {
+        const item = state.queue.items.items[i];
+        if (item.mode != .follow_up or (item.session_epoch != 0 and item.session_epoch != state.session_epoch)) {
+            i += 1;
+            continue;
+        }
+        const removed = state.queue.items.orderedRemove(i);
+        defer l0.free(removed.text);
+        if (taken > 0) try out.appendSlice(l0, "\n\n");
+        try out.appendSlice(l0, removed.text);
+        taken += 1;
+    }
+    state.queue.viewport.total_items = state.queue.items.items.len;
+    state.queue.viewport.ensureVisible(4);
+    if (state.queue.items.items.len == 0) state.queue.focused = false;
+    if (taken == 0) return;
+    state.command_origin.deinit(l0);
+    try comp.appendDraftBlock(&state.composer, l0, out.items);
+    state.cursor = state.composer.items.len;
+    state.history_idx = null;
+    state.unknown_slash_confirm_hash = 0;
+    state.slash_popup_dismissed = false;
+    state.slash_arg_dismissed = false;
+    state.at_popup_dismissed = false;
+    state.setNotice("turn failed · queued follow-ups returned to composer");
 }
 
 /// Reads the optional additive `tool_end` fields (`duration_ms`, `exit_code`, `output_total_lines`,
@@ -3393,16 +3460,20 @@ test "Wave 2a rpc: P0-03/P0-04 session_busy, epoch queue isolation, done(ok=fals
     try state.md.appendToolStartWithTarget(gpa, "c1", "bash", "ls");
     try state.pacer.enqueueText(gpa, "buffered text");
 
-    // P1-04 & P1-16: done(ok=false) finalizes running tool and pauses auto-dequeue
+    // P1-04 & P1-16: done(ok=false) finalizes running tool, pauses auto-dequeue, and returns only epoch-2 follow-ups to composer
     try handleRpcEvent(gpa, &state, &client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"done\",\"ok\":false,\"error\":\"boom\"}}");
     try std.testing.expect(!state.is_running);
     try std.testing.expect(state.queue_auto_paused);
-    try std.testing.expectEqual(@as(usize, 2), state.queue.items.items.len);
+    try std.testing.expectEqual(@as(usize, 1), state.queue.items.items.len);
+    try std.testing.expectEqualStrings("stale-epoch-1", state.queue.items.items[0].text);
+    try std.testing.expectEqualStrings("fresh-epoch-2", state.composer.items);
+    state.clearComposerDraft(gpa);
     for (state.md.lines.items) |ln| {
         try std.testing.expect(ln.kind != .tool_running);
     }
 
     // Resume auto-dequeue with ok=true -> pops only matching epoch 2 item, leaving stale epoch 1 item un-sent
+    try state.queue.enqueueWithEpoch(gpa, "fresh-epoch-2", .follow_up, 2);
     state.queue_auto_paused = false;
     state.is_running = true;
     state.active_turn_epoch = 2;

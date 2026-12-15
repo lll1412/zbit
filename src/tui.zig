@@ -1309,28 +1309,7 @@ fn dispatchAppEvent(
                 };
             }
         },
-        .rpc_eof => {
-            state.is_running = false;
-            state.active_turn_epoch = null;
-            state.req_turn_send = null;
-            state.req_turn_inject = null;
-            state.clearPendingTurnPrompt(l0);
-            state.clearPendingSteerPrompt(l0);
-            state.pending_approval = null;
-            state.presented_approval_id = null;
-            state.approval_preview.clear();
-            if (state.pending_question) |*pq| {
-                pq.deinit(l0);
-                state.pending_question = null;
-            }
-            state.shimmer_active.store(false, .release);
-            try state_mod.flushStreamPacer(l0, state);
-            try state.md.finalizeIncompleteTurn(l0, .failed);
-            state.setNotice("disconnected");
-            try state.md.feedText(l0, "\n[error] backend connection closed\n");
-            try state.md.flushPending(l0);
-            state.immediate_render_needed = true;
-        },
+        .rpc_eof => try state_mod.applyDisconnect(l0, state),
         .shimmer_tick => {
             state.tick_pending.store(false, .release);
             var changed = false;
@@ -1775,12 +1754,22 @@ test "Wave 2a tui: approval_required sets batch barrier, rpc_eof finalizes, non-
     try dispatchAppEvent(gpa, &vx, &null_w, &client, &state, .shimmer_tick);
     try std.testing.expect(state.immediate_render_needed);
 
-    // P1-04 & P1-05 & P2-11: rpc_eof flushes pacer, finalizes running tool, and clears modal/preview
+    // P1-04 & P1-05 & P2-11: rpc_eof routes through applyDisconnect (flushes pacer, finalizes running tool,
+    // clears active + queued interactions, and resets in-flight model switching).
+    state.switching_model = true;
+    state.req_model_select = 42;
+    const raw_q = try gpa.dupe(u8, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"question_required\",\"question_id\":\"q-eof\",\"question\":\"queued?\",\"options\":[\"a\",\"b\"]}}");
+    try dispatchAppEvent(gpa, &vx, &null_w, &client, &state, .{ .rpc_msg = .{ .raw_json = raw_q } });
+    try std.testing.expectEqual(@as(usize, 1), state.interaction_queue.items.len);
     try state.md.appendToolStartWithTarget(gpa, "t1", "bash", "sleep 5");
     try state.pacer.enqueueText(gpa, "partial tail");
     try dispatchAppEvent(gpa, &vx, &null_w, &client, &state, .rpc_eof);
     try std.testing.expect(!state.is_running);
+    try std.testing.expect(!state.switching_model);
+    try std.testing.expectEqual(@as(?u64, null), state.req_model_select);
     try std.testing.expect(state.pending_approval == null);
+    try std.testing.expect(state.pending_question == null);
+    try std.testing.expectEqual(@as(usize, 0), state.interaction_queue.items.len);
     try std.testing.expectEqual(@as(?u64, null), state.presented_approval_id);
     for (state.md.lines.items) |ln| {
         try std.testing.expect(ln.kind != .tool_running);

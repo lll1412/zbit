@@ -698,8 +698,10 @@ fn closeDataPanel(l0: std.mem.Allocator, state: *TuiAppState) void {
     state.panel.open = false;
     state.metric_index = null;
     if (state.command_origin.text.items.len > 0) {
-        state.command_origin.exchange(state);
-        state.slash_popup_vp = state.command_viewport;
+        if (state.composer.items.len == 0) {
+            state.command_origin.exchange(state);
+            state.slash_popup_vp = state.command_viewport;
+        }
         state.command_origin.deinit(l0);
     }
     finishTimelineEdit(l0, state);
@@ -3048,9 +3050,14 @@ fn syncSlashArgLivePreview(l0: std.mem.Allocator, state: *TuiAppState) void {
 fn restoreQueuedFollowUps(l0: std.mem.Allocator, state: *TuiAppState) !void {
     const joined = (try comp.drainFollowUps(&state.queue, l0)) orelse return;
     defer l0.free(joined);
+    state.command_origin.deinit(l0);
     try comp.appendDraftBlock(&state.composer, l0, joined);
     state.cursor = state.composer.items.len;
     state.history_idx = null;
+    state.unknown_slash_confirm_hash = 0;
+    state.slash_popup_dismissed = false;
+    state.slash_arg_dismissed = false;
+    state.at_popup_dismissed = false;
     state.setNotice("interrupted · queued follow-ups returned to composer");
 }
 
@@ -3172,6 +3179,11 @@ fn requestImage(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppStat
         const params = try l0.print("{{\"path\":{f}}}", .{std.json.fmt(if (decoded) |v| v.value else path, .{})});
         defer l0.free(params);
         state.req_attachment = try client.request("attachment/preview", params);
+        return;
+    }
+
+    if (state.stub_clipboard_import_for_test) {
+        state.req_attachment = try client.request("attachment/import", "{}");
         return;
     }
 
