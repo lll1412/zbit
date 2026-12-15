@@ -216,9 +216,11 @@ pub fn runWithOptions(
     var last_render_ns: i96 = std.Io.Timestamp.now(io, .awake).nanoseconds;
     updateFrameTicker(&state, last_render_ns);
 
+    var ui_trace: UiTelemetryTracker = .{};
     var deferred_mouse: ?vaxis.Mouse = null;
     while (!state.should_quit) {
         var ev: AppEvent = if (deferred_mouse) |mouse| .{ .mouse = mouse } else loop.nextEvent() catch break;
+        const batch_start_ns = std.Io.Timestamp.now(io, .awake).nanoseconds;
         deferred_mouse = null;
         state.immediate_render_needed = false;
         state.break_event_batch = false;
@@ -231,7 +233,9 @@ pub fn runWithOptions(
                 state.immediate_render_needed = true;
                 break;
             }
+            ui_trace.snapshotStep(&state, batch_start_ns);
             try dispatchAppEvent(l0, &vx, tty.writer(), client, &state, ev);
+            ui_trace.observeStep(&state);
             if (state.should_quit or state.break_event_batch or drained >= Layout.batch_drain_max_events) break;
             ev = (loop.tryEvent() catch null) orelse break;
         }
@@ -259,12 +263,20 @@ pub fn runWithOptions(
             // Only one drain per eligible frame, never one per RPC or timer wake.
             // An early keyboard paint must not postpone a pending stream forever.
             if (frame_due) _ = try state.pacer.stepDrain(l0, &state.md, state.frame_pacing.slow);
-            try applyPendingResize(l0, &vx, &state);
+            if (try applyPendingResizeCore(l0, &vx, &state)) |ws| {
+                ui_trace.recordResize(ws.cols, ws.rows);
+            }
+            const render_start_ns = std.Io.Timestamp.now(io, .awake).nanoseconds;
             try renderFrame(l0, &vx, tty.writer(), &state);
-            if (frame_due) state.frame_pacing.observe(std.Io.Timestamp.now(io, .awake).nanoseconds - now_ns);
+            const render_end_ns = std.Io.Timestamp.now(io, .awake).nanoseconds;
+            if (frame_due) state.frame_pacing.observe(render_end_ns - now_ns);
             if (frame_due or !paced) last_render_ns = now_ns;
             state.immediate_render_needed = false;
             state.paced_dirty = false;
+            ui_trace.flushAfterRender(io, render_start_ns, render_end_ns);
+        } else if (state.should_quit) {
+            const quit_ns = std.Io.Timestamp.now(io, .awake).nanoseconds;
+            ui_trace.flushPendingOnly(io, quit_ns);
         }
         updateFrameTicker(&state, last_render_ns);
     }
@@ -1022,24 +1034,219 @@ fn resizeScreen(l0: std.mem.Allocator, vx: *vaxis.Vaxis, ws: vaxis.Winsize) !voi
     vx.queueRefresh();
 }
 
-fn applyPendingResize(l0: std.mem.Allocator, vx: *vaxis.Vaxis, state: *TuiAppState) !void {
-    const ws = state.pending_resize orelse return;
+fn applyPendingResizeCore(l0: std.mem.Allocator, vx: *vaxis.Vaxis, state: *TuiAppState) !?vaxis.Winsize {
+    const ws = state.pending_resize orelse return null;
     try resizeScreen(l0, vx, ws);
     state.pending_resize = null;
     // Never turn a press on the old layout into a click on a different target.
     state.mouse_press_col = null;
     state.mouse_press_row = null;
+    return ws;
+}
+
+fn applyPendingResize(l0: std.mem.Allocator, vx: *vaxis.Vaxis, state: *TuiAppState) !void {
+    const ws = (try applyPendingResizeCore(l0, vx, state)) orelse return;
     if (mem_mod.isTraceEnabled()) {
         if (state.io_opt) |io| {
             var buf: [160]u8 = undefined;
-            if (std.fmt.bufPrint(&buf, "{{\"type\":\"ui_action\",\"ts_ms\":{d},\"action\":\"resize\",\"cols\":{d},\"rows\":{d}}}", .{
+            if (std.fmt.bufPrint(&buf, "{{\"type\":\"ui_action\",\"ts_ms\":{d},\"action\":\"resize\",\"cols\":{d},\"rows\":{d},\"input_to_render_us\":0}}", .{
                 mem_mod.traceNowMs(io),
                 ws.cols,
                 ws.rows,
-            })) |line| mem_mod.writeTraceJsonLine(io, line) else |_| {}
+            })) |line| mem_mod.tryEmitTraceJsonLine(io, .ui, line) else |_| {}
         }
     }
 }
+
+const UiTelemetryTracker = struct {
+    const slow_frame_threshold_ns: i96 = 16 * std.time.ns_per_ms;
+    const slow_frame_cooldown_ns: i96 = 1_000 * std.time.ns_per_ms;
+
+    // Pre-batch snapshot
+    prev_panel_open: bool = false,
+    prev_panel_tab: DataPanelTab = .config,
+    prev_rewind_open: bool = false,
+    prev_agents_open: bool = false,
+    prev_view_mode: ViewMode = .compact,
+    prev_req_turn_send: ?u64 = null,
+    prev_req_turn_inject: ?u64 = null,
+    prev_interrupt: bool = false,
+    prev_child_interrupt: ?u64 = null,
+    batch_start_ns: i96 = 0,
+
+    // Pending semantic transitions accumulated until next render (or quit)
+    pending_start_ns: i96 = 0,
+    pending_panel_open: ?[]const u8 = null,
+    pending_panel_close: ?[]const u8 = null,
+    pending_view_switch: ?[]const u8 = null,
+    pending_prompt_submit: bool = false,
+    pending_interrupt: bool = false,
+    pending_resize_cols: u16 = 0,
+    pending_resize_rows: u16 = 0,
+    pending_resize: bool = false,
+
+    // Slow frame throttling/coalescing
+    last_slow_emit_ns: i96 = 0,
+    slow_coalesced: u32 = 0,
+
+    fn snapshotStep(self: *UiTelemetryTracker, state: *const TuiAppState, start_ns: i96) void {
+        self.prev_panel_open = state.panel.open;
+        self.prev_panel_tab = state.panel.tab;
+        self.prev_rewind_open = state.rewind_panel_open;
+        self.prev_agents_open = state.agents_modal_open;
+        self.prev_view_mode = state.view_mode;
+        self.prev_req_turn_send = state.req_turn_send;
+        self.prev_req_turn_inject = state.req_turn_inject;
+        self.prev_interrupt = state.turn_interrupt_requested;
+        self.prev_child_interrupt = state.req_child_interrupt;
+        self.batch_start_ns = start_ns;
+    }
+
+    fn notePendingStart(self: *UiTelemetryTracker) void {
+        if (self.pending_start_ns == 0) {
+            self.pending_start_ns = self.batch_start_ns;
+        }
+    }
+
+    fn observeStep(self: *UiTelemetryTracker, state: *const TuiAppState) void {
+        if (!self.prev_panel_open and state.panel.open) {
+            self.notePendingStart();
+            self.pending_panel_open = @tagName(state.panel.tab);
+        } else if (self.prev_panel_open and state.panel.open and self.prev_panel_tab != state.panel.tab) {
+            self.notePendingStart();
+            self.pending_panel_open = @tagName(state.panel.tab);
+        } else if (self.prev_panel_open and !state.panel.open) {
+            self.notePendingStart();
+            self.pending_panel_close = @tagName(self.prev_panel_tab);
+        }
+
+        if (!self.prev_rewind_open and state.rewind_panel_open) {
+            self.notePendingStart();
+            self.pending_panel_open = "rewind";
+        } else if (self.prev_rewind_open and !state.rewind_panel_open) {
+            self.notePendingStart();
+            self.pending_panel_close = "rewind";
+        }
+
+        if (!self.prev_agents_open and state.agents_modal_open) {
+            self.notePendingStart();
+            self.pending_panel_open = "agents";
+        } else if (self.prev_agents_open and !state.agents_modal_open) {
+            self.notePendingStart();
+            self.pending_panel_close = "agents";
+        }
+
+        if (state.view_mode != self.prev_view_mode) {
+            self.notePendingStart();
+            self.pending_view_switch = @tagName(state.view_mode);
+        }
+
+        if ((state.req_turn_send != self.prev_req_turn_send and state.req_turn_send != null) or
+            (state.req_turn_inject != self.prev_req_turn_inject and state.req_turn_inject != null))
+        {
+            self.notePendingStart();
+            self.pending_prompt_submit = true;
+        }
+
+        if ((!self.prev_interrupt and state.turn_interrupt_requested) or
+            (state.req_child_interrupt != self.prev_child_interrupt and state.req_child_interrupt != null))
+        {
+            self.notePendingStart();
+            self.pending_interrupt = true;
+        }
+    }
+
+    fn recordResize(self: *UiTelemetryTracker, cols: u16, rows: u16) void {
+        self.notePendingStart();
+        self.pending_resize = true;
+        self.pending_resize_cols = cols;
+        self.pending_resize_rows = rows;
+    }
+
+    fn flushPendingOnly(self: *UiTelemetryTracker, io: std.Io, end_ns: i96) void {
+        if (!mem_mod.isTraceEnabled()) {
+            self.clearPending();
+            return;
+        }
+        const ts_ms = mem_mod.traceNowMs(io);
+        const input_to_render_us: u64 = if (self.pending_start_ns > 0 and end_ns > self.pending_start_ns)
+            @intCast(@divTrunc(end_ns - self.pending_start_ns, 1000))
+        else
+            0;
+
+        var buf: [256]u8 = undefined;
+        if (self.pending_panel_open) |panel_name| {
+            if (std.fmt.bufPrint(&buf, "{{\"type\":\"ui_action\",\"ts_ms\":{d},\"action\":\"panel_open\",\"panel\":\"{s}\",\"input_to_render_us\":{d}}}", .{
+                ts_ms, panel_name, input_to_render_us,
+            })) |line| mem_mod.tryEmitTraceJsonLine(io, .ui, line) else |_| {}
+        }
+        if (self.pending_panel_close) |panel_name| {
+            if (std.fmt.bufPrint(&buf, "{{\"type\":\"ui_action\",\"ts_ms\":{d},\"action\":\"panel_close\",\"panel\":\"{s}\",\"input_to_render_us\":{d}}}", .{
+                ts_ms, panel_name, input_to_render_us,
+            })) |line| mem_mod.tryEmitTraceJsonLine(io, .ui, line) else |_| {}
+        }
+        if (self.pending_view_switch) |view_name| {
+            if (std.fmt.bufPrint(&buf, "{{\"type\":\"ui_action\",\"ts_ms\":{d},\"action\":\"view_switch\",\"view\":\"{s}\",\"input_to_render_us\":{d}}}", .{
+                ts_ms, view_name, input_to_render_us,
+            })) |line| mem_mod.tryEmitTraceJsonLine(io, .ui, line) else |_| {}
+        }
+        if (self.pending_prompt_submit) {
+            if (std.fmt.bufPrint(&buf, "{{\"type\":\"ui_action\",\"ts_ms\":{d},\"action\":\"prompt_submit\",\"input_to_render_us\":{d}}}", .{
+                ts_ms, input_to_render_us,
+            })) |line| mem_mod.tryEmitTraceJsonLine(io, .ui, line) else |_| {}
+        }
+        if (self.pending_interrupt) {
+            if (std.fmt.bufPrint(&buf, "{{\"type\":\"ui_action\",\"ts_ms\":{d},\"action\":\"interrupt\",\"input_to_render_us\":{d}}}", .{
+                ts_ms, input_to_render_us,
+            })) |line| mem_mod.tryEmitTraceJsonLine(io, .ui, line) else |_| {}
+        }
+        if (self.pending_resize) {
+            if (std.fmt.bufPrint(&buf, "{{\"type\":\"ui_action\",\"ts_ms\":{d},\"action\":\"resize\",\"cols\":{d},\"rows\":{d},\"input_to_render_us\":{d}}}", .{
+                ts_ms, self.pending_resize_cols, self.pending_resize_rows, input_to_render_us,
+            })) |line| mem_mod.tryEmitTraceJsonLine(io, .ui, line) else |_| {}
+        }
+        self.clearPending();
+    }
+
+    fn flushAfterRender(self: *UiTelemetryTracker, io: std.Io, render_start_ns: i96, render_end_ns: i96) void {
+        self.flushPendingOnly(io, render_end_ns);
+        if (!mem_mod.isTraceEnabled()) return;
+
+        const render_ns = render_end_ns - render_start_ns;
+        if (render_ns > slow_frame_threshold_ns) {
+            if (self.last_slow_emit_ns == 0 or (render_end_ns - self.last_slow_emit_ns) >= slow_frame_cooldown_ns) {
+                const render_us: u64 = @intCast(@divTrunc(render_ns, 1000));
+                const i2r_us: u64 = if (self.batch_start_ns > 0 and render_end_ns > self.batch_start_ns)
+                    @intCast(@divTrunc(render_end_ns - self.batch_start_ns, 1000))
+                else
+                    render_us;
+                var buf: [256]u8 = undefined;
+                if (std.fmt.bufPrint(&buf, "{{\"type\":\"ui_action\",\"ts_ms\":{d},\"action\":\"slow_frame\",\"render_us\":{d},\"input_to_render_us\":{d},\"coalesced\":{d}}}", .{
+                    mem_mod.traceNowMs(io),
+                    render_us,
+                    i2r_us,
+                    self.slow_coalesced,
+                })) |line| mem_mod.tryEmitTraceJsonLine(io, .ui, line) else |_| {}
+                self.last_slow_emit_ns = render_end_ns;
+                self.slow_coalesced = 0;
+            } else {
+                self.slow_coalesced +|= 1;
+            }
+        }
+    }
+
+    fn clearPending(self: *UiTelemetryTracker) void {
+        self.pending_start_ns = 0;
+        self.pending_panel_open = null;
+        self.pending_panel_close = null;
+        self.pending_view_switch = null;
+        self.pending_prompt_submit = false;
+        self.pending_interrupt = false;
+        self.pending_resize = false;
+        self.pending_resize_cols = 0;
+        self.pending_resize_rows = 0;
+    }
+};
 
 fn dispatchAppEvent(
     l0: std.mem.Allocator,
@@ -1075,7 +1282,7 @@ fn dispatchAppEvent(
                         if (std.fmt.bufPrint(&buf, "{{\"type\":\"ui_action\",\"ts_ms\":{d},\"action\":\"paste\",\"bytes\":{d}}}", .{
                             mem_mod.traceNowMs(io),
                             state.paste_buf.items.len,
-                        })) |line| mem_mod.writeTraceJsonLine(io, line) else |_| {}
+                        })) |line| mem_mod.tryEmitTraceJsonLine(io, .ui, line) else |_| {}
                     }
                 }
                 try input.handlePastedText(l0, client, state, state.paste_buf.items);
@@ -1102,28 +1309,7 @@ fn dispatchAppEvent(
                 };
             }
         },
-        .rpc_eof => {
-            state.is_running = false;
-            state.active_turn_epoch = null;
-            state.req_turn_send = null;
-            state.req_turn_inject = null;
-            state.clearPendingTurnPrompt(l0);
-            state.clearPendingSteerPrompt(l0);
-            state.pending_approval = null;
-            state.presented_approval_id = null;
-            state.approval_preview.clear();
-            if (state.pending_question) |*pq| {
-                pq.deinit(l0);
-                state.pending_question = null;
-            }
-            state.shimmer_active.store(false, .release);
-            try state_mod.flushStreamPacer(l0, state);
-            try state.md.finalizeIncompleteTurn(l0, .failed);
-            state.setNotice("disconnected");
-            try state.md.feedText(l0, "\n[error] backend connection closed\n");
-            try state.md.flushPending(l0);
-            state.immediate_render_needed = true;
-        },
+        .rpc_eof => try state_mod.applyDisconnect(l0, state),
         .shimmer_tick => {
             state.tick_pending.store(false, .release);
             var changed = false;
@@ -1568,12 +1754,22 @@ test "Wave 2a tui: approval_required sets batch barrier, rpc_eof finalizes, non-
     try dispatchAppEvent(gpa, &vx, &null_w, &client, &state, .shimmer_tick);
     try std.testing.expect(state.immediate_render_needed);
 
-    // P1-04 & P1-05 & P2-11: rpc_eof flushes pacer, finalizes running tool, and clears modal/preview
+    // P1-04 & P1-05 & P2-11: rpc_eof routes through applyDisconnect (flushes pacer, finalizes running tool,
+    // clears active + queued interactions, and resets in-flight model switching).
+    state.switching_model = true;
+    state.req_model_select = 42;
+    const raw_q = try gpa.dupe(u8, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"question_required\",\"question_id\":\"q-eof\",\"question\":\"queued?\",\"options\":[\"a\",\"b\"]}}");
+    try dispatchAppEvent(gpa, &vx, &null_w, &client, &state, .{ .rpc_msg = .{ .raw_json = raw_q } });
+    try std.testing.expectEqual(@as(usize, 1), state.interaction_queue.items.len);
     try state.md.appendToolStartWithTarget(gpa, "t1", "bash", "sleep 5");
     try state.pacer.enqueueText(gpa, "partial tail");
     try dispatchAppEvent(gpa, &vx, &null_w, &client, &state, .rpc_eof);
     try std.testing.expect(!state.is_running);
+    try std.testing.expect(!state.switching_model);
+    try std.testing.expectEqual(@as(?u64, null), state.req_model_select);
     try std.testing.expect(state.pending_approval == null);
+    try std.testing.expect(state.pending_question == null);
+    try std.testing.expectEqual(@as(usize, 0), state.interaction_queue.items.len);
     try std.testing.expectEqual(@as(?u64, null), state.presented_approval_id);
     for (state.md.lines.items) |ln| {
         try std.testing.expect(ln.kind != .tool_running);
@@ -1597,6 +1793,66 @@ test "Wave 2a tui: approval_required sets batch barrier, rpc_eof finalizes, non-
     state.wakeTicker();
     loop.stop();
     group.await(io) catch {};
+}
+
+test "UiTelemetryTracker emits sanitized semantic ui_action events and coalesces slow_frame" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [256]u8 = undefined;
+    const trace_path = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}/ui_trace.jsonl", .{tmp.sub_path});
+
+    try std.testing.expect(mem_mod.initTraceFile(io, trace_path, .fromMode(0o600)));
+    defer mem_mod.deinitTrace(io);
+
+    var state = TuiAppState.init(true);
+    defer state.deinit(gpa);
+    try state.composer.appendSlice(gpa, "SECRET_USER_PROMPT_DO_NOT_LEAK");
+
+    var tracker: UiTelemetryTracker = .{};
+
+    // 1. panel_open + view_switch + prompt_submit + interrupt (even when fast RPC clears req_turn_send in same batch)
+    tracker.snapshotStep(&state, 1_000_000);
+    state.panel.openTab(.context);
+    state.view_mode = .verbose;
+    state.req_turn_send = 42;
+    state.turn_interrupt_requested = true;
+    tracker.observeStep(&state);
+
+    tracker.snapshotStep(&state, 1_000_000);
+    state.req_turn_send = null;
+    tracker.observeStep(&state);
+    tracker.flushAfterRender(io, 1_200_000, 1_500_000);
+
+    // 2. panel_close + slow_frame coalescing
+    tracker.snapshotStep(&state, 2_000_000);
+    state.panel.open = false;
+    tracker.observeStep(&state);
+    // First slow frame (20ms) emits immediately
+    tracker.flushAfterRender(io, 10_000_000, 30_000_000);
+    // Second slow frame 100ms later is coalesced
+    tracker.snapshotStep(&state, 130_000_000);
+    tracker.observeStep(&state);
+    tracker.flushAfterRender(io, 130_000_000, 150_000_000);
+    // Third slow frame >1000ms later emits with coalesced=1
+    tracker.snapshotStep(&state, 1_130_000_000);
+    tracker.observeStep(&state);
+    tracker.flushAfterRender(io, 1_130_000_000, 1_150_000_000);
+
+    mem_mod.deinitTrace(io);
+
+    const raw = try std.Io.Dir.cwd().readFileAlloc(io, trace_path, gpa, .limited(64 * 1024));
+    defer gpa.free(raw);
+
+    try std.testing.expect(std.mem.indexOf(u8, raw, "SECRET_USER_PROMPT_DO_NOT_LEAK") == null);
+    try std.testing.expect(std.mem.indexOf(u8, raw, "\"action\":\"panel_open\",\"panel\":\"context\",\"input_to_render_us\":500") != null);
+    try std.testing.expect(std.mem.indexOf(u8, raw, "\"action\":\"view_switch\",\"view\":\"verbose\",\"input_to_render_us\":500") != null);
+    try std.testing.expect(std.mem.indexOf(u8, raw, "\"action\":\"prompt_submit\",\"input_to_render_us\":500") != null);
+    try std.testing.expect(std.mem.indexOf(u8, raw, "\"action\":\"interrupt\",\"input_to_render_us\":500") != null);
+    try std.testing.expect(std.mem.indexOf(u8, raw, "\"action\":\"panel_close\",\"panel\":\"context\",\"input_to_render_us\":28000") != null);
+    try std.testing.expect(std.mem.indexOf(u8, raw, "\"action\":\"slow_frame\",\"render_us\":20000,\"input_to_render_us\":28000,\"coalesced\":0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, raw, "\"action\":\"slow_frame\",\"render_us\":20000,\"input_to_render_us\":20000,\"coalesced\":1") != null);
 }
 
 test {

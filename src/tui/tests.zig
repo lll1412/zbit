@@ -14,6 +14,7 @@ const layout = @import("layout.zig");
 const render = @import("render.zig");
 comptime {
     _ = @import("diff.zig");
+    _ = @import("fsm.zig");
 }
 
 fn createTestSocketPair() ![2]std.posix.fd_t {
@@ -6472,6 +6473,1112 @@ test "bracketed paste preserves LF, CRLF and CR without duplicating newlines" {
     try std.testing.expectEqualStrings("a\nb\nc\nd", state.composer.items);
 }
 
+// ════════════════ model-based conformance ════════════════
+// The abstract machine in fsm.zig is replayed against the REAL TuiAppState + input.handleKeyPress +
+// rpc.handleRpcEvent. After every step the real state is projected onto fsm.State and must be a member of
+// the model's successor set (state AND side effect). See docs/TUI_FSM.md.
+
+const fsm = @import("fsm.zig");
+
+const ConfFx = fsm.Fx;
+
+const Conf = struct {
+    gpa: std.mem.Allocator,
+    h: TestRenderHarness,
+    server_fd: std.posix.fd_t,
+    layout: fsm.Layout = .classic,
+    next_aid: u64 = 100,
+    next_qid: u64 = 1,
+    next_call: u64 = 1,
+    fx: [8]ConfFx = undefined,
+    fx_n: usize = 0,
+    quit_seen: bool = false,
+    unknown_methods: u32 = 0,
+
+    fn init(gpa: std.mem.Allocator, io: std.Io) !Conf {
+        var h = try TestRenderHarness.init(gpa, io, 100, 30);
+        errdefer h.deinit();
+        const fds = try createTestSocketPair();
+        h.client = serve.Client.connectFd(gpa, io, fds[1]);
+        return .{ .gpa = gpa, .h = h, .server_fd = fds[0] };
+    }
+
+    fn deinit(c: *Conf) void {
+        c.h.client.deinit();
+        const io = std.testing.io;
+        const f: std.Io.File = .{ .handle = c.server_fd, .flags = .{ .nonblocking = true } };
+        f.close(io);
+        c.h.deinit();
+    }
+
+    fn st(c: *Conf) *TuiAppState {
+        return &c.h.state;
+    }
+
+    /// Fresh real state equivalent to the abstract root `root` (see fsm.test_roots).
+    fn reset(c: *Conf, root: fsm.State) !void {
+        const gpa = c.gpa;
+        c.h.state.deinit(gpa);
+        c.h.state = TuiAppState.init(false);
+        c.h.out.writer.end = 0;
+        c.layout = root.layout;
+        c.quit_seen = false;
+        c.fx_n = 0;
+        var buf: [4096]u8 = undefined;
+        while (readTestNonBlock(c.server_fd, &buf).len > 0) {}
+        const s = &c.h.state;
+        s.theme_mode = .dark;
+        s.focus_layout = root.layout == .focus;
+        s.pending_resize = null;
+        try s.providers.append(gpa, .{ .id = try gpa.dupe(u8, "p1"), .base_url = try gpa.dupe(u8, "http://p1/v1"), .has_api_key = true, .is_active = true, .display_name = try gpa.dupe(u8, "") });
+        try s.providers.append(gpa, .{ .id = try gpa.dupe(u8, "p2"), .base_url = try gpa.dupe(u8, "http://p2/v1"), .has_api_key = true, .is_active = false, .display_name = try gpa.dupe(u8, "") });
+        inline for (.{ .{ "m1", "p1" }, .{ "m2", "p1" }, .{ "m3", "p2" } }) |m| {
+            try s.models.append(gpa, .{ .id = try gpa.dupe(u8, m[0]), .provider_id = try gpa.dupe(u8, m[1]), .context_window = 8000, .max_output_tokens = 1000, .supports_vision = false, .supports_reasoning = true, .discovered = true });
+        }
+        s.setActiveProviderBuf("p1");
+        s.setActiveModelBuf("m1");
+        s.setBaseUrlBuf("http://p1/v1");
+        if (root.prov == .deferred) {
+            s.provider_setup = .deferred;
+            _ = s.requireProvider();
+        }
+        if (root.phase != .welcome) {
+            try s.md.appendUserMessage(gpa, "hello");
+            try s.md.appendToolStartWithTarget(gpa, "c0", "bash", "ls");
+            try s.md.appendToolEndInfo(gpa, "c0", "bash", "ls", false, "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl", .{});
+            try s.md.feedText(gpa, "done\n![pic](pic.png)\n");
+            try s.md.flushPending(gpa);
+        }
+        if (root.hist) try s.pushHistory(gpa, "hello");
+        if (root.phase == .running or root.phase == .interrupting) {
+            s.is_running = true;
+            s.active_turn_epoch = s.session_epoch;
+            s.turn_interrupt_requested = root.phase == .interrupting;
+        }
+    }
+
+    // ---- outgoing RPC capture ----
+
+    fn fxOfLine(line: []const u8) ConfFx {
+        const key = "\"method\":\"";
+        const i = std.mem.indexOf(u8, line, key) orelse return .none;
+        const rest = line[i + key.len ..];
+        const j = std.mem.indexOfScalar(u8, rest, '"') orelse return .none;
+        const m = rest[0..j];
+        if (std.mem.eql(u8, m, "turn/interrupt")) return .interrupt;
+        if (std.mem.eql(u8, m, "turn/send")) return .turn_send;
+        if (std.mem.eql(u8, m, "turn/inject")) return .turn_inject;
+        if (std.mem.eql(u8, m, "approval/resolve")) return if (std.mem.indexOf(u8, line, "\"decision\":\"deny\"") != null) .approval_deny else .approval_allow;
+        if (std.mem.eql(u8, m, "question/respond")) return if (std.mem.indexOf(u8, line, "\"cancelled\":true") != null) .question_cancel else .question_answer;
+        if (std.mem.eql(u8, m, "session/turns")) return if (std.mem.indexOf(u8, line, "\"preview_turn\"") != null) .none else .session_turns;
+        if (std.mem.eql(u8, m, "session/rewind")) return .session_rewind;
+        if (std.mem.eql(u8, m, "outcome/reconcile")) return .reconcile;
+        if (std.mem.eql(u8, m, "config/set") or std.mem.eql(u8, m, "model/select") or std.mem.eql(u8, m, "provider/select")) return .config_set;
+        if (std.mem.eql(u8, m, "provider/probe")) return .provider_probe;
+        if (std.mem.startsWith(u8, m, "attachment/")) return .attachment;
+        return .none;
+    }
+
+    fn drain(c: *Conf) void {
+        var buf: [65536]u8 = undefined;
+        while (true) {
+            const got = readTestNonBlock(c.server_fd, &buf);
+            if (got.len == 0) break;
+            var it = std.mem.splitScalar(u8, got, '\n');
+            while (it.next()) |line| {
+                if (line.len == 0) continue;
+                const fx = fxOfLine(line);
+                if (fx == .none) continue;
+                if (c.fx_n < c.fx.len) {
+                    c.fx[c.fx_n] = fx;
+                    c.fx_n += 1;
+                }
+            }
+        }
+    }
+
+    fn pendingFx(c: *Conf) ConfFx {
+        var out: ConfFx = .none;
+        if (c.fx_n > 0) out = c.fx[0];
+        if (c.h.state.should_quit and !c.quit_seen) out = .quit;
+        return out;
+    }
+
+    // ---- projection real -> abstract ----
+
+    fn validUrl(address: []const u8) bool {
+        if (std.mem.indexOfAny(u8, address, " \r\n\t") != null) return false;
+        const uri = std.Uri.parse(address) catch return false;
+        const host = uri.host orelse return false;
+        return !host.isEmpty() and (std.mem.eql(u8, uri.scheme, "http") or std.mem.eql(u8, uri.scheme, "https")) and
+            uri.user == null and uri.password == null and uri.query == null and uri.fragment == null;
+    }
+
+    fn validProviderId(id: []const u8) bool {
+        if (id.len == 0 or id.len > 64 or std.mem.eql(u8, id, "all")) return false;
+        for (id) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '.' and ch != '_' and ch != '-') return false;
+        return true;
+    }
+
+    fn project(c: *Conf) fsm.State {
+        const s = &c.h.state;
+        const focus = s.focus_layout;
+        var r: fsm.State = fsm.initial(c.layout);
+        // overlay + FIFO interaction queue
+        if (s.preview != null) {
+            r.overlay = .preview;
+        } else if (s.pending_question) |pq| {
+            const tr = std.mem.trim(u8, pq.otherText(), " \t\r\n");
+            r.otyped = tr.len > 0;
+            r.ows = !r.otyped and pq.other_len > 0;
+            r.qsel = @truncate(@min(pq.selected_idx, 2));
+            if (pq.submit_state == .submitting) {
+                r.overlay = .q_submit;
+                r.subnote = pq.other_active;
+            } else if (pq.other_active) {
+                r.overlay = .q_other;
+            } else {
+                r.overlay = .q_list;
+            }
+        } else if (s.pending_approval) |ap| {
+            const is_pres = s.presented_approval_id != null and s.presented_approval_id.? == ap.approval_id and
+                (s.presented_approval_seq == null or s.presented_approval_seq.? == ap.instance_seq);
+            const tr = std.mem.trim(u8, ap.denyNote(), " \t\r\n");
+            r.otyped = tr.len > 0;
+            r.ows = !r.otyped and ap.deny_note_len > 0;
+            r.apseen = is_pres;
+            if (ap.submit_state == .submitting) {
+                r.overlay = .ap_submit;
+                r.subnote = ap.deny_note_active;
+                r.asel = @truncate(ap.selected_opt);
+            } else if (!is_pres) {
+                r.overlay = .ap_unseen;
+            } else if (ap.deny_note_active) {
+                r.overlay = .ap_note;
+                r.asel = @truncate(ap.selected_opt);
+            } else {
+                r.overlay = .ap_list;
+                r.asel = @truncate(ap.selected_opt);
+            }
+        }
+        if (r.overlay != .none and r.overlay != .preview and s.interaction_queue.items.len > 0) {
+            r.iqueue = switch (s.interaction_queue.items[0]) {
+                .approval => .ap,
+                .question => .q,
+            };
+        }
+        // base (same priority chain as input.handleKeyPressInner)
+        if (s.agents_modal_open) {
+            r.base = .agents;
+            r.rv_under = s.review_line != null;
+            r.sel = @truncate(@min(s.agents_vp.selected, 1));
+        } else if (s.rewind_panel_open) {
+            r.base = switch (s.rewind_step) {
+                .pick_turn => .rewind_turns,
+                .pick_mode => if (!focus) .rewind_mode else if (s.rewind_confirm) .rewind_confirm else .rewind_scope,
+                .confirm_chat => .rewind_clear,
+            };
+            r.rv_under = s.review_line != null;
+            r.sel = @truncate(s.rewind_vp.selected);
+            if (r.base == .rewind_turns) r.psel = @intFromBool(s.rewind_turns.items.len > 1);
+            if (r.base == .rewind_scope) r.row = @truncate(s.rewind_scope);
+        } else if (s.review_line != null) {
+            r.base = .review;
+        } else if (s.editingProviderSetup()) {
+            r.base = switch (s.provider_setup) {
+                .name => .setup_name,
+                .rename => .setup_rename,
+                .choice => .setup_choice,
+                .address => .setup_address,
+                .key => .setup_key,
+                .checking => .setup_checking,
+                .failed => .setup_failed,
+                .models => .setup_models,
+                .manual => .setup_manual,
+                .saving => .setup_saving,
+                .configured, .deferred => unreachable,
+            };
+            r.pnl = s.panel.open;
+            r.mode = if (s.connection.adding) 1 else if (s.connection.editing) (if (s.cfg_picker != null and s.provider_detail != null) @as(u2, 3) else 2) else 0;
+            if (r.mode == 3) r.psel = if (s.provider_detail.? == 1) 1 else 0;
+            r.fromset = s.connection.from_settings;
+            r.preset = @truncate(s.connection.preset);
+            if (s.connectionInput()) |buf| {
+                if (s.provider_setup == .name) {
+                    r.typed = validProviderId(buf.items);
+                    r.aws = !r.typed and buf.items.len > 0;
+                } else {
+                    const tr = std.mem.trim(u8, buf.items, " \t\r\n");
+                    r.typed = tr.len > 0;
+                    r.aws = !r.typed and buf.items.len > 0;
+                }
+            }
+            r.ktyped = std.mem.trim(u8, s.connection.key.items, " \t\r\n").len > 0;
+            r.aprefill = validUrl(std.mem.trim(u8, s.connection.address.items, " \t\r\n"));
+            if (r.base == .setup_name) r.sel = 2;
+            if (r.base == .setup_saving) r.rpres = s.req_provider_manage != null;
+            r.row = @truncate(s.panel.config_vp.selected);
+        } else if (s.reconcile_review) |rev| {
+            r.base = if (rev.confirming) .reconcile_confirm else .reconcile;
+            r.rpres = rev.confirming and rev.presented;
+            r.row = @truncate(s.panel.config_vp.selected);
+        } else if (s.panel.open) {
+            r.row = @truncate(s.panel.config_vp.selected);
+            if (s.panel.timeline_nested) {
+                r.base = .panel_timeline_edit;
+            } else if (s.cfg_picker) |pk| {
+                if (pk.field == .model or pk.field == .provider) {
+                    if (!focus) {
+                        r.base = .pick_plain;
+                    } else if (pk.field == .model) {
+                        r.base = .pick_models;
+                        r.mswitch = s.switching_model;
+                    } else if (s.provider_detail) |pd| {
+                        r.base = if (s.confirm_remove) .prov_confirm else .prov_detail;
+                        r.psel = if (pd == 1) 1 else 0;
+                        r.sel = @truncate(@min(pk.vp.selected, 4));
+                    } else {
+                        r.base = .pick_providers;
+                        r.sel = @truncate(pk.vp.selected);
+                    }
+                } else r.base = .pick_preview;
+            } else {
+                r.base = switch (s.panel.tab) {
+                    .config => .panel_config,
+                    .context => .panel_context,
+                    .jobs => .panel_jobs,
+                    .status => .panel_status,
+                    .help => .panel_help,
+                    .timeline => .panel_timeline,
+                };
+            }
+        }
+        // phase
+        r.phase = if (s.is_running) (if (s.turn_interrupt_requested) .interrupting else .running) else if (s.isWelcomeVisible()) .welcome else .idle;
+        // composer
+        const text = s.composer.items;
+        const trimmed = std.mem.trim(u8, text, " \t\r\n");
+        if (text.len == 0) {
+            r.composer = .empty;
+        } else if (trimmed.len == 0) {
+            r.composer = .ws;
+        } else if (comp.findActiveSlashArgContext(text) != null) {
+            r.composer = .arg;
+            r.dismissed = s.slash_arg_dismissed;
+        } else if (text[0] == '/' and std.mem.indexOfScalar(u8, text, ' ') == null and
+            std.mem.indexOfScalar(u8, text, '\n') == null and
+            (!focus or std.mem.indexOfScalar(u8, text[1..], '/') == null))
+        {
+            var matches: [BUILTIN_SLASH_COMMANDS.len]comp.SlashCommandSpec = undefined;
+            const n = if (focus) state_mod.CommandMenu.collect(s).len else comp.filterSlashCommands(text, &matches);
+            if (std.mem.trimStart(u8, text, "/").len == 0) {
+                r.composer = if (s.slash_popup_vp.selected == 0) .s1 else .s1o;
+            } else r.composer = if (n == 0) .sx else .s1o;
+            r.dismissed = s.slash_popup_dismissed;
+            r.unk = r.composer == .sx and s.unknown_slash_confirm_hash != 0 and s.unknown_slash_confirm_hash == std.hash.Wyhash.hash(0x2f, trimmed);
+        } else if (focus and comp.findActiveAtQuery(text, s.cursor) != null) {
+            r.composer = .at;
+            r.dismissed = s.at_popup_dismissed;
+        } else r.composer = .text;
+        // queue & subagents
+        r.queue = @intCast(@min(s.queue.items.items.len, 2));
+        r.qwait = focus and !s.is_running and r.queue > 0 and s.queue_waiting;
+        if (s.editing_queue) {
+            r.qf = .edit;
+            r.draft_saved = s.queue_draft.text.items.len > 0;
+        } else if (s.queue.focused) r.qf = .list;
+        if (r.qf == .list) r.qact = switch (s.queue_action) {
+            .follow_up => .follow,
+            .steer => .steer,
+            .cancel => .cancel,
+        };
+        r.child = s.child_view.active;
+        r.subag = s.subagents.items.len > 0;
+        r.ucall = s.unknown_calls.items.len > 0;
+        if (r.base != .main and r.base != .agents and r.base != .review and !(@backingInt(r.base) >= @backingInt(fsm.Base.rewind_turns) and @backingInt(r.base) <= @backingInt(fsm.Base.rewind_confirm))) {
+            r.origin = s.command_origin.text.items.len > 0;
+            r.orig_s1 = r.origin and std.mem.trimStart(u8, s.command_origin.text.items, "/").len == 0 and s.command_viewport.selected == 0;
+            r.direct = s.direct_command_picker;
+        }
+        r.aprev = s.req_attachment != null and s.attachment_preview;
+        r.block = s.focus_key != null;
+        r.stash = s.stash.text.items.len > 0;
+        r.esc_armed = s.esc_count == 1;
+        r.cc_armed = s.ctrl_c_armed;
+        r.prov = if (s.editingProviderSetup()) (if (s.connection.editing) .configured else .deferred) else if (s.provider_setup == .deferred) .deferred else .configured;
+        r.retry = s.retry_prompt != null;
+        r.attach = s.req_attachment != null;
+        r.hist = s.historyLen() > 0;
+        r.browsing = s.history_idx != null and text.len > 0;
+        r.quit = s.should_quit;
+        for (s.md.lines.items) |ln| {
+            if (ln.hasReviewDiff()) r.diff = true;
+        }
+        return r;
+    }
+
+    // ---- event application ----
+
+    fn press(c: *Conf, key: vaxis.Key) !void {
+        try handleKeyPress(c.gpa, &c.h.vx, &c.h.out.writer, &c.h.client, &c.h.state, key);
+    }
+
+    fn keyFor(e: fsm.Event) ?vaxis.Key {
+        const K = vaxis.Key;
+        return switch (e) {
+            .esc => .{ .codepoint = K.escape },
+            .enter => .{ .codepoint = K.enter },
+            .alt_enter => .{ .codepoint = K.enter, .mods = .{ .alt = true } },
+            .tab => .{ .codepoint = K.tab },
+            .shift_tab => .{ .codepoint = K.tab, .mods = .{ .shift = true } },
+            .up => .{ .codepoint = K.up },
+            .down => .{ .codepoint = K.down },
+            .left => .{ .codepoint = K.left },
+            .right => .{ .codepoint = K.right },
+            .backspace => .{ .codepoint = K.backspace },
+            .page_up => .{ .codepoint = K.page_up },
+            .page_down => .{ .codepoint = K.page_down },
+            .ctrl_c => .{ .codepoint = 'c', .mods = .{ .ctrl = true } },
+            .ctrl_p => .{ .codepoint = 'p', .mods = .{ .ctrl = true } },
+            .ctrl_b => .{ .codepoint = 'b', .mods = .{ .ctrl = true } },
+            .ctrl_o => .{ .codepoint = 'o', .mods = .{ .ctrl = true } },
+            .ctrl_t => .{ .codepoint = 't', .mods = .{ .ctrl = true } },
+            .ctrl_q => .{ .codepoint = 'q', .mods = .{ .ctrl = true } },
+            .ctrl_d => .{ .codepoint = 'd', .mods = .{ .ctrl = true } },
+            .ctrl_s => .{ .codepoint = 's', .mods = .{ .ctrl = true } },
+            .ctrl_z => .{ .codepoint = 'z', .mods = .{ .ctrl = true } },
+            .ctrl_r => .{ .codepoint = 'r', .mods = .{ .ctrl = true } },
+            .ctrl_g => .{ .codepoint = 'g', .mods = .{ .ctrl = true } },
+            .ctrl_y => .{ .codepoint = 'y', .mods = .{ .ctrl = true } },
+            .ctrl_l => .{ .codepoint = 'l', .mods = .{ .ctrl = true } },
+            .ctrl_v => .{ .codepoint = 'v', .mods = .{ .ctrl = true } },
+            .alt_up => .{ .codepoint = K.up, .mods = .{ .alt = true } },
+            .alt_down => .{ .codepoint = K.down, .mods = .{ .alt = true } },
+            .alt_e => .{ .codepoint = 'e', .mods = .{ .alt = true } },
+            .alt_i => .{ .codepoint = 'i', .mods = .{ .alt = true } },
+            .space => .{ .codepoint = ' ', .text = " " },
+            .ch_slash => .{ .codepoint = '/', .text = "/" },
+            .ch_at => .{ .codepoint = '@', .text = "@" },
+            .ch_x => .{ .codepoint = '9', .text = "9" },
+            .ch_y => .{ .codepoint = 'y', .text = "y" },
+            .ch_n => .{ .codepoint = 'n', .text = "n" },
+            .ch_a => .{ .codepoint = 'a', .text = "a" },
+            .ch_d => .{ .codepoint = 'd', .text = "d" },
+            .ch_q => .{ .codepoint = 'q', .text = "q" },
+            .ch_r => .{ .codepoint = 'r', .text = "r" },
+            .ch_s => .{ .codepoint = 's', .text = "s" },
+            .ch_j => .{ .codepoint = 'j', .text = "j" },
+            .ch_k => .{ .codepoint = 'k', .text = "k" },
+            .ch_f => .{ .codepoint = 'f', .text = "f" },
+            .ch_t => .{ .codepoint = 't', .text = "t" },
+            .ch_1 => .{ .codepoint = '1', .text = "1" },
+            .ch_2 => .{ .codepoint = '2', .text = "2" },
+            .ch_3 => .{ .codepoint = '3', .text = "3" },
+            .ch_4 => .{ .codepoint = '4', .text = "4" },
+            .ch_5 => .{ .codepoint = '5', .text = "5" },
+            .ch_6 => .{ .codepoint = '6', .text = "6" },
+            else => null,
+        };
+    }
+
+    fn typeLine(c: *Conf, word: []const u8) !void {
+        for (word) |ch| {
+            var b = [1]u8{ch};
+            try c.press(.{ .codepoint = ch, .text = b[0..1] });
+        }
+        try c.press(.{ .codepoint = vaxis.Key.enter });
+    }
+
+    fn feed(c: *Conf, comptime fmt: []const u8, args: anytype) !void {
+        const msg = try c.gpa.print(fmt, args);
+        defer c.gpa.free(msg);
+        try handleRpcEvent(c.gpa, &c.h.state, &c.h.client, msg);
+        if (c.h.state.pending_png) |png| {
+            c.gpa.free(png);
+            c.h.state.pending_png = null;
+        }
+    }
+
+    const turns_active_json =
+        "[{\"turn_idx\":0,\"prompt\":\"\",\"edited_files_after\":0}," ++
+        "{\"turn_idx\":1,\"prompt\":\"t1\",\"edited_files_after\":0}," ++
+        "{\"turn_idx\":2,\"prompt\":\"t2\",\"edited_files_after\":2}," ++
+        "{\"turn_idx\":3,\"prompt\":\"t3\",\"edited_files_after\":0}]";
+
+    const turns_empty_json = "[{\"turn_idx\":0,\"prompt\":\"\",\"edited_files_after\":0}]";
+
+    fn deliverTurns(c: *Conf) !void {
+        const s = &c.h.state;
+        const id = s.req_session_turns orelse return;
+        const payload = if (s.md.turn_starts.items.len == 0) turns_empty_json else turns_active_json;
+        try c.feed("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"turns\":{s}}}}}", .{ id, payload });
+    }
+
+    fn eventEnvelope(c: *Conf, comptime params: []const u8, args: anytype) !void {
+        try c.feed("{{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":" ++ params ++ "}}", args);
+    }
+
+    fn applyEvent(c: *Conf, e: fsm.Event) !void {
+        const s = &c.h.state;
+        if (keyFor(e)) |k| {
+            if (e == .alt_up or e == .alt_down) {
+                const presented = s.presented_approval_id;
+                const presented_seq = s.presented_approval_seq;
+                const rpres = if (s.reconcile_review) |rev| rev.presented else false;
+                try c.h.render();
+                s.presented_approval_id = presented;
+                s.presented_approval_seq = presented_seq;
+                if (s.reconcile_review) |*rev| rev.presented = rpres;
+            }
+            try c.press(k);
+            return;
+        }
+        switch (e) {
+            .paste => try input.handlePastedText(c.gpa, &c.h.client, s, "pasted text"),
+            .resize_narrow => s.pending_resize = .{ .rows = 30, .cols = 60, .x_pixel = 0, .y_pixel = 0 },
+            .resize_normal => s.pending_resize = .{ .rows = 30, .cols = 100, .x_pixel = 0, .y_pixel = 0 },
+            .resize_wide => s.pending_resize = .{ .rows = 30, .cols = 160, .x_pixel = 0, .y_pixel = 0 },
+            .sse_text => try c.eventEnvelope("{{\"type\":\"text_delta\",\"text\":\"x\"}}", .{}),
+            .sse_diff => {
+                const n = c.next_call;
+                c.next_call += 1;
+                try c.eventEnvelope("{{\"type\":\"tool_end\",\"name\":\"edit\",\"call_id\":\"d{d}\",\"args_summary\":\"a.txt\",\"is_error\":false,\"content\":\"ok\",\"display\":{{\"kind\":\"diff\",\"path\":\"a.txt\",\"added\":1,\"removed\":0}}}}", .{n});
+            },
+            .sse_subagent => {
+                try c.eventEnvelope("{{\"type\":\"subagent_started\",\"child_session_id\":\"sub-1\",\"role\":\"coder\",\"status\":\"running\"}}", .{});
+                try c.eventEnvelope("{{\"type\":\"subagent_updated\",\"child_session_id\":\"sub-1\",\"status\":\"running\"}}", .{});
+            },
+            .sse_unknown_call => {
+                try s.unknown_calls.append(c.gpa, try c.gpa.dupe(u8, "call_u1"));
+                try s.md.feedText(c.gpa, "\n[warning] 1 unresolved tool call(s) blocking writes; review each call with /reconcile\n");
+                try s.md.flushPending(c.gpa);
+            },
+            .sse_approval => {
+                const id = c.next_aid;
+                c.next_aid += 1;
+                try c.eventEnvelope("{{\"type\":\"approval_required\",\"approval_id\":{d},\"tool_name\":\"bash\",\"args_summary\":\"ls\"}}", .{id});
+            },
+            .sse_approval_resolved => {
+                if (s.pending_approval) |ap| {
+                    try c.eventEnvelope("{{\"type\":\"approval_resolved\",\"approval_id\":{d}}}", .{ap.approval_id});
+                } else {
+                    for (s.interaction_queue.items) |qi| {
+                        if (qi == .approval) {
+                            try c.eventEnvelope("{{\"type\":\"approval_resolved\",\"approval_id\":{d}}}", .{qi.approval.item.approval_id});
+                            break;
+                        }
+                    }
+                }
+            },
+            .sse_question => {
+                const qid = c.next_qid;
+                c.next_qid += 1;
+                try c.eventEnvelope("{{\"type\":\"question_required\",\"question_id\":\"q{d}\",\"question\":\"pick\",\"options\":[\"a\",\"b\"]}}", .{qid});
+            },
+            .sse_done_ok => try c.eventEnvelope("{{\"type\":\"done\",\"ok\":true}}", .{}),
+            .sse_done_err => try c.eventEnvelope("{{\"type\":\"done\",\"ok\":false,\"err_msg\":\"boom\"}}", .{}),
+            .rpc_error => {
+                const id: ?u64 = if (s.pending_question != null and s.pending_question.?.submit_state == .submitting)
+                    s.req_question_respond
+                else if (s.pending_approval != null and s.pending_approval.?.submit_state == .submitting)
+                    s.req_approval_resolve
+                else if (s.req_attachment) |a| a else if (s.req_provider_probe) |pr| pr else if (s.req_provider_manage) |pm| pm else if (s.req_provider_set) |ps| ps else if (s.switching_model) s.req_model_select else null;
+                if (id) |rid| try c.feed("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"error\":{{\"code\":-32000,\"message\":\"boom\"}}}}", .{rid});
+            },
+            .rsp_ok => {
+                if (s.pending_approval != null and s.pending_approval.?.submit_state == .submitting) {
+                    if (s.req_approval_resolve) |rid| try c.feed("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"session_resolved\":true,\"status\":\"approved_once\"}}}}", .{rid});
+                } else if (s.pending_question != null and s.pending_question.?.submit_state == .submitting) {
+                    if (s.req_question_respond) |rid| try c.feed("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"session_resolved\":true}}}}", .{rid});
+                } else if (s.switching_model) {
+                    if (s.req_model_select) |rid| try c.feed("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{}}}}", .{rid});
+                } else if (s.provider_setup == .saving) {
+                    if (s.req_provider_manage) |rid| {
+                        try c.feed("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{}}}}", .{rid});
+                    } else if (s.req_provider_set) |rid| {
+                        try c.feed("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"refreshed\":true}}}}", .{rid});
+                    }
+                }
+            },
+            .rpc_eof => try state_mod.applyDisconnect(c.gpa, s),
+            .rsp_turns => try c.deliverTurns(),
+            .rsp_preview => if (s.req_attachment) |id| {
+                s.io_opt = std.testing.io;
+                defer s.io_opt = null;
+                if (s.attachment_preview) {
+                    s.native_graphics = true;
+                    try c.feed("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"data\":\"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAHnOcQAAAAABJRU5ErkJggg==\"}}}}", .{id});
+                    s.native_graphics = false;
+                } else {
+                    try c.feed("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"name\":\"pic.png\"}}}}", .{id});
+                }
+            },
+            .rsp_unconfigured => {
+                s.provider_setup = .deferred;
+                _ = s.requireProvider();
+            },
+            .rsp_probe_ok => if (s.req_provider_probe) |id| try c.feed("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"probe_id\":1,\"models\":[\"m1\",\"m2\"]}}}}", .{id}),
+            .rsp_probe_fail => if (s.req_provider_probe) |id| try c.feed("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"error\":{{\"code\":-32000,\"message\":\"Unauthorized\"}}}}", .{id}),
+            .frame => try c.h.render(),
+            .cmd_config => try c.typeLine("/config"),
+            .cmd_model => try c.typeLine("/model"),
+            .cmd_provider => try c.typeLine("/provider"),
+            .cmd_rewind => try c.typeLine("/rewind"),
+            .cmd_status => try c.typeLine("/status"),
+            .cmd_agents => try c.typeLine("/agents"),
+            .cmd_reconcile => try c.typeLine("/reconcile"),
+            .cmd_timeline => try c.typeLine("/timeline"),
+            .cmd_diff => try c.typeLine("/diff"),
+            .cmd_quit => try c.typeLine("/quit"),
+            else => unreachable,
+        }
+    }
+
+    /// Applies `e`, then performs the environment follow-ups the model abstracts away
+    /// (clipboard request, the session/turns response). Returns the observed side effect.
+    fn run(c: *Conf, e: fsm.Event) !ConfFx {
+        const s = &c.h.state;
+        if (!(s.panel.open or s.rewind_panel_open or s.agents_modal_open)) s.panel.config_vp.selected = 0;
+        c.fx_n = 0;
+        if (e == .ctrl_v or e == .alt_i) {
+            s.io_opt = std.testing.io;
+            s.stub_clipboard_import_for_test = true;
+            defer {
+                s.io_opt = null;
+                s.stub_clipboard_import_for_test = false;
+            }
+            try c.applyEvent(e);
+        } else try c.applyEvent(e);
+        c.drain();
+        if (s.req_session_turns != null) {
+            try c.deliverTurns();
+            c.drain();
+        }
+        const fx = c.pendingFx();
+        if (s.should_quit) c.quit_seen = true;
+        return fx;
+    }
+};
+
+const ConfReport = struct {
+    gpa: std.mem.Allocator,
+    map: std.StringArrayHashMapUnmanaged(Entry) = .empty,
+    steps: u64 = 0,
+    skipped: u64 = 0,
+    mismatches: u64 = 0,
+    ignored_ok: u64 = 0,
+    key_tag: []const u8 = "",
+
+    const Entry = struct { count: u32, example: []u8 };
+
+    fn deinit(r: *ConfReport) void {
+        for (r.map.keys(), r.map.values()) |k, v| {
+            r.gpa.free(k);
+            r.gpa.free(v.example);
+        }
+        r.map.deinit(r.gpa);
+    }
+
+    fn diffNames(a: fsm.State, b: fsm.State, w: *std.Io.Writer) void {
+        inline for (@typeInfo(fsm.State).@"struct".field_names) |fname| {
+            const x = @field(a, fname);
+            const y = @field(b, fname);
+            if (x != y) w.print("{s}:{any}>{any} ", .{ fname, x, y }) catch {};
+        }
+    }
+
+    fn fieldCount(a: fsm.State, b: fsm.State) usize {
+        var n: usize = 0;
+        inline for (@typeInfo(fsm.State).@"struct".field_names) |fname| {
+            if (@field(a, fname) != @field(b, fname)) n += 1;
+        }
+        return n;
+    }
+
+    fn record(r: *ConfReport, tag: []const u8, e: fsm.Event, before: fsm.State, real: fsm.State, got_fx: ConfFx, succs: []const fsm.Succ, path: []const fsm.Event) !void {
+        r.mismatches += 1;
+        // closest successor
+        var best: usize = 0;
+        var best_n: usize = std.math.maxInt(usize);
+        for (succs, 0..) |sc, i| {
+            const n = fieldCount(sc.s, real) + @as(usize, if (sc.fx != got_fx) 1 else 0);
+            if (n < best_n) {
+                best_n = n;
+                best = i;
+            }
+        }
+        var dbuf: [512]u8 = undefined;
+        var dw: std.Io.Writer = .fixed(&dbuf);
+        diffNames(succs[best].s, real, &dw);
+        // class key: layout event @overlay/base : diff fields (names only)
+        var kbuf: [512]u8 = undefined;
+        var kw: std.Io.Writer = .fixed(&kbuf);
+        kw.print("{s} {s}{s}{s}: ", .{ @tagName(before.layout), @tagName(e), if (r.key_tag.len > 0) " " else "", r.key_tag }) catch {};
+        inline for (@typeInfo(fsm.State).@"struct".field_names) |fname| {
+            if (@field(succs[best].s, fname) != @field(real, fname)) kw.print("{s} ", .{fname}) catch {};
+        }
+        if (succs[best].fx != got_fx) kw.print("fx({s}!={s})", .{ @tagName(got_fx), @tagName(succs[best].fx) }) catch {};
+        const key = std.mem.trimEnd(u8, kbuf[0..kw.end], " ");
+        if (r.map.getPtr(key)) |ent| {
+            ent.count += 1;
+            return;
+        }
+        var ebuf: std.ArrayList(u8) = .empty;
+        defer ebuf.deinit(r.gpa);
+        try ebuf.print(r.gpa, "[{s}] path:", .{tag});
+        for (path) |pe| try ebuf.print(r.gpa, " {s}", .{@tagName(pe)});
+        var bbuf: [512]u8 = undefined;
+        var bw: std.Io.Writer = .fixed(&bbuf);
+        diffNames(fsm.initial(before.layout), before, &bw);
+        try ebuf.print(r.gpa, "\n      from: {s}\n      model>real: {s}fx(real={s} model={s})", .{ bw.buffered(), dw.buffered(), @tagName(got_fx), @tagName(succs[best].fx) });
+        var rbuf: [512]u8 = undefined;
+        var rw: std.Io.Writer = .fixed(&rbuf);
+        diffNames(before, real, &rw);
+        try ebuf.print(r.gpa, "\n      real did: {s}fx={s}", .{ rw.buffered(), @tagName(got_fx) });
+        for (succs) |sc| {
+            var sbuf: [512]u8 = undefined;
+            var sw: std.Io.Writer = .fixed(&sbuf);
+            diffNames(before, sc.s, &sw);
+            try ebuf.print(r.gpa, "\n      model opt: {s}fx={s}{s}", .{ sw.buffered(), @tagName(sc.fx), if (sc.ignored) " (ignored)" else "" });
+        }
+        const owned_key = try r.gpa.dupe(u8, key);
+        errdefer r.gpa.free(owned_key);
+        const ex = try ebuf.toOwnedSlice(r.gpa);
+        try r.map.put(r.gpa, owned_key, .{ .count = 1, .example = ex });
+    }
+
+    fn finish(r: *ConfReport, name: []const u8) !void {
+        const Ctx = struct {
+            vals: []const Entry,
+            pub fn lessThan(ctx: @This(), a: usize, b: usize) bool {
+                return ctx.vals[a].count > ctx.vals[b].count;
+            }
+        };
+        r.map.sort(Ctx{ .vals = r.map.values() });
+        var fresh: usize = 0;
+        var known: usize = 0;
+        var known_n: u64 = 0;
+        for (r.map.keys(), r.map.values()) |k, v| {
+            if (confIsKnown(k)) {
+                known += 1;
+                known_n += v.count;
+                if (conf_verbose) std.debug.print("  known {d:>6}  {s}\n    e.g. {s}\n", .{ v.count, k, v.example });
+                continue;
+            }
+            fresh += 1;
+            std.debug.print("  NEW   {d:>6}  {s}\n    e.g. {s}\n", .{ v.count, k, v.example });
+        }
+        std.debug.print("[conformance:{s}] steps={d} skipped(env)={d} ignored-ok={d} mismatches={d} classes={d} (known={d}/{d} mismatches, new={d})\n", .{ name, r.steps, r.skipped, r.ignored_ok, r.mismatches, r.map.count(), known, known_n, fresh });
+        try std.testing.expectEqual(@as(usize, 0), fresh);
+    }
+};
+
+/// Divergences between model and real code that are already reported (see conformance_known.txt);
+/// delete a line when the model or the code is fixed. Anything else fails the test.
+const conf_known = @embedFile("conformance_known.txt");
+const conf_verbose = false;
+
+fn confIsKnown(key: []const u8) bool {
+    var it = std.mem.splitScalar(u8, conf_known, '\n');
+    while (it.next()) |line| {
+        const l = std.mem.trim(u8, line, " \r\t");
+        if (l.len > 0 and l[0] != '#' and std.mem.eql(u8, l, key)) return true;
+    }
+    return false;
+}
+
+fn ctxKey(s: fsm.State) u32 {
+    var k: u32 = @backingInt(s.layout);
+    k = k << 4 | @backingInt(s.overlay);
+    k = k << 2 | @backingInt(s.iqueue);
+    k = k << 6 | @backingInt(s.base);
+    k = k << 2 | @backingInt(s.phase);
+    k = k << 3 | @backingInt(s.composer);
+    k = k << 2 | @backingInt(s.qf);
+    k = k << 1 | @intFromBool(s.child);
+    return k;
+}
+
+const StepOutcome = enum { ok, skipped, mismatch };
+
+fn isEnvEvent(e: fsm.Event) bool {
+    return switch (fsm.kindOf(e)) {
+        .sse, .rpc => true,
+        else => false,
+    };
+}
+
+fn maskedEqual(a: fsm.State, b: fsm.State, mask_armed: bool) bool {
+    var x = a;
+    var y = b;
+    if (mask_armed) {
+        x.cc_armed = false;
+        y.cc_armed = false;
+        x.esc_armed = false;
+        y.esc_armed = false;
+        x.unk = false;
+        y.unk = false;
+    }
+    return fsm.keyOf(x) == fsm.keyOf(y);
+}
+
+/// Applies `e` to the real state and checks the projection against the model's successor set.
+fn confStep(c: *Conf, rep: *ConfReport, tag: []const u8, cur: *fsm.State, e: fsm.Event, path: []const fsm.Event) !StepOutcome {
+    const out = fsm.step(cur.*, e);
+    const succs = out.slice();
+    if (cur.quit) return .skipped;
+    if (isEnvEvent(e) or fsm.kindOf(e) == .composite) {
+        var any = false;
+        for (succs) |sc| if (!sc.ignored) {
+            any = true;
+        };
+        if (!any) {
+            rep.skipped += 1;
+            return .skipped;
+        }
+    }
+    const got_fx = c.run(e) catch |err| {
+        std.debug.print("REAL ERROR {s} in {s}: {s}\n", .{ @errorName(err), @tagName(e), tag });
+        return err;
+    };
+    const real = c.project();
+    rep.steps += 1;
+    for (succs) |sc| {
+        if (maskedEqual(sc.s, real, sc.ignored) and sc.fx == got_fx) {
+            if (sc.ignored) rep.ignored_ok += 1;
+            cur.* = real;
+            return .ok;
+        }
+    }
+    try rep.record(tag, e, cur.*, real, got_fx, succs, path);
+    cur.* = real;
+    return .mismatch;
+}
+
+/// Fresh real state for `root`, then `events`; null only when the fixture itself differs from `root`.
+fn confReplay(c: *Conf, rep: *ConfReport, tag: []const u8, root: fsm.State, events: []const fsm.Event) !?fsm.State {
+    try c.reset(root);
+    var cur = root;
+    const p0 = c.project();
+    if (fsm.keyOf(p0) != fsm.keyOf(root)) {
+        rep.steps += 1;
+        var dbuf: [512]u8 = undefined;
+        var dw: std.Io.Writer = .fixed(&dbuf);
+        ConfReport.diffNames(root, p0, &dw);
+        var kbuf: [128]u8 = undefined;
+        const key = std.mem.trimEnd(u8, std.fmt.bufPrint(&kbuf, "ROOT {s} {s}/{s}/{s}/{s}", .{ @tagName(root.layout), @tagName(root.base), @tagName(root.phase), @tagName(root.prov), dw.buffered() }) catch "ROOT", " ");
+        rep.mismatches += 1;
+        if (rep.map.getPtr(key)) |ent| {
+            ent.count += 1;
+        } else {
+            const ex = try rep.gpa.print("root fixture differs from model root: {s}", .{dw.buffered()});
+            try rep.map.put(rep.gpa, try rep.gpa.dupe(u8, key), .{ .count = 1, .example = ex });
+        }
+        return null;
+    }
+    // After a mismatch the model continues from the projected real state, so later steps stay checked.
+    for (events, 0..) |e, i| _ = try confStep(c, rep, tag, &cur, e, events[0 .. i + 1]);
+    return cur;
+}
+
+// Same cone-of-influence slices and roots as fsm.zig's own model-checker tests.
+const conf_slices = fsm.test_slices;
+
+fn confRoots() [8]fsm.State {
+    var idle_c = fsm.initial(.classic);
+    idle_c.phase = .idle;
+    idle_c.hist = true;
+    var idle_f = fsm.initial(.focus);
+    idle_f.phase = .idle;
+    idle_f.hist = true;
+    var run_c = idle_c;
+    run_c.phase = .running;
+    var run_f = idle_f;
+    run_f.phase = .running;
+    return .{
+        fsm.initial(.classic),  fsm.initial(.focus),
+        fsm.firstRun(.classic), fsm.firstRun(.focus),
+        idle_c,                 idle_f,
+        run_c,                  run_f,
+    };
+}
+
+fn confRootOf(g: *const fsm.Graph, i: u32) fsm.State {
+    var cur = i;
+    while (g.parent.items[cur] != std.math.maxInt(u32)) cur = g.parent.items[cur];
+    return g.states.items[cur];
+}
+
+const ConfGraphs = struct {
+    g: [conf_slices.len]fsm.Graph,
+
+    fn init(gpa: std.mem.Allocator) !ConfGraphs {
+        const roots = confRoots();
+        var out: ConfGraphs = undefined;
+        var n: usize = 0;
+        errdefer for (out.g[0..n]) |*x| x.deinit();
+        for (conf_slices, 0..) |sl, i| {
+            out.g[i] = try fsm.explore(gpa, &roots, sl, 2_000_000);
+            n += 1;
+        }
+        return out;
+    }
+    fn deinit(self: *ConfGraphs) void {
+        for (&self.g) |*x| x.deinit();
+    }
+};
+
+fn confCheckRep(rep: *ConfReport, name: []const u8) !void {
+    try rep.finish(name);
+}
+
+fn confRunStateCoverage(gpa: std.mem.Allocator, graphs: *const ConfGraphs) !void {
+    var c = try Conf.init(gpa, std.testing.io);
+    defer c.deinit();
+    var rep: ConfReport = .{ .gpa = gpa };
+    defer rep.deinit();
+    var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    defer seen.deinit(gpa);
+    var path: std.ArrayList(fsm.Event) = .empty;
+    defer path.deinit(gpa);
+    var visited: usize = 0;
+    var total: usize = 0;
+    for (&graphs.g) |*g| total += g.states.items.len;
+    const extra_every: usize = @max(1, total / 4000);
+    for (&graphs.g) |*g| {
+        for (g.states.items, 0..) |s, i| {
+            const fresh = (try seen.fetchPut(gpa, ctxKey(s), {})) == null;
+            if (!fresh and i % extra_every != 0) continue;
+            try g.pathTo(@intCast(i), &path, gpa);
+            visited += 1;
+            _ = try confReplay(&c, &rep, "state", confRootOf(g, @intCast(i)), path.items);
+        }
+    }
+    std.debug.print("\n[conformance:state] total states={d} replayed={d} distinct contexts={d}\n", .{ total, visited, seen.count() });
+    try confCheckRep(&rep, "state");
+}
+
+fn confRunTransCoverage(gpa: std.mem.Allocator, graphs: *const ConfGraphs) !void {
+    var c = try Conf.init(gpa, std.testing.io);
+    defer c.deinit();
+    var rep: ConfReport = .{ .gpa = gpa };
+    defer rep.deinit();
+    var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    defer seen.deinit(gpa);
+    var path: std.ArrayList(fsm.Event) = .empty;
+    defer path.deinit(gpa);
+    var ev_path: std.ArrayList(fsm.Event) = .empty;
+    defer ev_path.deinit(gpa);
+    var contexts: usize = 0;
+    for (&graphs.g) |*g| {
+        for (g.states.items, 0..) |s, i| {
+            if (s.quit) continue;
+            if ((try seen.fetchPut(gpa, ctxKey(s), {})) != null) continue;
+            contexts += 1;
+            try g.pathTo(@intCast(i), &path, gpa);
+            const root = confRootOf(g, @intCast(i));
+            var verified_prefix = false;
+            var dirty = true;
+            var cur: fsm.State = s;
+            var root_ok = true;
+            // Pass 1: explicitly ignored no-op events share a verified prefix replay unless
+            // any projected field, armed flag, resize, or quit bit changes.
+            for (std.enums.values(fsm.Event)) |e| {
+                const out = fsm.step(s, e);
+                const succs = out.slice();
+                if (!(succs.len == 1 and succs[0].ignored and succs[0].fx == .none)) continue;
+                if (verified_prefix and (isEnvEvent(e) or fsm.kindOf(e) == .composite)) {
+                    rep.skipped += 1;
+                    continue;
+                }
+                if (dirty) {
+                    cur = (try confReplay(&c, &rep, "trans-prefix", root, path.items)) orelse {
+                        root_ok = false;
+                        break;
+                    };
+                    verified_prefix = true;
+                    dirty = false;
+                }
+                ev_path.clearRetainingCapacity();
+                try ev_path.appendSlice(gpa, path.items);
+                try ev_path.append(gpa, e);
+                const outcome = try confStep(&c, &rep, "trans", &cur, e, ev_path.items);
+                dirty = outcome != .ok or fsm.keyOf(c.project()) != fsm.keyOf(s) or
+                    c.h.state.should_quit or c.h.state.pending_resize != null;
+            }
+            if (!root_ok) continue;
+            // Pass 2: every active/mutating transition runs on a fresh isolated replay.
+            for (std.enums.values(fsm.Event)) |e| {
+                const out = fsm.step(s, e);
+                const succs = out.slice();
+                if (succs.len == 1 and succs[0].ignored and succs[0].fx == .none) continue;
+                cur = (try confReplay(&c, &rep, "trans-prefix", root, path.items)) orelse break;
+                ev_path.clearRetainingCapacity();
+                try ev_path.appendSlice(gpa, path.items);
+                try ev_path.append(gpa, e);
+                _ = try confStep(&c, &rep, "trans", &cur, e, ev_path.items);
+            }
+        }
+    }
+    std.debug.print("\n[conformance:trans] contexts={d}\n", .{contexts});
+    try confCheckRep(&rep, "trans");
+}
+
+test "conformance: state and transition coverage - sampled states and every event per context" {
+    const gpa = std.testing.allocator;
+    var graphs = try ConfGraphs.init(gpa);
+    defer graphs.deinit();
+    try confRunStateCoverage(gpa, &graphs);
+    try confRunTransCoverage(gpa, &graphs);
+}
+
+test "conformance: seeded random walks" {
+    const gpa = std.testing.allocator;
+    var c = try Conf.init(gpa, std.testing.io);
+    defer c.deinit();
+    var rep: ConfReport = .{ .gpa = gpa };
+    defer rep.deinit();
+    const roots = confRoots();
+    const events = std.enums.values(fsm.Event);
+    var walk: u64 = 0;
+    while (walk < 300) : (walk += 1) {
+        var prng = std.Random.DefaultPrng.init(0x5eed0000 + walk);
+        const rnd = prng.random();
+        const root = roots[rnd.uintLessThan(usize, roots.len)];
+        try c.reset(root);
+        var cur = root;
+        var path: std.ArrayList(fsm.Event) = .empty;
+        defer path.deinit(gpa);
+        var step: usize = 0;
+        while (step < 60) : (step += 1) {
+            // prefer events the model considers meaningful in the current state
+            var e = events[rnd.uintLessThan(usize, events.len)];
+            var tries: usize = 0;
+            while (tries < 8) : (tries += 1) {
+                var meaningful = false;
+                for (fsm.step(cur, e).slice()) |sc| if (!sc.ignored) {
+                    meaningful = true;
+                };
+                if (meaningful) break;
+                e = events[rnd.uintLessThan(usize, events.len)];
+            }
+            try path.append(gpa, e);
+            _ = try confStep(&c, &rep, "walk", &cur, e, path.items);
+        }
+    }
+    try confCheckRep(&rep, "walk");
+}
+
+// ═ failed turn returns queued follow-ups to the composer (e2e finding: they were stuck and invisible) ═
+
+test "a failed turn returns queued follow-ups to the composer instead of stranding them" {
+    const gpa = std.testing.allocator;
+    var h = try TestRenderHarness.init(gpa, std.testing.io, 80, 24);
+    defer h.deinit();
+    h.state.is_running = true;
+    try h.state.queue.enqueue(gpa, "first follow-up", null);
+    try h.state.queue.enqueue(gpa, "second follow-up", null);
+    try rpc.handleRpcEvent(gpa, &h.state, &h.client, "{\"method\":\"event\",\"params\":{\"type\":\"done\",\"ok\":false,\"err_msg\":\"HttpBodyReadFailed\"}}");
+    try std.testing.expect(!h.state.is_running);
+    try std.testing.expectEqual(@as(usize, 0), h.state.queue.items.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, h.state.composer.items, "first follow-up") != null);
+    try std.testing.expect(std.mem.indexOf(u8, h.state.composer.items, "second follow-up") != null);
+    try std.testing.expectEqual(h.state.composer.items.len, h.state.cursor);
+}
+
+test "returned follow-ups survive closing a focus settings panel opened from a partial palette query" {
+    const gpa = std.testing.allocator;
+    var c = try Conf.init(gpa, std.testing.io);
+    defer c.deinit();
+    var rep: ConfReport = .{ .gpa = gpa };
+    defer rep.deinit();
+
+    // 1. Failed turn (`sse_done_err`) while settings panel opened from `/` (`command_origin` parked) is active.
+    var root = fsm.initial(.focus);
+    root.phase = .running;
+    root.hist = true;
+    try c.reset(root);
+    var cur = root;
+    // Queue a follow-up ("9"), then type "/" -> Enter on welcome/0-turn or "/conf" -> Enter? Use `/s` -> Enter (partial query parks command_origin!).
+    const seq_fail = [_]fsm.Event{ .ch_x, .enter, .ch_slash, .ch_s, .enter, .sse_done_err, .esc };
+    for (seq_fail, 0..) |e, i| {
+        try std.testing.expectEqual(StepOutcome.ok, try confStep(&c, &rep, "origin-fail", &cur, e, seq_fail[0 .. i + 1]));
+    }
+    try std.testing.expectEqual(fsm.Base.main, c.project().base);
+    try std.testing.expectEqualStrings("9", c.st().composer.items);
+
+    // 2. Ctrl+C interrupt (`restoreQueuedFollowUps`) while settings panel opened from `/s` is active.
+    try c.reset(root);
+    cur = root;
+    const seq_int = [_]fsm.Event{ .ch_x, .enter, .ch_slash, .ch_s, .enter, .ctrl_c, .esc };
+    for (seq_int, 0..) |e, i| {
+        try std.testing.expectEqual(StepOutcome.ok, try confStep(&c, &rep, "origin-ctrlc", &cur, e, seq_int[0 .. i + 1]));
+    }
+    try std.testing.expectEqual(fsm.Base.main, c.project().base);
+    try std.testing.expectEqualStrings("9", c.st().composer.items);
+    try rep.finish("origin-preserve");
+}
+
+test "conformance: slash menu - every highlighted item on Enter" {
+    const gpa = std.testing.allocator;
+    var c = try Conf.init(gpa, std.testing.io);
+    defer c.deinit();
+    var rep: ConfReport = .{ .gpa = gpa };
+    defer rep.deinit();
+    const base = [_]fsm.State{ fsm.initial(.classic), fsm.initial(.focus), confRoots()[4], confRoots()[5], confRoots()[6], confRoots()[7] };
+    for (base) |root| {
+        var k: usize = 0;
+        while (true) : (k += 1) {
+            try c.reset(root);
+            var cur = root;
+            _ = try confStep(&c, &rep, "menu", &cur, .ch_slash, &.{.ch_slash});
+            const s = c.st();
+            const menu = state_mod.CommandMenu.collect(s);
+            if (k >= menu.len) break;
+            s.slash_popup_vp.total_items = menu.len;
+            s.slash_popup_vp.selected = k;
+            cur = c.project();
+            rep.key_tag = menu.items[k].name;
+            _ = try confStep(&c, &rep, "menu", &cur, .enter, &.{ .ch_slash, .enter });
+            rep.key_tag = "";
+        }
+    }
+    try rep.finish("menu");
+}
+
+test "conformance TDD: /diff palette item clears composer, paste respects diff review/preview, multiline slash closes popup" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var h = try TestRenderHarness.init(gpa, io, 100, 30);
+    defer h.deinit();
+
+    // 1. Focus palette `/diff` opens diff review AND clears `/diff` from the composer draft.
+    h.state.focus_layout = true;
+    try rpc.handleRpcEvent(gpa, &h.state, &h.client, "{\"method\":\"event\",\"params\":{\"type\":\"tool_end\",\"name\":\"edit\",\"call_id\":\"d1\",\"args_summary\":\"a.txt\",\"is_error\":false,\"content\":\"ok\",\"display\":{\"kind\":\"diff\",\"path\":\"a.txt\",\"added\":1,\"removed\":0}}}");
+    for ("/diff") |ch| {
+        var b = [1]u8{ch};
+        try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = ch, .text = b[0..1] });
+    }
+    try handleKeyPress(gpa, &h.vx, &h.out.writer, &h.client, &h.state, .{ .codepoint = vaxis.Key.enter });
+    try std.testing.expect(h.state.review_line != null);
+    try std.testing.expectEqual(@as(usize, 0), h.state.composer.items.len);
+
+    // 2. Bracketed paste while diff review (or image preview) is active must NOT mutate the hidden composer.
+    try state_mod.insertPastedText(gpa, &h.state, "should not leak into composer");
+    try std.testing.expectEqual(@as(usize, 0), h.state.composer.items.len);
+    h.state.review_line = null;
+    h.state.preview = .{ .pixels = undefined, .size = 64 };
+    try state_mod.insertPastedText(gpa, &h.state, "also blocked");
+    try std.testing.expectEqual(@as(usize, 0), h.state.composer.items.len);
+    h.state.preview = null;
+
+    // 3. Multi-line draft starting with `/` closes the slash popup in classic layout too.
+    h.state.focus_layout = false;
+    try h.state.composer.appendSlice(gpa, "/compact\nfollow-up line");
+    h.state.cursor = h.state.composer.items.len;
+    try std.testing.expect(!state_mod.isSlashPopupOpen(&h.state));
+}
+
 test "subagent FIFO multi-session approval & question queue ordering, badges, attribution RPC, and approval_resolved" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -6888,6 +7995,123 @@ test "subagent fixes: child turn_stats isolation, child_view Up navigation over 
         try std.testing.expectEqual(state_mod.SubagentStatus.completed, h.state.findSubagent("sub-fu-1").?.status);
         try std.testing.expectEqual(state_mod.SubagentStatus.completed, h.state.child_view.status);
     }
+}
+
+test "formatTranscriptErrorAlloc keeps raw code adjacent to [error] at 40 cols and appends friendly sentence" {
+    const gpa = std.testing.allocator;
+    const en_plain = try rpc.formatTranscriptErrorAlloc(gpa, .en, null, "ConnectionRefused", null);
+    defer gpa.free(en_plain);
+    try std.testing.expectEqualStrings("\n[error] ConnectionRefused\n", en_plain);
+
+    const en_friendly = try rpc.formatTranscriptErrorAlloc(
+        gpa,
+        .en,
+        null,
+        "ConnectionRefused",
+        "Cannot reach the model server. Check that it is running and the base URL in /provider.",
+    );
+    defer gpa.free(en_friendly);
+    try std.testing.expect(std.mem.indexOf(u8, en_friendly, "[error] ConnectionRefused — Cannot reach") != null);
+
+    const zh_friendly = try rpc.formatTranscriptErrorAlloc(
+        gpa,
+        .zh,
+        null,
+        "ConnectionRefused",
+        "无法连接模型服务，请确认服务已启动，并在 /provider 检查服务地址。",
+    );
+    defer gpa.free(zh_friendly);
+    try std.testing.expect(std.mem.indexOf(u8, zh_friendly, "[错误] ConnectionRefused — 无法连接") != null);
+
+    const send_friendly = try rpc.formatTranscriptErrorAlloc(
+        gpa,
+        .en,
+        "send",
+        "Unauthorized",
+        "The server rejected the API key. Update it in /provider.",
+    );
+    defer gpa.free(send_friendly);
+    try std.testing.expectEqualStrings("\n[error] send failed (Unauthorized): The server rejected the API key. Update it in /provider.\n", send_friendly);
+}
+
+test "conformance TDD: applyDisconnect clears switching_model so /model picker is not frozen after EOF" {
+    const gpa = std.testing.allocator;
+    var c = try Conf.init(gpa, std.testing.io);
+    defer c.deinit();
+
+    var root = fsm.initial(.focus);
+    root.phase = .idle;
+    root.hist = true;
+    try c.reset(root);
+
+    // Trigger inline model switch (`Ctrl+P`, `Left`) which sets `switching_model = true`, then drop backend (`rpc_eof`).
+    _ = try c.run(.ctrl_p);
+    _ = try c.run(.left);
+    try std.testing.expect(c.st().switching_model);
+    _ = try c.run(.rpc_eof);
+    try std.testing.expect(!c.st().switching_model);
+    try std.testing.expectEqual(@as(?u64, null), c.st().req_model_select);
+
+    // Opening `/model` (`Enter` on model row) must remain responsive and allow selecting a model (`Enter` -> config_set).
+    _ = try c.run(.enter);
+    try std.testing.expectEqual(fsm.Base.pick_models, c.project().base);
+    try std.testing.expect(!c.project().mswitch);
+    const fx = try c.run(.enter);
+    try std.testing.expectEqual(fsm.Fx.config_set, fx);
+}
+
+test "FSM conformance covers aa01287 /agents child_view, FIFO interaction queue, and /reconcile two-step confirmation" {
+    const gpa = std.testing.allocator;
+    var c = try Conf.init(gpa, std.testing.io);
+    defer c.deinit();
+    var rep: ConfReport = .{ .gpa = gpa };
+    defer rep.deinit();
+
+    // 1. Running turn: subagent + FIFO approval -> question promotion + /agents -> child_view -> Esc.
+    var run_root = fsm.initial(.focus);
+    run_root.phase = .running;
+    run_root.hist = true;
+    try c.reset(run_root);
+    var cur = run_root;
+    const seq1 = [_]fsm.Event{
+        .sse_subagent,
+        .sse_approval,
+        .sse_question, // queued behind active approval in FIFO interaction_queue
+        .frame,
+        .enter,
+        .rsp_ok, // promotes queued question into overlay = .q_list
+        .enter,
+        .rsp_ok,
+        .sse_done_ok,
+        .cmd_agents,
+        .enter, // enters read-only child_view
+        .ch_a, // reopens /agents from child_view
+        .esc,
+        .esc, // exits child_view back to root session
+    };
+    for (seq1, 0..) |e, i| {
+        try std.testing.expectEqual(StepOutcome.ok, try confStep(&c, &rep, "aa01287-1", &cur, e, seq1[0 .. i + 1]));
+    }
+    try std.testing.expect(!c.st().child_view.active);
+
+    // 2. Idle session with unresolved WAL tool call: /reconcile -> Enter -> frame -> 'y' -> outcome/reconcile.
+    var idle_root = fsm.initial(.focus);
+    idle_root.phase = .idle;
+    idle_root.hist = true;
+    try c.reset(idle_root);
+    cur = idle_root;
+    const seq2 = [_]fsm.Event{
+        .sse_unknown_call,
+        .cmd_reconcile,
+        .enter,
+        .ch_y, // ignored before rendered frame presents the confirmation
+        .frame,
+        .ch_y, // sends outcome/reconcile
+    };
+    for (seq2, 0..) |e, i| {
+        try std.testing.expectEqual(StepOutcome.ok, try confStep(&c, &rep, "aa01287-2", &cur, e, seq2[0 .. i + 1]));
+    }
+    try rep.finish("aa01287");
 }
 
 test "W7 D-7a: Esc sends current_turn vs Ctrl+C whole_tree while preserving idle UX and targeted child cancel" {

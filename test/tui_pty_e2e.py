@@ -1455,15 +1455,16 @@ def main() -> int:
                 dock.write(b"\x1b")
                 dock.wait_for(lambda s: anchored(s) and "▸ 模型服务" in s.full_text(),timeout=4,desc="return to provider")
                 dock.write(b"\x1b[A" * 3)
-                dock.wait_for(lambda s: anchored(s) and "▸ MCP 客户端" in s.full_text(), timeout=4, desc="wrap to permissions")
+                dock.wait_for(lambda s: anchored(s) and "▸ 自动追踪" in s.full_text(), timeout=4, desc="wrap to permissions")
                 assert "命令沙箱" in dock.screen.full_text() and "操作审批" in dock.screen.full_text()
                 # Each safety row switches in place and persists both directions.
                 for label, before, after, path, value, restored in (
+                    ("自动追踪", "关闭", "开启", ("trace", "auto_enabled"), True, False),
                     ("MCP 客户端", "关闭", "开启", ("mcp", "enabled"), True, False),
                     ("命令沙箱", "自动", "严格", ("sandbox", "enforcement"), "strict", "auto"),
                     ("操作审批", "每次询问", "自动", ("permission_mode",), "auto", "ask"),
                 ):
-                    if label != "MCP 客户端":
+                    if label != "自动追踪":
                         dock.write(b"\x1b[A")
                     dock.wait_for(lambda s: "▸ " + label in s.full_text(), desc=label)
                     row = next(i for i in range(rows) if "▸ " + label in dock.screen.row_text(i))
