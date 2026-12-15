@@ -191,7 +191,7 @@ test "state.tokens follows OSC 11 report for system theme" {
     try std.testing.expect(theme.contrastRatio(t.fg_primary.rgb, .{ 250, 247, 242 }) >= 4.5);
 }
 
-test "notifications queue only while unfocused for approval, question, done and error" {
+test "notifications queue only while unfocused for approval, subagent_approval, question, done and error" {
     const gpa = std.testing.allocator;
     var h = try Harness.init(gpa, std.testing.io, 80, 24);
     defer h.deinit();
@@ -2737,5 +2737,902 @@ test "Agents sidebar tree renders in both workbench and classic modes when wide"
         _ = try locate(&h, "coder");
         _ = try locate(&h, "verifier");
         _ = try locate(&h, "3s");
+    }
+}
+
+// ════════════════ UX audit scenes (metrics harness) ════════════════
+
+const UxScene = enum { welcome, chat, slash, at_ref, settings, usage, status, help, timeline, timeline_edit, approval, subagent_approval, question, failed, picker, sidebar, todos, subagents, agents, child_view, reconcile, setup_choice, setup_address, setup_failed };
+
+fn uxType(h: *Harness, text: []const u8) !void {
+    var it = (try std.unicode.Utf8View.init(text)).iterator();
+    while (it.nextCodepoint()) |cp| try press(h, .{ .codepoint = cp });
+}
+
+fn uxEvent(h: *Harness, comptime body: []const u8) !void {
+    try event(h, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":" ++ body ++ "}");
+}
+
+fn uxSetup(h: *Harness, scene: UxScene) !void {
+    h.state.focus_layout = true;
+    h.state.chrome.sidebar_hidden = true;
+    h.state.timeline_prefs = TuiAppState.focus_defaults;
+    switch (scene) {
+        .welcome => return,
+        // First-run provider setup replaces the welcome card; there is no transcript yet.
+        .setup_choice => {
+            h.state.connectionStep(.choice);
+            h.state.panel.openTab(.config);
+            return;
+        },
+        .setup_address => {
+            h.state.connectionStep(.address);
+            h.state.panel.openTab(.config);
+            return;
+        },
+        .setup_failed => {
+            h.state.connectionStep(.failed);
+            h.state.connection.problem = .offline;
+            h.state.panel.openTab(.config);
+            return;
+        },
+        else => {},
+    }
+    try h.state.md.appendUserMessage(h.alloc, "你好，请总结 README 👨‍👩‍👧‍👦 and https://example.com/a/very/long/path/that/never/breaks/anywhere.html");
+    try h.state.md.feedText(h.alloc, "# 概览 Overview\n\nzbit 是一个 **高性能** 的 coding agent，支持 `flock` 与 emoji 🚀🔥 混排；URL: https://raw.githubusercontent.com/lll1412/zbit/main/install.sh\n\n| 名称 | Name | 说明 |\n| --- | --- | --- |\n| 内存 | memory | 五层 5-tier |\n\n```zig\nconst x = @as(u32, 0xDEADBEEF); // 这是一个很长很长很长很长很长很长很长很长很长的注释\n```\n");
+    switch (scene) {
+        .welcome, .chat, .setup_choice, .setup_address, .setup_failed => {},
+        .slash => try uxType(h, "/"),
+        .at_ref => try uxType(h, "@"),
+        .settings => h.state.panel.openTab(.config),
+        .usage => h.state.panel.openTab(.context),
+        .status => h.state.panel.openTab(.status),
+        .help => h.state.panel.openTab(.help),
+        .timeline => h.state.panel.openTab(.timeline),
+        .timeline_edit => {
+            try state_mod.insertSanitizedText(h.alloc, &h.state, "/timeline");
+            try press(h, .{ .codepoint = vaxis.Key.enter });
+        },
+        .subagents => {
+            try uxEvent(h, "{\"type\":\"subagent_started\",\"child_session_id\":\"sub-run-1\",\"parent_session_id\":\"root-0\",\"role\":\"coder\",\"objective\":\"排查内存分配与 CJK 对齐 🚀\",\"status\":\"running\"}");
+            try uxEvent(h, "{\"type\":\"subagent_updated\",\"child_session_id\":\"sub-run-1\",\"status\":\"running\",\"steps\":3,\"elapsed_ms\":2400}");
+            try uxEvent(h, "{\"type\":\"subagent_completed\",\"child_session_id\":\"sub-fail-2\",\"parent_session_id\":\"root-0\",\"role\":\"verifier\",\"objective\":\"Run full check\",\"status\":\"failed\",\"steps\":2,\"elapsed_ms\":900,\"summary\":\"check failed on edge case\"}");
+        },
+        .reconcile => {
+            for ([_][]const u8{ "call-write-manifest-01", "call-bash-migrate-02" }) |cid| try h.state.unknown_calls.append(h.alloc, try h.alloc.dupe(u8, cid));
+            h.state.reconcile_review = .{ .index = 0, .note = try h.alloc.dupe(u8, "") };
+            h.state.panel.openTab(.status);
+        },
+        .subagent_approval => {
+            try uxEvent(h, "{\"type\":\"approval_required\",\"approval_id\":11,\"session_id\":\"sub-run-1\",\"role\":\"coder\",\"tool_name\":\"bash\",\"args_summary\":\"rm -rf ./build && zig build test --summary all -Doptimize=ReleaseSafe 中文参数\"}");
+            try uxEvent(h, "{\"type\":\"approval_required\",\"approval_id\":12,\"session_id\":\"sub-fail-2\",\"role\":\"verifier\",\"tool_name\":\"bash\",\"args_summary\":\"git status\"}");
+        },
+        .approval => try uxEvent(h, "{\"type\":\"approval_required\",\"approval_id\":1,\"tool_name\":\"bash\",\"args_summary\":\"rm -rf ./build && zig build test --summary all -Doptimize=ReleaseSafe 中文参数\"}"),
+        .picker => {
+            try press(h, .{ .codepoint = 'p', .mods = .{ .ctrl = true } });
+            try press(h, .{ .codepoint = vaxis.Key.enter });
+        },
+        .sidebar => {
+            h.state.chrome.sidebar_hidden = false;
+            try uxEvent(h, "{\"type\":\"subagent_started\",\"child_session_id\":\"sub-run-1\",\"parent_session_id\":\"root-0\",\"role\":\"coder\",\"objective\":\"排查内存分配与 CJK 对齐 🚀\",\"status\":\"running\"}");
+            try uxEvent(h, "{\"type\":\"subagent_updated\",\"child_session_id\":\"sub-run-1\",\"status\":\"running\",\"steps\":3,\"elapsed_ms\":2400}");
+            try uxEvent(h, "{\"type\":\"subagent_completed\",\"child_session_id\":\"sub-fail-2\",\"parent_session_id\":\"root-0\",\"role\":\"verifier\",\"objective\":\"Run full check\",\"status\":\"failed\",\"steps\":2,\"elapsed_ms\":900,\"summary\":\"check failed on edge case\"}");
+        },
+        .agents => {
+            h.state.setRootSessionId("root-0");
+            try uxEvent(h, "{\"type\":\"subagent_started\",\"child_session_id\":\"sub-run-1\",\"parent_session_id\":\"root-0\",\"role\":\"coder\",\"objective\":\"排查内存分配与 CJK 对齐 🚀\",\"status\":\"running\"}");
+            try uxEvent(h, "{\"type\":\"subagent_updated\",\"child_session_id\":\"sub-run-1\",\"status\":\"running\",\"steps\":3,\"elapsed_ms\":2400}");
+            try uxEvent(h, "{\"type\":\"subagent_completed\",\"child_session_id\":\"sub-fail-2\",\"parent_session_id\":\"root-0\",\"role\":\"verifier\",\"objective\":\"Run full check\",\"status\":\"failed\",\"steps\":2,\"elapsed_ms\":900,\"summary\":\"check failed on edge case\"}");
+            h.state.agents_modal_open = true;
+        },
+        .child_view => {
+            h.state.setRootSessionId("root-0");
+            try uxEvent(h, "{\"type\":\"subagent_started\",\"child_session_id\":\"sub-run-1\",\"parent_session_id\":\"root-0\",\"role\":\"coder\",\"objective\":\"排查内存分配与 CJK 对齐 🚀\",\"status\":\"running\"}");
+            try uxEvent(h, "{\"type\":\"subagent_updated\",\"child_session_id\":\"sub-run-1\",\"status\":\"running\",\"steps\":3,\"elapsed_ms\":2400}");
+            try uxEvent(h, "{\"type\":\"subagent_completed\",\"child_session_id\":\"sub-fail-2\",\"parent_session_id\":\"root-0\",\"role\":\"verifier\",\"objective\":\"Run full check\",\"status\":\"failed\",\"steps\":2,\"elapsed_ms\":900,\"summary\":\"check failed on edge case\"}");
+            h.state.agents_modal_open = true;
+            h.state.agents_vp.selected = 1;
+            try press(h, .{ .codepoint = vaxis.Key.enter });
+            try h.state.child_view.md.appendUserMessage(h.alloc, "Inspect allocator invariants");
+            try h.state.child_view.md.feedText(h.alloc, "Checking L1 SegmentStore 边界与对齐…\n");
+            h.state.child_view.loading = false;
+        },
+        .todos => try uxEvent(h, "{\"type\":\"todo_updated\",\"items\":[{\"text\":\"write the parser 解析器\",\"status\":\"done\"},{\"text\":\"wire the build\",\"status\":\"in_progress\"},{\"text\":\"ship it\",\"status\":\"pending\"}]}"),
+        .failed => try uxEvent(h, "{\"type\":\"done\",\"ok\":false,\"err_msg\":\"ConnectionRefused\"}"),
+        .question => try uxEvent(h, "{\"type\":\"question_required\",\"question_id\":\"q1\",\"question\":\"Which database should we use for the 会话存储?\",\"options\":[\"SQLite (single file)\",\"PostgreSQL (需要服务)\",\"Flat files\"]}"),
+    }
+}
+
+/// One display row as text (wide glyph continuation cells skipped).
+fn uxRow(h: *Harness, r: u16) ![]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(h.alloc);
+    var col: u16 = 0;
+    while (col < h.vx.screen.width) {
+        const cell = h.vx.screen.readCell(col, r) orelse {
+            col += 1;
+            continue;
+        };
+        try buf.appendSlice(h.alloc, if (cell.char.grapheme.len > 0) cell.char.grapheme else " ");
+        col += @max(@as(u16, 1), cell.char.width);
+    }
+    return buf.toOwnedSlice(h.alloc);
+}
+
+fn uxSetLang(h: *Harness, en: bool) void {
+    h.state.panel.config_fields[ConfigFieldId.language.idx()].selected_opt = if (en) 1 else 0;
+}
+
+/// Kinds of layout defects the scanner counts. Each has a ratchet budget in the tests below.
+const UxIssue = enum {
+    /// A double-width glyph starts in the last terminal column and would be clipped.
+    wide_glyph_at_edge,
+    /// Popup, panel or modal footers that show bare key names without their verbs (e.g. `Tab  Enter  Esc`).
+    hint_without_verb,
+    /// A label column was cut with `…` although the row still holds a value column to its right.
+    label_cut_by_column,
+    /// An approval prompt hides the tail of the command or path being authorised.
+    approval_target_hidden,
+    /// A failed turn shows the raw Zig error name (`ConnectionRefused`) outside the `[error]` transcript row.
+    raw_error_name,
+    /// A provider-setup error sentence is cut with `…` although the panel has a spare row for it.
+    setup_message_cut,
+    /// The home footer shows `/` and `Ctrl+P` without saying what they do.
+    home_keys_unlabeled,
+    /// The model picker lost its primary action (`Enter Apply`) to secondary help.
+    primary_action_hidden,
+    /// A markdown table whose `│` column dividers do not sit above/below the separator's `┼` (CJK, emoji).
+    table_misaligned,
+    /// The read-only child transcript banner lost its `Esc` return hint to truncation.
+    child_banner_cut,
+    /// A subagent timeline card dropped its status badge (`failed`/`running`) to secondary telemetry.
+    subagent_status_hidden,
+    /// The `/reconcile` review panel cut off its safety explanation while spare rows remained.
+    reconcile_warning_cut,
+    /// A boxed card (`╭…╮`) has a row whose right border is not in the corner's column.
+    box_edge_misaligned,
+};
+
+const UxScan = struct {
+    counts: [std.enums.values(UxIssue).len]u32 = @splat(0),
+    detail: std.ArrayList(u8) = .empty,
+    /// Table separators inspected; proves the alignment check really saw a table.
+    tables_seen: u32 = 0,
+
+    fn deinit(self: *UxScan, gpa: std.mem.Allocator) void {
+        self.detail.deinit(gpa);
+    }
+
+    fn hit(self: *UxScan, gpa: std.mem.Allocator, issue: UxIssue, scene: UxScene, en: bool, w: u16, h_rows: u16, row: []const u8) !void {
+        self.counts[@backingInt(issue)] += 1;
+        try self.detail.print(gpa, "  [{s}] {s} {s} {d}x{d}: {s}\n", .{ @tagName(issue), @tagName(scene), if (en) "en" else "zh", w, h_rows, std.mem.trim(u8, row, " ") });
+    }
+
+    fn total(self: *const UxScan) u32 {
+        var n: u32 = 0;
+        for (self.counts) |c| n += c;
+        return n;
+    }
+};
+
+fn uxContains(row: []const u8, needles: []const []const u8) bool {
+    for (needles) |n| if (std.mem.indexOf(u8, row, n) != null) return true;
+    return false;
+}
+
+/// A hint pair such as `Esc Close` / `Esc 关闭`: the key followed by a verb.
+fn uxHasEscVerb(row: []const u8) bool {
+    var from: usize = 0;
+    while (std.mem.indexOfPos(u8, row, from, "Esc")) |at| : (from = at + 3) {
+        var rest = row[at + 3 ..];
+        if (rest.len < 2 or rest[0] != ' ') continue;
+        rest = std.mem.trimStart(u8, rest, " ");
+        if (rest.len == 0) continue;
+        const c = rest[0];
+        if (c >= 0xE3 or std.ascii.isAlphabetic(c)) return true; // ASCII verb or CJK verb; not `»`
+    }
+    return false;
+}
+
+fn uxScanScene(h: *Harness, gpa: std.mem.Allocator, scan: *UxScan, scene: UxScene, en: bool) !void {
+    const w = h.vx.screen.width;
+    const rows = h.vx.screen.height;
+    var r: u16 = 0;
+    while (r < rows) : (r += 1) {
+        // 1. wide glyphs at the right edge
+        if (h.vx.screen.readCell(w - 1, r)) |cell| {
+            if (cell.char.width >= 2) {
+                const text = try uxRow(h, r);
+                defer gpa.free(text);
+                try scan.hit(gpa, .wide_glyph_at_edge, scene, en, w, rows, text);
+            }
+        }
+    }
+    // 2. keys without verbs in the footer of popups and panels
+    const needs_hint = switch (scene) {
+        .slash, .at_ref, .settings, .usage, .status, .help, .timeline, .timeline_edit, .agents, .child_view, .reconcile => true,
+        else => false,
+    };
+    if (needs_hint) {
+        var found = false;
+        var last: ?[]u8 = null;
+        defer if (last) |l| gpa.free(l);
+        r = 0;
+        while (r < rows) : (r += 1) {
+            const text = try uxRow(h, r);
+            if (uxHasEscVerb(text)) found = true;
+            if (last) |l| gpa.free(l);
+            last = text;
+        }
+        if (!found) try scan.hit(gpa, .hint_without_verb, scene, en, w, rows, "(no `Esc <verb>` pair on screen)");
+    }
+    // 3. cut label with a live neighbour column
+    if (scene == .settings or scene == .usage or scene == .status) {
+        r = 0;
+        while (r < rows) : (r += 1) {
+            const text = try uxRow(h, r);
+            defer gpa.free(text);
+            if (std.mem.indexOf(u8, text, "…")) |at| {
+                const after = std.mem.trimStart(u8, text[at + "…".len ..], " ");
+                const gap = text.len - at - "…".len - after.len;
+                if (after.len > 0 and gap <= 4 and !std.mem.startsWith(u8, after, "│")) try scan.hit(gpa, .label_cut_by_column, scene, en, w, rows, text);
+            }
+        }
+    }
+    // 3b. a failed turn must explain itself in words
+    if (scene == .failed) {
+        r = 0;
+        while (r < rows) : (r += 1) {
+            const text = try uxRow(h, r);
+            defer gpa.free(text);
+            const in_transcript = uxContains(text, &.{ "[error]", "[错误]" });
+            if (!in_transcript and std.mem.indexOf(u8, text, "ConnectionRefused") != null) try scan.hit(gpa, .raw_error_name, scene, en, w, rows, text);
+        }
+    }
+    // 3b1. home footer: `Ctrl+P` is followed by its verb from 40 columns up
+    if (scene == .welcome and w >= 40) {
+        var found = false;
+        r = 0;
+        while (r < rows) : (r += 1) {
+            const text = try uxRow(h, r);
+            defer gpa.free(text);
+            if (uxContains(text, &.{ "Ctrl+P Settings", "Ctrl+P Menu", "Ctrl+P 设置" })) found = true;
+        }
+        if (!found) try scan.hit(gpa, .home_keys_unlabeled, scene, en, w, rows, "(`Ctrl+P` has no label)");
+    }
+    // 3b1b. the setup failure sentence ends in `network.` / `网络。` on screen (it may wrap inside 网络)
+    if (scene == .setup_failed and w >= 40) {
+        var found = false;
+        r = 0;
+        while (r < rows) : (r += 1) {
+            const text = try uxRow(h, r);
+            defer gpa.free(text);
+            if (uxContains(text, &.{ "network.", "网络。", "络。" })) found = true;
+            // CJK rule: no line may start with closing punctuation.
+            const inner = std.mem.trimStart(u8, std.mem.trimStart(u8, text, " │"), " ");
+            if (std.mem.startsWith(u8, inner, "。")) try scan.hit(gpa, .setup_message_cut, scene, en, w, rows, text);
+        }
+        if (!found) try scan.hit(gpa, .setup_message_cut, scene, en, w, rows, "(setup failure sentence is cut)");
+    }
+    // 3b2. the picker's footer keeps `Enter Apply`
+    if (scene == .picker) {
+        var found = false;
+        r = 0;
+        while (r < rows) : (r += 1) {
+            const text = try uxRow(h, r);
+            defer gpa.free(text);
+            if (uxContains(text, &.{ "Enter Apply", "Enter 应用" })) found = true;
+        }
+        if (!found) try scan.hit(gpa, .primary_action_hidden, scene, en, w, rows, "(no `Enter Apply` in the picker footer)");
+    }
+    // 3b3. child-view read-only bottom banner keeps its `Esc` return hint without truncation
+    if (scene == .child_view) {
+        var banner_ok = false;
+        r = 0;
+        while (r < rows) : (r += 1) {
+            const text = try uxRow(h, r);
+            defer gpa.free(text);
+            if (std.mem.indexOf(u8, text, "👁") != null and uxHasEscVerb(text) and std.mem.indexOf(u8, text, "…") == null) {
+                banner_ok = true;
+            }
+        }
+        if (!banner_ok) try scan.hit(gpa, .child_banner_cut, scene, en, w, rows, "(child read-only banner cut its Esc return hint)");
+    }
+    // 3b4. every subagent card row keeps its status badge (`running`, `failed`, ...) visible even at 40 cols
+    if (scene == .subagents) {
+        r = 0;
+        while (r < rows) : (r += 1) {
+            const text = try uxRow(h, r);
+            defer gpa.free(text);
+            const trimmed = std.mem.trimStart(u8, text, " ");
+            if (std.mem.indexOf(u8, text, " ◈ ") != null and !std.mem.startsWith(u8, trimmed, "◈ zbit")) {
+                if (!uxContains(text, &.{ "running", "failed", "completed", "waiting", "spawned", "interrupted", "needs_reconcile" })) {
+                    try scan.hit(gpa, .subagent_status_hidden, scene, en, w, rows, text);
+                }
+            }
+        }
+    }
+    // 3b5. `/reconcile` wraps its safety explanation so the tail of "without rerunning the tool." stays visible
+    if (scene == .reconcile and w >= 40) {
+        var saw_safety = false;
+        r = 0;
+        while (r < rows) : (r += 1) {
+            const text = try uxRow(h, r);
+            defer gpa.free(text);
+            if (uxContains(text, &.{ "the tool.", "不会重试工具。" })) saw_safety = true;
+        }
+        if (!saw_safety) try scan.hit(gpa, .reconcile_warning_cut, scene, en, w, rows, "(reconcile safety warning truncated)");
+    }
+    // 3b6. `/timeline` nested footer never leaves a bare `↑↓` without a verb
+    if (scene == .timeline_edit) {
+        r = 0;
+        while (r < rows) : (r += 1) {
+            const text = try uxRow(h, r);
+            defer gpa.free(text);
+            if (std.mem.indexOf(u8, text, "↑↓      ") != null) try scan.hit(gpa, .hint_without_verb, scene, en, w, rows, text);
+        }
+    }
+    // 3c0. table column dividers line up with the separator's crossings, wide glyphs included
+    if (scene == .chat) {
+        r = 1;
+        while (r + 1 < rows) : (r += 1) {
+            var cross: [8]u16 = undefined;
+            var n: usize = 0;
+            var c: u16 = 0;
+            while (c < w) : (c += 1) {
+                const g = (h.vx.screen.readCell(c, r) orelse continue).char.grapheme;
+                if (std.mem.eql(u8, g, "┼") and n < cross.len) {
+                    cross[n] = c;
+                    n += 1;
+                }
+            }
+            if (n == 0) continue;
+            scan.tables_seen += 1;
+            for ([_]u16{ r - 1, r + 1 }) |rr| {
+                var m: usize = 0;
+                var ok = true;
+                c = 0;
+                while (c < w) : (c += 1) {
+                    const g = (h.vx.screen.readCell(c, rr) orelse continue).char.grapheme;
+                    if (!std.mem.eql(u8, g, "│")) continue;
+                    if (m >= n or cross[m] != c) ok = false;
+                    m += 1;
+                }
+                if (!ok or m != n) {
+                    const text = try uxRow(h, rr);
+                    defer gpa.free(text);
+                    try scan.hit(gpa, .table_misaligned, scene, en, w, rows, text);
+                }
+            }
+        }
+    }
+    // 3c. box edges: every row between `╭…╮` and `╰` keeps its right border in the corner's column
+    {
+        r = 0;
+        while (r < rows) : (r += 1) {
+            var c: u16 = 0;
+            while (c < w) : (c += 1) {
+                const left = h.vx.screen.readCell(c, r) orelse continue;
+                if (!std.mem.eql(u8, left.char.grapheme, "╭")) continue;
+                var c2 = c + 1;
+                while (c2 < w) : (c2 += 1) {
+                    const g = (h.vx.screen.readCell(c2, r) orelse continue).char.grapheme;
+                    if (std.mem.eql(u8, g, "╮")) break;
+                } else continue;
+                var rr = r + 1;
+                while (rr < rows) : (rr += 1) {
+                    const l = (h.vx.screen.readCell(c, rr) orelse break).char.grapheme;
+                    if (std.mem.eql(u8, l, "╰")) break;
+                    if (!(std.mem.eql(u8, l, "│") or std.mem.eql(u8, l, "├"))) break;
+                    const rg = (h.vx.screen.readCell(c2, rr) orelse break).char.grapheme;
+                    if (!(std.mem.eql(u8, rg, "│") or std.mem.eql(u8, rg, "┤"))) {
+                        const text = try uxRow(h, rr);
+                        defer gpa.free(text);
+                        try scan.hit(gpa, .box_edge_misaligned, scene, en, w, rows, text);
+                    }
+                }
+            }
+        }
+    }
+    // 4. approval target must be fully visible somewhere on the screen
+    if (scene == .approval or scene == .subagent_approval) {
+        var all = false;
+        r = 0;
+        while (r < rows) : (r += 1) {
+            const text = try uxRow(h, r);
+            defer gpa.free(text);
+            if (std.mem.indexOf(u8, text, "ReleaseSafe") != null) all = true;
+        }
+        var tail = false;
+        r = 0;
+        while (r < rows) : (r += 1) {
+            const text = try uxRow(h, r);
+            defer gpa.free(text);
+            if (std.mem.indexOf(u8, text, "中文参数") != null) tail = true;
+        }
+        // 40 columns cannot hold the whole command in the rows a 24-line terminal leaves; the cut is marked with `…`.
+        if (w >= 60 and (!all or !tail)) try scan.hit(gpa, .approval_target_hidden, scene, en, w, rows, "(command tail not visible)");
+    }
+}
+
+/// Set `ZBIT_UX_SNAPSHOT_DIR=/abs/dir` to write every scanned English screen as plain text.
+fn uxSnapshot(h: *Harness, gpa: std.mem.Allocator, scene: []const u8) !void {
+    const dir = std.testing.environ.getPosix("ZBIT_UX_SNAPSHOT_DIR") orelse return;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    var r: u16 = 0;
+    while (r < h.vx.screen.height) : (r += 1) {
+        const row = try uxRow(h, r);
+        defer gpa.free(row);
+        try out.appendSlice(gpa, std.mem.trimEnd(u8, row, " "));
+        try out.append(gpa, '\n');
+    }
+    const cwd = std.Io.Dir.cwd();
+    try cwd.createDirPath(std.testing.io, dir);
+    const name = try gpa.print("{s}/{s}.{d}x{d}.txt", .{ dir, scene, h.vx.screen.width, h.vx.screen.height });
+    defer gpa.free(name);
+    try cwd.writeFile(std.testing.io, .{ .sub_path = name, .data = out.items });
+}
+
+const ux_scenes = [_]UxScene{ .welcome, .chat, .slash, .at_ref, .settings, .usage, .status, .help, .timeline, .timeline_edit, .approval, .subagent_approval, .question, .failed, .picker, .sidebar, .todos, .subagents, .agents, .child_view, .reconcile, .setup_choice, .setup_address, .setup_failed };
+const ux_sizes = [_][2]u16{ .{ 40, 24 }, .{ 60, 24 }, .{ 80, 24 }, .{ 100, 30 }, .{ 120, 40 }, .{ 160, 50 } };
+
+fn uxRunScan(gpa: std.mem.Allocator, scan: *UxScan) !void {
+    for (ux_scenes) |scene| {
+        for ([_]bool{ true, false }) |en| {
+            for (ux_sizes) |sz| {
+                var h = try Harness.init(gpa, std.testing.io, sz[0], sz[1]);
+                defer h.deinit();
+                uxSetLang(&h, en);
+                try uxSetup(&h, scene);
+                try h.render();
+                try uxScanScene(&h, gpa, scan, scene, en);
+                if (en) try uxSnapshot(&h, gpa, @tagName(scene));
+            }
+        }
+    }
+}
+
+test "UX metrics: layout scan over 11 scenes x 6 sizes x 2 languages" {
+    const gpa = std.testing.allocator;
+    var scan: UxScan = .{};
+    defer scan.deinit(gpa);
+    try uxRunScan(gpa, &scan);
+    // Ratchet: lower a budget whenever a defect class is fixed; never raise one.
+    const budget = std.EnumArray(UxIssue, u32).init(.{
+        .wide_glyph_at_edge = 0,
+        .hint_without_verb = 0,
+        .label_cut_by_column = 0,
+        .approval_target_hidden = 0,
+        .raw_error_name = 0,
+        .box_edge_misaligned = 0,
+        .primary_action_hidden = 0,
+        .home_keys_unlabeled = 0,
+        .setup_message_cut = 0,
+        .table_misaligned = 0,
+        .child_banner_cut = 0,
+        .subagent_status_hidden = 0,
+        .reconcile_warning_cut = 0,
+    });
+    var over = false;
+    for (std.enums.values(UxIssue)) |k| {
+        if (scan.counts[@backingInt(k)] > budget.get(k)) over = true;
+    }
+    if (over or scan.total() > 0) std.debug.print("\nUX-SCAN total={d} (budget {d})\n{s}", .{ scan.total(), budget.get(.wide_glyph_at_edge) + budget.get(.hint_without_verb) + budget.get(.label_cut_by_column) + budget.get(.approval_target_hidden) + budget.get(.raw_error_name) + budget.get(.box_edge_misaligned) + budget.get(.primary_action_hidden) + budget.get(.home_keys_unlabeled) + budget.get(.setup_message_cut) + budget.get(.table_misaligned) + budget.get(.child_banner_cut) + budget.get(.subagent_status_hidden) + budget.get(.reconcile_warning_cut), scan.detail.items });
+    for (std.enums.values(UxIssue)) |k| try std.testing.expect(scan.counts[@backingInt(k)] <= budget.get(k));
+}
+
+// ════════════════ UX metric: WCAG contrast over every shipped fg/bg pair ════════════════
+
+const ContrastReport = struct {
+    pairs: u32 = 0,
+    below_aa: u32 = 0,
+    min_ratio: f64 = 21.0,
+    detail: std.ArrayList(u8) = .empty,
+};
+
+/// Checks all text tokens against every surface a workbench screen can paint them on.
+/// `canvas` is the real terminal background when the theme leaves the canvas to the terminal.
+fn contrastOf(gpa: std.mem.Allocator, rep: *ContrastReport, name: []const u8, t: theme.ThemeTokens, canvas: [3]u8) !void {
+    const fgs = .{ "fg_primary", "fg_secondary", "fg_muted", "fg_subtle_text", "accent", "accent_alt", "link", "ok", "warn", "err", "code_keyword", "code_string", "code_number", "code_comment" };
+    const bgs = .{ "bg_canvas", "bg_input", "selection_bg", "bg_overlay" };
+    inline for (fgs) |fgn| {
+        inline for (bgs) |bgn| {
+            const fg = @field(t, fgn);
+            var bg_rgb: ?[3]u8 = null;
+            switch (@field(t, bgn)) {
+                .rgb => |v| bg_rgb = v,
+                .default => if (std.mem.eql(u8, bgn, "bg_canvas") or std.mem.eql(u8, bgn, "bg_overlay")) {
+                    bg_rgb = canvas;
+                },
+                else => {},
+            }
+            if (fg == .rgb and bg_rgb != null) {
+                const ratio = theme.contrastRatio(fg.rgb, bg_rgb.?);
+                rep.pairs += 1;
+                rep.min_ratio = @min(rep.min_ratio, ratio);
+                if (ratio < theme.min_contrast) {
+                    rep.below_aa += 1;
+                    try rep.detail.print(gpa, "  {s}: {s} on {s} = {d:.2}\n", .{ name, fgn, bgn, ratio });
+                }
+            }
+        }
+    }
+    // Semantic soft surfaces (`bg_err_soft`, `bg_warn_soft`, `bg_ok_soft`, `bg_accent_soft`) and
+    // overlay card headers (`bg_card_header`) used by subagent cards, read-only badges, pills and modals.
+    const SoftPair = struct { fg: []const u8, bg: []const u8 };
+    const soft_pairs = [_]SoftPair{
+        .{ .fg = "fg_primary", .bg = "bg_err_soft" },
+        .{ .fg = "fg_secondary", .bg = "bg_err_soft" },
+        .{ .fg = "fg_muted", .bg = "bg_err_soft" },
+        .{ .fg = "accent", .bg = "bg_err_soft" },
+        .{ .fg = "accent_alt", .bg = "bg_err_soft" },
+        .{ .fg = "err", .bg = "bg_err_soft" },
+        .{ .fg = "fg_primary", .bg = "bg_warn_soft" },
+        .{ .fg = "warn", .bg = "bg_warn_soft" },
+        .{ .fg = "fg_primary", .bg = "bg_ok_soft" },
+        .{ .fg = "ok", .bg = "bg_ok_soft" },
+        .{ .fg = "fg_primary", .bg = "bg_accent_soft" },
+        .{ .fg = "accent", .bg = "bg_accent_soft" },
+    };
+    const ov = t.forOverlay();
+    inline for (soft_pairs) |sp| {
+        const fg = @field(t, sp.fg);
+        const bg = @field(t, sp.bg);
+        if (fg == .rgb and bg == .rgb) {
+            const ratio = theme.contrastRatio(fg.rgb, bg.rgb);
+            rep.pairs += 1;
+            rep.min_ratio = @min(rep.min_ratio, ratio);
+            if (ratio < theme.min_contrast) {
+                rep.below_aa += 1;
+                try rep.detail.print(gpa, "  {s}: {s} on {s} = {d:.2}\n", .{ name, sp.fg, sp.bg, ratio });
+            }
+        }
+    }
+    inline for (.{ "fg_primary", "fg_secondary", "fg_muted", "accent", "accent_alt", "ok", "warn", "err" }) |fgn| {
+        const fg = @field(ov, fgn);
+        const bg = ov.bg_card_header;
+        if (fg == .rgb and bg == .rgb) {
+            const ratio = theme.contrastRatio(fg.rgb, bg.rgb);
+            rep.pairs += 1;
+            rep.min_ratio = @min(rep.min_ratio, ratio);
+            if (ratio < theme.min_contrast) {
+                rep.below_aa += 1;
+                try rep.detail.print(gpa, "  {s}(overlay): {s} on bg_card_header = {d:.2}\n", .{ name, fgn, ratio });
+            }
+        }
+    }
+}
+
+test "UX metrics: contrast of workbench text tokens on canvas, input, selection and overlay surfaces" {
+    const gpa = std.testing.allocator;
+    var rep: ContrastReport = .{};
+    defer rep.detail.deinit(gpa);
+    for ([_]theme.ThemeMode{ .dark, .light, .tokyonight, .catppuccin, .gruvbox, .nord }) |m| {
+        const t = theme.namedWorkbenchTokens(m);
+        try contrastOf(gpa, &rep, @tagName(m), t, t.bg_canvas.rgb);
+    }
+    // `system` follows the terminal: check typical dark, light, warm and mid-gray terminals.
+    for ([_][3]u8{ .{ 0, 0, 0 }, .{ 0x1E, 0x1E, 0x2E }, .{ 255, 255, 255 }, .{ 0xFA, 0xF7, 0xF2 }, .{ 0x70, 0x70, 0x70 }, .{ 0x75, 0x75, 0x75 }, .{ 0x7A, 0x7A, 0x7A }, .{ 0x80, 0x80, 0x80 } }) |bg| {
+        const t = theme.systemTokens(theme.isLightBackground(bg), bg).forWorkbench();
+        var nm: [16]u8 = undefined;
+        const label = try std.fmt.bufPrint(&nm, "system#{x:0>2}{x:0>2}{x:0>2}", .{ bg[0], bg[1], bg[2] });
+        try contrastOf(gpa, &rep, label, t, bg);
+    }
+    // Budget reached 0: every shipped text colour clears 4.5:1 on every surface it can land on.
+    const budget_below_aa: u32 = 0;
+    if (rep.below_aa > 0) std.debug.print("\nUX-CONTRAST pairs={d} below_4.5={d} min={d:.2}\n{s}", .{ rep.pairs, rep.below_aa, rep.min_ratio, rep.detail.items });
+    try std.testing.expect(rep.below_aa <= budget_below_aa);
+}
+
+// ════════════════ UX metric: visual stability while streaming ════════════════
+
+const StreamStability = struct {
+    frames: u32 = 0,
+    /// Frames where the composer prompt or the status row moved relative to the previous frame.
+    chrome_jumps: u32 = 0,
+    /// Frames where an anchor line the user scrolled back to changed its screen row.
+    scrollback_drift: u32 = 0,
+    /// Frames in which at least 90% of all screen rows changed text (whole-screen repaint).
+    full_repaints: u32 = 0,
+    max_rows_changed: u16 = 0,
+    rows_changed_total: u64 = 0,
+};
+
+fn uxRowIndex(h: *Harness, needle: []const u8) !?u16 {
+    var r: u16 = h.vx.screen.height;
+    while (r > 0) {
+        r -= 1;
+        const text = try uxRow(h, r);
+        defer h.alloc.free(text);
+        if (std.mem.indexOf(u8, text, needle) != null) return r;
+    }
+    return null;
+}
+
+fn uxStream(gpa: std.mem.Allocator, w: u16, rows: u16, scrolled_back: bool) !StreamStability {
+    var h = try Harness.init(gpa, std.testing.io, w, rows);
+    defer h.deinit();
+    uxSetLang(&h, true);
+    h.state.focus_layout = true;
+    h.state.chrome.sidebar_hidden = true;
+    h.state.timeline_prefs = TuiAppState.focus_defaults;
+    try h.state.md.appendUserMessage(gpa, "ANCHOR-LINE stream stability probe");
+    var seed: std.ArrayList(u8) = .empty;
+    defer seed.deinit(gpa);
+    for (0..rows * 2) |i| try seed.print(gpa, "history line {d} 历史记录 with a few words to wrap around the window edge\n", .{i});
+    try h.state.md.feedText(gpa, seed.items);
+    h.state.is_running = true;
+    try h.render();
+    if (scrolled_back) {
+        for (0..3) |_| try press(&h, .{ .codepoint = vaxis.Key.page_up });
+        try h.render();
+    }
+    const prev_rows = try gpa.alloc([]u8, rows);
+    defer {
+        for (prev_rows) |r| gpa.free(r);
+        gpa.free(prev_rows);
+    }
+    for (prev_rows, 0..) |*slot, i| slot.* = try uxRow(&h, @intCast(i));
+    var m: StreamStability = .{};
+    var prev_prompt = try uxRowIndex(&h, "❯");
+    var prev_status = try uxRowIndex(&h, "tok/s");
+    var prev_anchor = try uxRowIndex(&h, "history line");
+    for (0..80) |i| {
+        var chunk: [96]u8 = undefined;
+        const piece = try std.fmt.bufPrint(&chunk, "streamed token {d} 流式输出 words words{s}", .{ i, if (i % 5 == 4) "\n" else " " });
+        try h.state.md.feedText(gpa, piece);
+        try h.render();
+        m.frames += 1;
+        var changed: u16 = 0;
+        for (prev_rows, 0..) |*slot, ri| {
+            const now = try uxRow(&h, @intCast(ri));
+            if (!std.mem.eql(u8, now, slot.*)) changed += 1;
+            gpa.free(slot.*);
+            slot.* = now;
+        }
+        m.rows_changed_total += changed;
+        m.max_rows_changed = @max(m.max_rows_changed, changed);
+        if (@as(u32, changed) * 10 >= @as(u32, rows) * 9) m.full_repaints += 1;
+        const prompt = try uxRowIndex(&h, "❯");
+        const status = try uxRowIndex(&h, "tok/s");
+        if (prompt != prev_prompt or status != prev_status) m.chrome_jumps += 1;
+        prev_prompt = prompt;
+        prev_status = status;
+        if (scrolled_back) {
+            const anchor = try uxRowIndex(&h, "history line");
+            if (anchor != prev_anchor) m.scrollback_drift += 1;
+            prev_anchor = anchor;
+        }
+    }
+    return m;
+}
+
+test "UX metrics: composer and status rows never move while streaming, scrollback does not drift" {
+    const gpa = std.testing.allocator;
+    for ([_][2]u16{ .{ 40, 24 }, .{ 80, 24 }, .{ 120, 40 } }) |sz| {
+        const live = try uxStream(gpa, sz[0], sz[1], false);
+        const back = try uxStream(gpa, sz[0], sz[1], true);
+        if (live.chrome_jumps != 0 or back.chrome_jumps != 0 or back.scrollback_drift != 0) {
+            std.debug.print("\nUX-STREAM {d}x{d} live: frames={d} chrome_jumps={d} full_repaints={d} rows_changed/frame={d:.1} max={d} | scrolled-back: drift={d} chrome_jumps={d} rows_changed/frame={d:.1}\n", .{
+                sz[0],                                                                                   sz[1],                 live.frames,           live.chrome_jumps, live.full_repaints,
+                @as(f64, @floatFromInt(live.rows_changed_total)) / @as(f64, @floatFromInt(live.frames)), live.max_rows_changed, back.scrollback_drift, back.chrome_jumps, @as(f64, @floatFromInt(back.rows_changed_total)) / @as(f64, @floatFromInt(back.frames)),
+            });
+        }
+        try std.testing.expectEqual(@as(u32, 0), live.chrome_jumps);
+        try std.testing.expectEqual(@as(u32, 0), back.chrome_jumps);
+        try std.testing.expectEqual(@as(u32, 0), back.scrollback_drift);
+    }
+}
+
+// `PendingApproval.args_buf` holds 256 bytes, so 120-col layouts never reach the four-row cap here.
+test "approval target wraps within the rows the terminal leaves and marks a cut with an ellipsis" {
+    const gpa = std.testing.allocator;
+    for ([_][2]u16{ .{ 40, 24 }, .{ 60, 24 }, .{ 80, 24 } }) |sz| {
+        var h = try Harness.init(gpa, std.testing.io, sz[0], sz[1]);
+        defer h.deinit();
+        uxSetLang(&h, true);
+        try uxSetup(&h, .chat);
+        var long_cmd: std.ArrayList(u8) = .empty;
+        defer long_cmd.deinit(gpa);
+        try long_cmd.appendSlice(gpa, "echo");
+        for (0..40) |_| try long_cmd.appendSlice(gpa, " segment-of-a-very-long-pipeline");
+        const json = try gpa.print("{{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{{\"type\":\"approval_required\",\"approval_id\":7,\"tool_name\":\"bash\",\"args_summary\":\"{s}\"}}}}", .{long_cmd.items});
+        defer gpa.free(json);
+        try event(&h, json);
+        try h.render();
+        // At most four target rows (two on a 24-line terminal, where the composer must stay visible);
+        // the first starts after `Target:`, the rest are indented, and exactly one carries the `…` cut mark.
+        const first = try locate(&h, "Target:");
+        var rows_with_ellipsis: u32 = 0;
+        var r: u16 = first.row;
+        while (r < first.row + 4) : (r += 1) {
+            const text = try uxRow(&h, r);
+            defer gpa.free(text);
+            if (std.mem.indexOf(u8, text, "…") != null) rows_with_ellipsis += 1;
+        }
+        try std.testing.expectEqual(@as(u32, 1), rows_with_ellipsis);
+        // The actions, the hint footer and the composer stay on screen.
+        _ = try locate(&h, "Allow once");
+        _ = try locate(&h, "Esc deny");
+        _ = try locate(&h, "Message zbit");
+    }
+}
+
+test "speed readout ignores samples shorter than a quarter second" {
+    const gpa = std.testing.allocator;
+    for ([_]u16{ 80, 120 }) |width| {
+        var h = try Harness.init(gpa, std.testing.io, width, 24);
+        defer h.deinit();
+        uxSetLang(&h, true);
+        try uxSetup(&h, .chat);
+        // 10 tokens at "10000 tok/s" = 1 ms of decoding: not a speed worth printing.
+        const turn = h.state.md.currentMetrics().?;
+        turn.record(100, 262144, false, null, 10, false, 10000);
+        try h.render();
+        try std.testing.expect(!(try h.screenHas("10000")));
+        // 600 more tokens at 50 tok/s = 12 s; the turn averages 610 / 12.001 = 51 tok/s.
+        turn.record(100, 262144, false, null, 600, false, 50);
+        try h.render();
+        try std.testing.expect(try h.screenHas("51"));
+        try std.testing.expect(!(try h.screenHas("10000")));
+    }
+}
+
+// ════════════════ UX metric: key presses for key tasks ════════════════
+
+const UxKey = struct { cp: u21, mods: vaxis.Key.Modifiers = .{} };
+
+fn uxText(comptime text: []const u8) [text.len]UxKey {
+    var out: [text.len]UxKey = undefined;
+    for (text, 0..) |c, i| out[i] = .{ .cp = c };
+    return out;
+}
+
+const UxTask = struct {
+    name: []const u8,
+    /// Shortest known path from the idle home screen of a session that has a transcript.
+    keys: []const UxKey,
+    /// Ratchet: lower when a faster path ships; never raise.
+    budget: usize,
+    done: *const fn (*Harness) bool,
+};
+
+const PanelTab = @FieldType(@FieldType(TuiAppState, "panel"), "tab");
+
+fn uxTabIs(comptime tab: PanelTab) *const fn (*Harness) bool {
+    return struct {
+        fn f(h: *Harness) bool {
+            return h.state.panel.open and h.state.panel.tab == tab;
+        }
+    }.f;
+}
+
+fn uxSettled(h: *Harness) bool {
+    return h.state.auto_scroll;
+}
+
+fn uxModelPickerOpen(h: *Harness) bool {
+    return h.state.cfg_picker != null;
+}
+
+fn uxDetailsToggled(h: *Harness) bool {
+    return h.state.details_expanded;
+}
+
+fn uxAgentsOpen(h: *Harness) bool {
+    return h.state.agents_modal_open;
+}
+
+fn uxPanelClosed(h: *Harness) bool {
+    return !h.state.panel.open and !h.state.popup_rect.active;
+}
+
+const ux_tasks = [_]UxTask{
+    .{ .name = "open settings", .keys = &.{.{ .cp = 'p', .mods = .{ .ctrl = true } }}, .budget = 1, .done = uxTabIs(.config) },
+    .{ .name = "open usage (Ctrl+P 2)", .keys = &.{ .{ .cp = 'p', .mods = .{ .ctrl = true } }, .{ .cp = '2' } }, .budget = 2, .done = uxTabIs(.context) },
+    .{ .name = "open status (Ctrl+P 4)", .keys = &.{ .{ .cp = 'p', .mods = .{ .ctrl = true } }, .{ .cp = '4' } }, .budget = 2, .done = uxTabIs(.status) },
+    .{ .name = "open help (Ctrl+P 5)", .keys = &.{ .{ .cp = 'p', .mods = .{ .ctrl = true } }, .{ .cp = '5' } }, .budget = 2, .done = uxTabIs(.help) },
+    .{ .name = "open /agents switcher", .keys = &(uxText("/ag") ++ [_]UxKey{.{ .cp = vaxis.Key.enter }}), .budget = 4, .done = uxAgentsOpen },
+    .{ .name = "open help via /help", .keys = &(uxText("/h") ++ [_]UxKey{.{ .cp = vaxis.Key.enter }}), .budget = 3, .done = uxTabIs(.help) },
+    .{ .name = "open usage via /context", .keys = &(uxText("/cont") ++ [_]UxKey{.{ .cp = vaxis.Key.enter }}), .budget = 6, .done = uxTabIs(.context) },
+    .{ .name = "open status via /status", .keys = &(uxText("/stat") ++ [_]UxKey{.{ .cp = vaxis.Key.enter }}), .budget = 6, .done = uxTabIs(.status) },
+    .{ .name = "expand all tool/thinking details", .keys = &.{.{ .cp = 'o', .mods = .{ .ctrl = true } }}, .budget = 1, .done = uxDetailsToggled },
+    .{ .name = "open the model picker", .keys = &.{ .{ .cp = 'p', .mods = .{ .ctrl = true } }, .{ .cp = vaxis.Key.enter } }, .budget = 2, .done = uxModelPickerOpen },
+    .{ .name = "close the settings panel", .keys = &.{ .{ .cp = 'p', .mods = .{ .ctrl = true } }, .{ .cp = vaxis.Key.escape } }, .budget = 2, .done = uxPanelClosed },
+};
+
+test "UX metrics: key presses for key tasks" {
+    const gpa = std.testing.allocator;
+    var total: usize = 0;
+    for (ux_tasks) |task| {
+        var h = try Harness.init(gpa, std.testing.io, 100, 30);
+        defer h.deinit();
+        uxSetLang(&h, true);
+        try uxSetup(&h, .chat);
+        try h.render();
+        for (task.keys) |k| {
+            try press(&h, .{ .codepoint = k.cp, .mods = k.mods });
+            try h.render();
+        }
+        const ok = task.done(&h);
+        if (!ok or task.keys.len > task.budget) {
+            std.debug.print("UX-KEYS {s}: {d} keys (budget {d}) done={}\n", .{ task.name, task.keys.len, task.budget, ok });
+        }
+        try std.testing.expect(ok);
+        try std.testing.expect(task.keys.len <= task.budget);
+        total += task.keys.len;
+    }
+    try std.testing.expectEqual(@as(usize, 31), total);
+}
+
+test "reconcile review caps wrapped long actions and reserves rows for confirmation warnings" {
+    const gpa = std.testing.allocator;
+    var long_cmd: std.ArrayList(u8) = .empty;
+    defer long_cmd.deinit(gpa);
+    try long_cmd.appendSlice(gpa, "zig build test-all");
+    for (0..30) |_| try long_cmd.appendSlice(gpa, " --extra-long-reconcile-flag=segment-value");
+
+    for ([_]bool{ true, false }) |en| {
+        for ([_][2]u16{ .{ 40, 24 }, .{ 80, 24 }, .{ 120, 40 } }) |sz| {
+            var h = try Harness.init(gpa, std.testing.io, sz[0], sz[1]);
+            defer h.deinit();
+            uxSetLang(&h, en);
+            h.state.focus_layout = true;
+            try h.state.md.appendToolStartWithTarget(gpa, "call-long-1", "bash", long_cmd.items);
+            for ([_][]const u8{ "call-long-1", "call-next-2" }) |cid| {
+                try h.state.unknown_calls.append(gpa, try gpa.dupe(u8, cid));
+            }
+            h.state.reconcile_review = .{ .index = 0, .note = try gpa.dupe(u8, "manual-audit-note") };
+            h.state.panel.openTab(.status);
+            try h.render();
+
+            try std.testing.expect(try h.screenHas("…"));
+            try std.testing.expect(try h.screenHas(if (en) "confirming" else "实际状态"));
+            try std.testing.expect(try h.screenHas(if (en) "rerunning" else "不会重试工具"));
+            try std.testing.expect(try h.screenHas("manual-audit-note"));
+            try std.testing.expect(try h.screenHas("call-next-2"));
+            try std.testing.expect(!h.state.reconcile_review.?.presented);
+
+            try press(&h, .{ .codepoint = vaxis.Key.enter });
+            try h.render();
+            try std.testing.expect(h.state.reconcile_review.?.confirming);
+            try std.testing.expect(h.state.reconcile_review.?.presented);
+            try std.testing.expect(try h.screenHas(if (en) "y to record" else "按 y 记录"));
+            try std.testing.expect(try h.screenHas("manual-audit-note"));
+        }
+    }
+
+    // When a cramped viewport clips the multi-row confirmation prompt, `presented` stays false so `y` cannot fire blindly.
+    var cramped = try Harness.init(gpa, std.testing.io, 22, 8);
+    defer cramped.deinit();
+    uxSetLang(&cramped, true);
+    cramped.state.focus_layout = true;
+    try cramped.state.md.appendToolStartWithTarget(gpa, "call-cramped", "bash", long_cmd.items);
+    try cramped.state.unknown_calls.append(gpa, try gpa.dupe(u8, "call-cramped"));
+    cramped.state.reconcile_review = .{ .index = 0, .confirming = true, .note = try gpa.dupe(u8, "") };
+    cramped.state.panel.openTab(.status);
+    try cramped.render();
+    try std.testing.expect(!(try cramped.screenHas("record")));
+    try std.testing.expect(!cramped.state.reconcile_review.?.presented);
+}
+
+test "friendly errors: every mapped name has a short status text and a sentence, in both languages" {
+    const names = [_][]const u8{
+        "ConnectionRefused", "UnknownHostName",    "ConnectionTimedOut", "ConnectionResetByPeer", "BrokenPipe",
+        "EndOfStream",       "HttpBodyReadFailed", "Unauthorized",       "HttpRateLimited",       "HttpServerError",
+        "InvalidSseJson",    "SseFrameTooLarge",
+    };
+    for ([_]theme.Language{ .en, .zh }) |lang| {
+        for (names) |name| {
+            const f = theme.friendlyError(lang, name) orelse return error.UnmappedError;
+            try std.testing.expect(f.short.len > 0 and theme.utf8DisplayWidth(f.short) <= 30);
+            try std.testing.expect(f.long.len > 0);
+            // Neither text may be the raw identifier.
+            try std.testing.expect(std.mem.indexOf(u8, f.short, name) == null and std.mem.indexOf(u8, f.long, name) == null);
+        }
+        const status = theme.friendlyError(lang, "HttpUnexpectedStatus (422): invalid model parameters").?;
+        try std.testing.expectEqual(@as(usize, 0), status.long.len);
+        try std.testing.expect(theme.friendlyError(lang, "context overflow") == null);
     }
 }

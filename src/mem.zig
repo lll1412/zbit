@@ -326,32 +326,115 @@ pub const CountingAllocator = struct {
     }
 };
 
+pub const TracePriority = enum {
+    critical,
+    ui,
+};
+
+pub const TracePopped = struct {
+    /// `borrowed_in_cb`: aliases caller's `inline_out` when `overflow_owned == null`,
+    /// or `overflow_owned` until `deinit()` is called.
+    slice: []const u8,
+    /// `owned_transfer`: non-null only for oversized (> 4096B) lines; caller must call `deinit()`.
+    overflow_owned: ?[]u8 = null,
+
+    pub fn deinit(self: *TracePopped) void {
+        if (self.overflow_owned) |buf| {
+            std.heap.page_allocator.free(buf);
+            self.overflow_owned = null;
+        }
+        self.slice = &.{};
+    }
+};
+
+const TRACE_QUEUE_CAP: usize = 256;
+const TRACE_SLOT_BYTES: usize = 4096;
+const TRACE_OVERFLOW_MAX_SLOTS: usize = 16;
+const TRACE_OVERFLOW_MAX_BYTES: usize = 2 * 1024 * 1024;
+
 var g_trace_enabled: std.atomic.Value(bool) = .init(false);
-var g_trace_mutex: std.Io.Mutex = .init;
+var g_trace_dropped_ui: std.atomic.Value(u64) = .init(0);
+var g_trace_dropped_critical: std.atomic.Value(u64) = .init(0);
+var g_trace_wake: std.Io.Event = .unset;
+
+var g_trace_queue_mutex: std.Io.Mutex = .init;
+var g_trace_inline: [TRACE_QUEUE_CAP][TRACE_SLOT_BYTES]u8 = undefined;
+var g_trace_lens: [TRACE_QUEUE_CAP]usize = @splat(0);
+var g_trace_overflows: [TRACE_QUEUE_CAP]?[]u8 = @splat(null);
+var g_trace_head: usize = 0;
+var g_trace_tail: usize = 0;
+var g_trace_count: usize = 0;
+var g_trace_overflow_count: usize = 0;
+var g_trace_overflow_bytes: usize = 0;
+
+var g_trace_file_mutex: std.Io.Mutex = .init;
 var g_trace_file: ?std.Io.File = null;
 var g_trace_pos: u64 = 0;
 
-/// 启用可选 L1 体验追踪（仅当环境变量 `ZBIT_TRACE_FILE` 存在且非空时生效，默认 0 开销）。
-pub fn initTraceFromEnv(io: std.Io, env_map: *const std.process.Environ.Map) void {
-    const raw_path = env_map.get("ZBIT_TRACE_FILE") orelse return;
-    if (raw_path.len == 0) return;
-    g_trace_mutex.lockUncancelable(io);
-    defer g_trace_mutex.unlock(io);
-    if (g_trace_file != null) return;
+fn recordTraceDrop(priority: TracePriority) void {
+    switch (priority) {
+        .ui => _ = g_trace_dropped_ui.fetchAdd(1, .monotonic),
+        .critical => _ = g_trace_dropped_critical.fetchAdd(1, .monotonic),
+    }
+}
+
+/// 打开指定路径追踪文件并启用非阻塞 RAM 队列（幂等：已打开时返回 `false`）。
+/// `raw_path` 为 `borrowed_in_cb`（仅在调用期间使用）。
+pub fn initTraceFile(io: std.Io, raw_path: []const u8, permissions: std.Io.File.Permissions) bool {
+    if (raw_path.len == 0) return false;
+    g_trace_file_mutex.lockUncancelable(io);
+    defer g_trace_file_mutex.unlock(io);
+    if (g_trace_file != null) return false;
     if (std.fs.path.dirname(raw_path)) |parent| {
         std.Io.Dir.cwd().createDirPath(io, parent) catch {};
     }
-    const f = std.Io.Dir.cwd().createFile(io, raw_path, .{ .truncate = false }) catch return;
+    const f = std.Io.Dir.cwd().createFile(io, raw_path, .{
+        .truncate = false,
+        .permissions = permissions,
+    }) catch return false;
     const end_pos = f.length(io) catch 0;
     g_trace_file = f;
     g_trace_pos = end_pos;
+    g_trace_dropped_ui.store(0, .release);
+    g_trace_dropped_critical.store(0, .release);
     g_trace_enabled.store(true, .release);
+    return true;
 }
 
+/// 启用可选 L1 体验追踪（仅当环境变量 `ZBIT_TRACE_FILE` 存在且非空时生效，默认 0 开销）。
+/// `env_map` 为 `borrowed_in_cb`（仅在调用期间读取）。
+pub fn initTraceFromEnv(io: std.Io, env_map: *const std.process.Environ.Map) void {
+    const raw_path = env_map.get("ZBIT_TRACE_FILE") orelse return;
+    _ = initTraceFile(io, raw_path, .default_file);
+}
+
+/// 排空有界队列并关闭追踪文件（先停止接收新事件，再做有界 flush 保证测试与退出不丢关键记录）。
 pub fn deinitTrace(io: std.Io) void {
-    g_trace_mutex.lockUncancelable(io);
-    defer g_trace_mutex.unlock(io);
     g_trace_enabled.store(false, .release);
+    _ = flushTrace(io);
+
+    // Clear any residual overflow allocations if flush couldn't write (e.g. null file).
+    g_trace_queue_mutex.lockUncancelable(io);
+    while (g_trace_count > 0) {
+        const idx = g_trace_head;
+        if (g_trace_overflows[idx]) |ov| {
+            std.heap.page_allocator.free(ov);
+            g_trace_overflows[idx] = null;
+            g_trace_overflow_count -|= 1;
+            g_trace_overflow_bytes -|= ov.len;
+        }
+        g_trace_lens[idx] = 0;
+        g_trace_head = (idx + 1) % TRACE_QUEUE_CAP;
+        g_trace_count -= 1;
+    }
+    g_trace_head = 0;
+    g_trace_tail = 0;
+    g_trace_overflow_count = 0;
+    g_trace_overflow_bytes = 0;
+    g_trace_queue_mutex.unlock(io);
+
+    g_trace_file_mutex.lockUncancelable(io);
+    defer g_trace_file_mutex.unlock(io);
     if (g_trace_file) |f| {
         f.close(io);
         g_trace_file = null;
@@ -363,29 +446,170 @@ pub inline fn isTraceEnabled() bool {
     return g_trace_enabled.load(.acquire);
 }
 
+pub fn traceDroppedUiCount() u64 {
+    return g_trace_dropped_ui.load(.acquire);
+}
+
+pub fn traceDroppedCriticalCount() u64 {
+    return g_trace_dropped_critical.load(.acquire);
+}
+
+pub fn traceDroppedCount() u64 {
+    return traceDroppedUiCount() +% traceDroppedCriticalCount();
+}
+
+pub fn traceQueueLen(io: std.Io) usize {
+    g_trace_queue_mutex.lockUncancelable(io);
+    defer g_trace_queue_mutex.unlock(io);
+    return g_trace_count;
+}
+
+pub fn resetTraceWake() void {
+    g_trace_wake.reset();
+}
+
+pub fn wakeTraceWriter(io: std.Io) void {
+    g_trace_wake.set(io);
+}
+
+pub fn waitTraceWake(io: std.Io, timeout_ms: u32) void {
+    g_trace_wake.waitTimeout(io, .{
+        .duration = .{ .raw = .fromMilliseconds(@intCast(timeout_ms)), .clock = .awake },
+    }) catch {};
+}
+
 pub fn traceNowMs(io: std.Io) i64 {
     return @intCast(@divTrunc(std.Io.Timestamp.now(io, .real).nanoseconds, std.time.ns_per_ms));
 }
 
-/// 向 `ZBIT_TRACE_FILE` 追加一行完整 JSON（调用方保证为单行 JSON，末尾无需换行）。
-pub fn writeTraceJsonLine(io: std.Io, json_line: []const u8) void {
+/// 非阻塞写入有界 RAM 队列（互斥锁内绝不执行任何磁盘系统调用）。
+/// `json_line` 为 `copied_by_callee`：内容会被复制到固定槽位或内部溢出缓冲，调用方返回后可立即复用或释放。
+/// 队列满时立即丢弃并递增对应优先级原子计数。
+pub fn tryEmitTraceJsonLine(io: std.Io, priority: TracePriority, json_line: []const u8) void {
     if (!isTraceEnabled()) return;
     if (json_line.len == 0) return;
-    g_trace_mutex.lockUncancelable(io);
-    defer g_trace_mutex.unlock(io);
-    const f = g_trace_file orelse return;
-    var buf: [4096]u8 = undefined;
-    if (json_line.len + 1 <= buf.len) {
-        @memcpy(buf[0..json_line.len], json_line);
-        buf[json_line.len] = '\n';
-        f.writePositionalAll(io, buf[0 .. json_line.len + 1], g_trace_pos) catch return;
-        g_trace_pos += json_line.len + 1;
-        return;
+
+    var enqueued = false;
+    {
+        g_trace_queue_mutex.lockUncancelable(io);
+        defer g_trace_queue_mutex.unlock(io);
+
+        if (g_trace_count >= TRACE_QUEUE_CAP) {
+            recordTraceDrop(priority);
+            return;
+        }
+
+        const idx = g_trace_tail;
+        if (json_line.len <= TRACE_SLOT_BYTES) {
+            @memcpy(g_trace_inline[idx][0..json_line.len], json_line);
+            g_trace_lens[idx] = json_line.len;
+            g_trace_overflows[idx] = null;
+        } else {
+            if (g_trace_overflow_count >= TRACE_OVERFLOW_MAX_SLOTS or
+                g_trace_overflow_bytes + json_line.len > TRACE_OVERFLOW_MAX_BYTES)
+            {
+                recordTraceDrop(priority);
+                return;
+            }
+            const ov = std.heap.page_allocator.alloc(u8, json_line.len) catch {
+                recordTraceDrop(priority);
+                return;
+            };
+            @memcpy(ov, json_line);
+            g_trace_lens[idx] = json_line.len;
+            g_trace_overflows[idx] = ov;
+            g_trace_overflow_count += 1;
+            g_trace_overflow_bytes += json_line.len;
+        }
+        g_trace_tail = (idx + 1) % TRACE_QUEUE_CAP;
+        g_trace_count += 1;
+        enqueued = true;
     }
-    f.writePositionalAll(io, json_line, g_trace_pos) catch return;
-    g_trace_pos += json_line.len;
-    f.writePositionalAll(io, "\n", g_trace_pos) catch return;
-    g_trace_pos += 1;
+    if (enqueued) g_trace_wake.set(io);
+}
+
+/// 兼容入口：以 `.critical` 优先级非阻塞入队一行完整 JSON（末尾无需换行；`json_line` 为 `copied_by_callee`）。
+pub fn writeTraceJsonLine(io: std.Io, json_line: []const u8) void {
+    tryEmitTraceJsonLine(io, .critical, json_line);
+}
+
+/// 从 RAM 队列弹出一条待写记录（零磁盘 I/O）。
+/// `inline_out` 为 `borrowed_in_cb`（当行长 <= 4096 字节时写入调用方缓冲）；
+/// 返回 `TracePopped` 中 `slice` 为 `borrowed_in_cb`（指向 `inline_out` 或 `overflow_owned`），
+/// `overflow_owned` 为 `owned_transfer`（非空时调用方须调用 `deinit()` 释放）。
+pub fn popTraceLine(io: std.Io, inline_out: *[TRACE_SLOT_BYTES]u8) ?TracePopped {
+    g_trace_queue_mutex.lockUncancelable(io);
+    defer g_trace_queue_mutex.unlock(io);
+    if (g_trace_count == 0) return null;
+
+    const idx = g_trace_head;
+    const len = g_trace_lens[idx];
+    const ov = g_trace_overflows[idx];
+    g_trace_overflows[idx] = null;
+    g_trace_lens[idx] = 0;
+    g_trace_head = (idx + 1) % TRACE_QUEUE_CAP;
+    g_trace_count -= 1;
+
+    if (ov) |buf| {
+        g_trace_overflow_count -|= 1;
+        g_trace_overflow_bytes -|= buf.len;
+        return .{ .slice = buf, .overflow_owned = buf };
+    }
+    @memcpy(inline_out[0..len], g_trace_inline[idx][0..len]);
+    return .{ .slice = inline_out[0..len], .overflow_owned = null };
+}
+
+/// 将一批 JSON 行写入追踪文件（由后台写盘协程或 `flushTrace` 调用，绝不在入队热路径执行）。
+/// `lines` 及其元素均为 `borrowed_in_cb`（仅在写盘期间只读借用）。
+pub fn writeTraceBatchToFile(io: std.Io, lines: []const []const u8) void {
+    if (lines.len == 0) return;
+    g_trace_file_mutex.lockUncancelable(io);
+    defer g_trace_file_mutex.unlock(io);
+    const f = g_trace_file orelse return;
+
+    var stack_buf: [8192]u8 = undefined;
+    var used: usize = 0;
+    for (lines) |line| {
+        if (line.len == 0) continue;
+        if (line.len + 1 <= stack_buf.len) {
+            if (used + line.len + 1 > stack_buf.len) {
+                f.writePositionalAll(io, stack_buf[0..used], g_trace_pos) catch return;
+                g_trace_pos += used;
+                used = 0;
+            }
+            @memcpy(stack_buf[used .. used + line.len], line);
+            stack_buf[used + line.len] = '\n';
+            used += line.len + 1;
+        } else {
+            if (used > 0) {
+                f.writePositionalAll(io, stack_buf[0..used], g_trace_pos) catch return;
+                g_trace_pos += used;
+                used = 0;
+            }
+            f.writePositionalAll(io, line, g_trace_pos) catch return;
+            g_trace_pos += line.len;
+            f.writePositionalAll(io, "\n", g_trace_pos) catch return;
+            g_trace_pos += 1;
+        }
+    }
+    if (used > 0) {
+        f.writePositionalAll(io, stack_buf[0..used], g_trace_pos) catch return;
+        g_trace_pos += used;
+    }
+}
+
+/// 有界排空当前 RAM 队列到追踪文件（最多处理 `TRACE_QUEUE_CAP` 条记录，返回写入条数）。
+pub fn flushTrace(io: std.Io) usize {
+    var total: usize = 0;
+    var inline_buf: [TRACE_SLOT_BYTES]u8 = undefined;
+    while (total < TRACE_QUEUE_CAP) {
+        var popped = popTraceLine(io, &inline_buf) orelse break;
+        defer popped.deinit();
+        const one = [_][]const u8{popped.slice};
+        writeTraceBatchToFile(io, &one);
+        total += 1;
+    }
+    return total;
 }
 
 // ════════════════ § 2 内部辅助与测试 ════════════════
@@ -489,4 +713,58 @@ test "L1 trace writes JSONL only when enabled via ZBIT_TRACE_FILE" {
     const got = try std.Io.Dir.cwd().readFileAlloc(io, trace_path, std.testing.allocator, .limited(4096));
     defer std.testing.allocator.free(got);
     try std.testing.expectEqualStrings("{\"type\":\"hello\",\"ok\":true}\n", got);
+}
+
+test "L1 trace bounded RAM queue drops overflow counts cleanly and flushes oversized L0 lines" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [256]u8 = undefined;
+    const trace_path = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}/queue_trace.jsonl", .{tmp.sub_path});
+
+    try std.testing.expect(initTraceFile(io, trace_path, .fromMode(0o600)));
+    defer deinitTrace(io);
+
+    // 1. Oversized line (> 4096 bytes) uses bounded overflow fallback and flushes intact
+    var big_buf: [6000]u8 = undefined;
+    @memcpy(big_buf[0..8], "{\"big\":\"");
+    @memset(big_buf[8 .. big_buf.len - 2], 'x');
+    @memcpy(big_buf[big_buf.len - 2 ..], "\"}");
+    tryEmitTraceJsonLine(io, .critical, &big_buf);
+    try std.testing.expectEqual(@as(usize, 1), traceQueueLen(io));
+
+    // 2. Fill remaining 255 slots
+    for (0..255) |i| {
+        var sbuf: [64]u8 = undefined;
+        const line = try std.fmt.bufPrint(&sbuf, "{{\"seq\":{d}}}", .{i});
+        tryEmitTraceJsonLine(io, .critical, line);
+    }
+    try std.testing.expectEqual(@as(usize, 256), traceQueueLen(io));
+    try std.testing.expectEqual(@as(u64, 0), traceDroppedCount());
+
+    // 3. Queue full: .ui and .critical drops increment separate atomic counters
+    tryEmitTraceJsonLine(io, .ui, "{\"type\":\"ui_action\",\"action\":\"slow_frame\"}");
+    tryEmitTraceJsonLine(io, .ui, "{\"type\":\"ui_action\",\"action\":\"resize\"}");
+    tryEmitTraceJsonLine(io, .critical, "{\"type\":\"process_exit\"}");
+    try std.testing.expectEqual(@as(u64, 2), traceDroppedUiCount());
+    try std.testing.expectEqual(@as(u64, 1), traceDroppedCriticalCount());
+    try std.testing.expectEqual(@as(u64, 3), traceDroppedCount());
+
+    // 4. Pop one entry and verify a new slot opens
+    var pop_buf: [TRACE_SLOT_BYTES]u8 = undefined;
+    var first = popTraceLine(io, &pop_buf).?;
+    defer first.deinit();
+    try std.testing.expectEqualStrings(&big_buf, first.slice);
+    try std.testing.expect(first.overflow_owned != null);
+    try std.testing.expectEqual(@as(usize, 255), traceQueueLen(io));
+
+    tryEmitTraceJsonLine(io, .critical, "{\"type\":\"tail\"}");
+    try std.testing.expectEqual(@as(usize, 256), traceQueueLen(io));
+
+    deinitTrace(io);
+
+    const got = try std.Io.Dir.cwd().readFileAlloc(io, trace_path, std.testing.allocator, .limited(64 * 1024));
+    defer std.testing.allocator.free(got);
+    try std.testing.expect(std.mem.indexOf(u8, got, "{\"seq\":0}\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, got, "{\"type\":\"tail\"}\n") != null);
 }

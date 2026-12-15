@@ -1,0 +1,40 @@
+ ◈ zbit / workspace                                                                                      Ctrl+B Sidebar
+
+        ┃  你好，请总结 README 👨‍👩‍👧‍👦 and
+        ┃  https://example.com/a/very/long/path/that/never/breaks/anywhere.html
+
+           ▌ 概览 Overview
+           zbit 是一个 高性能 的 coding agent，支持 flock 与 emoji 🚀🔥 混排；URL: https://raw.githubusercontent
+           .com/lll1412/zbit/main/install.sh
+
+         名称       │ Name       │ 说明
+         ───────────┼────────────┼────────────
+         内存
+                   ╭────────────────────────────────────────────────────────────────────────────────╮
+        ╭─ zig ──  │   Settings                                                               3/19  │  1 line ─╮
+        │ 1 │ con  │   Models and context ────────────────────────────────────────────────────────  │          │
+        ╰────────  │   Model             qwen-35b                                                 › │  ────────╯
+                   │   Reasoning         Max                                                   ‹  › │
+                   │ ▸ Providers         default                                                  › │
+                   │   Compress context  Automatic                                             ‹  › │
+                   │   Appearance and motion ─────────────────────────────────────────────────────  │
+                   │   Theme             System                                                ‹  › │
+                   │   Timeline          Compact                                               ‹  › │
+                   │   Motion            On                                                    ‹  › │
+                   │   Smooth output     On                                                    ‹  › │
+                   │   Code line numbers On                                                    ‹  › │
+                   │   Cursor shape      Beam                                                  ‹  › │
+                   │ Enter Manage                                                         Esc Close │
+                   ╰────────────────────────────────────────────────────────────────────────────────╯
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ Message zbit…                                                                                    @ Files  / Commands
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Ask  · qwen-35b · Max                                                         »      — tok/s   ○ —              ↺ —

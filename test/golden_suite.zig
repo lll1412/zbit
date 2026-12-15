@@ -646,3 +646,123 @@ test "Negative Control: SSE 1-byte allocation canary catches violation via Count
     try std.testing.expectEqual(@as(usize, 1), counting.alloc_calls);
     try std.testing.expectEqual(@as(usize, 1), counting.bytes_allocated);
 }
+
+test "Golden v1/v2: legacy WAL replay compatibility (v1/v2 without host_op_id + v2 BlobStore 9.5KB tool_calls_ref + selective reconcile)" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "sessions/blobs");
+    const sdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "sessions" });
+    defer gpa.free(sdir);
+    const bdir = try std.fs.path.join(gpa, &.{ sdir, "blobs" });
+    defer gpa.free(bdir);
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, ".", .{});
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    // Part A: Replay versioned golden v1 fixture (test/golden/v1/torn_tail.wal) through Session.resumeFromLog
+    const v1_bytes = try readFixture(io, gpa, "test/golden/v1/torn_tail.wal");
+    defer gpa.free(v1_bytes);
+    const v1_path = try std.fs.path.join(gpa, &.{ sdir, "golden_v1.wal" });
+    defer gpa.free(v1_path);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = v1_path, .data = v1_bytes });
+
+    {
+        const s_v1 = try agent.Session.resumeFromLog(&allocs, io, v1_path, &ext, &reg);
+        defer s_v1.deinit();
+        try std.testing.expectEqual(store.WalHealth.recovered_torn_tail, s_v1.wal_health);
+        try std.testing.expect(s_v1.hasUnknownCalls());
+        try std.testing.expectEqual(@as(usize, 1), s_v1.unknownCalls().len);
+        try std.testing.expectEqualStrings("call_golden_1", s_v1.unknownCalls()[0]);
+
+        const ops_json = try s_v1.exportUnknownOpsJson(gpa);
+        defer gpa.free(ops_json);
+        try std.testing.expect(std.mem.indexOf(u8, ops_json, "\"host_op_id\":\"00000000000000000000000000000000\"") != null);
+
+        try std.testing.expect(try s_v1.reconcileUnknownCall("call_golden_1", "legacy v1 reconciled"));
+        try std.testing.expect(!s_v1.hasUnknownCalls());
+    }
+    {
+        const s_v1_again = try agent.Session.resumeFromLog(&allocs, io, v1_path, &ext, &reg);
+        defer s_v1_again.deinit();
+        try std.testing.expectEqual(store.WalHealth.healthy, s_v1_again.wal_health);
+        try std.testing.expect(!s_v1_again.hasUnknownCalls());
+    }
+
+    // Part B: Mixed v1 + v2 legacy (zero host_op_id, inline tool_calls_json) + v2 BlobStore 9.5KB tool_calls_ref + v2 host_op_id ops
+    const mixed_path = try std.fs.path.join(gpa, &.{ sdir, "golden_v1_v2_mixed.wal" });
+    defer gpa.free(mixed_path);
+    var blobs = store.BlobStore.init(bdir);
+
+    const big_pad = try gpa.alloc(u8, 9500);
+    defer gpa.free(big_pad);
+    @memset(big_pad, 'g');
+    const big_tc_json = try gpa.print(
+        "[{{\"id\":\"call_v2_big\",\"type\":\"function\",\"function\":{{\"name\":\"read\",\"arguments\":\"{{\\\"path\\\":\\\"{s}\\\"}}\"}}}}]",
+        .{big_pad},
+    );
+    defer gpa.free(big_tc_json);
+    var tc_ref = try store.storeJsonPayloadWithRef(io, gpa, &blobs, big_tc_json, store.default_inline_payload_cap);
+    defer tc_ref.deinit(gpa);
+    var tc_ref_w: std.Io.Writer.Allocating = .init(gpa);
+    defer tc_ref_w.deinit();
+    try store.writePayloadRefJson(&tc_ref_w.writer, &tc_ref);
+    const v2_asst_payload = try gpa.print("{{\"content\":\"\",\"tool_calls_ref\":{s}}}", .{tc_ref_w.written()});
+    defer gpa.free(v2_asst_payload);
+
+    const op_a = "11111111111111111111111111111111".*;
+    const op_b = "22222222222222222222222222222222".*;
+    {
+        var w = try store.WalWriter.openExclusive(io, mixed_path);
+        defer w.deinit(io);
+        _ = try w.appendBatchFsync(io, gpa, &.{
+            // v1 legacy records (zero host_op_id, inline tool_calls_json)
+            .{ .schema_ver = 1, .seq = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"v1_turn\"}" },
+            .{ .schema_ver = 1, .seq = 0, .kind = .step_assistant, .turn_id = 1, .step_idx = 0, .payload_json = "{\"content\":\"\",\"tool_calls_json\":\"[{\\\"id\\\":\\\"call_v1_inline\\\",\\\"type\\\":\\\"function\\\",\\\"function\\\":{\\\"name\\\":\\\"read\\\",\\\"arguments\\\":\\\"{\\\\\\\"path\\\\\\\":\\\\\\\"README.md\\\\\\\"}\\\"}}]\"}" },
+            .{ .schema_ver = 1, .seq = 0, .kind = .tool_committed, .turn_id = 1, .step_idx = 0, .call_id = "call_v1_inline", .payload_json = "{\"read_only\":true,\"name\":\"read\",\"is_error\":false,\"content\":\"ok\"}" },
+            .{ .schema_ver = 1, .seq = 0, .kind = .turn_end, .turn_id = 1, .payload_json = "{\"status\":\"completed\"}" },
+            // v2 legacy record (zero host_op_id) + 9.5KB BlobStore tool_calls_ref
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_accepted, .turn_id = 2, .payload_json = "{\"prompt\":\"v2_turn\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .step_assistant, .turn_id = 2, .step_idx = 0, .payload_json = v2_asst_payload },
+            .{ .schema_ver = 2, .seq = 0, .kind = .tool_committed, .turn_id = 2, .step_idx = 0, .call_id = "call_v2_big", .payload_json = "{\"read_only\":true,\"name\":\"read\",\"is_error\":false,\"content\":\"ok\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .tool_dispatched, .turn_id = 2, .step_idx = 1, .call_id = "call_v2_legacy_unk", .payload_json = "{\"tool\":\"write\"}" },
+            // v2 host_op_id-tagged reused call_ids
+            .{ .schema_ver = 2, .seq = 0, .kind = .tool_dispatched, .turn_id = 2, .step_idx = 2, .call_id = "call_reused_g", .host_op_id = op_a, .payload_json = "{}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .tool_dispatched, .turn_id = 2, .step_idx = 3, .call_id = "call_reused_g", .host_op_id = op_b, .payload_json = "{}" },
+        });
+    }
+
+    {
+        const s_mix = try agent.Session.resumeFromLog(&allocs, io, mixed_path, &ext, &reg);
+        defer s_mix.deinit();
+        try std.testing.expectEqual(store.WalHealth.healthy, s_mix.wal_health);
+
+        // Verify both inline v1 tool_calls_json and >9.5KB BlobStore-backed v2 tool_calls_json hydrated cleanly
+        var saw_v1_inline = false;
+        var saw_v2_big = false;
+        for (s_mix.history.items) |entry| {
+            if (entry.kind == .assistant) {
+                if (std.mem.indexOf(u8, entry.tool_calls_json, "call_v1_inline") != null) saw_v1_inline = true;
+                if (std.mem.indexOf(u8, entry.tool_calls_json, big_pad) != null) saw_v2_big = true;
+            }
+        }
+        try std.testing.expect(saw_v1_inline);
+        try std.testing.expect(saw_v2_big);
+        const tx_json = try s_mix.exportTranscriptMessagesJson(gpa);
+        defer gpa.free(tx_json);
+        try std.testing.expect(std.mem.indexOf(u8, tx_json, "\"name\":\"read\"") != null);
+
+        // Legacy v2 unambiguous call_id reconciles by call_id; reused v2 call_id requires host_op_id
+        try std.testing.expect(try s_mix.reconcileUnknownCall("call_v2_legacy_unk", "legacy v2 reconciled"));
+        try std.testing.expectError(error.AmbiguousReconciliation, s_mix.reconcileUnknownCall("call_reused_g", "ambig"));
+        try std.testing.expect(try s_mix.reconcileUnknownCallWithOpId(op_a, "call_reused_g", "op_a ok"));
+        try std.testing.expect(s_mix.hasUnknownCalls());
+        try std.testing.expect(try s_mix.reconcileUnknownCallWithOpId(op_b, "call_reused_g", "op_b ok"));
+        try std.testing.expect(!s_mix.hasUnknownCalls());
+    }
+}

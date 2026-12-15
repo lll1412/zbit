@@ -31,6 +31,11 @@ const parseCanonicalPermStr = state_mod.parseCanonicalPermStr;
 const flushStreamPacer = state_mod.flushStreamPacer;
 const updateLiveStreamTps = state_mod.updateLiveStreamTps;
 
+pub const InterruptScope = enum {
+    current_turn,
+    whole_tree,
+};
+
 pub const welcome_sessions_limit: usize = 6;
 pub const resume_sessions_page_limit: usize = 25;
 pub const transcript_older_page_turns: usize = 30;
@@ -403,12 +408,50 @@ pub fn sendTurnInjectRpc(l0: std.mem.Allocator, client: *serve.Client, state: *T
     state.setNotice(if (std.mem.eql(u8, mode, "steer")) "steer injected" else "follow-up injected");
 }
 
+/// `call_id` and `note` are borrowed_in_cb to serialize `outcome/reconcile`.
 pub fn sendOutcomeReconcileRpc(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState, call_id: []const u8, note: []const u8) !void {
+    return sendOutcomeReconcileOpRpc(l0, client, state, call_id, null, null, note);
+}
+
+/// `call_id_opt`, `host_op_id_opt`, `session_id_opt`, and `note` are borrowed_in_cb to serialize `outcome/reconcile`.
+pub fn sendOutcomeReconcileOpRpc(
+    l0: std.mem.Allocator,
+    client: *serve.Client,
+    state: *TuiAppState,
+    call_id_opt: ?[]const u8,
+    host_op_id_opt: ?[]const u8,
+    session_id_opt: ?[]const u8,
+    note: []const u8,
+) !void {
     var w: std.Io.Writer.Allocating = .init(l0);
     defer w.deinit();
-    try w.writer.writeAll("{\"call_id\":");
-    try std.json.Stringify.encodeJsonString(call_id, .{}, &w.writer);
-    try w.writer.writeAll(",\"note\":");
+    try w.writer.writeByte('{');
+    var has_field = false;
+    if (call_id_opt) |cid| {
+        if (cid.len > 0) {
+            try w.writer.writeAll("\"call_id\":");
+            try std.json.Stringify.encodeJsonString(cid, .{}, &w.writer);
+            has_field = true;
+        }
+    }
+    if (host_op_id_opt) |hop| {
+        if (hop.len > 0) {
+            if (has_field) try w.writer.writeByte(',');
+            try w.writer.writeAll("\"host_op_id\":");
+            try std.json.Stringify.encodeJsonString(hop, .{}, &w.writer);
+            has_field = true;
+        }
+    }
+    if (session_id_opt) |sid| {
+        if (sid.len > 0) {
+            if (has_field) try w.writer.writeByte(',');
+            try w.writer.writeAll("\"session_id\":");
+            try std.json.Stringify.encodeJsonString(sid, .{}, &w.writer);
+            has_field = true;
+        }
+    }
+    if (has_field) try w.writer.writeByte(',');
+    try w.writer.writeAll("\"note\":");
     try std.json.Stringify.encodeJsonString(note, .{}, &w.writer);
     try w.writer.writeByte('}');
     state.req_outcome_reconcile = try client.request("outcome/reconcile", w.written());
@@ -631,20 +674,35 @@ fn requestChildMessagesReconcile(l0: std.mem.Allocator, client: *serve.Client, s
     }
 }
 
-/// `session_id_opt` is borrowed_in_cb to serialize the optional target ID.
-pub fn sendTurnInterruptRpc(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState, session_id_opt: ?[]const u8) !void {
+/// `session_id_opt` is borrowed_in_cb to serialize the optional target ID with `scope`.
+pub fn sendTurnInterruptScopedRpc(
+    l0: std.mem.Allocator,
+    client: *serve.Client,
+    state: *TuiAppState,
+    session_id_opt: ?[]const u8,
+    scope: InterruptScope,
+) !void {
+    var w: std.Io.Writer.Allocating = .init(l0);
+    defer w.deinit();
+    try w.writer.writeAll("{\"scope\":\"");
+    try w.writer.writeAll(@tagName(scope));
+    try w.writer.writeByte('"');
     if (session_id_opt) |sid| {
         if (sid.len > 0) {
-            var w: std.Io.Writer.Allocating = .init(l0);
-            defer w.deinit();
-            try w.writer.writeAll("{\"session_id\":");
+            try w.writer.writeAll(",\"session_id\":");
             try std.json.Stringify.encodeJsonString(sid, .{}, &w.writer);
             try w.writer.writeByte('}');
             state.req_child_interrupt = client.request("turn/interrupt", w.written()) catch null;
             return;
         }
     }
-    _ = client.request("turn/interrupt", "{}") catch {};
+    try w.writer.writeByte('}');
+    _ = client.request("turn/interrupt", w.written()) catch {};
+}
+
+/// `session_id_opt` is borrowed_in_cb to serialize the optional target ID.
+pub fn sendTurnInterruptRpc(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppState, session_id_opt: ?[]const u8) !void {
+    return sendTurnInterruptScopedRpc(l0, client, state, session_id_opt, .whole_tree);
 }
 
 pub fn sendJobsListRpc(client: *serve.Client, state: *TuiAppState) void {
@@ -842,7 +900,7 @@ fn updateConfigField(
                         state.setFeedback(if (state.panel.open) .routine else .message, comp.formatConfigNotice(&nb, "effort", state.activeEffortStr()));
                         try sendModelSelectRpc(l0, client, state, state.activeProvider(), state.activeModel(), state.activeEffortStr());
                     },
-                    .theme, .view, .shimmer, .language, .smooth_timeline, .code_line_numbers, .cursor_shape, .cursor_blink, .mouse, .notify, .exit_summary, .permission_mode, .running_queue_mode, .compaction_enabled, .sandbox_enforcement, .mcp_enabled => {
+                    .theme, .view, .shimmer, .language, .smooth_timeline, .code_line_numbers, .cursor_shape, .cursor_blink, .mouse, .notify, .exit_summary, .permission_mode, .running_queue_mode, .compaction_enabled, .sandbox_enforcement, .mcp_enabled, .trace_auto_enabled => {
                         const f = state.panel.field(fid);
                         var nb: [96]u8 = undefined;
                         state.setFeedback(if (state.panel.open) .routine else .message, comp.formatConfigNotice(&nb, f.key, f.value()));
@@ -1027,6 +1085,14 @@ pub fn applyConfigPayload(state: *TuiAppState, obj: std.json.ObjectMap) void {
         } else if (v == .string) {
             const norm = if (std.mem.eql(u8, v.string, "false") or std.mem.eql(u8, v.string, "off")) "false" else "true";
             setFieldOptionByStr(state.panel.fieldPtr(.compaction_enabled), norm);
+        }
+    }
+    if (obj.get("trace_auto_enabled")) |v| {
+        if (v == .bool) {
+            setFieldOptionByStr(state.panel.fieldPtr(.trace_auto_enabled), if (v.bool) "true" else "false");
+        } else if (v == .string) {
+            const norm = if (std.mem.eql(u8, v.string, "false") or std.mem.eql(u8, v.string, "off")) "false" else "true";
+            setFieldOptionByStr(state.panel.fieldPtr(.trace_auto_enabled), norm);
         }
     }
     if (obj.get("branch_generation")) |v| if (v == .integer and v.integer >= 0) {
@@ -1754,15 +1820,140 @@ pub fn applySessionMessagesPayload(l0: std.mem.Allocator, state: *TuiAppState, o
     updateTranscriptPaginationMeta(state, obj);
 }
 
-pub fn hydrateUnknownCallsFromArray(l0: std.mem.Allocator, state: *TuiAppState, obj: std.json.ObjectMap, key: []const u8) !void {
-    const uv = obj.get(key) orelse return;
-    if (uv != .array) return;
-    state.clearUnknownCalls(l0);
-    for (uv.array.items) |item| {
-        if (item == .string and item.string.len > 0) {
-            try state.unknown_calls.append(l0, try l0.dupe(u8, item.string));
+fn parseNonZeroHostOpId(raw: []const u8) ?[32]u8 {
+    if (raw.len != 32) return null;
+    var out: [32]u8 = undefined;
+    var all_zero = true;
+    for (raw, 0..) |c, i| {
+        const lower = std.ascii.toLower(c);
+        if (!std.ascii.isHex(lower)) return null;
+        if (lower != '0') all_zero = false;
+        out[i] = lower;
+    }
+    if (all_zero) return null;
+    return out;
+}
+
+fn countCallIdOccurrences(items: []const std.json.Value, target_cid: []const u8) usize {
+    if (target_cid.len == 0) return 0;
+    var count: usize = 0;
+    for (items) |item| {
+        if (item != .object) continue;
+        if (jsonStr(item.object, "call_id")) |cid| {
+            if (std.mem.eql(u8, cid, target_cid)) count += 1;
         }
     }
+    return count;
+}
+
+fn formatUnknownOpDisplayAlloc(
+    l0: std.mem.Allocator,
+    raw_cid: ?[]const u8,
+    hop_opt: ?[32]u8,
+    sid_opt: ?[]const u8,
+    ambiguous_cid: bool,
+) ![]u8 {
+    const cid = raw_cid orelse if (hop_opt) |hop| hop[0..] else "";
+    const has_sid = (sid_opt != null and sid_opt.?.len > 0);
+    if (!has_sid and !ambiguous_cid) {
+        return l0.dupe(u8, cid);
+    }
+    var w: std.Io.Writer.Allocating = .init(l0);
+    errdefer w.deinit();
+    try w.writer.writeAll(cid);
+    if (has_sid) {
+        try w.writer.print(" [{s}]", .{sid_opt.?});
+    }
+    if (hop_opt) |hop| {
+        if (raw_cid != null or has_sid) try w.writer.writeByte(' ');
+        try w.writer.writeAll(&hop);
+    }
+    return w.toOwnedSlice();
+}
+
+fn appendUnknownOpItem(l0: std.mem.Allocator, state: *TuiAppState, o: std.json.ObjectMap, ambiguous_cid: bool) !void {
+    const hop_opt = if (jsonStr(o, "host_op_id")) |raw| parseNonZeroHostOpId(raw) else null;
+    const raw_cid = jsonStr(o, "call_id");
+    if (raw_cid == null and hop_opt == null) return;
+    const sid_opt = jsonStr(o, "child_session_id") orelse jsonStr(o, "session_id");
+
+    try state.unknown_calls.ensureUnusedCapacity(l0, 1);
+    try state.unknown_ops.ensureUnusedCapacity(l0, 1);
+
+    const cid_for_list = try formatUnknownOpDisplayAlloc(l0, raw_cid, hop_opt, sid_opt, ambiguous_cid);
+    errdefer l0.free(cid_for_list);
+    const cid_for_op = try l0.dupe(u8, raw_cid orelse "");
+    errdefer l0.free(cid_for_op);
+    const sid_for_op: []u8 = if (sid_opt) |s| try l0.dupe(u8, s) else &.{};
+    errdefer if (sid_for_op.len > 0) l0.free(sid_for_op);
+
+    state.unknown_calls.appendAssumeCapacity(cid_for_list);
+    state.unknown_ops.appendAssumeCapacity(.{
+        .call_id = cid_for_op,
+        .host_op_id = hop_opt orelse @splat(0),
+        .has_host_op_id = (hop_opt != null),
+        .session_id = sid_for_op,
+        .has_session_id = (sid_for_op.len > 0),
+        .branch_generation = jsonU32(o, "branch_generation") orelse 0,
+        .turn_id = jsonU64(o, "turn_id") orelse 0,
+        .step_idx = jsonU32(o, "step_idx") orelse 0,
+    });
+}
+
+pub fn hydrateUnknownOpsFromPayload(
+    l0: std.mem.Allocator,
+    state: *TuiAppState,
+    obj: std.json.ObjectMap,
+    calls_key: []const u8,
+    ops_key: []const u8,
+) !void {
+    const ops_val = obj.get(ops_key);
+    const calls_val = obj.get(calls_key);
+    const has_ops_arr = (ops_val != null and ops_val.? == .array);
+    const has_calls_arr = (calls_val != null and calls_val.? == .array);
+    if (!has_ops_arr and !has_calls_arr) return;
+
+    state.clearUnknownCalls(l0);
+
+    if (has_ops_arr and ops_val.?.array.items.len > 0) {
+        const items = ops_val.?.array.items;
+        for (items) |item| {
+            if (item != .object) continue;
+            const ambig = if (jsonStr(item.object, "call_id")) |cid|
+                countCallIdOccurrences(items, cid) > 1
+            else
+                false;
+            try appendUnknownOpItem(l0, state, item.object, ambig);
+        }
+        return;
+    }
+
+    if (has_calls_arr) {
+        const items = calls_val.?.array.items;
+        for (items) |item| {
+            if (item == .string and item.string.len > 0) {
+                try state.unknown_calls.ensureUnusedCapacity(l0, 1);
+                try state.unknown_ops.ensureUnusedCapacity(l0, 1);
+                const cid_for_list = try l0.dupe(u8, item.string);
+                errdefer l0.free(cid_for_list);
+                const cid_for_op = try l0.dupe(u8, item.string);
+                errdefer l0.free(cid_for_op);
+                state.unknown_calls.appendAssumeCapacity(cid_for_list);
+                state.unknown_ops.appendAssumeCapacity(.{ .call_id = cid_for_op });
+            } else if (item == .object) {
+                const ambig = if (jsonStr(item.object, "call_id")) |cid|
+                    countCallIdOccurrences(items, cid) > 1
+                else
+                    false;
+                try appendUnknownOpItem(l0, state, item.object, ambig);
+            }
+        }
+    }
+}
+
+pub fn hydrateUnknownCallsFromArray(l0: std.mem.Allocator, state: *TuiAppState, obj: std.json.ObjectMap, key: []const u8) !void {
+    const ops_key = if (std.mem.eql(u8, key, "remaining_unknown_calls")) "remaining_unknown_ops" else "unknown_ops";
+    return hydrateUnknownOpsFromPayload(l0, state, obj, key, ops_key);
 }
 
 pub fn applySessionResumePayload(l0: std.mem.Allocator, state: *TuiAppState, client: *serve.Client, obj: std.json.ObjectMap) !void {
@@ -1947,6 +2138,44 @@ pub fn applySessionRewindPayload(l0: std.mem.Allocator, state: *TuiAppState, obj
     state.setNotice(nbuf[0..nw.end]);
 }
 
+fn hydrateAndEnqueueApproval(
+    l0: std.mem.Allocator,
+    state: *TuiAppState,
+    obj: std.json.ObjectMap,
+    aid: u64,
+) !PendingApproval {
+    const tname = jsonStr(obj, "tool_name") orelse "tool";
+    const args_sum = jsonStr(obj, "args_summary") orelse "";
+    const is_esc = jsonBool(obj, "is_escalation") orelse false;
+    const reason = jsonStr(obj, "reason") orelse "";
+    var ap = PendingApproval.init(aid, tname, args_sum, is_esc, reason);
+    ap.setArgsSha256(jsonStr(obj, "args_sha256"));
+    const ev_sid = jsonStr(obj, "session_id");
+    const ev_parent_sid = jsonStr(obj, "parent_session_id");
+    const ev_role = jsonStr(obj, "role");
+    const ev_gen = jsonU32(obj, "generation") orelse jsonU32(obj, "branch_generation");
+    const resolved_role: ?[]const u8 = ev_role orelse if (ev_sid) |sid| blk: {
+        if (state.findSubagent(sid)) |sub| break :blk sub.role;
+        break :blk null;
+    } else null;
+    ap.setAttribution(ev_sid, ev_parent_sid, resolved_role, ev_gen);
+
+    var preview_parsed: ?std.json.Parsed(std.json.Value) = null;
+    defer if (preview_parsed) |pp| pp.deinit();
+    const preview_val: ?std.json.Value = blk: {
+        if (obj.get("preview")) |pv| {
+            if (pv != .null) break :blk pv;
+        }
+        if (jsonStr(obj, "preview_json")) |pj| {
+            preview_parsed = std.json.parseFromSlice(std.json.Value, l0, pj, .{ .ignore_unknown_fields = true }) catch null;
+            if (preview_parsed) |pp| break :blk pp.value;
+        }
+        break :blk null;
+    };
+    try state.enqueueApproval(l0, ap, preview_val);
+    return ap;
+}
+
 pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve.Client, raw_json: []const u8) !void {
     const parsed = std.json.parseFromSlice(std.json.Value, l0, raw_json, .{ .ignore_unknown_fields = true }) catch return;
     defer parsed.deinit();
@@ -2127,7 +2356,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         state.req_session_compact = null;
                         state.setNotice(if (is_busy) busy_notice else msg);
                         if (!is_busy) {
-                            const err_line = try l0.print("\n[error] compact failed: {s}\n", .{msg});
+                            const err_line = try formatTranscriptErrorAlloc(l0, state.language(), "compact", msg, friendlyErrorLong(state.language(), msg));
                             defer l0.free(err_line);
                             try state.md.feedText(l0, err_line);
                             try state.md.flushPending(l0);
@@ -2173,7 +2402,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         }
                         state.setNotice(if (is_busy) busy_notice else msg);
                         if (!is_busy) {
-                            const err_line = try l0.print("\n[error] resume failed: {s}\n", .{msg});
+                            const err_line = try formatTranscriptErrorAlloc(l0, state.language(), "resume", msg, friendlyErrorLong(state.language(), msg));
                             defer l0.free(err_line);
                             try state.md.feedText(l0, err_line);
                             try state.md.flushPending(l0);
@@ -2197,7 +2426,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         state.active_turn_epoch = null;
                         state.shimmer_active.store(false, .release);
                         state.setNotice(msg);
-                        const err_line = try l0.print("\n[error] send failed: {s}\n", .{msg});
+                        const err_line = try formatTranscriptErrorAlloc(l0, state.language(), "send", msg, friendlyErrorLong(state.language(), msg));
                         defer l0.free(err_line);
                         try state.md.feedText(l0, err_line);
                         try state.md.flushPending(l0);
@@ -2350,6 +2579,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                     } else if (state.req_session_new != null and resp_id == state.req_session_new.?) {
                         state.req_session_new = null;
                         state.switching_session = false;
+                        state.session_start_ms = if (state.io_opt) |io| nowTuiMs(io) else 0;
                         if (jsonStr(robj, "session_id")) |sid| {
                             state.setRootSessionId(sid);
                         }
@@ -2551,15 +2781,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                                 if (item != .object) continue;
                                 const po = item.object;
                                 const aid: u64 = jsonU64(po, "approval_id") orelse continue;
-                                const tname = jsonStr(po, "tool_name") orelse "tool";
-                                var ap = PendingApproval.init(aid, tname, "", false, "");
-                                ap.setAttribution(
-                                    jsonStr(po, "session_id"),
-                                    jsonStr(po, "parent_session_id"),
-                                    jsonStr(po, "role"),
-                                    jsonU32(po, "generation") orelse jsonU32(po, "branch_generation"),
-                                );
-                                try state.enqueueApproval(l0, ap, null);
+                                _ = try hydrateAndEnqueueApproval(l0, state, po, aid);
                             }
                         };
                         is_bg_metadata = (state.pending_approval == null);
@@ -2783,20 +3005,10 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                 try flushStreamPacer(l0, state);
                 state.immediate_render_needed = true;
                 state.break_event_batch = true;
-                const aid: u64 = if (p.get("approval_id")) |av| if (av == .integer and av.integer >= 0) @intCast(av.integer) else 0 else 0;
-                const tname = if (p.get("tool_name")) |nv| if (nv == .string) nv.string else "tool" else "tool";
-                const args_sum = if (p.get("args_summary")) |sv| if (sv == .string) sv.string else "" else "";
-                const is_esc = if (p.get("is_escalation")) |ev| if (ev == .bool) ev.bool else false else false;
-                const reason = if (p.get("reason")) |rv| if (rv == .string) rv.string else "" else "";
-                var ap = PendingApproval.init(aid, tname, args_sum, is_esc, reason);
-                const resolved_role: ?[]const u8 = ev_role orelse if (ev_sid) |sid| blk: {
-                    if (state.findSubagent(sid)) |sub| break :blk sub.role;
-                    break :blk null;
-                } else null;
-                ap.setAttribution(ev_sid, ev_parent_sid, resolved_role, ev_gen);
-                try state.enqueueApproval(l0, ap, p.get("preview"));
+                const aid: u64 = jsonU64(p, "approval_id") orelse 0;
+                const ap = try hydrateAndEnqueueApproval(l0, state, p, aid);
                 state.chrome.requestNotify(.approval);
-                state.setFeedback(if (is_esc) .message else .routine, if (is_esc) "escalation required" else "approval required");
+                state.setFeedback(if (ap.is_escalation) .message else .routine, if (ap.is_escalation) "escalation required" else "approval required");
             } else if (std.mem.eql(u8, ev_type, "question_required")) {
                 try flushStreamPacer(l0, state);
                 state.immediate_render_needed = true;
@@ -3102,6 +3314,9 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                 state.chrome.requestNotify(if (ok) .turn_done else .turn_error);
                 if (!ok) {
                     state.queue_auto_paused = true;
+                    // Nothing resumes a paused queue, so hand current-epoch follow-ups back to the user (as Esc does)
+                    // instead of stranding them invisibly in an idle session.
+                    if (epoch_matches and !state.editing_queue) try returnQueuedFollowUps(l0, state);
                 }
                 if (outcome == .failed and epoch_matches and state.historyLen() > 0) {
                     state.clearRetry(l0);
@@ -3110,7 +3325,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                 if (!ok and err_msg.len > 0) {
                     const reason = attachmentMessage(state, err_msg);
                     state.setNotice(reason);
-                    const err_line = try state.language().print(l0, "\n[error] {s}\n", "\n[错误] {s}\n", .{reason});
+                    const err_line = try formatTranscriptErrorAlloc(l0, state.language(), null, reason, friendlyErrorLong(state.language(), err_msg));
                     defer l0.free(err_line);
                     try state.md.feedText(l0, err_line);
                     try state.md.flushPending(l0);
@@ -3130,6 +3345,70 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
             }
         }
     }
+}
+
+fn friendlyErrorLong(lang: theme.Language, raw: []const u8) ?[]const u8 {
+    if (@hasDecl(theme, "friendlyError")) {
+        if (theme.friendlyError(lang, raw)) |f| {
+            if (f.long.len > 0) return f.long;
+        }
+    }
+    return null;
+}
+
+/// Formats a transcript `[error]` / `[错误]` row (`owned_transfer` returned slice; string inputs are
+/// `borrowed_in_cb`). Keeps `raw` next to `[error]` so narrow 40-col wrapping never strands a bare
+/// Zig error identifier on a continuation row without `[error]`.
+pub fn formatTranscriptErrorAlloc(
+    l0: std.mem.Allocator,
+    lang: theme.Language,
+    action_opt: ?[]const u8,
+    raw: []const u8,
+    friendly_long_opt: ?[]const u8,
+) ![]u8 {
+    if (action_opt) |act| {
+        if (friendly_long_opt) |long| {
+            if (long.len > 0) return l0.print("\n[error] {s} failed ({s}): {s}\n", .{ act, raw, long });
+        }
+        return l0.print("\n[error] {s} failed: {s}\n", .{ act, raw });
+    }
+    if (friendly_long_opt) |long| {
+        if (long.len > 0) return lang.print(l0, "\n[error] {s} — {s}\n", "\n[错误] {s} — {s}\n", .{ raw, long });
+    }
+    return lang.print(l0, "\n[error] {s}\n", "\n[错误] {s}\n", .{raw});
+}
+
+/// Moves matching-epoch queued follow-ups into the composer draft. `owned_transfer`: drained texts are freed.
+fn returnQueuedFollowUps(l0: std.mem.Allocator, state: *TuiAppState) !void {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(l0);
+    var i: usize = 0;
+    var taken: usize = 0;
+    while (i < state.queue.items.items.len) {
+        const item = state.queue.items.items[i];
+        if (item.mode != .follow_up or (item.session_epoch != 0 and item.session_epoch != state.session_epoch)) {
+            i += 1;
+            continue;
+        }
+        const removed = state.queue.items.orderedRemove(i);
+        defer l0.free(removed.text);
+        if (taken > 0) try out.appendSlice(l0, "\n\n");
+        try out.appendSlice(l0, removed.text);
+        taken += 1;
+    }
+    state.queue.viewport.total_items = state.queue.items.items.len;
+    state.queue.viewport.ensureVisible(4);
+    if (state.queue.items.items.len == 0) state.queue.focused = false;
+    if (taken == 0) return;
+    state.command_origin.deinit(l0);
+    try comp.appendDraftBlock(&state.composer, l0, out.items);
+    state.cursor = state.composer.items.len;
+    state.history_idx = null;
+    state.unknown_slash_confirm_hash = 0;
+    state.slash_popup_dismissed = false;
+    state.slash_arg_dismissed = false;
+    state.at_popup_dismissed = false;
+    state.setNotice("turn failed · queued follow-ups returned to composer");
 }
 
 /// Reads the optional additive `tool_end` fields (`duration_ms`, `exit_code`, `output_total_lines`,
@@ -3191,16 +3470,20 @@ test "Wave 2a rpc: P0-03/P0-04 session_busy, epoch queue isolation, done(ok=fals
     try state.md.appendToolStartWithTarget(gpa, "c1", "bash", "ls");
     try state.pacer.enqueueText(gpa, "buffered text");
 
-    // P1-04 & P1-16: done(ok=false) finalizes running tool and pauses auto-dequeue
+    // P1-04 & P1-16: done(ok=false) finalizes running tool, pauses auto-dequeue, and returns only epoch-2 follow-ups to composer
     try handleRpcEvent(gpa, &state, &client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"done\",\"ok\":false,\"error\":\"boom\"}}");
     try std.testing.expect(!state.is_running);
     try std.testing.expect(state.queue_auto_paused);
-    try std.testing.expectEqual(@as(usize, 2), state.queue.items.items.len);
+    try std.testing.expectEqual(@as(usize, 1), state.queue.items.items.len);
+    try std.testing.expectEqualStrings("stale-epoch-1", state.queue.items.items[0].text);
+    try std.testing.expectEqualStrings("fresh-epoch-2", state.composer.items);
+    state.clearComposerDraft(gpa);
     for (state.md.lines.items) |ln| {
         try std.testing.expect(ln.kind != .tool_running);
     }
 
     // Resume auto-dequeue with ok=true -> pops only matching epoch 2 item, leaving stale epoch 1 item un-sent
+    try state.queue.enqueueWithEpoch(gpa, "fresh-epoch-2", .follow_up, 2);
     state.queue_auto_paused = false;
     state.is_running = true;
     state.active_turn_epoch = 2;
@@ -3285,4 +3568,36 @@ test "Wave 2a rpc: P1-01 tool_end path_gen, P1-12 has_more+reissue, P1-14 full m
     try handleRpcEvent(gpa, &state, &client, "{\"jsonrpc\":\"2.0\",\"id\":41,\"result\":{\"ok\":false,\"session_resolved\":false}}");
     try std.testing.expect(state.pending_approval != null);
     try std.testing.expectEqual(state_mod.ModalSubmitState.failed, state.pending_approval.?.submit_state);
+}
+
+test "new session resets elapsed time only on a matching successful reply" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const dev_null = try std.Io.Dir.openFileAbsolute(io, "/dev/null", .{ .mode = .write_only });
+    defer dev_null.close(io);
+    var client = serve.Client.connectFd(gpa, io, dev_null.handle);
+    var state = TuiAppState.init(false);
+    defer state.deinit(gpa);
+    state.io_opt = io;
+    state.session_start_ms = 1;
+    state.req_session_new = 81;
+    state.switching_session = true;
+
+    try handleRpcEvent(gpa, &state, &client, "{\"jsonrpc\":\"2.0\",\"id\":80,\"result\":{}}");
+    try std.testing.expect(state.session_start_ms == 1);
+    try std.testing.expect(state.req_session_new == 81);
+
+    try handleRpcEvent(gpa, &state, &client, "{\"jsonrpc\":\"2.0\",\"id\":81,\"error\":{\"code\":-32011,\"message\":\"busy\"}}");
+    try std.testing.expect(state.session_start_ms == 1);
+    try std.testing.expect(state.req_session_new == null);
+
+    state.req_session_new = 82;
+    state.switching_session = true;
+    const before = nowTuiMs(io);
+    try handleRpcEvent(gpa, &state, &client, "{\"jsonrpc\":\"2.0\",\"id\":82,\"result\":{\"branch_generation\":1}}");
+    const after = nowTuiMs(io);
+    try std.testing.expect(state.session_start_ms >= before);
+    try std.testing.expect(state.session_start_ms <= after);
+    try std.testing.expect(state.req_session_new == null);
+    try std.testing.expect(!state.switching_session);
 }

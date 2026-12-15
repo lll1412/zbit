@@ -1,0 +1,2 @@
+# Known model vs real TUI divergences (see tests.zig conformance suite).
+# Empty = 100% conformance across all state, transition, menu, and random-walk steps.

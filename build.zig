@@ -189,7 +189,28 @@ pub fn build(b: *std.Build) void {
     run_pty.step.dependOn(b.getInstallStep());
     b.step("test-pty", "Run real PTY + mock OpenAI SSE E2E test suite").dependOn(&run_pty.step);
 
-    // 8b. Real OS Sandbox E2E suite (Linux Landlock ABI >= 3 / macOS Seatbelt)
+    // 8a. TUI scenario + FSM transition-coverage E2E (real PTY at 80x24 / 120x40 / 40x20)
+    const run_fsm_e2e = b.addSystemCommand(&.{ "python3", "-B", "test/tui_fsm_e2e.py" });
+    run_fsm_e2e.addPassthruArgs();
+    run_fsm_e2e.step.dependOn(b.getInstallStep());
+    b.step("test-fsm-e2e", "Run TUI scenario and FSM transition-coverage PTY suite").dependOn(&run_fsm_e2e.step);
+
+    // Sequenced copy for `test-all` so multi-worker PTY spawning runs after loopback socket unit/DST/golden tests on 3-4 core CI VMs.
+    const run_fsm_e2e_all = b.addSystemCommand(&.{ "python3", "-B", "test/tui_fsm_e2e.py" });
+    run_fsm_e2e_all.step.dependOn(b.getInstallStep());
+    run_fsm_e2e_all.step.dependOn(test_step);
+    run_fsm_e2e_all.step.dependOn(&run_e2e.step);
+    run_fsm_e2e_all.step.dependOn(&run_dst.step);
+    run_fsm_e2e_all.step.dependOn(&run_golden.step);
+    run_fsm_e2e_all.step.dependOn(&run_pty.step);
+
+    // 8b. Opt-in serial live local LLM PTY E2E suite (kept separate from offline test-all)
+    const run_live_e2e = b.addSystemCommand(&.{ "python3", "-B", "test/tui_live_e2e.py" });
+    run_live_e2e.addPassthruArgs();
+    run_live_e2e.step.dependOn(b.getInstallStep());
+    b.step("test-live", "Run serial live local LLM PTY E2E suite against ZBIT_LIVE_URL").dependOn(&run_live_e2e.step);
+
+    // 8c. Real OS Sandbox E2E suite (Linux Landlock ABI >= 3 / macOS Seatbelt)
     const run_sandbox = b.addSystemCommand(&.{ "python3", "test/sandbox_e2e.py" });
     run_sandbox.step.dependOn(b.getInstallStep());
     b.step("test-sandbox", "Run real OS sandbox security & enforcement E2E suite").dependOn(&run_sandbox.step);
@@ -209,7 +230,7 @@ pub fn build(b: *std.Build) void {
     b.step("test-soak", "Measure repeated mock turns and session switches").dependOn(&run_soak.step);
 
     // 9. Unified verification entry point
-    const test_all = b.step("test-all", "Run check-arch, unit, E2E, DST, golden, sandbox, PTY, and quality suites");
+    const test_all = b.step("test-all", "Run check-arch, unit, E2E, DST, golden, sandbox, PTY, FSM E2E, and quality suites");
     test_all.dependOn(&run_check_arch.step);
     test_all.dependOn(test_step);
     test_all.dependOn(&run_e2e.step);
@@ -217,5 +238,6 @@ pub fn build(b: *std.Build) void {
     test_all.dependOn(&run_golden.step);
     test_all.dependOn(&run_sandbox.step);
     test_all.dependOn(&run_pty.step);
+    test_all.dependOn(&run_fsm_e2e_all.step);
     test_all.dependOn(quality_step);
 }

@@ -567,6 +567,22 @@ pub const PrefixRowCacheKey = struct {
     }
 };
 
+/// Validity key of the closed ("stable") prefix of the active turn's rows. Reuses the prefix key fields
+/// (widths, view/fold generations, `prefix_end_li` = the active turn's first line) and adds the line-edit
+/// generation: any in-place edit of committed lines or segments invalidates it, plain appends do not.
+pub const StableRowCacheKey = struct {
+    base: PrefixRowCacheKey = .{},
+    edit_generation: u64 = 0,
+    is_running: bool = false,
+    /// Rows ahead of the stable segment; row indices and the turn's `first_row` are relative to it.
+    prefix_len: usize = 0,
+
+    pub fn matches(a: StableRowCacheKey, b: StableRowCacheKey) bool {
+        return a.base.matches(b.base) and a.edit_generation == b.edit_generation and a.is_running == b.is_running and
+            a.prefix_len == b.prefix_len;
+    }
+};
+
 pub const ActiveThinkingLiveKind = enum(u8) {
     none,
     standalone,
@@ -625,6 +641,17 @@ pub const VisualRowCache = struct {
     prefix_has_active_shimmer: bool = false,
     prefix_hits: usize = 0,
 
+    // Closed prefix of the active (last) turn: rows of lines `[turn start, stable_end_li)` are final, so a streamed
+    // line only lays out the lines after `stable_end_li`. Rows live in `stable_arena`; row indices follow `prefix_rows`.
+    stable_arena: ?std.heap.ArenaAllocator = null,
+    stable_rows: std.ArrayList(VisualRow) = .empty,
+    stable_focus_items: std.ArrayList(FocusableItem) = .empty,
+    stable_key: StableRowCacheKey = .{},
+    stable_valid: bool = false,
+    stable_end_li: usize = 0,
+    stable_turn_meta: TurnVisualMeta = .{},
+    stable_hits: usize = 0,
+
     // Live thinking metadata so timer ticks & intra-line chunks avoid full cache rebuilds
     active_thinking: ActiveThinkingLiveMeta = .{},
 
@@ -645,6 +672,7 @@ pub const VisualRowCache = struct {
     pub fn invalidate(self: *VisualRowCache) void {
         self.key.valid = false;
         self.prefix_key.valid = false;
+        self.stable_valid = false;
         self.tail_valid = false;
         self.active_thinking = .{};
     }
@@ -654,6 +682,9 @@ pub const VisualRowCache = struct {
         if (self.arena) |*ar| _ = ar.reset(.{ .retain_with_limit = limit });
         if (self.prefix_arena) |*par| _ = par.reset(.{ .retain_with_limit = limit });
         if (self.tail_arena) |*tar| _ = tar.reset(.{ .retain_with_limit = limit });
+        if (self.stable_arena) |*sar| _ = sar.reset(.{ .retain_with_limit = limit });
+        self.stable_rows = .empty;
+        self.stable_focus_items = .empty;
         self.rows = &.{};
         self.footer_rows = &.{};
         self.turn_meta = &.{};
@@ -683,6 +714,13 @@ pub const VisualRowCache = struct {
             tar.deinit();
             self.tail_arena = null;
         }
+        if (self.stable_arena) |*sar| {
+            sar.deinit();
+            self.stable_arena = null;
+        }
+        self.stable_rows = .empty;
+        self.stable_focus_items = .empty;
+        self.stable_valid = false;
         self.rows = &.{};
         self.footer_rows = &.{};
         self.turn_meta = &.{};
@@ -986,9 +1024,11 @@ pub const DiscoveredModelInfo = struct {
 pub const PendingApproval = struct {
     approval_id: u64,
     is_escalation: bool = false,
+    args_sha256_buf: [64]u8 = @splat(0),
+    args_sha256_len: usize = 0,
     tool_name_buf: [64]u8 = @splat(0),
     tool_name_len: usize = 0,
-    args_buf: [256]u8 = @splat(0),
+    args_buf: [1024]u8 = @splat(0),
     args_len: usize = 0,
     reason_buf: [128]u8 = @splat(0),
     reason_len: usize = 0,
@@ -1013,16 +1053,25 @@ pub const PendingApproval = struct {
             .approval_id = id,
             .is_escalation = is_escalation,
         };
-        const tn = @min(name.len, pa.tool_name_buf.len);
-        @memcpy(pa.tool_name_buf[0..tn], name[0..tn]);
-        pa.tool_name_len = tn;
-        const an = @min(args_summary.len, pa.args_buf.len);
-        @memcpy(pa.args_buf[0..an], args_summary[0..an]);
-        pa.args_len = an;
-        const rn = @min(reason.len, pa.reason_buf.len);
-        @memcpy(pa.reason_buf[0..rn], reason[0..rn]);
-        pa.reason_len = rn;
+        pa.tool_name_len = copyEllipsized(&pa.tool_name_buf, name);
+        pa.args_len = copyEllipsized(&pa.args_buf, args_summary);
+        pa.reason_len = copyEllipsized(&pa.reason_buf, reason);
         return pa;
+    }
+
+    /// Copies `src` into `dst`. A value that does not fit is cut on a UTF-8 boundary and ends with
+    /// `…`, so the user can tell the text was shortened instead of approving an invisible tail.
+    fn copyEllipsized(dst: []u8, src: []const u8) usize {
+        if (src.len <= dst.len) {
+            @memcpy(dst[0..src.len], src);
+            return src.len;
+        }
+        const ellipsis = "…";
+        var cut = dst.len - ellipsis.len;
+        while (cut > 0 and (src[cut] & 0xC0) == 0x80) cut -= 1;
+        @memcpy(dst[0..cut], src[0..cut]);
+        @memcpy(dst[cut .. cut + ellipsis.len], ellipsis);
+        return cut + ellipsis.len;
     }
 
     pub fn setAttribution(self: *PendingApproval, sid: ?[]const u8, parent_sid: ?[]const u8, role_opt: ?[]const u8, gen_opt: ?u32) void {
@@ -1052,6 +1101,21 @@ pub const PendingApproval = struct {
             self.branch_generation = g;
             self.has_branch_generation = true;
         }
+    }
+
+    pub fn setArgsSha256(self: *PendingApproval, sha_opt: ?[]const u8) void {
+        self.args_sha256_len = 0;
+        if (sha_opt) |sha| {
+            if (sha.len > 0) {
+                const n = @min(sha.len, self.args_sha256_buf.len);
+                @memcpy(self.args_sha256_buf[0..n], sha[0..n]);
+                self.args_sha256_len = n;
+            }
+        }
+    }
+
+    pub fn argsSha256(self: *const PendingApproval) []const u8 {
+        return self.args_sha256_buf[0..self.args_sha256_len];
     }
 
     pub fn fromTool(id: u64, name: []const u8) PendingApproval {
@@ -1090,6 +1154,24 @@ pub const PendingApproval = struct {
         return self.parent_session_id_len > 0 or (self.role_len > 0 and !std.mem.eql(u8, self.role(), "root"));
     }
 };
+
+test "PendingApproval keeps long targets whole up to 1 KiB and marks the cut with an ellipsis" {
+    var long: [1500]u8 = undefined;
+    @memset(&long, 'a');
+    const fits = PendingApproval.init(1, "bash", long[0..1000], false, "");
+    try std.testing.expectEqual(@as(usize, 1000), fits.argsSummary().len);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(fits.argsSummary()));
+    // multi-byte text cut mid-sequence must stay valid UTF-8
+    var cjk: [1500]u8 = undefined;
+    var n: usize = 0;
+    while (n + 3 <= cjk.len) : (n += 3) @memcpy(cjk[n .. n + 3], "界");
+    const cut = PendingApproval.init(2, "bash", cjk[0..n], false, "");
+    try std.testing.expect(std.unicode.utf8ValidateSlice(cut.argsSummary()));
+    try std.testing.expect(std.mem.endsWith(u8, cut.argsSummary(), "…"));
+    try std.testing.expect(cut.argsSummary().len <= 1024);
+    const trunc = PendingApproval.init(3, "bash", long[0..1500], false, "");
+    try std.testing.expect(std.mem.endsWith(u8, trunc.argsSummary(), "…"));
+}
 
 /// Preview (diff or full command) attached to the current approval request. Owns its own arena;
 /// matched to a PendingApproval by `approval_id`, so stale data is ignored once the approval changes.
@@ -1437,6 +1519,18 @@ const ConnectionForm = struct {
     }
 };
 
+/// Durable operation metadata for unresolved calls (`owned_transfer` strings in `TuiAppState.unknown_ops`).
+pub const UnknownOpMeta = struct {
+    call_id: []u8,
+    host_op_id: [32]u8 = @splat(0),
+    has_host_op_id: bool = false,
+    session_id: []u8 = &.{},
+    has_session_id: bool = false,
+    branch_generation: u32 = 0,
+    turn_id: u64 = 0,
+    step_idx: u32 = 0,
+};
+
 pub const TuiAppState = struct {
     focus_layout: bool = false,
     metric_index: ?usize = null,
@@ -1608,6 +1702,7 @@ pub const TuiAppState = struct {
     last_opened_uri_buf: [256]u8 = @splat(0),
     last_opened_uri_len: usize = 0,
     suppress_system_open_for_test: bool = false,
+    stub_clipboard_import_for_test: bool = false,
     open_child_pids: std.ArrayList(std.process.Child.Id) = .empty,
     io_opt: ?std.Io = null,
     local_tz: ?std.Tz = null,
@@ -1690,6 +1785,7 @@ pub const TuiAppState = struct {
     transcript_messages_req_gen: u32 = 0,
     preserve_scroll_anchor_once: bool = false,
     unknown_calls: std.ArrayList([]u8) = .empty,
+    unknown_ops: std.ArrayList(UnknownOpMeta) = .empty,
     // Invalidated with the backing list, even when a refresh preserves its length.
     reconcile_review: ?struct {
         index: usize,
@@ -1895,6 +1991,7 @@ pub const TuiAppState = struct {
         self.loaded_rules.deinit(alloc);
         self.clearUnknownCalls(alloc);
         self.unknown_calls.deinit(alloc);
+        self.unknown_ops.deinit(alloc);
         self.clearRewindTurns(alloc);
         self.rewind_turns.deinit(alloc);
         self.clearJobs(alloc);
@@ -1960,6 +2057,11 @@ pub const TuiAppState = struct {
         self.cancelReconcile(alloc);
         for (self.unknown_calls.items) |cid| alloc.free(cid);
         self.unknown_calls.clearRetainingCapacity();
+        for (self.unknown_ops.items) |op| {
+            if (op.call_id.len > 0) alloc.free(op.call_id);
+            if (op.session_id.len > 0) alloc.free(op.session_id);
+        }
+        self.unknown_ops.clearRetainingCapacity();
     }
 
     pub fn clearCustomCommands(self: *TuiAppState, alloc: std.mem.Allocator) void {
@@ -4017,7 +4119,8 @@ pub fn isSlashPopupOpen(state: *const TuiAppState) bool {
     if (state.isModalOpen() or state.queue.focused or state.slash_popup_dismissed) return false;
     if (state.composer.items.len == 0 or state.composer.items[0] != '/') return false;
     const text = state.composer.items;
-    if (state.focus_layout and (std.mem.indexOfScalar(u8, text[1..], '/') != null or std.mem.indexOfScalar(u8, text, '\n') != null)) return false;
+    if (std.mem.indexOfScalar(u8, text, '\n') != null) return false;
+    if (state.focus_layout and std.mem.indexOfScalar(u8, text[1..], '/') != null) return false;
     if (std.mem.indexOfScalar(u8, text, ' ')) |space| {
         if (!state.focus_layout or comp.resolveSlashCommand(text) != null or state.findCustomCommand(text[1..space]) != null) return false;
         // Keep failed shortcut searches local even when they contain spaces.
@@ -4234,6 +4337,29 @@ pub fn collectSlashArgOptions(
     return out.items;
 }
 
+/// Backend connection closed (the `.rpc_eof` branch of tui.zig's dispatch): ends the running turn,
+/// drops pending modals and appends the disconnect notice to the transcript. `state` is mutated in place.
+pub fn applyDisconnect(l0: std.mem.Allocator, state: *TuiAppState) !void {
+    state.is_running = false;
+    state.active_turn_epoch = null;
+    state.req_turn_send = null;
+    state.req_turn_inject = null;
+    state.switching_model = false;
+    state.req_model_select = null;
+    state.pending_model_req_id = null;
+    state.pending_provider_req_id = null;
+    state.clearPendingTurnPrompt(l0);
+    state.clearPendingSteerPrompt(l0);
+    state.clearAllInteractions(l0);
+    state.shimmer_active.store(false, .release);
+    try flushStreamPacer(l0, state);
+    try state.md.finalizeIncompleteTurn(l0, .failed);
+    state.setNotice("disconnected");
+    try state.md.feedText(l0, "\n[error] backend connection closed\n");
+    try state.md.flushPending(l0);
+    state.immediate_render_needed = true;
+}
+
 pub fn flushStreamPacer(l0: std.mem.Allocator, state: *TuiAppState) !void {
     if (!state.pacer.hasPending()) return;
     try state.pacer.flushAll(l0, &state.md);
@@ -4284,9 +4410,8 @@ pub fn accumulatePasteKey(l0: std.mem.Allocator, state: *TuiAppState, key: vaxis
 /// A5: 粘贴事件入口。大粘贴登记并插入原子标记，小粘贴保留换行。
 /// 面板/弹窗打开时退回旧的单行清洗路径。raw_txt 为 borrowed_in_cb。
 pub fn insertPastedText(l0: std.mem.Allocator, state: *TuiAppState, raw_txt: []const u8) !void {
-    if (state.pending_question != null or state.pending_approval != null or state.panel.open or state.agents_modal_open or
-        state.child_view.active or (state.queue.focused and !state.editing_queue) or state.rewind_panel_open)
-    {
+    if (state.preview != null) return;
+    if (state.isModalOpen() or state.editingProviderSetup() or state.child_view.active or (state.queue.focused and !state.editing_queue)) {
         return insertSanitizedText(l0, state, raw_txt);
     }
     const norm = try comp.normalizePasteText(l0, raw_txt);
@@ -4310,6 +4435,7 @@ pub fn insertPastedText(l0: std.mem.Allocator, state: *TuiAppState, raw_txt: []c
     }
     state.cancelSlashConfirmation();
     state.history_idx = null;
+    state.unknown_slash_confirm_hash = 0;
     state.slash_popup_dismissed = false;
     state.slash_popup_vp = .{};
     state.slash_arg_dismissed = false;
@@ -4322,7 +4448,7 @@ pub fn insertPastedText(l0: std.mem.Allocator, state: *TuiAppState, raw_txt: []c
 
 pub fn insertSanitizedText(l0: std.mem.Allocator, state: *TuiAppState, raw_txt: []const u8) !void {
     if (state.pending_question) |*pq| {
-        if (pq.other_active) {
+        if (pq.other_active and pq.submit_state != .submitting) {
             for (raw_txt) |b| {
                 const ch: u8 = if (b == '\r' or b == '\n' or b == '\t') ' ' else if (b < 0x20 or b == 0x7F) continue else b;
                 if (pq.other_len >= pq.other_buf.len) break;
@@ -4333,7 +4459,7 @@ pub fn insertSanitizedText(l0: std.mem.Allocator, state: *TuiAppState, raw_txt: 
         return;
     }
     if (state.pending_approval) |*ap| {
-        if (ap.deny_note_active) {
+        if (ap.deny_note_active and ap.submit_state != .submitting) {
             for (raw_txt) |b| {
                 const ch: u8 = if (b == '\r' or b == '\n' or b == '\t') ' ' else if (b < 0x20 or b == 0x7F) continue else b;
                 if (ap.deny_note_len >= ap.deny_note_buf.len) break;
@@ -4377,6 +4503,7 @@ pub fn insertSanitizedText(l0: std.mem.Allocator, state: *TuiAppState, raw_txt: 
     state.cursor += clean_buf.items.len;
     state.cancelSlashConfirmation();
     state.history_idx = null;
+    state.unknown_slash_confirm_hash = 0;
     state.slash_popup_dismissed = false;
     state.slash_popup_vp = .{};
     state.slash_arg_dismissed = false;

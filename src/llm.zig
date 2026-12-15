@@ -391,6 +391,15 @@ fn remainingAttemptTimeoutMs(phase_cap_ms: u32, attempt_cap_ms: u32, attempt_sta
     return @min(phase_cap_ms, rem_attempt);
 }
 
+// Zig applies keep_alive when it receives response headers. Before then a
+// cancelled or timed-out socket can still look idle to Request.deinit().
+fn finishRequest(request: *std.http.Client.Request) void {
+    if (!request.keep_alive) {
+        if (request.connection) |conn| conn.closing = true;
+    }
+    request.deinit();
+}
+
 fn runSingleStreamAttempt(
     io: std.Io,
     pool: *net.ConnPool,
@@ -440,7 +449,7 @@ fn runSingleStreamAttempt(
         }
         return err;
     };
-    defer request.deinit();
+    defer finishRequest(&request);
 
     const sock_fd: std.posix.fd_t = if (request.connection) |conn| conn.stream_reader.stream.socket.handle else -1;
     var attached_sock = false;
@@ -949,7 +958,7 @@ pub fn fetchModelsWithOptions(
             }
             return err;
         };
-        defer request.deinit();
+        defer finishRequest(&request);
 
         const sock_fd: std.posix.fd_t = if (request.connection) |conn| conn.stream_reader.stream.socket.handle else -1;
 
@@ -1734,12 +1743,12 @@ const StreamAcc = struct {
             if (self.last_slot_idx) |last_idx| {
                 if (last_idx < self.slots.items.len) {
                     const prev = &self.slots.items[last_idx];
-                    const can_continue_unfinished = prev.active and !prev.begun and !prev.hasCompleteJsonObject() and prev.args.items.len == 0;
+                    const can_continue_unfinished = prev.active and !prev.begun and !prev.hasCompleteJsonObject() and (prev.args.items.len == 0 or prev.name_buf.items.len == 0);
                     if (name_opt != null and can_continue_unfinished) {
                         if (self.unfinishedActiveSlotCount() > 1) return error.AmbiguousToolCallContinuation;
                         return .{ .idx = last_idx, .slot = prev };
                     }
-                    const starts_new = (name_opt != null) and (prev.begun or prev.hasCompleteJsonObject() or prev.args.items.len > 0);
+                    const starts_new = (name_opt != null) and !can_continue_unfinished;
                     if (!starts_new) {
                         return .{ .idx = last_idx, .slot = prev };
                     }
@@ -1818,8 +1827,21 @@ const StreamAcc = struct {
             if (!slot.active) continue;
             const slot_idx: u16 = @intCast(idx);
             if (slot.id_buf.items.len == 0) {
-                const synth = try self.arena.print("call_{d}_{d}", .{ self.attempt_id, idx });
-                try slot.id_buf.appendSlice(self.arena, synth);
+                var cand_seq: usize = idx;
+                while (true) : (cand_seq += 1) {
+                    const synth = try self.arena.print("call_{d}_{d}", .{ self.attempt_id, cand_seq });
+                    var collision = false;
+                    for (self.slots.items) |other| {
+                        if (other.active and std.mem.eql(u8, other.id_buf.items, synth)) {
+                            collision = true;
+                            break;
+                        }
+                    }
+                    if (!collision) {
+                        try slot.id_buf.appendSlice(self.arena, synth);
+                        break;
+                    }
+                }
             }
             try self.maybeEmitBegin(slot_idx, slot, true, on_delta, ctx);
             var sha: [32]u8 = undefined;
@@ -4253,5 +4275,21 @@ test "qa Pass-6 SSE hardening: sparse index 127 reuse, separate ID-less vs ID ca
         try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"function\":{\"arguments\":\"GARBAGE\"}}]}}]}", &acc, &st, ToolDeltaRecorder.cb, &rec);
         try std.testing.expectError(error.ProtocolError, acc.flushReady(ToolDeltaRecorder.cb, &rec));
         for (rec.calls.items) |c| try std.testing.expect(!c.ready);
+    }
+
+    // 6. Pass-9 P2: unindexed call receiving partial args before late name continues slot 0; synthesized ID avoids colliding with provider ID
+    {
+        var rec: ToolDeltaRecorder = .{ .alloc = arena };
+        var acc = StreamAcc.init(arena, 1);
+        var st: TurnStats = .{ .attempt_id = 1 };
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_1_1\",\"function\":{\"arguments\":\"{\\\"path\\\":\\\"a\"}}]}}]}", &acc, &st, ToolDeltaRecorder.cb, &rec);
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"name\":\"read\",\"arguments\":\".txt\\\"}\"}}]}}]}", &acc, &st, ToolDeltaRecorder.cb, &rec);
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"name\":\"grep\",\"arguments\":\"{\\\"pattern\\\":\\\"x\\\"}\"}}]}}]}", &acc, &st, ToolDeltaRecorder.cb, &rec);
+        try acc.flushReady(ToolDeltaRecorder.cb, &rec);
+        try std.testing.expectEqual(@as(usize, 2), rec.calls.items.len);
+        try std.testing.expectEqualStrings("read", rec.calls.items[0].name);
+        try std.testing.expectEqualStrings("call_1_1", rec.calls.items[0].id);
+        try std.testing.expectEqualStrings("grep", rec.calls.items[1].name);
+        try std.testing.expect(!std.mem.eql(u8, rec.calls.items[0].id, rec.calls.items[1].id));
     }
 }

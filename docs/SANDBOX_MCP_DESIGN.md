@@ -309,8 +309,8 @@ Zig `0.17.1` 已内置架构相关的 `std.os.linux.SYS` 枚举（`os/linux/sysc
 3. 在下一安全边界追加有界 `<mcp_delta>`；
 4. 要求模型基于新 Schema 重新发起调用。  
 Phase 2A 同时以有文档说明的**有界 JSON Schema 子集**取代 `agent.zig:283–305` 的“仅校验为 JSON 对象”，在审批前（有缓存 Schema 时）与发送 `tools/call` 前（针对实时已验证 Manifest）校验参数（含缺省参数规范化为 `{}`）：
-- **支持类型与关键字**：`object`、`array` 与基础类型（`string`、`number`、`integer`、`boolean`、`null`）；结构关键字 `required`、`properties`、`items` 及受支持的 `additionalProperties`（`bool` 或子 Schema 对象）。
-- **显式边界与 Fail-Closed**：强制执行嵌套深度与校验工作量上限；禁用外部 `$ref`（拒绝任何 `$ref` 外部解析），对未支持的安全相关组合/约束关键字（如 `oneOf`/`anyOf`/`allOf`/`not`/`$defs`/`patternProperties` 等）及畸形 Schema 一律 fail-closed 拒绝，绝不静默忽略或透传至 MCP 服务端。
+- **支持类型与关键字**：`object`、`array` 与基础类型（`string`、`number`、`integer`、`boolean`、`null`）；结构关键字 `required`、`properties`、`items` 及受支持的 `additionalProperties`（`bool` 或子 Schema 对象）；标量/数组/对象/字面量约束 `minimum`、`maximum`、`exclusiveMinimum`（数值或 Draft-04 布尔配对 `minimum`）、`exclusiveMaximum`（数值或 Draft-04 布尔配对 `maximum`）、`multipleOf`、`minLength`、`maxLength`（按 UTF-8 码位计数）、`minItems`、`maxItems`、`uniqueItems`、`minProperties`、`maxProperties`、`enum`、`const`、`nullable`；以及安全字符串注解/元数据 `format`、`$id`（连同 `title`/`description`/`$comment`/`$schema`/`default`/`examples`/`readOnly`/`writeOnly`/`deprecated`）。
+- **显式边界与 Fail-Closed**：强制执行嵌套深度（`max_depth = 16`）与校验工作量上限（`max_nodes = 4096`，覆盖 `enum`/`const` 遍历及 `uniqueItems` 成对比较）；禁用外部/动态引用（拒绝 `$ref`、`$dynamicRef`、`$recursiveRef`），对未支持的安全相关组合/模式/条件关键字（如 `oneOf`/`anyOf`/`allOf`/`not`、`if`/`then`/`else`、`pattern`/`patternProperties`、`dependentSchemas`/`dependentRequired`、`unevaluatedProperties`/`unevaluatedItems`、`prefixItems`/`contains`、`$defs`/`definitions` 及任何未知关键字）与畸形 Schema 一律 fail-closed 拒绝，绝不静默忽略或透传至 MCP 服务端。
 
 **`readOnlyHint` 零授权效力与目标级策略**：
 - 即使服务位于用户可信注册表，**也彻底忽略 MCP `readOnlyHint` 等注解用于权限放宽、跳过 WAL 或允许并发/投机**。`mcp_call` 恒定为：`.danger`、强制独占、禁止投机、禁止自动重试、强制 WAL 前置屏障、在未决 `outcome_unknown` 期间阻断。

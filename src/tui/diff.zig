@@ -172,88 +172,138 @@ fn tokClass(b: u8) u2 {
     return 2;
 }
 
-fn tokenize(arena: std.mem.Allocator, s: []const u8) ![]Span {
-    var out: std.ArrayList(Span) = .empty;
+fn tokenizeFixed(s: []const u8, buf: []Span) ?[]const Span {
+    var count: usize = 0;
     var i: usize = 0;
     while (i < s.len) {
+        if (count >= buf.len) return null;
         const c = tokClass(s[i]);
         var j = i + 1;
         if (c != 2) {
             while (j < s.len and tokClass(s[j]) == c) j += 1;
         }
-        try out.append(arena, .{ .start = @intCast(i), .end = @intCast(j) });
+        buf[count] = .{ .start = @intCast(i), .end = @intCast(j) };
+        count += 1;
         i = j;
     }
-    return out.items;
+    return buf[0..count];
+}
+
+/// 64-bit inline key for tokens up to 7 bytes (bit 63 == 0, length in bits 56..58, raw bytes in bits 0..55),
+/// or 63-bit Wyhash with bit 63 == 1 for >=8-byte tokens so DP cell comparisons only hit `memcmp` on >=8B hash ties.
+fn tokKey(s: []const u8) u64 {
+    if (s.len <= 7) {
+        var k: u64 = @as(u64, s.len) << 56;
+        for (s, 0..) |b, idx| {
+            k |= @as(u64, b) << @intCast(idx * 8);
+        }
+        return k;
+    }
+    return (@as(u64, 1) << 63) | (std.hash.Wyhash.hash(0, s) & 0x7FFF_FFFF_FFFF_FFFF);
 }
 
 const IntraPair = struct { a: []const Span, b: []const Span };
 
-/// Word-level changed byte ranges for a paired removed/added line. Empty when the lines share no word
-/// (a whole-line replacement carries no extra information) or are too long to compare cheaply.
-/// Temporary tokenization and DP tables use `scratch`; only the final `Span` slices are allocated in `out_arena`.
-fn intraSpans(out_arena: std.mem.Allocator, scratch: std.mem.Allocator, a: []const u8, b: []const u8) !IntraPair {
+/// Word-level changed byte ranges for a paired removed/added line, computed entirely on the stack.
+/// Strips the exact common token suffix (mathematically identical to the right-to-left diagonal backtrack)
+/// before running LCS DP over 64-bit token keys. Returned slices borrow `out_a` / `out_b` (`borrowed_in_cb`).
+fn intraSpansStack(
+    a: []const u8,
+    b: []const u8,
+    out_a: *[max_intra_tokens]Span,
+    out_b: *[max_intra_tokens]Span,
+) IntraPair {
     const none: IntraPair = .{ .a = &.{}, .b = &.{} };
-    const ta = try tokenize(scratch, a);
-    const tb = try tokenize(scratch, b);
-    if (ta.len == 0 or tb.len == 0 or ta.len > max_intra_tokens or tb.len > max_intra_tokens or ta.len * tb.len > max_intra_cells) return none;
-    const n = ta.len;
-    const m = tb.len;
-    const w = m + 1;
-    const dp = try scratch.alloc(u16, (n + 1) * w);
-    @memset(dp, 0);
-    for (1..n + 1) |i| {
-        const sa = a[ta[i - 1].start..ta[i - 1].end];
-        for (1..m + 1) |j| {
-            const sb = b[tb[j - 1].start..tb[j - 1].end];
-            dp[i * w + j] = if (std.mem.eql(u8, sa, sb))
-                dp[(i - 1) * w + (j - 1)] + 1
-            else
-                @max(dp[(i - 1) * w + j], dp[i * w + (j - 1)]);
-        }
-    }
-    const ma = try scratch.alloc(bool, n);
-    const mb = try scratch.alloc(bool, m);
-    @memset(ma, false);
-    @memset(mb, false);
-    var x = n;
-    var y = m;
+    if (a.len == 0 or b.len == 0 or std.mem.eql(u8, a, b)) return none;
+    var ta_buf: [max_intra_tokens]Span = undefined;
+    var tb_buf: [max_intra_tokens]Span = undefined;
+    const ta = tokenizeFixed(a, &ta_buf) orelse return none;
+    const tb = tokenizeFixed(b, &tb_buf) orelse return none;
+    if (ta.len == 0 or tb.len == 0 or ta.len * tb.len > max_intra_cells) return none;
+
+    var sfx: usize = 0;
     var real_match = false;
-    while (x > 0 and y > 0) {
-        const sa = a[ta[x - 1].start..ta[x - 1].end];
-        const sb = b[tb[y - 1].start..tb[y - 1].end];
-        if (std.mem.eql(u8, sa, sb)) {
-            ma[x - 1] = true;
-            mb[y - 1] = true;
-            if (sa[0] != ' ') real_match = true;
-            x -= 1;
-            y -= 1;
-        } else if (dp[(x - 1) * w + y] >= dp[x * w + (y - 1)]) {
-            x -= 1;
-        } else {
-            y -= 1;
+    while (sfx < ta.len and sfx < tb.len) {
+        const sa = a[ta[ta.len - 1 - sfx].start..ta[ta.len - 1 - sfx].end];
+        const sb = b[tb[tb.len - 1 - sfx].start..tb[tb.len - 1 - sfx].end];
+        if (!std.mem.eql(u8, sa, sb)) break;
+        if (sa[0] != ' ') real_match = true;
+        sfx += 1;
+    }
+
+    var ma: [max_intra_tokens]bool = undefined;
+    var mb: [max_intra_tokens]bool = undefined;
+    const n = ta.len - sfx;
+    const m = tb.len - sfx;
+    @memset(ma[0..n], false);
+    @memset(ma[n..ta.len], true);
+    @memset(mb[0..m], false);
+    @memset(mb[m..tb.len], true);
+
+    if (n > 0 and m > 0) {
+        var ka: [max_intra_tokens]u64 = undefined;
+        var kb: [max_intra_tokens]u64 = undefined;
+        for (0..n) |i| ka[i] = tokKey(a[ta[i].start..ta[i].end]);
+        for (0..m) |j| kb[j] = tokKey(b[tb[j].start..tb[j].end]);
+
+        const w = m + 1;
+        var dp: [max_intra_cells + 2 * max_intra_tokens + 1]u16 = undefined;
+        @memset(dp[0..w], 0);
+        for (1..n + 1) |i| {
+            const row_off = i * w;
+            const prev_off = (i - 1) * w;
+            dp[row_off] = 0;
+            const ka_i = ka[i - 1];
+            const high = ka_i >> 63;
+            const sa = a[ta[i - 1].start..ta[i - 1].end];
+            for (1..m + 1) |j| {
+                const eq = (ka_i == kb[j - 1]) and (high == 0 or std.mem.eql(u8, sa, b[tb[j - 1].start..tb[j - 1].end]));
+                dp[row_off + j] = if (eq)
+                    dp[prev_off + j - 1] + 1
+                else
+                    @max(dp[prev_off + j], dp[row_off + j - 1]);
+            }
+        }
+
+        var x = n;
+        var y = m;
+        while (x > 0 and y > 0) {
+            const ka_x = ka[x - 1];
+            const sa = a[ta[x - 1].start..ta[x - 1].end];
+            const eq = (ka_x == kb[y - 1]) and ((ka_x >> 63) == 0 or std.mem.eql(u8, sa, b[tb[y - 1].start..tb[y - 1].end]));
+            if (eq) {
+                ma[x - 1] = true;
+                mb[y - 1] = true;
+                if (sa[0] != ' ') real_match = true;
+                x -= 1;
+                y -= 1;
+            } else if (dp[(x - 1) * w + y] >= dp[x * w + (y - 1)]) {
+                x -= 1;
+            } else {
+                y -= 1;
+            }
         }
     }
+
     if (!real_match) return none;
-    const sa_tmp = try unmatchedSpans(scratch, ta, ma);
-    const sb_tmp = try unmatchedSpans(scratch, tb, mb);
     return .{
-        .a = if (sa_tmp.len == 0) &.{} else try out_arena.dupe(Span, sa_tmp),
-        .b = if (sb_tmp.len == 0) &.{} else try out_arena.dupe(Span, sb_tmp),
+        .a = unmatchedSpansFixed(ta, ma[0..ta.len], out_a),
+        .b = unmatchedSpansFixed(tb, mb[0..tb.len], out_b),
     };
 }
 
-fn unmatchedSpans(arena: std.mem.Allocator, toks: []const Span, matched: []const bool) ![]const Span {
-    var out: std.ArrayList(Span) = .empty;
+fn unmatchedSpansFixed(toks: []const Span, matched: []const bool, out: *[max_intra_tokens]Span) []const Span {
+    var count: usize = 0;
     for (toks, matched) |t, m| {
         if (m) continue;
-        if (out.items.len > 0 and out.items[out.items.len - 1].end == t.start) {
-            out.items[out.items.len - 1].end = t.end;
+        if (count > 0 and out[count - 1].end == t.start) {
+            out[count - 1].end = t.end;
         } else {
-            try out.append(arena, t);
+            out[count] = t;
+            count += 1;
         }
     }
-    return out.items;
+    return out[0..count];
 }
 
 // ── Layout ──────────────────────────────────────────────────────────────
@@ -335,21 +385,24 @@ fn digits(n: u32) u16 {
 }
 
 fn hunkHeader(arena: std.mem.Allocator, h: Hunk) ![]const u8 {
-    var aw: std.Io.Writer.Allocating = .init(arena);
-    try aw.writer.print("@@ -{d},{d} +{d},{d} @@", .{ h.old_start, h.old_lines, h.new_start, h.new_lines });
-    return aw.written();
+    return arena.print("@@ -{d},{d} +{d},{d} @@", .{ h.old_start, h.old_lines, h.new_start, h.new_lines });
 }
 
 /// Build display rows. Result and all slices are arena-owned; `d` is immutable_shared and must outlive the layout.
 pub fn layoutRows(arena: std.mem.Allocator, d: *const Diff, opts: Options) !Layout {
     var max_no: u32 = 1;
+    var raw_line_total: usize = 0;
     for (d.hunks) |h| {
         max_no = @max(max_no, h.old_start +| h.old_lines);
         max_no = @max(max_no, h.new_start +| h.new_lines);
+        raw_line_total +|= h.lines.len;
     }
     var rows: std.ArrayList(Row) = .empty;
-    var scratch_arena = std.heap.ArenaAllocator.init(arena);
-    defer scratch_arena.deinit();
+    if (d.hunks.len > 0 or opts.include_file_header or d.truncated) {
+        const upper = raw_line_total +| d.hunks.len +| 2;
+        const est = if (opts.max_rows > 0) @min(opts.max_rows +| 2, upper) else upper;
+        if (est > 0) try rows.ensureTotalCapacityPrecise(arena, est);
+    }
     var extra_rows: usize = 0;
 
     if (opts.include_file_header) {
@@ -418,15 +471,78 @@ pub fn layoutRows(arena: std.mem.Allocator, d: *const Diff, opts: Options) !Layo
 
             const np = @min(dels.len, adds.len);
             const intra_limit: usize = @min(np, take);
-            const dspans = try arena.alloc([]const Span, @min(dels.len, take));
-            const aspans = try arena.alloc([]const Span, if (opts.split) @min(adds.len, take) else @min(adds.len, take -| @min(dels.len, take)));
+            const dels_span_len = @min(dels.len, take);
+            const adds_span_len = if (opts.split) @min(adds.len, take) else @min(adds.len, take -| dels_span_len);
+            var dspans_stack: [64][]const Span = undefined;
+            var aspans_stack: [64][]const Span = undefined;
+            const dspans: [][]const Span = if (dels_span_len <= dspans_stack.len)
+                dspans_stack[0..dels_span_len]
+            else
+                try arena.alloc([]const Span, dels_span_len);
+            const aspans: [][]const Span = if (adds_span_len <= aspans_stack.len)
+                aspans_stack[0..adds_span_len]
+            else
+                try arena.alloc([]const Span, adds_span_len);
             @memset(dspans, &.{});
             @memset(aspans, &.{});
-            for (0..intra_limit) |p| {
-                const ip = try intraSpans(arena, scratch_arena.allocator(), dels[p].text, adds[p].text);
-                _ = scratch_arena.reset(.retain_capacity);
-                if (p < dspans.len) dspans[p] = ip.a;
-                if (p < aspans.len) aspans[p] = ip.b;
+
+            if (intra_limit > 0) {
+                const SpanRange = struct { off: u16 = 0, len: u16 = 0 };
+                var dranges_stack: [64]SpanRange = undefined;
+                var aranges_stack: [64]SpanRange = undefined;
+                var pool: [512]Span = undefined;
+                var pool_used: usize = 0;
+                var sa_tmp: [max_intra_tokens]Span = undefined;
+                var sb_tmp: [max_intra_tokens]Span = undefined;
+                const batch_limit = @min(intra_limit, dranges_stack.len);
+
+                for (0..intra_limit) |p| {
+                    const ip = intraSpansStack(dels[p].text, adds[p].text, &sa_tmp, &sb_tmp);
+                    const keep_a = p < dspans.len and ip.a.len > 0;
+                    const keep_b = p < aspans.len and ip.b.len > 0;
+                    const need = (if (keep_a) ip.a.len else 0) + (if (keep_b) ip.b.len else 0);
+                    if (p < batch_limit and need > 0 and pool_used + need <= pool.len) {
+                        if (keep_a) {
+                            @memcpy(pool[pool_used .. pool_used + ip.a.len], ip.a);
+                            dranges_stack[p] = .{ .off = @intCast(pool_used), .len = @intCast(ip.a.len) };
+                            pool_used += ip.a.len;
+                        } else {
+                            dranges_stack[p] = .{};
+                        }
+                        if (keep_b) {
+                            @memcpy(pool[pool_used .. pool_used + ip.b.len], ip.b);
+                            aranges_stack[p] = .{ .off = @intCast(pool_used), .len = @intCast(ip.b.len) };
+                            pool_used += ip.b.len;
+                        } else {
+                            aranges_stack[p] = .{};
+                        }
+                    } else {
+                        if (p < batch_limit) {
+                            dranges_stack[p] = .{};
+                            aranges_stack[p] = .{};
+                        }
+                        if (keep_a and keep_b) {
+                            const both = try arena.alloc(Span, ip.a.len + ip.b.len);
+                            @memcpy(both[0..ip.a.len], ip.a);
+                            @memcpy(both[ip.a.len..], ip.b);
+                            dspans[p] = both[0..ip.a.len];
+                            aspans[p] = both[ip.a.len..];
+                        } else if (keep_a) {
+                            dspans[p] = try arena.dupe(Span, ip.a);
+                        } else if (keep_b) {
+                            aspans[p] = try arena.dupe(Span, ip.b);
+                        }
+                    }
+                }
+                if (pool_used > 0) {
+                    const owned_pool = try arena.dupe(Span, pool[0..pool_used]);
+                    for (0..batch_limit) |p| {
+                        const dr = dranges_stack[p];
+                        if (dr.len > 0) dspans[p] = owned_pool[dr.off .. dr.off + dr.len];
+                        const ar = aranges_stack[p];
+                        if (ar.len > 0) aspans[p] = owned_pool[ar.off .. ar.off + ar.len];
+                    }
+                }
             }
             if (opts.split) {
                 for (0..take) |p| {
@@ -1240,4 +1356,118 @@ test "drawWithOptions horizontal scroll and overflow indicators handle ASCII, sp
     try std.testing.expectEqualStrings(" ", cjk_screen.readCell(9, 0).?.char.grapheme);
     try std.testing.expectEqualStrings("a", cjk_screen.readCell(10, 0).?.char.grapheme);
     try std.testing.expect(maxLineWidth(lay) >= 28);
+}
+
+test "intraSpansStack matches reference full-matrix LCS DP across random ASCII, repeated, >=8B, CJK and overflow tokens" {
+    const gpa = std.testing.allocator;
+    const vocab = [_][]const u8{
+        " ",                           "  ", "a", "b", "alpha", "beta", "computeThing", "very_long_identifier_name",
+        "very_long_identifier_name_2", "(",  ")", ",", ";",     "+",    "*",
+        "你好",
+        "世界",
+        "🚀",
+    };
+
+    const Ref = struct {
+        fn spans(alloc: std.mem.Allocator, a: []const u8, b: []const u8) !IntraPair {
+            var ta_list: std.ArrayList(Span) = .empty;
+            defer ta_list.deinit(alloc);
+            var tb_list: std.ArrayList(Span) = .empty;
+            defer tb_list.deinit(alloc);
+            var i: usize = 0;
+            while (i < a.len) {
+                const c = tokClass(a[i]);
+                var j = i + 1;
+                if (c != 2) while (j < a.len and tokClass(a[j]) == c) : (j += 1) {};
+                try ta_list.append(alloc, .{ .start = @intCast(i), .end = @intCast(j) });
+                i = j;
+            }
+            i = 0;
+            while (i < b.len) {
+                const c = tokClass(b[i]);
+                var j = i + 1;
+                if (c != 2) while (j < b.len and tokClass(b[j]) == c) : (j += 1) {};
+                try tb_list.append(alloc, .{ .start = @intCast(i), .end = @intCast(j) });
+                i = j;
+            }
+            const ta = ta_list.items;
+            const tb = tb_list.items;
+            if (ta.len == 0 or tb.len == 0 or ta.len > max_intra_tokens or tb.len > max_intra_tokens or ta.len * tb.len > max_intra_cells)
+                return .{ .a = &.{}, .b = &.{} };
+            const n = ta.len;
+            const m = tb.len;
+            const w = m + 1;
+            const dp = try alloc.alloc(u16, (n + 1) * w);
+            defer alloc.free(dp);
+            @memset(dp, 0);
+            for (1..n + 1) |ri| {
+                const sa = a[ta[ri - 1].start..ta[ri - 1].end];
+                for (1..m + 1) |rj| {
+                    const sb = b[tb[rj - 1].start..tb[rj - 1].end];
+                    dp[ri * w + rj] = if (std.mem.eql(u8, sa, sb))
+                        dp[(ri - 1) * w + (rj - 1)] + 1
+                    else
+                        @max(dp[(ri - 1) * w + rj], dp[ri * w + (rj - 1)]);
+                }
+            }
+            const ma = try alloc.alloc(bool, n);
+            defer alloc.free(ma);
+            const mb = try alloc.alloc(bool, m);
+            defer alloc.free(mb);
+            @memset(ma, false);
+            @memset(mb, false);
+            var x = n;
+            var y = m;
+            var real_match = false;
+            while (x > 0 and y > 0) {
+                const sa = a[ta[x - 1].start..ta[x - 1].end];
+                const sb = b[tb[y - 1].start..tb[y - 1].end];
+                if (std.mem.eql(u8, sa, sb)) {
+                    ma[x - 1] = true;
+                    mb[y - 1] = true;
+                    if (sa[0] != ' ') real_match = true;
+                    x -= 1;
+                    y -= 1;
+                } else if (dp[(x - 1) * w + y] >= dp[x * w + (y - 1)]) {
+                    x -= 1;
+                } else {
+                    y -= 1;
+                }
+            }
+            if (!real_match) return .{ .a = &.{}, .b = &.{} };
+            var oa: std.ArrayList(Span) = .empty;
+            var ob: std.ArrayList(Span) = .empty;
+            for (ta, ma) |t, matched| {
+                if (matched) continue;
+                if (oa.items.len > 0 and oa.items[oa.items.len - 1].end == t.start) oa.items[oa.items.len - 1].end = t.end else try oa.append(alloc, t);
+            }
+            for (tb, mb) |t, matched| {
+                if (matched) continue;
+                if (ob.items.len > 0 and ob.items[ob.items.len - 1].end == t.start) ob.items[ob.items.len - 1].end = t.end else try ob.append(alloc, t);
+            }
+            return .{ .a = try oa.toOwnedSlice(alloc), .b = try ob.toOwnedSlice(alloc) };
+        }
+    };
+
+    var prng = std.Random.DefaultPrng.init(0xd1ff_c0de);
+    const rnd = prng.random();
+    var sa_buf: [max_intra_tokens]Span = undefined;
+    var sb_buf: [max_intra_tokens]Span = undefined;
+
+    for (0..400) |step| {
+        var la: std.ArrayList(u8) = .empty;
+        defer la.deinit(gpa);
+        var lb: std.ArrayList(u8) = .empty;
+        defer lb.deinit(gpa);
+        const n_a: usize = if (step == 399) 300 else rnd.intRangeAtMost(usize, 0, 28);
+        const n_b: usize = rnd.intRangeAtMost(usize, 0, 28);
+        for (0..n_a) |_| try la.appendSlice(gpa, vocab[rnd.intRangeLessThan(usize, 0, vocab.len)]);
+        for (0..n_b) |_| try lb.appendSlice(gpa, vocab[rnd.intRangeLessThan(usize, 0, vocab.len)]);
+        const ref = try Ref.spans(gpa, la.items, lb.items);
+        defer if (ref.a.len > 0) gpa.free(ref.a);
+        defer if (ref.b.len > 0) gpa.free(ref.b);
+        const got = intraSpansStack(la.items, lb.items, &sa_buf, &sb_buf);
+        try std.testing.expectEqualSlices(Span, ref.a, got.a);
+        try std.testing.expectEqualSlices(Span, ref.b, got.b);
+    }
 }
