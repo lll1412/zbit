@@ -13607,6 +13607,15 @@ fn prepareWorktreeIsolation(
     const wt_path = try alloc.print("{s}/{s}", .{ wt_parent, wt_id });
     errdefer alloc.free(wt_path);
 
+    // Verify `wt_path` does not already exist before arming forced cleanup so a
+    // suffix collision can never delete a pre-existing worktree.
+    if (std.Io.Dir.cwd().access(io, wt_path, .{})) |_| {
+        return error.WorktreePrepareFailed;
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return error.WorktreePrepareFailed,
+    }
+
     var wt_created = true;
     errdefer if (wt_created) {
         _ = cleanupWorktreeIsolation(io, alloc, env_map, repo_root, wt_path, true);
