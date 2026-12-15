@@ -22,6 +22,8 @@ pub const FileReadState = struct {
     mtime_ns: i128,
     size: u64,
     sha256: [32]u8,
+    written_by_mutation: bool = false,
+    mutation_batch_id: u64 = 0,
 };
 
 pub const EditSnapshotRef = struct {
@@ -106,7 +108,7 @@ pub fn statFdIdentity(fd: std.posix.fd_t) !PosixFileIdentity {
     }
 }
 
-/// Queries POSIX file identity (`dev`, `ino`, `uid`, `mode`) for entry `name_z` under open `dir_fd` without following final symlinks.
+/// Queries POSIX file identity (`dev`, `ino`, `uid`, `mode`) for entry `name_z` (`borrowed`) under open `dir_fd` without following final symlinks.
 pub fn statAtIdentity(dir_fd: std.posix.fd_t, name_z: [*:0]const u8) !PosixFileIdentity {
     if (comptime builtin.os.tag == .linux) {
         var stx: std.os.linux.Statx = std.mem.zeroes(std.os.linux.Statx);
@@ -150,7 +152,8 @@ pub fn statAtIdentity(dir_fd: std.posix.fd_t, name_z: [*:0]const u8) !PosixFileI
     }
 }
 
-/// Opens a regular file without blocking on FIFOs/device nodes and (when `follow_symlinks` is false) without following symlinks.
+/// Opens a regular file at `sub_path` (`borrowed`) without blocking on FIFOs/device nodes and (when `follow_symlinks` is false) without following symlinks.
+/// Caller owns the returned `std.Io.File` and must close it.
 pub fn openRegularFileNonBlocking(io: std.Io, dir: std.Io.Dir, sub_path: []const u8, follow_symlinks: bool) !std.Io.File {
     if (comptime builtin.os.tag == .windows) {
         const f = try dir.openFile(io, sub_path, .{});
@@ -187,6 +190,7 @@ pub fn openRegularFileNonBlocking(io: std.Io, dir: std.Io.Dir, sub_path: []const
 }
 
 /// Pinned workspace/anchor/leaf identity captured when an `edit`/`write` call enters approval.
+/// Slice fields (`anchor_abs`, `anchor_rel`, `missing_rel`, `expected_base`) are `owned_transfer` when non-empty and freed via `deinit(alloc)`.
 pub const ApprovedTargetBinding = struct {
     inside_workspace: bool = true,
     ws_dev: u64 = 0,
@@ -213,7 +217,8 @@ pub const ApprovedTargetBinding = struct {
 pub const WorkspaceNodeId = struct { dev: u64, inode: u64 };
 
 /// Resolves and pins deepest existing non-symlink anchor (+ optional workspace and leaf) POSIX identities for `edit`/`write` approval binding (`C2`).
-/// Returned slice fields are owned by `alloc`. Propagates non-`FileNotFound` errors instead of dropping target protection.
+/// `ws_root` and `raw_path` are `borrowed`; returned slice fields are `owned_transfer` (owned by `alloc`, freed via `ApprovedTargetBinding.deinit`).
+/// Propagates non-`FileNotFound` errors instead of dropping target protection.
 pub fn captureApprovedTargetBinding(
     io: std.Io,
     alloc: std.mem.Allocator,
@@ -237,7 +242,7 @@ pub fn captureApprovedTargetBinding(
     var ws_id: PosixFileIdentity = .{ .dev = 0, .ino = 0, .uid = 0, .mode = 0 };
     var cur_dir: std.Io.Dir = undefined;
     var has_dir = false;
-    errdefer if (has_dir) cur_dir.close(io);
+    defer if (has_dir) cur_dir.close(io);
 
     var anchor_id: PosixFileIdentity = undefined;
     var anchor_abs_slice: []const u8 = "";
@@ -626,6 +631,8 @@ pub const ToolCall = struct {
     approved_cwd_inode: ?u64 = null,
     /// Optional approved workspace/anchor/leaf inode binding for `edit`/`write` (`borrowed_in_cb`).
     approved_target: ?ApprovedTargetBinding = null,
+    /// Per-batch identifier assigned by `Scheduler.joinAll` (or caller) to isolate same-batch mutation provenance.
+    batch_id: u64 = 0,
 };
 
 pub const ToolResult = struct {
@@ -1015,6 +1022,7 @@ pub const ManagedJob = struct {
     hard_deadline_ms: i64 = 0,
     timed_out: bool = false,
     descendant_alive: bool = false,
+    descendant_unresolved: bool = false,
     allow_background_descendants: bool = false,
     pidfd: ?std.posix.fd_t = null,
 
@@ -1074,7 +1082,9 @@ pub const ManagedJob = struct {
                     }
                 }
                 if (dir_ok) {
-                    sd.deleteFile(self.io, std.fs.path.basename(p)) catch {};
+                    const bname = std.fs.path.basename(p);
+                    sd.deleteFile(self.io, bname) catch {};
+                    self.manager.unregisterHostSpillFile(bname);
                 }
             }
             self.l0.free(p);
@@ -1103,6 +1113,7 @@ pub const JobManager = struct {
     completed: [completed_limit]?*ManagedJob = @splat(null),
     completed_next: usize = 0,
     next_job_id: u64 = 1,
+    next_batch_id: std.atomic.Value(u64) = .init(1),
     guard_mode: GuardMode = .observe,
     // Retained for caller/config compatibility; omitted `idle_timeout_ms` keeps foreground bash synchronous (no auto-detach).
     default_idle_timeout_ms: u64 = 30_000,
@@ -1110,6 +1121,7 @@ pub const JobManager = struct {
     blobs: ?*store.BlobStore = null,
     state_mutex: std.Io.Mutex = .init,
     mutation_mutex: std.Io.Mutex = .init,
+    spill_mutex: std.Io.Mutex = .init,
     file_states: std.StringHashMapUnmanaged(FileReadState) = .empty,
     reserved_file_state_slots: u32 = 0,
     edit_snapshots: std.ArrayList(EditSnapshotRef) = .empty,
@@ -1142,18 +1154,30 @@ pub const JobManager = struct {
         if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidWorkspaceRoot;
         var ws_dev: ?u64 = null;
         var ws_ino: ?u64 = null;
-        if (std.Io.Dir.cwd().openDir(self.io, path, .{ .follow_symlinks = false })) |d| {
-            var dd = d;
+        if (comptime builtin.os.tag != .windows) {
+            var dd = std.Io.Dir.cwd().openDir(self.io, path, .{ .follow_symlinks = false }) catch return error.InvalidWorkspaceRoot;
             defer dd.close(self.io);
-            if (statFdIdentity(dd.handle)) |id| {
-                if (id.isDir()) {
-                    ws_dev = id.dev;
-                    ws_ino = id.ino;
-                }
-            } else |_| {}
-        } else |_| {}
-        const ws_canon = canonicalizeExistingPath(self.io, self.l0, path) catch null;
-        errdefer if (ws_canon) |c| self.l0.free(c);
+            const id = statFdIdentity(dd.handle) catch return error.InvalidWorkspaceRoot;
+            if (!id.isDir()) return error.InvalidWorkspaceRoot;
+            ws_dev = id.dev;
+            ws_ino = id.ino;
+        } else {
+            var dd = std.Io.Dir.cwd().openDir(self.io, path, .{}) catch return error.InvalidWorkspaceRoot;
+            dd.close(self.io);
+        }
+        const ws_real_z = std.Io.Dir.cwd().realPathFileAlloc(self.io, path, self.l0) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidWorkspaceRoot,
+        };
+        defer self.l0.free(ws_real_z);
+        const ws_canon = if (comptime builtin.os.tag == .macos)
+            canonicalizeMacosPathImpl(self.l0, ws_real_z) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.InvalidWorkspaceRoot,
+            }
+        else
+            try self.l0.dupe(u8, ws_real_z);
+        errdefer self.l0.free(ws_canon);
 
         self.state_mutex.lockUncancelable(self.io);
         defer self.state_mutex.unlock(self.io);
@@ -1174,7 +1198,7 @@ pub const JobManager = struct {
         return .{ .dev = d, .inode = i };
     }
 
-    /// Returns the pinned workspace `(dev, inode)` when `ws_root` is null or refers to the bound workspace root/canonical path.
+    /// Returns the pinned workspace `(dev, inode)` when `ws_root` (`borrowed`, nullable) is null or refers to the bound workspace root/canonical path.
     pub fn getWorkspaceIdentityFor(self: *JobManager, ws_root: ?[]const u8) ?WorkspaceNodeId {
         self.state_mutex.lockUncancelable(self.io);
         defer self.state_mutex.unlock(self.io);
@@ -1263,13 +1287,26 @@ pub const JobManager = struct {
         inode: ?u64 = null,
     };
 
+    fn unregisterHostSpillFile(self: *JobManager, fname: []const u8) void {
+        self.spill_mutex.lockUncancelable(self.io);
+        defer self.spill_mutex.unlock(self.io);
+        var i: usize = 0;
+        while (i < self.host_spill_files.items.len) {
+            if (std.mem.eql(u8, self.host_spill_files.items[i], fname)) {
+                const removed = self.host_spill_files.swapRemove(i);
+                self.l0.free(removed);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
     fn isPathDisjointFromRoots(io: std.Io, alloc: std.mem.Allocator, candidate: []const u8, ws_opt: ?[]const u8, sb_opt: ?SandboxDirs, extra_roots: []const []const u8) bool {
         if (ws_opt) |ws| {
             if (ws.len > 0) {
-                const ws_c = canonicalizeExistingPath(io, alloc, ws) catch null;
-                defer if (ws_c) |c| alloc.free(c);
-                const ws_cmp = ws_c orelse ws;
-                if (pathHasWorkspacePrefix(candidate, ws_cmp) or pathHasWorkspacePrefix(ws_cmp, candidate)) return false;
+                const ws_c = canonicalizeExistingPath(io, alloc, ws) catch return false;
+                defer alloc.free(ws_c);
+                if (pathHasWorkspacePrefix(candidate, ws_c) or pathHasWorkspacePrefix(ws_c, candidate)) return false;
             }
         }
         if (sb_opt) |sb| {
@@ -1279,10 +1316,9 @@ pub const JobManager = struct {
         }
         for (extra_roots) |er| {
             if (er.len > 0) {
-                const er_c = canonicalizeExistingPath(io, alloc, er) catch null;
-                defer if (er_c) |c| alloc.free(c);
-                const er_cmp = er_c orelse er;
-                if (pathHasWorkspacePrefix(candidate, er_cmp) or pathHasWorkspacePrefix(er_cmp, candidate)) return false;
+                const er_c = canonicalizeExistingPath(io, alloc, er) catch return false;
+                defer alloc.free(er_c);
+                if (pathHasWorkspacePrefix(candidate, er_c) or pathHasWorkspacePrefix(er_c, candidate)) return false;
             }
         }
         return true;
@@ -1443,8 +1479,13 @@ pub const JobManager = struct {
                     self.l0.free(dir_path);
                     continue;
                 };
+                const dir_canon = self.l0.dupe(u8, pbuf[0..d_real_len]) catch |err| {
+                    d.close(self.io);
+                    removeCreatedEmptyDirChecked(self.io, self.l0, dir_path, if (fd_id) |id| id.dev else null, if (fd_id) |id| id.ino else null);
+                    self.l0.free(dir_path);
+                    return err;
+                };
                 self.l0.free(dir_path);
-                const dir_canon = try self.l0.dupe(u8, pbuf[0..d_real_len]);
                 if (!isPathDisjointFromRoots(self.io, self.l0, dir_canon, self.workspace_root, self.sandbox_dirs, extra_roots)) {
                     d.close(self.io);
                     removeCreatedEmptyDirChecked(self.io, self.l0, dir_canon, if (fd_id) |id| id.dev else null, if (fd_id) |id| id.ino else null);
@@ -1550,6 +1591,8 @@ pub const JobManager = struct {
             self.l0.free(wsc);
             self.workspace_canon = null;
         }
+        self.spill_mutex.lockUncancelable(self.io);
+        defer self.spill_mutex.unlock(self.io);
         if (self.host_spill_dir_handle) |*sd| {
             var dir_matches_path = true;
             if (self.host_spill_dir_owned_separate) {
@@ -1621,6 +1664,7 @@ pub const JobManager = struct {
         return c;
     }
 
+    /// Records last observed file identity and SHA-256 for `path` (`copied_by_callee` into `self.l0`). Thread-safe via `state_mutex`.
     pub fn recordFileState(self: *JobManager, path: []const u8, st: FileReadState) !void {
         try self.state_mutex.lock(self.io);
         defer self.state_mutex.unlock(self.io);
@@ -1660,6 +1704,7 @@ pub const JobManager = struct {
         return w.toOwnedSlice();
     }
 
+    /// Serializes active and completed job summaries as JSON into `alloc` (`owned_transfer`).
     pub fn listJobsJson(self: *JobManager, alloc: std.mem.Allocator) ![]u8 {
         try self.state_mutex.lock(self.io);
         defer self.state_mutex.unlock(self.io);
@@ -1768,6 +1813,11 @@ pub const Scheduler = struct {
     pub fn joinAll(self: *Scheduler) ![]ToolResult {
         const items = self.pending.items;
         if (items.len == 0) return self.results.items;
+
+        const default_batch_id = self.jobs.next_batch_id.fetchAdd(1, .monotonic);
+        for (items) |*p| {
+            if (p.call.batch_id == 0) p.call.batch_id = default_batch_id;
+        }
 
         var all_parallel_safe = items.len > 1;
         for (items) |p| {
@@ -3891,6 +3941,33 @@ fn detectImageDimensions(bytes: []const u8, mime: []const u8) ?ImageDimensions {
             }
             i += seg_len;
         }
+    } else if (std.mem.eql(u8, mime, "image/webp") and bytes.len >= 24) {
+        if (std.mem.eql(u8, bytes[0..4], "RIFF") and std.mem.eql(u8, bytes[8..12], "WEBP")) {
+            const fourcc = bytes[12..16];
+            if (std.mem.eql(u8, fourcc, "VP8 ") and bytes.len >= 30) {
+                // VP8 keyframe: bit 0 of 24-bit frame tag at [20..23] is 0; start code 0x9d 0x01 0x2a at [23..26].
+                if ((bytes[20] & 0x01) == 0 and bytes[23] == 0x9D and bytes[24] == 0x01 and bytes[25] == 0x2A) {
+                    const raw_w = std.mem.readInt(u16, bytes[26..28], .little);
+                    const raw_h = std.mem.readInt(u16, bytes[28..30], .little);
+                    const w: u32 = @intCast(raw_w & 0x3FFF);
+                    const h: u32 = @intCast(raw_h & 0x3FFF);
+                    if (w > 0 and h > 0) return .{ .width = w, .height = h };
+                }
+            } else if (std.mem.eql(u8, fourcc, "VP8L") and bytes.len >= 25) {
+                // VP8L lossless signature byte 0x2F at offset 20, followed by 14-bit (width-1), (height-1).
+                if (bytes[20] == 0x2F) {
+                    const bits = std.mem.readInt(u32, bytes[21..25], .little);
+                    const w: u32 = (bits & 0x3FFF) + 1;
+                    const h: u32 = ((bits >> 14) & 0x3FFF) + 1;
+                    if (w > 0 and h > 0) return .{ .width = w, .height = h };
+                }
+            } else if (std.mem.eql(u8, fourcc, "VP8X") and bytes.len >= 30) {
+                // VP8X extended header stores 24-bit (canvas_width-1) at [24..27] and (canvas_height-1) at [27..30].
+                const w: u32 = @as(u32, std.mem.readInt(u24, bytes[24..27], .little)) + 1;
+                const h: u32 = @as(u32, std.mem.readInt(u24, bytes[27..30], .little)) + 1;
+                if (w > 0 and h > 0) return .{ .width = w, .height = h };
+            }
+        }
     }
     return null;
 }
@@ -4299,7 +4376,10 @@ fn executeRead(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
             if (prefix.len > 0) try writer.writeAll(prefix);
             try writer.writeAll(clean_body);
             if (trailing_nl == 1) try writer.writeByte('\n');
-            if (out_shown_start.* == 0) out_shown_start.* = line_no;
+            if (out_shown_start.* == 0) {
+                out_shown_start.* = line_no;
+                out_first_full.* = full_line_bytes;
+            }
             out_shown_end.* = line_no;
         }
     }.emit;
@@ -4450,6 +4530,10 @@ fn executeRead(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
                 out.writer.end = if (prev_nl) |nl| nl + 1 else 0;
                 shown_end -= 1;
                 truncated_by_bytes = true;
+            } else if (!first_line_truncated and shown_end == shown_start) {
+                first_line_truncated = true;
+                truncated_by_bytes = true;
+                continue;
             } else {
                 const clip_cap = ReadMaxBytes -| (footer.len + 1);
                 const clipped = utf8TruncatePrefix(out.written(), clip_cap);
@@ -4494,6 +4578,7 @@ fn openParentDirForMutation(
     expected_ws_id: ?WorkspaceNodeId,
     approved_target: ?ApprovedTargetBinding,
     jobs: ?*JobManager,
+    batch_id: u64,
 ) !OpenedMutationParent {
     const res = try resolveNonSymlinkTargetImpl(io, scratch, ws_root, raw_path, .{
         .allow_dir_target = false,
@@ -4667,7 +4752,8 @@ fn openParentDirForMutation(
                     (bt.leaf_inode == null or lst.ino == bt.leaf_inode.?);
                 const matches_session = if (jobs) |jm| blk: {
                     const fs = jm.getFileState(canon_target) orelse break :blk false;
-                    break :blk fs.inode != 0 and fs.dev == lst.dev and fs.inode == lst.ino;
+                    break :blk fs.written_by_mutation and batch_id != 0 and fs.mutation_batch_id == batch_id and
+                        fs.inode != 0 and fs.dev == lst.dev and fs.inode == lst.ino;
                 } else false;
                 if (!matches_bound and !matches_session) return error.TargetIdentityMismatch;
             } else |err| switch (err) {
@@ -4709,6 +4795,7 @@ fn replaceTrackedInDir(
     action_verb: []const u8,
     include_blob_ref: bool,
     sync_noun: []const u8,
+    call_batch_id: u64,
 ) !TrackedReplaceOutcome {
     const alloc = self.jobs.l0;
     const created_new = (before == null);
@@ -4734,8 +4821,10 @@ fn replaceTrackedInDir(
         try self.jobs.edit_snapshots.ensureUnusedCapacity(alloc, 1);
     }
 
-    var reserved_state_key: ?[]u8 = null;
-    errdefer if (reserved_state_key) |rk| alloc.free(rk);
+    // Always reserve both key memory and map capacity BEFORE atomic commit (R5) so concurrent resetTracking/removeFileState cannot panic post-commit.
+    const reserved_state_key = try alloc.dupe(u8, canon_target);
+    var state_key_owned = true;
+    defer if (state_key_owned) alloc.free(reserved_state_key);
     var reserved_slot = false;
     errdefer if (reserved_slot) {
         self.jobs.state_mutex.lockUncancelable(self.io);
@@ -4745,12 +4834,9 @@ fn replaceTrackedInDir(
     {
         try self.jobs.state_mutex.lock(self.io);
         defer self.jobs.state_mutex.unlock(self.io);
-        if (self.jobs.file_states.getPtr(canon_target) == null) {
-            try self.jobs.file_states.ensureUnusedCapacity(alloc, 1 + self.jobs.reserved_file_state_slots);
-            reserved_state_key = try alloc.dupe(u8, canon_target);
-            self.jobs.reserved_file_state_slots += 1;
-            reserved_slot = true;
-        }
+        try self.jobs.file_states.ensureUnusedCapacity(alloc, 1 + self.jobs.reserved_file_state_slots);
+        self.jobs.reserved_file_state_slots += 1;
+        reserved_slot = true;
     }
 
     const pre_msg_ok = if (include_blob_ref and prev_blob_id != null)
@@ -4850,6 +4936,8 @@ fn replaceTrackedInDir(
         .mtime_ns = std.Io.Timestamp.now(self.io, .real).nanoseconds,
         .size = after.len,
         .sha256 = written_sha,
+        .written_by_mutation = true,
+        .mutation_batch_id = call_batch_id,
     };
     {
         self.jobs.state_mutex.lockUncancelable(self.io);
@@ -4860,13 +4948,9 @@ fn replaceTrackedInDir(
         }
         if (self.jobs.file_states.getPtr(canon_target)) |ptr| {
             ptr.* = new_state;
-            if (reserved_state_key) |rk| {
-                alloc.free(rk);
-                reserved_state_key = null;
-            }
         } else {
-            self.jobs.file_states.putAssumeCapacityNoClobber(reserved_state_key.?, new_state);
-            reserved_state_key = null;
+            self.jobs.file_states.putAssumeCapacityNoClobber(reserved_state_key, new_state);
+            state_key_owned = false;
         }
     }
 
@@ -4998,7 +5082,7 @@ fn executeEdit(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
     defer self.jobs.mutation_mutex.unlock(self.io);
 
     const pinned_ws_id = self.jobs.getWorkspaceIdentityFor(ws_root);
-    const opened = openParentDirForMutation(self.io, scratch, ws_root, path, false, call.require_inside_workspace, pinned_ws_id, call.approved_target, self.jobs) catch |err| switch (err) {
+    const opened = openParentDirForMutation(self.io, scratch, ws_root, path, false, call.require_inside_workspace, pinned_ws_id, call.approved_target, self.jobs, call.batch_id) catch |err| switch (err) {
         error.OutsideWorkspace => return makeError(self.l2, slot, call, "[TOOL_DENIED code=OUTSIDE_WORKSPACE] Refusing edit outside approved workspace for '{s}'.", .{path}),
         error.WorkspaceIdentityMismatch, error.TargetIdentityMismatch => return makeError(self.l2, slot, call, "[TOOL_DENIED code=TARGET_MISMATCH] Workspace or ancestor directory identity changed between approval and execution for '{s}'.", .{path}),
         error.FileNotFound => return makeError(self.l2, slot, call, "[EDIT_ERROR path=\"{s}\"] FileNotFound", .{path}),
@@ -5113,6 +5197,7 @@ fn executeEdit(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
         "edited",
         true,
         "modified",
+        call.batch_id,
     ) catch |err| switch (err) {
         error.ConcurrentModification => return makeError(self.l2, slot, call, "[STALE_FILE path=\"{s}\"] File changed concurrently before atomic commit. Call read(\"{s}\") before editing again.", .{ path, path }),
         else => return err,
@@ -5136,6 +5221,7 @@ const EditSpan = struct {
     start: usize,
     len: usize,
     new_text: []const u8,
+    op_idx: usize = 0,
 };
 
 fn normalizeToLfAlloc(alloc: std.mem.Allocator, text: []const u8) ![]u8 {
@@ -5233,14 +5319,17 @@ fn fuzzyNormalizeImpl(alloc: std.mem.Allocator, lf_text: []const u8, record_ckpt
             }
             i += seq_len;
         }
-        while (out.items.len > base_out_len) {
-            const last = out.items[out.items.len - 1];
-            if (last == ' ' or last == '\t' or last == '\r') {
-                out.items.len -= 1;
-                while (ckpts.items.len > 0 and ckpts.items[ckpts.items.len - 1].out_pos >= out.items.len) {
-                    ckpts.items.len -= 1;
-                }
-            } else break;
+        // Only trim trailing horizontal whitespace before an actual '\n' line break so non-'\n'-terminated search fragments preserve boundary whitespace.
+        if (line_it.index != null) {
+            while (out.items.len > base_out_len) {
+                const last = out.items[out.items.len - 1];
+                if (last == ' ' or last == '\t' or last == '\r') {
+                    out.items.len -= 1;
+                    while (ckpts.items.len > 0 and ckpts.items[ckpts.items.len - 1].out_pos >= out.items.len) {
+                        ckpts.items.len -= 1;
+                    }
+                } else break;
+            }
         }
     }
 
@@ -5340,7 +5429,7 @@ fn lookupFuzzyOrigSpan(
                 }
                 peek = pu.end;
             }
-            if (hits_line_end) {
+            if (hits_line_end and peek < lf_text.len and lf_text[peek] == '\n') {
                 orig_pos = peek;
                 continue;
             }
@@ -5371,6 +5460,7 @@ fn mapFuzzySpansToNorm(
             .start = mapped.start,
             .len = mapped.len,
             .new_text = sp.new_text,
+            .op_idx = sp.op_idx,
         };
     }
     return out;
@@ -5574,11 +5664,11 @@ fn computeEdits(alloc: std.mem.Allocator, data: []const u8, ops: []const EditOp,
             if (!matched_exact[oi]) continue;
             const first = std.mem.indexOf(u8, norm_body, op.old_text).?;
             if (!replace_all) {
-                final_spans_list.appendAssumeCapacity(.{ .start = first, .len = op.old_text.len, .new_text = op.new_text });
+                final_spans_list.appendAssumeCapacity(.{ .start = first, .len = op.old_text.len, .new_text = op.new_text, .op_idx = oi });
             } else {
                 var pos: usize = first;
                 while (true) {
-                    final_spans_list.appendAssumeCapacity(.{ .start = pos, .len = op.old_text.len, .new_text = op.new_text });
+                    final_spans_list.appendAssumeCapacity(.{ .start = pos, .len = op.old_text.len, .new_text = op.new_text, .op_idx = oi });
                     pos = std.mem.indexOfPos(u8, norm_body, pos + op.old_text.len, op.old_text) orelse break;
                 }
             }
@@ -5607,13 +5697,13 @@ fn computeEdits(alloc: std.mem.Allocator, data: []const u8, ops: []const EditOp,
             };
             if (!replace_all) {
                 if (std.mem.indexOfPos(u8, fuzzy_body, first + 1, f_old) != null) return .multiple;
-                if (final_spans_list.items.len + fuzzy_spans.items.len >= max_edit_spans) return .too_large;
-                try fuzzy_spans.append(alloc, .{ .start = first, .len = f_old.len, .new_text = op.new_text });
+                if (fuzzy_spans.items.len >= max_edit_spans * 2) return .too_large;
+                try fuzzy_spans.append(alloc, .{ .start = first, .len = f_old.len, .new_text = op.new_text, .op_idx = oi });
             } else {
                 var pos: usize = first;
                 while (true) {
-                    if (final_spans_list.items.len + fuzzy_spans.items.len >= max_edit_spans) return .too_large;
-                    try fuzzy_spans.append(alloc, .{ .start = pos, .len = f_old.len, .new_text = op.new_text });
+                    if (fuzzy_spans.items.len >= max_edit_spans * 2) return .too_large;
+                    try fuzzy_spans.append(alloc, .{ .start = pos, .len = f_old.len, .new_text = op.new_text, .op_idx = oi });
                     pos = std.mem.indexOfPos(u8, fuzzy_body, pos + f_old.len, f_old) orelse break;
                 }
             }
@@ -5623,12 +5713,14 @@ fn computeEdits(alloc: std.mem.Allocator, data: []const u8, ops: []const EditOp,
             defer alloc.free(mapped);
             const exact_base = final_spans_list.items.len;
             if (exact_base == 0) {
+                if (mapped.len > max_edit_spans) return .too_large;
                 try final_spans_list.appendSlice(alloc, mapped);
             } else {
                 const cmpFn = struct {
                     fn lt(_: void, a: EditSpan, b: EditSpan) bool {
                         if (a.start != b.start) return a.start < b.start;
-                        return a.len < b.len;
+                        if (a.len != b.len) return a.len < b.len;
+                        return a.op_idx < b.op_idx;
                     }
                 }.lt;
                 std.mem.sort(EditSpan, final_spans_list.items[0..exact_base], {}, cmpFn);
@@ -5639,8 +5731,17 @@ fn computeEdits(alloc: std.mem.Allocator, data: []const u8, ops: []const EditOp,
                     while (ei < exact_base and final_spans_list.items[ei].start + final_spans_list.items[ei].len <= ms.start) {
                         ei += 1;
                     }
-                    const overlaps = ei < exact_base and final_spans_list.items[ei].start < ms.start + ms.len;
-                    if (!overlaps) {
+                    // Suppress ONLY exact duplicate spans from the SAME edit op; cross-op or partial overlaps are retained and rejected below (H10).
+                    var is_same_op_dup = false;
+                    var ej = ei;
+                    while (ej < exact_base and final_spans_list.items[ej].start < ms.start + ms.len) : (ej += 1) {
+                        const ex = final_spans_list.items[ej];
+                        if (ex.op_idx == ms.op_idx and ex.start == ms.start and ex.len == ms.len) {
+                            is_same_op_dup = true;
+                            break;
+                        }
+                    }
+                    if (!is_same_op_dup) {
                         if (final_spans_list.items.len >= max_edit_spans) return .too_large;
                         final_spans_list.appendAssumeCapacity(ms);
                     }
@@ -5708,7 +5809,7 @@ fn executeWrite(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
     defer self.jobs.mutation_mutex.unlock(self.io);
 
     const pinned_ws_id = self.jobs.getWorkspaceIdentityFor(ws_root);
-    const opened = openParentDirForMutation(self.io, scratch, ws_root, path, true, call.require_inside_workspace, pinned_ws_id, call.approved_target, self.jobs) catch |err| switch (err) {
+    const opened = openParentDirForMutation(self.io, scratch, ws_root, path, true, call.require_inside_workspace, pinned_ws_id, call.approved_target, self.jobs, call.batch_id) catch |err| switch (err) {
         error.OutsideWorkspace => return makeError(self.l2, slot, call, "[TOOL_DENIED code=OUTSIDE_WORKSPACE] Refusing write outside approved workspace for '{s}'.", .{path}),
         error.WorkspaceIdentityMismatch, error.TargetIdentityMismatch => return makeError(self.l2, slot, call, "[TOOL_DENIED code=TARGET_MISMATCH] Workspace or ancestor directory identity changed between approval and execution for '{s}'.", .{path}),
         else => return makeError(self.l2, slot, call, "[WRITE_ERROR path=\"{s}\"] Invalid path ({s}).", .{ path, @errorName(err) }),
@@ -5816,6 +5917,7 @@ fn executeWrite(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
         "wrote",
         false,
         "written",
+        call.batch_id,
     ) catch |err| switch (err) {
         error.PathAlreadyExists => return makeError(self.l2, slot, call, "[TOOL_DENIED code=UNREAD_FILE] Concurrent creation detected for '{s}'; call read(\"{s}\") before overwriting.", .{ path, path }),
         error.ConcurrentModification => return makeError(self.l2, slot, call, "[STALE_FILE path=\"{s}\"] File changed concurrently before atomic commit. Call read(\"{s}\") before overwriting.", .{ path, path }),
@@ -6087,6 +6189,7 @@ fn matchGlobNoBraces(alloc: std.mem.Allocator, raw_pattern: []const u8, rel_path
 }
 
 const max_glob_brace_expansions: usize = 256;
+const max_glob_brace_work: usize = 4096;
 
 const CompiledGlobBranch = union(enum) {
     basename_pat: []const u8,
@@ -6120,8 +6223,9 @@ const CompiledGlob = struct {
         if (maxBraceNestingDepth(pattern) >= 8) return error.GlobPatternTooComplex;
         var list: std.ArrayList(CompiledGlobBranch) = .empty;
         var budget: usize = max_glob_brace_expansions;
+        var work_budget: usize = max_glob_brace_work;
         var exhausted = false;
-        try expandBranch(alloc, pattern, 0, &budget, &exhausted, &list);
+        try expandBranch(alloc, pattern, 0, &budget, &work_budget, &exhausted, &list);
         return .{ .branches = try list.toOwnedSlice(alloc), .exhausted = exhausted };
     }
 
@@ -6130,13 +6234,15 @@ const CompiledGlob = struct {
         pattern: []const u8,
         depth: usize,
         budget: *usize,
+        work_budget: *usize,
         exhausted: *bool,
         out: *std.ArrayList(CompiledGlobBranch),
     ) !void {
-        if (budget.* == 0 or depth >= 64) {
+        if (exhausted.* or budget.* == 0 or work_budget.* == 0 or depth >= 64) {
             exhausted.* = true;
             return;
         }
+        work_budget.* -= 1;
         var open_idx: ?usize = null;
         var brace_depth: usize = 0;
         var close_idx: ?usize = null;
@@ -6186,7 +6292,7 @@ const CompiledGlob = struct {
         var sub_depth: usize = 0;
         var j: usize = 0;
         while (j <= body.len) : (j += 1) {
-            if (budget.* == 0) {
+            if (exhausted.* or budget.* == 0 or work_budget.* == 0) {
                 exhausted.* = true;
                 return;
             }
@@ -6208,7 +6314,8 @@ const CompiledGlob = struct {
                 const alt = body[start..j];
                 const expanded = try alloc.print("{s}{s}{s}", .{ prefix, alt, suffix });
                 defer alloc.free(expanded);
-                try expandBranch(alloc, expanded, depth + 1, budget, exhausted, out);
+                try expandBranch(alloc, expanded, depth + 1, budget, work_budget, exhausted, out);
+                if (exhausted.*) return;
                 start = j + 1;
             }
         }
@@ -6561,9 +6668,24 @@ fn loadAncestorIgnoreRules(
 }
 
 const WalkChildEntry = struct {
-    name: []u8,
+    name_off: u32,
+    name_len: u16,
     kind: std.Io.File.Kind,
     is_symlink: bool,
+
+    fn slice(self: WalkChildEntry, names_buf: []const u8) []const u8 {
+        return names_buf[self.name_off..][0..self.name_len];
+    }
+};
+
+const WalkChildrenPack = struct {
+    entries: []WalkChildEntry,
+    names_buf: []u8,
+
+    fn deinit(self: WalkChildrenPack, backing: std.mem.Allocator) void {
+        if (self.entries.len > 0) backing.free(self.entries);
+        if (self.names_buf.len > 0) backing.free(self.names_buf);
+    }
 };
 
 const WalkDirFrame = struct {
@@ -6571,7 +6693,7 @@ const WalkDirFrame = struct {
     is_root: bool,
     rel_prefix: []u8,
     rule_base_len: usize,
-    children: []WalkChildEntry,
+    children: WalkChildrenPack,
     next_idx: usize = 0,
 
     fn deinit(self: *WalkDirFrame, io: std.Io, backing: std.mem.Allocator, rules: *std.ArrayList(IgnoreRule)) void {
@@ -6579,8 +6701,7 @@ const WalkDirFrame = struct {
             const r = rules.pop().?;
             freeIgnoreRule(backing, r);
         }
-        for (self.children) |ch| backing.free(ch.name);
-        if (self.children.len > 0) backing.free(self.children);
+        self.children.deinit(backing);
         if (self.rel_prefix.len > 0) backing.free(self.rel_prefix);
         if (!self.is_root) self.dir.close(io);
     }
@@ -6594,15 +6715,17 @@ fn buildWalkFrameChildren(
     boundary_root: []const u8,
     cancel_sched: ?*Scheduler,
     cancel_slot: ToolSlot,
-) ![]WalkChildEntry {
+) !WalkChildrenPack {
     var list: std.ArrayList(WalkChildEntry) = .empty;
-    errdefer {
-        for (list.items) |ch| backing.free(ch.name);
-        list.deinit(backing);
-    }
+    defer list.deinit(backing);
+    var names: std.ArrayList(u8) = .empty;
+    errdefer names.deinit(backing);
+    try list.ensureTotalCapacity(backing, 64);
+    try names.ensureTotalCapacity(backing, 1024);
+
     var it = d.iterate();
     var entry_idx: usize = 0;
-    while (it.next(io) catch null) |entry| : (entry_idx += 1) {
+    while (try it.next(io)) |entry| : (entry_idx += 1) {
         if ((entry_idx & 0xff) == 0) {
             if (cancel_sched) |cs| {
                 if (isSlotCancelled(cs, cancel_slot)) return error.ToolCancelled;
@@ -6618,25 +6741,46 @@ fn buildWalkFrameChildren(
             kind = st.kind;
         }
         if (kind != .directory and kind != .file) continue;
-        const name_owned = try backing.dupe(u8, entry.name);
-        list.append(backing, .{ .name = name_owned, .kind = kind, .is_symlink = is_symlink }) catch |err| {
-            backing.free(name_owned);
-            return err;
-        };
+        if (entry.name.len > std.math.maxInt(u16) or names.items.len > std.math.maxInt(u32)) return error.NameTooLong;
+        const off: u32 = @intCast(names.items.len);
+        try names.appendSlice(backing, entry.name);
+        try list.append(backing, .{
+            .name_off = off,
+            .name_len = @intCast(entry.name.len),
+            .kind = kind,
+            .is_symlink = is_symlink,
+        });
     }
+    const raw_names = names.items;
     // Sort matching full-path lexicographical order (`dir/` vs `file` puts `a-b` < `a/b` < `a_b`).
-    std.mem.sort(WalkChildEntry, list.items, {}, struct {
-        fn lt(_: void, a: WalkChildEntry, b: WalkChildEntry) bool {
-            const min_len = @min(a.name.len, b.name.len);
-            const cmp = std.mem.order(u8, a.name[0..min_len], b.name[0..min_len]);
+    std.mem.sort(WalkChildEntry, list.items, raw_names, struct {
+        fn lt(nb: []const u8, a: WalkChildEntry, b: WalkChildEntry) bool {
+            const an = a.slice(nb);
+            const bn = b.slice(nb);
+            const min_len = @min(an.len, bn.len);
+            const cmp = std.mem.order(u8, an[0..min_len], bn[0..min_len]);
             if (cmp != .eq) return cmp == .lt;
-            if (a.name.len == b.name.len) return false;
-            const a_ext: u8 = if (a.name.len == min_len) (if (a.kind == .directory) '/' else 0) else a.name[min_len];
-            const b_ext: u8 = if (b.name.len == min_len) (if (b.kind == .directory) '/' else 0) else b.name[min_len];
+            if (an.len == bn.len) return false;
+            const a_ext: u8 = if (an.len == min_len) (if (a.kind == .directory) '/' else 0) else an[min_len];
+            const b_ext: u8 = if (bn.len == min_len) (if (b.kind == .directory) '/' else 0) else bn[min_len];
             return a_ext < b_ext;
         }
     }.lt);
-    return list.toOwnedSlice(backing);
+    const entries_owned = try list.toOwnedSlice(backing);
+    errdefer if (entries_owned.len > 0) backing.free(entries_owned);
+    const names_owned = try names.toOwnedSlice(backing);
+    return .{ .entries = entries_owned, .names_buf = names_owned };
+}
+
+fn verifyPinnedWorkspaceNode(io: std.Io, ws_root: []const u8, expected_ws_id: ?WorkspaceNodeId) !void {
+    if (comptime builtin.os.tag == .windows) return;
+    const ew = expected_ws_id orelse return;
+    var ws_dir = std.Io.Dir.cwd().openDir(io, ws_root, .{ .follow_symlinks = false }) catch return error.WorkspaceContainmentViolation;
+    defer ws_dir.close(io);
+    const cur_id = statFdIdentity(ws_dir.handle) catch return error.WorkspaceContainmentViolation;
+    if (!cur_id.isDir() or cur_id.dev != ew.dev or cur_id.ino != ew.inode) {
+        return error.WorkspaceContainmentViolation;
+    }
 }
 
 fn walkStreamingFiles(
@@ -6644,6 +6788,7 @@ fn walkStreamingFiles(
     alloc: std.mem.Allocator,
     dir_backing: std.mem.Allocator,
     ws_root_opt: ?[]const u8,
+    expected_ws_id: ?WorkspaceNodeId,
     root_open_path: []const u8,
     ignore_truncated: ?*bool,
     cancel_sched: ?*Scheduler,
@@ -6653,6 +6798,9 @@ fn walkStreamingFiles(
 ) !void {
     if (cancel_sched) |cs| {
         if (isSlotCancelled(cs, cancel_slot)) return error.ToolCancelled;
+    }
+    if (ws_root_opt) |ws| {
+        try verifyPinnedWorkspaceNode(io, ws, expected_ws_id);
     }
     var root_dir = try std.Io.Dir.cwd().openDir(io, root_open_path, .{ .iterate = true });
     defer root_dir.close(io);
@@ -6683,7 +6831,9 @@ fn walkStreamingFiles(
         break :blk ws_real_z;
     } else root_real_z;
 
-    try visited_dirs.put(dir_backing, try dir_backing.dupe(u8, root_real_z), {});
+    try visited_dirs.ensureUnusedCapacity(dir_backing, 1);
+    const root_vkey = try dir_backing.dupe(u8, root_real_z);
+    visited_dirs.putAssumeCapacityNoClobber(root_vkey, {});
     loadAncestorIgnoreRules(io, alloc, dir_backing, root_dir, root_real_z, &rules, ignore_truncated);
 
     var stack: std.ArrayList(WalkDirFrame) = .empty;
@@ -6701,10 +6851,7 @@ fn walkStreamingFiles(
         parseIgnoreFileInto(io, dir_backing, root_dir, ".gitignore", "", "", &rules, ignore_truncated);
         parseIgnoreFileInto(io, dir_backing, root_dir, ".ignore", "", "", &rules, ignore_truncated);
         const root_children = try buildWalkFrameChildren(io, dir_backing, alloc, root_dir, boundary_root, cancel_sched, cancel_slot);
-        errdefer {
-            for (root_children) |ch| dir_backing.free(ch.name);
-            if (root_children.len > 0) dir_backing.free(root_children);
-        }
+        errdefer root_children.deinit(dir_backing);
         try stack.append(dir_backing, .{
             .dir = root_dir,
             .is_root = true,
@@ -6724,33 +6871,34 @@ fn walkStreamingFiles(
         }
         const top_idx = stack.items.len - 1;
         const frame = &stack.items[top_idx];
-        if (frame.next_idx >= frame.children.len) {
+        if (frame.next_idx >= frame.children.entries.len) {
             var done_frame = stack.pop().?;
             done_frame.deinit(io, dir_backing, &rules);
             continue;
         }
 
-        const entry = frame.children[frame.next_idx];
+        const entry = frame.children.entries[frame.next_idx];
+        const entry_name = entry.slice(frame.children.names_buf);
         frame.next_idx += 1;
 
         _ = match_arena.reset(.retain_capacity);
         const m_alloc = match_arena.allocator();
 
         const rel_path: []const u8 = if (frame.rel_prefix.len == 0)
-            entry.name
-        else if (frame.rel_prefix.len + 1 + entry.name.len <= rel_buf.len) blk: {
+            entry_name
+        else if (frame.rel_prefix.len + 1 + entry_name.len <= rel_buf.len) blk: {
             @memcpy(rel_buf[0..frame.rel_prefix.len], frame.rel_prefix);
             rel_buf[frame.rel_prefix.len] = '/';
-            @memcpy(rel_buf[frame.rel_prefix.len + 1 ..][0..entry.name.len], entry.name);
-            break :blk rel_buf[0 .. frame.rel_prefix.len + 1 + entry.name.len];
-        } else try m_alloc.print("{s}/{s}", .{ frame.rel_prefix, entry.name });
+            @memcpy(rel_buf[frame.rel_prefix.len + 1 ..][0..entry_name.len], entry_name);
+            break :blk rel_buf[0 .. frame.rel_prefix.len + 1 + entry_name.len];
+        } else try m_alloc.print("{s}/{s}", .{ frame.rel_prefix, entry_name });
 
         if (entry.kind == .directory) {
-            if (shouldSkipVcsOrCacheDir(entry.name)) continue;
-            if (isDefaultBuildOutputDir(entry.name) and !hasNegationRuleForDir(m_alloc, rules.items, entry.name, rel_path)) continue;
-            if (isIgnoredByRules(m_alloc, rules.items, rel_path, entry.name, true)) continue;
+            if (shouldSkipVcsOrCacheDir(entry_name)) continue;
+            if (isDefaultBuildOutputDir(entry_name) and !hasNegationRuleForDir(m_alloc, rules.items, entry_name, rel_path)) continue;
+            if (isIgnoredByRules(m_alloc, rules.items, rel_path, entry_name, true)) continue;
 
-            var sub_dir = frame.dir.openDir(io, entry.name, .{ .iterate = true }) catch continue;
+            var sub_dir = frame.dir.openDir(io, entry_name, .{ .iterate = true }) catch continue;
             var sub_owned = true;
             defer if (sub_owned) sub_dir.close(io);
 
@@ -6773,11 +6921,11 @@ fn walkStreamingFiles(
             const child_rule_base = rules.items.len;
             parseIgnoreFileInto(io, dir_backing, sub_dir, ".gitignore", "", child_prefix, &rules, ignore_truncated);
             parseIgnoreFileInto(io, dir_backing, sub_dir, ".ignore", "", child_prefix, &rules, ignore_truncated);
-            const child_children = try buildWalkFrameChildren(io, dir_backing, m_alloc, sub_dir, boundary_root, cancel_sched, cancel_slot);
-            errdefer {
-                for (child_children) |ch| dir_backing.free(ch.name);
-                if (child_children.len > 0) dir_backing.free(child_children);
-            }
+            const child_children = buildWalkFrameChildren(io, dir_backing, m_alloc, sub_dir, boundary_root, cancel_sched, cancel_slot) catch |err| switch (err) {
+                error.ToolCancelled, error.OutOfMemory => return err,
+                else => return err,
+            };
+            errdefer child_children.deinit(dir_backing);
             try stack.ensureUnusedCapacity(dir_backing, 1);
             if (staged_vkey) |vk| {
                 visited_dirs.putAssumeCapacityNoClobber(vk, {});
@@ -6792,12 +6940,12 @@ fn walkStreamingFiles(
             });
             sub_owned = false;
         } else if (entry.kind == .file) {
-            if (isIgnoredByRules(m_alloc, rules.items, rel_path, entry.name, false)) continue;
+            if (isIgnoredByRules(m_alloc, rules.items, rel_path, entry_name, false)) continue;
             if (entry.is_symlink) {
-                const target_real = frame.dir.realPathFileAlloc(io, entry.name, m_alloc) catch continue;
+                const target_real = frame.dir.realPathFileAlloc(io, entry_name, m_alloc) catch continue;
                 if (!pathHasWorkspacePrefix(target_real, boundary_root)) continue;
             }
-            const keep_going = try onFile(ctx, frame.dir, entry.name, rel_path, entry.is_symlink);
+            const keep_going = try onFile(ctx, frame.dir, entry_name, rel_path, entry.is_symlink);
             if (!keep_going) return;
         }
     }
@@ -6843,21 +6991,25 @@ fn executeFind(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
         alloc: std.mem.Allocator,
         compiled: CompiledGlob,
         matches: std.ArrayList([]const u8) = .empty,
-        collect_cap: usize,
+        max_keep: usize,
+        has_more: bool = false,
 
         fn onFile(c: *@This(), _: std.Io.Dir, _: []const u8, rel_path: []const u8, _: bool) !bool {
             if (c.compiled.matches(c.alloc, rel_path)) {
-                if (c.matches.items.len >= c.collect_cap) return false;
+                if (c.matches.items.len >= c.max_keep) {
+                    c.has_more = true;
+                    return false;
+                }
                 try c.matches.append(c.alloc, try c.alloc.dupe(u8, rel_path));
             }
             return true;
         }
     };
 
-    const max_collect: usize = @min(max_res + 1, 100_000);
+    const pinned_ws_id = if (ws_root) |wr| self.jobs.getWorkspaceIdentityFor(wr) else null;
     var ignore_truncated = false;
-    var fctx: FindCtx = .{ .alloc = scratch, .compiled = compiled, .collect_cap = max_collect };
-    walkStreamingFiles(self.io, scratch, self.jobs.l0, ws_root, root_open, &ignore_truncated, self, slot, &fctx, FindCtx.onFile) catch |err| switch (err) {
+    var fctx: FindCtx = .{ .alloc = scratch, .compiled = compiled, .max_keep = max_res };
+    walkStreamingFiles(self.io, scratch, self.jobs.l0, ws_root, pinned_ws_id, root_open, &ignore_truncated, self, slot, &fctx, FindCtx.onFile) catch |err| switch (err) {
         error.ToolCancelled => return makeError(self.l2, slot, call, "[TOOL_CANCELLED] Cancelled during find.", .{}),
         error.WorkspaceContainmentViolation => return makeError(self.l2, slot, call, "[FIND_ERROR path=\"{s}\"] Path escapes workspace root.", .{root}),
         else => return makeError(self.l2, slot, call, "[FIND_ERROR path=\"{s}\"] {s}", .{ root, @errorName(err) }),
@@ -6874,7 +7026,7 @@ fn executeFind(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
 
     var out: std.Io.Writer.Allocating = .init(scratch);
     var count: usize = 0;
-    var limit_reached = false;
+    var limit_reached = fctx.has_more;
     var bytes_truncated = false;
     const max_bytes: usize = 50 * 1024;
 
@@ -8044,6 +8196,23 @@ fn executeGrep(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
 
                 var pos: usize = 0;
                 while (pos < slice.len) {
+                    if (s.context_lines == 0 and s.line_buf.items.len == 0 and !cur_line_overflowed and after_rem == 0) {
+                        if (s.matcher.* == .literal and !s.matcher.literal.ignore_case) {
+                            const lit_pat = s.matcher.literal.pat;
+                            if (std.mem.indexOfPos(u8, slice, pos, lit_pat)) |hp| {
+                                const ls = if (std.mem.lastIndexOfScalar(u8, slice[pos..hp], '\n')) |rel_nl| pos + rel_nl + 1 else pos;
+                                if (ls > pos) {
+                                    line_no += std.mem.count(u8, slice[pos..ls], "\n");
+                                    pos = ls;
+                                }
+                            } else if (std.mem.lastIndexOfScalar(u8, slice[pos..], '\n')) |rel_last_nl| {
+                                const after_nl = pos + rel_last_nl + 1;
+                                line_no += std.mem.count(u8, slice[pos..after_nl], "\n");
+                                pos = after_nl;
+                                if (pos >= slice.len) break;
+                            }
+                        }
+                    }
                     const nl_opt = std.mem.indexOfScalarPos(u8, slice, pos, '\n');
                     const end = nl_opt orelse slice.len;
                     const seg = slice[pos..end];
@@ -8155,6 +8324,7 @@ fn executeGrep(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
 
         fn onWalkFile(st: *@This(), parent_dir: std.Io.Dir, entry_name: []const u8, rel_path: []const u8, is_symlink: bool) !bool {
             if (isSlotCancelled(st.sched, st.slot)) return error.ToolCancelled;
+            if (st.limit_reached or st.bytes_truncated) return false;
             if (st.compiled_glob) |cg| {
                 if (!cg.matches(st.alloc, rel_path)) return true;
             }
@@ -8215,6 +8385,11 @@ fn executeGrep(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
     defer state.deinit();
 
     if (root_st.kind == .file) {
+        if (ws_root) |ws| {
+            verifyPinnedWorkspaceNode(self.io, ws, self.jobs.getWorkspaceIdentityFor(ws)) catch {
+                return makeError(self.l2, slot, call, "[GREP_ERROR path=\"{s}\"] Path escapes workspace root.", .{root});
+            };
+        }
         const file = openRegularFileNonBlocking(self.io, std.Io.Dir.cwd(), root_real_z, false) catch |err| {
             return makeError(self.l2, slot, call, "[GREP_ERROR path=\"{s}\"] {s}", .{ root, @errorName(err) });
         };
@@ -8226,7 +8401,8 @@ fn executeGrep(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
         const clean_disp = try sanitizeUtf8Alloc(scratch, if (disp.len > 0) disp else root);
         _ = try state.scanFile(file, clean_disp);
     } else if (root_st.kind == .directory) {
-        walkStreamingFiles(self.io, scratch, self.jobs.l0, ws_root, root_open, &ignore_truncated, self, slot, &state, GrepState.onWalkFile) catch |err| switch (err) {
+        const pinned_ws_id = if (ws_root) |wr| self.jobs.getWorkspaceIdentityFor(wr) else null;
+        walkStreamingFiles(self.io, scratch, self.jobs.l0, ws_root, pinned_ws_id, root_open, &ignore_truncated, self, slot, &state, GrepState.onWalkFile) catch |err| switch (err) {
             error.ToolCancelled => return makeError(self.l2, slot, call, "[TOOL_CANCELLED] Cancelled during grep.", .{}),
             error.WorkspaceContainmentViolation => return makeError(self.l2, slot, call, "[GREP_ERROR path=\"{s}\"] Path escapes workspace root.", .{root}),
             else => return makeError(self.l2, slot, call, "[GREP_ERROR path=\"{s}\"] {s}", .{ root, @errorName(err) }),
@@ -8340,12 +8516,21 @@ const ProcStatEntry = struct {
     start_ticks: u64,
 };
 
-fn readProcStatEntryLinux(io: std.Io, pid: std.posix.pid_t) ?ProcStatEntry {
-    if (comptime builtin.os.tag != .linux) return null;
-    if (pid <= 0) return null;
+const ProcStatReadResult = union(enum) {
+    ok: ProcStatEntry,
+    not_found,
+    io_or_parse_err,
+};
+
+fn readProcStatDetailedLinux(io: std.Io, pid: std.posix.pid_t) ProcStatReadResult {
+    if (comptime builtin.os.tag != .linux) return .not_found;
+    if (pid <= 0) return .not_found;
     var pbuf: [64]u8 = undefined;
-    const path = std.fmt.bufPrint(&pbuf, "/proc/{d}/stat", .{pid}) catch return null;
-    const f = std.Io.Dir.openFileAbsolute(io, path, .{}) catch return null;
+    const path = std.fmt.bufPrint(&pbuf, "/proc/{d}/stat", .{pid}) catch return .io_or_parse_err;
+    const f = std.Io.Dir.openFileAbsolute(io, path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return .not_found,
+        else => return .io_or_parse_err,
+    };
     defer f.close(io);
     var raw: [512]u8 = undefined;
     const n: usize = blk: {
@@ -8354,12 +8539,13 @@ fn readProcStatEntryLinux(io: std.Io, pid: std.posix.pid_t) ?ProcStatEntry {
             switch (std.os.linux.errno(rc)) {
                 .SUCCESS => break :blk @intCast(rc),
                 .INTR => continue,
-                else => return null,
+                .NOENT, .SRCH => return .not_found,
+                else => return .io_or_parse_err,
             }
         }
     };
     const slice = raw[0..n];
-    const rparen = std.mem.lastIndexOfScalar(u8, slice, ')') orelse return null;
+    const rparen = std.mem.lastIndexOfScalar(u8, slice, ')') orelse return .io_or_parse_err;
     var tok = std.mem.tokenizeScalar(u8, slice[rparen + 1 ..], ' ');
     var field: usize = 3;
     var state: u8 = 0;
@@ -8371,16 +8557,17 @@ fn readProcStatEntryLinux(io: std.Io, pid: std.posix.pid_t) ?ProcStatEntry {
     while (tok.next()) |part| : (field += 1) {
         switch (field) {
             3 => state = if (part.len > 0) part[0] else 0,
-            4 => ppid = std.fmt.parseInt(std.posix.pid_t, part, 10) catch 0,
-            5 => pgrp = std.fmt.parseInt(std.posix.pid_t, part, 10) catch 0,
-            6 => sid = std.fmt.parseInt(std.posix.pid_t, part, 10) catch 0,
-            14, 15 => total_ticks += std.fmt.parseInt(u64, part, 10) catch 0,
-            22 => start_ticks = std.fmt.parseInt(u64, part, 10) catch 0,
+            4 => ppid = std.fmt.parseInt(std.posix.pid_t, part, 10) catch return .io_or_parse_err,
+            5 => pgrp = std.fmt.parseInt(std.posix.pid_t, part, 10) catch return .io_or_parse_err,
+            6 => sid = std.fmt.parseInt(std.posix.pid_t, part, 10) catch return .io_or_parse_err,
+            14, 15 => total_ticks += std.fmt.parseInt(u64, part, 10) catch return .io_or_parse_err,
+            22 => start_ticks = std.fmt.parseInt(u64, part, 10) catch return .io_or_parse_err,
             else => {},
         }
         if (field > 22) break;
     }
-    return .{
+    if (field <= 22) return .io_or_parse_err;
+    return .{ .ok = .{
         .pid = pid,
         .state = state,
         .ppid = ppid,
@@ -8388,6 +8575,13 @@ fn readProcStatEntryLinux(io: std.Io, pid: std.posix.pid_t) ?ProcStatEntry {
         .sid = sid,
         .ticks = total_ticks,
         .start_ticks = start_ticks,
+    } };
+}
+
+fn readProcStatEntryLinux(io: std.Io, pid: std.posix.pid_t) ?ProcStatEntry {
+    return switch (readProcStatDetailedLinux(io, pid)) {
+        .ok => |st| st,
+        .not_found, .io_or_parse_err => null,
     };
 }
 
@@ -8524,14 +8718,21 @@ fn scanProcTreeLinux(
         const entry = entry_opt orelse break;
         if (entry.name.len == 0 or entry.name[0] < '0' or entry.name[0] > '9') continue;
         const pid = std.fmt.parseInt(std.posix.pid_t, entry.name, 10) catch continue;
-        const st = readProcStatEntryLinux(io, pid) orelse continue;
+        const st = switch (readProcStatDetailedLinux(io, pid)) {
+            .ok => |s| s,
+            .not_found => continue,
+            .io_or_parse_err => {
+                if (out_incomplete) |inc| inc.* = true;
+                continue;
+            },
+        };
         if (st.state == 'Z' and (root_reaped or st.pid != root_pid)) continue;
         if (root_reaped and pgid > 0 and st.pid == pgid and min_start_ticks > 0 and st.start_ticks != min_start_ticks) {
             // Leader PID was recycled by the OS after reap; do not blindly match recycled pgid.
             pgid_reused = true;
         }
         const match_root = (!root_reaped and st.pid == root_pid and st.state != 'Z');
-        const match_pgid = (pgid > 0 and !pgid_reused and st.pgrp == pgid and (!root_reaped or min_start_ticks == 0 or st.start_ticks >= min_start_ticks));
+        const match_pgid = (pgid > 0 and !pgid_reused and st.pgrp == pgid and (!root_reaped or (min_start_ticks > 0 and st.start_ticks >= min_start_ticks)));
         const matched = match_root or match_pgid;
         entries.append(alloc, .{ .stat = st, .in_tree = matched }) catch {
             scan_oom = true;
@@ -8608,7 +8809,8 @@ fn scanProcTreeLinux(
         }
         if (out_pgids) |pgids| {
             if (out_alloc) |pa| {
-                if (!pgid_reused and e.pgrp > 0 and e.pgrp != pgid) {
+                const start_verified = (e.start_ticks > 0 and (min_start_ticks == 0 or e.start_ticks >= min_start_ticks));
+                if (!pgid_reused and e.pgrp > 0 and e.pgrp != pgid and start_verified) {
                     var dup = false;
                     for (pgids.items) |existing| {
                         if (existing.pgid == e.pgrp) {
@@ -8649,9 +8851,10 @@ fn revalidateTrackedPidForKill(io: std.Io, tracked: TrackedProcPid, min_start_ti
 
 fn revalidateTrackedPgidForKill(io: std.Io, tpg: TrackedProcPgid, min_start_ticks: u64) bool {
     if (comptime builtin.os.tag != .linux) return true;
+    if (tpg.rep_start_ticks == 0) return false;
     const st = readProcStatEntryLinux(io, tpg.rep_pid) orelse return false;
     if (st.state == 'Z' or st.pgrp != tpg.pgid) return false;
-    if (tpg.rep_start_ticks > 0) return st.start_ticks == tpg.rep_start_ticks;
+    if (st.start_ticks != tpg.rep_start_ticks) return false;
     return min_start_ticks == 0 or st.start_ticks >= min_start_ticks;
 }
 
@@ -8671,6 +8874,7 @@ fn checkSurvivingDescendants(io: std.Io, pgid: std.posix.pid_t, start_ticks: u64
         else => pgid_probe_alive = false,
     };
     if (comptime builtin.os.tag == .linux) {
+        if (start_ticks == 0) return .unknown;
         var incomplete = false;
         const found = scanProcTreeLinux(io, pgid, pgid, start_ticks, true, null, null, null, null, &incomplete);
         if (found != null) return .alive;
@@ -8847,11 +9051,11 @@ fn openJobSpillFileLocked(job: *ManagedJob) bool {
                 .SUCCESS => {
                     job.spill_fd = .{ .handle = @intCast(file_rc), .flags = .{ .nonblocking = false } };
                     job.spill_path = full_path;
-                    const tracked = job.l0.dupe(u8, fname) catch null;
+                    const tracked = job.manager.l0.dupe(u8, fname) catch null;
                     if (tracked) |tf| {
-                        job.manager.state_mutex.lockUncancelable(job.io);
+                        job.manager.spill_mutex.lockUncancelable(job.io);
                         job.manager.host_spill_files.append(job.manager.l0, tf) catch job.manager.l0.free(tf);
-                        job.manager.state_mutex.unlock(job.io);
+                        job.manager.spill_mutex.unlock(job.io);
                     }
                     return true;
                 },
@@ -8882,11 +9086,11 @@ fn openJobSpillFileLocked(job: *ManagedJob) bool {
             };
             job.spill_fd = f;
             job.spill_path = full_path;
-            const tracked = job.l0.dupe(u8, fname) catch null;
+            const tracked = job.manager.l0.dupe(u8, fname) catch null;
             if (tracked) |tf| {
-                job.manager.state_mutex.lockUncancelable(job.io);
+                job.manager.spill_mutex.lockUncancelable(job.io);
                 job.manager.host_spill_files.append(job.manager.l0, tf) catch job.manager.l0.free(tf);
-                job.manager.state_mutex.unlock(job.io);
+                job.manager.spill_mutex.unlock(job.io);
             }
             return true;
         }
@@ -8916,7 +9120,9 @@ fn writeJobSpillLocked(job: *ManagedJob, data: []const u8) bool {
                     }
                 }
                 if (dir_ok) {
-                    sd.deleteFile(job.io, std.fs.path.basename(p)) catch {};
+                    const bname = std.fs.path.basename(p);
+                    sd.deleteFile(job.io, bname) catch {};
+                    job.manager.unregisterHostSpillFile(bname);
                 }
             }
             job.l0.free(p);
@@ -9094,16 +9300,20 @@ fn reapChildTask(job: *ManagedJob) void {
         if (!already_killed and !allow_bg) {
             killJobGroupOnce(job.io, job);
         }
+        var unknown_polls: usize = 0;
+        var resolved_none = false;
         while (true) {
-            job.mutex.lockUncancelable(job.io);
-            if (job.pgid_killed) {
-                if (checkSurvivingDescendants(job.io, pgid, start_ticks) == .none) {
-                    job.mutex.unlock(job.io);
-                    break;
-                }
+            const st = checkSurvivingDescendants(job.io, pgid, start_ticks);
+            if (st == .none) {
+                resolved_none = true;
+                break;
             }
-            job.mutex.unlock(job.io);
-            if (checkSurvivingDescendants(job.io, pgid, start_ticks) == .none) break;
+            if (st == .unknown) {
+                unknown_polls += 1;
+                if (unknown_polls >= 10) break;
+            } else {
+                unknown_polls = 0;
+            }
             job.mutex.lockUncancelable(job.io);
             _ = job.state_cond.waitTimeout(job.io, &job.mutex, .{
                 .duration = .{
@@ -9115,6 +9325,7 @@ fn reapChildTask(job: *ManagedJob) void {
         }
         job.mutex.lockUncancelable(job.io);
         job.descendant_alive = false;
+        job.descendant_unresolved = !resolved_none;
     }
     job.notifyProgressAndUnlock();
 }
@@ -9257,6 +9468,21 @@ fn executeBash(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
     }
     if (effective_policy.private_cache_dir == null) {
         if (sb_dirs) |d| effective_policy.private_cache_dir = d.cache_dir;
+    }
+
+    if (effective_policy.enforcement != .off and effective_policy.scope != .unrestricted) {
+        effective_policy.workspace_root = canonicalizeExistingPath(self.io, self.l2, effective_policy.workspace_root) catch {
+            return makeError(self.l2, slot, call, "[SANDBOX_ERROR code=INVALID_POLICY] Unable to canonicalize sandbox workspace root.", .{});
+        };
+        if (effective_policy.extra_write_roots.len > 0) {
+            const canon_extra = try self.l2.alloc([]const u8, effective_policy.extra_write_roots.len);
+            for (effective_policy.extra_write_roots, 0..) |er, i| {
+                canon_extra[i] = canonicalizeExistingPath(self.io, self.l2, er) catch {
+                    return makeError(self.l2, slot, call, "[SANDBOX_ERROR code=INVALID_POLICY] Unable to canonicalize sandbox writable root '{s}'.", .{er});
+                };
+            }
+            effective_policy.extra_write_roots = canon_extra;
+        }
     }
 
     if (effective_policy.enforcement == .off or effective_policy.scope == .unrestricted) {
@@ -10739,9 +10965,28 @@ fn prepareSandboxDirsImpl(
     if (!isValidSandboxPath(base_parent) or !isSafeSandboxLabel(label)) {
         return error.InvalidSandboxPolicy;
     }
+    const mode_0700: std.Io.Dir.Permissions = if (comptime builtin.os.tag != .windows) .fromMode(0o700) else .default_dir;
+    _ = try std.Io.Dir.createDirPathStatus(.cwd(), io, base_parent, mode_0700);
+    var base_dir = std.Io.Dir.openDirAbsolute(io, base_parent, .{ .follow_symlinks = false }) catch return error.InvalidSandboxPolicy;
+    defer base_dir.close(io);
 
+    // Exclusive creation of root_dir prevents adopting pre-existing directories that deinit later deletes recursively (C1).
+    base_dir.createDir(io, label, mode_0700) catch return error.InvalidSandboxPolicy;
     const root_raw = try std.fs.path.join(alloc, &.{ base_parent, label });
     defer alloc.free(root_raw);
+    errdefer base_dir.deleteDir(io, label) catch {};
+
+    var root_dir_fd = std.Io.Dir.openDirAbsolute(io, root_raw, .{ .iterate = true, .follow_symlinks = false }) catch return error.InvalidSandboxPolicy;
+    var root_fd_open = true;
+    defer if (root_fd_open) root_dir_fd.close(io);
+    if (comptime builtin.os.tag != .windows) {
+        try root_dir_fd.setPermissions(io, mode_0700);
+        const uid: u32 = if (comptime builtin.os.tag == .linux) @intCast(std.os.linux.getuid()) else @intCast(std.c.getuid());
+        if (JobManager.verifyPrivateOwnedDir(root_dir_fd, uid) == null) return error.InvalidSandboxPolicy;
+    }
+    root_dir_fd.close(io);
+    root_fd_open = false;
+
     const tmp_raw = try std.fs.path.join(alloc, &.{ root_raw, "tmp" });
     defer alloc.free(tmp_raw);
     const cache_raw = try std.fs.path.join(alloc, &.{ root_raw, "cache" });
@@ -10753,7 +10998,6 @@ fn prepareSandboxDirsImpl(
     const xdg_raw = try std.fs.path.join(alloc, &.{ cache_raw, "xdg" });
     defer alloc.free(xdg_raw);
 
-    try createPrivateDir0700(io, root_raw);
     try createPrivateDir0700(io, tmp_raw);
     try createPrivateDir0700(io, cache_raw);
     try createPrivateDir0700(io, zig_local_raw);
@@ -11126,13 +11370,16 @@ fn isLinuxLocaleInstalledUncached(io: std.Io, raw: []const u8) LocaleProbeState 
     const norm_opt = normalizeGlibcLocaleName(&norm_buf, raw);
 
     var saw_stat_err = false;
+    var saw_archive_partial = false;
     var path_buf: [160]u8 = undefined;
     if (std.fmt.bufPrint(&path_buf, "/usr/lib/locale/{s}", .{raw})) |p| {
         if (std.Io.Dir.cwd().statFile(io, p, .{})) |_| return .installed else |err| switch (err) {
             error.FileNotFound, error.NotDir => {},
             else => saw_stat_err = true,
         }
-    } else |_| {}
+    } else |_| {
+        saw_stat_err = true;
+    }
     if (norm_opt) |norm| {
         if (!std.mem.eql(u8, norm, raw)) {
             if (std.fmt.bufPrint(&path_buf, "/usr/lib/locale/{s}", .{norm})) |p| {
@@ -11140,7 +11387,9 @@ fn isLinuxLocaleInstalledUncached(io: std.Io, raw: []const u8) LocaleProbeState 
                     error.FileNotFound, error.NotDir => {},
                     else => saw_stat_err = true,
                 }
-            } else |_| {}
+            } else |_| {
+                saw_stat_err = true;
+            }
         }
     }
 
@@ -11169,8 +11418,14 @@ fn isLinuxLocaleInstalledUncached(io: std.Io, raw: []const u8) LocaleProbeState 
             if (name_off == 0 or locrec_off == 0) continue;
             var name_buf: [128]u8 = undefined;
             const n = f.readPositionalAll(io, &name_buf, name_off) catch return .unknown;
-            if (n == 0) continue;
-            const nul_pos = std.mem.indexOfScalar(u8, name_buf[0..n], 0) orelse continue;
+            if (n == 0) {
+                saw_archive_partial = true;
+                continue;
+            }
+            const nul_pos = std.mem.indexOfScalar(u8, name_buf[0..n], 0) orelse {
+                saw_archive_partial = true;
+                continue;
+            };
             const entry_name = name_buf[0..nul_pos];
             if (std.mem.eql(u8, entry_name, raw)) return .installed;
             if (norm_opt) |norm| {
@@ -11179,7 +11434,7 @@ fn isLinuxLocaleInstalledUncached(io: std.Io, raw: []const u8) LocaleProbeState 
         }
         slot_idx += batch;
     }
-    return .missing;
+    return if (saw_stat_err or saw_archive_partial) .unknown else .missing;
 }
 
 fn checkLinuxLocaleInstalled(io: std.Io, raw_in: []const u8) LocaleProbeState {
@@ -15567,5 +15822,241 @@ test "qa Pass-4 hardening: C2 anchor mismatch, P1-2 cwd mismatch, P1-3 root ws, 
         const rc = try sched.joinAll();
         try std.testing.expect(rc[0].is_error and std.mem.indexOf(u8, rc[0].content, "TOOL_CANCELLED") != null);
         try std.testing.expect(rc[1].is_error and std.mem.indexOf(u8, rc[1].content, "TOOL_CANCELLED") != null);
+    }
+}
+
+test "qa Pass-5 hardening: P1 FD non-leak, spill lock safety, C2 read bypass, fuzzy whitespace, H10 overlap/250k, M12 64x, M6, L1 WebP, C1 root, R4 32MiB" {
+    if (comptime builtin.os.tag == .windows) return;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "ws");
+    const ws_abs = try tmp.dir.realPathFileAlloc(io, "ws", gpa);
+    defer gpa.free(ws_abs);
+
+    var jobs = JobManager.init(gpa, io);
+    defer jobs.deinit();
+    try jobs.setWorkspaceRoot(ws_abs);
+
+    var reg = try Registry.initProfile(gpa, .full, false);
+    defer reg.deinit();
+
+    var l2_arena = std.heap.ArenaAllocator.init(gpa);
+    defer l2_arena.deinit();
+    const l2 = l2_arena.allocator();
+
+    // 1. P1 FD non-leak across 10 captureApprovedTargetBinding calls
+    if (comptime builtin.os.tag == .linux) {
+        const countFds = struct {
+            fn run(io_v: std.Io) usize {
+                var fd_dir = std.Io.Dir.openDirAbsolute(io_v, "/proc/self/fd", .{ .iterate = true }) catch return 0;
+                defer fd_dir.close(io_v);
+                var n: usize = 0;
+                var it = fd_dir.iterate();
+                while (it.next(io_v) catch null) |_| n += 1;
+                return n;
+            }
+        }.run;
+        try tmp.dir.writeFile(io, .{ .sub_path = "ws/bind_fd.txt", .data = "hi\n" });
+        const fd_before = countFds(io);
+        for (0..10) |_| {
+            const bt = try captureApprovedTargetBinding(io, gpa, ws_abs, "bind_fd.txt");
+            bt.deinit(gpa);
+        }
+        const fd_after = countFds(io);
+        try std.testing.expect(fd_after <= fd_before);
+    }
+
+    // 2. P1 C2 read in same batch cannot override approved nonexistent target after external creation; same-batch mutation CAN
+    {
+        const bt_nonexist = try captureApprovedTargetBinding(io, l2, ws_abs, "race_new.txt");
+        try tmp.dir.writeFile(io, .{ .sub_path = "ws/race_new.txt", .data = "EXTERNAL\n" });
+        var sc = Scheduler.init(l2, io, &jobs, &reg, null, null);
+        try sc.submitAtSlot(.{ .step_idx = 0, .tool_index = 0 }, .{
+            .call_id = "c2_read",
+            .name = "read",
+            .args_json = "{\"path\":\"race_new.txt\"}",
+        });
+        try sc.submitAtSlot(.{ .step_idx = 0, .tool_index = 1 }, .{
+            .call_id = "c2_write",
+            .name = "write",
+            .args_json = "{\"path\":\"race_new.txt\",\"content\":\"OVERWRITTEN\"}",
+            .require_inside_workspace = true,
+            .approved_target = bt_nonexist,
+        });
+        const rr = try sc.joinAll();
+        try std.testing.expect(!rr[0].is_error);
+        try std.testing.expect(rr[1].is_error);
+        try std.testing.expect(std.mem.indexOf(u8, rr[1].content, "TARGET_MISMATCH") != null);
+
+        const bt_chain = try captureApprovedTargetBinding(io, l2, ws_abs, "chain_new.txt");
+        var sc2 = Scheduler.init(l2, io, &jobs, &reg, null, null);
+        try sc2.submitAtSlot(.{ .step_idx = 1, .tool_index = 0 }, .{
+            .call_id = "c2_w1",
+            .name = "write",
+            .args_json = "{\"path\":\"chain_new.txt\",\"content\":\"hello\"}",
+            .require_inside_workspace = true,
+            .approved_target = bt_chain,
+        });
+        try sc2.submitAtSlot(.{ .step_idx = 1, .tool_index = 1 }, .{
+            .call_id = "c2_e2",
+            .name = "edit",
+            .args_json = "{\"path\":\"chain_new.txt\",\"old_text\":\"hello\",\"new_text\":\"world\"}",
+            .require_inside_workspace = true,
+            .approved_target = bt_chain,
+        });
+        const cr = try sc2.joinAll();
+        try std.testing.expect(!cr[0].is_error and !cr[1].is_error);
+    }
+
+    // 3. P1 Fuzzy replace_all boundary whitespace preservation
+    {
+        const out = switch (try computeEdits(gpa, "foo foobar", &.{.{ .old_text = "foo ", .new_text = "bar " }}, true)) {
+            .ok => |b| b,
+            else => return error.TestUnexpectedResult,
+        };
+        defer gpa.free(out);
+        try std.testing.expectEqualStrings("bar foobar", out);
+    }
+
+    // 4. P1 H10 cross-op overlap rejection + P2 distinct 250,001-span replace_all + R4 near-32MiB net shrink+grow
+    {
+        const overlap_res = try computeEdits(gpa, "\xE2\x80\x9Cx\xE2\x80\x9D", &.{
+            .{ .old_text = "x", .new_text = "y" },
+            .{ .old_text = "\"x\"", .new_text = "z" },
+        }, false);
+        try std.testing.expect(overlap_res == .overlap);
+
+        const big_a = try gpa.alloc(u8, 250_001);
+        defer gpa.free(big_a);
+        @memset(big_a, 'a');
+        const rep_ok = switch (try computeEdits(gpa, big_a, &.{.{ .old_text = "a", .new_text = "b" }}, true)) {
+            .ok => |b| b,
+            else => return error.TestUnexpectedResult,
+        };
+        defer gpa.free(rep_ok);
+        try std.testing.expectEqual(@as(usize, 250_001), rep_ok.len);
+        try std.testing.expectEqual(@as(u8, 'b'), rep_ok[0]);
+
+        const near_len = EditMaxBytes - 1024;
+        const body_near = try gpa.alloc(u8, near_len);
+        defer gpa.free(body_near);
+        @memset(body_near, 'Z');
+        const shrink_blk: [1024]u8 = @splat('S');
+        @memcpy(body_near[0..1024], &shrink_blk);
+        @memcpy(body_near[near_len - 4 .. near_len], "TAIL");
+        const grow_big = try gpa.alloc(u8, 2000);
+        defer gpa.free(grow_big);
+        @memset(grow_big, 'G');
+        // Grow by 1996, shrink by 1023 => net +973 <= 1024 (fits inside 32 MiB!)
+        const ops_near = [_]EditOp{
+            .{ .old_text = &shrink_blk, .new_text = "s" },
+            .{ .old_text = "TAIL", .new_text = grow_big },
+        };
+        const near_out = switch (try computeEdits(gpa, body_near, &ops_near, false)) {
+            .ok => |b| b,
+            else => return error.TestUnexpectedResult,
+        };
+        defer gpa.free(near_out);
+        try std.testing.expectEqual(near_len + 973, near_out.len);
+    }
+
+    // 5. P1 M12 64x flat {a,b} terminates rapidly as exhausted
+    {
+        var pat64: [5 * 64]u8 = undefined;
+        for (0..64) |k| @memcpy(pat64[k * 5 ..][0..5], "{a,b}");
+        const cg = try CompiledGlob.compile(gpa, &pat64);
+        defer gpa.free(cg.branches);
+        try std.testing.expect(cg.exhausted);
+    }
+
+    // 6. P2 M6 clipped first line uses line-exceeds-50KB diagnostic, not Use offset=2
+    {
+        const len_m6 = ReadMaxBytes - 10;
+        const tail_m6 = "\ntwo_0123456789012345678901234567890123456789\n";
+        const m6_buf = try gpa.alloc(u8, len_m6 + tail_m6.len);
+        defer gpa.free(m6_buf);
+        @memset(m6_buf[0..len_m6], 'X');
+        @memcpy(m6_buf[len_m6..], tail_m6);
+        try tmp.dir.writeFile(io, .{ .sub_path = "ws/m6_clip.txt", .data = m6_buf });
+        var sc = Scheduler.init(l2, io, &jobs, &reg, null, null);
+        try sc.submitAtSlot(.{ .step_idx = 2, .tool_index = 0 }, .{ .call_id = "r_m6", .name = "read", .args_json = "{\"path\":\"m6_clip.txt\"}" });
+        const rr = try sc.joinAll();
+        try std.testing.expect(!rr[0].is_error);
+        try std.testing.expect(rr[0].output_truncated);
+        try std.testing.expect(std.mem.indexOf(u8, rr[0].content, "exceeds 50KB limit") != null);
+        try std.testing.expect(std.mem.indexOf(u8, rr[0].content, "Use offset=2") == null);
+    }
+
+    // 7. P3 L1 WebP dimensions (VP8, VP8L, VP8X)
+    {
+        var vp8: [30]u8 = @splat(0);
+        @memcpy(vp8[0..4], "RIFF");
+        @memcpy(vp8[8..16], "WEBPVP8 ");
+        vp8[20] = 0x10;
+        vp8[23] = 0x9D;
+        vp8[24] = 0x01;
+        vp8[25] = 0x2A;
+        std.mem.writeInt(u16, vp8[26..28], 320, .little);
+        std.mem.writeInt(u16, vp8[28..30], 240, .little);
+        const d_vp8 = detectImageDimensions(&vp8, "image/webp").?;
+        try std.testing.expectEqual(@as(u32, 320), d_vp8.width);
+        try std.testing.expectEqual(@as(u32, 240), d_vp8.height);
+
+        var vp8l: [25]u8 = @splat(0);
+        @memcpy(vp8l[0..4], "RIFF");
+        @memcpy(vp8l[8..16], "WEBPVP8L");
+        vp8l[20] = 0x2F;
+        const packed_wh: u32 = (640 - 1) | ((480 - 1) << 14);
+        std.mem.writeInt(u32, vp8l[21..25], packed_wh, .little);
+        const d_vp8l = detectImageDimensions(&vp8l, "image/webp").?;
+        try std.testing.expectEqual(@as(u32, 640), d_vp8l.width);
+        try std.testing.expectEqual(@as(u32, 480), d_vp8l.height);
+
+        var vp8x: [30]u8 = @splat(0);
+        @memcpy(vp8x[0..4], "RIFF");
+        @memcpy(vp8x[8..16], "WEBPVP8X");
+        std.mem.writeInt(u24, vp8x[24..27], 1280 - 1, .little);
+        std.mem.writeInt(u24, vp8x[27..30], 720 - 1, .little);
+        const d_vp8x = detectImageDimensions(&vp8x, "image/webp").?;
+        try std.testing.expectEqual(@as(u32, 1280), d_vp8x.width);
+        try std.testing.expectEqual(@as(u32, 720), d_vp8x.height);
+    }
+
+    // 8. C1 pre-existing sandbox root_dir cannot be adopted or deleted
+    {
+        try tmp.dir.createDirPath(io, "sb_pre/preexisting");
+        try tmp.dir.writeFile(io, .{ .sub_path = "sb_pre/preexisting/keep.txt", .data = "DO_NOT_DELETE" });
+        const sb_pre_abs = try tmp.dir.realPathFileAlloc(io, "sb_pre", gpa);
+        defer gpa.free(sb_pre_abs);
+        try std.testing.expectError(error.InvalidSandboxPolicy, prepareSandboxDirs(io, gpa, sb_pre_abs, "preexisting"));
+        const kept = try tmp.dir.readFileAlloc(io, "sb_pre/preexisting/keep.txt", gpa, .limited(64));
+        defer gpa.free(kept);
+        try std.testing.expectEqualStrings("DO_NOT_DELETE", kept);
+    }
+
+    // 9. P1 Concurrent spill output + listJobsJson (no ABBA lock inversion)
+    {
+        var sc = Scheduler.init(l2, io, &jobs, &reg, null, null);
+        try sc.submitAtSlot(.{ .step_idx = 3, .tool_index = 0 }, .{
+            .call_id = "b_spill_race",
+            .name = "bash",
+            .args_json = "{\"command\":\"seq 1 25000\",\"background\":true}",
+            .sandbox_policy = .{ .scope = .unrestricted, .enforcement = .off, .workspace_root = ws_abs },
+        });
+        const br = try sc.joinAll();
+        try std.testing.expect(!br[0].is_error);
+        const jid = try l2.print("job_{d}", .{jobs.next_job_id - 1});
+        for (0..8) |_| {
+            const jlist = try jobs.listJobsJson(gpa);
+            gpa.free(jlist);
+        }
+        var scw = Scheduler.init(l2, io, &jobs, &reg, null, null);
+        const wargs = try std.json.Stringify.valueAlloc(l2, .{ .action = "wait", .job_id = jid, .timeout_ms = 5000 }, .{});
+        try scw.submitAtSlot(.{ .step_idx = 4, .tool_index = 0 }, .{ .call_id = "j_wait_race", .name = "job", .args_json = wargs });
+        const wr = try scw.joinAll();
+        try std.testing.expect(!wr[0].is_error);
     }
 }

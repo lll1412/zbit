@@ -425,8 +425,7 @@ pub const SseScanner = struct {
             const frame_origin = cursor.event_start orelse cursor.line_start;
             if (cursor.line_start - frame_origin > self.max_frame_bytes) return .too_large;
 
-            const line_end = findLineEndEof(buf, cursor.scan_pos, at_eof) orelse {
-                cursor.examined_bytes += buf.len - cursor.scan_pos;
+            const line_end = findLineEndEof(buf, cursor.scan_pos, at_eof, &cursor.examined_bytes) orelse {
                 if (buf.len - frame_origin > self.max_frame_bytes) return .too_large;
                 if (!at_eof and buf.len > cursor.line_start and buf[buf.len - 1] == '\r') {
                     cursor.scan_pos = buf.len - 1;
@@ -435,7 +434,6 @@ pub const SseScanner = struct {
                 }
                 return .{ .need_more = cursor.line_start };
             };
-            cursor.examined_bytes += line_end.next_pos - cursor.scan_pos;
             const line = buf[cursor.line_start..line_end.content_end];
             if (line.len == 0) {
                 if (cursor.event_start) |start| {
@@ -471,7 +469,8 @@ pub const SseScanner = struct {
         var is_error_event = false;
         var pos: usize = 0;
         while (pos < frame_raw.len) {
-            const le = findLineEndEof(frame_raw, pos, true) orelse LineEnd{
+            var dummy_examined: usize = 0;
+            const le = findLineEndEof(frame_raw, pos, true, &dummy_examined) orelse LineEnd{
                 .content_end = frame_raw.len,
                 .next_pos = frame_raw.len,
             };
@@ -557,15 +556,20 @@ const LineEnd = struct {
 };
 
 fn findLineEnd(buf: []const u8, start: usize) ?LineEnd {
-    return findLineEndEof(buf, start, false);
+    var examined: usize = 0;
+    return findLineEndEof(buf, start, false, &examined);
 }
 
-fn findLineEndEof(buf: []const u8, start: usize, at_eof: bool) ?LineEnd {
+fn findLineEndEof(buf: []const u8, start: usize, at_eof: bool, examined_bytes: *usize) ?LineEnd {
     var i = start;
     while (i < buf.len) : (i += 1) {
+        examined_bytes.* += 1;
         if (buf[i] == '\r') {
-            if (i + 1 < buf.len and buf[i + 1] == '\n') {
-                return .{ .content_end = i, .next_pos = i + 2 };
+            if (i + 1 < buf.len) {
+                examined_bytes.* += 1;
+                if (buf[i + 1] == '\n') {
+                    return .{ .content_end = i, .next_pos = i + 2 };
+                }
             }
             if (i + 1 == buf.len and !at_eof) return null; //Wait for possible trailing \n
             return .{ .content_end = i, .next_pos = i + 1 };
@@ -840,5 +844,6 @@ test "qa SseScanner 1-byte CRLF fragmentation scans linearly with error event de
     try std.testing.expectEqual(@as(usize, 2), frame_count);
     try std.testing.expectEqual(@as(usize, 1), err_events);
     try std.testing.expect(scan_advances <= stream.len);
+    try std.testing.expect(cursor.examined_bytes <= stream.len + 16);
     try std.testing.expectEqual(@as(usize, 0), counting.alloc_calls);
 }

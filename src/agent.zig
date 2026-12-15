@@ -1835,7 +1835,28 @@ pub const Session = struct {
                 });
             } else {
                 const file = &files.items[entry.value_ptr.*];
+                if (snap.created_new) file.conflict = true;
                 if (snap.prev_sha256 == null or !std.mem.eql(u8, &file.latest, &snap.prev_sha256.?)) file.conflict = true;
+                if (file.latest_dev) |ld| {
+                    if (snap.prev_dev == null or snap.prev_dev.? != ld) file.conflict = true;
+                } else if (snap.prev_dev != null) {
+                    file.conflict = true;
+                }
+                if (file.latest_inode) |li| {
+                    if (snap.prev_inode == null or snap.prev_inode.? != li) file.conflict = true;
+                } else if (snap.prev_inode != null) {
+                    file.conflict = true;
+                }
+                if (file.latest_parent_dev) |lpd| {
+                    if (snap.parent_dev == null or snap.parent_dev.? != lpd) file.conflict = true;
+                } else if (snap.parent_dev != null) {
+                    file.conflict = true;
+                }
+                if (file.latest_parent_inode) |lpi| {
+                    if (snap.parent_inode == null or snap.parent_inode.? != lpi) file.conflict = true;
+                } else if (snap.parent_inode != null) {
+                    file.conflict = true;
+                }
                 file.latest = snap.written_sha256;
                 file.latest_dev = snap.written_dev;
                 file.latest_inode = snap.written_inode;
@@ -1952,11 +1973,12 @@ pub const Session = struct {
             for (self.jobs.edit_snapshots.items[target_snap_idx..]) |snap| {
                 l0.free(try self.originalBytes(l0, snap));
             }
+            var first_dir_sync_err: ?anyerror = null;
             for (files) |file| {
                 const snap_key = try tools.canonicalizeNonSymlinkTargetAlloc(self.io, l0, self.toolBaseCwd(), file.first.path);
                 defer l0.free(snap_key);
                 if (file.first.created_new) {
-                    try deleteCreatedFileCheckedSync(
+                    const sync_err = try deleteCreatedFileCheckedSync(
                         self.io,
                         l0,
                         self.toolBaseCwd(),
@@ -1968,10 +1990,11 @@ pub const Session = struct {
                         file.latest_inode,
                     );
                     self.jobs.removeFileState(snap_key);
+                    if (first_dir_sync_err == null) first_dir_sync_err = sync_err;
                 } else {
                     const orig_bytes = try self.originalBytes(l0, file.first);
                     defer l0.free(orig_bytes);
-                    const restored_id = try writeFileAtomicCheckedSync(
+                    const write_res = try writeFileAtomicCheckedSync(
                         self.io,
                         l0,
                         self.toolBaseCwd(),
@@ -1983,6 +2006,7 @@ pub const Session = struct {
                         file.latest_dev,
                         file.latest_inode,
                     );
+                    const restored_id = write_res.id;
                     try self.jobs.recordFileState(snap_key, .{
                         .dev = if (restored_id) |rid| rid.dev else 0,
                         .inode = if (restored_id) |rid| rid.ino else 0,
@@ -1990,7 +2014,7 @@ pub const Session = struct {
                         .size = orig_bytes.len,
                         .sha256 = file.first.prev_sha256.?,
                     });
-                    // N4: atomic.replace creates a fresh inode; refresh the latest retained snapshot for this file so subsequent rewinds match.
+                    // N4: atomic.replace creates a fresh inode; refresh the latest retained snapshot for this file ONLY when its digest matches pre-image.
                     if (restored_id) |rid| {
                         var j: usize = target_snap_idx;
                         while (j > 0) {
@@ -2007,15 +2031,23 @@ pub const Session = struct {
                                 try std.fs.path.join(l0, &.{ rbuf[0..rn], std.fs.path.basename(resolved_ret) });
                             defer if (rn != 0) l0.free(ret_key);
                             if (std.mem.eql(u8, ret_key, snap_key)) {
-                                ret_snap.written_dev = rid.dev;
-                                ret_snap.written_inode = rid.ino;
+                                if (file.first.prev_sha256) |psha| {
+                                    if (std.mem.eql(u8, &ret_snap.written_sha256, &psha)) {
+                                        ret_snap.written_dev = rid.dev;
+                                        ret_snap.written_inode = rid.ino;
+                                        ret_snap.parent_dev = file.first.parent_dev;
+                                        ret_snap.parent_inode = file.first.parent_inode;
+                                    }
+                                }
                                 break;
                             }
                         }
                     }
+                    if (first_dir_sync_err == null) first_dir_sync_err = write_res.dir_sync_err;
                 }
                 restored_count += 1;
             }
+            if (first_dir_sync_err) |serr| return serr;
         }
         if (files_only) {
             if (restored_count == 0) return error.NoFileSnapshots;
@@ -3412,6 +3444,10 @@ pub const Session = struct {
                 !self.reg.minimal and
                 self.reg.profile != .minimal and
                 !self.reg.contains("mcp_search");
+            if (self.mcp_mutex.tryLock()) {
+                defer self.mcp_mutex.unlock(self.io);
+                updateMcpStatusSnapshotLocked(self, self.ext.config.mcp_enabled);
+            }
         }
 
         if (std.mem.eql(u8, key, "model")) {
@@ -12308,7 +12344,7 @@ fn deleteCreatedFileCheckedSync(
     expected_parent_inode: ?u64,
     expected_leaf_dev: ?u64,
     expected_leaf_inode: ?u64,
-) !void {
+) !?anyerror {
     const resolved = try resolveSessionPath(cwd_path, alloc, path);
     defer alloc.free(resolved);
     const cwd = std.Io.Dir.cwd();
@@ -12326,12 +12362,23 @@ fn deleteCreatedFileCheckedSync(
     if (!matchesDigest(current, expected)) return error.ExternalEdit;
     try verifyRestoreLeafIdentity(alloc, dir, base, expected_leaf_dev, expected_leaf_inode);
     dir.deleteFile(io, base) catch return error.ExternalEdit;
-    try fsyncParentDir(dir);
+    var sync_err: ?anyerror = null;
+    fsyncParentDir(dir) catch |err| {
+        sync_err = err;
+    };
+    return sync_err;
 }
 
 fn deleteCreatedFileSync(io: std.Io, alloc: std.mem.Allocator, cwd_path: []const u8, path: []const u8, expected: [32]u8, expected_parent_inode: ?u64) !void {
-    return deleteCreatedFileCheckedSync(io, alloc, cwd_path, path, expected, null, expected_parent_inode, null, null);
+    if (try deleteCreatedFileCheckedSync(io, alloc, cwd_path, path, expected, null, expected_parent_inode, null, null)) |err| {
+        return err;
+    }
 }
+
+const AtomicWriteRestoreOutcome = struct {
+    id: ?tools.PosixFileIdentity = null,
+    dir_sync_err: ?anyerror = null,
+};
 
 fn writeFileAtomicCheckedSync(
     io: std.Io,
@@ -12344,7 +12391,7 @@ fn writeFileAtomicCheckedSync(
     expected_parent_inode: ?u64,
     expected_leaf_dev: ?u64,
     expected_leaf_inode: ?u64,
-) !?tools.PosixFileIdentity {
+) !AtomicWriteRestoreOutcome {
     const resolved = try resolveSessionPath(cwd_path, alloc, path);
     defer alloc.free(resolved);
     const cwd = std.Io.Dir.cwd();
@@ -12374,12 +12421,16 @@ fn writeFileAtomicCheckedSync(
     if (!matchesDigest(current, expected)) return error.ExternalEdit;
     try verifyRestoreLeafIdentity(alloc, dir, base, expected_leaf_dev, expected_leaf_inode);
     try atomic.replace(io);
-    try fsyncParentDir(dir);
-    return written_id;
+    var sync_err: ?anyerror = null;
+    fsyncParentDir(dir) catch |err| {
+        sync_err = err;
+    };
+    return .{ .id = written_id, .dir_sync_err = sync_err };
 }
 
 fn writeFileAtomicSync(io: std.Io, alloc: std.mem.Allocator, cwd_path: []const u8, path: []const u8, data: []const u8, expected: [32]u8, expected_parent_inode: ?u64) !void {
-    _ = try writeFileAtomicCheckedSync(io, alloc, cwd_path, path, data, expected, null, expected_parent_inode, null, null);
+    const res = try writeFileAtomicCheckedSync(io, alloc, cwd_path, path, data, expected, null, expected_parent_inode, null, null);
+    if (res.dir_sync_err) |err| return err;
 }
 
 fn strLessThan(_: void, a: []const u8, b: []const u8) bool {
@@ -14970,6 +15021,11 @@ fn reloadSessionMcpDelta(self: *Session, alloc: std.mem.Allocator) ![]u8 {
             }
         }
     }
+    self.mcp_restart_required = enabled and
+        self.reg.frozen and
+        !self.reg.minimal and
+        self.reg.profile != .minimal and
+        !self.reg.contains("mcp_search");
     updateMcpStatusSnapshotLocked(self, enabled);
 
     var added: std.ArrayList([]const u8) = .empty;
@@ -15041,7 +15097,7 @@ fn formatSessionMcpStatusJsonLocked(self: *Session, alloc: std.mem.Allocator, en
     const loaded = (self.mcp != null);
     const live_count: usize = if (self.mcp) |m| m.liveServerCount() else 0;
     const total_spawns: u64 = if (self.mcp) |m| m.totalSpawns() else 0;
-    const tools_available = self.reg.contains("mcp_search");
+    const tools_available = enabled and self.reg.isAllowedAtRuntime("mcp_search") != null;
 
     try w.writer.print("{{\"enabled\":{},\"loaded\":{},\"restart_required\":{},\"tools_available\":{},\"load_error\":", .{ enabled, loaded, self.mcp_restart_required, tools_available });
     try std.json.Stringify.encodeJsonString(self.mcp_load_error, .{}, &w.writer);
@@ -15112,7 +15168,8 @@ fn formatSessionMcpStatusJson(self: *Session, alloc: std.mem.Allocator) ![]u8 {
     if (snap_copy.len >= 2 and snap_copy[snap_copy.len - 1] == '}') {
         return alloc.print("{s},\"busy\":true}}", .{snap_copy[0 .. snap_copy.len - 1]});
     }
-    return alloc.print("{{\"enabled\":{},\"loaded\":{},\"busy\":true,\"load_error\":\"\",\"live_servers\":0,\"total_spawns\":0,\"servers\":[]}}", .{ enabled, enabled });
+    const tools_avail = enabled and self.reg.isAllowedAtRuntime("mcp_search") != null;
+    return alloc.print("{{\"enabled\":{},\"loaded\":{},\"restart_required\":{},\"tools_available\":{},\"busy\":true,\"load_error\":\"\",\"live_servers\":0,\"total_spawns\":0,\"servers\":[]}}", .{ enabled, enabled, self.mcp_restart_required, tools_avail });
 }
 
 const ParsedMcpCallArgs = struct {
@@ -17392,23 +17449,7 @@ test "rewindToTurnWithFiles restores EditSnapshotRef file snapshot and appends <
     defer gpa.free(after_edit);
     try std.testing.expectEqualStrings("mutated line\n", after_edit);
 
-    // Preview is advisory. A changed or deleted target at execution must not be overwritten.
-    const before = try sess.previewRestoreJson(gpa, 0);
-    defer gpa.free(before);
-    try std.testing.expect(std.mem.indexOf(u8, before, "\"conflict\":false") != null);
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = demo_path, .data = "external edit\n" });
-    const conflict = try sess.previewRestoreJson(gpa, 0);
-    defer gpa.free(conflict);
-    try std.testing.expect(std.mem.indexOf(u8, conflict, "\"conflict\":true") != null);
-    try std.testing.expectError(error.ExternalEdit, sess.rewindToTurnWithFiles(0, true));
-    try std.testing.expectEqual(@as(u32, 0), sess.branch_generation);
-    const unchanged = try std.Io.Dir.cwd().readFileAlloc(io, demo_path, gpa, .limited(4096));
-    defer gpa.free(unchanged);
-    try std.testing.expectEqualStrings("external edit\n", unchanged);
-    try std.Io.Dir.cwd().deleteFile(io, demo_path);
-    try std.testing.expectError(error.ExternalEdit, sess.rewindToTurnWithFiles(0, true));
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = demo_path, .data = after_edit });
-    // Consecutive edits under different spellings still form a single digest chain.
+    // Consecutive edits under different spellings form an unbroken digest + inode chain.
     const dotted = try l2.print("./{s}", .{demo_path});
     const absolute = try std.Io.Dir.cwd().realPathFileAlloc(io, demo_path, l2);
     for ([_][]const u8{ dotted, absolute }, [_][]const u8{ "mutated", "again" }, [_][]const u8{ "again", "final" }, 0..) |path, old, new, i| {
@@ -17423,8 +17464,36 @@ test "rewindToTurnWithFiles restores EditSnapshotRef file snapshot and appends <
     const combined = try sess.previewRestoreJson(gpa, 0);
     defer gpa.free(combined);
     try std.testing.expect(std.mem.indexOf(u8, combined, "\"file_count\":1,\"conflict\":false") != null);
+
+    // Preview is advisory. An externally modified or deleted target at execution must not be overwritten.
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = demo_path, .data = "external edit\n" });
+    const conflict = try sess.previewRestoreJson(gpa, 0);
+    defer gpa.free(conflict);
+    try std.testing.expect(std.mem.indexOf(u8, conflict, "\"conflict\":true") != null);
+    try std.testing.expectError(error.ExternalEdit, sess.rewindToTurnWithFiles(0, true));
+    try std.testing.expectEqual(@as(u32, 0), sess.branch_generation);
+    const unchanged = try std.Io.Dir.cwd().readFileAlloc(io, demo_path, gpa, .limited(4096));
+    defer gpa.free(unchanged);
+    try std.testing.expectEqualStrings("external edit\n", unchanged);
+    try std.Io.Dir.cwd().deleteFile(io, demo_path);
+    try std.testing.expectError(error.ExternalEdit, sess.rewindToTurnWithFiles(0, true));
+
+    // Restore on-disk file and rebuild an unbroken snapshot before testing full rewind + files-only rewind.
+    const wal2_path = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "rw2.wal" });
+    defer gpa.free(wal2_path);
+    var sess2 = try Session.create(&allocs, io, .{
+        .wal_path = wal2_path,
+        .blob_dir = blob_dir,
+    }, &ext, &reg);
+    defer sess2.deinit();
+    var sched2 = tools.Scheduler.init(l2, io, &sess2.jobs, &reg, null, null);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = demo_path, .data = "original line\n" });
+    try sched2.submitAtSlot(.{ .step_idx = 0, .tool_index = 0 }, .{ .call_id = "c1b", .name = "read", .args_json = read_args });
+    _ = try sched2.joinAll();
+    try sched2.submitAtSlot(.{ .step_idx = 1, .tool_index = 0 }, .{ .call_id = "c2b", .name = "edit", .args_json = edit_args });
+    _ = try sched2.joinAll();
     // Fork back to turn 0 with restore_files=true
-    const rw = try sess.rewindToTurnWithFiles(0, true);
+    const rw = try sess2.rewindToTurnWithFiles(0, true);
     try std.testing.expectEqual(@as(u32, 1), rw.new_branch_generation);
     try std.testing.expect(rw.files_restored);
     try std.testing.expectEqual(@as(usize, 1), rw.restored_file_count);
@@ -17435,17 +17504,17 @@ test "rewindToTurnWithFiles restores EditSnapshotRef file snapshot and appends <
     try std.testing.expectEqualStrings("original line\n", after_rewind);
 
     // Files-only restore must not change active messages or the branch generation.
-    const n = sess.history.items.len;
-    try sched.submitAtSlot(.{ .step_idx = 6, .tool_index = 0 }, .{ .call_id = "c4", .name = "edit", .args_json = edit_args });
-    _ = try sched.joinAll();
-    const files = try sess.rewindScoped(0, true, true);
+    const n = sess2.history.items.len;
+    try sched2.submitAtSlot(.{ .step_idx = 6, .tool_index = 0 }, .{ .call_id = "c4", .name = "edit", .args_json = edit_args });
+    _ = try sched2.joinAll();
+    const files = try sess2.rewindScoped(0, true, true);
     try std.testing.expectEqual(@as(usize, 1), files.restored_file_count);
-    try std.testing.expectEqual(n, sess.history.items.len);
+    try std.testing.expectEqual(n, sess2.history.items.len);
     try std.testing.expectEqual(rw.new_branch_generation, files.new_branch_generation);
-    try std.testing.expectError(error.NoFileSnapshots, sess.rewindScoped(0, true, true));
+    try std.testing.expectError(error.NoFileSnapshots, sess2.rewindScoped(0, true, true));
 
     // <branch_fork> appended to L1 tail
-    const last_entry = sess.history.items[sess.history.items.len - 1];
+    const last_entry = sess2.history.items[sess2.history.items.len - 1];
     try std.testing.expect(std.mem.indexOf(u8, last_entry.content, "<branch_fork from_turn=\"0\" new_gen=\"1\" files_restored=\"true\">") != null);
 }
 
@@ -27210,4 +27279,44 @@ test "qa Pass-4 audit: C2 approval binding & N4 sequential multi-rewind across a
     });
     const r_ok = try sc_ok.joinAll();
     try std.testing.expect(!r_ok[0].is_error);
+
+    // N4 Pass-5: identical-bytes external atomic replace breaks snapshot inode continuity even after agent re-read + edit
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/cont.txt", .data = "same_bytes\n" });
+    var cp_base: usize = sess.jobs.edit_snapshots.items.len;
+    try sess.turn_checkpoints.append(gpa, .{ .turn_idx = 10, .msg_count = 0, .edit_snapshot_idx = cp_base });
+    {
+        var sc = tools.Scheduler.init(l2, io, &sess.jobs, sess.reg, null, null);
+        try sc.submitAtSlot(.{ .step_idx = 10, .tool_index = 0 }, .{ .call_id = "cont_r1", .name = "read", .args_json = "{\"path\":\"cont.txt\"}", .cwd = ws_abs });
+        _ = try sc.joinAll();
+        var sc2 = tools.Scheduler.init(l2, io, &sess.jobs, sess.reg, null, null);
+        try sc2.submitAtSlot(.{ .step_idx = 10, .tool_index = 1 }, .{ .call_id = "cont_e1", .name = "edit", .args_json = "{\"path\":\"cont.txt\",\"old_text\":\"same_bytes\",\"new_text\":\"v2_bytes\"}", .cwd = ws_abs });
+        const rr = try sc2.joinAll();
+        try std.testing.expect(!rr[0].is_error);
+        cp_base = sess.jobs.edit_snapshots.items.len;
+        try sess.turn_checkpoints.append(gpa, .{ .turn_idx = 11, .msg_count = 0, .edit_snapshot_idx = cp_base });
+    }
+    // External atomic replace with IDENTICAL bytes ("v2_bytes\n") -> new inode
+    {
+        var at = try tmp.dir.createFileAtomic(io, "ws/cont.txt", .{ .replace = true });
+        defer at.deinit(io);
+        try at.file.writeStreamingAll(io, "v2_bytes\n");
+        try at.replace(io);
+    }
+    // Agent re-reads & edits v2_bytes -> v3_bytes, then user rewinds back across both edits to turn 10
+    {
+        var sc = tools.Scheduler.init(l2, io, &sess.jobs, sess.reg, null, null);
+        try sc.submitAtSlot(.{ .step_idx = 11, .tool_index = 0 }, .{ .call_id = "cont_r2", .name = "read", .args_json = "{\"path\":\"cont.txt\"}", .cwd = ws_abs });
+        _ = try sc.joinAll();
+        var sc2 = tools.Scheduler.init(l2, io, &sess.jobs, sess.reg, null, null);
+        try sc2.submitAtSlot(.{ .step_idx = 11, .tool_index = 1 }, .{ .call_id = "cont_e2", .name = "edit", .args_json = "{\"path\":\"cont.txt\",\"old_text\":\"v2_bytes\",\"new_text\":\"v3_bytes\"}", .cwd = ws_abs });
+        const rr = try sc2.joinAll();
+        try std.testing.expect(!rr[0].is_error);
+    }
+    try std.testing.expectError(error.ExternalEdit, sess.rewindScoped(10, true, true));
+
+    // MCP tools_available reflects disabled state accurately
+    try sess.setConfigKey("mcp.enabled", "false", false);
+    const mcp_st_json = try sess.formatMcpStatusJson(gpa);
+    defer gpa.free(mcp_st_json);
+    try std.testing.expect(std.mem.indexOf(u8, mcp_st_json, "\"tools_available\":false") != null);
 }

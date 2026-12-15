@@ -1718,7 +1718,7 @@ fn runToolsBench(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !void 
         const skip_data = "pub const skip = 1;\n";
         try tmp_dir.writeFile(io, .{ .sub_path = "ws/tree_5k/.gitignore", .data = gi_data });
         try tmp_dir.writeFile(io, .{ .sub_path = "ws/tree_5k/ignored/skip.zig", .data = skip_data });
-        tree5k_bytes += gi_data.len + skip_data.len;
+        tree5k_bytes += gi_data.len;
     }
 
     const file_payload_5k = "alpha\nbeta\ngamma\ndelta\nepsilon\n";
@@ -2042,15 +2042,43 @@ fn runToolsBench(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !void 
     }
 
     if (sb_cap.available) {
+        var rbytes: [8]u8 = undefined;
+        io.random(&rbytes);
+        const sb_probe_path = try gpa.print("/tmp/zbit-bench-sb-{d}-{x}", .{
+            @as(u64, @intCast(@max(@as(i128, 0), std.Io.Timestamp.now(io, .awake).nanoseconds))),
+            &rbytes,
+        });
+        defer gpa.free(sb_probe_path);
+        defer std.Io.Dir.cwd().deleteFile(io, sb_probe_path) catch {};
+        if (std.Io.Dir.cwd().statFile(io, sb_probe_path, .{})) |_| return error.ToolsBenchSandboxCheckFailed else |err| switch (err) {
+            error.FileNotFound => {},
+            else => return error.ToolsBenchSandboxCheckFailed,
+        }
+
+        const cmd_deny = try std.json.Stringify.valueAlloc(gpa, .{
+            .command = try gpa.print("touch {s} 2>/dev/null", .{sb_probe_path}),
+        }, .{});
+        defer gpa.free(cmd_deny);
         var sb_sched = tools.Scheduler.init(l2_arena.allocator(), io, &jobs, &reg, null, null);
         try sb_sched.submitAtSlot(.{ .step_idx = 999, .tool_index = 0 }, .{
-            .call_id = "sb_verify",
+            .call_id = "sb_verify_deny",
             .name = "bash",
-            .args_json = "{\"command\":\"touch /tmp/zbit-bench-sb-should-deny 2>/dev/null\"}",
+            .args_json = cmd_deny,
+            .sandbox_policy = .{ .scope = .workspace_write, .enforcement = .strict, .workspace_root = ws_abs },
+        });
+        try sb_sched.submitAtSlot(.{ .step_idx = 999, .tool_index = 1 }, .{
+            .call_id = "sb_verify_allow",
+            .name = "bash",
+            .args_json = "{\"command\":\"echo BENCH_OK > bench_sb_ok.txt && cat bench_sb_ok.txt\"}",
             .sandbox_policy = .{ .scope = .workspace_write, .enforcement = .strict, .workspace_root = ws_abs },
         });
         const sbr = try sb_sched.joinAll();
-        if (sbr.len != 1 or !sbr[0].is_error) return error.ToolsBenchSandboxCheckFailed;
+        if (sbr.len != 2 or !sbr[0].is_error or sbr[1].is_error) return error.ToolsBenchSandboxCheckFailed;
+        if (std.mem.indexOf(u8, sbr[1].content, "BENCH_OK") == null) return error.ToolsBenchSandboxCheckFailed;
+        if (std.Io.Dir.cwd().statFile(io, sb_probe_path, .{})) |_| return error.ToolsBenchSandboxCheckFailed else |err| switch (err) {
+            error.FileNotFound => {},
+            else => return error.ToolsBenchSandboxCheckFailed,
+        }
     }
 
     var metrics: [15]ToolBenchMetrics = undefined;
@@ -2062,7 +2090,7 @@ fn runToolsBench(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !void 
     metrics[5] = try r.runCase("edit_4m", "edit", 1, 6, 4 * 1024 * 1024, 1, null, AltEditArgs{ .path = "edit_4m.txt" }, AltEditArgs.get, null);
     metrics[6] = try r.runCase("write_64k_new", "write", 2, 20, 64 * 1024, 1, null, WriteNewArgs{ .payload = w64k }, WriteNewArgs.get, null);
     metrics[7] = try r.runCase("write_1m_overwrite", "write", 1, 10, 1024 * 1024, 1, null, Write1mArgs{ .payload = w1m }, Write1mArgs.get, null);
-    metrics[8] = try r.runCase("find_5k_zig", "find", 1, 10, 0, 5002, null, StaticArgs{ .args = "{\"pattern\":\"*.zig\",\"path\":\"tree_5k\"}" }, StaticArgs.get, null);
+    metrics[8] = try r.runCase("find_5k_zig", "find", 1, 10, 0, 5001, null, StaticArgs{ .args = "{\"pattern\":\"*.zig\",\"path\":\"tree_5k\"}" }, StaticArgs.get, null);
 
     // Run src/ greps against repo_abs
     try jobs.setWorkspaceRoot(repo_abs);
@@ -2070,7 +2098,7 @@ fn runToolsBench(io: std.Io, gpa: std.mem.Allocator, out: *std.Io.Writer) !void 
     metrics[10] = try r.runCase("grep_src_regex", "grep", 3, 20, src_bytes, src_files, null, StaticArgs{ .args = "{\"pattern\":\"struct {\",\"path\":\"src\",\"max_results\":1000}" }, StaticArgs.get, null);
 
     try jobs.setWorkspaceRoot(ws_abs);
-    metrics[11] = try r.runCase("grep_5k_ctx3_nomatch", "grep", 1, 6, tree5k_bytes, 5002, null, StaticArgs{ .args = "{\"pattern\":\"NEVER_MATCHES_BENCH_XYZ\",\"path\":\"tree_5k\",\"context\":3}" }, StaticArgs.get, null);
+    metrics[11] = try r.runCase("grep_5k_ctx3_nomatch", "grep", 1, 6, tree5k_bytes, 5001, null, StaticArgs{ .args = "{\"pattern\":\"NEVER_MATCHES_BENCH_XYZ\",\"path\":\"tree_5k\",\"context\":3}" }, StaticArgs.get, null);
     metrics[12] = try r.runCase("bash_echo_ok", "bash", 2, 15, 3, 0, sb_policy, StaticArgs{ .args = "{\"command\":\"echo ok\"}" }, StaticArgs.get, null);
     metrics[13] = try r.runCase("bash_spill_15k", "bash", 1, 8, seq_15k_bytes, 0, sb_policy, StaticArgs{ .args = "{\"command\":\"seq 1 15000\"}" }, StaticArgs.get, null);
     metrics[14] = try r.runCase("todo_20_items", "todo", 3, 30, todo_args.len, 0, null, StaticArgs{ .args = todo_args }, StaticArgs.get, null);
