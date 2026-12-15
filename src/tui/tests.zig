@@ -6488,6 +6488,7 @@ const Conf = struct {
     server_fd: std.posix.fd_t,
     layout: fsm.Layout = .classic,
     next_aid: u64 = 100,
+    next_qid: u64 = 1,
     next_call: u64 = 1,
     fx: [8]ConfFx = undefined,
     fx_n: usize = 0,
@@ -6571,7 +6572,8 @@ const Conf = struct {
         if (std.mem.eql(u8, m, "question/respond")) return if (std.mem.indexOf(u8, line, "\"cancelled\":true") != null) .question_cancel else .question_answer;
         if (std.mem.eql(u8, m, "session/turns")) return if (std.mem.indexOf(u8, line, "\"preview_turn\"") != null) .none else .session_turns;
         if (std.mem.eql(u8, m, "session/rewind")) return .session_rewind;
-        if (std.mem.eql(u8, m, "config/set") or std.mem.eql(u8, m, "model/select")) return .config_set;
+        if (std.mem.eql(u8, m, "outcome/reconcile")) return .reconcile;
+        if (std.mem.eql(u8, m, "config/set") or std.mem.eql(u8, m, "model/select") or std.mem.eql(u8, m, "provider/select")) return .config_set;
         if (std.mem.eql(u8, m, "provider/probe")) return .provider_probe;
         if (std.mem.startsWith(u8, m, "attachment/")) return .attachment;
         return .none;
@@ -6604,27 +6606,52 @@ const Conf = struct {
 
     // ---- projection real -> abstract ----
 
-    fn inputLen(s: *TuiAppState) usize {
-        if (s.connectionInput()) |b| return b.items.len;
-        if (s.provider_setup == .checking or s.provider_setup == .failed) return s.connection.key.items.len;
-        return 0;
+    fn validUrl(address: []const u8) bool {
+        if (std.mem.indexOfAny(u8, address, " \r\n\t") != null) return false;
+        const uri = std.Uri.parse(address) catch return false;
+        const host = uri.host orelse return false;
+        return !host.isEmpty() and (std.mem.eql(u8, uri.scheme, "http") or std.mem.eql(u8, uri.scheme, "https")) and
+            uri.user == null and uri.password == null and uri.query == null and uri.fragment == null;
+    }
+
+    fn validProviderId(id: []const u8) bool {
+        if (id.len == 0 or id.len > 64 or std.mem.eql(u8, id, "all")) return false;
+        for (id) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '.' and ch != '_' and ch != '-') return false;
+        return true;
     }
 
     fn project(c: *Conf) fsm.State {
         const s = &c.h.state;
         const focus = s.focus_layout;
         var r: fsm.State = fsm.initial(c.layout);
-        // overlay
+        // overlay + FIFO interaction queue
         if (s.preview != null) {
             r.overlay = .preview;
         } else if (s.pending_question) |pq| {
-            r.overlay = if (pq.submit_state == .submitting) .q_submit else if (pq.other_active) .q_other else .q_list;
-            r.otyped = pq.other_len > 0;
+            const tr = std.mem.trim(u8, pq.otherText(), " \t\r\n");
+            r.otyped = tr.len > 0;
+            r.ows = !r.otyped and pq.other_len > 0;
+            r.qsel = @truncate(@min(pq.selected_idx, 2));
+            if (pq.submit_state == .submitting) {
+                r.overlay = .q_submit;
+                r.subnote = pq.other_active;
+            } else if (pq.other_active) {
+                r.overlay = .q_other;
+            } else {
+                r.overlay = .q_list;
+            }
         } else if (s.pending_approval) |ap| {
-            r.otyped = ap.deny_note_len > 0;
+            const is_pres = s.presented_approval_id != null and s.presented_approval_id.? == ap.approval_id and
+                (s.presented_approval_seq == null or s.presented_approval_seq.? == ap.instance_seq);
+            const tr = std.mem.trim(u8, ap.denyNote(), " \t\r\n");
+            r.otyped = tr.len > 0;
+            r.ows = !r.otyped and ap.deny_note_len > 0;
+            r.apseen = is_pres;
             if (ap.submit_state == .submitting) {
                 r.overlay = .ap_submit;
-            } else if (s.presented_approval_id == null or s.presented_approval_id.? != ap.approval_id) {
+                r.subnote = ap.deny_note_active;
+                r.asel = @truncate(ap.selected_opt);
+            } else if (!is_pres) {
                 r.overlay = .ap_unseen;
             } else if (ap.deny_note_active) {
                 r.overlay = .ap_note;
@@ -6634,8 +6661,18 @@ const Conf = struct {
                 r.asel = @truncate(ap.selected_opt);
             }
         }
-        // base
-        if (s.rewind_panel_open) {
+        if (r.overlay != .none and r.overlay != .preview and s.interaction_queue.items.len > 0) {
+            r.iqueue = switch (s.interaction_queue.items[0]) {
+                .approval => .ap,
+                .question => .q,
+            };
+        }
+        // base (same priority chain as input.handleKeyPressInner)
+        if (s.agents_modal_open) {
+            r.base = .agents;
+            r.rv_under = s.review_line != null;
+            r.sel = @truncate(@min(s.agents_vp.selected, 1));
+        } else if (s.rewind_panel_open) {
             r.base = switch (s.rewind_step) {
                 .pick_turn => .rewind_turns,
                 .pick_mode => if (!focus) .rewind_mode else if (s.rewind_confirm) .rewind_confirm else .rewind_scope,
@@ -6643,6 +6680,7 @@ const Conf = struct {
             };
             r.rv_under = s.review_line != null;
             r.sel = @truncate(s.rewind_vp.selected);
+            if (r.base == .rewind_turns) r.psel = @intFromBool(s.rewind_turns.items.len > 1);
             if (r.base == .rewind_scope) r.row = @truncate(s.rewind_scope);
         } else if (s.review_line != null) {
             r.base = .review;
@@ -6662,9 +6700,27 @@ const Conf = struct {
             };
             r.pnl = s.panel.open;
             r.mode = if (s.connection.adding) 1 else if (s.connection.editing) (if (s.cfg_picker != null and s.provider_detail != null) @as(u2, 3) else 2) else 0;
+            if (r.mode == 3) r.psel = if (s.provider_detail.? == 1) 1 else 0;
             r.fromset = s.connection.from_settings;
             r.preset = @truncate(s.connection.preset);
-            r.typed = inputLen(s) > 0;
+            if (s.connectionInput()) |buf| {
+                if (s.provider_setup == .name) {
+                    r.typed = validProviderId(buf.items);
+                    r.aws = !r.typed and buf.items.len > 0;
+                } else {
+                    const tr = std.mem.trim(u8, buf.items, " \t\r\n");
+                    r.typed = tr.len > 0;
+                    r.aws = !r.typed and buf.items.len > 0;
+                }
+            }
+            r.ktyped = std.mem.trim(u8, s.connection.key.items, " \t\r\n").len > 0;
+            r.aprefill = validUrl(std.mem.trim(u8, s.connection.address.items, " \t\r\n"));
+            if (r.base == .setup_name) r.sel = 2;
+            if (r.base == .setup_saving) r.rpres = s.req_provider_manage != null;
+            r.row = @truncate(s.panel.config_vp.selected);
+        } else if (s.reconcile_review) |rev| {
+            r.base = if (rev.confirming) .reconcile_confirm else .reconcile;
+            r.rpres = rev.confirming and rev.presented;
             r.row = @truncate(s.panel.config_vp.selected);
         } else if (s.panel.open) {
             r.row = @truncate(s.panel.config_vp.selected);
@@ -6676,8 +6732,11 @@ const Conf = struct {
                         r.base = .pick_plain;
                     } else if (pk.field == .model) {
                         r.base = .pick_models;
-                    } else if (s.provider_detail != null) {
+                        r.mswitch = s.switching_model;
+                    } else if (s.provider_detail) |pd| {
                         r.base = if (s.confirm_remove) .prov_confirm else .prov_detail;
+                        r.psel = if (pd == 1) 1 else 0;
+                        r.sel = @truncate(@min(pk.vp.selected, 4));
                     } else {
                         r.base = .pick_providers;
                         r.sel = @truncate(pk.vp.selected);
@@ -6721,8 +6780,9 @@ const Conf = struct {
             r.composer = .at;
             r.dismissed = s.at_popup_dismissed;
         } else r.composer = .text;
-        // queue
+        // queue & subagents
         r.queue = @intCast(@min(s.queue.items.items.len, 2));
+        r.qwait = focus and !s.is_running and r.queue > 0 and s.queue_waiting;
         if (s.editing_queue) {
             r.qf = .edit;
             r.draft_saved = s.queue_draft.text.items.len > 0;
@@ -6732,10 +6792,15 @@ const Conf = struct {
             .steer => .steer,
             .cancel => .cancel,
         };
-        r.origin = s.command_origin.text.items.len > 0;
-        r.direct = s.direct_command_picker;
+        r.child = s.child_view.active;
+        r.subag = s.subagents.items.len > 0;
+        r.ucall = s.unknown_calls.items.len > 0;
+        if (r.base != .main and r.base != .agents and r.base != .review and !(@backingInt(r.base) >= @backingInt(fsm.Base.rewind_turns) and @backingInt(r.base) <= @backingInt(fsm.Base.rewind_confirm))) {
+            r.origin = s.command_origin.text.items.len > 0;
+            r.orig_s1 = r.origin and std.mem.trimStart(u8, s.command_origin.text.items, "/").len == 0 and s.command_viewport.selected == 0;
+            r.direct = s.direct_command_picker;
+        }
         r.aprev = s.req_attachment != null and s.attachment_preview;
-        r.apseen = if (s.pending_approval) |ap| s.presented_approval_id != null and s.presented_approval_id.? == ap.approval_id else false;
         r.block = s.focus_key != null;
         r.stash = s.stash.text.items.len > 0;
         r.esc_armed = s.esc_count == 1;
@@ -6794,7 +6859,7 @@ const Conf = struct {
             .space => .{ .codepoint = ' ', .text = " " },
             .ch_slash => .{ .codepoint = '/', .text = "/" },
             .ch_at => .{ .codepoint = '@', .text = "@" },
-            .ch_x => .{ .codepoint = 'z', .text = "z" },
+            .ch_x => .{ .codepoint = '9', .text = "9" },
             .ch_y => .{ .codepoint = 'y', .text = "y" },
             .ch_n => .{ .codepoint = 'n', .text = "n" },
             .ch_a => .{ .codepoint = 'a', .text = "a" },
@@ -6809,6 +6874,8 @@ const Conf = struct {
             .ch_1 => .{ .codepoint = '1', .text = "1" },
             .ch_2 => .{ .codepoint = '2', .text = "2" },
             .ch_3 => .{ .codepoint = '3', .text = "3" },
+            .ch_4 => .{ .codepoint = '4', .text = "4" },
+            .ch_5 => .{ .codepoint = '5', .text = "5" },
             .ch_6 => .{ .codepoint = '6', .text = "6" },
             else => null,
         };
@@ -6832,18 +6899,19 @@ const Conf = struct {
         }
     }
 
-    const turns_json =
-        "[{\"turn_idx\":1,\"prompt\":\"t1\",\"edited_files_after\":2}," ++
-        "{\"turn_idx\":0,\"prompt\":\"\",\"edited_files_after\":0}," ++
-        "{\"turn_idx\":2,\"prompt\":\"t2\",\"edited_files_after\":0}," ++
+    const turns_active_json =
+        "[{\"turn_idx\":0,\"prompt\":\"\",\"edited_files_after\":0}," ++
+        "{\"turn_idx\":1,\"prompt\":\"t1\",\"edited_files_after\":0}," ++
+        "{\"turn_idx\":2,\"prompt\":\"t2\",\"edited_files_after\":2}," ++
         "{\"turn_idx\":3,\"prompt\":\"t3\",\"edited_files_after\":0}]";
+
+    const turns_empty_json = "[{\"turn_idx\":0,\"prompt\":\"\",\"edited_files_after\":0}]";
 
     fn deliverTurns(c: *Conf) !void {
         const s = &c.h.state;
         const id = s.req_session_turns orelse return;
-        try c.feed("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"turns\":{s}}}}}", .{ id, turns_json });
-        s.rewind_vp.selected = 0;
-        s.rewind_vp.scroll_offset = 0;
+        const payload = if (s.md.turn_starts.items.len == 0) turns_empty_json else turns_active_json;
+        try c.feed("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"turns\":{s}}}}}", .{ id, payload });
     }
 
     fn eventEnvelope(c: *Conf, comptime params: []const u8, args: anytype) !void {
@@ -6852,24 +6920,15 @@ const Conf = struct {
 
     fn applyEvent(c: *Conf, e: fsm.Event) !void {
         const s = &c.h.state;
-        if (keyFor(e)) |k0| {
-            var k = k0;
+        if (keyFor(e)) |k| {
             if (e == .alt_up or e == .alt_down) {
-                // the transcript's focus items only exist after a layout pass; a frame must not
-                // "present" a pending approval though (that is the separate `frame` event)
                 const presented = s.presented_approval_id;
+                const presented_seq = s.presented_approval_seq;
+                const rpres = if (s.reconcile_review) |rev| rev.presented else false;
                 try c.h.render();
                 s.presented_approval_id = presented;
-            }
-            // Inside a slash word the model's "any other key" means "a word without matches": letters
-            // like `y` would match real commands, while `z` is alphabetic (unknownSlashCommandName) with zero matches.
-            if (k.text != null and k.codepoint != '/' and k.codepoint != ' ' and k.codepoint != '@' and
-                s.composer.items.len > 0 and s.composer.items[0] == '/' and
-                std.mem.indexOfScalar(u8, s.composer.items, ' ') == null and
-                std.mem.indexOfScalar(u8, s.composer.items, '\n') == null and
-                !s.isModalOpen() and !(s.queue.focused and !s.editing_queue))
-            {
-                k = .{ .codepoint = 'z', .text = "z" };
+                s.presented_approval_seq = presented_seq;
+                if (s.reconcile_review) |*rev| rev.presented = rpres;
             }
             try c.press(k);
             return;
@@ -6885,12 +6944,37 @@ const Conf = struct {
                 c.next_call += 1;
                 try c.eventEnvelope("{{\"type\":\"tool_end\",\"name\":\"edit\",\"call_id\":\"d{d}\",\"args_summary\":\"a.txt\",\"is_error\":false,\"content\":\"ok\",\"display\":{{\"kind\":\"diff\",\"path\":\"a.txt\",\"added\":1,\"removed\":0}}}}", .{n});
             },
+            .sse_subagent => {
+                try c.eventEnvelope("{{\"type\":\"subagent_started\",\"child_session_id\":\"sub-1\",\"role\":\"coder\",\"status\":\"running\"}}", .{});
+                try c.eventEnvelope("{{\"type\":\"subagent_updated\",\"child_session_id\":\"sub-1\",\"status\":\"running\"}}", .{});
+            },
+            .sse_unknown_call => {
+                try s.unknown_calls.append(c.gpa, try c.gpa.dupe(u8, "call_u1"));
+                try s.md.feedText(c.gpa, "\n[warning] 1 unresolved tool call(s) blocking writes; review each call with /reconcile\n");
+                try s.md.flushPending(c.gpa);
+            },
             .sse_approval => {
                 const id = c.next_aid;
                 c.next_aid += 1;
                 try c.eventEnvelope("{{\"type\":\"approval_required\",\"approval_id\":{d},\"tool_name\":\"bash\",\"args_summary\":\"ls\"}}", .{id});
             },
-            .sse_question => try c.eventEnvelope("{{\"type\":\"question_required\",\"question_id\":\"q1\",\"question\":\"pick\",\"options\":[\"a\",\"b\"]}}", .{}),
+            .sse_approval_resolved => {
+                if (s.pending_approval) |ap| {
+                    try c.eventEnvelope("{{\"type\":\"approval_resolved\",\"approval_id\":{d}}}", .{ap.approval_id});
+                } else {
+                    for (s.interaction_queue.items) |qi| {
+                        if (qi == .approval) {
+                            try c.eventEnvelope("{{\"type\":\"approval_resolved\",\"approval_id\":{d}}}", .{qi.approval.item.approval_id});
+                            break;
+                        }
+                    }
+                }
+            },
+            .sse_question => {
+                const qid = c.next_qid;
+                c.next_qid += 1;
+                try c.eventEnvelope("{{\"type\":\"question_required\",\"question_id\":\"q{d}\",\"question\":\"pick\",\"options\":[\"a\",\"b\"]}}", .{qid});
+            },
             .sse_done_ok => try c.eventEnvelope("{{\"type\":\"done\",\"ok\":true}}", .{}),
             .sse_done_err => try c.eventEnvelope("{{\"type\":\"done\",\"ok\":false,\"err_msg\":\"boom\"}}", .{}),
             .rpc_error => {
@@ -6898,8 +6982,23 @@ const Conf = struct {
                     s.req_question_respond
                 else if (s.pending_approval != null and s.pending_approval.?.submit_state == .submitting)
                     s.req_approval_resolve
-                else if (s.req_attachment) |a| a else if (s.req_provider_probe) |p| p else if (s.req_provider_set) |p| p else null;
+                else if (s.req_attachment) |a| a else if (s.req_provider_probe) |pr| pr else if (s.req_provider_manage) |pm| pm else if (s.req_provider_set) |ps| ps else if (s.switching_model) s.req_model_select else null;
                 if (id) |rid| try c.feed("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"error\":{{\"code\":-32000,\"message\":\"boom\"}}}}", .{rid});
+            },
+            .rsp_ok => {
+                if (s.pending_approval != null and s.pending_approval.?.submit_state == .submitting) {
+                    if (s.req_approval_resolve) |rid| try c.feed("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"session_resolved\":true,\"status\":\"approved_once\"}}}}", .{rid});
+                } else if (s.pending_question != null and s.pending_question.?.submit_state == .submitting) {
+                    if (s.req_question_respond) |rid| try c.feed("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"session_resolved\":true}}}}", .{rid});
+                } else if (s.switching_model) {
+                    if (s.req_model_select) |rid| try c.feed("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{}}}}", .{rid});
+                } else if (s.provider_setup == .saving) {
+                    if (s.req_provider_manage) |rid| {
+                        try c.feed("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{}}}}", .{rid});
+                    } else if (s.req_provider_set) |rid| {
+                        try c.feed("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"refreshed\":true}}}}", .{rid});
+                    }
+                }
             },
             .rpc_eof => try state_mod.applyDisconnect(c.gpa, s),
             .rsp_turns => try c.deliverTurns(),
@@ -6907,7 +7006,7 @@ const Conf = struct {
                 s.io_opt = std.testing.io;
                 defer s.io_opt = null;
                 if (s.attachment_preview) {
-                    s.native_graphics = true; // PNG magic + native graphics: no ffmpeg needed to "decode"
+                    s.native_graphics = true;
                     try c.feed("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"data\":\"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAHnOcQAAAAABJRU5ErkJggg==\"}}}}", .{id});
                     s.native_graphics = false;
                 } else {
@@ -6926,6 +7025,9 @@ const Conf = struct {
             .cmd_provider => try c.typeLine("/provider"),
             .cmd_rewind => try c.typeLine("/rewind"),
             .cmd_status => try c.typeLine("/status"),
+            .cmd_agents => try c.typeLine("/agents"),
+            .cmd_reconcile => try c.typeLine("/reconcile"),
+            .cmd_timeline => try c.typeLine("/timeline"),
             .cmd_diff => try c.typeLine("/diff"),
             .cmd_quit => try c.typeLine("/quit"),
             else => unreachable,
@@ -6936,11 +7038,9 @@ const Conf = struct {
     /// (clipboard request, the session/turns response). Returns the observed side effect.
     fn run(c: *Conf, e: fsm.Event) !ConfFx {
         const s = &c.h.state;
-        if (!(s.panel.open or s.rewind_panel_open)) s.panel.config_vp.selected = 0;
+        if (!(s.panel.open or s.rewind_panel_open or s.agents_modal_open)) s.panel.config_vp.selected = 0;
         c.fx_n = 0;
         if (e == .ctrl_v or e == .alt_i) {
-            // requestImage needs an io handle; without a clipboard tool the key ends in a notice, which
-            // tells us the request would have been issued on a machine that has one.
             s.io_opt = std.testing.io;
             defer s.io_opt = null;
             const had = s.req_attachment != null;
@@ -7091,10 +7191,12 @@ fn confIsKnown(key: []const u8) bool {
 fn ctxKey(s: fsm.State) u32 {
     var k: u32 = @backingInt(s.layout);
     k = k << 4 | @backingInt(s.overlay);
+    k = k << 2 | @backingInt(s.iqueue);
     k = k << 6 | @backingInt(s.base);
     k = k << 2 | @backingInt(s.phase);
     k = k << 3 | @backingInt(s.composer);
     k = k << 2 | @backingInt(s.qf);
+    k = k << 1 | @intFromBool(s.child);
     return k;
 }
 
@@ -7115,6 +7217,8 @@ fn maskedEqual(a: fsm.State, b: fsm.State, mask_armed: bool) bool {
         y.cc_armed = false;
         x.esc_armed = false;
         y.esc_armed = false;
+        x.unk = false;
+        y.unk = false;
     }
     return fsm.keyOf(x) == fsm.keyOf(y);
 }
@@ -7179,11 +7283,7 @@ fn confReplay(c: *Conf, rep: *ConfReport, tag: []const u8, root: fsm.State, even
 }
 
 // Same cone-of-influence slices and roots as fsm.zig's own model-checker tests.
-const conf_slices = [_]fsm.Slice{
-    .{ .kind = .main, .aux = fsm.Slice.Aux.all },
-    .{ .kind = .bases, .aux = fsm.Slice.Aux.diff | fsm.Slice.Aux.rv | fsm.Slice.Aux.hist },
-    .{ .kind = .overlays, .aux = fsm.Slice.Aux.all },
-};
+const conf_slices = fsm.test_slices;
 
 fn confRoots() [8]fsm.State {
     var idle_c = fsm.initial(.classic);
@@ -7826,4 +7926,121 @@ test "subagent fixes: child turn_stats isolation, child_view Up navigation over 
         try std.testing.expectEqual(state_mod.SubagentStatus.completed, h.state.findSubagent("sub-fu-1").?.status);
         try std.testing.expectEqual(state_mod.SubagentStatus.completed, h.state.child_view.status);
     }
+}
+
+test "formatTranscriptErrorAlloc keeps raw code adjacent to [error] at 40 cols and appends friendly sentence" {
+    const gpa = std.testing.allocator;
+    const en_plain = try rpc.formatTranscriptErrorAlloc(gpa, .en, null, "ConnectionRefused", null);
+    defer gpa.free(en_plain);
+    try std.testing.expectEqualStrings("\n[error] ConnectionRefused\n", en_plain);
+
+    const en_friendly = try rpc.formatTranscriptErrorAlloc(
+        gpa,
+        .en,
+        null,
+        "ConnectionRefused",
+        "Cannot reach the model server. Check that it is running and the base URL in /provider.",
+    );
+    defer gpa.free(en_friendly);
+    try std.testing.expect(std.mem.indexOf(u8, en_friendly, "[error] ConnectionRefused — Cannot reach") != null);
+
+    const zh_friendly = try rpc.formatTranscriptErrorAlloc(
+        gpa,
+        .zh,
+        null,
+        "ConnectionRefused",
+        "无法连接模型服务，请确认服务已启动，并在 /provider 检查服务地址。",
+    );
+    defer gpa.free(zh_friendly);
+    try std.testing.expect(std.mem.indexOf(u8, zh_friendly, "[错误] ConnectionRefused — 无法连接") != null);
+
+    const send_friendly = try rpc.formatTranscriptErrorAlloc(
+        gpa,
+        .en,
+        "send",
+        "Unauthorized",
+        "The server rejected the API key. Update it in /provider.",
+    );
+    defer gpa.free(send_friendly);
+    try std.testing.expectEqualStrings("\n[error] send failed (Unauthorized): The server rejected the API key. Update it in /provider.\n", send_friendly);
+}
+
+test "conformance TDD: applyDisconnect clears switching_model so /model picker is not frozen after EOF" {
+    const gpa = std.testing.allocator;
+    var c = try Conf.init(gpa, std.testing.io);
+    defer c.deinit();
+
+    var root = fsm.initial(.focus);
+    root.phase = .idle;
+    root.hist = true;
+    try c.reset(root);
+
+    // Trigger inline model switch (`Ctrl+P`, `Left`) which sets `switching_model = true`, then drop backend (`rpc_eof`).
+    _ = try c.run(.ctrl_p);
+    _ = try c.run(.left);
+    try std.testing.expect(c.st().switching_model);
+    _ = try c.run(.rpc_eof);
+    try std.testing.expect(!c.st().switching_model);
+    try std.testing.expectEqual(@as(?u64, null), c.st().req_model_select);
+
+    // Opening `/model` (`Enter` on model row) must remain responsive and allow selecting a model (`Enter` -> config_set).
+    _ = try c.run(.enter);
+    try std.testing.expectEqual(fsm.Base.pick_models, c.project().base);
+    try std.testing.expect(!c.project().mswitch);
+    const fx = try c.run(.enter);
+    try std.testing.expectEqual(fsm.Fx.config_set, fx);
+}
+
+test "FSM conformance covers aa01287 /agents child_view, FIFO interaction queue, and /reconcile two-step confirmation" {
+    const gpa = std.testing.allocator;
+    var c = try Conf.init(gpa, std.testing.io);
+    defer c.deinit();
+    var rep: ConfReport = .{ .gpa = gpa };
+    defer rep.deinit();
+
+    // 1. Running turn: subagent + FIFO approval -> question promotion + /agents -> child_view -> Esc.
+    var run_root = fsm.initial(.focus);
+    run_root.phase = .running;
+    run_root.hist = true;
+    try c.reset(run_root);
+    var cur = run_root;
+    const seq1 = [_]fsm.Event{
+        .sse_subagent,
+        .sse_approval,
+        .sse_question, // queued behind active approval in FIFO interaction_queue
+        .frame,
+        .enter,
+        .rsp_ok, // promotes queued question into overlay = .q_list
+        .enter,
+        .rsp_ok,
+        .sse_done_ok,
+        .cmd_agents,
+        .enter, // enters read-only child_view
+        .ch_a, // reopens /agents from child_view
+        .esc,
+        .esc, // exits child_view back to root session
+    };
+    for (seq1, 0..) |e, i| {
+        try std.testing.expectEqual(StepOutcome.ok, try confStep(&c, &rep, "aa01287-1", &cur, e, seq1[0 .. i + 1]));
+    }
+    try std.testing.expect(!c.st().child_view.active);
+
+    // 2. Idle session with unresolved WAL tool call: /reconcile -> Enter -> frame -> 'y' -> outcome/reconcile.
+    var idle_root = fsm.initial(.focus);
+    idle_root.phase = .idle;
+    idle_root.hist = true;
+    try c.reset(idle_root);
+    cur = idle_root;
+    const seq2 = [_]fsm.Event{
+        .sse_unknown_call,
+        .cmd_reconcile,
+        .enter,
+        .ch_y, // ignored before rendered frame presents the confirmation
+        .frame,
+        .ch_y, // sends outcome/reconcile
+    };
+    for (seq2, 0..) |e, i| {
+        try std.testing.expectEqual(StepOutcome.ok, try confStep(&c, &rep, "aa01287-2", &cur, e, seq2[0 .. i + 1]));
+    }
+    try rep.finish("aa01287");
 }

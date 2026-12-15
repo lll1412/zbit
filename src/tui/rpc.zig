@@ -2127,7 +2127,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         state.req_session_compact = null;
                         state.setNotice(if (is_busy) busy_notice else msg);
                         if (!is_busy) {
-                            const err_line = try l0.print("\n[error] compact failed: {s}\n", .{msg});
+                            const err_line = try formatTranscriptErrorAlloc(l0, state.language(), "compact", msg, friendlyErrorLong(state.language(), msg));
                             defer l0.free(err_line);
                             try state.md.feedText(l0, err_line);
                             try state.md.flushPending(l0);
@@ -2173,7 +2173,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         }
                         state.setNotice(if (is_busy) busy_notice else msg);
                         if (!is_busy) {
-                            const err_line = try l0.print("\n[error] resume failed: {s}\n", .{msg});
+                            const err_line = try formatTranscriptErrorAlloc(l0, state.language(), "resume", msg, friendlyErrorLong(state.language(), msg));
                             defer l0.free(err_line);
                             try state.md.feedText(l0, err_line);
                             try state.md.flushPending(l0);
@@ -2197,7 +2197,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         state.active_turn_epoch = null;
                         state.shimmer_active.store(false, .release);
                         state.setNotice(msg);
-                        const err_line = try l0.print("\n[error] send failed: {s}\n", .{msg});
+                        const err_line = try formatTranscriptErrorAlloc(l0, state.language(), "send", msg, friendlyErrorLong(state.language(), msg));
                         defer l0.free(err_line);
                         try state.md.feedText(l0, err_line);
                         try state.md.flushPending(l0);
@@ -3103,7 +3103,7 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                 if (!ok and err_msg.len > 0) {
                     const reason = attachmentMessage(state, err_msg);
                     state.setNotice(reason);
-                    const err_line = try state.language().print(l0, "\n[error] {s}\n", "\n[错误] {s}\n", .{reason});
+                    const err_line = try formatTranscriptErrorAlloc(l0, state.language(), null, reason, friendlyErrorLong(state.language(), err_msg));
                     defer l0.free(err_line);
                     try state.md.feedText(l0, err_line);
                     try state.md.flushPending(l0);
@@ -3123,6 +3123,37 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
             }
         }
     }
+}
+
+fn friendlyErrorLong(lang: theme.Language, raw: []const u8) ?[]const u8 {
+    if (@hasDecl(theme, "friendlyError")) {
+        if (theme.friendlyError(lang, raw)) |f| {
+            if (f.long.len > 0) return f.long;
+        }
+    }
+    return null;
+}
+
+/// Formats a transcript `[error]` / `[错误]` row (`owned_transfer` returned slice; string inputs are
+/// `borrowed_in_cb`). Keeps `raw` next to `[error]` so narrow 40-col wrapping never strands a bare
+/// Zig error identifier on a continuation row without `[error]`.
+pub fn formatTranscriptErrorAlloc(
+    l0: std.mem.Allocator,
+    lang: theme.Language,
+    action_opt: ?[]const u8,
+    raw: []const u8,
+    friendly_long_opt: ?[]const u8,
+) ![]u8 {
+    if (action_opt) |act| {
+        if (friendly_long_opt) |long| {
+            if (long.len > 0) return l0.print("\n[error] {s} failed ({s}): {s}\n", .{ act, raw, long });
+        }
+        return l0.print("\n[error] {s} failed: {s}\n", .{ act, raw });
+    }
+    if (friendly_long_opt) |long| {
+        if (long.len > 0) return lang.print(l0, "\n[error] {s} — {s}\n", "\n[错误] {s} — {s}\n", .{ raw, long });
+    }
+    return lang.print(l0, "\n[error] {s}\n", "\n[错误] {s}\n", .{raw});
 }
 
 /// Moves matching-epoch queued follow-ups into the composer draft. `owned_transfer`: drained texts are freed.

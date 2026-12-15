@@ -4269,6 +4269,10 @@ pub fn applyDisconnect(l0: std.mem.Allocator, state: *TuiAppState) !void {
     state.active_turn_epoch = null;
     state.req_turn_send = null;
     state.req_turn_inject = null;
+    state.switching_model = false;
+    state.req_model_select = null;
+    state.pending_model_req_id = null;
+    state.pending_provider_req_id = null;
     state.clearPendingTurnPrompt(l0);
     state.clearPendingSteerPrompt(l0);
     state.clearAllInteractions(l0);
