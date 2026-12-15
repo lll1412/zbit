@@ -191,8 +191,18 @@ pub fn build(b: *std.Build) void {
 
     // 8a. TUI scenario + FSM transition-coverage E2E (real PTY at 80x24 / 120x40 / 40x20)
     const run_fsm_e2e = b.addSystemCommand(&.{ "python3", "-B", "test/tui_fsm_e2e.py" });
+    run_fsm_e2e.addPassthruArgs();
     run_fsm_e2e.step.dependOn(b.getInstallStep());
     b.step("test-fsm-e2e", "Run TUI scenario and FSM transition-coverage PTY suite").dependOn(&run_fsm_e2e.step);
+
+    // Sequenced copy for `test-all` so multi-worker PTY spawning runs after loopback socket unit/DST/golden tests on 3-4 core CI VMs.
+    const run_fsm_e2e_all = b.addSystemCommand(&.{ "python3", "-B", "test/tui_fsm_e2e.py" });
+    run_fsm_e2e_all.step.dependOn(b.getInstallStep());
+    run_fsm_e2e_all.step.dependOn(test_step);
+    run_fsm_e2e_all.step.dependOn(&run_e2e.step);
+    run_fsm_e2e_all.step.dependOn(&run_dst.step);
+    run_fsm_e2e_all.step.dependOn(&run_golden.step);
+    run_fsm_e2e_all.step.dependOn(&run_pty.step);
 
     // 8b. Opt-in serial live local LLM PTY E2E suite (kept separate from offline test-all)
     const run_live_e2e = b.addSystemCommand(&.{ "python3", "-B", "test/tui_live_e2e.py" });
@@ -228,6 +238,6 @@ pub fn build(b: *std.Build) void {
     test_all.dependOn(&run_golden.step);
     test_all.dependOn(&run_sandbox.step);
     test_all.dependOn(&run_pty.step);
-    test_all.dependOn(&run_fsm_e2e.step);
+    test_all.dependOn(&run_fsm_e2e_all.step);
     test_all.dependOn(quality_step);
 }

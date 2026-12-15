@@ -817,7 +817,9 @@ class PtySession:
             self.master = -1
         if self.proc.poll() is None:
             try:
-                os.killpg(self.proc.pid, signal.SIGKILL)
+                pgid = os.getpgid(self.proc.pid)
+                if pgid == self.proc.pid and pgid != os.getpgrp():
+                    os.killpg(pgid, signal.SIGKILL)
             except OSError:
                 pass
             try:
