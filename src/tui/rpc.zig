@@ -2677,10 +2677,12 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                     } else if (state.req_models_refresh != null and resp_id == state.req_models_refresh.?) {
                         state.req_models_refresh = null;
                         try applyModelsPayload(l0, state, robj);
-                        var msg_buf: [64]u8 = undefined;
-                        var mw: std.Io.Writer = .fixed(&msg_buf);
-                        mw.print("Discovered {d} model(s)", .{state.models.items.len}) catch {};
-                        state.panel.setStatusSlot(msg_buf[0..mw.end]);
+                        if (!state.focus_layout or state.panel.config_vp.selected == ConfigFieldId.model.idx()) {
+                            var msg_buf: [64]u8 = undefined;
+                            var mw: std.Io.Writer = .fixed(&msg_buf);
+                            mw.print("Discovered {d} model(s)", .{state.models.items.len}) catch {};
+                            state.panel.setStatusSlot(msg_buf[0..mw.end]);
+                        }
                         if (state.provider_detail != null or state.modelSearchOpen()) state.service_notice = state.language().text("Model list refreshed", "模型列表已刷新");
                         state.setFeedback(.routine, "models refreshed");
                         is_bg_metadata = !state.panel.open and !state_mod.isSlashArgPopupOpen(state);
