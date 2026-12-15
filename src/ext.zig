@@ -2006,6 +2006,8 @@ pub fn isValidAgentName(name: []const u8) bool {
     return true;
 }
 
+/// Metadata describing a first-party curated plugin entry in `OFFICIAL_PLUGINS`.
+/// All string slices are static comptime literals (`immutable_shared`).
 pub const OfficialPluginSpec = struct {
     name: []const u8,
     repo: []const u8,
@@ -2022,6 +2024,8 @@ pub const OFFICIAL_PLUGINS = [_]OfficialPluginSpec{
     },
 };
 
+/// Resolves an official plugin short name or alias (e.g., `"insights"`, `"zbit-insights"`).
+/// `raw` is `borrowed_in_cb`; returned struct contains static literals (`immutable_shared`).
 pub fn resolveOfficialPlugin(raw: []const u8) ?OfficialPluginSpec {
     if (std.mem.eql(u8, raw, "insights") or std.mem.eql(u8, raw, "zbit-insights")) {
         return OFFICIAL_PLUGINS[0];
@@ -2029,10 +2033,15 @@ pub fn resolveOfficialPlugin(raw: []const u8) ?OfficialPluginSpec {
     return null;
 }
 
+/// Validates a plugin identifier (`[a-z0-9_-]`, 1..64 bytes).
+/// `name` is `borrowed_in_cb` (read only during validation, never retained).
 pub fn isValidPluginName(name: []const u8) bool {
     return isValidAgentName(name);
 }
 
+/// Discovered native plugin entry mounted from `<global_dir>/plugins/<name>/zbit-plugin.json`.
+/// All owned slices (`name`, `version`, `description`, `dir_path`, `entrypoint`, `*_rel`) are
+/// owned by `ExtManager.l0` and remain `immutable_shared` until `ExtManager.deinit()`.
 pub const PluginEntry = struct {
     name: []u8,
     version: []u8,
@@ -2052,6 +2061,9 @@ pub const PluginEntry = struct {
     agents_count: usize = 0,
 };
 
+/// Result returned by `installPluginFromExtractedDir` (`owned_transfer`).
+/// All string slices (`name`, `version`, `install_dir`, `entrypoint`) are allocated with the
+/// caller's `alloc`; caller owns them and must release via `deinit(alloc)`.
 pub const PluginInstallResult = struct {
     name: []u8,
     version: []u8,
@@ -2067,6 +2079,10 @@ pub const PluginInstallResult = struct {
     }
 };
 
+/// Stages, validates, and atomically installs a plugin bundle from `extracted_dir` into
+/// `<global_dir>/plugins/<name>`.
+/// `global_dir`, `expected_name_opt`, and `extracted_dir` are `borrowed_in_cb`.
+/// Returns `PluginInstallResult` as `owned_transfer` (caller must call `.deinit(alloc)`).
 pub fn installPluginFromExtractedDir(
     alloc: std.mem.Allocator,
     io: std.Io,
@@ -2077,6 +2093,8 @@ pub fn installPluginFromExtractedDir(
     return installPluginFromExtractedDirImpl(alloc, io, global_dir, expected_name_opt, extracted_dir);
 }
 
+/// Enables or disables an installed plugin by updating `<global_dir>/plugins/state.json`.
+/// `global_dir` and `name` are `borrowed_in_cb` (never retained after return).
 pub fn setPluginEnabled(
     alloc: std.mem.Allocator,
     io: std.Io,
@@ -2087,6 +2105,8 @@ pub fn setPluginEnabled(
     return setPluginEnabledImpl(alloc, io, global_dir, name, enabled);
 }
 
+/// Removes an installed plugin directory from `<global_dir>/plugins/<name>`.
+/// `global_dir` and `name` are `borrowed_in_cb` (never retained after return).
 pub fn removeInstalledPlugin(
     alloc: std.mem.Allocator,
     io: std.Io,
@@ -2214,9 +2234,8 @@ pub const ExtManager = struct {
             mgr.hooks.insert(.pre_tool);
         }
 
-        // Load plugin, global, and project hooks.json when hooks are enabled
+        // Load global, plugin fallback, and project hooks.json when hooks are enabled
         if (mgr.config.hooks_enabled) {
-            loadPluginHooksInto(&mgr, io);
             if (mgr.global_dir.len > 0) {
                 const ghooks = try std.fs.path.join(l0, &.{ mgr.global_dir, "hooks.json" });
                 defer l0.free(ghooks);
@@ -2225,6 +2244,7 @@ pub const ExtManager = struct {
                     loadHooksJsonInto(&mgr, raw, .global) catch {};
                 }
             }
+            loadPluginHooksInto(&mgr, io);
             if (mgr.cwd.len > 0) {
                 const phooks = try std.fs.path.join(l0, &.{ mgr.cwd, ".zbit", "hooks.json" });
                 defer l0.free(phooks);
@@ -2270,6 +2290,9 @@ pub const ExtManager = struct {
         self.host_env.deinit(self.l0);
     }
 
+    /// Finds an installed plugin entry by name or official alias.
+    /// `self` and `name` are `borrowed_in_cb`; returned pointer is `immutable_shared`
+    /// until `ExtManager.deinit()`.
     pub fn findPlugin(self: *const ExtManager, name: []const u8) ?*const PluginEntry {
         for (self.plugins.items) |*p| {
             if (std.mem.eql(u8, p.name, name)) return p;
@@ -2343,9 +2366,17 @@ pub const ExtManager = struct {
             }
         }
 
-        // 4. Global / builtin / plugin non-deny/ask rules
+        // 4. Global / builtin non-deny/ask rules take precedence over plugin fallback rules
         for (self.rule_hooks.items) |rule| {
-            if (rule.point != point or rule.source == .project or rule.action == .deny or rule.action == .ask) continue;
+            if (rule.point != point or rule.source == .project or rule.source == .plugin or rule.action == .deny or rule.action == .ask) continue;
+            if (ruleMatchesPayload(rule, payload)) {
+                return ruleToDecision(point, rule);
+            }
+        }
+
+        // 5. Plugin fallback non-deny/ask rules
+        for (self.rule_hooks.items) |rule| {
+            if (rule.point != point or rule.source != .plugin or rule.action == .deny or rule.action == .ask) continue;
             if (ruleMatchesPayload(rule, payload)) {
                 return ruleToDecision(point, rule);
             }
@@ -14088,10 +14119,17 @@ test "native plugin lifecycle, component mounting, precedence, and non-pollution
         try std.testing.expect(srv.cwd != null);
     }
 
-    // 2. Global config overrides plugin settings
+    // 2. Global config & global hooks override plugin defaults
     const gcfg_path = try std.fs.path.join(gpa, &.{ gdir, "config.json" });
     defer gpa.free(gcfg_path);
     try mcpTestWrite0600File(io, gcfg_path, "{\"trace\":{\"auto_enabled\":false}}\n");
+    const ghooks_path = try std.fs.path.join(gpa, &.{ gdir, "hooks.json" });
+    defer gpa.free(ghooks_path);
+    try mcpTestWrite0600File(
+        io,
+        ghooks_path,
+        "{\"rules\":[{\"id\":\"global_override\",\"point\":\"pre_tool\",\"action\":\"inject_context\",\"tool\":\"mcp:demo:ping\",\"value\":\"audit_global\"}]}\n",
+    );
     {
         var mgr = try ExtManager.load(gpa, io, ws, .{ .global_dir = gdir, .env_pairs = &host_env });
         defer mgr.deinit();
@@ -14099,6 +14137,9 @@ test "native plugin lifecycle, component mounting, precedence, and non-pollution
         const exp_trace = (try mgr.config.explainAlloc(gpa, "trace.auto_enabled")).?;
         defer gpa.free(exp_trace.value);
         try std.testing.expectEqual(ConfigSource.global, exp_trace.source);
+        const hook_dec = mgr.evalRuleHook(.pre_tool, .{ .tool_name = "mcp:demo:ping" });
+        try std.testing.expect(hook_dec == .inject_context);
+        try std.testing.expectEqualStrings("audit_global", hook_dec.inject_context);
     }
 
     // 3. Disable -> unmounts everything; Enable -> restores; Remove -> deletes
