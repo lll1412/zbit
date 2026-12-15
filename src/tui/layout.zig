@@ -101,15 +101,23 @@ fn getFoldOverrideWithFallback(state: *const TuiAppState, primary: u64, fallback
 }
 
 pub fn hasPathLikeExt(tok: []const u8) bool {
-    const exts = [_][]const u8{
-        ".zig", ".py", ".md",   ".json", ".ts",   ".tsx",  ".js",  ".jsx",
-        ".txt", ".sh", ".toml", ".yaml", ".yml",  ".html", ".css", ".c",
-        ".h",   ".rs", ".go",   ".lock", ".conf",
+    const dot = std.mem.lastIndexOfScalar(u8, tok, '.') orelse return false;
+    if (dot == 0) return false;
+    const ext = tok[dot..];
+    return switch (ext.len) {
+        2 => std.mem.eql(u8, ext, ".c") or std.mem.eql(u8, ext, ".h"),
+        3 => std.mem.eql(u8, ext, ".py") or std.mem.eql(u8, ext, ".md") or
+            std.mem.eql(u8, ext, ".ts") or std.mem.eql(u8, ext, ".js") or
+            std.mem.eql(u8, ext, ".sh") or std.mem.eql(u8, ext, ".rs") or
+            std.mem.eql(u8, ext, ".go"),
+        4 => std.mem.eql(u8, ext, ".zig") or std.mem.eql(u8, ext, ".tsx") or
+            std.mem.eql(u8, ext, ".jsx") or std.mem.eql(u8, ext, ".txt") or
+            std.mem.eql(u8, ext, ".yml") or std.mem.eql(u8, ext, ".css"),
+        5 => std.mem.eql(u8, ext, ".json") or std.mem.eql(u8, ext, ".toml") or
+            std.mem.eql(u8, ext, ".yaml") or std.mem.eql(u8, ext, ".html") or
+            std.mem.eql(u8, ext, ".lock") or std.mem.eql(u8, ext, ".conf"),
+        else => false,
     };
-    for (exts) |ext| {
-        if (std.mem.endsWith(u8, tok, ext) and tok.len > ext.len) return true;
-    }
-    return false;
 }
 
 pub fn stripLineColSuffix(tok: []const u8) []const u8 {
@@ -251,7 +259,7 @@ pub fn detectLinksInTextCached(
     text: []const u8,
     path_cache_opt: ?*PathExistsCache,
 ) ![]const DetectedLink {
-    if (text.len < 4) return &.{};
+    if (text.len < 4 or std.mem.indexOfAny(u8, text, "/.") == null) return &.{};
     var out: std.ArrayList(DetectedLink) = .empty;
     var i: usize = 0;
     while (i < text.len) {
@@ -268,9 +276,11 @@ pub fn detectLinksInTextCached(
         if (e <= s) continue;
         // Strip trailing ':' unless URL scheme
         while (e > s and text[e - 1] == ':') : (e -= 1) {}
-        if (e <= s) continue;
+        if (e -| s < 3) continue;
+        const cand = text[s..e];
+        if (std.mem.indexOfAny(u8, cand, "/.") == null) continue;
 
-        if (try resolveCandidateTokenUriCached(l0_opt, ca, io_opt, workspace_abs, text[s..e], path_cache_opt)) |uri| {
+        if (try resolveCandidateTokenUriCached(l0_opt, ca, io_opt, workspace_abs, cand, path_cache_opt)) |uri| {
             try out.append(ca, .{ .byte_start = s, .byte_end = e, .uri = uri });
         }
     }
@@ -296,15 +306,23 @@ pub fn enrichSpansWithAutoLinksCached(
 ) ![]InlineSpan {
     if (spans.len == 0) return @constCast(spans);
     var out: std.ArrayList(InlineSpan) = .empty;
-    for (spans) |sp| {
-        if (sp.uri.len > 0 or (sp.kind != .plain and sp.kind != .code) or sp.text.len < 4) {
-            try out.append(ca, sp);
+    var materialized = false;
+    for (spans, 0..) |sp, sp_idx| {
+        if (sp.uri.len > 0 or (sp.kind != .plain and sp.kind != .code) or sp.text.len < 4 or
+            std.mem.indexOfAny(u8, sp.text, "/.") == null)
+        {
+            if (materialized) try out.append(ca, sp);
             continue;
         }
         const detected = try detectLinksInTextCached(l0_opt, ca, io_opt, workspace_abs, sp.text, path_cache_opt);
         if (detected.len == 0) {
-            try out.append(ca, sp);
+            if (materialized) try out.append(ca, sp);
             continue;
+        }
+        if (!materialized) {
+            try out.ensureTotalCapacity(ca, spans.len + detected.len * 2);
+            try out.appendSlice(ca, spans[0..sp_idx]);
+            materialized = true;
         }
         var cur: usize = 0;
         for (detected) |lk| {
@@ -323,7 +341,7 @@ pub fn enrichSpansWithAutoLinksCached(
             try out.append(ca, .{ .kind = sp.kind, .text = sp.text[cur..], .flags = sp.flags });
         }
     }
-    return out.items;
+    return if (materialized) out.items else @constCast(spans);
 }
 
 pub const TABLE_PAD_SPACES_ARR: [128]u8 = @splat(' ');
@@ -1359,10 +1377,18 @@ fn appendTurnRows(
             const prompt = if (snip_owned.len > 0) snip_owned else state.language().text("(prompt)", "（提问）");
             const summary = if (state.focus_layout) blk: {
                 const lang = state.language();
-                const tools = if (tool_count > 0) try ca.print(" · {d} {s}", .{ tool_count, lang.text("tools", "次工具调用") }) else "";
-                const detail = try ca.print(" · {d} {s}{s} · Ctrl+T", .{ reply_lines, lang.text("lines", "行"), tools });
-                const suffix = if (card_w >= utf8DisplayWidth(detail) + 18) detail else if (card_w >= 26) " · Ctrl+T" else "";
-                const short = try truncateUtf8ToWidth(ca, prompt, card_w -| 4 -| utf8DisplayWidth(suffix));
+                var tbuf: [48]u8 = undefined;
+                const tools = if (tool_count > 0)
+                    (std.fmt.bufPrint(&tbuf, " · {d} {s}", .{ tool_count, lang.text("tools", "次工具调用") }) catch try ca.print(" · {d} {s}", .{ tool_count, lang.text("tools", "次工具调用") }))
+                else
+                    "";
+                var dbuf: [96]u8 = undefined;
+                const detail = std.fmt.bufPrint(&dbuf, " · {d} {s}{s} · Ctrl+T", .{ reply_lines, lang.text("lines", "行"), tools }) catch
+                    try ca.print(" · {d} {s}{s} · Ctrl+T", .{ reply_lines, lang.text("lines", "行"), tools });
+                const detail_w = utf8DisplayWidth(detail);
+                const suffix = if (card_w >= detail_w + 18) detail else if (card_w >= 26) " · Ctrl+T" else "";
+                const suffix_w = if (suffix.ptr == detail.ptr) detail_w else if (suffix.len > 0) @as(usize, 9) else 0;
+                const short = try truncateUtf8ToWidth(ca, prompt, card_w -| 4 -| suffix_w);
                 break :blk try ca.print("▸ {s}{s}", .{ short, suffix });
             } else blk: {
                 const short = try truncateUtf8ToWidth(ca, prompt, @max(@as(usize, 10), body_text_w -| 36));
@@ -2148,6 +2174,10 @@ fn advanceStableRows(
         rc.stable_turn_meta = .{};
     }
     const sa = rc.stable_arena.?.allocator();
+    if (!resumed and boundary -| from > 8) {
+        const span_lines = boundary - from;
+        try rc.stable_rows.ensureTotalCapacityPrecise(sa, span_lines + span_lines / 4 + 8);
+    }
     const before = rc.stable_rows.items.len;
     var shimmer = false;
     var consumed = false;
@@ -2287,6 +2317,24 @@ pub fn rebuildVisualRowCache(
             @memset(p_meta, TurnVisualMeta{});
             var last_p_fk: ?u64 = null;
 
+            {
+                var est_p_rows: usize = kept_row_count;
+                var est_i: usize = 0;
+                while (est_i < num_slices - 1) : (est_i += 1) {
+                    const pt = getTurnSlice(lines_slice, turn_starts, turn_ids, has_pre_turn, est_i);
+                    if (kept_row_count > 0 and pt.turn_num < first_dirty_turn) continue;
+                    if (pt.turn_num >= p_meta.len) continue;
+                    if (turnIsFolded(state, pt, total_turns)) {
+                        est_p_rows += 2;
+                    } else {
+                        const tl = pt.end_li -| pt.start_li;
+                        est_p_rows += tl + tl / 4 + 4;
+                    }
+                }
+                if (est_p_rows > 0) try p_rows.ensureTotalCapacityPrecise(pa, est_p_rows);
+                if (total_turns > 0) try p_focus.ensureTotalCapacityPrecise(pa, total_turns + 4);
+            }
+
             if (kept_row_count > 0) {
                 const copy_meta_n = @min(first_dirty_turn, @min(p_meta.len, state.row_cache.prefix_turn_meta.len));
                 if (copy_meta_n > 0) {
@@ -2388,6 +2436,9 @@ pub fn rebuildVisualRowCache(
                 .prev_vkind = if (rc.stable_rows.items.len > 0) rc.stable_rows.items[rc.stable_rows.items.len - 1].vkind else null,
             };
             rc.stable_hits += 1;
+        } else if (range.stop_li -| range.start_li > 8 and !turnIsFolded(state, last_t, total_turns)) {
+            const tl = range.stop_li - range.start_li;
+            try visual_rows.ensureTotalCapacityPrecise(ca, tl + tl / 4 + 8);
         }
         try appendTurnRows(
             l0,
@@ -3262,4 +3313,59 @@ test "layout: closed-prefix cache survives fold toggles, width changes and rewin
     inc.st.md.reset(gpa);
     try inc.rebuild(false);
     try std.testing.expectEqual(@as(usize, 0), cacheTotalRows(&inc.st.row_cache));
+}
+
+test "layout: fast inline scan, ASCII span wrap, lazy auto-link passthrough and path extension lookup preserve exact semantics" {
+    const gpa = std.testing.allocator;
+
+    // 1. Plain line with no markdown delimiters takes the single-span fast path and zero-alloc link passthrough.
+    var ca_count = mem_mod.CountingAllocator.init(gpa);
+    const ca = ca_count.allocator();
+    const plain = try parseInlineMarkdown(gpa, "Plain English sentence without links or styling");
+    defer gpa.free(plain);
+    try std.testing.expectEqual(@as(usize, 1), plain.len);
+    ca_count.resetCounts();
+    const passthrough = try enrichSpansWithAutoLinks(ca, null, "", plain);
+    try std.testing.expectEqual(@as(usize, 0), ca_count.alloc_calls);
+    try std.testing.expectEqual(plain.ptr, passthrough.ptr);
+
+    // 2. Link-bearing span materializes only when a URL is actually present.
+    const with_url = try parseInlineMarkdown(gpa, "Read **guide** at https://example.com/a.zig:12 today.");
+    defer gpa.free(with_url);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const enriched = try enrichSpansWithAutoLinks(arena.allocator(), null, "", with_url);
+    try std.testing.expect(enriched.len > with_url.len);
+    var found_uri = false;
+    for (enriched) |sp| {
+        if (std.mem.eql(u8, sp.uri, "https://example.com/a.zig:12")) found_uri = true;
+    }
+    try std.testing.expect(found_uri);
+
+    // 3. Combining marks at the exact column boundary and CJK/emoji right before delimiters.
+    const comb = "abcde\u{0301}fg";
+    const comb_spans = try parseInlineMarkdown(gpa, comb);
+    defer gpa.free(comb_spans);
+    const comb_rows = try wrapSpansToWidth(gpa, comb_spans, 5);
+    defer md_mod.freeWrappedSpanRows(gpa, comb_rows);
+    try std.testing.expectEqual(@as(usize, 2), comb_rows.len);
+    try std.testing.expectEqualStrings("abcde\u{0301}", comb_rows[0][0].text);
+    try std.testing.expectEqualStrings("fg", comb_rows[1][0].text);
+
+    const cjk_md = try parseInlineMarkdown(gpa, "你好🚀**世界**与`代码`");
+    defer gpa.free(cjk_md);
+    try std.testing.expectEqual(@as(usize, 4), cjk_md.len);
+    try std.testing.expectEqual(InlineSpanKind.bold, cjk_md[1].kind);
+    try std.testing.expectEqualStrings("世界", cjk_md[1].text);
+    try std.testing.expectEqual(InlineSpanKind.code, cjk_md[3].kind);
+
+    // 4. Path-extension table covers all 21 extensions and rejects bare ".zig".
+    for ([_][]const u8{
+        "a.c",    "a.h",    "a.py",   "a.md",    "a.ts",  "a.js",  "a.sh",   "a.rs",   "a.go",
+        "a.zig",  "a.tsx",  "a.jsx",  "a.txt",   "a.yml", "a.css", "a.json", "a.toml", "a.yaml",
+        "a.html", "a.lock", "a.conf", "x.y.zig",
+    }) |ok_name| try std.testing.expect(hasPathLikeExt(ok_name));
+    for ([_][]const u8{ "", ".zig", "zig", "foo.bar", "foo.tar.gz" }) |bad_name| {
+        try std.testing.expect(!hasPathLikeExt(bad_name));
+    }
 }
