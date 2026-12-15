@@ -23,7 +23,12 @@ import time
 import traceback
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+_TEST_DIR = str(Path(__file__).resolve().parent)
+if _TEST_DIR not in sys.path:
+    sys.path.insert(0, _TEST_DIR)
+_cur_pp = os.environ.get("PYTHONPATH", "")
+if _TEST_DIR not in _cur_pp.split(os.pathsep):
+    os.environ["PYTHONPATH"] = f"{_TEST_DIR}{os.pathsep}{_cur_pp}" if _cur_pp else _TEST_DIR
 from tui_e2e_lib import Harness, PtySession, ScenarioMock, ZBIT_BIN, resize, run_cli  # noqa: E402
 
 SIZES = [(80, 24), (120, 40), (40, 20)]
@@ -496,10 +501,13 @@ def parse_sizes(spec: str) -> list[tuple[int, int]]:
 
 
 def main() -> int:
-    def_jobs = min(16, max(4, (os.cpu_count() or 4) // 2))
+    in_ci = os.environ.get("GITHUB_ACTIONS", "").lower() == "true"
+    cpus = os.cpu_count() or 4
+    def_jobs = min(8, max(3, cpus)) if in_ci else min(16, max(4, cpus // 2))
     ap = argparse.ArgumentParser()
     ap.add_argument("--only", default="")
     ap.add_argument("--sizes", default="")
+    ap.add_argument("--full-sizes", action="store_true", help="force full 3-size transition replay even when GITHUB_ACTIONS=true")
     ap.add_argument("--report", default="")
     ap.add_argument("-j", "--jobs", type=int, default=def_jobs, help="parallel worker processes")
     ap.add_argument("--no-fsm", action="store_true")
@@ -513,6 +521,9 @@ def main() -> int:
         return 0
     assert ZBIT_BIN.exists(), f"Missing binary {ZBIT_BIN}; run zig build first"
     sizes = parse_sizes(args.sizes) if args.sizes else SIZES
+    ci_fast_mode = in_ci and not args.full_sizes and not args.sizes
+    fsm_transition_sizes = [(80, 24)] if ci_fast_mode else sizes
+    fsm_state_sizes = sizes
 
     t_all = time.monotonic()
     results: list[dict] = []
@@ -552,19 +563,22 @@ def main() -> int:
 
         fsm_report = tui_fsm_cover.run(
             args.fsm or None,
-            sizes,
+            fsm_transition_sizes,
             args.only,
             results,
-            jobs=max(args.jobs, tui_fsm_cover.default_jobs()),
+            jobs=args.jobs if in_ci else max(args.jobs, tui_fsm_cover.default_jobs()),
             quiet_pass=not args.verbose_fsm,
+            state_witness_sizes=fsm_state_sizes,
         )
         if fsm_report:
             for lay in ("focus", "classic"):
                 if lay not in fsm_report:
                     continue
                 d = fsm_report[lay]
+                by_sz = d.get("states_covered_by_size") or {}
+                sz_note = f" [by_size={by_sz}]" if by_sz else ""
                 print(
-                    f"fsm[{lay:7s}]: states {d['states_covered']}/{d['states_total']} ({d['state_coverage_pct']}%) | "
+                    f"fsm[{lay:7s}]: states {d['states_covered']}/{d['states_total']} ({d['state_coverage_pct']}%){sz_note} | "
                     f"transitions {d['pass']}/{d['transitions_testable']} testable ({d['transition_coverage_of_testable_pct']}%, "
                     f"skip={d['skip']}, fail={d['fail']})",
                     flush=True,

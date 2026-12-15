@@ -786,7 +786,10 @@ def main() -> int:
                 dock.wait_for(lambda s: "▸ 上下文压缩" in s.row_text(top+6) and "手动" in s.row_text(top+6)
                               and "已保存" in s.full_text(), desc="manual compaction")
                 dock.write(b"\r")
-                dock.wait_for(lambda s: "/compact" in s.full_text() and "手动" in s.full_text(),desc="manual hint")
+                dock.wait_for(
+                    lambda s: "▸ 手动" in s.full_text() and "/compact" in s.full_text() and "▸ 上下文压缩" not in s.full_text(),
+                    desc="manual hint",
+                )
                 dock.write(b"\x1b")
                 dock.wait_for(lambda s: "▸ 上下文压缩" in s.full_text(), desc="return to compaction")
                 dock.write(previous_option)
@@ -820,7 +823,10 @@ def main() -> int:
                             saved = saved[part]
                         assert saved == persisted, (path, saved, persisted)
                 dock.write(b"\x1b[B\r")
-                dock.wait_for(lambda s: "无法隔离时拒绝执行" in s.full_text(), desc="sandbox explanations")
+                dock.wait_for(
+                    lambda s: "无法隔离时拒绝执行" in s.full_text() and "▸ 命令沙箱" not in s.full_text(),
+                    desc="sandbox explanations",
+                )
                 dock.write(b"\x1b")
                 dock.wait_for(lambda s: "▸ 命令沙箱" in s.full_text(),desc="cancel sandbox options")
                 dock.write(b"\x1b[B")

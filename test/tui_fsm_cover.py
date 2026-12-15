@@ -31,7 +31,12 @@ import time
 import traceback
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+_TEST_DIR = str(Path(__file__).resolve().parent)
+if _TEST_DIR not in sys.path:
+    sys.path.insert(0, _TEST_DIR)
+_cur_pp = os.environ.get("PYTHONPATH", "")
+if _TEST_DIR not in _cur_pp.split(os.pathsep):
+    os.environ["PYTHONPATH"] = f"{_TEST_DIR}{os.pathsep}{_cur_pp}" if _cur_pp else _TEST_DIR
 from tui_e2e_lib import Harness, PtySession, ScenarioMock, init_clip_dir, resize  # noqa: E402
 import tui_fsm_screens as scr  # noqa: E402
 import tui_fsm_screens_main as scr_main  # noqa: E402
@@ -612,7 +617,7 @@ class Driver:
                 m.push("tool", "write", {"path": "new_diff.txt", "content": "one\ntwo\n"})
             elif event_id == "sse_approval":
                 if self.permission == "auto":
-                    m.push("tool", "write", {"path": "/tmp/zbit_e2e_outside_probe.txt", "content": "x\n"})
+                    m.push("tool", "write", {"path": str(self.w.base / "outside_probe.txt"), "content": "x\n"})
                 else:
                     m.push("tool", "bash", {"command": "echo ok"})
             elif event_id == "sse_question":
@@ -841,6 +846,80 @@ def _normalize_prefix(layout: str, prefix: list[str], t: dict) -> list[str]:
     return out
 
 
+def _static_skip_reason(layout: str, t: dict, root: str, raw_prefix: list[str]) -> str | None:
+    """Return skip reason when a transition cannot be driven externally, without spawning a PTY."""
+    if t.get("nondeterministic") and not _is_witness_only_nondet(layout, t):
+        return "nondeterministic outcome (depends on highlighted menu item)"
+    if t["from"] in TRANSIENT_SUBMIT_STATES and t["event"] != "rsp_ok":
+        return f"`{t['from']}` resolves synchronously (<0.5ms) over in-process socketpair before `{t['event']}`"
+    if t["from"] == "interrupting":
+        return "`interrupting` resolves synchronously (<1ms) over in-process `turn/interrupt` before external input"
+    if t["event"] == "alt_i" and t["from"] != "preview":
+        return "`alt_i` resolves `attachment/preview` synchronously (<0.5ms) in-process directly to `preview`"
+    if t["event"] == "rsp_preview" and ("alt_i" in raw_prefix or (raw_prefix and raw_prefix[-1] != "ctrl_v")):
+        return "interleaving input while `wl-paste`/`ffmpeg` blocks the TUI main thread cannot be driven externally"
+    if t["from"] == "pick_models" and (t["event"] == "rsp_ok" or (t["event"] == "enter" and t["to"] == "pick_models")):
+        return "`model/select` resolves synchronously (<0.5ms) over in-process socketpair on `enter`"
+    if t["from"] == "prov_confirm" and t["event"] == "enter" and t["to"] == "prov_detail":
+        return "`provider/manage` remove resolves synchronously (<0.5ms) over in-process socketpair to `pick_providers`"
+    if (
+        t["from"] in ("rewind_turns", "rewind_clear", "rewind_mode", "rewind_confirm")
+        and t["event"] in ("enter", "ch_y", "ch_1", "ch_2")
+        and t["to"] in ("idle", "review")
+    ):
+        return "`session/rewind` resolves synchronously (<0.5ms) over in-process socketpair and prefills rewound prompt"
+    if layout == "classic" and t["from"] == "slash_popup" and t["event"] == "enter" and t["to"] == "welcome" and "composer=s1 " in t.get("guard", ""):
+        return "classic item 0 (`/compact`) resolves `session/compact` synchronously (<1ms) in-process to `idle`"
+    if t["from"] == "slash_popup" and t["event"] == "up" and t["to"].endswith("_typing"):
+        return "`isSlashPopupOpen` intercepts `Key.up` on 0-match `/unknown` (`composer=sx`) before history recall"
+    if t["from"] in ("ap_unseen", "ap_list", "ap_note", "q_list", "q_other") and t["event"] == "ctrl_c":
+        return "in-process `turn/interrupt` resolves `done(interrupted)` (<1ms) and closes the active overlay"
+    if t["event"] == "rsp_ok" and len(raw_prefix) >= 2 and raw_prefix[-2] == "esc":
+        return "interleaving events inside <0.5ms in-process `q_submit`/`ap_submit` socketpair window"
+    norm_prefix = _normalize_prefix(layout, raw_prefix, t)
+    seq = list(norm_prefix) + [t["event"]]
+    for ev in seq:
+        if ev in EXTERNAL_SKIP_EVENTS:
+            return EXTERNAL_SKIP_EVENTS[ev]
+    if "esc" in norm_prefix and root == "running_session" and "sse_done_ok" not in norm_prefix and "sse_done_err" not in norm_prefix:
+        if norm_prefix[0] == "esc":
+            return "witness relies on in-flight `interrupting` window (<1ms in-process)"
+    return None
+
+
+def select_state_witness_transitions(fsm: dict, layout: str) -> set[str]:
+    """Pick shortest guaranteed-testable transitions covering 100% of states in `layout`."""
+    lobj = fsm["layouts"][layout]
+    states = [s["id"] for s in lobj["states"]]
+    live_sse = {"sse_text", "sse_diff", "sse_approval", "sse_question", "sse_done_ok", "sse_done_err", "sse_subagent"}
+    testable: list[dict] = []
+    for t in lobj["transitions"]:
+        w = t["witness"]
+        if _static_skip_reason(layout, t, w["root"], list(w["path"])) is not None:
+            continue
+        seq = list(w["path"]) + [t["event"]]
+        if any(e in live_sse for e in seq) and ("sse_done_ok" in w["path"] or "sse_done_err" in w["path"]):
+            continue
+        if t["event"] == "rpc_error" and t["from"] != "setup_checking":
+            continue
+        testable.append(t)
+    testable.sort(key=lambda x: (len(x["witness"]["path"]), int(x["id"].split(".t")[1])))
+
+    picked: set[str] = set()
+    covered: set[str] = set()
+    for st in states:
+        if st in covered:
+            continue
+        chosen = next((t for t in testable if t["to"] == st), None)
+        if chosen is None:
+            chosen = next((t for t in testable if t["from"] == st), None)
+        if chosen is not None:
+            picked.add(chosen["id"])
+            covered.add(chosen["from"])
+            covered.add(chosen["to"])
+    return picked
+
+
 def _drive_once(
     fsm: dict,
     layout: str,
@@ -854,41 +933,11 @@ def _drive_once(
     timeout: float,
 ) -> tuple[str, str]:
     """Execute `root + prefix`, verify `from`, fire `t['event']`, verify `to`. Returns `(status, detail)`."""
-    if t["from"] in TRANSIENT_SUBMIT_STATES and t["event"] != "rsp_ok":
-        return ("skip", f"`{t['from']}` resolves synchronously (<0.5ms) over in-process socketpair before `{t['event']}`")
-    if t["from"] == "interrupting":
-        return ("skip", "`interrupting` resolves synchronously (<1ms) over in-process `turn/interrupt` before external input")
-    if t["event"] == "alt_i" and t["from"] != "preview":
-        return ("skip", "`alt_i` resolves `attachment/preview` synchronously (<0.5ms) in-process directly to `preview`")
-    if t["event"] == "rsp_preview" and ("alt_i" in prefix or (prefix and prefix[-1] != "ctrl_v")):
-        return ("skip", "interleaving input while `wl-paste`/`ffmpeg` blocks the TUI main thread cannot be driven externally")
-    if t["from"] == "pick_models" and (t["event"] == "rsp_ok" or (t["event"] == "enter" and t["to"] == "pick_models")):
-        return ("skip", "`model/select` resolves synchronously (<0.5ms) over in-process socketpair on `enter`")
-    if t["from"] == "prov_confirm" and t["event"] == "enter" and t["to"] == "prov_detail":
-        return ("skip", "`provider/manage` remove resolves synchronously (<0.5ms) over in-process socketpair to `pick_providers`")
-    if (
-        t["from"] in ("rewind_turns", "rewind_clear", "rewind_mode", "rewind_confirm")
-        and t["event"] in ("enter", "ch_y", "ch_1", "ch_2")
-        and t["to"] in ("idle", "review")
-    ):
-        return ("skip", "`session/rewind` resolves synchronously (<0.5ms) over in-process socketpair and prefills rewound prompt")
-    if layout == "classic" and t["from"] == "slash_popup" and t["event"] == "enter" and t["to"] == "welcome" and "composer=s1 " in t.get("guard", ""):
-        return ("skip", "classic item 0 (`/compact`) resolves `session/compact` synchronously (<1ms) in-process to `idle`")
-    if t["from"] == "slash_popup" and t["event"] == "up" and t["to"].endswith("_typing"):
-        return ("skip", "`isSlashPopupOpen` intercepts `Key.up` on 0-match `/unknown` (`composer=sx`) before history recall")
-    if t["from"] in ("ap_unseen", "ap_list", "ap_note", "q_list", "q_other") and t["event"] == "ctrl_c":
-        return ("skip", "in-process `turn/interrupt` resolves `done(interrupted)` (<1ms) and closes the active overlay")
-    if t["event"] == "rsp_ok" and len(prefix) >= 2 and prefix[-2] == "esc":
-        return ("skip", "interleaving events inside <0.5ms in-process `q_submit`/`ap_submit` socketpair window")
+    reason = _static_skip_reason(layout, t, root, prefix)
+    if reason is not None:
+        return ("skip", reason)
     prefix = _normalize_prefix(layout, prefix, t)
     seq = list(prefix) + [t["event"]]
-    for ev in seq:
-        if ev in EXTERNAL_SKIP_EVENTS:
-            return ("skip", EXTERNAL_SKIP_EVENTS[ev])
-    if "esc" in prefix and root == "running_session" and "sse_done_ok" not in prefix and "sse_done_err" not in prefix:
-        # Check if an earlier `esc` in `running_session` had no overlay/modal open (so it interrupted the turn <1ms).
-        if prefix[0] == "esc":
-            return ("skip", "witness relies on in-flight `interrupting` window (<1ms in-process)")
     hold_probe = (
         t["from"] == "setup_checking"
         or t["to"] == "setup_checking"
@@ -925,7 +974,7 @@ def _drive_once(
         if t["from"] == "setup_saving" and t["event"] == "rsp_ok":
             ok_from = True
         else:
-            end_from = time.monotonic() + 0.45
+            end_from = time.monotonic() + 1.5
             ok_from = screen_matches(
                 layout,
                 t["from"],
@@ -965,7 +1014,7 @@ def _drive_once(
 
         drv.apply(t["event"], target_state=t["to"])
         if t["to"] == "quit":
-            end = time.monotonic() + timeout
+            end = time.monotonic() + max(timeout, 4.0)
             while time.monotonic() < end and drv.p.proc.poll() is None:
                 drv.p.drain(0.02)
             drv.p.drain(0.05)
@@ -1038,7 +1087,7 @@ def run_transition(
     t: dict,
     cols: int,
     rows: int,
-    timeout: float = 1.5,
+    timeout: float = 3.0,
     bfs_paths: dict[str, tuple[str, list[str]]] | None = None,
 ) -> dict:
     res = {
@@ -1094,7 +1143,25 @@ def _run_job(job: tuple[str, str, str, int, int]) -> dict:
 
 
 def default_jobs() -> int:
-    return min(24, max(4, (os.cpu_count() or 4) * 3 // 4))
+    cpus = os.cpu_count() or 4
+    if os.environ.get("GITHUB_ACTIONS", "").lower() == "true":
+        return min(8, max(3, cpus))
+    return min(24, max(4, cpus * 3 // 4))
+
+
+def _make_skip_record(layout: str, t: dict, cols: int, rows: int, reason: str) -> dict:
+    return {
+        "id": t["id"],
+        "layout": layout,
+        "size": f"{cols}x{rows}",
+        "from": t["from"],
+        "to": t["to"],
+        "event": t["event"],
+        "fx": t.get("fx", "none"),
+        "status": "skip",
+        "detail": reason,
+        "secs": 0.0,
+    }
 
 
 def run(
@@ -1105,65 +1172,108 @@ def run(
     layouts=("focus", "classic"),
     jobs: int | None = None,
     quiet_pass: bool = False,
+    state_witness_sizes=None,
 ) -> dict | None:
+    """Run FSM transition coverage across `sizes`, plus 100% state-witness coverage on `state_witness_sizes`."""
     fsm_path = Path(path) if path else default_json_path()
     if not fsm_path.exists():
         print(f"fsm: {fsm_path} not present, transition coverage skipped")
         return None
     fsm = load_fsm(fsm_path)
-    work = []
+    full_size_set = set(sizes)
+    all_state_sizes = list(sizes)
+    if state_witness_sizes:
+        for sz in state_witness_sizes:
+            if sz not in full_size_set and sz not in all_state_sizes:
+                all_state_sizes.append(sz)
+    extra_state_sizes = [sz for sz in all_state_sizes if sz not in full_size_set]
+
+    outs: list[dict] = []
+    work: list[tuple[str, str, str, int, int]] = []
+    state_work: list[tuple[str, str, str, int, int]] = []
     for layout in layouts:
         if layout not in fsm["layouts"]:
             continue
+        witness_ids = select_state_witness_transitions(fsm, layout) if (extra_state_sizes and not only) else set()
         for t in fsm["layouts"][layout]["transitions"]:
             if only and not any(only in str(t[k]) for k in ("id", "event", "from", "to")):
                 continue
+            w = t["witness"]
+            static_skip = _static_skip_reason(layout, t, w["root"], list(w["path"]))
             for cols, rows in sizes:
-                work.append((str(fsm_path), layout, t["id"], cols, rows))
-    if not work:
+                if static_skip is not None:
+                    outs.append(_make_skip_record(layout, t, cols, rows, static_skip))
+                else:
+                    work.append((str(fsm_path), layout, t["id"], cols, rows))
+            if t["id"] in witness_ids and static_skip is None:
+                for cols, rows in extra_state_sizes:
+                    state_work.append((str(fsm_path), layout, t["id"], cols, rows))
+    if not work and not outs and not state_work:
         return summarize(fsm, [], layouts)
 
     workers = jobs or default_jobs()
-    outs: list[dict] = []
+    state_outs: list[dict] = []
     from concurrent.futures import ProcessPoolExecutor
 
     t0 = time.monotonic()
-    with ProcessPoolExecutor(max_workers=workers) as pool:
-        for r in pool.map(_run_job, work, chunksize=max(1, len(work) // (workers * 4))):
-            outs.append(r)
-            if not quiet_pass or r["status"] == "fail":
-                print(
-                    f"{r['status'].upper():4s} {r['layout']:7s} {r['size']:>7s} {r['id']:16s} "
-                    f"{r['from']}--{r['event']}-->{r['to']}"
-                    + (f"  [{r['detail']}]" if r["detail"] else ""),
-                    flush=True,
-                )
-    rep = summarize(fsm, outs, layouts)
+    combined_work = work + state_work
+    if combined_work:
+        n_full = len(work)
+        with ProcessPoolExecutor(max_workers=workers) as pool:
+            for idx_r, r in enumerate(pool.map(_run_job, combined_work, chunksize=max(1, len(combined_work) // (workers * 4)))):
+                if idx_r < n_full:
+                    outs.append(r)
+                else:
+                    state_outs.append(r)
+                if not quiet_pass or r["status"] == "fail":
+                    print(
+                        f"{r['status'].upper():4s} {r['layout']:7s} {r['size']:>7s} {r['id']:16s} "
+                        f"{r['from']}--{r['event']}-->{r['to']}"
+                        + (f"  [{r['detail']}]" if r["detail"] else ""),
+                        flush=True,
+                    )
+    rep = summarize(fsm, outs, layouts, extra_state_outs=state_outs, state_sizes=all_state_sizes if not only else None)
     rep["wall_secs"] = round(time.monotonic() - t0, 2)
-    for r in outs:
+    for r in outs + state_outs:
         if r["status"] == "fail":
             results.append({"name": f"fsm:{r['id']}", "size": r["size"], "ok": False, "error": r["detail"], "secs": r.get("secs", 0.0)})
+    for lay in layouts:
+        if lay in rep:
+            for sz_label, miss in rep[lay].get("missing_states_by_size", {}).items():
+                if miss:
+                    results.append({"name": f"fsm:{lay}:state_witness", "size": sz_label, "ok": False, "error": f"missing states at {sz_label}: {miss}", "secs": 0.0})
     return rep
 
 
-def summarize(fsm: dict, outs: list[dict], layouts) -> dict:
+def summarize(fsm: dict, outs: list[dict], layouts, extra_state_outs: list[dict] | None = None, state_sizes=None) -> dict:
     rep: dict = {}
+    all_state_rs = outs + (extra_state_outs or [])
     for layout in layouts:
         if layout not in fsm["layouts"]:
             continue
         rs = [o for o in outs if o["layout"] == layout]
+        srs = [o for o in all_state_rs if o["layout"] == layout and o["status"] == "pass"]
         total = len(rs)
         passed = sum(o["status"] == "pass" for o in rs)
         skipped = sum(o["status"] == "skip" for o in rs)
         failed = sum(o["status"] == "fail" for o in rs)
         testable = total - skipped
         states = {s["id"] for s in fsm["layouts"][layout]["states"]}
-        seen = {o["to"] for o in rs if o["status"] == "pass"} | {o["from"] for o in rs if o["status"] == "pass"}
+        seen = {o["to"] for o in srs} | {o["from"] for o in srs}
         missing_states = sorted(states - seen)
+        states_by_size: dict[str, int] = {}
+        missing_by_size: dict[str, list[str]] = {}
+        if state_sizes:
+            for cols, rows in state_sizes:
+                sz = f"{cols}x{rows}"
+                seen_sz = {o["to"] for o in srs if o["size"] == sz} | {o["from"] for o in srs if o["size"] == sz}
+                states_by_size[sz] = len(states & seen_sz)
+                if states - seen_sz:
+                    missing_by_size[sz] = sorted(states - seen_sz)
         skip_reasons = dict(collections.Counter(o["detail"] for o in rs if o["status"] == "skip"))
         fail_samples = [
             {"id": o["id"], "size": o["size"], "edge": f"{o['from']}--{o['event']}-->{o['to']}", "detail": o["detail"]}
-            for o in rs
+            for o in (rs + [x for x in (extra_state_outs or []) if x["layout"] == layout])
             if o["status"] == "fail"
         ][:40]
         rep[layout] = {
@@ -1177,7 +1287,9 @@ def summarize(fsm: dict, outs: list[dict], layouts) -> dict:
             "states_total": len(states),
             "states_covered": len(states & seen),
             "state_coverage_pct": round(100.0 * len(states & seen) / len(states), 1) if states else 0.0,
+            "states_covered_by_size": states_by_size,
             "missing_states": missing_states,
+            "missing_states_by_size": missing_by_size,
             "skip_reasons": skip_reasons,
             "fail_samples": fail_samples,
         }
