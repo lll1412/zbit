@@ -3518,12 +3518,20 @@ fn uxDetailsToggled(h: *Harness) bool {
     return h.state.details_expanded;
 }
 
+fn uxAgentsOpen(h: *Harness) bool {
+    return h.state.agents_modal_open;
+}
+
 fn uxPanelClosed(h: *Harness) bool {
     return !h.state.panel.open and !h.state.popup_rect.active;
 }
 
 const ux_tasks = [_]UxTask{
     .{ .name = "open settings", .keys = &.{.{ .cp = 'p', .mods = .{ .ctrl = true } }}, .budget = 1, .done = uxTabIs(.config) },
+    .{ .name = "open usage (Ctrl+P 2)", .keys = &.{ .{ .cp = 'p', .mods = .{ .ctrl = true } }, .{ .cp = '2' } }, .budget = 2, .done = uxTabIs(.context) },
+    .{ .name = "open status (Ctrl+P 4)", .keys = &.{ .{ .cp = 'p', .mods = .{ .ctrl = true } }, .{ .cp = '4' } }, .budget = 2, .done = uxTabIs(.status) },
+    .{ .name = "open help (Ctrl+P 5)", .keys = &.{ .{ .cp = 'p', .mods = .{ .ctrl = true } }, .{ .cp = '5' } }, .budget = 2, .done = uxTabIs(.help) },
+    .{ .name = "open /agents switcher", .keys = &(uxText("/ag") ++ [_]UxKey{.{ .cp = vaxis.Key.enter }}), .budget = 4, .done = uxAgentsOpen },
     .{ .name = "open help via /help", .keys = &(uxText("/h") ++ [_]UxKey{.{ .cp = vaxis.Key.enter }}), .budget = 3, .done = uxTabIs(.help) },
     .{ .name = "open usage via /context", .keys = &(uxText("/cont") ++ [_]UxKey{.{ .cp = vaxis.Key.enter }}), .budget = 6, .done = uxTabIs(.context) },
     .{ .name = "open status via /status", .keys = &(uxText("/stat") ++ [_]UxKey{.{ .cp = vaxis.Key.enter }}), .budget = 6, .done = uxTabIs(.status) },
