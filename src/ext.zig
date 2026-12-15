@@ -7927,7 +7927,13 @@ fn validateSchemaNodeImpl(
                     if (arr.items.len == 0) {
                         return try failValidation(alloc, "Schema 'type' array must not be empty at '{s}'.", .{path});
                     }
+                    if (!budget.step()) {
+                        return try failValidation(alloc, "Schema exceeds max node traversal limit {d}.", .{budget.max_nodes});
+                    }
                     for (arr.items) |item| {
+                        if (!budget.step()) {
+                            return try failValidation(alloc, "Schema exceeds max node traversal limit {d}.", .{budget.max_nodes});
+                        }
                         if (item != .string or !isValidSchemaTypeName(item.string)) {
                             return try failValidation(alloc, "Invalid schema type entry in 'type' array at '{s}'.", .{path});
                         }
@@ -7954,7 +7960,13 @@ fn validateSchemaNodeImpl(
             if (val != .array) {
                 return try failValidation(alloc, "Schema 'required' must be an array of strings at '{s}'.", .{path});
             }
+            if (!budget.step()) {
+                return try failValidation(alloc, "Schema exceeds max node traversal limit {d}.", .{budget.max_nodes});
+            }
             for (val.array.items) |req_item| {
+                if (!budget.step()) {
+                    return try failValidation(alloc, "Schema exceeds max node traversal limit {d}.", .{budget.max_nodes});
+                }
                 if (req_item != .string) {
                     return try failValidation(alloc, "Schema 'required' entries must be strings at '{s}'.", .{path});
                 }
@@ -8098,6 +8110,9 @@ fn validateValueAgainstSchemaImpl(
             if (schema_opt) |schema_obj| {
                 if (schema_obj.get("required")) |rv| {
                     for (rv.array.items) |req_item| {
+                        if (!budget.step()) {
+                            return try failValidation(alloc, "Arguments exceed max node traversal limit {d}.", .{budget.max_nodes});
+                        }
                         if (!obj.contains(req_item.string)) {
                             return try failValidation(
                                 alloc,
@@ -11517,6 +11532,17 @@ test "D-5: bounded JSON Schema subset validator, callTool enforcement, and tampe
         defer r_unconstrained_depth.deinit(gpa);
         try std.testing.expect(!r_unconstrained_depth.valid);
         try std.testing.expect(std.mem.indexOf(u8, r_unconstrained_depth.reason, "max depth") != null);
+
+        // Schema keyword arrays (`required`, `type`) also count against schema max_nodes
+        var r_req_budget = try validateMcpToolArguments(gpa, "{\"type\":\"object\",\"required\":[\"x\",\"x\",\"x\"]}", "{\"x\":0}", .{ .max_nodes = 2 });
+        defer r_req_budget.deinit(gpa);
+        try std.testing.expect(!r_req_budget.valid);
+        try std.testing.expect(std.mem.indexOf(u8, r_req_budget.reason, "max node") != null);
+
+        var r_type_budget = try validateMcpToolArguments(gpa, "{\"type\":[\"string\",\"integer\",\"null\"]}", "{}", .{ .max_nodes = 2 });
+        defer r_type_budget.deinit(gpa);
+        try std.testing.expect(!r_type_budget.valid);
+        try std.testing.expect(std.mem.indexOf(u8, r_type_budget.reason, "max node") != null);
     }
 
     // 6. McpManager.callTool refuses invalid arguments BEFORE tools/call, and tampered disk cache is rejected
