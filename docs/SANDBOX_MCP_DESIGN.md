@@ -308,7 +308,9 @@ Zig `0.17.1` 已内置架构相关的 `std.os.linux.SYS` 枚举（`os/linux/sysc
 2. 替换或失效本地缓存；
 3. 在下一安全边界追加有界 `<mcp_delta>`；
 4. 要求模型基于新 Schema 重新发起调用。  
-Phase 2A 同时以有文档说明的 JSON Schema 子集取代 `agent.zig:283–305` 的“仅校验为 JSON 对象”，禁用外部 `$ref` 并拒绝未支持的安全相关关键字。
+Phase 2A 同时以有文档说明的**有界 JSON Schema 子集**取代 `agent.zig:283–305` 的“仅校验为 JSON 对象”，在审批前（有缓存 Schema 时）与发送 `tools/call` 前（针对实时已验证 Manifest）校验参数（含缺省参数规范化为 `{}`）：
+- **支持类型与关键字**：`object`、`array` 与基础类型（`string`、`number`、`integer`、`boolean`、`null`）；结构关键字 `required`、`properties`、`items` 及受支持的 `additionalProperties`（`bool` 或子 Schema 对象）。
+- **显式边界与 Fail-Closed**：强制执行嵌套深度与校验工作量上限；禁用外部 `$ref`（拒绝任何 `$ref` 外部解析），对未支持的安全相关组合/约束关键字（如 `oneOf`/`anyOf`/`allOf`/`not`/`$defs`/`patternProperties` 等）及畸形 Schema 一律 fail-closed 拒绝，绝不静默忽略或透传至 MCP 服务端。
 
 **`readOnlyHint` 零授权效力与目标级策略**：
 - 即使服务位于用户可信注册表，**也彻底忽略 MCP `readOnlyHint` 等注解用于权限放宽、跳过 WAL 或允许并发/投机**。`mcp_call` 恒定为：`.danger`、强制独占、禁止投机、禁止自动重试、强制 WAL 前置屏障、在未决 `outcome_unknown` 期间阻断。
@@ -322,26 +324,26 @@ Phase 2A 同时以有文档说明的 JSON Schema 子集取代 `agent.zig:283–3
 ```text
 校验目标、最终参数、目标级权限/钩子与 Schema
     ↓
-分配 128-bit host_op_id
+分配 128-bit host_op_id（每个已批准有副作用操作槽位唯一，模型 call_id 仅保留用于对话历史；向下兼容回放无 host_op_id 的老 v1 / 适用 v2 记录，歧义纯 call_id 对账拒绝）
     ↓
-fsync(step_assistant + tool_dispatched[host_op_id])     ← 失败即停机，零外部发送
+fsync(step_assistant[完整有界 JSON 或 BlobStore 引用，绝不写入残缺截断 JSON] + tool_dispatched[host_op_id])     ← 失败即停机，零外部发送
     ↓
-启动或获取已授权 MCP 服务进程
+启动或获取已授权 MCP 服务进程（重新核验已批准可执行身份与配置代际）
     ↓
 校验实时能力与 Manifest Schema（失配则拒发并刷新缓存）
     ↓
 发送 JSON-RPC tools/call
     ↓
 结果是否确定？
-    ├── 是（有效响应或有效 MCP isError=true）→ 脱敏、截断、fsync(tool_committed)
-    └── 否（发送后超时/崩溃/取消）            → 保留 outcome_unknown，立即阻塞后续副作用
+    ├── 是（有效响应或有效 MCP isError=true）→ 脱敏、有界截断（如 8 KiB 文本钳位属预期规范语义，不要求全量无界持久化）、fsync(tool_committed[host_op_id])
+    └── 否（发送后超时/崩溃/取消）            → 保留 outcome_unknown[host_op_id]，立即阻塞后续副作用
     ↓
 若后置 fsync 失败 → 停机并从持久化状态恢复
     ↓
 发布事件并追加模型可见历史
 ```
 
-> **混合批次处理**：现网批量前置屏障会在任意执行前把全批写调用一并登记为 `tool_dispatched`，容易把尚未启动的后续项误标为未知；对外部副作用应采用**逐操作派发屏障**或引入显式持久化的 `not_started` 终态。
+> **混合批次处理**：现网批量前置屏障会在任意执行前把全批写调用一并登记为 `tool_dispatched`，容易把尚未启动的后续项误标为未知；调度器与外部副作用必须按**逐调用解析效应（resolved per-call effect）**判定（含 `mcp_search(refresh=true)`、`job(kill)`、`todo`），并在前一操作进入 `outcome_unknown` 后阻断同批后续全部有副作用操作（含延迟派发的 `send_input`），对其使用显式持久化的 `not_started` 终态或逐操作派发屏障。
 
 ---
 

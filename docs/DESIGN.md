@@ -165,7 +165,7 @@ pub const CountingAllocator = struct { ... };    // 测试/基准用分配计数
 pub const WalHealth = enum { healthy, recovered_torn_tail, halted_corrupt };
 pub const FlockGuard = struct { // 封装 std.os.linux.flock(LOCK_EX | LOCK_NB)
     fd: std.posix.fd_t,
-    pub fn acquire(io: std.Io, path: []const u8) !FlockGuard; // 冲突返回 error.SessionLocked (-32008)
+    pub fn acquire(io: std.Io, path: []const u8) !FlockGuard; // 冲突返回 error.SessionLocked（RPC 映射为 -32008 session_locked，CLI 退出码 75）
     pub fn release(self: *FlockGuard) void;
 };
 pub const BlobStore = struct { // 写完并 fsync(blob) -> atomic replace -> fsync(dir) -> 返回可入 WAL 引用
@@ -697,10 +697,11 @@ flowchart LR
 
 #### 当前本地 RPC 的会话边界
 
-- `session/new` 与 `session/resume` 仅在无排队命令、无执行中命令、无活跃后台任务时切换。成功后废弃旧订阅、临时状态、操作回执及已结束任务。任务和订阅编号不复用。收到 `done` 时，对应命令已释放轮次状态锁。
-- `SubscriptionHub` 的事件回放与操作结果各有 4,096 项和 8 MiB 两个上限。任一上限触发时按插入顺序回收。旧游标无法补齐时返回 `-32010`。客户端重新调用 `initialize`、读取会话历史，并以 `snapshot_at_seq` 重新订阅。
+- `session/new` 与 `session/resume` 仅在无排队命令、无执行中命令、无活跃后台任务时切换（否则返回 `-32011` `session_busy`）。`session/resume` 遭遇目标 WAL `flock` 冲突时返回 `-32008`（`session_locked`）。成功后废弃旧订阅、临时状态、操作回执及已结束任务。任务和订阅编号不复用。收到 `done` 时，对应命令已释放轮次状态锁。
+- `SubscriptionHub` 的事件回放与操作结果各有 4,096 项和 8 MiB 两个上限。任一上限触发时按插入顺序回收。旧游标无法补齐或请求携带过期的 `branch_generation` 时返回 `-32010`（`stale_branch_gen`）。客户端重新调用 `initialize`、读取会话历史，并以 `snapshot_at_seq` 重新订阅。
 - 操作结果回收后保留 ID 摘要，命中时拒绝重复执行。每个会话最多记录 65,536 个操作 ID。过期重试和用尽额度后的新 ID 返回 `-32012`。此时先核实执行结果，切勿换 ID 盲目重发。该机制只针对当前会话在进程内保留的操作。
-- 审批决定与它的事件序号一起记录。重复响应复用第一次决定，备注或事件分配失败时保持待决。普通回退和分支恢复先准备历史与段存储，再追加日志，最后提交内存状态。文件恢复仍按单个文件保证原子替换。
+- 审批决定与它的事件序号一起记录；对提权（escalation）审批传入 `allow_session` 时，服务端 RPC（`approval/respond` 与 `approval/resolve`）必须返回 `-32602`（`invalid_params`）并保持待决状态。重复响应复用第一次决定，备注或事件分配失败时保持待决。普通回退和分支恢复先准备历史与段存储，再追加日志，最后提交内存状态。文件恢复仍按单个文件保证原子替换。
+- 活动状态守卫（`-32011` `session_busy`）：父轮次活跃时拒绝任何 `session/rewind`、`session/compact`、`session/new` 与 `session/resume`；存在任何活跃会话树工作（`hasActiveTreeWork()`：活跃作业、运行/等待中子代理、未完成派发轮次或活跃后代）时，同样以 `-32011` 拒绝物理文件还原（`restore_files=true` / `files_only=true`）与手动 `session/compact`（纯逻辑分支回退 `restore_files=false` 在父轮次空闲时允许，见 §3.9）。
 - 长驻 RPC 和交互终端在默认分配器为 `smp_allocator` 时采用 `SafeAllocator`，使跨线程传递的消息按内存桶回收。单次无头命令保持进程默认分配器。
 
 #### 多前端场景的性能约束
@@ -736,7 +737,9 @@ flowchart LR
      - 已 `tool_dispatched` 但未提交：宿主审查过的只读可安全重跑；有副作用工具统一置为 **`outcome_unknown`**（阻塞依赖它的后续步骤与冲突修改，绝不自动重派），由模型/用户核对现场或凭外部幂等键对账解决后才发布结果继续；
      - 后台任务禁止凭旧 WAL 数值 PID 发信号（防 PID 复用），列为待核对。
 4. **`steer` 与 `follow_up` 时序**：`follow_up` 采用 FIFO 队列；`steer` 不篡改飞行中的前缀（已发出请求无法半途插话），固定为**在下个 `step` 生效（或显式取消当前 `attempt` 发出 `attempt_discarded` 后用新前缀重发，且若本步已有副作用启动则等待其安全完成）**。
-5. **不可变分支回退（`/fork` / `/rewind`，V3-Model 4）**：`rewindToTurn` 不直接原地抹除历史，而是**基于不可变父分支与检查点原子发布新分支头并递增 `branch_generation`**；`ext_state` 和异步 hook 写回绑定 `branch_generation`，迟到的旧代写入一律被围栏拒绝。针对磁盘状态，基于 `tools.zig` 在 `edit`/`write` 落盘前写入 `BlobStore` 的轻量 `EditSnapshotRef`，`/fork` 原生提供 **「仅分叉对话」或「同步还原 `edit`/`write` 文件快照」** 两档选择（`bash` 引发的外部副作用诚实提示交由 `git` 处置，不虚称原子事务）。
+5. **不可变分支回退（`/fork` / `/rewind`，V3-Model 4）**：`rewindToTurn` 不直接原地抹除历史，而是**基于不可变父分支与检查点原子发布新分支头并递增 `branch_generation`**；`ext_state`、子代理回执与异步 hook/交互写回绑定 `branch_generation`，迟到的旧代写入与旧代 RPC 一律被围栏拒绝（`-32010` `stale_branch_gen`），而物理副作用与 `outcome_unknown` 跨分支全局保留。针对磁盘状态与并发边界，明确区分**逻辑回退**与**物理还原**：
+   - **纯逻辑历史回退（`restore_files=false`）**：只要父会话当前主轮次空闲即允许执行（即使更早分支上仍有后台子代理运行，历史子 WAL 原样保留供只读查看）；
+   - **物理文件快照还原（`restore_files=true` 或 `files_only=true`）**：基于 `tools.zig` 在 `edit`/`write` 落盘前写入 `BlobStore` 的轻量 `EditSnapshotRef`，在 `/fork` 原生提供 **「仅分叉对话」或「同步还原 `edit`/`write` 文件快照」** 两档选择（`bash` 引发的外部副作用诚实提示交由 `git` 处置，不虚称原子事务）；**但存在任何活跃会话树工作（`hasActiveTreeWork()`：活跃作业或未完成子代理树）时严禁执行物理还原，统一返回 `-32011`（`session_busy`）**；父轮次活跃时任何 `session/rewind` 均返回 `-32011`。
 6. **规范内部 IR 与前向兼容契约（防扩展重写）**：
    - **Canonical 内部 IR 与线格式解耦**：WAL 持久化提供商无关的**规范内部 IR**（`ContentPart`、`CallRecord`、`ResultRecord`），严禁把 OpenAI Chat Completions 原始响应 JSON 当作 WAL 唯一事实源；`llm.zig` 仅在发送阶段将规范记录编码为目标协议的 `SendPart`。以后接入 OpenAI Responses API 或 Anthropic Messages 时，WAL、恢复逻辑、调度器与前端零修改。
    - **前向兼容契约**：所有 WAL 记录、配置文件与 JSON-RPC 帧显式携带 `schema_ver`，反序列化器**必须容忍并跳过未知可选字段**（只追加不改语义），前端与扩展通过 `initialize` 能力位协商，确保老会话无缝恢复、老客户端不被打断。
@@ -800,7 +803,7 @@ flowchart LR
 | `1` | 通用运行时/上游 HTTP 异常 | 检查 `stderr` 错误细节并按需重试 |
 | `2` | CLI 参数语法或配置校验失败 | 修正命令行标志或配置文件 |
 | `70` | WAL 中段 CRC 损坏停机（`-32009`） | 人工从前序健康点执行 `/rewind` 分叉恢复 |
-| `75` | 会话被同机另一进程 `flock` 锁定（`-32008`） | 等待持锁会话退出，或另启新会话。CLI 会拒绝尚未实现的 `--fork` 选项。 |
+| `75` | 会话被同机另一进程 `flock` 锁定（RPC 对应 `-32008` `session_locked`，不可映射为 `-32003`） | 等待持锁会话退出，或另启新会话。CLI 会拒绝尚未实现的 `--fork` 选项。 |
 | `77` | 策略或非交互审批拒绝（`-32003`） | 传入 `--permission-mode auto|full-access` 或 `--dangerously-bypass-approvals` |
 | `78` | 存在 `outcome_unknown` 待人工对账（`-32005`） | 核对外部状态后调用 `outcome/reconcile` |
 | `79` | 触发 `--max-turns` 或 `--max-budget-tokens` 预算上限 | 按需调高配额或续跑 |
