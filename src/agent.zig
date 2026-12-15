@@ -229,6 +229,8 @@ pub const SubagentConfig = struct {
     lineage: SessionLineage,
     cwd: []u8,
     worktree_id: []u8,
+    worktree_repo_root: []u8 = &.{},
+    auto_created_worktree: bool = false,
     isolation: ext_mod.AgentIsolation,
     effective_permission_mode: ext_mod.PermissionMode,
     effective_sandbox_mode: ext_mod.SandboxMode,
@@ -250,6 +252,7 @@ pub const SubagentConfig = struct {
         if (self.lineage.role.len > 0) alloc.free(self.lineage.role);
         if (self.cwd.len > 0) alloc.free(self.cwd);
         if (self.worktree_id.len > 0) alloc.free(self.worktree_id);
+        if (self.worktree_repo_root.len > 0) alloc.free(self.worktree_repo_root);
         for (self.effective_tools) |t| alloc.free(t);
         alloc.free(self.effective_tools);
         if (self.model.len > 0) alloc.free(self.model);
@@ -383,6 +386,9 @@ pub const ChildSessionSummary = struct {
     tokens: u64,
     summary: []u8 = &.{},
     wal_path: []u8 = &.{},
+    call_id: []u8 = &.{},
+    background: bool = false,
+    elapsed_ms: u64 = 0,
 };
 
 /// Handle returned by `Session.spawn` (`owned_transfer`, freed via `deinit(alloc)`).
@@ -492,6 +498,22 @@ pub const RefreshModelsResult = struct {
     from_cache: bool,
 };
 
+/// Child lifecycle event payload carried inside `EventPayload` (`owned_transfer` when emitted by `Session`, freed via `Session.freeEvent`).
+pub const SubagentLifecyclePayload = struct {
+    child_session_id: []const u8,
+    parent_session_id: []const u8,
+    role: []const u8,
+    objective: []const u8,
+    status: SubagentStatus,
+    isolation: ext_mod.AgentIsolation = .shared_readonly,
+    summary: []const u8 = "",
+    elapsed_ms: u64 = 0,
+    steps: u32 = 0,
+    tokens: u64 = 0,
+    call_id: []const u8 = "",
+    background: bool = false,
+};
+
 pub const EventPayload = union(enum) {
     text_delta: []const u8,
     reasoning_delta: []const u8,
@@ -531,12 +553,21 @@ pub const EventPayload = union(enum) {
     approval_resolved: struct { approval_id: u64, decision: ApprovalDecision },
     cache_regression: struct { expected_sha256: [32]u8 },
     context_overflow: struct { context_tokens: usize },
+    subagent_started: SubagentLifecyclePayload,
+    subagent_updated: SubagentLifecyclePayload,
+    subagent_completed: SubagentLifecyclePayload,
     done: struct { turn_id: u64, ok: bool, err_msg: []const u8 = "" },
 };
 
 pub const Event = struct {
     seq: u64,
     branch_generation: u32,
+    /// owned_transfer when non-empty (freed via `Session.freeEvent`); empty for root session events.
+    session_id: []const u8 = "",
+    /// owned_transfer when non-empty (freed via `Session.freeEvent`); empty for root session events.
+    parent_session_id: []const u8 = "",
+    /// owned_transfer when non-empty (freed via `Session.freeEvent`); empty for root session events.
+    role: []const u8 = "",
     payload: EventPayload,
 };
 
@@ -934,6 +965,8 @@ pub const Session = struct {
     owned_model: ?[]u8 = null,
     owned_reasoning_effort: ?[]u8 = null,
     owned_shell: ?[]u8 = null,
+    owned_worktree_repo_root: []u8 = &.{},
+    auto_created_worktree: bool = false,
     active_effort: ext_mod.EffortLevel = .xhigh,
     active_max_output_tokens: u32 = ext_mod.default_max_output_tokens,
     active_supports_vision: bool = true,
@@ -953,6 +986,9 @@ pub const Session = struct {
     // Guard the interval between removing work from a queue and acquiring state_op_mutex.
     dispatching_command: bool = false,
     pending_done_seq: ?u64 = null,
+    pending_tree_done_seq: ?u64 = null,
+    tree_pump_active: std.atomic.Value(bool) = .init(false),
+    tree_interactive_enabled: std.atomic.Value(bool) = .init(false),
     last_models_refresh_ms: std.StringHashMapUnmanaged(i64) = .empty,
     next_approval_id: u64 = 1,
     next_question_id: u64 = 1,
@@ -965,15 +1001,20 @@ pub const Session = struct {
     pending_question_answer: ?[]u8 = null,
     cmd_cond: std.Io.Condition = .init,
     event_cond: std.Io.Condition = .init,
+    tree_event_cond: std.Io.Condition = .init,
     commands: std.ArrayList(OwnedCommand) = .empty,
     follow_up_queue: std.ArrayList(OwnedFollowUp) = .empty,
     steer_queue: std.ArrayList(OwnedSteer) = .empty,
     events: std.ArrayList(Event) = .empty,
+    tree_events: std.ArrayList(Event) = .empty,
+    next_tree_seq: u64 = 1,
 
     // Cross-session mailbox & child tracking (leaf lock; NEVER acquire another session's `state_op_mutex` while holding `state_op_mutex`).
     mailbox_mutex: std.Io.Mutex = .init,
     mailbox_cond: std.Io.Condition = .init,
     children: std.ArrayList(ChildRecord) = .empty,
+    child_workspace_unknown_calls: std.ArrayList(ChildWorkspaceUnknown) = .empty,
+    child_workspace_unknown_count: std.atomic.Value(usize) = .init(0),
     total_spawns: u32 = 0,
     pending_completions: std.ArrayList(ChildCompletion) = .empty,
     seen_completion_keys: std.StringHashMapUnmanaged(void) = .empty,
@@ -1029,10 +1070,19 @@ pub const Session = struct {
         self.steer_queue.deinit(l0);
         for (self.events.items) |ev| self.freeEvent(ev);
         self.events.deinit(l0);
+        for (self.tree_events.items) |ev| self.freeEvent(ev);
+        self.tree_events.deinit(l0);
         for (self.subagent_events.items) |*sev| sev.deinit(l0);
         self.subagent_events.deinit(l0);
-        for (self.children.items) |*cr| cr.deinit(l0);
+        for (self.children.items) |*cr| {
+            if (cr.auto_created_worktree and cr.worktree_path.len > 0 and cr.worktree_repo_root.len > 0) {
+                _ = cleanupWorktreeIsolation(self.io, l0, self.cfg.host_env, cr.worktree_repo_root, cr.worktree_path, false);
+            }
+            cr.deinit(l0);
+        }
         self.children.deinit(l0);
+        for (self.child_workspace_unknown_calls.items) |*wu| wu.deinit(l0);
+        self.child_workspace_unknown_calls.deinit(l0);
         for (self.pending_completions.items) |*pc| pc.deinit(l0);
         self.pending_completions.deinit(l0);
         var sck_it = self.seen_completion_keys.iterator();
@@ -1071,6 +1121,7 @@ pub const Session = struct {
         if (self.owned_model) |md| l0.free(md);
         if (self.owned_reasoning_effort) |re| l0.free(re);
         if (self.owned_shell) |sh| l0.free(sh);
+        if (self.owned_worktree_repo_root.len > 0) l0.free(self.owned_worktree_repo_root);
 
         var mr_it = self.last_models_refresh_ms.iterator();
         while (mr_it.next()) |e| l0.free(e.key_ptr.*);
@@ -1136,34 +1187,40 @@ pub const Session = struct {
         var flock: ?store.FlockGuard = try store.FlockGuard.acquire(io, lock_path);
         errdefer if (flock) |*fg| fg.release();
 
-        const reader = store.WalReader.init(log_path);
-        var replay = try reader.replayVerified(io, l0, .{ .repair_torn_tail = true, .root_session_only = true });
-        defer replay.deinit(l0);
-        if (replay.health == .halted_corrupt) return error.WalCorrupt;
-
         const derived_blob_dir: []u8 = if (std.fs.path.dirname(log_path)) |dir|
             try std.fs.path.join(l0, &.{ dir, "blobs" })
         else
             &.{};
         defer if (derived_blob_dir.len > 0) l0.free(derived_blob_dir);
 
+        const tmp_blobs = store.BlobStore.init(derived_blob_dir);
+        const reader = store.WalReader.init(log_path);
+        var tree = try reader.replaySessionTreeVerified(
+            io,
+            l0,
+            if (derived_blob_dir.len > 0) &tmp_blobs else null,
+            .{ .repair_torn_tail = true, .root_session_only = true },
+        );
+        defer tree.deinit(l0);
+        if (tree.parent.health == .halted_corrupt) {
+            return error.WalCorrupt;
+        }
+        for (tree.parent.records) |rec| {
+            if (rec.kind == .session_meta and store.parseSessionMetaIsChild(rec.payload_json)) {
+                return error.ChildSessionCannotResumeAsRoot;
+            }
+        }
+        const initial_health = tree.parent.health;
+
         const sess = try createInternal(allocs, io, .{
             .wal_path = log_path,
             .blob_dir = derived_blob_dir,
-        }, ext, reg, flock, replay.health);
+        }, ext, reg, flock, initial_health);
         // createInternal 已接管 flock 所有权，解除局部 errdefer，后续失败由 sess.deinit() 统一释放
         flock = null;
         errdefer sess.deinit();
 
-        var staged = try stageWalHydrationFromRecords(sess, replay.records, replay.unknown_meta);
-        errdefer staged.deinit(l0);
-
-        if (sess.wal) |*w| {
-            if (staged.last_seq + 1 > w.next_seq) {
-                w.next_seq = staged.last_seq + 1;
-            }
-        }
-        commitStagedWalHydration(sess, &staged, true);
+        try applySessionTreeJointRecoveryFromTree(sess, log_path, &tree, false);
         return sess;
     }
 
@@ -1269,16 +1326,29 @@ pub const Session = struct {
         return self.branch_generation;
     }
 
-    /// 线程安全导出当前未对账 outcome_unknown 列表（owned_transfer 切片及元素）。
+    /// 线程安全导出当前未对账 outcome_unknown 列表（owned_transfer 切片及元素，含共享工作区子代理围栏）。
     pub fn exportUnknownCallsJson(self: *Session, alloc: std.mem.Allocator) ![]u8 {
-        self.history_mutex.lockUncancelable(self.io);
-        defer self.history_mutex.unlock(self.io);
         var w: std.Io.Writer.Allocating = .init(alloc);
         errdefer w.deinit();
         try w.writer.writeByte('[');
-        for (self.unknown_calls.items, 0..) |cid, idx| {
-            if (idx > 0) try w.writer.writeByte(',');
-            try std.json.Stringify.encodeJsonString(cid, .{}, &w.writer);
+        var count: usize = 0;
+        {
+            self.history_mutex.lockUncancelable(self.io);
+            defer self.history_mutex.unlock(self.io);
+            for (self.unknown_calls.items) |cid| {
+                if (count > 0) try w.writer.writeByte(',');
+                try std.json.Stringify.encodeJsonString(cid, .{}, &w.writer);
+                count += 1;
+            }
+        }
+        {
+            self.mailbox_mutex.lockUncancelable(self.io);
+            defer self.mailbox_mutex.unlock(self.io);
+            for (self.child_workspace_unknown_calls.items) |wu| {
+                if (count > 0) try w.writer.writeByte(',');
+                try std.json.Stringify.encodeJsonString(wu.call_id, .{}, &w.writer);
+                count += 1;
+            }
         }
         try w.writer.writeByte(']');
         return w.toOwnedSlice();
@@ -1298,7 +1368,12 @@ pub const Session = struct {
     }
 
     pub fn hasUnknownCalls(self: *const Session) bool {
-        return self.unknown_calls.items.len > 0;
+        return self.unknown_calls.items.len > 0 or self.child_workspace_unknown_count.load(.acquire) > 0;
+    }
+
+    /// True if any unresolved child `outcome_unknown` imposes a workspace write fence on this session.
+    pub fn hasWorkspaceWriteFence(self: *const Session) bool {
+        return self.child_workspace_unknown_count.load(.acquire) > 0;
     }
 
     /// 返回当前未对账的 outcome_unknown call_id 列表（immutable_shared 直至 reconcile/deinit）。
@@ -1306,9 +1381,9 @@ pub const Session = struct {
         return self.unknown_calls.items;
     }
 
-    /// 存在 outcome_unknown 时阻塞所有带副作用/独占/外部工具，仅允许纯只读内置工具放行。
+    /// 存在 outcome_unknown 或共享工作区子代理写围栏时阻塞所有带副作用/独占/外部工具，仅允许纯只读内置工具放行。
     pub fn canDispatchTool(self: *const Session, tool_name: []const u8) bool {
-        if (self.unknown_calls.items.len == 0) return true;
+        if (self.unknown_calls.items.len == 0 and self.child_workspace_unknown_count.load(.acquire) == 0) return true;
         return isPureReadOnlyBuiltin(tool_name);
     }
 
@@ -1316,6 +1391,17 @@ pub const Session = struct {
     pub fn checkToolDispatchBlocked(self: *const Session, tool_name: []const u8) ?[]const u8 {
         if (self.canDispatchTool(tool_name)) return null;
         return "[TOOL_DENIED code=OUTCOME_UNKNOWN source=durable_recovery] Mutating/exclusive tool blocked while unresolved outcome_unknown call(s) remain from WAL replay. Inspect state and call reconcileUnknownCall first. Do NOT retry identical arguments.";
+    }
+
+    /// Reconciles an unresolved `outcome_unknown` on a child WAL (`child_session_id_opt` and `call_id` are `borrowed_in_cb`)
+    /// without re-executing external tools, updating child status and lifting the workspace write fence when cleared.
+    pub fn reconcileChildUnknownCall(
+        self: *Session,
+        child_session_id_opt: ?[]const u8,
+        call_id: []const u8,
+        resolution_note: []const u8,
+    ) !bool {
+        return reconcileChildUnknownCallImpl(self, child_session_id_opt, call_id, resolution_note);
     }
 
     /// 对账单个 outcome_unknown 调用：保留原分支/turn/step 元数据持久化 tool_committed WAL 并解除其阻塞；找到返回 true。
@@ -1331,7 +1417,9 @@ pub const Session = struct {
                 break;
             }
         }
-        const idx = found_idx orelse return false;
+        const idx = found_idx orelse {
+            return reconcileChildUnknownCallImpl(self, null, call_id, resolution_note);
+        };
 
         var rec_branch: u32 = self.branch_generation;
         var rec_turn: u64 = self.next_turn_id;
@@ -3329,17 +3417,51 @@ pub const Session = struct {
         return "root";
     }
 
+    /// Provisioned Git worktree for `isolation == .worktree` subagents (`owned_transfer`, freed via `deinit(alloc)`).
+    pub const WorktreeAllocation = struct {
+        worktree_id: []u8,
+        worktree_path: []u8,
+        repo_root: []u8,
+
+        pub fn deinit(self: *WorktreeAllocation, alloc: std.mem.Allocator) void {
+            if (self.worktree_id.len > 0) alloc.free(self.worktree_id);
+            if (self.worktree_path.len > 0) alloc.free(self.worktree_path);
+            if (self.repo_root.len > 0) alloc.free(self.repo_root);
+        }
+    };
+
     /// Resolves host-enforced `SubagentConfig` (`owned_transfer`, freed via `deinit(alloc)`) from `opts` (`borrowed_in_cb`).
     pub fn resolveSubagentConfig(self: *Session, alloc: std.mem.Allocator, opts: SessionSpawnOpts) !SubagentConfig {
         return resolveSubagentConfigImpl(self, alloc, opts, null);
     }
 
     /// Spawns a durable child `Session` executing C1 (`session_meta`) + C2 (`initial` `InputEnvelope` + runner start).
+    /// Automatically provisions a detached Git worktree when role requires `isolation == .worktree` and `opts.isolated_cwd == null`.
     /// Returns `owned_transfer` `SpawnedChild` (freed via `deinit(alloc)`). `opts` is `borrowed_in_cb`.
     pub fn spawn(self: *Session, alloc: std.mem.Allocator, opts: SessionSpawnOpts) !SpawnedChild {
-        var sub_cfg = try self.resolveSubagentConfig(alloc, opts);
+        var wt_opt = try prepareWorktreeForSpawnOpts(self, alloc, opts);
+        defer if (wt_opt) |*wt| wt.deinit(alloc);
+        var wt_transferred = false;
+        errdefer if (!wt_transferred) {
+            if (wt_opt) |wt| _ = cleanupWorktreeIsolation(self.io, alloc, self.cfg.host_env, wt.repo_root, wt.worktree_path, true);
+        };
+
+        var eff_opts = opts;
+        if (wt_opt) |wt| {
+            eff_opts.isolated_cwd = wt.worktree_path;
+            eff_opts.worktree_id = wt.worktree_id;
+        }
+        var sub_cfg = try self.resolveSubagentConfig(alloc, eff_opts);
         defer sub_cfg.deinit(alloc);
-        return spawnChildFromConfig(self, alloc, &sub_cfg, opts.objective, opts.call_id, opts.mode);
+        if (wt_opt) |wt| {
+            sub_cfg.worktree_repo_root = try alloc.dupe(u8, wt.repo_root);
+            sub_cfg.auto_created_worktree = true;
+            wt_transferred = true;
+        }
+        errdefer if (sub_cfg.auto_created_worktree) {
+            _ = cleanupWorktreeIsolation(self.io, alloc, self.cfg.host_env, sub_cfg.worktree_repo_root, sub_cfg.cwd, true);
+        };
+        return spawnChildFromConfig(self, alloc, &sub_cfg, eff_opts.objective, eff_opts.call_id, eff_opts.mode);
     }
 
     /// Delivers `env` (`borrowed_in_cb`) to target child mailbox with `message_id` dedup and explicit `too_late` for post-turn `steer`.
@@ -3390,8 +3512,46 @@ pub const Session = struct {
             alloc.free(it.objective);
             if (it.summary.len > 0) alloc.free(it.summary);
             if (it.wal_path.len > 0) alloc.free(it.wal_path);
+            if (it.call_id.len > 0) alloc.free(it.call_id);
         }
         alloc.free(items);
+    }
+
+    /// Acquires a lease on a live session in the session tree (`session_id` is `borrowed_in_cb`,
+    /// returned `*SessionEntry` is `immutable_shared` until `releaseTreeSessionLease`). Never acquires `state_op_mutex`.
+    pub fn acquireTreeSessionLease(self: *Session, session_id: []const u8) ?*SessionEntry {
+        const mgr = self.manager orelse self.owned_manager orelse return null;
+        return mgr.acquireLease(session_id);
+    }
+
+    pub fn releaseTreeSessionLease(self: *Session, entry: *SessionEntry) void {
+        const mgr = self.manager orelse self.owned_manager orelse return;
+        mgr.releaseLease(entry);
+    }
+
+    /// Returns true if `session_id` (`borrowed_in_cb`) corresponds to a known child session in memory or `<sessions_dir>/subagents/`.
+    pub fn isKnownChildSession(self: *Session, session_id: []const u8) bool {
+        return isKnownChildSessionImpl(self, session_id);
+    }
+
+    pub const ChildCancelOutcome = enum { interrupted, already_terminal, not_found };
+
+    /// Cancels a targeted child session (`session_id` is `borrowed_in_cb`) without acquiring parent `state_op_mutex`.
+    pub fn cancelChildSession(self: *Session, session_id: []const u8) ChildCancelOutcome {
+        return cancelChildSessionImpl(self, session_id);
+    }
+
+    /// Read-only transcript page fetch for a child session (`child_session_id` is `borrowed_in_cb`).
+    /// Never calls `switchToWal` and never acquires parent `state_op_mutex`. Returns `owned_transfer` JSON slice.
+    pub fn inspectChildTranscriptPageJson(
+        self: *Session,
+        alloc: std.mem.Allocator,
+        child_session_id: []const u8,
+        expected_branch_gen: ?u32,
+        before_index_opt: ?usize,
+        limit_turns_opt: ?usize,
+    ) ![]u8 {
+        return inspectChildTranscriptPageImpl(self, alloc, child_session_id, expected_branch_gen, before_index_opt, limit_turns_opt);
     }
 
     /// copied_by_callee: 接收端深拷贝命令并唤醒 Session Actor。
@@ -3479,6 +3639,42 @@ pub const Session = struct {
         return self.events.orderedRemove(0);
     }
 
+    fn hasDeliverableTreeEventLocked(self: *Session) bool {
+        return self.tree_events.items.len != 0 and self.pending_tree_done_seq != self.tree_events.items[0].seq;
+    }
+
+    /// Marks this root session as driven exclusively by the aggregated `waitTreeEvent` pump,
+    /// clearing any unconsumed legacy `self.events` and preventing duplicate local queue retention.
+    pub fn enableTreeEventPump(self: *Session) void {
+        const l0 = self.allocs.l0;
+        self.mutex.lockUncancelable(self.io);
+        for (self.events.items) |ev| self.freeEvent(ev);
+        self.events.clearRetainingCapacity();
+        self.pending_done_seq = null;
+        self.tree_pump_active.store(true, .release);
+        self.mutex.unlock(self.io);
+        _ = l0;
+    }
+
+    /// Enables or disables interactive approval/question prompts inside delegated child sessions.
+    pub fn setTreeInteractiveEnabled(self: *Session, enabled: bool) void {
+        self.tree_interactive_enabled.store(enabled, .release);
+    }
+
+    pub fn isTreeInteractiveEnabled(self: *const Session) bool {
+        var root = self;
+        while (root.parent_session) |p| root = p;
+        return root.tree_interactive_enabled.load(.acquire);
+    }
+
+    /// Polls next aggregated session-tree event (`owned_transfer`, freed via `freeEvent`).
+    pub fn pollTreeEvent(self: *Session) ?Event {
+        self.mutex.lock(self.io) catch return null;
+        defer self.mutex.unlock(self.io);
+        if (!self.hasDeliverableTreeEventLocked()) return null;
+        return self.tree_events.orderedRemove(0);
+    }
+
     /// stop is borrowed_in_cb. Drains already queued events before returning null.
     /// The returned Event is owned_transfer and must be released with freeEvent.
     pub fn waitEvent(self: *Session, stop: *const std.atomic.Value(bool)) std.Io.Cancelable!?Event {
@@ -3491,6 +3687,18 @@ pub const Session = struct {
         return self.events.orderedRemove(0);
     }
 
+    /// `stop` is `borrowed_in_cb`. Drains already queued aggregated tree events (root + children + subagent lifecycle) before returning null.
+    /// Returned `Event` is `owned_transfer` and must be released with `freeEvent`.
+    pub fn waitTreeEvent(self: *Session, stop: *const std.atomic.Value(bool)) std.Io.Cancelable!?Event {
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+        while (!self.hasDeliverableTreeEventLocked()) {
+            if (stop.load(.acquire)) return null;
+            try self.tree_event_cond.wait(self.io, &self.mutex);
+        }
+        return self.tree_events.orderedRemove(0);
+    }
+
     /// stop is borrowed_in_cb. Hold the queue lock across shutdown notification
     /// so a consumer cannot miss it between checking the predicate and waiting.
     pub fn stopEventPump(self: *Session, stop: *std.atomic.Value(bool)) void {
@@ -3498,10 +3706,14 @@ pub const Session = struct {
         defer self.mutex.unlock(self.io);
         stop.store(true, .release);
         self.event_cond.broadcast(self.io);
+        self.tree_event_cond.broadcast(self.io);
     }
 
     pub fn freeEvent(self: *const Session, ev: Event) void {
         const l0 = self.allocs.l0;
+        if (ev.session_id.len > 0) l0.free(ev.session_id);
+        if (ev.parent_session_id.len > 0) l0.free(ev.parent_session_id);
+        if (ev.role.len > 0) l0.free(ev.role);
         switch (ev.payload) {
             .text_delta => |s| l0.free(s),
             .reasoning_delta => |s| l0.free(s),
@@ -3528,6 +3740,14 @@ pub const Session = struct {
                 l0.free(qr.question_id);
                 l0.free(qr.question);
                 if (qr.options_json.len > 0) l0.free(qr.options_json);
+            },
+            .subagent_started, .subagent_updated, .subagent_completed => |se| {
+                if (se.child_session_id.len > 0) l0.free(se.child_session_id);
+                if (se.parent_session_id.len > 0) l0.free(se.parent_session_id);
+                if (se.role.len > 0) l0.free(se.role);
+                if (se.objective.len > 0) l0.free(se.objective);
+                if (se.summary.len > 0) l0.free(se.summary);
+                if (se.call_id.len > 0) l0.free(se.call_id);
             },
             .done => |d| if (d.err_msg.len > 0) l0.free(d.err_msg),
             else => {},
@@ -3716,6 +3936,10 @@ pub const Session = struct {
             self.pending_done_seq = null;
             self.event_cond.broadcast(self.io);
         }
+        if (self.pending_tree_done_seq != null) {
+            self.pending_tree_done_seq = null;
+            self.tree_event_cond.broadcast(self.io);
+        }
     }
 
     // Called under state_op_mutex. No accepted work may move to another WAL.
@@ -3737,7 +3961,7 @@ pub const Session = struct {
         defer self.mailbox_mutex.unlock(self.io);
         for (self.children.items) |cr| {
             if (cr.status == .running or cr.status == .waiting or
-                cr.completed_turns < cr.dispatched_turns or cr.session.hasActiveTreeWork()) return true;
+                cr.completed_turns < cr.dispatched_turns or (cr.session != null and cr.session.?.hasActiveTreeWork())) return true;
         }
         return false;
     }
@@ -3745,6 +3969,7 @@ pub const Session = struct {
     pub fn nextEventSeq(self: *Session) u64 {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
+        if (self.tree_pump_active.load(.acquire)) return self.next_tree_seq;
         return self.next_seq;
     }
 
@@ -3768,21 +3993,22 @@ pub const Session = struct {
 
         if (self.active_wal_path.len > 0 and std.mem.eql(u8, self.active_wal_path, target_wal_path)) {
             const reader = store.WalReader.init(self.active_wal_path);
-            var replay = try reader.replayVerified(self.io, l0, .{ .repair_torn_tail = true, .root_session_only = true });
-            defer replay.deinit(l0);
-            if (replay.health == .halted_corrupt) return error.WalCorrupt;
+            var tree = try reader.replaySessionTreeVerified(
+                self.io,
+                l0,
+                activeBlobs(self),
+                .{ .repair_torn_tail = true, .root_session_only = true },
+            );
+            defer tree.deinit(l0);
+            if (tree.parent.health == .halted_corrupt) return error.WalCorrupt;
 
             const refreshed_offset: ?u64 = if (self.wal) |*w| try w.file.length(self.io) else null;
-            var staged = try stageWalHydrationFromRecords(self, replay.records, replay.unknown_meta);
-            errdefer staged.deinit(l0);
-
-            self.wal_health = replay.health;
+            self.wal_health = tree.parent.health;
             if (self.wal) |*w| {
                 if (refreshed_offset) |off| w.offset = off;
-                w.next_seq = staged.last_seq + 1;
             }
             resetPerSessionRuntimeState(self);
-            commitStagedWalHydration(self, &staged, true);
+            try applySessionTreeJointRecoveryFromTree(self, self.active_wal_path, &tree, false);
             return;
         }
 
@@ -3798,9 +4024,25 @@ pub const Session = struct {
         errdefer if (new_flock) |*fg| fg.release();
 
         // 在持有目标独占锁之后、打开 WalWriter 之前单遍读取并修复尾部半行，避免在半行后追加导致永久损坏。
-        var replay = try reader.replayVerified(self.io, l0, .{ .repair_torn_tail = true, .root_session_only = true });
-        defer replay.deinit(l0);
-        if (replay.health == .halted_corrupt) return error.WalCorrupt;
+        const target_blob_dir: []u8 = if (std.fs.path.dirname(target_wal_path)) |dir|
+            try std.fs.path.join(l0, &.{ dir, "blobs" })
+        else
+            &.{};
+        defer if (target_blob_dir.len > 0) l0.free(target_blob_dir);
+        const target_blobs = store.BlobStore.init(target_blob_dir);
+        var tree = try reader.replaySessionTreeVerified(
+            self.io,
+            l0,
+            if (target_blob_dir.len > 0) &target_blobs else activeBlobs(self),
+            .{ .repair_torn_tail = true, .root_session_only = true },
+        );
+        defer tree.deinit(l0);
+        if (tree.parent.health == .halted_corrupt) return error.WalCorrupt;
+        for (tree.parent.records) |rec| {
+            if (rec.kind == .session_meta and store.parseSessionMetaIsChild(rec.payload_json)) {
+                return error.ChildSessionCannotResumeAsRoot;
+            }
+        }
 
         var new_wal: ?store.WalWriter = try store.WalWriter.open(self.io, target_wal_path);
         errdefer if (new_wal) |*w| w.deinit(self.io);
@@ -3809,7 +4051,7 @@ pub const Session = struct {
         errdefer if (next_path_dup) |p| l0.free(p);
 
         // 先在局部暂存区完成全部可失败水合，再无错发布到 self；任意失败均保持旧会话完好。
-        var staged = try stageWalHydrationFromRecords(self, replay.records, replay.unknown_meta);
+        var staged = try stageWalHydrationFromRecords(self, tree.parent.records, tree.parent.unknown_meta);
         errdefer staged.deinit(l0);
 
         const old_empty = (self.auto_remove_empty_wal and self.history.items.len == 0 and self.next_turn_id == 1 and self.active_wal_path.len > 0);
@@ -3833,11 +4075,12 @@ pub const Session = struct {
         self.wal = committed_wal;
         self.flock = committed_flock;
         self.active_wal_path = committed_path;
-        self.wal_health = replay.health;
+        self.wal_health = tree.parent.health;
         self.auto_remove_empty_wal = false;
 
         resetPerSessionRuntimeState(self);
         commitStagedWalHydration(self, &staged, true);
+        applySessionTreeJointRecoveryFromTree(self, self.active_wal_path, &tree, true) catch {};
         traceEmitSessionWal(self);
     }
 
@@ -4327,6 +4570,7 @@ pub const SessionEntry = struct {
     leases: u32 = 0,
     runner_started: bool = false,
     runner_exited: bool = false,
+    cleanup_worktree_on_exit: bool = false,
 };
 
 /// 轻量会话树管理器：统一托管 `SharedResources` 与所有 `SessionEntry` 的固定地址生命周期及租约计数。
@@ -4531,11 +4775,35 @@ pub const SessionManager = struct {
         }
     }
 
-    fn hasActiveLeasesLocked(self: *const SessionManager) bool {
+    pub fn hasActiveLeasesLocked(self: *const SessionManager) bool {
         for (self.entries.items) |entry| {
             if (entry.leases > 0) return true;
         }
         return false;
+    }
+
+    pub const CloseWorktreeOutcome = enum {
+        not_found,
+        pending_runner_exit,
+        already_stopped_claimed,
+        already_claimed,
+    };
+
+    pub fn requestCloseAndClaimWorktreeCleanup(self: *SessionManager, session_id: []const u8) CloseWorktreeOutcome {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        for (self.entries.items) |entry| {
+            if (std.mem.eql(u8, entry.session_id, session_id)) {
+                if (!entry.runner_exited and entry.lifecycle != .closed) {
+                    entry.cleanup_worktree_on_exit = true;
+                    return .pending_runner_exit;
+                }
+                if (entry.cleanup_worktree_on_exit) return .already_claimed;
+                entry.cleanup_worktree_on_exit = true;
+                return .already_stopped_claimed;
+            }
+        }
+        return .not_found;
     }
 };
 
@@ -4980,10 +5248,19 @@ fn commitStagedWalHydration(
 fn resetDelegationStateForRootSwitch(self: *Session) void {
     const l0 = self.allocs.l0;
     const mgr = self.manager orelse self.owned_manager;
-    var old_ids: std.ArrayList([]u8) = .empty;
+    const OldChildCleanup = struct {
+        id: []u8,
+        wt_path: []u8 = &.{},
+        wt_repo_root: []u8 = &.{},
+    };
+    var old_children: std.ArrayList(OldChildCleanup) = .empty;
     defer {
-        for (old_ids.items) |id| l0.free(id);
-        old_ids.deinit(l0);
+        for (old_children.items) |oc| {
+            l0.free(oc.id);
+            if (oc.wt_path.len > 0) l0.free(oc.wt_path);
+            if (oc.wt_repo_root.len > 0) l0.free(oc.wt_repo_root);
+        }
+        old_children.deinit(l0);
     }
 
     {
@@ -4991,13 +5268,29 @@ fn resetDelegationStateForRootSwitch(self: *Session) void {
         defer self.mailbox_mutex.unlock(self.io);
 
         for (self.children.items) |*cr| {
-            const dup = l0.dupe(u8, cr.child_session_id) catch null;
-            if (dup) |d| {
-                old_ids.append(l0, d) catch l0.free(d);
-            }
+            if (l0.dupe(u8, cr.child_session_id)) |id_d| {
+                var entry: OldChildCleanup = .{ .id = id_d };
+                if (cr.auto_created_worktree and cr.worktree_path.len > 0 and cr.worktree_repo_root.len > 0) {
+                    if (l0.dupe(u8, cr.worktree_path)) |wp| {
+                        if (l0.dupe(u8, cr.worktree_repo_root)) |wr| {
+                            entry.wt_path = wp;
+                            entry.wt_repo_root = wr;
+                        } else |_| l0.free(wp);
+                    } else |_| {}
+                }
+                old_children.append(l0, entry) catch {
+                    l0.free(entry.id);
+                    if (entry.wt_path.len > 0) l0.free(entry.wt_path);
+                    if (entry.wt_repo_root.len > 0) l0.free(entry.wt_repo_root);
+                };
+            } else |_| {}
             cr.deinit(l0);
         }
         self.children.clearRetainingCapacity();
+
+        for (self.child_workspace_unknown_calls.items) |*wu| wu.deinit(l0);
+        self.child_workspace_unknown_calls.clearRetainingCapacity();
+        self.child_workspace_unknown_count.store(0, .release);
 
         for (self.pending_completions.items) |*pc| pc.deinit(l0);
         self.pending_completions.clearRetainingCapacity();
@@ -5022,13 +5315,24 @@ fn resetDelegationStateForRootSwitch(self: *Session) void {
     }
 
     if (mgr) |m| {
-        for (old_ids.items) |cid| {
-            if (m.acquireLease(cid)) |entry| {
+        for (old_children.items) |oc| {
+            const wt_outcome = m.requestCloseAndClaimWorktreeCleanup(oc.id);
+            if (m.acquireLease(oc.id)) |entry| {
                 defer m.releaseLease(entry);
                 entry.session.pushCommand(.close) catch {
                     entry.session.cancel_scope.cancel(self.io);
                     entry.session.cancelPendingInteractions();
                 };
+            } else if ((wt_outcome == .already_stopped_claimed or wt_outcome == .not_found) and
+                oc.wt_path.len > 0 and oc.wt_repo_root.len > 0)
+            {
+                _ = cleanupWorktreeIsolation(self.io, l0, self.cfg.host_env, oc.wt_repo_root, oc.wt_path, false);
+            }
+        }
+    } else {
+        for (old_children.items) |oc| {
+            if (oc.wt_path.len > 0 and oc.wt_repo_root.len > 0) {
+                _ = cleanupWorktreeIsolation(self.io, l0, self.cfg.host_env, oc.wt_repo_root, oc.wt_path, false);
             }
         }
     }
@@ -5491,6 +5795,21 @@ const TurnInputMeta = struct {
     mode: InputMode = .initial,
 };
 
+const ChildWorkspaceUnknown = struct {
+    child_session_id: []u8,
+    call_id: []u8,
+    wal_path: []u8,
+    branch_generation: u32 = 0,
+    turn_id: u64 = 0,
+    step_idx: u32 = 0,
+
+    fn deinit(self: *ChildWorkspaceUnknown, l0: std.mem.Allocator) void {
+        if (self.child_session_id.len > 0) l0.free(self.child_session_id);
+        if (self.call_id.len > 0) l0.free(self.call_id);
+        if (self.wal_path.len > 0) l0.free(self.wal_path);
+    }
+};
+
 const ChildRecord = struct {
     child_session_id: []u8,
     parent_session_id: []u8,
@@ -5500,6 +5819,9 @@ const ChildRecord = struct {
     host_op_id: [32]u8,
     wal_path: []u8 = &.{},
     isolation: ext_mod.AgentIsolation = .shared_readonly,
+    worktree_path: []u8 = &.{},
+    worktree_repo_root: []u8 = &.{},
+    auto_created_worktree: bool = false,
     background: bool = false,
     parent_branch_generation: u32 = 0,
     status: SubagentStatus = .running,
@@ -5510,7 +5832,7 @@ const ChildRecord = struct {
     steps: u32 = 0,
     tokens: u64 = 0,
     summary: []u8 = &.{},
-    session: *Session,
+    session: ?*Session = null,
 
     fn deinit(self: *ChildRecord, l0: std.mem.Allocator) void {
         if (self.child_session_id.len > 0) l0.free(self.child_session_id);
@@ -5519,6 +5841,8 @@ const ChildRecord = struct {
         if (self.objective.len > 0) l0.free(self.objective);
         if (self.call_id.len > 0) l0.free(self.call_id);
         if (self.wal_path.len > 0) l0.free(self.wal_path);
+        if (self.worktree_path.len > 0) l0.free(self.worktree_path);
+        if (self.worktree_repo_root.len > 0) l0.free(self.worktree_repo_root);
         if (self.summary.len > 0) l0.free(self.summary);
     }
 };
@@ -5727,8 +6051,22 @@ fn sessionEntryRunner(mgr: *SessionManager, entry: *SessionEntry) void {
     mgr.mutex.lockUncancelable(mgr.io);
     entry.runner_exited = true;
     entry.lifecycle = .closed;
+    const do_wt_cleanup = entry.cleanup_worktree_on_exit and
+        entry.session.auto_created_worktree and
+        entry.session.owned_worktree_repo_root.len > 0 and
+        entry.session.session_cwd.len > 0;
     mgr.cond.broadcast(mgr.io);
     mgr.mutex.unlock(mgr.io);
+    if (do_wt_cleanup) {
+        _ = cleanupWorktreeIsolation(
+            entry.session.io,
+            entry.session.allocs.l0,
+            entry.session.cfg.host_env,
+            entry.session.owned_worktree_repo_root,
+            entry.session.session_cwd,
+            false,
+        );
+    }
 }
 
 fn cloneSessionLineage(l0: std.mem.Allocator, lin: SessionLineage) !SessionLineage {
@@ -6205,47 +6543,105 @@ fn finalizeChildPreLoopFailure(self: *Session, turn_id: u64, err_name: []const u
     deliverChildCompletionToParent(self, turn_id, .failed, err_name, &prepared.report_ref, prepared.inline_json);
 }
 
-fn emitEvent(self: *Session, payload: EventPayload) !void {
-    _ = try enqueueEvent(self, payload);
-}
-
-fn enqueueEvent(self: *Session, payload: EventPayload) !u64 {
-    const l0 = self.allocs.l0;
-    const copied: EventPayload = switch (payload) {
+fn cloneEventPayload(l0: std.mem.Allocator, payload: EventPayload) !EventPayload {
+    return switch (payload) {
         .text_delta => |s| .{ .text_delta = try l0.dupe(u8, s) },
         .reasoning_delta => |s| .{ .reasoning_delta = try l0.dupe(u8, s) },
-        .tool_start => |ts| .{ .tool_start = .{
-            .call_id = try l0.dupe(u8, ts.call_id),
-            .name = try l0.dupe(u8, ts.name),
-            .args_summary = if (ts.args_summary.len > 0) try l0.dupe(u8, ts.args_summary) else "",
-        } },
-        .tool_end => |te| .{ .tool_end = .{
-            .call_id = try l0.dupe(u8, te.call_id),
-            .name = try l0.dupe(u8, te.name),
-            .args_summary = if (te.args_summary.len > 0) try l0.dupe(u8, te.args_summary) else "",
-            .content = try l0.dupe(u8, te.content),
-            .is_error = te.is_error,
-            .duration_ms = te.duration_ms,
-            .exit_code = te.exit_code,
-            .output_truncated = te.output_truncated,
-            .output_total_lines = te.output_total_lines,
-            .display_json = if (te.display_json.len > 0) try l0.dupe(u8, te.display_json) else "",
-        } },
+        .tool_start => |ts| blk: {
+            const cid = try l0.dupe(u8, ts.call_id);
+            errdefer l0.free(cid);
+            const nm = try l0.dupe(u8, ts.name);
+            errdefer l0.free(nm);
+            const as: []const u8 = if (ts.args_summary.len > 0) try l0.dupe(u8, ts.args_summary) else "";
+            break :blk .{ .tool_start = .{ .call_id = cid, .name = nm, .args_summary = as } };
+        },
+        .tool_end => |te| blk: {
+            const cid = try l0.dupe(u8, te.call_id);
+            errdefer l0.free(cid);
+            const nm = try l0.dupe(u8, te.name);
+            errdefer l0.free(nm);
+            const as: []const u8 = if (te.args_summary.len > 0) try l0.dupe(u8, te.args_summary) else "";
+            errdefer if (as.len > 0) l0.free(as);
+            const cnt = try l0.dupe(u8, te.content);
+            errdefer l0.free(cnt);
+            const dj: []const u8 = if (te.display_json.len > 0) try l0.dupe(u8, te.display_json) else "";
+            break :blk .{ .tool_end = .{
+                .call_id = cid,
+                .name = nm,
+                .args_summary = as,
+                .content = cnt,
+                .is_error = te.is_error,
+                .duration_ms = te.duration_ms,
+                .exit_code = te.exit_code,
+                .output_truncated = te.output_truncated,
+                .output_total_lines = te.output_total_lines,
+                .display_json = dj,
+            } };
+        },
         .todo_updated => |tu| .{ .todo_updated = .{ .items_json = try l0.dupe(u8, tu.items_json) } },
-        .approval_required => |ar| .{ .approval_required = .{
-            .approval_id = ar.approval_id,
-            .tool_name = try l0.dupe(u8, ar.tool_name),
-            .args_summary = if (ar.args_summary.len > 0) try l0.dupe(u8, ar.args_summary) else "",
-            .is_escalation = ar.is_escalation,
-            .reason = if (ar.reason.len > 0) try l0.dupe(u8, ar.reason) else "",
-            .preview_json = if (ar.preview_json.len > 0) try l0.dupe(u8, ar.preview_json) else "",
-        } },
-        .question_required => |qr| .{ .question_required = .{
-            .question_id = try l0.dupe(u8, qr.question_id),
-            .question = try l0.dupe(u8, qr.question),
-            .options_json = if (qr.options_json.len > 0) try l0.dupe(u8, qr.options_json) else "",
-            .multi_select = qr.multi_select,
-        } },
+        .approval_required => |ar| blk: {
+            const tn = try l0.dupe(u8, ar.tool_name);
+            errdefer l0.free(tn);
+            const as: []const u8 = if (ar.args_summary.len > 0) try l0.dupe(u8, ar.args_summary) else "";
+            errdefer if (as.len > 0) l0.free(as);
+            const rs: []const u8 = if (ar.reason.len > 0) try l0.dupe(u8, ar.reason) else "";
+            errdefer if (rs.len > 0) l0.free(rs);
+            const pj: []const u8 = if (ar.preview_json.len > 0) try l0.dupe(u8, ar.preview_json) else "";
+            break :blk .{ .approval_required = .{
+                .approval_id = ar.approval_id,
+                .tool_name = tn,
+                .args_summary = as,
+                .is_escalation = ar.is_escalation,
+                .reason = rs,
+                .preview_json = pj,
+            } };
+        },
+        .question_required => |qr| blk: {
+            const qid = try l0.dupe(u8, qr.question_id);
+            errdefer l0.free(qid);
+            const qtxt = try l0.dupe(u8, qr.question);
+            errdefer l0.free(qtxt);
+            const oj: []const u8 = if (qr.options_json.len > 0) try l0.dupe(u8, qr.options_json) else "";
+            break :blk .{ .question_required = .{
+                .question_id = qid,
+                .question = qtxt,
+                .options_json = oj,
+                .multi_select = qr.multi_select,
+            } };
+        },
+        .subagent_started, .subagent_updated, .subagent_completed => |se| blk: {
+            const cid = try l0.dupe(u8, se.child_session_id);
+            errdefer l0.free(cid);
+            const pid = try l0.dupe(u8, se.parent_session_id);
+            errdefer l0.free(pid);
+            const r = try l0.dupe(u8, se.role);
+            errdefer l0.free(r);
+            const obj = try l0.dupe(u8, se.objective);
+            errdefer l0.free(obj);
+            const sum: []const u8 = if (se.summary.len > 0) try l0.dupe(u8, se.summary) else "";
+            errdefer if (sum.len > 0) l0.free(sum);
+            const call_d: []const u8 = if (se.call_id.len > 0) try l0.dupe(u8, se.call_id) else "";
+            const inner: SubagentLifecyclePayload = .{
+                .child_session_id = cid,
+                .parent_session_id = pid,
+                .role = r,
+                .objective = obj,
+                .status = se.status,
+                .isolation = se.isolation,
+                .summary = sum,
+                .elapsed_ms = se.elapsed_ms,
+                .steps = se.steps,
+                .tokens = se.tokens,
+                .call_id = call_d,
+                .background = se.background,
+            };
+            break :blk switch (payload) {
+                .subagent_started => .{ .subagent_started = inner },
+                .subagent_updated => .{ .subagent_updated = inner },
+                .subagent_completed => .{ .subagent_completed = inner },
+                else => unreachable,
+            };
+        },
         .done => |d| .{ .done = .{
             .turn_id = d.turn_id,
             .ok = d.ok,
@@ -6253,8 +6649,78 @@ fn enqueueEvent(self: *Session, payload: EventPayload) !u64 {
         } },
         else => payload,
     };
+}
 
+fn pushTreeEventToRootChecked(root: *Session, bg: u32, sid_src: []const u8, parent_sid_src: []const u8, role_src: []const u8, payload: EventPayload) !u64 {
+    const rl0 = root.allocs.l0;
+    const tree_payload = try cloneEventPayload(rl0, payload);
+    var sid_copy: []const u8 = "";
+    var parent_sid_copy: []const u8 = "";
+    var role_copy: []const u8 = "";
+    var owns_parts = true;
+    defer if (owns_parts) {
+        root.freeEvent(.{
+            .seq = 0,
+            .branch_generation = bg,
+            .session_id = sid_copy,
+            .parent_session_id = parent_sid_copy,
+            .role = role_copy,
+            .payload = tree_payload,
+        });
+    };
+
+    if (sid_src.len > 0) sid_copy = try rl0.dupe(u8, sid_src);
+    if (parent_sid_src.len > 0) parent_sid_copy = try rl0.dupe(u8, parent_sid_src);
+    if (role_src.len > 0) role_copy = try rl0.dupe(u8, role_src);
+
+    root.mutex.lockUncancelable(root.io);
+    defer root.mutex.unlock(root.io);
+    const tree_seq = root.next_tree_seq;
+    root.next_tree_seq += 1;
+    if (root.tree_events.items.len >= 16384) {
+        const dropped = root.tree_events.orderedRemove(0);
+        root.freeEvent(dropped);
+    }
+    try root.tree_events.append(rl0, .{
+        .seq = tree_seq,
+        .branch_generation = bg,
+        .session_id = sid_copy,
+        .parent_session_id = parent_sid_copy,
+        .role = role_copy,
+        .payload = tree_payload,
+    });
+    owns_parts = false;
+    if (sid_src.len == 0 and payload == .done and root.dispatching_command) root.pending_tree_done_seq = tree_seq;
+    root.tree_event_cond.signal(root.io);
+    return tree_seq;
+}
+
+fn pushTreeEventToRoot(root: *Session, bg: u32, sid_src: []const u8, parent_sid_src: []const u8, role_src: []const u8, payload: EventPayload) void {
+    _ = pushTreeEventToRootChecked(root, bg, sid_src, parent_sid_src, role_src, payload) catch {};
+}
+
+fn emitEvent(self: *Session, payload: EventPayload) !void {
+    _ = try enqueueEvent(self, payload);
+}
+
+fn enqueueEvent(self: *Session, payload: EventPayload) !u64 {
+    const l0 = self.allocs.l0;
     const bg = self.getBranchGeneration();
+    var root = self;
+    while (root.parent_session) |p| root = p;
+
+    if (root.tree_pump_active.load(.acquire)) {
+        const seq = if (self.lineage) |lin|
+            try pushTreeEventToRootChecked(root, bg, lin.session_id, lin.parent_session_id, lin.role, payload)
+        else
+            try pushTreeEventToRootChecked(root, bg, "", "", "", payload);
+        traceEmitEvent(self, seq, payload);
+        return seq;
+    }
+
+    const copied = try cloneEventPayload(l0, payload);
+    errdefer self.freeEvent(.{ .seq = 0, .branch_generation = 0, .payload = copied });
+
     const seq: u64 = blk: {
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
@@ -6271,6 +6737,12 @@ fn enqueueEvent(self: *Session, payload: EventPayload) !u64 {
         self.event_cond.signal(self.io);
         break :blk s;
     };
+
+    if (self.lineage) |lin| {
+        pushTreeEventToRoot(root, bg, lin.session_id, lin.parent_session_id, lin.role, payload);
+    } else {
+        pushTreeEventToRoot(root, bg, "", "", "", payload);
+    }
     // The consumer may already have freed the queued copy after the unlock.
     traceEmitEvent(self, seq, payload);
     return seq;
@@ -7190,22 +7662,30 @@ fn awaitInteractiveApproval(
         return .{ .allowed = false, .note = "non-interactive approval required" };
     }
 
-    self.interact_mutex.lockUncancelable(self.io);
-    defer self.interact_mutex.unlock(self.io);
+    if (self.lineage != null) updateParentChildStatusAndEmit(self, .waiting);
+    defer if (self.lineage != null) updateParentChildStatusAndEmit(self, .running);
 
-    while (self.pending_approval_decision == null and !self.interrupted.load(.acquire) and !self.closed) {
-        self.interact_cond.wait(self.io, &self.interact_mutex) catch break;
-    }
+    const wait_res = blk: {
+        self.interact_mutex.lockUncancelable(self.io);
+        defer self.interact_mutex.unlock(self.io);
 
-    const dec = self.pending_approval_decision orelse .denied;
-    self.pending_approval_id = null;
-    self.pending_approval_decision = null;
-    const note_copy: []const u8 = if (self.pending_approval_note.len > 0) blk: {
-        const s = try l2.dupe(u8, self.pending_approval_note);
-        l0.free(self.pending_approval_note);
-        self.pending_approval_note = &.{};
-        break :blk s;
-    } else "";
+        while (self.pending_approval_decision == null and !self.interrupted.load(.acquire) and !self.closed) {
+            self.interact_cond.wait(self.io, &self.interact_mutex) catch break;
+        }
+
+        const dec = self.pending_approval_decision orelse .denied;
+        self.pending_approval_id = null;
+        self.pending_approval_decision = null;
+        const note_copy: []const u8 = if (self.pending_approval_note.len > 0) nblk: {
+            const s = try l2.dupe(u8, self.pending_approval_note);
+            l0.free(self.pending_approval_note);
+            self.pending_approval_note = &.{};
+            break :nblk s;
+        } else "";
+        break :blk .{ .dec = dec, .note_copy = note_copy };
+    };
+    const dec = wait_res.dec;
+    const note_copy = wait_res.note_copy;
 
     if (dec == .approved_once) return .{ .allowed = true };
     if (dec == .approved_session) {
@@ -7288,22 +7768,26 @@ fn handleAskUserQuestionTool(
             .multi_select = multi_select,
         } });
 
-        self.interact_mutex.lockUncancelable(self.io);
-        defer self.interact_mutex.unlock(self.io);
-        while (self.pending_question_answer == null and !self.interrupted.load(.acquire) and !self.closed) {
-            self.interact_cond.wait(self.io, &self.interact_mutex) catch break;
+        if (self.lineage != null) updateParentChildStatusAndEmit(self, .waiting);
+        {
+            self.interact_mutex.lockUncancelable(self.io);
+            defer self.interact_mutex.unlock(self.io);
+            while (self.pending_question_answer == null and !self.interrupted.load(.acquire) and !self.closed) {
+                self.interact_cond.wait(self.io, &self.interact_mutex) catch break;
+            }
+            if (self.pending_question_answer) |qa| {
+                final_answer = try l2.dupe(u8, qa);
+                l0.free(qa);
+                self.pending_question_answer = null;
+            } else {
+                final_answer = "[cancelled]";
+            }
+            if (self.pending_question_id.len > 0) {
+                l0.free(self.pending_question_id);
+                self.pending_question_id = &.{};
+            }
         }
-        if (self.pending_question_answer) |qa| {
-            final_answer = try l2.dupe(u8, qa);
-            l0.free(qa);
-            self.pending_question_answer = null;
-        } else {
-            final_answer = "[cancelled]";
-        }
-        if (self.pending_question_id.len > 0) {
-            l0.free(self.pending_question_id);
-            self.pending_question_id = &.{};
-        }
+        if (self.lineage != null) updateParentChildStatusAndEmit(self, .running);
     }
 
     const reply = try l2.print("User response: {s}", .{final_answer});
@@ -8682,7 +9166,12 @@ fn executeToolBatchWithCancel(
     var approved: std.ArrayList(ApprovedCall) = .empty;
     var pending_spawns: std.ArrayList(PendingSpawn) = .empty;
     defer {
-        for (pending_spawns.items) |*ps| ps.sub_cfg.deinit(self.allocs.l0);
+        for (pending_spawns.items) |*ps| {
+            if (!ps.launched and ps.sub_cfg.auto_created_worktree) {
+                _ = cleanupWorktreeIsolation(self.io, self.allocs.l0, self.cfg.host_env, ps.sub_cfg.worktree_repo_root, ps.sub_cfg.cwd, true);
+            }
+            ps.sub_cfg.deinit(self.allocs.l0);
+        }
         pending_spawns.deinit(self.allocs.l0);
     }
     var pending_sends: std.ArrayList(PendingSendInput) = .empty;
@@ -8782,8 +9271,8 @@ fn executeToolBatchWithCancel(
             }
         }
 
-        // 3. Durable outcome_unknown 恢复期阻塞（冲突/写入/外部调用必须先对账）
-        if (self.unknown_calls.items.len > 0 and !isPureReadOnlyCall(l2, tc.name, effective_args)) {
+        // 3. Durable outcome_unknown 恢复期阻塞（含共享工作区子代理写围栏，冲突/写入/外部调用必须先对账）
+        if ((self.unknown_calls.items.len > 0 or self.child_workspace_unknown_count.load(.acquire) > 0) and !isPureReadOnlyCall(l2, tc.name, effective_args)) {
             const blocked_msg = "[TOOL_DENIED code=OUTCOME_UNKNOWN source=durable_recovery] Mutating/exclusive tool blocked while unresolved outcome_unknown call(s) remain from WAL replay. Inspect state and call reconcileUnknownCall first. Do NOT retry identical arguments.";
             try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, effective_args, blocked_msg, &step_outcomes, &pre_committed);
             continue;
@@ -8871,7 +9360,29 @@ fn executeToolBatchWithCancel(
                 continue;
             };
             parsed_opts.call_id = tc.id;
+            var wt_opt = prepareWorktreeForSpawnOpts(self, self.allocs.l0, parsed_opts) catch |err| {
+                const msg = try l2.print("[SUBAGENT_ERROR] Failed to prepare worktree isolation: {s}", .{@errorName(err)});
+                try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, effective_args, msg, &step_outcomes, &pre_committed);
+                continue;
+            };
+            defer if (wt_opt) |*wt| wt.deinit(self.allocs.l0);
+            var wt_transferred = false;
+            errdefer if (!wt_transferred) {
+                if (wt_opt) |wt| {
+                    _ = cleanupWorktreeIsolation(self.io, self.allocs.l0, self.cfg.host_env, wt.repo_root, wt.worktree_path, true);
+                }
+            };
+            if (wt_opt) |wt| {
+                parsed_opts.isolated_cwd = wt.worktree_path;
+                parsed_opts.worktree_id = wt.worktree_id;
+            }
             var sub_cfg = resolveSubagentConfigImpl(self, self.allocs.l0, parsed_opts, batch_new_spawns) catch |err| {
+                if (!wt_transferred) {
+                    if (wt_opt) |wt| {
+                        _ = cleanupWorktreeIsolation(self.io, self.allocs.l0, self.cfg.host_env, wt.repo_root, wt.worktree_path, true);
+                        wt_transferred = true;
+                    }
+                }
                 const msg = switch (err) {
                     error.MaxDepthExceeded => "[TOOL_DENIED code=MAX_DEPTH_EXCEEDED] Subagent nesting depth limit reached.",
                     error.SubagentQuotaExceeded => "[TOOL_DENIED code=SUBAGENT_QUOTA_EXCEEDED] Active or total subagent spawn limit reached.",
@@ -8882,7 +9393,17 @@ fn executeToolBatchWithCancel(
                 try recordToolRejection(self, l2, turn_id, step_idx, tc.id, tc.name, target_summary, effective_args, msg, &step_outcomes, &pre_committed);
                 continue;
             };
-            errdefer sub_cfg.deinit(self.allocs.l0);
+            errdefer {
+                if (sub_cfg.auto_created_worktree) {
+                    _ = cleanupWorktreeIsolation(self.io, self.allocs.l0, self.cfg.host_env, sub_cfg.worktree_repo_root, sub_cfg.cwd, true);
+                }
+                sub_cfg.deinit(self.allocs.l0);
+            }
+            if (wt_opt) |wt| {
+                sub_cfg.worktree_repo_root = try self.allocs.l0.dupe(u8, wt.repo_root);
+                sub_cfg.auto_created_worktree = true;
+                wt_transferred = true;
+            }
             has_side_effect = true;
             batch_new_spawns += 1;
             try pending_spawns.append(self.allocs.l0, .{
@@ -11235,9 +11756,19 @@ fn makeChildSessionMetaPayload(alloc: std.mem.Allocator, sub_cfg: *const Subagen
 }
 
 fn resolveParentSessionsDir(self: *const Session) ?[]const u8 {
-    if (self.sessions_dir_owned.len > 0) return self.sessions_dir_owned;
-    if (self.active_wal_path.len > 0) {
-        return std.fs.path.dirname(self.active_wal_path) orelse ".";
+    var cur: *const Session = self;
+    while (cur.sessions_dir_owned.len == 0) {
+        if (cur.parent_session) |p| {
+            cur = p;
+        } else break;
+    }
+    if (cur.sessions_dir_owned.len > 0) return cur.sessions_dir_owned;
+    if (cur.active_wal_path.len > 0) {
+        const wal_dir = std.fs.path.dirname(cur.active_wal_path) orelse ".";
+        if (store.isSubagentWalPath(cur.active_wal_path)) {
+            return std.fs.path.dirname(wal_dir) orelse wal_dir;
+        }
+        return wal_dir;
     }
     return null;
 }
@@ -11343,6 +11874,7 @@ fn spawnChildWithOptionalP2(
             .keep_recent_tokens = self.cfg.keep_recent_tokens,
             .max_tokens_output = self.cfg.max_tokens_output,
             .compaction_enabled = self.cfg.compaction_enabled,
+            .interactive_mode = self.cfg.interactive_mode,
             .enable_thinking = self.cfg.enable_thinking,
             .preserve_thinking = self.cfg.preserve_thinking,
             .host_env = self.cfg.host_env,
@@ -11385,7 +11917,7 @@ fn spawnChildWithOptionalP2(
         .reserve_tokens = parent_cfg_snap.reserve_tokens,
         .keep_recent_tokens = parent_cfg_snap.keep_recent_tokens,
         .compaction_enabled = parent_cfg_snap.compaction_enabled,
-        .interactive_mode = false,
+        .interactive_mode = parent_cfg_snap.interactive_mode and self.isTreeInteractiveEnabled(),
         .reasoning_effort = child_effort_dup,
         .enable_thinking = parent_cfg_snap.enable_thinking,
         .preserve_thinking = parent_cfg_snap.preserve_thinking,
@@ -11417,6 +11949,10 @@ fn spawnChildWithOptionalP2(
     child.cfg.lineage = child.lineage;
     child.parent_session = self;
     child.subagent_meta_sha256 = meta_sha;
+    if (sub_cfg.auto_created_worktree and sub_cfg.worktree_repo_root.len > 0) {
+        child.owned_worktree_repo_root = try l0.dupe(u8, sub_cfg.worktree_repo_root);
+        child.auto_created_worktree = true;
+    }
 
     const entry = try mgr.registerSession(sub_cfg.child_session_id, child);
 
@@ -11443,6 +11979,10 @@ fn spawnChildWithOptionalP2(
         errdefer if (call_d.len > 0) l0.free(call_d);
         const wp_d: []u8 = if (child_wal_path.len > 0) try l0.dupe(u8, child_wal_path) else &.{};
         errdefer if (wp_d.len > 0) l0.free(wp_d);
+        const wt_path_d: []u8 = if (sub_cfg.auto_created_worktree and sub_cfg.cwd.len > 0) try l0.dupe(u8, sub_cfg.cwd) else &.{};
+        errdefer if (wt_path_d.len > 0) l0.free(wt_path_d);
+        const wt_root_d: []u8 = if (sub_cfg.auto_created_worktree and sub_cfg.worktree_repo_root.len > 0) try l0.dupe(u8, sub_cfg.worktree_repo_root) else &.{};
+        errdefer if (wt_root_d.len > 0) l0.free(wt_root_d);
 
         self.mailbox_mutex.lockUncancelable(self.io);
         defer self.mailbox_mutex.unlock(self.io);
@@ -11455,6 +11995,9 @@ fn spawnChildWithOptionalP2(
             .host_op_id = sub_cfg.host_op_id,
             .wal_path = wp_d,
             .isolation = sub_cfg.isolation,
+            .worktree_path = wt_path_d,
+            .worktree_repo_root = wt_root_d,
+            .auto_created_worktree = sub_cfg.auto_created_worktree,
             .background = (mode == .background),
             .parent_branch_generation = sub_cfg.lineage.parent_branch_generation,
             .status = .running,
@@ -11471,8 +12014,10 @@ fn spawnChildWithOptionalP2(
         .role = sub_cfg.lineage.role,
         .objective = objective,
         .status = .running,
+        .isolation = sub_cfg.isolation,
         .call_id = call_id,
         .background = (mode == .background),
+        .branch_generation = sub_cfg.lineage.parent_branch_generation,
     }) catch {};
 
     // Step C2: Enqueue initial InputEnvelope & launch child runner
@@ -11623,19 +12168,72 @@ fn sendInputImpl(self: *Session, alloc: std.mem.Allocator, env: InputEnvelope) !
     }
 
     if (env.mode == .initial or env.mode == .follow_up) {
-        self.mailbox_mutex.lockUncancelable(self.io);
-        defer self.mailbox_mutex.unlock(self.io);
-        for (self.children.items) |*cr| {
-            if (std.mem.eql(u8, cr.child_session_id, env.target_session_id)) {
-                cr.dispatched_turns += 1;
-                if (cr.completed_turns < cr.dispatched_turns) {
-                    cr.status = .running;
-                    cr.finished_ms = null;
+        var upd_args: ?struct {
+            cid: []u8,
+            pid: []u8,
+            role: []u8,
+            obj: []u8,
+            call_id: []u8,
+            isolation: ext_mod.AgentIsolation,
+            bg: bool,
+            steps: u32,
+            tokens: u64,
+            bgen: u32,
+        } = null;
+        {
+            self.mailbox_mutex.lockUncancelable(self.io);
+            defer self.mailbox_mutex.unlock(self.io);
+            for (self.children.items) |*cr| {
+                if (std.mem.eql(u8, cr.child_session_id, env.target_session_id)) {
+                    cr.dispatched_turns += 1;
+                    if (cr.completed_turns < cr.dispatched_turns) {
+                        cr.status = .running;
+                        cr.finished_ms = null;
+                    }
+                    if (env.mode == .follow_up) {
+                        upd_args = .{
+                            .cid = l0.dupe(u8, cr.child_session_id) catch &.{},
+                            .pid = l0.dupe(u8, cr.parent_session_id) catch &.{},
+                            .role = l0.dupe(u8, cr.role) catch &.{},
+                            .obj = l0.dupe(u8, cr.objective) catch &.{},
+                            .call_id = if (cr.call_id.len > 0) l0.dupe(u8, cr.call_id) catch &.{} else &.{},
+                            .isolation = cr.isolation,
+                            .bg = cr.background,
+                            .steps = cr.steps,
+                            .tokens = cr.tokens,
+                            .bgen = cr.parent_branch_generation,
+                        };
+                    }
+                    break;
                 }
-                break;
+            }
+            self.mailbox_cond.broadcast(self.io);
+        }
+        if (upd_args) |ua| {
+            defer {
+                if (ua.cid.len > 0) l0.free(ua.cid);
+                if (ua.pid.len > 0) l0.free(ua.pid);
+                if (ua.role.len > 0) l0.free(ua.role);
+                if (ua.obj.len > 0) l0.free(ua.obj);
+                if (ua.call_id.len > 0) l0.free(ua.call_id);
+            }
+            if (ua.cid.len > 0) {
+                emitSubagentEvent(self, .{
+                    .kind = .subagent_updated,
+                    .child_session_id = ua.cid,
+                    .parent_session_id = ua.pid,
+                    .role = ua.role,
+                    .objective = ua.obj,
+                    .status = .running,
+                    .isolation = ua.isolation,
+                    .steps = ua.steps,
+                    .tokens = ua.tokens,
+                    .call_id = ua.call_id,
+                    .background = ua.bg,
+                    .branch_generation = ua.bgen,
+                }) catch {};
             }
         }
-        self.mailbox_cond.broadcast(self.io);
     }
 
     return .{
@@ -11736,28 +12334,54 @@ fn waitForChildCompletion(
 }
 
 fn closeChildImpl(self: *Session, child_id: []const u8) bool {
+    const l0 = self.allocs.l0;
     const mgr = self.manager orelse self.owned_manager orelse return false;
     var found = false;
+    var wt_path_dup: []u8 = &.{};
+    var wt_root_dup: []u8 = &.{};
+    defer {
+        if (wt_path_dup.len > 0) l0.free(wt_path_dup);
+        if (wt_root_dup.len > 0) l0.free(wt_root_dup);
+    }
     self.mailbox_mutex.lockUncancelable(self.io);
     for (self.children.items) |cr| {
         if (std.mem.eql(u8, cr.child_session_id, child_id)) {
             found = true;
+            if (cr.auto_created_worktree and cr.worktree_path.len > 0 and cr.worktree_repo_root.len > 0) {
+                wt_path_dup = l0.dupe(u8, cr.worktree_path) catch &.{};
+                wt_root_dup = l0.dupe(u8, cr.worktree_repo_root) catch &.{};
+            }
             break;
         }
     }
     self.mailbox_mutex.unlock(self.io);
     if (!found) return false;
 
-    const entry = mgr.acquireLease(child_id) orelse return true;
-    defer mgr.releaseLease(entry);
-    entry.session.pushCommand(.close) catch {
-        entry.session.cancel_scope.cancel(self.io);
-        entry.session.cancelPendingInteractions();
-    };
+    const wt_outcome = mgr.requestCloseAndClaimWorktreeCleanup(child_id);
+    if (mgr.acquireLease(child_id)) |entry| {
+        defer mgr.releaseLease(entry);
+        entry.session.pushCommand(.close) catch {
+            entry.session.cancel_scope.cancel(self.io);
+            entry.session.cancelPendingInteractions();
+        };
+    }
+    if ((wt_outcome == .already_stopped_claimed or wt_outcome == .not_found) and wt_path_dup.len > 0 and wt_root_dup.len > 0) {
+        if (cleanupWorktreeIsolation(self.io, l0, self.cfg.host_env, wt_root_dup, wt_path_dup, false)) {
+            self.mailbox_mutex.lockUncancelable(self.io);
+            defer self.mailbox_mutex.unlock(self.io);
+            for (self.children.items) |*cr| {
+                if (std.mem.eql(u8, cr.child_session_id, child_id)) {
+                    cr.auto_created_worktree = false;
+                    break;
+                }
+            }
+        }
+    }
     return true;
 }
 
 fn listChildrenImpl(self: *Session, alloc: std.mem.Allocator) ![]ChildSessionSummary {
+    const now_ms = std.Io.Timestamp.now(self.io, .awake).toMilliseconds();
     self.mailbox_mutex.lockUncancelable(self.io);
     defer self.mailbox_mutex.unlock(self.io);
     var out: std.ArrayList(ChildSessionSummary) = .empty;
@@ -11769,6 +12393,7 @@ fn listChildrenImpl(self: *Session, alloc: std.mem.Allocator) ![]ChildSessionSum
             alloc.free(it.objective);
             if (it.summary.len > 0) alloc.free(it.summary);
             if (it.wal_path.len > 0) alloc.free(it.wal_path);
+            if (it.call_id.len > 0) alloc.free(it.call_id);
         }
         out.deinit(alloc);
     }
@@ -11785,6 +12410,10 @@ fn listChildrenImpl(self: *Session, alloc: std.mem.Allocator) ![]ChildSessionSum
         errdefer if (sum.len > 0) alloc.free(sum);
         const wp: []u8 = if (cr.wal_path.len > 0) try alloc.dupe(u8, cr.wal_path) else &.{};
         errdefer if (wp.len > 0) alloc.free(wp);
+        const cid: []u8 = if (cr.call_id.len > 0) try alloc.dupe(u8, cr.call_id) else &.{};
+        errdefer if (cid.len > 0) alloc.free(cid);
+        const end_ms = cr.finished_ms orelse now_ms;
+        const elapsed: u64 = if (cr.created_ms > 0 and end_ms >= cr.created_ms) @intCast(end_ms - cr.created_ms) else 0;
         try out.append(alloc, .{
             .session_id = sid,
             .parent_session_id = pid,
@@ -11796,6 +12425,9 @@ fn listChildrenImpl(self: *Session, alloc: std.mem.Allocator) ![]ChildSessionSum
             .tokens = cr.tokens,
             .summary = sum,
             .wal_path = wp,
+            .call_id = cid,
+            .background = cr.background,
+            .elapsed_ms = elapsed,
         });
     }
     return out.toOwnedSlice(alloc);
@@ -12008,67 +12640,271 @@ fn deliverChildCompletionToParent(
     const steps = child.last_turn_steps;
     const tokens = child.last_turn_tokens;
 
-    const sub_status: SubagentStatus = switch (status) {
+    var host_op: [32]u8 = @splat('0');
+    var role_copy: []u8 = &.{};
+    var obj_copy: []u8 = &.{};
+    var call_id_copy: []u8 = &.{};
+    var is_bg = false;
+    var child_iso: ext_mod.AgentIsolation = .shared_readonly;
+    var parent_bg: u32 = lin.parent_branch_generation;
+
+    const child_has_unknown = child.hasUnknownCalls();
+    const sub_status: SubagentStatus = if (child_has_unknown)
+        .needs_reconciliation
+    else switch (status) {
         .completed => .completed,
         .interrupted => .interrupted,
         .failed => .failed,
     };
     const sum_slice = clampUtf8Bytes(if (report_ref.inline_text.len > 0) report_ref.inline_text else err_msg, 512);
+    var agg_status: SubagentStatus = sub_status;
+
+    defer {
+        if (role_copy.len > 0) pl0.free(role_copy);
+        if (obj_copy.len > 0) pl0.free(obj_copy);
+        if (call_id_copy.len > 0) pl0.free(call_id_copy);
+    }
 
     // Publish the report and its notification in the same mailbox transaction.
     // A root reset must either discard both or precede this membership check.
-    parent.mailbox_mutex.lockUncancelable(parent.io);
-    defer parent.mailbox_mutex.unlock(parent.io);
-    const cr = for (parent.children.items) |*record| {
-        if (record.session == child) break record;
-    } else return;
-    if (parent.seen_completion_keys.contains(dedup_key)) return;
-    parent.seen_completion_keys.put(pl0, dedup_key, {}) catch return;
-    owns_dedup_key = false;
+    {
+        parent.mailbox_mutex.lockUncancelable(parent.io);
+        defer parent.mailbox_mutex.unlock(parent.io);
+        const cr = for (parent.children.items) |*record| {
+            if (record.session == child or std.mem.eql(u8, record.child_session_id, lin.session_id)) break record;
+        } else return;
+        if (parent.seen_completion_keys.contains(dedup_key)) return;
+        parent.seen_completion_keys.put(pl0, dedup_key, {}) catch return;
+        owns_dedup_key = false;
 
-    cr.completed_turns += 1;
-    if (cr.completed_turns < cr.dispatched_turns) {
-        cr.status = .running;
-    } else {
-        cr.status = sub_status;
-        cr.finished_ms = std.Io.Timestamp.now(parent.io, .awake).toMilliseconds();
+        host_op = cr.host_op_id;
+        is_bg = cr.background;
+        child_iso = cr.isolation;
+        parent_bg = cr.parent_branch_generation;
+        cr.completed_turns += 1;
+        if (child_has_unknown) {
+            cr.status = .needs_reconciliation;
+            cr.finished_ms = std.Io.Timestamp.now(parent.io, .awake).toMilliseconds();
+        } else if (cr.completed_turns < cr.dispatched_turns) {
+            cr.status = .running;
+        } else {
+            cr.status = sub_status;
+            cr.finished_ms = std.Io.Timestamp.now(parent.io, .awake).toMilliseconds();
+        }
+        agg_status = cr.status;
+        cr.steps +|= steps;
+        cr.tokens +|= tokens;
+        if (cr.summary.len > 0) pl0.free(cr.summary);
+        cr.summary = pl0.dupe(u8, sum_slice) catch &.{};
+        role_copy = pl0.dupe(u8, cr.role) catch &.{};
+        obj_copy = pl0.dupe(u8, cr.objective) catch &.{};
+        call_id_copy = if (cr.call_id.len > 0) pl0.dupe(u8, cr.call_id) catch &.{} else &.{};
+
+        if (parent_bg == parent.getBranchGeneration()) {
+            appendPendingCompletion(pl0, &parent.pending_completions, .{
+                .child_session_id = lin.session_id,
+                .child_generation = child_gen,
+                .child_turn_id = turn_id,
+                .parent_branch_generation = parent_bg,
+                .host_op_id = host_op,
+                .role = lin.role,
+                .status = status,
+                .err_msg = err_msg,
+                .report_json = report_inline_json,
+                .report_ref = report_ref,
+                .steps = steps,
+                .tokens = tokens,
+                .elapsed_ms = elapsed_ms,
+            }) catch {};
+        }
+        parent.mailbox_cond.broadcast(parent.io);
     }
-    cr.steps +|= steps;
-    cr.tokens +|= tokens;
-    if (cr.summary.len > 0) pl0.free(cr.summary);
-    cr.summary = pl0.dupe(u8, sum_slice) catch &.{};
-    defer parent.mailbox_cond.broadcast(parent.io);
-    if (cr.parent_branch_generation != parent.getBranchGeneration()) return;
-    appendPendingCompletion(pl0, &parent.pending_completions, .{
-        .child_session_id = lin.session_id,
-        .child_generation = child_gen,
-        .child_turn_id = turn_id,
-        .parent_branch_generation = cr.parent_branch_generation,
-        .host_op_id = cr.host_op_id,
-        .role = lin.role,
-        .status = status,
-        .err_msg = err_msg,
-        .report_json = report_inline_json,
-        .report_ref = report_ref,
-        .steps = steps,
-        .tokens = tokens,
-        .elapsed_ms = elapsed_ms,
-    }) catch {};
 
     emitSubagentEvent(parent, .{
         .kind = .subagent_completed,
         .child_session_id = lin.session_id,
         .parent_session_id = lin.parent_session_id,
-        .role = cr.role,
-        .objective = cr.objective,
-        .status = sub_status,
+        .role = role_copy,
+        .objective = obj_copy,
+        .status = agg_status,
+        .isolation = child_iso,
         .summary = sum_slice,
         .elapsed_ms = elapsed_ms,
         .steps = steps,
         .tokens = tokens,
-        .call_id = cr.call_id,
-        .background = cr.background,
+        .call_id = call_id_copy,
+        .background = is_bg,
+        .branch_generation = parent_bg,
     }) catch {};
+}
+
+fn runGitWorktreeCmd(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    env_map: ?*const std.process.Environ.Map,
+    cwd_path: []const u8,
+    argv: []const []const u8,
+) !struct { ok: bool, stdout: []u8 } {
+    const res = try std.process.run(alloc, io, .{
+        .argv = argv,
+        .cwd = .{ .path = cwd_path },
+        .environ_map = env_map,
+        .stdout_limit = .limited(64 * 1024),
+        .stderr_limit = .limited(16 * 1024),
+    });
+    defer alloc.free(res.stderr);
+    const ok = switch (res.term) {
+        .exited => |code| code == 0,
+        else => false,
+    };
+    return .{ .ok = ok, .stdout = res.stdout };
+}
+
+fn prepareWorktreeForSpawnOpts(
+    self: *Session,
+    alloc: std.mem.Allocator,
+    opts: SessionSpawnOpts,
+) !?Session.WorktreeAllocation {
+    if (opts.isolated_cwd) |ic| {
+        if (ic.len > 0) return null;
+    }
+    const role_name: []const u8 = if (opts.role) |r| (if (r.len > 0) r else "explore") else "explore";
+    const role_def = self.ext.findAgentDef(role_name) orelse return null;
+    if (role_def.isolation != .worktree) return null;
+    return prepareWorktreeIsolation(
+        self.io,
+        alloc,
+        self.cfg.host_env,
+        self.effectiveCwd(),
+        resolveParentSessionsDir(self),
+        role_def.name,
+    );
+}
+
+/// Provisions a detached Git worktree outside the parent working tree when `parent_cwd` is a Git repo with a valid `HEAD`.
+/// Returns `null` if `parent_cwd` is not a Git repository or lacks a `HEAD` commit.
+/// All input slices are `borrowed_in_cb`; returned `WorktreeAllocation` is `owned_transfer` (freed via `deinit(alloc)`).
+fn prepareWorktreeIsolation(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    env_map: ?*const std.process.Environ.Map,
+    parent_cwd: []const u8,
+    sessions_dir_opt: ?[]const u8,
+    role_hint: []const u8,
+) !?Session.WorktreeAllocation {
+    const top_res = runGitWorktreeCmd(io, alloc, env_map, parent_cwd, &.{ "git", "rev-parse", "--show-toplevel" }) catch return null;
+    defer alloc.free(top_res.stdout);
+    if (!top_res.ok) return null;
+    const raw_root = std.mem.trim(u8, top_res.stdout, " \t\r\n");
+    if (raw_root.len == 0) return null;
+    const repo_root = try alloc.dupe(u8, raw_root);
+    errdefer alloc.free(repo_root);
+
+    const head_res = runGitWorktreeCmd(io, alloc, env_map, repo_root, &.{ "git", "rev-parse", "--verify", "HEAD" }) catch return null;
+    defer alloc.free(head_res.stdout);
+    if (!head_res.ok) return null;
+
+    var rand_bytes: [4]u8 = undefined;
+    io.random(&rand_bytes);
+    const rand_val = std.mem.readInt(u32, &rand_bytes, .big);
+
+    var safe_role: [24]u8 = undefined;
+    var sr_len: usize = 0;
+    for (role_hint) |c| {
+        if (sr_len >= safe_role.len) break;
+        if (std.ascii.isAlphanumeric(c) or c == '_' or c == '-') {
+            safe_role[sr_len] = c;
+            sr_len += 1;
+        }
+    }
+    const role_slug = if (sr_len > 0) safe_role[0..sr_len] else "agent";
+    const wt_id = try alloc.print("wt-{s}-{x:0>8}", .{ role_slug, rand_val });
+    errdefer alloc.free(wt_id);
+
+    const wt_parent = if (sessions_dir_opt) |sdir| blk: {
+        if (sdir.len > 0) break :blk try alloc.print("{s}/worktrees", .{std.mem.trimEnd(u8, sdir, "/\\")});
+        const repo_parent = std.fs.path.dirname(repo_root) orelse ".";
+        break :blk try alloc.print("{s}/.zbit-worktrees", .{repo_parent});
+    } else blk: {
+        const repo_parent = std.fs.path.dirname(repo_root) orelse ".";
+        break :blk try alloc.print("{s}/.zbit-worktrees", .{repo_parent});
+    };
+    defer alloc.free(wt_parent);
+
+    try std.Io.Dir.cwd().createDirPath(io, wt_parent);
+    const wt_path = try alloc.print("{s}/{s}", .{ wt_parent, wt_id });
+    errdefer alloc.free(wt_path);
+
+    const add_res = try runGitWorktreeCmd(io, alloc, env_map, repo_root, &.{ "git", "worktree", "add", "--detach", wt_path, "HEAD" });
+    defer alloc.free(add_res.stdout);
+    if (!add_res.ok) return error.WorktreePrepareFailed;
+
+    const abs_wt = if (std.Io.Dir.cwd().realPathFileAlloc(io, wt_path, alloc)) |real_z| blk: {
+        defer alloc.free(real_z);
+        break :blk try alloc.dupe(u8, real_z);
+    } else |_| try alloc.dupe(u8, wt_path);
+    alloc.free(wt_path);
+
+    return .{
+        .worktree_id = wt_id,
+        .worktree_path = abs_wt,
+        .repo_root = repo_root,
+    };
+}
+
+/// Fail-safe cleanup for an isolated Git worktree.
+/// When `force == false`, verifies (1) `git status --porcelain` is clean, (2) detached `HEAD` has no unintegrated child commits
+/// (`git merge-base --is-ancestor <wt_head> HEAD`), and (3) `git worktree remove` itself succeeds (never deleting locked/dirty dirs).
+/// All slices are `borrowed_in_cb`.
+fn cleanupWorktreeIsolation(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    env_map: ?*const std.process.Environ.Map,
+    repo_root: []const u8,
+    worktree_path: []const u8,
+    force: bool,
+) bool {
+    if (repo_root.len == 0 or worktree_path.len == 0) return false;
+    std.Io.Dir.cwd().access(io, worktree_path, .{}) catch return true;
+    if (!force) {
+        const st_res = runGitWorktreeCmd(io, alloc, env_map, worktree_path, &.{ "git", "status", "--porcelain" }) catch return false;
+        defer alloc.free(st_res.stdout);
+        if (!st_res.ok) return false;
+        if (std.mem.trim(u8, st_res.stdout, " \t\r\n").len > 0) {
+            return false;
+        }
+
+        const wt_head_res = runGitWorktreeCmd(io, alloc, env_map, worktree_path, &.{ "git", "rev-parse", "--verify", "HEAD" }) catch return false;
+        defer alloc.free(wt_head_res.stdout);
+        if (!wt_head_res.ok) return false;
+        const wt_head = std.mem.trim(u8, wt_head_res.stdout, " \t\r\n");
+        if (wt_head.len == 0) return false;
+
+        const anc_res = runGitWorktreeCmd(io, alloc, env_map, repo_root, &.{ "git", "merge-base", "--is-ancestor", wt_head, "HEAD" }) catch return false;
+        defer alloc.free(anc_res.stdout);
+        if (!anc_res.ok) return false;
+    }
+    const rm_res = if (force)
+        runGitWorktreeCmd(io, alloc, env_map, repo_root, &.{ "git", "worktree", "remove", "--force", worktree_path }) catch null
+    else
+        runGitWorktreeCmd(io, alloc, env_map, repo_root, &.{ "git", "worktree", "remove", worktree_path }) catch null;
+    const rm_ok = if (rm_res) |rr| blk: {
+        alloc.free(rr.stdout);
+        break :blk rr.ok;
+    } else false;
+
+    if (!force and !rm_ok) {
+        return false;
+    }
+    if (runGitWorktreeCmd(io, alloc, env_map, repo_root, &.{ "git", "worktree", "prune" }) catch null) |pr| {
+        alloc.free(pr.stdout);
+    }
+    if (force) {
+        if (std.Io.Dir.cwd().access(io, worktree_path, .{})) |_| {
+            std.Io.Dir.cwd().deleteTree(io, worktree_path) catch {};
+        } else |_| {}
+    }
+    return rm_ok or force;
 }
 
 fn appendPendingCompletion(
@@ -12126,12 +12962,14 @@ const EmitSubagentEventArgs = struct {
     role: []const u8,
     objective: []const u8,
     status: SubagentStatus,
+    isolation: ext_mod.AgentIsolation = .shared_readonly,
     summary: []const u8 = "",
     elapsed_ms: u64 = 0,
     steps: u32 = 0,
     tokens: u64 = 0,
     call_id: []const u8 = "",
     background: bool = false,
+    branch_generation: u32 = 0,
 };
 
 fn emitSubagentEvent(self: *Session, args: EmitSubagentEventArgs) !void {
@@ -12152,9 +12990,96 @@ fn emitSubagentEvent(self: *Session, args: EmitSubagentEventArgs) !void {
     };
     errdefer ev.deinit(l0);
 
-    try self.mutex.lock(self.io);
-    defer self.mutex.unlock(self.io);
-    try self.subagent_events.append(l0, ev);
+    {
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+        try self.subagent_events.append(l0, ev);
+    }
+
+    var root = self;
+    while (root.parent_session) |p| root = p;
+    const lc: SubagentLifecyclePayload = .{
+        .child_session_id = args.child_session_id,
+        .parent_session_id = args.parent_session_id,
+        .role = args.role,
+        .objective = args.objective,
+        .status = args.status,
+        .isolation = args.isolation,
+        .summary = args.summary,
+        .elapsed_ms = args.elapsed_ms,
+        .steps = args.steps,
+        .tokens = args.tokens,
+        .call_id = args.call_id,
+        .background = args.background,
+    };
+    const payload: EventPayload = switch (args.kind) {
+        .subagent_started => .{ .subagent_started = lc },
+        .subagent_updated => .{ .subagent_updated = lc },
+        .subagent_completed => .{ .subagent_completed = lc },
+    };
+    pushTreeEventToRoot(root, args.branch_generation, args.child_session_id, args.parent_session_id, args.role, payload);
+}
+
+fn updateParentChildStatusAndEmit(child: *Session, new_status: SubagentStatus) void {
+    const parent = child.parent_session orelse return;
+    const lin = child.lineage orelse return;
+    const pl0 = parent.allocs.l0;
+
+    var role_copy: []u8 = &.{};
+    var obj_copy: []u8 = &.{};
+    var call_id_copy: []u8 = &.{};
+    var sum_copy: []u8 = &.{};
+    var iso: ext_mod.AgentIsolation = .shared_readonly;
+    var is_bg = false;
+    var steps: u32 = 0;
+    var tokens: u64 = 0;
+    var pgen: u32 = lin.parent_branch_generation;
+    var found = false;
+
+    {
+        parent.mailbox_mutex.lockUncancelable(parent.io);
+        defer parent.mailbox_mutex.unlock(parent.io);
+        for (parent.children.items) |*cr| {
+            if (std.mem.eql(u8, cr.child_session_id, lin.session_id)) {
+                if (cr.status == .running or cr.status == .waiting) {
+                    cr.status = new_status;
+                    found = true;
+                    iso = cr.isolation;
+                    is_bg = cr.background;
+                    steps = cr.steps;
+                    tokens = cr.tokens;
+                    pgen = cr.parent_branch_generation;
+                    role_copy = pl0.dupe(u8, cr.role) catch &.{};
+                    obj_copy = pl0.dupe(u8, cr.objective) catch &.{};
+                    call_id_copy = if (cr.call_id.len > 0) pl0.dupe(u8, cr.call_id) catch &.{} else &.{};
+                    sum_copy = if (cr.summary.len > 0) pl0.dupe(u8, cr.summary) catch &.{} else &.{};
+                }
+                break;
+            }
+        }
+    }
+    defer {
+        if (role_copy.len > 0) pl0.free(role_copy);
+        if (obj_copy.len > 0) pl0.free(obj_copy);
+        if (call_id_copy.len > 0) pl0.free(call_id_copy);
+        if (sum_copy.len > 0) pl0.free(sum_copy);
+    }
+    if (!found) return;
+    emitSubagentEvent(parent, .{
+        .kind = .subagent_updated,
+        .child_session_id = lin.session_id,
+        .parent_session_id = lin.parent_session_id,
+        .role = if (role_copy.len > 0) role_copy else lin.role,
+        .objective = obj_copy,
+        .status = new_status,
+        .isolation = iso,
+        .summary = sum_copy,
+        .steps = steps,
+        .tokens = tokens,
+        .call_id = call_id_copy,
+        .background = is_bg,
+        .branch_generation = pgen,
+    }) catch {};
 }
 
 fn parseTaskToolOpts(self: *Session, alloc: std.mem.Allocator, args_json: []const u8) !SessionSpawnOpts {
@@ -13357,6 +14282,933 @@ fn recordLiveUnknownCall(self: *Session, turn_id: u64, step_idx: u32, call_id: [
             .call_id = try l0.dupe(u8, call_id),
         });
     }
+    if (self.lineage) |lin| {
+        if (self.parent_session) |parent| {
+            const pl0 = parent.allocs.l0;
+            parent.mailbox_mutex.lockUncancelable(parent.io);
+            defer parent.mailbox_mutex.unlock(parent.io);
+            var shared_ws = true;
+            for (parent.children.items) |*cr| {
+                if (std.mem.eql(u8, cr.child_session_id, lin.session_id)) {
+                    shared_ws = (cr.isolation != .worktree);
+                    cr.status = .needs_reconciliation;
+                    break;
+                }
+            }
+            if (shared_ws) {
+                var already = false;
+                for (parent.child_workspace_unknown_calls.items) |wu| {
+                    if (std.mem.eql(u8, wu.child_session_id, lin.session_id) and std.mem.eql(u8, wu.call_id, call_id)) {
+                        already = true;
+                        break;
+                    }
+                }
+                if (!already) {
+                    const cid_d = try pl0.dupe(u8, lin.session_id);
+                    errdefer pl0.free(cid_d);
+                    const call_d = try pl0.dupe(u8, call_id);
+                    errdefer pl0.free(call_d);
+                    const wp_d: []u8 = if (self.active_wal_path.len > 0) try pl0.dupe(u8, self.active_wal_path) else &.{};
+                    errdefer if (wp_d.len > 0) pl0.free(wp_d);
+                    try parent.child_workspace_unknown_calls.append(pl0, .{
+                        .child_session_id = cid_d,
+                        .call_id = call_d,
+                        .wal_path = wp_d,
+                        .branch_generation = self.branch_generation,
+                        .turn_id = turn_id,
+                        .step_idx = step_idx,
+                    });
+                    parent.child_workspace_unknown_count.store(parent.child_workspace_unknown_calls.items.len, .release);
+                }
+            }
+        }
+    }
+}
+
+fn formatRecoveryNotStartedPayload(
+    alloc: std.mem.Allocator,
+    host_op_id: [32]u8,
+    child_id: []const u8,
+) ![]u8 {
+    var cw: std.Io.Writer.Allocating = .init(alloc);
+    defer cw.deinit();
+    try cw.writer.writeAll("{\"child_session_id\":");
+    try std.json.Stringify.encodeJsonString(child_id, .{}, &cw.writer);
+    try cw.writer.writeAll(",\"status\":\"not_started\",\"interrupted\":true,\"message\":\"Subagent did not start before crash (not_started).\"}");
+
+    var w: std.Io.Writer.Allocating = .init(alloc);
+    errdefer w.deinit();
+    try w.writer.print("{{\"read_only\":false,\"name\":\"task\",\"host_op_id\":\"{s}\",\"child_id\":", .{host_op_id[0..]});
+    try std.json.Stringify.encodeJsonString(child_id, .{}, &w.writer);
+    try w.writer.writeAll(",\"status\":\"not_started\",\"interrupted\":true,\"is_error\":true,\"content\":");
+    try std.json.Stringify.encodeJsonString(cw.written(), .{}, &w.writer);
+    try w.writer.writeByte('}');
+    return w.toOwnedSlice();
+}
+
+fn appendInterruptedTurnEndToChildWal(
+    io: std.Io,
+    l0: std.mem.Allocator,
+    child_wal_path: []const u8,
+    turn_id: u64,
+    step_idx: u32,
+) !void {
+    const lock_path = try l0.print("{s}.lock", .{child_wal_path});
+    defer l0.free(lock_path);
+    var fg = try store.FlockGuard.acquire(io, lock_path);
+    defer fg.release();
+
+    const reader = store.WalReader.init(child_wal_path);
+    var c_replay = try reader.replayVerified(io, l0, .{ .repair_torn_tail = true });
+    defer c_replay.deinit(l0);
+    if (c_replay.health == .halted_corrupt) return error.WalCorrupt;
+
+    var cw = try store.WalWriter.open(io, child_wal_path);
+    defer cw.deinit(io);
+    cw.next_seq = c_replay.summary.last_seq + 1;
+
+    const payload = try makeTurnEndPayload(l0, .interrupted, "crash_recovery_safe_boundary");
+    defer l0.free(payload);
+    _ = try cw.appendBatchFsync(io, l0, &.{.{
+        .schema_ver = 2,
+        .seq = 0,
+        .branch_generation = c_replay.summary.branch_generation,
+        .kind = .turn_end,
+        .turn_id = turn_id,
+        .step_idx = step_idx,
+        .attempt_id = 0,
+        .call_id = "",
+        .payload_json = payload,
+    }});
+}
+
+fn recoveryStatusToSubagentStatus(st: store.ChildRecoveryStatus) SubagentStatus {
+    return switch (st) {
+        .not_started => .interrupted,
+        .completed => .completed,
+        .interrupted => .interrupted,
+        .failed => .failed,
+        .needs_reconciliation => .needs_reconciliation,
+    };
+}
+
+fn recoveryStatusToTurnEndStatus(st: store.ChildRecoveryStatus) TurnEndStatus {
+    return switch (st) {
+        .completed => .completed,
+        .failed => .failed,
+        .not_started, .interrupted, .needs_reconciliation => .interrupted,
+    };
+}
+
+fn appendParentBackfillRecordsToWal(
+    io: std.Io,
+    l0: std.mem.Allocator,
+    wal: *store.WalWriter,
+    cr: *const store.ChildWalRecoveryReport,
+) !bool {
+    if (cr.needs_parent_not_started_backfill) {
+        const payload = try formatRecoveryNotStartedPayload(l0, cr.host_op_id, cr.child_id);
+        defer l0.free(payload);
+        _ = try wal.appendBatchFsync(io, l0, &.{.{
+            .schema_ver = 2,
+            .seq = 0,
+            .branch_generation = cr.parent_branch_generation,
+            .kind = .tool_committed,
+            .turn_id = cr.parent_turn_id,
+            .step_idx = cr.parent_step_idx,
+            .attempt_id = 0,
+            .call_id = cr.call_id,
+            .payload_json = payload,
+        }});
+        return true;
+    }
+    if (!cr.needs_parent_commit_backfill) return false;
+
+    const te_status = recoveryStatusToTurnEndStatus(cr.child_status);
+    const err_msg_slice: []u8 = if (cr.child_status == .needs_reconciliation)
+        try l0.dupe(u8, "needs_reconciliation")
+    else if (cr.child_status == .interrupted)
+        try l0.dupe(u8, "crash_recovery_safe_boundary")
+    else
+        &.{};
+    defer if (err_msg_slice.len > 0) l0.free(err_msg_slice);
+    const fallback_report_json: []u8 = if (cr.verified_report_json.len == 0)
+        try l0.dupe(u8, "{}")
+    else
+        &.{};
+    defer if (fallback_report_json.len > 0) l0.free(fallback_report_json);
+    var tmp_comp: ChildCompletion = .{
+        .child_session_id = cr.child_id,
+        .child_generation = cr.child_generation,
+        .child_turn_id = cr.child_turn_id,
+        .parent_branch_generation = cr.parent_branch_generation,
+        .host_op_id = cr.host_op_id,
+        .role = cr.role,
+        .status = te_status,
+        .err_msg = err_msg_slice,
+        .report_json = if (cr.verified_report_json.len > 0) cr.verified_report_json else fallback_report_json,
+        .report_ref = cr.verified_report_ref orelse .{},
+        .steps = cr.child_steps,
+        .tokens = 0,
+        .elapsed_ms = 0,
+        .consumed = false,
+    };
+
+    const rep_payload = try makeSubagentReportWalPayload(l0, &tmp_comp);
+    defer l0.free(rep_payload);
+
+    if (cr.parent_is_background_receipt) {
+        _ = try wal.appendBatchFsync(io, l0, &.{.{
+            .schema_ver = 2,
+            .seq = 0,
+            .branch_generation = cr.parent_branch_generation,
+            .kind = .subagent_report,
+            .turn_id = cr.parent_turn_id,
+            .step_idx = cr.parent_step_idx,
+            .attempt_id = 0,
+            .call_id = cr.call_id,
+            .payload_json = rep_payload,
+        }});
+        return true;
+    }
+
+    const out_txt: []u8 = if (cr.child_status == .needs_reconciliation)
+        try l0.print("{{\"child_session_id\":\"{s}\",\"status\":\"needs_reconciliation\",\"message\":\"Child crashed with unresolved outcome_unknown tool call(s); workspace write fence active until reconciled.\"}}", .{cr.child_id})
+    else if (cr.verified_report_json.len > 0)
+        try formatTaskForegroundOutput(l0, &tmp_comp)
+    else
+        try l0.print("{{\"child_session_id\":\"{s}\",\"status\":\"interrupted\",\"steps_preserved\":{d},\"message\":\"Child stopped at safe step boundary before crash; completed steps preserved.\"}}", .{ cr.child_id, cr.child_steps });
+    defer l0.free(out_txt);
+
+    const is_err = (cr.child_status != .completed);
+    const tc_payload = try makeTaskCommittedPayload(
+        l0,
+        cr.host_op_id,
+        cr.child_id,
+        if (cr.verified_report_ref) |*rr| rr else null,
+        false,
+        is_err,
+        out_txt,
+    );
+    defer l0.free(tc_payload);
+
+    _ = try wal.appendBatchFsync(io, l0, &.{
+        .{
+            .schema_ver = 2,
+            .seq = 0,
+            .branch_generation = cr.parent_branch_generation,
+            .kind = .tool_committed,
+            .turn_id = cr.parent_turn_id,
+            .step_idx = cr.parent_step_idx,
+            .attempt_id = 0,
+            .call_id = cr.call_id,
+            .payload_json = tc_payload,
+        },
+        .{
+            .schema_ver = 2,
+            .seq = 0,
+            .branch_generation = cr.parent_branch_generation,
+            .kind = .subagent_report,
+            .turn_id = cr.parent_turn_id,
+            .step_idx = cr.parent_step_idx,
+            .attempt_id = 0,
+            .call_id = cr.call_id,
+            .payload_json = rep_payload,
+        },
+    });
+    return true;
+}
+
+fn repairDescendantTreeBackfills(
+    io: std.Io,
+    l0: std.mem.Allocator,
+    parent_wal_path: []const u8,
+    nested_children: []const store.ChildWalRecoveryReport,
+) !void {
+    if (nested_children.len == 0) return;
+
+    var needs_parent_write = false;
+    for (nested_children) |*nc| {
+        if (nc.nested_children.len > 0) {
+            try repairDescendantTreeBackfills(io, l0, nc.child_wal_path, nc.nested_children);
+        }
+        if (nc.needs_child_interrupted_turn_end) {
+            appendInterruptedTurnEndToChildWal(io, l0, nc.child_wal_path, nc.child_turn_id, nc.child_steps) catch {};
+        }
+        if (nc.needs_parent_not_started_backfill or nc.needs_parent_commit_backfill) {
+            needs_parent_write = true;
+        }
+    }
+    if (!needs_parent_write or parent_wal_path.len == 0) return;
+
+    const lock_path = try l0.print("{s}.lock", .{parent_wal_path});
+    defer l0.free(lock_path);
+    var fg = try store.FlockGuard.acquire(io, lock_path);
+    defer fg.release();
+
+    const reader = store.WalReader.init(parent_wal_path);
+    var p_replay = try reader.replayVerified(io, l0, .{ .repair_torn_tail = true });
+    defer p_replay.deinit(l0);
+    if (p_replay.health == .halted_corrupt) return error.WalCorrupt;
+
+    var pw = try store.WalWriter.open(io, parent_wal_path);
+    defer pw.deinit(io);
+    pw.next_seq = p_replay.summary.last_seq + 1;
+    for (nested_children) |*nc| {
+        _ = try appendParentBackfillRecordsToWal(io, l0, &pw, nc);
+    }
+}
+
+fn appendWorkspaceUnknownCallsRecursive(
+    self: *Session,
+    children: []const store.ChildWalRecoveryReport,
+) !void {
+    const l0 = self.allocs.l0;
+    for (children) |cr| {
+        if (cr.shared_workspace_fence) {
+            for (cr.child_unknown_meta) |um| {
+                var dup = false;
+                for (self.child_workspace_unknown_calls.items) |wu| {
+                    if (std.mem.eql(u8, wu.child_session_id, cr.child_id) and std.mem.eql(u8, wu.call_id, um.call_id)) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    const w_cid = try l0.dupe(u8, cr.child_id);
+                    errdefer l0.free(w_cid);
+                    const w_call = try l0.dupe(u8, um.call_id);
+                    errdefer l0.free(w_call);
+                    const w_path = try l0.dupe(u8, cr.child_wal_path);
+                    errdefer l0.free(w_path);
+                    try self.child_workspace_unknown_calls.append(l0, .{
+                        .child_session_id = w_cid,
+                        .call_id = w_call,
+                        .wal_path = w_path,
+                        .branch_generation = um.branch_generation,
+                        .turn_id = um.turn_id,
+                        .step_idx = um.step_idx,
+                    });
+                    self.child_workspace_unknown_count.store(self.child_workspace_unknown_calls.items.len, .release);
+                }
+            }
+        }
+        if (cr.nested_children.len > 0) {
+            try appendWorkspaceUnknownCallsRecursive(self, cr.nested_children);
+        }
+    }
+}
+
+fn applySessionTreeJointRecoveryFromTree(
+    self: *Session,
+    wal_path: []const u8,
+    tree: *const store.SessionTreeVerifiedReplay,
+    already_hydrated: bool,
+) !void {
+    const l0 = self.allocs.l0;
+    if (tree.parent.health == .halted_corrupt) return error.WalCorrupt;
+
+    if (self.wal) |*w| {
+        if (tree.parent.summary.last_seq + 1 > w.next_seq) {
+            w.next_seq = tree.parent.summary.last_seq + 1;
+        }
+    }
+
+    var any_child_repair = false;
+    for (tree.children) |*cr| {
+        if (cr.nested_children.len > 0) {
+            repairDescendantTreeBackfills(self.io, l0, cr.child_wal_path, cr.nested_children) catch {};
+            any_child_repair = true;
+        }
+        if (cr.needs_child_interrupted_turn_end) {
+            if (appendInterruptedTurnEndToChildWal(self.io, l0, cr.child_wal_path, cr.child_turn_id, cr.child_steps)) |_| {
+                any_child_repair = true;
+            } else |_| {}
+        }
+    }
+
+    var after_child_tree_opt: ?store.SessionTreeVerifiedReplay = if (any_child_repair)
+        try store.WalReader.init(wal_path).replaySessionTreeVerified(self.io, l0, activeBlobs(self), .{ .repair_torn_tail = false })
+    else
+        null;
+    defer if (after_child_tree_opt) |*ct| ct.deinit(l0);
+    const pre_parent_tree: *const store.SessionTreeVerifiedReplay = if (after_child_tree_opt) |*ct| ct else tree;
+
+    var any_parent_backfill = false;
+    if (self.wal) |*w| {
+        for (pre_parent_tree.children) |*cr| {
+            if (try appendParentBackfillRecordsToWal(self.io, l0, w, cr)) {
+                any_parent_backfill = true;
+            }
+        }
+    }
+
+    var reloaded_tree_opt: ?store.SessionTreeVerifiedReplay = if (any_parent_backfill)
+        try store.WalReader.init(wal_path).replaySessionTreeVerified(self.io, l0, activeBlobs(self), .{ .repair_torn_tail = false })
+    else
+        null;
+    defer if (reloaded_tree_opt) |*rt| rt.deinit(l0);
+
+    const active_tree: *const store.SessionTreeVerifiedReplay = if (reloaded_tree_opt) |*rt| rt else pre_parent_tree;
+    if (active_tree.parent.health == .halted_corrupt) return error.WalCorrupt;
+
+    if (any_parent_backfill or !already_hydrated) {
+        var staged = try stageWalHydrationFromRecords(self, active_tree.parent.records, active_tree.parent.unknown_meta);
+        errdefer staged.deinit(l0);
+
+        if (self.wal) |*w| {
+            if (staged.last_seq + 1 > w.next_seq) {
+                w.next_seq = staged.last_seq + 1;
+            }
+        }
+        commitStagedWalHydration(self, &staged, true);
+    }
+
+    self.mailbox_mutex.lockUncancelable(self.io);
+    defer self.mailbox_mutex.unlock(self.io);
+    const parent_sid = self.sessionId();
+    const active_parent_gen = active_tree.parent.summary.branch_generation;
+    const empty_ref: store.OwnedPayloadRef = .{};
+
+    for (active_tree.children) |cr| {
+        const sub_st = recoveryStatusToSubagentStatus(cr.child_status);
+        const iso: ext_mod.AgentIsolation = if (std.mem.eql(u8, cr.isolation, "worktree")) .worktree else .shared_readonly;
+        const sum_src: []const u8 = if (cr.verified_report_json.len > 0)
+            clampUtf8Bytes(cr.verified_report_json, 512)
+        else if (cr.child_status == .not_started)
+            "not_started"
+        else if (cr.child_status == .needs_reconciliation)
+            "needs_reconciliation"
+        else if (cr.child_status == .interrupted)
+            "interrupted"
+        else
+            "";
+
+        var existing: ?*ChildRecord = null;
+        for (self.children.items) |*cur| {
+            if (std.mem.eql(u8, cur.child_session_id, cr.child_id)) {
+                existing = cur;
+                break;
+            }
+        }
+        if (existing) |cur| {
+            cur.status = sub_st;
+            cur.steps = @max(cur.steps, cr.child_steps);
+            if (sum_src.len > 0) {
+                if (cur.summary.len > 0) l0.free(cur.summary);
+                cur.summary = l0.dupe(u8, sum_src) catch &.{};
+            }
+        } else {
+            const cid_d = try l0.dupe(u8, cr.child_id);
+            errdefer l0.free(cid_d);
+            const pid_d = try l0.dupe(u8, parent_sid);
+            errdefer l0.free(pid_d);
+            const role_d = try l0.dupe(u8, if (cr.role.len > 0) cr.role else "explore");
+            errdefer l0.free(role_d);
+            const obj_d = try l0.dupe(u8, cr.objective);
+            errdefer l0.free(obj_d);
+            const call_d: []u8 = if (cr.call_id.len > 0) try l0.dupe(u8, cr.call_id) else &.{};
+            errdefer if (call_d.len > 0) l0.free(call_d);
+            const wp_d: []u8 = if (cr.child_wal_path.len > 0) try l0.dupe(u8, cr.child_wal_path) else &.{};
+            errdefer if (wp_d.len > 0) l0.free(wp_d);
+            const sum_d: []u8 = if (sum_src.len > 0) try l0.dupe(u8, sum_src) else &.{};
+            errdefer if (sum_d.len > 0) l0.free(sum_d);
+
+            try self.children.append(l0, .{
+                .child_session_id = cid_d,
+                .parent_session_id = pid_d,
+                .role = role_d,
+                .objective = obj_d,
+                .call_id = call_d,
+                .host_op_id = cr.host_op_id,
+                .wal_path = wp_d,
+                .isolation = iso,
+                .background = cr.parent_is_background_receipt,
+                .parent_branch_generation = cr.parent_branch_generation,
+                .status = sub_st,
+                .steps = cr.child_steps,
+                .summary = sum_d,
+                .session = null,
+            });
+        }
+
+        if ((cr.parent_is_background_receipt or cr.parent_has_committed) and cr.parent_branch_generation == active_parent_gen) {
+            for (cr.unconsumed_bg_completions) |bg| {
+                const dedup_key = l0.print("{s}:{d}:{d}", .{ cr.child_id, bg.child_generation, bg.child_turn_id }) catch null;
+                var skip_dup = false;
+                if (dedup_key) |dk| {
+                    if (self.seen_completion_keys.contains(dk)) {
+                        skip_dup = true;
+                        l0.free(dk);
+                    } else {
+                        self.seen_completion_keys.put(l0, dk, {}) catch l0.free(dk);
+                    }
+                }
+                if (!skip_dup) {
+                    const rec_err: []const u8 = if (bg.child_status == .needs_reconciliation)
+                        "needs_reconciliation"
+                    else if (bg.child_status == .not_started)
+                        "not_started"
+                    else if (bg.child_status == .interrupted)
+                        "crash_recovery_safe_boundary"
+                    else
+                        "";
+                    appendPendingCompletion(l0, &self.pending_completions, .{
+                        .child_session_id = cr.child_id,
+                        .child_generation = bg.child_generation,
+                        .child_turn_id = bg.child_turn_id,
+                        .parent_branch_generation = cr.parent_branch_generation,
+                        .host_op_id = cr.host_op_id,
+                        .role = if (cr.role.len > 0) cr.role else "explore",
+                        .status = recoveryStatusToTurnEndStatus(bg.child_status),
+                        .err_msg = rec_err,
+                        .report_json = if (bg.verified_report_json.len > 0) bg.verified_report_json else "{}",
+                        .report_ref = if (bg.verified_report_ref) |*rr| rr else &empty_ref,
+                        .steps = bg.child_steps,
+                        .tokens = 0,
+                        .elapsed_ms = 0,
+                    }) catch {};
+                    self.mailbox_cond.broadcast(self.io);
+                }
+            }
+        }
+    }
+    try appendWorkspaceUnknownCallsRecursive(self, active_tree.children);
+}
+
+fn findChildWalPathInTree(children: []const store.ChildWalRecoveryReport, csid: []const u8) ?[]const u8 {
+    for (children) |cr| {
+        if (std.mem.eql(u8, cr.child_id, csid) and cr.child_wal_path.len > 0) return cr.child_wal_path;
+        if (cr.nested_children.len > 0) {
+            if (findChildWalPathInTree(cr.nested_children, csid)) |wp| return wp;
+        }
+    }
+    return null;
+}
+
+fn reconcileChildUnknownCallImpl(
+    self: *Session,
+    child_session_id_opt: ?[]const u8,
+    call_id: []const u8,
+    resolution_note: []const u8,
+) anyerror!bool {
+    const l0 = self.allocs.l0;
+
+    var match_idx: ?usize = null;
+    var match_cid: []u8 = &.{};
+    var match_wal: []u8 = &.{};
+    var match_bg: u32 = 0;
+    var match_turn: u64 = 1;
+    var match_step: u32 = 0;
+
+    {
+        self.mailbox_mutex.lockUncancelable(self.io);
+        defer self.mailbox_mutex.unlock(self.io);
+        for (self.child_workspace_unknown_calls.items, 0..) |wu, idx| {
+            if (child_session_id_opt) |csid| {
+                if (csid.len > 0 and !std.mem.eql(u8, wu.child_session_id, csid)) continue;
+            }
+            if (std.mem.eql(u8, wu.call_id, call_id)) {
+                match_idx = idx;
+                match_cid = try l0.dupe(u8, wu.child_session_id);
+                errdefer l0.free(match_cid);
+                match_wal = try l0.dupe(u8, wu.wal_path);
+                match_bg = wu.branch_generation;
+                match_turn = wu.turn_id;
+                match_step = wu.step_idx;
+                break;
+            }
+        }
+    }
+    defer {
+        if (match_cid.len > 0) l0.free(match_cid);
+        if (match_wal.len > 0) l0.free(match_wal);
+    }
+
+    if (match_idx == null) {
+        if (child_session_id_opt) |csid| {
+            if (csid.len > 0) {
+                if (!isSafeSessionIdBasename(csid)) return false;
+                if (self.acquireTreeSessionLease(csid)) |entry| {
+                    var live_ok = false;
+                    var child_still_has = true;
+                    {
+                        defer self.releaseTreeSessionLease(entry);
+                        live_ok = try entry.session.reconcileUnknownCall(call_id, resolution_note);
+                        child_still_has = entry.session.hasUnknownCalls();
+                    }
+                    if (!live_ok) return false;
+                    if (!child_still_has) {
+                        var emit_live_upd: ?struct {
+                            pid: []u8,
+                            role: []u8,
+                            obj: []u8,
+                            call_id: []u8,
+                            iso: ext_mod.AgentIsolation,
+                            bg: bool,
+                            steps: u32,
+                            tokens: u64,
+                            bgen: u32,
+                        } = null;
+                        defer if (emit_live_upd) |eu| {
+                            if (eu.pid.len > 0) l0.free(eu.pid);
+                            if (eu.role.len > 0) l0.free(eu.role);
+                            if (eu.obj.len > 0) l0.free(eu.obj);
+                            if (eu.call_id.len > 0) l0.free(eu.call_id);
+                        };
+                        {
+                            self.mailbox_mutex.lockUncancelable(self.io);
+                            defer self.mailbox_mutex.unlock(self.io);
+                            for (self.children.items) |*cr| {
+                                if (std.mem.eql(u8, cr.child_session_id, csid) and cr.status == .needs_reconciliation) {
+                                    cr.status = .interrupted;
+                                    emit_live_upd = .{
+                                        .pid = l0.dupe(u8, cr.parent_session_id) catch &.{},
+                                        .role = l0.dupe(u8, cr.role) catch &.{},
+                                        .obj = l0.dupe(u8, cr.objective) catch &.{},
+                                        .call_id = if (cr.call_id.len > 0) l0.dupe(u8, cr.call_id) catch &.{} else &.{},
+                                        .iso = cr.isolation,
+                                        .bg = cr.background,
+                                        .steps = cr.steps,
+                                        .tokens = cr.tokens,
+                                        .bgen = cr.parent_branch_generation,
+                                    };
+                                    break;
+                                }
+                            }
+                        }
+                        if (emit_live_upd) |eu| {
+                            emitSubagentEvent(self, .{
+                                .kind = .subagent_updated,
+                                .child_session_id = csid,
+                                .parent_session_id = eu.pid,
+                                .role = eu.role,
+                                .objective = eu.obj,
+                                .status = .interrupted,
+                                .isolation = eu.iso,
+                                .summary = "reconciled",
+                                .steps = eu.steps,
+                                .tokens = eu.tokens,
+                                .call_id = eu.call_id,
+                                .background = eu.bg,
+                                .branch_generation = eu.bgen,
+                            }) catch {};
+                        }
+                    }
+                    return true;
+                }
+
+                // Recovered offline child or descendant (including worktree-isolated nodes not in child_workspace_unknown_calls)
+                self.mailbox_mutex.lockUncancelable(self.io);
+                for (self.children.items) |cr| {
+                    if (std.mem.eql(u8, cr.child_session_id, csid)) {
+                        match_cid = try l0.dupe(u8, csid);
+                        if (cr.wal_path.len > 0) {
+                            match_wal = try l0.dupe(u8, cr.wal_path);
+                        } else if (resolveParentSessionsDir(self)) |sdir| {
+                            match_wal = try store.formatChildWalPath(l0, sdir, csid);
+                        }
+                        break;
+                    }
+                }
+                self.mailbox_mutex.unlock(self.io);
+                if (match_wal.len == 0 and self.active_wal_path.len > 0) {
+                    const reader = store.WalReader.init(self.active_wal_path);
+                    if (reader.replaySessionTreeVerified(self.io, l0, activeBlobs(self), .{ .repair_torn_tail = false })) |tree_val| {
+                        var tree_owned = tree_val;
+                        defer tree_owned.deinit(l0);
+                        if (findChildWalPathInTree(tree_owned.children, csid)) |found_wal| {
+                            match_cid = try l0.dupe(u8, csid);
+                            match_wal = try l0.dupe(u8, found_wal);
+                        }
+                    } else |_| {}
+                }
+                if (match_wal.len == 0) return false;
+            } else {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+
+    // If child is live in SessionManager, reconcile via child session directly first; else append under child .wal.lock
+    var live_reconciled = false;
+    var offline_reconciled = false;
+    var offline_remaining_unknowns: usize = 0;
+    if (match_idx != null) {
+        if (self.acquireTreeSessionLease(match_cid)) |entry| {
+            defer self.releaseTreeSessionLease(entry);
+            live_reconciled = try entry.session.reconcileUnknownCall(call_id, resolution_note);
+        }
+    }
+    if (!live_reconciled and match_wal.len > 0) {
+        const lock_path = try l0.print("{s}.lock", .{match_wal});
+        defer l0.free(lock_path);
+        var fg = try store.FlockGuard.acquire(self.io, lock_path);
+        defer fg.release();
+
+        const reader = store.WalReader.init(match_wal);
+        var c_replay = try reader.replayVerified(self.io, l0, .{ .repair_torn_tail = true });
+        defer c_replay.deinit(l0);
+        if (c_replay.health == .halted_corrupt) return error.WalCorrupt;
+
+        var found_in_wal = (match_idx != null);
+        var eff_bg = match_bg;
+        var eff_turn = match_turn;
+        var eff_step = match_step;
+        for (c_replay.summary.unknown_calls) |uc| {
+            if (std.mem.eql(u8, uc, call_id)) {
+                found_in_wal = true;
+                break;
+            }
+        }
+        if (!found_in_wal) return false;
+
+        for (c_replay.unknown_meta) |um| {
+            if (std.mem.eql(u8, um.call_id, call_id)) {
+                eff_bg = um.branch_generation;
+                eff_turn = um.turn_id;
+                eff_step = um.step_idx;
+                break;
+            }
+        }
+        offline_remaining_unknowns = if (c_replay.summary.unknown_calls.len > 0) c_replay.summary.unknown_calls.len - 1 else 0;
+
+        var payload_w: std.Io.Writer.Allocating = .init(l0);
+        defer payload_w.deinit();
+        try payload_w.writer.writeAll("{\"reconciled\":true,\"note\":");
+        try std.json.Stringify.encodeJsonString(resolution_note, .{}, &payload_w.writer);
+        try payload_w.writer.writeByte('}');
+
+        var cw = try store.WalWriter.open(self.io, match_wal);
+        defer cw.deinit(self.io);
+        cw.next_seq = c_replay.summary.last_seq + 1;
+        _ = try cw.appendBatchFsync(self.io, l0, &.{.{
+            .seq = 0,
+            .branch_generation = eff_bg,
+            .kind = .tool_committed,
+            .turn_id = eff_turn,
+            .step_idx = eff_step,
+            .attempt_id = 0,
+            .call_id = call_id,
+            .payload_json = payload_w.written(),
+        }});
+        offline_reconciled = true;
+    }
+    if (!live_reconciled and !offline_reconciled) return false;
+
+    var emit_upd: ?struct {
+        pid: []u8,
+        role: []u8,
+        obj: []u8,
+        call_id: []u8,
+        iso: ext_mod.AgentIsolation,
+        bg: bool,
+        steps: u32,
+        tokens: u64,
+        bgen: u32,
+    } = null;
+    defer if (emit_upd) |eu| {
+        if (eu.pid.len > 0) l0.free(eu.pid);
+        if (eu.role.len > 0) l0.free(eu.role);
+        if (eu.obj.len > 0) l0.free(eu.obj);
+        if (eu.call_id.len > 0) l0.free(eu.call_id);
+    };
+
+    {
+        self.mailbox_mutex.lockUncancelable(self.io);
+        defer self.mailbox_mutex.unlock(self.io);
+
+        var wi: usize = 0;
+        while (wi < self.child_workspace_unknown_calls.items.len) {
+            const wu = self.child_workspace_unknown_calls.items[wi];
+            if (std.mem.eql(u8, wu.child_session_id, match_cid) and std.mem.eql(u8, wu.call_id, call_id)) {
+                var removed = self.child_workspace_unknown_calls.orderedRemove(wi);
+                removed.deinit(l0);
+            } else {
+                wi += 1;
+            }
+        }
+        self.child_workspace_unknown_count.store(self.child_workspace_unknown_calls.items.len, .release);
+
+        var child_still_blocked = (offline_reconciled and offline_remaining_unknowns > 0);
+        for (self.child_workspace_unknown_calls.items) |wu| {
+            if (std.mem.eql(u8, wu.child_session_id, match_cid)) {
+                child_still_blocked = true;
+                break;
+            }
+        }
+        if (!child_still_blocked) {
+            for (self.children.items) |*cr| {
+                if (std.mem.eql(u8, cr.child_session_id, match_cid) and cr.status == .needs_reconciliation) {
+                    cr.status = .interrupted;
+                    emit_upd = .{
+                        .pid = l0.dupe(u8, cr.parent_session_id) catch &.{},
+                        .role = l0.dupe(u8, cr.role) catch &.{},
+                        .obj = l0.dupe(u8, cr.objective) catch &.{},
+                        .call_id = if (cr.call_id.len > 0) l0.dupe(u8, cr.call_id) catch &.{} else &.{},
+                        .iso = cr.isolation,
+                        .bg = cr.background,
+                        .steps = cr.steps,
+                        .tokens = cr.tokens,
+                        .bgen = cr.parent_branch_generation,
+                    };
+                    break;
+                }
+            }
+        }
+    }
+
+    if (emit_upd) |eu| {
+        emitSubagentEvent(self, .{
+            .kind = .subagent_updated,
+            .child_session_id = match_cid,
+            .parent_session_id = eu.pid,
+            .role = eu.role,
+            .objective = eu.obj,
+            .status = .interrupted,
+            .isolation = eu.iso,
+            .summary = "reconciled",
+            .steps = eu.steps,
+            .tokens = eu.tokens,
+            .call_id = eu.call_id,
+            .background = eu.bg,
+            .branch_generation = eu.bgen,
+        }) catch {};
+    }
+    return true;
+}
+
+fn isSafeSessionIdBasename(sid: []const u8) bool {
+    if (sid.len == 0) return false;
+    if (std.mem.indexOfScalar(u8, sid, '/') != null) return false;
+    if (std.mem.indexOfScalar(u8, sid, '\\') != null) return false;
+    if (std.mem.indexOf(u8, sid, "..") != null) return false;
+    return true;
+}
+
+fn isKnownChildSessionImpl(self: *Session, session_id: []const u8) bool {
+    if (!isSafeSessionIdBasename(session_id)) return false;
+    {
+        self.mailbox_mutex.lockUncancelable(self.io);
+        defer self.mailbox_mutex.unlock(self.io);
+        for (self.children.items) |cr| {
+            if (std.mem.eql(u8, cr.child_session_id, session_id)) return true;
+        }
+    }
+    if (self.acquireTreeSessionLease(session_id)) |entry| {
+        self.releaseTreeSessionLease(entry);
+        return true;
+    }
+    if (resolveParentSessionsDir(self)) |sdir| {
+        const wal_p = store.formatChildWalPath(self.allocs.l0, sdir, session_id) catch return false;
+        defer self.allocs.l0.free(wal_p);
+        if (std.Io.Dir.cwd().access(self.io, wal_p, .{})) |_| return true else |_| {}
+    }
+    return false;
+}
+
+fn cancelChildSessionImpl(self: *Session, session_id: []const u8) Session.ChildCancelOutcome {
+    if (!isSafeSessionIdBasename(session_id)) return .not_found;
+    const mgr = self.manager orelse self.owned_manager;
+    if (mgr) |m| {
+        if (m.acquireLease(session_id)) |entry| {
+            defer m.releaseLease(entry);
+            const active = entry.session.isTurnActive();
+            cancelActiveChildren(entry.session);
+            if (active) {
+                _ = m.cancelSession(session_id);
+                return .interrupted;
+            }
+            return .already_terminal;
+        }
+    }
+    if (isKnownChildSessionImpl(self, session_id)) return .already_terminal;
+    return .not_found;
+}
+
+fn inspectChildTranscriptPageImpl(
+    self: *Session,
+    alloc: std.mem.Allocator,
+    child_session_id: []const u8,
+    expected_branch_gen: ?u32,
+    before_index_opt: ?usize,
+    limit_turns_opt: ?usize,
+) ![]u8 {
+    if (!isSafeSessionIdBasename(child_session_id)) return error.ChildSessionNotFound;
+
+    if (self.acquireTreeSessionLease(child_session_id)) |entry| {
+        defer self.releaseTreeSessionLease(entry);
+        const child = entry.session;
+        child.history_mutex.lockUncancelable(child.io);
+        defer child.history_mutex.unlock(child.io);
+        if (expected_branch_gen) |exp_bg| {
+            if (exp_bg != child.branch_generation) return error.StaleBranchGeneration;
+        }
+        const end_exclusive: usize = before_index_opt orelse child.history.items.len;
+        if (end_exclusive > child.history.items.len) return error.InvalidBeforeIndex;
+        const raw_limit = limit_turns_opt orelse Session.default_transcript_page_turns;
+        const limit_turns = @max(@as(usize, 1), @min(raw_limit, 200));
+
+        var w: std.Io.Writer.Allocating = .init(alloc);
+        errdefer w.deinit();
+        try w.writer.writeAll("{\"session_id\":");
+        try std.json.Stringify.encodeJsonString(child_session_id, .{}, &w.writer);
+        try w.writer.print(",\"branch_generation\":{d},\"messages\":", .{child.branch_generation});
+        const page_meta = try writeTranscriptWindowJson(
+            child.history.items,
+            end_exclusive,
+            limit_turns,
+            Session.max_export_transcript_bytes,
+            &w.writer,
+        );
+        try writeTranscriptPaginationFieldsJson(child_session_id, child.branch_generation, page_meta, &w.writer);
+        try w.writer.writeByte('}');
+        return w.toOwnedSlice();
+    }
+
+    var child_wal_owned: ?[]u8 = null;
+    defer if (child_wal_owned) |wp| alloc.free(wp);
+    {
+        self.mailbox_mutex.lockUncancelable(self.io);
+        defer self.mailbox_mutex.unlock(self.io);
+        for (self.children.items) |cr| {
+            if (std.mem.eql(u8, cr.child_session_id, child_session_id) and cr.wal_path.len > 0) {
+                child_wal_owned = try alloc.dupe(u8, cr.wal_path);
+                break;
+            }
+        }
+    }
+    if (child_wal_owned == null) {
+        if (resolveParentSessionsDir(self)) |sdir| {
+            const cand = try store.formatChildWalPath(alloc, sdir, child_session_id);
+            if (std.Io.Dir.cwd().access(self.io, cand, .{})) |_| {
+                child_wal_owned = cand;
+            } else |_| {
+                alloc.free(cand);
+            }
+        }
+    }
+    const wal_path = child_wal_owned orelse return error.ChildSessionNotFound;
+
+    const ro_child = try Session.openChildSessionReadOnly(
+        self.allocs,
+        self.io,
+        wal_path,
+        activeBlobs(self).root_dir,
+        self.ext,
+        self.reg,
+    );
+    defer ro_child.deinit();
+
+    return ro_child.exportTranscriptPageJson(
+        alloc,
+        child_session_id,
+        expected_branch_gen,
+        before_index_opt,
+        limit_turns_opt,
+    );
 }
 
 test "Session create computes deterministic dual-layer L0 prefix, SHA256 lock detects drift, and supports rewind" {
@@ -21196,4 +23048,312 @@ test "rewind transaction: writer failure survives a fresh session reload" {
     try std.testing.expectEqualStrings("answer", reopened.history.items[1].content);
     try reopened.rewindToTurn(0);
     try std.testing.expectEqual(@as(u32, 1), reopened.getBranchGeneration());
+}
+
+test "PR4: Git worktree isolation prepare/cleanup hooks, dirty preservation, and Session.spawn auto-worktree" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const allocs = mem_mod.Allocators.init(gpa);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base_abs = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(base_abs);
+
+    // Non-git directory (outside the repo tree) returns null cleanly (fail-safe)
+    var ng_rand: [4]u8 = undefined;
+    io.random(&ng_rand);
+    const nongit_abs = try gpa.print("/tmp/zbit-nongit-{x:0>8}", .{std.mem.readInt(u32, &ng_rand, .big)});
+    defer gpa.free(nongit_abs);
+    try std.Io.Dir.cwd().createDirPath(io, nongit_abs);
+    defer std.Io.Dir.cwd().deleteTree(io, nongit_abs) catch {};
+    try std.testing.expect((try prepareWorktreeIsolation(io, gpa, null, nongit_abs, null, "explore")) == null);
+
+    // Initialize real temporary Git repo with an initial commit
+    try tmp.dir.createDirPath(io, "repo/sessions");
+    try tmp.dir.createDirPath(io, "repo/agents");
+    const repo_abs = try std.fs.path.join(gpa, &.{ base_abs, "repo" });
+    defer gpa.free(repo_abs);
+    const sessions_abs = try std.fs.path.join(gpa, &.{ repo_abs, "sessions" });
+    defer gpa.free(sessions_abs);
+
+    const init_r = try runGitWorktreeCmd(io, gpa, null, repo_abs, &.{ "git", "init" });
+    defer gpa.free(init_r.stdout);
+    try std.testing.expect(init_r.ok);
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/hello.txt", .data = "v1\n" });
+    const add_r = try runGitWorktreeCmd(io, gpa, null, repo_abs, &.{ "git", "add", "hello.txt" });
+    defer gpa.free(add_r.stdout);
+    try std.testing.expect(add_r.ok);
+    const ci_r = try runGitWorktreeCmd(io, gpa, null, repo_abs, &.{ "git", "-c", "user.name=t", "-c", "user.email=t@e", "commit", "-m", "init" });
+    defer gpa.free(ci_r.stdout);
+    try std.testing.expect(ci_r.ok);
+
+    // 1. Direct prepareWorktreeIsolation creates detached worktree under sessions/worktrees + keeps parent clean
+    var wt = (try prepareWorktreeIsolation(io, gpa, null, repo_abs, sessions_abs, "coder")).?;
+    defer wt.deinit(gpa);
+    try std.testing.expect(std.mem.indexOf(u8, wt.worktree_path, "worktrees") != null);
+    try std.testing.expect(!std.mem.eql(u8, repo_abs, wt.worktree_path));
+
+    // Dirty file inside isolated worktree -> non-forced cleanup REFUSES removal (preserves edits!)
+    const dirty_p = try std.fs.path.join(gpa, &.{ wt.worktree_path, "dirty.txt" });
+    defer gpa.free(dirty_p);
+    {
+        var f = try std.Io.Dir.createFileAbsolute(io, dirty_p, .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io, "keep me\n");
+    }
+    try std.testing.expect(!cleanupWorktreeIsolation(io, gpa, null, wt.repo_root, wt.worktree_path, false));
+    try std.Io.Dir.cwd().access(io, dirty_p, .{});
+
+    // Detached child commit (clean working tree, unintegrated HEAD) -> non-forced cleanup REFUSES removal!
+    const wt_add_r = try runGitWorktreeCmd(io, gpa, null, wt.worktree_path, &.{ "git", "add", "dirty.txt" });
+    defer gpa.free(wt_add_r.stdout);
+    try std.testing.expect(wt_add_r.ok);
+    const wt_ci_r = try runGitWorktreeCmd(io, gpa, null, wt.worktree_path, &.{ "git", "-c", "user.name=c", "-c", "user.email=c@e", "commit", "-m", "child commit" });
+    defer gpa.free(wt_ci_r.stdout);
+    try std.testing.expect(wt_ci_r.ok);
+    try std.testing.expect(!cleanupWorktreeIsolation(io, gpa, null, wt.repo_root, wt.worktree_path, false));
+    try std.Io.Dir.cwd().access(io, wt.worktree_path, .{});
+
+    // Clean worktree with locked metadata -> non-forced cleanup respects Git failure & retains directory!
+    var wt_locked = (try prepareWorktreeIsolation(io, gpa, null, repo_abs, sessions_abs, "locked")).?;
+    defer wt_locked.deinit(gpa);
+    const lock_r = try runGitWorktreeCmd(io, gpa, null, wt_locked.repo_root, &.{ "git", "worktree", "lock", wt_locked.worktree_path });
+    defer gpa.free(lock_r.stdout);
+    try std.testing.expect(lock_r.ok);
+    try std.testing.expect(!cleanupWorktreeIsolation(io, gpa, null, wt_locked.repo_root, wt_locked.worktree_path, false));
+    try std.Io.Dir.cwd().access(io, wt_locked.worktree_path, .{});
+    const unlock_r = try runGitWorktreeCmd(io, gpa, null, wt_locked.repo_root, &.{ "git", "worktree", "unlock", wt_locked.worktree_path });
+    defer gpa.free(unlock_r.stdout);
+    try std.testing.expect(cleanupWorktreeIsolation(io, gpa, null, wt_locked.repo_root, wt_locked.worktree_path, false));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, wt_locked.worktree_path, .{}));
+
+    // Forced cleanup removes unintegrated detached worktree cleanly
+    try std.testing.expect(cleanupWorktreeIsolation(io, gpa, null, wt.repo_root, wt.worktree_path, true));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, wt.worktree_path, .{}));
+
+    // 2. Session.spawn with `isolation: worktree` agent definition auto-provisions distinct worktree cwd & cleans clean worktree on deinit
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/agents/wt_coder.md",
+        .data = "---\nname: wt_coder\ntools: read, write\nisolation: worktree\n---\nWrite code safely.\n",
+    });
+    var ext = try ExtManager.load(gpa, io, repo_abs, .{ .global_dir = repo_abs });
+    defer ext.deinit();
+    var reg = try Registry.init(gpa, false);
+    defer reg.deinit();
+    const wal_p = try std.fs.path.join(gpa, &.{ sessions_abs, "root.wal" });
+    defer gpa.free(wal_p);
+
+    var child_wt_path: []u8 = &.{};
+    defer if (child_wt_path.len > 0) gpa.free(child_wt_path);
+    {
+        const parent = try Session.create(&allocs, io, .{
+            .wal_path = wal_p,
+            .sessions_dir = sessions_abs,
+            .cwd = repo_abs,
+            .max_child_depth = 1,
+        }, &ext, &reg);
+        defer parent.deinit();
+
+        var spawned = try parent.spawn(gpa, .{
+            .role = "wt_coder",
+            .objective = "test isolated spawn",
+            .mode = .background,
+        });
+        defer spawned.deinit(gpa);
+
+        {
+            parent.mailbox_mutex.lockUncancelable(io);
+            defer parent.mailbox_mutex.unlock(io);
+            try std.testing.expectEqual(@as(usize, 1), parent.children.items.len);
+            const cr = parent.children.items[0];
+            try std.testing.expectEqual(ext_mod.AgentIsolation.worktree, cr.isolation);
+            try std.testing.expect(cr.auto_created_worktree);
+            try std.testing.expect(cr.worktree_path.len > 0);
+            try std.testing.expect(!std.mem.eql(u8, repo_abs, cr.worktree_path));
+            child_wt_path = try gpa.dupe(u8, cr.worktree_path);
+        }
+        try std.Io.Dir.cwd().access(io, child_wt_path, .{});
+        _ = parent.closeChild(spawned.child_session_id);
+    }
+    // Unmodified auto-provisioned worktree is cleaned up on Session.deinit
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, child_wt_path, .{}));
+
+    // 3. closeChild while child has queued turn & !isTurnActive() does NOT delete worktree prematurely before runner stops
+    var deferred_wt_path: []u8 = &.{};
+    defer if (deferred_wt_path.len > 0) gpa.free(deferred_wt_path);
+    {
+        const wal_p2 = try std.fs.path.join(gpa, &.{ sessions_abs, "root2.wal" });
+        defer gpa.free(wal_p2);
+        const parent2 = try Session.create(&allocs, io, .{
+            .wal_path = wal_p2,
+            .sessions_dir = sessions_abs,
+            .cwd = repo_abs,
+            .max_child_depth = 1,
+        }, &ext, &reg);
+        defer parent2.deinit();
+
+        const p2_mgr = try ensureChildManager(parent2);
+        var child_wt2 = (try prepareWorktreeIsolation(io, gpa, null, repo_abs, sessions_abs, "wt_coder")).?;
+        defer child_wt2.deinit(gpa);
+        deferred_wt_path = try gpa.dupe(u8, child_wt2.worktree_path);
+
+        const c_wal = try std.fs.path.join(gpa, &.{ sessions_abs, "child_queued.wal" });
+        defer gpa.free(c_wal);
+        const child_reg2 = try gpa.create(Registry);
+        child_reg2.* = try Registry.init(gpa, false);
+        const child2 = try Session.create(&allocs, io, .{
+            .wal_path = c_wal,
+            .cwd = child_wt2.worktree_path,
+            .shared_resources = &p2_mgr.shared,
+            .lineage = .{
+                .session_id = "sub-queued-1",
+                .parent_session_id = parent2.root_session_id_owned,
+                .root_session_id = parent2.root_session_id_owned,
+                .depth = 1,
+                .role = "wt_coder",
+            },
+        }, &ext, child_reg2);
+        child2.owned_reg = child_reg2;
+        child2.parent_session = parent2;
+        child2.owned_worktree_repo_root = try gpa.dupe(u8, child_wt2.repo_root);
+        child2.auto_created_worktree = true;
+        const entry2 = try p2_mgr.registerSession("sub-queued-1", child2);
+
+        parent2.mailbox_mutex.lockUncancelable(io);
+        try parent2.children.append(gpa, .{
+            .child_session_id = try gpa.dupe(u8, "sub-queued-1"),
+            .parent_session_id = try gpa.dupe(u8, parent2.root_session_id_owned),
+            .role = try gpa.dupe(u8, "wt_coder"),
+            .objective = try gpa.dupe(u8, "queued work"),
+            .host_op_id = generateHostOpIdHex(io),
+            .isolation = .worktree,
+            .worktree_path = try gpa.dupe(u8, child_wt2.worktree_path),
+            .worktree_repo_root = try gpa.dupe(u8, child_wt2.repo_root),
+            .auto_created_worktree = true,
+            .session = child2,
+        });
+        parent2.mailbox_mutex.unlock(io);
+
+        // Queue a follow-up turn BEFORE runner starts; child2.isTurnActive() is false, yet worktree must NOT be deleted on closeChild!
+        try child2.pushCommand(.{ .inject = .{
+            .client_op_id = "op-q1",
+            .text = "queued turn before close",
+            .mode = .follow_up,
+        } });
+        try std.testing.expect(!child2.isTurnActive());
+        try std.testing.expect(parent2.closeChild("sub-queued-1"));
+        try std.testing.expect(entry2.cleanup_worktree_on_exit);
+        // 4. deliverChildCompletionToParent emits aggregate status (.running) when completed_turns < dispatched_turns
+        {
+            parent2.mailbox_mutex.lockUncancelable(io);
+            parent2.children.items[0].dispatched_turns = 2;
+            parent2.children.items[0].completed_turns = 0;
+            parent2.mailbox_mutex.unlock(io);
+        }
+        const empty_ref: store.OwnedPayloadRef = .{
+            .inline_text = &.{},
+            .blob_id = null,
+            .sha256_hex = @splat('0'),
+            .total_bytes = 0,
+        };
+        deliverChildCompletionToParent(child2, 10, .completed, "", &empty_ref, "{\"summary\":\"turn 1\"}");
+        deliverChildCompletionToParent(child2, 11, .completed, "", &empty_ref, "{\"summary\":\"turn 2\"}");
+        var saw_running_comp = false;
+        var saw_final_comp = false;
+        {
+            parent2.mutex.lockUncancelable(io);
+            defer parent2.mutex.unlock(io);
+            for (parent2.subagent_events.items) |sev| {
+                if (sev.kind == .subagent_completed) {
+                    if (sev.status == .running) saw_running_comp = true;
+                    if (sev.status == .completed) saw_final_comp = true;
+                }
+            }
+        }
+        try std.testing.expect(saw_running_comp);
+        try std.testing.expect(saw_final_comp);
+        try std.Io.Dir.cwd().access(io, deferred_wt_path, .{});
+        try p2_mgr.startEntryRunner(entry2);
+    }
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, deferred_wt_path, .{}));
+
+    // 5. resetDelegationStateForRootSwitch pairs each worktree with its own child_session_id (stopped shared child + active worktree child)
+    var sw_wt_path: []u8 = &.{};
+    defer if (sw_wt_path.len > 0) gpa.free(sw_wt_path);
+    {
+        const wal_p3 = try std.fs.path.join(gpa, &.{ sessions_abs, "root3.wal" });
+        defer gpa.free(wal_p3);
+        const parent3 = try Session.create(&allocs, io, .{
+            .wal_path = wal_p3,
+            .sessions_dir = sessions_abs,
+            .cwd = repo_abs,
+            .max_child_depth = 1,
+        }, &ext, &reg);
+        defer parent3.deinit();
+
+        const p3_mgr = try ensureChildManager(parent3);
+        var sw_wt = (try prepareWorktreeIsolation(io, gpa, null, repo_abs, sessions_abs, "wt_coder")).?;
+        defer sw_wt.deinit(gpa);
+        sw_wt_path = try gpa.dupe(u8, sw_wt.worktree_path);
+
+        // Index 0: stopped shared child (no worktree, id not registered / stopped)
+        // Index 1: active worktree child (runner still active)
+        const c_wal3 = try std.fs.path.join(gpa, &.{ sessions_abs, "child_sw.wal" });
+        defer gpa.free(c_wal3);
+        const child_reg3 = try gpa.create(Registry);
+        child_reg3.* = try Registry.init(gpa, false);
+        const child3 = try Session.create(&allocs, io, .{
+            .wal_path = c_wal3,
+            .cwd = sw_wt.worktree_path,
+            .shared_resources = &p3_mgr.shared,
+            .lineage = .{
+                .session_id = "sub-sw-wt",
+                .parent_session_id = parent3.root_session_id_owned,
+                .root_session_id = parent3.root_session_id_owned,
+                .depth = 1,
+                .role = "wt_coder",
+            },
+        }, &ext, child_reg3);
+        child3.owned_reg = child_reg3;
+        child3.parent_session = parent3;
+        child3.owned_worktree_repo_root = try gpa.dupe(u8, sw_wt.repo_root);
+        child3.auto_created_worktree = true;
+        const entry3 = try p3_mgr.registerSession("sub-sw-wt", child3);
+
+        parent3.mailbox_mutex.lockUncancelable(io);
+        try parent3.children.append(gpa, .{
+            .child_session_id = try gpa.dupe(u8, "sub-sw-shared-stopped"),
+            .parent_session_id = try gpa.dupe(u8, parent3.root_session_id_owned),
+            .role = try gpa.dupe(u8, "explore"),
+            .objective = try gpa.dupe(u8, "shared"),
+            .host_op_id = generateHostOpIdHex(io),
+            .isolation = .shared_readonly,
+            .session = null,
+        });
+        try parent3.children.append(gpa, .{
+            .child_session_id = try gpa.dupe(u8, "sub-sw-wt"),
+            .parent_session_id = try gpa.dupe(u8, parent3.root_session_id_owned),
+            .role = try gpa.dupe(u8, "wt_coder"),
+            .objective = try gpa.dupe(u8, "isolated"),
+            .host_op_id = generateHostOpIdHex(io),
+            .isolation = .worktree,
+            .worktree_path = try gpa.dupe(u8, sw_wt.worktree_path),
+            .worktree_repo_root = try gpa.dupe(u8, sw_wt.repo_root),
+            .auto_created_worktree = true,
+            .session = child3,
+        });
+        parent3.mailbox_mutex.unlock(io);
+
+        try child3.pushCommand(.{ .inject = .{
+            .client_op_id = "op-sw-1",
+            .text = "keep wt until close",
+            .mode = .follow_up,
+        } });
+        resetDelegationStateForRootSwitch(parent3);
+        // Active worktree at index 1 MUST NOT be deleted when index 0 stopped shared child is processed!
+        try std.Io.Dir.cwd().access(io, sw_wt_path, .{});
+        try p3_mgr.startEntryRunner(entry3);
+    }
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, sw_wt_path, .{}));
 }

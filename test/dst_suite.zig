@@ -700,3 +700,2587 @@ test "DST-4: Subscriber lagging > Q + approval resolved across snapshot/catch-up
     hub.bumpBranchGeneration(1);
     try std.testing.expectError(error.StaleBranchGeneration, hub.setState(.controller, "plugin_a", "k1", "{\"v\":2}", 0));
 }
+
+// ════════════════ PR 3 Subagent Tree Recovery & Composite RPC DST Suite (12 tests) ════════════════
+
+const Pr3MockRouteServer = struct {
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    server: std.Io.net.Server,
+    max_requests: usize,
+    http_calls: std.atomic.Value(usize) = .init(0),
+    gate: std.atomic.Value(bool) = .init(true),
+    wt_a: []const u8 = "",
+    wt_b: []const u8 = "",
+    wait_args_json: []const u8 = "{\"ids\":[]}",
+    mode: enum {
+        reject_any,
+        safe_boundary_zero_calls,
+        gated_child_complete,
+        parallel_bash_approvals,
+        multi_session_sleep_and_fast,
+        gate_cap1_task,
+        child_question_and_bash_approval,
+    },
+
+    fn serveTask(self: *@This()) void {
+        self.serve() catch {};
+    }
+
+    fn writeSseResponse(self: *@This(), stream: std.Io.net.Stream, sse: []const u8) !void {
+        var wbuf: [4096]u8 = undefined;
+        var w = stream.writer(self.io, &wbuf);
+        try w.interface.print(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+            .{ sse.len, sse },
+        );
+        try w.interface.flush();
+    }
+
+    fn buildToolCallSse(self: *@This(), call_id: []const u8, name: []const u8, args_json: []const u8) ![]u8 {
+        const args_esc = try std.json.Stringify.valueAlloc(self.gpa, args_json, .{});
+        defer self.gpa.free(args_esc);
+        const id_esc = try std.json.Stringify.valueAlloc(self.gpa, call_id, .{});
+        defer self.gpa.free(id_esc);
+        const name_esc = try std.json.Stringify.valueAlloc(self.gpa, name, .{});
+        defer self.gpa.free(name_esc);
+        return self.gpa.print(
+            "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":{s},\"function\":{{\"name\":{s},\"arguments\":{s}}}}}]}}}}]}}\n\n" ++
+                "data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}]}}\n\n" ++
+                "data: [DONE]\n\n",
+            .{ id_esc, name_esc, args_esc },
+        );
+    }
+
+    fn buildDualTaskSse(
+        self: *@This(),
+        c1: []const u8,
+        a1: []const u8,
+        c2: []const u8,
+        a2: []const u8,
+    ) ![]u8 {
+        const a1_e = try std.json.Stringify.valueAlloc(self.gpa, a1, .{});
+        defer self.gpa.free(a1_e);
+        const a2_e = try std.json.Stringify.valueAlloc(self.gpa, a2, .{});
+        defer self.gpa.free(a2_e);
+        return self.gpa.print(
+            "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"{s}\",\"function\":{{\"name\":\"task\",\"arguments\":{s}}}}},{{\"index\":1,\"id\":\"{s}\",\"function\":{{\"name\":\"task\",\"arguments\":{s}}}}}]}}}}]}}\n\n" ++
+                "data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}]}}\n\n" ++
+                "data: [DONE]\n\n",
+            .{ c1, a1_e, c2, a2_e },
+        );
+    }
+
+    fn buildStopSse(self: *@This(), text: []const u8) ![]u8 {
+        const txt_e = try std.json.Stringify.valueAlloc(self.gpa, text, .{});
+        defer self.gpa.free(txt_e);
+        return self.gpa.print(
+            "data: {{\"choices\":[{{\"delta\":{{\"content\":{s}}}}}]}}\n\n" ++
+                "data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":30,\"completion_tokens\":10}}}}\n\n" ++
+                "data: [DONE]\n\n",
+            .{txt_e},
+        );
+    }
+
+    fn serve(self: *@This()) !void {
+        for (0..self.max_requests) |_| {
+            const stream = self.server.accept(self.io) catch return;
+            defer stream.close(self.io);
+
+            var rbuf: [16 * 1024]u8 = undefined;
+            var r = stream.reader(self.io, &rbuf);
+            var content_len: usize = 0;
+            while (try r.interface.takeDelimiter('\n')) |raw_line| {
+                const line = std.mem.trimEnd(u8, raw_line, "\r");
+                if (line.len == 0) break;
+                if (std.ascii.startsWithIgnoreCase(line, "Content-Length:")) {
+                    const v = std.mem.trim(u8, line["Content-Length:".len..], " \t");
+                    content_len = std.fmt.parseInt(usize, v, 10) catch 0;
+                }
+            }
+            const body = try self.gpa.alloc(u8, content_len);
+            defer self.gpa.free(body);
+            if (content_len > 0) _ = try r.interface.readSliceAll(body);
+
+            _ = self.http_calls.fetchAdd(1, .acq_rel);
+            const has_tool_result = std.mem.indexOf(u8, body, "\"role\":\"tool\"") != null;
+
+            const sse: []u8 = switch (self.mode) {
+                .reject_any, .safe_boundary_zero_calls => try self.buildStopSse("unexpected inference call"),
+                .gated_child_complete => blk: {
+                    var spins: usize = 0;
+                    while (!self.gate.load(.acquire) and spins < 400) : (spins += 1) {
+                        try self.io.sleep(.fromMilliseconds(10), .awake);
+                    }
+                    break :blk try self.buildStopSse("stale gen0 answer");
+                },
+                .parallel_bash_approvals => blk: {
+                    if (!has_tool_result and std.mem.indexOf(u8, body, "dual_parent_prompt") != null) {
+                        break :blk try self.buildToolCallSse("call_wait_par", "wait_agent", self.wait_args_json);
+                    }
+                    if (!has_tool_result and std.mem.indexOf(u8, body, "child_alpha") != null) {
+                        break :blk try self.buildToolCallSse("call_bash_a", "bash", "{\"command\":\"echo ALPHA_OK\"}");
+                    }
+                    if (!has_tool_result and std.mem.indexOf(u8, body, "child_beta") != null) {
+                        break :blk try self.buildToolCallSse("call_bash_b", "bash", "{\"command\":\"echo BETA_OK\"}");
+                    }
+                    break :blk try self.buildStopSse("completed");
+                },
+                .multi_session_sleep_and_fast => blk: {
+                    if (!has_tool_result and std.mem.indexOf(u8, body, "multi_parent_prompt") != null) {
+                        break :blk try self.buildToolCallSse("call_wait_multi", "wait_agent", self.wait_args_json);
+                    }
+                    if (!has_tool_result and std.mem.indexOf(u8, body, "fast_worker") != null) {
+                        break :blk try self.buildStopSse("fast_done");
+                    }
+                    if (!has_tool_result and std.mem.indexOf(u8, body, "slow_worker") != null) {
+                        break :blk try self.buildToolCallSse("call_sleep", "bash", "{\"command\":\"sleep 30\"}");
+                    }
+                    break :blk try self.buildStopSse("parent_done");
+                },
+                .gate_cap1_task => blk: {
+                    if (!has_tool_result and std.mem.indexOf(u8, body, "gate_parent_prompt") != null) {
+                        break :blk try self.buildToolCallSse("call_gate_task", "task", "{\"objective\":\"gate_child_work\",\"role\":\"explore\"}");
+                    }
+                    if (!has_tool_result and std.mem.indexOf(u8, body, "gate_child_work") != null) {
+                        break :blk try self.buildStopSse("gate_child_ok");
+                    }
+                    break :blk try self.buildStopSse("gate_parent_ok");
+                },
+                .child_question_and_bash_approval => blk: {
+                    if (!has_tool_result and std.mem.indexOf(u8, body, "q_parent_prompt") != null) {
+                        break :blk try self.buildToolCallSse("call_wait_q", "wait_agent", self.wait_args_json);
+                    }
+                    if (!has_tool_result and std.mem.indexOf(u8, body, "ask_and_run") != null) {
+                        break :blk try self.buildToolCallSse(
+                            "call_q_child",
+                            "ask_user_question",
+                            "{\"question\":\"Proceed?\",\"options\":[\"yes\",\"no\"]}",
+                        );
+                    }
+                    if (std.mem.indexOf(u8, body, "ask_and_run") != null and
+                        std.mem.indexOf(u8, body, "call_q_child") != null and
+                        std.mem.indexOf(u8, body, "call_bash_after_q") == null)
+                    {
+                        break :blk try self.buildToolCallSse("call_bash_after_q", "bash", "{\"command\":\"echo CHILD_Q_BASH_OK\"}");
+                    }
+                    break :blk try self.buildStopSse("all_resolved");
+                },
+            };
+            defer self.gpa.free(sse);
+            try self.writeSseResponse(stream, sse);
+        }
+    }
+};
+
+fn seedWorkerAgentMd(io: std.Io, gpa: std.mem.Allocator, global_dir: []const u8) !void {
+    const agents_dir = try std.fs.path.join(gpa, &.{ global_dir, "agents" });
+    defer gpa.free(agents_dir);
+    try std.Io.Dir.cwd().createDirPath(io, agents_dir);
+    const md_path = try std.fs.path.join(gpa, &.{ agents_dir, "worker.md" });
+    defer gpa.free(md_path);
+    const f = try std.Io.Dir.cwd().createFile(io, md_path, .{ .truncate = true });
+    defer f.close(io);
+    try f.writeStreamingAll(
+        io,
+        "---\n" ++
+            "name: worker\n" ++
+            "description: Test worker with bash and ask_user_question\n" ++
+            "tools: [bash, read, ask_user_question]\n" ++
+            "isolation: shared_readonly\n" ++
+            "---\n" ++
+            "You are a worker agent.\n",
+    );
+}
+
+fn embeddedServerGroupTask(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    session: *agent.Session,
+    server_fd: std.posix.fd_t,
+) void {
+    serve.runEmbeddedServer(io, gpa, session, server_fd, .admin) catch {};
+}
+
+fn sessionRunGroupTask(session: *agent.Session) void {
+    session.run() catch {};
+}
+
+test "PR3-DST-1: Crash 1a parent task dispatched without subagent_spawned and missing child WAL -> not_started" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "sessions/blobs");
+    const sdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "sessions" });
+    defer gpa.free(sdir);
+    const pwal = try std.fs.path.join(gpa, &.{ sdir, "s_pr3_c1a.wal" });
+    defer gpa.free(pwal);
+
+    {
+        var pw = try store.WalWriter.open(io, pwal);
+        defer pw.deinit(io);
+        _ = try pw.appendBatchFsync(io, gpa, &.{
+            .{ .schema_ver = 2, .seq = 0, .branch_generation = 0, .kind = .session_meta, .turn_id = 0, .payload_json = "{\"session_id\":\"s_pr3_c1a\"}" },
+            .{ .schema_ver = 2, .seq = 0, .branch_generation = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"delegate task\"}" },
+            .{ .schema_ver = 2, .seq = 0, .branch_generation = 0, .kind = .step_assistant, .turn_id = 1, .step_idx = 0, .attempt_id = 1, .payload_json = "{\"finish\":\"tool_calls\"}" },
+            .{
+                .schema_ver = 2,
+                .seq = 0,
+                .branch_generation = 0,
+                .kind = .tool_dispatched,
+                .turn_id = 1,
+                .step_idx = 0,
+                .attempt_id = 1,
+                .call_id = "call_c1a",
+                .payload_json = "{\"child_id\":\"child_missing_1a\",\"mode\":\"foreground\",\"host_op_id\":\"11111111111111111111111111111111\",\"role\":\"explore\"}",
+            },
+        });
+    }
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, ".", .{});
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    {
+        const sess = try agent.Session.resumeFromLog(&allocs, io, pwal, &ext, &reg);
+        defer sess.deinit();
+
+        try std.testing.expect(!sess.hasWorkspaceWriteFence());
+        try std.testing.expect(!sess.hasUnknownCalls());
+        try std.testing.expect(sess.canDispatchTool("edit"));
+
+        const kids = try sess.listChildrenAlloc(gpa);
+        defer agent.Session.freeChildSummaries(gpa, kids);
+        try std.testing.expectEqual(@as(usize, 1), kids.len);
+        try std.testing.expectEqualStrings("child_missing_1a", kids[0].session_id);
+        try std.testing.expectEqual(agent.SubagentStatus.interrupted, kids[0].status);
+        try std.testing.expectEqualStrings("not_started", kids[0].summary);
+    }
+
+    // Idempotent second resume
+    {
+        const sess2 = try agent.Session.resumeFromLog(&allocs, io, pwal, &ext, &reg);
+        defer sess2.deinit();
+        try std.testing.expect(!sess2.hasUnknownCalls());
+        var rep = try store.WalReader.init(pwal).replayVerified(io, gpa, .{ .repair_torn_tail = false });
+        defer rep.deinit(gpa);
+        var committed_count: usize = 0;
+        for (rep.records) |rec| {
+            if (rec.kind == .tool_committed and std.mem.eql(u8, rec.call_id, "call_c1a")) committed_count += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 1), committed_count);
+    }
+}
+
+test "PR3-DST-2: Crash 1b parent task dispatched without subagent_spawned and header-only child WAL -> not_started" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "sessions/subagents");
+    try tmp.dir.createDirPath(io, "sessions/blobs");
+    const sdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "sessions" });
+    defer gpa.free(sdir);
+    const pwal = try std.fs.path.join(gpa, &.{ sdir, "s_pr3_c1b.wal" });
+    defer gpa.free(pwal);
+    const cwal = try store.formatChildWalPath(gpa, sdir, "child_header_1b");
+    defer gpa.free(cwal);
+
+    // Header-only child WAL (zero records, only WAL header)
+    {
+        var cw = try store.WalWriter.open(io, cwal);
+        defer cw.deinit(io);
+    }
+
+    {
+        var pw = try store.WalWriter.open(io, pwal);
+        defer pw.deinit(io);
+        _ = try pw.appendBatchFsync(io, gpa, &.{
+            .{ .schema_ver = 2, .seq = 0, .branch_generation = 0, .kind = .session_meta, .turn_id = 0, .payload_json = "{\"session_id\":\"s_pr3_c1b\"}" },
+            .{ .schema_ver = 2, .seq = 0, .branch_generation = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"delegate task\"}" },
+            .{ .schema_ver = 2, .seq = 0, .branch_generation = 0, .kind = .step_assistant, .turn_id = 1, .step_idx = 0, .attempt_id = 1, .payload_json = "{\"finish\":\"tool_calls\"}" },
+            .{
+                .schema_ver = 2,
+                .seq = 0,
+                .branch_generation = 0,
+                .kind = .tool_dispatched,
+                .turn_id = 1,
+                .step_idx = 0,
+                .attempt_id = 1,
+                .call_id = "call_c1b",
+                .payload_json = "{\"child_id\":\"child_header_1b\",\"mode\":\"foreground\",\"host_op_id\":\"22222222222222222222222222222222\",\"role\":\"explore\"}",
+            },
+        });
+    }
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, ".", .{});
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const sess = try agent.Session.resumeFromLog(&allocs, io, pwal, &ext, &reg);
+    defer sess.deinit();
+
+    try std.testing.expect(!sess.hasWorkspaceWriteFence());
+    try std.testing.expect(!sess.hasUnknownCalls());
+    const kids = try sess.listChildrenAlloc(gpa);
+    defer agent.Session.freeChildSummaries(gpa, kids);
+    try std.testing.expectEqual(@as(usize, 1), kids.len);
+    try std.testing.expectEqual(agent.SubagentStatus.interrupted, kids[0].status);
+    try std.testing.expectEqualStrings("not_started", kids[0].summary);
+}
+
+test "PR3-DST-3: Crash 2a child unclosed mutating tool -> outcome_unknown + workspace write fence until reconciled" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "sessions/subagents");
+    try tmp.dir.createDirPath(io, "sessions/blobs");
+    const sdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "sessions" });
+    defer gpa.free(sdir);
+    const pwal = try std.fs.path.join(gpa, &.{ sdir, "s_pr3_c2a.wal" });
+    defer gpa.free(pwal);
+    const cwal = try store.formatChildWalPath(gpa, sdir, "child_unk_2a");
+    defer gpa.free(cwal);
+
+    {
+        var cw = try store.WalWriter.open(io, cwal);
+        defer cw.deinit(io);
+        _ = try cw.appendBatchFsync(io, gpa, &.{
+            .{ .schema_ver = 2, .seq = 0, .kind = .session_meta, .turn_id = 0, .payload_json = "{\"session_id\":\"child_unk_2a\",\"parent_session_id\":\"s_pr3_c2a\",\"root_session_id\":\"s_pr3_c2a\",\"role\":\"worker\",\"isolation\":\"shared_readonly\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"edit file\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .step_assistant, .turn_id = 1, .step_idx = 0, .attempt_id = 1, .payload_json = "{\"finish\":\"tool_calls\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .tool_dispatched, .turn_id = 1, .step_idx = 0, .attempt_id = 1, .call_id = "call_child_edit_2a", .payload_json = "{\"tool\":\"edit\",\"path\":\"src/store.zig\"}" },
+        });
+    }
+
+    {
+        var pw = try store.WalWriter.open(io, pwal);
+        defer pw.deinit(io);
+        _ = try pw.appendBatchFsync(io, gpa, &.{
+            .{ .schema_ver = 2, .seq = 0, .kind = .session_meta, .turn_id = 0, .payload_json = "{\"session_id\":\"s_pr3_c2a\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"delegate edit\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .step_assistant, .turn_id = 1, .step_idx = 0, .attempt_id = 1, .payload_json = "{\"finish\":\"tool_calls\"}" },
+            .{
+                .schema_ver = 2,
+                .seq = 0,
+                .kind = .tool_dispatched,
+                .turn_id = 1,
+                .step_idx = 0,
+                .attempt_id = 1,
+                .call_id = "call_task_2a",
+                .payload_json = "{\"child_id\":\"child_unk_2a\",\"mode\":\"foreground\",\"host_op_id\":\"33333333333333333333333333333333\",\"role\":\"worker\"}",
+            },
+            .{
+                .schema_ver = 2,
+                .seq = 0,
+                .kind = .subagent_spawned,
+                .turn_id = 1,
+                .step_idx = 0,
+                .attempt_id = 1,
+                .call_id = "call_task_2a",
+                .payload_json = "{\"child_id\":\"child_unk_2a\",\"host_op_id\":\"33333333333333333333333333333333\"}",
+            },
+        });
+    }
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, ".", .{});
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    {
+        const sess = try agent.Session.resumeFromLog(&allocs, io, pwal, &ext, &reg);
+        defer sess.deinit();
+
+        try std.testing.expect(sess.hasWorkspaceWriteFence());
+        try std.testing.expect(sess.hasUnknownCalls());
+        try std.testing.expect(!sess.canDispatchTool("edit"));
+        try std.testing.expect(!sess.canDispatchTool("write"));
+        try std.testing.expect(!sess.canDispatchTool("bash"));
+        try std.testing.expect(sess.checkToolDispatchBlocked("write") != null);
+        // Read-only tools stay unblocked for operator inspection
+        try std.testing.expect(sess.canDispatchTool("read"));
+        try std.testing.expect(sess.canDispatchTool("grep"));
+
+        const kids = try sess.listChildrenAlloc(gpa);
+        defer agent.Session.freeChildSummaries(gpa, kids);
+        try std.testing.expectEqual(@as(usize, 1), kids.len);
+        try std.testing.expectEqual(agent.SubagentStatus.needs_reconciliation, kids[0].status);
+
+        // Reconcile via outcome/reconcile RPC targeting child session_id
+        var hub = serve.SubscriptionHub.init(gpa, io, 16);
+        defer hub.deinit();
+        var admin: serve.RpcDispatcher = .{ .session = sess, .hub = &hub, .role = .admin };
+        const rec_res = try admin.dispatchLine(
+            gpa,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"outcome/reconcile\",\"params\":{\"session_id\":\"child_unk_2a\",\"call_id\":\"call_child_edit_2a\",\"note\":\"checked\"}}",
+        );
+        defer gpa.free(rec_res.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, rec_res.response_json, "\"reconciled\":true") != null);
+
+        try std.testing.expect(!sess.hasWorkspaceWriteFence());
+        try std.testing.expect(!sess.hasUnknownCalls());
+        try std.testing.expect(sess.canDispatchTool("edit"));
+        try std.testing.expect(sess.canDispatchTool("bash"));
+    }
+
+    // Reopen WAL to verify fence remains cleared durably
+    {
+        const sess2 = try agent.Session.resumeFromLog(&allocs, io, pwal, &ext, &reg);
+        defer sess2.deinit();
+        try std.testing.expect(!sess2.hasWorkspaceWriteFence());
+        try std.testing.expect(sess2.canDispatchTool("edit"));
+    }
+
+    // Subcase: recovered offline worktree-isolated child with unclosed mutating tool
+    // must NOT fence shared parent workspace, yet outcome/reconcile must resolve it.
+    const pwal_wt = try std.fs.path.join(gpa, &.{ sdir, "s_pr3_c2a_wt.wal" });
+    defer gpa.free(pwal_wt);
+    const cwal_wt = try store.formatChildWalPath(gpa, sdir, "child_unk_2a_wt");
+    defer gpa.free(cwal_wt);
+    {
+        var cw = try store.WalWriter.open(io, cwal_wt);
+        defer cw.deinit(io);
+        _ = try cw.appendBatchFsync(io, gpa, &.{
+            .{ .schema_ver = 2, .seq = 0, .kind = .session_meta, .turn_id = 0, .payload_json = "{\"session_id\":\"child_unk_2a_wt\",\"parent_session_id\":\"s_pr3_c2a_wt\",\"root_session_id\":\"s_pr3_c2a_wt\",\"role\":\"worker\",\"isolation\":\"worktree\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"edit file\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .step_assistant, .turn_id = 1, .step_idx = 0, .attempt_id = 1, .payload_json = "{\"finish\":\"tool_calls\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .tool_dispatched, .turn_id = 1, .step_idx = 0, .attempt_id = 1, .call_id = "call_child_edit_2a_wt", .payload_json = "{\"tool\":\"edit\",\"path\":\"src/store.zig\"}" },
+        });
+    }
+    {
+        var pw = try store.WalWriter.open(io, pwal_wt);
+        defer pw.deinit(io);
+        _ = try pw.appendBatchFsync(io, gpa, &.{
+            .{ .schema_ver = 2, .seq = 0, .kind = .session_meta, .turn_id = 0, .payload_json = "{\"session_id\":\"s_pr3_c2a_wt\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"delegate wt\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .step_assistant, .turn_id = 1, .step_idx = 0, .attempt_id = 1, .payload_json = "{\"finish\":\"tool_calls\"}" },
+            .{
+                .schema_ver = 2,
+                .seq = 0,
+                .kind = .tool_dispatched,
+                .turn_id = 1,
+                .step_idx = 0,
+                .attempt_id = 1,
+                .call_id = "call_task_2a_wt",
+                .payload_json = "{\"child_id\":\"child_unk_2a_wt\",\"mode\":\"foreground\",\"host_op_id\":\"34343434343434343434343434343434\",\"role\":\"worker\"}",
+            },
+            .{
+                .schema_ver = 2,
+                .seq = 0,
+                .kind = .subagent_spawned,
+                .turn_id = 1,
+                .step_idx = 0,
+                .attempt_id = 1,
+                .call_id = "call_task_2a_wt",
+                .payload_json = "{\"child_id\":\"child_unk_2a_wt\",\"host_op_id\":\"34343434343434343434343434343434\"}",
+            },
+        });
+    }
+    {
+        const sess_wt = try agent.Session.resumeFromLog(&allocs, io, pwal_wt, &ext, &reg);
+        defer sess_wt.deinit();
+
+        try std.testing.expect(!sess_wt.hasWorkspaceWriteFence());
+        const kids_before = try sess_wt.listChildrenAlloc(gpa);
+        defer agent.Session.freeChildSummaries(gpa, kids_before);
+        try std.testing.expectEqual(@as(usize, 1), kids_before.len);
+        try std.testing.expectEqual(agent.SubagentStatus.needs_reconciliation, kids_before[0].status);
+
+        var hub = serve.SubscriptionHub.init(gpa, io, 16);
+        defer hub.deinit();
+        var admin: serve.RpcDispatcher = .{ .session = sess_wt, .hub = &hub, .role = .admin };
+        const rec_res = try admin.dispatchLine(
+            gpa,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"outcome/reconcile\",\"params\":{\"session_id\":\"child_unk_2a_wt\",\"call_id\":\"call_child_edit_2a_wt\",\"note\":\"checked wt\"}}",
+        );
+        defer gpa.free(rec_res.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, rec_res.response_json, "\"reconciled\":true") != null);
+
+        const kids_after = try sess_wt.listChildrenAlloc(gpa);
+        defer agent.Session.freeChildSummaries(gpa, kids_after);
+        try std.testing.expectEqual(@as(usize, 1), kids_after.len);
+        try std.testing.expectEqual(agent.SubagentStatus.interrupted, kids_after[0].status);
+
+        // Negative security check: path-traversal session_id and unrelated subagent WAL must NOT be modified
+        const other_root_wal = try std.fs.path.join(gpa, &.{ sdir, "other_root_sec.wal" });
+        defer gpa.free(other_root_wal);
+        {
+            var ow = try store.WalWriter.open(io, other_root_wal);
+            defer ow.deinit(io);
+            _ = try ow.appendBatchFsync(io, gpa, &.{
+                .{ .schema_ver = 2, .seq = 0, .kind = .session_meta, .turn_id = 0, .payload_json = "{\"session_id\":\"other_root_sec\"}" },
+                .{ .schema_ver = 2, .seq = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"x\"}" },
+                .{ .schema_ver = 2, .seq = 0, .kind = .step_assistant, .turn_id = 1, .step_idx = 0, .attempt_id = 1, .payload_json = "{\"finish\":\"tool_calls\"}" },
+                .{ .schema_ver = 2, .seq = 0, .kind = .tool_dispatched, .turn_id = 1, .step_idx = 0, .attempt_id = 1, .call_id = "call_other_unk", .payload_json = "{\"tool\":\"bash\",\"cmd\":\"echo 1\"}" },
+            });
+        }
+        const other_sub_wal = try store.formatChildWalPath(gpa, sdir, "unrelated_child_sec");
+        defer gpa.free(other_sub_wal);
+        {
+            var osw = try store.WalWriter.open(io, other_sub_wal);
+            defer osw.deinit(io);
+            _ = try osw.appendBatchFsync(io, gpa, &.{
+                .{ .schema_ver = 2, .seq = 0, .kind = .session_meta, .turn_id = 0, .payload_json = "{\"session_id\":\"unrelated_child_sec\",\"parent_session_id\":\"other_root_sec\",\"root_session_id\":\"other_root_sec\"}" },
+                .{ .schema_ver = 2, .seq = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"x\"}" },
+                .{ .schema_ver = 2, .seq = 0, .kind = .step_assistant, .turn_id = 1, .step_idx = 0, .attempt_id = 1, .payload_json = "{\"finish\":\"tool_calls\"}" },
+                .{ .schema_ver = 2, .seq = 0, .kind = .tool_dispatched, .turn_id = 1, .step_idx = 0, .attempt_id = 1, .call_id = "call_unrelated_unk", .payload_json = "{\"tool\":\"bash\",\"cmd\":\"echo 1\"}" },
+            });
+        }
+
+        const trav_res = try admin.dispatchLine(
+            gpa,
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"outcome/reconcile\",\"params\":{\"session_id\":\"../other_root_sec\",\"call_id\":\"call_other_unk\",\"note\":\"bad\"}}",
+        );
+        defer gpa.free(trav_res.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, trav_res.response_json, "\"reconciled\":true") == null);
+
+        const unrel_res = try admin.dispatchLine(
+            gpa,
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"outcome/reconcile\",\"params\":{\"session_id\":\"unrelated_child_sec\",\"call_id\":\"call_unrelated_unk\",\"note\":\"bad\"}}",
+        );
+        defer gpa.free(unrel_res.response_json);
+        try std.testing.expect(std.mem.indexOf(u8, unrel_res.response_json, "\"reconciled\":true") == null);
+
+        var r_other = try store.WalReader.init(other_root_wal).replayVerified(io, gpa, .{ .repair_torn_tail = false });
+        defer r_other.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 1), r_other.summary.unknown_calls.len);
+
+        var r_unrel = try store.WalReader.init(other_sub_wal).replayVerified(io, gpa, .{ .repair_torn_tail = false });
+        defer r_unrel.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 1), r_unrel.summary.unknown_calls.len);
+    }
+    {
+        const sess_wt2 = try agent.Session.resumeFromLog(&allocs, io, pwal_wt, &ext, &reg);
+        defer sess_wt2.deinit();
+        const kids_reopen = try sess_wt2.listChildrenAlloc(gpa);
+        defer agent.Session.freeChildSummaries(gpa, kids_reopen);
+        try std.testing.expectEqual(@as(usize, 1), kids_reopen.len);
+        try std.testing.expectEqual(agent.SubagentStatus.interrupted, kids_reopen[0].status);
+    }
+}
+
+test "PR3-DST-4: Crash 2b child crash at safe step boundary preserves completed steps without auto-burning tokens" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "sessions/subagents");
+    try tmp.dir.createDirPath(io, "sessions/blobs");
+    const sdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "sessions" });
+    defer gpa.free(sdir);
+    const pwal = try std.fs.path.join(gpa, &.{ sdir, "s_pr3_c2b.wal" });
+    defer gpa.free(pwal);
+    const cwal = try store.formatChildWalPath(gpa, sdir, "child_safe_2b");
+    defer gpa.free(cwal);
+
+    // Child completed step 0 (read-only tool_committed) cleanly, then crashed before turn_end.
+    {
+        var cw = try store.WalWriter.open(io, cwal);
+        defer cw.deinit(io);
+        _ = try cw.appendBatchFsync(io, gpa, &.{
+            .{ .schema_ver = 2, .seq = 0, .kind = .session_meta, .turn_id = 0, .payload_json = "{\"session_id\":\"child_safe_2b\",\"parent_session_id\":\"s_pr3_c2b\",\"root_session_id\":\"s_pr3_c2b\",\"role\":\"explore\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"read files\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .step_assistant, .turn_id = 1, .step_idx = 0, .attempt_id = 1, .payload_json = "{\"finish\":\"tool_calls\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .tool_committed, .turn_id = 1, .step_idx = 0, .attempt_id = 1, .call_id = "call_c_read", .payload_json = "{\"read_only\":true,\"name\":\"read\",\"content\":\"STEP0_DATA\"}" },
+        });
+    }
+
+    {
+        var pw = try store.WalWriter.open(io, pwal);
+        defer pw.deinit(io);
+        _ = try pw.appendBatchFsync(io, gpa, &.{
+            .{ .schema_ver = 2, .seq = 0, .kind = .session_meta, .turn_id = 0, .payload_json = "{\"session_id\":\"s_pr3_c2b\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"delegate read\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .step_assistant, .turn_id = 1, .step_idx = 0, .attempt_id = 1, .payload_json = "{\"finish\":\"tool_calls\"}" },
+            .{
+                .schema_ver = 2,
+                .seq = 0,
+                .kind = .tool_dispatched,
+                .turn_id = 1,
+                .step_idx = 0,
+                .attempt_id = 1,
+                .call_id = "call_task_2b",
+                .payload_json = "{\"child_id\":\"child_safe_2b\",\"mode\":\"foreground\",\"host_op_id\":\"44444444444444444444444444444444\",\"role\":\"explore\"}",
+            },
+            .{
+                .schema_ver = 2,
+                .seq = 0,
+                .kind = .subagent_spawned,
+                .turn_id = 1,
+                .step_idx = 0,
+                .attempt_id = 1,
+                .call_id = "call_task_2b",
+                .payload_json = "{\"child_id\":\"child_safe_2b\",\"host_op_id\":\"44444444444444444444444444444444\"}",
+            },
+        });
+    }
+
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var srv = try addr.listen(io, .{ .reuse_address = true });
+    defer srv.deinit(io);
+    const ep = try gpa.print("http://127.0.0.1:{d}/v1", .{srv.socket.address.getPort()});
+    defer gpa.free(ep);
+
+    var mock: Pr3MockRouteServer = .{ .io = io, .gpa = gpa, .server = srv, .max_requests = 1, .mode = .safe_boundary_zero_calls };
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, ".", .{});
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const sess = try agent.Session.resumeFromLog(&allocs, io, pwal, &ext, &reg);
+    defer sess.deinit();
+    try sess.setProvider(ep, null, false);
+
+    // Zero HTTP inference calls MUST happen during crash recovery
+    try std.testing.expectEqual(@as(usize, 0), mock.http_calls.load(.acquire));
+    try std.testing.expect(!sess.hasWorkspaceWriteFence());
+
+    const kids = try sess.listChildrenAlloc(gpa);
+    defer agent.Session.freeChildSummaries(gpa, kids);
+    try std.testing.expectEqual(@as(usize, 1), kids.len);
+    try std.testing.expectEqual(agent.SubagentStatus.interrupted, kids[0].status);
+    try std.testing.expectEqual(@as(u32, 1), kids[0].steps);
+
+    // Child WAL received durable turn_end(interrupted) preserving step 0
+    var c_rep = try store.WalReader.init(cwal).replayVerified(io, gpa, .{ .repair_torn_tail = false });
+    defer c_rep.deinit(gpa);
+    var saw_step0_commit = false;
+    var saw_interrupted_end = false;
+    for (c_rep.records) |rec| {
+        if (rec.kind == .tool_committed and std.mem.eql(u8, rec.call_id, "call_c_read")) saw_step0_commit = true;
+        if (rec.kind == .turn_end and std.mem.indexOf(u8, rec.payload_json, "\"interrupted\"") != null) saw_interrupted_end = true;
+    }
+    try std.testing.expect(saw_step0_commit);
+    try std.testing.expect(saw_interrupted_end);
+}
+
+test "PR3-DST-5: Crash 3a child C3 turn_end + SHA-256 >4 KiB report auto-repairs parent receipt (plus tamper rejection)" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "sessions/subagents");
+    try tmp.dir.createDirPath(io, "sessions/blobs");
+    const sdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "sessions" });
+    defer gpa.free(sdir);
+    const bdir = try std.fs.path.join(gpa, &.{ sdir, "blobs" });
+    defer gpa.free(bdir);
+    const pwal = try std.fs.path.join(gpa, &.{ sdir, "s_pr3_c3a.wal" });
+    defer gpa.free(pwal);
+    const cwal = try store.formatChildWalPath(gpa, sdir, "child_done_3a");
+    defer gpa.free(cwal);
+
+    // Create >4 KiB verified child report in BlobStore
+    var blobs = store.BlobStore.init(bdir);
+    const big_inner = try gpa.alloc(u8, 4800);
+    defer gpa.free(big_inner);
+    @memset(big_inner, 'Z');
+    const report_json = try gpa.print("{{\"summary\":\"{s}\"}}", .{big_inner});
+    defer gpa.free(report_json);
+    var rref = try store.storePayloadWithRef(io, gpa, &blobs, report_json, 4096, "application/json");
+    defer rref.deinit(gpa);
+    var ref_w: std.Io.Writer.Allocating = .init(gpa);
+    defer ref_w.deinit();
+    try store.writePayloadRefJson(&ref_w.writer, &rref);
+    const ref_json = ref_w.written();
+
+    const te_payload = try gpa.print(
+        "{{\"status\":\"completed\",\"steps\":2,\"report_sha256\":\"{s}\",\"report_ref\":{s}}}",
+        .{ rref.sha256_hex, ref_json },
+    );
+    defer gpa.free(te_payload);
+
+    {
+        var cw = try store.WalWriter.open(io, cwal);
+        defer cw.deinit(io);
+        _ = try cw.appendBatchFsync(io, gpa, &.{
+            .{ .schema_ver = 2, .seq = 0, .kind = .session_meta, .turn_id = 0, .payload_json = "{\"session_id\":\"child_done_3a\",\"parent_session_id\":\"s_pr3_c3a\",\"root_session_id\":\"s_pr3_c3a\",\"role\":\"explore\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"big report\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_end, .turn_id = 1, .payload_json = te_payload },
+        });
+    }
+
+    {
+        var pw = try store.WalWriter.open(io, pwal);
+        defer pw.deinit(io);
+        _ = try pw.appendBatchFsync(io, gpa, &.{
+            .{ .schema_ver = 2, .seq = 0, .kind = .session_meta, .turn_id = 0, .payload_json = "{\"session_id\":\"s_pr3_c3a\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"delegate big\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .step_assistant, .turn_id = 1, .step_idx = 0, .attempt_id = 1, .payload_json = "{\"finish\":\"tool_calls\"}" },
+            .{
+                .schema_ver = 2,
+                .seq = 0,
+                .kind = .tool_dispatched,
+                .turn_id = 1,
+                .step_idx = 0,
+                .attempt_id = 1,
+                .call_id = "call_task_3a",
+                .payload_json = "{\"child_id\":\"child_done_3a\",\"mode\":\"foreground\",\"host_op_id\":\"55555555555555555555555555555555\",\"role\":\"explore\"}",
+            },
+            .{
+                .schema_ver = 2,
+                .seq = 0,
+                .kind = .subagent_spawned,
+                .turn_id = 1,
+                .step_idx = 0,
+                .attempt_id = 1,
+                .call_id = "call_task_3a",
+                .payload_json = "{\"child_id\":\"child_done_3a\",\"host_op_id\":\"55555555555555555555555555555555\"}",
+            },
+        });
+    }
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, ".", .{});
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    // 1. Positive path: SHA-256 verified report auto-backfills parent P3 tool_committed + subagent_report
+    {
+        const sess = try agent.Session.resumeFromLog(&allocs, io, pwal, &ext, &reg);
+        defer sess.deinit();
+        try std.testing.expect(!sess.hasUnknownCalls());
+        const kids = try sess.listChildrenAlloc(gpa);
+        defer agent.Session.freeChildSummaries(gpa, kids);
+        try std.testing.expectEqual(@as(usize, 1), kids.len);
+        try std.testing.expectEqual(agent.SubagentStatus.completed, kids[0].status);
+
+        var p_rep = try store.WalReader.init(pwal).replayVerified(io, gpa, .{ .repair_torn_tail = false });
+        defer p_rep.deinit(gpa);
+        var has_commit = false;
+        var has_report = false;
+        for (p_rep.records) |rec| {
+            if (rec.kind == .tool_committed and std.mem.eql(u8, rec.call_id, "call_task_3a")) has_commit = true;
+            if (rec.kind == .subagent_report and std.mem.eql(u8, rec.call_id, "call_task_3a")) has_report = true;
+        }
+        try std.testing.expect(has_commit);
+        try std.testing.expect(has_report);
+    }
+
+    // 2. Tampered blob negative check: mutating 1 byte of BlobStore payload blocks .completed promotion
+    const pwal_tamper = try std.fs.path.join(gpa, &.{ sdir, "s_pr3_c3a_tamper.wal" });
+    defer gpa.free(pwal_tamper);
+    {
+        var pw = try store.WalWriter.open(io, pwal_tamper);
+        defer pw.deinit(io);
+        _ = try pw.appendBatchFsync(io, gpa, &.{
+            .{ .schema_ver = 2, .seq = 0, .kind = .session_meta, .turn_id = 0, .payload_json = "{\"session_id\":\"s_pr3_c3a_tamper\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"delegate big\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .step_assistant, .turn_id = 1, .step_idx = 0, .attempt_id = 1, .payload_json = "{\"finish\":\"tool_calls\"}" },
+            .{
+                .schema_ver = 2,
+                .seq = 0,
+                .kind = .tool_dispatched,
+                .turn_id = 1,
+                .step_idx = 0,
+                .attempt_id = 1,
+                .call_id = "call_task_3a_t",
+                .payload_json = "{\"child_id\":\"child_done_3a\",\"mode\":\"foreground\",\"host_op_id\":\"66666666666666666666666666666666\",\"role\":\"explore\"}",
+            },
+            .{
+                .schema_ver = 2,
+                .seq = 0,
+                .kind = .subagent_spawned,
+                .turn_id = 1,
+                .step_idx = 0,
+                .attempt_id = 1,
+                .call_id = "call_task_3a_t",
+                .payload_json = "{\"child_id\":\"child_done_3a\",\"host_op_id\":\"66666666666666666666666666666666\"}",
+            },
+        });
+    }
+    const blob_name = try gpa.print("blob_{d}.dat", .{rref.blob_id.?});
+    defer gpa.free(blob_name);
+    const blob_file = try std.fs.path.join(gpa, &.{ bdir, blob_name });
+    defer gpa.free(blob_file);
+    {
+        var bf = try std.Io.Dir.cwd().openFile(io, blob_file, .{ .mode = .read_write });
+        defer bf.close(io);
+        try bf.writePositionalAll(io, "X", 20);
+    }
+    var tree_tamper = try store.WalReader.init(pwal_tamper).replaySessionTreeVerified(io, gpa, &blobs, .{ .repair_torn_tail = false });
+    defer tree_tamper.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 1), tree_tamper.children.len);
+    try std.testing.expectEqual(store.ChildRecoveryStatus.needs_reconciliation, tree_tamper.children[0].child_status);
+
+    // 3. Multi-depth descendant recovery (depth > 1):
+    // grandchild completes C3 turn_end + verified report, intermediate child crashes before committing grandchild task.
+    // Root recovery must recover grandchild recursively, NOT mark intermediate child as needs_reconciliation.
+    const pwal_d2 = try std.fs.path.join(gpa, &.{ sdir, "s_pr3_d2.wal" });
+    defer gpa.free(pwal_d2);
+    const cwal_mid = try store.formatChildWalPath(gpa, sdir, "child_mid_d2");
+    defer gpa.free(cwal_mid);
+    const cwal_gc = try store.formatChildWalPath(gpa, sdir, "child_gc_d2");
+    defer gpa.free(cwal_gc);
+
+    const gc_rep = "{\"summary\":\"grandchild verified\"}";
+    var gc_ref = try store.storePayloadWithRef(io, gpa, &blobs, gc_rep, 0, "application/json");
+    defer gc_ref.deinit(gpa);
+    var gc_ref_w: std.Io.Writer.Allocating = .init(gpa);
+    defer gc_ref_w.deinit();
+    try store.writePayloadRefJson(&gc_ref_w.writer, &gc_ref);
+    const gc_te = try gpa.print("{{\"status\":\"completed\",\"report_sha256\":\"{s}\",\"report_ref\":{s}}}", .{ gc_ref.sha256_hex[0..], gc_ref_w.written() });
+    defer gpa.free(gc_te);
+
+    {
+        var gcw = try store.WalWriter.open(io, cwal_gc);
+        defer gcw.deinit(io);
+        _ = try gcw.appendBatchFsync(io, gpa, &.{
+            .{ .schema_ver = 2, .seq = 0, .kind = .session_meta, .turn_id = 0, .payload_json = "{\"session_id\":\"child_gc_d2\",\"parent_session_id\":\"child_mid_d2\",\"root_session_id\":\"s_pr3_d2\",\"role\":\"explore\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"leaf work\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .step_assistant, .turn_id = 1, .step_idx = 0, .attempt_id = 1, .payload_json = "{\"content\":\"grandchild done\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_end, .turn_id = 1, .step_idx = 0, .attempt_id = 1, .payload_json = gc_te },
+        });
+    }
+    {
+        var mw = try store.WalWriter.open(io, cwal_mid);
+        defer mw.deinit(io);
+        _ = try mw.appendBatchFsync(io, gpa, &.{
+            .{ .schema_ver = 2, .seq = 0, .kind = .session_meta, .turn_id = 0, .payload_json = "{\"session_id\":\"child_mid_d2\",\"parent_session_id\":\"s_pr3_d2\",\"root_session_id\":\"s_pr3_d2\",\"role\":\"worker\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"mid delegate\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .step_assistant, .turn_id = 1, .step_idx = 0, .attempt_id = 1, .payload_json = "{\"finish\":\"tool_calls\"}" },
+            .{
+                .schema_ver = 2,
+                .seq = 0,
+                .kind = .tool_dispatched,
+                .turn_id = 1,
+                .step_idx = 0,
+                .attempt_id = 1,
+                .call_id = "call_gc_d2",
+                .payload_json = "{\"child_id\":\"child_gc_d2\",\"mode\":\"foreground\",\"host_op_id\":\"77777777777777777777777777777777\",\"role\":\"explore\"}",
+            },
+            .{
+                .schema_ver = 2,
+                .seq = 0,
+                .kind = .subagent_spawned,
+                .turn_id = 1,
+                .step_idx = 0,
+                .attempt_id = 1,
+                .call_id = "call_gc_d2",
+                .payload_json = "{\"child_id\":\"child_gc_d2\",\"host_op_id\":\"77777777777777777777777777777777\"}",
+            },
+        });
+    }
+    {
+        var rw = try store.WalWriter.open(io, pwal_d2);
+        defer rw.deinit(io);
+        _ = try rw.appendBatchFsync(io, gpa, &.{
+            .{ .schema_ver = 2, .seq = 0, .kind = .session_meta, .turn_id = 0, .payload_json = "{\"session_id\":\"s_pr3_d2\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"root delegate\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .step_assistant, .turn_id = 1, .step_idx = 0, .attempt_id = 1, .payload_json = "{\"finish\":\"tool_calls\"}" },
+            .{
+                .schema_ver = 2,
+                .seq = 0,
+                .kind = .tool_dispatched,
+                .turn_id = 1,
+                .step_idx = 0,
+                .attempt_id = 1,
+                .call_id = "call_mid_d2",
+                .payload_json = "{\"child_id\":\"child_mid_d2\",\"mode\":\"foreground\",\"host_op_id\":\"88888888888888888888888888888888\",\"role\":\"worker\"}",
+            },
+            .{
+                .schema_ver = 2,
+                .seq = 0,
+                .kind = .subagent_spawned,
+                .turn_id = 1,
+                .step_idx = 0,
+                .attempt_id = 1,
+                .call_id = "call_mid_d2",
+                .payload_json = "{\"child_id\":\"child_mid_d2\",\"host_op_id\":\"88888888888888888888888888888888\"}",
+            },
+        });
+    }
+
+    {
+        const sess_d2 = try agent.Session.resumeFromLog(&allocs, io, pwal_d2, &ext, &reg);
+        defer sess_d2.deinit();
+
+        try std.testing.expect(!sess_d2.hasWorkspaceWriteFence());
+        const kids = try sess_d2.listChildrenAlloc(gpa);
+        defer agent.Session.freeChildSummaries(gpa, kids);
+        try std.testing.expectEqual(@as(usize, 1), kids.len);
+        // Intermediate child was waiting at safe task boundary -> .interrupted, NOT .needs_reconciliation
+        try std.testing.expectEqual(agent.SubagentStatus.interrupted, kids[0].status);
+
+        // Intermediate child's WAL must have grandchild's tool_committed backfilled durably
+        var mid_rep = try store.WalReader.init(cwal_mid).replayVerified(io, gpa, .{ .repair_torn_tail = false });
+        defer mid_rep.deinit(gpa);
+        var has_gc_commit = false;
+        for (mid_rep.records) |rec| {
+            if (rec.kind == .tool_committed and std.mem.eql(u8, rec.call_id, "call_gc_d2")) has_gc_commit = true;
+        }
+        try std.testing.expect(has_gc_commit);
+    }
+
+    // 4. Live nested spawning via Session.spawn (depth=2) must write grandchild into flat <sessions_dir>/subagents/
+    //    matching replaySessionTreeVerified's recursive layout (zero subagents/subagents/ drift).
+    const pwal_live_d2 = try std.fs.path.join(gpa, &.{ sdir, "s_pr3_live_d2.wal" });
+    defer gpa.free(pwal_live_d2);
+    var mid_live_id: []u8 = &.{};
+    defer if (mid_live_id.len > 0) gpa.free(mid_live_id);
+    var gc_live_id: []u8 = &.{};
+    defer if (gc_live_id.len > 0) gpa.free(gc_live_id);
+    var mid_live_wal: []u8 = &.{};
+    defer if (mid_live_wal.len > 0) gpa.free(mid_live_wal);
+    var gc_live_wal: []u8 = &.{};
+    defer if (gc_live_wal.len > 0) gpa.free(gc_live_wal);
+    {
+        const mgr = try agent.SessionManager.create(&allocs, io, .{ .blob_dir = bdir });
+        defer mgr.deinit();
+        const root_entry = try mgr.createRootSession("root_live_d2", .{
+            .endpoint_url = "http://127.0.0.1:9/v1",
+            .wal_path = pwal_live_d2,
+            .sessions_dir = sdir,
+            .blob_dir = bdir,
+            .max_child_depth = 2,
+        }, &ext, &reg);
+
+        var sp_mid = try root_entry.session.spawn(gpa, .{
+            .objective = "live nested mid",
+            .role = "explore",
+            .call_id = "call_live_mid",
+            .mode = .background,
+        });
+        defer sp_mid.deinit(gpa);
+        mid_live_id = try gpa.dupe(u8, sp_mid.child_session_id);
+        const kids_mid = try root_entry.session.listChildrenAlloc(gpa);
+        defer agent.Session.freeChildSummaries(gpa, kids_mid);
+        try std.testing.expectEqual(@as(usize, 1), kids_mid.len);
+        mid_live_wal = try gpa.dupe(u8, kids_mid[0].wal_path);
+
+        const mid_entry = root_entry.session.acquireTreeSessionLease(sp_mid.child_session_id) orelse return error.TestUnexpectedResult;
+        defer root_entry.session.releaseTreeSessionLease(mid_entry);
+
+        var sp_gc = try mid_entry.session.spawn(gpa, .{
+            .objective = "live nested gc",
+            .role = "explore",
+            .call_id = "call_live_gc",
+            .mode = .background,
+        });
+        defer sp_gc.deinit(gpa);
+        gc_live_id = try gpa.dupe(u8, sp_gc.child_session_id);
+        const kids_gc = try mid_entry.session.listChildrenAlloc(gpa);
+        defer agent.Session.freeChildSummaries(gpa, kids_gc);
+        try std.testing.expectEqual(@as(usize, 1), kids_gc.len);
+        gc_live_wal = try gpa.dupe(u8, kids_gc[0].wal_path);
+
+        try std.testing.expect(store.isSubagentWalPath(gc_live_wal));
+        try std.testing.expectEqualStrings(
+            std.fs.path.dirname(mid_live_wal).?,
+            std.fs.path.dirname(gc_live_wal).?,
+        );
+    }
+
+    // Seed parent/mid P1+P2 delegation records referencing live-spawned child IDs and complete grandchild C3 turn_end
+    {
+        var pw = try store.WalWriter.open(io, pwal_live_d2);
+        defer pw.deinit(io);
+        var p_rep = try store.WalReader.init(pwal_live_d2).replayVerified(io, gpa, .{ .repair_torn_tail = false });
+        defer p_rep.deinit(gpa);
+        pw.next_seq = p_rep.summary.last_seq + 1;
+        const p_disp = try gpa.print("{{\"child_id\":\"{s}\",\"mode\":\"foreground\",\"host_op_id\":\"12121212121212121212121212121212\",\"role\":\"explore\"}}", .{mid_live_id});
+        defer gpa.free(p_disp);
+        const p_sp = try gpa.print("{{\"child_id\":\"{s}\",\"host_op_id\":\"12121212121212121212121212121212\"}}", .{mid_live_id});
+        defer gpa.free(p_sp);
+        _ = try pw.appendBatchFsync(io, gpa, &.{
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_accepted, .turn_id = 2, .payload_json = "{\"prompt\":\"live root\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .step_assistant, .turn_id = 2, .step_idx = 0, .attempt_id = 1, .payload_json = "{\"finish\":\"tool_calls\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .tool_dispatched, .turn_id = 2, .step_idx = 0, .attempt_id = 1, .call_id = "call_live_mid", .payload_json = p_disp },
+            .{ .schema_ver = 2, .seq = 0, .kind = .subagent_spawned, .turn_id = 2, .step_idx = 0, .attempt_id = 1, .call_id = "call_live_mid", .payload_json = p_sp },
+        });
+    }
+    {
+        var mw = try store.WalWriter.open(io, mid_live_wal);
+        defer mw.deinit(io);
+        var m_rep = try store.WalReader.init(mid_live_wal).replayVerified(io, gpa, .{ .repair_torn_tail = false });
+        defer m_rep.deinit(gpa);
+        mw.next_seq = m_rep.summary.last_seq + 1;
+        const m_disp = try gpa.print("{{\"child_id\":\"{s}\",\"mode\":\"foreground\",\"host_op_id\":\"34343434343434343434343434343434\",\"role\":\"explore\"}}", .{gc_live_id});
+        defer gpa.free(m_disp);
+        const m_sp = try gpa.print("{{\"child_id\":\"{s}\",\"host_op_id\":\"34343434343434343434343434343434\"}}", .{gc_live_id});
+        defer gpa.free(m_sp);
+        _ = try mw.appendBatchFsync(io, gpa, &.{
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_accepted, .turn_id = 2, .payload_json = "{\"prompt\":\"live nested mid\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .step_assistant, .turn_id = 2, .step_idx = 0, .attempt_id = 1, .payload_json = "{\"finish\":\"tool_calls\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .tool_dispatched, .turn_id = 2, .step_idx = 0, .attempt_id = 1, .call_id = "call_live_gc", .payload_json = m_disp },
+            .{ .schema_ver = 2, .seq = 0, .kind = .subagent_spawned, .turn_id = 2, .step_idx = 0, .attempt_id = 1, .call_id = "call_live_gc", .payload_json = m_sp },
+        });
+    }
+    {
+        var gcw = try store.WalWriter.open(io, gc_live_wal);
+        defer gcw.deinit(io);
+        var g_rep = try store.WalReader.init(gc_live_wal).replayVerified(io, gpa, .{ .repair_torn_tail = false });
+        defer g_rep.deinit(gpa);
+        gcw.next_seq = g_rep.summary.last_seq + 1;
+        _ = try gcw.appendBatchFsync(io, gpa, &.{
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_accepted, .turn_id = 2, .payload_json = "{\"prompt\":\"live nested gc\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .step_assistant, .turn_id = 2, .step_idx = 0, .attempt_id = 1, .payload_json = "{\"content\":\"live gc ok\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_end, .turn_id = 2, .step_idx = 0, .attempt_id = 1, .payload_json = gc_te },
+        });
+    }
+
+    {
+        const sess_live_d2 = try agent.Session.resumeFromLog(&allocs, io, pwal_live_d2, &ext, &reg);
+        defer sess_live_d2.deinit();
+
+        try std.testing.expect(!sess_live_d2.hasWorkspaceWriteFence());
+        const kids = try sess_live_d2.listChildrenAlloc(gpa);
+        defer agent.Session.freeChildSummaries(gpa, kids);
+        try std.testing.expectEqual(@as(usize, 1), kids.len);
+        try std.testing.expectEqual(agent.SubagentStatus.interrupted, kids[0].status);
+
+        var mid_rep = try store.WalReader.init(mid_live_wal).replayVerified(io, gpa, .{ .repair_torn_tail = false });
+        defer mid_rep.deinit(gpa);
+        var has_live_gc_commit = false;
+        for (mid_rep.records) |rec| {
+            if (rec.kind == .tool_committed and std.mem.eql(u8, rec.call_id, "call_live_gc")) has_live_gc_commit = true;
+        }
+        try std.testing.expect(has_live_gc_commit);
+    }
+
+    // 5. Unconsumed background child completion mailbox restoration:
+    //    - Background child finishes C3 turn_end, parent crashes after background receipt (before wait_agent).
+    //    - Resuming once restores pending_completions (even after backfilling subagent_report); resuming a 2nd time still restores it until consumed.
+    //    - Once wait_agent commits, subsequent resume does NOT re-populate pending_completions.
+    const pwal_bg = try std.fs.path.join(gpa, &.{ sdir, "s_pr3_bg_mb.wal" });
+    defer gpa.free(pwal_bg);
+    const cwal_bg = try store.formatChildWalPath(gpa, sdir, "child_bg_mb");
+    defer gpa.free(cwal_bg);
+    {
+        var gbw = try store.WalWriter.open(io, cwal_bg);
+        defer gbw.deinit(io);
+        _ = try gbw.appendBatchFsync(io, gpa, &.{
+            .{ .schema_ver = 2, .seq = 0, .kind = .session_meta, .turn_id = 0, .payload_json = "{\"session_id\":\"child_bg_mb\",\"parent_session_id\":\"s_pr3_bg_mb\",\"root_session_id\":\"s_pr3_bg_mb\",\"role\":\"explore\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"bg task\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .step_assistant, .turn_id = 1, .step_idx = 0, .attempt_id = 1, .payload_json = "{\"content\":\"bg ok\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_end, .turn_id = 1, .step_idx = 0, .attempt_id = 1, .payload_json = gc_te },
+        });
+    }
+    {
+        var pbw = try store.WalWriter.open(io, pwal_bg);
+        defer pbw.deinit(io);
+        _ = try pbw.appendBatchFsync(io, gpa, &.{
+            .{ .schema_ver = 2, .seq = 0, .kind = .session_meta, .turn_id = 0, .payload_json = "{\"session_id\":\"s_pr3_bg_mb\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"spawn bg\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .step_assistant, .turn_id = 1, .step_idx = 0, .attempt_id = 1, .payload_json = "{\"finish\":\"tool_calls\"}" },
+            .{
+                .schema_ver = 2,
+                .seq = 0,
+                .kind = .tool_dispatched,
+                .turn_id = 1,
+                .step_idx = 0,
+                .attempt_id = 1,
+                .call_id = "call_bg_task",
+                .payload_json = "{\"child_id\":\"child_bg_mb\",\"mode\":\"background\",\"host_op_id\":\"99999999999999999999999999999999\",\"role\":\"explore\"}",
+            },
+            .{
+                .schema_ver = 2,
+                .seq = 0,
+                .kind = .subagent_spawned,
+                .turn_id = 1,
+                .step_idx = 0,
+                .attempt_id = 1,
+                .call_id = "call_bg_task",
+                .payload_json = "{\"child_id\":\"child_bg_mb\",\"host_op_id\":\"99999999999999999999999999999999\"}",
+            },
+            .{
+                .schema_ver = 2,
+                .seq = 0,
+                .kind = .tool_committed,
+                .turn_id = 1,
+                .step_idx = 0,
+                .attempt_id = 1,
+                .call_id = "call_bg_task",
+                .payload_json = "{\"read_only\":false,\"name\":\"task\",\"child_id\":\"child_bg_mb\",\"background_receipt\":true,\"host_op_id\":\"99999999999999999999999999999999\",\"is_error\":false,\"content\":\"{\\\"status\\\":\\\"running\\\"}\"}",
+            },
+        });
+    }
+
+    // 1st resume: backfills subagent_report AND restores unconsumed completion mailbox
+    {
+        const s_bg1 = try agent.Session.resumeFromLog(&allocs, io, pwal_bg, &ext, &reg);
+        defer s_bg1.deinit();
+        const ids = [_][]const u8{"child_bg_mb"};
+        var comp_opt = try s_bg1.waitAny(gpa, &ids, null);
+        try std.testing.expect(comp_opt != null);
+        defer comp_opt.?.deinit(gpa);
+        try std.testing.expectEqual(agent.TurnEndStatus.completed, comp_opt.?.status);
+        try std.testing.expect(std.mem.indexOf(u8, comp_opt.?.report_json, "grandchild verified") != null);
+    }
+    // 2nd resume before any durable wait_agent: still restores unconsumed completion (subagent_report alone != consumed)
+    {
+        const s_bg2 = try agent.Session.resumeFromLog(&allocs, io, pwal_bg, &ext, &reg);
+        defer s_bg2.deinit();
+        const ids = [_][]const u8{"child_bg_mb"};
+        var comp_opt2 = try s_bg2.waitAny(gpa, &ids, null);
+        try std.testing.expect(comp_opt2 != null);
+        comp_opt2.?.deinit(gpa);
+    }
+    // Record durable wait_agent consumption on parent WAL, then 3rd resume must NOT re-queue completion
+    {
+        var pbw2 = try store.WalWriter.open(io, pwal_bg);
+        defer pbw2.deinit(io);
+        var p_rep = try store.WalReader.init(pwal_bg).replayVerified(io, gpa, .{ .repair_torn_tail = false });
+        defer p_rep.deinit(gpa);
+        pbw2.next_seq = p_rep.summary.last_seq + 1;
+        _ = try pbw2.appendBatchFsync(io, gpa, &.{
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_accepted, .turn_id = 2, .payload_json = "{\"prompt\":\"wait\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .step_assistant, .turn_id = 2, .step_idx = 0, .attempt_id = 1, .payload_json = "{\"finish\":\"tool_calls\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .tool_dispatched, .turn_id = 2, .step_idx = 0, .attempt_id = 1, .call_id = "call_wait_bg", .payload_json = "{\"name\":\"wait_agent\"}" },
+            .{
+                .schema_ver = 2,
+                .seq = 0,
+                .kind = .tool_committed,
+                .turn_id = 2,
+                .step_idx = 0,
+                .attempt_id = 1,
+                .call_id = "call_wait_bg",
+                .payload_json = "{\"read_only\":true,\"name\":\"wait_agent\",\"is_error\":false,\"content\":\"{\\\"child_session_id\\\":\\\"child_bg_mb\\\",\\\"status\\\":\\\"completed\\\"}\"}",
+            },
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_end, .turn_id = 2, .step_idx = 0, .attempt_id = 1, .payload_json = "{\"status\":\"completed\"}" },
+        });
+    }
+    {
+        const s_bg3 = try agent.Session.resumeFromLog(&allocs, io, pwal_bg, &ext, &reg);
+        defer s_bg3.deinit();
+        const ids = [_][]const u8{"child_bg_mb"};
+        const comp_opt3 = try s_bg3.waitAny(gpa, &ids, null);
+        try std.testing.expect(comp_opt3 == null);
+    }
+
+    // 6. Background child safe-boundary crash (no turn_end yet) must backfill turn_end + reload + restore completion on FIRST resume
+    const pwal_bg_safe = try std.fs.path.join(gpa, &.{ sdir, "s_pr3_bg_safe.wal" });
+    defer gpa.free(pwal_bg_safe);
+    const cwal_bg_safe = try store.formatChildWalPath(gpa, sdir, "child_bg_safe");
+    defer gpa.free(cwal_bg_safe);
+    {
+        var gbw = try store.WalWriter.open(io, cwal_bg_safe);
+        defer gbw.deinit(io);
+        _ = try gbw.appendBatchFsync(io, gpa, &.{
+            .{ .schema_ver = 2, .seq = 0, .kind = .session_meta, .turn_id = 0, .payload_json = "{\"session_id\":\"child_bg_safe\",\"parent_session_id\":\"s_pr3_bg_safe\",\"root_session_id\":\"s_pr3_bg_safe\",\"role\":\"explore\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"bg safe\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .step_assistant, .turn_id = 1, .step_idx = 0, .attempt_id = 1, .payload_json = "{\"content\":\"partial safe step\"}" },
+        });
+    }
+    {
+        var pbw = try store.WalWriter.open(io, pwal_bg_safe);
+        defer pbw.deinit(io);
+        _ = try pbw.appendBatchFsync(io, gpa, &.{
+            .{ .schema_ver = 2, .seq = 0, .kind = .session_meta, .turn_id = 0, .payload_json = "{\"session_id\":\"s_pr3_bg_safe\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"spawn bg safe\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .step_assistant, .turn_id = 1, .step_idx = 0, .attempt_id = 1, .payload_json = "{\"finish\":\"tool_calls\"}" },
+            .{
+                .schema_ver = 2,
+                .seq = 0,
+                .kind = .tool_dispatched,
+                .turn_id = 1,
+                .step_idx = 0,
+                .attempt_id = 1,
+                .call_id = "call_bg_safe",
+                .payload_json = "{\"child_id\":\"child_bg_safe\",\"mode\":\"background\",\"host_op_id\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"role\":\"explore\"}",
+            },
+            .{
+                .schema_ver = 2,
+                .seq = 0,
+                .kind = .subagent_spawned,
+                .turn_id = 1,
+                .step_idx = 0,
+                .attempt_id = 1,
+                .call_id = "call_bg_safe",
+                .payload_json = "{\"child_id\":\"child_bg_safe\",\"host_op_id\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}",
+            },
+            .{
+                .schema_ver = 2,
+                .seq = 0,
+                .kind = .tool_committed,
+                .turn_id = 1,
+                .step_idx = 0,
+                .attempt_id = 1,
+                .call_id = "call_bg_safe",
+                .payload_json = "{\"read_only\":false,\"name\":\"task\",\"child_id\":\"child_bg_safe\",\"background_receipt\":true,\"host_op_id\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"is_error\":false,\"content\":\"{\\\"status\\\":\\\"running\\\"}\"}",
+            },
+        });
+    }
+    {
+        const s_bg_safe = try agent.Session.resumeFromLog(&allocs, io, pwal_bg_safe, &ext, &reg);
+        defer s_bg_safe.deinit();
+        const ids = [_][]const u8{"child_bg_safe"};
+        var comp_opt = try s_bg_safe.waitAny(gpa, &ids, null);
+        try std.testing.expect(comp_opt != null);
+        defer comp_opt.?.deinit(gpa);
+        try std.testing.expectEqual(agent.TurnEndStatus.interrupted, comp_opt.?.status);
+        try std.testing.expect(std.mem.indexOf(u8, comp_opt.?.report_json, "partial safe step") != null);
+    }
+
+    // 7. Multi-turn send_input background child: Turn 1 + Turn 2 unconsumed, then Turn 1 consumed -> Turn 2 preserved, Turn 1 not repeated
+    const pwal_mt = try std.fs.path.join(gpa, &.{ sdir, "s_pr3_bg_mt.wal" });
+    defer gpa.free(pwal_mt);
+    const cwal_mt = try store.formatChildWalPath(gpa, sdir, "child_bg_mt");
+    defer gpa.free(cwal_mt);
+    const r1_json = "{\"summary\":\"turn1 report\"}";
+    var r1_ref = try store.storePayloadWithRef(io, gpa, &blobs, r1_json, 0, "application/json");
+    defer r1_ref.deinit(gpa);
+    var r1_w: std.Io.Writer.Allocating = .init(gpa);
+    defer r1_w.deinit();
+    try store.writePayloadRefJson(&r1_w.writer, &r1_ref);
+    const te1 = try gpa.print("{{\"status\":\"completed\",\"report_sha256\":\"{s}\",\"report_ref\":{s}}}", .{ r1_ref.sha256_hex[0..], r1_w.written() });
+    defer gpa.free(te1);
+
+    const r2_json = "{\"summary\":\"turn2 report\"}";
+    var r2_ref = try store.storePayloadWithRef(io, gpa, &blobs, r2_json, 0, "application/json");
+    defer r2_ref.deinit(gpa);
+    var r2_w: std.Io.Writer.Allocating = .init(gpa);
+    defer r2_w.deinit();
+    try store.writePayloadRefJson(&r2_w.writer, &r2_ref);
+    const te2 = try gpa.print("{{\"status\":\"completed\",\"report_sha256\":\"{s}\",\"report_ref\":{s}}}", .{ r2_ref.sha256_hex[0..], r2_w.written() });
+    defer gpa.free(te2);
+
+    {
+        var gmw = try store.WalWriter.open(io, cwal_mt);
+        defer gmw.deinit(io);
+        _ = try gmw.appendBatchFsync(io, gpa, &.{
+            .{ .schema_ver = 2, .seq = 0, .kind = .session_meta, .turn_id = 0, .payload_json = "{\"session_id\":\"child_bg_mt\",\"parent_session_id\":\"s_pr3_bg_mt\",\"root_session_id\":\"s_pr3_bg_mt\",\"role\":\"explore\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"t1\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .step_assistant, .turn_id = 1, .step_idx = 0, .attempt_id = 1, .payload_json = "{\"content\":\"t1\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_end, .turn_id = 1, .step_idx = 0, .attempt_id = 1, .payload_json = te1 },
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_accepted, .turn_id = 2, .payload_json = "{\"prompt\":\"t2\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .step_assistant, .turn_id = 2, .step_idx = 0, .attempt_id = 1, .payload_json = "{\"content\":\"t2\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_end, .turn_id = 2, .step_idx = 0, .attempt_id = 1, .payload_json = te2 },
+        });
+    }
+    {
+        var pmw = try store.WalWriter.open(io, pwal_mt);
+        defer pmw.deinit(io);
+        _ = try pmw.appendBatchFsync(io, gpa, &.{
+            .{ .schema_ver = 2, .seq = 0, .kind = .session_meta, .turn_id = 0, .payload_json = "{\"session_id\":\"s_pr3_bg_mt\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"spawn mt\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .step_assistant, .turn_id = 1, .step_idx = 0, .attempt_id = 1, .payload_json = "{\"finish\":\"tool_calls\"}" },
+            .{
+                .schema_ver = 2,
+                .seq = 0,
+                .kind = .tool_dispatched,
+                .turn_id = 1,
+                .step_idx = 0,
+                .attempt_id = 1,
+                .call_id = "call_mt_task",
+                .payload_json = "{\"child_id\":\"child_bg_mt\",\"mode\":\"background\",\"host_op_id\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"role\":\"explore\"}",
+            },
+            .{
+                .schema_ver = 2,
+                .seq = 0,
+                .kind = .subagent_spawned,
+                .turn_id = 1,
+                .step_idx = 0,
+                .attempt_id = 1,
+                .call_id = "call_mt_task",
+                .payload_json = "{\"child_id\":\"child_bg_mt\",\"host_op_id\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}",
+            },
+            .{
+                .schema_ver = 2,
+                .seq = 0,
+                .kind = .tool_committed,
+                .turn_id = 1,
+                .step_idx = 0,
+                .attempt_id = 1,
+                .call_id = "call_mt_task",
+                .payload_json = "{\"read_only\":false,\"name\":\"task\",\"child_id\":\"child_bg_mt\",\"background_receipt\":true,\"host_op_id\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"is_error\":false,\"content\":\"{\\\"status\\\":\\\"running\\\"}\"}",
+            },
+        });
+    }
+    // Neither turn consumed: must restore BOTH Turn 1 then Turn 2 in order
+    {
+        const s_mt1 = try agent.Session.resumeFromLog(&allocs, io, pwal_mt, &ext, &reg);
+        defer s_mt1.deinit();
+        const ids = [_][]const u8{"child_bg_mt"};
+        var c1 = (try s_mt1.waitAny(gpa, &ids, null)).?;
+        defer c1.deinit(gpa);
+        try std.testing.expectEqual(@as(u64, 1), c1.child_turn_id);
+        try std.testing.expect(std.mem.indexOf(u8, c1.report_json, "turn1 report") != null);
+        var c2 = (try s_mt1.waitAny(gpa, &ids, null)).?;
+        defer c2.deinit(gpa);
+        try std.testing.expectEqual(@as(u64, 2), c2.child_turn_id);
+        try std.testing.expect(std.mem.indexOf(u8, c2.report_json, "turn2 report") != null);
+    }
+    // Now durably consume ONLY Turn 1 (paired wait_agent tool_committed + subagent_report); resume must restore ONLY Turn 2!
+    {
+        var pmw2 = try store.WalWriter.open(io, pwal_mt);
+        defer pmw2.deinit(io);
+        var m_rep = try store.WalReader.init(pwal_mt).replayVerified(io, gpa, .{ .repair_torn_tail = false });
+        defer m_rep.deinit(gpa);
+        pmw2.next_seq = m_rep.summary.last_seq + 1;
+        _ = try pmw2.appendBatchFsync(io, gpa, &.{
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_accepted, .turn_id = 2, .payload_json = "{\"prompt\":\"wait t1\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .step_assistant, .turn_id = 2, .step_idx = 0, .attempt_id = 1, .payload_json = "{\"finish\":\"tool_calls\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .tool_dispatched, .turn_id = 2, .step_idx = 0, .attempt_id = 1, .call_id = "call_wait_mt1", .payload_json = "{\"name\":\"wait_agent\"}" },
+            .{
+                .schema_ver = 2,
+                .seq = 0,
+                .kind = .tool_committed,
+                .turn_id = 2,
+                .step_idx = 0,
+                .attempt_id = 1,
+                .call_id = "call_wait_mt1",
+                .payload_json = "{\"read_only\":true,\"name\":\"wait_agent\",\"is_error\":false,\"content\":\"{\\\"child_session_id\\\":\\\"child_bg_mt\\\",\\\"status\\\":\\\"completed\\\"}\"}",
+            },
+            .{
+                .schema_ver = 2,
+                .seq = 0,
+                .kind = .subagent_report,
+                .turn_id = 2,
+                .step_idx = 0,
+                .attempt_id = 1,
+                .call_id = "call_wait_mt1",
+                .payload_json = "{\"host_op_id\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"child_id\":\"child_bg_mt\",\"child_generation\":0,\"child_turn_id\":1,\"status\":\"completed\"}",
+            },
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_end, .turn_id = 2, .step_idx = 0, .attempt_id = 1, .payload_json = "{\"status\":\"completed\"}" },
+        });
+    }
+    {
+        const s_mt2 = try agent.Session.resumeFromLog(&allocs, io, pwal_mt, &ext, &reg);
+        defer s_mt2.deinit();
+        const ids = [_][]const u8{"child_bg_mt"};
+        var only_t2 = (try s_mt2.waitAny(gpa, &ids, null)).?;
+        defer only_t2.deinit(gpa);
+        try std.testing.expectEqual(@as(u64, 2), only_t2.child_turn_id);
+        try std.testing.expect(std.mem.indexOf(u8, only_t2.report_json, "turn2 report") != null);
+        try std.testing.expect((try s_mt2.waitAny(gpa, &ids, null)) == null);
+    }
+
+    // 8. Background needs_reconciliation completion must NOT be re-synthesized once wait_agent durably consumed it
+    const pwal_rec = try std.fs.path.join(gpa, &.{ sdir, "s_pr3_bg_rec.wal" });
+    defer gpa.free(pwal_rec);
+    const cwal_rec = try store.formatChildWalPath(gpa, sdir, "child_bg_rec");
+    defer gpa.free(cwal_rec);
+    {
+        var crw = try store.WalWriter.open(io, cwal_rec);
+        defer crw.deinit(io);
+        _ = try crw.appendBatchFsync(io, gpa, &.{
+            .{ .schema_ver = 2, .seq = 0, .kind = .session_meta, .turn_id = 0, .payload_json = "{\"session_id\":\"child_bg_rec\",\"parent_session_id\":\"s_pr3_bg_rec\",\"root_session_id\":\"s_pr3_bg_rec\",\"role\":\"explore\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"mutating\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .step_assistant, .turn_id = 1, .step_idx = 0, .attempt_id = 1, .payload_json = "{\"finish\":\"tool_calls\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .tool_dispatched, .turn_id = 1, .step_idx = 0, .attempt_id = 1, .call_id = "call_unk_rec", .payload_json = "{\"tool\":\"bash\",\"cmd\":\"rm x\"}" },
+        });
+    }
+    {
+        var prw = try store.WalWriter.open(io, pwal_rec);
+        defer prw.deinit(io);
+        _ = try prw.appendBatchFsync(io, gpa, &.{
+            .{ .schema_ver = 2, .seq = 0, .kind = .session_meta, .turn_id = 0, .payload_json = "{\"session_id\":\"s_pr3_bg_rec\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"spawn rec\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .step_assistant, .turn_id = 1, .step_idx = 0, .attempt_id = 1, .payload_json = "{\"finish\":\"tool_calls\"}" },
+            .{
+                .schema_ver = 2,
+                .seq = 0,
+                .kind = .tool_dispatched,
+                .turn_id = 1,
+                .step_idx = 0,
+                .attempt_id = 1,
+                .call_id = "call_rec_task",
+                .payload_json = "{\"child_id\":\"child_bg_rec\",\"mode\":\"background\",\"host_op_id\":\"cccccccccccccccccccccccccccccccc\",\"role\":\"explore\"}",
+            },
+            .{
+                .schema_ver = 2,
+                .seq = 0,
+                .kind = .subagent_spawned,
+                .turn_id = 1,
+                .step_idx = 0,
+                .attempt_id = 1,
+                .call_id = "call_rec_task",
+                .payload_json = "{\"child_id\":\"child_bg_rec\",\"host_op_id\":\"cccccccccccccccccccccccccccccccc\"}",
+            },
+            .{
+                .schema_ver = 2,
+                .seq = 0,
+                .kind = .tool_committed,
+                .turn_id = 1,
+                .step_idx = 0,
+                .attempt_id = 1,
+                .call_id = "call_rec_task",
+                .payload_json = "{\"read_only\":false,\"name\":\"task\",\"child_id\":\"child_bg_rec\",\"background_receipt\":true,\"host_op_id\":\"cccccccccccccccccccccccccccccccc\",\"is_error\":false,\"content\":\"{\\\"status\\\":\\\"running\\\"}\"}",
+            },
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_accepted, .turn_id = 2, .payload_json = "{\"prompt\":\"wait rec\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .step_assistant, .turn_id = 2, .step_idx = 0, .attempt_id = 1, .payload_json = "{\"finish\":\"tool_calls\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .tool_dispatched, .turn_id = 2, .step_idx = 0, .attempt_id = 1, .call_id = "call_wait_rec", .payload_json = "{\"name\":\"wait_agent\"}" },
+            .{
+                .schema_ver = 2,
+                .seq = 0,
+                .kind = .tool_committed,
+                .turn_id = 2,
+                .step_idx = 0,
+                .attempt_id = 1,
+                .call_id = "call_wait_rec",
+                .payload_json = "{\"read_only\":true,\"name\":\"wait_agent\",\"is_error\":true,\"content\":\"{\\\"child_session_id\\\":\\\"child_bg_rec\\\",\\\"status\\\":\\\"interrupted\\\"}\"}",
+            },
+            .{
+                .schema_ver = 2,
+                .seq = 0,
+                .kind = .subagent_report,
+                .turn_id = 2,
+                .step_idx = 0,
+                .attempt_id = 1,
+                .call_id = "call_wait_rec",
+                .payload_json = "{\"host_op_id\":\"cccccccccccccccccccccccccccccccc\",\"child_id\":\"child_bg_rec\",\"child_generation\":0,\"child_turn_id\":1,\"status\":\"interrupted\"}",
+            },
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_end, .turn_id = 2, .step_idx = 0, .attempt_id = 1, .payload_json = "{\"status\":\"completed\"}" },
+        });
+    }
+    {
+        const s_rec = try agent.Session.resumeFromLog(&allocs, io, pwal_rec, &ext, &reg);
+        defer s_rec.deinit();
+        const ids = [_][]const u8{"child_bg_rec"};
+        try std.testing.expect((try s_rec.waitAny(gpa, &ids, null)) == null);
+    }
+
+    // 9. Foreground child with Turn 1 committed (task) + unconsumed send_input follow-up Turn 2 must restore ONLY Turn 2
+    const pwal_fg = try std.fs.path.join(gpa, &.{ sdir, "s_pr3_fg_fu.wal" });
+    defer gpa.free(pwal_fg);
+    const cwal_fg = try store.formatChildWalPath(gpa, sdir, "child_fg_fu");
+    defer gpa.free(cwal_fg);
+    {
+        var cfw = try store.WalWriter.open(io, cwal_fg);
+        defer cfw.deinit(io);
+        _ = try cfw.appendBatchFsync(io, gpa, &.{
+            .{ .schema_ver = 2, .seq = 0, .kind = .session_meta, .turn_id = 0, .payload_json = "{\"session_id\":\"child_fg_fu\",\"parent_session_id\":\"s_pr3_fg_fu\",\"root_session_id\":\"s_pr3_fg_fu\",\"role\":\"explore\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"fg initial\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .step_assistant, .turn_id = 1, .step_idx = 0, .attempt_id = 1, .payload_json = "{\"content\":\"fg1\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_end, .turn_id = 1, .step_idx = 0, .attempt_id = 1, .payload_json = te1 },
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_accepted, .turn_id = 2, .payload_json = "{\"prompt\":\"fg follow up\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .step_assistant, .turn_id = 2, .step_idx = 0, .attempt_id = 1, .payload_json = "{\"content\":\"fg2\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_end, .turn_id = 2, .step_idx = 0, .attempt_id = 1, .payload_json = te2 },
+        });
+    }
+    {
+        var pfw = try store.WalWriter.open(io, pwal_fg);
+        defer pfw.deinit(io);
+        _ = try pfw.appendBatchFsync(io, gpa, &.{
+            .{ .schema_ver = 2, .seq = 0, .kind = .session_meta, .turn_id = 0, .payload_json = "{\"session_id\":\"s_pr3_fg_fu\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"fg task\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .step_assistant, .turn_id = 1, .step_idx = 0, .attempt_id = 1, .payload_json = "{\"finish\":\"tool_calls\"}" },
+            .{
+                .schema_ver = 2,
+                .seq = 0,
+                .kind = .tool_dispatched,
+                .turn_id = 1,
+                .step_idx = 0,
+                .attempt_id = 1,
+                .call_id = "call_fg_task",
+                .payload_json = "{\"child_id\":\"child_fg_fu\",\"mode\":\"foreground\",\"host_op_id\":\"dddddddddddddddddddddddddddddddd\",\"role\":\"explore\"}",
+            },
+            .{
+                .schema_ver = 2,
+                .seq = 0,
+                .kind = .subagent_spawned,
+                .turn_id = 1,
+                .step_idx = 0,
+                .attempt_id = 1,
+                .call_id = "call_fg_task",
+                .payload_json = "{\"child_id\":\"child_fg_fu\",\"host_op_id\":\"dddddddddddddddddddddddddddddddd\"}",
+            },
+            .{
+                .schema_ver = 2,
+                .seq = 0,
+                .kind = .tool_committed,
+                .turn_id = 1,
+                .step_idx = 0,
+                .attempt_id = 1,
+                .call_id = "call_fg_task",
+                .payload_json = "{\"read_only\":false,\"name\":\"task\",\"child_id\":\"child_fg_fu\",\"host_op_id\":\"dddddddddddddddddddddddddddddddd\",\"is_error\":false,\"content\":\"{\\\"status\\\":\\\"completed\\\"}\"}",
+            },
+            .{
+                .schema_ver = 2,
+                .seq = 0,
+                .kind = .subagent_report,
+                .turn_id = 1,
+                .step_idx = 0,
+                .attempt_id = 1,
+                .call_id = "call_fg_task",
+                .payload_json = "{\"host_op_id\":\"dddddddddddddddddddddddddddddddd\",\"child_id\":\"child_fg_fu\",\"child_generation\":0,\"child_turn_id\":1,\"status\":\"completed\"}",
+            },
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_end, .turn_id = 1, .step_idx = 0, .attempt_id = 1, .payload_json = "{\"status\":\"completed\"}" },
+        });
+    }
+    {
+        const s_fg = try agent.Session.resumeFromLog(&allocs, io, pwal_fg, &ext, &reg);
+        defer s_fg.deinit();
+        const ids = [_][]const u8{"child_fg_fu"};
+        var fg_t2 = (try s_fg.waitAny(gpa, &ids, null)).?;
+        defer fg_t2.deinit(gpa);
+        try std.testing.expectEqual(@as(u64, 2), fg_t2.child_turn_id);
+        try std.testing.expect(std.mem.indexOf(u8, fg_t2.report_json, "turn2 report") != null);
+        try std.testing.expect((try s_fg.waitAny(gpa, &ids, null)) == null);
+    }
+
+    // 10. Background child completes Turn 1 (unconsumed) AND crashes Turn 2 with unresolved tool -> restores BOTH Turn 1 and Turn 2
+    const pwal_t1_rec = try std.fs.path.join(gpa, &.{ sdir, "s_pr3_bg_t1_rec.wal" });
+    defer gpa.free(pwal_t1_rec);
+    const cwal_t1_rec = try store.formatChildWalPath(gpa, sdir, "child_bg_t1_rec");
+    defer gpa.free(cwal_t1_rec);
+    {
+        var cw = try store.WalWriter.open(io, cwal_t1_rec);
+        defer cw.deinit(io);
+        _ = try cw.appendBatchFsync(io, gpa, &.{
+            .{ .schema_ver = 2, .seq = 0, .kind = .session_meta, .turn_id = 0, .payload_json = "{\"session_id\":\"child_bg_t1_rec\",\"parent_session_id\":\"s_pr3_bg_t1_rec\",\"root_session_id\":\"s_pr3_bg_t1_rec\",\"role\":\"explore\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"t1\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .step_assistant, .turn_id = 1, .step_idx = 0, .attempt_id = 1, .payload_json = "{\"content\":\"t1 ok\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_end, .turn_id = 1, .step_idx = 0, .attempt_id = 1, .payload_json = te1 },
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_accepted, .turn_id = 2, .payload_json = "{\"prompt\":\"t2\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .step_assistant, .turn_id = 2, .step_idx = 0, .attempt_id = 1, .payload_json = "{\"finish\":\"tool_calls\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .tool_dispatched, .turn_id = 2, .step_idx = 0, .attempt_id = 1, .call_id = "call_t2_unk", .payload_json = "{\"tool\":\"bash\",\"cmd\":\"echo x\"}" },
+        });
+    }
+    {
+        var pw = try store.WalWriter.open(io, pwal_t1_rec);
+        defer pw.deinit(io);
+        _ = try pw.appendBatchFsync(io, gpa, &.{
+            .{ .schema_ver = 2, .seq = 0, .kind = .session_meta, .turn_id = 0, .payload_json = "{\"session_id\":\"s_pr3_bg_t1_rec\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"spawn\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .step_assistant, .turn_id = 1, .step_idx = 0, .attempt_id = 1, .payload_json = "{\"finish\":\"tool_calls\"}" },
+            .{
+                .schema_ver = 2,
+                .seq = 0,
+                .kind = .tool_dispatched,
+                .turn_id = 1,
+                .step_idx = 0,
+                .attempt_id = 1,
+                .call_id = "call_t1_rec_task",
+                .payload_json = "{\"child_id\":\"child_bg_t1_rec\",\"mode\":\"background\",\"host_op_id\":\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\",\"role\":\"explore\"}",
+            },
+            .{
+                .schema_ver = 2,
+                .seq = 0,
+                .kind = .subagent_spawned,
+                .turn_id = 1,
+                .step_idx = 0,
+                .attempt_id = 1,
+                .call_id = "call_t1_rec_task",
+                .payload_json = "{\"child_id\":\"child_bg_t1_rec\",\"host_op_id\":\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"}",
+            },
+            .{
+                .schema_ver = 2,
+                .seq = 0,
+                .kind = .tool_committed,
+                .turn_id = 1,
+                .step_idx = 0,
+                .attempt_id = 1,
+                .call_id = "call_t1_rec_task",
+                .payload_json = "{\"read_only\":false,\"name\":\"task\",\"child_id\":\"child_bg_t1_rec\",\"background_receipt\":true,\"host_op_id\":\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\",\"is_error\":false,\"content\":\"{\\\"status\\\":\\\"running\\\"}\"}",
+            },
+        });
+    }
+    {
+        const s_t1_rec = try agent.Session.resumeFromLog(&allocs, io, pwal_t1_rec, &ext, &reg);
+        defer s_t1_rec.deinit();
+        const ids = [_][]const u8{"child_bg_t1_rec"};
+        var got1 = (try s_t1_rec.waitAny(gpa, &ids, null)).?;
+        defer got1.deinit(gpa);
+        try std.testing.expectEqual(@as(u64, 1), got1.child_turn_id);
+        try std.testing.expectEqual(agent.TurnEndStatus.completed, got1.status);
+        try std.testing.expect(std.mem.indexOf(u8, got1.report_json, "turn1 report") != null);
+
+        var got2 = (try s_t1_rec.waitAny(gpa, &ids, null)).?;
+        defer got2.deinit(gpa);
+        try std.testing.expectEqual(@as(u64, 2), got2.child_turn_id);
+        try std.testing.expectEqual(agent.TurnEndStatus.interrupted, got2.status);
+        try std.testing.expectEqualStrings("needs_reconciliation", got2.err_msg);
+        try std.testing.expect((try s_t1_rec.waitAny(gpa, &ids, null)) == null);
+    }
+
+    // 11. Background child that never started (session_meta only, after background receipt committed):
+    //     restores not_started completion to mailbox and disappears once wait_agent durably consumes it.
+    const pwal_bg_ns = try std.fs.path.join(gpa, &.{ sdir, "s_pr3_bg_ns.wal" });
+    defer gpa.free(pwal_bg_ns);
+    const cwal_bg_ns = try store.formatChildWalPath(gpa, sdir, "child_bg_ns");
+    defer gpa.free(cwal_bg_ns);
+    {
+        var cw = try store.WalWriter.open(io, cwal_bg_ns);
+        defer cw.deinit(io);
+        _ = try cw.appendBatchFsync(io, gpa, &.{
+            .{ .schema_ver = 2, .seq = 0, .kind = .session_meta, .turn_id = 0, .payload_json = "{\"session_id\":\"child_bg_ns\",\"parent_session_id\":\"s_pr3_bg_ns\",\"root_session_id\":\"s_pr3_bg_ns\",\"role\":\"explore\"}" },
+        });
+    }
+    {
+        var pw = try store.WalWriter.open(io, pwal_bg_ns);
+        defer pw.deinit(io);
+        _ = try pw.appendBatchFsync(io, gpa, &.{
+            .{ .schema_ver = 2, .seq = 0, .kind = .session_meta, .turn_id = 0, .payload_json = "{\"session_id\":\"s_pr3_bg_ns\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"spawn bg ns\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .step_assistant, .turn_id = 1, .step_idx = 0, .attempt_id = 1, .payload_json = "{\"finish\":\"tool_calls\"}" },
+            .{
+                .schema_ver = 2,
+                .seq = 0,
+                .kind = .tool_dispatched,
+                .turn_id = 1,
+                .step_idx = 0,
+                .attempt_id = 1,
+                .call_id = "call_bg_ns",
+                .payload_json = "{\"child_id\":\"child_bg_ns\",\"mode\":\"background\",\"host_op_id\":\"ffffffffffffffffffffffffffffffff\",\"role\":\"explore\"}",
+            },
+            .{
+                .schema_ver = 2,
+                .seq = 0,
+                .kind = .subagent_spawned,
+                .turn_id = 1,
+                .step_idx = 0,
+                .attempt_id = 1,
+                .call_id = "call_bg_ns",
+                .payload_json = "{\"child_id\":\"child_bg_ns\",\"host_op_id\":\"ffffffffffffffffffffffffffffffff\"}",
+            },
+            .{
+                .schema_ver = 2,
+                .seq = 0,
+                .kind = .tool_committed,
+                .turn_id = 1,
+                .step_idx = 0,
+                .attempt_id = 1,
+                .call_id = "call_bg_ns",
+                .payload_json = "{\"read_only\":false,\"name\":\"task\",\"child_id\":\"child_bg_ns\",\"background_receipt\":true,\"host_op_id\":\"ffffffffffffffffffffffffffffffff\",\"is_error\":false,\"content\":\"{\\\"status\\\":\\\"running\\\"}\"}",
+            },
+        });
+    }
+    {
+        const s_ns = try agent.Session.resumeFromLog(&allocs, io, pwal_bg_ns, &ext, &reg);
+        defer s_ns.deinit();
+        const ids = [_][]const u8{"child_bg_ns"};
+        var got_ns = (try s_ns.waitAny(gpa, &ids, null)).?;
+        defer got_ns.deinit(gpa);
+        try std.testing.expectEqual(agent.TurnEndStatus.interrupted, got_ns.status);
+        try std.testing.expectEqualStrings("not_started", got_ns.err_msg);
+        try std.testing.expect(std.mem.indexOf(u8, got_ns.report_json, "not_started") != null);
+    }
+    {
+        var pw2 = try store.WalWriter.open(io, pwal_bg_ns);
+        defer pw2.deinit(io);
+        var r = try store.WalReader.init(pwal_bg_ns).replayVerified(io, gpa, .{ .repair_torn_tail = false });
+        defer r.deinit(gpa);
+        pw2.next_seq = r.summary.last_seq + 1;
+        _ = try pw2.appendBatchFsync(io, gpa, &.{
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_accepted, .turn_id = 2, .payload_json = "{\"prompt\":\"wait ns\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .step_assistant, .turn_id = 2, .step_idx = 0, .attempt_id = 1, .payload_json = "{\"finish\":\"tool_calls\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .tool_dispatched, .turn_id = 2, .step_idx = 0, .attempt_id = 1, .call_id = "call_wait_ns", .payload_json = "{\"name\":\"wait_agent\"}" },
+            .{
+                .schema_ver = 2,
+                .seq = 0,
+                .kind = .tool_committed,
+                .turn_id = 2,
+                .step_idx = 0,
+                .attempt_id = 1,
+                .call_id = "call_wait_ns",
+                .payload_json = "{\"read_only\":true,\"name\":\"wait_agent\",\"is_error\":true,\"content\":\"{\\\"child_session_id\\\":\\\"child_bg_ns\\\",\\\"status\\\":\\\"interrupted\\\"}\"}",
+            },
+            .{
+                .schema_ver = 2,
+                .seq = 0,
+                .kind = .subagent_report,
+                .turn_id = 2,
+                .step_idx = 0,
+                .attempt_id = 1,
+                .call_id = "call_wait_ns",
+                .payload_json = "{\"host_op_id\":\"ffffffffffffffffffffffffffffffff\",\"child_id\":\"child_bg_ns\",\"child_generation\":0,\"child_turn_id\":0,\"status\":\"interrupted\"}",
+            },
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_end, .turn_id = 2, .step_idx = 0, .attempt_id = 1, .payload_json = "{\"status\":\"completed\"}" },
+        });
+    }
+    {
+        const s_ns2 = try agent.Session.resumeFromLog(&allocs, io, pwal_bg_ns, &ext, &reg);
+        defer s_ns2.deinit();
+        const ids = [_][]const u8{"child_bg_ns"};
+        try std.testing.expect((try s_ns2.waitAny(gpa, &ids, null)) == null);
+    }
+}
+
+test "PR3-DST-6: Crash 3b torn tails on parent P3 and child C3 repair cleanly and backfill verified receipt" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "sessions/subagents");
+    try tmp.dir.createDirPath(io, "sessions/blobs");
+    const sdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "sessions" });
+    defer gpa.free(sdir);
+    const pwal = try std.fs.path.join(gpa, &.{ sdir, "s_pr3_c3b.wal" });
+    defer gpa.free(pwal);
+    const cwal = try store.formatChildWalPath(gpa, sdir, "child_torn_3b");
+    defer gpa.free(cwal);
+
+    {
+        var cw = try store.WalWriter.open(io, cwal);
+        defer cw.deinit(io);
+        _ = try cw.appendBatchFsync(io, gpa, &.{
+            .{ .schema_ver = 2, .seq = 0, .kind = .session_meta, .turn_id = 0, .payload_json = "{\"session_id\":\"child_torn_3b\",\"parent_session_id\":\"s_pr3_c3b\",\"root_session_id\":\"s_pr3_c3b\",\"role\":\"explore\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"analyze\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_end, .turn_id = 1, .payload_json = "{\"status\":\"completed\",\"steps\":1}" },
+        });
+        try cw.file.writePositionalAll(io, "99999999|{\"schema_ver\":2,\"kind\":\"torn_child", cw.offset);
+    }
+
+    {
+        var pw = try store.WalWriter.open(io, pwal);
+        defer pw.deinit(io);
+        _ = try pw.appendBatchFsync(io, gpa, &.{
+            .{ .schema_ver = 2, .seq = 0, .kind = .session_meta, .turn_id = 0, .payload_json = "{\"session_id\":\"s_pr3_c3b\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"delegate\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .step_assistant, .turn_id = 1, .step_idx = 0, .attempt_id = 1, .payload_json = "{\"finish\":\"tool_calls\"}" },
+            .{
+                .schema_ver = 2,
+                .seq = 0,
+                .kind = .tool_dispatched,
+                .turn_id = 1,
+                .step_idx = 0,
+                .attempt_id = 1,
+                .call_id = "call_task_3b",
+                .payload_json = "{\"child_id\":\"child_torn_3b\",\"mode\":\"foreground\",\"host_op_id\":\"77777777777777777777777777777777\",\"role\":\"explore\"}",
+            },
+            .{
+                .schema_ver = 2,
+                .seq = 0,
+                .kind = .subagent_spawned,
+                .turn_id = 1,
+                .step_idx = 0,
+                .attempt_id = 1,
+                .call_id = "call_task_3b",
+                .payload_json = "{\"child_id\":\"child_torn_3b\",\"host_op_id\":\"77777777777777777777777777777777\"}",
+            },
+        });
+        try pw.file.writePositionalAll(io, "12345678|{\"schema_ver\":2,\"kind\":\"tool_committed\",\"call_id\":\"call_task_", pw.offset);
+    }
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, ".", .{});
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const sess = try agent.Session.resumeFromLog(&allocs, io, pwal, &ext, &reg);
+    defer sess.deinit();
+    try std.testing.expectEqual(store.WalHealth.recovered_torn_tail, sess.wal_health);
+    try std.testing.expect(!sess.hasUnknownCalls());
+    try std.testing.expect(!sess.hasWorkspaceWriteFence());
+
+    const kids = try sess.listChildrenAlloc(gpa);
+    defer agent.Session.freeChildSummaries(gpa, kids);
+    try std.testing.expectEqual(@as(usize, 1), kids.len);
+    try std.testing.expectEqual(agent.SubagentStatus.completed, kids[0].status);
+
+    var p_rep = try store.WalReader.init(pwal).replayVerified(io, gpa, .{ .repair_torn_tail = false });
+    defer p_rep.deinit(gpa);
+    try std.testing.expectEqual(store.WalHealth.healthy, p_rep.health);
+}
+
+test "PR3-DST-7: Crash 4 concurrent cancel cascade kills live child subprocess via -pgid and preserves first completed child" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "ws");
+    try tmp.dir.createDirPath(io, "wt_a");
+    try tmp.dir.createDirPath(io, "gcfg");
+    try tmp.dir.createDirPath(io, "sessions/blobs");
+    const ws = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "ws" });
+    defer gpa.free(ws);
+    const wt_a = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "wt_a" });
+    defer gpa.free(wt_a);
+    const gdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "gcfg" });
+    defer gpa.free(gdir);
+    try seedWorkerAgentMd(io, gpa, gdir);
+    const sdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "sessions" });
+    defer gpa.free(sdir);
+    const bdir = try std.fs.path.join(gpa, &.{ sdir, "blobs" });
+    defer gpa.free(bdir);
+    const pwal = try std.fs.path.join(gpa, &.{ sdir, "s_pr3_c4.wal" });
+    defer gpa.free(pwal);
+
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var srv = try addr.listen(io, .{ .reuse_address = true });
+    defer srv.deinit(io);
+    const ep = try gpa.print("http://127.0.0.1:{d}/v1", .{srv.socket.address.getPort()});
+    defer gpa.free(ep);
+
+    var mock: Pr3MockRouteServer = .{ .io = io, .gpa = gpa, .server = srv, .max_requests = 3, .wt_a = wt_a, .mode = .multi_session_sleep_and_fast };
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, ws, .{ .global_dir = gdir, .permission_mode = .full_access });
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const mgr = try agent.SessionManager.create(&allocs, io, .{ .blob_dir = bdir });
+    defer mgr.deinit();
+    const root_entry = try mgr.createRootSession("root_c4", .{
+        .cwd = ws,
+        .wal_path = pwal,
+        .sessions_dir = sdir,
+        .blob_dir = bdir,
+        .endpoint_url = ep,
+        .model = "mock-model",
+    }, &ext, &reg);
+
+    var grp: std.Io.Group = .init;
+    var grp_done = false;
+    defer if (!grp_done) {
+        root_entry.session.pushCommand(.close) catch {};
+        grp.cancel(io);
+    };
+    try grp.concurrent(io, Pr3MockRouteServer.serveTask, .{&mock});
+    try grp.concurrent(io, sessionRunGroupTask, .{root_entry.session});
+
+    var sp_fast = try root_entry.session.spawn(gpa, .{
+        .objective = "fast_worker",
+        .role = "explore",
+        .mode = .background,
+    });
+    defer sp_fast.deinit(gpa);
+    var sp_slow = try root_entry.session.spawn(gpa, .{
+        .objective = "slow_worker",
+        .role = "worker",
+        .isolated_cwd = wt_a,
+        .mode = .background,
+    });
+    defer sp_slow.deinit(gpa);
+
+    const wait_json = try gpa.print("{{\"ids\":[\"{s}\"]}}", .{sp_slow.child_session_id});
+    defer gpa.free(wait_json);
+    mock.wait_args_json = wait_json;
+
+    try root_entry.session.pushCommand(.{ .send_turn = .{ .client_op_id = "op_c4", .prompt = "multi_parent_prompt" } });
+
+    // Wait until fast child is completed, slow child enters running bash sleep subprocess, and parent blocks in wait_agent
+    var fast_done = false;
+    var slow_running = false;
+    var waited: usize = 0;
+    while (waited < 400 and !(fast_done and slow_running and mock.http_calls.load(.acquire) >= 3 and root_entry.session.isTurnActive())) : (waited += 1) {
+        const kids = try root_entry.session.listChildrenAlloc(gpa);
+        defer agent.Session.freeChildSummaries(gpa, kids);
+        for (kids) |k| {
+            if (std.mem.eql(u8, k.role, "explore") and k.status == .completed) fast_done = true;
+            if (std.mem.eql(u8, k.role, "worker") and k.status == .running) slow_running = true;
+        }
+        if (!(fast_done and slow_running and mock.http_calls.load(.acquire) >= 3 and root_entry.session.isTurnActive())) {
+            try io.sleep(.fromMilliseconds(15), .awake);
+        }
+    }
+    try std.testing.expect(fast_done and slow_running and mock.http_calls.load(.acquire) >= 3);
+    try io.sleep(.fromMilliseconds(30), .awake);
+
+    const start_ms = std.Io.Timestamp.now(io, .awake).toMilliseconds();
+    try root_entry.session.pushCommand(.interrupt);
+
+    // Wait for parent turn completion well under sleep 30 timeout
+    var turn_done = false;
+    while (std.Io.Timestamp.now(io, .awake).toMilliseconds() - start_ms < 5000) {
+        if (root_entry.session.lastTurnEndStatus() != null) {
+            turn_done = true;
+            break;
+        }
+        try io.sleep(.fromMilliseconds(15), .awake);
+    }
+    try std.testing.expect(turn_done);
+    try std.testing.expectEqual(@as(?agent.TurnEndStatus, .interrupted), root_entry.session.lastTurnEndStatus());
+
+    var saw_completed_first = false;
+    var saw_interrupted_second = false;
+    var c4_wait: usize = 0;
+    while (c4_wait < 200 and !(saw_completed_first and saw_interrupted_second)) : (c4_wait += 1) {
+        saw_completed_first = false;
+        saw_interrupted_second = false;
+        const kids_after = try root_entry.session.listChildrenAlloc(gpa);
+        defer agent.Session.freeChildSummaries(gpa, kids_after);
+        for (kids_after) |k| {
+            if (std.mem.eql(u8, k.role, "explore") and k.status == .completed) {
+                saw_completed_first = true;
+            } else if (std.mem.eql(u8, k.role, "worker") and k.status == .interrupted) {
+                saw_interrupted_second = true;
+            }
+        }
+        if (!(saw_completed_first and saw_interrupted_second)) try io.sleep(.fromMilliseconds(15), .awake);
+    }
+    try std.testing.expect(saw_completed_first and saw_interrupted_second);
+
+    // Verify slow child wrote durable turn_end(interrupted) on its WAL after -pgid kill
+    var c_slow_rep = try store.WalReader.init(sp_slow.child_wal_path).replayVerified(io, gpa, .{ .repair_torn_tail = false });
+    defer c_slow_rep.deinit(gpa);
+    var slow_has_turn_end = false;
+    for (c_slow_rep.records) |rec| {
+        if (rec.kind == .turn_end and std.mem.indexOf(u8, rec.payload_json, "\"interrupted\"") != null) {
+            slow_has_turn_end = true;
+        }
+    }
+    try std.testing.expect(slow_has_turn_end);
+
+    try root_entry.session.pushCommand(.close);
+    grp_done = true;
+    try grp.await(io);
+}
+
+test "PR3-DST-8: /rewind increments branch_generation, fences gen-0 completions, keeps child WAL, preserves global outcome_unknown" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "sessions/subagents");
+    try tmp.dir.createDirPath(io, "sessions/blobs");
+    const sdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "sessions" });
+    defer gpa.free(sdir);
+    const pwal = try std.fs.path.join(gpa, &.{ sdir, "s_pr3_rewind.wal" });
+    defer gpa.free(pwal);
+
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var srv = try addr.listen(io, .{ .reuse_address = true });
+    defer srv.deinit(io);
+    const ep = try gpa.print("http://127.0.0.1:{d}/v1", .{srv.socket.address.getPort()});
+    defer gpa.free(ep);
+
+    var mock: Pr3MockRouteServer = .{ .io = io, .gpa = gpa, .server = srv, .max_requests = 1, .mode = .gated_child_complete };
+    mock.gate.store(false, .release);
+    var grp: std.Io.Group = .init;
+    try grp.concurrent(io, Pr3MockRouteServer.serveTask, .{&mock});
+
+    // Pre-seed parent with gen-0 turn and an unresolved gen-0 outcome_unknown call
+    {
+        var pw = try store.WalWriter.open(io, pwal);
+        defer pw.deinit(io);
+        _ = try pw.appendBatchFsync(io, gpa, &.{
+            .{ .schema_ver = 2, .seq = 0, .branch_generation = 0, .kind = .session_meta, .turn_id = 0, .payload_json = "{\"session_id\":\"s_pr3_rewind\"}" },
+            .{ .schema_ver = 2, .seq = 0, .branch_generation = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"gen0 turn\"}" },
+            .{ .schema_ver = 2, .seq = 0, .branch_generation = 0, .kind = .tool_dispatched, .turn_id = 1, .step_idx = 0, .attempt_id = 1, .call_id = "call_gen0_unk", .payload_json = "{\"tool\":\"bash\"}" },
+            .{ .schema_ver = 2, .seq = 0, .branch_generation = 0, .kind = .turn_end, .turn_id = 1, .payload_json = "{\"status\":\"completed\"}" },
+        });
+    }
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, ".", .{});
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const sess = try agent.Session.resumeFromLog(&allocs, io, pwal, &ext, &reg);
+    defer sess.deinit();
+    try sess.setProvider(ep, null, false);
+    try std.testing.expectEqual(@as(u32, 0), sess.getBranchGeneration());
+    try std.testing.expect(sess.hasUnknownCalls());
+    try std.testing.expect(!sess.canDispatchTool("edit"));
+
+    // Spawn a gen-0 background child (blocked inside mock HTTP gate until after rewind)
+    var spawned = try sess.spawn(gpa, .{
+        .objective = "background gen0 probe",
+        .role = "explore",
+        .call_id = "call_bg_gen0",
+        .mode = .background,
+    });
+    defer spawned.deinit(gpa);
+
+    // Rewind parent to turn 0 -> branch_generation increments to 1
+    const rw = try sess.rewindToTurnWithFiles(0, false);
+    try std.testing.expectEqual(@as(u32, 1), rw.new_branch_generation);
+    try std.testing.expectEqual(@as(u32, 1), sess.getBranchGeneration());
+
+    // Global physical outcome_unknown fence MUST remain enforced across branches!
+    try std.testing.expect(sess.hasUnknownCalls());
+    try std.testing.expect(!sess.canDispatchTool("edit"));
+
+    // Unblock child's HTTP call so gen-0 child completes AFTER parent rewound to gen-1
+    mock.gate.store(true, .release);
+    try grp.await(io);
+
+    // Give child turn a moment to invoke deliverChildCompletionToParent, then waitAny MUST fence gen-0 out (null)!
+    var spins: usize = 0;
+    while (spins < 100) : (spins += 1) {
+        const kids = try sess.listChildrenAlloc(gpa);
+        defer agent.Session.freeChildSummaries(gpa, kids);
+        if (kids.len > 0 and kids[0].status == .completed) break;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    const comp = try sess.waitAny(gpa, &.{spawned.child_session_id}, null);
+    if (comp) |c| {
+        var mc = c;
+        mc.deinit(gpa);
+        return error.TestExpectedNull;
+    }
+
+    // Historical child WAL must still exist intact on disk
+    try std.Io.Dir.cwd().access(io, spawned.child_wal_path, .{});
+
+    // Reconciling gen-0 unknown call clears the physical fence even from branch_generation = 1
+    try std.testing.expect(try sess.reconcileUnknownCall("call_gen0_unk", "reconciled after rewind"));
+    try std.testing.expect(!sess.hasUnknownCalls());
+    try std.testing.expect(sess.canDispatchTool("edit"));
+}
+
+test "PR3-DST-9: Composite concurrent child approvals share local approval_id=1 without collision + monotonic tree seq + stale generation rejection" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "ws");
+    try tmp.dir.createDirPath(io, "wt_a");
+    try tmp.dir.createDirPath(io, "wt_b");
+    try tmp.dir.createDirPath(io, "gcfg");
+    try tmp.dir.createDirPath(io, "sessions/blobs");
+    const ws = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "ws" });
+    defer gpa.free(ws);
+    const wt_a = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "wt_a" });
+    defer gpa.free(wt_a);
+    const wt_b = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "wt_b" });
+    defer gpa.free(wt_b);
+    const gdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "gcfg" });
+    defer gpa.free(gdir);
+    try seedWorkerAgentMd(io, gpa, gdir);
+    const sdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "sessions" });
+    defer gpa.free(sdir);
+    const bdir = try std.fs.path.join(gpa, &.{ sdir, "blobs" });
+    defer gpa.free(bdir);
+    const pwal = try std.fs.path.join(gpa, &.{ sdir, "s_pr3_dst9.wal" });
+    defer gpa.free(pwal);
+
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var srv = try addr.listen(io, .{ .reuse_address = true });
+    defer srv.deinit(io);
+    const ep = try gpa.print("http://127.0.0.1:{d}/v1", .{srv.socket.address.getPort()});
+    defer gpa.free(ep);
+
+    var mock: Pr3MockRouteServer = .{ .io = io, .gpa = gpa, .server = srv, .max_requests = 6, .wt_a = wt_a, .wt_b = wt_b, .mode = .parallel_bash_approvals };
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, ws, .{ .global_dir = gdir, .permission_mode = .ask });
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const mgr = try agent.SessionManager.create(&allocs, io, .{ .blob_dir = bdir });
+    defer mgr.deinit();
+    const root_entry = try mgr.createRootSession("root_dst9", .{
+        .cwd = ws,
+        .wal_path = pwal,
+        .sessions_dir = sdir,
+        .blob_dir = bdir,
+        .endpoint_url = ep,
+        .model = "mock-model",
+        .interactive_mode = true,
+    }, &ext, &reg);
+
+    const pair = try net.UnixSocketPair.create();
+    var grp: std.Io.Group = .init;
+    var grp_done = false;
+    defer if (!grp_done) {
+        root_entry.session.pushCommand(.close) catch {};
+        grp.cancel(io);
+    };
+    try grp.concurrent(io, Pr3MockRouteServer.serveTask, .{&mock});
+    try grp.concurrent(io, sessionRunGroupTask, .{root_entry.session});
+    try grp.concurrent(io, embeddedServerGroupTask, .{ io, gpa, root_entry.session, pair.server_fd });
+
+    var client = serve.Client.connectFd(gpa, io, pair.client_fd);
+    defer client.deinit();
+    _ = try client.request("initialize", "{\"capabilities\":{\"session_tree\":true}}");
+    {
+        const init_msg = (try client.pollMessage()) orelse return error.UnexpectedEof;
+        defer client.freeMessage(init_msg);
+        try std.testing.expect(std.mem.indexOf(u8, init_msg.raw_json, "\"session_tree\":true") != null);
+    }
+
+    var sp_a = try root_entry.session.spawn(gpa, .{
+        .objective = "child_alpha",
+        .role = "worker",
+        .isolated_cwd = wt_a,
+        .mode = .background,
+    });
+    defer sp_a.deinit(gpa);
+    var sp_b = try root_entry.session.spawn(gpa, .{
+        .objective = "child_beta",
+        .role = "worker",
+        .isolated_cwd = wt_b,
+        .mode = .background,
+    });
+    defer sp_b.deinit(gpa);
+
+    const wait_json = try gpa.print("{{\"ids\":[\"{s}\",\"{s}\"]}}", .{ sp_a.child_session_id, sp_b.child_session_id });
+    defer gpa.free(wait_json);
+    mock.wait_args_json = wait_json;
+
+    _ = try client.request("turn/send", "{\"prompt\":\"dual_parent_prompt\"}");
+
+    // Collect two concurrent approval_required events with distinct child session_ids (both likely approval_id=1)
+    var sids: [2]?[]u8 = .{ null, null };
+    var gens: [2]u32 = .{ 0, 0 };
+    var aids: [2]u64 = .{ 0, 0 };
+    var n_apps: usize = 0;
+    var prev_seq: u64 = 0;
+    defer for (sids) |s| if (s) |owned| gpa.free(owned);
+
+    while (n_apps < 2) {
+        const msg = (try client.pollMessage()) orelse return error.UnexpectedEof;
+        defer client.freeMessage(msg);
+        const p = try std.json.parseFromSlice(std.json.Value, gpa, msg.raw_json, .{ .ignore_unknown_fields = true });
+        defer p.deinit();
+        const obj = p.value.object;
+        const m_str = if (obj.get("method")) |mv| if (mv == .string) mv.string else "" else "";
+        if (!std.mem.eql(u8, m_str, "event")) continue;
+        const params = obj.get("params").?.object;
+        const seq_v = @as(u64, @intCast(params.get("seq").?.integer));
+        try std.testing.expect(seq_v > prev_seq);
+        prev_seq = seq_v;
+        const ev_type = params.get("type").?.string;
+        if (std.mem.eql(u8, ev_type, "approval_required")) {
+            const sid = params.get("session_id").?.string;
+            const gen: u32 = @intCast(params.get("branch_generation").?.integer);
+            const aid: u64 = @intCast(params.get("approval_id").?.integer);
+            sids[n_apps] = try gpa.dupe(u8, sid);
+            gens[n_apps] = gen;
+            aids[n_apps] = aid;
+            n_apps += 1;
+        }
+    }
+    try std.testing.expect(!std.mem.eql(u8, sids[0].?, sids[1].?));
+    try std.testing.expectEqual(@as(u64, 1), aids[0]);
+    try std.testing.expectEqual(@as(u64, 1), aids[1]);
+
+    // Stale branch_generation MUST reject with -32010
+    const stale_p = try gpa.print(
+        "{{\"session_id\":\"{s}\",\"branch_generation\":{d},\"approval_id\":{d},\"decision\":\"approved_once\"}}",
+        .{ sids[0].?, gens[0] + 5, aids[0] },
+    );
+    defer gpa.free(stale_p);
+    const stale_id = try client.request("approval/resolve", stale_p);
+    var saw_stale_err = false;
+    var saw_done = false;
+    while (!saw_stale_err) {
+        const msg = (try client.pollMessage()) orelse return error.UnexpectedEof;
+        defer client.freeMessage(msg);
+        const p = try std.json.parseFromSlice(std.json.Value, gpa, msg.raw_json, .{ .ignore_unknown_fields = true });
+        defer p.deinit();
+        const obj = p.value.object;
+        if (obj.get("id")) |iv| {
+            if (iv == .integer and iv.integer == @as(i64, @intCast(stale_id))) {
+                try std.testing.expect(std.mem.indexOf(u8, msg.raw_json, "-32010") != null);
+                saw_stale_err = true;
+                continue;
+            }
+        }
+        if (obj.get("method")) |mv| if (mv == .string and std.mem.eql(u8, mv.string, "event")) {
+            const seq_v = @as(u64, @intCast(obj.get("params").?.object.get("seq").?.integer));
+            try std.testing.expect(seq_v > prev_seq);
+            prev_seq = seq_v;
+        };
+    }
+
+    // Resolve first child only, then second child
+    for (0..2) |idx| {
+        const app_p = try gpa.print(
+            "{{\"session_id\":\"{s}\",\"branch_generation\":{d},\"approval_id\":{d},\"decision\":\"approved_once\"}}",
+            .{ sids[idx].?, gens[idx], aids[idx] },
+        );
+        defer gpa.free(app_p);
+        _ = try client.request("approval/resolve", app_p);
+    }
+
+    while (!saw_done) {
+        const msg = (try client.pollMessage()) orelse return error.UnexpectedEof;
+        defer client.freeMessage(msg);
+        const p = try std.json.parseFromSlice(std.json.Value, gpa, msg.raw_json, .{ .ignore_unknown_fields = true });
+        defer p.deinit();
+        const obj = p.value.object;
+        const m_str = if (obj.get("method")) |mv| if (mv == .string) mv.string else "" else "";
+        if (!std.mem.eql(u8, m_str, "event")) continue;
+        const params = obj.get("params").?.object;
+        const seq_v = @as(u64, @intCast(params.get("seq").?.integer));
+        try std.testing.expect(seq_v > prev_seq);
+        prev_seq = seq_v;
+        if (params.get("session_id") == null and std.mem.eql(u8, params.get("type").?.string, "done")) {
+            try std.testing.expect(params.get("ok").?.bool);
+            saw_done = true;
+        }
+    }
+
+    _ = try client.request("session/close", "{}");
+    grp_done = true;
+    try grp.await(io);
+}
+
+test "PR3-DST-10: Multi-session RPCs session/children, read-only session/messages during active turn, and targeted turn/interrupt" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "ws");
+    try tmp.dir.createDirPath(io, "wt_a");
+    try tmp.dir.createDirPath(io, "gcfg");
+    try tmp.dir.createDirPath(io, "sessions/blobs");
+    const ws = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "ws" });
+    defer gpa.free(ws);
+    const wt_a = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "wt_a" });
+    defer gpa.free(wt_a);
+    const gdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "gcfg" });
+    defer gpa.free(gdir);
+    try seedWorkerAgentMd(io, gpa, gdir);
+    const sdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "sessions" });
+    defer gpa.free(sdir);
+    const bdir = try std.fs.path.join(gpa, &.{ sdir, "blobs" });
+    defer gpa.free(bdir);
+    const pwal = try std.fs.path.join(gpa, &.{ sdir, "s_pr3_dst10.wal" });
+    defer gpa.free(pwal);
+
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var srv = try addr.listen(io, .{ .reuse_address = true });
+    defer srv.deinit(io);
+    const ep = try gpa.print("http://127.0.0.1:{d}/v1", .{srv.socket.address.getPort()});
+    defer gpa.free(ep);
+
+    var mock: Pr3MockRouteServer = .{ .io = io, .gpa = gpa, .server = srv, .max_requests = 4, .wt_a = wt_a, .mode = .multi_session_sleep_and_fast };
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, ws, .{ .global_dir = gdir, .permission_mode = .full_access });
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const mgr = try agent.SessionManager.create(&allocs, io, .{ .blob_dir = bdir });
+    defer mgr.deinit();
+    const root_entry = try mgr.createRootSession("root_dst10", .{
+        .cwd = ws,
+        .wal_path = pwal,
+        .sessions_dir = sdir,
+        .blob_dir = bdir,
+        .endpoint_url = ep,
+        .model = "mock-model",
+    }, &ext, &reg);
+
+    const pair = try net.UnixSocketPair.create();
+    var grp: std.Io.Group = .init;
+    var grp_done = false;
+    defer if (!grp_done) {
+        root_entry.session.pushCommand(.close) catch {};
+        grp.cancel(io);
+    };
+    try grp.concurrent(io, Pr3MockRouteServer.serveTask, .{&mock});
+    try grp.concurrent(io, sessionRunGroupTask, .{root_entry.session});
+    try grp.concurrent(io, embeddedServerGroupTask, .{ io, gpa, root_entry.session, pair.server_fd });
+
+    var client = serve.Client.connectFd(gpa, io, pair.client_fd);
+    defer client.deinit();
+    _ = try client.request("initialize", "{\"capabilities\":{\"session_tree\":true}}");
+    {
+        const init_msg = (try client.pollMessage()) orelse return error.UnexpectedEof;
+        defer client.freeMessage(init_msg);
+        try std.testing.expect(std.mem.indexOf(u8, init_msg.raw_json, "\"session_tree\":true") != null);
+    }
+
+    var sp_fast = try root_entry.session.spawn(gpa, .{
+        .objective = "fast_worker",
+        .role = "explore",
+        .mode = .background,
+    });
+    defer sp_fast.deinit(gpa);
+    var sp_slow = try root_entry.session.spawn(gpa, .{
+        .objective = "slow_worker",
+        .role = "worker",
+        .isolated_cwd = wt_a,
+        .mode = .background,
+    });
+    defer sp_slow.deinit(gpa);
+
+    const wait_json = try gpa.print("{{\"ids\":[\"{s}\"]}}", .{sp_slow.child_session_id});
+    defer gpa.free(wait_json);
+    mock.wait_args_json = wait_json;
+
+    _ = try client.request("turn/send", "{\"prompt\":\"multi_parent_prompt\"}");
+
+    // Wait for fast child completed, slow child running in bash sleep 30, and parent actively executing wait_agent
+    var fast_sid: ?[]u8 = null;
+    var slow_sid: ?[]u8 = null;
+    defer if (fast_sid) |s| gpa.free(s);
+    defer if (slow_sid) |s| gpa.free(s);
+
+    while (fast_sid == null or slow_sid == null or mock.http_calls.load(.acquire) < 3 or !root_entry.session.isTurnActive()) {
+        if (fast_sid == null or slow_sid == null) {
+            const req_id = try client.request("session/children", "{}");
+            while (true) {
+                const msg = (try client.pollMessage()) orelse return error.UnexpectedEof;
+                defer client.freeMessage(msg);
+                const p = try std.json.parseFromSlice(std.json.Value, gpa, msg.raw_json, .{ .ignore_unknown_fields = true });
+                defer p.deinit();
+                if (p.value.object.get("id")) |iv| if (iv == .integer and iv.integer == @as(i64, @intCast(req_id))) {
+                    const arr = p.value.object.get("result").?.object.get("children").?.array.items;
+                    for (arr) |item| {
+                        const o = item.object;
+                        const role = o.get("role").?.string;
+                        const st = o.get("status").?.string;
+                        const sid = o.get("session_id").?.string;
+                        if (std.mem.eql(u8, role, "explore") and std.mem.eql(u8, st, "completed") and fast_sid == null) {
+                            fast_sid = try gpa.dupe(u8, sid);
+                        }
+                        if (std.mem.eql(u8, role, "worker") and std.mem.eql(u8, st, "running") and slow_sid == null) {
+                            slow_sid = try gpa.dupe(u8, sid);
+                        }
+                    }
+                    break;
+                };
+            }
+        }
+        if (fast_sid == null or slow_sid == null or mock.http_calls.load(.acquire) < 3 or !root_entry.session.isTurnActive()) {
+            try io.sleep(.fromMilliseconds(15), .awake);
+        }
+    }
+    try io.sleep(.fromMilliseconds(30), .awake);
+
+    // While parent turn IS ACTIVE:
+    // 1. session/messages on root returns -32011 session_busy
+    const root_msg_id = try client.request("session/messages", "{}");
+    while (true) {
+        const msg = (try client.pollMessage()) orelse return error.UnexpectedEof;
+        defer client.freeMessage(msg);
+        const p = try std.json.parseFromSlice(std.json.Value, gpa, msg.raw_json, .{ .ignore_unknown_fields = true });
+        defer p.deinit();
+        if (p.value.object.get("id")) |iv| if (iv == .integer and iv.integer == @as(i64, @intCast(root_msg_id))) {
+            try std.testing.expect(std.mem.indexOf(u8, msg.raw_json, "-32011") != null);
+            break;
+        };
+    }
+
+    // 2. session/messages on child returns read-only child messages without touching active_wal_path
+    const child_msg_p = try gpa.print("{{\"session_id\":\"{s}\"}}", .{fast_sid.?});
+    defer gpa.free(child_msg_p);
+    const child_msg_id = try client.request("session/messages", child_msg_p);
+    while (true) {
+        const msg = (try client.pollMessage()) orelse return error.UnexpectedEof;
+        defer client.freeMessage(msg);
+        const p = try std.json.parseFromSlice(std.json.Value, gpa, msg.raw_json, .{ .ignore_unknown_fields = true });
+        defer p.deinit();
+        if (p.value.object.get("id")) |iv| if (iv == .integer and iv.integer == @as(i64, @intCast(child_msg_id))) {
+            try std.testing.expect(std.mem.indexOf(u8, msg.raw_json, "fast_done") != null);
+            try std.testing.expectEqualStrings(pwal, root_entry.session.active_wal_path);
+            break;
+        };
+    }
+
+    // 3. Targeted turn/interrupt cancels slow child only, unblocking parent turn without waiting 30s
+    const int_p = try gpa.print("{{\"session_id\":\"{s}\"}}", .{slow_sid.?});
+    defer gpa.free(int_p);
+    const int_id = try client.request("turn/interrupt", int_p);
+    var saw_int = false;
+    var saw_done = false;
+    while (!saw_int or !saw_done) {
+        const msg = (try client.pollMessage()) orelse return error.UnexpectedEof;
+        defer client.freeMessage(msg);
+        const p = try std.json.parseFromSlice(std.json.Value, gpa, msg.raw_json, .{ .ignore_unknown_fields = true });
+        defer p.deinit();
+        const obj = p.value.object;
+        if (obj.get("id")) |iv| if (iv == .integer and iv.integer == @as(i64, @intCast(int_id))) {
+            try std.testing.expect(std.mem.indexOf(u8, msg.raw_json, "\"interrupted\":true") != null);
+            saw_int = true;
+            continue;
+        };
+        if (obj.get("method")) |mv| if (mv == .string and std.mem.eql(u8, mv.string, "event")) {
+            const params = obj.get("params").?.object;
+            if (params.get("session_id") == null and std.mem.eql(u8, params.get("type").?.string, "done")) {
+                saw_done = true;
+            }
+        };
+    }
+
+    _ = try client.request("session/close", "{}");
+    grp_done = true;
+    try grp.await(io);
+}
+
+test "PR3-DST-11: Deadlock Negative Control 1 (InferenceGate capacity=1 parent-waits-child completes without deadlock)" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "ws");
+    try tmp.dir.createDirPath(io, "sessions/blobs");
+    const ws = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "ws" });
+    defer gpa.free(ws);
+    const sdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "sessions" });
+    defer gpa.free(sdir);
+    const bdir = try std.fs.path.join(gpa, &.{ sdir, "blobs" });
+    defer gpa.free(bdir);
+    const pwal = try std.fs.path.join(gpa, &.{ sdir, "s_pr3_dst11.wal" });
+    defer gpa.free(pwal);
+
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var srv = try addr.listen(io, .{ .reuse_address = true });
+    defer srv.deinit(io);
+    const ep = try gpa.print("http://127.0.0.1:{d}/v1", .{srv.socket.address.getPort()});
+    defer gpa.free(ep);
+
+    var mock: Pr3MockRouteServer = .{ .io = io, .gpa = gpa, .server = srv, .max_requests = 3, .mode = .gate_cap1_task };
+    var grp: std.Io.Group = .init;
+    try grp.concurrent(io, Pr3MockRouteServer.serveTask, .{&mock});
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, ws, .{ .permission_mode = .full_access });
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    // Critical invariant under test: global InferenceGate capacity strictly = 1!
+    const mgr = try agent.SessionManager.create(&allocs, io, .{ .max_concurrent_inference = 1, .blob_dir = bdir });
+    defer mgr.deinit();
+    const root_entry = try mgr.createRootSession("root_dst11", .{
+        .cwd = ws,
+        .wal_path = pwal,
+        .sessions_dir = sdir,
+        .blob_dir = bdir,
+        .endpoint_url = ep,
+        .model = "mock-model",
+    }, &ext, &reg);
+
+    try root_entry.session.pushCommand(.{ .send_turn = .{ .client_op_id = "op_g1", .prompt = "gate_parent_prompt" } });
+    try root_entry.session.pushCommand(.close);
+    try root_entry.session.run();
+    try grp.await(io);
+
+    try std.testing.expectEqual(@as(?agent.TurnEndStatus, .completed), root_entry.session.lastTurnEndStatus());
+    try std.testing.expectEqual(@as(usize, 3), mock.http_calls.load(.acquire));
+}
+
+test "PR3-DST-12: Deadlock Negative Control 2 (parent-waits-child while interactive child awaits question/respond + approval/resolve over RPC)" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "ws");
+    try tmp.dir.createDirPath(io, "wt_a");
+    try tmp.dir.createDirPath(io, "gcfg");
+    try tmp.dir.createDirPath(io, "sessions/blobs");
+    const ws = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "ws" });
+    defer gpa.free(ws);
+    const wt_a = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "wt_a" });
+    defer gpa.free(wt_a);
+    const gdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "gcfg" });
+    defer gpa.free(gdir);
+    try seedWorkerAgentMd(io, gpa, gdir);
+    const sdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "sessions" });
+    defer gpa.free(sdir);
+    const bdir = try std.fs.path.join(gpa, &.{ sdir, "blobs" });
+    defer gpa.free(bdir);
+    const pwal = try std.fs.path.join(gpa, &.{ sdir, "s_pr3_dst12.wal" });
+    defer gpa.free(pwal);
+
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var srv = try addr.listen(io, .{ .reuse_address = true });
+    defer srv.deinit(io);
+    const ep = try gpa.print("http://127.0.0.1:{d}/v1", .{srv.socket.address.getPort()});
+    defer gpa.free(ep);
+
+    var mock: Pr3MockRouteServer = .{ .io = io, .gpa = gpa, .server = srv, .max_requests = 5, .wt_a = wt_a, .mode = .child_question_and_bash_approval };
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, ws, .{ .global_dir = gdir, .permission_mode = .ask });
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const mgr = try agent.SessionManager.create(&allocs, io, .{ .blob_dir = bdir });
+    defer mgr.deinit();
+    const root_entry = try mgr.createRootSession("root_dst12", .{
+        .cwd = ws,
+        .wal_path = pwal,
+        .sessions_dir = sdir,
+        .blob_dir = bdir,
+        .endpoint_url = ep,
+        .model = "mock-model",
+        .interactive_mode = true,
+    }, &ext, &reg);
+
+    const pair = try net.UnixSocketPair.create();
+    var grp: std.Io.Group = .init;
+    var grp_done = false;
+    defer if (!grp_done) {
+        root_entry.session.pushCommand(.close) catch {};
+        grp.cancel(io);
+    };
+    try grp.concurrent(io, Pr3MockRouteServer.serveTask, .{&mock});
+    try grp.concurrent(io, sessionRunGroupTask, .{root_entry.session});
+    try grp.concurrent(io, embeddedServerGroupTask, .{ io, gpa, root_entry.session, pair.server_fd });
+
+    var client = serve.Client.connectFd(gpa, io, pair.client_fd);
+    defer client.deinit();
+    _ = try client.request("initialize", "{\"capabilities\":{\"session_tree\":true}}");
+    {
+        const init_msg = (try client.pollMessage()) orelse return error.UnexpectedEof;
+        defer client.freeMessage(init_msg);
+        try std.testing.expect(std.mem.indexOf(u8, init_msg.raw_json, "\"session_tree\":true") != null);
+    }
+
+    var sp_q = try root_entry.session.spawn(gpa, .{
+        .objective = "ask_and_run",
+        .role = "worker",
+        .isolated_cwd = wt_a,
+        .mode = .background,
+    });
+    defer sp_q.deinit(gpa);
+
+    const wait_json = try gpa.print("{{\"ids\":[\"{s}\"]}}", .{sp_q.child_session_id});
+    defer gpa.free(wait_json);
+    mock.wait_args_json = wait_json;
+
+    _ = try client.request("turn/send", "{\"prompt\":\"q_parent_prompt\"}");
+
+    // Verify both child question_required and child approval_required resolve cleanly while parent turn holds state_op_mutex!
+    var saw_q = false;
+    var saw_app = false;
+    var saw_done = false;
+    while (!saw_done) {
+        const msg = (try client.pollMessage()) orelse return error.UnexpectedEof;
+        defer client.freeMessage(msg);
+        const p = try std.json.parseFromSlice(std.json.Value, gpa, msg.raw_json, .{ .ignore_unknown_fields = true });
+        defer p.deinit();
+        const obj = p.value.object;
+        const m_str = if (obj.get("method")) |mv| if (mv == .string) mv.string else "" else "";
+        if (!std.mem.eql(u8, m_str, "event")) continue;
+        const params = obj.get("params").?.object;
+        const ev_type = params.get("type").?.string;
+        if (std.mem.eql(u8, ev_type, "question_required")) {
+            const sid = params.get("session_id").?.string;
+            const gen: u32 = @intCast(params.get("branch_generation").?.integer);
+            const qid = params.get("question_id").?.string;
+            const q_p = try gpa.print(
+                "{{\"session_id\":\"{s}\",\"branch_generation\":{d},\"question_id\":\"{s}\",\"answer\":\"yes\"}}",
+                .{ sid, gen, qid },
+            );
+            defer gpa.free(q_p);
+            _ = try client.request("question/respond", q_p);
+            saw_q = true;
+        } else if (std.mem.eql(u8, ev_type, "approval_required")) {
+            const sid = params.get("session_id").?.string;
+            const gen: u32 = @intCast(params.get("branch_generation").?.integer);
+            const aid: u64 = @intCast(params.get("approval_id").?.integer);
+            const a_p = try gpa.print(
+                "{{\"session_id\":\"{s}\",\"branch_generation\":{d},\"approval_id\":{d},\"decision\":\"approved_once\"}}",
+                .{ sid, gen, aid },
+            );
+            defer gpa.free(a_p);
+            _ = try client.request("approval/resolve", a_p);
+            saw_app = true;
+        } else if (params.get("session_id") == null and std.mem.eql(u8, ev_type, "done")) {
+            try std.testing.expect(params.get("ok").?.bool);
+            saw_done = true;
+        }
+    }
+    try std.testing.expect(saw_q);
+    try std.testing.expect(saw_app);
+
+    _ = try client.request("session/close", "{}");
+    grp_done = true;
+    try grp.await(io);
+}

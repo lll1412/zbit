@@ -137,6 +137,9 @@ pub fn renderSessionHeader(
     var sidebar_action = false;
     if (feedback.len > 0) {
         right_lbl = feedback;
+    } else if (state.child_view.active) {
+        right_key = "Esc";
+        right_lbl = state.language().text(" root", " 返回主会话");
     } else if (state.focus_layout) {
         if (!overlay) {
             if (state.editing_queue) {
@@ -179,19 +182,41 @@ pub fn renderSessionHeader(
     col +|= 5;
 
     const left_limit: usize = w -| right_reserve;
-    const ws = state.workspaceName();
-    if (col + 4 < left_limit and ws.len > 0) {
-        _ = hdr_win.printSegment(.{
-            .text = if (state.focus_layout) " / " else "  ",
-            .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_surface },
-        }, .{ .row_offset = 0, .col_offset = col });
-        col +|= if (state.focus_layout) @as(u16, 3) else 2;
-        const max_ws: usize = @min(left_limit - col, 32);
-        const ws_shown = try truncateUtf8ToWidth(fa, ws, max_ws);
-        _ = hdr_win.printSegment(.{
-            .text = ws_shown,
-            .style = .{ .fg = if (state.focus_layout) tokens.fg_secondary else tokens.fg_primary, .bg = tokens.bg_surface },
-        }, .{ .row_offset = 0, .col_offset = col });
+    if (state.child_view.active and col + 4 < left_limit) {
+        const ro_badge = state.language().text(" [READ-ONLY] ", " [只读查看] ");
+        const ro_st: vaxis.Style = if (tokens.mode == .no_color)
+            .{ .reverse = true, .bold = true }
+        else
+            .{ .fg = tokens.warn, .bg = tokens.bg_warn_soft, .bold = true };
+        const ro_shown = try truncateUtf8ToWidth(fa, ro_badge, left_limit - col);
+        _ = hdr_win.printSegment(.{ .text = ro_shown, .style = ro_st }, .{ .row_offset = 0, .col_offset = col });
+        col +|= hdr_win.gwidth(ro_shown);
+        if (col + 2 < left_limit) {
+            const cid = state.child_view.sessionId();
+            const short_cid = if (cid.len > 14) cid[0..14] else cid;
+            const child_lbl = try fa.print(" {s} ({s})", .{ state.child_view.role(), short_cid });
+            const child_shown = try truncateUtf8ToWidth(fa, child_lbl, left_limit - col);
+            _ = hdr_win.printSegment(.{
+                .text = child_shown,
+                .style = .{ .fg = tokens.fg_primary, .bg = tokens.bg_surface, .bold = true },
+            }, .{ .row_offset = 0, .col_offset = col });
+            col +|= hdr_win.gwidth(child_shown);
+        }
+    } else {
+        const ws = state.workspaceName();
+        if (col + 4 < left_limit and ws.len > 0) {
+            _ = hdr_win.printSegment(.{
+                .text = if (state.focus_layout) " / " else "  ",
+                .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_surface },
+            }, .{ .row_offset = 0, .col_offset = col });
+            col +|= if (state.focus_layout) @as(u16, 3) else 2;
+            const max_ws: usize = @min(left_limit - col, 32);
+            const ws_shown = try truncateUtf8ToWidth(fa, ws, max_ws);
+            _ = hdr_win.printSegment(.{
+                .text = ws_shown,
+                .style = .{ .fg = if (state.focus_layout) tokens.fg_secondary else tokens.fg_primary, .bg = tokens.bg_surface },
+            }, .{ .row_offset = 0, .col_offset = col });
+        }
     }
 
     if (show_right) {
@@ -286,6 +311,41 @@ fn renderWorkbenchSidebar(fa: std.mem.Allocator, win: vaxis.Window, t: ThemeToke
             const file = files[files.len - 1 - i];
             const changes = try fa.print("+{d} −{d}", .{ file.added, file.removed });
             try rows.line(try tailTruncate(fa, file.path, win.width -| (4 + utf8DisplayWidth(changes))), changes, t.link, true);
+        }
+    }
+    if (state.subagents.items.len > 0 and rows.y < win.height) {
+        const act_cnt = state.activeSubagentCount();
+        try rows.section(
+            state.language().text("Agents", "子代理"),
+            try fa.print("{d}/{d}", .{ act_cnt, state.subagents.items.len }),
+        );
+        const root_st_lbl = if (state.is_running) state.language().text("Running", "运行中") else state.language().text("Idle", "空闲");
+        try rows.line("◆ root", root_st_lbl, if (!state.child_view.active) t.accent else t.fg_primary, !state.child_view.active);
+        const max_children: usize = 4;
+        const child_n = @min(state.subagents.items.len, max_children);
+        var ci: usize = 0;
+        while (ci < child_n and rows.y < win.height) : (ci += 1) {
+            const sub = state.subagents.items[ci];
+            const is_last = (ci + 1 == state.subagents.items.len);
+            const branch = if (is_last) "└─" else "├─";
+            const icon: []const u8 = if (sub.status == .running or sub.status == .spawned)
+                (if (state.motion()) plan_spinner_frames[state.shimmer_phase % plan_spinner_frames.len] else sub.status.glyph())
+            else
+                sub.status.glyph();
+            const is_inspected = state.child_view.active and std.mem.eql(u8, state.child_view.sessionId(), sub.session_id);
+            const left = try fa.print("{s}{s} {s}{s}", .{ branch, icon, sub.role, if (is_inspected) " *" else "" });
+            const right = try fa.print("{d}s", .{sub.steps});
+            const fg = switch (sub.status) {
+                .failed => t.err,
+                .needs_reconciliation, .waiting => t.warn,
+                .completed => t.ok,
+                .interrupted => t.fg_muted,
+                .spawned, .running => t.accent,
+            };
+            try rows.line(left, right, if (is_inspected) t.fg_primary else fg, is_inspected);
+        }
+        if (state.subagents.items.len > child_n and rows.y < win.height) {
+            try rows.line(try fa.print("… +{d} more (/agents)", .{state.subagents.items.len - child_n}), "", t.fg_muted, false);
         }
     }
     var shown: usize = 0;
@@ -509,8 +569,9 @@ pub fn renderSidebar(
             drawRightAligned(side_win, row, x0, inner_w, pp_lbl, .{ .fg = bar_fg, .bg = tokens.bg_surface, .bold = true });
             row += 1;
         }
-        // Leave room for FILES CHANGED + optional QUEUE & JOBS below
-        const reserve_below: u16 = 4 + @as(u16, if (state.queue.items.items.len > 0 or state.jobs.items.len > 0) 3 else 0);
+        // Leave room for FILES CHANGED + optional AGENTS / QUEUE & JOBS below
+        const agents_reserve: u16 = if (state.subagents.items.len > 0) 3 + @as(u16, @intCast(@min(state.subagents.items.len, 3))) else 0;
+        const reserve_below: u16 = 4 + agents_reserve + @as(u16, if (state.queue.items.items.len > 0 or state.jobs.items.len > 0) 3 else 0);
         const avail_plan: usize = if (content_limit > row + reserve_below)
             @as(usize, content_limit - row - reserve_below)
         else
@@ -598,7 +659,8 @@ pub fn renderSidebar(
             row += 1;
         }
     } else {
-        const reserve_q: u16 = if (state.queue.items.items.len > 0 or state.jobs.items.len > 0) 3 else 0;
+        const agents_reserve_f: u16 = if (state.subagents.items.len > 0) 3 + @as(u16, @intCast(@min(state.subagents.items.len, 3))) else 0;
+        const reserve_q: u16 = agents_reserve_f + if (state.queue.items.items.len > 0 or state.jobs.items.len > 0) @as(u16, 3) else 0;
         const avail_files: usize = if (content_limit > row + reserve_q)
             @as(usize, content_limit - row - reserve_q)
         else
@@ -635,7 +697,91 @@ pub fn renderSidebar(
         }
     }
 
-    // Section 4: QUEUE & JOBS (shown when queued > 0 or jobs > 0)
+    // Section 4: AGENTS (shown when subagents exist)
+    if (state.subagents.items.len > 0 and row + 2 < content_limit) {
+        row += 1;
+        const act_cnt = state.activeSubagentCount();
+        _ = side_win.printSegment(.{
+            .text = "▎",
+            .style = .{ .fg = tokens.border_focus, .bg = tokens.bg_surface, .bold = true },
+        }, .{ .row_offset = row, .col_offset = x0 });
+        _ = side_win.printSegment(.{
+            .text = try truncateUtf8ToWidth(fa, " AGENTS", inner_w -| 7),
+            .style = .{ .fg = tokens.fg_secondary, .bg = tokens.bg_surface, .bold = true },
+        }, .{ .row_offset = row, .col_offset = x0 + 1 });
+        const cnt_lbl = try fa.print("{d}/{d}", .{ act_cnt, state.subagents.items.len });
+        drawRightAligned(side_win, row, x0, inner_w, cnt_lbl, .{ .fg = if (act_cnt > 0) tokens.accent else tokens.fg_secondary, .bg = tokens.bg_surface, .bold = true });
+        row += 1;
+
+        if (row < content_limit) {
+            const root_mark = if (state.is_running and state.motion())
+                plan_spinner_frames[state.shimmer_phase % plan_spinner_frames.len]
+            else
+                "◆";
+            const root_left = try fa.print("{s} root", .{root_mark});
+            const root_right = if (state.is_running) "running" else "idle";
+            _ = side_win.printSegment(.{
+                .text = try truncateUtf8ToWidth(fa, root_left, inner_w -| 8),
+                .style = .{ .fg = if (!state.child_view.active) tokens.fg_primary else tokens.fg_secondary, .bg = tokens.bg_surface, .bold = !state.child_view.active },
+            }, .{ .row_offset = row, .col_offset = x0 });
+            drawRightAligned(side_win, row, x0, inner_w, root_right, .{ .fg = if (state.is_running) tokens.accent else tokens.fg_muted, .bg = tokens.bg_surface });
+            row += 1;
+        }
+
+        const q_reserve: u16 = if (state.queue.items.items.len > 0 or state.jobs.items.len > 0) 3 else 0;
+        const avail_agents: usize = if (content_limit > row + q_reserve) @as(usize, content_limit - row - q_reserve) else @as(usize, content_limit -| row);
+        const max_show_agents: usize = @min(state.subagents.items.len, @max(@as(usize, 1), avail_agents));
+        const has_agent_overflow = state.subagents.items.len > max_show_agents;
+        const agent_slots: usize = if (has_agent_overflow and max_show_agents > 1) max_show_agents - 1 else max_show_agents;
+        var ai: usize = 0;
+        while (ai < agent_slots and row < content_limit) : (ai += 1) {
+            const sub = state.subagents.items[ai];
+            const is_last = (ai + 1 == state.subagents.items.len);
+            const branch = if (is_last) "└─" else "├─";
+            const icon: []const u8 = if (sub.status == .running or sub.status == .spawned)
+                (if (state.motion()) plan_spinner_frames[state.shimmer_phase % plan_spinner_frames.len] else sub.status.glyph())
+            else
+                sub.status.glyph();
+            const icon_fg = switch (sub.status) {
+                .failed => tokens.err,
+                .needs_reconciliation, .waiting => tokens.warn,
+                .completed => tokens.ok,
+                .interrupted => tokens.fg_muted,
+                .spawned, .running => tokens.accent,
+            };
+            const steps_s = try fa.print("{d}s", .{sub.steps});
+            const steps_w = utf8DisplayWidth(steps_s);
+            const is_inspected = state.child_view.active and std.mem.eql(u8, state.child_view.sessionId(), sub.session_id);
+            const pfx = try fa.print("{s}{s} ", .{ branch, icon });
+            const pfx_w: u16 = @intCast(utf8DisplayWidth(pfx));
+            _ = side_win.printSegment(.{
+                .text = branch,
+                .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_surface },
+            }, .{ .row_offset = row, .col_offset = x0 });
+            _ = side_win.printSegment(.{
+                .text = icon,
+                .style = .{ .fg = icon_fg, .bg = tokens.bg_surface, .bold = sub.status.isActive() },
+            }, .{ .row_offset = row, .col_offset = x0 + 2 });
+            const role_budget: usize = inner_w -| (@as(usize, pfx_w) + steps_w + 1);
+            const role_lbl = if (is_inspected) try fa.print("{s} *", .{sub.role}) else sub.role;
+            _ = side_win.printSegment(.{
+                .text = try truncateUtf8ToWidth(fa, role_lbl, role_budget),
+                .style = .{ .fg = if (is_inspected) tokens.accent else tokens.fg_primary, .bg = tokens.bg_surface, .bold = is_inspected },
+            }, .{ .row_offset = row, .col_offset = x0 + pfx_w });
+            drawRightAligned(side_win, row, x0, inner_w, steps_s, .{ .fg = tokens.fg_muted, .bg = tokens.bg_surface });
+            row += 1;
+        }
+        if (has_agent_overflow and row < content_limit) {
+            const more = try fa.print("… +{d} more", .{state.subagents.items.len - agent_slots});
+            _ = side_win.printSegment(.{
+                .text = more,
+                .style = .{ .fg = tokens.fg_muted, .bg = tokens.bg_surface },
+            }, .{ .row_offset = row, .col_offset = x0 });
+            row += 1;
+        }
+    }
+
+    // Section 5: QUEUE & JOBS (shown when queued > 0 or jobs > 0)
     const q_len = state.queue.items.items.len;
     const j_len = state.jobs.items.len;
     if ((q_len > 0 or j_len > 0) and row + 1 < content_limit) {

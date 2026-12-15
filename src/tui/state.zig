@@ -52,6 +52,8 @@ pub const VisualRowKind = enum {
     thinking_line,
     tool_header,
     tool_output,
+    subagent_card,
+    subagent_detail,
     diff_row,
     turn_files,
     heading,
@@ -226,6 +228,125 @@ pub const ToolRowMeta = struct {
     cancelled: bool = false,
 };
 
+pub const SubagentStatus = chrome_data.SubagentStatus;
+
+/// Structured subagent card metadata (slices arena-owned, immutable_shared once built).
+pub const SubagentRowMeta = struct {
+    session_id: []const u8 = "",
+    role: []const u8 = "",
+    objective: []const u8 = "",
+    summary: []const u8 = "",
+    isolation: []const u8 = "",
+    status: SubagentStatus = .running,
+    steps: u32 = 0,
+    tokens: u64 = 0,
+    elapsed_ms: u64 = 0,
+    background: bool = false,
+};
+
+/// Owned subagent metadata stored on `TuiAppState.subagents`; fields are `copied_by_callee` and freed in `deinit`.
+pub const SubagentInfo = struct {
+    session_id: []u8,
+    parent_session_id: []u8,
+    role: []u8,
+    objective: []u8,
+    isolation: []u8,
+    call_id: []u8,
+    summary: []u8,
+    status: SubagentStatus = .running,
+    queued_followup_pending: bool = false,
+    background: bool = false,
+    steps: u32 = 0,
+    tokens: u64 = 0,
+    elapsed_ms: u64 = 0,
+    turn_num: usize = 0,
+    started_ms: i64 = 0,
+    updated_ms: i64 = 0,
+
+    pub fn deinit(self: *SubagentInfo, alloc: std.mem.Allocator) void {
+        alloc.free(self.session_id);
+        alloc.free(self.parent_session_id);
+        alloc.free(self.role);
+        alloc.free(self.objective);
+        alloc.free(self.isolation);
+        alloc.free(self.call_id);
+        alloc.free(self.summary);
+    }
+};
+
+/// Isolated read-only transcript inspection state for a child subagent; inline buffers are stack-owned and `md` is freed in `deinit`.
+pub const ChildTranscriptView = struct {
+    active: bool = false,
+    loading: bool = false,
+    session_id_buf: [128]u8 = @splat(0),
+    session_id_len: usize = 0,
+    role_buf: [64]u8 = @splat(0),
+    role_len: usize = 0,
+    objective_buf: [256]u8 = @splat(0),
+    objective_len: usize = 0,
+    summary_buf: [256]u8 = @splat(0),
+    summary_len: usize = 0,
+    err_buf: [160]u8 = @splat(0),
+    err_len: usize = 0,
+    status: SubagentStatus = .running,
+    md: MarkdownStreamState = .init(),
+    row_cache: VisualRowCache = .{},
+    timeline_vp: ListViewport = .{},
+    auto_scroll: bool = true,
+    scroll_anchor: ?ScrollAnchor = null,
+    req_id: ?u64 = null,
+    refresh_on_completion: bool = false,
+    saw_completion_while_loading: bool = false,
+    replaying_pending: bool = false,
+    pending_stream_events: std.ArrayList([]u8) = .empty,
+
+    pub fn sessionId(self: *const ChildTranscriptView) []const u8 {
+        return self.session_id_buf[0..self.session_id_len];
+    }
+
+    pub fn role(self: *const ChildTranscriptView) []const u8 {
+        return self.role_buf[0..self.role_len];
+    }
+
+    pub fn objective(self: *const ChildTranscriptView) []const u8 {
+        return self.objective_buf[0..self.objective_len];
+    }
+
+    pub fn summary(self: *const ChildTranscriptView) []const u8 {
+        return self.summary_buf[0..self.summary_len];
+    }
+
+    pub fn errMsg(self: *const ChildTranscriptView) []const u8 {
+        return self.err_buf[0..self.err_len];
+    }
+
+    pub fn setErrMsg(self: *ChildTranscriptView, msg: []const u8) void {
+        const n = @min(msg.len, self.err_buf.len);
+        @memcpy(self.err_buf[0..n], msg[0..n]);
+        self.err_len = n;
+    }
+
+    pub fn clearPendingStreamEvents(self: *ChildTranscriptView, alloc: std.mem.Allocator) void {
+        for (self.pending_stream_events.items) |ev| alloc.free(ev);
+        self.pending_stream_events.deinit(alloc);
+        self.pending_stream_events = .empty;
+    }
+
+    pub fn recordPendingStreamEvent(self: *ChildTranscriptView, alloc: std.mem.Allocator, raw_json: []const u8) !void {
+        if (self.pending_stream_events.items.len >= 512) return;
+        const copy = try alloc.dupe(u8, raw_json);
+        errdefer alloc.free(copy);
+        try self.pending_stream_events.append(alloc, copy);
+    }
+
+    pub fn deinit(self: *ChildTranscriptView, alloc: std.mem.Allocator) void {
+        self.clearPendingStreamEvents(alloc);
+        self.md.deinit(alloc);
+        self.row_cache.deinit();
+        self.* = .{};
+    }
+};
+
 pub const FoldRail = enum(u8) {
     none,
     top,
@@ -259,6 +380,7 @@ pub const VisualRow = struct {
     links: []const DetectedLink = &.{},
     /// Structured tool header data or the aggregate +/- counts of a changed-files row.
     tool_meta: ?ToolRowMeta = null,
+    subagent_meta: ?SubagentRowMeta = null,
     has_review_diff: bool = false,
     /// `.code_open`: total source lines in block; `.code_line`: 1-based line number (0 = wrapped continuation).
     code_line_no: u32 = 0,
@@ -388,6 +510,7 @@ pub const VisualRowCacheKey = struct {
     fold_override_gen: u64 = 0,
     timeline_prefs_gen: u64 = 0,
     path_generation: u64 = 0,
+    subagents_gen: u64 = 0,
     has_pending_thinking: bool = false,
     is_running: bool = false,
     valid: bool = false,
@@ -404,6 +527,7 @@ pub const VisualRowCacheKey = struct {
             a.fold_override_gen == b.fold_override_gen and
             a.timeline_prefs_gen == b.timeline_prefs_gen and
             a.path_generation == b.path_generation and
+            a.subagents_gen == b.subagents_gen and
             a.has_pending_thinking == b.has_pending_thinking and
             a.is_running == b.is_running;
     }
@@ -422,6 +546,7 @@ pub const PrefixRowCacheKey = struct {
     fold_override_gen: u64 = 0,
     timeline_prefs_gen: u64 = 0,
     path_generation: u64 = 0,
+    subagents_gen: u64 = 0,
     valid: bool = false,
 
     pub fn matches(a: PrefixRowCacheKey, b: PrefixRowCacheKey) bool {
@@ -437,7 +562,8 @@ pub const PrefixRowCacheKey = struct {
             a.effective_turn_fold == b.effective_turn_fold and
             a.fold_override_gen == b.fold_override_gen and
             a.timeline_prefs_gen == b.timeline_prefs_gen and
-            a.path_generation == b.path_generation;
+            a.path_generation == b.path_generation and
+            a.subagents_gen == b.subagents_gen;
     }
 };
 
@@ -866,6 +992,16 @@ pub const PendingApproval = struct {
     args_len: usize = 0,
     reason_buf: [128]u8 = @splat(0),
     reason_len: usize = 0,
+    session_id_buf: [128]u8 = @splat(0),
+    session_id_len: usize = 0,
+    parent_session_id_buf: [128]u8 = @splat(0),
+    parent_session_id_len: usize = 0,
+    role_buf: [64]u8 = @splat(0),
+    role_len: usize = 0,
+    branch_generation: u32 = 0,
+    has_session_id: bool = false,
+    has_branch_generation: bool = false,
+    instance_seq: u64 = 0,
     selected_opt: u8 = 0, // 0=allow_once, 1=allow_session, 2=deny, 3=deny_with_note
     deny_note_active: bool = false,
     deny_note_buf: [160]u8 = @splat(0),
@@ -889,6 +1025,35 @@ pub const PendingApproval = struct {
         return pa;
     }
 
+    pub fn setAttribution(self: *PendingApproval, sid: ?[]const u8, parent_sid: ?[]const u8, role_opt: ?[]const u8, gen_opt: ?u32) void {
+        if (sid) |s| {
+            if (s.len > 0) {
+                const n = @min(s.len, self.session_id_buf.len);
+                @memcpy(self.session_id_buf[0..n], s[0..n]);
+                self.session_id_len = n;
+                self.has_session_id = true;
+            }
+        }
+        if (parent_sid) |ps| {
+            if (ps.len > 0) {
+                const n = @min(ps.len, self.parent_session_id_buf.len);
+                @memcpy(self.parent_session_id_buf[0..n], ps[0..n]);
+                self.parent_session_id_len = n;
+            }
+        }
+        if (role_opt) |r| {
+            if (r.len > 0) {
+                const n = @min(r.len, self.role_buf.len);
+                @memcpy(self.role_buf[0..n], r[0..n]);
+                self.role_len = n;
+            }
+        }
+        if (gen_opt) |g| {
+            self.branch_generation = g;
+            self.has_branch_generation = true;
+        }
+    }
+
     pub fn fromTool(id: u64, name: []const u8) PendingApproval {
         return init(id, name, "", false, "");
     }
@@ -907,6 +1072,22 @@ pub const PendingApproval = struct {
 
     pub fn denyNote(self: *const PendingApproval) []const u8 {
         return self.deny_note_buf[0..self.deny_note_len];
+    }
+
+    pub fn sessionId(self: *const PendingApproval) []const u8 {
+        return self.session_id_buf[0..self.session_id_len];
+    }
+
+    pub fn parentSessionId(self: *const PendingApproval) []const u8 {
+        return self.parent_session_id_buf[0..self.parent_session_id_len];
+    }
+
+    pub fn role(self: *const PendingApproval) []const u8 {
+        return self.role_buf[0..self.role_len];
+    }
+
+    pub fn isChildSource(self: *const PendingApproval) bool {
+        return self.parent_session_id_len > 0 or (self.role_len > 0 and !std.mem.eql(u8, self.role(), "root"));
     }
 };
 
@@ -973,6 +1154,15 @@ pub const PendingQuestion = struct {
     question_id_len: usize = 0,
     question_buf: [512]u8 = @splat(0),
     question_len: usize = 0,
+    session_id_buf: [128]u8 = @splat(0),
+    session_id_len: usize = 0,
+    parent_session_id_buf: [128]u8 = @splat(0),
+    parent_session_id_len: usize = 0,
+    role_buf: [64]u8 = @splat(0),
+    role_len: usize = 0,
+    branch_generation: u32 = 0,
+    has_session_id: bool = false,
+    has_branch_generation: bool = false,
     options: std.ArrayList([]u8) = .empty,
     multi_select: bool = false,
     selected_idx: usize = 0,
@@ -983,6 +1173,35 @@ pub const PendingQuestion = struct {
     other_active: bool = false,
     other_buf: [256]u8 = @splat(0),
     other_len: usize = 0,
+
+    pub fn setAttribution(self: *PendingQuestion, sid: ?[]const u8, parent_sid: ?[]const u8, role_opt: ?[]const u8, gen_opt: ?u32) void {
+        if (sid) |s| {
+            if (s.len > 0) {
+                const n = @min(s.len, self.session_id_buf.len);
+                @memcpy(self.session_id_buf[0..n], s[0..n]);
+                self.session_id_len = n;
+                self.has_session_id = true;
+            }
+        }
+        if (parent_sid) |ps| {
+            if (ps.len > 0) {
+                const n = @min(ps.len, self.parent_session_id_buf.len);
+                @memcpy(self.parent_session_id_buf[0..n], ps[0..n]);
+                self.parent_session_id_len = n;
+            }
+        }
+        if (role_opt) |r| {
+            if (r.len > 0) {
+                const n = @min(r.len, self.role_buf.len);
+                @memcpy(self.role_buf[0..n], r[0..n]);
+                self.role_len = n;
+            }
+        }
+        if (gen_opt) |g| {
+            self.branch_generation = g;
+            self.has_branch_generation = true;
+        }
+    }
 
     pub fn deinit(self: *PendingQuestion, alloc: std.mem.Allocator) void {
         for (self.options.items) |opt| alloc.free(opt);
@@ -1023,6 +1242,56 @@ pub const PendingQuestion = struct {
 
     pub fn otherText(self: *const PendingQuestion) []const u8 {
         return self.other_buf[0..self.other_len];
+    }
+
+    pub fn sessionId(self: *const PendingQuestion) []const u8 {
+        return self.session_id_buf[0..self.session_id_len];
+    }
+
+    pub fn parentSessionId(self: *const PendingQuestion) []const u8 {
+        return self.parent_session_id_buf[0..self.parent_session_id_len];
+    }
+
+    pub fn role(self: *const PendingQuestion) []const u8 {
+        return self.role_buf[0..self.role_len];
+    }
+
+    pub fn isChildSource(self: *const PendingQuestion) bool {
+        return self.parent_session_id_len > 0 or (self.role_len > 0 and !std.mem.eql(u8, self.role(), "root"));
+    }
+};
+
+pub const QueuedApproval = struct {
+    item: PendingApproval,
+    preview_json: ?[]u8 = null,
+};
+
+pub const QueuedInteraction = union(enum) {
+    approval: QueuedApproval,
+    question: PendingQuestion,
+
+    pub fn deinit(self: *QueuedInteraction, alloc: std.mem.Allocator) void {
+        switch (self.*) {
+            .approval => |*qa| {
+                if (qa.preview_json) |pj| alloc.free(pj);
+                qa.preview_json = null;
+            },
+            .question => |*pq| pq.deinit(alloc),
+        }
+    }
+
+    pub fn sessionId(self: *const QueuedInteraction) []const u8 {
+        return switch (self.*) {
+            .approval => |*qa| qa.item.sessionId(),
+            .question => |*pq| pq.sessionId(),
+        };
+    }
+
+    pub fn isChildSource(self: *const QueuedInteraction) bool {
+        return switch (self.*) {
+            .approval => |*qa| qa.item.isChildSource(),
+            .question => |*pq| pq.isChildSource(),
+        };
     }
 };
 
@@ -1210,9 +1479,19 @@ pub const TuiAppState = struct {
     at_popup_dismissed: bool = false,
     pending_approval: ?PendingApproval = null,
     presented_approval_id: ?u64 = null,
+    presented_approval_seq: ?u64 = null,
     break_event_batch: bool = false,
     approval_preview: ApprovalPreview = .{},
     pending_question: ?PendingQuestion = null,
+    interaction_queue: std.ArrayList(QueuedInteraction) = .empty,
+    next_interaction_seq: u64 = 1,
+    subagents: std.ArrayList(SubagentInfo) = .empty,
+    subagents_gen: u64 = 0,
+    root_session_id_buf: [128]u8 = @splat(0),
+    root_session_id_len: usize = 0,
+    agents_modal_open: bool = false,
+    agents_vp: ListViewport = .{},
+    child_view: ChildTranscriptView = .{},
     rewind_panel_open: bool = false,
     rewind_step: RewindStep = .pick_turn,
     rewind_scope: u2 = 0,
@@ -1516,6 +1795,9 @@ pub const TuiAppState = struct {
     req_outcome_reconcile: ?u64 = null,
     req_turn_send: ?u64 = null,
     req_turn_inject: ?u64 = null,
+    req_session_children: ?u64 = null,
+    req_child_interrupt: ?u64 = null,
+    req_session_subscribe: ?u64 = null,
 
     // Paste markers and accepted references belong to the text, not to the editor.
     pub const Draft = struct {
@@ -1600,6 +1882,11 @@ pub const TuiAppState = struct {
         self.chrome.deinit(alloc);
         if (self.pending_question) |*pq| pq.deinit(alloc);
         self.approval_preview.clear();
+        self.clearInteractionQueue(alloc);
+        self.interaction_queue.deinit(alloc);
+        self.clearSubagents(alloc);
+        self.subagents.deinit(alloc);
+        self.child_view.deinit(alloc);
         self.clearSessions(alloc);
         self.sessions.deinit(alloc);
         self.clearCustomCommands(alloc);
@@ -1841,15 +2128,444 @@ pub const TuiAppState = struct {
 
     pub fn settingsOverlay(self: *const TuiAppState) bool {
         return self.focus_layout and self.panel.open and self.pending_question == null and self.pending_approval == null and
-            self.review_line == null and !self.rewind_panel_open and
+            !self.agents_modal_open and self.review_line == null and !self.rewind_panel_open and
             (!self.editingProviderSetup() or self.connection.editing or self.connection.from_settings);
     }
 
     pub fn isModalOpen(self: *const TuiAppState) bool {
         return self.preview != null or self.review_line != null or self.pending_question != null or
             self.pending_approval != null or
+            self.agents_modal_open or
             self.panel.open or
             self.rewind_panel_open;
+    }
+
+    pub fn rootSessionId(self: *const TuiAppState) []const u8 {
+        return self.root_session_id_buf[0..self.root_session_id_len];
+    }
+
+    /// `sid` is copied into internal fixed storage (`copied_by_callee`).
+    pub fn setRootSessionId(self: *TuiAppState, sid: []const u8) void {
+        const n = @min(sid.len, self.root_session_id_buf.len);
+        @memcpy(self.root_session_id_buf[0..n], sid[0..n]);
+        self.root_session_id_len = n;
+    }
+
+    pub fn isChildSessionId(self: *const TuiAppState, sid: []const u8) bool {
+        if (sid.len == 0) return false;
+        const rsid = self.rootSessionId();
+        if (rsid.len > 0 and std.mem.eql(u8, sid, rsid)) return false;
+        return self.findSubagent(sid) != null;
+    }
+
+    pub fn clearSubagents(self: *TuiAppState, alloc: std.mem.Allocator) void {
+        for (self.subagents.items) |*s| s.deinit(alloc);
+        self.subagents.clearRetainingCapacity();
+        self.subagents_gen +%= 1;
+    }
+
+    /// `session_id` is borrowed_in_cb; returned pointer borrows into `self.subagents` until next mutation.
+    pub fn findSubagent(self: *const TuiAppState, session_id: []const u8) ?*const SubagentInfo {
+        for (self.subagents.items) |*s| {
+            if (std.mem.eql(u8, s.session_id, session_id)) return s;
+        }
+        return null;
+    }
+
+    /// `session_id` is borrowed_in_cb; returned pointer borrows into `self.subagents` until next mutation.
+    pub fn findSubagentMut(self: *TuiAppState, session_id: []const u8) ?*SubagentInfo {
+        for (self.subagents.items) |*s| {
+            if (std.mem.eql(u8, s.session_id, session_id)) return s;
+        }
+        return null;
+    }
+
+    pub fn activeSubagentCount(self: *const TuiAppState) usize {
+        var n: usize = 0;
+        for (self.subagents.items) |s| {
+            if (s.status.isActive()) n += 1;
+        }
+        return n;
+    }
+
+    pub const SubagentUpsert = struct {
+        session_id: []const u8,
+        parent_session_id: ?[]const u8 = null,
+        role: ?[]const u8 = null,
+        objective: ?[]const u8 = null,
+        isolation: ?[]const u8 = null,
+        call_id: ?[]const u8 = null,
+        summary: ?[]const u8 = null,
+        status: ?SubagentStatus = null,
+        background: ?bool = null,
+        steps: ?u32 = null,
+        tokens: ?u64 = null,
+        elapsed_ms: ?u64 = null,
+    };
+
+    fn replaceOwnedField(alloc: std.mem.Allocator, dst: *[]u8, val: []const u8) !void {
+        if (std.mem.eql(u8, dst.*, val)) return;
+        const copy = try alloc.dupe(u8, val);
+        alloc.free(dst.*);
+        dst.* = copy;
+    }
+
+    /// `upd` strings are `copied_by_callee` into `self.subagents` with `alloc`.
+    pub fn upsertSubagent(self: *TuiAppState, alloc: std.mem.Allocator, upd: SubagentUpsert) !void {
+        if (upd.session_id.len == 0) return;
+        const now_ms: i64 = if (self.io_opt) |io| nowTuiMs(io) else 0;
+        if (self.root_session_id_len == 0) {
+            if (upd.parent_session_id) |psid| {
+                if (psid.len > 0 and self.findSubagent(psid) == null) {
+                    self.setRootSessionId(psid);
+                }
+            }
+        }
+        if (self.findSubagentMut(upd.session_id)) |existing| {
+            if (upd.parent_session_id) |v| if (v.len > 0) try replaceOwnedField(alloc, &existing.parent_session_id, v);
+            if (upd.role) |v| if (v.len > 0) try replaceOwnedField(alloc, &existing.role, v);
+            if (upd.objective) |v| if (v.len > 0) try replaceOwnedField(alloc, &existing.objective, v);
+            if (upd.isolation) |v| if (v.len > 0) try replaceOwnedField(alloc, &existing.isolation, v);
+            if (upd.call_id) |v| if (v.len > 0) try replaceOwnedField(alloc, &existing.call_id, v);
+            if (upd.summary) |v| try replaceOwnedField(alloc, &existing.summary, v);
+            if (upd.status) |st| existing.status = st;
+            if (upd.background) |bg| existing.background = bg;
+            if (upd.steps) |stps| existing.steps = stps;
+            if (upd.tokens) |tok| existing.tokens = tok;
+            if (upd.elapsed_ms) |em| existing.elapsed_ms = em;
+            existing.updated_ms = now_ms;
+            if (self.child_view.active and std.mem.eql(u8, self.child_view.sessionId(), existing.session_id)) {
+                self.child_view.status = existing.status;
+                if (existing.summary.len > 0) {
+                    const sn = @min(existing.summary.len, self.child_view.summary_buf.len);
+                    @memcpy(self.child_view.summary_buf[0..sn], existing.summary[0..sn]);
+                    self.child_view.summary_len = sn;
+                }
+            }
+            self.subagents_gen +%= 1;
+            self.row_cache.invalidate();
+            return;
+        }
+
+        const sid = try alloc.dupe(u8, upd.session_id);
+        errdefer alloc.free(sid);
+        const psid = try alloc.dupe(u8, upd.parent_session_id orelse self.rootSessionId());
+        errdefer alloc.free(psid);
+        const role = try alloc.dupe(u8, upd.role orelse "agent");
+        errdefer alloc.free(role);
+        const obj = try alloc.dupe(u8, upd.objective orelse "");
+        errdefer alloc.free(obj);
+        const iso = try alloc.dupe(u8, upd.isolation orelse "");
+        errdefer alloc.free(iso);
+        const cid = try alloc.dupe(u8, upd.call_id orelse "");
+        errdefer alloc.free(cid);
+        const sum = try alloc.dupe(u8, upd.summary orelse "");
+        errdefer alloc.free(sum);
+
+        try self.subagents.append(alloc, .{
+            .session_id = sid,
+            .parent_session_id = psid,
+            .role = role,
+            .objective = obj,
+            .isolation = iso,
+            .call_id = cid,
+            .summary = sum,
+            .status = upd.status orelse .running,
+            .background = upd.background orelse false,
+            .steps = upd.steps orelse 0,
+            .tokens = upd.tokens orelse 0,
+            .elapsed_ms = upd.elapsed_ms orelse 0,
+            .turn_num = self.md.turn_starts.items.len,
+            .started_ms = now_ms,
+            .updated_ms = now_ms,
+        });
+        self.subagents_gen +%= 1;
+        self.row_cache.invalidate();
+    }
+
+    pub fn enterChildView(self: *TuiAppState, alloc: std.mem.Allocator, sub: SubagentInfo) void {
+        self.child_view.deinit(alloc);
+        self.child_view.active = true;
+        self.child_view.loading = true;
+        self.child_view.status = sub.status;
+        self.child_view.md.io_opt = self.io_opt;
+        const sn = @min(sub.session_id.len, self.child_view.session_id_buf.len);
+        @memcpy(self.child_view.session_id_buf[0..sn], sub.session_id[0..sn]);
+        self.child_view.session_id_len = sn;
+        const rn = @min(sub.role.len, self.child_view.role_buf.len);
+        @memcpy(self.child_view.role_buf[0..rn], sub.role[0..rn]);
+        self.child_view.role_len = rn;
+        const on = @min(sub.objective.len, self.child_view.objective_buf.len);
+        @memcpy(self.child_view.objective_buf[0..on], sub.objective[0..on]);
+        self.child_view.objective_len = on;
+        const mn = @min(sub.summary.len, self.child_view.summary_buf.len);
+        @memcpy(self.child_view.summary_buf[0..mn], sub.summary[0..mn]);
+        self.child_view.summary_len = mn;
+    }
+
+    pub fn exitChildView(self: *TuiAppState, alloc: std.mem.Allocator) void {
+        self.child_view.deinit(alloc);
+    }
+
+    pub fn totalPendingInteractionsCount(self: *const TuiAppState) usize {
+        var n: usize = self.interaction_queue.items.len;
+        if (self.pending_approval != null or self.pending_question != null) n += 1;
+        return n;
+    }
+
+    pub fn clearInteractionQueue(self: *TuiAppState, alloc: std.mem.Allocator) void {
+        for (self.interaction_queue.items) |*qi| qi.deinit(alloc);
+        self.interaction_queue.clearRetainingCapacity();
+    }
+
+    pub fn clearAllInteractions(self: *TuiAppState, alloc: std.mem.Allocator) void {
+        self.pending_approval = null;
+        self.presented_approval_id = null;
+        self.presented_approval_seq = null;
+        self.req_approval_resolve = null;
+        self.approval_preview.clear();
+        if (self.pending_question) |*pq| {
+            pq.deinit(alloc);
+            self.pending_question = null;
+        }
+        self.req_question_respond = null;
+        self.clearInteractionQueue(alloc);
+    }
+
+    fn matchesApprovalTarget(
+        self: *const TuiAppState,
+        ap: *const PendingApproval,
+        sid_opt: ?[]const u8,
+        gen_opt: ?u32,
+        approval_id: u64,
+    ) bool {
+        if (approval_id != 0 and ap.approval_id != approval_id) return false;
+        if (gen_opt) |g| {
+            if (ap.has_branch_generation and ap.branch_generation != g) return false;
+        }
+        if (sid_opt) |sid| {
+            if (sid.len > 0) {
+                if (ap.has_session_id) {
+                    if (!std.mem.eql(u8, ap.sessionId(), sid)) return false;
+                } else {
+                    const rsid = self.rootSessionId();
+                    if (rsid.len == 0 or !std.mem.eql(u8, sid, rsid)) return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    fn matchesInteractionSession(self: *const TuiAppState, item_sid: []const u8, is_child: bool, target_sid: ?[]const u8) bool {
+        if (target_sid) |sid| {
+            if (sid.len > 0) {
+                if (item_sid.len > 0) return std.mem.eql(u8, item_sid, sid);
+                const rsid = self.rootSessionId();
+                return !is_child and rsid.len > 0 and std.mem.eql(u8, rsid, sid);
+            }
+        }
+        // Empty target_sid => root session
+        return !is_child and (item_sid.len == 0 or (self.root_session_id_len > 0 and std.mem.eql(u8, item_sid, self.rootSessionId())));
+    }
+
+    pub fn promoteNextInteraction(self: *TuiAppState, alloc: std.mem.Allocator) void {
+        if (self.pending_approval != null or self.pending_question != null) return;
+        if (self.interaction_queue.items.len == 0) return;
+        const next = self.interaction_queue.orderedRemove(0);
+        switch (next) {
+            .approval => |qa| {
+                var ap = qa.item;
+                ap.instance_seq = self.next_interaction_seq;
+                self.next_interaction_seq +%= 1;
+                self.presented_approval_id = null;
+                self.presented_approval_seq = null;
+                self.req_approval_resolve = null;
+                self.pending_approval = ap;
+                if (qa.preview_json) |pj| {
+                    defer alloc.free(pj);
+                    const parsed = std.json.parseFromSlice(std.json.Value, alloc, pj, .{ .ignore_unknown_fields = true }) catch null;
+                    if (parsed) |pv| {
+                        defer pv.deinit();
+                        self.approval_preview.set(alloc, ap.approval_id, pv.value);
+                    } else {
+                        self.approval_preview.clear();
+                    }
+                } else {
+                    self.approval_preview.clear();
+                }
+            },
+            .question => |pq| {
+                self.req_question_respond = null;
+                self.pending_question = pq;
+            },
+        }
+    }
+
+    pub fn enqueueApproval(
+        self: *TuiAppState,
+        alloc: std.mem.Allocator,
+        ap_in: PendingApproval,
+        preview_val: ?std.json.Value,
+    ) !void {
+        var ap = ap_in;
+        // Deduplicate by composite key (session_id, branch_generation, kind, approval_id)
+        if (self.pending_approval) |*cur| {
+            if (cur.approval_id == ap.approval_id and
+                cur.branch_generation == ap.branch_generation and
+                std.mem.eql(u8, cur.sessionId(), ap.sessionId()))
+            {
+                ap.instance_seq = cur.instance_seq;
+                cur.* = ap;
+                self.presented_approval_id = null;
+                self.presented_approval_seq = null;
+                self.approval_preview.set(alloc, ap.approval_id, preview_val);
+                return;
+            }
+        }
+        for (self.interaction_queue.items) |*qi| {
+            if (qi.* == .approval) {
+                const cur = &qi.approval.item;
+                if (cur.approval_id == ap.approval_id and
+                    cur.branch_generation == ap.branch_generation and
+                    std.mem.eql(u8, cur.sessionId(), ap.sessionId()))
+                {
+                    if (qi.approval.preview_json) |old_pj| {
+                        alloc.free(old_pj);
+                        qi.approval.preview_json = null;
+                    }
+                    if (preview_val) |pv| {
+                        qi.approval.preview_json = std.json.Stringify.valueAlloc(alloc, pv, .{}) catch null;
+                    }
+                    qi.approval.item = ap;
+                    return;
+                }
+            }
+        }
+
+        if (self.pending_approval == null and self.pending_question == null) {
+            ap.instance_seq = self.next_interaction_seq;
+            self.next_interaction_seq +%= 1;
+            self.presented_approval_id = null;
+            self.presented_approval_seq = null;
+            self.pending_approval = ap;
+            self.approval_preview.set(alloc, ap.approval_id, preview_val);
+            return;
+        }
+
+        const pjson: ?[]u8 = if (preview_val) |pv|
+            std.json.Stringify.valueAlloc(alloc, pv, .{}) catch null
+        else
+            null;
+        errdefer if (pjson) |pj| alloc.free(pj);
+        try self.interaction_queue.append(alloc, .{ .approval = .{
+            .item = ap,
+            .preview_json = pjson,
+        } });
+    }
+
+    pub fn enqueueQuestion(self: *TuiAppState, alloc: std.mem.Allocator, pq_in: PendingQuestion) !void {
+        var pq = pq_in;
+        if (self.pending_question) |*cur| {
+            if (cur.branch_generation == pq.branch_generation and
+                std.mem.eql(u8, cur.sessionId(), pq.sessionId()) and
+                std.mem.eql(u8, cur.questionId(), pq.questionId()))
+            {
+                cur.deinit(alloc);
+                cur.* = pq;
+                return;
+            }
+        }
+        for (self.interaction_queue.items) |*qi| {
+            if (qi.* == .question) {
+                const cur = &qi.question;
+                if (cur.branch_generation == pq.branch_generation and
+                    std.mem.eql(u8, cur.sessionId(), pq.sessionId()) and
+                    std.mem.eql(u8, cur.questionId(), pq.questionId()))
+                {
+                    cur.deinit(alloc);
+                    cur.* = pq;
+                    return;
+                }
+            }
+        }
+
+        if (self.pending_approval == null and self.pending_question == null) {
+            self.pending_question = pq;
+            return;
+        }
+
+        errdefer pq.deinit(alloc);
+        try self.interaction_queue.append(alloc, .{ .question = pq });
+    }
+
+    /// `sid_opt` is borrowed_in_cb for matching only; removed queue entries are freed with `alloc`.
+    pub fn resolveMatchingApproval(
+        self: *TuiAppState,
+        alloc: std.mem.Allocator,
+        sid_opt: ?[]const u8,
+        gen_opt: ?u32,
+        approval_id: u64,
+    ) bool {
+        if (self.pending_approval) |*ap| {
+            if (self.matchesApprovalTarget(ap, sid_opt, gen_opt, approval_id)) {
+                self.pending_approval = null;
+                self.presented_approval_id = null;
+                self.presented_approval_seq = null;
+                self.req_approval_resolve = null;
+                self.approval_preview.clear();
+                self.promoteNextInteraction(alloc);
+                return true;
+            }
+        }
+        var i: usize = 0;
+        while (i < self.interaction_queue.items.len) {
+            if (self.interaction_queue.items[i] == .approval) {
+                const ap = &self.interaction_queue.items[i].approval.item;
+                if (self.matchesApprovalTarget(ap, sid_opt, gen_opt, approval_id)) {
+                    var removed = self.interaction_queue.orderedRemove(i);
+                    removed.deinit(alloc);
+                    return true;
+                }
+            }
+            i += 1;
+        }
+        return false;
+    }
+
+    /// `target_sid` is borrowed_in_cb for matching only; removed queue entries are freed with `alloc`.
+    pub fn clearSessionInteractions(self: *TuiAppState, alloc: std.mem.Allocator, target_sid: ?[]const u8) void {
+        var cleared_active = false;
+        if (self.pending_approval) |*ap| {
+            if (self.matchesInteractionSession(ap.sessionId(), ap.isChildSource(), target_sid)) {
+                self.pending_approval = null;
+                self.presented_approval_id = null;
+                self.presented_approval_seq = null;
+                self.req_approval_resolve = null;
+                self.approval_preview.clear();
+                cleared_active = true;
+            }
+        }
+        if (self.pending_question) |*pq| {
+            if (self.matchesInteractionSession(pq.sessionId(), pq.isChildSource(), target_sid)) {
+                pq.deinit(alloc);
+                self.pending_question = null;
+                self.req_question_respond = null;
+                cleared_active = true;
+            }
+        }
+        var i: usize = 0;
+        while (i < self.interaction_queue.items.len) {
+            const qi = &self.interaction_queue.items[i];
+            if (self.matchesInteractionSession(qi.sessionId(), qi.isChildSource(), target_sid)) {
+                var removed = self.interaction_queue.orderedRemove(i);
+                removed.deinit(alloc);
+            } else {
+                i += 1;
+            }
+        }
+        if (cleared_active) {
+            self.promoteNextInteraction(alloc);
+        }
     }
 
     pub fn clearRetry(self: *TuiAppState, alloc: std.mem.Allocator) void {
@@ -3259,6 +3975,7 @@ pub const CommandMenu = struct {
                 if (q.len == 0) switch (spec.id) {
                     .fork => if (state.is_running or !has_turns) continue,
                     .reconcile => if (state.unknown_calls.items.len == 0) continue,
+                    .agents => if (state.subagents.items.len == 0 and !state.child_view.active) continue,
                     .copy, .compact => if (!has_turns) continue,
                     else => {},
                 };
@@ -3281,7 +3998,10 @@ pub const CommandMenu = struct {
         } else {
             var matches: [BUILTIN_SLASH_COMMANDS.len]SlashCommandSpec = undefined;
             const n = filterSlashCommands(state.composer.items, &matches);
-            for (matches[0..n]) |spec| menu.add(.{ .action = .{ .builtin = spec.id }, .name = spec.name, .label = spec.summary }, "", "");
+            for (matches[0..n]) |spec| {
+                if (q.len == 0 and spec.id == .agents and state.subagents.items.len == 0 and !state.child_view.active) continue;
+                menu.add(.{ .action = .{ .builtin = spec.id }, .name = spec.name, .label = spec.summary }, "", "");
+            }
         }
         const limit = menu.len + 32;
         for (state.custom_commands.items, 0..) |cc, index| {
@@ -3564,8 +4284,8 @@ pub fn accumulatePasteKey(l0: std.mem.Allocator, state: *TuiAppState, key: vaxis
 /// A5: 粘贴事件入口。大粘贴登记并插入原子标记，小粘贴保留换行。
 /// 面板/弹窗打开时退回旧的单行清洗路径。raw_txt 为 borrowed_in_cb。
 pub fn insertPastedText(l0: std.mem.Allocator, state: *TuiAppState, raw_txt: []const u8) !void {
-    if (state.pending_question != null or state.pending_approval != null or state.panel.open or
-        (state.queue.focused and !state.editing_queue) or state.rewind_panel_open)
+    if (state.pending_question != null or state.pending_approval != null or state.panel.open or state.agents_modal_open or
+        state.child_view.active or (state.queue.focused and !state.editing_queue) or state.rewind_panel_open)
     {
         return insertSanitizedText(l0, state, raw_txt);
     }
@@ -3637,7 +4357,7 @@ pub fn insertSanitizedText(l0: std.mem.Allocator, state: *TuiAppState, raw_txt: 
         if (state.modelSearchOpen()) state.rebuildModelChoices(l0, null);
         return;
     }
-    if (state.panel.open or state.review_line != null or (state.queue.focused and !state.editing_queue) or state.rewind_panel_open) return;
+    if (state.panel.open or state.agents_modal_open or state.child_view.active or state.review_line != null or (state.queue.focused and !state.editing_queue) or state.rewind_panel_open) return;
 
     var clean_buf: std.ArrayList(u8) = .empty;
     defer clean_buf.deinit(l0);
@@ -3863,7 +4583,7 @@ pub fn mouseTarget(state: *const TuiAppState, row: i16, col: i16) MouseTarget {
     if (state.isModalOpen()) {
         for (state.panel_hits[0..state.hit_count]) |hit| if (hit.rect.contains(x, y)) return .{ .control = hit };
         if (!state.panel.open or !state.focus_layout or state.reconcile_review != null or state.editingProviderSetup() or
-            state.pending_question != null or state.pending_approval != null or state.review_line != null or
+            state.pending_question != null or state.pending_approval != null or state.agents_modal_open or state.review_line != null or
             state.rewind_panel_open or !state.modal_rect.contains(x, y)) return .none;
         if (state.cfg_picker) |pk| {
             if (state.picker_rect.contains(x, y)) return .{ .picker = pk.vp.scroll_offset + (y - state.picker_rect.y0) };
