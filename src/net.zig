@@ -454,10 +454,16 @@ pub const SseScanner = struct {
         return if (at_eof) .eof else .{ .need_more = cursor.line_start };
     }
 
-    /// 把一帧原始事件行里的一个或多个 `data:` 行拼接进固定 caller_buf（以 \n 分隔），零堆分配。
-    pub fn extractDataInto(frame_raw: []const u8, caller_buf: []u8) ![]const u8 {
+    pub const SseFrameMeta = struct {
+        data: []const u8,
+        is_error_event: bool = false,
+    };
+
+    /// 解析一帧原始 SSE 事件里的 `event:` 元信息与拼接后的 `data:` 行（零堆分配）。
+    pub fn extractFrameInto(frame_raw: []const u8, caller_buf: []u8) !SseFrameMeta {
         var out_len: usize = 0;
         var data_lines: usize = 0;
+        var is_error_event = false;
         var pos: usize = 0;
         while (pos < frame_raw.len) {
             const le = findLineEndEof(frame_raw, pos, true) orelse LineEnd{
@@ -465,7 +471,12 @@ pub const SseScanner = struct {
                 .next_pos = frame_raw.len,
             };
             const line = frame_raw[pos..le.content_end];
-            if (std.mem.startsWith(u8, line, "data:")) {
+            if (std.mem.startsWith(u8, line, "event:")) {
+                const ev_val = std.mem.trim(u8, line["event:".len..], " \t\r");
+                if (std.mem.eql(u8, ev_val, "error")) {
+                    is_error_event = true;
+                }
+            } else if (std.mem.startsWith(u8, line, "data:")) {
                 var val = line["data:".len..];
                 if (val.len > 0 and val[0] == ' ') val = val[1..];
                 if (data_lines > 0) {
@@ -480,7 +491,15 @@ pub const SseScanner = struct {
             }
             pos = le.next_pos;
         }
-        return caller_buf[0..out_len];
+        return .{
+            .data = caller_buf[0..out_len],
+            .is_error_event = is_error_event,
+        };
+    }
+
+    /// 把一帧原始事件行里的一个或多个 `data:` 行拼接进固定 caller_buf（以 \n 分隔），零堆分配。
+    pub fn extractDataInto(frame_raw: []const u8, caller_buf: []u8) ![]const u8 {
+        return (try extractFrameInto(frame_raw, caller_buf)).data;
     }
 };
 
@@ -765,5 +784,48 @@ test "qa SseScanner incremental >32 KiB frame advances scan_pos monotonically wi
         .frame => |f| try std.testing.expectEqual(total_len, f.consumed),
         else => return error.TestUnexpectedResult,
     }
+    try std.testing.expectEqual(@as(usize, 0), counting.alloc_calls);
+}
+
+test "qa SseScanner 1-byte CRLF fragmentation scans linearly with error event detection" {
+    const gpa = std.testing.allocator;
+    var counting = mem_mod.CountingAllocator.init(gpa);
+    _ = counting.allocator();
+    const scanner: SseScanner = .{ .max_frame_bytes = 64 * 1024 };
+
+    const stream =
+        "event: message\r\ndata: {\"a\":1}\r\n\r\n" ++
+        "event: error\r\ndata: {\"error\":\"boom\"}\r\n\r\n";
+
+    var cursor: SseScanCursor = .{};
+    var frame_count: usize = 0;
+    var err_events: usize = 0;
+    var start: usize = 0;
+    var end: usize = 1;
+    var scan_advances: usize = 0;
+    var last_scan: usize = 0;
+    var data_buf: [256]u8 = undefined;
+
+    while (end <= stream.len) : (end += 1) {
+        const prev_scan = last_scan;
+        switch (scanner.nextFrameIncremental(stream[start..end], &cursor, end == stream.len)) {
+            .need_more => {
+                try std.testing.expect(cursor.scan_pos >= prev_scan);
+                scan_advances += (cursor.scan_pos - prev_scan);
+                last_scan = cursor.scan_pos;
+            },
+            .frame => |f| {
+                const meta = try SseScanner.extractFrameInto(f.data, &data_buf);
+                if (meta.is_error_event) err_events += 1;
+                frame_count += 1;
+                start += f.consumed;
+                last_scan = 0;
+            },
+            else => return error.TestUnexpectedResult,
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 2), frame_count);
+    try std.testing.expectEqual(@as(usize, 1), err_events);
+    try std.testing.expect(scan_advances <= stream.len);
     try std.testing.expectEqual(@as(usize, 0), counting.alloc_calls);
 }

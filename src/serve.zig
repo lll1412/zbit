@@ -2399,6 +2399,9 @@ fn dispatchConfigSet(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
     try std.json.Stringify.encodeJsonString(key, .{}, &w.writer);
     try w.writer.writeAll(",\"value\":");
     try std.json.Stringify.encodeJsonString(red_val, .{}, &w.writer);
+    if (std.mem.startsWith(u8, key, "mcp.") and self.session.mcp_restart_required) {
+        try w.writer.writeAll(",\"warning\":\"restart_required_for_mcp_tools\"");
+    }
     try w.writer.writeByte('}');
     return rpcOk(ctx.l0, ctx.id, w.written());
 }

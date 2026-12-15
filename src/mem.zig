@@ -226,6 +226,7 @@ pub const CountingAllocator = struct {
     free_calls: usize = 0,
     bytes_allocated: usize = 0,
     live_bytes: usize = 0,
+    peak_live_bytes: usize = 0,
 
     pub fn init(backing: std.mem.Allocator) CountingAllocator {
         return .{ .backing = backing };
@@ -244,19 +245,46 @@ pub const CountingAllocator = struct {
     }
 
     pub fn resetCounts(self: *CountingAllocator) void {
-        self.alloc_calls = 0;
-        self.resize_calls = 0;
-        self.remap_calls = 0;
-        self.free_calls = 0;
-        self.bytes_allocated = 0;
+        @atomicStore(usize, &self.alloc_calls, 0, .release);
+        @atomicStore(usize, &self.resize_calls, 0, .release);
+        @atomicStore(usize, &self.remap_calls, 0, .release);
+        @atomicStore(usize, &self.free_calls, 0, .release);
+        @atomicStore(usize, &self.bytes_allocated, 0, .release);
+        const cur_live = @atomicLoad(usize, &self.live_bytes, .acquire);
+        @atomicStore(usize, &self.peak_live_bytes, cur_live, .release);
+    }
+
+    pub fn resetPeak(self: *CountingAllocator) void {
+        const cur_live = @atomicLoad(usize, &self.live_bytes, .acquire);
+        @atomicStore(usize, &self.peak_live_bytes, cur_live, .release);
+    }
+
+    fn updatePeak(self: *CountingAllocator, candidate: usize) void {
+        var cur = @atomicLoad(usize, &self.peak_live_bytes, .monotonic);
+        while (candidate > cur) {
+            cur = @cmpxchgWeak(usize, &self.peak_live_bytes, cur, candidate, .acq_rel, .monotonic) orelse break;
+        }
+    }
+
+    fn addLive(self: *CountingAllocator, delta: usize) void {
+        const prev = @atomicRmw(usize, &self.live_bytes, .Add, delta, .acq_rel);
+        self.updatePeak(prev +| delta);
+    }
+
+    fn subLive(self: *CountingAllocator, delta: usize) void {
+        var cur = @atomicLoad(usize, &self.live_bytes, .monotonic);
+        while (cur > 0) {
+            const next = cur -| delta;
+            cur = @cmpxchgWeak(usize, &self.live_bytes, cur, next, .acq_rel, .monotonic) orelse break;
+        }
     }
 
     fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
         const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
         const ptr = self.backing.rawAlloc(len, alignment, ret_addr) orelse return null;
-        self.alloc_calls += 1;
-        self.bytes_allocated += len;
-        self.live_bytes += len;
+        _ = @atomicRmw(usize, &self.alloc_calls, .Add, 1, .monotonic);
+        _ = @atomicRmw(usize, &self.bytes_allocated, .Add, len, .monotonic);
+        self.addLive(len);
         return ptr;
     }
 
@@ -264,13 +292,13 @@ pub const CountingAllocator = struct {
         const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
         const ok = self.backing.rawResize(memory, alignment, new_len, ret_addr);
         if (ok) {
-            self.resize_calls += 1;
+            _ = @atomicRmw(usize, &self.resize_calls, .Add, 1, .monotonic);
             if (new_len >= memory.len) {
                 const delta = new_len - memory.len;
-                self.bytes_allocated += delta;
-                self.live_bytes += delta;
+                _ = @atomicRmw(usize, &self.bytes_allocated, .Add, delta, .monotonic);
+                self.addLive(delta);
             } else {
-                self.live_bytes -|= (memory.len - new_len);
+                self.subLive(memory.len - new_len);
             }
         }
         return ok;
@@ -279,13 +307,13 @@ pub const CountingAllocator = struct {
     fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
         const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
         const ptr = self.backing.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
-        self.remap_calls += 1;
+        _ = @atomicRmw(usize, &self.remap_calls, .Add, 1, .monotonic);
         if (new_len >= memory.len) {
             const delta = new_len - memory.len;
-            self.bytes_allocated += delta;
-            self.live_bytes += delta;
+            _ = @atomicRmw(usize, &self.bytes_allocated, .Add, delta, .monotonic);
+            self.addLive(delta);
         } else {
-            self.live_bytes -|= (memory.len - new_len);
+            self.subLive(memory.len - new_len);
         }
         return ptr;
     }
@@ -293,8 +321,8 @@ pub const CountingAllocator = struct {
     fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
         const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
         self.backing.rawFree(memory, alignment, ret_addr);
-        self.free_calls += 1;
-        self.live_bytes -|= memory.len;
+        _ = @atomicRmw(usize, &self.free_calls, .Add, 1, .monotonic);
+        self.subLive(memory.len);
     }
 };
 
