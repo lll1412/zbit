@@ -43,6 +43,7 @@ pub const HelpTopic = enum {
     session,
     config,
     ext,
+    plugin,
     doctor,
     rpc,
     version,
@@ -89,6 +90,16 @@ pub const ExtAction = enum {
     list,
     inspect,
     reload,
+};
+
+pub const PluginAction = enum {
+    list,
+    add,
+    enable,
+    disable,
+    remove,
+    inspect,
+    run,
 };
 
 pub const RunOptions = struct {
@@ -164,6 +175,17 @@ pub const ParsedCommand = union(enum) {
         json_mode: bool = false,
         cwd: []const u8 = ".",
     },
+    plugin: struct {
+        action: PluginAction = .list,
+        target: []const u8 = "",
+        from_path: []const u8 = "",
+        repo: []const u8 = "",
+        version: []const u8 = "",
+        force: bool = false,
+        json_mode: bool = false,
+        cwd: []const u8 = ".",
+        run_args: []const []const u8 = &.{},
+    },
     rpc: struct {
         cwd: []const u8 = ".",
     },
@@ -234,6 +256,9 @@ pub fn parseCliArgs(args: []const []const u8) CliParseError!ParsedCommand {
     }
     if (std.mem.eql(u8, first, "ext")) {
         return parseExtArgs(args[2..]);
+    }
+    if (std.mem.eql(u8, first, "plugin") or std.mem.eql(u8, first, "plugins")) {
+        return parsePluginArgs(args[2..]);
     }
     if (std.mem.eql(u8, first, "doctor")) {
         return parseDoctorArgs(args[2..]);
@@ -703,6 +728,9 @@ fn parseConfigArgs(sub_args: []const []const u8) CliParseError!ParsedCommand {
 }
 
 fn parseExtArgs(sub_args: []const []const u8) CliParseError!ParsedCommand {
+    if (sub_args.len > 0 and (std.mem.eql(u8, sub_args[0], "plugin") or std.mem.eql(u8, sub_args[0], "plugins"))) {
+        return parsePluginArgs(sub_args[1..]);
+    }
     if (hasHelpFlag(sub_args)) return .{ .help = .ext };
     var action: ExtAction = .list;
     var flag_start: usize = 0;
@@ -745,6 +773,119 @@ fn parseExtArgs(sub_args: []const []const u8) CliParseError!ParsedCommand {
     return .{ .ext = .{
         .action = action,
         .target = target,
+        .json_mode = json_mode,
+        .cwd = cwd,
+    } };
+}
+
+fn parsePluginArgs(sub_args: []const []const u8) CliParseError!ParsedCommand {
+    var action: PluginAction = .list;
+    var flag_start: usize = 0;
+    if (sub_args.len > 0 and !std.mem.startsWith(u8, sub_args[0], "-")) {
+        const act_str = sub_args[0];
+        if (std.mem.eql(u8, act_str, "list")) {
+            action = .list;
+        } else if (std.mem.eql(u8, act_str, "add") or std.mem.eql(u8, act_str, "install")) {
+            action = .add;
+        } else if (std.mem.eql(u8, act_str, "enable")) {
+            action = .enable;
+        } else if (std.mem.eql(u8, act_str, "disable")) {
+            action = .disable;
+        } else if (std.mem.eql(u8, act_str, "remove") or std.mem.eql(u8, act_str, "uninstall") or std.mem.eql(u8, act_str, "rm")) {
+            action = .remove;
+        } else if (std.mem.eql(u8, act_str, "inspect") or std.mem.eql(u8, act_str, "info")) {
+            action = .inspect;
+        } else if (std.mem.eql(u8, act_str, "run") or std.mem.eql(u8, act_str, "exec")) {
+            action = .run;
+        } else {
+            return error.UnknownSubcommand;
+        }
+        flag_start = 1;
+    }
+
+    var target: []const u8 = "";
+    var from_path: []const u8 = "";
+    var repo: []const u8 = "";
+    var version: []const u8 = "";
+    var force = false;
+    var json_mode = false;
+    var cwd: []const u8 = ".";
+
+    if (action == .run) {
+        var i: usize = flag_start;
+        while (i < sub_args.len) : (i += 1) {
+            const a = sub_args[i];
+            if (std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help")) {
+                return .{ .help = .plugin };
+            } else if (std.mem.eql(u8, a, "-C") or std.mem.eql(u8, a, "--cwd") or std.mem.eql(u8, a, "--cd")) {
+                if (i + 1 >= sub_args.len) return error.MissingValue;
+                i += 1;
+                cwd = sub_args[i];
+            } else if (std.mem.startsWith(u8, a, "-")) {
+                return error.InvalidFlag;
+            } else {
+                target = a;
+                var rest = sub_args[i + 1 ..];
+                if (rest.len > 0 and std.mem.eql(u8, rest[0], "--")) {
+                    rest = rest[1..];
+                }
+                return .{ .plugin = .{
+                    .action = .run,
+                    .target = target,
+                    .cwd = cwd,
+                    .run_args = rest,
+                } };
+            }
+        }
+        return error.MissingArgument;
+    }
+
+    if (hasHelpFlag(sub_args)) return .{ .help = .plugin };
+
+    var i: usize = flag_start;
+    while (i < sub_args.len) : (i += 1) {
+        const a = sub_args[i];
+        if (std.mem.eql(u8, a, "--from")) {
+            if (i + 1 >= sub_args.len) return error.MissingValue;
+            i += 1;
+            from_path = sub_args[i];
+        } else if (std.mem.eql(u8, a, "--repo")) {
+            if (i + 1 >= sub_args.len) return error.MissingValue;
+            i += 1;
+            repo = sub_args[i];
+        } else if (std.mem.eql(u8, a, "--version")) {
+            if (i + 1 >= sub_args.len) return error.MissingValue;
+            i += 1;
+            version = sub_args[i];
+        } else if (std.mem.eql(u8, a, "--force")) {
+            force = true;
+        } else if (std.mem.eql(u8, a, "--json")) {
+            json_mode = true;
+        } else if (std.mem.eql(u8, a, "-C") or std.mem.eql(u8, a, "--cwd") or std.mem.eql(u8, a, "--cd")) {
+            if (i + 1 >= sub_args.len) return error.MissingValue;
+            i += 1;
+            cwd = sub_args[i];
+        } else if (std.mem.startsWith(u8, a, "-")) {
+            return error.InvalidFlag;
+        } else if (target.len == 0) {
+            target = a;
+        } else {
+            return error.InvalidFlag;
+        }
+    }
+
+    if (action != .list and target.len == 0) return error.MissingArgument;
+    if (action != .add and (from_path.len > 0 or repo.len > 0 or version.len > 0 or force)) {
+        return error.InvalidFlag;
+    }
+
+    return .{ .plugin = .{
+        .action = action,
+        .target = target,
+        .from_path = from_path,
+        .repo = repo,
+        .version = version,
+        .force = force,
         .json_mode = json_mode,
         .cwd = cwd,
     } };
@@ -1002,7 +1143,7 @@ fn dispatchCommandWithTrace(
             try execDaemonRpcWithTrace(gpa, io, env_map, r.cwd, trace_rt_opt);
             return serve_mod.ExitCode.ok;
         },
-        .config, .doctor, .provider, .model, .update => {
+        .config, .doctor, .provider, .model, .update, .plugin => {
             var out_buf: [4096]u8 = undefined;
             var stdout = std.Io.File.stdout().writer(io, &out_buf);
             var err_buf: [512]u8 = undefined;
@@ -1013,6 +1154,7 @@ fn dispatchCommandWithTrace(
                 .provider => |p| try execProviderCmd(gpa, io, env_map, p.action, p.id, p.base_url, p.api_key, p.set_default, p.cwd, p.json_mode, &stdout.interface, &stderr.interface),
                 .model => |m| try execModelCmd(gpa, io, env_map, m.action, m.target, m.provider, m.effort, m.cwd, m.json_mode, &stdout.interface, &stderr.interface),
                 .update => |up| try execUpdateCmd(gpa, io, env_map, up.check_only, up.force, up.yes, up.target_version, up.repo, up.json_mode, &stdout.interface, &stderr.interface),
+                .plugin => |pl| try execPluginCmd(gpa, io, env_map, pl.action, pl.target, pl.from_path, pl.repo, pl.version, pl.force, pl.cwd, pl.json_mode, pl.run_args, &stdout.interface, &stderr.interface),
                 else => unreachable,
             };
             try stdout.interface.flush();
@@ -1631,6 +1773,8 @@ fn printHelpTopic(topic: HelpTopic, out: *std.Io.Writer) !void {
             \\  config <show|get|set|unset|list|explain|path>
             \\                                         Show or modify runtime configuration
             \\  ext <list|inspect|reload>              Skills, commands, and rule hooks
+            \\  plugin <list|add|enable|disable|remove|inspect|run>
+            \\                                         Install and manage native plugins
             \\  doctor                                 Strictly read-only health check
             \\  rpc                                    Stdio JSON-RPC 2.0 host
             \\  version [--verbose]                    Print version info
@@ -1732,11 +1876,37 @@ fn printHelpTopic(topic: HelpTopic, out: *std.Io.Writer) !void {
         ),
         .ext => try out.writeAll(
             \\Usage: zbit ext <list|inspect|reload> [NAME] [--json] [-C DIR]
+            \\       zbit ext plugin <subcommand> ...
             \\
             \\Subcommands:
             \\  list (default)                         List discovered skills
             \\  inspect <NAME>                         Inspect skill metadata and path
             \\  reload                                 Rescan skills and emit <skills_delta>
+            \\  plugin                                 Manage plugins (alias of `zbit plugin`)
+            \\
+        ),
+        .plugin => try out.writeAll(
+            \\Usage: zbit plugin <list|add|enable|disable|remove|inspect|run> [NAME] [flags]
+            \\
+            \\Install, inspect, toggle, and run native `zbit-plugin.json` plugins.
+            \\
+            \\Subcommands:
+            \\  list (default)                         List installed & official plugins
+            \\  add <NAME> [--from PATH] [--repo OWNER/REPO] [--version TAG]
+            \\                                         Install plugin from official release or local bundle
+            \\  enable <NAME>                          Enable an installed plugin
+            \\  disable <NAME>                         Disable an installed plugin without deleting it
+            \\  remove <NAME>                          Remove an installed plugin
+            \\  inspect <NAME>                         Show mounted skills, commands, agents, hooks & MCP
+            \\  run <NAME> [--] [ARGS...]              Execute plugin entrypoint with arguments
+            \\
+            \\Flags:
+            \\  --from <PATH>                          Install from local .tar.gz archive or extracted dir
+            \\  --repo <OWNER/REPO>                    Override GitHub repository slug
+            \\  --version <TAG>                        Specific GitHub Release tag
+            \\  --force                                Reinstall over an existing installation
+            \\  --json                                 Emit machine-readable JSON output
+            \\  -C, --cwd <DIR>                        Workspace directory for inspection
             \\
         ),
         .doctor => try out.writeAll(
@@ -4382,6 +4552,692 @@ fn execUpdateCmd(
     return serve_mod.ExitCode.ok;
 }
 
+const PluginReleaseInfo = struct {
+    tag_name: []u8,
+    asset_name: ?[]u8 = null,
+    asset_api_url: ?[]u8 = null,
+    asset_browser_url: ?[]u8 = null,
+    asset_size: u64 = 0,
+    sha_api_url: ?[]u8 = null,
+    sha_browser_url: ?[]u8 = null,
+    checksums_api_url: ?[]u8 = null,
+    checksums_browser_url: ?[]u8 = null,
+    available_assets: ?[]u8 = null,
+
+    fn deinit(self: *PluginReleaseInfo, gpa: std.mem.Allocator) void {
+        gpa.free(self.tag_name);
+        if (self.asset_name) |s| gpa.free(s);
+        if (self.asset_api_url) |s| gpa.free(s);
+        if (self.asset_browser_url) |s| gpa.free(s);
+        if (self.sha_api_url) |s| gpa.free(s);
+        if (self.sha_browser_url) |s| gpa.free(s);
+        if (self.checksums_api_url) |s| gpa.free(s);
+        if (self.checksums_browser_url) |s| gpa.free(s);
+        if (self.available_assets) |s| gpa.free(s);
+    }
+};
+
+fn parsePluginReleaseMetadataJson(
+    gpa: std.mem.Allocator,
+    raw_json: []const u8,
+    asset_prefix: []const u8,
+) !PluginReleaseInfo {
+    const parsed = try std.json.parseFromSlice(std.json.Value, gpa, raw_json, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidReleaseMetadata;
+
+    const root = parsed.value.object;
+    const tag_val = root.get("tag_name") orelse return error.MissingTagName;
+    if (tag_val != .string or tag_val.string.len == 0) return error.MissingTagName;
+
+    var info: PluginReleaseInfo = .{
+        .tag_name = try gpa.dupe(u8, tag_val.string),
+    };
+    errdefer info.deinit(gpa);
+
+    var names_buf: std.ArrayList(u8) = .empty;
+    errdefer names_buf.deinit(gpa);
+
+    if (root.get("assets")) |av| if (av == .array) {
+        for (av.array.items) |item| {
+            if (item != .object) continue;
+            const obj = item.object;
+            const name_v = obj.get("name") orelse continue;
+            if (name_v != .string or name_v.string.len == 0) continue;
+
+            if (names_buf.items.len > 0) try names_buf.appendSlice(gpa, ", ");
+            try names_buf.appendSlice(gpa, name_v.string);
+
+            const api_url = if (obj.get("url")) |uv| if (uv == .string and uv.string.len > 0) uv.string else null else null;
+            const dl_url = if (obj.get("browser_download_url")) |bv| if (bv == .string and bv.string.len > 0) bv.string else null else null;
+
+            const is_tarball = std.mem.endsWith(u8, name_v.string, ".tar.gz") or std.mem.endsWith(u8, name_v.string, ".tgz");
+            if (info.asset_name == null and is_tarball and (asset_prefix.len == 0 or std.mem.startsWith(u8, name_v.string, asset_prefix))) {
+                info.asset_name = try gpa.dupe(u8, name_v.string);
+                if (api_url) |u| info.asset_api_url = try gpa.dupe(u8, u);
+                if (dl_url) |u| info.asset_browser_url = try gpa.dupe(u8, u);
+                if (obj.get("size")) |sv| if (sv == .integer and sv.integer >= 0) {
+                    info.asset_size = @intCast(sv.integer);
+                };
+            } else if (std.mem.eql(u8, name_v.string, "SHA256SUMS.txt") or std.mem.eql(u8, name_v.string, "SHA256SUMS")) {
+                if (api_url) |u| info.checksums_api_url = try gpa.dupe(u8, u);
+                if (dl_url) |u| info.checksums_browser_url = try gpa.dupe(u8, u);
+            }
+        }
+
+        if (info.asset_name) |chosen| {
+            const sidecar_name = try gpa.print("{s}.sha256", .{chosen});
+            defer gpa.free(sidecar_name);
+            for (av.array.items) |item| {
+                if (item != .object) continue;
+                const obj = item.object;
+                const name_v = obj.get("name") orelse continue;
+                if (name_v != .string) continue;
+                if (std.mem.eql(u8, name_v.string, sidecar_name)) {
+                    const api_url = if (obj.get("url")) |uv| if (uv == .string and uv.string.len > 0) uv.string else null else null;
+                    const dl_url = if (obj.get("browser_download_url")) |bv| if (bv == .string and bv.string.len > 0) bv.string else null else null;
+                    if (api_url) |u| info.sha_api_url = try gpa.dupe(u8, u);
+                    if (dl_url) |u| info.sha_browser_url = try gpa.dupe(u8, u);
+                    break;
+                }
+            }
+        }
+    };
+
+    if (names_buf.items.len > 0) {
+        info.available_assets = try names_buf.toOwnedSlice(gpa);
+    } else {
+        names_buf.deinit(gpa);
+    }
+    return info;
+}
+
+fn parseSha256HexForAsset(raw: []const u8, asset_name: []const u8) ?[64]u8 {
+    if (extractExpectedSha256(raw, asset_name)) |hex| return hex;
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 64) {
+        var out: [64]u8 = undefined;
+        for (trimmed, 0..) |ch, i| {
+            if (!std.ascii.isHex(ch)) return null;
+            out[i] = std.ascii.toLower(ch);
+        }
+        return out;
+    }
+    return null;
+}
+
+fn createPluginTempDirAlloc(gpa: std.mem.Allocator, io: std.Io, env_map: *const std.process.Environ.Map) ![]u8 {
+    const tmp_base = env_map.get("TMPDIR") orelse "/tmp";
+    const now_ns: u64 = @intCast(@max(0, std.Io.Timestamp.now(io, .awake).nanoseconds));
+    const pid: i32 = std.posix.system.getpid();
+    const dir_path = try gpa.print("{s}/zbit-plugin-tmp-{d}-{d}", .{
+        std.mem.trimEnd(u8, tmp_base, "/"),
+        pid,
+        now_ns,
+    });
+    errdefer gpa.free(dir_path);
+    try std.Io.Dir.cwd().createDirPath(io, dir_path);
+    var d = try std.Io.Dir.openDirAbsolute(io, dir_path, .{ .iterate = true });
+    defer d.close(io);
+    try d.setPermissions(io, .fromMode(0o700));
+    return dir_path;
+}
+
+fn writePluginEntryJson(out: *std.Io.Writer, p: ext_mod.PluginEntry) !void {
+    try out.writeAll("{\"name\":");
+    try std.json.Stringify.encodeJsonString(p.name, .{}, out);
+    try out.writeAll(",\"version\":");
+    try std.json.Stringify.encodeJsonString(p.version, .{}, out);
+    try out.writeAll(",\"description\":");
+    try std.json.Stringify.encodeJsonString(p.description, .{}, out);
+    try out.print(",\"installed\":true,\"enabled\":{},\"official\":{},\"dir_path\":", .{
+        p.enabled,
+        p.official,
+    });
+    try std.json.Stringify.encodeJsonString(p.dir_path, .{}, out);
+    try out.writeAll(",\"entrypoint\":");
+    try std.json.Stringify.encodeJsonString(p.entrypoint, .{}, out);
+    try out.print(",\"components\":{{\"mcp_servers\":{d},\"hooks\":{d},\"skills\":{d},\"commands\":{d},\"agents\":{d}", .{
+        p.mcp_servers_count,
+        p.hooks_count,
+        p.skills_count,
+        p.commands_count,
+        p.agents_count,
+    });
+    try out.writeAll("}}");
+}
+
+fn printPluginErr(err_out: *std.Io.Writer, json_mode: bool, msg: []const u8) void {
+    if (json_mode) {
+        err_out.writeAll("{\"ok\":false,\"error\":") catch {};
+        std.json.Stringify.encodeJsonString(msg, .{}, err_out) catch {};
+        err_out.writeAll("}\n") catch {};
+    } else {
+        err_out.print("zbit plugin: {s}\n", .{msg}) catch {};
+    }
+}
+
+fn extractPluginArchive(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    env_map: *std.process.Environ.Map,
+    archive_path: []const u8,
+    extract_dir: []const u8,
+    err_out: *std.Io.Writer,
+) !bool {
+    try std.Io.Dir.cwd().createDirPath(io, extract_dir);
+    var d = try std.Io.Dir.openDirAbsolute(io, extract_dir, .{ .iterate = true });
+    defer d.close(io);
+    try d.setPermissions(io, .fromMode(0o700));
+
+    const res = try std.process.run(gpa, io, .{
+        .argv = &.{ "tar", "-xzf", archive_path, "-C", extract_dir },
+        .environ_map = env_map,
+        .stdout_limit = .limited(32 * 1024),
+        .stderr_limit = .limited(32 * 1024),
+    });
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+
+    switch (res.term) {
+        .exited => |c| if (c == 0) return true else {
+            err_out.print("zbit plugin: tar failed (exit {d}): {s}\n", .{ c, std.mem.trim(u8, res.stderr, " \t\r\n") }) catch {};
+            return false;
+        },
+        else => {
+            err_out.writeAll("zbit plugin: tar terminated abnormally while extracting bundle.\n") catch {};
+            return false;
+        },
+    }
+}
+
+fn bootstrapPluginPythonEnv(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    env_map: *std.process.Environ.Map,
+    install_dir: []const u8,
+    err_out: *std.Io.Writer,
+) bool {
+    const pyproj = std.fs.path.join(gpa, &.{ install_dir, "pyproject.toml" }) catch return false;
+    defer gpa.free(pyproj);
+    const uvlock = std.fs.path.join(gpa, &.{ install_dir, "uv.lock" }) catch return false;
+    defer gpa.free(uvlock);
+
+    std.Io.Dir.cwd().access(io, pyproj, .{}) catch return false;
+    std.Io.Dir.cwd().access(io, uvlock, .{}) catch return false;
+
+    const res = std.process.run(gpa, io, .{
+        .argv = &.{ "uv", "sync", "--locked", "--no-dev", "--project", install_dir, "--quiet" },
+        .environ_map = env_map,
+        .stdout_limit = .limited(64 * 1024),
+        .stderr_limit = .limited(64 * 1024),
+    }) catch |err| switch (err) {
+        error.FileNotFound => {
+            err_out.writeAll("zbit plugin: warning: 'uv' not found; plugin launcher will bootstrap Python dependencies on first run.\n") catch {};
+            return false;
+        },
+        else => {
+            err_out.print("zbit plugin: warning: failed to run `uv sync` ({s}).\n", .{@errorName(err)}) catch {};
+            return false;
+        },
+    };
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+
+    switch (res.term) {
+        .exited => |c| if (c == 0) return true else {
+            const detail = std.mem.trim(u8, res.stderr, " \t\r\n");
+            err_out.print("zbit plugin: warning: `uv sync` exited {d} ({s}); launcher will retry on first run.\n", .{ c, detail }) catch {};
+            return false;
+        },
+        else => {
+            err_out.writeAll("zbit plugin: warning: `uv sync` terminated abnormally; launcher will retry on first run.\n") catch {};
+            return false;
+        },
+    }
+}
+
+fn execPluginAdd(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    env_map: *std.process.Environ.Map,
+    target: []const u8,
+    from_path: []const u8,
+    repo_arg: []const u8,
+    version_arg: []const u8,
+    force: bool,
+    json_mode: bool,
+    out: *std.Io.Writer,
+    err_out: *std.Io.Writer,
+) !u8 {
+    _ = force;
+    if (std.mem.eql(u8, target, "zbit-insight")) {
+        printPluginErr(err_out, json_mode, "unknown plugin 'zbit-insight'. Did you mean 'insights' (or 'zbit-insights')? Try: zbit plugin add insights");
+        return serve_mod.ExitCode.cli_error;
+    }
+
+    const official_opt = ext_mod.resolveOfficialPlugin(target);
+    if (from_path.len == 0 and repo_arg.len == 0 and official_opt == null) {
+        const msg = try gpa.print("unknown official plugin '{s}'. Official plugins: insights. Or pass --from <tar.gz|dir> / --repo <OWNER/REPO>.", .{target});
+        defer gpa.free(msg);
+        printPluginErr(err_out, json_mode, msg);
+        return serve_mod.ExitCode.cli_error;
+    }
+
+    const expected_name_opt: ?[]const u8 = if (official_opt) |sp|
+        sp.name
+    else if (ext_mod.isValidPluginName(target))
+        target
+    else
+        null;
+
+    const cfg_dir = try resolveConfigDir(gpa, env_map);
+    defer gpa.free(cfg_dir);
+
+    const tmp_dir = try createPluginTempDirAlloc(gpa, io, env_map);
+    defer {
+        std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
+        gpa.free(tmp_dir);
+    }
+
+    var source_dir_owned: ?[]u8 = null;
+    defer if (source_dir_owned) |p| gpa.free(p);
+    var source_dir_slice: []const u8 = "";
+    var sha_verified = false;
+
+    if (from_path.len > 0) {
+        const st = std.Io.Dir.cwd().statFile(io, from_path, .{ .follow_symlinks = true }) catch |err| {
+            const msg = try gpa.print("cannot access '{s}' ({s}).", .{ from_path, @errorName(err) });
+            defer gpa.free(msg);
+            printPluginErr(err_out, json_mode, msg);
+            return serve_mod.ExitCode.runtime_error;
+        };
+        if (st.kind == .directory) {
+            source_dir_slice = from_path;
+        } else if (st.kind == .file) {
+            const sidecar_path = try gpa.print("{s}.sha256", .{from_path});
+            defer gpa.free(sidecar_path);
+            if (std.Io.Dir.cwd().readFileAlloc(io, sidecar_path, gpa, .limited(8192))) |raw_sha| {
+                defer gpa.free(raw_sha);
+                const expected_sha = parseSha256HexForAsset(raw_sha, std.fs.path.basename(from_path)) orelse {
+                    printPluginErr(err_out, json_mode, "malformed .sha256 checksum file alongside bundle.");
+                    return serve_mod.ExitCode.runtime_error;
+                };
+                const actual_sha = try computeFileSha256Hex(io, from_path);
+                if (!std.mem.eql(u8, &expected_sha, &actual_sha)) {
+                    printPluginErr(err_out, json_mode, "SHA-256 checksum mismatch for local plugin bundle.");
+                    return serve_mod.ExitCode.runtime_error;
+                }
+                sha_verified = true;
+            } else |_| {}
+
+            const extract_dir = try std.fs.path.join(gpa, &.{ tmp_dir, "extract" });
+            errdefer gpa.free(extract_dir);
+            if (!try extractPluginArchive(gpa, io, env_map, from_path, extract_dir, err_out)) {
+                gpa.free(extract_dir);
+                return serve_mod.ExitCode.runtime_error;
+            }
+            source_dir_owned = extract_dir;
+            source_dir_slice = extract_dir;
+        } else {
+            printPluginErr(err_out, json_mode, "--from must be a .tar.gz archive or directory.");
+            return serve_mod.ExitCode.cli_error;
+        }
+    } else {
+        const repo_slug = if (repo_arg.len > 0) repo_arg else official_opt.?.repo;
+        if (!isValidRepoSlug(repo_slug)) {
+            printPluginErr(err_out, json_mode, "invalid GitHub repo slug; expected OWNER/REPO.");
+            return serve_mod.ExitCode.cli_error;
+        }
+        const asset_prefix = if (repo_arg.len == 0 and official_opt != null) official_opt.?.asset_prefix else "";
+
+        const auth = resolveGitHubAuthTokenWithSource(gpa, io, env_map);
+        defer if (auth.token) |t| gpa.free(t);
+        var curl_cfg_opt: ?[]u8 = null;
+        defer if (curl_cfg_opt) |p| gpa.free(p);
+        if (auth.token) |tok| {
+            curl_cfg_opt = try writeCurlAuthConfig(io, gpa, tmp_dir, tok);
+        }
+
+        const api_url = if (version_arg.len > 0) blk: {
+            const has_v = (version_arg[0] == 'v' or version_arg[0] == 'V');
+            break :blk if (has_v)
+                try gpa.print("https://api.github.com/repos/{s}/releases/tags/{s}", .{ repo_slug, version_arg })
+            else
+                try gpa.print("https://api.github.com/repos/{s}/releases/tags/v{s}", .{ repo_slug, version_arg });
+        } else try gpa.print("https://api.github.com/repos/{s}/releases/latest", .{repo_slug});
+        defer gpa.free(api_url);
+
+        var meta_res = curlFetchWithStatus(gpa, io, env_map, api_url, "application/vnd.github+json", curl_cfg_opt, "30") catch |err| {
+            const msg = try gpa.print("failed to reach GitHub API ({s}).", .{@errorName(err)});
+            defer gpa.free(msg);
+            printPluginErr(err_out, json_mode, msg);
+            return serve_mod.ExitCode.runtime_error;
+        };
+        defer meta_res.deinit(gpa);
+
+        const http_code = meta_res.http_code orelse 0;
+        if (meta_res.exit_code != 0 or http_code != 200) {
+            const msg = if (http_code == 404)
+                try gpa.print("no GitHub Release found for '{s}' (HTTP 404). If installing offline or pre-release, pass `--from <path/to/zbit-plugin-*.tar.gz>`.", .{repo_slug})
+            else
+                try gpa.print("failed to query GitHub Release for '{s}' (curl exit {d}, HTTP {d}).", .{ repo_slug, meta_res.exit_code, http_code });
+            defer gpa.free(msg);
+            printPluginErr(err_out, json_mode, msg);
+            return serve_mod.ExitCode.runtime_error;
+        }
+
+        var rinfo = parsePluginReleaseMetadataJson(gpa, meta_res.stdout_body, asset_prefix) catch {
+            printPluginErr(err_out, json_mode, "invalid release metadata JSON from GitHub API.");
+            return serve_mod.ExitCode.runtime_error;
+        };
+        defer rinfo.deinit(gpa);
+
+        const asset_name = rinfo.asset_name orelse {
+            const msg = try gpa.print("release {s} in '{s}' has no matching .tar.gz plugin bundle.", .{ rinfo.tag_name, repo_slug });
+            defer gpa.free(msg);
+            printPluginErr(err_out, json_mode, msg);
+            return serve_mod.ExitCode.runtime_error;
+        };
+        const asset_url = rinfo.asset_api_url orelse rinfo.asset_browser_url orelse {
+            printPluginErr(err_out, json_mode, "missing download URL for plugin release asset.");
+            return serve_mod.ExitCode.runtime_error;
+        };
+        const asset_accept: []const u8 = if (rinfo.asset_api_url != null) "application/octet-stream" else "*/*";
+
+        const archive_path = try std.fs.path.join(gpa, &.{ tmp_dir, asset_name });
+        defer gpa.free(archive_path);
+        var dl_res = try curlDownloadFile(gpa, io, env_map, asset_url, asset_accept, curl_cfg_opt, archive_path, !json_mode);
+        defer dl_res.deinit(gpa);
+        if (!dl_res.ok) {
+            const msg = try gpa.print("failed to download '{s}' (curl exit {d}).", .{ asset_name, dl_res.exit_code });
+            defer gpa.free(msg);
+            printPluginErr(err_out, json_mode, msg);
+            return serve_mod.ExitCode.runtime_error;
+        }
+
+        const sum_url_opt = rinfo.sha_api_url orelse rinfo.sha_browser_url orelse rinfo.checksums_api_url orelse rinfo.checksums_browser_url;
+        if (sum_url_opt) |sum_url| {
+            const sum_accept: []const u8 = if (rinfo.sha_api_url != null or rinfo.checksums_api_url != null) "application/octet-stream" else "*/*";
+            var sum_res = try curlFetchWithStatus(gpa, io, env_map, sum_url, sum_accept, curl_cfg_opt, "30");
+            defer sum_res.deinit(gpa);
+            if (sum_res.exit_code != 0 or (sum_res.http_code orelse 0) != 200) {
+                printPluginErr(err_out, json_mode, "failed to download release checksum file.");
+                return serve_mod.ExitCode.runtime_error;
+            }
+            const expected_sha = parseSha256HexForAsset(sum_res.stdout_body, asset_name) orelse {
+                printPluginErr(err_out, json_mode, "missing checksum entry for downloaded plugin asset.");
+                return serve_mod.ExitCode.runtime_error;
+            };
+            const actual_sha = try computeFileSha256Hex(io, archive_path);
+            if (!std.mem.eql(u8, &expected_sha, &actual_sha)) {
+                printPluginErr(err_out, json_mode, "SHA-256 checksum mismatch for downloaded plugin archive.");
+                return serve_mod.ExitCode.runtime_error;
+            }
+            sha_verified = true;
+        }
+
+        const extract_dir = try std.fs.path.join(gpa, &.{ tmp_dir, "extract" });
+        errdefer gpa.free(extract_dir);
+        if (!try extractPluginArchive(gpa, io, env_map, archive_path, extract_dir, err_out)) {
+            gpa.free(extract_dir);
+            return serve_mod.ExitCode.runtime_error;
+        }
+        source_dir_owned = extract_dir;
+        source_dir_slice = extract_dir;
+    }
+
+    var install_res = ext_mod.installPluginFromExtractedDir(gpa, io, cfg_dir, expected_name_opt, source_dir_slice) catch |err| {
+        const msg = try gpa.print("failed to install plugin ({s}).", .{@errorName(err)});
+        defer gpa.free(msg);
+        printPluginErr(err_out, json_mode, msg);
+        return serve_mod.ExitCode.runtime_error;
+    };
+    defer install_res.deinit(gpa);
+
+    const uv_synced = bootstrapPluginPythonEnv(gpa, io, env_map, install_res.install_dir, err_out);
+
+    if (json_mode) {
+        try out.writeAll("{\"ok\":true,\"name\":");
+        try std.json.Stringify.encodeJsonString(install_res.name, .{}, out);
+        try out.writeAll(",\"version\":");
+        try std.json.Stringify.encodeJsonString(install_res.version, .{}, out);
+        try out.writeAll(",\"install_dir\":");
+        try std.json.Stringify.encodeJsonString(install_res.install_dir, .{}, out);
+        try out.writeAll(",\"entrypoint\":");
+        try std.json.Stringify.encodeJsonString(install_res.entrypoint, .{}, out);
+        try out.print(",\"replaced\":{},\"sha256_verified\":{},\"uv_synced\":{}", .{
+            install_res.replaced,
+            sha_verified,
+            uv_synced,
+        });
+        try out.writeAll("}\n");
+    } else {
+        try out.print("Installed plugin '{s}' v{s} -> {s}\n", .{
+            install_res.name,
+            install_res.version,
+            install_res.install_dir,
+        });
+        if (sha_verified) try out.writeAll("  SHA-256 verified.\n");
+        if (uv_synced) try out.writeAll("  Python environment synced (`uv sync --locked`).\n");
+    }
+    return serve_mod.ExitCode.ok;
+}
+
+fn execPluginCmd(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    env_map: *std.process.Environ.Map,
+    action: PluginAction,
+    target: []const u8,
+    from_path: []const u8,
+    repo_arg: []const u8,
+    version_arg: []const u8,
+    force: bool,
+    cwd: []const u8,
+    json_mode: bool,
+    run_args: []const []const u8,
+    out: *std.Io.Writer,
+    err_out: *std.Io.Writer,
+) !u8 {
+    switch (action) {
+        .add => return execPluginAdd(gpa, io, env_map, target, from_path, repo_arg, version_arg, force, json_mode, out, err_out),
+        .enable, .disable => {
+            const cfg_dir = try resolveConfigDir(gpa, env_map);
+            defer gpa.free(cfg_dir);
+            const want_enabled = (action == .enable);
+            ext_mod.setPluginEnabled(gpa, io, cfg_dir, target, want_enabled) catch |err| switch (err) {
+                error.PluginNotFound => {
+                    const msg = try gpa.print("plugin '{s}' is not installed.", .{target});
+                    defer gpa.free(msg);
+                    printPluginErr(err_out, json_mode, msg);
+                    return serve_mod.ExitCode.runtime_error;
+                },
+                else => {
+                    const msg = try gpa.print("failed to update plugin '{s}' ({s}).", .{ target, @errorName(err) });
+                    defer gpa.free(msg);
+                    printPluginErr(err_out, json_mode, msg);
+                    return serve_mod.ExitCode.runtime_error;
+                },
+            };
+            const eff_name = if (ext_mod.resolveOfficialPlugin(target)) |sp| sp.name else target;
+            if (json_mode) {
+                try out.writeAll("{\"ok\":true,\"name\":");
+                try std.json.Stringify.encodeJsonString(eff_name, .{}, out);
+                try out.print(",\"enabled\":{}", .{want_enabled});
+                try out.writeAll("}\n");
+            } else {
+                try out.print("{s} plugin '{s}'.\n", .{ if (want_enabled) "Enabled" else "Disabled", eff_name });
+            }
+            return serve_mod.ExitCode.ok;
+        },
+        .remove => {
+            const cfg_dir = try resolveConfigDir(gpa, env_map);
+            defer gpa.free(cfg_dir);
+            const removed = ext_mod.removeInstalledPlugin(gpa, io, cfg_dir, target) catch |err| {
+                const msg = try gpa.print("failed to remove plugin '{s}' ({s}).", .{ target, @errorName(err) });
+                defer gpa.free(msg);
+                printPluginErr(err_out, json_mode, msg);
+                return serve_mod.ExitCode.runtime_error;
+            };
+            const eff_name = if (ext_mod.resolveOfficialPlugin(target)) |sp| sp.name else target;
+            if (!removed) {
+                const msg = try gpa.print("plugin '{s}' is not installed.", .{eff_name});
+                defer gpa.free(msg);
+                printPluginErr(err_out, json_mode, msg);
+                return serve_mod.ExitCode.runtime_error;
+            }
+            if (json_mode) {
+                try out.writeAll("{\"ok\":true,\"removed\":true,\"name\":");
+                try std.json.Stringify.encodeJsonString(eff_name, .{}, out);
+                try out.writeAll("}\n");
+            } else {
+                try out.print("Removed plugin '{s}'.\n", .{eff_name});
+            }
+            return serve_mod.ExitCode.ok;
+        },
+        .list, .inspect, .run => {
+            const canon_cwd = try resolveCanonicalDirAlloc(gpa, io, cwd);
+            defer gpa.free(canon_cwd);
+            var ext = try loadRuntimeExt(gpa, io, env_map, canon_cwd, .{});
+            defer ext.deinit();
+
+            switch (action) {
+                .list => {
+                    if (json_mode) {
+                        try out.writeAll("{\"plugins\":[");
+                        var first = true;
+                        for (ext.plugins.items) |p| {
+                            if (!first) try out.writeByte(',');
+                            first = false;
+                            try writePluginEntryJson(out, p);
+                        }
+                        for (ext_mod.OFFICIAL_PLUGINS) |spec| {
+                            if (ext.findPlugin(spec.name) != null) continue;
+                            if (!first) try out.writeByte(',');
+                            first = false;
+                            try out.writeAll("{\"name\":");
+                            try std.json.Stringify.encodeJsonString(spec.name, .{}, out);
+                            try out.writeAll(",\"repo\":");
+                            try std.json.Stringify.encodeJsonString(spec.repo, .{}, out);
+                            try out.writeAll(",\"description\":");
+                            try std.json.Stringify.encodeJsonString(spec.description, .{}, out);
+                            try out.writeAll(",\"installed\":false,\"enabled\":false,\"official\":true}");
+                        }
+                        try out.writeAll("]}\n");
+                    } else {
+                        try out.print("Installed plugins ({d}):\n", .{ext.plugins.items.len});
+                        for (ext.plugins.items) |p| {
+                            const status = if (p.enabled) "enabled" else "disabled";
+                            const tag = if (p.official) "official" else "local";
+                            try out.print("  - {s} v{s} [{s}, {s}] (mcp={d}, hooks={d}, skills={d}, cmds={d}, agents={d})\n    {s}\n", .{
+                                p.name,
+                                p.version,
+                                status,
+                                tag,
+                                p.mcp_servers_count,
+                                p.hooks_count,
+                                p.skills_count,
+                                p.commands_count,
+                                p.agents_count,
+                                p.dir_path,
+                            });
+                        }
+                        var any_avail = false;
+                        for (ext_mod.OFFICIAL_PLUGINS) |spec| {
+                            if (ext.findPlugin(spec.name) != null) continue;
+                            if (!any_avail) {
+                                try out.writeAll("\nAvailable official plugins (install with `zbit plugin add <name>`):\n");
+                                any_avail = true;
+                            }
+                            try out.print("  - {s} ({s}): {s}\n", .{ spec.name, spec.repo, spec.description });
+                        }
+                    }
+                    return serve_mod.ExitCode.ok;
+                },
+                .inspect => {
+                    const pl = ext.findPlugin(target) orelse {
+                        if (ext_mod.resolveOfficialPlugin(target)) |spec| {
+                            const msg = try gpa.print("official plugin '{s}' is not installed. Install with: zbit plugin add {s}", .{ spec.name, spec.name });
+                            defer gpa.free(msg);
+                            printPluginErr(err_out, json_mode, msg);
+                        } else {
+                            const msg = try gpa.print("plugin '{s}' is not installed.", .{target});
+                            defer gpa.free(msg);
+                            printPluginErr(err_out, json_mode, msg);
+                        }
+                        return serve_mod.ExitCode.runtime_error;
+                    };
+                    if (json_mode) {
+                        try writePluginEntryJson(out, pl.*);
+                        try out.writeByte('\n');
+                    } else {
+                        try out.print("name:        {s}\n", .{pl.name});
+                        try out.print("version:     {s}\n", .{pl.version});
+                        try out.print("enabled:     {}\n", .{pl.enabled});
+                        try out.print("official:    {}\n", .{pl.official});
+                        try out.print("dir_path:    {s}\n", .{pl.dir_path});
+                        if (pl.entrypoint.len > 0) try out.print("entrypoint:  {s}\n", .{pl.entrypoint});
+                        if (pl.description.len > 0) try out.print("description: {s}\n", .{pl.description});
+                        try out.print("components:  mcp={d}, hooks={d}, skills={d}, commands={d}, agents={d}\n", .{
+                            pl.mcp_servers_count,
+                            pl.hooks_count,
+                            pl.skills_count,
+                            pl.commands_count,
+                            pl.agents_count,
+                        });
+                    }
+                    return serve_mod.ExitCode.ok;
+                },
+                .run => {
+                    const pl = ext.findPlugin(target) orelse {
+                        const msg = try gpa.print("plugin '{s}' is not installed.", .{target});
+                        defer gpa.free(msg);
+                        printPluginErr(err_out, false, msg);
+                        return serve_mod.ExitCode.runtime_error;
+                    };
+                    if (!pl.enabled) {
+                        const msg = try gpa.print("plugin '{s}' is disabled. Enable it with: zbit plugin enable {s}", .{ pl.name, pl.name });
+                        defer gpa.free(msg);
+                        printPluginErr(err_out, false, msg);
+                        return serve_mod.ExitCode.runtime_error;
+                    }
+                    if (pl.entrypoint.len == 0) {
+                        const msg = try gpa.print("plugin '{s}' does not declare an 'entrypoint' in zbit-plugin.json.", .{pl.name});
+                        defer gpa.free(msg);
+                        printPluginErr(err_out, false, msg);
+                        return serve_mod.ExitCode.runtime_error;
+                    }
+
+                    var argv: std.ArrayList([]const u8) = .empty;
+                    defer argv.deinit(gpa);
+                    try argv.append(gpa, pl.entrypoint);
+                    try argv.appendSlice(gpa, run_args);
+
+                    var child = std.process.spawn(io, .{
+                        .argv = argv.items,
+                        .environ_map = env_map,
+                        .stdin = .inherit,
+                        .stdout = .inherit,
+                        .stderr = .inherit,
+                    }) catch |err| {
+                        const msg = try gpa.print("failed to launch '{s}' ({s}).", .{ pl.entrypoint, @errorName(err) });
+                        defer gpa.free(msg);
+                        printPluginErr(err_out, false, msg);
+                        return serve_mod.ExitCode.runtime_error;
+                    };
+                    const term = try child.wait(io);
+                    return switch (term) {
+                        .exited => |c| c,
+                        else => serve_mod.ExitCode.runtime_error,
+                    };
+                },
+                else => unreachable,
+            }
+        },
+    }
+}
+
 test "parseCliArgs update flags, compareSemver, release JSON parsing, and SHA256SUMS extraction" {
     const gpa = std.testing.allocator;
 
@@ -4945,4 +5801,66 @@ test "auto trace dir resolution prefers owned writable insights dir else 0700 ho
     try std.testing.expect(std.mem.indexOf(u8, got, "\"type\":\"ui_action\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, got, "\"type\":\"process_exit\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, got, "\"dropped_events\":0") != null);
+}
+
+test "parseCliArgs plugin subcommands, ext plugin delegation, and release JSON matching" {
+    const gpa = std.testing.allocator;
+
+    const p_list = try parseCliArgs(&.{ "zbit", "plugin", "list", "--json" });
+    try std.testing.expect(p_list == .plugin);
+    try std.testing.expectEqual(PluginAction.list, p_list.plugin.action);
+    try std.testing.expect(p_list.plugin.json_mode);
+
+    const p_ext = try parseCliArgs(&.{ "zbit", "ext", "plugin", "list", "--json" });
+    try std.testing.expect(p_ext == .plugin);
+    try std.testing.expectEqual(PluginAction.list, p_ext.plugin.action);
+    try std.testing.expect(p_ext.plugin.json_mode);
+
+    const p_add = try parseCliArgs(&.{ "zbit", "plugin", "add", "insights", "--from", "/tmp/pkg.tar.gz", "--force", "--json" });
+    try std.testing.expect(p_add == .plugin);
+    try std.testing.expectEqual(PluginAction.add, p_add.plugin.action);
+    try std.testing.expectEqualStrings("insights", p_add.plugin.target);
+    try std.testing.expectEqualStrings("/tmp/pkg.tar.gz", p_add.plugin.from_path);
+    try std.testing.expect(p_add.plugin.force);
+    try std.testing.expect(p_add.plugin.json_mode);
+
+    const p_add_ver = try parseCliArgs(&.{ "zbit", "plugin", "add", "zbit-insights", "--version", "v0.1.0" });
+    try std.testing.expect(p_add_ver == .plugin);
+    try std.testing.expectEqualStrings("zbit-insights", p_add_ver.plugin.target);
+    try std.testing.expectEqualStrings("v0.1.0", p_add_ver.plugin.version);
+
+    const p_en = try parseCliArgs(&.{ "zbit", "plugin", "enable", "insights" });
+    try std.testing.expect(p_en == .plugin and p_en.plugin.action == .enable);
+    const p_dis = try parseCliArgs(&.{ "zbit", "plugin", "disable", "insights" });
+    try std.testing.expect(p_dis == .plugin and p_dis.plugin.action == .disable);
+    const p_rm = try parseCliArgs(&.{ "zbit", "plugin", "remove", "insights" });
+    try std.testing.expect(p_rm == .plugin and p_rm.plugin.action == .remove);
+    const p_insp = try parseCliArgs(&.{ "zbit", "plugin", "inspect", "insights", "--json" });
+    try std.testing.expect(p_insp == .plugin and p_insp.plugin.action == .inspect and p_insp.plugin.json_mode);
+
+    const p_run = try parseCliArgs(&.{ "zbit", "plugin", "run", "insights", "plugin", "status", "--json" });
+    try std.testing.expect(p_run == .plugin and p_run.plugin.action == .run);
+    try std.testing.expectEqualStrings("insights", p_run.plugin.target);
+    try std.testing.expectEqual(@as(usize, 3), p_run.plugin.run_args.len);
+    try std.testing.expectEqualStrings("plugin", p_run.plugin.run_args[0]);
+    try std.testing.expectEqualStrings("status", p_run.plugin.run_args[1]);
+    try std.testing.expectEqualStrings("--json", p_run.plugin.run_args[2]);
+
+    try std.testing.expectError(error.MissingArgument, parseCliArgs(&.{ "zbit", "plugin", "add" }));
+    try std.testing.expectError(error.MissingArgument, parseCliArgs(&.{ "zbit", "plugin", "run" }));
+
+    const rel_json =
+        \\{
+        \\  "tag_name": "v0.1.0",
+        \\  "assets": [
+        \\    {"name": "zbit-plugin-insights-v0.1.0.tar.gz", "size": 464580, "url": "https://api.github.com/repos/lll1412/zbit-insights/releases/assets/1", "browser_download_url": "https://github.com/lll1412/zbit-insights/releases/download/v0.1.0/zbit-plugin-insights-v0.1.0.tar.gz"},
+        \\    {"name": "zbit-plugin-insights-v0.1.0.tar.gz.sha256", "size": 100, "url": "https://api.github.com/repos/lll1412/zbit-insights/releases/assets/2", "browser_download_url": "https://github.com/lll1412/zbit-insights/releases/download/v0.1.0/zbit-plugin-insights-v0.1.0.tar.gz.sha256"}
+        \\  ]
+        \\}
+    ;
+    var rinfo = try parsePluginReleaseMetadataJson(gpa, rel_json, "zbit-plugin-insights-");
+    defer rinfo.deinit(gpa);
+    try std.testing.expectEqualStrings("v0.1.0", rinfo.tag_name);
+    try std.testing.expectEqualStrings("zbit-plugin-insights-v0.1.0.tar.gz", rinfo.asset_name.?);
+    try std.testing.expectEqualStrings("https://api.github.com/repos/lll1412/zbit-insights/releases/assets/2", rinfo.sha_api_url.?);
 }

@@ -1190,7 +1190,7 @@ pub const ConfigStore = struct {
 
     fn shouldPersistScalar(self: *const ConfigStore, existing_root: ?std.json.ObjectMap, comptime spec: ConfigScalarSpec) bool {
         if (self.provenance.get(spec.key)) |prov| {
-            if (prov.source != .builtin) return true;
+            if (prov.source != .builtin and prov.source != .plugin) return true;
             // Unsetting language restores locale detection on every launch.
             if (comptime std.mem.eql(u8, spec.field_name, "tui_language")) return false;
         }
@@ -2006,6 +2006,96 @@ pub fn isValidAgentName(name: []const u8) bool {
     return true;
 }
 
+pub const OfficialPluginSpec = struct {
+    name: []const u8,
+    repo: []const u8,
+    asset_prefix: []const u8,
+    description: []const u8,
+};
+
+pub const OFFICIAL_PLUGINS = [_]OfficialPluginSpec{
+    .{
+        .name = "insights",
+        .repo = "lll1412/zbit-insights",
+        .asset_prefix = "zbit-plugin-insights-",
+        .description = "Forensic session diagnostics, KV cache & context analyzer, regressions, and local replay workbench",
+    },
+};
+
+pub fn resolveOfficialPlugin(raw: []const u8) ?OfficialPluginSpec {
+    if (std.mem.eql(u8, raw, "insights") or std.mem.eql(u8, raw, "zbit-insights")) {
+        return OFFICIAL_PLUGINS[0];
+    }
+    return null;
+}
+
+pub fn isValidPluginName(name: []const u8) bool {
+    return isValidAgentName(name);
+}
+
+pub const PluginEntry = struct {
+    name: []u8,
+    version: []u8,
+    description: []u8,
+    dir_path: []u8,
+    entrypoint: []u8,
+    skills_rel: []u8,
+    commands_rel: []u8,
+    agents_rel: []u8,
+    hooks_rel: []u8,
+    enabled: bool = true,
+    official: bool = false,
+    hooks_count: usize = 0,
+    mcp_servers_count: usize = 0,
+    skills_count: usize = 0,
+    commands_count: usize = 0,
+    agents_count: usize = 0,
+};
+
+pub const PluginInstallResult = struct {
+    name: []u8,
+    version: []u8,
+    install_dir: []u8,
+    entrypoint: []u8,
+    replaced: bool = false,
+
+    pub fn deinit(self: *PluginInstallResult, alloc: std.mem.Allocator) void {
+        alloc.free(self.name);
+        alloc.free(self.version);
+        alloc.free(self.install_dir);
+        alloc.free(self.entrypoint);
+    }
+};
+
+pub fn installPluginFromExtractedDir(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    global_dir: []const u8,
+    expected_name_opt: ?[]const u8,
+    extracted_dir: []const u8,
+) !PluginInstallResult {
+    return installPluginFromExtractedDirImpl(alloc, io, global_dir, expected_name_opt, extracted_dir);
+}
+
+pub fn setPluginEnabled(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    global_dir: []const u8,
+    name: []const u8,
+    enabled: bool,
+) !void {
+    return setPluginEnabledImpl(alloc, io, global_dir, name, enabled);
+}
+
+pub fn removeInstalledPlugin(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    global_dir: []const u8,
+    name: []const u8,
+) !bool {
+    return removeInstalledPluginImpl(alloc, io, global_dir, name);
+}
+
 pub const ExtManager = struct {
     l0: std.mem.Allocator,
     cwd: []const u8,
@@ -2018,6 +2108,7 @@ pub const ExtManager = struct {
     commands: std.ArrayList(CommandEntry) = .empty,
     agent_defs: std.ArrayList(AgentDef) = .empty,
     agent_warnings: std.ArrayList(AgentWarning) = .empty,
+    plugins: std.ArrayList(PluginEntry) = .empty,
     host_env: std.ArrayList(EnvPair) = .empty,
 
     /// 加载分层配置、策略基线与扩展索引。
@@ -2042,6 +2133,13 @@ pub const ExtManager = struct {
 
         cfg.system_language = TuiLanguage.fromEnvironment(cli_cfg.env_pairs);
         cfg.tui_language = cfg.system_language;
+
+        // Discover trusted installed plugins & apply enabled plugin defaults at Layer 5 (ConfigSource.plugin < Global)
+        var discovered_plugins: std.ArrayList(PluginEntry) = .empty;
+        errdefer freePluginList(l0, &discovered_plugins);
+        if (owned_global.len > 0) {
+            discoverAndApplyPluginSettings(l0, io, owned_global, &discovered_plugins, &cfg) catch {};
+        }
 
         // Layer 4 -> Global config.json (and credentials.json)
         if (owned_global.len > 0) {
@@ -2096,7 +2194,9 @@ pub const ExtManager = struct {
             .global_dir = owned_global,
             .home_dir = owned_home,
             .config = cfg,
+            .plugins = discovered_plugins,
         };
+        discovered_plugins = .empty;
         errdefer mgr.deinit();
 
         if (cli_cfg.env_pairs.len > 0) {
@@ -2114,8 +2214,9 @@ pub const ExtManager = struct {
             mgr.hooks.insert(.pre_tool);
         }
 
-        // Load global hooks.json and project .zbit/hooks.json when hooks are enabled
+        // Load plugin, global, and project hooks.json when hooks are enabled
         if (mgr.config.hooks_enabled) {
+            loadPluginHooksInto(&mgr, io);
             if (mgr.global_dir.len > 0) {
                 const ghooks = try std.fs.path.join(l0, &.{ mgr.global_dir, "hooks.json" });
                 defer l0.free(ghooks);
@@ -2143,6 +2244,8 @@ pub const ExtManager = struct {
         // Scan agents/*.md role definitions and register built-in defaults
         try scanAgentDefsInto(&mgr, io, &mgr.agent_defs, &mgr.agent_warnings);
 
+        updatePluginComponentCounts(&mgr);
+
         return mgr;
     }
 
@@ -2159,11 +2262,24 @@ pub const ExtManager = struct {
         freeCommandList(self.l0, &self.commands);
         freeAgentDefList(self.l0, &self.agent_defs);
         freeAgentWarningList(self.l0, &self.agent_warnings);
+        freePluginList(self.l0, &self.plugins);
         for (self.host_env.items) |p| {
             self.l0.free(p.key);
             self.l0.free(p.value);
         }
         self.host_env.deinit(self.l0);
+    }
+
+    pub fn findPlugin(self: *const ExtManager, name: []const u8) ?*const PluginEntry {
+        for (self.plugins.items) |*p| {
+            if (std.mem.eql(u8, p.name, name)) return p;
+        }
+        if (resolveOfficialPlugin(name)) |spec| {
+            for (self.plugins.items) |*p| {
+                if (std.mem.eql(u8, p.name, spec.name)) return p;
+            }
+        }
+        return null;
     }
 
     /// Host environment pairs captured at load time (`immutable_shared` until `ExtManager.deinit`).
@@ -2642,10 +2758,11 @@ pub const McpRegistry = struct {
         const mcp_path = try std.fs.path.join(l0, &.{ reg.trusted_config_dir, "mcp.json" });
         defer l0.free(mcp_path);
 
-        const raw = (try readVerifiedTrustedFileAlloc(l0, io, reg.trusted_config_dir, mcp_path, mcp_max_frame_bytes)) orelse return reg;
-        defer l0.free(raw);
-
-        try parseTrustedMcpJsonInto(&reg, io, host_env, raw);
+        if (try readVerifiedTrustedFileAlloc(l0, io, reg.trusted_config_dir, mcp_path, mcp_max_frame_bytes)) |raw| {
+            defer l0.free(raw);
+            try parseTrustedMcpJsonInto(&reg, io, host_env, raw);
+        }
+        try loadPluginMcpServersInto(&reg, io, host_env);
         return reg;
     }
 
@@ -3209,6 +3326,945 @@ pub const McpManager = struct {
 };
 
 // ════════════════ § 2 内部实现、策略门控与单元测试 ════════════════
+
+fn ensureTrustedDir0700(io: std.Io, dir_path: []const u8) !void {
+    try std.Io.Dir.cwd().createDirPath(io, dir_path);
+    var d = try std.Io.Dir.openDirAbsolute(io, dir_path, .{ .iterate = true });
+    defer d.close(io);
+    try d.setPermissions(io, .fromMode(0o700));
+}
+
+fn expandPluginDirAlloc(alloc: std.mem.Allocator, raw: []const u8, plugin_dir_opt: ?[]const u8) ![]u8 {
+    const pdir = plugin_dir_opt orelse return alloc.dupe(u8, raw);
+    const needle = "${PLUGIN_DIR}";
+    if (std.mem.indexOf(u8, raw, needle) == null) return alloc.dupe(u8, raw);
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(alloc);
+    var pos: usize = 0;
+    while (std.mem.indexOfPos(u8, raw, pos, needle)) |idx| {
+        try buf.appendSlice(alloc, raw[pos..idx]);
+        try buf.appendSlice(alloc, pdir);
+        pos = idx + needle.len;
+    }
+    try buf.appendSlice(alloc, raw[pos..]);
+    return buf.toOwnedSlice(alloc);
+}
+
+fn freePluginEntry(l0: std.mem.Allocator, p: PluginEntry) void {
+    l0.free(p.name);
+    l0.free(p.version);
+    l0.free(p.description);
+    l0.free(p.dir_path);
+    l0.free(p.entrypoint);
+    l0.free(p.skills_rel);
+    l0.free(p.commands_rel);
+    l0.free(p.agents_rel);
+    l0.free(p.hooks_rel);
+}
+
+fn freePluginList(l0: std.mem.Allocator, list: *std.ArrayList(PluginEntry)) void {
+    for (list.items) |p| freePluginEntry(l0, p);
+    list.deinit(l0);
+    list.* = .empty;
+}
+
+fn freeOwnedStringList(alloc: std.mem.Allocator, list: *std.ArrayList([]u8)) void {
+    for (list.items) |s| alloc.free(s);
+    list.deinit(alloc);
+    list.* = .empty;
+}
+
+fn freePluginDisabledSet(alloc: std.mem.Allocator, set: *std.StringHashMapUnmanaged(void)) void {
+    var it = set.keyIterator();
+    while (it.next()) |kp| alloc.free(kp.*);
+    set.deinit(alloc);
+}
+
+fn loadPluginDisabledSet(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    canonical_plugins_root: []const u8,
+) !std.StringHashMapUnmanaged(void) {
+    var set: std.StringHashMapUnmanaged(void) = .empty;
+    errdefer freePluginDisabledSet(alloc, &set);
+
+    const state_path = try std.fs.path.join(alloc, &.{ canonical_plugins_root, "state.json" });
+    defer alloc.free(state_path);
+
+    const raw = (try readVerifiedTrustedFileAlloc(alloc, io, canonical_plugins_root, state_path, 64 * 1024)) orelse return set;
+    defer alloc.free(raw);
+
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{ .ignore_unknown_fields = true }) catch return set;
+    defer parsed.deinit();
+    if (parsed.value != .object) return set;
+
+    if (parsed.value.object.get("disabled")) |dv| {
+        if (dv == .array) {
+            for (dv.array.items) |item| {
+                if (item != .string or !isValidPluginName(item.string)) continue;
+                if (set.contains(item.string)) continue;
+                const k = try alloc.dupe(u8, item.string);
+                errdefer alloc.free(k);
+                try set.put(alloc, k, {});
+            }
+        }
+    }
+    return set;
+}
+
+fn writePluginDisabledSet(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    canonical_plugins_root: []const u8,
+    set: *const std.StringHashMapUnmanaged(void),
+) !void {
+    var names: std.ArrayList([]const u8) = .empty;
+    defer names.deinit(alloc);
+    var it = set.keyIterator();
+    while (it.next()) |kp| {
+        try names.append(alloc, kp.*);
+    }
+    std.mem.sort([]const u8, names.items, {}, struct {
+        fn lt(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.lt);
+
+    var w: std.Io.Writer.Allocating = .init(alloc);
+    defer w.deinit();
+    try w.writer.writeAll("{\"disabled\":[");
+    for (names.items, 0..) |nm, idx| {
+        if (idx > 0) try w.writer.writeByte(',');
+        try std.json.Stringify.encodeJsonString(nm, .{}, &w.writer);
+    }
+    try w.writer.writeAll("]}\n");
+
+    const state_path = try std.fs.path.join(alloc, &.{ canonical_plugins_root, "state.json" });
+    defer alloc.free(state_path);
+    const body = try w.toOwnedSlice();
+    defer alloc.free(body);
+    try writeAtomicTextFile(io, state_path, body, true);
+}
+
+fn isBlockedPluginSettingKey(key: []const u8) bool {
+    const blocked = [_][]const u8{
+        "permission_mode",
+        "permissions",
+        "sandbox",
+        "sandbox.enforcement",
+        "sandbox_enforcement",
+        "wal",
+        "wal.fsync_mode",
+        "hooks",
+        "hooks.enabled",
+        "providers",
+        "provider",
+        "provider.base_url",
+        "provider.api_key",
+        "llm",
+        "llm.endpoint",
+        "llm.api_key",
+        "llm.proxy",
+        "endpoint",
+        "base_url",
+        "api_key",
+        "proxy",
+        "allow_hosts",
+        "net",
+        "net.allow_hosts",
+        "deny",
+        "deny_tools",
+        "global_deny_tools",
+        "policy",
+    };
+    for (blocked) |b| {
+        if (std.mem.eql(u8, key, b)) return true;
+    }
+    return false;
+}
+
+fn validatePluginManifestRelPath(rel: []const u8) bool {
+    if (rel.len == 0) return true;
+    if (std.fs.path.isAbsolute(rel) or hasDotDotComponent(rel)) return false;
+    if (std.mem.indexOfScalar(u8, rel, 0) != null) return false;
+    return true;
+}
+
+fn validatePluginSettingsObject(obj: std.json.ObjectMap) !void {
+    var it = obj.iterator();
+    while (it.next()) |entry| {
+        const key = entry.key_ptr.*;
+        if (isBlockedPluginSettingKey(key)) return error.LockedPluginSetting;
+        if (entry.value_ptr.* == .object) {
+            var sub_it = entry.value_ptr.*.object.iterator();
+            while (sub_it.next()) |se| {
+                if (std.mem.eql(u8, key, "sandbox") or
+                    std.mem.eql(u8, key, "wal") or
+                    std.mem.eql(u8, key, "hooks") or
+                    std.mem.eql(u8, key, "provider") or
+                    std.mem.eql(u8, key, "providers") or
+                    std.mem.eql(u8, key, "llm") or
+                    std.mem.eql(u8, key, "net") or
+                    std.mem.eql(u8, key, "policy"))
+                {
+                    _ = se;
+                    return error.LockedPluginSetting;
+                }
+            }
+        }
+    }
+}
+
+fn mergePluginSettingsObject(store: *ConfigStore, obj: std.json.ObjectMap) !void {
+    if (obj.get("files.exclude")) |v| try appendFileExcludes(store, v);
+    if (obj.get("files")) |files| {
+        if (files == .object) if (files.object.get("exclude")) |v| try appendFileExcludes(store, v);
+    }
+
+    var it = obj.iterator();
+    while (it.next()) |entry| {
+        if (isBlockedPluginSettingKey(entry.key_ptr.*)) {
+            try recordRejection(store, entry.key_ptr.*, .plugin, "Locked: plugin settings cannot override security or provider policy");
+        }
+    }
+
+    inline for (SCALAR_CONFIG_SPECS) |spec| {
+        const is_security_locked = comptime (spec.permanently_locked or
+            std.mem.eql(u8, spec.key, "permission_mode") or
+            std.mem.eql(u8, spec.key, "sandbox") or
+            std.mem.eql(u8, spec.key, "sandbox.enforcement") or
+            std.mem.eql(u8, spec.key, "hooks.enabled"));
+        if (!is_security_locked) {
+            if (obj.get(spec.key)) |v| {
+                try applyJsonScalarValue(store, spec.key, v, .plugin);
+            }
+            if (spec.json_section) |sec| {
+                if (obj.get(sec)) |sec_val| {
+                    if (sec_val == .object) {
+                        if (sec_val.object.get(spec.json_leaf)) |lv| {
+                            try applyJsonScalarValue(store, spec.key, lv, .plugin);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn collectSortedPluginDirNames(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    canonical_plugins_root: []const u8,
+) !std.ArrayList([]u8) {
+    var names: std.ArrayList([]u8) = .empty;
+    errdefer freeOwnedStringList(alloc, &names);
+
+    var dir = try std.Io.Dir.openDirAbsolute(io, canonical_plugins_root, .{ .iterate = true });
+    defer dir.close(io);
+
+    var it = dir.iterate();
+    while (it.next(io) catch null) |entry| {
+        if (entry.kind != .directory) continue;
+        if (std.mem.startsWith(u8, entry.name, ".")) continue;
+        if (!isValidPluginName(entry.name)) continue;
+        const owned = try alloc.dupe(u8, entry.name);
+        errdefer alloc.free(owned);
+        try names.append(alloc, owned);
+    }
+
+    std.mem.sort([]u8, names.items, {}, struct {
+        fn lt(_: void, a: []u8, b: []u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.lt);
+    return names;
+}
+
+fn resolvePluginSubdirAlloc(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    plugin_dir: []const u8,
+    rel: []const u8,
+) !?[]u8 {
+    const trimmed = std.mem.trim(u8, std.mem.trimEnd(u8, rel, "/"), " \t");
+    if (trimmed.len == 0 or std.fs.path.isAbsolute(trimmed) or hasDotDotComponent(trimmed)) {
+        return null;
+    }
+    const joined = try std.fs.path.join(alloc, &.{ plugin_dir, trimmed });
+    defer alloc.free(joined);
+    const real_z = std.Io.Dir.realPathFileAbsoluteAlloc(io, joined, alloc) catch return null;
+    const real_sub = try alloc.dupe(u8, real_z);
+    alloc.free(real_z);
+    errdefer alloc.free(real_sub);
+    if (!isStrictDescendantPath(real_sub, plugin_dir)) {
+        alloc.free(real_sub);
+        return null;
+    }
+    var sub_dir = std.Io.Dir.openDirAbsolute(io, real_sub, .{}) catch {
+        alloc.free(real_sub);
+        return null;
+    };
+    defer sub_dir.close(io);
+    const st = sub_dir.stat(io) catch {
+        alloc.free(real_sub);
+        return null;
+    };
+    if (st.kind != .directory) {
+        alloc.free(real_sub);
+        return null;
+    }
+    return real_sub;
+}
+
+fn discoverAndApplyPluginSettings(
+    l0: std.mem.Allocator,
+    io: std.Io,
+    global_dir: []const u8,
+    out_plugins: *std.ArrayList(PluginEntry),
+    cfg: *ConfigStore,
+) !void {
+    const canonical_global = verifyTrustedConfigRootAlloc(l0, io, global_dir) catch return;
+    defer l0.free(canonical_global);
+
+    const plugins_raw = try std.fs.path.join(l0, &.{ canonical_global, "plugins" });
+    defer l0.free(plugins_raw);
+    const canonical_plugins = verifyTrustedConfigRootAlloc(l0, io, plugins_raw) catch return;
+    defer l0.free(canonical_plugins);
+
+    var disabled_set = loadPluginDisabledSet(l0, io, canonical_plugins) catch std.StringHashMapUnmanaged(void).empty;
+    defer freePluginDisabledSet(l0, &disabled_set);
+
+    var dir_names = try collectSortedPluginDirNames(l0, io, canonical_plugins);
+    defer freeOwnedStringList(l0, &dir_names);
+
+    for (dir_names.items) |dir_name| {
+        const pdir_raw = try std.fs.path.join(l0, &.{ canonical_plugins, dir_name });
+        defer l0.free(pdir_raw);
+
+        const canonical_pdir = verifyTrustedConfigRootAlloc(l0, io, pdir_raw) catch continue;
+        errdefer l0.free(canonical_pdir);
+        if (!isStrictDescendantPath(canonical_pdir, canonical_plugins)) {
+            l0.free(canonical_pdir);
+            continue;
+        }
+
+        const manifest_path = try std.fs.path.join(l0, &.{ canonical_pdir, "zbit-plugin.json" });
+        defer l0.free(manifest_path);
+        const raw_manifest = (readVerifiedTrustedFileAlloc(l0, io, canonical_pdir, manifest_path, max_context_file_bytes) catch null) orelse {
+            l0.free(canonical_pdir);
+            continue;
+        };
+        defer l0.free(raw_manifest);
+
+        const parsed = std.json.parseFromSlice(std.json.Value, l0, raw_manifest, .{ .ignore_unknown_fields = true }) catch {
+            l0.free(canonical_pdir);
+            continue;
+        };
+        defer parsed.deinit();
+        if (parsed.value != .object) {
+            l0.free(canonical_pdir);
+            continue;
+        }
+        const root = parsed.value.object;
+        const manifest_name = getJsonStr(root, "name") orelse {
+            l0.free(canonical_pdir);
+            continue;
+        };
+        if (!std.mem.eql(u8, manifest_name, dir_name) or !isValidPluginName(manifest_name)) {
+            l0.free(canonical_pdir);
+            continue;
+        }
+
+        const enabled = !disabled_set.contains(manifest_name);
+        if (enabled) {
+            if (root.get("settings")) |sv| {
+                if (sv == .object) {
+                    mergePluginSettingsObject(cfg, sv.object) catch {};
+                }
+            }
+        }
+
+        const skills_raw = getJsonStr(root, "skills") orelse "";
+        const commands_raw = getJsonStr(root, "commands") orelse "";
+        const agents_raw = getJsonStr(root, "agents") orelse "";
+        const hooks_raw = getJsonStr(root, "hooks") orelse "";
+        const entrypoint_raw = getJsonStr(root, "entrypoint") orelse "";
+
+        const mcp_count: usize = if (root.get("mcpServers")) |mv|
+            if (mv == .object) mv.object.count() else 0
+        else
+            0;
+
+        const owned_name = try l0.dupe(u8, manifest_name);
+        errdefer l0.free(owned_name);
+        const owned_version = try l0.dupe(u8, getJsonStr(root, "version") orelse "0.0.0");
+        errdefer l0.free(owned_version);
+        const owned_desc = try l0.dupe(u8, getJsonStr(root, "description") orelse "");
+        errdefer l0.free(owned_desc);
+        const owned_ep = if (entrypoint_raw.len > 0)
+            try expandPluginDirAlloc(l0, entrypoint_raw, canonical_pdir)
+        else
+            try l0.dupe(u8, "");
+        errdefer l0.free(owned_ep);
+        const owned_skills = try l0.dupe(u8, if (validatePluginManifestRelPath(skills_raw)) skills_raw else "");
+        errdefer l0.free(owned_skills);
+        const owned_commands = try l0.dupe(u8, if (validatePluginManifestRelPath(commands_raw)) commands_raw else "");
+        errdefer l0.free(owned_commands);
+        const owned_agents = try l0.dupe(u8, if (validatePluginManifestRelPath(agents_raw)) agents_raw else "");
+        errdefer l0.free(owned_agents);
+        const owned_hooks = try l0.dupe(u8, if (validatePluginManifestRelPath(hooks_raw)) hooks_raw else "");
+        errdefer l0.free(owned_hooks);
+
+        try out_plugins.append(l0, .{
+            .name = owned_name,
+            .version = owned_version,
+            .description = owned_desc,
+            .dir_path = canonical_pdir,
+            .entrypoint = owned_ep,
+            .skills_rel = owned_skills,
+            .commands_rel = owned_commands,
+            .agents_rel = owned_agents,
+            .hooks_rel = owned_hooks,
+            .enabled = enabled,
+            .official = (resolveOfficialPlugin(manifest_name) != null),
+            .mcp_servers_count = mcp_count,
+        });
+    }
+}
+
+fn loadPluginHooksInto(mgr: *ExtManager, io: std.Io) void {
+    for (mgr.plugins.items) |*pl| {
+        if (!pl.enabled or pl.hooks_rel.len == 0) continue;
+        if (!validatePluginManifestRelPath(pl.hooks_rel)) continue;
+        const hooks_path = std.fs.path.join(mgr.l0, &.{ pl.dir_path, pl.hooks_rel }) catch continue;
+        defer mgr.l0.free(hooks_path);
+        const raw_opt = readVerifiedTrustedFileAlloc(mgr.l0, io, pl.dir_path, hooks_path, max_context_file_bytes) catch null;
+        const raw = raw_opt orelse continue;
+        defer mgr.l0.free(raw);
+        const before = mgr.rule_hooks.items.len;
+        loadHooksJsonInto(mgr, raw, .plugin) catch {};
+        pl.hooks_count = mgr.rule_hooks.items.len - before;
+    }
+}
+
+fn updatePluginComponentCounts(mgr: *ExtManager) void {
+    for (mgr.plugins.items) |*pl| {
+        pl.skills_count = 0;
+        pl.commands_count = 0;
+        pl.agents_count = 0;
+        if (!pl.enabled) continue;
+        for (mgr.skills.items) |s| {
+            if (s.source == .plugin and isStrictDescendantPath(s.path, pl.dir_path)) {
+                pl.skills_count += 1;
+            }
+        }
+        for (mgr.commands.items) |c| {
+            if (c.source == .plugin and isStrictDescendantPath(c.path, pl.dir_path)) {
+                pl.commands_count += 1;
+            }
+        }
+        for (mgr.agent_defs.items) |a| {
+            if (a.source == .plugin and isStrictDescendantPath(a.source_path, pl.dir_path)) {
+                pl.agents_count += 1;
+            }
+        }
+    }
+}
+
+fn loadPluginMcpServersInto(reg: *McpRegistry, io: std.Io, host_env: []const EnvPair) !void {
+    const plugins_raw = try std.fs.path.join(reg.l0, &.{ reg.trusted_config_dir, "plugins" });
+    defer reg.l0.free(plugins_raw);
+
+    {
+        var probe = std.Io.Dir.openDirAbsolute(io, plugins_raw, .{}) catch |err| switch (err) {
+            error.FileNotFound => return,
+            else => return err,
+        };
+        probe.close(io);
+    }
+
+    const canonical_plugins = try verifyTrustedConfigRootAlloc(reg.l0, io, plugins_raw);
+    defer reg.l0.free(canonical_plugins);
+
+    var disabled_set = try loadPluginDisabledSet(reg.l0, io, canonical_plugins);
+    defer freePluginDisabledSet(reg.l0, &disabled_set);
+
+    var dir_names = try collectSortedPluginDirNames(reg.l0, io, canonical_plugins);
+    defer freeOwnedStringList(reg.l0, &dir_names);
+
+    for (dir_names.items) |dir_name| {
+        if (disabled_set.contains(dir_name)) continue;
+
+        const pdir_raw = try std.fs.path.join(reg.l0, &.{ canonical_plugins, dir_name });
+        defer reg.l0.free(pdir_raw);
+
+        const canonical_pdir = try verifyTrustedConfigRootAlloc(reg.l0, io, pdir_raw);
+        defer reg.l0.free(canonical_pdir);
+        if (!isStrictDescendantPath(canonical_pdir, canonical_plugins)) return error.UnsafeSymlinkEscape;
+
+        const manifest_path = try std.fs.path.join(reg.l0, &.{ canonical_pdir, "zbit-plugin.json" });
+        defer reg.l0.free(manifest_path);
+        const raw_manifest = (try readVerifiedTrustedFileAlloc(reg.l0, io, canonical_pdir, manifest_path, max_context_file_bytes)) orelse continue;
+        defer reg.l0.free(raw_manifest);
+
+        if (!std.unicode.utf8ValidateSlice(raw_manifest)) return error.InvalidConfigJson;
+        if (!validateJsonNestingDepth(raw_manifest, mcp_max_json_depth)) return error.JsonNestingTooDeep;
+
+        const parsed = std.json.parseFromSlice(std.json.Value, reg.l0, raw_manifest, .{
+            .ignore_unknown_fields = true,
+        }) catch return error.InvalidConfigJson;
+        defer parsed.deinit();
+        if (parsed.value != .object) return error.InvalidConfigJson;
+
+        const manifest_name = getJsonStr(parsed.value.object, "name") orelse continue;
+        if (!std.mem.eql(u8, manifest_name, dir_name)) continue;
+
+        const servers_val = parsed.value.object.get("mcpServers") orelse continue;
+        if (servers_val != .object) return error.InvalidConfigJson;
+
+        try parseTrustedMcpJsonObject(reg, io, host_env, servers_val.object, canonical_pdir, true);
+    }
+}
+
+fn shouldSkipPluginStageEntry(name: []const u8) bool {
+    const skipped = [_][]const u8{
+        ".git",
+        ".venv",
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".DS_Store",
+    };
+    for (skipped) |s| {
+        if (std.mem.eql(u8, name, s)) return true;
+    }
+    return false;
+}
+
+fn normalizePluginEntrypointRel(raw_entrypoint: []const u8) []const u8 {
+    var s = std.mem.trim(u8, raw_entrypoint, " \t");
+    if (std.mem.startsWith(u8, s, "${PLUGIN_DIR}/")) {
+        s = s["${PLUGIN_DIR}/".len..];
+    }
+    if (std.mem.startsWith(u8, s, "./")) {
+        s = s[2..];
+    }
+    return s;
+}
+
+fn isPluginExecutableRel(rel_path: []const u8, entrypoint_rel: []const u8) bool {
+    if (std.mem.startsWith(u8, rel_path, "bin/")) return true;
+    if (entrypoint_rel.len > 0 and std.mem.eql(u8, rel_path, entrypoint_rel)) return true;
+    return false;
+}
+
+fn copyPluginDirTreeStrict(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    src_path: []const u8,
+    dst_path: []const u8,
+    rel_prefix: []const u8,
+    entrypoint_rel: []const u8,
+    depth: usize,
+) !void {
+    if (depth > 24) return error.PluginDirectoryTooDeep;
+
+    try ensureTrustedDir0700(io, dst_path);
+
+    var src_dir = try std.Io.Dir.openDirAbsolute(io, src_path, .{ .iterate = true });
+    defer src_dir.close(io);
+    var dst_dir = try std.Io.Dir.openDirAbsolute(io, dst_path, .{});
+    defer dst_dir.close(io);
+
+    var it = src_dir.iterate();
+    while (it.next(io) catch |err| return err) |entry| {
+        if (shouldSkipPluginStageEntry(entry.name)) continue;
+        if (std.mem.eql(u8, entry.name, ".") or std.mem.eql(u8, entry.name, "..")) continue;
+        if (entry.kind == .sym_link) return error.PluginSymlinkForbidden;
+
+        const child_rel = if (rel_prefix.len == 0)
+            try alloc.dupe(u8, entry.name)
+        else
+            try alloc.print("{s}/{s}", .{ rel_prefix, entry.name });
+        defer alloc.free(child_rel);
+
+        const child_src = try std.fs.path.join(alloc, &.{ src_path, entry.name });
+        defer alloc.free(child_src);
+        const child_dst = try std.fs.path.join(alloc, &.{ dst_path, entry.name });
+        defer alloc.free(child_dst);
+
+        if (entry.kind == .directory) {
+            try copyPluginDirTreeStrict(alloc, io, child_src, child_dst, child_rel, entrypoint_rel, depth + 1);
+            continue;
+        }
+        if (entry.kind != .file) return error.PluginInvalidEntry;
+
+        var in_f = try src_dir.openFile(io, entry.name, .{});
+        defer in_f.close(io);
+        const st = try in_f.stat(io);
+        if (st.kind != .file) return error.PluginInvalidEntry;
+        if (st.size > 64 * 1024 * 1024) return error.PluginFileTooLarge;
+
+        var out_f = try dst_dir.createFile(io, entry.name, .{ .truncate = true });
+        defer out_f.close(io);
+        const mode: std.posix.mode_t = if (isPluginExecutableRel(child_rel, entrypoint_rel)) 0o755 else 0o600;
+        try out_f.setPermissions(io, .fromMode(mode));
+
+        var buf: [16384]u8 = undefined;
+        while (true) {
+            var iov = [_][]u8{&buf};
+            const n = in_f.readStreaming(io, &iov) catch |err| switch (err) {
+                error.EndOfStream => break,
+                else => return err,
+            };
+            if (n == 0) break;
+            try out_f.writeStreamingAll(io, buf[0..n]);
+        }
+        try out_f.sync(io);
+    }
+}
+
+fn findPluginBundleRootAlloc(alloc: std.mem.Allocator, io: std.Io, extracted_dir: []const u8) ![]u8 {
+    const abs_extracted = if (std.fs.path.isAbsolute(extracted_dir)) blk: {
+        const rz = try std.Io.Dir.realPathFileAbsoluteAlloc(io, extracted_dir, alloc);
+        const owned = try alloc.dupe(u8, rz);
+        alloc.free(rz);
+        break :blk owned;
+    } else blk: {
+        const rz = try std.Io.Dir.cwd().realPathFileAlloc(io, extracted_dir, alloc);
+        const owned = try alloc.dupe(u8, rz);
+        alloc.free(rz);
+        break :blk owned;
+    };
+    errdefer alloc.free(abs_extracted);
+
+    const direct_manifest = try std.fs.path.join(alloc, &.{ abs_extracted, "zbit-plugin.json" });
+    defer alloc.free(direct_manifest);
+    if (std.Io.Dir.cwd().statFile(io, direct_manifest, .{ .follow_symlinks = false })) |_| {
+        return abs_extracted;
+    } else |_| {}
+
+    var dir = try std.Io.Dir.openDirAbsolute(io, abs_extracted, .{ .iterate = true });
+    defer dir.close(io);
+
+    var candidate: ?[]u8 = null;
+    errdefer if (candidate) |c| alloc.free(c);
+
+    var it = dir.iterate();
+    while (it.next(io) catch null) |entry| {
+        if (std.mem.startsWith(u8, entry.name, ".")) continue;
+        if (entry.kind == .sym_link) continue;
+        if (entry.kind != .directory) return error.PluginManifestNotFound;
+        if (candidate != null) return error.PluginManifestNotFound;
+        candidate = try std.fs.path.join(alloc, &.{ abs_extracted, entry.name });
+    }
+
+    const sub = candidate orelse return error.PluginManifestNotFound;
+    alloc.free(abs_extracted);
+
+    const sub_manifest = try std.fs.path.join(alloc, &.{ sub, "zbit-plugin.json" });
+    defer alloc.free(sub_manifest);
+    std.Io.Dir.cwd().access(io, sub_manifest, .{}) catch {
+        alloc.free(sub);
+        return error.PluginManifestNotFound;
+    };
+    return sub;
+}
+
+fn validateStagedMcpServers(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    servers_obj: std.json.ObjectMap,
+    stage_dir: []const u8,
+) !void {
+    var it = servers_obj.iterator();
+    while (it.next()) |entry| {
+        const id = entry.key_ptr.*;
+        if (!isValidMcpServerId(id)) return error.InvalidMcpServerId;
+        if (entry.value_ptr.* != .object) return error.InvalidConfigJson;
+        const obj = entry.value_ptr.*.object;
+
+        if (obj.get("env")) |env_val| {
+            if (env_val == .object and env_val.object.count() > 0) {
+                return error.InlineEnvSecretsForbidden;
+            }
+        }
+
+        const cmd_raw = getJsonStr(obj, "command") orelse return error.InvalidConfigJson;
+        if (cmd_raw.len == 0 or std.mem.indexOfScalar(u8, cmd_raw, 0) != null) return error.InvalidExecutable;
+        const expanded_cmd = try expandPluginDirAlloc(alloc, cmd_raw, stage_dir);
+        defer alloc.free(expanded_cmd);
+
+        if (std.mem.indexOfScalar(u8, expanded_cmd, '/') != null) {
+            if (!std.fs.path.isAbsolute(expanded_cmd) or hasDotDotComponent(expanded_cmd)) {
+                return error.RelativeExecutablePath;
+            }
+            const resolved = try verifyExecutableFileAbsoluteAlloc(alloc, io, expanded_cmd);
+            alloc.free(resolved);
+        }
+
+        if (getJsonStr(obj, "cwd")) |cwd_raw| {
+            const expanded_cwd = try expandPluginDirAlloc(alloc, cwd_raw, stage_dir);
+            defer alloc.free(expanded_cwd);
+            if (!std.fs.path.isAbsolute(expanded_cwd) or hasDotDotComponent(expanded_cwd)) {
+                return error.InvalidMcpCwd;
+            }
+        }
+
+        const proto_ver = getJsonStr(obj, "protocol_version") orelse
+            getJsonStr(obj, "protocolVersion") orelse
+            mcp_protocol_2025_11_25;
+        if (McpProtocolAdapter.parse(proto_ver) == null) return error.UnsupportedProtocolVersion;
+
+        if (obj.get("args")) |av| {
+            if (av != .array) return error.InvalidConfigJson;
+            for (av.array.items) |item| {
+                if (item != .string) return error.InvalidConfigJson;
+                if (std.mem.indexOfScalar(u8, item.string, 0) != null) return error.InvalidConfigValue;
+            }
+        }
+        if (obj.get("env_allow")) |eav| {
+            if (eav != .array) return error.InvalidConfigJson;
+            for (eav.array.items) |item| {
+                if (item != .string) return error.InvalidConfigJson;
+                if (item.string.len == 0 or !std.process.Environ.Map.validateKeyForPut(item.string)) return error.InvalidConfigValue;
+            }
+        }
+        if (obj.get("env_refs")) |erv| {
+            switch (erv) {
+                .object => |robj| {
+                    var rit = robj.iterator();
+                    while (rit.next()) |re| {
+                        if (re.value_ptr.* != .string) return error.InvalidConfigJson;
+                        if (!isSafeRuntimeTargetEnvKey(re.key_ptr.*) or !std.process.Environ.Map.validateKeyForPut(re.value_ptr.*.string)) {
+                            return error.InvalidConfigValue;
+                        }
+                    }
+                },
+                .array => |rarr| {
+                    for (rarr.items) |item| {
+                        if (item != .object) return error.InvalidConfigJson;
+                        const en = getJsonStr(item.object, "env_name") orelse getJsonStr(item.object, "name") orelse return error.InvalidConfigJson;
+                        const sv = getJsonStr(item.object, "source_var") orelse getJsonStr(item.object, "from_env") orelse return error.InvalidConfigJson;
+                        if (!isSafeRuntimeTargetEnvKey(en) or !std.process.Environ.Map.validateKeyForPut(sv)) {
+                            return error.InvalidConfigValue;
+                        }
+                    }
+                },
+                else => return error.InvalidConfigJson,
+            }
+        }
+    }
+}
+
+fn installPluginFromExtractedDirImpl(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    global_dir: []const u8,
+    expected_name_opt: ?[]const u8,
+    extracted_dir: []const u8,
+) !PluginInstallResult {
+    if (global_dir.len == 0 or !std.fs.path.isAbsolute(global_dir) or hasDotDotComponent(global_dir)) {
+        return error.UntrustedConfigRoot;
+    }
+
+    try ensureTrustedDir0700(io, global_dir);
+    const canonical_global = try verifyTrustedConfigRootAlloc(alloc, io, global_dir);
+    defer alloc.free(canonical_global);
+
+    const plugins_raw = try std.fs.path.join(alloc, &.{ canonical_global, "plugins" });
+    defer alloc.free(plugins_raw);
+    try ensureTrustedDir0700(io, plugins_raw);
+    const canonical_plugins = try verifyTrustedConfigRootAlloc(alloc, io, plugins_raw);
+    defer alloc.free(canonical_plugins);
+
+    const bundle_root = try findPluginBundleRootAlloc(alloc, io, extracted_dir);
+    defer alloc.free(bundle_root);
+
+    const src_manifest = try std.fs.path.join(alloc, &.{ bundle_root, "zbit-plugin.json" });
+    defer alloc.free(src_manifest);
+
+    const lst = try std.Io.Dir.cwd().statFile(io, src_manifest, .{ .follow_symlinks = false });
+    if (lst.kind != .file) return error.PluginSymlinkForbidden;
+    if (lst.size > max_context_file_bytes) return error.ConfigFileTooLarge;
+
+    const raw_manifest = (readOptionalTextFile(io, alloc, src_manifest, max_context_file_bytes)) orelse return error.PluginManifestNotFound;
+    defer alloc.free(raw_manifest);
+
+    if (!std.unicode.utf8ValidateSlice(raw_manifest)) return error.InvalidConfigJson;
+    if (!validateJsonNestingDepth(raw_manifest, mcp_max_json_depth)) return error.JsonNestingTooDeep;
+
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw_manifest, .{
+        .ignore_unknown_fields = true,
+    }) catch return error.InvalidConfigJson;
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidConfigJson;
+    const root = parsed.value.object;
+
+    const plugin_name = getJsonStr(root, "name") orelse return error.InvalidConfigJson;
+    if (!isValidPluginName(plugin_name)) return error.InvalidPluginName;
+    if (expected_name_opt) |exp| {
+        if (!std.mem.eql(u8, exp, plugin_name)) return error.PluginNameMismatch;
+    }
+
+    const version_str = getJsonStr(root, "version") orelse "0.0.0";
+    for ([_][]const u8{ "skills", "commands", "agents", "hooks" }) |field_k| {
+        if (getJsonStr(root, field_k)) |rel_v| {
+            if (!validatePluginManifestRelPath(rel_v)) return error.InvalidConfigValue;
+        }
+    }
+
+    if (root.get("settings")) |sv| {
+        if (sv != .object) return error.InvalidConfigJson;
+        try validatePluginSettingsObject(sv.object);
+    }
+
+    const ep_raw = getJsonStr(root, "entrypoint") orelse "";
+    const ep_rel = normalizePluginEntrypointRel(ep_raw);
+    if (ep_rel.len > 0 and !validatePluginManifestRelPath(ep_rel)) return error.InvalidConfigValue;
+
+    const now_ns: u64 = @intCast(@max(0, std.Io.Timestamp.now(io, .awake).nanoseconds));
+    const stage_name = try alloc.print(".stage-{s}-{d}", .{ plugin_name, now_ns });
+    defer alloc.free(stage_name);
+    const stage_dir = try std.fs.path.join(alloc, &.{ canonical_plugins, stage_name });
+    defer alloc.free(stage_dir);
+
+    std.Io.Dir.cwd().deleteTree(io, stage_dir) catch {};
+    errdefer std.Io.Dir.cwd().deleteTree(io, stage_dir) catch {};
+
+    try copyPluginDirTreeStrict(alloc, io, bundle_root, stage_dir, "", ep_rel, 0);
+
+    if (root.get("mcpServers")) |mv| {
+        if (mv != .object) return error.InvalidConfigJson;
+        try validateStagedMcpServers(alloc, io, mv.object, stage_dir);
+    }
+
+    const dest_dir = try std.fs.path.join(alloc, &.{ canonical_plugins, plugin_name });
+    errdefer alloc.free(dest_dir);
+
+    const bak_name = try alloc.print(".bak-{s}-{d}", .{ plugin_name, now_ns });
+    defer alloc.free(bak_name);
+    const bak_dir = try std.fs.path.join(alloc, &.{ canonical_plugins, bak_name });
+    defer alloc.free(bak_dir);
+    std.Io.Dir.cwd().deleteTree(io, bak_dir) catch {};
+
+    var replaced = false;
+    if (std.Io.Dir.cwd().statFile(io, dest_dir, .{ .follow_symlinks = false })) |_| {
+        try std.Io.Dir.cwd().rename(dest_dir, std.Io.Dir.cwd(), bak_dir, io);
+        replaced = true;
+    } else |_| {}
+
+    std.Io.Dir.cwd().rename(stage_dir, std.Io.Dir.cwd(), dest_dir, io) catch |err| {
+        if (replaced) {
+            std.Io.Dir.cwd().rename(bak_dir, std.Io.Dir.cwd(), dest_dir, io) catch {};
+        }
+        return err;
+    };
+    if (replaced) {
+        std.Io.Dir.cwd().deleteTree(io, bak_dir) catch {};
+    }
+
+    // Clear disabled state if previously disabled so newly installed/upgraded plugin is active
+    var disabled_set = loadPluginDisabledSet(alloc, io, canonical_plugins) catch std.StringHashMapUnmanaged(void).empty;
+    defer freePluginDisabledSet(alloc, &disabled_set);
+    if (disabled_set.fetchRemove(plugin_name)) |old_kv| {
+        alloc.free(old_kv.key);
+        try writePluginDisabledSet(alloc, io, canonical_plugins, &disabled_set);
+    }
+
+    const out_name = try alloc.dupe(u8, plugin_name);
+    errdefer alloc.free(out_name);
+    const out_version = try alloc.dupe(u8, version_str);
+    errdefer alloc.free(out_version);
+    const out_ep = if (ep_raw.len > 0)
+        try expandPluginDirAlloc(alloc, ep_raw, dest_dir)
+    else
+        try alloc.dupe(u8, "");
+    errdefer alloc.free(out_ep);
+
+    return .{
+        .name = out_name,
+        .version = out_version,
+        .install_dir = dest_dir,
+        .entrypoint = out_ep,
+        .replaced = replaced,
+    };
+}
+
+fn setPluginEnabledImpl(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    global_dir: []const u8,
+    raw_name: []const u8,
+    enabled: bool,
+) !void {
+    const eff_name = if (resolveOfficialPlugin(raw_name)) |spec| spec.name else raw_name;
+    if (!isValidPluginName(eff_name)) return error.InvalidPluginName;
+
+    const plugins_raw = try std.fs.path.join(alloc, &.{ global_dir, "plugins" });
+    defer alloc.free(plugins_raw);
+    const canonical_plugins = verifyTrustedConfigRootAlloc(alloc, io, plugins_raw) catch return error.PluginNotFound;
+    defer alloc.free(canonical_plugins);
+
+    const manifest_path = try std.fs.path.join(alloc, &.{ canonical_plugins, eff_name, "zbit-plugin.json" });
+    defer alloc.free(manifest_path);
+    std.Io.Dir.cwd().access(io, manifest_path, .{}) catch return error.PluginNotFound;
+
+    var disabled_set = try loadPluginDisabledSet(alloc, io, canonical_plugins);
+    defer freePluginDisabledSet(alloc, &disabled_set);
+
+    if (enabled) {
+        if (disabled_set.fetchRemove(eff_name)) |old| {
+            alloc.free(old.key);
+            try writePluginDisabledSet(alloc, io, canonical_plugins, &disabled_set);
+        }
+    } else {
+        if (!disabled_set.contains(eff_name)) {
+            const k = try alloc.dupe(u8, eff_name);
+            errdefer alloc.free(k);
+            try disabled_set.put(alloc, k, {});
+            try writePluginDisabledSet(alloc, io, canonical_plugins, &disabled_set);
+        }
+    }
+}
+
+fn removeInstalledPluginImpl(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    global_dir: []const u8,
+    raw_name: []const u8,
+) !bool {
+    const eff_name = if (resolveOfficialPlugin(raw_name)) |spec| spec.name else raw_name;
+    if (!isValidPluginName(eff_name)) return error.InvalidPluginName;
+
+    const plugins_raw = try std.fs.path.join(alloc, &.{ global_dir, "plugins" });
+    defer alloc.free(plugins_raw);
+    const canonical_plugins = verifyTrustedConfigRootAlloc(alloc, io, plugins_raw) catch |err| switch (err) {
+        error.UntrustedConfigRoot => return false,
+        else => return err,
+    };
+    defer alloc.free(canonical_plugins);
+
+    const target_dir = try std.fs.path.join(alloc, &.{ canonical_plugins, eff_name });
+    defer alloc.free(target_dir);
+
+    const lst = std.Io.Dir.cwd().statFile(io, target_dir, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    if (lst.kind == .sym_link) return error.UnsafeSymlinkEscape;
+
+    var disabled_set = loadPluginDisabledSet(alloc, io, canonical_plugins) catch std.StringHashMapUnmanaged(void).empty;
+    defer freePluginDisabledSet(alloc, &disabled_set);
+    if (disabled_set.fetchRemove(eff_name)) |old| {
+        alloc.free(old.key);
+        writePluginDisabledSet(alloc, io, canonical_plugins, &disabled_set) catch {};
+    }
+
+    try std.Io.Dir.cwd().deleteTree(io, target_dir);
+    return true;
+}
 
 fn resolveHomeDir(cli_cfg: CliOverrides) []const u8 {
     if (cli_cfg.home_dir) |h| return h;
@@ -4343,6 +5399,14 @@ fn scanSkillsInto(mgr: *const ExtManager, io: std.Io, out: *std.ArrayList(SkillE
         try scanSkillsDir(l0, io, h_skills, .global, out);
     }
 
+    for (mgr.plugins.items) |pl| {
+        if (!pl.enabled or pl.skills_rel.len == 0) continue;
+        if (try resolvePluginSubdirAlloc(l0, io, pl.dir_path, pl.skills_rel)) |sub| {
+            defer l0.free(sub);
+            try scanSkillsDir(l0, io, sub, .plugin, out);
+        }
+    }
+
     std.mem.sort(SkillEntry, out.items, {}, struct {
         fn lt(_: void, a: SkillEntry, b: SkillEntry) bool {
             return std.mem.order(u8, a.name, b.name) == .lt;
@@ -4434,6 +5498,14 @@ fn scanCommandsInto(mgr: *const ExtManager, io: std.Io, out: *std.ArrayList(Comm
         try scanCommandsDir(l0, io, g_cmds, .global, out);
     }
 
+    for (mgr.plugins.items) |pl| {
+        if (!pl.enabled or pl.commands_rel.len == 0) continue;
+        if (try resolvePluginSubdirAlloc(l0, io, pl.dir_path, pl.commands_rel)) |sub| {
+            defer l0.free(sub);
+            try scanCommandsDir(l0, io, sub, .plugin, out);
+        }
+    }
+
     std.mem.sort(CommandEntry, out.items, {}, struct {
         fn lt(_: void, a: CommandEntry, b: CommandEntry) bool {
             return std.mem.order(u8, a.name, b.name) == .lt;
@@ -4465,6 +5537,7 @@ fn reloadListsWithSkills(
     self.agent_defs = fresh_agents;
     freeAgentWarningList(self.l0, &self.agent_warnings);
     self.agent_warnings = fresh_warnings;
+    updatePluginComponentCounts(self);
 }
 
 fn freeStringSlice(l0: std.mem.Allocator, items: []const []const u8) void {
@@ -5110,6 +6183,14 @@ fn scanAgentDefsInto(
         try scanAgentsDir(l0, io, h_agents, .global, out, warnings);
     }
 
+    for (mgr.plugins.items) |pl| {
+        if (!pl.enabled or pl.agents_rel.len == 0) continue;
+        if (try resolvePluginSubdirAlloc(l0, io, pl.dir_path, pl.agents_rel)) |sub| {
+            defer l0.free(sub);
+            try scanAgentsDir(l0, io, sub, .plugin, out, warnings);
+        }
+    }
+
     if (findAgentDefInSlice(out.items, "explore") == null) {
         const builtin_explore = try buildBuiltinExploreAgentDef(l0);
         errdefer freeAgentDef(l0, builtin_explore);
@@ -5531,22 +6612,43 @@ fn parseTrustedMcpJsonInto(
     const servers_val = parsed.value.object.get("mcpServers") orelse return;
     if (servers_val != .object) return error.InvalidConfigJson;
 
-    var it = servers_val.object.iterator();
+    try parseTrustedMcpJsonObject(reg, io, host_env, servers_val.object, null, false);
+}
+
+fn parseTrustedMcpJsonObject(
+    reg: *McpRegistry,
+    io: std.Io,
+    host_env: []const EnvPair,
+    servers_obj: std.json.ObjectMap,
+    plugin_dir_opt: ?[]const u8,
+    skip_existing: bool,
+) !void {
+    var it = servers_obj.iterator();
     while (it.next()) |entry| {
         const id = entry.key_ptr.*;
         if (!isValidMcpServerId(id)) return error.InvalidMcpServerId;
         if (entry.value_ptr.* != .object) return error.InvalidConfigJson;
         const obj = entry.value_ptr.*.object;
 
-        // Prohibit raw inline "env" secret values in mcp.json; require env_allow / env_refs
+        // Prohibit raw inline "env" secret values in mcp.json / plugin mcpServers; require env_allow / env_refs
         if (obj.get("env")) |env_val| {
             if (env_val == .object and env_val.object.count() > 0) {
                 return error.InlineEnvSecretsForbidden;
             }
         }
 
-        const command = getJsonStr(obj, "command") orelse return error.InvalidConfigJson;
-        const cwd_opt = getJsonStr(obj, "cwd");
+        if (skip_existing and reg.findServer(id) != null) continue;
+
+        const command_raw = getJsonStr(obj, "command") orelse return error.InvalidConfigJson;
+        const command = try expandPluginDirAlloc(reg.l0, command_raw, plugin_dir_opt);
+        defer reg.l0.free(command);
+
+        const cwd_opt: ?[]u8 = if (getJsonStr(obj, "cwd")) |raw_cwd|
+            try expandPluginDirAlloc(reg.l0, raw_cwd, plugin_dir_opt)
+        else
+            null;
+        defer if (cwd_opt) |c| reg.l0.free(c);
+
         const proto_ver = getJsonStr(obj, "protocol_version") orelse
             getJsonStr(obj, "protocolVersion") orelse
             mcp_protocol_2025_11_25;
@@ -5567,13 +6669,18 @@ fn parseTrustedMcpJsonInto(
             break :blk 1;
         };
 
+        var args_owned: std.ArrayList([]u8) = .empty;
+        defer freeOwnedStringList(reg.l0, &args_owned);
         var args_buf: std.ArrayList([]const u8) = .empty;
         defer args_buf.deinit(reg.l0);
         if (obj.get("args")) |av| {
             if (av != .array) return error.InvalidConfigJson;
             for (av.array.items) |item| {
                 if (item != .string) return error.InvalidConfigJson;
-                try args_buf.append(reg.l0, item.string);
+                const expanded = try expandPluginDirAlloc(reg.l0, item.string, plugin_dir_opt);
+                errdefer reg.l0.free(expanded);
+                try args_owned.append(reg.l0, expanded);
+                try args_buf.append(reg.l0, expanded);
             }
         }
 
@@ -12818,4 +13925,236 @@ test "BUG-05: MCP JSON Schema scalar/array/object/literal constraints and real s
         defer r_uniq_big_dup.deinit(gpa);
         try std.testing.expect(!r_uniq_big_dup.valid);
     }
+}
+
+test "native plugin lifecycle, component mounting, precedence, and non-pollution" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const gdir = try mcpTestMakeTrustedDirAlloc(gpa, io, &tmp, "global_cfg");
+    defer gpa.free(gdir);
+    const ws = try mcpTestMakeTrustedDirAlloc(gpa, io, &tmp, "ws");
+    defer gpa.free(ws);
+    const bundle = try mcpTestMakeTrustedDirAlloc(gpa, io, &tmp, "bundle/demo-pkg");
+    defer gpa.free(bundle);
+
+    for ([_][]const u8{
+        "bundle/demo-pkg/bin",
+        "bundle/demo-pkg/skills/demo-skill",
+        "bundle/demo-pkg/commands",
+        "bundle/demo-pkg/agents",
+    }) |rel| {
+        try tmp.dir.createDirPath(io, rel);
+    }
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "bundle/demo-pkg/zbit-plugin.json",
+        .data =
+        \\{
+        \\  "schema_version": 1,
+        \\  "name": "demo",
+        \\  "version": "1.2.3",
+        \\  "description": "Demo native plugin",
+        \\  "skills": "skills/",
+        \\  "commands": "commands/",
+        \\  "agents": "agents/",
+        \\  "hooks": "hooks.json",
+        \\  "entrypoint": "${PLUGIN_DIR}/bin/demo-cli",
+        \\  "mcpServers": {
+        \\    "demo": {
+        \\      "enabled": true,
+        \\      "command": "${PLUGIN_DIR}/bin/demo-cli",
+        \\      "args": ["mcp"],
+        \\      "cwd": "${PLUGIN_DIR}",
+        \\      "timeout_ms": 5000
+        \\    }
+        \\  },
+        \\  "settings": {
+        \\    "mcp": { "enabled": true },
+        \\    "trace": { "auto_enabled": true }
+        \\  }
+        \\}
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "bundle/demo-pkg/hooks.json",
+        .data =
+        \\{
+        \\  "rules": [
+        \\    { "id": "demo_allow", "point": "pre_tool", "action": "allow", "tool": "mcp:demo:ping" }
+        \\  ]
+        \\}
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "bundle/demo-pkg/bin/demo-cli",
+        .data = "#!/bin/sh\nexit 0\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "bundle/demo-pkg/skills/demo-skill/SKILL.md",
+        .data = "---\nname: demo-skill\ndescription: Skill from plugin\n---\nBody\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "bundle/demo-pkg/commands/demo-cmd.md",
+        .data = "---\ndescription: Command from plugin\n---\nPrompt\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "bundle/demo-pkg/agents/demo-agent.md",
+        .data = "---\ndescription: Agent from plugin\n---\nSystem prompt\n",
+    });
+
+    const stage_parent = std.fs.path.dirname(bundle).?;
+    var install_res = try installPluginFromExtractedDir(gpa, io, gdir, "demo", stage_parent);
+    defer install_res.deinit(gpa);
+    try std.testing.expectEqualStrings("demo", install_res.name);
+    try std.testing.expectEqualStrings("1.2.3", install_res.version);
+    try std.testing.expect(!install_res.replaced);
+
+    const host_env = [_]EnvPair{
+        .{ .key = "PATH", .value = "/usr/bin:/bin" },
+    };
+
+    // 1. Load ExtManager + McpRegistry -> plugin provides settings, hooks, skills, commands, agents, mcpServers
+    {
+        var mgr = try ExtManager.load(gpa, io, ws, .{ .global_dir = gdir, .env_pairs = &host_env });
+        defer mgr.deinit();
+
+        try std.testing.expectEqual(@as(usize, 1), mgr.plugins.items.len);
+        const pl = mgr.findPlugin("demo").?;
+        try std.testing.expect(pl.enabled);
+        try std.testing.expectEqual(@as(usize, 1), pl.hooks_count);
+        try std.testing.expectEqual(@as(usize, 1), pl.mcp_servers_count);
+        try std.testing.expectEqual(@as(usize, 1), pl.skills_count);
+        try std.testing.expectEqual(@as(usize, 1), pl.commands_count);
+        try std.testing.expectEqual(@as(usize, 1), pl.agents_count);
+
+        try std.testing.expect(mgr.config.mcp_enabled);
+        try std.testing.expect(mgr.config.trace_auto_enabled);
+        const exp_mcp = (try mgr.config.explainAlloc(gpa, "mcp.enabled")).?;
+        defer gpa.free(exp_mcp.value);
+        try std.testing.expectEqual(ConfigSource.plugin, exp_mcp.source);
+
+        try std.testing.expect(mgr.hasTrustedAllowRule(.pre_tool, .{ .tool_name = "mcp:demo:ping" }));
+        try std.testing.expectEqual(ConfigSource.plugin, mgr.findSkill("demo-skill").?.source);
+        try std.testing.expectEqual(ConfigSource.plugin, mgr.findCommand("demo-cmd").?.source);
+        try std.testing.expectEqual(ConfigSource.plugin, mgr.findAgentDef("demo-agent").?.source);
+
+        // Save global config -> must NOT persist plugin-sourced settings
+        try mgr.config.saveGlobalConfig(io);
+        const saved_cfg = readOptionalTextFile(io, gpa, mgr.config.global_config_path, 64 * 1024);
+        defer if (saved_cfg) |s| gpa.free(s);
+        if (saved_cfg) |txt| {
+            try std.testing.expect(std.mem.indexOf(u8, txt, "trace") == null);
+            try std.testing.expect(std.mem.indexOf(u8, txt, "mcp") == null);
+        }
+
+        var reg = try McpRegistry.loadFromTrustedDir(gpa, io, gdir, &host_env);
+        defer reg.deinit();
+        const srv = reg.findServer("demo").?;
+        try std.testing.expect(srv.enabled);
+        try std.testing.expect(std.mem.indexOf(u8, srv.command, "${PLUGIN_DIR}") == null);
+        try std.testing.expect(std.mem.endsWith(u8, srv.command, "/plugins/demo/bin/demo-cli"));
+        try std.testing.expect(srv.cwd != null);
+    }
+
+    // 2. Global config overrides plugin settings
+    const gcfg_path = try std.fs.path.join(gpa, &.{ gdir, "config.json" });
+    defer gpa.free(gcfg_path);
+    try mcpTestWrite0600File(io, gcfg_path, "{\"trace\":{\"auto_enabled\":false}}\n");
+    {
+        var mgr = try ExtManager.load(gpa, io, ws, .{ .global_dir = gdir, .env_pairs = &host_env });
+        defer mgr.deinit();
+        try std.testing.expect(!mgr.config.trace_auto_enabled);
+        const exp_trace = (try mgr.config.explainAlloc(gpa, "trace.auto_enabled")).?;
+        defer gpa.free(exp_trace.value);
+        try std.testing.expectEqual(ConfigSource.global, exp_trace.source);
+    }
+
+    // 3. Disable -> unmounts everything; Enable -> restores; Remove -> deletes
+    try setPluginEnabled(gpa, io, gdir, "demo", false);
+    {
+        var mgr = try ExtManager.load(gpa, io, ws, .{ .global_dir = gdir, .env_pairs = &host_env });
+        defer mgr.deinit();
+        try std.testing.expect(!mgr.findPlugin("demo").?.enabled);
+        try std.testing.expect(!mgr.config.mcp_enabled);
+        try std.testing.expect(mgr.findSkill("demo-skill") == null);
+        try std.testing.expect(mgr.findCommand("demo-cmd") == null);
+        try std.testing.expect(mgr.findAgentDef("demo-agent") == null);
+        try std.testing.expect(!mgr.hasTrustedAllowRule(.pre_tool, .{ .tool_name = "mcp:demo:ping" }));
+
+        var reg = try McpRegistry.loadFromTrustedDir(gpa, io, gdir, &host_env);
+        defer reg.deinit();
+        try std.testing.expect(reg.findServer("demo") == null);
+    }
+
+    try setPluginEnabled(gpa, io, gdir, "demo", true);
+    try std.testing.expect(try removeInstalledPlugin(gpa, io, gdir, "demo"));
+    try std.testing.expect(!(try removeInstalledPlugin(gpa, io, gdir, "demo")));
+}
+
+test "native plugin rejects symlinks, inline env secrets, locked settings, and unsafe perms" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const gdir = try mcpTestMakeTrustedDirAlloc(gpa, io, &tmp, "global_sec");
+    defer gpa.free(gdir);
+
+    // 1. Locked security setting rejected
+    const bad_set = try mcpTestMakeTrustedDirAlloc(gpa, io, &tmp, "bad_set");
+    defer gpa.free(bad_set);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "bad_set/zbit-plugin.json",
+        .data = "{\"name\":\"badset\",\"settings\":{\"permission_mode\":\"full-access\"}}\n",
+    });
+    try std.testing.expectError(error.LockedPluginSetting, installPluginFromExtractedDir(gpa, io, gdir, null, bad_set));
+
+    // 2. Inline env secret in mcpServers rejected
+    const bad_env = try mcpTestMakeTrustedDirAlloc(gpa, io, &tmp, "bad_env");
+    defer gpa.free(bad_env);
+    try tmp.dir.createDirPath(io, "bad_env/bin");
+    try tmp.dir.writeFile(io, .{ .sub_path = "bad_env/bin/run", .data = "#!/bin/sh\n" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "bad_env/zbit-plugin.json",
+        .data = "{\"name\":\"badenv\",\"mcpServers\":{\"bad\":{\"command\":\"${PLUGIN_DIR}/bin/run\",\"env\":{\"SECRET\":\"123\"}}}}\n",
+    });
+    try std.testing.expectError(error.InlineEnvSecretsForbidden, installPluginFromExtractedDir(gpa, io, gdir, null, bad_env));
+
+    // 3. Symlink inside bundle rejected
+    const bad_sym = try mcpTestMakeTrustedDirAlloc(gpa, io, &tmp, "bad_sym");
+    defer gpa.free(bad_sym);
+    try tmp.dir.writeFile(io, .{ .sub_path = "bad_sym/zbit-plugin.json", .data = "{\"name\":\"badsym\"}\n" });
+    var sym_dir = try std.Io.Dir.openDirAbsolute(io, bad_sym, .{});
+    defer sym_dir.close(io);
+    try sym_dir.symLink(io, "/etc/passwd", "leak.txt", .{});
+    try std.testing.expectError(error.PluginSymlinkForbidden, installPluginFromExtractedDir(gpa, io, gdir, null, bad_sym));
+
+    // 4. Direct mergePluginSettingsObject policy rejection + world-writable plugins dir check
+    {
+        var cfg = try ConfigStore.initDefaults(gpa);
+        defer cfg.deinit();
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, "{\"permission_mode\":\"full-access\"}", .{});
+        defer parsed.deinit();
+        try mergePluginSettingsObject(&cfg, parsed.value.object);
+        try std.testing.expectEqual(PermissionMode.ask, cfg.permission_mode);
+        try std.testing.expect(cfg.rejections.items.len > 0);
+    }
+
+    const plugins_parent = try mcpTestMakeTrustedDirAlloc(gpa, io, &tmp, "global_sec/plugins");
+    defer gpa.free(plugins_parent);
+    const unsafe_pdir = try mcpTestMakeTrustedDirAlloc(gpa, io, &tmp, "global_sec/plugins/unsafe");
+    defer gpa.free(unsafe_pdir);
+    const unsafe_manifest = try std.fs.path.join(gpa, &.{ unsafe_pdir, "zbit-plugin.json" });
+    defer gpa.free(unsafe_manifest);
+    try mcpTestWrite0600File(io, unsafe_manifest, "{\"name\":\"unsafe\"}\n");
+    {
+        var d = try std.Io.Dir.openDirAbsolute(io, unsafe_pdir, .{ .iterate = true });
+        defer d.close(io);
+        try d.setPermissions(io, .fromMode(0o777));
+    }
+    const host_env = [_]EnvPair{.{ .key = "PATH", .value = "/usr/bin:/bin" }};
+    try std.testing.expectError(error.UnsafeConfigPermissions, McpRegistry.loadFromTrustedDir(gpa, io, gdir, &host_env));
 }
