@@ -145,7 +145,7 @@ def check_connection_dialog(ws: Path, env: dict[str, str], port: int, mock: Mock
         p.write(b"\r")
         see("Enter a valid API key")
         p.write(b"\x1b")
-        see("Esc Skip")
+        p.wait_for(lambda s: "Esc Skip" in s.full_text() and "Enter a valid API key" not in s.full_text(), timeout=5.0, desc="back to provider choice")
         p.write(b"\x1b")
         see("/provider to connect")
         p.write(b"/provider\r")
@@ -738,7 +738,7 @@ def main() -> int:
                 dock.write(b"\r")
                 dock.wait_for(lambda s: "用量与速度" in s.full_text(), timeout=4, desc="open usage")
                 dock.write(b"\x1b")
-                dock.wait_for(lambda s: home_query(s, "/缓存"), timeout=4, desc="restore search")
+                dock.wait_for(lambda s: home_query(s, "/缓存") and "用量与速度" not in s.full_text(), timeout=4, desc="restore search")
                 dock.write(b"\x1b")
                 dock.wait_for(lambda s: "问点什么" in s.row_text(entry_row), timeout=4, desc="close search")
                 dock.write(b"@demo")
@@ -752,7 +752,7 @@ def main() -> int:
                 dock.wait_for(lambda s: "设置 / 主题" in s.full_text(), timeout=4, desc="direct theme picker")
                 assert "深色" in dock.screen.full_text() and "dark" not in dock.screen.full_text()
                 dock.write(b"\x1b")
-                dock.wait_for(lambda s: "问点什么" in s.row_text(entry_row), timeout=4, desc="close theme search")
+                dock.wait_for(lambda s: "问点什么" in s.row_text(entry_row) and "设置 / 主题" not in s.full_text(), timeout=4, desc="close theme search")
                 dock.write(b"/theme ")
                 dock.wait_for(lambda s: home_query(s, "/theme ") and "fn retry" in s.full_text()
                               and "Enter 应用" in s.full_text(), timeout=4, desc="anchored theme preview")
@@ -791,7 +791,7 @@ def main() -> int:
                     desc="manual hint",
                 )
                 dock.write(b"\x1b")
-                dock.wait_for(lambda s: "▸ 上下文压缩" in s.full_text(), desc="return to compaction")
+                dock.wait_for(lambda s: "▸ 上下文压缩" in s.full_text() and "▸ 手动" not in s.full_text(), desc="return to compaction")
                 dock.write(previous_option)
                 dock.wait_for(lambda s: "自动" in s.row_text(top+6) and "已保存" in s.full_text(), desc="automatic compaction")
                 page_x, page_y = left + 6, top + 6
@@ -799,7 +799,7 @@ def main() -> int:
                 dock.wait_for(lambda s: anchored(s) and "+ 添加服务商" in s.full_text(),timeout=4,desc="click provider")
                 assert "test-key" not in dock.screen.full_text()
                 dock.write(b"\x1b")
-                dock.wait_for(lambda s: anchored(s) and "▸ 模型服务" in s.full_text(),timeout=4,desc="return to provider")
+                dock.wait_for(lambda s: anchored(s) and "▸ 模型服务" in s.full_text() and "+ 添加服务商" not in s.full_text(),timeout=4,desc="return to provider")
                 dock.write(b"\x1b[A" * 3)
                 dock.wait_for(lambda s: anchored(s) and "▸ 自动追踪" in s.full_text(), timeout=4, desc="wrap to permissions")
                 assert "命令沙箱" in dock.screen.full_text() and "操作审批" in dock.screen.full_text()
@@ -829,7 +829,7 @@ def main() -> int:
                     desc="sandbox explanations",
                 )
                 dock.write(b"\x1b")
-                dock.wait_for(lambda s: "▸ 命令沙箱" in s.full_text(),desc="cancel sandbox options")
+                dock.wait_for(lambda s: "▸ 命令沙箱" in s.full_text() and "无法隔离时拒绝执行" not in s.full_text(),desc="cancel sandbox options")
                 dock.write(b"\x1b[B")
                 dock.write(b"\x1b[A" * 6)
                 dock.wait_for(lambda s: anchored(s) and "▸ 生成时发送" in s.full_text(), timeout=4, desc="behavior on same page")
@@ -909,9 +909,9 @@ def main() -> int:
                 dock.wait_for(lambda s: "zig build test" in s.full_text() and "+ expect(n == 3)" in s.full_text(),
                               timeout=4, desc="expanded timeline preview")
                 dock.write(b"\x1b")
-                dock.wait_for(lambda s: "▸ 时间线" in s.full_text(),timeout=4,desc="return to config")
+                dock.wait_for(lambda s: "▸ 时间线" in s.full_text() and "+ expect(n == 3)" not in s.full_text(),timeout=4,desc="return to config")
                 dock.write(b"\x1b")
-                dock.wait_for(lambda s: "问点什么" in s.row_text(entry_row),timeout=4,desc="return to input")
+                dock.wait_for(lambda s: "问点什么" in s.row_text(entry_row) and "▸ 时间线" not in s.full_text(),timeout=4,desc="return to input")
                 dock.close_and_assert_clean()
                 assert original_cursor in dock.screen.raw_bytes
                 assert b"\x1b]112" not in dock.screen.raw_bytes.split(original_cursor)[-1]

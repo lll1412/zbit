@@ -453,6 +453,7 @@ class VirtualScreen:
         self.osc_esc = False
         self.dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
         self.raw_bytes = bytearray()
+        self.in_sync_frame = False
 
     def _put_char(self, ch: str) -> None:
         if ch == "\r":
@@ -495,6 +496,10 @@ class VirtualScreen:
                 self.grid = [[" " for _ in range(self.cols)] for _ in range(self.rows)]
                 self.r = 0
                 self.c = 0
+            elif text == "?2026" and final_ch == "h":
+                self.in_sync_frame = True
+            elif text == "?2026" and final_ch == "l":
+                self.in_sync_frame = False
             elif text.startswith(">") and final_ch == "q":
                 reply_fn(b"\x1bP>|zbit-pty-e2e(1.0)\x1b\\")
             return
@@ -760,7 +765,7 @@ class PtySession:
             self.screen.feed(chunk, self.write)
 
     def wait_for(self, predicate, timeout: float = 10.0, desc: str = "condition") -> None:
-        if predicate(self.screen):
+        if not self.screen.in_sync_frame and predicate(self.screen):
             return
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
@@ -783,7 +788,7 @@ class PtySession:
                     if not chunk:
                         break
                     self.screen.feed(chunk, self._reply)
-                if predicate(self.screen):
+                if not self.screen.in_sync_frame and predicate(self.screen):
                     return
             if self.proc.poll() is not None:
                 self.drain(0.03)
