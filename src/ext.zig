@@ -7858,9 +7858,136 @@ fn isSafeSchemaAnnotationKey(k: []const u8) bool {
         std.mem.eql(u8, k, "examples") or
         std.mem.eql(u8, k, "$comment") or
         std.mem.eql(u8, k, "$schema") or
+        std.mem.eql(u8, k, "$id") or
+        std.mem.eql(u8, k, "format") or
         std.mem.eql(u8, k, "readOnly") or
         std.mem.eql(u8, k, "writeOnly") or
         std.mem.eql(u8, k, "deprecated");
+}
+
+fn isJsonNumberTag(val: std.json.Value) bool {
+    return switch (val) {
+        .integer, .float, .number_string => true,
+        else => false,
+    };
+}
+
+fn parseJsonNumberAsExactI128(val: std.json.Value) ?i128 {
+    return switch (val) {
+        .integer => |i| i,
+        .float => |f| blk: {
+            if (!std.math.isFinite(f) or @trunc(f) != f) break :blk null;
+            // Exact integer range of IEEE-754 f64 is [-2^53, 2^53].
+            if (f < -9007199254740992.0 or f > 9007199254740992.0) break :blk null;
+            break :blk @intFromFloat(f);
+        },
+        .number_string => |ns| blk: {
+            if (std.mem.indexOfAny(u8, ns, ".eE") == null) {
+                break :blk std.fmt.parseInt(i128, ns, 10) catch null;
+            }
+            if (std.mem.indexOfAny(u8, ns, "eE") == null) {
+                if (std.mem.indexOfScalar(u8, ns, '.')) |dot_idx| {
+                    const frac = ns[dot_idx + 1 ..];
+                    if (dot_idx > 0 and frac.len > 0) {
+                        for (frac) |ch| {
+                            if (ch != '0') break :blk null;
+                        }
+                        break :blk std.fmt.parseInt(i128, ns[0..dot_idx], 10) catch null;
+                    }
+                }
+            }
+            break :blk null;
+        },
+        else => null,
+    };
+}
+
+fn parseJsonNumberAsF64(val: std.json.Value) ?f64 {
+    return switch (val) {
+        .integer => |i| @floatFromInt(i),
+        .float => |f| if (std.math.isFinite(f)) f else null,
+        .number_string => |ns| blk: {
+            const f = std.fmt.parseFloat(f64, ns) catch break :blk null;
+            break :blk if (std.math.isFinite(f)) f else null;
+        },
+        else => null,
+    };
+}
+
+fn parseJsonNonNegIntU64(val: std.json.Value) ?u64 {
+    if (parseJsonNumberAsExactI128(val)) |n| {
+        return std.math.cast(u64, n);
+    }
+    return switch (val) {
+        .float => |f| blk: {
+            if (!std.math.isFinite(f) or @trunc(f) != f) break :blk null;
+            if (f < 0.0 or f >= 18446744073709551616.0) break :blk null;
+            break :blk @intFromFloat(f);
+        },
+        else => null,
+    };
+}
+
+fn compareJsonNumbers(a: std.json.Value, b: std.json.Value) ?std.math.Order {
+    if (parseJsonNumberAsExactI128(a)) |ai| {
+        if (parseJsonNumberAsExactI128(b)) |bi| {
+            return std.math.order(ai, bi);
+        }
+    }
+    const af = parseJsonNumberAsF64(a) orelse return null;
+    const bf = parseJsonNumberAsF64(b) orelse return null;
+    return std.math.order(af, bf);
+}
+
+fn jsonValuesEqualBounded(
+    alloc: std.mem.Allocator,
+    a: std.json.Value,
+    b: std.json.Value,
+    budget: *SchemaValidationBudget,
+    path: []const u8,
+) std.mem.Allocator.Error!struct { eq: bool, bad: ?McpSchemaValidationResult } {
+    if (!budget.step()) {
+        return .{
+            .eq = false,
+            .bad = try failValidation(alloc, "Arguments at '{s}' exceed max node traversal limit {d}.", .{ path, budget.max_nodes }),
+        };
+    }
+
+    if (isJsonNumberTag(a) and isJsonNumberTag(b)) {
+        const ord = compareJsonNumbers(a, b) orelse return .{ .eq = false, .bad = null };
+        return .{ .eq = ord == .eq, .bad = null };
+    }
+
+    if (std.meta.activeTag(a) != std.meta.activeTag(b)) {
+        return .{ .eq = false, .bad = null };
+    }
+
+    switch (a) {
+        .null => return .{ .eq = true, .bad = null },
+        .bool => |ab| return .{ .eq = ab == b.bool, .bad = null },
+        .string => |as| return .{ .eq = std.mem.eql(u8, as, b.string), .bad = null },
+        .array => |aa| {
+            if (aa.items.len != b.array.items.len) return .{ .eq = false, .bad = null };
+            for (aa.items, b.array.items) |ai, bi| {
+                const sub = try jsonValuesEqualBounded(alloc, ai, bi, budget, path);
+                if (sub.bad != null) return sub;
+                if (!sub.eq) return .{ .eq = false, .bad = null };
+            }
+            return .{ .eq = true, .bad = null };
+        },
+        .object => |ao| {
+            if (ao.count() != b.object.count()) return .{ .eq = false, .bad = null };
+            var it = ao.iterator();
+            while (it.next()) |entry| {
+                const bv = b.object.get(entry.key_ptr.*) orelse return .{ .eq = false, .bad = null };
+                const sub = try jsonValuesEqualBounded(alloc, entry.value_ptr.*, bv, budget, path);
+                if (sub.bad != null) return sub;
+                if (!sub.eq) return .{ .eq = false, .bad = null };
+            }
+            return .{ .eq = true, .bad = null };
+        },
+        else => return .{ .eq = false, .bad = null },
+    }
 }
 
 fn countAnnotationValueNodes(
@@ -7992,8 +8119,61 @@ fn validateSchemaNodeImpl(
             if (try validateSchemaNodeImpl(alloc, val.object, items_path, depth + 1, budget)) |bad| {
                 return bad;
             }
+        } else if (std.mem.eql(u8, key, "minimum") or std.mem.eql(u8, key, "maximum")) {
+            if (parseJsonNumberAsF64(val) == null) {
+                return try failValidation(alloc, "Schema '{s}' must be a finite number at '{s}'.", .{ key, path });
+            }
+        } else if (std.mem.eql(u8, key, "exclusiveMinimum") or std.mem.eql(u8, key, "exclusiveMaximum")) {
+            const base_key = if (std.mem.eql(u8, key, "exclusiveMinimum")) "minimum" else "maximum";
+            switch (val) {
+                .bool => |b| {
+                    if (b and schema_obj.get(base_key) == null) {
+                        return try failValidation(alloc, "Schema boolean '{s}' requires '{s}' at '{s}'.", .{ key, base_key, path });
+                    }
+                },
+                .integer, .float, .number_string => {
+                    if (parseJsonNumberAsF64(val) == null) {
+                        return try failValidation(alloc, "Schema '{s}' must be a finite number at '{s}'.", .{ key, path });
+                    }
+                },
+                else => return try failValidation(alloc, "Schema '{s}' must be a finite number or boolean at '{s}'.", .{ key, path }),
+            }
+        } else if (std.mem.eql(u8, key, "multipleOf")) {
+            const mult_f = parseJsonNumberAsF64(val) orelse {
+                return try failValidation(alloc, "Schema 'multipleOf' must be a finite number > 0 at '{s}'.", .{path});
+            };
+            if (!(mult_f > 0.0)) {
+                return try failValidation(alloc, "Schema 'multipleOf' must be strictly greater than 0 at '{s}'.", .{path});
+            }
+        } else if (std.mem.eql(u8, key, "minLength") or
+            std.mem.eql(u8, key, "maxLength") or
+            std.mem.eql(u8, key, "minItems") or
+            std.mem.eql(u8, key, "maxItems") or
+            std.mem.eql(u8, key, "minProperties") or
+            std.mem.eql(u8, key, "maxProperties"))
+        {
+            if (parseJsonNonNegIntU64(val) == null) {
+                return try failValidation(alloc, "Schema '{s}' must be a non-negative integer at '{s}'.", .{ key, path });
+            }
+        } else if (std.mem.eql(u8, key, "uniqueItems") or std.mem.eql(u8, key, "nullable")) {
+            if (val != .bool) {
+                return try failValidation(alloc, "Schema '{s}' must be a boolean at '{s}'.", .{ key, path });
+            }
+        } else if (std.mem.eql(u8, key, "enum")) {
+            if (val != .array or val.array.items.len == 0) {
+                return try failValidation(alloc, "Schema 'enum' must be a non-empty array at '{s}'.", .{path});
+            }
+            if (try countAnnotationValueNodes(alloc, val, depth + 1, budget, path)) |bad| return bad;
+        } else if (std.mem.eql(u8, key, "const")) {
+            if (try countAnnotationValueNodes(alloc, val, depth + 1, budget, path)) |bad| return bad;
         } else if (isSafeSchemaAnnotationKey(key)) {
-            if (std.mem.eql(u8, key, "title") or std.mem.eql(u8, key, "description") or std.mem.eql(u8, key, "$comment") or std.mem.eql(u8, key, "$schema")) {
+            if (std.mem.eql(u8, key, "title") or
+                std.mem.eql(u8, key, "description") or
+                std.mem.eql(u8, key, "$comment") or
+                std.mem.eql(u8, key, "$schema") or
+                std.mem.eql(u8, key, "$id") or
+                std.mem.eql(u8, key, "format"))
+            {
                 if (val != .string) {
                     return try failValidation(alloc, "Schema annotation '{s}' must be a string at '{s}'.", .{ key, path });
                 }
@@ -8080,8 +8260,9 @@ fn validateValueAgainstSchemaImpl(
     }
 
     if (schema_opt) |schema_obj| {
+        const is_nullable = if (schema_obj.get("nullable")) |nv| (nv == .bool and nv.bool) else false;
         if (schema_obj.get("type")) |tv| {
-            const type_ok = switch (tv) {
+            const type_ok = if (val == .null and is_nullable) true else switch (tv) {
                 .string => |ts| jsonValueMatchesTypeName(val, ts),
                 .array => |arr| blk: {
                     for (arr.items) |item| {
@@ -8103,11 +8284,47 @@ fn validateValueAgainstSchemaImpl(
                 );
             }
         }
+
+        if (schema_obj.get("const")) |cv| {
+            const eq_res = try jsonValuesEqualBounded(alloc, val, cv, budget, path);
+            if (eq_res.bad) |bad| return bad;
+            if (!eq_res.eq) {
+                return try failValidation(alloc, "Value at '{s}' does not match schema 'const'.", .{path});
+            }
+        }
+
+        if (schema_obj.get("enum")) |ev| {
+            var matched = false;
+            for (ev.array.items) |cand| {
+                const eq_res = try jsonValuesEqualBounded(alloc, val, cand, budget, path);
+                if (eq_res.bad) |bad| return bad;
+                if (eq_res.eq) {
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) {
+                return try failValidation(alloc, "Value at '{s}' is not one of the allowed 'enum' values.", .{path});
+            }
+        }
     }
 
     switch (val) {
         .object => |obj| {
             if (schema_opt) |schema_obj| {
+                const prop_count: u64 = @intCast(obj.count());
+                if (schema_obj.get("minProperties")) |mp| {
+                    const min_props = parseJsonNonNegIntU64(mp).?;
+                    if (prop_count < min_props) {
+                        return try failValidation(alloc, "Object at '{s}' has fewer properties than minProperties {d}.", .{ path, min_props });
+                    }
+                }
+                if (schema_obj.get("maxProperties")) |mp| {
+                    const max_props = parseJsonNonNegIntU64(mp).?;
+                    if (prop_count > max_props) {
+                        return try failValidation(alloc, "Object at '{s}' exceeds maxProperties {d}.", .{ path, max_props });
+                    }
+                }
                 if (schema_obj.get("required")) |rv| {
                     for (rv.array.items) |req_item| {
                         if (!budget.step()) {
@@ -8160,12 +8377,128 @@ fn validateValueAgainstSchemaImpl(
             }
         },
         .array => |arr| {
+            if (schema_opt) |schema_obj| {
+                const item_count: u64 = @intCast(arr.items.len);
+                if (schema_obj.get("minItems")) |mi| {
+                    const min_items = parseJsonNonNegIntU64(mi).?;
+                    if (item_count < min_items) {
+                        return try failValidation(alloc, "Array at '{s}' has fewer items than minItems {d}.", .{ path, min_items });
+                    }
+                }
+                if (schema_obj.get("maxItems")) |mi| {
+                    const max_items = parseJsonNonNegIntU64(mi).?;
+                    if (item_count > max_items) {
+                        return try failValidation(alloc, "Array at '{s}' exceeds maxItems {d}.", .{ path, max_items });
+                    }
+                }
+                if (schema_obj.get("uniqueItems")) |uv| {
+                    if (uv == .bool and uv.bool) {
+                        for (arr.items, 0..) |item_i, i| {
+                            for (arr.items[i + 1 ..]) |item_j| {
+                                const eq_res = try jsonValuesEqualBounded(alloc, item_i, item_j, budget, path);
+                                if (eq_res.bad) |bad| return bad;
+                                if (eq_res.eq) {
+                                    return try failValidation(alloc, "Array at '{s}' violates uniqueItems constraint.", .{path});
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             const items_schema_opt: ?std.json.ObjectMap = if (schema_opt) |so| (if (so.get("items")) |sv| sv.object else null) else null;
             for (arr.items, 0..) |elem, idx| {
                 const elem_path = try alloc.print("{s}[{d}]", .{ path, idx });
                 defer alloc.free(elem_path);
                 if (try validateValueAgainstSchemaImpl(alloc, elem, items_schema_opt, elem_path, depth + 1, budget)) |bad| {
                     return bad;
+                }
+            }
+        },
+        .string => |s| {
+            if (schema_opt) |schema_obj| {
+                const cp_count = std.unicode.utf8CountCodepoints(s) catch {
+                    return try failValidation(alloc, "Invalid UTF-8 string at '{s}'.", .{path});
+                };
+                const cp_len: u64 = @intCast(cp_count);
+                if (schema_obj.get("minLength")) |ml| {
+                    const min_len = parseJsonNonNegIntU64(ml).?;
+                    if (cp_len < min_len) {
+                        return try failValidation(alloc, "String at '{s}' is shorter than minLength {d}.", .{ path, min_len });
+                    }
+                }
+                if (schema_obj.get("maxLength")) |ml| {
+                    const max_len = parseJsonNonNegIntU64(ml).?;
+                    if (cp_len > max_len) {
+                        return try failValidation(alloc, "String at '{s}' exceeds maxLength {d}.", .{ path, max_len });
+                    }
+                }
+            }
+        },
+        .integer, .float, .number_string => {
+            if (schema_opt) |schema_obj| {
+                if (schema_obj.get("minimum")) |min_v| {
+                    const ord = compareJsonNumbers(val, min_v) orelse {
+                        return try failValidation(alloc, "Invalid numeric value for 'minimum' at '{s}'.", .{path});
+                    };
+                    const excl = if (schema_obj.get("exclusiveMinimum")) |em| (em == .bool and em.bool) else false;
+                    if (excl) {
+                        if (ord != .gt) {
+                            return try failValidation(alloc, "Number at '{s}' must be strictly greater than minimum.", .{path});
+                        }
+                    } else if (ord == .lt) {
+                        return try failValidation(alloc, "Number at '{s}' is less than minimum.", .{path});
+                    }
+                }
+                if (schema_obj.get("exclusiveMinimum")) |ex_min| {
+                    if (ex_min != .bool) {
+                        const ord = compareJsonNumbers(val, ex_min) orelse {
+                            return try failValidation(alloc, "Invalid numeric value for 'exclusiveMinimum' at '{s}'.", .{path});
+                        };
+                        if (ord != .gt) {
+                            return try failValidation(alloc, "Number at '{s}' must be greater than exclusiveMinimum.", .{path});
+                        }
+                    }
+                }
+                if (schema_obj.get("maximum")) |max_v| {
+                    const ord = compareJsonNumbers(val, max_v) orelse {
+                        return try failValidation(alloc, "Invalid numeric value for 'maximum' at '{s}'.", .{path});
+                    };
+                    const excl = if (schema_obj.get("exclusiveMaximum")) |em| (em == .bool and em.bool) else false;
+                    if (excl) {
+                        if (ord != .lt) {
+                            return try failValidation(alloc, "Number at '{s}' must be strictly less than maximum.", .{path});
+                        }
+                    } else if (ord == .gt) {
+                        return try failValidation(alloc, "Number at '{s}' exceeds maximum.", .{path});
+                    }
+                }
+                if (schema_obj.get("exclusiveMaximum")) |ex_max| {
+                    if (ex_max != .bool) {
+                        const ord = compareJsonNumbers(val, ex_max) orelse {
+                            return try failValidation(alloc, "Invalid numeric value for 'exclusiveMaximum' at '{s}'.", .{path});
+                        };
+                        if (ord != .lt) {
+                            return try failValidation(alloc, "Number at '{s}' must be less than exclusiveMaximum.", .{path});
+                        }
+                    }
+                }
+                if (schema_obj.get("multipleOf")) |mult_v| {
+                    const mult_ok = blk: {
+                        if (parseJsonNumberAsExactI128(val)) |num_i| {
+                            if (parseJsonNumberAsExactI128(mult_v)) |div_i| {
+                                if (div_i > 0) break :blk @rem(num_i, div_i) == 0;
+                            }
+                        }
+                        const num_f = parseJsonNumberAsF64(val) orelse break :blk false;
+                        const div_f = parseJsonNumberAsF64(mult_v) orelse break :blk false;
+                        if (div_f <= 0.0) break :blk false;
+                        const q = num_f / div_f;
+                        if (!std.math.isFinite(q)) break :blk false;
+                        break :blk @abs(q - @round(q)) <= 1e-9 * @max(1.0, @abs(q));
+                    };
+                    if (!mult_ok) {
+                        return try failValidation(alloc, "Number at '{s}' is not a multiple of schema 'multipleOf'.", .{path});
+                    }
                 }
             }
         },
@@ -11624,5 +11957,325 @@ test "D-5: bounded JSON Schema subset validator, callTool enforcement, and tampe
         try std.testing.expectEqual(@as(u64, 0), mgr2.totalSpawns());
         try std.testing.expectEqual(@as(usize, 0), rep2.hits.len);
         try std.testing.expect(rep2.servers[0].needs_discovery);
+    }
+}
+
+test "BUG-05: MCP JSON Schema scalar/array/object/literal constraints and real server schemas" {
+    const gpa = std.testing.allocator;
+
+    // 1. Real @modelcontextprotocol/server-filesystem schemas
+    const fs_read_text_file_schema =
+        \\{
+        \\  "$schema": "http://json-schema.org/draft-07/schema#",
+        \\  "type": "object",
+        \\  "properties": {
+        \\    "path": { "type": "string" },
+        \\    "head": { "type": "integer", "exclusiveMinimum": 0, "maximum": 9007199254740991 },
+        \\    "tail": { "type": "integer", "exclusiveMinimum": 0, "maximum": 9007199254740991 }
+        \\  },
+        \\  "required": ["path"],
+        \\  "additionalProperties": false
+        \\}
+    ;
+    {
+        var r_ok = try validateMcpToolArguments(gpa, fs_read_text_file_schema, "{\"path\":\"/tmp/a.txt\"}", .{});
+        defer r_ok.deinit(gpa);
+        try std.testing.expect(r_ok.valid);
+
+        var r_max_exact = try validateMcpToolArguments(gpa, fs_read_text_file_schema, "{\"path\":\"/tmp/a.txt\",\"head\":9007199254740991}", .{});
+        defer r_max_exact.deinit(gpa);
+        try std.testing.expect(r_max_exact.valid);
+
+        var r_zero = try validateMcpToolArguments(gpa, fs_read_text_file_schema, "{\"path\":\"/tmp/a.txt\",\"head\":0}", .{});
+        defer r_zero.deinit(gpa);
+        try std.testing.expect(!r_zero.valid);
+        try std.testing.expect(std.mem.indexOf(u8, r_zero.reason, "exclusiveMinimum") != null);
+
+        var r_over = try validateMcpToolArguments(gpa, fs_read_text_file_schema, "{\"path\":\"/tmp/a.txt\",\"head\":9007199254740992}", .{});
+        defer r_over.deinit(gpa);
+        try std.testing.expect(!r_over.valid);
+        try std.testing.expect(std.mem.indexOf(u8, r_over.reason, "maximum") != null);
+    }
+
+    const fs_edit_file_schema =
+        \\{
+        \\  "type": "object",
+        \\  "properties": {
+        \\    "path": { "type": "string" },
+        \\    "mode": { "type": "string", "enum": ["preserve", "auto"] },
+        \\    "dryRun": { "type": "boolean", "default": false }
+        \\  },
+        \\  "required": ["path"],
+        \\  "additionalProperties": false
+        \\}
+    ;
+    {
+        var r_ok = try validateMcpToolArguments(gpa, fs_edit_file_schema, "{\"path\":\"/tmp/a.txt\",\"mode\":\"preserve\"}", .{});
+        defer r_ok.deinit(gpa);
+        try std.testing.expect(r_ok.valid);
+
+        var r_bad = try validateMcpToolArguments(gpa, fs_edit_file_schema, "{\"path\":\"/tmp/a.txt\",\"mode\":\"invalid\"}", .{});
+        defer r_bad.deinit(gpa);
+        try std.testing.expect(!r_bad.valid);
+        try std.testing.expect(std.mem.indexOf(u8, r_bad.reason, "enum") != null);
+    }
+
+    const fs_read_multiple_schema =
+        \\{
+        \\  "type": "object",
+        \\  "properties": {
+        \\    "paths": {
+        \\      "type": "array",
+        \\      "items": { "type": "string" },
+        \\      "minItems": 1
+        \\    }
+        \\  },
+        \\  "required": ["paths"],
+        \\  "additionalProperties": false
+        \\}
+    ;
+    {
+        var r_ok = try validateMcpToolArguments(gpa, fs_read_multiple_schema, "{\"paths\":[\"a.txt\"]}", .{});
+        defer r_ok.deinit(gpa);
+        try std.testing.expect(r_ok.valid);
+
+        var r_empty = try validateMcpToolArguments(gpa, fs_read_multiple_schema, "{\"paths\":[]}", .{});
+        defer r_empty.deinit(gpa);
+        try std.testing.expect(!r_empty.valid);
+        try std.testing.expect(std.mem.indexOf(u8, r_empty.reason, "minItems") != null);
+    }
+
+    // 2. Real @modelcontextprotocol/server-memory schemas
+    const mem_read_graph_schema =
+        \\{
+        \\  "type": "object",
+        \\  "properties": {
+        \\    "entityTypes": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+        \\    "observationLimit": { "type": "integer", "minimum": 1, "maximum": 500 }
+        \\  },
+        \\  "additionalProperties": false
+        \\}
+    ;
+    {
+        var r_empty_obj = try validateMcpToolArguments(gpa, mem_read_graph_schema, "{}", .{});
+        defer r_empty_obj.deinit(gpa);
+        try std.testing.expect(r_empty_obj.valid);
+
+        var r_ok = try validateMcpToolArguments(gpa, mem_read_graph_schema, "{\"entityTypes\":[\"person\"],\"observationLimit\":500}", .{});
+        defer r_ok.deinit(gpa);
+        try std.testing.expect(r_ok.valid);
+
+        var r_empty_arr = try validateMcpToolArguments(gpa, mem_read_graph_schema, "{\"entityTypes\":[]}", .{});
+        defer r_empty_arr.deinit(gpa);
+        try std.testing.expect(!r_empty_arr.valid);
+
+        var r_low = try validateMcpToolArguments(gpa, mem_read_graph_schema, "{\"observationLimit\":0}", .{});
+        defer r_low.deinit(gpa);
+        try std.testing.expect(!r_low.valid);
+
+        var r_high = try validateMcpToolArguments(gpa, mem_read_graph_schema, "{\"observationLimit\":501}", .{});
+        defer r_high.deinit(gpa);
+        try std.testing.expect(!r_high.valid);
+    }
+
+    const mem_search_nodes_schema =
+        \\{
+        \\  "type": "object",
+        \\  "properties": {
+        \\    "query": { "type": "string", "minLength": 1, "maxLength": 2048 }
+        \\  },
+        \\  "required": ["query"]
+        \\}
+    ;
+    {
+        var r_ok = try validateMcpToolArguments(gpa, mem_search_nodes_schema, "{\"query\":\"alice\"}", .{});
+        defer r_ok.deinit(gpa);
+        try std.testing.expect(r_ok.valid);
+
+        var r_empty = try validateMcpToolArguments(gpa, mem_search_nodes_schema, "{\"query\":\"\"}", .{});
+        defer r_empty.deinit(gpa);
+        try std.testing.expect(!r_empty.valid);
+
+        var long_q: std.ArrayList(u8) = .empty;
+        defer long_q.deinit(gpa);
+        try long_q.appendSlice(gpa, "{\"query\":\"");
+        try long_q.appendNTimes(gpa, 'x', 2049);
+        try long_q.appendSlice(gpa, "\"}");
+        var r_long = try validateMcpToolArguments(gpa, mem_search_nodes_schema, long_q.items, .{});
+        defer r_long.deinit(gpa);
+        try std.testing.expect(!r_long.valid);
+        try std.testing.expect(std.mem.indexOf(u8, r_long.reason, "maxLength") != null);
+    }
+
+    // 3. UTF-8 codepoint lengths (minLength / maxLength)
+    {
+        const s_utf8 = "{\"type\":\"object\",\"properties\":{\"s\":{\"type\":\"string\",\"minLength\":2,\"maxLength\":2}}}";
+        var r_ok = try validateMcpToolArguments(gpa, s_utf8, "{\"s\":\"你好\"}", .{});
+        defer r_ok.deinit(gpa);
+        try std.testing.expect(r_ok.valid);
+
+        var r_short = try validateMcpToolArguments(gpa, s_utf8, "{\"s\":\"你\"}", .{});
+        defer r_short.deinit(gpa);
+        try std.testing.expect(!r_short.valid);
+    }
+
+    // 4. const, enum (including numeric & object equivalence), uniqueItems, multipleOf, minProperties/maxProperties
+    {
+        const s_const = "{\"type\":\"object\",\"properties\":{\"v\":{\"const\":{\"a\":1,\"b\":2}},\"n\":{\"const\":1}}}";
+        var r_const_ok = try validateMcpToolArguments(gpa, s_const, "{\"v\":{\"b\":2,\"a\":1},\"n\":1.0}", .{});
+        defer r_const_ok.deinit(gpa);
+        try std.testing.expect(r_const_ok.valid);
+
+        var r_const_bad = try validateMcpToolArguments(gpa, s_const, "{\"v\":{\"a\":1,\"b\":3},\"n\":1}", .{});
+        defer r_const_bad.deinit(gpa);
+        try std.testing.expect(!r_const_bad.valid);
+        try std.testing.expect(std.mem.indexOf(u8, r_const_bad.reason, "const") != null);
+
+        const s_uniq = "{\"type\":\"object\",\"properties\":{\"u\":{\"type\":\"array\",\"maxItems\":4,\"uniqueItems\":true}}}";
+        var r_uniq_ok = try validateMcpToolArguments(gpa, s_uniq, "{\"u\":[1,\"1\",{\"a\":1}]}", .{});
+        defer r_uniq_ok.deinit(gpa);
+        try std.testing.expect(r_uniq_ok.valid);
+
+        var r_uniq_num_dup = try validateMcpToolArguments(gpa, s_uniq, "{\"u\":[1,1.0]}", .{});
+        defer r_uniq_num_dup.deinit(gpa);
+        try std.testing.expect(!r_uniq_num_dup.valid);
+        try std.testing.expect(std.mem.indexOf(u8, r_uniq_num_dup.reason, "uniqueItems") != null);
+
+        var r_uniq_obj_dup = try validateMcpToolArguments(gpa, s_uniq, "{\"u\":[{\"a\":1,\"b\":2},{\"b\":2,\"a\":1}]}", .{});
+        defer r_uniq_obj_dup.deinit(gpa);
+        try std.testing.expect(!r_uniq_obj_dup.valid);
+
+        var r_max_items = try validateMcpToolArguments(gpa, s_uniq, "{\"u\":[1,2,3,4,5]}", .{});
+        defer r_max_items.deinit(gpa);
+        try std.testing.expect(!r_max_items.valid);
+        try std.testing.expect(std.mem.indexOf(u8, r_max_items.reason, "maxItems") != null);
+
+        const s_mult = "{\"type\":\"object\",\"properties\":{\"i\":{\"type\":\"integer\",\"multipleOf\":5},\"f\":{\"type\":\"number\",\"multipleOf\":0.1}}}";
+        var r_mult_ok = try validateMcpToolArguments(gpa, s_mult, "{\"i\":-15,\"f\":0.3}", .{});
+        defer r_mult_ok.deinit(gpa);
+        try std.testing.expect(r_mult_ok.valid);
+
+        var r_mult_bad_i = try validateMcpToolArguments(gpa, s_mult, "{\"i\":7}", .{});
+        defer r_mult_bad_i.deinit(gpa);
+        try std.testing.expect(!r_mult_bad_i.valid);
+        try std.testing.expect(std.mem.indexOf(u8, r_mult_bad_i.reason, "multipleOf") != null);
+
+        var r_mult_bad_f = try validateMcpToolArguments(gpa, s_mult, "{\"f\":0.35}", .{});
+        defer r_mult_bad_f.deinit(gpa);
+        try std.testing.expect(!r_mult_bad_f.valid);
+
+        const s_props = "{\"type\":\"object\",\"minProperties\":1,\"maxProperties\":2}";
+        var r_props_empty = try validateMcpToolArguments(gpa, s_props, "{}", .{});
+        defer r_props_empty.deinit(gpa);
+        try std.testing.expect(!r_props_empty.valid);
+        try std.testing.expect(std.mem.indexOf(u8, r_props_empty.reason, "minProperties") != null);
+
+        var r_props_ok = try validateMcpToolArguments(gpa, s_props, "{\"a\":1,\"b\":2}", .{});
+        defer r_props_ok.deinit(gpa);
+        try std.testing.expect(r_props_ok.valid);
+
+        var r_props_over = try validateMcpToolArguments(gpa, s_props, "{\"a\":1,\"b\":2,\"c\":3}", .{});
+        defer r_props_over.deinit(gpa);
+        try std.testing.expect(!r_props_over.valid);
+        try std.testing.expect(std.mem.indexOf(u8, r_props_over.reason, "maxProperties") != null);
+    }
+
+    // 5. nullable, Draft-04 bool exclusiveMinimum/exclusiveMaximum, format/$id annotations
+    {
+        const s_null_enum =
+            \\{
+            \\  "$id": "https://example.local/schema/null-enum",
+            \\  "type": "object",
+            \\  "properties": {
+            \\    "a": { "type": "string", "nullable": true, "format": "uuid" },
+            \\    "b": { "type": "string", "nullable": true, "enum": ["x", "y"] },
+            \\    "c": { "type": "string", "nullable": false }
+            \\  }
+            \\}
+        ;
+        var r_null_ok = try validateMcpToolArguments(gpa, s_null_enum, "{\"a\":null}", .{});
+        defer r_null_ok.deinit(gpa);
+        try std.testing.expect(r_null_ok.valid);
+
+        var r_null_enum_fail = try validateMcpToolArguments(gpa, s_null_enum, "{\"b\":null}", .{});
+        defer r_null_enum_fail.deinit(gpa);
+        try std.testing.expect(!r_null_enum_fail.valid);
+        try std.testing.expect(std.mem.indexOf(u8, r_null_enum_fail.reason, "enum") != null);
+
+        var r_not_nullable = try validateMcpToolArguments(gpa, s_null_enum, "{\"c\":null}", .{});
+        defer r_not_nullable.deinit(gpa);
+        try std.testing.expect(!r_not_nullable.valid);
+
+        const s_draft04 = "{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\",\"minimum\":1,\"exclusiveMinimum\":true,\"maximum\":10,\"exclusiveMaximum\":true}}}";
+        var r_d4_ok = try validateMcpToolArguments(gpa, s_draft04, "{\"x\":5}", .{});
+        defer r_d4_ok.deinit(gpa);
+        try std.testing.expect(r_d4_ok.valid);
+
+        var r_d4_min_eq = try validateMcpToolArguments(gpa, s_draft04, "{\"x\":1}", .{});
+        defer r_d4_min_eq.deinit(gpa);
+        try std.testing.expect(!r_d4_min_eq.valid);
+
+        var r_d4_max_eq = try validateMcpToolArguments(gpa, s_draft04, "{\"x\":10}", .{});
+        defer r_d4_max_eq.deinit(gpa);
+        try std.testing.expect(!r_d4_max_eq.valid);
+    }
+
+    // 6. Malformed constraint schemas and preserved fail-closed rejection
+    const bad_constraint_schemas = [_][]const u8{
+        "{\"type\":\"object\",\"properties\":{\"x\":{\"exclusiveMinimum\":true}}}",
+        "{\"type\":\"object\",\"properties\":{\"x\":{\"exclusiveMaximum\":true}}}",
+        "{\"type\":\"object\",\"properties\":{\"x\":{\"multipleOf\":0}}}",
+        "{\"type\":\"object\",\"properties\":{\"x\":{\"multipleOf\":-2}}}",
+        "{\"type\":\"object\",\"properties\":{\"x\":{\"minLength\":-1}}}",
+        "{\"type\":\"object\",\"properties\":{\"x\":{\"minItems\":1.5}}}",
+        "{\"type\":\"object\",\"properties\":{\"x\":{\"enum\":[]}}}",
+        "{\"type\":\"object\",\"properties\":{\"x\":{\"nullable\":\"yes\"}}}",
+        "{\"type\":\"object\",\"properties\":{\"x\":{\"format\":123}}}",
+        "{\"type\":\"object\",\"$id\":123}",
+        "{\"type\":\"object\",\"$defs\":{\"a\":{\"type\":\"string\"}}}",
+        "{\"type\":\"object\",\"definitions\":{\"a\":{\"type\":\"string\"}}}",
+        "{\"type\":\"object\",\"unevaluatedProperties\":false}",
+        "{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"array\",\"prefixItems\":[{\"type\":\"string\"}]}}}",
+        "{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"array\",\"contains\":{\"type\":\"string\"}}}}",
+        "{\"type\":\"object\",\"dependentRequired\":{\"a\":[\"b\"]}}",
+        "{\"type\":\"object\",\"$dynamicRef\":\"#meta\"}",
+        "{\"type\":\"object\",\"$recursiveRef\":\"#\"}",
+        "{\"type\":\"object\",\"unknownKeyword\":true}",
+    };
+    for (bad_constraint_schemas) |bs| {
+        var r = try validateMcpToolArguments(gpa, bs, "{}", .{});
+        defer r.deinit(gpa);
+        try std.testing.expect(!r.valid);
+    }
+
+    // 7. Budget exhaustion on large uniqueItems and enum
+    {
+        var big_arr: std.ArrayList(u8) = .empty;
+        defer big_arr.deinit(gpa);
+        try big_arr.appendSlice(gpa, "{\"u\":[");
+        for (0..120) |idx| {
+            if (idx > 0) try big_arr.appendSlice(gpa, ",");
+            try big_arr.print(gpa, "{d}", .{idx});
+        }
+        try big_arr.appendSlice(gpa, "]}");
+        var r_uniq_budget = try validateMcpToolArguments(
+            gpa,
+            "{\"type\":\"object\",\"properties\":{\"u\":{\"type\":\"array\",\"uniqueItems\":true}}}",
+            big_arr.items,
+            .{ .max_nodes = 4096 },
+        );
+        defer r_uniq_budget.deinit(gpa);
+        try std.testing.expect(!r_uniq_budget.valid);
+        try std.testing.expect(std.mem.indexOf(u8, r_uniq_budget.reason, "max node") != null);
+
+        var r_enum_budget = try validateMcpToolArguments(
+            gpa,
+            "{\"type\":\"object\",\"properties\":{\"x\":{\"enum\":[\"a\",\"b\",\"c\",\"d\"]}}}",
+            "{}",
+            .{ .max_nodes = 4 },
+        );
+        defer r_enum_budget.deinit(gpa);
+        try std.testing.expect(!r_enum_budget.valid);
+        try std.testing.expect(std.mem.indexOf(u8, r_enum_budget.reason, "max node") != null);
     }
 }
