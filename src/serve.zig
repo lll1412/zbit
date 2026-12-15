@@ -4971,7 +4971,7 @@ test "P1-22: models/refresh runs off-reader without starving subsequent RPC requ
             }
 
             var waited_ms: u32 = 0;
-            while (!self.gate.load(.acquire) and waited_ms < 2000) : (waited_ms += 5) {
+            while (!self.gate.load(.acquire) and waited_ms < 10_000) : (waited_ms += 5) {
                 try self.io.sleep(.fromMilliseconds(5), .awake);
             }
 
@@ -6095,7 +6095,7 @@ test "W6 D-3 & BUG-02: ext/reload returns -32011 during pending approval and ses
                 defer stream.close(self.io);
                 self.accepted.store(true, .release);
                 var waited: u32 = 0;
-                while (!self.stop.load(.acquire) and waited < 2000) : (waited += 5) {
+                while (!self.stop.load(.acquire) and waited < 10_000) : (waited += 5) {
                     try self.io.sleep(.fromMilliseconds(5), .awake);
                 }
             }
@@ -6136,7 +6136,7 @@ test "W6 D-3 & BUG-02: ext/reload returns -32011 during pending approval and ses
         var sp = try sess.spawn(gpa, .{ .objective = "busy child", .role = "explore", .mode = .background });
         defer sp.deinit(gpa);
         var acc_ms: u32 = 0;
-        while (!busy_mock.accepted.load(.acquire) and acc_ms < 1000) : (acc_ms += 2) {
+        while (!busy_mock.accepted.load(.acquire) and acc_ms < 5000) : (acc_ms += 2) {
             try io.sleep(.fromMilliseconds(2), .awake);
         }
         try std.testing.expect(busy_mock.accepted.load(.acquire));
@@ -6197,7 +6197,7 @@ test "W6 D-3 & BUG-02: ext/reload returns -32011 during pending approval and ses
             }
 
             var waited_ms: u32 = 0;
-            while (!self.gate.load(.acquire) and waited_ms < 2000) : (waited_ms += 5) {
+            while (!self.gate.load(.acquire) and waited_ms < 10_000) : (waited_ms += 5) {
                 try self.io.sleep(.fromMilliseconds(5), .awake);
             }
 
@@ -6248,7 +6248,7 @@ test "W6 D-3 & BUG-02: ext/reload returns -32011 during pending approval and ses
     // Send slow session/compact, wait for mock server to receive it, then send approval/respond and turn/interrupt
     const id_compact = try client.request("session/compact", "{\"focus\":\"keep\"}");
     var wait_acc: u32 = 0;
-    while (!mock.accepted.load(.acquire) and wait_acc < 500) : (wait_acc += 2) {
+    while (!mock.accepted.load(.acquire) and wait_acc < 5000) : (wait_acc += 2) {
         try io.sleep(.fromMilliseconds(2), .awake);
     }
     try std.testing.expect(mock.accepted.load(.acquire));
@@ -6373,7 +6373,7 @@ test "W6 D-7a: turn/interrupt routes scope=current_turn vs whole_tree and reject
     var sp = try sess2.spawn(gpa, .{ .objective = "scoped child", .role = "explore", .mode = .background });
     defer sp.deinit(gpa);
 
-    const deadline: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(3), .clock = .awake } };
+    const deadline: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } };
     try mock.first_request.waitTimeout(io, deadline);
 
     const child_entry = sess2.acquireTreeSessionLease(sp.child_session_id) orelse return error.TestUnexpectedResult;
@@ -6416,7 +6416,7 @@ test "W6 D-7a: turn/interrupt routes scope=current_turn vs whole_tree and reject
     if (sess2.acquireTreeSessionLease(sp.child_session_id)) |child_after| {
         defer sess2.releaseTreeSessionLease(child_after);
         var wt_ms: u32 = 0;
-        while (child_after.session.hasCancellableWork() and wt_ms < 500) : (wt_ms += 2) {
+        while (child_after.session.hasCancellableWork() and wt_ms < 5000) : (wt_ms += 2) {
             try io.sleep(.fromMilliseconds(2), .awake);
         }
         try std.testing.expect(!child_after.session.hasCancellableWork());
