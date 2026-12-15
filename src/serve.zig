@@ -2389,6 +2389,7 @@ fn dispatchConfigSet(self: *RpcDispatcher, ctx: RpcCallCtx) !RpcDispatchResult {
     const persist = getBoolParam(ctx.params, "persist") orelse true;
     self.session.setConfigKey(key, val, persist) catch |err| switch (err) {
         error.PolicyLocked => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.policy_denied, "policy locked"),
+        error.SessionBusy => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.session_busy, "session is busy with an active turn"),
         else => return rpcErr(ctx.l0, ctx.id, RpcErrorCode.invalid_params, @errorName(err)),
     };
     const red_val = (try self.session.getConfigRedactedValueAlloc(ctx.l0, key)) orelse try ctx.l0.dupe(u8, val);

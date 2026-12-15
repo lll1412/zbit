@@ -3308,7 +3308,7 @@ pub const Session = struct {
                 return error.SessionBusy;
             }
         }
-        if (!self.config_mutex.tryLock()) return error.SessionBusy;
+        self.config_mutex.lockUncancelable(self.io);
         defer self.config_mutex.unlock(self.io);
 
         if (std.mem.eql(u8, key, "provider")) {
@@ -26911,4 +26911,50 @@ test "trace emits managed root registered session_id on createRootSession and la
     try std.testing.expectEqual(@as(usize, 1), explicit_l0_count);
     try std.testing.expectEqual(@as(usize, 1), late_wal_count);
     try std.testing.expectEqual(@as(usize, 1), late_l0_count);
+}
+
+test "setConfigKey waits on config_mutex contention instead of spurious SessionBusy" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const ws = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(ws);
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try ext_mod.ExtManager.load(gpa, io, ws, .{ .global_dir = ws });
+    defer ext.deinit();
+    var reg = try tools.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const sess = try Session.create(&allocs, io, .{}, &ext, &reg);
+    defer sess.deinit();
+
+    const Ctx = struct {
+        sess: *Session,
+        entered: std.atomic.Value(bool) = .init(false),
+        err_out: ?anyerror = null,
+
+        fn worker(ctx: *@This()) void {
+            ctx.entered.store(true, .release);
+            ctx.sess.setConfigKey("tui.cursor_blink", "false", false) catch |err| {
+                ctx.err_out = err;
+            };
+        }
+    };
+    var ctx: Ctx = .{ .sess = sess };
+
+    sess.config_mutex.lockUncancelable(io);
+    var group: std.Io.Group = .init;
+    try group.concurrent(io, Ctx.worker, .{&ctx});
+    while (!ctx.entered.load(.acquire)) {
+        io.sleep(.fromMilliseconds(1), .awake) catch {};
+    }
+    io.sleep(.fromMilliseconds(5), .awake) catch {};
+    sess.config_mutex.unlock(io);
+    group.await(io) catch {};
+
+    try std.testing.expectEqual(@as(?anyerror, null), ctx.err_out);
+    try std.testing.expect(!sess.ext.config.tui_cursor_blink);
 }
