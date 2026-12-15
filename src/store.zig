@@ -50,8 +50,34 @@ pub const WalRecord = struct {
     step_idx: u32 = 0,
     attempt_id: u64 = 0,
     call_id: []const u8 = "",
+    host_op_id: [32]u8 = @splat('0'),
     payload_json: []const u8 = "{}",
 };
+
+/// Returns true when `id` is the all-zero sentinel (`0000...0000`) representing an absent 128-bit `host_op_id`.
+pub fn isZeroHostOpId(id: [32]u8) bool {
+    const zero: [32]u8 = @splat('0');
+    return std.mem.eql(u8, &id, &zero);
+}
+
+/// Returns true when `s` (`borrowed_in_cb`) is a 32-character hexadecimal 128-bit operation ID.
+pub fn isValidHexHostOpId(s: []const u8) bool {
+    if (s.len != 32) return false;
+    for (s) |c| {
+        if (!std.ascii.isHex(c)) return false;
+    }
+    return true;
+}
+
+/// Copies a 32-character hex `raw` (`borrowed_in_cb`) into `dst` (`borrowed_in_cb`) normalized to lowercase.
+/// Returns false if `raw` is not a valid 32-char hex ID.
+pub fn copyHostOpIdLower(dst: *[32]u8, raw: []const u8) bool {
+    if (!isValidHexHostOpId(raw)) return false;
+    for (raw, 0..) |c, i| {
+        dst[i] = std.ascii.toLower(c);
+    }
+    return true;
+}
 
 pub const FlockGuard = struct {
     fd: std.posix.fd_t,
@@ -217,6 +243,9 @@ pub const BlobStore = struct {
         return res.id;
     }
 
+    pub const max_immutable_blob_bytes: usize = 64 * 1024 * 1024;
+    pub const max_wal_scan_bytes: usize = 128 * 1024 * 1024;
+
     /// Returns owned_transfer slice (`[]u8` owned by `alloc`, freed via `alloc.free`).
     pub fn readImmutable(self: *const BlobStore, io: std.Io, alloc: std.mem.Allocator, blob_id: u64) ![]u8 {
         var dir = try std.Io.Dir.cwd().openDir(io, self.root_dir, .{});
@@ -224,7 +253,7 @@ pub const BlobStore = struct {
 
         var name_buf: [64]u8 = undefined;
         const name = try std.fmt.bufPrint(&name_buf, "blob_{d}.dat", .{blob_id});
-        return dir.readFileAlloc(io, name, alloc, .limited(64 * 1024 * 1024));
+        return dir.readFileAlloc(io, name, alloc, .limited(max_immutable_blob_bytes +| 1));
     }
 };
 
@@ -346,6 +375,114 @@ pub fn readPayloadFromRef(
         }
     }
     return alloc.dupe(u8, ref.inline_text);
+}
+
+/// Lossless bounded-or-BlobStore storage for structured payloads (e.g. `tool_calls_json`) that MUST NOT be sliced.
+/// `data` and `blobs` and `mime` are `borrowed_in_cb`. Returns `owned_transfer` `OwnedPayloadRef` (freed via `deinit(alloc)`).
+/// Fails with `error.PayloadTooLarge` / `error.BlobStoreUnavailable` if `data.len > inline_cap` and `blobs` is absent/over limit.
+pub fn storePayloadExactWithRef(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    blobs: ?*BlobStore,
+    data: []const u8,
+    inline_cap: usize,
+    mime: []const u8,
+) !OwnedPayloadRef {
+    var sha: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(data, &sha, .{});
+    const sha_hex = std.fmt.bytesToHex(sha, .lower);
+
+    if (data.len <= inline_cap) {
+        const dup = if (data.len > 0) try alloc.dupe(u8, data) else @as([]u8, &.{});
+        return .{
+            .inline_text = dup,
+            .blob_id = null,
+            .sha256 = sha,
+            .sha256_hex = sha_hex,
+            .total_bytes = data.len,
+            .truncated_inline = false,
+        };
+    }
+
+    if (data.len > BlobStore.max_immutable_blob_bytes) return error.PayloadTooLarge;
+    const bs = blobs orelse return error.BlobStoreUnavailable;
+    if (bs.root_dir.len == 0) return error.BlobStoreUnavailable;
+
+    const wres = try bs.writeAtomicWithSha256(io, data, mime);
+    return .{
+        .inline_text = &.{},
+        .blob_id = wres.id,
+        .sha256 = sha,
+        .sha256_hex = sha_hex,
+        .total_bytes = data.len,
+        .truncated_inline = false,
+    };
+}
+
+/// Validates that `json_bytes` (`borrowed_in_cb`) is syntactically valid JSON, then stores it losslessly
+/// inline (`<= inline_cap`) or in `blobs` (`borrowed_in_cb`) with SHA-256 verification metadata.
+/// Returns `owned_transfer` `OwnedPayloadRef` (freed via `deinit(alloc)`).
+pub fn storeJsonPayloadWithRef(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    blobs: ?*BlobStore,
+    json_bytes: []const u8,
+    inline_cap: usize,
+) !OwnedPayloadRef {
+    if (json_bytes.len == 0) return error.InvalidJsonPayload;
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, json_bytes, .{}) catch return error.InvalidJsonPayload;
+    parsed.deinit();
+    return storePayloadExactWithRef(io, alloc, blobs, json_bytes, inline_cap, "application/json");
+}
+
+/// Lossless SHA-256-verified reader for `OwnedPayloadRef` (`ref` and `blobs` are `borrowed_in_cb`).
+/// Refuses truncated inline payloads (`error.PayloadTruncated`) and byte-length mismatches (`error.BlobDigestMismatch`).
+/// Returns `owned_transfer` slice freed via `alloc.free`.
+pub fn readPayloadExactFromRef(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    blobs: ?*const BlobStore,
+    ref: *const OwnedPayloadRef,
+) ![]u8 {
+    if (ref.blob_id) |bid| {
+        if (blobs) |bs| {
+            if (bs.root_dir.len > 0) {
+                const bytes = try bs.readImmutable(io, alloc, bid);
+                errdefer alloc.free(bytes);
+                if (bytes.len != ref.total_bytes) return error.BlobDigestMismatch;
+                var actual: [32]u8 = undefined;
+                std.crypto.hash.sha2.Sha256.hash(bytes, &actual, .{});
+                if (!std.mem.eql(u8, &actual, &ref.sha256)) {
+                    return error.BlobDigestMismatch;
+                }
+                return bytes;
+            }
+        }
+        return error.BlobStoreUnavailable;
+    }
+    if (ref.truncated_inline) return error.PayloadTruncated;
+    if (ref.inline_text.len != ref.total_bytes) return error.BlobDigestMismatch;
+    var actual: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(ref.inline_text, &actual, .{});
+    if (!std.mem.eql(u8, &actual, &ref.sha256)) {
+        return error.BlobDigestMismatch;
+    }
+    return alloc.dupe(u8, ref.inline_text);
+}
+
+/// Reads and verifies an `OwnedPayloadRef` (`ref` and `blobs` are `borrowed_in_cb`) and confirms it is valid JSON.
+/// Returns `owned_transfer` slice freed via `alloc.free`.
+pub fn readJsonPayloadFromRef(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    blobs: ?*const BlobStore,
+    ref: *const OwnedPayloadRef,
+) ![]u8 {
+    const bytes = try readPayloadExactFromRef(io, alloc, blobs, ref);
+    errdefer alloc.free(bytes);
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes, .{}) catch return error.InvalidJsonPayload;
+    parsed.deinit();
+    return bytes;
 }
 
 pub fn writePayloadRefJson(w: *std.Io.Writer, ref: *const OwnedPayloadRef) !void {
@@ -521,6 +658,10 @@ pub const WalWriter = struct {
                 .{ rec.schema_ver, seq, rec.branch_generation, @tagName(rec.kind), rec.turn_id, rec.step_idx, rec.attempt_id },
             );
             try writeJsonString(&body_w.writer, rec.call_id);
+            if (!isZeroHostOpId(rec.host_op_id)) {
+                try body_w.writer.writeAll(",\"host_op_id\":");
+                try writeJsonString(&body_w.writer, rec.host_op_id[0..]);
+            }
             try body_w.writer.print(",\"payload\":{s}}}", .{rec.payload_json});
 
             const body = body_w.written();
@@ -565,7 +706,47 @@ pub const PendingDispatchMeta = struct {
     turn_id: u64,
     step_idx: u32,
     call_id: []u8, // owned_transfer
+    host_op_id: [32]u8 = @splat('0'),
 };
+
+pub const DispatchMatchResult = union(enum) {
+    matched: usize,
+    not_found,
+    ambiguous,
+};
+
+/// Reconciles a pending dispatch entry in `metas` (`borrowed_in_cb`) by exact 128-bit `host_op_id`
+/// when supplied and non-zero, or by `call_id` (`borrowed_in_cb`) for legacy v1/v2 records.
+/// Rejects ambiguous legacy call-only matches (multiple entries sharing `call_id`).
+pub fn matchPendingDispatch(
+    metas: []const PendingDispatchMeta,
+    host_op_id_opt: ?[32]u8,
+    call_id: []const u8,
+) DispatchMatchResult {
+    if (host_op_id_opt) |op_id| {
+        if (!isZeroHostOpId(op_id)) {
+            var found_idx: ?usize = null;
+            for (metas, 0..) |m, idx| {
+                if (!isZeroHostOpId(m.host_op_id) and std.mem.eql(u8, &m.host_op_id, &op_id)) {
+                    if (found_idx != null) return .ambiguous;
+                    found_idx = idx;
+                }
+            }
+            if (found_idx) |idx| return .{ .matched = idx };
+            return .not_found;
+        }
+    }
+    if (call_id.len == 0) return .not_found;
+    var found_idx: ?usize = null;
+    for (metas, 0..) |m, idx| {
+        if (std.mem.eql(u8, m.call_id, call_id)) {
+            if (found_idx != null) return .ambiguous;
+            found_idx = idx;
+        }
+    }
+    if (found_idx) |idx| return .{ .matched = idx };
+    return .not_found;
+}
 
 pub const WalVerifiedReplay = struct {
     health: WalHealth,
@@ -622,6 +803,7 @@ pub const ChildWalRecoveryReport = struct {
     isolation: []u8 = &.{}, // owned_transfer
     child_cwd: []u8 = &.{}, // owned_transfer
     child_status: ChildRecoveryStatus = .not_started,
+    child_wal_health: WalHealth = .healthy,
     child_generation: u32 = 0,
     child_turn_id: u64 = 0,
     child_steps: u32 = 0,
@@ -769,7 +951,7 @@ pub const WalReader = struct {
     }
 
     /// 单遍读取并校验 WAL：验证 CRC32 与严格递增 `seq`，按 `opts.repair_torn_tail` 决定是否截断尾部半行并 fsync，
-    /// 同时返回全部已校验记录、`WalReplaySummary` 与精确的未决派发元数据（保留跨分支原始 `branch_generation`）。
+    /// 同时返回全部已校验记录、`WalReplaySummary` 与精确的未决派发元数据（保留跨分支原始 `branch_generation` 与 `host_op_id`）。
     /// 返回 owned_transfer `WalVerifiedReplay`，由调用方 `deinit(alloc)` 释放。
     pub fn replayVerified(
         self: *const WalReader,
@@ -777,233 +959,7 @@ pub const WalReader = struct {
         alloc: std.mem.Allocator,
         opts: WalAuditOptions,
     ) !WalVerifiedReplay {
-        const bytes = readWalFileAlloc(io, alloc, self.path) catch |err| switch (err) {
-            error.FileNotFound => {
-                if (opts.repair_torn_tail or opts.require_existing) return error.FileNotFound;
-                return emptyVerifiedReplay(.healthy);
-            },
-            else => return err,
-        };
-        defer alloc.free(bytes);
-
-        if (bytes.len == 0) return emptyVerifiedReplay(.healthy);
-
-        var records: std.ArrayList(WalRecord) = .empty;
-        errdefer {
-            for (records.items) |r| {
-                alloc.free(r.call_id);
-                alloc.free(r.payload_json);
-            }
-            records.deinit(alloc);
-        }
-
-        var committed: std.ArrayList([]u8) = .empty;
-        errdefer {
-            for (committed.items) |c| alloc.free(c);
-            committed.deinit(alloc);
-        }
-
-        var pending: std.ArrayList(PendingDispatchMeta) = .empty;
-        defer {
-            for (pending.items) |p| alloc.free(p.call_id);
-            pending.deinit(alloc);
-        }
-
-        var pos: usize = 0;
-        var last_valid_end: usize = 0;
-        var prev_seq: u64 = 0;
-        var branch_gen: u32 = 0;
-        var last_turn_id: u64 = 0;
-        var latest_compaction_seq: ?u64 = null;
-        var latest_prune_seq: ?u64 = null;
-        var saw_torn_tail = false;
-
-        while (pos < bytes.len) {
-            const nl_opt = std.mem.indexOfScalarPos(u8, bytes, pos, '\n');
-            if (nl_opt == null) {
-                saw_torn_tail = true;
-                break;
-            }
-            const nl = nl_opt.?;
-            const rec = parseAndVerifyLine(alloc, bytes[pos..nl]) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => {
-                    for (records.items) |r| {
-                        alloc.free(r.call_id);
-                        alloc.free(r.payload_json);
-                    }
-                    records.deinit(alloc);
-                    records = .empty;
-                    for (committed.items) |c| alloc.free(c);
-                    committed.deinit(alloc);
-                    committed = .empty;
-                    return emptyVerifiedReplay(.halted_corrupt);
-                },
-            };
-            if (rec.seq <= prev_seq) {
-                alloc.free(rec.call_id);
-                alloc.free(rec.payload_json);
-                for (records.items) |r| {
-                    alloc.free(r.call_id);
-                    alloc.free(r.payload_json);
-                }
-                records.deinit(alloc);
-                records = .empty;
-                for (committed.items) |c| alloc.free(c);
-                committed.deinit(alloc);
-                committed = .empty;
-                return emptyVerifiedReplay(.halted_corrupt);
-            }
-
-            records.append(alloc, rec) catch |err| {
-                alloc.free(rec.call_id);
-                alloc.free(rec.payload_json);
-                return err;
-            };
-
-            if (opts.root_session_only and rec.kind == .session_meta and parseSessionMetaIsChild(rec.payload_json))
-                return error.ChildSessionCannotResumeAsRoot;
-            prev_seq = rec.seq;
-            if (rec.branch_generation > branch_gen) branch_gen = rec.branch_generation;
-            if (rec.turn_id > last_turn_id) last_turn_id = rec.turn_id;
-
-            if (rec.kind == .compaction_checkpoint) {
-                latest_compaction_seq = rec.seq;
-            } else if (rec.kind == .prune_checkpoint) {
-                latest_prune_seq = rec.seq;
-            }
-
-            if (rec.call_id.len > 0) {
-                if (rec.kind == .tool_dispatched or rec.kind == .outcome_unknown) {
-                    var already_pending = false;
-                    if (rec.kind == .outcome_unknown) {
-                        for (pending.items) |p| {
-                            if (p.branch_generation == rec.branch_generation and std.mem.eql(u8, p.call_id, rec.call_id)) {
-                                already_pending = true;
-                                break;
-                            }
-                        }
-                    }
-                    if (!already_pending) {
-                        const cid_dup = try alloc.dupe(u8, rec.call_id);
-                        pending.append(alloc, .{
-                            .branch_generation = rec.branch_generation,
-                            .turn_id = rec.turn_id,
-                            .step_idx = rec.step_idx,
-                            .call_id = cid_dup,
-                        }) catch |err| {
-                            alloc.free(cid_dup);
-                            return err;
-                        };
-                    }
-                } else if (rec.kind == .tool_committed) {
-                    const is_read_only = std.mem.indexOf(u8, rec.payload_json, "\"read_only\":true") != null;
-                    if (!is_read_only) {
-                        var match_idx: ?usize = null;
-                        for (pending.items, 0..) |p, pi| {
-                            if (p.branch_generation == rec.branch_generation and std.mem.eql(u8, p.call_id, rec.call_id)) {
-                                match_idx = pi;
-                                break;
-                            }
-                        }
-                        if (match_idx) |mi| {
-                            const rem = pending.orderedRemove(mi);
-                            alloc.free(rem.call_id);
-                        }
-                    }
-                    const comm_dup = try alloc.dupe(u8, rec.call_id);
-                    committed.append(alloc, comm_dup) catch |err| {
-                        alloc.free(comm_dup);
-                        return err;
-                    };
-                }
-            }
-
-            last_valid_end = nl + 1;
-            pos = nl + 1;
-        }
-
-        var health: WalHealth = .healthy;
-        if (saw_torn_tail) {
-            // Never truncate a file with no verified WAL prefix.
-            if (last_valid_end == 0) return emptyVerifiedReplay(.halted_corrupt);
-            if (opts.repair_torn_tail) {
-                var file = try std.Io.Dir.cwd().openFile(io, self.path, .{ .mode = .read_write });
-                defer file.close(io);
-                try file.setLength(io, last_valid_end);
-                try file.sync(io);
-                health = .recovered_torn_tail;
-            } else {
-                health = .torn_tail;
-            }
-        }
-
-        var unknown: std.ArrayList([]u8) = .empty;
-        errdefer {
-            for (unknown.items) |u| alloc.free(u);
-            unknown.deinit(alloc);
-        }
-        var unknown_meta: std.ArrayList(PendingDispatchMeta) = .empty;
-        errdefer {
-            for (unknown_meta.items) |m| alloc.free(m.call_id);
-            unknown_meta.deinit(alloc);
-        }
-
-        for (pending.items) |p| {
-            var dup_seen = false;
-            for (unknown_meta.items) |m| {
-                if (m.branch_generation == p.branch_generation and std.mem.eql(u8, m.call_id, p.call_id)) {
-                    dup_seen = true;
-                    break;
-                }
-            }
-            if (!dup_seen) {
-                const u_dup = try alloc.dupe(u8, p.call_id);
-                unknown.append(alloc, u_dup) catch |err| {
-                    alloc.free(u_dup);
-                    return err;
-                };
-                const m_dup = try alloc.dupe(u8, p.call_id);
-                unknown_meta.append(alloc, .{
-                    .branch_generation = p.branch_generation,
-                    .turn_id = p.turn_id,
-                    .step_idx = p.step_idx,
-                    .call_id = m_dup,
-                }) catch |err| {
-                    alloc.free(m_dup);
-                    return err;
-                };
-            }
-        }
-
-        const owned_records = try records.toOwnedSlice(alloc);
-        errdefer freeReplay(alloc, owned_records);
-        const owned_committed = try committed.toOwnedSlice(alloc);
-        errdefer {
-            for (owned_committed) |c| alloc.free(c);
-            alloc.free(owned_committed);
-        }
-        const owned_unknown = try unknown.toOwnedSlice(alloc);
-        errdefer {
-            for (owned_unknown) |u| alloc.free(u);
-            alloc.free(owned_unknown);
-        }
-        const owned_meta = try unknown_meta.toOwnedSlice(alloc);
-
-        return .{
-            .health = health,
-            .records = owned_records,
-            .summary = .{
-                .last_seq = prev_seq,
-                .branch_generation = branch_gen,
-                .last_turn_id = last_turn_id,
-                .latest_compaction_seq = latest_compaction_seq,
-                .latest_prune_seq = latest_prune_seq,
-                .committed_calls = owned_committed,
-                .unknown_calls = owned_unknown,
-            },
-            .unknown_meta = owned_meta,
-        };
+        return replayVerifiedImpl(self, io, alloc, opts, null);
     }
 
     /// 联合会话树恢复校验（父 WAL + `<sessions_dir>/subagents/*.wal` + `BlobStore`）：
@@ -1077,6 +1033,7 @@ pub const WalReader = struct {
         const PendingDispatch = struct {
             branch_generation: u32,
             call_id: []u8,
+            host_op_id: [32]u8,
         };
         var pending: std.ArrayList(PendingDispatch) = .empty;
         defer {
@@ -1099,12 +1056,12 @@ pub const WalReader = struct {
                 latest_prune_seq = rec.seq;
             }
 
-            if (rec.call_id.len > 0) {
+            if (rec.call_id.len > 0 or !isZeroHostOpId(rec.host_op_id)) {
                 if (rec.kind == .tool_dispatched or rec.kind == .outcome_unknown) {
                     var already_pending = false;
                     if (rec.kind == .outcome_unknown) {
                         for (pending.items) |p| {
-                            if (p.branch_generation == rec.branch_generation and std.mem.eql(u8, p.call_id, rec.call_id)) {
+                            if (dispatchIdentityMatches(p.branch_generation, p.call_id, p.host_op_id, rec.branch_generation, rec.call_id, rec.host_op_id)) {
                                 already_pending = true;
                                 break;
                             }
@@ -1114,6 +1071,7 @@ pub const WalReader = struct {
                         try pending.append(alloc, .{
                             .branch_generation = rec.branch_generation,
                             .call_id = try alloc.dupe(u8, rec.call_id),
+                            .host_op_id = rec.host_op_id,
                         });
                     }
                 } else if (rec.kind == .tool_committed) {
@@ -1121,7 +1079,7 @@ pub const WalReader = struct {
                     if (!is_read_only) {
                         var match_idx: ?usize = null;
                         for (pending.items, 0..) |p, pi| {
-                            if (p.branch_generation == rec.branch_generation and std.mem.eql(u8, p.call_id, rec.call_id)) {
+                            if (dispatchIdentityMatches(p.branch_generation, p.call_id, p.host_op_id, rec.branch_generation, rec.call_id, rec.host_op_id)) {
                                 match_idx = pi;
                                 break;
                             }
@@ -1573,6 +1531,7 @@ pub fn listSessionsInDir(io: std.Io, alloc: std.mem.Allocator, dir_path: []const
 
 const WaitCallRecord = struct {
     call_id: []u8,
+    host_op_id: [32]u8 = @splat('0'),
     paired: bool = false,
 };
 
@@ -1708,10 +1667,416 @@ fn replaceOptionalDup(alloc: std.mem.Allocator, slot: *[]u8, value: []const u8) 
     slot.* = dup;
 }
 
-fn copyHostOpIdHex(dst: *[32]u8, raw: []const u8) void {
-    if (raw.len >= 32) {
-        @memcpy(dst, raw[0..32]);
+fn dispatchIdentityMatches(
+    a_gen: u32,
+    a_call: []const u8,
+    a_op: [32]u8,
+    b_gen: u32,
+    b_call: []const u8,
+    b_op: [32]u8,
+) bool {
+    if (a_gen != b_gen) return false;
+    if (!isZeroHostOpId(a_op) and !isZeroHostOpId(b_op)) {
+        return std.mem.eql(u8, &a_op, &b_op);
     }
+    return a_call.len > 0 and std.mem.eql(u8, a_call, b_call);
+}
+
+fn pendingMetaDuplicate(m: PendingDispatchMeta, p: PendingDispatchMeta) bool {
+    if (m.branch_generation != p.branch_generation) return false;
+    if (!isZeroHostOpId(m.host_op_id) and !isZeroHostOpId(p.host_op_id)) {
+        return std.mem.eql(u8, &m.host_op_id, &p.host_op_id);
+    }
+    if (!isZeroHostOpId(m.host_op_id) or !isZeroHostOpId(p.host_op_id)) {
+        return false;
+    }
+    return std.mem.eql(u8, m.call_id, p.call_id);
+}
+
+const ChildLineageExpectation = struct {
+    child_id: []const u8,
+    expected_parent_id: ?[]const u8,
+    expected_host_op_id: [32]u8,
+};
+
+fn isSafeChildId(child_id: []const u8) bool {
+    if (child_id.len == 0) return false;
+    if (std.mem.eql(u8, child_id, ".") or std.mem.eql(u8, child_id, "..")) return false;
+    for (child_id) |ch| {
+        if (ch == '/' or ch == '\\' or ch == 0) return false;
+    }
+    return true;
+}
+
+fn deriveSessionIdFromWalPath(wal_path: []const u8) ?[]const u8 {
+    const base = std.fs.path.basename(wal_path);
+    if (std.mem.endsWith(u8, base, ".wal") and base.len > ".wal".len) {
+        return base[0 .. base.len - ".wal".len];
+    }
+    if (base.len > 0) return base;
+    return null;
+}
+
+fn extractSessionIdFromRecords(alloc: std.mem.Allocator, records: []const WalRecord) ?[]u8 {
+    for (records) |rec| {
+        if (rec.kind != .session_meta or rec.payload_json.len <= 2) continue;
+        const parsed = std.json.parseFromSlice(std.json.Value, alloc, rec.payload_json, .{ .ignore_unknown_fields = true }) catch continue;
+        defer parsed.deinit();
+        if (parsed.value != .object) continue;
+        const obj = parsed.value.object;
+        if (obj.get("lineage")) |lv| if (lv == .object) {
+            if (lv.object.get("session_id")) |sv| if (sv == .string and sv.string.len > 0) {
+                return alloc.dupe(u8, sv.string) catch null;
+            };
+        };
+        if (obj.get("session_id")) |sv| if (sv == .string and sv.string.len > 0) {
+            return alloc.dupe(u8, sv.string) catch null;
+        };
+    }
+    return null;
+}
+
+fn validateChildWalLineage(
+    alloc: std.mem.Allocator,
+    records: []const WalRecord,
+    exp: ChildLineageExpectation,
+) bool {
+    var saw_meta = false;
+    for (records) |rec| {
+        if (rec.kind != .session_meta or rec.payload_json.len <= 2) continue;
+        saw_meta = true;
+        const parsed = std.json.parseFromSlice(std.json.Value, alloc, rec.payload_json, .{ .ignore_unknown_fields = true }) catch return false;
+        defer parsed.deinit();
+        if (parsed.value != .object) return false;
+        const obj = parsed.value.object;
+
+        if (obj.get("is_child")) |ic| {
+            if (ic == .bool and !ic.bool) return false;
+        }
+        const lin_obj = if (obj.get("lineage")) |lv| (if (lv == .object) lv.object else null) else null;
+
+        const sid: ?[]const u8 = if (lin_obj) |lo| blk: {
+            if (lo.get("session_id")) |v| if (v == .string and v.string.len > 0) break :blk v.string;
+            if (obj.get("session_id")) |v| if (v == .string and v.string.len > 0) break :blk v.string;
+            break :blk null;
+        } else if (obj.get("session_id")) |v| (if (v == .string and v.string.len > 0) v.string else null) else null;
+
+        const pid: ?[]const u8 = if (lin_obj) |lo| blk: {
+            if (lo.get("parent_session_id")) |v| if (v == .string and v.string.len > 0) break :blk v.string;
+            if (obj.get("parent_session_id")) |v| if (v == .string and v.string.len > 0) break :blk v.string;
+            break :blk null;
+        } else if (obj.get("parent_session_id")) |v| (if (v == .string and v.string.len > 0) v.string else null) else null;
+
+        const is_child_meta = parseSessionMetaIsChild(rec.payload_json);
+        if (!is_child_meta) return false;
+        if (sid == null or !std.mem.eql(u8, sid.?, exp.child_id)) return false;
+        if (pid == null) return false;
+        if (std.mem.eql(u8, pid.?, exp.child_id)) return false;
+        if (exp.expected_parent_id) |ep| {
+            if (ep.len > 0 and !std.mem.eql(u8, pid.?, ep)) return false;
+        }
+        if (!isZeroHostOpId(exp.expected_host_op_id)) {
+            if (obj.get("host_op_id")) |hv| {
+                if (hv != .string) return false;
+                var rec_op: [32]u8 = @splat('0');
+                if (!copyHostOpIdLower(&rec_op, hv.string)) return false;
+                if (!std.mem.eql(u8, &rec_op, &exp.expected_host_op_id)) return false;
+            }
+        }
+        return true;
+    }
+    return saw_meta;
+}
+
+fn validateChildWalPathConfinement(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    sessions_dir: []const u8,
+    child_id: []const u8,
+    child_wal_path: []const u8,
+    visited_inodes: []const u64,
+) !enum { missing, ok, unsafe } {
+    if (!isSafeChildId(child_id) or !isSubagentWalPath(child_wal_path)) return .unsafe;
+
+    const sub_dir = try std.fs.path.join(alloc, &.{ std.mem.trimEnd(u8, sessions_dir, "/"), "subagents" });
+    defer alloc.free(sub_dir);
+    const sub_st = std.Io.Dir.cwd().statFile(io, sub_dir, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return .missing,
+        else => return .unsafe,
+    };
+    if (sub_st.kind != .directory) return .unsafe;
+
+    const child_st = std.Io.Dir.cwd().statFile(io, child_wal_path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return .missing,
+        else => return .unsafe,
+    };
+    if (child_st.kind != .file) return .unsafe;
+
+    const child_inode: u64 = @intCast(child_st.inode);
+    for (visited_inodes) |vin| {
+        if (vin == child_inode) return .unsafe;
+    }
+
+    const sub_real = std.Io.Dir.cwd().realPathFileAlloc(io, sub_dir, alloc) catch return .unsafe;
+    defer alloc.free(sub_real);
+    const child_real = std.Io.Dir.cwd().realPathFileAlloc(io, child_wal_path, alloc) catch return .unsafe;
+    defer alloc.free(child_real);
+
+    const expected_base = try alloc.print("{s}.wal", .{child_id});
+    defer alloc.free(expected_base);
+    const parent_real = std.fs.path.dirname(child_real) orelse return .unsafe;
+    if (!std.mem.eql(u8, parent_real, sub_real)) return .unsafe;
+    if (!std.mem.eql(u8, std.fs.path.basename(child_real), expected_base)) return .unsafe;
+
+    return .ok;
+}
+
+fn replayVerifiedImpl(
+    self: *const WalReader,
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    opts: WalAuditOptions,
+    child_lineage_opt: ?ChildLineageExpectation,
+) !WalVerifiedReplay {
+    const bytes = readWalFileAlloc(io, alloc, self.path) catch |err| switch (err) {
+        error.FileNotFound => {
+            if (opts.repair_torn_tail or opts.require_existing) return error.FileNotFound;
+            return emptyVerifiedReplay(.healthy);
+        },
+        else => return err,
+    };
+    defer alloc.free(bytes);
+
+    if (bytes.len == 0) return emptyVerifiedReplay(.healthy);
+
+    var records: std.ArrayList(WalRecord) = .empty;
+    errdefer {
+        for (records.items) |r| {
+            alloc.free(r.call_id);
+            alloc.free(r.payload_json);
+        }
+        records.deinit(alloc);
+    }
+
+    var committed: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (committed.items) |c| alloc.free(c);
+        committed.deinit(alloc);
+    }
+
+    var pending: std.ArrayList(PendingDispatchMeta) = .empty;
+    defer {
+        for (pending.items) |p| alloc.free(p.call_id);
+        pending.deinit(alloc);
+    }
+
+    var pos: usize = 0;
+    var last_valid_end: usize = 0;
+    var prev_seq: u64 = 0;
+    var branch_gen: u32 = 0;
+    var last_turn_id: u64 = 0;
+    var latest_compaction_seq: ?u64 = null;
+    var latest_prune_seq: ?u64 = null;
+    var saw_torn_tail = false;
+
+    while (pos < bytes.len) {
+        const nl_opt = std.mem.indexOfScalarPos(u8, bytes, pos, '\n');
+        if (nl_opt == null) {
+            saw_torn_tail = true;
+            break;
+        }
+        const nl = nl_opt.?;
+        const rec = parseAndVerifyLine(alloc, bytes[pos..nl]) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                for (records.items) |r| {
+                    alloc.free(r.call_id);
+                    alloc.free(r.payload_json);
+                }
+                records.deinit(alloc);
+                records = .empty;
+                for (committed.items) |c| alloc.free(c);
+                committed.deinit(alloc);
+                committed = .empty;
+                return emptyVerifiedReplay(.halted_corrupt);
+            },
+        };
+        if (rec.seq <= prev_seq) {
+            alloc.free(rec.call_id);
+            alloc.free(rec.payload_json);
+            for (records.items) |r| {
+                alloc.free(r.call_id);
+                alloc.free(r.payload_json);
+            }
+            records.deinit(alloc);
+            records = .empty;
+            for (committed.items) |c| alloc.free(c);
+            committed.deinit(alloc);
+            committed = .empty;
+            return emptyVerifiedReplay(.halted_corrupt);
+        }
+
+        records.append(alloc, rec) catch |err| {
+            alloc.free(rec.call_id);
+            alloc.free(rec.payload_json);
+            return err;
+        };
+
+        if (opts.root_session_only and rec.kind == .session_meta and parseSessionMetaIsChild(rec.payload_json))
+            return error.ChildSessionCannotResumeAsRoot;
+        prev_seq = rec.seq;
+        if (rec.branch_generation > branch_gen) branch_gen = rec.branch_generation;
+        if (rec.turn_id > last_turn_id) last_turn_id = rec.turn_id;
+
+        if (rec.kind == .compaction_checkpoint) {
+            latest_compaction_seq = rec.seq;
+        } else if (rec.kind == .prune_checkpoint) {
+            latest_prune_seq = rec.seq;
+        }
+
+        if (rec.call_id.len > 0 or !isZeroHostOpId(rec.host_op_id)) {
+            if (rec.kind == .tool_dispatched or rec.kind == .outcome_unknown) {
+                var already_pending = false;
+                if (rec.kind == .outcome_unknown) {
+                    for (pending.items) |p| {
+                        if (dispatchIdentityMatches(p.branch_generation, p.call_id, p.host_op_id, rec.branch_generation, rec.call_id, rec.host_op_id)) {
+                            already_pending = true;
+                            break;
+                        }
+                    }
+                }
+                if (!already_pending) {
+                    const cid_dup = try alloc.dupe(u8, rec.call_id);
+                    pending.append(alloc, .{
+                        .branch_generation = rec.branch_generation,
+                        .turn_id = rec.turn_id,
+                        .step_idx = rec.step_idx,
+                        .call_id = cid_dup,
+                        .host_op_id = rec.host_op_id,
+                    }) catch |err| {
+                        alloc.free(cid_dup);
+                        return err;
+                    };
+                }
+            } else if (rec.kind == .tool_committed) {
+                const is_read_only = std.mem.indexOf(u8, rec.payload_json, "\"read_only\":true") != null;
+                if (!is_read_only) {
+                    var match_idx: ?usize = null;
+                    for (pending.items, 0..) |p, pi| {
+                        if (dispatchIdentityMatches(p.branch_generation, p.call_id, p.host_op_id, rec.branch_generation, rec.call_id, rec.host_op_id)) {
+                            match_idx = pi;
+                            break;
+                        }
+                    }
+                    if (match_idx) |mi| {
+                        const rem = pending.orderedRemove(mi);
+                        alloc.free(rem.call_id);
+                    }
+                }
+                const comm_dup = try alloc.dupe(u8, rec.call_id);
+                committed.append(alloc, comm_dup) catch |err| {
+                    alloc.free(comm_dup);
+                    return err;
+                };
+            }
+        }
+
+        last_valid_end = nl + 1;
+        pos = nl + 1;
+    }
+
+    if (child_lineage_opt) |exp| {
+        if (last_valid_end > 0 and !validateChildWalLineage(alloc, records.items, exp)) {
+            return error.InvalidChildLineage;
+        }
+    }
+
+    var health: WalHealth = .healthy;
+    if (saw_torn_tail) {
+        // Never truncate a file with no verified WAL prefix.
+        if (last_valid_end == 0) return emptyVerifiedReplay(.halted_corrupt);
+        if (opts.repair_torn_tail) {
+            var file = try std.Io.Dir.cwd().openFile(io, self.path, .{ .mode = .read_write });
+            defer file.close(io);
+            try file.setLength(io, last_valid_end);
+            try file.sync(io);
+            health = .recovered_torn_tail;
+        } else {
+            health = .torn_tail;
+        }
+    }
+
+    var unknown: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (unknown.items) |u| alloc.free(u);
+        unknown.deinit(alloc);
+    }
+    var unknown_meta: std.ArrayList(PendingDispatchMeta) = .empty;
+    errdefer {
+        for (unknown_meta.items) |m| alloc.free(m.call_id);
+        unknown_meta.deinit(alloc);
+    }
+
+    for (pending.items) |p| {
+        var dup_seen = false;
+        for (unknown_meta.items) |m| {
+            if (pendingMetaDuplicate(m, p)) {
+                dup_seen = true;
+                break;
+            }
+        }
+        if (!dup_seen) {
+            const u_dup = try alloc.dupe(u8, p.call_id);
+            unknown.append(alloc, u_dup) catch |err| {
+                alloc.free(u_dup);
+                return err;
+            };
+            const m_dup = try alloc.dupe(u8, p.call_id);
+            unknown_meta.append(alloc, .{
+                .branch_generation = p.branch_generation,
+                .turn_id = p.turn_id,
+                .step_idx = p.step_idx,
+                .call_id = m_dup,
+                .host_op_id = p.host_op_id,
+            }) catch |err| {
+                alloc.free(m_dup);
+                return err;
+            };
+        }
+    }
+
+    const owned_records = try records.toOwnedSlice(alloc);
+    errdefer WalReader.freeReplay(alloc, owned_records);
+    const owned_committed = try committed.toOwnedSlice(alloc);
+    errdefer {
+        for (owned_committed) |c| alloc.free(c);
+        alloc.free(owned_committed);
+    }
+    const owned_unknown = try unknown.toOwnedSlice(alloc);
+    errdefer {
+        for (owned_unknown) |u| alloc.free(u);
+        alloc.free(owned_unknown);
+    }
+    const owned_meta = try unknown_meta.toOwnedSlice(alloc);
+
+    return .{
+        .health = health,
+        .records = owned_records,
+        .summary = .{
+            .last_seq = prev_seq,
+            .branch_generation = branch_gen,
+            .last_turn_id = last_turn_id,
+            .latest_compaction_seq = latest_compaction_seq,
+            .latest_prune_seq = latest_prune_seq,
+            .committed_calls = owned_committed,
+            .unknown_calls = owned_unknown,
+        },
+        .unknown_meta = owned_meta,
+    };
+}
+
+fn copyHostOpIdHex(dst: *[32]u8, raw: []const u8) void {
+    _ = copyHostOpIdLower(dst, raw);
 }
 
 fn extractConfigSnapshotFields(
@@ -1748,9 +2113,10 @@ fn removeParentUnknownCallForBranch(
     alloc: std.mem.Allocator,
     parent: *WalVerifiedReplay,
     branch_gen: u32,
+    host_op_id: [32]u8,
     call_id: []const u8,
 ) !void {
-    if (call_id.len == 0) return;
+    if (call_id.len == 0 and isZeroHostOpId(host_op_id)) return;
     var kept_meta: std.ArrayList(PendingDispatchMeta) = .empty;
     errdefer {
         for (kept_meta.items) |m| alloc.free(m.call_id);
@@ -1759,7 +2125,7 @@ fn removeParentUnknownCallForBranch(
 
     var removed_any = false;
     for (parent.unknown_meta) |m| {
-        if (m.branch_generation == branch_gen and std.mem.eql(u8, m.call_id, call_id)) {
+        if (dispatchIdentityMatches(m.branch_generation, m.call_id, m.host_op_id, branch_gen, call_id, host_op_id)) {
             removed_any = true;
             alloc.free(m.call_id);
         } else {
@@ -1805,7 +2171,24 @@ fn replaySessionTreeVerifiedImpl(
     opts: WalAuditOptions,
 ) !SessionTreeVerifiedReplay {
     const sessions_dir = std.fs.path.dirname(self.path) orelse ".";
-    return replaySessionTreeVerifiedDepth(self, io, alloc, blobs_opt, opts, sessions_dir, 0, &.{});
+    var root_inode_buf: [1]u64 = undefined;
+    var initial_inodes: []const u64 = &.{};
+    if (std.Io.Dir.cwd().statFile(io, self.path, .{ .follow_symlinks = false })) |st| {
+        if (st.kind == .file) {
+            root_inode_buf[0] = @intCast(st.inode);
+            initial_inodes = &root_inode_buf;
+        }
+    } else |_| {}
+    return replaySessionTreeVerifiedDepth(
+        self,
+        io,
+        alloc,
+        blobs_opt,
+        opts,
+        opts.repair_torn_tail,
+        sessions_dir,
+        initial_inodes,
+    );
 }
 
 fn replaySessionTreeVerifiedDepth(
@@ -1814,12 +2197,41 @@ fn replaySessionTreeVerifiedDepth(
     alloc: std.mem.Allocator,
     blobs_opt: ?*const BlobStore,
     opts: WalAuditOptions,
+    repair_descendants: bool,
     sessions_dir: []const u8,
+    visited_inodes: []const u64,
+) !SessionTreeVerifiedReplay {
+    const parent = try replayVerifiedImpl(self, io, alloc, opts, null);
+    return replaySessionTreeFromParent(
+        self.path,
+        parent,
+        io,
+        alloc,
+        blobs_opt,
+        repair_descendants,
+        sessions_dir,
+        null,
+        0,
+        &.{},
+        visited_inodes,
+    );
+}
+
+fn replaySessionTreeFromParent(
+    wal_path: []const u8,
+    parent_in: WalVerifiedReplay,
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    blobs_opt: ?*const BlobStore,
+    repair_descendants: bool,
+    sessions_dir: []const u8,
+    expected_parent_id_arg: ?[]const u8,
     depth: usize,
     visited_ids: []const []const u8,
-) !SessionTreeVerifiedReplay {
+    visited_inodes: []const u64,
+) anyerror!SessionTreeVerifiedReplay {
     const max_tree_depth: usize = 16;
-    var parent = try self.replayVerified(io, alloc, opts);
+    var parent = parent_in;
     errdefer parent.deinit(alloc);
 
     if (parent.health == .halted_corrupt) {
@@ -1828,6 +2240,10 @@ fn replaySessionTreeVerifiedDepth(
             .children = try alloc.alloc(ChildWalRecoveryReport, 0),
         };
     }
+
+    const meta_sid = extractSessionIdFromRecords(alloc, parent.records);
+    defer if (meta_sid) |ms| alloc.free(ms);
+    const self_session_id: ?[]const u8 = expected_parent_id_arg orelse meta_sid orelse deriveSessionIdFromWalPath(wal_path);
 
     const default_blob_dir = try std.fs.path.join(alloc, &.{ sessions_dir, "blobs" });
     defer alloc.free(default_blob_dir);
@@ -1863,7 +2279,9 @@ fn replaySessionTreeVerifiedDepth(
 
                 var existing_idx: ?usize = null;
                 for (tracked.items, 0..) |t, idx| {
-                    if (t.parent_branch_generation == rec.branch_generation and std.mem.eql(u8, t.call_id, rec.call_id) and std.mem.eql(u8, t.child_id, cid)) {
+                    if (dispatchIdentityMatches(t.parent_branch_generation, t.call_id, t.host_op_id, rec.branch_generation, rec.call_id, rec.host_op_id) and
+                        std.mem.eql(u8, t.child_id, cid))
+                    {
                         existing_idx = idx;
                         break;
                     }
@@ -1876,6 +2294,7 @@ fn replaySessionTreeVerifiedDepth(
                     try tracked.append(alloc, .{
                         .child_id = cid_d,
                         .call_id = call_d,
+                        .host_op_id = rec.host_op_id,
                         .parent_branch_generation = rec.branch_generation,
                         .parent_turn_id = rec.turn_id,
                         .parent_step_idx = rec.step_idx,
@@ -1886,6 +2305,7 @@ fn replaySessionTreeVerifiedDepth(
                 t.parent_branch_generation = rec.branch_generation;
                 t.parent_turn_id = rec.turn_id;
                 t.parent_step_idx = rec.step_idx;
+                if (!isZeroHostOpId(rec.host_op_id)) t.host_op_id = rec.host_op_id;
                 if (obj.get("host_op_id")) |hv| if (hv == .string) copyHostOpIdHex(&t.host_op_id, hv.string);
                 if (obj.get("role")) |rv| if (rv == .string) try replaceOptionalDup(alloc, &t.role, rv.string);
                 if (obj.get("config_ref")) |crv| {
@@ -1896,11 +2316,14 @@ fn replaySessionTreeVerifiedDepth(
                 const cid = if (obj.get("child_id")) |v| if (v == .string and v.string.len > 0) v.string else continue else continue;
                 var match_idx: ?usize = null;
                 for (tracked.items, 0..) |t, idx| {
-                    if (t.parent_branch_generation == rec.branch_generation and
-                        ((rec.call_id.len > 0 and std.mem.eql(u8, t.call_id, rec.call_id)) or std.mem.eql(u8, t.child_id, cid)))
-                    {
-                        match_idx = idx;
-                        break;
+                    if (t.parent_branch_generation == rec.branch_generation) {
+                        const op_match = !isZeroHostOpId(t.host_op_id) and !isZeroHostOpId(rec.host_op_id) and std.mem.eql(u8, &t.host_op_id, &rec.host_op_id);
+                        const call_match = rec.call_id.len > 0 and std.mem.eql(u8, t.call_id, rec.call_id) and (isZeroHostOpId(t.host_op_id) or isZeroHostOpId(rec.host_op_id));
+                        const cid_match = std.mem.eql(u8, t.child_id, cid) and (isZeroHostOpId(t.host_op_id) or isZeroHostOpId(rec.host_op_id));
+                        if (op_match or call_match or cid_match) {
+                            match_idx = idx;
+                            break;
+                        }
                     }
                 }
                 const entry_idx: usize = match_idx orelse blk: {
@@ -1911,6 +2334,7 @@ fn replaySessionTreeVerifiedDepth(
                     try tracked.append(alloc, .{
                         .child_id = cid_d,
                         .call_id = call_d,
+                        .host_op_id = rec.host_op_id,
                         .parent_branch_generation = rec.branch_generation,
                         .parent_turn_id = rec.turn_id,
                         .parent_step_idx = rec.step_idx,
@@ -1919,6 +2343,7 @@ fn replaySessionTreeVerifiedDepth(
                 };
                 const t = &tracked.items[entry_idx];
                 t.parent_has_spawned = true;
+                if (!isZeroHostOpId(rec.host_op_id)) t.host_op_id = rec.host_op_id;
                 if (obj.get("host_op_id")) |hv| if (hv == .string) copyHostOpIdHex(&t.host_op_id, hv.string);
                 if (obj.get("role")) |rv| if (rv == .string) try replaceOptionalDup(alloc, &t.role, rv.string);
             },
@@ -1931,15 +2356,15 @@ fn replaySessionTreeVerifiedDepth(
                                 if (t.parent_branch_generation == rec.branch_generation and std.mem.eql(u8, t.child_id, waited_cid)) {
                                     const wc_cid = try alloc.dupe(u8, rec.call_id);
                                     errdefer alloc.free(wc_cid);
-                                    try t.wait_calls.append(alloc, .{ .call_id = wc_cid });
+                                    try t.wait_calls.append(alloc, .{ .call_id = wc_cid, .host_op_id = rec.host_op_id });
                                 }
                             }
                         }
                     };
                 };
-                if (rec.call_id.len == 0) continue;
+                if (rec.call_id.len == 0 and isZeroHostOpId(rec.host_op_id)) continue;
                 for (tracked.items) |*t| {
-                    if (t.parent_branch_generation == rec.branch_generation and std.mem.eql(u8, t.call_id, rec.call_id)) {
+                    if (dispatchIdentityMatches(t.parent_branch_generation, t.call_id, t.host_op_id, rec.branch_generation, rec.call_id, rec.host_op_id)) {
                         const is_bg_receipt = if (obj.get("background_receipt")) |bv| (bv == .bool and bv.bool) else false;
                         if (is_bg_receipt) {
                             t.parent_is_background_receipt = true;
@@ -1953,21 +2378,22 @@ fn replaySessionTreeVerifiedDepth(
             .subagent_report => {
                 const cid_opt = if (obj.get("child_id")) |v| if (v == .string and v.string.len > 0) v.string else null else null;
                 for (tracked.items) |*t| {
-                    const call_match = rec.call_id.len > 0 and std.mem.eql(u8, t.call_id, rec.call_id);
+                    const op_match = !isZeroHostOpId(t.host_op_id) and !isZeroHostOpId(rec.host_op_id) and std.mem.eql(u8, &t.host_op_id, &rec.host_op_id);
+                    const call_match = rec.call_id.len > 0 and std.mem.eql(u8, t.call_id, rec.call_id) and (isZeroHostOpId(t.host_op_id) or isZeroHostOpId(rec.host_op_id));
                     const cid_match = if (cid_opt) |c| std.mem.eql(u8, t.child_id, c) else false;
-                    if (t.parent_branch_generation == rec.branch_generation and (call_match or cid_match)) {
+                    if (t.parent_branch_generation == rec.branch_generation and (op_match or call_match or cid_match)) {
                         t.parent_has_subagent_report = true;
                         const cgen: u32 = if (obj.get("child_generation")) |gv| if (gv == .integer and gv.integer >= 0) @intCast(gv.integer) else 0 else 0;
                         const ctid: u64 = if (obj.get("child_turn_id")) |tv| if (tv == .integer and tv.integer >= 0) @intCast(tv.integer) else 0 else 0;
-                        if (call_match and !t.parent_is_background_receipt) {
+                        if ((op_match or call_match) and !t.parent_is_background_receipt) {
                             t.parent_has_fg_report = true;
                             try t.consumed_turns.append(alloc, .{
                                 .child_generation = cgen,
                                 .child_turn_id = ctid,
                             });
-                        } else if (rec.call_id.len > 0) {
+                        } else if (rec.call_id.len > 0 or !isZeroHostOpId(rec.host_op_id)) {
                             for (t.wait_calls.items) |*wc| {
-                                if (!wc.paired and wc.call_id.len > 0 and std.mem.eql(u8, wc.call_id, rec.call_id)) {
+                                if (!wc.paired and dispatchIdentityMatches(0, wc.call_id, wc.host_op_id, 0, rec.call_id, rec.host_op_id)) {
                                     wc.paired = true;
                                     try t.consumed_turns.append(alloc, .{
                                         .child_generation = cgen,
@@ -1992,37 +2418,146 @@ fn replaySessionTreeVerifiedDepth(
     }
 
     for (tracked.items) |*tc| {
+        if (!isSafeChildId(tc.child_id)) {
+            if (repair_descendants) return error.UnsafeChildWalPath;
+            try reports.append(alloc, .{
+                .child_id = try alloc.dupe(u8, tc.child_id),
+                .child_wal_path = &.{},
+                .call_id = try alloc.dupe(u8, tc.call_id),
+                .host_op_id = tc.host_op_id,
+                .parent_branch_generation = tc.parent_branch_generation,
+                .parent_turn_id = tc.parent_turn_id,
+                .parent_step_idx = tc.parent_step_idx,
+                .parent_has_spawned = tc.parent_has_spawned,
+                .parent_has_committed = tc.parent_has_committed,
+                .parent_is_background_receipt = tc.parent_is_background_receipt,
+                .parent_has_subagent_report = tc.parent_has_subagent_report,
+                .child_status = .needs_reconciliation,
+                .child_wal_health = .halted_corrupt,
+                .parent_wait_consumed = (tc.unpairedWaitCount() >= 1),
+            });
+            continue;
+        }
+
         const child_wal_path = try formatChildWalPath(alloc, sessions_dir, tc.child_id);
         errdefer alloc.free(child_wal_path);
 
         var visited_seen = false;
+        if (self_session_id) |ssid| {
+            if (std.mem.eql(u8, ssid, tc.child_id)) visited_seen = true;
+        }
         for (visited_ids) |vid| {
             if (std.mem.eql(u8, vid, tc.child_id)) {
                 visited_seen = true;
                 break;
             }
         }
-        var c_tree: SessionTreeVerifiedReplay = if (depth + 1 < max_tree_depth and !visited_seen) blk: {
+
+        const path_state = try validateChildWalPathConfinement(io, alloc, sessions_dir, tc.child_id, child_wal_path, visited_inodes);
+        const unsafe_or_cycle = visited_seen or (path_state == .unsafe);
+
+        // Initial descendant discovery is ALWAYS read-only and NEVER inherits `root_session_only` or `repair_torn_tail`.
+        var c_self: WalVerifiedReplay = if (unsafe_or_cycle)
+            emptyVerifiedReplay(.halted_corrupt)
+        else if (path_state == .missing)
+            emptyVerifiedReplay(.healthy)
+        else
+            try replayVerifiedImpl(&WalReader.init(child_wal_path), io, alloc, .{ .repair_torn_tail = false }, null);
+        var c_self_owned = true;
+        errdefer if (c_self_owned) c_self.deinit(alloc);
+
+        // BUG-03: Repair a verified torn descendant under its own `<child>.wal.lock` BEFORE recursing into its children,
+        // and release the child lock immediately before moving on.
+        if (repair_descendants and !unsafe_or_cycle and c_self.health == .torn_tail) {
+            const lineage_exp: ChildLineageExpectation = .{
+                .child_id = tc.child_id,
+                .expected_parent_id = self_session_id,
+                .expected_host_op_id = tc.host_op_id,
+            };
+            if (!validateChildWalLineage(alloc, c_self.records, lineage_exp)) {
+                return error.InvalidChildLineage;
+            }
+
+            const lock_path = try alloc.print("{s}.lock", .{child_wal_path});
+            defer alloc.free(lock_path);
+            if (std.Io.Dir.cwd().statFile(io, lock_path, .{ .follow_symlinks = false })) |lst| {
+                if (lst.kind != .file) return error.UnsafeChildWalPath;
+            } else |err| switch (err) {
+                error.FileNotFound => {},
+                else => return err,
+            }
+
+            var fg = try FlockGuard.acquire(io, lock_path);
+            var fg_held = true;
+            errdefer if (fg_held) fg.release();
+
+            const locked_state = try validateChildWalPathConfinement(io, alloc, sessions_dir, tc.child_id, child_wal_path, visited_inodes);
+            if (locked_state == .unsafe) return error.UnsafeChildWalPath;
+
+            if (locked_state == .missing) {
+                fg.release();
+                fg_held = false;
+                c_self.deinit(alloc);
+                c_self = emptyVerifiedReplay(.healthy);
+            } else {
+                const c_locked = try replayVerifiedImpl(
+                    &WalReader.init(child_wal_path),
+                    io,
+                    alloc,
+                    .{ .repair_torn_tail = true },
+                    lineage_exp,
+                );
+                fg.release();
+                fg_held = false;
+                c_self.deinit(alloc);
+                c_self = c_locked;
+            }
+        }
+
+        var child_inode_opt: ?u64 = null;
+        if (!unsafe_or_cycle and c_self.health != .halted_corrupt) {
+            if (std.Io.Dir.cwd().statFile(io, child_wal_path, .{ .follow_symlinks = false })) |cst| {
+                if (cst.kind == .file) child_inode_opt = @intCast(cst.inode);
+            } else |_| {}
+        }
+
+        var c_tree: SessionTreeVerifiedReplay = if (!unsafe_or_cycle and c_self.health != .halted_corrupt and c_self.records.len > 0 and depth + 1 < max_tree_depth) blk: {
             const next_visited = try alloc.alloc([]const u8, visited_ids.len + 1);
             defer alloc.free(next_visited);
             @memcpy(next_visited[0..visited_ids.len], visited_ids);
             next_visited[visited_ids.len] = tc.child_id;
-            const cr_reader = WalReader.init(child_wal_path);
-            break :blk try replaySessionTreeVerifiedDepth(
-                &cr_reader,
+
+            const next_inodes = if (child_inode_opt) |cin| blk_in: {
+                const buf = try alloc.alloc(u64, visited_inodes.len + 1);
+                @memcpy(buf[0..visited_inodes.len], visited_inodes);
+                buf[visited_inodes.len] = cin;
+                break :blk_in buf;
+            } else try alloc.dupe(u64, visited_inodes);
+            defer alloc.free(next_inodes);
+
+            c_self_owned = false;
+            break :blk try replaySessionTreeFromParent(
+                child_wal_path,
+                c_self,
                 io,
                 alloc,
                 active_blobs,
-                .{ .repair_torn_tail = false },
+                repair_descendants,
                 sessions_dir,
+                tc.child_id,
                 depth + 1,
                 next_visited,
+                next_inodes,
             );
-        } else .{
-            .parent = try WalReader.init(child_wal_path).replayVerified(io, alloc, .{ .repair_torn_tail = false }),
-            .children = try alloc.alloc(ChildWalRecoveryReport, 0),
+        } else blk: {
+            c_self_owned = false;
+            break :blk .{
+                .parent = c_self,
+                .children = try alloc.alloc(ChildWalRecoveryReport, 0),
+            };
         };
         defer c_tree.deinit(alloc);
+
         const c_replay = c_tree.parent;
 
         var rep: ChildWalRecoveryReport = .{
@@ -2040,6 +2575,7 @@ fn replaySessionTreeVerifiedDepth(
             .role = if (tc.role.len > 0) try alloc.dupe(u8, tc.role) else &.{},
             .isolation = if (tc.isolation.len > 0) try alloc.dupe(u8, tc.isolation) else &.{},
             .child_cwd = if (tc.child_cwd.len > 0) try alloc.dupe(u8, tc.child_cwd) else &.{},
+            .child_wal_health = c_replay.health,
             .child_generation = c_replay.summary.branch_generation,
             .child_turn_id = c_replay.summary.last_turn_id,
         };
@@ -2172,7 +2708,7 @@ fn replaySessionTreeVerifiedDepth(
         if (!tc.parent_has_committed and !tc.parent_is_background_receipt and (!has_turn_accepted or c_replay.records.len == 0)) {
             rep.child_status = .not_started;
             rep.needs_parent_not_started_backfill = true;
-            try removeParentUnknownCallForBranch(alloc, &parent, tc.parent_branch_generation, tc.call_id);
+            try removeParentUnknownCallForBranch(alloc, &parent, tc.parent_branch_generation, tc.host_op_id, tc.call_id);
         } else if (c_replay.summary.unknown_calls.len > 0) {
             // Crash 2 (unclosed mutating/bash/external tool): outcome_unknown + needs_reconciliation + shared workspace write fence.
             rep.child_status = .needs_reconciliation;
@@ -2200,6 +2736,7 @@ fn replaySessionTreeVerifiedDepth(
                     .turn_id = m.turn_id,
                     .step_idx = m.step_idx,
                     .call_id = try alloc.dupe(u8, m.call_id),
+                    .host_op_id = m.host_op_id,
                 };
                 copied_m += 1;
             }
@@ -2208,7 +2745,7 @@ fn replaySessionTreeVerifiedDepth(
 
             if (!tc.parent_has_committed and !tc.parent_is_background_receipt) {
                 rep.needs_parent_commit_backfill = true;
-                try removeParentUnknownCallForBranch(alloc, &parent, tc.parent_branch_generation, tc.call_id);
+                try removeParentUnknownCallForBranch(alloc, &parent, tc.parent_branch_generation, tc.host_op_id, tc.call_id);
             }
         } else if (last_turn_end_idx) |te_idx| {
             // Crash 3: Child already wrote C3 turn_end with SHA-256 verified report.
@@ -2227,7 +2764,7 @@ fn replaySessionTreeVerifiedDepth(
                     (tc.parent_is_background_receipt and !tc.parent_has_subagent_report))
                 {
                     rep.needs_parent_commit_backfill = true;
-                    try removeParentUnknownCallForBranch(alloc, &parent, tc.parent_branch_generation, tc.call_id);
+                    try removeParentUnknownCallForBranch(alloc, &parent, tc.parent_branch_generation, tc.host_op_id, tc.call_id);
                 }
             }
         } else if (has_turn_accepted) {
@@ -2236,13 +2773,13 @@ fn replaySessionTreeVerifiedDepth(
             rep.needs_child_interrupted_turn_end = true;
             if (!tc.parent_has_committed and !tc.parent_is_background_receipt) {
                 rep.needs_parent_commit_backfill = true;
-                try removeParentUnknownCallForBranch(alloc, &parent, tc.parent_branch_generation, tc.call_id);
+                try removeParentUnknownCallForBranch(alloc, &parent, tc.parent_branch_generation, tc.host_op_id, tc.call_id);
             }
         } else {
             rep.child_status = .not_started;
             if (!tc.parent_has_committed and !tc.parent_is_background_receipt) {
                 rep.needs_parent_not_started_backfill = true;
-                try removeParentUnknownCallForBranch(alloc, &parent, tc.parent_branch_generation, tc.call_id);
+                try removeParentUnknownCallForBranch(alloc, &parent, tc.parent_branch_generation, tc.host_op_id, tc.call_id);
             }
         }
 
@@ -2305,7 +2842,7 @@ const sessions_index_schema_ver: u32 = 1;
 var wal_read_counter: std.atomic.Value(usize) = .init(0);
 
 fn readWalFileAlloc(io: std.Io, alloc: std.mem.Allocator, path: []const u8) ![]u8 {
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(128 * 1024 * 1024));
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(BlobStore.max_wal_scan_bytes +| 1));
     _ = wal_read_counter.fetchAdd(1, .monotonic);
     return bytes;
 }
@@ -2833,10 +3370,23 @@ fn parseAndVerifyLine(alloc: std.mem.Allocator, line: []const u8) !WalRecord {
     const call_id = try alloc.dupe(u8, call_id_src);
     errdefer alloc.free(call_id);
 
-    const payload_json = if (obj.get("payload")) |pv|
-        try std.json.Stringify.valueAlloc(alloc, pv, .{})
-    else
-        try alloc.dupe(u8, "{}");
+    var host_op_id: [32]u8 = @splat('0');
+    if (obj.get("host_op_id")) |hv| {
+        if (hv == .string) {
+            _ = copyHostOpIdLower(&host_op_id, hv.string);
+        }
+    }
+
+    const payload_json = if (obj.get("payload")) |pv| blk: {
+        if (isZeroHostOpId(host_op_id) and pv == .object) {
+            if (pv.object.get("host_op_id")) |phv| {
+                if (phv == .string) {
+                    _ = copyHostOpIdLower(&host_op_id, phv.string);
+                }
+            }
+        }
+        break :blk try std.json.Stringify.valueAlloc(alloc, pv, .{});
+    } else try alloc.dupe(u8, "{}");
 
     return .{
         .schema_ver = schema_ver,
@@ -2847,6 +3397,7 @@ fn parseAndVerifyLine(alloc: std.mem.Allocator, line: []const u8) !WalRecord {
         .step_idx = step_idx,
         .attempt_id = attempt_id,
         .call_id = call_id,
+        .host_op_id = host_op_id,
         .payload_json = payload_json,
     };
 }
@@ -3793,4 +4344,375 @@ test "v2 WAL record kinds preserve v1 compatibility, PayloadRef SHA-256, and sub
     // Digest tampering must fail with BlobDigestMismatch
     parsed_ref.sha256[0] ^= 0xff;
     try std.testing.expectError(error.BlobDigestMismatch, readPayloadFromRef(io, gpa, &bs, &parsed_ref));
+}
+
+test "BUG-03: safe locked torn child WAL tail repair, lock contention, lineage/alias refusal, and depth-limit" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const sdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "sessions" });
+    defer gpa.free(sdir);
+    try std.Io.Dir.cwd().createDirPath(io, sdir);
+    const sub_dir = try std.fs.path.join(gpa, &.{ sdir, "subagents" });
+    defer gpa.free(sub_dir);
+    try std.Io.Dir.cwd().createDirPath(io, sub_dir);
+
+    const pwal = try std.fs.path.join(gpa, &.{ sdir, "s_bug03_root.wal" });
+    defer gpa.free(pwal);
+    const cwal_torn = try formatChildWalPath(gpa, sdir, "child_torn");
+    defer gpa.free(cwal_torn);
+    const cwal_healthy = try formatChildWalPath(gpa, sdir, "child_healthy_locked");
+    defer gpa.free(cwal_healthy);
+    const gcwal_torn = try formatChildWalPath(gpa, sdir, "grandchild_torn");
+    defer gpa.free(gcwal_torn);
+
+    const op_torn = "11111111111111111111111111111111".*;
+    const op_healthy = "22222222222222222222222222222222".*;
+    const op_gc = "33333333333333333333333333333333".*;
+
+    // Grandchild (nested depth=2) with torn tail
+    var gc_valid_len: u64 = 0;
+    {
+        var gw = try WalWriter.openExclusive(io, gcwal_torn);
+        defer gw.deinit(io);
+        _ = try gw.appendBatchFsync(io, gpa, &.{
+            .{ .schema_ver = 2, .seq = 0, .kind = .session_meta, .payload_json = "{\"is_child\":true,\"host_op_id\":\"33333333333333333333333333333333\",\"lineage\":{\"session_id\":\"grandchild_torn\",\"parent_session_id\":\"child_torn\"}}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"gc\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_end, .turn_id = 1, .payload_json = "{\"status\":\"completed\"}" },
+        });
+        gc_valid_len = gw.offset;
+        try gw.file.writePositionalAll(io, "deadbeef|{\"partial_gc\":", gw.offset);
+    }
+
+    // Child 1 with torn tail AND spawning grandchild
+    var child_valid_len: u64 = 0;
+    {
+        var cw = try WalWriter.openExclusive(io, cwal_torn);
+        defer cw.deinit(io);
+        _ = try cw.appendBatchFsync(io, gpa, &.{
+            .{ .schema_ver = 2, .seq = 0, .kind = .session_meta, .payload_json = "{\"is_child\":true,\"host_op_id\":\"11111111111111111111111111111111\",\"lineage\":{\"session_id\":\"child_torn\",\"parent_session_id\":\"s_bug03_root\"}}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"c1\"}" },
+            .{
+                .schema_ver = 2,
+                .seq = 0,
+                .kind = .tool_dispatched,
+                .turn_id = 1,
+                .step_idx = 0,
+                .call_id = "call_gc",
+                .host_op_id = op_gc,
+                .payload_json = "{\"child_id\":\"grandchild_torn\",\"mode\":\"foreground\"}",
+            },
+            .{ .schema_ver = 2, .seq = 0, .kind = .subagent_spawned, .turn_id = 1, .step_idx = 0, .call_id = "call_gc", .host_op_id = op_gc, .payload_json = "{\"child_id\":\"grandchild_torn\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .tool_committed, .turn_id = 1, .step_idx = 0, .call_id = "call_gc", .host_op_id = op_gc, .payload_json = "{\"read_only\":false,\"name\":\"task\",\"is_error\":false,\"content\":\"ok\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .subagent_report, .turn_id = 1, .step_idx = 0, .call_id = "call_gc", .host_op_id = op_gc, .payload_json = "{\"child_id\":\"grandchild_torn\",\"child_generation\":0,\"child_turn_id\":1}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_end, .turn_id = 1, .payload_json = "{\"status\":\"completed\"}" },
+        });
+        child_valid_len = cw.offset;
+        try cw.file.writePositionalAll(io, "12345678|{\"partial_child\":", cw.offset);
+    }
+
+    // Child 2 healthy (will be locked during parent recovery to prove healthy children are NOT locked)
+    {
+        var hw = try WalWriter.openExclusive(io, cwal_healthy);
+        defer hw.deinit(io);
+        _ = try hw.appendBatchFsync(io, gpa, &.{
+            .{ .schema_ver = 2, .seq = 0, .kind = .session_meta, .payload_json = "{\"is_child\":true,\"host_op_id\":\"22222222222222222222222222222222\",\"lineage\":{\"session_id\":\"child_healthy_locked\",\"parent_session_id\":\"s_bug03_root\"}}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"healthy\"}" },
+        });
+    }
+
+    // Root WAL referencing both children + missing child (Crash-1)
+    {
+        var pw = try WalWriter.openExclusive(io, pwal);
+        defer pw.deinit(io);
+        _ = try pw.appendBatchFsync(io, gpa, &.{
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"root\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .tool_dispatched, .turn_id = 1, .step_idx = 0, .call_id = "c_torn", .host_op_id = op_torn, .payload_json = "{\"child_id\":\"child_torn\",\"mode\":\"foreground\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .subagent_spawned, .turn_id = 1, .step_idx = 0, .call_id = "c_torn", .host_op_id = op_torn, .payload_json = "{\"child_id\":\"child_torn\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .tool_dispatched, .turn_id = 1, .step_idx = 0, .call_id = "c_healthy", .host_op_id = op_healthy, .payload_json = "{\"child_id\":\"child_healthy_locked\",\"mode\":\"background\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .subagent_spawned, .turn_id = 1, .step_idx = 0, .call_id = "c_healthy", .host_op_id = op_healthy, .payload_json = "{\"child_id\":\"child_healthy_locked\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .tool_committed, .turn_id = 1, .step_idx = 0, .call_id = "c_healthy", .host_op_id = op_healthy, .payload_json = "{\"read_only\":false,\"name\":\"task\",\"background_receipt\":true,\"is_error\":false}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .tool_dispatched, .turn_id = 1, .step_idx = 0, .call_id = "c_missing", .payload_json = "{\"child_id\":\"child_missing_c1\",\"mode\":\"foreground\"}" },
+        });
+    }
+
+    // 1. Read-only inspection leaves both torn tails intact
+    {
+        var ro_tree = try WalReader.init(pwal).replaySessionTreeVerified(io, gpa, null, .{ .repair_torn_tail = false });
+        defer ro_tree.deinit(gpa);
+        try std.testing.expectEqual(WalHealth.torn_tail, ro_tree.children[0].child_wal_health);
+        try std.testing.expectEqual(WalHealth.torn_tail, ro_tree.children[0].nested_children[0].child_wal_health);
+        try std.testing.expect((try std.Io.Dir.cwd().statFile(io, cwal_torn, .{})).size > child_valid_len);
+        try std.testing.expect((try std.Io.Dir.cwd().statFile(io, gcwal_torn, .{})).size > gc_valid_len);
+    }
+
+    // 2. Contention: holding <child_torn>.wal.lock fails with SessionLocked and leaves child_torn untouched
+    const torn_lock_path = try gpa.print("{s}.lock", .{cwal_torn});
+    defer gpa.free(torn_lock_path);
+    const healthy_lock_path = try gpa.print("{s}.lock", .{cwal_healthy});
+    defer gpa.free(healthy_lock_path);
+
+    {
+        var fg_torn = try FlockGuard.acquire(io, torn_lock_path);
+        defer fg_torn.release();
+        try std.testing.expectError(
+            error.SessionLocked,
+            WalReader.init(pwal).replaySessionTreeVerified(io, gpa, null, .{ .repair_torn_tail = true, .root_session_only = true }),
+        );
+        try std.testing.expect((try std.Io.Dir.cwd().statFile(io, cwal_torn, .{})).size > child_valid_len);
+    }
+
+    // 3. After releasing torn child lock (while healthy child remains locked!), recovery succeeds,
+    //    repairs both torn child & torn grandchild, preserves Crash-1 missing child, and releases child locks.
+    {
+        var fg_healthy = try FlockGuard.acquire(io, healthy_lock_path);
+        defer fg_healthy.release();
+
+        var tree = try WalReader.init(pwal).replaySessionTreeVerified(io, gpa, null, .{ .repair_torn_tail = true, .root_session_only = true });
+        defer tree.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 3), tree.children.len);
+        try std.testing.expectEqual(WalHealth.recovered_torn_tail, tree.children[0].child_wal_health);
+        try std.testing.expectEqual(WalHealth.recovered_torn_tail, tree.children[0].nested_children[0].child_wal_health);
+        try std.testing.expectEqual(ChildRecoveryStatus.completed, tree.children[0].child_status);
+        try std.testing.expectEqual(ChildRecoveryStatus.not_started, tree.children[2].child_status);
+        try std.testing.expectEqual(child_valid_len, (try std.Io.Dir.cwd().statFile(io, cwal_torn, .{})).size);
+        try std.testing.expectEqual(gc_valid_len, (try std.Io.Dir.cwd().statFile(io, gcwal_torn, .{})).size);
+
+        // Child locks were released immediately after repair
+        var reacquire = try FlockGuard.acquire(io, torn_lock_path);
+        reacquire.release();
+    }
+
+    // 4. Repeated resume sees healthy WALs
+    {
+        var tree2 = try WalReader.init(pwal).replaySessionTreeVerified(io, gpa, null, .{ .repair_torn_tail = true, .root_session_only = true });
+        defer tree2.deinit(gpa);
+        try std.testing.expectEqual(WalHealth.healthy, tree2.children[0].child_wal_health);
+        try std.testing.expectEqual(WalHealth.healthy, tree2.children[0].nested_children[0].child_wal_health);
+    }
+
+    // 5. Reject symlink alias and wrong-lineage torn child before any truncation
+    const pwal_bad = try std.fs.path.join(gpa, &.{ sdir, "s_bug03_bad.wal" });
+    defer gpa.free(pwal_bad);
+    const outside_wal = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "outside_torn.wal" });
+    defer gpa.free(outside_wal);
+    var outside_len: u64 = 0;
+    {
+        var ow = try WalWriter.openExclusive(io, outside_wal);
+        defer ow.deinit(io);
+        _ = try ow.appendBatchFsync(io, gpa, &.{
+            .{ .schema_ver = 2, .seq = 0, .kind = .session_meta, .payload_json = "{\"is_child\":true,\"lineage\":{\"session_id\":\"alias_child\",\"parent_session_id\":\"s_bug03_bad\"}}" },
+        });
+        try ow.file.writePositionalAll(io, "99999999|{\"partial\":", ow.offset);
+        outside_len = (try std.Io.Dir.cwd().statFile(io, outside_wal, .{})).size;
+    }
+    const cwal_alias = try formatChildWalPath(gpa, sdir, "alias_child");
+    defer gpa.free(cwal_alias);
+    const outside_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, outside_wal, gpa);
+    defer gpa.free(outside_abs);
+    var sub_d = try std.Io.Dir.cwd().openDir(io, sub_dir, .{});
+    defer sub_d.close(io);
+    try sub_d.symLink(io, outside_abs, "alias_child.wal", .{});
+
+    {
+        var bw = try WalWriter.openExclusive(io, pwal_bad);
+        defer bw.deinit(io);
+        _ = try bw.appendBatchFsync(io, gpa, &.{
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"bad\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .tool_dispatched, .turn_id = 1, .step_idx = 0, .call_id = "c_al", .payload_json = "{\"child_id\":\"alias_child\",\"mode\":\"foreground\"}" },
+        });
+    }
+    // Symlink target must remain untouched
+    {
+        var ro_bad = try WalReader.init(pwal_bad).replaySessionTreeVerified(io, gpa, null, .{ .repair_torn_tail = false });
+        defer ro_bad.deinit(gpa);
+        try std.testing.expectEqual(ChildRecoveryStatus.needs_reconciliation, ro_bad.children[0].child_status);
+        try std.testing.expectEqual(outside_len, (try std.Io.Dir.cwd().statFile(io, outside_wal, .{})).size);
+    }
+
+    // Wrong parent lineage must refuse repair
+    const pwal_lin = try std.fs.path.join(gpa, &.{ sdir, "s_bug03_lin.wal" });
+    defer gpa.free(pwal_lin);
+    const cwal_wrong_lin = try formatChildWalPath(gpa, sdir, "wrong_lin");
+    defer gpa.free(cwal_wrong_lin);
+    var wrong_lin_len: u64 = 0;
+    {
+        var cw = try WalWriter.openExclusive(io, cwal_wrong_lin);
+        defer cw.deinit(io);
+        _ = try cw.appendBatchFsync(io, gpa, &.{
+            .{ .schema_ver = 2, .seq = 0, .kind = .session_meta, .payload_json = "{\"is_child\":true,\"lineage\":{\"session_id\":\"wrong_lin\",\"parent_session_id\":\"other_parent\"}}" },
+        });
+        try cw.file.writePositionalAll(io, "11111111|{\"partial\":", cw.offset);
+        wrong_lin_len = (try std.Io.Dir.cwd().statFile(io, cwal_wrong_lin, .{})).size;
+    }
+    {
+        var lw = try WalWriter.openExclusive(io, pwal_lin);
+        defer lw.deinit(io);
+        _ = try lw.appendBatchFsync(io, gpa, &.{
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"lin\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .tool_dispatched, .turn_id = 1, .step_idx = 0, .call_id = "c_wl", .payload_json = "{\"child_id\":\"wrong_lin\",\"mode\":\"foreground\"}" },
+        });
+    }
+    try std.testing.expectError(
+        error.InvalidChildLineage,
+        WalReader.init(pwal_lin).replaySessionTreeVerified(io, gpa, null, .{ .repair_torn_tail = true }),
+    );
+    try std.testing.expectEqual(wrong_lin_len, (try std.Io.Dir.cwd().statFile(io, cwal_wrong_lin, .{})).size);
+}
+
+test "BUG-04: exact N-1, N, N+1 boundaries for 64 MiB BlobStore and 128 MiB WAL reads" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const bdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "blobs" });
+    defer gpa.free(bdir);
+    try std.Io.Dir.cwd().createDirPath(io, bdir);
+    var bdir_handle = try std.Io.Dir.cwd().openDir(io, bdir, .{});
+    defer bdir_handle.close(io);
+
+    const chunk = try gpa.alloc(u8, 1024 * 1024);
+    defer gpa.free(chunk);
+    @memset(chunk, 'B');
+
+    const writeSizedFile = struct {
+        fn run(io_arg: std.Io, dir: std.Io.Dir, name: []const u8, total: usize, fill: []const u8) !void {
+            var f = try dir.createFile(io_arg, name, .{ .truncate = true });
+            defer f.close(io_arg);
+            var off: usize = 0;
+            while (off < total) {
+                const n = @min(fill.len, total - off);
+                try f.writePositionalAll(io_arg, fill[0..n], off);
+                off += n;
+            }
+        }
+    }.run;
+
+    const bs = BlobStore.init(bdir);
+    const blob_max = BlobStore.max_immutable_blob_bytes;
+    try writeSizedFile(io, bdir_handle, "blob_1.dat", blob_max - 1, chunk);
+    try writeSizedFile(io, bdir_handle, "blob_2.dat", blob_max, chunk);
+    try writeSizedFile(io, bdir_handle, "blob_3.dat", blob_max + 1, chunk);
+
+    {
+        const b1 = try bs.readImmutable(io, gpa, 1);
+        defer gpa.free(b1);
+        try std.testing.expectEqual(blob_max - 1, b1.len);
+    }
+    {
+        const b2 = try bs.readImmutable(io, gpa, 2);
+        defer gpa.free(b2);
+        try std.testing.expectEqual(blob_max, b2.len);
+    }
+    try std.testing.expectError(error.StreamTooLong, bs.readImmutable(io, gpa, 3));
+
+    const wal_max = BlobStore.max_wal_scan_bytes;
+    const w1_path = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "wal_minus1.wal" });
+    defer gpa.free(w1_path);
+    const w2_path = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "wal_exact.wal" });
+    defer gpa.free(w2_path);
+    const w3_path = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "wal_plus1.wal" });
+    defer gpa.free(w3_path);
+
+    var root_dir = try std.Io.Dir.cwd().openDir(io, ".", .{});
+    defer root_dir.close(io);
+    try writeSizedFile(io, root_dir, w1_path, wal_max - 1, chunk);
+    try writeSizedFile(io, root_dir, w2_path, wal_max, chunk);
+    try writeSizedFile(io, root_dir, w3_path, wal_max + 1, chunk);
+
+    {
+        const r1 = try readWalFileAlloc(io, gpa, w1_path);
+        defer gpa.free(r1);
+        try std.testing.expectEqual(wal_max - 1, r1.len);
+    }
+    {
+        const r2 = try readWalFileAlloc(io, gpa, w2_path);
+        defer gpa.free(r2);
+        try std.testing.expectEqual(wal_max, r2.len);
+    }
+    try std.testing.expectError(error.StreamTooLong, WalReader.init(w3_path).replayVerified(io, gpa, .{ .repair_torn_tail = false }));
+}
+
+test "D-2: durable host_op_id disambiguates reused call_ids and lossless JSON PayloadRef avoids slicing" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const wal_path = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "d2.wal" });
+    defer gpa.free(wal_path);
+    const bdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "blobs" });
+    defer gpa.free(bdir);
+
+    const op_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".*;
+    const op_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".*;
+    {
+        var w = try WalWriter.openExclusive(io, wal_path);
+        defer w.deinit(io);
+        _ = try w.appendBatchFsync(io, gpa, &.{
+            .{ .schema_ver = 2, .seq = 0, .kind = .turn_accepted, .turn_id = 1, .payload_json = "{\"prompt\":\"d2\"}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .tool_dispatched, .turn_id = 1, .step_idx = 0, .call_id = "dup_call", .host_op_id = op_a, .payload_json = "{}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .tool_dispatched, .turn_id = 1, .step_idx = 0, .call_id = "dup_call", .host_op_id = op_b, .payload_json = "{}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .tool_committed, .turn_id = 1, .step_idx = 0, .call_id = "dup_call", .host_op_id = op_a, .payload_json = "{\"read_only\":false,\"name\":\"write\"}" },
+        });
+    }
+
+    var rep = try WalReader.init(wal_path).replayVerified(io, gpa, .{ .repair_torn_tail = false });
+    defer rep.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 1), rep.unknown_meta.len);
+    try std.testing.expectEqualSlices(u8, &op_b, &rep.unknown_meta[0].host_op_id);
+    try std.testing.expectEqualStrings("dup_call", rep.unknown_meta[0].call_id);
+
+    var sum = try WalReader.init(wal_path).summarizeReplay(io, gpa);
+    defer sum.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 1), sum.unknown_calls.len);
+    try std.testing.expectEqualStrings("dup_call", sum.unknown_calls[0]);
+
+    // Unresolved batch with two reused call_ids keeps both in unknown_meta and rejects call-only ambiguity
+    const wal_ambig = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "d2_ambig.wal" });
+    defer gpa.free(wal_ambig);
+    {
+        var w = try WalWriter.openExclusive(io, wal_ambig);
+        defer w.deinit(io);
+        _ = try w.appendBatchFsync(io, gpa, &.{
+            .{ .schema_ver = 2, .seq = 0, .kind = .tool_dispatched, .turn_id = 1, .step_idx = 0, .call_id = "dup_call", .host_op_id = op_a, .payload_json = "{}" },
+            .{ .schema_ver = 2, .seq = 0, .kind = .tool_dispatched, .turn_id = 1, .step_idx = 0, .call_id = "dup_call", .host_op_id = op_b, .payload_json = "{}" },
+        });
+    }
+    var rep_ambig = try WalReader.init(wal_ambig).replayVerified(io, gpa, .{ .repair_torn_tail = false });
+    defer rep_ambig.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 2), rep_ambig.unknown_meta.len);
+    try std.testing.expectEqual(DispatchMatchResult.ambiguous, matchPendingDispatch(rep_ambig.unknown_meta, null, "dup_call"));
+    try std.testing.expectEqual(DispatchMatchResult{ .matched = 0 }, matchPendingDispatch(rep_ambig.unknown_meta, op_a, "dup_call"));
+    try std.testing.expectEqual(DispatchMatchResult{ .matched = 1 }, matchPendingDispatch(rep_ambig.unknown_meta, op_b, "dup_call"));
+
+    // Lossless JSON PayloadRef: 9,500-byte valid tool_calls_json stored in BlobStore (never sliced)
+    var bs = BlobStore.init(bdir);
+    var big_json_w: std.Io.Writer.Allocating = .init(gpa);
+    defer big_json_w.deinit();
+    try big_json_w.writer.writeAll("[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"write\",\"arguments\":\"");
+    var pad: usize = 0;
+    while (pad < 9500) : (pad += 1) try big_json_w.writer.writeByte('x');
+    try big_json_w.writer.writeAll("\"}}]");
+    const big_json = big_json_w.written();
+
+    try std.testing.expectError(error.BlobStoreUnavailable, storeJsonPayloadWithRef(io, gpa, null, big_json, default_inline_payload_cap));
+    try std.testing.expectError(error.InvalidJsonPayload, storeJsonPayloadWithRef(io, gpa, &bs, "{\"broken\":", default_inline_payload_cap));
+
+    var ref = try storeJsonPayloadWithRef(io, gpa, &bs, big_json, default_inline_payload_cap);
+    defer ref.deinit(gpa);
+    try std.testing.expect(ref.blob_id != null);
+    try std.testing.expect(!ref.truncated_inline);
+    try std.testing.expectEqual(@as(usize, 0), ref.inline_text.len);
+
+    const restored = try readJsonPayloadFromRef(io, gpa, &bs, &ref);
+    defer gpa.free(restored);
+    try std.testing.expectEqualStrings(big_json, restored);
+
+    ref.truncated_inline = true;
+    ref.blob_id = null;
+    try std.testing.expectError(error.PayloadTruncated, readPayloadExactFromRef(io, gpa, &bs, &ref));
 }
