@@ -3201,6 +3201,175 @@ test "find, grep, and todo tools work in-process skipping ignored dirs" {
     try std.testing.expectEqualStrings("[in_progress] step A", todo_sum);
 }
 
+fn jobTestCall(arena: std.mem.Allocator, jobs: *JobManager, registry: *Registry, name: []const u8, args: []const u8) !ToolResult {
+    var sched = Scheduler.init(arena, jobs.io, jobs, registry, null, null);
+    try sched.submitAtSlot(.{ .step_idx = 0, .tool_index = 0 }, .{
+        .call_id = "job_cancel_test",
+        .name = name,
+        .args_json = args,
+    });
+    return (try sched.joinAll())[0];
+}
+
+fn countJobPidfds(io: std.Io) !usize {
+    var dir = try std.Io.Dir.openDirAbsolute(io, "/proc/self/fd", .{ .iterate = true });
+    defer dir.close(io);
+    var it = dir.iterate();
+    var count: usize = 0;
+    while (try it.next(io)) |entry| {
+        var buf: [128]u8 = undefined;
+        const n = dir.readLink(io, entry.name, &buf) catch continue;
+        if (std.mem.eql(u8, buf[0..n], "anon_inode:[pidfd]")) count += 1;
+    }
+    return count;
+}
+
+fn waitForJobOutput(io: std.Io, job: *ManagedJob) !void {
+    const deadline = nowMonotonicMs(io) + 2000;
+    while (nowMonotonicMs(io) < deadline) {
+        job.mutex.lockUncancelable(io);
+        const ready = job.output.headSlice().len != 0;
+        job.mutex.unlock(io);
+        if (ready) return;
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+    return error.Timeout;
+}
+
+test "job cancellation: direct and nested commands stop promptly without affecting another job" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var reg = try Registry.init(gpa, false);
+    defer reg.deinit();
+    var jobs = JobManager.init(gpa, io);
+    defer jobs.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const l2 = arena.allocator();
+
+    const initial_fds = if (builtin.os.tag == .linux) try countJobPidfds(io) else 0;
+    const other = try jobTestCall(l2, &jobs, &reg, "bash", "{\"command\":\"sleep 10\",\"background\":true}");
+    try std.testing.expect(!other.is_error);
+    const commands = [_][]const u8{
+        "sleep 4",
+        "timeout 7 sleep 4",
+        "timeout 7 sh -c 'trap \"\" TERM; printf ready; exec sleep 4'",
+    };
+    for (commands, 2..) |command, id| {
+        if (id > 2 and builtin.os.tag != .linux) break;
+        const args = try std.json.Stringify.valueAlloc(l2, .{ .command = command, .background = true }, .{});
+        const start = try jobTestCall(l2, &jobs, &reg, "bash", args);
+        try std.testing.expect(!start.is_error);
+        const current = jobs.jobs.items[id - 1];
+        if (id == 4) try waitForJobOutput(io, current) else try io.sleep(.fromMilliseconds(150), .awake);
+        try std.testing.expect(current.running.load(.acquire));
+        const kill_args = try std.json.Stringify.valueAlloc(l2, .{ .action = "kill", .job_id = current.label }, .{});
+        const before = nowMonotonicMs(io);
+        const stop = try jobTestCall(l2, &jobs, &reg, "job", kill_args);
+        try std.testing.expect(nowMonotonicMs(io) - before < 1500);
+        try std.testing.expect(!stop.is_error);
+        try std.testing.expect(!current.running.load(.acquire));
+        try std.testing.expect(current.term_signal);
+        try std.testing.expect(jobs.jobs.items[0].running.load(.acquire));
+        try std.testing.expectEqual(@as(usize, 1), jobs.activeCount());
+        if (id == 4) try std.testing.expectEqualStrings("ready", current.output.headSlice());
+    }
+    try std.testing.expect(jobs.killJobById(1));
+    try std.testing.expect(!jobs.killJobById(1));
+    if (builtin.os.tag == .linux) try std.testing.expectEqual(initial_fds, try countJobPidfds(io));
+}
+
+test "job cancellation: a kill racing a nonzero exit reports only a confirmed signal" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var reg = try Registry.init(gpa, false);
+    defer reg.deinit();
+    var jobs = JobManager.init(gpa, io);
+    defer jobs.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    for ([_]u32{ 0, 5, 10, 15, 20, 25 }) |ms| {
+        const bg = try jobTestCall(arena.allocator(), &jobs, &reg, "bash",
+            \\{"command":"printf ready; sleep 0.015; exit 17","background":true}
+        );
+        try std.testing.expect(!bg.is_error);
+        const job = jobs.jobs.getLast();
+        try waitForJobOutput(io, job);
+        try io.sleep(.fromMilliseconds(ms), .awake);
+        const killed = jobs.killJobById(job.id_num);
+        joinJobOnce(io, job);
+        try std.testing.expectEqual(job.term_signal, killed);
+        if (!killed) try std.testing.expectEqual(@as(?u8, 17), job.exit_code);
+        try std.testing.expectEqualStrings("ready", job.output.headSlice());
+    }
+}
+
+test "job cancellation: natural nonzero exit and both streams survive a late kill" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var reg = try Registry.init(gpa, false);
+    defer reg.deinit();
+    var jobs = JobManager.init(gpa, io);
+    defer jobs.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const l2 = arena.allocator();
+    const bg = try jobTestCall(l2, &jobs, &reg, "bash",
+        \\{"command":"printf OUT; printf ERR >&2; exit 17","background":true}
+    );
+    try std.testing.expect(!bg.is_error);
+    const job = jobs.jobs.items[0];
+    joinJobOnce(io, job);
+    try std.testing.expect(!jobs.killJobById(1));
+    const stop = try jobTestCall(l2, &jobs, &reg, "job", "{\"action\":\"kill\",\"job_id\":\"job_1\"}");
+    try std.testing.expect(stop.is_error and std.mem.indexOf(u8, stop.content, "JOB_ALREADY_EXITED") != null);
+    try std.testing.expectEqual(@as(?u8, 17), job.exit_code);
+    try std.testing.expect(!job.term_signal);
+    try std.testing.expect(std.mem.indexOf(u8, job.output.headSlice(), "OUT") != null);
+    try std.testing.expect(std.mem.indexOf(u8, job.output.headSlice(), "ERR") != null);
+}
+
+test "job cancellation: never signal a reaped leader or block on a surviving pipe writer" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var reg = try Registry.init(gpa, false);
+    defer reg.deinit();
+    var jobs = JobManager.init(gpa, io);
+    defer jobs.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const l2 = arena.allocator();
+    const bg = try jobTestCall(l2, &jobs, &reg, "bash",
+        \\{"command":"(sleep 1.8; printf tail) & exit 0","background":true}
+    );
+    try std.testing.expect(!bg.is_error);
+    const job = jobs.jobs.items[0];
+    const before = nowMonotonicMs(io);
+    while (true) {
+        job.mutex.lockUncancelable(io);
+        const reaped = job.reaped;
+        job.mutex.unlock(io);
+        if (reaped) break;
+        if (nowMonotonicMs(io) - before > 1000) return error.Timeout;
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+    const stop = try jobTestCall(l2, &jobs, &reg, "job", "{\"action\":\"kill\",\"job_id\":\"job_1\"}");
+    try std.testing.expect(nowMonotonicMs(io) - before < 1200);
+    try std.testing.expect(stop.is_error and std.mem.indexOf(u8, stop.content, "JOB_CANCEL_PENDING") != null);
+    try std.testing.expect(job.running.load(.acquire));
+    const timed = try jobTestCall(l2, &jobs, &reg, "job",
+        \\{"action":"wait","job_id":"job_1","timeout_ms":50}
+    );
+    try std.testing.expect(nowMonotonicMs(io) - before < 1400);
+    try std.testing.expect(timed.is_error and std.mem.indexOf(u8, timed.content, "HARD_TIMEOUT") != null);
+    try std.testing.expect(std.mem.indexOf(u8, timed.content, "remains tracked") != null);
+    joinJobOnce(io, job);
+    try std.testing.expectEqualStrings("tail", job.output.headSlice());
+    try std.testing.expectEqual(@as(?u8, 0), job.exit_code);
+}
+
 test "completed job history limits only finished jobs and preserves readers across eviction" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
