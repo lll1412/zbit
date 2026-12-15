@@ -299,7 +299,16 @@ pub fn main(init: std.process.Init) !void {
     defer if (session_heap) {
         _ = heap.deinit();
     };
-    const code = try dispatchCommand(if (session_heap) heap.allocator() else gpa, io, init.environ_map, cmd);
+    const code = dispatchCommand(if (session_heap) heap.allocator() else gpa, io, init.environ_map, cmd) catch |err| switch (err) {
+        error.InvalidWorkspaceRoot => {
+            var ebuf: [256]u8 = undefined;
+            var stderr = std.Io.File.stderr().writer(io, &ebuf);
+            stderr.interface.writeAll("zbit: invalid workspace root (directory does not exist or cannot be canonicalized)\n") catch {};
+            stderr.interface.flush() catch {};
+            std.process.exit(serve_mod.ExitCode.cli_error);
+        },
+        else => return err,
+    };
     if (code != serve_mod.ExitCode.ok) {
         std.process.exit(code);
     }
@@ -1041,6 +1050,39 @@ fn writeResumeError(out: *std.Io.Writer, resume_id: []const u8, ambiguous: bool)
     out.flush() catch {};
 }
 
+fn buildSessionConfig(
+    ext: *const ext_mod.ExtManager,
+    env_map: *const std.process.Environ.Map,
+    canon_cwd: []const u8,
+    wal_path: []const u8,
+    sessions_dir: []const u8,
+    blob_dir: []const u8,
+    auto_remove_empty_wal: bool,
+    interactive_mode: bool,
+    max_steps_per_turn: u32,
+    max_budget_tokens: u64,
+) agent_mod.Config {
+    const max_out: u32 = if (ext.config.activeModelProfile()) |p| p.max_output_tokens else ext_mod.default_max_output_tokens;
+    return .{
+        .endpoint_url = ext.config.effectiveEndpoint(),
+        .api_key = ext.config.api_key,
+        .model = ext.config.model,
+        .wal_path = wal_path,
+        .sessions_dir = sessions_dir,
+        .auto_remove_empty_wal = auto_remove_empty_wal,
+        .blob_dir = blob_dir,
+        .cwd = canon_cwd,
+        .interactive_mode = interactive_mode,
+        .max_steps_per_turn = max_steps_per_turn,
+        .max_budget_tokens = max_budget_tokens,
+        .max_tokens_output = max_out,
+        .compaction_enabled = ext.config.compaction_enabled,
+        .reserve_tokens = ext.config.compaction_reserve_tokens,
+        .keep_recent_tokens = ext.config.compaction_keep_recent_tokens,
+        .host_env = env_map,
+    };
+}
+
 const provider_setup_hint = "No provider configured. Open zbit to set up a provider, or run `zbit provider add NAME --base-url URL --default`.\n";
 
 fn execHeadlessRun(
@@ -1135,24 +1177,18 @@ fn execHeadlessRun(
         if (!try canLockResumeWal(gpa, io, path)) return reportCorruptWal(io, null, path);
     }
 
-    const max_out: u32 = if (ext.config.activeModelProfile()) |p| p.max_output_tokens else ext_mod.default_max_output_tokens;
-    const session = try agent_mod.Session.create(&allocs, io, .{
-        .endpoint_url = ext.config.effectiveEndpoint(),
-        .api_key = ext.config.api_key,
-        .model = ext.config.model,
-        .wal_path = if (storage_opt) |s| s.wal_path else "",
-        .sessions_dir = if (storage_opt) |s| s.sessions_dir else "",
-        .auto_remove_empty_wal = (resume_path_opt != null),
-        .blob_dir = if (storage_opt) |s| s.blob_dir else "",
-        .interactive_mode = false,
-        .max_steps_per_turn = opts.max_turns,
-        .max_budget_tokens = opts.max_budget_tokens,
-        .max_tokens_output = max_out,
-        .compaction_enabled = ext.config.compaction_enabled,
-        .reserve_tokens = ext.config.compaction_reserve_tokens,
-        .keep_recent_tokens = ext.config.compaction_keep_recent_tokens,
-        .host_env = env_map,
-    }, &ext, &reg);
+    const session = try agent_mod.Session.create(&allocs, io, buildSessionConfig(
+        &ext,
+        env_map,
+        canon_cwd,
+        if (storage_opt) |s| s.wal_path else "",
+        if (storage_opt) |s| s.sessions_dir else "",
+        if (storage_opt) |s| s.blob_dir else "",
+        (resume_path_opt != null),
+        false,
+        opts.max_turns,
+        opts.max_budget_tokens,
+    ), &ext, &reg);
     defer session.deinit();
 
     if (resume_path_opt) |rpath| {
@@ -1303,8 +1339,13 @@ fn execSessionResume(
         return serve_mod.ExitCode.runtime_error;
     };
 
+    // Workspace authority for `session resume` comes strictly from the canonical invocation directory,
+    // never from `-d` session directory or WAL path.
+    const canon_cwd = try resolveCanonicalDirAlloc(gpa, io, ".");
+    defer gpa.free(canon_cwd);
+
     const allocs = mem_mod.Allocators.init(gpa);
-    var ext = try loadRuntimeExt(gpa, io, env_map, ".", .{});
+    var ext = try loadRuntimeExt(gpa, io, env_map, canon_cwd, .{});
     defer ext.deinit();
     var reg = try tools_mod.Registry.init(gpa, false);
     defer reg.deinit();
@@ -1320,18 +1361,18 @@ fn execSessionResume(
     const target_dir = std.fs.path.dirname(target) orelse ".";
     const blob_dir = try std.fs.path.join(gpa, &.{ target_dir, "blobs" });
     defer gpa.free(blob_dir);
-    const session = try agent_mod.Session.create(&allocs, io, .{
-        .endpoint_url = ext.config.effectiveEndpoint(),
-        .api_key = ext.config.api_key,
-        .model = ext.config.model,
-        .sessions_dir = target_dir,
-        .blob_dir = blob_dir,
-        .max_tokens_output = if (ext.config.activeModelProfile()) |p| p.max_output_tokens else ext_mod.default_max_output_tokens,
-        .compaction_enabled = ext.config.compaction_enabled,
-        .reserve_tokens = ext.config.compaction_reserve_tokens,
-        .keep_recent_tokens = ext.config.compaction_keep_recent_tokens,
-        .host_env = env_map,
-    }, &ext, &reg);
+    const session = try agent_mod.Session.create(&allocs, io, buildSessionConfig(
+        &ext,
+        env_map,
+        canon_cwd,
+        "",
+        target_dir,
+        blob_dir,
+        false,
+        false,
+        200,
+        0,
+    ), &ext, &reg);
     defer session.deinit();
     session.switchToWal(target) catch |err| switch (err) {
         error.SessionLocked => {
@@ -2282,12 +2323,12 @@ fn execConfigCmd(
 }
 
 fn resolveCanonicalDirAlloc(gpa: std.mem.Allocator, io: std.Io, dir_path: []const u8) ![]u8 {
-    const raw = if (dir_path.len > 0) dir_path else ".";
-    if (std.Io.Dir.cwd().realPathFileAlloc(io, raw, gpa)) |rp| {
-        defer gpa.free(rp);
-        return gpa.dupe(u8, rp);
-    } else |_| {}
-    return gpa.dupe(u8, raw);
+    if (dir_path.len == 0) return error.InvalidWorkspaceRoot;
+    var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{}) catch return error.InvalidWorkspaceRoot;
+    defer dir.close(io);
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const n = dir.realPath(io, &buffer) catch return error.InvalidWorkspaceRoot;
+    return gpa.dupe(u8, buffer[0..n]);
 }
 
 fn execExtCmd(
@@ -2459,22 +2500,18 @@ fn execDaemonRpc(gpa: std.mem.Allocator, io: std.Io, env_map: *std.process.Envir
     const eff_wal_path = try store_mod.formatNewSessionWalPath(io, gpa, sessions_dir, usec);
     defer gpa.free(eff_wal_path);
 
-    const max_out: u32 = if (ext.config.activeModelProfile()) |p| p.max_output_tokens else ext_mod.default_max_output_tokens;
-    const session = try agent_mod.Session.create(&allocs, io, .{
-        .endpoint_url = ext.config.effectiveEndpoint(),
-        .api_key = ext.config.api_key,
-        .model = ext.config.model,
-        .wal_path = eff_wal_path,
-        .sessions_dir = sessions_dir,
-        .auto_remove_empty_wal = true,
-        .blob_dir = blob_dir,
-        .interactive_mode = true,
-        .max_tokens_output = max_out,
-        .compaction_enabled = ext.config.compaction_enabled,
-        .reserve_tokens = ext.config.compaction_reserve_tokens,
-        .keep_recent_tokens = ext.config.compaction_keep_recent_tokens,
-        .host_env = env_map,
-    }, &ext, &reg);
+    const session = try agent_mod.Session.create(&allocs, io, buildSessionConfig(
+        &ext,
+        env_map,
+        canon_cwd,
+        eff_wal_path,
+        sessions_dir,
+        blob_dir,
+        true,
+        true,
+        200,
+        0,
+    ), &ext, &reg);
     defer session.deinit();
 
     try serve_mod.runRpcStdio(io, gpa, session);
@@ -2538,24 +2575,18 @@ fn execInteractiveTui(
     const eff_wal_path = try store_mod.formatNewSessionWalPath(io, gpa, sessions_dir, usec);
     defer gpa.free(eff_wal_path);
 
-    const max_out: u32 = if (ext.config.activeModelProfile()) |p| p.max_output_tokens else ext_mod.default_max_output_tokens;
-    const session = try agent_mod.Session.create(&allocs, io, .{
-        .endpoint_url = ext.config.effectiveEndpoint(),
-        .api_key = ext.config.api_key,
-        .model = ext.config.model,
-        .wal_path = eff_wal_path,
-        .sessions_dir = sessions_dir,
-        .auto_remove_empty_wal = true,
-        .blob_dir = blob_dir,
-        .interactive_mode = true,
-        .max_steps_per_turn = opts.max_turns,
-        .max_budget_tokens = opts.max_budget_tokens,
-        .max_tokens_output = max_out,
-        .compaction_enabled = ext.config.compaction_enabled,
-        .reserve_tokens = ext.config.compaction_reserve_tokens,
-        .keep_recent_tokens = ext.config.compaction_keep_recent_tokens,
-        .host_env = env_map,
-    }, &ext, &reg);
+    const session = try agent_mod.Session.create(&allocs, io, buildSessionConfig(
+        &ext,
+        env_map,
+        canon_cwd,
+        eff_wal_path,
+        sessions_dir,
+        blob_dir,
+        true,
+        true,
+        opts.max_turns,
+        opts.max_budget_tokens,
+    ), &ext, &reg);
     defer session.deinit();
 
     const pair = try net_mod.UnixSocketPair.create();
@@ -2781,16 +2812,19 @@ test "config policy lock (exit 77) and doctor read-only" {
     );
 
     // Doctor strictly read-only: valid endpoint -> 0, invalid endpoint -> 2
+    const demo_repo = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "demo_repo" });
+    defer gpa.free(demo_repo);
+    try std.Io.Dir.cwd().createDirPath(io, demo_repo);
     out_w.clearRetainingCapacity();
     try std.testing.expectEqual(
         serve_mod.ExitCode.ok,
-        try execDoctor(gpa, io, &env_map, "", "http://127.0.0.1:8083/v1", "/tmp/demo_repo", true, &out_w.writer),
+        try execDoctor(gpa, io, &env_map, "", "http://127.0.0.1:8083/v1", demo_repo, true, &out_w.writer),
     );
     try std.testing.expect(std.mem.indexOf(u8, out_w.written(), "\"inference_requests_sent\":0") != null);
     try std.testing.expect(std.mem.indexOf(u8, out_w.written(), "\"wal_health\":\"none\"") != null);
     try std.testing.expectEqual(
         serve_mod.ExitCode.cli_error,
-        try execDoctor(gpa, io, &env_map, "", "ftp://invalid", "/tmp/demo_repo", true, &out_w.writer),
+        try execDoctor(gpa, io, &env_map, "", "ftp://invalid", demo_repo, true, &out_w.writer),
     );
 }
 
@@ -4564,4 +4598,104 @@ test "CLI parses --sandbox and --sandbox-enforcement with explicit overrides and
     try std.testing.expectEqual(serve_mod.ExitCode.cli_error, rc_t);
     try std.testing.expect(std.mem.indexOf(u8, text_w.written(), "No provider configured") != null);
     try std.testing.expect(std.mem.indexOf(u8, text_w.written(), "sandbox=workspace_write/strict") != null);
+}
+
+test "BUG-01: resolveCanonicalDirAlloc fails closed on invalid roots and preserves process cwd" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var proc_cwd_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const proc_cwd_len = try std.Io.Dir.cwd().realPath(io, &proc_cwd_buf);
+    const proc_cwd_before = proc_cwd_buf[0..proc_cwd_len];
+
+    // 1. Missing directory, empty string, and regular file all fail closed with error.InvalidWorkspaceRoot
+    try std.testing.expectError(error.InvalidWorkspaceRoot, resolveCanonicalDirAlloc(gpa, io, ""));
+    const missing = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "does_not_exist" });
+    defer gpa.free(missing);
+    try std.testing.expectError(error.InvalidWorkspaceRoot, resolveCanonicalDirAlloc(gpa, io, missing));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "not_a_dir.txt", .data = "hi" });
+    const file_path = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "not_a_dir.txt" });
+    defer gpa.free(file_path);
+    try std.testing.expectError(error.InvalidWorkspaceRoot, resolveCanonicalDirAlloc(gpa, io, file_path));
+
+    // 2. Entry points fail closed when `-C` / cwd canonicalization fails
+    var env_map: std.process.Environ.Map = .init(gpa);
+    defer env_map.deinit();
+    var out_w: std.Io.Writer.Allocating = .init(gpa);
+    defer out_w.deinit();
+    try std.testing.expectError(error.InvalidWorkspaceRoot, execDoctor(gpa, io, &env_map, "", "", missing, true, &out_w.writer));
+    try std.testing.expectError(error.InvalidWorkspaceRoot, execHeadlessRun(gpa, io, &env_map, .{ .cwd = missing, .prompt = "hi" }));
+    try std.testing.expectError(error.InvalidWorkspaceRoot, execDaemonRpc(gpa, io, &env_map, missing));
+
+    // 3. Symlinked directory resolves to canonical realpath while process-global cwd remains immutable
+    try tmp.dir.createDirPath(io, "real_ws");
+    try tmp.dir.symLink(io, "real_ws", "link_ws", .{ .is_directory = true });
+    const real_ws_rel = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "real_ws" });
+    defer gpa.free(real_ws_rel);
+    const link_ws_rel = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "link_ws" });
+    defer gpa.free(link_ws_rel);
+
+    const canon_real = try resolveCanonicalDirAlloc(gpa, io, real_ws_rel);
+    defer gpa.free(canon_real);
+    const canon_link = try resolveCanonicalDirAlloc(gpa, io, link_ws_rel);
+    defer gpa.free(canon_link);
+    try std.testing.expectEqualStrings(canon_real, canon_link);
+
+    var proc_cwd_after_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const proc_cwd_after_len = try std.Io.Dir.cwd().realPath(io, &proc_cwd_after_buf);
+    try std.testing.expectEqualStrings(proc_cwd_before, proc_cwd_after_buf[0..proc_cwd_after_len]);
+}
+
+test "BUG-01: mismatched -C config construction propagates canonical workspace cwd into Session.create" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const gdir = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "cfg_ws" });
+    defer gpa.free(gdir);
+    try std.Io.Dir.cwd().createDirPath(io, gdir);
+
+    try tmp.dir.createDirPath(io, "target_b");
+    try tmp.dir.symLink(io, "target_b", "link_b", .{ .is_directory = true });
+    const target_b_rel = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "target_b" });
+    defer gpa.free(target_b_rel);
+    const link_b_rel = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path, "link_b" });
+    defer gpa.free(link_b_rel);
+
+    var env_map: std.process.Environ.Map = .init(gpa);
+    defer env_map.deinit();
+    try env_map.put("ZBIT_CONFIG_DIR", gdir);
+
+    const parsed = try parseCliArgs(&.{ "zbit", "run", "inspect", "-C", link_b_rel });
+    try std.testing.expect(parsed == .run);
+
+    const canon_b = try resolveCanonicalDirAlloc(gpa, io, parsed.run.cwd);
+    defer gpa.free(canon_b);
+    const expected_b = try resolveCanonicalDirAlloc(gpa, io, target_b_rel);
+    defer gpa.free(expected_b);
+    try std.testing.expectEqualStrings(expected_b, canon_b);
+
+    const allocs = mem_mod.Allocators.init(gpa);
+    var ext = try loadRuntimeExt(gpa, io, &env_map, canon_b, parsed.run);
+    defer ext.deinit();
+    var reg = try tools_mod.Registry.init(gpa, false);
+    defer reg.deinit();
+
+    const sess_cfg = buildSessionConfig(&ext, &env_map, canon_b, "", "", "", false, false, parsed.run.max_turns, parsed.run.max_budget_tokens);
+    try std.testing.expect(sess_cfg.cwd != null);
+    try std.testing.expectEqualStrings(expected_b, sess_cfg.cwd.?);
+
+    const session = try agent_mod.Session.create(&allocs, io, sess_cfg, &ext, &reg);
+    defer session.deinit();
+    try std.testing.expectEqualStrings(expected_b, session.effectiveCwd());
+    try std.testing.expectEqualStrings(expected_b, ext.cwd);
+
+    // Process-global cwd must NOT equal target_b
+    var proc_cwd_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const proc_cwd_len = try std.Io.Dir.cwd().realPath(io, &proc_cwd_buf);
+    try std.testing.expect(!std.mem.eql(u8, expected_b, proc_cwd_buf[0..proc_cwd_len]));
 }
