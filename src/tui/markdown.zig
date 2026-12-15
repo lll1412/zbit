@@ -529,6 +529,23 @@ pub fn wrapSpansToWidth(alloc: std.mem.Allocator, spans: []const InlineSpan, max
                         continue;
                     }
                 }
+                if (seg_start == 0 and last_sp_start == null and cur_row.items.len > 0) {
+                    const last_idx = cur_row.items.len - 1;
+                    const prev_txt = cur_row.items[last_idx].text;
+                    if (prev_txt.len > 0 and prev_txt[prev_txt.len - 1] == ' ' and
+                        (cur_row.items.len > 1 or prev_txt.len > 1))
+                    {
+                        if (prev_txt.len == 1) {
+                            _ = cur_row.pop();
+                        } else {
+                            cur_row.items[last_idx].text = prev_txt[0 .. prev_txt.len - 1];
+                        }
+                        try rows.append(alloc, try cur_row.toOwnedSlice(alloc));
+                        pos = 0;
+                        cur_cols = 0;
+                        continue;
+                    }
+                }
                 if (pos > seg_start) {
                     try cur_row.append(alloc, .{ .kind = sp.kind, .text = sp.text[seg_start..pos], .uri = sp.uri, .flags = sp.flags });
                 }

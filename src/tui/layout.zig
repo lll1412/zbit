@@ -1106,6 +1106,12 @@ fn emitToolItem(
         const out_w: usize = if (in_group) @max(@as(usize, 8), @as(usize, card_w) -| 9) else @max(@as(usize, 8), @as(usize, card_w) -| 5);
         var out_row_idx: usize = 0;
         if (hidden > 0 and from_tail) {
+            const top_hint: []const u8 = if (out_count <= cap)
+                ""
+            else if (state.language() == .zh)
+                (if (out_w >= 35) " · Enter 展开全部" else if (out_w >= 30) " · Enter 展开" else if (out_w >= 25) " · Enter" else "")
+            else
+                (if (out_w >= 41) " · Enter: show all" else if (out_w >= 30) " · Enter" else "");
             try visual_rows.append(ca, .{
                 .vkind = .tool_output,
                 .turn_num = turn_num,
@@ -1115,7 +1121,7 @@ fn emitToolItem(
                 .fold_rail = .middle,
                 .in_group = in_group,
                 .outer_rail = outer,
-                .text = if (state.language() == .zh) try ca.print("… 上方还有 {d} 行{s}", .{ hidden, if (out_count > cap) " · Enter 展开全部" else "" }) else try ca.print("… {d} more {s} above{s}", .{ hidden, if (hidden == 1) "line" else "lines", if (out_count > cap) " · Enter: show all" else "" }),
+                .text = if (state.language() == .zh) try ca.print("… 上方还有 {d} 行{s}", .{ hidden, top_hint }) else try ca.print("… {d} more {s} above{s}", .{ hidden, if (hidden == 1) "line" else "lines", top_hint }),
                 .source_id = tool_fk,
                 .source_offset = out_row_idx,
             });
@@ -1141,6 +1147,12 @@ fn emitToolItem(
             }
         }
         if (hidden > 0 and !from_tail) {
+            const bot_hint: []const u8 = if (out_count <= cap)
+                ""
+            else if (state.language() == .zh)
+                (if (out_w >= 31) " · Enter 展开全部" else if (out_w >= 26) " · Enter 展开" else if (out_w >= 21) " · Enter" else "")
+            else
+                (if (out_w >= 35) " · Enter: show all" else if (out_w >= 24) " · Enter" else "");
             try visual_rows.append(ca, .{
                 .vkind = .tool_output,
                 .turn_num = turn_num,
@@ -1150,7 +1162,7 @@ fn emitToolItem(
                 .fold_rail = .middle,
                 .in_group = in_group,
                 .outer_rail = outer,
-                .text = if (state.language() == .zh) try ca.print("… 还有 {d} 行{s}", .{ hidden, if (out_count > cap) " · Enter 展开全部" else "" }) else try ca.print("… {d} more {s}{s}", .{ hidden, if (hidden == 1) "line" else "lines", if (out_count > cap) " · Enter: show all" else "" }),
+                .text = if (state.language() == .zh) try ca.print("… 还有 {d} 行{s}", .{ hidden, bot_hint }) else try ca.print("… {d} more {s}{s}", .{ hidden, if (hidden == 1) "line" else "lines", bot_hint }),
                 .source_id = tool_fk,
                 .source_offset = out_row_idx,
             });
@@ -3592,4 +3604,44 @@ test "layout: fast inline scan, ASCII span wrap, lazy auto-link passthrough and 
     for ([_][]const u8{ "", ".zig", "zig", "foo.bar", "foo.tar.gz" }) |bad_name| {
         try std.testing.expect(!hasPathLikeExt(bad_name));
     }
+
+    // 5. Cross-span URL / word moves whole onto the next line instead of stranding "URL: h" + "ttps://...".
+    var url_arena = std.heap.ArenaAllocator.init(gpa);
+    defer url_arena.deinit();
+    const url_ua = url_arena.allocator();
+    const url_line = "Check this repository file URL: https://raw.githubusercontent.com/org/repo/main/src/tui.zig";
+    const url_spans = try enrichSpansWithAutoLinks(url_ua, null, "", try parseInlineMarkdown(url_ua, url_line));
+    const url_rows = try wrapSpansWithUrlBudget(url_ua, url_spans, 74);
+    try std.testing.expectEqual(@as(usize, 2), url_rows.len);
+    try std.testing.expectEqualStrings("Check this repository file URL:", url_rows[0][0].text);
+    try std.testing.expectEqualStrings("https://raw.githubusercontent.com/org/repo/main/src/tui.zig", url_rows[1][0].text);
+
+    // 6. Narrow 40-col tool output fold hint degrades cleanly without exceeding out_w.
+    var narrow = TuiAppState.init(false);
+    defer narrow.deinit(gpa);
+    narrow.focus_layout = true;
+    narrow.panel.config_fields[comp.ConfigFieldId.language.idx()].selected_opt = 1; // .en
+    narrow.timeline_prefs.detail.tools = .{ .placement = .separate, .details = .expanded };
+    try narrow.md.appendUserMessage(gpa, "run tool");
+    try narrow.md.appendToolStartWithId(gpa, "c40", "read");
+    try narrow.md.appendToolEndWithId(gpa, "c40", "read", false, "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nl12\nl13\nl14\nl15\n");
+    const nkey: VisualRowCacheKey = .{
+        .committed_generation = narrow.md.committed_generation,
+        .card_w = 38,
+        .body_text_w = 36,
+        .view_mode = narrow.view_mode,
+        .effective_turn_fold = narrow.effectiveTurnFold(),
+        .valid = true,
+    };
+    try rebuildVisualRowCache(gpa, &narrow, nkey, 36, 38);
+    var saw_short_hint = false;
+    for (0..cacheTotalRows(&narrow.row_cache)) |ri| {
+        const vr = cacheVisualRowAt(&narrow.row_cache, ri);
+        if (vr.vkind == .tool_output and std.mem.startsWith(u8, vr.text, "… ")) {
+            try std.testing.expect(utf8DisplayWidth(vr.text) <= 33);
+            try std.testing.expect(std.mem.endsWith(u8, vr.text, "· Enter"));
+            saw_short_hint = true;
+        }
+    }
+    try std.testing.expect(saw_short_hint);
 }
