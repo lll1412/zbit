@@ -732,7 +732,8 @@ fn runSingleStreamAttempt(
 
     if (stats.finish == .length or stats.finish == .content_filter) {
         try on_delta(ctx, .{ .attempt_discarded = .{ .attempt_id = cur_attempt_id, .reason = .truncated_length } });
-    } else if (stats.finish == .tool_calls) {
+    } else if (stats.finish == .tool_calls or (stats.finish == .stop and acc.hasActiveCalls())) {
+        if (stats.finish == .stop) stats.finish = .tool_calls;
         try acc.flushReady(on_delta, ctx);
     }
     try on_delta(ctx, .{ .finish = stats.finish });
@@ -1354,20 +1355,89 @@ fn formatHttpErrorDetail(alloc: std.mem.Allocator, err_name: []const u8, status:
     return alloc.print("{s} ({d}): {s}", .{ err_name, code, excerpt });
 }
 
+const max_tool_call_slots: usize = 128;
+
 const ToolSlotAcc = struct {
     active: bool = false,
+    begun: bool = false,
     id: []const u8 = "",
-    name: []const u8 = "",
+    name_buf: std.ArrayList(u8) = .empty,
     args: std.ArrayList(u8) = .empty,
 };
 
 const StreamAcc = struct {
     arena: std.mem.Allocator,
     attempt_id: u64,
-    slots: [16]ToolSlotAcc = @splat(.{}),
+    slots: std.ArrayList(ToolSlotAcc) = .empty,
+    last_slot_idx: ?u16 = null,
 
     fn init(arena: std.mem.Allocator, attempt_id: u64) StreamAcc {
         return .{ .arena = arena, .attempt_id = attempt_id };
+    }
+
+    fn hasActiveCalls(self: *const StreamAcc) bool {
+        for (self.slots.items) |slot| {
+            if (slot.active and slot.name_buf.items.len > 0) return true;
+        }
+        return false;
+    }
+
+    fn ensureSlot(self: *StreamAcc, idx: u16) !?*ToolSlotAcc {
+        if (idx >= max_tool_call_slots) return null;
+        while (self.slots.items.len <= idx) {
+            try self.slots.append(self.arena, .{});
+        }
+        return &self.slots.items[idx];
+    }
+
+    fn resolveSlot(
+        self: *StreamAcc,
+        explicit_idx: ?i64,
+        id_opt: ?[]const u8,
+        name_opt: ?[]const u8,
+        arr_pos: usize,
+    ) !?struct { idx: u16, slot: *ToolSlotAcc } {
+        if (explicit_idx) |raw_idx| {
+            if (raw_idx < 0 or raw_idx >= max_tool_call_slots) return null;
+            const idx: u16 = @intCast(raw_idx);
+            const slot = (try self.ensureSlot(idx)) orelse return null;
+            self.last_slot_idx = idx;
+            return .{ .idx = idx, .slot = slot };
+        }
+
+        if (id_opt) |id_str| {
+            for (self.slots.items, 0..) |*slot, i| {
+                if (slot.active and slot.id.len > 0 and std.mem.eql(u8, slot.id, id_str)) {
+                    const idx: u16 = @intCast(i);
+                    self.last_slot_idx = idx;
+                    return .{ .idx = idx, .slot = slot };
+                }
+            }
+            const next_i = self.slots.items.len;
+            if (next_i >= max_tool_call_slots) return null;
+            const idx: u16 = @intCast(next_i);
+            const slot = (try self.ensureSlot(idx)) orelse return null;
+            self.last_slot_idx = idx;
+            return .{ .idx = idx, .slot = slot };
+        }
+
+        if (arr_pos == 0) {
+            if (self.last_slot_idx) |last_idx| {
+                if (last_idx < self.slots.items.len) {
+                    const prev = &self.slots.items[last_idx];
+                    const starts_new = (name_opt != null) and (prev.begun or prev.args.items.len > 0);
+                    if (!starts_new) {
+                        return .{ .idx = last_idx, .slot = prev };
+                    }
+                }
+            }
+        }
+        const next_i = self.slots.items.len;
+        if (next_i >= max_tool_call_slots) return null;
+        const idx: u16 = @intCast(next_i);
+        const slot = (try self.ensureSlot(idx)) orelse return null;
+        self.last_slot_idx = idx;
+        return .{ .idx = idx, .slot = slot };
     }
 
     fn flushReady(
@@ -1375,12 +1445,30 @@ const StreamAcc = struct {
         on_delta: *const fn (ctx: *anyopaque, delta: Delta) anyerror!void,
         ctx: *anyopaque,
     ) !void {
-        for (&self.slots, 0..) |*slot, idx| {
-            if (!slot.active) continue;
+        for (self.slots.items, 0..) |*slot, idx| {
+            if (!slot.active or slot.name_buf.items.len == 0) continue;
+            const slot_idx: u16 = @intCast(idx);
+            if (slot.id.len == 0) {
+                slot.id = try self.arena.print("call_{d}_{d}", .{ self.attempt_id, idx });
+            }
+            if (!slot.begun) {
+                slot.begun = true;
+                try on_delta(ctx, .{ .tool_begin = .{
+                    .index = slot_idx,
+                    .id = slot.id,
+                    .name = slot.name_buf.items,
+                } });
+                if (slot.args.items.len > 0) {
+                    try on_delta(ctx, .{ .tool_args = .{
+                        .index = slot_idx,
+                        .chunk = slot.args.items,
+                    } });
+                }
+            }
             var sha: [32]u8 = undefined;
             std.crypto.hash.sha2.Sha256.hash(slot.args.items, &sha, .{});
             try on_delta(ctx, .{ .tool_ready = .{
-                .index = @intCast(idx),
+                .index = slot_idx,
                 .attempt_id = self.attempt_id,
                 .args_sha256 = sha,
             } });
@@ -1548,39 +1636,73 @@ fn processSseJson(
             try on_delta(ctx, .{ .text = cv.string });
         };
         if (do.get("tool_calls")) |tcv| if (tcv == .array) {
-            for (tcv.array.items) |tc_val| {
+            for (tcv.array.items, 0..) |tc_val, arr_pos| {
                 if (tc_val != .object) continue;
                 const tco = tc_val.object;
-                const idx: u16 = if (tco.get("index")) |iv| if (iv == .integer) @intCast(iv.integer) else 0 else 0;
-                if (idx >= acc.slots.len) continue;
-                const slot = &acc.slots[idx];
+                const explicit_idx: ?i64 = if (tco.get("index")) |iv| switch (iv) {
+                    .integer => |n| n,
+                    else => null,
+                } else null;
+                const id_opt: ?[]const u8 = if (tco.get("id")) |idv|
+                    if (idv == .string and idv.string.len > 0) idv.string else null
+                else
+                    null;
+                const fn_obj: ?std.json.ObjectMap = if (tco.get("function")) |fv|
+                    if (fv == .object) fv.object else null
+                else
+                    null;
+                const name_opt: ?[]const u8 = if (fn_obj) |fo|
+                    if (fo.get("name")) |nv|
+                        if (nv == .string and nv.string.len > 0) nv.string else null
+                    else
+                        null
+                else
+                    null;
 
-                var began = false;
-                if (tco.get("id")) |idv| if (idv == .string and idv.string.len > 0) {
-                    slot.id = try arena.dupe(u8, idv.string);
-                    began = true;
-                };
-                if (tco.get("function")) |fv| if (fv == .object) {
-                    if (fv.object.get("name")) |nv| if (nv == .string and nv.string.len > 0) {
-                        slot.name = try arena.dupe(u8, nv.string);
-                        began = true;
-                    };
-                    if (!slot.active and began) {
+                const resolved = (try acc.resolveSlot(explicit_idx, id_opt, name_opt, arr_pos)) orelse continue;
+                const idx = resolved.idx;
+                const slot = resolved.slot;
+
+                if (id_opt) |id_str| {
+                    slot.active = true;
+                    if (slot.id.len == 0) {
+                        slot.id = try arena.dupe(u8, id_str);
+                    }
+                }
+                if (fn_obj) |fo| {
+                    if (name_opt) |name_str| {
                         slot.active = true;
+                        if (!slot.begun) {
+                            try slot.name_buf.appendSlice(acc.arena, name_str);
+                        }
+                    }
+                    var got_new_args = false;
+                    if (fo.get("arguments")) |av| if (av == .string and av.string.len > 0) {
+                        slot.active = true;
+                        try slot.args.appendSlice(acc.arena, av.string);
+                        got_new_args = true;
+                        if (slot.begun) {
+                            try on_delta(ctx, .{ .tool_args = .{
+                                .index = idx,
+                                .chunk = av.string,
+                            } });
+                        }
+                    };
+                    if (!slot.begun and slot.id.len > 0 and slot.name_buf.items.len > 0 and got_new_args) {
+                        slot.begun = true;
                         try on_delta(ctx, .{ .tool_begin = .{
                             .index = idx,
                             .id = slot.id,
-                            .name = slot.name,
+                            .name = slot.name_buf.items,
                         } });
+                        if (slot.args.items.len > 0) {
+                            try on_delta(ctx, .{ .tool_args = .{
+                                .index = idx,
+                                .chunk = slot.args.items,
+                            } });
+                        }
                     }
-                    if (fv.object.get("arguments")) |av| if (av == .string and av.string.len > 0) {
-                        try slot.args.appendSlice(arena, av.string);
-                        try on_delta(ctx, .{ .tool_args = .{
-                            .index = idx,
-                            .chunk = av.string,
-                        } });
-                    };
-                };
+                }
             }
         };
     };
@@ -1589,7 +1711,7 @@ fn processSseJson(
         stats.saw_finish_reason = true;
         if (std.mem.eql(u8, frv.string, "stop")) {
             stats.finish = .stop;
-        } else if (std.mem.eql(u8, frv.string, "tool_calls")) {
+        } else if (std.mem.eql(u8, frv.string, "tool_calls") or std.mem.eql(u8, frv.string, "function_call")) {
             stats.finish = .tool_calls;
         } else if (std.mem.eql(u8, frv.string, "length")) {
             stats.finish = .length;
@@ -1667,6 +1789,8 @@ const MockLlmScenario = enum {
     bad_request_400_detail,
     unexpected_422_detail,
     truncated_length,
+    tool_calls_finish_stop,
+    tool_calls_finish_function_call,
 };
 
 const MockLlmServer = struct {
@@ -1803,6 +1927,26 @@ const MockLlmServer = struct {
                     const sse =
                         "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}\n\n" ++
                         "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n" ++
+                        "data: [DONE]\n\n";
+                    try w.interface.print(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                        .{ sse.len, sse },
+                    );
+                },
+                .tool_calls_finish_stop => {
+                    const sse =
+                        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c_stop\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}}]}}]}\n\n" ++
+                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n" ++
+                        "data: [DONE]\n\n";
+                    try w.interface.print(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                        .{ sse.len, sse },
+                    );
+                },
+                .tool_calls_finish_function_call => {
+                    const sse =
+                        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c_fc\",\"function\":{\"name\":\"grep\",\"arguments\":\"{\\\"pattern\\\":\\\"hi\\\"}\"}}]}}]}\n\n" ++
+                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"function_call\"}]}\n\n" ++
                         "data: [DONE]\n\n";
                     try w.interface.print(
                         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
@@ -2574,4 +2718,216 @@ test "streamChat bounds blocking request body uploads with attempt_timeout_ms" {
     try std.testing.expectError(error.ConnectionTimedOut, res);
     try std.testing.expect(elapsed < 2_000);
     try std.testing.expectEqual(@as(u32, 0), gate.activeCount(io));
+}
+
+const CapturedToolCall = struct {
+    index: u16,
+    id: []const u8,
+    name: []const u8,
+    args: std.ArrayList(u8) = .empty,
+    ready: bool = false,
+    sha: [32]u8 = undefined,
+};
+
+const ToolDeltaRecorder = struct {
+    alloc: std.mem.Allocator,
+    calls: std.ArrayList(CapturedToolCall) = .empty,
+    saw_empty_begin: bool = false,
+    saw_orphan_args: bool = false,
+    finish: ?FinishReason = null,
+
+    fn cb(ctx: *anyopaque, d: Delta) !void {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        switch (d) {
+            .tool_begin => |tb| {
+                if (tb.id.len == 0 or tb.name.len == 0) self.saw_empty_begin = true;
+                try self.calls.append(self.alloc, .{
+                    .index = tb.index,
+                    .id = try self.alloc.dupe(u8, tb.id),
+                    .name = try self.alloc.dupe(u8, tb.name),
+                });
+            },
+            .tool_args => |ta| {
+                var matched = false;
+                for (self.calls.items) |*c| {
+                    if (c.index == ta.index) {
+                        try c.args.appendSlice(self.alloc, ta.chunk);
+                        matched = true;
+                        break;
+                    }
+                }
+                if (!matched) self.saw_orphan_args = true;
+            },
+            .tool_ready => |tr| {
+                for (self.calls.items) |*c| {
+                    if (c.index == tr.index) {
+                        c.ready = true;
+                        c.sha = tr.args_sha256;
+                        break;
+                    }
+                }
+            },
+            .finish => |f| self.finish = f,
+            else => {},
+        }
+    }
+};
+
+test "processSseJson handles 24 parallel tool calls and out-of-range index guards" {
+    var arena_inst: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_inst.deinit();
+    const arena = arena_inst.allocator();
+
+    var rec: ToolDeltaRecorder = .{ .alloc = arena };
+    var acc = StreamAcc.init(arena, 11);
+    var stats: TurnStats = .{ .attempt_id = 11 };
+
+    // Out-of-range / negative indices must be ignored without panic.
+    try processSseJson(
+        arena,
+        "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":-1,\"id\":\"neg\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}},{\"index\":999,\"id\":\"oom\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]}}]}",
+        &acc,
+        &stats,
+        ToolDeltaRecorder.cb,
+        &rec,
+    );
+
+    for (0..24) |i| {
+        const frame = try arena.print(
+            "{{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":{d},\"id\":\"call_{d}\",\"function\":{{\"name\":\"read\",\"arguments\":\"{{\\\"idx\\\":{d}}}\"}}}}]}}}}]}}",
+            .{ i, i, i },
+        );
+        try processSseJson(arena, frame, &acc, &stats, ToolDeltaRecorder.cb, &rec);
+    }
+    try processSseJson(arena, "{\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}", &acc, &stats, ToolDeltaRecorder.cb, &rec);
+    try acc.flushReady(ToolDeltaRecorder.cb, &rec);
+
+    try std.testing.expect(!rec.saw_empty_begin);
+    try std.testing.expect(!rec.saw_orphan_args);
+    try std.testing.expectEqual(@as(usize, 24), rec.calls.items.len);
+    for (rec.calls.items, 0..) |c, i| {
+        try std.testing.expectEqual(@as(u16, @intCast(i)), c.index);
+        try std.testing.expect(c.ready);
+        const exp_id = try arena.print("call_{d}", .{i});
+        const exp_args = try arena.print("{{\"idx\":{d}}}", .{i});
+        try std.testing.expectEqualStrings(exp_id, c.id);
+        try std.testing.expectEqualStrings("read", c.name);
+        try std.testing.expectEqualStrings(exp_args, c.args.items);
+    }
+}
+
+test "processSseJson handles split id, multi-chunk function name, early arguments, and omitted id synthesis" {
+    var arena_inst: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_inst.deinit();
+    const arena = arena_inst.allocator();
+
+    // 1. id in chunk 1 + early args + streamed name across chunks + trailing args
+    {
+        var rec: ToolDeltaRecorder = .{ .alloc = arena };
+        var acc = StreamAcc.init(arena, 7);
+        var stats: TurnStats = .{ .attempt_id = 7 };
+
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_split\",\"function\":{\"arguments\":\"{\\\"path\\\":\"}}]}}]}", &acc, &stats, ToolDeltaRecorder.cb, &rec);
+        try std.testing.expectEqual(@as(usize, 0), rec.calls.items.len);
+
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"re\"}}]}}]}", &acc, &stats, ToolDeltaRecorder.cb, &rec);
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"ad\"}}]}}]}", &acc, &stats, ToolDeltaRecorder.cb, &rec);
+        try std.testing.expectEqual(@as(usize, 0), rec.calls.items.len);
+
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"a.txt\\\"}\"}}]}}]}", &acc, &stats, ToolDeltaRecorder.cb, &rec);
+        try acc.flushReady(ToolDeltaRecorder.cb, &rec);
+
+        try std.testing.expect(!rec.saw_empty_begin);
+        try std.testing.expect(!rec.saw_orphan_args);
+        try std.testing.expectEqual(@as(usize, 1), rec.calls.items.len);
+        const c = rec.calls.items[0];
+        try std.testing.expectEqualStrings("call_split", c.id);
+        try std.testing.expectEqualStrings("read", c.name);
+        try std.testing.expectEqualStrings("{\"path\":\"a.txt\"}", c.args.items);
+        try std.testing.expect(c.ready);
+        var exp_sha: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash("{\"path\":\"a.txt\"}", &exp_sha, .{});
+        try std.testing.expectEqualSlices(u8, &exp_sha, &c.sha);
+    }
+
+    // 2. Omitted id across entire stream -> deterministic call_{attempt_id}_{idx} synthesized in flushReady
+    {
+        var rec: ToolDeltaRecorder = .{ .alloc = arena };
+        var acc = StreamAcc.init(arena, 42);
+        var stats: TurnStats = .{ .attempt_id = 42 };
+
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"grep\",\"arguments\":\"{\\\"pattern\\\":\\\"foo\\\"}\"}}]}}]}", &acc, &stats, ToolDeltaRecorder.cb, &rec);
+        try std.testing.expectEqual(@as(usize, 0), rec.calls.items.len);
+        try acc.flushReady(ToolDeltaRecorder.cb, &rec);
+
+        try std.testing.expect(!rec.saw_empty_begin);
+        try std.testing.expect(!rec.saw_orphan_args);
+        try std.testing.expectEqual(@as(usize, 1), rec.calls.items.len);
+        try std.testing.expectEqualStrings("call_42_0", rec.calls.items[0].id);
+        try std.testing.expectEqualStrings("grep", rec.calls.items[0].name);
+        try std.testing.expectEqualStrings("{\"pattern\":\"foo\"}", rec.calls.items[0].args.items);
+        try std.testing.expect(rec.calls.items[0].ready);
+    }
+}
+
+test "processSseJson maps omitted index across multiple parallel tool calls" {
+    var arena_inst: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_inst.deinit();
+    const arena = arena_inst.allocator();
+
+    // 1. Multi-frame omitted index with distinct ids and continuation without id
+    {
+        var rec: ToolDeltaRecorder = .{ .alloc = arena };
+        var acc = StreamAcc.init(arena, 5);
+        var stats: TurnStats = .{ .attempt_id = 5 };
+
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_a\",\"function\":{\"name\":\"read\"}}]}}]}", &acc, &stats, ToolDeltaRecorder.cb, &rec);
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_a\",\"function\":{\"arguments\":\"{\\\"path\\\":\\\"1\\\"}\"}}]}}]}", &acc, &stats, ToolDeltaRecorder.cb, &rec);
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_b\",\"function\":{\"name\":\"grep\"}}]}}]}", &acc, &stats, ToolDeltaRecorder.cb, &rec);
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"arguments\":\"{\\\"pattern\\\":\\\"x\\\"}\"}}]}}]}", &acc, &stats, ToolDeltaRecorder.cb, &rec);
+        try acc.flushReady(ToolDeltaRecorder.cb, &rec);
+
+        try std.testing.expect(!rec.saw_empty_begin);
+        try std.testing.expect(!rec.saw_orphan_args);
+        try std.testing.expectEqual(@as(usize, 2), rec.calls.items.len);
+        try std.testing.expectEqual(@as(u16, 0), rec.calls.items[0].index);
+        try std.testing.expectEqualStrings("call_a", rec.calls.items[0].id);
+        try std.testing.expectEqualStrings("read", rec.calls.items[0].name);
+        try std.testing.expectEqualStrings("{\"path\":\"1\"}", rec.calls.items[0].args.items);
+        try std.testing.expectEqual(@as(u16, 1), rec.calls.items[1].index);
+        try std.testing.expectEqualStrings("call_b", rec.calls.items[1].id);
+        try std.testing.expectEqualStrings("grep", rec.calls.items[1].name);
+        try std.testing.expectEqualStrings("{\"pattern\":\"x\"}", rec.calls.items[1].args.items);
+    }
+
+    // 2. Single-frame array with 2 items omitting both index and id
+    {
+        var rec: ToolDeltaRecorder = .{ .alloc = arena };
+        var acc = StreamAcc.init(arena, 9);
+        var stats: TurnStats = .{ .attempt_id = 9 };
+
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}},{\"function\":{\"name\":\"find\",\"arguments\":\"{}\"}}]}}]}", &acc, &stats, ToolDeltaRecorder.cb, &rec);
+        try acc.flushReady(ToolDeltaRecorder.cb, &rec);
+
+        try std.testing.expect(!rec.saw_empty_begin);
+        try std.testing.expectEqual(@as(usize, 2), rec.calls.items.len);
+        try std.testing.expectEqualStrings("call_9_0", rec.calls.items[0].id);
+        try std.testing.expectEqualStrings("read", rec.calls.items[0].name);
+        try std.testing.expectEqualStrings("call_9_1", rec.calls.items[1].id);
+        try std.testing.expectEqualStrings("find", rec.calls.items[1].name);
+    }
+}
+
+test "streamChat flushes active tool calls on finish_reason stop and function_call" {
+    const r_stop = try runLlmScenarioTest(.tool_calls_finish_stop);
+    try std.testing.expect(r_stop.err == null);
+    try std.testing.expectEqual(FinishReason.tool_calls, r_stop.stats.?.finish);
+    try std.testing.expect(r_stop.saw_tool_ready);
+    try std.testing.expect(!r_stop.saw_discarded_trunc);
+
+    const r_fc = try runLlmScenarioTest(.tool_calls_finish_function_call);
+    try std.testing.expect(r_fc.err == null);
+    try std.testing.expectEqual(FinishReason.tool_calls, r_fc.stats.?.finish);
+    try std.testing.expect(r_fc.saw_tool_ready);
+    try std.testing.expect(!r_fc.saw_discarded_trunc);
 }
