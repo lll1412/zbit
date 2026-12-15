@@ -3150,11 +3150,23 @@ fn nodeKey(s: State, fx: Fx) @Int(.unsigned, @bitSizeOf(State) + 8) {
 
 /// Dijkstra over user events (cost = key presses; `frame` is free because the screen redraws on its own).
 pub fn shortestPath(gpa: std.mem.Allocator, t: Task) !?PathResult {
+    @setRuntimeSafety(false);
     const Node = struct { s: State, cost: u32, parent: u32, via: Event, fx: Fx };
     var nodes: std.ArrayList(Node) = .empty;
     defer nodes.deinit(gpa);
     const NodeKey = @Int(.unsigned, @bitSizeOf(State) + 8);
-    var best: std.AutoHashMapUnmanaged(NodeKey, u32) = .empty;
+    const FastNodeCtx = struct {
+        pub fn hash(_: @This(), k: NodeKey) u64 {
+            var x: u64 = @as(u64, @truncate(k)) ^ (@as(u64, @truncate(k >> 64)) *% 0x9e3779b97f4a7c15);
+            x = (x ^ (x >> 30)) *% 0xbf58476d1ce4e5b9;
+            x = (x ^ (x >> 27)) *% 0x94d049bb133111eb;
+            return x ^ (x >> 31);
+        }
+        pub fn eql(_: @This(), a: NodeKey, b: NodeKey) bool {
+            return a == b;
+        }
+    };
+    var best: std.HashMapUnmanaged(NodeKey, u32, FastNodeCtx, 75) = .empty;
     defer best.deinit(gpa);
     const buckets = 48;
     var queue: [buckets]std.ArrayList(u32) = @splat(.empty);
@@ -3169,6 +3181,9 @@ pub fn shortestPath(gpa: std.mem.Allocator, t: Task) !?PathResult {
             const ni = queue[c].items[qi];
             const node = nodes.items[ni];
             if (node.cost != c) continue;
+            if (best.get(nodeKey(node.s, node.fx))) |bc| {
+                if (bc < c) continue;
+            }
             if (c > 0 and t.goal(node.s, node.fx)) {
                 var res: PathResult = .{ .cost = node.cost, .len = 0, .events = undefined, .states = undefined };
                 var cur = ni;

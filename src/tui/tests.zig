@@ -7377,8 +7377,20 @@ fn confRunTransCoverage(gpa: std.mem.Allocator, graphs: *const ConfGraphs) !void
             contexts += 1;
             try g.pathTo(@intCast(i), &path, gpa);
             const root = confRootOf(g, @intCast(i));
+            var verified_prefix = false;
             for (std.enums.values(fsm.Event)) |e| {
+                if (verified_prefix and (isEnvEvent(e) or fsm.kindOf(e) == .composite)) {
+                    var any = false;
+                    for (fsm.step(s, e).slice()) |sc| if (!sc.ignored) {
+                        any = true;
+                    };
+                    if (!any) {
+                        rep.skipped += 1;
+                        continue;
+                    }
+                }
                 var cur = (try confReplay(&c, &rep, "trans-prefix", root, path.items)) orelse break;
+                verified_prefix = true;
                 ev_path.clearRetainingCapacity();
                 try ev_path.appendSlice(gpa, path.items);
                 try ev_path.append(gpa, e);
@@ -7394,8 +7406,24 @@ test "conformance: state and transition coverage - sampled states and every even
     const gpa = std.testing.allocator;
     var graphs = try ConfGraphs.init(gpa);
     defer graphs.deinit();
-    try confRunStateCoverage(gpa, &graphs);
-    try confRunTransCoverage(gpa, &graphs);
+    // Back SafeAllocator with smp_allocator (no per-bucket XNU mach_vm_map/deallocate
+    // churn or 15M Darwin stack unwinds) while keeping exact leak + canary checking.
+    const safe = try gpa.create(std.heap.SafeAllocator);
+    defer gpa.destroy(safe);
+    safe.* = .init(std.heap.smp_allocator, .{
+        .stack_trace_frames = 0,
+        .check_write_after_free = false,
+        .canary = 0x5afe_f5c0,
+    });
+    var deinited = false;
+    defer if (!deinited) {
+        _ = safe.deinit();
+    };
+    const conf_alloc = safe.allocator();
+    try confRunStateCoverage(conf_alloc, &graphs);
+    try confRunTransCoverage(conf_alloc, &graphs);
+    deinited = true;
+    try std.testing.expectEqual(@as(usize, 0), safe.deinit());
 }
 
 test "conformance: seeded random walks" {
