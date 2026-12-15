@@ -5400,17 +5400,26 @@ fn decodeFuzzyUnit(lf_text: []const u8, pos: usize) struct { end: usize, out_len
     return .{ .end = pos + seq_len, .out_len = seq_len, .is_trim_ws = false };
 }
 
+const FuzzyLookupCursor = struct {
+    out_pos: usize = 0,
+    orig_pos: usize = 0,
+    line_has_non_ws: bool = false,
+    kept_ws_until: usize = 0,
+};
+
 fn lookupFuzzyOrigSpan(
     lf_text: []const u8,
     ckpts: []const FuzzyCheckpoint,
     fuzzy_start: usize,
     fuzzy_len: usize,
+    cursor_opt: ?*FuzzyLookupCursor,
 ) struct { start: usize, len: usize } {
     const fuzzy_end = fuzzy_start + fuzzy_len;
-    var out_pos: usize = 0;
-    var orig_pos: usize = 0;
-    var line_has_non_ws = false;
-    if (ckpts.len > 0 and fuzzy_start >= ckpts[0].out_pos) {
+    var local_cur: FuzzyLookupCursor = if (cursor_opt) |cp|
+        if (fuzzy_start >= cp.out_pos) cp.* else .{}
+    else
+        .{};
+    if (local_cur.out_pos == 0 and local_cur.orig_pos == 0 and ckpts.len > 0 and fuzzy_start >= ckpts[0].out_pos) {
         var lo: usize = 0;
         var hi: usize = ckpts.len;
         while (lo + 1 < hi) {
@@ -5421,18 +5430,31 @@ fn lookupFuzzyOrigSpan(
                 hi = mid;
             }
         }
-        out_pos = ckpts[lo].out_pos;
-        orig_pos = ckpts[lo].orig_pos;
-        line_has_non_ws = ckpts[lo].line_has_non_ws;
+        local_cur.out_pos = ckpts[lo].out_pos;
+        local_cur.orig_pos = ckpts[lo].orig_pos;
+        local_cur.line_has_non_ws = ckpts[lo].line_has_non_ws;
+        local_cur.kept_ws_until = 0;
     }
+
+    var out_pos = local_cur.out_pos;
+    var orig_pos = local_cur.orig_pos;
+    var line_has_non_ws = local_cur.line_has_non_ws;
+    var kept_ws_until = local_cur.kept_ws_until;
 
     var orig_start: ?usize = null;
     var orig_end: usize = lf_text.len;
-    var kept_ws_until: usize = 0;
 
     while (orig_pos < lf_text.len) {
         if (lf_text[orig_pos] == '\n') {
-            if (orig_start == null and out_pos + 1 > fuzzy_start) orig_start = orig_pos;
+            if (orig_start == null and out_pos + 1 > fuzzy_start) {
+                orig_start = orig_pos;
+                if (cursor_opt) |cp| cp.* = .{
+                    .out_pos = out_pos,
+                    .orig_pos = orig_pos,
+                    .line_has_non_ws = line_has_non_ws,
+                    .kept_ws_until = kept_ws_until,
+                };
+            }
             if (out_pos + 1 >= fuzzy_end) {
                 orig_end = orig_pos + 1;
                 break;
@@ -5463,7 +5485,15 @@ fn lookupFuzzyOrigSpan(
             kept_ws_until = peek;
         }
         if (!u.is_trim_ws) line_has_non_ws = true;
-        if (orig_start == null and out_pos + u.out_len > fuzzy_start) orig_start = orig_pos;
+        if (orig_start == null and out_pos + u.out_len > fuzzy_start) {
+            orig_start = orig_pos;
+            if (cursor_opt) |cp| cp.* = .{
+                .out_pos = out_pos,
+                .orig_pos = orig_pos,
+                .line_has_non_ws = line_has_non_ws,
+                .kept_ws_until = kept_ws_until,
+            };
+        }
         if (out_pos + u.out_len >= fuzzy_end) {
             orig_end = u.end;
             break;
@@ -5482,9 +5512,10 @@ fn mapFuzzySpansToNorm(
     fuzzy_spans: []const EditSpan,
 ) ![]EditSpan {
     var out = try alloc.alloc(EditSpan, fuzzy_spans.len);
+    var cur: FuzzyLookupCursor = .{};
     for (fuzzy_spans, 0..) |sp, idx| {
         std.debug.assert(sp.len > 0 and sp.start + sp.len <= fuzzy_map.text.len);
-        const mapped = lookupFuzzyOrigSpan(lf_text, fuzzy_map.ckpts, sp.start, sp.len);
+        const mapped = lookupFuzzyOrigSpan(lf_text, fuzzy_map.ckpts, sp.start, sp.len, &cur);
         out[idx] = .{
             .start = mapped.start,
             .len = mapped.len,
@@ -6721,6 +6752,7 @@ const WalkDirFrame = struct {
     dir: std.Io.Dir,
     is_root: bool,
     rel_prefix: []u8,
+    canon_key: []const u8 = "",
     rule_base_len: usize,
     children: WalkChildrenPack,
     next_idx: usize = 0,
@@ -6885,6 +6917,7 @@ fn walkStreamingFiles(
             .dir = root_dir,
             .is_root = true,
             .rel_prefix = "",
+            .canon_key = root_vkey,
             .rule_base_len = root_rule_base,
             .children = root_children,
         });
@@ -6902,6 +6935,11 @@ fn walkStreamingFiles(
         const frame = &stack.items[top_idx];
         if (frame.next_idx >= frame.children.entries.len) {
             var done_frame = stack.pop().?;
+            if (done_frame.canon_key.len > 0) {
+                if (visited_dirs.fetchRemove(done_frame.canon_key)) |kv| {
+                    dir_backing.free(kv.key);
+                }
+            }
             done_frame.deinit(io, dir_backing, &rules);
             continue;
         }
@@ -6956,14 +6994,17 @@ fn walkStreamingFiles(
             };
             errdefer child_children.deinit(dir_backing);
             try stack.ensureUnusedCapacity(dir_backing, 1);
+            var active_canon: []const u8 = "";
             if (staged_vkey) |vk| {
                 visited_dirs.putAssumeCapacityNoClobber(vk, {});
+                active_canon = vk;
                 staged_vkey = null;
             }
             stack.appendAssumeCapacity(.{
                 .dir = sub_dir,
                 .is_root = false,
                 .rel_prefix = child_prefix,
+                .canon_key = active_canon,
                 .rule_base_len = child_rule_base,
                 .children = child_children,
             });
@@ -8088,6 +8129,7 @@ fn executeGrep(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
             var stop_file = false;
             var hit_file_limit = false;
             var cur_line_overflowed = false;
+            var overflow_only_cr = false;
             var overflow_next_byte: ?u8 = null;
             var literal_overflow_matched = false;
             var overflow_tail: std.ArrayList(u8) = .empty;
@@ -8255,15 +8297,26 @@ fn executeGrep(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
                             try s.line_buf.appendSlice(s.buf_alloc, seg[0..take]);
                         }
                         if (seg.len > take) {
-                            cur_line_overflowed = true;
-                            if (overflow_next_byte == null) overflow_next_byte = seg[take];
-                            unconsumed_seg = seg[take..];
+                            const extra = seg[take..];
+                            if (!cur_line_overflowed) {
+                                cur_line_overflowed = true;
+                                overflow_only_cr = (extra.len == 1 and extra[0] == '\r' and nl_opt != null);
+                                if (overflow_next_byte == null) overflow_next_byte = extra[0];
+                            } else {
+                                overflow_only_cr = false;
+                            }
+                            unconsumed_seg = extra;
                         } else {
                             unconsumed_seg = "";
                         }
                     } else if (seg.len > 0) {
-                        cur_line_overflowed = true;
-                        if (overflow_next_byte == null) overflow_next_byte = seg[0];
+                        if (!cur_line_overflowed) {
+                            cur_line_overflowed = true;
+                            overflow_only_cr = (seg.len == 1 and seg[0] == '\r' and nl_opt != null);
+                            if (overflow_next_byte == null) overflow_next_byte = seg[0];
+                        } else {
+                            overflow_only_cr = false;
+                        }
                     }
 
                     // Stream literal matches across overflow segments >16 MiB without duplicating `seg[0..take]`.
@@ -8290,13 +8343,14 @@ fn executeGrep(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
 
                     if (nl_opt) |nl| {
                         const full_line = if (s.line_buf.items.len == 0) seg else s.line_buf.items;
+                        const eff_overflow = cur_line_overflowed and !overflow_only_cr;
                         const keep = try processLine(
                             s,
                             display_path,
                             line_no,
                             full_line,
-                            cur_line_overflowed,
-                            overflow_next_byte,
+                            eff_overflow,
+                            if (eff_overflow) overflow_next_byte else null,
                             literal_overflow_matched,
                             &after_rem,
                             &last_printed_line,
@@ -8306,6 +8360,7 @@ fn executeGrep(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
                         s.line_buf.clearRetainingCapacity();
                         overflow_tail.clearRetainingCapacity();
                         cur_line_overflowed = false;
+                        overflow_only_cr = false;
                         overflow_next_byte = null;
                         literal_overflow_matched = false;
                         line_no += 1;
@@ -9995,13 +10050,17 @@ fn waitForJobOrTimeout(
     const text = try formatJobOutputWithSpill(self.io, self.l2, job);
     const code = job.exit_code orelse 1;
     const was_truncated = job.output.truncated;
-    const is_err = (code != 0);
-    const hint = if (is_err) try formatSandboxDenialHint(self.l2, sandbox_restricted, text) else "";
+    const unresolved = job.descendant_unresolved;
+    const is_err = (code != 0) or unresolved;
+    const hint = if (code != 0) try formatSandboxDenialHint(self.l2, sandbox_restricted, text) else "";
+    const unres_note = if (unresolved) "\n[Warning: surviving descendant processes could not be resolved; process cleanup unverified]" else "";
 
     const content = if (guard_note.len > 0)
-        try self.l2.print("[guard_observe: {s}]\nexit={d}\n{s}{s}", .{ guard_note, code, text, hint })
-    else if (is_err)
-        try self.l2.print("exit={d}\n{s}{s}", .{ code, text, hint })
+        try self.l2.print("[guard_observe: {s}]\nexit={d}\n{s}{s}{s}", .{ guard_note, code, text, hint, unres_note })
+    else if (code != 0)
+        try self.l2.print("exit={d}\n{s}{s}{s}", .{ code, text, hint, unres_note })
+    else if (unresolved)
+        try self.l2.print("{s}{s}", .{ text, unres_note })
     else
         text;
 
@@ -11139,6 +11198,9 @@ fn buildSanitizedChildEnvImpl(
         const k = entry.key_ptr.*;
         const v = entry.value_ptr.*;
         if (isSensitiveEnvKeyImpl(k)) continue;
+        if (std.mem.eql(u8, k, "BASH_ENV") or std.mem.eql(u8, k, "ENV") or
+            std.mem.eql(u8, k, "CDPATH") or std.mem.eql(u8, k, "GLOBIGNORE") or
+            std.mem.eql(u8, k, "BASHOPTS") or std.mem.eql(u8, k, "SHELLOPTS")) continue;
         try out.put(k, v);
     }
 
@@ -15747,7 +15809,7 @@ test "qa Pass-4 hardening: C2 anchor mismatch, P1-2 cwd mismatch, P1-3 root ws, 
         defer fuzzy_res.deinit(gpa);
         try std.testing.expect(fuzzy_res.ckpts.len * @sizeOf(FuzzyCheckpoint) <= nb_w.written().len / 8);
         const fidx = std.mem.indexOf(u8, fuzzy_res.text, "tail\"quote\"").?;
-        const sp = lookupFuzzyOrigSpan(nb_w.written(), fuzzy_res.ckpts, fidx, "tail\"quote\"".len);
+        const sp = lookupFuzzyOrigSpan(nb_w.written(), fuzzy_res.ckpts, fidx, "tail\"quote\"".len, null);
         try std.testing.expectEqualStrings("tail\xE2\x80\x9Cquote\xE2\x80\x9D", nb_w.written()[sp.start .. sp.start + sp.len]);
     }
 
@@ -16221,5 +16283,52 @@ test "qa Pass-6 hardening: whitespace-only fuzzy fragment, batch write-read-edit
         try std.testing.expect(!r2[0].is_error);
         try std.testing.expect(r2[0].output_truncated);
         try std.testing.expect(std.mem.indexOf(u8, r2[0].content, "glob brace expansion exceeded limit") != null);
+    }
+
+    // 5. Pass-7 P1/P2/P3: BASH_ENV stripped from sanitized env; sibling symlinks a/b -> shared visited by pattern; 16 MiB + CRLF '$'
+    {
+        var base_env = std.process.Environ.Map.init(gpa);
+        defer base_env.deinit();
+        try base_env.put("BASH_ENV", "/tmp/evil_bash_env");
+        try base_env.put("PATH", "/usr/bin:/bin");
+        var clean_env = try buildSanitizedChildEnv(gpa, &base_env, .{ .scope = .workspace_write, .enforcement = .off, .workspace_root = ws_abs });
+        defer clean_env.deinit();
+        try std.testing.expect(clean_env.get("BASH_ENV") == null);
+        try std.testing.expectEqualStrings("/usr/bin:/bin", clean_env.get("PATH").?);
+
+        try tmp.dir.createDirPath(io, "ws/shared");
+        try tmp.dir.writeFile(io, .{ .sub_path = "ws/shared/hit.zig", .data = "const ok = 1;\n" });
+        try tmp.dir.symLink(io, "shared", "ws/a_link", .{ .is_directory = true });
+        try tmp.dir.symLink(io, "shared", "ws/b_link", .{ .is_directory = true });
+        var sc_sym = Scheduler.init(l2, io, &jobs, &reg, null, null);
+        try sc_sym.submitAtSlot(.{ .step_idx = 13, .tool_index = 0 }, .{
+            .call_id = "f_sym_dag",
+            .name = "find",
+            .args_json = "{\"pattern\":\"b_link/*.zig\",\"path\":\".\"}",
+            .cwd = ws_abs,
+        });
+        const rsym = try sc_sym.joinAll();
+        try std.testing.expect(!rsym[0].is_error);
+        try std.testing.expect(std.mem.indexOf(u8, rsym[0].content, "b_link/hit.zig") != null);
+
+        // 16 MiB exact line + CRLF matches regex `$` without false partial-scan overflow
+        const crlf_buf = try gpa.alloc(u8, 16 * 1024 * 1024 + 2);
+        defer gpa.free(crlf_buf);
+        @memset(crlf_buf[0 .. 16 * 1024 * 1024], 'a');
+        crlf_buf[16 * 1024 * 1024 - 1] = 'Z';
+        crlf_buf[16 * 1024 * 1024] = '\r';
+        crlf_buf[16 * 1024 * 1024 + 1] = '\n';
+        try tmp.dir.writeFile(io, .{ .sub_path = "ws/exact16m.txt", .data = crlf_buf });
+        var sc_cr = Scheduler.init(l2, io, &jobs, &reg, null, null);
+        try sc_cr.submitAtSlot(.{ .step_idx = 14, .tool_index = 0 }, .{
+            .call_id = "g_crlf16",
+            .name = "grep",
+            .args_json = "{\"pattern\":\"Z$\",\"path\":\"exact16m.txt\"}",
+            .cwd = ws_abs,
+        });
+        const rcr = try sc_cr.joinAll();
+        try std.testing.expect(!rcr[0].is_error);
+        try std.testing.expect(std.mem.indexOf(u8, rcr[0].content, "exact16m.txt:1:") != null);
+        try std.testing.expect(std.mem.indexOf(u8, rcr[0].content, "partially scanned") == null);
     }
 }

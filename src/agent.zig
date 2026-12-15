@@ -2057,7 +2057,11 @@ pub const Session = struct {
                 }
                 restored_count += 1;
             }
-            if (first_dir_sync_err) |serr| return serr;
+            if (first_dir_sync_err) |serr| {
+                self.discardSnapshotsAfter(target_snap_idx);
+                for (self.turn_checkpoints.items) |*cp| cp.edit_snapshot_idx = @min(cp.edit_snapshot_idx, target_snap_idx);
+                return serr;
+            }
         }
         if (files_only) {
             if (restored_count == 0) return error.NoFileSnapshots;

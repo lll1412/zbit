@@ -1813,6 +1813,9 @@ const StreamAcc = struct {
                 const synth = try self.arena.print("call_{d}_{d}", .{ self.attempt_id, idx });
                 try slot.id_buf.appendSlice(self.arena, synth);
             }
+            if (slot.begun and !slot.hasCompleteJsonObject()) {
+                return error.ProtocolError;
+            }
             try self.maybeEmitBegin(slot_idx, slot, true, on_delta, ctx);
             var sha: [32]u8 = undefined;
             std.crypto.hash.sha2.Sha256.hash(slot.args.items, &sha, .{});
@@ -1888,7 +1891,6 @@ fn applyFunctionDelta(
     on_delta: *const fn (ctx: *anyopaque, delta: Delta) anyerror!void,
     ctx: *anyopaque,
 ) !void {
-    _ = idx;
     if (name_opt) |name_str| {
         slot.active = true;
         if (slot.begun) {
@@ -1910,6 +1912,12 @@ fn applyFunctionDelta(
         slot.active = true;
         try on_delta(ctx, .{ .tool_arg_bytes = av.string.len });
         try acc.appendArgs(slot, av.string);
+        if (slot.begun) {
+            try on_delta(ctx, .{ .tool_args = .{
+                .index = idx,
+                .chunk = av.string,
+            } });
+        }
     };
 }
 
@@ -4210,5 +4218,21 @@ test "qa Pass-6 SSE hardening: sparse index 127 reuse, separate ID-less vs ID ca
         try std.testing.expectEqual(@as(u16, 127), rec.calls.items[0].index);
         try std.testing.expectEqualStrings("c_lo", rec.calls.items[1].id);
         try std.testing.expectEqual(@as(u16, 0), rec.calls.items[1].index);
+    }
+
+    // 4. Pass-7 P1: late valid JSON arg chunks after speculative slot-switch `.tool_begin` forward cleanly
+    {
+        var rec: ToolDeltaRecorder = .{ .alloc = arena };
+        var acc = StreamAcc.init(arena, 304);
+        var st: TurnStats = .{ .attempt_id = 304 };
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c_fwd\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]}}]}", &acc, &st, ToolDeltaRecorder.cb, &rec);
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"c_other\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"true\\\"}\"}}]}}]}", &acc, &st, ToolDeltaRecorder.cb, &rec);
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\" \"}}]}}]}", &acc, &st, ToolDeltaRecorder.cb, &rec);
+        try acc.flushReady(ToolDeltaRecorder.cb, &rec);
+        try std.testing.expectEqual(@as(usize, 2), rec.calls.items.len);
+        try std.testing.expectEqualStrings("{} ", rec.calls.items[0].args.items);
+        var exp_sha: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash("{} ", &exp_sha, .{});
+        try std.testing.expectEqualSlices(u8, &exp_sha, &rec.calls.items[0].sha);
     }
 }
