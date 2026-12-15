@@ -100,7 +100,7 @@ pub fn runWithOptions(
     client: *serve.Client,
     opts: RunTuiOptions,
 ) !ExitSummary {
-    const no_color = env_map.get("NO_COLOR") != null;
+    const no_color = opts.no_color or env_map.get("NO_COLOR") != null;
 
     var tty_buf: [8192]u8 = undefined;
     var tty = try vaxis.Tty.init(io, &tty_buf);

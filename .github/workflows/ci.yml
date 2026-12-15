@@ -74,6 +74,13 @@ jobs:
           ./zig-out/bin/zbit --help >/dev/null
           ./zig-out/bin/zbit doctor --base-url http://127.0.0.1:1/v1 --json
 
+      - name: Verify isolated benchmark workloads and repeated sessions
+        run: |
+          python3 -B bench/run_benchmarks.py --build-mode fast --output-dir "$RUNNER_TEMP/zbit-bench"
+          python3 -B bench/check_regression.py "$RUNNER_TEMP/zbit-bench/baseline_results.json"
+          cat "$RUNNER_TEMP/zbit-bench/BASELINE_REPORT.md" >> "$GITHUB_STEP_SUMMARY"
+          python3 -B test/soak.py zig-out/bin/zbit --sessions 400 --turns 20 --max-fd-growth 2 --max-rss-growth-mib 16
+
   test-macos:
     name: macOS (Apple Silicon) Test Suite
     needs: lint-and-arch

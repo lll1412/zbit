@@ -923,6 +923,8 @@ fn lastNonEmptyThinkingIdx(lines_slice: []const RenderedLine, li: usize, run_end
 fn emitThinkingItem(
     ca: std.mem.Allocator,
     state: *TuiAppState,
+    md: *const md_mod.MarkdownStreamState,
+    row_cache: *state_mod.VisualRowCache,
     segs: []const md_mod.ThinkingSegment,
     now_ms: i64,
     lines_slice: []const RenderedLine,
@@ -945,7 +947,7 @@ fn emitThinkingItem(
     const folded_think = getFoldOverrideWithFallback(state, think_fk, fks.seg_fallback) orelse default_folded_think;
     const live_thought = latestThoughtLine(
         lines_slice[li..run_end],
-        if (tail_pending_seg != null) state.md.line_buf.items else "",
+        if (tail_pending_seg != null) md.line_buf.items else "",
     );
     const hdr_budget = if (in_group) @max(@as(usize, 8), body_text_w -| 4) else body_text_w;
     const raw_hdr = try formatThinkingHeaderBounded(state.language(), ca, t_stats, folded_think, tail_pending_seg != null and li == run_end, live_thought, hdr_budget, state.focus_layout);
@@ -1010,22 +1012,22 @@ fn emitThinkingItem(
         }
     }
     if (t_stats.any_think_active or delegate_tail) {
-        const active_elapsed_ms: u64 = if (state.md.activeThinkingElapsedMs()) |ms|
+        const active_elapsed_ms: u64 = if (md.activeThinkingElapsedMs()) |ms|
             @intCast(@max(@as(i64, 0), ms))
         else
             0;
-        state.row_cache.active_thinking.kind = .standalone;
-        state.row_cache.active_thinking.fold_is_folded = folded_think;
-        state.row_cache.active_thinking.in_group = in_group;
-        state.row_cache.active_thinking.outer_rail = outer;
-        state.row_cache.active_thinking.think_fk = think_fk;
-        state.row_cache.active_thinking.turn_num = turn_num;
-        state.row_cache.active_thinking.think_w = think_w;
-        state.row_cache.active_thinking.hdr_budget = hdr_budget;
-        state.row_cache.active_thinking.base_dur_ms = t_stats.think_dur_ms -| active_elapsed_ms;
-        state.row_cache.active_thinking.last_committed_thought_li = lastNonEmptyThinkingIdx(lines_slice, li, run_end);
-        state.row_cache.active_thinking.committed_body_rows = body_rows;
-        state.row_cache.active_thinking.tail_open = !folded_think and delegate_tail;
+        row_cache.active_thinking.kind = .standalone;
+        row_cache.active_thinking.fold_is_folded = folded_think;
+        row_cache.active_thinking.in_group = in_group;
+        row_cache.active_thinking.outer_rail = outer;
+        row_cache.active_thinking.think_fk = think_fk;
+        row_cache.active_thinking.turn_num = turn_num;
+        row_cache.active_thinking.think_w = think_w;
+        row_cache.active_thinking.hdr_budget = hdr_budget;
+        row_cache.active_thinking.base_dur_ms = t_stats.think_dur_ms -| active_elapsed_ms;
+        row_cache.active_thinking.last_committed_thought_li = lastNonEmptyThinkingIdx(lines_slice, li, run_end);
+        row_cache.active_thinking.committed_body_rows = body_rows;
+        row_cache.active_thinking.tail_open = !folded_think and delegate_tail;
     }
 }
 
@@ -1324,12 +1326,154 @@ fn turnIsFolded(state: *const TuiAppState, t: TurnSlice, total_turns: usize) boo
     return state.foldOverride(makeFoldKey(1, @as(usize, @intCast(shown_turn)))) orelse default_folded;
 }
 
+/// `session_id` is borrowed_in_cb for hashing only; nothing is retained.
+pub fn subagentFoldKey(session_id: []const u8) u64 {
+    const h = std.hash.Wyhash.hash(0, session_id) & 0x0000_FFFF_FFFF_FFFF;
+    return makeFoldKey(8, @intCast(h));
+}
+
+fn emitSubagentCard(
+    ca: std.mem.Allocator,
+    state: *const TuiAppState,
+    sub: *const state_mod.SubagentInfo,
+    turn_num: usize,
+    card_w: u16,
+    visual_rows: *std.ArrayList(VisualRow),
+    has_active_shimmer: *bool,
+) !void {
+    const sub_fk = subagentFoldKey(sub.session_id);
+    const folded = state.foldOverride(sub_fk) orelse true;
+    const is_active = sub.status.isActive();
+    if (is_active) has_active_shimmer.* = true;
+
+    const sid_dup = try ca.dupe(u8, sub.session_id);
+    const role_dup = try ca.dupe(u8, sub.role);
+    const obj_dup = try ca.dupe(u8, sub.objective);
+    const sum_dup = try ca.dupe(u8, sub.summary);
+    const iso_dup = try ca.dupe(u8, sub.isolation);
+
+    const lvl: u8 = switch (sub.status) {
+        .spawned, .running, .waiting => 0,
+        .completed => 1,
+        .failed => 2,
+        .interrupted, .needs_reconciliation => 3,
+    };
+
+    const snippet_src = if (sum_dup.len > 0 and !is_active) sum_dup else if (obj_dup.len > 0) obj_dup else sum_dup;
+    var dbuf: [32]u8 = undefined;
+    const dur_txt = if (sub.elapsed_ms > 0) theme.formatDurationCompact(&dbuf, sub.elapsed_ms) else "";
+    const hdr_text = if (dur_txt.len > 0)
+        try ca.print("[{s}] {s} · {d} steps · {s}", .{ role_dup, snippet_src, sub.steps, dur_txt })
+    else
+        try ca.print("[{s}] {s} · {d} steps", .{ role_dup, snippet_src, sub.steps });
+
+    const hdr_idx = visual_rows.items.len;
+    try visual_rows.append(ca, .{
+        .vkind = .subagent_card,
+        .turn_num = turn_num,
+        .level = lvl,
+        .is_active = is_active,
+        .fold_key = sub_fk,
+        .fold_is_folded = folded,
+        .text = hdr_text,
+        .subagent_meta = .{
+            .session_id = sid_dup,
+            .role = role_dup,
+            .objective = obj_dup,
+            .summary = sum_dup,
+            .isolation = iso_dup,
+            .status = sub.status,
+            .steps = sub.steps,
+            .tokens = sub.tokens,
+            .elapsed_ms = sub.elapsed_ms,
+            .background = sub.background,
+        },
+        .source_id = sub_fk,
+        .source_offset = 0,
+    });
+
+    if (!folded) {
+        const detail_w: usize = @max(@as(usize, 10), @as(usize, card_w) -| 5);
+        var row_off: usize = 0;
+        const meta_line = if (iso_dup.len > 0)
+            try ca.print("session {s} · {s} · {s}{s}", .{ sid_dup, sub.status.shortLabel(), iso_dup, if (sub.background) " · bg" else "" })
+        else
+            try ca.print("session {s} · {s}{s}", .{ sid_dup, sub.status.shortLabel(), if (sub.background) " · bg" else "" });
+        try visual_rows.append(ca, .{
+            .vkind = .subagent_detail,
+            .turn_num = turn_num,
+            .level = lvl,
+            .fold_rail = .middle,
+            .text = try truncateUtf8ToWidth(ca, meta_line, detail_w),
+            .source_id = sub_fk,
+            .source_offset = row_off,
+        });
+        row_off += 1;
+
+        if (sub.steps > 0 or sub.tokens > 0 or sub.elapsed_ms > 0) {
+            var ebuf: [32]u8 = undefined;
+            const el_s = if (sub.elapsed_ms > 0) theme.formatDurationCompact(&ebuf, sub.elapsed_ms) else "—";
+            const stats_line = try ca.print("steps {d} · tokens {d} · elapsed {s}", .{ sub.steps, sub.tokens, el_s });
+            try visual_rows.append(ca, .{
+                .vkind = .subagent_detail,
+                .turn_num = turn_num,
+                .level = lvl,
+                .fold_rail = .middle,
+                .text = try truncateUtf8ToWidth(ca, stats_line, detail_w),
+                .source_id = sub_fk,
+                .source_offset = row_off,
+            });
+            row_off += 1;
+        }
+
+        if (obj_dup.len > 0) {
+            const obj_full = try ca.print("objective: {s}", .{obj_dup});
+            for (try wrapTextToWidth(ca, obj_full, detail_w)) |chunk| {
+                try visual_rows.append(ca, .{
+                    .vkind = .subagent_detail,
+                    .turn_num = turn_num,
+                    .level = lvl,
+                    .fold_rail = .middle,
+                    .text = chunk,
+                    .source_id = sub_fk,
+                    .source_offset = row_off,
+                });
+                row_off += 1;
+            }
+        }
+
+        if (sum_dup.len > 0) {
+            const sum_full = try ca.print("summary: {s}", .{sum_dup});
+            for (try wrapTextToWidth(ca, sum_full, detail_w)) |chunk| {
+                try visual_rows.append(ca, .{
+                    .vkind = .subagent_detail,
+                    .turn_num = turn_num,
+                    .level = lvl,
+                    .fold_rail = .middle,
+                    .text = chunk,
+                    .source_id = sub_fk,
+                    .source_offset = row_off,
+                });
+                row_off += 1;
+            }
+        }
+
+        if (visual_rows.items.len > hdr_idx + 1) {
+            visual_rows.items[hdr_idx].fold_rail = .top;
+            visual_rows.items[visual_rows.items.len - 1].fold_rail = .bottom;
+        }
+    }
+}
+
 fn appendTurnRows(
     l0: std.mem.Allocator,
     ca: std.mem.Allocator,
     state: *TuiAppState,
+    md: *const md_mod.MarkdownStreamState,
+    row_cache: *state_mod.VisualRowCache,
     t: TurnSlice,
     total_turns: usize,
+    has_pre_turn: bool,
     has_pending_thinking: bool,
     now_ms: i64,
     ws_abs: []const u8,
@@ -1345,6 +1489,7 @@ fn appendTurnRows(
     consumed_pending_thinking: *bool,
     last_turn_folded: *bool,
     emit_changed_files: bool,
+    emit_subagents: bool,
     range: LayoutRange,
 ) !void {
     const shown_turn: u64 = if (t.turn_id > 0) t.turn_id else @as(u64, @intCast(t.turn_num));
@@ -1433,9 +1578,9 @@ fn appendTurnRows(
                 if (sp0.is_think) {
                     const tail_seg: ?usize = if (pend_active0) blk: {
                         consumed_pending_thinking.* = true;
-                        break :blk state.md.active_thinking_seg;
+                        break :blk md.active_thinking_seg;
                     } else null;
-                    try emitThinkingItem(ca, state, segs, now_ms, lines_slice, li, sp0.end_li, tail_seg, t.turn_num, card_w, body_text_w, false, res0.setting, visual_rows, has_active_shimmer);
+                    try emitThinkingItem(ca, state, md, row_cache, segs, now_ms, lines_slice, li, sp0.end_li, tail_seg, t.turn_num, card_w, body_text_w, false, res0.setting, visual_rows, has_active_shimmer);
                     if (sp0.end_li < t.end_li) {
                         const nxt = lines_slice[sp0.end_li];
                         if ((nxt.kind != .paragraph or nxt.text.len > 0) and nxt.kind != .tool_running and nxt.kind != .tool_ok and nxt.kind != .tool_err) {
@@ -1489,9 +1634,9 @@ fn appendTurnRows(
                 if (sp0.is_think) {
                     const tail_seg: ?usize = if (pend_active0) blk: {
                         consumed_pending_thinking.* = true;
-                        break :blk state.md.active_thinking_seg;
+                        break :blk md.active_thinking_seg;
                     } else null;
-                    try emitThinkingItem(ca, state, segs, now_ms, lines_slice, li, sp0.end_li, tail_seg, t.turn_num, card_w, body_text_w, false, res0.setting, visual_rows, has_active_shimmer);
+                    try emitThinkingItem(ca, state, md, row_cache, segs, now_ms, lines_slice, li, sp0.end_li, tail_seg, t.turn_num, card_w, body_text_w, false, res0.setting, visual_rows, has_active_shimmer);
                 } else {
                     try emitToolItem(l0, ca, state, ws_abs, lines_slice, li, sp0.end_li, t.turn_num, card_w, false, res0.setting, visual_rows, has_active_shimmer);
                 }
@@ -1525,7 +1670,7 @@ fn appendTurnRows(
                 if (res.placement != .hidden) {
                     if (sp.is_think) {
                         if (pa) group_owns_pending_thinking = true;
-                        const tseg: ?usize = if (pa) state.md.active_thinking_seg else null;
+                        const tseg: ?usize = if (pa) md.active_thinking_seg else null;
                         const ts = summarizeActivityRange(lines_slice[cur_i..sp.end_li], segs, tseg, now_ms);
                         if (ts.any_think_active) any_think_active = true;
                         total_dur_ms += ts.think_dur_ms;
@@ -1558,13 +1703,13 @@ fn appendTurnRows(
             }
             if (append_pending_think_to_group) {
                 var ps: ActivityRunStats = .{};
-                if (state.md.active_thinking_seg) |psi| {
+                if (md.active_thinking_seg) |psi| {
                     if (psi < segs.len) accumulateThinkingSeg(&ps, segs[psi], now_ms);
                 }
                 any_think_active = true;
                 total_dur_ms += ps.think_dur_ms;
                 appendUniqueCat(&cats, &cat_n, "Thought");
-                const fks = thinkingFoldKeys(lines_slice, lines_slice.len, lines_slice.len, state.md.active_thinking_seg, t.turn_num);
+                const fks = thinkingFoldKeys(lines_slice, lines_slice.len, lines_slice.len, md.active_thinking_seg, t.turn_num);
                 if (getFoldOverrideWithFallback(state, fks.primary, fks.seg_fallback) == false) {
                     any_child_user_expanded = true;
                 }
@@ -1574,14 +1719,14 @@ fn appendTurnRows(
             if (any_active) {
                 has_active_shimmer.* = true;
                 if (any_think_active and !any_tool_running) {
-                    const active_elapsed_ms: u64 = if (state.md.activeThinkingElapsedMs()) |ms|
+                    const active_elapsed_ms: u64 = if (md.activeThinkingElapsedMs()) |ms|
                         @intCast(@max(@as(i64, 0), ms))
                     else
                         0;
-                    state.row_cache.active_thinking.grouped_header_active = true;
-                    state.row_cache.active_thinking.grouped_steps = grouped_count;
-                    state.row_cache.active_thinking.grouped_base_dur_ms = total_dur_ms -| active_elapsed_ms;
-                    state.row_cache.active_thinking.grouped_hdr_budget = body_text_w;
+                    row_cache.active_thinking.grouped_header_active = true;
+                    row_cache.active_thinking.grouped_steps = grouped_count;
+                    row_cache.active_thinking.grouped_base_dur_ms = total_dur_ms -| active_elapsed_ms;
+                    row_cache.active_thinking.grouped_hdr_budget = body_text_w;
                 }
             }
             const group_fk = makeFoldKey(2, lineStableId(&lines_slice[li], li));
@@ -1648,9 +1793,9 @@ fn appendTurnRows(
                         if (sp.is_think) {
                             const tseg: ?usize = if (pa) blk: {
                                 consumed_pending_thinking.* = true;
-                                break :blk state.md.active_thinking_seg;
+                                break :blk md.active_thinking_seg;
                             } else null;
-                            try emitThinkingItem(ca, state, segs, now_ms, lines_slice, emit_i, sp.end_li, tseg, t.turn_num, card_w, body_text_w, true, res.setting, visual_rows, has_active_shimmer);
+                            try emitThinkingItem(ca, state, md, row_cache, segs, now_ms, lines_slice, emit_i, sp.end_li, tseg, t.turn_num, card_w, body_text_w, true, res.setting, visual_rows, has_active_shimmer);
                         } else {
                             try emitToolItem(l0, ca, state, ws_abs, lines_slice, emit_i, sp.end_li, t.turn_num, card_w, true, res.setting, visual_rows, has_active_shimmer);
                         }
@@ -1663,12 +1808,14 @@ fn appendTurnRows(
                     try emitThinkingItem(
                         ca,
                         state,
+                        md,
+                        row_cache,
                         segs,
                         now_ms,
                         lines_slice,
                         lines_slice.len,
                         lines_slice.len,
-                        state.md.active_thinking_seg,
+                        md.active_thinking_seg,
                         t.turn_num,
                         card_w,
                         body_text_w,
@@ -1681,7 +1828,7 @@ fn appendTurnRows(
                 }
                 if (visual_rows.items.len > grp_hdr_idx + 1) {
                     visual_rows.items[grp_hdr_idx].fold_rail = .top;
-                    if (!(state.row_cache.active_thinking.tail_open and state.row_cache.active_thinking.in_group)) {
+                    if (!(row_cache.active_thinking.tail_open and row_cache.active_thinking.in_group)) {
                         visual_rows.items[visual_rows.items.len - 1].outer_rail = .bottom;
                     }
                 }
@@ -1710,7 +1857,7 @@ fn appendTurnRows(
             const live = run_end == lines_slice.len and t.turn_num == total_turns;
             const tbl_rows = try formatAlignedTableVisualsCached(l0, ca, state.io_opt, ws_abs, lines_slice[li..run_end], body_text_w, &state.path_exists_cache, .{
                 .workbench = state.focus_layout,
-                .capture = if (live) &state.row_cache.tail_table else null,
+                .capture = if (live) &row_cache.tail_table else null,
             });
             var tbl_w: u16 = 0;
             for (tbl_rows) |tr| {
@@ -1735,7 +1882,7 @@ fn appendTurnRows(
                     .source_offset = tri,
                 });
             }
-            if (live) state.row_cache.tail_table.next_level = if (data_row_idx % 2 == 0) 1 else 2;
+            if (live) row_cache.tail_table.next_level = if (data_row_idx % 2 == 0) 1 else 2;
             li = run_end;
             continue;
         }
@@ -1972,6 +2119,16 @@ fn appendTurnRows(
         li += 1;
     }
 
+    if (emit_subagents and range.stop_li == t.end_li) {
+        for (state.subagents.items) |*sub| {
+            const belongs = (sub.turn_num == t.turn_num) or
+                (t.turn_num == 1 and !has_pre_turn and sub.turn_num == 0) or
+                (t.turn_num == total_turns and sub.turn_num > total_turns);
+            if (belongs) {
+                try emitSubagentCard(ca, state, sub, t.turn_num, card_w, visual_rows, has_active_shimmer);
+            }
+        }
+    }
     if (emit_changed_files and range.stop_li == t.end_li and state.timeline_prefs.changed_files and t.turn_num > 0 and t.end_li > t.user_end_li) {
         try appendTurnChangedFilesRow(ca, state.language(), state.focus_layout, lines_slice[t.user_end_li..t.end_li], t.turn_num, visual_rows);
     }
@@ -2051,7 +2208,7 @@ fn lastFocusKey(rc: *const VisualRowCache) ?u64 {
 /// End (exclusive) of the self-contained layout segment starting at `li`, or null when its rows may still change.
 /// A segment is a unit `appendTurnRows` lays out without looking past its end: one prose/list/heading line, a whole
 /// table run, a closed code fence or a whole activity run. Running tools and open thinking are never stable.
-fn stableSegmentEnd(state: *const TuiAppState, lines: []const RenderedLine, segs: []const md_mod.ThinkingSegment, li: usize, user_end_li: usize) ?usize {
+fn stableSegmentEnd(md: *const md_mod.MarkdownStreamState, lines: []const RenderedLine, segs: []const md_mod.ThinkingSegment, li: usize, user_end_li: usize) ?usize {
     switch (lines[li].kind) {
         .user_message => return if (li < user_end_li) user_end_li else null,
         .thinking, .tool_running, .tool_ok, .tool_err => {
@@ -2060,7 +2217,7 @@ fn stableSegmentEnd(state: *const TuiAppState, lines: []const RenderedLine, segs
                 switch (lines[cur].kind) {
                     .tool_running => return null,
                     .thinking => {
-                        if (state.md.in_thinking) return null;
+                        if (md.in_thinking) return null;
                         if (lines[cur].thinking_seg_idx) |si| {
                             if (si < segs.len and segs[si].end_ms == null) return null;
                         }
@@ -2089,11 +2246,11 @@ fn stableSegmentEnd(state: *const TuiAppState, lines: []const RenderedLine, segs
 
 /// Largest line index `b` (`from <= b < lines.len`) such that lines `[from, b)` form complete segments that are
 /// followed by a committed line, so their rows cannot change when more lines are appended.
-fn findStableBoundary(state: *const TuiAppState, lines: []const RenderedLine, segs: []const md_mod.ThinkingSegment, from: usize, user_end_li: usize) usize {
+fn findStableBoundary(md: *const md_mod.MarkdownStreamState, lines: []const RenderedLine, segs: []const md_mod.ThinkingSegment, from: usize, user_end_li: usize) usize {
     var li = from;
     var best = from;
     while (li < lines.len) {
-        const end = stableSegmentEnd(state, lines, segs, li, user_end_li) orelse break;
+        const end = stableSegmentEnd(md, lines, segs, li, user_end_li) orelse break;
         if (end >= lines.len) break;
         best = end;
         li = end;
@@ -2106,6 +2263,11 @@ fn findStableBoundary(state: *const TuiAppState, lines: []const RenderedLine, se
 fn advanceStableRows(
     l0: std.mem.Allocator,
     state: *TuiAppState,
+    md: *const md_mod.MarkdownStreamState,
+    rc: *state_mod.VisualRowCache,
+    is_root: bool,
+    is_running: bool,
+    has_pre_turn: bool,
     t: TurnSlice,
     total_turns: usize,
     now_ms: i64,
@@ -2117,7 +2279,6 @@ fn advanceStableRows(
     segs: []const md_mod.ThinkingSegment,
     prefix_len: usize,
 ) !void {
-    const rc = &state.row_cache;
     const min_stable_turn_lines: usize = 16;
     if (t.turn_num == 0 or turnIsFolded(state, t, total_turns) or (t.end_li -| t.start_li) < min_stable_turn_lines) {
         if (rc.stable_valid) {
@@ -2132,7 +2293,7 @@ fn advanceStableRows(
         .base = .{
             .prefix_end_li = t.start_li,
             .total_turns = total_turns,
-            .prefix_generation = state.md.prefix_generation,
+            .prefix_generation = md.prefix_generation,
             .card_w = card_w,
             .body_text_w = body_text_w,
             .view_mode = state.view_mode,
@@ -2142,16 +2303,17 @@ fn advanceStableRows(
             .fold_override_gen = state.fold_override_gen,
             .timeline_prefs_gen = state.timeline_prefs_gen,
             .path_generation = state.path_generation,
+            .subagents_gen = if (is_root) state.subagents_gen else 0,
             .valid = true,
         },
-        .edit_generation = state.md.edit_generation,
-        .is_running = state.is_running,
+        .edit_generation = md.edit_generation,
+        .is_running = is_running,
         .prefix_len = prefix_len,
     };
     const resumed = rc.stable_valid and rc.stable_key.matches(key) and
         rc.stable_end_li >= t.start_li and rc.stable_end_li <= t.end_li;
     const from = if (resumed) rc.stable_end_li else t.start_li;
-    const boundary = findStableBoundary(state, lines_slice, segs, from, t.user_end_li);
+    const boundary = findStableBoundary(md, lines_slice, segs, from, t.user_end_li);
     if (boundary <= from) {
         if (!resumed and rc.stable_valid) {
             rc.stable_valid = false;
@@ -2187,8 +2349,11 @@ fn advanceStableRows(
         l0,
         sa,
         state,
+        md,
+        rc,
         t,
         total_turns,
+        has_pre_turn,
         false,
         now_ms,
         ws_abs,
@@ -2203,6 +2368,7 @@ fn advanceStableRows(
         &shimmer,
         &consumed,
         &folded,
+        false,
         false,
         .{
             .start_li = from,
@@ -2231,15 +2397,29 @@ pub fn rebuildVisualRowCache(
     body_text_w: usize,
     card_w: u16,
 ) !void {
-    state.row_cache.active_thinking = .{};
+    return rebuildVisualRowCacheFor(l0, state, &state.md, &state.row_cache, true, cache_key, body_text_w, card_w);
+}
 
-    const now_ms = state.md.currentMs();
+/// `state`, `md`, and `row_cache` are borrowed_in_cb for cache rebuild; generated slices live in `row_cache` arena.
+pub fn rebuildVisualRowCacheFor(
+    l0: std.mem.Allocator,
+    state: *TuiAppState,
+    md: *const md_mod.MarkdownStreamState,
+    row_cache: *state_mod.VisualRowCache,
+    is_root: bool,
+    cache_key: VisualRowCacheKey,
+    body_text_w: usize,
+    card_w: u16,
+) !void {
+    row_cache.active_thinking = .{};
+
+    const now_ms = md.currentMs();
     const ws_abs = state.workspaceAbs();
     const prose_w = @min(if (state.focus_layout) @max(1, body_text_w -| 1) else body_text_w, prose_max_cols);
-    const lines_slice = state.md.lines.items;
-    const segs = state.md.thinking_segments.items;
-    const turn_starts = state.md.turn_starts.items;
-    const turn_ids = state.md.turn_ids.items;
+    const lines_slice = md.lines.items;
+    const segs = md.thinking_segments.items;
+    const turn_starts = md.turn_starts.items;
+    const turn_ids = md.turn_ids.items;
     const has_pre_turn = lines_slice.len > 0 and (turn_starts.len == 0 or turn_starts[0] > 0);
     const total_turns = turn_starts.len;
     const num_slices: usize = (if (has_pre_turn) @as(usize, 1) else 0) + total_turns;
@@ -2252,7 +2432,7 @@ pub fn rebuildVisualRowCache(
         const pkey: state_mod.PrefixRowCacheKey = .{
             .prefix_end_li = last_t.start_li,
             .total_turns = total_turns,
-            .prefix_generation = state.md.prefix_generation,
+            .prefix_generation = md.prefix_generation,
             .card_w = card_w,
             .body_text_w = body_text_w,
             .view_mode = state.view_mode,
@@ -2262,13 +2442,14 @@ pub fn rebuildVisualRowCache(
             .fold_override_gen = state.fold_override_gen,
             .timeline_prefs_gen = state.timeline_prefs_gen,
             .path_generation = state.path_generation,
+            .subagents_gen = if (is_root) state.subagents_gen else 0,
             .valid = true,
         };
-        if (state.row_cache.prefix_key.matches(pkey)) {
-            state.row_cache.prefix_hits += 1;
+        if (row_cache.prefix_key.matches(pkey)) {
+            row_cache.prefix_hits += 1;
         } else {
-            const prev_pk = state.row_cache.prefix_key;
-            const prev_pa_cap: usize = if (state.row_cache.prefix_arena) |par| par.queryCapacity() else std.math.maxInt(usize);
+            const prev_pk = row_cache.prefix_key;
+            const prev_pa_cap: usize = if (row_cache.prefix_arena) |par| par.queryCapacity() else std.math.maxInt(usize);
             const turn_delta: usize = pkey.total_turns -| prev_pk.total_turns;
             const can_extend_raw = prev_pk.valid and
                 turn_delta > 0 and
@@ -2282,8 +2463,9 @@ pub fn rebuildVisualRowCache(
                 pkey.fold_override_gen == prev_pk.fold_override_gen and
                 pkey.timeline_prefs_gen == prev_pk.timeline_prefs_gen and
                 pkey.path_generation == prev_pk.path_generation and
-                !state.row_cache.prefix_has_active_shimmer and
-                state.md.prefix_generation == prev_pk.prefix_generation +% @as(u64, @intCast(turn_delta)) and
+                pkey.subagents_gen == prev_pk.subagents_gen and
+                !row_cache.prefix_has_active_shimmer and
+                md.prefix_generation == prev_pk.prefix_generation +% @as(u64, @intCast(turn_delta)) and
                 prev_pa_cap <= 8 * 1024 * 1024;
 
             var kept_row_count: usize = 0;
@@ -2294,22 +2476,22 @@ pub fn rebuildVisualRowCache(
                 else
                     prev_pk.total_turns;
                 if (first_dirty_turn >= prev_pk.total_turns) {
-                    kept_row_count = state.row_cache.prefix_rows.len;
-                } else if (first_dirty_turn > 0 and first_dirty_turn < state.row_cache.prefix_turn_meta.len and
-                    state.row_cache.prefix_turn_meta[first_dirty_turn].has_rows)
+                    kept_row_count = row_cache.prefix_rows.len;
+                } else if (first_dirty_turn > 0 and first_dirty_turn < row_cache.prefix_turn_meta.len and
+                    row_cache.prefix_turn_meta[first_dirty_turn].has_rows)
                 {
                     // `first_row` lies after the turn separator; the re-laid-out turn emits its own, so drop it here.
                     const separator: usize = if (state.focus_layout and first_dirty_turn > 1) 1 else 0;
-                    kept_row_count = state.row_cache.prefix_turn_meta[first_dirty_turn].first_row -| separator;
+                    kept_row_count = row_cache.prefix_turn_meta[first_dirty_turn].first_row -| separator;
                 }
             }
 
-            if (state.row_cache.prefix_arena == null) {
-                state.row_cache.prefix_arena = std.heap.ArenaAllocator.init(l0);
+            if (row_cache.prefix_arena == null) {
+                row_cache.prefix_arena = std.heap.ArenaAllocator.init(l0);
             } else if (kept_row_count == 0) {
-                _ = state.row_cache.prefix_arena.?.reset(.{ .retain_with_limit = 1024 * 1024 });
+                _ = row_cache.prefix_arena.?.reset(.{ .retain_with_limit = 1024 * 1024 });
             }
-            const pa = state.row_cache.prefix_arena.?.allocator();
+            const pa = row_cache.prefix_arena.?.allocator();
             var p_rows: std.ArrayList(VisualRow) = .empty;
             var p_focus: std.ArrayList(state_mod.FocusableItem) = .empty;
             var p_shimmer = false;
@@ -2336,12 +2518,12 @@ pub fn rebuildVisualRowCache(
             }
 
             if (kept_row_count > 0) {
-                const copy_meta_n = @min(first_dirty_turn, @min(p_meta.len, state.row_cache.prefix_turn_meta.len));
+                const copy_meta_n = @min(first_dirty_turn, @min(p_meta.len, row_cache.prefix_turn_meta.len));
                 if (copy_meta_n > 0) {
-                    @memcpy(p_meta[0..copy_meta_n], state.row_cache.prefix_turn_meta[0..copy_meta_n]);
+                    @memcpy(p_meta[0..copy_meta_n], row_cache.prefix_turn_meta[0..copy_meta_n]);
                 }
-                try p_rows.appendSlice(pa, state.row_cache.prefix_rows[0..kept_row_count]);
-                for (state.row_cache.prefix_focus_items) |fit| {
+                try p_rows.appendSlice(pa, row_cache.prefix_rows[0..kept_row_count]);
+                for (row_cache.prefix_focus_items) |fit| {
                     if (fit.row < kept_row_count) {
                         try p_focus.append(pa, fit);
                         last_p_fk = fit.key;
@@ -2358,8 +2540,11 @@ pub fn rebuildVisualRowCache(
                     l0,
                     pa,
                     state,
+                    md,
+                    row_cache,
                     pt,
                     total_turns,
+                    has_pre_turn,
                     false,
                     now_ms,
                     ws_abs,
@@ -2375,56 +2560,57 @@ pub fn rebuildVisualRowCache(
                     &dummy_consumed,
                     &dummy_last_folded,
                     true,
+                    is_root,
                     .{ .start_li = pt.start_li, .stop_li = pt.end_li },
                 );
             }
             if (p_rows.items.len > kept_row_count) {
                 try collectFocusItems(pa, p_rows.items[kept_row_count..], kept_row_count, &p_focus, &last_p_fk);
             }
-            state.row_cache.prefix_rows = p_rows.items;
-            state.row_cache.prefix_turn_meta = p_meta;
-            state.row_cache.prefix_focus_items = p_focus.items;
-            state.row_cache.prefix_has_active_shimmer = p_shimmer;
-            state.row_cache.prefix_key = pkey;
+            row_cache.prefix_rows = p_rows.items;
+            row_cache.prefix_turn_meta = p_meta;
+            row_cache.prefix_focus_items = p_focus.items;
+            row_cache.prefix_has_active_shimmer = p_shimmer;
+            row_cache.prefix_key = pkey;
         }
     } else {
-        if (state.row_cache.prefix_arena) |*par| {
+        if (row_cache.prefix_arena) |*par| {
             _ = par.reset(.{ .retain_with_limit = 256 * 1024 });
         }
-        state.row_cache.prefix_rows = &.{};
-        state.row_cache.prefix_turn_meta = &.{};
-        state.row_cache.prefix_focus_items = &.{};
-        state.row_cache.prefix_has_active_shimmer = false;
-        state.row_cache.prefix_key.valid = false;
+        row_cache.prefix_rows = &.{};
+        row_cache.prefix_turn_meta = &.{};
+        row_cache.prefix_focus_items = &.{};
+        row_cache.prefix_has_active_shimmer = false;
+        row_cache.prefix_key.valid = false;
     }
 
-    if (state.row_cache.arena == null) {
-        state.row_cache.arena = std.heap.ArenaAllocator.init(l0);
+    if (row_cache.arena == null) {
+        row_cache.arena = std.heap.ArenaAllocator.init(l0);
     } else {
-        _ = state.row_cache.arena.?.reset(.{ .retain_with_limit = 512 * 1024 });
+        _ = row_cache.arena.?.reset(.{ .retain_with_limit = 512 * 1024 });
     }
-    var ca_counter = mem_mod.CountingAllocator.init(state.row_cache.arena.?.allocator());
+    var ca_counter = mem_mod.CountingAllocator.init(row_cache.arena.?.allocator());
     const ca = ca_counter.allocator();
 
     var visual_rows: std.ArrayList(VisualRow) = .empty;
     var footer_list: std.ArrayList(VisualRow) = .empty;
     var focus_list: std.ArrayList(state_mod.FocusableItem) = .empty;
-    var has_active_shimmer = state.row_cache.prefix_has_active_shimmer;
-    const prefix_len = state.row_cache.prefix_rows.len;
+    var has_active_shimmer = row_cache.prefix_has_active_shimmer;
+    const prefix_len = row_cache.prefix_rows.len;
     const turn_meta_cur: []TurnVisualMeta = if (num_slices > 0) try ca.alloc(TurnVisualMeta, 1) else &.{};
     if (turn_meta_cur.len > 0) turn_meta_cur[0] = .{};
 
-    state.row_cache.tail_table = .{};
+    row_cache.tail_table = .{};
     var consumed_pending_thinking = false;
-    const has_pending_thinking = state.md.in_thinking and (state.md.line_buf.items.len > 0 or state.md.active_thinking_seg != null);
+    const has_pending_thinking = md.in_thinking and (md.line_buf.items.len > 0 or md.active_thinking_seg != null);
     var last_turn_folded = false;
 
-    if (num_slices == 0) state.row_cache.stable_valid = false;
+    if (num_slices == 0) row_cache.stable_valid = false;
     if (num_slices > 0) {
         const last_t = getTurnSlice(lines_slice, turn_starts, turn_ids, has_pre_turn, num_slices - 1);
         // Rows of the finished blocks of the active turn are kept across streamed lines; only the open tail is laid out here.
-        try advanceStableRows(l0, state, last_t, total_turns, now_ms, ws_abs, prose_w, body_text_w, card_w, lines_slice, segs, prefix_len);
-        const rc = &state.row_cache;
+        try advanceStableRows(l0, state, md, row_cache, is_root, cache_key.is_running, has_pre_turn, last_t, total_turns, now_ms, ws_abs, prose_w, body_text_w, card_w, lines_slice, segs, prefix_len);
+        const rc = row_cache;
         const resumed = rc.stable_valid;
         var range: LayoutRange = .{ .start_li = last_t.start_li, .stop_li = last_t.end_li };
         if (resumed) {
@@ -2444,8 +2630,11 @@ pub fn rebuildVisualRowCache(
             l0,
             ca,
             state,
+            md,
+            row_cache,
             last_t,
             total_turns,
+            has_pre_turn,
             has_pending_thinking,
             now_ms,
             ws_abs,
@@ -2461,19 +2650,20 @@ pub fn rebuildVisualRowCache(
             &consumed_pending_thinking,
             &last_turn_folded,
             false,
+            is_root,
             range,
         );
 
         // Pending thinking preview when in active thinking block (live duration/body uses O(1) tail & render)
         if (has_pending_thinking and !consumed_pending_thinking and !last_turn_folded) {
-            const raw_p = state.md.line_buf.items;
+            const raw_p = md.line_buf.items;
             var p_stats: ActivityRunStats = .{};
-            if (state.md.active_thinking_seg) |psi| {
+            if (md.active_thinking_seg) |psi| {
                 if (psi < segs.len) accumulateThinkingSeg(&p_stats, segs[psi], now_ms);
             }
-            const is_act = p_stats.any_think_active or state.md.in_thinking;
+            const is_act = p_stats.any_think_active or md.in_thinking;
             if (is_act) has_active_shimmer = true;
-            const fks = thinkingFoldKeys(lines_slice, lines_slice.len, lines_slice.len, state.md.active_thinking_seg, total_turns);
+            const fks = thinkingFoldKeys(lines_slice, lines_slice.len, lines_slice.len, md.active_thinking_seg, total_turns);
             const pend_think_fk = fks.primary;
             const folded_think = getFoldOverrideWithFallback(state, pend_think_fk, fks.seg_fallback) orelse
                 !state.effectiveDefaultExpanded(state.timeline_prefs.detail.thinking.details);
@@ -2490,45 +2680,49 @@ pub fn rebuildVisualRowCache(
                 .source_id = pend_think_fk,
                 .source_offset = 0,
             });
-            const active_elapsed_ms: u64 = if (state.md.activeThinkingElapsedMs()) |ms|
+            const active_elapsed_ms: u64 = if (md.activeThinkingElapsedMs()) |ms|
                 @intCast(@max(@as(i64, 0), ms))
             else
                 0;
-            state.row_cache.active_thinking.kind = .standalone;
-            state.row_cache.active_thinking.fold_is_folded = folded_think;
-            state.row_cache.active_thinking.in_group = false;
-            state.row_cache.active_thinking.outer_rail = .none;
-            state.row_cache.active_thinking.think_fk = pend_think_fk;
-            state.row_cache.active_thinking.turn_num = total_turns;
-            state.row_cache.active_thinking.think_w = @max(@as(usize, 8), @as(usize, card_w) -| 5);
-            state.row_cache.active_thinking.hdr_budget = body_text_w;
-            state.row_cache.active_thinking.base_dur_ms = p_stats.think_dur_ms -| active_elapsed_ms;
-            state.row_cache.active_thinking.last_committed_thought_li = null;
-            state.row_cache.active_thinking.committed_body_rows = 0;
-            state.row_cache.active_thinking.tail_open = !folded_think;
+            row_cache.active_thinking.kind = .standalone;
+            row_cache.active_thinking.fold_is_folded = folded_think;
+            row_cache.active_thinking.in_group = false;
+            row_cache.active_thinking.outer_rail = .none;
+            row_cache.active_thinking.think_fk = pend_think_fk;
+            row_cache.active_thinking.turn_num = total_turns;
+            row_cache.active_thinking.think_w = @max(@as(usize, 8), @as(usize, card_w) -| 5);
+            row_cache.active_thinking.hdr_budget = body_text_w;
+            row_cache.active_thinking.base_dur_ms = p_stats.think_dur_ms -| active_elapsed_ms;
+            row_cache.active_thinking.last_committed_thought_li = null;
+            row_cache.active_thinking.committed_body_rows = 0;
+            row_cache.active_thinking.tail_open = !folded_think;
         }
 
         // Current turn changed-files footer stays AFTER live tail_rows (P1-03)
         if (!last_turn_folded and state.timeline_prefs.changed_files and last_t.turn_num > 0 and last_t.end_li > last_t.user_end_li) {
             try appendTurnChangedFilesRow(ca, state.language(), state.focus_layout, lines_slice[last_t.user_end_li..last_t.end_li], last_t.turn_num, &footer_list);
         }
+    } else if (is_root and state.subagents.items.len > 0) {
+        for (state.subagents.items) |*sub| {
+            try emitSubagentCard(ca, state, sub, 0, card_w, &visual_rows, &has_active_shimmer);
+        }
     }
 
-    var last_c_fk: ?u64 = lastFocusKey(&state.row_cache);
+    var last_c_fk: ?u64 = lastFocusKey(row_cache);
     try collectFocusItems(ca, visual_rows.items, 0, &focus_list, &last_c_fk);
 
-    state.row_cache.rows = visual_rows.items;
-    state.row_cache.footer_rows = footer_list.items;
-    state.row_cache.turn_meta = turn_meta_cur;
-    state.row_cache.focus_items = focus_list.items;
-    state.row_cache.total_turns = total_turns;
-    state.row_cache.last_turn_id = if (total_turns > 0) state.md.turnIdAt(total_turns - 1) else 0;
-    state.row_cache.last_turn_folded = last_turn_folded;
-    state.row_cache.key = cache_key;
-    state.row_cache.has_active_shimmer = has_active_shimmer;
-    state.row_cache.last_build_bytes = ca_counter.bytes_allocated;
-    state.row_cache.tail_valid = false;
-    state.row_cache.misses += 1;
+    row_cache.rows = visual_rows.items;
+    row_cache.footer_rows = footer_list.items;
+    row_cache.turn_meta = turn_meta_cur;
+    row_cache.focus_items = focus_list.items;
+    row_cache.total_turns = total_turns;
+    row_cache.last_turn_id = if (total_turns > 0) md.turnIdAt(total_turns - 1) else 0;
+    row_cache.last_turn_folded = last_turn_folded;
+    row_cache.key = cache_key;
+    row_cache.has_active_shimmer = has_active_shimmer;
+    row_cache.last_build_bytes = ca_counter.bytes_allocated;
+    row_cache.tail_valid = false;
+    row_cache.misses += 1;
 }
 
 pub fn rebuildTailRows(
@@ -2537,37 +2731,50 @@ pub fn rebuildTailRows(
     body_text_w: usize,
     card_w: u16,
 ) !void {
-    const pend_kind = state.md.previewCurrentLine();
+    return rebuildTailRowsFor(l0, state, &state.md, &state.row_cache, state.is_running, body_text_w, card_w);
+}
+
+/// `state`, `md`, and `row_cache` are borrowed_in_cb for tail cache rebuild.
+pub fn rebuildTailRowsFor(
+    l0: std.mem.Allocator,
+    state: *TuiAppState,
+    md: *const md_mod.MarkdownStreamState,
+    row_cache: *state_mod.VisualRowCache,
+    is_running: bool,
+    body_text_w: usize,
+    card_w: u16,
+) !void {
+    const pend_kind = md.previewCurrentLine();
     if (pend_kind == .thinking) {
-        const at = state.row_cache.active_thinking;
-        if (at.tail_open and !state.row_cache.last_turn_folded) {
-            if (state.row_cache.tail_valid and
-                state.row_cache.tail_generation == state.md.content_generation and
-                state.row_cache.tail_body_w == body_text_w and
-                state.row_cache.tail_card_w == card_w and
-                state.row_cache.tail_working_tenth == null)
+        const at = row_cache.active_thinking;
+        if (at.tail_open and !row_cache.last_turn_folded) {
+            if (row_cache.tail_valid and
+                row_cache.tail_generation == md.content_generation and
+                row_cache.tail_body_w == body_text_w and
+                row_cache.tail_card_w == card_w and
+                row_cache.tail_working_tenth == null)
             {
                 return;
             }
 
-            const full_buf = state.md.line_buf.items;
+            const full_buf = md.line_buf.items;
             const preview_src = boundUtf8PrefixBytes(full_buf, max_tail_preview_bytes);
             const truncated_tail = full_buf.len > preview_src.len;
             const outer: state_mod.FoldRail = if (at.in_group) .middle else .none;
 
             // Count existing non-footer thinking lines in tail_rows for incremental long-line prefix reuse
             var prev_body_count: usize = 0;
-            for (state.row_cache.tail_rows) |tr| {
+            for (row_cache.tail_rows) |tr| {
                 if (tr.vkind == .thinking_line and tr.fold_rail != .footer and !std.mem.eql(u8, tr.text, "… (tail truncated)")) {
                     prev_body_count += 1;
                 }
             }
-            const prev_ta_cap: usize = if (state.row_cache.tail_arena) |tar| tar.queryCapacity() else std.math.maxInt(usize);
-            const can_reuse_prefix = state.row_cache.tail_valid and
-                state.row_cache.tail_arena != null and
-                state.row_cache.tail_body_w == body_text_w and
-                state.row_cache.tail_card_w == card_w and
-                state.row_cache.tail_working_tenth == null and
+            const prev_ta_cap: usize = if (row_cache.tail_arena) |tar| tar.queryCapacity() else std.math.maxInt(usize);
+            const can_reuse_prefix = row_cache.tail_valid and
+                row_cache.tail_arena != null and
+                row_cache.tail_body_w == body_text_w and
+                row_cache.tail_card_w == card_w and
+                row_cache.tail_working_tenth == null and
                 prev_body_count >= 3 and
                 prev_ta_cap <= 512 * 1024;
 
@@ -2575,23 +2782,23 @@ pub fn rebuildTailRows(
             var resume_off: usize = 0;
             if (can_reuse_prefix) {
                 const cand = prev_body_count - 2;
-                const cand_off = state.row_cache.tail_rows[cand].source_offset;
+                const cand_off = row_cache.tail_rows[cand].source_offset;
                 if (cand_off > 0 and cand_off <= preview_src.len) {
                     reuse_count = cand;
                     resume_off = cand_off;
                 }
             }
 
-            if (state.row_cache.tail_arena == null) {
-                state.row_cache.tail_arena = std.heap.ArenaAllocator.init(l0);
+            if (row_cache.tail_arena == null) {
+                row_cache.tail_arena = std.heap.ArenaAllocator.init(l0);
             } else if (reuse_count == 0) {
-                _ = state.row_cache.tail_arena.?.reset(.{ .retain_with_limit = 128 * 1024 });
+                _ = row_cache.tail_arena.?.reset(.{ .retain_with_limit = 128 * 1024 });
             }
-            const ta = state.row_cache.tail_arena.?.allocator();
+            const ta = row_cache.tail_arena.?.allocator();
             var tail_list: std.ArrayList(VisualRow) = .empty;
             var tail_body_rows: usize = 0;
             if (reuse_count > 0) {
-                try tail_list.appendSlice(ta, state.row_cache.tail_rows[0..reuse_count]);
+                try tail_list.appendSlice(ta, row_cache.tail_rows[0..reuse_count]);
                 for (tail_list.items) |*kr| {
                     kr.fold_rail = .middle;
                     kr.outer_rail = outer;
@@ -2650,49 +2857,49 @@ pub fn rebuildTailRows(
             if (at.in_group and tail_list.items.len > 0) {
                 tail_list.items[tail_list.items.len - 1].outer_rail = .bottom;
             }
-            state.row_cache.tail_rows = tail_list.items;
-            state.row_cache.tail_generation = state.md.content_generation;
-            state.row_cache.tail_body_w = body_text_w;
-            state.row_cache.tail_card_w = card_w;
-            state.row_cache.tail_working_tenth = null;
-            state.row_cache.tail_valid = true;
+            row_cache.tail_rows = tail_list.items;
+            row_cache.tail_generation = md.content_generation;
+            row_cache.tail_body_w = body_text_w;
+            row_cache.tail_card_w = card_w;
+            row_cache.tail_working_tenth = null;
+            row_cache.tail_valid = true;
             return;
         }
-        state.row_cache.tail_rows = &.{};
-        state.row_cache.tail_working_tenth = null;
-        state.row_cache.tail_valid = false;
+        row_cache.tail_rows = &.{};
+        row_cache.tail_working_tenth = null;
+        row_cache.tail_valid = false;
         return;
     }
 
-    if (state.md.line_buf.items.len == 0 or state.row_cache.last_turn_folded) {
+    if (md.line_buf.items.len == 0 or row_cache.last_turn_folded) {
         // A newline in an active answer is not a new wait for the model.
-        const lines = state.md.lines.items;
+        const lines = md.lines.items;
         const awaiting_response = lines.len > 0 and switch (lines[lines.len - 1].kind) {
             .paragraph => lines.len >= 2 and lines[lines.len - 2].kind == .user_message and lines[lines.len - 1].text.len == 0,
             .tool_ok, .tool_err, .tool_output, .thinking, .user_message => true,
             else => false,
         };
-        if (state.is_running and awaiting_response and pend_kind != .thinking and !state.row_cache.last_turn_folded and !state.row_cache.has_active_shimmer) {
-            const now_ms = state.md.currentMs();
+        if (is_running and awaiting_response and pend_kind != .thinking and !row_cache.last_turn_folded and !row_cache.has_active_shimmer) {
+            const now_ms = md.currentMs();
             const elapsed_ms: u64 = if (state.turn_start_ms > 0 and now_ms >= state.turn_start_ms)
                 @intCast(now_ms - state.turn_start_ms)
             else
                 0;
             const tenth: u64 = @divFloor(elapsed_ms, 100);
-            if (state.row_cache.tail_valid and
-                state.row_cache.tail_generation == state.md.content_generation and
-                state.row_cache.tail_body_w == body_text_w and
-                state.row_cache.tail_card_w == card_w and
-                state.row_cache.tail_working_tenth == tenth)
+            if (row_cache.tail_valid and
+                row_cache.tail_generation == md.content_generation and
+                row_cache.tail_body_w == body_text_w and
+                row_cache.tail_card_w == card_w and
+                row_cache.tail_working_tenth == tenth)
             {
                 return;
             }
-            if (state.row_cache.tail_arena == null) {
-                state.row_cache.tail_arena = std.heap.ArenaAllocator.init(l0);
+            if (row_cache.tail_arena == null) {
+                row_cache.tail_arena = std.heap.ArenaAllocator.init(l0);
             } else {
-                _ = state.row_cache.tail_arena.?.reset(.{ .retain_with_limit = 128 * 1024 });
+                _ = row_cache.tail_arena.?.reset(.{ .retain_with_limit = 128 * 1024 });
             }
-            const ta = state.row_cache.tail_arena.?.allocator();
+            const ta = row_cache.tail_arena.?.allocator();
             var dur_buf: [32]u8 = undefined;
             const dur_str = theme.formatDurationCompact(&dur_buf, elapsed_ms);
             const raw_work = if (state.focus_layout) try state.language().print(ta, "◐ ◷ Waiting · {s}", "◐ ◷ 等待响应 · {s}", .{dur_str}) else try ta.print("◐ Working · {s}", .{dur_str});
@@ -2700,61 +2907,61 @@ pub fn rebuildTailRows(
             var tail_list: std.ArrayList(VisualRow) = .empty;
             try tail_list.append(ta, .{
                 .vkind = .thinking_header,
-                .turn_num = state.row_cache.total_turns,
+                .turn_num = row_cache.total_turns,
                 .is_active = true,
                 .text = work_txt,
             });
-            state.row_cache.tail_rows = tail_list.items;
-            state.row_cache.tail_generation = state.md.content_generation;
-            state.row_cache.tail_body_w = body_text_w;
-            state.row_cache.tail_card_w = card_w;
-            state.row_cache.tail_working_tenth = tenth;
-            state.row_cache.tail_valid = true;
+            row_cache.tail_rows = tail_list.items;
+            row_cache.tail_generation = md.content_generation;
+            row_cache.tail_body_w = body_text_w;
+            row_cache.tail_card_w = card_w;
+            row_cache.tail_working_tenth = tenth;
+            row_cache.tail_valid = true;
             return;
         }
-        state.row_cache.tail_rows = &.{};
-        state.row_cache.tail_working_tenth = null;
-        state.row_cache.tail_valid = false;
+        row_cache.tail_rows = &.{};
+        row_cache.tail_working_tenth = null;
+        row_cache.tail_valid = false;
         return;
     }
-    if (state.row_cache.tail_valid and
-        state.row_cache.tail_generation == state.md.content_generation and
-        state.row_cache.tail_body_w == body_text_w and
-        state.row_cache.tail_card_w == card_w and
-        state.row_cache.tail_working_tenth == null)
+    if (row_cache.tail_valid and
+        row_cache.tail_generation == md.content_generation and
+        row_cache.tail_body_w == body_text_w and
+        row_cache.tail_card_w == card_w and
+        row_cache.tail_working_tenth == null)
     {
         return;
     }
 
-    if (state.row_cache.tail_arena == null) {
-        state.row_cache.tail_arena = std.heap.ArenaAllocator.init(l0);
+    if (row_cache.tail_arena == null) {
+        row_cache.tail_arena = std.heap.ArenaAllocator.init(l0);
     } else {
-        _ = state.row_cache.tail_arena.?.reset(.{ .retain_with_limit = 128 * 1024 });
+        _ = row_cache.tail_arena.?.reset(.{ .retain_with_limit = 128 * 1024 });
     }
-    const ta = state.row_cache.tail_arena.?.allocator();
-    const total_turns = state.row_cache.total_turns;
+    const ta = row_cache.tail_arena.?.allocator();
+    const total_turns = row_cache.total_turns;
     var tail_list: std.ArrayList(VisualRow) = .empty;
-    const bounded_buf = boundUtf8PrefixBytes(state.md.line_buf.items, max_tail_preview_bytes);
+    const bounded_buf = boundUtf8PrefixBytes(md.line_buf.items, max_tail_preview_bytes);
     const prose_w = @min(if (state.focus_layout) @max(1, body_text_w -| 1) else body_text_w, prose_max_cols);
 
     const trimmed = std.mem.trimStart(u8, bounded_buf, " \t");
     const fence = std.mem.startsWith(u8, trimmed, "```");
     const possible_fence = trimmed.len > 0 and std.mem.startsWith(u8, "``", trimmed);
-    const possible_marker = !state.md.in_code_fence and trimmed.len > 0 and
+    const possible_marker = !md.in_code_fence and trimmed.len > 0 and
         (std.mem.startsWith(u8, "####", trimmed) or std.mem.startsWith(u8, "--", trimmed) or std.mem.eql(u8, trimmed, "+"));
     if (possible_marker or possible_fence) {
         // Do not flash raw block markers before the next character disambiguates them.
     } else if (fence) {
-        if (state.md.in_code_fence) {
+        if (md.in_code_fence) {
             try tail_list.append(ta, .{ .vkind = .code_close, .turn_num = total_turns });
         } else {
             const lang = std.mem.trim(u8, trimmed[3..], " \t\r");
             try tail_list.append(ta, .{ .vkind = .code_open, .turn_num = total_turns, .text = try ta.dupe(u8, lang) });
         }
-    } else if (!state.md.in_code_fence and trimmed.len > 0 and trimmed[0] == '|') {
+    } else if (!md.in_code_fence and trimmed.len > 0 and trimmed[0] == '|') {
         // Reuse the committed geometry. Only parse the unfinished row on each
         // frame, without turning a raw pipe-delimited paragraph into a table.
-        const geometry = state.row_cache.tail_table;
+        const geometry = row_cache.tail_table;
         const content = std.mem.trim(u8, trimmed, " \t|:");
         if (!geometry.stacked and content.len > 0) {
             const line = RenderedLine{ .kind = .table_row, .text = try ta.dupe(u8, trimmed) };
@@ -2776,7 +2983,7 @@ pub fn rebuildTailRows(
         }
     } else switch (pend_kind) {
         .code_line => {
-            const cur_no: u32 = @intCast(@min(state.md.pendingCodeLineNo(), @as(usize, std.math.maxInt(u32))));
+            const cur_no: u32 = @intCast(@min(md.pendingCodeLineNo(), @as(usize, std.math.maxInt(u32))));
             const gw = if (state.codeLineNumbers()) codeGutterWidth(cur_no) else 0;
             const code_w = codeContentWidth(card_w, gw);
             const src_c = if (!state.timeline_prefs.wrap_code)
@@ -2860,12 +3067,12 @@ pub fn rebuildTailRows(
         },
     }
 
-    state.row_cache.tail_rows = tail_list.items;
-    state.row_cache.tail_generation = state.md.content_generation;
-    state.row_cache.tail_body_w = body_text_w;
-    state.row_cache.tail_card_w = card_w;
-    state.row_cache.tail_working_tenth = null;
-    state.row_cache.tail_valid = true;
+    row_cache.tail_rows = tail_list.items;
+    row_cache.tail_generation = md.content_generation;
+    row_cache.tail_body_w = body_text_w;
+    row_cache.tail_card_w = card_w;
+    row_cache.tail_working_tenth = null;
+    row_cache.tail_valid = true;
 }
 
 pub fn visualRowAt(committed: []const VisualRow, tail: []const VisualRow, idx: usize) VisualRow {
@@ -2946,13 +3153,21 @@ fn visualRowAuthoritativeTurnId(cache: *const state_mod.VisualRowCache, vr: Visu
 }
 
 pub fn captureScrollAnchor(state: *TuiAppState) void {
-    const cache = &state.row_cache;
+    captureScrollAnchorFor(&state.row_cache, &state.timeline_vp, &state.scroll_anchor);
+}
+
+/// `cache`, `vp`, and `anchor_out` are borrowed_in_cb for the frame.
+pub fn captureScrollAnchorFor(
+    cache: *const state_mod.VisualRowCache,
+    vp: *const theme.ListViewport,
+    anchor_out: *?state_mod.ScrollAnchor,
+) void {
     const total = cacheTotalRows(cache);
     if (total == 0) {
-        state.scroll_anchor = null;
+        anchor_out.* = null;
         return;
     }
-    const off = @min(state.timeline_vp.scroll_offset, total - 1);
+    const off = @min(vp.scroll_offset, total - 1);
     var probe = off;
     const probe_end = @min(total, off + 6);
     var chosen = cacheVisualRowAt(cache, probe);
@@ -2960,7 +3175,7 @@ pub fn captureScrollAnchor(state: *TuiAppState) void {
         probe += 1;
         chosen = cacheVisualRowAt(cache, probe);
     }
-    state.scroll_anchor = .{
+    anchor_out.* = .{
         .turn_id = visualRowAuthoritativeTurnId(cache, chosen),
         .block_id = chosen.source_id,
         .source_offset = chosen.source_offset,
@@ -2969,10 +3184,19 @@ pub fn captureScrollAnchor(state: *TuiAppState) void {
 }
 
 pub fn restoreScrollAnchor(state: *TuiAppState, anch: state_mod.ScrollAnchor, vis_body_h: u16) void {
-    const cache = &state.row_cache;
+    restoreScrollAnchorFor(&state.row_cache, &state.timeline_vp, anch, vis_body_h);
+}
+
+/// `cache` and `vp` are borrowed_in_cb for scroll restoration.
+pub fn restoreScrollAnchorFor(
+    cache: *const state_mod.VisualRowCache,
+    vp: *theme.ListViewport,
+    anch: state_mod.ScrollAnchor,
+    vis_body_h: u16,
+) void {
     const total = cacheTotalRows(cache);
     if (total == 0) {
-        state.timeline_vp.scroll_offset = 0;
+        vp.scroll_offset = 0;
         return;
     }
     const max_off = total -| @as(usize, @max(@as(u16, 1), vis_body_h));
@@ -3010,8 +3234,8 @@ pub fn restoreScrollAnchor(state: *TuiAppState, anch: state_mod.ScrollAnchor, vi
         }
     }
 
-    const target_row = best_row orelse turn_first_row orelse @min(state.timeline_vp.scroll_offset, max_off);
-    state.timeline_vp.scroll_offset = @min(target_row -| anch.screen_row, max_off);
+    const target_row = best_row orelse turn_first_row orelse @min(vp.scroll_offset, max_off);
+    vp.scroll_offset = @min(target_row -| anch.screen_row, max_off);
 }
 
 // ── Block focus (Alt+Up/Down) and Ctrl+O ─────────────────────────────────────
