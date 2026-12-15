@@ -187,6 +187,7 @@ pub const FinishReason = enum {
     length,
     content_filter,
     err,
+    unknown,
 };
 
 pub const DiscardReason = enum {
@@ -209,8 +210,10 @@ pub const Usage = struct {
 };
 
 pub const TurnStats = struct {
-    finish: FinishReason = .stop,
+    finish: FinishReason = .unknown,
     saw_finish_reason: bool = false,
+    saw_terminal_finish: bool = false,
+    saw_stream_error: bool = false,
     usage: Usage = .{},
     attempt_id: u64 = 0,
     sse_frames: u32 = 0,
@@ -227,6 +230,7 @@ pub const TurnStats = struct {
 pub const Delta = union(enum) {
     text: []const u8, // borrowed_in_cb
     reasoning: []const u8, // borrowed_in_cb
+    tool_arg_bytes: usize,
     tool_begin: struct { index: u16, id: []const u8, name: []const u8 }, // borrowed_in_cb
     tool_args: struct { index: u16, chunk: []const u8 }, // borrowed_in_cb
     tool_ready: struct { index: u16, attempt_id: u64, args_sha256: [32]u8 },
@@ -309,6 +313,14 @@ pub fn streamChat(
 
     const max_attempts: usize = @as(usize, req_parts.opts.retry.max_retries) + 1;
     const watch = effectiveStreamWatch(req_parts.opts);
+    const max_sse_frame_bytes: usize = @max(@as(usize, 256), pool.caps.max_sse_frame_bytes);
+    const caller_half = frame_buf.len / 2;
+    var raw_buf: []u8 = frame_buf[0..caller_half];
+    var data_buf: []u8 = frame_buf[caller_half..];
+    var leased_scratch: ?net.SseFrameScratch = null;
+    defer if (leased_scratch) |ls| pool.releaseSseScratch(io, ls);
+    var dom_arena: std.heap.ArenaAllocator = .init(pool.client.allocator);
+    defer dom_arena.deinit();
     var attempt_idx: usize = 0;
 
     while (attempt_idx < max_attempts) : (attempt_idx += 1) {
@@ -322,7 +334,11 @@ pub fn streamChat(
             io,
             pool,
             turn_arena,
-            frame_buf,
+            &raw_buf,
+            &data_buf,
+            &leased_scratch,
+            &dom_arena,
+            max_sse_frame_bytes,
             req_parts,
             uri,
             auth_hdr,
@@ -388,7 +404,11 @@ fn runSingleStreamAttempt(
     io: std.Io,
     pool: *net.ConnPool,
     turn_arena: std.mem.Allocator,
-    frame_buf: []u8,
+    raw_buf_ptr: *[]u8,
+    data_buf_ptr: *[]u8,
+    leased_scratch_ptr: *?net.SseFrameScratch,
+    dom_arena: *std.heap.ArenaAllocator,
+    max_sse_frame_bytes: usize,
     req_parts: RequestParts,
     uri: std.Uri,
     auth_hdr: std.http.Client.Request.Headers.Value,
@@ -586,14 +606,14 @@ fn runSingleStreamAttempt(
     var transfer_buf: [16 * 1024]u8 = undefined;
     const body_reader = response.reader(&transfer_buf);
 
-    // 将 frame_buf 划分为前一半接收滑动窗口、后一半存多行 data: 拼接视图（0 堆分配）
-    const half = frame_buf.len / 2;
-    const raw_buf = frame_buf[0..half];
-    const data_buf = frame_buf[half..];
-    var raw_len: usize = 0;
+    // Fixed L4 framing buffers pre-reserved outside the SSE receive loop (0 framing allocs in hot loop).
+    var raw_start: usize = 0;
+    var raw_end: usize = 0;
+    var sse_cursor: net.SseScanCursor = .{};
 
-    const scanner: net.SseScanner = .{ .max_frame_bytes = raw_buf.len };
+    const scanner: net.SseScanner = .{ .max_frame_bytes = max_sse_frame_bytes };
     var acc = StreamAcc.init(turn_arena, cur_attempt_id);
+    try acc.reserveInitial();
     var stats: TurnStats = .{ .attempt_id = cur_attempt_id };
     var saw_done = false;
     var first_delta_ms: ?i64 = null;
@@ -602,7 +622,26 @@ fn runSingleStreamAttempt(
     while (true) {
         if (watch.isCancelled()) return error.Interrupted;
         var eof = false;
-        const space = raw_buf[raw_len..];
+
+        if (raw_end == raw_buf_ptr.*.len) {
+            if (raw_start > 0) {
+                const rem = raw_end - raw_start;
+                if (rem > 0) std.mem.copyForwards(u8, raw_buf_ptr.*[0..rem], raw_buf_ptr.*[raw_start..raw_end]);
+                raw_start = 0;
+                raw_end = rem;
+            } else if (leased_scratch_ptr.* == null and max_sse_frame_bytes > raw_buf_ptr.*.len) {
+                const ls = try pool.acquireSseScratch(io, max_sse_frame_bytes);
+                @memcpy(ls.raw[0..raw_end], raw_buf_ptr.*[0..raw_end]);
+                leased_scratch_ptr.* = ls;
+                raw_buf_ptr.* = ls.raw;
+                data_buf_ptr.* = ls.data;
+            } else {
+                acc.discard();
+                return error.SseFrameTooLarge;
+            }
+        }
+
+        const space = raw_buf_ptr.*[raw_end..];
         if (space.len > 0) {
             const phase_cap = if (first_delta_ms == null) pool.caps.first_byte_timeout_ms else pool.caps.read_idle_timeout_ms;
             const wait_ms = remainingAttemptTimeoutMs(phase_cap, attempt_cap_ms, attempt_start_ms, io) orelse {
@@ -643,7 +682,7 @@ fn runSingleStreamAttempt(
                 const take_n = @min(space.len, chunk.len);
                 @memcpy(space[0..take_n], chunk[0..take_n]);
                 body_reader.toss(take_n);
-                raw_len += take_n;
+                raw_end += take_n;
             } else |err| switch (err) {
                 error.EndOfStream => {
                     if (watch.isCancelled()) return error.Interrupted;
@@ -671,14 +710,49 @@ fn runSingleStreamAttempt(
             }
         }
 
-        while (raw_len > 0) {
-            switch (scanner.nextFrame(raw_buf[0..raw_len])) {
+        while (raw_start < raw_end) {
+            switch (scanner.nextFrameIncremental(raw_buf_ptr.*[raw_start..raw_end], &sse_cursor, eof)) {
                 .frame => |f| {
-                    const data = try net.SseScanner.extractDataInto(f.data, data_buf);
-                    const rem = raw_len - f.consumed;
-                    if (rem > 0) std.mem.copyForwards(u8, raw_buf[0..rem], raw_buf[f.consumed..raw_len]);
-                    raw_len = rem;
+                    const frame_meta = net.SseScanner.extractFrameInto(f.data, data_buf_ptr.*) catch |err| switch (err) {
+                        error.BufferTooSmall => blk: {
+                            if (leased_scratch_ptr.* == null and max_sse_frame_bytes > data_buf_ptr.*.len and f.data.len <= max_sse_frame_bytes) {
+                                const f_off = @intFromPtr(f.data.ptr) - @intFromPtr(raw_buf_ptr.*.ptr);
+                                const ls = try pool.acquireSseScratch(io, max_sse_frame_bytes);
+                                @memcpy(ls.raw[raw_start..raw_end], raw_buf_ptr.*[raw_start..raw_end]);
+                                leased_scratch_ptr.* = ls;
+                                raw_buf_ptr.* = ls.raw;
+                                data_buf_ptr.* = ls.data;
+                                const f_copy = raw_buf_ptr.*[f_off .. f_off + f.data.len];
+                                break :blk net.SseScanner.extractFrameInto(f_copy, data_buf_ptr.*) catch {
+                                    acc.discard();
+                                    return error.SseFrameTooLarge;
+                                };
+                            }
+                            acc.discard();
+                            return error.SseFrameTooLarge;
+                        },
+                    };
+                    const data = frame_meta.data;
+                    raw_start += f.consumed;
+                    if (raw_start == raw_end) {
+                        raw_start = 0;
+                        raw_end = 0;
+                    }
 
+                    if (frame_meta.is_error_event) {
+                        stats.finish = .err;
+                        stats.saw_stream_error = true;
+                        stats.saw_terminal_finish = true;
+                        acc.discard();
+                        on_delta(ctx, .{ .attempt_discarded = .{ .attempt_id = cur_attempt_id, .reason = .malformed_stream } }) catch {};
+                        if (req_parts.opts.err_detail) |ed| {
+                            ed.* = if (data.len > 0)
+                                formatHttpErrorDetail(turn_arena, "ProviderStreamError", .ok, data) catch &.{}
+                            else
+                                turn_arena.dupe(u8, "ProviderStreamError: event=error") catch &.{};
+                        }
+                        return error.ProviderStreamError;
+                    }
                     if (data.len == 0) continue;
                     stats.sse_frames += 1;
                     if (std.mem.eql(u8, std.mem.trim(u8, data, " \t"), "[DONE]")) {
@@ -688,27 +762,53 @@ fn runSingleStreamAttempt(
                     if (first_delta_ms == null) {
                         first_delta_ms = nowMs(io);
                     }
-                    try processSseJson(turn_arena, data, &acc, &stats, on_delta, ctx);
+                    {
+                        defer _ = dom_arena.reset(.{ .retain_with_limit = max_sse_frame_bytes });
+                        processSseJsonWithDomAlloc(dom_arena.allocator(), data, &acc, &stats, on_delta, ctx, req_parts.opts.err_detail) catch |err| {
+                            acc.discard();
+                            on_delta(ctx, .{ .attempt_discarded = .{ .attempt_id = cur_attempt_id, .reason = .malformed_stream } }) catch {};
+                            return err;
+                        };
+                    }
                     if (first_text_abs_ms == null and stats.first_text_ms != 0) {
                         first_text_abs_ms = nowMs(io);
                     }
                 },
                 .need_more => break,
-                .too_large => return error.SseFrameTooLarge,
+                .too_large => {
+                    acc.discard();
+                    return error.SseFrameTooLarge;
+                },
                 .protocol_err, .eof => break,
             }
         }
         if (saw_done or eof) break;
     }
 
-    if (watch.isCancelled()) return error.Interrupted;
+    if (watch.isCancelled()) {
+        acc.discard();
+        return error.Interrupted;
+    }
 
-    // 流式未收到 [DONE] 且无任何 finish_reason 的半截断连接，视为上游中途断连并安全回滚重试（Pi ended-without-finish 模式）
-    if (!saw_done and !stats.saw_finish_reason) {
+    // 流式未收到 [DONE] 且无任何 terminal finish_reason 的半截断连接，视为上游中途断连并安全回滚重试（Pi ended-without-finish 模式）
+    if (!saw_done and !stats.saw_terminal_finish) {
+        acc.discard();
         if (attempt_idx + 1 < max_attempts) {
             return .{ .retry = .{ .delay_ms = computeRetryDelayMs(req_parts.opts.retry, attempt_idx, null) } };
         }
+        try on_delta(ctx, .{ .attempt_discarded = .{ .attempt_id = cur_attempt_id, .reason = .eof_before_commit } });
         return error.HttpBodyReadFailed;
+    }
+
+    if (saw_done and !stats.saw_terminal_finish) {
+        if (acc.hasActiveCalls()) {
+            acc.discard();
+            try on_delta(ctx, .{ .attempt_discarded = .{ .attempt_id = cur_attempt_id, .reason = .malformed_stream } });
+            return error.HttpBodyReadFailed;
+        }
+        if (stats.finish == .unknown) {
+            stats.finish = .stop;
+        }
     }
 
     const end_ms = nowMs(io);
@@ -739,10 +839,31 @@ fn runSingleStreamAttempt(
     // Release InferenceGate permit BEFORE emitting final finish callbacks.
     if (permit) |*p| p.release();
 
-    if (stats.finish == .length or stats.finish == .content_filter) {
+    if (stats.saw_stream_error or stats.finish == .err or stats.finish == .unknown) {
+        acc.discard();
+        try on_delta(ctx, .{ .attempt_discarded = .{ .attempt_id = cur_attempt_id, .reason = .malformed_stream } });
+        return error.HttpBodyReadFailed;
+    } else if (stats.finish == .length or stats.finish == .content_filter) {
+        {
+            defer acc.discard();
+            try acc.emitPendingBeginsBeforeDiscard(on_delta, ctx);
+        }
         try on_delta(ctx, .{ .attempt_discarded = .{ .attempt_id = cur_attempt_id, .reason = .truncated_length } });
     } else if (stats.finish == .tool_calls) {
-        try acc.flushReady(on_delta, ctx);
+        acc.flushReady(on_delta, ctx) catch |err| {
+            acc.discard();
+            on_delta(ctx, .{ .attempt_discarded = .{ .attempt_id = cur_attempt_id, .reason = .malformed_stream } }) catch {};
+            return err;
+        };
+    } else if (stats.finish == .stop) {
+        if (stats.saw_terminal_finish and acc.hasActiveCalls()) {
+            stats.finish = .tool_calls;
+            acc.flushReady(on_delta, ctx) catch |err| {
+                acc.discard();
+                on_delta(ctx, .{ .attempt_discarded = .{ .attempt_id = cur_attempt_id, .reason = .malformed_stream } }) catch {};
+                return err;
+            };
+        }
     }
     try on_delta(ctx, .{ .finish = stats.finish });
     return .{ .ok = stats };
@@ -1363,20 +1484,333 @@ fn formatHttpErrorDetail(alloc: std.mem.Allocator, err_name: []const u8, status:
     return alloc.print("{s} ({d}): {s}", .{ err_name, code, excerpt });
 }
 
+const max_tool_call_slots: usize = 128;
+const max_tool_meta_bytes: usize = 256;
+const max_total_tool_arg_bytes: usize = 32 * 1024 * 1024;
+
 const ToolSlotAcc = struct {
     active: bool = false,
-    id: []const u8 = "",
-    name: []const u8 = "",
+    begun: bool = false,
+    id_complete: bool = false,
+    saw_explicit_idx: bool = false,
+    id_buf: std.ArrayList(u8) = .empty,
+    name_buf: std.ArrayList(u8) = .empty,
     args: std.ArrayList(u8) = .empty,
+    json_depth: u32 = 0,
+    json_started: bool = false,
+    json_closed: bool = false,
+    json_invalid: bool = false,
+    json_in_str: bool = false,
+    json_escaped: bool = false,
+
+    fn feedJsonArgs(self: *ToolSlotAcc, chunk: []const u8) void {
+        if (self.json_invalid) return;
+        for (chunk) |ch| {
+            if (self.json_closed) {
+                if (ch != ' ' and ch != '\t' and ch != '\r' and ch != '\n') {
+                    self.json_invalid = true;
+                    return;
+                }
+                continue;
+            }
+            if (!self.json_started) {
+                if (ch == ' ' or ch == '\t' or ch == '\r' or ch == '\n') continue;
+                if (ch != '{') {
+                    self.json_invalid = true;
+                    return;
+                }
+                self.json_started = true;
+                self.json_depth = 1;
+                continue;
+            }
+            if (self.json_in_str) {
+                if (self.json_escaped) {
+                    self.json_escaped = false;
+                } else if (ch == '\\') {
+                    self.json_escaped = true;
+                } else if (ch == '"') {
+                    self.json_in_str = false;
+                }
+                continue;
+            }
+            if (ch == '"') {
+                self.json_in_str = true;
+            } else if (ch == '{') {
+                self.json_depth += 1;
+            } else if (ch == '}') {
+                if (self.json_depth == 0) {
+                    self.json_invalid = true;
+                    return;
+                }
+                self.json_depth -= 1;
+                if (self.json_depth == 0) {
+                    self.json_closed = true;
+                }
+            }
+        }
+    }
+
+    fn hasCompleteJsonObject(self: *const ToolSlotAcc) bool {
+        return self.json_started and self.json_closed and !self.json_invalid;
+    }
 };
 
 const StreamAcc = struct {
     arena: std.mem.Allocator,
     attempt_id: u64,
-    slots: [16]ToolSlotAcc = @splat(.{}),
+    slots: std.ArrayList(ToolSlotAcc) = .empty,
+    index_remap: [max_tool_call_slots]?u16 = @splat(null),
+    last_slot_idx: ?u16 = null,
+    positional_slots: std.ArrayList(u16) = .empty,
+    total_arg_bytes: usize = 0,
 
     fn init(arena: std.mem.Allocator, attempt_id: u64) StreamAcc {
         return .{ .arena = arena, .attempt_id = attempt_id };
+    }
+
+    fn reserveInitial(self: *StreamAcc) !void {
+        try self.slots.ensureTotalCapacity(self.arena, max_tool_call_slots);
+        try self.positional_slots.ensureTotalCapacity(self.arena, max_tool_call_slots);
+    }
+
+    fn discard(self: *StreamAcc) void {
+        self.slots.clearRetainingCapacity();
+        self.index_remap = @splat(null);
+        self.positional_slots.clearRetainingCapacity();
+        self.last_slot_idx = null;
+        self.total_arg_bytes = 0;
+    }
+
+    fn hasActiveCalls(self: *const StreamAcc) bool {
+        for (self.slots.items) |slot| {
+            if (slot.active) return true;
+        }
+        return false;
+    }
+
+    fn unfinishedActiveSlotCount(self: *const StreamAcc) usize {
+        var c: usize = 0;
+        for (self.slots.items) |slot| {
+            if (slot.active and !slot.hasCompleteJsonObject()) c += 1;
+        }
+        return c;
+    }
+
+    fn indexedActiveSlotCount(self: *const StreamAcc) usize {
+        var c: usize = 0;
+        for (self.slots.items) |slot| {
+            if (slot.active and slot.saw_explicit_idx) c += 1;
+        }
+        return c;
+    }
+
+    fn ensureSlot(self: *StreamAcc, idx: u16) !*ToolSlotAcc {
+        if (idx >= max_tool_call_slots) return error.InvalidToolIndex;
+        while (self.slots.items.len <= idx) {
+            try self.slots.append(self.arena, .{});
+        }
+        return &self.slots.items[idx];
+    }
+
+    const SlotRef = struct { idx: u16, slot: *ToolSlotAcc };
+
+    fn isSlotBoundToAnyWireIdx(self: *const StreamAcc, slot_idx: u16) bool {
+        for (self.index_remap) |mapped| {
+            if (mapped != null and mapped.? == slot_idx) return true;
+        }
+        return false;
+    }
+
+    fn allocNextFreeSlot(self: *StreamAcc) !SlotRef {
+        for (self.slots.items, 0..) |*slot, i| {
+            const idx: u16 = @intCast(i);
+            if (!slot.active and !self.isSlotBoundToAnyWireIdx(idx)) {
+                slot.* = .{};
+                self.last_slot_idx = idx;
+                return .{ .idx = idx, .slot = slot };
+            }
+        }
+        const next_i = self.slots.items.len;
+        if (next_i >= max_tool_call_slots) return error.TooManyToolCalls;
+        const idx: u16 = @intCast(next_i);
+        const slot = try self.ensureSlot(idx);
+        self.last_slot_idx = idx;
+        return .{ .idx = idx, .slot = slot };
+    }
+
+    fn findSlotById(self: *StreamAcc, id_str: []const u8) ?SlotRef {
+        for (self.slots.items, 0..) |*slot, i| {
+            if (slot.active and slot.id_buf.items.len > 0 and std.mem.eql(u8, slot.id_buf.items, id_str)) {
+                return .{ .idx = @intCast(i), .slot = slot };
+            }
+        }
+        return null;
+    }
+
+    fn isSlotBoundToOtherWireIdx(self: *const StreamAcc, slot_idx: u16, wire_idx: u16) bool {
+        for (self.index_remap, 0..) |mapped, wi| {
+            if (wi != wire_idx and mapped != null and mapped.? == slot_idx) return true;
+        }
+        return false;
+    }
+
+    fn resolveSlot(
+        self: *StreamAcc,
+        explicit_idx: ?i64,
+        id_opt: ?[]const u8,
+        name_opt: ?[]const u8,
+        arr_pos: usize,
+        arr_len: usize,
+    ) !SlotRef {
+        if (explicit_idx) |raw_idx| {
+            if (raw_idx < 0 or raw_idx >= max_tool_call_slots) return error.InvalidToolIndex;
+            const raw_u16: u16 = @intCast(raw_idx);
+            const eff_idx: u16 = if (self.index_remap[raw_u16]) |mapped|
+                mapped
+            else if (self.isSlotBoundToOtherWireIdx(raw_u16, raw_u16)) blk: {
+                const created = try self.allocNextFreeSlot();
+                self.index_remap[raw_u16] = created.idx;
+                break :blk created.idx;
+            } else blk: {
+                self.index_remap[raw_u16] = raw_u16;
+                break :blk raw_u16;
+            };
+            const slot = try self.ensureSlot(eff_idx);
+            slot.saw_explicit_idx = true;
+            if (slot.active) {
+                if (id_opt) |id_str| {
+                    if (slot.id_buf.items.len > 0 and !std.mem.eql(u8, slot.id_buf.items, id_str)) {
+                        // Index collision vs split ID fragment: collide when slot already began, has a complete
+                        // JSON args object, carries a new function name when name is already set, or ID was finalized.
+                        if (slot.begun or slot.hasCompleteJsonObject() or (name_opt != null and slot.name_buf.items.len > 0) or slot.id_complete) {
+                            if (self.findSlotById(id_str)) |existing| {
+                                self.index_remap[raw_u16] = existing.idx;
+                                self.last_slot_idx = existing.idx;
+                                return existing;
+                            }
+                            const created = try self.allocNextFreeSlot();
+                            created.slot.saw_explicit_idx = true;
+                            self.index_remap[raw_u16] = created.idx;
+                            return created;
+                        }
+                    }
+                }
+            }
+            self.last_slot_idx = eff_idx;
+            return .{ .idx = eff_idx, .slot = slot };
+        }
+
+        if (id_opt) |id_str| {
+            if (self.findSlotById(id_str)) |existing| {
+                self.last_slot_idx = existing.idx;
+                return existing;
+            }
+            // Single unindexed chunk carrying a partial ID may complete a pending slot whose ID isn't finalized yet.
+            if (arr_len == 1) {
+                if (self.last_slot_idx) |last_idx| {
+                    if (last_idx < self.slots.items.len) {
+                        const prev = &self.slots.items[last_idx];
+                        if (prev.active and !prev.begun and !prev.hasCompleteJsonObject() and
+                            ((prev.id_buf.items.len == 0 and (name_opt == null or prev.name_buf.items.len == 0)) or
+                                (prev.id_buf.items.len > 0 and !prev.id_complete and (name_opt == null or prev.name_buf.items.len == 0))))
+                        {
+                            return .{ .idx = last_idx, .slot = prev };
+                        }
+                    }
+                }
+            }
+            return try self.allocNextFreeSlot();
+        }
+
+        if (arr_len > 1) {
+            if (name_opt == null) {
+                if (self.positional_slots.items.len == arr_len and arr_pos < self.positional_slots.items.len) {
+                    const mapped_idx = self.positional_slots.items[arr_pos];
+                    if (mapped_idx < self.slots.items.len) {
+                        self.last_slot_idx = mapped_idx;
+                        return .{ .idx = mapped_idx, .slot = &self.slots.items[mapped_idx] };
+                    }
+                }
+                return error.AmbiguousToolCallContinuation;
+            }
+            return try self.allocNextFreeSlot();
+        }
+
+        if (arr_pos == 0) {
+            if (name_opt == null and (self.positional_slots.items.len > 1 or self.unfinishedActiveSlotCount() > 1 or self.indexedActiveSlotCount() > 1)) {
+                return error.AmbiguousToolCallContinuation;
+            }
+            if (self.last_slot_idx) |last_idx| {
+                if (last_idx < self.slots.items.len) {
+                    const prev = &self.slots.items[last_idx];
+                    const can_continue_unfinished = prev.active and !prev.begun and !prev.hasCompleteJsonObject() and (prev.args.items.len == 0 or prev.name_buf.items.len == 0);
+                    if (name_opt != null and can_continue_unfinished) {
+                        if (self.unfinishedActiveSlotCount() > 1) return error.AmbiguousToolCallContinuation;
+                        return .{ .idx = last_idx, .slot = prev };
+                    }
+                    const starts_new = (name_opt != null) and !can_continue_unfinished;
+                    if (!starts_new) {
+                        return .{ .idx = last_idx, .slot = prev };
+                    }
+                }
+            } else if (name_opt == null) {
+                return error.AmbiguousToolCallContinuation;
+            }
+        }
+        return try self.allocNextFreeSlot();
+    }
+
+    fn appendArgs(self: *StreamAcc, slot: *ToolSlotAcc, chunk: []const u8) !void {
+        if (self.total_arg_bytes + chunk.len > max_total_tool_arg_bytes) {
+            return error.ToolArgsTooLarge;
+        }
+        self.total_arg_bytes += chunk.len;
+        slot.feedJsonArgs(chunk);
+        try slot.args.appendSlice(self.arena, chunk);
+    }
+
+    fn maybeEmitBegin(
+        self: *StreamAcc,
+        idx: u16,
+        slot: *ToolSlotAcc,
+        force: bool,
+        on_delta: *const fn (ctx: *anyopaque, delta: Delta) anyerror!void,
+        ctx: *anyopaque,
+    ) !void {
+        if (!slot.active or slot.begun) return;
+        if (slot.id_buf.items.len == 0 or slot.name_buf.items.len == 0) return;
+        if (!force and !(slot.args.items.len > 0 and slot.hasCompleteJsonObject())) return;
+
+        slot.begun = true;
+        try on_delta(ctx, .{ .tool_begin = .{
+            .index = idx,
+            .id = slot.id_buf.items,
+            .name = slot.name_buf.items,
+        } });
+        if (slot.args.items.len > 0) {
+            try on_delta(ctx, .{ .tool_args = .{
+                .index = idx,
+                .chunk = slot.args.items,
+            } });
+        }
+        _ = self;
+    }
+
+    fn emitPendingBeginsBeforeDiscard(
+        self: *StreamAcc,
+        on_delta: *const fn (ctx: *anyopaque, delta: Delta) anyerror!void,
+        ctx: *anyopaque,
+    ) !void {
+        for (self.slots.items, 0..) |*slot, idx| {
+            if (!slot.active or slot.begun) continue;
+            if (slot.id_buf.items.len == 0 or slot.name_buf.items.len == 0) continue;
+            slot.begun = true;
+            try on_delta(ctx, .{ .tool_begin = .{
+                .index = @intCast(idx),
+                .id = slot.id_buf.items,
+                .name = slot.name_buf.items,
+            } });
+        }
     }
 
     fn flushReady(
@@ -1384,12 +1818,36 @@ const StreamAcc = struct {
         on_delta: *const fn (ctx: *anyopaque, delta: Delta) anyerror!void,
         ctx: *anyopaque,
     ) !void {
-        for (&self.slots, 0..) |*slot, idx| {
+        for (self.slots.items) |slot| {
             if (!slot.active) continue;
+            if (slot.name_buf.items.len == 0) return error.ProtocolError;
+            if (slot.begun and !slot.hasCompleteJsonObject()) return error.ProtocolError;
+        }
+        for (self.slots.items, 0..) |*slot, idx| {
+            if (!slot.active) continue;
+            const slot_idx: u16 = @intCast(idx);
+            if (slot.id_buf.items.len == 0) {
+                var cand_seq: usize = idx;
+                while (true) : (cand_seq += 1) {
+                    const synth = try self.arena.print("call_{d}_{d}", .{ self.attempt_id, cand_seq });
+                    var collision = false;
+                    for (self.slots.items) |other| {
+                        if (other.active and std.mem.eql(u8, other.id_buf.items, synth)) {
+                            collision = true;
+                            break;
+                        }
+                    }
+                    if (!collision) {
+                        try slot.id_buf.appendSlice(self.arena, synth);
+                        break;
+                    }
+                }
+            }
+            try self.maybeEmitBegin(slot_idx, slot, true, on_delta, ctx);
             var sha: [32]u8 = undefined;
             std.crypto.hash.sha2.Sha256.hash(slot.args.items, &sha, .{});
             try on_delta(ctx, .{ .tool_ready = .{
-                .index = @intCast(idx),
+                .index = slot_idx,
                 .attempt_id = self.attempt_id,
                 .args_sha256 = sha,
             } });
@@ -1450,6 +1908,46 @@ fn nowMs(io: std.Io) i64 {
     return @intCast(@divTrunc(std.Io.Timestamp.now(io, .awake).nanoseconds, std.time.ns_per_ms));
 }
 
+fn applyFunctionDelta(
+    acc: *StreamAcc,
+    idx: u16,
+    slot: *ToolSlotAcc,
+    fn_obj: std.json.ObjectMap,
+    name_opt: ?[]const u8,
+    id_repeated: bool,
+    on_delta: *const fn (ctx: *anyopaque, delta: Delta) anyerror!void,
+    ctx: *anyopaque,
+) !void {
+    if (name_opt) |name_str| {
+        slot.active = true;
+        if (slot.begun) {
+            if (!std.mem.eql(u8, slot.name_buf.items, name_str)) {
+                return error.ProtocolError;
+            }
+        } else {
+            const is_repeated_meta = std.mem.eql(u8, slot.name_buf.items, name_str) and
+                (id_repeated or fn_obj.get("arguments") != null);
+            if (!is_repeated_meta) {
+                if (slot.name_buf.items.len + name_str.len > max_tool_meta_bytes) {
+                    return error.ToolMetadataTooLarge;
+                }
+                try slot.name_buf.appendSlice(acc.arena, name_str);
+            }
+        }
+    }
+    if (fn_obj.get("arguments")) |av| if (av == .string and av.string.len > 0) {
+        slot.active = true;
+        try on_delta(ctx, .{ .tool_arg_bytes = av.string.len });
+        try acc.appendArgs(slot, av.string);
+        if (slot.begun) {
+            try on_delta(ctx, .{ .tool_args = .{
+                .index = idx,
+                .chunk = av.string,
+            } });
+        }
+    };
+}
+
 fn processSseJson(
     arena: std.mem.Allocator,
     json_bytes: []const u8,
@@ -1458,13 +1956,59 @@ fn processSseJson(
     on_delta: *const fn (ctx: *anyopaque, delta: Delta) anyerror!void,
     ctx: *anyopaque,
 ) !void {
-    const parsed = try std.json.parseFromSlice(std.json.Value, arena, json_bytes, .{ .ignore_unknown_fields = true });
+    return processSseJsonWithErrDetail(arena, json_bytes, acc, stats, on_delta, ctx, null);
+}
+
+fn processSseJsonWithErrDetail(
+    arena: std.mem.Allocator,
+    json_bytes: []const u8,
+    acc: *StreamAcc,
+    stats: *TurnStats,
+    on_delta: *const fn (ctx: *anyopaque, delta: Delta) anyerror!void,
+    ctx: *anyopaque,
+    err_detail: ?*[]u8,
+) !void {
+    return processSseJsonWithDomAlloc(arena, json_bytes, acc, stats, on_delta, ctx, err_detail);
+}
+
+fn processSseJsonWithDomAlloc(
+    dom_alloc: std.mem.Allocator,
+    json_bytes: []const u8,
+    acc: *StreamAcc,
+    stats: *TurnStats,
+    on_delta: *const fn (ctx: *anyopaque, delta: Delta) anyerror!void,
+    ctx: *anyopaque,
+    err_detail: ?*[]u8,
+) !void {
+    var stack_buf: [16 * 1024]u8 = undefined;
+    var bfa: std.heap.BufferFirstAllocator = .init(&stack_buf, dom_alloc);
+    const parsed = try std.json.parseFromSlice(std.json.Value, bfa.allocator(), json_bytes, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
 
     const root = switch (parsed.value) {
         .object => |o| o,
         else => return error.InvalidSseJson,
     };
+
+    if (root.get("error")) |ev| {
+        if (ev != .null) {
+            stats.finish = .err;
+            stats.saw_stream_error = true;
+            stats.saw_terminal_finish = true;
+            stats.saw_finish_reason = true;
+            if (isContextOverflowBody(json_bytes)) {
+                return error.ContextOverflow;
+            }
+            if (err_detail) |ed| {
+                const excerpt = extractHttpErrorText(acc.arena, json_bytes) catch "";
+                ed.* = if (excerpt.len > 0)
+                    acc.arena.print("ProviderStreamError: {s}", .{excerpt}) catch &.{}
+                else
+                    acc.arena.dupe(u8, "ProviderStreamError") catch &.{};
+            }
+            return error.ProviderStreamError;
+        }
+    }
 
     if (root.get("usage")) |uv| {
         if (uv == .object) {
@@ -1544,6 +2088,19 @@ fn processSseJson(
 
     if (ch0.get("delta")) |dv| if (dv == .object) {
         const do = dv.object;
+        if (stats.saw_terminal_finish) {
+            const has_post_delta =
+                (if (do.get("reasoning_content")) |v| v == .string and v.string.len > 0 else false) or
+                (if (do.get("reasoning")) |v| v == .string and v.string.len > 0 else false) or
+                (if (do.get("content")) |v| v == .string and v.string.len > 0 else false) or
+                (if (do.get("tool_calls")) |v| v == .array and v.array.items.len > 0 else false) or
+                (if (do.get("function_call")) |v| v == .object else false);
+            if (has_post_delta) {
+                stats.finish = .err;
+                stats.saw_stream_error = true;
+                return error.ProtocolError;
+            }
+        }
         if (do.get("reasoning_content")) |rv| if (rv == .string and rv.string.len > 0) {
             if (stats.first_text_ms == 0) stats.first_text_ms = 1;
             try on_delta(ctx, .{ .reasoning = rv.string });
@@ -1557,53 +2114,124 @@ fn processSseJson(
             try on_delta(ctx, .{ .text = cv.string });
         };
         if (do.get("tool_calls")) |tcv| if (tcv == .array) {
-            for (tcv.array.items) |tc_val| {
+            const arr_len = tcv.array.items.len;
+            if (arr_len > max_tool_call_slots) return error.TooManyToolCalls;
+            var frame_slots: [max_tool_call_slots]u16 = undefined;
+            var frame_slot_count: usize = 0;
+            for (tcv.array.items, 0..) |tc_val, arr_pos| {
                 if (tc_val != .object) continue;
                 const tco = tc_val.object;
-                const idx: u16 = if (tco.get("index")) |iv| if (iv == .integer) @intCast(iv.integer) else 0 else 0;
-                if (idx >= acc.slots.len) continue;
-                const slot = &acc.slots[idx];
+                const explicit_idx: ?i64 = if (tco.get("index")) |iv| switch (iv) {
+                    .integer => |n| n,
+                    .null => null,
+                    else => return error.InvalidToolIndex,
+                } else null;
+                const id_opt: ?[]const u8 = if (tco.get("id")) |idv|
+                    if (idv == .string and idv.string.len > 0) idv.string else null
+                else
+                    null;
+                const fn_obj: ?std.json.ObjectMap = if (tco.get("function")) |fv|
+                    if (fv == .object) fv.object else null
+                else
+                    null;
+                const name_opt: ?[]const u8 = if (fn_obj) |fo|
+                    if (fo.get("name")) |nv|
+                        if (nv == .string and nv.string.len > 0) nv.string else null
+                    else
+                        null
+                else
+                    null;
 
-                var began = false;
-                if (tco.get("id")) |idv| if (idv == .string and idv.string.len > 0) {
-                    slot.id = try arena.dupe(u8, idv.string);
-                    began = true;
-                };
-                if (tco.get("function")) |fv| if (fv == .object) {
-                    if (fv.object.get("name")) |nv| if (nv == .string and nv.string.len > 0) {
-                        slot.name = try arena.dupe(u8, nv.string);
-                        began = true;
-                    };
-                    if (!slot.active and began) {
-                        slot.active = true;
-                        try on_delta(ctx, .{ .tool_begin = .{
-                            .index = idx,
-                            .id = slot.id,
-                            .name = slot.name,
-                        } });
+                const prev_last_slot = acc.last_slot_idx;
+                const resolved = try acc.resolveSlot(explicit_idx, id_opt, name_opt, arr_pos, arr_len);
+                const idx = resolved.idx;
+                const slot = resolved.slot;
+                // When streaming switches to a new tool slot, flush any previously completed slot so speculative
+                // tool consumers (e.g. DST-3) observe `.tool_begin`+`.tool_args` without prematurely freezing an active slot's name.
+                if (prev_last_slot) |prev_i| {
+                    if (prev_i != idx and prev_i < acc.slots.items.len) {
+                        try acc.maybeEmitBegin(prev_i, &acc.slots.items[prev_i], false, on_delta, ctx);
                     }
-                    if (fv.object.get("arguments")) |av| if (av == .string and av.string.len > 0) {
-                        try slot.args.appendSlice(arena, av.string);
-                        try on_delta(ctx, .{ .tool_args = .{
-                            .index = idx,
-                            .chunk = av.string,
-                        } });
-                    };
-                };
+                }
+                frame_slots[frame_slot_count] = idx;
+                frame_slot_count += 1;
+
+                var id_repeated = false;
+                if (id_opt) |id_str| {
+                    slot.active = true;
+                    if (!std.mem.eql(u8, slot.id_buf.items, id_str)) {
+                        if (slot.begun) return error.ProtocolError;
+                        if (slot.id_buf.items.len + id_str.len > max_tool_meta_bytes) {
+                            return error.ToolMetadataTooLarge;
+                        }
+                        try slot.id_buf.appendSlice(acc.arena, id_str);
+                    } else if (slot.id_buf.items.len > 0) {
+                        slot.id_complete = true;
+                        id_repeated = true;
+                    }
+                }
+                if (fn_obj) |fo| {
+                    try applyFunctionDelta(acc, idx, slot, fo, name_opt, id_repeated, on_delta, ctx);
+                }
             }
+            if (arr_len > 1 and frame_slot_count > 0) {
+                acc.positional_slots.clearRetainingCapacity();
+                for (frame_slots[0..frame_slot_count]) |mapped| {
+                    try acc.positional_slots.append(acc.arena, mapped);
+                }
+            } else if (arr_len == 1 and frame_slot_count == 1) {
+                const tco0 = tcv.array.items[0];
+                const has_explicit = (tco0 == .object) and (tco0.object.get("index") != null and tco0.object.get("index").? != .null);
+                if (!has_explicit) {
+                    acc.positional_slots.clearRetainingCapacity();
+                    try acc.positional_slots.append(acc.arena, frame_slots[0]);
+                }
+            }
+        };
+        if (do.get("function_call")) |fcv| if (fcv == .object) {
+            const fco = fcv.object;
+            const name_opt: ?[]const u8 = if (fco.get("name")) |nv|
+                if (nv == .string and nv.string.len > 0) nv.string else null
+            else
+                null;
+            const resolved = try acc.resolveSlot(0, null, name_opt, 0, 1);
+            try applyFunctionDelta(acc, resolved.idx, resolved.slot, fco, name_opt, false, on_delta, ctx);
         };
     };
 
-    if (ch0.get("finish_reason")) |frv| if (frv == .string) {
-        stats.saw_finish_reason = true;
-        if (std.mem.eql(u8, frv.string, "stop")) {
-            stats.finish = .stop;
-        } else if (std.mem.eql(u8, frv.string, "tool_calls")) {
-            stats.finish = .tool_calls;
-        } else if (std.mem.eql(u8, frv.string, "length")) {
-            stats.finish = .length;
-        } else if (std.mem.eql(u8, frv.string, "content_filter")) {
-            stats.finish = .content_filter;
+    if (ch0.get("finish_reason")) |frv| if (frv != .null) {
+        if (frv != .string) return error.InvalidFinishReason;
+        const next_finish: FinishReason = if (std.mem.eql(u8, frv.string, "stop"))
+            .stop
+        else if (std.mem.eql(u8, frv.string, "tool_calls") or std.mem.eql(u8, frv.string, "function_call"))
+            .tool_calls
+        else if (std.mem.eql(u8, frv.string, "length"))
+            .length
+        else if (std.mem.eql(u8, frv.string, "content_filter"))
+            .content_filter
+        else if (std.mem.eql(u8, frv.string, "error"))
+            .err
+        else
+            return error.InvalidFinishReason;
+
+        if (stats.saw_terminal_finish) {
+            if (stats.saw_stream_error or
+                stats.finish == .err or
+                stats.finish == .length or
+                stats.finish == .content_filter or
+                next_finish != stats.finish)
+            {
+                stats.finish = .err;
+                stats.saw_stream_error = true;
+                return error.ProtocolError;
+            }
+        } else {
+            stats.finish = next_finish;
+            stats.saw_finish_reason = true;
+            stats.saw_terminal_finish = true;
+            if (next_finish == .err) {
+                stats.saw_stream_error = true;
+            }
         }
     };
 }
@@ -1676,6 +2304,8 @@ const MockLlmScenario = enum {
     bad_request_400_detail,
     unexpected_422_detail,
     truncated_length,
+    tool_calls_finish_stop,
+    tool_calls_finish_function_call,
 };
 
 const MockLlmServer = struct {
@@ -1812,6 +2442,26 @@ const MockLlmServer = struct {
                     const sse =
                         "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}\n\n" ++
                         "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n" ++
+                        "data: [DONE]\n\n";
+                    try w.interface.print(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                        .{ sse.len, sse },
+                    );
+                },
+                .tool_calls_finish_stop => {
+                    const sse =
+                        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c_stop\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}}]}}]}\n\n" ++
+                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n" ++
+                        "data: [DONE]\n\n";
+                    try w.interface.print(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                        .{ sse.len, sse },
+                    );
+                },
+                .tool_calls_finish_function_call => {
+                    const sse =
+                        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c_fc\",\"function\":{\"name\":\"grep\",\"arguments\":\"{\\\"pattern\\\":\\\"hi\\\"}\"}}]}}]}\n\n" ++
+                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"function_call\"}]}\n\n" ++
                         "data: [DONE]\n\n";
                     try w.interface.print(
                         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
@@ -2583,4 +3233,1063 @@ test "streamChat bounds blocking request body uploads with attempt_timeout_ms" {
     try std.testing.expectError(error.ConnectionTimedOut, res);
     try std.testing.expect(elapsed < 2_000);
     try std.testing.expectEqual(@as(u32, 0), gate.activeCount(io));
+}
+
+const CapturedToolCall = struct {
+    index: u16,
+    id: []const u8,
+    name: []const u8,
+    args: std.ArrayList(u8) = .empty,
+    ready: bool = false,
+    sha: [32]u8 = undefined,
+};
+
+const ToolDeltaRecorder = struct {
+    alloc: std.mem.Allocator,
+    calls: std.ArrayList(CapturedToolCall) = .empty,
+    saw_empty_begin: bool = false,
+    saw_orphan_args: bool = false,
+    tool_arg_bytes_total: usize = 0,
+    finish: ?FinishReason = null,
+
+    fn cb(ctx: *anyopaque, d: Delta) !void {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        switch (d) {
+            .tool_begin => |tb| {
+                if (tb.id.len == 0 or tb.name.len == 0) self.saw_empty_begin = true;
+                try self.calls.append(self.alloc, .{
+                    .index = tb.index,
+                    .id = try self.alloc.dupe(u8, tb.id),
+                    .name = try self.alloc.dupe(u8, tb.name),
+                });
+            },
+            .tool_args => |ta| {
+                var matched = false;
+                for (self.calls.items) |*c| {
+                    if (c.index == ta.index) {
+                        try c.args.appendSlice(self.alloc, ta.chunk);
+                        matched = true;
+                        break;
+                    }
+                }
+                if (!matched) self.saw_orphan_args = true;
+            },
+            .tool_ready => |tr| {
+                for (self.calls.items) |*c| {
+                    if (c.index == tr.index) {
+                        c.ready = true;
+                        c.sha = tr.args_sha256;
+                        break;
+                    }
+                }
+            },
+            .tool_arg_bytes => |nb| {
+                self.tool_arg_bytes_total += nb;
+            },
+            .finish => |f| self.finish = f,
+            else => {},
+        }
+    }
+};
+
+test "processSseJson handles 24 parallel tool calls and out-of-range index guards" {
+    var arena_inst: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_inst.deinit();
+    const arena = arena_inst.allocator();
+
+    var rec: ToolDeltaRecorder = .{ .alloc = arena };
+    var acc = StreamAcc.init(arena, 11);
+    var stats: TurnStats = .{ .attempt_id = 11 };
+
+    // Out-of-range / negative indices must be rejected explicitly as protocol errors without panic.
+    try std.testing.expectError(error.InvalidToolIndex, processSseJson(
+        arena,
+        "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":-1,\"id\":\"neg\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]}}]}",
+        &acc,
+        &stats,
+        ToolDeltaRecorder.cb,
+        &rec,
+    ));
+    try std.testing.expectError(error.InvalidToolIndex, processSseJson(
+        arena,
+        "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":999,\"id\":\"oom\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]}}]}",
+        &acc,
+        &stats,
+        ToolDeltaRecorder.cb,
+        &rec,
+    ));
+
+    for (0..24) |i| {
+        const frame = try arena.print(
+            "{{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":{d},\"id\":\"call_{d}\",\"function\":{{\"name\":\"read\",\"arguments\":\"{{\\\"idx\\\":{d}}}\"}}}}]}}}}]}}",
+            .{ i, i, i },
+        );
+        try processSseJson(arena, frame, &acc, &stats, ToolDeltaRecorder.cb, &rec);
+    }
+    try processSseJson(arena, "{\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}", &acc, &stats, ToolDeltaRecorder.cb, &rec);
+    try acc.flushReady(ToolDeltaRecorder.cb, &rec);
+
+    try std.testing.expect(!rec.saw_empty_begin);
+    try std.testing.expect(!rec.saw_orphan_args);
+    try std.testing.expectEqual(@as(usize, 24), rec.calls.items.len);
+    for (rec.calls.items, 0..) |c, i| {
+        try std.testing.expectEqual(@as(u16, @intCast(i)), c.index);
+        try std.testing.expect(c.ready);
+        const exp_id = try arena.print("call_{d}", .{i});
+        const exp_args = try arena.print("{{\"idx\":{d}}}", .{i});
+        try std.testing.expectEqualStrings(exp_id, c.id);
+        try std.testing.expectEqualStrings("read", c.name);
+        try std.testing.expectEqualStrings(exp_args, c.args.items);
+    }
+}
+
+test "processSseJson handles split id, multi-chunk function name, early arguments, and omitted id synthesis" {
+    var arena_inst: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_inst.deinit();
+    const arena = arena_inst.allocator();
+
+    // 1. id in chunk 1 + early args + streamed name across chunks + trailing args
+    {
+        var rec: ToolDeltaRecorder = .{ .alloc = arena };
+        var acc = StreamAcc.init(arena, 7);
+        var stats: TurnStats = .{ .attempt_id = 7 };
+
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_split\",\"function\":{\"arguments\":\"{\\\"path\\\":\"}}]}}]}", &acc, &stats, ToolDeltaRecorder.cb, &rec);
+        try std.testing.expectEqual(@as(usize, 0), rec.calls.items.len);
+
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"re\"}}]}}]}", &acc, &stats, ToolDeltaRecorder.cb, &rec);
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"ad\"}}]}}]}", &acc, &stats, ToolDeltaRecorder.cb, &rec);
+        try std.testing.expectEqual(@as(usize, 0), rec.calls.items.len);
+
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"a.txt\\\"}\"}}]}}]}", &acc, &stats, ToolDeltaRecorder.cb, &rec);
+        try acc.flushReady(ToolDeltaRecorder.cb, &rec);
+
+        try std.testing.expect(!rec.saw_empty_begin);
+        try std.testing.expect(!rec.saw_orphan_args);
+        try std.testing.expectEqual(@as(usize, 1), rec.calls.items.len);
+        const c = rec.calls.items[0];
+        try std.testing.expectEqualStrings("call_split", c.id);
+        try std.testing.expectEqualStrings("read", c.name);
+        try std.testing.expectEqualStrings("{\"path\":\"a.txt\"}", c.args.items);
+        try std.testing.expect(c.ready);
+        var exp_sha: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash("{\"path\":\"a.txt\"}", &exp_sha, .{});
+        try std.testing.expectEqualSlices(u8, &exp_sha, &c.sha);
+    }
+
+    // 2. Omitted id across entire stream -> deterministic call_{attempt_id}_{idx} synthesized in flushReady
+    {
+        var rec: ToolDeltaRecorder = .{ .alloc = arena };
+        var acc = StreamAcc.init(arena, 42);
+        var stats: TurnStats = .{ .attempt_id = 42 };
+
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"grep\",\"arguments\":\"{\\\"pattern\\\":\\\"foo\\\"}\"}}]}}]}", &acc, &stats, ToolDeltaRecorder.cb, &rec);
+        try std.testing.expectEqual(@as(usize, 0), rec.calls.items.len);
+        try acc.flushReady(ToolDeltaRecorder.cb, &rec);
+
+        try std.testing.expect(!rec.saw_empty_begin);
+        try std.testing.expect(!rec.saw_orphan_args);
+        try std.testing.expectEqual(@as(usize, 1), rec.calls.items.len);
+        try std.testing.expectEqualStrings("call_42_0", rec.calls.items[0].id);
+        try std.testing.expectEqualStrings("grep", rec.calls.items[0].name);
+        try std.testing.expectEqualStrings("{\"pattern\":\"foo\"}", rec.calls.items[0].args.items);
+        try std.testing.expect(rec.calls.items[0].ready);
+    }
+}
+
+test "processSseJson maps omitted index across multiple parallel tool calls" {
+    var arena_inst: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_inst.deinit();
+    const arena = arena_inst.allocator();
+
+    // 1. Multi-frame omitted index with distinct ids and continuation without id
+    {
+        var rec: ToolDeltaRecorder = .{ .alloc = arena };
+        var acc = StreamAcc.init(arena, 5);
+        var stats: TurnStats = .{ .attempt_id = 5 };
+
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_a\",\"function\":{\"name\":\"read\"}}]}}]}", &acc, &stats, ToolDeltaRecorder.cb, &rec);
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_a\",\"function\":{\"arguments\":\"{\\\"path\\\":\\\"1\\\"}\"}}]}}]}", &acc, &stats, ToolDeltaRecorder.cb, &rec);
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_b\",\"function\":{\"name\":\"grep\"}}]}}]}", &acc, &stats, ToolDeltaRecorder.cb, &rec);
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"arguments\":\"{\\\"pattern\\\":\\\"x\\\"}\"}}]}}]}", &acc, &stats, ToolDeltaRecorder.cb, &rec);
+        try acc.flushReady(ToolDeltaRecorder.cb, &rec);
+
+        try std.testing.expect(!rec.saw_empty_begin);
+        try std.testing.expect(!rec.saw_orphan_args);
+        try std.testing.expectEqual(@as(usize, 2), rec.calls.items.len);
+        try std.testing.expectEqual(@as(u16, 0), rec.calls.items[0].index);
+        try std.testing.expectEqualStrings("call_a", rec.calls.items[0].id);
+        try std.testing.expectEqualStrings("read", rec.calls.items[0].name);
+        try std.testing.expectEqualStrings("{\"path\":\"1\"}", rec.calls.items[0].args.items);
+        try std.testing.expectEqual(@as(u16, 1), rec.calls.items[1].index);
+        try std.testing.expectEqualStrings("call_b", rec.calls.items[1].id);
+        try std.testing.expectEqualStrings("grep", rec.calls.items[1].name);
+        try std.testing.expectEqualStrings("{\"pattern\":\"x\"}", rec.calls.items[1].args.items);
+    }
+
+    // 2. Single-frame array with 2 items omitting both index and id
+    {
+        var rec: ToolDeltaRecorder = .{ .alloc = arena };
+        var acc = StreamAcc.init(arena, 9);
+        var stats: TurnStats = .{ .attempt_id = 9 };
+
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}},{\"function\":{\"name\":\"find\",\"arguments\":\"{}\"}}]}}]}", &acc, &stats, ToolDeltaRecorder.cb, &rec);
+        try acc.flushReady(ToolDeltaRecorder.cb, &rec);
+
+        try std.testing.expect(!rec.saw_empty_begin);
+        try std.testing.expectEqual(@as(usize, 2), rec.calls.items.len);
+        try std.testing.expectEqualStrings("call_9_0", rec.calls.items[0].id);
+        try std.testing.expectEqualStrings("read", rec.calls.items[0].name);
+        try std.testing.expectEqualStrings("call_9_1", rec.calls.items[1].id);
+        try std.testing.expectEqualStrings("find", rec.calls.items[1].name);
+    }
+}
+
+test "streamChat flushes active tool calls on finish_reason stop and function_call" {
+    const r_stop = try runLlmScenarioTest(.tool_calls_finish_stop);
+    try std.testing.expect(r_stop.err == null);
+    try std.testing.expectEqual(FinishReason.tool_calls, r_stop.stats.?.finish);
+    try std.testing.expect(r_stop.saw_tool_ready);
+    try std.testing.expect(!r_stop.saw_discarded_trunc);
+
+    const r_fc = try runLlmScenarioTest(.tool_calls_finish_function_call);
+    try std.testing.expect(r_fc.err == null);
+    try std.testing.expectEqual(FinishReason.tool_calls, r_fc.stats.?.finish);
+    try std.testing.expect(r_fc.saw_tool_ready);
+    try std.testing.expect(!r_fc.saw_discarded_trunc);
+}
+
+test "processSseJson hardens split id, late name after partial args, index 0 collision, parallel positional continuation, legacy function_call, and error/unknown finish" {
+    var arena_inst: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_inst.deinit();
+    const arena = arena_inst.allocator();
+
+    // 1. M2: Split ID across chunks + name fragment arriving after partial args
+    {
+        var rec: ToolDeltaRecorder = .{ .alloc = arena };
+        var acc = StreamAcc.init(arena, 10);
+        var stats: TurnStats = .{ .attempt_id = 10 };
+
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_\"}]}}]}", &acc, &stats, ToolDeltaRecorder.cb, &rec);
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"abc\"}]}}]}", &acc, &stats, ToolDeltaRecorder.cb, &rec);
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"re\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}", &acc, &stats, ToolDeltaRecorder.cb, &rec);
+        try std.testing.expectEqual(@as(usize, 0), rec.calls.items.len);
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"ad\",\"arguments\":\"\\\"f.txt\\\"}\"}}]}}]}", &acc, &stats, ToolDeltaRecorder.cb, &rec);
+        try acc.flushReady(ToolDeltaRecorder.cb, &rec);
+        try std.testing.expectEqual(@as(usize, 1), rec.calls.items.len);
+        try std.testing.expectEqualStrings("call_abc", rec.calls.items[0].id);
+        try std.testing.expectEqualStrings("read", rec.calls.items[0].name);
+        try std.testing.expectEqualStrings("{\"path\":\"f.txt\"}", rec.calls.items[0].args.items);
+    }
+
+    // 2. M2: index:0 collision with distinct id routes to new slot instead of clobbering
+    {
+        var rec: ToolDeltaRecorder = .{ .alloc = arena };
+        var acc = StreamAcc.init(arena, 11);
+        var stats: TurnStats = .{ .attempt_id = 11 };
+
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_first\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a\\\"}\"}}]}}]}", &acc, &stats, ToolDeltaRecorder.cb, &rec);
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_second\",\"function\":{\"name\":\"grep\",\"arguments\":\"{\\\"pattern\\\":\\\"b\\\"}\"}}]}}]}", &acc, &stats, ToolDeltaRecorder.cb, &rec);
+        try acc.flushReady(ToolDeltaRecorder.cb, &rec);
+        try std.testing.expectEqual(@as(usize, 2), rec.calls.items.len);
+        try std.testing.expectEqualStrings("call_first", rec.calls.items[0].id);
+        try std.testing.expectEqualStrings("read", rec.calls.items[0].name);
+        try std.testing.expectEqualStrings("call_second", rec.calls.items[1].id);
+        try std.testing.expectEqualStrings("grep", rec.calls.items[1].name);
+    }
+
+    // 3. M1: Parallel omitted-index positional continuations + ambiguous layout rejection
+    {
+        var rec: ToolDeltaRecorder = .{ .alloc = arena };
+        var acc = StreamAcc.init(arena, 12);
+        var stats: TurnStats = .{ .attempt_id = 12 };
+
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\"}},{\"function\":{\"name\":\"find\",\"arguments\":\"{\\\"pattern\\\":\"}}]}}]}", &acc, &stats, ToolDeltaRecorder.cb, &rec);
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"arguments\":\"\\\"a.txt\\\"}\"}},{\"function\":{\"arguments\":\"\\\"*.zig\\\"}\"}}]}}]}", &acc, &stats, ToolDeltaRecorder.cb, &rec);
+        try acc.flushReady(ToolDeltaRecorder.cb, &rec);
+        try std.testing.expectEqual(@as(usize, 2), rec.calls.items.len);
+        try std.testing.expectEqualStrings("{\"path\":\"a.txt\"}", rec.calls.items[0].args.items);
+        try std.testing.expectEqualStrings("{\"pattern\":\"*.zig\"}", rec.calls.items[1].args.items);
+    }
+
+    // 4. M3: Legacy delta.function_call into slot 0
+    {
+        var rec: ToolDeltaRecorder = .{ .alloc = arena };
+        var acc = StreamAcc.init(arena, 13);
+        var stats: TurnStats = .{ .attempt_id = 13 };
+
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"function_call\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\"}}}]}", &acc, &stats, ToolDeltaRecorder.cb, &rec);
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"function_call\":{\"arguments\":\"\\\"leg.txt\\\"}\"}},\"finish_reason\":\"function_call\"}]}", &acc, &stats, ToolDeltaRecorder.cb, &rec);
+        try acc.flushReady(ToolDeltaRecorder.cb, &rec);
+        try std.testing.expectEqual(@as(usize, 1), rec.calls.items.len);
+        try std.testing.expectEqualStrings("read", rec.calls.items[0].name);
+        try std.testing.expectEqualStrings("{\"path\":\"leg.txt\"}", rec.calls.items[0].args.items);
+    }
+
+    // 5. H8: Provider JSON error object and unknown finish_reason fail closed
+    {
+        var rec: ToolDeltaRecorder = .{ .alloc = arena };
+        var acc = StreamAcc.init(arena, 14);
+        var stats: TurnStats = .{ .attempt_id = 14 };
+        try std.testing.expectError(error.ProviderStreamError, processSseJson(arena, "{\"error\":{\"message\":\"upstream failure\"}}", &acc, &stats, ToolDeltaRecorder.cb, &rec));
+        try std.testing.expectEqual(FinishReason.err, stats.finish);
+        try std.testing.expectError(error.InvalidFinishReason, processSseJson(arena, "{\"choices\":[{\"delta\":{},\"finish_reason\":\"mystery_reason\"}]}", &acc, &stats, ToolDeltaRecorder.cb, &rec));
+    }
+}
+
+test "streamChat handles >32 KiB SSE frame via dynamic overflow without looping and rejects provider error frames" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    const LargeSseServer = struct {
+        io: std.Io,
+        gpa: std.mem.Allocator,
+        server: std.Io.net.Server,
+        mode: enum { big_48k, error_after_tool },
+
+        fn run(self: *@This()) void {
+            const stream = self.server.accept(self.io) catch return;
+            defer stream.close(self.io);
+            var rbuf: [4096]u8 = undefined;
+            var r = stream.reader(self.io, &rbuf);
+            var clen: usize = 0;
+            while (r.interface.takeDelimiter('\n') catch return) |raw| {
+                const line = std.mem.trimEnd(u8, raw, "\r");
+                if (line.len == 0) break;
+                if (std.ascii.startsWithIgnoreCase(line, "Content-Length:")) {
+                    clen = std.fmt.parseInt(usize, std.mem.trim(u8, line["Content-Length:".len..], " \t"), 10) catch 0;
+                }
+            }
+            if (clen > 0) {
+                const body = self.gpa.alloc(u8, clen) catch return;
+                defer self.gpa.free(body);
+                _ = r.interface.readSliceAll(body) catch return;
+            }
+
+            var wbuf: [4096]u8 = undefined;
+            var w = stream.writer(self.io, &wbuf);
+            if (self.mode == .big_48k) {
+                const pad = self.gpa.alloc(u8, 48 * 1024) catch return;
+                defer self.gpa.free(pad);
+                @memset(pad, 'x');
+                const frame1 = self.gpa.print("data: {{\"choices\":[{{\"delta\":{{\"content\":\"{s}\"}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n", .{pad}) catch return;
+                defer self.gpa.free(frame1);
+                w.interface.print("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ frame1.len, frame1 }) catch return;
+            } else {
+                const sse =
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c_err\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a\\\"}\"}}]}}]}\n\n" ++
+                    "data: {\"error\":{\"message\":\"stream aborted\"}}\n\n" ++
+                    "data: [DONE]\n\n";
+                w.interface.print("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ sse.len, sse }) catch return;
+            }
+            w.interface.flush() catch {};
+        }
+    };
+
+    // 1. 48 KiB single SSE frame succeeds cleanly with 64 KiB frame_buf (32 KiB raw half)
+    {
+        const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        var srv = try addr.listen(io, .{ .reuse_address = true });
+        defer srv.deinit(io);
+        const endpoint = try gpa.print("http://127.0.0.1:{d}/v1", .{srv.socket.address.getPort()});
+        defer gpa.free(endpoint);
+
+        var mock: LargeSseServer = .{ .io = io, .gpa = gpa, .server = srv, .mode = .big_48k };
+        var grp: std.Io.Group = .init;
+        try grp.concurrent(io, LargeSseServer.run, .{&mock});
+
+        var pool = try initConnPool(gpa, io);
+        defer pool.deinit();
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        var frame_buf: [64 * 1024]u8 = undefined;
+        var text_len: usize = 0;
+        const Cb = struct {
+            fn cb(ctx: *anyopaque, d: Delta) !void {
+                const p: *usize = @ptrCast(@alignCast(ctx));
+                if (d == .text) p.* += d.text.len;
+            }
+        };
+        const stats = try streamChat(io, &pool, arena.allocator(), &frame_buf, .{
+            .endpoint_url = endpoint,
+            .header_json = "{\"model\":\"m\",\"messages\":[",
+            .parts = &.{.{ .escaped_text = "hi" }},
+            .tail_json = ",\"stream\":true}",
+            .opts = .{ .retry = .{ .max_retries = 0 } },
+        }, 1, Cb.cb, &text_len);
+        try grp.await(io);
+        try std.testing.expectEqual(FinishReason.stop, stats.finish);
+        try std.testing.expectEqual(@as(usize, 48 * 1024), text_len);
+    }
+
+    // 2. Provider JSON error frame discards pending tool calls and fails streamChat
+    {
+        const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        var srv = try addr.listen(io, .{ .reuse_address = true });
+        defer srv.deinit(io);
+        const endpoint = try gpa.print("http://127.0.0.1:{d}/v1", .{srv.socket.address.getPort()});
+        defer gpa.free(endpoint);
+
+        var mock: LargeSseServer = .{ .io = io, .gpa = gpa, .server = srv, .mode = .error_after_tool };
+        var grp: std.Io.Group = .init;
+        try grp.concurrent(io, LargeSseServer.run, .{&mock});
+
+        var pool = try initConnPool(gpa, io);
+        defer pool.deinit();
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        var frame_buf: [64 * 1024]u8 = undefined;
+        const Track = struct {
+            discarded: bool = false,
+            ready: bool = false,
+            fn cb(ctx: *anyopaque, d: Delta) !void {
+                const s: *@This() = @ptrCast(@alignCast(ctx));
+                switch (d) {
+                    .attempt_discarded => s.discarded = true,
+                    .tool_ready => s.ready = true,
+                    else => {},
+                }
+            }
+        };
+        var tr: Track = .{};
+        const res = streamChat(io, &pool, arena.allocator(), &frame_buf, .{
+            .endpoint_url = endpoint,
+            .header_json = "{\"model\":\"m\",\"messages\":[",
+            .parts = &.{.{ .escaped_text = "hi" }},
+            .tail_json = ",\"stream\":true}",
+            .opts = .{ .retry = .{ .max_retries = 0 } },
+        }, 1, Track.cb, &tr);
+        try grp.await(io);
+        try std.testing.expectError(error.ProviderStreamError, res);
+        try std.testing.expect(tr.discarded);
+        try std.testing.expect(!tr.ready);
+    }
+}
+
+test "qa streamChat >2 MiB frame returns SseFrameTooLarge, unknown finish_reason rejected, and 2000-chunk SSE bounded" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    const QaSseServer = struct {
+        io: std.Io,
+        gpa: std.mem.Allocator,
+        server: std.Io.net.Server,
+        mode: enum { over_2mb, unknown_finish, chunks_2000 },
+
+        fn run(self: *@This()) void {
+            const stream = self.server.accept(self.io) catch return;
+            defer stream.close(self.io);
+            var rbuf: [4096]u8 = undefined;
+            var r = stream.reader(self.io, &rbuf);
+            var clen: usize = 0;
+            while (r.interface.takeDelimiter('\n') catch return) |raw| {
+                const line = std.mem.trimEnd(u8, raw, "\r");
+                if (line.len == 0) break;
+                if (std.ascii.startsWithIgnoreCase(line, "Content-Length:")) {
+                    clen = std.fmt.parseInt(usize, std.mem.trim(u8, line["Content-Length:".len..], " \t"), 10) catch 0;
+                }
+            }
+            if (clen > 0) {
+                const body = self.gpa.alloc(u8, clen) catch return;
+                defer self.gpa.free(body);
+                _ = r.interface.readSliceAll(body) catch return;
+            }
+
+            var wbuf: [8192]u8 = undefined;
+            var w = stream.writer(self.io, &wbuf);
+            switch (self.mode) {
+                .over_2mb => {
+                    const pad_len: usize = 2 * 1024 * 1024 + 4096;
+                    const hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"";
+                    w.interface.writeAll(hdr) catch return;
+                    const chunk: [4096]u8 = @splat('x');
+                    var rem: usize = pad_len;
+                    while (rem > 0) {
+                        const n = @min(rem, chunk.len);
+                        w.interface.writeAll(chunk[0..n]) catch return;
+                        rem -= n;
+                    }
+                    w.interface.writeAll("\"}}]}\n\n") catch return;
+                },
+                .unknown_finish => {
+                    const sse =
+                        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c_unk\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a\\\"}\"}}]}}]}\n\n" ++
+                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"weird_stop\"}]}\n\n" ++
+                        "data: [DONE]\n\n";
+                    w.interface.print("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ sse.len, sse }) catch return;
+                },
+                .chunks_2000 => {
+                    w.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n") catch return;
+                    w.interface.writeAll("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c_2k\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"x\\\",\\\"content\\\":\\\"\"}}]}}]}\n\n") catch return;
+                    for (0..1998) |_| {
+                        w.interface.writeAll("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"a\"}}]}}]}\n\n") catch return;
+                    }
+                    w.interface.writeAll("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n") catch return;
+                },
+            }
+            w.interface.flush() catch {};
+        }
+    };
+
+    // 1. >2 MiB SSE frame fails with SseFrameTooLarge cleanly (no infinite loop)
+    {
+        const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        var srv = try addr.listen(io, .{ .reuse_address = true });
+        defer srv.deinit(io);
+        const endpoint = try gpa.print("http://127.0.0.1:{d}/v1", .{srv.socket.address.getPort()});
+        defer gpa.free(endpoint);
+
+        var mock: QaSseServer = .{ .io = io, .gpa = gpa, .server = srv, .mode = .over_2mb };
+        var grp: std.Io.Group = .init;
+        try grp.concurrent(io, QaSseServer.run, .{&mock});
+
+        var pool = try initConnPool(gpa, io);
+        defer pool.deinit();
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        var frame_buf: [64 * 1024]u8 = undefined;
+        const Noop = struct {
+            fn cb(_: *anyopaque, _: Delta) !void {}
+        };
+        var dummy: u8 = 0;
+        const res = streamChat(io, &pool, arena.allocator(), &frame_buf, .{
+            .endpoint_url = endpoint,
+            .header_json = "{\"model\":\"m\",\"messages\":[",
+            .parts = &.{.{ .escaped_text = "hi" }},
+            .tail_json = ",\"stream\":true}",
+            .opts = .{ .retry = .{ .max_retries = 0 } },
+        }, 1, Noop.cb, &dummy);
+        try grp.await(io);
+        try std.testing.expectError(error.SseFrameTooLarge, res);
+    }
+
+    // 2. Unknown finish_reason over loopback rejects stream and discards pending call
+    {
+        const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        var srv = try addr.listen(io, .{ .reuse_address = true });
+        defer srv.deinit(io);
+        const endpoint = try gpa.print("http://127.0.0.1:{d}/v1", .{srv.socket.address.getPort()});
+        defer gpa.free(endpoint);
+
+        var mock: QaSseServer = .{ .io = io, .gpa = gpa, .server = srv, .mode = .unknown_finish };
+        var grp: std.Io.Group = .init;
+        try grp.concurrent(io, QaSseServer.run, .{&mock});
+
+        var pool = try initConnPool(gpa, io);
+        defer pool.deinit();
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        var frame_buf: [64 * 1024]u8 = undefined;
+        const Track = struct {
+            discarded: bool = false,
+            ready: bool = false,
+            fn cb(ctx: *anyopaque, d: Delta) !void {
+                const s: *@This() = @ptrCast(@alignCast(ctx));
+                switch (d) {
+                    .attempt_discarded => s.discarded = true,
+                    .tool_ready => s.ready = true,
+                    else => {},
+                }
+            }
+        };
+        var tr: Track = .{};
+        const res = streamChat(io, &pool, arena.allocator(), &frame_buf, .{
+            .endpoint_url = endpoint,
+            .header_json = "{\"model\":\"m\",\"messages\":[",
+            .parts = &.{.{ .escaped_text = "hi" }},
+            .tail_json = ",\"stream\":true}",
+            .opts = .{ .retry = .{ .max_retries = 0 } },
+        }, 2, Track.cb, &tr);
+        try grp.await(io);
+        try std.testing.expectError(error.InvalidFinishReason, res);
+        try std.testing.expect(tr.discarded);
+        try std.testing.expect(!tr.ready);
+    }
+
+    // 3. 2,000-chunk SSE stream under CountingAllocator: bounded turn_arena memory
+    {
+        const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        var srv = try addr.listen(io, .{ .reuse_address = true });
+        defer srv.deinit(io);
+        const endpoint = try gpa.print("http://127.0.0.1:{d}/v1", .{srv.socket.address.getPort()});
+        defer gpa.free(endpoint);
+
+        var mock: QaSseServer = .{ .io = io, .gpa = gpa, .server = srv, .mode = .chunks_2000 };
+        var grp: std.Io.Group = .init;
+        try grp.concurrent(io, QaSseServer.run, .{&mock});
+
+        var counting = mem_mod.CountingAllocator.init(gpa);
+        var pool = try initConnPool(counting.allocator(), io);
+        defer pool.deinit();
+        var arena: std.heap.ArenaAllocator = .init(counting.allocator());
+        defer arena.deinit();
+        var frame_buf: [64 * 1024]u8 = undefined;
+        const Track = struct {
+            arg_bytes: usize = 0,
+            ready: bool = false,
+            fn cb(ctx: *anyopaque, d: Delta) !void {
+                const s: *@This() = @ptrCast(@alignCast(ctx));
+                switch (d) {
+                    .tool_args => |ta| s.arg_bytes += ta.chunk.len,
+                    .tool_ready => s.ready = true,
+                    else => {},
+                }
+            }
+        };
+        var tr: Track = .{};
+        const stats = try streamChat(io, &pool, arena.allocator(), &frame_buf, .{
+            .endpoint_url = endpoint,
+            .header_json = "{\"model\":\"m\",\"messages\":[",
+            .parts = &.{.{ .escaped_text = "hi" }},
+            .tail_json = ",\"stream\":true}",
+            .opts = .{ .retry = .{ .max_retries = 0 } },
+        }, 3, Track.cb, &tr);
+        try grp.await(io);
+        try std.testing.expectEqual(FinishReason.tool_calls, stats.finish);
+        try std.testing.expect(tr.ready);
+        try std.testing.expectEqual(@as(usize, 2023), tr.arg_bytes);
+        try std.testing.expect(counting.live_bytes < 512 * 1024);
+    }
+}
+
+test "qa streamChat Pass-2 SSE integrity: error latch over stop, event:error, ID-bearing unindexed & split IDs, >32KB reuse" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    const AdvServer = struct {
+        io: std.Io,
+        gpa: std.mem.Allocator,
+        server: std.Io.net.Server,
+        mode: enum { err_then_stop, event_error, big_frames_reuse },
+
+        fn run(self: *@This()) void {
+            const stream = self.server.accept(self.io) catch return;
+            defer stream.close(self.io);
+            var rbuf: [4096]u8 = undefined;
+            var r = stream.reader(self.io, &rbuf);
+            var clen: usize = 0;
+            while (r.interface.takeDelimiter('\n') catch return) |raw| {
+                const line = std.mem.trimEnd(u8, raw, "\r");
+                if (line.len == 0) break;
+                if (std.ascii.startsWithIgnoreCase(line, "Content-Length:")) {
+                    clen = std.fmt.parseInt(usize, std.mem.trim(u8, line["Content-Length:".len..], " \t"), 10) catch 0;
+                }
+            }
+            if (clen > 0) {
+                const body = self.gpa.alloc(u8, clen) catch return;
+                defer self.gpa.free(body);
+                _ = r.interface.readSliceAll(body) catch return;
+            }
+            var wbuf: [8192]u8 = undefined;
+            var w = stream.writer(self.io, &wbuf);
+            switch (self.mode) {
+                .err_then_stop => {
+                    const sse =
+                        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c_lat\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a\\\"}\"}}]}}]}\n\n" ++
+                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"error\"}]}\n\n" ++
+                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n" ++
+                        "data: [DONE]\n\n";
+                    w.interface.print("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ sse.len, sse }) catch return;
+                },
+                .event_error => {
+                    const sse =
+                        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c_ev\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a\\\"}\"}}]}}]}\n\n" ++
+                        "event: error\r\ndata: {\"message\":\"stream aborted\"}\r\n\r\n";
+                    w.interface.print("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ sse.len, sse }) catch return;
+                },
+                .big_frames_reuse => {
+                    w.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n") catch return;
+                    const big_pad = self.gpa.alloc(u8, 40 * 1024) catch return;
+                    defer self.gpa.free(big_pad);
+                    @memset(big_pad, 'z');
+                    @memcpy(big_pad[0..4], "\\\"\\n");
+                    for (0..30) |_| {
+                        w.interface.writeAll("data: {\"choices\":[{\"delta\":{\"content\":\"") catch return;
+                        w.interface.writeAll(big_pad) catch return;
+                        w.interface.writeAll("\"}}]}\n\n") catch return;
+                    }
+                    w.interface.writeAll("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n") catch return;
+                },
+            }
+            w.interface.flush() catch {};
+        }
+    };
+
+    const Track = struct {
+        discarded: bool = false,
+        ready_count: usize = 0,
+        text_bytes: usize = 0,
+        fn cb(ctx: *anyopaque, d: Delta) !void {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            switch (d) {
+                .attempt_discarded => s.discarded = true,
+                .tool_ready => s.ready_count += 1,
+                .text => |t| s.text_bytes += t.len,
+                else => {},
+            }
+        }
+    };
+
+    // 1. Real stream: pending valid call + finish_reason:"error" + finish_reason:"stop" + [DONE] => 0 executable calls
+    {
+        const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        var srv = try addr.listen(io, .{ .reuse_address = true });
+        defer srv.deinit(io);
+        const endpoint = try gpa.print("http://127.0.0.1:{d}/v1", .{srv.socket.address.getPort()});
+        defer gpa.free(endpoint);
+        var mock: AdvServer = .{ .io = io, .gpa = gpa, .server = srv, .mode = .err_then_stop };
+        var grp: std.Io.Group = .init;
+        try grp.concurrent(io, AdvServer.run, .{&mock});
+        var pool = try initConnPool(gpa, io);
+        defer pool.deinit();
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        var frame_buf: [64 * 1024]u8 = undefined;
+        var tr: Track = .{};
+        const res = streamChat(io, &pool, arena.allocator(), &frame_buf, .{
+            .endpoint_url = endpoint,
+            .header_json = "{\"model\":\"m\",\"messages\":[",
+            .parts = &.{.{ .escaped_text = "hi" }},
+            .tail_json = ",\"stream\":true}",
+            .opts = .{ .retry = .{ .max_retries = 0 } },
+        }, 10, Track.cb, &tr);
+        try grp.await(io);
+        try std.testing.expectError(error.ProtocolError, res);
+        try std.testing.expect(tr.discarded);
+        try std.testing.expectEqual(@as(usize, 0), tr.ready_count);
+    }
+
+    // 2. event: error terminates stream & discards calls
+    {
+        const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        var srv = try addr.listen(io, .{ .reuse_address = true });
+        defer srv.deinit(io);
+        const endpoint = try gpa.print("http://127.0.0.1:{d}/v1", .{srv.socket.address.getPort()});
+        defer gpa.free(endpoint);
+        var mock: AdvServer = .{ .io = io, .gpa = gpa, .server = srv, .mode = .event_error };
+        var grp: std.Io.Group = .init;
+        try grp.concurrent(io, AdvServer.run, .{&mock});
+        var pool = try initConnPool(gpa, io);
+        defer pool.deinit();
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        var frame_buf: [64 * 1024]u8 = undefined;
+        var tr: Track = .{};
+        const res = streamChat(io, &pool, arena.allocator(), &frame_buf, .{
+            .endpoint_url = endpoint,
+            .header_json = "{\"model\":\"m\",\"messages\":[",
+            .parts = &.{.{ .escaped_text = "hi" }},
+            .tail_json = ",\"stream\":true}",
+            .opts = .{ .retry = .{ .max_retries = 0 } },
+        }, 11, Track.cb, &tr);
+        try grp.await(io);
+        try std.testing.expectError(error.ProviderStreamError, res);
+        try std.testing.expect(tr.discarded);
+        try std.testing.expectEqual(@as(usize, 0), tr.ready_count);
+    }
+
+    // 3. Multiple >32 KiB SSE frames reuse fixed pre-reserved pool buffer with zero hot-loop allocations
+    {
+        const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        var srv = try addr.listen(io, .{ .reuse_address = true });
+        defer srv.deinit(io);
+        const endpoint = try gpa.print("http://127.0.0.1:{d}/v1", .{srv.socket.address.getPort()});
+        defer gpa.free(endpoint);
+        var mock: AdvServer = .{ .io = io, .gpa = gpa, .server = srv, .mode = .big_frames_reuse };
+        var grp: std.Io.Group = .init;
+        try grp.concurrent(io, AdvServer.run, .{&mock});
+        var counting = mem_mod.CountingAllocator.init(gpa);
+        var pool = try initConnPoolWithCaps(counting.allocator(), io, .{ .max_sse_frame_bytes = 96 * 1024 });
+        defer pool.deinit();
+        var arena: std.heap.ArenaAllocator = .init(counting.allocator());
+        defer arena.deinit();
+        var frame_buf: [64 * 1024]u8 = undefined;
+        var tr: Track = .{};
+        const stats = try streamChat(io, &pool, arena.allocator(), &frame_buf, .{
+            .endpoint_url = endpoint,
+            .header_json = "{\"model\":\"m\",\"messages\":[",
+            .parts = &.{.{ .escaped_text = "hi" }},
+            .tail_json = ",\"stream\":true}",
+            .opts = .{ .retry = .{ .max_retries = 0 } },
+        }, 12, Track.cb, &tr);
+        try grp.await(io);
+        try std.testing.expectEqual(FinishReason.stop, stats.finish);
+        // 30 frames each emit `"` + `\n` + (40 KiB - 4) 'z' = 30 * (40 KiB - 2) bytes after JSON unescaping.
+        try std.testing.expectEqual(@as(usize, 30 * (40 * 1024 - 2)), tr.text_bytes);
+        try std.testing.expect(counting.peak_live_bytes < 512 * 1024);
+        try std.testing.expect(counting.alloc_calls <= 24);
+        try std.testing.expect(counting.resize_calls <= 8);
+    }
+
+    // 4. Unit M1 + M2: ID-bearing unindexed multi-call positional continuation, split ID after name, & interleaved name fragments
+    {
+        var arena_inst: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_inst.deinit();
+        const arena = arena_inst.allocator();
+
+        var rec: ToolDeltaRecorder = .{ .alloc = arena };
+        var acc = StreamAcc.init(arena, 99);
+        var stats: TurnStats = .{ .attempt_id = 99 };
+
+        // ID-bearing unindexed multi-call announcement followed by anonymous positional arg continuations
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"c1\",\"function\":{\"name\":\"read\"}},{\"id\":\"c2\",\"function\":{\"name\":\"edit\"}}]}}]}", &acc, &stats, ToolDeltaRecorder.cb, &rec);
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}},{\"function\":{\"arguments\":\"{\\\"path\\\":\\\"b.txt\\\"}\"}}]}}]}", &acc, &stats, ToolDeltaRecorder.cb, &rec);
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}", &acc, &stats, ToolDeltaRecorder.cb, &rec);
+        try acc.flushReady(ToolDeltaRecorder.cb, &rec);
+        try std.testing.expectEqual(@as(usize, 2), rec.calls.items.len);
+        try std.testing.expectEqualStrings("c1", rec.calls.items[0].id);
+        try std.testing.expectEqualStrings("{\"path\":\"a.txt\"}", rec.calls.items[0].args.items);
+        try std.testing.expectEqualStrings("c2", rec.calls.items[1].id);
+        try std.testing.expectEqualStrings("{\"path\":\"b.txt\"}", rec.calls.items[1].args.items);
+
+        // Split ID after name & interleaved index name fragments (re -> partial args -> index 1 -> ad)
+        var rec2: ToolDeltaRecorder = .{ .alloc = arena };
+        var acc2 = StreamAcc.init(arena, 100);
+        var stats2: TurnStats = .{ .attempt_id = 100 };
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"name\":\"re\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}", &acc2, &stats2, ToolDeltaRecorder.cb, &rec2);
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"id_first\"}]}}]}", &acc2, &stats2, ToolDeltaRecorder.cb, &rec2);
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"id_second\",\"function\":{\"name\":\"write\",\"arguments\":\"{}\"}}]}}]}", &acc2, &stats2, ToolDeltaRecorder.cb, &rec2);
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"ad\",\"arguments\":\"\\\"f.txt\\\"}\"}}]}}]}", &acc2, &stats2, ToolDeltaRecorder.cb, &rec2);
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}", &acc2, &stats2, ToolDeltaRecorder.cb, &rec2);
+        try acc2.flushReady(ToolDeltaRecorder.cb, &rec2);
+        try std.testing.expectEqual(@as(usize, 2), rec2.calls.items.len);
+        var seen_first = false;
+        var seen_second = false;
+        for (rec2.calls.items) |c| {
+            if (c.index == 0) {
+                try std.testing.expectEqualStrings("id_first", c.id);
+                try std.testing.expectEqualStrings("read", c.name);
+                try std.testing.expectEqualStrings("{\"path\":\"f.txt\"}", c.args.items);
+                seen_first = true;
+            } else if (c.index == 1) {
+                try std.testing.expectEqualStrings("id_second", c.id);
+                try std.testing.expectEqualStrings("write", c.name);
+                seen_second = true;
+            }
+        }
+        try std.testing.expect(seen_first and seen_second);
+        try std.testing.expect(!rec2.saw_empty_begin and !rec2.saw_orphan_args);
+        try std.testing.expectEqual(@as(usize, "{\"path\":\"f.txt\"}".len + "{}".len), rec2.tool_arg_bytes_total);
+    }
+}
+
+test "qa Pass-4 SSE hardening: P1-4 empty name fail-closed, P1-5 index collision remap, P2-1 emitPendingBeginsBeforeDiscard" {
+    const gpa = std.testing.allocator;
+    var arena_inst: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_inst.deinit();
+    const arena = arena_inst.allocator();
+
+    // P1-4: active tool slot without function.name rejects with ProtocolError instead of silently dropping
+    {
+        var rec: ToolDeltaRecorder = .{ .alloc = arena };
+        var acc = StreamAcc.init(arena, 201);
+        var stats: TurnStats = .{ .attempt_id = 201 };
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"nameless\",\"function\":{\"arguments\":\"{}\"}}]}}]}", &acc, &stats, ToolDeltaRecorder.cb, &rec);
+        try std.testing.expectError(error.ProtocolError, acc.flushReady(ToolDeltaRecorder.cb, &rec));
+    }
+
+    // P1-5: distinct IDs colliding on same wire index remap cleanly without merging calls
+    {
+        var rec: ToolDeltaRecorder = .{ .alloc = arena };
+        var acc = StreamAcc.init(arena, 202);
+        var stats: TurnStats = .{ .attempt_id = 202 };
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"id_a\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}}]}}]}", &acc, &stats, ToolDeltaRecorder.cb, &rec);
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"id_b\",\"function\":{\"name\":\"write\"}}]}}]}", &acc, &stats, ToolDeltaRecorder.cb, &rec);
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"path\\\":\\\"b.txt\\\"}\"}}]}}]}", &acc, &stats, ToolDeltaRecorder.cb, &rec);
+        try acc.flushReady(ToolDeltaRecorder.cb, &rec);
+        try std.testing.expectEqual(@as(usize, 2), rec.calls.items.len);
+        try std.testing.expectEqualStrings("id_a", rec.calls.items[0].id);
+        try std.testing.expectEqualStrings("{\"path\":\"a.txt\"}", rec.calls.items[0].args.items);
+        try std.testing.expectEqualStrings("id_b", rec.calls.items[1].id);
+        try std.testing.expectEqualStrings("{\"path\":\"b.txt\"}", rec.calls.items[1].args.items);
+    }
+
+    // P2-1: emitPendingBeginsBeforeDiscard emits .tool_begin ONLY (never .tool_args or .tool_ready) and discards slot state
+    {
+        var rec: ToolDeltaRecorder = .{ .alloc = arena };
+        var acc = StreamAcc.init(arena, 203);
+        var stats: TurnStats = .{ .attempt_id = 203 };
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"len_call\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"unterminated\"}}]}}]}", &acc, &stats, ToolDeltaRecorder.cb, &rec);
+        try std.testing.expectEqual(@as(usize, 0), rec.calls.items.len);
+        try std.testing.expect(rec.tool_arg_bytes_total > 0);
+        try acc.emitPendingBeginsBeforeDiscard(ToolDeltaRecorder.cb, &rec);
+        acc.discard();
+        try std.testing.expectEqual(@as(usize, 1), rec.calls.items.len);
+        try std.testing.expectEqualStrings("len_call", rec.calls.items[0].id);
+        try std.testing.expectEqualStrings("write", rec.calls.items[0].name);
+        try std.testing.expectEqual(@as(usize, 0), rec.calls.items[0].args.items.len);
+        try std.testing.expect(!rec.calls.items[0].ready);
+        try std.testing.expect(!acc.hasActiveCalls());
+    }
+
+    // M1/M2 regressions: split ID + name, split ID after args, two indexed singletons + anonymous singleton, consecutive identical name fragments
+    {
+        // Split ID + function.name on final ID chunk
+        var rec1: ToolDeltaRecorder = .{ .alloc = arena };
+        var acc1 = StreamAcc.init(arena, 204);
+        var st1: TurnStats = .{ .attempt_id = 204 };
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_\"}]}}]}", &acc1, &st1, ToolDeltaRecorder.cb, &rec1);
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"abc\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]}}]}", &acc1, &st1, ToolDeltaRecorder.cb, &rec1);
+        try acc1.flushReady(ToolDeltaRecorder.cb, &rec1);
+        try std.testing.expectEqual(@as(usize, 1), rec1.calls.items.len);
+        try std.testing.expectEqualStrings("call_abc", rec1.calls.items[0].id);
+        try std.testing.expectEqualStrings("read", rec1.calls.items[0].name);
+
+        // Split ID after arguments already started
+        var rec2: ToolDeltaRecorder = .{ .alloc = arena };
+        var acc2 = StreamAcc.init(arena, 205);
+        var st2: TurnStats = .{ .attempt_id = 205 };
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"p\\\":\"}}]}}]}", &acc2, &st2, ToolDeltaRecorder.cb, &rec2);
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"xyz\",\"function\":{\"arguments\":\"1}\"}}]}}]}", &acc2, &st2, ToolDeltaRecorder.cb, &rec2);
+        try acc2.flushReady(ToolDeltaRecorder.cb, &rec2);
+        try std.testing.expectEqual(@as(usize, 1), rec2.calls.items.len);
+        try std.testing.expectEqualStrings("call_xyz", rec2.calls.items[0].id);
+        try std.testing.expectEqualStrings("{\"p\":1}", rec2.calls.items[0].args.items);
+
+        // Two separate indexed singletons followed by anonymous singleton MUST reject
+        var rec3: ToolDeltaRecorder = .{ .alloc = arena };
+        var acc3 = StreamAcc.init(arena, 206);
+        var st3: TurnStats = .{ .attempt_id = 206 };
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"read\"}}]}}]}", &acc3, &st3, ToolDeltaRecorder.cb, &rec3);
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"c2\",\"function\":{\"name\":\"write\"}}]}}]}", &acc3, &st3, ToolDeltaRecorder.cb, &rec3);
+        try std.testing.expectError(error.AmbiguousToolCallContinuation, processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"arguments\":\"{}\"}}]}}]}", &acc3, &st3, ToolDeltaRecorder.cb, &rec3));
+
+        // Consecutive identical name fragments (`b` + `b` -> `bb`) vs repeated complete metadata (`c1` + `read` repeated with id/args -> `read`)
+        var rec4: ToolDeltaRecorder = .{ .alloc = arena };
+        var acc4 = StreamAcc.init(arena, 207);
+        var st4: TurnStats = .{ .attempt_id = 207 };
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"id_frag\",\"function\":{\"name\":\"b\"}}]}}]}", &acc4, &st4, ToolDeltaRecorder.cb, &rec4);
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"b\"}}]}}]}", &acc4, &st4, ToolDeltaRecorder.cb, &rec4);
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{}\"}}]}}]}", &acc4, &st4, ToolDeltaRecorder.cb, &rec4);
+        try acc4.flushReady(ToolDeltaRecorder.cb, &rec4);
+        try std.testing.expectEqual(@as(usize, 1), rec4.calls.items.len);
+        try std.testing.expectEqualStrings("bb", rec4.calls.items[0].name);
+    }
+
+    // Pass-5 M1+M2 regressions:
+    // (a) Unindexed singleton split name (`id="call_a",name="re"` -> `name="ad"` -> `arguments="{}"`)
+    {
+        var rec: ToolDeltaRecorder = .{ .alloc = arena };
+        var acc = StreamAcc.init(arena, 208);
+        var stats: TurnStats = .{ .attempt_id = 208 };
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_a\",\"function\":{\"name\":\"re\"}}]}}]}", &acc, &stats, ToolDeltaRecorder.cb, &rec);
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"name\":\"ad\"}}]}}]}", &acc, &stats, ToolDeltaRecorder.cb, &rec);
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"arguments\":\"{\\\"path\\\":\\\"p\\\"}\"}}]}}]}", &acc, &stats, ToolDeltaRecorder.cb, &rec);
+        try acc.flushReady(ToolDeltaRecorder.cb, &rec);
+        try std.testing.expectEqual(@as(usize, 1), rec.calls.items.len);
+        try std.testing.expectEqualStrings("call_a", rec.calls.items[0].id);
+        try std.testing.expectEqualStrings("read", rec.calls.items[0].name);
+        try std.testing.expectEqualStrings("{\"path\":\"p\"}", rec.calls.items[0].args.items);
+    }
+    // (b) Remapped wire index 0 -> slot 1 must NOT alias fresh wire index 1 arriving without ID
+    {
+        var rec: ToolDeltaRecorder = .{ .alloc = arena };
+        var acc = StreamAcc.init(arena, 209);
+        var stats: TurnStats = .{ .attempt_id = 209 };
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"id_0\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]}}]}", &acc, &stats, ToolDeltaRecorder.cb, &rec);
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"id_1\",\"function\":{\"name\":\"write\"}}]}}]}", &acc, &stats, ToolDeltaRecorder.cb, &rec);
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"function\":{\"name\":\"bash\"}}]}}]}", &acc, &stats, ToolDeltaRecorder.cb, &rec);
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{}\"}}]}}]}", &acc, &stats, ToolDeltaRecorder.cb, &rec);
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"function\":{\"arguments\":\"{\\\"command\\\":\\\"ls\\\"}\"}}]}}]}", &acc, &stats, ToolDeltaRecorder.cb, &rec);
+        try acc.flushReady(ToolDeltaRecorder.cb, &rec);
+        try std.testing.expectEqual(@as(usize, 3), rec.calls.items.len);
+        try std.testing.expectEqualStrings("read", rec.calls.items[0].name);
+        try std.testing.expectEqualStrings("write", rec.calls.items[1].name);
+        try std.testing.expectEqualStrings("bash", rec.calls.items[2].name);
+        try std.testing.expectEqualStrings("{\"command\":\"ls\"}", rec.calls.items[2].args.items);
+    }
+}
+
+test "qa Pass-6 SSE hardening: sparse index 127 reuse, separate ID-less vs ID call, and late name fragment after complete args" {
+    const gpa = std.testing.allocator;
+    var arena_inst: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_inst.deinit();
+    const arena = arena_inst.allocator();
+
+    // 1. Complete ID-less unindexed call followed by ID-bearing unindexed call stay distinct
+    {
+        var rec: ToolDeltaRecorder = .{ .alloc = arena };
+        var acc = StreamAcc.init(arena, 301);
+        var st: TurnStats = .{ .attempt_id = 301 };
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}}]}}]}", &acc, &st, ToolDeltaRecorder.cb, &rec);
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_2\",\"function\":{\"name\":\"grep\",\"arguments\":\"{\\\"pattern\\\":\\\"x\\\"}\"}}]}}]}", &acc, &st, ToolDeltaRecorder.cb, &rec);
+        try acc.flushReady(ToolDeltaRecorder.cb, &rec);
+        try std.testing.expectEqual(@as(usize, 2), rec.calls.items.len);
+        try std.testing.expectEqualStrings("read", rec.calls.items[0].name);
+        try std.testing.expectEqualStrings("grep", rec.calls.items[1].name);
+        try std.testing.expectEqualStrings("call_2", rec.calls.items[1].id);
+    }
+
+    // 2. Indexed call with name="re" + complete args "{}" followed by name="ad" merges cleanly into "read"
+    {
+        var rec: ToolDeltaRecorder = .{ .alloc = arena };
+        var acc = StreamAcc.init(arena, 302);
+        var st: TurnStats = .{ .attempt_id = 302 };
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_split_fn\",\"function\":{\"name\":\"re\",\"arguments\":\"{}\"}}]}}]}", &acc, &st, ToolDeltaRecorder.cb, &rec);
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"ad\"}}]}}]}", &acc, &st, ToolDeltaRecorder.cb, &rec);
+        try acc.flushReady(ToolDeltaRecorder.cb, &rec);
+        try std.testing.expectEqual(@as(usize, 1), rec.calls.items.len);
+        try std.testing.expectEqualStrings("read", rec.calls.items[0].name);
+    }
+
+    // 3. Sparse explicit index 127 leaves 0..126 reusable for unindexed calls
+    {
+        var rec: ToolDeltaRecorder = .{ .alloc = arena };
+        var acc = StreamAcc.init(arena, 303);
+        var st: TurnStats = .{ .attempt_id = 303 };
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":127,\"id\":\"c_hi\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]}}]}", &acc, &st, ToolDeltaRecorder.cb, &rec);
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"c_lo\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"true\\\"}\"}}]}}]}", &acc, &st, ToolDeltaRecorder.cb, &rec);
+        try acc.flushReady(ToolDeltaRecorder.cb, &rec);
+        try std.testing.expectEqual(@as(usize, 2), rec.calls.items.len);
+        try std.testing.expectEqualStrings("c_hi", rec.calls.items[0].id);
+        try std.testing.expectEqual(@as(u16, 127), rec.calls.items[0].index);
+        try std.testing.expectEqualStrings("c_lo", rec.calls.items[1].id);
+        try std.testing.expectEqual(@as(u16, 0), rec.calls.items[1].index);
+    }
+
+    // 4. Pass-7 P1: late valid JSON arg chunks after speculative slot-switch `.tool_begin` forward cleanly
+    {
+        var rec: ToolDeltaRecorder = .{ .alloc = arena };
+        var acc = StreamAcc.init(arena, 304);
+        var st: TurnStats = .{ .attempt_id = 304 };
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c_fwd\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]}}]}", &acc, &st, ToolDeltaRecorder.cb, &rec);
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"c_other\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"true\\\"}\"}}]}}]}", &acc, &st, ToolDeltaRecorder.cb, &rec);
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\" \"}}]}}]}", &acc, &st, ToolDeltaRecorder.cb, &rec);
+        try acc.flushReady(ToolDeltaRecorder.cb, &rec);
+        try std.testing.expectEqual(@as(usize, 2), rec.calls.items.len);
+        try std.testing.expectEqualStrings("{} ", rec.calls.items[0].args.items);
+        var exp_sha: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash("{} ", &exp_sha, .{});
+        try std.testing.expectEqualSlices(u8, &exp_sha, &rec.calls.items[0].sha);
+    }
+
+    // 5. Pass-8 P2: flushReady validates ALL active slots before publishing any .tool_ready
+    {
+        var rec: ToolDeltaRecorder = .{ .alloc = arena };
+        var acc = StreamAcc.init(arena, 305);
+        var st: TurnStats = .{ .attempt_id = 305 };
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c0\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]}}]}", &acc, &st, ToolDeltaRecorder.cb, &rec);
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"c1\",\"function\":{\"name\":\"write\",\"arguments\":\"{}\"}}]}}]}", &acc, &st, ToolDeltaRecorder.cb, &rec);
+        // Trigger speculative begin of c1 via another slot switch, then corrupt c1's trailing JSON
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":2,\"id\":\"c2\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"true\\\"}\"}}]}}]}", &acc, &st, ToolDeltaRecorder.cb, &rec);
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"function\":{\"arguments\":\"GARBAGE\"}}]}}]}", &acc, &st, ToolDeltaRecorder.cb, &rec);
+        try std.testing.expectError(error.ProtocolError, acc.flushReady(ToolDeltaRecorder.cb, &rec));
+        for (rec.calls.items) |c| try std.testing.expect(!c.ready);
+    }
+
+    // 6. Pass-9 P2: unindexed call receiving partial args before late name continues slot 0; synthesized ID avoids colliding with provider ID
+    {
+        var rec: ToolDeltaRecorder = .{ .alloc = arena };
+        var acc = StreamAcc.init(arena, 1);
+        var st: TurnStats = .{ .attempt_id = 1 };
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_1_1\",\"function\":{\"arguments\":\"{\\\"path\\\":\\\"a\"}}]}}]}", &acc, &st, ToolDeltaRecorder.cb, &rec);
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"name\":\"read\",\"arguments\":\".txt\\\"}\"}}]}}]}", &acc, &st, ToolDeltaRecorder.cb, &rec);
+        try processSseJson(arena, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"name\":\"grep\",\"arguments\":\"{\\\"pattern\\\":\\\"x\\\"}\"}}]}}]}", &acc, &st, ToolDeltaRecorder.cb, &rec);
+        try acc.flushReady(ToolDeltaRecorder.cb, &rec);
+        try std.testing.expectEqual(@as(usize, 2), rec.calls.items.len);
+        try std.testing.expectEqualStrings("read", rec.calls.items[0].name);
+        try std.testing.expectEqualStrings("call_1_1", rec.calls.items[0].id);
+        try std.testing.expectEqualStrings("grep", rec.calls.items[1].name);
+        try std.testing.expect(!std.mem.eql(u8, rec.calls.items[0].id, rec.calls.items[1].id));
+    }
 }

@@ -3303,9 +3303,18 @@ pub const TuiAppState = struct {
         const models = self.models.items;
         const n = models.len;
         if (n == 0 or self.provider_setup != .configured) return null;
-        const current = @min(self.selected_model_idx, n - 1);
+        var current = @min(self.selected_model_idx, n - 1);
         const m = models[current];
-        const found = std.mem.eql(u8, m.id, self.activeModel()) and (m.provider_id.len == 0 or std.mem.eql(u8, m.provider_id, self.activeProvider()));
+        var found = std.mem.eql(u8, m.id, self.activeModel()) and (m.provider_id.len == 0 or std.mem.eql(u8, m.provider_id, self.activeProvider()));
+        if (!found) {
+            for (models, 0..) |cand, i| {
+                if (std.mem.eql(u8, cand.id, self.activeModel()) and (cand.provider_id.len == 0 or std.mem.eql(u8, cand.provider_id, self.activeProvider()))) {
+                    current = i;
+                    found = true;
+                    break;
+                }
+            }
+        }
         for (0..n) |step| {
             const offset = step + 1;
             const idx = if (!found) (if (backward) n - offset else step) else if (backward) (current + n - offset) % n else (current + offset) % n;
