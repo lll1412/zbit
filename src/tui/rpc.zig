@@ -2577,9 +2577,9 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                 state.chrome.requestNotify(if (ok) .turn_done else .turn_error);
                 if (!ok) {
                     state.queue_auto_paused = true;
-                    // Nothing resumes a paused queue, so hand follow-ups back to the user (as Esc does)
+                    // Nothing resumes a paused queue, so hand current-epoch follow-ups back to the user (as Esc does)
                     // instead of stranding them invisibly in an idle session.
-                    if (!state.editing_queue) try returnQueuedFollowUps(l0, state);
+                    if (epoch_matches and !state.editing_queue) try returnQueuedFollowUps(l0, state);
                 }
                 if (outcome == .failed and epoch_matches and state.historyLen() > 0) {
                     state.clearRetry(l0);
@@ -2610,13 +2610,35 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
     }
 }
 
-/// Moves every queued follow-up into the composer draft. `owned_transfer`: the queue releases its texts.
+/// Moves matching-epoch queued follow-ups into the composer draft. `owned_transfer`: drained texts are freed.
 fn returnQueuedFollowUps(l0: std.mem.Allocator, state: *TuiAppState) !void {
-    const joined = (try comp.drainFollowUps(&state.queue, l0)) orelse return;
-    defer l0.free(joined);
-    try comp.appendDraftBlock(&state.composer, l0, joined);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(l0);
+    var i: usize = 0;
+    var taken: usize = 0;
+    while (i < state.queue.items.items.len) {
+        const item = state.queue.items.items[i];
+        if (item.mode != .follow_up or (item.session_epoch != 0 and item.session_epoch != state.session_epoch)) {
+            i += 1;
+            continue;
+        }
+        const removed = state.queue.items.orderedRemove(i);
+        defer l0.free(removed.text);
+        if (taken > 0) try out.appendSlice(l0, "\n\n");
+        try out.appendSlice(l0, removed.text);
+        taken += 1;
+    }
+    state.queue.viewport.total_items = state.queue.items.items.len;
+    state.queue.viewport.ensureVisible(4);
+    if (state.queue.items.items.len == 0) state.queue.focused = false;
+    if (taken == 0) return;
+    try comp.appendDraftBlock(&state.composer, l0, out.items);
     state.cursor = state.composer.items.len;
     state.history_idx = null;
+    state.unknown_slash_confirm_hash = 0;
+    state.slash_popup_dismissed = false;
+    state.slash_arg_dismissed = false;
+    state.at_popup_dismissed = false;
     state.setNotice("turn failed · queued follow-ups returned to composer");
 }
 
@@ -2679,16 +2701,20 @@ test "Wave 2a rpc: P0-03/P0-04 session_busy, epoch queue isolation, done(ok=fals
     try state.md.appendToolStartWithTarget(gpa, "c1", "bash", "ls");
     try state.pacer.enqueueText(gpa, "buffered text");
 
-    // P1-04 & P1-16: done(ok=false) finalizes running tool and pauses auto-dequeue
+    // P1-04 & P1-16: done(ok=false) finalizes running tool, pauses auto-dequeue, and returns only epoch-2 follow-ups to composer
     try handleRpcEvent(gpa, &state, &client, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"done\",\"ok\":false,\"error\":\"boom\"}}");
     try std.testing.expect(!state.is_running);
     try std.testing.expect(state.queue_auto_paused);
-    try std.testing.expectEqual(@as(usize, 2), state.queue.items.items.len);
+    try std.testing.expectEqual(@as(usize, 1), state.queue.items.items.len);
+    try std.testing.expectEqualStrings("stale-epoch-1", state.queue.items.items[0].text);
+    try std.testing.expectEqualStrings("fresh-epoch-2", state.composer.items);
+    state.clearComposerDraft(gpa);
     for (state.md.lines.items) |ln| {
         try std.testing.expect(ln.kind != .tool_running);
     }
 
     // Resume auto-dequeue with ok=true -> pops only matching epoch 2 item, leaving stale epoch 1 item un-sent
+    try state.queue.enqueueWithEpoch(gpa, "fresh-epoch-2", .follow_up, 2);
     state.queue_auto_paused = false;
     state.is_running = true;
     state.active_turn_epoch = 2;

@@ -1506,6 +1506,7 @@ fn handleKeyPressInner(
                         state.clearComposerDraft(l0);
                     },
                     .diff => {
+                        state.clearComposerDraft(l0);
                         selectReview(state, 0, state.md.lines.items.len, false);
                     },
                     .queue => {
@@ -2673,6 +2674,10 @@ fn restoreQueuedFollowUps(l0: std.mem.Allocator, state: *TuiAppState) !void {
     try comp.appendDraftBlock(&state.composer, l0, joined);
     state.cursor = state.composer.items.len;
     state.history_idx = null;
+    state.unknown_slash_confirm_hash = 0;
+    state.slash_popup_dismissed = false;
+    state.slash_arg_dismissed = false;
+    state.at_popup_dismissed = false;
     state.setNotice("interrupted · queued follow-ups returned to composer");
 }
 

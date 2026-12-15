@@ -1,0 +1,133 @@
+# Known model v2 vs real TUI divergences (Batch 4 reported to @fsm; see tests.zig conformance suite).
+# One class key per line (`#` comments). Delete lines as fsm.zig is updated; any unlisted class fails the test.
+# Key format: <layout> <event>[ <menu item>]: <abstract fields that differ>
+
+# B4-1 /new clears prompt history (hist -> false)
+classic enter new: hist
+focus enter new: hist
+
+# B4-10 wizard & nested timeline: setup_address/key back-nav & Esc preserve typed buffer; rsp_probe_ok -> setup_models clears typed; setup_failed Tab on preset 0 -> {setup_address(typed=true), setup_key}; setup_models/manual Enter -> setup_saving; panel_timeline_edit Enter -> panel_config (or main if direct)
+classic enter: base
+classic enter: typed
+classic esc: typed
+classic rsp_probe_ok: typed
+classic shift_tab: base
+classic shift_tab: typed
+classic tab: base
+classic tab: typed
+focus enter: base
+focus enter: typed
+focus esc: typed
+focus rsp_probe_ok: typed
+focus shift_tab: typed
+focus tab: typed
+focus up: typed
+
+# B4-11 panelKey: focus ch_r only on row 3; classic row 4 Enter toggles effort (config_set); focus left/right locked when deferred or on provider row; focus ch_6 in panel_timeline_edit -> panel_timeline; classic Tab/Shift+Tab keeps config row
+classic enter: base pnl fromset fx(config_set!=none)
+classic shift_tab: row
+classic tab: row
+focus ch_6: base
+focus ch_r: base pnl fromset
+focus left: fx(config_set!=none)
+focus left: fx(none!=config_set)
+focus right: fx(config_set!=none)
+focus right: fx(none!=config_set)
+
+# B4-12 rsp_unconfigured only fires at startup (base == .main), never under rewind/review
+classic rsp_unconfigured: base pnl
+classic rsp_unconfigured: base sel pnl
+focus ctrl_d: base
+focus enter: base pnl
+focus esc: base pnl
+focus rsp_unconfigured: base pnl
+focus rsp_unconfigured: base sel pnl
+
+# B4-13 overlays: sse_done_*/rpc_eof keep overlay=.preview; rpc_error on ap_submit/q_submit preserves ap_note(asel=3)/q_other
+classic rpc_eof: overlay
+classic rpc_error: overlay asel
+classic sse_done_err: overlay
+classic sse_done_ok: overlay
+focus rpc_eof: overlay
+focus rpc_error: overlay asel
+focus sse_done_err: overlay
+focus sse_done_ok: overlay
+
+# B4-14 queue, stash & submit: sse_done_ok resets steer->follow and sets queue_waiting when focus qf!=none (resumed on Esc/Ctrl+Q); Ctrl+C with queue restores .text (clearing ws/sx/unk/dismissed); draft_saved/stash restore original composer class; `/cmd arg` .text Enter can emit config_set; non-alpha `/...` skips unk
+classic ctrl_c: composer
+classic ctrl_c: composer dismissed unk
+classic enter: composer
+classic enter: fx(config_set!=none)
+classic enter: phase composer dismissed unk fx(turn_send!=none)
+focus ctrl_c: composer
+focus ctrl_q: phase queue fx(turn_send!=none)
+focus ctrl_s: composer
+focus enter: composer
+focus enter: dismissed unk
+focus esc: phase queue fx(turn_send!=none)
+focus sse_done_ok: qact
+
+# B4-2 pasteStep: ignored in panel_*/rewind_*/review; sets otyped in q_other/ap_note
+classic paste: browsing
+classic paste: composer
+classic paste: composer dismissed unk
+classic paste: otyped
+focus paste: browsing
+focus paste: composer
+focus paste: otyped
+
+# B4-3 alt_enter: newline on `/` closes popup (.text, dismissed/browsing/unk cleared); while running slash/arg/unknown-slash run slash/typo path instead of turn_inject
+classic alt_enter: browsing
+classic alt_enter: composer
+classic alt_enter: composer dismissed
+classic alt_enter: composer dismissed unk
+classic alt_enter: composer fx(none!=turn_inject)
+classic alt_enter: fx(none!=turn_inject)
+focus alt_enter: base composer pnl browsing fx(none!=turn_inject)
+focus alt_enter: browsing
+focus alt_enter: composer
+focus alt_enter: composer dismissed unk fx(none!=turn_inject)
+focus alt_enter: fx(none!=turn_inject)
+
+# B4-4 focus typed(): whitespace + `@` enters .at (not .text)
+focus ch_at: composer
+
+# B4-5 focus closePanel with origin: parked `/` at index 0 restores .s1 (so {.s1, .s1o})
+focus ch_q: composer
+focus ctrl_p: composer
+focus esc: composer
+focus esc: composer preset
+
+# B4-6 slash composer: focus cmd_diff when !diff arms sx+unk+dismissed; space after `/cmd` can open .arg; edits on slash-prefixed .text can yield {.s1, .s1o, .sx}
+classic backspace: composer
+classic ch_slash: composer
+focus backspace: composer
+focus ch_slash: composer
+focus cmd_diff: composer dismissed unk
+focus space: composer
+
+# B4-7 history Up recalls on single-line draft; Down at end restores saved draft (.text or .empty, browsing=false)
+classic down: browsing
+classic rsp_preview: browsing
+classic up: browsing
+classic up: composer dismissed unk browsing
+focus ctrl_s: browsing
+focus down: browsing
+focus up: browsing
+
+# B4-8 Alt+Up/Down sets block=true only when focus_items exist ({true, false} when phase != .welcome)
+classic alt_down: block
+classic alt_up: block
+focus alt_down: block
+focus alt_up: block
+
+# B4-9 canon() outside setup_*: reset pnl=false, preset=0, fromset=false; setup_name Esc keeps pick_providers sel=2
+classic ctrl_p: preset
+classic esc: pnl
+classic esc: pnl preset
+classic esc: preset
+focus ctrl_p: preset
+focus esc: pnl
+focus esc: pnl preset
+focus esc: preset
+focus esc: sel pnl
