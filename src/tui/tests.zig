@@ -7042,13 +7042,12 @@ const Conf = struct {
         c.fx_n = 0;
         if (e == .ctrl_v or e == .alt_i) {
             s.io_opt = std.testing.io;
-            defer s.io_opt = null;
-            const had = s.req_attachment != null;
-            if (e == .ctrl_v) s.notice_len = 0;
-            try c.applyEvent(e);
-            if (e == .ctrl_v and !had and s.req_attachment == null and std.mem.indexOf(u8, s.notice(), "wl-paste / xclip") != null) {
-                s.req_attachment = c.h.client.request("attachment/import", "{}") catch null;
+            s.stub_clipboard_import_for_test = true;
+            defer {
+                s.io_opt = null;
+                s.stub_clipboard_import_for_test = false;
             }
+            try c.applyEvent(e);
         } else try c.applyEvent(e);
         c.drain();
         if (s.req_session_turns != null) {
@@ -7333,10 +7332,7 @@ fn confCheckRep(rep: *ConfReport, name: []const u8) !void {
     try rep.finish(name);
 }
 
-test "conformance: state coverage - shortest path to sampled states replays on the real TUI" {
-    const gpa = std.testing.allocator;
-    var graphs = try ConfGraphs.init(gpa);
-    defer graphs.deinit();
+fn confRunStateCoverage(gpa: std.mem.Allocator, graphs: *const ConfGraphs) !void {
     var c = try Conf.init(gpa, std.testing.io);
     defer c.deinit();
     var rep: ConfReport = .{ .gpa = gpa };
@@ -7362,10 +7358,7 @@ test "conformance: state coverage - shortest path to sampled states replays on t
     try confCheckRep(&rep, "state");
 }
 
-test "conformance: transition coverage - every event from one representative per context" {
-    const gpa = std.testing.allocator;
-    var graphs = try ConfGraphs.init(gpa);
-    defer graphs.deinit();
+fn confRunTransCoverage(gpa: std.mem.Allocator, graphs: *const ConfGraphs) !void {
     var c = try Conf.init(gpa, std.testing.io);
     defer c.deinit();
     var rep: ConfReport = .{ .gpa = gpa };
@@ -7374,6 +7367,8 @@ test "conformance: transition coverage - every event from one representative per
     defer seen.deinit(gpa);
     var path: std.ArrayList(fsm.Event) = .empty;
     defer path.deinit(gpa);
+    var ev_path: std.ArrayList(fsm.Event) = .empty;
+    defer ev_path.deinit(gpa);
     var contexts: usize = 0;
     for (&graphs.g) |*g| {
         for (g.states.items, 0..) |s, i| {
@@ -7384,8 +7379,7 @@ test "conformance: transition coverage - every event from one representative per
             const root = confRootOf(g, @intCast(i));
             for (std.enums.values(fsm.Event)) |e| {
                 var cur = (try confReplay(&c, &rep, "trans-prefix", root, path.items)) orelse break;
-                var ev_path: std.ArrayList(fsm.Event) = .empty;
-                defer ev_path.deinit(gpa);
+                ev_path.clearRetainingCapacity();
                 try ev_path.appendSlice(gpa, path.items);
                 try ev_path.append(gpa, e);
                 _ = try confStep(&c, &rep, "trans", &cur, e, ev_path.items);
@@ -7394,6 +7388,14 @@ test "conformance: transition coverage - every event from one representative per
     }
     std.debug.print("\n[conformance:trans] contexts={d}\n", .{contexts});
     try confCheckRep(&rep, "trans");
+}
+
+test "conformance: state and transition coverage - sampled states and every event per context" {
+    const gpa = std.testing.allocator;
+    var graphs = try ConfGraphs.init(gpa);
+    defer graphs.deinit();
+    try confRunStateCoverage(gpa, &graphs);
+    try confRunTransCoverage(gpa, &graphs);
 }
 
 test "conformance: seeded random walks" {

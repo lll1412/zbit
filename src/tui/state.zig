@@ -1702,6 +1702,7 @@ pub const TuiAppState = struct {
     last_opened_uri_buf: [256]u8 = @splat(0),
     last_opened_uri_len: usize = 0,
     suppress_system_open_for_test: bool = false,
+    stub_clipboard_import_for_test: bool = false,
     open_child_pids: std.ArrayList(std.process.Child.Id) = .empty,
     io_opt: ?std.Io = null,
     local_tz: ?std.Tz = null,

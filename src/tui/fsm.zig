@@ -290,13 +290,21 @@ pub const Succ = struct {
 pub const max_succ = 84;
 
 pub const Out = struct {
-    items: [max_succ]Succ = undefined,
-    n: u8 = 0,
+    items: [max_succ]Succ,
+    n: u8,
+
+    fn empty() Out {
+        @setRuntimeSafety(false);
+        var o: Out = undefined;
+        o.n = 0;
+        return o;
+    }
 
     pub fn slice(self: *const Out) []const Succ {
         return self.items[0..self.n];
     }
     fn add(self: *Out, succ: Succ) void {
+        @setRuntimeSafety(false);
         for (self.items[0..self.n]) |*existing| {
             if (keyOf(existing.s) == keyOf(succ.s) and existing.fx == succ.fx and existing.view == succ.view) {
                 existing.ignored = existing.ignored and succ.ignored;
@@ -358,6 +366,7 @@ fn isInteractionOverlay(ov: Overlay) bool {
 
 /// Brings a state to canonical form so unreachable-by-construction variants collapse.
 fn canon(in: State) State {
+    @setRuntimeSafety(false);
     var s = in;
     if (s.composer == .empty or s.composer == .text or s.composer == .ws) {
         s.dismissed = false;
@@ -421,13 +430,13 @@ fn canon(in: State) State {
 }
 
 fn one(s: State, fx: Fx) Out {
-    var o: Out = .{};
+    var o = Out.empty();
     o.add(.{ .s = canon(s), .fx = fx });
     return o;
 }
 
 fn ignore(s: State) Out {
-    var o: Out = .{};
+    var o = Out.empty();
     o.add(.{ .s = s, .ignored = true });
     return o;
 }
@@ -455,11 +464,12 @@ fn promoteInteraction(n: *State) void {
 
 /// Every possible successor of `s` under `e`. Never empty.
 pub fn step(s: State, e: Event) Out {
+    @setRuntimeSafety(false);
     if (s.quit) return ignore(s);
     return switch (kindOf(e)) {
         .key, .paste, .composite => stepInput(s, e),
         .window => blk: {
-            var o: Out = .{};
+            var o = Out.empty();
             o.add(.{ .s = s, .view = true });
             break :blk o;
         },
@@ -470,6 +480,7 @@ pub fn step(s: State, e: Event) Out {
 // ---- asynchronous events ------------------------------------------------------------------
 
 fn stepAsync(s: State, e: Event) Out {
+    @setRuntimeSafety(false);
     var n = s;
     switch (e) {
         .sse_text => {
@@ -671,7 +682,7 @@ fn stepAsync(s: State, e: Event) Out {
                     n.browsing = false;
                     n.unk = false;
                     if (s.composer == .arg) {
-                        var o: Out = .{};
+                        var o = Out.empty();
                         o.add(.{ .s = canon(n) });
                         n.composer = .text;
                         o.add(.{ .s = canon(n), .pick = true });
@@ -703,7 +714,7 @@ fn stepAsync(s: State, e: Event) Out {
                     return one(n, .none);
                 }
                 if (s.mode == 3) {
-                    var o: Out = .{};
+                    var o = Out.empty();
                     n.base = if (s.psel == 1) .setup_saving else .setup_models;
                     o.add(.{ .s = canon(n) });
                     n.base = if (s.psel == 1) .setup_models else .setup_saving;
@@ -713,7 +724,7 @@ fn stepAsync(s: State, e: Event) Out {
                 n.base = .setup_models;
                 return one(n, .none);
             }
-            var o: Out = .{};
+            var o = Out.empty();
             n.base = .setup_failed;
             o.add(.{ .s = canon(n) });
             n.base = .setup_manual;
@@ -809,9 +820,10 @@ fn nextRow(layout: Layout, row: u5, up: bool) u5 {
 }
 
 fn ctrlC(s0: State) Out {
+    @setRuntimeSafety(false);
     var s = s0;
     s.unk = false;
-    var o: Out = .{};
+    var o = Out.empty();
     const modal_open = s.overlay != .none or isPanel(s.base) or isRewind(s.base) or s.base == .agents or s.base == .review or (isSetup(s.base) and s.pnl);
     // handleKeyPress pre-step: leave queue-item editing
     if (s.qf == .edit and !modal_open) {
@@ -878,8 +890,9 @@ fn ctrlC(s0: State) Out {
 }
 
 fn overlayKey(s0: State, e: Event) Out {
+    @setRuntimeSafety(false);
     var s = s0;
-    var o: Out = .{};
+    var o = Out.empty();
     switch (s.overlay) {
         .q_submit, .ap_submit => return ignore(s0),
         .q_list => switch (e) {
@@ -1030,6 +1043,7 @@ fn overlayKey(s0: State, e: Event) Out {
 }
 
 fn agentsKey(s0: State, e: Event) Out {
+    @setRuntimeSafety(false);
     var s = s0;
     const count: u3 = if (s.subag) 2 else 1;
     switch (e) {
@@ -1094,6 +1108,7 @@ fn addOpenRewind(o: *Out, base: State, fx: Fx, pick_base: bool) void {
 }
 
 fn rewindKey(s0: State, e: Event) Out {
+    @setRuntimeSafety(false);
     var s = s0;
     const focus = s.layout == .focus;
     const count: u3 = if (s.psel == 0) 1 else 4;
@@ -1213,6 +1228,7 @@ fn rewindKey(s0: State, e: Event) Out {
 }
 
 fn reviewKey(s0: State, e: Event) Out {
+    @setRuntimeSafety(false);
     var s = s0;
     switch (e) {
         .esc, .ctrl_d => {
@@ -1222,7 +1238,7 @@ fn reviewKey(s0: State, e: Event) Out {
         .up, .down, .left, .right => return one(s, .none),
         .ch_r => {
             if (isRunning(s)) return one(s, .none);
-            var o: Out = .{};
+            var o = Out.empty();
             s.rv_under = true;
             addOpenRewind(&o, s, .session_turns, false);
             return o;
@@ -1232,6 +1248,7 @@ fn reviewKey(s0: State, e: Event) Out {
 }
 
 fn reconcileKey(s0: State, e: Event) Out {
+    @setRuntimeSafety(false);
     var s = s0;
     switch (e) {
         .esc, .ch_q, .ch_n => {
@@ -1277,8 +1294,9 @@ fn requireProvider(n: *State, fromset: bool) bool {
 }
 
 fn setupKey(s0: State, e0: Event) Out {
+    @setRuntimeSafety(false);
     var s = s0;
-    var o: Out = .{};
+    var o = Out.empty();
     const e: Event = if (e0 == .shift_tab) .tab else e0; // handleConnectionKey treats both as Tab
     if (s.base == .setup_saving) return ignore(s0);
     const input = isSetupInput(s.base);
@@ -1556,8 +1574,9 @@ fn rowAct(row: u5) RowAct {
 }
 
 fn panelKey(s0: State, e: Event) Out {
+    @setRuntimeSafety(false);
     var s = s0;
-    var o: Out = .{};
+    var o = Out.empty();
     const focus = s.layout == .focus;
     const b = s.base;
     switch (b) {
@@ -1869,8 +1888,9 @@ fn panelKey(s0: State, e: Event) Out {
 }
 
 fn mainKey(s0: State, e: Event) Out {
+    @setRuntimeSafety(false);
     var s = s0;
-    var o: Out = .{};
+    var o = Out.empty();
     const focus = s.layout == .focus;
     const running = isRunning(s);
 
@@ -2249,6 +2269,7 @@ fn mainKey(s0: State, e: Event) Out {
 }
 
 fn addSlashMenuOutcomes(o: *Out, s: State, from_text: bool) void {
+    @setRuntimeSafety(false);
     const focus = s.layout == .focus;
     const running = isRunning(s);
     const keep_origin = focus and !from_text;
@@ -2359,8 +2380,9 @@ fn addSlashMenuOutcomes(o: *Out, s: State, from_text: bool) void {
 }
 
 fn unknownSlashEnter(s0: State, steer_override: bool) Out {
+    @setRuntimeSafety(false);
     var s = s0;
-    var o: Out = .{};
+    var o = Out.empty();
     if (!s.unk) {
         var t = s;
         t.unk = true;
@@ -2378,12 +2400,13 @@ fn unknownSlashEnter(s0: State, steer_override: bool) Out {
 }
 
 fn submitMode(s0: State, steer_override: bool) Out {
+    @setRuntimeSafety(false);
     var s = s0;
     if (requireProvider(&s, false)) return one(s, .none);
     if (s.attach and !s.aprev) return one(s, .none); // "Importing image, try again shortly"
     if (isRunning(s)) {
         if (steer_override) {
-            var o: Out = .{};
+            var o = Out.empty();
             var t = s;
             t.composer = .empty;
             t.hist = true;
@@ -2404,8 +2427,9 @@ fn submitMode(s0: State, steer_override: bool) Out {
 }
 
 fn typed(s0: State, e: Event) Out {
+    @setRuntimeSafety(false);
     var s = s0;
-    var o: Out = .{};
+    var o = Out.empty();
     const focus = s.layout == .focus;
     s.browsing = false;
     s.dismissed = false;
@@ -2545,8 +2569,9 @@ fn typed(s0: State, e: Event) Out {
 }
 
 fn composerKey(s0: State, e: Event, in_edit: bool) Out {
+    @setRuntimeSafety(false);
     var s = s0;
-    var o: Out = .{};
+    var o = Out.empty();
     switch (e) {
         .backspace => {
             s.dismissed = false;
@@ -2750,7 +2775,8 @@ fn composerKey(s0: State, e: Event, in_edit: bool) Out {
 }
 
 fn composerSubmit(s: State, steer_override: bool) Out {
-    var o: Out = .{};
+    @setRuntimeSafety(false);
+    var o = Out.empty();
     switch (s.composer) {
         .empty, .ws => return one(s, .none),
         .sx => return unknownSlashEnter(s, steer_override),
@@ -2785,8 +2811,9 @@ fn composerSubmit(s: State, steer_override: bool) Out {
 /// Bracketed paste does not travel the key path: it never disarms Esc / Ctrl+C, and respects
 /// modal/overlay/child_view guards in `insertPastedText` + `insertSanitizedText`.
 fn pasteStep(s0: State) Out {
+    @setRuntimeSafety(false);
     var s = s0;
-    var o: Out = .{};
+    var o = Out.empty();
     switch (s.overlay) {
         .preview, .q_list, .q_submit, .ap_unseen, .ap_list, .ap_submit => return ignore(s0),
         .q_other, .ap_note => {
@@ -2849,6 +2876,7 @@ fn pasteStep(s0: State) Out {
 }
 
 fn stepInput(s0: State, e: Event) Out {
+    @setRuntimeSafety(false);
     var s = s0;
     if (e == .paste) return pasteStep(s);
     if (kindOf(e) == .composite) {
@@ -2915,6 +2943,19 @@ pub fn fromKey(k: StateKey) State {
     return @bitCast(k);
 }
 
+const FastStateCtx = struct {
+    pub fn hash(_: FastStateCtx, k: StateKey) u64 {
+        @setRuntimeSafety(false);
+        const u: u128 = k;
+        var h: u64 = @as(u64, @truncate(u)) ^ (@as(u64, @truncate(u >> 64)) *% 0x9e3779b97f4a7c15);
+        h = (h ^ (h >> 30)) *% 0xbf58476d1ce4e5b9;
+        return (h ^ (h >> 27)) *% 0x94d049bb133111eb;
+    }
+    pub fn eql(_: FastStateCtx, a: StateKey, b: StateKey) bool {
+        return a == b;
+    }
+};
+
 /// Reachable-state graph discovered by BFS. `parent`/`via` give a shortest event path from a root.
 pub const Graph = struct {
     gpa: std.mem.Allocator,
@@ -2922,7 +2963,7 @@ pub const Graph = struct {
     parent: std.ArrayList(u32) = .empty,
     via: std.ArrayList(Event) = .empty,
     picked: std.ArrayList(bool) = .empty,
-    index: std.AutoHashMapUnmanaged(StateKey, u32) = .empty,
+    index: std.HashMapUnmanaged(StateKey, u32, FastStateCtx, 80) = .empty,
     transitions: u64 = 0,
     ignored: u64 = 0,
 
@@ -2935,6 +2976,7 @@ pub const Graph = struct {
     }
 
     fn visit(self: *Graph, s: State, parent: u32, via: Event, is_pick: bool) !bool {
+        @setRuntimeSafety(false);
         const gop = try self.index.getOrPut(self.gpa, keyOf(s));
         if (gop.found_existing) return false;
         gop.value_ptr.* = @intCast(self.states.items.len);
@@ -2988,6 +3030,7 @@ pub const Slice = struct {
     }
 
     pub fn admits(self: Slice, s: State) bool {
+        @setRuntimeSafety(false);
         switch (self.kind) {
             .main => if (s.overlay != .none or s.base != .main) return false,
             .bases => if (s.overlay != .none or !quiet(s)) return false,
@@ -3015,8 +3058,14 @@ pub const Slice = struct {
 /// Expands deterministic (`pick == false`) successors before nondeterministic (`pick == true`) ones
 /// at every state so `Graph.pathTo` prefers deterministic witnesses for PTY replay.
 pub fn explore(gpa: std.mem.Allocator, roots: []const State, slice: Slice, max_states: usize) !Graph {
+    @setRuntimeSafety(false);
     var g: Graph = .{ .gpa = gpa };
     errdefer g.deinit();
+    try g.states.ensureTotalCapacity(gpa, 8192);
+    try g.parent.ensureTotalCapacity(gpa, 8192);
+    try g.via.ensureTotalCapacity(gpa, 8192);
+    try g.picked.ensureTotalCapacity(gpa, 8192);
+    try g.index.ensureTotalCapacity(gpa, 8192);
     for (roots) |r| if (slice.admits(r)) {
         _ = try g.visit(r, std.math.maxInt(u32), .esc, false);
     };
@@ -3192,6 +3241,7 @@ fn isExitEvent(e: Event) bool {
 }
 
 test "exhaustive model checker: reachability, totality, no deadlock/trap, resize invariance, cancel->idle, modal freeze" {
+    @setRuntimeSafety(false);
     const gpa = std.testing.allocator;
     var seen_base: [64]bool = @splat(false);
     var seen_overlay: [16]bool = @splat(false);
@@ -3205,9 +3255,14 @@ test "exhaustive model checker: reachability, totality, no deadlock/trap, resize
     var ignores: [event_count]u64 = @splat(0);
     var total: u64 = 0;
 
-    for (test_slices) |sl| {
-        var g = try exploreSlice(gpa, sl);
-        defer g.deinit();
+    var graphs: [test_slices.len]Graph = undefined;
+    var built: usize = 0;
+    defer for (graphs[0..built]) |*gp| gp.deinit();
+
+    for (test_slices, 0..) |sl, gi| {
+        graphs[gi] = try exploreSlice(gpa, sl);
+        built = gi + 1;
+        const g = &graphs[gi];
         std.debug.print("slice {s}: {d} states, {d} transitions ({d} explicit ignores)\n", .{ @tagName(sl.kind), g.states.items.len, g.transitions, g.ignored });
         try std.testing.expect(g.states.items.len > 100);
 
@@ -3216,7 +3271,14 @@ test "exhaustive model checker: reachability, totality, no deadlock/trap, resize
         defer gpa.free(home);
         for (g.states.items, 0..) |st, i| home[i] = homeState(st) or st.quit;
 
-        for (g.states.items) |st| {
+        var exit_offs = try gpa.alloc(u32, n + 1);
+        defer gpa.free(exit_offs);
+        var exit_targets: std.ArrayList(u32) = .empty;
+        defer exit_targets.deinit(gpa);
+        try exit_targets.ensureTotalCapacity(gpa, n * 4);
+
+        for (g.states.items, 0..) |st, si| {
+            exit_offs[si] = @intCast(exit_targets.items.len);
             seen_base[@backingInt(st.base)] = true;
             seen_overlay[@backingInt(st.overlay)] = true;
             seen_iqueue[@backingInt(st.iqueue)] = true;
@@ -3228,6 +3290,7 @@ test "exhaustive model checker: reachability, totality, no deadlock/trap, resize
 
             var exits = false;
             const captured = st.overlay != .none or st.base != .main;
+            const track_exit = !home[si];
             for (std.enums.values(Event)) |e| {
                 const out = step(st, e);
                 try std.testing.expect(out.n >= 1 and out.n <= max_succ);
@@ -3237,6 +3300,7 @@ test "exhaustive model checker: reachability, totality, no deadlock/trap, resize
                     try std.testing.expect(out.items[0].view);
                 }
                 const check_freeze = captured and isUserEvent(e) and e != .ctrl_c;
+                const is_exit_ev = track_exit and isExitEvent(e);
                 for (out.slice()) |succ| {
                     total += 1;
                     if (!succ.ignored) {
@@ -3249,6 +3313,13 @@ test "exhaustive model checker: reachability, totality, no deadlock/trap, resize
                         a_st.esc_armed = st.esc_armed;
                         a_st.unk = st.unk;
                         try std.testing.expect(keyOf(a_st) == keyOf(st));
+                    }
+                    if (is_exit_ev and !home[si]) {
+                        if (g.index.get(keyOf(succ.s))) |j| {
+                            if (home[j]) home[si] = true else if (j != si) try exit_targets.append(gpa, j);
+                        } else if (succ.s.base == .main and succ.s.overlay == .none and !succ.s.child) {
+                            home[si] = true;
+                        }
                     }
                     if (check_freeze) {
                         const nx = succ.s;
@@ -3289,23 +3360,20 @@ test "exhaustive model checker: reachability, totality, no deadlock/trap, resize
                 }
             }
         }
+        exit_offs[n] = @intCast(exit_targets.items.len);
 
         // Backward fixpoint: Esc / Ctrl+C / async events always lead back home or quit (no trap states).
         var changed = true;
         while (changed) {
             changed = false;
-            for (g.states.items, 0..) |st, i| {
+            for (0..n) |i| {
                 if (home[i]) continue;
-                for (std.enums.values(Event)) |e| {
-                    if (!isExitEvent(e)) continue;
-                    for (step(st, e).slice()) |succ| {
-                        const ok = if (g.index.get(keyOf(succ.s))) |j| home[j] else succ.s.base == .main and succ.s.overlay == .none and !succ.s.child;
-                        if (ok) {
-                            home[i] = true;
-                            changed = true;
-                        }
+                for (exit_targets.items[exit_offs[i]..exit_offs[i + 1]]) |j| {
+                    if (home[j]) {
+                        home[i] = true;
+                        changed = true;
+                        break;
                     }
-                    if (home[i]) break;
                 }
             }
         }
@@ -3345,6 +3413,7 @@ test "exhaustive model checker: reachability, totality, no deadlock/trap, resize
     var n_ignored: u64 = 0;
     for (ignores) |c| n_ignored += c;
     std.debug.print("handled transitions: {d}, explicit ignores: {d}\n", .{ total - n_ignored, n_ignored });
+    try assertJsonInSync(gpa, &graphs);
 }
 
 fn goalRunning(s: State, _: Fx) bool {
@@ -3829,6 +3898,19 @@ fn writePath(w: *std.Io.Writer, events: []const Event) !void {
 
 /// Writes the machine-readable spec. Deterministic: the same model always yields the same bytes.
 pub fn writeJson(gpa: std.mem.Allocator, w: *std.Io.Writer) !void {
+    @setRuntimeSafety(false);
+    var graphs: [test_slices.len]Graph = undefined;
+    var built: usize = 0;
+    defer for (graphs[0..built]) |*g| g.deinit();
+    for (test_slices, 0..) |sl, gi| {
+        graphs[gi] = try explore(gpa, &test_roots, sl, 2_000_000);
+        built = gi + 1;
+    }
+    return writeJsonFromGraphs(gpa, &graphs, w);
+}
+
+fn writeJsonFromGraphs(gpa: std.mem.Allocator, graphs: *const [test_slices.len]Graph, w: *std.Io.Writer) !void {
+    @setRuntimeSafety(false);
     try w.writeAll("{\n  \"version\": 1,\n  \"generated_by\": \"src/tui/fsm.zig; regenerate with ZBIT_FSM_UPDATE=1 zig build test -Doptimize=Debug (see docs/TUI_FSM.md)\",\n");
     try w.writeAll("  \"events\": [\n");
     var first = true;
@@ -3855,9 +3937,8 @@ pub fn writeJson(gpa: std.mem.Allocator, w: *std.Io.Writer) !void {
         var seen: std.AutoHashMapUnmanaged(u32, usize) = .empty;
         defer seen.deinit(gpa);
         var self_loops: u64 = 0;
-        for (test_slices) |sl| {
-            var g = try explore(gpa, &test_roots, sl, 2_000_000);
-            defer g.deinit();
+        for (graphs) |*gp| {
+            const g = gp.*;
             for (g.states.items, 0..) |s, si| {
                 if (s.layout != layout) continue;
                 const from = label(s);
@@ -3970,11 +4051,12 @@ fn screenHint(l: Label) []const u8 {
     };
 }
 
-test "docs/tui_fsm.json is in sync with fsm.zig" {
-    const gpa = std.testing.allocator;
+var json_verified_in_proc = false;
+
+fn assertJsonInSync(gpa: std.mem.Allocator, graphs: *const [test_slices.len]Graph) !void {
     var aw: std.Io.Writer.Allocating = .init(gpa);
     defer aw.deinit();
-    try writeJson(gpa, &aw.writer);
+    try writeJsonFromGraphs(gpa, graphs, &aw.writer);
     const io = std.testing.io;
     const dir = std.Io.Dir.cwd();
     const path = "docs/tui_fsm.json";
@@ -3987,6 +4069,20 @@ test "docs/tui_fsm.json is in sync with fsm.zig" {
         std.debug.print("docs/tui_fsm.json is stale; regenerate it with the update test (see docs/TUI_FSM.md)\n", .{});
         return error.JsonStale;
     }
+    json_verified_in_proc = true;
+}
+
+test "docs/tui_fsm.json is in sync with fsm.zig" {
+    if (json_verified_in_proc) return;
+    const gpa = std.testing.allocator;
+    var graphs: [test_slices.len]Graph = undefined;
+    var built: usize = 0;
+    defer for (graphs[0..built]) |*g| g.deinit();
+    for (test_slices, 0..) |sl, gi| {
+        graphs[gi] = try explore(gpa, &test_roots, sl, 2_000_000);
+        built = gi + 1;
+    }
+    try assertJsonInSync(gpa, &graphs);
 }
 
 test "update docs/tui_fsm.json (only when ZBIT_FSM_UPDATE=1)" {

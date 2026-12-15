@@ -3182,6 +3182,11 @@ fn requestImage(l0: std.mem.Allocator, client: *serve.Client, state: *TuiAppStat
         return;
     }
 
+    if (state.stub_clipboard_import_for_test) {
+        state.req_attachment = try client.request("attachment/import", "{}");
+        return;
+    }
+
     // Only an explicit Ctrl+V may query the local graphical clipboard.
     const readers = [_][]const []const u8{
         &.{ "wl-paste", "--no-newline", "--type", "image/png" },
