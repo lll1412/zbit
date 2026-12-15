@@ -306,8 +306,15 @@ pub const TodoItem = struct {
     status: TodoStatus,
 };
 
+pub const ToolProfile = enum {
+    core,
+    full,
+    minimal,
+};
+
 pub const Registry = struct {
     l0: std.mem.Allocator,
+    profile: ToolProfile = .full,
     minimal: bool,
     filtered: bool = false,
     frozen: bool = false,
@@ -315,20 +322,69 @@ pub const Registry = struct {
     defs: std.ArrayList(ExternalToolDef) = .empty,
     tools_json_buf: []u8 = &.{},
 
-    pub fn init(l0: std.mem.Allocator, minimal: bool) !Registry {
-        var r: Registry = .{ .l0 = l0, .minimal = minimal };
-        if (minimal) {
-            try r.addBuiltin("bash", "Run shell command in OS-sandboxed pgid=0 process group", "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"},\"background\":{\"type\":\"boolean\"},\"sandbox_unrestricted\":{\"type\":\"boolean\"},\"extra_write_roots\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"command\"]}", .{ .exclusive = true, .required_perm = .danger });
-            try r.addBuiltin("job", "Manage pgid=0 background jobs (list, wait, tail, kill)", "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\"},\"job_id\":{\"type\":\"string\"}},\"required\":[\"action\"]}", .{ .exclusive = true, .required_perm = .workspace_write });
-        } else {
-            for (allBuiltinDefs()) |b| try r.defs.append(l0, b);
+    const bash_full_def: ExternalToolDef = .{
+        .name = "bash",
+        .description = "Run shell command in OS-sandboxed pgid=0 process group",
+        .parameters_json = "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"Shell command to execute\"},\"timeout\":{\"type\":\"number\",\"description\":\"Timeout in seconds (optional)\"},\"timeout_ms\":{\"type\":\"integer\",\"description\":\"Hard timeout in milliseconds (default: 120000)\"},\"idle_timeout_ms\":{\"type\":\"integer\",\"description\":\"Optional idle timeout in ms before detaching as a background job\"},\"background\":{\"type\":\"boolean\",\"description\":\"Start in background and return job_id immediately (default: false)\"},\"cwd\":{\"type\":\"string\",\"description\":\"Working directory (relative to workspace root or absolute)\"},\"sandbox_unrestricted\":{\"type\":\"boolean\",\"description\":\"Request unsandboxed execution (requires approval)\"},\"extra_write_roots\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Additional absolute writable paths (requires approval)\"}},\"required\":[\"command\"]}",
+        .effect = .{ .exclusive = true, .required_perm = .danger },
+    };
+
+    const bash_core_def: ExternalToolDef = .{
+        .name = "bash",
+        .description = "Run shell command in OS-sandboxed pgid=0 process group",
+        .parameters_json = "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"Shell command to execute\"},\"timeout\":{\"type\":\"number\",\"description\":\"Timeout in seconds (optional)\"},\"timeout_ms\":{\"type\":\"integer\",\"description\":\"Hard timeout in milliseconds (default: 120000)\"},\"cwd\":{\"type\":\"string\",\"description\":\"Working directory (relative to workspace root or absolute)\"},\"sandbox_unrestricted\":{\"type\":\"boolean\",\"description\":\"Request unsandboxed execution (requires approval)\"},\"extra_write_roots\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Additional absolute writable paths (requires approval)\"}},\"required\":[\"command\"]}",
+        .effect = .{ .exclusive = true, .required_perm = .danger },
+    };
+
+    /// Initializes a builtin tool `Registry` for the given `profile` (`core`, `full`, or `minimal`).
+    /// In `.core`, `ask_user_question` is included only when `interactive == true`, and `bash` omits `background`.
+    pub fn initProfile(l0: std.mem.Allocator, profile: ToolProfile, interactive: bool) !Registry {
+        var r: Registry = .{
+            .l0 = l0,
+            .profile = profile,
+            .minimal = profile == .minimal,
+        };
+        errdefer r.deinit();
+        switch (profile) {
+            .minimal => {
+                try r.defs.append(l0, bash_full_def);
+                for (allBuiltinDefs()) |b| {
+                    if (std.mem.eql(u8, b.name, "job")) {
+                        try r.defs.append(l0, b);
+                        break;
+                    }
+                }
+            },
+            .full => {
+                for (allBuiltinDefs()) |b| try r.defs.append(l0, b);
+            },
+            .core => {
+                for (allBuiltinDefs()) |b| {
+                    if (std.mem.eql(u8, b.name, "ask_user_question")) {
+                        if (interactive) try r.defs.append(l0, b);
+                    } else if (std.mem.eql(u8, b.name, "bash")) {
+                        try r.defs.append(l0, bash_core_def);
+                    } else if (std.mem.eql(u8, b.name, "edit") or
+                        std.mem.eql(u8, b.name, "find") or
+                        std.mem.eql(u8, b.name, "grep") or
+                        std.mem.eql(u8, b.name, "read") or
+                        std.mem.eql(u8, b.name, "write"))
+                    {
+                        try r.defs.append(l0, b);
+                    }
+                }
+            },
         }
         return r;
     }
 
+    pub fn init(l0: std.mem.Allocator, minimal: bool) !Registry {
+        return initProfile(l0, if (minimal) .minimal else .full, true);
+    }
+
     /// 构造仅包含白名单内置工具的子集 Registry（`allowed_builtins` 为 `borrowed_in_cb`）。
     pub fn initFiltered(l0: std.mem.Allocator, allowed_builtins: []const []const u8) !Registry {
-        var r: Registry = .{ .l0 = l0, .minimal = false, .filtered = true };
+        var r: Registry = .{ .l0 = l0, .profile = .full, .minimal = false, .filtered = true };
         errdefer r.deinit();
         for (allBuiltinDefs()) |b| {
             for (allowed_builtins) |name| {
@@ -343,15 +399,55 @@ pub const Registry = struct {
 
     fn allBuiltinDefs() []const ExternalToolDef {
         return &.{
-            .{ .name = "ask_user_question", .description = "Ask the user a structured question with choices", .parameters_json = "{\"type\":\"object\",\"properties\":{\"question\":{\"type\":\"string\"},\"options\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"multi_select\":{\"type\":\"boolean\"}},\"required\":[\"question\"]}", .effect = .{ .exclusive = false, .required_perm = .safe_read } },
-            .{ .name = "bash", .description = "Run shell command in OS-sandboxed pgid=0 process group", .parameters_json = "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"},\"background\":{\"type\":\"boolean\"},\"sandbox_unrestricted\":{\"type\":\"boolean\"},\"extra_write_roots\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"command\"]}", .effect = .{ .exclusive = true, .required_perm = .danger } },
-            .{ .name = "edit", .description = "Apply exact targeted replacements (requires prior read)", .parameters_json = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"old_text\":{\"type\":\"string\"},\"new_text\":{\"type\":\"string\"}},\"required\":[\"path\",\"old_text\",\"new_text\"]}", .effect = .{ .writes = .all, .exclusive = true, .required_perm = .workspace_write } },
-            .{ .name = "find", .description = "Find files by glob pattern respecting ignore rules", .parameters_json = "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"max_results\":{\"type\":\"integer\"}},\"required\":[\"pattern\"]}", .effect = .{ .reads = .all, .exclusive = false, .speculative_ok = true, .required_perm = .safe_read } },
-            .{ .name = "grep", .description = "Search file contents (ripgrep / SIMD literal fast path)", .parameters_json = "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"glob\":{\"type\":\"string\"},\"max_results\":{\"type\":\"integer\"}},\"required\":[\"pattern\"]}", .effect = .{ .reads = .all, .exclusive = false, .speculative_ok = true, .required_perm = .safe_read } },
-            .{ .name = "job", .description = "Manage pgid=0 background jobs (list, wait, tail, kill)", .parameters_json = "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\"},\"job_id\":{\"type\":\"string\"}},\"required\":[\"action\"]}", .effect = .{ .exclusive = true, .required_perm = .workspace_write } },
-            .{ .name = "read", .description = "Read text lines (offset, limit) or inspect attached images", .parameters_json = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"path\"]}", .effect = .{ .reads = .all, .exclusive = false, .speculative_ok = true, .retryable = true, .required_perm = .safe_read } },
-            .{ .name = "todo", .description = "Track structured multi-step task progress", .parameters_json = "{\"type\":\"object\",\"properties\":{\"items\":{\"type\":\"array\"}},\"required\":[\"items\"]}", .effect = .{ .exclusive = true, .required_perm = .workspace_write } },
-            .{ .name = "write", .description = "Create a new file or overwrite an entire file (tracked)", .parameters_json = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}", .effect = .{ .writes = .all, .exclusive = true, .required_perm = .workspace_write } },
+            .{
+                .name = "ask_user_question",
+                .description = "Ask the user a structured question with choices",
+                .parameters_json = "{\"type\":\"object\",\"properties\":{\"question\":{\"type\":\"string\",\"description\":\"Question to present to the user\"},\"options\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Optional selectable choice labels\"},\"multi_select\":{\"type\":\"boolean\",\"description\":\"Allow selecting multiple options (default: false)\"}},\"required\":[\"question\"]}",
+                .effect = .{ .exclusive = false, .required_perm = .safe_read },
+            },
+            bash_full_def,
+            .{
+                .name = "edit",
+                .description = "Apply exact targeted replacements to a file (requires prior read; supports single old_text/new_text or edits[] batch)",
+                .parameters_json = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path to the file to edit (relative or absolute)\"},\"old_text\":{\"type\":\"string\",\"description\":\"Exact text to replace (single-edit mode; must not be empty)\"},\"new_text\":{\"type\":\"string\",\"description\":\"Replacement text (single-edit mode)\"},\"replace_all\":{\"type\":\"boolean\",\"description\":\"Replace all occurrences of old_text instead of requiring uniqueness (default: false)\"},\"edits\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"old_text\":{\"type\":\"string\",\"description\":\"Exact text to find in the original file\"},\"new_text\":{\"type\":\"string\",\"description\":\"Replacement text for this edit\"}},\"required\":[\"old_text\",\"new_text\"]},\"description\":\"One or more non-overlapping targeted replacements matched against the original file\"}},\"required\":[\"path\"]}",
+                .effect = .{ .writes = .all, .exclusive = true, .required_perm = .workspace_write },
+            },
+            .{
+                .name = "find",
+                .description = "Find files by glob pattern respecting .gitignore and ignore rules",
+                .parameters_json = "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"Glob pattern relative to path, e.g. '**/*.zig' or '*.ts'\"},\"path\":{\"type\":\"string\",\"description\":\"Directory to search in (default: '.')\"},\"limit\":{\"type\":\"integer\",\"description\":\"Maximum number of results to return (default: 1000)\"},\"max_results\":{\"type\":\"integer\",\"description\":\"Alias for limit\"}},\"required\":[\"pattern\"]}",
+                .effect = .{ .reads = .all, .exclusive = false, .speculative_ok = true, .required_perm = .safe_read },
+            },
+            .{
+                .name = "grep",
+                .description = "Search file contents for a regex or literal pattern (respects .gitignore)",
+                .parameters_json = "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"Search pattern (regex by default, or literal string if literal=true)\"},\"path\":{\"type\":\"string\",\"description\":\"File or directory to search (default: '.')\"},\"glob\":{\"type\":\"string\",\"description\":\"Filter files by glob pattern, e.g. 'src/**/*.zig'\"},\"ignore_case\":{\"type\":\"boolean\",\"description\":\"Case-insensitive search (default: false)\"},\"literal\":{\"type\":\"boolean\",\"description\":\"Treat pattern as literal string instead of regex (default: false)\"},\"context\":{\"type\":\"integer\",\"description\":\"Lines of context before and after each match (0..20, default: 0)\"},\"output_mode\":{\"type\":\"string\",\"enum\":[\"content\",\"files_with_matches\",\"count\"],\"description\":\"Output mode (default: content)\"},\"limit\":{\"type\":\"integer\",\"description\":\"Maximum matches to return (default: 100, max: 1000)\"},\"max_results\":{\"type\":\"integer\",\"description\":\"Alias for limit\"}},\"required\":[\"pattern\"]}",
+                .effect = .{ .reads = .all, .exclusive = false, .speculative_ok = true, .required_perm = .safe_read },
+            },
+            .{
+                .name = "job",
+                .description = "Manage pgid=0 background jobs (list, wait, tail, kill)",
+                .parameters_json = "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"list\",\"wait\",\"tail\",\"kill\"],\"description\":\"Job management action\"},\"job_id\":{\"type\":\"string\",\"description\":\"Target job id (e.g. 'job_1' or '1')\"},\"timeout_ms\":{\"type\":\"integer\",\"description\":\"Max wait duration in ms before returning current status (default: 30000)\"}},\"required\":[\"action\"]}",
+                .effect = .{ .exclusive = true, .required_perm = .workspace_write },
+            },
+            .{
+                .name = "read",
+                .description = "Read file contents (up to 2000 lines or 50KB; use offset/limit for large files) or list directory entries",
+                .parameters_json = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path to file or directory to read (relative or absolute)\"},\"offset\":{\"type\":\"integer\",\"description\":\"1-based line number (or entry index for directories) to start from\"},\"limit\":{\"type\":\"integer\",\"description\":\"Maximum lines (default: 2000, max: 5000) or directory entries (default: 500) to return\"},\"line_numbers\":{\"type\":\"boolean\",\"description\":\"Prefix each output line with its 1-based line number (default: false)\"}},\"required\":[\"path\"]}",
+                .effect = .{ .reads = .all, .exclusive = false, .speculative_ok = true, .retryable = true, .required_perm = .safe_read },
+            },
+            .{
+                .name = "todo",
+                .description = "Track structured multi-step task progress",
+                .parameters_json = "{\"type\":\"object\",\"properties\":{\"items\":{\"type\":\"array\",\"description\":\"Ordered list of task items\",\"items\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"description\":\"Optional item identifier\"},\"title\":{\"type\":\"string\",\"description\":\"Task title\"},\"status\":{\"type\":\"string\",\"enum\":[\"pending\",\"in_progress\",\"completed\"],\"description\":\"Task status\"}},\"required\":[\"title\"]}}},\"required\":[\"items\"]}",
+                .effect = .{ .exclusive = true, .required_perm = .workspace_write },
+            },
+            .{
+                .name = "write",
+                .description = "Create a new file or overwrite an entire file (creates parent directories)",
+                .parameters_json = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path to the file to write (relative or absolute)\"},\"content\":{\"type\":\"string\",\"description\":\"Full content to write\"}},\"required\":[\"path\",\"content\"]}",
+                .effect = .{ .writes = .all, .exclusive = true, .required_perm = .workspace_write },
+            },
         };
     }
 
@@ -543,6 +639,8 @@ pub const ManagedJob = struct {
     refs: std.atomic.Value(usize) = .init(1),
     running: std.atomic.Value(bool) = .init(true),
     reaped: bool = false,
+    root_exited: bool = false,
+    active_kill: bool = false,
     stdout_done: bool = false,
     stderr_done: bool = false,
     pgid_killed: bool = false,
@@ -553,6 +651,7 @@ pub const ManagedJob = struct {
     finished_ms: ?i64 = null,
     drain_group: std.Io.Group = .init,
     awaited: bool = false,
+    spill_buf: std.ArrayList(u8) = .empty,
 
     pub fn isCompleteUnlocked(self: *const ManagedJob) bool {
         return self.reaped and self.stdout_done and self.stderr_done;
@@ -579,6 +678,7 @@ pub const ManagedJob = struct {
     fn release(self: *ManagedJob) void {
         if (self.refs.fetchSub(1, .acq_rel) != 1) return;
         std.debug.assert(self.awaited);
+        self.spill_buf.deinit(self.l0);
         self.l0.free(self.label);
         self.l0.free(self.command);
         self.l0.destroy(self);
@@ -1630,10 +1730,10 @@ fn buildApprovalPreviewScratch(io: std.Io, alloc: std.mem.Allocator, cwd: ?[]con
         const content = getOptStr(obj, "content") orelse return null;
         return buildDiffDisplayJson(alloc, path, cur, content);
     }
-    const old_text = getOptStr(obj, "old_text") orelse return null;
-    const new_text = getOptStr(obj, "new_text") orelse return null;
+    const edit_ops = parseEditOps(alloc, obj) catch return null;
+    if (edit_ops.ops.len == 0) return null;
     const data = cur orelse return null;
-    const outcome = try computeEdit(alloc, data, old_text, new_text);
+    const outcome = try computeEdits(alloc, data, edit_ops.ops, edit_ops.replace_all);
     return switch (outcome) {
         .ok => |nb| try buildDiffDisplayJson(alloc, path, data, nb),
         else => null,
@@ -1888,46 +1988,136 @@ fn getOptStr(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
 }
 
 fn getOptInt(obj: std.json.ObjectMap, key: []const u8) ?i64 {
-    if (obj.get(key)) |v| if (v == .integer) return v.integer;
-    return null;
+    const v = obj.get(key) orelse return null;
+    return switch (v) {
+        .integer => v.integer,
+        .float => |f| blk: {
+            if (!std.math.isFinite(f) or @trunc(f) != f) break :blk null;
+            if (f < -9223372036854775808.0 or f >= 9223372036854775808.0) break :blk null;
+            break :blk @intFromFloat(f);
+        },
+        .string => |s| blk: {
+            const trimmed = std.mem.trim(u8, s, " \t\r\n");
+            if (trimmed.len == 0) break :blk null;
+            break :blk std.fmt.parseInt(i64, trimmed, 10) catch null;
+        },
+        else => null,
+    };
+}
+
+fn getOptFloat(obj: std.json.ObjectMap, key: []const u8) ?f64 {
+    const v = obj.get(key) orelse return null;
+    return switch (v) {
+        .integer => |i| @as(f64, @floatFromInt(i)),
+        .float => |f| if (std.math.isFinite(f)) f else null,
+        .string => |s| blk: {
+            const trimmed = std.mem.trim(u8, s, " \t\r\n");
+            if (trimmed.len == 0) break :blk null;
+            const parsed = std.fmt.parseFloat(f64, trimmed) catch break :blk null;
+            break :blk if (std.math.isFinite(parsed)) parsed else null;
+        },
+        else => null,
+    };
 }
 
 fn getOptBool(obj: std.json.ObjectMap, key: []const u8) ?bool {
-    if (obj.get(key)) |v| if (v == .bool) return v.bool;
-    return null;
+    const v = obj.get(key) orelse return null;
+    return switch (v) {
+        .bool => v.bool,
+        .string => |s| blk: {
+            const trimmed = std.mem.trim(u8, s, " \t\r\n");
+            if (std.ascii.eqlIgnoreCase(trimmed, "true")) break :blk true;
+            if (std.ascii.eqlIgnoreCase(trimmed, "false")) break :blk false;
+            break :blk null;
+        },
+        else => null,
+    };
 }
 
-fn hashFileChunked(io: std.Io, file: std.Io.File) !struct { sha256: [32]u8, size: u64, has_nul: bool } {
-    var rbuf: [8192]u8 = undefined;
-    var r = file.reader(io, &rbuf);
-    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-    var total: u64 = 0;
-    var first = true;
-    var has_nul = false;
-
-    while (true) {
-        var tmp: [4096]u8 = undefined;
-        const n = r.interface.readSliceShort(&tmp) catch break;
-        if (n == 0) break;
-        const slice = tmp[0..n];
-        if (first) {
-            first = false;
-            if (std.mem.indexOfScalar(u8, slice, 0) != null) has_nul = true;
+fn lexicalNormalizeAbsAlloc(alloc: std.mem.Allocator, abs_path: []const u8) ![]u8 {
+    var segs: std.ArrayList([]const u8) = .empty;
+    defer segs.deinit(alloc);
+    var it = std.mem.splitScalar(u8, abs_path, '/');
+    while (it.next()) |seg| {
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
+        if (std.mem.eql(u8, seg, "..")) {
+            if (segs.items.len > 0) _ = segs.pop();
+            continue;
         }
-        hasher.update(slice);
-        total += n;
+        try segs.append(alloc, seg);
     }
-    var sha: [32]u8 = undefined;
-    hasher.final(&sha);
-    return .{ .sha256 = sha, .size = total, .has_nul = has_nul };
+    if (segs.items.len == 0) return alloc.dupe(u8, "/");
+    var w: std.Io.Writer.Allocating = .init(alloc);
+    errdefer w.deinit();
+    for (segs.items) |seg| {
+        try w.writer.writeByte('/');
+        try w.writer.writeAll(seg);
+    }
+    return w.toOwnedSlice();
+}
+
+/// Canonicalizes a tool path for `file_states` (`./a.py`, `a.py`, `/abs/ws/a.py` share one key).
+/// Resolves existing paths via `realPathFileAlloc`, otherwise canonicalizes the deepest existing parent
+/// and applies lexical `.` / `..` normalization to remaining tail segments.
+fn canonicalizeFileStatePathAlloc(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    ws_root: ?[]const u8,
+    raw_path: []const u8,
+) ![]u8 {
+    const resolved = try resolveToolPathAlloc(alloc, ws_root, raw_path);
+    defer alloc.free(resolved);
+
+    if (std.Io.Dir.cwd().realPathFileAlloc(io, resolved, alloc)) |real_z| {
+        defer alloc.free(real_z);
+        return alloc.dupe(u8, real_z);
+    } else |_| {}
+
+    const abs_candidate: []u8 = if (std.fs.path.isAbsolute(resolved))
+        try alloc.dupe(u8, resolved)
+    else blk: {
+        var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+        if (std.Io.Dir.cwd().realPath(io, &cwd_buf)) |n| {
+            break :blk try std.fs.path.join(alloc, &.{ cwd_buf[0..n], resolved });
+        } else |_| {
+            break :blk try alloc.dupe(u8, resolved);
+        }
+    };
+    defer alloc.free(abs_candidate);
+
+    if (std.fs.path.isAbsolute(abs_candidate)) {
+        var tail: std.ArrayList([]const u8) = .empty;
+        defer tail.deinit(alloc);
+        var cur: []const u8 = abs_candidate;
+        while (true) {
+            const dir_part = std.fs.path.dirname(cur) orelse break;
+            const base_part = std.fs.path.basename(cur);
+            if (base_part.len > 0) try tail.append(alloc, base_part);
+            if (std.mem.eql(u8, dir_part, cur)) break;
+            if (std.Io.Dir.cwd().realPathFileAlloc(io, dir_part, alloc)) |real_parent_z| {
+                defer alloc.free(real_parent_z);
+                var joined: std.Io.Writer.Allocating = .init(alloc);
+                defer joined.deinit();
+                try joined.writer.writeAll(real_parent_z);
+                var i: usize = tail.items.len;
+                while (i > 0) {
+                    i -= 1;
+                    try joined.writer.writeByte('/');
+                    try joined.writer.writeAll(tail.items[i]);
+                }
+                return lexicalNormalizeAbsAlloc(alloc, joined.written());
+            } else |_| {}
+            cur = dir_part;
+        }
+        return lexicalNormalizeAbsAlloc(alloc, abs_candidate);
+    }
+    return alloc.dupe(u8, abs_candidate);
 }
 
 fn readWholeChunked(io: std.Io, alloc: std.mem.Allocator, path: []const u8, max_bytes: usize) !struct { data: []u8, sha256: [32]u8, mtime_ns: i128, has_nul: bool } {
     const file = try std.Io.Dir.cwd().openFile(io, path, .{});
     defer file.close(io);
 
-    var rbuf: [8192]u8 = undefined;
-    var r = file.reader(io, &rbuf);
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
 
@@ -1936,14 +2126,18 @@ fn readWholeChunked(io: std.Io, alloc: std.mem.Allocator, path: []const u8, max_
     var has_nul = false;
 
     while (out.written().len < max_bytes) {
-        var tmp: [4096]u8 = undefined;
+        var tmp: [16 * 1024]u8 = undefined;
         const want = @min(tmp.len, max_bytes - out.written().len);
-        const n = r.interface.readSliceShort(tmp[0..want]) catch break;
+        var iov = [_][]u8{tmp[0..want]};
+        const n = file.readStreaming(io, &iov) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => return err,
+        };
         if (n == 0) break;
         const slice = tmp[0..n];
         if (first) {
             first = false;
-            if (std.mem.indexOfScalar(u8, slice, 0) != null) has_nul = true;
+            if (std.mem.indexOfScalar(u8, slice[0..@min(slice.len, 8192)], 0) != null) has_nul = true;
         }
         hasher.update(slice);
         try out.writer.writeAll(slice);
@@ -1958,6 +2152,101 @@ fn readWholeChunked(io: std.Io, alloc: std.mem.Allocator, path: []const u8, max_
         .mtime_ns = if (stat) |st| st.mtime.toNanoseconds() else 0,
         .has_nul = has_nul,
     };
+}
+
+fn detectImageMime(bytes: []const u8) ?[]const u8 {
+    if (bytes.len >= 8 and std.mem.eql(u8, bytes[0..8], "\x89PNG\r\n\x1a\n")) return "image/png";
+    if (bytes.len >= 3 and bytes[0] == 0xFF and bytes[1] == 0xD8 and bytes[2] == 0xFF) return "image/jpeg";
+    if (bytes.len >= 6 and (std.mem.eql(u8, bytes[0..6], "GIF87a") or std.mem.eql(u8, bytes[0..6], "GIF89a"))) return "image/gif";
+    if (bytes.len >= 12 and std.mem.eql(u8, bytes[0..4], "RIFF") and std.mem.eql(u8, bytes[8..12], "WEBP")) return "image/webp";
+    return null;
+}
+
+fn utf8TruncatePrefix(bytes: []const u8, max_bytes: usize) []const u8 {
+    if (bytes.len <= max_bytes) return bytes;
+    var end = max_bytes;
+    var steps: usize = 0;
+    while (end > 0 and steps < 4 and (bytes[end] & 0xC0) == 0x80) {
+        end -= 1;
+        steps += 1;
+    }
+    return bytes[0..end];
+}
+
+const ReadMaxBytes: usize = 50 * 1024;
+const EditMaxBytes: usize = 32 * 1024 * 1024;
+
+fn executeReadDirectory(
+    self: *Scheduler,
+    slot: ToolSlot,
+    call: ToolCall,
+    path: []const u8,
+    open_path: []const u8,
+    offset_1based: usize,
+    dir_limit: usize,
+) !ToolResult {
+    var dir = std.Io.Dir.cwd().openDir(self.io, open_path, .{ .iterate = true }) catch |err| {
+        return makeError(self.l2, slot, call, "[READ_ERROR path=\"{s}\"] {s}", .{ path, @errorName(err) });
+    };
+    defer dir.close(self.io);
+
+    const explicit_git = std.mem.eql(u8, std.fs.path.basename(std.mem.trimEnd(u8, open_path, "/")), ".git");
+    var entries: std.ArrayList([]u8) = .empty;
+    var it = dir.iterate();
+    while (true) {
+        const entry_opt = it.next(self.io) catch |err| {
+            return makeError(self.l2, slot, call, "[READ_ERROR path=\"{s}\"] {s}", .{ path, @errorName(err) });
+        };
+        const entry = entry_opt orelse break;
+        if (!explicit_git and std.mem.eql(u8, entry.name, ".git")) continue;
+        const formatted = switch (entry.kind) {
+            .directory => try self.l2.print("{s}/", .{entry.name}),
+            .sym_link => try self.l2.print("{s}@", .{entry.name}),
+            else => try self.l2.dupe(u8, entry.name),
+        };
+        try entries.append(self.l2, formatted);
+    }
+
+    if (entries.items.len == 0) {
+        return makeOk(self.l2, slot, call, "(empty directory)\n");
+    }
+
+    std.mem.sort([]u8, entries.items, {}, struct {
+        fn lt(_: void, a: []u8, b: []u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.lt);
+
+    const total = entries.items.len;
+    if (offset_1based > total) {
+        return makeError(self.l2, slot, call, "[READ_ERROR path=\"{s}\"] Offset {d} is beyond end of directory ({d} entries total).", .{ path, offset_1based, total });
+    }
+
+    const start_idx = offset_1based - 1;
+    const end_cap = @min(total, start_idx + dir_limit);
+    var out: std.Io.Writer.Allocating = .init(self.l2);
+    var shown_end: usize = start_idx;
+    var truncated_by_bytes = false;
+
+    for (entries.items[start_idx..end_cap], start_idx..) |name, idx| {
+        const needed = name.len + 1;
+        if (out.written().len > 0 and out.written().len + needed > ReadMaxBytes) {
+            truncated_by_bytes = true;
+            break;
+        }
+        try out.writer.writeAll(name);
+        try out.writer.writeByte('\n');
+        shown_end = idx + 1;
+    }
+
+    if (shown_end < total) {
+        if (truncated_by_bytes) {
+            try out.writer.print("\n[Showing entries {d}-{d} of {d} (50KB limit). Use offset={d} to continue.]", .{ offset_1based, shown_end, total, shown_end + 1 });
+        } else {
+            try out.writer.print("\n[Showing entries {d}-{d} of {d}. Use offset={d} to continue.]", .{ offset_1based, shown_end, total, shown_end + 1 });
+        }
+    }
+    return makeOk(self.l2, slot, call, try out.toOwnedSlice());
 }
 
 fn writeFileAtomicTracked(self: *Scheduler, path: []const u8, new_bytes: []const u8) !FileReadState {
@@ -2017,62 +2306,279 @@ fn executeRead(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
         return makeError(self.l2, slot, call, "[MALFORMED_TOOL_CALL tool=\"read\"] Empty 'path'.", .{});
 
     const offset_1based: usize = if (getOptInt(obj, "offset")) |v| @intCast(@max(1, v)) else 1;
-    const limit: usize = if (getOptInt(obj, "limit")) |v| @intCast(@max(1, @min(2000, v))) else 200;
+    const has_explicit_limit = getOptInt(obj, "limit") != null;
+    const file_limit: usize = if (getOptInt(obj, "limit")) |v| @intCast(@max(1, @min(5000, v))) else 2000;
+    const dir_limit: usize = if (getOptInt(obj, "limit")) |v| @intCast(@max(1, @min(5000, v))) else 500;
+    const line_numbers = getOptBool(obj, "line_numbers") orelse false;
+    const raw_has_range = obj.contains("offset") or has_explicit_limit;
 
     const ws_root = workspaceRootForCallAlloc(self, call) catch |err| {
         return makeError(self.l2, slot, call, "[READ_ERROR path=\"{s}\"] {s}", .{ path, @errorName(err) });
     };
-    const resolved_path = try resolveToolPathAlloc(self.l2, ws_root, path);
-
-    const loaded = readWholeChunked(self.io, self.l2, resolved_path, 2 * 1024 * 1024) catch |err| {
+    const open_path = try resolveToolPathAlloc(self.l2, ws_root, path);
+    const st = std.Io.Dir.cwd().statFile(self.io, open_path, .{}) catch |err| {
         return makeError(self.l2, slot, call, "[READ_ERROR path=\"{s}\"] {s}", .{ path, @errorName(err) });
     };
-    if (loaded.has_nul) {
+
+    if (st.kind == .directory) {
+        return executeReadDirectory(self, slot, call, path, open_path, offset_1based, dir_limit);
+    }
+
+    const canon_path = try canonicalizeFileStatePathAlloc(self.io, self.l2, ws_root, path);
+    const file = std.Io.Dir.cwd().openFile(self.io, open_path, .{}) catch |err| {
+        return makeError(self.l2, slot, call, "[READ_ERROR path=\"{s}\"] {s}", .{ path, @errorName(err) });
+    };
+    defer file.close(self.io);
+
+    var header_buf: [8192]u8 = undefined;
+    var header_len: usize = 0;
+    while (header_len < header_buf.len) {
+        var iov = [_][]u8{header_buf[header_len..]};
+        const n = file.readStreaming(self.io, &iov) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => return makeError(self.l2, slot, call, "[READ_ERROR path=\"{s}\"] {s}", .{ path, @errorName(err) }),
+        };
+        if (n == 0) break;
+        header_len += n;
+    }
+    const header = header_buf[0..header_len];
+
+    if (detectImageMime(header)) |mime| {
+        var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        hasher.update(header);
+        var total_bytes: u64 = header.len;
+        var chunk: [16 * 1024]u8 = undefined;
+        while (true) {
+            var iov = [_][]u8{&chunk};
+            const n = file.readStreaming(self.io, &iov) catch |err| switch (err) {
+                error.EndOfStream => break,
+                else => return makeError(self.l2, slot, call, "[READ_ERROR path=\"{s}\"] {s}", .{ path, @errorName(err) }),
+            };
+            if (n == 0) break;
+            hasher.update(chunk[0..n]);
+            total_bytes += n;
+        }
+        var sha: [32]u8 = undefined;
+        hasher.final(&sha);
+        try self.jobs.recordFileState(canon_path, .{
+            .mtime_ns = st.mtime.toNanoseconds(),
+            .size = total_bytes,
+            .sha256 = sha,
+        });
+        return makeOk(self.l2, slot, call, try self.l2.print(
+            "[IMAGE path=\"{s}\" mime=\"{s}\" bytes={d}] Image file verified (reference @path in user prompt to attach visually).",
+            .{ path, mime, total_bytes },
+        ));
+    }
+
+    if (std.mem.indexOfScalar(u8, header, 0) != null) {
         return makeError(self.l2, slot, call, "[BINARY_FILE path=\"{s}\"] Non-text binary content detected (NUL byte in first 8KB). Do not read as text; use metadata/size tools instead.", .{path});
     }
 
-    try self.jobs.recordFileState(resolved_path, .{
-        .mtime_ns = loaded.mtime_ns,
-        .size = loaded.data.len,
-        .sha256 = loaded.sha256,
-    });
-
-    // If neither offset nor limit was passed and file fits within default limit, keep exact raw bytes for fast zero-overhead path
-    const raw_has_range = obj.contains("offset") or obj.contains("limit");
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    var total_bytes: u64 = 0;
     var total_lines: usize = 0;
-    var line_it = std.mem.splitScalar(u8, loaded.data, '\n');
-    while (line_it.next()) |_| total_lines += 1;
-    // Do not count trailing empty split after final '\n' if file ends with '\n'
-    if (loaded.data.len > 0 and loaded.data[loaded.data.len - 1] == '\n' and total_lines > 0) {
-        total_lines -= 1;
-    }
-
-    if (!raw_has_range and total_lines <= limit) {
-        return makeOk(self.l2, slot, call, loaded.data);
-    }
+    var cur_line: usize = 1;
+    var cur_line_bytes: usize = 0;
+    var last_byte_was_nl = false;
 
     var out: std.Io.Writer.Allocating = .init(self.l2);
-    var cur_line: usize = 1;
+    var cur_line_buf: std.ArrayList(u8) = .empty;
+    var shown_start: usize = 0;
     var shown_end: usize = 0;
-    var it = std.mem.splitScalar(u8, loaded.data, '\n');
-    while (it.next()) |line| {
-        if (cur_line > total_lines and total_lines > 0) break;
-        if (cur_line >= offset_1based and cur_line < offset_1based + limit) {
-            if (raw_has_range) {
-                try out.writer.print("{s}\n", .{std.mem.trimEnd(u8, line, "\r")});
+    var truncated_by_bytes = false;
+    var first_line_truncated = false;
+    var first_line_full_bytes: usize = 0;
+    var stopped_by_bytes = false;
+
+    const end_line_excl = offset_1based +| file_limit;
+
+    const flushLine = struct {
+        fn emit(
+            alloc: std.mem.Allocator,
+            writer: *std.Io.Writer,
+            line_no: usize,
+            raw_line: []const u8,
+            full_line_bytes: usize,
+            has_nl: bool,
+            use_line_nums: bool,
+            has_range: bool,
+            out_shown_start: *usize,
+            out_shown_end: *usize,
+            out_trunc_bytes: *bool,
+            out_first_trunc: *bool,
+            out_first_full: *usize,
+            out_stopped: *bool,
+            written_len: usize,
+        ) !void {
+            var formatted_buf: std.Io.Writer.Allocating = .init(alloc);
+            defer formatted_buf.deinit();
+
+            const trimmed_cr = if (use_line_nums or has_range) std.mem.trimEnd(u8, raw_line, "\r") else raw_line;
+            if (use_line_nums) {
+                try formatted_buf.writer.print("{d}: {s}\n", .{ line_no, trimmed_cr });
+            } else if (has_range) {
+                try formatted_buf.writer.print("{s}\n", .{trimmed_cr});
             } else {
-                try out.writer.print("{s}\n", .{line});
+                try formatted_buf.writer.writeAll(raw_line);
+                if (has_nl) try formatted_buf.writer.writeByte('\n');
             }
-            shown_end = cur_line;
+            const formatted = formatted_buf.written();
+
+            if (written_len == 0 and (full_line_bytes > ReadMaxBytes or formatted.len > ReadMaxBytes)) {
+                const max_prefix = if (has_nl and !use_line_nums and !has_range) ReadMaxBytes - 1 else ReadMaxBytes;
+                const prefix = utf8TruncatePrefix(formatted, max_prefix);
+                try writer.writeAll(prefix);
+                if (prefix.len == 0 or prefix[prefix.len - 1] != '\n') try writer.writeByte('\n');
+                out_shown_start.* = line_no;
+                out_shown_end.* = line_no;
+                out_trunc_bytes.* = true;
+                out_first_trunc.* = true;
+                out_first_full.* = full_line_bytes;
+                out_stopped.* = true;
+                return;
+            }
+            if (written_len + formatted.len > ReadMaxBytes) {
+                out_trunc_bytes.* = true;
+                out_stopped.* = true;
+                return;
+            }
+            try writer.writeAll(formatted);
+            if (out_shown_start.* == 0) out_shown_start.* = line_no;
+            out_shown_end.* = line_no;
         }
-        cur_line += 1;
+    }.emit;
+
+    var chunk_buf: [16 * 1024]u8 = undefined;
+    var first_chunk = true;
+    while (true) {
+        const chunk: []const u8 = if (first_chunk) blk: {
+            first_chunk = false;
+            if (header.len > 0) break :blk header;
+            var iov = [_][]u8{&chunk_buf};
+            const n = file.readStreaming(self.io, &iov) catch |err| switch (err) {
+                error.EndOfStream => break,
+                else => return makeError(self.l2, slot, call, "[READ_ERROR path=\"{s}\"] {s}", .{ path, @errorName(err) }),
+            };
+            if (n == 0) break;
+            break :blk chunk_buf[0..n];
+        } else blk: {
+            var iov = [_][]u8{&chunk_buf};
+            const n = file.readStreaming(self.io, &iov) catch |err| switch (err) {
+                error.EndOfStream => break,
+                else => return makeError(self.l2, slot, call, "[READ_ERROR path=\"{s}\"] {s}", .{ path, @errorName(err) }),
+            };
+            if (n == 0) break;
+            break :blk chunk_buf[0..n];
+        };
+
+        hasher.update(chunk);
+        total_bytes += chunk.len;
+
+        var pos: usize = 0;
+        while (pos < chunk.len) {
+            const nl_opt = std.mem.indexOfScalarPos(u8, chunk, pos, '\n');
+            const end = nl_opt orelse chunk.len;
+            const seg = chunk[pos..end];
+            const collecting = cur_line >= offset_1based and cur_line < end_line_excl and !stopped_by_bytes;
+            if (collecting and seg.len > 0 and cur_line_buf.items.len <= ReadMaxBytes) {
+                const take = @min(seg.len, (ReadMaxBytes + 1) - cur_line_buf.items.len);
+                try cur_line_buf.appendSlice(self.l2, seg[0..take]);
+            }
+            cur_line_bytes += seg.len;
+
+            if (nl_opt) |nl| {
+                total_lines = cur_line;
+                last_byte_was_nl = true;
+                if (collecting) {
+                    try flushLine(
+                        self.l2,
+                        &out.writer,
+                        cur_line,
+                        cur_line_buf.items,
+                        cur_line_bytes,
+                        true,
+                        line_numbers,
+                        raw_has_range,
+                        &shown_start,
+                        &shown_end,
+                        &truncated_by_bytes,
+                        &first_line_truncated,
+                        &first_line_full_bytes,
+                        &stopped_by_bytes,
+                        out.written().len,
+                    );
+                }
+                cur_line_buf.clearRetainingCapacity();
+                cur_line += 1;
+                cur_line_bytes = 0;
+                pos = nl + 1;
+            } else {
+                last_byte_was_nl = false;
+                break;
+            }
+        }
     }
 
-    if (shown_end < total_lines) {
+    if (total_bytes > 0 and !last_byte_was_nl) {
+        total_lines = cur_line;
+        const collecting = cur_line >= offset_1based and cur_line < end_line_excl and !stopped_by_bytes;
+        if (collecting) {
+            try flushLine(
+                self.l2,
+                &out.writer,
+                cur_line,
+                cur_line_buf.items,
+                cur_line_bytes,
+                false,
+                line_numbers,
+                raw_has_range,
+                &shown_start,
+                &shown_end,
+                &truncated_by_bytes,
+                &first_line_truncated,
+                &first_line_full_bytes,
+                &stopped_by_bytes,
+                out.written().len,
+            );
+        }
+    }
+
+    var sha: [32]u8 = undefined;
+    hasher.final(&sha);
+    try self.jobs.recordFileState(canon_path, .{
+        .mtime_ns = st.mtime.toNanoseconds(),
+        .size = total_bytes,
+        .sha256 = sha,
+    });
+
+    if (total_lines == 0) {
+        if (offset_1based > 1) {
+            return makeError(self.l2, slot, call, "[READ_ERROR path=\"{s}\"] Offset {d} is beyond end of file (0 lines total).", .{ path, offset_1based });
+        }
+        return makeOk(self.l2, slot, call, "");
+    }
+    if (offset_1based > total_lines) {
+        return makeError(self.l2, slot, call, "[READ_ERROR path=\"{s}\"] Offset {d} is beyond end of file ({d} lines total).", .{ path, offset_1based, total_lines });
+    }
+
+    if (first_line_truncated) {
         try out.writer.print(
-            "[Truncated: showed L{d}..L{d} of {d}; call read(path=\"{s}\", offset={d}, limit=200)]",
-            .{ offset_1based, shown_end, total_lines, path, shown_end + 1 },
+            "\n[Line {d} exceeds 50KB limit ({d} bytes total). Use offset={d} to continue.]",
+            .{ shown_start, first_line_full_bytes, shown_end + 1 },
         );
+    } else if (shown_end < total_lines) {
+        if (truncated_by_bytes) {
+            try out.writer.print(
+                "\n[Showing lines {d}-{d} of {d} (50KB limit). Use offset={d} to continue.]",
+                .{ shown_start, shown_end, total_lines, shown_end + 1 },
+            );
+        } else {
+            try out.writer.print(
+                "\n[Showing lines {d}-{d} of {d}. Use offset={d} to continue.]",
+                .{ shown_start, shown_end, total_lines, shown_end + 1 },
+            );
+        }
     }
     return makeOk(self.l2, slot, call, try out.toOwnedSlice());
 }
@@ -2100,6 +2606,78 @@ fn replaceTracked(self: *Scheduler, path: []const u8, before: ?[]const u8, after
     return null;
 }
 
+const EditOp = struct {
+    old_text: []const u8,
+    new_text: []const u8,
+};
+
+const ParsedEditOps = struct {
+    ops: []EditOp,
+    replace_all: bool,
+};
+
+fn extractEditOpFromObj(eo: std.json.ObjectMap) ?EditOp {
+    const old_text = getOptStr(eo, "old_text") orelse getOptStr(eo, "oldText") orelse return null;
+    const new_text = getOptStr(eo, "new_text") orelse getOptStr(eo, "newText") orelse return null;
+    return .{ .old_text = old_text, .new_text = new_text };
+}
+
+fn parseEditOps(alloc: std.mem.Allocator, obj: std.json.ObjectMap) !ParsedEditOps {
+    var ops: std.ArrayList(EditOp) = .empty;
+    errdefer ops.deinit(alloc);
+
+    if (obj.get("edits")) |ev| {
+        switch (ev) {
+            .array => |arr| {
+                for (arr.items) |item| {
+                    if (item != .object) return error.MalformedEditArgs;
+                    const op = extractEditOpFromObj(item.object) orelse return error.MalformedEditArgs;
+                    try ops.append(alloc, op);
+                }
+            },
+            .object => |eo| {
+                const op = extractEditOpFromObj(eo) orelse return error.MalformedEditArgs;
+                try ops.append(alloc, op);
+            },
+            .string => |s| {
+                const sub = std.json.parseFromSlice(std.json.Value, alloc, s, .{ .ignore_unknown_fields = true }) catch return error.MalformedEditArgs;
+                switch (sub.value) {
+                    .array => |arr| {
+                        for (arr.items) |item| {
+                            if (item != .object) return error.MalformedEditArgs;
+                            const op = extractEditOpFromObj(item.object) orelse return error.MalformedEditArgs;
+                            try ops.append(alloc, op);
+                        }
+                    },
+                    .object => |eo| {
+                        const op = extractEditOpFromObj(eo) orelse return error.MalformedEditArgs;
+                        try ops.append(alloc, op);
+                    },
+                    else => return error.MalformedEditArgs,
+                }
+            },
+            else => return error.MalformedEditArgs,
+        }
+    }
+
+    const has_top_old = obj.contains("old_text") or obj.contains("oldText");
+    const has_top_new = obj.contains("new_text") or obj.contains("newText");
+    if (has_top_old or has_top_new) {
+        const op = extractEditOpFromObj(obj) orelse return error.MalformedEditArgs;
+        try ops.append(alloc, op);
+    }
+
+    if (ops.items.len == 0) return error.MalformedEditArgs;
+    for (ops.items) |op| {
+        if (op.old_text.len == 0) return error.EmptyOldText;
+    }
+
+    return .{
+        .ops = try ops.toOwnedSlice(alloc),
+        .replace_all = getOptBool(obj, "replace_all") orelse false,
+    };
+}
+
 fn executeEdit(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
     var parsed = switch (parseArgsObj(self.l2, slot, call)) {
         .ok => |p| p,
@@ -2110,22 +2688,40 @@ fn executeEdit(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
 
     const path = getOptStr(obj, "path") orelse
         return makeError(self.l2, slot, call, "[MALFORMED_TOOL_CALL tool=\"edit\"] Missing 'path'.", .{});
-    const old_text = getOptStr(obj, "old_text") orelse
-        return makeError(self.l2, slot, call, "[MALFORMED_TOOL_CALL tool=\"edit\"] Missing 'old_text'.", .{});
-    const new_text = getOptStr(obj, "new_text") orelse
-        return makeError(self.l2, slot, call, "[MALFORMED_TOOL_CALL tool=\"edit\"] Missing 'new_text'.", .{});
+    if (path.len == 0)
+        return makeError(self.l2, slot, call, "[MALFORMED_TOOL_CALL tool=\"edit\"] Empty 'path'.", .{});
+
+    const parsed_ops = parseEditOps(self.l2, obj) catch |err| switch (err) {
+        error.EmptyOldText => return makeError(self.l2, slot, call, "[MALFORMED_TOOL_CALL tool=\"edit\"] 'old_text' must not be empty.", .{}),
+        error.MalformedEditArgs => return makeError(self.l2, slot, call, "[MALFORMED_TOOL_CALL tool=\"edit\"] Provide 'edits' array or 'old_text' + 'new_text'.", .{}),
+        else => return err,
+    };
 
     const ws_root = workspaceRootForCallAlloc(self, call) catch |err| {
         return makeError(self.l2, slot, call, "[EDIT_ERROR path=\"{s}\"] {s}", .{ path, @errorName(err) });
     };
-    const resolved_path = try resolveToolPathAlloc(self.l2, ws_root, path);
+    const open_path = try resolveToolPathAlloc(self.l2, ws_root, path);
+    const canon_path = try canonicalizeFileStatePathAlloc(self.io, self.l2, ws_root, path);
 
-    const expected = self.jobs.getFileState(resolved_path) orelse
+    const expected = self.jobs.getFileState(canon_path) orelse
         return makeError(self.l2, slot, call, "[TOOL_DENIED code=UNREAD_FILE] You MUST call read(\"{s}\") before editing.", .{path});
 
-    const cur = readWholeChunked(self.io, self.l2, resolved_path, 4 * 1024 * 1024) catch |err| {
+    const st = std.Io.Dir.cwd().statFile(self.io, open_path, .{}) catch |err| {
         return makeError(self.l2, slot, call, "[EDIT_ERROR path=\"{s}\"] {s}", .{ path, @errorName(err) });
     };
+    if (st.kind != .file) {
+        return makeError(self.l2, slot, call, "[EDIT_ERROR path=\"{s}\"] Target is not a regular file.", .{path});
+    }
+    if (st.size > EditMaxBytes) {
+        return makeError(self.l2, slot, call, "[EDIT_ERROR path=\"{s}\"] File size ({d} bytes) exceeds 32 MiB edit limit.", .{ path, st.size });
+    }
+
+    const cur = readWholeChunked(self.io, self.l2, open_path, EditMaxBytes + 1) catch |err| {
+        return makeError(self.l2, slot, call, "[EDIT_ERROR path=\"{s}\"] {s}", .{ path, @errorName(err) });
+    };
+    if (cur.data.len > EditMaxBytes) {
+        return makeError(self.l2, slot, call, "[EDIT_ERROR path=\"{s}\"] File size exceeds 32 MiB edit limit.", .{path});
+    }
     if (!std.mem.eql(u8, &expected.sha256, &cur.sha256)) {
         return makeError(
             self.l2,
@@ -2136,13 +2732,14 @@ fn executeEdit(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
         );
     }
 
-    const new_bytes = switch (computeEdit(self.l2, cur.data, old_text, new_text) catch |err| return err) {
+    const new_bytes = switch (try computeEdits(self.l2, cur.data, parsed_ops.ops, parsed_ops.replace_all)) {
         .ok => |nb| nb,
         .not_found => return makeError(self.l2, slot, call, "[EDIT_ERROR path=\"{s}\"] old_text not found.", .{path}),
-        .multiple => return makeError(self.l2, slot, call, "[EDIT_ERROR path=\"{s}\"] old_text matched multiple locations; provide more context.", .{path}),
+        .multiple => return makeError(self.l2, slot, call, "[EDIT_ERROR path=\"{s}\"] old_text matched multiple locations; provide more context or set replace_all=true.", .{path}),
+        .overlap => return makeError(self.l2, slot, call, "[EDIT_ERROR path=\"{s}\"] Overlapping edits detected; merge overlapping edits into one.", .{path}),
     };
 
-    const snap_id = try replaceTracked(self, resolved_path, cur.data, new_bytes);
+    const snap_id = try replaceTracked(self, canon_path, cur.data, new_bytes);
 
     var res = if (snap_id) |bid|
         try makeOk(self.l2, slot, call, try self.l2.print("edited {s} ({d} bytes; blob_snapshot=blob_{d}.dat)", .{ path, new_bytes.len, bid }))
@@ -2152,30 +2749,342 @@ fn executeEdit(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
     return res;
 }
 
-const EditOutcome = union(enum) { ok: []u8, not_found, multiple };
+const EditOutcome = union(enum) { ok: []u8, not_found, multiple, overlap };
 
-/// Pure replacement logic shared by the edit tool and the approval preview (CRLF-aware, unique match required).
-/// Returned bytes are allocated from `alloc`.
-fn computeEdit(alloc: std.mem.Allocator, data: []const u8, old_text: []const u8, new_text: []const u8) !EditOutcome {
-    const uses_crlf = std.mem.indexOf(u8, data, "\r\n") != null;
-    const effective_old = if (uses_crlf and std.mem.indexOf(u8, old_text, "\r\n") == null and std.mem.indexOfScalar(u8, old_text, '\n') != null)
-        try replaceLfWithCrlf(alloc, old_text)
+const EditSpan = struct {
+    start: usize,
+    len: usize,
+    new_text: []const u8,
+};
+
+const LineSpan = struct {
+    start: usize,
+    end: usize,
+};
+
+fn normalizeToLfAlloc(alloc: std.mem.Allocator, text: []const u8) ![]u8 {
+    var w: std.Io.Writer.Allocating = .init(alloc);
+    errdefer w.deinit();
+    var i: usize = 0;
+    while (i < text.len) : (i += 1) {
+        if (text[i] == '\r') {
+            if (i + 1 < text.len and text[i + 1] == '\n') i += 1;
+            try w.writer.writeByte('\n');
+        } else {
+            try w.writer.writeByte(text[i]);
+        }
+    }
+    return w.toOwnedSlice();
+}
+
+fn fuzzyNormalizeAlloc(alloc: std.mem.Allocator, lf_text: []const u8) ![]u8 {
+    var w: std.Io.Writer.Allocating = .init(alloc);
+    errdefer w.deinit();
+    var line_it = std.mem.splitScalar(u8, lf_text, '\n');
+    var first_line = true;
+    while (line_it.next()) |raw_line| {
+        if (!first_line) try w.writer.writeByte('\n');
+        first_line = false;
+        var line_buf: std.Io.Writer.Allocating = .init(alloc);
+        defer line_buf.deinit();
+        var i: usize = 0;
+        while (i < raw_line.len) {
+            const b = raw_line[i];
+            if (b < 0x80) {
+                try line_buf.writer.writeByte(b);
+                i += 1;
+                continue;
+            }
+            const seq_len = std.unicode.utf8ByteSequenceLength(b) catch 1;
+            if (i + seq_len > raw_line.len) {
+                try line_buf.writer.writeByte(b);
+                i += 1;
+                continue;
+            }
+            const cp = std.unicode.utf8Decode(raw_line[i .. i + seq_len]) catch {
+                try line_buf.writer.writeByte(b);
+                i += 1;
+                continue;
+            };
+            switch (cp) {
+                0x2018, 0x2019, 0x201A, 0x201B => try line_buf.writer.writeByte('\''),
+                0x201C, 0x201D, 0x201E, 0x201F => try line_buf.writer.writeByte('"'),
+                0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015, 0x2212 => try line_buf.writer.writeByte('-'),
+                0x00A0, 0x2002...0x200A, 0x202F, 0x205F, 0x3000 => try line_buf.writer.writeByte(' '),
+                else => try line_buf.writer.writeAll(raw_line[i .. i + seq_len]),
+            }
+            i += seq_len;
+        }
+        const trimmed = std.mem.trimEnd(u8, line_buf.written(), " \t\r");
+        try w.writer.writeAll(trimmed);
+    }
+    return w.toOwnedSlice();
+}
+
+fn collectLineSpans(alloc: std.mem.Allocator, text: []const u8) ![]LineSpan {
+    var spans: std.ArrayList(LineSpan) = .empty;
+    errdefer spans.deinit(alloc);
+    var start: usize = 0;
+    while (start < text.len) {
+        const nl = std.mem.indexOfScalarPos(u8, text, start, '\n');
+        const end = if (nl) |p| p + 1 else text.len;
+        try spans.append(alloc, .{ .start = start, .end = end });
+        start = end;
+    }
+    if (text.len == 0) try spans.append(alloc, .{ .start = 0, .end = 0 });
+    return spans.toOwnedSlice(alloc);
+}
+
+fn widenReplacementsToLines(
+    alloc: std.mem.Allocator,
+    norm_body: []const u8,
+    fuzzy_body: []const u8,
+    fuzzy_spans: []const EditSpan,
+) ![]EditSpan {
+    const norm_lines = try collectLineSpans(alloc, norm_body);
+    defer alloc.free(norm_lines);
+    const fuzzy_lines = try collectLineSpans(alloc, fuzzy_body);
+    defer alloc.free(fuzzy_lines);
+    if (norm_lines.len != fuzzy_lines.len) return error.LineCountMismatch;
+
+    const Group = struct {
+        start_line: usize,
+        end_line: usize,
+        spans: std.ArrayList(EditSpan),
+    };
+    var groups: std.ArrayList(Group) = .empty;
+    defer {
+        for (groups.items) |*g| g.spans.deinit(alloc);
+        groups.deinit(alloc);
+    }
+
+    for (fuzzy_spans) |sp| {
+        const sp_end = sp.start + sp.len;
+        var s_line: ?usize = null;
+        for (fuzzy_lines, 0..) |fl, li| {
+            if (sp.start >= fl.start and sp.start < fl.end) {
+                s_line = li;
+                break;
+            }
+        }
+        const start_line = s_line orelse return error.LineSpanOutOfBounds;
+        var end_line = start_line;
+        while (end_line < fuzzy_lines.len and fuzzy_lines[end_line].end < sp_end) {
+            end_line += 1;
+        }
+        if (end_line >= fuzzy_lines.len) return error.LineSpanOutOfBounds;
+        const end_excl = end_line + 1;
+
+        if (groups.items.len > 0 and start_line < groups.items[groups.items.len - 1].end_line) {
+            var cur = &groups.items[groups.items.len - 1];
+            cur.end_line = @max(cur.end_line, end_excl);
+            try cur.spans.append(alloc, sp);
+        } else {
+            var new_spans: std.ArrayList(EditSpan) = .empty;
+            errdefer new_spans.deinit(alloc);
+            try new_spans.append(alloc, sp);
+            try groups.append(alloc, .{
+                .start_line = start_line,
+                .end_line = end_excl,
+                .spans = new_spans,
+            });
+        }
+    }
+
+    var out: std.ArrayList(EditSpan) = .empty;
+    errdefer out.deinit(alloc);
+    for (groups.items) |g| {
+        const f_start = fuzzy_lines[g.start_line].start;
+        const f_end = fuzzy_lines[g.end_line - 1].end;
+        var w: std.Io.Writer.Allocating = .init(alloc);
+        errdefer w.deinit();
+        var cursor = f_start;
+        for (g.spans.items) |sp| {
+            try w.writer.writeAll(fuzzy_body[cursor..sp.start]);
+            try w.writer.writeAll(sp.new_text);
+            cursor = sp.start + sp.len;
+        }
+        try w.writer.writeAll(fuzzy_body[cursor..f_end]);
+        const n_start = norm_lines[g.start_line].start;
+        const n_end = norm_lines[g.end_line - 1].end;
+        try out.append(alloc, .{
+            .start = n_start,
+            .len = n_end - n_start,
+            .new_text = try w.toOwnedSlice(),
+        });
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+fn lineEndingAtOffset(orig_body: []const u8, offset: usize) []const u8 {
+    const pos = @min(offset, orig_body.len);
+    const lf = std.mem.indexOfScalarPos(u8, orig_body, pos, '\n') orelse
+        std.mem.lastIndexOfScalar(u8, orig_body[0..pos], '\n') orelse {
+        return if (std.mem.indexOfScalar(u8, orig_body, '\r') != null) "\r" else "\n";
+    };
+    return if (lf > 0 and orig_body[lf - 1] == '\r') "\r\n" else "\n";
+}
+
+fn applyReplacementsToOriginal(alloc: std.mem.Allocator, bom: []const u8, orig_body: []const u8, norm_spans: []const EditSpan) ![]u8 {
+    var w: std.Io.Writer.Allocating = .init(alloc);
+    errdefer w.deinit();
+    try w.writer.writeAll(bom);
+
+    var ends_with_cr = false;
+    const pushPart = struct {
+        fn call(writer: *std.Io.Writer, cr_flag: *bool, part: []const u8) !void {
+            if (part.len == 0) return;
+            if (cr_flag.* and part[0] == '\n') try writer.writeByte('\n');
+            try writer.writeAll(part);
+            cr_flag.* = (part[part.len - 1] == '\r');
+        }
+    }.call;
+
+    if (std.mem.indexOfScalar(u8, orig_body, '\r') == null) {
+        var pos: usize = 0;
+        for (norm_spans) |sp| {
+            try w.writer.writeAll(orig_body[pos..sp.start]);
+            try w.writer.writeAll(sp.new_text);
+            pos = sp.start + sp.len;
+        }
+        try w.writer.writeAll(orig_body[pos..]);
+        return w.toOwnedSlice();
+    }
+
+    var orig_cursor: usize = 0;
+    var norm_cursor: usize = 0;
+    const toOriginal = struct {
+        fn call(body: []const u8, oc: *usize, nc: *usize, target_norm: usize) usize {
+            while (nc.* < target_norm and oc.* < body.len) {
+                if (oc.* + 1 < body.len and body[oc.*] == '\r' and body[oc.* + 1] == '\n') {
+                    oc.* += 2;
+                    nc.* += 1;
+                } else {
+                    oc.* += 1;
+                    nc.* += 1;
+                }
+            }
+            return oc.*;
+        }
+    }.call;
+
+    var pos: usize = 0;
+    for (norm_spans) |sp| {
+        const orig_start = toOriginal(orig_body, &orig_cursor, &norm_cursor, sp.start);
+        try pushPart(&w.writer, &ends_with_cr, orig_body[pos..orig_start]);
+        const ending = lineEndingAtOffset(orig_body, orig_start);
+        if (std.mem.eql(u8, ending, "\n")) {
+            try pushPart(&w.writer, &ends_with_cr, sp.new_text);
+        } else {
+            const converted = if (std.mem.eql(u8, ending, "\r\n"))
+                try replaceLfWithCrlf(alloc, sp.new_text)
+            else blk: {
+                const dup = try alloc.dupe(u8, sp.new_text);
+                for (dup) |*c| if (c.* == '\n') {
+                    c.* = '\r';
+                };
+                break :blk dup;
+            };
+            defer alloc.free(converted);
+            try pushPart(&w.writer, &ends_with_cr, converted);
+        }
+        pos = toOriginal(orig_body, &orig_cursor, &norm_cursor, sp.start + sp.len);
+    }
+    try pushPart(&w.writer, &ends_with_cr, orig_body[pos..]);
+    return w.toOwnedSlice();
+}
+
+/// Multi-edit replacement engine shared by `edit` and approval preview (BOM/CRLF preserving + fuzzy fallback).
+fn computeEdits(alloc: std.mem.Allocator, data: []const u8, ops: []const EditOp, replace_all: bool) !EditOutcome {
+    const bom: []const u8 = if (std.mem.startsWith(u8, data, "\xEF\xBB\xBF")) data[0..3] else "";
+    const orig_body = data[bom.len..];
+    const norm_body = try normalizeToLfAlloc(alloc, orig_body);
+    defer alloc.free(norm_body);
+
+    var norm_ops: std.ArrayList(EditOp) = .empty;
+    defer {
+        for (norm_ops.items) |op| {
+            alloc.free(op.old_text);
+            alloc.free(op.new_text);
+        }
+        norm_ops.deinit(alloc);
+    }
+    for (ops) |op| {
+        try norm_ops.append(alloc, .{
+            .old_text = try normalizeToLfAlloc(alloc, op.old_text),
+            .new_text = try normalizeToLfAlloc(alloc, op.new_text),
+        });
+    }
+
+    var spans: std.ArrayList(EditSpan) = .empty;
+    defer spans.deinit(alloc);
+    var used_fuzzy = false;
+
+    for (norm_ops.items) |op| {
+        const first_opt = std.mem.indexOf(u8, norm_body, op.old_text);
+        const first = first_opt orelse {
+            used_fuzzy = true;
+            break;
+        };
+        if (!replace_all) {
+            if (std.mem.indexOfPos(u8, norm_body, first + op.old_text.len, op.old_text) != null) return .multiple;
+            try spans.append(alloc, .{ .start = first, .len = op.old_text.len, .new_text = op.new_text });
+        } else {
+            var pos: usize = first;
+            while (true) {
+                try spans.append(alloc, .{ .start = pos, .len = op.old_text.len, .new_text = op.new_text });
+                pos = std.mem.indexOfPos(u8, norm_body, pos + op.old_text.len, op.old_text) orelse break;
+            }
+        }
+    }
+
+    var fuzzy_body: []u8 = &.{};
+    defer if (fuzzy_body.len > 0) alloc.free(fuzzy_body);
+
+    if (used_fuzzy) {
+        spans.clearRetainingCapacity();
+        fuzzy_body = try fuzzyNormalizeAlloc(alloc, norm_body);
+        for (norm_ops.items) |op| {
+            const f_old = try fuzzyNormalizeAlloc(alloc, op.old_text);
+            defer alloc.free(f_old);
+            if (f_old.len == 0) return .not_found;
+            const first = std.mem.indexOf(u8, fuzzy_body, f_old) orelse return .not_found;
+            if (!replace_all) {
+                if (std.mem.indexOfPos(u8, fuzzy_body, first + f_old.len, f_old) != null) return .multiple;
+                try spans.append(alloc, .{ .start = first, .len = f_old.len, .new_text = op.new_text });
+            } else {
+                var pos: usize = first;
+                while (true) {
+                    try spans.append(alloc, .{ .start = pos, .len = f_old.len, .new_text = op.new_text });
+                    pos = std.mem.indexOfPos(u8, fuzzy_body, pos + f_old.len, f_old) orelse break;
+                }
+            }
+        }
+    }
+
+    std.mem.sort(EditSpan, spans.items, {}, struct {
+        fn lt(_: void, a: EditSpan, b: EditSpan) bool {
+            if (a.start != b.start) return a.start < b.start;
+            return a.len < b.len;
+        }
+    }.lt);
+
+    for (1..spans.items.len) |i| {
+        const prev = spans.items[i - 1];
+        const cur = spans.items[i];
+        if (prev.start + prev.len > cur.start) return .overlap;
+    }
+
+    const final_spans: []EditSpan = if (used_fuzzy)
+        try widenReplacementsToLines(alloc, norm_body, fuzzy_body, spans.items)
     else
-        old_text;
-    const effective_new = if (uses_crlf and std.mem.indexOf(u8, new_text, "\r\n") == null and std.mem.indexOfScalar(u8, new_text, '\n') != null)
-        try replaceLfWithCrlf(alloc, new_text)
-    else
-        new_text;
+        spans.items;
+    defer if (used_fuzzy) {
+        for (final_spans) |sp| alloc.free(sp.new_text);
+        alloc.free(final_spans);
+    };
 
-    const first_idx = std.mem.indexOf(u8, data, effective_old) orelse return .not_found;
-    if (std.mem.indexOfPos(u8, data, first_idx + effective_old.len, effective_old) != null) return .multiple;
-
-    var updated: std.Io.Writer.Allocating = .init(alloc);
-    errdefer updated.deinit();
-    try updated.writer.writeAll(data[0..first_idx]);
-    try updated.writer.writeAll(effective_new);
-    try updated.writer.writeAll(data[first_idx + effective_old.len ..]);
-    return .{ .ok = try updated.toOwnedSlice() };
+    return .{ .ok = try applyReplacementsToOriginal(alloc, bom, orig_body, final_spans) };
 }
 
 fn executeWrite(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
@@ -2188,31 +3097,34 @@ fn executeWrite(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
 
     const path = getOptStr(obj, "path") orelse
         return makeError(self.l2, slot, call, "[MALFORMED_TOOL_CALL tool=\"write\"] Missing 'path'.", .{});
+    if (path.len == 0)
+        return makeError(self.l2, slot, call, "[MALFORMED_TOOL_CALL tool=\"write\"] Empty 'path'.", .{});
     const content = getOptStr(obj, "content") orelse
         return makeError(self.l2, slot, call, "[MALFORMED_TOOL_CALL tool=\"write\"] Missing 'content'.", .{});
 
     const ws_root = workspaceRootForCallAlloc(self, call) catch |err| {
         return makeError(self.l2, slot, call, "[WRITE_ERROR path=\"{s}\"] {s}", .{ path, @errorName(err) });
     };
-    const resolved_path = try resolveToolPathAlloc(self.l2, ws_root, path);
+    const open_path = try resolveToolPathAlloc(self.l2, ws_root, path);
+    const canon_path = try canonicalizeFileStatePathAlloc(self.io, self.l2, ws_root, path);
 
     var prev_content: ?[]const u8 = null;
-    // If file already exists, require prior read + stale check + snapshot
-    if (std.Io.Dir.cwd().openFile(self.io, resolved_path, .{})) |existing| {
-        existing.close(self.io);
-        const expected = self.jobs.getFileState(resolved_path) orelse
-            return makeError(self.l2, slot, call, "[TOOL_DENIED code=UNREAD_FILE] Existing file '{s}' must be read before overwriting.", .{path});
-        const cur = try readWholeChunked(self.io, self.l2, resolved_path, 4 * 1024 * 1024);
-        if (!std.mem.eql(u8, &expected.sha256, &cur.sha256)) {
-            return makeError(self.l2, slot, call, "[STALE_FILE path=\"{s}\"] File changed on disk since last read. Call read(\"{s}\") first.", .{ path, path });
+    if (std.Io.Dir.cwd().statFile(self.io, open_path, .{})) |st| {
+        if (st.kind != .file) {
+            return makeError(self.l2, slot, call, "[WRITE_ERROR path=\"{s}\"] Target exists and is not a regular file.", .{path});
         }
-        prev_content = cur.data;
+        if (st.size <= EditMaxBytes) {
+            const cur = readWholeChunked(self.io, self.l2, open_path, EditMaxBytes + 1) catch |err| {
+                return makeError(self.l2, slot, call, "[WRITE_ERROR path=\"{s}\"] {s}", .{ path, @errorName(err) });
+            };
+            if (cur.data.len <= EditMaxBytes) prev_content = cur.data;
+        }
     } else |err| switch (err) {
         error.FileNotFound => {},
-        else => return err,
+        else => return makeError(self.l2, slot, call, "[WRITE_ERROR path=\"{s}\"] {s}", .{ path, @errorName(err) }),
     }
 
-    _ = try replaceTracked(self, resolved_path, prev_content, content);
+    _ = try replaceTracked(self, canon_path, prev_content, content);
     var res = try makeOk(self.l2, slot, call, try self.l2.print("wrote {s} ({d} bytes)", .{ path, content.len }));
     res.display_json = (buildDiffDisplayJson(self.l2, path, prev_content, content) catch null) orelse "";
     return res;
@@ -2226,95 +3138,492 @@ fn replaceLfWithCrlf(alloc: std.mem.Allocator, s: []const u8) ![]u8 {
     return w.toOwnedSlice();
 }
 
-fn shouldSkipDir(name: []const u8) bool {
-    return std.mem.eql(u8, name, ".git") or
-        std.mem.eql(u8, name, "node_modules") or
-        std.mem.eql(u8, name, ".zig-cache") or
-        std.mem.eql(u8, name, "zig-out") or
-        std.mem.eql(u8, name, ".zbit");
+fn shouldSkipWalkDir(name: []const u8) bool {
+    const skipped = [_][]const u8{
+        ".git",
+        "node_modules",
+        ".zig-cache",
+        "zig-out",
+        ".zbit",
+        ".venv",
+        "venv",
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        "target",
+        "dist",
+        "build",
+        ".next",
+    };
+    for (skipped) |s| {
+        if (std.mem.eql(u8, name, s)) return true;
+    }
+    return false;
 }
 
-fn matchGlob(pattern: []const u8, text: []const u8) bool {
-    var p_idx: usize = 0;
-    var t_idx: usize = 0;
-    var star_idx: ?usize = null;
-    var match_idx: usize = 0;
+fn matchGlobCharClass(pat: []const u8, ch: u8) ?struct { matched: bool, next_pos: usize } {
+    if (pat.len < 2 or pat[0] != '[') return null;
+    var i: usize = 1;
+    var negated = false;
+    if (i < pat.len and (pat[i] == '!' or pat[i] == '^')) {
+        negated = true;
+        i += 1;
+    }
+    var matched = false;
+    var first = true;
+    while (i < pat.len) {
+        if (pat[i] == ']' and !first) {
+            return .{ .matched = if (negated) !matched else matched, .next_pos = i + 1 };
+        }
+        first = false;
+        var c1 = pat[i];
+        if (c1 == '\\' and i + 1 < pat.len) {
+            i += 1;
+            c1 = pat[i];
+        }
+        i += 1;
+        if (i + 1 < pat.len and pat[i] == '-' and pat[i + 1] != ']') {
+            i += 1;
+            var c2 = pat[i];
+            if (c2 == '\\' and i + 1 < pat.len) {
+                i += 1;
+                c2 = pat[i];
+            }
+            i += 1;
+            if (c1 <= c2 and ch >= c1 and ch <= c2) matched = true;
+        } else {
+            if (ch == c1) matched = true;
+        }
+    }
+    return null;
+}
 
-    while (t_idx < text.len) {
-        if (p_idx < pattern.len and (pattern[p_idx] == '?' or pattern[p_idx] == text[t_idx])) {
-            p_idx += 1;
-            t_idx += 1;
-        } else if (p_idx < pattern.len and pattern[p_idx] == '*') {
-            star_idx = p_idx;
-            match_idx = t_idx;
-            p_idx += 1;
-        } else if (star_idx) |si| {
-            p_idx = si + 1;
-            match_idx += 1;
-            t_idx = match_idx;
+fn matchGlobSegment(pat: []const u8, seg: []const u8) bool {
+    var p: usize = 0;
+    var t: usize = 0;
+    var star_p: ?usize = null;
+    var star_t: usize = 0;
+
+    while (t < seg.len) {
+        if (p < pat.len) {
+            if (pat[p] == '*') {
+                star_p = p;
+                star_t = t;
+                p += 1;
+                continue;
+            }
+            if (pat[p] == '?') {
+                const seq_len = std.unicode.utf8ByteSequenceLength(seg[t]) catch 1;
+                p += 1;
+                t += @min(seq_len, seg.len - t);
+                continue;
+            }
+            if (pat[p] == '[') {
+                if (matchGlobCharClass(pat[p..], seg[t])) |cc| {
+                    if (cc.matched) {
+                        p += cc.next_pos;
+                        t += 1;
+                        continue;
+                    }
+                } else if (pat[p] == seg[t]) {
+                    p += 1;
+                    t += 1;
+                    continue;
+                }
+            } else if (pat[p] == '\\' and p + 1 < pat.len) {
+                if (pat[p + 1] == seg[t]) {
+                    p += 2;
+                    t += 1;
+                    continue;
+                }
+            } else if (pat[p] == seg[t]) {
+                p += 1;
+                t += 1;
+                continue;
+            }
+        }
+        if (star_p) |sp| {
+            p = sp + 1;
+            star_t += 1;
+            if (star_t > seg.len) return false;
+            t = star_t;
         } else {
             return false;
         }
     }
-    while (p_idx < pattern.len and pattern[p_idx] == '*') : (p_idx += 1) {}
-    return p_idx == pattern.len;
+    while (p < pat.len and pat[p] == '*') : (p += 1) {}
+    return p == pat.len;
 }
 
-fn matchPathOrBasename(pattern: []const u8, rel_path: []const u8) bool {
-    if (std.mem.indexOfScalar(u8, pattern, '/') != null) {
-        return matchGlob(pattern, rel_path);
-    }
-    const base = std.fs.path.basename(rel_path);
-    return matchGlob(pattern, base) or matchGlob(pattern, rel_path);
-}
+fn matchGlobSegments(pat_segs: []const []const u8, path_segs: []const []const u8) bool {
+    var p: usize = 0;
+    var t: usize = 0;
+    var star_p: ?usize = null;
+    var star_t: usize = 0;
 
-const WorkspaceBaseDir = struct {
-    dir: std.Io.Dir,
-    close_needed: bool,
-};
-
-fn openWorkspaceBaseDir(io: std.Io, ws_root: ?[]const u8) !WorkspaceBaseDir {
-    if (ws_root) |ws| {
-        if (ws.len > 0 and !std.mem.eql(u8, ws, ".")) {
-            return .{
-                .dir = try std.Io.Dir.cwd().openDir(io, ws, .{ .iterate = true }),
-                .close_needed = true,
-            };
+    while (t < path_segs.len) {
+        if (p < pat_segs.len and std.mem.eql(u8, pat_segs[p], "**")) {
+            star_p = p;
+            star_t = t;
+            p += 1;
+            continue;
+        }
+        if (p < pat_segs.len and matchGlobSegment(pat_segs[p], path_segs[t])) {
+            p += 1;
+            t += 1;
+            continue;
+        }
+        if (star_p) |sp| {
+            p = sp + 1;
+            star_t += 1;
+            t = star_t;
+        } else {
+            return false;
         }
     }
-    return .{ .dir = std.Io.Dir.cwd(), .close_needed = false };
+    while (p < pat_segs.len and std.mem.eql(u8, pat_segs[p], "**")) : (p += 1) {}
+    return p == pat_segs.len;
 }
 
-fn collectFilesInDir(io: std.Io, alloc: std.mem.Allocator, base_dir: std.Io.Dir, root: []const u8, max_files: usize) ![][]const u8 {
-    var files: std.ArrayList([]const u8) = .empty;
-    var dirs: std.ArrayList([]const u8) = .empty;
-    try dirs.append(alloc, try alloc.dupe(u8, root));
+fn stripLeadingDotSlash(raw: []const u8) []const u8 {
+    var s = raw;
+    while (std.mem.startsWith(u8, s, "./")) {
+        s = s[2..];
+    }
+    return s;
+}
 
-    while (dirs.items.len > 0 and files.items.len < max_files) {
-        const cur_dir = dirs.pop().?;
-        var d = base_dir.openDir(io, cur_dir, .{ .iterate = true }) catch continue;
-        defer d.close(io);
+fn matchGlobNoBraces(alloc: std.mem.Allocator, raw_pattern: []const u8, rel_path: []const u8) bool {
+    const pat = stripLeadingDotSlash(raw_pattern);
+    const path = stripLeadingDotSlash(rel_path);
+    if (pat.len == 0) return false;
 
-        var it = d.iterate();
-        while (it.next(io) catch null) |entry| {
-            if (files.items.len >= max_files) break;
-            if (entry.kind == .directory) {
-                if (shouldSkipDir(entry.name)) continue;
-                const sub = if (std.mem.eql(u8, cur_dir, "."))
-                    try alloc.dupe(u8, entry.name)
-                else
-                    try std.fs.path.join(alloc, &.{ cur_dir, entry.name });
-                try dirs.append(alloc, sub);
-            } else if (entry.kind == .file) {
-                const full = if (std.mem.eql(u8, cur_dir, "."))
-                    try alloc.dupe(u8, entry.name)
-                else
-                    try std.fs.path.join(alloc, &.{ cur_dir, entry.name });
-                try files.append(alloc, full);
+    if (std.mem.indexOfScalar(u8, pat, '/') == null) {
+        const base = std.fs.path.basename(path);
+        return matchGlobSegment(pat, base);
+    }
+
+    const trimmed_pat = if (pat.len > 1 and pat[0] == '/') pat[1..] else pat;
+    var pat_segs: std.ArrayList([]const u8) = .empty;
+    defer pat_segs.deinit(alloc);
+    var pit = std.mem.splitScalar(u8, trimmed_pat, '/');
+    while (pit.next()) |s| {
+        if (s.len > 0) pat_segs.append(alloc, s) catch return false;
+    }
+
+    var path_segs: std.ArrayList([]const u8) = .empty;
+    defer path_segs.deinit(alloc);
+    var tit = std.mem.splitScalar(u8, path, '/');
+    while (tit.next()) |s| {
+        if (s.len > 0) path_segs.append(alloc, s) catch return false;
+    }
+
+    // Trailing `/**` must match at least one segment beneath the prefix directory.
+    if (pat_segs.items.len >= 2 and std.mem.eql(u8, pat_segs.items[pat_segs.items.len - 1], "**")) {
+        if (path_segs.items.len < pat_segs.items.len) return false;
+    }
+    return matchGlobSegments(pat_segs.items, path_segs.items);
+}
+
+fn matchGlobPath(alloc: std.mem.Allocator, pattern: []const u8, rel_path: []const u8) bool {
+    return matchGlobBraced(alloc, pattern, rel_path, 0);
+}
+
+fn matchGlobBraced(alloc: std.mem.Allocator, pattern: []const u8, rel_path: []const u8, depth: usize) bool {
+    if (depth >= 8) return matchGlobNoBraces(alloc, pattern, rel_path);
+
+    var open_idx: ?usize = null;
+    var brace_depth: usize = 0;
+    var close_idx: ?usize = null;
+    var i: usize = 0;
+    while (i < pattern.len) : (i += 1) {
+        if (pattern[i] == '\\' and i + 1 < pattern.len) {
+            i += 1;
+            continue;
+        }
+        if (pattern[i] == '{') {
+            if (brace_depth == 0) open_idx = i;
+            brace_depth += 1;
+        } else if (pattern[i] == '}' and brace_depth > 0) {
+            brace_depth -= 1;
+            if (brace_depth == 0) {
+                close_idx = i;
+                break;
             }
         }
     }
-    return files.items;
+
+    const oi = open_idx orelse return matchGlobNoBraces(alloc, pattern, rel_path);
+    const ci = close_idx orelse return matchGlobNoBraces(alloc, pattern, rel_path);
+
+    const prefix = pattern[0..oi];
+    const body = pattern[oi + 1 .. ci];
+    const suffix = pattern[ci + 1 ..];
+
+    var start: usize = 0;
+    var sub_depth: usize = 0;
+    var j: usize = 0;
+    while (j <= body.len) : (j += 1) {
+        const at_sep = if (j == body.len) true else blk: {
+            if (body[j] == '\\' and j + 1 < body.len) {
+                j += 1;
+                break :blk false;
+            }
+            if (body[j] == '{') {
+                sub_depth += 1;
+            } else if (body[j] == '}' and sub_depth > 0) {
+                sub_depth -= 1;
+            } else if (body[j] == ',' and sub_depth == 0) {
+                break :blk true;
+            }
+            break :blk false;
+        };
+        if (at_sep) {
+            const alt = body[start..j];
+            const expanded = alloc.print("{s}{s}{s}", .{ prefix, alt, suffix }) catch return false;
+            defer alloc.free(expanded);
+            if (matchGlobBraced(alloc, expanded, rel_path, depth + 1)) return true;
+            start = j + 1;
+        }
+    }
+    return false;
+}
+
+const IgnoreRule = struct {
+    /// Directory prefix relative to walk root (`""` for walk root or ancestor rules).
+    scope_prefix: []const u8,
+    pattern: []const u8,
+    negated: bool,
+    dir_only: bool,
+    anchored: bool,
+};
+
+fn trimIgnoreLine(raw_line: []const u8) []const u8 {
+    var s = std.mem.trimEnd(u8, raw_line, "\r");
+    while (s.len > 0 and (s[s.len - 1] == ' ' or s[s.len - 1] == '\t')) {
+        if (s.len >= 2 and s[s.len - 2] == '\\') break;
+        s = s[0 .. s.len - 1];
+    }
+    return s;
+}
+
+fn parseIgnoreFileInto(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    dir: std.Io.Dir,
+    file_name: []const u8,
+    scope_prefix: []const u8,
+    out_rules: *std.ArrayList(IgnoreRule),
+) void {
+    const data = dir.readFileAlloc(io, file_name, alloc, .limited(512 * 1024)) catch return;
+    var it = std.mem.splitScalar(u8, data, '\n');
+    while (it.next()) |raw| {
+        const line = trimIgnoreLine(raw);
+        if (line.len == 0) continue;
+        if (line[0] == '#') continue;
+
+        var pat = line;
+        var negated = false;
+        if (pat[0] == '!') {
+            negated = true;
+            pat = pat[1..];
+        }
+        if (pat.len == 0) continue;
+
+        var dir_only = false;
+        if (pat[pat.len - 1] == '/') {
+            dir_only = true;
+            pat = std.mem.trimEnd(u8, pat, "/");
+        }
+        if (pat.len == 0) continue;
+
+        var anchored = false;
+        if (pat[0] == '/') {
+            anchored = true;
+            pat = pat[1..];
+        } else if (std.mem.indexOfScalar(u8, pat, '/') != null) {
+            anchored = true;
+        }
+        if (pat.len == 0) continue;
+
+        out_rules.append(alloc, .{
+            .scope_prefix = scope_prefix,
+            .pattern = pat,
+            .negated = negated,
+            .dir_only = dir_only,
+            .anchored = anchored,
+        }) catch return;
+    }
+}
+
+fn isIgnoredByRules(alloc: std.mem.Allocator, rules: []const IgnoreRule, rel_path: []const u8, name: []const u8, is_dir: bool) bool {
+    var ignored = false;
+    for (rules) |rule| {
+        if (rule.dir_only and !is_dir) continue;
+        const sub_rel: []const u8 = if (rule.scope_prefix.len == 0)
+            rel_path
+        else if (std.mem.startsWith(u8, rel_path, rule.scope_prefix) and
+            rel_path.len > rule.scope_prefix.len and
+            rel_path[rule.scope_prefix.len] == '/')
+            rel_path[rule.scope_prefix.len + 1 ..]
+        else
+            continue;
+
+        const matched = if (rule.anchored) blk: {
+            if (std.mem.indexOfScalar(u8, rule.pattern, '/') == null) {
+                break :blk matchGlobSegment(rule.pattern, sub_rel);
+            }
+            break :blk matchGlobPath(alloc, rule.pattern, sub_rel);
+        } else matchGlobSegment(rule.pattern, name);
+
+        if (matched) ignored = !rule.negated;
+    }
+    return ignored;
+}
+
+fn loadAncestorIgnoreRules(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    root_abs: []const u8,
+    out_rules: *std.ArrayList(IgnoreRule),
+) void {
+    var ancestors: std.ArrayList([]const u8) = .empty;
+    defer ancestors.deinit(alloc);
+
+    var cur: []const u8 = root_abs;
+    while (true) {
+        const parent = std.fs.path.dirname(cur) orelse break;
+        if (std.mem.eql(u8, parent, cur)) break;
+        ancestors.append(alloc, parent) catch break;
+        var pdir = std.Io.Dir.openDirAbsolute(io, parent, .{}) catch break;
+        const has_git = blk: {
+            pdir.access(io, ".git", .{}) catch break :blk false;
+            break :blk true;
+        };
+        pdir.close(io);
+        if (has_git) break;
+        cur = parent;
+    }
+
+    var idx = ancestors.items.len;
+    while (idx > 0) {
+        idx -= 1;
+        var d = std.Io.Dir.openDirAbsolute(io, ancestors.items[idx], .{}) catch continue;
+        defer d.close(io);
+        parseIgnoreFileInto(io, alloc, d, ".gitignore", "", out_rules);
+        parseIgnoreFileInto(io, alloc, d, ".ignore", "", out_rules);
+    }
+}
+
+const WalkDirFrame = struct {
+    rel_prefix: []const u8,
+    rule_base_len: usize,
+};
+
+fn walkStreamingFiles(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    root_open_path: []const u8,
+    ctx: anytype,
+    comptime onFile: fn (ctx: @TypeOf(ctx), root_dir: std.Io.Dir, rel_path: []const u8) anyerror!bool,
+) !void {
+    var root_dir = try std.Io.Dir.cwd().openDir(io, root_open_path, .{ .iterate = true });
+    defer root_dir.close(io);
+
+    var visited_dirs: std.StringHashMapUnmanaged(void) = .empty;
+    defer visited_dirs.deinit(alloc);
+
+    var rules: std.ArrayList(IgnoreRule) = .empty;
+    defer rules.deinit(alloc);
+
+    if (std.Io.Dir.cwd().realPathFileAlloc(io, root_open_path, alloc)) |root_real_z| {
+        const root_real = try alloc.dupe(u8, root_real_z);
+        alloc.free(root_real_z);
+        try visited_dirs.put(alloc, root_real, {});
+        loadAncestorIgnoreRules(io, alloc, root_real, &rules);
+    } else |_| {}
+
+    var stack: std.ArrayList(WalkDirFrame) = .empty;
+    defer stack.deinit(alloc);
+    try stack.append(alloc, .{ .rel_prefix = "", .rule_base_len = rules.items.len });
+
+    const ChildEntry = struct {
+        name: []const u8,
+        kind: std.Io.File.Kind,
+    };
+
+    while (stack.items.len > 0) {
+        const frame = stack.pop().?;
+        rules.items.len = frame.rule_base_len;
+
+        var d = if (frame.rel_prefix.len == 0)
+            root_dir
+        else
+            root_dir.openDir(io, frame.rel_prefix, .{ .iterate = true }) catch continue;
+        defer if (frame.rel_prefix.len != 0) d.close(io);
+
+        parseIgnoreFileInto(io, alloc, d, ".gitignore", frame.rel_prefix, &rules);
+        parseIgnoreFileInto(io, alloc, d, ".ignore", frame.rel_prefix, &rules);
+        const child_rule_len = rules.items.len;
+
+        var children: std.ArrayList(ChildEntry) = .empty;
+        var it = d.iterate();
+        while (it.next(io) catch null) |entry| {
+            try children.append(alloc, .{
+                .name = try alloc.dupe(u8, entry.name),
+                .kind = entry.kind,
+            });
+        }
+        std.mem.sort(ChildEntry, children.items, {}, struct {
+            fn lt(_: void, a: ChildEntry, b: ChildEntry) bool {
+                return std.mem.order(u8, a.name, b.name) == .lt;
+            }
+        }.lt);
+
+        var subdirs: std.ArrayList([]const u8) = .empty;
+        for (children.items) |entry| {
+            var kind = entry.kind;
+            var is_symlink_dir = false;
+            if (kind == .sym_link) {
+                const st = d.statFile(io, entry.name, .{ .follow_symlinks = true }) catch continue;
+                kind = st.kind;
+                if (kind == .directory) is_symlink_dir = true;
+            }
+
+            const rel_path = if (frame.rel_prefix.len == 0)
+                entry.name
+            else
+                try alloc.print("{s}/{s}", .{ frame.rel_prefix, entry.name });
+
+            if (kind == .directory) {
+                if (shouldSkipWalkDir(entry.name)) continue;
+                if (isIgnoredByRules(alloc, rules.items, rel_path, entry.name, true)) continue;
+                if (is_symlink_dir) {
+                    const real_sub_z = d.realPathFileAlloc(io, entry.name, alloc) catch continue;
+                    const real_sub = try alloc.dupe(u8, real_sub_z);
+                    alloc.free(real_sub_z);
+                    if (visited_dirs.contains(real_sub)) continue;
+                    try visited_dirs.put(alloc, real_sub, {});
+                }
+                try subdirs.append(alloc, rel_path);
+            } else if (kind == .file) {
+                if (std.mem.eql(u8, entry.name, ".gitignore") or std.mem.eql(u8, entry.name, ".ignore")) {
+                    // Still allow explicit searches for ignore files if not ignored by rules
+                }
+                if (isIgnoredByRules(alloc, rules.items, rel_path, entry.name, false)) continue;
+                const keep_going = try onFile(ctx, root_dir, rel_path);
+                if (!keep_going) return;
+            }
+        }
+
+        // Push subdirectories in reverse order so DFS pops them alphabetically.
+        var si = subdirs.items.len;
+        while (si > 0) {
+            si -= 1;
+            try stack.append(alloc, .{ .rel_prefix = subdirs.items[si], .rule_base_len = child_rule_len });
+        }
+    }
 }
 
 fn executeFind(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
@@ -2327,38 +3636,700 @@ fn executeFind(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
 
     const pattern = getOptStr(obj, "pattern") orelse
         return makeError(self.l2, slot, call, "[MALFORMED_TOOL_CALL tool=\"find\"] Missing 'pattern'.", .{});
+    if (pattern.len == 0)
+        return makeError(self.l2, slot, call, "[MALFORMED_TOOL_CALL tool=\"find\"] Empty 'pattern'.", .{});
     const root = getOptStr(obj, "path") orelse ".";
-    const max_res: usize = if (getOptInt(obj, "max_results")) |v| @intCast(@max(1, @min(1000, v))) else 200;
+    const raw_limit = getOptInt(obj, "limit") orelse getOptInt(obj, "max_results");
+    const max_res: usize = if (raw_limit) |v| @intCast(@max(1, @min(5000, v))) else 1000;
 
     const ws_root = workspaceRootForCallAlloc(self, call) catch |err| {
         return makeError(self.l2, slot, call, "[FIND_ERROR path=\"{s}\"] {s}", .{ root, @errorName(err) });
     };
-    const base: WorkspaceBaseDir = if (std.fs.path.isAbsolute(root))
-        .{ .dir = std.Io.Dir.cwd(), .close_needed = false }
-    else
-        openWorkspaceBaseDir(self.io, ws_root) catch |err| {
-            return makeError(self.l2, slot, call, "[FIND_ERROR path=\"{s}\"] {s}", .{ root, @errorName(err) });
-        };
-    defer if (base.close_needed) base.dir.close(self.io);
+    const root_open = try resolveToolPathAlloc(self.l2, ws_root, root);
+    const root_st = std.Io.Dir.cwd().statFile(self.io, root_open, .{}) catch |err| {
+        return makeError(self.l2, slot, call, "[FIND_ERROR path=\"{s}\"] Path not found: {s}", .{ root, @errorName(err) });
+    };
+    if (root_st.kind != .directory) {
+        return makeError(self.l2, slot, call, "[FIND_ERROR path=\"{s}\"] Not a directory.", .{root});
+    }
 
-    const candidates = try collectFilesInDir(self.io, self.l2, base.dir, root, 4096);
+    const FindCtx = struct {
+        alloc: std.mem.Allocator,
+        pattern: []const u8,
+        matches: std.ArrayList([]const u8) = .empty,
+        collect_cap: usize = 100_000,
+
+        fn onFile(c: *@This(), _: std.Io.Dir, rel_path: []const u8) !bool {
+            if (matchGlobPath(c.alloc, c.pattern, rel_path)) {
+                if (c.matches.items.len >= c.collect_cap) return false;
+                try c.matches.append(c.alloc, rel_path);
+            }
+            return true;
+        }
+    };
+
+    var fctx: FindCtx = .{ .alloc = self.l2, .pattern = pattern };
+    walkStreamingFiles(self.io, self.l2, root_open, &fctx, FindCtx.onFile) catch |err| {
+        return makeError(self.l2, slot, call, "[FIND_ERROR path=\"{s}\"] {s}", .{ root, @errorName(err) });
+    };
+
+    if (fctx.matches.items.len == 0) {
+        return makeOk(self.l2, slot, call, "(no matches)\n");
+    }
+
+    std.mem.sort([]const u8, fctx.matches.items, {}, struct {
+        fn lt(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.lt);
+
     var out: std.Io.Writer.Allocating = .init(self.l2);
     var count: usize = 0;
-    var truncated = false;
+    var limit_reached = false;
+    var bytes_truncated = false;
+    const max_bytes: usize = 50 * 1024;
 
-    for (candidates) |path| {
-        if (matchPathOrBasename(pattern, path)) {
-            if (count >= max_res) {
-                truncated = true;
-                break;
+    for (fctx.matches.items) |mpath| {
+        if (count >= max_res) {
+            limit_reached = true;
+            break;
+        }
+        if (out.written().len > 0 and out.written().len + mpath.len + 1 > max_bytes) {
+            bytes_truncated = true;
+            break;
+        }
+        try out.writer.writeAll(mpath);
+        try out.writer.writeByte('\n');
+        count += 1;
+    }
+
+    if (limit_reached) {
+        try out.writer.print("[Truncated at {d} results; narrow 'path' or 'pattern']\n", .{max_res});
+    } else if (bytes_truncated) {
+        try out.writer.print("[Truncated at 50KB limit ({d} of {d} matches shown); narrow 'path' or 'pattern']\n", .{ count, fctx.matches.items.len });
+    }
+    return makeOk(self.l2, slot, call, try out.toOwnedSlice());
+}
+
+// ── Pure-Zig SIMD Literal Fast Path & Bounded Thompson NFA Regex Engine ──
+
+const GrepOutputMode = enum { content, files_with_matches, count };
+
+fn asciiLowerByte(b: u8) u8 {
+    return if (b >= 'A' and b <= 'Z') b + 32 else b;
+}
+
+fn containsLiteralFast(haystack: []const u8, needle: []const u8, ignore_case: bool) bool {
+    if (needle.len == 0) return true;
+    if (haystack.len < needle.len) return false;
+    if (!ignore_case) return std.mem.indexOf(u8, haystack, needle) != null;
+
+    const first = asciiLowerByte(needle[0]);
+    const is_alpha = first >= 'a' and first <= 'z';
+    const limit = haystack.len - needle.len + 1;
+
+    if (is_alpha) {
+        const vec_len = 16;
+        const Vec = @Vector(vec_len, u8);
+        const mask_vec: Vec = @splat(0x20);
+        const target_vec: Vec = @splat(first);
+        var i: usize = 0;
+        while (i + vec_len <= limit) : (i += vec_len) {
+            const chunk: Vec = haystack[i..][0..vec_len].*;
+            const lowered = chunk | mask_vec;
+            const eq = lowered == target_vec;
+            var mask: u16 = @bitCast(eq);
+            while (mask != 0) {
+                const k: usize = @ctz(mask);
+                mask &= mask - 1;
+                if (std.ascii.eqlIgnoreCase(haystack[i + k ..][0..needle.len], needle)) {
+                    return true;
+                }
             }
-            try out.writer.print("{s}\n", .{path});
-            count += 1;
+        }
+        while (i < limit) : (i += 1) {
+            if (asciiLowerByte(haystack[i]) == first and std.ascii.eqlIgnoreCase(haystack[i..][0..needle.len], needle)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    var i: usize = 0;
+    while (std.mem.indexOfScalarPos(u8, haystack[0..limit], i, needle[0])) |pos| {
+        if (std.ascii.eqlIgnoreCase(haystack[pos..][0..needle.len], needle)) return true;
+        i = pos + 1;
+    }
+    return false;
+}
+
+fn hasRegexMetachars(pat: []const u8) bool {
+    for (pat) |c| {
+        switch (c) {
+            '^', '$', '.', '*', '+', '?', '[', ']', '(', ')', '|', '{', '}', '\\' => return true,
+            else => {},
         }
     }
-    if (count == 0) try out.writer.writeAll("(no matches)\n");
-    if (truncated) try out.writer.print("[Truncated at {d} matches; narrow 'path' or 'pattern']\n", .{max_res});
-    return makeOk(self.l2, slot, call, try out.toOwnedSlice());
+    return false;
+}
+
+const RegexNfa = struct {
+    const max_states: usize = 2048;
+    const State = union(enum) {
+        match,
+        split: struct { a: u16, b: u16 },
+        char: struct { byte: u8, next: u16 },
+        any: u16,
+        class: struct { bits: [4]u64, next: u16 },
+        anchor_start: u16,
+        anchor_end: u16,
+        word_boundary: struct { negated: bool, next: u16 },
+    };
+
+    states: []State,
+    start: u16,
+    ignore_case: bool,
+    anchored_start: bool,
+
+    const Frag = struct {
+        start: u16,
+        outs: std.ArrayList(u16),
+    };
+
+    const Compiler = struct {
+        alloc: std.mem.Allocator,
+        pat: []const u8,
+        pos: usize = 0,
+        ignore_case: bool,
+        states: std.ArrayList(State) = .empty,
+        depth: usize = 0,
+
+        fn addState(self: *Compiler, s: State) !u16 {
+            if (self.states.items.len >= max_states) return error.PatternTooComplex;
+            const id: u16 = @intCast(self.states.items.len);
+            try self.states.append(self.alloc, s);
+            return id;
+        }
+
+        fn patchOut(self: *Compiler, state_id: u16, target: u16) void {
+            switch (self.states.items[state_id]) {
+                .split => |*sp| {
+                    if (sp.a == std.math.maxInt(u16)) sp.a = target;
+                    if (sp.b == std.math.maxInt(u16)) sp.b = target;
+                },
+                .char => |*ch| ch.next = target,
+                .any => |*nx| nx.* = target,
+                .class => |*cl| cl.next = target,
+                .anchor_start => |*nx| nx.* = target,
+                .anchor_end => |*nx| nx.* = target,
+                .word_boundary => |*wb| wb.next = target,
+                .match => {},
+            }
+        }
+
+        fn patchList(self: *Compiler, outs: *const std.ArrayList(u16), target: u16) void {
+            for (outs.items) |sid| self.patchOut(sid, target);
+        }
+
+        fn setBit(bits: *[4]u64, b: u8) void {
+            bits[b >> 6] |= (@as(u64, 1) << @as(u6, @intCast(b & 63)));
+        }
+
+        fn setClassByte(bits: *[4]u64, b: u8, ignore_case: bool) void {
+            setBit(bits, b);
+            if (ignore_case) {
+                if (b >= 'a' and b <= 'z') setBit(bits, b - 32);
+                if (b >= 'A' and b <= 'Z') setBit(bits, b + 32);
+            }
+        }
+
+        fn shorthandBits(esc: u8) ?[4]u64 {
+            var bits: [4]u64 = @splat(0);
+            switch (esc) {
+                'd', 'D' => {
+                    for ('0'..'9' + 1) |c| setBit(&bits, @intCast(c));
+                    if (esc == 'D') for (&bits) |*w| {
+                        w.* = ~w.*;
+                    };
+                    return bits;
+                },
+                'w', 'W' => {
+                    for ('0'..'9' + 1) |c| setBit(&bits, @intCast(c));
+                    for ('a'..'z' + 1) |c| setBit(&bits, @intCast(c));
+                    for ('A'..'Z' + 1) |c| setBit(&bits, @intCast(c));
+                    setBit(&bits, '_');
+                    if (esc == 'W') for (&bits) |*w| {
+                        w.* = ~w.*;
+                    };
+                    return bits;
+                },
+                's', 'S' => {
+                    for ([_]u8{ ' ', '\t', '\r', '\n', 0x0b, 0x0c }) |c| setBit(&bits, c);
+                    if (esc == 'S') for (&bits) |*w| {
+                        w.* = ~w.*;
+                    };
+                    return bits;
+                },
+                else => return null,
+            }
+        }
+
+        fn emptyFrag(self: *Compiler) !Frag {
+            const sid = try self.addState(.{ .split = .{ .a = std.math.maxInt(u16), .b = std.math.maxInt(u16) } });
+            var outs: std.ArrayList(u16) = .empty;
+            try outs.append(self.alloc, sid);
+            return .{ .start = sid, .outs = outs };
+        }
+
+        fn cloneFrag(self: *Compiler, src_slice: []const u8) !Frag {
+            var sub: Compiler = .{
+                .alloc = self.alloc,
+                .pat = src_slice,
+                .ignore_case = self.ignore_case,
+                .states = self.states,
+                .depth = self.depth + 1,
+            };
+            const f = try sub.parseAlt();
+            self.states = sub.states;
+            return f;
+        }
+
+        fn parseAlt(self: *Compiler) anyerror!Frag {
+            if (self.depth > 32) return error.PatternTooComplex;
+            self.depth += 1;
+            defer self.depth -= 1;
+
+            var lhs = try self.parseConcat();
+            while (self.pos < self.pat.len and self.pat[self.pos] == '|') {
+                self.pos += 1;
+                var rhs = try self.parseConcat();
+                const sid = try self.addState(.{ .split = .{ .a = lhs.start, .b = rhs.start } });
+                try lhs.outs.appendSlice(self.alloc, rhs.outs.items);
+                rhs.outs.deinit(self.alloc);
+                lhs.start = sid;
+            }
+            return lhs;
+        }
+
+        fn parseConcat(self: *Compiler) anyerror!Frag {
+            var acc: ?Frag = null;
+            while (self.pos < self.pat.len) {
+                const c = self.pat[self.pos];
+                if (c == '|' or c == ')') break;
+                const next = try self.parseQuantified();
+                if (acc) |*prev| {
+                    self.patchList(&prev.outs, next.start);
+                    prev.outs.deinit(self.alloc);
+                    prev.outs = next.outs;
+                } else {
+                    acc = next;
+                }
+            }
+            return acc orelse self.emptyFrag();
+        }
+
+        fn parseRepeatBounds(self: *Compiler) !?struct { min: usize, max: ?usize } {
+            if (self.pos >= self.pat.len or self.pat[self.pos] != '{') return null;
+            const save = self.pos;
+            var p = self.pos + 1;
+            const min_start = p;
+            while (p < self.pat.len and self.pat[p] >= '0' and self.pat[p] <= '9') : (p += 1) {}
+            if (p == min_start) {
+                self.pos = save;
+                return null;
+            }
+            const min_val = std.fmt.parseInt(usize, self.pat[min_start..p], 10) catch return error.InvalidRegex;
+            var max_val: ?usize = min_val;
+            if (p < self.pat.len and self.pat[p] == ',') {
+                p += 1;
+                const max_start = p;
+                while (p < self.pat.len and self.pat[p] >= '0' and self.pat[p] <= '9') : (p += 1) {}
+                if (p == max_start) {
+                    max_val = null;
+                } else {
+                    max_val = std.fmt.parseInt(usize, self.pat[max_start..p], 10) catch return error.InvalidRegex;
+                    if (max_val.? < min_val) return error.InvalidRegex;
+                }
+            }
+            if (p >= self.pat.len or self.pat[p] != '}') return error.InvalidRegex;
+            if (min_val > 64 or (max_val != null and max_val.? > 64)) return error.PatternTooComplex;
+            self.pos = p + 1;
+            return .{ .min = min_val, .max = max_val };
+        }
+
+        fn parseQuantified(self: *Compiler) anyerror!Frag {
+            const atom_start_pos = self.pos;
+            var frag = try self.parseAtom();
+            const atom_slice = self.pat[atom_start_pos..self.pos];
+
+            if (self.pos < self.pat.len) {
+                const q = self.pat[self.pos];
+                if (q == '*' or q == '+' or q == '?') {
+                    self.pos += 1;
+                    if (self.pos < self.pat.len and self.pat[self.pos] == '?') self.pos += 1;
+                    if (self.pos < self.pat.len and (self.pat[self.pos] == '*' or self.pat[self.pos] == '+' or self.pat[self.pos] == '?')) {
+                        return error.InvalidRegex;
+                    }
+                    switch (q) {
+                        '?' => {
+                            const sid = try self.addState(.{ .split = .{ .a = frag.start, .b = std.math.maxInt(u16) } });
+                            try frag.outs.append(self.alloc, sid);
+                            frag.start = sid;
+                            return frag;
+                        },
+                        '*' => {
+                            const sid = try self.addState(.{ .split = .{ .a = frag.start, .b = std.math.maxInt(u16) } });
+                            self.patchList(&frag.outs, sid);
+                            frag.outs.clearRetainingCapacity();
+                            try frag.outs.append(self.alloc, sid);
+                            frag.start = sid;
+                            return frag;
+                        },
+                        '+' => {
+                            const sid = try self.addState(.{ .split = .{ .a = frag.start, .b = std.math.maxInt(u16) } });
+                            self.patchList(&frag.outs, sid);
+                            frag.outs.clearRetainingCapacity();
+                            try frag.outs.append(self.alloc, sid);
+                            return frag;
+                        },
+                        else => unreachable,
+                    }
+                } else if (try self.parseRepeatBounds()) |bounds| {
+                    if (self.pos < self.pat.len and self.pat[self.pos] == '?') self.pos += 1;
+                    if (bounds.min == 0 and bounds.max != null and bounds.max.? == 0) {
+                        frag.outs.deinit(self.alloc);
+                        return self.emptyFrag();
+                    }
+                    var acc: ?Frag = null;
+                    if (bounds.min > 0) {
+                        acc = frag;
+                        for (1..bounds.min) |_| {
+                            const rep = try self.cloneFrag(atom_slice);
+                            self.patchList(&acc.?.outs, rep.start);
+                            acc.?.outs.deinit(self.alloc);
+                            acc.?.outs = rep.outs;
+                        }
+                    } else {
+                        frag.outs.deinit(self.alloc);
+                    }
+                    if (bounds.max) |mx| {
+                        for (bounds.min..mx) |_| {
+                            var opt_f = try self.cloneFrag(atom_slice);
+                            const sid = try self.addState(.{ .split = .{ .a = opt_f.start, .b = std.math.maxInt(u16) } });
+                            try opt_f.outs.append(self.alloc, sid);
+                            opt_f.start = sid;
+                            if (acc) |*prev| {
+                                self.patchList(&prev.outs, opt_f.start);
+                                prev.outs.deinit(self.alloc);
+                                prev.outs = opt_f.outs;
+                            } else {
+                                acc = opt_f;
+                            }
+                        }
+                    } else {
+                        var star_f = try self.cloneFrag(atom_slice);
+                        const sid = try self.addState(.{ .split = .{ .a = star_f.start, .b = std.math.maxInt(u16) } });
+                        self.patchList(&star_f.outs, sid);
+                        star_f.outs.clearRetainingCapacity();
+                        try star_f.outs.append(self.alloc, sid);
+                        star_f.start = sid;
+                        if (acc) |*prev| {
+                            self.patchList(&prev.outs, star_f.start);
+                            prev.outs.deinit(self.alloc);
+                            prev.outs = star_f.outs;
+                        } else {
+                            acc = star_f;
+                        }
+                    }
+                    return acc orelse self.emptyFrag();
+                }
+            }
+            return frag;
+        }
+
+        fn parseCharClass(self: *Compiler) !Frag {
+            self.pos += 1; // skip '['
+            var bits: [4]u64 = @splat(0);
+            var negated = false;
+            if (self.pos < self.pat.len and self.pat[self.pos] == '^') {
+                negated = true;
+                self.pos += 1;
+            }
+            var first = true;
+            while (self.pos < self.pat.len) {
+                if (self.pat[self.pos] == ']' and !first) {
+                    self.pos += 1;
+                    if (negated) {
+                        for (&bits) |*w| w.* = ~w.*;
+                        bits[0] &= ~(@as(u64, 1) << '\n');
+                    }
+                    const sid = try self.addState(.{ .class = .{ .bits = bits, .next = std.math.maxInt(u16) } });
+                    var outs: std.ArrayList(u16) = .empty;
+                    try outs.append(self.alloc, sid);
+                    return .{ .start = sid, .outs = outs };
+                }
+                first = false;
+                if (self.pat[self.pos] == '\\') {
+                    self.pos += 1;
+                    if (self.pos >= self.pat.len) return error.InvalidRegex;
+                    const esc = self.pat[self.pos];
+                    self.pos += 1;
+                    if (shorthandBits(esc)) |sbits| {
+                        for (&bits, sbits) |*dst, src| dst.* |= src;
+                        continue;
+                    }
+                    const lit: u8 = switch (esc) {
+                        't' => '\t',
+                        'n' => '\n',
+                        'r' => '\r',
+                        else => esc,
+                    };
+                    setClassByte(&bits, lit, self.ignore_case);
+                    continue;
+                }
+                const c1 = self.pat[self.pos];
+                self.pos += 1;
+                if (self.pos + 1 < self.pat.len and self.pat[self.pos] == '-' and self.pat[self.pos + 1] != ']') {
+                    self.pos += 1; // skip '-'
+                    var c2 = self.pat[self.pos];
+                    if (c2 == '\\') {
+                        self.pos += 1;
+                        if (self.pos >= self.pat.len) return error.InvalidRegex;
+                        c2 = switch (self.pat[self.pos]) {
+                            't' => '\t',
+                            'n' => '\n',
+                            'r' => '\r',
+                            else => self.pat[self.pos],
+                        };
+                    }
+                    self.pos += 1;
+                    if (c1 > c2) return error.InvalidRegex;
+                    var ch: usize = c1;
+                    while (ch <= c2) : (ch += 1) {
+                        setClassByte(&bits, @intCast(ch), self.ignore_case);
+                    }
+                } else {
+                    setClassByte(&bits, c1, self.ignore_case);
+                }
+            }
+            return error.InvalidRegex;
+        }
+
+        fn parseAtom(self: *Compiler) anyerror!Frag {
+            if (self.pos >= self.pat.len) return error.InvalidRegex;
+            const c = self.pat[self.pos];
+            switch (c) {
+                '*', '+', '?', '{' => return error.InvalidRegex,
+                '^' => {
+                    self.pos += 1;
+                    const sid = try self.addState(.{ .anchor_start = std.math.maxInt(u16) });
+                    var outs: std.ArrayList(u16) = .empty;
+                    try outs.append(self.alloc, sid);
+                    return .{ .start = sid, .outs = outs };
+                },
+                '$' => {
+                    self.pos += 1;
+                    const sid = try self.addState(.{ .anchor_end = std.math.maxInt(u16) });
+                    var outs: std.ArrayList(u16) = .empty;
+                    try outs.append(self.alloc, sid);
+                    return .{ .start = sid, .outs = outs };
+                },
+                '.' => {
+                    self.pos += 1;
+                    const sid = try self.addState(.{ .any = std.math.maxInt(u16) });
+                    var outs: std.ArrayList(u16) = .empty;
+                    try outs.append(self.alloc, sid);
+                    return .{ .start = sid, .outs = outs };
+                },
+                '(' => {
+                    self.pos += 1;
+                    if (self.pos + 1 < self.pat.len and self.pat[self.pos] == '?' and self.pat[self.pos + 1] == ':') {
+                        self.pos += 2;
+                    }
+                    const inner = try self.parseAlt();
+                    if (self.pos >= self.pat.len or self.pat[self.pos] != ')') return error.InvalidRegex;
+                    self.pos += 1;
+                    return inner;
+                },
+                '[' => return self.parseCharClass(),
+                '\\' => {
+                    self.pos += 1;
+                    if (self.pos >= self.pat.len) return error.InvalidRegex;
+                    const esc = self.pat[self.pos];
+                    self.pos += 1;
+                    if (esc == 'b' or esc == 'B') {
+                        const sid = try self.addState(.{ .word_boundary = .{ .negated = esc == 'B', .next = std.math.maxInt(u16) } });
+                        var outs: std.ArrayList(u16) = .empty;
+                        try outs.append(self.alloc, sid);
+                        return .{ .start = sid, .outs = outs };
+                    }
+                    if (shorthandBits(esc)) |sbits| {
+                        const sid = try self.addState(.{ .class = .{ .bits = sbits, .next = std.math.maxInt(u16) } });
+                        var outs: std.ArrayList(u16) = .empty;
+                        try outs.append(self.alloc, sid);
+                        return .{ .start = sid, .outs = outs };
+                    }
+                    const lit: u8 = switch (esc) {
+                        't' => '\t',
+                        'n' => '\n',
+                        'r' => '\r',
+                        else => esc,
+                    };
+                    const sid = try self.addState(.{ .char = .{ .byte = if (self.ignore_case) asciiLowerByte(lit) else lit, .next = std.math.maxInt(u16) } });
+                    var outs: std.ArrayList(u16) = .empty;
+                    try outs.append(self.alloc, sid);
+                    return .{ .start = sid, .outs = outs };
+                },
+                else => {
+                    self.pos += 1;
+                    const sid = try self.addState(.{ .char = .{ .byte = if (self.ignore_case) asciiLowerByte(c) else c, .next = std.math.maxInt(u16) } });
+                    var outs: std.ArrayList(u16) = .empty;
+                    try outs.append(self.alloc, sid);
+                    return .{ .start = sid, .outs = outs };
+                },
+            }
+        }
+    };
+
+    fn compile(alloc: std.mem.Allocator, pat: []const u8, ignore_case: bool) !RegexNfa {
+        var comp: Compiler = .{ .alloc = alloc, .pat = pat, .ignore_case = ignore_case };
+        var frag = try comp.parseAlt();
+        if (comp.pos != pat.len) {
+            frag.outs.deinit(alloc);
+            return error.InvalidRegex;
+        }
+        const m_id = try comp.addState(.match);
+        comp.patchList(&frag.outs, m_id);
+        frag.outs.deinit(alloc);
+        return .{
+            .states = try comp.states.toOwnedSlice(alloc),
+            .start = frag.start,
+            .ignore_case = ignore_case,
+            .anchored_start = pat.len > 0 and pat[0] == '^' and std.mem.indexOfScalar(u8, pat, '|') == null,
+        };
+    }
+
+    const Scratch = struct {
+        curr: std.ArrayList(u16) = .empty,
+        next: std.ArrayList(u16) = .empty,
+        visited: []u32,
+        gen: u32 = 1,
+
+        fn init(alloc: std.mem.Allocator, num_states: usize) !Scratch {
+            const v = try alloc.alloc(u32, num_states);
+            @memset(v, 0);
+            return .{ .visited = v };
+        }
+    };
+
+    fn isWordByte(b: u8) bool {
+        return (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or (b >= '0' and b <= '9') or b == '_';
+    }
+
+    fn addStateEps(
+        self: *const RegexNfa,
+        alloc: std.mem.Allocator,
+        sid: u16,
+        pos: usize,
+        line: []const u8,
+        list: *std.ArrayList(u16),
+        scratch: *Scratch,
+        matched: *bool,
+    ) !void {
+        if (scratch.visited[sid] == scratch.gen) return;
+        scratch.visited[sid] = scratch.gen;
+        switch (self.states[sid]) {
+            .match => matched.* = true,
+            .split => |sp| {
+                try self.addStateEps(alloc, sp.a, pos, line, list, scratch, matched);
+                try self.addStateEps(alloc, sp.b, pos, line, list, scratch, matched);
+            },
+            .anchor_start => |nx| {
+                if (pos == 0) try self.addStateEps(alloc, nx, pos, line, list, scratch, matched);
+            },
+            .anchor_end => |nx| {
+                if (pos == line.len) try self.addStateEps(alloc, nx, pos, line, list, scratch, matched);
+            },
+            .word_boundary => |wb| {
+                const prev_w = if (pos > 0) isWordByte(line[pos - 1]) else false;
+                const curr_w = if (pos < line.len) isWordByte(line[pos]) else false;
+                const at_boundary = (prev_w != curr_w);
+                if (at_boundary != wb.negated) {
+                    try self.addStateEps(alloc, wb.next, pos, line, list, scratch, matched);
+                }
+            },
+            .char, .any, .class => try list.append(alloc, sid),
+        }
+    }
+
+    fn matches(self: *const RegexNfa, alloc: std.mem.Allocator, line: []const u8, scratch: *Scratch) !bool {
+        scratch.curr.clearRetainingCapacity();
+        scratch.gen +%= 1;
+        if (scratch.gen == 0) {
+            @memset(scratch.visited, 0);
+            scratch.gen = 1;
+        }
+        var matched = false;
+        try self.addStateEps(alloc, self.start, 0, line, &scratch.curr, scratch, &matched);
+        if (matched) return true;
+
+        for (line, 0..) |b, pos| {
+            scratch.next.clearRetainingCapacity();
+            scratch.gen +%= 1;
+            if (scratch.gen == 0) {
+                @memset(scratch.visited, 0);
+                scratch.gen = 1;
+            }
+            const cmp_b = if (self.ignore_case) asciiLowerByte(b) else b;
+            for (scratch.curr.items) |sid| {
+                switch (self.states[sid]) {
+                    .char => |ch| {
+                        if (cmp_b == ch.byte) {
+                            try self.addStateEps(alloc, ch.next, pos + 1, line, &scratch.next, scratch, &matched);
+                        }
+                    },
+                    .any => |nx| {
+                        if (b != '\n') {
+                            try self.addStateEps(alloc, nx, pos + 1, line, &scratch.next, scratch, &matched);
+                        }
+                    },
+                    .class => |cl| {
+                        if ((cl.bits[b >> 6] & (@as(u64, 1) << @as(u6, @intCast(b & 63)))) != 0) {
+                            try self.addStateEps(alloc, cl.next, pos + 1, line, &scratch.next, scratch, &matched);
+                        }
+                    },
+                    else => {},
+                }
+            }
+            if (!self.anchored_start) {
+                try self.addStateEps(alloc, self.start, pos + 1, line, &scratch.next, scratch, &matched);
+            }
+            if (matched) return true;
+            std.mem.swap(std.ArrayList(u16), &scratch.curr, &scratch.next);
+            if (self.anchored_start and scratch.curr.items.len == 0) break;
+        }
+        return false;
+    }
+};
+
+const GrepMatcher = union(enum) {
+    literal: struct { pat: []const u8, ignore_case: bool },
+    regex: struct { nfa: RegexNfa, scratch: RegexNfa.Scratch },
+
+    fn matches(self: *GrepMatcher, alloc: std.mem.Allocator, line: []const u8) !bool {
+        return switch (self.*) {
+            .literal => |l| containsLiteralFast(line, l.pat, l.ignore_case),
+            .regex => |*r| r.nfa.matches(alloc, line, &r.scratch),
+        };
+    }
+};
+
+fn formatGrepDisplayLine(alloc: std.mem.Allocator, line: []const u8, any_truncated: *bool) ![]const u8 {
+    const max_line_bytes: usize = 500;
+    if (line.len <= max_line_bytes) return line;
+    any_truncated.* = true;
+    const prefix = utf8TruncatePrefix(line, max_line_bytes);
+    return alloc.print("{s}... [truncated]", .{prefix});
 }
 
 fn executeGrep(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
@@ -2376,58 +4347,291 @@ fn executeGrep(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
 
     const root = getOptStr(obj, "path") orelse ".";
     const glob_pat = getOptStr(obj, "glob");
-    const max_res: usize = if (getOptInt(obj, "max_results")) |v| @intCast(@max(1, @min(1000, v))) else 200;
+    const ignore_case = getOptBool(obj, "ignore_case") orelse getOptBool(obj, "case_insensitive") orelse false;
+    const is_literal = getOptBool(obj, "literal") orelse false;
+    const context_lines: usize = if (getOptInt(obj, "context")) |v| @intCast(@max(0, @min(20, v))) else 0;
+    const raw_limit = getOptInt(obj, "limit") orelse getOptInt(obj, "max_results");
+    const max_res: usize = if (raw_limit) |v| @intCast(@max(1, @min(1000, v))) else 100;
+
+    const output_mode: GrepOutputMode = blk: {
+        const mode_str = getOptStr(obj, "output_mode") orelse break :blk .content;
+        if (std.mem.eql(u8, mode_str, "content")) break :blk .content;
+        if (std.mem.eql(u8, mode_str, "files_with_matches")) break :blk .files_with_matches;
+        if (std.mem.eql(u8, mode_str, "count")) break :blk .count;
+        return makeError(self.l2, slot, call, "[MALFORMED_TOOL_CALL tool=\"grep\"] Invalid 'output_mode' (expected content|files_with_matches|count).", .{});
+    };
+
+    var matcher: GrepMatcher = if (is_literal or !hasRegexMetachars(pattern))
+        .{ .literal = .{ .pat = pattern, .ignore_case = ignore_case } }
+    else blk: {
+        const nfa = RegexNfa.compile(self.l2, pattern, ignore_case) catch |err| {
+            return makeError(self.l2, slot, call, "[GREP_ERROR pattern=\"{s}\"] Invalid regex ({s}).", .{ pattern, @errorName(err) });
+        };
+        const scratch = try RegexNfa.Scratch.init(self.l2, nfa.states.len);
+        break :blk .{ .regex = .{ .nfa = nfa, .scratch = scratch } };
+    };
 
     const ws_root = workspaceRootForCallAlloc(self, call) catch |err| {
         return makeError(self.l2, slot, call, "[GREP_ERROR path=\"{s}\"] {s}", .{ root, @errorName(err) });
     };
-    const base: WorkspaceBaseDir = if (std.fs.path.isAbsolute(root))
-        .{ .dir = std.Io.Dir.cwd(), .close_needed = false }
-    else
-        openWorkspaceBaseDir(self.io, ws_root) catch |err| {
+    const root_open = try resolveToolPathAlloc(self.l2, ws_root, root);
+    const root_st = std.Io.Dir.cwd().statFile(self.io, root_open, .{}) catch |err| {
+        return makeError(self.l2, slot, call, "[GREP_ERROR path=\"{s}\"] Path not found: {s}", .{ root, @errorName(err) });
+    };
+
+    const GrepState = struct {
+        io: std.Io,
+        alloc: std.mem.Allocator,
+        matcher: *GrepMatcher,
+        glob_pat: ?[]const u8,
+        output_mode: GrepOutputMode,
+        context_lines: usize,
+        max_res: usize,
+        out: std.Io.Writer.Allocating,
+        matches: usize = 0,
+        limit_reached: bool = false,
+        bytes_truncated: bool = false,
+        lines_truncated: bool = false,
+        files_matched: usize = 0,
+
+        const max_output_bytes: usize = 50 * 1024;
+        const max_line_buf: usize = 16 * 1024 * 1024;
+
+        fn pushOutputLine(s: *@This(), text: []const u8) !bool {
+            if (s.out.written().len > 0 and s.out.written().len + text.len > max_output_bytes) {
+                s.bytes_truncated = true;
+                return false;
+            }
+            try s.out.writer.writeAll(text);
+            return true;
+        }
+
+        fn scanFile(s: *@This(), file: std.Io.File, display_path: []const u8) !bool {
+            const PrevLine = struct { no: usize, text: []const u8 };
+            var prev_ring: std.ArrayList(PrevLine) = .empty;
+            var line_buf: std.ArrayList(u8) = .empty;
+            var chunk: [64 * 1024]u8 = undefined;
+
+            var line_no: usize = 1;
+            var total_read: usize = 0;
+            var checked_bin = false;
+            var after_rem: usize = 0;
+            var last_printed_line: usize = 0;
+            var file_matches: usize = 0;
+            var stop_file = false;
+            var hit_file_limit = false;
+
+            const processLine = struct {
+                fn run(
+                    gs: anytype,
+                    disp_path: []const u8,
+                    lno: usize,
+                    raw_line: []const u8,
+                    ring: *std.ArrayList(PrevLine),
+                    after_r: *usize,
+                    last_p: *usize,
+                    f_matches: *usize,
+                    hit_lim: *bool,
+                ) !bool {
+                    const line = std.mem.trimEnd(u8, raw_line, "\r");
+                    const is_match = try gs.matcher.matches(gs.alloc, line);
+
+                    switch (gs.output_mode) {
+                        .files_with_matches => {
+                            if (is_match) {
+                                if (gs.matches >= gs.max_res) {
+                                    gs.limit_reached = true;
+                                    return false;
+                                }
+                                const row = try gs.alloc.print("{s}\n", .{disp_path});
+                                if (!(try gs.pushOutputLine(row))) return false;
+                                gs.matches += 1;
+                                gs.files_matched += 1;
+                                return false;
+                            }
+                            return true;
+                        },
+                        .count => {
+                            if (is_match) f_matches.* += 1;
+                            return true;
+                        },
+                        .content => {
+                            if (is_match) {
+                                if (gs.matches >= gs.max_res) {
+                                    if (after_r.* > 0) {
+                                        const disp = try formatGrepDisplayLine(gs.alloc, line, &gs.lines_truncated);
+                                        const row = try gs.alloc.print("{s}-{d}-{s}\n", .{ disp_path, lno, disp });
+                                        if (!(try gs.pushOutputLine(row))) return false;
+                                        after_r.* -= 1;
+                                        last_p.* = lno;
+                                        gs.limit_reached = true;
+                                        hit_lim.* = true;
+                                        if (after_r.* == 0) return false;
+                                        return true;
+                                    }
+                                    gs.limit_reached = true;
+                                    hit_lim.* = true;
+                                    return false;
+                                }
+                                if (last_p.* > 0 and ring.items.len > 0 and ring.items[0].no > last_p.* + 1) {
+                                    if (!(try gs.pushOutputLine("--\n"))) return false;
+                                } else if (last_p.* > 0 and ring.items.len == 0 and lno > last_p.* + 1) {
+                                    if (!(try gs.pushOutputLine("--\n"))) return false;
+                                }
+                                for (ring.items) |pl| {
+                                    if (pl.no > last_p.*) {
+                                        const row = try gs.alloc.print("{s}-{d}-{s}\n", .{ disp_path, pl.no, pl.text });
+                                        if (!(try gs.pushOutputLine(row))) return false;
+                                        last_p.* = pl.no;
+                                    }
+                                }
+                                ring.clearRetainingCapacity();
+
+                                const disp = try formatGrepDisplayLine(gs.alloc, line, &gs.lines_truncated);
+                                const row = try gs.alloc.print("{s}:{d}:{s}\n", .{ disp_path, lno, disp });
+                                if (!(try gs.pushOutputLine(row))) return false;
+                                gs.matches += 1;
+                                if (f_matches.* == 0) gs.files_matched += 1;
+                                f_matches.* += 1;
+                                last_p.* = lno;
+                                after_r.* = gs.context_lines;
+                                if (gs.matches >= gs.max_res and gs.context_lines == 0) {
+                                    // Keep scanning just enough to detect if another match exists? No, check next match only if needed,
+                                    // or mark hit_lim if we encounter another match.
+                                }
+                            } else if (after_r.* > 0) {
+                                const disp = try formatGrepDisplayLine(gs.alloc, line, &gs.lines_truncated);
+                                const row = try gs.alloc.print("{s}-{d}-{s}\n", .{ disp_path, lno, disp });
+                                if (!(try gs.pushOutputLine(row))) return false;
+                                last_p.* = lno;
+                                after_r.* -= 1;
+                                if (gs.matches >= gs.max_res and after_r.* == 0) {
+                                    return true;
+                                }
+                            } else if (gs.context_lines > 0) {
+                                const disp = try formatGrepDisplayLine(gs.alloc, line, &gs.lines_truncated);
+                                const stored = try gs.alloc.dupe(u8, disp);
+                                if (ring.items.len >= gs.context_lines) {
+                                    _ = ring.orderedRemove(0);
+                                }
+                                try ring.append(gs.alloc, .{ .no = lno, .text = stored });
+                            }
+                            return true;
+                        },
+                    }
+                }
+            }.run;
+
+            while (!stop_file) {
+                var iov = [_][]u8{&chunk};
+                const n = file.readStreaming(s.io, &iov) catch |err| switch (err) {
+                    error.EndOfStream => break,
+                    else => return true,
+                };
+                if (n == 0) break;
+                const slice = chunk[0..n];
+                if (!checked_bin) {
+                    const check_end = @min(slice.len, 8192 - @min(total_read, 8192));
+                    if (std.mem.indexOfScalar(u8, slice[0..check_end], 0) != null) return true;
+                    total_read += n;
+                    if (total_read >= 8192) checked_bin = true;
+                }
+
+                var pos: usize = 0;
+                while (pos < slice.len) {
+                    const nl_opt = std.mem.indexOfScalarPos(u8, slice, pos, '\n');
+                    if (nl_opt) |nl| {
+                        const seg = slice[pos..nl];
+                        const full_line = if (line_buf.items.len == 0) seg else blk: {
+                            const take = @min(seg.len, max_line_buf -| line_buf.items.len);
+                            try line_buf.appendSlice(s.alloc, seg[0..take]);
+                            break :blk line_buf.items;
+                        };
+                        const keep = try processLine(s, display_path, line_no, full_line, &prev_ring, &after_rem, &last_printed_line, &file_matches, &hit_file_limit);
+                        line_buf.clearRetainingCapacity();
+                        line_no += 1;
+                        pos = nl + 1;
+                        if (!keep) {
+                            stop_file = true;
+                            break;
+                        }
+                    } else {
+                        const seg = slice[pos..];
+                        const take = @min(seg.len, max_line_buf -| line_buf.items.len);
+                        try line_buf.appendSlice(s.alloc, seg[0..take]);
+                        break;
+                    }
+                }
+            }
+
+            if (!stop_file and line_buf.items.len > 0) {
+                _ = try processLine(s, display_path, line_no, line_buf.items, &prev_ring, &after_rem, &last_printed_line, &file_matches, &hit_file_limit);
+            }
+
+            if (s.output_mode == .count and file_matches > 0) {
+                if (s.matches >= s.max_res) {
+                    s.limit_reached = true;
+                    return false;
+                }
+                const row = try s.alloc.print("{s}:{d}\n", .{ display_path, file_matches });
+                if (!(try s.pushOutputLine(row))) return false;
+                s.matches += 1;
+                s.files_matched += 1;
+            }
+
+            if (s.bytes_truncated or hit_file_limit) return false;
+            return true;
+        }
+
+        fn onWalkFile(st: *@This(), root_dir: std.Io.Dir, rel_path: []const u8) !bool {
+            if (st.glob_pat) |gp| {
+                if (!matchGlobPath(st.alloc, gp, rel_path)) return true;
+            }
+            const file = root_dir.openFile(st.io, rel_path, .{}) catch return true;
+            defer file.close(st.io);
+            return st.scanFile(file, rel_path);
+        }
+    };
+
+    var state: GrepState = .{
+        .io = self.io,
+        .alloc = self.l2,
+        .matcher = &matcher,
+        .glob_pat = glob_pat,
+        .output_mode = output_mode,
+        .context_lines = context_lines,
+        .max_res = max_res,
+        .out = .init(self.l2),
+    };
+
+    if (root_st.kind == .file) {
+        const file = std.Io.Dir.cwd().openFile(self.io, root_open, .{}) catch |err| {
             return makeError(self.l2, slot, call, "[GREP_ERROR path=\"{s}\"] {s}", .{ root, @errorName(err) });
         };
-    defer if (base.close_needed) base.dir.close(self.io);
-
-    const candidates = try collectFilesInDir(self.io, self.l2, base.dir, root, 4096);
-    var out: std.Io.Writer.Allocating = .init(self.l2);
-    var matches: usize = 0;
-    var truncated = false;
-
-    for (candidates) |path| {
-        if (glob_pat) |gp| {
-            if (!matchPathOrBasename(gp, path)) continue;
-        }
-        const file = base.dir.openFile(self.io, path, .{}) catch continue;
         defer file.close(self.io);
-
-        var rbuf: [8192]u8 = undefined;
-        var r = file.reader(self.io, &rbuf);
-        var line_no: usize = 1;
-        var checked_bin = false;
-
-        while (r.interface.takeDelimiter('\n') catch null) |raw| {
-            if (!checked_bin) {
-                checked_bin = true;
-                if (std.mem.indexOfScalar(u8, raw, 0) != null) break;
-            }
-            const line = std.mem.trimEnd(u8, raw, "\r");
-            if (std.mem.indexOf(u8, line, pattern) != null) {
-                if (matches >= max_res) {
-                    truncated = true;
-                    break;
-                }
-                try out.writer.print("{s}:{d}:{s}\n", .{ path, line_no, line });
-                matches += 1;
-            }
-            line_no += 1;
-        }
-        if (truncated) break;
+        const disp = std.fs.path.basename(root);
+        _ = try state.scanFile(file, if (disp.len > 0) disp else root);
+    } else if (root_st.kind == .directory) {
+        walkStreamingFiles(self.io, self.l2, root_open, &state, GrepState.onWalkFile) catch |err| {
+            return makeError(self.l2, slot, call, "[GREP_ERROR path=\"{s}\"] {s}", .{ root, @errorName(err) });
+        };
+    } else {
+        return makeError(self.l2, slot, call, "[GREP_ERROR path=\"{s}\"] Unsupported path kind.", .{root});
     }
 
-    if (matches == 0) try out.writer.writeAll("(no matches)\n");
-    if (truncated) try out.writer.print("[Truncated at {d} matches; narrow 'path' or 'glob']\n", .{max_res});
-    return makeOk(self.l2, slot, call, try out.toOwnedSlice());
+    if (state.matches == 0) {
+        return makeOk(self.l2, slot, call, "(no matches)\n");
+    }
+
+    if (state.limit_reached) {
+        try state.out.writer.print("[Truncated at {d} matches; narrow 'path' or 'glob']\n", .{max_res});
+    } else if (state.bytes_truncated) {
+        try state.out.writer.writeAll("[Truncated at 50KB output limit; narrow 'path' or 'glob']\n");
+    }
+    if (state.lines_truncated) {
+        try state.out.writer.writeAll("[Some lines truncated to 500 bytes; use read tool for full lines]\n");
+    }
+    return makeOk(self.l2, slot, call, try state.out.toOwnedSlice());
 }
 
 /// Hang and self-termination guard for shell commands (e.g. `pgrep -f`, unbounded `tail -f`,
@@ -2445,6 +4649,139 @@ fn detectHangingCommandPattern(cmd: []const u8) ?[]const u8 {
     return null;
 }
 
+const job_spill_max_bytes: usize = 4 * 1024 * 1024;
+
+const ProcStatEntry = struct {
+    pid: std.posix.pid_t,
+    ppid: std.posix.pid_t,
+    pgrp: std.posix.pid_t,
+    ticks: u64,
+};
+
+fn readProcStatEntryLinux(io: std.Io, pid: std.posix.pid_t) ?ProcStatEntry {
+    if (comptime builtin.os.tag != .linux) return null;
+    if (pid <= 0) return null;
+    var pbuf: [64]u8 = undefined;
+    const path = std.fmt.bufPrint(&pbuf, "/proc/{d}/stat", .{pid}) catch return null;
+    const f = std.Io.Dir.openFileAbsolute(io, path, .{}) catch return null;
+    defer f.close(io);
+    var raw: [512]u8 = undefined;
+    const n: usize = blk: {
+        while (true) {
+            const rc = std.os.linux.read(f.handle, &raw, raw.len);
+            switch (std.os.linux.errno(rc)) {
+                .SUCCESS => break :blk @intCast(rc),
+                .INTR => continue,
+                else => return null,
+            }
+        }
+    };
+    const slice = raw[0..n];
+    const rparen = std.mem.lastIndexOfScalar(u8, slice, ')') orelse return null;
+    var tok = std.mem.tokenizeScalar(u8, slice[rparen + 1 ..], ' ');
+    var field: usize = 3;
+    var ppid: std.posix.pid_t = 0;
+    var pgrp: std.posix.pid_t = 0;
+    var total_ticks: u64 = 0;
+    while (tok.next()) |part| : (field += 1) {
+        switch (field) {
+            4 => ppid = std.fmt.parseInt(std.posix.pid_t, part, 10) catch 0,
+            5 => pgrp = std.fmt.parseInt(std.posix.pid_t, part, 10) catch 0,
+            14, 15 => total_ticks += std.fmt.parseInt(u64, part, 10) catch 0,
+            else => {},
+        }
+        if (field > 15) break;
+    }
+    return .{ .pid = pid, .ppid = ppid, .pgrp = pgrp, .ticks = total_ticks };
+}
+
+fn scanProcTreeLinux(
+    io: std.Io,
+    root_pid: std.posix.pid_t,
+    pgid: std.posix.pid_t,
+    out_pids: ?*[64]std.posix.pid_t,
+    out_pid_n: ?*usize,
+    out_pgids: ?*[64]std.posix.pid_t,
+    out_pgid_n: ?*usize,
+) ?u64 {
+    if (comptime builtin.os.tag != .linux) return null;
+    if (root_pid <= 0 and pgid <= 0) return null;
+
+    var proc_dir = std.Io.Dir.openDirAbsolute(io, "/proc", .{ .iterate = true }) catch {
+        const single = readProcStatEntryLinux(io, root_pid) orelse return null;
+        return single.ticks;
+    };
+    defer proc_dir.close(io);
+
+    var entries: [1024]ProcStatEntry = undefined;
+    var in_tree: [1024]bool = @splat(false);
+    var count: usize = 0;
+
+    var it = proc_dir.iterate();
+    while (it.next(io) catch null) |entry| {
+        if (count >= entries.len) break;
+        if (entry.name.len == 0 or entry.name[0] < '0' or entry.name[0] > '9') continue;
+        const pid = std.fmt.parseInt(std.posix.pid_t, entry.name, 10) catch continue;
+        const st = readProcStatEntryLinux(io, pid) orelse continue;
+        entries[count] = st;
+        if (st.pid == root_pid or (pgid > 0 and st.pgrp == pgid)) {
+            in_tree[count] = true;
+        }
+        count += 1;
+    }
+    if (count == 0) return null;
+
+    var changed = true;
+    var pass: usize = 0;
+    while (changed and pass < 16) : (pass += 1) {
+        changed = false;
+        for (entries[0..count], 0..) |e, i| {
+            if (in_tree[i] or e.ppid <= 1) continue;
+            for (entries[0..count], 0..) |p, j| {
+                if (in_tree[j] and p.pid == e.ppid) {
+                    in_tree[i] = true;
+                    changed = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    var total_ticks: u64 = 0;
+    var found_any = false;
+    for (entries[0..count], 0..) |e, i| {
+        if (!in_tree[i]) continue;
+        found_any = true;
+        total_ticks +|= e.ticks;
+        if (out_pids) |pids| {
+            if (out_pid_n) |pn| {
+                if (e.pid != root_pid and pn.* < pids.len) {
+                    pids[pn.*] = e.pid;
+                    pn.* += 1;
+                }
+            }
+        }
+        if (out_pgids) |pgids| {
+            if (out_pgid_n) |pgn| {
+                if (e.pgrp > 0 and e.pgrp != pgid and pgn.* < pgids.len) {
+                    var dup = false;
+                    for (pgids[0..pgn.*]) |existing| {
+                        if (existing == e.pgrp) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (!dup) {
+                        pgids[pgn.*] = e.pgrp;
+                        pgn.* += 1;
+                    }
+                }
+            }
+        }
+    }
+    return if (found_any) total_ticks else null;
+}
+
 fn killProcessGroup(io: std.Io, pgid: std.posix.pid_t) void {
     if (pgid <= 0) return;
     std.posix.kill(-pgid, .TERM) catch {};
@@ -2457,13 +4794,41 @@ fn nowMonotonicMs(io: std.Io) i64 {
 }
 
 fn killJobGroupOnce(io: std.Io, job: *ManagedJob) void {
+    var extra_pids: [64]std.posix.pid_t = undefined;
+    var extra_pgids: [64]std.posix.pid_t = undefined;
+    var extra_pid_n: usize = 0;
+    var extra_pgid_n: usize = 0;
+
     job.mutex.lockUncancelable(io);
     const should_kill = !job.isCompleteUnlocked() and !job.pgid_killed and job.pgid > 0;
-    if (should_kill) job.pgid_killed = true;
+    var can_signal = false;
+    if (should_kill) {
+        job.pgid_killed = true;
+        can_signal = !job.root_exited and !job.reaped;
+        if (can_signal) {
+            job.active_kill = true;
+            if (comptime builtin.os.tag == .linux) {
+                _ = scanProcTreeLinux(io, job.pgid, job.pgid, &extra_pids, &extra_pid_n, &extra_pgids, &extra_pgid_n);
+            }
+        }
+    }
     const pgid = job.pgid;
     job.mutex.unlock(io);
-    if (should_kill) {
-        killProcessGroup(io, pgid);
+
+    if (can_signal) {
+        defer {
+            job.mutex.lockUncancelable(io);
+            job.active_kill = false;
+            job.state_cond.broadcast(io);
+            job.mutex.unlock(io);
+        }
+        std.posix.kill(-pgid, .TERM) catch {};
+        for (extra_pgids[0..extra_pgid_n]) |epg| std.posix.kill(-epg, .TERM) catch {};
+        for (extra_pids[0..extra_pid_n]) |epid| std.posix.kill(epid, .TERM) catch {};
+        io.sleep(.fromMilliseconds(40), .awake) catch {};
+        std.posix.kill(-pgid, .KILL) catch {};
+        for (extra_pgids[0..extra_pgid_n]) |epg| std.posix.kill(-epg, .KILL) catch {};
+        for (extra_pids[0..extra_pid_n]) |epid| std.posix.kill(epid, .KILL) catch {};
     }
 }
 
@@ -2474,6 +4839,26 @@ fn joinJobOnce(io: std.Io, job: *ManagedJob) void {
         job.drain_group.await(io) catch {};
         job.awaited = true;
     }
+}
+
+fn appendJobOutputChunk(job: *ManagedJob, chunk: []const u8) void {
+    job.mutex.lockUncancelable(job.io);
+    defer job.mutex.unlock(job.io);
+
+    const will_truncate = job.output.truncated or (job.output.total_bytes + chunk.len > mem_mod.BoundedOutput.preview_cap);
+    if (will_truncate and job.spill_buf.items.len < job_spill_max_bytes) {
+        if (job.spill_buf.items.len == 0 and job.output.headSlice().len > 0) {
+            const head = job.output.headSlice();
+            const take_head = @min(head.len, job_spill_max_bytes);
+            job.spill_buf.appendSlice(job.l0, head[0..take_head]) catch {};
+        }
+        const rem = job_spill_max_bytes -| job.spill_buf.items.len;
+        if (rem > 0) {
+            const take = @min(chunk.len, rem);
+            job.spill_buf.appendSlice(job.l0, chunk[0..take]) catch {};
+        }
+    }
+    job.output.append(chunk);
 }
 
 fn drainPipeTask(job: *ManagedJob, file_opt: ?std.Io.File, is_stderr: bool) void {
@@ -2489,61 +4874,73 @@ fn drainPipeTask(job: *ManagedJob, file_opt: ?std.Io.File, is_stderr: bool) void
     }
     const file = file_opt orelse return;
     var buf: [4096]u8 = undefined;
+
+    if (comptime builtin.os.tag != .windows) {
+        const fd = file.handle;
+        while (true) {
+            var pfds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+            const ready = std.posix.poll(&pfds, 100) catch break;
+            if (ready == 0) {
+                job.mutex.lockUncancelable(job.io);
+                const should_exit = job.reaped or job.pgid_killed;
+                job.mutex.unlock(job.io);
+                if (should_exit) break;
+                continue;
+            }
+            if ((pfds[0].revents & std.posix.POLL.IN) != 0) {
+                var iov = [_][]u8{&buf};
+                const n = file.readStreaming(job.io, &iov) catch break;
+                if (n == 0) break;
+                appendJobOutputChunk(job, buf[0..n]);
+                job.last_activity_ms.store(nowMonotonicMs(job.io), .release);
+            } else if ((pfds[0].revents & (std.posix.POLL.HUP | std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0) {
+                break;
+            }
+        }
+        return;
+    }
+
     while (true) {
         var iov = [_][]u8{&buf};
         const n = file.readStreaming(job.io, &iov) catch break;
         if (n == 0) break;
-        job.mutex.lockUncancelable(job.io);
-        job.output.append(buf[0..n]);
-        job.mutex.unlock(job.io);
+        appendJobOutputChunk(job, buf[0..n]);
         job.last_activity_ms.store(nowMonotonicMs(job.io), .release);
     }
 }
 
 fn reapChildTask(job: *ManagedJob) void {
+    if (comptime builtin.os.tag == .linux) {
+        var siginfo: std.os.linux.siginfo_t = std.mem.zeroes(std.os.linux.siginfo_t);
+        while (true) {
+            const rc = std.os.linux.waitid(.PID, job.pgid, &siginfo, std.os.linux.W.EXITED | std.os.linux.W.NOWAIT, null);
+            switch (std.os.linux.errno(rc)) {
+                .SUCCESS, .CHILD => break,
+                .INTR => continue,
+                else => break,
+            }
+        }
+        job.mutex.lockUncancelable(job.io);
+        while (job.active_kill) {
+            job.state_cond.waitUncancelable(job.io, &job.mutex);
+        }
+        job.root_exited = true;
+        job.mutex.unlock(job.io);
+    }
     const term = job.child.wait(job.io) catch null;
     job.mutex.lockUncancelable(job.io);
     if (term) |t| switch (t) {
         .exited => |c| job.exit_code = @intCast(c),
         else => job.term_signal = true,
     };
+    job.root_exited = true;
     job.reaped = true;
     job.notifyProgressAndUnlock();
 }
 
-fn sampleProcCpuTicks(io: std.Io, pid: std.posix.pid_t) ?u64 {
-    if (comptime @import("builtin").os.tag != .linux) return null;
-    if (pid <= 0) return null;
-    var pbuf: [64]u8 = undefined;
-    const path = std.fmt.bufPrint(&pbuf, "/proc/{d}/stat", .{pid}) catch return null;
-    const f = std.Io.Dir.openFileAbsolute(io, path, .{}) catch return null;
-    defer f.close(io);
-    var raw: [512]u8 = undefined;
-    const n: usize = if (@import("builtin").os.tag == .linux) blk: {
-        while (true) {
-            const rc = std.os.linux.read(f.handle, &raw, raw.len);
-            switch (std.os.linux.errno(rc)) {
-                .SUCCESS => break :blk @intCast(rc),
-                .INTR => continue,
-                else => return null,
-            }
-        }
-    } else blk: {
-        var iov = [_][]u8{&raw};
-        break :blk f.readStreaming(io, &iov) catch return null;
-    };
-    const slice = raw[0..n];
-    const rparen = std.mem.lastIndexOfScalar(u8, slice, ')') orelse return null;
-    var tok = std.mem.tokenizeScalar(u8, slice[rparen + 1 ..], ' ');
-    var field: usize = 3;
-    var total_ticks: u64 = 0;
-    while (tok.next()) |part| : (field += 1) {
-        if (field == 14 or field == 15) {
-            total_ticks += std.fmt.parseInt(u64, part, 10) catch 0;
-        }
-        if (field > 15) break;
-    }
-    return total_ticks;
+fn sampleProcCpuTicks(io: std.Io, pgid: std.posix.pid_t) ?u64 {
+    if (comptime builtin.os.tag != .linux) return null;
+    return scanProcTreeLinux(io, pgid, pgid, null, null, null, null);
 }
 
 fn executeBash(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
@@ -2557,8 +4954,25 @@ fn executeBash(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
     const command = getOptStr(obj, "command") orelse
         return makeError(self.l2, slot, call, "[MALFORMED_TOOL_CALL tool=\"bash\"] Missing 'command'.", .{});
     const background = getOptBool(obj, "background") orelse false;
-    const hard_ms: u64 = if (getOptInt(obj, "timeout_ms")) |v| @intCast(@max(50, v)) else self.jobs.default_hard_timeout_ms;
-    const idle_ms: u64 = if (getOptInt(obj, "idle_timeout_ms")) |v| @intCast(@max(50, v)) else self.jobs.default_idle_timeout_ms;
+
+    const hard_ms: u64 = if (obj.contains("timeout_ms")) blk: {
+        const v = getOptInt(obj, "timeout_ms") orelse
+            return makeError(self.l2, slot, call, "[MALFORMED_TOOL_CALL tool=\"bash\"] Invalid 'timeout_ms'.", .{});
+        break :blk @intCast(@max(50, v));
+    } else if (obj.contains("timeout")) blk: {
+        const secs = getOptFloat(obj, "timeout") orelse
+            return makeError(self.l2, slot, call, "[MALFORMED_TOOL_CALL tool=\"bash\"] Invalid 'timeout'.", .{});
+        if (secs <= 0) {
+            return makeError(self.l2, slot, call, "[MALFORMED_TOOL_CALL tool=\"bash\"] 'timeout' must be > 0.", .{});
+        }
+        break :blk @intFromFloat(@max(50.0, @min(@as(f64, 86_400_000.0), secs * 1000.0)));
+    } else self.jobs.default_hard_timeout_ms;
+
+    const idle_ms: ?u64 = if (obj.contains("idle_timeout_ms")) blk: {
+        const v = getOptInt(obj, "idle_timeout_ms") orelse
+            return makeError(self.l2, slot, call, "[MALFORMED_TOOL_CALL tool=\"bash\"] Invalid 'idle_timeout_ms'.", .{});
+        break :blk @intCast(@max(50, v));
+    } else null;
 
     var guard_note: []const u8 = "";
     if (detectHangingCommandPattern(command)) |warn| {
@@ -2612,7 +5026,24 @@ fn executeBash(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
             return makeError(self.l2, slot, call, "[SANDBOX_ERROR code=INVALID_POLICY] Unable to resolve workspace root '{s}'.", .{effective_policy.workspace_root});
         };
     }
-    const cwd_path: ?[]const u8 = effective_policy.workspace_root;
+
+    const cwd_path: ?[]const u8 = if (obj.contains("cwd")) blk: {
+        const req_cwd = getOptStr(obj, "cwd") orelse
+            return makeError(self.l2, slot, call, "[SANDBOX_ERROR code=INVALID_POLICY] Invalid 'cwd'; refusing execution.", .{});
+        if (req_cwd.len == 0 or std.mem.indexOfScalar(u8, req_cwd, 0) != null) {
+            return makeError(self.l2, slot, call, "[SANDBOX_ERROR code=INVALID_POLICY] Invalid 'cwd'; refusing execution.", .{});
+        }
+        const joined_cwd = try resolveToolPathAlloc(self.l2, effective_policy.workspace_root, req_cwd);
+        const real_cwd_z = std.Io.Dir.cwd().realPathFileAlloc(self.io, joined_cwd, self.l2) catch {
+            return makeError(self.l2, slot, call, "[SANDBOX_ERROR code=INVALID_POLICY] Invalid or nonexistent cwd '{s}'; refusing execution.", .{req_cwd});
+        };
+        const real_cwd = try self.l2.dupe(u8, real_cwd_z);
+        self.l2.free(real_cwd_z);
+        ensureExistingDir(self.io, real_cwd) catch {
+            return makeError(self.l2, slot, call, "[SANDBOX_ERROR code=INVALID_POLICY] cwd '{s}' is not a directory; refusing execution.", .{req_cwd});
+        };
+        break :blk real_cwd;
+    } else effective_policy.workspace_root;
 
     var spawn_opts = self.jobs.sandbox_spawn_opts;
     spawn_opts.stdin = .ignore;
@@ -2763,7 +5194,7 @@ fn executeBash(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
         return makeOk(self.l2, slot, call, try self.l2.print("started background job {s} (pgid={d})", .{ job.label, job.pgid }));
     }
 
-    return waitForJobOrTimeout(self, slot, call, job, idle_ms, hard_ms, guard_note, sandbox_restricted);
+    return waitForJobOrTimeout(self, slot, call, job, idle_ms, hard_ms, guard_note, sandbox_restricted, effective_policy.private_tmp_dir);
 }
 
 const JobWaitOutcome = enum { completed, hard_timeout, idle_timeout, cancelled };
@@ -2774,8 +5205,10 @@ fn awaitJobWithCancelAndTimeouts(
     job: *ManagedJob,
     idle_ms: ?u64,
     hard_ms: ?u64,
+    kill_on_hard_timeout: bool,
 ) !JobWaitOutcome {
     var last_cpu = sampleProcCpuTicks(self.io, job.pgid) orelse 0;
+    const wait_start_ms = nowMonotonicMs(self.io);
     const poll_tick_ms: u64 = 20;
 
     while (true) {
@@ -2794,7 +5227,7 @@ fn awaitJobWithCancelAndTimeouts(
         job.mutex.unlock(self.io);
 
         const cur_ms = nowMonotonicMs(self.io);
-        if (still_alive) {
+        if (still_alive and idle_ms != null) {
             if (sampleProcCpuTicks(self.io, job.pgid)) |ticks| {
                 if (ticks > last_cpu) {
                     last_cpu = ticks;
@@ -2805,10 +5238,13 @@ fn awaitJobWithCancelAndTimeouts(
 
         var wait_ms: u64 = poll_tick_ms;
         if (hard_ms) |hms| {
-            const elapsed_ms: u64 = @intCast(@max(0, cur_ms - job.start_ms));
+            const base_ms = if (kill_on_hard_timeout) job.start_ms else wait_start_ms;
+            const elapsed_ms: u64 = @intCast(@max(0, cur_ms - base_ms));
             if (elapsed_ms >= hms) {
-                killJobGroupOnce(self.io, job);
-                joinJobOnce(self.io, job);
+                if (kill_on_hard_timeout) {
+                    killJobGroupOnce(self.io, job);
+                    joinJobOnce(self.io, job);
+                }
                 return .hard_timeout;
             }
             wait_ms = @min(wait_ms, hms - elapsed_ms);
@@ -2853,68 +5289,104 @@ fn awaitJobWithCancelAndTimeouts(
     }
 }
 
+fn resolveSpillDir(self: *Scheduler, explicit_tmp: ?[]const u8) []const u8 {
+    if (explicit_tmp) |t| if (t.len > 0) return t;
+    self.jobs.state_mutex.lockUncancelable(self.io);
+    defer self.jobs.state_mutex.unlock(self.io);
+    if (self.jobs.sandbox_dirs) |dirs| if (dirs.tmp_dir.len > 0) return dirs.tmp_dir;
+    return "/tmp";
+}
+
+fn formatJobOutputWithSpill(io: std.Io, alloc: std.mem.Allocator, job: *ManagedJob, spill_dir: []const u8) ![]u8 {
+    if (!job.output.truncated) {
+        return alloc.dupe(u8, job.output.headSlice());
+    }
+    var w: std.Io.Writer.Allocating = .init(alloc);
+    errdefer w.deinit();
+    try w.writer.writeAll(job.output.headSlice());
+    var tail_buf: [mem_mod.BoundedOutput.preview_cap]u8 = undefined;
+    const tn = job.output.copyTail(&tail_buf);
+    if (tn > 0) {
+        try w.writer.writeAll("\n... [truncated middle] ...\n");
+        try w.writer.writeAll(tail_buf[0..tn]);
+    }
+    const clean_dir = std.mem.trimEnd(u8, spill_dir, "/");
+    const base_dir = if (clean_dir.len > 0) clean_dir else "/tmp";
+    const log_path = try alloc.print("{s}/zbit-bash-{s}.log", .{ base_dir, job.label });
+    const full_data = if (job.spill_buf.items.len > 0) job.spill_buf.items else job.output.headSlice();
+    const write_ok = blk: {
+        var f = std.Io.Dir.cwd().createFile(io, log_path, .{ .truncate = true }) catch break :blk false;
+        defer f.close(io);
+        f.writeStreamingAll(io, full_data) catch break :blk false;
+        break :blk true;
+    };
+    if (write_ok) {
+        const cap_note = if (job.output.total_bytes > job_spill_max_bytes) " (first 4MB saved)" else "";
+        try w.writer.print("\n[Output truncated: full log ({d} bytes{s}) at {s}]", .{ job.output.total_bytes, cap_note, log_path });
+    } else {
+        try w.writer.print("\n[Output truncated: total {d} bytes]", .{job.output.total_bytes});
+    }
+    return w.toOwnedSlice();
+}
+
 fn waitForJobOrTimeout(
     self: *Scheduler,
     slot: ToolSlot,
     call: ToolCall,
     job: *ManagedJob,
-    idle_ms: u64,
+    idle_ms: ?u64,
     hard_ms: u64,
     guard_note: []const u8,
     sandbox_restricted: ?SandboxScope,
+    spill_tmp_dir: ?[]const u8,
 ) !ToolResult {
-    switch (try awaitJobWithCancelAndTimeouts(self, slot, job, idle_ms, hard_ms)) {
+    switch (try awaitJobWithCancelAndTimeouts(self, slot, job, idle_ms, hard_ms, true)) {
         .completed => {},
         .hard_timeout => return makeError(self.l2, slot, call, "[HARD_TIMEOUT job_id=\"{s}\" pgid={d}] Killed process group after {d}ms.", .{ job.label, job.pgid, hard_ms }),
         .idle_timeout => return makeOk(self.l2, slot, call, try self.l2.print(
             "[SUSPECTED_HANG job_id=\"{s}\" pgid={d}] No output or CPU progress for {d}ms. Process remains tracked; call job(action=\"wait\"|\"tail\"|\"kill\", job_id=\"{s}\").",
-            .{ job.label, job.pgid, idle_ms, job.label },
+            .{ job.label, job.pgid, idle_ms orelse 0, job.label },
         )),
         .cancelled => return makeError(self.l2, slot, call, "[TOOL_CANCELLED job_id=\"{s}\" pgid={d}] Cancelled by interrupt.", .{ job.label, job.pgid }),
     }
 
     joinJobOnce(self.io, job);
 
+    const spill_dir = resolveSpillDir(self, spill_tmp_dir);
     try job.mutex.lock(self.io);
     defer job.mutex.unlock(self.io);
 
-    var spill_blob_id: ?u64 = null;
-    if (job.output.truncated) {
-        if (self.jobs.blobs) |bs| {
-            spill_blob_id = try bs.writeAtomic(self.io, job.output.headSlice(), "text/plain");
-        }
-    }
-    const text = try job.output.writeSpillSummary(self.l2, spill_blob_id);
+    const text = try formatJobOutputWithSpill(self.io, self.l2, job, spill_dir);
     const code = job.exit_code orelse 1;
-
     const was_truncated = job.output.truncated;
-    if (guard_note.len > 0) {
-        var r = try makeOk(self.l2, slot, call, try self.l2.print("[guard_observe: {s}]\nexit={d}\n{s}", .{ guard_note, code, text }));
-        r.exit_code = code;
-        r.output_truncated = was_truncated;
-        return r;
-    }
-    if (code != 0) {
-        const hint = try formatSandboxDenialHint(self.l2, sandbox_restricted, text);
-        return .{
-            .slot = slot,
-            .call_id = try self.l2.dupe(u8, call.call_id),
-            .name = try self.l2.dupe(u8, call.name),
-            .content = try self.l2.print("exit={d}\n{s}{s}", .{ code, text, hint }),
-            .is_error = true,
-            .exit_code = code,
-            .output_truncated = was_truncated,
-        };
-    }
-    var r = try makeOk(self.l2, slot, call, text);
-    r.exit_code = code;
-    r.output_truncated = was_truncated;
-    return r;
+    const is_err = (code != 0);
+    const hint = if (is_err) try formatSandboxDenialHint(self.l2, sandbox_restricted, text) else "";
+
+    const content = if (guard_note.len > 0)
+        try self.l2.print("[guard_observe: {s}]\nexit={d}\n{s}{s}", .{ guard_note, code, text, hint })
+    else if (is_err)
+        try self.l2.print("exit={d}\n{s}{s}", .{ code, text, hint })
+    else
+        text;
+
+    return .{
+        .slot = slot,
+        .call_id = try self.l2.dupe(u8, call.call_id),
+        .name = try self.l2.dupe(u8, call.name),
+        .content = content,
+        .is_error = is_err,
+        .exit_code = code,
+        .output_truncated = was_truncated,
+    };
 }
 
-fn retainJobByLabelLocked(jobs: *JobManager, label: []const u8) ?*ManagedJob {
+fn retainJobByLabelLocked(jobs: *JobManager, raw_id: []const u8) ?*ManagedJob {
     for (jobs.jobs.items) |j| {
-        if (std.mem.eql(u8, j.label, label)) return j.retain();
+        if (std.mem.eql(u8, j.label, raw_id)) return j.retain();
+    }
+    const parsed_num = std.fmt.parseInt(u64, raw_id, 10) catch return null;
+    for (jobs.jobs.items) |j| {
+        if (j.id_num == parsed_num) return j.retain();
     }
     return null;
 }
@@ -2960,18 +5432,44 @@ fn executeJob(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
 
     if (std.mem.eql(u8, action, "wait")) {
         bindSlotJob(self, slot, job);
-        const opt_timeout: ?u64 = if (getOptInt(obj, "timeout_ms")) |v| @intCast(@max(50, v)) else null;
-        switch (try awaitJobWithCancelAndTimeouts(self, slot, job, null, opt_timeout)) {
+        const wait_window_ms: u64 = if (getOptInt(obj, "timeout_ms")) |v| @intCast(@max(50, v)) else 30_000;
+        switch (try awaitJobWithCancelAndTimeouts(self, slot, job, null, wait_window_ms, false)) {
             .completed => {},
-            .hard_timeout => return makeError(self.l2, slot, call, "[HARD_TIMEOUT job_id=\"{s}\" pgid={d}] Killed process group after timeout.", .{ job.label, job.pgid }),
+            .hard_timeout => {
+                const now_ms = nowMonotonicMs(self.io);
+                try job.mutex.lock(self.io);
+                defer job.mutex.unlock(self.io);
+                const elapsed_ms: u64 = @intCast(@max(@as(i64, 0), now_ms - job.start_ms));
+                var tail_buf: [mem_mod.BoundedOutput.preview_cap]u8 = undefined;
+                const recent: []const u8 = if (!job.output.truncated)
+                    job.output.headSlice()
+                else blk: {
+                    const tn = job.output.copyTail(&tail_buf);
+                    break :blk tail_buf[0..tn];
+                };
+                return makeOk(self.l2, slot, call, try self.l2.print(
+                    "[JOB_RUNNING job_id=\"{s}\" pgid={d} elapsed_ms={d}] Still running after {d}ms wait window. Recent output:\n{s}",
+                    .{ job.label, job.pgid, elapsed_ms, wait_window_ms, recent },
+                ));
+            },
             .cancelled => return makeError(self.l2, slot, call, "[TOOL_CANCELLED job_id=\"{s}\" pgid={d}] Cancelled while waiting for job.", .{ job.label, job.pgid }),
             .idle_timeout => unreachable,
         }
         joinJobOnce(self.io, job);
+        const spill_dir = resolveSpillDir(self, null);
         try job.mutex.lock(self.io);
         defer job.mutex.unlock(self.io);
-        const text = try job.output.writeSpillSummary(self.l2, null);
-        return makeOk(self.l2, slot, call, try self.l2.print("exit={d}\n{s}", .{ job.exit_code orelse 1, text }));
+        const text = try formatJobOutputWithSpill(self.io, self.l2, job, spill_dir);
+        const code = job.exit_code orelse 1;
+        return .{
+            .slot = slot,
+            .call_id = try self.l2.dupe(u8, call.call_id),
+            .name = try self.l2.dupe(u8, call.name),
+            .content = try self.l2.print("exit={d}\n{s}", .{ code, text }),
+            .is_error = (code != 0),
+            .exit_code = code,
+            .output_truncated = job.output.truncated,
+        };
     }
 
     if (std.mem.eql(u8, action, "tail")) {
@@ -3011,6 +5509,14 @@ fn executeTodo(self: *Scheduler, slot: ToolSlot, call: ToolCall) !ToolResult {
     self.jobs.todos.clearRetainingCapacity();
 
     for (items_val.array.items, 0..) |entry, idx| {
+        if (entry == .string) {
+            try self.jobs.todos.append(self.jobs.l0, .{
+                .id = try self.jobs.l0.print("{d}", .{idx + 1}),
+                .title = try self.jobs.l0.dupe(u8, entry.string),
+                .status = .pending,
+            });
+            continue;
+        }
         if (entry != .object) continue;
         const eo = entry.object;
         const title = getOptStr(eo, "title") orelse getOptStr(eo, "content") orelse getOptStr(eo, "text") orelse "untitled";
@@ -4102,16 +6608,45 @@ fn serializeWirePolicyJson(alloc: std.mem.Allocator, policy: SandboxPolicy) ![]u
     return encoded;
 }
 
+fn isExecutableFileAbsolute(io: std.Io, abs_path: []const u8) bool {
+    if (!std.fs.path.isAbsolute(abs_path)) return false;
+    std.Io.Dir.accessAbsolute(io, abs_path, .{ .execute = true }) catch return false;
+    const st = std.Io.Dir.cwd().statFile(io, abs_path, .{}) catch return false;
+    return st.kind == .file;
+}
+
+fn resolveShellPathAlloc(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    env_map: *const std.process.Environ.Map,
+) ![]u8 {
+    if (isExecutableFileAbsolute(io, "/bin/bash")) return alloc.dupe(u8, "/bin/bash");
+    if (isExecutableFileAbsolute(io, "/usr/bin/bash")) return alloc.dupe(u8, "/usr/bin/bash");
+    if (env_map.get("PATH")) |path_env| {
+        var it = std.mem.splitScalar(u8, path_env, ':');
+        while (it.next()) |dir| {
+            if (dir.len == 0 or !std.fs.path.isAbsolute(dir)) continue;
+            const candidate = try std.fs.path.join(alloc, &.{ dir, "bash" });
+            if (isExecutableFileAbsolute(io, candidate)) return candidate;
+            alloc.free(candidate);
+        }
+    }
+    return alloc.dupe(u8, "/bin/sh");
+}
+
 fn spawnDirectShell(
     io: std.Io,
+    alloc: std.mem.Allocator,
     command: []const u8,
     cwd_path: ?[]const u8,
     env_map: *const std.process.Environ.Map,
     opts: SandboxSpawnOptions,
 ) !std.process.Child {
+    const shell = try resolveShellPathAlloc(io, alloc, env_map);
+    defer alloc.free(shell);
     return std.process.spawn(io, .{
-        .exe = .{ .explicit = .{ .dir = std.Io.Dir.cwd(), .path = "/bin/sh" } },
-        .argv = &.{ "/bin/sh", "-c", command },
+        .exe = .{ .explicit = .{ .dir = std.Io.Dir.cwd(), .path = shell } },
+        .argv = &.{ shell, "-c", command },
         .cwd = if (cwd_path) |p| .{ .path = p } else .inherit,
         .environ_map = env_map,
         .pgid = 0,
@@ -4152,7 +6687,7 @@ fn spawnSandboxedShellImpl(
     if (policy.enforcement == .off or policy.scope == .unrestricted) {
         var sanitized = try prepareSanitizedEnvOrMinimal(alloc, env_map, policy);
         defer sanitized.deinit();
-        return spawnDirectShell(io, command, cwd_path, &sanitized, opts);
+        return spawnDirectShell(io, alloc, command, cwd_path, &sanitized, opts);
     }
 
     try validateSandboxPolicyImpl(policy);
@@ -4241,6 +6776,9 @@ fn spawnMacosSeatbeltShell(
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(alloc);
 
+    const shell = try resolveShellPathAlloc(io, alloc, env_map);
+    defer alloc.free(shell);
+
     try argv.append(alloc, "/usr/bin/sandbox-exec");
     try argv.append(alloc, "-p");
     try argv.append(alloc, plan.profile);
@@ -4248,7 +6786,7 @@ fn spawnMacosSeatbeltShell(
         try argv.append(alloc, "-D");
         try argv.append(alloc, param_kv);
     }
-    try argv.append(alloc, "/bin/sh");
+    try argv.append(alloc, shell);
     try argv.append(alloc, "-c");
     try argv.append(alloc, command);
 
@@ -4434,6 +6972,9 @@ fn spawnLinuxLandlockShell(
     const pfd_str = std.fmt.bufPrint(&pfd_buf, "{d}", .{policy_child_fd}) catch unreachable;
     const efd_str = std.fmt.bufPrint(&efd_buf, "{d}", .{err_pipe[1]}) catch unreachable;
 
+    const shell = try resolveShellPathAlloc(io, alloc, env_map);
+    defer alloc.free(shell);
+
     const argv = [_][]const u8{
         "zbit",
         "--internal-sandbox",
@@ -4442,7 +6983,7 @@ fn spawnLinuxLandlockShell(
         "--err-fd",
         efd_str,
         "--",
-        "/bin/sh",
+        shell,
         "-c",
         command,
     };
@@ -5979,4 +8520,636 @@ test "D-7b: CancelScope queued-epoch cancellation avoids poisoning subsequent tu
     try std.testing.expect(!tok4.isCancelled());
     try std.testing.expect(!compat.load(.acquire));
     scope.clearActiveEpoch(io, ep4);
+}
+
+test "ToolProfile initProfile (.core/.full/.minimal) and upgraded schemas" {
+    const gpa = std.testing.allocator;
+
+    // .core interactive=true has 6 core tools + ask_user_question, omits job & todo, and bash omits background
+    var reg_core_int = try Registry.initProfile(gpa, .core, true);
+    defer reg_core_int.deinit();
+    try std.testing.expectEqual(ToolProfile.core, reg_core_int.profile);
+    try std.testing.expect(!reg_core_int.minimal);
+    const core_int_json = try reg_core_int.freeze();
+    for ([_][]const u8{ "ask_user_question", "bash", "edit", "find", "grep", "read", "write" }) |name| {
+        try std.testing.expect(reg_core_int.contains(name));
+    }
+    try std.testing.expect(!reg_core_int.contains("job"));
+    try std.testing.expect(!reg_core_int.contains("todo"));
+    const bash_core_def = reg_core_int.findDef("bash").?;
+    try std.testing.expect(std.mem.indexOf(u8, bash_core_def.parameters_json, "\"background\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, bash_core_def.parameters_json, "\"timeout\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bash_core_def.parameters_json, "\"cwd\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, core_int_json, "\"description\"") != null);
+
+    // .core interactive=false omits ask_user_question as well
+    var reg_core_headless = try Registry.initProfile(gpa, .core, false);
+    defer reg_core_headless.deinit();
+    try std.testing.expect(!reg_core_headless.contains("ask_user_question"));
+    try std.testing.expectEqual(@as(usize, 6), reg_core_headless.defs.items.len);
+
+    // .minimal has bash + job only
+    var reg_min = try Registry.initProfile(gpa, .minimal, false);
+    defer reg_min.deinit();
+    try std.testing.expectEqual(ToolProfile.minimal, reg_min.profile);
+    try std.testing.expect(reg_min.minimal);
+    try std.testing.expectEqual(@as(usize, 2), reg_min.defs.items.len);
+    try std.testing.expect(reg_min.contains("bash"));
+    try std.testing.expect(reg_min.contains("job"));
+
+    // .full has all 9 builtins, and job/todo/read schemas match contract
+    var reg_full = try Registry.initProfile(gpa, .full, true);
+    defer reg_full.deinit();
+    try std.testing.expectEqual(ToolProfile.full, reg_full.profile);
+    try std.testing.expectEqual(@as(usize, 9), reg_full.defs.items.len);
+    const job_def = reg_full.findDef("job").?;
+    try std.testing.expect(std.mem.indexOf(u8, job_def.parameters_json, "\"enum\":[\"list\",\"wait\",\"tail\",\"kill\"]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, job_def.parameters_json, "\"timeout_ms\"") != null);
+    const todo_def = reg_full.findDef("todo").?;
+    try std.testing.expect(std.mem.indexOf(u8, todo_def.parameters_json, "\"items\":{\"type\":\"object\"") != null);
+
+    // Every builtin tool schema parses as valid JSON and every property has a description
+    for (reg_full.defs.items) |def| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, def.parameters_json, .{});
+        defer parsed.deinit();
+        const props = parsed.value.object.get("properties").?.object;
+        var pit = props.iterator();
+        while (pit.next()) |entry| {
+            const p_obj = entry.value_ptr.object;
+            try std.testing.expect(p_obj.get("description") != null);
+        }
+    }
+}
+
+test "type coercion (getOptInt/getOptBool) and todo string items" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    const parsed = try std.json.parseFromSlice(
+        std.json.Value,
+        gpa,
+        "{\"s_int\":\"50\",\"f_int\":12.0,\"f_bad\":12.5,\"s_true\":\"true\",\"s_false\":\"FALSE\"}",
+        .{},
+    );
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try std.testing.expectEqual(@as(?i64, 50), getOptInt(obj, "s_int"));
+    try std.testing.expectEqual(@as(?i64, 12), getOptInt(obj, "f_int"));
+    try std.testing.expectEqual(@as(?i64, null), getOptInt(obj, "f_bad"));
+    try std.testing.expectEqual(@as(?bool, true), getOptBool(obj, "s_true"));
+    try std.testing.expectEqual(@as(?bool, false), getOptBool(obj, "s_false"));
+
+    var reg = try Registry.init(gpa, false);
+    defer reg.deinit();
+    var jobs = JobManager.init(gpa, io);
+    defer jobs.deinit();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const l2 = arena.allocator();
+
+    var sched = Scheduler.init(l2, io, &jobs, &reg, null, null);
+    try sched.submitAtSlot(.{ .step_idx = 0, .tool_index = 0 }, .{
+        .call_id = "td_str",
+        .name = "todo",
+        .args_json = "{\"items\":[\"first plain task\",{\"title\":\"second task\",\"status\":\"completed\"}]}",
+    });
+    const r = try sched.joinAll();
+    try std.testing.expect(!r[0].is_error);
+    try std.testing.expect(std.mem.indexOf(u8, r[0].todo_items_json, "\"first plain task\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r[0].todo_items_json, "\"status\":\"pending\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r[0].todo_items_json, "\"second task\"") != null);
+}
+
+test "canonical path tracking, directory read, image read, 50KB/2000-line read, and >2MB read->edit" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, ".git");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".git/HEAD", .data = "ref: refs/heads/main\n" });
+    try tmp.dir.createDirPath(io, "sub");
+    try tmp.dir.createDirPath(io, "empty_dir");
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.py", .data = "x = 1\ny = 2\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "logo.png", .data = "\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" });
+    try tmp.dir.symLink(io, "a.py", "link_a.py", .{});
+
+    // >2.5 MiB file to verify full SHA-256 read -> edit without STALE_FILE deadlock
+    {
+        var big: std.Io.Writer.Allocating = .init(gpa);
+        defer big.deinit();
+        for (0..40_000) |i| {
+            try big.writer.print("line_{d:0>5}_payload_padding_0123456789abcdefghijklmnopqrstuvwxyz\n", .{i});
+        }
+        try tmp.dir.writeFile(io, .{ .sub_path = "big.txt", .data = big.written() });
+    }
+
+    const ws_rel = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(ws_rel);
+    const ws_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, ws_rel, gpa);
+    defer gpa.free(ws_abs);
+    const abs_a = try std.fs.path.join(gpa, &.{ ws_abs, "a.py" });
+    defer gpa.free(abs_a);
+
+    var reg = try Registry.init(gpa, false);
+    defer reg.deinit();
+    var jobs = JobManager.init(gpa, io);
+    defer jobs.deinit();
+    try jobs.setWorkspaceRoot(ws_abs);
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const l2 = arena.allocator();
+
+    // 1. Read via "./a.py", edit via abs path "/abs/.../a.py" -> shares canonical FileReadState
+    {
+        var sched = Scheduler.init(l2, io, &jobs, &reg, null, null);
+        try sched.submitAtSlot(.{ .step_idx = 0, .tool_index = 0 }, .{
+            .call_id = "r_rel",
+            .name = "read",
+            .args_json = "{\"path\":\"./a.py\",\"line_numbers\":\"true\"}",
+        });
+        const r = try sched.joinAll();
+        try std.testing.expect(!r[0].is_error);
+        try std.testing.expect(std.mem.indexOf(u8, r[0].content, "1: x = 1") != null);
+    }
+    {
+        var sched = Scheduler.init(l2, io, &jobs, &reg, null, null);
+        const eargs = try std.json.Stringify.valueAlloc(l2, .{ .path = abs_a, .old_text = "x = 1", .new_text = "x = 42" }, .{});
+        try sched.submitAtSlot(.{ .step_idx = 1, .tool_index = 0 }, .{ .call_id = "e_abs", .name = "edit", .args_json = eargs });
+        const r = try sched.joinAll();
+        try std.testing.expect(!r[0].is_error);
+    }
+
+    // 2. Directory listing skips .git unless explicitly reading .git, formats dirs/symlinks, handles empty dir
+    {
+        var sched = Scheduler.init(l2, io, &jobs, &reg, null, null);
+        try sched.submitAtSlot(.{ .step_idx = 2, .tool_index = 0 }, .{ .call_id = "d1", .name = "read", .args_json = "{\"path\":\".\"}" });
+        try sched.submitAtSlot(.{ .step_idx = 2, .tool_index = 1 }, .{ .call_id = "d2", .name = "read", .args_json = "{\"path\":\".git\"}" });
+        try sched.submitAtSlot(.{ .step_idx = 2, .tool_index = 2 }, .{ .call_id = "d3", .name = "read", .args_json = "{\"path\":\"empty_dir\"}" });
+        try sched.submitAtSlot(.{ .step_idx = 2, .tool_index = 3 }, .{ .call_id = "img", .name = "read", .args_json = "{\"path\":\"logo.png\"}" });
+        try sched.submitAtSlot(.{ .step_idx = 2, .tool_index = 4 }, .{ .call_id = "miss", .name = "read", .args_json = "{\"path\":\"missing.txt\"}" });
+        const r = try sched.joinAll();
+        try std.testing.expect(!r[0].is_error);
+        try std.testing.expect(std.mem.indexOf(u8, r[0].content, "sub/") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r[0].content, "link_a.py@") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r[0].content, ".git") == null);
+        try std.testing.expect(!r[1].is_error);
+        try std.testing.expect(std.mem.indexOf(u8, r[1].content, "HEAD") != null);
+        try std.testing.expectEqualStrings("(empty directory)\n", r[2].content);
+        try std.testing.expect(!r[3].is_error);
+        try std.testing.expect(std.mem.indexOf(u8, r[3].content, "mime=\"image/png\"") != null);
+        try std.testing.expect(r[4].is_error);
+        try std.testing.expect(std.mem.indexOf(u8, r[4].content, "[READ_ERROR") != null);
+    }
+
+    // 3. >2.5 MiB file: read truncates at 50KB with offset=, yet hashes 100% so edit succeeds without STALE_FILE
+    {
+        var sched = Scheduler.init(l2, io, &jobs, &reg, null, null);
+        try sched.submitAtSlot(.{ .step_idx = 3, .tool_index = 0 }, .{ .call_id = "rbig", .name = "read", .args_json = "{\"path\":\"big.txt\"}" });
+        const r = try sched.joinAll();
+        try std.testing.expect(!r[0].is_error);
+        try std.testing.expect(r[0].content.len <= 52 * 1024);
+        try std.testing.expect(std.mem.indexOf(u8, r[0].content, "of 40000") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r[0].content, "offset=") != null);
+    }
+    {
+        var sched = Scheduler.init(l2, io, &jobs, &reg, null, null);
+        try sched.submitAtSlot(.{ .step_idx = 4, .tool_index = 0 }, .{
+            .call_id = "ebig",
+            .name = "edit",
+            .args_json = "{\"path\":\"big.txt\",\"old_text\":\"line_39999_payload_padding\",\"new_text\":\"line_39999_EDITED_padding\"}",
+        });
+        const r = try sched.joinAll();
+        try std.testing.expect(!r[0].is_error);
+    }
+}
+
+test "edit multi-edits, replace_all, BOM/CRLF preservation, fuzzy fallback, overlap, and write overwrite without prior read" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // File with UTF-8 BOM, CRLF endings, trailing whitespace, smart quotes, em-dash, and NBSP
+    const initial_bytes = "\xEF\xBB\xBFalpha  \r\n“hello” — world\u{00A0}!\r\nbeta\r\nuniq_overlap\r\nfoo\r\nfoo\r\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "bom_crlf.txt", .data = initial_bytes });
+    try tmp.dir.writeFile(io, .{ .sub_path = "unread_write.txt", .data = "old content\n" });
+
+    const ws_rel = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(ws_rel);
+    const blob_dir = try std.fs.path.join(gpa, &.{ ws_rel, "blobs" });
+    defer gpa.free(blob_dir);
+
+    var reg = try Registry.init(gpa, false);
+    defer reg.deinit();
+    var blobs = store.BlobStore.init(blob_dir);
+    var jobs = JobManager.init(gpa, io);
+    defer jobs.deinit();
+    jobs.attachBlobStore(&blobs);
+    try jobs.setWorkspaceRoot(ws_rel);
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const l2 = arena.allocator();
+
+    // Read bom_crlf.txt first (edit requires prior read)
+    {
+        var sched = Scheduler.init(l2, io, &jobs, &reg, null, null);
+        try sched.submitAtSlot(.{ .step_idx = 0, .tool_index = 0 }, .{ .call_id = "r0", .name = "read", .args_json = "{\"path\":\"bom_crlf.txt\"}" });
+        _ = try sched.joinAll();
+    }
+
+    // Empty old_text rejected
+    {
+        var sched = Scheduler.init(l2, io, &jobs, &reg, null, null);
+        try sched.submitAtSlot(.{ .step_idx = 1, .tool_index = 0 }, .{
+            .call_id = "e_empty",
+            .name = "edit",
+            .args_json = "{\"path\":\"bom_crlf.txt\",\"old_text\":\"\",\"new_text\":\"x\"}",
+        });
+        const r = try sched.joinAll();
+        try std.testing.expect(r[0].is_error);
+        try std.testing.expect(std.mem.indexOf(u8, r[0].content, "old_text' must not be empty") != null);
+    }
+
+    // Overlapping edits rejected
+    {
+        var sched = Scheduler.init(l2, io, &jobs, &reg, null, null);
+        try sched.submitAtSlot(.{ .step_idx = 2, .tool_index = 0 }, .{
+            .call_id = "e_ov",
+            .name = "edit",
+            .args_json = "{\"path\":\"bom_crlf.txt\",\"edits\":[{\"old_text\":\"beta\\nuniq\",\"new_text\":\"X\"},{\"old_text\":\"uniq_overlap\",\"new_text\":\"Y\"}]}",
+        });
+        const r = try sched.joinAll();
+        try std.testing.expect(r[0].is_error);
+        try std.testing.expect(std.mem.indexOf(u8, r[0].content, "Overlapping edits") != null);
+    }
+
+    // Approval preview supports edits[] + camelCase + fuzzy
+    {
+        const pv = (try buildApprovalPreviewJsonWithCwd(
+            io,
+            gpa,
+            ws_rel,
+            "edit",
+            "{\"path\":\"bom_crlf.txt\",\"edits\":[{\"oldText\":\"\\\"hello\\\" - world !\",\"newText\":\"hi\"},{\"oldText\":\"beta\",\"newText\":\"BETA\"}]}",
+        )).?;
+        defer gpa.free(pv);
+        try std.testing.expect(std.mem.indexOf(u8, pv, "\"op\":\"+\",\"text\":\"BETA\"") != null);
+    }
+
+    // Multi-edit with JSON-stringified edits + fuzzy match + BOM/CRLF preservation
+    {
+        var sched = Scheduler.init(l2, io, &jobs, &reg, null, null);
+        try sched.submitAtSlot(.{ .step_idx = 3, .tool_index = 0 }, .{
+            .call_id = "e_multi",
+            .name = "edit",
+            .args_json = "{\"path\":\"bom_crlf.txt\",\"edits\":\"[{\\\"oldText\\\":\\\"\\\\\\\"hello\\\\\\\" - world !\\\",\\\"newText\\\":\\\"hi\\\"},{\\\"old_text\\\":\\\"beta\\\",\\\"new_text\\\":\\\"BETA\\\"}]\"}",
+        });
+        const r = try sched.joinAll();
+        try std.testing.expect(!r[0].is_error);
+        const disk = try tmp.dir.readFileAlloc(io, "bom_crlf.txt", gpa, .limited(4096));
+        defer gpa.free(disk);
+        try std.testing.expect(std.mem.startsWith(u8, disk, "\xEF\xBB\xBF"));
+        try std.testing.expect(std.mem.indexOf(u8, disk, "alpha  \r\nhi\r\nBETA\r\nuniq_overlap\r\nfoo\r\nfoo\r\n") != null);
+    }
+
+    // replace_all replaces both "foo" occurrences while keeping BOM + CRLF
+    {
+        var sched = Scheduler.init(l2, io, &jobs, &reg, null, null);
+        try sched.submitAtSlot(.{ .step_idx = 4, .tool_index = 0 }, .{
+            .call_id = "e_all",
+            .name = "edit",
+            .args_json = "{\"path\":\"bom_crlf.txt\",\"old_text\":\"foo\",\"new_text\":\"BAR\",\"replace_all\":\"true\"}",
+        });
+        const r = try sched.joinAll();
+        try std.testing.expect(!r[0].is_error);
+        const disk = try tmp.dir.readFileAlloc(io, "bom_crlf.txt", gpa, .limited(4096));
+        defer gpa.free(disk);
+        try std.testing.expect(std.mem.indexOf(u8, disk, "BAR\r\nBAR\r\n") != null);
+    }
+
+    // write overwrites existing unread file WITHOUT UNREAD_FILE, captures BlobStore snapshot, and updates file_states
+    {
+        var sched = Scheduler.init(l2, io, &jobs, &reg, null, null);
+        try sched.submitAtSlot(.{ .step_idx = 5, .tool_index = 0 }, .{
+            .call_id = "w_over",
+            .name = "write",
+            .args_json = "{\"path\":\"unread_write.txt\",\"content\":\"new content\\n\"}",
+        });
+        const r = try sched.joinAll();
+        try std.testing.expect(!r[0].is_error);
+        try std.testing.expect(std.mem.indexOf(u8, r[0].display_json, "\"op\":\"-\",\"text\":\"old content\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r[0].display_json, "\"op\":\"+\",\"text\":\"new content\"") != null);
+        try std.testing.expect(jobs.edit_snapshots.items.len >= 1);
+    }
+}
+
+test "pure-Zig find and grep: globs, gitignore, symlinks, >4096 files, long lines, regex, context, and modes" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "src/deep");
+    try tmp.dir.createDirPath(io, "many");
+    try tmp.dir.createDirPath(io, "ignored_dir");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".gitignore", .data = "*.log\nignored_dir/\n!keep.log\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "root.py", .data = "def root_fn(): pass\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/deep/mod.py", .data = "line1\nTargetWord 123\nline3\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/skip.log", .data = "TargetWord ignored\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "keep.log", .data = "TargetWord kept\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ignored_dir/nope.py", .data = "TargetWord nope\n" });
+
+    // Create >4100 files in many/ to prove no 4096 pre-cutoff drops src/deep/mod.py
+    for (0..4100) |i| {
+        var name_buf: [64]u8 = undefined;
+        const sub = try std.fmt.bufPrint(&name_buf, "many/f_{d:0>4}.txt", .{i});
+        try tmp.dir.writeFile(io, .{ .sub_path = sub, .data = "filler\n" });
+    }
+
+    // Long line > 16 KiB + binary file + broken symlink + cyclic dir symlink
+    {
+        const long_line = try gpa.alloc(u8, 20_000);
+        defer gpa.free(long_line);
+        @memset(long_line, 'a');
+        @memcpy(long_line[18_000..18_006], "NEEDLE");
+        long_line[19_999] = '\n';
+        try tmp.dir.writeFile(io, .{ .sub_path = "long.txt", .data = long_line });
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "bin.dat", .data = "abc\x00TargetWord" });
+    try tmp.dir.symLink(io, "nonexistent_target", "broken_link.py", .{});
+    try tmp.dir.symLink(io, "..", "src/cycle_link", .{});
+    try tmp.dir.symLink(io, "../root.py", "src/sym_root.py", .{});
+
+    const ws_rel = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(ws_rel);
+
+    var reg = try Registry.init(gpa, false);
+    defer reg.deinit();
+    var jobs = JobManager.init(gpa, io);
+    defer jobs.deinit();
+    try jobs.setWorkspaceRoot(ws_rel);
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const l2 = arena.allocator();
+
+    // 1. find: **/mod.py, *.{py,log}, ./src/**/*.py, missing root error, >4096 files
+    {
+        var sched = Scheduler.init(l2, io, &jobs, &reg, null, null);
+        try sched.submitAtSlot(.{ .step_idx = 0, .tool_index = 0 }, .{ .call_id = "f1", .name = "find", .args_json = "{\"pattern\":\"**/root.py\"}" });
+        try sched.submitAtSlot(.{ .step_idx = 0, .tool_index = 1 }, .{ .call_id = "f2", .name = "find", .args_json = "{\"pattern\":\"./src/**/mod.py\"}" });
+        try sched.submitAtSlot(.{ .step_idx = 0, .tool_index = 2 }, .{ .call_id = "f3", .name = "find", .args_json = "{\"pattern\":\"*.{py,log}\"}" });
+        try sched.submitAtSlot(.{ .step_idx = 0, .tool_index = 3 }, .{ .call_id = "f4", .name = "find", .args_json = "{\"pattern\":\"*.py\",\"path\":\"no_such_dir\"}" });
+        const r = try sched.joinAll();
+        try std.testing.expect(std.mem.indexOf(u8, r[0].content, "root.py") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r[1].content, "src/deep/mod.py") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r[2].content, "keep.log") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r[2].content, "src/sym_root.py") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r[2].content, "skip.log") == null);
+        try std.testing.expect(std.mem.indexOf(u8, r[2].content, "ignored_dir") == null);
+        try std.testing.expect(std.mem.indexOf(u8, r[2].content, "broken_link.py") == null);
+        try std.testing.expect(r[3].is_error);
+        try std.testing.expect(std.mem.indexOf(u8, r[3].content, "[FIND_ERROR") != null);
+    }
+
+    // 2. grep: single file, long line >16KB truncated at 500 bytes, regex + ignore_case + context, modes, invalid regex
+    {
+        var sched = Scheduler.init(l2, io, &jobs, &reg, null, null);
+        try sched.submitAtSlot(.{ .step_idx = 1, .tool_index = 0 }, .{
+            .call_id = "g_single",
+            .name = "grep",
+            .args_json = "{\"pattern\":\"^Target\\\\w+\\\\s+\\\\d{3}$\",\"path\":\"src/deep/mod.py\",\"context\":1}",
+        });
+        try sched.submitAtSlot(.{ .step_idx = 1, .tool_index = 1 }, .{
+            .call_id = "g_long",
+            .name = "grep",
+            .args_json = "{\"pattern\":\"needle\",\"path\":\"long.txt\",\"ignore_case\":true,\"literal\":true}",
+        });
+        try sched.submitAtSlot(.{ .step_idx = 1, .tool_index = 2 }, .{
+            .call_id = "g_files",
+            .name = "grep",
+            .args_json = "{\"pattern\":\"targetword\",\"ignore_case\":\"true\",\"output_mode\":\"files_with_matches\"}",
+        });
+        try sched.submitAtSlot(.{ .step_idx = 1, .tool_index = 3 }, .{
+            .call_id = "g_count",
+            .name = "grep",
+            .args_json = "{\"pattern\":\"TargetWord\",\"output_mode\":\"count\"}",
+        });
+        try sched.submitAtSlot(.{ .step_idx = 1, .tool_index = 4 }, .{
+            .call_id = "g_bad_re",
+            .name = "grep",
+            .args_json = "{\"pattern\":\"(unclosed\"}",
+        });
+        try sched.submitAtSlot(.{ .step_idx = 1, .tool_index = 5 }, .{
+            .call_id = "g_miss",
+            .name = "grep",
+            .args_json = "{\"pattern\":\"x\",\"path\":\"does_not_exist\"}",
+        });
+        const r = try sched.joinAll();
+        try std.testing.expect(!r[0].is_error);
+        try std.testing.expect(std.mem.indexOf(u8, r[0].content, "mod.py-1-line1") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r[0].content, "mod.py:2:TargetWord 123") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r[0].content, "mod.py-3-line3") != null);
+
+        try std.testing.expect(!r[1].is_error);
+        try std.testing.expect(std.mem.indexOf(u8, r[1].content, "... [truncated]") != null);
+
+        try std.testing.expect(!r[2].is_error);
+        try std.testing.expect(std.mem.indexOf(u8, r[2].content, "keep.log") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r[2].content, "bin.dat") == null);
+
+        try std.testing.expect(!r[3].is_error);
+        try std.testing.expect(std.mem.indexOf(u8, r[3].content, "src/deep/mod.py:1") != null);
+
+        try std.testing.expect(r[4].is_error);
+        try std.testing.expect(std.mem.indexOf(u8, r[4].content, "[GREP_ERROR") != null);
+        try std.testing.expect(r[5].is_error);
+        try std.testing.expect(std.mem.indexOf(u8, r[5].content, "[GREP_ERROR") != null);
+    }
+}
+
+test "bash & job: cwd, timeout secs, quiet pipe drain, timeout descendant kill, spill log, guard_note error, non-destructive job wait" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "sub_cwd");
+    try tmp.dir.createDirPath(io, "sb_base");
+    const ws_rel = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(ws_rel);
+    const ws_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, ws_rel, gpa);
+    defer gpa.free(ws_abs);
+    const sb_base_abs = try std.fs.path.join(gpa, &.{ ws_abs, "sb_base" });
+    defer gpa.free(sb_base_abs);
+
+    var reg = try Registry.init(gpa, false);
+    defer reg.deinit();
+    var jobs = JobManager.init(gpa, io);
+    defer jobs.deinit();
+    try jobs.setWorkspaceRoot(ws_abs);
+    const sb_dirs = try jobs.ensureSandboxDirs(sb_base_abs, "bash-fixes");
+    // Lower default_idle_timeout_ms to prove omitted idle_timeout_ms does NOT falsely trigger SUSPECTED_HANG
+    jobs.default_idle_timeout_ms = 60;
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const l2 = arena.allocator();
+
+    // 1. Omitted idle_timeout_ms must NOT falsely detach with [SUSPECTED_HANG]
+    {
+        var sched = Scheduler.init(l2, io, &jobs, &reg, null, null);
+        const args = try std.json.Stringify.valueAlloc(l2, .{ .command = "sleep 0.15 && echo NO_FALSE_HANG" }, .{});
+        try sched.submitAtSlot(.{ .step_idx = 0, .tool_index = 0 }, .{
+            .call_id = "b_no_hang",
+            .name = "bash",
+            .args_json = args,
+            .sandbox_policy = .{ .scope = .unrestricted, .enforcement = .off, .workspace_root = ws_abs, .private_tmp_dir = sb_dirs.tmp_dir },
+        });
+        const r = try sched.joinAll();
+        try std.testing.expect(!r[0].is_error);
+        try std.testing.expect(std.mem.indexOf(u8, r[0].content, "NO_FALSE_HANG") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r[0].content, "SUSPECTED_HANG") == null);
+    }
+
+    // 2. bash cwd valid vs nonexistent ([SANDBOX_ERROR])
+    {
+        var sched = Scheduler.init(l2, io, &jobs, &reg, null, null);
+        try sched.submitAtSlot(.{ .step_idx = 1, .tool_index = 0 }, .{
+            .call_id = "b_cwd_ok",
+            .name = "bash",
+            .args_json = "{\"command\":\"pwd\",\"cwd\":\"sub_cwd\"}",
+            .sandbox_policy = .{ .scope = .unrestricted, .enforcement = .off, .workspace_root = ws_abs, .private_tmp_dir = sb_dirs.tmp_dir },
+        });
+        try sched.submitAtSlot(.{ .step_idx = 1, .tool_index = 1 }, .{
+            .call_id = "b_cwd_bad",
+            .name = "bash",
+            .args_json = "{\"command\":\"pwd\",\"cwd\":\"missing_cwd\"}",
+            .sandbox_policy = .{ .scope = .unrestricted, .enforcement = .off, .workspace_root = ws_abs, .private_tmp_dir = sb_dirs.tmp_dir },
+        });
+        const r = try sched.joinAll();
+        try std.testing.expect(!r[0].is_error);
+        try std.testing.expect(std.mem.indexOf(u8, r[0].content, "sub_cwd") != null);
+        try std.testing.expect(r[1].is_error);
+        try std.testing.expect(std.mem.indexOf(u8, r[1].content, "[SANDBOX_ERROR") != null);
+    }
+
+    // 3. Orphaned quiet pipe holder "(sleep 5) & echo PIPE_FAST" returns quickly (~100ms, not 5000ms)
+    {
+        var sched = Scheduler.init(l2, io, &jobs, &reg, null, null);
+        const t0 = nowMonotonicMs(io);
+        try sched.submitAtSlot(.{ .step_idx = 2, .tool_index = 0 }, .{
+            .call_id = "b_orphan_pipe",
+            .name = "bash",
+            .args_json = "{\"command\":\"(sleep 5 >/dev/null 2>&1) & echo PIPE_FAST\",\"timeout\":5}",
+            .sandbox_policy = .{ .scope = .unrestricted, .enforcement = .off, .workspace_root = ws_abs, .private_tmp_dir = sb_dirs.tmp_dir },
+        });
+        const r = try sched.joinAll();
+        const elapsed = nowMonotonicMs(io) - t0;
+        try std.testing.expect(!r[0].is_error);
+        try std.testing.expect(std.mem.indexOf(u8, r[0].content, "PIPE_FAST") != null);
+        try std.testing.expect(elapsed < 2_500);
+    }
+
+    // 4. Nested `timeout 7 sleep 4` killed cleanly by hard timeout (< 2s)
+    {
+        var sched = Scheduler.init(l2, io, &jobs, &reg, null, null);
+        const t0 = nowMonotonicMs(io);
+        try sched.submitAtSlot(.{ .step_idx = 3, .tool_index = 0 }, .{
+            .call_id = "b_nested_timeout",
+            .name = "bash",
+            .args_json = "{\"command\":\"timeout 7 sleep 4\",\"timeout\":0.12}",
+            .sandbox_policy = .{ .scope = .unrestricted, .enforcement = .off, .workspace_root = ws_abs, .private_tmp_dir = sb_dirs.tmp_dir },
+        });
+        const r = try sched.joinAll();
+        const elapsed = nowMonotonicMs(io) - t0;
+        try std.testing.expect(r[0].is_error);
+        try std.testing.expect(std.mem.indexOf(u8, r[0].content, "HARD_TIMEOUT") != null);
+        try std.testing.expect(elapsed < 2_500);
+    }
+
+    // 5. Truncation spill writes full overflow stream (>32 KiB) to <private_tmp_dir>/zbit-bash-<job_id>.log
+    {
+        var sched = Scheduler.init(l2, io, &jobs, &reg, null, null);
+        try sched.submitAtSlot(.{ .step_idx = 4, .tool_index = 0 }, .{
+            .call_id = "b_spill",
+            .name = "bash",
+            .args_json = "{\"command\":\"seq 1 12000\"}",
+            .sandbox_policy = .{ .scope = .unrestricted, .enforcement = .off, .workspace_root = ws_abs, .private_tmp_dir = sb_dirs.tmp_dir },
+        });
+        const r = try sched.joinAll();
+        try std.testing.expect(!r[0].is_error);
+        try std.testing.expect(r[0].output_truncated);
+        const marker = "zbit-bash-";
+        const mpos = std.mem.indexOf(u8, r[0].content, marker).?;
+        const path_start = std.mem.lastIndexOfScalar(u8, r[0].content[0..mpos], ' ').? + 1;
+        const path_end = std.mem.indexOfScalarPos(u8, r[0].content, mpos, ']').?;
+        const spill_path = r[0].content[path_start..path_end];
+        const spill_data = try std.Io.Dir.cwd().readFileAlloc(io, spill_path, gpa, .limited(512 * 1024));
+        defer gpa.free(spill_data);
+        try std.testing.expect(spill_data.len > 40_000);
+        try std.testing.expect(std.mem.indexOf(u8, spill_data, "\n12000\n") != null);
+    }
+
+    // 6. guard_note observe branch with non-zero exit still sets is_error = true (and appends [sandbox_hint] when sandboxed)
+    {
+        const cap = probeSandboxCapability(io);
+        const enf: SandboxEnforcement = if (cap.available) .auto else .off;
+        var sched = Scheduler.init(l2, io, &jobs, &reg, null, null);
+        try sched.submitAtSlot(.{ .step_idx = 5, .tool_index = 0 }, .{
+            .call_id = "b_guard",
+            .name = "bash",
+            .args_json = "{\"command\":\"echo Permission denied >&2; false # tail -f\"}",
+            .sandbox_policy = .{
+                .scope = .workspace_write,
+                .enforcement = enf,
+                .workspace_root = ws_abs,
+                .private_tmp_dir = sb_dirs.tmp_dir,
+                .private_cache_dir = sb_dirs.cache_dir,
+            },
+        });
+        const r = try sched.joinAll();
+        try std.testing.expect(r[0].is_error);
+        try std.testing.expectEqual(@as(?i32, 1), r[0].exit_code);
+        try std.testing.expect(std.mem.indexOf(u8, r[0].content, "[guard_observe:") != null);
+        if (cap.available) {
+            try std.testing.expect(std.mem.indexOf(u8, r[0].content, "[sandbox_hint]") != null);
+        }
+    }
+
+    // 7. job accepts numeric id, non-destructive wait returns [JOB_RUNNING] without killing, and non-zero completion sets is_error=true
+    {
+        var sched_bg = Scheduler.init(l2, io, &jobs, &reg, null, null);
+        try sched_bg.submitAtSlot(.{ .step_idx = 6, .tool_index = 0 }, .{
+            .call_id = "b_bg_wait",
+            .name = "bash",
+            .args_json = "{\"command\":\"echo STEP1; sleep 0.25; exit 4\",\"background\":true}",
+            .sandbox_policy = .{ .scope = .unrestricted, .enforcement = .off, .workspace_root = ws_abs, .private_tmp_dir = sb_dirs.tmp_dir },
+        });
+        const bg_res = try sched_bg.joinAll();
+        try std.testing.expect(!bg_res[0].is_error);
+        const jnum = jobs.next_job_id - 1;
+        const numeric_id = try l2.print("{d}", .{jnum});
+
+        // Short wait window expires non-destructively while job keeps running
+        var sched_w1 = Scheduler.init(l2, io, &jobs, &reg, null, null);
+        const w1_args = try std.json.Stringify.valueAlloc(l2, .{ .action = "wait", .job_id = numeric_id, .timeout_ms = 60 }, .{});
+        try sched_w1.submitAtSlot(.{ .step_idx = 7, .tool_index = 0 }, .{ .call_id = "jw1", .name = "job", .args_json = w1_args });
+        const w1 = try sched_w1.joinAll();
+        try std.testing.expect(!w1[0].is_error);
+        try std.testing.expect(std.mem.indexOf(u8, w1[0].content, "[JOB_RUNNING") != null);
+        try std.testing.expect(jobs.activeCount() >= 1);
+
+        // Second wait finishes with exit=4 -> is_error = true and exit_code = 4
+        var sched_w2 = Scheduler.init(l2, io, &jobs, &reg, null, null);
+        const w2_args = try std.json.Stringify.valueAlloc(l2, .{ .action = "wait", .job_id = numeric_id, .timeout_ms = 5000 }, .{});
+        try sched_w2.submitAtSlot(.{ .step_idx = 8, .tool_index = 0 }, .{ .call_id = "jw2", .name = "job", .args_json = w2_args });
+        const w2 = try sched_w2.joinAll();
+        try std.testing.expect(w2[0].is_error);
+        try std.testing.expectEqual(@as(?i32, 4), w2[0].exit_code);
+        try std.testing.expect(std.mem.indexOf(u8, w2[0].content, "STEP1") != null);
+    }
 }
