@@ -45,7 +45,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from tui_e2e_lib import (  # noqa: E402
     BURST_REPLY, ROOT_DIR, ZBIT_BIN, MockOpenAIState, PtySession, ThreadingServer,
-    VirtualScreen, make_handler, run_cli,
+    VirtualScreen, focus_reply_chunks, make_handler, run_cli,
 )
 
 
@@ -429,8 +429,31 @@ def check_focus_content(root: Path, env: dict[str, str], port: int, mock: MockOp
         wait("每次询问")
         snapshot("status")
         session.write(esc)
-        wait("── 命令")
-        assert "/status" in session.screen.full_text() and "▸ /status" not in session.screen.full_text()
+        wait("问点什么")
+        assert "/status" not in session.screen.full_text()
+        # Keyword and shortcut searches are local, even when the query contains spaces.
+        requests_before = len(mock.focus_requests)
+        for query in ("/Ctrl+P 6", "/宽度"):
+            session.write(query.encode() + b"\r")
+            wait("▸ 时间线宽度")
+            if query == "/宽度":
+                snapshot("timeline-width")
+            session.write(b"\x1b[C")
+            wait("宽屏")
+            session.write(esc)
+            wait("── 命令")
+            session.write(esc)
+            wait("问点什么")
+        session.write(b"/Ctrl+P 9\r")
+        wait("作为文本发送")
+        snapshot("local-command-guard")
+        session.write(esc)
+        wait("问点什么")
+        assert "作为文本发送" not in session.screen.full_text()
+        assert len(mock.focus_requests) == requests_before
+        session.write(b"/timeline \r")
+        wait("时间线宽度")
+        assert "适中" in session.screen.full_text()
         session.write(esc)
         wait("问点什么")
         # Excluded names must not appear even before the query is narrowed.
@@ -475,11 +498,14 @@ def check_focus_content(root: Path, env: dict[str, str], port: int, mock: MockOp
             info_row = 30 if width < 90 else 31
             assert "询问 · fixture-vision" in session.screen.row_text(info_row)
             if width == 42:
+                assert "@ 文件" in view and "/ 命令" in view
                 # Real input, a transient notice, overlays and Esc must all
                 # preserve the editor rules, model row and telemetry columns.
                 identity = session.screen.row_text(30)
                 speed_col = session.screen.grid[31].index("»")
                 for keys, label in ((b"draft", "draft"), (b"\x13", "已暂存"), (b"\x10", "▸ 模型"),
+                                    (b"\x1b[B" * 4, "Enter 预览"), (b"\x1b[B", "Enter 布局"),
+                                    (b"\r", "时间线宽度"), (esc, "Enter 布局"),
                                     (esc, "END_1"), (b"/", "── 命令"), (esc, "END_1"),
                                     (clear + b"@chart", "@assets/chart.png"), (esc, "END_1")):
                     session.write(keys)
@@ -726,8 +752,6 @@ def main() -> int:
                 dock.wait_for(lambda s: "设置 / 主题" in s.full_text(), timeout=4, desc="direct theme picker")
                 assert "深色" in dock.screen.full_text() and "dark" not in dock.screen.full_text()
                 dock.write(b"\x1b")
-                dock.wait_for(lambda s: home_query(s, "/theme"), timeout=4, desc="restore theme query")
-                dock.write(b"\x1b")
                 dock.wait_for(lambda s: "问点什么" in s.row_text(entry_row), timeout=4, desc="close theme search")
                 dock.write(b"/theme ")
                 dock.wait_for(lambda s: home_query(s, "/theme ") and "fn retry" in s.full_text()
@@ -873,7 +897,8 @@ def main() -> int:
                 dock.write(b"t")
                 dock.wait_for(lambda s: "设置 / 时间线" in s.full_text() and "修复测试" in s.full_text(),
                               timeout=4, desc="timeline preview")
-                dock.write(b"\x1b[B" * 4)
+                assert "时间线宽度" in dock.screen.full_text()
+                dock.write(b"\x1b[C" * 2)
                 dock.wait_for(lambda s: "zig build test" in s.full_text() and "+ expect(n == 3)" in s.full_text(),
                               timeout=4, desc="expanded timeline preview")
                 dock.write(b"\x1b")
@@ -1345,12 +1370,182 @@ def main() -> int:
             raise
 
         check_focus_content(tmp_root, env, port, mock_state)
+        check_subagent_e2e(tmp_root, env, port, mock_state)
         print("tui_pty_e2e.py OK: all PTY, SGR, Markdown, folding, sticky-header, and leak checks passed")
         return 0
     finally:
         server.shutdown()
         server.server_close()
         shutil.rmtree(tmp_root, ignore_errors=True)
+
+
+def check_subagent_e2e(tmp_root: Path, base_env: dict[str, str], port: int, mock_state: MockOpenAIState) -> None:
+    """10 end-to-end PTY checks for Wave 4 subagent tree, cards, /agents switcher, FIFO queue & worktree isolation."""
+    sub_root = tmp_root / "subagent_pty"
+    sub_home = sub_root / "home"
+    sub_cfg = sub_root / "cfg"
+    sub_ws = sub_root / "repo"
+    sub_ws.mkdir(parents=True, exist_ok=True)
+    sub_home.mkdir(parents=True, exist_ok=True)
+    (sub_cfg / "agents").mkdir(parents=True, exist_ok=True)
+
+    subprocess.run(["git", "init"], cwd=sub_ws, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    (sub_ws / "hello.txt").write_text("root_v1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "hello.txt"], cwd=sub_ws, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@e", "commit", "-m", "init"],
+        cwd=sub_ws,
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    (sub_cfg / "agents" / "wt_pty.md").write_text(
+        "---\nname: wt_pty\ntools: read, bash\nisolation: worktree\npermission_mode: ask\n---\nIsolated worker.\n",
+        encoding="utf-8",
+    )
+
+    s_env = dict(base_env)
+    s_env["HOME"] = str(sub_home)
+    s_env["ZBIT_CONFIG_DIR"] = str(sub_cfg)
+    s_env["LC_ALL"] = "C.UTF-8"
+    s_env["ZBIT_FOCUS"] = "0"
+    s_env.pop("OPENAI_API_KEY", None)
+    for var in ("DISPLAY", "WAYLAND_DISPLAY"):
+        s_env.pop(var, None)
+
+    run_cli(["config", "set", "provider.base_url", f"http://127.0.0.1:{port}/subagent"], sub_ws, s_env)
+    run_cli(["config", "set", "provider.api_key", "demo-subagent-key"], sub_ws, s_env)
+    run_cli(["config", "set", "model", "mock-subagent"], sub_ws, s_env)
+    run_cli(["config", "set", "tui.theme", "dark"], sub_ws, s_env)
+    run_cli(["config", "set", "tui.language", "en"], sub_ws, s_env)
+
+    sess_a = PtySession(sub_ws, s_env, cols=128, rows=32, extra_args=["--permission-mode", "ask"])
+    try:
+        sess_a.wait_for(lambda s: "Message zbit" in s.full_text() or " > " in s.full_text(), timeout=8.0, desc="subagent PTY A boot")
+
+        # 1 & 2: Background explore spawn -> AGENTS sidebar tree + collapsible subagent card live
+        mock_state.subagent_release_bg.clear()
+        sess_a.write(b"spawn bg explore\r")
+        sess_a.wait_for(
+            lambda s: "AGENTS" in s.full_text() and "root" in s.full_text() and "explore" in s.full_text() and "PTY_BG_INSPECT" in s.full_text(),
+            timeout=8.0,
+            desc="1-2: AGENTS sidebar tree + live subagent card render",
+        )
+        # Release background child -> 3: completion summary updates card cleanly without leaking child tool call into root
+        mock_state.subagent_release_bg.set()
+        sess_a.wait_for(
+            lambda s: "CHILD_REPORT_OK" in s.full_text() and "BG_SPAWNED_OK" in s.full_text(),
+            timeout=8.0,
+            desc="3: subagent completion summary renders cleanly without leaking child tool into root",
+        )
+        assert "hello.txt" not in sess_a.screen.full_text(), f"Child tool target leaked to root:\n{sess_a.screen.full_text()}"
+
+        # Toggle fold via mouse click on the subagent card row to expand detail row ("session sub_"), then collapse
+        card_row = next(
+            r for r in range(sess_a.screen.rows)
+            if "CHILD_REPORT_OK" in sess_a.screen.row_text(r)
+        )
+        sess_a.write(f"\x1b[<0;5;{card_row + 1}M\x1b[<0;5;{card_row + 1}m".encode("ascii"))
+        sess_a.wait_for(lambda s: "session sub_" in s.full_text(), timeout=5.0, desc="2b: click expands subagent card detail row")
+        sess_a.write(f"\x1b[<0;5;{card_row + 1}M\x1b[<0;5;{card_row + 1}m".encode("ascii"))
+        sess_a.wait_for(lambda s: "session sub_" not in s.full_text(), timeout=5.0, desc="2c: second click collapses subagent card detail row")
+
+        # 4: /agents picker opens real session/children modal
+        sess_a.write(b"/agents\r")
+        sess_a.wait_for(
+            lambda s: "Agents" in s.full_text() and "root" in s.full_text() and "explore" in s.full_text() and "sub_" in s.full_text(),
+            timeout=5.0,
+            desc="4: /agents picker modal lists root + child",
+        )
+
+        # 5: Enter inspects child transcript read-only via session/messages(session_id)
+        sess_a.write(b"\r")
+        sess_a.wait_for(
+            lambda s: "READ-ONLY" in s.full_text() and "CHILD_REPORT_OK" in s.full_text() and "hello.txt" in s.full_text() and "BG_SPAWNED_OK" not in s.full_text(),
+            timeout=8.0,
+            desc="5: read-only child transcript hydrated and isolated from root",
+        )
+
+        # 6: Esc returns cleanly to root view without mutating root state
+        sess_a.write(b"\x1b")
+        sess_a.wait_for(
+            lambda s: "READ-ONLY" not in s.full_text() and "BG_SPAWNED_OK" in s.full_text() and "hello.txt" not in s.full_text(),
+            timeout=5.0,
+            desc="6: Esc returns cleanly to root transcript",
+        )
+
+        # 7 & 10a: Single foreground worktree subagent runs bash in ask mode -> composite approval modal -> isolated dirty file
+        sess_a.write(b"spawn single wt_pty\r")
+        sess_a.wait_for(
+            lambda s: "Approval Required" in s.full_text() and "[wt_pty] sub_" in s.full_text(),
+            timeout=8.0,
+            desc="7: child bash approval displays source Agent: [wt_pty] sub_...",
+        )
+        sess_a.write(b"y")
+        sess_a.wait_for(lambda s: "ROOT_WT_SINGLE_DONE" in s.full_text(), timeout=10.0, desc="7b: single worktree child completes after y")
+        assert not (sub_ws / "wt_marker.txt").exists(), "Worktree write leaked into parent repository cwd!"
+        parent_st = subprocess.check_output(["git", "status", "--porcelain"], cwd=sub_ws, text=True).strip()
+        assert parent_st == "", f"Expected clean parent repo status, got: {parent_st!r}"
+
+        # 8: Dual concurrent foreground subagents raise concurrent bash approvals -> FIFO queue [1/2 queued] without overwrite
+        sess_a.write(b"spawn dual concurrent\r")
+        sess_a.wait_for(
+            lambda s: "Approval Required" in s.full_text() and "[1/2 queued]" in s.full_text() and "[wt_pty] sub_" in s.full_text(),
+            timeout=10.0,
+            desc="8: concurrent subagent approvals queued FIFO ([1/2 queued])",
+        )
+        sess_a.write(b"y")
+        sess_a.wait_for(
+            lambda s: "Approval Required" in s.full_text() and "[1/2 queued]" not in s.full_text() and "[wt_pty] sub_" in s.full_text(),
+            timeout=8.0,
+            desc="8b: second queued approval promoted cleanly",
+        )
+        sess_a.write(b"y")
+        sess_a.wait_for(lambda s: "ROOT_DUAL_DONE" in s.full_text(), timeout=10.0, desc="8c: both concurrent subagents finish cleanly")
+
+        sess_a.close_and_assert_clean()
+    finally:
+        if sess_a.proc.poll() is None:
+            sess_a.proc.kill()
+            sess_a.proc.wait(timeout=5)
+        mock_state.subagent_release_bg.set()
+
+    # Check clean worktrees were auto-removed while dirty single worktree was preserved
+    wt_entries = subprocess.check_output(["git", "worktree", "list", "--porcelain"], cwd=sub_ws, text=True)
+    wt_paths = [line[len("worktree "):] for line in wt_entries.splitlines() if line.startswith("worktree ")]
+    assert len(wt_paths) == 2, f"Expected parent + 1 preserved dirty worktree (clean dual worktrees removed), got: {wt_paths}"
+
+    # 9 & 10b: Targeted cancel via /agents 'x' on slow child + clean double-Ctrl+C exit (0 leaks)
+    mock_state.subagent_cancel_hold.clear()
+    sess_b = PtySession(sub_ws, s_env, cols=128, rows=32, extra_args=["--permission-mode", "ask"])
+    try:
+        sess_b.wait_for(lambda s: "Message zbit" in s.full_text() or " > " in s.full_text(), timeout=8.0, desc="subagent PTY B boot")
+        sess_b.write(b"spawn slow cancel\r")
+        sess_b.wait_for(
+            lambda s: "BG_SLOW_SPAWNED" in s.full_text() and "PTY_SLOW_CANCEL" in s.full_text(),
+            timeout=8.0,
+            desc="9a: slow child spawned in background",
+        )
+        sess_b.write(b"/agents\r")
+        sess_b.wait_for(
+            lambda s: "Agents" in s.full_text() and "PTY_SLOW_CANCEL" in s.full_text(),
+            timeout=5.0,
+            desc="9b: /agents opens with active slow child selected",
+        )
+        sess_b.write(b"x")
+        sess_b.wait_for(
+            lambda s: "interrupted" in s.full_text() or "interrupting child" in s.full_text(),
+            timeout=8.0,
+            desc="9c: targeted 'x' cancels slow child via turn/interrupt(session_id)",
+        )
+        sess_b.write(b"\x1b")
+        sess_b.wait_for(lambda s: "Agents" not in s.full_text(), timeout=5.0, desc="9d: Esc closes /agents cleanly")
+        sess_b.close_and_assert_clean()
+    finally:
+        mock_state.subagent_cancel_hold.set()
+        if sess_b.proc.poll() is None:
+            sess_b.proc.kill()
+            sess_b.proc.wait(timeout=5)
 
 
 if __name__ == "__main__":

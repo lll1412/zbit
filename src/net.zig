@@ -10,7 +10,296 @@ const mem_mod = @import("mem.zig");
 pub const NetCaps = struct {
     first_byte_timeout_ms: u32 = 300_000,
     read_idle_timeout_ms: u32 = 120_000,
+    attempt_timeout_ms: u32 = 0,
     max_sse_frame_bytes: usize = 2 * 1024 * 1024,
+};
+
+/// 跨线程 HTTP 传输取消与唤醒信号：通过非阻塞唤醒管道立即打断 poll 等待，并在锁保护下 shutdown 在途 socket。
+pub const CancelSignal = struct {
+    mutex: std.Io.Mutex = .init,
+    read_fd: std.posix.fd_t = -1,
+    write_fd: std.posix.fd_t = -1,
+    active_sock_fd: std.posix.fd_t = -1,
+    cancelled_through: std.atomic.Value(u64) = .init(0),
+
+    pub fn init(io: std.Io) !CancelSignal {
+        const fds = try createNonBlockingPipe(io);
+        return .{
+            .read_fd = fds[0],
+            .write_fd = fds[1],
+        };
+    }
+
+    pub fn deinit(self: *CancelSignal, io: std.Io) void {
+        self.mutex.lockUncancelable(io);
+        const rfd = self.read_fd;
+        const wfd = self.write_fd;
+        self.read_fd = -1;
+        self.write_fd = -1;
+        self.active_sock_fd = -1;
+        self.mutex.unlock(io);
+        if (rfd >= 0) (std.Io.File{ .handle = rfd, .flags = .{ .nonblocking = true } }).close(io);
+        if (wfd >= 0) (std.Io.File{ .handle = wfd, .flags = .{ .nonblocking = true } }).close(io);
+    }
+
+    /// 触发至 `epoch` 为止的取消信号，唤醒所有等待线程并立即打断在途 socket 读阻塞。
+    pub fn triggerEpoch(self: *CancelSignal, io: std.Io, epoch: u64) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (epoch > self.cancelled_through.load(.acquire)) {
+            self.cancelled_through.store(epoch, .release);
+        }
+        self.wakeLocked();
+    }
+
+    /// 触发当前信号的简化入口（用于独立单次请求取消）。
+    pub fn trigger(self: *CancelSignal, io: std.Io) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const cur = self.cancelled_through.load(.acquire);
+        if (cur == 0) {
+            self.cancelled_through.store(1, .release);
+        } else {
+            self.cancelled_through.store(cur, .release);
+        }
+        self.wakeLocked();
+    }
+
+    /// 仅当 `epoch` 尚未被取消时排空管道内旧唤醒字节；绝不误清已到达的新取消信号。
+    pub fn prepareEpoch(self: *CancelSignal, io: std.Io, epoch: u64) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.cancelled_through.load(.acquire) >= epoch) return;
+        self.drainPipeLocked();
+    }
+
+    pub fn isCancelledFor(self: *const CancelSignal, epoch: u64) bool {
+        return self.cancelled_through.load(.acquire) >= epoch;
+    }
+
+    /// 绑定当前尝试的底层 socket fd（`borrowed_in_cb` 至 `detachSocket` 为止）；若已取消则返回 `error.Interrupted`。
+    pub fn attachSocket(self: *CancelSignal, io: std.Io, epoch: u64, sock_fd: std.posix.fd_t) !void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.cancelled_through.load(.acquire) >= epoch) return error.Interrupted;
+        self.active_sock_fd = sock_fd;
+    }
+
+    pub fn detachSocket(self: *CancelSignal, io: std.Io, sock_fd: std.posix.fd_t) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.active_sock_fd == sock_fd) self.active_sock_fd = -1;
+    }
+
+    fn wakeLocked(self: *CancelSignal) void {
+        if (self.write_fd >= 0) {
+            const byte = [1]u8{1};
+            while (true) {
+                const rc = std.posix.system.write(self.write_fd, &byte, 1);
+                switch (std.posix.errno(rc)) {
+                    .INTR => continue,
+                    else => break,
+                }
+            }
+        }
+        if (self.active_sock_fd >= 0) {
+            _ = std.posix.system.shutdown(self.active_sock_fd, std.posix.SHUT.RDWR);
+        }
+    }
+
+    fn drainPipeLocked(self: *CancelSignal) void {
+        if (self.read_fd < 0) return;
+        var buf: [64]u8 = undefined;
+        while (true) {
+            const rc = std.posix.system.read(self.read_fd, &buf, buf.len);
+            switch (std.posix.errno(rc)) {
+                .SUCCESS => {
+                    if (rc == 0) break;
+                },
+                .INTR => continue,
+                else => break,
+            }
+        }
+    }
+};
+
+pub const CancelWatch = struct {
+    /// borrowed_in_cb: must remain valid for the duration of the wait/request.
+    signal: ?*CancelSignal = null,
+    epoch: u64 = 1,
+    /// borrowed_in_cb: optional legacy atomic cancel flag.
+    cancel_flag: ?*const std.atomic.Value(bool) = null,
+
+    pub fn isCancelled(self: CancelWatch) bool {
+        if (self.cancel_flag) |cf| {
+            if (cf.load(.acquire)) return true;
+        }
+        if (self.signal) |sig| {
+            return sig.isCancelledFor(self.epoch);
+        }
+        return false;
+    }
+};
+
+/// 等待 socket 可读或取消信号唤醒；超时返回 `error.ConnectionTimedOut`，取消返回 `error.Interrupted`。
+pub fn waitReadableOrCancel(io: std.Io, sock_fd: std.posix.fd_t, watch: CancelWatch, timeout_ms: u32) !void {
+    if (watch.isCancelled()) return error.Interrupted;
+    if (sock_fd < 0) return;
+    const os_tag = @import("builtin").os.tag;
+    if (os_tag != .linux and !os_tag.isDarwin()) return;
+
+    const start_ms = nowMonotonicMsNet(io);
+    while (true) {
+        if (watch.isCancelled()) return error.Interrupted;
+
+        var slice_ms: i32 = -1;
+        if (timeout_ms > 0) {
+            const elapsed_i64 = nowMonotonicMsNet(io) - start_ms;
+            const elapsed: u64 = @intCast(@max(@as(i64, 0), elapsed_i64));
+            if (elapsed >= timeout_ms) return error.ConnectionTimedOut;
+            const rem: u64 = @as(u64, timeout_ms) - elapsed;
+            slice_ms = @intCast(@min(rem, @as(u64, std.math.maxInt(i32))));
+        }
+
+        const wake_fd: std.posix.fd_t = if (watch.signal) |sig| blk: {
+            sig.mutex.lockUncancelable(io);
+            defer sig.mutex.unlock(io);
+            if (sig.isCancelledFor(watch.epoch)) return error.Interrupted;
+            break :blk sig.read_fd;
+        } else -1;
+
+        if (watch.cancel_flag != null and (slice_ms < 0 or slice_ms > 25)) {
+            slice_ms = 25;
+        }
+
+        var fds: [2]std.posix.pollfd = undefined;
+        var nfds: usize = 1;
+        fds[0] = .{
+            .fd = sock_fd,
+            .events = std.posix.POLL.IN,
+            .revents = 0,
+        };
+        if (wake_fd >= 0) {
+            fds[1] = .{
+                .fd = wake_fd,
+                .events = std.posix.POLL.IN,
+                .revents = 0,
+            };
+            nfds = 2;
+        }
+
+        const ready = try std.posix.poll(fds[0..nfds], slice_ms);
+        if (watch.isCancelled()) return error.Interrupted;
+        if (ready == 0) continue;
+
+        if (nfds == 2 and (fds[1].revents & std.posix.POLL.IN) != 0) {
+            if (watch.signal) |sig| {
+                sig.mutex.lockUncancelable(io);
+                const cancelled = sig.isCancelledFor(watch.epoch);
+                if (!cancelled) sig.drainPipeLocked();
+                sig.mutex.unlock(io);
+                if (cancelled) return error.Interrupted;
+            }
+        }
+
+        const rev = fds[0].revents;
+        if ((rev & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0) {
+            return;
+        }
+    }
+}
+
+/// Enforces a hard deadline on blocking socket reads (`receiveHead`, error-body reads, `fetchModels`)
+/// without `SO_RCVTIMEO` (which triggers `EAGAIN` panics in Zig 0.17.1 Debug `netReadPosix`).
+/// `watch` holds borrowed pointers valid between `begin()` and `end()`.
+pub const SocketDeadlineGuard = struct {
+    io: std.Io,
+    sock_fd: std.posix.fd_t,
+    timeout_ms: u32,
+    watch: CancelWatch = .{},
+    done_read_fd: std.posix.fd_t = -1,
+    done_write_fd: std.posix.fd_t = -1,
+    timed_out: std.atomic.Value(bool) = .init(false),
+    group: std.Io.Group = .init,
+    started: bool = false,
+
+    pub fn begin(self: *SocketDeadlineGuard) void {
+        if (self.sock_fd < 0 or self.timeout_ms == 0) return;
+        const os_tag = @import("builtin").os.tag;
+        if (os_tag != .linux and !os_tag.isDarwin()) return;
+        const fds = createNonBlockingPipe(self.io) catch return;
+        self.done_read_fd = fds[0];
+        self.done_write_fd = fds[1];
+        self.started = true;
+        self.group.concurrent(self.io, watchTask, .{self}) catch {
+            self.started = false;
+            (std.Io.File{ .handle = self.done_read_fd, .flags = .{ .nonblocking = true } }).close(self.io);
+            (std.Io.File{ .handle = self.done_write_fd, .flags = .{ .nonblocking = true } }).close(self.io);
+            self.done_read_fd = -1;
+            self.done_write_fd = -1;
+        };
+    }
+
+    pub fn end(self: *SocketDeadlineGuard) void {
+        if (self.started) {
+            if (self.done_write_fd >= 0) {
+                const byte = [1]u8{1};
+                while (true) {
+                    const rc = std.posix.system.write(self.done_write_fd, &byte, 1);
+                    switch (std.posix.errno(rc)) {
+                        .INTR => continue,
+                        else => break,
+                    }
+                }
+            }
+            self.group.await(self.io) catch {};
+            self.started = false;
+        }
+        if (self.done_read_fd >= 0) {
+            (std.Io.File{ .handle = self.done_read_fd, .flags = .{ .nonblocking = true } }).close(self.io);
+            self.done_read_fd = -1;
+        }
+        if (self.done_write_fd >= 0) {
+            (std.Io.File{ .handle = self.done_write_fd, .flags = .{ .nonblocking = true } }).close(self.io);
+            self.done_write_fd = -1;
+        }
+    }
+
+    pub fn didTimeOut(self: *const SocketDeadlineGuard) bool {
+        return self.timed_out.load(.acquire);
+    }
+
+    fn watchTask(self: *SocketDeadlineGuard) void {
+        const start_ms = nowMonotonicMsNet(self.io);
+        while (true) {
+            if (self.watch.isCancelled()) {
+                if (self.sock_fd >= 0) _ = std.posix.system.shutdown(self.sock_fd, std.posix.SHUT.RDWR);
+                return;
+            }
+            const elapsed_i64 = nowMonotonicMsNet(self.io) - start_ms;
+            const elapsed: u64 = @intCast(@max(@as(i64, 0), elapsed_i64));
+            if (elapsed >= self.timeout_ms) {
+                self.timed_out.store(true, .release);
+                if (self.sock_fd >= 0) _ = std.posix.system.shutdown(self.sock_fd, std.posix.SHUT.RDWR);
+                return;
+            }
+            const rem: u64 = @as(u64, self.timeout_ms) - elapsed;
+            const slice_ms: i32 = if (self.watch.cancel_flag != null or self.watch.signal != null)
+                @intCast(@min(rem, @as(u64, 25)))
+            else
+                @intCast(@min(rem, @as(u64, std.math.maxInt(i32))));
+
+            var fds = [_]std.posix.pollfd{.{
+                .fd = self.done_read_fd,
+                .events = std.posix.POLL.IN,
+                .revents = 0,
+            }};
+            const ready = std.posix.poll(&fds, slice_ms) catch return;
+            if (ready > 0 and (fds[0].revents & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR)) != 0) {
+                return;
+            }
+        }
+    }
 };
 
 /// 为底层 TCP/Unix socket 设置接收超时（POSIX SO_RCVTIMEO）；仅作尽最大努力保护，避免死连接永久挂死。
@@ -159,6 +448,46 @@ pub const SseScanner = struct {
 
 // ════════════════ § 2 内部辅助与测试 ════════════════
 
+fn nowMonotonicMsNet(io: std.Io) i64 {
+    return @intCast(@divTrunc(std.Io.Timestamp.now(io, .awake).nanoseconds, std.time.ns_per_ms));
+}
+
+fn setCloexecAndNonblock(fd: std.posix.fd_t) !void {
+    const cloexec_arg: c_int = @intCast(std.posix.FD_CLOEXEC);
+    _ = std.posix.system.fcntl(fd, std.posix.F.SETFD, cloexec_arg);
+    const cur_fl = std.posix.system.fcntl(fd, std.posix.F.GETFL, @as(c_int, 0));
+    if (cur_fl < 0) return error.PipeFailed;
+    const nonblock_bit: c_int = @intCast(@as(usize, 1) << @bitOffsetOf(std.posix.O, "NONBLOCK"));
+    const rc = std.posix.system.fcntl(fd, std.posix.F.SETFL, @as(c_int, @intCast(cur_fl)) | nonblock_bit);
+    if (rc < 0) return error.PipeFailed;
+}
+
+fn createNonBlockingPipe(io: std.Io) ![2]std.posix.fd_t {
+    const os_tag = @import("builtin").os.tag;
+    var fds: [2]std.posix.fd_t = .{ -1, -1 };
+    if (comptime os_tag == .linux) {
+        const rc = std.posix.system.pipe2(&fds, std.posix.O{ .CLOEXEC = true, .NONBLOCK = true });
+        switch (std.posix.errno(rc)) {
+            .SUCCESS => return fds,
+            else => return error.PipeFailed,
+        }
+    } else {
+        const rc = std.posix.system.pipe(&fds);
+        switch (std.posix.errno(rc)) {
+            .SUCCESS => {
+                errdefer {
+                    if (fds[0] >= 0) (std.Io.File{ .handle = fds[0], .flags = .{ .nonblocking = false } }).close(io);
+                    if (fds[1] >= 0) (std.Io.File{ .handle = fds[1], .flags = .{ .nonblocking = false } }).close(io);
+                }
+                try setCloexecAndNonblock(fds[0]);
+                try setCloexecAndNonblock(fds[1]);
+                return fds;
+            },
+            else => return error.PipeFailed,
+        }
+    }
+}
+
 const LineEnd = struct {
     content_end: usize,
     next_pos: usize,
@@ -257,4 +586,73 @@ test "SseScanner handles split CRLF boundary and too_large with zero allocations
         else => return error.TestUnexpectedResult,
     }
     try std.testing.expectEqual(@as(usize, 0), counting.alloc_calls);
+}
+
+test "CancelSignal wakes waitReadableOrCancel immediately on stalled socket and honors timeout" {
+    const io = std.testing.io;
+    const pair = try UnixSocketPair.create();
+    const s = pair.serverFile();
+    const c = pair.clientFile();
+    defer s.close(io);
+    defer c.close(io);
+
+    // 1. Timeout when no data arrives and not cancelled
+    try std.testing.expectError(
+        error.ConnectionTimedOut,
+        waitReadableOrCancel(io, pair.server_fd, .{}, 25),
+    );
+
+    // 2. CancelSignal wakes blocked waitReadableOrCancel immediately (before 5s timeout)
+    var sig = try CancelSignal.init(io);
+    defer sig.deinit(io);
+    sig.prepareEpoch(io, 1);
+
+    const Trigger = struct {
+        io: std.Io,
+        sig: *CancelSignal,
+        fn run(self: @This()) void {
+            self.io.sleep(.fromMilliseconds(15), .awake) catch {};
+            self.sig.triggerEpoch(self.io, 1);
+        }
+    };
+    var g: std.Io.Group = .init;
+    try g.concurrent(io, Trigger.run, .{Trigger{ .io = io, .sig = &sig }});
+    const t0 = nowMonotonicMsNet(io);
+    try std.testing.expectError(
+        error.Interrupted,
+        waitReadableOrCancel(io, pair.server_fd, .{ .signal = &sig, .epoch = 1 }, 5_000),
+    );
+    const elapsed = nowMonotonicMsNet(io) - t0;
+    try g.await(io);
+    try std.testing.expect(elapsed < 1_000);
+
+    // 3. Epoch separation: epoch 2 is NOT cancelled by epoch 1 trigger, and prepareEpoch(2) drains pipe
+    sig.prepareEpoch(io, 2);
+    try std.testing.expect(!sig.isCancelledFor(2));
+    try c.writeStreamingAll(io, "ok");
+    try waitReadableOrCancel(io, pair.server_fd, .{ .signal = &sig, .epoch = 2 }, 500);
+}
+
+test "SocketDeadlineGuard shuts down stalled blocking read after timeout" {
+    const io = std.testing.io;
+    const pair = try UnixSocketPair.create();
+    const s = pair.serverFile();
+    const c = pair.clientFile();
+    defer s.close(io);
+    defer c.close(io);
+
+    var guard: SocketDeadlineGuard = .{
+        .io = io,
+        .sock_fd = pair.server_fd,
+        .timeout_ms = 30,
+    };
+    guard.begin();
+    defer guard.end();
+
+    var buf: [16]u8 = undefined;
+    var r = s.reader(io, &buf);
+    var dst: [8]u8 = undefined;
+    const n = r.interface.readSliceShort(&dst) catch 0;
+    try std.testing.expectEqual(@as(usize, 0), n);
+    try std.testing.expect(guard.didTimeOut());
 }

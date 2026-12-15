@@ -61,6 +61,60 @@ pub const TodoStatus = enum {
     }
 };
 
+pub const SubagentStatus = enum {
+    spawned,
+    running,
+    waiting,
+    completed,
+    interrupted,
+    failed,
+    needs_reconciliation,
+
+    /// `s` is borrowed_in_cb for comparison only; no slice is retained.
+    pub fn fromStr(s: []const u8) SubagentStatus {
+        if (std.mem.eql(u8, s, "spawned")) return .spawned;
+        if (std.mem.eql(u8, s, "running")) return .running;
+        if (std.mem.eql(u8, s, "waiting")) return .waiting;
+        if (std.mem.eql(u8, s, "completed") or std.mem.eql(u8, s, "done")) return .completed;
+        if (std.mem.eql(u8, s, "interrupted") or std.mem.eql(u8, s, "cancelled")) return .interrupted;
+        if (std.mem.eql(u8, s, "failed") or std.mem.eql(u8, s, "error")) return .failed;
+        if (std.mem.eql(u8, s, "needs_reconciliation") or std.mem.eql(u8, s, "needs_reconcile")) return .needs_reconciliation;
+        return .running;
+    }
+
+    pub fn isActive(self: SubagentStatus) bool {
+        return switch (self) {
+            .spawned, .running, .waiting => true,
+            else => false,
+        };
+    }
+
+    /// Returns static literal (`immutable_shared`).
+    pub fn shortLabel(self: SubagentStatus) []const u8 {
+        return switch (self) {
+            .spawned => "spawned",
+            .running => "running",
+            .waiting => "waiting",
+            .completed => "completed",
+            .interrupted => "interrupted",
+            .failed => "failed",
+            .needs_reconciliation => "needs_reconcile",
+        };
+    }
+
+    /// Returns static literal (`immutable_shared`).
+    pub fn glyph(self: SubagentStatus) []const u8 {
+        return switch (self) {
+            .spawned, .running => "◐",
+            .waiting => "◷",
+            .completed => "✓",
+            .interrupted => "⊘",
+            .failed => "✕",
+            .needs_reconciliation => "⚠",
+        };
+    }
+};
+
 pub const TodoItem = struct {
     text: []u8,
     status: TodoStatus,

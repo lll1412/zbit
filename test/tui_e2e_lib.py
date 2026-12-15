@@ -42,6 +42,12 @@ ZBIT_BIN = ROOT_DIR / "zig-out" / "bin" / "zbit"
 BURST_REPLY = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 
 
+def focus_reply_chunks(number: int) -> list[str]:
+    return ["1. Outer\n   - inner\n2. Finish\n\n", "| Route | Status | Info |\n|---|---:|:---:|\n",
+            "| alpha | 201 | A\\|B |\n| 中文 | 42 | OK |\n\n",
+            "![Chart](assets/chart.png)\n", f"END_{number}\n"]
+
+
 class MockOpenAIState:
     def __init__(self) -> None:
         self.lock = threading.Lock()
@@ -53,6 +59,8 @@ class MockOpenAIState:
         self.pair_requests = []
         self.first_request_text: list[str] = []
         self.reqs: list[list[tuple[str, str]]] = []
+        self.subagent_release_bg = threading.Event()
+        self.subagent_cancel_hold = threading.Event()
 
 
 def make_handler(mock_state: MockOpenAIState):
@@ -79,6 +87,10 @@ def make_handler(mock_state: MockOpenAIState):
                 return self._send_json(200, {"data": [
                     {"id": "fixture-vision", "supports_vision": True},
                     {"id": "fixture-text", "supports_vision": False},
+                ]})
+            if self.path == "/subagent/models":
+                return self._send_json(200, {"data": [
+                    {"id": "mock-subagent", "object": "model", "context_window": 131072, "max_output_tokens": 16384, "supports_reasoning": True},
                 ]})
             if self.path in ("/one/models", "/two/models"):
                 service = self.path.split("/")[1]
@@ -139,13 +151,100 @@ def make_handler(mock_state: MockOpenAIState):
                     choice = {"index": 0, "delta": {"content": BURST_REPLY}, "finish_reason": "stop"}
                     self.wfile.write(("data: " + json.dumps({"choices": [choice]}) + "\n\ndata: [DONE]\n\n").encode())
                     return
-                for content in ["1. Outer\n   - inner\n2. Finish\n\n", "| Route | Status | Info |\n|---|---:|:---:|\n",
-                                "| alpha | 201 | A\\|B |\n| 中文 | 42 | OK |\n\n",
-                                "![Chart](assets/chart.png)\n", f"END_{number}\n"]:
+                for content in focus_reply_chunks(number):
                     choice = {"index": 0, "delta": {"content": content},
                               "finish_reason": "stop" if content.startswith("END_") else None}
                     self.wfile.write(("data: " + json.dumps({"choices": [choice]}) + "\n\n").encode())
                 self.wfile.write(b"data: [DONE]\n\n")
+                return
+            if self.path == "/subagent/chat/completions":
+                msgs = req.get("messages", [])
+                tool_names = [t.get("function", {}).get("name") for t in req.get("tools", []) if isinstance(t, dict)]
+                is_child = "task" not in tool_names
+                last_role = msgs[-1].get("role") if msgs else ""
+                last_user = ""
+                for m in reversed(msgs):
+                    if m.get("role") == "user":
+                        c = m.get("content", "")
+                        last_user = c if isinstance(c, str) else ""
+                        break
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "close")
+                self.end_headers()
+
+                def emit_sub(obj: dict) -> None:
+                    self.wfile.write(f"data: {json.dumps(obj)}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+
+                def send_stop(txt: str) -> None:
+                    emit_sub({"id": "sub", "choices": [{"index": 0, "delta": {"content": txt}, "finish_reason": "stop"}]})
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+
+                def send_tools(calls: list[tuple[str, str, dict]]) -> None:
+                    tc_list = [
+                        {"index": idx, "id": cid, "type": "function", "function": {"name": fn, "arguments": json.dumps(args)}}
+                        for idx, (cid, fn, args) in enumerate(calls)
+                    ]
+                    emit_sub({"id": "sub", "choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": tc_list}, "finish_reason": "tool_calls"}]})
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+
+                try:
+                    if is_child:
+                        if "PTY_BG_INSPECT" in last_user:
+                            if last_role == "tool":
+                                send_stop("CHILD_REPORT_OK")
+                            else:
+                                mock_state.subagent_release_bg.wait(timeout=10.0)
+                                send_tools([("call_bg_read", "read", {"path": "hello.txt"})])
+                        elif "PTY_WT_SINGLE" in last_user:
+                            if last_role == "tool":
+                                send_stop("WT_SINGLE_COMPLETE")
+                            else:
+                                send_tools([("call_wt_bash", "bash", {"command": "printf 'wt_only' > wt_marker.txt && echo WT_CMD_DONE"})])
+                        elif "PTY_DUAL_ONE" in last_user or "PTY_DUAL_TWO" in last_user:
+                            if last_role == "tool":
+                                send_stop("DUAL_CHILD_DONE")
+                            else:
+                                cid = "call_dual_1" if "PTY_DUAL_ONE" in last_user else "call_dual_2"
+                                send_tools([(cid, "bash", {"command": "echo DUAL_OK"})])
+                        elif "PTY_SLOW_CANCEL" in last_user:
+                            emit_sub({"id": "sub", "choices": [{"index": 0, "delta": {"content": "SLOW_CHILD_STARTED\n"}}]})
+                            mock_state.subagent_cancel_hold.wait(timeout=10.0)
+                            send_stop("SLOW_CHILD_UNREACHED")
+                        else:
+                            send_stop("CHILD_FALLBACK_OK")
+                    else:
+                        if "spawn bg explore" in last_user:
+                            if last_role == "tool":
+                                send_stop("BG_SPAWNED_OK")
+                            else:
+                                send_tools([("call_bg_1", "task", {"role": "explore", "objective": "PTY_BG_INSPECT", "background": True})])
+                        elif "spawn single wt_pty" in last_user:
+                            if last_role == "tool":
+                                send_stop("ROOT_WT_SINGLE_DONE")
+                            else:
+                                send_tools([("call_fg_wt", "task", {"role": "wt_pty", "objective": "PTY_WT_SINGLE", "background": False})])
+                        elif "spawn dual concurrent" in last_user:
+                            if last_role == "tool":
+                                send_stop("ROOT_DUAL_DONE")
+                            else:
+                                send_tools([
+                                    ("call_dual_t1", "task", {"role": "wt_pty", "objective": "PTY_DUAL_ONE", "background": False}),
+                                    ("call_dual_t2", "task", {"role": "wt_pty", "objective": "PTY_DUAL_TWO", "background": False}),
+                                ])
+                        elif "spawn slow cancel" in last_user:
+                            if last_role == "tool":
+                                send_stop("BG_SLOW_SPAWNED")
+                            else:
+                                send_tools([("call_slow_1", "task", {"role": "explore", "objective": "PTY_SLOW_CANCEL", "background": True})])
+                        else:
+                            send_stop("ROOT_ECHO_OK")
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
                 return
             if self.path in ("/one/chat/completions", "/two/chat/completions"):
                 service = self.path.split("/")[1]
@@ -328,6 +427,8 @@ def make_handler(mock_state: MockOpenAIState):
             self.wfile.flush()
 
     return Handler
+
+
 
 
 class ThreadingServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
