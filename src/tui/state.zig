@@ -1024,6 +1024,8 @@ pub const DiscoveredModelInfo = struct {
 pub const PendingApproval = struct {
     approval_id: u64,
     is_escalation: bool = false,
+    args_sha256_buf: [64]u8 = @splat(0),
+    args_sha256_len: usize = 0,
     tool_name_buf: [64]u8 = @splat(0),
     tool_name_len: usize = 0,
     args_buf: [256]u8 = @splat(0),
@@ -1090,6 +1092,21 @@ pub const PendingApproval = struct {
             self.branch_generation = g;
             self.has_branch_generation = true;
         }
+    }
+
+    pub fn setArgsSha256(self: *PendingApproval, sha_opt: ?[]const u8) void {
+        self.args_sha256_len = 0;
+        if (sha_opt) |sha| {
+            if (sha.len > 0) {
+                const n = @min(sha.len, self.args_sha256_buf.len);
+                @memcpy(self.args_sha256_buf[0..n], sha[0..n]);
+                self.args_sha256_len = n;
+            }
+        }
+    }
+
+    pub fn argsSha256(self: *const PendingApproval) []const u8 {
+        return self.args_sha256_buf[0..self.args_sha256_len];
     }
 
     pub fn fromTool(id: u64, name: []const u8) PendingApproval {
@@ -1475,6 +1492,18 @@ const ConnectionForm = struct {
     }
 };
 
+/// Durable operation metadata for unresolved calls (`owned_transfer` strings in `TuiAppState.unknown_ops`).
+pub const UnknownOpMeta = struct {
+    call_id: []u8,
+    host_op_id: [32]u8 = @splat(0),
+    has_host_op_id: bool = false,
+    session_id: []u8 = &.{},
+    has_session_id: bool = false,
+    branch_generation: u32 = 0,
+    turn_id: u64 = 0,
+    step_idx: u32 = 0,
+};
+
 pub const TuiAppState = struct {
     focus_layout: bool = false,
     metric_index: ?usize = null,
@@ -1728,6 +1757,7 @@ pub const TuiAppState = struct {
     transcript_messages_req_gen: u32 = 0,
     preserve_scroll_anchor_once: bool = false,
     unknown_calls: std.ArrayList([]u8) = .empty,
+    unknown_ops: std.ArrayList(UnknownOpMeta) = .empty,
     // Invalidated with the backing list, even when a refresh preserves its length.
     reconcile_review: ?struct {
         index: usize,
@@ -1933,6 +1963,7 @@ pub const TuiAppState = struct {
         self.loaded_rules.deinit(alloc);
         self.clearUnknownCalls(alloc);
         self.unknown_calls.deinit(alloc);
+        self.unknown_ops.deinit(alloc);
         self.clearRewindTurns(alloc);
         self.rewind_turns.deinit(alloc);
         self.clearJobs(alloc);
@@ -1998,6 +2029,11 @@ pub const TuiAppState = struct {
         self.cancelReconcile(alloc);
         for (self.unknown_calls.items) |cid| alloc.free(cid);
         self.unknown_calls.clearRetainingCapacity();
+        for (self.unknown_ops.items) |op| {
+            if (op.call_id.len > 0) alloc.free(op.call_id);
+            if (op.session_id.len > 0) alloc.free(op.session_id);
+        }
+        self.unknown_ops.clearRetainingCapacity();
     }
 
     pub fn clearCustomCommands(self: *TuiAppState, alloc: std.mem.Allocator) void {
