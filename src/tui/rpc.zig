@@ -2532,6 +2532,12 @@ pub fn handleRpcEvent(l0: std.mem.Allocator, state: *TuiAppState, client: *serve
                         }
                         state.has_prev_model = false;
                         applyProviderPayload(l0, state, robj);
+                        for (state.models.items, 0..) |cand, mi| {
+                            if (std.mem.eql(u8, cand.id, state.activeModel()) and (cand.provider_id.len == 0 or std.mem.eql(u8, cand.provider_id, state.activeProvider()))) {
+                                state.selected_model_idx = mi;
+                                break;
+                            }
+                        }
                         if (state.switching_model) {
                             state.switching_model = false;
                             try state.rememberModel(l0, state.activeProvider(), state.activeModel(), false);

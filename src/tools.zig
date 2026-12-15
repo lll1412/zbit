@@ -14371,10 +14371,14 @@ test "bash & job: cwd, timeout secs, quiet pipe drain, timeout descendant kill, 
     {
         var sched = Scheduler.init(l2, io, &jobs, &reg, null, null);
         const t0 = nowMonotonicMs(io);
+        const nested_timeout_args = if (comptime builtin.os.tag == .linux)
+            "{\"command\":\"timeout 7 sleep 4\",\"timeout\":0.12}"
+        else
+            "{\"command\":\"sh -c 'sleep 4'\",\"timeout\":0.12}";
         try sched.submitAtSlot(.{ .step_idx = 3, .tool_index = 0 }, .{
             .call_id = "b_nested_timeout",
             .name = "bash",
-            .args_json = "{\"command\":\"timeout 7 sleep 4\",\"timeout\":0.12}",
+            .args_json = nested_timeout_args,
             .sandbox_policy = .{ .scope = .unrestricted, .enforcement = .off, .workspace_root = ws_abs, .private_tmp_dir = sb_dirs.tmp_dir },
         });
         const r = try sched.joinAll();
