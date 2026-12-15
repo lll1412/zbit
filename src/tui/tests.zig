@@ -7378,19 +7378,41 @@ fn confRunTransCoverage(gpa: std.mem.Allocator, graphs: *const ConfGraphs) !void
             try g.pathTo(@intCast(i), &path, gpa);
             const root = confRootOf(g, @intCast(i));
             var verified_prefix = false;
+            var dirty = true;
+            var cur: fsm.State = s;
+            var root_ok = true;
+            // Pass 1: explicitly ignored no-op events share a verified prefix replay unless
+            // any projected field, armed flag, resize, or quit bit changes.
             for (std.enums.values(fsm.Event)) |e| {
+                const out = fsm.step(s, e);
+                const succs = out.slice();
+                if (!(succs.len == 1 and succs[0].ignored and succs[0].fx == .none)) continue;
                 if (verified_prefix and (isEnvEvent(e) or fsm.kindOf(e) == .composite)) {
-                    var any = false;
-                    for (fsm.step(s, e).slice()) |sc| if (!sc.ignored) {
-                        any = true;
-                    };
-                    if (!any) {
-                        rep.skipped += 1;
-                        continue;
-                    }
+                    rep.skipped += 1;
+                    continue;
                 }
-                var cur = (try confReplay(&c, &rep, "trans-prefix", root, path.items)) orelse break;
-                verified_prefix = true;
+                if (dirty) {
+                    cur = (try confReplay(&c, &rep, "trans-prefix", root, path.items)) orelse {
+                        root_ok = false;
+                        break;
+                    };
+                    verified_prefix = true;
+                    dirty = false;
+                }
+                ev_path.clearRetainingCapacity();
+                try ev_path.appendSlice(gpa, path.items);
+                try ev_path.append(gpa, e);
+                const outcome = try confStep(&c, &rep, "trans", &cur, e, ev_path.items);
+                dirty = outcome != .ok or fsm.keyOf(c.project()) != fsm.keyOf(s) or
+                    c.h.state.should_quit or c.h.state.pending_resize != null;
+            }
+            if (!root_ok) continue;
+            // Pass 2: every active/mutating transition runs on a fresh isolated replay.
+            for (std.enums.values(fsm.Event)) |e| {
+                const out = fsm.step(s, e);
+                const succs = out.slice();
+                if (succs.len == 1 and succs[0].ignored and succs[0].fx == .none) continue;
+                cur = (try confReplay(&c, &rep, "trans-prefix", root, path.items)) orelse break;
                 ev_path.clearRetainingCapacity();
                 try ev_path.appendSlice(gpa, path.items);
                 try ev_path.append(gpa, e);
@@ -7406,24 +7428,8 @@ test "conformance: state and transition coverage - sampled states and every even
     const gpa = std.testing.allocator;
     var graphs = try ConfGraphs.init(gpa);
     defer graphs.deinit();
-    // Back SafeAllocator with smp_allocator (no per-bucket XNU mach_vm_map/deallocate
-    // churn or 15M Darwin stack unwinds) while keeping exact leak + canary checking.
-    const safe = try gpa.create(std.heap.SafeAllocator);
-    defer gpa.destroy(safe);
-    safe.* = .init(std.heap.smp_allocator, .{
-        .stack_trace_frames = 0,
-        .check_write_after_free = false,
-        .canary = 0x5afe_f5c0,
-    });
-    var deinited = false;
-    defer if (!deinited) {
-        _ = safe.deinit();
-    };
-    const conf_alloc = safe.allocator();
-    try confRunStateCoverage(conf_alloc, &graphs);
-    try confRunTransCoverage(conf_alloc, &graphs);
-    deinited = true;
-    try std.testing.expectEqual(@as(usize, 0), safe.deinit());
+    try confRunStateCoverage(gpa, &graphs);
+    try confRunTransCoverage(gpa, &graphs);
 }
 
 test "conformance: seeded random walks" {
