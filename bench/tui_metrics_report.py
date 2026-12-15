@@ -120,7 +120,7 @@ def table_pty(d: dict) -> list[str]:
                 m = pstat(v, "latency_to_frame_end_ms")
                 p95 = pstat(v, "latency_to_frame_end_ms", "p95")
                 b = pstat(v, "bytes_per_keypress_frame")
-                rss = max(x["exit"]["max_rss_kib"] for x in v) / 1024
+                rss = max(x["exit"].get("peak_rss_kib", x.get("peak_rss_kib_live", 0)) for x in v) / 1024
                 L.append(f"| {k} | {m[0]:.2f} [{m[1]:.2f}–{m[2]:.2f}] | {p95[0]:.2f} | {b[0]:.0f} | | | | | | {rss:.1f} |")
             elif k.startswith("stream_"):  # includes stream_long_answer
                 fps = statistics.median([x["fps"] for x in v])
@@ -131,11 +131,11 @@ def table_pty(d: dict) -> list[str]:
                 drop = sum(x["dropped_frames_est"] for x in v)
                 b = pstat([{"bpf": x["bytes_per_frame"]} for x in v], "bpf")
                 cpu = statistics.median([x["cpu_pct_of_core"] for x in v])
-                rss = max(x["exit"]["max_rss_kib"] for x in v) / 1024
+                rss = max(x["exit"].get("peak_rss_kib", x.get("peak_rss_kib_live", 0)) for x in v) / 1024
                 L.append(f"| {k} | | | {b[0]:.0f} | {fps:.1f} | {g50:.2f} / {g95:.2f} / {gmax:.2f} | {late} | {drop} | {cpu:.1f} | {rss:.1f} |")
             elif k.startswith("resize_"):
                 r = v["resize_to_first_frame_ms"]
-                L.append(f"| {k} | resize→frame p50 {r['p50']:.2f} (max {r['max']:.2f}) | | {v['bytes_per_resize']['p50']:.0f} | | | | | | {v['exit']['max_rss_kib'] / 1024:.1f} |")
+                L.append(f"| {k} | resize→frame p50 {r['p50']:.2f} (max {r['max']:.2f}) | | {v['bytes_per_resize']['p50']:.0f} | | | | | | {v['exit'].get('peak_rss_kib', 0) / 1024:.1f} |")
         L.append("")
     return L
 

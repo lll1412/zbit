@@ -650,6 +650,9 @@ pub const MarkdownStreamState = struct {
     content_generation: u64 = 0,
     committed_generation: u64 = 0,
     prefix_generation: u64 = 0,
+    /// Bumped by every in-place edit of already committed lines or thinking segments (tool end, freeze, rewind,
+    /// prepend, ...). Plain appends leave it alone, which lets the layout keep rows of the closed prefix of the active turn.
+    edit_generation: u64 = 0,
     last_turn_start_li: usize = 0,
     active_tool_count: usize = 0,
     next_line_id: u64 = 1,
@@ -762,6 +765,7 @@ pub const MarkdownStreamState = struct {
         self.active_tool_count = 0;
         self.content_generation +%= 1;
         self.committed_generation +%= 1;
+        self.edit_generation +%= 1;
         self.prefix_generation +%= 1;
     }
 
@@ -813,6 +817,7 @@ pub const MarkdownStreamState = struct {
         self.last_turn_start_li = if (self.turn_starts.items.len > 0) self.turn_starts.items[self.turn_starts.items.len - 1] else 0;
         self.content_generation +%= 1;
         self.committed_generation +%= 1;
+        self.edit_generation +%= 1;
         self.prefix_generation +%= 1;
     }
 
@@ -852,6 +857,7 @@ pub const MarkdownStreamState = struct {
             self.active_thinking_seg = null;
             self.content_generation +%= 1;
             self.committed_generation +%= 1;
+            self.edit_generation +%= 1;
             if (seg_turn < self.turn_count) self.prefix_generation +%= 1;
         }
     }
@@ -866,6 +872,7 @@ pub const MarkdownStreamState = struct {
                 seg.tokens_attached = true;
                 self.content_generation +%= 1;
                 self.committed_generation +%= 1;
+                self.edit_generation +%= 1;
                 return;
             }
         }
@@ -965,6 +972,7 @@ pub const MarkdownStreamState = struct {
         if (changed) {
             self.content_generation +%= 1;
             self.committed_generation +%= 1;
+            self.edit_generation +%= 1;
             if (prefix_changed) self.prefix_generation +%= 1;
         }
     }
@@ -1228,6 +1236,7 @@ pub const MarkdownStreamState = struct {
         }
         self.content_generation +%= 1;
         self.committed_generation +%= 1;
+        self.edit_generation +%= 1;
         if (hdr_idx < self.last_turn_start_li) self.prefix_generation +%= 1;
         self.markAttemptBoundary();
     }
@@ -1245,6 +1254,7 @@ pub const MarkdownStreamState = struct {
             self.turn_ids.items[self.turn_ids.items.len - 1] = turn_id;
             self.content_generation +%= 1;
             self.committed_generation +%= 1;
+            self.edit_generation +%= 1;
         }
     }
 
@@ -1350,6 +1360,7 @@ pub const MarkdownStreamState = struct {
         for (older.turn_ids.items) |tid| self.noteSeenTurnId(tid);
         self.content_generation +%= 1;
         self.committed_generation +%= 1;
+        self.edit_generation +%= 1;
         self.prefix_generation +%= 1;
     }
 
@@ -1404,6 +1415,7 @@ pub const MarkdownStreamState = struct {
         _ = try self.appendLineWithId(alloc, .{ .kind = .paragraph, .text = try alloc.dupe(u8, "") });
         self.content_generation +%= 1;
         self.committed_generation +%= 1;
+        self.edit_generation +%= 1;
         self.markAttemptBoundary();
     }
 

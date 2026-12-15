@@ -35,6 +35,7 @@ const boundDisplayWidthPrefix = md_mod.boundDisplayWidthPrefix;
 const DetectedLink = state_mod.DetectedLink;
 const PathExistsCache = state_mod.PathExistsCache;
 const VisualRow = state_mod.VisualRow;
+const VisualRowKind = state_mod.VisualRowKind;
 const TurnVisualMeta = state_mod.TurnVisualMeta;
 const FocusableItem = state_mod.FocusableItem;
 const ScrollAnchor = state_mod.ScrollAnchor;
@@ -1283,6 +1284,28 @@ const TurnSlice = struct {
     prompt_snippet: []const u8,
 };
 
+/// Slice of a turn's lines laid out by one `appendTurnRows` call. `stop_li` must sit on a boundary where no
+/// construct (activity run, table, code fence) spans, so splitting a turn yields the same rows as one pass.
+const LayoutRange = struct {
+    start_li: usize,
+    stop_li: usize,
+    /// Emit the turn separator, `turn_meta_slot` and the folded summary (first range of the turn only).
+    header: bool = true,
+    /// Kind of the row preceding this range when `visual_rows` starts empty.
+    prev_vkind: ?VisualRowKind = null,
+};
+
+fn turnIsFolded(state: *const TuiAppState, t: TurnSlice, total_turns: usize) bool {
+    if (t.turn_num == 0) return false;
+    const shown_turn: u64 = if (t.turn_id > 0) t.turn_id else @as(u64, @intCast(t.turn_num));
+    const default_folded: bool = switch (state.effectiveTurnFold()) {
+        .off => false,
+        .auto => t.turn_num + Layout.auto_fold_keep_recent_turns <= total_turns,
+        .all => t.turn_num < total_turns,
+    };
+    return state.foldOverride(makeFoldKey(1, @as(usize, @intCast(shown_turn)))) orelse default_folded;
+}
+
 fn appendTurnRows(
     l0: std.mem.Allocator,
     ca: std.mem.Allocator,
@@ -1304,69 +1327,68 @@ fn appendTurnRows(
     consumed_pending_thinking: *bool,
     last_turn_folded: *bool,
     emit_changed_files: bool,
+    range: LayoutRange,
 ) !void {
-    if (state.focus_layout and t.turn_num > 1) try visual_rows.append(ca, .{ .vkind = .blank, .turn_num = t.turn_num });
     const shown_turn: u64 = if (t.turn_id > 0) t.turn_id else @as(u64, @intCast(t.turn_num));
     const turn_fk = makeFoldKey(1, @as(usize, @intCast(shown_turn)));
-    const default_turn_folded: bool = if (t.turn_num == 0) false else switch (state.effectiveTurnFold()) {
-        .off => false,
-        .auto => t.turn_num + Layout.auto_fold_keep_recent_turns <= total_turns,
-        .all => t.turn_num < total_turns,
-    };
-    const is_folded: bool = if (t.turn_num == 0) false else (state.foldOverride(turn_fk) orelse default_turn_folded);
-    if (t.turn_num == total_turns and t.turn_num > 0) last_turn_folded.* = is_folded;
-    const snip_owned = if (t.prompt_snippet.len > 0) try ca.dupe(u8, t.prompt_snippet) else "";
-    turn_meta_slot.* = .{
-        .first_row = row_base_offset + visual_rows.items.len,
-        .has_rows = true,
-        .turn_id = shown_turn,
-        .prompt_snippet = snip_owned,
-    };
-
-    if (is_folded) {
-        var tool_count: usize = 0;
-        var reply_lines: usize = 0;
-        for (lines_slice[t.user_end_li..t.end_li]) |rln| {
-            switch (rln.kind) {
-                .tool_running, .tool_ok, .tool_err => tool_count += 1,
-                .paragraph => if (rln.text.len > 0) {
-                    reply_lines += 1;
-                },
-                else => reply_lines += 1,
-            }
-        }
-        const prompt = if (snip_owned.len > 0) snip_owned else state.language().text("(prompt)", "（提问）");
-        const summary = if (state.focus_layout) blk: {
-            const lang = state.language();
-            const tools = if (tool_count > 0) try ca.print(" · {d} {s}", .{ tool_count, lang.text("tools", "次工具调用") }) else "";
-            const detail = try ca.print(" · {d} {s}{s} · Ctrl+T", .{ reply_lines, lang.text("lines", "行"), tools });
-            const suffix = if (card_w >= utf8DisplayWidth(detail) + 18) detail else if (card_w >= 26) " · Ctrl+T" else "";
-            const short = try truncateUtf8ToWidth(ca, prompt, card_w -| 4 -| utf8DisplayWidth(suffix));
-            break :blk try ca.print("▸ {s}{s}", .{ short, suffix });
-        } else blk: {
-            const short = try truncateUtf8ToWidth(ca, prompt, @max(@as(usize, 10), body_text_w -| 36));
-            break :blk if (tool_count > 0)
-                try ca.print("▸ Turn {d}: {s} ({d} lines · {d} tools · Ctrl+T)", .{ shown_turn, short, reply_lines, tool_count })
-            else
-                try ca.print("▸ Turn {d}: {s} ({d} lines · Ctrl+T)", .{ shown_turn, short, reply_lines });
-        };
-        try visual_rows.append(ca, .{
-            .vkind = .folded_turn,
-            .turn_num = t.turn_num,
+    // The header (turn separator, meta, fold summary) is emitted once, with the turn's first range.
+    if (range.header) {
+        if (state.focus_layout and t.turn_num > 1) try visual_rows.append(ca, .{ .vkind = .blank, .turn_num = t.turn_num });
+        const is_folded: bool = turnIsFolded(state, t, total_turns);
+        if (t.turn_num == total_turns and t.turn_num > 0) last_turn_folded.* = is_folded;
+        const snip_owned = if (t.prompt_snippet.len > 0) try ca.dupe(u8, t.prompt_snippet) else "";
+        turn_meta_slot.* = .{
+            .first_row = row_base_offset + visual_rows.items.len,
+            .has_rows = true,
             .turn_id = shown_turn,
-            .fold_key = turn_fk,
-            .fold_is_folded = true,
-            .text = summary,
-            .source_id = turn_fk,
-            .source_offset = 0,
-        });
-        return;
+            .prompt_snippet = snip_owned,
+        };
+
+        if (is_folded) {
+            var tool_count: usize = 0;
+            var reply_lines: usize = 0;
+            for (lines_slice[t.user_end_li..t.end_li]) |rln| {
+                switch (rln.kind) {
+                    .tool_running, .tool_ok, .tool_err => tool_count += 1,
+                    .paragraph => if (rln.text.len > 0) {
+                        reply_lines += 1;
+                    },
+                    else => reply_lines += 1,
+                }
+            }
+            const prompt = if (snip_owned.len > 0) snip_owned else state.language().text("(prompt)", "（提问）");
+            const summary = if (state.focus_layout) blk: {
+                const lang = state.language();
+                const tools = if (tool_count > 0) try ca.print(" · {d} {s}", .{ tool_count, lang.text("tools", "次工具调用") }) else "";
+                const detail = try ca.print(" · {d} {s}{s} · Ctrl+T", .{ reply_lines, lang.text("lines", "行"), tools });
+                const suffix = if (card_w >= utf8DisplayWidth(detail) + 18) detail else if (card_w >= 26) " · Ctrl+T" else "";
+                const short = try truncateUtf8ToWidth(ca, prompt, card_w -| 4 -| utf8DisplayWidth(suffix));
+                break :blk try ca.print("▸ {s}{s}", .{ short, suffix });
+            } else blk: {
+                const short = try truncateUtf8ToWidth(ca, prompt, @max(@as(usize, 10), body_text_w -| 36));
+                break :blk if (tool_count > 0)
+                    try ca.print("▸ Turn {d}: {s} ({d} lines · {d} tools · Ctrl+T)", .{ shown_turn, short, reply_lines, tool_count })
+                else
+                    try ca.print("▸ Turn {d}: {s} ({d} lines · Ctrl+T)", .{ shown_turn, short, reply_lines });
+            };
+            try visual_rows.append(ca, .{
+                .vkind = .folded_turn,
+                .turn_num = t.turn_num,
+                .turn_id = shown_turn,
+                .fold_key = turn_fk,
+                .fold_is_folded = true,
+                .text = summary,
+                .source_id = turn_fk,
+                .source_offset = 0,
+            });
+            return;
+        }
     }
 
-    var li: usize = t.start_li;
+    var li: usize = range.start_li;
     var active_code_line_no: u32 = 0;
     var active_code_gutter_w: u8 = if (state.codeLineNumbers()) 2 else 0;
-    while (li < t.end_li) {
+    while (li < range.stop_li) {
         const ln = &lines_slice[li];
 
         // OpenCode-aligned activity placement & grouping: separate | grouped | hidden
@@ -1761,7 +1783,8 @@ fn appendTurnRows(
                 } else {
                     for (u_rows.items) |ur| try visual_rows.append(ca, ur);
                 }
-                li = u_li;
+                // A user line outside the turn's leading block (inconsistent turn index) must not stall layout.
+                li = if (u_li == li) li + 1 else u_li;
                 continue;
             },
             .tool_running, .tool_ok, .tool_err => unreachable,
@@ -1896,7 +1919,7 @@ fn appendTurnRows(
                 if (ln.text.len == 0) {
                     // Keep the prompt and its first activity together. A heading
                     // already separates the following paragraph from the log.
-                    const prev = if (visual_rows.items.len > 0) visual_rows.items[visual_rows.items.len - 1].vkind else null;
+                    const prev = if (visual_rows.items.len > 0) visual_rows.items[visual_rows.items.len - 1].vkind else range.prev_vkind;
                     // Reserve the same prompt gap for the pending first line
                     // and its committed form. Compact activity groups keep theirs.
                     const after_prompt = li == t.user_end_li and (if (li + 1 == t.end_li) has_pending_thinking else switch (lines_slice[li + 1].kind) {
@@ -1923,7 +1946,7 @@ fn appendTurnRows(
         li += 1;
     }
 
-    if (emit_changed_files and state.timeline_prefs.changed_files and t.turn_num > 0 and t.end_li > t.user_end_li) {
+    if (emit_changed_files and range.stop_li == t.end_li and state.timeline_prefs.changed_files and t.turn_num > 0 and t.end_li > t.user_end_li) {
         try appendTurnChangedFilesRow(ca, state.language(), state.focus_layout, lines_slice[t.user_end_li..t.end_li], t.turn_num, visual_rows);
     }
 }
@@ -1991,6 +2014,184 @@ fn collectFocusItems(
             .folded = r.fold_is_folded,
         });
     }
+}
+
+fn lastFocusKey(rc: *const VisualRowCache) ?u64 {
+    if (rc.stable_valid and rc.stable_focus_items.items.len > 0) return rc.stable_focus_items.items[rc.stable_focus_items.items.len - 1].key;
+    if (rc.prefix_focus_items.len > 0) return rc.prefix_focus_items[rc.prefix_focus_items.len - 1].key;
+    return null;
+}
+
+/// End (exclusive) of the self-contained layout segment starting at `li`, or null when its rows may still change.
+/// A segment is a unit `appendTurnRows` lays out without looking past its end: one prose/list/heading line, a whole
+/// table run, a closed code fence or a whole activity run. Running tools and open thinking are never stable.
+fn stableSegmentEnd(state: *const TuiAppState, lines: []const RenderedLine, segs: []const md_mod.ThinkingSegment, li: usize, user_end_li: usize) ?usize {
+    switch (lines[li].kind) {
+        .user_message => return if (li < user_end_li) user_end_li else null,
+        .thinking, .tool_running, .tool_ok, .tool_err => {
+            var cur = li;
+            while (cur < lines.len) {
+                switch (lines[cur].kind) {
+                    .tool_running => return null,
+                    .thinking => {
+                        if (state.md.in_thinking) return null;
+                        if (lines[cur].thinking_seg_idx) |si| {
+                            if (si < segs.len and segs[si].end_ms == null) return null;
+                        }
+                    },
+                    .tool_ok, .tool_err => {},
+                    else => break,
+                }
+                cur = nextActivityItemEnd(lines, cur, lines.len).end_li;
+            }
+            return cur;
+        },
+        .table_row => {
+            var j = li + 1;
+            while (j < lines.len and lines[j].kind == .table_row) : (j += 1) {}
+            return j;
+        },
+        .code_fence_open => {
+            var j = li + 1;
+            while (j < lines.len and lines[j].kind == .code_line) : (j += 1) {}
+            return if (j < lines.len and lines[j].kind == .code_fence_close) j + 1 else null;
+        },
+        .code_line, .code_fence_close => return null,
+        .paragraph, .heading1, .heading2, .heading3, .heading4, .hr, .blockquote, .bullet_list, .ordered_list, .tool_output => return li + 1,
+    }
+}
+
+/// Largest line index `b` (`from <= b < lines.len`) such that lines `[from, b)` form complete segments that are
+/// followed by a committed line, so their rows cannot change when more lines are appended.
+fn findStableBoundary(state: *const TuiAppState, lines: []const RenderedLine, segs: []const md_mod.ThinkingSegment, from: usize, user_end_li: usize) usize {
+    var li = from;
+    var best = from;
+    while (li < lines.len) {
+        const end = stableSegmentEnd(state, lines, segs, li, user_end_li) orelse break;
+        if (end >= lines.len) break;
+        best = end;
+        li = end;
+    }
+    return best;
+}
+
+/// Extends (or restarts) `row_cache.stable_*` so it covers every finished segment of the active turn `t`.
+/// Leaves `stable_valid` false when nothing is stable yet, the turn is folded, or the turn has no number.
+fn advanceStableRows(
+    l0: std.mem.Allocator,
+    state: *TuiAppState,
+    t: TurnSlice,
+    total_turns: usize,
+    now_ms: i64,
+    ws_abs: []const u8,
+    prose_w: usize,
+    body_text_w: usize,
+    card_w: u16,
+    lines_slice: []const RenderedLine,
+    segs: []const md_mod.ThinkingSegment,
+    prefix_len: usize,
+) !void {
+    const rc = &state.row_cache;
+    const min_stable_turn_lines: usize = 16;
+    if (t.turn_num == 0 or turnIsFolded(state, t, total_turns) or (t.end_li -| t.start_li) < min_stable_turn_lines) {
+        if (rc.stable_valid) {
+            rc.stable_valid = false;
+            if (rc.stable_arena) |*sar| _ = sar.reset(.{ .retain_with_limit = 128 * 1024 });
+            rc.stable_rows = .empty;
+            rc.stable_focus_items = .empty;
+        }
+        return;
+    }
+    const key: state_mod.StableRowCacheKey = .{
+        .base = .{
+            .prefix_end_li = t.start_li,
+            .total_turns = total_turns,
+            .prefix_generation = state.md.prefix_generation,
+            .card_w = card_w,
+            .body_text_w = body_text_w,
+            .view_mode = state.view_mode,
+            .details_expanded = state.details_expanded,
+            .global_detail_fold = state.global_detail_fold,
+            .effective_turn_fold = state.effectiveTurnFold(),
+            .fold_override_gen = state.fold_override_gen,
+            .timeline_prefs_gen = state.timeline_prefs_gen,
+            .path_generation = state.path_generation,
+            .valid = true,
+        },
+        .edit_generation = state.md.edit_generation,
+        .is_running = state.is_running,
+        .prefix_len = prefix_len,
+    };
+    const resumed = rc.stable_valid and rc.stable_key.matches(key) and
+        rc.stable_end_li >= t.start_li and rc.stable_end_li <= t.end_li;
+    const from = if (resumed) rc.stable_end_li else t.start_li;
+    const boundary = findStableBoundary(state, lines_slice, segs, from, t.user_end_li);
+    if (boundary <= from) {
+        if (!resumed and rc.stable_valid) {
+            rc.stable_valid = false;
+            if (rc.stable_arena) |*sar| _ = sar.reset(.{ .retain_with_limit = 128 * 1024 });
+            rc.stable_rows = .empty;
+            rc.stable_focus_items = .empty;
+        }
+        return;
+    }
+
+    if (!resumed) {
+        rc.stable_valid = false;
+        if (rc.stable_arena == null) {
+            rc.stable_arena = std.heap.ArenaAllocator.init(l0);
+        } else {
+            _ = rc.stable_arena.?.reset(.{ .retain_with_limit = 256 * 1024 });
+        }
+        rc.stable_rows = .empty;
+        rc.stable_focus_items = .empty;
+        rc.stable_turn_meta = .{};
+    }
+    const sa = rc.stable_arena.?.allocator();
+    const before = rc.stable_rows.items.len;
+    var shimmer = false;
+    var consumed = false;
+    var folded = false;
+    var meta_scratch: TurnVisualMeta = .{};
+    try appendTurnRows(
+        l0,
+        sa,
+        state,
+        t,
+        total_turns,
+        false,
+        now_ms,
+        ws_abs,
+        prose_w,
+        body_text_w,
+        card_w,
+        lines_slice,
+        segs,
+        if (resumed) &meta_scratch else &rc.stable_turn_meta,
+        prefix_len,
+        &rc.stable_rows,
+        &shimmer,
+        &consumed,
+        &folded,
+        false,
+        .{
+            .start_li = from,
+            .stop_li = boundary,
+            .header = !resumed,
+            .prev_vkind = if (before > 0) rc.stable_rows.items[before - 1].vkind else null,
+        },
+    );
+    // Segments are chosen so no animation or pending state can appear; if one does, give up on caching this turn.
+    if (shimmer or consumed or folded) {
+        rc.stable_valid = false;
+        return;
+    }
+    var last_fk: ?u64 = lastFocusKey(rc);
+    if (!resumed) last_fk = if (rc.prefix_focus_items.len > 0) rc.prefix_focus_items[rc.prefix_focus_items.len - 1].key else null;
+    try collectFocusItems(sa, rc.stable_rows.items[before..], before, &rc.stable_focus_items, &last_fk);
+    rc.stable_end_li = boundary;
+    rc.stable_key = key;
+    rc.stable_valid = true;
 }
 
 pub fn rebuildVisualRowCache(
@@ -2067,7 +2268,9 @@ pub fn rebuildVisualRowCache(
                 } else if (first_dirty_turn > 0 and first_dirty_turn < state.row_cache.prefix_turn_meta.len and
                     state.row_cache.prefix_turn_meta[first_dirty_turn].has_rows)
                 {
-                    kept_row_count = state.row_cache.prefix_turn_meta[first_dirty_turn].first_row;
+                    // `first_row` lies after the turn separator; the re-laid-out turn emits its own, so drop it here.
+                    const separator: usize = if (state.focus_layout and first_dirty_turn > 1) 1 else 0;
+                    kept_row_count = state.row_cache.prefix_turn_meta[first_dirty_turn].first_row -| separator;
                 }
             }
 
@@ -2124,6 +2327,7 @@ pub fn rebuildVisualRowCache(
                     &dummy_consumed,
                     &dummy_last_folded,
                     true,
+                    .{ .start_li = pt.start_li, .stop_li = pt.end_li },
                 );
             }
             if (p_rows.items.len > kept_row_count) {
@@ -2167,8 +2371,24 @@ pub fn rebuildVisualRowCache(
     const has_pending_thinking = state.md.in_thinking and (state.md.line_buf.items.len > 0 or state.md.active_thinking_seg != null);
     var last_turn_folded = false;
 
+    if (num_slices == 0) state.row_cache.stable_valid = false;
     if (num_slices > 0) {
         const last_t = getTurnSlice(lines_slice, turn_starts, turn_ids, has_pre_turn, num_slices - 1);
+        // Rows of the finished blocks of the active turn are kept across streamed lines; only the open tail is laid out here.
+        try advanceStableRows(l0, state, last_t, total_turns, now_ms, ws_abs, prose_w, body_text_w, card_w, lines_slice, segs, prefix_len);
+        const rc = &state.row_cache;
+        const resumed = rc.stable_valid;
+        var range: LayoutRange = .{ .start_li = last_t.start_li, .stop_li = last_t.end_li };
+        if (resumed) {
+            turn_meta_cur[0] = rc.stable_turn_meta;
+            range = .{
+                .start_li = rc.stable_end_li,
+                .stop_li = last_t.end_li,
+                .header = false,
+                .prev_vkind = if (rc.stable_rows.items.len > 0) rc.stable_rows.items[rc.stable_rows.items.len - 1].vkind else null,
+            };
+            rc.stable_hits += 1;
+        }
         try appendTurnRows(
             l0,
             ca,
@@ -2190,6 +2410,7 @@ pub fn rebuildVisualRowCache(
             &consumed_pending_thinking,
             &last_turn_folded,
             false,
+            range,
         );
 
         // Pending thinking preview when in active thinking block (live duration/body uses O(1) tail & render)
@@ -2242,10 +2463,7 @@ pub fn rebuildVisualRowCache(
         }
     }
 
-    var last_c_fk: ?u64 = if (state.row_cache.prefix_focus_items.len > 0)
-        state.row_cache.prefix_focus_items[state.row_cache.prefix_focus_items.len - 1].key
-    else
-        null;
+    var last_c_fk: ?u64 = lastFocusKey(&state.row_cache);
     try collectFocusItems(ca, visual_rows.items, 0, &focus_list, &last_c_fk);
 
     state.row_cache.rows = visual_rows.items;
@@ -2604,13 +2822,25 @@ pub fn visualRowAt(committed: []const VisualRow, tail: []const VisualRow, idx: u
     return tail[idx - committed.len];
 }
 
+/// Rows of the active turn that are final and kept across streamed lines (empty unless `stable_valid`).
+fn stableRowsOf(cache: *const state_mod.VisualRowCache) []const VisualRow {
+    return if (cache.stable_valid) cache.stable_rows.items else &.{};
+}
+
+fn stableFocusOf(cache: *const state_mod.VisualRowCache) []const FocusableItem {
+    return if (cache.stable_valid) cache.stable_focus_items.items else &.{};
+}
+
 pub fn cacheTotalRows(cache: *const state_mod.VisualRowCache) usize {
-    return cache.prefix_rows.len + cache.rows.len + cache.tail_rows.len + cache.footer_rows.len;
+    return cache.prefix_rows.len + stableRowsOf(cache).len + cache.rows.len + cache.tail_rows.len + cache.footer_rows.len;
 }
 
 pub fn cacheVisualRowAt(cache: *const state_mod.VisualRowCache, idx: usize) VisualRow {
     if (idx < cache.prefix_rows.len) return cache.prefix_rows[idx];
     var rem = idx - cache.prefix_rows.len;
+    const stable = stableRowsOf(cache);
+    if (rem < stable.len) return stable[rem];
+    rem -= stable.len;
     if (rem < cache.rows.len) {
         var vr = cache.rows[rem];
         if (rem + 1 == cache.rows.len and cache.active_thinking.tail_open) {
@@ -2762,9 +2992,11 @@ pub fn focusStep(state: *TuiAppState, dir: i32) bool {
     var last_row: usize = 0;
     var passed_cur = false;
 
+    const stable_len = stableRowsOf(cache).len;
     const segs = [_]struct { items: []const state_mod.FocusableItem, base: usize }{
         .{ .items = cache.prefix_focus_items, .base = 0 },
-        .{ .items = cache.focus_items, .base = cache.prefix_rows.len },
+        .{ .items = stableFocusOf(cache), .base = cache.prefix_rows.len },
+        .{ .items = cache.focus_items, .base = cache.prefix_rows.len + stable_len },
     };
     for (segs) |seg| {
         for (seg.items) |it| {
@@ -2812,6 +3044,12 @@ pub fn focusToggle(l0: std.mem.Allocator, state: *TuiAppState) !bool {
             return true;
         }
     }
+    for (stableFocusOf(&state.row_cache)) |it| {
+        if (it.key == fk) {
+            try state.toggleFoldOverride(l0, fk, it.folded);
+            return true;
+        }
+    }
     for (state.row_cache.focus_items) |it| {
         if (it.key == fk) {
             try state.toggleFoldOverride(l0, fk, it.folded);
@@ -2826,4 +3064,202 @@ pub fn toggleLatestActivity(l0: std.mem.Allocator, state: *TuiAppState) !bool {
     _ = l0;
     state.cycleDetailFold();
     return true;
+}
+
+// ── Tests: the closed-prefix cache of the active turn must be invisible ──────────────────────────
+
+const StableFixture = struct {
+    gpa: std.mem.Allocator,
+    st: TuiAppState,
+    /// Incremental states keep their caches between steps; reference states are invalidated before each rebuild.
+    fn init(gpa: std.mem.Allocator) StableFixture {
+        var st = TuiAppState.init(false);
+        st.focus_layout = true;
+        st.view_mode = .compact;
+        st.is_running = true;
+        st.md.clock_override_ms = 1_000;
+        return .{ .gpa = gpa, .st = st };
+    }
+
+    fn deinit(self: *StableFixture) void {
+        self.st.deinit(self.gpa);
+    }
+
+    fn rebuild(self: *StableFixture, full: bool) !void {
+        const rc = &self.st.row_cache;
+        if (full) rc.invalidate();
+        const card_w: u16 = 60;
+        const body_w: usize = 58;
+        const key: VisualRowCacheKey = .{
+            .committed_generation = self.st.md.committed_generation,
+            .card_w = card_w,
+            .body_text_w = body_w,
+            .view_mode = self.st.view_mode,
+            .effective_turn_fold = self.st.effectiveTurnFold(),
+            .is_running = self.st.is_running,
+            .valid = true,
+        };
+        try rebuildVisualRowCache(self.gpa, &self.st, key, body_w, card_w);
+        try rebuildTailRows(self.gpa, &self.st, body_w, card_w);
+    }
+};
+
+const StableOp = enum { text, text_partial, thinking, tool_start, tool_end, tool_end_err, new_turn, flush, finalize, fence, table, list };
+
+fn applyStableOp(st: *TuiAppState, gpa: std.mem.Allocator, op: StableOp, n: usize) !void {
+    var buf: [96]u8 = undefined;
+    const md = &st.md;
+    md.clock_override_ms = 1_000 + @as(i64, @intCast(n)) * 37;
+    switch (op) {
+        .text => try md.feedText(gpa, try std.fmt.bufPrint(&buf, "Paragraph {d} with **bold** and `code` and https://example.com/{d}\n", .{ n, n })),
+        .text_partial => try md.feedText(gpa, try std.fmt.bufPrint(&buf, "partial {d} words ", .{n})),
+        .thinking => try md.feedThinking(gpa, try std.fmt.bufPrint(&buf, "thinking step {d}\n", .{n})),
+        .tool_start => try md.appendToolStartWithId(gpa, try std.fmt.bufPrint(&buf, "call{d}", .{n}), "bash"),
+        .tool_end, .tool_end_err => {
+            // Close the oldest running tool, if any.
+            for (md.lines.items) |ln| {
+                if (ln.kind == .tool_running) {
+                    try md.appendToolEndWithId(gpa, ln.callIdSlice(), "bash", op == .tool_end_err, "out1\nout2\nout3\n");
+                    break;
+                }
+            }
+        },
+        .new_turn => {
+            // A finished turn leaves no running tools or open thinking behind, as in the real client.
+            try md.finalizeIncompleteTurn(gpa, .completed);
+            try md.appendUserMessage(gpa, try std.fmt.bufPrint(&buf, "question number {d}", .{n}));
+        },
+        .flush => try md.flushPending(gpa),
+        .finalize => try md.finalizeIncompleteTurn(gpa, .completed),
+        .fence => try md.feedText(gpa, "```zig\nconst a = 1;\nconst b = 2;\n```\n"),
+        .table => try md.feedText(gpa, "| A | B |\n| - | - |\n| 1 | 2 |\n| 3 | 4 |\nafter table\n"),
+        .list => try md.feedText(gpa, "- item one\n- item two with `code`\n1. first\n2. second\n"),
+    }
+}
+
+fn expectSameCaches(inc: *const VisualRowCache, full: *const VisualRowCache, label: []const u8) !void {
+    const n = cacheTotalRows(full);
+    std.testing.expectEqual(n, cacheTotalRows(inc)) catch |e| {
+        std.debug.print("row count mismatch at {s}\n", .{label});
+        for (0..@max(n, cacheTotalRows(inc))) |i| {
+            const a: ?VisualRow = if (i < n) cacheVisualRowAt(full, i) else null;
+            const b: ?VisualRow = if (i < cacheTotalRows(inc)) cacheVisualRowAt(inc, i) else null;
+            std.debug.print("  {d:>3} full={s:<14} inc={s:<14} | {s}\n", .{ i, if (a) |r| @tagName(r.vkind) else "-", if (b) |r| @tagName(r.vkind) else "-", if (b) |r| r.text else "" });
+        }
+        return e;
+    };
+    for (0..n) |i| {
+        std.testing.expectEqualDeep(cacheVisualRowAt(full, i), cacheVisualRowAt(inc, i)) catch |e| {
+            std.debug.print("row {d} of {d} differs at {s}\n", .{ i, n, label });
+            return e;
+        };
+    }
+    try std.testing.expectEqualDeep(full.turn_meta, inc.turn_meta);
+    try std.testing.expectEqualDeep(full.prefix_turn_meta, inc.prefix_turn_meta);
+    // Focus order and global rows, flattened across prefix / stable / open segments.
+    const fsegs = [_][]const FocusableItem{ full.prefix_focus_items, stableFocusOf(full), full.focus_items };
+    const fbase = [_]usize{ 0, full.prefix_rows.len, full.prefix_rows.len + stableRowsOf(full).len };
+    const isegs = [_][]const FocusableItem{ inc.prefix_focus_items, stableFocusOf(inc), inc.focus_items };
+    const ibase = [_]usize{ 0, inc.prefix_rows.len, inc.prefix_rows.len + stableRowsOf(inc).len };
+    var fi: usize = 0;
+    var ii: usize = 0;
+    var fseg: usize = 0;
+    var iseg: usize = 0;
+    while (true) {
+        while (fseg < 3 and fi >= fsegs[fseg].len) : (fseg += 1) fi = 0;
+        while (iseg < 3 and ii >= isegs[iseg].len) : (iseg += 1) ii = 0;
+        if (fseg >= 3 or iseg >= 3) {
+            try std.testing.expect(fseg >= 3 and iseg >= 3);
+            break;
+        }
+        const a = fsegs[fseg][fi];
+        const b = isegs[iseg][ii];
+        try std.testing.expectEqual(a.key, b.key);
+        try std.testing.expectEqual(a.folded, b.folded);
+        try std.testing.expectEqual(fbase[fseg] + a.row, ibase[iseg] + b.row);
+        fi += 1;
+        ii += 1;
+    }
+}
+
+test "layout: closed-prefix cache of the active turn matches a from-scratch layout under random streaming" {
+    const gpa = std.testing.allocator;
+    var inc = StableFixture.init(gpa);
+    defer inc.deinit();
+    var full = StableFixture.init(gpa);
+    defer full.deinit();
+    for ([_]*StableFixture{ &inc, &full }) |f| try f.st.md.appendUserMessage(gpa, "first question");
+
+    var prng = std.Random.DefaultPrng.init(0x5eed_cafe);
+    const rnd = prng.random();
+    const ops = std.enums.values(StableOp);
+    var label_buf: [48]u8 = undefined;
+    for (0..400) |step| {
+        // Weighted toward plain text so long closed prefixes build up between the rarer structural ops.
+        const op: StableOp = if (rnd.intRangeLessThan(u8, 0, 10) < 5) .text else ops[rnd.intRangeLessThan(usize, 0, ops.len)];
+        for ([_]*StableFixture{ &inc, &full }) |f| try applyStableOp(&f.st, gpa, op, step);
+        const label = try std.fmt.bufPrint(&label_buf, "step {d} op {s}", .{ step, @tagName(op) });
+        try inc.rebuild(false);
+        try full.rebuild(true);
+        try expectSameCaches(&inc.st.row_cache, &full.st.row_cache, label);
+    }
+    try std.testing.expect(inc.st.row_cache.stable_hits > 50);
+}
+
+test "layout: closed-prefix cache survives fold toggles, width changes and rewinds" {
+    const gpa = std.testing.allocator;
+    var inc = StableFixture.init(gpa);
+    defer inc.deinit();
+    try inc.st.md.appendUserMessage(gpa, "question");
+    for (0..40) |i| try applyStableOp(&inc.st, gpa, .text, i);
+    try applyStableOp(&inc.st, gpa, .fence, 41);
+    for (0..10) |i| try applyStableOp(&inc.st, gpa, .text, 50 + i);
+    try inc.rebuild(false);
+    try std.testing.expect(inc.st.row_cache.stable_valid);
+    const stable_len = inc.st.row_cache.stable_rows.items.len;
+    try std.testing.expect(stable_len > 40);
+
+    // Same key and no edits: a streamed line resumes the stable rows instead of restarting.
+    try applyStableOp(&inc.st, gpa, .text, 60);
+    try inc.rebuild(false);
+    try std.testing.expect(inc.st.row_cache.stable_valid and inc.st.row_cache.stable_rows.items.len > stable_len);
+    const hits = inc.st.row_cache.stable_hits;
+    try applyStableOp(&inc.st, gpa, .text, 61);
+    try inc.rebuild(false);
+    try std.testing.expectEqual(hits + 1, inc.st.row_cache.stable_hits);
+
+    // An in-place edit (tool end rewrites an earlier line) drops the stable rows.
+    try applyStableOp(&inc.st, gpa, .tool_start, 70);
+    try applyStableOp(&inc.st, gpa, .text, 71);
+    try applyStableOp(&inc.st, gpa, .tool_end, 72);
+    try applyStableOp(&inc.st, gpa, .text, 73);
+    try inc.rebuild(false);
+    var ref = StableFixture.init(gpa);
+    defer ref.deinit();
+    // Rebuild the identical stream in a reference state and compare.
+    try ref.st.md.appendUserMessage(gpa, "question");
+    for (0..40) |i| try applyStableOp(&ref.st, gpa, .text, i);
+    try applyStableOp(&ref.st, gpa, .fence, 41);
+    for (0..10) |i| try applyStableOp(&ref.st, gpa, .text, 50 + i);
+    for ([_]usize{ 60, 61 }) |n| try applyStableOp(&ref.st, gpa, .text, n);
+    try applyStableOp(&ref.st, gpa, .tool_start, 70);
+    try applyStableOp(&ref.st, gpa, .text, 71);
+    try applyStableOp(&ref.st, gpa, .tool_end, 72);
+    try applyStableOp(&ref.st, gpa, .text, 73);
+    try ref.rebuild(true);
+    try expectSameCaches(&inc.st.row_cache, &ref.st.row_cache, "after tool end");
+
+    // Folding the turn through an override bumps the fold generation and must not leave stale rows.
+    inc.st.fold_override_gen +%= 1;
+    inc.st.timeline_prefs_gen +%= 1;
+    try inc.rebuild(false);
+    ref.st.fold_override_gen +%= 1;
+    ref.st.timeline_prefs_gen +%= 1;
+    try ref.rebuild(true);
+    try expectSameCaches(&inc.st.row_cache, &ref.st.row_cache, "after prefs bump");
+
+    // Session rewind to an earlier length.
+    inc.st.md.reset(gpa);
+    try inc.rebuild(false);
+    try std.testing.expectEqual(@as(usize, 0), cacheTotalRows(&inc.st.row_cache));
 }

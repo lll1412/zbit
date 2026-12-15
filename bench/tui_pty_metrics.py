@@ -60,6 +60,7 @@ class MockState:
         self.stream_chars_per_s = 1000
         self.stream_seconds = 4.0
         self.stream_chunk = 8
+        self.stream_chars: int | None = None  # fixed length instead of fixed duration (deterministic output)
 
 
 def make_handler(ms: MockState):
@@ -115,7 +116,7 @@ def make_handler(ms: MockState):
                     sent = 0
                     i = 0
                     step = ms.stream_chunk
-                    while time.perf_counter() - t0 < ms.stream_seconds:
+                    while (sent < ms.stream_chars) if ms.stream_chars is not None else (time.perf_counter() - t0 < ms.stream_seconds):
                         off = (i * step) % len(STREAM_DOC)
                         self._emit({"content": STREAM_DOC[off:off + step]})
                         i += 1
@@ -278,7 +279,11 @@ class Pty:
         return False
 
     def close(self) -> dict:
-        """Double Ctrl+C, wait for exit, return rusage (cpu_s, max_rss_kib)."""
+        """Double Ctrl+C, wait for exit, return rusage (cpu_s) and the live peak RSS.
+
+        ru_maxrss of a forked child inherits the (large) Python parent's RSS, so the peak is read from
+        /proc/<pid>/status (VmHWM) before shutdown instead."""
+        peak_rss = proc_rss_kib(self.proc.pid)
         try:
             self.write(b"\x03")
             self.run_for(0.15)
@@ -294,12 +299,12 @@ class Pty:
             except ChildProcessError:
                 break
             if pid:
-                res = {"cpu_s": ru.ru_utime + ru.ru_stime, "max_rss_kib": ru.ru_maxrss, "exit": os.waitstatus_to_exitcode(status)}
+                res = {"cpu_s": ru.ru_utime + ru.ru_stime, "peak_rss_kib": peak_rss, "exit": os.waitstatus_to_exitcode(status)}
                 break
         if res is None:
             self.proc.kill()
             self.proc.wait()
-            res = {"cpu_s": 0.0, "max_rss_kib": 0, "exit": -9}
+            res = {"cpu_s": 0.0, "peak_rss_kib": peak_rss, "exit": -9}
         try:
             os.close(self.master)
         except OSError:
@@ -374,7 +379,7 @@ def scenario_cold_start(env: Env, repeats: int, cols: int, rows: int) -> dict:
         p.quiesce(0.15, 5.0)
         r = p.close()
         cpu.append(r["cpu_s"] * 1000)
-        rss.append(r["max_rss_kib"])
+        rss.append(r["peak_rss_kib"])
     return {"first_frame_ms": stats(ready), "startup_cpu_ms": stats(cpu), "idle_peak_rss_kib": stats([float(x) for x in rss])}
 
 

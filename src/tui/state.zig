@@ -431,6 +431,22 @@ pub const PrefixRowCacheKey = struct {
     }
 };
 
+/// Validity key of the closed ("stable") prefix of the active turn's rows. Reuses the prefix key fields
+/// (widths, view/fold generations, `prefix_end_li` = the active turn's first line) and adds the line-edit
+/// generation: any in-place edit of committed lines or segments invalidates it, plain appends do not.
+pub const StableRowCacheKey = struct {
+    base: PrefixRowCacheKey = .{},
+    edit_generation: u64 = 0,
+    is_running: bool = false,
+    /// Rows ahead of the stable segment; row indices and the turn's `first_row` are relative to it.
+    prefix_len: usize = 0,
+
+    pub fn matches(a: StableRowCacheKey, b: StableRowCacheKey) bool {
+        return a.base.matches(b.base) and a.edit_generation == b.edit_generation and a.is_running == b.is_running and
+            a.prefix_len == b.prefix_len;
+    }
+};
+
 pub const ActiveThinkingLiveKind = enum(u8) {
     none,
     standalone,
@@ -489,6 +505,17 @@ pub const VisualRowCache = struct {
     prefix_has_active_shimmer: bool = false,
     prefix_hits: usize = 0,
 
+    // Closed prefix of the active (last) turn: rows of lines `[turn start, stable_end_li)` are final, so a streamed
+    // line only lays out the lines after `stable_end_li`. Rows live in `stable_arena`; row indices follow `prefix_rows`.
+    stable_arena: ?std.heap.ArenaAllocator = null,
+    stable_rows: std.ArrayList(VisualRow) = .empty,
+    stable_focus_items: std.ArrayList(FocusableItem) = .empty,
+    stable_key: StableRowCacheKey = .{},
+    stable_valid: bool = false,
+    stable_end_li: usize = 0,
+    stable_turn_meta: TurnVisualMeta = .{},
+    stable_hits: usize = 0,
+
     // Live thinking metadata so timer ticks & intra-line chunks avoid full cache rebuilds
     active_thinking: ActiveThinkingLiveMeta = .{},
 
@@ -509,6 +536,7 @@ pub const VisualRowCache = struct {
     pub fn invalidate(self: *VisualRowCache) void {
         self.key.valid = false;
         self.prefix_key.valid = false;
+        self.stable_valid = false;
         self.tail_valid = false;
         self.active_thinking = .{};
     }
@@ -518,6 +546,9 @@ pub const VisualRowCache = struct {
         if (self.arena) |*ar| _ = ar.reset(.{ .retain_with_limit = limit });
         if (self.prefix_arena) |*par| _ = par.reset(.{ .retain_with_limit = limit });
         if (self.tail_arena) |*tar| _ = tar.reset(.{ .retain_with_limit = limit });
+        if (self.stable_arena) |*sar| _ = sar.reset(.{ .retain_with_limit = limit });
+        self.stable_rows = .empty;
+        self.stable_focus_items = .empty;
         self.rows = &.{};
         self.footer_rows = &.{};
         self.turn_meta = &.{};
@@ -547,6 +578,13 @@ pub const VisualRowCache = struct {
             tar.deinit();
             self.tail_arena = null;
         }
+        if (self.stable_arena) |*sar| {
+            sar.deinit();
+            self.stable_arena = null;
+        }
+        self.stable_rows = .empty;
+        self.stable_focus_items = .empty;
+        self.stable_valid = false;
         self.rows = &.{};
         self.footer_rows = &.{};
         self.turn_meta = &.{};
