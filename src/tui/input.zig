@@ -797,7 +797,7 @@ fn handleKeyPressInner(
             return;
         }
         if (state.is_running) {
-            _ = client.request("turn/interrupt", "{}") catch {};
+            rpc.sendTurnInterruptScopedRpc(l0, client, state, null, .whole_tree) catch {};
             state.turn_interrupt_requested = true;
             state.queue_auto_paused = true;
             state.ctrl_c_armed = false;
@@ -1416,8 +1416,25 @@ fn handleKeyPressInner(
             closeDataPanel(l0, state);
         } else if (review.confirming) {
             if (key.matches('y', .{}) and review.presented and !state.is_running and state.req_outcome_reconcile == null) {
-                const id = state.unknown_calls.items[review.index];
-                sendOutcomeReconcileRpc(l0, client, state, id, if (review.note.len > 0) review.note else "verified by user") catch {
+                const note_txt = if (review.note.len > 0) review.note else "verified by user";
+                const send_res = if (review.index < state.unknown_ops.items.len) blk: {
+                    const op = state.unknown_ops.items[review.index];
+                    const hop: ?[]const u8 = if (op.has_host_op_id) &op.host_op_id else null;
+                    const sid: ?[]const u8 = if (op.has_session_id) op.session_id else null;
+                    break :blk rpc.sendOutcomeReconcileOpRpc(
+                        l0,
+                        client,
+                        state,
+                        if (op.call_id.len > 0) op.call_id else null,
+                        hop,
+                        sid,
+                        note_txt,
+                    );
+                } else blk: {
+                    const id = state.unknown_calls.items[review.index];
+                    break :blk sendOutcomeReconcileRpc(l0, client, state, id, note_txt);
+                };
+                send_res catch {
                     review.confirming = false;
                     return state.setNotice(state.language().text("Cannot submit review", "无法提交核对结果"));
                 };
@@ -2030,7 +2047,7 @@ fn handleKeyPressInner(
     // Priority 8: Composer
     if (key.matches(vaxis.Key.escape, .{})) {
         if (state.is_running) {
-            _ = client.request("turn/interrupt", "{}") catch {};
+            rpc.sendTurnInterruptScopedRpc(l0, client, state, null, .current_turn) catch {};
             state.turn_interrupt_requested = true;
             state.queue_auto_paused = true;
             state.setNotice("interrupted");
@@ -3439,9 +3456,28 @@ pub fn executeSlashCommand(
             if (state.unknown_calls.items.len == 0) return state.setNotice(lang.text("No unresolved calls", "没有待核对的工具调用"));
             const arg = std.mem.trim(u8, slash.args, " \t\r\n");
             const end = std.mem.indexOfAny(u8, arg, " \t") orelse arg.len;
-            const index: usize = if (end == 0) 0 else for (state.unknown_calls.items, 0..) |id, i| {
-                if (std.mem.eql(u8, id, arg[0..end])) break i;
-            } else return state.setNotice(lang.text("Unknown call ID", "找不到该调用 ID"));
+            const index: usize = if (end == 0) 0 else blk: {
+                const target = arg[0..end];
+                for (state.unknown_ops.items, 0..) |op, i| {
+                    if (op.has_host_op_id and std.ascii.eqlIgnoreCase(&op.host_op_id, target)) break :blk i;
+                }
+                if (state.unknown_ops.items.len > 0) {
+                    var cid_match: ?usize = null;
+                    for (state.unknown_ops.items, 0..) |op, i| {
+                        if (std.mem.eql(u8, op.call_id, target)) {
+                            if (cid_match != null) {
+                                return state.setNotice(lang.text("Ambiguous call ID; specify host_op_id", "调用 ID 不唯一，请指定 host_op_id"));
+                            }
+                            cid_match = i;
+                        }
+                    }
+                    if (cid_match) |idx| break :blk idx;
+                }
+                for (state.unknown_calls.items, 0..) |id, i| {
+                    if (std.mem.eql(u8, id, target)) break :blk i;
+                }
+                return state.setNotice(lang.text("Unknown call ID", "找不到该调用 ID"));
+            };
             state.cancelReconcile(l0);
             state.reconcile_review = .{ .index = index, .note = try l0.dupe(u8, std.mem.trim(u8, arg[end..], " \t")) };
             state.panel.openTab(.status);
@@ -3529,7 +3565,7 @@ pub fn executeSlashCommand(
         },
         .new => {
             if (state.is_running) {
-                _ = client.request("turn/interrupt", "{}") catch null;
+                rpc.sendTurnInterruptScopedRpc(l0, client, state, null, .whole_tree) catch {};
             }
             state.revertAllPreviews(l0);
             state.session_epoch +%= 1;
