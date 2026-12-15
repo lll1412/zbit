@@ -2512,6 +2512,8 @@ const UxIssue = enum {
     approval_target_hidden,
     /// A failed turn shows the raw Zig error name (`ConnectionRefused`) outside the `[error]` transcript row.
     raw_error_name,
+    /// The home footer shows `/` and `Ctrl+P` without saying what they do.
+    home_keys_unlabeled,
     /// The model picker lost its primary action (`Enter Apply`) to secondary help.
     primary_action_hidden,
     /// A boxed card (`╭…╮`) has a row whose right border is not in the corner's column.
@@ -2611,6 +2613,17 @@ fn uxScanScene(h: *Harness, gpa: std.mem.Allocator, scan: *UxScan, scene: UxScen
             const in_transcript = uxContains(text, &.{ "[error]", "[错误]" });
             if (!in_transcript and std.mem.indexOf(u8, text, "ConnectionRefused") != null) try scan.hit(gpa, .raw_error_name, scene, en, w, rows, text);
         }
+    }
+    // 3b1. home footer: `Ctrl+P` is followed by its verb from 40 columns up
+    if (scene == .welcome and w >= 40) {
+        var found = false;
+        r = 0;
+        while (r < rows) : (r += 1) {
+            const text = try uxRow(h, r);
+            defer gpa.free(text);
+            if (uxContains(text, &.{ "Ctrl+P Settings", "Ctrl+P Menu", "Ctrl+P 设置" })) found = true;
+        }
+        if (!found) try scan.hit(gpa, .home_keys_unlabeled, scene, en, w, rows, "(`Ctrl+P` has no label)");
     }
     // 3b2. the picker's footer keeps `Enter Apply`
     if (scene == .picker) {
@@ -2724,12 +2737,13 @@ test "UX metrics: layout scan over 11 scenes x 6 sizes x 2 languages" {
         .raw_error_name = 0,
         .box_edge_misaligned = 0,
         .primary_action_hidden = 0,
+        .home_keys_unlabeled = 0,
     });
     var over = false;
     for (std.enums.values(UxIssue)) |k| {
         if (scan.counts[@backingInt(k)] > budget.get(k)) over = true;
     }
-    if (over or scan.total() > 0) std.debug.print("\nUX-SCAN total={d} (budget {d})\n{s}", .{ scan.total(), budget.get(.wide_glyph_at_edge) + budget.get(.hint_without_verb) + budget.get(.label_cut_by_column) + budget.get(.approval_target_hidden) + budget.get(.raw_error_name) + budget.get(.box_edge_misaligned) + budget.get(.primary_action_hidden), scan.detail.items });
+    if (over or scan.total() > 0) std.debug.print("\nUX-SCAN total={d} (budget {d})\n{s}", .{ scan.total(), budget.get(.wide_glyph_at_edge) + budget.get(.hint_without_verb) + budget.get(.label_cut_by_column) + budget.get(.approval_target_hidden) + budget.get(.raw_error_name) + budget.get(.box_edge_misaligned) + budget.get(.primary_action_hidden) + budget.get(.home_keys_unlabeled), scan.detail.items });
     for (std.enums.values(UxIssue)) |k| try std.testing.expect(scan.counts[@backingInt(k)] <= budget.get(k));
 }
 

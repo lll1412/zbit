@@ -2457,7 +2457,9 @@ fn renderHomeDetails(fa: std.mem.Allocator, win: vaxis.Window, card: vaxis.Windo
     const meta: vaxis.Style = .{ .fg = t.fg_secondary, .bg = t.bg_canvas };
     const key: vaxis.Style = .{ .fg = t.fg_primary, .bg = t.bg_canvas };
     const wide = w >= 46;
-    const settings = if (wide) lang.text(" Settings", " 设置") else "";
+    // Below 46 columns the labels shrink instead of vanishing: a bare `/   Ctrl+P` explains nothing.
+    const labeled = w >= 30;
+    const settings = if (wide) lang.text(" Settings", " 设置") else if (labeled) lang.text(" Menu", " 设置") else "";
     const start = w - 6 - foot.gwidth(settings);
     try drawField(fa, foot, 0, start, w, "Ctrl+P", key);
     try drawField(fa, foot, 0, start + 6, w, settings, meta);
@@ -2465,13 +2467,13 @@ fn renderHomeDetails(fa: std.mem.Allocator, win: vaxis.Window, card: vaxis.Windo
     const empty = state.composer.items.len == 0;
     const stashed = state.stash.text.items.len > 0;
     const action = if (stashed) "Ctrl+S" else if (empty) "/" else "Enter";
-    const label = if (stashed) (if (empty) lang.text(" Recall", " 取回") else lang.text(" Swap", " 交换")) else if (empty) lang.text(" Commands", " 命令") else lang.text(" Send", " 发送");
-    const size = foot.gwidth(action) + (if (wide) foot.gwidth(label) else 0);
+    const label = if (stashed) (if (empty) lang.text(" Recall", " 取回") else lang.text(" Swap", " 交换")) else if (empty) (if (wide) lang.text(" Commands", " 命令") else lang.text(" Cmds", " 命令")) else lang.text(" Send", " 发送");
+    const size = foot.gwidth(action) + (if (labeled) foot.gwidth(label) else 0);
     const left = if (start >= size + 8) start - size - 3 else start;
-    const path_end = start -| (if (wide) @as(u16, 18) else 11);
+    const path_end = start -| (if (wide) @as(u16, 18) else @as(u16, @intCast(size + 5)));
     if (!completing and left < start) {
         try drawField(fa, foot, 0, left, start, action, key);
-        if (wide) try drawField(fa, foot, 0, left + action.len, start, label, meta);
+        if (labeled) try drawField(fa, foot, 0, left + action.len, start, label, meta);
         if (!stashed and empty) state.commands_rect = .{ .active = true, .x0 = x + left, .x1 = x + left + size, .y0 = foot_y, .y1 = foot_y + 1 };
     }
     const path = if (state.workspaceAbs().len > 0) state.workspaceAbs() else state.workspaceName();

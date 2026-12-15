@@ -33,7 +33,7 @@ M2 defect classes: `wide_glyph_at_edge` (double-width glyph clipped at the last 
 (popup/panel footer shows `Tab  Enter  Esc` without verbs), `label_cut_by_column` (label cut by `…` although a value
 column sits right next to it), `approval_target_hidden` (the tail of the command being authorised is not visible),
 `raw_error_name` (a failed turn shows `ConnectionRefused` instead of words), `primary_action_hidden` (picker footer lost
-`Enter Apply`), `box_edge_misaligned` (a `╭…╮` card with a row whose right border is off the corner's column).
+`Enter Apply`), `home_keys_unlabeled` (`Ctrl+P` without a word), `box_edge_misaligned` (a `╭…╮` card with a row whose right border is off the corner's column).
 
 ### Baseline (before any fix)
 
@@ -77,6 +77,7 @@ P1 = loses information or breaks a decision; P2 = degrades legibility/learnabili
 | U8 | P3 | Approval panel replaces the composer's top rule, question panel keeps it. | `approval.80x24.txt` vs `question.80x24.txt` | ux | wontfix: the modal's dimmed row sits there; shrinking the card would cost a target row |
 | U10 | P1 | **Failed turns speak Zig.** The status slot and the transcript show `ConnectionRefused`, `HttpBodyReadFailed`, ... (`@errorName`) with no cause or next step. | `docs/ux/before` (tmux capture), M2 `raw_error_name` | ux (status slot), fsm (`rpc.zig` transcript line) | status slot done; transcript line handed off |
 | U11 | P2 | **Model picker drops `Enter Apply` at 40 cols** to make room for `* Star  ^F Filter`; the footer reads `* Star  ^…  Esc Cancel` (secondary help wins over the primary action, and is cut mid-word). | M2 `primary_action_hidden` 2 -> 0 | ux | done |
+| U12 | P2 | **Home footer shows `/   Ctrl+P` with no words** below ~46 columns, on the first screen a user sees. | M2 `home_keys_unlabeled` 2 -> 0 | ux | done |
 | U9 | P3 | Telemetry glyphs `» ◔ ↺` have no label at 40-80 cols (`tok/s` is the only word). Discoverability only; the Usage tab explains them. | `home`/`chat` snapshots | ux | wontfix |
 
 Checked and fine (no action): wide/emoji glyph clipping (M2 = 0), composer/status stability while streaming (M3 = 0),
@@ -96,6 +97,7 @@ Each row links a finding to its commit and the metric movement. Filled in as com
 | `fix(tui): hide decode speed measured over less than 0.25 s` | U5 | status bar and usage page: `~10000 tok/s` after a 10-token tool-call reply -> `—`. Test `speed readout ignores samples shorter than a quarter second` fails without the fix |
 | `feat(tui): explain failed turns in words` | U10 | M2 `raw_error_name` 12 -> 0 (new scene `failed`); `theme.friendlyError` maps 12 transport/protocol error names to a <= 30-col status text and one sentence in en/zh. Status slot: `ConnectionRefused` -> `Can't reach the server` |
 | `fix(tui): keep the picker's primary action at 40 columns` | U11 | M2 `primary_action_hidden`: 2 -> 0. Left help now reserves 6 cols (was 14) below 62 cols and drops whole trailing segments instead of cutting mid-word: `* Star  ^…  Esc Cancel` -> `* Star      Enter Apply   Esc Cancel` |
+| `fix(tui): label the home footer keys on narrow terminals` | U12 | M2 `home_keys_unlabeled`: 2 -> 0. 40 cols: `workspace  /   Ctrl+P` -> `workspace  / Cmds   Ctrl+P Menu` (labels shrink from `Commands`/`Settings` instead of vanishing) |
 
 ## 5. Key-press counts
 
