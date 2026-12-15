@@ -3873,17 +3873,21 @@ pub const Session = struct {
             },
             .inject => unreachable,
             .interrupt => blk: {
+                var targets = snapshotChildCancelTargets(self, .whole_tree);
+                defer freeChildCancelTargets(l0, &targets);
                 self.cancel_scope.cancel(self.io);
                 self.cancelPendingInteractions();
                 wakeMailboxWaiters(self);
-                cancelActiveChildrenScoped(self, .whole_tree);
+                cancelSnapshottedChildTargets(self, targets.items);
                 break :blk .interrupt;
             },
             .interrupt_current_turn => blk: {
+                var targets = snapshotChildCancelTargets(self, .current_turn);
+                defer freeChildCancelTargets(l0, &targets);
                 self.cancel_scope.cancelActiveOnly(self.io);
                 self.cancelPendingInteractions();
                 wakeMailboxWaiters(self);
-                cancelActiveChildrenScoped(self, .current_turn);
+                cancelSnapshottedChildTargets(self, targets.items);
                 break :blk .interrupt_current_turn;
             },
             .rewind => |rw| .{ .rewind = .{ .turn_idx = rw.turn_idx, .restore_files = rw.restore_files } },
@@ -3893,10 +3897,12 @@ pub const Session = struct {
                 .note = try l0.dupe(u8, ru.note),
             } },
             .close => blk: {
+                var targets = snapshotChildCancelTargets(self, .whole_tree);
+                defer freeChildCancelTargets(l0, &targets);
                 self.cancel_scope.cancelActiveOnly(self.io);
                 self.cancelPendingInteractions();
                 wakeMailboxWaiters(self);
-                cancelActiveChildrenScoped(self, .whole_tree);
+                cancelSnapshottedChildTargets(self, targets.items);
                 break :blk .close;
             },
         };
@@ -12016,16 +12022,22 @@ fn cancelActiveChildren(self: *Session) void {
     cancelActiveChildrenScoped(self, .whole_tree);
 }
 
-fn cancelActiveChildrenScoped(self: *Session, scope: InterruptScope) void {
+const ChildCancelTarget = struct {
+    id: []u8,
+    active: bool,
+};
+
+fn freeChildCancelTargets(l0: std.mem.Allocator, targets: *std.ArrayList(ChildCancelTarget)) void {
+    for (targets.items) |t| l0.free(t.id);
+    targets.deinit(l0);
+}
+
+fn snapshotChildCancelTargets(self: *Session, scope: InterruptScope) std.ArrayList(ChildCancelTarget) {
     const l0 = self.allocs.l0;
-    const mgr = self.manager orelse self.owned_manager orelse return;
-    const ChildCancelTarget = struct { id: []u8, active: bool };
     var targets: std.ArrayList(ChildCancelTarget) = .empty;
-    defer {
-        for (targets.items) |t| l0.free(t.id);
-        targets.deinit(l0);
-    }
+    if (self.manager == null and self.owned_manager == null) return targets;
     self.mailbox_mutex.lockUncancelable(self.io);
+    defer self.mailbox_mutex.unlock(self.io);
     const cur_turn = self.active_turn_id;
     const cur_bgen = self.active_turn_branch_gen;
     for (self.children.items) |cr| {
@@ -12038,9 +12050,12 @@ fn cancelActiveChildrenScoped(self: *Session, scope: InterruptScope) void {
             .active = (cr.status == .running or cr.status == .waiting or cr.completed_turns < cr.dispatched_turns),
         }) catch l0.free(dup);
     }
-    self.mailbox_mutex.unlock(self.io);
+    return targets;
+}
 
-    for (targets.items) |t| {
+fn cancelSnapshottedChildTargets(self: *Session, targets: []const ChildCancelTarget) void {
+    const mgr = self.manager orelse self.owned_manager orelse return;
+    for (targets) |t| {
         if (mgr.acquireLease(t.id)) |entry| {
             defer mgr.releaseLease(entry);
             // Descendants of any matching first-hop child share that subtree cancellation.
@@ -12052,6 +12067,12 @@ fn cancelActiveChildrenScoped(self: *Session, scope: InterruptScope) void {
             _ = mgr.cancelSession(t.id);
         }
     }
+}
+
+fn cancelActiveChildrenScoped(self: *Session, scope: InterruptScope) void {
+    var targets = snapshotChildCancelTargets(self, scope);
+    defer freeChildCancelTargets(self.allocs.l0, &targets);
+    cancelSnapshottedChildTargets(self, targets.items);
 }
 
 fn ensureChildManager(self: *Session) !*SessionManager {
